@@ -12,7 +12,7 @@ import { deploymentData } from '../src/mev/deploy-data.ts';
 import { createFakeChain } from '../src/mev/fake-chain.ts';
 import { loadServiceSecrets, parseServiceConfig } from '../src/service/config.ts';
 import { assertDedicatedWallet, mevSummary, parseMevConfig, parseMevSecrets } from '../src/service/mev-config.ts';
-import { parseSetupInput, planMev } from '../src/service/mev-setup.ts';
+import { parseRemoteTokenInput, parseSetupInput, planMev } from '../src/service/mev-setup.ts';
 
 const KEY = '0x4c0883a69102937d6231471b5dbb6204fe5129617082792ae468d01a3f362318';
 const OPERATOR = addressOf(KEY), EXECUTOR = '0x00000000000000000000000000000000004d4556', OWNER = '0x000000000000000000000000000000000000b0b0';
@@ -54,7 +54,42 @@ test('热钱包必须专用：不能是 owner、执行合约或任何 ASTER 账�
   assert.throws(() => assertDedicatedWallet(config, secrets, [OPERATOR.toUpperCase().replace('0X', '0x')]), /必须专用/);
   assert.equal(mevSummary(undefined, undefined), '');
   assert.equal(mevSummary(config, undefined), '');
-  assert.equal(mevSummary(config, secrets), `，MEV 套利（Base，执行合约 0x0000…4556，热钱包 ${OPERATOR.slice(0, 6)}…${OPERATOR.slice(-4)}）`);
+  assert.equal(mevSummary(config, secrets), `，MEV 套利（以太坊主网，执行合约 0x0000…4556，热钱包 ${OPERATOR.slice(0, 6)}…${OPERATOR.slice(-4)}）`);
+});
+
+test('远端节点模式配置与密钥：主平台零私钥，只存 url/workerId 与 controlToken，报错与摘要不泄露令牌', () => {
+  const token = 'A'.repeat(40);
+  const remoteCfg = parseMevConfig({ mode: 'remote', url: 'https://eth-node.example.invalid:9110/', workerId: 'hetzner-1' });
+  assert.deepEqual(remoteCfg, { mode: 'remote', url: 'https://eth-node.example.invalid:9110', workerId: 'hetzner-1' });
+  assert.throws(() => parseMevConfig({ mode: 'remote', url: 'http://8.8.8.8:9110' }), /https 地址/);
+  assert.throws(() => parseMevConfig({ mode: 'remote', url: 'https://eth-node.example.invalid', extra: 1 }), /远端配置无效/);
+
+  const remoteSec = parseMevSecrets({ mev: { controlToken: token } });
+  assert.deepEqual(remoteSec, { controlToken: token });
+  const shortMsg = message(() => parseMevSecrets({ mev: { controlToken: 'short-secret-tok' } }));
+  assert.match(shortMsg, /controlToken/);
+  assert.ok(!shortMsg.includes('short-secret-tok'), shortMsg);
+
+  // 远端模式允许主平台零私钥，且拒绝混配本机私钥或反向混配
+  assertDedicatedWallet(remoteCfg, remoteSec!, [OPERATOR]);
+  assert.throws(() => assertDedicatedWallet(remoteCfg, { rpcUrl: RPC, privateKey: KEY }, []), /不得在主平台存私钥/);
+  assert.throws(() => assertDedicatedWallet({ executor: EXECUTOR, owner: OWNER }, remoteSec!, []), /须提供 rpcUrl 与 privateKey/);
+  assert.equal(mevSummary(remoteCfg, remoteSec), '，MEV 套利（以太坊主网，远端节点 hetzner-1 @ eth-node.example.invalid）');
+
+  const empty = { config: { secretsFile: '/etc/tp/secrets.json', port: 8443 }, secrets: { accounts: {} } };
+  assert.throws(() => planMev(empty, { mode: 'remote', url: 'https://eth-node.example.invalid:9110', controlToken: null }), /还没有保存过控制令牌/);
+  const first = planMev(empty, { mode: 'remote', url: 'https://eth-node.example.invalid:9110', workerId: 'hetzner-1', controlToken: token });
+  assert.equal(first.changed, true);
+  assert.deepEqual(first.config.mev, { mode: 'remote', url: 'https://eth-node.example.invalid:9110', workerId: 'hetzner-1' });
+  assert.deepEqual(first.secrets.mev, { controlToken: token });
+  assert.ok(first.summary.includes('主平台零私钥') && !first.summary.includes(token));
+  assert.equal(planMev(first, { mode: 'remote', url: 'https://eth-node.example.invalid:9110', workerId: 'hetzner-1', controlToken: null }).changed, false);
+  const off = planMev(first, 'off');
+  assert.deepEqual([off.changed, off.config, off.secrets], [true, empty.config, empty.secrets]);
+
+  assert.equal(parseRemoteTokenInput(`${token}\n`), token);
+  assert.equal(parseRemoteTokenInput('  \n'), null);
+  assert.throws(() => parseRemoteTokenInput(`${token}\nextra`), /只接受一行/);
 });
 
 test('服务配置：有 mev 才开模块；配了 mev 而密钥文件没有时拒绝，报错不带密钥', () => {
@@ -83,7 +118,7 @@ test('设置助手：第一次须给全，之后空项沿用已保存的值，�
   assert.equal(first.changed, true);
   assert.deepEqual(first.config, { ...empty.config, mev: { executor: EXECUTOR, owner: OWNER } });
   assert.deepEqual(first.secrets, { accounts: {}, mev: { rpcUrl: RPC, privateKey: KEY } });
-  assert.equal(first.summary, `MEV 套利：执行合约 ${EXECUTOR}，利润收款 ${OWNER}，热钱包 ${OPERATOR}，节点 base.example.invalid`);
+  assert.equal(first.summary, `MEV 套利（以太坊主网）：执行合约 ${EXECUTOR}，利润收款 ${OWNER}，热钱包 ${OPERATOR}，节点 base.example.invalid`);
   assert.deepEqual(empty.config, { secretsFile: '/etc/tp/secrets.json', port: 8443 }, '不改传入的对象');
   // 再执行一次相同内容：未改动。
   assert.equal(set(first, {}).changed, false);
@@ -196,7 +231,7 @@ test('/api/mev：没配时是待启用状态，录入接口校验且不回显私
     const text = await answer.text(), state = JSON.parse(text) as { executor: string; owner: string; operator: string; mode: string; chainId: number; setup: { stage: string; managed: boolean } };
     assert.deepEqual([state.setup.stage, state.setup.managed], ['ready', true]);
     assert.equal(((await (await post('/api/mev/setup', { privateKey: KEY, owner: OWNER })).json()) as { code: string }).code, 'managed');
-    assert.deepEqual([state.executor, state.owner, state.operator, state.mode, state.chainId], [EXECUTOR, OWNER, OPERATOR, 'observe', 8453]);
+    assert.deepEqual([state.executor, state.owner, state.operator, state.mode, state.chainId], [EXECUTOR, OWNER, OPERATOR, 'observe', 1]);
     assert.ok(!text.includes(KEY.slice(2)) && !text.includes('rpc-key-secret') && !text.includes('https://'), '状态里没有私钥与节点地址原文');
     assert.equal((JSON.parse(text) as { setup: { rpcHost: string } }).setup.rpcHost, 'base.example.invalid', '节点只给主机名');
     assert.equal((await get('/api/mev/unknown')).status, 404);

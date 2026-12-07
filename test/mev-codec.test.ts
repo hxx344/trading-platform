@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { AbiCoder, Transaction, Wallet, encodeRlp, id } from 'ethers';
 import { AbiReader, abiEncode, addressOf, bytesOf, callData, decodeAggregate3, eventTopic, hexOf, isAddress, quantity, rlpEncode, selector, signedByWallet, signTransaction, toQuantity, unsignedTransaction, type Eip1559Transaction } from '../src/mev/codec.ts';
 import { executeData } from '../src/mev/simulate.ts';
-import { KIND_V3 } from '../src/mev/chain.ts';
+import { FLASH_HOP0, KIND_V3 } from '../src/mev/chain.ts';
 
 const KEY = '0x4c0883a69102937d6231471b5dbb6204fe5129617082792ae468d01a3f362318';
 const A = '0x00000000000000000000000000000000000000a1', B = '0x00000000000000000000000000000000000000b2', P = '0x1111111111111111111111111111111111111111', F = '0x2222222222222222222222222222222222222222';
@@ -61,22 +61,36 @@ test('EIP-1559 签名与 ethers 逐字节一致，地址推导一致', async () 
 
 test('ABI 编码与 ethers 一致：静态、bytes、数组、元组数组', () => {
   const coder = AbiCoder.defaultAbiCoder();
-  assert.equal(abiEncode(['address', 'uint', 'int', 'bool'], [A, 12n, -3n, true]), coder.encode(['address', 'uint256', 'int256', 'bool'], [A, 12n, -3n, true]));
+  assert.equal(abiEncode(['address', 'uint', 'int', 'bool', 'bytes32'], [A, 12n, -3n, true, '0x' + 'ab'.repeat(32)]), coder.encode(['address', 'uint256', 'int256', 'bool', 'bytes32'], [A, 12n, -3n, true, '0x' + 'ab'.repeat(32)]));
   assert.equal(abiEncode(['bytes', 'uint'], ['0x010203', 9n]), coder.encode(['bytes', 'uint256'], ['0x010203', 9n]));
   assert.equal(abiEncode(['address', 'address', { array: 'address' }, { array: 'uint' }], [A, B, [P, F], [1n, 3n]]), coder.encode(['address', 'address', 'address[]', 'uint8[]'], [A, B, [P, F], [1, 3]]));
   const calls = [[P, true, '0x0dfe1681'], [F, true, '0x'], [A, false, '0x' + 'ab'.repeat(40)]] as const;
   assert.equal(abiEncode([{ array: { tuple: ['address', 'bool', 'bytes'] } }], [calls.map(call => [...call])]), coder.encode(['tuple(address,bool,bytes)[]'], [calls.map(call => [...call])]));
   assert.equal(selector('transfer(address,uint256)'), '0xa9059cbb');
-  assert.equal(eventTopic('Executed(address,uint256,uint256)'), id('Executed(address,uint256,uint256)'));
+  assert.equal(eventTopic('Executed(address,uint256,uint256,uint256)'), id('Executed(address,uint256,uint256,uint256)'));
   assert.equal(callData('balanceOf(address)', ['address'], [A]), '0x70a08231' + '0'.repeat(24) + A.slice(2));
 });
 
-test('execute 的调用数据与 ethers 按合约签名编出的一致', () => {
-  const pool = (address: string) => ({ address, factory: F, kind: KIND_V3, token0: A, token1: B, feePpm: 500 } as const);
+test('execute V2 的调用数据与 ethers 按合约签名编出的一致', () => {
+  const zero32 = '0x' + '00'.repeat(32);
+  const pool = (address: string) => ({ id: address, address, factory: F, kind: KIND_V3, token0: A, token1: B, feePpm: 500 } as const);
   const cycle = { id: 'x', start: A, hops: [{ pool: pool(P), tokenIn: A, tokenOut: B }, { pool: pool('0x3333333333333333333333333333333333333333'), tokenIn: B, tokenOut: A }] };
-  const expected = id('execute((address,address,address,address)[],uint256,uint256,uint256)').slice(0, 10)
-    + AbiCoder.defaultAbiCoder().encode(['tuple(address,address,address,address)[]', 'uint256', 'uint256', 'uint256'], [[[P, F, A, B], ['0x3333333333333333333333333333333333333333', F, B, A]], 10n ** 18n, 77n, 1234n]).slice(2);
-  assert.equal(executeData(cycle, 10n ** 18n, 77n, 1234n), expected);
+  const expected = id('execute((address,address,address,address,bytes32)[],(uint8,uint256,uint256,uint256,uint16,uint256))').slice(0, 10)
+    + AbiCoder.defaultAbiCoder().encode(
+      ['tuple(address,address,address,address,bytes32)[]', 'tuple(uint8,uint256,uint256,uint256,uint16,uint256)'],
+      [
+        [[P, F, A, B, zero32], ['0x3333333333333333333333333333333333333333', F, B, A, zero32]],
+        [FLASH_HOP0, 10n ** 18n, 77n, 33n, 7000, 1234n],
+      ],
+    ).slice(2);
+  assert.equal(executeData(cycle, {
+    flashSource: FLASH_HOP0,
+    amountIn: 10n ** 18n,
+    minProfit: 77n,
+    bribeWei: 33n,
+    bribeBps: 7000,
+    deadlineBlock: 1234n,
+  }), expected);
 });
 
 test('ABI 读取：越界、坏地址、项数不符都抛出而不是读出错值', () => {

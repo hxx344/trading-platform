@@ -53,7 +53,7 @@
 | 策略与风险 | 配对组 | `#/`、`#/pair/<配对>` | 总是 | F1–F3、《ASTER 页面按工作台重排（F4）》 |
 | 策略与风险 | 资金费组合 | `#/fundingbook`，子页 `#/fundingbook/plan`、`#/fundingbook/paper`、`#/fundingbook/settings` | 总是显示（默认未启用，在本页设置里打开） | 《资金费组合页》，内容见 [fundingbook.md](fundingbook.md) |
 | 期权 | 期权 | `#/options`，子页 `#/options/positions`、`#/options/orders`、`#/options/performance`、`#/options/rfq`、`#/options/ai`、`#/options/iv` | 已配置期权（后台重试期间也显示）或启用 Deribit IV 监控 | 《期权页》 |
-| 链上 | MEV 套利 | `#/mev`，子页 `#/mev/opportunities`、`#/mev/transactions`、`#/mev/pools`、`#/mev/settings` | 总是显示（v0.86.0 起；还没启用时是启用向导） | 《MEV 套利页》，内容见 [mev.md](mev.md) 第 5 节 |
+| 链上 | MEV 套利 | `#/mev`，子页 `#/mev/opportunities`、`#/mev/transactions`、`#/mev/pools`、`#/mev/settings` | 总是显示（v0.86.0 起；还没启用时是启用向导） | 《MEV 套利页》《MEV 套利页：以太坊主网 V2》，做法见 [mev.md](mev.md) |
 | 链上 | 链上折价套利 | `#/chain-arb` | 总是显示，未配置时可进入设置，监控关闭时可进入合约价差开关 | 《链上折价套利》，测算见 [chain-arb.md](chain-arb.md) |
 | 链上 | Apyx 监控 | `#/apyx`（及 `/trade`、`/wallet`、`/history`） | 命令行入口默认启用（`shell.modules.apyx` 为真时显示） | 《Apyx 独立监控与 CoW Swap 实盘执行页（v0.185.0，R3，回滚版本 v0.184.1）》，做法见 [apyx.md](apyx.md) |
 | 系统 | 运行状态 | `#/status` | 总是 | F2、《日志页与定时摘要状态》 |
@@ -785,13 +785,13 @@ v0.88.0 起页面标题与左侧栏入口从「Var/Lighter 价差」改为「DEX
 
 ## MEV 套利页（v0.84.0，启用向导 v0.86.0）
 
-**对照的工作台页面**：工作台没有这个页面，骨架与样式沿用本仓库的 Var/Lighter 价差页（`varlighter.css`，`parts.tsx` 的 `Badge`、`Metric`、`useWrite`），`mev.css` 只放本页特有的少量排版；回退版本 v0.83.0。代码在 `web/src/mev/`，内容与接口见 [mev.md](mev.md) 第 5 节；v0.85.0 起左侧栏入口总是显示，还没启用时是启用向导。
+**对照的工作台页面**：工作台没有这个页面，骨架与样式沿用本仓库的 Var/Lighter 价差页（`varlighter.css`，`parts.tsx` 的 `Badge`、`Metric`、`useWrite`），`mev.css` 只放本页特有的少量排版；回退版本 v0.83.0。代码在 `web/src/mev/`，内容与接口见 [mev.md](mev.md)；v0.85.0 起左侧栏入口总是显示，还没启用时是启用向导。
 
 - 左侧栏入口在「链上」组（期权之后、系统之前），这个工作区第一次有页面。五个页签都在地址里：`#/mev`（概览）、`#/mev/opportunities`、`#/mev/transactions`、`#/mev/pools`、`#/mev/settings`；不认识的子地址不落在本页。
 - 页头右侧是模式（观察 / 实盘）、合约核对、节点状态三枚状态。概览页有开始 / 停止按钮；不能开始时按钮禁用并写明原因（合约核对未过、未读到链上状态、节点落后、余额不足），服务端再核对一遍。
 - 「开始实盘」先弹确认，内容由 `mev-form.ts` 的 `startConfirmText` 生成：热钱包地址与余额、执行合约、利润收款地址、每日 gas 预算、最低净利、熔断笔数，以及上次的故障记录或停止原因。请求带上热钱包地址和页面所见的故障记录、停止原因作确认；服务端的已变化时返回 409，页面提示刷新后重新确认。
 - 设置页的比例类参数按百分数显示与填写，保存时换回小数；只做格式检查，范围由服务端校验并原样显示服务端的说明。
-- 启用向导（v0.86.0，`MevSetup.tsx`，范围见 [mev.md](mev.md) 1.9；回退版本 v0.85.0）：引擎没在运行时不显示页签，整页按阶段显示「录入热钱包 → 转入 gas 并部署执行合约 → 等待部署上链」。工作台没有对应页面，用本页已有的 `panel`、`vl-fields`、`vl-actions`、`mev-facts`、`Callout` 拼成，没有新增样式。私钥与节点地址的输入框是密码框、不自动填充，提交成功后立刻从组件状态里清掉；格式由 `mev-form.ts` 的 `setupRequest` 先查，报错不带私钥。页面经明文 http 且不是本机或 Tailscale 地址打开时表单上方有警告，更换节点的输入框下也有。部署与移除先弹确认（`deployConfirmText`、`resetConfirmText`），部署的确认里再显示一遍收款地址；没读到余额或余额为零时部署按钮禁用并写明原因。第 2、3 步下方有「移除热钱包，重新录入」与更换节点（部署在途时也可用，移除的确认里写明那笔交易仍可能上链）；发送结果不明时页面上方显示服务端的说明。
+- 启用向导（v0.86.0，`MevSetup.tsx`，历史回滚见 [mev.md](mev.md) 第 5 节；回退版本 v0.85.0）：引擎没在运行时不显示页签，整页按阶段显示「录入热钱包 → 转入 gas 并部署执行合约 → 等待部署上链」。工作台没有对应页面，用本页已有的 `panel`、`vl-fields`、`vl-actions`、`mev-facts`、`Callout` 拼成，没有新增样式。私钥与节点地址的输入框是密码框、不自动填充，提交成功后立刻从组件状态里清掉；格式由 `mev-form.ts` 的 `setupRequest` 先查，报错不带私钥。页面经明文 http 且不是本机或 Tailscale 地址打开时表单上方有警告，更换节点的输入框下也有。部署与移除先弹确认（`deployConfirmText`、`resetConfirmText`），部署的确认里再显示一遍收款地址；没读到余额或余额为零时部署按钮禁用并写明原因。第 2、3 步下方有「移除热钱包，重新录入」与更换节点（部署在途时也可用，移除的确认里写明那笔交易仍可能上链）；发送结果不明时页面上方显示服务端的说明。
 - 「设置」页签末尾是「热钱包与节点」卡片：地址、节点主机名、更换节点、移除热钱包；实盘中两个按钮禁用，由配置文件管理时只读并说明。
 - 页面读到的状态里没有私钥与节点地址原文（只有主机名）。交易哈希与地址链到 basescan。
 - 读取用共享读取层（`useLiveResource`），间隔 3 秒；窄屏（390 px）时表格在面板内横向滚动。本地预览：`pnpm build:web` 后 `node scripts/dev-mev.ts`（替身节点，不联网），加 `--setup` 看启用向导。
@@ -1317,3 +1317,10 @@ DEX 价差详情在采集缺口处断开价差、基线和入场带。图形限�
 - **1280 / 390 双视口浏览器验收与回滚**：
   - 变基整合 `v0.204.0`/`v0.205.0` 后基于最新 `web/dist`（144 个产物 0 旧合约特征串）在 `scripts/dev-apyx.ts --port 4749` 上完成真实无头 Chrome `1280×800` 与 `390×844` 双视口独立复验：覆盖 `#/apyx`、`#/apyx/trade`、`#/apyx/wallet`、`#/apyx/history`、`#/apyx/flash-loop` 五页签、未配置 `#/apyx/wallet`（确认无 EOA 接入页签）、注入 `provisional_hedging`（「`2确认预对冲中`」）与展开「更多指标」/6 类告警/Owner 操作台，**0 `pageerror`、0 CSP 违例、0 JS/应用 `console.error`、`390×844` 全路由及展开态 `overflowPx = 0`**，`/` 响应头精确含 4 源站 `connect-src`；
   - **回滚版本**：**`v0.205.0`**（`c0980e5b`，`sudo bash install.sh --version v0.205.0`）。详细功能与审查闭环见 [apyx.md](apyx.md) 第 11 节与 [2026-12-07-apyx-phase0-2-security-perf-v2.md](reviews/2026-12-07-apyx-phase0-2-security-perf-v2.md)。
+
+## MEV 套利页：以太坊主网 PBS、二期订单流与远端节点 Worker 双平面（`#/mev/*`，R3，回滚版本 v0.208.0）
+
+- **改动范围**：`web/src/mev/MevPage.tsx`、`web/src/mev/MevSetup.tsx`、`web/src/mev/mev-form.ts`、`web/src/mev/mev.css`、`web/test/mev-form.test.mjs`、`web/browser/mev.test.mjs` 与 `scripts/dev-mev.ts`（新增 `--remote` / `--offline` 预览模式）。工作台没有对应页面，沿用本页与 Var/Lighter 价差页的 `.vl-*` / `.panel` 设计令牌，零内联 `style=`、零 `<script>`、零外部依赖。
+- **以太坊主网与 PBS 视图**：区块浏览器链接改指 `etherscan.io`；概览卡拆分展示「今日归 owner 净利」「今日 Builder 贿赂（`block.coinbase` 条件支付）」「今日 Gas 支出」与「PBS Builder 健康状态」表（接受/明确拒收/结果不明/平均延时/最近错误）；机会与交易表补充来源（区块价差 / MEV-Share 反跑 / Mempool 反跑）、提交通道（PBS 私有 Bundle / 私有交易 / 公开 RPC）、`bundleHash` 与贿赂列；池子表按唯一 `pool.id` 渲染（支持 Uniswap v4 Singleton 共享地址与长尾新池徽章）。
+- **远端节点 Worker 双平面与设置页**：顶栏胶囊与概览面板展示本机/远端执行平面、节点传输方式（IPC/WS/HTTP）及二期 MEV-Share / Mempool / 长尾发现实时计数；远端模式下隐藏私钥录入框与换节点/移除按钮（主平台零私钥），远端离线/陈旧或协议不兼容时展示告警横幅、禁用「开始实盘」与参数保存并保留「停止实盘」可重试。设置页新增提交通道、Builder 端点编辑与可选 Builder 预设勾选（含 Quasar / Eureka / Builder+）、二期功能开关及主控失联停机阈值（死手开关）。
+- **验收与回滚**：`web/test/mev-form.test.mjs`（8/8 通过）及真实无头 Chrome 验收 `web/browser/mev.test.mjs`（2/2 通过，覆盖 `1280×800` 与 `390×844` 双视口五页签、远端在线/离线与本地启用向导，核验零 `pageerror`、零 CSP 违例、零内联 `[style]`、零横向溢出，实测勾选 Quasar 并保存回传到 Worker 生效）。**回滚版本**：**`v0.208.0`**（`2657a32b`，`sudo bash install.sh --version v0.207.0`；详细迁移与回滚见 [mev.md](mev.md)）。

@@ -5,9 +5,10 @@
 // 3) 零外部运行时依赖，使用与 src/mev/codec.ts 相同的底层 keccak256 / secp256k1 签名原语，所有错误与日志绝不泄露私钥或端点凭据。
 import { anySignal } from '../any-signal.mjs';
 import { readJsonResponse } from '../vendor/response.mjs';
-import { addressOf, keccak256, signDigest } from '../aster/eip712.ts';
-import { concatBytes, hexOf, isHex, toQuantity, type Hex } from '../mev/codec.ts';
+import { addressOf } from '../aster/eip712.ts';
+import { isHex, toQuantity, type Hex } from '../mev/codec.ts';
 import { RpcError, type RpcClient } from '../mev/rpc.ts';
+import { eip191PersonalSign, signFlashbotsBody, type FlashbotsSignatureResult } from '../eth/builder-client.ts';
 import { createKeepAliveFetch } from './http-pool.ts';
 import type { FetchImpl } from './rpc.ts';
 import {
@@ -22,48 +23,11 @@ import {
   type RpcBroadcastAttempt,
 } from './wallet.ts';
 
+export { eip191PersonalSign, signFlashbotsBody, type FlashbotsSignatureResult };
+
 export const DEFAULT_BUILDER_TIMEOUT_MS = 4_000;
 const MAX_BUILDER_RESPONSE_BYTES = 256 * 1024;
 const HASH_RE = /^0x[0-9a-fA-F]{64}$/;
-
-const utf8 = (text: string): Uint8Array => Uint8Array.from(Buffer.from(text, 'utf8'));
-
-/**
- * 标准 EIP-191 personal_sign（"\x19Ethereum Signed Message:\n" + len(msg) || msg），
- * 使用零依赖 RFC 6979 secp256k1，与 ethers.Wallet.signMessage 逐字节一致。
- */
-export function eip191PersonalSign(message: string | Uint8Array, privateKey: string): Hex {
-  const payload = typeof message === 'string' ? utf8(message) : message;
-  const prefix = utf8(`\x19Ethereum Signed Message:\n${payload.length}`);
-  const digest = keccak256(concatBytes(prefix, payload));
-  return signDigest(digest, privateKey);
-}
-
-export interface FlashbotsSignatureResult {
-  address: string;
-  bodyHash: Hex;
-  signature: Hex;
-  headerValue: string;
-}
-
-/**
- * 严格按 Flashbots / Titan / Beaverbuild 规范构造 X-Flashbots-Signature：
- * 1) bodyHash = "0x" + keccak256(utf8(bodyJson)).hex()（66 字节 ASCII 十六进制串）
- * 2) signature = EIP-191 personal_sign(bodyHash, identityPrivateKey)
- * 3) headerValue = "<identityAddress>:<signature>"
- */
-export function signFlashbotsBody(bodyJson: string, identityPrivateKey: string): FlashbotsSignatureResult {
-  if (typeof bodyJson !== 'string') throw new TypeError('bodyJson 须为字符串');
-  const address = addressOf(identityPrivateKey);
-  const bodyHash = hexOf(keccak256(utf8(bodyJson)));
-  const signature = eip191PersonalSign(bodyHash, identityPrivateKey);
-  return {
-    address,
-    bodyHash,
-    signature,
-    headerValue: `${address}:${signature}`,
-  };
-}
 
 export type BuilderSubmissionDisposition = 'accepted' | 'rejected' | 'unknown';
 

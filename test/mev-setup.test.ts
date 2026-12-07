@@ -104,8 +104,8 @@ test('页面启用全程：录入 → 部署 → 上链核对后引擎以观察�
   assert.equal(await code(() => views().deploy({ confirm: OPERATOR })), 'not_setup');
   start();
   const saved = await views().setup({ privateKey: KEY, owner: OWNER }) as State;
-  assert.deepEqual([saved.setup.stage, saved.setup.operator, saved.setup.owner, saved.setup.rpcHost, saved.setup.defaultRpc], ['wallet', OPERATOR, OWNER, 'mainnet.base.org', true]);
-  assert.deepEqual(saved.setup.wallet && [saved.setup.wallet.eth, saved.setup.wallet.nonce], [0.01, 0], '保存时就读到余额');
+  assert.deepEqual([saved.setup.stage, saved.setup.operator, saved.setup.owner, saved.setup.rpcHost, saved.setup.defaultRpc], ['wallet', OPERATOR, OWNER, 'ethereum-rpc.publicnode.com', true]);
+  assert.deepEqual(saved.setup.wallet && [saved.setup.wallet.eth, saved.setup.wallet.nonce], [0.2, 0], '保存时就读到余额');
   assert.deepEqual(readWallet(dir), { privateKey: KEY, owner: OWNER });
   assert.equal(await code(() => views().setup({ privateKey: KEY, owner: OWNER })), 'exists');
   assert.equal(await code(() => views().deploy({})), 'confirm_required');
@@ -117,7 +117,7 @@ test('页面启用全程：录入 → 部署 → 上链核对后引擎以观察�
   assert.equal(chain.state.sent.length, 1);
   // 发出的是一笔由热钱包签名、to 为空、data 为部署数据的交易。
   const tx = Transaction.from(chain.state.sent[0]!.raw);
-  assert.deepEqual([tx.from?.toLowerCase(), tx.to, tx.nonce, tx.value, tx.data, tx.chainId], [OPERATOR, null, 0, 0n, deploymentData(OWNER, OPERATOR), 8453n]);
+  assert.deepEqual([tx.from?.toLowerCase(), tx.to, tx.nonce, tx.value, tx.data, tx.chainId], [OPERATOR, null, 0, 0n, deploymentData(OWNER, OPERATOR), 1n]);
   assert.equal(tx.gasLimit, 2_400_000n);
   assert.deepEqual([sent.setup.deploy?.hash, sent.setup.deploy?.address, sent.setup.deploy?.nonce], [chain.state.sent[0]!.hash, contractAddress(OPERATOR, 0), 0]);
   assert.equal(readWallet(dir)?.deploy?.hash, chain.state.sent[0]!.hash, '部署记录已落盘');
@@ -144,7 +144,7 @@ test('更换节点与移除：实盘外才行；节点地址原文不出现；�
 
   assert.equal(await code(() => views().rpc({ rpcUrl: 'http://8.8.8.8/rpc-key-secret' })), 'invalid_rpc');
   const changed = views().rpc({ rpcUrl: null }) as State;
-  assert.deepEqual([changed.setup.rpcHost, changed.setup.defaultRpc], ['mainnet.base.org', true]);
+  assert.deepEqual([changed.setup.rpcHost, changed.setup.defaultRpc], ['ethereum-rpc.publicnode.com', true]);
   await until(view => view.mode === 'observe', '换节点后引擎重新启动');
 
   assert.equal(await code(() => views().reset({})), 'confirm_required');
@@ -300,7 +300,7 @@ test('部署：余额不足不发；节点拒收撤掉记录可重试；结果�
   await views().setup({ privateKey: KEY, owner: OWNER });
   chain.state.balance = 10n ** 13n;
   assert.equal(await code(() => views().deploy({ confirm: OPERATOR })), 'low_balance');
-  chain.state.balance = 10n ** 16n;
+  chain.state.balance = 5n * 10n ** 16n;
   chain.state.send = 'reject-definite';
   assert.equal(await code(() => views().deploy({ confirm: OPERATOR })), 'rejected');
   assert.deepEqual([state().setup.stage, readWallet(dir)?.deploy], ['wallet', undefined]);
@@ -372,15 +372,15 @@ test('统一查询用部署原号恢复丢失的节点答复，重放与换会�
   await f.views().deploy(request, subject);
   const hash = readWallet(f.dir)?.deploy?.hash;
   assert.ok(hash);
-  const original = f.views().tradeRequestStatus!('deploy', request.requestId, subject);
+  const original = await f.views().tradeRequestStatus!('deploy', request.requestId, subject);
   assert.equal(original.state, 'accepted');
   assert.equal(original.state === 'accepted' && original.receipt.reference.id, hash);
   assert.ok(!LEAK.test(JSON.stringify(original)));
 
   await f.stop();
   f.reopen();
-  assert.deepEqual(f.views().tradeRequestStatus!('deploy', request.requestId, subject), original);
-  assert.deepEqual(f.views().tradeRequestStatus!('deploy', request.requestId, another), { state: 'unknown' });
+  assert.deepEqual(await f.views().tradeRequestStatus!('deploy', request.requestId, subject), original);
+  assert.deepEqual(await f.views().tradeRequestStatus!('deploy', request.requestId, another), { state: 'unknown' });
   f.tick(REDEPLOY_AFTER_MS);
   await f.views().deploy(request, subject);
   await assert.rejects(f.views().deploy(request, another), { code: 'request_reused' });
@@ -400,22 +400,23 @@ test('统一查询用部署原号恢复丢失的节点答复，重放与换会�
     f.chain.advance();
     f.start();
     await f.until(view => view.mode === 'observe', '原哈希已上链，模块可观察');
-    const proof = (id: string) => {
-      const status = f.views().tradeRequestStatus!('deploy', id, subject);
+    const proof = async (id: string) => {
+      const status = await f.views().tradeRequestStatus!('deploy', id, subject);
       assert.equal(status.state, 'accepted');
       assert.ok(status.state === 'accepted' && status.result.state === 'available');
       return status.result.value as { hash: string; contractStatus: string; transactionStatus: string };
     };
-    assert.deepEqual([proof(request.requestId).hash, proof(request.requestId).contractStatus, proof(request.requestId).transactionStatus], [hash, 'ready', 'mined-success']);
-    assert.deepEqual([proof(replacement.requestId).hash, proof(replacement.requestId).contractStatus, proof(replacement.requestId).transactionStatus], [replacementHash, 'ready', 'unknown']);
+    const p1 = await proof(request.requestId), p2 = await proof(replacement.requestId);
+    assert.deepEqual([p1.hash, p1.contractStatus, p1.transactionStatus], [hash, 'ready', 'mined-success']);
+    assert.deepEqual([p2.hash, p2.contractStatus, p2.transactionStatus], [replacementHash, 'ready', 'unknown']);
     assert.equal(readWallet(f.dir)?.deploy, undefined);
     assert.ok(readWallet(f.dir)?.deploymentChecks?.length);
     await f.stop();
     db.exec('DROP TRIGGER lose_final_deploy_receipt');
     f.reopen();
     assert.equal(readWallet(f.dir)?.deploymentChecks, undefined);
-    assert.equal(proof(request.requestId).transactionStatus, 'mined-success');
-    assert.equal(proof(replacement.requestId).transactionStatus, 'unknown');
+    assert.equal((await proof(request.requestId)).transactionStatus, 'mined-success');
+    assert.equal((await proof(replacement.requestId)).transactionStatus, 'unknown');
     assert.equal(f.chain.state.sent.length, 2);
   } finally { db.close(); }
 });
@@ -429,22 +430,23 @@ test('MEV 同一交易哈希的两次部署保留各自的节点答复和原会�
   assert.equal(readWallet(f.dir)?.deploy, undefined);
   f.chain.state.send = 'accept';
   await f.views().deploy(second, 'bob');
-  const proof = (requestId: string, subject: string) => {
-    const status = f.views().tradeRequestStatus!('deploy', requestId, subject);
+  const proof = async (requestId: string, subject: string) => {
+    const status = await f.views().tradeRequestStatus!('deploy', requestId, subject);
     assert.ok(status.state === 'accepted' && status.result.state === 'available');
     return status.result.value as { sendStatus: string; hash: string };
   };
-  const verify = () => {
-    assert.equal(proof(first.requestId, 'alice').hash, proof(second.requestId, 'bob').hash);
-    assert.equal(proof(second.requestId, 'bob').hash, f.chain.state.sent[0]?.hash);
-    assert.equal(proof(first.requestId, 'alice').sendStatus, 'rejected');
-    assert.equal(proof(second.requestId, 'bob').sendStatus, 'acknowledged');
-    assert.deepEqual(f.views().tradeRequestStatus!('deploy', first.requestId, 'bob'), { state: 'unknown' });
+  const verify = async () => {
+    const p1 = await proof(first.requestId, 'alice'), p2 = await proof(second.requestId, 'bob');
+    assert.equal(p1.hash, p2.hash);
+    assert.equal(p2.hash, f.chain.state.sent[0]?.hash);
+    assert.equal(p1.sendStatus, 'rejected');
+    assert.equal(p2.sendStatus, 'acknowledged');
+    assert.deepEqual(await f.views().tradeRequestStatus!('deploy', first.requestId, 'bob'), { state: 'unknown' });
   };
-  verify();
+  await verify();
   await f.stop();
   f.reopen();
-  verify();
+  await verify();
   assert.equal(f.chain.state.calls.filter(call => call === 'eth_sendRawTransaction').length, 2);
 });
 
@@ -454,8 +456,8 @@ for (const failedStore of ['receipt', 'wallet'] as const) {
     const request = { requestId: randomUUID(), confirm: OPERATOR }, subject = 'owner';
     await f.views().setup({ privateKey: KEY, owner: OWNER });
     f.chain.state.send = 'reject-definite';
-    const stateProof = () => {
-      const status = f.views().tradeRequestStatus!('deploy', request.requestId, subject);
+    const stateProof = async () => {
+      const status = await f.views().tradeRequestStatus!('deploy', request.requestId, subject);
       assert.ok(status.state === 'accepted' && status.result.state === 'available');
       return status.result.value as { sendStatus: string; contractStatus: string };
     };
@@ -489,13 +491,15 @@ for (const failedStore of ['receipt', 'wallet'] as const) {
           assert.equal(readWallet(f.dir)?.deploy?.requestId, request.requestId);
         } finally { replacement.mock.restore(); syncBuiltinESMExports(); }
       }
-      assert.deepEqual([stateProof().sendStatus, stateProof().contractStatus], ['rejected', 'not-started']);
+      const sp1 = await stateProof();
+      assert.deepEqual([sp1.sendStatus, sp1.contractStatus], ['rejected', 'not-started']);
       assert.equal(f.chain.state.sent.length, 0);
       await f.stop();
       f.reopen();
       assert.equal(f.state().setup.stage, 'wallet');
       assert.equal(readWallet(f.dir)?.deploymentSend, undefined);
-      assert.deepEqual([stateProof().sendStatus, stateProof().contractStatus], ['rejected', 'not-started']);
+      const sp2 = await stateProof();
+      assert.deepEqual([sp2.sendStatus, sp2.contractStatus], ['rejected', 'not-started']);
       await f.views().deploy(request, subject);
       assert.equal(f.chain.state.calls.filter(call => call === 'eth_sendRawTransaction').length, 1);
     } finally { db.close(); }
@@ -512,7 +516,7 @@ test('MEV 初始回执写入失败时没有发包，重开也没有伪造的在�
   await f.views().rpc({ rpcUrl: SECRET_RPC });
   const denied = { ...request, requestId: randomUUID() };
   await assert.rejects(f.views().deploy(denied, subject), { code: 'low_balance' });
-  assert.deepEqual(f.views().tradeRequestStatus!('deploy', denied.requestId, subject), { state: 'rejected', code: 'precondition_failed' });
+  assert.deepEqual(await f.views().tradeRequestStatus!('deploy', denied.requestId, subject), { state: 'rejected', code: 'precondition_failed' });
   await assert.rejects(f.views().deploy(denied, subject), { code: 'low_balance' });
   f.chain.state.balance = 10n ** 16n;
 
@@ -526,7 +530,7 @@ test('MEV 初始回执写入失败时没有发包，重开也没有伪造的在�
     await f.stop();
     f.reopen();
     assert.equal(f.state().setup.stage, 'wallet');
-    assert.deepEqual(f.views().tradeRequestStatus!('deploy', request.requestId, subject), { state: 'unknown' });
+    assert.deepEqual(await f.views().tradeRequestStatus!('deploy', request.requestId, subject), { state: 'unknown' });
   } finally { db.close(); }
 });
 
@@ -586,23 +590,23 @@ for (const retryLocked of [false, true]) test(`MEV 停止补写前重启仍能�
   await f.until(view => view.mode === 'observe' && !!view.head && !!view.wallet, '引擎就绪');
   const subject = 'owner', startId = randomUUID(), id = randomUUID();
   await f.views().start({ confirm: OPERATOR, requestId: startId }, subject);
-  const start = f.views().tradeRequestStatus!('live-start', startId, subject);
+  const start = await f.views().tradeRequestStatus!('live-start', startId, subject);
   assert.equal(start.state, 'accepted');
   const session = f.state().liveSession!;
   const command = { requestId: id, liveSession: session };
-  const read = () => f.views().tradeRequestStatus!('live-stop', id, subject);
+  const read = () => Promise.resolve(f.views().tradeRequestStatus!('live-stop', id, subject));
   const lock = new DatabaseSync(join(f.dir, MEV_FILE));
   const side = retryLocked ? new DatabaseSync(join(f.dir, 'mev-stop-retries.sqlite')) : undefined;
   try {
     lock.exec('BEGIN IMMEDIATE');
     side?.exec('BEGIN IMMEDIATE');
     await f.views().stop(command, subject);
-    assert.equal(read().state, 'unknown');
+    assert.equal((await read()).state, 'unknown');
     if (side) {
       side.exec('ROLLBACK');
       await f.until(() => !!side.prepare("SELECT 1 FROM sqlite_schema WHERE name='stops'").get()
         && !!side.prepare('SELECT 1 FROM stops WHERE id=?').get(id), '主库仍锁住时重试保存去重标记');
-      assert.equal(read().state, 'unknown');
+      assert.equal((await read()).state, 'unknown');
     }
     await f.stop();
   } finally { side?.close(); lock.close(); }
@@ -613,12 +617,12 @@ for (const retryLocked of [false, true]) test(`MEV 停止补写前重启仍能�
   await assert.rejects(Promise.resolve(f.views().stop(command, 'different-owner')), { code: 'request_reused' });
   assert.deepEqual(await f.views().stop(command, subject), { mode: 'observe' });
   assert.equal(f.state().mode, 'live');
-  await f.until(() => read().state === 'accepted', '补回原会话回执');
-  const proof = read();
+  let proof = await read();
+  for (let i = 0; i < 200 && proof.state !== 'accepted'; i++) { await pause(20); proof = await read(); }
   assert.equal(proof.state, 'accepted');
   assert.equal(proof.receipt.reference.id, session);
   assert.equal(proof.receipt.acceptedAt, start.receipt.acceptedAt, '沿用原停止时的夹具时钟，补记时已经前进 5 秒');
-  assert.equal(f.views().tradeRequestStatus!('live-stop', id, 'different-owner').state, 'unknown');
+  assert.equal((await f.views().tradeRequestStatus!('live-stop', id, 'different-owner')).state, 'unknown');
   assert.deepEqual(await f.views().stop(command, subject), { mode: 'observe' });
   assert.equal(f.state().mode, 'live');
 });
@@ -641,15 +645,17 @@ for (const [write, refusal] of [['INSERT', "ABORT, 'receipt store full'"], ['UPD
     assert.equal(f.state().mode, 'live');
     const stopId = randomUUID();
     assert.deepEqual(await f.views().stop({ requestId: stopId, liveSession }, subject), { mode: 'observe' });
-    assert.deepEqual(f.views().tradeRequestStatus!('live-stop', stopId, subject), { state: 'unknown' });
+    assert.deepEqual(await f.views().tradeRequestStatus!('live-stop', stopId, subject), { state: 'unknown' });
     assert.equal(db.prepare('SELECT accepted FROM domain_trade_requests WHERE id=?').get(stopId)?.accepted, write === 'INSERT' ? undefined : null);
     await f.stop();
     f.reopen();
     f.start();
     await f.until(view => view.mode === 'observe', '重启保持观察');
-    assert.deepEqual(f.views().tradeRequestStatus!('live-stop', stopId, subject), { state: 'unknown' });
+    assert.deepEqual(await f.views().tradeRequestStatus!('live-stop', stopId, subject), { state: 'unknown' });
     db.exec('DROP TRIGGER fail_live_stop');
-    await f.until(() => f.views().tradeRequestStatus!('live-stop', stopId, subject).state === 'accepted', '原库恢复后补记停止');
+    let recovered = await f.views().tradeRequestStatus!('live-stop', stopId, subject);
+    for (let i = 0; i < 200 && recovered.state !== 'accepted'; i++) { await pause(20); recovered = await f.views().tradeRequestStatus!('live-stop', stopId, subject); }
+    assert.equal(recovered.state, 'accepted', '原库恢复后补记停止');
     assert.equal(f.chain.state.sent.length, 0);
   } finally { db.close(); }
 });

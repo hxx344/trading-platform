@@ -1,0 +1,47 @@
+# 以太坊主网 MEV Worker 独立执行服务（运行在节点机，docs/mev.md 第 3 节）。
+# 遵守 L211：热钱包私钥与控制令牌仅通过 LoadCredential=secrets 注入私有凭据目录，不经环境变量或命令行传递。
+[Unit]
+Description=统一交易平台 ETH MEV Worker（节点执行面）
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=mev-worker
+Group=mev-worker
+@SUPPLEMENTARY_GROUPS@EnvironmentFile=-@CONF_DIR@/environment
+WorkingDirectory=@APP_DIR@/current
+StateDirectory=mev-worker
+StateDirectoryMode=0700
+ReadWritePaths=@DATA_DIR@
+LoadCredential=secrets:@CONF_DIR@/secrets.json
+ExecStart=@NODE@ @APP_DIR@/current/src/mev-worker/main.ts --config @CONF_DIR@/config.json
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+KillSignal=SIGTERM
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectProc=invisible
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+[Install]
+WantedBy=multi-user.target

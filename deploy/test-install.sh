@@ -40,7 +40,7 @@ copy_source_tree() {
   cp -R "$root/src" "$root/package.json" "$root/README.md" "$dest/"
   mkdir -p "$dest/web" && cp -R "$root/web/dist" "$dest/web/"
   mkdir -p "$dest/scripts" && cp "$root/scripts/variational-balance.py" "$root/scripts/variational-request.py" "$root/scripts/import-workbook.py" "$root/scripts/apyx-rollback-config.ts" "$dest/scripts/"
-  cp "$root/deploy/"{package.sh,component-digests.mjs,install.sh,install-watch.sh,trading-platform.service,trading-platform-control.service,trading-platform-market.service,trading-platform-dex.service,trading-platform-import.service,trading-platform-import.path,trading-platform-update.service,trading-platform-update.path,config.example.json,secrets.example.json} "$dest/deploy/"
+  cp "$root/deploy/"{package.sh,component-digests.mjs,install.sh,install-watch.sh,install-mev-worker.sh,trading-platform.service,trading-platform-control.service,trading-platform-market.service,trading-platform-dex.service,trading-platform-mev-worker.service,trading-platform-import.service,trading-platform-import.path,trading-platform-update.service,trading-platform-update.path,config.example.json,secrets.example.json} "$dest/deploy/"
 }
 
 if part_is 1; then
@@ -58,18 +58,25 @@ check '发布包含构建好的页面' 'grep -q "/web/dist/index.html$" "$tmp/a.
 check '发布包含 Var 请求脚本（行情监控 M-3d）' 'grep -q "/scripts/variational-request.py$" "$tmp/a.list"'
 check '发布包含行情服务、探针、单元和独立组件摘要' '[[ $(grep -Exc "trading-platform/(src/market/(main|probe)\.ts|deploy/trading-platform-market\.service|\.market-sha256)" "$tmp/a.list") == 4 ]]'
 check '发布包含 DEX 价差服务、探针、复制工具、单元和独立组件摘要' '[[ $(grep -Exc "trading-platform/(src/dex/(main|probe|move-db)\.ts|deploy/trading-platform-dex\.service|\.dex-sha256)" "$tmp/a.list") == 5 ]]'
+check '发布包含独立 MEV Worker 服务、单元和组件摘要' '[[ $(grep -Exc "trading-platform/(src/mev-worker/main\.ts|deploy/trading-platform-mev-worker\.service|\.mev-worker-sha256)" "$tmp/a.list") == 3 ]]'
 # Component fingerprints (docs/dexspread.md 11.3): a DEX-only change moves only the DEX digest; an executor import of
-# src/varlighter fails the packaging.
-for fp in fp1 fp2 fp3; do mkdir -p "$tmp/$fp" && cp -R "$root/src" "$root/scripts" "$root/package.json" "$tmp/$fp/"; done
+# src/varlighter fails the packaging. A worker-only change moves only the mev-worker digest.
+for fp in fp1 fp2 fp3 fp4; do mkdir -p "$tmp/$fp" && cp -R "$root/src" "$root/scripts" "$root/package.json" "$tmp/$fp/"; done
 printf '\n// 指纹测试\n' >>"$tmp/fp2/src/varlighter/engine.ts"
 sed -i "1i import '../varlighter/model.ts';" "$tmp/fp3/src/service/main.ts"
-node "$root/deploy/component-digests.mjs" "$tmp/fp1" >/dev/null && node "$root/deploy/component-digests.mjs" "$tmp/fp2" >/dev/null
-same_digests() { local n; for n in executor control market; do cmp -s "$tmp/fp1/.$n-sha256" "$tmp/fp2/.$n-sha256" || return 1; done; ! cmp -s "$tmp/fp1/.dex-sha256" "$tmp/fp2/.dex-sha256"; }
-check '只改 src/varlighter/ 时执行面、控制面、行情指纹不变，只有 DEX 的变' 'same_digests'
+printf '\n// worker 指纹测试\n' >>"$tmp/fp4/src/mev-worker/server.ts"
+node "$root/deploy/component-digests.mjs" "$tmp/fp1" >/dev/null && node "$root/deploy/component-digests.mjs" "$tmp/fp2" >/dev/null && node "$root/deploy/component-digests.mjs" "$tmp/fp4" >/dev/null
+same_digests() { local n; for n in executor control market mev-worker; do cmp -s "$tmp/fp1/.$n-sha256" "$tmp/fp2/.$n-sha256" || return 1; done; ! cmp -s "$tmp/fp1/.dex-sha256" "$tmp/fp2/.dex-sha256"; }
+same_worker_digests() { local n; for n in executor control market dex; do cmp -s "$tmp/fp1/.$n-sha256" "$tmp/fp4/.$n-sha256" || return 1; done; ! cmp -s "$tmp/fp1/.mev-worker-sha256" "$tmp/fp4/.mev-worker-sha256"; }
+check '只改 src/varlighter/ 时执行面、控制面、行情、MEV Worker 指纹不变，只有 DEX 的变' 'same_digests'
+check '只改 src/mev-worker/server.ts 时主平台各组件指纹不变，只有 mev-worker 的变' 'same_worker_digests'
 check '执行面导入 src/varlighter 时打包失败并说明原因' '! node "$root/deploy/component-digests.mjs" "$tmp/fp3" >"$tmp/fp3.out" 2>&1 && grep -Fq "执行面不得导入 DEX 价差引擎" "$tmp/fp3.out"'
+mkdir -p "$tmp/fp5" && cp -R "$root/src" "$root/scripts" "$root/package.json" "$tmp/fp5/"
+sed -i "1i import '../mev-worker/server.ts';" "$tmp/fp5/src/service/main.ts"
+check '执行面导入 src/mev-worker 运行时时打包失败并说明原因' '! node "$root/deploy/component-digests.mjs" "$tmp/fp5" >"$tmp/fp5.out" 2>&1 && grep -Fq "执行面不得导入独立 MEV Worker 运行时" "$tmp/fp5.out"'
 check '发布包含原表转换脚本（资产 A-6）' 'grep -q "/scripts/import-workbook.py$" "$tmp/a.list"'
 check '发布包含 Apyx 回滚清理脚本（docs/apyx.md §11.1）' 'grep -q "/scripts/apyx-rollback-config.ts$" "$tmp/a.list"'
-check '发布文件含副服务器巡检的安装脚本与程序，且与源码、校验清单一致' 'cmp -s "$root/deploy/install-watch.sh" "$tmp/a/install-watch.sh" && cmp -s "$root/deploy/main-watch/main_watch.py" "$tmp/a/main_watch.py" && (cd "$tmp/a" && sha256sum -c --quiet SHA256SUMS) && [[ "$(wc -l <"$tmp/a/SHA256SUMS")" == 4 ]]'
+check '发布文件含巡检与 MEV Worker 安装脚本，且与源码、校验清单一致' 'cmp -s "$root/deploy/install-watch.sh" "$tmp/a/install-watch.sh" && cmp -s "$root/deploy/install-mev-worker.sh" "$tmp/a/install-mev-worker.sh" && cmp -s "$root/deploy/main-watch/main_watch.py" "$tmp/a/main_watch.py" && (cd "$tmp/a" && sha256sum -c --quiet SHA256SUMS) && [[ "$(wc -l <"$tmp/a/SHA256SUMS")" == 5 ]]'
 fi
 
 if part_is 1 || part_is 5 || part_is 6; then
@@ -596,7 +603,7 @@ if part_is 8; then
 mev_key=0x4c0883a69102937d6231471b5dbb6204fe5129617082792ae468d01a3f362318
 mev_executor=0x00000000000000000000000000000000004D4556
 mev_owner=0x000000000000000000000000000000000000B0B0
-mev_rpc=https://base.example.invalid/v2/rpc-key-secret
+mev_rpc=https://eth.example.invalid/v2/rpc-key-secret
 mev_field() { "$TP_NODE_BIN" -p "JSON.parse(require(\"fs\").readFileSync(process.argv[1], \"utf8\")).mev?.[process.argv[2]] ?? \"\"" "$1" "$2"; }
 cp -p "$TP_CONF_DIR/config.json" "$tmp/config.before"; cp -p "$TP_CONF_DIR/secrets.json" "$tmp/secrets.before"
 run --package "$tmp/a" --mev-executor "$mev_executor" && status=0 || status=$?
@@ -619,7 +626,7 @@ current_before=$(readlink -f "$TP_APP_DIR/current")
 printf '%s\n\n%s\n' "$mev_rpc" "$mev_key" | run --package "$tmp/c" --set-mev --mev-stdin --mev-executor "$mev_executor" --mev-owner "$mev_owner" && status=0 || status=$?
 check '开启 MEV 后配置检查失败时恢复两个文件、仍是原版本' '[[ $status -ne 0 ]] && grep -q "已恢复设置 MEV 套利前的配置文件" "$tmp/out" && cmp -s "$tmp/config.before" "$TP_CONF_DIR/config.json" && cmp -s "$tmp/secrets.before" "$TP_CONF_DIR/secrets.json" && [[ "$(readlink -f "$TP_APP_DIR/current")" == "$current_before" ]]'
 printf '%s\n\n%s\n' "$mev_rpc" "$mev_key" | run --package "$tmp/a" --set-mev --mev-stdin --mev-executor "$mev_executor" --mev-owner "$mev_owner" && status=0 || status=$?
-check '--set-mev 写入地址、节点与私钥并通过配置检查' '[[ $status -eq 0 ]] && grep -q "MEV 套利：执行合约 0x00000000000000000000000000000000004d4556，利润收款 0x000000000000000000000000000000000000b0b0，热钱包 0x[0-9a-f]\{40\}，节点 base.example.invalid" "$tmp/out" && grep -q "，MEV 套利（Base，执行合约 0x0000…4556，热钱包 0x" "$tmp/out" && [[ "$(mev_field "$TP_CONF_DIR/config.json" executor)" == 0x00000000000000000000000000000000004d4556 && "$(mev_field "$TP_CONF_DIR/secrets.json" rpcUrl)" == "$mev_rpc" && "$(mev_field "$TP_CONF_DIR/secrets.json" privateKey)" == "$mev_key" ]]'
+check '--set-mev 写入地址、节点与私钥并通过配置检查' '[[ $status -eq 0 ]] && grep -q "MEV 套利（以太坊主网）：执行合约 0x00000000000000000000000000000000004d4556，利润收款 0x000000000000000000000000000000000000b0b0，热钱包 0x[0-9a-f]\{40\}，节点 eth.example.invalid" "$tmp/out" && grep -q "，MEV 套利（以太坊主网，执行合约 0x0000…4556，热钱包 0x" "$tmp/out" && [[ "$(mev_field "$TP_CONF_DIR/config.json" executor)" == 0x00000000000000000000000000000000004d4556 && "$(mev_field "$TP_CONF_DIR/secrets.json" rpcUrl)" == "$mev_rpc" && "$(mev_field "$TP_CONF_DIR/secrets.json" privateKey)" == "$mev_key" ]]'
 check '私钥与节点地址只在密钥文件里，两个文件仍为 600' '! grep -q "${mev_key#0x}\|rpc-key-secret" "$tmp/out" "$TP_CONF_DIR/config.json" && [[ "$(stat -c %a "$TP_CONF_DIR/config.json")" == 600 && "$(stat -c %a "$TP_CONF_DIR/secrets.json")" == 600 ]]'
 check '开启 MEV 不动其余配置' '[[ "$("$TP_NODE_BIN" -e "const f = p => { const v = JSON.parse(require(\"fs\").readFileSync(p, \"utf8\")); delete v.mev; return JSON.stringify(v); }; process.stdout.write(String(f(process.argv[1]) === f(process.argv[2]) && f(process.argv[3]) === f(process.argv[4])))" "$tmp/config.before" "$TP_CONF_DIR/config.json" "$tmp/secrets.before" "$TP_CONF_DIR/secrets.json")" == true ]]'
 printf '%s\n\n%s\n' "$mev_rpc" "$mev_key" | run --package "$tmp/a" --set-mev --mev-stdin --mev-executor "$mev_executor" --mev-owner "$mev_owner" && status=0 || status=$?
@@ -632,6 +639,40 @@ TP_RELEASE_BASE=https://127.0.0.1:9/none run --unset-mev && status=0 || status=$
 check '--unset-mev 去掉地址、节点与私钥，配置回到开启前' '[[ $status -eq 0 ]] && grep -q "MEV 套利已关闭" "$tmp/out" && ! grep -q "，MEV 套利（" "$tmp/out" && ! grep -q "\"mev\"" "$TP_CONF_DIR/config.json" "$TP_CONF_DIR/secrets.json" && [[ "$("$TP_NODE_BIN" -e "const f = p => JSON.stringify(JSON.parse(require(\"fs\").readFileSync(p, \"utf8\"))); process.stdout.write(String(f(process.argv[1]) === f(process.argv[2]) && f(process.argv[3]) === f(process.argv[4])))" "$tmp/config.before" "$TP_CONF_DIR/config.json" "$tmp/secrets.before" "$TP_CONF_DIR/secrets.json")" == true ]]'
 run --package "$tmp/a" --unset-mev && status=0 || status=$?
 check '重复关闭 MEV 不改动配置' '[[ $status -eq 0 ]] && grep -q "MEV 套利本来就没有开启，配置未改动" "$tmp/out"'
+# Dual-plane remote MEV Worker (--set-mev-remote, zero privateKey on main host) and standalone install-mev-worker.sh.
+mev_token=mev_ctrl_token_abcdefghijklmnopqrstuvwxyz0123456789
+run --package "$tmp/a" --set-mev-remote --mev-token-stdin </dev/null && status=0 || status=$?
+check '--set-mev-remote 缺 --mev-worker-url 被拒' '[[ $status -ne 0 ]] && grep -q "须给出 --mev-worker-url" "$tmp/out"'
+run --package "$tmp/a" --set-mev --set-mev-remote --mev-worker-url https://100.64.0.9:4735 --mev-executor "$mev_executor" --mev-owner "$mev_owner" </dev/null && status=0 || status=$?
+check '--set-mev 与 --set-mev-remote 不能同用' '[[ $status -ne 0 ]] && grep -q "只能用一个" "$tmp/out"'
+printf 'short-tok\n' | run --package "$tmp/a" --set-mev-remote --mev-worker-url https://100.64.0.9:4735 --mev-token-stdin && status=0 || status=$?
+check '过短控制令牌被拒且不回显' '[[ $status -ne 0 ]] && ! grep -q "short-tok" "$tmp/out" && cmp -s "$tmp/config.before" "$TP_CONF_DIR/config.json"'
+printf '%s\n' "$mev_token" | run --package "$tmp/c" --set-mev-remote --mev-worker-url https://100.64.0.9:4735 --mev-token-stdin && status=0 || status=$?
+check '--set-mev-remote 配置检查失败时恢复双文件' '[[ $status -ne 0 ]] && grep -q "已恢复设置 MEV 套利前的配置文件" "$tmp/out" && cmp -s "$tmp/config.before" "$TP_CONF_DIR/config.json" && cmp -s "$tmp/secrets.before" "$TP_CONF_DIR/secrets.json"'
+printf '%s\n' "$mev_token" | run --package "$tmp/a" --set-mev-remote --mev-worker-url https://100.64.0.9:4735 --mev-worker-id hetzner-reth-01 --mev-token-stdin && status=0 || status=$?
+check '--set-mev-remote 写入远端节点配置与控制令牌（主平台零私钥）' '[[ $status -eq 0 ]] && grep -q "MEV 套利（以太坊主网远端节点（hetzner-reth-01））：控制地址 100.64.0.9:4735（主平台零私钥）" "$tmp/out" && ! grep -q "$mev_token" "$tmp/out" "$TP_CONF_DIR/config.json" && [[ "$(mev_field "$TP_CONF_DIR/config.json" mode)" == remote && "$(mev_field "$TP_CONF_DIR/secrets.json" controlToken)" == "$mev_token" && -z "$(mev_field "$TP_CONF_DIR/secrets.json" privateKey)" ]]'
+printf '\n' | TP_RELEASE_BASE=https://127.0.0.1:9/none run --set-mev-remote --mev-worker-url https://100.64.0.9:4735 --mev-worker-id hetzner-reth-01 --mev-token-stdin && status=0 || status=$?
+check '重复 --set-mev-remote 空行沿用令牌、不联网且无变化' '[[ $status -eq 0 ]] && grep -q "与现有配置相同，未改动" "$tmp/out" && grep -q "程序包（未变化）" "$tmp/out"'
+TP_RELEASE_BASE=https://127.0.0.1:9/none run --unset-mev && status=0 || status=$?
+check '--unset-mev 清除远端 MEV 配置并回到开启前' '[[ $status -eq 0 ]] && ! grep -q "\"mev\"" "$TP_CONF_DIR/config.json" "$TP_CONF_DIR/secrets.json"'
+check 'install-mev-worker.sh 语法正确' 'bash -n "$root/deploy/install-mev-worker.sh"'
+mw_app="$tmp/mw-opt" mw_etc="$tmp/mw-etc" mw_var="$tmp/mw-var" mw_unit="$tmp/mw.service"
+printf '%s\n\n' "$mev_key" | MEV_WORKER_APP_DIR="$mw_app" MEV_WORKER_CONF_DIR="$mw_etc" MEV_WORKER_DATA_DIR="$mw_var" MEV_WORKER_UNIT_FILE="$mw_unit" \
+  bash "$root/deploy/install-mev-worker.sh" --package "$tmp/a" --owner "$mev_owner" --rpc-url "$mev_rpc" --worker-id node-01 --reth-group reth --key-stdin >"$tmp/mw.out" 2>&1 && status=0 || status=$?
+check 'install-mev-worker.sh 首次安装生成 LoadCredential 单元与 0600 密钥（不回显私钥）' '[[ $status -eq 0 ]] && grep -q "LoadCredential=secrets:$mw_etc/secrets.json" "$mw_unit" && grep -q "SupplementaryGroups=reth" "$mw_unit" && [[ "$(stat -c %a "$mw_etc/secrets.json")" == 600 ]] && ! grep -q "${mev_key#0x}" "$tmp/mw.out" "$mw_unit" "$mw_etc/config.json"'
+MEV_WORKER_APP_DIR="$mw_app" MEV_WORKER_CONF_DIR="$mw_etc" MEV_WORKER_DATA_DIR="$mw_var" MEV_WORKER_UNIT_FILE="$mw_unit" \
+  bash "$root/deploy/install-mev-worker.sh" --package "$tmp/a" >"$tmp/mw2.out" 2>&1 && status=0 || status=$?
+check 'install-mev-worker.sh 重复执行无变化时增量跳过' '[[ $status -eq 0 ]] && grep -q "无变化" "$tmp/mw2.out"'
+printf 'bad-token\n' | MEV_WORKER_APP_DIR="$mw_app" MEV_WORKER_CONF_DIR="$mw_etc" MEV_WORKER_DATA_DIR="$mw_var" MEV_WORKER_UNIT_FILE="$mw_unit" \
+  bash "$root/deploy/install-mev-worker.sh" --package "$tmp/a" --control-token-stdin >"$tmp/mw-bad.out" 2>&1 && status=0 || status=$?
+check 'install-mev-worker.sh 校验失败时保留原密钥文件' '[[ $status -ne 0 ]] && ! grep -q "bad-token" "$mw_etc/secrets.json"'
+mw_token2=mev_ctrl_token_rotated_9876543210abcdefghijklmnopqrstuvwxyz
+printf '%s\n' "$mw_token2" | MEV_WORKER_APP_DIR="$mw_app" MEV_WORKER_CONF_DIR="$mw_etc" MEV_WORKER_DATA_DIR="$mw_var" MEV_WORKER_UNIT_FILE="$mw_unit" \
+  bash "$root/deploy/install-mev-worker.sh" --package "$tmp/a" --control-token-stdin >"$tmp/mw-rot.out" 2>&1 && status=0 || status=$?
+check 'install-mev-worker.sh --control-token-stdin 仅轮换令牌并保留私钥' '[[ $status -eq 0 ]] && grep -q "$mw_token2" "$mw_etc/secrets.json" && grep -q "$mev_key" "$mw_etc/secrets.json" && ! grep -q "$mw_token2" "$tmp/mw-rot.out"'
+MEV_WORKER_APP_DIR="$mw_app" MEV_WORKER_CONF_DIR="$mw_etc" MEV_WORKER_DATA_DIR="$mw_var" MEV_WORKER_UNIT_FILE="$mw_unit" \
+  bash "$root/deploy/install-mev-worker.sh" --uninstall >"$tmp/mw3.out" 2>&1 && status=0 || status=$?
+check 'install-mev-worker.sh --uninstall 移除服务与程序并保留配置与数据目录' '[[ $status -eq 0 && ! -e "$mw_unit" && ! -e "$mw_app" && -f "$mw_etc/secrets.json" && -d "$mw_var" ]]'
 fi
 
 if part_is 5; then

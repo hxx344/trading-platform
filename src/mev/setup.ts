@@ -1,24 +1,24 @@
-// 页面启用（docs/mev.md 第 6 节）：热钱包私钥、收款地址与节点地址由页面录入，存在数据目录的 mev-wallet.json
-// （服务账户 600，服务对 config.json 与密钥文件没有写权限）；执行合约由热钱包自己部署。
-// 这里的任何报错与返回值都不带私钥或节点地址原文。
+// 页面启用与独立 Builder 身份密钥管理（docs/mev.md）：
+// - 本机托管模式下热钱包私钥存在数据目录 mev-wallet.json（0600 原子替换）；
+// - 独立零余额 Flashbots Builder 身份私钥存在 mev-builder-id.json（0600 原子替换，绝不复用交易热钱包私钥）；
+// - 部署交易使用纯以太坊 L1 EIP-1559 估费（无 OP Stack GasPriceOracle）。
 import { closeSync, fsyncSync, openSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { keccak256 } from '../aster/eip712.ts';
 import { UUID } from '../contracts.ts';
-import { GAS_PRICE_ORACLE } from './chain.ts';
-import { AbiReader, addressOf, bytesOf, callData, concatBytes, hexOf, isAddress, lower, minimalBytes, quantity, rlpEncode, signTransaction, unsignedTransaction, type Eip1559Transaction } from './codec.ts';
+import { addressOf, bytesOf, hexOf, isAddress, lower, minimalBytes, quantity, rlpEncode, signTransaction, type Eip1559Transaction } from './codec.ts';
 import { deploymentData } from './deploy-data.ts';
 import { MevError } from './engine.ts';
-import { MIN_TIP_WEI } from './risk.ts';
 import type { RpcClient } from './rpc.ts';
 import { validRpcUrl } from '../service/mev-config.ts';
 
 export const WALLET_FILE = 'mev-wallet.json';
-/** 没填节点地址时用的 Base 官方公共节点：有限速，够启用与观察，实盘建议换成自己的。 */
-export const DEFAULT_RPC_URL = 'https://mainnet.base.org';
-/** 部署交易发出后多久还没上链，才允许在同一个 nonce 上加价重发。 */
+export const BUILDER_ID_FILE = 'mev-builder-id.json';
+/** 没填节点地址时的以太坊主网公共只读节点（有限速，仅够启用与观察；实盘请换自建 Reth 节点或专用主网 RPC）。 */
+export const DEFAULT_RPC_URL = 'https://ethereum-rpc.publicnode.com';
 export const REDEPLOY_AFTER_MS = 5 * 60_000;
+const DEPLOY_MIN_TIP_WEI = 1_000_000_000n; // 1 gwei
 
 interface DeployTransaction { nonce: number; hash: string; maxFeePerGas: string; maxPriorityFeePerGas: string; at: number; requestId?: string }
 export interface PendingDeploy extends DeployTransaction { previous?: DeployTransaction }
@@ -31,11 +31,10 @@ export interface DeploymentCheck {
 }
 export interface MevWallet {
   privateKey: string;
-  /** 利润收款地址，也是执行合约的 owner。 */
   owner: string;
-  /** 没有就用 DEFAULT_RPC_URL。 */
   rpcUrl?: string;
-  /** 部署完成并核对过代码后才有。 */
+  wsUrl?: string;
+  ipcPath?: string;
   executor?: string;
   deploy?: PendingDeploy;
   stagedDeploy?: PendingDeploy;
@@ -48,12 +47,12 @@ const validTransaction = (value: unknown): boolean => {
   const tx = value as Record<string, unknown>;
   return Number.isSafeInteger(tx.nonce) && typeof tx.hash === 'string'
     && typeof tx.maxFeePerGas === 'string' && typeof tx.maxPriorityFeePerGas === 'string' && Number.isFinite(tx.at)
-    && (tx.requestId === undefined || typeof tx.requestId === 'string' && UUID.test(tx.requestId));
+    && (tx.requestId === undefined || (typeof tx.requestId === 'string' && UUID.test(tx.requestId)));
 };
 const validPending = (value: unknown): boolean => {
   if (!validTransaction(value)) return false;
   const { previous, nonce } = value as PendingDeploy;
-  return previous === undefined || validTransaction(previous) && previous.nonce === nonce;
+  return previous === undefined || (validTransaction(previous) && previous.nonce === nonce);
 };
 const validDeploymentSend = (value: unknown): boolean => {
   if (!value || typeof value !== 'object') return false;
@@ -81,7 +80,6 @@ const validWallet = (value: unknown): value is MevWallet => {
     && (raw.deploymentChecks === undefined || (Array.isArray(raw.deploymentChecks) && raw.deploymentChecks.every(validDeploymentCheck)));
 };
 
-/** 没有文件返回 null；读不懂时抛错（不带文件内容）。 */
 export function readWallet(dir: string): MevWallet | null {
   let text: string;
   try { text = readFileSync(join(dir, WALLET_FILE), 'utf8'); } catch (error) {
@@ -94,49 +92,77 @@ export function readWallet(dir: string): MevWallet | null {
   return value;
 }
 
-/** 写钱包文件中途被杀会留下带私钥的临时文件：启动时与移除时清掉。 */
 export function cleanWalletTemps(dir: string): void {
   let names: string[];
   try { names = readdirSync(dir); } catch { return; }
-  for (const name of names) if (name.startsWith(`${WALLET_FILE}.`) && name.endsWith('.tmp')) rmSync(join(dir, name), { force: true });
+  for (const name of names) {
+    if ((name.startsWith(`${WALLET_FILE}.`) || name.startsWith(`${BUILDER_ID_FILE}.`)) && name.endsWith('.tmp')) {
+      rmSync(join(dir, name), { force: true });
+    }
+  }
 }
 
-/** 先写临时文件（落盘）再改名：中途断电或被杀时，钱包文件要么是旧内容要么是新内容。 */
-export function writeWallet(dir: string, wallet: MevWallet): void {
-  const file = join(dir, WALLET_FILE), temp = `${file}.${randomBytes(6).toString('hex')}.tmp`;
+function writeSecretAtomic(file: string, content: string): void {
+  const temp = `${file}.${randomBytes(6).toString('hex')}.tmp`;
   try {
     const handle = openSync(temp, 'wx', 0o600);
-    try { writeSync(handle, `${JSON.stringify(wallet)}\n`); fsyncSync(handle); } finally { closeSync(handle); }
+    try { writeSync(handle, content); fsyncSync(handle); } finally { closeSync(handle); }
     renameSync(temp, file);
   } catch (error) {
     rmSync(temp, { force: true });
-    throw new Error(`写不了 ${WALLET_FILE}：${(error as NodeJS.ErrnoException).code ?? '未知错误'}`);
+    throw new Error(`写不了密钥文件：${(error as NodeJS.ErrnoException).code ?? '未知错误'}`);
   }
+}
+
+export function writeWallet(dir: string, wallet: MevWallet): void {
+  writeSecretAtomic(join(dir, WALLET_FILE), `${JSON.stringify(wallet)}\n`);
 }
 
 export function removeWallet(dir: string): void { rmSync(join(dir, WALLET_FILE), { force: true }); cleanWalletTemps(dir); }
 
-/** 移除热钱包时留下的合约地址（不含私钥）：同一把私钥与收款地址重新录入时先核对它，不受「最近几个 nonce」的限制。 */
+/** 读取或原子生成独立零余额 Flashbots Builder 身份私钥（严禁与 operator 热钱包相同）。 */
+export function ensureBuilderIdentityKey(dir: string, operatorAddress?: string): string {
+  const file = join(dir, BUILDER_ID_FILE);
+  try {
+    const parsed = JSON.parse(readFileSync(file, 'utf8')) as { privateKey?: unknown };
+    if (typeof parsed?.privateKey === 'string' && /^0x[0-9a-fA-F]{64}$/.test(parsed.privateKey)) {
+      const addr = addressOf(parsed.privateKey);
+      if (!operatorAddress || addr !== lower(operatorAddress)) return parsed.privateKey;
+    }
+  } catch { /* 生成新身份密钥 */ }
+  for (let i = 0; i < 8; i++) {
+    const candidate = '0x' + randomBytes(32).toString('hex');
+    try {
+      const addr = addressOf(candidate);
+      if (!operatorAddress || addr !== lower(operatorAddress)) {
+        try { writeSecretAtomic(file, `${JSON.stringify({ privateKey: candidate })}\n`); } catch { /* 只读或临时目录退回内存密钥 */ }
+        return candidate;
+      }
+    } catch { /* 重试 */ }
+  }
+  throw new Error('生成 Flashbots Builder 身份私钥失败');
+}
+
 export const KNOWN_FILE = 'mev-contract.json';
 export interface KnownContract { operator: string; owner: string; executor: string }
 export function readKnown(dir: string): KnownContract | null {
   try {
     const value = JSON.parse(readFileSync(join(dir, KNOWN_FILE), 'utf8')) as Record<string, unknown>;
-    return isAddress(value.operator) && isAddress(value.owner) && isAddress(value.executor) ? { operator: lower(value.operator), owner: lower(value.owner), executor: lower(value.executor) } : null;
+    return isAddress(value.operator) && isAddress(value.owner) && isAddress(value.executor)
+      ? { operator: lower(value.operator), owner: lower(value.owner), executor: lower(value.executor) }
+      : null;
   } catch { return null; }
 }
 export function writeKnown(dir: string, known: KnownContract): void {
-  try { writeFileSync(join(dir, KNOWN_FILE), `${JSON.stringify(known)}\n`, { mode: 0o600 }); } catch { /* 只是省一次部署费用的线索，写不了不影响移除 */ }
+  try { writeFileSync(join(dir, KNOWN_FILE), `${JSON.stringify(known)}\n`, { mode: 0o600 }); } catch { /* 忽略 */ }
 }
 
-/** CREATE 部署出的合约地址只由发送方与 nonce 决定：同一个 nonce 上不论哪一笔部署交易上链，地址都是它。 */
 export function contractAddress(sender: string, nonce: number): string {
   return hexOf(keccak256(rlpEncode([bytesOf(lower(sender)), minimalBytes(BigInt(nonce))])).subarray(12));
 }
 
 export interface SetupInput { privateKey: string; owner: string; rpcUrl?: string }
 
-/** 页面提交的启用表单。`others` 是本服务其他用途的钱包地址：热钱包必须专用。 */
 export function parseSetup(body: unknown, others: readonly string[]): SetupInput {
   const raw = body && typeof body === 'object' && !Array.isArray(body) ? body as Record<string, unknown> : {};
   const key = typeof raw.privateKey === 'string' ? raw.privateKey.trim() : '';
@@ -154,7 +180,6 @@ export function parseSetup(body: unknown, others: readonly string[]): SetupInput
   return { privateKey, owner: lower(owner), ...(rpcUrl ? { rpcUrl } : {}) };
 }
 
-/** 空表示用默认公共节点。 */
 export function parseRpcUrl(value: unknown): string | undefined {
   if (value === undefined || value === null || (typeof value === 'string' && !value.trim())) return undefined;
   const text = typeof value === 'string' ? value.trim() : value;
@@ -166,7 +191,7 @@ export const rpcHost = (url: string): string => { try { return new URL(url).host
 
 export interface DeployPlan { tx: Eip1559Transaction; costWei: bigint; balance: bigint; nonce: number }
 
-/** 估出部署交易的 gas 与费用上限；`floor` 是同一个 nonce 上已发过的那一笔，替换时两项费用各加 25% 以上。 */
+/** 以太坊主网纯 L1 部署交易测算（无 OP Stack L1 数据费）。 */
 export async function planDeployment(rpc: RpcClient, wallet: MevWallet, chainId: bigint, floor?: PendingDeploy): Promise<DeployPlan> {
   const operator = addressOf(wallet.privateKey), data = deploymentData(wallet.owner, operator);
   const first = await rpc.batch([
@@ -175,22 +200,32 @@ export async function planDeployment(rpc: RpcClient, wallet: MevWallet, chainId:
     { method: 'eth_getBalance', params: [operator, 'latest'] },
     { method: 'eth_estimateGas', params: [{ from: operator, data }] },
   ]);
-  const value = (index: number): unknown => { const entry = first[index]!; if (!entry.ok) throw new MevError(502, 'rpc', index === 3 ? '节点估不出部署的 gas（余额可能不足）' : '读取链上状态失败'); return entry.result; };
+  const value = (index: number): unknown => {
+    const entry = first[index]!;
+    if (!entry.ok) throw new MevError(502, 'rpc', index === 3 ? '节点估不出部署的 gas（余额可能不足）' : '读取链上状态失败');
+    return entry.result;
+  };
   const block = value(0) as { baseFeePerGas?: unknown } | null;
   if (!block || typeof block !== 'object') throw new MevError(502, 'rpc', '节点没有返回最新区块');
   const baseFee = quantity(block.baseFeePerGas), nonce = Number(quantity(value(1))), balance = quantity(value(2));
   const bump = (text: string): bigint => BigInt(text) * 5n / 4n + 1n;
-  let maxPriorityFeePerGas = MIN_TIP_WEI, maxFeePerGas = baseFee * 3n + maxPriorityFeePerGas;
+  let maxPriorityFeePerGas = DEPLOY_MIN_TIP_WEI;
+  let maxFeePerGas = baseFee * 2n + maxPriorityFeePerGas + 2_000_000_000n;
   if (floor && floor.nonce === nonce) {
     if (maxPriorityFeePerGas < bump(floor.maxPriorityFeePerGas)) maxPriorityFeePerGas = bump(floor.maxPriorityFeePerGas);
     if (maxFeePerGas < bump(floor.maxFeePerGas)) maxFeePerGas = bump(floor.maxFeePerGas);
   }
-  const tx: Eip1559Transaction = { chainId, nonce: BigInt(nonce), maxPriorityFeePerGas, maxFeePerGas, gasLimit: quantity(value(3)) * 12n / 10n, to: null, value: 0n, data };
-  // L1 数据费按带 65 字节占位签名的交易体估；部署数据有十几 KB，这一项通常比 L2 gas 大。
-  const shaped = concatBytes(unsignedTransaction(tx), new Uint8Array(65).fill(0xff));
-  const l1 = await rpc.request('eth_call', [{ to: GAS_PRICE_ORACLE, data: callData('getL1Fee(bytes)', ['bytes'], [hexOf(shaped)]) }, 'latest']);
-  const l1Fee = new AbiReader(String(l1)).uint(0);
-  return { tx, costWei: tx.gasLimit * maxFeePerGas + l1Fee * 2n, balance, nonce };
+  const tx: Eip1559Transaction = {
+    chainId,
+    nonce: BigInt(nonce),
+    maxPriorityFeePerGas,
+    maxFeePerGas,
+    gasLimit: quantity(value(3)) * 12n / 10n,
+    to: null,
+    value: 0n,
+    data,
+  };
+  return { tx, costWei: tx.gasLimit * maxFeePerGas, balance, nonce };
 }
 
 export const signDeployment = (plan: DeployPlan, privateKey: string): { raw: string; hash: string } => signTransaction(plan.tx, privateKey);

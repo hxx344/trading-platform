@@ -3,38 +3,68 @@
 // 此时页面不能改）。模块自行保存交易库、停止补记和页面钱包，打不开库或节点不通都不影响执行服务本身；
 // 引擎启动后是观察模式，实盘只能从页面开始，重启后回到观察模式。
 import { join } from 'node:path';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { UUID, text } from '../contracts.ts';
 import { domainRequest, openDomainRequestJournal, preflightRefusal, type DomainRequestEditor } from './domain-request-journal.ts';
 import { mevStopReceipts } from './mev-stop-receipts.ts';
 import type { TradeRequestResolution } from '../trade-request.ts';
-import { BASE_CHAIN_ID } from '../mev/chain.ts';
+import { ETH_CHAIN_ID } from '../mev/chain.ts';
 import { AbiReader, addressOf, quantity, selector } from '../mev/codec.ts';
 import { createMevEngine, expectedRuntimeCode, MevError, type MevEngine, type MevEngineOptions } from '../mev/engine.ts';
 import { SettingsError, weiToEth } from '../mev/risk.ts';
 import { createRpc, RpcError, type FetchLike, type RpcClient } from '../mev/rpc.ts';
-import { cleanWalletTemps, contractAddress, DEFAULT_RPC_URL, parseRpcUrl, parseSetup, planDeployment, readKnown, readWallet, REDEPLOY_AFTER_MS, removeWallet, rpcHost, signDeployment, WALLET_FILE, writeKnown, writeWallet, type DeploymentCheck, type DeploymentSendEvidence, type MevWallet, type PendingDeploy } from '../mev/setup.ts';
+import { cleanWalletTemps, contractAddress, DEFAULT_RPC_URL, ensureBuilderIdentityKey, parseRpcUrl, parseSetup, planDeployment, readKnown, readWallet, REDEPLOY_AFTER_MS, removeWallet, rpcHost, signDeployment, WALLET_FILE, writeKnown, writeWallet, type DeploymentCheck, type DeploymentSendEvidence, type MevWallet, type PendingDeploy } from '../mev/setup.ts';
 import { MEV_FILE, openMevStore } from '../mev/store.ts';
 import type { MevSetupView } from '../mev/views.ts';
-import type { MevSecrets, MevServiceConfig } from './mev-config.ts';
+import { createIpcRpc } from '../eth/node-stream.ts';
+import { isRemoteMevConfig, isRemoteMevSecrets, type MevLocalConfig, type MevLocalSecrets, type MevSecrets, type MevServiceConfig } from './mev-config.ts';
+import { openRemoteMev } from './mev-remote.ts';
 
-/** 离线测试可替换节点传输、时钟与签名入口。 */
-export interface MevOptions { fetchImpl?: FetchLike; now?: () => number; pollMs?: number; sign?: MevEngineOptions['sign'] }
+/** 离线测试与远端 Worker 可注入传输、时钟、节点实时流和身份参数。 */
+export interface MevOptions {
+  fetchImpl?: FetchLike;
+  now?: () => number;
+  pollMs?: number;
+  sign?: MevEngineOptions['sign'];
+  wsUrl?: string;
+  ipcPath?: string;
+  mevShareSseUrl?: string;
+  mevShareRelayUrl?: string;
+  workerMode?: 'local' | 'remote';
+  workerId?: string | null;
+  instanceId?: string;
+}
+/** 独立 Worker 未预先指定执行合约时的内存凭据入口（私钥绝不落盘到 dataDir，仅持久化非敏感部署状态）。 */
+export interface MevWorkerPendingSource {
+  owner: string;
+  privateKey: string;
+  rpcUrl?: string;
+  sendRpcUrl?: string;
+  wsUrl?: string;
+  ipcPath?: string;
+}
+
 /** 运维文件里的 `mev`（两处都有才算）与本服务其他用途的钱包地址（热钱包必须专用）。 */
-export interface MevSource { config?: MevServiceConfig | undefined; secrets?: MevSecrets | undefined; others?: readonly string[] | (() => readonly string[]) }
+export interface MevSource {
+  config?: MevServiceConfig | undefined;
+  secrets?: MevSecrets | undefined;
+  workerPending?: MevWorkerPendingSource | undefined;
+  others?: readonly string[] | (() => readonly string[]);
+}
 interface Hooks { log: (line: string) => void; notify: (key: string, text: string) => unknown }
 interface LoopContext { stopped(): boolean; pause(ms: number): Promise<void> }
 
 export interface MevViews {
   state(): unknown;
-  settings(body: unknown): unknown;
+  settings(body: unknown): unknown | Promise<unknown>;
   start(body: unknown, subject?: string): Promise<unknown>;
-  stop(body?: unknown, subject?: string): unknown;
+  stop(body?: unknown, subject?: string): unknown | Promise<unknown>;
   tokens(body: unknown): Promise<unknown>;
   setup(body: unknown): Promise<unknown>;
   deploy(body: unknown, subject?: string): Promise<unknown>;
-  tradeRequestStatus?(operation: string, requestId: string, subject: string): TradeRequestResolution;
+  tradeRequestStatus?(operation: string, requestId: string, subject: string): TradeRequestResolution | Promise<TradeRequestResolution>;
   reset(body: unknown): unknown;
   rpc(body: unknown): unknown;
   failure(error: unknown): { status: number; body: { code: string; message: string }; internal: boolean };
@@ -58,15 +88,96 @@ const HASH = /^0x[0-9a-f]{64}$/i;
 const explicitlyRejected = (error: RpcError): boolean => error.code === -32601 || error.code === -32602
   || /^(?:insufficient funds|intrinsic gas too low|invalid sender|max fee per gas less than block base fee)\b/i.test(error.message);
 
+const WORKER_DEPLOY_FILE = 'mev-worker-deploy.json';
+
+interface WorkerDeployState {
+  operator: string;
+  owner: string;
+  executor?: string;
+  deploy?: PendingDeploy;
+  stagedDeploy?: PendingDeploy;
+  deploymentSend?: DeploymentSendEvidence;
+  deploymentChecks?: DeploymentCheck[];
+}
+
+function readWorkerDeployState(dir: string, operator: string, owner: string): Partial<WorkerDeployState> {
+  const file = join(dir, WORKER_DEPLOY_FILE);
+  if (!existsSync(file)) return {};
+  const parsed = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>;
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+  if (parsed.operator !== operator || parsed.owner !== owner) return {};
+  return {
+    ...(typeof parsed.executor === 'string' ? { executor: parsed.executor } : {}),
+    ...(parsed.deploy && typeof parsed.deploy === 'object' ? { deploy: parsed.deploy as PendingDeploy } : {}),
+    ...(parsed.stagedDeploy && typeof parsed.stagedDeploy === 'object' ? { stagedDeploy: parsed.stagedDeploy as PendingDeploy } : {}),
+    ...(parsed.deploymentSend && typeof parsed.deploymentSend === 'object' ? { deploymentSend: parsed.deploymentSend as DeploymentSendEvidence } : {}),
+    ...(Array.isArray(parsed.deploymentChecks) ? { deploymentChecks: parsed.deploymentChecks as DeploymentCheck[] } : {}),
+  };
+}
+
+function writeWorkerDeployState(dir: string, wallet: MevWallet): void {
+  const file = join(dir, WORKER_DEPLOY_FILE);
+  const tmp = `${file}.tmp.${randomUUID()}`;
+  const state: WorkerDeployState = {
+    operator: addressOf(wallet.privateKey),
+    owner: wallet.owner,
+    ...(wallet.executor ? { executor: wallet.executor } : {}),
+    ...(wallet.deploy ? { deploy: wallet.deploy } : {}),
+    ...(wallet.stagedDeploy ? { stagedDeploy: wallet.stagedDeploy } : {}),
+    ...(wallet.deploymentSend ? { deploymentSend: wallet.deploymentSend } : {}),
+    ...(wallet.deploymentChecks?.length ? { deploymentChecks: wallet.deploymentChecks } : {}),
+  };
+  try {
+    writeFileSync(tmp, `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 });
+    renameSync(tmp, file);
+  } catch (err) {
+    try { rmSync(tmp, { force: true }); } catch { /* ignore */ }
+    throw err;
+  }
+}
+
 export function openMev(source: MevSource, dir: string, options: MevOptions, hooks: Hooks): MevManager {
+  // 目标生产形态：主平台只做观察与策略调度，全部链上模拟/签名/发单委托给远端节点机上的 mev-worker（主平台零私钥）
+  if (isRemoteMevConfig(source.config) && isRemoteMevSecrets(source.secrets)) {
+    return openRemoteMev({
+      config: source.config,
+      secrets: source.secrets,
+      fetchImpl: options.fetchImpl,
+      now: options.now,
+      pollMs: options.pollMs,
+      log: hooks.log,
+      notify: hooks.notify,
+    });
+  }
+
   const now = options.now ?? Date.now;
   const resolveOthers = (): readonly string[] => (typeof source.others === 'function' ? source.others() : (source.others ?? []));
-  const managed = source.config && source.secrets ? { config: source.config, secrets: source.secrets } : null;
+  const managed: { config: MevLocalConfig; secrets: MevLocalSecrets } | null =
+    source.config && source.secrets && !isRemoteMevConfig(source.config) && !isRemoteMevSecrets(source.secrets)
+      ? { config: source.config, secrets: source.secrets }
+      : null;
+  const workerPending = !managed ? (source.workerPending ?? null) : null;
   const say = (key: string, text: string) => { try { hooks.notify(key, text); } catch { /* 通知失败不影响模块 */ } };
 
   let wallet: MevWallet | null = null, error: string | null = null;
   cleanWalletTemps(dir);
-  if (!managed) try { wallet = readWallet(dir); } catch (cause) { error = errorText(cause); hooks.log(`mev: ${error}，模块等待在页面重新录入`); }
+  if (workerPending) {
+    // L211：独立 Worker 私钥仅由 LoadCredential 内存持有，绝不写入 dataDir/mev-wallet.json；
+    // 节点配置（rpcUrl/sendRpcUrl/wsUrl/ipcPath）每次重启均以 /etc/mev-worker/config.json 为准。
+    let persisted: Partial<WorkerDeployState> = {};
+    try { persisted = readWorkerDeployState(dir, addressOf(workerPending.privateKey), workerPending.owner); }
+    catch (cause) { error = `读取 Worker 部署状态失败：${errorText(cause)}`; hooks.log(`mev: ${error}`); }
+    wallet = {
+      privateKey: workerPending.privateKey,
+      owner: workerPending.owner,
+      ...(workerPending.rpcUrl ? { rpcUrl: workerPending.rpcUrl } : {}),
+      ...(workerPending.wsUrl ? { wsUrl: workerPending.wsUrl } : {}),
+      ...(workerPending.ipcPath ? { ipcPath: workerPending.ipcPath } : {}),
+      ...persisted,
+    };
+  } else if (!managed) {
+    try { wallet = readWallet(dir); } catch (cause) { error = errorText(cause); hooks.log(`mev: ${error}，模块等待在页面重新录入`); }
+  }
   // 专用钱包的检查在录入时做过；之后新增的账户若与热钱包相同，这里不再采用它。
   if (wallet && resolveOthers().some(address => address.toLowerCase() === addressOf(wallet!.privateKey))) {
     wallet = null; error = '已录入的热钱包与本平台的某个账户共用同一个钱包，未采用；请录入一个专用的热钱包';
@@ -166,9 +277,17 @@ export function openMev(source: MevSource, dir: string, options: MevOptions, hoo
     engine?.quiesce(); engine = null;
     chain = null; rpcError = null; missing = 0; scannedAt = null;
     if (managed) {
-      rpc = createRpc({ url: managed.secrets.rpcUrl, ...transport() });
+      const ipc = options.ipcPath ?? managed.config.ipcPath;
+      rpc = ipc ? createIpcRpc({ ipcPath: ipc, signal: abort.signal }) : createRpc({ url: managed.secrets.rpcUrl, ...transport() });
       sendRpc = managed.secrets.sendRpcUrl ? createRpc({ url: managed.secrets.sendRpcUrl, ...transport() }) : rpc;
-    } else if (wallet) { rpc = sendRpc = createRpc({ url: wallet.rpcUrl ?? DEFAULT_RPC_URL, ...transport() }); }
+    } else if (workerPending && wallet) {
+      const ipc = options.ipcPath ?? workerPending.ipcPath;
+      rpc = ipc ? createIpcRpc({ ipcPath: ipc, signal: abort.signal }) : createRpc({ url: workerPending.rpcUrl ?? DEFAULT_RPC_URL, ...transport() });
+      sendRpc = workerPending.sendRpcUrl ? createRpc({ url: workerPending.sendRpcUrl, ...transport() }) : rpc;
+    } else if (wallet) {
+      const ipc = options.ipcPath ?? wallet.ipcPath;
+      rpc = sendRpc = ipc ? createIpcRpc({ ipcPath: ipc, signal: abort.signal }) : createRpc({ url: wallet.rpcUrl ?? DEFAULT_RPC_URL, ...transport() });
+    }
     else rpc = sendRpc = null;
   }
   connect();
@@ -179,12 +298,14 @@ export function openMev(source: MevSource, dir: string, options: MevOptions, hoo
   const operator = (): string | null => managed ? addressOf(managed.secrets.privateKey) : wallet ? addressOf(wallet.privateKey) : null;
 
   function setupView(): MevSetupView {
-    const url = managed ? managed.secrets.rpcUrl : wallet ? wallet.rpcUrl ?? DEFAULT_RPC_URL : null, address = operator();
+    const url = managed ? managed.secrets.rpcUrl : workerPending ? workerPending.rpcUrl ?? null : wallet ? wallet.rpcUrl ?? DEFAULT_RPC_URL : null;
+    const address = operator();
     const deploy = !managed && wallet?.deploy && address ? { hash: wallet.deploy.hash, nonce: wallet.deploy.nonce, at: wallet.deploy.at, address: contractAddress(address, wallet.deploy.nonce) } : null;
     return {
       stage: identity() ? 'ready' : !wallet ? 'none' : deploy ? 'deploying' : 'wallet',
-      managed: !!managed, operator: address, owner: managed ? managed.config.owner : wallet?.owner ?? null,
-      rpcHost: url ? rpcHost(url) : null, defaultRpc: !managed && !!wallet && wallet.rpcUrl === undefined,
+      managed: Boolean(managed || workerPending), operator: address, owner: managed ? managed.config.owner : wallet?.owner ?? null,
+      rpcHost: url ? rpcHost(url) : (workerPending?.ipcPath ? 'local-ipc' : null),
+      defaultRpc: !managed && !workerPending && !!wallet && wallet.rpcUrl === undefined,
       wallet: chain, rpcError, deploy, error, checkedAt: now(),
     };
   }
@@ -196,6 +317,12 @@ export function openMev(source: MevSource, dir: string, options: MevOptions, hoo
   };
   const notLive = (): void => { if (engine?.isLive()) throw new MevError(409, 'live', '实盘进行中，先停止实盘'); };
   const save = (next: MevWallet | null): void => {
+    if (workerPending) {
+      if (!next) throw new MevError(409, 'managed', '独立 Worker 热钱包由节点机 LoadCredential 托管，不可移除');
+      try { writeWorkerDeployState(dir, next); } catch (cause) { throw new MevError(500, 'storage', errorText(cause)); }
+      wallet = next;
+      return;
+    }
     try { if (next) writeWallet(dir, next); else removeWallet(dir); } catch (cause) { throw new MevError(500, 'storage', errorText(cause)); }
     wallet = next;
   };
@@ -302,8 +429,19 @@ export function openMev(source: MevSource, dir: string, options: MevOptions, hoo
     try {
       const store = openMevStore(join(dir, MEV_FILE));
       try {
+        const opAddr = addressOf(current.privateKey);
+        const identityPrivateKey = ensureBuilderIdentityKey(dir, opAddr);
         const created = createMevEngine({
-          store, rpc, sendRpc, chainId: BASE_CHAIN_ID, ...current, log: hooks.log, notify: hooks.notify,
+          store, rpc, sendRpc, chainId: ETH_CHAIN_ID, ...current, identityPrivateKey,
+          ipcPath: options.ipcPath ?? managed?.config.ipcPath ?? wallet?.ipcPath,
+          wsUrl: options.wsUrl ?? managed?.config.wsUrl ?? wallet?.wsUrl,
+          mevShareSseUrl: options.mevShareSseUrl,
+          mevShareRelayUrl: options.mevShareRelayUrl,
+          fetchImpl: options.fetchImpl,
+          workerMode: options.workerMode ?? 'local',
+          workerId: options.workerId ?? null,
+          instanceId: options.instanceId,
+          log: hooks.log, notify: hooks.notify,
           ...(options.now ? { now: options.now } : {}), ...(options.pollMs === undefined ? {} : { pollMs: options.pollMs }),
           sign: options.sign,
         });
@@ -354,7 +492,7 @@ export function openMev(source: MevSource, dir: string, options: MevOptions, hoo
     const at = generation, client = sendRpc;
     try {
       let plan;
-      try { plan = await planDeployment(rpc, before, BASE_CHAIN_ID, before.deploy); } catch (cause) {
+      try { plan = await planDeployment(rpc, before, ETH_CHAIN_ID, before.deploy); } catch (cause) {
         if (cause instanceof MevError) throw cause;
         if (at !== generation) throw new MevError(409, 'stale', '热钱包或节点刚被修改，刷新后重试');
         throw new MevError(502, 'rpc', `读取链上状态失败：${errorText(cause)}`);
@@ -374,7 +512,7 @@ export function openMev(source: MevSource, dir: string, options: MevOptions, hoo
           return state();
         }
       }
-      if (plan.balance < plan.costWei) throw new MevError(409, 'low_balance', `热钱包余额 ${weiToEth(plan.balance).toFixed(6)} ETH 不够部署：按费用上限需要约 ${weiToEth(plan.costWei).toFixed(6)} ETH。给热钱包转入 ETH（Base 链）后重试`);
+      if (plan.balance < plan.costWei) throw new MevError(409, 'low_balance', `热钱包余额 ${weiToEth(plan.balance).toFixed(6)} ETH 不够部署：按费用上限需要约 ${weiToEth(plan.costWei).toFixed(6)} ETH。给热钱包转入 ETH（以太坊主网）后重试`);
       if (shut) throw new MevError(503, 'stopping', '服务正在停止');
       const signed = signDeployment(plan, before.privateKey), priorError = error;
       // 先落盘再发送：发送结果不明时，重启后仍知道该去哪个地址核对。同一个 nonce 上不论哪一笔上链，合约地址都一样。
@@ -517,7 +655,7 @@ export function openMev(source: MevSource, dir: string, options: MevOptions, hoo
     },
     tokens: body => current().views.tokens(body),
     async setup(body) {
-      if (managed) pageWallet();
+      if (managed || workerPending) throw new MevError(409, 'managed', '热钱包与节点由服务器配置文件或节点机 LoadCredential 托管，不能在页面录入');
       if (shut) throw new MevError(503, 'stopping', '服务正在停止');
       if (wallet) throw new MevError(409, 'exists', '已经录入过热钱包；要更换先在页面移除');
       const input = parseSetup(body, resolveOthers());
@@ -538,6 +676,7 @@ export function openMev(source: MevSource, dir: string, options: MevOptions, hoo
       return requestStore().run(request, 'deploy', [seen.confirm], editor => deploy(body, editor, request.requestId), { replay: state, refusal });
     },
     reset(body) {
+      if (workerPending) throw new MevError(409, 'managed', '独立 Worker 热钱包由节点机 LoadCredential 托管，不可在页面移除');
       const before = pageWallet();
       confirmed(body, before);
       notLive();
@@ -554,6 +693,7 @@ export function openMev(source: MevSource, dir: string, options: MevOptions, hoo
       return state();
     },
     rpc(body) {
+      if (workerPending) throw new MevError(409, 'managed', '独立 Worker 节点配置由节点机配置文件管理，请用 install-mev-worker.sh 修改');
       const before = pageWallet();
       notLive();
       if (shut) throw new MevError(503, 'stopping', '服务正在停止');

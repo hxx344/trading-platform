@@ -1,6 +1,6 @@
 /* MEV 套利页（web/src/mev/MevPage.tsx，docs/frontend.md《MEV 套利页》）。
    工作台没有对应页面：骨架、页签、指标卡、表格、表单沿用 Var/Lighter 价差页的 varlighter.css（.vl-*，本页一并引入），
-   这里只有本页另需的几条，只用设计令牌。 */
+   这里只有本页另需的少量排版，全部使用设计令牌且零内联样式。 */
 .mev-mode{display:flex;flex-wrap:wrap;align-items:center;gap:10px 14px;padding:14px}
 .mev-mode strong{font-size:1rem;font-weight:650}
 .mev-mode .grow{flex:1}
@@ -9,6 +9,16 @@
 .mev-facts dd{margin:0;min-width:0;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
 .mev-mono{font-family:var(--font-mono);font-size:.75rem}
 .mev-group{padding:12px 14px 0;color:var(--text-tertiary);font-size:.75rem;font-weight:500}
-.mev-path{white-space:normal;min-width:240px}
+.mev-path{white-space:normal;min-width:220px}
+.mev-sub{display:block;color:var(--text-tertiary);font-size:.72rem;margin-top:2px}
+.mev-select{width:100%;max-width:340px;padding:6px 10px;border:1px solid var(--border-subtle);border-radius:var(--radius-sm);background:var(--surface-input,var(--surface-2));color:var(--text-primary);font-size:.8125rem}
+.mev-textarea{width:100%;min-height:112px;padding:8px 10px;border:1px solid var(--border-subtle);border-radius:var(--radius-sm);background:var(--surface-input,var(--surface-2));color:var(--text-primary);font-family:var(--font-mono);font-size:.75rem;line-height:1.5;resize:vertical}
+.mev-checks{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:10px 16px;padding:8px 14px 12px}
+.mev-check{display:flex;align-items:flex-start;gap:8px;font-size:.8125rem;cursor:pointer}
+.mev-check input{margin-top:3px;flex:0 0 auto}
+.mev-check small{display:block;color:var(--text-tertiary);font-size:.72rem;margin-top:2px}
+.mev-presets{display:flex;flex-wrap:wrap;gap:8px 14px;padding:6px 14px 4px}
+.mev-preset{display:inline-flex;align-items:center;gap:6px;font-size:.75rem;color:var(--text-secondary);cursor:pointer}
+.mev-code-block{margin:8px 14px 12px;padding:10px 12px;border:1px solid var(--border-subtle);border-radius:var(--radius-sm);background:var(--surface-2);font-family:var(--font-mono);font-size:.75rem;overflow-x:auto;white-space:pre}
 [data-mev] .vl-toolbar input{min-width:0;max-width:100%}
 @media (max-width:650px){.mev-facts{grid-template-columns:minmax(0,1fr);gap:2px 0}.mev-facts dd{margin-bottom:8px}}

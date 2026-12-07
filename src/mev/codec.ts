@@ -148,7 +148,7 @@ export function signedByWallet(raw: string, hash: string, nonce: number, private
 export const selector = (signature: string): Hex => hexOf(keccak256(utf8(signature)).subarray(0, 4));
 export const eventTopic = (signature: string): Hex => hexOf(keccak256(utf8(signature)));
 
-export type AbiType = 'address' | 'uint' | 'int' | 'bool' | 'bytes' | { tuple: readonly AbiType[] } | { array: AbiType };
+export type AbiType = 'address' | 'uint' | 'int' | 'bool' | 'bytes' | 'bytes32' | { tuple: readonly AbiType[] } | { array: AbiType };
 export type AbiValue = string | bigint | boolean | readonly AbiValue[];
 
 const isDynamic = (type: AbiType): boolean => type === 'bytes' || (typeof type === 'object' && ('array' in type || type.tuple.some(isDynamic)));
@@ -179,6 +179,10 @@ function encodeValue(type: AbiType, value: AbiValue): Uint8Array {
     return word(value);
   }
   if (type === 'bool') { if (typeof value !== 'boolean') throw new TypeError('ABI：不是布尔值'); return word(value ? 1n : 0n); }
+  if (type === 'bytes32') {
+    if (typeof value !== 'string' || !/^0x[0-9a-fA-F]{64}$/.test(value)) throw new TypeError('ABI：bytes32 须为 32 字节十六进制文本');
+    return bytesOf(value);
+  }
   if (type === 'bytes') {
     if (typeof value !== 'string') throw new TypeError('ABI：bytes 须为十六进制文本');
     const bytes = bytesOf(value);

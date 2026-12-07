@@ -51,7 +51,7 @@ export interface ServiceConfig {
   ondo?: OndoServiceConfig;
   /** Aster 接针 + Binance 同步对冲模块（docs/aster-wick.md）；没有就不开。 */
   asterWick?: AsterWickServiceConfig;
-  /** MEV 套利（Base 同链 DEX 原子套利，docs/mev.md）；没有就不开。 */
+  /** MEV 套利（以太坊主网同链 DEX 原子套利，支持本地托管与远端节点 Worker，docs/mev.md）；没有就不开。 */
   mev?: MevServiceConfig;
   /** The scheduled ASTER summary card (summary.ts); absent: every 60 minutes. 0 turns it off. */
   summary?: { intervalMinutes: number };
@@ -81,7 +81,7 @@ export interface ServiceSecrets {
   /** The CrossEx module's Gate key; only with crossex configured. */ gate?: LiveCredentials;
   /** The Ondo API key; optional even with ondo configured. */ ondo?: OndoCredentials;
   /** Aster 接针独立 Binance 对冲账户密钥（仅 binanceSource='dedicated' 时必填）。 */ asterWickBinance?: LiveCredentials;
-  /** MEV 套利的节点地址与热钱包私钥；config.json 配了 mev 时必须有。 */ mev?: MevSecrets;
+  /** MEV 套利的节点密钥（本地模式为 rpcUrl/privateKey，远端模式为 controlToken）；config.json 配了 mev 时必须有。 */ mev?: MevSecrets;
   /** The heartbeat's shared token; needed with config.json `watch`. */ watch?: WatchSecret;
 }
 
@@ -317,7 +317,7 @@ export function loadServiceSecrets(config: ServiceConfig, read = readPrivateFile
     assertDistinctSigners(config, secrets);
     if (config.watch && !secrets.watch) throw new Error('config.json 配了 watch，密钥文件须有 watch.token');
     if (config.mev) {
-      if (!secrets.mev) throw new Error('config.json 配了 mev，密钥文件须有 mev（rpcUrl、privateKey）');
+      if (!secrets.mev) throw new Error('config.json 配了 mev，密钥文件须有 mev（本地模式为 rpcUrl、privateKey，远端模式为 controlToken）');
       assertDedicatedWallet(config.mev, secrets.mev, [...secrets.accounts.values()].flatMap(account => [account.user, account.signer]));
     }
     return secrets;

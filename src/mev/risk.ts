@@ -1,161 +1,318 @@
-// 风控参数与一笔套利的收支测算（docs/mev.md 第 1.4 节）。纯计算，不联网、不读库。
-// 金额的链上部分（gas、小费、minProfit）用整数；美元只用来和门槛比较。
+// 以太坊主网 PBS 风控参数、绝对利润动态贿赂出价与账户级闸门（docs/mev.md）。纯计算，不联网、不读库。
+import { DEFAULT_ETH_BUILDERS, validBuilderUrl } from '../eth/endpoints.ts';
+import type { EthSubmitMode } from '../eth/builder-client.ts';
 
 export interface Settings {
-  /** 扣掉 gas 与小费后的最低净利（美元）。 */
+  /** 扣掉主网基础 Gas 与 Builder 贿赂后的最低归 owner 净利（美元）。 */
   minNetUsd: number;
-  /** 净利至少是基础费用（L2 基础费加 L1 数据费）的多少倍。 */
+  /** 归 owner 净利至少是基础 Gas 费用的多少倍。 */
   gasMultiple: number;
   /** 单笔 gas 上限。 */
   maxGasLimit: number;
-  /** 每个 UTC 日的 gas 支出上限（ETH）。 */
+  /** 每个 UTC 日的 gas 支出上限（ETH，不含从套利利润支付的 coinbase 贿赂）。 */
   dailyGasBudgetEth: number;
   /** 连续多少笔上链回滚后停实盘。 */
   maxConsecutiveReverts: number;
   /** 热钱包余额低于它（ETH）即停实盘。 */
   minWalletEth: number;
-  /** 单笔闪电兑换的名义上限（美元）。 */
+  /** 单笔闪电兑换/闪电贷的名义上限（美元）。 */
   maxNotionalUsd: number;
   /** 现货价上毛收益超过多少基点才模拟。 */
   minEdgeBps: number;
-  /** 池子两侧虚拟储备合计低于它（美元）不参与。 */
+  /** 池子两侧储备合计低于它（美元）不参与。 */
   minDepthUsd: number;
-  /** 预期利润里拿去做小费的比例。 */
-  tipShare: number;
-  /** 链上 minProfit 取模拟利润的比例（另不低于费用）。 */
+  /** 扣掉基础 Gas 后的可用利润中，付给 Builder（coinbase 贿赂或优先费）的比例（0–0.95）。 */
+  bribeShare: number;
+  /** 链上最低净利比例（对扣贿赂后的预期净利打折，且保证不亏基础 Gas）。 */
   minProfitRatio: number;
   /** 每个区块最多模拟多少条环路。 */
   maxSimulationsPerBlock: number;
+  /** 提交通道：默认 bundle（多 Builder 私有发单，失败零 Gas 且绝不滑落公开内存池）。 */
+  submitMode: EthSubmitMode;
+  /** 私有 Bundle 连续扇出块数（1–3，默认 1 瞄准 N+1）。 */
+  bundleBlockSpan: number;
+  /** 私有 Builder / Relay 纯净源站 HTTPS 列表。 */
+  builderEndpoints: string[];
+  /** 是否开启 Flashbots MEV-Share SSE 同块 Backrun。 */
+  mevShareEnabled: boolean;
+  /** MEV-Share 向目标交易返佣比例（0–90%）。 */
+  mevShareRefundPct: number;
+  /** 是否开启本地节点 Mempool（newPendingTransactions）同块 Backrun。 */
+  mempoolBackrunEnabled: boolean;
+  /** 是否开启长尾池自动发现（发现后须经 eth_call 防蜜罐检验才入目录）。 */
+  longTailDiscoveryEnabled: boolean;
+  /** 远端 Worker 与主平台失联超过多少秒自动退回观察模式（0 = 关闭死手开关，自主按本地硬风控运行）。 */
+  maxControlDisconnectSec: number;
 }
 
 export const DEFAULT_SETTINGS: Settings = {
-  minNetUsd: 0.3, gasMultiple: 2, maxGasLimit: 1_200_000, dailyGasBudgetEth: 0.003, maxConsecutiveReverts: 5, minWalletEth: 0.002,
-  maxNotionalUsd: 50_000, minEdgeBps: 5, minDepthUsd: 20_000, tipShare: 0.3, minProfitRatio: 0.5, maxSimulationsPerBlock: 3,
+  minNetUsd: 5,
+  gasMultiple: 1.5,
+  maxGasLimit: 1_500_000,
+  dailyGasBudgetEth: 0.05,
+  maxConsecutiveReverts: 5,
+  minWalletEth: 0.05,
+  maxNotionalUsd: 100_000,
+  minEdgeBps: 5,
+  minDepthUsd: 50_000,
+  bribeShare: 0.7,
+  minProfitRatio: 0.5,
+  maxSimulationsPerBlock: 5,
+  submitMode: 'bundle',
+  bundleBlockSpan: 1,
+  builderEndpoints: [...DEFAULT_ETH_BUILDERS],
+  mevShareEnabled: false,
+  mevShareRefundPct: 50,
+  mempoolBackrunEnabled: false,
+  longTailDiscoveryEnabled: false,
+  maxControlDisconnectSec: 0,
 };
 
-/** 每项的允许范围：[下限, 上限, 是否整数]。上限是防止手误的硬界，不是建议值。 */
-const RANGES: Record<keyof Settings, readonly [number, number, boolean]> = {
-  minNetUsd: [0.01, 10_000, false], gasMultiple: [1, 100, false], maxGasLimit: [200_000, 3_000_000, true], dailyGasBudgetEth: [0.0001, 1, false],
-  maxConsecutiveReverts: [1, 50, true], minWalletEth: [0.0001, 1, false], maxNotionalUsd: [100, 1_000_000, false], minEdgeBps: [0, 500, false],
-  minDepthUsd: [1_000, 100_000_000, false], tipShare: [0, 0.9, false], minProfitRatio: [0.1, 1, false], maxSimulationsPerBlock: [1, 10, true],
+type NumKey =
+  | 'minNetUsd' | 'gasMultiple' | 'maxGasLimit' | 'dailyGasBudgetEth' | 'maxConsecutiveReverts'
+  | 'minWalletEth' | 'maxNotionalUsd' | 'minEdgeBps' | 'minDepthUsd' | 'bribeShare'
+  | 'minProfitRatio' | 'maxSimulationsPerBlock' | 'bundleBlockSpan' | 'mevShareRefundPct' | 'maxControlDisconnectSec';
+
+const NUM_RANGES: Record<NumKey, readonly [number, number, boolean]> = {
+  minNetUsd: [0.01, 50_000, false],
+  gasMultiple: [1, 100, false],
+  maxGasLimit: [200_000, 5_000_000, true],
+  dailyGasBudgetEth: [0.0005, 5, false],
+  maxConsecutiveReverts: [1, 50, true],
+  minWalletEth: [0.001, 5, false],
+  maxNotionalUsd: [100, 5_000_000, false],
+  minEdgeBps: [0, 500, false],
+  minDepthUsd: [1_000, 500_000_000, false],
+  bribeShare: [0, 0.95, false],
+  minProfitRatio: [0.1, 1, false],
+  maxSimulationsPerBlock: [1, 20, true],
+  bundleBlockSpan: [1, 3, true],
+  mevShareRefundPct: [0, 90, true],
+  maxControlDisconnectSec: [0, 3_600, true],
 };
-const LABELS: Record<keyof Settings, string> = {
-  minNetUsd: '最低净利', gasMultiple: '净利对基础费用倍数', maxGasLimit: '单笔 gas 上限', dailyGasBudgetEth: '每日 gas 预算', maxConsecutiveReverts: '连续回滚熔断笔数',
-  minWalletEth: '钱包余额下限', maxNotionalUsd: '单笔名义上限', minEdgeBps: '粗筛毛收益门槛', minDepthUsd: '池子最小深度', tipShare: '小费占利润比例',
-  minProfitRatio: '链上最低利润比例', maxSimulationsPerBlock: '每区块模拟条数',
+
+const NUM_LABELS: Record<NumKey, string> = {
+  minNetUsd: '最低净利',
+  gasMultiple: '净利对基础费用倍数',
+  maxGasLimit: '单笔 gas 上限',
+  dailyGasBudgetEth: '每日 gas 预算',
+  maxConsecutiveReverts: '连续回滚熔断笔数',
+  minWalletEth: '钱包余额下限',
+  maxNotionalUsd: '单笔名义上限',
+  minEdgeBps: '粗筛毛收益门槛',
+  minDepthUsd: '池子最小深度',
+  bribeShare: 'Builder 贿赂占利润比例',
+  minProfitRatio: '链上最低净利比例',
+  maxSimulationsPerBlock: '每区块模拟条数',
+  bundleBlockSpan: 'Bundle 跨块扇出数',
+  mevShareRefundPct: 'MEV-Share 返佣比例',
+  maxControlDisconnectSec: '控制面失联停机秒数',
 };
+
+const BOOL_KEYS = ['mevShareEnabled', 'mempoolBackrunEnabled', 'longTailDiscoveryEnabled'] as const;
+const VALID_SUBMIT_MODES = new Set<EthSubmitMode>(['bundle', 'private_tx', 'public_rpc']);
+const ALLOWED_KEYS = new Set<string>([...Object.keys(NUM_RANGES), ...BOOL_KEYS, 'submitMode', 'builderEndpoints']);
 
 export class SettingsError extends Error {
   constructor(message: string) { super(message); this.name = 'SettingsError'; }
 }
 
-/** 校验一整份参数（页面每次保存整份）；多出的键、缺的键、越界的值都拒绝。 */
+/** 校验整份风控与策略参数；未知键、缺键或越界值一律拒绝。 */
 export function parseSettings(raw: unknown): Settings {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new SettingsError('参数须为对象');
-  const keys = Object.keys(RANGES) as (keyof Settings)[];
-  const unknown = Object.keys(raw).filter(key => !(key in RANGES));
+  const obj = raw as Record<string, unknown>;
+  const unknown = Object.keys(obj).filter(k => !ALLOWED_KEYS.has(k));
   if (unknown.length) throw new SettingsError(`不认识的参数：${unknown.join('、').slice(0, 100)}`);
-  const result = {} as Settings;
-  for (const key of keys) {
-    const value = (raw as Record<string, unknown>)[key], [low, high, integer] = RANGES[key];
+
+  const result = {} as Record<string, unknown>;
+  for (const key of Object.keys(NUM_RANGES) as NumKey[]) {
+    const value = obj[key];
+    const [low, high, integer] = NUM_RANGES[key];
     if (typeof value !== 'number' || !Number.isFinite(value) || value < low || value > high || (integer && !Number.isInteger(value))) {
-      throw new SettingsError(`${LABELS[key]}须为 ${low} 到 ${high} 之间的${integer ? '整数' : '数'}`);
+      throw new SettingsError(`${NUM_LABELS[key]}须为 ${low} 到 ${high} 之间的${integer ? '整数' : '数'}`);
+    }
+    if (key === 'maxControlDisconnectSec' && value > 0 && value < 60) {
+      throw new SettingsError('控制面失联停机秒数须为 0（关闭）或 60 到 3600 之间的整数');
     }
     result[key] = value;
   }
-  return result;
+  for (const key of BOOL_KEYS) {
+    if (typeof obj[key] !== 'boolean') throw new SettingsError(`${key} 须为布尔值`);
+    result[key] = obj[key];
+  }
+  if (typeof obj.submitMode !== 'string' || !VALID_SUBMIT_MODES.has(obj.submitMode as EthSubmitMode)) {
+    throw new SettingsError('提交通道须为 bundle、private_tx 或 public_rpc');
+  }
+  result.submitMode = obj.submitMode;
+
+  if (!Array.isArray(obj.builderEndpoints) || obj.builderEndpoints.length > 12) {
+    throw new SettingsError('Builder 端点列表须为最多 12 个纯净 HTTPS 地址的数组');
+  }
+  const deduped: string[] = [];
+  const seen = new Set<string>();
+  for (const item of obj.builderEndpoints) {
+    if (typeof item !== 'string') throw new SettingsError('Builder 端点须为字符串');
+    const trimmed = item.trim().replace(/\/+$/, '');
+    if (!validBuilderUrl(trimmed)) throw new SettingsError('Builder 端点不合法（须为纯净 https://<host>，不含凭据与查询参数）');
+    if (!seen.has(trimmed.toLowerCase())) { seen.add(trimmed.toLowerCase()); deduped.push(trimmed); }
+  }
+  if ((result.submitMode === 'bundle' || result.submitMode === 'private_tx') && deduped.length === 0) {
+    throw new SettingsError('私有发单模式下至少保留 1 个 Builder 端点');
+  }
+  result.builderEndpoints = deduped;
+  return result as unknown as Settings;
 }
 
-/** 读库里存的参数：缺的项补默认值（升级后新增的参数），整份不合规时退回默认值。 */
+/** 读库里存的参数：缺的新键补默认值（兼容旧版字段 tipShare -> bribeShare），整份不合规时退回默认。 */
 export function storedSettings(raw: unknown): Settings {
-  try { return parseSettings({ ...DEFAULT_SETTINGS, ...(raw && typeof raw === 'object' && !Array.isArray(raw) ? Object.fromEntries(Object.entries(raw).filter(([key]) => key in RANGES)) : {}) }); } catch { return { ...DEFAULT_SETTINGS }; }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return { ...DEFAULT_SETTINGS, builderEndpoints: [...DEFAULT_ETH_BUILDERS] };
+  const obj = raw as Record<string, unknown>;
+  const migrated: Record<string, unknown> = { ...DEFAULT_SETTINGS, builderEndpoints: [...DEFAULT_ETH_BUILDERS] };
+  for (const [key, val] of Object.entries(obj)) {
+    if (ALLOWED_KEYS.has(key)) migrated[key] = val;
+    else if (key === 'tipShare' && obj.bribeShare === undefined && typeof val === 'number') migrated.bribeShare = val;
+  }
+  try { return parseSettings(migrated); } catch { return { ...DEFAULT_SETTINGS, builderEndpoints: [...DEFAULT_ETH_BUILDERS] }; }
 }
 
 const WEI = 1e18;
 export const weiToEth = (wei: bigint): number => Number(wei) / WEI;
-/** 小费下限：0.001 gwei。Base 的基础费常在这个量级，零小费的交易排在同区块的最后。 */
-export const MIN_TIP_WEI = 1_000_000n;
-/** 单笔小费合计（按 gas 上限计）最多占每日 gas 预算的比例。 */
+/** 公开内存池或非 WETH 优先费竞价下限：0.1 gwei。 */
+export const MIN_TIP_WEI = 100_000_000n;
+/** 单笔优先费（按 gasLimit 计）最多占每日 gas 预算的比例，防异常估值掏空预算。 */
 export const MAX_TIP_BUDGET_SHARE = 0.25;
-/** gas 上限取估算值的 1.3 倍：状态在两个区块之间会变，路径上的 tick 穿越数不同。 */
+/** gas 上限取估算值的 1.3 倍。 */
 const gasLimitOf = (estimate: bigint): bigint => estimate * 13n / 10n;
 
 export interface PlanInput {
-  /** 模拟得到的利润（起始代币最小单位）。 */
+  /** 模拟得到的毛利润（起始代币最小单位，尚未扣 coinbase 贿赂）。 */
   profit: bigint;
   startDecimals: number;
-  /** 一个起始代币的美元价。 */
   startUsd: number;
+  /** 起始代币是否为 WETH（仅 WETH 起点可走合约内 block.coinbase ETH 贿赂）。 */
+  startIsWeth: boolean;
   ethUsd: number;
   gasEstimate: bigint;
   baseFee: bigint;
-  l1Fee: bigint;
   settings: Settings;
-  /** 同一个 nonce 上已发过交易时的费用下限（替换交易须加价）。 */
+  /** 公共池同 nonce 替换时的费用下限；私有 Bundle 无需替换加价。 */
   feeFloor?: { maxFeePerGas: bigint; maxPriorityFeePerGas: bigint };
 }
 
 export type Plan =
-  | { ok: true; gasLimit: bigint; maxPriorityFeePerGas: bigint; maxFeePerGas: bigint; minProfit: bigint; profitUsd: number; costUsd: number; netUsd: number; worstCostWei: bigint }
-  | { ok: false; reason: string; profitUsd: number; costUsd: number; netUsd: number };
+  | {
+      ok: true;
+      gasLimit: bigint;
+      maxPriorityFeePerGas: bigint;
+      maxFeePerGas: bigint;
+      minProfit: bigint;
+      bribeWei: bigint;
+      bribeBps: number;
+      profitUsd: number;
+      bribeUsd: number;
+      costUsd: number;
+      netUsd: number;
+      worstCostWei: bigint;
+    }
+  | { ok: false; reason: string; profitUsd: number; bribeUsd: number; costUsd: number; netUsd: number };
 
-/** 一笔套利值不值得发、发的话费用与链上最低利润各是多少。 */
-export function planTransaction({ profit, startDecimals, startUsd, ethUsd, gasEstimate, baseFee, l1Fee, settings, feeFloor }: PlanInput): Plan {
+/** 按主网 PBS 绝对利润模型测算：优先从 WETH 利润付 block.coinbase 贿赂，剩余净利须满足最低美元门槛与基础费用倍数。 */
+export function planTransaction({
+  profit, startDecimals, startUsd, startIsWeth, ethUsd, gasEstimate, baseFee, settings, feeFloor,
+}: PlanInput): Plan {
   const profitUsd = Number(profit) / 10 ** startDecimals * startUsd;
-  const fail = (reason: string, costUsd = 0): Plan => ({ ok: false, reason, profitUsd, costUsd, netUsd: profitUsd - costUsd });
-  if (!(ethUsd > 0) || !(startUsd > 0) || profit <= 0n || gasEstimate <= 0n || baseFee < 0n || l1Fee < 0n) return fail('测算依据无效');
+  const fail = (reason: string, costUsd = 0, bribeUsd = 0): Plan => ({
+    ok: false, reason, profitUsd, bribeUsd, costUsd, netUsd: profitUsd - costUsd - bribeUsd,
+  });
+  if (!(ethUsd > 0) || !(startUsd > 0) || profit <= 0n || gasEstimate <= 0n || baseFee < 0n) return fail('测算依据无效');
+
   const gasLimit = gasLimitOf(gasEstimate);
   if (gasLimit > BigInt(settings.maxGasLimit)) return fail(`预估 gas ${gasLimit} 超过单笔上限 ${settings.maxGasLimit}`);
-  const profitWei = BigInt(Math.floor(profitUsd / ethUsd * WEI));
-  let tip = profitWei * BigInt(Math.round(settings.tipShare * 10_000)) / 10_000n / gasEstimate;
-  // 一笔的小费合计不超过每日预算的 MAX_TIP_BUDGET_SHARE：利润（或被操纵的现货价）再大，也不会一笔花光当日预算，
-  // 大机会按封顶的小费发出，而不是因为放不进预算被整笔跳过。
-  const tipCap = BigInt(Math.floor(settings.dailyGasBudgetEth * MAX_TIP_BUDGET_SHARE * WEI)) / gasLimit;
-  if (tip > tipCap) tip = tipCap;
-  if (tip < MIN_TIP_WEI) tip = MIN_TIP_WEI;
+
+  const usdOf = (wei: bigint): number => weiToEth(wei) * ethUsd;
+  const baseGasWei = gasEstimate * baseFee;
+  const baseCostUsd = usdOf(baseGasWei);
+  const profitWei = startIsWeth ? profit : BigInt(Math.floor(profitUsd / ethUsd * WEI));
+  if (profitWei <= baseGasWei) return fail('毛利润不足以覆盖主网基础 Gas', baseCostUsd);
+
+  const netAvailableWei = profitWei - baseGasWei;
+  const useCoinbaseBribe = startIsWeth && settings.submitMode !== 'public_rpc' && settings.bribeShare > 0;
+
+  let bribeWei = 0n;
+  let bribeBps = 0;
+  let tip = 0n;
+
+  if (useCoinbaseBribe) {
+    // PBS 范式：优先费设为 0（不额外动用热钱包 ETH），按可用利润绝对值向 block.coinbase 支付条件贿赂
+    bribeWei = netAvailableWei * BigInt(Math.round(settings.bribeShare * 10_000)) / 10_000n;
+    // 同步给合约传入保守 bribeBps（BigInt 向下取整且不超过 9500），避免向上取整导致合约内 pctBribe > bribeWei 触发自回滚
+    const floorBps = profitWei > 0n ? Number((bribeWei * 10_000n) / profitWei) : 0;
+    bribeBps = Math.min(9_500, Math.max(0, floorBps));
+    tip = 0n;
+  } else {
+    // 非 WETH 起点或公开内存池模式：走 EIP-1559 priorityFee 竞价并受日预算 25% 硬顶约束
+    tip = netAvailableWei * BigInt(Math.round(settings.bribeShare * 10_000)) / 10_000n / gasEstimate;
+    const tipCap = BigInt(Math.floor(settings.dailyGasBudgetEth * MAX_TIP_BUDGET_SHARE * WEI)) / gasLimit;
+    if (tip > tipCap) tip = tipCap;
+    if (tip < MIN_TIP_WEI) tip = MIN_TIP_WEI;
+  }
+
   let maxFee = baseFee * 3n + tip;
-  if (feeFloor) {
-    // 节点要求替换交易的两项费用都至少加 10%；取 25% 留余量。
+  if (feeFloor && settings.submitMode === 'public_rpc') {
     const bump = (value: bigint) => value * 5n / 4n + 1n;
     if (tip < bump(feeFloor.maxPriorityFeePerGas)) tip = bump(feeFloor.maxPriorityFeePerGas);
     if (maxFee < bump(feeFloor.maxFeePerGas)) maxFee = bump(feeFloor.maxFeePerGas);
     if (maxFee < baseFee + tip) maxFee = baseFee + tip;
   }
-  const usdOf = (wei: bigint): number => weiToEth(wei) * ethUsd;
-  const baseCostUsd = usdOf(gasEstimate * baseFee + l1Fee);
-  const costUsd = usdOf(gasEstimate * (baseFee + tip) + l1Fee);
-  const netUsd = profitUsd - costUsd;
-  if (netUsd < settings.minNetUsd) return fail(`净利 ${netUsd.toFixed(4)} 美元低于门槛 ${settings.minNetUsd}`, costUsd);
-  if (netUsd < settings.gasMultiple * baseCostUsd) return fail(`净利不到基础费用的 ${settings.gasMultiple} 倍`, costUsd);
-  // 链上最低利润：不低于模拟利润的一个比例，也不低于这笔的费用，保证上链即不亏。
-  const ratio = profit * BigInt(Math.round(settings.minProfitRatio * 10_000)) / 10_000n;
-  const cost = BigInt(Math.ceil(costUsd / startUsd * 10 ** startDecimals));
-  const minProfit = ratio > cost ? ratio : cost;
-  if (minProfit > profit) return fail('费用超过模拟利润', costUsd);
-  return { ok: true, gasLimit, maxPriorityFeePerGas: tip, maxFeePerGas: maxFee, minProfit, profitUsd, costUsd, netUsd, worstCostWei: gasLimit * maxFee + l1Fee * 2n };
+
+  const gasCostWei = gasEstimate * (baseFee + tip);
+  const costUsd = usdOf(gasCostWei);
+  const bribeUsd = usdOf(bribeWei);
+  const netUsd = profitUsd - costUsd - bribeUsd;
+
+  if (netUsd < settings.minNetUsd) return fail(`净利 ${netUsd.toFixed(2)} 美元低于门槛 ${settings.minNetUsd}`, costUsd, bribeUsd);
+  if (baseCostUsd > 0 && netUsd < settings.gasMultiple * baseCostUsd) return fail(`净利不到基础 Gas 的 ${settings.gasMultiple} 倍`, costUsd, bribeUsd);
+
+  // 链上 minProfit（扣贿赂后归 owner 的下限）：既不低于模拟净利打折，也不低于这笔的 Gas 成本
+  const expectedOwnerProfit = profit - (startIsWeth ? bribeWei : 0n);
+  if (expectedOwnerProfit <= 0n) return fail('贿赂后无剩余利润', costUsd, bribeUsd);
+  const ratio = expectedOwnerProfit * BigInt(Math.round(settings.minProfitRatio * 10_000)) / 10_000n;
+  const gasInStart = BigInt(Math.ceil(costUsd / startUsd * 10 ** startDecimals));
+  const minProfit = ratio > gasInStart ? ratio : gasInStart;
+  if (minProfit > expectedOwnerProfit) return fail('Gas 费用超过扣贿赂后的预期净利', costUsd, bribeUsd);
+
+  return {
+    ok: true,
+    gasLimit,
+    maxPriorityFeePerGas: tip,
+    maxFeePerGas: maxFee,
+    minProfit,
+    bribeWei,
+    bribeBps,
+    profitUsd,
+    bribeUsd,
+    costUsd,
+    netUsd,
+    worstCostWei: gasLimit * maxFee,
+  };
 }
 
 export interface GateInput {
   settings: Settings;
-  /** 今天（UTC）已结清交易的 gas 支出。 */
   spentTodayWei: bigint;
-  /** 包括本次候选，同一 nonce 的交易只可能上链一笔。 */
   requiredWei: bigint;
   walletWei: bigint;
   consecutiveReverts: number;
 }
 
-/** 发送前的账户级检查：返回拦下的原因，可以发返回 null。`halt` 为真的原因同时停掉实盘。 */
 export function gate({ settings, spentTodayWei, requiredWei, walletWei, consecutiveReverts }: GateInput): { reason: string; halt: boolean } | null {
   if (consecutiveReverts >= settings.maxConsecutiveReverts) return { reason: `连续 ${consecutiveReverts} 笔上链回滚`, halt: true };
   if (weiToEth(walletWei) < settings.minWalletEth) return { reason: `热钱包余额 ${weiToEth(walletWei).toFixed(6)} ETH 低于下限 ${settings.minWalletEth}`, halt: true };
   if (weiToEth(spentTodayWei + requiredWei) > settings.dailyGasBudgetEth) {
-    // 预算真的用完才停实盘；只是这一笔放不进剩余预算时跳过这一笔。
     return { reason: `今日 gas 预算 ${settings.dailyGasBudgetEth} ETH 不够这一笔`, halt: weiToEth(spentTodayWei) >= settings.dailyGasBudgetEth };
   }
   if (walletWei < requiredWei) return { reason: '热钱包余额不够支付这一笔的最坏费用', halt: false };
   return null;
 }
 
-/** UTC 日的起点（毫秒）。 */
 export const utcDayStart = (at: number): number => Math.floor(at / 86_400_000) * 86_400_000;

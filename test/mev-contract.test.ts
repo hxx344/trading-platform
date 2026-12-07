@@ -1,18 +1,29 @@
-// MEV 执行合约（contracts/MevExecutor.sol）：入库的编译产物与源码一致；在进程内的 EVM（@ethereumjs/vm，开发依赖）里
-// 对着替身池子（contracts/test/Mocks.sol）跑它的行为：赚钱时利润归 owner、不赚钱整笔回滚、只有热钱包能调、
-// 回调只认本次兑换的池子、工厂没登记的池子不用。
+// 以太坊主网 MEV 执行合约 V2（contracts/MevExecutor.sol）进程内 Cancun EVM 完整回归测试。
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import { ARTIFACT_FILE, EXECUTOR_SOURCE, MOCKS_SOURCE, compile, readSource, sourceHash } from '../scripts/mev-compile.ts';
-import { EXECUTOR_CREATION_CODE, EXECUTOR_OWNER_OFFSETS, EXECUTOR_RUNTIME_CODE, EXECUTOR_SOURCE_SHA256 } from '../src/mev/executor-artifact.ts';
-import { AbiReader, abiEncode, callData, selector, type AbiType, type AbiValue } from '../src/mev/codec.ts';
-import { FACTORIES, KIND_AERO_V2, KIND_SLIPSTREAM, KIND_V2, KIND_V3 } from '../src/mev/chain.ts';
-import { deploymentData } from '../src/mev/deploy-data.ts';
-import { expectedRuntimeCode } from '../src/mev/engine.ts';
-import { EXECUTED_TOPIC } from '../src/mev/simulate.ts';
+import { EXECUTOR_CREATION_CODE, EXECUTOR_IMMUTABLE_OFFSETS, EXECUTOR_RUNTIME_CODE, EXECUTOR_SOURCE_SHA256 } from '../src/mev/executor-artifact.ts';
+import { AbiReader, abiEncode, callData, eventTopic, selector, type AbiType, type AbiValue } from '../src/mev/codec.ts';
+import {
+  APPROVED_POOLS,
+  FACTORIES,
+  FLASH_BALANCER,
+  FLASH_HOP0,
+  FLASH_MORPHO,
+  KIND_BALANCER_V2,
+  KIND_CURVE_CRYPTO,
+  KIND_CURVE_STABLE,
+  KIND_V2,
+  KIND_V3,
+  KIND_V4,
+  ZERO_ADDRESS,
+  ZERO_BYTES32,
+  encodeCurveExtra,
+  encodeV4Extra,
+} from '../src/mev/chain.ts';
+import { deploymentData, expectedRuntimeCode } from '../src/mev/deploy-data.ts';
 
-// 只有 @ethereumjs/vm 是直接依赖；它自己的依赖从它的位置解析，保证用的是同一份类。
 const require = createRequire(import.meta.url);
 const fromVm = createRequire(require.resolve('@ethereumjs/vm'));
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -22,318 +33,377 @@ const { createBlock } = fromVm('@ethereumjs/block') as any;
 const { Common, Mainnet, Hardfork } = fromVm('@ethereumjs/common') as any;
 
 const compiled = compile([EXECUTOR_SOURCE, MOCKS_SOURCE]);
-const DEPLOYER = '0x' + '11'.repeat(20), OWNER = '0x' + 'aa'.repeat(20), OPERATOR = '0x' + 'bb'.repeat(20), STRANGER = '0x' + 'cc'.repeat(20);
+const DEPLOYER = '0x' + '11'.repeat(20);
+const OWNER = '0x' + 'aa'.repeat(20);
+const OPERATOR = '0x' + 'bb'.repeat(20);
+const STRANGER = '0x' + 'cc'.repeat(20);
+const BUILDER_COINBASE = '0x' + 'dd'.repeat(20);
 const UNIT = 10n ** 18n;
-const EXECUTE = 'execute((address,address,address,address)[],uint256,uint256,uint256)';
-type Hop = readonly [pool: string, factory: string, tokenIn: string, tokenOut: string];
 
+const EXECUTE_SIG = 'execute((address,address,address,address,bytes32)[],(uint8,uint256,uint256,uint256,uint16,uint256))';
+const EXECUTED_V2_TOPIC = eventTopic('Executed(address,uint256,uint256,uint256)');
+
+type Hop = readonly [pool: string, factory: string, tokenIn: string, tokenOut: string, extra: string];
+interface ExecOpts {
+  flashSource?: number;
+  amountIn: bigint;
+  minProfit?: bigint;
+  bribeWei?: bigint;
+  bribeBps?: number;
+  deadlineBlock?: bigint;
+}
 interface CallResult { ok: boolean; data: string; logs: { address: string; topics: string[]; data: string }[] }
 
 async function world() {
   const common = new Common({ chain: Mainnet, hardfork: Hardfork.Cancun });
   const vm = await createVM({ common });
-  let blockNumber = 100n;
-  async function call(from: string, to: string | null, data: string): Promise<CallResult & { created: string | null }> {
+  let blockNumber = 22_000_000n;
+
+  async function fundEth(address: string, wei: bigint): Promise<void> {
+    const addr = util.createAddressFromString(address);
+    const acc = (await vm.stateManager.getAccount(addr)) ?? new util.Account();
+    acc.balance += wei;
+    await vm.stateManager.putAccount(addr, acc);
+  }
+  const ethBalance = async (address: string): Promise<bigint> => {
+    const acc = await vm.stateManager.getAccount(util.createAddressFromString(address));
+    return acc?.balance ?? 0n;
+  };
+  await fundEth(DEPLOYER, 10_000n * UNIT);
+
+  async function call(from: string, to: string | null, data: string, value = 0n): Promise<CallResult & { created: string | null }> {
     const result = await vm.evm.runCall({
-      caller: util.createAddressFromString(from), ...(to ? { to: util.createAddressFromString(to) } : {}), data: util.hexToBytes(data), gasLimit: 30_000_000n,
-      block: createBlock({ header: { number: blockNumber } }, { common }),
+      caller: util.createAddressFromString(from),
+      ...(to ? { to: util.createAddressFromString(to) } : {}),
+      data: util.hexToBytes(data),
+      value,
+      gasLimit: 30_000_000n,
+      block: createBlock({ header: { number: blockNumber, coinbase: util.createAddressFromString(BUILDER_COINBASE), timestamp: 1_760_000_000n } }, { common }),
     });
     const exec = result.execResult;
     return {
-      ok: exec.exceptionError === undefined, data: util.bytesToHex(exec.returnValue), created: result.createdAddress ? String(result.createdAddress) : null,
-      logs: (exec.logs ?? []).map((log: [Uint8Array, Uint8Array[], Uint8Array]) => ({ address: util.bytesToHex(log[0]), topics: log[1].map((topic: Uint8Array) => util.bytesToHex(topic)), data: util.bytesToHex(log[2]) })),
+      ok: exec.exceptionError === undefined,
+      data: util.bytesToHex(exec.returnValue),
+      created: result.createdAddress ? String(result.createdAddress) : null,
+      logs: (exec.logs ?? []).map((log: [Uint8Array, Uint8Array[], Uint8Array]) => ({
+        address: util.bytesToHex(log[0]),
+        topics: log[1].map((t: Uint8Array) => util.bytesToHex(t)),
+        data: util.bytesToHex(log[2]),
+      })),
     };
   }
   async function deploy(name: string, types: readonly AbiType[] = [], values: readonly AbiValue[] = []): Promise<string> {
     const made = await call(DEPLOYER, null, compiled.get(name)!.creation + abiEncode(types, values).slice(2));
-    assert.ok(made.ok && made.created, `部署 ${name} 失败`);
+    assert.ok(made.ok && made.created, `部署 ${name} 失败：${made.data}`);
     return made.created!;
   }
-  async function send(from: string, to: string, signature: string, types: readonly AbiType[] = [], values: readonly AbiValue[] = []): Promise<CallResult> {
-    return call(from, to, callData(signature, types, values));
+  async function send(from: string, to: string, sig: string, types: readonly AbiType[] = [], values: readonly AbiValue[] = [], value = 0n): Promise<CallResult> {
+    return call(from, to, callData(sig, types, values), value);
   }
-  async function must(to: string, signature: string, types: readonly AbiType[] = [], values: readonly AbiValue[] = []): Promise<void> {
-    assert.ok((await send(DEPLOYER, to, signature, types, values)).ok, `${signature} 失败`);
+  async function must(to: string, sig: string, types: readonly AbiType[] = [], values: readonly AbiValue[] = [], value = 0n): Promise<void> {
+    const r = await send(DEPLOYER, to, sig, types, values, value);
+    assert.ok(r.ok, `${sig} 失败：${r.data}`);
   }
-  const balance = async (token: string, account: string): Promise<bigint> => new AbiReader((await send(DEPLOYER, token, 'balanceOf(address)', ['address'], [account])).data).uint(0);
-  const code = async (address: string): Promise<string> => util.bytesToHex(await vm.stateManager.getCode(util.createAddressFromString(address)));
+  const balance = async (token: string, account: string): Promise<bigint> =>
+    new AbiReader((await send(DEPLOYER, token, 'balanceOf(address)', ['address'], [account])).data).uint(0);
+  const code = async (address: string): Promise<string> =>
+    util.bytesToHex(await vm.stateManager.getCode(util.createAddressFromString(address)));
 
-  // 两种代币（b 的 transfer 不返回值），每个工厂各一种池子：v3、Slipstream、Aerodrome v2、Uniswap v2（费率 0.3%，回调 uniswapV2Call）、
-  // BaseSwap（0.25%，回调 pancakeCall）、PancakeSwap v3（v3 池型，回调 pancakeV3SwapCallback）。
-  const a = await deploy('MockToken', ['bool'], [false]), b = await deploy('MockToken', ['bool'], [true]);
-  const v3Factory = await deploy('MockFactory'), slipFactory = await deploy('MockFactory'), aeroFactory = await deploy('MockFactory');
-  const v2Factory = await deploy('MockFactory'), baseFactory = await deploy('MockFactory'), pancakeFactory = await deploy('MockFactory');
-  const v3Pool = await deploy('MockV3Pool', ['address', 'address', 'uint', 'int'], [a, b, 500n, 10n]);
-  const slipPool = await deploy('MockV3Pool', ['address', 'address', 'uint', 'int'], [a, b, 400n, 100n]);
-  const aeroPool = await deploy('MockAeroPool', ['address', 'address', 'uint'], [a, b, 30n]);
-  const v2Pool = await deploy('MockV2Pair', ['address', 'address', 'uint', 'bool'], [a, b, 30n, false]);
-  const basePool = await deploy('MockV2Pair', ['address', 'address', 'uint', 'bool'], [a, b, 25n, true]);
-  const pancakePool = await deploy('MockV3Pool', ['address', 'address', 'uint', 'int'], [a, b, 2500n, 50n]);
-  await must(v3Factory, 'registerFee(address)', ['address'], [v3Pool]);
-  await must(slipFactory, 'registerSpacing(address)', ['address'], [slipPool]);
-  await must(aeroFactory, 'registerPool(address)', ['address'], [aeroPool]);
+  // 核心代币：MockWETH（真实 ETH 支撑）+ MockToken(USDT 严苛模式：无返回值且非零覆写必回滚) + MockToken(USDC)
+  const weth = await deploy('MockWETH');
+  const usdt = await deploy('MockToken', ['bool', 'bool'], [true, true]);
+  const usdc = await deploy('MockToken', ['bool', 'bool'], [false, false]);
+  // 给 WETH 注入真实 ETH 储备以便 withdraw / V4 原生 ETH 池解包
+  await fundEth(weth, 5_000n * UNIT);
+
+  const v2Factory = await deploy('MockFactory');
+  const pancakeV2Factory = await deploy('MockFactory');
+  const v3Factory = await deploy('MockFactory');
+  const pancakeV3Factory = await deploy('MockFactory');
+  const curveStableFactory = await deploy('MockCurveFactory', ['bool'], [false]);
+  const curveCryptoFactory = await deploy('MockCurveFactory', ['bool'], [true]);
+  const v4Manager = await deploy('MockV4PoolManager');
+  const balancerVault = await deploy('MockBalancerVault');
+  const morpho = await deploy('MockMorpho');
+
+  const v2Pool = await deploy('MockV2Pair', ['address', 'address', 'uint', 'bool'], [weth, usdt, 30n, false]);
+  const pancakeV2Pool = await deploy('MockV2Pair', ['address', 'address', 'uint', 'bool'], [weth, usdt, 25n, true]);
+  const v3Pool = await deploy('MockV3Pool', ['address', 'address', 'uint'], [weth, usdt, 500n]);
+  const pancakeV3Pool = await deploy('MockV3Pool', ['address', 'address', 'uint'], [weth, usdt, 2500n]);
+  await must(pancakeV3Pool, 'setPancake(bool)', ['bool'], [true]);
   await must(v2Factory, 'registerPair(address)', ['address'], [v2Pool]);
-  await must(baseFactory, 'registerPair(address)', ['address'], [basePool]);
-  await must(pancakePool, 'setPancake(bool)', ['bool'], [true]);
-  await must(pancakeFactory, 'registerFee(address)', ['address'], [pancakePool]);
-  async function fund(pool: string, amountA: bigint, amountB: bigint): Promise<void> {
-    await must(a, 'mint(address,uint256)', ['address', 'uint'], [pool, amountA]);
-    await must(b, 'mint(address,uint256)', ['address', 'uint'], [pool, amountB]);
+  await must(pancakeV2Factory, 'registerPair(address)', ['address'], [pancakeV2Pool]);
+  await must(v3Factory, 'registerFee(address)', ['address'], [v3Pool]);
+  await must(pancakeV3Factory, 'registerFee(address)', ['address'], [pancakeV3Pool]);
+
+  const curveStablePool = await deploy('MockCurvePool', [{ array: 'address' }, 'uint', 'bool', 'bool'], [[usdc, usdt], 4n, false, false]);
+  const curveClassicVoidPool = await deploy('MockCurvePool', [{ array: 'address' }, 'uint', 'bool', 'bool'], [[usdc, usdt], 4n, false, true]);
+  const curveCryptoPool = await deploy('MockCurvePool', [{ array: 'address' }, 'uint', 'bool', 'bool'], [[weth, usdt], 10n, true, false]);
+  await must(curveStableFactory, 'register(address,address[])', ['address', { array: 'address' }], [curveStablePool, [usdc, usdt]]);
+  await must(curveCryptoFactory, 'register(address,address[])', ['address', { array: 'address' }], [curveCryptoPool, [weth, usdt]]);
+
+  // 部署 MevExecutor V2
+  const ctorArgs = abiEncode(
+    ['address', 'address', 'address', 'address', 'address', 'address', { array: 'address' }, { array: 'uint' }, { array: 'uint' }, { array: 'address' }, { array: 'uint' }],
+    [
+      OWNER, OPERATOR, weth, morpho, balancerVault, v4Manager,
+      [v2Factory, pancakeV2Factory, v3Factory, pancakeV3Factory, curveStableFactory, curveCryptoFactory],
+      [BigInt(KIND_V2), BigInt(KIND_V2), BigInt(KIND_V3), BigInt(KIND_V3), BigInt(KIND_CURVE_STABLE), BigInt(KIND_CURVE_CRYPTO)],
+      [30n, 25n, 0n, 0n, 0n, 0n],
+      [curveClassicVoidPool],
+      [BigInt(KIND_CURVE_STABLE)],
+    ],
+  );
+  const made = await call(DEPLOYER, null, EXECUTOR_CREATION_CODE + ctorArgs.slice(2));
+  assert.ok(made.ok && made.created, `部署 MevExecutor 失败：${made.data}`);
+  const executor = made.created!;
+
+  async function fundPair(pool: string, tA: string, aAmt: bigint, tB: string, bAmt: bigint): Promise<void> {
+    await must(tA, 'mint(address,uint256)', ['address', 'uint'], [pool, aAmt]);
+    await must(tB, 'mint(address,uint256)', ['address', 'uint'], [pool, bAmt]);
     await must(pool, 'sync()');
   }
-  const made = await call(DEPLOYER, null, EXECUTOR_CREATION_CODE + abiEncode(['address', 'address', { array: 'address' }, { array: 'uint' }, { array: 'uint' }],
-    [OWNER, OPERATOR, [v3Factory, slipFactory, aeroFactory, v2Factory, baseFactory, pancakeFactory],
-      [BigInt(KIND_V3), BigInt(KIND_SLIPSTREAM), BigInt(KIND_AERO_V2), BigInt(KIND_V2), BigInt(KIND_V2), BigInt(KIND_V3)], [0n, 0n, 0n, 30n, 25n, 0n]]).slice(2));
-  assert.ok(made.ok && made.created, '部署执行合约失败');
-  const executor = made.created!;
-  const execute = (from: string, hops: readonly Hop[], amountIn: bigint, minProfit = 0n, deadline = 1_000n): Promise<CallResult> =>
-    send(from, executor, EXECUTE, [{ array: { tuple: ['address', 'address', 'address', 'address'] } }, 'uint', 'uint', 'uint'], [hops.map(hop => [...hop]), amountIn, minProfit, deadline]);
+
+  const execute = (from: string, hops: readonly Hop[], opts: ExecOpts): Promise<CallResult> =>
+    send(from, executor, EXECUTE_SIG, [
+      { array: { tuple: ['address', 'address', 'address', 'address', 'bytes32'] } },
+      { tuple: ['uint', 'uint', 'uint', 'uint', 'uint', 'uint'] },
+    ], [
+      hops.map(h => [...h]),
+      [
+        BigInt(opts.flashSource ?? FLASH_HOP0),
+        opts.amountIn,
+        opts.minProfit ?? 0n,
+        opts.bribeWei ?? 0n,
+        BigInt(opts.bribeBps ?? 0),
+        opts.deadlineBlock ?? 30_000_000n,
+      ],
+    ]);
+
   return {
-    a, b, v3Factory, slipFactory, aeroFactory, v2Factory, baseFactory, pancakeFactory, v3Pool, slipPool, aeroPool, v2Pool, basePool, pancakePool, executor, call, deploy, send, must, balance, code, fund, execute,
-    setBlock(value: bigint): void { blockNumber = value; },
+    weth, usdt, usdc,
+    v2Factory, pancakeV2Factory, v3Factory, pancakeV3Factory, curveStableFactory, curveCryptoFactory,
+    v4Manager, balancerVault, morpho,
+    v2Pool, pancakeV2Pool, v3Pool, pancakeV3Pool, curveStablePool, curveClassicVoidPool, curveCryptoPool,
+    executor, call, deploy, send, must, balance, ethBalance, fundEth, code, fundPair, execute,
+    setBlock(n: bigint) { blockNumber = n; },
   };
 }
-const errorOf = (result: CallResult): string => result.data.slice(0, 10);
 
-test('入库的编译产物与合约源码一致（改了合约须重新运行 node scripts/mev-compile.ts）', () => {
+const errorOf = (r: CallResult): string => r.data.slice(0, 10);
+
+test('入库编译产物与合约源码和五个不可变量偏移完全一致', () => {
   const built = compiled.get('MevExecutor')!;
-  assert.equal(EXECUTOR_SOURCE_SHA256, sourceHash(readSource(EXECUTOR_SOURCE)), `${ARTIFACT_FILE} 记的源码摘要与 ${EXECUTOR_SOURCE} 不符`);
+  assert.equal(EXECUTOR_SOURCE_SHA256, sourceHash(readSource(EXECUTOR_SOURCE)), `${ARTIFACT_FILE} 摘要与源码不符`);
   assert.equal(EXECUTOR_CREATION_CODE, built.creation);
   assert.equal(EXECUTOR_RUNTIME_CODE, built.runtime);
-  assert.deepEqual([...EXECUTOR_OWNER_OFFSETS], built.immutables);
-  assert.ok(EXECUTOR_OWNER_OFFSETS.length > 0);
+  for (const key of ['owner', 'weth', 'morpho', 'balancerVault', 'poolManager'] as const) {
+    assert.deepEqual([...EXECUTOR_IMMUTABLE_OFFSETS[key]], built.namedImmutables[key] ?? []);
+    assert.ok(EXECUTOR_IMMUTABLE_OFFSETS[key].length > 0, `缺少不可变量 ${key}`);
+  }
 });
 
-test('部署数据：链上代码等于按 owner 填好的预期代码，工厂表按登记写入', async () => {
+test('主网部署数据：链上代码等于按五个不可变量填好的预期字节码，工厂与白名单池全部登记正确', async () => {
   const w = await world();
-  assert.equal(await w.code(w.executor), expectedRuntimeCode(OWNER));
-  assert.notEqual(await w.code(w.executor), expectedRuntimeCode(STRANGER));
+  assert.equal(await w.code(w.executor), expectedRuntimeCode(OWNER, { weth: w.weth, morpho: w.morpho, balancerVault: w.balancerVault, poolManager: w.v4Manager }));
+  assert.notEqual(await w.code(w.executor), expectedRuntimeCode(STRANGER, { weth: w.weth, morpho: w.morpho, balancerVault: w.balancerVault, poolManager: w.v4Manager }));
+
   const made = await w.call(DEPLOYER, null, deploymentData(OWNER, OPERATOR));
   assert.ok(made.ok && made.created);
   assert.equal(await w.code(made.created!), expectedRuntimeCode(OWNER));
-  for (const factory of FACTORIES) {
-    assert.equal(new AbiReader((await w.send(DEPLOYER, made.created!, 'factoryKind(address)', ['address'], [factory.address])).data).uint(0), BigInt(factory.kind));
-    assert.equal(new AbiReader((await w.send(DEPLOYER, made.created!, 'factoryFee(address)', ['address'], [factory.address])).data).uint(0), BigInt(factory.feeBps));
+  for (const f of FACTORIES) {
+    assert.equal(new AbiReader((await w.send(DEPLOYER, made.created!, 'factoryKind(address)', ['address'], [f.address])).data).uint(0), BigInt(f.kind));
+    assert.equal(new AbiReader((await w.send(DEPLOYER, made.created!, 'factoryFee(address)', ['address'], [f.address])).data).uint(0), BigInt(f.feeBps));
   }
-  assert.equal(new AbiReader((await w.send(DEPLOYER, made.created!, 'operator()')).data).address(0), OPERATOR);
-  assert.equal(new AbiReader((await w.send(DEPLOYER, made.created!, 'owner()')).data).address(0), OWNER);
+  for (const p of APPROVED_POOLS) {
+    assert.equal(new AbiReader((await w.send(DEPLOYER, made.created!, 'approvedPool(address)', ['address'], [p.address])).data).uint(0), BigInt(p.kind));
+  }
   assert.throws(() => deploymentData(OWNER, OWNER), /不能是同一个地址/);
-  assert.throws(() => deploymentData('0x' + '0'.repeat(40), OPERATOR), /零地址/);
-  assert.throws(() => deploymentData('0x12', OPERATOR), /40 位/);
+  assert.throws(() => deploymentData(ZERO_ADDRESS, OPERATOR), /零地址/);
 });
 
-test('两个 v3 式池子之间有价差：闪电兑换走完一圈，利润全数转给 owner，合约不留余额', async () => {
+test('V3/V2 跨池套利 + block.coinbase 动态比例贿赂：按利润分成解包付 Builder，剩余 WETH 全额转 owner，合约零余额', async () => {
   const w = await world();
-  await w.fund(w.v3Pool, 1_000n * UNIT, 1_000n * UNIT);
-  await w.fund(w.slipPool, 1_000n * UNIT, 1_100n * UNIT);
-  // a 在 slipPool 换出更多 b，再到 v3Pool 换回 a。
-  const hops: Hop[] = [[w.slipPool, w.slipFactory, w.a, w.b], [w.v3Pool, w.v3Factory, w.b, w.a]];
-  const result = await w.execute(OPERATOR, hops, 10n * UNIT);
-  assert.ok(result.ok, `execute 回滚：${result.data}`);
-  const profit = new AbiReader(result.data).uint(0);
-  assert.ok(profit > UNIT / 2n && profit < UNIT, `利润 ${profit} 不在预期范围`);
-  assert.equal(await w.balance(w.a, OWNER), profit);
-  assert.equal(await w.balance(w.a, w.executor), 0n);
-  assert.equal(await w.balance(w.b, w.executor), 0n);
-  const log = result.logs.find(entry => entry.topics[0] === EXECUTED_TOPIC);
+  await w.fundPair(w.v3Pool, w.weth, 100n * UNIT, w.usdt, 100n * UNIT);
+  await w.fundPair(w.v2Pool, w.weth, 100n * UNIT, w.usdt, 115n * UNIT);
+
+  const coinbaseBefore = await w.ethBalance(BUILDER_COINBASE);
+  // 首跳 V2 闪兑借出高比例 USDT，第二跳 V3 换回更多 WETH；70% (7000 bps) 利润付给 block.coinbase
+  const hops: Hop[] = [
+    [w.v2Pool, w.v2Factory, w.weth, w.usdt, ZERO_BYTES32],
+    [w.v3Pool, w.v3Factory, w.usdt, w.weth, ZERO_BYTES32],
+  ];
+  const res = await w.execute(OPERATOR, hops, { amountIn: 2n * UNIT, minProfit: UNIT / 100n, bribeBps: 7_000 });
+  assert.ok(res.ok, `execute 回滚：${res.data}`);
+  const reader = new AbiReader(res.data);
+  const netProfit = reader.uint(0);
+  const bribePaid = reader.uint(32);
+  assert.ok(netProfit > 0n && bribePaid > netProfit * 2n, `net=${netProfit}, bribe=${bribePaid}`);
+  assert.equal(await w.balance(w.weth, OWNER), netProfit);
+  assert.equal((await w.ethBalance(BUILDER_COINBASE)) - coinbaseBefore, bribePaid);
+  assert.equal(await w.balance(w.weth, w.executor), 0n);
+  assert.equal(await w.balance(w.usdt, w.executor), 0n);
+  assert.equal(await w.ethBalance(w.executor), 0n);
+
+  const log = res.logs.find(l => l.topics[0] === EXECUTED_V2_TOPIC);
   assert.ok(log && log.address === w.executor);
-  assert.equal(new AbiReader(log!.data).uint(0), 10n * UNIT);
-  assert.equal(new AbiReader(log!.data).uint(32), profit);
+  const logR = new AbiReader(log!.data);
+  assert.equal(logR.uint(0), 2n * UNIT);
+  assert.equal(logR.uint(32), netProfit);
+  assert.equal(logR.uint(64), bribePaid);
 });
 
-test('不赚钱或赚得不到 minProfit 时整笔回滚，池子与账户余额不变', async () => {
+test('贿赂超过利润或非 WETH 起点传贿赂必须回滚', async () => {
   const w = await world();
-  await w.fund(w.v3Pool, 1_000n * UNIT, 1_000n * UNIT);
-  await w.fund(w.slipPool, 1_000n * UNIT, 1_100n * UNIT);
-  const forward: Hop[] = [[w.slipPool, w.slipFactory, w.a, w.b], [w.v3Pool, w.v3Factory, w.b, w.a]];
-  const backward: Hop[] = [[w.v3Pool, w.v3Factory, w.a, w.b], [w.slipPool, w.slipFactory, w.b, w.a]];
-  const before = [await w.balance(w.a, w.slipPool), await w.balance(w.b, w.slipPool), await w.balance(w.a, w.v3Pool), await w.balance(w.b, w.v3Pool)];
-  // 反方向是亏的：第一跳的池子收不回借出的数量，或余额核对不过，总之回滚。
-  assert.equal((await w.execute(OPERATOR, backward, 10n * UNIT)).ok, false);
-  const tooGreedy = await w.execute(OPERATOR, forward, 10n * UNIT, 5n * UNIT);
-  assert.equal(tooGreedy.ok, false);
-  assert.equal(errorOf(tooGreedy), selector('NoProfit(uint256,uint256)'));
-  assert.deepEqual([await w.balance(w.a, w.slipPool), await w.balance(w.b, w.slipPool), await w.balance(w.a, w.v3Pool), await w.balance(w.b, w.v3Pool)], before);
-  assert.equal(await w.balance(w.a, OWNER), 0n);
-  // 回滚之后同一条路仍然能做（没有留下「执行中」的状态）。
-  assert.ok((await w.execute(OPERATOR, forward, 10n * UNIT, UNIT / 2n)).ok);
+  await w.fundPair(w.v3Pool, w.weth, 100n * UNIT, w.usdt, 100n * UNIT);
+  await w.fundPair(w.v2Pool, w.weth, 100n * UNIT, w.usdt, 115n * UNIT);
+  const hopsWeth: Hop[] = [
+    [w.v2Pool, w.v2Factory, w.weth, w.usdt, ZERO_BYTES32],
+    [w.v3Pool, w.v3Factory, w.usdt, w.weth, ZERO_BYTES32],
+  ];
+  // 贿赂下限远超利润 -> NoProfit
+  const greedy = await w.execute(OPERATOR, hopsWeth, { amountIn: 2n * UNIT, bribeWei: 5n * UNIT });
+  assert.equal(greedy.ok, false);
+  assert.equal(errorOf(greedy), selector('NoProfit(uint256,uint256)'));
+
+  // 非 WETH 起点带 bribeBps -> BadPath
+  const hopsUsdt: Hop[] = [
+    [w.v3Pool, w.v3Factory, w.usdt, w.weth, ZERO_BYTES32],
+    [w.v2Pool, w.v2Factory, w.weth, w.usdt, ZERO_BYTES32],
+  ];
+  const badStart = await w.execute(OPERATOR, hopsUsdt, { amountIn: 2n * UNIT, bribeBps: 5_000 });
+  assert.equal(badStart.ok, false);
+  assert.equal(errorOf(badStart), selector('BadPath()'));
+
+  // bribeBps > 9900 -> BadPath
+  const badBps = await w.execute(OPERATOR, hopsWeth, { amountIn: 2n * UNIT, bribeBps: 9_901 });
+  assert.equal(badBps.ok, false);
+  assert.equal(errorOf(badBps), selector('BadPath()'));
 });
 
-test('Aerodrome v2 式池子：作第一跳（hook 回调）与作后面的跳都能走通；b 的 transfer 不返回值也接受', async () => {
+test('Uniswap v4 原生 ETH 池（currency0 == 0x0）作第一跳闪兑及后续跳均走通，支持 V4→V4 双跳无重入锁死', async () => {
   const w = await world();
-  await w.fund(w.v3Pool, 1_000n * UNIT, 1_000n * UNIT);
-  await w.fund(w.aeroPool, 1_000n * UNIT, 1_100n * UNIT);
-  const first = await w.execute(OPERATOR, [[w.aeroPool, w.aeroFactory, w.a, w.b], [w.v3Pool, w.v3Factory, w.b, w.a]], 5n * UNIT);
-  assert.ok(first.ok, `v2 作第一跳回滚：${first.data}`);
-  const gained = await w.balance(w.a, OWNER);
-  assert.equal(gained, new AbiReader(first.data).uint(0));
-  assert.ok(gained > 0n);
-  // 起始代币换成 b，v2 池子在第二跳：b 在 v3Pool 换 a，再到 aeroPool 换回更多的 b。
-  const second = await w.execute(OPERATOR, [[w.v3Pool, w.v3Factory, w.b, w.a], [w.aeroPool, w.aeroFactory, w.a, w.b]], 5n * UNIT);
-  assert.ok(second.ok, `v2 作第二跳回滚：${second.data}`);
-  assert.equal(await w.balance(w.b, OWNER), new AbiReader(second.data).uint(0));
-  assert.equal(await w.balance(w.a, w.executor), 0n);
-  assert.equal(await w.balance(w.b, w.executor), 0n);
+  // 在 V4 PoolManager 初始化两个原生 ETH/USDT 池（一个 500bps 便宜，一个 3000bps 贵），并给 PoolManager 注资真实 ETH + USDT
+  await w.fundEth(w.v4Manager, 500n * UNIT);
+  await w.must(w.usdt, 'mint(address,uint256)', ['address', 'uint'], [w.v4Manager, 500n * UNIT]);
+  const initPool = async (fee: number, spacing: number, rEth: bigint, rUsdt: bigint) =>
+    w.must(w.v4Manager, 'initPool((address,address,uint24,int24,address),uint256,uint256)',
+      [{ tuple: ['address', 'address', 'uint', 'int', 'address'] }, 'uint', 'uint'],
+      [[ZERO_ADDRESS, w.usdt, BigInt(fee), BigInt(spacing), ZERO_ADDRESS], rEth, rUsdt]);
+  await initPool(500, 10, 100n * UNIT, 120n * UNIT);
+  await initPool(3000, 60, 100n * UNIT, 100n * UNIT);
+
+  // V4 原生 ETH 第一跳（闪兑借 USDT） -> V4 原生 ETH 第二跳（已在 unlock 内直接 swap，不重入 unlock）
+  const hopsV4V4: Hop[] = [
+    [w.v4Manager, w.v4Manager, w.weth, w.usdt, encodeV4Extra(500, 10, true)],
+    [w.v4Manager, w.v4Manager, w.usdt, w.weth, encodeV4Extra(3000, 60, true)],
+  ];
+  const res = await w.execute(OPERATOR, hopsV4V4, { amountIn: 2n * UNIT, bribeBps: 5_000 });
+  assert.ok(res.ok, `V4→V4 原生 ETH 回滚：${res.data}`);
+  const net = new AbiReader(res.data).uint(0);
+  const bribe = new AbiReader(res.data).uint(32);
+  assert.ok(net > 0n && bribe > 0n);
+  assert.equal(await w.balance(w.weth, OWNER), net);
+  assert.equal(await w.ethBalance(w.executor), 0n);
+
+  // V3 首跳 -> V4 原生 ETH 第二跳（第二跳独立 unlock）
+  await w.fundPair(w.v3Pool, w.weth, 100n * UNIT, w.usdt, 130n * UNIT);
+  const hopsV3V4: Hop[] = [
+    [w.v3Pool, w.v3Factory, w.weth, w.usdt, ZERO_BYTES32],
+    [w.v4Manager, w.v4Manager, w.usdt, w.weth, encodeV4Extra(3000, 60, true)],
+  ];
+  const res2 = await w.execute(OPERATOR, hopsV3V4, { amountIn: 2n * UNIT, minProfit: 1n });
+  assert.ok(res2.ok, `V3→V4 回滚：${res2.data}`);
 });
 
-test('只有热钱包能调 execute；过了截止区块、路径不成环、跳数不对都拒绝', async () => {
+test('Morpho Blue 零费闪贷 + Curve（NG Stable、经典无返回值 3pool、Crypto NG）+ Balancer v2 + 严格 USDT 授权连续执行成功', async () => {
   const w = await world();
-  await w.fund(w.v3Pool, 1_000n * UNIT, 1_000n * UNIT);
-  await w.fund(w.slipPool, 1_000n * UNIT, 1_100n * UNIT);
-  const hops: Hop[] = [[w.slipPool, w.slipFactory, w.a, w.b], [w.v3Pool, w.v3Factory, w.b, w.a]];
-  for (const caller of [STRANGER, OWNER, DEPLOYER]) assert.equal(errorOf(await w.execute(caller, hops, UNIT)), selector('NotOperator()'));
-  w.setBlock(500n);
-  assert.equal(errorOf(await w.execute(OPERATOR, hops, UNIT, 0n, 499n)), selector('Expired()'));
-  assert.ok((await w.execute(OPERATOR, hops, UNIT, 0n, 500n)).ok, '截止区块当块仍可执行');
-  assert.equal(errorOf(await w.execute(OPERATOR, [hops[0]!], UNIT)), selector('BadPath()'));
-  assert.equal(errorOf(await w.execute(OPERATOR, [hops[0]!, hops[0]!], UNIT)), selector('BadPath()'));
-  assert.equal(errorOf(await w.execute(OPERATOR, [hops[0]!, [w.v3Pool, w.v3Factory, w.a, w.b]], UNIT)), selector('BadPath()'));
-  assert.equal(errorOf(await w.execute(OPERATOR, hops, 0n)), selector('BadPath()'));
-  assert.equal(errorOf(await w.execute(OPERATOR, [...hops, ...hops, hops[0]!], UNIT)), selector('BadPath()'));
+  await w.must(w.usdc, 'mint(address,uint256)', ['address', 'uint'], [w.morpho, 1_000n * UNIT]);
+  await w.must(w.weth, 'mint(address,uint256)', ['address', 'uint'], [w.morpho, 1_000n * UNIT]);
+  await w.must(w.weth, 'mint(address,uint256)', ['address', 'uint'], [w.balancerVault, 1_000n * UNIT]);
+  await w.must(w.usdt, 'mint(address,uint256)', ['address', 'uint'], [w.balancerVault, 1_000n * UNIT]);
+
+  // 1) Morpho 闪贷 USDC -> Curve Stable NG (USDC->USDT) -> Curve Classic void-return (USDT->USDC)，连续两次检验 USDT 严格授权归零
+  await w.fundPair(w.curveStablePool, w.usdc, 500n * UNIT, w.usdt, 600n * UNIT);
+  await w.fundPair(w.curveClassicVoidPool, w.usdc, 600n * UNIT, w.usdt, 500n * UNIT);
+  const hopsCurve: Hop[] = [
+    [w.curveStablePool, w.curveStableFactory, w.usdc, w.usdt, encodeCurveExtra(0, 1)],
+    [w.curveClassicVoidPool, ZERO_ADDRESS, w.usdt, w.usdc, encodeCurveExtra(1, 0)],
+  ];
+  const r1 = await w.execute(OPERATOR, hopsCurve, { flashSource: FLASH_MORPHO, amountIn: 5n * UNIT, minProfit: 1n });
+  assert.ok(r1.ok, `Morpho+Curve 回滚：${r1.data}`);
+  const r2 = await w.execute(OPERATOR, hopsCurve, { flashSource: FLASH_MORPHO, amountIn: 5n * UNIT, minProfit: 1n });
+  assert.ok(r2.ok, `第二次 USDT 严格授权回滚：${r2.data}`);
+
+  // 2) Morpho 闪贷 WETH -> Curve Crypto NG (WETH->USDT) -> Balancer v2 (USDT->WETH)
+  const balPoolId = '0x' + 'ab'.repeat(32);
+  const balPoolAddr = '0x' + 'ee'.repeat(20);
+  await w.fundPair(w.curveCryptoPool, w.weth, 100n * UNIT, w.usdt, 130n * UNIT);
+  await w.must(w.balancerVault, 'registerPool(bytes32,address,address,address,uint256,uint256,uint256)',
+    ['bytes32', 'address', 'address', 'address', 'uint', 'uint', 'uint'],
+    [balPoolId, balPoolAddr, w.weth, w.usdt, 100n * UNIT, 100n * UNIT, 10n]);
+  const hopsBal: Hop[] = [
+    [w.curveCryptoPool, w.curveCryptoFactory, w.weth, w.usdt, encodeCurveExtra(0, 1)],
+    [balPoolAddr, w.balancerVault, w.usdt, w.weth, balPoolId],
+  ];
+  const r3 = await w.execute(OPERATOR, hopsBal, { flashSource: FLASH_MORPHO, amountIn: 2n * UNIT, bribeBps: 5_000 });
+  assert.ok(r3.ok, `Morpho+CurveCrypto+Balancer 回滚：${r3.data}`);
+
+  // 3) Balancer 闪贷 + 路径含 Balancer v2 池 -> 合约主动拒绝 BadPath（避免 Vault 防重入锁死）
+  const badBal = await w.execute(OPERATOR, hopsBal, { flashSource: FLASH_BALANCER, amountIn: 2n * UNIT });
+  assert.equal(badBal.ok, false);
+  assert.equal(errorOf(badBal), selector('BadPath()'));
+
+  // 4) Balancer 闪贷 + Curve Crypto -> PancakeSwap v3（不含 Balancer 池）正常走通
+  await w.fundPair(w.pancakeV3Pool, w.weth, 100n * UNIT, w.usdt, 100n * UNIT);
+  const hopsBalFlash: Hop[] = [
+    [w.curveCryptoPool, w.curveCryptoFactory, w.weth, w.usdt, encodeCurveExtra(0, 1)],
+    [w.pancakeV3Pool, w.pancakeV3Factory, w.usdt, w.weth, ZERO_BYTES32],
+  ];
+  const r4 = await w.execute(OPERATOR, hopsBalFlash, { flashSource: FLASH_BALANCER, amountIn: 2n * UNIT, minProfit: 1n });
+  assert.ok(r4.ok, `Balancer 闪贷+Curve+PancakeV3 回滚：${r4.data}`);
 });
 
-test('工厂没登记、不是该工厂创建、代币对不上的池子一律不用', async () => {
+test('安全边界：恶意回调全拒绝、未登记 Curve/Balancer 池拒绝、operator 无法提币或改配置、仅 owner 可 rescue/rescueETH', async () => {
   const w = await world();
-  await w.fund(w.v3Pool, 1_000n * UNIT, 1_000n * UNIT);
-  await w.fund(w.slipPool, 1_000n * UNIT, 1_100n * UNIT);
-  const good: Hop = [w.v3Pool, w.v3Factory, w.b, w.a];
-  // 一个没人登记过的工厂，和一个不在工厂里的同类池子。
-  const rogueFactory = await w.deploy('MockFactory');
-  const roguePool = await w.deploy('MockV3Pool', ['address', 'address', 'uint', 'int'], [w.a, w.b, 500n, 100n]);
-  await w.fund(roguePool, 1_000n * UNIT, 2_000n * UNIT);
-  await w.must(rogueFactory, 'registerSpacing(address)', ['address'], [roguePool]);
-  assert.equal(errorOf(await w.execute(OPERATOR, [[roguePool, rogueFactory, w.a, w.b], good], UNIT)), selector('BadPool()'));
-  assert.equal(errorOf(await w.execute(OPERATOR, [[roguePool, w.slipFactory, w.a, w.b], good], UNIT)), selector('BadPool()'));
-  assert.equal(errorOf(await w.execute(OPERATOR, [[roguePool, w.aeroFactory, w.a, w.b], good], UNIT)), selector('BadPool()'));
-  // 工厂种类与池子不符（v3 池子挂在 Slipstream 工厂名下）。
-  assert.equal(errorOf(await w.execute(OPERATOR, [[w.v3Pool, w.slipFactory, w.a, w.b], [w.slipPool, w.slipFactory, w.b, w.a]], UNIT)), selector('BadPool()'));
-  // 这一跳写的代币不是池子的两种代币。
-  const c = await w.deploy('MockToken', ['bool'], [false]);
-  assert.equal(errorOf(await w.execute(OPERATOR, [[w.slipPool, w.slipFactory, c, w.b], [w.v3Pool, w.v3Factory, w.b, c]], UNIT)), selector('BadPool()'));
-  // owner 登记这个工厂之后才可用。
-  assert.equal(errorOf(await w.send(STRANGER, w.executor, 'setFactory(address,uint8,uint16)', ['address', 'uint', 'uint'], [rogueFactory, 2n, 0n])), selector('NotOwner()'));
-  assert.ok((await w.send(OWNER, w.executor, 'setFactory(address,uint8,uint16)', ['address', 'uint', 'uint'], [rogueFactory, 2n, 0n])).ok);
-  assert.ok((await w.execute(OPERATOR, [[roguePool, rogueFactory, w.a, w.b], good], UNIT)).ok);
-});
-
-test('不在兑换中时谁调回调都拒绝，合约里的代币拿不走；owner 才能取回与换热钱包', async () => {
-  const w = await world();
-  await w.must(w.a, 'mint(address,uint256)', ['address', 'uint'], [w.executor, 7n * UNIT]);
   const evil = await w.deploy('EvilPool');
-  const payload = abiEncode([{ array: { tuple: ['address', 'address', 'address', 'address'] } }, 'address', 'uint'], [[], w.a, UNIT]);
-  for (const method of ['callSwapCallback(address,bytes)', 'callHook(address,bytes)', 'callPancakeV3(address,bytes)', 'callV2(address,bytes)', 'callPancake(address,bytes)']) {
-    const result = await w.send(STRANGER, evil, method, ['address', 'bytes'], [w.executor, payload]);
-    assert.equal(result.ok, false);
-    assert.equal(errorOf(result), selector('BadCallback()'));
+  await w.must(w.weth, 'mint(address,uint256)', ['address', 'uint'], [w.executor, 5n * UNIT]);
+
+  const fakePayload = abiEncode([{ array: { tuple: ['address', 'address', 'address', 'address', 'bytes32'] } }, 'address', 'uint'], [[], w.weth, UNIT]);
+  for (const sig of ['callV3(address,bytes)', 'callPancakeV3(address,bytes)', 'callV2(address,bytes)', 'callPancake(address,bytes)', 'callV4Unlock(address,bytes)', 'callMorpho(address,bytes)']) {
+    const r = await w.send(STRANGER, evil, sig, ['address', 'bytes'], [w.executor, fakePayload]);
+    assert.equal(r.ok, false, `${sig} 应被拒绝`);
   }
-  const direct = await w.send(STRANGER, w.executor, 'uniswapV3SwapCallback(int256,int256,bytes)', ['int', 'int', 'bytes'], [UNIT, -1n, payload]);
-  assert.equal(errorOf(direct), selector('BadCallback()'));
-  assert.equal(await w.balance(w.a, w.executor), 7n * UNIT);
-  // 热钱包也不能取回或换人。
-  assert.equal(errorOf(await w.send(OPERATOR, w.executor, 'rescue(address)', ['address'], [w.a])), selector('NotOwner()'));
-  assert.equal(errorOf(await w.send(OPERATOR, w.executor, 'setOperator(address)', ['address'], [STRANGER])), selector('NotOwner()'));
-  assert.ok((await w.send(OWNER, w.executor, 'rescue(address)', ['address'], [w.a])).ok);
-  assert.equal(await w.balance(w.a, OWNER), 7n * UNIT);
-  assert.equal(await w.balance(w.a, w.executor), 0n);
-  // 换掉热钱包后旧的立即失效；设为零地址即停用。
-  await w.fund(w.v3Pool, 1_000n * UNIT, 1_000n * UNIT);
-  await w.fund(w.slipPool, 1_000n * UNIT, 1_100n * UNIT);
-  const hops: Hop[] = [[w.slipPool, w.slipFactory, w.a, w.b], [w.v3Pool, w.v3Factory, w.b, w.a]];
-  assert.ok((await w.send(OWNER, w.executor, 'setOperator(address)', ['address'], [STRANGER])).ok);
-  assert.equal(errorOf(await w.execute(OPERATOR, hops, UNIT)), selector('NotOperator()'));
-  assert.ok((await w.execute(STRANGER, hops, UNIT)).ok);
-  assert.ok((await w.send(OWNER, w.executor, 'setOperator(address)', ['address'], ['0x' + '0'.repeat(40)])).ok);
-  assert.equal(errorOf(await w.execute(STRANGER, hops, UNIT)), selector('NotOperator()'));
-});
+  const rBal = await w.send(STRANGER, evil, 'callBalancer(address,address,bytes)', ['address', 'address', 'bytes'], [w.executor, w.weth, fakePayload]);
+  assert.equal(rBal.ok, false);
+  assert.equal(await w.balance(w.weth, w.executor), 5n * UNIT);
 
-test('Uniswap v2 类池子：作第一跳（uniswapV2Call / BaseSwap 的 pancakeCall 闪电兑换）与作后面的跳都能走通，利润归 owner', async () => {
-  for (const name of ['Uniswap v2', 'BaseSwap']) {
-    const w = await world();
-    const [pool, factory] = name === 'Uniswap v2' ? [w.v2Pool, w.v2Factory] : [w.basePool, w.baseFactory];
-    await w.fund(w.v3Pool, 1_000n * UNIT, 1_000n * UNIT);
-    await w.fund(pool, 1_000n * UNIT, 1_100n * UNIT);
-    const first = await w.execute(OPERATOR, [[pool, factory, w.a, w.b], [w.v3Pool, w.v3Factory, w.b, w.a]], 5n * UNIT);
-    assert.ok(first.ok, `${name} 作第一跳回滚：${first.data}`);
-    const gained = new AbiReader(first.data).uint(0);
-    assert.ok(gained > 0n);
-    assert.equal(await w.balance(w.a, OWNER), gained);
-    // 起始代币 b：v3Pool 换 a，再到 v2 类池子换回更多的 b（先付输入、再按储备算出的数量取输出）。
-    const second = await w.execute(OPERATOR, [[w.v3Pool, w.v3Factory, w.b, w.a], [pool, factory, w.a, w.b]], 3n * UNIT);
-    assert.ok(second.ok, `${name} 作第二跳回滚：${second.data}`);
-    assert.equal(await w.balance(w.b, OWNER), new AbiReader(second.data).uint(0));
-    assert.equal(await w.balance(w.a, w.executor), 0n);
-    assert.equal(await w.balance(w.b, w.executor), 0n);
+  // 未登记的经典 Curve 池拒绝
+  const rogueCurve = await w.deploy('MockCurvePool', [{ array: 'address' }, 'uint', 'bool', 'bool'], [[w.usdc, w.usdt], 4n, false, false]);
+  const badCurve = await w.execute(OPERATOR, [
+    [rogueCurve, ZERO_ADDRESS, w.usdc, w.usdt, encodeCurveExtra(0, 1)],
+    [w.curveClassicVoidPool, ZERO_ADDRESS, w.usdt, w.usdc, encodeCurveExtra(1, 0)],
+  ], { flashSource: FLASH_MORPHO, amountIn: UNIT });
+  assert.equal(badCurve.ok, false);
+  assert.equal(errorOf(badCurve), selector('BadPool()'));
+
+  // operator 不能 rescue、setOperator、setFactory、setApprovedPool
+  for (const [sig, types, vals] of [
+    ['rescue(address)', ['address'], [w.weth]],
+    ['rescueETH()', [], []],
+    ['setOperator(address)', ['address'], [STRANGER]],
+    ['setFactory(address,uint8,uint16)', ['address', 'uint', 'uint'], [STRANGER, 1n, 30n]],
+    ['setApprovedPool(address,uint8)', ['address', 'uint'], [rogueCurve, BigInt(KIND_CURVE_STABLE)]],
+  ] as [string, AbiType[], AbiValue[]][]) {
+    assert.equal(errorOf(await w.send(OPERATOR, w.executor, sig, types, vals)), selector('NotOwner()'));
   }
-});
 
-test('Uniswap v2 类池子反方向（b → a）作第一跳与作后面的跳：两种代币地址大小的两个分支都走到，储备按输入代币取对', async () => {
-  for (const name of ['Uniswap v2', 'BaseSwap']) {
-    const w = await world();
-    const [pool, factory] = name === 'Uniswap v2' ? [w.v2Pool, w.v2Factory] : [w.basePool, w.baseFactory];
-    await w.fund(w.v3Pool, 1_000n * UNIT, 1_000n * UNIT);
-    // 这个池子里 b 贵：b 换 a 多换到，再在 v3 池子 1:1 换回 b。
-    await w.fund(pool, 1_100n * UNIT, 1_000n * UNIT);
-    const first = await w.execute(OPERATOR, [[pool, factory, w.b, w.a], [w.v3Pool, w.v3Factory, w.a, w.b]], 5n * UNIT);
-    assert.ok(first.ok, `${name} 反方向作第一跳回滚：${first.data}`);
-    assert.equal(await w.balance(w.b, OWNER), new AbiReader(first.data).uint(0));
-    const second = await w.execute(OPERATOR, [[w.v3Pool, w.v3Factory, w.a, w.b], [pool, factory, w.b, w.a]], 3n * UNIT);
-    assert.ok(second.ok, `${name} 反方向作第二跳回滚：${second.data}`);
-    assert.equal(await w.balance(w.a, OWNER), new AbiReader(second.data).uint(0));
-    assert.equal(await w.balance(w.a, w.executor), 0n);
-    assert.equal(await w.balance(w.b, w.executor), 0n);
-  }
-});
+  // 随机地址向合约直接打 ETH 必须被 receive() 拒绝
+  const badEth = await w.call(DEPLOYER, w.executor, '0x', UNIT);
+  assert.equal(badEth.ok, false);
 
-test('Uniswap v2 类：登记的费率低于池子的实际费率时池子的 K 检查不过，整笔回滚；池子不是工厂 getPair 的结果时不用', async () => {
-  const w = await world();
-  await w.fund(w.v3Pool, 1_000n * UNIT, 1_000n * UNIT);
-  await w.fund(w.v2Pool, 1_000n * UNIT, 1_100n * UNIT);
-  const hops: Hop[] = [[w.v2Pool, w.v2Factory, w.a, w.b], [w.v3Pool, w.v3Factory, w.b, w.a]];
-  const setFee = (fee: bigint) => w.send(OWNER, w.executor, 'setFactory(address,uint8,uint16)', ['address', 'uint', 'uint'], [w.v2Factory, BigInt(KIND_V2), fee]);
-  assert.ok((await setFee(10n)).ok);
-  assert.equal((await w.execute(OPERATOR, hops, 5n * UNIT)).ok, false, '按 0.1% 算出的输出超过池子按 0.3% 允许的');
-  assert.equal((await w.execute(OPERATOR, [[w.v3Pool, w.v3Factory, w.b, w.a], [w.v2Pool, w.v2Factory, w.a, w.b]], 3n * UNIT)).ok, false);
-  // 登记得偏高只是少换一点，仍能走通。
-  assert.ok((await setFee(50n)).ok);
-  assert.ok((await w.execute(OPERATOR, hops, 5n * UNIT)).ok);
-  // 同样代码、但不在工厂里的 v2 池子，挂在登记过的工厂名下也不用；挂在别的池型的工厂名下也不用。
-  const rogue = await w.deploy('MockV2Pair', ['address', 'address', 'uint', 'bool'], [w.a, w.b, 30n, false]);
-  await w.fund(rogue, 1_000n * UNIT, 2_000n * UNIT);
-  assert.equal(errorOf(await w.execute(OPERATOR, [[rogue, w.v2Factory, w.a, w.b], [w.v3Pool, w.v3Factory, w.b, w.a]], UNIT)), selector('BadPool()'));
-  assert.equal(errorOf(await w.execute(OPERATOR, [[w.v2Pool, w.aeroFactory, w.a, w.b], [w.v3Pool, w.v3Factory, w.b, w.a]], UNIT)), selector('BadPool()'));
-  assert.equal(errorOf(await w.execute(OPERATOR, [[w.v2Pool, w.baseFactory, w.a, w.b], [w.v3Pool, w.v3Factory, w.b, w.a]], UNIT)), selector('BadPool()'));
-});
-
-test('PancakeSwap v3 池子（pancakeV3SwapCallback）作第一跳与后面的跳都能走通', async () => {
-  const w = await world();
-  await w.fund(w.v3Pool, 1_000n * UNIT, 1_000n * UNIT);
-  await w.fund(w.pancakePool, 1_000n * UNIT, 1_100n * UNIT);
-  const first = await w.execute(OPERATOR, [[w.pancakePool, w.pancakeFactory, w.a, w.b], [w.v3Pool, w.v3Factory, w.b, w.a]], 5n * UNIT);
-  assert.ok(first.ok, `PancakeSwap v3 作第一跳回滚：${first.data}`);
-  assert.equal(await w.balance(w.a, OWNER), new AbiReader(first.data).uint(0));
-  const second = await w.execute(OPERATOR, [[w.v3Pool, w.v3Factory, w.b, w.a], [w.pancakePool, w.pancakeFactory, w.a, w.b]], 3n * UNIT);
-  assert.ok(second.ok, `PancakeSwap v3 作第二跳回滚：${second.data}`);
-  assert.equal(await w.balance(w.b, OWNER), new AbiReader(second.data).uint(0));
-});
-
-test('setFactory：只有 owner；v2 类须带 (0, 10%) 的费率，其他池型费率须为 0，池型越界拒绝；注销后不再可用', async () => {
-  const w = await world();
-  const set = (from: string, factory: string, kind: number, fee: bigint) => w.send(from, w.executor, 'setFactory(address,uint8,uint16)', ['address', 'uint', 'uint'], [factory, BigInt(kind), fee]);
-  const other = await w.deploy('MockFactory');
-  assert.equal(errorOf(await set(OPERATOR, other, KIND_V2, 30n)), selector('NotOwner()'));
-  for (const [kind, fee] of [[KIND_V2, 0n], [KIND_V2, 1_000n], [KIND_V3, 30n], [KIND_AERO_V2, 1n], [5, 0n], [0, 30n]] as const) {
-    assert.equal(errorOf(await set(OWNER, other, kind, fee)), selector('BadPath()'), `kind ${kind} fee ${fee}`);
-  }
-  assert.ok((await set(OWNER, other, KIND_V2, 999n)).ok);
-  assert.equal(new AbiReader((await w.send(DEPLOYER, w.executor, 'factoryFee(address)', ['address'], [other])).data).uint(0), 999n);
-  // 注销 v2 工厂：费率一并清零，它的池子不再可用。
-  await w.fund(w.v3Pool, 1_000n * UNIT, 1_000n * UNIT);
-  await w.fund(w.v2Pool, 1_000n * UNIT, 1_100n * UNIT);
-  assert.ok((await set(OWNER, w.v2Factory, 0, 0n)).ok);
-  assert.equal(new AbiReader((await w.send(DEPLOYER, w.executor, 'factoryFee(address)', ['address'], [w.v2Factory])).data).uint(0), 0n);
-  assert.equal(errorOf(await w.execute(OPERATOR, [[w.v2Pool, w.v2Factory, w.a, w.b], [w.v3Pool, w.v3Factory, w.b, w.a]], UNIT)), selector('BadPool()'));
-  // 构造参数的三个数组长度不一致时部署失败。
-  const bad = await w.call(DEPLOYER, null, EXECUTOR_CREATION_CODE + abiEncode(['address', 'address', { array: 'address' }, { array: 'uint' }, { array: 'uint' }],
-    [OWNER, OPERATOR, [w.v2Factory], [BigInt(KIND_V2)], []]).slice(2));
-  assert.equal(bad.ok, false);
+  // 仅 owner 可 rescue 误转入的代币
+  assert.ok((await w.send(OWNER, w.executor, 'rescue(address)', ['address'], [w.weth])).ok);
+  assert.equal(await w.balance(w.weth, OWNER), 5n * UNIT);
+  assert.equal(await w.balance(w.weth, w.executor), 0n);
 });

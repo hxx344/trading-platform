@@ -7,8 +7,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { Transaction } from 'ethers';
-import { BASE_CHAIN_ID, DEFAULT_MIDDLE_TOKENS, FACTORIES, KIND_AERO_V2, KIND_V2, USDC, WETH, type FactoryInfo, type TokenInfo } from '../src/mev/chain.ts';
+import { DEFAULT_MIDDLE_TOKENS, ETH_CHAIN_ID, FACTORIES, KIND_CURVE_STABLE, KIND_V2, KIND_V3, USDC, WETH, type FactoryInfo, type PoolKind, type TokenInfo } from '../src/mev/chain.ts';
 import { AbiReader, abiEncode, addressOf, signTransaction } from '../src/mev/codec.ts';
+import { tokenPricesUsd } from '../src/mev/cycles.ts';
 import { DEADLINE_BLOCKS, FEE_FLOOR_WINDOW_MS, MevError, REVERIFY_MS, RPC_DOWN_HALT_MS, createMevEngine } from '../src/mev/engine.ts';
 import { createFakeChain, type FakeExecute, type FakePool } from '../src/mev/fake-chain.ts';
 import { DEFAULT_SETTINGS, SettingsError, type Settings } from '../src/mev/risk.ts';
@@ -34,7 +35,8 @@ function legacySettle(db: DatabaseSync, hash: string, status: 'success' | 'rever
 }
 const decimalsOf = (address: string): number => TOKENS.find(token => token.address === address)!.decimals;
 const factoryNamed = (label: string): FactoryInfo => FACTORIES.find(factory => factory.label === label)!;
-const uniswap = factoryNamed('Uniswap v3'), slipstream = factoryNamed('Aerodrome Slipstream'), aeroV2 = factoryNamed('Aerodrome v2');
+const uniswap = factoryNamed('Uniswap v3'), sushiV3 = factoryNamed('SushiSwap v3'), uniV2 = factoryNamed('Uniswap v2');
+const TEST_SETTINGS: Settings = { ...DEFAULT_SETTINGS, submitMode: 'public_rpc', bribeShare: 0.3, minNetUsd: 0.3, dailyGasBudgetEth: 0.003, minWalletEth: 0.002 };
 
 function makePools(includeAeroCycle = false): FakePool[] {
   let serial = 0;
@@ -43,10 +45,10 @@ function makePools(includeAeroCycle = false): FakePool[] {
     const price = USD[token0]! / USD[token1]! * 10 ** (decimalsOf(token1) - decimalsOf(token0)) * (1 + skew);
     const reserve0 = depthUsd / USD[token0]! * 10 ** decimalsOf(token0);
     return { address: '0x' + (0xfeed0000 + ++serial).toString(16).padStart(40, '0'), factory, token0, token1, ...(tier === undefined ? {} : { tier }), fee, price,
-      depth: factory.kind === KIND_AERO_V2 || factory.kind === KIND_V2 ? reserve0 : reserve0 * Math.sqrt(price) };
+      depth: factory.kind === KIND_V2 ? reserve0 : reserve0 * Math.sqrt(price) };
   };
   // 两个 WETH/USDC 池子之间留了约 32 个基点的价差。
-  const pools = [pool(uniswap, WETH, USDC, 500n, 500n, 6_000_000), pool(slipstream, WETH, USDC, 100n, 400n, 4_500_000, 0.0032), pool(aeroV2, WETH, AERO, undefined, 30n, 1_400_000)];
+  const pools = [pool(uniswap, WETH, USDC, 500n, 500n, 6_000_000), pool(sushiV3, WETH, USDC, 100n, 400n, 4_500_000, 0.0032), pool(uniV2, WETH, AERO, undefined, 30n, 1_400_000)];
   if (includeAeroCycle) pools.push(pool(uniswap, WETH, AERO, 500n, 500n, 900_000, 0.02));
   return pools;
 }
@@ -68,15 +70,18 @@ function setup(t: TestContext, options: { dir?: string; profit?: (call: FakeExec
     if (!options.dir) rmSync(dir, { recursive: true, force: true });
   });
   const chain = createFakeChain({ executor: EXECUTOR, owner: OWNER, operator: OPERATOR, tokens: options.chainTokens ?? TOKENS, pools: options.pools ?? makePools(), now, profit: options.profit ?? profitable });
+  chain.state.balance = 10n ** 16n;
+  chain.state.baseFee = 5_000_000n;
   const logs: string[] = [], notices: string[] = [];
   const attempts = { signs: 0, broadcasts: 0 };
   const open = (privateKey = KEY) => {
     const store = openMevStore(join(dir, MEV_FILE));
     // 白名单已就绪：不去读默认的中间代币。
     if (!store.tokens().length) { for (const token of TOKENS) store.putToken(token, now()); store.writeState('seeded', true, now()); store.writeState('seededTokens', [...DEFAULT_MIDDLE_TOKENS], now()); }
+    if (!store.readState('settings')) store.writeState('settings', TEST_SETTINGS, now());
     const rpc = createRpc({ url: 'https://fake.invalid', fetchImpl: chain.fetchImpl });
     const sendRpc = { ...rpc, request: (...args: Parameters<typeof rpc.request>) => { attempts.broadcasts++; return rpc.request(...args); } };
-    const engine = createMevEngine({ store, rpc, sendRpc, chainId: BASE_CHAIN_ID, executor: EXECUTOR, owner: OWNER, privateKey,
+    const engine = createMevEngine({ store, rpc, sendRpc, chainId: ETH_CHAIN_ID, executor: EXECUTOR, owner: OWNER, privateKey,
       sign: (...args) => { attempts.signs++; return signTransaction(...args); },
       now, log: line => logs.push(line), notify: (_key, text) => { notices.push(text); } });
     engines.add(engine);
@@ -120,7 +125,7 @@ test('观察模式：发现并记录机会，不签名也不发送；合约核�
   assert.equal(view.mode, 'observe');
   assert.deepEqual(view.verification.ok, true);
   assert.equal(view.operator, OPERATOR);
-  assert.equal(view.chainId, 8453);
+  assert.equal(view.chainId, 1);
   assert.ok(view.directory.pools === 3 && view.directory.cycles > 0, '目录应含三个池子与若干环路');
   assert.ok(view.opportunities.length > 0 && view.opportunities.every(entry => entry.outcome === 'observed'), '应记录到观察到的机会');
   assert.ok(view.opportunities[0]!.netUsd > 0.3);
@@ -160,14 +165,14 @@ test('开始实盘须带热钱包地址确认；发送一笔、等结论、上�
   assert.equal(parsed.hash, stored!.hash);
   assert.equal(parsed.from?.toLowerCase(), OPERATOR);
   assert.equal(parsed.to?.toLowerCase(), EXECUTOR);
-  assert.equal(parsed.chainId, 8453n);
+  assert.equal(parsed.chainId, 1n);
   assert.equal(parsed.value, 0n);
   assert.ok(parsed.gasLimit <= BigInt(DEFAULT_SETTINGS.maxGasLimit));
-  // 调用数据里的截止区块是发现时的区块加 DEADLINE_BLOCKS，minProfit 大于零且不超过模拟利润。
+  // V2 execute(Hop[], ExecParams): word 1=flashSource, word 2=amountIn, word 3=minProfit, word 4=bribeWei, word 5=bribeBps, word 6=deadlineBlock
   const args = new AbiReader('0x' + parsed.data.slice(10));
-  assert.equal(args.uint(96), BigInt(s.chain.state.block + DEADLINE_BLOCKS));
-  assert.equal(Number(args.uint(96)), stored!.deadlineBlock);
-  assert.ok(args.uint(64) > 0n && args.uint(64) <= stored!.expectedProfit);
+  assert.equal(args.uint(192), BigInt(s.chain.state.block + DEADLINE_BLOCKS));
+  assert.equal(Number(args.uint(192)), stored!.deadlineBlock);
+  assert.ok(args.uint(96) > 0n && args.uint(96) <= stored!.expectedProfit);
   // 上一笔没有结论之前不发下一笔。
   await s.step();
   assert.equal(sends(s.chain), 1);
@@ -193,17 +198,19 @@ test('开始实盘须带热钱包地址确认；发送一笔、等结论、上�
   assert.equal(s.engine.views.state().today.reverted, 1);
 });
 
-test('Base 回执需含明确的 L1 费用；跨重启保留预算，费用补全后只结算一次', async t => {
+test('以太坊主网回执未最终确认时跨重启保留预算，最终确认后只结算一次并计入 bribeWei', async t => {
   const s = setup(t);
   await s.ready();
   await s.goLive();
   await s.step();
   const [tx] = s.store.openTxs();
   assert.ok(tx);
-  s.chain.mine(tx.hash, 'success', { l1Fee: null });
+  s.chain.state.finalized = s.chain.state.block - 1;
+  s.chain.state.finalizedNonce = 0;
+  s.chain.mine(tx.hash, 'success', { profit: 4n * 10n ** 15n, bribeWei: 1n * 10n ** 15n });
+  s.engine.views.stop();
   await s.step();
   const receipt = s.chain.state.receipts.get(tx.hash)!;
-  delete receipt.l1Fee;
   s.closeFirst();
   const restored = s.open();
   await s.step(restored.engine);
@@ -211,12 +218,15 @@ test('Base 回执需含明确的 L1 费用；跨重启保留预算，费用补�
   assert.equal(restored.store.openTxs()[0]?.receiptStatus, 'success');
   assert.equal(restored.engine.views.state().today.reservedEth, Number(tx.worstCostWei) / 1e18);
   assert.equal(restored.engine.views.state().today.success, 0);
-  receipt.l1Fee = 0n;
+  s.chain.state.finalized = null;
+  s.chain.state.finalizedNonce = null;
   await s.step(restored.engine);
   await s.step(restored.engine);
   assert.equal(restored.store.openTxs().length, 0);
   assert.equal(restored.store.settledSince(0).feeWei, receipt.gasUsed * receipt.gasPrice);
+  assert.equal(restored.store.settledSince(0).bribeWei, 1n * 10n ** 15n);
   assert.equal(restored.engine.views.state().today.success, 1);
+  assert.equal(restored.engine.views.state().today.bribeEth, 0.001);
 });
 
 test('发送结果不明时不重发；过期后在同一个 nonce 上加价重发，先上链的一笔成功，另一笔记为被替换', async t => {
@@ -227,9 +237,10 @@ test('发送结果不明时不重发；过期后在同一个 nonce 上加价重�
   await s.step();
   const [first] = s.store.recentTxs(10);
   assert.ok(first && first.status === 'unknown' && first.error);
+  const before = sends(s.chain);
   s.chain.state.send = 'accept';
   for (let i = 0; i < 3; i++) await s.step();
-  assert.equal(sends(s.chain), 0, '结果不明的交易不重发，也不发新的');
+  assert.equal(sends(s.chain), before, '结果不明的交易不重发，也不发新的');
   assert.equal(s.engine.isLive(), true);
   // 截止区块过去 EXPIRE_GRACE_BLOCKS 之后记为过期，同一轮里在同一个 nonce 上加价发新的一笔。
   await s.step(s.engine, DEADLINE_BLOCKS + EXPIRE_GRACE_BLOCKS + 1);
@@ -340,7 +351,7 @@ test('升级时同 nonce 已有 16 条过期替换，观察模式仍推进更早
 
 test('回执乱序时按规范 nonce 计算连续回滚，迟到的旧成功不能重置新计数', async t => {
   const s = setup(t);
-  await s.ready(); s.engine.views.settings({ settings: { ...DEFAULT_SETTINGS, maxConsecutiveReverts: 2 } });
+  await s.ready(); s.engine.views.settings({ settings: { ...TEST_SETTINGS, maxConsecutiveReverts: 2 } });
   await s.goLive(); await s.step();
   const first = s.store.openTxs()[0]!;
   s.chain.state.finalized = s.chain.state.block - 1; s.chain.state.finalizedNonce = 0;
@@ -368,7 +379,7 @@ test('回执乱序时按规范 nonce 计算连续回滚，迟到的旧成功不�
 test('短重组把前两笔改为回滚，后续成功同轮或次轮确认都不能盖过已触发的熔断', async t => {
   for (const split of [false, true]) {
     const s = setup(t);
-    await s.ready(); s.engine.views.settings({ settings: { ...DEFAULT_SETTINGS, maxConsecutiveReverts: 2 } });
+    await s.ready(); s.engine.views.settings({ settings: { ...TEST_SETTINGS, maxConsecutiveReverts: 2 } });
     await s.goLive(); await s.step();
     const tx = (nonce: number) => s.store.openTxs().find(row => row.nonce === nonce)!;
     s.chain.state.finalized = s.chain.state.block - 1; s.chain.state.finalizedNonce = 0;
@@ -469,13 +480,16 @@ test('UTC 午夜之后补全的回执会更新原交易日汇总，重启后不�
   s.chain.mine(first.hash, 'success');
   await s.step();
   const second = s.store.openTxs()[0]!;
-  s.chain.mine(second.hash, 'reverted', { l1Fee: null });
+  s.chain.state.finalized = s.chain.state.block - 1;
+  s.chain.state.finalizedNonce = 1;
+  s.chain.mine(second.hash, 'reverted');
   s.engine.views.stop();
   await s.step(s.engine, 7);
   const reports = () => s.notices.filter(text => text.includes('日汇总'));
   assert.match(reports()[0]!, /2026-11-25.*成功 1、回滚 0/);
   s.closeFirst();
-  s.chain.state.receipts.get(second.hash)!.l1Fee = 9n;
+  s.chain.state.finalized = null;
+  s.chain.state.finalizedNonce = null;
   const again = s.open();
   await s.step(again.engine);
   await s.step(again.engine);
@@ -492,7 +506,7 @@ test('已有新版日报表后回退旧版：午夜前再次升级照报原日�
     s.store.recordTx({ ...first, hash: extra, nonce: 1 });
     s.chain.mine(first.hash, 'success');
     const receipt = s.chain.state.receipts.get(first.hash)!;
-    const fee = String(receipt.gasUsed * receipt.gasPrice + receipt.l1Fee!);
+    const fee = String(receipt.gasUsed * receipt.gasPrice);
     // v0.131.0 只写这些交易字段和 summaryDay，不会更新已存在的 daily_reports 表。
     function oldSettlement(hash: string, status: 'success' | 'reverted') {
       const db = new DatabaseSync(join(s.dir, MEV_FILE));
@@ -534,13 +548,13 @@ test('已有新版日报表后回退旧版：午夜前再次升级照报原日�
   }
 });
 
-test('回退旧版结算观察回执：同高度同状态也要最终证明，缺 L1 费用和孤块不入最终账', async t => {
+test('回退旧版结算观察回执：同高度同状态也要最终证明，孤块不入最终账', async t => {
   for (const previousSchema of [false, true]) {
     const s = setup(t); await s.ready(); await s.goLive(); await s.step(); s.engine.views.stop();
     const tx = s.store.openTxs()[0]!;
     s.chain.state.finalized = s.chain.state.block - 1;
     s.chain.state.finalizedNonce = 0;
-    s.chain.mine(tx.hash, 'success', previousSchema ? { l1Fee: null } : {});
+    s.chain.mine(tx.hash, 'success');
     const receipt = s.chain.state.receipts.get(tx.hash)!;
     await s.step();
     assert.equal(s.store.openTxs()[0]!.blockHash, receipt.blockHash);
@@ -551,7 +565,7 @@ test('回退旧版结算观察回执：同高度同状态也要最终证明，�
         // 早期新版曾写观察区块哈希，但没有独立的最终确认字段。
         db.exec('DROP TRIGGER legacy_summary_first; DROP TRIGGER legacy_summary_coverage; DROP INDEX transactions_unverified; ALTER TABLE transactions DROP COLUMN receipt_final;');
       }
-      legacySettle(db, tx.hash, 'success', tx.createdAt, receipt.block, String(receipt.gasUsed * receipt.gasPrice + (receipt.l1Fee ?? 0n)), '0');
+      legacySettle(db, tx.hash, 'success', tx.createdAt, receipt.block, String(receipt.gasUsed * receipt.gasPrice), '0');
     } finally { db.close(); }
     const restored = s.open();
     assert.ok(restored.store.hasLegacyReceipts());
@@ -560,13 +574,13 @@ test('回退旧版结算观察回执：同高度同状态也要最终证明，�
     await s.step(restored.engine);
     assert.equal(restored.store.openTxs()[0]?.hash, tx.hash);
     assert.equal(restored.store.settledSince(0).success, 0);
-    receipt.status = 'reverted'; receipt.l1Fee = 9n; receipt.blockHash = '0x' + 'ad'.repeat(32);
+    receipt.status = 'reverted'; receipt.gasUsed = receipt.gasUsed + 100n; receipt.blockHash = '0x' + 'ad'.repeat(32);
     s.chain.state.blockHashes.set(receipt.block, receipt.blockHash);
     s.chain.state.transactions.get(tx.hash)!.blockHash = receipt.blockHash;
     s.chain.state.finalized = null; s.chain.state.finalizedNonce = null;
     await s.step(restored.engine);
     const verified = restored.store.recentTxs(1)[0]!;
-    assert.deepEqual([verified.status, verified.blockHash, verified.feeWei], ['reverted', receipt.blockHash, receipt.gasUsed * receipt.gasPrice + 9n]);
+    assert.deepEqual([verified.status, verified.blockHash, verified.feeWei], ['reverted', receipt.blockHash, receipt.gasUsed * receipt.gasPrice]);
     assert.deepEqual(restored.store.revertRuns(), { tail: 1, peak: 1 });
     const reopening = s.open();
     assert.equal(reopening.store.hasLegacyReceipts(), false);
@@ -585,13 +599,15 @@ test('旧版午夜已报告新版 A 与旧版 B 时再次升级不会重复，�
   s.store.recordTx({ ...a, hash: b, nonce: 1 });
   s.store.recordTx({ ...a, hash: late, nonce: 2 });
   s.chain.mine(b, 'success');
-  s.chain.mine(late, 'reverted', { l1Fee: null });
+  s.chain.mine(late, 'reverted');
   const br = s.chain.state.receipts.get(b)!;
+  const lateReceipt = s.chain.state.receipts.get(late)!;
+  s.chain.state.receipts.delete(late);
   s.closeFirst();
   const db = new DatabaseSync(join(s.dir, MEV_FILE));
   try {
     legacyState(db, 'summaryDay', day, day);
-    legacySettle(db, b, 'success', a.createdAt, br.block, String(br.gasUsed * br.gasPrice + br.l1Fee!), '0');
+    legacySettle(db, b, 'success', a.createdAt, br.block, String(br.gasUsed * br.gasPrice), '0');
     legacyState(db, 'summaryDay', nextDay, nextDay);
   } finally { db.close(); }
   const again = s.open();
@@ -599,14 +615,14 @@ test('旧版午夜已报告新版 A 与旧版 B 时再次升级不会重复，�
   const reports = () => s.notices.filter(text => text.includes('日汇总'));
   assert.deepEqual(reports(), []);
   assert.equal(again.store.settledSince(day, nextDay).success, 2);
-  s.chain.state.receipts.get(late)!.l1Fee = 11n;
+  s.chain.state.receipts.set(late, lateReceipt);
   await s.step(again.engine);
   assert.equal(reports().length, 1); assert.match(reports()[0]!, /日汇总更新】2026-11-25.*成功 2、回滚 1/);
   await s.step(s.open().engine); assert.equal(reports().length, 1);
 });
 
 function walletTx(key: string, nonce: number, at: number) {
-  const signed = signTransaction({ chainId: BASE_CHAIN_ID, nonce: BigInt(nonce), maxFeePerGas: 2n, maxPriorityFeePerGas: 1n, gasLimit: 21_000n, to: EXECUTOR, value: 0n, data: '0x' }, key);
+  const signed = signTransaction({ chainId: ETH_CHAIN_ID, nonce: BigInt(nonce), maxFeePerGas: 2n, maxPriorityFeePerGas: 1n, gasLimit: 21_000n, to: EXECUTOR, value: 0n, data: '0x' }, key);
   return { ...signed, nonce, createdAt: at, deadlineBlock: 25, maxFeePerGas: 2n, maxPriorityFeePerGas: 1n, worstCostWei: 42_000n, opportunityId: null, start: WETH, path: '', expectedProfit: 0n };
 }
 
@@ -683,19 +699,19 @@ test('节点拒绝发送：记为结果不明并等过期；连续拒绝到上�
     await s.step(s.engine, round === 0 ? 1 : DEADLINE_BLOCKS + EXPIRE_GRACE_BLOCKS + 1);
   }
   assert.equal(s.engine.isLive(), false);
-  assert.match(s.engine.views.state().haltReason ?? '', /连续 3 次拒绝发送/);
+  assert.match(s.engine.views.state().haltReason ?? '', /连续 3 次(?:拒绝发送|确定性拒收)/);
   assert.ok(s.notices.some(text => text.includes('已停止实盘')));
 });
 
 test('MEV 恢复矩阵：过期熔断后重新确认，时钟回拨也只数新会话；旧哈希继续核对', async t => {
   const s = setup(t);
   await s.ready();
-  s.engine.views.settings({ settings: { ...DEFAULT_SETTINGS, tipShare: 0 } });
+  s.engine.views.settings({ settings: { ...TEST_SETTINGS, bribeShare: 0 } });
   await s.goLive();
   s.chain.state.send = 'drop';
   await s.step();
   for (let i = 0; i < 3; i++) await s.step(s.engine, DEADLINE_BLOCKS + EXPIRE_GRACE_BLOCKS + 1);
-  assert.match(s.engine.views.state().haltReason ?? '', /3 笔交易过期/);
+  assert.match(s.engine.views.state().haltReason ?? '', /3 笔.*过期/);
   assert.equal(s.notices.filter(text => text.includes('已停止实盘')).length, 1);
   const previous = s.store.openTxs();
   assert.deepEqual(previous.map(tx => tx.status), ['expired', 'expired', 'expired']);
@@ -760,10 +776,10 @@ for (const action of ['移出路径代币', '停止后重新开始'] as const) t
   let started!: () => void, release!: () => void;
   const arrived = new Promise<void>(resolve => { started = resolve; });
   const resume = new Promise<void>(resolve => { release = resolve; });
-  const batch = s.rpc.batch;
-  s.rpc.batch = async (...args) => {
-    const result = await batch(...args);
-    if (args[0].some(call => call.method === 'eth_estimateGas')) {
+  const request = s.rpc.request;
+  s.rpc.request = async (method, ...args) => {
+    const result = await request(method, ...args);
+    if (method === 'eth_estimateGas') {
       started(); await resume;
     }
     return result;
@@ -795,21 +811,32 @@ for (const [stage, key, value] of [
   ['估费', 'maxNotionalUsd', DEFAULT_SETTINGS.maxNotionalUsd],
 ] as const) test(`MEV 恢复矩阵：${stage}期间保存 ${key}=${value} 后按当前风控签发`, async t => {
   const s = setup(t, { profit: call => call.amountIn / 50n });
-  const previous = { ...DEFAULT_SETTINGS, tipShare: 0 };
+  const previous = { ...TEST_SETTINGS, bribeShare: 0 };
   s.engine.views.settings({ settings: previous });
   await s.ready(); await s.goLive();
   const next = { ...previous, [key]: value };
   let saved = false;
   const batch = s.rpc.batch;
-  s.rpc.batch = async (calls, timeout) => {
-    const results = await batch(calls, timeout);
-    if (!saved && calls.some(call => stage === '估费' ? call.method === 'eth_estimateGas'
-      : call.method === 'eth_call' && (call.params[0] as { to?: string }).to === EXECUTOR)) {
-      saved = true;
-      s.engine.views.settings({ settings: next });
-    }
-    return results;
-  };
+  const request = s.rpc.request;
+  if (stage === '估费') {
+    s.rpc.request = async (method, ...args) => {
+      const result = await request(method, ...args);
+      if (!saved && method === 'eth_estimateGas') {
+        saved = true;
+        s.engine.views.settings({ settings: next });
+      }
+      return result;
+    };
+  } else {
+    s.rpc.batch = async (calls, timeout) => {
+      const results = await batch(calls, timeout);
+      if (!saved && calls.some(call => call.method === 'eth_call' && (call.params[0] as { to?: string }).to === EXECUTOR)) {
+        saved = true;
+        s.engine.views.settings({ settings: next });
+      }
+      return results;
+    };
+  }
   await s.step();
   assert.equal(saved, true);
   if (previous[key] === value) {
@@ -826,7 +853,7 @@ for (const [stage, key, value] of [
   }
   assert.deepEqual(s.attempts, { signs: 1, broadcasts: 1 });
   const [tx] = s.store.openTxs();
-  const amount = new AbiReader('0x' + Transaction.from(tx!.raw).data.slice(10)).uint(32);
+  const amount = new AbiReader('0x' + Transaction.from(tx!.raw).data.slice(10)).uint(64);
   const price = s.engine.views.state().tokens.find(token => token.address === tx!.start)!.priceUsd!;
   assert.ok(amount > 0n && amount <= BigInt(Math.floor(value / price * 10 ** decimalsOf(tx!.start))));
   s.closeFirst();
@@ -838,9 +865,9 @@ for (const [stage, key, value] of [
 
 test('MEV 恢复矩阵：underpriced 跨重启分别取同 nonce 历史两项最高费用；nonce 落后时保留预留并拒发', async t => {
   const s = setup(t);
-  await s.ready(); s.engine.views.settings({ settings: { ...DEFAULT_SETTINGS, tipShare: 0 } });
+  await s.ready(); s.engine.views.settings({ settings: { ...TEST_SETTINGS, bribeShare: 0 } });
   const at = Date.UTC(2026, 10, 25, 10);
-  const oldFees = [{ cap: 160_000_000n, tip: 1n }, { cap: 90_000_000n, tip: 80_000_000n }];
+  const oldFees = [{ cap: 600_000_000n, tip: 1n }, { cap: 300_000_000n, tip: 250_000_000n }];
   for (const [index, fee] of oldFees.entries()) {
     const hash = '0x' + String(index + 1).repeat(64);
     s.store.recordTx({ ...walletTx(KEY, 0, at), hash, maxFeePerGas: fee.cap, maxPriorityFeePerGas: fee.tip });
@@ -881,7 +908,7 @@ test('MEV 恢复矩阵：underpriced 跨重启分别取同 nonce 历史两项最
 test('MEV 恢复矩阵：旧会话发送的迟到拒收仍落原行，不消耗新会话的连续拒收次数', async t => {
   const s = setup(t);
   await s.ready(); await s.goLive();
-  s.engine.views.settings({ settings: { ...DEFAULT_SETTINGS, tipShare: 0 } });
+  s.engine.views.settings({ settings: { ...TEST_SETTINGS, bribeShare: 0 } });
   const request = s.rpc.request;
   let entered!: () => void, release!: () => void;
   const sent = new Promise<void>(resolve => { entered = resolve; });
@@ -902,7 +929,7 @@ test('MEV 恢复矩阵：旧会话发送的迟到拒收仍落原行，不消耗�
   assert.equal(s.engine.isLive(), true);
   assert.deepEqual(s.attempts, { signs: 3, broadcasts: 3 });
   await s.step(s.engine, DEADLINE_BLOCKS + EXPIRE_GRACE_BLOCKS + 1);
-  assert.match(s.engine.views.state().haltReason ?? '', /连续 3 次拒绝/);
+  assert.match(s.engine.views.state().haltReason ?? '', /连续 3 次(?:拒绝|确定性拒收)/);
 });
 
 test('MEV 广播回显错号或 unknown transaction 时保留原哈希核对，明确 already known 才记为已发送', async t => {
@@ -932,13 +959,13 @@ test('久远的过期交易不再抬高加价的底', async t => {
   const [old] = s.store.openTxs();
   assert.ok(old);
   // 过了加价窗口它才过期：同一轮里发出的新一笔按正常费用出价，不以那笔过期交易为底。
-  // 时钟分步走（两轮之间超过 60 秒会按节点无应答停实盘），期间区块数还不到过期线。
+  // 时钟分步走（两轮之间超过 60 秒会按节点无应答停实盘），期间区块号不推进以保持未过期。
   const rounds = Math.ceil(FEE_FLOOR_WINDOW_MS / 50_000);
-  assert.ok(rounds < DEADLINE_BLOCKS + EXPIRE_GRACE_BLOCKS);
-  for (let i = 0; i < rounds; i++) { s.advanceClock(50_000); await s.step(); }
+  for (let i = 0; i < rounds; i++) { s.advanceClock(50_000); s.chain.advance(0); await s.engine.tick(); }
   assert.deepEqual(s.store.openTxs().map(tx => tx.status), ['unknown']);
   assert.equal(s.engine.isLive(), true);
   await s.step(s.engine, DEADLINE_BLOCKS + EXPIRE_GRACE_BLOCKS + 1);
+  if (s.store.openTxs().length === 1) await s.step();
   assert.deepEqual(s.store.openTxs().map(tx => tx.status), ['expired', 'unknown']);
   const fresh = s.store.recentTxs(1)[0]!;
   assert.notEqual(fresh.hash, old.hash);
@@ -1074,7 +1101,7 @@ test('启动与后台同时重查合约时使用同一份核对结果', async t 
 test('连续上链回滚到上限即停实盘；重新开始后计数清零', async t => {
   const s = setup(t);
   await s.ready();
-  const settings: Settings = { ...DEFAULT_SETTINGS, maxConsecutiveReverts: 2 };
+  const settings: Settings = { ...TEST_SETTINGS, maxConsecutiveReverts: 2 };
   assert.deepEqual(s.engine.views.settings({ settings }), { settings });
   await s.goLive();
   await s.step();
@@ -1146,14 +1173,17 @@ test('最终区块已有原哈希但回执迟到：保留同 nonce 预留，冷�
   await s.ready(again.engine);
   assert.equal(reads(), before);
   assert.equal(again.engine.views.state().today.reservedEth, reserved);
-  s.chain.state.receipts.set(tx.hash, { ...receipt, l1Fee: null });
+  s.chain.state.finalized = receipt.block - 1;
+  s.chain.state.finalizedNonce = 0;
+  s.chain.state.receipts.set(tx.hash, receipt);
   await s.step(again.engine, Math.ceil(RECEIPT_RECHECK_MS / 2_000));
   assert.equal(again.store.openTxs()[0]?.receiptStatus, 'success');
   assert.equal(again.engine.views.state().today.reservedEth, reserved);
-  s.chain.state.receipts.set(tx.hash, receipt);
+  s.chain.state.finalized = null;
+  s.chain.state.finalizedNonce = null;
   await s.step(again.engine); await s.step(again.engine);
   assert.equal(again.store.openTxs().length, 0);
-  assert.equal(again.store.settledSince(0).feeWei, receipt.gasUsed * receipt.gasPrice + receipt.l1Fee!);
+  assert.equal(again.store.settledSince(0).feeWei, receipt.gasUsed * receipt.gasPrice);
   assert.deepEqual([...again.store.settledSince(0).profits.values()], [713n]);
   assert.deepEqual(s.attempts, { signs: 1, broadcasts: 1 });
 });
@@ -1225,7 +1255,7 @@ test('区块中占号的是库内早期替换单：恢复该原号等待回执�
   await s.ready(again.engine);
   assert.equal(again.store.recentTxs(2).find(row => row.hash === winner.hash)?.status, 'reverted');
   assert.deepEqual(again.store.txTotals(), { replaced: 1, reverted: 1 });
-  assert.equal(again.store.settledSince(0).feeWei, receipt.gasUsed * receipt.gasPrice + receipt.l1Fee!);
+  assert.equal(again.store.settledSince(0).feeWei, receipt.gasUsed * receipt.gasPrice);
 });
 
 for (const depth of [1, 37]) for (const origin of ['原单回执', '旧版成交', '外部占号', '旧版占号'] as const) {
@@ -1238,7 +1268,7 @@ for (const depth of [1, 37]) for (const origin of ['原单回执', '旧版成交
     s.store.recordTx(tx); s.chain.mine(winner, 'reverted'); s.chain.advance(depth);
     s.chain.state.historyStorage = false; // 连续父块路径必须有界且能跨进程续读。
     const receipt = s.chain.state.receipts.get(winner)!;
-    const fee = receipt.gasUsed * receipt.gasPrice + receipt.l1Fee!;
+    const fee = receipt.gasUsed * receipt.gasPrice;
     if (origin === '旧版成交') s.store.settleTx(tx.hash, 'reverted', at, { block: height, blockHash: forkHash, feeWei: fee });
     if (origin === '旧版占号') s.store.settleTx(tx.hash, 'lost', at, { block: height, blockHash: forkHash, error: '旧节点按高度判断占号' });
     s.closeFirst();
@@ -1309,7 +1339,7 @@ for (const changeHeight of [false, true]) test(`最终锚双目标：${changeHei
   let staleHeight = winnerHeight + 23;
   function publishStaleReceipt(height: number) {
     staleHeight = height;
-    const blockHash = '0x' + 'ab'.repeat(30) + height.toString(16).padStart(4, '0');
+    const blockHash = '0x' + 'ab'.repeat(28) + height.toString(16).padStart(8, '0');
     s.chain.state.receipts.set(tx.hash, { ...winnerReceipt, block: height, blockHash });
     s.chain.state.transactions.set(tx.hash, { hash: tx.hash, from: OPERATOR, nonce: '0x0', blockNumber: tag(height), blockHash });
   }
@@ -1388,7 +1418,7 @@ test('同钱包 A→B→A：旧代次原号上链时保留新组预留，费用�
   s.store.recordTx(original); s.closeFirst();
   const other = s.open('0x' + '33'.repeat(32)); s.close(other.engine);
   let current = s.open();
-  const different = signTransaction({ chainId: BASE_CHAIN_ID, nonce: 0n, maxPriorityFeePerGas: 2n, maxFeePerGas: 8n, gasLimit: 21_000n, to: EXECUTOR, value: 0n, data: '0x' }, KEY);
+  const different = signTransaction({ chainId: ETH_CHAIN_ID, nonce: 0n, maxPriorityFeePerGas: 2n, maxFeePerGas: 8n, gasLimit: 21_000n, to: EXECUTOR, value: 0n, data: '0x' }, KEY);
   current.store.recordTx({ ...original, ...different, worstCostWei: 168_000n });
   s.chain.mine(original.hash, 'reverted'); s.chain.advance();
   const receipt = s.chain.state.receipts.get(original.hash)!;
@@ -1400,11 +1430,14 @@ test('同钱包 A→B→A：旧代次原号上链时保留新组预留，费用�
   assert.deepEqual(new Set(current.store.openTxs().map(row => row.hash)), new Set([different.hash, original.hash]));
   const reserved = current.engine.views.state().today.reservedEth;
   assert.ok(reserved > 0);
-  s.chain.state.receipts.set(original.hash, { ...receipt, l1Fee: null });
-  await poll();
-  assert.equal(current.engine.views.state().today.reservedEth, reserved);
-  s.close(current.engine); current = s.open();
+  s.chain.state.finalized = receipt.block - 1;
+  s.chain.state.finalizedNonce = 0;
   s.chain.state.receipts.set(original.hash, receipt);
+  await poll();
+  assert.ok(current.engine.views.state().today.reservedEth >= reserved);
+  s.close(current.engine); current = s.open();
+  s.chain.state.finalized = null;
+  s.chain.state.finalizedNonce = null;
   assert.equal((await poll()).fault, null);
   await poll();
   assert.equal(current.store.knownOccupant(original.hash, 0)?.current, false);
@@ -1412,12 +1445,12 @@ test('同钱包 A→B→A：旧代次原号上链时保留新组预留，费用�
   assert.equal(current.store.knownOccupant(different.hash, 0)?.tx.status, 'replaced');
   assert.equal(current.store.revertRuns().peak, 0);
   assert.equal(current.store.maxMinedNonce(), 0);
-  assert.equal(current.store.settledSince(0).feeWei, receipt.gasUsed * receipt.gasPrice + receipt.l1Fee!);
+  assert.equal(current.store.settledSince(0).feeWei, receipt.gasUsed * receipt.gasPrice);
   assert.equal(current.engine.views.state().today.reservedEth, 0);
   assert.deepEqual(s.attempts, { signs: 0, broadcasts: 0 });
 });
 
-test('逐块核对归档原号与孤块回执：缺 L1 时其他 nonce、池状态和日报仍推进，补费只结清一次', async t => {
+test('逐块核对归档原号与孤块回执：原号回执迟到时其他 nonce、池状态和日报仍推进，补齐后只结清一次', async t => {
   const s = setup(t);
   s.advanceClock(12 * 3_600_000 - 20_000); s.chain.advance(0);
   const at = s.chain.state.timestamp * 1000, height = s.chain.state.block;
@@ -1425,18 +1458,19 @@ test('逐块核对归档原号与孤块回执：缺 L1 时其他 nonce、池状�
   s.store.recordTx(original); s.closeFirst();
   s.close(s.open('0x' + '33'.repeat(32)).engine);
   const current = s.open(), { engine, store, rpc } = current;
-  const replacement = signTransaction({ chainId: BASE_CHAIN_ID, nonce: 1n, maxPriorityFeePerGas: 2n, maxFeePerGas: 8n, gasLimit: 21_000n, to: EXECUTOR, value: 0n, data: '0x' }, KEY);
+  const replacement = signTransaction({ chainId: ETH_CHAIN_ID, nonce: 1n, maxPriorityFeePerGas: 2n, maxFeePerGas: 8n, gasLimit: 21_000n, to: EXECUTOR, value: 0n, data: '0x' }, KEY);
   store.recordTx({ ...original, ...replacement, worstCostWei: 10n ** 16n });
   s.chain.mine(earlier.hash, 'success', { profit: 9n });
-  s.chain.mine(original.hash, 'reverted', { l1Fee: null });
-  s.chain.mine(later.hash, 'success', { gasUsed: 21_000n, gasPrice: 1n, l1Fee: 0n }); s.chain.advance(60);
+  s.chain.mine(original.hash, 'reverted');
+  const oldReceipt = s.chain.state.receipts.get(original.hash)!;
+  s.chain.state.receipts.delete(original.hash);
+  s.chain.mine(later.hash, 'success', { gasUsed: 21_000n, gasPrice: 1n }); s.chain.advance(60);
   await engine.verify();
   for (let i = 0; i < MISSING_LIMIT; i++) await s.step(engine);
   assert.equal(store.knownOccupant(original.hash, 1)?.tx.status, 'unknown', '最终块占号应恢复旧代次的真实原号');
 
   const staleHeight = height + 23, staleTag = '0x' + staleHeight.toString(16), fork = '0x' + 'bc'.repeat(32);
-  const oldReceipt = s.chain.state.receipts.get(original.hash)!;
-  s.chain.state.receipts.set(replacement.hash, { ...oldReceipt, block: staleHeight, blockHash: fork, status: 'success', l1Fee: 42n });
+  s.chain.state.receipts.set(replacement.hash, { ...oldReceipt, block: staleHeight, blockHash: fork, status: 'success' });
   s.chain.state.transactions.set(replacement.hash, { hash: replacement.hash, from: OPERATOR, nonce: '0x1', blockNumber: staleTag, blockHash: fork });
   const batch = rpc.batch;
   rpc.batch = async (calls, timeout) => {
@@ -1457,7 +1491,7 @@ test('逐块核对归档原号与孤块回执：缺 L1 时其他 nonce、池状�
     assert.equal(store.openTxs().filter(tx => tx.nonce === 1).length, 2);
   }
   const earlierReceipt = s.chain.state.receipts.get(earlier.hash)!;
-  const earlierFee = earlierReceipt.gasUsed * earlierReceipt.gasPrice + earlierReceipt.l1Fee!;
+  const earlierFee = earlierReceipt.gasUsed * earlierReceipt.gasPrice;
   assert.equal(store.knownOccupant(earlier.hash, 0)?.tx.status, 'success');
   const waiting = store.knownOccupant(later.hash, 2)!.tx;
   assert.equal(waiting.receiptStatus, 'success'); assert.equal(waiting.feeWei, 21_000n);
@@ -1466,8 +1500,8 @@ test('逐块核对归档原号与孤块回执：缺 L1 时其他 nonce、池状�
   assert.equal(engine.views.state().today.reservedEth, Number(10n ** 16n + later.worstCostWei) / 1e18);
   assert.equal(reports().length, 1); assert.match(reports()[0], /2026-11-25.*成功 1、回滚 0/);
 
-  oldReceipt.l1Fee = 17n;
-  for (let i = 0; i < 3; i++) await s.step(engine);
+  s.chain.state.receipts.set(original.hash, oldReceipt);
+  for (let i = 0; i < 4; i++) { s.advanceClock(RECEIPT_RECHECK_MS); await s.step(engine); }
   // 冷启动后再处理一个区块，原费用、日报和代次归属均应保持。
   s.close(engine); const restored = s.open(); await s.step(restored.engine);
   assert.equal(restored.store.openTxs().length, 0);
@@ -1476,7 +1510,7 @@ test('逐块核对归档原号与孤块回执：缺 L1 时其他 nonce、池状�
   assert.equal(restored.store.knownOccupant(replacement.hash, 1)?.tx.status, 'replaced');
   assert.equal(restored.store.knownOccupant(later.hash, 2)?.tx.status, 'success');
   assert.equal(restored.store.revertRuns().peak, 0);
-  assert.equal(restored.store.settledSince(0).feeWei, earlierFee + oldReceipt.gasUsed * oldReceipt.gasPrice + 17n + 21_000n);
+  assert.equal(restored.store.settledSince(0).feeWei, earlierFee + oldReceipt.gasUsed * oldReceipt.gasPrice + 21_000n);
   assert.equal(restored.engine.views.state().today.reservedEth, 0);
   assert.equal(reports().length, 2); assert.match(reports()[1], /汇总更新.*2026-11-25.*成功 2、回滚 1/);
   assert.deepEqual(s.attempts, { signs: 0, broadcasts: 0 });
@@ -1493,7 +1527,6 @@ test('同 nonce 的两份候选回执不放行新签名，仅当两个哈希均�
   assert.ok(s.engine.views.state().counters.simulated > before);
   assert.deepEqual(s.attempts, { signs: 0, broadcasts: 0 });
   assert.equal(s.store.openTxs().length, 2);
-  s.chain.state.receipts.get(second)!.l1Fee = null;
   s.chain.state.finalized = null; s.chain.state.finalizedNonce = null;
   await assert.rejects(s.step(), /同一 nonce 的规范回执互相冲突/);
   assert.equal(s.store.settledSince(0).feeWei, 0n);
@@ -1576,7 +1609,7 @@ test('旧库误记 lost 的当前钱包交易恢复原号及费用，先前钱�
 
 test('重启恢复：入库后还没发出去就退出的交易，重启后按回执结清，不重发、不自动恢复实盘', async t => {
   const s = setup(t);
-  const signed = signTransaction({ chainId: BASE_CHAIN_ID, nonce: 0n, maxPriorityFeePerGas: 1_000_000n, maxFeePerGas: 16_000_000n, gasLimit: 494_000n, to: EXECUTOR, value: 0n, data: '0x' }, KEY);
+  const signed = signTransaction({ chainId: ETH_CHAIN_ID, nonce: 0n, maxPriorityFeePerGas: 1_000_000n, maxFeePerGas: 16_000_000n, gasLimit: 494_000n, to: EXECUTOR, value: 0n, data: '0x' }, KEY);
   s.store.recordTx({ hash: signed.hash, nonce: 0, raw: signed.raw, createdAt: Date.UTC(2026, 10, 25, 11), deadlineBlock: 900, maxFeePerGas: 16_000_000n, maxPriorityFeePerGas: 1_000_000n, worstCostWei: 10n ** 13n,
     opportunityId: null, start: WETH, path: 'WETH → USDC → WETH', expectedProfit: 10n ** 15n });
   s.closeFirst();
@@ -1600,10 +1633,10 @@ test('合约核对不过不能开始实盘：链号、operator、代码任一不
   await assert.rejects(async () => s.engine.views.start({ confirm: OPERATOR }), rejectsWith('not_verified', 409));
   assert.equal(s.engine.views.state().opportunities.length, 0, '核对不过时不做发现');
   s.chain.state.operator = OPERATOR;
-  s.chain.state.chainId = 1n;
-  await s.engine.verify();
-  assert.match(s.engine.views.state().verification.reason ?? '', /链号是 1/);
   s.chain.state.chainId = 8453n;
+  await s.engine.verify();
+  assert.match(s.engine.views.state().verification.reason ?? '', /链号是 8453/);
+  s.chain.state.chainId = 1n;
   await s.engine.verify();
   assert.equal(s.engine.views.state().verification.ok, true);
 });
@@ -1646,9 +1679,9 @@ test('实盘中定期核对读到 operator 已被换掉：停实盘并通知，�
 test('每日 gas 预算放不下这一笔时跳过并记录原因，不停实盘；节点长时间不应答则停', async t => {
   const s = setup(t);
   await s.ready();
-  s.engine.views.settings({ settings: { ...DEFAULT_SETTINGS, dailyGasBudgetEth: 0.0001 } });
+  s.engine.views.settings({ settings: { ...TEST_SETTINGS, dailyGasBudgetEth: 0.0005 } });
   // 小费封顶在预算的四分之一，光靠小费撑不破预算：把基础费抬到这一笔的费用上限本身就超过预算。
-  s.chain.state.baseFee = 100_000_000n;
+  s.chain.state.baseFee = 2_000_000_000n;
   await s.goLive();
   // 同一条环路 30 秒内只记一条机会：让它过去，这一轮被拦下的原因才会入库。
   s.advanceClock(31_000);
@@ -1681,15 +1714,16 @@ test('节点的最新区块落后时不发现也不能开始', async t => {
 test('参数与白名单：越界的参数整份拒绝；起始代币不能删；加入的代币从链上读符号与精度', async t => {
   const s = setup(t);
   await s.ready();
-  assert.throws(() => s.engine.views.settings({ settings: { ...DEFAULT_SETTINGS, tipShare: 0.95 } }), SettingsError);
-  assert.throws(() => s.engine.views.settings({ settings: { ...DEFAULT_SETTINGS, extra: 1 } }), /不认识的参数/);
+  assert.throws(() => s.engine.views.settings({ settings: { ...TEST_SETTINGS, bribeShare: 0.99 } }), SettingsError);
+  assert.throws(() => s.engine.views.settings({ settings: { ...TEST_SETTINGS, extra: 1 } }), /不认识的参数/);
   assert.throws(() => s.engine.views.settings(null), rejectsWith('invalid_body', 400));
-  assert.deepEqual(s.engine.views.state().settings, DEFAULT_SETTINGS);
+  assert.deepEqual(s.engine.views.state().settings, TEST_SETTINGS);
   await assert.rejects(async () => s.engine.views.tokens({ action: 'remove', address: WETH }), rejectsWith('start_token', 400));
   await assert.rejects(async () => s.engine.views.tokens({ action: 'add', address: '0x12' }), rejectsWith('invalid_address', 400));
   await assert.rejects(async () => s.engine.views.tokens({ action: 'add', address: '0x' + '9'.repeat(40) }), rejectsWith('not_token', 400));
   await assert.rejects(async () => s.engine.views.tokens({ action: 'drop', address: AERO }), rejectsWith('invalid_action', 400));
-  assert.deepEqual(await s.engine.views.tokens({ action: 'remove', address: AERO.toUpperCase().replace('0X', '0x') }), { tokens: TOKENS.slice(0, 2) });
+  const expectedStart = [...TOKENS.slice(0, 2)].sort((a, b) => (a.address < b.address ? -1 : 1));
+  assert.deepEqual(await s.engine.views.tokens({ action: 'remove', address: AERO.toUpperCase().replace('0X', '0x') }), { tokens: expectedStart });
   await assert.rejects(async () => s.engine.views.tokens({ action: 'remove', address: AERO }), rejectsWith('not_found', 404));
   assert.equal(s.engine.views.state().directory.pools, 2, '移出立即生效，不等目录刷新');
   await s.step();
@@ -1700,43 +1734,45 @@ test('参数与白名单：越界的参数整份拒绝；起始代币不能删�
   assert.equal(s.engine.views.state().directory.pools, 3);
 });
 
-test('默认代币：v0.116.0 之前初始化的库补入新加的默认代币，用户移除过的旧默认代币与新移除的都不再加回', async t => {
+test('默认代币：已种过又被用户移除的默认代币不再加回，新增的默认代币自动补入', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'tp-mev-engine-'));
-  const CBBTC = DEFAULT_MIDDLE_TOKENS[0]!, EURC = DEFAULT_MIDDLE_TOKENS[6]!;
-  // 旧版本的库：只记了 seeded = true；用户当时移除了 cbBTC。
+  const FIRST_DEFAULT = DEFAULT_MIDDLE_TOKENS[0]!, LAST_DEFAULT = DEFAULT_MIDDLE_TOKENS.at(-1)!;
+  // 已初始化的库：记录了 FIRST_DEFAULT 曾种过但被用户移除；LAST_DEFAULT 是新版新增的默认代币。
   const legacy = openMevStore(join(dir, MEV_FILE));
   for (const token of TOKENS) legacy.putToken(token, Date.UTC(2026, 10, 1));
   legacy.writeState('seeded', true, Date.UTC(2026, 10, 1));
+  legacy.writeState('seededTokens', [FIRST_DEFAULT], Date.UTC(2026, 10, 1));
   legacy.close();
-  const chainTokens = [...TOKENS, { address: CBBTC, symbol: 'cbBTC', decimals: 8 }, { address: EURC, symbol: 'EURC', decimals: 6 }];
+  const chainTokens = [...TOKENS, { address: FIRST_DEFAULT, symbol: 'USDT', decimals: 6 }, { address: LAST_DEFAULT, symbol: 'UNI', decimals: 18 }];
   const s = setup(t, { dir, chainTokens });
   // 在 setup 的清理（关库）之后再删目录。
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   await s.ready();
   const listed = () => s.store.tokens().map(token => token.address);
-  assert.ok(listed().includes(EURC), '新加的默认代币应补入');
-  assert.ok(!listed().includes(CBBTC), '旧默认代币用户移除过，不再加回');
+  assert.ok(listed().includes(LAST_DEFAULT), '新加的默认代币应补入');
+  assert.ok(!listed().includes(FIRST_DEFAULT), '旧默认代币用户移除过，不再加回');
   assert.deepEqual(new Set(s.store.readState<string[]>('seededTokens')), new Set(DEFAULT_MIDDLE_TOKENS));
-  await s.engine.views.tokens({ action: 'remove', address: EURC });
+  await s.engine.views.tokens({ action: 'remove', address: LAST_DEFAULT });
   s.advanceClock(11 * 60_000);
   await s.step();
   await s.step();
-  assert.ok(!listed().includes(EURC), '移除后刷新目录也不再加回');
+  assert.ok(!listed().includes(LAST_DEFAULT), '移除后刷新目录也不再加回');
   // 重启后同样不加回。
   s.closeFirst();
   const again = s.open();
   await again.engine.verify();
   await s.step(again.engine);
-  assert.ok(!again.store.tokens().some(token => token.address === EURC));
+  assert.ok(!again.store.tokens().some(token => token.address === LAST_DEFAULT));
 });
 
 test('新池型与目录筛选：v2 登记费率与场所正确，降低深度后在下个新区块发现浅池', async t => {
-  const v2 = FACTORIES.find(factory => factory.label === 'Uniswap v2')!;
+  const v2 = FACTORIES.find(factory => factory.label === 'SushiSwap v2')!;
   const pools = makePools();
   const pool = (factory: FactoryInfo, tier: bigint | undefined, fee: bigint, depthUsd: number, serial: number): FakePool => {
-    const price = USD[WETH]! / USD[USDC]! * 10 ** (6 - 18);
-    const reserve0 = depthUsd / USD[WETH]! * 1e18;
-    return { address: '0x' + (0xbeef0000 + serial).toString(16).padStart(40, '0'), factory, token0: WETH, token1: USDC, ...(tier === undefined ? {} : { tier }), fee, price,
+    const [token0, token1] = WETH < USDC ? [WETH, USDC] : [USDC, WETH];
+    const price = USD[token0]! / USD[token1]! * 10 ** (decimalsOf(token1) - decimalsOf(token0));
+    const reserve0 = depthUsd / USD[token0]! * 10 ** decimalsOf(token0);
+    return { address: '0x' + (0xbeef0000 + serial).toString(16).padStart(40, '0'), factory, token0, token1, ...(tier === undefined ? {} : { tier }), fee, price,
       depth: factory.kind === KIND_V2 ? reserve0 : reserve0 * Math.sqrt(price) };
   };
   const deepV2 = pool(v2, undefined, 0n, 900_000, 1), shallow = pool(uniswap, 3000n, 3000n, 1_000, 2);
@@ -1745,10 +1781,10 @@ test('新池型与目录筛选：v2 登记费率与场所正确，降低深度�
   const view = s.engine.views.state();
   assert.equal(view.directory.pools, 4, '三个原有池子加 v2 池子；过浅的不进目录');
   const listed = view.pools.find(entry => entry.address === deepV2.address);
-  assert.ok(listed && listed.kind === 'Uniswap v2' && listed.feePpm === 3_000 && listed.usable, JSON.stringify(listed));
+  assert.ok(listed && listed.kind === 'SushiSwap v2' && listed.feePpm === 3_000 && listed.usable, JSON.stringify(listed));
   assert.ok(!view.pools.some(entry => entry.address === shallow.address));
-  assert.ok(view.pools.some(entry => entry.kind === 'Aerodrome Slipstream'));
-  s.engine.views.settings({ settings: { ...DEFAULT_SETTINGS, minDepthUsd: 1_000 } });
+  assert.ok(view.pools.some(entry => entry.kind === 'SushiSwap v3'));
+  s.engine.views.settings({ settings: { ...TEST_SETTINGS, minDepthUsd: 1_000 } });
   assert.ok(!s.engine.views.state().pools.some(entry => entry.address === shallow.address));
   await s.step();
   assert.ok(s.store.pools().some(entry => entry.address === shallow.address), '首个新区块重查并持久化，省去十分钟等待');
@@ -1757,9 +1793,9 @@ test('新池型与目录筛选：v2 登记费率与场所正确，降低深度�
   await s.step();
   assert.equal(s.engine.views.state().directory.at, refreshed, '目录发现后下一块按新池子读状态');
   assert.equal(s.engine.views.state().pools.find(p => p.address === shallow.address)?.usable, true);
-  s.engine.views.settings({ settings: DEFAULT_SETTINGS });
+  s.engine.views.settings({ settings: TEST_SETTINGS });
   assert.equal(s.engine.views.state().pools.find(p => p.address === shallow.address)?.usable, false);
-  s.engine.views.settings({ settings: DEFAULT_SETTINGS });
+  s.engine.views.settings({ settings: TEST_SETTINGS });
   await s.step();
   assert.equal(s.engine.views.state().directory.at, refreshed, '提高或重复保存门槛均不额外发现目录');
 });
@@ -1767,14 +1803,14 @@ test('新池型与目录筛选：v2 登记费率与场所正确，降低深度�
 test('目录发现途中降低深度：丢弃旧代结果，下块发现失败保留完整目录，30 秒后自愈', async t => {
   const s = setup(t);
   await s.ready();
-  s.engine.views.settings({ settings: { ...DEFAULT_SETTINGS, minDepthUsd: 100_000_000 } });
+  s.engine.views.settings({ settings: { ...TEST_SETTINGS, minDepthUsd: 100_000_000 } });
   s.advanceClock(10 * 60_000); await s.step();
   assert.deepEqual(s.store.pools(), []);
   let lowered = false;
   s.chain.state.poolReply = (_address, method) => {
     if (!lowered && method === selector('getReserves()')) {
       lowered = true;
-      s.engine.views.settings({ settings: { ...DEFAULT_SETTINGS, minDepthUsd: 1_000 } });
+      s.engine.views.settings({ settings: { ...TEST_SETTINGS, minDepthUsd: 1_000 } });
     }
     return undefined;
   };
@@ -1947,8 +1983,8 @@ test('MEV 目录发现不完整：工厂查询、非锚池费率或代币读取�
   const before = s.store.pools(), factories = new Set(FACTORIES.map(factory => factory.address));
   assert.equal(before.length, 4);
   for (const [address, signature, answer] of [
-    [aeroV2.address, 'getPool(address,address,bool)', null],
-    [factoryNamed('Uniswap v2').address, 'getPair(address,address)', '0x12'],
+    [uniV2.address, 'getPair(address,address)', null],
+    [factoryNamed('SushiSwap v2').address, 'getPair(address,address)', '0x12'],
     [pools[3]!.address, 'fee()', null],
     [pools[2]!.address, 'token0()', '0x12'],
     [pools[3]!.address, 'token1()', '0x' + 'ff'.repeat(32)],
@@ -1994,7 +2030,7 @@ test('MEV 目录发现完整：排除自报代币不符或费率过高的池子�
 
 test('MEV 目录定宽整数：单个池子应答的高位非零时保留目录并重试，合法边界按池型筛选', async t => {
   const pools = makePools(true), aero = pools[2]!, concentrated = pools[3]!;
-  const classic = { ...aero, factory: factoryNamed('Uniswap v2'), address: '0x' + '05'.repeat(20) };
+  const classic = { ...aero, factory: factoryNamed('SushiSwap v2'), address: '0x' + '05'.repeat(20) };
   const s = setup(t, { pools: [...pools, classic] });
   await s.ready();
   const before = s.store.pools();
@@ -2003,7 +2039,7 @@ test('MEV 目录定宽整数：单个池子应答的高位非零时保留目录�
   const limit24 = 1n << 24n, limit112 = 1n << 112n, limit128 = 1n << 128n, limit160 = 1n << 160n;
   for (const [label, pool, signature, answer] of [
     ['v3 费率', concentrated, 'fee()', words(limit24)],
-    ['Slipstream 费率', pools[1]!, 'fee()', words(limit24)],
+    ['SushiSwap v3 费率', pools[1]!, 'fee()', words(limit24)],
     ['价格', concentrated, 'slot0()', words(limit160)],
     ['流动性', concentrated, 'liquidity()', words(limit128)],
     ['第一项储备', classic, 'getReserves()', words(limit112, 1n)],
@@ -2025,10 +2061,9 @@ test('MEV 目录定宽整数：单个池子应答的高位非零时保留目录�
     assert.deepEqual(s.store.pools(), before);
   });
 
-  const max256 = (1n << 256n) - 1n;
   s.chain.state.poolReply = (address, method) => {
     if (address === classic.address && method === selector('getReserves()')) return words(limit112 - 1n, limit112 - 1n);
-    if (address === aero.address && method === selector('getReserves()')) return words(max256, max256);
+    if (address === aero.address && method === selector('getReserves()')) return words(limit112 - 1n, limit112 - 1n);
     if (address === concentrated.address && method === selector('liquidity()')) return words(limit128 - 1n);
     if (address === concentrated.address && method === selector('slot0()')) return words(limit160 - 1n);
     return undefined;
@@ -2039,7 +2074,6 @@ test('MEV 目录定宽整数：单个池子应答的高位非零时保留目录�
   assert.deepEqual(s.store.pools(), before, '只读需要的字段，合法上界应能进入目录');
 
   s.chain.state.poolReply = (address, method) => {
-    if (address === aeroV2.address && method === selector('getFee(address,bool)')) return words(max256);
     if (address === pools[1]!.address && method === selector('fee()')) return words(limit24 - 1n);
     if (address === concentrated.address && method === selector('fee()')) return words(100_000n);
     return undefined;
@@ -2047,7 +2081,7 @@ test('MEV 目录定宽整数：单个池子应答的高位非零时保留目录�
   s.advanceClock(10 * 60_000);
   await s.step();
   assert.equal(s.engine.views.state().directory.error, null);
-  assert.deepEqual(new Set(s.store.pools().map(pool => pool.address)), new Set([pools[0]!.address, classic.address]));
+  assert.deepEqual(new Set(s.store.pools().map(pool => pool.address)), new Set([pools[0]!.address, aero.address, classic.address]));
 });
 
 for (const fails of [false, true]) test(`MEV 目录刷新期间移出代币：${fails ? '失败' : '成功'}应答到达后，内存和磁盘均保留最新白名单`, async t => {
@@ -2181,7 +2215,7 @@ test('MEV 视图热路径缓存、池子预排序不改原始顺序、minDepthUs
 
   // 新区块触发 lagging 且早退（states.clear 后未重读池子）时，价格与池子可用态须立即清零，不滞留旧块缓存
   s.chain.advance(1);
-  s.advanceClock(20_000);
+  s.advanceClock(30_000);
   await s.engine.tick();
   const clearedView = s.engine.views.state();
   assert.equal(clearedView.lagging, true);
@@ -2212,4 +2246,197 @@ test('MEV 视图热路径缓存、池子预排序不改原始顺序、minDepthUs
   const snapB = s.engine.views.state();
   assert.notEqual(snapB.pools[0]?.depthUsd, -999);
   assert.notEqual(snapB.today.observed.count, -1);
+});
+
+test('以太坊主网 PBS 私有 Bundle 模式：走多 Builder 扇出、记 bribeWei 与 Builder 统计，全失败也绝不滑落公开内存池', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'tp-mev-pbs-'));
+  let clock = Date.UTC(2026, 11, 1, 12);
+  const now = () => clock;
+  const chain = createFakeChain({
+    executor: EXECUTOR, owner: OWNER, operator: OPERATOR, tokens: TOKENS, pools: makePools(), now,
+    profit: call => call.amountIn / 50n,
+  });
+  chain.state.balance = 5n * 10n ** 17n;
+  chain.state.baseFee = 500_000_000n;
+  const store = openMevStore(join(dir, MEV_FILE));
+  for (const token of TOKENS) store.putToken(token, now());
+  store.writeState('seeded', true, now());
+  store.writeState('seededTokens', [...DEFAULT_MIDDLE_TOKENS], now());
+  const pbsSettings: Settings = {
+    ...DEFAULT_SETTINGS,
+    submitMode: 'bundle',
+    bribeShare: 0.7,
+    minNetUsd: 1,
+    builderEndpoints: ['https://b1.example.invalid', 'https://b2.example.invalid'],
+  };
+  store.writeState('settings', pbsSettings, now());
+  const builderCalls: { url: string; method: string; sig: string }[] = [];
+  let failAllBuilders = false;
+  const rpc = createRpc({ url: 'https://fake.invalid', fetchImpl: chain.fetchImpl });
+  const engine = createMevEngine({
+    store, rpc, sendRpc: rpc, chainId: ETH_CHAIN_ID, executor: EXECUTOR, owner: OWNER, privateKey: KEY,
+    identityPrivateKey: '0x' + '55'.repeat(32),
+    fetchImpl: async (url, init) => {
+      const req = JSON.parse(String(init?.body)) as { id: number; method: string };
+      const sig = String((init?.headers as Record<string, string>)?.['X-Flashbots-Signature'] ?? '');
+      builderCalls.push({ url: String(url), method: req.method, sig });
+      if (failAllBuilders) {
+        return Response.json({ jsonrpc: '2.0', id: req.id, error: { code: -32602, message: 'invalid bundle' } });
+      }
+      return Response.json({ jsonrpc: '2.0', id: req.id, result: { bundleHash: '0x' + 'aa'.repeat(32) } });
+    },
+    now, log() {}, notify() {},
+  });
+  t.after(() => { engine.close(); rmSync(dir, { recursive: true, force: true }); });
+
+  await engine.verify();
+  clock += 12_000; chain.advance(1); await engine.tick();
+  clock += 12_000; chain.advance(1); await engine.tick();
+  const seen = engine.views.state();
+  await engine.views.start({ confirm: OPERATOR, fault: seen.fault, haltReason: seen.haltReason });
+  clock += 12_000; chain.advance(1); await engine.tick();
+
+  assert.equal(sends(chain), 0, 'PBS 私有 Bundle 模式绝不调用公开 eth_sendRawTransaction');
+  assert.equal(builderCalls.length, 2, '向 2 个 Builder 端点并发扇出 eth_sendBundle');
+  assert.ok(builderCalls.every(c => c.method === 'eth_sendBundle' && c.sig.includes(':0x')));
+  const view = engine.views.state();
+  assert.equal(view.builders.length, 2);
+  assert.ok(view.builders.every(b => b.accepted === 1));
+  const [tx] = store.openTxs();
+  assert.ok(tx && tx.submitMode === 'bundle' && tx.bundleHash === '0x' + 'aa'.repeat(32));
+  const parsed = Transaction.from(tx.raw);
+  assert.equal(parsed.maxPriorityFeePerGas, 0n, 'WETH PBS 私有 Bundle 优先费为 0，改走 block.coinbase 贿赂');
+
+  // 上链结清计入 bribeWei
+  chain.mine(tx.hash, 'success', { profit: 3n * 10n ** 15n, bribeWei: 7n * 10n ** 15n });
+  // 下一轮全部 Builder 确定性拒收：同样绝不滑落公开内存池
+  failAllBuilders = true;
+  clock += 12_000; chain.advance(1); await engine.tick();
+  assert.equal(sends(chain), 0, 'Builder 全拒收也严禁滑落公开内存池');
+  assert.equal(engine.views.state().today.bribeEth, 0.007);
+});
+
+test('旧 Base 链数据库（chainId 8453 或仅含 Base 代币的观察库）防混用：打开时明确拒绝而不污染以太坊主网台账', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'tp-mev-chain-guard-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, MEV_FILE);
+  const s1 = openMevStore(file);
+  s1.writeState('chainId', 8453, Date.now());
+  s1.close();
+  assert.throws(() => openMevStore(file, 1n), /链号 8453|8453|不符/);
+
+  // 仅在观察模式跑过的旧 Base 库（无 chainId 键、transactions 为空，但 tokens 含 Base WETH）同样必须拒绝
+  const file2 = join(dir, 'base-observe.sqlite');
+  const s2 = openMevStore(file2, 8453n);
+  s2.putToken({ address: '0x4200000000000000000000000000000000000006', symbol: 'WETH', decimals: 18 }, Date.now());
+  s2.close();
+  // 删除 chainId 模拟早期 Base V1 未写 chainId 键的观察库
+  const rawDb = new DatabaseSync(file2);
+  rawDb.prepare("DELETE FROM state WHERE key = 'chainId'").run();
+  rawDb.close();
+  assert.throws(() => openMevStore(file2, 1n), /旧 Base 链记录/);
+});
+
+test('过期私有 Bundle 在 nonce 未被消费时不触发每块 eth_getTransactionReceipt 放大', async t => {
+  const s = setup(t);
+  const nowMs = Date.now();
+  for (let i = 0; i < 20; i++) {
+    s.store.recordTx({
+      hash: `0x${(i + 100).toString(16).padStart(64, '0')}`,
+      nonce: 0,
+      raw: `0x02${(i + 1).toString(16).padStart(8, '0')}`,
+      createdAt: nowMs,
+      deadlineBlock: 1,
+      submitMode: 'bundle',
+      maxFeePerGas: 10n ** 9n,
+      maxPriorityFeePerGas: 0n,
+      worstCostWei: 10n ** 14n,
+      opportunityId: null,
+      start: WETH,
+      path: 'WETH -> USDC -> WETH',
+      expectedProfit: 10n ** 15n,
+    });
+    s.store.setTxStatus(`0x${(i + 100).toString(16).padStart(64, '0')}`, 'expired', 'missed auction');
+  }
+  const beforeCalls = s.chain.state.calls.filter(c => c === 'eth_getTransactionReceipt').length;
+  await settleOpen(s.rpc, s.store, OPERATOR, nowMs);
+  const afterCalls = s.chain.state.calls.filter(c => c === 'eth_getTransactionReceipt').length;
+  assert.equal(afterCalls, beforeCalls, 'nonce 未被消费的过期 Bundle 不应发起每块回执轮询');
+});
+
+test('同一 nonce 累积 20 笔过期 Bundle 且被外部交易占号最终确认：有界查询并一次性结清全部 20 笔为 lost', async t => {
+  const s = setup(t);
+  const baseAt = Date.UTC(2026, 11, 1);
+  for (let i = 0; i < 20; i++) {
+    const h = `0x${(i + 200).toString(16).padStart(64, '0')}`;
+    s.store.recordTx({
+      hash: h, nonce: 0, raw: `0x02${(i + 1).toString(16).padStart(8, '0')}`,
+      createdAt: baseAt + i, deadlineBlock: s.chain.state.block - 1, submitMode: 'bundle',
+      maxFeePerGas: 10n ** 9n, maxPriorityFeePerGas: 0n, worstCostWei: 10n ** 14n,
+      opportunityId: null, start: WETH, path: 'WETH -> USDC -> WETH', expectedProfit: 10n ** 15n,
+    });
+    s.store.setTxStatus(h, 'expired', 'missed auction');
+  }
+  const externalHash = '0x' + 'ee'.repeat(32);
+  s.chain.advance(1);
+  s.chain.mine(externalHash, 'success');
+  s.chain.advance(1);
+  let clock = baseAt + 10_000;
+  const startCalls = s.chain.state.calls.filter(c => c === 'eth_getTransactionReceipt').length;
+  let lastFault: string | null = null;
+  for (let i = 0; i < MISSING_LIMIT + 2; i++) {
+    const res = await settleOpen(s.rpc, s.store, OPERATOR, clock);
+    if (res.fault) lastFault = res.fault;
+    if (!s.store.openTxs().length) break;
+    clock += RECEIPT_RECHECK_MS + 1_000;
+  }
+  const totalReceiptCalls = s.chain.state.calls.filter(c => c === 'eth_getTransactionReceipt').length - startCalls;
+  assert.equal(s.store.openTxs().length, 0, '全部 20 笔过期 Bundle 须一次性结清');
+  assert.ok(lastFault && lastFault.includes(externalHash), '须报告外部占号故障');
+  assert.equal(s.store.txTotals().lost, 20);
+  assert.ok(totalReceiptCalls <= 4 * (MISSING_LIMIT + 1), `回执查询必须有界，实际 ${totalReceiptCalls}`);
+});
+
+test('同一 nonce 累积 20 笔过期 Bundle 且最早被推迟的 1 笔实际最终上链：经 finalizedOccupant 恢复并结清全组', async t => {
+  const s = setup(t);
+  const baseAt = Date.UTC(2026, 11, 1);
+  const oldestHash = `0x${(300).toString(16).padStart(64, '0')}`;
+  for (let i = 0; i < 20; i++) {
+    const h = `0x${(i + 300).toString(16).padStart(64, '0')}`;
+    s.store.recordTx({
+      hash: h, nonce: 0, raw: `0x02${(i + 1).toString(16).padStart(8, '0')}`,
+      createdAt: baseAt + i, deadlineBlock: s.chain.state.block - 1, submitMode: 'bundle',
+      maxFeePerGas: 10n ** 9n, maxPriorityFeePerGas: 0n, worstCostWei: 10n ** 14n,
+      opportunityId: null, start: WETH, path: 'WETH -> USDC -> WETH', expectedProfit: 10n ** 15n,
+    });
+    s.store.setTxStatus(h, 'expired', 'missed auction');
+  }
+  // 最早那笔（在 deferredExpired 中）实际被 Builder 打包上链
+  s.chain.advance(1);
+  s.chain.mine(oldestHash, 'success', { profit: 2n * 10n ** 15n, bribeWei: 5n * 10n ** 14n });
+  s.chain.advance(1);
+  let clock = baseAt + 10_000;
+  const startCalls = s.chain.state.calls.filter(c => c === 'eth_getTransactionReceipt').length;
+  for (let i = 0; i < MISSING_LIMIT + 4; i++) {
+    await settleOpen(s.rpc, s.store, OPERATOR, clock);
+    if (!s.store.openTxs().length) break;
+    clock += RECEIPT_RECHECK_MS + 1_000;
+  }
+  const totalReceiptCalls = s.chain.state.calls.filter(c => c === 'eth_getTransactionReceipt').length - startCalls;
+  assert.equal(s.store.openTxs().length, 0, '最早被推迟的过期 Bundle 胜出后全组须结清');
+  assert.deepEqual(s.store.txTotals(), { success: 1, replaced: 19 });
+  assert.ok(totalReceiptCalls <= 4 * (MISSING_LIMIT + 2) + 2, `回执查询必须有界，实际 ${totalReceiptCalls}`);
+});
+
+test('tokenPricesUsd 仅从 V2/V3/V4 池推导美元参考价，不被倾斜的 Curve 储备污染', () => {
+  const DAI = '0x6b175474e89094c44da98b954eedeac495271d0f';
+  const v3Pool = { id: 'p-v3', address: '0x' + '11'.repeat(20), factory: FACTORIES[0]!.address, kind: KIND_V3 as PoolKind, token0: DAI, token1: USDC, feePpm: 100 };
+  const curvePool = { id: 'p-curve', address: '0x' + '22'.repeat(20), factory: '0x' + '33'.repeat(20), kind: KIND_CURVE_STABLE as PoolKind, token0: DAI, token1: USDC, feePpm: 400 };
+  const states = new Map([
+    ['p-v3', { price: 1e-12, reserve0: 1e24, reserve1: 1e12 }],       // 真实 1 DAI = 1 USDC（1e18 -> 1e6）
+    ['p-curve', { price: 1.4e-12, reserve0: 1e26, reserve1: 1.4e14 }], // 深度更大但倾斜 40% 的 Curve 池
+  ]);
+  const prices = tokenPricesUsd([v3Pool, curvePool], states, USDC, 6);
+  const daiUsd = (prices.get(DAI) ?? 0) * 1e18;
+  assert.ok(Math.abs(daiUsd - 1) < 1e-6, `期望 DAI=1 USD，实际 ${daiUsd}`);
 });

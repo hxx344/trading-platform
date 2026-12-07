@@ -109,7 +109,7 @@ test('回退预览：非法、相同、更新、过早与未发布版本明确�
     assert.ok(!answer.supported && answer.reason.length > 0);
   }
   assert.equal(evaluateRollback({ current: '', target: 'v0.164.0', facts: facts() }).supported, false);
-  const unreviewed = report('v0.208.0', 'v0.207.0');
+  const unreviewed = report('v0.210.0', 'v0.209.0');
   assert.equal(unreviewed.items.length, 1);
   assert.equal(item(unreviewed, 'unreviewed-range').verdict, 'unknown');
   assert.equal(unreviewed.overall, 'unknown');
@@ -293,6 +293,16 @@ test('回退预览：v0.207.0 回到 v0.206.0 时仍有 Aster / Bitget 账户文
   const onlyAster = report('v0.207.0', 'v0.206.0', facts({ asterRegistered: true, bitgetRegistered: false }));
   assert.equal(item(onlyAster, 'native-aster').verdict, 'blocking');
   assert.equal(item(onlyAster, 'native-bitget').verdict, 'compatible');
+});
+
+test('回退预览：v0.209.0 回到 v0.208.0 时仍有 MEV 配置或页面热钱包即阻断', () => {
+  assert.equal(item(report('v0.209.0', 'v0.208.0'), 'mev-eth-v2').verdict, 'compatible');
+  assert.equal(item(report('v0.209.0', 'v0.208.0', facts({ config: { mev: { mode: 'remote', url: 'https://100.64.0.9:4735' } } })), 'mev-eth-v2').verdict, 'blocking');
+  assert.equal(item(report('v0.209.0', 'v0.208.0', facts({ secretKeys: ['mev'] })), 'mev-eth-v2').verdict, 'blocking');
+  assert.equal(item(report('v0.209.0', 'v0.208.0', facts({ dataFiles: { ...emptyFiles(), 'mev-wallet.json': true } })), 'mev-eth-v2').verdict, 'blocking');
+  assert.equal(item(report('v0.209.0', 'v0.208.0', facts({ config: null, secretKeys: null })), 'mev-eth-v2').verdict, 'unknown');
+  assert.equal(item(report('v0.209.0', 'v0.208.0', facts({ dataFiles: null })), 'mev-eth-v2').verdict, 'unknown');
+  assert.equal(report('v0.208.0', 'v0.207.0').items.some(row => row.id === 'mev-eth-v2'), false);
 });
 const withFiles = (...names: string[]) => {
   const files = emptyFiles();

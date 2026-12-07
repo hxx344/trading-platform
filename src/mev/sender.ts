@@ -1,24 +1,32 @@
-// 交易的发送与结清（docs/mev.md 第 1.4 节）。规则：
-// - 交易先入库再发送；发送结果不明或被节点拒绝都记为 unknown，不换 nonce 重发，等链上给结论。
-// - 每轮先读完整的回执、热钱包 nonce 和规范区块，再一次性落账。
-//   没有回执不等于没上链：nonce 没被占用且节点区块已越过 deadlineBlock 加宽限，才记为 expired
-//   （此后上链只会因过期回滚）；只有最终规范区块中另一笔同账户、同 nonce 的交易才能证明外部占号。
-import { AbiReader, isAddress, lower, quantity, toQuantity } from './codec.ts';
+// 以太坊主网交易发送（多 Builder 私有 Bundle / 私有交易 / 公开 RPC）与规范链最终结清（docs/mev.md，L213/L220）。
+// 核心规则：
+// - 先入库再发送；私有模式全部 Builder 失败严禁滑落公开内存池；
+// - 纯以太坊 L1 费用：executionFee = gasUsed * effectiveGasPrice（无 OP Stack l1Fee）；
+// - 私有 Bundle 未被打包进目标块后经短宽限（2 块）即判 expired 不长占 nonce，但一旦出现任一未知结果仍保留 L213 链上对账。
+import { AbiReader, isAddress, lower, quantity, toQuantity, type Hex } from './codec.ts';
 import { parseFinalityBlockHeader, resolveFinalizedAncestor, type FinalityBlockHeader } from '../chain-finality.ts';
+import {
+  submitEthBundle,
+  submitEthPrivateTx,
+  type BuilderEndpointResult,
+  type EthSubmitMode,
+} from '../eth/builder-client.ts';
+import type { EthFetchImpl } from '../eth/http-pool.ts';
 import { HISTORY_RUNTIME, HISTORY_STORAGE } from './chain.ts';
 import { RpcError, unwrap, type RpcCall, type RpcClient } from './rpc.ts';
 import { EXECUTED_TOPIC } from './simulate.ts';
 import { utcDayStart } from './risk.ts';
 import type { MevStore, ProofPurpose, ReceiptStatus, StoredTx, TxStatus } from './store.ts';
 
-/** 过了 deadlineBlock 之后再等多少个区块才认定过期（Base 约 2 秒一块）。 */
-export const EXPIRE_GRACE_BLOCKS = 15;
-/** 最终 nonce 已前进而回执持续缺失时，转到低频原号及区块核对。 */
+/** 公开内存池交易在 deadlineBlock 之后的过期宽限（主网 5 块 ≈ 60 秒）。 */
+export const EXPIRE_GRACE_BLOCKS = 5;
+/** 私有 Bundle 过期宽限（主网 2 块 ≈ 24 秒，目标块已过且链上无回执即可安全释放 nonce）。 */
+export const EXPIRE_GRACE_BLOCKS_BUNDLE = 2;
 export const MISSING_LIMIT = 5;
 export const RECEIPT_RECHECK_MS = 60_000;
-/** 一次实盘期间，同一个 nonce 上过期未上链的交易到这个数就停实盘。 */
+/** 一次实盘会话期间，同一个 nonce 上连续过期未上链达到此数则停实盘（私有 Bundle 竞拍失败不计入此熔断，只统计公开池或异常卡单）。 */
 export const MAX_OPEN_PER_NONCE = 3;
-const MISSING_FEE = '回执缺少 L1 数据费，保留费用预留并继续核对';
+
 const WAITING_FINALITY = '已收到规范链回执，等待区块最终确认';
 const WAITING_ANCESTOR = '正在核实回执区块与最终区块的祖先关系，保留费用预留';
 const WAITING_RECEIPT = '最终 nonce 已前进，保留费用并按原交易哈希核对回执';
@@ -37,7 +45,7 @@ export interface ChainAccount { head: number; nonce: number; balance: bigint }
 export interface Settled { tx: StoredTx; status: TxStatus }
 export interface SettleResult { account: ChainAccount; settled: Settled[]; fault: string | null; checkedLegacy: boolean }
 
-interface Receipt { status: ReceiptStatus; block: number; blockHash: string; feeWei: bigint | null; profit: bigint | null }
+interface Receipt { status: ReceiptStatus; block: number; blockHash: string; feeWei: bigint; profit: bigint | null; bribeWei: bigint | null }
 interface ProofTarget { hash: string; purpose: ProofPurpose }
 
 function blockHash(value: unknown): string {
@@ -50,9 +58,15 @@ function blockOf(raw: unknown) {
   return header;
 }
 
-/** 用本轮已读取的连续头免费核对多个高度；其余每轮只推进一个目标，按上次核对时间轮转。 */
-async function finalizedBlocks(rpc: RpcClient, store: MevStore, final: FinalityBlockHeader, headers: Map<number, FinalityBlockHeader>,
-  targets: Map<number, ProofTarget>, now: number, timeoutMs = 4_000) {
+async function finalizedBlocks(
+  rpc: RpcClient,
+  store: MevStore,
+  final: FinalityBlockHeader,
+  headers: Map<number, FinalityBlockHeader>,
+  targets: Map<number, ProofTarget>,
+  now: number,
+  timeoutMs = 4_000,
+) {
   const proven = new Map<number, FinalityBlockHeader>();
   const connect = (head: FinalityBlockHeader) => {
     proven.set(head.number, head);
@@ -78,26 +92,22 @@ async function finalizedBlocks(rpc: RpcClient, store: MevStore, final: FinalityB
   const bounded: RpcClient = {
     async request(method, params) {
       if (method === 'eth_call') {
-        // 跨过 Isthmus 激活高度时，前一个锚有代码也不能证明此跳已部署。
         const code = await rpc.request('eth_getCode', [HISTORY_STORAGE, params[1]], remaining());
-        if (typeof code !== 'string' || lower(code) !== HISTORY_RUNTIME) throw new Error('此锚缺少历史区块合约');
+        if (typeof code !== 'string' || lower(code) !== HISTORY_RUNTIME) throw new Error('此锚缺少 EIP-2935 历史区块合约');
       }
       return rpc.request(method, params, remaining());
     },
     batch: calls => rpc.batch(calls, remaining()),
   };
   try {
-    // Isthmus 以前、没有该运行时代码或节点不支持按哈希读状态时，共用核验器沿父哈希续查。
     const history = final.number - next.height > 16 ? HISTORY_STORAGE : undefined;
     connect(await resolveFinalizedAncestor(bounded, next.height, final, next.progress, history));
-  } catch { /* 仅保存已连接的父块；RPC 缺项或与最终锚冲突时，交易继续占用预算。 */ }
-  // 即使两轮同毫秒或时钟回拨，刚推进的用途也排到本轮其他候选之后。
-  const at = Math.max(now, (pending[pending.length - 1].progress.at ?? 0) + 1);
+  } catch { /* RPC 缺项或与最终锚冲突时保留预留 */ }
+  const at = Math.max(now, (pending[pending.length - 1]!.progress.at ?? 0) + 1);
   store.saveProofProgress(next.hash, next.purpose, { ...next.progress, at });
   return proven;
 }
 
-/** 在最终链上定位第一个交易计数超过目标 nonce 的区块，再核对块内实际交易。历史状态不可读时保留在途。 */
 async function finalizedOccupant(rpc: RpcClient, operator: string, group: StoredTx[], final: ReturnType<typeof blockOf>, timeoutMs = 4_000) {
   const nonce = BigInt(group[0]!.nonce);
   const until = performance.now() + timeoutMs;
@@ -107,12 +117,14 @@ async function finalizedOccupant(rpc: RpcClient, operator: string, group: Stored
     return left;
   };
   const read = (method: string, params: unknown[]) => rpc.request(method, params, remaining());
-  const originals = await readBatches(rpc, group.map(tx => ({ method: 'eth_getTransactionByHash', params: [tx.hash] })), remaining);
+  // 限制最多按最近 4 条哈希做线索探测，避免单 nonce 下大量过期 Bundle 导致 L213 占号查证超时无界
+  const probeGroup = group.slice(-4);
+  const originals = await readBatches(rpc, probeGroup.map(tx => ({ method: 'eth_getTransactionByHash', params: [tx.hash] })), remaining);
   let originalHeight: number | undefined;
   for (const [i, raw] of originals.entries()) {
     if (raw === null) continue;
     const tx = raw as Record<string, unknown>;
-    if (blockHash(tx.hash) !== group[i]!.hash || !isAddress(tx.from) || lower(tx.from) !== operator || quantity(tx.nonce) !== nonce) throw new TypeError('原交易身份不符');
+    if (blockHash(tx.hash) !== probeGroup[i]!.hash || !isAddress(tx.from) || lower(tx.from) !== operator || quantity(tx.nonce) !== nonce) throw new TypeError('原交易身份不符');
     if (tx.blockNumber === null && tx.blockHash === null) continue;
     const height = quantity(tx.blockNumber);
     blockHash(tx.blockHash);
@@ -120,7 +132,6 @@ async function finalizedOccupant(rpc: RpcClient, operator: string, group: Stored
   }
   let low = 0, high = final.number;
   const countAt = async (height: number) => quantity(await read('eth_getTransactionCount', [operator, toQuantity(height)]));
-  // 先探发送附近的高度，让常见情形只需读取近期状态。这个提示本身不能排除更早或过期后才上链的交易。
   const deadline = group[0]!.deadlineBlock;
   for (const hint of [originalHeight, Math.max(0, deadline - EXPIRE_GRACE_BLOCKS), deadline]) {
     if (hint === undefined || hint < low || hint >= high) continue;
@@ -138,7 +149,9 @@ async function finalizedOccupant(rpc: RpcClient, operator: string, group: Stored
   const header = await read('eth_getBlockByNumber', [tag, false]) as Record<string, unknown> | null;
   const canonical = blockOf(header);
   if (block.number !== high || canonical.number !== high || block.hash !== canonical.hash ||
-      !Array.isArray(raw?.transactions) || !Array.isArray(header?.transactions) || raw.transactions.length !== header.transactions.length) throw new TypeError('占号交易的规范区块不一致');
+      !Array.isArray(raw?.transactions) || !Array.isArray(header?.transactions) || raw.transactions.length !== header.transactions.length) {
+    throw new TypeError('占号交易的规范区块不一致');
+  }
   let hash: string | null = null;
   for (const [i, tx] of raw.transactions.entries()) {
     if (!isAddress(tx?.from) || blockHash(tx.hash) !== blockHash(header.transactions[i])) throw new TypeError('区块交易身份不一致');
@@ -149,6 +162,7 @@ async function finalizedOccupant(rpc: RpcClient, operator: string, group: Stored
   return hash ? { hash, block: canonical } : null;
 }
 
+/** 解析以太坊 L1 回执（纯 gasUsed * effectiveGasPrice，不再要求 OP Stack l1Fee）；同时提取 Executed 事件的利润与 coinbase 贿赂。 */
 function parseReceipt(raw: unknown, hash: string, operator: string): Receipt | null {
   if (raw === null) return null;
   if (!raw || typeof raw !== 'object') throw new TypeError('回执格式无效');
@@ -157,17 +171,27 @@ function parseReceipt(raw: unknown, hash: string, operator: string): Receipt | n
   if (!isAddress(receipt.from) || lower(receipt.from) !== operator || !isAddress(receipt.to)) throw new TypeError('回执的发送账户或执行合约无效');
   const executor = lower(receipt.to);
   if (receipt.status !== '0x1' && receipt.status !== '0x0') throw new TypeError('回执没有状态');
-  const executionFee = quantity(receipt.gasUsed) * quantity(receipt.effectiveGasPrice);
-  const feeWei = receipt.l1Fee == null ? null : executionFee + quantity(receipt.l1Fee);
+  const feeWei = quantity(receipt.gasUsed) * quantity(receipt.effectiveGasPrice);
   let profit: bigint | null = null;
-  if (receipt.status === '0x1' && Array.isArray(receipt.logs)) for (const log of receipt.logs as Record<string, unknown>[]) {
-    if (typeof log?.address !== 'string' || lower(log.address) !== executor || !Array.isArray(log.topics) || log.topics[0] !== EXECUTED_TOPIC || typeof log.data !== 'string') continue;
-    profit = new AbiReader(log.data).uint(32);
+  let bribeWei: bigint | null = null;
+  if (receipt.status === '0x1' && Array.isArray(receipt.logs)) {
+    for (const log of receipt.logs as Record<string, unknown>[]) {
+      if (typeof log?.address !== 'string' || lower(log.address) !== executor || !Array.isArray(log.topics) || log.topics[0] !== EXECUTED_TOPIC || typeof log.data !== 'string') continue;
+      const reader = new AbiReader(log.data);
+      profit = reader.uint(32);
+      bribeWei = reader.length >= 96 ? reader.uint(64) : 0n;
+    }
   }
-  return { status: receipt.status === '0x1' ? 'success' : 'reverted', block: Number(quantity(receipt.blockNumber)), blockHash: blockHash(receipt.blockHash), feeWei, profit };
+  return {
+    status: receipt.status === '0x1' ? 'success' : 'reverted',
+    block: Number(quantity(receipt.blockNumber)),
+    blockHash: blockHash(receipt.blockHash),
+    feeWei,
+    profit,
+    bribeWei,
+  };
 }
 
-/** 读账户与本轮到期的原号。除低频重试时间外，所有账务变更在核对之后一起提交。 */
 export async function settleOpen(rpc: RpcClient, store: MevStore, operator: string, now: number, timeoutMs?: number): Promise<SettleResult> {
   const pending = store.openTxs();
   const legacy = store.legacyGroups();
@@ -176,7 +200,39 @@ export async function settleOpen(rpc: RpcClient, store: MevStore, operator: stri
   const due = slow.filter(tx => tx.nextReceiptCheckAt <= now || tx.nextReceiptCheckAt > now + RECEIPT_RECHECK_MS)
     .sort((a, b) => a.nextReceiptCheckAt - b.nextReceiptCheckAt)[0];
   const deferred = new Set(slow.filter(tx => tx.nonce !== due?.nonce).map(tx => tx.hash));
-  const checking = open.filter(tx => !deferred.has(tx.hash));
+
+  // 先读取账户当前高度/nonce/余额与 finalized 锚，再据此跳过未消费 nonce 上的已过期私有 Bundle 回执查询，避免每块 RPC 放大
+  const headResults = await readBatches(rpc, [
+    { method: 'eth_blockNumber', params: [] },
+    { method: 'eth_getTransactionCount', params: [operator, 'latest'] },
+    { method: 'eth_getBalance', params: [operator, 'latest'] },
+    ...(open.length ? [{ method: 'eth_getBlockByNumber', params: ['finalized', false] }] : []),
+  ], timeoutMs);
+
+  const account: ChainAccount = { head: Number(quantity(headResults[0])), nonce: Number(quantity(headResults[1])), balance: quantity(headResults[2]) };
+  if (!Number.isSafeInteger(account.head) || !Number.isSafeInteger(account.nonce)) throw new TypeError('节点的区块高度或账户 nonce 无效');
+
+  // 1) nonce 尚未被消费（tx.nonce >= account.nonce）且已过期无回执记录的 Bundle 不可能已在规范链上链，跳过每块查回执；
+  // 2) nonce 已被消费时，按同 nonce 已在活跃/重试中的记录数作为初始计数，单 nonce 最多只提升 4 条过期记录直接查回执，
+  //    杜绝跨轮逐批泄漏，剩余过期行记入 deferredExpired 交由同 nonce 胜出回执或 finalizedOccupant 一次性结清。
+  const idleExpired = new Set<string>();
+  const deferredExpired = new Set<string>();
+  const activePerNonce = new Map<number, number>();
+  for (const tx of pending) {
+    if (tx.status !== 'expired' || tx.missingChecks > 0 || tx.block !== null) {
+      activePerNonce.set(tx.nonce, (activePerNonce.get(tx.nonce) ?? 0) + 1);
+    }
+  }
+  for (let i = pending.length - 1; i >= 0; i--) {
+    const tx = pending[i]!;
+    if (tx.status !== 'expired' || tx.missingChecks > 0 || tx.block !== null) continue;
+    if (tx.nonce >= account.nonce) { idleExpired.add(tx.hash); continue; }
+    const count = activePerNonce.get(tx.nonce) ?? 0;
+    if (count >= 4) { deferred.add(tx.hash); deferredExpired.add(tx.hash); }
+    else activePerNonce.set(tx.nonce, count + 1);
+  }
+
+  const checking = open.filter(tx => !deferred.has(tx.hash) && !idleExpired.has(tx.hash));
   const scheduled = new Set<string>();
   const waitForReceipt = (tx: StoredTx) => {
     if (scheduled.has(tx.hash)) return;
@@ -184,25 +240,16 @@ export async function settleOpen(rpc: RpcClient, store: MevStore, operator: stri
     store.waitForReceipt(tx.hash, checks, checks >= MISSING_LIMIT ? now + RECEIPT_RECHECK_MS : 0, WAITING_RECEIPT);
     scheduled.add(tx.hash);
   };
-  const retrying = pending.filter(tx => tx.missingChecks > 0 && !deferred.has(tx.hash));
-  if (retrying.length) store.transaction(() => {
-    // 已见最终 nonce 前进的原号在发起查询前登记重试，后续 RPC 错误或进程中断也会进入低频核对。
-    for (const tx of retrying) waitForReceipt(tx);
-  });
-  const results = await readBatches(rpc, [
-    { method: 'eth_blockNumber', params: [] },
-    { method: 'eth_getTransactionCount', params: [operator, 'latest'] },
-    { method: 'eth_getBalance', params: [operator, 'latest'] },
-    ...(checking.length ? [{ method: 'eth_getBlockByNumber', params: ['finalized', false] }] : []),
-    ...checking.map(tx => ({ method: 'eth_getTransactionReceipt', params: [tx.hash] })),
-  ], timeoutMs);
-  const account: ChainAccount = { head: Number(quantity(results[0])), nonce: Number(quantity(results[1])), balance: quantity(results[2]) };
-  if (!Number.isSafeInteger(account.head) || !Number.isSafeInteger(account.nonce)) throw new TypeError('节点的区块高度或账户 nonce 无效');
-  // 先把全部回执解析完再动库：任何一份无效都整轮不结清。
-  const receipts = new Map(checking.map((tx, index) => [tx.hash, parseReceipt(results[4 + index], tx.hash, operator)]));
+  const retrying = pending.filter(tx => tx.missingChecks > 0 && !deferred.has(tx.hash) && !idleExpired.has(tx.hash));
+  if (retrying.length) store.transaction(() => { for (const tx of retrying) waitForReceipt(tx); });
+
   const settled: Settled[] = [];
   let fault: string | null = null;
   if (!checking.length) return { account, settled, fault, checkedLegacy: false };
+
+  const receiptResults = await readBatches(rpc, checking.map(tx => ({ method: 'eth_getTransactionReceipt', params: [tx.hash] })), timeoutMs);
+  const receipts = new Map(checking.map((tx, index) => [tx.hash, parseReceipt(receiptResults[index], tx.hash, operator)]));
+
   const heights = new Set<number>();
   checking.forEach(tx => {
     if (tx.block !== null) heights.add(tx.block);
@@ -210,7 +257,7 @@ export async function settleOpen(rpc: RpcClient, store: MevStore, operator: stri
     if (receipt) heights.add(receipt.block);
   });
   const blockHeights = [...heights];
-  const final = blockOf(results[3]);
+  const final = blockOf(headResults[3]);
   if (final.number > account.head) throw new TypeError('节点的最终区块高于最新区块');
   const [finalCount, ...blocks] = await readBatches(rpc, [
     { method: 'eth_getTransactionCount', params: [operator, toQuantity(final.number)] },
@@ -218,6 +265,7 @@ export async function settleOpen(rpc: RpcClient, store: MevStore, operator: stri
   ], timeoutMs);
   const finalNonce = Number(quantity(finalCount));
   if (!Number.isSafeInteger(finalNonce) || finalNonce > account.nonce) throw new TypeError('节点的最终 nonce 与最新账户不一致');
+
   const canonical = new Map<number, ReturnType<typeof blockOf>>();
   const members = new Map<number, Set<string>>();
   blockHeights.forEach((height, i) => {
@@ -228,19 +276,22 @@ export async function settleOpen(rpc: RpcClient, store: MevStore, operator: stri
     const hashes = (blocks[i] as { transactions?: unknown }).transactions;
     if (Array.isArray(hashes)) members.set(height, new Set(hashes.map(blockHash)));
   });
+
   const listed = (tx: StoredTx, r: Receipt) => canonical.get(r.block)?.hash === r.blockHash && members.get(r.block)?.has(tx.hash);
   let occupant: Awaited<ReturnType<typeof finalizedOccupant>> = null;
   if (due && due.nonce < finalNonce && !store.hasMinedNonce(due.nonce)) {
     const group = open.filter(tx => tx.nonce === due.nonce);
     const allMissing = group.every(tx => {
       const r = receipts.get(tx.hash);
+      if (r === undefined && deferredExpired.has(tx.hash)) return true;
       return r === null || (r && (tx.error === WAITING_ANCESTOR || !listed(tx, r)));
     });
     if (allMissing) {
       try { occupant = await finalizedOccupant(rpc, operator, group, final, timeoutMs); }
-      catch { /* 缺项、错号、超时或节点不提供历史状态：继续按原号核对。 */ }
+      catch { /* 历史状态不可读或超时：保留按原号核对 */ }
     }
   }
+
   const targets = new Map<number, ProofTarget>();
   for (const tx of checking) {
     const r = receipts.get(tx.hash);
@@ -259,7 +310,8 @@ export async function settleOpen(rpc: RpcClient, store: MevStore, operator: stri
   const known = occupant && store.knownOccupant(occupant.hash, due!.nonce);
   const archivedFinal = occupant && known && !known.current && known.finalReceipt && known.tx.feeWei !== null &&
     known.tx.block === occupant.block.number && known.tx.blockHash === occupant.block.hash;
-  const verifiedNonces = new Map<number, { hash: string; feeWei: bigint | null }>();
+
+  const verifiedNonces = new Map<number, { hash: string; feeWei: bigint }>();
   const unchangedLegacy = new Map<number, { hash: string; blockHash: string; at: number }>();
   checking.forEach(tx => {
     const r = receipts.get(tx.hash), block = r ? proven.get(r.block) : undefined;
@@ -267,19 +319,17 @@ export async function settleOpen(rpc: RpcClient, store: MevStore, operator: stri
     const previous = verifiedNonces.get(tx.nonce);
     if (previous && previous.hash !== tx.hash) throw new TypeError('同一 nonce 的规范回执互相冲突');
     if (occupant && due?.nonce === tx.nonce && occupant.hash !== tx.hash) throw new TypeError('最终回执与占号交易不一致');
-    // 最终区块可以先证明交易的身份。费用齐全后才允许结账、解除同 nonce 的预留。
     verifiedNonces.set(tx.nonce, { hash: tx.hash, feeWei: r.feeWei });
-    if (r.feeWei === null) return;
     const at = block.timestamp * 1000;
     if (tx.status === r.status && tx.feeWei === r.feeWei && tx.profit === r.profit &&
         tx.block === r.block && tx.settledAt !== null && utcDayStart(tx.settledAt) === utcDayStart(at)) {
       unchangedLegacy.set(tx.nonce, { hash: tx.hash, blockHash: r.blockHash, at });
     }
   });
+
   store.transaction(() => {
     if (known && !archivedFinal) {
-      // 即使 A→B→A，最终块内的发送者和原哈希也证明应恢复这笔原单。原行号保存其代次归属。
-      if (known.tx.status === 'replaced' || known.tx.status === 'lost') store.resumeOccupant(known.tx.hash);
+      if (known.tx.status === 'replaced' || known.tx.status === 'lost' || known.tx.status === 'expired') store.resumeOccupant(known.tx.hash);
       else if (!known.current && (known.tx.status === 'success' || known.tx.status === 'reverted')) store.reopenLegacy(known.tx);
     }
     const minedNonces = new Map<number, { block: number; blockHash: string }>();
@@ -287,12 +337,13 @@ export async function settleOpen(rpc: RpcClient, store: MevStore, operator: stri
     const visible = new Set<string>();
     for (const tx of legacy) {
       const confirmed = unchangedLegacy.get(tx.nonce);
-      if (!confirmed || confirmed.hash !== tx.hash && tx.status !== 'replaced') { store.reopenLegacy(tx); continue; }
+      if (!confirmed || (confirmed.hash !== tx.hash && tx.status !== 'replaced')) { store.reopenLegacy(tx); continue; }
       if (confirmed.hash === tx.hash) store.identifyLegacy(tx.hash, confirmed.blockHash, confirmed.at);
       visible.add(tx.hash); minedNonces.set(tx.nonce, { block: receipts.get(confirmed.hash)!.block, blockHash: confirmed.blockHash });
     }
     let firstUnresolved = Infinity;
-    for (const { nonce } of open) if (verifiedNonces.get(nonce)?.feeWei == null && !store.hasMinedNonce(nonce)) firstUnresolved = Math.min(firstUnresolved, nonce);
+    for (const { nonce } of open) if (!verifiedNonces.has(nonce) && !store.hasMinedNonce(nonce)) firstUnresolved = Math.min(firstUnresolved, nonce);
+
     checking.forEach(tx => {
       if (visible.has(tx.hash)) return;
       const winner = verifiedNonces.get(tx.nonce);
@@ -316,15 +367,18 @@ export async function settleOpen(rpc: RpcClient, store: MevStore, operator: stri
         waitingNonces.add(tx.nonce);
         return;
       }
-      if (receipt.feeWei === null || receipt.block > final.number || finalNonce <= tx.nonce || tx.nonce > firstUnresolved) {
-        store.observeReceipt(tx.hash, receipt.block, receipt.blockHash, receipt.status, receipt.feeWei, receipt.feeWei === null ? MISSING_FEE : WAITING_FINALITY);
+      if (receipt.block > final.number || finalNonce <= tx.nonce || tx.nonce > firstUnresolved) {
+        store.observeReceipt(tx.hash, receipt.block, receipt.blockHash, receipt.status, receipt.feeWei, WAITING_FINALITY);
         waitingNonces.add(tx.nonce);
         return;
       }
-      store.settleTx(tx.hash, receipt.status, proven.get(receipt.block)!.timestamp * 1000, { block: receipt.block, blockHash: receipt.blockHash, feeWei: receipt.feeWei, profit: receipt.profit });
+      store.settleTx(tx.hash, receipt.status, proven.get(receipt.block)!.timestamp * 1000, {
+        block: receipt.block, blockHash: receipt.blockHash, feeWei: receipt.feeWei, bribeWei: receipt.bribeWei, profit: receipt.profit,
+      });
       settled.push({ tx, status: receipt.status });
       minedNonces.set(tx.nonce, { block: receipt.block, blockHash: receipt.blockHash });
     });
+
     open.forEach(tx => {
       if (occupant && due?.nonce === tx.nonce && (!known || archivedFinal)) {
         const { block, hash } = occupant, status = known ? 'replaced' : 'lost';
@@ -334,32 +388,128 @@ export async function settleOpen(rpc: RpcClient, store: MevStore, operator: stri
         return;
       }
       if (visible.has(tx.hash) || waitingNonces.has(tx.nonce)) return;
-      if (minedNonces.has(tx.nonce) || store.hasMinedNonce(tx.nonce)) { store.settleTx(tx.hash, 'replaced', now, minedNonces.get(tx.nonce)); settled.push({ tx, status: 'replaced' }); return; }
-      if (deferred.has(tx.hash)) return;
-      if (tx.nonce < finalNonce || tx.missingChecks > 0) {
-        waitForReceipt(tx);
+      if (minedNonces.has(tx.nonce) || store.hasMinedNonce(tx.nonce)) {
+        store.settleTx(tx.hash, 'replaced', now, minedNonces.get(tx.nonce));
+        settled.push({ tx, status: 'replaced' });
         return;
       }
+      if (deferred.has(tx.hash) || idleExpired.has(tx.hash)) return;
+      if (tx.nonce < finalNonce || tx.missingChecks > 0) { waitForReceipt(tx); return; }
       if (tx.nonce < account.nonce) return;
-      if (tx.status !== 'expired' && account.head > tx.deadlineBlock + EXPIRE_GRACE_BLOCKS) { store.setTxStatus(tx.hash, 'expired', tx.error); settled.push({ tx, status: 'expired' }); }
+      const grace = tx.submitMode === 'public_rpc' ? EXPIRE_GRACE_BLOCKS : EXPIRE_GRACE_BLOCKS_BUNDLE;
+      if (tx.status !== 'expired' && account.head > tx.deadlineBlock + grace) {
+        store.setTxStatus(tx.hash, 'expired', tx.error);
+        settled.push({ tx, status: 'expired' });
+      }
     });
     if (fault) store.writeState('fault', fault, now);
   });
+
   return { account, settled, fault, checkedLegacy: legacy.length > 0 };
 }
 
-/** 发出一笔已入库的交易。返回节点是否接受；不接受或结果不明时状态记为 unknown，由 settleOpen 给结论。 */
-export async function sendRecorded(rpc: RpcClient, store: MevStore, tx: { hash: string; raw: string }, timeoutMs?: number): Promise<{ accepted: boolean; error: string | null; rejected: boolean }> {
+export interface SendRecordedOptions {
+  submitMode?: EthSubmitMode;
+  targetBlockNumber?: number;
+  blockSpan?: number;
+  builderEndpoints?: readonly string[];
+  identityPrivateKey?: string;
+  /** 可选额外前缀交易（如本地 Mempool 2-tx Backrun 时传 [victimRawTx, arbRawTx]）。 */
+  bundleTxs?: readonly Hex[];
+  fetchImpl?: EthFetchImpl;
+  signal?: AbortSignal;
+  timeoutMs?: number;
+}
+
+export interface SendRecordedResult {
+  accepted: boolean;
+  error: string | null;
+  rejected: boolean;
+  unknown: boolean;
+  bundleHash: string | null;
+  builderResults: BuilderEndpointResult[];
+}
+
+/** 按配置提交通道发出已入库交易；私有模式严禁回落公开内存池，L213/L220 不确定结果保持 unknown 走链上收敛。 */
+export async function sendRecorded(
+  rpc: RpcClient,
+  store: MevStore,
+  tx: { hash: string; raw: string; nonce?: number },
+  options: SendRecordedOptions | number = {},
+): Promise<SendRecordedResult> {
+  const opts: SendRecordedOptions = typeof options === 'number' ? { timeoutMs: options, submitMode: 'public_rpc' } : options;
+  const mode: EthSubmitMode = opts.submitMode ?? 'public_rpc';
+
+  if (mode === 'bundle' || mode === 'private_tx') {
+    const endpoints = opts.builderEndpoints ?? [];
+    const targetBlockNumber = opts.targetBlockNumber ?? 1;
+    const res = mode === 'bundle'
+      ? await submitEthBundle({
+          txs: opts.bundleTxs && opts.bundleTxs.length > 0 ? opts.bundleTxs : [tx.raw],
+          txHash: tx.hash,
+          nonce: tx.nonce,
+          targetBlockNumber,
+          builderEndpoints: endpoints,
+          identityPrivateKey: opts.identityPrivateKey ?? '',
+          blockSpan: opts.blockSpan ?? 1,
+          timeoutMs: opts.timeoutMs,
+          fetchImpl: opts.fetchImpl,
+          signal: opts.signal,
+        })
+      : await submitEthPrivateTx({
+          rawTx: tx.raw,
+          txHash: tx.hash,
+          nonce: tx.nonce,
+          targetBlockNumber,
+          builderEndpoints: endpoints,
+          identityPrivateKey: opts.identityPrivateKey,
+          blockSpan: opts.blockSpan ?? 1,
+          timeoutMs: opts.timeoutMs,
+          fetchImpl: opts.fetchImpl,
+          signal: opts.signal,
+        });
+
+    const firstBundleHash = res.results.find(r => r.accepted && r.bundleHash)?.bundleHash ?? null;
+    if (res.outcome === 'accepted') {
+      store.setTxStatus(tx.hash, 'sent', null, firstBundleHash);
+      return { accepted: true, error: null, rejected: false, unknown: false, bundleHash: firstBundleHash, builderResults: res.results };
+    }
+    if (res.notSent) {
+      // 未发起任何网络投递，绝无在途可能，立即标记过期以免卡住后续 nonce
+      store.setTxStatus(tx.hash, 'expired', (res.error ?? '本地校验未发出').slice(0, 200));
+      return { accepted: false, error: res.error, rejected: true, unknown: false, bundleHash: null, builderResults: res.results };
+    }
+    const errText = (res.error ?? '私有通道投递未获确认').slice(0, 200);
+    store.setTxStatus(tx.hash, 'unknown', errText);
+    return {
+      accepted: false,
+      error: errText,
+      rejected: res.allDeterministicRejected && !res.hasUnknownOutcome,
+      unknown: res.hasUnknownOutcome || !res.allDeterministicRejected,
+      bundleHash: null,
+      builderResults: res.results,
+    };
+  }
+
+  // public_rpc 模式
   try {
-    const echoed = await rpc.request('eth_sendRawTransaction', [tx.raw], timeoutMs);
+    const echoed = await rpc.request('eth_sendRawTransaction', [tx.raw], opts.timeoutMs);
     if (typeof echoed !== 'string' || lower(echoed) !== tx.hash) throw new Error('节点回显的交易哈希不符，继续按原哈希核对');
     store.setTxStatus(tx.hash, 'sent');
-    return { accepted: true, error: null, rejected: false };
+    return { accepted: true, error: null, rejected: false, unknown: false, bundleHash: null, builderResults: [] };
   } catch (error) {
     const message = error instanceof Error ? error.message : '未知错误';
-    // 节点说已经有这笔交易：之前那次发送其实到了。
-    if (error instanceof RpcError && /^(?:already known|known transaction|already imported)\b/i.test(message)) { store.setTxStatus(tx.hash, 'sent'); return { accepted: true, error: null, rejected: false }; }
+    if (error instanceof RpcError && /^(?:already known|known transaction|already imported)\b/i.test(message)) {
+      store.setTxStatus(tx.hash, 'sent');
+      return { accepted: true, error: null, rejected: false, unknown: false, bundleHash: null, builderResults: [] };
+    }
+    const isTransient = error instanceof RpcError && (
+      error.code === -32603 || error.code === -32005 || error.code === 408 || error.code === 429
+      || (error.code >= 500 && error.code < 600)
+      || /\b(timeout|timed out|rate.?limit|too many requests|internal error|service unavailable|temporarily unavailable|try again)\b/i.test(message)
+    );
+    const isRejected = error instanceof RpcError && !isTransient;
     store.setTxStatus(tx.hash, 'unknown', message.slice(0, 200));
-    return { accepted: false, error: message.slice(0, 200), rejected: error instanceof RpcError };
+    return { accepted: false, error: message.slice(0, 200), rejected: isRejected, unknown: !isRejected, bundleHash: null, builderResults: [] };
   }
 }

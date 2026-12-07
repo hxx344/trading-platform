@@ -50,8 +50,8 @@ export const ALERT_CATEGORIES = [
   { id: 'crossex-progress', group: 'crossex', name: 'CrossEx 进度', detail: '执行已确认、已结束，重试后已启动', critical: false },
   { id: 'ondo-risk', group: 'ondo', name: 'Ondo 风险提醒', detail: '撤单未获确认、会话停止等挂单引擎的风险提醒', critical: true },
   { id: 'dex-live', group: 'dex', name: 'DEX 价差实盘与测速', detail: '实盘已停止、持仓需人工处理、对冲单或平仓单未发出、当日亏损上限、测速单待核对或意外成交，以及 DEX 价差服务上次异常退出', critical: true },
-  { id: 'mev-fault', group: 'mev', name: 'MEV 停止实盘', detail: 'MEV 套利已停止实盘（风控触发或页面停止）', critical: true },
-  { id: 'mev-info', group: 'mev', name: 'MEV 运行信息', detail: '开始实盘、日汇总、执行合约部署、热钱包录入与移除', critical: false },
+  { id: 'mev-fault', group: 'mev', name: 'MEV 停止实盘与失联', detail: 'MEV 套利已停止实盘（风控触发、主控断连或页面停止）及远端节点失联', critical: true },
+  { id: 'mev-info', group: 'mev', name: 'MEV 运行信息', detail: '开始实盘、日汇总、执行合约部署、热钱包录入与移除及远端节点恢复', critical: false },
 ] as const satisfies readonly CategoryDef[];
 
 export type AlertCategory = typeof ALERT_CATEGORIES[number]['id'];
@@ -64,7 +64,8 @@ export const alertCategoryName = (id: AlertCategory): string => { const item = B
 export const healthCategory = (text: string): AlertCategory => /^【[^】]*(?:(?<!仍未)恢复|（已恢复）|已重启)】/.test(text) ? 'health-recovery' : 'health-outage';
 export const crossexCategory = (text: string): AlertCategory => /^【CrossEx (?:已确认|已结束|已启动)】/.test(text) ? 'crossex-progress' : 'crossex-fault';
 export const unwindCategory = (text: string): AlertCategory => /^【双边拆单(?:启动|平仓完成)】/.test(text) ? 'unwind-progress' : 'unwind-fault';
-export const mevCategory = (text: string): AlertCategory => /^【MEV 套利(?:开始实盘|日汇总(?:更新)?)?】/.test(text) ? 'mev-info' : 'mev-fault';
+export const mevCategory = (text: string): AlertCategory =>
+  /^【(?:ETH MEV ?|MEV 套利)(?:开始实盘|日汇总(?:更新)?|远端节点已恢复)?】/.test(text) ? 'mev-info' : 'mev-fault';
 /** options/engine.ts texts (before the 【期权】 prefix) and the supervisor's own; `已完成` is STATUS_NAMES.completed. A
  *  completed task is progress only with nothing after it or a fully filled hedge (hedgeText): a hedge that was cut short,
  *  not sent or left open by a closing asks for a manual step and stays with the faults. */

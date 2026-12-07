@@ -1,26 +1,25 @@
-// MEV 模块自己的数据库（mev.sqlite，docs/mev.md 第 4 节）：代币白名单、池子目录、机会记录、交易台账与参数。
-// 只有本模块写。丢掉这个文件丢的是记录与白名单；链上已发出的交易不受影响，但未结清的交易会失去台账，
-// 所以交易在发送之前先写进这里。
+// 以太坊主网 MEV 模块状态库（mev.sqlite，docs/mev.md）：代币白名单、池子目录、机会记录、交易台账与参数。
+// 保留全部 L213 规范链最终确认、祖先证明游标、钱包代次隔离、跨午夜日报修订与 L204 原请求号回执机制，
+// 并新增 chainId 跨链防混用守卫及 PBS 贿赂 / Bundle / 机会来源字段。
 import { DatabaseSync } from 'node:sqlite';
 import type { FinalityCursor } from '../chain-finality.ts';
+import type { EthSubmitMode } from '../eth/builder-client.ts';
+import { ETH_CHAIN_ID, type TokenInfo } from './chain.ts';
 import type { Pool } from './pools.ts';
-import type { TokenInfo } from './chain.ts';
 import { utcDayStart } from './risk.ts';
 import { openDomainRequestJournal } from '../service/domain-request-journal.ts';
 
 export const MEV_FILE = 'mev.sqlite';
 export const OPPORTUNITY_RETENTION_DAYS = 14;
 const OPPORTUNITY_MAX_ROWS = 20_000;
+const BASE_WETH_LEGACY = '0x4200000000000000000000000000000000000006';
+const BASE_USDC_LEGACY = '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913';
 
-/**
- * 交易状态。未结清：`recorded`（已入库，还没发）、`sent`（节点已接受）、`unknown`（发送结果不明或被节点拒绝）、
- * `expired`（过了 deadlineBlock 仍没上链，上链也只会回滚；它的 nonce 可以被新交易替换）。
- * 已结清：`success`、`reverted`、`replaced`（同 nonce 的另一笔本机交易上链）、`lost`（最终区块证明外部交易占号，或已更换钱包）。
- */
 export type TxStatus = 'recorded' | 'sent' | 'unknown' | 'expired' | 'success' | 'reverted' | 'replaced' | 'lost';
 export const OPEN_STATUSES: readonly TxStatus[] = ['recorded', 'sent', 'unknown', 'expired'];
 export type ReceiptStatus = 'success' | 'reverted';
 export type ProofPurpose = 'receipt' | 'occupant';
+export type SourceKind = 'block_arb' | 'mev_share' | 'mempool_backrun';
 type ProofProgress = FinalityCursor & { at?: number };
 type ProofsByPurpose = Partial<Record<ProofPurpose, ProofProgress>>;
 
@@ -31,6 +30,9 @@ export interface StoredTx {
   createdAt: number;
   deadlineBlock: number;
   status: TxStatus;
+  submitMode: EthSubmitMode;
+  bundleHash: string | null;
+  sourceKind: SourceKind;
   maxFeePerGas: bigint;
   maxPriorityFeePerGas: bigint;
   worstCostWei: bigint;
@@ -44,8 +46,8 @@ export interface StoredTx {
   receiptStatus: ReceiptStatus | null;
   blockHash: string | null;
   feeWei: bigint | null;
+  bribeWei: bigint | null;
   profit: bigint | null;
-  /** nonce 已被占用但查不到回执的连续次数。 */
   missingChecks: number;
   nextReceiptCheckAt: number;
 }
@@ -62,32 +64,75 @@ export interface StoredOpportunity {
   amountIn: bigint;
   profit: bigint;
   profitUsd: number;
+  bribeUsd: number;
   costUsd: number;
   netUsd: number;
   outcome: OpportunityOutcome;
+  sourceKind: SourceKind;
   reason: string | null;
 }
 
 type TxRow = Record<string, unknown>;
 const big = (value: unknown): bigint => BigInt(value as string);
 const optionalBig = (value: unknown): bigint | null => typeof value === 'string' ? BigInt(value) : null;
+const normSubmitMode = (value: unknown): EthSubmitMode =>
+  value === 'bundle' || value === 'private_tx' || value === 'public_rpc' ? value : 'bundle';
+const normSourceKind = (value: unknown): SourceKind =>
+  value === 'mev_share' || value === 'mempool_backrun' ? value : 'block_arb';
+
 interface WalletScope { owner: string; at: number; row: number; checking?: boolean }
+
 const txOf = (row: TxRow): StoredTx => ({
-  hash: row.hash as string, nonce: row.nonce as number, raw: row.raw as string, createdAt: row.created_at as number, deadlineBlock: row.deadline_block as number,
-  status: row.status as TxStatus, maxFeePerGas: big(row.max_fee), maxPriorityFeePerGas: big(row.max_tip), worstCostWei: big(row.worst_cost),
-  opportunityId: row.opportunity_id as number | null, start: row.start as string, path: row.path as string, expectedProfit: big(row.expected_profit), error: row.error as string | null,
-  settledAt: row.settled_at as number | null, block: row.block as number | null, receiptStatus: row.receipt_status as ReceiptStatus | null, blockHash: row.block_hash as string | null,
-  feeWei: optionalBig(row.fee_wei), profit: optionalBig(row.profit), missingChecks: row.missing_checks as number, nextReceiptCheckAt: row.next_receipt_check_at as number,
+  hash: row.hash as string,
+  nonce: row.nonce as number,
+  raw: row.raw as string,
+  createdAt: row.created_at as number,
+  deadlineBlock: row.deadline_block as number,
+  status: row.status as TxStatus,
+  submitMode: normSubmitMode(row.submit_mode),
+  bundleHash: (row.bundle_hash as string | null) ?? null,
+  sourceKind: normSourceKind(row.source_kind),
+  maxFeePerGas: big(row.max_fee),
+  maxPriorityFeePerGas: big(row.max_tip),
+  worstCostWei: big(row.worst_cost),
+  opportunityId: row.opportunity_id as number | null,
+  start: row.start as string,
+  path: row.path as string,
+  expectedProfit: big(row.expected_profit),
+  error: row.error as string | null,
+  settledAt: row.settled_at as number | null,
+  block: row.block as number | null,
+  receiptStatus: row.receipt_status as ReceiptStatus | null,
+  blockHash: row.block_hash as string | null,
+  feeWei: optionalBig(row.fee_wei),
+  bribeWei: optionalBig(row.bribe_wei),
+  profit: optionalBig(row.profit),
+  missingChecks: row.missing_checks as number,
+  nextReceiptCheckAt: row.next_receipt_check_at as number,
 });
+
 const opportunityOf = (row: TxRow): StoredOpportunity => ({
-  id: row.id as number, at: row.at as number, block: row.block as number, cycleId: row.cycle_id as string, path: row.path as string, start: row.start as string,
-  edgeBps: row.edge_bps as number, amountIn: big(row.amount_in), profit: big(row.profit), profitUsd: row.profit_usd as number, costUsd: row.cost_usd as number,
-  netUsd: row.net_usd as number, outcome: row.outcome as OpportunityOutcome, reason: row.reason as string | null,
+  id: row.id as number,
+  at: row.at as number,
+  block: row.block as number,
+  cycleId: row.cycle_id as string,
+  path: row.path as string,
+  start: row.start as string,
+  edgeBps: row.edge_bps as number,
+  amountIn: big(row.amount_in),
+  profit: big(row.profit),
+  profitUsd: row.profit_usd as number,
+  bribeUsd: typeof row.bribe_usd === 'number' ? row.bribe_usd : 0,
+  costUsd: row.cost_usd as number,
+  netUsd: row.net_usd as number,
+  outcome: row.outcome as OpportunityOutcome,
+  sourceKind: normSourceKind(row.source_kind),
+  reason: row.reason as string | null,
 });
 
 export type MevStore = ReturnType<typeof openMevStore>;
 
-export function openMevStore(file: string) {
+export function openMevStore(file: string, expectedChainId: bigint = ETH_CHAIN_ID) {
   const db = new DatabaseSync(file);
   let requests: ReturnType<typeof openDomainRequestJournal>;
   const pruneUnlistedPools = (): void => db.exec(`DELETE FROM pools WHERE json_extract(json, '$.token0') NOT IN (SELECT address FROM tokens)
@@ -107,16 +152,40 @@ export function openMevStore(file: string) {
     CREATE INDEX IF NOT EXISTS transactions_created ON transactions(created_at);
     CREATE INDEX IF NOT EXISTS transactions_settled ON transactions(settled_at);
     CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, json TEXT NOT NULL, updated_at INTEGER NOT NULL);`);
-    if (!db.prepare("SELECT 1 FROM pragma_table_info('transactions') WHERE name = 'receipt_status'").get()) {
-      db.exec('ALTER TABLE transactions ADD COLUMN receipt_status TEXT');
+
+    // 跨链台账防混用守卫：先于任何 ALTER TABLE 变更执行，拒绝把旧 Base 台账直接当以太坊主网台账加载（零写入旧库）
+    const chainRow = db.prepare("SELECT json FROM state WHERE key = 'chainId'").get() as { json: string } | undefined;
+    const expectedNum = Number(expectedChainId);
+    if (chainRow) {
+      const storedChain = Number(JSON.parse(chainRow.json));
+      if (storedChain !== expectedNum) {
+        throw new Error(`mev.sqlite 属于链号 ${storedChain}，与当前配置的以太坊链号 ${expectedNum} 不符，请备份或清理旧链台账后再启动`);
+      }
+    } else {
+      const hasLegacyBase = Boolean(
+        db.prepare('SELECT 1 FROM transactions WHERE start IN (?, ?) LIMIT 1').get(BASE_WETH_LEGACY, BASE_USDC_LEGACY)
+        || db.prepare('SELECT 1 FROM tokens WHERE address IN (?, ?) LIMIT 1').get(BASE_WETH_LEGACY, BASE_USDC_LEGACY)
+        || db.prepare("SELECT 1 FROM pools WHERE json_extract(json, '$.token0') IN (?, ?) OR json_extract(json, '$.token1') IN (?, ?) LIMIT 1").get(BASE_WETH_LEGACY, BASE_USDC_LEGACY, BASE_WETH_LEGACY, BASE_USDC_LEGACY)
+        || db.prepare('SELECT 1 FROM opportunities WHERE start IN (?, ?) LIMIT 1').get(BASE_WETH_LEGACY, BASE_USDC_LEGACY),
+      );
+      if (hasLegacyBase && expectedNum === Number(ETH_CHAIN_ID)) {
+        throw new Error('mev.sqlite 包含旧 Base 链记录（代币/池子/机会或交易），拒绝在以太坊主网复用，请备份并迁移数据目录');
+      }
+      db.prepare("INSERT OR REPLACE INTO state(key, json, updated_at) VALUES ('chainId', ?, ?)").run(JSON.stringify(expectedNum), Date.now());
     }
-    if (!db.prepare("SELECT 1 FROM pragma_table_info('transactions') WHERE name = 'block_hash'").get()) {
-      db.exec('ALTER TABLE transactions ADD COLUMN block_hash TEXT');
-    }
-    if (!db.prepare("SELECT 1 FROM pragma_table_info('transactions') WHERE name = 'next_receipt_check_at'").get()) {
-      db.exec('ALTER TABLE transactions ADD COLUMN next_receipt_check_at INTEGER NOT NULL DEFAULT 0');
-    }
-    const newFinalMarker = !db.prepare("SELECT 1 FROM pragma_table_info('transactions') WHERE name='receipt_final'").get();
+
+    const hasCol = (table: string, col: string) => Boolean(db.prepare(`SELECT 1 FROM pragma_table_info('${table}') WHERE name = ?`).get(col));
+    if (!hasCol('transactions', 'receipt_status')) db.exec('ALTER TABLE transactions ADD COLUMN receipt_status TEXT');
+    if (!hasCol('transactions', 'block_hash')) db.exec('ALTER TABLE transactions ADD COLUMN block_hash TEXT');
+    if (!hasCol('transactions', 'next_receipt_check_at')) db.exec('ALTER TABLE transactions ADD COLUMN next_receipt_check_at INTEGER NOT NULL DEFAULT 0');
+    if (!hasCol('transactions', 'bribe_wei')) db.exec('ALTER TABLE transactions ADD COLUMN bribe_wei TEXT');
+    if (!hasCol('transactions', 'submit_mode')) db.exec("ALTER TABLE transactions ADD COLUMN submit_mode TEXT NOT NULL DEFAULT 'bundle'");
+    if (!hasCol('transactions', 'bundle_hash')) db.exec('ALTER TABLE transactions ADD COLUMN bundle_hash TEXT');
+    if (!hasCol('transactions', 'source_kind')) db.exec("ALTER TABLE transactions ADD COLUMN source_kind TEXT NOT NULL DEFAULT 'block_arb'");
+    if (!hasCol('opportunities', 'bribe_usd')) db.exec('ALTER TABLE opportunities ADD COLUMN bribe_usd REAL NOT NULL DEFAULT 0');
+    if (!hasCol('opportunities', 'source_kind')) db.exec("ALTER TABLE opportunities ADD COLUMN source_kind TEXT NOT NULL DEFAULT 'block_arb'");
+
+    const newFinalMarker = !hasCol('transactions', 'receipt_final');
     db.exec(`CREATE TABLE IF NOT EXISTS daily_reports (day INTEGER PRIMARY KEY, revision INTEGER NOT NULL, reported INTEGER NOT NULL DEFAULT 0);
       CREATE INDEX IF NOT EXISTS daily_reports_due ON daily_reports(day) WHERE reported < revision;
       CREATE TABLE IF NOT EXISTS legacy_report_entries (hash TEXT PRIMARY KEY);
@@ -130,17 +199,15 @@ export function openMevStore(file: string) {
             AND (r.reported<r.revision OR NOT EXISTS (SELECT 1 FROM state WHERE key='summaryDay'));
         COMMIT;`);
     }
-    if (!db.prepare("SELECT 1 FROM pragma_table_info('transactions') WHERE name='ancestor_hash'").get()) {
+    if (!hasCol('transactions', 'ancestor_hash')) {
       db.exec('BEGIN IMMEDIATE; ALTER TABLE transactions ADD COLUMN ancestor_hash TEXT; ALTER TABLE transactions ADD COLUMN ancestor_progress TEXT; COMMIT;');
     }
-    // 上次按高度结清（包括降级期间写的记录）的交易须重新核验。保留曾计入的日报，原结果一致时不重复更正。
     db.exec(`BEGIN IMMEDIATE;
       INSERT OR IGNORE INTO legacy_report_entries(hash) SELECT hash FROM transactions WHERE receipt_final=1 AND ancestor_hash IS NOT block_hash;
       UPDATE transactions SET receipt_final=0 WHERE receipt_final=1 AND ancestor_hash IS NOT block_hash;
       COMMIT;`);
     db.exec(`CREATE INDEX IF NOT EXISTS transactions_nonce ON transactions(nonce,created_at);
       CREATE INDEX IF NOT EXISTS transactions_unverified ON transactions(nonce,created_at) WHERE receipt_final=0 AND status IN ('success','reverted');`);
-    // v0.133 的程序也通过 state 的 upsert 换钱包。让这笔写入与旧账户最后一行、熔断重置一起提交，独立于系统时间。
     db.exec(`CREATE TRIGGER IF NOT EXISTS mev_wallet_changed AFTER UPDATE OF json ON state
       WHEN NEW.key='identity' AND NEW.json<>OLD.json BEGIN
         INSERT INTO state(key,json,updated_at) VALUES('identityTxScope',json_object('owner',json_extract(NEW.json,'$'),
@@ -149,8 +216,6 @@ export function openMevStore(file: string) {
           ('revertResetNonce','-1',NEW.updated_at),('revertHalt','null',NEW.updated_at)
           ON CONFLICT(key) DO UPDATE SET json=excluded.json,updated_at=excluded.updated_at;
       END;`);
-    // 旧版在跨午夜时先写 summaryDay，再汇总当时台账中的昨日收入和费用。记录这一刻覆盖的原哈希，
-    // 区分随后才补上的成交。首轮写入（没有上次日期）按旧版规则只建立日期，不产生日报。
     db.exec(`CREATE TRIGGER IF NOT EXISTS legacy_summary_first AFTER INSERT ON state WHEN NEW.key='summaryDay' BEGIN
         INSERT INTO state(key,json,updated_at) VALUES('legacySummarySeen',NEW.json,NEW.updated_at)
           ON CONFLICT(key) DO UPDATE SET json=excluded.json,updated_at=excluded.updated_at;
@@ -166,7 +231,6 @@ export function openMevStore(file: string) {
         INSERT INTO state(key,json,updated_at) VALUES('legacySummarySeen',NEW.json,NEW.updated_at)
           ON CONFLICT(key) DO UPDATE SET json=excluded.json,updated_at=excluded.updated_at;
       END;`);
-    // 回退到旧程序时，它只更新 transactions 和 summaryDay。按原哈希登记一次，避免重启重复追加同一天的修订。
     const untracked = `FROM transactions AS tx WHERE tx.receipt_final=0 AND tx.status IN ('success','reverted')
       AND tx.settled_at IS NOT NULL AND NOT EXISTS (SELECT 1 FROM legacy_report_entries WHERE hash=tx.hash)`;
     const summaryDay = (db.prepare("SELECT CAST(json AS INTEGER) AS day FROM state WHERE key='summaryDay'").get()?.day ?? null) as number | null;
@@ -179,30 +243,25 @@ export function openMevStore(file: string) {
             CASE WHEN (settled_at / 86400000) * 86400000 < (SELECT CAST(json AS INTEGER) FROM state WHERE key='legacySummaryBeforeTracking') THEN 1 ELSE 0 END
           ${untracked} GROUP BY 1
           ON CONFLICT(day) DO UPDATE SET revision=daily_reports.revision+1;
-        INSERT INTO legacy_report_entries(hash) SELECT tx.hash ${untracked};
-        `);
+        INSERT INTO legacy_report_entries(hash) SELECT tx.hash ${untracked};`);
       if (advanced) {
-        // v0.131.0 将 summaryDay 前移时读取刚结束那天的全部终态，包括先前新版写入的记录。
         db.prepare('UPDATE daily_reports SET reported=revision WHERE day=?').run(summaryDay - 86_400_000);
         db.prepare("INSERT OR REPLACE INTO state(key,json,updated_at) VALUES('legacySummarySeen',?,?)").run(String(summaryDay), summaryDay);
       }
       db.exec('COMMIT');
     }
-    // 旧版本可能在用户移出代币后把在途目录写回，启动时清掉其中失效的池子。
     pruneUnlistedPools();
     requests = openDomainRequestJournal(db);
   } catch (error) { db.close(); throw error; }
 
-  let tokenVer = 0;
-  let oppVer = 0;
-  let txVer = 0;
+  let tokenVer = 0, oppVer = 0, txVer = 0;
   let tokensCache: { ver: number; value: TokenInfo[] } | null = null;
   let openTxsCache: { ver: number; value: StoredTx[] } | null = null;
   let txTotalsCache: { ver: number; value: Record<string, number> } | null = null;
   let recentTxsCache: { ver: number; limit: number; value: StoredTx[] } | null = null;
   let recentOppCache: { ver: number; limit: number; value: StoredOpportunity[] } | null = null;
   let oppStatsCache: { ver: number; since: number; value: { count: number; netUsd: number } } | null = null;
-  const settledSinceCache = new Map<string, { feeWei: bigint; profits: Map<string, bigint>; success: number; reverted: number }>();
+  const settledSinceCache = new Map<string, { feeWei: bigint; bribeWei: bigint; profits: Map<string, bigint>; success: number; reverted: number }>();
   let settledCacheVer = -1;
 
   const bumpToken = (): void => { tokenVer++; tokensCache = null; };
@@ -217,8 +276,10 @@ export function openMevStore(file: string) {
 
   const transaction = <T>(work: () => T): T => {
     db.exec('BEGIN IMMEDIATE');
-    try { const result = work(); db.exec('COMMIT'); return result; } catch (error) { db.exec('ROLLBACK'); reverts = null; bumpToken(); bumpOpp(); bumpTx(); throw error; }
+    try { const result = work(); db.exec('COMMIT'); return result; }
+    catch (error) { db.exec('ROLLBACK'); reverts = null; bumpToken(); bumpOpp(); bumpTx(); throw error; }
   };
+
   const placeholders = OPEN_STATUSES.map(() => '?').join(', ');
   const upsertToken = db.prepare('INSERT INTO tokens(address, symbol, decimals, added_at) VALUES (?, ?, ?, ?) ON CONFLICT(address) DO UPDATE SET symbol = excluded.symbol, decimals = excluded.decimals');
   const deleteToken = db.prepare('DELETE FROM tokens WHERE address = ?');
@@ -226,18 +287,18 @@ export function openMevStore(file: string) {
   const clearPools = db.prepare('DELETE FROM pools');
   const insertPool = db.prepare('INSERT INTO pools(address, json, updated_at) VALUES (?, ?, ?)');
   const allPools = db.prepare('SELECT json FROM pools ORDER BY address');
-  const insertOpportunity = db.prepare(`INSERT INTO opportunities(at, block, cycle_id, path, start, edge_bps, amount_in, profit, profit_usd, cost_usd, net_usd, outcome, reason)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+  const insertOpportunity = db.prepare(`INSERT INTO opportunities(at, block, cycle_id, path, start, edge_bps, amount_in, profit, profit_usd, bribe_usd, cost_usd, net_usd, outcome, source_kind, reason)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
   const setOutcome = db.prepare('UPDATE opportunities SET outcome = ?, reason = ? WHERE id = ?');
   const recentOpportunities = db.prepare('SELECT * FROM opportunities ORDER BY id DESC LIMIT ?');
   const opportunityStats = db.prepare('SELECT COUNT(*) AS n, COALESCE(SUM(net_usd), 0) AS net FROM opportunities WHERE at >= ? AND net_usd > 0');
   const pruneOld = db.prepare('DELETE FROM opportunities WHERE at < ?');
   const pruneExcess = db.prepare('DELETE FROM opportunities WHERE id <= (SELECT MAX(id) FROM opportunities) - ?');
-  const insertTx = db.prepare(`INSERT INTO transactions(hash, nonce, raw, created_at, deadline_block, status, max_fee, max_tip, worst_cost, opportunity_id, start, path, expected_profit)
-    VALUES (?, ?, ?, ?, ?, 'recorded', ?, ?, ?, ?, ?, ?, ?)`);
-  const setStatus = db.prepare('UPDATE transactions SET status = ?, error = ? WHERE hash = ?');
+  const insertTx = db.prepare(`INSERT INTO transactions(hash, nonce, raw, created_at, deadline_block, status, submit_mode, bundle_hash, source_kind, max_fee, max_tip, worst_cost, opportunity_id, start, path, expected_profit)
+    VALUES (?, ?, ?, ?, ?, 'recorded', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+  const setStatus = db.prepare('UPDATE transactions SET status = ?, error = ?, bundle_hash = COALESCE(?, bundle_hash) WHERE hash = ?');
   const observeReceipt = db.prepare("UPDATE transactions SET status = 'sent', block = ?, block_hash = ?, receipt_status = ?, receipt_final=0, ancestor_hash=NULL, fee_wei = ?, error = ?, missing_checks = ?, next_receipt_check_at=? WHERE hash = ?");
-  const resetFields = "status = 'unknown', settled_at = NULL, block = NULL, block_hash = NULL, ancestor_hash=NULL, receipt_status = NULL, receipt_final=0, fee_wei = NULL, profit = NULL, missing_checks = 0, next_receipt_check_at=0, error = '回执已脱离规范链，按原交易重新核对'";
+  const resetFields = "status = 'unknown', settled_at = NULL, block = NULL, block_hash = NULL, ancestor_hash=NULL, receipt_status = NULL, receipt_final=0, fee_wei = NULL, bribe_wei = NULL, profit = NULL, missing_checks = 0, next_receipt_check_at=0, error = '回执已脱离规范链，按原交易重新核对'";
   const forgetReceipt = db.prepare(`UPDATE transactions SET ${resetFields} WHERE hash = ?`);
   const walletScope = 'created_at >= $since AND rowid > $walletRow';
   const recoverLost = db.prepare(`UPDATE transactions SET status='unknown', settled_at=NULL, block=NULL, block_hash=NULL, ancestor_hash=NULL, missing_checks=MAX(1,missing_checks), next_receipt_check_at=0,
@@ -249,7 +310,7 @@ export function openMevStore(file: string) {
   const identifyLegacy = db.prepare('UPDATE transactions SET block_hash=?, ancestor_hash=?, ancestor_progress=NULL, receipt_status=status, receipt_final=1, settled_at=? WHERE hash=?');
   const forgetLegacyReport = db.prepare('DELETE FROM legacy_report_entries WHERE hash=?');
   const orderedOutcomes = db.prepare("SELECT nonce,status FROM transactions WHERE status IN ('success','reverted') AND receipt_final=1 AND nonce > ? AND created_at >= ? AND rowid > ? ORDER BY nonce");
-  const settleTx = db.prepare('UPDATE transactions SET status = ?, settled_at = ?, block = ?, block_hash = ?, ancestor_hash=?, ancestor_progress=NULL, receipt_status = ?, receipt_final=?, fee_wei = ?, profit = ?, error = ?, missing_checks=0, next_receipt_check_at=0 WHERE hash = ? RETURNING nonce');
+  const settleTx = db.prepare('UPDATE transactions SET status = ?, settled_at = ?, block = ?, block_hash = ?, ancestor_hash=?, ancestor_progress=NULL, receipt_status = ?, receipt_final=?, fee_wei = ?, bribe_wei = ?, profit = ?, error = ?, missing_checks=0, next_receipt_check_at=0 WHERE hash = ? RETURNING nonce');
   const setMissing = db.prepare(`UPDATE transactions SET missing_checks=?, next_receipt_check_at=?,
     status=CASE WHEN receipt_status IS NULL THEN 'unknown' ELSE status END, error=? WHERE hash=?`);
   const knownHash = db.prepare(`SELECT *, (${walletScope}) AS current_wallet FROM transactions WHERE hash=$hash`);
@@ -259,7 +320,7 @@ export function openMevStore(file: string) {
     AND nonce IN (SELECT nonce FROM transactions WHERE receipt_final=0 AND status IN ('success','reverted') AND ${walletScope})`);
   const openTxs = db.prepare(`SELECT * FROM transactions WHERE status IN (${placeholders}) ORDER BY nonce, created_at`);
   const recentTxs = db.prepare('SELECT * FROM transactions ORDER BY created_at DESC LIMIT ?');
-  const settledSince = db.prepare(`SELECT fee_wei, profit, start, status FROM transactions WHERE settled_at >= $from AND settled_at < $until
+  const settledSince = db.prepare(`SELECT fee_wei, bribe_wei, profit, start, status FROM transactions WHERE settled_at >= $from AND settled_at < $until
     AND status IN ('success','reverted') AND (receipt_final=1 OR NOT (${walletScope}))`);
   const changedDay = db.prepare('INSERT INTO daily_reports(day,revision) VALUES (?,1) ON CONFLICT(day) DO UPDATE SET revision=revision+1');
   const unreported = db.prepare('SELECT day,revision,reported FROM daily_reports WHERE day < ? AND reported < revision ORDER BY day LIMIT 8');
@@ -267,11 +328,12 @@ export function openMevStore(file: string) {
   const maxMined = db.prepare(`SELECT MAX(nonce) AS n FROM transactions WHERE
     (status IN ('success', 'reverted') OR (status IN ('lost','replaced') AND block IS NOT NULL AND ancestor_hash=block_hash)) AND ${walletScope}`);
   const minedNonce = db.prepare(`SELECT 1 FROM transactions WHERE nonce = $nonce AND status IN ('success', 'reverted') AND receipt_final=1 AND ${walletScope} LIMIT 1`);
-  const totals = db.prepare("SELECT status, COUNT(*) AS n FROM transactions GROUP BY status");
+  const totals = db.prepare('SELECT status, COUNT(*) AS n FROM transactions GROUP BY status');
   const lastTxRowStmt = db.prepare('SELECT COALESCE(MAX(rowid),0) AS id FROM transactions');
   const sessionExpired = db.prepare("SELECT COUNT(*) AS count FROM transactions WHERE nonce=? AND rowid>? AND status='expired'");
   const readState = db.prepare('SELECT json FROM state WHERE key = ?');
   const writeState = db.prepare('INSERT INTO state(key, json, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET json = excluded.json, updated_at = excluded.updated_at');
+
   const stateNumber = (key: string, fallback: number): number => {
     const row = readState.get(key) as { json: string } | undefined;
     return row ? Number(JSON.parse(row.json)) : fallback;
@@ -294,7 +356,6 @@ export function openMevStore(file: string) {
     if (!reverts || reverts.reset !== reset || reverts.walletAt !== walletAt || reverts.walletRow !== walletRow) {
       reverts = { reset, walletAt, walletRow, nonce: reset, tail: 0, peak: 0 };
     }
-    // 正常只读新结清的 nonce。旧账迟到或重定规范结果后才从会话起点重算，不能越过还不清楚的 nonce 拼接连续段。
     for (const row of orderedOutcomes.iterate(reverts.nonce, walletAt, walletRow)) {
       const nonce = Number(row.nonce);
       reverts.tail = row.status === 'reverted' ? (nonce === reverts.nonce + 1 ? reverts.tail + 1 : 1) : 0;
@@ -324,14 +385,21 @@ export function openMevStore(file: string) {
         return removed;
       });
     },
-    /** 整份替换池子目录。 */
     replacePools(pools: readonly Pool[], at: number): void {
-      transaction(() => { clearPools.run(); for (const pool of pools) insertPool.run(pool.address, JSON.stringify(pool), at); });
+      transaction(() => {
+        clearPools.run();
+        for (const pool of pools) insertPool.run(pool.id ?? pool.address, JSON.stringify(pool), at);
+      });
     },
-    pools: (): Pool[] => (allPools.all() as { json: string }[]).map(row => JSON.parse(row.json) as Pool),
-    addOpportunity(entry: Omit<StoredOpportunity, 'id'>): number {
-      const id = Number(insertOpportunity.run(entry.at, entry.block, entry.cycleId, entry.path, entry.start, entry.edgeBps, entry.amountIn.toString(), entry.profit.toString(),
-        entry.profitUsd, entry.costUsd, entry.netUsd, entry.outcome, entry.reason).lastInsertRowid);
+    pools: (): Pool[] => (allPools.all() as { json: string }[]).map(row => {
+      const parsed = JSON.parse(row.json) as Pool;
+      return parsed.id ? parsed : { ...parsed, id: parsed.address };
+    }),
+    addOpportunity(entry: Omit<StoredOpportunity, 'id' | 'bribeUsd' | 'sourceKind'> & { bribeUsd?: number; sourceKind?: SourceKind }): number {
+      const id = Number(insertOpportunity.run(
+        entry.at, entry.block, entry.cycleId, entry.path, entry.start, entry.edgeBps, entry.amountIn.toString(), entry.profit.toString(),
+        entry.profitUsd, entry.bribeUsd ?? 0, entry.costUsd, entry.netUsd, entry.outcome, entry.sourceKind ?? 'block_arb', entry.reason,
+      ).lastInsertRowid);
       bumpOpp();
       return id;
     },
@@ -342,7 +410,6 @@ export function openMevStore(file: string) {
       }
       return recentOppCache.value.slice();
     },
-    /** `since` 以来净利为正的机会数与模拟净利合计（观察口径的上限，不是实际收益）。 */
     opportunityStats(since: number): { count: number; netUsd: number } {
       if (!oppStatsCache || oppStatsCache.ver !== oppVer || oppStatsCache.since !== since) {
         const row = opportunityStats.get(since) as { n: number; net: number };
@@ -355,13 +422,23 @@ export function openMevStore(file: string) {
       const excessChanges = Number(pruneExcess.run(OPPORTUNITY_MAX_ROWS).changes);
       if (oldChanges > 0 || excessChanges > 0) bumpOpp();
     },
-    /** 交易在发送之前先入库（状态 recorded）。 */
-    recordTx(tx: Pick<StoredTx, 'hash' | 'nonce' | 'raw' | 'createdAt' | 'deadlineBlock' | 'maxFeePerGas' | 'maxPriorityFeePerGas' | 'worstCostWei' | 'opportunityId' | 'start' | 'path' | 'expectedProfit'>): void {
-      insertTx.run(tx.hash, tx.nonce, tx.raw, tx.createdAt, tx.deadlineBlock, tx.maxFeePerGas.toString(), tx.maxPriorityFeePerGas.toString(), tx.worstCostWei.toString(),
-        tx.opportunityId, tx.start, tx.path, tx.expectedProfit.toString());
+    recordTx(tx: Pick<StoredTx, 'hash' | 'nonce' | 'raw' | 'createdAt' | 'deadlineBlock' | 'maxFeePerGas' | 'maxPriorityFeePerGas' | 'worstCostWei' | 'opportunityId' | 'start' | 'path' | 'expectedProfit'> & {
+      submitMode?: EthSubmitMode;
+      bundleHash?: string | null;
+      sourceKind?: SourceKind;
+    }): void {
+      insertTx.run(
+        tx.hash, tx.nonce, tx.raw, tx.createdAt, tx.deadlineBlock,
+        tx.submitMode ?? 'public_rpc', tx.bundleHash ?? null, tx.sourceKind ?? 'block_arb',
+        tx.maxFeePerGas.toString(), tx.maxPriorityFeePerGas.toString(), tx.worstCostWei.toString(),
+        tx.opportunityId, tx.start, tx.path, tx.expectedProfit.toString(),
+      );
       bumpTx();
     },
-    setTxStatus(hash: string, status: TxStatus, error: string | null = null): void { setStatus.run(status, error, hash); bumpTx(); },
+    setTxStatus(hash: string, status: TxStatus, error: string | null = null, bundleHash: string | null = null): void {
+      setStatus.run(status, error, bundleHash, hash);
+      bumpTx();
+    },
     observeReceipt(hash: string, block: number, blockHash: string, status: ReceiptStatus, feeWei: bigint | null, reason: string, checks = 0, nextAt = 0): void {
       observeReceipt.run(block, blockHash, status, feeWei?.toString() ?? null, reason, checks, nextAt, hash);
       bumpTx();
@@ -369,7 +446,6 @@ export function openMevStore(file: string) {
     forgetReceipt(hash: string): void { forgetReceipt.run(hash); bumpTx(); },
     legacyGroups(): StoredTx[] { return (legacyGroups.all(wallet()) as TxRow[]).map(txOf); },
     hasLegacyReceipts(): boolean { return stateValue<WalletScope>('identityTxScope')?.checking === true || Boolean(hasLegacy.get(wallet())); },
-    /** 首次直接从旧库升级，倒序逐批找当前钱包连续写入的交易；已确认的行跨服务重启保留。 */
     checkWalletHistory(owns: (raw: string, hash: string, nonce: number) => boolean, at: number): boolean {
       const scope = stateValue<WalletScope>('identityTxScope');
       if (!scope?.checking) return false;
@@ -396,10 +472,21 @@ export function openMevStore(file: string) {
     revertRuns,
     lastTxRow: (): number => Number(lastTxRowStmt.get()!.id),
     expiredAfter: (nonce: number, row: number): number => Number(sessionExpired.get(nonce, row)!.count),
-    settleTx(hash: string, status: TxStatus, at: number, detail: { block?: number | null; blockHash?: string; feeWei?: bigint | null; profit?: bigint | null; error?: string | null } = {}): void {
+    settleTx(hash: string, status: TxStatus, at: number, detail: {
+      block?: number | null;
+      blockHash?: string;
+      feeWei?: bigint | null;
+      bribeWei?: bigint | null;
+      profit?: bigint | null;
+      error?: string | null;
+    } = {}): void {
       const receipt = status === 'success' || status === 'reverted' ? status : null;
       const final = Boolean(receipt && detail.blockHash && detail.block != null && detail.feeWei != null);
-      const row = settleTx.get(status, at, detail.block ?? null, detail.blockHash ?? null, detail.blockHash ?? null, receipt, Number(final), detail.feeWei?.toString() ?? null, detail.profit?.toString() ?? null, detail.error ?? null, hash);
+      const row = settleTx.get(
+        status, at, detail.block ?? null, detail.blockHash ?? null, detail.blockHash ?? null,
+        receipt, Number(final), detail.feeWei?.toString() ?? null, detail.bribeWei?.toString() ?? null,
+        detail.profit?.toString() ?? null, detail.error ?? null, hash,
+      );
       if (row && reverts && Number(row.nonce) <= reverts.nonce) reverts = null;
       if (status === 'success' || status === 'reverted') changedDay.run(utcDayStart(at));
       bumpTx();
@@ -410,8 +497,10 @@ export function openMevStore(file: string) {
     knownOccupant(hash: string, nonce: number) {
       const row = knownHash.get({ ...wallet(), hash });
       if (row && row.nonce !== nonce) throw new TypeError('占号交易与台账 nonce 不符');
-      return row ? { tx: txOf(row), current: Boolean(row.current_wallet),
-        finalReceipt: row.receipt_final === 1 && row.ancestor_hash === row.block_hash && row.receipt_status === row.status } : null;
+      return row ? {
+        tx: txOf(row), current: Boolean(row.current_wallet),
+        finalReceipt: row.receipt_final === 1 && row.ancestor_hash === row.block_hash && row.receipt_status === row.status,
+      } : null;
     },
     resumeOccupant(hash: string): void {
       forgetReceipt.run(hash);
@@ -422,7 +511,6 @@ export function openMevStore(file: string) {
       const value = readProof.get(hash)?.ancestor_progress;
       if (typeof value !== 'string') return {};
       const stored: ProofsByPurpose & ProofProgress = JSON.parse(value);
-      // 旧游标没有用途，可接续相同高度。高度变化只沿用轮转顺序，新的证明从最终锚开始。
       const { at, ancestry } = stored[purpose] ?? stored;
       return ancestry?.target === height ? { at, ancestry } : { at };
     },
@@ -446,34 +534,31 @@ export function openMevStore(file: string) {
       }
       return recentTxsCache.value.slice();
     },
-    /** `since` 以来上链（成功或回滚）的交易：gas 支出合计与各起始代币的利润合计。 */
-    settledSince(since: number, until = Number.MAX_SAFE_INTEGER): { feeWei: bigint; profits: Map<string, bigint>; success: number; reverted: number } {
-      if (settledCacheVer !== txVer) {
-        settledSinceCache.clear();
-        settledCacheVer = txVer;
-      }
+    settledSince(since: number, until = Number.MAX_SAFE_INTEGER): { feeWei: bigint; bribeWei: bigint; profits: Map<string, bigint>; success: number; reverted: number } {
+      if (settledCacheVer !== txVer) { settledSinceCache.clear(); settledCacheVer = txVer; }
       const key = `${since}:${until}`;
       let entry = settledSinceCache.get(key);
       if (!entry) {
-        let feeWei = 0n, success = 0, reverted = 0;
+        let feeWei = 0n, bribeWei = 0n, success = 0, reverted = 0;
         const profits = new Map<string, bigint>();
-        for (const row of settledSince.all({ from: since, until, ...wallet() }) as { fee_wei: string | null; profit: string | null; start: string; status: string }[]) {
+        for (const row of settledSince.all({ from: since, until, ...wallet() }) as { fee_wei: string | null; bribe_wei: string | null; profit: string | null; start: string; status: string }[]) {
           if (row.fee_wei) feeWei += BigInt(row.fee_wei);
-          if (row.status === 'success') { success++; if (row.profit) profits.set(row.start, (profits.get(row.start) ?? 0n) + BigInt(row.profit)); } else reverted++;
+          if (row.status === 'success') {
+            success++;
+            if (row.profit) profits.set(row.start, (profits.get(row.start) ?? 0n) + BigInt(row.profit));
+            if (row.bribe_wei) bribeWei += BigInt(row.bribe_wei);
+          } else {
+            reverted++;
+          }
         }
-        entry = { feeWei, profits, success, reverted };
+        entry = { feeWei, bribeWei, profits, success, reverted };
         if (settledSinceCache.size >= 8) settledSinceCache.clear();
         settledSinceCache.set(key, entry);
       }
-      return { feeWei: entry.feeWei, profits: new Map(entry.profits), success: entry.success, reverted: entry.reverted };
+      return { feeWei: entry.feeWei, bribeWei: entry.bribeWei, profits: new Map(entry.profits), success: entry.success, reverted: entry.reverted };
     },
-    hasMinedNonce(nonce: number): boolean {
-      return Boolean(minedNonce.get({ ...wallet(), nonce }));
-    },
-    /** 当前热钱包这一代已知上链的最大 nonce，包含已证实的外部占号。 */
-    maxMinedNonce(): number | null {
-      return (maxMined.get(wallet()) as { n: number | null }).n;
-    },
+    hasMinedNonce(nonce: number): boolean { return Boolean(minedNonce.get({ ...wallet(), nonce })); },
+    maxMinedNonce(): number | null { return (maxMined.get(wallet()) as { n: number | null }).n; },
     txTotals(): Record<string, number> {
       if (!txTotalsCache || txTotalsCache.ver !== txVer) {
         txTotalsCache = { ver: txVer, value: Object.fromEntries((totals.all() as { status: string; n: number }[]).map(row => [row.status, row.n])) };

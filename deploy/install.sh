@@ -40,11 +40,14 @@
 #   sudo bash install.sh --watch-off          关闭巡检心跳（回退到 v0.46.0 及更早版本前须先执行）。这三项与 --set-password 一样
 #                                             沿用当前已装版本、不联网升级（已装版本早于 v0.47.0 时先升级到最新版）
 #   sudo bash install.sh --set-mev --mev-executor <合约地址> --mev-owner <利润收款地址>
-#                                             开启或修改 MEV 套利（Base 链上原子套利，docs/mev.md）：随后依次询问 Base 节点地址、
+#                                             开启或修改 MEV 套利本机托管模式（以太坊主网 PBS 原子套利，docs/mev.md）：随后依次询问以太坊主网节点地址、
 #                                             发送用节点地址（可留空）、专用热钱包私钥，都不回显、不进命令行；留空沿用已保存的值。
 #                                             脚本化时加 --mev-stdin，从标准输入读这三行（发送用节点地址填 - 表示去掉）。
 #                                             开启后是观察模式，实盘在页面上核对后手动开始；沿用当前已装版本、不联网升级（已装版本不带本模块时先升级到最新版）
-#   sudo bash install.sh --unset-mev          关闭 MEV 套利并去掉节点地址与热钱包私钥（回退到不含该模块的版本前须先执行）；不换版本、不联网
+#   sudo bash install.sh --set-mev-remote --mev-worker-url <地址> [--mev-worker-id <名称>]
+#                                             接入运行在以太坊节点机上的独立 MEV Worker（主平台零私钥，仅观察与调度，docs/mev.md 第 3 节）：
+#                                             随后询问控制令牌（不回显，留空沿用已保存的值）；脚本化时加 --mev-token-stdin 从标准输入读一行令牌
+#   sudo bash install.sh --unset-mev          关闭 MEV 套利并去掉节点地址、热钱包私钥或远端控制令牌（回退到不含该模块的版本前须先执行）；不换版本、不联网
 #   sudo bash install.sh --set-dex-keys       录入或修改 DEX 价差实盘的场所账户（docs/dexspread.md 第 12.13 节）：依次询问 Lighter 主网账户编号、
 #                                             Lighter RH 账户编号、Entropy 账户地址、Entropy 剥头皮账户地址（可选），都不回显、不进命令行；留空沿用已保存的值，填 - 去掉那个场所。
 #                                             脚本化时加 --dex-keys-stdin，从标准输入读三或四行。这一版只读账户的保证金与持仓，不下单；
@@ -308,7 +311,7 @@ restore_import() {
   printf '恢复%s前的配置失败：%s。恢复目录已保留在 %s，请以 root 核对原件与清单后恢复。\n' "$backup_what" "$(join "${failed[@]}")" "$backup_dir" >&2
   return 1
 }
-usage() { sed -n '2,46p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+usage() { sed -n '2,55p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
 
 # TP_PAGE_UPGRADE_GUARD=1
 # A verified installer with this capability enforces --upgrade-from under .install.lock.
@@ -337,13 +340,17 @@ watch_token_stdin=0
 watch_import=0
 watch_off=0
 set_mev=0
+set_mev_remote=0
 unset_mev=0
 mev_stdin=0
+mev_token_stdin=0
 set_dex_keys=0
 unset_dex_keys=0
 dex_keys_stdin=0
 mev_executor=''
 mev_owner=''
+mev_worker_url=''
+mev_worker_id=''
 while (($#)); do
   case "$1" in
     --import-workbench) import_workbench=1; shift ;;
@@ -368,13 +375,17 @@ while (($#)); do
     --watch-import) watch_import=1; shift ;;
     --watch-off) watch_off=1; shift ;;
     --set-mev) set_mev=1; shift ;;
+    --set-mev-remote) set_mev_remote=1; shift ;;
     --unset-mev) unset_mev=1; shift ;;
     --mev-stdin) mev_stdin=1; shift ;;
+    --mev-token-stdin) mev_token_stdin=1; shift ;;
     --set-dex-keys) set_dex_keys=1; shift ;;
     --unset-dex-keys) unset_dex_keys=1; shift ;;
     --dex-keys-stdin) dex_keys_stdin=1; shift ;;
     --mev-executor) [[ $# -ge 2 && -n "$2" ]] || usage 2; mev_executor=$2; shift 2 ;;
     --mev-owner) [[ $# -ge 2 && -n "$2" ]] || usage 2; mev_owner=$2; shift 2 ;;
+    --mev-worker-url) [[ $# -ge 2 && -n "$2" ]] || usage 2; mev_worker_url=$2; shift 2 ;;
+    --mev-worker-id) [[ $# -ge 2 && -n "$2" ]] || usage 2; mev_worker_id=$2; shift 2 ;;
     --version) [[ $# -ge 2 ]] || usage 2; version=$2; shift 2 ;;
     --upgrade-from) [[ $# -ge 2 && -n "$2" ]] || usage 2; upgrade_from=$2; shift 2 ;;
     --package) [[ $# -ge 2 ]] || usage 2; package_dir=$2; shift 2 ;;
@@ -404,7 +415,7 @@ if [[ -n "$watch_url" ]] || ((watch_import || watch_off)); then watch_change=1; 
 ((!watch_import || !watch_off)) || fail '--watch-url、--watch-import、--watch-off 只能用一个'
 if ((watch_token_stdin)); then
   [[ -n "$watch_url" && -z "$watch_token" ]] || fail '--watch-token-stdin 须与 --watch-url 一起使用，且不能同时给出 --watch-token'
-  ((!password_stdin && !mev_stdin && !dex_keys_stdin)) || fail '多个参数同时读取标准输入，请分开执行'
+  ((!password_stdin && !mev_stdin && !mev_token_stdin && !dex_keys_stdin)) || fail '多个参数同时读取标准输入，请分开执行'
   [[ -f "$0" ]] || fail '请先下载 install.sh 再使用 --watch-token-stdin'
   IFS= read -r watch_token || [[ -n "$watch_token" ]] || fail '没有从标准输入读到心跳令牌'
   [[ -n "$watch_token" ]] || fail '心跳令牌不能为空'
@@ -412,18 +423,21 @@ fi
 [[ -z "$watch_token" || -n "$watch_url" ]] || fail '--watch-token 须和 --watch-url 一起使用'
 [[ -z "$watch_token" || "$watch_token" =~ ^[A-Za-z0-9_-]{32,256}$ ]] || fail '--watch-token 须为 32~256 位字母、数字、- 或 _（副服务器 /etc/main-watch/config 的 HEARTBEAT_TOKEN）'
 mev_change=0
-if ((set_mev || unset_mev)); then mev_change=1; fi
-((!set_mev || !unset_mev)) || fail '--set-mev 与 --unset-mev 只能用一个'
+if ((set_mev || set_mev_remote || unset_mev)); then mev_change=1; fi
+((set_mev + set_mev_remote + unset_mev <= 1)) || fail '--set-mev、--set-mev-remote 与 --unset-mev 只能用一个'
 ((set_mev)) || [[ -z "$mev_executor$mev_owner" ]] || fail '--mev-executor 与 --mev-owner 须和 --set-mev 一起使用'
 ((set_mev || !mev_stdin)) || fail '--mev-stdin 须和 --set-mev 一起使用'
 ((!set_mev)) || [[ "$mev_executor" =~ ^0x[0-9a-fA-F]{40}$ && "$mev_owner" =~ ^0x[0-9a-fA-F]{40}$ ]] || fail '--set-mev 须同时给出 --mev-executor 与 --mev-owner（0x 开头的 40 位十六进制地址）'
-((!mev_stdin || !password_stdin)) || fail '--mev-stdin 与 --password-stdin 都读标准输入，请分两次执行'
+((set_mev_remote)) || [[ -z "$mev_worker_url$mev_worker_id" ]] || fail '--mev-worker-url 与 --mev-worker-id 须和 --set-mev-remote 一起使用'
+((set_mev_remote || !mev_token_stdin)) || fail '--mev-token-stdin 须和 --set-mev-remote 一起使用'
+((!set_mev_remote)) || [[ -n "$mev_worker_url" ]] || fail '--set-mev-remote 须给出 --mev-worker-url（远端 MEV Worker 地址，如 https://100.x.y.z:4735）'
+((!(mev_stdin || mev_token_stdin) || !password_stdin)) || fail '--mev-stdin / --mev-token-stdin 与 --password-stdin 都读标准输入，请分两次执行'
 dex_keys_change=0
 if ((set_dex_keys || unset_dex_keys)); then dex_keys_change=1; fi
 ((!set_dex_keys || !unset_dex_keys)) || fail '--set-dex-keys 与 --unset-dex-keys 只能用一个'
 ((set_dex_keys || !dex_keys_stdin)) || fail '--dex-keys-stdin 须和 --set-dex-keys 一起使用'
-((!dex_keys_stdin || (!password_stdin && !mev_stdin))) || fail '--dex-keys-stdin 与 --password-stdin、--mev-stdin 都读标准输入，请分开执行'
-((!set_dex_keys || !set_mev || dex_keys_stdin || mev_stdin)) || fail '--set-dex-keys 与 --set-mev 都要在终端里逐项询问，请分两次执行'
+((!dex_keys_stdin || (!password_stdin && !mev_stdin && !mev_token_stdin))) || fail '--dex-keys-stdin 与 --password-stdin、--mev-stdin、--mev-token-stdin 都读标准输入，请分开执行'
+((!set_dex_keys || !(set_mev || set_mev_remote) || dex_keys_stdin || mev_stdin || mev_token_stdin)) || fail '--set-dex-keys 与 --set-mev / --set-mev-remote 都要在终端里逐项询问，请分两次执行'
 
 [[ "$(uname -s)" == Linux ]] || fail '只支持 Linux。'
 if [[ "$TEST_MODE" != 1 ]]; then
@@ -461,7 +475,7 @@ if ((set_mev)); then
     IFS= read -r mev_send || true
     IFS= read -r mev_key || true
   elif [[ -t 0 ]]; then
-    IFS= read -rs -p 'Base 节点地址（https，不回显；留空沿用已保存的）：' mev_rpc; printf '\n' >&2
+    IFS= read -rs -p '以太坊主网节点地址（https 或本机/私网 http，不回显；留空沿用已保存的）：' mev_rpc; printf '\n' >&2
     IFS= read -rs -p '发送交易用的节点地址（不回显；留空沿用已保存的或与上一项相同，填 - 去掉）：' mev_send; printf '\n' >&2
     IFS= read -rs -p '专用热钱包私钥（64 位十六进制，不回显；留空沿用已保存的）：' mev_key; printf '\n' >&2
   else
@@ -470,6 +484,18 @@ if ((set_mev)); then
   fi
   mev_input=$(printf '%s\n%s\n%s' "$mev_rpc" "$mev_send" "$mev_key")
   unset mev_rpc mev_send mev_key
+elif ((set_mev_remote)); then
+  if ((mev_token_stdin)); then
+    [[ -f "$0" ]] || fail '脚本本身从标准输入读入时不能用 --mev-token-stdin：先下载 install.sh 再执行'
+    IFS= read -r mev_token || true
+  elif [[ -t 0 ]]; then
+    IFS= read -rs -p '远端 MEV Worker 控制令牌（不回显；留空沿用已保存的）：' mev_token; printf '\n' >&2
+  else
+    [[ -f "$0" ]] || fail '标准输入不是终端：请先下载 install.sh，再在终端里执行 sudo bash install.sh --set-mev-remote …'
+    fail '标准输入不是终端：请在终端里执行，或加 --mev-token-stdin 从标准输入读一行控制令牌'
+  fi
+  mev_input=$mev_token
+  unset mev_token
 fi
 # Venue accounts for DEX live trading are asked for the same way and never become arguments.
 dex_keys_input=''
@@ -586,6 +612,7 @@ if [[ -z "$version$package_dir" && "$installed_sha" =~ ^[a-f0-9]{64}$ ]]; then
      { ((mev_change)) && [[ -f "$APP_DIR/current/src/service/mev-setup.ts" ]]; }; then keep_installed=1; fi
   # Turning the module on needs a release that has it: an installed one from before it existed takes the latest.
   if ((set_mev)) && [[ ! -f "$APP_DIR/current/src/service/mev-setup.ts" ]]; then keep_installed=0; fi
+  if ((set_mev_remote)) && ! grep -q -- '--worker-url' "$APP_DIR/current/src/service/mev-setup.ts" 2>/dev/null; then keep_installed=0; fi
   # Turning it off never changes the release: on one from before the module there is nothing to remove.
   if ((unset_mev)); then keep_installed=1; fi
   # The venue accounts follow the same rule: keep the installed release when it can hold them, removal never moves it.
@@ -1081,13 +1108,18 @@ fi
 if ((mev_change)); then
   if [[ ! -f "$release_dir/src/service/mev-setup.ts" ]]; then
     # Turning off what a release without the module cannot hold needs nothing from that release.
-    ((set_mev)) && fail "版本 $new_version 不支持 MEV 套利，请用最新版本"
+    ((set_mev || set_mev_remote)) && fail "版本 $new_version 不支持 MEV 套利，请用最新版本"
     grep -q '"mev"' "$CONF_DIR/config.json" 2>/dev/null && fail "版本 $new_version 不含 MEV 套利模块：先在当前版本上执行 sudo bash install.sh --unset-mev，再安装它"
   else
     [[ -f "$CONF_DIR/config.json" ]] || fail "尚无 $CONF_DIR/config.json，无法设置 MEV 套利"
     backup_conf_files '设置 MEV 套利'
     set_mev_files() { (cd / && "$NODE_BIN" "$release_dir/src/service/mev-setup.ts" --config "$CONF_DIR/config.json" "$@" 9>&-); }
     if ((unset_mev)); then set_mev_files --off </dev/null || fail '关闭 MEV 套利失败'
+    elif ((set_mev_remote)); then
+      grep -q -- '--worker-url' "$release_dir/src/service/mev-setup.ts" || fail "版本 $new_version 不支持 MEV 远端节点模式，请用最新版本"
+      mev_remote_args=(--remote --worker-url "$mev_worker_url")
+      if [[ -n "$mev_worker_id" ]]; then mev_remote_args+=(--worker-id "$mev_worker_id"); fi
+      printf '%s\n' "$mev_input" | set_mev_files "${mev_remote_args[@]}" || fail '设置 MEV 远端节点失败'
     else printf '%s\n' "$mev_input" | set_mev_files --executor "$mev_executor" --owner "$mev_owner" || fail '设置 MEV 套利失败'; fi
   fi
   mev_input=''

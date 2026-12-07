@@ -1,20 +1,45 @@
-// 用执行合约的 eth_call 给环路定量（docs/mev.md 第 2 节）：一组输入金额各模拟一次，取净增量最大的一档，
-// 再估 gas 与 L1 数据费。eth_call 的 from 是热钱包地址（合约只接受 operator），不签名、不上链。
-import { AbiReader, callData, eventTopic, hexOf, selector, unsignedTransaction, concatBytes, quantity, type Hex } from './codec.ts';
-import { GAS_PRICE_ORACLE } from './chain.ts';
-import type { Cycle } from './cycles.ts';
+// 以太坊主网执行合约 V2 模拟定量、纯 L1 Gas 估算与本地节点多交易 Bundle 模拟（eth_callBundle / eth_callMany / eth_simulateV1）。
+import { AbiReader, callData, eventTopic, quantity, selector, toQuantity, type Hex } from './codec.ts';
+import type { FlashSource } from './chain.ts';
+import { hopTuple, selectFlashSource, type Cycle } from './cycles.ts';
 import { RpcError, type RpcClient } from './rpc.ts';
 
-const EXECUTE = 'execute((address,address,address,address)[],uint256,uint256,uint256)';
+export const EXECUTE_SIGNATURE = 'execute((address,address,address,address,bytes32)[],(uint8,uint256,uint256,uint256,uint16,uint256))';
 const NO_PROFIT = selector('NoProfit(uint256,uint256)');
-export const EXECUTED_TOPIC = eventTopic('Executed(address,uint256,uint256)');
+export const EXECUTED_TOPIC = eventTopic('Executed(address,uint256,uint256,uint256)');
 
-export function executeData(cycle: Cycle, amountIn: bigint, minProfit: bigint, deadlineBlock: bigint): Hex {
-  return callData(EXECUTE, [{ array: { tuple: ['address', 'address', 'address', 'address'] } }, 'uint', 'uint', 'uint'],
-    [cycle.hops.map(hop => [hop.pool.address, hop.pool.factory, hop.tokenIn, hop.tokenOut]), amountIn, minProfit, deadlineBlock]);
+export interface ExecuteCallParams {
+  flashSource?: FlashSource;
+  amountIn: bigint;
+  minProfit?: bigint;
+  bribeWei?: bigint;
+  bribeBps?: number;
+  deadlineBlock: bigint;
 }
 
-/** 节点在 eth_call 回滚时给的回滚数据：geth 放在 error.data，有的节点再套一层。 */
+/** 构造 MevExecutor V2 的 execute(hops, ExecParams) 调用数据。 */
+export function executeData(cycle: Cycle, params: ExecuteCallParams): Hex {
+  const flashSource = params.flashSource ?? selectFlashSource(cycle);
+  return callData(
+    EXECUTE_SIGNATURE,
+    [
+      { array: { tuple: ['address', 'address', 'address', 'address', 'bytes32'] } },
+      { tuple: ['uint', 'uint', 'uint', 'uint', 'uint', 'uint'] },
+    ],
+    [
+      cycle.hops.map(hop => [...hopTuple(hop)]),
+      [
+        BigInt(flashSource),
+        params.amountIn,
+        params.minProfit ?? 0n,
+        params.bribeWei ?? 0n,
+        BigInt(params.bribeBps ?? 0),
+        params.deadlineBlock,
+      ],
+    ],
+  );
+}
+
 function revertData(error: RpcError): Hex | null {
   const data = error.data;
   if (typeof data === 'string' && /^0x[0-9a-fA-F]*$/.test(data)) return data;
@@ -22,17 +47,27 @@ function revertData(error: RpcError): Hex | null {
   return null;
 }
 
-export interface SimulationTarget { executor: string; operator: string; cycle: Cycle; deadlineBlock: bigint; block: string }
+export interface SimulationTarget {
+  executor: string;
+  operator: string;
+  cycle: Cycle;
+  deadlineBlock: bigint;
+  block: string;
+  flashSource?: FlashSource;
+}
 
-/**
- * 每个金额模拟一次，返回起始代币的净增量：正数是利润；null 是这一档不成立。合约不持有本金，亏损的环路
- * 还不上第一跳的输入，以 TransferFailed 回滚，和流动性不够、池子拒绝一样记为 null。只有合约里恰好有余额时
- * （scripts/mev-fork-check.ts 用状态覆盖给的），亏损才以 NoProfit 带出前后余额，这里返回负数。传输失败整批抛出。
- */
+/** 批量 eth_call 模拟不同输入金额，返回毛利润（bribe=0 时的 netProfit）。 */
 export async function simulateSizes(rpc: RpcClient, target: SimulationTarget, sizes: readonly bigint[], timeoutMs?: number): Promise<(bigint | null)[]> {
+  const flashSource = target.flashSource ?? selectFlashSource(target.cycle);
   const outcomes = await rpc.batch(sizes.map(size => ({
-    method: 'eth_call', params: [{ from: target.operator, to: target.executor, data: executeData(target.cycle, size, 0n, target.deadlineBlock) }, target.block],
+    method: 'eth_call',
+    params: [{
+      from: target.operator,
+      to: target.executor,
+      data: executeData(target.cycle, { flashSource, amountIn: size, minProfit: 0n, bribeWei: 0n, bribeBps: 0, deadlineBlock: target.deadlineBlock }),
+    }, target.block],
   })), timeoutMs);
+
   return outcomes.map(entry => {
     try {
       if (entry.ok) return typeof entry.result === 'string' ? new AbiReader(entry.result).uint(0) : null;
@@ -44,22 +79,29 @@ export async function simulateSizes(rpc: RpcClient, target: SimulationTarget, si
   });
 }
 
-/** 起始代币的一组试算金额：按美元名义从小到大，不超过上限。 */
 export function gridSizes(startUsd: number, decimals: number, maxNotionalUsd: number): bigint[] {
   if (!(startUsd > 0)) return [];
-  return [50, 150, 500, 1_500, 5_000, 15_000, 50_000, 150_000, 500_000].filter(usd => usd <= maxNotionalUsd)
-    .map(usd => BigInt(Math.floor(usd / startUsd * 10 ** decimals))).filter(amount => amount > 0n);
+  return [100, 300, 1_000, 3_000, 10_000, 30_000, 100_000, 300_000, 1_000_000]
+    .filter(usd => usd <= maxNotionalUsd)
+    .map(usd => BigInt(Math.floor(usd / startUsd * 10 ** decimals)))
+    .filter(amount => amount > 0n);
 }
 
-/** 在最优一档附近再取几档（不超过上限）。 */
 export function refineSizes(best: bigint, maxAmount: bigint): bigint[] {
-  return [...new Set([best * 6n / 10n, best * 8n / 10n, best * 5n / 4n, best * 8n / 5n].filter(amount => amount > 0n && amount <= maxAmount && amount !== best))];
+  return [...new Set([best * 6n / 10n, best * 8n / 10n, best * 5n / 4n, best * 8n / 5n]
+    .filter(amount => amount > 0n && amount <= maxAmount && amount !== best))];
 }
 
 export interface Sized { amountIn: bigint; profit: bigint }
 
-/** 两轮试算后净增量最大的一档；没有任何一档盈利返回 null。 */
-export async function bestSize(rpc: RpcClient, target: SimulationTarget, startUsd: number, decimals: number, maxNotionalUsd: number, timeoutMs?: number): Promise<{ best: Sized | null; tried: { amountIn: bigint; profit: bigint | null }[] }> {
+export async function bestSize(
+  rpc: RpcClient,
+  target: SimulationTarget,
+  startUsd: number,
+  decimals: number,
+  maxNotionalUsd: number,
+  timeoutMs?: number,
+): Promise<{ best: Sized | null; tried: { amountIn: bigint; profit: bigint | null }[] }> {
   const grid = gridSizes(startUsd, decimals, maxNotionalUsd);
   const tried: { amountIn: bigint; profit: bigint | null }[] = [];
   let best: Sized | null = null;
@@ -78,15 +120,173 @@ export async function bestSize(rpc: RpcClient, target: SimulationTarget, startUs
   return { best, tried };
 }
 
-/** 估一笔 execute 的 gas 与 L1 数据费；估不出（这一刻已经回滚）返回 null。 */
-export async function estimateCosts(rpc: RpcClient, target: SimulationTarget, amountIn: bigint, chainId: bigint, timeoutMs?: number): Promise<{ gas: bigint; l1Fee: bigint } | null> {
-  const data = executeData(target.cycle, amountIn, 0n, target.deadlineBlock);
-  // L1 数据费按交易字节算：用同样长度的未签名交易加 65 字节占位签名（非零字节，不低估）。
-  const shaped = concatBytes(unsignedTransaction({ chainId, nonce: 1_000n, maxPriorityFeePerGas: 10n ** 9n, maxFeePerGas: 10n ** 10n, gasLimit: 1_000_000n, to: target.executor, value: 0n, data }), new Uint8Array(67).fill(0xff));
-  const [gas, l1Fee] = await rpc.batch([
-    { method: 'eth_estimateGas', params: [{ from: target.operator, to: target.executor, data }, target.block] },
-    { method: 'eth_call', params: [{ to: GAS_PRICE_ORACLE, data: callData('getL1Fee(bytes)', ['bytes'], [hexOf(shaped)]) }, target.block] },
-  ], timeoutMs);
-  if (!gas!.ok || !l1Fee!.ok) return null;
-  try { return { gas: quantity(gas!.result), l1Fee: new AbiReader(l1Fee!.result as string).uint(0) }; } catch { return null; }
+/** 以太坊 L1 纯 Gas 估算（无 OP Stack L1 数据费）；估不出返回 null。 */
+export async function estimateCosts(
+  rpc: RpcClient,
+  target: SimulationTarget,
+  amountIn: bigint,
+  bribeWei = 0n,
+  bribeBps = 0,
+  timeoutMs?: number,
+): Promise<{ gas: bigint } | null> {
+  const flashSource = target.flashSource ?? selectFlashSource(target.cycle);
+  const data = executeData(target.cycle, {
+    flashSource,
+    amountIn,
+    minProfit: 0n,
+    bribeWei,
+    bribeBps,
+    deadlineBlock: target.deadlineBlock,
+  });
+  try {
+    const raw = await rpc.request('eth_estimateGas', [{ from: target.operator, to: target.executor, data }, target.block], timeoutMs);
+    const gas = quantity(raw);
+    return gas > 0n ? { gas } : null;
+  } catch {
+    return null;
+  }
+}
+
+export interface LocalBundleSimTxResult {
+  ok: boolean;
+  gasUsed: bigint;
+  returnData: Hex | null;
+  error: string | null;
+}
+
+export interface LocalBundleSimResult {
+  ok: boolean;
+  method: 'eth_callBundle' | 'eth_callMany' | 'eth_simulateV1';
+  totalGasUsed: bigint;
+  coinbaseDiffWei: bigint;
+  results: LocalBundleSimTxResult[];
+}
+
+export interface CallManyTx {
+  from?: string;
+  to?: string | null;
+  data?: Hex;
+  value?: bigint;
+  gas?: bigint;
+}
+
+/**
+ * 面向本地 Reth / Geth 节点的多笔顺序模拟：
+ * - 若提供已签名原始交易 `signedTxs`，优先调 `eth_callBundle`（Reth/Geth 原生支持）；
+ * - 若提供调用对象 `calls` 或节点不支持 `eth_callBundle`，自动回退到 `eth_callMany`（Reth/Erigon）与 `eth_simulateV1`（标准 RPC）。
+ */
+export async function simulateBundleLocal(
+  rpc: RpcClient,
+  params: {
+    signedTxs?: readonly Hex[];
+    calls?: readonly CallManyTx[];
+    blockNumber: number;
+    stateBlock?: string;
+    timestampSec?: number;
+    timeoutMs?: number;
+  },
+): Promise<LocalBundleSimResult | null> {
+  const stateBlock = params.stateBlock ?? toQuantity(params.blockNumber);
+  const blockHex = toQuantity(params.blockNumber + 1);
+
+  if (params.signedTxs?.length) {
+    try {
+      const res = await rpc.request('eth_callBundle', [{
+        txs: params.signedTxs,
+        blockNumber: blockHex,
+        stateBlockNumber: stateBlock,
+        ...(params.timestampSec ? { timestamp: params.timestampSec } : {}),
+      }], params.timeoutMs) as Record<string, unknown> | null;
+      if (res && typeof res === 'object' && Array.isArray(res.results)) {
+        const results: LocalBundleSimTxResult[] = (res.results as Record<string, unknown>[]).map(r => ({
+          ok: !r.error && !r.revert,
+          gasUsed: typeof r.gasUsed === 'number' ? BigInt(r.gasUsed) : typeof r.gasUsed === 'string' ? quantity(r.gasUsed) : 0n,
+          returnData: typeof r.value === 'string' && /^0x[0-9a-fA-F]*$/.test(r.value) ? r.value : null,
+          error: typeof r.error === 'string' ? r.error : typeof r.revert === 'string' ? r.revert : null,
+        }));
+        const totalGasUsed = typeof res.totalGasUsed === 'number'
+          ? BigInt(res.totalGasUsed)
+          : typeof res.totalGasUsed === 'string'
+            ? quantity(res.totalGasUsed)
+            : results.reduce((sum, item) => sum + item.gasUsed, 0n);
+        const coinbaseDiffWei = typeof res.coinbaseDiff === 'string'
+          ? (/^0x/i.test(res.coinbaseDiff) ? quantity(res.coinbaseDiff) : BigInt(res.coinbaseDiff))
+          : 0n;
+        return {
+          ok: results.length === params.signedTxs.length && results.every(r => r.ok),
+          method: 'eth_callBundle',
+          totalGasUsed,
+          coinbaseDiffWei,
+          results,
+        };
+      }
+    } catch (err) {
+      // 方法不支持时继续回退到 eth_callMany / eth_simulateV1
+      if (!(err instanceof RpcError)) return null;
+    }
+  }
+
+  if (params.calls?.length) {
+    const rpcCalls = params.calls.map(c => ({
+      ...(c.from ? { from: c.from } : {}),
+      ...(c.to ? { to: c.to } : {}),
+      ...(c.data ? { data: c.data } : {}),
+      ...(c.value !== undefined ? { value: toQuantity(c.value) } : {}),
+      ...(c.gas !== undefined ? { gas: toQuantity(c.gas) } : {}),
+    }));
+
+    // 1) Reth / Erigon eth_callMany
+    try {
+      const res = await rpc.request('eth_callMany', [
+        [{ transactions: rpcCalls, blockOverride: { blockNumber: blockHex } }],
+        { blockNumber: stateBlock },
+      ], params.timeoutMs) as unknown[];
+      if (Array.isArray(res) && Array.isArray(res[0])) {
+        const list = res[0] as Record<string, unknown>[];
+        const results: LocalBundleSimTxResult[] = list.map(r => ({
+          ok: !r.error,
+          gasUsed: typeof r.gasUsed === 'string' ? quantity(r.gasUsed) : typeof r.gasUsed === 'number' ? BigInt(r.gasUsed) : 0n,
+          returnData: typeof r.value === 'string' && /^0x[0-9a-fA-F]*$/.test(r.value) ? r.value : null,
+          error: typeof r.error === 'string' ? r.error : null,
+        }));
+        return {
+          ok: results.length === params.calls.length && results.every(r => r.ok),
+          method: 'eth_callMany',
+          totalGasUsed: results.reduce((s, r) => s + r.gasUsed, 0n),
+          coinbaseDiffWei: 0n,
+          results,
+        };
+      }
+    } catch (err) {
+      if (!(err instanceof RpcError)) return null;
+    }
+
+    // 2) 标准 Reth / Geth eth_simulateV1
+    try {
+      const res = await rpc.request('eth_simulateV1', [{
+        blockStateCalls: [{ calls: rpcCalls }],
+        validation: false,
+      }, stateBlock], params.timeoutMs) as Record<string, unknown>[];
+      const firstBlock = Array.isArray(res) ? res[0] : null;
+      if (firstBlock && Array.isArray(firstBlock.calls)) {
+        const results: LocalBundleSimTxResult[] = (firstBlock.calls as Record<string, unknown>[]).map(r => ({
+          ok: r.status === '0x1' && !r.error,
+          gasUsed: typeof r.gasUsed === 'string' ? quantity(r.gasUsed) : 0n,
+          returnData: typeof r.returnData === 'string' && /^0x[0-9a-fA-F]*$/.test(r.returnData) ? r.returnData : null,
+          error: r.error && typeof r.error === 'object' ? String((r.error as { message?: unknown }).message ?? 'reverted') : null,
+        }));
+        return {
+          ok: results.length === params.calls.length && results.every(r => r.ok),
+          method: 'eth_simulateV1',
+          totalGasUsed: results.reduce((s, r) => s + r.gasUsed, 0n),
+          coinbaseDiffWei: 0n,
+          results,
+        };
+      }
+    } catch {
+      return null;
+    }
+  }
+
+  return null;
 }

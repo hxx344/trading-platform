@@ -1,43 +1,152 @@
-// MEV 套利页读到的状态（GET /api/mev/state）。只有类型，页面与引擎共用。
+// 页面与控制面读数接口（GET /api/mev/state）的完整类型定义。不含私钥、节点凭据或控制令牌。
+import type { EthSubmitMode } from '../eth/builder-client.ts';
 import type { Settings } from './risk.ts';
-import type { OpportunityOutcome, TxStatus } from './store.ts';
+import type { OpportunityOutcome, SourceKind, TxStatus } from './store.ts';
 
 export interface MevTokenView { address: string; symbol: string; decimals: number; start: boolean; priceUsd: number | null }
-export interface MevPoolView { address: string; kind: string; token0: string; token1: string; feePpm: number; depthUsd: number; usable: boolean }
+export interface MevPoolView {
+  id: string;
+  address: string;
+  kind: string;
+  poolKind: string;
+  token0: string;
+  token1: string;
+  feePpm: number;
+  depthUsd: number;
+  usable: boolean;
+  discovered: boolean;
+}
 export interface MevOpportunityView {
-  id: number; at: number; block: number; path: string; edgeBps: number; amountIn: string | null; symbol: string; profit: string | null;
-  profitUsd: number; costUsd: number; netUsd: number; outcome: OpportunityOutcome; reason: string | null;
+  id: number;
+  at: number;
+  block: number;
+  path: string;
+  edgeBps: number;
+  amountIn: string;
+  symbol: string;
+  profit: string;
+  profitUsd: number;
+  bribeUsd: number;
+  costUsd: number;
+  netUsd: number;
+  outcome: OpportunityOutcome;
+  sourceKind: SourceKind;
+  reason: string | null;
 }
 export interface MevTxView {
-  hash: string; nonce: number; createdAt: number; deadlineBlock: number; status: TxStatus; path: string; symbol: string; expectedProfit: string | null;
-  profit: string | null; profitUsd: number | null; feeEth: number | null; block: number | null; settledAt: number | null; error: string | null;
+  hash: string;
+  nonce: number;
+  createdAt: number;
+  deadlineBlock: number;
+  status: TxStatus;
+  submitMode: EthSubmitMode;
+  bundleHash: string | null;
+  sourceKind: SourceKind;
+  path: string;
+  symbol: string;
+  expectedProfit: string;
+  profit: string | null;
+  profitUsd: number | null;
+  bribeEth: number | null;
+  feeEth: number | null;
+  block: number | null;
+  settledAt: number | null;
+  error: string | null;
 }
-/** 启用进度（docs/mev.md 第 6 节）。不含私钥与节点地址原文。 */
+
+export interface MevBuilderStatView {
+  endpoint: string;
+  accepted: number;
+  rejected: number;
+  unknown: number;
+  avgLatencyMs: number | null;
+  lastAt: number | null;
+  lastError: string | null;
+}
+
+export interface MevWorkerView {
+  mode: 'local' | 'remote';
+  workerId: string | null;
+  status: 'online' | 'degraded' | 'offline' | 'incompatible';
+  urlHost: string | null;
+  protocolVersion: number;
+  instanceId: string | null;
+  transport: 'ipc' | 'ws' | 'http';
+  wsConnected: boolean;
+  logsSubscribed: boolean;
+  pendingTxSubscribed: boolean;
+  mevShare: {
+    enabled: boolean;
+    connected: boolean;
+    hintsMatched: number;
+    backrunsSubmitted: number;
+    lastError: string | null;
+  };
+  mempool: {
+    enabled: boolean;
+    active: boolean;
+    seenTxs: number;
+    simulated: number;
+    submitted: number;
+  };
+  discovery: {
+    enabled: boolean;
+    discoveredPools: number;
+    rejectedHoneypots: number;
+  };
+  lastHeartbeatAt: number | null;
+  stale: boolean;
+  error: string | null;
+}
+
 export interface MevSetupView {
-  /** none 还没录入；wallet 已录入、合约未部署；deploying 部署交易已发出；ready 引擎可以运行。 */
   stage: 'none' | 'wallet' | 'deploying' | 'ready';
-  /** 由服务器上的配置文件管理（--set-mev），页面不能改。 */
   managed: boolean;
-  operator: string | null; owner: string | null;
-  rpcHost: string | null; defaultRpc: boolean;
+  remote?: boolean;
+  workerId?: string | null;
+  operator: string | null;
+  owner: string | null;
+  rpcHost: string | null;
+  defaultRpc: boolean;
   wallet: { eth: number; nonce: number; checkedAt: number } | null;
   rpcError: string | null;
   deploy: { hash: string; nonce: number; at: number; address: string } | null;
-  error: string | null; checkedAt: number;
+  error: string | null;
+  checkedAt: number;
 }
+
 export interface MevStateView {
-  checkedAt: number; chainId: number; executor: string; owner: string; operator: string;
-  mode: 'live' | 'observe'; liveSession: string | null; liveSince: number | null; haltReason: string | null; fault: string | null;
+  checkedAt: number;
+  network: 'ethereum';
+  chainId: number;
+  executor: string;
+  owner: string;
+  operator: string;
+  mode: 'observe' | 'live';
+  liveSession: string | null;
+  liveSince: number | null;
+  haltReason: string | null;
+  fault: string | null;
   verification: { ok: boolean; reason: string | null; checkedAt: number };
   head: { number: number; ageSec: number; baseFeeGwei: number } | null;
-  lagging: boolean; rpcError: string | null; lastOkAt: number | null;
+  lagging: boolean;
+  rpcError: string | null;
+  lastOkAt: number | null;
   wallet: { eth: number; nonce: number } | null;
+  worker: MevWorkerView;
+  builders: MevBuilderStatView[];
   today: {
-    gasSpentEth: number; reservedEth: number; budgetEth: number; success: number; reverted: number;
-    profits: { symbol: string; amount: string | null; usd: number | null }[];
+    gasSpentEth: number;
+    bribeEth: number;
+    reservedEth: number;
+    budgetEth: number;
+    success: number;
+    reverted: number;
+    profits: { symbol: string; amount: string; usd: number | null }[];
     observed: { count: number; netUsd: number };
   };
-  totals: Record<string, number>; consecutiveReverts: number;
+  totals: Record<string, number>;
+  consecutiveReverts: number;
   counters: { blocks: number; candidates: number; simulated: number };
   settings: Settings;
   tokens: MevTokenView[];
@@ -45,4 +154,5 @@ export interface MevStateView {
   pools: MevPoolView[];
   opportunities: MevOpportunityView[];
   transactions: MevTxView[];
+  setup?: MevSetupView;
 }

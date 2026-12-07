@@ -1,34 +1,64 @@
-// 替身 Base 节点：给引擎测试与页面预览（scripts/dev-mev.ts）用，不联网。它按 JSON-RPC 应答引擎会发的请求：
-// 链号、合约代码与只读方法、Multicall3（代币、工厂、池子状态）、execute 的模拟与 gas 估算、区块、账户、回执、发送。
-// 池子只有现货状态，没有曲线：一条环路模拟出多少利润由调用方的 `profit` 决定。
+// 替身以太坊主网节点（chainId 1）：给引擎测试与页面预览（scripts/dev-mev.ts）用，不联网。
+// 应答以太坊主网 RPC（无 OP Stack GasPriceOracle / l1Fee）、多协议工厂与白名单池、V2 execute 模拟与本地 eth_callBundle/eth_callMany。
 import { keccak256 } from '../aster/eip712.ts';
 import { AbiReader, abiEncode, bytesOf, callData, hexOf, lower, selector, toQuantity, type Hex } from './codec.ts';
-import { FACTORIES, GAS_PRICE_ORACLE, HISTORY_RUNTIME, HISTORY_STORAGE, KIND_SLIPSTREAM, KIND_V2, KIND_V3, MULTICALL3, type FactoryInfo, type TokenInfo } from './chain.ts';
-import { expectedRuntimeCode } from './engine.ts';
+import {
+  APPROVED_POOLS,
+  ETH_CHAIN_ID,
+  FACTORIES,
+  HISTORY_RUNTIME,
+  HISTORY_STORAGE,
+  KIND_CURVE_CRYPTO,
+  KIND_CURVE_STABLE,
+  KIND_V2,
+  KIND_V3,
+  MULTICALL3,
+  type FactoryInfo,
+  type TokenInfo,
+} from './chain.ts';
+import { expectedRuntimeCode } from './deploy-data.ts';
 import { isReservePool } from './pools.ts';
 import type { FetchLike } from './rpc.ts';
 import { EXECUTED_TOPIC } from './simulate.ts';
 
 export interface FakePool {
-  address: string; factory: FactoryInfo; token0: string; token1: string;
-  /** v3 的费率档或 Slipstream 的 tickSpacing；v2 不用。 */
+  address: string;
+  factory: FactoryInfo;
+  token0: string;
+  token1: string;
   tier?: bigint;
-  /** fee()（百万分比）或 Aerodrome v2 工厂 getFee（万分比）的返回值；v2 类不读。 */
   fee: bigint;
-  /** token1 对 token0 的现货价（最小单位之比）。 */
   price: number;
-  /** 恒定乘积池子：token0 的储备（最小单位）；v3 式 / Slipstream：liquidity。 */
   depth: number;
 }
-export interface FakeExecute { /** 第一跳的输入代币，即环路的起始代币。 */ start: string; pools: string[]; amountIn: bigint; minProfit: bigint; deadlineBlock: bigint }
-export interface FakeReceipt { status: 'success' | 'reverted'; block: number; blockHash: string; gasUsed: bigint; gasPrice: bigint; l1Fee?: bigint | null; profit: bigint; contractAddress?: string | null }
+export interface FakeExecute {
+  start: string;
+  pools: string[];
+  flashSource: number;
+  amountIn: bigint;
+  minProfit: bigint;
+  bribeWei: bigint;
+  bribeBps: number;
+  deadlineBlock: bigint;
+}
+export interface FakeReceipt {
+  status: 'success' | 'reverted';
+  block: number;
+  blockHash: string;
+  gasUsed: bigint;
+  gasPrice: bigint;
+  profit: bigint;
+  bribeWei?: bigint;
+  contractAddress?: string | null;
+}
 
 export interface FakeChainOptions {
-  executor: string; owner: string; operator: string;
+  executor: string;
+  owner: string;
+  operator: string;
   tokens: readonly TokenInfo[];
   pools: readonly FakePool[];
   now?: () => number;
-  /** 一次 execute 模拟的净增量；null 表示回滚。默认全部回滚（没有机会）。 */
   profit?: (call: FakeExecute) => bigint | null;
 }
 
@@ -44,34 +74,35 @@ export function createFakeChain(options: FakeChainOptions) {
   const lookups = new Map<string, string>();
   for (const pool of options.pools) {
     const { factory } = pool, pair = [lower(pool.token0), lower(pool.token1)] as const;
-    const data = factory.kind === KIND_V3 ? callData('getPool(address,address,uint24)', ['address', 'address', 'uint'], [...pair, pool.tier ?? 0n])
-      : factory.kind === KIND_SLIPSTREAM ? callData('getPool(address,address,int24)', ['address', 'address', 'int'], [...pair, pool.tier ?? 0n])
-        : factory.kind === KIND_V2 ? callData('getPair(address,address)', ['address', 'address'], [...pair])
-          : callData('getPool(address,address,bool)', ['address', 'address', 'bool'], [...pair, false]);
+    const data = factory.kind === KIND_V3
+      ? callData('getPool(address,address,uint24)', ['address', 'address', 'uint'], [...pair, pool.tier ?? 0n])
+      : factory.kind === KIND_V2
+        ? callData('getPair(address,address)', ['address', 'address'], [...pair])
+        : callData('find_pool_for_coins(address,address,uint256)', ['address', 'address', 'uint'], [...pair, 0n]);
     lookups.set(`${factory.address}:${data}`, lower(pool.address));
   }
+
   const state = {
-    chainId: 8453n, block: 1_000, timestamp: Math.floor(now() / 1000), baseFee: 5_000_000n, nonce: 0, balance: 10n ** 16n,
-    finalized: null as number | null, finalizedNonce: null as number | null, blockHashes: new Map<number, string>(), historyStorage: true,
-    /** 链上的 operator；测试里改成别的地址模拟配置不符。 */
+    chainId: ETH_CHAIN_ID,
+    block: 22_000_000,
+    timestamp: Math.floor(now() / 1000),
+    baseFee: 500_000_000n, // 0.5 gwei
+    nonce: 0,
+    balance: 2n * 10n ** 17n, // 0.2 ETH
+    finalized: null as number | null,
+    finalizedNonce: null as number | null,
+    blockHashes: new Map<number, string>(),
+    blockTimestamps: new Map<number, number>(),
+    historyStorage: true,
     operator,
-    /** 执行合约是否已在链上；测试页面启用时先置 false，部署「上链」后置 true。 */
     deployed: true,
-    /** 置 true 时 eth_getCode 报错（模拟节点应答不全）。 */
     failCode: false,
-    /** 执行合约 factoryFee(工厂) 的返回值改成这里的（测试登记费率与本版本不一致）。 */
     factoryFees: new Map<string, bigint>(),
-    /** 置 true 时池子的 slot0() / getReserves() 子调用失败（Multicall 外层仍成功，模拟读取不完整）。 */
     failPoolState: false,
-    /** 指定池子或工厂的子调用应答：undefined 走正常读取，null 表示失败，也可返回截短的数据。 */
     poolReply: null as ((address: string, method: Hex) => Hex | null | undefined) | null,
-    /** 置 true 时对执行合约的 operator() 调用报错。 */
     failCall: false,
-    /** 每个请求处理前调用（测试用它在请求途中改动状态）。 */
     hook: null as ((method: string) => void) | null,
-    /** 置为文本时所有请求以 HTTP 503 失败。 */
     down: false,
-    /** 发送的处理方式：accept 收下；reject 报 nonce 错误；reject-definite 明确拒收；drop 传输失败。 */
     send: 'accept' as 'accept' | 'reject' | 'reject-definite' | 'drop',
     sent: [] as { raw: string; hash: string }[],
     transactions: new Map<string, { hash: string; from: string; nonce: string; blockNumber: string; blockHash: string }>(),
@@ -80,22 +111,43 @@ export function createFakeChain(options: FakeChainOptions) {
     profit: options.profit ?? (() => null),
   };
 
-  /** 出一个新区块（时间戳跟随时钟）。 */
-  function advance(blocks = 1): void { state.block += blocks; state.timestamp = Math.floor(now() / 1000); }
+  state.blockTimestamps.set(state.block, state.timestamp);
+  function advance(blocks = 1): void {
+    state.block += blocks;
+    state.timestamp = Math.floor(now() / 1000);
+    state.blockTimestamps.set(state.block, state.timestamp);
+  }
   const hashAt = (block: number): string => state.blockHashes.get(block) ?? '0x' + block.toString(16).padStart(64, '0');
-  /** 让一笔已发送的交易在当前区块上链，占用它的 nonce。 */
+  const timeAt = (block: number): number => state.blockTimestamps.get(block) ?? Math.max(0, state.timestamp - (state.block - block) * 12);
   function mine(hash: string, status: 'success' | 'reverted', detail: Partial<Omit<FakeReceipt, 'status' | 'block'>> = {}): void {
-    state.transactions.set(hash, { hash, from: operator, nonce: toQuantity(state.nonce), blockNumber: toQuantity(state.block), blockHash: hashAt(state.block) });
-    state.receipts.set(hash, { status, block: state.block, blockHash: hashAt(state.block), gasUsed: 400_000n, gasPrice: state.baseFee + 1_000_000n, l1Fee: 2_000_000_000n, profit: 0n, ...detail });
+    const bh = detail.blockHash ?? hashAt(state.block);
+    state.blockTimestamps.set(state.block, state.timestamp);
+    state.transactions.set(hash, { hash, from: operator, nonce: toQuantity(state.nonce), blockNumber: toQuantity(state.block), blockHash: bh });
+    state.receipts.set(hash, {
+      status, block: state.block, blockHash: bh,
+      gasUsed: 260_000n, gasPrice: state.baseFee, profit: 0n, bribeWei: 0n, ...detail,
+    });
     state.nonce++;
   }
 
   function decodeExecute(data: string): FakeExecute {
-    const reader = new AbiReader('0x' + data.slice(10)), start = reader.index(0), count = reader.index(start);
+    // execute(Hop[] hops, ExecParams p)
+    // word 0 = offset to hops (0x0100 or similar); words 1..6 = ExecParams tuple (6 static 32-byte words)
+    const reader = new AbiReader('0x' + data.slice(10));
+    const hopsOff = reader.index(0);
+    const count = reader.index(hopsOff);
+    // 每个 Hop 5 个 word = 160 字节
+    const start = reader.address(hopsOff + 32 + 64);
+    const poolList = Array.from({ length: count }, (_, idx) => reader.address(hopsOff + 32 + idx * 160));
     return {
-      start: reader.address(start + 32 + 64),
-      pools: Array.from({ length: count }, (_, index) => reader.address(start + 32 + index * 128)),
-      amountIn: reader.uint(32), minProfit: reader.uint(64), deadlineBlock: reader.uint(96),
+      start,
+      pools: poolList,
+      flashSource: Number(reader.uint(32)),
+      amountIn: reader.uint(64),
+      minProfit: reader.uint(96),
+      bribeWei: reader.uint(128),
+      bribeBps: Number(reader.uint(160)),
+      deadlineBlock: reader.uint(192),
     };
   }
 
@@ -103,7 +155,6 @@ export function createFakeChain(options: FakeChainOptions) {
     const name = data.slice(0, 10), token = tokens.get(target), pool = pools.get(target);
     if (token) {
       if (name === selector('decimals()')) return word(BigInt(token.decimals));
-      // balanceOf(x) 回显 x：测试 Multicall 的结果对齐时每个子调用的应答都不同。
       if (name === selector('balanceOf(address)')) return '0x' + data.slice(10, 74);
       if (name === selector('symbol()')) return abiEncode(['bytes'], [hexOf(new TextEncoder().encode(token.symbol))]);
       return null;
@@ -111,10 +162,26 @@ export function createFakeChain(options: FakeChainOptions) {
     const reply = state.poolReply?.(target, name);
     if (reply !== undefined) return reply;
     if (pool) {
-      if (state.failPoolState && (name === selector('slot0()') || name === selector('getReserves()'))) return null;
+      if (state.failPoolState && (name === selector('slot0()') || name === selector('getReserves()') || name === selector('balances(uint256)'))) return null;
       if (name === selector('token0()')) return word(BigInt(pool.token0));
       if (name === selector('token1()')) return word(BigInt(pool.token1));
-      if (isReservePool(pool.factory.kind)) return name === selector('getReserves()') ? abiEncode(['uint', 'uint', 'uint'], [BigInt(Math.floor(pool.depth)), BigInt(Math.floor(pool.depth * pool.price)), BigInt(state.timestamp)]) : null;
+      if (isReservePool(pool.factory.kind)) {
+        return name === selector('getReserves()')
+          ? abiEncode(['uint', 'uint', 'uint'], [BigInt(Math.floor(pool.depth)), BigInt(Math.floor(pool.depth * pool.price)), BigInt(state.timestamp)])
+          : null;
+      }
+      if (pool.factory.kind === KIND_CURVE_STABLE || pool.factory.kind === KIND_CURVE_CRYPTO) {
+        if (name === selector('coins(uint256)')) {
+          const i = Number(new AbiReader('0x' + data.slice(10)).uint(0));
+          return i === 0 ? word(BigInt(pool.token0)) : i === 1 ? word(BigInt(pool.token1)) : null;
+        }
+        if (name === selector('balances(uint256)')) {
+          const i = Number(new AbiReader('0x' + data.slice(10)).uint(0));
+          return i === 0 ? word(BigInt(Math.floor(pool.depth))) : i === 1 ? word(BigInt(Math.floor(pool.depth * pool.price))) : null;
+        }
+        if (name === selector('fee()')) return word(pool.fee);
+        return null;
+      }
       if (name === selector('fee()')) return word(pool.fee);
       if (name === selector('slot0()')) return abiEncode(['uint', 'int', 'uint'], [sqrtX96(pool.price), 0n, 0n]);
       if (name === selector('liquidity()')) return word(BigInt(Math.floor(pool.depth)));
@@ -122,7 +189,6 @@ export function createFakeChain(options: FakeChainOptions) {
     }
     const factory = FACTORIES.find(entry => entry.address === target);
     if (factory) {
-      if (name === selector('getFee(address,bool)')) { const found = pools.get(new AbiReader('0x' + data.slice(10)).address(0)); return found ? word(found.fee) : null; }
       return word(BigInt(lookups.get(`${target}:${data}`) ?? '0x0'));
     }
     return null;
@@ -147,10 +213,11 @@ export function createFakeChain(options: FakeChainOptions) {
       const root = [...state.blockHashes].find(([, hash]) => hash === anchor?.blockHash)?.[0] ?? Number(BigInt(anchor?.blockHash ?? -1));
       const height = Number(BigInt(data));
       if (!state.historyStorage || !anchor.requireCanonical || !Number.isSafeInteger(root) || root < 0 || root > state.block ||
-          hashAt(root) !== anchor.blockHash || height >= root || root - height > 8191) return { error: { code: -32000, message: 'history unavailable' } };
+          hashAt(root) !== anchor.blockHash || height >= root || root - height > 8191) {
+        return { error: { code: -32000, message: 'history unavailable' } };
+      }
       return { result: hashAt(height) };
     }
-    if (target === GAS_PRICE_ORACLE) return { result: word(2_000_000_000n) };
     if (target !== executor) return { result: '0x' };
     if (name === selector('owner()')) return { result: word(BigInt(owner)) };
     if (name === selector('operator()')) return state.failCall ? { error: { code: -32005, message: 'limit exceeded' } } : { result: word(BigInt(state.operator)) };
@@ -159,8 +226,14 @@ export function createFakeChain(options: FakeChainOptions) {
       if (name === selector('factoryFee(address)') && factory && state.factoryFees.has(factory.address)) return { result: word(state.factoryFees.get(factory.address)!) };
       return { result: word(BigInt(name === selector('factoryKind(address)') ? factory?.kind ?? 0 : factory?.feeBps ?? 0)) };
     }
-    const profit = state.profit(decodeExecute(data));
-    return profit === null || profit <= 0n ? { error: reverted } : { result: word(profit) };
+    if (name === selector('approvedPool(address)')) {
+      const addr = new AbiReader('0x' + data.slice(10)).address(0);
+      const found = APPROVED_POOLS.find(p => p.address === addr);
+      return { result: word(BigInt(found?.kind ?? 0)) };
+    }
+    const exec = decodeExecute(data);
+    const profit = state.profit(exec);
+    return profit === null || profit <= 0n ? { error: reverted } : { result: abiEncode(['uint', 'uint'], [profit, exec.bribeWei]) };
   }
 
   function receipt(hash: string): unknown {
@@ -168,9 +241,13 @@ export function createFakeChain(options: FakeChainOptions) {
     if (!entry) return null;
     return {
       transactionHash: hash, from: operator, to: entry.contractAddress === undefined ? executor : null,
-      ...(entry.contractAddress === undefined ? {} : { contractAddress: entry.contractAddress }), status: entry.status === 'success' ? '0x1' : '0x0', blockNumber: toQuantity(entry.block), blockHash: entry.blockHash, gasUsed: toQuantity(entry.gasUsed), effectiveGasPrice: toQuantity(entry.gasPrice),
-      ...(entry.l1Fee === undefined ? {} : { l1Fee: entry.l1Fee === null ? null : toQuantity(entry.l1Fee) }),
-      logs: entry.status === 'success' ? [{ address: executor, topics: [EXECUTED_TOPIC, word(0n)], data: abiEncode(['uint', 'uint'], [0n, entry.profit]) }] : [],
+      ...(entry.contractAddress === undefined ? {} : { contractAddress: entry.contractAddress }),
+      status: entry.status === 'success' ? '0x1' : '0x0',
+      blockNumber: toQuantity(entry.block), blockHash: entry.blockHash,
+      gasUsed: toQuantity(entry.gasUsed), effectiveGasPrice: toQuantity(entry.gasPrice),
+      logs: entry.status === 'success'
+        ? [{ address: executor, topics: [EXECUTED_TOPIC, word(0n)], data: abiEncode(['uint', 'uint', 'uint'], [0n, entry.profit, entry.bribeWei ?? 0n]) }]
+        : [],
     };
   }
 
@@ -179,52 +256,92 @@ export function createFakeChain(options: FakeChainOptions) {
     state.hook?.(method);
     switch (method) {
       case 'eth_chainId': return { result: toQuantity(state.chainId) };
-      case 'eth_getCode':
-        if (state.failCode) return { error: { code: -32005, message: 'limit exceeded' } };
-        if (params[0] === HISTORY_STORAGE) return { result: state.historyStorage ? HISTORY_RUNTIME : '0x' };
-        return { result: state.deployed && lower(String(params[0])) === executor ? expectedRuntimeCode(owner) : '0x' };
       case 'eth_blockNumber': return { result: toQuantity(state.block) };
       case 'eth_getBlockByNumber': {
-        const tag = params[0];
-        const block = tag === 'finalized' ? state.finalized ?? state.block : tag === 'latest' ? state.block : Number(BigInt(String(tag)));
-        const transactions = [...state.transactions.values()].filter(tx => tx.blockHash === hashAt(block));
-        return { result: block > state.block ? null : { number: toQuantity(block), hash: hashAt(block), parentHash: hashAt(Math.max(0, block - 1)), timestamp: toQuantity(state.timestamp - (state.block - block) * 2),
-          baseFeePerGas: toQuantity(state.baseFee), transactions: params[1] ? transactions : transactions.map(tx => tx.hash) } };
+        const tag = params[0] as string;
+        const height = tag === 'latest' ? state.block : tag === 'finalized' ? (state.finalized ?? state.block) : Number(BigInt(tag));
+        if (height > state.block) return { result: null };
+        const blockHash = hashAt(height);
+        const txs = [...state.transactions.values()].filter(tx => Number(BigInt(tx.blockNumber)) === height && tx.blockHash === blockHash);
+        const includeFull = params[1] === true;
+        return {
+          result: {
+            number: toQuantity(height),
+            hash: blockHash,
+            parentHash: height > 0 ? hashAt(height - 1) : '0x' + '0'.repeat(64),
+            timestamp: toQuantity(timeAt(height)),
+            baseFeePerGas: toQuantity(state.baseFee),
+            transactions: includeFull ? txs : txs.map(tx => tx.hash),
+          },
+        };
       }
       case 'eth_getTransactionCount': {
-        if (params[1] === 'latest') return { result: toQuantity(state.nonce) };
-        const block = Number(BigInt(String(params[1])));
-        if (block === (state.finalized ?? state.block)) return { result: toQuantity(state.finalizedNonce ?? state.nonce) };
-        let count = 0;
-        for (const tx of state.transactions.values()) {
-          const height = Number(BigInt(tx.blockNumber));
-          if (height <= block && tx.blockHash === hashAt(height)) count = Math.max(count, Number(BigInt(tx.nonce)) + 1);
-        }
-        return { result: toQuantity(count) };
+        const tag = params[1] as string;
+        if (tag === 'latest') return { result: toQuantity(state.nonce) };
+        const height = Number(BigInt(tag));
+        if (state.finalizedNonce !== null && height <= (state.finalized ?? state.block)) return { result: toQuantity(state.finalizedNonce) };
+        if (height >= state.block) return { result: toQuantity(state.nonce) };
+        const count = [...state.transactions.values()].filter(tx => Number(BigInt(tx.blockNumber)) <= height).length;
+        return { result: toQuantity(Math.min(state.nonce, count)) };
       }
-      case 'eth_getTransactionByHash': return { result: state.transactions.get(String(params[0])) ?? null };
       case 'eth_getBalance': return { result: toQuantity(state.balance) };
-      case 'eth_getTransactionReceipt': return { result: receipt(String(params[0])) };
+      case 'eth_getCode': {
+        if (state.failCode) return { error: { code: -32005, message: 'limit exceeded' } };
+        const addr = lower(params[0] as string);
+        if (addr === HISTORY_STORAGE) return { result: state.historyStorage ? HISTORY_RUNTIME : '0x' };
+        return { result: addr === executor && state.deployed ? expectedRuntimeCode(owner) : '0x' };
+      }
       case 'eth_call': return call(params);
-      case 'eth_estimateGas': { if ((params[0] as { to?: unknown }).to === undefined) return { result: toQuantity(2_000_000) }; const answer = call(params); return 'error' in answer ? answer : { result: toQuantity(380_000) }; }
+      case 'eth_estimateGas': {
+        const arg = params[0] as { to?: unknown } | undefined;
+        return { result: toQuantity(arg?.to ? 280_000n : 2_000_000n) };
+      }
+      case 'eth_getTransactionReceipt': return { result: receipt(lower(params[0] as string)) };
+      case 'eth_getTransactionByHash': return { result: state.transactions.get(lower(params[0] as string)) ?? null };
       case 'eth_sendRawTransaction': {
-        const raw = String(params[0]), hash = hashOf(raw);
-        if (state.send === 'reject') return { error: { code: -32000, message: 'nonce too low' } };
-        if (state.send === 'reject-definite') return { error: { code: -32602, message: 'mock definite refusal' } };
+        if (state.send === 'reject') return { error: { code: -32000, message: 'replacement transaction underpriced' } };
+        if (state.send === 'reject-definite') return { error: { code: -32000, message: 'insufficient funds for gas * price + value' } };
+        const raw = lower(params[0] as string), hash = hashOf(raw);
         state.sent.push({ raw, hash });
+        if (state.send === 'drop') throw new Error('network error');
         return { result: hash };
       }
-      default: return { error: { code: -32601, message: 'method not found' } };
+      case 'eth_callBundle': {
+        const arg = params[0] as { txs?: string[] };
+        const list = arg?.txs ?? [];
+        return {
+          result: {
+            totalGasUsed: 320_000,
+            coinbaseDiff: '0x0',
+            results: list.map(() => ({ gasUsed: 160_000, value: abiEncode(['uint', 'uint'], [10n ** 16n, 0n]) })),
+          },
+        };
+      }
+      case 'eth_callMany': {
+        const bundles = params[0] as { transactions?: { to?: string; data?: string }[] }[];
+        const txs = bundles?.[0]?.transactions ?? [];
+        return {
+          result: [txs.map(tx => {
+            if (tx.to && lower(tx.to) === executor && tx.data) {
+              const r = call([{ to: tx.to, data: tx.data }]);
+              if ('result' in r) return { gasUsed: toQuantity(240_000n), value: r.result };
+              return { error: 'execution reverted' };
+            }
+            return { gasUsed: toQuantity(140_000n), value: '0x' };
+          })],
+        };
+      }
+      default: return { error: { code: -32601, message: `unknown method ${method}` } };
     }
   }
 
   const fetchImpl: FetchLike = async (_url, init) => {
-    if (state.down) return new Response('unavailable', { status: 503 });
+    if (state.down) return new Response('service unavailable', { status: 503 });
     const body = JSON.parse(String(init.body)) as { id: number; method: string; params: unknown[] } | { id: number; method: string; params: unknown[] }[];
-    const answer = (entry: { id: number; method: string; params: unknown[] }) => ({ jsonrpc: '2.0', id: entry.id, ...handle(entry.method, entry.params) });
-    if (!Array.isArray(body) && body.method === 'eth_sendRawTransaction' && state.send === 'drop') { state.sent.push({ raw: String(body.params[0]), hash: hashOf(String(body.params[0])) }); throw new TypeError('fetch failed'); }
-    return Response.json(Array.isArray(body) ? body.map(answer) : answer(body));
+    const answer = (req: { id: number; method: string; params: unknown[] }) => ({ jsonrpc: '2.0', id: req.id, ...handle(req.method, req.params) });
+    const payload = Array.isArray(body) ? body.map(answer) : answer(body);
+    return new Response(JSON.stringify(payload), { status: 200, headers: { 'content-type': 'application/json' } });
   };
 
-  return { fetchImpl, state, advance, mine };
+  return { state, fetchImpl, advance, mine, hashAt };
 }

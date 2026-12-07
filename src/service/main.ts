@@ -36,6 +36,9 @@ import { configFingerprint, fingerprintReader } from './config-fingerprint.ts';
 import { accountKey, ContractError, TRANSFER_CONFIG_KEYS, parseTransferConfig, type AccountBinding, type TransferConfig, type Venue } from '../contracts.ts';
 import type { VenueConnector } from '../connector.ts';
 import { createVariationalConnector } from '../live/variational.ts';
+import { createHyperliquidConnector } from '../live/hyperliquid.ts';
+import { createHyperliquidAccount, verifyHyperliquidAgent, type HyperliquidAccountTarget } from '../live/hyperliquid-account.ts';
+import { createHyperliquidMarket } from '../live/hyperliquid-market.ts';
 import { createVariationalSession, type VariationalAccountTarget } from '../monitor/variational-session.ts';
 import { createVariationalFetch } from '../monitor/variational-transport.ts';
 import type { VariationalFetcher } from '../vendor/variational-market.mjs';
@@ -146,8 +149,16 @@ export function syncVariationalAccount(executor: Pick<Executor, 'registerAccount
   }
 }
 
+export function syncHyperliquidAccount(executor: Pick<Executor, 'registerAccount' | 'unregisterAccount'>, target: HyperliquidAccountTarget, onRemovalBlocked: () => void): void {
+  if (target.action === 'unregister') {
+    if (!executor.unregisterAccount('hyperliquid')) onRemovalBlocked();
+  } else {
+    executor.registerAccount({ venue: 'hyperliquid', environment: 'mainnet', accountId: target.address, accountMode: 'one-way', credentialVersion: target.credentialVersion });
+  }
+}
+
 /** Builds the connectors and the executor on an open store and brings the registered pairs in line with the config. */
-export async function wireService(config: ServiceConfig, secrets: ServiceSecrets, store: ReturnType<typeof openStore>, { fetchImpl, now = Date.now, log = (line: string) => process.stderr.write(`${line}\n`), leaseWaitMs = LEASE_WAIT_MS, oil, getOilRules, variationalConnector, enableNativeSpreads, syncVariationalAccount, checkExternalNativeConflict }: { fetchImpl?: (url: string, init: RequestInit) => Promise<Response>; now?: () => number; log?: (line: string) => void; leaseWaitMs?: number; oil?: OilRuntime; getOilRules?: () => OilRulesRuntime | undefined; variationalConnector?: VenueConnector; enableNativeSpreads?: boolean; syncVariationalAccount?: (executor: Executor) => void; checkExternalNativeConflict?: (symbol: string, venues: readonly Venue[]) => void } = {}): Promise<ServiceWiring> {
+export async function wireService(config: ServiceConfig, secrets: ServiceSecrets, store: ReturnType<typeof openStore>, { fetchImpl, now = Date.now, log = (line: string) => process.stderr.write(`${line}\n`), leaseWaitMs = LEASE_WAIT_MS, oil, getOilRules, variationalConnector, hyperliquidConnector, enableNativeSpreads, syncVariationalAccount, syncHyperliquidAccount, checkExternalNativeConflict }: { fetchImpl?: (url: string, init: RequestInit) => Promise<Response>; now?: () => number; log?: (line: string) => void; leaseWaitMs?: number; oil?: OilRuntime; getOilRules?: () => OilRulesRuntime | undefined; variationalConnector?: VenueConnector; hyperliquidConnector?: VenueConnector; enableNativeSpreads?: boolean; syncVariationalAccount?: (executor: Executor) => void; syncHyperliquidAccount?: (executor: Executor) => void; checkExternalNativeConflict?: (symbol: string, venues: readonly Venue[]) => void } = {}): Promise<ServiceWiring> {
   assertDistinctSigners(config, secrets);
   const address = (name: string): string => secrets.accounts.get(name)!.user;
   const byAddress = new Map([...secrets.accounts.values()].map(item => [item.user, item]));
@@ -173,7 +184,7 @@ export async function wireService(config: ServiceConfig, secrets: ServiceSecrets
   const transferConfigGuard = (pairId: string, next: Readonly<TransferConfig>, pairs: readonly { id: string; enabled: boolean; config: TransferConfig }[]): void => checkIntervalBudget(config, pairs, pairId, next.checkIntervalMs);
   // With oil or Variational / screener, enable native spreads and register available connectors.
   const nativeSpreads = !!oil || !!enableNativeSpreads || !!store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='native_spread_rules'").get();
-  const connectors = [...(oil?.connectors ?? []), ...(variationalConnector ? [variationalConnector] : [])];
+  const connectors = [...(oil?.connectors ?? []), ...(variationalConnector ? [variationalConnector] : []), ...(hyperliquidConnector ? [hyperliquidConnector] : [])];
   const executor: Executor = createExecutor({ store, connectors, environment: 'mainnet', now, transfers, adl: trading, positions: trading, enableGuard, transferConfigGuard, adlOnlyEnabledPairs: true,
     ...(nativeSpreads ? { nativeRules: createNativeRules } : {}),
     ...(checkExternalNativeConflict ? { checkExternalNativeConflict } : {}),
@@ -195,7 +206,11 @@ export async function wireService(config: ServiceConfig, secrets: ServiceSecrets
     }
     if (oil) registerOilAccounts(oil, executor);
     syncVariationalAccount?.(executor);
-    const extraVenues: Venue[] = variationalConnector && executor.accounts().some(account => account.venue === 'variational') ? ['variational'] : [];
+    syncHyperliquidAccount?.(executor);
+    const extraVenues: Venue[] = [
+      ...(variationalConnector && executor.accounts().some(account => account.venue === 'variational') ? ['variational' as const] : []),
+      ...(hyperliquidConnector && executor.accounts().some(account => account.venue === 'hyperliquid') ? ['hyperliquid' as const] : []),
+    ];
     for (const text of strandedOilJobs(executor, oil?.config, extraVenues)) { log(text); warnings.push(text); }
     for (const pair of executor.transferPairs()) {
       if (configured.has(pair.id) || !pair.enabled) continue;
@@ -356,6 +371,8 @@ export interface StartOptions {
   dexSocketPath?: string;
   /** 测试替换 Variational 会话与执行传输。 */
   variationalFetch?: VariationalFetcher;
+  /** 测试替换 Hyperliquid 的行情、核对与下单传输。 */
+  hyperliquidFetch?: (url: string, init: RequestInit) => Promise<Response>;
   /** 测试替换 MEV 套利模块的节点传输（只在 config.mev 存在时有用）。 */
   mevOptions?: MevOptions;
   /** Deribit 期权 IV 监控（docs/options.md）；不给就不启。命令行入口默认开启。 */
@@ -386,7 +403,7 @@ export async function startService(options: StartOptions): Promise<ReturnType<ty
   catch (error) { closeLogs(); throw error; }
 }
 
-async function startWired({ config, configPath, secrets, dir, fetchImpl, connect, notifyFetch, port = config.port, socketPath, executionBuild, configBuild, marketClient, marketSocketPath, leaseWaitMs, importDir, modules, password, app, oilFetch, monitorFetch, variationalFetch, optionsFetch, optionsPreflightMs, optionsRetryMs, optionsAiRunner, optionsIv: optionsIvOptions, crossexOptions, ondoOptions, watchOptions, updateFetch, news: newsOptions, varScreener: varScreenerOptions, apyx: apyxOptions, dexSocketPath, mevOptions, asterWickOptions }: StartOptions & { marketClient?: MarketClient }, logs: ServiceLog | null, closeLogs: () => void): Promise<ReturnType<typeof runExecutor>> {
+async function startWired({ config, configPath, secrets, dir, fetchImpl, connect, notifyFetch, port = config.port, socketPath, executionBuild, configBuild, marketClient, marketSocketPath, leaseWaitMs, importDir, modules, password, app, oilFetch, monitorFetch, variationalFetch, hyperliquidFetch, optionsFetch, optionsPreflightMs, optionsRetryMs, optionsAiRunner, optionsIv: optionsIvOptions, crossexOptions, ondoOptions, watchOptions, updateFetch, news: newsOptions, varScreener: varScreenerOptions, apyx: apyxOptions, dexSocketPath, mevOptions, asterWickOptions }: StartOptions & { marketClient?: MarketClient }, logs: ServiceLog | null, closeLogs: () => void): Promise<ReturnType<typeof runExecutor>> {
   const updates = socketPath === undefined ? (await import('./update.ts')).createServiceUpdates(importDir, updateFetch) : undefined;
   // Bound to the password, so `install.sh --set-password` ends every session (sessions.ts).
   const sessions = openSessionStore({ file: join(dir, 'http-session'), epoch: sessionEpoch(password) });
@@ -456,9 +473,14 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
   let notifierRef: Notifier | null = null;
   const varFetch = variationalFetch ?? createVariationalFetch();
   const storedVar = store.db.prepare('SELECT account_id, credential_version FROM accounts WHERE venue = ? AND environment = ?').get('variational', 'mainnet') as { account_id: string; credential_version: number } | undefined;
-  const notifyVarRemovalBlocked = () => {
-    notifierRef?.notify('【原生跨所】已移除 Variational 会话，但该钱包仍有未结束任务，相关任务将转为人工处理', 'job-fault');
+  // 启动早期（通知通道建好之前）产生的「移除被占用」提醒先记日志并暂存，通道就绪后补发一次。
+  const earlyFaults: string[] = [];
+  const notifyJobFault = (text: string): void => {
+    if (notifierRef) { notifierRef.notify(text, 'job-fault'); return; }
+    process.stderr.write(`${text}\n`);
+    earlyFaults.push(text);
   };
+  const notifyVarRemovalBlocked = () => notifyJobFault('【原生跨所】已移除 Variational 会话，但该钱包仍有未结束任务，相关任务将转为人工处理');
   const variationalSession = createVariationalSession({
     dir,
     fetcher: varFetch,
@@ -491,6 +513,25 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
       } : null;
     },
   });
+  // Hyperliquid 下单账户（docs/native-spread.md《Hyperliquid 场所》）：私钥只在执行进程的数据目录与内存里。
+  const hyperliquidMarket = createHyperliquidMarket(hyperliquidFetch ? { fetchImpl: hyperliquidFetch } : {});
+  const hyperliquidRow = () => store.db.prepare('SELECT account_key, credential_version FROM accounts WHERE venue = ? AND environment = ?').get('hyperliquid', 'mainnet') as { account_key: string; credential_version: number } | undefined;
+  const hyperliquidAccount = createHyperliquidAccount({
+    dir,
+    verify: (key, signal) => verifyHyperliquidAgent(hyperliquidMarket.info, key, signal),
+    storedVersion: () => hyperliquidRow()?.credential_version ?? 0,
+    beforeChange: () => {
+      const current = executorRef ? hyperliquidRow() : undefined;
+      if (!current) return;
+      const busy = !!store.db.prepare('SELECT 1 FROM locks WHERE substr(resource, 1, ?) = ? LIMIT 1').get(current.account_key.length + 1, `${current.account_key}:`);
+      if (busy) throw new ContractError(409, 'account_busy', '该 Hyperliquid 账户有未结束任务，先完成核对再更换或移除账户');
+    },
+    onChange: target => {
+      if (executorRef) syncHyperliquidAccount(executorRef, target, () => notifyJobFault('【原生跨所】已移除 Hyperliquid 账户，但该账户仍有未结束任务，相关任务将转为人工处理'));
+    },
+    log: line => process.stderr.write(`${line}\n`),
+  });
+  const hlConnector = createHyperliquidConnector({ credentials: hyperliquidAccount.credentials, market: hyperliquidMarket, ...(hyperliquidFetch ? { fetchImpl: hyperliquidFetch } : {}) });
   let wiring: ServiceWiring;
   let oilRules: OilRulesRuntime | undefined;
   let asterWick: AsterWickManager | undefined;
@@ -501,10 +542,15 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
       ...(leaseWaitMs === undefined ? {} : { leaseWaitMs }),
       ...(oil ? { oil, getOilRules: () => oilRules } : {}),
       variationalConnector: varConnector,
-      enableNativeSpreads: Boolean(varDirectory || variationalSession.view().configured),
+      hyperliquidConnector: hlConnector,
+      enableNativeSpreads: Boolean(varDirectory || variationalSession.view().configured || hyperliquidAccount.view().configured),
       syncVariationalAccount: exec => {
         executorRef = exec;
         variationalSession.syncTradingAccount();
+      },
+      syncHyperliquidAccount: exec => {
+        executorRef = exec;
+        hyperliquidAccount.syncTradingAccount();
       },
       checkExternalNativeConflict: (symbol: string, venues: readonly Venue[]) => {
         if (!venues.includes('binance')) return;
@@ -691,6 +737,7 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
     for (const text of warnings) notifier.notify(`【配置未生效】${text}`, 'service-fault');
   } catch (error) { await closeBeforeRuntime(); throw error; }
   notifierRef = notifier;
+  for (const text of earlyFaults.splice(0)) notifier.notify(text, 'job-fault');
   // The host status reporter, health check, read-only tokens, feeds and modules follow below.
 
   // The heartbeat for the second server's main-watch; made once the run loop can say whether it is ready.
@@ -815,7 +862,8 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
     ...(oilFetch ?? monitorFetch ? { fetchImpl: oilFetch ?? monitorFetch } : {}),
     variationalFetch: varFetch,
     variationalSession,
-    connectors: [...(oil?.connectors ?? []), varConnector],
+    hyperliquidMarket,
+    connectors: [...(oil?.connectors ?? []), varConnector, hlConnector],
     accounts: () => (store.db.prepare('SELECT venue, environment, account_id, account_mode, credential_version FROM accounts WHERE environment = ?').all('mainnet') as unknown as {
       venue: Venue; environment: AccountBinding['environment']; account_id: string; account_mode: AccountBinding['accountMode']; credential_version: number;
     }[]).map(row => ({
@@ -831,6 +879,7 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
   const nativeFunding = createNativeSpreadFunding({
     ...(oilFetch ?? monitorFetch ? { fetchImpl: oilFetch ?? monitorFetch } : {}),
     variationalFetch: varFetch,
+    hyperliquidMarket,
     perpetualQuotes: () => monitor?.perpetual?.liveQuotes() ?? [],
     varScreenerDetail: base => varDirectory?.listingDetail(base) ?? null,
   });
@@ -881,12 +930,13 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
             tradingView: variationalSession.tradingView, update: variationalSession.update,
             refreshNow: variationalSession.refreshNow, remove: variationalSession.remove,
           },
+          hyperliquid: { view: hyperliquidAccount.view, update: hyperliquidAccount.update, remove: hyperliquidAccount.remove },
           nativeBases: () => varDirectory?.nativeBases(), details: nativeDetails, funding: nativeFunding,
           markSessionDisconnected: async () => asset?.markSharedVariationalDisconnected?.(),
         }),
       ),
       variationalSession: declareExecutorModule('executor', { run: 'required', beginStop: 'required' },
-        variationalSessionModule({ loop: variationalSession.loop, stop: variationalSession.stop }, moduleLog)),
+        variationalSessionModule({ loop: variationalSession.loop, stop: () => { variationalSession.stop(); hyperliquidAccount.stop(); } }, moduleLog)),
       monitor: declareExecutorModule('executor', {
         http: { key: 'monitor', fallbackOnly: true }, configKey: 'monitor', switchKey: 'monitor', shell: 'monitor',
         run: when(monitor), beginStop: when(monitor),
@@ -979,7 +1029,7 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
       feishuAlerts: { view: () => alertSettings.view(), save: (body: unknown) => alertSettings.save(body) },
       ...(logs ? { logs: (filter: 'all' | 'problems', before: number | null, limit: number) => logs.page({ filter, before, limit }) } : {}),
       dependencyHistory: query => dependencyHistory ? dependencyHistory.query(query) : unavailableHistory(dependencyHistoryError ?? '未打开', Date.now()),
-      rollbackPreview: createRollbackPreviewView({ configPath, dataDir: dir, nativeConfigured: () => executor.nativeConfigured(),
+      rollbackPreview: createRollbackPreviewView({ configPath, dataDir: dir, nativeConfigured: () => executor.nativeConfigured(), hyperliquidRegistered: () => hyperliquidRow() !== undefined,
         // The DEX service's private live-keys.json is intentionally not read here; that check reports unknown.
         ...(dex ? { scalpView: async (signal?: AbortSignal) => {
           const answer = await dex.forward.page({ method: 'GET', path: 'scalp', query: [], noFetch: true }, signal);

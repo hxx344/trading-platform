@@ -145,9 +145,11 @@ export interface RollbackSources {
   scalpView?: (signal?: AbortSignal) => Promise<unknown>;
   /** Existing executor configuration only; does not open the native rules database. */
   nativeConfigured?: () => boolean;
+  /** Whether the executor ledger still has a Hyperliquid account row; one indexed read, no rules database. */
+  hyperliquidRegistered?: () => boolean;
 }
 
-export async function readRollbackFacts({ configPath, dataDir, liveKeysFile, scalpView, nativeConfigured: readNativeConfigured }: RollbackSources, signal?: AbortSignal): Promise<RollbackFacts> {
+export async function readRollbackFacts({ configPath, dataDir, liveKeysFile, scalpView, nativeConfigured: readNativeConfigured, hyperliquidRegistered: readHyperliquidRegistered }: RollbackSources, signal?: AbortSignal): Promise<RollbackFacts> {
   const config = configPath === undefined ? null : readJsonObject(configPath);
   const secretsFile = config && typeof config.secretsFile === 'string' && isAbsolute(config.secretsFile) ? config.secretsFile : null;
   const secrets = secretsFile ? readJsonObject(secretsFile) : null;
@@ -163,9 +165,13 @@ export async function readRollbackFacts({ configPath, dataDir, liveKeysFile, sca
   if (readNativeConfigured) {
     try { nativeConfigured = readNativeConfigured(); } catch { nativeConfigured = null; }
   }
+  let hyperliquidRegistered: boolean | null = null;
+  if (readHyperliquidRegistered) {
+    try { hyperliquidRegistered = readHyperliquidRegistered(); } catch { hyperliquidRegistered = null; }
+  }
   return {
     config, secretKeys: secrets ? Object.keys(secrets) : null, dataFiles,
-    liveKeys: liveKeysFile === undefined ? null : readLiveKeysShape(liveKeysFile), scalp, nativeConfigured,
+    liveKeys: liveKeysFile === undefined ? null : readLiveKeysShape(liveKeysFile), scalp, nativeConfigured, hyperliquidRegistered,
   };
 }
 

@@ -4,6 +4,7 @@
 import { anySignal } from '../any-signal.mjs';
 import { VENUES, exactKeys, oneOf, reject, type Venue } from '../contracts.ts';
 import { exchange, type FetchLike } from '../live/http.ts';
+import { hyperliquidCoinOf, type HyperliquidMarket } from '../live/hyperliquid-market.ts';
 import { isDynamicNativeSymbol, knownEquityTickerOf, nativeBaseOf, nativeVenueSymbol, normalizeNativeSymbol } from '../live/native-symbols.ts';
 import { list, record } from '../live/values.ts';
 import { NATIVE_FUNDING_MAX_PAIRS } from '../native-contracts.ts';
@@ -31,6 +32,8 @@ export interface NativeSpreadFunding {
 export interface NativeSpreadFundingDeps {
   fetchImpl?: FetchLike;
   variationalFetch: VariationalFetcher;
+  /** Hyperliquid 的公开行情读取；不给时 Hyperliquid 腿没有资金费。 */
+  hyperliquidMarket?: Pick<HyperliquidMarket, 'contract'>;
   perpetualQuotes?: () => readonly PerpetualQuoteSnapshot[];
   varScreenerDetail?: (base: string) => VarListingDetail | null;
   now?: () => number;
@@ -152,6 +155,13 @@ export function createNativeSpreadFunding(deps: NativeSpreadFundingDeps) {
     return { ...fundingNumbers(finiteNumber(row.fundingRate), hours ?? 8), nextAt: settleAt ?? followingAt, source: 'rest' };
   }
 
+  /** Hyperliquid 每小时结算一次，费率取合约上下文里的当前值；下次结算在下一个整点。 */
+  async function readHyperliquid(symbol: string, signal: AbortSignal): Promise<LegFundingDetail> {
+    if (!deps.hyperliquidMarket || !hyperliquidCoinOf(symbol)) return NO_FUNDING;
+    const contract = await deps.hyperliquidMarket.contract(symbol, anySignal([signal], timeoutMs), 30_000);
+    return { ...fundingNumbers(contract.fundingRate === null ? null : finiteNumber(contract.fundingRate), 1), nextAt: (Math.floor(now() / 3_600_000) + 1) * 3_600_000, source: 'rest' };
+  }
+
   function intervalHoursOf(seconds: number | null | undefined): number {
     return seconds !== null && seconds !== undefined && seconds >= 60 && seconds <= 86_400 ? Math.round((seconds / 3600) * 1000) / 1000 : 1;
   }
@@ -196,6 +206,7 @@ export function createNativeSpreadFunding(deps: NativeSpreadFundingDeps) {
     let funding: LegFundingDetail;
     try {
       if (venue === 'variational') funding = await readVariational(base, signal);
+      else if (venue === 'hyperliquid') funding = await readHyperliquid(symbol, signal);
       else {
         const venueSymbol = nativeVenueSymbol(venue, symbol);
         funding = monitorFunding(venue, venueSymbol, base) ?? await readCex(venue, venueSymbol, signal);

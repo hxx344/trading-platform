@@ -263,7 +263,8 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
     if (rule.phase === 'review') return;
     const action: Action = rule.phase === 'holding' ? 'close' : 'open', spec = rule.ticket.automation;
     const continuous = action === 'open' && strategy.needsContinuity;
-    if (rule.ticket.longVenue === 'variational' || rule.ticket.shortVenue === 'variational') {
+    // Variational 的询价与 Hyperliquid 的盘口都是逐次 REST 读取，按同一间隔节流。
+    if ([rule.ticket.longVenue, rule.ticket.shortVenue].some(venue => venue === 'variational' || venue === 'hyperliquid')) {
       const currentAt = { wallAt: hooks.now(), monotonicAt: monotonicNow() };
       const prevAt = lastVarPollAt.get(rule.id);
       if (prevAt) {

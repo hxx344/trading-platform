@@ -19,8 +19,11 @@ const discovered = UNIT_PATTERNS.flatMap(pattern => globSync(pattern, { cwd: roo
 const files = [...new Set(discovered.map(file => file.split(sep).join('/')))].sort();
 const executorModulesTest = 'test/executor-modules.test.ts';
 
-function testArgs(testFiles: readonly string[], extra: readonly string[] = [], timingsOut?: string): string[] {
+function testArgs(testFiles: readonly string[], extra: readonly string[] = [], timingsOut?: string, concurrency?: number): string[] {
   const args = ['--test', '--test-reporter=dot'];
+  if (concurrency && !extra.some(arg => arg.startsWith('--test-concurrency'))) {
+    args.push(`--test-concurrency=${concurrency}`);
+  }
   if (timingsOut) {
     args.push('--test-reporter-destination=stdout', `--test-reporter=${timingReporterUrl}`, `--test-reporter-destination=${timingsOut}`);
   }
@@ -28,6 +31,19 @@ function testArgs(testFiles: readonly string[], extra: readonly string[] = [], t
   // It still has its own OS process. See https://github.com/nodejs/node/issues/64061.
   if (!extra.length && testFiles.length === 1 && testFiles[0] === executorModulesTest) args.push('--test-isolation=none');
   return [...args, ...extra, ...testFiles];
+}
+
+function parseConcurrency(raw = process.env.TP_TEST_CONCURRENCY): number | undefined {
+  if (!raw) return undefined;
+  const n = Number(raw);
+  return Number.isInteger(n) && n >= 1 && n <= 16 ? n : undefined;
+}
+
+export function orderUnitFiles(all: readonly string[], durations: Record<string, number>): string[] {
+  const known = all.map(file => durations[file]).filter((ms): ms is number => typeof ms === 'number' && Number.isFinite(ms) && ms >= 0).sort((a, b) => a - b);
+  const fallback = known.length ? known[Math.floor(known.length / 2)] : 1;
+  const weight = (file: string) => { const ms = durations[file]; return typeof ms === 'number' && Number.isFinite(ms) && ms >= 0 ? ms : fallback; };
+  return [...all].sort((a, b) => weight(b) - weight(a) || (a < b ? -1 : a > b ? 1 : 0));
 }
 
 export function shardFiles(all: readonly string[], durations: Record<string, number>, index: number, total: number): string[] {
@@ -43,7 +59,7 @@ export function shardFiles(all: readonly string[], durations: Record<string, num
     load[target] += weight(file);
     if (target === index - 1) picked.push(file);
   }
-  return picked.sort();
+  return picked;
 }
 
 function parseDurationMap(filePath: string, quietMissing = false): Record<string, number> {
@@ -100,38 +116,70 @@ if (import.meta.main) {
   if (process.argv[2] === '--measure') {
     await measure();
   } else {
-    let selected = files;
+    const durations = readDurations();
+    let selected = orderUnitFiles(files, durations);
     const shard = process.env.TEST_SHARD;
     if (shard) {
       const match = /^(\d+)\/(\d+)$/.exec(shard);
       const index = Number(match?.[1]), total = Number(match?.[2]);
       if (!match || index < 1 || index > total) { process.stderr.write(`TEST_SHARD 须形如 1/8，收到 ${shard}\n`); process.exit(2); }
-      selected = shardFiles(files, readDurations(), index, total);
+      selected = shardFiles(files, durations, index, total);
       process.stderr.write(`分片 ${shard}：${selected.length} / ${files.length} 个文件\n`);
       // node --test with no files would fall back to its own default patterns.
       if (!selected.length) process.exit(0);
     }
     const extra = process.argv.slice(2);
     const timingsOut = !extra.length ? process.env.TEST_TIMINGS_OUT : undefined;
+    const configuredConcurrency = parseConcurrency();
     // Explicit runner options such as --watch and --test-shard apply to the whole selection.
-    const groups = extra.length ? [selected] : [selected.filter(file => file !== executorModulesTest), selected.filter(file => file === executorModulesTest)];
+    const mainGroup = extra.length ? selected : selected.filter(file => file !== executorModulesTest);
+    const hasIsolatedExecutor = !extra.length && selected.includes(executorModulesTest);
     let exitCode = 0;
     const collected: Record<string, number> = {};
     const tempDir = timingsOut ? mkdtempSync(join(tmpdir(), 'tp-test-timings-')) : undefined;
     try {
-      for (const [idx, group] of groups.entries()) {
-        if (!group.length) continue;
-        const isIsolatedExecutor = !extra.length && group.length === 1 && group[0] === executorModulesTest;
-        const groupTimings = tempDir && !isIsolatedExecutor ? join(tempDir, `group-${idx}.json`) : undefined;
-        const started = performance.now();
-        const run = spawnSync(process.execPath, testArgs(group, extra, groupTimings), { cwd: root, stdio: 'inherit' });
-        const elapsed = Math.max(1, Math.round(performance.now() - started));
-        if (run.status === null) process.stderr.write(`node --test 未正常结束：${run.error?.message ?? `信号 ${run.signal}`}\n`);
-        exitCode ||= run.status ?? 1;
-        if (isIsolatedExecutor && run.status === 0 && timingsOut) {
-          collected[executorModulesTest] = elapsed;
-        } else if (groupTimings && existsSync(groupTimings)) {
-          Object.assign(collected, parseDurationMap(groupTimings, true));
+      if (hasIsolatedExecutor && mainGroup.length) {
+        const groupTimings = tempDir ? join(tempDir, 'group-0.json') : undefined;
+        const mainConcurrency = configuredConcurrency ? Math.max(1, configuredConcurrency - 1) : undefined;
+        const runChild = (args: string[], buffered: boolean) => new Promise<{ code: number | null; signal: NodeJS.Signals | null; error?: Error; elapsed: number; stdout: Buffer[]; stderr: Buffer[] }>(resolve => {
+          const started = performance.now();
+          const stdout: Buffer[] = [], stderr: Buffer[] = [];
+          const child = spawn(process.execPath, args, { cwd: root, stdio: buffered ? ['ignore', 'pipe', 'pipe'] : 'inherit' });
+          if (buffered) {
+            child.stdout?.on('data', chunk => stdout.push(Buffer.from(chunk)));
+            child.stderr?.on('data', chunk => stderr.push(Buffer.from(chunk)));
+          }
+          child.once('error', error => resolve({ code: null, signal: null, error, elapsed: Math.max(1, Math.round(performance.now() - started)), stdout, stderr }));
+          child.once('close', (code, signal) => resolve({ code, signal, elapsed: Math.max(1, Math.round(performance.now() - started)), stdout, stderr }));
+        });
+        const [mainRes, execRes] = await Promise.all([
+          runChild(testArgs(mainGroup, extra, groupTimings, mainConcurrency), false),
+          runChild(testArgs([executorModulesTest]), true),
+        ]);
+        if (execRes.stdout.length) process.stdout.write(Buffer.concat(execRes.stdout));
+        if (execRes.stderr.length) process.stderr.write(Buffer.concat(execRes.stderr));
+        for (const res of [mainRes, execRes]) {
+          if (res.code === null) process.stderr.write(`node --test 未正常结束：${res.error?.message ?? `信号 ${res.signal}`}\n`);
+          exitCode ||= res.code ?? 1;
+        }
+        if (execRes.code === 0 && timingsOut) collected[executorModulesTest] = execRes.elapsed;
+        if (groupTimings && existsSync(groupTimings)) Object.assign(collected, parseDurationMap(groupTimings, true));
+      } else {
+        const groups = hasIsolatedExecutor ? [[executorModulesTest]] : [mainGroup];
+        for (const [idx, group] of groups.entries()) {
+          if (!group.length) continue;
+          const isIsolatedExecutor = !extra.length && group.length === 1 && group[0] === executorModulesTest;
+          const groupTimings = tempDir && !isIsolatedExecutor ? join(tempDir, `group-${idx}.json`) : undefined;
+          const started = performance.now();
+          const run = spawnSync(process.execPath, testArgs(group, extra, groupTimings, isIsolatedExecutor ? undefined : configuredConcurrency), { cwd: root, stdio: 'inherit' });
+          const elapsed = Math.max(1, Math.round(performance.now() - started));
+          if (run.status === null) process.stderr.write(`node --test 未正常结束：${run.error?.message ?? `信号 ${run.signal}`}\n`);
+          exitCode ||= run.status ?? 1;
+          if (isIsolatedExecutor && run.status === 0 && timingsOut) {
+            collected[executorModulesTest] = elapsed;
+          } else if (groupTimings && existsSync(groupTimings)) {
+            Object.assign(collected, parseDurationMap(groupTimings, true));
+          }
         }
       }
       if (timingsOut && Object.keys(collected).length) {

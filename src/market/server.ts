@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { FRAME_LIMIT, HEARTBEAT_MS, INPUT_LIMIT, INSTANCE_HEADER, MARKET_PATH, MarketError, OPERATION_NAME, OUTPUT_LIMIT, RPC_TIMEOUT_MS, type MarketOperations } from './protocol.ts';
 import { anySignal } from '../any-signal.mjs';
@@ -92,9 +93,20 @@ export function createMarketServer(groups: Readonly<Record<string, MarketOperati
   });
   server.requestTimeout = 20_000;
   server.headersTimeout = 10_000;
-  return { server, close() {
-    if (stopped.signal.aborted) return;
-    stopped.abort(); server.close(); server.closeAllConnections();
-    for (const group of new Set(Object.values(groups))) group.close?.();
-  } };
+  let closing: Promise<void> | null = null;
+  return {
+    server,
+    close() {
+      if (closing) return closing;
+      const serverClosed = server.listening ? once(server, 'close').then(() => undefined) : Promise.resolve();
+      stopped.abort(); server.close(); server.closeAllConnections();
+      const pending: Promise<unknown>[] = [serverClosed];
+      for (const group of new Set(Object.values(groups))) {
+        const result = group.close?.();
+        if (result && typeof (result as Promise<unknown>).then === 'function') pending.push(result);
+      }
+      closing = Promise.allSettled(pending).then(() => undefined);
+      return closing;
+    },
+  };
 }

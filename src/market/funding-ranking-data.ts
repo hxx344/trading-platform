@@ -53,6 +53,10 @@ export function createFundingRankingData({ feed, directory, now = Date.now, log 
       if (last && at >= last.generatedAt && at - last.generatedAt <= CHECKPOINT_MAX_AGE_MS) return { ...last, status: 'snapshot' };
       return current;
     },
-    close() { closed = true; release(); },
+    close() {
+      closed = true;
+      release();
+      return writing ? writing.catch(() => {}) : undefined;
+    },
   };
 }

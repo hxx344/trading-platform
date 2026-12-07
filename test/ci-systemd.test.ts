@@ -12,7 +12,7 @@ test('main reuses successful real service steps only for the same repository, an
   const dir = mkdtempDisposableSync(join(tmpdir(), 'tp-ci-plan-'));
   t.after(() => dir.remove());
   const repo = 'owner/platform', sha = 'a'.repeat(40);
-  const cases = ['migration', 'dex-keys', 'components', 'execution', 'port', 'topology', 'downgrade', 'dex-handoff', 'reconcile'];
+  const cases = ['port', 'downgrade', 'dex-handoff', 'execution', 'components', 'topology', 'migration', 'dex-keys', 'reconcile'];
   const candidate = { id: 97, run_attempt: 2, event: 'workflow_dispatch', status: 'completed', conclusion: 'success', head_sha: sha,
     path: '.github/workflows/ci.yml', repository: { full_name: repo }, head_repository: { full_name: repo } };
   const job = (name: string, runtime = 'ubuntu24/X64/255.4-1ubuntu8.12', commit = sha) => ({ name: `platform-systemd (${name})`, run_id: 97, run_attempt: 2, head_sha: commit,

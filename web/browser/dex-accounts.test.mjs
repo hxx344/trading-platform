@@ -27,7 +27,7 @@ test('DEX 账户页在其他场所超过 200 条时仍展示所选场所的成�
   const site = await serve(t, () => ({ views: { varlighter: localDexForward(varLighterViews({ engine, error: null })) } }));
   const browser = await launchBrowser();
   try {
-    for (const size of [viewport, mobile]) {
+    await Promise.all([viewport, mobile].map(async size => {
       const page = await openPage(t, browser, site, size);
       await page.route('**/*', route => new URL(route.request().url()).origin === site.origin ? route.continue() : route.abort());
       await page.goto(site.origin + '/#/varlighter/accounts');
@@ -51,6 +51,6 @@ test('DEX 账户页在其他场所超过 200 条时仍展示所选场所的成�
       await records.getByRole('button', { name: '资金费记录（200）' }).waitFor();
       assert.equal(await records.locator('tbody tr').count(), 200);
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
-    }
+    }));
   } finally { await browser.close(); }
 });

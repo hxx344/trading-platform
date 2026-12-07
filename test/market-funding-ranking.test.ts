@@ -446,3 +446,38 @@ test('损坏或过期的私有检查点冷启动后重新采集', async () => {
     assert.equal(log.length, 1);
   } finally { await rm(directory, { recursive: true, force: true }); }
 });
+
+test('createMarketServer().close() 幂等并等待资金费排行在途检查点落盘完成', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'tp-funding-close-flush-'));
+  const socketPath = process.platform === 'win32'
+    ? `\\\\.\\pipe\\tp-funding-close-${randomUUID()}`
+    : join(directory, 'market.sock');
+  const feed = {
+    read: () => [{
+      id: 'binance', name: 'Binance', online: true, failed: false,
+      contracts: [{
+        market: { symbol: 'AUSDT', quoteCurrency: 'USDT' },
+        quote: rankingQuote('AUSDT', 0.0002, 8, NOW),
+        observation: { sourceAt: NOW, receivedAt: NOW, transport: 'ws' as const, connected: true },
+      }],
+    }],
+    retain: () => () => {},
+  };
+  const fundingRanking = createFundingRankingData({ feed, directory, now: () => NOW, log: quiet });
+  const service = createMarketServer({ fundingRanking }, 'ranking-close');
+  try {
+    service.server.listen(socketPath);
+    await once(service.server, 'listening');
+    const result = await fundingRanking.call(FUNDING_RANKING_OPERATION, null, new AbortController().signal);
+    assert.equal((result as { rows: unknown[] }).rows.length, 1);
+    const first = service.close();
+    const second = service.close();
+    assert.strictEqual(first, second, '重复调用 service.close() 应复用同一次关闭承诺');
+    await first;
+    const saved = JSON.parse(await readFile(join(directory, checkpointName), 'utf8')) as { rows: { symbol: string }[] };
+    assert.equal(saved.rows[0]?.symbol, 'AUSDT');
+  } finally {
+    await service.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { after, before, test } from 'node:test';
+import { after, before, describe, test } from 'node:test';
 import { writeFileSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { loadWebApp } from '../../src/web-assets.ts';
@@ -71,19 +71,23 @@ async function firstScreen(page, site, dataset, cache, encoding) {
   return record;
 }
 
+describe('loading', { concurrency: 2 }, () => {
 test('#68 生产构建分空/非空数据，三次冷开、一次暖开与 identity；首轮 API 和分块预算', async t => {
   const report = { ...buildInfo(browser), runs: [] };
-  for (const dataset of ['empty', 'nonempty']) {
+  const [emptyRuns, nonemptyRuns] = await Promise.all(['empty', 'nonempty'].map(async dataset => {
+    const runs = [];
     const site = await loadingSite(t, dataset);
     for (let i = 0; i < 4; i++) {
       // Separate contexts empty the HTTP cache. A second navigation in the third context measures warm cache.
       const page = await openPage(t, browser, site);
       await instrument(page);
-      report.runs.push(await firstScreen(page, site, dataset, 'cold', i === 3 ? 'identity' : 'gzip'));
-      if (i === 2) report.runs.push(await firstScreen(page, site, dataset, 'warm', 'gzip'));
+      runs.push(await firstScreen(page, site, dataset, 'cold', i === 3 ? 'identity' : 'gzip'));
+      if (i === 2) runs.push(await firstScreen(page, site, dataset, 'warm', 'gzip'));
       await page.close();
     }
-  }
+    return runs;
+  }));
+  report.runs.push(...emptyRuns, ...nonemptyRuns);
   const requested = new Set(report.runs.flatMap(run => run.chunks.map(chunk => chunk.name)));
   const jsAssets = [...loadWebApp(process.env.TP_WEB_TEST_DIST).assets]
     .filter(([name]) => name.endsWith('.js'));
@@ -195,4 +199,5 @@ test('#68 只读快讯的 ETag 实际 304 命中率', async t => {
   statuses.push(await read(), await read());
   t.diagnostic(JSON.stringify({ dataset: 'nonempty', transport: 'public-token-etag', ...statusRates(statuses) }));
   assert.deepEqual(statuses, [304, 200, 304]);
+});
 });

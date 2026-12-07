@@ -9,9 +9,11 @@ import { loadWebApp } from '../../src/web-assets.ts';
 export const viewport = { width: 1280, height: 800 };
 export const mobile = { width: 390, height: 844 };
 
-export const launchBrowser = () => chromium.launch(process.env.CHROME_PATH
-  ? { executablePath: process.env.CHROME_PATH }
-  : { channel: 'chrome' });
+export const launchBrowser = () => process.env.TP_BROWSER_WS_ENDPOINT
+  ? chromium.connect(process.env.TP_BROWSER_WS_ENDPOINT)
+  : chromium.launch(process.env.CHROME_PATH
+    ? { executablePath: process.env.CHROME_PATH }
+    : { channel: 'chrome' });
 
 /** The packaged page, real login and HTTP router, bound to loopback on a free port. */
 export async function serve(t, options = () => ({}), harnessOptions) {
@@ -38,8 +40,11 @@ export async function serve(t, options = () => ({}), harnessOptions) {
   return { origin, login, server };
 }
 
-export async function openPage(t, browser, site, size = viewport) {
-  const context = await browser.newContext({ viewport: size, reducedMotion: 'reduce' });
+export async function openPage(t, browser, site, size = viewport, options = {}) {
+  const context = await browser.newContext({
+    viewport: size, reducedMotion: 'reduce',
+    ...(options.extraHTTPHeaders ? { extraHTTPHeaders: options.extraHTTPHeaders } : {}),
+  });
   const page = await context.newPage();
   const errors = [];
   page.on('pageerror', error => errors.push(error.message));

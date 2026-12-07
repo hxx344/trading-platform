@@ -4,7 +4,7 @@ import { randomBytes } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { after, before, test } from 'node:test';
+import { after, before, describe, test } from 'node:test';
 import { setTimeout as pause } from 'node:timers/promises';
 import { DEFAULT_MIDDLE_TOKENS, FACTORIES, KIND_V3, USDC, WETH } from '../../src/mev/chain.ts';
 import { addressOf } from '../../src/mev/codec.ts';
@@ -39,6 +39,7 @@ async function checkLayout(page, label) {
   assert.equal(metrics.overflow, 0, `${label}: 出现横向溢出 ${metrics.overflow}px`);
 }
 
+describe('mev', { concurrency: 2 }, () => {
 test('MEV 以太坊主网远端 Worker 双平面页：五页签渲染、PBS 参数保存与 1280/390 零溢出零 CSP', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'tp-web-mev-'));
   const workerDir = join(dir, 'worker');
@@ -204,4 +205,5 @@ test('MEV 远端未连通与本地启用向导页：零私钥泄漏、390px 零�
   await pSetup.getByText('展开完整节点与 Worker 部署指南').first().click();
   await pSetup.getByText('sudo bash install-mev-worker.sh').first().waitFor();
   await checkLayout(pSetup, 'mobile-390:local-setup');
+});
 });

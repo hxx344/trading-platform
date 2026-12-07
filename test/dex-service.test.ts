@@ -1,9 +1,11 @@
 // DEX 价差独立服务（docs/dexspread.md 第 11 节）：token 序号与租约、崩溃记录、执行面推送与转发的失败语义、库复制工具、执行面不导入 varlighter。
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { closeSync, globSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer as createHttpServer, request as requestHttp } from 'node:http';
-import { createServer, type AddressInfo } from 'node:net';
+import { createServer, type AddressInfo, type Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -413,4 +415,83 @@ test('DEX IPC page 透传 noFetch 且拒绝非布尔 noFetch', async t => {
   assert.equal('noFetch' in seen!, false);
   const bad = await client.page({ method: 'GET', path: 'lead', query: [], noFetch: 'yes' as unknown as boolean });
   assert.equal(bad.status, 404);
+});
+
+test('startDex().stop() 幂等复用同一次停服承诺并在完成后释放数据库与监听', async t => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'dex-stop-idempotent-'));
+  const dex = startDex({ socket: socketIn(dir, 'dex'), stateDir: dir, build: 'test', options: offline, log: () => {} });
+  t.after(async () => { await dex.stop(); rmSync(dir, { recursive: true, force: true }); });
+  await dex.ready;
+  const first = dex.stop();
+  const second = dex.stop();
+  assert.strictEqual(first, second, '并发重复调用 stop() 必须共享同一个停服承诺，避免在关库前提前返回');
+  await Promise.all([first, second]);
+  // 停服完成后应可立即独占打开并读写数据库，无残留锁。
+  const db = new DatabaseSync(path.join(dir, DB_FILE));
+  try {
+    assert.ok(db.prepare('SELECT count(*) AS n FROM sqlite_master').get());
+  } finally {
+    db.close();
+  }
+});
+
+test('DEX 与行情 CLI 进程在存在 CONNECTING 态 WebSocket 时收到 SIGTERM 迅速退出且不损库，监听失败也迅速返回 1', { skip: process.platform === 'win32' }, async t => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'dex-market-sigterm-'));
+  const sockets = new Set<Socket>();
+  const blackhole = createServer(socket => { sockets.add(socket); socket.once('close', () => sockets.delete(socket)); });
+  blackhole.listen(0, '127.0.0.1');
+  await once(blackhole, 'listening');
+  const { port } = blackhole.address() as AddressInfo;
+  t.after(async () => {
+    for (const socket of sockets) socket.destroy();
+    blackhole.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const preload = 'data:text/javascript,' + encodeURIComponent(
+    `const ws = new WebSocket('ws://127.0.0.1:${port}/ws'); ws.addEventListener('error', () => {});`
+    + `process.on('SIGTERM', () => { try { ws.close(); } catch {} });`,
+  );
+
+  async function verifySigterm(entry: string, args: string[], readyText: string) {
+    const child = spawn(process.execPath, ['--import', preload, entry, ...args], { cwd: root, stdio: ['ignore', 'pipe', 'pipe'] });
+    t.after(() => { if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL'); });
+    let stdout = '', stderr = '';
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`启动超时：${stdout} ${stderr}`)), 10_000);
+      child.stdout.on('data', chunk => {
+        stdout += String(chunk);
+        if (stdout.includes(readyText)) { clearTimeout(timer); resolve(); }
+      });
+      child.stderr.on('data', chunk => { stderr += String(chunk); });
+      child.once('exit', (code, signal) => { clearTimeout(timer); reject(new Error(`启动前退出 code=${code} signal=${signal} ${stderr}`)); });
+    });
+    const started = performance.now();
+    child.kill('SIGTERM');
+    const [code, signal] = await once(child, 'exit') as [number | null, NodeJS.Signals | null];
+    const elapsed = performance.now() - started;
+    assert.equal(code, 0, `${entry} SIGTERM 应以 0 退出，stderr=${stderr}`);
+    assert.equal(signal, null);
+    assert.ok(elapsed < 3_000, `${entry} SIGTERM 耗时 ${Math.round(elapsed)}ms，不应被 CONNECTING WebSocket 拖满 10s`);
+  }
+
+  const dexState = path.join(dir, 'dex-state');
+  mkdirSync(dexState);
+  await verifySigterm('src/dex/main.ts', ['--socket', path.join(dir, 'dex.sock'), '--state-dir', dexState], 'DEX 价差服务已就绪');
+  const db = new DatabaseSync(path.join(dexState, DB_FILE));
+  try {
+    assert.ok(db.prepare('SELECT count(*) AS n FROM sqlite_master').get());
+  } finally {
+    db.close();
+  }
+
+  await verifySigterm('src/market/main.ts', ['--socket', path.join(dir, 'market.sock')], '公开行情服务已就绪');
+
+  // 失败路径：监听到不存在的目录时迅速以退出码 1 结束，不被 CONNECTING WebSocket 拖住 10 秒。
+  const failStarted = performance.now();
+  const badDex = spawn(process.execPath, ['--import', preload, 'src/dex/main.ts', '--socket', path.join(dir, 'missing', 'dex.sock'), '--state-dir', dexState], {
+    cwd: root, stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  const [failCode] = await once(badDex, 'exit') as [number | null];
+  assert.equal(failCode, 1);
+  assert.ok(performance.now() - failStarted < 4_000, 'DEX 监听失败时也应迅速以 1 退出');
 });

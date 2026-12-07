@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { after, before, test } from 'node:test';
+import { after, before, describe, test } from 'node:test';
 import { createHynixMarket } from '../../src/hynix/market.ts';
 import { DEFAULT_BALANCE_SETTINGS } from '../../src/hynix/balance.ts';
 import { hynixViews, openHynixBalance } from '../../src/service/oil.ts';
@@ -35,6 +35,7 @@ async function desk(t, size) {
   return { page, views, market, exchange };
 }
 
+describe('hynix', { concurrency: 2 }, () => {
 test('#57 阈值保存作废早发的状态读取，保留继续输入的草稿；保存失败和卸载', async t => {
   const { page, views } = await desk(t, mobile);
   const read = '**/api/hynix/state', write = '**/api/hynix/balance/settings';
@@ -231,4 +232,5 @@ test('#57 原编号待核对时，替换确认中的新预览仍随持仓变化�
   assert.equal(sent.length, 1);
   assert.notEqual(sent[0].requestId, original.requestId);
   assert.deepEqual(await page.evaluate(key => JSON.parse(sessionStorage.getItem(key)), key), [{ ...original, retained: true }]);
+});
 });

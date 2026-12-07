@@ -4917,6 +4917,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
           orderBencher.idle(),
           'idle' in leadTester ? leadTester.idle() : Promise.resolve(),
           recording.close(),
+          ...(replayWorker ? [replayWorker.terminate()] : []),
           ...[...historyWorkers].map(w => w.terminate()),
         ]);
         historyWorkers.clear();

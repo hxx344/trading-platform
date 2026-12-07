@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { after, before, test } from 'node:test';
+import { after, before, describe, test } from 'node:test';
 import { openSessionStore } from '../../src/sessions.ts';
 import { freeze, json, launchBrowser, mobile, nextRequest, openPage, serve, viewport, visibleText } from './fixture.mjs';
 
@@ -18,6 +18,7 @@ async function logout(page, all) {
   return panel;
 }
 
+describe('session', { concurrency: 2 }, () => {
 for (const all of [false, true]) for (const first401 of [true, false]) {
   const size = all === first401 ? mobile : viewport;
   test('#85 ' + (all ? '全部' : '单会话') + '注销未落盘，轮询 401 ' + (first401 ? '先到' : '后到') + '，键盘 ' + size.width, async t => {
@@ -94,4 +95,5 @@ test('#85 普通网络失败可重试，注销请求 401 显示会话过期', as
   await logout(page, false);
   await visibleText(panel.getByRole('alert'), /替身会话已失效/);
   await page.getByText(/会话已失效，请刷新页面重新登录/).waitFor();
+});
 });

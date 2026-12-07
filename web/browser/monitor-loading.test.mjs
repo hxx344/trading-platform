@@ -51,7 +51,8 @@ async function waitForMarketContent(page, market, dataset) {
 }
 
 test('#68 六个行情页签分别测首次和再次进入；异动 200/204 都续期', async t => {
-  for (const dataset of ['empty', 'nonempty']) {
+  const info = buildInfo(browser);
+  const results = await Promise.all(['empty', 'nonempty'].map(async dataset => {
     const views = [], switches = [];
     const site = await serve(t, async h => {
       const venues = fakeAnthropicVenues();
@@ -103,7 +104,8 @@ test('#68 六个行情页签分别测首次和再次进入；异动 200/204 都�
     await unchanged.finished();
     assert.ok(views.filter(x => x.name === 'moves').length > from);
     assert.ok(!requests.slice(monitorStart).some(path => path.startsWith('/api/state')));
-    t.diagnostic(JSON.stringify({ ...buildInfo(browser), dataset, switches, views }));
     await page.close();
-  }
+    return { ...info, dataset, switches, views };
+  }));
+  for (const row of results) t.diagnostic(JSON.stringify(row));
 });

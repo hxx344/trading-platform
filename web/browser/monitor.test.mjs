@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { after, before, test } from 'node:test';
+import { after, before, describe, test } from 'node:test';
 import { shellMarkets } from '../../src/shell-view.ts';
 import { freeze, hash, json, lateReply, launchBrowser, nextRequest, openPage, serve, visibleText } from './fixture.mjs';
 
@@ -40,6 +40,7 @@ async function monitor(t, initial = { oil: control(1) }, news = false) {
   return { page, model, calls, tick, checking, mark };
 }
 
+describe('monitor', { concurrency: 2 }, () => {
 test('#67 完整行情或导航先换代都卸载旧报价；旧写确认和旧报价迟到', async t => {
   const { page, model, tick, checking, mark } = await monitor(t);
   await visibleText(mark, /91\.11/);
@@ -161,4 +162,5 @@ test('#67 注册表每个市场的开关只有在完整状态与导航代次一�
     await tick('/api/shell', 2_000);
     await page.getByRole('switch', { checked: false }).waitFor();
   }
+});
 });

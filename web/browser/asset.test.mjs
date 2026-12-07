@@ -1,16 +1,16 @@
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
-import { after, before, test } from 'node:test';
+import { after, before, describe, test } from 'node:test';
 import { ASSET_DB_FILE } from '../../src/asset/db.ts';
 import { importLedger } from '../../src/asset/import.ts';
 import { createAssetStore } from '../../src/asset/store.ts';
 import { OWNER, writeWorkbenchLedger } from '../../test/asset-fixture.ts';
 import { freeze, hidden, json, lateReply, launchBrowser, nextRequest, openPage, serve, visibleText } from './fixture.mjs';
-import { strictServer } from './strict-server.mjs';
+import { openStrictServer } from './strict-server.mjs';
 
-let browser;
-before(async () => { browser = await launchBrowser(); });
-after(() => browser?.close());
+let browser, strict;
+before(async () => { [browser, strict] = await Promise.all([launchBrowser(), openStrictServer()]); });
+after(async () => { await Promise.allSettled([browser?.close(), strict?.close()]); });
 
 async function ledgerPage(t, breakChunk = false) {
   let personal = false;
@@ -37,8 +37,8 @@ async function ledgerPage(t, breakChunk = false) {
       },
     } } };
   });
-  const url = await strictServer(t, site.origin);
-  const page = await openPage(t, browser, site);
+  const { url, extraHTTPHeaders } = strict.bind(t, site.origin);
+  const page = await openPage(t, browser, site, undefined, { extraHTTPHeaders });
   await freeze(page);
   await page.goto(url + '?page=asset');
   const open = page.getByRole('button', { name: '导入原表数据' });
@@ -49,6 +49,7 @@ async function ledgerPage(t, breakChunk = false) {
   return { page, calls, panel, open, personal: value => { personal = value; } };
 }
 
+describe('asset', { concurrency: 2 }, () => {
 test('#62 连选文件时忽略迟到的文件读取及服务端预览，只导入最后一份', async t => {
   const { page, panel, calls } = await ledgerPage(t);
   const input = panel.getByLabel(/原表导入文件/), apply = panel.getByRole('button', { name: /导入并保留已有修改|正在处理/ });
@@ -203,4 +204,5 @@ test('#62 坏预览和超时不重读账本，可重选同一文件；应用撤�
   await visibleText(page.locator('.page-footer'), /源自《资产统计.xlsx》/);
   assert.equal(calls.apply, 1);
   assert.equal(await panel.count(), 0);
+});
 });

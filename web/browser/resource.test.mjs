@@ -1,17 +1,18 @@
 import assert from 'node:assert/strict';
-import { after, before, test } from 'node:test';
+import { after, before, describe, test } from 'node:test';
 import { BACKGROUND_SILENCE_MS } from '../src/update-view.ts';
 import { freeze, hidden, json, launchBrowser, openPage, serve, visibleText } from './fixture.mjs';
-import { strictServer } from './strict-server.mjs';
+import { openStrictServer } from './strict-server.mjs';
 
-let browser;
-before(async () => { browser = await launchBrowser(); });
-after(() => browser?.close());
+let browser, strict;
+before(async () => { [browser, strict] = await Promise.all([launchBrowser(), openStrictServer()]); });
+after(async () => { await Promise.allSettled([browser?.close(), strict?.close()]); });
 
+describe('resource', { concurrency: 2 }, () => {
 test('#66 StrictMode 相同资源共用轮询；隐藏时按最新策略重新订阅、401 和卸载停止', async t => {
   const site = await serve(t);
-  const url = await strictServer(t, site.origin);
-  const page = await openPage(t, browser, site);
+  const { url, extraHTTPHeaders } = strict.bind(t, site.origin);
+  const page = await openPage(t, browser, site, undefined, { extraHTTPHeaders });
   await freeze(page);
   const calls = [];
   let status = 200;
@@ -77,8 +78,8 @@ test('#66 StrictMode 相同资源共用轮询；隐藏时按最新策略重新�
 
 test('#66 更新观察者后台失败超过十分钟停读，返回前台恢复', async t => {
   const site = await serve(t);
-  const url = await strictServer(t, site.origin);
-  const page = await openPage(t, browser, site);
+  const { url, extraHTTPHeaders } = strict.bind(t, site.origin);
+  const page = await openPage(t, browser, site, undefined, { extraHTTPHeaders });
   await freeze(page);
   let count = 0, failing = false;
   await page.route('**/api/update', route => {
@@ -109,4 +110,5 @@ test('#66 更新观察者后台失败超过十分钟停读，返回前台恢复'
   const ended = count;
   await page.clock.fastForward(10_000);
   assert.equal(count, ended);
+});
 });

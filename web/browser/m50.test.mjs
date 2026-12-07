@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
-import { after, before, test } from 'node:test';
+import { after, before, describe, test } from 'node:test';
 import { createOptionsClient } from '../../src/options/client.ts';
 import { createOptionsEngine } from '../../src/options/engine.ts';
 import { createOptionMarket } from '../../src/options/market.ts';
@@ -52,6 +52,7 @@ async function desk(t) {
   return { page, risk, open, leg, engine, advanceDay };
 }
 
+describe('m50', { concurrency: 2 }, () => {
 test('#97 换信号日、方向、迟到预览、409 后 503、离开再进', async t => {
   const { page, risk, open, leg, engine, advanceDay } = await desk(t);
   assert.ok(await open.isDisabled());
@@ -194,4 +195,5 @@ test('#97 结果未知后只查原 requestId，轮询与重新进入保留已受
   await hash(page, '/options/orders');
   await page.locator('main').getByText(new RegExp(taskId)).first().waitFor({ state: 'attached' });
   assert.equal(writes.length, 1);
+});
 });

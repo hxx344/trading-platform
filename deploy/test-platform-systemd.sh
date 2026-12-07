@@ -102,13 +102,30 @@ old="$fixture/v0.63.0"
 dual="$fixture/v0.64.0"
 previous="$fixture/v0.66.0"
 download_release() {
-  local dir=$1 version=${1##*/} asset
+  local dir=$1 version=${1##*/} asset cached=""
   mkdir "$dir"
+  if [[ -n ${TP_CI_RELEASE_CACHE:-} && -d "$TP_CI_RELEASE_CACHE" && ! -L "$TP_CI_RELEASE_CACHE" ]]; then
+    cached="$TP_CI_RELEASE_CACHE/$version"
+    if [[ -d "$cached" && ! -L "$cached" && -f "$cached/SHA256SUMS" && ! -L "$cached/SHA256SUMS" \
+        && -f "$cached/trading-platform.tar.gz" && ! -L "$cached/trading-platform.tar.gz" \
+        && -f "$cached/install.sh" && ! -L "$cached/install.sh" ]]; then
+      cp -f -- "$cached/SHA256SUMS" "$cached/trading-platform.tar.gz" "$cached/install.sh" "$dir/"
+      if (cd "$dir" && awk '$2 == "install.sh" || $2 == "trading-platform.tar.gz"' SHA256SUMS >required && [[ $(wc -l <required) == 2 ]] && sha256sum -c --quiet required); then
+        return 0
+      fi
+      rm -f -- "$dir/SHA256SUMS" "$dir/trading-platform.tar.gz" "$dir/install.sh" "$dir/required"
+    fi
+  fi
   for asset in SHA256SUMS trading-platform.tar.gz install.sh; do
     curl -fsSL --proto '=https' --tlsv1.2 --retry 3 --connect-timeout 10 --max-time 180 \
       "https://github.com/hxx344/trading-platform/releases/download/$version/$asset" -o "$dir/$asset"
   done
   (cd "$dir" && awk '$2 == "install.sh" || $2 == "trading-platform.tar.gz"' SHA256SUMS >required && [[ $(wc -l <required) == 2 ]] && sha256sum -c --quiet required)
+  if [[ -n "$cached" && ! -L "$cached" ]]; then
+    mkdir -p "$cached"
+    cp -f -- "$dir/SHA256SUMS" "$dir/trading-platform.tar.gz" "$dir/install.sh" "$cached/"
+    chown -hR --reference="$TP_CI_RELEASE_CACHE" -- "$cached"
+  fi
 }
 if runs migration || runs topology || runs reconcile; then download_release "$old"; fi
 if runs topology || runs downgrade; then download_release "$dual"; fi
@@ -884,7 +901,7 @@ mkdir -p "$broken_dual/source"
 tar -xzf "$dual/trading-platform.tar.gz" -C "$broken_dual/source"
 # An unsuccessful ExecStartPre fails the real systemctl restart job immediately, before the 90-second health wait.
 printf '\n[Service]\nExecStartPre=/bin/false\nRestart=no\n' >>"$broken_dual/source/trading-platform/deploy/$service.service"
-tar -C "$broken_dual/source" -czf "$broken_dual/trading-platform.tar.gz" trading-platform
+tar -C "$broken_dual/source" -cf - trading-platform | gzip -n -1 >"$broken_dual/trading-platform.tar.gz"
 (cd "$broken_dual" && sha256sum trading-platform.tar.gz >SHA256SUMS)
 if bash "$root/deploy/install.sh" --package "$broken_dual" >"$fixture/out" 2>&1; then echo 'Broken downgrade accepted' >&2; exit 1; fi
 systemctl is-failed --quiet "$service"

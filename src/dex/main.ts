@@ -1,5 +1,6 @@
 // DEX 价差服务入口（docs/dexspread.md 第 11 节）：trading-platform-dex.service 以独立账户运行，库在自己的状态目录，
 // 只对执行服务开放本机套接字。Var token 由执行服务推送，只存在内存里。
+import { once } from 'node:events';
 import { chmodSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
 import { setTimeout as pause } from 'node:timers/promises';
@@ -25,6 +26,7 @@ export function startDex({ socket, stateDir, build, options = {}, log = line => 
   const crash: DexCrashView | null = last && now() - last.at <= DEX_CRASH_REPORT_MS ? { at: last.at, key: crashReportKey(last), text: `${last.kind === 'unhandledRejection' ? '未处理的 Promise 拒绝' : '未捕获的异常'}：${last.message}` } : null;
   const service = createDexServer({ ...varlighter.handlers, crash: () => crash }, build);
   let stopped = false;
+  let stopPromise: Promise<void> | null = null;
   const stopping = new AbortController();
   const loop = varlighter.run({ stopped: () => stopped, pause: ms => pause(ms, undefined, { signal: stopping.signal }).catch(() => undefined) });
   const ready = new Promise<void>((resolve, reject) => {
@@ -36,11 +38,15 @@ export function startDex({ socket, stateDir, build, options = {}, log = line => 
   });
   return {
     ready, instance: service.instance,
-    async stop() {
-      if (stopped) return;
-      stopped = true; stopping.abort();
-      service.close();
-      await loop;
+    stop() {
+      stopPromise ??= (async () => {
+        stopped = true; stopping.abort();
+        const closed = service.server.listening ? once(service.server, 'close') : Promise.resolve();
+        service.close();
+        await Promise.allSettled([closed]);
+        await loop;
+      })();
+      return stopPromise;
     },
   };
 }
@@ -60,12 +66,24 @@ function main(): void {
   const first = accounts();
   if (taken.present || first.problem) process.stdout.write(first.problem ? `场所账户未使用：${first.problem}\n` : `场所账户：已取到 ${configuredVenues(first.accounts).length} 个场所\n`);
   const dex = startDex({ socket: values.socket, stateDir, build, options: { accounts } });
+  let exiting = false;
+  const shutdown = (code: number) => {
+    if (code) process.exitCode = code;
+    if (exiting) return;
+    exiting = true;
+    // Node 24 undici CONNECTING 态 WebSocket 关闭后可能残留长达 10 秒的连接超时句柄；
+    // 等 IPC 套接字、采集循环与所有状态库/工作线程彻底关闭后再退出，避免升级重启卡顿。
+    void dex.stop()
+      .catch(error => { process.stderr.write(`DEX 价差服务停止出错：${error instanceof Error ? error.message : String(error)}\n`); process.exitCode = 1; })
+      .finally(() => { process.exit(process.exitCode ?? 0); });
+  };
   dex.ready.then(() => process.stdout.write('DEX 价差服务已就绪\n'), (error: Error) => {
-    process.stderr.write(`DEX 价差服务监听失败：${error.message}\n`); process.exitCode = 1; void dex.stop();
+    if (exiting) return;
+    process.stderr.write(`DEX 价差服务监听失败：${error.message}\n`);
+    shutdown(1);
   });
-  const stop = () => { void dex.stop().catch(error => { process.stderr.write(`DEX 价差服务停止出错：${error instanceof Error ? error.message : String(error)}\n`); process.exitCode = 1; }); };
-  process.once('SIGTERM', stop);
-  process.once('SIGINT', stop);
+  process.once('SIGTERM', () => shutdown(0));
+  process.once('SIGINT', () => shutdown(0));
 }
 
 if (import.meta.main) {

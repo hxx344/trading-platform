@@ -32,6 +32,8 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/setup
       - id: tsc-cache
         uses: actions/cache/restore@v4
@@ -73,6 +75,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - run: shellcheck deploy/*.sh
       - run: python3 -I -B deploy/main-watch/test_main_watch.py
 
@@ -86,6 +90,8 @@ jobs:
         part: ${{ fromJSON(inputs.install_full && '["all"]' || '[1,2,3,4,5,6,7,8]') }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/setup
       # The package and its config check include the built page.
       - run: npm run build:web
@@ -182,6 +188,8 @@ jobs:
         node: ${{ fromJSON(needs.platform-plan.outputs.signal_nodes) }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ matrix.node }}
@@ -210,16 +218,24 @@ jobs:
         scenario: ${{ fromJSON(needs.platform-plan.outputs.scenarios) }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/setup
+      - if: contains(fromJSON('["migration","topology","reconcile","downgrade","dex-handoff"]'), matrix.scenario)
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/ci-releases
+          key: ci-systemd-releases-${{ matrix.scenario }}-v1-0.63.0-0.64.0-0.66.0-0.89.0-0.131.0-0.166.2
       - id: build
         run: |
           npm run build:web
+          mkdir -p "$RUNNER_TEMP/ci-releases"
           systemd_version=$(dpkg-query -W -f='${Version}' systemd || true)
           echo "runtime=${ImageOS:-}/${RUNNER_ARCH:-}/$systemd_version" >>"$GITHUB_OUTPUT"
       - name: Verify real systemd (${{ steps.build.outputs.runtime }})
         env:
           SCENARIO: ${{ matrix.scenario }}
-        run: sudo env PATH="$PATH" TP_PLATFORM_DISPOSABLE_CI=1 GITHUB_ACTIONS=true bash deploy/test-platform-systemd.sh "$SCENARIO"
+        run: sudo env PATH="$PATH" TP_PLATFORM_DISPOSABLE_CI=1 TP_CI_RELEASE_CACHE="$RUNNER_TEMP/ci-releases" GITHUB_ACTIONS=true bash deploy/test-platform-systemd.sh "$SCENARIO"
 
   # All shards download the single immutable duration snapshot frozen by platform-plan, so concurrent cache updates or
   # `--failed` reruns never split a test file across different shard tables.
@@ -235,6 +251,8 @@ jobs:
         shard: [1, 2, 3, 4, 5, 6]
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/setup
       - uses: actions/download-artifact@v4
         with:
@@ -245,6 +263,8 @@ jobs:
       - run: npm test
         env:
           TEST_SHARD: ${{ matrix.shard }}/6
+          TP_TEST_CONCURRENCY: '4'
+          NODE_COMPILE_CACHE: ${{ runner.temp }}/node-compile-cache
           TEST_DURATIONS_FILE: ${{ runner.temp }}/ci-cache/test-durations-snapshot.json
           TEST_TIMINGS_OUT: ${{ runner.temp }}/timings-test-${{ matrix.shard }}.json
       - uses: actions/upload-artifact@v4
@@ -267,6 +287,8 @@ jobs:
         shard: [1, 2]
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/setup
       - uses: actions/download-artifact@v4
         with:
@@ -313,6 +335,8 @@ jobs:
         scenario: [fresh, upgrade]
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: 取工作台旧巡检接收端夹具
         if: matrix.scenario == 'upgrade'
         uses: actions/checkout@v4
@@ -341,6 +365,8 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/setup
       - run: npm run build:web
       - run: node scripts/test.ts --measure

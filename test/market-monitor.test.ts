@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import test from 'node:test';
+import test, { describe } from 'node:test';
 import { setTimeout as pause } from 'node:timers/promises';
 import { createMarketClient, type MarketClient } from '../src/market/ipc.ts';
 import { createMarketServer } from '../src/market/server.ts';
@@ -36,6 +36,7 @@ function socketPath(dir: string): string {
   return process.platform === 'win32' ? '\\\\.\\pipe\\tp-monitor-' + randomUUID() : join(dir, 'market.sock');
 }
 
+describe('market-monitor', { concurrency: 4 }, () => {
 test('三组价差历史从 SQLite 恢复后连续十分钟无新收盘，八条腿都不向交易所重读', async () => {
   let at = Date.UTC(2026, 9, 1, 8, 1);
   const now = () => at, venues = fakeAnthropicVenues({ now });
@@ -701,4 +702,5 @@ test('Bitget 下一页在途时关闭行情服务，已确认的上一页留在�
   } finally {
     stopMonitor(runtime); await settleMonitor(runtime); closeMonitor(runtime); client.close(); daemon.close(); rmSync(dir, { recursive: true, force: true });
   }
+});
 });

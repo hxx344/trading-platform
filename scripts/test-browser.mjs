@@ -1,6 +1,6 @@
 // Runs web/browser/*.test.mjs longest-first with stable concurrency=2 and optional BROWSER_SHARD=i/n deterministic partitioning.
 import { existsSync, globSync, mkdirSync, readFileSync } from 'node:fs';
-import { spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { dirname, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -16,6 +16,7 @@ const DEFAULT_WEIGHTS = {
   'web/browser/m50.test.mjs': 11_500,
   'web/browser/hynix.test.mjs': 8_500,
   'web/browser/monitor.test.mjs': 7_000,
+  'web/browser/mev.test.mjs': 6_000,
 };
 
 function readMap(path) {
@@ -81,7 +82,32 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     mkdirSync(dirname(timingsOut), { recursive: true });
     args.push('--test-reporter=spec', '--test-reporter-destination=stdout', `--test-reporter=${timingReporterUrl}`, `--test-reporter-destination=${timingsOut}`);
   }
-  const run = spawnSync(process.execPath, [...args, ...extra, ...selected], { cwd: root, stdio: 'inherit' });
-  if (run.status === null) process.stderr.write(`browser tests 未正常结束：${run.error?.message ?? `信号 ${run.signal}`}\n`);
-  process.exit(run.status ?? 1);
+  const env = { ...process.env };
+  let browserServer;
+  if (!env.TP_BROWSER_WS_ENDPOINT) {
+    const { chromium } = await import('playwright-core');
+    browserServer = await chromium.launchServer(env.CHROME_PATH
+      ? { executablePath: env.CHROME_PATH }
+      : { channel: 'chrome' });
+    env.TP_BROWSER_WS_ENDPOINT = browserServer.wsEndpoint();
+  }
+  let child;
+  const forward = signal => { try { child?.kill(signal); } catch { /* exited */ } };
+  process.on('SIGINT', forward);
+  process.on('SIGTERM', forward);
+  let exitCode = 1;
+  try {
+    const run = await new Promise(resolve => {
+      child = spawn(process.execPath, [...args, ...extra, ...selected], { cwd: root, env, stdio: 'inherit' });
+      child.once('error', error => resolve({ status: null, signal: null, error }));
+      child.once('close', (status, signal) => resolve({ status, signal, error: undefined }));
+    });
+    if (run.status === null) process.stderr.write(`browser tests 未正常结束：${run.error?.message ?? `信号 ${run.signal}`}\n`);
+    exitCode = run.status ?? 1;
+  } finally {
+    process.off('SIGINT', forward);
+    process.off('SIGTERM', forward);
+    await browserServer?.close().catch(() => {});
+  }
+  process.exit(exitCode);
 }

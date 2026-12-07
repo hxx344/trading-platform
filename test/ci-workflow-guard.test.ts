@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { mergeDurations, shardFiles, UNIT_PATTERNS as TEST_UNIT_PATTERNS } from '../scripts/test.ts';
+import { mergeDurations, orderUnitFiles, shardFiles, UNIT_PATTERNS as TEST_UNIT_PATTERNS } from '../scripts/test.ts';
 import { orderBrowserFiles, shardBrowserFiles } from '../scripts/test-browser.mjs';
 import {
   analyzeStaticDrift,
@@ -88,7 +88,7 @@ test('CI 工作流静态防退化守卫：无注入、无默认重型触发、�
   assert.match(perfGuard, /workflow_run:/);
   assert.match(perfGuard, /head_repository\.full_name == github\.repository/);
   assert.doesNotMatch(perfGuard, /ref:\s*\$\{\{\s*github\.event\.workflow_run\.head_sha/);
-  const runBlocks = [...perfGuard.matchAll(/\n {8}run:\s*\|\n((?: {10}.*\n|\n)*)/g)].map(m => m[1]);
+  const runBlocks = [...perfGuard.replace(/\r\n/g, '\n').matchAll(/\n {8}run:\s*\|\n((?: {10}.*\n|\n)*)/g)].map(m => m[1]);
   assert.ok(runBlocks.length >= 3, '应解析到 ci-perf-guard.yml 全部 run 块');
   for (const block of runBlocks) {
     assert.doesNotMatch(block, /\$\{\{/, 'ci-perf-guard.yml 的 shell run 块不得直接插值 ${{ }}，须经 env 传递');
@@ -109,8 +109,10 @@ test('分片合并、浏览器 2 分片最长优先排序与动态 EWMA 耗时�
   assert.deepEqual(merged, { a: 100, b: 450, c: 300 });
 
   const all = ['a.test.ts', 'b.test.ts', 'c.test.ts', 'd.test.ts', 'e.test.ts', 'f.test.ts', 'g.test.ts'];
-  const picked = [1, 2, 3].flatMap(i => shardFiles(all, { 'a.test.ts': 5000, 'b.test.ts': Infinity }, i, 3)).sort();
-  assert.deepEqual(picked, all);
+  const pickedShards = [1, 2, 3].map(i => shardFiles(all, { 'a.test.ts': 5000, 'b.test.ts': Infinity, 'c.test.ts': 1000, 'g.test.ts': 9000 }, i, 3));
+  assert.deepEqual(pickedShards.flat().sort(), all);
+  assert.equal(orderUnitFiles(all, { 'a.test.ts': 5000, 'c.test.ts': 1000, 'g.test.ts': 9000 })[0], 'g.test.ts');
+  assert.equal(pickedShards[0]![0], 'g.test.ts', '分片内须按耗时最长优先排布，防止长尾单测落到末尾');
 
   const browserAll = [
     'web/browser/asset.test.mjs', 'web/browser/dex-accounts.test.mjs', 'web/browser/hynix.test.mjs',

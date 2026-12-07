@@ -1,4 +1,4 @@
-import { test } from 'node:test';
+import { describe, test } from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -68,6 +68,7 @@ async function open(s: Setup, extra: { minNetIncomeUsd?: number } = {}) {
 }
 const refused = (code: string) => (error: unknown) => error instanceof ContractError && error.code === code;
 
+describe('options', { concurrency: 4 }, () => {
 test('期权账户、定时开仓诊断和行情快照经令牌读取，Bybit 客户端计数保持不变', async t => {
   const s = setup(), host = 'fixture.bybit.example.invalid';
   t.after(() => s.dispose());
@@ -2305,4 +2306,5 @@ test('期权链视图返回全部可用到期日、支持按 expiry 过滤并统
     const plan = await views.plan({ operation: 'open', quantity: '0.5', mode: 'iron_condor' }) as { legs: { expiry: number }[] };
     assert.ok(plan.legs.every(leg => leg.expiry === EXPIRY));
   } finally { s.dispose(); }
+});
 });

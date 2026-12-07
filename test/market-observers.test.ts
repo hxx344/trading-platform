@@ -6,7 +6,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import test, { type TestContext } from 'node:test';
+import test, { before, describe, type TestContext } from 'node:test';
 import { setTimeout as pause } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
@@ -68,21 +68,30 @@ async function listen(socket: string, groups: Readonly<Record<string, MarketOper
   };
 }
 
+let startServiceLoader: Promise<typeof import('../src/service/main.ts')['startService']> | undefined;
+function loadStartService() {
+  startServiceLoader ??= (async () => {
+    // The production entry uses Linux kernel account locks. On Windows the test mounts no accounts.
+    const entry = new URL('../src/service/main.ts', import.meta.url).href;
+    const liveSetup = new URL('../src/live/setup.ts', import.meta.url).href;
+    const emptyLocks = 'export * from ' + JSON.stringify(liveSetup) + ';'
+      + 'export async function holdAccountLocks(accounts) { if (accounts.length) throw Error("测试不得装配交易账户"); return { release() {} }; }';
+    const hooks = process.platform === 'linux' ? undefined : registerHooks({
+      resolve(specifier, context, next) {
+        if (context.parentURL === entry && specifier === '../live/setup.ts') {
+          return { url: 'data:text/javascript,' + encodeURIComponent(emptyLocks), shortCircuit: true };
+        }
+        return next(specifier, context);
+      },
+    });
+    const mod = await import(entry).finally(() => hooks?.deregister()) as typeof import('../src/service/main.ts');
+    return mod.startService;
+  })();
+  return startServiceLoader;
+}
+
 async function executor(dir: string, socket: string, options: Partial<StartOptions>, disabled = false) {
-  // The production entry uses Linux kernel account locks. On Windows the test mounts no accounts.
-  const entry = new URL('../src/service/main.ts', import.meta.url).href;
-  const liveSetup = new URL('../src/live/setup.ts', import.meta.url).href;
-  const emptyLocks = 'export * from ' + JSON.stringify(liveSetup) + ';'
-    + 'export async function holdAccountLocks(accounts) { if (accounts.length) throw Error("测试不得装配交易账户"); return { release() {} }; }';
-  const hooks = process.platform === 'linux' ? undefined : registerHooks({
-    resolve(specifier, context, next) {
-      if (context.parentURL === entry && specifier === '../live/setup.ts') {
-        return { url: 'data:text/javascript,' + encodeURIComponent(emptyLocks), shortCircuit: true };
-      }
-      return next(specifier, context);
-    },
-  });
-  const { startService } = await import(entry).finally(() => hooks?.deregister()) as typeof import('../src/service/main.ts');
+  const startService = await loadStartService();
   const config = activeConfig(parseServiceConfig({ secretsFile: join(dir, 'unused.json'), pairs: [],
     ...(disabled ? { news: false, varScreener: false } : {}) }));
   const access = join(dir, 'access-url');
@@ -127,6 +136,8 @@ function reportSocket(onClose: () => void, opens = false) {
   };
 }
 
+describe('market-observers', { concurrency: 3 }, () => {
+before(async () => { await loadStartService(); });
 test('公开观察只绑定所属宿主上的公开能力', () => {
   const cb = () => {};
   const news = { open: cb, flash: cb, moves: cb };
@@ -483,4 +494,5 @@ test('跨进程 Var 历史资金费 IPC、只读令牌白名单与旧 market 404
     await running?.stop();
     await stopMarket?.();
   }
+});
 });

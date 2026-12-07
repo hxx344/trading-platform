@@ -12,8 +12,9 @@ import type { useWrite } from '../varlighter/parts.tsx';
 import type { MevSetupView } from '../../../src/mev/views.ts';
 import {
   MEV_BASE, REDEPLOY_AFTER_MS, deployBlocker, deployConfirmText, eth, explorerAddress, explorerTx, insecurePage,
-  resetConfirmText, setupRequest, shortAddress, type SetupForm,
+  mevHref, resetConfirmText, setupRequest, shortAddress, type SetupForm,
 } from './mev-form.ts';
+import { MevDeployGuide } from './MevDeployGuide.tsx';
 
 type Write = ReturnType<typeof useWrite>;
 type Changed = () => Promise<void>;
@@ -49,17 +50,20 @@ export function SetupPanel({ setup, write, onChanged }: { setup: MevSetupView; w
   const removeWallet = useRemoveWallet(setup, write, onChanged);
 
   if (setup.stage === 'none' && setup.remote) {
-    return <section className="panel" aria-label="远端节点 Worker">
-      <div className="panel-heading"><h2>等待远端以太坊节点 Worker 连通</h2><span className="muted">{setup.workerId ?? setup.rpcHost ?? '远端模式'}</span></div>
-      {setup.error ? <Callout tone="warning">{setup.error}</Callout> : null}
-      <dl className="mev-facts">
-        <dt>模式</dt><dd>远端节点 Worker（主平台零私钥，仅做观察与策略调度）</dd>
-        <dt>节点控制地址</dt><dd>{setup.rpcHost ?? '—'}</dd>
-        <dt>节点标识</dt><dd>{setup.workerId ?? '—'}</dd>
-      </dl>
-      <p className="vl-note">热钱包私钥、节点 IPC/RPC 连接与交易签名全部保留在远端节点机上，本页面不接受私钥录入。请确认节点机上的 <code>trading-platform-mev-worker</code> 服务已启动且网络（如 Tailscale）可达：</p>
-      <pre className="mev-code-block">{'sudo systemctl status trading-platform-mev-worker\nsudo journalctl -u trading-platform-mev-worker -n 40'}</pre>
-    </section>;
+    return <>
+      <section className="panel" aria-label="远端节点 Worker">
+        <div className="panel-heading"><h2>等待远端以太坊节点 Worker 连通</h2><span className="muted">{setup.workerId ?? setup.rpcHost ?? '远端模式'}</span></div>
+        {setup.error ? <Callout tone="warning">{setup.error}</Callout> : null}
+        <dl className="mev-facts">
+          <dt>模式</dt><dd>远端节点 Worker（主平台零私钥，仅做观察与策略调度）</dd>
+          <dt>节点控制地址</dt><dd>{setup.rpcHost ?? '—'}</dd>
+          <dt>节点标识</dt><dd>{setup.workerId ?? '—'}</dd>
+        </dl>
+        <p className="vl-note">热钱包私钥、节点 IPC/RPC 连接与交易签名全部保留在远端节点机上，本页面不接受私钥录入。请确认节点机上的 <code>trading-platform-mev-worker</code> 服务已启动且网络（如 Tailscale）可达：</p>
+        <pre className="mev-code-block">{'sudo systemctl status trading-platform-mev-worker\nsudo journalctl -u trading-platform-mev-worker -n 40'}</pre>
+      </section>
+      <MevDeployGuide setup={setup} variant="remote-offline" mode="remote" />
+    </>;
   }
 
   if (setup.stage === 'none') return <SetupForm_ setup={setup} write={write} onChanged={onChanged} />;
@@ -125,10 +129,7 @@ function SetupForm_({ setup, write, onChanged }: { setup: MevSetupView; write: W
   return <>
     {setup.error ? <Callout tone="warning">{setup.error}</Callout> : null}
     {insecurePage(window.location) ? <Callout tone="warning">当前页面不是 https：私钥会以明文经过网络。请在服务器本机、内网或 Tailscale 里打开本页，或先给站点配上 https 再录入。</Callout> : null}
-    <section className="panel" aria-label="远端以太坊节点接入推荐">
-      <div className="panel-heading"><h2>推荐生产架构：独立节点 Worker（主平台零私钥）</h2><span className="muted">未来接入自建 Reth + Lighthouse 节点</span></div>
-      <p className="vl-note">生产环境建议在以太坊全节点机上独立安装 <code>install-mev-worker.sh</code> 保管热钱包私钥并本地走 <code>reth.ipc</code>，再在主平台执行 <code>sudo bash install.sh --set-mev-remote</code> 接入，本页即可自动切换为纯观察与策略调度台。</p>
-    </section>
+    <MevDeployGuide setup={setup} variant="setup" />
     <section className="panel" aria-label="启用">
       <div className="panel-heading"><h2>本机单机模式 · 第 1 步：录入热钱包</h2><span className="muted">适合先在本机观察或联调；实盘建议切远端节点 Worker</span></div>
       <div className="vl-fields">
@@ -183,14 +184,14 @@ export function WalletCard({ setup, live, write, onChanged }: { setup: MevSetupV
       <dt>{setup.remote ? '控制连接主机' : '主网节点'}</dt><dd>{setup.rpcHost ?? '—'}{setup.defaultRpc ? '（默认公共主网节点）' : ''}</dd>
     </dl>
     {setup.remote
-      ? <p className="vl-note">热钱包私钥与节点连接由远端节点机上的 <code>install-mev-worker.sh</code> 管理，主平台仅持有控制令牌；要解绑远端节点，在主平台执行 <code>sudo bash install.sh --unset-mev</code>。</p>
+      ? <p className="vl-note">热钱包私钥与节点连接由远端节点机上的 <code>install-mev-worker.sh</code> 管理，主平台仅持有控制令牌；要解绑远端节点，在主平台执行 <code>sudo bash install.sh --unset-mev</code>。<a href={mevHref('deploy')}>查看完整节点与 Worker 部署指南 →</a></p>
       : setup.managed
-        ? <p className="vl-note">这套热钱包、节点与合约地址来自 <code>install.sh --set-mev</code>，不能在页面修改；要切换远端节点或改用页面录入，先在服务器上执行 <code>sudo bash install.sh --unset-mev</code>。</p>
+        ? <p className="vl-note">这套热钱包、节点与合约地址来自 <code>install.sh --set-mev</code>，不能在页面修改；要切换远端节点或改用页面录入，先在服务器上执行 <code>sudo bash install.sh --unset-mev</code>。<a href={mevHref('deploy')}>查看独立节点 Worker 部署指南 →</a></p>
         : <>
           <NodeChange write={write} onChanged={onChanged} disabled={live}>
             <button type="button" className="button secondary" disabled={write.busy !== null || live} onClick={() => void removeWallet()}><Trash2 size={14} aria-hidden="true" />移除热钱包</button>
           </NodeChange>
-          <p className="vl-note">{live ? '实盘进行中不能更换节点或移除热钱包，先停止实盘。' : '更换节点会让引擎重新启动（回到观察模式）。移除热钱包会从服务器删除私钥；链上的执行合约与钱包余额不受影响，服务器会记下合约地址（不含私钥），重新录入同一把私钥与收款地址时沿用它，不再部署。'}</p>
+          <p className="vl-note">{live ? '实盘进行中不能更换节点或移除热钱包，先停止实盘。' : '更换节点会让引擎重新启动（回到观察模式）。移除热钱包会从服务器删除私钥；链上的执行合约与钱包余额不受影响，服务器会记下合约地址（不含私钥），重新录入同一把私钥与收款地址时沿用它，不再部署。'} <a href={mevHref('deploy')}>查看迁移至独立 Reth 节点部署指南 →</a></p>
         </>}
   </section>;
 }

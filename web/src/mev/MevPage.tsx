@@ -15,6 +15,7 @@ import { useLiveResource } from '../use-live-resource.ts';
 import { Badge, Metric, useWrite } from '../varlighter/parts.tsx';
 import type { EthSubmitMode } from '../../../src/eth/builder-client.ts';
 import type { MevSetupView, MevStateView, MevWorkerView } from '../../../src/mev/views.ts';
+import { MevDeployGuide } from './MevDeployGuide.tsx';
 import { SetupPanel, WalletCard } from './MevSetup.tsx';
 import {
   BOOLEAN_SETTING_FIELDS, DEFAULT_ETH_BUILDERS, MEV_BASE, MEV_TABS, OPTIONAL_ETH_BUILDERS, OUTCOME_LABELS,
@@ -65,7 +66,8 @@ export function MevPage({ tab, onExpired }: { tab: MevTab; onExpired: () => void
         : tab === 'opportunities' ? <Opportunities view={data} />
           : tab === 'transactions' ? <Transactions view={data} />
             : tab === 'pools' ? <Pools view={data} write={write} refreshFailed={Boolean(error)} onChanged={live.refresh} />
-              : <><SettingsTab view={data} write={write} refreshFailed={Boolean(error)} onChanged={live.refresh} /><WalletCard setup={page.setup} live={data.mode === 'live'} write={write} onChanged={live.refresh} /></>}
+              : tab === 'deploy' ? <MevDeployGuide setup={page.setup} worker={data.worker} variant="page" mode={data.worker.mode} />
+                : <><SettingsTab view={data} write={write} refreshFailed={Boolean(error)} onChanged={live.refresh} /><WalletCard setup={page.setup} live={data.mode === 'live'} write={write} onChanged={live.refresh} /></>}
   </div>;
 }
 

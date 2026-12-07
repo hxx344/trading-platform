@@ -14,7 +14,7 @@ test('every address keeps its entry and gets the workspace of the plan', () => {
     ['#/crossex/orders', 'crossex', '交易中心'], ['#/crossex/settings', 'crossex', '交易中心'],
     ['#/varlighter', 'varlighter', '交易中心'], ['#/varlighter/detail/var:AAPL|rh:AAPL', 'varlighter', '交易中心'], ['#/varlighter/paper', 'varlighter', '交易中心'], ['#/varlighter/ready', 'varlighter', '交易中心'],
     ['#/aster-wick', 'aster-wick', '交易中心'], ['#/aster-wick/universe', 'aster-wick', '交易中心'], ['#/aster-wick/settings', 'aster-wick', '交易中心'], ['#/aster-wick/history', 'aster-wick', '交易中心'], ['#/aster-wick/unknown', 'pairs', '策略与风险'],
-    ['#/mev', 'mev', '链上'], ['#/mev/opportunities', 'mev', '链上'], ['#/mev/transactions', 'mev', '链上'], ['#/mev/pools', 'mev', '链上'], ['#/mev/settings', 'mev', '链上'], ['#/mev/unknown', 'pairs', '策略与风险'],
+    ['#/mev', 'mev', '链上'], ['#/mev/opportunities', 'mev', '链上'], ['#/mev/transactions', 'mev', '链上'], ['#/mev/pools', 'mev', '链上'], ['#/mev/settings', 'mev', '链上'], ['#/mev/deploy', 'mev', '链上'], ['#/mev/unknown', 'pairs', '策略与风险'],
     ['#/chain-arb', 'chain-arb', '链上'],
     ['#/apyx', 'apyx', '链上'],
     ['#/fundingbook', 'fundingbook', '策略与风险'], ['#/fundingbook/plan', 'fundingbook', '策略与风险'], ['#/fundingbook/paper', 'fundingbook', '策略与风险'], ['#/fundingbook/settings', 'fundingbook', '策略与风险'], ['#/fundingbook/unknown', 'pairs', '策略与风险'],

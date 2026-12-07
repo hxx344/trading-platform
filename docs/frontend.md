@@ -53,7 +53,7 @@
 | 策略与风险 | 配对组 | `#/`、`#/pair/<配对>` | 总是 | F1–F3、《ASTER 页面按工作台重排（F4）》 |
 | 策略与风险 | 资金费组合 | `#/fundingbook`，子页 `#/fundingbook/plan`、`#/fundingbook/paper`、`#/fundingbook/settings` | 总是显示（默认未启用，在本页设置里打开） | 《资金费组合页》，内容见 [fundingbook.md](fundingbook.md) |
 | 期权 | 期权 | `#/options`，子页 `#/options/positions`、`#/options/orders`、`#/options/performance`、`#/options/rfq`、`#/options/ai`、`#/options/iv` | 已配置期权（后台重试期间也显示）或启用 Deribit IV 监控 | 《期权页》 |
-| 链上 | MEV 套利 | `#/mev`，子页 `#/mev/opportunities`、`#/mev/transactions`、`#/mev/pools`、`#/mev/settings` | 总是显示（v0.86.0 起；还没启用时是启用向导） | 《MEV 套利页》《MEV 套利页：以太坊主网 V2》，做法见 [mev.md](mev.md) |
+| 链上 | MEV 套利 | `#/mev`，子页 `#/mev/opportunities`、`#/mev/transactions`、`#/mev/pools`、`#/mev/settings`、`#/mev/deploy` | 总是显示（v0.86.0 起；还没启用时是启用向导） | 《MEV 套利页》《MEV 套利页：以太坊主网 V2》，做法见 [mev.md](mev.md) |
 | 链上 | 链上折价套利 | `#/chain-arb` | 总是显示，未配置时可进入设置，监控关闭时可进入合约价差开关 | 《链上折价套利》，测算见 [chain-arb.md](chain-arb.md) |
 | 链上 | Apyx 监控 | `#/apyx`（及 `/trade`、`/wallet`、`/history`） | 命令行入口默认启用（`shell.modules.apyx` 为真时显示） | 《Apyx 独立监控与 CoW Swap 实盘执行页（v0.185.0，R3，回滚版本 v0.184.1）》，做法见 [apyx.md](apyx.md) |
 | 系统 | 运行状态 | `#/status` | 总是 | F2、《日志页与定时摘要状态》 |
@@ -1320,7 +1320,8 @@ DEX 价差详情在采集缺口处断开价差、基线和入场带。图形限�
 
 ## MEV 套利页：以太坊主网 PBS、二期订单流与远端节点 Worker 双平面（`#/mev/*`，R3，回滚版本 v0.208.0）
 
-- **改动范围**：`web/src/mev/MevPage.tsx`、`web/src/mev/MevSetup.tsx`、`web/src/mev/mev-form.ts`、`web/src/mev/mev.css`、`web/test/mev-form.test.mjs`、`web/browser/mev.test.mjs` 与 `scripts/dev-mev.ts`（新增 `--remote` / `--offline` 预览模式）。工作台没有对应页面，沿用本页与 Var/Lighter 价差页的 `.vl-*` / `.panel` 设计令牌，零内联 `style=`、零 `<script>`、零外部依赖。
+- **改动范围**：`web/src/mev/MevPage.tsx`、`web/src/mev/MevSetup.tsx`、`web/src/mev/MevDeployGuide.tsx`、`web/src/mev/mev-deploy-guide.ts`、`web/src/mev/mev-form.ts`、`web/src/mev/mev.css`、`web/src/route-parse.ts`、`web/test/mev-form.test.mjs`、`web/browser/mev.test.mjs` 与 `scripts/dev-mev.ts`（新增 `--remote` / `--offline` 预览模式）。工作台没有对应页面，沿用本页与 Var/Lighter 价差页的 `.vl-*` / `.panel` 设计令牌，零内联 `style=`、零 `<script>`、零外部依赖。
 - **以太坊主网与 PBS 视图**：区块浏览器链接改指 `etherscan.io`；概览卡拆分展示「今日归 owner 净利」「今日 Builder 贿赂（`block.coinbase` 条件支付）」「今日 Gas 支出」与「PBS Builder 健康状态」表（接受/明确拒收/结果不明/平均延时/最近错误）；机会与交易表补充来源（区块价差 / MEV-Share 反跑 / Mempool 反跑）、提交通道（PBS 私有 Bundle / 私有交易 / 公开 RPC）、`bundleHash` 与贿赂列；池子表按唯一 `pool.id` 渲染（支持 Uniswap v4 Singleton 共享地址与长尾新池徽章）。
 - **远端节点 Worker 双平面与设置页**：顶栏胶囊与概览面板展示本机/远端执行平面、节点传输方式（IPC/WS/HTTP）及二期 MEV-Share / Mempool / 长尾发现实时计数；远端模式下隐藏私钥录入框与换节点/移除按钮（主平台零私钥），远端离线/陈旧或协议不兼容时展示告警横幅、禁用「开始实盘」与参数保存并保留「停止实盘」可重试。设置页新增提交通道、Builder 端点编辑与可选 Builder 预设勾选（含 Quasar / Eureka / Builder+）、二期功能开关及主控失联停机阈值（死手开关）。
-- **验收与回滚**：`web/test/mev-form.test.mjs`（8/8 通过）及真实无头 Chrome 验收 `web/browser/mev.test.mjs`（2/2 通过，覆盖 `1280×800` 与 `390×844` 双视口五页签、远端在线/离线与本地启用向导，核验零 `pageerror`、零 CSP 违例、零内联 `[style]`、零横向溢出，实测勾选 Quasar 并保存回传到 Worker 生效）。**回滚版本**：**`v0.208.0`**（`2657a32b`，`sudo bash install.sh --version v0.207.0`；详细迁移与回滚见 [mev.md](mev.md)）。
+- **内置节点与独立 Worker 部署指南（`#/mev/deploy` 与向导内嵌，v0.210.0）**：在 MEV 模块内新增第 6 个页签「部署指南」（`#/mev/deploy`）并在未启用向导页与远端等待连通页内嵌同款 `MevDeployGuide` 组件（无 DOM 命令生成逻辑在 `mev-deploy-guide.ts`）：提供硬件/节点选型基线卡、仅含非敏感参数（节点接入方式 `Reth IPC / HTTPS RPC`、Tailscale IP、端口、`workerId`、`owner`、可选 `executor`、`ipcPath`、`rethGroup`）的实时命令生成器与一键复制、Reth minimal + Lighthouse 参考启动命令、5 步部署清单及日常增量升级/令牌轮换/排障/卸载速查；零密码框，严格保持远端模式主平台零私钥边界。
+- **验收与回滚**：`web/test/mev-form.test.mjs` 及真实无头 Chrome 验收 `web/browser/mev.test.mjs` 覆盖 `1280×800` 与 `390×844` 双视口全部六页签（含 `#/mev/deploy` 动态参数联动）、远端在线/离线与本地启用向导，核验零 `pageerror`、零 CSP 违例、零内联 `[style]`、零横向溢出、远端模式零 `input[type="password"]`。纯前端与文档变更无配置或数据库迁移，可无损回退至 **`v0.209.2`**；跨主网 V2 回退至 Base V1 基线仍按 **`v0.208.0`** 步骤执行（见 [mev.md](mev.md)）。

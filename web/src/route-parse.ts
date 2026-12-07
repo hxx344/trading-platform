@@ -1,4 +1,4 @@
-// The page's views live in the address hash (#/pair/<pair>, #/status, #/logs, #/feishu-alerts, #/settings, #/oil, #/hynix, #/goldoil, #/options[/positions|/orders|/performance|/rfq|/iv|/ai], #/monitor, #/asset, #/positions, #/crossex[/trade|/hedge|/orders|/settings], #/ondo, #/news, #/varlighter[/arb|/detail[/<场所:代码|场所:代码[@乘数]>]|/accounts|/ready|/lead|/order-bench], #/mev[/opportunities|/transactions|/pools|/settings], #/fundingbook[/plan|/paper|/settings]), so a reload or a shared
+// The page's views live in the address hash (#/pair/<pair>, #/status, #/logs, #/feishu-alerts, #/settings, #/oil, #/hynix, #/goldoil, #/options[/positions|/orders|/performance|/rfq|/iv|/ai], #/monitor, #/asset, #/positions, #/crossex[/trade|/hedge|/orders|/settings], #/ondo, #/news, #/varlighter[/arb|/detail[/<场所:代码|场所:代码[@乘数]>]|/accounts|/ready|/lead|/order-bench], #/mev[/opportunities|/transactions|/pools|/settings|/deploy], #/fundingbook[/plan|/paper|/settings]), so a reload or a shared
 // link opens the same view. Kept free of the DOM so the server-side tests can import it.
 import type { NativePair } from '../../src/native-contracts.ts';
 import type { AsterWickTab } from './aster-wick-form.ts';
@@ -9,8 +9,8 @@ const ASTER_WICK_ROUTE_TABS: readonly AsterWickTab[] = ['universe', 'settings', 
 const APYX_ROUTE_TABS: readonly ApyxTab[] = ['trade', 'wallet', 'history', 'flash-loop'];
 export type FundingBookTab = 'overview' | 'plan' | 'paper' | 'settings';
 const FUNDINGBOOK_TABS: readonly FundingBookTab[] = ['plan', 'paper', 'settings'];
-export type MevTab = 'overview' | 'opportunities' | 'transactions' | 'pools' | 'settings';
-const MEV_TABS: readonly MevTab[] = ['opportunities', 'transactions', 'pools', 'settings'];
+export type MevTab = 'overview' | 'opportunities' | 'transactions' | 'pools' | 'settings' | 'deploy';
+const MEV_TABS: readonly MevTab[] = ['opportunities', 'transactions', 'pools', 'settings', 'deploy'];
 export type VarLighterTab = 'overview' | 'arb' | 'scalp' | 'detail' | 'accounts' | 'ready' | 'lead' | 'order-bench';
 export type CrossexTab = 'positions' | 'trade' | 'hedge' | 'orders' | 'settings';
 const CROSSEX_TABS: readonly CrossexTab[] = ['trade', 'hedge', 'orders', 'settings'];

@@ -9,7 +9,7 @@
 ### 1.1 用户可见行为
 
 - 导航「链上」工作区「MEV 套利」页（`#/mev`）全面切换至 **以太坊主网（chainId 1，Etherscan 链接）**。
-- 支持两种部署形态，共用同一套页面视图与 5 个页签（概览 / 机会 / 交易 / 池子与代币 / 设置）：
+- 支持两种部署形态，共用同一套页面视图与 6 个页签（概览 / 机会 / 交易 / 池子与代币 / 设置 / 部署指南）：
   1. **远端节点 Worker 模式（目标形态）**：主平台 `config.json` 配置 `mev: { mode: "remote", url, workerId? }`，`secrets.json` 仅存 `mev: { controlToken }`，**主平台不持任何热钱包私钥**；页面展示远端节点连接状态、协议版本、WS/IPC 订阅状态、Builder 健康度、净利/贿赂/Gas 分项，并负责风控/Builder/策略开关/白名单下发与启停调度。私钥录入/移除接口在远端模式返回 `409 remote_managed`。
   2. **本机托管模式（兼容单机/开发预览）**：沿用本机 `mev-wallet.json` 或 `--set-mev`，底层同步升级为以太坊主网 V2。
 - **一期能力**：移除 OP Stack L1 数据费与 Base 硬编码，适配主网 12 秒出块；执行合约支持 `block.coinbase` 条件贿赂（严格仅从本次 WETH 利润支付，失败零成本回滚）；多 Builder 并发私有 Bundle 扇出（默认覆盖 Titan、beaverbuild、Flashbots Relay、rsync、BuilderNet，设置页可选启用 Quasar、Eureka、Builder+），私有模式下全部失败绝不滑落公开内存池；支持 WS/IPC `newHeads` + `logs` 增量更新与多协议池型（Uni v2/v3/v4、Sushi v2/v3、Pancake v2/v3、Curve StableSwap-NG/Crypto-NG/经典白名单、Balancer v2）及 Morpho Blue / Balancer v2 零费率外部闪电贷。
@@ -24,7 +24,7 @@
 | `src/mev/` | 主网 MEV 核心引擎：`chain.ts`（主网工厂/协议/代币地址）、`codec.ts`、`rpc.ts`、`pools.ts`、`cycles.ts`、`simulate.ts`（含 `eth_callBundle`/`eth_callMany`/`eth_simulateV1`）、`risk.ts`（绝对利润动态贿赂与风控）、`sender.ts`（多 Builder 私有发单与 L213/L220 规范链结清）、`backrun.ts`（MEV-Share 反跑）、`mempool.ts`（本地 Mempool 2-tx 反跑）、`discovery.ts`（长尾池防蜜罐发现）、`store.ts`、`engine.ts`、`setup.ts`、`views.ts`、`fake-chain.ts` |
 | `src/mev-worker/` | 可独立运行在未来 Reth+Lighthouse 节点机的常驻进程：`protocol.ts`、`auth.ts`（HMAC-SHA256 + ±60s 时间窗 + 120s Nonce 防重放）、`config.ts`（`LoadCredential` 凭据读取，遵守 L211）、`server.ts`（HTTP 控制接口 + L204 原请求号回执权威）、`main.ts`（独立入口） |
 | `src/service/mev-remote.ts`、`mev.ts`、`mev-config.ts`、`mev-setup.ts` | 主平台观察与策略调度面：支持 `remote`（转发鉴权请求、聚合健康与告警、处理 `MevWorkerOutcomeUnknown` 保留原 `requestId`）与 `local` 两种形态 |
-| `web/src/mev/` | 前端五页签（主网 Etherscan、远端节点状态条、Builder 通道健康、贿赂/净利/Gas 指标、PBS/Backrun/长尾发现设置） |
+| `web/src/mev/` | 前端六页签（主网 Etherscan、远端节点状态条、Builder 通道健康、贿赂/净利/Gas 指标、PBS/Backrun/长尾发现设置，以及内置交互式节点与 Worker 部署指南 `#/mev/deploy`） |
 | `deploy/install-mev-worker.sh`、`deploy/trading-platform-mev-worker.service` | 面向未来 Reth+Lighthouse Linux 节点机的增量幂等一键安装脚本与 systemd 沙箱单元 |
 
 不碰：ASTER 划转/ADL/接针、原油/海力士/金油、原生跨所、期权、CrossEx、Ondo、DEX 价差、资金费组合、资产账本、行情监控、快讯；`src/apyx/` 仅薄复用 `src/eth/` 保持零行为变更。
@@ -77,28 +77,96 @@
 | DEX 工厂 | Curve TwoCrypto-NG Factory | `0x98ee851a00abee0d95d08cf4ca2bdce32aeaaf7f` |
 | DEX 工厂 | Curve TriCrypto-NG Factory | `0x0c0e5f2ff0ff18a3be9b835635039256dc4b4963` |
 
-## 3 远端节点部署（面向未来 Reth + Lighthouse 独服）
+## 3 远端节点与独立 Worker 部署指南（面向 Reth + Lighthouse 独服）
 
-在以太坊节点机（推荐 Reth 2.5+ minimal + Lighthouse，NVMe ≥ 1TB、32GB+ 内存、4C+ AMD，如 Hetzner AX41 / OVH RISE-S）执行一键安装：
+> 页面内置同款交互式指南（支持填入节点 IP / 端口 / `owner` / IPC 路径后实时生成并一键复制命令，绝不收集私钥或控制令牌）：运行态见 **MEV 套利 → 部署指南（`#/mev/deploy`）**，未启用或远端等待连通态直接内嵌在 `#/mev` 页面内。
+
+### 3.1 硬件、节点软件与网络基线
+
+- **双平面分工**：未来以太坊节点机独立运行 `trading-platform-mev-worker`（本地保管热钱包私钥、走 `reth.ipc` 模拟、多 Builder 私有发单与二期反跑）；主平台只存控制令牌，负责观察、飞书告警与参数调度，**主平台零私钥**。
+- **节点软件**：执行层 **Reth 2.5+ `--minimal` 模式**（约 500–700GB，支持 `eth_callBundle`/`eth_callMany`/`eth_simulateV1` 与 `txpool`），共识层 **Lighthouse**（Checkpoint 快速同步）。同步完成前也可先填外部专用 HTTPS 主网 RPC 过渡。
+- **服务器基线**：独立 NVMe ≥ 1TB、32GB+ 内存、4C+ AMD CPU（如 Hetzner AX41 / OVH RISE-S）；地域优先法兰克福、赫尔辛基或美东就近 Titan / Beaver / Flashbots 等主流 Builder。
+- **私网互联**：节点机与主平台加入同一 Tailscale 私网，Worker 仅监听 Tailscale IP（如 `100.x.y.z:4735`），禁止对公网暴露控制端口。
+
+### 3.2 五步部署流程
+
+1. **准备两把钱包与私网**：新建专用热钱包（仅转入 `0.05–0.2 ETH` 主网 Gas，不存其他资产），另备冷钱包地址作不可变 `owner` 接收套利净利；确认主平台与节点机 Tailscale 互通。
+2. **节点机准备 Reth（minimal）+ Lighthouse**（暂用外部专用 HTTPS RPC 可跳过本步）：
+
+```bash
+# 1) 生成执行层与共识层共享 JWT（仅首次）
+sudo install -d -m 750 /var/lib/reth /var/lib/lighthouse
+openssl rand -hex 32 | sudo tee /var/lib/reth/jwt.hex >/dev/null
+sudo chmod 640 /var/lib/reth/jwt.hex
+
+# 2) 执行层：Reth 2.5+ minimal 模式（开放 IPC + debug/txpool）
+reth node --chain mainnet --minimal \
+  --datadir /var/lib/reth \
+  --authrpc.addr 127.0.0.1 --authrpc.port 8551 --authrpc.jwtsecret /var/lib/reth/jwt.hex \
+  --ipcpath /var/lib/reth/reth.ipc \
+  --http --http.addr 127.0.0.1 --http.port 8545 --http.api eth,net,web3,debug,txpool \
+  --ws --ws.addr 127.0.0.1 --ws.port 8546 --ws.api eth,net,web3,debug,txpool
+
+# 3) 共识层：Lighthouse Checkpoint 快速同步
+lighthouse bn --network mainnet \
+  --datadir /var/lib/lighthouse \
+  --execution-endpoint http://127.0.0.1:8551 \
+  --execution-jwt /var/lib/reth/jwt.hex \
+  --checkpoint-sync-url https://mainnet.checkpoint.sigp.io
+```
+
+3. **节点机一键安装并启动 `trading-platform-mev-worker`**：
 
 ```bash
 curl -fsSLO https://github.com/hxx344/trading-platform/releases/latest/download/install-mev-worker.sh
 sudo bash install-mev-worker.sh \
   --listen 100.x.y.z:4735 \
+  --owner 0x<冷钱包收款地址> \
+  --worker-id eth-node-01 \
   --ipc-path /var/lib/reth/reth.ipc \
+  --reth-group reth \
   --rpc-url http://127.0.0.1:8545 \
-  --ws-url ws://127.0.0.1:8546 \
-  --executor <执行合约地址> \
-  --owner <冷钱包收款地址> \
-  --key-stdin < /tmp/mev-hot-key
+  --ws-url ws://127.0.0.1:8546
 ```
 
-安装完成后，在主平台服务器执行接入（主平台只保存控制令牌，不存私钥）：
+- 终端会交互提示输入热钱包私钥（不回显）与控制令牌（留空自动生成 64 位随机令牌并仅显示一次），写入 `root:root 0600` 的 `/etc/mev-worker/secrets.json` 并由 systemd `LoadCredential` 注入内存；自动化场景可加 `--key-stdin` 从标准输入传两行（私钥、令牌或空行）。
+- 首次未部署 V2 执行合约时**省略 `--executor`**，待接入主平台后直接在页面点击「部署执行合约」（由节点机本地签名广播）；已有合约可传 `--executor 0x...`。若暂用外部 RPC 过渡，去掉 `--ipc-path` / `--reth-group` 并将 `--rpc-url` 改为专用 `https://` 地址即可。
+
+4. **主平台绑定远端节点（主平台零私钥）**：
 
 ```bash
+curl -fsSLO https://github.com/hxx344/trading-platform/releases/latest/download/install.sh
 sudo bash install.sh --set-mev-remote \
   --mev-worker-url http://100.x.y.z:4735 \
-  --mev-token-stdin < /tmp/mev-control-token
+  --mev-worker-id eth-node-01
+```
+
+- 终端交互粘贴第 3 步生成的控制令牌（不回显；自动化可用 `--mev-token-stdin`）。公网域名须使用 `https://`，仅本机/私网/Tailscale 允许 `http://`。
+
+5. **在「MEV 套利」页部署合约、核对观察模式并开启实盘**：
+   - 刷新 `#/mev` 确认顶栏为「远端 · 在线」；未预设 `--executor` 时确认热钱包已到账 Gas 后点「部署执行合约」。
+   - 自动进入观察模式后，在「概览」核对合约 5 项不可变量通过、主网区块无滞后、热钱包余额与 PBS Builder 健康度；按需在「设置」开启 MEV-Share / Mempool 反跑与长尾发现，确认无误后再点击「开始实盘」。
+
+### 3.3 日常运维、升级、排障与卸载
+
+```bash
+# 1) 节点机增量幂等升级（代码/配置未变化时自动跳过不重启，失败自动原子回滚）
+curl -fsSLO https://github.com/hxx344/trading-platform/releases/latest/download/install-mev-worker.sh
+sudo bash install-mev-worker.sh
+
+# 2) 仅轮换控制令牌（不动节点机热钱包私钥），再在主平台重跑 --set-mev-remote 粘贴新令牌
+NEW_TOKEN=$(openssl rand -hex 32)
+printf '%s\n' "$NEW_TOKEN" | sudo bash install-mev-worker.sh --control-token-stdin
+
+# 3) 服务状态、最近日志、健康探活与主网 18 合约只读核验
+sudo systemctl status trading-platform-mev-worker
+sudo journalctl -u trading-platform-mev-worker -n 60 --no-pager
+curl --noproxy '*' -fsS http://100.x.y.z:4735/healthz
+node /opt/mev-worker/current/scripts/mev-fork-check.ts --rpc http://127.0.0.1:8545
+
+# 4) 解绑与卸载（保留配置与账本；需彻底停用合约由冷钱包 owner 链上调用 setOperator(address(0))）
+sudo bash install.sh --unset-mev          # 主平台执行
+sudo bash install-mev-worker.sh --uninstall # 节点机执行
 ```
 
 ## 4 验证与待实测

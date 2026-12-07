@@ -142,8 +142,24 @@ test('MEV 以太坊主网远端 Worker 双平面页：五页签渲染、PBS 参�
     assert.equal(await page.locator('[data-mev] input[type="password"]').count(), 0, '远端模式严禁展示私钥/密码输入框');
     await checkLayout(page, `${label}:settings`);
 
+    await page.goto(`${site.origin}/#/mev/deploy`);
+    await page.getByText('以太坊主网节点与独立 Worker 部署指南').first().waitFor();
+    await page.getByText('install-mev-worker.sh').first().waitFor();
+    assert.equal(await page.locator('[data-mev] input[type="password"]').count(), 0, '部署指南页严禁展示私钥/密码输入框');
+    if (label === 'desktop-1280') {
+      const hostInput = page.getByLabel('节点机 Tailscale IP 或域名');
+      await hostInput.fill('100.88.1.9');
+      await page.getByText('--mev-worker-url http://100.88.1.9:4735').first().waitFor();
+      await page.getByLabel('Worker 控制端口').fill('5735');
+      await page.getByText('--mev-worker-url http://100.88.1.9:5735').first().waitFor();
+      await page.getByLabel('节点接入方式').selectOption('rpc');
+      await page.getByText('https://<以太坊主网专用RPC地址>').first().waitFor();
+    }
+    await checkLayout(page, `${label}:deploy`);
+
     if (label === 'desktop-1280') {
       // 勾选可选 Builder（Quasar）与启用 MEV-Share 后保存并验证回传生效
+      await page.goto(`${site.origin}/#/mev/settings`);
       const quasarBox = page.getByLabel('Quasar（可选）');
       await quasarBox.check();
       await page.getByRole('button', { name: '保存参数' }).click();
@@ -185,5 +201,7 @@ test('MEV 远端未连通与本地启用向导页：零私钥泄漏、390px 零�
   const pSetup = await openPage(t, browser, siteLocal, mobile);
   await pSetup.goto(`${siteLocal.origin}/#/mev`);
   await pSetup.getByText('推荐生产架构：独立节点 Worker（主平台零私钥）').first().waitFor();
+  await pSetup.getByText('展开完整节点与 Worker 部署指南').first().click();
+  await pSetup.getByText('sudo bash install-mev-worker.sh').first().waitFor();
   await checkLayout(pSetup, 'mobile-390:local-setup');
 });

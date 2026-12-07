@@ -11,6 +11,10 @@ import {
   setupRequest,
 } from '../src/mev/mev-form.ts';
 import { REDEPLOY_AFTER_MS as SERVER_REDEPLOY_AFTER_MS } from '../../src/mev/setup.ts';
+import {
+  DEFAULT_GUIDE_PARAMS, NODE_HARDWARE_BASELINE, initialGuideParams, isPrivateControlHost, mainLinkCommand,
+  opsCommands, rethStartCommand, shellArg, splitHostPort, workerControlUrl, workerInstallCommand,
+} from '../src/mev/mev-deploy-guide.ts';
 import { parseRoute } from '../src/route-parse.ts';
 
 const OPERATOR = '0x00000000000000000000000000000000000000a1';
@@ -188,4 +192,58 @@ test('设置同步状态机：编辑中服务端变更、保存后刷新在途�
   edited = revertSettingsSync(edited, s2);
   assert.equal(edited.form.minNetUsd, '6');
   assert.equal(edited.touched, false);
+});
+
+test('部署指南命令生成器：IPC 与外部 RPC 模式、私网/公网协议判定、可选参数与 Shell 安全转义', () => {
+  assert.equal(NODE_HARDWARE_BASELINE.length, 4);
+  assert.equal(isPrivateControlHost('100.64.0.9'), true);
+  assert.equal(isPrivateControlHost('100.127.255.254'), true);
+  assert.equal(isPrivateControlHost('100.128.0.1'), false);
+  assert.equal(isPrivateControlHost('mev.example.com'), false);
+  assert.deepEqual(splitHostPort('100.64.0.9:4735'), { host: '100.64.0.9', port: '4735' });
+  assert.deepEqual(splitHostPort('[fd7a:115c:a1e0::1]:4735'), { host: 'fd7a:115c:a1e0::1', port: '4735' });
+
+  const prefilled = initialGuideParams({
+    stage: 'ready', managed: true, remote: true, workerId: 'hetzner-reth-01',
+    operator: OPERATOR, owner: OWNER, rpcHost: '127.0.0.1:8545', defaultRpc: false,
+    wallet: null, rpcError: null, deploy: null, error: null, checkedAt: 1,
+  }, { ...view().worker, mode: 'remote', workerId: 'hetzner-reth-01', urlHost: '100.64.0.9:4735' });
+  assert.equal(prefilled.workerHost, '100.64.0.9');
+  assert.equal(prefilled.workerPort, '4735');
+  assert.equal(prefilled.workerId, 'hetzner-reth-01');
+  assert.equal(prefilled.owner, OWNER);
+
+  // IPC 模式（未填 executor 时省略 --executor，以便接入后在页面部署）
+  const ipcCmd = workerInstallCommand(prefilled);
+  assert.match(ipcCmd, /--listen 100\.64\.0\.9:4735/);
+  assert.match(ipcCmd, /--ipc-path \/var\/lib\/reth\/reth\.ipc/);
+  assert.match(ipcCmd, /--reth-group reth/);
+  assert.ok(!ipcCmd.includes('--executor'), '未填合约地址时省略 --executor');
+  assert.equal(workerControlUrl(prefilled), 'http://100.64.0.9:4735');
+  assert.match(mainLinkCommand(prefilled), /--set-mev-remote --mev-worker-url http:\/\/100\.64\.0\.9:4735 --mev-worker-id hetzner-reth-01/);
+  assert.match(rethStartCommand(prefilled), /reth node --chain mainnet --minimal/);
+
+  // 外部 RPC 过渡模式 + 公网域名（强制 https://）+ 已有 executor + 换行/特殊字符转义
+  const rpcParams = {
+    ...DEFAULT_GUIDE_PARAMS,
+    transport: 'rpc',
+    workerHost: 'mev.example.com',
+    workerPort: '8443',
+    workerId: "node '1'\nrm -rf /",
+    owner: OWNER,
+    executor: EXECUTOR,
+    rpcUrl: 'https://eth-mainnet.example.com/v2/key',
+    wsUrl: '',
+  };
+  assert.equal(workerControlUrl(rpcParams), 'https://mev.example.com:8443');
+  const rpcCmd = workerInstallCommand(rpcParams);
+  assert.ok(!rpcCmd.includes('--ipc-path'));
+  assert.ok(rpcCmd.includes(`--executor ${EXECUTOR}`));
+  assert.ok(rpcCmd.includes(`--worker-id ${shellArg(rpcParams.workerId)}`));
+  assert.ok(!rpcCmd.includes('\nrm -rf /'), '严禁通过换行符注入额外 Shell 命令');
+  const ops = opsCommands(rpcParams);
+  assert.match(ops.rotateToken, /--control-token-stdin/);
+  assert.match(ops.forkCheck, /mev-fork-check\.ts --rpc https:\/\/eth-mainnet\.example\.com\/v2\/key/);
+  assert.match(ops.unbindAndUninstall, /--unset-mev/);
+  assert.match(ops.unbindAndUninstall, /--uninstall/);
 });

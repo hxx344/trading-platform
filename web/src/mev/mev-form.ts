@@ -17,6 +17,7 @@ export const MEV_TABS: readonly { id: MevTab; label: string }[] = [
   { id: 'transactions', label: '交易' },
   { id: 'pools', label: '池子与代币' },
   { id: 'settings', label: '设置' },
+  { id: 'deploy', label: '部署指南' },
 ];
 export const mevHref = (tab: MevTab): string => (tab === 'overview' ? '#/mev' : `#/mev/${tab}`);
 

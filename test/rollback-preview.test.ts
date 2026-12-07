@@ -109,7 +109,7 @@ test('回退预览：非法、相同、更新、过早与未发布版本明确�
     assert.ok(!answer.supported && answer.reason.length > 0);
   }
   assert.equal(evaluateRollback({ current: '', target: 'v0.164.0', facts: facts() }).supported, false);
-  const unreviewed = report('v0.203.0', 'v0.202.0');
+  const unreviewed = report('v0.205.0', 'v0.204.0');
   assert.equal(unreviewed.items.length, 1);
   assert.equal(item(unreviewed, 'unreviewed-range').verdict, 'unknown');
   assert.equal(unreviewed.overall, 'unknown');
@@ -251,6 +251,24 @@ test('回退规则表：README 行与规则双向对应，id 唯一、版本已�
   assert.ok(ROLLBACK_KNOWN_RELEASES.includes(ROLLBACK_RULES_REVIEWED_THROUGH));
   assert.equal(ROLLBACK_KNOWN_RELEASES.at(-1), ROLLBACK_KNOWN_RELEASES_THROUGH);
   assert.ok(ROLLBACK_RULES.every(rule => rule.before.localeCompare(ROLLBACK_RULES_REVIEWED_THROUGH, undefined, { numeric: true }) <= 0));
+});
+
+test('回退预览：v0.204.0 回到 v0.203.0 时仍有 Hyperliquid 账户文件即阻断', () => {
+  const kept = item(report('v0.204.0', 'v0.203.0', facts({ dataFiles: { ...emptyFiles(), 'hyperliquid-account.json': true } })), 'native-hyperliquid');
+  assert.equal(kept.verdict, 'blocking');
+  assert.ok(kept.steps.some(step => step.includes('移除 Hyperliquid 账户')));
+  assert.equal(item(report('v0.204.0', 'v0.203.0'), 'native-hyperliquid').verdict, 'compatible');
+  // 文件被直接删掉（吊销）时库里可能还留着账户行与任务：原生跨所启用就交人工核对，不报兼容。
+  assert.equal(item(report('v0.204.0', 'v0.203.0', facts({ nativeConfigured: true })), 'native-hyperliquid').verdict, 'unknown');
+  const unreadable = item(report('v0.204.0', 'v0.203.0', facts({ nativeConfigured: null })), 'native-hyperliquid');
+  assert.equal(unreadable.verdict, 'unknown');
+  assert.equal(JSON.stringify(unreadable).includes('原生跨所已启用'), false, '读不到时不说已启用');
+  // 能读执行器库时按账户行判定：有行即阻断（即使启动时未启用原生跨所），无行即兼容。
+  assert.equal(item(report('v0.204.0', 'v0.203.0', facts({ hyperliquidRegistered: true })), 'native-hyperliquid').verdict, 'blocking');
+  assert.equal(item(report('v0.204.0', 'v0.203.0', facts({ nativeConfigured: true, hyperliquidRegistered: false })), 'native-hyperliquid').verdict, 'compatible');
+  assert.equal(item(report('v0.204.0', 'v0.203.0', facts({ dataFiles: null })), 'native-hyperliquid').verdict, 'unknown');
+  // 没有跨过 v0.204.0 这条边界时不出现。
+  assert.equal(report('v0.203.0', 'v0.202.0').items.some(row => row.id === 'native-hyperliquid'), false);
 });
 
 const withFiles = (...names: string[]) => {

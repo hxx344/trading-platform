@@ -83,9 +83,10 @@ test('HTTP：正确令牌 303 下发按端口命名的会话 cookie；登录后�
   assert.equal((await fetch(base + '/api/state')).status, 401);
   assert.equal((await fetch(base + '/api/native-spread/state')).status, 401);
   assert.equal((await fetch(base + '/api/native-spread/var-session')).status, 401);
+  assert.equal((await fetch(base + '/api/native-spread/hl-account')).status, 401);
   assert.equal((await fetch(base + '/api/native-spread/symbols')).status, 401);
   assert.equal((await fetch(base + '/api/native-spread/details')).status, 401);
-  for (const path of ['preview', 'start', 'stop', 'request-status', 'refresh', 'var-session', 'var-session/refresh', 'var-session/remove']) {
+  for (const path of ['preview', 'start', 'stop', 'request-status', 'refresh', 'var-session', 'var-session/refresh', 'var-session/remove', 'hl-account', 'hl-account/remove']) {
     assert.equal((await post(base, '/api/native-spread/' + path, {}, {})).status, 401);
     assert.equal((await fetch(base + '/api/native-spread/' + path, { method: 'POST', headers: { cookie } })).status, 403);
   }

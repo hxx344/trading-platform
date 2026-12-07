@@ -78,3 +78,52 @@ Var 仅在备用规格的询价回显、数量、价格和数量限制均通过�
 原生双腿确认、自动规则启停可在掉答或刷新后按原编号核对。兼容请求形态和持久受理规则见[交易请求回执 v1](trade-requests.md)。
 
 [原生执行模块](../src/native-spread/execution-module.ts)提供订单政策和手工持仓归属校验。它在核心创建后绑定同一执行器的账户变更、任务结单、停止发送及关闭通知，并注册执行域中的启停回执。未启用自动规则或规则库打不开时，旧原生任务仍可按原记录恢复及结算。接线的直接回退版本为 `v0.169.0`，保留当前执行 SQLite 和账户配置。
+
+## Hyperliquid 场所（`v0.204.0`，R3）
+
+原生跨所把 Hyperliquid 作为第五个可下单场所（场所标识 `hyperliquid`，USDC 结算），可与 Binance、Bybit、OKX、Variational 任意一腿配对；Var 标的筛选的「跨所」跳转同时认 Hyperliquid 腿（[var-screener.md](var-screener.md) 第 5 节）。
+
+### 用户可见行为
+
+- **账户录入**：原生跨所页新增「Hyperliquid 账户」卡片，填交易账户地址（主账户或子账户）、子账户时再填所属主账户地址，以及主账户授权的 **API 钱包私钥**。保存前向 Hyperliquid 核对三件事：API 钱包确实授权给该主账户（`userRole`）、子账户确实挂在该主账户名下、授权未过期（`extraAgents` / `webData2`）。任何一项不能确认都不保存。私钥只写入数据目录下 600 权限的 `hyperliquid-account.json`（原子改名写入），接口与页面只回显掩码地址、授权到期时间和状态，不回显私钥；日志、错误与事件里不出现私钥。地址在页面视图和日志里打码；执行器 `accounts` 表与账户绑定事件按账户键记完整地址，与其他场所相同。API 钱包不能提币，建议用独立子账户，与 DEX 价差模块的 Entropy 账户分开。
+- **可交易合约**：
+  - 加密：主盘 USDC 永续，合约名与标的同名（`BTC`、`ETH`…），未下架。`kPEPE` 这类千倍合约名不是大写标的，天然排除。
+  - 股票 / ETF：只接受 `src/vendor/perpetual-equities.mjs` 已核对 1:1 的 HIP-3 合约。当前目录里只有 Entropy `io:` 盘（AAPL、CRCL、DRAM、EWY、GOOGL、GPRO、INTC、IONQ、META、MU、NBIS、NVDA、SNDK、XIAOMI）。标的是已知股票代码而目录里没有对应 HIP-3 合约时，Hyperliquid 腿不可用，不会退到主盘同名加密合约。HIP-3 盘须以 USDC 作保证金，否则合约核验不通过。
+- **下单**：Hyperliquid 没有市价单。首腿（IOC 限价，价格界限来自预览）原样发出；对冲腿（市价）换成「对手价外加 5% 保护」的 IOC 限价单。价格按 Hyperliquid 规则取整（最多 5 位有效数字、小数不超过 `6 − szDecimals` 位，整数恒可）；合约目录给执行器的价格步长按「标记价 × 1.25」所在的量级算，价格上穿一个量级时步长仍合法。每笔请求带 `expiresAfter`（发出后 30 秒），过期后交易所不再受理；执行器按 45 秒的请求有效期判断「未送达」。本机时钟须有 NTP 同步（误差在 15 秒内）。
+- **详情、资金费、持仓资产**：双边标的详情读 `l2Book` 深度与 `metaAndAssetCtxs` 的标记价、预言机价和每小时资金费；「相关套利仓位」「执行账户资产」读 `clearinghouseState`（主盘与已核对的 HIP-3 盘），权益按 USDC 分列，与 USDT 腿配对时标 `跨币结算`。
+
+### 影响面
+
+- 资金：新增一个可下真实订单的场所。Hyperliquid 腿的仓位、保证金在用户自己的 Hyperliquid 账户里，本服务不划转资金、不改杠杆和保证金模式。
+- 凭据：新增一份服务端私有文件 `hyperliquid-account.json`。只有执行进程读写；从磁盘删除该文件即吊销，连接器每次读写前都核对文件身份（L207），文件不在或被换过就停用并清空内存里的私钥。
+- 唯一写者：Hyperliquid 账户登记在执行器 `accounts` 表（`venue = 'hyperliquid'`），与 Variational 相同走 `registerAccount` / `unregisterAccount`；账户有未结束任务时拒绝更换或移除。不新增表、不改库结构。
+- 共享代码：`Venue` 联合类型加一项；签名与 msgpack 编码从 `src/varlighter/hyperliquid.ts` 挪到 `src/live/hyperliquid-signing.ts`（执行面不得依赖 `src/varlighter/`），原文件改为转出，DEX 价差的签名行为不变（对拍向量不动）。keccak256 与 secp256k1 原语（`addressOf`、`signDigest`、`recoverDigestAddress`）从 `src/aster/eip712.ts` 挪到 0 层的 `src/core/secp256k1.ts`，`src/live/` 才能引用而不违反分层（`test/architecture.test.ts`）；`src/aster/eip712.ts` 保留 Aster 专用摘要并转出这些原语，既有调用方不变。
+- 原有四所的下单、查单、撤单路径不改。
+
+### 失败与回滚
+
+- 发送前失败（凭据不可用、合约核验失败、盘口读不到、价格不合规则）一律 `not-sent`，不发单。
+- 交易所明确拒绝（应答 `status: err`、单笔 `error`、HTTP 400/422/429）记 `rejected`；IOC「无法立即成交」同属此类，零成交。
+- 超时、断线、5xx、读不懂的应答记 `uncertain`，不重发；执行器沿原客户订单号（`cloid`）查单。
+- 查单：`orderStatus` 答 `unknownOid` 才算「查无」，仍须过了请求有效期并累计多次才判未送达（L039、L212）。成交量取「委托量 − 剩余量」并与 `userFillsByTime` 里该订单号的成交合计核对，两者不一致、成交页满额或读取失败时按读取失败处理，不采信任何一边（L093）。成交均价由逐笔成交按整数最小单位加权。
+- 部分成交的 IOC 应答不直接采信，按「已受理」落库后走查单确认。
+- **回滚到 `v0.203.0`**：旧版 `parseBinding` 不认 `hyperliquid`，库里留着该场所的账户或任务时旧版读到会报错。回退前必须：停止所有含 Hyperliquid 的自动规则；在任务进度与 Hyperliquid 上核实并结清在途单和两腿持仓；在页面移除 Hyperliquid 账户（移除后 `accounts` 表不再有该行）。然后在系统更新里切回 `v0.203.0`，保留数据目录。`hyperliquid-account.json` 旧版不读，可留可删。回退预览（[update.md](update.md)）的判定：`hyperliquid-account.json` 还在，或执行器 `accounts` 表仍有 Hyperliquid 账户行（文件可能是在账户正忙时被直接删掉的），给阻断项；两者都没有才报兼容；读不到账户行时，原生跨所未启用报兼容，否则给「无法确认」并指向页面人工核对。
+- **已知限制**：主盘加密合约按「合约名与标的同名」认定与对手所 1:1，没有跨所身份或标记价偏离核对，与原有四所的同名假设相同。新标的首次配对前先在双边标的详情里对一眼两所的标记价。
+- **手工替换账户文件**：账户有未结束任务时不要手工替换或删除文件——连接器要求内存里的凭据版本与执行器登记的一致，登记在账户正忙时会被拒，Hyperliquid 腿随即不可查单、不可下单，在途任务只能转人工。账户空闲时：启动读到的文件版本低于执行器登记过的版本，或运行中发现文件被换成内容不同的另一份，凭据版本抬到已见过和已登记的版本之上，并把新版本按 600 权限原子写回文件，之后重启不再变化；写回失败只记日志，下次重启会重新登记。启动时读到同地址、同版本号但私钥不同的文件不会抬版本（内存里没有旧内容可比），请改用页面保存。
+
+### 本次不做
+
+- trade.xyz（`xyz:`）等其他 HIP-3 盘：未进已核对目录，重跑 `scripts/perpetual-equities.mjs` 核对后才放开。
+- 自动划转、杠杆与保证金模式设置、主盘与 HIP-3 盘之间的资金调拨、`dexAbstraction` 开关。
+- 挂单（GTC / 只挂单）与本地追价；只发 IOC。
+- WebSocket 下单与盘口推送；Hyperliquid 腿的盘口按需走 REST。
+- 测试网。
+- 真实账户实测：全部结论来自替身交易所，登记在 [live-results.md](live-results.md) 待实测。
+- 行情监控「合约价差机会」带入原生跨所的入口：仍只认原有场所，未加 Hyperliquid。
+
+### 实际做法与验证
+
+- 代码位置：连接器 `src/live/hyperliquid.ts`（下单、查单、撤单、账户与持仓）、合约与盘口 `src/live/hyperliquid-market.ts`、账户文件 `src/live/hyperliquid-account.ts`、签名 `src/live/hyperliquid-signing.ts`；页面 `web/src/NativeHyperliquidAccount.tsx` 与 `web/src/native-hyperliquid.ts`；接口 `GET/POST /api/native-spread/hl-account`、`POST /api/native-spread/hl-account/remove`（会话与 CSRF 保护，只读令牌不可访问）。
+- 客户订单号：执行器的 `pa1-<24 位十六进制>-<腿>[r<n>]` 一一映射为 Hyperliquid 的 16 字节 `cloid`（`0xa1…`），查单与撤单都按它定位。
+- 测试：`test/live-hyperliquid.test.ts`（替身 `/info` 与 `/exchange`，覆盖下单各应答分类、未送达、查单核对、撤单、授权核对与账户文件；账户文件 3 项依赖 POSIX 权限位，Windows 跳过，只在 CI 执行）、`test/native-spread-hyperliquid.test.ts`（合约映射、详情、资金费、账户接口鉴权）、`web/test/native-hyperliquid.test.mjs`、`web/test/native-spread-form.test.mjs`。
+- 浏览器（`node scripts/dev-var-screener.ts --port 4735` 替身，1280 与 390 宽度）：账户卡片展开、格式不合提示、授权被拒提示、保存成功后场所由「未绑定」变为可选且已绑定账户数加一、到期前提醒、移除确认框与移除后恢复未配置；`#/native-spread/BTCUSDT/binance/hyperliquid` 与 `#/native-spread/ETHUSDT/hyperliquid/variational` 直开能带入两腿；两个宽度下整页无横向溢出，控制台只有替身未提供的 `/api/update`、`/api/host`、`/api/read-token` 404。替身筛选数据里没有 Hyperliquid 外所费率行，筛选页到 Hyperliquid 的跳转方向由 `web/test/native-spread-form.test.mjs` 覆盖。

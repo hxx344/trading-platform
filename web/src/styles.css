@@ -567,6 +567,8 @@ span.news-coin{cursor:default}
 .oil-page .ns-var-bar{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
 .oil-page .ns-var-summary{display:flex;flex-direction:column;gap:3px;min-width:0}
 .oil-page .ns-var-summary strong{font-size:13px;color:var(--text-primary)}
+.oil-page .ns-var-warning{font-size:12px;color:var(--warning);overflow-wrap:anywhere}
+.oil-page .ns-var-panel + .ns-var-panel{margin-top:-4px}
 .oil-page .variational-session{margin-top:12px;padding:14px;border:1px solid var(--surface-4);border-radius:var(--radius-md);background:var(--surface-1);display:grid;gap:12px}
 .oil-page .variational-session-heading{display:flex;align-items:flex-start;justify-content:space-between;gap:12px}
 .oil-page .variational-session-heading h3{font-size:14px;color:var(--text-primary)}

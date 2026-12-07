@@ -4,7 +4,9 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
+import { ContractError } from '../src/contracts.ts';
 import { createExecutor } from '../src/executor.ts';
+import type { HyperliquidContract } from '../src/live/hyperliquid-market.ts';
 import { createVariationalSession } from '../src/monitor/variational-session.ts';
 import { createNativeSpreadDetails } from '../src/native-spread/details.ts';
 import { runExecutor } from '../src/runtime.ts';
@@ -52,6 +54,53 @@ variational.listInstrument({ ...varEqRules, symbol: 'EIDOUSDT' }, { bid: '11.035
 binance.setBook('BTCUSDT', { bid: '59850.0', ask: '59852.0' });
 bybit.setBook('BTCUSDT', { bid: '59861.0', ask: '59865.0' });
 variational.openAccount(varAddr, { BTCUSDT: 'one-way', ETHUSDT: 'one-way', INTCUSDT: 'one-way', EIDOUSDT: 'one-way' });
+
+// Hyperliquid 替身：模拟场所加一个只在内存里的账户卡片（不落盘、不留私钥），用来走页面流程。
+const hyperliquid = new SimulatedVenue('hyperliquid', () => Date.now());
+const hlRules = { kind: 'linear-perpetual' as const, settleAsset: 'USDC' as const, contractSize: '1', tickSize: '0.1', quantityStep: '0.001', minQuantity: '0.001', maxQuantity: '10000', maxMarketQuantity: '1000', minNotional: '10', catalogVersion: 'sim-hl-1' };
+const hlBooks: Record<string, { bid: string; ask: string }> = { BTC: { bid: '59855', ask: '59857' }, ETH: { bid: '2679.9', ask: '2680.1' } };
+for (const [base, book] of Object.entries(hlBooks)) hyperliquid.listInstrument({ ...hlRules, symbol: `${base}USDT` }, book);
+let hlSaved: { address: string; updatedAt: string; version: number } | null = null, hlVersion = 0;
+(hyperliquid as { available?: () => boolean }).available = () => hlSaved !== null;
+const hlMask = (address: string) => `${address.slice(0, 6)}…${address.slice(-4)}`;
+const hlAccount = {
+  view: () => ({
+    available: true, configured: hlSaved !== null, status: hlSaved ? 'ready' : 'missing', addressMasked: hlSaved ? hlMask(hlSaved.address) : null, masterMasked: null,
+    agentMasked: hlSaved ? '0x19e7…0bd3' : null, validUntil: hlSaved ? new Date(Date.now() + 5 * 86_400_000).toISOString() : null, updatedAt: hlSaved?.updatedAt ?? null,
+    credentialVersion: hlSaved?.version ?? 0, error: '',
+  }),
+  async update(body: unknown) {
+    const raw = (body ?? {}) as { address?: unknown; privateKey?: unknown };
+    const address = typeof raw.address === 'string' ? raw.address.trim().toLowerCase() : '';
+    if (!/^0x[0-9a-f]{40}$/.test(address)) throw new ContractError(400, 'hl_account', '交易账户地址须为 0x 开头的 40 位十六进制地址');
+    if (typeof raw.privateKey !== 'string' || !/^(?:0x)?[0-9a-fA-F]{64}$/.test(raw.privateKey.trim())) throw new ContractError(400, 'hl_account', 'API 钱包私钥须为 64 位十六进制');
+    if (address.endsWith('dead')) throw new ContractError(400, 'hl_agent', 'Hyperliquid 未确认该 API 钱包已获授权');
+    if (!hyperliquid.accounts.has(address)) hyperliquid.openAccount(address, { BTCUSDT: 'one-way', ETHUSDT: 'one-way' });
+    hlSaved = { address, updatedAt: new Date().toISOString(), version: ++hlVersion };
+    executor.registerAccount({ venue: 'hyperliquid', environment: 'simulated', accountId: address, accountMode: 'one-way', credentialVersion: hlSaved.version });
+  },
+  async remove() {
+    if (!executor.unregisterAccount('hyperliquid')) throw new ContractError(409, 'account_busy', 'Hyperliquid 账户有未结束的任务，暂不能移除');
+    hlSaved = null;
+  },
+};
+const hlMarket = {
+  async contract(symbol: string): Promise<HyperliquidContract> {
+    const base = symbol.slice(0, -4), book = hlBooks[base];
+    if (!book) throw new Error(`Hyperliquid 没有 ${base} 合约`);
+    return { symbol, base, coin: base, dex: '', asset: 0, szDecimals: 3, assetClass: 'crypto', markPrice: book.bid, oraclePrice: book.bid, midPrice: null, fundingRate: '0.0000125', openInterest: '1200', maxLeverage: 20, onlyIsolated: false, receivedAt: Date.now() };
+  },
+  async book(coin: string) {
+    const book = hlBooks[coin];
+    if (!book) throw new Error(`Hyperliquid 没有 ${coin} 盘口`);
+    const step = Number(book.bid) > 10_000 ? 1 : 0.1, level = (price: string, offset: number, quantity: string) => ({ price: String(Math.round((Number(price) + offset) * 10) / 10), quantity });
+    return {
+      coin, sourceTime: Date.now() - 300, receivedAt: Date.now(),
+      bids: [level(book.bid, 0, '0.8'), level(book.bid, -step, '3'), level(book.bid, -5 * step, '40')],
+      asks: [level(book.ask, 0, '0.9'), level(book.ask, step, '3'), level(book.ask, 5 * step, '40')],
+    };
+  },
+};
 
 const fakeJson = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
 const fakeVarFetch = async (url: string, init: RequestInit = {}) => {
@@ -103,7 +152,7 @@ const fakeVarFetch = async (url: string, init: RequestInit = {}) => {
 };
 
 
-const executor = createExecutor({ store, nativeRules: createNativeRules, connectors: [binance, bybit, variational], transfers: aster, adl: asterTrading, positions: asterTrading });
+const executor = createExecutor({ store, nativeRules: createNativeRules, connectors: [binance, bybit, variational, hyperliquid], transfers: aster, adl: asterTrading, positions: asterTrading });
 if (!executor.acquire()) throw new Error('写入租约被占用');
 for (const binding of SIM_BINDINGS) executor.registerAccount(binding);
 
@@ -126,8 +175,9 @@ const nativeDetails = createNativeSpreadDetails({
   fetchImpl: fakePublicFetch as never,
   variationalFetch: fakeVarFetch as never,
   variationalSession: varSession,
-  connectors: [binance, bybit, variational],
-  accounts: () => (store.db.prepare('SELECT venue, environment, account_id, account_mode, credential_version FROM accounts WHERE environment = ?').all('simulated') as { venue: 'binance' | 'bybit' | 'variational'; environment: 'simulated'; account_id: string; account_mode: 'standard' | 'unified' | 'one-way'; credential_version: number }[])
+  hyperliquidMarket: hlMarket,
+  connectors: [binance, bybit, variational, hyperliquid],
+  accounts: () => (store.db.prepare('SELECT venue, environment, account_id, account_mode, credential_version FROM accounts WHERE environment = ?').all('simulated') as { venue: 'binance' | 'bybit' | 'variational' | 'hyperliquid'; environment: 'simulated'; account_id: string; account_mode: 'standard' | 'unified' | 'one-way'; credential_version: number }[])
     .map(r => ({ venue: r.venue, environment: r.environment, accountId: r.account_id, accountMode: r.account_mode, credentialVersion: r.credential_version })),
   varScreenerDetail: base => screener.listingDetail(base),
 });
@@ -141,7 +191,7 @@ const run = runExecutor({
   passes: ['jobs', 'transfers'],
   ...demoHttp(executor, {
     modules: [varScreenerHttp(() => screener.views), nativeSpreadModule(nativeSpreadExecution(executor), {
-      variational: varSession, nativeBases: () => screener.nativeBases(), details: nativeDetails,
+      variational: varSession, hyperliquid: hlAccount, nativeBases: () => screener.nativeBases(), details: nativeDetails,
     }).http!],
     flags: { varScreener: true },
   }),

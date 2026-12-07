@@ -13,6 +13,7 @@ export const VENUE_SETTLE: Record<Venue, 'USDT' | 'USDC'> = {
   bybit: 'USDT',
   okx: 'USDT',
   variational: 'USDC',
+  hyperliquid: 'USDC',
 };
 
 export interface NativeSpreadImportOptions {
@@ -90,6 +91,10 @@ export function prepareNativeSpreadImport(row: Pick<PerpetualSpread, 'base' | 'l
   return { pair, href: nativeSpreadHref(pair), reason: null };
 }
 
+/** Var 筛选「跨所」跳转可选的对手场所。 */
+const SCREENER_PEER_VENUES = [...CEX_VENUES, 'hyperliquid'] as const;
+type ScreenerPeerVenue = CexVenue | 'hyperliquid';
+
 export function varScreenerNativeHref(
   item: Pick<VarStatsListing, 'symbol' | 'category' | 'contractType' | 'fundingAnnualized'> & { externalFunding: readonly ExternalVenueFunding[] },
   preferredExtVenue?: string,
@@ -102,15 +107,20 @@ export function varScreenerNativeHref(
   const symbol = `${item.symbol}USDT`;
   if (!isNativeSymbol(symbol)) return null;
 
-  const eligibleExt = item.externalFunding.filter((ext): ext is ExternalVenueFunding & { venue: CexVenue } =>
-    (CEX_VENUES as readonly string[]).includes(ext.venue)
-    && ext.symbol === nativeVenueSymbol(ext.venue, item.symbol)
-    && (!isVerifiedEquity || verifiedEquityBase(ext.venue, ext.symbol) === item.symbol));
+  // 对手场所：三家 CEX 与 Hyperliquid。合约名须与原生跨所要下单的那个一致（Hyperliquid 的 kPEPE 这类换算合约因此排除）。
+  // Hyperliquid 的股票 / ETF 合约在 io 盘，筛选数据里记在 Entropy 场所下（合约名 io:<代码>），按 Entropy 的已核对清单认。
+  const eligibleExt = item.externalFunding.flatMap(ext => {
+    const peer = ext.venue === 'entropy' ? (isVerifiedEquity ? 'hyperliquid' : null) : ext.venue;
+    if (peer === null || !(SCREENER_PEER_VENUES as readonly string[]).includes(peer)) return [];
+    if (ext.symbol !== nativeVenueSymbol(peer as ScreenerPeerVenue, item.symbol)) return [];
+    if (isVerifiedEquity && verifiedEquityBase(ext.venue, ext.symbol) !== item.symbol) return [];
+    return [{ ...ext, peer: peer as ScreenerPeerVenue }];
+  });
   if (isVerifiedEquity && eligibleExt.length === 0) return null;
 
-  let matched: (ExternalVenueFunding & { venue: CexVenue }) | null = null;
+  let matched: (ExternalVenueFunding & { peer: ScreenerPeerVenue }) | null = null;
   if (preferredExtVenue !== undefined) {
-    matched = eligibleExt.find(ext => ext.venue === preferredExtVenue) ?? null;
+    matched = eligibleExt.find(ext => ext.venue === preferredExtVenue || ext.peer === preferredExtVenue) ?? null;
     if (!matched) return null;
   } else if (eligibleExt.length > 0) {
     if (item.fundingAnnualized !== null && Number.isFinite(item.fundingAnnualized)) {
@@ -124,7 +134,7 @@ export function varScreenerNativeHref(
     }
   }
 
-  const cexVenue: CexVenue = matched?.venue ?? 'binance';
+  const cexVenue: ScreenerPeerVenue = matched?.peer ?? 'binance';
   let longVenue: Venue = cexVenue;
   let shortVenue: Venue = 'variational';
   if (matched && item.fundingAnnualized !== null && Number.isFinite(item.fundingAnnualized) && Number.isFinite(matched.annualized) && item.fundingAnnualized !== matched.annualized) {

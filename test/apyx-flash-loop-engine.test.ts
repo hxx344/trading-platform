@@ -30,6 +30,8 @@ import {
   ApyxFlashLoopEngine,
   FLASH_LOOP_FINAL_UNWIND_DEFAULT_MAX_SPREAD_BPS,
   FLASH_LOOP_FINAL_UNWIND_HARD_MAX_SPREAD_BPS,
+  FlashLoopStrcHedger,
+  parseReceiptMorphoRepayEvent,
 } from '../src/apyx/flash-loop-engine.ts';
 import {
   computeEmergencyStrictRepayShares,
@@ -37,7 +39,7 @@ import {
   planDeLeverageToTargetLtv,
   verifyDeLoopPostLtvInvariant,
 } from '../src/apyx/flash-loop-math.ts';
-import { ApyxFlashLoopStore } from '../src/apyx/flash-loop-store.ts';
+import { ApyxFlashLoopStore, type FlashLoopTxRecord } from '../src/apyx/flash-loop-store.ts';
 import { DEFAULT_FLASH_LOOP_CONFIG, type FlashLoopConfig } from '../src/apyx/flash-loop-types.ts';
 import { hedgeAccountKey } from '../src/apyx/exec-types.ts';
 import { createApyxL205Coordinator } from '../src/apyx/l205-coordinator.ts';
@@ -385,9 +387,9 @@ test('observe mode: full 3-way route quote & simulated open/exit without real tx
     }, 'sess-1');
     assert.equal(started.status, 'running');
     assert.equal(started.mode, 'observe');
-    assert.equal(FakeWebSocket.instances.length, 1);
+    assert.equal(FakeWebSocket.instances.length, 2);
 
-    const ws = FakeWebSocket.instances[0]!;
+    const ws = FakeWebSocket.instances[FakeWebSocket.instances.length - 1]!;
     ws.openNow();
     await new Promise(r => setTimeout(r, 10));
     ws.pushBlock(26_572_501);
@@ -497,7 +499,7 @@ test('live mode: WS newHeads N+1 open + Morpho liquidity dynamic shrinking + Par
     assert.equal(started.status, 'running');
     assert.equal(started.mode, 'live');
 
-    const ws = FakeWebSocket.instances[0]!;
+    const ws = FakeWebSocket.instances[FakeWebSocket.instances.length - 1]!;
     ws.openNow();
     await new Promise(r => setTimeout(r, 10));
     ws.pushBlock(26_572_500);
@@ -4189,7 +4191,7 @@ test('Phase 0/1 [P0-3 / P1-12 / S3]: weekend projected LTV pre-Monday reduction,
       confirmBinanceAccount: BINANCE_BINDING.accountId,
     }, 'sess-p03');
 
-    const ws = FakeWebSocket.instances[0]!;
+    const ws = FakeWebSocket.instances[FakeWebSocket.instances.length - 1]!;
     ws.openNow();
     await new Promise(r => setTimeout(r, 10));
 
@@ -4516,7 +4518,7 @@ test('Phase 0 [P0-5 / P1-5]: anti-knife-catching (maxDiscountPct, apyVaultRate d
       confirmWallet: VAULT_ADDR,
       confirmBinanceAccount: BINANCE_BINDING.accountId,
     }, 'sess-p05');
-    const ws = FakeWebSocket.instances[0]!;
+    const ws = FakeWebSocket.instances[FakeWebSocket.instances.length - 1]!;
     ws.openNow();
     await new Promise(r => setTimeout(r, 10));
 
@@ -5069,7 +5071,7 @@ test('Phase 0/1 [P1-6 / P1-7 / P1-8 / P1-9 / P2 / P3-9 / S4 / S5 / A2]: hedger U
     assert.equal(viewBefore.blockers.some(b => /Binance|CR/.test(b)), false, 'apyUSD/apxUSD must have zero Binance/CR blockers');
 
     await apxEngine.start({ requestId: 'a2-start-1', mode: 'observe', expectedRevision: 2 }, 'sess-a2');
-    const ws = FakeWebSocket.instances[0]!;
+    const ws = FakeWebSocket.instances[FakeWebSocket.instances.length - 1]!;
     ws.openNow();
     await new Promise(r => setTimeout(r, 10));
     ws.pushBlock(26_650_001);
@@ -5851,7 +5853,7 @@ test('R3 #44 [P1-1 / P1-2 / P1-3 / P1-4]: ops attention keeps Keeper active, apy
       config: { ...DEFAULT_FLASH_LOOP_CONFIG, marketKey: 'apyusd-apxusd', minDiscountPct: 8, enableBinanceHedge: false },
     }, 'sess-p12');
     await apxEngine.start({ requestId: 'p12-start', mode: 'observe', expectedRevision: 2 }, 'sess-p12');
-    const ws = FakeWebSocket.instances[0]!;
+    const ws = FakeWebSocket.instances[FakeWebSocket.instances.length - 1]!;
     ws.openNow();
     await new Promise(r => setTimeout(r, 10));
     ws.pushBlock(26_740_001);
@@ -6866,7 +6868,7 @@ test('v0.206.0 [P0 #2]: off-hours de-leveraging genuinely lowers LTV below cap (
 
     // Clear idle USDC to test swap-backed executeDeLoop lowering LTV on Block 1 -> no retrigger on Block 2!
     chain.usdcBalance = 0n;
-    const ws = FakeWebSocket.instances[0]!;
+    const ws = FakeWebSocket.instances[FakeWebSocket.instances.length - 1]!;
     ws.openNow();
     await new Promise(r => setTimeout(r, 10));
 
@@ -9716,7 +9718,7 @@ test('安全审计 [P0-4 / P1-10 / P1-11]：多笔 tip_confirmed 倒序回滚、
       makePositionAdjustedLog(VAULT_ADDR, OP_ADDR, 1, FLASH_LOOP_CONTRACTS.paraswapV62, 10_020n * 10n ** 18n, 6_010n * 1_000_000n),
       {
         address: APYX_CONTRACTS.morphoBlue.toLowerCase(),
-        topics: [MORPHO_BORROW_TOPIC, MOCK_MARKET_ID, padTopicAddr(VAULT_ADDR)],
+        topics: [MORPHO_BORROW_TOPIC, MOCK_MARKET_ID, padTopicAddr(VAULT_ADDR), padTopicAddr(VAULT_ADDR)],
         data: coder.encode(['address', 'uint256', 'uint256'], [VAULT_ADDR, 6_010n * 1_000_000n, 6_015n * 1_000_000n]),
       },
     ],
@@ -9879,7 +9881,7 @@ test('安全审计 [P0-4 / P1-10 / P1-11]：多笔 tip_confirmed 倒序回滚、
       makePositionAdjustedLog(VAULT_ADDR, OP_ADDR, 1, FLASH_LOOP_CONTRACTS.paraswapV62, 9_876n * 10n ** 18n, 5_555n * 1_000_000n),
       {
         address: APYX_CONTRACTS.morphoBlue.toLowerCase(),
-        topics: [MORPHO_BORROW_TOPIC, MOCK_MARKET_ID, padTopicAddr(VAULT_ADDR)],
+        topics: [MORPHO_BORROW_TOPIC, MOCK_MARKET_ID, padTopicAddr(VAULT_ADDR), padTopicAddr(VAULT_ADDR)],
         data: coder.encode(['address', 'uint256', 'uint256'], [VAULT_ADDR, 5_555n * 1_000_000n, 5_560n * 1_000_000n]),
       },
     ],
@@ -11580,7 +11582,7 @@ test('R3 审查回归 [P1-2]：syncBenignReorgReceipt 保护已闭仓 deloop 完
         makePositionAdjustedLog(VAULT_ADDR, OP_ADDR, 1, FLASH_LOOP_CONTRACTS.paraswapV62, 10_010n * 10n ** 18n, 6_005n * 1_000_000n),
         {
           address: APYX_CONTRACTS.morphoBlue.toLowerCase(),
-          topics: [MORPHO_BORROW_TOPIC, MOCK_MARKET_ID, padTopicAddr(VAULT_ADDR)],
+          topics: [MORPHO_BORROW_TOPIC, MOCK_MARKET_ID, padTopicAddr(VAULT_ADDR), padTopicAddr(VAULT_ADDR)],
           data: coder.encode(['address', 'uint256', 'uint256'], [VAULT_ADDR, 6_005n * 1_000_000n, 6_005n * 1_000_000n]),
         },
       ],
@@ -12088,7 +12090,7 @@ test('R3 Round-2 回归 [P1-1]：良性重组直达 finalized 须先校验并重
         makePositionAdjustedLog(VAULT_ADDR, OP_ADDR, 1, FLASH_LOOP_CONTRACTS.paraswapV62, 10_300n * 10n ** 18n, 6_050n * 1_000_000n),
         {
           address: APYX_CONTRACTS.morphoBlue.toLowerCase(),
-          topics: [MORPHO_BORROW_TOPIC, MOCK_MARKET_ID, padTopicAddr(VAULT_ADDR)],
+          topics: [MORPHO_BORROW_TOPIC, MOCK_MARKET_ID, padTopicAddr(VAULT_ADDR), padTopicAddr(VAULT_ADDR)],
           data: coder.encode(['address', 'uint256', 'uint256'], [VAULT_ADDR, 6_050n * 1_000_000n, 6_055n * 1_000_000n]),
         },
       ],
@@ -12520,5 +12522,465 @@ test('R3 Round-2 回归 [P2-1]：runReconcileTipConfirmedFinality 优先取 fina
   } finally {
     await eng.drain();
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('审计 P2 & P3：Morpho Repay 解析器真实日志字节、WS 链 ID 拒接与 updateWalletRpc 重置、紧急降杠杆截止块自愈、在途远截止块告警与循环贷对冲落库停机', async () => {
+  const MORPHO_REPAY_TOPIC = hexOf(
+    keccak256(utf8('Repay(bytes32,address,address,uint256,uint256)')),
+  ).toLowerCase();
+  const OTHER_CALLER = '0x8888888888888888888888888888888888888888';
+
+  // 1) parseReceiptMorphoRepayEvent：真实 Morpho Blue ABI（topics[2]=caller, topics[3]=onBehalf, data=assets+shares 两字）
+  {
+    const assets1 = 12_345_678n;
+    const shares1 = 11_111_222_333_444n;
+    const assets2 = 5_000_000n;
+    const shares2 = 4_500_000_000_000n;
+    const validLog1 = {
+      address: APYX_CONTRACTS.morphoBlue,
+      topics: [MORPHO_REPAY_TOPIC, MOCK_MARKET_ID, padTopicAddr(OTHER_CALLER), padTopicAddr(VAULT_ADDR)],
+      data: coder.encode(['uint256', 'uint256'], [assets1, shares1]),
+    };
+    const validLog2 = {
+      address: APYX_CONTRACTS.morphoBlue,
+      topics: [MORPHO_REPAY_TOPIC, MOCK_MARKET_ID, padTopicAddr(VAULT_ADDR), padTopicAddr(VAULT_ADDR)],
+      data: coder.encode(['uint256', 'uint256'], [assets2, shares2]),
+    };
+    // caller === vault 但 onBehalf !== vault（旧代码错取 topics[2] 会误命中）-> 必须忽略返回 null
+    const wrongOnBehalfLog = {
+      address: APYX_CONTRACTS.morphoBlue,
+      topics: [MORPHO_REPAY_TOPIC, MOCK_MARKET_ID, padTopicAddr(VAULT_ADDR), padTopicAddr(OTHER_CALLER)],
+      data: coder.encode(['uint256', 'uint256'], [999n, 999n]),
+    };
+    const removedLog = { ...validLog1, removed: true };
+    const threeTopicsOnly = { ...validLog1, topics: validLog1.topics.slice(0, 3) };
+
+    assert.equal(parseReceiptMorphoRepayEvent([wrongOnBehalfLog], VAULT_ADDR, MOCK_MARKET_ID), null, 'caller=vault 但 onBehalf!=vault 不得匹配');
+    assert.equal(parseReceiptMorphoRepayEvent([removedLog, threeTopicsOnly], VAULT_ADDR, MOCK_MARKET_ID), null);
+    const parsedSingle = parseReceiptMorphoRepayEvent([validLog1], VAULT_ADDR, MOCK_MARKET_ID);
+    assert.deepEqual(parsedSingle, { assets: assets1, shares: shares1 }, '第三方代还（caller!=vault, onBehalf=vault）须精准解码两字 data');
+    const parsedMulti = parseReceiptMorphoRepayEvent([validLog1, wrongOnBehalfLog, validLog2], VAULT_ADDR, MOCK_MARKET_ID);
+    assert.deepEqual(parsedMulti, { assets: assets1 + assets2, shares: shares1 + shares2 });
+  }
+
+  // 2) setupWallet / updateWalletRpc 校验 WS 链 ID 并拒绝他链 wss；updateWalletRpc 成功后重置 lastBlockNumber；
+  //    runReconcilePendingTxs 对远截止块在途交易发出 60s 限频告警；紧急降杠杆遇 deadline_block_too_far 自动清高水位重算重试
+  {
+    const dir = tempDir('apyx-fl-audit-p2-');
+    FakeWebSocket.instances = [];
+    let nowMs = 1_807_000_000_000;
+    const chain = defaultMockChain({
+      blockNumber: 26_572_500,
+      blockTimestampSec: Math.floor(nowMs / 1000),
+      usdcBalance: 60_000n * 1_000_000n,
+      morphoAvailableUsdc: 200_000n * 1_000_000n,
+      collateralApy: 20_000n * 10n ** 18n,
+      borrowShares: 10_000_000_000_000_000n,
+      debtUsdc: 10_000n * 1_000_000n,
+    });
+    const snap = makeSnapshot({
+      now: nowMs,
+      blockNumber: 26_572_500,
+      cappedCr: 0.99,
+      apxBuy: 0.98,
+      apxSell: 0.975,
+      morphoLiquidityUsdc: 200_000,
+      morphoUtilization: 0.3,
+      morphoBorrowApy: 0.1,
+    });
+    const binanceState: FakeBinanceState = { bid: '99.90', ask: '100.10', now: () => nowMs, shortQty: '100', longQty: '0', openOrders: [], placed: [] };
+    const alerts: Array<{ category: string; text: string }> = [];
+    const builderCalls: Array<{ url: string; method: string; sig: string | null; body: Record<string, unknown> }> = [];
+
+    const eng = new ApyxFlashLoopEngine({
+      dataDir: dir,
+      getMonitorSnapshot: () => snap,
+      binance: makeFakeBinance(binanceState),
+      binanceBinding: BINANCE_BINDING,
+      createRpcClient: () => makeFakeRpc(chain),
+      fetchImpl: makeRouterAndBuilderFetch({
+        paraswapOpenOut: 118_000n * 10n ** 18n,
+        pendleOpenOut: 117_000n * 10n ** 18n,
+        paraswapCloseOut: 12_000n * 1_000_000n,
+        pendleCloseOut: 12_500n * 1_000_000n,
+        builderAccepts: true,
+        builderCalls,
+      }),
+      directQuote: async dirKind => ({
+        expectedOutRaw: dirKind === 'open' ? 100_000n * 10n ** 18n : 11_000n * 1_000_000n,
+        directSubpath: 'curve_2hop',
+      }),
+      WebSocketImpl: FakeWebSocket as unknown as WebSocketConstructor,
+      now: () => nowMs,
+      sleep: async () => undefined,
+      onAlert: (category, text) => alerts.push({ category, text }),
+      log: () => undefined,
+    });
+    try {
+      // setupWallet 拒绝他链 WS
+      FakeWebSocket.chainIdReply = '0x2105';
+      await assert.rejects(
+        () => eng.setupWallet({ ...BASE_WALLET, wsRpcUrl: 'wss://base-wrong-chain.example.com/ws' }),
+        (err: unknown) => (err as { status?: number; code?: string }).status === 400 && (err as { code?: string }).code === 'wrong_chain',
+      );
+      // 合法主网 WS 建库成功
+      FakeWebSocket.chainIdReply = '0x1';
+      await eng.setupWallet({ ...BASE_WALLET, wsRpcUrl: 'ws://127.0.0.1:8546' });
+      // 模拟 lastBlockNumber 曾被推高
+      (eng as unknown as { lastBlockNumber: number | null }).lastBlockNumber = 26_599_999;
+      assert.equal(eng.stateView().lastBlockNumber, 26_599_999);
+      // updateWalletRpc 拒绝他链 WS
+      FakeWebSocket.chainIdReply = '0x2105';
+      await assert.rejects(
+        () => eng.updateWalletRpc({ rpcUrl: 'http://127.0.0.1:8545', wsRpcUrl: 'wss://base-wrong-chain.example.com/ws' }),
+        (err: unknown) => (err as { status?: number; code?: string }).status === 400 && (err as { code?: string }).code === 'wrong_chain',
+      );
+      // updateWalletRpc 切合法主网 WS 后必须清零旧污染水位并对齐新 HTTP 实时块号 26_572_500
+      FakeWebSocket.chainIdReply = '0x1';
+      await eng.updateWalletRpc({ rpcUrl: 'http://127.0.0.1:8545', wsRpcUrl: 'ws://127.0.0.1:8547' });
+      assert.equal(eng.stateView().lastBlockNumber, 26_572_500, 'updateWalletRpc 后必须清除旧污染水位 26599999 并回归真实 HTTP 块高');
+
+      // 3) runReconcilePendingTxs：在途交易截止块远超当前块 -> 发出 60s 限频告警
+      const farTxHash = '0x' + 'fa'.repeat(32);
+      eng.store.insertTx({
+        id: 'tx-audit-far-deadline',
+        mode: 'live',
+        kind: 'open',
+        positionId: null,
+        txHash: farTxHash,
+        nonce: 0,
+        submitMode: 'bundle',
+        routerMode: 'paraswap',
+        builderSummaryJson: null,
+        targetBlock: 26_572_990,
+        deadlineBlock: 26_573_000, // 领先当前块 26_572_500 达 500 块 >> 阈值
+        status: 'inflight',
+        finalityState: 'pending',
+        blockNumber: null,
+        blockHash: null,
+        finalizedBlockHash: null,
+        replacementTxHash: null,
+        gasUsed: null,
+        effectiveGasPriceWei: null,
+        feeEth: null,
+        equityUsdc: 10_000,
+        debtDeltaUsdc: 10_000,
+        apyDelta: 20_000,
+        walletAddress: VAULT_ADDR,
+        operatorAddress: OP_ADDR,
+        contextJson: null,
+        error: null,
+        createdAt: nowMs,
+        updatedAt: nowMs,
+      });
+      await (eng as unknown as { runReconcilePendingTxs(s: AbortSignal): Promise<void> }).runReconcilePendingTxs(new AbortController().signal);
+      const farAlerts1 = alerts.filter(a => a.text.includes('【Apyx 循环贷在途交易截止块过远】'));
+      assert.equal(farAlerts1.length, 1, '截止块过远的在途交易必须触发告警');
+      // 60s 内复查不重复刷屏
+      nowMs += 10_000;
+      await (eng as unknown as { runReconcilePendingTxs(s: AbortSignal): Promise<void> }).runReconcilePendingTxs(new AbortController().signal);
+      assert.equal(alerts.filter(a => a.text.includes('【Apyx 循环贷在途交易截止块过远】')).length, 1, '60s 内须抑制重复远截止块告警');
+      eng.store.updateTx({ ...eng.store.getTx('tx-audit-far-deadline')!, status: 'dropped', updatedAt: nowMs });
+
+      // 4) 端到端 deloop 确认通过 Morpho Repay 日志精确读取 shares（即便链上 post-tx 仓位读数陈旧）
+      const deloopPosId = 'pos-audit-repay-e2e';
+      eng.store.insertPosition({
+        id: deloopPosId,
+        mode: 'live',
+        status: 'hedged',
+        vaultAddress: VAULT_ADDR,
+        equityUsdc: 10_000,
+        debtUsdc: 10_000,
+        collateralApy: 20_000,
+        equityUsdcRaw: '10000000000',
+        debtUsdcRaw: '10000000000',
+        collateralApyRaw: (20_000n * 10n ** 18n).toString(),
+        borrowSharesRaw: '10000000000000000',
+        closedCollateralApyRaw: '0',
+        repaidDebtUsdcRaw: '0',
+        entryPriceUsdc: 0.95,
+        entryAnchorCr: 0.99,
+        entryVaultRate: 1.08,
+        entryVaultRate18: '1080000000000000000',
+        routerUsed: 'pendle',
+        openTxHash: '0x' + '11'.repeat(32),
+        closeTxHash: null,
+        hedgeSymbol: 'STRCUSDT',
+        hedgeRatio: 1,
+        targetHedgeQty: '100',
+        hedgeQty: '100',
+        unwoundHedgeQty: '0',
+        hedgeAvgPrice: '100',
+        unwindAvgPrice: null,
+        hedgeFeeUsdc: 0,
+        realizedPnlUsdc: null,
+        attentionReason: null,
+        binanceAccountKey: BINANCE_ACCOUNT_KEY,
+        marketKey: 'apyusd-usdc',
+        marketId: MOCK_MARKET_ID,
+        createdAt: nowMs - 60_000,
+        updatedAt: nowMs - 60_000,
+        closedAt: null,
+      });
+      const deloopTx: FlashLoopTxRecord = {
+        id: 'tx-audit-deloop-repay',
+        mode: 'live',
+        kind: 'deloop',
+        positionId: deloopPosId,
+        txHash: '0x' + 'de'.repeat(32),
+        nonce: 1,
+        submitMode: 'bundle',
+        routerMode: 'pendle',
+        builderSummaryJson: null,
+        targetBlock: 26_572_501,
+        deadlineBlock: 26_572_504,
+        status: 'inflight',
+        finalityState: 'pending',
+        blockNumber: null,
+        blockHash: null,
+        finalizedBlockHash: null,
+        replacementTxHash: null,
+        gasUsed: null,
+        effectiveGasPriceWei: null,
+        feeEth: null,
+        equityUsdc: 0,
+        debtDeltaUsdc: -4_000,
+        apyDelta: -8_000,
+        walletAddress: VAULT_ADDR,
+        operatorAddress: OP_ADDR,
+        contextJson: JSON.stringify({
+          kind: 'deloop',
+          positionId: deloopPosId,
+          targetPositionIds: [deloopPosId],
+          repaySharesRaw: '4000000000000000',
+          withdrawApyRaw: (8_000n * 10n ** 18n).toString(),
+          minUsdcOutRaw: '4000000000',
+          preCollateralApyRaw: (20_000n * 10n ** 18n).toString(),
+          preDebtUsdcRaw: '10000000000',
+          preBorrowSharesRaw: '10000000000000000',
+          marketId: MOCK_MARKET_ID,
+          loanDecimals: 6,
+          closeAll: false,
+        }),
+        error: null,
+        createdAt: nowMs,
+        updatedAt: nowMs,
+      };
+      eng.store.insertTx(deloopTx);
+      const exactRepaidShares = 4_123_456_789_012_345n;
+      const exactRepaidAssets = 4_123_456_789n;
+      // 模拟链上读数滞后（blockNumber 26_572_500 < confirmBlock 26_572_505），验证精准采用 Morpho Repay 日志中的 exactRepaidShares
+      const fakeReceipt = {
+        transactionHash: deloopTx.txHash,
+        blockNumber: '0x' + (26_572_505).toString(16),
+        blockHash: '0x' + '55'.repeat(32),
+        status: '0x1',
+        logs: [
+          makePositionAdjustedLog(VAULT_ADDR, OP_ADDR, 2, FLASH_LOOP_CONTRACTS.pendleV4, 8_000n * 10n ** 18n, exactRepaidAssets),
+          {
+            address: APYX_CONTRACTS.morphoBlue,
+            topics: [MORPHO_REPAY_TOPIC, MOCK_MARKET_ID, padTopicAddr(OTHER_CALLER), padTopicAddr(VAULT_ADDR)],
+            data: coder.encode(['uint256', 'uint256'], [exactRepaidAssets, exactRepaidShares]),
+          },
+        ],
+      };
+      await (eng as unknown as {
+        handleConfirmedTx(
+          tx: FlashLoopTxRecord,
+          receipt: typeof fakeReceipt,
+          blockNumber: number,
+          blockHash: string,
+          gasUsed: bigint | null,
+          effectiveGasPrice: bigint | null,
+          feeEth: number | null,
+          rpc: RpcClient,
+          signal: AbortSignal,
+          initialFinality: 'tip_confirmed' | 'finalized',
+          finalizedBlockHash: string | null,
+        ): Promise<void>;
+      }).handleConfirmedTx(
+        deloopTx,
+        fakeReceipt,
+        26_572_505,
+        '0x' + '55'.repeat(32),
+        300_000n,
+        2_000_000_000n,
+        0.0006,
+        makeFakeRpc(chain),
+        new AbortController().signal,
+        'tip_confirmed',
+        null,
+      );
+      const posAfterRepay = eng.store.getPosition(deloopPosId)!;
+      assert.equal(
+        posAfterRepay.borrowSharesRaw,
+        (10_000_000_000_000_000n - exactRepaidShares).toString(),
+        'deloop 确认在链上仓位读数不新鲜时须采用 Morpho Repay 日志精确 shares 扣减',
+      );
+
+      // 4b) 紧急降杠杆遇 deadline_block_too_far 自动清高水位重算重试，普通平仓遇此异常直接拒绝并告警
+      (eng as unknown as { lastBlockNumber: number | null }).lastBlockNumber = 26_572_800;
+      const runDeLoop = (emergencyFee: boolean) => (eng as unknown as {
+        executeDeLoopInternal(p: {
+          blockNumber: number;
+          positionId: string | null;
+          closeAll: boolean;
+          routerPreference: 'auto';
+          signal: AbortSignal;
+          reason: string;
+          throwOnError: boolean;
+          manual?: boolean;
+          urgent?: boolean;
+          emergencyFee?: boolean;
+        }): Promise<FlashLoopTxRecord | null>;
+      }).executeDeLoopInternal({
+        blockNumber: 26_572_500,
+        positionId: deloopPosId,
+        closeAll: false,
+        routerPreference: 'auto',
+        signal: new AbortController().signal,
+        reason: emergencyFee ? 'audit-emergency-deloop-heal' : 'audit-normal-deloop-reject',
+        throwOnError: true,
+        manual: true,
+        urgent: true,
+        emergencyFee,
+      });
+      await assert.rejects(
+        () => runDeLoop(false),
+        (err: unknown) => (err as { code?: string }).code === 'deadline_block_too_far',
+        '普通平仓在缓存块高被污染虚高时须拒绝 deadline_block_too_far',
+      );
+      assert.ok(alerts.some(a => a.text.includes('【Apyx 循环贷截止块异常】')), '普通平仓命中 deadline_block_too_far 须告警');
+      const healedTx = await runDeLoop(true);
+      assert.ok(healedTx && healedTx.deadlineBlock !== null, '紧急降杠杆遇 deadline_block_too_far 必须自动清空污染高水位并按实时 HTTP 块重算成功投递');
+      assert.ok(healedTx!.deadlineBlock! <= 26_572_510, `自愈后的截止块须回归实时块附近，实得 ${healedTx!.deadlineBlock}`);
+      assert.equal(eng.stateView().lastBlockNumber, 26_572_500, '紧急自愈路径须清除被污染的 26572800 并回归真实 HTTP 块高');
+    } finally {
+      FakeWebSocket.chainIdReply = '0x1';
+      await eng.drain();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // 5) FlashLoopStrcHedger 兄弟项：reconcileUnknownHedge 落库失败立即停机并告警「【Apyx 循环贷数据库写失败】」，escalateAttention 写库失败不抛未捕获异常
+  {
+    const dir = tempDir('apyx-fl-hedger-dbfail-');
+    const store = ApyxFlashLoopStore.openInDir(dir);
+    let nowMs = 1_808_000_000_000;
+    try {
+      store.insertPosition({
+        id: 'pos-fl-dbfail',
+        mode: 'live',
+        status: 'hedging',
+        vaultAddress: VAULT_ADDR,
+        equityUsdc: 10_000,
+        debtUsdc: 10_000,
+        collateralApy: 20_000,
+        equityUsdcRaw: '10000000000',
+        debtUsdcRaw: '10000000000',
+        collateralApyRaw: (20_000n * 10n ** 18n).toString(),
+        borrowSharesRaw: '10000000000000000',
+        closedCollateralApyRaw: '0',
+        repaidDebtUsdcRaw: '0',
+        entryPriceUsdc: 0.95,
+        entryAnchorCr: 0.99,
+        entryVaultRate: 1.08,
+        entryVaultRate18: '1080000000000000000',
+        routerUsed: 'paraswap',
+        openTxHash: '0x' + '22'.repeat(32),
+        closeTxHash: null,
+        hedgeSymbol: 'STRCUSDT',
+        hedgeRatio: 1,
+        targetHedgeQty: '10',
+        hedgeQty: '0',
+        unwoundHedgeQty: '0',
+        hedgeAvgPrice: null,
+        unwindAvgPrice: null,
+        hedgeFeeUsdc: 0,
+        realizedPnlUsdc: null,
+        attentionReason: null,
+        binanceAccountKey: BINANCE_ACCOUNT_KEY,
+        marketKey: 'apyusd-usdc',
+        marketId: MOCK_MARKET_ID,
+        createdAt: nowMs,
+        updatedAt: nowMs,
+        closedAt: null,
+      });
+      store.insertHedge({
+        clientOrderId: 'fl-unk-dbfail-1',
+        binanceAccountKey: BINANCE_ACCOUNT_KEY,
+        positionId: 'pos-fl-dbfail',
+        mode: 'live',
+        role: 'hedge',
+        attempt: 1,
+        symbol: 'STRCUSDT',
+        side: 'sell',
+        positionSide: 'short',
+        reduceOnly: false,
+        orderType: 'LIMIT_IOC',
+        limitPrice: '99.5',
+        qty: '10',
+        filledQty: '0',
+        avgPrice: null,
+        feeUsd: null,
+        status: 'unknown',
+        remoteId: 'rem-fl-1',
+        sentAt: nowMs - 20_000,
+        ackAt: null,
+        error: 'timeout',
+      });
+      const binState: FakeBinanceState = { bid: '100', ask: '100.1', now: () => nowMs, shortQty: '0', longQty: '0', openOrders: [], placed: [] };
+      let queryCalls = 0;
+      const baseConn = makeFakeBinance(binState);
+      const customConn: VenueConnector = {
+        ...baseConn,
+        async query(_binding, req) {
+          queryCalls++;
+          return {
+            clientOrderId: req.clientOrderId,
+            remoteId: 'rem-fl-1',
+            symbol: req.symbol,
+            side: req.side,
+            quantity: req.quantity,
+            status: 'filled',
+            terminal: true,
+            filledQuantity: '10',
+            averagePrice: '100',
+            updatedAt: nowMs,
+          };
+        },
+      };
+      store.saveHedgeAndAccruePosition = () => { throw new Error('SQLITE_FULL: flash loop db write failed'); };
+      store.tx = () => { throw new Error('SQLITE_FULL: flash loop tx failed'); };
+      const halts: string[] = [];
+      const alerts: Array<{ category: string; text: string }> = [];
+      const hedger = new FlashLoopStrcHedger({
+        store,
+        binance: customConn,
+        binanceBinding: BINANCE_BINDING,
+        now: () => nowMs,
+        sleep: async ms => { nowMs += ms; },
+        onHaltNeeded: reason => halts.push(reason),
+        onAlert: (category, text) => alerts.push({ category, text }),
+        log: () => undefined,
+      });
+      const rep = await hedger.recoverUnsettledHedges(new AbortController().signal, 'pos-fl-dbfail');
+      assert.equal(rep.settled, 0);
+      assert.equal(queryCalls, 1, '循环贷对冲核查落库失败须立即中止轮询');
+      assert.ok(halts.length >= 1, '循环贷对冲核查落库失败须触发停机');
+      assert.ok(alerts.some(a => a.category === 'apyx-fault' && a.text.includes('【Apyx 循环贷数据库写失败】')));
+
+      const haltsBeforeEsc = halts.length;
+      const alertsBeforeEsc = alerts.length;
+      assert.doesNotThrow(() => {
+        (hedger as unknown as { escalateAttention(id: string, reason: string): void }).escalateAttention('pos-fl-dbfail', 'fl-esc-db-fail');
+      });
+      assert.ok(halts.length > haltsBeforeEsc);
+      assert.ok(alerts.slice(alertsBeforeEsc).some(a => a.text.includes('【Apyx 循环贷数据库写失败】')));
+    } finally {
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
   }
 });

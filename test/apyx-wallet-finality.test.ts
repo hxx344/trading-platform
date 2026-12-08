@@ -1209,3 +1209,181 @@ test('R3 P0：estimateEip1559Plan 拦截低于链上已确认 nonce 的 override
   assert.equal(replRes.state, 'replaced');
   assert.equal(replRes.replacementTxHash, other.toLowerCase(), 'checkApproveReceipt 返回 replaced 时须携带 replacementTxHash');
 });
+
+test('审计 P3：CoW 多 RPC 高水位拦截虚高块号跳变、冷却离群 peer，并支持多节点共识与单节点陈旧自愈（同时保留真实滞后拦截）', async () => {
+  let now = 1_800_000_000_000;
+  const nowSec = () => Math.floor(now / 1000);
+
+  // 1) 主节点正常返回 20_000_000 后突然返回虚高 +1000（即便 chainId=0x1 且时间戳新鲜）-> 拒收、不毒化高水位、切至健康备节点
+  {
+    const cooldowns = new Map<string, number>();
+    let aHeight = 20_000_000;
+    const bHeight = 20_000_002;
+    const rpc = createFailoverEthMainnetRpc(
+      ['https://rogue-a.rpc.test', 'https://healthy-b.rpc.test'],
+      {
+        now: () => now,
+        cooldowns,
+        cooldownMs: 30_000,
+        maxHeadJumpBlocks: 64,
+        probePeerHeads: false,
+        createClient: url => ({
+          async request(method) {
+            const h = url.includes('rogue-a') ? aHeight : bHeight;
+            if (method === 'eth_chainId') return '0x1';
+            if (method === 'eth_blockNumber') return toQuantity(h);
+            if (method === 'eth_getBlockByNumber') {
+              return { number: toQuantity(h), hash: blockHash(h), parentHash: blockHash(h - 1), timestamp: toQuantity(nowSec() - 4) };
+            }
+            return '0x1';
+          },
+          async batch(calls) {
+            const h = url.includes('rogue-a') ? aHeight : bHeight;
+            return calls.map(c => ({
+              ok: true as const,
+              result: c.method === 'eth_chainId'
+                ? '0x1'
+                : c.method === 'eth_blockNumber'
+                  ? toQuantity(h)
+                  : { number: toQuantity(h), hash: blockHash(h), parentHash: blockHash(h - 1), timestamp: toQuantity(nowSec() - 4) },
+            }));
+          },
+        }),
+      },
+    );
+
+    const first = await rpc.request('eth_getBlockByNumber', ['latest', false]) as { number: string };
+    assert.equal(Number(BigInt(first.number)), 20_000_000);
+    assert.equal(rpc.getHighWatermark(), 20_000_000);
+
+    aHeight = 20_001_000;
+    const second = await rpc.request('eth_getBlockByNumber', ['latest', false]) as { number: string };
+    assert.equal(Number(BigInt(second.number)), bHeight, '主节点跳变 +1000 须被拒收并故障转移到健康备节点');
+    assert.equal(rpc.getHighWatermark(), bHeight, '高水位不得被虚高块号毒化');
+    assert.ok((cooldowns.get('https://rogue-a.rpc.test') ?? 0) > now, '返回虚高块号的节点须被冷却');
+  }
+
+  // 2) peer 交叉探测遇到虚高离群 peer（+1000）-> 冷却离群 peer，绝不毒化高水位
+  {
+    const cooldowns = new Map<string, number>();
+    const rpc = createFailoverEthMainnetRpc(
+      ['https://good-main.rpc.test', 'https://outlier-peer.rpc.test'],
+      {
+        now: () => now,
+        cooldowns,
+        cooldownMs: 30_000,
+        maxHeadJumpBlocks: 64,
+        probePeerHeads: true,
+        createClient: url => ({
+          async request(method) {
+            const h = url.includes('outlier') ? 20_001_000 : 20_000_000;
+            if (method === 'eth_chainId') return '0x1';
+            if (method === 'eth_getBlockByNumber') {
+              return { number: toQuantity(h), hash: blockHash(h), parentHash: blockHash(h - 1), timestamp: toQuantity(nowSec() - 4) };
+            }
+            return toQuantity(h);
+          },
+          async batch(calls) {
+            const h = url.includes('outlier') ? 20_001_000 : 20_000_000;
+            return calls.map(c => ({
+              ok: true as const,
+              result: c.method === 'eth_chainId'
+                ? '0x1'
+                : { number: toQuantity(h), hash: blockHash(h), parentHash: blockHash(h - 1), timestamp: toQuantity(nowSec() - 4) },
+            }));
+          },
+        }),
+      },
+    );
+    const blk = await rpc.request('eth_getBlockByNumber', ['latest', false]) as { number: string };
+    assert.equal(Number(BigInt(blk.number)), 20_000_000);
+    assert.equal(rpc.getHighWatermark(), 20_000_000, '离群 peer 探测绝不可抬高高水位');
+    assert.ok((cooldowns.get('https://outlier-peer.rpc.test') ?? 0) > now, '离群 peer 须被冷却');
+  }
+
+  // 3) 单源冷启动高水位被毒化（20_005_000）后，两个健康节点在 maxBlockLag 内一致返回新鲜 20_000_010 / 20_000_011 -> 多节点共识自愈；真实 50 块滞后仍被拦截
+  {
+    const cooldowns = new Map<string, number>();
+    const rpc = createFailoverEthMainnetRpc(
+      ['https://good-b.rpc.test', 'https://good-c.rpc.test'],
+      {
+        now: () => now,
+        cooldowns,
+        initialHighWatermark: 20_005_000,
+        maxBlockLag: 2,
+        maxHeadJumpBlocks: 64,
+        probePeerHeads: false,
+        createClient: url => ({
+          async request(method) {
+            const h = url.includes('good-b') ? 20_000_010 : 20_000_011;
+            if (method === 'eth_chainId') return '0x1';
+            if (method === 'eth_getBlockByNumber') {
+              return { number: toQuantity(h), hash: blockHash(h), parentHash: blockHash(h - 1), timestamp: toQuantity(nowSec() - 4) };
+            }
+            return toQuantity(h);
+          },
+          async batch(calls) {
+            const h = url.includes('good-b') ? 20_000_010 : 20_000_011;
+            return calls.map(c => ({ ok: true as const, result: c.method === 'eth_chainId' ? '0x1' : toQuantity(h) }));
+          },
+        }),
+      },
+    );
+    const healed = await rpc.request('eth_getBlockByNumber', ['latest', false]) as { number: string };
+    assert.equal(Number(BigInt(healed.number)), 20_000_011, '两健康节点新鲜共识应自愈单源毒化高水位');
+    assert.equal(rpc.getHighWatermark(), 20_000_011);
+
+    // 自愈后高水位已有 2 节点背书：单个真实滞后 50 块的节点仍须被拒收
+    const laggingSingle = createFailoverEthMainnetRpc(
+      ['https://lagging-d.rpc.test'],
+      {
+        now: () => now,
+        cooldowns,
+        maxBlockLag: 2,
+        maxHeadJumpBlocks: 64,
+        probePeerHeads: false,
+        createClient: () => ({
+          async request() {
+            return { number: toQuantity(19_999_960), hash: blockHash(19_999_960), parentHash: blockHash(19_999_959), timestamp: toQuantity(nowSec() - 4) };
+          },
+          async batch() { return []; },
+        }),
+      },
+    );
+    await assert.rejects(() => laggingSingle.request('eth_getBlockByNumber', ['latest', false]), /滞后|落后|区块/);
+  }
+
+  // 4) 单节点场景下单源毒化高水位陈旧超过 poisonResetStaleMs 后，连续两拍严格递增新鲜块触发单节点自愈
+  {
+    const cooldowns = new Map<string, number>();
+    let h = 20_000_020;
+    const rpc = createFailoverEthMainnetRpc(
+      ['https://sole.rpc.test'],
+      {
+        now: () => now,
+        cooldowns,
+        initialHighWatermark: 20_005_000,
+        maxHeadJumpBlocks: 64,
+        poisonResetStaleMs: 120_000,
+        probePeerHeads: false,
+        createClient: () => ({
+          async request() {
+            return { number: toQuantity(h), hash: blockHash(h), parentHash: blockHash(h - 1), timestamp: toQuantity(nowSec() - 3) };
+          },
+          async batch() { return []; },
+        }),
+      },
+    );
+    // 未满 120s 陈旧期先拒收
+    await assert.rejects(() => rpc.request('eth_getBlockByNumber', ['latest', false]));
+    // 超过 120s 后第 1 拍记录候选（仍拒收）
+    now += 125_000;
+    await assert.rejects(() => rpc.request('eth_getBlockByNumber', ['latest', false]));
+    // 第 2 拍严格递增新鲜块 -> 触发自愈成功
+    now += 12_000;
+    h = 20_000_021;
+    const recovered = await rpc.request('eth_getBlockByNumber', ['latest', false]) as { number: string };
+    assert.equal(Number(BigInt(recovered.number)), 20_000_021);
+    assert.equal(rpc.getHighWatermark(), 20_000_021);
+  }
+});

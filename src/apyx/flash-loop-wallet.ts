@@ -56,6 +56,7 @@ import {
   APYX_DECIMALS,
   DEFAULT_ETH_RPC_URLS,
   ETH_MAINNET_CHAIN_ID,
+  MAX_RPC_HEAD_JUMP_BLOCKS,
   validEthRpcUrl,
   vaultHeadIsCurrent,
 } from './contracts.ts';
@@ -483,6 +484,7 @@ export interface FailoverFlashLoopRpc extends RpcClient {
   activeEndpointLabel(): string;
   getHighWatermark(): number;
   recordHighWatermark(blockNumber: number): void;
+  resetHighWatermark(): void;
   broadcastRawTransaction(rawTx: Hex, expectedHash: string, timeoutMs?: number): Promise<FailoverBroadcastResult>;
 }
 
@@ -495,6 +497,8 @@ export interface FailoverFlashLoopRpcOptions {
   signal?: AbortSignal;
   now?: () => number;
   initialHighWatermark?: number;
+  maxHeadJumpBlocks?: number;
+  poisonResetStaleMs?: number;
 }
 
 const BLOCK_STATE_NOT_FOUND_RE = /header\s+not\s+found|unknown\s+block|missing\s+trie\s+node|block\s+not\s+found/i;
@@ -506,29 +510,44 @@ export function isBlockStateNotFoundError(err: unknown): boolean {
   return BLOCK_STATE_NOT_FOUND_RE.test(msg);
 }
 
-function isHeadValidForWatermark(block: unknown, nowMs: number, minHeight: number): { ok: true; num: number } | { ok: false; reason: string } {
+function isHeadValidForWatermark(
+  block: unknown,
+  nowMs: number,
+  minHeight: number,
+  maxHeight?: number,
+): { ok: true; num: number; tsMs: number | null } | { ok: false; reason: string; lagOnly?: boolean; num?: number; tsMs?: number | null } {
   if (!block || typeof block !== 'object') return { ok: false, reason: '返回空区块' };
   const obj = block as { number?: unknown; timestamp?: unknown };
   if (typeof obj.number !== 'string' || !/^0x[0-9a-fA-F]+$/.test(obj.number)) {
     return { ok: false, reason: '区块号无效' };
   }
   const num = Number(quantity(obj.number));
+  if (!Number.isSafeInteger(num) || num <= 0) {
+    return { ok: false, reason: '区块号无效' };
+  }
+  let tsMs: number | null = null;
   if (typeof obj.timestamp === 'string' && /^0x[0-9a-fA-F]+$/.test(obj.timestamp)) {
-    const tsMs = Number(quantity(obj.timestamp)) * 1000;
-    if (!vaultHeadIsCurrent(num, tsMs, nowMs, minHeight)) {
-      return { ok: false, reason: `节点块高(${num})落后于高水位(${minHeight})或区块时间过期` };
+    const sec = Number(quantity(obj.timestamp));
+    if (Number.isSafeInteger(sec) && sec > 0 && Number.isSafeInteger(sec * 1000)) {
+      tsMs = sec * 1000;
     }
-    return { ok: true, num };
+    if (tsMs === null || !vaultHeadIsCurrent(num, tsMs, nowMs, 0)) {
+      return { ok: false, reason: `节点区块时间过期或超前(#${num})` };
+    }
+  }
+  if (maxHeight !== undefined && num > maxHeight) {
+    return { ok: false, reason: `节点块高(${num})异常跳变超出允许上限(${maxHeight})` };
   }
   if (num < minHeight) {
-    return { ok: false, reason: `节点块高(${num})低于高水位(${minHeight})` };
+    return { ok: false, reason: `节点块高(${num})低于高水位(${minHeight})`, lagOnly: true, num, tsMs };
   }
-  return { ok: true, num };
+  return { ok: true, num, tsMs };
 }
 
 /**
  * 创建带 60s Keep-Alive、冷却故障转移与 vaultHeadIsCurrent 防裂脑高水位的执行端多 RPC 客户端（P1-12 + S4）。
- * - 传输错误/超时/HTTP 429/5xx 或检测到切到滞后/倒退备节点时，当前端点进入冷却并自动顺延至下一可用节点；
+ * - 传输错误/超时/HTTP 429/5xx 或检测到切到滞后/倒退/异常虚高备节点时，当前端点进入冷却并自动顺延至下一可用节点；
+ * - 单源高水位疑似被异常高块毒化时，支持多节点共识自愈或单节点连续推进自愈，避免紧急降杠杆被永久锁死；
  * - 确定性业务 RpcError（如 execution reverted / code 3）直接向上抛出，不误判节点宕机。
  */
 export function createFailoverFlashLoopRpc(options: FailoverFlashLoopRpcOptions): FailoverFlashLoopRpc {
@@ -543,6 +562,8 @@ export function createFailoverFlashLoopRpc(options: FailoverFlashLoopRpcOptions)
   const now = options.now ?? Date.now;
   const cooldownMs = Math.max(1_000, Math.floor(options.cooldownMs ?? 30_000));
   const timeoutMs = options.timeoutMs ?? 4_000;
+  const maxHeadJumpBlocks = Math.max(8, Math.floor(options.maxHeadJumpBlocks ?? MAX_RPC_HEAD_JUMP_BLOCKS));
+  const poisonResetStaleMs = Math.max(10_000, Math.floor(options.poisonResetStaleMs ?? 120_000));
   const keepAliveFetch = createKeepAliveFetch(options.fetchImpl);
 
   const clients = validUrls.map(url => ({
@@ -556,6 +577,10 @@ export function createFailoverFlashLoopRpc(options: FailoverFlashLoopRpcOptions)
 
   let activeIdx = 0;
   let highWatermark = Math.max(0, Math.floor(options.initialHighWatermark ?? 0));
+  let highWatermarkObservedAt = highWatermark > 0 ? now() : 0;
+  let highWatermarkSourceUrl: string | null = null;
+  const corroboratedUrls = new Set<string>();
+  let singleNodeCandidate: { url: string; num: number; tsMs: number; observedAt: number } | null = null;
 
   function orderedIndices(): number[] {
     const t = now();
@@ -569,10 +594,101 @@ export function createFailoverFlashLoopRpc(options: FailoverFlashLoopRpcOptions)
     return [...ready, ...cooling];
   }
 
-  function recordHighWatermark(blockNumber: number): void {
-    if (Number.isSafeInteger(blockNumber) && blockNumber > highWatermark) {
+  function currentMaxHeight(t: number): number | undefined {
+    if (highWatermark <= 0) return undefined;
+    const elapsedBlocks = highWatermarkObservedAt > 0 ? Math.ceil(Math.max(0, t - highWatermarkObservedAt) / 12_000) : 0;
+    return highWatermark + elapsedBlocks + maxHeadJumpBlocks;
+  }
+
+  function recordHighWatermark(blockNumber: number, sourceUrl?: string, observedAt = now()): void {
+    if (!Number.isSafeInteger(blockNumber) || blockNumber <= 0) return;
+    if (highWatermark <= 0) {
       highWatermark = blockNumber;
+      highWatermarkObservedAt = observedAt;
+      highWatermarkSourceUrl = sourceUrl ?? null;
+      corroboratedUrls.clear();
+      if (sourceUrl) corroboratedUrls.add(sourceUrl);
+      singleNodeCandidate = null;
+      return;
     }
+    if (blockNumber > highWatermark) {
+      const delta = blockNumber - highWatermark;
+      if (sourceUrl) {
+        if (delta <= maxHeadJumpBlocks && highWatermarkSourceUrl && highWatermarkSourceUrl !== sourceUrl) {
+          corroboratedUrls.add(highWatermarkSourceUrl);
+        }
+        corroboratedUrls.add(sourceUrl);
+      }
+      highWatermark = blockNumber;
+      highWatermarkObservedAt = observedAt;
+      if (sourceUrl) highWatermarkSourceUrl = sourceUrl;
+      singleNodeCandidate = null;
+    } else if (sourceUrl && highWatermark - blockNumber <= 2) {
+      corroboratedUrls.add(sourceUrl);
+    }
+  }
+
+  function resetHighWatermark(): void {
+    highWatermark = 0;
+    highWatermarkObservedAt = 0;
+    highWatermarkSourceUrl = null;
+    corroboratedUrls.clear();
+    singleNodeCandidate = null;
+    for (const c of clients) c.cooldownUntil = 0;
+  }
+
+  function tryHealPoisonedObservations<T>(
+    observations: readonly { idx: number; url: string; num: number; tsMs: number; value: T }[],
+    t: number,
+  ): { idx: number; value: T } | null {
+    if (observations.length === 0 || highWatermark <= 0 || corroboratedUrls.size > 1) return null;
+    const farLagging = observations.filter(o => highWatermark - o.num > maxHeadJumpBlocks);
+    if (farLagging.length === 0) return null;
+
+    // 1) 多节点共识自愈：>=2 个不同端点携带新鲜时间戳且高度相差 <= 2 块
+    if (farLagging.length >= 2) {
+      for (const base of farLagging) {
+        const cluster = farLagging.filter(o => Math.abs(o.num - base.num) <= 2);
+        const uniqueUrls = new Set(cluster.map(o => o.url));
+        if (uniqueUrls.size >= 2) {
+          cluster.sort((a, b) => b.num - a.num);
+          const best = cluster[0]!;
+          highWatermark = best.num;
+          highWatermarkObservedAt = t;
+          highWatermarkSourceUrl = best.url;
+          corroboratedUrls.clear();
+          for (const item of cluster) {
+            corroboratedUrls.add(item.url);
+            clients[item.idx]!.cooldownUntil = 0;
+          }
+          singleNodeCandidate = null;
+          return { idx: best.idx, value: best.value };
+        }
+      }
+    }
+
+    // 2) 单节点自愈：单源旧高水位陈旧超过 poisonResetStaleMs 且同一节点连续两拍产出严格递增新鲜块
+    if (farLagging.length === 1 && highWatermarkObservedAt > 0 && t - highWatermarkObservedAt >= poisonResetStaleMs) {
+      const obs = farLagging[0]!;
+      if (
+        singleNodeCandidate
+        && singleNodeCandidate.url === obs.url
+        && obs.num > singleNodeCandidate.num
+        && obs.num - singleNodeCandidate.num <= maxHeadJumpBlocks
+        && obs.tsMs > singleNodeCandidate.tsMs
+      ) {
+        highWatermark = obs.num;
+        highWatermarkObservedAt = t;
+        highWatermarkSourceUrl = obs.url;
+        corroboratedUrls.clear();
+        corroboratedUrls.add(obs.url);
+        clients[obs.idx]!.cooldownUntil = 0;
+        singleNodeCandidate = null;
+        return { idx: obs.idx, value: obs.value };
+      }
+      singleNodeCandidate = { url: obs.url, num: obs.num, tsMs: obs.tsMs, observedAt: t };
+    }
+    return null;
   }
 
   function isRetryableRpcError(err: unknown): boolean {
@@ -699,27 +815,38 @@ export function createFailoverFlashLoopRpc(options: FailoverFlashLoopRpcOptions)
       });
     }
     let lastError: unknown = null;
+    const freshLaggingObs: Array<{ idx: number; url: string; num: number; tsMs: number; value: unknown }> = [];
     for (const idx of orderedIndices()) {
       const target = clients[idx]!;
       try {
         const res = await target.client.request(method, params, timeout);
+        const t = now();
+        const maxH = currentMaxHeight(t);
         if (method === 'eth_getBlockByNumber' && params[0] === 'latest') {
-          const check = isHeadValidForWatermark(res, now(), highWatermark);
+          const check = isHeadValidForWatermark(res, t, highWatermark, maxH);
           if (!check.ok) {
-            target.cooldownUntil = now() + cooldownMs;
+            if (check.lagOnly && check.num !== undefined && check.tsMs !== null && check.tsMs !== undefined) {
+              freshLaggingObs.push({ idx, url: target.url, num: check.num, tsMs: check.tsMs, value: res });
+            }
+            target.cooldownUntil = t + cooldownMs;
             lastError = new RpcTransportError(`节点 ${target.label} 裂脑/滞后拒绝：${check.reason}`);
             continue;
           }
-          recordHighWatermark(check.num);
+          recordHighWatermark(check.num, target.url, t);
         } else if (method === 'eth_blockNumber' && typeof res === 'string' && /^0x[0-9a-fA-F]+$/.test(res)) {
           const num = Number(quantity(res));
           if (Number.isSafeInteger(num) && num > 0) {
+            if (maxH !== undefined && num > maxH) {
+              target.cooldownUntil = t + cooldownMs;
+              lastError = new RpcTransportError(`节点 ${target.label} 异常跳变拒绝：节点块高(${num})超出允许上限(${maxH})`);
+              continue;
+            }
             if (num < highWatermark) {
-              target.cooldownUntil = now() + cooldownMs;
+              target.cooldownUntil = t + cooldownMs;
               lastError = new RpcTransportError(`节点 ${target.label} 裂脑/滞后拒绝：节点块高(${num})低于高水位(${highWatermark})`);
               continue;
             }
-            recordHighWatermark(num);
+            recordHighWatermark(num, target.url, t);
           }
         }
         activeIdx = idx;
@@ -730,6 +857,11 @@ export function createFailoverFlashLoopRpc(options: FailoverFlashLoopRpcOptions)
         lastError = err;
       }
     }
+    const healed = tryHealPoisonedObservations(freshLaggingObs, now());
+    if (healed) {
+      activeIdx = healed.idx;
+      return healed.value;
+    }
     throw lastError instanceof Error ? lastError : new RpcTransportError('全部以太坊 RPC 端点均不可用');
   }
 
@@ -737,39 +869,50 @@ export function createFailoverFlashLoopRpc(options: FailoverFlashLoopRpcOptions)
     let lastError: unknown = null;
     const latestBlockIdx = calls.findIndex(c => c.method === 'eth_getBlockByNumber' && c.params[0] === 'latest');
     const blockNumIdx = calls.findIndex(c => c.method === 'eth_blockNumber');
+    const freshLaggingObs: Array<{ idx: number; url: string; num: number; tsMs: number; value: RpcOutcome[] }> = [];
     for (const idx of orderedIndices()) {
       const target = clients[idx]!;
       try {
         const outcomes = await target.client.batch(calls, timeout);
+        const t = now();
+        const maxH = currentMaxHeight(t);
         // P2-1：显式 blockTag 批量查询若任意单项返回 header not found / unknown block / missing trie node，触发备用节点故障转移
         const blockMissingOutcome = outcomes.find(o => !o.ok && isBlockStateNotFoundError(o.error));
         if (blockMissingOutcome && !blockMissingOutcome.ok) {
-          target.cooldownUntil = now() + cooldownMs;
+          target.cooldownUntil = t + cooldownMs;
           lastError = blockMissingOutcome.error;
           continue;
         }
         if (latestBlockIdx >= 0) {
           const blockOut = outcomes[latestBlockIdx];
           if (blockOut && blockOut.ok) {
-            const check = isHeadValidForWatermark(blockOut.result, now(), highWatermark);
+            const check = isHeadValidForWatermark(blockOut.result, t, highWatermark, maxH);
             if (!check.ok) {
-              target.cooldownUntil = now() + cooldownMs;
+              if (check.lagOnly && check.num !== undefined && check.tsMs !== null && check.tsMs !== undefined) {
+                freshLaggingObs.push({ idx, url: target.url, num: check.num, tsMs: check.tsMs, value: outcomes });
+              }
+              target.cooldownUntil = t + cooldownMs;
               lastError = new RpcTransportError(`节点 ${target.label} 裂脑/滞后拒绝：${check.reason}`);
               continue;
             }
-            recordHighWatermark(check.num);
+            recordHighWatermark(check.num, target.url, t);
           }
         } else if (blockNumIdx >= 0) {
           const numOut = outcomes[blockNumIdx];
           if (numOut && numOut.ok && typeof numOut.result === 'string' && /^0x[0-9a-fA-F]+$/.test(numOut.result)) {
             const num = Number(quantity(numOut.result));
             if (Number.isSafeInteger(num) && num > 0) {
+              if (maxH !== undefined && num > maxH) {
+                target.cooldownUntil = t + cooldownMs;
+                lastError = new RpcTransportError(`节点 ${target.label} 异常跳变拒绝：节点块高(${num})超出允许上限(${maxH})`);
+                continue;
+              }
               if (num < highWatermark) {
-                target.cooldownUntil = now() + cooldownMs;
+                target.cooldownUntil = t + cooldownMs;
                 lastError = new RpcTransportError(`节点 ${target.label} 裂脑/滞后拒绝：节点块高(${num})低于高水位(${highWatermark})`);
                 continue;
               }
-              recordHighWatermark(num);
+              recordHighWatermark(num, target.url, t);
             }
           }
         }
@@ -781,6 +924,11 @@ export function createFailoverFlashLoopRpc(options: FailoverFlashLoopRpcOptions)
         lastError = err;
       }
     }
+    const healed = tryHealPoisonedObservations(freshLaggingObs, now());
+    if (healed) {
+      activeIdx = healed.idx;
+      return healed.value;
+    }
     throw lastError instanceof Error ? lastError : new RpcTransportError('全部以太坊 RPC 端点批量调用均失败');
   }
 
@@ -789,7 +937,8 @@ export function createFailoverFlashLoopRpc(options: FailoverFlashLoopRpcOptions)
     batch,
     activeEndpointLabel: () => clients[activeIdx]!.label,
     getHighWatermark: () => highWatermark,
-    recordHighWatermark,
+    recordHighWatermark: blockNumber => recordHighWatermark(blockNumber),
+    resetHighWatermark,
     broadcastRawTransaction,
   };
 }
@@ -1929,6 +2078,8 @@ export interface PlanFlashLoopOperatorTxOptions {
   /** P1-12：同 Nonce RBF 替换下限（确保优先费与 maxFeePerGas 至少提价 25%+，仍严格受 maxGasGwei 与单笔费用硬顶约束）。 */
   minPriorityFeeWei?: bigint;
   minMaxFeePerGasWei?: bigint;
+  /** 允许的 deadlineBlock 超前链上最新块最大偏移（默认 16 块），防止异常区块高度源把截止块推向远期。 */
+  maxDeadlineOffset?: number;
 }
 
 /**
@@ -2092,6 +2243,25 @@ export async function planFlashLoopOperatorTx(
   const block = r1.result as { number?: unknown; baseFeePerGas?: unknown } | null;
   if (!block || typeof block !== 'object') throw new ContractError(502, 'rpc_failed', '节点未返回最新区块');
   const blockNumber = Number(parseHexQuantity(block.number, 'block.number'));
+  if (action.kind === 'execute_flash_loop' || action.kind === 'execute_de_loop') {
+    const deadlineBig = action.params.deadlineBlock;
+    const latestBig = BigInt(blockNumber);
+    if (deadlineBig <= latestBig) {
+      throw new ContractError(
+        409,
+        'block_advanced',
+        `链上最新块 #${blockNumber} 已达截止块 #${deadlineBig.toString()}，已拒签防无效打包`,
+      );
+    }
+    const maxOffset = Math.max(2, Math.floor(options.maxDeadlineOffset ?? 16));
+    if (deadlineBig > latestBig + BigInt(maxOffset)) {
+      throw new ContractError(
+        409,
+        'deadline_block_too_far',
+        `交易截止块 #${deadlineBig.toString()} 超出链上最新块 #${blockNumber} 达 ${(deadlineBig - latestBig).toString()} 块（允许上限 ${maxOffset} 块），疑似区块高度源异常，已拒签`,
+      );
+    }
+  }
   const baseFee = parseHexQuantity(block.baseFeePerGas, 'baseFeePerGas');
   const chainNonce = Number(parseHexQuantity(r2.result, 'nonce'));
   const nonce = options.nonceOverride !== undefined ? options.nonceOverride : chainNonce;

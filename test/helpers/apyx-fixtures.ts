@@ -1249,17 +1249,46 @@ export class BaseFakeWebSocket implements WebSocketLike {
 
 export class FakeFlashLoopWebSocket extends BaseFakeWebSocket {
   static instances: FakeFlashLoopWebSocket[] = [];
-  constructor(url: string) { super(url); FakeFlashLoopWebSocket.instances.push(this); }
+  static chainIdReply: string | null = '0x1';
+  static autoOpen = true;
+  constructor(url: string) {
+    super(url);
+    FakeFlashLoopWebSocket.instances.push(this);
+    queueMicrotask(() => {
+      if (!this.closed && this.readyState === 0 && FakeFlashLoopWebSocket.autoOpen) {
+        this.openNow();
+      }
+    });
+  }
   override send(data: string): void {
     super.send(data);
     const parsed = JSON.parse(data) as { id?: number; method?: string; params?: unknown[] };
+    if (parsed.method === 'eth_chainId' && parsed.id !== undefined) {
+      const cid = FakeFlashLoopWebSocket.chainIdReply;
+      if (cid !== null) {
+        queueMicrotask(() => {
+          if (!this.closed) {
+            this.emit('message', { data: JSON.stringify({ jsonrpc: '2.0', id: parsed.id, result: cid }) });
+          }
+        });
+      }
+      return;
+    }
     if (parsed.method === 'eth_subscribe' && parsed.id !== undefined) {
       const subId = parsed.params?.[0] === 'logs' ? '0xsub2' : '0xsub1';
-      queueMicrotask(() => this.emit('message', { data: JSON.stringify({ jsonrpc: '2.0', id: parsed.id, result: subId }) }));
+      queueMicrotask(() => {
+        if (!this.closed) {
+          this.emit('message', { data: JSON.stringify({ jsonrpc: '2.0', id: parsed.id, result: subId }) });
+        }
+      });
     }
   }
   override close(): void { super.close(); this.emit('close', {}); }
-  openNow(): void { this.readyState = 1; this.emit('open', {}); }
+  openNow(): void {
+    if (this.closed || this.readyState === 1) return;
+    this.readyState = 1;
+    this.emit('open', {});
+  }
   pushBlock(blockNumber: number, extra?: { hash?: string; parentHash?: string; timestamp?: number; baseFeePerGas?: bigint }): void {
     this.emit('message', {
       data: JSON.stringify({

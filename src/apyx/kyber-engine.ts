@@ -182,6 +182,18 @@ export function computeKyberCommittedUsdc(
   };
 }
 
+export function hasPendingVaultKyberCancelFor(store: ApyxExecStore, order: ApyxKyberOrderRecord): boolean {
+  const owner = lower(order.vaultAddress ?? order.owner);
+  const hashLower = order.orderHash.toLowerCase();
+  for (const tx of store.listPendingVaultTxs(owner)) {
+    if (tx.kind === 'advance_kyber_nonce' || tx.kind === 'emergency_pause') return true;
+    if (tx.kind === 'cancel_kyber_orders' && tx.orderUids.some(u => u.toLowerCase() === hashLower)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export interface KyberVaultTxResult {
   tx: ApyxVaultTxRecord | null;
   broadcastOutcome?: 'sent' | 'unknown' | 'rejected';
@@ -210,6 +222,7 @@ export interface KyberEngineHost {
     action: VaultOperatorTxAction,
     options: { reason: string; signal: AbortSignal; throwOnError?: boolean; urgentGas?: boolean; allowAfterTipReceipt?: boolean },
   ): Promise<KyberVaultTxResult>;
+  hasPendingVaultKyberCancelFor?(order: ApyxKyberOrderRecord): boolean;
   triggerHalt(reason: string): Promise<void>;
   getCowActiveBuyUsdc(cfg: ApyxExecConfig, nowSec: number): number;
   isQuoteContextValid(): boolean;
@@ -221,6 +234,14 @@ export class ApyxKyberChannel {
   private lastApiError: string | null = null;
   private shortTtlUntil = 0;
   private lastDustFreezeAlertAt = 0;
+  private lastCancelFailAlertAt = 0;
+
+  private hasPendingCancel(host: KyberEngineHost, order: ApyxKyberOrderRecord): boolean {
+    if (host.hasPendingVaultKyberCancelFor) {
+      return host.hasPendingVaultKyberCancelFor(order);
+    }
+    return hasPendingVaultKyberCancelFor(host.store, order);
+  }
 
   isApiFrozen(nowMs: number): boolean {
     return nowMs < this.apiFrozenUntil;
@@ -279,10 +300,16 @@ export class ApyxKyberChannel {
     const nowMs = host.now();
     const nowSec = Math.floor(nowMs / 1000);
     const activeOrders = host.store.listActiveKyberOrders(mode);
+    const isOrphanUndeliveredCancel = (o: ApyxKyberOrderRecord): boolean =>
+      o.status === 'canceling' && o.cancelRequestedAt === null && !this.hasPendingCancel(host, o);
 
-    // 0) 若关闭 Kyber 通道，硬撤全部未过期 Kyber 活买单后返回
+    // 0) 若关闭 Kyber 通道，硬撤全部未过期 Kyber 活买单（含未送达孤儿 canceling 单）后返回
     if (!cfg.kyberEnabled || cfg.kyberSharePct <= 0) {
-      const toDrop = activeOrders.filter(o => o.side === 'buy' && nowSec < o.expiredAt && (o.status === 'open' || o.status === 'partial'));
+      const toDrop = activeOrders.filter(
+        o => o.side === 'buy'
+          && nowSec < o.expiredAt
+          && (o.status === 'open' || o.status === 'partial' || isOrphanUndeliveredCancel(o)),
+      );
       if (toDrop.length > 0) {
         await this.cancelOrderBatch(host, toDrop, 'Kyber 通道已关闭，自动撤销存量挂单', signal, { urgentGas: false });
       }
@@ -311,11 +338,15 @@ export class ApyxKyberChannel {
       ? snap.protocol.apyVaultRate
       : null;
 
-    // 1) 检查在途 Kyber 买单是否需要急跌硬撤或档位变更撤单
+    // 1) 检查在途 Kyber 买单是否需要急跌硬撤、档位变更、碎单续撤或未送达 canceling 孤儿单重试
     const urgentRepriceBps = Math.max(cfg.repriceThresholdBps, APYX_VAULT_URGENT_REPRICE_BPS);
     const toCancel: ApyxKyberOrderRecord[] = [];
     for (const order of activeOrders) {
       if (order.side !== 'buy' || nowSec >= order.expiredAt) continue;
+      if (isOrphanUndeliveredCancel(order)) {
+        toCancel.push(order);
+        continue;
+      }
       if (order.status !== 'open' && order.status !== 'partial') continue;
       const tierList = order.baseAsset === 'apyUSD' ? cfg.apyUsdTiers : cfg.tiers;
       const assetEnabled = order.baseAsset === 'apyUSD'
@@ -342,7 +373,12 @@ export class ApyxKyberChannel {
           ? ((createdRefUsd - currentRefUsd) / createdRefUsd) * 10_000
           : 0);
 
-      if (tierChanged || downwardDriftBps >= urgentRepriceBps) {
+      const dustNeedsRetry = order.status === 'partial' && (
+        Boolean(order.error?.includes('碎单'))
+        || host.store.listKyberFillEventsByOrder(order.orderHash).some(f => f.state === 'dust_accumulated')
+      );
+
+      if (tierChanged || downwardDriftBps >= urgentRepriceBps || dustNeedsRetry) {
         toCancel.push(order);
       } else if (downwardDriftBps >= cfg.repriceThresholdBps) {
         this.noteShortTtlWindow(nowMs);
@@ -350,11 +386,19 @@ export class ApyxKyberChannel {
     }
 
     if (toCancel.length > 0) {
-      await this.cancelOrderBatch(host, toCancel, 'Kyber 锚价急跌或档位变更，触发链上硬撤单', signal, { urgentGas: true });
+      await this.cancelOrderBatch(host, toCancel, 'Kyber 锚价急跌、档位变更或碎单防护，触发链上硬撤单', signal, { urgentGas: true });
       // P1-7：实盘刚触发链上硬撤单时本拍不急于重挂，待下拍确认回执并刷新最新 protocolNonce 后再挂新单
       if (mode === 'live' || !host.isQuoteContextValid() || signal.aborted) return;
     }
-    if (mode === 'live' && activeOrders.some(o => o.side === 'buy' && o.status === 'canceling')) {
+    const latestActiveOrders = host.store.listActiveKyberOrders(mode);
+    if (
+      mode === 'live'
+      && latestActiveOrders.some(
+        o => o.side === 'buy'
+          && o.status === 'canceling'
+          && (nowSec < o.expiredAt || this.hasPendingCancel(host, o)),
+      )
+    ) {
       return;
     }
 
@@ -1133,8 +1177,13 @@ export class ApyxKyberChannel {
       return;
     }
 
+    const targetOrders = (!options.urgentGas && !options.forceAdvanceNonce)
+      ? orders.filter(o => !this.hasPendingCancel(host, o))
+      : [...orders];
+    if (targetOrders.length === 0) return;
+
     const parsed: KyberDsloOrder[] = [];
-    for (const o of orders) {
+    for (const o of targetOrders) {
       host.store.updateKyberOrder({
         orderHash: o.orderHash,
         status: 'canceling',
@@ -1147,8 +1196,9 @@ export class ApyxKyberChannel {
     }
 
     const useAdvanceNonce = Boolean(options.forceAdvanceNonce)
-      || orders.length > KYBER_MAX_CANCEL_BATCH
-      || parsed.length !== orders.length;
+      || targetOrders.length > KYBER_MAX_CANCEL_BATCH
+      || parsed.length !== targetOrders.length;
+    let actualAdvanceNonce = useAdvanceNonce;
 
     let res: KyberVaultTxResult;
     if (useAdvanceNonce) {
@@ -1169,6 +1219,7 @@ export class ApyxKyberChannel {
       });
       if (!res.tx && (res.errorCode === 'fee_too_high' || res.errorCode === 'gas_too_high' || res.errorCode === 'low_eth_gas')) {
         host.log(`Kyber cancelProtocolOrders 因 ${res.errorCode} 受阻，自动回退 O(1) advanceProtocolNonce() 硬撤`);
+        actualAdvanceNonce = true;
         res = await host.executeVaultOperatorTx({ kind: 'advance_kyber_nonce' }, {
           reason: `${reason}（高 Gas 自动回退 advanceProtocolNonce）`,
           signal,
@@ -1181,15 +1232,85 @@ export class ApyxKyberChannel {
 
     if (res.tx && res.tx.status === 'sent' && res.broadcastOutcome !== 'unknown') {
       const ackMs = host.now();
-      for (const o of orders) {
+      const targetHashes = new Set<string>();
+      for (const o of targetOrders) {
+        targetHashes.add(o.orderHash.toLowerCase());
+        const cur = host.store.getKyberOrder(o.orderHash);
+        if (!cur || !isTrackingKyberStatus(cur.status)) continue;
         host.store.updateKyberOrder({
-          orderHash: o.orderHash,
+          orderHash: cur.orderHash,
           status: 'canceling',
           updatedAt: ackMs,
           cancelRequestedAt: ackMs,
           error: reason,
         });
       }
+      if (actualAdvanceNonce) {
+        const ownerLower = lower(res.tx.vaultAddress);
+        for (const active of host.store.listActiveKyberOrders('live')) {
+          if (targetHashes.has(active.orderHash.toLowerCase())) continue;
+          if (active.side !== 'buy' || active.walletMode !== 'vault') continue;
+          if (lower(active.vaultAddress ?? active.owner) !== ownerLower) continue;
+          if (active.status === 'open' || active.status === 'partial' || (active.status === 'canceling' && active.cancelRequestedAt === null)) {
+            host.store.updateKyberOrder({
+              orderHash: active.orderHash,
+              status: 'canceling',
+              updatedAt: ackMs,
+              cancelRequestedAt: ackMs,
+              error: `${reason}（同金库 advanceProtocolNonce 覆盖）`,
+            });
+          }
+        }
+      }
+      return;
+    }
+
+    if (res.broadcastOutcome === 'unknown') {
+      // L213 / L220：广播结果未知时交易可能已在链上/内存池，绝不回滚 canceling，保持锁定等待回执对账
+      const unkMs = host.now();
+      const unkDetail = res.error ? sanitizeExecError(res.error) : '广播结果未知';
+      const unkErr = `${reason}（链上硬撤广播结果未知，待回执对账：${unkDetail}）`;
+      for (const o of targetOrders) {
+        const cur = host.store.getKyberOrder(o.orderHash);
+        if (!cur || !isTrackingKyberStatus(cur.status)) continue;
+        host.store.updateKyberOrder({
+          orderHash: cur.orderHash,
+          status: 'canceling',
+          updatedAt: unkMs,
+          cancelRequestedAt: cur.cancelRequestedAt,
+          error: unkErr,
+        });
+      }
+      host.log(`Kyber 链上硬撤单广播结果未知（共 ${targetOrders.length} 笔，保持 canceling 待对账）：${unkDetail}`);
+      if (unkMs - this.lastCancelFailAlertAt >= 60_000) {
+        this.lastCancelFailAlertAt = unkMs;
+        host.onAlert?.('apyx-fault', `【Apyx Kyber 链上撤单广播结果未知】${targetOrders.length} 笔挂单保持 canceling 待回执对账：${unkDetail}`);
+      }
+      return;
+    }
+
+    // 预检/发送前失败（如 vault_tx_pending、Gas 超限、RPC 不可达）或节点明确 rejected：
+    // 若无其他在途 Vault 撤单交易覆盖本单且未写入 cancelRequestedAt，统一回滚到 open / partial，避免频道永久卡死
+    const failMs = host.now();
+    const failDetail = res.error ? sanitizeExecError(res.error) : (res.errorCode ?? '交易未发出');
+    const failMsg = `Kyber 链上硬撤失败（${reason}）：${failDetail}`;
+    for (const o of targetOrders) {
+      const cur = host.store.getKyberOrder(o.orderHash);
+      if (!cur || cur.status !== 'canceling') continue;
+      if (cur.cancelRequestedAt !== null || this.hasPendingCancel(host, cur)) continue;
+      const restoredStatus = BigInt(cur.filledMakingRaw) > 0n ? 'partial' : 'open';
+      host.store.rollbackKyberCancelingOrder({
+        orderHash: cur.orderHash,
+        status: restoredStatus,
+        updatedAt: failMs,
+        error: failMsg,
+        requireUndelivered: true,
+      });
+    }
+    host.log(`${failMsg}（已回退未送达挂单状态，下拍按条件重评/重试）`);
+    if (failMs - this.lastCancelFailAlertAt >= 60_000) {
+      this.lastCancelFailAlertAt = failMs;
+      host.onAlert?.('apyx-fault', `【Apyx Kyber 链上硬撤失败】${targetOrders.length} 笔未送达挂单已回退原状态待重试：${failDetail}`);
     }
   }
 }

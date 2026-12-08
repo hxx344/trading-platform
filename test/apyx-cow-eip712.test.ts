@@ -1056,3 +1056,132 @@ test('方案 A 无特征 appData 隐私红线、v1/v2 Vault 证书双兼容、ge
   const posFundingGain = computeNetCarryDailyBps({ strcFundingAnnualized: 0.365, hedgeRatio: 0.8 });
   assert.ok(posFundingGain !== null && posFundingGain < 0, '正资金费率应体现为负向每日持仓成本（净收益）');
 });
+
+test('审计 P1：signVaultCowOrder 默认拒绝 apyUSD，allowSecondaryBase=true 时允许 USDC<->apyUSD 且仍拦截 apxUSD<->apyUSD 与第三方代币', async () => {
+  const nowSec = 1_800_000_000;
+  const validTo = nowSec + 180;
+  const vaultAddr = '0x5555555555555555555555555555555555555555';
+  const vaultOpts = {
+    vaultAddress: vaultAddr,
+    operatorPrivateKey: TEST_PK,
+    orderEpoch: 1n,
+    domainName: 'CowSignerVault',
+    domainVersion: '3',
+    nowSec,
+  };
+
+  // 1) EOA signCowOrder 始终拒绝 apyUSD（双向）
+  assert.throws(() => signCowOrder({
+    sellToken: APYX_CONTRACTS.usdc,
+    buyToken: APYX_CONTRACTS.apyUsd,
+    receiver: TEST_WALLET.address,
+    sellAmount: 500_000_000n,
+    buyAmount: 450_000_000_000_000_000_000n,
+    validTo,
+  }, TEST_PK, nowSec), /白名单拦截/);
+  assert.throws(() => signCowOrder({
+    sellToken: APYX_CONTRACTS.apyUsd,
+    buyToken: APYX_CONTRACTS.usdc,
+    receiver: TEST_WALLET.address,
+    sellAmount: 450_000_000_000_000_000_000n,
+    buyAmount: 490_000_000n,
+    validTo,
+  }, TEST_PK, nowSec), /白名单拦截/);
+
+  // 2) signVaultCowOrder 默认（allowSecondaryBase 未启用/false）拒绝 USDC <-> apyUSD
+  assert.throws(() => signVaultCowOrder({
+    sellToken: APYX_CONTRACTS.usdc,
+    buyToken: APYX_CONTRACTS.apyUsd,
+    receiver: vaultAddr,
+    sellAmount: 500_000_000n,
+    buyAmount: 450_000_000_000_000_000_000n,
+    validTo,
+  }, vaultOpts), /白名单拦截/);
+  assert.throws(() => signVaultCowOrder({
+    sellToken: APYX_CONTRACTS.apyUsd,
+    buyToken: APYX_CONTRACTS.usdc,
+    receiver: vaultAddr,
+    sellAmount: 450_000_000_000_000_000_000n,
+    buyAmount: 490_000_000n,
+    validTo,
+  }, { ...vaultOpts, allowSecondaryBase: false }), /白名单拦截/);
+
+  // 3) allowSecondaryBase: true 放行 USDC -> apyUSD 买单与 apyUSD -> USDC 卖单，且 EIP-712 摘要与 ethers v6 逐字节一致
+  const buySigned = signVaultCowOrder({
+    sellToken: APYX_CONTRACTS.usdc,
+    buyToken: APYX_CONTRACTS.apyUsd,
+    receiver: vaultAddr,
+    sellAmount: 1_000_000_000n,
+    buyAmount: 950_000_000_000_000_000_000n,
+    validTo,
+  }, { ...vaultOpts, allowSecondaryBase: true });
+  const expectedBuyDigest = TypedDataEncoder.hash(COW_DOMAIN, ORDER_TYPES, {
+    sellToken: APYX_CONTRACTS.usdc,
+    buyToken: APYX_CONTRACTS.apyUsd,
+    receiver: vaultAddr,
+    sellAmount: '1000000000',
+    buyAmount: '950000000000000000000',
+    validTo,
+    appData: COW_DEFAULT_APP_DATA_HASH,
+    feeAmount: '0',
+    kind: 'sell',
+    partiallyFillable: false,
+    sellTokenBalance: 'erc20',
+    buyTokenBalance: 'erc20',
+  }).toLowerCase();
+  assert.equal(buySigned.orderDigest, expectedBuyDigest);
+  assert.equal(buySigned.signingScheme, 'eip1271');
+  assert.equal(buySigned.payload.from, vaultAddr);
+  assert.equal(buySigned.payload.buyToken, APYX_CONTRACTS.apyUsd.toLowerCase());
+
+  const sellSigned = signVaultCowOrder({
+    sellToken: APYX_CONTRACTS.apyUsd,
+    buyToken: APYX_CONTRACTS.usdc,
+    receiver: vaultAddr,
+    sellAmount: 950_000_000_000_000_000_000n,
+    buyAmount: 1_020_000_000n,
+    validTo,
+  }, { ...vaultOpts, allowSecondaryBase: true });
+  const expectedSellDigest = TypedDataEncoder.hash(COW_DOMAIN, ORDER_TYPES, {
+    sellToken: APYX_CONTRACTS.apyUsd,
+    buyToken: APYX_CONTRACTS.usdc,
+    receiver: vaultAddr,
+    sellAmount: '950000000000000000000',
+    buyAmount: '1020000000',
+    validTo,
+    appData: COW_DEFAULT_APP_DATA_HASH,
+    feeAmount: '0',
+    kind: 'sell',
+    partiallyFillable: false,
+    sellTokenBalance: 'erc20',
+    buyTokenBalance: 'erc20',
+  }).toLowerCase();
+  assert.equal(sellSigned.orderDigest, expectedSellDigest);
+  assert.equal(sellSigned.payload.sellToken, APYX_CONTRACTS.apyUsd.toLowerCase());
+
+  // 4) 开启 allowSecondaryBase 后仍严格拦截 apxUSD <-> apyUSD 与第三方代币
+  assert.throws(() => signVaultCowOrder({
+    sellToken: APYX_CONTRACTS.apxUsd,
+    buyToken: APYX_CONTRACTS.apyUsd,
+    receiver: vaultAddr,
+    sellAmount: 100_000_000_000_000_000_000n,
+    buyAmount: 90_000_000_000_000_000_000n,
+    validTo,
+  }, { ...vaultOpts, allowSecondaryBase: true }), /白名单拦截/);
+  assert.throws(() => signVaultCowOrder({
+    sellToken: APYX_CONTRACTS.apyUsd,
+    buyToken: APYX_CONTRACTS.apxUsd,
+    receiver: vaultAddr,
+    sellAmount: 90_000_000_000_000_000_000n,
+    buyAmount: 100_000_000_000_000_000_000n,
+    validTo,
+  }, { ...vaultOpts, allowSecondaryBase: true }), /白名单拦截/);
+  assert.throws(() => signVaultCowOrder({
+    sellToken: APYX_CONTRACTS.usdc,
+    buyToken: '0x000000000000000000000000000000000000beef',
+    receiver: vaultAddr,
+    sellAmount: 100_000_000n,
+    buyAmount: 100_000_000n,
+    validTo,
+  }, { ...vaultOpts, allowSecondaryBase: true }), /白名单拦截/);
+});

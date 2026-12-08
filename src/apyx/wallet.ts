@@ -55,6 +55,7 @@ import {
   ETH_MAINNET_CHAIN_ID,
   KYBER_DSLO_CONTRACTS,
   KYBER_DSLO_DOMAIN_SEPARATOR_HEX,
+  MAX_RPC_HEAD_JUMP_BLOCKS,
   validEthRpcUrl,
   vaultHeadIsCurrent,
 } from './contracts.ts';
@@ -787,8 +788,12 @@ export type BroadcastSignedTxResult =
 
 export interface FailoverRpcHeadState {
   highestBlock: number;
+  highestObservedAt?: number;
+  highestSourceUrl?: string | null;
+  corroboratedUrls?: Set<string>;
   lastPeerProbeAt: number;
-  endpointHeights: Map<string, { blockNumber: number; observedAt: number }>;
+  endpointHeights: Map<string, { blockNumber: number; observedAt: number; hasFreshTs?: boolean }>;
+  singleNodeRecoveryCandidate?: { url: string; blockNumber: number; blockTimestampMs: number; observedAt: number } | null;
 }
 
 export interface FailoverEthMainnetRpc extends RpcClient {
@@ -801,6 +806,7 @@ const DEFAULT_FAILOVER_MAX_BLOCK_LAG = 2;
 const DEFAULT_FAILOVER_MAX_BLOCK_AGE_MS = 120_000;
 const DEFAULT_FAILOVER_HEAD_PROBE_INTERVAL_MS = 30_000;
 const DEFAULT_FAILOVER_HEAD_PROBE_TIMEOUT_MS = 1_500;
+const DEFAULT_FAILOVER_POISON_RESET_STALE_MS = 120_000;
 const FAILOVER_HEAD_STATE_BY_COOLDOWNS = new WeakMap<Map<string, number>, FailoverRpcHeadState>();
 
 /** 清除故障转移 RPC 的历史最高区块水位与端点高度缓存（更换 RPC/钱包/重置时调用，防止旧节点水位误污染新节点）。 */
@@ -810,8 +816,12 @@ export function resetFailoverHeadState(target: Map<string, number> | FailoverRpc
     return;
   }
   target.highestBlock = 0;
+  target.highestObservedAt = 0;
+  target.highestSourceUrl = null;
+  target.corroboratedUrls?.clear();
   target.lastPeerProbeAt = 0;
   target.endpointHeights.clear();
+  target.singleNodeRecoveryCandidate = null;
 }
 
 const UNCERTAIN_BROADCAST_ERR_RE = /\b(nonce too low|replacement (?:transaction )?underpriced|already known|known transaction|already imported|already exists|timeout|timed out|context deadline exceeded|deadline exceeded|eof|connection reset|rate.?limit|too many requests|internal error|service unavailable|temporarily unavailable|try again|busy|429|5\d\d)\b/i;
@@ -846,24 +856,37 @@ function getOrCreateFailoverHeadState(
   cooldownMap: Map<string, number>,
   explicit?: FailoverRpcHeadState,
   initialHighWatermark?: number,
+  nowMs?: number,
 ): FailoverRpcHeadState {
   const initHw = Number.isSafeInteger(initialHighWatermark) && (initialHighWatermark ?? 0) > 0
     ? Math.floor(initialHighWatermark!)
     : 0;
   if (explicit) {
-    if (initHw > explicit.highestBlock) explicit.highestBlock = initHw;
+    explicit.corroboratedUrls ??= new Set();
+    if (initHw > explicit.highestBlock) {
+      explicit.highestBlock = initHw;
+      if (nowMs !== undefined) explicit.highestObservedAt = nowMs;
+    }
     return explicit;
   }
   let state = FAILOVER_HEAD_STATE_BY_COOLDOWNS.get(cooldownMap);
   if (!state) {
     state = {
       highestBlock: initHw,
+      highestObservedAt: initHw > 0 && nowMs !== undefined ? nowMs : 0,
+      highestSourceUrl: null,
+      corroboratedUrls: new Set(),
       lastPeerProbeAt: 0,
       endpointHeights: new Map(),
+      singleNodeRecoveryCandidate: null,
     };
     FAILOVER_HEAD_STATE_BY_COOLDOWNS.set(cooldownMap, state);
-  } else if (initHw > state.highestBlock) {
-    state.highestBlock = initHw;
+  } else {
+    state.corroboratedUrls ??= new Set();
+    if (initHw > state.highestBlock) {
+      state.highestBlock = initHw;
+      if (nowMs !== undefined) state.highestObservedAt = nowMs;
+    }
   }
   return state;
 }
@@ -960,6 +983,8 @@ export function createFailoverEthMainnetRpc(
     initialHighWatermark?: number;
     maxBlockLag?: number;
     maxBlockAgeMs?: number;
+    maxHeadJumpBlocks?: number;
+    poisonResetStaleMs?: number;
     headCompareIntervalMs?: number;
     probePeerHeads?: boolean;
     now?: () => number;
@@ -980,9 +1005,11 @@ export function createFailoverEthMainnetRpc(
   const nowFn = options.now ?? Date.now;
   const cooldownMs = Math.max(1_000, Math.trunc(options.cooldownMs ?? 30_000));
   const cooldownMap = options.cooldowns ?? new Map<string, number>();
-  const headState = getOrCreateFailoverHeadState(cooldownMap, options.headState, options.initialHighWatermark);
+  const headState = getOrCreateFailoverHeadState(cooldownMap, options.headState, options.initialHighWatermark, nowFn());
   const maxBlockLag = Math.max(0, Math.trunc(options.maxBlockLag ?? DEFAULT_FAILOVER_MAX_BLOCK_LAG));
   const maxBlockAgeMs = Math.max(5_000, Math.trunc(options.maxBlockAgeMs ?? DEFAULT_FAILOVER_MAX_BLOCK_AGE_MS));
+  const maxHeadJumpBlocks = Math.max(8, Math.trunc(options.maxHeadJumpBlocks ?? MAX_RPC_HEAD_JUMP_BLOCKS));
+  const poisonResetStaleMs = Math.max(10_000, Math.trunc(options.poisonResetStaleMs ?? DEFAULT_FAILOVER_POISON_RESET_STALE_MS));
   const headCompareIntervalMs = Math.max(1_000, Math.trunc(options.headCompareIntervalMs ?? DEFAULT_FAILOVER_HEAD_PROBE_INTERVAL_MS));
   const probePeerHeads = options.probePeerHeads !== false;
   const peerProbeTimeoutMs = Math.min(options.timeoutMs ?? 8_000, DEFAULT_FAILOVER_HEAD_PROBE_TIMEOUT_MS);
@@ -1000,13 +1027,43 @@ export function createFailoverEthMainnetRpc(
     return [...endpoints].sort((a, b) => (cooldownMap.get(a.url) ?? 0) - (cooldownMap.get(b.url) ?? 0));
   }
 
-  function recordHighWatermark(blockNumber: number): void {
-    if (Number.isSafeInteger(blockNumber) && blockNumber > headState.highestBlock) {
+  function maxAllowedBlockAt(nowMs: number): number | null {
+    if (headState.highestBlock <= 0) return null;
+    const obsAt = headState.highestObservedAt ?? 0;
+    const elapsedBlocks = obsAt > 0 ? Math.ceil(Math.max(0, nowMs - obsAt) / 12_000) : 0;
+    return headState.highestBlock + elapsedBlocks + maxHeadJumpBlocks;
+  }
+
+  function recordHighWatermark(blockNumber: number, sourceUrl?: string, observedAt = nowFn()): void {
+    if (!Number.isSafeInteger(blockNumber) || blockNumber <= 0) return;
+    const corroborated = (headState.corroboratedUrls ??= new Set<string>());
+    if (headState.highestBlock <= 0) {
       headState.highestBlock = blockNumber;
+      headState.highestObservedAt = observedAt;
+      headState.highestSourceUrl = sourceUrl ?? null;
+      corroborated.clear();
+      if (sourceUrl) corroborated.add(sourceUrl);
+      headState.singleNodeRecoveryCandidate = null;
+      return;
+    }
+    if (blockNumber > headState.highestBlock) {
+      const delta = blockNumber - headState.highestBlock;
+      if (sourceUrl) {
+        if (delta <= maxHeadJumpBlocks && headState.highestSourceUrl && headState.highestSourceUrl !== sourceUrl) {
+          corroborated.add(headState.highestSourceUrl);
+        }
+        corroborated.add(sourceUrl);
+      }
+      headState.highestBlock = blockNumber;
+      headState.highestObservedAt = observedAt;
+      if (sourceUrl) headState.highestSourceUrl = sourceUrl;
+      headState.singleNodeRecoveryCandidate = null;
+    } else if (sourceUrl && headState.highestBlock - blockNumber <= maxBlockLag) {
+      corroborated.add(sourceUrl);
     }
   }
 
-  async function maybeProbePeerHeads(currentUrl: string, currentHeight: number): Promise<void> {
+  async function maybeProbePeerHeads(currentUrl: string, currentHeight: number, currentHasFreshTs: boolean): Promise<void> {
     if (!probePeerHeads || endpoints.length <= 1 || options.signal?.aborted) return;
     const t = nowFn();
     if (headState.lastPeerProbeAt > 0 && t - headState.lastPeerProbeAt < headCompareIntervalMs) return;
@@ -1014,7 +1071,7 @@ export function createFailoverEthMainnetRpc(
     if (peers.length === 0) return;
     headState.lastPeerProbeAt = t;
 
-    const probed: Array<{ ep: typeof endpoints[number]; height: number }> = [];
+    const rawProbed: Array<{ ep: typeof endpoints[number]; height: number; observedAt: number }> = [];
     await Promise.all(peers.map(async peer => {
       try {
         const [chainReply, blockReply] = await peer.client.batch([
@@ -1036,37 +1093,136 @@ export function createFailoverEthMainnetRpc(
         if (ageMs > maxBlockAgeMs || ageMs < -30_000 || !vaultHeadIsCurrent(head.blockNumber, head.blockTimestampMs, observedAt, 0)) {
           return;
         }
-        headState.endpointHeights.set(peer.url, { blockNumber: head.blockNumber, observedAt });
-        recordHighWatermark(head.blockNumber);
-        probed.push({ ep: peer, height: head.blockNumber });
+        rawProbed.push({ ep: peer, height: head.blockNumber, observedAt });
       } catch {
         // 备用探测失败不打断当前健康节点；待真正切换时按正常故障逻辑冷却
       }
     }));
-    recordHighWatermark(currentHeight);
-    for (const item of probed) {
+
+    // 交叉校验隔离异常高块离群节点，严禁单个恶意 peer 虚高块号毒化 highestBlock
+    const probeNow = nowFn();
+    const ceiling = maxAllowedBlockAt(probeNow);
+    const allHeights = [currentHeight, ...rawProbed.map(p => p.height)].sort((a, b) => a - b);
+    const medianHeight = allHeights.length >= 3 ? allHeights[Math.floor(allHeights.length / 2)]! : null;
+
+    const acceptedProbed: Array<{ ep: typeof endpoints[number]; height: number; observedAt: number }> = [];
+    for (const item of rawProbed) {
+      const exceedsKnownCeiling = ceiling !== null && item.height > ceiling;
+      const exceedsMedian = medianHeight !== null && item.height > medianHeight + maxHeadJumpBlocks;
+      const exceedsFreshCurrent = medianHeight === null
+        && ceiling === null
+        && currentHasFreshTs
+        && item.height > currentHeight + maxHeadJumpBlocks;
+      if (exceedsKnownCeiling || exceedsMedian || exceedsFreshCurrent) {
+        cooldownMap.set(item.ep.url, probeNow + cooldownMs);
+        continue;
+      }
+      headState.endpointHeights.set(item.ep.url, { blockNumber: item.height, observedAt: item.observedAt, hasFreshTs: true });
+      acceptedProbed.push(item);
+    }
+
+    const currentStillWithinCeiling = ceiling === null || currentHeight <= ceiling;
+    const currentStillWithinMedian = medianHeight === null || currentHeight <= medianHeight + maxHeadJumpBlocks;
+    if (currentStillWithinCeiling && currentStillWithinMedian) {
+      recordHighWatermark(currentHeight, currentUrl, probeNow);
+    }
+    for (const item of acceptedProbed) {
+      recordHighWatermark(item.height, item.ep.url, item.observedAt);
+    }
+    for (const item of acceptedProbed) {
       if (headState.highestBlock > 0 && item.height + maxBlockLag < headState.highestBlock) {
         cooldownMap.set(item.ep.url, nowFn() + cooldownMs);
       }
     }
   }
 
+  function tryHealSingleSourcePoisonedWatermark(
+    ep: typeof endpoints[number],
+    head: ObservedRpcHead,
+    nowMs: number,
+  ): boolean {
+    if (head.blockTimestampMs === null || headState.highestBlock <= 0) return false;
+    const corroboratedCount = headState.corroboratedUrls?.size ?? 0;
+    if (corroboratedCount > 1) return false;
+    if (headState.highestBlock - head.blockNumber <= maxHeadJumpBlocks) return false;
+
+    // 1) 多节点共识自愈：>=2 个携带新鲜时间戳的不同节点在 maxBlockLag 内一致认同该高度带
+    const agreeing: Array<{ url: string; blockNumber: number }> = [{ url: ep.url, blockNumber: head.blockNumber }];
+    for (const [url, rec] of headState.endpointHeights.entries()) {
+      if (url === ep.url) continue;
+      if (nowMs - rec.observedAt > 30_000) continue;
+      if (rec.hasFreshTs === false) continue;
+      if (Math.abs(rec.blockNumber - head.blockNumber) <= maxBlockLag) {
+        agreeing.push({ url, blockNumber: rec.blockNumber });
+      }
+    }
+    if (agreeing.length >= 2) {
+      const healedHeight = Math.max(...agreeing.map(a => a.blockNumber));
+      headState.highestBlock = healedHeight;
+      headState.highestObservedAt = nowMs;
+      headState.highestSourceUrl = ep.url;
+      headState.corroboratedUrls = new Set(agreeing.map(a => a.url));
+      headState.singleNodeRecoveryCandidate = null;
+      return true;
+    }
+
+    // 2) 单节点自愈：单源旧高水位陈旧超过 poisonResetStaleMs 且当前节点连续两拍产出严格递增的新鲜区块
+    const obsAt = headState.highestObservedAt ?? 0;
+    if (obsAt > 0 && nowMs - obsAt >= poisonResetStaleMs) {
+      const prev = headState.singleNodeRecoveryCandidate;
+      if (
+        prev
+        && prev.url === ep.url
+        && head.blockNumber > prev.blockNumber
+        && head.blockNumber - prev.blockNumber <= maxHeadJumpBlocks
+        && head.blockTimestampMs > prev.blockTimestampMs
+      ) {
+        headState.highestBlock = head.blockNumber;
+        headState.highestObservedAt = nowMs;
+        headState.highestSourceUrl = ep.url;
+        headState.corroboratedUrls = new Set([ep.url]);
+        headState.singleNodeRecoveryCandidate = null;
+        return true;
+      }
+      headState.singleNodeRecoveryCandidate = {
+        url: ep.url,
+        blockNumber: head.blockNumber,
+        blockTimestampMs: head.blockTimestampMs,
+        observedAt: nowMs,
+      };
+    }
+    return false;
+  }
+
   async function checkObservedHead(ep: typeof endpoints[number], head: ObservedRpcHead): Promise<RpcTransportError | null> {
     const t = nowFn();
-    headState.endpointHeights.set(ep.url, { blockNumber: head.blockNumber, observedAt: t });
     if (head.blockTimestampMs !== null) {
       const ageMs = t - head.blockTimestampMs;
       if (ageMs > maxBlockAgeMs || ageMs < -30_000 || !vaultHeadIsCurrent(head.blockNumber, head.blockTimestampMs, t, 0)) {
         return new RpcTransportError(`节点 ${ep.label} 区块时间滞后或超前（#${head.blockNumber}，age=${Math.round(ageMs / 1000)}s）`);
       }
     }
-    await maybeProbePeerHeads(ep.url, head.blockNumber);
+    const ceiling = maxAllowedBlockAt(t);
+    if (ceiling !== null && head.blockNumber > ceiling) {
+      return new RpcTransportError(
+        `节点 ${ep.label} 区块高度异常跳变（#${head.blockNumber} > 允许上限 #${ceiling}，基准 #${headState.highestBlock}）`,
+      );
+    }
+    headState.endpointHeights.set(ep.url, {
+      blockNumber: head.blockNumber,
+      observedAt: t,
+      hasFreshTs: head.blockTimestampMs !== null,
+    });
+    await maybeProbePeerHeads(ep.url, head.blockNumber, head.blockTimestampMs !== null);
     if (headState.highestBlock > 0 && head.blockNumber + maxBlockLag < headState.highestBlock) {
+      if (tryHealSingleSourcePoisonedWatermark(ep, head, nowFn())) {
+        return null;
+      }
       return new RpcTransportError(
         `节点 ${ep.label} 区块高度滞后（#${head.blockNumber} < 最高观测 #${headState.highestBlock}，落后 ${headState.highestBlock - head.blockNumber} 块）`,
       );
     }
-    recordHighWatermark(head.blockNumber);
+    recordHighWatermark(head.blockNumber, ep.url, nowFn());
     return null;
   }
 

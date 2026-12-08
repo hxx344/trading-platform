@@ -2551,6 +2551,28 @@ export class ApyxExecStore {
     `).run(rec.status, rec.updatedAt, rec.cancelRequestedAt, rec.error, rec.orderHash.toLowerCase(), rec.status);
   }
 
+  /**
+   * 显式将未送达或链上回滚/被未覆盖替代的 canceling 挂单回退到 open / partial 并清空 cancel_requested_at，
+   * 避免与普通状态同步共享 updateKyberOrder 时被防误降级守卫静默吞掉。
+   */
+  rollbackKyberCancelingOrder(rec: {
+    orderHash: string;
+    status: 'open' | 'partial';
+    updatedAt: number;
+    error: string | null;
+    requireUndelivered?: boolean;
+  }): boolean {
+    const sql = rec.requireUndelivered
+      ? `UPDATE apyx_kyber_orders
+         SET status = ?, updated_at = ?, cancel_requested_at = NULL, error = ?
+         WHERE order_hash = ? AND status = 'canceling' AND cancel_requested_at IS NULL`
+      : `UPDATE apyx_kyber_orders
+         SET status = ?, updated_at = ?, cancel_requested_at = NULL, error = ?
+         WHERE order_hash = ? AND status = 'canceling'`;
+    const r = this.db.prepare(sql).run(rec.status, rec.updatedAt, rec.error, rec.orderHash.toLowerCase());
+    return Number(r.changes ?? 0) > 0;
+  }
+
   listActiveKyberOrders(mode?: ApyxExecMode): ApyxKyberOrderRecord[] {
     const sql = mode
       ? `SELECT * FROM apyx_kyber_orders WHERE mode = ? AND status IN ('prepared', 'open', 'partial', 'canceling', 'unknown') ORDER BY created_at DESC`

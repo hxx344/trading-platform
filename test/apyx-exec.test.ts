@@ -16,7 +16,18 @@ import {
   APYX_WALLET_FILE,
   COW_CONTRACTS,
   COW_MAINNET_DOMAIN_SEPARATOR_HEX,
+  KYBER_DSLO_CONTRACTS,
+  KYBER_DSLO_DEFAULT_FEE_UNITS,
+  KYBER_DSLO_DOMAIN_SEPARATOR_HEX,
 } from '../src/apyx/contracts.ts';
+import type { KyberClient } from '../src/apyx/kyber-client.ts';
+import {
+  computeKyberOrderDigest,
+  encodeKyberLinearGetters,
+  encodeKyberStandardPredicate,
+  packKyberFeeConfig,
+  type KyberDsloOrder,
+} from '../src/apyx/kyber-eip712.ts';
 import {
   computeCowOrderDigest,
   COW_DEFAULT_APP_DATA_HASH,
@@ -2744,7 +2755,12 @@ async function createVmVaultWorld(options: {
   domainName?: string;
   domainVersion?: string;
   runtimeCodeHex?: string;
+  vaultVersion?: 2 | 3;
+  vaultApyRaw?: bigint;
+  apyAllowRaw?: bigint;
+  kyberUsdcAllowRaw?: bigint;
 }) {
+  const vaultVersion = options.vaultVersion ?? 2;
   const abiCoder = AbiCoder.defaultAbiCoder();
   const owner0 = options.ownerAddr.toLowerCase();
   let owner = owner0;
@@ -2774,8 +2790,11 @@ async function createVmVaultWorld(options: {
   ]);
   const usdcBalances = new Map<string, bigint>([[vaultAddress, options.vaultUsdcRaw ?? 20_000_000_000n]]);
   const apxBalances = new Map<string, bigint>([[vaultAddress, 0n]]);
+  const apyBalances = new Map<string, bigint>([[vaultAddress, options.vaultApyRaw ?? 0n]]);
   let usdcAllow = options.usdcAllowRaw ?? 20_000_000_000n;
   let apxAllow = options.apxAllowRaw ?? 20_000n * 10n ** 18n;
+  let apyAllow = options.apyAllowRaw ?? (vaultVersion === 3 ? 20_000n * 10n ** 18n : 0n);
+  let kyberUsdcAllow = options.kyberUsdcAllowRaw ?? (vaultVersion === 3 ? 20_000_000_000n : 0n);
   const filledAmounts = new Map<string, bigint>();
 
   const nonces = new Map<string, number>();
@@ -2792,19 +2811,40 @@ async function createVmVaultWorld(options: {
   const getEthBalance = (addr: string): bigint => ethBalances.get(addr.toLowerCase()) ?? 0n;
   const setEthBalance = (addr: string, wei: bigint) => { ethBalances.set(addr.toLowerCase(), wei); };
 
-  const encodeVaultState = (): string => abiCoder.encode(
-    [
-      'address', 'address', 'address', 'bool', 'uint256',
-      'address', 'address', 'address', 'address', 'uint8', 'uint8',
-      'uint256', 'uint256', 'uint16', 'bool', 'bytes32', 'bytes32',
-    ],
-    [
-      owner, pendingOwner, operator, paused, orderEpoch,
-      COW_CONTRACTS.settlement, COW_CONTRACTS.vaultRelayer, APYX_CONTRACTS.usdc, APYX_CONTRACTS.apxUsd, 6, 18,
-      guard.maxBuyPrice, guard.minSellPrice, guard.maxOrderDuration, guard.allowSellOrders,
-      domainSeparator, COW_MAINNET_DOMAIN_SEPARATOR_HEX,
-    ],
-  ).toLowerCase();
+  const encodeVaultState = (): string => {
+    if (vaultVersion === 3) {
+      return abiCoder.encode(
+        [
+          'address', 'address', 'address', 'bool', 'uint256',
+          'address', 'address', 'address', 'address', 'uint8', 'uint8',
+          'uint256', 'uint256', 'uint16', 'bool', 'bytes32', 'bytes32',
+          'address', 'bytes32', 'address', 'uint32', 'address', 'uint8',
+          'uint256', 'uint256', 'bool', 'uint256', 'uint8',
+        ],
+        [
+          owner, pendingOwner, operator, paused, orderEpoch,
+          COW_CONTRACTS.settlement, COW_CONTRACTS.vaultRelayer, APYX_CONTRACTS.usdc, APYX_CONTRACTS.apxUsd, 6, 18,
+          guard.maxBuyPrice, guard.minSellPrice, guard.maxOrderDuration, guard.allowSellOrders,
+          domainSeparator, COW_MAINNET_DOMAIN_SEPARATOR_HEX,
+          KYBER_DSLO_CONTRACTS.protocol, KYBER_DSLO_DOMAIN_SEPARATOR_HEX, KYBER_DSLO_CONTRACTS.feeRecipient,
+          100, APYX_CONTRACTS.apyUsd, 18, 125_000_000n, 90_000_000n, true, 0n, 3,
+        ],
+      ).toLowerCase();
+    }
+    return abiCoder.encode(
+      [
+        'address', 'address', 'address', 'bool', 'uint256',
+        'address', 'address', 'address', 'address', 'uint8', 'uint8',
+        'uint256', 'uint256', 'uint16', 'bool', 'bytes32', 'bytes32',
+      ],
+      [
+        owner, pendingOwner, operator, paused, orderEpoch,
+        COW_CONTRACTS.settlement, COW_CONTRACTS.vaultRelayer, APYX_CONTRACTS.usdc, APYX_CONTRACTS.apxUsd, 6, 18,
+        guard.maxBuyPrice, guard.minSellPrice, guard.maxOrderDuration, guard.allowSellOrders,
+        domainSeparator, COW_MAINNET_DOMAIN_SEPARATOR_HEX,
+      ],
+    ).toLowerCase();
+  };
 
   const validateErc1271 = (orderDigest: string, sigHex: string): boolean => {
     try {
@@ -2839,10 +2879,14 @@ async function createVmVaultWorld(options: {
       if (sellTokenBalance !== VAULT_BALANCE_ERC20 || buyTokenBalance !== VAULT_BALANCE_ERC20) return false;
       if (sellAmount <= 0n || buyAmount <= 0n) return false;
 
-      const isBuy = sellToken === APYX_CONTRACTS.usdc.toLowerCase() && buyToken === APYX_CONTRACTS.apxUsd.toLowerCase();
-      const isSell = sellToken === APYX_CONTRACTS.apxUsd.toLowerCase() && buyToken === APYX_CONTRACTS.usdc.toLowerCase();
+      const isBuyApx = sellToken === APYX_CONTRACTS.usdc.toLowerCase() && buyToken === APYX_CONTRACTS.apxUsd.toLowerCase();
+      const isSellApx = sellToken === APYX_CONTRACTS.apxUsd.toLowerCase() && buyToken === APYX_CONTRACTS.usdc.toLowerCase();
+      const isBuyApy = vaultVersion === 3 && sellToken === APYX_CONTRACTS.usdc.toLowerCase() && buyToken === APYX_CONTRACTS.apyUsd.toLowerCase();
+      const isSellApy = vaultVersion === 3 && sellToken === APYX_CONTRACTS.apyUsd.toLowerCase() && buyToken === APYX_CONTRACTS.usdc.toLowerCase();
+      const isBuy = isBuyApx || isBuyApy;
+      const isSell = isSellApx || isSellApy;
       if (!isBuy && !isSell) return false;
-      if (isSell && !guard.allowSellOrders) return false;
+      if (isSellApx && !guard.allowSellOrders) return false;
       if (BigInt(validTo) <= blockTimestamp) return false;
       if (validFrom > 0) {
         if (blockTimestamp < BigInt(validFrom) || BigInt(validTo) > BigInt(validFrom) + BigInt(guard.maxOrderDuration)) {
@@ -2853,9 +2897,11 @@ async function createVmVaultWorld(options: {
       }
 
       if (isBuy) {
-        if (guard.maxBuyPrice <= 0n || sellAmount * 10n ** 20n > buyAmount * guard.maxBuyPrice) return false;
+        const cap = isBuyApy ? 125_000_000n : guard.maxBuyPrice;
+        if (cap <= 0n || sellAmount * 10n ** 20n > buyAmount * cap) return false;
       } else {
-        if (guard.minSellPrice <= 0n || buyAmount * 10n ** 20n < sellAmount * guard.minSellPrice) return false;
+        const floor = isSellApy ? 90_000_000n : guard.minSellPrice;
+        if (floor <= 0n || buyAmount * 10n ** 20n < sellAmount * floor) return false;
       }
 
       const recomputed = hexOf(computeCowOrderDigest(hashCowOrderStruct({
@@ -3106,8 +3152,14 @@ async function createVmVaultWorld(options: {
       }
       if (sel === ABI_SELECTORS.allowance) {
         const [holder, spender] = MOCK_ERC20_IFACE.decodeFunctionData('allowance', data) as unknown as [string, string];
-        const allow = holder.toLowerCase() === vaultAddress && spender.toLowerCase() === COW_CONTRACTS.vaultRelayer.toLowerCase()
-          ? usdcAllow : 0n;
+        const sp = spender.toLowerCase();
+        const allow = holder.toLowerCase() !== vaultAddress
+          ? 0n
+          : sp === COW_CONTRACTS.vaultRelayer.toLowerCase()
+            ? usdcAllow
+            : sp === KYBER_DSLO_CONTRACTS.protocol.toLowerCase()
+              ? kyberUsdcAllow
+              : 0n;
         return abiCoder.encode(['uint256'], [allow]);
       }
     }
@@ -3120,6 +3172,18 @@ async function createVmVaultWorld(options: {
         const [holder, spender] = MOCK_ERC20_IFACE.decodeFunctionData('allowance', data) as unknown as [string, string];
         const allow = holder.toLowerCase() === vaultAddress && spender.toLowerCase() === COW_CONTRACTS.vaultRelayer.toLowerCase()
           ? apxAllow : 0n;
+        return abiCoder.encode(['uint256'], [allow]);
+      }
+    }
+    if (to === APYX_CONTRACTS.apyUsd.toLowerCase()) {
+      if (sel === ABI_SELECTORS.balanceOf) {
+        const [holder] = MOCK_ERC20_IFACE.decodeFunctionData('balanceOf', data) as unknown as [string];
+        return abiCoder.encode(['uint256'], [apyBalances.get(holder.toLowerCase()) ?? 0n]);
+      }
+      if (sel === ABI_SELECTORS.allowance) {
+        const [holder, spender] = MOCK_ERC20_IFACE.decodeFunctionData('allowance', data) as unknown as [string, string];
+        const allow = holder.toLowerCase() === vaultAddress && spender.toLowerCase() === COW_CONTRACTS.vaultRelayer.toLowerCase()
+          ? apyAllow : 0n;
         return abiCoder.encode(['uint256'], [allow]);
       }
     }
@@ -14249,5 +14313,398 @@ test('resetWallet 失败路径：磁盘为有效未加载钱包或存在活跃�
   } finally {
     rmSync(dir1, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     rmSync(dir2, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test('审计 P1/P2/P3：v3 金库 apyUSD 实盘 CoW 买卖与单档签名异常隔离、Kyber 回滚/替代恢复及 vaultReadHistory 防跳变', async () => {
+  const OP_PK = '0x' + '91'.repeat(32);
+  const OP_ADDR = new Wallet(OP_PK).address.toLowerCase();
+  const OWNER_ADDR = new Wallet('0x' + '92'.repeat(32)).address.toLowerCase();
+
+  function makeFakeKyber(): { client: KyberClient; posted: string[] } {
+    const posted: string[] = [];
+    let salt = 5000n;
+    const client: KyberClient = {
+      async requestSignMessage(req) {
+        const making = BigInt(req.makingAmount);
+        const taking = BigInt(req.takingAmount);
+        const getters = encodeKyberLinearGetters(making, taking);
+        const order: KyberDsloOrder = {
+          salt: salt++,
+          makerAsset: req.makerAsset.toLowerCase(),
+          takerAsset: req.takerAsset.toLowerCase(),
+          maker: req.maker.toLowerCase(),
+          receiver: req.maker.toLowerCase(),
+          allowedSender: ZERO_ADDR,
+          makingAmount: making,
+          takingAmount: taking,
+          feeConfig: packKyberFeeConfig(KYBER_DSLO_CONTRACTS.feeRecipient, KYBER_DSLO_DEFAULT_FEE_UNITS, false),
+          makerAssetData: '0x',
+          takerAssetData: '0x',
+          getMakerAmount: getters.getMakerAmount,
+          getTakerAmount: getters.getTakerAmount,
+          predicate: encodeKyberStandardPredicate(req.maker.toLowerCase(), 0n, req.expiredAt),
+          interaction: '0x',
+        };
+        return { order, orderHash: computeKyberOrderDigest(order), rawMessage: {} };
+      },
+      async postOrder(_req, expectedOrderHash) {
+        posted.push(expectedOrderHash);
+        return { id: `kyb-${posted.length}`, orderHash: expectedOrderHash };
+      },
+      async listAccountOrders() { return []; },
+    };
+    return { client, posted };
+  }
+
+  // 1) v2 金库启用 apyUsdEnabled 时：apyUSD 档位签名被白名单拒绝并被单档 try/catch 隔离告警，apxUSD 档位正常挂单、整拍不中断
+  {
+    const dir = mkdtempSync(join(tmpdir(), 'apyx-audit-p1-v2-isolation-'));
+    let nowSec = 1_805_000_000;
+    let now = nowSec * 1000;
+    const world = await createVmVaultWorld({ ownerAddr: OWNER_ADDR, operatorAddr: OP_ADDR, nowSec, vaultVersion: 2 });
+    const cow = makeFakeCow();
+    const bn = makeFakeBinance({ now: () => now });
+    const alerts: Array<{ category: string; text: string }> = [];
+    let snap = makeSnapshot({ now, cappedCr: 0.99, strcMark: 100, strcOracleUsd: 100, curveSell: 0.96, curveBuy: 0.965 });
+    snap = { ...snap, protocol: { ...snap.protocol, apyVaultRate: 1.08 } };
+    const eng = new ApyxExecEngine({
+      dataDir: dir,
+      getMonitorSnapshot: () => snap,
+      binance: bn.connector,
+      binanceBinding: BINANCE_BINDING,
+      cowClient: cow.client,
+      createRpcClient: () => world.rpc,
+      now: () => now,
+      sleep: async () => {},
+      onAlert: (category, text) => alerts.push({ category, text }),
+      log: () => {},
+    });
+    try {
+      await eng.setupWallet({ ...world.binding, operatorPrivateKey: OP_PK });
+      await eng.recoverOnBoot(new AbortController().signal);
+      await eng.saveConfig({
+        requestId: 'audit-p1-v2-cfg',
+        expectedRevision: 1,
+        config: {
+          ...DEFAULT_APYX_EXEC_CONFIG,
+          apyUsdEnabled: true,
+          tiers: [{ discountPct: 10, amountUsdc: 1000, enabled: true }],
+          apyUsdTiers: [{ discountPct: 10, amountUsdc: 1000, enabled: true }],
+        },
+      }, 's1');
+      // v2 金库启动时前置拦截 apyUsdEnabled
+      await assert.rejects(
+        () => eng.start({
+          requestId: 'audit-p1-v2-start-blocked', mode: 'live', expectedRevision: 2,
+          confirmWallet: world.vaultAddress, confirmBinanceAccount: BINANCE_BINDING.accountId,
+        }, 's1'),
+        (err: unknown) => (err as { code?: string }).code === 'live_not_ready',
+      );
+      await eng.saveConfig({
+        requestId: 'audit-p1-v2-cfg-off',
+        expectedRevision: 2,
+        config: {
+          ...DEFAULT_APYX_EXEC_CONFIG,
+          apyUsdEnabled: false,
+          tiers: [{ discountPct: 10, amountUsdc: 1000, enabled: true }],
+          apyUsdTiers: [{ discountPct: 10, amountUsdc: 1000, enabled: true }],
+        },
+      }, 's1');
+      await eng.start({
+        requestId: 'audit-p1-v2-start', mode: 'live', expectedRevision: 3,
+        confirmWallet: world.vaultAddress, confirmBinanceAccount: BINANCE_BINDING.accountId,
+      }, 's1');
+      // 运行态切换开启 apyUsdEnabled 后，apyUSD 档签名被白名单拒绝并由单档 try/catch 隔离告警，apxUSD 档仍正常挂单
+      await eng.saveConfig({
+        requestId: 'audit-p1-v2-cfg-on-live',
+        expectedRevision: eng.stateView().configRevision,
+        config: {
+          ...DEFAULT_APYX_EXEC_CONFIG,
+          apyUsdEnabled: true,
+          tiers: [{ discountPct: 10, amountUsdc: 1000, enabled: true }],
+          apyUsdTiers: [{ discountPct: 10, amountUsdc: 1000, enabled: true }],
+        },
+      }, 's1');
+      await eng.tick();
+      const active = eng.stateView().activeOrders;
+      assert.equal(active.filter(o => o.buyToken.toLowerCase() === APYX_CONTRACTS.apxUsd.toLowerCase()).length, 1, 'v2 金库 apxUSD 买单仍正常挂出');
+      assert.equal(active.filter(o => o.buyToken.toLowerCase() === APYX_CONTRACTS.apyUsd.toLowerCase()).length, 0, 'v2 金库不得放行 apyUSD 买单');
+
+      // 再验证单档签名抛错时 try/catch 隔离：仅第 1 档注入非法 orderEpoch 触发签名抛错 -> 告警【Apyx CoW 买单签名失败】，后续档位仍正常挂出
+      await eng.saveConfig({
+        requestId: 'audit-p1-v2-cfg-two-tiers',
+        expectedRevision: eng.stateView().configRevision,
+        config: {
+          ...DEFAULT_APYX_EXEC_CONFIG,
+          maxTotalUsdc: 10_000,
+          apyUsdEnabled: false,
+          tiers: [
+            { discountPct: 10, amountUsdc: 1000, enabled: true },
+            { discountPct: 14, amountUsdc: 1000, enabled: true },
+            { discountPct: 18, amountUsdc: 1000, enabled: true },
+          ],
+        },
+      }, 's1');
+      const origRefresh = (eng as unknown as {
+        refreshWalletOnchainState(s: AbortSignal, force?: boolean): Promise<{ onchain: unknown; vault: { orderEpoch: string | null } | null } | null>;
+      }).refreshWalletOnchainState.bind(eng);
+      let refreshCount = 0;
+      (eng as unknown as {
+        refreshWalletOnchainState: (s: AbortSignal, force?: boolean) => Promise<{ onchain: unknown; vault: { orderEpoch: string | null } | null } | null>;
+      }).refreshWalletOnchainState = async (s, force) => {
+        const res = await origRefresh(s, force);
+        refreshCount++;
+        // 第 1 次强制刷新是第 2 档（tier1，第 1 档已挂）签名前刷新 -> 放行 vaultSigningError 的两次读取后在 signVaultCowOrder 处注入负 orderEpoch
+        if (refreshCount === 1 && res?.vault) {
+          let reads = 0;
+          const poisonedVault = { ...res.vault };
+          Object.defineProperty(poisonedVault, 'orderEpoch', {
+            enumerable: true,
+            get: () => (++reads <= 2 ? '1' : '-1'),
+          });
+          return { ...res, vault: poisonedVault };
+        }
+        return res;
+      };
+      await eng.tick();
+      const activeAfterFail = eng.stateView().activeOrders;
+      assert.ok(
+        activeAfterFail.some(o => o.tierIndex === 2),
+        `第 2 档签名抛错不得阻断第 3 档继续挂单 (refreshCount=${refreshCount}, block=${eng.stateView().blockReason}, tiers=${JSON.stringify(activeAfterFail.map(o => o.tierIndex))}, alerts=${JSON.stringify(alerts.map(a => a.text))})`,
+      );
+      assert.ok(alerts.some(a => a.text.includes('【Apyx CoW 买单签名失败】')), '单档签名失败须记录并告警而非打断整拍');
+    } finally {
+      await eng.drain();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // 2) v3 金库启用 apyUsdEnabled + kyberEnabled：CoW 同时挂出 apxUSD 与 apyUSD 买单、Kyber 同步正常执行、apyUSD 持仓退出卖单成功，
+  //    且 reconcilePendingVaultTxs 在 emergency_pause 回滚与 cancel_kyber_orders 未覆盖替代时通过 rollbackKyberCancelingOrder 恢复 Kyber 单，
+  //    并验证 vaultReadHistory 拦截 +1000 虚高跳变且保留真实滞后拦截
+  {
+    const dir = mkdtempSync(join(tmpdir(), 'apyx-audit-p123-v3-'));
+    let nowSec = 1_806_000_000;
+    let now = nowSec * 1000;
+    const world = await createVmVaultWorld({
+      ownerAddr: OWNER_ADDR,
+      operatorAddr: OP_ADDR,
+      nowSec,
+      vaultVersion: 3,
+      vaultApyRaw: 1_000n * 10n ** 18n,
+    });
+    let spoofBlockOffset = 0;
+    const wrappedRpc: RpcClient = {
+      async request(method, params) {
+        const res = await world.rpc.request(method, params);
+        if (spoofBlockOffset !== 0 && method === 'eth_getBlockByNumber' && params[0] === 'latest' && res && typeof res === 'object') {
+          const obj = res as { number: string; timestamp: string };
+          const nextNum = Number(BigInt(obj.number)) + spoofBlockOffset;
+          return { ...obj, number: toQuantity(nextNum), timestamp: toQuantity(nowSec) };
+        }
+        return res;
+      },
+      async batch(calls) {
+        const out: RpcOutcome[] = [];
+        for (const c of calls) {
+          try { out.push({ ok: true, result: await this.request(c.method, c.params) }); }
+          catch (err) { out.push({ ok: false, error: err instanceof RpcError ? err : new RpcError(-32000, String(err), undefined) }); }
+        }
+        return out;
+      },
+    };
+    const cow = makeFakeCow();
+    const kyber = makeFakeKyber();
+    const bnState = { now: () => now, shortQty: '0' };
+    const bn = makeFakeBinance(bnState);
+    let snap = makeSnapshot({ now, cappedCr: 0.99, strcMark: 100, strcOracleUsd: 100, curveSell: 0.985, curveBuy: 0.99 });
+    snap = { ...snap, protocol: { ...snap.protocol, apyVaultRate: 1.08 } };
+    const eng = new ApyxExecEngine({
+      dataDir: dir,
+      getMonitorSnapshot: () => snap,
+      binance: bn.connector,
+      binanceBinding: BINANCE_BINDING,
+      cowClient: cow.client,
+      kyberClient: kyber.client,
+      createRpcClient: () => wrappedRpc,
+      now: () => now,
+      sleep: async () => {},
+      log: () => {},
+    });
+    try {
+      await eng.setupWallet({ ...world.binding, operatorPrivateKey: OP_PK });
+      await eng.recoverOnBoot(new AbortController().signal);
+      await eng.saveConfig({
+        requestId: 'audit-p1-v3-cfg',
+        expectedRevision: 1,
+        config: {
+          ...DEFAULT_APYX_EXEC_CONFIG,
+          apyUsdEnabled: true,
+          kyberEnabled: true,
+          kyberSharePct: 50,
+          maxTotalUsdc: 10_000,
+          tiers: [{ discountPct: 10, amountUsdc: 2000, enabled: true }],
+          apyUsdTiers: [{ discountPct: 10, amountUsdc: 2000, enabled: true }],
+        },
+      }, 's1');
+      await eng.start({
+        requestId: 'audit-p1-v3-start', mode: 'live', expectedRevision: 2,
+        confirmWallet: world.vaultAddress, confirmBinanceAccount: BINANCE_BINDING.accountId,
+      }, 's1');
+      await eng.tick();
+
+      const activeCow = eng.stateView().activeOrders;
+      const apxBuys = activeCow.filter(o => o.buyToken.toLowerCase() === APYX_CONTRACTS.apxUsd.toLowerCase());
+      const apyBuys = activeCow.filter(o => o.buyToken.toLowerCase() === APYX_CONTRACTS.apyUsd.toLowerCase());
+      assert.equal(apxBuys.length, 1, 'v3 金库 apxUSD CoW 买单应成功提交');
+      assert.equal(apyBuys.length, 1, 'v3 金库 apyUSD CoW 买单应成功提交');
+      assert.ok(kyber.posted.length >= 2, `v3 金库启用 apyUSD 后 Kyber 买单同步须照常执行，实际 ${kyber.posted.length}`);
+
+      // 验证 apyUSD 实盘持仓退出卖单通过白名单并成功提交 CoW
+      const apyPosId = 'pos-v3-apy-exit';
+      const apyBuyUid = '0x' + 'aa'.repeat(32) + world.vaultAddress.slice(2) + (nowSec + 180).toString(16).padStart(8, '0');
+      eng.store.insertPosition({
+        id: apyPosId,
+        mode: 'live',
+        baseAsset: 'apyUSD',
+        entryVaultRate: 1.08,
+        walletMode: 'vault',
+        vaultAddress: world.vaultAddress,
+        tradingAddress: world.vaultAddress,
+        binanceAccountKey: hedgeAccountKey(BINANCE_BINDING),
+        status: 'hedged',
+        apxQtyRaw: (500n * 10n ** 18n).toString(),
+        apxSoldRaw: '0',
+        entryUsdcRaw: '500000000',
+        exitUsdcRaw: '0',
+        entryAvgPriceUsd: 1.0,
+        exitAvgPriceUsd: null,
+        anchorCrAtEntry: 0.99,
+        hedgeRatio: 0.8,
+        targetStrcQty: '4',
+        hedgedStrcQty: '4',
+        unwoundStrcQty: '0',
+        hedgeAvgPrice: '100',
+        unwindAvgPrice: null,
+        hedgeFeeUsd: 0.2,
+        realizedPnlUsd: null,
+        openedAt: now,
+        closedAt: null,
+        updatedAt: now,
+        attentionReason: null,
+      });
+      eng.store.insertCowOrder({
+        orderUid: apyBuyUid,
+        mode: 'live',
+        baseAsset: 'apyUSD',
+        entryVaultRate: 1.08,
+        side: 'buy_apx',
+        tierIndex: 100,
+        positionId: apyPosId,
+        owner: world.vaultAddress,
+        binanceAccountKey: hedgeAccountKey(BINANCE_BINDING),
+        sellToken: APYX_CONTRACTS.usdc.toLowerCase(),
+        buyToken: APYX_CONTRACTS.apyUsd.toLowerCase(),
+        sellAmountRaw: '500000000',
+        buyAmountRaw: (500n * 10n ** 18n).toString(),
+        executedSellRaw: '500000000',
+        executedBuyRaw: (500n * 10n ** 18n).toString(),
+        accountedApxRaw: (500n * 10n ** 18n).toString(),
+        limitPriceUsd: 1.0,
+        anchorCrAtCreate: 0.99,
+        discountPct: 8,
+        validTo: nowSec + 180,
+        status: 'filled',
+        createdAt: now,
+        updatedAt: now,
+        cancelRequestedAt: null,
+        error: null,
+        walletMode: 'vault',
+        vaultAddress: world.vaultAddress,
+        signingScheme: 'eip1271',
+        operatorAddress: OP_ADDR,
+        vaultEpoch: '1',
+      });
+      eng.store.confirmCowArchive(eng.store.getCowOrder(apyBuyUid)!, 'filled', { hash: fakeBlockHash(901), anchorHash: fakeBlockHash(901) }, now);
+      bnState.shortQty = '4';
+      await eng.unwindPosition({
+        requestId: 'audit-p1-v3-apy-sell',
+        positionId: apyPosId,
+      }, 's1');
+      const sellOrders = eng.store.listTrackingCowOrders('live').filter(o => o.positionId === apyPosId && o.side === 'sell_apx');
+      assert.equal(sellOrders.length, 1, 'v3 金库 apyUSD 退出卖单应成功签名并提交 CoW');
+      assert.equal(sellOrders[0]!.sellToken.toLowerCase(), APYX_CONTRACTS.apyUsd.toLowerCase());
+
+      // 验证 vaultReadHistory 拦截 +1000 虚高跳变且不毒化历史水位，同时保留 #14 P2-6 真实滞后（-10 块）拦截
+      const goodHeight = eng.stateView().wallet.onchain!.blockNumber;
+      const refreshOnchain = (s: AbortSignal, force?: boolean) =>
+        (eng as unknown as { refreshWalletOnchainState(sig: AbortSignal, f?: boolean): Promise<unknown> }).refreshWalletOnchainState(s, force);
+      spoofBlockOffset = 1000;
+      await refreshOnchain(new AbortController().signal, true);
+      assert.equal(eng.stateView().wallet.onchain!.blockNumber, goodHeight, '+1000 虚高块号必须被 vaultReadHistory 上界拦截，不得毒化水位');
+      spoofBlockOffset = -10;
+      await refreshOnchain(new AbortController().signal, true);
+      assert.equal(eng.stateView().wallet.onchain!.blockNumber, goodHeight, '真实滞后 -10 块仍须被 #14 P2-6 拦截');
+      spoofBlockOffset = 0;
+
+      // 验证 reconcilePendingVaultTxs：emergency_pause reverted 时把 Kyber canceling 单恢复到 open
+      const kyberOrders = eng.store.listActiveKyberOrders('live');
+      assert.ok(kyberOrders.length >= 1);
+      const ko = kyberOrders[0]!;
+      eng.store.updateKyberOrder({
+        orderHash: ko.orderHash,
+        status: 'canceling',
+        cancelRequestedAt: now,
+        updatedAt: now,
+        error: 'test emergency pause cancel',
+      });
+      const revHash = '0x' + 'e1'.repeat(32);
+      eng.store.insertVaultTx({
+        txHash: revHash,
+        vaultAddress: world.vaultAddress,
+        operatorAddress: OP_ADDR,
+        kind: 'emergency_pause',
+        orderUids: [],
+        nonce: 0,
+        gasLimit: '120000',
+        maxFeePerGas: '2000000000',
+        maxPriorityFeePerGas: '1000000000',
+        worstFeeWei: '240000000000000',
+        status: 'sent',
+        blockNumber: null,
+        blockHash: null,
+        createdAt: now,
+        updatedAt: now,
+        error: null,
+      });
+      // 用自定义 RPC 对 revHash 返回已终局 reverted 回执，测试 reconcilePendingVaultTxs 经 rollbackKyberCancelingOrder 恢复 open
+      const origCreateRpc = (eng as unknown as { customCreateRpcClient?: (u: string, s: AbortSignal) => RpcClient }).customCreateRpcClient;
+      (eng as unknown as { customCreateRpcClient?: (u: string, s: AbortSignal) => RpcClient }).customCreateRpcClient = () => ({
+        async request(method, params) {
+          if (method === 'eth_getTransactionReceipt' && String(params[0]).toLowerCase() === revHash) {
+            const latest = await world.rpc.request('eth_getBlockByNumber', ['latest', false]) as { number: string; hash: string };
+            return { transactionHash: revHash, from: OP_ADDR, status: '0x0', blockNumber: latest.number, blockHash: latest.hash };
+          }
+          return world.rpc.request(method, params);
+        },
+        async batch(calls) {
+          const out: RpcOutcome[] = [];
+          for (const c of calls) {
+            try { out.push({ ok: true, result: await this.request(c.method, c.params) }); }
+            catch (err) { out.push({ ok: false, error: err instanceof RpcError ? err : new RpcError(-32000, String(err), undefined) }); }
+          }
+          return out;
+        },
+      });
+      await (eng as unknown as { reconcilePendingVaultTxs: (s: AbortSignal) => Promise<Set<number>> }).reconcilePendingVaultTxs(new AbortController().signal);
+      (eng as unknown as { customCreateRpcClient?: (u: string, s: AbortSignal) => RpcClient }).customCreateRpcClient = origCreateRpc;
+      const restoredKo = eng.store.getKyberOrder(ko.orderHash)!;
+      assert.equal(restoredKo.status, 'open', 'emergency_pause 回滚后 Kyber canceling 挂单必须经 rollbackKyberCancelingOrder 恢复 open');
+      assert.equal(restoredKo.cancelRequestedAt, null);
+    } finally {
+      await eng.drain();
+      rmSync(dir, { recursive: true, force: true });
+    }
   }
 });

@@ -50,13 +50,23 @@ export const KYBER_DSLO_FEE_UNITS = 100_000n;
 export const KYBER_DSLO_DEFAULT_FEE_UNITS = 100n; // 0.10%实测 Maker 费率
 export const APYX_WALLET_FILE = 'apyx-wallet.json';
 
-/** 金库身份读取须覆盖已确认的历史高度，区块时间允许滞后 120 秒或领先本机 30 秒。 */
+/** 单次观测相对已核实高度（按 12s/块外推）允许的最大块号跳变，用于拦截异常虚高块号毒化高水位。 */
+export const MAX_RPC_HEAD_JUMP_BLOCKS = 64;
+
+/** 金库身份读取须覆盖已确认的历史高度，区块时间允许滞后 120 秒或领先本机 30 秒，并可选校验块号上界。 */
 export function vaultHeadIsCurrent(
-  blockNumber: number, blockTimestampMs: number, nowMs: number, minHeight = 0,
+  blockNumber: number,
+  blockTimestampMs: number,
+  nowMs: number,
+  minHeight = 0,
+  maxHeight?: number,
 ): boolean {
   const ageMs = nowMs - blockTimestampMs;
+  const withinMax = maxHeight === undefined
+    || (Number.isSafeInteger(maxHeight) && maxHeight >= 0 && blockNumber <= maxHeight);
   return Number.isSafeInteger(minHeight) && minHeight >= 0
     && Number.isSafeInteger(blockNumber) && blockNumber >= minHeight
+    && withinMax
     && Number.isSafeInteger(blockTimestampMs) && blockTimestampMs > 0
     && Number.isSafeInteger(nowMs) && nowMs > 0
     && ageMs >= -30_000 && ageMs <= 120_000;

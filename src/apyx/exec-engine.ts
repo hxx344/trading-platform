@@ -14,7 +14,7 @@ import { add, cmp, isZero, sub } from '../decimal.ts';
 import { lower, quantity, type Hex } from '../mev/codec.ts';
 import type { FetchLike, RpcClient } from '../mev/rpc.ts';
 import { scaleBigInt } from './abi.ts';
-import { APYX_CONTRACTS, APYX_DECIMALS, APYX_HEDGE_SYMBOL, COW_CONTRACTS, ETH_MAINNET_CHAIN_ID, isVaultRecoveryAction, vaultHeadIsCurrent } from './contracts.ts';
+import { APYX_CONTRACTS, APYX_DECIMALS, APYX_HEDGE_SYMBOL, COW_CONTRACTS, ETH_MAINNET_CHAIN_ID, MAX_RPC_HEAD_JUMP_BLOCKS, isVaultRecoveryAction, vaultHeadIsCurrent } from './contracts.ts';
 import { apyxCowApproval, createCowClient, CowApiError, verifyApyxCowExecution, verifyApyxCowOrder, type CowClient, type CowRemoteOrder } from './cow-client.ts';
 import {
   computeCowOrderDigest, COW_DEFAULT_APP_DATA, COW_DEFAULT_APP_DATA_HASH, COW_INVALIDATED_FILLED_AMOUNT,
@@ -73,6 +73,7 @@ import {
   ApyxKyberChannel,
   computeKyberCommittedUsdc,
   deserializeKyberOrder,
+  hasPendingVaultKyberCancelFor,
   KYBER_MAX_CANCEL_BATCH,
   splitTierAmounts,
   type KyberEngineHost,
@@ -810,14 +811,15 @@ export class ApyxExecEngine {
   private lastVaultCancelFailAt = 0;
   private lastVaultCancelFailEthWei: string | null = null;
   private lastVaultRejectRefreshAt = 0;
+  private lastCowSignAlertAt = 0;
   private unverifiedLiveBuyFills: { walletEpoch: number; fills: UnverifiedLiveBuyFill[] } | null = null;
   private lastFinalizingPollEpoch = -1;
   private readonly lastFinalizingPollAt = new Map<string, number>();
   private lastManualOnchainRefresh: { epoch: number; at: number } | null = null;
   private manualOnchainRefreshInflight: { epoch: number; promise: Promise<void> } | null = null;
   private lastViewedAt = 0;
-  // #14 P2-6：改用复合字符串键 Map（vaultAddress:operatorAddress:expectedCodeHash），更换 RPC 重建钱包对象不丢防回滚高度水位
-  private readonly vaultReadHistory = new Map<string, { height: number; budget: ApyxOnchainWalletState | null }>();
+  // #14 P2-6：改用复合字符串键 Map（vaultAddress:operatorAddress:expectedCodeHash），更换 RPC 重建钱包对象不丢防回滚高度水位；并记录观测时间以校验异常跳变上界
+  private readonly vaultReadHistory = new Map<string, { height: number; observedAtMs: number; budget: ApyxOnchainWalletState | null }>();
   private pendingAutoResume: {
     intent: ApyxExecRuntimeIntent;
     createdAt: number;
@@ -954,12 +956,12 @@ export class ApyxExecEngine {
     return `${lower(wallet.vaultAddress)}:${walletOperatorAddress(wallet)}:${walletExpectedCodeHash(wallet) ?? ''}`;
   }
 
-  private getVaultReadHistory(wallet: ApyxVaultWalletFile | null | undefined): { height: number; budget: ApyxOnchainWalletState | null } | undefined {
+  private getVaultReadHistory(wallet: ApyxVaultWalletFile | null | undefined): { height: number; observedAtMs: number; budget: ApyxOnchainWalletState | null } | undefined {
     if (!wallet || wallet.mode !== 'vault') return undefined;
     return this.vaultReadHistory.get(this.vaultHistoryKey(wallet));
   }
 
-  private setVaultReadHistory(wallet: ApyxVaultWalletFile, entry: { height: number; budget: ApyxOnchainWalletState | null }): void {
+  private setVaultReadHistory(wallet: ApyxVaultWalletFile, entry: { height: number; observedAtMs: number; budget: ApyxOnchainWalletState | null }): void {
     this.vaultReadHistory.set(this.vaultHistoryKey(wallet), entry);
   }
 
@@ -2164,6 +2166,7 @@ export class ApyxExecEngine {
       this.lastWalletPollAt = 0;
       this.lastVaultCancelFailAt = 0;
       this.lastVaultCancelFailEthWei = null;
+      this.vaultReadHistory.clear();
       this.walletEpoch++;
     }
     if (this.pendingAutoResume?.intent.mode === 'live') {
@@ -2299,6 +2302,7 @@ export class ApyxExecEngine {
       this.walletEpoch++;
       this.rpcCooldowns.clear();
       resetFailoverHeadState(this.rpcCooldowns);
+      this.vaultReadHistory.clear();
       this.wallet = null;
       this.clearLiveAutoResumeIfAny();
       this.walletError = null;
@@ -2428,16 +2432,21 @@ export class ApyxExecEngine {
       walletVaultDomain(wallet)!,
       this.now,
     );
-    const seenHeight = this.getVaultReadHistory(wallet)?.height ?? 0;
-    const currentHead = vaultHeadIsCurrent(state.onchain.blockNumber, state.onchain.blockTimestamp, this.now(), seenHeight);
+    const prevHistory = this.getVaultReadHistory(wallet);
+    const seenHeight = prevHistory?.height ?? 0;
+    const nowMs = this.now();
+    const maxHeight = prevHistory && prevHistory.height > 0
+      ? prevHistory.height + Math.ceil(Math.max(0, nowMs - prevHistory.observedAtMs) / 12_000) + MAX_RPC_HEAD_JUMP_BLOCKS
+      : undefined;
+    const currentHead = vaultHeadIsCurrent(state.onchain.blockNumber, state.onchain.blockTimestamp, nowMs, seenHeight, maxHeight);
     if (state.vault.codeVerified && !state.vault.error && !currentHead) {
-      state.vault.error = '节点最新区块滞后、超前或低于已核实的金库区块';
+      state.vault.error = '节点最新区块滞后、超前、异常跳变或低于已核实的金库区块';
     }
     if (currentHead) {
       const usable = !state.vault.error
         && state.vault.paused === false
         && !vaultIdentityError(state.vault, walletExpectedOwner(wallet));
-      this.setVaultReadHistory(wallet, { height: state.onchain.blockNumber, budget: usable ? state.onchain : null });
+      this.setVaultReadHistory(wallet, { height: state.onchain.blockNumber, observedAtMs: nowMs, budget: usable ? state.onchain : null });
     }
     return state;
   }
@@ -2687,6 +2696,7 @@ export class ApyxExecEngine {
       getOnchainVault: () => this.onchainVault,
       createRpc: (signal: AbortSignal) => (this.wallet ? this.rpcForWallet(this.wallet, signal) : null),
       executeVaultOperatorTx: (action, options) => this.executeVaultOperatorTx(action, options),
+      hasPendingVaultKyberCancelFor: order => hasPendingVaultKyberCancelFor(this.store, order),
       triggerHalt: reason => this.triggerHalt(reason),
       getCowActiveBuyUsdc: (cfg, nowSec) => {
         const scope: BuyLadderScope = {
@@ -4843,23 +4853,25 @@ export class ApyxExecEngine {
             }
           }
         } else {
-          // reverted：解除已送达锁以便下拍重试或人工介入
+          // reverted：解除已送达锁以便下拍重试或人工介入（含 emergency_pause 双通道恢复）
           const resetUids = new Set(uids);
-          if (tx.kind === 'cancel_kyber_orders' || tx.kind === 'advance_kyber_nonce') {
+          if (tx.kind === 'cancel_kyber_orders' || tx.kind === 'advance_kyber_nonce' || tx.kind === 'emergency_pause') {
             for (const kOrder of this.store.listActiveKyberOrders('live')) {
               if (kOrder.status === 'canceling' && lower(kOrder.owner) === lower(tx.vaultAddress)) {
                 if (tx.kind !== 'cancel_kyber_orders' || resetUids.has(kOrder.orderHash.toLowerCase())) {
-                  this.store.updateKyberOrder({
+                  if (hasPendingVaultKyberCancelFor(this.store, kOrder)) continue;
+                  const restoredStatus = BigInt(kOrder.filledMakingRaw) > 0n ? 'partial' : 'open';
+                  this.store.rollbackKyberCancelingOrder({
                     orderHash: kOrder.orderHash,
-                    status: kOrder.status,
-                    cancelRequestedAt: null,
+                    status: restoredStatus,
                     updatedAt: nowMs,
-                    error: `Vault 链上 Kyber 撤单交易（${tx.kind}）回滚，待重发`,
+                    error: `Vault 链上 Kyber 撤单交易（${tx.kind}）回滚，已回退原状态待重发`,
                   });
                 }
               }
             }
-          } else {
+          }
+          if (tx.kind !== 'cancel_kyber_orders' && tx.kind !== 'advance_kyber_nonce') {
             for (const order of this.store.listTrackingCowOrders('live')) {
               if (order.status === 'canceling' && order.walletMode === 'vault' && lower(order.owner) === lower(tx.vaultAddress)) {
                 if (tx.kind !== 'invalidate_orders' || resetUids.has(order.orderUid.toLowerCase())) {
@@ -4943,12 +4955,17 @@ export class ApyxExecEngine {
             for (const ko of this.store.listActiveKyberOrders('live')) {
               if (ko.status === 'canceling' && ko.walletMode === 'vault' && lower(ko.owner) === lower(tx.vaultAddress)) {
                 const hashLower = ko.orderHash.toLowerCase();
-                if ((tx.kind === 'advance_kyber_nonce' || (tx.kind === 'cancel_kyber_orders' && resetUids.has(hashLower))) && !coveredUids.has(hashLower)) {
-                  this.store.updateKyberOrder({
-                    ...ko,
-                    cancelRequestedAt: null,
+                if (
+                  (tx.kind === 'advance_kyber_nonce' || tx.kind === 'emergency_pause' || (tx.kind === 'cancel_kyber_orders' && resetUids.has(hashLower)))
+                  && !coveredUids.has(hashLower)
+                  && !hasPendingVaultKyberCancelFor(this.store, ko)
+                ) {
+                  const restoredStatus = BigInt(ko.filledMakingRaw) > 0n ? 'partial' : 'open';
+                  this.store.rollbackKyberCancelingOrder({
+                    orderHash: ko.orderHash,
+                    status: restoredStatus,
                     updatedAt: nowMs,
-                    error: `Vault 链上 Kyber 硬撤交易（${tx.kind}）已被同 nonce 伴生交易替换且未覆盖本单，待重发`,
+                    error: `Vault 链上 Kyber 硬撤交易（${tx.kind}）已被同 nonce 伴生交易替换且未覆盖本单，已回退原状态待重发`,
                   });
                 }
               }
@@ -4971,12 +4988,16 @@ export class ApyxExecEngine {
         }
         for (const ko of this.store.listActiveKyberOrders('live')) {
           if (ko.status === 'canceling' && ko.walletMode === 'vault' && lower(ko.owner) === lower(tx.vaultAddress)) {
-            if (tx.kind === 'advance_kyber_nonce' || tx.kind === 'emergency_pause' || (tx.kind === 'cancel_kyber_orders' && resetUids.has(ko.orderHash.toLowerCase()))) {
-              this.store.updateKyberOrder({
-                ...ko,
-                cancelRequestedAt: null,
+            if (
+              (tx.kind === 'advance_kyber_nonce' || tx.kind === 'emergency_pause' || (tx.kind === 'cancel_kyber_orders' && resetUids.has(ko.orderHash.toLowerCase())))
+              && !hasPendingVaultKyberCancelFor(this.store, ko)
+            ) {
+              const restoredStatus = BigInt(ko.filledMakingRaw) > 0n ? 'partial' : 'open';
+              this.store.rollbackKyberCancelingOrder({
+                orderHash: ko.orderHash,
+                status: restoredStatus,
                 updatedAt: nowMs,
-                error: `Vault 链上 Kyber 硬撤交易（${tx.kind}）被替换，待重发`,
+                error: `Vault 链上 Kyber 硬撤交易（${tx.kind}）被替换，已回退原状态待重发`,
               });
             }
           }
@@ -7170,31 +7191,39 @@ export class ApyxExecEngine {
       const opKey = walletOperatorPrivateKey(diskWallet);
       const sellVaultDomain = curMode === 'vault' ? walletVaultDomain(diskWallet)! : null;
       const sellTokenAddr = isApyPos ? APYX_CONTRACTS.apyUsd : APYX_CONTRACTS.apxUsd;
-      const signed = curMode === 'vault'
-        ? signVaultCowOrder({
-          sellToken: sellTokenAddr,
-          buyToken: APYX_CONTRACTS.usdc,
-          receiver: tradeAddr,
-          sellAmount: recomputed.sellAmountRaw,
-          buyAmount: recomputed.buyAmountRaw,
-          validTo: liveValidTo,
-        }, {
-          vaultAddress: vaultAddr!,
-          operatorPrivateKey: opKey,
-          orderEpoch: BigInt(walletState.vault!.orderEpoch!),
-          validFrom: sellWindow.validFrom,
-          domainName: sellVaultDomain!.domainName,
-          domainVersion: sellVaultDomain!.domainVersion,
-          nowSec,
-        })
-        : signCowOrder({
-          sellToken: sellTokenAddr,
-          buyToken: APYX_CONTRACTS.usdc,
-          receiver: tradeAddr,
-          sellAmount: recomputed.sellAmountRaw,
-          buyAmount: recomputed.buyAmountRaw,
-          validTo: liveValidTo,
-        }, opKey, nowSec);
+      let signed: ReturnType<typeof signVaultCowOrder>;
+      try {
+        signed = curMode === 'vault'
+          ? signVaultCowOrder({
+            sellToken: sellTokenAddr,
+            buyToken: APYX_CONTRACTS.usdc,
+            receiver: tradeAddr,
+            sellAmount: recomputed.sellAmountRaw,
+            buyAmount: recomputed.buyAmountRaw,
+            validTo: liveValidTo,
+          }, {
+            vaultAddress: vaultAddr!,
+            operatorPrivateKey: opKey,
+            orderEpoch: BigInt(walletState.vault!.orderEpoch!),
+            validFrom: sellWindow.validFrom,
+            domainName: sellVaultDomain!.domainName,
+            domainVersion: sellVaultDomain!.domainVersion,
+            nowSec,
+            allowSecondaryBase: isApyPos
+              && walletState.vault?.vaultVersion === 3
+              && Boolean(walletState.vault.secondaryBaseMatches),
+          })
+          : signCowOrder({
+            sellToken: sellTokenAddr,
+            buyToken: APYX_CONTRACTS.usdc,
+            receiver: tradeAddr,
+            sellAmount: recomputed.sellAmountRaw,
+            buyAmount: recomputed.buyAmountRaw,
+            validTo: liveValidTo,
+          }, opKey, nowSec);
+      } catch (err) {
+        throw new ContractError(409, 'cow_sign_rejected', `CoW 退出卖单签名被拒：${sanitizeExecError(err)}`);
+      }
 
       const prevStatus = pos.status;
       const rec: ApyxCowOrderRecord = {
@@ -7769,31 +7798,45 @@ export class ApyxExecEngine {
       }
       const opKey = walletOperatorPrivateKey(diskWallet);
       const buyVaultDomain = isVaultLive ? walletVaultDomain(diskWallet)! : null;
-      const signed = isVaultLive
-        ? signVaultCowOrder({
-          sellToken: APYX_CONTRACTS.usdc,
-          buyToken: buyTokenContract,
-          receiver: tradeAddr!,
-          sellAmount: sellAmountRaw,
-          buyAmount: buyAmountRaw,
-          validTo,
-        }, {
-          vaultAddress: vaultAddr!,
-          operatorPrivateKey: opKey,
-          orderEpoch: BigInt(tierVault!.orderEpoch!),
-          validFrom: buyWindow.validFrom,
-          domainName: buyVaultDomain!.domainName,
-          domainVersion: buyVaultDomain!.domainVersion,
-          nowSec: stepNowSec,
-        })
-        : signCowOrder({
-          sellToken: APYX_CONTRACTS.usdc,
-          buyToken: buyTokenContract,
-          receiver: tradeAddr!,
-          sellAmount: sellAmountRaw,
-          buyAmount: buyAmountRaw,
-          validTo,
-        }, opKey, stepNowSec);
+      let signed: ReturnType<typeof signVaultCowOrder>;
+      try {
+        signed = isVaultLive
+          ? signVaultCowOrder({
+            sellToken: APYX_CONTRACTS.usdc,
+            buyToken: buyTokenContract,
+            receiver: tradeAddr!,
+            sellAmount: sellAmountRaw,
+            buyAmount: buyAmountRaw,
+            validTo,
+          }, {
+            vaultAddress: vaultAddr!,
+            operatorPrivateKey: opKey,
+            orderEpoch: BigInt(tierVault!.orderEpoch!),
+            validFrom: buyWindow.validFrom,
+            domainName: buyVaultDomain!.domainName,
+            domainVersion: buyVaultDomain!.domainVersion,
+            nowSec: stepNowSec,
+            allowSecondaryBase: baseAsset === 'apyUSD'
+              && tierVault?.vaultVersion === 3
+              && Boolean(tierVault.secondaryBaseMatches),
+          })
+          : signCowOrder({
+            sellToken: APYX_CONTRACTS.usdc,
+            buyToken: buyTokenContract,
+            receiver: tradeAddr!,
+            sellAmount: sellAmountRaw,
+            buyAmount: buyAmountRaw,
+            validTo,
+          }, opKey, stepNowSec);
+      } catch (err) {
+        const msg = sanitizeExecError(err);
+        this.log(`CoW ${baseAsset} 第 ${idx + 1} 档签名失败（已跳过本档，不影响其他档位与 Kyber 通道）：${msg}`);
+        if (stepNowMs - this.lastCowSignAlertAt >= 60_000) {
+          this.lastCowSignAlertAt = stepNowMs;
+          this.onAlert?.('apyx-fault', `【Apyx CoW 买单签名失败】${baseAsset} 第 ${idx + 1} 档签名被拒（其余档位与 Kyber 照常）：${msg}`);
+        }
+        continue;
+      }
 
       const rec: ApyxCowOrderRecord = {
         orderUid: signed.orderUid,
@@ -7977,7 +8020,7 @@ export class ApyxExecEngine {
           allowAfterTipReceipt: options.allowAfterTipReceipt ?? true,
         },
       );
-      if (pauseRes.tx || pauseRes.broadcastOutcome === 'unknown') {
+      if ((pauseRes.tx && pauseRes.tx.status === 'sent') || pauseRes.broadcastOutcome === 'unknown') {
         coveredByAtomicPause = true;
         const t = this.now();
         for (const o of liveVaultCow) {
@@ -8012,6 +8055,7 @@ export class ApyxExecEngine {
       await this.kyberChannel.cancelOrderBatch(this.kyberHost(), remainingKyber, reason, signal, {
         urgentGas: options.urgentGas,
         forceAdvanceNonce: Boolean(options.urgentGas),
+        allowAfterTipReceipt: options.allowAfterTipReceipt ?? true,
       });
     }
   }

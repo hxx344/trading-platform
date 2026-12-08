@@ -2383,4 +2383,13 @@ test('R3 Round-2 前端与冷钱包安全复审回归（CoW 金库）：ownerSep
   // P1：写/失效边界全覆盖（发送后、回执后、清除只读核验、只读 RPC 切换/失败、切钱包/切号/切链、切离线态）
   const clearCount = (ownerPanelSrc.match(/setIndepPendingOwner\(null\)/g) ?? []).length;
   assert.ok(clearCount >= 10, `ApyxVaultOwnerPanel 应在全部写/失效边界调用 setIndepPendingOwner(null)，实得 ${clearCount} 处`);
+
+  // 4) 审计 P3 同类项：CoW 金库信息展示页（ApyxWalletTab）同样优先展示本机核对绑定，外链仅绑定后指向 binding.vaultAddress，不匹配/未核对清晰提示
+  const walletTabSrc = readFileSync(join(process.cwd(), 'web/src/ApyxWalletTab.tsx'), 'utf8');
+  assert.match(walletTabSrc, /const displayVaultAddr = binding\?\.vaultAddress \?\? w\.vaultAddress \?\? ''/);
+  assert.match(walletTabSrc, /const vaultAddrMismatch = Boolean\(binding && w\.vaultAddress && !sameAddress\(binding\.vaultAddress, w\.vaultAddress\)\)/);
+  assert.match(walletTabSrc, /hasPinnedBinding && binding\?\.vaultAddress \? \(\s*<a href=\{etherscanAddressUrl\(binding\.vaultAddress\)\}/);
+  assert.doesNotMatch(walletTabSrc, /etherscanAddressUrl\(\s*(?:w\.vaultAddress|displayVaultAddr)/);
+  assert.match(walletTabSrc, /vaultAddrMismatch \? <span className="apyx-pill err">服务端不匹配<\/span> : !hasPinnedBinding \? <span className="apyx-pill warn">未核对<\/span> : null/);
+  assert.match(walletTabSrc, /服务端回报：\{shortHex\(w\.vaultAddress, 10, 8\)\}（已拦截，以本机核对为准）/);
 });

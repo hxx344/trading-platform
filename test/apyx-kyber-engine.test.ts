@@ -1273,3 +1273,189 @@ test('R3 回归：碎单深重组精准扣减 apyx_kyber_dust_buffer，守恒失
     try { rmSync(dir, { recursive: true, force: true, maxRetries: 6, retryDelay: 40 }); } catch { /* Windows SQLite lock release */ }
   }
 });
+
+test('审计 P2：Kyber 硬撤单预检失败与明确拒收统一回退原状态，unknown 保持 canceling 阻塞新单，孤儿单与碎单自动重试', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'apyx-kyber-cancel-rollback-'));
+  try {
+    const store = new ApyxExecStore(join(dir, APYX_EXEC_DB_FILE));
+    const fakeBin = makeFakeBinance();
+    const fakeKyber = makeFakeKyberClient(0n);
+    const nowRef = { ms: 1_800_000_000_000 };
+    const hedger = new ApyxStrcHedger({
+      store,
+      binance: fakeBin.connector,
+      binanceBinding: BINANCE_BINDING,
+      now: () => nowRef.ms,
+      sleep: async () => { /* noop */ },
+      log: () => { /* noop */ },
+    });
+
+    const vaultState = makeVaultState(3, '0');
+    const walletState = makeWalletState();
+    const alerts: Array<{ topic: string; text: string }> = [];
+    const txActions: VaultOperatorTxAction[] = [];
+    let txOutcome: Awaited<ReturnType<KyberEngineHost['executeVaultOperatorTx']>> = {
+      tx: null,
+      errorCode: 'vault_tx_pending',
+      error: '已有在途金库交易',
+    };
+    const host: KyberEngineHost = {
+      store,
+      hedger,
+      kyber: fakeKyber.client,
+      now: () => nowRef.ms,
+      provisionalConfirmations: 2,
+      log: () => { /* noop */ },
+      onAlert: (topic, text) => { alerts.push({ topic, text }); },
+      getMode: () => 'live',
+      getVaultAddress: () => VAULT_ADDR,
+      getOperatorAddress: () => OP_ADDR,
+      getOperatorPrivateKey: () => OP_PK,
+      getVaultDomain: () => ({ domainName: 'VaultCore', domainVersion: '1' }),
+      getBinanceAccountKey: () => hedgeAccountKey(BINANCE_BINDING),
+      getOnchainWallet: () => walletState,
+      getOnchainVault: () => vaultState,
+      createRpc: () => ({ async request() { throw new Error('unused'); }, async batch() { throw new Error('unused'); } }) as unknown as RpcClient,
+      executeVaultOperatorTx: async (action) => {
+        txActions.push(action);
+        return txOutcome;
+      },
+      triggerHalt: async () => { /* noop */ },
+      getCowActiveBuyUsdc: () => 0,
+      isQuoteContextValid: () => true,
+    };
+
+    const channel = new ApyxKyberChannel();
+    const cfg: ApyxExecConfig = {
+      ...DEFAULT_APYX_EXEC_CONFIG,
+      kyberEnabled: true,
+      kyberSharePct: 50,
+      apyUsdEnabled: false,
+      maxTotalUsdc: 5000,
+      tiers: [{ discountPct: 6, amountUsdc: 2000, enabled: true }],
+    };
+    const anchor: ConservativeAnchorResult = {
+      ok: true,
+      anchorCr: 0.99,
+      cappedCr: 0.99,
+      liveEstimatedCr: 0.99,
+      strcAdjusted: false,
+      reason: null,
+    };
+    const ac = new AbortController();
+
+    const syncWith = (useCfg: ApyxExecConfig) => channel.syncBuyLadder(host, {
+      anchor,
+      snap: makeMockSnap(),
+      strcLivePrice: 100,
+      cfg: useCfg,
+      effectiveHedgeRatio: 0.8,
+      strcRules: STRC_RULES,
+      signal: ac.signal,
+    });
+
+    // 先挂出一笔正常 buy 单
+    await syncWith(cfg);
+    assert.equal(fakeKyber.posted.length, 1);
+    const openOrder = store.listActiveKyberOrders('live')[0]!;
+    assert.equal(openOrder.status, 'open');
+
+    // 1) 预检失败（vault_tx_pending）-> 回退 open，不卡 canceling，并发出失败告警
+    await channel.cancelOrderBatch(host, [openOrder], '锚价波动测试撤单', ac.signal);
+    const afterPendingFail = store.getKyberOrder(openOrder.orderHash)!;
+    assert.equal(afterPendingFail.status, 'open', '预检失败不得把挂单永久留在 canceling');
+    assert.equal(afterPendingFail.cancelRequestedAt, null);
+    assert.ok(alerts.some(a => a.text.includes('【Apyx Kyber 链上硬撤失败】')));
+
+    // 2) 已部分成交单（filledMakingRaw > 0）遇到明确 rejected -> 应回退 partial，且 60s 内告警限频
+    store.claimKyberFillAndOpenPosition({
+      orderHash: openOrder.orderHash,
+      txHash: '0x' + 'cd'.repeat(32),
+      logIndex: 1,
+      makingAmountRaw: '200000000',
+      takingAmountRaw: '215000000000000000000',
+      feeAmountRaw: '200000',
+      blockNumber: 20_000_105,
+      blockHash: blockHashFor(20_000_105),
+      confirmations: 2,
+      provisional: true,
+      positionId: 'pos-kyber-cancel-partial',
+      hedgeRatio: 0.8,
+      updatedAt: nowRef.ms,
+    });
+    const alertCountBefore = alerts.length;
+    txOutcome = { tx: null, broadcastOutcome: 'rejected', errorCode: 'rpc_rejected', error: 'execution reverted' };
+    await channel.cancelOrderBatch(host, [store.getKyberOrder(openOrder.orderHash)!], '明确拒收撤单测试', ac.signal);
+    const afterRejected = store.getKyberOrder(openOrder.orderHash)!;
+    assert.equal(afterRejected.status, 'partial', '部分成交单明确拒收后应回退 partial');
+    assert.equal(alerts.length, alertCountBefore, '60s 内应抑制重复撤单失败告警');
+
+    // 3) 碎单污染的 partial 单（error 含碎单）：即使锚价未跌，下拍 syncBuyLadder 仍自动重试硬撤
+    store.updateKyberOrder({
+      orderHash: openOrder.orderHash,
+      status: 'partial',
+      cancelRequestedAt: null,
+      error: 'Kyber 碎单累计待撤',
+      updatedAt: nowRef.ms,
+    });
+    const txCountBeforeDust = txActions.length;
+    await syncWith(cfg);
+    assert.equal(txActions.length, txCountBeforeDust + 1, '碎单污染的 partial 单须在下一拍自动重试链上硬撤');
+    assert.equal(store.getKyberOrder(openOrder.orderHash)?.status, 'partial');
+
+    // 4) 孤儿未送达 canceling 单（cancelRequestedAt=null 且无在途 Vault 撤单交易）：syncBuyLadder 自动捡起重试
+    store.updateKyberOrder({
+      orderHash: openOrder.orderHash,
+      status: 'canceling',
+      cancelRequestedAt: null,
+      error: '进程崩前遗留未送达撤单',
+      updatedAt: nowRef.ms,
+    });
+    const txCountBeforeOrphan = txActions.length;
+    await syncWith(cfg);
+    assert.equal(txActions.length, txCountBeforeOrphan + 1, '孤儿 canceling 单须被巡检自动重试');
+    assert.equal(store.getKyberOrder(openOrder.orderHash)?.status, 'partial', '重试仍明确失败时自动回退 partial');
+
+    // 5) broadcastOutcome === 'unknown' -> 保持 canceling，发出未知告警，且阻塞新挂单
+    nowRef.ms += 65_000;
+    txOutcome = { tx: null, broadcastOutcome: 'unknown', error: 'rpc timeout' };
+    await channel.cancelOrderBatch(host, [store.getKyberOrder(openOrder.orderHash)!], '广播超时测试', ac.signal);
+    const afterUnknown = store.getKyberOrder(openOrder.orderHash)!;
+    assert.equal(afterUnknown.status, 'canceling', 'unknown 广播结果绝不可回滚 canceling');
+    assert.ok(alerts.some(a => a.text.includes('【Apyx Kyber 链上撤单广播结果未知】')));
+
+    // 把原单设为 cancelRequestedAt 非空模拟已发在途撤单，再加第二个启用的 tier，确认 canceling 期间不挂新单
+    store.updateKyberOrder({
+      orderHash: openOrder.orderHash,
+      status: 'canceling',
+      cancelRequestedAt: nowRef.ms,
+      error: 'waiting receipt',
+      updatedAt: nowRef.ms,
+    });
+    const cfgTwoTiers: ApyxExecConfig = {
+      ...cfg,
+      tiers: [
+        { discountPct: 6, amountUsdc: 2000, enabled: true },
+        { discountPct: 9, amountUsdc: 2000, enabled: true },
+      ],
+    };
+    const postedBeforeBlock = fakeKyber.posted.length;
+    await syncWith(cfgTwoTiers);
+    assert.equal(fakeKyber.posted.length, postedBeforeBlock, '存在在途 canceling 单时不得挂新 Kyber 买单');
+
+    // 6) 一旦原单因链上回滚显式回退到 open（且无碎单标记），下一拍新档位立即恢复正常挂单（频道不卡死）
+    const rolledBack = store.rollbackKyberCancelingOrder({
+      orderHash: openOrder.orderHash,
+      status: 'open',
+      updatedAt: nowRef.ms,
+      error: null,
+    });
+    assert.equal(rolledBack, true);
+    await syncWith(cfgTwoTiers);
+    assert.equal(fakeKyber.posted.length, postedBeforeBlock + 1, '撤单失败回退后频道应恢复正常补挂新档位');
+
+    store.close();
+  } finally {
+    try { rmSync(dir, { recursive: true, force: true, maxRetries: 6, retryDelay: 40 }); } catch { /* Windows SQLite lock release */ }
+  }
+});

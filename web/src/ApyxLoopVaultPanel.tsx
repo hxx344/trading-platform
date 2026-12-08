@@ -681,6 +681,18 @@ function FlashLoopOwnerConsole({
   const vaultAddr = binding?.vaultAddress ?? '';
   const serverVaultAddr = w.vaultAddress ?? binding?.vaultAddress ?? '';
   const ownerAddr = binding?.owner ?? '';
+  const hasPinnedBinding = Boolean(binding);
+  const displayVaultAddr = binding?.vaultAddress ?? w.vaultAddress ?? '';
+  const vaultAddrMismatch = Boolean(binding && w.vaultAddress && !sameFlAddress(binding.vaultAddress, w.vaultAddress));
+  const serverOwnerAddr = vs?.owner ?? w.expectedOwner ?? '';
+  const displayOwnerAddr = binding?.owner ?? serverOwnerAddr;
+  const ownerAddrMismatch = Boolean(binding && serverOwnerAddr && !sameFlAddress(binding.owner, serverOwnerAddr));
+  const pinnedOperatorAddr = binding?.operator && !isZeroEthAddress(binding.operator) ? binding.operator : '';
+  const displayOperatorAddr = pinnedOperatorAddr || w.operatorAddress || '';
+  const operatorAddrMismatch = Boolean(pinnedOperatorAddr && w.operatorAddress && !sameFlAddress(pinnedOperatorAddr, w.operatorAddress));
+  const displayCodeHash = binding?.expectedCodeHash ?? w.expectedCodeHash ?? '';
+  const codeHashMismatchWithPin = Boolean(binding && w.expectedCodeHash && binding.expectedCodeHash.toLowerCase() !== w.expectedCodeHash.toLowerCase());
+  const anyPinnedFieldMismatch = vaultAddrMismatch || ownerAddrMismatch || operatorAddrMismatch || codeHashMismatchWithPin;
   const pendingOwnerAddr = vs?.pendingOwner && !isZeroEthAddress(vs.pendingOwner) ? vs.pendingOwner : '';
   const checklist = flashLoopReadyChecklist(state);
 
@@ -2443,7 +2455,8 @@ function FlashLoopOwnerConsole({
       <div className="apyx-toolbar apyx-ready-banner">
         <div className="apyx-ready-title">
           <CheckCircle2 size={16} aria-hidden="true" />
-          <span><strong>金库已就绪：</strong>核验、{effectiveLoanSymbol} 本金、Gas 与路由均已到位（{shortHex(serverVaultAddr, 8, 6)}）</span>
+          <span><strong>金库已就绪：</strong>核验、{effectiveLoanSymbol} 本金、Gas 与路由均已到位（{shortHex(displayVaultAddr, 8, 6)}）</span>
+          {vaultAddrMismatch ? <span className="apyx-pill err">服务端不匹配</span> : !hasPinnedBinding ? <span className="apyx-pill warn">未核对</span> : null}
         </div>
         <div className="apyx-pill-row">
           <span className={`apyx-pill ${psAllowed ? 'ok' : 'muted'}`}>ParaSwap {psAllowed ? '开' : '关'}</span>
@@ -2496,12 +2509,13 @@ function FlashLoopOwnerConsole({
       <summary className="apyx-alerts-summary">
         <ChevronDown size={15} aria-hidden="true" />
         <div className="apyx-alerts-title">
-          <span>冷钱包 Owner 操作台（{shortHex(serverVaultAddr, 8, 6)}）</span>
+          <span>冷钱包 Owner 操作台（{shortHex(displayVaultAddr, 8, 6)}）</span>
           <small>
-            Owner {shortHex(vs?.owner ?? w.expectedOwner, 6, 4)} · Operator {shortHex(w.operatorAddress, 6, 4)} · 指纹 {shortHex(w.expectedCodeHash, 8, 6)}
+            Owner {shortHex(displayOwnerAddr, 6, 4)} · Operator {shortHex(displayOperatorAddr, 6, 4)} · 指纹 {shortHex(displayCodeHash, 8, 6)}
           </small>
         </div>
         <div className="apyx-pill-row apyx-alerts-summary-right">
+          {anyPinnedFieldMismatch ? <span className="apyx-pill err">服务端不匹配</span> : !hasPinnedBinding ? <span className="apyx-pill warn">未核对</span> : null}
           <span className={`apyx-pill ${oc?.codeVerified ? 'ok' : 'err'}`}>{oc?.codeVerified ? '指纹已验' : '指纹未验'}</span>
           <span className="apyx-pill muted">{effectiveLoanSymbol} {formatRawToken(rawToString(ps?.loanBalance), effectiveLoanDecimals, 2)}</span>
           <span className="apyx-pill muted">Gas {formatRawToken(oc?.operatorEthWei, 18, 4)} ETH</span>
@@ -2521,28 +2535,37 @@ function FlashLoopOwnerConsole({
         <dl className="apyx-kv-grid">
           <div>
             <dt>金库地址</dt>
-            <dd className="apyx-mono apyx-inline-dd">
-              <span>{shortHex(serverVaultAddr, 10, 8)}</span>
-              <button
-                type="button"
-                className="apyx-seg-btn"
-                disabled={busy !== null || Boolean(fundingError)}
-                title={fundingError ?? (hasIndependentOnchainCheck ? '核验后复制入金地址' : '未完成本机独立链上核验')}
-                onClick={() => void copyFundingAddress()}
-              >
-                <Copy size={12} aria-hidden="true" /> {copiedTag === 'vault' ? '已复制' : '核验并复制地址'}
-              </button>
-              {serverVaultAddr ? (
-                <a href={etherscanAddressUrl(serverVaultAddr)} target="_blank" rel="noreferrer noopener" className="apyx-link" aria-label="在 Etherscan 查看金库">
-                  <ExternalLink size={12} aria-hidden="true" />
-                </a>
+            <dd className="apyx-mono">
+              <span className="apyx-inline-dd">
+                <span>{shortHex(displayVaultAddr, 10, 8)}</span>
+                {vaultAddrMismatch ? <span className="apyx-pill err">服务端不匹配</span> : !hasPinnedBinding ? <span className="apyx-pill warn">未核对</span> : null}
+                <button
+                  type="button"
+                  className="apyx-seg-btn"
+                  disabled={busy !== null || Boolean(fundingError)}
+                  title={fundingError ?? (hasIndependentOnchainCheck ? '核验后复制入金地址' : '未完成本机独立链上核验')}
+                  onClick={() => void copyFundingAddress()}
+                >
+                  <Copy size={12} aria-hidden="true" /> {copiedTag === 'vault' ? '已复制' : '核验并复制地址'}
+                </button>
+                {hasPinnedBinding && vaultAddr ? (
+                  <a href={etherscanAddressUrl(vaultAddr)} target="_blank" rel="noreferrer noopener" className="apyx-link" aria-label="在 Etherscan 查看金库">
+                    <ExternalLink size={12} aria-hidden="true" />
+                  </a>
+                ) : null}
+              </span>
+              {vaultAddrMismatch ? (
+                <small className="apyx-cell-sub apyx-num-err">服务端回报：{shortHex(w.vaultAddress, 10, 8)}（已拦截，以本机核对为准）</small>
               ) : null}
             </dd>
           </div>
           <div>
             <dt>冷钱包 Owner</dt>
             <dd className="apyx-mono">
-              {shortHex(vs?.owner ?? w.expectedOwner, 10, 8) || '读取中…'}
+              {shortHex(displayOwnerAddr, 10, 8) || '读取中…'}
+              {ownerAddrMismatch ? (
+                <small className="apyx-cell-sub apyx-num-err">服务端回报：{shortHex(serverOwnerAddr, 10, 8)}（与本机核对不符）</small>
+              ) : null}
               {displayPendingOwnerAddr ? <small className="apyx-cell-sub apyx-num-warn">待接管：{shortHex(displayPendingOwnerAddr, 8, 6)}</small> : null}
               {!needsBindingConfirm ? (
                 <button
@@ -2562,7 +2585,13 @@ function FlashLoopOwnerConsole({
           <div>
             <dt>Operator 与代码指纹</dt>
             <dd className="apyx-mono">
-              {shortHex(w.operatorAddress, 10, 8)} · {shortHex(w.expectedCodeHash, 8, 6)}
+              {shortHex(displayOperatorAddr, 10, 8)} · {shortHex(displayCodeHash, 8, 6)}
+              {operatorAddrMismatch ? (
+                <small className="apyx-cell-sub apyx-num-err">服务端回报 Operator：{shortHex(w.operatorAddress, 10, 8)}（与本机核对不符）</small>
+              ) : null}
+              {codeHashMismatchWithPin ? (
+                <small className="apyx-cell-sub apyx-num-err">服务端回报指纹：{shortHex(w.expectedCodeHash, 8, 6)}（与本机核对不符）</small>
+              ) : null}
               <small className="apyx-cell-sub">
                 Gas {formatRawToken(oc?.operatorEthWei, 18, 5)} ETH · Nonce #{oc?.operatorNonce ?? '—'} · Flashbots ID {shortHex(w.flashbotsIdentityAddress, 6, 4)}
               </small>

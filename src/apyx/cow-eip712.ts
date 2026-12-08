@@ -1,7 +1,7 @@
 // 以太坊主网 CoW Protocol (GPv2) 零外部依赖 EIP-712 / ERC-1271 订单与撤单签名器（docs/apyx.md 第 6 节）。
 // 强制白名单硬锁：
 // - 仅允许以太坊主网（chainId = 1）与官方 GPv2Settlement（0x9008...ab41）；
-// - 仅允许 USDC <-> apxUSD 双向交易对，禁止任何其他 ERC-20；
+// - 默认仅允许 USDC <-> apxUSD 双向交易对；仅当显式开启 allowSecondaryBase（v3 通用金库次标的通道）时额外允许 USDC <-> apyUSD 双向交易对，严禁 apxUSD <-> apyUSD 或其他 ERC-20；
 // - receiver 必须严格等于交易主体自身（EOA 模式为热钱包，Vault 模式为金库合约地址）；
 // - feeAmount 必须为 0，partiallyFillable 必须为 false（Fill-or-Kill）；
 // - validTo 强制落在短有效期窗口 [60s, 600s] 内，禁止签发长期/永久限价单。
@@ -42,6 +42,7 @@ const BALANCE_ERC20_HASH = keccak256(utf8('erc20'));
 
 const USDC_LOWER = lower(APYX_CONTRACTS.usdc);
 const APX_LOWER = lower(APYX_CONTRACTS.apxUsd);
+const APY_LOWER = lower(APYX_CONTRACTS.apyUsd);
 const SETTLEMENT_LOWER = lower(COW_CONTRACTS.settlement);
 
 function wordUint(value: bigint): Uint8Array {
@@ -172,6 +173,7 @@ export function validateWhitelistedCowOrder(
   params: CowOrderParams,
   owner: string,
   nowSec: number,
+  options: { allowSecondaryBase?: boolean } = {},
 ): {
   sellToken: string;
   buyToken: string;
@@ -191,8 +193,15 @@ export function validateWhitelistedCowOrder(
   const buyLower = lower(params.buyToken);
   const isBuyApx = sellLower === USDC_LOWER && buyLower === APX_LOWER;
   const isSellApx = sellLower === APX_LOWER && buyLower === USDC_LOWER;
-  if (!isBuyApx && !isSellApx) {
-    throw new Error('白名单拦截：仅允许以太坊主网 USDC <-> apxUSD 双向交易对');
+  const allowSecondary = options.allowSecondaryBase === true;
+  const isBuyApy = allowSecondary && sellLower === USDC_LOWER && buyLower === APY_LOWER;
+  const isSellApy = allowSecondary && sellLower === APY_LOWER && buyLower === USDC_LOWER;
+  if (!isBuyApx && !isSellApx && !isBuyApy && !isSellApy) {
+    throw new Error(
+      allowSecondary
+        ? '白名单拦截：仅允许以太坊主网 USDC <-> apxUSD 或 USDC <-> apyUSD 双向交易对'
+        : '白名单拦截：仅允许以太坊主网 USDC <-> apxUSD 双向交易对',
+    );
   }
   if (!isAddress(params.receiver) || lower(params.receiver) !== ownerLower) {
     throw new Error('白名单拦截：订单收款地址必须严格等于交易主体地址');
@@ -360,6 +369,7 @@ export function signVaultCowOrder(
     domainVersion: string;
     validFrom?: number;
     nowSec?: number;
+    allowSecondaryBase?: boolean;
   },
 ): SignedCowOrder {
   const nowSec = options.nowSec ?? Math.floor(Date.now() / 1000);
@@ -378,7 +388,9 @@ export function signVaultCowOrder(
   if (!Number.isSafeInteger(validFrom) || validFrom < 0 || validFrom > 0xffffffff) {
     throw new Error('金库 validFrom 须为有效的 uint32 秒数');
   }
-  const checked = validateWhitelistedCowOrder(params, vault, nowSec);
+  const checked = validateWhitelistedCowOrder(params, vault, nowSec, {
+    allowSecondaryBase: options.allowSecondaryBase === true,
+  });
   if (validFrom > 0) {
     if (validFrom >= checked.validTo) {
       throw new Error('白名单拦截：validFrom 必须严格早于 validTo');

@@ -297,6 +297,25 @@ export function ApyxWalletTab({ state, liveError = null, onRefresh, onExpired }:
   const bindingOperatorComplete = Boolean(binding && sameAddress(binding.operator, w.operatorAddress));
   const needsBindingConfirm = !bindingMatches || !bindingOperatorComplete;
   const backendConflict = vaultBackendConflictReason(w, binding);
+  const hasPinnedBinding = Boolean(binding);
+  const displayVaultAddr = binding?.vaultAddress ?? w.vaultAddress ?? '';
+  const vaultAddrMismatch = Boolean(binding && w.vaultAddress && !sameAddress(binding.vaultAddress, w.vaultAddress));
+  const serverOwnerAddr = v?.owner ?? w.expectedOwner ?? '';
+  const displayOwnerAddr = binding?.owner ?? serverOwnerAddr;
+  const ownerAddrMismatch = Boolean(binding && serverOwnerAddr && !sameAddress(binding.owner, serverOwnerAddr));
+  const pinnedOperatorAddr = binding?.operator && !isZeroEthAddress(binding.operator) ? binding.operator : '';
+  const displayOperatorAddr = pinnedOperatorAddr || w.operatorAddress || '';
+  const operatorAddrMismatch = Boolean(pinnedOperatorAddr && w.operatorAddress && !sameAddress(pinnedOperatorAddr, w.operatorAddress));
+  const displayCodeHash = binding?.expectedCodeHash ?? w.expectedCodeHash ?? '';
+  const codeHashMismatchWithPin = Boolean(binding && w.expectedCodeHash && binding.expectedCodeHash.toLowerCase() !== w.expectedCodeHash.toLowerCase());
+  const displayDomainName = binding?.domainName ?? w.domainName ?? '—';
+  const displayDomainVersion = binding?.domainVersion ?? w.domainVersion ?? '—';
+  const domainMismatchWithPin = Boolean(
+    binding && (
+      (w.domainName && binding.domainName !== w.domainName)
+      || (w.domainVersion && binding.domainVersion !== w.domainVersion)
+    ),
+  );
 
   useEffect(() => {
     if (!binding || !bindingMatches || bindingOperatorComplete) return;
@@ -669,29 +688,52 @@ export function ApyxWalletTab({ state, liveError = null, onRefresh, onExpired }:
             <dl className="apyx-kv-grid">
               <div>
                 <dt>金库地址</dt>
-                <dd className="apyx-mono apyx-inline-dd">
-                  <span>{shortHex(w.vaultAddress, 10, 8)}</span>
-                  {w.vaultAddress ? (
-                    <a href={etherscanAddressUrl(w.vaultAddress)} target="_blank" rel="noreferrer noopener" className="apyx-link" aria-label="在 Etherscan 查看金库">
-                      <ExternalLink size={12} aria-hidden="true" />
-                    </a>
+                <dd className="apyx-mono">
+                  <span className="apyx-inline-dd">
+                    <span>{shortHex(displayVaultAddr, 10, 8)}</span>
+                    {vaultAddrMismatch ? <span className="apyx-pill err">服务端不匹配</span> : !hasPinnedBinding ? <span className="apyx-pill warn">未核对</span> : null}
+                    {hasPinnedBinding && binding?.vaultAddress ? (
+                      <a href={etherscanAddressUrl(binding.vaultAddress)} target="_blank" rel="noreferrer noopener" className="apyx-link" aria-label="在 Etherscan 查看金库">
+                        <ExternalLink size={12} aria-hidden="true" />
+                      </a>
+                    ) : null}
+                  </span>
+                  {vaultAddrMismatch ? (
+                    <small className="apyx-cell-sub apyx-num-err">服务端回报：{shortHex(w.vaultAddress, 10, 8)}（已拦截，以本机核对为准）</small>
                   ) : null}
                 </dd>
               </div>
               <div>
                 <dt>冷钱包 Owner</dt>
                 <dd className="apyx-mono">
-                  {v?.owner ? shortHex(v.owner, 10, 8) : '读取中…'}
+                  {displayOwnerAddr ? shortHex(displayOwnerAddr, 10, 8) : '读取中…'}
+                  {ownerAddrMismatch ? (
+                    <small className="apyx-cell-sub apyx-num-err">服务端回报：{shortHex(serverOwnerAddr, 10, 8)}（与本机核对不符）</small>
+                  ) : null}
                   {pendingOwnerVisible ? <small className="apyx-cell-sub apyx-num-warn">待接收 Owner：{shortHex(v?.pendingOwner, 8, 6)}</small> : null}
                 </dd>
               </div>
-              <div><dt>Operator</dt><dd className="apyx-mono">{shortHex(w.operatorAddress, 10, 8)}</dd></div>
+              <div>
+                <dt>Operator</dt>
+                <dd className="apyx-mono">
+                  {shortHex(displayOperatorAddr, 10, 8)}
+                  {operatorAddrMismatch ? (
+                    <small className="apyx-cell-sub apyx-num-err">服务端回报：{shortHex(w.operatorAddress, 10, 8)}（与本机核对不符）</small>
+                  ) : null}
+                </dd>
+              </div>
               <div>
                 <dt>代码指纹 / EIP-712 域</dt>
                 <dd className="apyx-mono">
-                  {shortHex(w.expectedCodeHash, 10, 6)}{' '}
+                  {shortHex(displayCodeHash, 10, 6)}{' '}
                   <span className={`apyx-pill ${v?.vaultVersion === 3 ? 'ok' : 'muted'}`}>{v?.vaultVersion === 3 ? 'v3 双通道' : 'v2 CoW'}</span>
-                  <small className="apyx-cell-sub">{w.domainName ?? '—'} v{w.domainVersion ?? '—'}</small>
+                  <small className="apyx-cell-sub">{displayDomainName} v{displayDomainVersion}</small>
+                  {codeHashMismatchWithPin ? (
+                    <small className="apyx-cell-sub apyx-num-err">服务端回报指纹：{shortHex(w.expectedCodeHash, 10, 6)}（与本机核对不符）</small>
+                  ) : null}
+                  {domainMismatchWithPin ? (
+                    <small className="apyx-cell-sub apyx-num-err">服务端回报域：{w.domainName ?? '—'} v{w.domainVersion ?? '—'}（与本机核对不符）</small>
+                  ) : null}
                 </dd>
               </div>
               <div><dt>USDC 余额</dt><dd className="num">{oc ? `${formatRawToken(oc.usdcBalanceRaw, APYX_DECIMALS.usdc, 2)} USDC` : '读取中…'}</dd></div>

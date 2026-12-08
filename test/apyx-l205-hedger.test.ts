@@ -1247,3 +1247,257 @@ test('轨道 A 回归 [P1-9 / P2-1 / P2-2 / P2-5 / P2-6]：1 ULP 均价重算、
     }
   }
 });
+
+test('审计 P3：对冲核查路径（reconcileUnknownHedge）、GTX 挂单与 escalateAttention 落库失败立即停机并发数据库写失败告警', async () => {
+  const scenarios = ['uncreated', 'non_terminal', 'gtx_cancel_terminal', 'terminal'] as const;
+
+  // 1) reconcileUnknownHedge 全部 4 处落库失败均立即停机+告警，且绝不作为读失败继续多轮重试
+  for (const sc of scenarios) {
+    const dir = mkdtempSync(join(tmpdir(), `apyx-hedger-dbfail-${sc}-`));
+    const store = new ApyxExecStore(join(dir, 'apyx-exec.sqlite'));
+    let now = 1_800_000_000_000;
+    try {
+      const pos = seedVerifiedLivePosition(store, {
+        id: `pos-${sc}`,
+        seedByte: '44',
+        now,
+        status: 'hedging',
+        targetStrcQty: '5',
+        hedgedStrcQty: '0',
+      });
+      const cid = `apx-dbfail-${sc}`;
+      store.insertHedge({
+        clientOrderId: cid,
+        binanceAccountKey: TEST_BINANCE_KEY,
+        positionId: pos.id,
+        mode: 'live',
+        role: 'hedge',
+        attempt: 1,
+        symbol: APYX_HEDGE_SYMBOL,
+        side: 'sell',
+        positionSide: 'short',
+        reduceOnly: false,
+        orderType: sc === 'gtx_cancel_terminal' ? 'LIMIT_GTX' : 'LIMIT_IOC',
+        limitPrice: '99.5',
+        qty: '5',
+        filledQty: '0',
+        avgPrice: null,
+        feeUsd: null,
+        status: 'unknown',
+        remoteId: sc === 'uncreated' ? null : 'rem-1',
+        sentAt: now - 20_000, // 超过 requestValidityMs
+        ackAt: null,
+        error: 'timeout',
+      });
+
+      const base = makeFakeBinance({ now: () => now, bid: '100', ask: '100.1', shortQty: '0' });
+      let queryCalls = 0;
+      const customConn: VenueConnector = {
+        ...base.connector,
+        async query(_binding, req) {
+          queryCalls++;
+          if (sc === 'uncreated') return null;
+          if (sc === 'non_terminal' || sc === 'gtx_cancel_terminal') {
+            return {
+              clientOrderId: req.clientOrderId,
+              remoteId: 'rem-1',
+              symbol: req.symbol,
+              side: req.side,
+              quantity: req.quantity,
+              status: 'new',
+              terminal: false,
+              filledQuantity: '0',
+              averagePrice: null,
+              updatedAt: now,
+            };
+          }
+          return {
+            clientOrderId: req.clientOrderId,
+            remoteId: 'rem-1',
+            symbol: req.symbol,
+            side: req.side,
+            quantity: req.quantity,
+            status: 'filled',
+            terminal: true,
+            filledQuantity: '5',
+            averagePrice: '100.0',
+            updatedAt: now,
+          };
+        },
+        async cancel(_binding, req) {
+          return {
+            clientOrderId: req.clientOrderId,
+            remoteId: 'rem-1',
+            symbol: req.symbol,
+            side: req.side,
+            quantity: req.quantity,
+            status: 'canceled',
+            terminal: true,
+            filledQuantity: '0',
+            averagePrice: null,
+            updatedAt: now,
+          };
+        },
+      };
+
+      let saveCalls = 0;
+      const origUpdateHedge = store.updateHedge.bind(store);
+      const origSaveAndAccrue = store.saveHedgeAndAccruePosition.bind(store);
+      if (sc === 'uncreated') {
+        store.updateHedge = () => { throw new Error('SQLITE_FULL: disk full'); };
+      } else if (sc === 'non_terminal' || sc === 'terminal') {
+        store.saveHedgeAndAccruePosition = () => { throw new Error('SQLITE_IOERR: disk write failed'); };
+      } else if (sc === 'gtx_cancel_terminal') {
+        store.saveHedgeAndAccruePosition = (rec, ts) => {
+          saveCalls++;
+          if (saveCalls === 1) return origSaveAndAccrue(rec, ts);
+          throw new Error('SQLITE_IOERR: gtx cancel write failed');
+        };
+      }
+      // 保留 origUpdateHedge 引用避免未使用警告
+      void origUpdateHedge;
+
+      const halts: string[] = [];
+      const alerts: Array<{ topic: string; text: string }> = [];
+      const hedger = new ApyxStrcHedger({
+        store,
+        binance: customConn,
+        binanceBinding: BINANCE_BINDING,
+        now: () => now,
+        sleep: async ms => { now += ms; },
+        onHaltNeeded: reason => { halts.push(reason); },
+        onAlert: (topic, text) => { alerts.push({ topic, text }); },
+      });
+
+      const report = await hedger.recoverUnsettledHedges(new AbortController().signal, pos.id);
+      assert.equal(report.settled, 0, `${sc} 落库失败不得记为已结清`);
+      assert.ok(halts.length >= 1, `${sc} 落库失败必须立即触发 onHaltNeeded`);
+      assert.ok(alerts.some(a => a.topic === 'apyx-fault' && a.text.includes('【Apyx 数据库写失败】')), `${sc} 必须发出数据库写失败告警`);
+      if (sc === 'uncreated') {
+        assert.equal(queryCalls, 2, 'uncreated 路径满足连续 2 次查无落库失败后应立刻终止轮询');
+      } else {
+        assert.equal(queryCalls, 1, `${sc} 落库失败后应立刻中断核查循环，不得退化为读失败继续重试`);
+      }
+    } finally {
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // 2) GTX 挂单回报落库失败时尽责撤单后再停机告警，且 escalateAttention 落库抛错不向外泄未捕获异常
+  {
+    const dir = mkdtempSync(join(tmpdir(), 'apyx-hedger-gtx-dbfail-'));
+    const store = new ApyxExecStore(join(dir, 'apyx-exec.sqlite'));
+    let now = 1_800_000_000_000;
+    try {
+      const pos: ApyxPositionRecord = {
+        id: 'pos-gtx-dbfail', binanceAccountKey: TEST_BINANCE_KEY, mode: 'live', walletMode: 'eoa', vaultAddress: null,
+        tradingAddress: TEST_ADDR, status: 'unwinding', apxQtyRaw: (500n * 10n ** 18n).toString(), apxSoldRaw: (500n * 10n ** 18n).toString(),
+        entryUsdcRaw: '475000000', exitUsdcRaw: '495000000', entryAvgPriceUsd: 0.95, exitAvgPriceUsd: 0.99,
+        anchorCrAtEntry: 0.99, hedgeRatio: 1.0, targetStrcQty: '5', hedgedStrcQty: '5', unwoundStrcQty: '0',
+        hedgeAvgPrice: '100', unwindAvgPrice: null, hedgeFeeUsd: 0.2, realizedPnlUsd: null,
+        openedAt: now, closedAt: null, updatedAt: now, attentionReason: null,
+      };
+      store.insertPosition(pos);
+      const buyUid = makeOrderUid('55', Math.floor(now / 1000) + 120);
+      store.insertCowOrder({
+        orderUid: buyUid, mode: 'live', side: 'buy_apx', tierIndex: 0, positionId: pos.id,
+        owner: TEST_ADDR, binanceAccountKey: TEST_BINANCE_KEY, sellToken: APYX_CONTRACTS.usdc, buyToken: APYX_CONTRACTS.apxUsd,
+        sellAmountRaw: '475000000', buyAmountRaw: (500n * 10n ** 18n).toString(),
+        executedSellRaw: '475000000', executedBuyRaw: (500n * 10n ** 18n).toString(), accountedApxRaw: (500n * 10n ** 18n).toString(),
+        limitPriceUsd: 0.95, anchorCrAtCreate: 0.99, discountPct: 4, validTo: Math.floor(now / 1000) + 120,
+        status: 'filled', createdAt: now, updatedAt: now, cancelRequestedAt: null, error: null,
+        walletMode: 'eoa', vaultAddress: null, signingScheme: 'eip712', operatorAddress: TEST_ADDR, vaultEpoch: null,
+      });
+      store.confirmCowArchive(store.getCowOrder(buyUid)!, 'filled', { hash: fakeBlockHash(20), anchorHash: fakeBlockHash(20) }, now);
+      const sellUid = makeOrderUid('56', Math.floor(now / 1000) + 120);
+      store.insertCowOrder({
+        orderUid: sellUid, mode: 'live', side: 'sell_apx', tierIndex: null, positionId: pos.id,
+        owner: TEST_ADDR, binanceAccountKey: TEST_BINANCE_KEY, sellToken: APYX_CONTRACTS.apxUsd, buyToken: APYX_CONTRACTS.usdc,
+        sellAmountRaw: (500n * 10n ** 18n).toString(), buyAmountRaw: '495000000',
+        executedSellRaw: (500n * 10n ** 18n).toString(), executedBuyRaw: '495000000', accountedApxRaw: (500n * 10n ** 18n).toString(),
+        limitPriceUsd: 0.99, anchorCrAtCreate: 0.99, discountPct: null, validTo: Math.floor(now / 1000) + 120,
+        status: 'filled', createdAt: now, updatedAt: now, cancelRequestedAt: null, error: null,
+        walletMode: 'eoa', vaultAddress: null, signingScheme: 'eip712', operatorAddress: TEST_ADDR, vaultEpoch: null,
+      });
+      store.confirmCowArchive(store.getCowOrder(sellUid)!, 'filled', { hash: fakeBlockHash(21), anchorHash: fakeBlockHash(21) }, now);
+
+      const base = makeFakeBinance({ now: () => now, bid: '100.00', ask: '100.10', shortQty: '5' });
+      let cancelCalled = false;
+      const customConn: VenueConnector = {
+        ...base.connector,
+        async place(_binding, req, opts) {
+          opts?.beforeSend?.();
+          return {
+            clientOrderId: req.clientOrderId,
+            remoteId: 'gtx-db-1',
+            symbol: req.symbol,
+            side: req.side,
+            quantity: req.quantity,
+            status: 'new',
+            terminal: false,
+            filledQuantity: '0',
+            averagePrice: null,
+            updatedAt: now,
+          };
+        },
+        async cancel(_binding, req) {
+          cancelCalled = true;
+          return {
+            clientOrderId: req.clientOrderId,
+            remoteId: 'gtx-db-1',
+            symbol: req.symbol,
+            side: req.side,
+            quantity: req.quantity,
+            status: 'canceled',
+            terminal: true,
+            filledQuantity: '0',
+            averagePrice: null,
+            updatedAt: now,
+          };
+        },
+      };
+
+      const origTx = store.tx.bind(store);
+      let txFailArmed = false;
+      store.saveHedgeAndAccruePosition = () => {
+        txFailArmed = true;
+        throw new Error('SQLITE_READONLY: readonly db');
+      };
+      store.tx = <T>(fn: () => T): T => {
+        if (txFailArmed) throw new Error('SQLITE_READONLY: tx failed');
+        return origTx(fn);
+      };
+
+      const halts: string[] = [];
+      const alerts: Array<{ topic: string; text: string }> = [];
+      const hedger = new ApyxStrcHedger({
+        store,
+        binance: customConn,
+        binanceBinding: BINANCE_BINDING,
+        now: () => now,
+        sleep: async ms => { now += ms; },
+        onHaltNeeded: reason => { halts.push(reason); },
+        onAlert: (topic, text) => { alerts.push({ topic, text }); },
+      });
+
+      const res = await hedger.unwindShort(pos.id, DEFAULT_APYX_EXEC_CONFIG, new AbortController().signal, { preferMaker: true });
+      assert.equal(res.ok, false);
+      assert.equal(cancelCalled, true, '静置 GTX 挂单回报落库失败时须尽责撤单避免孤儿挂单裸奔');
+      assert.ok(halts.length >= 1, '落库失败须触发停机信号');
+      assert.ok(alerts.some(a => a.text.includes('【Apyx 数据库写失败】')));
+
+      // 再直接验证 escalateAttention 内部 store.tx 抛错时也不向外抛未捕获异常且仍告警停机
+      const haltsBeforeEsc = halts.length;
+      const alertsBeforeEsc = alerts.length;
+      assert.doesNotThrow(() => {
+        (hedger as unknown as { escalateAttention(id: string, reason: string): void }).escalateAttention(pos.id, 'db-throw-escalation');
+      });
+      assert.ok(halts.length > haltsBeforeEsc, 'escalateAttention 写库失败仍须通知停机');
+      assert.ok(alerts.slice(alertsBeforeEsc).some(a => a.text.includes('【Apyx 数据库写失败】')), 'escalateAttention 写库失败须告警数据库写失败');
+    } finally {
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});

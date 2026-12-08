@@ -7,7 +7,7 @@
 // 5) stop() 彻底摘除全部监听器、关闭 WebSocket、清空心跳/重连/轮询计时器并中止在途请求，严守 L206 零泄漏。
 import { anySignal } from '../any-signal.mjs';
 import { isAddress, lower, quantity } from '../mev/codec.ts';
-import { APYX_CONTRACTS, CURVE_TOKEN_EXCHANGE_TOPIC } from './contracts.ts';
+import { APYX_CONTRACTS, CURVE_TOKEN_EXCHANGE_TOPIC, ETH_MAINNET_CHAIN_ID, MAX_RPC_HEAD_JUMP_BLOCKS, vaultHeadIsCurrent } from './contracts.ts';
 import { decodeInt256, decodeUint256 } from './abi.ts';
 import { sanitizeEndpointLabel, sanitizeFlashLoopError, validWsRpcUrl } from './flash-loop-types.ts';
 
@@ -97,6 +97,12 @@ export interface BlockHeadWatcherOptions {
   /** newHeads 订阅静默断流阈值（毫秒，默认 45_000ms）：仅在 WS newHeads 推送新块时刷新，不受 ping/pong 心跳掩盖。 */
   staleHeadMs?: number;
   connectTimeoutMs?: number;
+  /** 期望的链 ID（默认以太坊主网 1n）；WS 建连后首帧强制执行 eth_chainId 校验，不匹配即断开并降级 HTTP。 */
+  expectedChainId?: bigint;
+  /** 返回已通过主网校验的 HTTP 区块锚点，用于限制 WS 推送块高上界、防误配他链或虚高块号污染水位。 */
+  getHttpAnchor?: () => { blockNumber: number; observedAtMs: number } | null;
+  /** WS 块高允许领先 HTTP 锚点（加时间推移预算）的最大块数（默认 16）。 */
+  maxWsAheadBlocks?: number;
   now?: () => number;
 }
 
@@ -214,6 +220,8 @@ export function createBlockHeadWatcher(options: BlockHeadWatcherOptions): BlockH
   const staleWsMs = Math.max(heartbeatMs + 100, Math.floor(options.staleWsMs ?? DEFAULT_WS_STALE_MS));
   const staleHeadMs = Math.max(100, Math.floor(options.staleHeadMs ?? DEFAULT_WS_HEAD_STALE_MS));
   const connectTimeoutMs = Math.max(200, Math.floor(options.connectTimeoutMs ?? DEFAULT_WS_CONNECT_TIMEOUT_MS));
+  const expectedChainId = options.expectedChainId ?? ETH_MAINNET_CHAIN_ID;
+  const maxWsAheadBlocks = Math.max(2, Math.floor(options.maxWsAheadBlocks ?? 16));
   const includeRemovedLogs = options.includeRemovedLogs === true;
 
   const swapPools: string[] = [];
@@ -255,9 +263,12 @@ export function createBlockHeadWatcher(options: BlockHeadWatcherOptions): BlockH
   let subscriptionId: string | null = null;
   let logsSubscriptionId: string | null = null;
   let nextRpcId = 1;
+  let chainVerified = false;
+  let chainIdReqId: number | null = null;
   let subReqId: number | null = null;
   let logsSubReqId: number | null = null;
   let pingReqId: number | null = null;
+  let lastHttpAnchor: { blockNumber: number; observedAtMs: number } | null = null;
   let lastWsActivityAt = 0;
   let lastWsHeadReceivedAt = 0;
 
@@ -314,7 +325,48 @@ export function createBlockHeadWatcher(options: BlockHeadWatcherOptions): BlockH
     return null;
   }
 
-  function emitBlock(blockNumber: number, source: 'ws' | 'http', head?: BlockHeadInfo): boolean {
+  function resolveHttpAnchor(): { blockNumber: number; observedAtMs: number } | null {
+    const ext = options.getHttpAnchor?.() ?? null;
+    const local = lastHttpAnchor;
+    const extValid = ext && Number.isSafeInteger(ext.blockNumber) && ext.blockNumber > 0 && Number.isFinite(ext.observedAtMs)
+      ? ext
+      : null;
+    const localValid = local && Number.isSafeInteger(local.blockNumber) && local.blockNumber > 0 && Number.isFinite(local.observedAtMs)
+      ? local
+      : null;
+    if (extValid && localValid) {
+      return extValid.observedAtMs >= localValid.observedAtMs ? extValid : localValid;
+    }
+    return extValid ?? localValid;
+  }
+
+  function validateWsBlock(blockNumber: number, head: BlockHeadInfo | undefined, receivedAt: number): string | null {
+    if (!Number.isSafeInteger(blockNumber) || blockNumber <= 0) {
+      return `WebSocket(${wsLabel}) 推送非法区块号 ${String(blockNumber)}`;
+    }
+    if (head?.timestamp !== null && head?.timestamp !== undefined) {
+      if (!vaultHeadIsCurrent(blockNumber, head.timestamp, receivedAt, 0)) {
+        return `WebSocket(${wsLabel}) 区块 #${blockNumber} 时间戳异常（滞后或超前于当前时间）`;
+      }
+    }
+    const anchor = resolveHttpAnchor();
+    if (anchor) {
+      const elapsedBlocks = Math.ceil(Math.max(0, receivedAt - anchor.observedAtMs) / 12_000);
+      const maxAllowed = anchor.blockNumber + elapsedBlocks + maxWsAheadBlocks;
+      if (blockNumber > maxAllowed) {
+        return `WebSocket(${wsLabel}) 区块 #${blockNumber} 远高于已校验 HTTP 锚点 #${anchor.blockNumber}（上限 #${maxAllowed}），疑似异链或虚高块号`;
+      }
+    } else if (lastBlockNumber !== null) {
+      const elapsedBlocks = Math.ceil(Math.max(0, receivedAt - (lastBlockAt ?? receivedAt)) / 12_000);
+      const maxAllowed = lastBlockNumber + elapsedBlocks + MAX_RPC_HEAD_JUMP_BLOCKS;
+      if (blockNumber > maxAllowed) {
+        return `WebSocket(${wsLabel}) 区块 #${blockNumber} 相对上次高度 #${lastBlockNumber} 跳变过大（上限 #${maxAllowed}），疑似虚高块号`;
+      }
+    }
+    return null;
+  }
+
+  function emitBlock(blockNumber: number, source: 'ws' | 'http', head?: BlockHeadInfo, receivedAtOverride?: number): boolean {
     if (!running) return false;
     if (!Number.isSafeInteger(blockNumber) || blockNumber <= 0) return false;
     if (lastBlockNumber !== null) {
@@ -325,7 +377,7 @@ export function createBlockHeadWatcher(options: BlockHeadWatcherOptions): BlockH
         if (!head?.hash || (lastBlockHash !== null && head.hash === lastBlockHash)) return false;
       }
     }
-    const receivedAt = now();
+    const receivedAt = receivedAtOverride ?? now();
     const resolvedHead: BlockHeadInfo = head ?? {
       number: blockNumber,
       hash: null,
@@ -392,10 +444,21 @@ export function createBlockHeadWatcher(options: BlockHeadWatcherOptions): BlockH
     try {
       const res = await options.readLatestBlock(signal);
       if (running && res !== null) {
+        const receivedAt = now();
         if (typeof res === 'number') {
-          emitBlock(res, 'http');
+          if (Number.isSafeInteger(res) && res > 0) {
+            lastHttpAnchor = { blockNumber: res, observedAtMs: receivedAt };
+            emitBlock(res, 'http', undefined, receivedAt);
+          }
         } else {
-          emitBlock(res.number, 'http', res);
+          const tsOk = res.timestamp === null || res.timestamp === undefined
+            || vaultHeadIsCurrent(res.number, res.timestamp, receivedAt, 0);
+          if (!tsOk) {
+            log('warn', `HTTP 兜底轮询区块 #${res.number} 时间戳异常（滞后或超前），已忽略`);
+          } else {
+            lastHttpAnchor = { blockNumber: res.number, observedAtMs: receivedAt };
+            emitBlock(res.number, 'http', res, receivedAt);
+          }
         }
       }
     } catch (err) {
@@ -434,6 +497,8 @@ export function createBlockHeadWatcher(options: BlockHeadWatcherOptions): BlockH
     activeSocket = null;
     subscriptionId = null;
     logsSubscriptionId = null;
+    chainVerified = false;
+    chainIdReqId = null;
     subReqId = null;
     logsSubReqId = null;
     pingReqId = null;
@@ -557,30 +622,15 @@ export function createBlockHeadWatcher(options: BlockHeadWatcherOptions): BlockH
 
     const onOpen = (): void => {
       if (!running || activeSocket !== sock) return;
-      connectTimer = clearTimer(connectTimer);
-      wsConnected = true;
-      const openedAt = now();
-      lastWsActivityAt = openedAt;
-      lastWsHeadReceivedAt = openedAt;
-      subReqId = nextRpcId++;
+      // 建连后首帧强制校验 eth_chainId，通过前不置 wsConnected、不取消建连超时、不订阅 newHeads/logs
+      chainVerified = false;
+      lastWsActivityAt = now();
+      chainIdReqId = nextRpcId++;
       try {
-        sock.send(JSON.stringify({ jsonrpc: '2.0', id: subReqId, method: 'eth_subscribe', params: ['newHeads'] }));
-        if (wantSwapLogs) {
-          logsSubReqId = nextRpcId++;
-          sock.send(JSON.stringify({
-            jsonrpc: '2.0',
-            id: logsSubReqId,
-            method: 'eth_subscribe',
-            params: ['logs', { address: swapPools, topics: [CURVE_TOKEN_EXCHANGE_TOPIC] }],
-          }));
-        }
+        sock.send(JSON.stringify({ jsonrpc: '2.0', id: chainIdReqId, method: 'eth_chainId', params: [] }));
       } catch (err) {
-        handleSocketLoss(sock, `发送 eth_subscribe 失败：${sanitizeFlashLoopError(err)}`);
-        return;
+        handleSocketLoss(sock, `发送 eth_chainId 失败：${sanitizeFlashLoopError(err)}`);
       }
-      setState('ws_connected', null);
-      scheduleHeartbeat(sock);
-      armHeadWatchdog(sock);
     };
 
     const onMessage = (rawEvent: unknown): void => {
@@ -599,6 +649,55 @@ export function createBlockHeadWatcher(options: BlockHeadWatcherOptions): BlockH
       } catch {
         return;
       }
+
+      // 0) 建连后首帧 eth_chainId 校验回执
+      if (chainIdReqId !== null && msg.id === chainIdReqId) {
+        chainIdReqId = null;
+        if (msg.error) {
+          const errText = typeof (msg.error as { message?: unknown }).message === 'string'
+            ? (msg.error as { message: string }).message
+            : 'eth_chainId 返回错误';
+          handleSocketLoss(sock, `WebSocket(${wsLabel}) eth_chainId 校验失败：${errText}`);
+          return;
+        }
+        const cid = parseOptionalHexQuantity(msg.result);
+        if (cid === null || cid !== expectedChainId) {
+          const actualLabel = typeof msg.result === 'string' ? msg.result : String(msg.result);
+          handleSocketLoss(
+            sock,
+            `WebSocket(${wsLabel}) eth_chainId 不匹配（实际 ${actualLabel}，预期 0x${expectedChainId.toString(16)}），已断开并降级 HTTP`,
+          );
+          return;
+        }
+        chainVerified = true;
+        connectTimer = clearTimer(connectTimer);
+        wsConnected = true;
+        const verifiedAt = now();
+        lastWsActivityAt = verifiedAt;
+        lastWsHeadReceivedAt = verifiedAt;
+        subReqId = nextRpcId++;
+        try {
+          sock.send(JSON.stringify({ jsonrpc: '2.0', id: subReqId, method: 'eth_subscribe', params: ['newHeads'] }));
+          if (wantSwapLogs) {
+            logsSubReqId = nextRpcId++;
+            sock.send(JSON.stringify({
+              jsonrpc: '2.0',
+              id: logsSubReqId,
+              method: 'eth_subscribe',
+              params: ['logs', { address: swapPools, topics: [CURVE_TOKEN_EXCHANGE_TOPIC] }],
+            }));
+          }
+        } catch (err) {
+          handleSocketLoss(sock, `发送 eth_subscribe 失败：${sanitizeFlashLoopError(err)}`);
+          return;
+        }
+        setState('ws_connected', null);
+        scheduleHeartbeat(sock);
+        armHeadWatchdog(sock);
+        return;
+      }
+
+      if (!chainVerified) return;
 
       // 1) newHeads 订阅回执
       if (subReqId !== null && msg.id === subReqId) {
@@ -640,7 +739,15 @@ export function createBlockHeadWatcher(options: BlockHeadWatcherOptions): BlockH
       // 2) 心跳 eth_blockNumber 应答（仅刷新 WS 传输心跳，绝不刷新 lastWsHeadReceivedAt 以防掩盖 newHeads 静默断流）
       if (pingReqId !== null && msg.id === pingReqId) {
         const num = parseHexBlockNumber(msg.result);
-        if (num !== null) emitBlock(num, 'ws');
+        if (num !== null) {
+          const receivedAt = now();
+          const rejectReason = validateWsBlock(num, undefined, receivedAt);
+          if (rejectReason) {
+            handleSocketLoss(sock, rejectReason);
+            return;
+          }
+          emitBlock(num, 'ws', undefined, receivedAt);
+        }
         const sinceLastHead = now() - lastWsHeadReceivedAt;
         if (sinceLastHead > staleHeadMs) {
           triggerHeadStallReconnect(sock, sinceLastHead);
@@ -655,8 +762,18 @@ export function createBlockHeadWatcher(options: BlockHeadWatcherOptions): BlockH
 
         // 3a) Curve TokenExchange 日志事件
         if (logsSubscriptionId && subId === logsSubscriptionId) {
-          const swapEv = decodeCurveSwapWsLog(paramsObj.result, now());
-          if (swapEv) emitSwapLog(swapEv);
+          const receivedAt = now();
+          const swapEv = decodeCurveSwapWsLog(paramsObj.result, receivedAt);
+          if (swapEv) {
+            if (swapEv.blockNumber !== null) {
+              const rejectReason = validateWsBlock(swapEv.blockNumber, undefined, receivedAt);
+              if (rejectReason) {
+                handleSocketLoss(sock, rejectReason);
+                return;
+              }
+            }
+            emitSwapLog(swapEv);
+          }
           return;
         }
 
@@ -666,9 +783,14 @@ export function createBlockHeadWatcher(options: BlockHeadWatcherOptions): BlockH
         }
         const head = parseBlockHead(paramsObj.result);
         if (head !== null) {
-          const accepted = emitBlock(head.number, 'ws', head);
+          const receivedAt = now();
+          const rejectReason = validateWsBlock(head.number, head, receivedAt);
+          if (rejectReason) {
+            handleSocketLoss(sock, rejectReason);
+            return;
+          }
+          const accepted = emitBlock(head.number, 'ws', head, receivedAt);
           if (accepted) {
-            const receivedAt = now();
             lastWsHeadReceivedAt = receivedAt;
             lastBlockReceivedAt = receivedAt;
             armHeadWatchdog(sock);
@@ -713,7 +835,7 @@ export function createBlockHeadWatcher(options: BlockHeadWatcherOptions): BlockH
     connectTimer = setTimeout(() => {
       connectTimer = null;
       if (running && activeSocket === sock && !wsConnected) {
-        handleSocketLoss(sock, `WebSocket(${wsLabel}) 建连超过 ${connectTimeoutMs}ms`);
+        handleSocketLoss(sock, `WebSocket(${wsLabel}) 建连或 eth_chainId 校验超过 ${connectTimeoutMs}ms`);
       }
     }, connectTimeoutMs);
     connectTimer.unref?.();

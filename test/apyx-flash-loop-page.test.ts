@@ -3234,4 +3234,17 @@ test('R3 Round-2 前端与冷钱包安全复审回归（循环贷金库）：own
   assert.match(afterTxBody, /setIndepPendingOwner\(res\.snapshot\.onchainPendingOwner\)/);
   const clearCount = (loopPanelSrc.match(/setIndepPendingOwner\(null\)/g) ?? []).length;
   assert.ok(clearCount >= 12, `ApyxLoopVaultPanel 应在全部写/失效边界调用 setIndepPendingOwner(null)，实得 ${clearCount} 处`);
+
+  // 5) 审计 P3：循环贷金库地址/Owner/Operator/指纹优先展示本机核对值，Etherscan 外链严禁使用服务端回报地址，不匹配与未核对清晰提示
+  assert.match(loopPanelSrc, /const vaultAddr = binding\?\.vaultAddress \?\? ''/);
+  assert.match(loopPanelSrc, /const displayVaultAddr = binding\?\.vaultAddress \?\? w\.vaultAddress \?\? ''/);
+  assert.match(loopPanelSrc, /const vaultAddrMismatch = Boolean\(binding && w\.vaultAddress && !sameFlAddress\(binding\.vaultAddress, w\.vaultAddress\)\)/);
+  assert.match(loopPanelSrc, /hasPinnedBinding && vaultAddr \? \(\s*<a href=\{etherscanAddressUrl\(vaultAddr\)\}/);
+  assert.doesNotMatch(loopPanelSrc, /etherscanAddressUrl\(\s*(?:w\.vaultAddress|serverVaultAddr|displayVaultAddr)/);
+  assert.match(loopPanelSrc, /vaultAddrMismatch \? <span className="apyx-pill err">服务端不匹配<\/span> : !hasPinnedBinding \? <span className="apyx-pill warn">未核对<\/span> : null/);
+  assert.match(loopPanelSrc, /服务端回报：\{shortHex\(w\.vaultAddress, 10, 8\)\}（已拦截，以本机核对为准）/);
+  const kvStart = loopPanelSrc.indexOf('<dl className="apyx-kv-grid">');
+  const kvEnd = loopPanelSrc.indexOf('</dl>', kvStart);
+  assert.ok(kvStart > 0 && kvEnd > kvStart);
+  assert.doesNotMatch(loopPanelSrc.slice(kvStart, kvEnd), /style=\{\{/, '金库身份网格不得使用内联 style');
 });

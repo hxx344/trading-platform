@@ -1330,7 +1330,11 @@ test('createBlockHeadWatcher：WS newHeads 订阅去重、断线切 HTTP 兜底�
   const ws1 = FakeWebSocket.instances[0]!;
   ws1.emitOpen();
   assert.equal(ws1.sent.length, 1);
-  const subReq = JSON.parse(ws1.sent[0]!) as { id: number; method: string; params: string[] };
+  const cidReq = JSON.parse(ws1.sent[0]!) as { id: number; method: string };
+  assert.equal(cidReq.method, 'eth_chainId');
+  ws1.emitMessage({ jsonrpc: '2.0', id: cidReq.id, result: '0x1' });
+  assert.equal(ws1.sent.length, 2);
+  const subReq = JSON.parse(ws1.sent[1]!) as { id: number; method: string; params: string[] };
   assert.equal(subReq.method, 'eth_subscribe');
   assert.deepEqual(subReq.params, ['newHeads']);
 
@@ -1361,7 +1365,10 @@ test('createBlockHeadWatcher：WS newHeads 订阅去重、断线切 HTTP 兜底�
   // ws2 建连并推送 1003 -> 暂停 HTTP 兜底轮询
   const ws2 = FakeWebSocket.instances[1]!;
   ws2.emitOpen();
-  const subReq2 = JSON.parse(ws2.sent[0]!) as { id: number };
+  const cidReq2 = JSON.parse(ws2.sent[0]!) as { id: number; method: string };
+  assert.equal(cidReq2.method, 'eth_chainId');
+  ws2.emitMessage({ jsonrpc: '2.0', id: cidReq2.id, result: '0x1' });
+  const subReq2 = JSON.parse(ws2.sent[1]!) as { id: number };
   ws2.emitMessage({ jsonrpc: '2.0', id: subReq2.id, result: '0xsub2' });
   ws2.emitMessage({ jsonrpc: '2.0', method: 'eth_subscription', params: { subscription: '0xsub2', result: { number: '0x3eb' } } }); // 1003
 
@@ -1806,7 +1813,7 @@ test('planFlashLoopOperatorTx / signFlashLoopOperatorTx：红线 #3（保留 est
         minLoanOut: 1_000_000_000n,
         router: FLASH_LOOP_CONTRACTS.curveRouterNg,
         routerData: '0xc872a3c511223344',
-        deadlineBlock: 26_572_099n,
+        deadlineBlock: 26_572_040n,
       },
     },
     { maxGasGwei: 80, priorityFeeGwei: 5 },
@@ -1828,7 +1835,7 @@ test('planFlashLoopOperatorTx / signFlashLoopOperatorTx：红线 #3（保留 est
           minLoanOut: 1_000_000_000n,
           router: FLASH_LOOP_CONTRACTS.curveRouterNg,
           routerData: '0xc872a3c511223344',
-          deadlineBlock: 26_572_099n,
+          deadlineBlock: 26_572_040n,
         },
       },
       { maxGasGwei: 80, priorityFeeGwei: 5 },
@@ -2359,6 +2366,7 @@ test('createBlockHeadWatcher：透传 newHeads 完整区块头、同高异哈希
   const watcher = createBlockHeadWatcher({
     wsUrl: 'wss://eth-ws.example.com/ws',
     WebSocketImpl: FakeWebSocket,
+    now: () => 0x69345000 * 1000 + 15_000,
     readLatestBlock: async () => null,
     onNewBlock: (_n, _at, _src, head) => {
       if (head) receivedHeads.push(head);
@@ -2371,9 +2379,13 @@ test('createBlockHeadWatcher：透传 newHeads 完整区块头、同高异哈希
   watcher.start();
   const ws = FakeWebSocket.instances[0]!;
   ws.emitOpen();
-  assert.equal(ws.sent.length, 2, '同时发送 newHeads 与 Curve TokenExchange logs 订阅');
-  const headsSub = JSON.parse(ws.sent[0]!) as { id: number; params: unknown[] };
-  const logsSub = JSON.parse(ws.sent[1]!) as { id: number; params: [string, { address: string[]; topics: string[] }] };
+  assert.equal(ws.sent.length, 1, '建连首帧应先校验 eth_chainId');
+  const cidReq = JSON.parse(ws.sent[0]!) as { id: number; method: string };
+  assert.equal(cidReq.method, 'eth_chainId');
+  ws.emitMessage({ jsonrpc: '2.0', id: cidReq.id, result: '0x1' });
+  assert.equal(ws.sent.length, 3, 'chainId 校验通过后同时发送 newHeads 与 Curve TokenExchange logs 订阅');
+  const headsSub = JSON.parse(ws.sent[1]!) as { id: number; params: unknown[] };
+  const logsSub = JSON.parse(ws.sent[2]!) as { id: number; params: [string, { address: string[]; topics: string[] }] };
   assert.deepEqual(headsSub.params, ['newHeads']);
   assert.equal(logsSub.params[0], 'logs');
   assert.deepEqual(logsSub.params[1].topics, [CURVE_TOKEN_EXCHANGE_TOPIC]);
@@ -3059,7 +3071,7 @@ test('P2 #2 (L084)：高 Gas 尖峰下紧急减杠杆放行并自动收缩 2x ba
     minLoanOut: 1_000_000_000n,
     router: FLASH_LOOP_CONTRACTS.curveRouterNg,
     routerData: '0xc872a3c511223344' as const,
-    deadlineBlock: 26_572_099n,
+    deadlineBlock: 26_572_040n,
   };
   const openParams = {
     equityLoan: 2_000_000_000n,
@@ -3067,7 +3079,7 @@ test('P2 #2 (L084)：高 Gas 尖峰下紧急减杠杆放行并自动收缩 2x ba
     minColOut: 5_500n * 10n ** 18n,
     router: FLASH_LOOP_CONTRACTS.curveRouterNg,
     routerData: '0xc872a3c511223344' as const,
-    deadlineBlock: 26_572_099n,
+    deadlineBlock: 26_572_040n,
   };
 
   // 1) 开仓即使误传 urgentGas=true 仍严受 maxGasGwei 约束，绝不放宽开仓
@@ -3442,7 +3454,10 @@ test('P2 #5：WS newHeads 静默断流不被 eth_blockNumber 心跳掩盖，超�
     watcher.start();
     const ws1 = FakeWebSocket.instances[0]!;
     ws1.emitOpen();
-    const sub1 = JSON.parse(ws1.sent[0]!) as { id: number; method: string };
+    const cid1 = JSON.parse(ws1.sent[0]!) as { id: number; method: string };
+    assert.equal(cid1.method, 'eth_chainId');
+    ws1.emitMessage({ jsonrpc: '2.0', id: cid1.id, result: '0x1' });
+    const sub1 = JSON.parse(ws1.sent[1]!) as { id: number; method: string };
     assert.equal(sub1.method, 'eth_subscribe');
     ws1.emitMessage({ jsonrpc: '2.0', id: sub1.id, result: '0xsub_live' });
     ws1.emitMessage({
@@ -3469,7 +3484,10 @@ test('P2 #5：WS newHeads 静默断流不被 eth_blockNumber 心跳掩盖，超�
 
     const ws2 = FakeWebSocket.instances[1]!;
     ws2.emitOpen();
-    const sub2 = JSON.parse(ws2.sent[0]!) as { id: number; method: string; params: string[] };
+    const cid2 = JSON.parse(ws2.sent[0]!) as { id: number; method: string };
+    assert.equal(cid2.method, 'eth_chainId');
+    ws2.emitMessage({ jsonrpc: '2.0', id: cid2.id, result: '0x1' });
+    const sub2 = JSON.parse(ws2.sent[1]!) as { id: number; method: string; params: string[] };
     assert.equal(sub2.method, 'eth_subscribe');
     assert.deepEqual(sub2.params, ['newHeads']);
     ws2.emitMessage({ jsonrpc: '2.0', id: sub2.id, result: '0xsub_live_2' });
@@ -3865,14 +3883,18 @@ test('安全审计 [P2-2 / P2-5 / P2-6]：Watcher 同块补全 hash、MEV-Share 
     const ws2 = FakeWebSocket.instances[FakeWebSocket.instances.length - 1]!;
     assert.notEqual(ws2, ws);
     ws2.emitOpen();
-    const sub = JSON.parse(ws2.sent[0]!) as { id: number };
+    const cid = JSON.parse(ws2.sent[0]!) as { id: number; method: string };
+    assert.equal(cid.method, 'eth_chainId');
+    ws2.emitMessage({ jsonrpc: '2.0', id: cid.id, result: '0x1' });
+    const sub = JSON.parse(ws2.sent[1]!) as { id: number };
     ws2.emitMessage({ jsonrpc: '2.0', id: sub.id, result: '0xsub_p22' });
     // 同高度 newHeads 到达带完整 hash -> 必须补全 lastHead/lastBlockHash、刷新 lastBlockReceivedAt 并停止 HTTP 兜底！
     const blockHash3000 = '0x' + 'aa'.repeat(32);
+    const freshTsHex = `0x${Math.floor(Date.now() / 1000).toString(16)}`;
     ws2.emitMessage({
       jsonrpc: '2.0',
       method: 'eth_subscription',
-      params: { subscription: '0xsub_p22', result: { number: '0xbb8', hash: blockHash3000, timestamp: '0x67000000', baseFeePerGas: '0x3b9aca00' } },
+      params: { subscription: '0xsub_p22', result: { number: '0xbb8', hash: blockHash3000, timestamp: freshTsHex, baseFeePerGas: '0x3b9aca00' } },
     });
     assert.equal(watcher.getStatus().lastHead?.hash, blockHash3000, '同高度 newHeads 必须补全 lastHead.hash');
     assert.equal(watcher.getStatus().fallbackPolling, false, '同高度 newHeads 补全后必须停掉 HTTP 兜底');
@@ -4208,4 +4230,273 @@ test('R3 审查回归 [P1-3]：planFlashLoopOperatorTx 与 planFlashLoopSelfCanc
     isGasTooHigh409,
     'self-cancel minPriorityFeeWei 超上限必须拒签 409 gas_too_high',
   );
+});
+
+test('审计 P2 & P3：WS 首帧链 ID 校验、块高上限拦截（newHeads/心跳/logs）、循环贷多 RPC 跳变防毒化自愈与 planFlashLoopOperatorTx 截止块上下界校验', async () => {
+  // 1) createBlockHeadWatcher：首帧 eth_chainId 非主网（Base 0x2105）立即断开并降级 HTTP，不发 eth_subscribe
+  {
+    FakeWebSocket.instances = [];
+    const blocks: Array<{ n: number; source: 'ws' | 'http' }> = [];
+    let httpPolls = 0;
+    const watcher = createBlockHeadWatcher({
+      wsUrl: 'wss://wrong-chain.example.com/ws',
+      httpPollFallbackMs: 40,
+      reconnectBackoffMs: [5_000],
+      WebSocketImpl: FakeWebSocket,
+      readLatestBlock: async () => { httpPolls++; return 20_000_000; },
+      onNewBlock: (n, _at, source) => { blocks.push({ n, source }); },
+    });
+    try {
+      watcher.start();
+      const ws = FakeWebSocket.instances[0]!;
+      ws.emitOpen();
+      assert.equal(ws.sent.length, 1);
+      const req = JSON.parse(ws.sent[0]!) as { id: number; method: string };
+      assert.equal(req.method, 'eth_chainId');
+      ws.emitMessage({ jsonrpc: '2.0', id: req.id, result: '0x2105' });
+      assert.equal(ws.sent.length, 1, '链 ID 不匹配时绝不可发送 eth_subscribe');
+      assert.equal(ws.closed, true, '链 ID 不匹配须立刻关闭 WS 连接');
+      assert.equal(watcher.getStatus().wsConnected, false);
+      assert.equal(watcher.getStatus().fallbackPolling, true);
+      await sleep(70);
+      assert.ok(httpPolls >= 1, '断开后须切换 HTTP 兜底');
+      assert.ok(blocks.some(b => b.n === 20_000_000 && b.source === 'http'));
+    } finally {
+      watcher.stop();
+    }
+  }
+
+  // 2) createBlockHeadWatcher：WS newHeads、心跳 eth_blockNumber、logs 均不得超过 HTTP 锚点上界（+maxWsAheadBlocks）
+  {
+    FakeWebSocket.instances = [];
+    let nowMs = 1_800_000_000_000;
+    const nowSec = () => Math.floor(nowMs / 1000);
+    const blocks: Array<{ n: number; source: 'ws' | 'http' }> = [];
+    const swaps: CurveSwapLogEvent[] = [];
+    const watcher = createBlockHeadWatcher({
+      wsUrl: 'wss://rogue-height.example.com/ws',
+      httpPollFallbackMs: 60_000,
+      reconnectBackoffMs: [60_000],
+      heartbeatMs: 25,
+      staleWsMs: 60_000,
+      maxWsAheadBlocks: 16,
+      now: () => nowMs,
+      getHttpAnchor: () => ({ blockNumber: 20_000_000, observedAtMs: nowMs }),
+      WebSocketImpl: FakeWebSocket,
+      readLatestBlock: async () => 20_000_000,
+      onNewBlock: (n, _at, source) => { blocks.push({ n, source }); },
+      onSwapLog: ev => { swaps.push(ev); },
+    });
+    try {
+      watcher.start();
+      const ws1 = FakeWebSocket.instances[0]!;
+      ws1.emitOpen();
+      const cid1 = JSON.parse(ws1.sent[0]!) as { id: number };
+      ws1.emitMessage({ jsonrpc: '2.0', id: cid1.id, result: '0x1' });
+      const subHead1 = JSON.parse(ws1.sent[1]!) as { id: number };
+      ws1.emitMessage({ jsonrpc: '2.0', id: subHead1.id, result: '0xsubH1' });
+      // 先收一个合法新块 20_000_005
+      ws1.emitMessage({
+        jsonrpc: '2.0',
+        method: 'eth_subscription',
+        params: { subscription: '0xsubH1', result: { number: '0x' + (20_000_005).toString(16), timestamp: '0x' + (nowSec() - 2).toString(16) } },
+      });
+      assert.equal(watcher.getStatus().lastBlockNumber, 20_000_005);
+      // 再推送虚高块 20_000_500 -> 拒收、不推进 lastBlockNumber、立刻断线降级
+      ws1.emitMessage({
+        jsonrpc: '2.0',
+        method: 'eth_subscription',
+        params: { subscription: '0xsubH1', result: { number: '0x' + (20_000_500).toString(16), timestamp: '0x' + (nowSec() - 1).toString(16) } },
+      });
+      assert.equal(watcher.getStatus().lastBlockNumber, 20_000_005, 'newHeads 虚高块号不得污染 lastBlockNumber');
+      assert.equal(ws1.closed, true, 'newHeads 虚高块号须触发断线降级');
+      assert.equal(blocks.some(b => b.n === 20_000_500), false);
+    } finally {
+      watcher.stop();
+    }
+
+    // 测试 WS logs（Curve TokenExchange）携带虚高块号同样被拦截
+    FakeWebSocket.instances = [];
+    const watcherLogs = createBlockHeadWatcher({
+      wsUrl: 'wss://rogue-logs.example.com/ws',
+      httpPollFallbackMs: 60_000,
+      reconnectBackoffMs: [60_000],
+      maxWsAheadBlocks: 16,
+      now: () => nowMs,
+      getHttpAnchor: () => ({ blockNumber: 20_000_000, observedAtMs: nowMs }),
+      WebSocketImpl: FakeWebSocket,
+      readLatestBlock: async () => 20_000_000,
+      onNewBlock: (n, _at, source) => { blocks.push({ n, source }); },
+      onSwapLog: ev => { swaps.push(ev); },
+    });
+    try {
+      watcherLogs.start();
+      const ws2 = FakeWebSocket.instances[0]!;
+      ws2.emitOpen();
+      const cid2 = JSON.parse(ws2.sent[0]!) as { id: number };
+      ws2.emitMessage({ jsonrpc: '2.0', id: cid2.id, result: '0x1' });
+      const subHead2 = JSON.parse(ws2.sent[1]!) as { id: number };
+      const subLog2 = JSON.parse(ws2.sent[2]!) as { id: number };
+      ws2.emitMessage({ jsonrpc: '2.0', id: subHead2.id, result: '0xsubH2' });
+      ws2.emitMessage({ jsonrpc: '2.0', id: subLog2.id, result: '0xsubL2' });
+      const swapData = AbiCoder.defaultAbiCoder().encode(
+        ['int128', 'uint256', 'int128', 'uint256'],
+        [0n, 1_000_000_000_000_000_000n, 1n, 990_000_000n],
+      );
+      ws2.emitMessage({
+        jsonrpc: '2.0',
+        method: 'eth_subscription',
+        params: {
+          subscription: '0xsubL2',
+          result: {
+            address: APYX_CONTRACTS.curveApxUsdc,
+            topics: [CURVE_TOKEN_EXCHANGE_TOPIC, '0x' + '00'.repeat(12) + TEST_VAULT.slice(2)],
+            data: swapData,
+            blockNumber: '0x' + (20_000_999).toString(16),
+            transactionHash: '0x' + 'aa'.repeat(32),
+            logIndex: '0x0',
+          },
+        },
+      });
+      assert.equal(swaps.length, 0, '携带虚高块号的 WS swap 日志须被拦截');
+      assert.equal(ws2.closed, true, '虚高块号 swap 日志须触发断线降级');
+    } finally {
+      watcherLogs.stop();
+    }
+
+    // 测试 WS 心跳 eth_blockNumber 返回虚高块号同样被拦截
+    FakeWebSocket.instances = [];
+    const watcherHb = createBlockHeadWatcher({
+      wsUrl: 'wss://rogue-hb.example.com/ws',
+      httpPollFallbackMs: 60_000,
+      reconnectBackoffMs: [60_000],
+      heartbeatMs: 100,
+      staleWsMs: 60_000,
+      maxWsAheadBlocks: 16,
+      now: () => nowMs,
+      getHttpAnchor: () => ({ blockNumber: 20_000_000, observedAtMs: nowMs }),
+      WebSocketImpl: FakeWebSocket,
+      readLatestBlock: async () => 20_000_000,
+      onNewBlock: (n, _at, source) => { blocks.push({ n, source }); },
+    });
+    try {
+      watcherHb.start();
+      const ws3 = FakeWebSocket.instances[0]!;
+      ws3.emitOpen();
+      const cid3 = JSON.parse(ws3.sent[0]!) as { id: number };
+      ws3.emitMessage({ jsonrpc: '2.0', id: cid3.id, result: '0x1' });
+      await sleep(160);
+      const hbFrame = ws3.sent.map(s => JSON.parse(s) as { id: number; method: string }).find(m => m.method === 'eth_blockNumber');
+      assert.ok(hbFrame, '心跳应发送 eth_blockNumber');
+      ws3.emitMessage({ jsonrpc: '2.0', id: hbFrame!.id, result: '0x' + (20_000_888).toString(16) });
+      assert.equal(ws3.closed, true, '心跳返回虚高块号须断开 WS');
+      assert.notEqual(watcherHb.getStatus().lastBlockNumber, 20_000_888);
+    } finally {
+      watcherHb.stop();
+    }
+  }
+
+  // 3) createFailoverFlashLoopRpc：拦截 +1000 跳变、支持 2 节点共识与单节点自愈、resetHighWatermark 归零
+  {
+    let nowMs = 1_800_000_000_000;
+    const nowSec = () => Math.floor(nowMs / 1000);
+    let rogueHeight = 20_000_000;
+    const rpc = createFailoverFlashLoopRpc({
+      urls: ['https://fl-rogue.example.com', 'https://fl-good.example.com'],
+      now: () => nowMs,
+      maxHeadJumpBlocks: 64,
+      createClient: url => ({
+        async request(method) {
+          const h = url.includes('rogue') ? rogueHeight : 20_000_002;
+          if (method === 'eth_blockNumber') return '0x' + h.toString(16);
+          return { number: '0x' + h.toString(16), timestamp: '0x' + (nowSec() - 2).toString(16) };
+        },
+        async batch() { return []; },
+      }),
+    });
+    const ok1 = await rpc.request('eth_getBlockByNumber', ['latest', false]) as { number: string };
+    assert.equal(Number(BigInt(ok1.number)), 20_000_000);
+    rogueHeight = 20_001_000;
+    const ok2 = await rpc.request('eth_blockNumber', []) as string;
+    assert.equal(Number(BigInt(ok2)), 20_000_002, 'eth_blockNumber 跳变 +1000 须被拒收并切到健康备节点');
+    assert.equal(rpc.getHighWatermark(), 20_000_002);
+    rpc.resetHighWatermark();
+    assert.equal(rpc.getHighWatermark(), 0, 'resetHighWatermark 须立刻清零高水位');
+
+    // 单源毒化高水位在 2 个新鲜节点一致回报 20_000_010 / 20_000_011 时自愈
+    const healRpc = createFailoverFlashLoopRpc({
+      urls: ['https://fl-b.example.com', 'https://fl-c.example.com'],
+      now: () => nowMs,
+      initialHighWatermark: 20_005_000,
+      maxHeadJumpBlocks: 64,
+      createClient: url => ({
+        async request() {
+          const h = url.includes('fl-b') ? 20_000_010 : 20_000_011;
+          return { number: '0x' + h.toString(16), timestamp: '0x' + (nowSec() - 2).toString(16) };
+        },
+        async batch() { return []; },
+      }),
+    });
+    const healed = await healRpc.request('eth_getBlockByNumber', ['latest', false]) as { number: string };
+    assert.equal(Number(BigInt(healed.number)), 20_000_011);
+    assert.equal(healRpc.getHighWatermark(), 20_000_011);
+  }
+
+  // 4) planFlashLoopOperatorTx：严格校验 deadlineBlock 下界（409 block_advanced 含「已达截止块」）与上界（409 deadline_block_too_far）
+  {
+    const curBlock = 26_572_032; // 0x1957500
+    const mockRpc: RpcClient = {
+      async request() { throw new Error('unused'); },
+      async batch(calls: readonly RpcCall[]): Promise<RpcOutcome[]> {
+        return calls.map(c => {
+          if (c.method === 'eth_chainId') return { ok: true, result: '0x1' };
+          if (c.method === 'eth_getBlockByNumber') return { ok: true, result: { number: '0x' + curBlock.toString(16), baseFeePerGas: '0x2540be400' } };
+          if (c.method === 'eth_getTransactionCount') return { ok: true, result: '0x7' };
+          if (c.method === 'eth_getBalance') return { ok: true, result: '0x2b5e3af16b1880000' };
+          if (c.method === 'eth_maxPriorityFeePerGas') return { ok: true, result: '0x77359400' };
+          if (c.method === 'eth_getCode') return { ok: true, result: TEST_MOCK_RUNTIME_CODE };
+          if (c.method === 'eth_estimateGas') return { ok: true, result: '0xc3500' };
+          return { ok: false, error: new RpcError(-32601, 'unknown', null) };
+        });
+      },
+    };
+    const baseLoop = {
+      equityLoan: 2_000_000_000n,
+      flashAmountLoan: 4_800_000_000n,
+      minColOut: 5_500n * 10n ** 18n,
+      router: FLASH_LOOP_CONTRACTS.paraswapV62,
+      routerData: '0xe3ead59e11223344' as const,
+    };
+    await assert.rejects(
+      () => planFlashLoopOperatorTx(
+        mockRpc,
+        TEST_VAULT,
+        TEST_OP_ADDR,
+        TEST_EXPECTED_CODE_HASH,
+        { kind: 'execute_flash_loop', params: { ...baseLoop, deadlineBlock: BigInt(curBlock) } },
+        { maxDeadlineOffset: 16 },
+      ),
+      (err: unknown) => err instanceof ContractError && err.status === 409 && err.code === 'block_advanced' && err.message.includes('已达截止块'),
+    );
+    await assert.rejects(
+      () => planFlashLoopOperatorTx(
+        mockRpc,
+        TEST_VAULT,
+        TEST_OP_ADDR,
+        TEST_EXPECTED_CODE_HASH,
+        { kind: 'execute_flash_loop', params: { ...baseLoop, deadlineBlock: BigInt(curBlock + 17) } },
+        { maxDeadlineOffset: 16 },
+      ),
+      (err: unknown) => err instanceof ContractError && err.status === 409 && err.code === 'deadline_block_too_far',
+    );
+    const ok = await planFlashLoopOperatorTx(
+      mockRpc,
+      TEST_VAULT,
+      TEST_OP_ADDR,
+      TEST_EXPECTED_CODE_HASH,
+      { kind: 'execute_flash_loop', params: { ...baseLoop, deadlineBlock: BigInt(curBlock + 16) } },
+      { maxDeadlineOffset: 16 },
+    );
+    assert.equal(ok.blockNumber, curBlock);
+  }
 });

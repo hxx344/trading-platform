@@ -1001,3 +1001,243 @@ test('createMakerEngine 热路径走 binanceFeed.streamAliveAt 与 1s feeSnapsho
     store.close();
   }
 }));
+
+test('checkFillOnBook 修复：同侧档被扫穿判成交、队列消耗 >= queueAheadSz 成交、点差内侧挂单首 tick 不误成', () => {
+  // 场景 A：挂买单落在点差内侧（bidE=181.90 < quotePrice=181.96 < askE=182.05，queueAheadSz=0）
+  // 公开 L2 不含观察盘虚拟单，bidE < quotePrice 不得首 tick 误判成交，直到 askE <= quotePrice 才成
+  let clock = 100_000;
+  const simInside = createMakerPaperSimulator({ now: () => clock });
+  simInside.updateConfig({
+    on: true,
+    paper: { strictness: 'strict', simPlaceLatencyMs: 0, simCancelLatencyMs: 100, simFillNotifyMs: 250, simHedgeLatencyMs: 320 },
+    pairs: {
+      [PAIR]: { ...DEFAULT_MAKER_PAIR, enabled: true, notionalUsd: 300, minEdgeBps: 0.5, minQuoteOffsetBps: 0.2, safetySkewBps: 0 },
+    },
+  });
+  simInside.stepPair(makeCtx(clock, { bidE: 181.90, askE: 182.05, bidSzE: 5, askSzE: 5, bidL: 182.25, askL: 182.70, microB: 182.00, srcE: clock }), clock);
+  assert.equal(simInside.activeOrders().length, 1);
+  const insideOrd = simInside.activeOrders()[0]!;
+  assert.equal(insideOrd.status, 'resting');
+  assert.ok(insideOrd.quotePrice > 181.90 && insideOrd.quotePrice < 182.05, `应落在点差内侧，实得 ${insideOrd.quotePrice}`);
+  assert.equal(insideOrd.queueAheadSz, 0);
+
+  // 同盘口再推进一拍：绝不能因 bidE < quotePrice 误成
+  clock += 100;
+  simInside.tickTimers(clock, () => makeCtx(clock, { bidE: 181.90, askE: 182.05, bidSzE: 5, askSzE: 5, bidL: 182.25, askL: 182.70, microB: 182.00, srcE: clock }));
+  assert.equal(simInside.activeOrders().length, 1, '点差内侧挂单未触价不得误判成交');
+
+  // 卖一触及挂单价（askE === quotePrice，queueAheadSz === 0）-> 正常成交
+  clock += 100;
+  simInside.tickTimers(clock, () => makeCtx(clock, { bidE: 181.90, askE: insideOrd.quotePrice, bidSzE: 5, askSzE: 2, bidL: 182.25, askL: 182.70, microB: 182.00, srcE: clock }));
+  assert.equal(simInside.activeOrders().length, 0);
+  assert.equal(simInside.runtime().funnel.filledNormal, 1);
+
+  // 场景 B：挂买单挂在 bidE=181.95（seenSameSideAtPx=true, queueAheadSz=5），
+  // 宽点差下市价卖单把 181.95 扫光导致 bidE 跌至 181.90 而 askE 仍留在 182.05 -> 应判成交！
+  clock = 200_000;
+  const simSweep = createMakerPaperSimulator({ now: () => clock });
+  simSweep.updateConfig({
+    on: true,
+    paper: { strictness: 'strict', simPlaceLatencyMs: 0, simCancelLatencyMs: 100, simFillNotifyMs: 250, simHedgeLatencyMs: 320 },
+    pairs: {
+      [PAIR]: { ...DEFAULT_MAKER_PAIR, enabled: true, notionalUsd: 300, minEdgeBps: 1.0, minQuoteOffsetBps: 0.5, safetySkewBps: 0 },
+    },
+  });
+  simSweep.stepPair(makeCtx(clock, { bidE: 181.95, askE: 182.05, bidSzE: 5, askSzE: 5, bidL: 181.968, askL: 182.55, microB: 181.95, srcE: clock }), clock);
+  const sweepOrd = simSweep.activeOrders()[0]!;
+  assert.equal(sweepOrd.status, 'resting');
+  assert.equal(sweepOrd.quotePrice, 181.95);
+
+  clock += 100;
+  simSweep.tickTimers(clock, () => makeCtx(clock, { bidE: 181.90, askE: 182.05, bidSzE: 8, askSzE: 5, bidL: 181.968, askL: 182.55, microB: 181.95, srcE: clock }));
+  assert.equal(simSweep.activeOrders().length, 0, '同侧买一被扫穿后 strict 模式应判成交');
+  assert.equal(simSweep.runtime().funnel.filledNormal, 1);
+
+  // 场景 C：队列消耗刚好等于 queueAheadSz（5 >= 5）且已触价 -> 成交（修复原严格 > 导致永不成交的边界）
+  clock = 300_000;
+  const simExact = createMakerPaperSimulator({ now: () => clock });
+  simExact.updateConfig({
+    on: true,
+    paper: { strictness: 'strict', simPlaceLatencyMs: 0, simCancelLatencyMs: 100, simFillNotifyMs: 250, simHedgeLatencyMs: 320 },
+    pairs: {
+      [PAIR]: { ...DEFAULT_MAKER_PAIR, enabled: true, notionalUsd: 300, minEdgeBps: 1.0, minQuoteOffsetBps: 0.5, safetySkewBps: 0 },
+    },
+  });
+  simExact.stepPair(makeCtx(clock, { bidE: 181.95, askE: 182.05, bidSzE: 5, askSzE: 5, bidL: 181.968, askL: 182.55, microB: 181.95, srcE: clock }), clock);
+  const exactOrd = simExact.activeOrders()[0]!;
+  assert.equal(exactOrd.queueAheadSz, 5);
+  clock += 100;
+  // 买一仍留在 181.95 但前方 5 张全部消耗归 0，且 askE 触及 181.95
+  simExact.tickTimers(clock, () => makeCtx(clock, { bidE: 181.95, askE: 181.95, bidSzE: 0, askSzE: 2, bidL: 181.968, askL: 182.55, microB: 181.95, srcE: clock }));
+  assert.equal(simExact.activeOrders().length, 0, '累计消耗量刚好等于 queueAheadSz 且触价应判成交');
+  assert.equal(simExact.runtime().funnel.filledNormal, 1);
+});
+
+test('毒流冷却按单边隔离（pairKey:buy 不锁卖侧）且兼容旧版全配对冷却键', () => {
+  let clock = 400_000;
+  const sim = createMakerPaperSimulator({ now: () => clock });
+  sim.updateConfig({
+    on: true,
+    paper: { strictness: 'strict', simPlaceLatencyMs: 0, simCancelLatencyMs: 50, simFillNotifyMs: 250, simHedgeLatencyMs: 320 },
+    pairs: {
+      [PAIR]: { ...DEFAULT_MAKER_PAIR, enabled: true, notionalUsd: 300, minEdgeBps: 0.5, minQuoteOffsetBps: 0.2, safetySkewBps: 0, toxicMoveBps: 3.0, toxicCooldownMs: 2_000 },
+    },
+  });
+
+  // 先挂买单（卖侧被 maxQuoteOffsetBps 暂挡住或一起挂出），这里令双侧均合理：midE=182.00 (181.90/182.10), bidL=182.02, askL=182.04
+  sim.stepPair(makeCtx(clock, { bidE: 181.90, askE: 182.10, bidL: 182.02, askL: 182.04, microB: 182.00, srcE: clock }), clock);
+  assert.ok(sim.activeOrders().some(o => o.side === 'buy'));
+
+  // 急跌触发买单毒流撤单 -> 仅写入 `${PAIR}:buy` 冷却
+  clock += 100;
+  sim.stepPair(makeCtx(clock, { bidE: 181.90, askE: 182.10, bidL: 182.02, askL: 182.04, microB: 181.95, velB: -5.0, srcE: clock }), clock);
+  assert.ok((sim.runtime().cooldownUntil[`${PAIR}:buy`] ?? 0) > clock, '应写入买侧单边冷却');
+  assert.equal(sim.runtime().cooldownUntil[`${PAIR}:sell`], undefined, '买侧毒流不应锁死卖侧冷却');
+  assert.equal(sim.runtime().cooldownUntil[PAIR], undefined, '新冷却不应再写全配对键');
+
+  // 推进 100ms（仍在 buy 冷却期内但买单已撤完，行情恢复平稳）-> 卖侧可继续正常挂单，买侧保持冷却拦截
+  clock += 100;
+  sim.stepPair(makeCtx(clock, { bidE: 181.90, askE: 182.10, bidL: 182.02, askL: 182.04, microB: 182.00, velB: 0, srcE: clock }), clock);
+  assert.equal(sim.activeOrders().some(o => o.side === 'buy'), false, '买侧冷却期内不得重挂买单');
+  assert.equal(sim.activeOrders().some(o => o.side === 'sell'), true, '买侧冷却期不得阻断卖侧正常挂单');
+
+  // 旧版全配对 cooldownUntil[PAIR] 仍应向后兼容生效
+  const simLegacy = createMakerPaperSimulator(
+    { now: () => clock },
+    {
+      config: { on: true, pairs: { [PAIR]: { ...DEFAULT_MAKER_PAIR, enabled: true, minEdgeBps: 0.5, minQuoteOffsetBps: 0.2, safetySkewBps: 0 } } },
+      runtime: { cooldownUntil: { [PAIR]: clock + 5_000 } },
+    },
+  );
+  simLegacy.stepPair(makeCtx(clock, { bidE: 181.90, askE: 182.10, bidL: 182.02, askL: 182.04, microB: 182.00, srcE: clock }), clock);
+  assert.equal(simLegacy.activeOrders().length, 0, '旧版全配对冷却键恢复后应继续阻断双侧开仓');
+});
+
+test('模拟盘配对开启 adaptive 后经 5 样本预热自动切入生效参数，切回手动立即还原', () => {
+  let clock = 500_000;
+  const sim = createMakerPaperSimulator({ now: () => clock });
+  sim.updateConfig({
+    on: true,
+    pairs: {
+      [PAIR]: { ...DEFAULT_MAKER_PAIR, enabled: true, adaptive: true, minQuoteLifeMs: 800, requoteDriftBps: 1.0 },
+    },
+  });
+  for (let i = 0; i < 6; i++) {
+    clock += 300;
+    sim.stepPair(makeCtx(clock, { bidE: 181.95, askE: 182.05, bidL: 182.00, askL: 182.06, microB: 182.01, velB: 1.5, srcE: clock - 80 }), clock);
+  }
+  const snapOn = sim.adaptiveOf(PAIR, clock);
+  assert.equal(snapOn.enabled, true);
+  assert.equal(snapOn.ready, true);
+  assert.ok(snapOn.effective.minQuoteLifeMs >= 1_800);
+  assert.ok(snapOn.effective.requoteDriftBps >= 1.5);
+
+  sim.updateConfig({
+    pairs: {
+      [PAIR]: { ...DEFAULT_MAKER_PAIR, enabled: true, adaptive: false, minQuoteLifeMs: 800, requoteDriftBps: 1.0 },
+    },
+  });
+  const snapOff = sim.adaptiveOf(PAIR, clock);
+  assert.equal(snapOff.enabled, false);
+  assert.equal(snapOff.effective.minQuoteLifeMs, 800);
+  assert.equal(snapOff.effective.requoteDriftBps, 1.0);
+});
+
+test('陈旧盘口（超过 maxQuoteAgeSec）在 view() 与 stepPair() 中均不得污染基差与自适应波动率', () => withTempDir('tp-maker-stale-basis-', dir => {
+  const store = openVarLighterStore(join(dir, 'vl.sqlite'));
+  try {
+    let clock = 950_000;
+    let eBook = makeBook(clock, 182.00, 182.04, 10, 10, clock - 50);
+    let lBook = makeBook(clock, 182.00, 182.04, 10, 10);
+    let bQuote = { bid: 182.01, ask: 182.03, bidQty: 5, askQty: 5, at: clock };
+    let entAliveAt: number | null = clock;
+    let bAliveAt: number | null = clock;
+
+    const maker = createMakerEngine({
+      store,
+      now: () => clock,
+      monoNow: () => clock,
+      log: () => {},
+      getVenueMarkets: v => (v === 'entropy' ? [ENT_SPEC] : v === 'lighter' ? [LIGHTER_SPEC] : []),
+      getVenueMarket: (v, s) => (v === 'entropy' && s === 'NVDA' ? ENT_SPEC : v === 'lighter' && s === 'NVDA' ? LIGHTER_SPEC : undefined),
+      getStream: v => ({
+        depth: () => (v === 'entropy' ? eBook : v === 'lighter' ? lBook : null),
+        topAt: () => null,
+        segmentAliveAt: () => (v === 'entropy' ? entAliveAt : clock),
+        medianLagMs: () => 80,
+      }) as unknown as ReturnType<Parameters<typeof createMakerEngine>[0]['getStream']>,
+      isDepthSubscribed: () => true,
+      isDepthSlotFull: () => false,
+      streamsRunning: () => true,
+      pairsSnapshot: () => [],
+      feeSnapshot: () => null,
+      fallbackEntropyFeeBps: () => 0.3,
+      hedgeVenueFeeBps: () => 0,
+      binanceFeed: {
+        top: () => bQuote,
+        isSubscribed: () => true,
+        matchMakerSymbol: () => ({ symbol: 'NVDAUSDT', baseAsset: 'NVDA', quoteAsset: 'USDT' }),
+        streamAliveAt: () => bAliveAt,
+        status: () => ({ catalogAt: clock, catalogOkAt: clock, catalogError: null, connected: bAliveAt !== null, lastMessageAt: bAliveAt, reconnects: 0, lastError: null, targetCount: 1, subscribedCount: 1, lag: null } as unknown as ReturnType<Parameters<typeof createMakerEngine>[0]['binanceFeed']['status']>),
+      },
+      onConfigOrStateChanged: () => {},
+    });
+
+    maker.updateConfig({
+      on: true,
+      limits: { maxQuoteAgeSec: 5 },
+      pairs: { [PAIR]: { ...DEFAULT_MAKER_PAIR, enabled: true, adaptive: true } },
+    });
+
+    // 正常预热 6 拍，建立近似 0 bps 的基差与非零波动率
+    for (let i = 0; i < 6; i++) {
+      clock += 300;
+      const move = i % 2 === 0 ? 0.05 : -0.05;
+      eBook = makeBook(clock, 182.00 + move, 182.04 + move, 10, 10, clock - 50);
+      lBook = makeBook(clock, 182.00 + move, 182.04 + move, 10, 10);
+      bQuote = { bid: 182.01 + move, ask: 182.03 + move, bidQty: 5, askQty: 5, at: clock };
+      entAliveAt = clock;
+      bAliveAt = clock;
+      maker.onBinanceTick('NVDAUSDT', bQuote, clock);
+      maker.tick(clock);
+    }
+    const healthy = maker.view({ touch: false }).candidates.find(c => c.pairKey === PAIR)!;
+    const baseEb = healthy.basisEbBps;
+    const baseVol = healthy.adaptive.inputs!.binanceVolBps;
+    assert.ok(Math.abs(baseEb) < 2, `健康态 basisEbBps 应接近 0，实得 ${baseEb}`);
+    assert.ok(baseVol > 0.5, `健康态应建立非零波动率，实得 ${baseVol}`);
+
+    // 模拟 Entropy 盘口暴跌 100 bps 但已停滞 8s（超过 maxQuoteAgeSec=5s 且断流），反复轮询 view() 与 tick() 不得污染基差
+    clock += 8_000;
+    eBook = makeBook(clock - 8_000, 180.00, 180.04, 10, 10, clock - 8_050);
+    entAliveAt = null;
+    lBook = makeBook(clock, 182.00, 182.04, 10, 10);
+    bQuote = { bid: 182.01, ask: 182.03, bidQty: 5, askQty: 5, at: clock };
+    bAliveAt = clock;
+    maker.tick(clock);
+    const afterStaleView = maker.view({ touch: false }).candidates.find(c => c.pairKey === PAIR)!;
+    assert.equal(afterStaleView.basisEbBps, baseEb, 'view() 不得把超期 Entropy 盘口写入 basisEbBps');
+    const volBeforeBinStale = afterStaleView.adaptive.inputs!.binanceVolBps;
+    assert.ok(volBeforeBinStale > 0.5, `断流前应有非零波动率，实得 ${volBeforeBinStale}`);
+
+    // 模拟 Binance 过期断流（距离上次推送 959_800 超过 maxQuoteAgeSec=5s 且 bAliveAt = null），反复 tick() 不得衰减自适应波动率
+    clock += 6_000;
+    eBook = makeBook(clock, 182.00, 182.04, 10, 10, clock - 50);
+    entAliveAt = clock;
+    lBook = makeBook(clock, 182.00, 182.04, 10, 10);
+    bQuote = { bid: 182.01, ask: 182.03, bidQty: 5, askQty: 5, at: clock - 6_000 };
+    bAliveAt = null;
+    for (let i = 0; i < 6; i++) {
+      clock += 1_000;
+      eBook = makeBook(clock, 182.00, 182.04, 10, 10, clock - 50);
+      entAliveAt = clock;
+      lBook = makeBook(clock, 182.00, 182.04, 10, 10);
+      maker.tick(clock);
+    }
+    const afterBinStale = maker.view({ touch: false }).candidates.find(c => c.pairKey === PAIR)!;
+    assert.equal(afterBinStale.adaptive.inputs!.binanceVolBps, volBeforeBinStale, 'Binance 断流期间不得把自适应波动率衰减归零');
+    maker.close();
+  } finally {
+    store.close();
+  }
+}));

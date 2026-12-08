@@ -396,10 +396,13 @@ export function projectMakerView(raw: unknown, opts: { trades: number; symbol?: 
   }
   const kept = (item: unknown): boolean => { const k = pairKeyOf(item); return k !== null && keep.has(k); };
   const filterMap = (map: Record<string, unknown>): Record<string, unknown> => Object.fromEntries(Object.entries(map).filter(([k]) => keep.has(k)));
+  const cooldownPairKey = (k: string): string => (k.endsWith(':buy') ? k.slice(0, -4) : k.endsWith(':sell') ? k.slice(0, -5) : k);
+  const filterCooldownMap = (map: Record<string, unknown>): Record<string, unknown> =>
+    Object.fromEntries(Object.entries(map).filter(([k]) => keep.has(k) || keep.has(cooldownPairKey(k))));
   const out: Record<string, unknown> = { ...rest };
   if (only !== undefined) {
     out.filteredSymbol = only;
-    if (isPlainObject(rest.cooldownUntil)) out.cooldownUntil = filterMap(rest.cooldownUntil);
+    if (isPlainObject(rest.cooldownUntil)) out.cooldownUntil = filterCooldownMap(rest.cooldownUntil);
   }
   if (isPlainObject(rawConfig)) {
     const shown = filterMap(pairs);

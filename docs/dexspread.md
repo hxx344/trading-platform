@@ -2703,3 +2703,23 @@ DEX 页面发送策略设置、配对策略切换、双腿实盘与单边剥头�
   - `test/dex-maker-live.test.ts`：覆盖 `Alo` 挂出/拒单、`cancelByCloid`、私有 WS `orderUpdates`/`userFills` 正常与断线 REST 兜底、部分成交增量对冲与最小步长残量处理（L208）、发单前落库失败拒发与重启恢复（L212）、同账户跨 `arb` 互斥与 L205 仓位归属核对、连续异常熔断与减险独立上限（L084）。
   - 真实账户最小名义实测并回填 [live-results.md](live-results.md)（Entropy `Alo` 挂单/拒单/撤单实测延迟、私有 WS `userFills` 到达延迟、Lighter 对冲实盘滑点）。
 
+### 66.9 配对自适应调参与成交量核心优化（`v0.221.0`）
+
+针对线上观察盘实测（6 个美股配对 1.5 小时 8,617 笔挂单仅 1 笔撤单在途成交、0 笔正常成交，撤单率 99.87%，挂单中位寿命 835 ms，76% 因目标价偏离改挂撤单，且跨所结构基差导致单侧报价远离盘口 8–11 bps），落地以下自适应机制与 4 项代码层优化（风险等级 **R2**，回滚基线 **`v0.220.0`**，`f3ab8e32`）：
+
+1. **按配对自适应参数（`src/varlighter/maker-adaptive.ts`）**：
+   - `MakerPairParams` 新增 `adaptive: boolean`（默认 `false`，向后兼容旧库配置；前端候选列表与配对编辑器支持逐对切换或「已启用配对全开自适应」一键开启，关闭后立即还原原手动值）。
+   - 每配对维护 O(1) 时间衰减 EWMA 微观结构观测器（`tickBps`、`spreadEBps`、`spreadLBps`、`binanceVolBps`、`basisElVolBps`、`entropyLagMs`、`netCostBps`、`cycleMs`），热路径零排序、零大数组分配；每 `5_000 ms` 缓存刷新一次生效参数，经 `alpha = 0.30` + 单步限速 `MAX_STEP` 平滑并严格限幅于 `MAKER_PAIR_RANGES` 且强制满足 `minQuoteOffsetBps <= maxQuoteOffsetBps` 与 `exitEdgeBps <= minEdgeBps`。
+   - 自适应仅接管报价/边际/防抖/毒流 11 项参数（`minEdgeBps`、`exitEdgeBps`、`safetySkewBps`、`minQuoteOffsetBps`、`maxQuoteOffsetBps`、`requoteDriftBps`、`minQuoteLifeMs`、`toxicMoveBps`、`toxicOfiThreshold`、`toxicCooldownMs`、`kOfiBps`）；`notionalUsd`、`stopLossBps`、`maxHoldSec` 等风控锚始终由用户手动控制，且盘口超期断流时不向观测器与基差跟踪器灌入陈旧数据（Binance 断流不将波动率衰减归零）。
+2. **跨所结构基差 `basisEL` 对称核算（`src/varlighter/maker-signal.ts`）**：
+   - `BasisDecompositionTracker` 维护 `ebCount`/`lbCount`，双腿均满 5 样本预热后计算 `effectiveBasisElBps = clamp(basisEb - basisLb, -30, 30)`，开仓与减仓对称折算 `adjVwapSellL` / `adjVwapBuyL` 以消除结构基差导致的单侧报价过远与对侧幽灵边际，同时保留未调整 `vwapSellL` / `vwapBuyL` 作为真实对冲滑点基准 `hedgeExpectedPx`。
+3. **毒流撤单防抖与单边冷却隔离（`src/varlighter/maker-signal.ts`、`src/varlighter/maker-paper.ts`、`tools/mcp/readonly.ts`）**：
+   - 短窗 `ofiScore` 增加少样本防脉冲衰减 `Math.min(1, shortTransitions / 4)`（1-tick 上限 `±0.25`，持续 4 跳满幅），消除美股稀疏行情 1-tick 噪点把 OFI 打满 `±1.0`；
+   - `checkToxicCancelForOrder` 引入 `fairBufferBps = clamp(max(0.5, 0.5*tickBps, 0.5*safetySkewBps), 0.3, 5.0)` 缓冲带，消除公允价微幅抖动秒撤；
+   - `cooldownUntil` 改为单边隔离 `${pairKey}:${side}`（兼容读取旧版全配对键 `pairKey`，MCP `projectMakerView` 同步支持按配对过滤单边冷却键）。
+4. **改价防抖与观察盘撮合口径修复（`src/varlighter/maker-signal.ts`、`src/varlighter/maker-paper.ts`）**：
+   - `shouldRequote` 综合 `max(requoteDriftBps, 1.5 * tickBps, 0.35 * spreadBps)`，避免 1-tick 波动触发 835 ms 周期性自撤；
+   - `checkFillOnBook` 引入 `seenSameSideAtPx` 追踪（仅当实盘同侧曾到达/优于挂价后再被扫穿才判 `levelEatenThrough` 成交，防止点差内侧虚拟挂单首 tick 误成），并将队列消耗边界由严格 `>` 修正为 `>=`（`queueAheadSz === 0` 需先触价 `touched`）。
+- **回滚说明**：降级回 `v0.220.0` 时，旧版 `loadMakerConfig` 严格校验未知键，若某配对在 `v0.221.0` 开启并保存了 `adaptive` 字段，旧版会安全将该配对重置为 `DEFAULT_MAKER_PAIR`（`enabled: false`，停发新单，不损坏数据库）；本版已同步补齐 `readMakerPairParamsSafe` 过滤已知键，保障后续升级/回滚平滑兼容。
+
+

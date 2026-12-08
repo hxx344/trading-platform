@@ -53,6 +53,7 @@ export interface MakerPaperParams {
 
 export interface MakerPairParams {
   enabled: boolean;
+  adaptive: boolean;
   notionalUsd: number;
   minEdgeBps: number;
   exitEdgeBps: number;
@@ -70,6 +71,45 @@ export interface MakerPairParams {
   longWindowMs: number;
   kOfiBps: number;
   kVel: number;
+}
+
+export const MAKER_ADAPTIVE_MANAGED_KEYS = [
+  'minEdgeBps',
+  'exitEdgeBps',
+  'safetySkewBps',
+  'minQuoteOffsetBps',
+  'maxQuoteOffsetBps',
+  'requoteDriftBps',
+  'minQuoteLifeMs',
+  'toxicMoveBps',
+  'toxicOfiThreshold',
+  'toxicCooldownMs',
+  'kOfiBps',
+] as const;
+
+export type MakerAdaptiveManagedKey = typeof MAKER_ADAPTIVE_MANAGED_KEYS[number];
+
+export interface MakerAdaptiveInputs {
+  tickBps: number;
+  spreadEBps: number;
+  spreadLBps: number;
+  binanceVolBps: number;
+  basisElBps: number;
+  basisElVolBps: number;
+  entropyLagMs: number | null;
+  netCostBps: number;
+  cycleMs: number;
+}
+
+export interface MakerAdaptiveSnapshot {
+  enabled: boolean;
+  ready: boolean;
+  samples: number;
+  minSamples: number;
+  updatedAt: number | null;
+  inputs: MakerAdaptiveInputs | null;
+  effective: MakerPairParams;
+  reasons: string[];
 }
 
 export interface MakerConfig {
@@ -99,6 +139,7 @@ export const DEFAULT_MAKER_PAPER: MakerPaperParams = {
 
 export const DEFAULT_MAKER_PAIR: MakerPairParams = {
   enabled: false,
+  adaptive: false,
   notionalUsd: 300,
   minEdgeBps: 2.5,
   exitEdgeBps: 0.5,
@@ -141,7 +182,7 @@ export const MAKER_PAPER_RANGES: Record<Exclude<keyof MakerPaperParams, 'strictn
   simHedgeLatencyMs: [0, 5_000, true, 'Lighter 对冲延迟（毫秒）'],
 };
 
-export const MAKER_PAIR_RANGES: Record<Exclude<keyof MakerPairParams, 'enabled'>, readonly [number, number, boolean, string]> = {
+export const MAKER_PAIR_RANGES: Record<Exclude<keyof MakerPairParams, 'enabled' | 'adaptive'>, readonly [number, number, boolean, string]> = {
   notionalUsd: [10, 100_000, false, '单笔名义金额（美元）'],
   minEdgeBps: [-10, 100, false, '开仓最小净边际（基点）'],
   exitEdgeBps: [-20, 100, false, '减仓最小净边际（基点）'],
@@ -227,6 +268,10 @@ export function readMakerPairParams(raw: unknown, base: MakerPairParams = DEFAUL
     if (typeof raw.enabled !== 'boolean') fail('配对启用开关须为布尔值');
     next.enabled = raw.enabled as boolean;
   }
+  if ('adaptive' in raw) {
+    if (typeof raw.adaptive !== 'boolean') fail('配对自适应开关须为布尔值');
+    next.adaptive = raw.adaptive as boolean;
+  }
   for (const [key, [min, max, integer, label]] of Object.entries(MAKER_PAIR_RANGES) as [keyof typeof MAKER_PAIR_RANGES, readonly [number, number, boolean, string]][]) {
     if (key in raw) next[key] = readNum(raw[key], min, max, integer, label);
   }
@@ -296,11 +341,7 @@ export function loadMakerConfig(raw: unknown): { config: MakerConfig; repaired: 
     if (isRecord(raw.pairs)) {
       for (const [key, val] of Object.entries(raw.pairs).slice(0, MAKER_MAX_PAIRS)) {
         if (!parseMakerPairKey(key) || !isRecord(val)) continue;
-        try {
-          pairs[key] = readMakerPairParams(val, DEFAULT_MAKER_PAIR);
-        } catch {
-          pairs[key] = { ...DEFAULT_MAKER_PAIR };
-        }
+        pairs[key] = readMakerPairParamsSafe(val);
       }
     }
     return { config: { on, mode, limits, paper, pairs }, repaired: raw.mode === 'live' };
@@ -323,6 +364,14 @@ function readMakerPaperParamsSafe(raw: Record<string, unknown>): MakerPaperParam
     if (key in raw) clean[key] = raw[key];
   }
   try { return readMakerPaperParams(clean, DEFAULT_MAKER_PAPER); } catch { return { ...DEFAULT_MAKER_PAPER }; }
+}
+
+function readMakerPairParamsSafe(raw: Record<string, unknown>): MakerPairParams {
+  const clean: Record<string, unknown> = {};
+  for (const key of Object.keys(DEFAULT_MAKER_PAIR)) {
+    if (key in raw) clean[key] = raw[key];
+  }
+  try { return readMakerPairParams(clean, DEFAULT_MAKER_PAIR); } catch { return { ...DEFAULT_MAKER_PAIR }; }
 }
 
 export interface MakerOrderRecord {

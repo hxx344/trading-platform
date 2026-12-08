@@ -424,8 +424,8 @@ const now = Date.now();
     limits: DEFAULT_MAKER_LIMITS,
     paper: DEFAULT_MAKER_PAPER,
     pairs: {
-      'lighter:NVDA|entropy:NVDA': { ...DEFAULT_MAKER_PAIR, enabled: true, notionalUsd: 300, minEdgeBps: 1.0 },
-      'rh:AAPL|entropy:AAPL': { ...DEFAULT_MAKER_PAIR, enabled: true, notionalUsd: 250, minEdgeBps: 1.2 },
+      'lighter:NVDA|entropy:NVDA': { ...DEFAULT_MAKER_PAIR, enabled: true, adaptive: true, notionalUsd: 300, minEdgeBps: 1.0 },
+      'rh:AAPL|entropy:AAPL': { ...DEFAULT_MAKER_PAIR, enabled: true, adaptive: false, notionalUsd: 250, minEdgeBps: 1.2 },
     },
   }, now);
   store.setState(MAKER_RUNTIME_KEY, {

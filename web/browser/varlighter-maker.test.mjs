@@ -105,11 +105,15 @@ test('预测挂单 M1 页签：1280/390 零溢出零 CSP、双路由可达、M2 
       await page.getByLabel('按配对筛选遥测').selectOption('lighter:NVDA|entropy:NVDA');
       assert.equal(await page.getByLabel('按配对筛选遥测').inputValue(), 'lighter:NVDA|entropy:NVDA');
 
-      // 切换严格度为 optimistic 并点击「保存全部配置」-> 校验后端生效
+      // 切换严格度为 optimistic 并开启 NVDA 自适应参数，点击「保存全部配置」-> 校验后端生效且页面零溢出
       await page.getByLabel('模拟盘严格度').selectOption('optimistic');
+      await page.getByLabel('lighter:NVDA|entropy:NVDA 自适应参数').check();
+      await page.getByLabel('自适应参数实时诊断').waitFor();
       await page.getByRole('button', { name: '保存全部配置' }).click();
       await page.getByText('已保存预测挂单配置').first().waitFor();
       assert.equal(holder.engine.views.maker({ touch: false }).config.paper.strictness, 'optimistic');
+      assert.equal(holder.engine.views.maker({ touch: false }).config.pairs['lighter:NVDA|entropy:NVDA']?.adaptive, true);
+      await checkMakerLayout(page, `${label}:adaptive-saved`);
 
       // P1-3 / L202 验证：打开停机确认弹框期间若后端 sessionId 已轮转，点击确认后客户端拦截且不关停新会话
       const oldSession = holder.engine.views.maker({ touch: false }).sessionId;

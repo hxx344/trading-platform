@@ -1327,10 +1327,19 @@ test('MCP：真实 openVarLighter 引擎下读取 view=arb、arb_history、live 
       positions: [],
       activeOrders: [],
       recentOrders: [],
+      cooldownUntil: {
+        'lighter:NVDA|entropy:NVDA:buy': 9_999_999,
+        'lighter:NVDA|entropy:NVDA:sell': 9_999_998,
+        'lighter:AAPL|entropy:AAPL:buy': 9_999_997,
+      },
       trades: Array.from({ length: 120 }, (_, i) => ({ id: `t-${i}`, pairKey: 'lighter:NVDA|entropy:NVDA', pad: 'x'.repeat(1200) })),
-    }, { trades: 120 }) as { tradesShown: number; trades: unknown[] };
+    }, { trades: 120, symbol: 'lighter:NVDA|entropy:NVDA' }) as { tradesShown: number; trades: unknown[]; cooldownUntil?: Record<string, number> };
     assert.ok(Buffer.byteLength(JSON.stringify(bigMaker)) < OUTPUT_MAX_BYTES);
     assert.ok(bigMaker.tradesShown < 120);
+    assert.deepEqual(Object.keys(bigMaker.cooldownUntil ?? {}).sort(), [
+      'lighter:NVDA|entropy:NVDA:buy',
+      'lighter:NVDA|entropy:NVDA:sell',
+    ]);
     const bigMakerTel = projectMakerTelemetryView({
       orders: Array.from({ length: 150 }, (_, i) => ({ id: `o-${i}`, pad: 'y'.repeat(1200) })),
       trades: [],

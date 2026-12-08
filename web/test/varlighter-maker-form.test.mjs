@@ -3,11 +3,13 @@ import test from 'node:test';
 import {
   DEFAULT_MAKER_CONFIG,
   DEFAULT_MAKER_PAIR,
+  MAKER_ADAPTIVE_MANAGED_KEYS as BACKEND_ADAPTIVE_KEYS,
   MAKER_LIMIT_RANGES as BACKEND_LIMIT_RANGES,
   MAKER_PAIR_RANGES as BACKEND_PAIR_RANGES,
   MAKER_PAPER_RANGES as BACKEND_PAPER_RANGES,
 } from '../../src/varlighter/maker-types.ts';
 import {
+  MAKER_ADAPTIVE_MANAGED_KEYS,
   MAKER_LIMIT_RANGES,
   MAKER_PAIR_RANGES,
   MAKER_PAPER_RANGES,
@@ -27,13 +29,14 @@ test('前端参数边界常量与后端 maker-types.ts 严格一致', () => {
   assert.deepEqual(MAKER_LIMIT_RANGES, BACKEND_LIMIT_RANGES);
   assert.deepEqual(MAKER_PAPER_RANGES, BACKEND_PAPER_RANGES);
   assert.deepEqual(MAKER_PAIR_RANGES, BACKEND_PAIR_RANGES);
+  assert.deepEqual(MAKER_ADAPTIVE_MANAGED_KEYS, BACKEND_ADAPTIVE_KEYS);
 });
 
 test('表单转换、范围/逻辑校验与 mode=live 防误开启保护', () => {
   const cfg = {
     ...DEFAULT_MAKER_CONFIG,
     on: true,
-    pairs: { 'lighter:NVDA|entropy:NVDA': { ...DEFAULT_MAKER_PAIR, enabled: true, notionalUsd: 350 } },
+    pairs: { 'lighter:NVDA|entropy:NVDA': { ...DEFAULT_MAKER_PAIR, enabled: true, adaptive: true, notionalUsd: 350 } },
   };
   const form = makerConfigToForm(cfg, []);
   const parsed = parseMakerConfigForm(form);
@@ -42,6 +45,7 @@ test('表单转换、范围/逻辑校验与 mode=live 防误开启保护', () =>
     assert.equal(parsed.value.on, true);
     assert.equal(parsed.value.mode, 'observe');
     assert.equal(parsed.value.pairs['lighter:NVDA|entropy:NVDA']?.notionalUsd, 350);
+    assert.equal(parsed.value.pairs['lighter:NVDA|entropy:NVDA']?.adaptive, true);
   }
 
   // M1 拦截 live 模式提交

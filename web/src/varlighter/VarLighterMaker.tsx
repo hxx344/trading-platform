@@ -13,6 +13,7 @@ import { Badge, Metric, stampMsText, useGuardedWrite } from './parts.tsx';
 import { bps, price, signedUsd, tone, usd } from './varlighter-form.ts';
 import {
   DEFAULT_MAKER_TELEMETRY_HOURS,
+  MAKER_ADAPTIVE_MANAGED_SET,
   MAKER_LIMIT_RANGES,
   MAKER_ORDER_STATUS_LABELS,
   MAKER_PAIR_RANGES,
@@ -413,6 +414,21 @@ export function VarLighterMaker({
             placeholder="过滤配对 / 代码 / Binance"
             aria-label="过滤配对候选"
           />
+          {Object.values(form.pairs).some(p => p.enabled && !p.adaptive) ? (
+            <button
+              type="button"
+              className="button secondary"
+              disabled={!parsed?.ok || saveWrite.busy !== null}
+              onClick={() => {
+                const nextPairs = Object.fromEntries(
+                  Object.entries(form.pairs).map(([k, p]) => [k, p.enabled ? { ...p, adaptive: true } : p]),
+                );
+                void saveConfig({ ...form, pairs: nextPairs }, '已为全部已启用配对开启自适应参数');
+              }}
+            >
+              已启用配对全开自适应
+            </button>
+          ) : null}
         </div>
       </div>
 
@@ -423,7 +439,7 @@ export function VarLighterMaker({
               <tr>
                 <th>配对（Binance 参考）</th>
                 <th>Growth / 净费率</th>
-                <th>基差 E-B / L-B</th>
+                <th>基差 E-B / L-B · E-L</th>
                 <th>预测公允 · 买/卖报</th>
                 <th>边际 bps</th>
                 <th>状态 / 阻塞</th>
@@ -434,6 +450,7 @@ export function VarLighterMaker({
                 const pairCfg = form.pairs[cand.pairKey];
                 const isSelected = cand.pairKey === selectedKey;
                 const enabled = pairCfg?.enabled ?? cand.config.enabled;
+                const adaptiveOn = pairCfg?.adaptive ?? cand.config.adaptive;
                 return (
                   <tr
                     key={cand.pairKey}
@@ -457,7 +474,9 @@ export function VarLighterMaker({
                     <td>
                       <div className="vl-maker-stack">
                         <span>{cand.basisEbBps.toFixed(2)} / {cand.basisLbBps.toFixed(2)} bps</span>
-                        <small className="vl-dim">OFI {cand.ofi !== null ? cand.ofi.toFixed(2) : '—'}</small>
+                        <small className="vl-dim">
+                          E-L {formatSignedBps(cand.basisElBps, 2)} · OFI {cand.ofi !== null ? cand.ofi.toFixed(2) : '—'}
+                        </small>
                       </div>
                     </td>
                     <td>
@@ -474,7 +493,14 @@ export function VarLighterMaker({
                     </td>
                     <td>
                       <div className="vl-maker-stack">
-                        <Badge tone={enabled ? 'ok' : ''}>{enabled ? '已启用' : '未启用'}</Badge>
+                        <div className="vl-maker-badges">
+                          <Badge tone={enabled ? 'ok' : ''}>{enabled ? '已启用' : '未启用'}</Badge>
+                          {adaptiveOn ? (
+                            <Badge tone={cand.adaptive?.enabled && cand.adaptive?.ready ? 'info' : 'warn'}>
+                              {!cand.adaptive?.enabled ? '待保存' : cand.adaptive.ready ? '自适应' : '预热中'}
+                            </Badge>
+                          ) : null}
+                        </div>
                         {cand.blocker ? <small className="vl-down">{cand.blocker}</small> : null}
                       </div>
                     </td>
@@ -491,41 +517,97 @@ export function VarLighterMaker({
               <div>
                 <h3 className="vl-maker-subhead">{selectedCandidate.pairKey}</h3>
                 <p className="vl-note">
-                  Binance：{selectedCandidate.binanceSymbol ?? '未映射'} · 往返净费 {selectedCandidate.roundTripNetFeeBps !== null ? `${selectedCandidate.roundTripNetFeeBps.toFixed(2)} bps` : '—'}
+                  Binance：{selectedCandidate.binanceSymbol ?? '未映射'} · 往返净费 {selectedCandidate.roundTripNetFeeBps !== null ? `${selectedCandidate.roundTripNetFeeBps.toFixed(2)} bps` : '—'} · 结构基差 E-L {formatSignedBps(selectedCandidate.basisElBps, 2)}
                 </p>
               </div>
-              <label className="vl-check vl-scalp-toggle">
-                <input
-                  type="checkbox"
-                  checked={selectedPairForm.enabled}
-                  onChange={e => updateForm(f => ({
-                    ...f,
-                    pairs: { ...f.pairs, [selectedKey]: { ...f.pairs[selectedKey]!, enabled: e.target.checked } },
-                  }))}
-                />
-                启用该配对
-              </label>
-            </div>
-            <div className="vl-fields">
-              {(Object.entries(MAKER_PAIR_RANGES) as [MakerPairNumericKey, readonly [number, number, boolean, string]][]).map(([k, [min, max, _int, label]]) => (
-                <label key={k} className="vl-field">
-                  <span>{label}</span>
+              <div className="vl-maker-toggles">
+                <label className="vl-check vl-scalp-toggle">
                   <input
-                    type="text"
-                    inputMode="decimal"
-                    value={selectedPairForm[k]}
+                    type="checkbox"
+                    checked={selectedPairForm.enabled}
                     onChange={e => updateForm(f => ({
                       ...f,
-                      pairs: {
-                        ...f.pairs,
-                        [selectedKey]: { ...f.pairs[selectedKey]!, [k]: e.target.value },
-                      },
+                      pairs: { ...f.pairs, [selectedKey]: { ...f.pairs[selectedKey]!, enabled: e.target.checked } },
                     }))}
-                    aria-label={`${selectedKey} ${label}`}
-                    title={`范围 ${min} ~ ${max}`}
                   />
+                  启用该配对
                 </label>
-              ))}
+                <label className="vl-check vl-scalp-toggle">
+                  <input
+                    type="checkbox"
+                    checked={selectedPairForm.adaptive}
+                    aria-label={`${selectedKey} 自适应参数`}
+                    onChange={e => updateForm(f => ({
+                      ...f,
+                      pairs: { ...f.pairs, [selectedKey]: { ...f.pairs[selectedKey]!, adaptive: e.target.checked } },
+                    }))}
+                  />
+                  自适应参数
+                </label>
+              </div>
+            </div>
+            {selectedPairForm.adaptive ? (
+              <div className="vl-maker-adaptive-box" aria-label="自适应参数实时诊断">
+                <div className="vl-maker-adaptive-head">
+                  <strong>
+                    {!selectedCandidate.adaptive?.enabled
+                      ? '已勾选自适应参数，点击「保存当前修改」后由系统按 5s 滚动 EMA 接管'
+                      : selectedCandidate.adaptive.ready
+                        ? '自适应参数生效中（每 5s 滚动 EMA 平滑）'
+                        : `自适应预热中（${selectedCandidate.adaptive.samples}/${selectedCandidate.adaptive.minSamples} 样本，暂沿用手动参数）`}
+                  </strong>
+                  {selectedCandidate.adaptive?.inputs ? (
+                    <small className="vl-dim">
+                      跳动 {selectedCandidate.adaptive.inputs.tickBps.toFixed(2)} bps · 点差 E {selectedCandidate.adaptive.inputs.spreadEBps.toFixed(2)} / L {selectedCandidate.adaptive.inputs.spreadLBps.toFixed(2)} bps · 波动 {selectedCandidate.adaptive.inputs.binanceVolBps.toFixed(2)} bps
+                    </small>
+                  ) : null}
+                </div>
+                {selectedCandidate.adaptive?.enabled && selectedCandidate.adaptive.reasons?.length ? (
+                  <ul className="vl-maker-adaptive-reasons">
+                    {selectedCandidate.adaptive.reasons.map((r, idx) => <li key={idx}>{r}</li>)}
+                  </ul>
+                ) : null}
+                <p className="vl-note">
+                  带「生效」提示的 11 项参数由自适应实时接管；下方输入框保留你的手动配置，关闭自适应后立即恢复。名义金额、止损与最大持仓等风控项始终保持手动。
+                </p>
+              </div>
+            ) : null}
+            <div className="vl-fields">
+              {(Object.entries(MAKER_PAIR_RANGES) as [MakerPairNumericKey, readonly [number, number, boolean, string]][]).map(([k, [min, max, _int, label]]) => {
+                const isManaged = selectedPairForm.adaptive && MAKER_ADAPTIVE_MANAGED_SET.has(k);
+                const adaptiveActive = Boolean(selectedCandidate.adaptive?.enabled && selectedCandidate.adaptive?.ready);
+                const effVal = selectedCandidate.adaptive?.effective?.[k];
+                return (
+                  <label key={k} className={isManaged ? 'vl-field vl-maker-field-managed' : 'vl-field'}>
+                    <span className="vl-maker-field-label">
+                      <span>{label}</span>
+                      {isManaged ? (
+                        <small className="vl-maker-eff-hint">
+                          {adaptiveActive && effVal !== undefined
+                            ? `生效 ${effVal}`
+                            : selectedCandidate.adaptive?.enabled
+                              ? '预热中'
+                              : '待保存'}
+                        </small>
+                      ) : null}
+                    </span>
+                    <input
+                      type="text"
+                      inputMode="decimal"
+                      value={selectedPairForm[k]}
+                      onChange={e => updateForm(f => ({
+                        ...f,
+                        pairs: {
+                          ...f.pairs,
+                          [selectedKey]: { ...f.pairs[selectedKey]!, [k]: e.target.value },
+                        },
+                      }))}
+                      aria-label={`${selectedKey} ${label}`}
+                      title={`范围 ${min} ~ ${max}`}
+                    />
+                  </label>
+                );
+              })}
             </div>
             <div className="vl-actions">
               <button

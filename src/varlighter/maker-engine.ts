@@ -13,7 +13,7 @@ import {
 } from './entropy-cost.ts';
 import type { DepthSnapshot, HyperliquidStream, LiveStream } from './feeds.ts';
 import { createMakerPaperSimulator, type MakerPairMarketContext } from './maker-paper.ts';
-import { computeEntropyLagMs, evaluateMakerSignal, vwapByQty } from './maker-signal.ts';
+import { computeEntropyLagMs, effectiveFreshAt, evaluateMakerSignal, vwapByQty } from './maker-signal.ts';
 import {
   DEFAULT_MAKER_PAIR,
   MAKER_ACTIVE_KEY,
@@ -613,10 +613,20 @@ export function createMakerEngine(options: MakerEngineOptions) {
       const hedgeMid = lighterBid && lighterAsk ? (lighterBid + lighterAsk) / 2 : null;
       const binanceMicro = ctx.binanceFeature?.microB ?? null;
 
-      if (entMid !== null && hedgeMid !== null && binanceMicro !== null) {
-        sim.updateBasis(entry.pairKey, t, entMid, hedgeMid, binanceMicro);
+      const maxAgeMs = cfg.limits.maxQuoteAgeSec * 1_000;
+      const bFresh = Boolean(ctx.binanceFeature && t - effectiveFreshAt(ctx.binanceFeature.at, ctx.binanceStreamAliveAt, t) <= maxAgeMs);
+      const entFreshMid = ctx.entropyDepth && t - effectiveFreshAt(ctx.entropyDepth.at, ctx.entropyStreamAliveAt, t) <= maxAgeMs
+        ? (ctx.entropyDepth.bid + ctx.entropyDepth.ask) / 2
+        : null;
+      const hedgeFreshMid = ctx.lighterDepth && t - effectiveFreshAt(ctx.lighterDepth.at, ctx.lighterStreamAliveAt, t) <= maxAgeMs
+        ? (ctx.lighterDepth.bid + ctx.lighterDepth.ask) / 2
+        : null;
+      if (bFresh && ctx.binanceFeature) {
+        sim.updateBasis(entry.pairKey, t, entFreshMid, hedgeFreshMid, ctx.binanceFeature.microB);
       }
       const basis = sim.basisOf(entry.pairKey);
+      const adaptive = sim.adaptiveOf(entry.pairKey, t, ctx);
+      const effectiveCfg = adaptive.effective;
 
       let identityMismatch = false;
       if (entMid !== null && binanceMicro !== null && Math.abs(binanceMicro - entMid) / Math.min(binanceMicro, entMid) * 10_000 > IDENTITY_MAX_GAP_BPS) {
@@ -636,7 +646,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
       const evalRes = ctx.entropyDepth && ctx.lighterDepth && ctx.binanceFeature
         ? evaluateMakerSignal({
             now: t,
-            params: pCfg,
+            params: effectiveCfg,
             maxQuoteAgeMs: cfg.limits.maxQuoteAgeSec * 1_000,
             maxEntropyLagMs: cfg.limits.maxEntropyLagMs,
             binance: ctx.binanceFeature,
@@ -648,6 +658,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
             lighterDepth: ctx.lighterDepth,
             lighterStreamAliveAt: ctx.lighterStreamAliveAt,
             basisEbBps: basis.basisEbBps,
+            basisElBps: basis.basisElBps,
             entropySpec: ctx.entropySpec,
             lighterSpec: ctx.lighterSpec,
             entropyMakerNetFeeBps: ctx.entropyMakerFee.netFeeBps,
@@ -707,6 +718,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
         entropyLagMs: entLagMs,
         basisEbBps: basis.basisEbBps,
         basisLbBps: basis.basisLbBps,
+        basisElBps: basis.basisElBps,
         ofi: ctx.binanceFeature?.ofiScore ?? null,
         predFairE: evalRes?.predFairE ?? null,
         quoteBuyPx: evalRes?.buyQuote?.quotePrice ?? null,
@@ -714,6 +726,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
         buyEdgeBps: evalRes?.buyQuote?.expectedEdgeBps ?? null,
         sellEdgeBps: evalRes?.sellQuote?.expectedEdgeBps ?? null,
         config: pCfg,
+        adaptive,
         blocker,
       });
     }
@@ -787,7 +800,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
       positions: sim.activePositions(),
       activeOrders: sim.activeOrders().map(({
         hedgeVenue: _hv, entropySymbol: _es, hedgeSide: _hs, placeEffectiveAt: _pe, cancelEffectiveAt: _ce,
-        cumConsumedAtPx: _cc, lastLevelSzAtPx: _ls, priceDecimalsE: _pd,
+        cumConsumedAtPx: _cc, lastLevelSzAtPx: _ls, seenSameSideAtPx: _ss, priceDecimalsE: _pd,
         entropyGrossFeeBps: _eg, entropyRebateRate: _er, entropyNetFeeBps: _en, lighterTakerFeeBps: _lt,
         ...rec
       }) => rec),

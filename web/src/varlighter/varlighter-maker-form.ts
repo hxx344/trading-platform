@@ -41,7 +41,24 @@ export const DEFAULT_MAKER_TELEMETRY_HOURS: MakerTelemetryHours = 24;
 
 export type MakerLimitNumericKey = Exclude<keyof MakerLimits, 'requireGrowthMode'>;
 export type MakerPaperNumericKey = Exclude<keyof MakerPaperParams, 'strictness'>;
-export type MakerPairNumericKey = Exclude<keyof MakerPairParams, 'enabled'>;
+export type MakerPairNumericKey = Exclude<keyof MakerPairParams, 'enabled' | 'adaptive'>;
+
+/** 与 src/varlighter/maker-types.ts 的 MAKER_ADAPTIVE_MANAGED_KEYS 保持一致。 */
+export const MAKER_ADAPTIVE_MANAGED_KEYS = [
+  'minEdgeBps',
+  'exitEdgeBps',
+  'safetySkewBps',
+  'minQuoteOffsetBps',
+  'maxQuoteOffsetBps',
+  'requoteDriftBps',
+  'minQuoteLifeMs',
+  'toxicMoveBps',
+  'toxicOfiThreshold',
+  'toxicCooldownMs',
+  'kOfiBps',
+] as const;
+
+export const MAKER_ADAPTIVE_MANAGED_SET = new Set<string>(MAKER_ADAPTIVE_MANAGED_KEYS);
 
 /** 与 src/varlighter/maker-types.ts 的 MAKER_LIMIT_RANGES 保持一致。 */
 export const MAKER_LIMIT_RANGES: Record<MakerLimitNumericKey, readonly [number, number, boolean, string]> = {
@@ -83,7 +100,7 @@ export const MAKER_PAIR_RANGES: Record<MakerPairNumericKey, readonly [number, nu
 
 export type MakerLimitsForm = Record<MakerLimitNumericKey, string> & { requireGrowthMode: boolean };
 export type MakerPaperForm = Record<MakerPaperNumericKey, string> & { strictness: MakerPaperStrictness };
-export type MakerPairForm = Record<MakerPairNumericKey, string> & { enabled: boolean };
+export type MakerPairForm = Record<MakerPairNumericKey, string> & { enabled: boolean; adaptive: boolean };
 
 export interface MakerConfigForm {
   on: boolean;
@@ -181,6 +198,7 @@ export function paperToForm(paper: MakerPaperParams): MakerPaperForm {
 export function pairParamsToForm(params: MakerPairParams): MakerPairForm {
   return {
     enabled: params.enabled,
+    adaptive: Boolean(params.adaptive),
     notionalUsd: String(params.notionalUsd),
     minEdgeBps: String(params.minEdgeBps),
     exitEdgeBps: String(params.exitEdgeBps),
@@ -251,7 +269,7 @@ export function parseMakerConfigForm(form: MakerConfigForm): Parsed<MakerConfig>
 
   const pairsOut: Record<string, MakerPairParams> = {};
   for (const [pairKey, pairForm] of Object.entries(form.pairs)) {
-    const pOut = { enabled: pairForm.enabled } as Record<string, unknown>;
+    const pOut = { enabled: pairForm.enabled, adaptive: pairForm.adaptive } as Record<string, unknown>;
     for (const [field, range] of Object.entries(MAKER_PAIR_RANGES) as [MakerPairNumericKey, readonly [number, number, boolean, string]][]) {
       const res = parseRangeTuple(pairForm[field], range, `${pairKey} `);
       if (!res.ok) return res;

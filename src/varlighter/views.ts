@@ -26,6 +26,7 @@ import type { LiveKeysView } from './livekeys.ts';
 import type { RegimeStats } from './stats.ts';
 import type { AutoParams, ClosedTrade, Direction, GlobalParams, Position, SymbolParams } from './strategy.ts';
 import type {
+  MakerAdaptiveSnapshot,
   MakerConfig,
   MakerFunnelStats,
   MakerHedgeSlipDist,
@@ -1172,6 +1173,7 @@ export interface MakerCandidateView {
   entropyLagMs: number | null;
   basisEbBps: number;
   basisLbBps: number;
+  basisElBps: number;
   ofi: number | null;
   predFairE: number | null;
   quoteBuyPx: number | null;
@@ -1179,6 +1181,7 @@ export interface MakerCandidateView {
   buyEdgeBps: number | null;
   sellEdgeBps: number | null;
   config: MakerPairParams;
+  adaptive: MakerAdaptiveSnapshot;
   blocker: string | null;
 }
 

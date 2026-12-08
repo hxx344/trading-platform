@@ -115,6 +115,7 @@ export function computeBinanceFeatures(
   let longRef = latest;
   let sumOfi = 0;
   let sumDepth = 0;
+  let shortTransitions = 0;
 
   for (let i = samples.length - 1; i >= 0; i--) {
     const item = samples[i]!;
@@ -122,6 +123,7 @@ export function computeBinanceFeatures(
       shortRef = item;
       sumOfi += item.ofiDelta;
       sumDepth += item.depthVol;
+      if (i > 0) shortTransitions++;
     }
     if (item.at >= longStart) {
       longRef = item;
@@ -132,7 +134,9 @@ export function computeBinanceFeatures(
 
   const velShortBps = shortRef.micro > 0 ? ((latest.micro - shortRef.micro) / shortRef.micro) * 10_000 : 0;
   const velLongBps = longRef.micro > 0 ? ((latest.micro - longRef.micro) / longRef.micro) * 10_000 : 0;
-  const ofiScore = sumDepth > 0 ? Math.max(-1, Math.min(1, sumOfi / sumDepth)) : 0;
+  // 少样本防脉冲衰减：短窗内 1~3 次跳变按 shortTransitions/4 收缩，避免 1-tick 噪点打满 ±1.0 误触毒流撤单。
+  const sampleScale = Math.min(1, shortTransitions / 4);
+  const ofiScore = sumDepth > 0 ? Math.max(-1, Math.min(1, (sumOfi / sumDepth) * sampleScale)) : 0;
 
   return {
     at: latest.at,
@@ -162,6 +166,8 @@ export function computeDepthImbalance(snapshot: Pick<DepthSnapshot, 'bids' | 'as
 export class BasisDecompositionTracker {
   basisEbBps = 0;
   basisLbBps = 0;
+  ebCount = 0;
+  lbCount = 0;
   private lastEbAt: number | null = null;
   private lastLbAt: number | null = null;
   private readonly halfLifeMs: number;
@@ -173,6 +179,7 @@ export class BasisDecompositionTracker {
   updateEntropy(at: number, midE: number, microB: number): number {
     if (!(midE > 0 && microB > 0)) return this.basisEbBps;
     const rawBps = ((midE - microB) / microB) * 10_000;
+    this.ebCount++;
     if (this.lastEbAt === null || at <= this.lastEbAt) {
       if (this.lastEbAt === null) this.basisEbBps = rawBps;
       this.lastEbAt = Math.max(this.lastEbAt ?? at, at);
@@ -187,6 +194,7 @@ export class BasisDecompositionTracker {
   updateLighter(at: number, midL: number, microB: number): number {
     if (!(midL > 0 && microB > 0)) return this.basisLbBps;
     const rawBps = ((midL - microB) / microB) * 10_000;
+    this.lbCount++;
     if (this.lastLbAt === null || at <= this.lastLbAt) {
       if (this.lastLbAt === null) this.basisLbBps = rawBps;
       this.lastLbAt = Math.max(this.lastLbAt ?? at, at);
@@ -196,6 +204,14 @@ export class BasisDecompositionTracker {
     this.basisLbBps += alpha * (rawBps - this.basisLbBps);
     this.lastLbAt = at;
     return this.basisLbBps;
+  }
+
+  /** 跨所结构基差 basisEL = basisEb - basisLb（双腿均预热满 minSamples 笔后生效并限幅防冷启动毛刺）。 */
+  effectiveBasisElBps(minSamples = 5, maxAbsBps = 30): number {
+    if (this.ebCount < minSamples || this.lbCount < minSamples) return 0;
+    const raw = this.basisEbBps - this.basisLbBps;
+    if (!Number.isFinite(raw)) return 0;
+    return Math.max(-maxAbsBps, Math.min(maxAbsBps, raw));
   }
 }
 
@@ -307,6 +323,8 @@ export interface MakerSignalInput {
   /** Lighter 行情流当前连接段存活证明时刻（可选；避免 order_book 盘口不变时被误判过期，断流仍 fail-closed）。 */
   lighterStreamAliveAt?: number | null;
   basisEbBps: number;
+  /** 跨所结构基差（basisEb - basisLb，单位 bps，默认 0）。开平仓对称计入 hedgeFloor/hedgeCeil 与 expectedEdgeBps。 */
+  basisElBps?: number;
   entropySpec: MarketSpec;
   lighterSpec: MarketSpec;
   /** Entropy Maker 净费率（bps，含 130% 返佣时可为负值）。 */
@@ -384,13 +402,20 @@ export interface MakerSignalEvaluation {
   globalCancelReason: string | null;
 }
 
+export function computeToxicFairBufferBps(params: Pick<MakerPairParams, 'safetySkewBps'>, tickBps = 0): number {
+  const safeTick = Number.isFinite(tickBps) && tickBps > 0 ? tickBps : 0;
+  return Math.max(0.3, Math.min(5.0, Math.max(0.5, 0.5 * safeTick, 0.5 * params.safetySkewBps)));
+}
+
 export function checkToxicCancelForOrder(
   side: MakerSide,
   quotePrice: number,
   predFairE: number,
   binance: BinanceFeatureSnapshot,
   params: MakerPairParams,
+  fairBufferBps?: number,
 ): MakerToxicCheck {
+  const buf = Math.max(0, Math.min(5.0, fairBufferBps !== undefined && Number.isFinite(fairBufferBps) ? fairBufferBps : computeToxicFairBufferBps(params)));
   if (side === 'buy') {
     if (binance.velShortBps <= -params.toxicMoveBps) {
       return { toxic: true, reason: `Binance 急跌 ${binance.velShortBps.toFixed(1)} bps 触发毒流撤买` };
@@ -398,8 +423,9 @@ export function checkToxicCancelForOrder(
     if (binance.ofiScore <= -params.toxicOfiThreshold) {
       return { toxic: true, reason: `Binance 卖压 OFI ${binance.ofiScore.toFixed(2)} 触发毒流撤买` };
     }
-    if (predFairE < quotePrice) {
-      return { toxic: true, reason: `预测公允价 ${predFairE.toPrecision(6)} 跌破买挂 ${quotePrice}` };
+    const triggerBuy = quotePrice * (1 - buf / 10_000);
+    if (predFairE < triggerBuy) {
+      return { toxic: true, reason: `预测公允价 ${predFairE.toPrecision(6)} 跌破买挂 ${quotePrice}（缓冲 ${buf.toFixed(2)} bps）` };
     }
   } else {
     if (binance.velShortBps >= params.toxicMoveBps) {
@@ -408,8 +434,9 @@ export function checkToxicCancelForOrder(
     if (binance.ofiScore >= params.toxicOfiThreshold) {
       return { toxic: true, reason: `Binance 买压 OFI +${binance.ofiScore.toFixed(2)} 触发毒流撤卖` };
     }
-    if (predFairE > quotePrice) {
-      return { toxic: true, reason: `预测公允价 ${predFairE.toPrecision(6)} 突破卖挂 ${quotePrice}` };
+    const triggerSell = quotePrice * (1 + buf / 10_000);
+    if (predFairE > triggerSell) {
+      return { toxic: true, reason: `预测公允价 ${predFairE.toPrecision(6)} 突破卖挂 ${quotePrice}（缓冲 ${buf.toFixed(2)} bps）` };
     }
   }
   return { toxic: false, reason: null };
@@ -422,12 +449,18 @@ export function shouldRequote(
   now: number,
   params: MakerPairParams,
   priceDecimals: number,
+  book?: { bidE: number; askE: number } | null,
 ): boolean {
   if (now - restingAt < params.minQuoteLifeMs) return false;
   const tick = hyperliquidTickAt(activePrice, priceDecimals);
   if (Math.abs(targetPrice - activePrice) < tick * 0.9) return false;
+  const tickBps = activePrice > 0 ? (tick / activePrice) * 10_000 : 0;
+  const spreadBps = book && book.bidE > 0 && book.askE >= book.bidE
+    ? ((book.askE - book.bidE) / ((book.bidE + book.askE) / 2)) * 10_000
+    : 0;
+  const effectiveDriftBps = Math.max(params.requoteDriftBps, 1.5 * tickBps, 0.35 * spreadBps);
   const driftBps = Math.abs(targetPrice - activePrice) / activePrice * 10_000;
-  return driftBps >= params.requoteDriftBps;
+  return driftBps >= effectiveDriftBps;
 }
 
 export function evaluateMakerSignal(input: MakerSignalInput): MakerSignalEvaluation {
@@ -492,7 +525,13 @@ export function evaluateMakerSignal(input: MakerSignalInput): MakerSignalEvaluat
   const edgeBps = input.openPosition ? params.exitEdgeBps : params.minEdgeBps;
   const priceDecimalsE = entropySpec.priceDecimals ?? 4;
   const tickE = hyperliquidTickAt(midE, priceDecimalsE);
+  const tickBps = midE > 0 ? (tickE / midE) * 10_000 : 0;
+  const fairBufferBps = computeToxicFairBufferBps(params, tickBps);
   const netCostBps = input.entropyMakerNetFeeBps + input.lighterTakerFeeBps;
+  const basisElBps = typeof input.basisElBps === 'number' && Number.isFinite(input.basisElBps)
+    ? Math.max(-30, Math.min(30, input.basisElBps))
+    : 0;
+  const basisElFactor = 1 + basisElBps / 10_000;
 
   const evalSide = (side: MakerSide): { quote: MakerQuoteCandidate | null; reject: string | null } => {
     if (input.openPosition) {
@@ -502,9 +541,11 @@ export function evaluateMakerSignal(input: MakerSignalInput): MakerSignalEvaluat
     const role: 'open' | 'close' = input.openPosition ? 'close' : 'open';
 
     if (side === 'buy') {
-      // 在 Entropy 买一侧挂买单，成后将在 Lighter 卖出对冲（吃 Lighter 买盘 vwapSellL）
+      // 在 Entropy 买一侧挂买单，成后将在 Lighter 卖出对冲（吃 Lighter 买盘 vwapSellL）；
+      // 扣除/计入跨所结构基差 basisEL，使双腿静态偏移在完整开平仓周期内对称抵消，同时保留未调整 vwapSellL 作为真实对冲滑点基准。
       if (vwapSellL === null) return { quote: null, reject: 'Lighter 买盘深度不足以对冲' };
-      const hedgeFloor = vwapSellL * (1 - (edgeBps + netCostBps) / 10_000);
+      const adjVwapSellL = vwapSellL * basisElFactor;
+      const hedgeFloor = adjVwapSellL * (1 - (edgeBps + netCostBps) / 10_000);
       const fairFloor = predFairE * (1 - params.safetySkewBps / 10_000);
       const bookCeiling = askE - tickE;
       const rawTarget = Math.min(bookCeiling, hedgeFloor, fairFloor);
@@ -519,10 +560,10 @@ export function evaluateMakerSignal(input: MakerSignalInput): MakerSignalEvaluat
       if (offsetFromSameBps > params.maxQuoteOffsetBps) {
         return { quote: null, reject: `买挂距买一 ${offsetFromSameBps.toFixed(2)} bps > 最大偏移 ${params.maxQuoteOffsetBps}` };
       }
-      const toxic = checkToxicCancelForOrder('buy', quotePrice, predFairE, binance, params);
+      const toxic = checkToxicCancelForOrder('buy', quotePrice, predFairE, binance, params, fairBufferBps);
       if (toxic.toxic) return { quote: null, reject: toxic.reason };
 
-      const expectedEdgeBps = ((vwapSellL - quotePrice) / vwapSellL) * 10_000 - netCostBps;
+      const expectedEdgeBps = ((adjVwapSellL - quotePrice) / adjVwapSellL) * 10_000 - netCostBps;
       return {
         quote: { side, role, qty, quotePrice, hedgeExpectedPx: vwapSellL, expectedEdgeBps, offsetFromOppositeBps, offsetFromSameBps },
         reject: null,
@@ -531,7 +572,8 @@ export function evaluateMakerSignal(input: MakerSignalInput): MakerSignalEvaluat
 
     // 在 Entropy 卖一侧挂卖单，成后将在 Lighter 买入对冲（吃 Lighter 卖盘 vwapBuyL）
     if (vwapBuyL === null) return { quote: null, reject: 'Lighter 卖盘深度不足以对冲' };
-    const hedgeCeil = vwapBuyL * (1 + (edgeBps + netCostBps) / 10_000);
+    const adjVwapBuyL = vwapBuyL * basisElFactor;
+    const hedgeCeil = adjVwapBuyL * (1 + (edgeBps + netCostBps) / 10_000);
     const fairCeil = predFairE * (1 + params.safetySkewBps / 10_000);
     const bookFloor = bidE + tickE;
     const rawTarget = Math.max(bookFloor, hedgeCeil, fairCeil);
@@ -546,10 +588,10 @@ export function evaluateMakerSignal(input: MakerSignalInput): MakerSignalEvaluat
     if (offsetFromSameBps > params.maxQuoteOffsetBps) {
       return { quote: null, reject: `卖挂距卖一 ${offsetFromSameBps.toFixed(2)} bps > 最大偏移 ${params.maxQuoteOffsetBps}` };
     }
-    const toxic = checkToxicCancelForOrder('sell', quotePrice, predFairE, binance, params);
+    const toxic = checkToxicCancelForOrder('sell', quotePrice, predFairE, binance, params, fairBufferBps);
     if (toxic.toxic) return { quote: null, reject: toxic.reason };
 
-    const expectedEdgeBps = ((quotePrice - vwapBuyL) / vwapBuyL) * 10_000 - netCostBps;
+    const expectedEdgeBps = ((quotePrice - adjVwapBuyL) / adjVwapBuyL) * 10_000 - netCostBps;
     return {
       quote: { side, role, qty, quotePrice, hedgeExpectedPx: vwapBuyL, expectedEdgeBps, offsetFromOppositeBps, offsetFromSameBps },
       reject: null,

@@ -903,6 +903,8 @@ export interface ArbCandidateView {
   openClips: number;
   openNotionalUsd: number;
   openDirection: Direction | null;
+  netNotionalUsd?: number;
+  invAddBps?: number;
   gate: GateView | null;
 }
 

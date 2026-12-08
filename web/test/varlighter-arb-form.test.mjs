@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { ARB_CONFIG_RANGES, ARB_MAX_PAIRS, DEFAULT_ARB_CONFIG, readArbConfig } from '../../src/varlighter/arb-adaptive.ts';
 import {
   ARB_ADVANCED_KEYS, ARB_GUARDIAN_KEYS, ARB_INVENTORY_MODE_OPTIONS, ARB_NUMBER_FIELDS, ARB_OPEN_MODE_OPTIONS, ARB_PROFILE_OPTIONS,
+  KUANGE_IO_XYZ_PRESET_NOTE, applyKuangeIoXyzPreset,
   arbConfigForm, arbFieldErrors, arbFundingCarryBpsPerHour, arbLimitConflicts, arbVisibleFields, followServerArbForm, growthModeLabel,
   hasArbErrorsIn, parseArbConfigForm, sameArbForm, sortArbCandidates,
 } from '../src/varlighter/varlighter-arb-form.ts';
@@ -43,7 +44,7 @@ test('adaptive arb form parsing, bounds and relation validation', () => {
     assert.equal(parsed.value.guardianIntervalSec, 20);
     assert.equal('pairs' in parsed.value, false);
   }
-  assert.equal(ARB_PROFILE_OPTIONS.map(o => o.value).join(','), 'standard,thin_edge');
+  assert.equal(ARB_PROFILE_OPTIONS.map(o => o.value).join(','), 'standard,thin_edge,l2_band');
   assert.equal(ARB_INVENTORY_MODE_OPTIONS.map(o => o.value).join(','), 'discrete,rolling');
 
   const badGuardianRel = parseArbConfigForm({ ...form, guardianTriggerPct: '70', guardianRecoverPct: '70' });
@@ -72,7 +73,10 @@ test('adaptive arb form parsing, bounds and relation validation', () => {
   for (const field of ARB_NUMBER_FIELDS) {
     const [beMin, beMax] = ARB_CONFIG_RANGES[field.key];
     assert.deepEqual([field.min, field.max], [beMin, beMax], `${field.key} 前后端上下界一致`);
-    for (const badVal of ['', 'NaN', 'Infinity', String(field.min - 1), String(field.max + 1)]) {
+    const badInputs = field.optional
+      ? ['NaN', 'Infinity', String(field.min - 1), String(field.max + 1)]
+      : ['', 'NaN', 'Infinity', String(field.min - 1), String(field.max + 1)];
+    for (const badVal of badInputs) {
       const badForm = { ...form, [field.key]: badVal };
       const res = parseArbConfigForm(badForm);
       assert.equal(res.ok, false, `${field.key}=${badVal} 应被拒绝`);
@@ -117,15 +121,18 @@ test('adaptive arb L089 dirty draft guard and candidate helpers', () => {
   assert.deepEqual(sortArbCandidates(rows, '', 'selected').map(r => r.key), ['xyz:NVDA|entropy:NVDA']);
   assert.deepEqual(sortArbCandidates(rows, '', 'selected', false).map(r => r.key), [], 'arbEnabled=false 时不展示休眠入选');
   assert.deepEqual(sortArbCandidates(rows, 'gold', 'xyz').map(r => r.key), ['xyz:GOLD|entropy:GOLD']);
-  assert.equal(ARB_NUMBER_FIELDS.length, 17);
+  assert.equal(ARB_NUMBER_FIELDS.length, 23);
 
-  // 分组显示（顺序模式隐藏 IOC 滑点）与实盘上限冲突提醒
+  // 分组显示（顺序模式隐藏 IOC 滑点、l2_band 显示 L2 组并保留 wide_ioc 滑点）与实盘上限冲突提醒
   const parallelFields = arbVisibleFields('parallel_ioc');
   const seqFields = arbVisibleFields('sequential');
+  const l2Fields = arbVisibleFields('sequential', undefined, 'l2_band');
   const seqErrFields = arbVisibleFields('sequential', { minIocSlippageBps: '最小保护 IOC 滑点须在 2 到 100 之间' });
   const seqCrossErrors = arbFieldErrors({ ...edited, openMode: 'sequential', minIocSlippageBps: '40', maxIocSlippageBps: '20', minEntryBps: '90', maxEntryBps: '80' });
   const seqCrossFields = arbVisibleFields('sequential', seqCrossErrors);
   assert.equal(parallelFields.core.length + parallelFields.advanced.length + parallelFields.guardian.length, 17);
+  assert.equal(l2Fields.l2.length, 6);
+  assert.equal(l2Fields.core.some(f => f.key === 'minIocSlippageBps'), true, 'l2_band 顺序模式下保留 wide_ioc 滑点区间');
   assert.equal(parallelFields.guardian.length, 3);
   assert.equal(seqFields.core.some(f => f.key === 'minIocSlippageBps' || f.key === 'maxIocSlippageBps'), false);
   assert.equal(seqFields.core.length, 5);
@@ -148,4 +155,23 @@ test('adaptive arb L089 dirty draft guard and candidate helpers', () => {
   assert.deepEqual(conflictsSeq, {}, '顺序模式下不报 IOC 滑点截断冲突');
   assert.equal(hasArbErrorsIn({ minEntryBps: 'bad' }, ARB_ADVANCED_KEYS), true);
   assert.equal(hasArbErrorsIn({ clipUsd: 'bad' }, ARB_ADVANCED_KEYS), false);
+
+  // l2_band 可选空轨 + 宽哥保守起步预设校验
+  assert.ok(KUANGE_IO_XYZ_PRESET_NOTE.includes('300'));
+  const kuangeForm = applyKuangeIoXyzPreset(base);
+  const kuangeParsed = parseArbConfigForm(kuangeForm);
+  assert.equal(kuangeParsed.ok, true);
+  if (kuangeParsed.ok) {
+    assert.equal(kuangeParsed.value.profile, 'l2_band');
+    assert.equal(kuangeParsed.value.inventoryMode, 'rolling');
+    assert.equal(kuangeParsed.value.l2HedgeMode, 'wide_ioc');
+    assert.equal(kuangeParsed.value.clipUsd, 300);
+    assert.equal(kuangeParsed.value.maxPairNotionalUsd, 2000);
+    assert.equal(kuangeParsed.value.l2UpperBps, null);
+    assert.equal(kuangeParsed.value.l2LowerBps, null);
+    assert.equal(kuangeParsed.value.requireGrowthMode, true);
+    const verified = readArbConfig({ ...DEFAULT_ARB_CONFIG, ...kuangeParsed.value, l2UpperBps: 3.5 });
+    assert.equal(verified.l2UpperBps, 3.5);
+    assert.equal(verified.l2LowerBps, null);
+  }
 });

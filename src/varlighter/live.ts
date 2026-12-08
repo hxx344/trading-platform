@@ -10,14 +10,14 @@
 import { writeDexChange, type DexCommandWrite } from '../dex/command-write.ts';
 import type { KeyVenue } from '../dex/keys.ts';
 import type { AccountSnapshot } from './accounts.ts';
-import type { ArbInventoryMode, ArbOpenMode } from './arb-adaptive.ts';
+import type { ArbInventoryMode, ArbL2HedgeMode, ArbOpenMode, ArbProfile } from './arb-adaptive.ts';
 import type { EntropyExecStatus } from './entropy-exec.ts';
 import { effectiveBookDepth, type DepthSnapshot } from './feeds.ts';
 import type { LighterPrivateStatus } from './lighter-private.ts';
 import { accountHashOf, effectiveEntropyKey, keyVenueOf, type EntropyKey, type LiveKeys, type LiveKeysStore } from './livekeys.ts';
 import { VENUE_NAMES, hyperliquidCoinOf, isHyperliquidVenue, parsePairKey, type LegInfo, type LiveVenue, type MarketSpec, type PairInfo, type Regime, type Sample } from './model.ts';
 import { cloidOf, scrub, type OrderConfirmSource, type OrderOutcome, type OrderSubmitTransport, type ResolveOutcome, type VenueTrader } from './orders.ts';
-import { floorTo, hedgeBound, limitPrice, orderPlan } from './plan.ts';
+import { floorTo, hedgeBound, limitPrice, orderPlan, type OrderPlan } from './plan.ts';
 import { FIRST_LEG_MISSED_NOTE, createLiveSummary, summaryRowOf } from './live-summary.ts';
 import { pendingVenueOrder, recoverFromAccount, stepOf, validateOrderOutcome } from './live-recovery.ts';
 import { startCommittedOrders } from './live-send.ts';
@@ -110,7 +110,15 @@ export interface LiveLeg {
   /** 开仓时的合约规格与代码：配对后来被移出目录时，平仓仍按它下单。 */ market?: MarketSpec; code?: string;
 }
 /** 多切片控制与归属边界。 */
-export interface ArbClipPolicy { maxClipsPerPair: number; maxPairNotionalUsd: number; clipCooldownMs: number; isArb?: boolean; inventoryMode?: ArbInventoryMode }
+export interface ArbClipPolicy {
+  maxClipsPerPair: number;
+  maxPairNotionalUsd: number;
+  clipCooldownMs: number;
+  isArb?: boolean;
+  inventoryMode?: ArbInventoryMode;
+  profile?: ArbProfile;
+  l2HedgeMode?: ArbL2HedgeMode;
+}
 /** 开仓门槛上下文（来自引擎规则）：用于在提交前与发 A 腿前按最新盘口复算两腿实时价差与预期净利。 */
 export interface LiveEntryCheck { entryBps: number; exitBps: number; stopBps: number; slippageBps: number; minNetBps: number }
 /** 开仓那一刻的策略读数（第 18、19 节）：引擎据此把实盘持仓还原成策略持仓来判断平仓与记录遥测。 */
@@ -125,6 +133,7 @@ export interface LiveStrategy {
   /** 开仓时执行的保证金倍率上限（仅 > 1 时写入，保持 1× 下策略字段与旧版一致）。 */ maxLeverage?: number;
   /** 自动配置的配对：开仓时的出场、止损与最长持有，之后推荐值变了也不动这笔仓。 */ rules?: { exitBps: number; stopBps: number; maxHoldMinutes: number };
   /** 自适应套利切片标记与上限策略（回滚时旧版本忽略）。 */ arb?: boolean; clipPolicy?: ArbClipPolicy;
+  /** L2 穿档轨道模式标记与顺序第二腿宽滑点（回滚时旧版本忽略）。 */ l2Band?: boolean; l2HedgeSlippageBps?: number;
 }
 /** 第二腿的等待窗口（第 23 节）：第一次要发第二腿时建立，之后的重试都在它定下的限价与时限里。 */
 export interface HedgeWindow {
@@ -135,6 +144,8 @@ export interface HedgeWindow {
 export interface LiveSignal {
   direction: Direction; notionalUsd: number; signalAt?: number; check?: LiveEntryCheck;
   openMode?: ArbOpenMode; iocSlippageBps?: number; clipPolicy?: ArbClipPolicy;
+  exactPlan?: { aQty: number; bQty: number; aExpected: number; bExpected: number; notionalUsd: number };
+  l2Band?: boolean;
   strategy: Omit<LiveStrategy, 'notionalUsd'>;
 }
 export interface PendingOrder {
@@ -188,6 +199,8 @@ export interface LivePosition {
   dismissedOrders?: PendingOrder[];
   /** 回补或平仓从什么时候起一直取不到报价（取到就清掉）。 */ waitSince?: number | null;
   closeSignalAt?: number | null;
+  /** 部分滚动减仓本轮累计已平目标（落库保重启一致，升级强平或完成后清除；回滚时旧版忽略此字段）。 */
+  partialClose?: { aTargetExit: number; bTargetExit: number };
   orders?: LiveOrderTelemetry[];
   strategy?: LiveStrategy;
 }
@@ -396,7 +409,23 @@ export function createLiveTrader(deps: LiveDeps) {
     return Boolean(ent && xyz && ent === xyz);
   };
   const isRollingPosition = (position: LivePosition): boolean =>
-    Boolean(deps.isRollingPair?.(position.symbol) ?? (position.strategy?.clipPolicy?.inventoryMode === 'rolling'));
+    Boolean(deps.isRollingPair?.(position.symbol) ?? (position.strategy?.clipPolicy?.inventoryMode === 'rolling' || position.strategy?.clipPolicy?.profile === 'l2_band'));
+  const isL2BandPosition = (position: LivePosition): boolean =>
+    Boolean(position.strategy?.l2Band || position.strategy?.clipPolicy?.profile === 'l2_band');
+  const remainingFrac = (position: LivePosition): number => {
+    if (position.a.qty > 0) return Math.max(0, Math.min(1, remainingOf(position.a) / position.a.qty));
+    if (position.b.qty > 0) return Math.max(0, Math.min(1, remainingOf(position.b) / position.b.qty));
+    return 1;
+  };
+  const clipRemainingNotional = (position: LivePosition): number =>
+    (position.strategy?.notionalUsd ?? position.plan.qty * position.plan.limit) * remainingFrac(position);
+  const closeNeedOf = (position: LivePosition, name: LegName): number => {
+    const rem = remainingOf(position[name]);
+    const target = position.partialClose;
+    if (!target || (position.closeReason !== 'rolling_unwind' && position.closeReason !== 'revert')) return rem;
+    const cap = name === 'a' ? target.aTargetExit : target.bTargetExit;
+    return Math.max(0, Math.min(rem, cap - position[name].exitQty));
+  };
   const staggerUnwindBlock = (position: LivePosition, reason: string): string | null => {
     if ((reason !== 'revert' && reason !== 'rolling_unwind') || !isRollingPosition(position)) return null;
     if ([...active.values()].some(other => other.id !== position.id && other.symbol === position.symbol && other.state === 'closing')) {
@@ -627,6 +656,7 @@ export function createLiveTrader(deps: LiveDeps) {
   function saveCloseTransition(position: LivePosition, mutate: () => void, afterSave?: () => void, command?: DexCommandWrite): void {
     const prevState = position.state, prevReason = position.closeReason, prevSignalAt = position.closeSignalAt;
     const prevTries = position.tries, prevRetryAt = position.retryAt, prevWaitSince = position.waitSince, prevUpdatedAt = position.updatedAt;
+    const prevPartialClose = position.partialClose ? { ...position.partialClose } : undefined;
     mutate();
     try {
       writeDexChange(command, position.id, () => save(position));
@@ -635,6 +665,7 @@ export function createLiveTrader(deps: LiveDeps) {
       position.state = prevState;
       position.closeReason = prevReason;
       if (prevSignalAt === undefined) delete position.closeSignalAt; else position.closeSignalAt = prevSignalAt;
+      if (prevPartialClose === undefined) delete position.partialClose; else position.partialClose = prevPartialClose;
       position.tries = prevTries;
       position.retryAt = prevRetryAt;
       position.waitSince = prevWaitSince;
@@ -664,6 +695,7 @@ export function createLiveTrader(deps: LiveDeps) {
       position.state = 'open';
       position.closeReason = null;
       delete position.closeSignalAt;
+      delete position.partialClose;
       position.tries = 0;
       position.retryAt = 0;
       position.waitSince = null;
@@ -697,13 +729,16 @@ export function createLiveTrader(deps: LiveDeps) {
         : position.strategy?.arb && (reason === 'revert' || reason === 'rolling_unwind')
           ? ARB_REVERT_MIN_COOLDOWN_MS
           : MIN_COOLDOWN_MS;
-      const duration = reason === 'not_filled' ? Math.max(5_000, execSettings.notFilledCooldownSec * 1_000)
+      const duration = reason === 'not_filled'
+        ? (isL2BandPosition(position)
+          ? Math.max(1_000, position.strategy?.clipPolicy?.clipCooldownMs ?? (deps.cooldownMs?.(position.symbol, reason) ?? 1_000))
+          : Math.max(5_000, execSettings.notFilledCooldownSec * 1_000))
         : Math.max(minCooldown, deps.cooldownMs?.(position.symbol, reason) ?? 0);
       position.finishPending = { reason, note: note || position.note, at: time, cooldownUntil: time + duration };
       position.note = FINISH_WAIT_NOTE;
       unsavedFinishes.add(position);
     }
-    const { finishPending, ...record } = position;
+    const { finishPending, partialClose: _partialClose, ...record } = position;
     const closed: LivePosition = { ...record, state: 'closed', closedAt: finishPending.at, updatedAt: time,
       closeReason: finishPending.reason, note: finishPending.note, netUsd: netOf(position), pending: null, pendingB: null, retryAt: 0 };
     if (reason === 'dismissed') {
@@ -1070,7 +1105,7 @@ export function createLiveTrader(deps: LiveDeps) {
     const allowed = checkOpen(pair, usd, undefined, position, position.strategy?.clipPolicy, position.direction);
     if ('reason' in allowed) return allowed.reason;
     if (allowed.notionalUsd < usd) return '可用余额变化，放弃本次机会';
-    if (position.openMode === 'parallel_ioc') {
+    if (position.openMode === 'parallel_ioc' && !isL2BandPosition(position)) {
       const depthProblem = parallelDepthProblem(
         pair,
         position.direction,
@@ -1086,7 +1121,7 @@ export function createLiveTrader(deps: LiveDeps) {
     return quoteProblem(a, position.a.side, position.plan.limit)
       ?? quoteProblem(b, position.b.side, position.plan.bLimit)
       ?? marketBrakeProblem(position.symbol, a, b, pair[first], first === 'a' ? b : a, position[first].side)
-      ?? (position.strategy?.check ? liveSpreadProblem(a, b, position.ratio, position.direction, position.strategy) : null);
+      ?? (position.strategy?.check && !isL2BandPosition(position) ? liveSpreadProblem(a, b, position.ratio, position.direction, position.strategy) : null);
   }
 
   /** 推进一笔持仓，直到要等（结果未知、没有报价、等重试）或到了稳定状态。 */
@@ -1231,21 +1266,35 @@ export function createLiveTrader(deps: LiveDeps) {
             throw error;
           }
         };
+        const wideIocMode = isL2BandPosition(position) && !parallel && (position.strategy?.clipPolicy?.l2HedgeMode ?? 'wide_ioc') === 'wide_ioc';
         if (position.step === 'b') {
           const window = position.hedge ??= { since: now(), sends: 0 };
           const quote = target >= minHedge ? deps.quote(hedge) : null;
-          if (target >= minHedge && !quote && now() - window.since < waitMs) { waitHedge(); return; }
+          if (!wideIocMode && target >= minHedge && !quote && now() - window.since < waitMs) { waitHedge(); return; }
           if (!quote) {
-            // 第一腿的成交量折不出一笔够最小数量的第二腿，或第二腿到时限仍没有报价：去 settle 回补第一腿。
+            // 第一腿的成交量折不出一笔够最小数量的第二腿，或第二腿到时限（含 wide_ioc 立即保护）仍没有报价：去 settle 回补第一腿。
             window.over = true; position.step = 'settle';
             save(position);
             continue;
           }
           if (window.ref === undefined) { const leadQuote = deps.quote(lead); if (leadQuote) window.ref = leadLeg.side === 'buy' ? leadQuote.bid : leadQuote.ask; }
           const expectedPrice = hedgeLeg.side === 'buy' ? quote.ask : quote.bid;
-          const sentHedge = await sendHedge(target, hedgeLimit(position, leadName, hedge, hedgeLeg.side, expectedPrice), expectedPrice, window, 'b');
+          let limit: number;
+          if (wideIocMode) {
+            const wideSlip = Math.min(settings.limits.slippageBps, position.strategy?.l2HedgeSlippageBps ?? Math.max(25, Math.min(50, settings.limits.slippageBps)));
+            [limit] = limitPrice(hedge, hedgeLeg.side, expectedPrice, wideSlip);
+          } else {
+            limit = hedgeLimit(position, leadName, hedge, hedgeLeg.side, expectedPrice);
+          }
+          const sentHedge = await sendHedge(target, limit, expectedPrice, window, 'b');
           hedgeFailSince.delete(position.id);
           if (!sentHedge) { save(position); return; }
+          if (wideIocMode) {
+            // wide_ioc 一次性发齐第二腿：跳过 hedgeEdgeBps 经济拦截与 3 秒重试等待，有残余 delta 立即转入 reduce-only 平仓。
+            window.over = true;
+            save(position);
+            continue;
+          }
           // 没补齐：隔一个重试间隔再看，不立刻追一笔。
           if (waitMs > 0 && retryable(expectedPrice)) { position.retryAt = now() + retryMs; deps.wake?.(retryMs); }
           continue;
@@ -1254,6 +1303,10 @@ export function createLiveTrader(deps: LiveDeps) {
         const parallelShort = parallel && waitMs > 0 && position.tries === 0 && leadLeg.exitQty === 0 && shortOf() >= minHedge;
         const window = position.hedge ?? (parallelShort ? (position.hedge = { since: now(), sends: 0 }) : undefined);
         if (window && !window.over) {
+          if (wideIocMode && window.sends >= 1) {
+            window.over = true;
+            save(position);
+          } else {
           const short = shortOf();
           let retry = position.tries === 0 && leadLeg.exitQty === 0 && short >= minHedge && now() - window.since < waitMs && window.sends < MAX_HEDGE_SENDS;
           let leadExit: number | null = null;
@@ -1290,6 +1343,7 @@ export function createLiveTrader(deps: LiveDeps) {
           }
           window.over = true;
           save(position);
+          }
         }
         // settle 之二：多出的一腿反向平掉。
         const excess = floorTo(remainingOf(leadLeg) - toLead(remainingOf(hedgeLeg)), lead.market.sizeDecimals ?? 0);
@@ -1337,11 +1391,31 @@ export function createLiveTrader(deps: LiveDeps) {
           || (other.b.venue === position.a.venue && other.b.symbol === position.a.symbol)));
       if (siblingPending) { position.retryAt = now() + 200; deps.wake?.(200); return; }
       // closing：两腿各自只减仓并发平掉（L039：先在单次事务落好两腿待发意图再并发下发）。
-      const remLegs = ([['a', a], ['b', b]] as const).filter(([name, info]) => remainingOf(position[name]) >= stepOf(info) - 1e-12);
-      if (!remLegs.length) { finish(position, position.closeReason ?? 'signal', ''); return; }
+      const remLegs = ([['a', a], ['b', b]] as const).filter(([name, info]) => closeNeedOf(position, name) >= stepOf(info) - 1e-12);
+      if (!remLegs.length) {
+        const stillOpenA = remainingOf(position.a) >= stepOf(a) - 1e-12;
+        const stillOpenB = remainingOf(position.b) >= stepOf(b) - 1e-12;
+        if (position.partialClose && (stillOpenA || stillOpenB)) {
+          saveCloseTransition(position, () => {
+            position.state = 'open';
+            position.closeReason = null;
+            delete position.closeSignalAt;
+            delete position.partialClose;
+            position.tries = 0;
+            position.retryAt = 0;
+            position.waitSince = null;
+          }, () => {
+            pairStaggerCloseAt.set(position.symbol, now());
+            event(position.symbol, `部分滚动减仓完成：剩余 ${VENUE_NAMES[position.a.venue]} ${fmt(remainingOf(position.a), 6)} / ${VENUE_NAMES[position.b.venue]} ${fmt(remainingOf(position.b), 6)}`);
+          });
+          return;
+        }
+        finish(position, position.closeReason ?? 'signal', '');
+        return;
+      }
       if (position.tries >= MAX_CLOSE_TRIES) {
         const [firstName, firstInfo] = remLegs[0]!;
-        stuck(position, `${VENUE_NAMES[firstInfo.venue]} 剩余 ${fmt(remainingOf(position[firstName]), 6)} 平不掉`);
+        stuck(position, `${VENUE_NAMES[firstInfo.venue]} 剩余 ${fmt(closeNeedOf(position, firstName), 6)} 平不掉`);
         return;
       }
       const revertGuarded = isTightRevertTarget(position)
@@ -1384,7 +1458,7 @@ export function createLiveTrader(deps: LiveDeps) {
         return {
           slot: index === 0 ? 'pending' : 'pendingB',
           info,
-          order: { leg: name, purpose: 'close', side, qty: floorTo(remainingOf(leg), info.market.sizeDecimals ?? 0), limit, expectedPrice, signalAt, reduceOnly: true },
+          order: { leg: name, purpose: 'close', side, qty: floorTo(closeNeedOf(position, name), info.market.sizeDecimals ?? 0), limit, expectedPrice, signalAt, reduceOnly: true },
         };
       });
       const beforeExitA = position.a.exitQty, beforeExitB = position.b.exitQty, beforeTries = position.tries;
@@ -1402,7 +1476,7 @@ export function createLiveTrader(deps: LiveDeps) {
       const stalledLeg = specs.some(spec => {
         const legName = spec.order.leg;
         const prev = legName === 'a' ? beforeExitA : beforeExitB;
-        return remainingOf(position[legName]) >= stepOf(spec.info) - 1e-12 && position[legName].exitQty === prev;
+        return closeNeedOf(position, legName) >= stepOf(spec.info) - 1e-12 && position[legName].exitQty === prev;
       });
       // 保利限价下一条腿成交、另一条没成交：不等，下一轮立刻按原来的滑点平剩下的；
       // 发送期间若已升级为止损/超时/手动则保持 retryAt=0 立即宽滑点收尾；顺序保利 tries 用尽且零成交时立刻退回持有并进入冷却。
@@ -1569,13 +1643,13 @@ export function createLiveTrader(deps: LiveDeps) {
     }
     const open = [...active.values()].filter(position => position !== draft);
     const samePair = open.filter(position => position.symbol === pair.key);
-    if (clipPolicy && (clipPolicy.maxClipsPerPair > 1 || (clipPolicy.isArb && clipPolicy.inventoryMode === 'rolling'))) {
+    if (clipPolicy && (clipPolicy.maxClipsPerPair > 1 || (clipPolicy.isArb && (clipPolicy.inventoryMode === 'rolling' || clipPolicy.profile === 'l2_band')))) {
       if (samePair.some(position => position.state !== 'open')) return wait('这个配对有在途持仓，等成交后再加仓');
       if (direction && samePair.some(position => position.direction !== direction)) return wait('这个配对已有反向持仓');
       if (samePair.length >= clipPolicy.maxClipsPerPair) return wait(`这个配对切片已到上限 ${clipPolicy.maxClipsPerPair} 笔`);
       const lastOpened = samePair.reduce((max, position) => Math.max(max, position.openedAt), 0);
       if (samePair.length > 0 && now() - lastOpened < clipPolicy.clipCooldownMs) return wait('同配对加仓间隔冷却中');
-      const pairNotional = samePair.reduce((sum, position) => sum + (position.strategy?.notionalUsd ?? position.plan.qty * position.plan.limit), 0);
+      const pairNotional = samePair.reduce((sum, position) => sum + clipRemainingNotional(position), 0);
       const roomUsd = clipPolicy.maxPairNotionalUsd - pairNotional;
       if (roomUsd < minFloor) return wait(`这个配对名义额已接近上限 ${fmt(clipPolicy.maxPairNotionalUsd, 0)} 美元`);
       if (!execSettings.autoSizeByBalance && roomUsd < notionalUsd) return wait(`这个配对剩余名义额度 ${fmt(roomUsd, 2)} 不足单次切片 ${fmt(notionalUsd, 0)}`);
@@ -1621,7 +1695,7 @@ export function createLiveTrader(deps: LiveDeps) {
   }
   function noteFirstLegMiss(position: LivePosition): void {
     const limit = execSettings.missPauseCount;
-    if (limit <= 0 || position.closeReason !== 'not_filled' || !position.orders?.some(order => order.role === 'openA')) return;
+    if (limit <= 0 || isL2BandPosition(position) || position.closeReason !== 'not_filled' || !position.orders?.some(order => order.role === 'openA')) return;
     const time = now(), points = (missHistory.get(position.symbol) ?? []).filter(at => time - at < MISS_WINDOW_MS);
     points.push(time);
     if (points.length < limit) {
@@ -1742,12 +1816,20 @@ export function createLiveTrader(deps: LiveDeps) {
   }
   const kick = () => { void drive().catch(error => log(`varlighter: 实盘推进失败：${message(error)}`)); };
 
-  function requestClose(position: LivePosition, reason: string, signalAt = now(), command?: DexCommandWrite): boolean {
+  function requestClose(
+    position: LivePosition,
+    reason: string,
+    signalAt = now(),
+    command?: DexCommandWrite,
+    partialTarget?: { aQty: number; bQty: number },
+  ): boolean {
     const isPaced = position.closeReason === 'revert' || position.closeReason === 'rolling_unwind';
     if (position.state === 'closing' && isPaced && reason !== position.closeReason && reason !== 'revert' && reason !== 'rolling_unwind') {
       saveCloseTransition(position, () => {
         position.closeReason = reason;
         position.closeSignalAt = signalAt;
+        // 升级为止损/超时/强平/人工时取消局部减仓目标，立即全平剩余仓位。
+        delete position.partialClose;
         position.retryAt = 0;
       }, () => {
         revertCooldownUntil.delete(position.id);
@@ -1757,8 +1839,31 @@ export function createLiveTrader(deps: LiveDeps) {
     if (position.state === 'open') {
       if ((reason === 'revert' || reason === 'rolling_unwind') && staggerUnwindBlock(position, reason) !== null) return false;
       if (reason === 'revert' && revertCloseBlock(position) !== null) return false;
+      let nextPartial: { aTargetExit: number; bTargetExit: number } | undefined;
+      if (partialTarget && (reason === 'rolling_unwind' || reason === 'revert')) {
+        const aInfo = legInfo(position, 'a'), bInfo = legInfo(position, 'b');
+        if (!aInfo || !bInfo) return false;
+        const aDec = aInfo.market.sizeDecimals ?? 0, bDec = bInfo.market.sizeDecimals ?? 0;
+        const remA = remainingOf(position.a), remB = remainingOf(position.b);
+        const closeA = floorTo(Math.min(partialTarget.aQty, remA), aDec);
+        const closeB = floorTo(Math.min(partialTarget.bQty, remB), bDec);
+        const minCloseA = Math.max(stepOf(aInfo), aInfo.market.minBase), minCloseB = Math.max(stepOf(bInfo), bInfo.market.minBase);
+        if (closeA < minCloseA || closeB < minCloseB) return false;
+        const afterA = floorTo(remA - closeA, aDec), afterB = floorTo(remB - closeB, bDec);
+        const qa = deps.quote(aInfo), qb = deps.quote(bInfo);
+        const pxA = qa ? (qa.bid + qa.ask) / 2 : (position.a.qty > 0 ? position.a.entryQuote / position.a.qty : 0);
+        const pxB = qb ? (qb.bid + qb.ask) / 2 : (position.b.qty > 0 ? position.b.entryQuote / position.b.qty : 0);
+        const minRemA = Math.max(aInfo.market.minQuote, 10), minRemB = Math.max(bInfo.market.minQuote, 10);
+        const keepPartial = afterA >= minCloseA && afterB >= minCloseB
+          && afterA * pxA >= minRemA && afterB * pxB >= minRemB;
+        if (keepPartial) {
+          nextPartial = { aTargetExit: position.a.exitQty + closeA, bTargetExit: position.b.exitQty + closeB };
+        }
+      }
       saveCloseTransition(position, () => {
         position.state = 'closing'; position.closeReason = reason; position.closeSignalAt = signalAt; position.tries = 0; position.retryAt = 0;
+        if (nextPartial) position.partialClose = nextPartial;
+        else delete position.partialClose;
       }, () => {
         revertCooldownUntil.delete(position.id);
         if ((reason === 'revert' || reason === 'rolling_unwind') && isRollingPosition(position)) {
@@ -1849,21 +1954,70 @@ export function createLiveTrader(deps: LiveDeps) {
      */
     prepare(pair: PairInfo, signal: LiveSignal, sample: Sample): string | (() => void) {
       const decisionAt = signal.signalAt ?? now();
-      const requestedUsd = Math.min(signal.notionalUsd, settings.limits.perTradeUsd);
+      const l2Band = Boolean(signal.l2Band || signal.clipPolicy?.profile === 'l2_band');
+      const requestedUsd = signal.exactPlan
+        ? Math.min(signal.exactPlan.notionalUsd, signal.notionalUsd, settings.limits.perTradeUsd)
+        : Math.min(signal.notionalUsd, settings.limits.perTradeUsd);
       const checked = resolveBlocker(pair, requestedUsd, signal.clipPolicy, signal.direction);
       let reason = signalLagProblem(decisionAt) ?? (typeof checked === 'string' ? checked : null);
       const notionalUsd = typeof checked === 'string' ? requestedUsd : checked.notionalUsd;
       const parallel = signal.openMode === 'parallel_ioc';
-      const depthCheck = parallel && !reason ? parallelDepthBudget(pair, signal.direction, notionalUsd, now()) : null;
+      const depthCheck = parallel && !l2Band && !reason ? parallelDepthBudget(pair, signal.direction, notionalUsd, now()) : null;
       if (depthCheck?.kind === 'blocked') reason = depthCheck.reason;
       let effectiveNotionalUsd = depthCheck && depthCheck.kind !== 'blocked' ? depthCheck.notionalUsd : notionalUsd;
-      // 顺序模式第一腿用收紧滑点，第二腿用 limits.slippageBps；并发 IOC 两腿同按自适应保护滑点（不超过 limits.slippageBps，缺深度证据时再收紧至保守上限）。
-      const first = firstLegOf(pair);
+      const first: LegName = l2Band && execSettings.firstLeg === 'entropy' && pair.b.venue === 'entropy'
+        ? 'b'
+        : l2Band && execSettings.firstLeg === 'entropy' && pair.a.venue === 'entropy'
+          ? 'a'
+          : firstLegOf(pair);
       const rawIocSlip = Math.min(signal.iocSlippageBps ?? settings.limits.slippageBps, settings.limits.slippageBps);
-      const iocSlip = depthCheck?.kind === 'sized' && depthCheck.verifiedBoth ? rawIocSlip : Math.min(rawIocSlip, UNVERIFIED_PARALLEL_IOC_SLIP_CAP_BPS);
-      const slipA = parallel ? iocSlip : (first === 'a' ? execSettings.openLegASlippageBps : settings.limits.slippageBps);
-      const slipB = parallel ? iocSlip : (first === 'b' ? execSettings.openLegASlippageBps : settings.limits.slippageBps);
-      let plan = reason ? null : orderPlan(pair, sample, signal.direction, effectiveNotionalUsd, slipA, now(), slipB, first, parallel);
+      const wideSeqIoc = !parallel && l2Band && (signal.clipPolicy?.l2HedgeMode ?? 'wide_ioc') === 'wide_ioc';
+      const iocSlip = l2Band
+        ? rawIocSlip
+        : (depthCheck?.kind === 'sized' && depthCheck.verifiedBoth ? rawIocSlip : Math.min(rawIocSlip, UNVERIFIED_PARALLEL_IOC_SLIP_CAP_BPS));
+      const wideSeqSlip = Math.min(Math.max(25, signal.iocSlippageBps ?? 35), settings.limits.slippageBps);
+      const slipA = parallel ? iocSlip : (first === 'a' ? execSettings.openLegASlippageBps : wideSeqIoc ? wideSeqSlip : settings.limits.slippageBps);
+      const slipB = parallel ? iocSlip : (first === 'b' ? execSettings.openLegASlippageBps : wideSeqIoc ? wideSeqSlip : settings.limits.slippageBps);
+      let plan: OrderPlan | null = null;
+      if (!reason && signal.exactPlan) {
+        const ep = signal.exactPlan;
+        const scale = ep.notionalUsd > 0 && effectiveNotionalUsd < ep.notionalUsd - 1e-6 ? effectiveNotionalUsd / ep.notionalUsd : 1;
+        const rawA = ep.aQty * scale, rawB = ep.bQty * scale;
+        const aDec = pair.a.market.sizeDecimals ?? 6, bDec = pair.b.market.sizeDecimals ?? 6;
+        let qA: number, qB: number;
+        if (pair.ratio === 1 && pair.a.market.sizeDecimals !== null && pair.b.market.sizeDecimals !== null) {
+          const commonDec = Math.min(pair.a.market.sizeDecimals, pair.b.market.sizeDecimals);
+          qA = floorTo(rawA, commonDec);
+          qB = qA;
+        } else {
+          qA = floorTo(rawA, aDec);
+          qB = floorTo(rawB, bDec);
+        }
+        const sideA: Side = signal.direction === 'a_rich' ? 'sell' : 'buy';
+        const sideB: Side = signal.direction === 'a_rich' ? 'buy' : 'sell';
+        const [limitA, limitAText] = limitPrice(pair.a, sideA, ep.aExpected, slipA);
+        const [limitB, limitBText] = limitPrice(pair.b, sideB, ep.bExpected, slipB);
+        const baseNotional = Math.max(qA * ep.aExpected, qB * ep.bExpected);
+        const minOk = qA > 0 && qB > 0
+          && (pair.a.market.minBase <= 0 || qA >= pair.a.market.minBase)
+          && (pair.b.market.minBase <= 0 || qB >= pair.b.market.minBase)
+          && (pair.a.market.minQuote <= 0 || qA * ep.aExpected >= pair.a.market.minQuote)
+          && (pair.b.market.minQuote <= 0 || qB * ep.bExpected >= pair.b.market.minQuote);
+        if (!minOk) {
+          reason = 'L2 穿档数量不足最小下单规格';
+        } else {
+          effectiveNotionalUsd = Math.min(notionalUsd, Math.round(baseNotional * 100) / 100);
+          plan = {
+            symbol: pair.key, direction: signal.direction, notionalUsd: effectiveNotionalUsd, at: sample.t, ready: true, checks: [], sequence: [],
+            legs: [
+              { venue: pair.a.venue, side: sideA, qty: pair.a.market.sizeDecimals !== null ? qA.toFixed(pair.a.market.sizeDecimals) : String(qA), expected: ep.aExpected, limit: limitAText, notionalUsd: qA * ep.aExpected, fields: { limitA } },
+              { venue: pair.b.venue, side: sideB, qty: pair.b.market.sizeDecimals !== null ? qB.toFixed(pair.b.market.sizeDecimals) : String(qB), expected: ep.bExpected, limit: limitBText, notionalUsd: qB * ep.bExpected, fields: { limitB } },
+            ],
+          };
+        }
+      } else {
+        plan = reason ? null : orderPlan(pair, sample, signal.direction, effectiveNotionalUsd, slipA, now(), slipB, first, parallel);
+      }
       // L208：折算为离散步长数量后再次核对，不得超过盘口可用基础数量的 80%；若超出一档则按合法最大离散步长反算收敛美元额。
       if (plan?.ready && depthCheck?.kind === 'sized') {
         const qtyA = Number(plan.legs[0].qty), qtyB = Number(plan.legs[1].qty);
@@ -1898,7 +2052,7 @@ export function createLiveTrader(deps: LiveDeps) {
       if (plan && !reason) {
         reason = quoteProblem(pair.a, plan.legs[0].side, Number(plan.legs[0].limit))
           ?? quoteProblem(pair.b, plan.legs[1].side, Number(plan.legs[1].limit))
-          ?? (signal.check ? liveSpreadProblem(pair.a, pair.b, pair.ratio, signal.direction, { ...signal.strategy, notionalUsd: effectiveNotionalUsd, check: signal.check }) : null);
+          ?? (!l2Band && signal.check ? liveSpreadProblem(pair.a, pair.b, pair.ratio, signal.direction, { ...signal.strategy, notionalUsd: effectiveNotionalUsd, check: signal.check }) : null);
       }
       if (plan && !reason) {
         const leadInfo = first === 'a' ? pair.a : pair.b, hedgeInfo = first === 'a' ? pair.b : pair.a;
@@ -1913,7 +2067,7 @@ export function createLiveTrader(deps: LiveDeps) {
         const late = resolveBlocker(pair, requestedUsd, signal.clipPolicy, signal.direction);
         if (typeof late === 'string') { skip(pair.key, late); return; }
         if (late.notionalUsd < effectiveNotionalUsd) { skip(pair.key, '可用余额变化，放弃本次机会'); return; }
-        if (parallel) {
+        if (parallel && !l2Band) {
           const depthProblem = parallelDepthProblem(pair, signal.direction, effectiveNotionalUsd, time, Number(legA.qty), Number(legB.qty), depthTier);
           if (depthProblem) {
             skip(pair.key, depthProblem);
@@ -1939,9 +2093,17 @@ export function createLiveTrader(deps: LiveDeps) {
           ...(!parallel && first === 'b' && { first }),
           plan: { qty: Number(legA.qty), limit: Number(legA.limit), bLimit: Number(legB.limit), expected: legA.expected, ...((parallel || first === 'b') && { bQty: Number(legB.qty), bExpected: legB.expected }) },
           pending: null, tries: 0, retryAt: 0, closeReason: null, singleLeg: false, netUsd: null, note: '',
-          strategy: { ...signal.strategy, notionalUsd: effectiveNotionalUsd, ...(execSettings.maxLeverage > 1 && { maxLeverage: execSettings.maxLeverage }), ...(signal.check && { check: signal.check }), ...(signal.clipPolicy?.isArb && { arb: true }), ...(signal.clipPolicy && { clipPolicy: signal.clipPolicy }) },
+          strategy: {
+            ...signal.strategy,
+            notionalUsd: effectiveNotionalUsd,
+            ...(execSettings.maxLeverage > 1 && { maxLeverage: execSettings.maxLeverage }),
+            ...(signal.check && { check: signal.check }),
+            ...(signal.clipPolicy?.isArb && { arb: true }),
+            ...(signal.clipPolicy && { clipPolicy: signal.clipPolicy }),
+            ...(l2Band && { l2Band: true, ...(wideSeqIoc && { l2HedgeSlippageBps: wideSeqSlip }) }),
+          },
         };
-        if (parallel) parallelDepthTier.set(position, depthTier);
+        if (parallel && !l2Band) parallelDepthTier.set(position, depthTier);
         if (busy) {
           store.saveLive(position);
           active.set(position.id, position);
@@ -1953,7 +2115,7 @@ export function createLiveTrader(deps: LiveDeps) {
           kick();
         }
         const depthNote = shrunkByDepth ? `（实时盘口缩量：A ${depthCheck.aAvailUsd !== null ? fmt(depthCheck.aAvailUsd, 0) : '?'} / B ${depthCheck.bAvailUsd !== null ? fmt(depthCheck.bAvailUsd, 0) : '?'} 美元）` : '';
-        event(pair.key, `实盘开仓信号：${signal.direction === 'a_rich' ? '卖 A 买 B' : '买 A 卖 B'}${parallel ? '（双腿并发 IOC）' : first === 'b' ? '（先发 B 腿）' : ''}，名义 ${fmt(effectiveNotionalUsd, 0)} 美元，信号价差 ${fmt(signal.strategy.entrySpread, 1)} 基点，基线 ${fmt(signal.strategy.entryBaseline, 1)}${depthNote}`);
+        event(pair.key, `实盘开仓信号：${signal.direction === 'a_rich' ? '卖 A 买 B' : '买 A 卖 B'}${l2Band ? '（L2 穿档）' : ''}${parallel ? '（双腿并发 IOC）' : first === 'b' ? '（先发 B 腿）' : ''}，名义 ${fmt(effectiveNotionalUsd, 0)} 美元，信号价差 ${fmt(signal.strategy.entrySpread, 1)} 基点，基线 ${fmt(signal.strategy.entryBaseline, 1)}${depthNote}`);
       };
     },
     /** 查询当前仓位是否因回归保利或冷却被挡下（引擎侧用于避免无效刷事件与写样本）。 */
@@ -1975,10 +2137,10 @@ export function createLiveTrader(deps: LiveDeps) {
       if (accepted) kick();
       return accepted;
     },
-    /** 按持仓编号触发单笔切片平仓（多切片套利模式用）；返回是否实际受理。 */
-    signalClosePosition(id: string, reason: string, signalAt = now()): boolean {
+    /** 按持仓编号触发单笔切片平仓（多切片套利模式用，可选 partialTarget 指定 L2 部分减仓目标量）；返回是否实际受理。 */
+    signalClosePosition(id: string, reason: string, signalAt = now(), partialTarget?: { aQty: number; bQty: number }): boolean {
       const position = active.get(id);
-      const accepted = position ? requestClose(position, reason, signalAt) : false;
+      const accepted = position ? requestClose(position, reason, signalAt, undefined, partialTarget) : false;
       if (accepted) kick();
       return accepted;
     },

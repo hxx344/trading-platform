@@ -320,6 +320,8 @@ a.vl-symbol:hover{color:var(--accent)}
 .vl-arb-mode{display:inline-flex;flex-wrap:wrap;align-items:center;gap:6px 8px;color:var(--text-secondary);font-size:.75rem}
 .vl-arb-mode select{max-width:260px}
 .vl-arb-mode small{flex-basis:100%;color:var(--text-tertiary);font-size:.6875rem}
+.vl-arb-preset-row{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;flex-basis:100%}
+.vl-arb-l2-cfg{border-top:1px solid var(--surface-4);margin-top:4px}
 .vl-arb-guardian-cfg{border-top:1px solid var(--surface-4);margin-top:4px}
 .vl-guardian-panel .vl-guardian-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:10px 14px;padding:10px 14px 12px}
 .vl-guardian-card{display:flex;flex-direction:column;gap:6px;padding:8px 10px;border:1px solid var(--surface-4);border-radius:var(--radius-sm);background:var(--surface-1)}

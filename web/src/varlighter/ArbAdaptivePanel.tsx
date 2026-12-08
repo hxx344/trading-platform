@@ -207,7 +207,7 @@ function ArbFormulaBar({
       <div className="vl-arb-formula-head">
         <span className="vl-arb-formula-title">
           <Waves size={14} aria-hidden="true" />
-          参数合成能量拆解（基准 = max(成本底线, {bd?.profile === 'thin_edge' ? 'P90/σ 薄边际统计' : 'P90/95 统计'} + 遥测惩罚) ± 资金费倾斜）
+          参数合成能量拆解（基准 = max(成本底线, {bd?.profile === 'l2_band' ? 'L2 P90/σ 穿档' : bd?.profile === 'thin_edge' ? 'P90/σ 薄边际统计' : 'P90/95 统计'} + 遥测惩罚) ± 资金费倾斜）
         </span>
         {bd ? (
           <span className="vl-arb-formula-badge">
@@ -224,10 +224,20 @@ function ArbFormulaBar({
             <div className="vl-arb-formula-labels">
               <span>成本底线 <b>{plain(seg.costFloorBps)} bps</b></span>
               <span className="vl-arb-formula-parts">
-                <i className="dot book" />半盘口 {plain(seg.halfBookBps)}
-                <i className="dot fee" />往返费 {plain(seg.feeRtBps)}
-                <i className="dot slip" />4×滑点 {plain(seg.slip4xBps)}
-                <i className="dot net" />净利 {plain(seg.minNetBps)}
+                {bd.profile === 'l2_band' ? (
+                  <>
+                    <i className="dot fee" />往返费 {plain(seg.feeRtBps)}
+                    <i className="dot slip" />L2 免 4×滑点
+                    <i className="dot net" />净利 {plain(seg.minNetBps)}
+                  </>
+                ) : (
+                  <>
+                    <i className="dot book" />半盘口 {plain(seg.halfBookBps)}
+                    <i className="dot fee" />往返费 {plain(seg.feeRtBps)}
+                    <i className="dot slip" />4×滑点 {plain(seg.slip4xBps)}
+                    <i className="dot net" />净利 {plain(seg.minNetBps)}
+                  </>
+                )}
               </span>
             </div>
             <svg className="vl-arb-energy-svg" viewBox="0 0 400 10" preserveAspectRatio="none" height="10" aria-label="成本底线组成能量条">
@@ -254,7 +264,7 @@ function ArbFormulaBar({
             <div className="vl-arb-formula-labels">
               <span>统计 &amp; 惩罚 <b>{plain(seg.statTargetBps + seg.telemetryAdjBps)} bps</b></span>
               <span className="vl-arb-formula-parts">
-                <i className="dot stat" />{bd.profile === 'thin_edge' ? 'P90/σ 统计' : 'P90/95 统计'} {plain(seg.statTargetBps)}
+                <i className="dot stat" />{bd.profile === 'l2_band' ? 'L2 P90/σ' : bd.profile === 'thin_edge' ? 'P90/σ 统计' : 'P90/95 统计'} {plain(seg.statTargetBps)}
                 <i className="dot tel" />遥测惩罚 +{plain(seg.telemetryAdjBps)}
                 <i className="dot imp" />1k 冲击 {bd.impact1kBps === null ? '—' : `${plain(bd.impact1kBps)} bps`}
               </span>
@@ -770,11 +780,13 @@ export function ArbAdaptivePanel({
   }, [candidates, selectedCandidates, selectedRow, showAllRail]);
   const targetKey = selectedRow?.key ?? '';
   const latestRevKey = JSON.stringify([
-    config.refreshSec, config.openMode, config.clipUsd, config.maxPairNotionalUsd,
-    config.maxClipsPerPair, config.clipCooldownSec, config.clipStepBps,
+    config.refreshSec, config.openMode, config.profile, config.inventoryMode, config.l2HedgeMode,
+    config.clipUsd, config.maxPairNotionalUsd, config.maxClipsPerPair, config.clipCooldownSec, config.clipStepBps,
     config.minEntryBps, config.maxEntryBps, config.minExitBps, config.maxExitBps,
     config.minIocSlippageBps, config.maxIocSlippageBps, config.fundingWeight,
     config.maxFundingTiltBps, config.requireGrowthMode,
+    config.l2TakeFraction, config.l2MinOrderUsd, config.l2InvFloorFrac, config.l2InvScaleBps,
+    config.l2UpperBps, config.l2LowerBps,
     livePerTradeUsd, liveSlippageBps,
     selectedRow?.a.growthMode ?? null, selectedRow?.b.growthMode ?? null,
     selectedRow?.feeRoundTripBps ?? null, selectedRow?.adaptive?.at ?? null,

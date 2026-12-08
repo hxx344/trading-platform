@@ -305,8 +305,12 @@ export interface LiveStream {
   setDepthMarkets(markets: ReadonlyMap<number, string>): void;
   /** 同一订阅内已确认的盘口；推送判断可短暂复用该盘口的冲击。失效、断线或过期为 null。 */
   depth(marketId: number, reuseMs?: number): DepthSnapshot | null;
+  /** 盘口最新确认时间戳（ms）；缺失或过期为 null。 */
+  depthUpdatedAt?(marketId: number): number | null;
   /** depth 为 null 的原因。 */
   depthError(marketId: number): string | null;
+  /** 切换 Hyperliquid l2Book 的 fast: true 订阅开关。 */
+  setFastDepth?(enabled: boolean): void;
 }
 
 /** 盘口快照迟迟不到（订阅没有回应）就重新订阅。 */
@@ -510,6 +514,11 @@ export class LighterStream implements LiveStream {
       if (text.includes('倒挂')) this.resyncBook(marketId, '盘口倒挂，重新订阅'); else book.error = text;
       return null;
     }
+  }
+  depthUpdatedAt(marketId: number): number | null {
+    const book = this.books.get(marketId);
+    if (!book?.synced || !this.state.connected || this.topSegments.at(-1)?.end !== null || this.now() - book.lastAt > DEPTH_MAX_GAP_MS) return null;
+    return book.lastAt;
   }
   depthError(marketId: number): string | null {
     if (!this.depthIds.has(marketId)) return '未订阅盘口';
@@ -945,15 +954,19 @@ export class HyperliquidStream implements LiveStream {
   /** 深度订阅按币种跟踪；目录编号重排时不把一个市场的深度读到另一个市场。 */
   private depthCoins = new Map<number, string>();
   private readonly books = new Map<string, { snapshot: DepthSnapshot | null; error: string | null; askedAt: number }>();
-  /** 已发出的订阅：`类型|代码`。 */
-  private readonly subscribed = new Set<string>();
+  /** 已发出的订阅：`类型|代码` -> 当时下发的订阅对象（退订时原样带回 fast 等可选字段）。 */
+  private readonly subscribed = new Map<string, { type: Subscription; coin: string; fast?: boolean }>();
+  private fastDepth = false;
   /** 每个市场最近的确认请求，同时用于限频和识别请求期间独立到达的买卖档。 */
   private readonly confirmations = new Map<string, BookConfirmation>();
   private confirms: number[] = [];
   private postId = 0;
   private readonly posts = new Map<number, BookConfirmation>();
-  private readonly options: { url?: string; venue?: HyperliquidVenue; connect: Connect; now?: () => number; log?: (line: string) => void; onTop?: TopListener; onDepth?: DepthListener };
-  constructor(options: { url?: string; venue?: HyperliquidVenue; connect: Connect; now?: () => number; log?: (line: string) => void; onTop?: TopListener; onDepth?: DepthListener }) { this.options = options; }
+  private readonly options: { url?: string; venue?: HyperliquidVenue; connect: Connect; now?: () => number; log?: (line: string) => void; onTop?: TopListener; onDepth?: DepthListener; fastDepth?: boolean };
+  constructor(options: { url?: string; venue?: HyperliquidVenue; connect: Connect; now?: () => number; log?: (line: string) => void; onTop?: TopListener; onDepth?: DepthListener; fastDepth?: boolean }) {
+    this.options = options;
+    this.fastDepth = Boolean(options.fastDepth);
+  }
   private now(): number { return (this.options.now ?? Date.now)(); }
   get venueName(): string { return VENUE_NAMES[this.options.venue ?? 'entropy']; }
   get running(): boolean { return !this.closed && (this.socket !== null || this.retry !== null); }
@@ -976,22 +989,37 @@ export class HyperliquidStream implements LiveStream {
     this.depthCoins = new Map(markets);
     this.syncSubscriptions();
   }
-  /** 按当前市场补发订阅、退掉不再需要的（只在已连上时；连上时整体重发）。 */
+  /** 切换 l2Book 订阅是否开启 fast: true（切换时平滑退订旧订阅并重订）。 */
+  setFastDepth(enabled: boolean): void {
+    if (this.fastDepth === enabled) return;
+    this.fastDepth = enabled;
+    this.syncSubscriptions();
+  }
+  /** 构造 Hyperliquid WS 订阅载荷；l2Book 在启用 fastDepth 时附带 fast: true。 */
+  private subscriptionOf(type: Subscription, coin: string): { type: Subscription; coin: string; fast?: boolean } {
+    return type === 'l2Book' && this.fastDepth ? { type, coin, fast: true } : { type, coin };
+  }
+  /** 按当前市场补发订阅、退掉不再需要的或 fast 开关变化的（只在已连上时；连上时整体重发）。 */
   private syncSubscriptions(): void {
     if (!this.state.connected) return;
     const wanted: [Subscription, string][] = [];
     for (const coin of this.byCoin.keys()) wanted.push(['bbo', coin], ['activeAssetCtx', coin]);
     for (const coin of this.depthCoins.values()) wanted.push(['l2Book', coin]);
     const keys = new Set(wanted.map(([type, coin]) => `${type}|${coin}`));
-    for (const key of [...this.subscribed]) if (!keys.has(key)) {
-      const [type, coin] = key.split('|');
-      this.send({ method: 'unsubscribe', subscription: { type, coin } });
-      this.subscribed.delete(key);
-      if (type === 'l2Book') this.books.delete(coin);
+    for (const [key, sub] of [...this.subscribed]) {
+      const wantFast = sub.type === 'l2Book' && this.fastDepth;
+      if (!keys.has(key) || Boolean(sub.fast) !== wantFast) {
+        this.send({ method: 'unsubscribe', subscription: sub });
+        this.subscribed.delete(key);
+        if (sub.type === 'l2Book') this.books.delete(sub.coin);
+      }
     }
-    for (const [type, coin] of wanted) if (!this.subscribed.has(`${type}|${coin}`)) {
-      this.send({ method: 'subscribe', subscription: { type, coin } });
-      this.subscribed.add(`${type}|${coin}`);
+    for (const [type, coin] of wanted) {
+      const key = `${type}|${coin}`;
+      if (this.subscribed.has(key)) continue;
+      const sub = this.subscriptionOf(type, coin);
+      this.send({ method: 'subscribe', subscription: sub });
+      this.subscribed.set(key, sub);
       if (type === 'l2Book') this.books.set(coin, { snapshot: null, error: null, askedAt: this.now() });
     }
   }
@@ -1080,6 +1108,11 @@ export class HyperliquidStream implements LiveStream {
     if (!snapshot || !this.state.connected || this.now() - snapshot.at > DEPTH_MAX_GAP_MS) return null;
     return { ...snapshot };
   }
+  depthUpdatedAt(marketId: number): number | null {
+    const coin = this.depthCoins.get(marketId), snapshot = coin && this.books.get(coin)?.snapshot;
+    if (!snapshot || !this.state.connected || this.now() - snapshot.at > DEPTH_MAX_GAP_MS) return null;
+    return snapshot.at;
+  }
   depthError(marketId: number): string | null {
     const coin = this.depthCoins.get(marketId);
     if (!coin) return '未订阅盘口';
@@ -1116,9 +1149,12 @@ export class HyperliquidStream implements LiveStream {
       book.error = book.snapshot ? DEPTH_EXPIRED : book.error ?? '等待盘口推送超时，重新订阅';
       book.snapshot = null;
       book.askedAt = now;
-      const subscription = { type: 'l2Book', coin };
-      this.send({ method: 'unsubscribe', subscription });
-      this.send({ method: 'subscribe', subscription });
+      const key = `l2Book|${coin}`;
+      const oldSub = this.subscribed.get(key) ?? this.subscriptionOf('l2Book', coin);
+      const nextSub = this.subscriptionOf('l2Book', coin);
+      this.subscribed.set(key, nextSub);
+      this.send({ method: 'unsubscribe', subscription: oldSub });
+      this.send({ method: 'subscribe', subscription: nextSub });
     }
     // 长时间没变化（或刚连上还没有一档）的市场发一次 l2Book 确认，每个市场每分钟最多一次，总数限流。
     this.confirms = this.confirms.filter(at => now - at < 60_000);

@@ -8,10 +8,12 @@ import { ParamsError, type Direction, type GlobalParams, type LegFees } from './
 export const ARB_CONFIG_KEY = 'arbConfig';
 export type ArbOpenMode = 'parallel_ioc' | 'sequential';
 export const ARB_OPEN_MODES: readonly ArbOpenMode[] = ['parallel_ioc', 'sequential'];
-export type ArbProfile = 'standard' | 'thin_edge';
-export const ARB_PROFILES: readonly ArbProfile[] = ['standard', 'thin_edge'];
+export type ArbProfile = 'standard' | 'thin_edge' | 'l2_band';
+export const ARB_PROFILES: readonly ArbProfile[] = ['standard', 'thin_edge', 'l2_band'];
 export type ArbInventoryMode = 'discrete' | 'rolling';
 export const ARB_INVENTORY_MODES: readonly ArbInventoryMode[] = ['discrete', 'rolling'];
+export type ArbL2HedgeMode = 'wide_ioc' | 'economic';
+export const ARB_L2_HEDGE_MODES: readonly ArbL2HedgeMode[] = ['wide_ioc', 'economic'];
 
 export interface ArbConfig {
   enabled: boolean;
@@ -38,6 +40,13 @@ export interface ArbConfig {
   guardianTriggerPct?: number;
   guardianRecoverPct?: number;
   guardianIntervalSec?: number;
+  l2TakeFraction?: number;
+  l2MinOrderUsd?: number;
+  l2InvFloorFrac?: number;
+  l2InvScaleBps?: number;
+  l2UpperBps?: number | null;
+  l2LowerBps?: number | null;
+  l2HedgeMode?: ArbL2HedgeMode;
 }
 
 export const DEFAULT_ARB_CONFIG: ArbConfig = {
@@ -65,6 +74,13 @@ export const DEFAULT_ARB_CONFIG: ArbConfig = {
   guardianTriggerPct: 75,
   guardianRecoverPct: 65,
   guardianIntervalSec: 30,
+  l2TakeFraction: 0.5,
+  l2MinOrderUsd: 10,
+  l2InvFloorFrac: 0.25,
+  l2InvScaleBps: 10,
+  l2UpperBps: null,
+  l2LowerBps: null,
+  l2HedgeMode: 'wide_ioc',
 };
 
 export const ARB_CONFIG_RANGES = {
@@ -85,7 +101,15 @@ export const ARB_CONFIG_RANGES = {
   guardianTriggerPct: [40, 95],
   guardianRecoverPct: [20, 90],
   guardianIntervalSec: [10, 300],
+  l2TakeFraction: [0.1, 1.0],
+  l2MinOrderUsd: [10, 500],
+  l2InvFloorFrac: [0, 0.9],
+  l2InvScaleBps: [0, 30],
+  l2UpperBps: [0.5, 50],
+  l2LowerBps: [0.5, 50],
 } as const;
+
+const NULLABLE_NUMERIC_KEYS = new Set<string>(['l2UpperBps', 'l2LowerBps']);
 
 const INTEGER_KEYS = new Set<string>(['maxClipsPerPair', 'clipCooldownSec', 'refreshSec', 'guardianIntervalSec']);
 export const ARB_MAX_PAIRS = 50;
@@ -110,6 +134,13 @@ export function readArbConfig(value: unknown, base: ArbConfig = DEFAULT_ARB_CONF
     guardianTriggerPct: base.guardianTriggerPct ?? DEFAULT_ARB_CONFIG.guardianTriggerPct,
     guardianRecoverPct: base.guardianRecoverPct ?? DEFAULT_ARB_CONFIG.guardianRecoverPct,
     guardianIntervalSec: base.guardianIntervalSec ?? DEFAULT_ARB_CONFIG.guardianIntervalSec,
+    l2TakeFraction: base.l2TakeFraction ?? DEFAULT_ARB_CONFIG.l2TakeFraction,
+    l2MinOrderUsd: base.l2MinOrderUsd ?? DEFAULT_ARB_CONFIG.l2MinOrderUsd,
+    l2InvFloorFrac: base.l2InvFloorFrac ?? DEFAULT_ARB_CONFIG.l2InvFloorFrac,
+    l2InvScaleBps: base.l2InvScaleBps ?? DEFAULT_ARB_CONFIG.l2InvScaleBps,
+    l2UpperBps: base.l2UpperBps ?? DEFAULT_ARB_CONFIG.l2UpperBps,
+    l2LowerBps: base.l2LowerBps ?? DEFAULT_ARB_CONFIG.l2LowerBps,
+    l2HedgeMode: base.l2HedgeMode ?? DEFAULT_ARB_CONFIG.l2HedgeMode,
   };
   if ('enabled' in value) {
     if (typeof value.enabled !== 'boolean') return fail('自适应套利开关须为布尔值');
@@ -127,7 +158,7 @@ export function readArbConfig(value: unknown, base: ArbConfig = DEFAULT_ARB_CONF
   }
   if ('profile' in value) {
     if (typeof value.profile !== 'string' || !ARB_PROFILES.includes(value.profile as ArbProfile)) {
-      return fail('策略档位须为 standard 或 thin_edge');
+      return fail('策略档位须为 standard、thin_edge 或 l2_band');
     }
     next.profile = value.profile as ArbProfile;
   }
@@ -136,6 +167,14 @@ export function readArbConfig(value: unknown, base: ArbConfig = DEFAULT_ARB_CONF
       return fail('库存模式须为 discrete 或 rolling');
     }
     next.inventoryMode = value.inventoryMode as ArbInventoryMode;
+  }
+  if ('l2HedgeMode' in value) {
+    if (typeof value.l2HedgeMode !== 'string' || !ARB_L2_HEDGE_MODES.includes(value.l2HedgeMode as ArbL2HedgeMode)) {
+      return fail('L2 对冲模式须为 wide_ioc 或 economic');
+    }
+    next.l2HedgeMode = value.l2HedgeMode as ArbL2HedgeMode;
+  } else if ('profile' in value && next.profile === 'l2_band' && base.profile !== 'l2_band') {
+    next.l2HedgeMode = 'wide_ioc';
   }
   if ('guardianEnabled' in value) {
     if (typeof value.guardianEnabled !== 'boolean') return fail('保证金守卫开关须为布尔值');
@@ -156,11 +195,15 @@ export function readArbConfig(value: unknown, base: ArbConfig = DEFAULT_ARB_CONF
   for (const [key, [low, high]] of Object.entries(ARB_CONFIG_RANGES) as [keyof typeof ARB_CONFIG_RANGES, readonly [number, number]][]) {
     if (!(key in value)) continue;
     const raw = value[key];
+    if (NULLABLE_NUMERIC_KEYS.has(key) && raw === null) {
+      (next as unknown as Record<string, unknown>)[key] = null;
+      continue;
+    }
     const integer = INTEGER_KEYS.has(key);
     if (typeof raw !== 'number' || !Number.isFinite(raw) || raw < low || raw > high || (integer && !Number.isInteger(raw))) {
       return fail(`自适应套利参数 ${key} 须在 ${low} 到 ${high} 之间${integer ? '（整数）' : ''}`);
     }
-    next[key] = raw;
+    (next as unknown as Record<string, unknown>)[key] = raw;
   }
   if (next.minIocSlippageBps > next.maxIocSlippageBps) return fail('最小保护滑点不能大于最大保护滑点');
   if (next.minEntryBps >= next.maxEntryBps) return fail('最小入场偏离须小于最大入场偏离');
@@ -349,6 +392,10 @@ export interface AdaptiveBreakdown {
   fillRatePct?: number;
   profile?: ArbProfile;
   inventoryMode?: ArbInventoryMode;
+  l2HedgeMode?: ArbL2HedgeMode;
+  l2BandRichBps?: number;
+  l2BandCheapBps?: number;
+  l2ManualBand?: boolean;
 }
 
 export interface AdaptiveReasonInput {
@@ -375,6 +422,10 @@ export interface AdaptiveReasonInput {
   smoothed?: boolean;
   profile?: ArbProfile;
   inventoryMode?: ArbInventoryMode;
+  l2HedgeMode?: ArbL2HedgeMode;
+  l2BandRichBps?: number;
+  l2BandCheapBps?: number;
+  l2ManualBand?: boolean;
 }
 
 /** 统一生成实时快照与历史回放共用的自适应参数合成说明，保证多端文案与单源数值严格一致。 */
@@ -385,15 +436,24 @@ export function formatAdaptiveReasons(input: AdaptiveReasonInput): string[] {
   };
   const minNet = Object.is(input.minNetBps, -0) ? 0 : input.minNetBps;
   const thinEdge = input.profile === 'thin_edge';
+  const l2Band = input.profile === 'l2_band';
+  const statLabel = l2Band ? 'L2 穿档统计' : thinEdge ? '薄边际统计' : '统计分布';
+  const blendLabel = l2Band || thinEdge ? 'P90/σ 混权' : 'P90/95 混权';
   const statLine = input.devBlendBps != null && input.sigmaBps != null
-    ? `${thinEdge ? '薄边际统计' : '统计分布'} 目标 ${norm1(input.statTargetBps)} bps（${thinEdge ? 'P90/σ 混权' : 'P90/95 混权'} ${norm1(input.devBlendBps)}, σ=${norm1(input.sigmaBps)}${input.halfLifeMin != null ? `, 半衰期 ${norm1(input.halfLifeMin)}m` : ''}）`
-    : `${thinEdge ? '薄边际统计' : '统计分布'} 目标 ${norm1(input.statTargetBps)} bps${input.samples !== undefined ? `（样本 ${input.samples}）` : ''}`;
-  const reasons: string[] = [
-    `成本底线 ${norm1(input.costFloorBps)} bps（半盘口 ${norm1(input.halfBookBps)} + 往返费率 ${norm1(input.feeRoundTripBps)} + 4×滑点 ${norm1(input.slip4xBps)} + 净利 ${minNet}）`,
-    statLine,
-  ];
+    ? `${statLabel} 目标 ${norm1(input.statTargetBps)} bps（${blendLabel} ${norm1(input.devBlendBps)}, σ=${norm1(input.sigmaBps)}${input.halfLifeMin != null ? `, 半衰期 ${norm1(input.halfLifeMin)}m` : ''}）`
+    : `${statLabel} 目标 ${norm1(input.statTargetBps)} bps${input.samples !== undefined ? `（样本 ${input.samples}）` : ''}`;
+  const costLine = l2Band
+    ? `成本底线 ${norm1(input.costFloorBps)} bps（往返费率 ${norm1(input.feeRoundTripBps)} + 净利 ${minNet}，L2 穿档免 4×滑点）`
+    : `成本底线 ${norm1(input.costFloorBps)} bps（半盘口 ${norm1(input.halfBookBps)} + 往返费率 ${norm1(input.feeRoundTripBps)} + 4×滑点 ${norm1(input.slip4xBps)} + 净利 ${minNet}）`;
+  const reasons: string[] = [costLine, statLine];
   if (thinEdge) {
     reasons.push('薄边际档位（thin_edge，最长持仓上限放宽至 48h）');
+  }
+  if (l2Band) {
+    const bandSuffix = input.l2BandRichBps !== undefined && input.l2BandCheapBps !== undefined
+      ? `，${input.l2ManualBand ? '手动' : '自适应'}净轨 +${norm1(input.l2BandRichBps)}/-${norm1(input.l2BandCheapBps)} bps`
+      : '';
+    reasons.push(`L2 穿档轨道（l2_band，24/7 周末平滑降级${bandSuffix}，${input.l2HedgeMode === 'wide_ioc' ? 'xyz 宽滑点 IOC 对冲' : '经济边界对冲'}）`);
   }
   if (input.inventoryMode === 'rolling') {
     reasons.push('连续净库存滚动（rolling，反向信号逐片减仓与跨零翻边）');
@@ -422,7 +482,7 @@ export function formatAdaptiveReasons(input: AdaptiveReasonInput): string[] {
       reasons.push(`实盘反馈抬高阈值 +${tel} bps`);
     }
   }
-  if (input.impact1kBps !== null && input.impact1kBps > 2 && input.clipUsd !== null) {
+  if (!l2Band && input.impact1kBps !== null && input.impact1kBps > 2 && input.clipUsd !== null) {
     reasons.push(`1k 盘口冲击 ${norm1(input.impact1kBps)} bps，切片自动缩量至 ${input.clipUsd} USD`);
   }
   if (input.fillRatePct != null && input.iocSlippageBps !== null) {
@@ -577,22 +637,30 @@ export function computeAdaptiveParams(input: AdaptiveInput): AdaptiveSnapshot {
   const singleLegRate = finiteOpt(telemetry.singleLegRate);
   const fillRate = finiteOpt(telemetry.fillRate);
 
+  const profile: ArbProfile = config.profile === 'thin_edge'
+    ? 'thin_edge'
+    : config.profile === 'l2_band'
+      ? 'l2_band'
+      : 'standard';
+  const l2Band = profile === 'l2_band';
+  const inventoryMode: ArbInventoryMode = config.inventoryMode === 'rolling' ? 'rolling' : 'discrete';
+  const l2HedgeMode: ArbL2HedgeMode = l2Band ? (config.l2HedgeMode ?? 'wide_ioc') : (config.l2HedgeMode ?? 'economic');
+
   const cost = Math.max(0, chosen.costMedian);
-  const feeRt = 2 * (fees.aFeeBps + fees.bFeeBps);
+  const feeOneWay = fees.aFeeBps + fees.bFeeBps;
+  const feeRt = 2 * feeOneWay;
   const effSlip = ewmaSlip !== null
     ? Math.min(safeGlobalSlip + MAX_TELEMETRY_SLIP_ADD_BPS, Math.max(safeGlobalSlip, ewmaSlip))
     : safeGlobalSlip;
-  const costFloor = cost / 2 + feeRt + 4 * effSlip + safeMinNet;
+  const costFloor = l2Band ? feeRt + safeMinNet : cost / 2 + feeRt + 4 * effSlip + safeMinNet;
 
-  const profile: ArbProfile = config.profile === 'thin_edge' ? 'thin_edge' : 'standard';
-  const inventoryMode: ArbInventoryMode = config.inventoryMode === 'rolling' ? 'rolling' : 'discrete';
   const dev95 = chosen.deviation95;
   const dev90 = finiteOpt(chosen.deviation90) ?? dev95;
   const sigma = Math.max(0, finiteOpt(chosen.sigma) ?? Math.max(0.5, dev95 / 1.96));
   const halfLifeMin = finiteOpt(chosen.halfLifeMin);
   const crossingsPerDay = finiteOpt(chosen.crossingsPerDay);
-  const devBlend = profile === 'thin_edge' ? 0.5 * dev90 + 0.5 * sigma : 0.6 * dev95 + 0.4 * dev90;
-  const statTarget = Math.max(devBlend - cost / 2, (profile === 'thin_edge' ? 1.2 : 1.8) * sigma);
+  const devBlend = profile === 'standard' ? 0.6 * dev95 + 0.4 * dev90 : 0.5 * dev90 + 0.5 * sigma;
+  const statTarget = Math.max(devBlend - cost / 2, (profile === 'standard' ? 1.8 : profile === 'thin_edge' ? 1.2 : 1.0) * sigma);
 
   const singleLegPenalty = singleLegRate !== null && singleLegRate > 0.15 ? 2.0 : 0;
   const netPenalty = ewmaNet !== null && ewmaNet < 0 ? Math.min(3.0, Math.abs(ewmaNet)) : 0;
@@ -610,8 +678,22 @@ export function computeAdaptiveParams(input: AdaptiveInput): AdaptiveSnapshot {
   const effectiveEntryHigh = Math.max(config.maxEntryBps, entryFloor);
   const tiltRich = tiltOf('a_rich');
   const tiltCheap = tiltOf('a_cheap');
-  const rawEntryRich = clamp(baseThreshold + tiltRich, entryFloor, effectiveEntryHigh);
-  const rawEntryCheap = clamp(baseThreshold + tiltCheap, entryFloor, effectiveEntryHigh);
+  const manualUpper = l2Band && typeof config.l2UpperBps === 'number' && Number.isFinite(config.l2UpperBps)
+    ? clamp(config.l2UpperBps, 0.5, 50)
+    : null;
+  const manualLower = l2Band && typeof config.l2LowerBps === 'number' && Number.isFinite(config.l2LowerBps)
+    ? clamp(config.l2LowerBps, 0.5, 50)
+    : null;
+  const rawEntryRich = manualUpper !== null
+    ? round1(manualUpper + feeOneWay)
+    : clamp(baseThreshold + tiltRich, entryFloor, effectiveEntryHigh);
+  const rawEntryCheap = manualLower !== null
+    ? round1(manualLower + feeOneWay)
+    : clamp(baseThreshold + tiltCheap, entryFloor, effectiveEntryHigh);
+  const richLow = manualUpper !== null ? rawEntryRich : entryFloor;
+  const richHigh = manualUpper !== null ? rawEntryRich : effectiveEntryHigh;
+  const cheapLow = manualLower !== null ? rawEntryCheap : entryFloor;
+  const cheapHigh = manualLower !== null ? rawEntryCheap : effectiveEntryHigh;
 
   const fastReversion = halfLifeMin !== null && halfLifeMin <= 45 && (crossingsPerDay ?? 0) >= 4;
   const baseExit = fastReversion ? -clamp(0.35 * sigma, 1.5, 5.5) : -clamp(0.15 * sigma, 0.5, 2.0);
@@ -632,8 +714,8 @@ export function computeAdaptiveParams(input: AdaptiveInput): AdaptiveSnapshot {
   const slipLower = Math.min(config.minIocSlippageBps, slipUpper);
   const rawIocSlip = clamp(rawSlip, slipLower, slipUpper);
 
-  let entryBpsRich = round1Within(rawEntryRich, entryFloor, effectiveEntryHigh);
-  let entryBpsCheap = round1Within(rawEntryCheap, entryFloor, effectiveEntryHigh);
+  let entryBpsRich = round1Within(rawEntryRich, richLow, richHigh);
+  let entryBpsCheap = round1Within(rawEntryCheap, cheapLow, cheapHigh);
   const richExitUpperInit = Math.min(config.maxExitBps, entryBpsRich - 2);
   const cheapExitUpperInit = Math.min(config.maxExitBps, entryBpsCheap - 2);
   let exitBpsRich = round1Within(rawExitRich, Math.min(config.minExitBps, richExitUpperInit), richExitUpperInit);
@@ -642,14 +724,14 @@ export function computeAdaptiveParams(input: AdaptiveInput): AdaptiveSnapshot {
 
   const smooth = Boolean(
     previous?.ready
-    && previous.regime === regime
-    && previous.fallback === fallback
-    && (previous.breakdown?.profile ?? 'standard') === profile
+    && (l2Band
+      ? (previous.breakdown?.profile ?? 'standard') === 'l2_band'
+      : previous.regime === regime && previous.fallback === fallback && (previous.breakdown?.profile ?? 'standard') === profile)
     && [previous.entryBpsRich, previous.entryBpsCheap, previous.exitBpsRich, previous.exitBpsCheap, previous.iocSlippageBps].every(Number.isFinite),
   );
   if (smooth && previous) {
-    entryBpsRich = smoothStep(previous.entryBpsRich, rawEntryRich, entryFloor, effectiveEntryHigh, 2.5);
-    entryBpsCheap = smoothStep(previous.entryBpsCheap, rawEntryCheap, entryFloor, effectiveEntryHigh, 2.5);
+    if (manualUpper === null) entryBpsRich = smoothStep(previous.entryBpsRich, rawEntryRich, entryFloor, effectiveEntryHigh, 2.5);
+    if (manualLower === null) entryBpsCheap = smoothStep(previous.entryBpsCheap, rawEntryCheap, entryFloor, effectiveEntryHigh, 2.5);
     const richExitUpper = Math.min(config.maxExitBps, entryBpsRich - 2);
     const cheapExitUpper = Math.min(config.maxExitBps, entryBpsCheap - 2);
     exitBpsRich = smoothStep(previous.exitBpsRich, rawExitRich, Math.min(config.minExitBps, richExitUpper), richExitUpper, 1.0);
@@ -657,23 +739,26 @@ export function computeAdaptiveParams(input: AdaptiveInput): AdaptiveSnapshot {
     iocSlippageBps = smoothStep(previous.iocSlippageBps, rawIocSlip, slipLower, slipUpper, 5.0);
   }
 
+  const l2BandRichBps = l2Band ? round1(manualUpper ?? Math.max(0.5, entryBpsRich - feeOneWay)) : undefined;
+  const l2BandCheapBps = l2Band ? round1(manualLower ?? Math.max(0.5, entryBpsCheap - feeOneWay)) : undefined;
+
   const baseEntry = Math.min(entryBpsRich, entryBpsCheap);
   const stopBps = round1(clamp(cost + Math.max(3 * baseEntry, 4.5 * sigma), 25, 250));
-  const baseHold = profile === 'thin_edge'
-    ? (halfLifeMin !== null ? Math.round(clamp(Math.ceil(8 * halfLifeMin), 60, 2880)) : 480)
-    : (halfLifeMin !== null ? Math.round(clamp(Math.ceil(6 * halfLifeMin), 30, 720)) : 360);
+  const baseHold = profile === 'standard'
+    ? (halfLifeMin !== null ? Math.round(clamp(Math.ceil(6 * halfLifeMin), 30, 720)) : 360)
+    : (halfLifeMin !== null ? Math.round(clamp(Math.ceil(8 * halfLifeMin), 60, 2880)) : 480);
   const maxHoldMinutesRich = carryOf('a_rich') < -0.5 ? Math.max(30, Math.round(baseHold * 0.65)) : baseHold;
   const maxHoldMinutesCheap = carryOf('a_cheap') < -0.5 ? Math.max(30, Math.round(baseHold * 0.65)) : baseHold;
 
   let rawClip = Math.max(0, Math.min(config.clipUsd, safeLivePerTrade, config.maxPairNotionalUsd));
   const impact1kBps = sampleImpact1kBps(latestSample, pair.ratio);
-  if (impact1kBps !== null) {
+  if (!l2Band && impact1kBps !== null) {
     if (impact1kBps > 4) rawClip *= 0.5;
     else if (impact1kBps > 2) rawClip *= 0.75;
   }
   if (singleLegRate !== null && singleLegRate > 0.1) rawClip *= 0.65;
   const clipUsd = Math.floor(rawClip);
-  const minFloor = Math.max(15, Math.ceil(pair.a.market.minQuote * 1.2), Math.ceil(pair.b.market.minQuote * 1.2));
+  const minFloor = Math.max(l2Band ? (config.l2MinOrderUsd ?? 10) : 15, Math.ceil(pair.a.market.minQuote * 1.2), Math.ceil(pair.b.market.minQuote * 1.2));
 
   const breakdown: AdaptiveBreakdown = {
     costFloorBps: round1(costFloor),
@@ -695,6 +780,12 @@ export function computeAdaptiveParams(input: AdaptiveInput): AdaptiveSnapshot {
     ...(fillRate !== null && fillRate < 0.85 ? { fillRatePct: Math.round(fillRate * 100) } : {}),
     profile,
     inventoryMode,
+    ...(l2Band ? {
+      l2HedgeMode,
+      l2BandRichBps,
+      l2BandCheapBps,
+      l2ManualBand: manualUpper !== null || manualLower !== null,
+    } : {}),
   };
   const reasons = formatAdaptiveReasons({
     costFloorBps: breakdown.costFloorBps,
@@ -717,9 +808,13 @@ export function computeAdaptiveParams(input: AdaptiveInput): AdaptiveSnapshot {
     clipUsd,
     fillRatePct: breakdown.fillRatePct,
     iocSlippageBps,
-    smoothed: smooth,
+    smoothed: smooth && (manualUpper === null || manualLower === null),
     profile,
     inventoryMode,
+    l2HedgeMode: breakdown.l2HedgeMode,
+    l2BandRichBps: breakdown.l2BandRichBps,
+    l2BandCheapBps: breakdown.l2BandCheapBps,
+    l2ManualBand: breakdown.l2ManualBand,
   });
 
   if (clipUsd < minFloor) {

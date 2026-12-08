@@ -13,7 +13,8 @@ import { ArbAdaptivePanel, ArbBacktestTraceChart, ArbMiniSpark } from './ArbAdap
 import { mergeServerDraft, type DraftState } from './form-shared.ts';
 import { Badge, EquityChart, Metric, useGuardedWrite, useWrite } from './parts.tsx';
 import {
-  ARB_ADVANCED_KEYS, ARB_INVENTORY_MODE_OPTIONS, ARB_OPEN_MODE_OPTIONS, ARB_PROFILE_OPTIONS, arbConfigForm, arbFieldErrors, arbFundingCarryBpsPerHour, arbLimitConflicts, arbVisibleFields,
+  ARB_ADVANCED_KEYS, ARB_INVENTORY_MODE_OPTIONS, ARB_L2_HEDGE_MODE_OPTIONS, ARB_L2_KEYS, ARB_OPEN_MODE_OPTIONS, ARB_PROFILE_OPTIONS, KUANGE_IO_XYZ_PRESET_NOTE, applyKuangeIoXyzPreset,
+  arbConfigForm, arbFieldErrors, arbFundingCarryBpsPerHour, arbLimitConflicts, arbVisibleFields,
   growthModeLabel, hasArbErrorsIn, parseArbConfigForm, sameArbForm, sortArbCandidates,
   type ArbCandidateFilter, type ArbConfigForm, type ArbNumberField,
 } from './varlighter-arb-form.ts';
@@ -132,7 +133,7 @@ export function VarLighterArb({
   const dirty = !sameArbForm(form, base);
   const parsed = parseArbConfigForm(form);
   formRef.current = form;
-  const visible = arbVisibleFields(form.openMode, errors);
+  const visible = arbVisibleFields(form.openMode, errors, form.profile);
   const conflicts = arbLimitConflicts(form, {
     perTradeUsd: data.livePerTradeUsd,
     maxOpen: data.liveMaxOpen,
@@ -347,7 +348,7 @@ export function VarLighterArb({
       <Metric
         label="已入选 / 就绪配对"
         value={`${summary.selectedPairs} / ${summary.readyPairs}`}
-        foot={`档位 ${data.config.profile === 'thin_edge' ? '薄边际 thin_edge' : '标准'} · 库存 ${data.config.inventoryMode === 'rolling' ? '连续滚动 rolling' : '离散切片'} · 模式 ${data.config.openMode === 'parallel_ioc' ? '并发 IOC' : '顺序对冲'} · 生效切片 ${usd(Math.min(data.config.clipUsd, data.livePerTradeUsd), 0)}${data.config.clipUsd > data.livePerTradeUsd ? `（受实盘 ${usd(data.livePerTradeUsd, 0)} 截断）` : ''}`}
+        foot={`档位 ${data.config.profile === 'l2_band' ? 'L2 穿档 l2_band' : data.config.profile === 'thin_edge' ? '薄边际 thin_edge' : '标准'} · 库存 ${(data.config.inventoryMode === 'rolling' || data.config.profile === 'l2_band') ? '连续滚动 rolling' : '离散切片'} · 模式 ${data.config.openMode === 'parallel_ioc' ? '并发 IOC' : '顺序对冲'} · 生效切片 ${usd(Math.min(data.config.clipUsd, data.livePerTradeUsd), 0)}${data.config.clipUsd > data.livePerTradeUsd ? `（受实盘 ${usd(data.livePerTradeUsd, 0)} 截断）` : ''}`}
       />
       <Metric
         label="自适应在持切片"
@@ -371,13 +372,25 @@ export function VarLighterArb({
     <section className="panel" aria-label="自适应策略参数">
       <div className="panel-heading">
         <h2><SlidersHorizontal size={15} aria-hidden="true" /> 自适应参数调优</h2>
-        <span className="muted">{form.profile === 'thin_edge' ? '薄边际 P90/σ 温和目标（48h 上限）' : 'P90/95 分位数（12h 上限）'} + 成本底线 + 资金费倾斜 + EMA 平滑（0 挂单，仅保护 IOC）</span>
+        <span className="muted">
+          {form.profile === 'l2_band'
+            ? '双边 L2 穿档 + 线性库存加价（免 4×滑点，24/7 周末降级）'
+            : form.profile === 'thin_edge'
+              ? '薄边际 P90/σ 温和目标（48h 上限） + 成本底线 + 资金费倾斜 + EMA 平滑（0 挂单，仅保护 IOC）'
+              : 'P90/95 分位数（12h 上限） + 成本底线 + 资金费倾斜 + EMA 平滑（0 挂单，仅保护 IOC）'}
+        </span>
       </div>
       <div className="vl-arb-toggles">
         <span className="vl-arb-mode">
           <Badge tone={activeSelectedCount > 0 ? 'info' : ''}>{activeSelectedCount > 0 ? `已启用 ${activeSelectedCount} 对` : '暂无启用配对'}</Badge>
           <small>在 <a href={varLighterHref('overview')}>价差总览</a> 将双行情流配对设为「自适应」即可启停，实盘白名单自动同步</small>
         </span>
+        <div className="vl-arb-preset-row">
+          <button type="button" className="button secondary" onClick={() => setForm(applyKuangeIoXyzPreset)}>
+            一键填入宽哥 io ⇄ xyz 保守起步（$300 / $2,000）
+          </button>
+          <small className="muted">{KUANGE_IO_XYZ_PRESET_NOTE}</small>
+        </div>
         <label className="vl-live-checkrow">
           <input
             type="checkbox"
@@ -388,7 +401,17 @@ export function VarLighterArb({
         </label>
         <label className="vl-arb-mode">
           <span>策略档位</span>
-          <select value={form.profile} onChange={e => setForm(v => ({ ...v, profile: e.target.value as ArbConfigForm['profile'] }))}>
+          <select
+            value={form.profile}
+            onChange={e => {
+              const nextProfile = e.target.value as ArbConfigForm['profile'];
+              setForm(v => ({
+                ...v,
+                profile: nextProfile,
+                ...(nextProfile === 'l2_band' && v.profile !== 'l2_band' ? { inventoryMode: 'rolling', l2HedgeMode: 'wide_ioc' } : {}),
+              }));
+            }}
+          >
             {ARB_PROFILE_OPTIONS.map(opt => <option key={opt.value} value={opt.value}>{opt.label}</option>)}
           </select>
         </label>
@@ -403,7 +426,7 @@ export function VarLighterArb({
           <select value={form.openMode} onChange={e => setForm(v => ({ ...v, openMode: e.target.value as ArbConfig['openMode'] }))}>
             {ARB_OPEN_MODE_OPTIONS.map(opt => <option key={opt.value} value={opt.value}>{opt.label}</option>)}
           </select>
-          {form.openMode === 'sequential' ? <small>沿用实盘准备的第一腿滑点（{data.liveOpenLegASlippageBps ?? 2} bps）与第二腿限价保护（{data.liveSlippageBps} bps）</small> : null}
+          {form.openMode === 'sequential' ? <small>沿用实盘准备的第一腿滑点（{data.liveOpenLegASlippageBps ?? 2} bps）与{form.profile === 'l2_band' && form.l2HedgeMode === 'wide_ioc' ? '第二腿宽滑点 IOC（25–50 bps）' : `第二腿限价保护（${data.liveSlippageBps} bps）`}</small> : null}
         </label>
       </div>
 
@@ -416,6 +439,21 @@ export function VarLighterArb({
       ) : null}
 
       <div className="vl-arb-grid">{visible.core.map(field => renderArbField(field, true))}</div>
+
+      {form.profile === 'l2_band' || hasArbErrorsIn(errors, ARB_L2_KEYS) ? (
+        <div className="vl-arb-l2-cfg" aria-label="L2 穿档与连续库存参数">
+          <div className="vl-arb-toggles">
+            <label className="vl-arb-mode">
+              <span>顺序开仓对冲策略</span>
+              <select value={form.l2HedgeMode} onChange={e => setForm(v => ({ ...v, l2HedgeMode: e.target.value as ArbConfigForm['l2HedgeMode'] }))}>
+                {ARB_L2_HEDGE_MODE_OPTIONS.map(opt => <option key={opt.value} value={opt.value}>{opt.label}</option>)}
+              </select>
+              <small>single-wallet io ⇄ xyz 走并发 placeBatch；切顺序模式时 wide_ioc 让 xyz 直接宽滑点一次性吃齐不回补 io</small>
+            </label>
+          </div>
+          <div className="vl-arb-grid">{visible.l2.map(field => renderArbField(field, true))}</div>
+        </div>
+      ) : null}
 
       <details className="vl-help vl-arb-adv" open={advOpen} onToggle={e => setAdvOpen(e.currentTarget.open)}>
         <summary>
@@ -565,7 +603,12 @@ export function VarLighterArb({
                         <div>
                           {statusBadge}{' '}
                           <span>{row.openClips}/{data.config.maxClipsPerPair} 笔</span>
-                          {row.openClips > 0 ? <small>名义 {usd(row.openNotionalUsd, 0)}</small> : null}
+                          {row.openClips > 0 ? (
+                            <small>
+                              名义 {usd(row.openNotionalUsd, 0)}
+                              {data.config.profile === 'l2_band' && row.invAddBps !== undefined && row.invAddBps > 0 ? ` · 库存加价 +${plain(row.invAddBps, 1)} bps` : ''}
+                            </small>
+                          ) : null}
                         </div>
                         <small className={(adapt && !adapt.ready) || (activeArb && !row.liveSelected) ? 'vl-warn' : undefined}>
                           {adapt && !adapt.ready
@@ -734,7 +777,10 @@ function ArbBreakdownDetail({ row }: { row: ArbCandidateView }) {
           <div><dt>成本底线</dt><dd>{plain(bd.costFloorBps)} bps</dd></div>
           <div><dt>半盘口 / 往返费</dt><dd>{plain(bd.bookCostBps / 2)} + {plain(bd.feeRoundTripBps)} bps</dd></div>
           <div><dt>有效滑点（EWMA）</dt><dd>{plain(bd.effSlippageBps)} bps</dd></div>
-          <div><dt>统计目标（{bd.profile === 'thin_edge' ? 'P90/σ 薄边际' : 'P90/95'}）</dt><dd>{plain(bd.statTargetBps)} bps</dd></div>
+          <div><dt>统计目标（{bd.profile === 'l2_band' ? 'L2 P90/σ' : bd.profile === 'thin_edge' ? 'P90/σ 薄边际' : 'P90/95'}）</dt><dd>{plain(bd.statTargetBps)} bps</dd></div>
+          {bd.profile === 'l2_band' && bd.l2BandRichBps !== undefined && bd.l2BandCheapBps !== undefined ? (
+            <div><dt>L2 扣费净轨（{bd.l2ManualBand ? '手动' : '自适应'}）</dt><dd>+{plain(bd.l2BandRichBps)} / -{plain(bd.l2BandCheapBps)} bps</dd></div>
+          ) : null}
           <div><dt>实盘质量惩罚</dt><dd>+{plain(bd.telemetryAdjBps)} bps</dd></div>
           <div><dt>1k 盘口冲击</dt><dd>{bd.impact1kBps === null ? '—' : `${plain(bd.impact1kBps)} bps`}</dd></div>
         </dl>

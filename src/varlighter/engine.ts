@@ -41,10 +41,11 @@ import { writeDexChange, type DexCommandWrite } from '../dex/command-write.ts';
 import { createDexCommandStore } from '../dex/command-store.ts';
 import { KEY_VENUES, configuredVenues, type DexAccounts, type DexAccountsSource, type KeyVenue } from '../dex/keys.ts';
 import { DEX_COMMANDS, type DexOperation } from '../dex/trade-commands.ts';
-import { ASSET_KINDS, COMBOS, DEFAULT_COMBOS, KIND_NAMES, LEG_SYMBOL, LIVE_VENUES, RATIO_MAX, RATIO_MIN, REGIME_NAMES, SAMPLE_FIELDS, SAMPLE_FORMAT, VENUE_IDS, VENUE_NAMES,
+import { ASSET_KINDS, COMBOS, DEFAULT_COMBOS, KIND_NAMES, LEG_SYMBOL, LIVE_VENUES, RATIO_MAX, RATIO_MIN, REGIMES, REGIME_NAMES, SAMPLE_FIELDS, SAMPLE_FORMAT, VENUE_IDS, VENUE_NAMES,
   bothLive, bucketOf, comboName, comboPairs, comboVenues, customPairInfo, formatRatio, hyperliquidCoinOf, hyperliquidDexOf, isHyperliquidVenue, isLive, legKey, lighterMarket, midBasis, pairKey, pairTitle, parsePairKey,
   regimeOf, regimesOf, sameSymbol, sortPairs, spreadOf, targetSpread, upgradeKey, varHourly, varMarket, varQuoteQty,
-  type AssetKind, type Combo, type CustomPair, type HyperliquidVenue, type Leg, type LegInfo, type LiveVenue, type MarketSpec, type PairInfo, type Sample, type SizeBucket, type Spread, type VarListing, type VenueId } from './model.ts';
+  type AssetKind, type Combo, type CustomPair, type HyperliquidVenue, type Leg, type LegInfo, type LiveVenue, type MarketSpec, type PairInfo, type Regime, type Sample, type SizeBucket, type Spread, type VarListing, type VenueId } from './model.ts';
+const ALL_REGIMES: Regime[] = [...REGIMES];
 import { orderPlan, type OrderPlan } from './plan.ts';
 import { LIVE_EXEC_RANGES, LiveError, REVERT_MIN_SLIPPAGE_BPS, createLiveTrader, type ArbClipPolicy, type BlockerMemo, type LiveBlock, type LivePosition, type LiveSignal, type LiveTrader } from './live.ts';
 import { createScalpTrader, type ScalpClosedTrade, type ScalpFeeRate, type ScalpLiveCandidate, type ScalpLiveOrder, type ScalpTrader } from './scalp-live.ts';
@@ -97,6 +98,7 @@ import { ENTROPY_COST_AFTER_FILL_MS, ENTROPY_COST_POLL_MS, ENTROPY_REFERRER_REBA
 import { createAgentProofCache } from './agent-proof.ts';
 import { createRebateLedger, type RebateLedgerQuery } from './rebate-ledger.ts';
 import { ARB_CONFIG_KEY, ARB_MAX_PAIRS, DEFAULT_ARB_CONFIG, computeAdaptiveParams, computeSyncedLivePairs, readArbConfig, summarizeArbTelemetry, type AdaptiveSnapshot, type ArbConfig, type ArbTelemetry, type ArbTelemetryPosition } from './arb-adaptive.ts';
+import { computeInvAddBps, isAddingInventoryDirection, planL2BandArb, type L2BandPlan } from './l2-arb.ts';
 import { ATTENTION_BLOCKS, DEFAULT_GLOBAL, DEFAULT_SYMBOL, DIRECTIONS, ParamsError, closePosition, closeSpread, confirmOpen, decide, effectiveExitBps, openEconomics, slippageBudgetBps, legFeeBps,
   deviationToClose, markToMarket, openBlocker, openPosition, positionSpread, readGlobalParams, readSymbolParams, recommendParams, upgradeDirection, upgradeGlobal,
   CLOSE_REASON_NAMES, DIRECTION_NAMES, type DecideOverrides, type Direction, type GlobalParams, type LegFees, type Position, type SymbolParams } from './strategy.ts';
@@ -478,6 +480,8 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
   /** 行情流的腿（场所:市场编号）→ 用到它、两腿都是行情流的配对。 */
   let pushPairs = new Map<string, PairInfo[]>();
   const pushErrorAt = new Map<string, number>();
+  /** l2_band 旧盘口防重打记录：配对键 → 上次已发单成交/提交时所见最新 L2 盘口时间戳。 */
+  const lastTradedBookAt = new Map<string, number>();
   const lastQuoteAt = new Map<string, number>(), lastLiveAt = new Map<string, number>(), latest = new Map<string, Sample>();
   const trackers = new Map<string, BaselineTracker>();
   /** 后台循环在跑：页面要用而还没预热的基线排在这里，由循环分批预热（判断开平仓要用的仍当场预热）。 */
@@ -1136,7 +1140,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       return out;
     },
     entropyExec: () => entropyExecStream?.status() ?? null,
-    cooldownMs: (symbol, closeReason) => isArbPair(symbol) && (closeReason === 'revert' || closeReason === 'rolling_unwind') ? arbConfig.clipCooldownSec * 1_000 : storedOf(symbol).cooldownMinutes * 60_000,
+    cooldownMs: (symbol, closeReason) => isArbPair(symbol) && (closeReason === 'revert' || closeReason === 'rolling_unwind' || (arbConfig.profile === 'l2_band' && closeReason === 'not_filled')) ? arbConfig.clipCooldownSec * 1_000 : storedOf(symbol).cooldownMinutes * 60_000,
     onFinished: (position, committedCooldown) => {
       cooldown = committedCooldown;
       arbSnapshots.delete(position.symbol);
@@ -1160,7 +1164,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       const benchTarget = venue === 'xyz' ? (liveKeys.read().keys.xyz ? null : 'entropy') : venue;
       return benchTarget ? (orderBencher?.liveBlock(benchTarget, symbol) ?? null) : null;
     },
-    isRollingPair: symbol => isArbPair(symbol) && (arbConfig.inventoryMode ?? 'discrete') === 'rolling',
+    isRollingPair: symbol => isArbPair(symbol) && ((arbConfig.inventoryMode ?? 'discrete') === 'rolling' || arbConfig.profile === 'l2_band'),
   }) : null;
   const marginGuardian = createMarginGuardian({
     now,
@@ -2069,6 +2073,13 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
   }
   const held = (): Map<string, LivePosition> => new Map([...heldByPair()].map(([key, list]) => [key, list[0]!]));
   const isArbPair = (key: string): boolean => arbConfig.enabled && arbConfig.pairs.includes(key);
+  const isL2BandPair = (key: string): boolean => isArbPair(key) && arbConfig.profile === 'l2_band';
+  const wantsFastDepth = (venue: VenueId): boolean =>
+    isHyperliquidVenue(venue) && arbConfig.enabled && arbConfig.profile === 'l2_band'
+    && arbConfig.pairs.some(key => {
+      const parsed = parsePairKey(key);
+      return Boolean(parsed && (parsed.a.venue === venue || parsed.b.venue === venue));
+    });
   /** 有实盘模块时，持仓笔数、总额与当日亏损统一以「实盘限额」为准，不再受旧版全局参数的三项重复限额二次截断；保留 paused 兜底。 */
   function liveRiskGlobal(): GlobalParams {
     if (!liveTrader) return settings.global;
@@ -2084,7 +2095,9 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     maxClipsPerPair: arbConfig.maxClipsPerPair,
     maxPairNotionalUsd: arbConfig.maxPairNotionalUsd,
     clipCooldownMs: arbConfig.clipCooldownSec * 1_000,
-    inventoryMode: arbConfig.inventoryMode ?? 'discrete',
+    inventoryMode: arbConfig.profile === 'l2_band' ? 'rolling' : (arbConfig.inventoryMode ?? 'discrete'),
+    profile: arbConfig.profile ?? 'standard',
+    l2HedgeMode: arbConfig.profile === 'l2_band' ? (arbConfig.l2HedgeMode ?? 'wide_ioc') : (arbConfig.l2HedgeMode ?? 'economic'),
   });
   let closedViewCache: {
     version: string;
@@ -2265,11 +2278,14 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       : saved?.entrySpread ?? 0;
     const fees = saved ?? (pair ? feesOf(pair) : null);
     const baseline = saved?.entryBaseline ?? (pair ? baselineOf(pair, now())?.median : undefined) ?? entrySpread;
+    const rawNotional = saved?.notionalUsd ?? (position.a.entryQuote > 0 ? position.a.entryQuote : position.plan.qty * position.plan.limit);
+    const remFrac = position.a.qty > 0 ? Math.max(0, Math.min(1, remaining / position.a.qty)) : 1;
+    const notionalUsd = position.a.exitQty > 0 ? rawNotional * remFrac : rawNotional;
     return {
       id: position.id, symbol: position.symbol, direction: position.direction, openedAt: position.openedAt, ratio,
       qty: position.a.qty > 0 ? Math.max(0, remaining) : position.plan.qty,
       bQty: Math.max(0, position.b.qty - position.b.exitQty),
-      notionalUsd: saved?.notionalUsd ?? (position.a.entryQuote > 0 ? position.a.entryQuote : position.plan.qty * position.plan.limit),
+      notionalUsd,
       entrySpread, entryBaseline: baseline, entryRegime: saved?.entryRegime ?? (pair ? regimeOf(pair.kind, position.openedAt) : 'all'),
       aEntry: aEntry ?? position.plan.limit, bEntry: bEntry ?? (position.plan.bLimit ?? 0) * ratio,
       estimated: (saved?.estimated ?? false) || position.a.estimated || position.b.estimated || aEntry === null || bEntry === null,
@@ -2277,6 +2293,40 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       ...(saved?.entryCostBps !== undefined && { entryCostBps: saved.entryCostBps }),
     };
   }
+  const signedNetNotionalOf = (clips: readonly LivePosition[]): number => {
+    let net = 0;
+    for (const clip of clips) {
+      const sign = clip.direction === 'a_cheap' ? 1 : -1;
+      net += sign * strategyOf(clip).notionalUsd;
+    }
+    return net;
+  };
+  const liveL2BookOf = (leg: LegInfo): { snapshot: { bids: readonly (readonly [number, number])[]; asks: readonly (readonly [number, number])[]; at: number }; updatedAt: number } | null => {
+    if (!isLive(leg.venue)) return null;
+    const stream = live.get(leg.venue)?.stream;
+    if (!stream) return null;
+    const snapshot = stream.depth(leg.market.id);
+    if (!snapshot || !snapshot.bids?.length || !snapshot.asks?.length) return null;
+    const updatedAt = stream.depthUpdatedAt?.(leg.market.id) ?? snapshot.at;
+    return { snapshot: { bids: snapshot.bids, asks: snapshot.asks, at: snapshot.at }, updatedAt };
+  };
+  const syntheticSpreadFromL2Plan = (pair: PairInfo, sample: Sample, l2Plan: L2BandPlan) => {
+    const aBid = l2Plan.direction === 'a_rich' ? l2Plan.aAvgPx : sample.aBid0;
+    const aAsk = l2Plan.direction === 'a_cheap' ? l2Plan.aAvgPx : sample.aAsk0;
+    const bBidPx = l2Plan.direction === 'a_cheap' ? l2Plan.bAvgPx : sample.bBid0;
+    const bAskPx = l2Plan.direction === 'a_rich' ? l2Plan.bAvgPx : sample.bAsk0;
+    const bBid = pair.ratio * bBidPx;
+    const bAsk = pair.ratio * bAskPx;
+    const bMid = (bBid + bAsk) / 2;
+    const aMid = (aBid + aAsk) / 2;
+    return {
+      mid: (aMid / bMid - 1) * 1e4,
+      sellA: (aBid - bAsk) / bMid * 1e4,
+      buyA: (aAsk - bBid) / bMid * 1e4,
+      estimated: false,
+      prices: { aBid, aAsk, bBid, bAsk, bMid },
+    };
+  };
   /** 这个配对会不会开实盘：总览启用或纳入自适应套利、实盘总开关开着且勾选了这个配对、两腿都是下单场所。 */
   function tradable(pair: PairInfo, params: SymbolParams): boolean {
     if (!liveTrader || (!params.enabled && !isArbPair(pair.key)) || pair.a.venue === 'var' || pair.b.venue === 'var') return false;
@@ -2468,6 +2518,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       }
       runtime.tickIds = nextIds;
       runtime.stream?.setDepthMarkets(subscribed);
+      runtime.stream?.setFastDepth?.(wantsFastDepth(runtime.venue));
     }
     recording.syncLegs();
   }
@@ -2525,9 +2576,20 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
             ? runtime.stream.medianLagMs()
             : null;
           makerEngine?.onVenueDepth(runtime.venue, id, snapshot, lag);
+          if (arbConfig.enabled && arbConfig.profile === 'l2_band') {
+            const list = pushPairs.get(`${runtime.venue}:${id}`);
+            if (list?.length) {
+              const open = heldByPair(), time = now();
+              for (const pair of list) {
+                if (!isL2BandPair(pair.key)) continue;
+                liveTrader?.notePair(pair.key);
+                evaluatePushPair(pair, time, open);
+              }
+            }
+          }
         };
         runtime.stream = isHyperliquidVenue(runtime.venue)
-          ? new HyperliquidStream({ venue: runtime.venue, connect: open, now, log, onTop: id => onTop(runtime.venue, id), onDepth })
+          ? new HyperliquidStream({ venue: runtime.venue, connect: open, now, log, onTop: id => onTop(runtime.venue, id), onDepth, fastDepth: wantsFastDepth(runtime.venue) })
           : new LighterStream({ venue: runtime.venue, connect: open, now, log, onTop: id => onTop(runtime.venue, id), onDepth });
         runtime.stream.start();
         if (isHyperliquidVenue(runtime.venue)) syncHyperliquidMarkets(runtime.venue);
@@ -2801,7 +2863,11 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     return time;
   }
 
-  type SampleStep = { pair: PairInfo; sample: Sample; params: SymbolParams; position: Position | null; closeTarget: LivePosition | null; adaptive: AdaptiveSnapshot | null; baseline: Baseline | null; decision: ReturnType<typeof decide>; signalAt: number | null };
+  type SampleStep = {
+    pair: PairInfo; sample: Sample; params: SymbolParams; position: Position | null; closeTarget: LivePosition | null;
+    adaptive: AdaptiveSnapshot | null; baseline: Baseline | null; decision: ReturnType<typeof decide>; signalAt: number | null;
+    l2Plan?: L2BandPlan | null; partialTarget?: { aQty: number; bQty: number } | null; bookAt?: number | null;
+  };
 
   /** rolling 反向滚动减仓选片：优先选浮盈最好的 open 切片，其次最早入场。 */
   function pickRollingUnwindClip(clips: readonly LivePosition[], spread: Spread): LivePosition {
@@ -2822,7 +2888,8 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
   function evaluateSampleSteps(pair: PairInfo, sample: Sample, clips: readonly LivePosition[], time: number): { closeSteps: SampleStep[]; openStep: SampleStep | null; pendingSignal: boolean } {
     const params = paramsOf(pair.key);
     const arb = isArbPair(pair.key);
-    const rolling = arb && (arbConfig.inventoryMode ?? 'discrete') === 'rolling';
+    const l2Band = arb && arbConfig.profile === 'l2_band';
+    const rolling = arb && ((arbConfig.inventoryMode ?? 'discrete') === 'rolling' || l2Band);
     const openClips = clips.filter(clip => clip.state === 'open');
     const evalCloseClips = clips.filter(isCloseEvalClip);
     const evalCloseIds = new Set(evalCloseClips.map(clip => clip.id));
@@ -2846,7 +2913,8 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     for (const clip of evalCloseClips) {
       const gentleClosing = isRevertClosing(clip) || isRollingUnwindClosing(clip);
       const pos = strategyOf(clip);
-      const rules = holdParams(clip, time);
+      const baseRules = holdParams(clip, time);
+      const rules = l2Band ? { ...baseRules, regimes: ALL_REGIMES } : baseRules;
       // 仅对常规未单腿的开放/回归持仓附加实时保利净利底线；已单腿（v0.147.0）及 stop/timeout 绝不拦阻。
       const dec = decide(sample, baseline, rules, pos, undefined, !clip.singleLeg ? closeOverrides : undefined);
       const suppressedRevert = dec.kind === 'close' && dec.reason === 'revert'
@@ -2866,7 +2934,117 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     let openStep: SampleStep | null = null;
     let pendingSignal = false;
     if ((canTryOpen || canEvalRollingOpposite) && !closeSteps.length && !anyClosing && clips.every(clip => clip.state === 'open')) {
-      if (arb) {
+      if (l2Band) {
+        const snap = arbSnapshotFor(pair, time);
+        const fees = feesOf(pair);
+        const bookA = liveL2BookOf(pair.a);
+        const bookB = liveL2BookOf(pair.b);
+        const latestBookAt = bookA && bookB ? Math.max(bookA.updatedAt, bookB.updatedAt) : null;
+        const lastBook = lastTradedBookAt.get(pair.key);
+        const bookFresh = latestBookAt !== null && (lastBook === undefined || latestBookAt > lastBook);
+        if (!snap.ready || !baseline || !fees || !bookA || !bookB || !bookFresh) {
+          clearPendingSignal(pair.key);
+        } else {
+          const limits = liveTrader?.settings().limits;
+          const maxOrderUsd = Math.min(snap.clipUsd, limits?.perTradeUsd ?? snap.clipUsd);
+          const netNotional = signedNetNotionalOf(clips);
+          const absNet = Math.abs(netNotional);
+          const existingDir = clips[0]?.direction ?? null;
+          const oppDir: Direction | null = existingDir ? (existingDir === 'a_rich' ? 'a_cheap' : 'a_rich') : null;
+          const feeOneWay = fees.aFeeBps + fees.bFeeBps;
+          const bandFor = (dir: Direction): number => dir === 'a_rich'
+            ? (snap.breakdown?.l2BandRichBps ?? Math.max(0.5, snap.entryBpsRich - feeOneWay))
+            : (snap.breakdown?.l2BandCheapBps ?? Math.max(0.5, snap.entryBpsCheap - feeOneWay));
+          const maxBookAgeMs = settings.global.maxQuoteAgeSec * 1_000;
+          const takeFraction = arbConfig.l2TakeFraction ?? 0.5;
+          const minOrderUsd = arbConfig.l2MinOrderUsd ?? 10;
+          const floorFrac = arbConfig.l2InvFloorFrac ?? 0.25;
+          const scaleBps = arbConfig.l2InvScaleBps ?? 10;
+
+          let chosenUnwind: { plan: L2BandPlan; spread: Spread } | null = null;
+          if (oppDir && openClips.length > 0 && params.directions.includes(oppDir)) {
+            const unwindRes = planL2BandArb({
+              pair, direction: oppDir, aBook: bookA.snapshot, bBook: bookB.snapshot,
+              aFeeBps: fees.aFeeBps, bFeeBps: fees.bFeeBps, midlineBps: baseline.median, bandBps: bandFor(oppDir), invAddBps: 0,
+              takeFraction, minOrderUsd, maxOrderUsd, headroomUsd: absNet, now: time, maxBookAgeMs,
+            });
+            if (unwindRes.ok) {
+              chosenUnwind = { plan: unwindRes.plan, spread: syntheticSpreadFromL2Plan(pair, sample, unwindRes.plan) };
+            }
+          }
+
+          let chosenOpen: { plan: L2BandPlan; spread: Spread; entryBps: number; exitBps: number; holdMin: number } | null = null;
+          if (!chosenUnwind && canTryOpen && !revertCandidates.length) {
+            const candidateDirs = existingDir ? (params.directions.includes(existingDir) ? [existingDir] : []) : params.directions;
+            const roomUsd = Math.max(0, arbConfig.maxPairNotionalUsd - absNet);
+            for (const dir of candidateDirs) {
+              const adding = isAddingInventoryDirection(netNotional, dir);
+              const invAdd = computeInvAddBps(netNotional, arbConfig.maxPairNotionalUsd, adding, floorFrac, scaleBps);
+              const res = planL2BandArb({
+                pair, direction: dir, aBook: bookA.snapshot, bBook: bookB.snapshot,
+                aFeeBps: fees.aFeeBps, bFeeBps: fees.bFeeBps, midlineBps: baseline.median, bandBps: bandFor(dir), invAddBps: invAdd,
+                takeFraction, minOrderUsd, maxOrderUsd, headroomUsd: roomUsd, now: time, maxBookAgeMs,
+              });
+              if (!res.ok) continue;
+              if (!chosenOpen || res.plan.vwapNetEdgeBps > chosenOpen.plan.vwapNetEdgeBps) {
+                const rich = dir === 'a_rich';
+                chosenOpen = {
+                  plan: res.plan,
+                  spread: syntheticSpreadFromL2Plan(pair, sample, res.plan),
+                  entryBps: (rich ? snap.entryBpsRich : snap.entryBpsCheap) + invAdd,
+                  exitBps: rich ? snap.exitBpsRich : snap.exitBpsCheap,
+                  holdMin: rich ? snap.maxHoldMinutesRich : snap.maxHoldMinutesCheap,
+                };
+              }
+            }
+          }
+
+          if (chosenUnwind) {
+            const dev = chosenUnwind.plan.direction === 'a_rich'
+              ? chosenUnwind.spread.sellA - baseline.median
+              : baseline.median - chosenUnwind.spread.buyA;
+            const dec = { kind: 'open', direction: chosenUnwind.plan.direction, deviation: dev, spread: chosenUnwind.spread } as const;
+            pendingSignal = true;
+            const signalAt = confirmSignalPersistence(pair.key, dec, true, time);
+            if (signalAt !== null) {
+              const target = pickRollingUnwindClip(openClips, chosenUnwind.spread);
+              if (!liveTrader?.closeBlock?.(target.id, 'rolling_unwind')) {
+                closeSteps.push({
+                  pair, sample, params: { ...holdParams(target, time), regimes: ALL_REGIMES }, position: strategyOf(target), closeTarget: target,
+                  adaptive: snap, baseline, decision: { kind: 'close', reason: 'rolling_unwind', spread: chosenUnwind.spread, deviation: dev },
+                  signalAt, l2Plan: chosenUnwind.plan, partialTarget: { aQty: chosenUnwind.plan.aQty, bQty: chosenUnwind.plan.bQty }, bookAt: latestBookAt,
+                });
+              }
+            }
+          } else if (chosenOpen) {
+            const dev = chosenOpen.plan.direction === 'a_rich'
+              ? chosenOpen.spread.sellA - baseline.median
+              : baseline.median - chosenOpen.spread.buyA;
+            const dec = { kind: 'open', direction: chosenOpen.plan.direction, deviation: dev, spread: chosenOpen.spread } as const;
+            pendingSignal = true;
+            const signalAt = confirmSignalPersistence(pair.key, dec, true, time);
+            if (signalAt !== null) {
+              const dirParams: SymbolParams = {
+                ...params,
+                enabled: true,
+                regimes: ALL_REGIMES,
+                notionalUsd: chosenOpen.plan.notionalUsd,
+                entryBps: chosenOpen.entryBps,
+                exitBps: chosenOpen.exitBps,
+                stopBps: snap.stopBps,
+                maxHoldMinutes: chosenOpen.holdMin,
+                directions: [chosenOpen.plan.direction],
+              };
+              openStep = {
+                pair, sample, params: dirParams, position: null, closeTarget: null, adaptive: snap, baseline,
+                decision: dec, signalAt, l2Plan: chosenOpen.plan, bookAt: latestBookAt,
+              };
+            }
+          } else {
+            clearPendingSignal(pair.key);
+          }
+        }
+      } else if (arb) {
         const snap = arbSnapshotFor(pair, time);
         if (!snap.ready) {
           clearPendingSignal(pair.key);
@@ -3146,15 +3324,20 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
    * 复核两腿并决定是否开平仓（第 18、19 节）：平仓信号交给实盘两腿并发只减仓平掉；开仓过了策略风控（读数取实盘持仓与实盘当日已实现）后，
    * 再过实盘自己的检查。返回不开的原因，或只负责提交的操作（样本落盘后才调用）。
    */
-  function tradeDecision({ pair, sample, params, position, closeTarget, adaptive, baseline, decision, signalAt }: SampleStep): string | (() => void) {
+  function tradeDecision({ pair, sample, params, position, closeTarget, adaptive, baseline, decision, signalAt, l2Plan, partialTarget, bookAt }: SampleStep): string | (() => void) {
     if (decision.kind === 'close' && position) {
       sample.decisionAt = now();
       const mark = markToMarket(position, decision.spread);
       return () => {
         if (decision.reason === 'rolling_unwind') clearPendingSignal(pair.key);
-        const accepted = liveTrader ? liveTrader.signalClose(pair.key, decision.reason, sample.decisionAt ?? now(), closeTarget?.id) : true;
+        const accepted = liveTrader
+          ? (closeTarget && decision.reason === 'rolling_unwind' && partialTarget
+            ? liveTrader.signalClosePosition(closeTarget.id, decision.reason, sample.decisionAt ?? now(), partialTarget)
+            : liveTrader.signalClose(pair.key, decision.reason, sample.decisionAt ?? now(), closeTarget?.id))
+          : true;
         if (!accepted) return;
-        try { store.event(now(), 'live', pair.key, `平仓信号（${CLOSE_REASON_NAMES[decision.reason]}）：价差 ${fmt(mark.exitSpread, 1)} 基点，相对入场 ${fmt(mark.pnlBps, 1)} 基点`); }
+        if (bookAt !== undefined && bookAt !== null) lastTradedBookAt.set(pair.key, bookAt);
+        try { store.event(now(), 'live', pair.key, `平仓信号（${CLOSE_REASON_NAMES[decision.reason]}）：价差 ${fmt(mark.exitSpread, 1)} 基点，相对入场 ${fmt(mark.pnlBps, 1)} 基点${partialTarget ? `（L2 部分减仓 ${partialTarget.aQty}）` : ''}`); }
         catch (error) { log(`varlighter: 平仓信号事件写入失败：${message(error)}`); }
       };
     }
@@ -3162,16 +3345,27 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     if (!liveTrader) return '这个服务没有开启实盘';
     const open = liveTrader.active(), fees = feesOf(pair), costs = { slippageBps: settings.global.slippageBps, aFeeBps: fees?.aFeeBps ?? 0, bFeeBps: fees?.bFeeBps ?? 0 };
     const effectiveGlobal = liveRiskGlobal();
+    const l2Band = Boolean(l2Plan && adaptive?.breakdown?.profile === 'l2_band');
     const risk = {
       openPositions: open.length, openNotionalUsd: open.reduce((sum, item) => sum + strategyOf(item).notionalUsd, 0),
       dailyNetUsd: store.liveNetSince(dayStart(sample.t)), cooldownUntil: cooldown[pair.key] ?? 0, eligible: eligible(pair), legBusy: legBusy(pair, open.map(item => item.symbol)),
-      feeUnknown: !fees, fallbackBaseline: baseline.fallback, autoPending: adaptive ? false : autoPending(pair.key),
+      feeUnknown: !fees, fallbackBaseline: l2Band ? false : baseline.fallback, autoPending: adaptive ? false : autoPending(pair.key),
     };
     sample.decisionAt = now();
-    const confirmed = confirmOpen(sample, baseline, params, decision, settings.global.maxQuoteAgeSec);
-    if (typeof confirmed === 'string') return confirmed;
-    const blocker = openBlocker(sample, params, effectiveGlobal, {
-      ...risk, ...openEconomics(confirmed, params, costs, confirmed.spread.varSource === 'token' ? decision : undefined),
+    let confirmed: Extract<ReturnType<typeof decide>, { kind: 'open' }>;
+    let economics: { expectedNetBps: number; costBps: number };
+    if (l2Plan) {
+      confirmed = decision;
+      const spreadCost = decision.spread.buyA - decision.spread.sellA;
+      economics = { expectedNetBps: Math.max(effectiveGlobal.minNetBps, l2Plan.vwapNetEdgeBps), costBps: spreadCost };
+    } else {
+      const checkedConfirm = confirmOpen(sample, baseline, params, decision, settings.global.maxQuoteAgeSec);
+      if (typeof checkedConfirm === 'string') return checkedConfirm;
+      confirmed = checkedConfirm;
+      economics = openEconomics(confirmed, params, costs, confirmed.spread.varSource === 'token' ? decision : undefined);
+    }
+    const blocker = openBlocker(sample, l2Band ? { ...params, regimes: ALL_REGIMES } : params, effectiveGlobal, {
+      ...risk, ...economics,
     });
     if (blocker) return blocker;
     const signal = openPosition(`s${sample.decisionAt.toString(36)}-${(++sequence).toString(36)}`, sample, params, confirmed, baseline, costs);
@@ -3185,6 +3379,16 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       check: { entryBps: params.entryBps, exitBps: params.exitBps, stopBps: params.stopBps, slippageBps: settings.global.slippageBps, minNetBps: settings.global.minNetBps },
       ...(adaptive && { openMode: arbConfig.openMode, iocSlippageBps: adaptive.iocSlippageBps }),
       ...(clipPolicy && { clipPolicy }),
+      ...(l2Band && l2Plan && {
+        l2Band: true,
+        exactPlan: {
+          aQty: l2Plan.aQty,
+          bQty: l2Plan.bQty,
+          aExpected: l2Plan.aWorstPx,
+          bExpected: l2Plan.bWorstPx,
+          notionalUsd: l2Plan.notionalUsd,
+        },
+      }),
       strategy: {
         settingsRevision: settings.revision,
         entrySpread: signal.entrySpread, entryBaseline: signal.entryBaseline, entryRegime: signal.entryRegime,
@@ -3196,7 +3400,16 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     };
     const commit = liveTrader.prepare(pair, request, sample);
     if (typeof commit === 'string') return commit;
-    return () => { clearPendingSignal(pair.key); commit(); updateDepth(); syncPrivateStreams(); };
+    return () => {
+      clearPendingSignal(pair.key);
+      const beforeCount = liveTrader.active().length;
+      commit();
+      if (bookAt !== undefined && bookAt !== null && liveTrader.active().length > beforeCount) {
+        lastTradedBookAt.set(pair.key, bookAt);
+      }
+      updateDepth();
+      syncPrivateStreams();
+    };
   }
 
   function noteSamples(samples: readonly Sample[]): void {
@@ -3283,13 +3496,18 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     if (!sample) return done(wait('还没有样本'));
     const fees = feesOf(pair), costs = { slippageBps: settings.global.slippageBps, aFeeBps: fees?.aFeeBps ?? 0, bFeeBps: fees?.bFeeBps ?? 0 };
     const arb = isArbPair(pair.key);
+    const l2Band = arb && arbConfig.profile === 'l2_band';
     const snap = arb ? arbSnapshotFor(pair, time, false, closedPositions) : null;
-    const tierShift = clips.length * arbConfig.clipStepBps;
+    const netNotional = signedNetNotionalOf(clips);
+    const tierShift = l2Band
+      ? computeInvAddBps(netNotional, arbConfig.maxPairNotionalUsd, true, arbConfig.l2InvFloorFrac ?? 0.25, arbConfig.l2InvScaleBps ?? 10)
+      : clips.length * arbConfig.clipStepBps;
     const effectiveGlobal = liveRiskGlobal();
     const effectiveParams: SymbolParams = snap
       ? {
           ...params,
           enabled: true,
+          ...(l2Band && { regimes: ALL_REGIMES }),
           notionalUsd: snap.clipUsd,
           entryBps: Math.min(snap.entryBpsRich, snap.entryBpsCheap) + tierShift,
           exitBps: Math.min(snap.exitBpsRich, snap.exitBpsCheap),
@@ -3301,7 +3519,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     const clipPolicy = arb ? arbClipPolicyFor() : undefined;
     const context = {
       openPositions: risk.openPositions, openNotionalUsd: risk.openNotionalUsd, dailyNetUsd: risk.dailyNetUsd, cooldownUntil: cooldown[pair.key] ?? 0, eligible: eligible(pair),
-      legBusy: legBusy(pair, risk.openKeys), feeUnknown: !fees, fallbackBaseline: baseline?.fallback ?? false, autoPending: arb ? false : autoPending(pair.key),
+      legBusy: legBusy(pair, risk.openKeys), feeUnknown: !fees, fallbackBaseline: l2Band ? false : (baseline?.fallback ?? false), autoPending: arb ? false : autoPending(pair.key),
     };
     const blockOf = (evalParams: SymbolParams, economics?: { expectedNetBps: number; costBps: number }, dir?: Direction): LiveBlock | null => {
       if (snap && !snap.ready) {
@@ -3311,6 +3529,41 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       const reason = openBlocker(sample, evalParams, effectiveGlobal, { ...context, ...economics });
       return reason === null ? liveTrader.blocker(pair, evalParams.notionalUsd, risk.memo, clipPolicy, dir) : { reason, attention: ATTENTION_BLOCKS.has(reason) };
     };
+    if (l2Band && snap && baseline && fees && !warming) {
+      const bookA = liveL2BookOf(pair.a), bookB = liveL2BookOf(pair.b);
+      if (!bookA || !bookB) return done(blockOf(effectiveParams) ?? wait('等待双边 L2 完整盘口'));
+      const feeOneWay = fees.aFeeBps + fees.bFeeBps;
+      const roomUsd = Math.max(0, arbConfig.maxPairNotionalUsd - Math.abs(netNotional));
+      for (const dir of effectiveParams.directions) {
+        const bandDir = dir === 'a_rich'
+          ? (snap.breakdown?.l2BandRichBps ?? Math.max(0.5, snap.entryBpsRich - feeOneWay))
+          : (snap.breakdown?.l2BandCheapBps ?? Math.max(0.5, snap.entryBpsCheap - feeOneWay));
+        const adding = isAddingInventoryDirection(netNotional, dir);
+        const invAdd = computeInvAddBps(netNotional, arbConfig.maxPairNotionalUsd, adding, arbConfig.l2InvFloorFrac ?? 0.25, arbConfig.l2InvScaleBps ?? 10);
+        const res = planL2BandArb({
+          pair, direction: dir, aBook: bookA.snapshot, bBook: bookB.snapshot,
+          aFeeBps: fees.aFeeBps, bFeeBps: fees.bFeeBps, midlineBps: baseline.median, bandBps: bandDir, invAddBps: invAdd,
+          takeFraction: arbConfig.l2TakeFraction ?? 0.5, minOrderUsd: arbConfig.l2MinOrderUsd ?? 10,
+          maxOrderUsd: Math.min(snap.clipUsd, liveTrader.settings().limits.perTradeUsd), headroomUsd: roomUsd, now: time, maxBookAgeMs: settings.global.maxQuoteAgeSec * 1_000,
+        });
+        if (res.ok) {
+          const spread = syntheticSpreadFromL2Plan(pair, sample, res.plan);
+          const dev = dir === 'a_rich' ? spread.sellA - baseline.median : baseline.median - spread.buyA;
+          const dirParams: SymbolParams = {
+            ...effectiveParams,
+            notionalUsd: res.plan.notionalUsd,
+            entryBps: (dir === 'a_rich' ? snap.entryBpsRich : snap.entryBpsCheap) + invAdd,
+            exitBps: dir === 'a_rich' ? snap.exitBpsRich : snap.exitBpsCheap,
+            maxHoldMinutes: dir === 'a_rich' ? snap.maxHoldMinutesRich : snap.maxHoldMinutesCheap,
+            directions: [dir],
+          };
+          return done(blockOf(dirParams, { expectedNetBps: Math.max(effectiveGlobal.minNetBps, res.plan.vwapNetEdgeBps), costBps: spread.buyA - spread.sellA }, dir), true, dev, res.plan.vwapNetEdgeBps);
+        }
+      }
+      const spread = spreadOf(sample, bucketOf(effectiveParams.notionalUsd));
+      const sides = spread ? effectiveParams.directions.map(dir => dir === 'a_rich' ? spread.sellA - baseline.median : baseline.median - spread.buyA) : [];
+      return done(blockOf(effectiveParams, undefined, clips[0]?.direction), false, sides.length ? Math.max(...sides) : null);
+    }
     const decision = warming || (snap && !snap.ready) ? null : decide(
       sample,
       baseline,
@@ -4606,6 +4859,10 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
         openClips: clips.length,
         openNotionalUsd: openClipNotional,
         openDirection: clips[0]?.direction ?? null,
+        netNotionalUsd: signedNetNotionalOf(clips),
+        invAddBps: isL2BandPair(pair.key)
+          ? Math.round(computeInvAddBps(signedNetNotionalOf(clips), arbConfig.maxPairNotionalUsd, true, arbConfig.l2InvFloorFrac ?? 0.25, arbConfig.l2InvScaleBps ?? 10) * 10) / 10
+          : 0,
         gate,
       });
     }

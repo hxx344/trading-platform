@@ -273,6 +273,26 @@ test('buildArbPlotSeries gap breaks, arbRegimeBands, arbAxisBounds, formula, gau
   assert.equal(segZero.floorRatio, 0);
   assert.equal(arbFormulaSegments(null).dominantSource, 'none');
 
+  // l2_band 拆解应剔除 halfBook 與 4×slip 幽灵成本
+  const segL2 = arbFormulaSegments({
+    profile: 'l2_band',
+    costFloorBps: 3.2,
+    bookCostBps: 4.0,
+    feeRoundTripBps: 2.2,
+    statTargetBps: 6.0,
+    telemetryAdjBps: 0,
+    effSlippageBps: 15.0,
+    hourlyCarryRichBps: 0,
+    fundingTiltRichBps: 0,
+    fundingTiltCheapBps: 0,
+    impact1kBps: null,
+    minNetBps: 1.0,
+  });
+  assert.equal(segL2.halfBookBps, 0);
+  assert.equal(segL2.slip4xBps, 0);
+  assert.equal(segL2.feeRtBps, 2.2);
+  assert.equal(segL2.minNetBps, 1.0);
+
   // Gauge arc geometry and clamping (including negative same-sign range & zero-pivot bipolar)
   const g0 = arbGaugeArc(100, 0, 50);
   assert.equal(g0.ratio, 1);

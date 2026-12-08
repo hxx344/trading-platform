@@ -2,6 +2,7 @@
 // 基线在每个样本判断之后才把该样本计入，不看未来；from 之前的样本只用来预热基线。
 import { computeAdaptiveParams, summarizeSortedArbTelemetry, type AdaptiveSnapshot, type ArbConfig, type ArbTelemetryPosition } from './arb-adaptive.ts';
 import { adaptivePointFromSnapshot, capArbHistory, type ArbHistoryPoint } from './arb-history.ts';
+import { computeInvAddBps } from './l2-arb.ts';
 import { bothLive, parsePairKey, spreadOf, upgradeKey, type AssetKind, type MarketSpec, type PairInfo, type Sample, type VarPriceSource, type VenueId } from './model.ts';
 import { BaselineTracker, LIVE_BASELINE_GAP_MS, targetRegimeStats } from './stats.ts';
 import { DEFAULT_SYMBOL, ParamsError, closePosition, closeSpread, confirmOpen, decide, fundingEstimate, markToMarket, openEconomics, openBlocker, openPosition, readGlobalParams, readSymbolParams, type ClosedTrade, type Direction, type GlobalParams, type LegFees, type Position, type SymbolParams } from './strategy.ts';
@@ -159,7 +160,8 @@ export function runBacktest(symbol: string, kind: AssetKind, samples: Iterable<S
             smoothed: Boolean(prevAdaptive?.ready && cachedAdaptive.breakdown !== null && prevAdaptive.regime === sample.regime && prevAdaptive.fallback === cachedAdaptive.fallback),
           }));
         }
-        const rolling = (adaptive.inventoryMode ?? 'discrete') === 'rolling';
+        const l2Band = adaptive.profile === 'l2_band';
+        const rolling = (adaptive.inventoryMode ?? 'discrete') === 'rolling' || l2Band;
         let closedThisTick = false;
         let revertClosedThisTick = false;
         const recordAdaptiveClose = (idx: number, reason: ClosedTrade['reason'], spreadUsed: ReturnType<typeof closeSpread>) => {
@@ -255,8 +257,10 @@ export function runBacktest(symbol: string, kind: AssetKind, samples: Iterable<S
             const reason = cachedAdaptive.blockedReason ?? '自适应未就绪';
             blocked[reason] = (blocked[reason] ?? 0) + 1;
           } else if (cachedAdaptive.ready && clipSpacingOk && baseline) {
-            const tierShift = openClips.length * adaptive.clipStepBps;
             const usedNotional = openClips.reduce((sum, item) => sum + item.pos.notionalUsd, 0);
+            const tierShift = l2Band
+              ? computeInvAddBps(usedNotional, adaptive.maxPairNotionalUsd, openClips.length > 0, adaptive.l2InvFloorFrac ?? 0.25, adaptive.l2InvScaleBps ?? 10)
+              : openClips.length * adaptive.clipStepBps;
             const clipNotional = Math.min(cachedAdaptive.clipUsd, Math.floor(adaptive.maxPairNotionalUsd - usedNotional));
             const allowedDirs = openClips.length > 0 ? [openClips[0]!.pos.direction] : effective.directions;
             const evalParams: SymbolParams = {
@@ -277,10 +281,13 @@ export function runBacktest(symbol: string, kind: AssetKind, samples: Iterable<S
               const dirExit = rich ? cachedAdaptive.exitBpsRich : cachedAdaptive.exitBpsCheap;
               const dirHold = rich ? cachedAdaptive.maxHoldMinutesRich : cachedAdaptive.maxHoldMinutesCheap;
               const dirParams: SymbolParams = { ...evalParams, entryBps: dirEntry, exitBps: dirExit, maxHoldMinutes: dirHold, directions: [openDec.direction] };
-              const confirmed = clipNotional < 15 ? '切片名义不足' : confirmOpen(sample, baseline, dirParams, openDec, settings.maxQuoteAgeSec);
+              const minClipFloor = l2Band ? (adaptive.l2MinOrderUsd ?? 10) : 15;
+              const confirmed = clipNotional < minClipFloor ? '切片名义不足' : confirmOpen(sample, baseline, dirParams, openDec, settings.maxQuoteAgeSec);
+              const econ = openEconomics(confirmed as Exclude<typeof confirmed, string>, dirParams, costs, typeof confirmed !== 'string' && confirmed.spread.varSource === 'token' ? openDec : undefined);
+              const l2Econ = l2Band ? { costBps: econ.costBps, expectedNetBps: Math.max(settings.minNetBps, openDec.deviation - (fees ? fees.aFeeBps + fees.bFeeBps : 0)) } : econ;
               const reason = typeof confirmed === 'string' ? confirmed : openBlocker(sample, dirParams, { ...settings, maxOpenPositions: Math.max(settings.maxOpenPositions, adaptive.maxClipsPerPair), maxTotalNotionalUsd: Math.max(settings.maxTotalNotionalUsd, adaptive.maxPairNotionalUsd) }, {
-                openPositions: openClips.length, openNotionalUsd: usedNotional, dailyNetUsd: dayNet, cooldownUntil, eligible: true, feeUnknown: !fees, fallbackBaseline: baseline.fallback,
-                ...openEconomics(confirmed, dirParams, costs, confirmed.spread.varSource === 'token' ? openDec : undefined),
+                openPositions: openClips.length, openNotionalUsd: usedNotional, dailyNetUsd: dayNet, cooldownUntil, eligible: true, feeUnknown: !fees, fallbackBaseline: l2Band ? false : baseline.fallback,
+                ...l2Econ,
               });
               if (reason) blocked[reason] = (blocked[reason] ?? 0) + 1;
               else if (typeof confirmed !== 'string') {

@@ -166,6 +166,10 @@ export function resolveArbHudState(
           ...(pt.fillRatePct !== undefined ? { fillRatePct: pt.fillRatePct } : {}),
           ...(pt.profile !== undefined ? { profile: pt.profile } : {}),
           ...(pt.inventoryMode !== undefined ? { inventoryMode: pt.inventoryMode } : {}),
+          ...(pt.l2HedgeMode !== undefined ? { l2HedgeMode: pt.l2HedgeMode } : {}),
+          ...(pt.l2BandRichBps !== undefined ? { l2BandRichBps: pt.l2BandRichBps } : {}),
+          ...(pt.l2BandCheapBps !== undefined ? { l2BandCheapBps: pt.l2BandCheapBps } : {}),
+          ...(pt.l2ManualBand !== undefined ? { l2ManualBand: pt.l2ManualBand } : {}),
         }
       : null;
     const reasons = breakdown
@@ -176,7 +180,9 @@ export function resolveArbHudState(
           slip4xBps: round1(4 * breakdown.effSlippageBps),
           minNetBps: breakdown.minNetBps ?? Math.max(
             0,
-            round1(breakdown.costFloorBps - round1(breakdown.bookCostBps / 2) - round1(breakdown.feeRoundTripBps) - round1(4 * breakdown.effSlippageBps)),
+            breakdown.profile === 'l2_band'
+              ? round1(breakdown.costFloorBps - round1(breakdown.feeRoundTripBps))
+              : round1(breakdown.costFloorBps - round1(breakdown.bookCostBps / 2) - round1(breakdown.feeRoundTripBps) - round1(4 * breakdown.effSlippageBps)),
           ),
           statTargetBps: breakdown.statTargetBps,
           devBlendBps: breakdown.devBlendBps,
@@ -196,6 +202,10 @@ export function resolveArbHudState(
           smoothed: Boolean(pt.smoothed),
           profile: breakdown.profile,
           inventoryMode: breakdown.inventoryMode,
+          l2HedgeMode: breakdown.l2HedgeMode,
+          l2BandRichBps: breakdown.l2BandRichBps,
+          l2BandCheapBps: breakdown.l2BandCheapBps,
+          l2ManualBand: breakdown.l2ManualBand,
         })
       : [];
     return {
@@ -398,9 +408,10 @@ export function arbFormulaSegments(
     };
   }
   const round1 = (v: number) => Math.round(v * 10) / 10;
-  const halfBookBps = Math.max(0, round1(breakdown.bookCostBps / 2));
+  const l2Band = breakdown.profile === 'l2_band';
+  const halfBookBps = l2Band ? 0 : Math.max(0, round1(breakdown.bookCostBps / 2));
   const feeRtBps = Math.max(0, round1(breakdown.feeRoundTripBps));
-  const slip4xBps = Math.max(0, round1(4 * breakdown.effSlippageBps));
+  const slip4xBps = l2Band ? 0 : Math.max(0, round1(4 * breakdown.effSlippageBps));
   const minNetBps = breakdown.minNetBps !== undefined
     ? Math.max(0, round1(breakdown.minNetBps))
     : Math.max(0, round1(breakdown.costFloorBps - (halfBookBps + feeRtBps + slip4xBps)));

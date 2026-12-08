@@ -4,13 +4,13 @@
 
 ## 1 范围
 
-- 管的是经主通知器（`src/service/feishu.ts`，发件箱 `notify.sqlite`，机器人 `secrets.json` 的 `feishu`）发出、此前没有任何开关或阈值的消息，共 27 类，见第 3 节。
+- 管的是经主通知器（`src/service/feishu.ts`，发件箱 `notify.sqlite`，机器人 `secrets.json` 的 `feishu`）发出、此前没有任何开关或阈值的消息，各类别见第 3 节（以 `src/service/feishu-alerts.ts` 为准）。
 - 不管已有设置的消息，它们不带类别，开关对它们无效：行情阈值告警（行情监控页的告警设置）、合约机会告警、链上折价提醒（扫描设置）、期权 IV 阈值告警（期权 IV 页内设置）、Apyx 行情与砸盘阈值告警（Apyx 监控页内设置）、定时运行摘要（设置页的间隔，0 为关闭）、行情告警的连接测试、副服务器巡检 main-watch（副服务器自己的配置）。修改开关时发的【飞书告警设置】通知也不带类别。
 - 只做开关。各告警的持续时长、重复间隔仍是代码常量；海力士两腿失衡的阈值与后台检测总开关仍在海力士页修改（在「飞书告警」页关闭仅停发飞书、仍写日志；在海力士页关闭失衡告警则同时停止后台检测与告警日志）。
 
 ## 2 用户可见行为
 
-- 左侧栏「系统」工作区多一页「飞书告警」（`#/feishu-alerts`，总是显示）。按模块分组，每类一行：名称、包含的消息、最近修改时间、开关。只列出本服务接入的模块：系统与服务、ASTER 配对、MEV 套利总是列出；双腿交易（配了原油执行账户或原生跨所）、期权、CrossEx、DEX 价差按是否接入。
+- 左侧栏「系统」工作区多一页「飞书告警」（`#/feishu-alerts`，总是显示）。按模块分组，每类一行：名称、包含的消息、最近修改时间、开关。只列出本服务接入的模块：系统与服务、ASTER 配对、MEV 套利总是列出；Aster 接针、Apyx 脱锚执行、双腿交易（配了原油执行账户或原生跨所）、期权、DEX 价差按是否接入。
 - 默认全部开启。关闭一类后立即生效，重启保留。关闭期间这类消息不进发件箱，只在日志里留一行「告警：…（「分组 · 类别」的飞书通知已关闭，未发送）」，「日志」页的「告警与问题」里看得到。重新开启后只发之后的消息，不补发关闭期间的。
 - 标着「资金与安全」的类别关闭前要确认。每次修改都会发一条【飞书告警设置】通知并写日志。
 - 没配飞书机器人时页面提示所有告警只写日志，开关仍可保存。
@@ -33,14 +33,16 @@
 | ASTER 配对 | ADL 处理结果 `adl-done` | ADL 已平衡、重新开始 | |
 | ASTER 配对 | 双边拆单暂停 `unwind-fault` | 暂停告警、因 ADL 暂停、停服撤单未结清 | 是 |
 | ASTER 配对 | 双边拆单进度 `unwind-progress` | 启动、平仓完成 | |
+| Aster 接针 | Aster 接针异常与熔断 `aster-wick-fault` | 对冲失败、裸露敞口转人工、日亏熔断、连亏暂停、行情/用户流断连急撤、一键急停、重启自动恢复拦截 | 是 |
+| Aster 接针 | Aster 接针启动与成交 `aster-wick-progress` | 账户录入与移除、启动与重启自动恢复、接针成交并完成对冲、回归平仓收益汇总 | |
+| Apyx 脱锚执行 | Apyx 执行异常与熔断 `apyx-fault` | STRC 对冲失败、裸露敞口转人工、急跌撤单熔断、CR 骤降或下限熔断、基本面异常熔断、健康因子预警与紧急降杠杆、链上重组孤立、Morpho 外部强平、日亏熔断、CoW 连续异常与一键急停 | 是 |
+| Apyx 脱锚执行 | Apyx 成交与钱包操作 `apyx-progress` | 启动运行、热钱包录入与移除、链上授权发出、CoW 接针成交并完成对冲、回归平仓收益汇总 | |
 | 双腿交易 | 任务转人工与失败 `job-fault` | 各品种任务转人工、失败或读不到详情，四腿成交不等、首腿偏离、另一任务暂停，委托待人工核对，追价策略身份不一致，移除 Variational 会话时仍有未结束任务 | 是 |
 | 双腿交易 | 原油 / 海力士 / 海力士调平 / 金油 / 原生跨所任务进度 `job-oil` `job-hynix` `job-hynix-rebalance` `job-goldoil` `job-native` | 该品种任务已确认、完成、已停止 | |
 | 双腿交易 | 海力士两腿失衡 `hynix-balance` | 建议调平、尽快处理、升级、重复提醒、恢复平衡 | 是 |
 | 双腿交易 | 自动规则受阻 `rules-blocked` | 原油、海力士、金油自动规则受阻 | 是 |
 | 期权 | 期权异常 `options-fault` | 未启动、订单状态未确认、任务部分成交、失败或已停止、询价未成交或回退、定时开仓未执行、M50 信号缺失 | 是 |
 | 期权 | 期权进度 `options-progress` | 任务已确认、已完成（对冲单全部成交或没有对冲；对冲单部分成交、没有成交、未下单，或平仓后留有永续仓位的“已完成”归期权异常），询价开仓已成交，M50 建议，重试后已启动 | |
-| CrossEx | CrossEx 异常 `crossex-fault` | 订单结果未知、需人工处理、账户读取失败、执行锁失效、恢复后待核对订单与恢复失败、未启动 | 是 |
-| CrossEx | CrossEx 进度 `crossex-progress` | 已确认、已结束、重试后已启动 | |
 | DEX 价差 | DEX 价差实盘与测速 `dex-live` | 实盘与下单测速的全部告警、DEX 价差服务上次异常退出 | 是 |
 | MEV 套利 | MEV 停止实盘 `mev-fault` | 已停止实盘 | 是 |
 | MEV 套利 | MEV 运行信息 `mev-info` | 开始实盘、日汇总、执行合约部署、热钱包录入与移除 | |
@@ -52,7 +54,7 @@
 - 类别表、归类函数与设置库在 `src/service/feishu-alerts.ts`。
 - 统一卡片格式（v0.208.0，R2，回滚版本 `v0.207.0`）：所有经 `src/service/feishu.ts` 出站队列（`notify.sqlite` / `notify-monitor.sqlite`）及 `src/service/main.ts` 直发/测试钩子发出的飞书通知统一渲染为飞书 Card JSON 2.0（`src/service/feishu-card.ts`，零 `node:*` 依赖）：按严重红、告警橙、机会青、恢复绿、通知/测试蓝自动着色，标题与时间戳上移至卡片页眉，行情阈值/链上折价/永续机会/期权 IV/保证金等消息结构化分块并弱化底栏；`outbox` 新增可空列 `card_json` 供定制卡片（如 Apyx 监控）单独发卡，同时始终保留脱敏可读的 `outbox.text` 供日志、「运行状态」页与回滚到 `v0.207.0` 时无损降级发送；畸形或超 16 KB 卡片载荷自动回落通用卡片格式不阻塞出站。
 - 通知器的 `notify(text, category?)`、`notifyCard(text, card, category?)`、`notifyOnce(key, text, category?)` 多一个可选的类别；事件日志转出的消息由 `describeEvent` 给出类别（`EVENT_CATEGORIES`，任务按品种与状态、ADL 完成按是否有结果未知的减仓单另判）；保证金平衡用 `margin`。入队前（`insert`）判断开关：关闭的只写日志、返回 null。去重键（`once`、`repeats`）、事件游标、保证金与各模块自己的告警状态照常推进，所以关闭期间不积压，重新开启后不补发，也不会只发恢复不发异常之外的错乱。
-- 各模块的发送回调在 `src/service/main.ts` 接线时带上类别。期权、CrossEx、依赖巡检、双边拆单、MEV 各自只有一个回调，接线处按消息标题归类（`optionsCategory` 等），不改模块内部。
+- 各模块的发送回调在 `src/service/main.ts` 接线时带上类别。期权、依赖巡检、双边拆单、MEV 各自只有一个回调，接线处按消息标题归类（`optionsCategory` 等），不改模块内部。
 - 设置存在数据目录 `notify.sqlite` 的新表 `alert_switches(category, enabled, updated_at)`，用单独的连接；只有改过的类别有行。旧版本不读这张表；新版本留下的未知类别行保留并忽略。
 - 接口（须登录；写入另须页面请求标记）：`GET /api/feishu-alerts` 返回 `{ available, error, robot, groups: [{ id, name, categories: [{ id, name, detail, critical, enabled, updatedAt }] }] }`；`POST /api/feishu-alerts` 请求体 `{ category, enabled }`，一次改一个开关，返回新的视图；同值不写库也不通知。只读接口令牌读不到这个接口。
 - 页面 `web/src/FeishuAlertsPage.tsx`，逻辑在不依赖 DOM 的 `web/src/feishu-alerts-form.ts`。见 [frontend.md](frontend.md)《飞书告警页》。

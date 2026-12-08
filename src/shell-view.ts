@@ -8,7 +8,7 @@ export interface ShellView {
   generation: number;
   retired: boolean;
   transport: 'simulated' | 'live';
-  modules: Record<'oil' | 'options' | 'asset' | 'crossex' | 'news' | 'varlighter' | 'mev' | 'fundingbook', boolean> & { nativeSpread?: boolean; varScreener?: boolean; asterWick?: boolean; optionsIv?: boolean; apyx?: boolean };
+  modules: Record<'oil' | 'options' | 'asset' | 'news' | 'varlighter' | 'mev' | 'fundingbook', boolean> & { nativeSpread?: boolean; varScreener?: boolean; asterWick?: boolean; optionsIv?: boolean; apyx?: boolean };
   monitor: MonitorScopes | null;
 }
 

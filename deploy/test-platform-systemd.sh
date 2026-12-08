@@ -632,7 +632,7 @@ fi
 
 if runs components; then
 echo 'Changing public subscriptions and historical/depth readers refreshes only the market generation and its reported identity'
-for reader in monitor/perpetual-feed.ts vendor/perpetual-exchanges.mjs vendor/perpetual-price-reader.mjs vendor/crossex/depth-reader.mjs; do
+for reader in monitor/perpetual-feed.ts vendor/perpetual-exchanges.mjs vendor/perpetual-price-reader.mjs; do
   printf '\n// simulated public market reader upgrade\n' >>"$source/src/$reader"
 done
 build 13

@@ -16,7 +16,6 @@ import { parseOilConfig, parseOilSecrets, type OilConfig } from './oil-config.ts
 import { parseMonitorConfig, type MonitorConfig } from './monitor-config.ts';
 import { parseAssetConfig, type AssetConfig } from './asset-config.ts';
 import { parseOptionsConfig, parseOptionsSecrets, type OptionsConfig } from './options-config.ts';
-import { parseCrossexConfig, parseCrossexSecrets, type CrossexServiceConfig } from './crossex-config.ts';
 import { parseAsterWickConfig, parseAsterWickSecrets, type AsterWickServiceConfig } from './aster-wick-config.ts';
 import { assertDedicatedWallet, parseMevConfig, parseMevSecrets, type MevSecrets, type MevServiceConfig } from './mev-config.ts';
 import { parseWatchConfig, parseWatchSecret, type WatchConfig, type WatchSecret } from './watch.ts';
@@ -45,8 +44,6 @@ export interface ServiceConfig {
   asset?: AssetConfig;
   /** The options module's Bybit account and limits; absent means no options module (options-config.ts). */
   options?: OptionsConfig;
-  /** The Gate CrossEx account and its hard caps; absent means no CrossEx module (crossex-config.ts). */
-  crossex?: CrossexServiceConfig;
   /** Aster 接针 + Binance 同步对冲模块（docs/aster-wick.md）；没有就不开。 */
   asterWick?: AsterWickServiceConfig;
   /** MEV 套利（以太坊主网同链 DEX 原子套利，支持本地托管与远端节点 Worker，docs/mev.md）；没有就不开。 */
@@ -76,7 +73,6 @@ export interface ServiceSecrets {
   feishuMonitor?: FeishuSecret | null;
   /** Keys of the oil accounts' venues; only with oil configured. */ exchanges?: Map<Venue, LiveCredentials>;
   /** The options module's Bybit key; only with options configured. */ bybitOptions?: LiveCredentials;
-  /** The CrossEx module's Gate key; only with crossex configured. */ gate?: LiveCredentials;
   /** Aster 接针独立 Binance 对冲账户密钥（仅 binanceSource='dedicated' 时必填）。 */ asterWickBinance?: LiveCredentials;
   /** MEV 套利的节点密钥（本地模式为 rpcUrl/privateKey，远端模式为 controlToken）；config.json 配了 mev 时必须有。 */ mev?: MevSecrets;
   /** The heartbeat's shared token; needed with config.json `watch`. */ watch?: WatchSecret;
@@ -147,6 +143,9 @@ export function enableBudget(config: ServiceConfig, pairs: readonly BudgetedPair
 const fail = (name: string, error: unknown): Error => new Error(`${name}无效：${error instanceof ContractError || error instanceof Error ? error.message : '格式错误'}`);
 
 export function parseServiceConfig(raw: unknown): ServiceConfig {
+  if (raw !== null && typeof raw === 'object' && !Array.isArray(raw) && Object.hasOwn(raw, 'crossex') && (raw as Record<string, unknown>).crossex !== undefined) {
+    throw new Error('CrossEx 模块已移除，不支持 config.json 中的 crossex 字段，请先从 config.json 删除该字段后再启动');
+  }
   // pairs may be left out only when another module is there: at least one module must be configured.
   // Legacy `ondo` blocks stay tolerated and ignored after module removal so existing servers upgrade without failing boot.
   const modules = raw !== null && typeof raw === 'object' ? MODULE_KEYS.filter(key => Object.hasOwn(raw, key)) : [];
@@ -158,7 +157,6 @@ export function parseServiceConfig(raw: unknown): ServiceConfig {
   const options = modules.includes('options') ? parseOptionsConfig(value.options) : undefined;
   const monitor = modules.includes('monitor') ? parseMonitorConfig(value.monitor) : undefined;
   const asset = modules.includes('asset') ? parseAssetConfig(value.asset) : undefined;
-  const crossex = modules.includes('crossex') ? parseCrossexConfig(value.crossex) : undefined;
   const asterWick = modules.includes('asterWick') ? parseAsterWickConfig(value.asterWick) : undefined;
   const mev = modules.includes('mev') ? parseMevConfig(value.mev) : undefined;
   const pairsInput: unknown = hasModule && value.pairs === undefined ? [] : value.pairs;
@@ -215,14 +213,16 @@ export function parseServiceConfig(raw: unknown): ServiceConfig {
     if (setting !== undefined && typeof setting !== 'boolean') throw new Error(`${key} 须为 true 或 false（${description}，不写为开启）`);
     if (setting === false) flags[key] = false;
   }
-  return { port, host, budget: { limitPerMinute, adlReserve }, secretsFile: value.secretsFile, pairs, ...(oil ? { oil } : {}), ...(options ? { options } : {}), ...(monitor ? { monitor } : {}), ...(asset ? { asset } : {}), ...(summary ? { summary } : {}), ...(crossex ? { crossex } : {}), ...(asterWick ? { asterWick } : {}), ...(mev ? { mev } : {}), ...(watch ? { watch } : {}), ...flags, ...(disabledModules.length ? { disabledModules } : {}) };
+  return { port, host, budget: { limitPerMinute, adlReserve }, secretsFile: value.secretsFile, pairs, ...(oil ? { oil } : {}), ...(options ? { options } : {}), ...(monitor ? { monitor } : {}), ...(asset ? { asset } : {}), ...(summary ? { summary } : {}), ...(asterWick ? { asterWick } : {}), ...(mev ? { mev } : {}), ...(watch ? { watch } : {}), ...flags, ...(disabledModules.length ? { disabledModules } : {}) };
 }
 
 function parseDisabledModules(raw: unknown, configured: readonly string[]): ParkableModule[] {
   if (raw === undefined) return [];
   if (!Array.isArray(raw) || !raw.every((item): item is ParkableModule | 'ondo' => item === 'ondo' || (PARKABLE_MODULES as readonly unknown[]).includes(item))) {
-    const hint = Array.isArray(raw) && raw.includes('asterWick') ? '（asterWick 自 v0.186.0 起改为在页面内启停，请先从 disabledModules 中移除）' : '';
-    throw new Error(`disabledModules 须为列表，只能包含 ${PARKABLE_MODULES.join('、')}${hint}`);
+    const hints: string[] = [];
+    if (Array.isArray(raw) && raw.includes('crossex')) hints.push('CrossEx 模块已移除，请先从 config.json 的 disabledModules 中删除 crossex 后再启动');
+    if (Array.isArray(raw) && raw.includes('asterWick')) hints.push('asterWick 自 v0.186.0 起改为在页面内启停，请先从 disabledModules 中移除');
+    throw new Error(`disabledModules 须为列表，只能包含 ${PARKABLE_MODULES.join('、')}${hints.length ? `（${hints.join('；')}）` : ''}`);
   }
   if (new Set(raw).size !== raw.length) throw new Error('disabledModules 有重复项');
   const active = raw.filter((item): item is ParkableModule => item !== 'ondo');
@@ -238,9 +238,12 @@ export function activeConfig(config: ServiceConfig): ServiceConfig {
   return active;
 }
 
-export function parseServiceSecrets(raw: unknown, needed: readonly string[], oilVenues: readonly Venue[] = [], options = false, crossex = false, asterWickDedicatedBinance = false): ServiceSecrets {
+export function parseServiceSecrets(raw: unknown, needed: readonly string[], oilVenues: readonly Venue[] = [], options = false, asterWickDedicatedBinance = false): ServiceSecrets {
+  if (raw !== null && typeof raw === 'object' && !Array.isArray(raw) && Object.hasOwn(raw, 'gate') && (raw as Record<string, unknown>).gate !== undefined) {
+    throw new Error('CrossEx 模块已移除，不支持密钥文件中的 gate 字段，请先从 secrets.json 删除该字段后再启动');
+  }
   // Legacy `ondo` secrets stay tolerated and ignored after module removal so existing servers upgrade without failing boot.
-  const value = exactSecretKeys(raw, ['accounts'], ['feishu', 'feishuScheduled', 'feishuMonitor', 'watch', 'mev', 'asterWickBinance', 'ondo', ...(oilVenues.length ? VENUES : []), ...(options ? ['bybitOptions'] : []), ...(crossex ? ['gate'] : [])]);
+  const value = exactSecretKeys(raw, ['accounts'], ['feishu', 'feishuScheduled', 'feishuMonitor', 'watch', 'mev', 'asterWickBinance', 'ondo', ...(oilVenues.length ? VENUES : []), ...(options ? ['bybitOptions'] : [])]);
   if (value.accounts === null || typeof value.accounts !== 'object' || Array.isArray(value.accounts)) throw new Error('accounts 须为 { 账户名: { user, signer, privateKey } }');
   const accounts = new Map<string, AsterCredentials>();
   for (const [name, item] of Object.entries(value.accounts as Record<string, unknown>)) {
@@ -257,7 +260,7 @@ export function parseServiceSecrets(raw: unknown, needed: readonly string[], oil
   // `mev` 不随配置开关：从工作台导入等只带部分模块标志的调用方读到已有的 mev 密钥时不应报「不支持的字段」。
   const mev = parseMevSecrets(value);
   const asterWickBinance = parseAsterWickSecrets(value, asterWickDedicatedBinance);
-  return { accounts, feishu, ...(watch ? { watch } : {}), ...(feishuScheduled ? { feishuScheduled } : {}), ...(feishuMonitor ? { feishuMonitor } : {}), ...(oilVenues.length ? { exchanges: parseOilSecrets(value, oilVenues) } : {}), ...(options ? { bybitOptions: parseOptionsSecrets(value) } : {}), ...(crossex ? { gate: parseCrossexSecrets(value) } : {}), ...(asterWickBinance ? { asterWickBinance } : {}), ...(mev ? { mev } : {}) };
+  return { accounts, feishu, ...(watch ? { watch } : {}), ...(feishuScheduled ? { feishuScheduled } : {}), ...(feishuMonitor ? { feishuMonitor } : {}), ...(oilVenues.length ? { exchanges: parseOilSecrets(value, oilVenues) } : {}), ...(options ? { bybitOptions: parseOptionsSecrets(value) } : {}), ...(asterWickBinance ? { asterWickBinance } : {}), ...(mev ? { mev } : {}) };
 }
 
 function parseFeishu(raw: unknown, name: string): FeishuSecret | null {
@@ -309,7 +312,6 @@ export function loadServiceSecrets(config: ServiceConfig, read = readPrivateFile
       [...new Set(neededAccounts)],
       config.oil?.accounts.map(account => account.venue) ?? [],
       config.options !== undefined,
-      config.crossex !== undefined,
       config.asterWick?.binanceSource === 'dedicated',
     );
     assertDistinctSigners(config, secrets);

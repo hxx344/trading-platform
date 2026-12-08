@@ -2,7 +2,7 @@
 // 按金额开仓的成交价差（depth）与按持仓平仓的收益（exit），以及现货汇率（fx）。与原文件不同的地方：
 // - lib 改从同目录的副本导入（src/vendor/perpetual-{fx,fees,exit}.ts）；
 // - 原文件用 ws 包的 PerpetualWebSocket（perpetual-socket.mjs，自带 https-proxy-agent），本服务不带 ws 依赖，改用下面的
-//   NodeWebSocket：复用本仓库的 ws 兼容适配（crossex/node-ws.mjs，消息同 ws 以 Buffer 交付，文本帧与二进制帧都能
+//   NodeWebSocket：复用本仓库的 ws 兼容适配（node-ws.mjs，消息同 ws 以 Buffer 交付，文本帧与二进制帧都能
 //   String() 解码），选项取原文件的 maxPayload 8 MB 与握手 20 秒。Node 的 WebSocket 与 fetch 一样走全局 dispatcher，
 //   设了 NODE_USE_ENV_PROXY=1 与 HTTPS_PROXY（README）时同样经过代理。
 // - AbortSignal.any 改用 ../any-signal.mjs（Node 24.15 下与长期信号组合会泄漏内存）。
@@ -11,7 +11,7 @@ import { createPerpetualEstimates, positive, failure, validTime } from './perpet
 import { anySignal } from '../any-signal.mjs';
 export { estimateDepthPair, estimateExitPair } from './perpetual-estimates.mjs';
 import { perpetualContractIdentity } from './perpetual-exit.ts';
-import WsCompatibleSocket from './crossex/node-ws.mjs';
+import WsCompatibleSocket from './node-ws.mjs';
 
 /** The workbench PerpetualWebSocket's limits on the ws-compatible adapter over Node's WebSocket. */
 export class NodeWebSocket extends WsCompatibleSocket {

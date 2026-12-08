@@ -1,8 +1,8 @@
 // 复制自 project-aggregation 工作台 server/exchange-transport/gate.mjs（提交 255a9a3），未改动。
 import { createHash, createHmac } from 'node:crypto';
 
-// Gate APIv4 request signing (docs/evolution-plan.md E2): the one JS
-// implementation for Asset and the CrossEx client. The prehash is
+// Gate APIv4 request signing (docs/evolution-plan.md E2): shared JS
+// implementation for authenticated Gate REST requests. The prehash is
 // method, path (with the /api/v4 prefix), query, SHA-512 hex of the exact body
 // and timestamp (seconds), joined by newlines; the signature is hex HMAC-SHA512.
 const METHODS = new Set(['GET', 'POST', 'PUT', 'DELETE', 'PATCH']);

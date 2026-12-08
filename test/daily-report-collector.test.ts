@@ -306,7 +306,7 @@ test('采集器与真实模块接线：单日快照实时口径隔离、全部�
       portfolio: {
         readAt: NOW,
         accounts: [
-          { venue: 'binance', accountId: '***1111', accountMode: 'hedge', balance: { data: null, receivedAt: null, failedAt: NOW, error: '余额读取超时' }, positions: { data: [], receivedAt: NOW, failedAt: null, error: null } },
+          { venue: 'binance', accountId: '***1111', accountMode: 'hedge', balance: { data: null, receivedAt: null, failedAt: NOW, error: '余额读取超时 https://internal.example.com/v1?token=secret123 10.0.0.5' }, positions: { data: [], receivedAt: NOW, failedAt: null, error: null } },
           { venue: 'bybit', accountId: '***2222', accountMode: 'oneway', balance: { data: null, receivedAt: NOW, failedAt: null, error: null }, positions: { data: [], receivedAt: NOW, failedAt: null, error: null } },
         ],
         pairs: [{ id: 'pair-1', symbol: 'BTC', base: 'BTC', longVenue: 'binance', shortVenue: 'bybit', rulePhase: 'holding', notional: '5000', quoteCurrency: 'USDT', unrealizedPnl: '12', entrySpreadPercent: '0.15', markSpreadPercent: '0.05' }],
@@ -338,24 +338,6 @@ test('采集器与真实模块接线：单日快照实时口径隔离、全部�
         alertsSummary: { enabled: true, recentCount: 2 },
       }),
     },
-    crossex: {
-      running: () => true,
-      state: () => ({
-        mode: 'live',
-        live: {
-          connection: { enabled: true },
-          status: 'online',
-          stale: false,
-          partial: false,
-          tradingAllowed: true,
-          account: { account_mode: 'CROSS_EXCHANGE', position_mode: 'SINGLE', total_equity: '8000', accountUid: 'PRIV-UID-777' },
-          positions: [{ symbol: 'BTCUSDT' }],
-          orders: [{ status: 'OPEN', orderId: 'PRIV-CX-ORD' }],
-          executions: [],
-          alerts: ['上游失败 https://internal.example.com/v1?token=secret123 10.0.0.5'],
-        },
-      }),
-    },
     asterWick: { state: () => ({ setup: { stage: 'none', error: null } }) },
     dexForward: async req => {
       if (req.path === 'state') return { status: 200, body: { rows: [{ key: 'k1', symbol: 'NVDA', enabled: true, mid: 12.5, gate: { blocker: '保证金不足', attention: true, reached: true, deviation: 18, expectedNetBps: 7 }, position: null }], orphans: [], trading: { on: true, pairs: ['k1'], open: 1, openNotionalUsd: 2000, todayNetUsd: 42 } } };
@@ -374,7 +356,6 @@ test('采集器与真实模块接线：单日快照实时口径隔离、全部�
     monitor: {
       status: () => ({ ok: true }),
       perpetualSummary: () => ({ pairs: 50 }),
-      perpetualOpportunities: () => ({ signals: [{ base: 'ETH', pairKey: 'ETH:binance:bybit', long: { exchange: 'binance' }, short: { exchange: 'bybit' }, grossSpreadPercent: 0.18 }] }),
       chainArbBackground: () => ({ settings: { enabled: true }, error: null, results: { gate: { phase: 'scanning', rows: [{ symbol: 'ARB', netBps: 45 }] } } }),
     },
     varScreener: async () => ({
@@ -503,17 +484,12 @@ test('采集器与真实模块接线：单日快照实时口径隔离、全部�
   assert.equal(fbProj.book.positionCount, 2);
   assert.equal(fbProj.book.funding, 140);
 
-  const mktProj = collected.payload.marketOpportunities as { topPerpetualOpportunities: { base: string; longVenue: string; shortVenue: string; grossSpreadPercent: number }[] };
-  assert.equal(mktProj.topPerpetualOpportunities[0]!.longVenue, 'binance');
-  assert.equal(mktProj.topPerpetualOpportunities[0]!.shortVenue, 'bybit');
-  assert.equal(mktProj.topPerpetualOpportunities[0]!.grossSpreadPercent, 0.18);
-
   // Verify ZERO private IDs or transport URLs/IPs leaked into serialized payload
   const serialized = JSON.stringify(collected.payload);
   for (const forbidden of [
     'PRIV-TRAN-999', 'PRIV-RCPT-888', 'PRIV-ORD-777', 'PRIV-TRAN-111', 'PRIV-RCPT-222',
     'PRIV-CLORD-1', 'PRIV-REM-2', 'PRIV-LEG-3', 'PRIV-LEDGER-ID-9', 'PRIV-EVT',
-    'PRIV-UID-777', 'PRIV-CX-ORD', 'PRIV-SESS-1', 'PRIV-GRP-1', 'PRIV-FB-ACC',
+    'PRIV-SESS-1', 'PRIV-GRP-1', 'PRIV-FB-ACC',
     '0x11112222333344445555666677778888', '0xdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef',
     'secret123', '10.0.0.5',
   ]) {

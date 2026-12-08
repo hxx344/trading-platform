@@ -1,4 +1,4 @@
-import { Activity, ArrowLeftRight, BellRing, Cpu, ChevronRight, Crosshair, FileText, Gauge, Landmark, Layers, Link2, Menu, Newspaper, PanelLeftClose, PanelLeftOpen, Percent, RefreshCw, Scale, ScrollText, Server, Settings2, ShieldCheck, Sigma, SlidersHorizontal, Wallet, Waves, Zap, type LucideIcon } from 'lucide-react';
+import { Activity, ArrowLeftRight, BellRing, Cpu, ChevronRight, Crosshair, FileText, Landmark, Layers, Link2, Menu, Newspaper, PanelLeftClose, PanelLeftOpen, Percent, RefreshCw, Scale, ScrollText, Server, Settings2, ShieldCheck, Sigma, SlidersHorizontal, Wallet, Waves, Zap, type LucideIcon } from 'lucide-react';
 import { lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { shellMarkets, type MarketScope, type MonitorScopes, type ShellView } from '../../src/shell-view.ts';
 import { AppDialogHost } from './AppDialog.tsx';
@@ -37,7 +37,6 @@ const VarScreenerPage = lazy(() => import('./VarScreenerPage.tsx').then(m => ({ 
 const OilPage = lazy(() => import('./OilPage.tsx').then(m => ({ default: m.OilPage })));
 const HynixPage = lazy(() => import('./HynixPage.tsx').then(m => ({ default: m.HynixPage })));
 const GoldOilPage = lazy(() => import('./GoldOilPage.tsx').then(m => ({ default: m.GoldOilPage })));
-const CrossexPage = lazy(() => import('./crossex/CrossexPage.tsx').then(m => ({ default: memo(m.CrossexPage) })));
 const VarLighterPage = lazy(() => import('./varlighter/VarLighterPage.tsx').then(m => ({ default: memo(m.VarLighterPage) })));
 const AsterWickPage = lazy(() => import('./AsterWickPage.tsx').then(m => ({ default: memo(m.AsterWickPage) })));
 const MevPage = lazy(() => import('./mev/MevPage.tsx').then(m => ({ default: memo(m.MevPage) })));
@@ -71,7 +70,7 @@ const RETAINED_MODULES = [
 ] as const;
 
 const ALWAYS: readonly NavEntry[] = ['daily-report', 'pairs', 'chain-arb', 'status', 'logs', 'feishu-alerts', 'settings'];
-const ICONS: Record<NavEntry, LucideIcon> = { 'native-spread': ArrowLeftRight, asset: Wallet, positions: Layers, 'daily-report': FileText, monitor: Activity, news: Newspaper, 'var-screener': SlidersHorizontal, oil: ArrowLeftRight, hynix: Cpu, goldoil: Scale, crossex: Gauge, varlighter: Waves, 'aster-wick': Crosshair, pairs: ShieldCheck, fundingbook: Percent, options: Sigma, mev: Zap, 'chain-arb': Link2, apyx: Landmark, 'feishu-alerts': BellRing, status: Server, logs: ScrollText, settings: Settings2 };
+const ICONS: Record<NavEntry, LucideIcon> = { 'native-spread': ArrowLeftRight, asset: Wallet, positions: Layers, 'daily-report': FileText, monitor: Activity, news: Newspaper, 'var-screener': SlidersHorizontal, oil: ArrowLeftRight, hynix: Cpu, goldoil: Scale, varlighter: Waves, 'aster-wick': Crosshair, pairs: ShieldCheck, fundingbook: Percent, options: Sigma, mev: Zap, 'chain-arb': Link2, apyx: Landmark, 'feishu-alerts': BellRing, status: Server, logs: ScrollText, settings: Settings2 };
 /** Below this width the side navigation is a drawer (the workbench's 760px breakpoint, shell.css). */
 const DRAWER_QUERY = '(max-width: 760px)';
 
@@ -149,7 +148,7 @@ export function App() {
   const tokenNotice = navNotice(readToken.data, Date.now());
   const available = new Set<NavEntry>(ALWAYS);
   if (state) {
-    for (const entry of ['oil', 'options', 'asset', 'crossex', 'news', 'varlighter', 'mev', 'fundingbook'] as const) {
+    for (const entry of ['oil', 'options', 'asset', 'news', 'varlighter', 'mev', 'fundingbook'] as const) {
       if (state.modules[entry]) available.add(entry);
     }
     if (state.modules.optionsIv) available.add('options');
@@ -219,7 +218,6 @@ export function App() {
       case 'native-spread': return <NativeSpreadPage key={JSON.stringify(route.pair)} pair={route.pair} hasVarScreener={Boolean(state?.modules.varScreener)} onExpired={onExpired} />;
       case 'chain-arb': return <ChainArbPage shell={shell} onExpired={onExpired} />;
       case 'apyx': return <ApyxPage tab={route.tab} onExpired={onExpired} />;
-      case 'crossex': return <CrossexPage tab={route.tab} onExpired={onExpired} />;
       case 'hynix': return <HynixPage onExpired={onExpired} />;
       case 'goldoil': return <GoldOilPage onExpired={onExpired} />;
       case 'oil': return <OilPage onExpired={onExpired} />;

@@ -152,7 +152,7 @@ test('页面导航只在会话内显示已接入模块和采集代次，免读�
   assert.equal(reply.headers.get('cache-control'), 'no-store');
   assert.deepEqual(await reply.json(), {
     generation: h.ex.generation, retired: h.ex.retired, transport: 'simulated',
-    modules: { oil: true, options: false, asset: false, crossex: false, news: true, varlighter: false, mev: false, fundingbook: false, asterWick: false },
+    modules: { oil: true, options: false, asset: false, news: true, varlighter: false, mev: false, fundingbook: false, asterWick: false },
     monitor: { oil: { enabled: false, revision: 7 } },
   });
 });
@@ -253,10 +253,7 @@ test('页面地址：#/pair/<配对>、#/status 与 #/settings 分别打开详�
   assert.deepEqual(parseRoute('#/options/rfq'), { page: 'options', tab: 'rfq' });
   assert.deepEqual(parseRoute('#/options/iv'), { page: 'options', tab: 'iv' });
   assert.deepEqual(parseRoute('#/options/x'), { page: 'overview' });
-  assert.deepEqual(parseRoute('#/crossex'), { page: 'crossex', tab: 'positions' });
-  for (const tab of ['trade', 'hedge', 'orders', 'settings'] as const) assert.deepEqual(parseRoute(`#/crossex/${tab}`), { page: 'crossex', tab });
-  // The positions view is #/crossex itself; an unknown or nested sub-page falls back to the overview like the other pages.
-  for (const hash of ['#/crossex/positions', '#/crossex/', '#/crossex/x', '#/crossex/trade/x', '#/crossexx']) assert.deepEqual(parseRoute(hash), { page: 'overview' }, hash);
+  for (const hash of ['#/crossex', '#/crossex/trade', '#/crossex/settings']) assert.deepEqual(parseRoute(hash), { page: 'overview' }, hash);
   assert.deepEqual(parseRoute('#/pair'), { page: 'pair', pairId: null });
   assert.deepEqual(parseRoute(pairHref('p_1-a')), { page: 'pair', pairId: 'p_1-a' });
   assert.deepEqual(parseRoute('#/pair/%E0%A4%A'), { page: 'pair', pairId: null });
@@ -349,9 +346,8 @@ test('分包与公共提取：trading-shared 不含样式与原油专属代码�
     { file: 'OilPage.tsx', forbiddenStatic: ['./OilRules.tsx', './OilPnl.tsx'], requiredDynamic: ['./OilRules.tsx', './OilPnl.tsx'] },
     { file: 'HynixPage.tsx', forbiddenStatic: ['./OilPage.tsx', './OilRules.tsx'], requiredDynamic: ['./OilRules.tsx'] },
     { file: 'NativeSpreadPage.tsx', forbiddenStatic: ['./OilPage.tsx', './MonitorVariationalSession.tsx'], requiredDynamic: ['./MonitorVariationalSession.tsx'] },
-    { file: 'crossex/CrossexPage.tsx', forbiddenStatic: ['./TradingTerminal.tsx', './ManualHedgePanel.tsx', './HistoryPanel.tsx', './SettingsForm.tsx', './TradeReview.tsx'], requiredDynamic: ['./TradingTerminal.tsx', './ManualHedgePanel.tsx', './HistoryPanel.tsx', './SettingsForm.tsx', './TradeReview.tsx'] },
     { file: 'OptionsPage.tsx', forbiddenStatic: ['./OptionsPerformance.tsx', './OptionsRfq.tsx', './OptionsIv.tsx'], requiredDynamic: ['./OptionsPerformance.tsx', './OptionsRfq.tsx', './OptionsIv.tsx'] },
-    { file: 'MonitorPerpetual.tsx', forbiddenStatic: ['./PerpetualQuality.tsx', './PerpetualFeeSettings.tsx', './PerpetualExecution.tsx', './PerpetualExit.tsx', './PerpetualManualPairs.tsx', './PerpetualCrossExSettings.tsx', './PerpetualPreferencesTransfer.tsx'], requiredDynamic: ['./PerpetualQuality.tsx', './PerpetualFeeSettings.tsx', './PerpetualExecution.tsx', './PerpetualExit.tsx', './PerpetualManualPairs.tsx', './PerpetualCrossExSettings.tsx', './PerpetualPreferencesTransfer.tsx'] },
+    { file: 'MonitorPerpetual.tsx', forbiddenStatic: ['./PerpetualQuality.tsx', './PerpetualFeeSettings.tsx', './PerpetualExecution.tsx', './PerpetualExit.tsx', './PerpetualManualPairs.tsx', './PerpetualPreferencesTransfer.tsx'], requiredDynamic: ['./PerpetualQuality.tsx', './PerpetualFeeSettings.tsx', './PerpetualExecution.tsx', './PerpetualExit.tsx', './PerpetualManualPairs.tsx', './PerpetualPreferencesTransfer.tsx'] },
     { file: 'AssetPage.tsx', forbiddenStatic: ['./AssetConnections.tsx', './AssetImport.tsx'], requiredDynamic: ['./AssetConnections.tsx', './AssetImport.tsx'] },
   ];
 
@@ -407,8 +403,7 @@ test('构建产物分包：目标页面静态依赖不包含已拆出的懒加�
   checkIsolation('GoldOilPage-', ['OilPage-']);
   checkIsolation('OilPage-', ['OilRules-', 'OilPnl-']);
   checkIsolation('OptionsPage-', ['crypto-', 'OptionsRfq-', 'OptionsIv-', 'OptionsPerformance-']);
-  checkIsolation('CrossexPage-', ['TradingTerminal-', 'ManualHedgePanel-', 'HistoryPanel-', 'SettingsForm-', 'TradeReview-']);
-  checkIsolation('MonitorPerpetual-', ['PerpetualManualPairs-', 'PerpetualFeeSettings-', 'PerpetualCrossExSettings-', 'PerpetualPreferencesTransfer-', 'PerpetualExecution-', 'PerpetualExit-', 'PerpetualQuality-']);
+  checkIsolation('MonitorPerpetual-', ['PerpetualManualPairs-', 'PerpetualFeeSettings-', 'PerpetualPreferencesTransfer-', 'PerpetualExecution-', 'PerpetualExit-', 'PerpetualQuality-']);
   checkIsolation('AssetPage-', ['AssetConnections-', 'AssetImport-', 'MonitorVariationalSession-']);
 });
 

@@ -95,13 +95,10 @@ import { OPTIONS_HTTP_CONTRACT } from '../options/module-http.ts';
 import { optionsModule } from '../options/module.ts';
 import { OPTIONS_IV_HTTP_CONTRACT } from '../options/iv-http.ts';
 import { optionsIvModule } from '../options/iv-module.ts';
-import { crossexModule } from '../crossex/module.ts';
 import { createAssetStore, type AssetVariationalSession } from '../asset/store.ts';
 import { createOptionsSupervisor, optionsSwitchBlockers, type OptionsSupervisor } from './options.ts';
 import { createOptionsIvService, type OptionsIvServiceOptions } from './options-iv.ts';
 import { optionsSummary } from './options-config.ts';
-import { createCrossexSupervisor, crossexSwitchBlockers, type CrossexOptions, type CrossexSupervisor } from './crossex.ts';
-import { crossexSummary } from './crossex-config.ts';
 import { createServiceLog, teeStream, type ServiceLog } from './service-log.ts';
 import { createReadTokens } from '../read-token.ts';
 import { createSummary, type Summary, type SummaryInput, type SummaryModule } from './summary.ts';
@@ -410,8 +407,6 @@ export interface StartOptions {
   optionsAiRunner?: AiRunner;
   /** Tests replace the headless agy runner for platform-wide daily AI reports. */
   dailyReportAiRunner?: AiRunner;
-  /** Tests stand in for Gate and the CrossEx public readers and shorten the start check (only with config.crossex). */
-  crossexOptions?: CrossexOptions;
   /** Tests stand in for GitHub's latest-release answer (docs/update.md). */
   updateFetch?: UpdateFetch;
   /** Tests stand in for the second server's heartbeat receiver and shorten the cadence (only with config.watch). */
@@ -460,7 +455,7 @@ export async function startService(options: StartOptions): Promise<ReturnType<ty
   catch (error) { closeLogs(); throw error; }
 }
 
-async function startWired({ config, configPath, secrets, dir, fetchImpl, connect, notifyFetch, port = config.port, socketPath, executionBuild, configBuild, marketClient, marketSocketPath, leaseWaitMs, importDir, modules, password, app, oilFetch, monitorFetch, variationalFetch, hyperliquidFetch, bitgetFetch, optionsFetch, optionsPreflightMs, optionsRetryMs, optionsAiRunner, dailyReportAiRunner, optionsIv: optionsIvOptions, crossexOptions, watchOptions, updateFetch, news: newsOptions, varScreener: varScreenerOptions, apyx: apyxOptions, dexSocketPath, mevOptions, asterWickOptions }: StartOptions & { marketClient?: MarketClient }, logs: ServiceLog | null, closeLogs: () => void): Promise<ReturnType<typeof runExecutor>> {
+async function startWired({ config, configPath, secrets, dir, fetchImpl, connect, notifyFetch, port = config.port, socketPath, executionBuild, configBuild, marketClient, marketSocketPath, leaseWaitMs, importDir, modules, password, app, oilFetch, monitorFetch, variationalFetch, hyperliquidFetch, bitgetFetch, optionsFetch, optionsPreflightMs, optionsRetryMs, optionsAiRunner, dailyReportAiRunner, optionsIv: optionsIvOptions, watchOptions, updateFetch, news: newsOptions, varScreener: varScreenerOptions, apyx: apyxOptions, dexSocketPath, mevOptions, asterWickOptions }: StartOptions & { marketClient?: MarketClient }, logs: ServiceLog | null, closeLogs: () => void): Promise<ReturnType<typeof runExecutor>> {
   const aiGate = createAiExecutionGate();
   const gatedOptionsAiRunner = withAiExecutionGate(
     optionsAiRunner ?? createAgyCliRunner({ workDir: join(dir, 'options-ai-work') }),
@@ -500,21 +495,10 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
     await options?.start();
   } catch (error) { oil?.locks.release(); throw error; }
   const stopOptions = (): Promise<void> => options ? options.stop() : Promise.resolve();
-  // CrossEx is locked and checked too, but a failed start only disables CrossEx: it is retried in the background and the
-  // rest of the service runs (crossex.ts createCrossexSupervisor). Its runtime closes asynchronously, once.
-  let crossex: CrossexSupervisor | undefined;
-  const stopCrossex = (): Promise<void> => crossex ? crossex.stop() : Promise.resolve();
   const releaseOil = () => {
     oil?.locks.release();
-    return Promise.allSettled([stopOptions(), stopCrossex()]);
+    return Promise.allSettled([stopOptions()]);
   };
-  try {
-    crossex = config.crossex ? createCrossexSupervisor(config.crossex, secrets.gate, dir, {
-      opportunityFeed: () => collector?.opportunities(2), fundingTransferFilter: () => collector?.fundingTransferFilter() ?? null,
-      ...crossexOptions, marketClient,
-    }) : undefined;
-    await crossex?.start();
-  } catch (error) { releaseOil(); throw error; }
   let store: ReturnType<typeof openStore>;
   try { store = openStore(join(dir, DATABASE_FILES.mainnet)); } catch (error) { releaseOil(); throw error; }
   let monitor: MonitorRuntime | null = null, monitorError: string | null = null;
@@ -703,7 +687,7 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
   // modules this service runs; they are read on each request, once the modules below exist.
   const alertGroups = (): ReadonlySet<AlertGroup> => new Set<AlertGroup>(['system', 'aster', 'aster-wick', 'mev', ...(oil || executor.nativeConfigured() ? ['trading' as const] : []),
     ...(apyxRef ? ['apyx' as const] : []),
-    ...(options ? ['options' as const] : []), ...(crossex ? ['crossex' as const] : []), ...(dex ? ['dex' as const] : [])]);
+    ...(options ? ['options' as const] : []), ...(dex ? ['dex' as const] : [])]);
   const alertSettings = openAlertSettings(join(dir, 'notify.sqlite'), { robot: secrets.feishu !== null, groups: alertGroups,
     onChange: text => { if (notifierRef) notifierRef.notify(text); else process.stderr.write(`${text}\n`); } });
   let notifier: Notifier;
@@ -742,7 +726,6 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
         names: names.get(pair.id) ?? { long: pair.long, short: pair.short }, balances: pair.balances, balancesFresh: pair.balancesFresh, current: pair.current,
         positions: positions.get(pair.id) ?? null, adl: adl.get(pair.id) ?? null,
       })),
-      ...(crossex ? { extraLines: [crossex.summaryLine()] } : {}),
       modules: summaryModules(),
     };
   };
@@ -817,7 +800,7 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
   // Hynix balance settings in their own file; one that cannot open keeps the default thresholds and refuses saves.
   const hynixBalance = oil ? openHynixBalance(dir) : undefined;
   const hynixCheck = oil && hynixBalance ? hynixBalanceCheck(oil, hynixBalance, { notify: text => notifier.notify(text, 'hynix-balance'), busy: hynixBusy(executor), log: line => process.stderr.write(`${line}\n`) }) : undefined;
-  const oilText = `${oil ? `；原油执行账户 ${oil.config.accounts.length} 个` : ''}${options ? `；期权账户 1 个${options.running() ? '' : '（未启动，后台重试）'}` : ''}${crossex ? `；CrossEx 账户 1 个${crossex.runtime() ? '' : '（未启动，后台重试）'}` : ''}`;
+  const oilText = `${oil ? `；原油执行账户 ${oil.config.accounts.length} 个` : ''}${options ? `；期权账户 1 个${options.running() ? '' : '（未启动，后台重试）'}` : ''}`;
   const closeBeforeRuntime = async () => {
     const failures: unknown[] = [];
     for (const close of [
@@ -1093,10 +1076,6 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
         ai: () => options!.views.ai(),
       } : null,
       optionsIv: optionsIv ? { view: (currency, window) => optionsIv.views.view(currency, window) } : null,
-      crossex: crossex ? {
-        running: () => Boolean(crossex!.runtime()),
-        state: () => crossex!.views.state(false, false, false),
-      } : null,
       asterWick: { state: () => asterWick.views.state() },
       dexForward: dex ? (req, sig) => dex.forward.page(req, sig) : null,
       mev: { state: () => mev.views.state() },
@@ -1110,7 +1089,6 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
         status: () => monitorStatus(monitor!),
         ...(monitor.perpetual ? {
           perpetualSummary: () => monitor!.perpetual!.summary(),
-          perpetualOpportunities: () => monitor!.perpetual!.opportunities(2),
         } : {}),
         ...(monitor.chainArbBackground ? { chainArbBackground: () => monitor!.chainArbBackground!.view() } : {}),
       } : null,
@@ -1198,12 +1176,6 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
       }, optionsIvModule(optionsIv && {
         views: optionsIv.views, loop: optionsIv.loop, abort: optionsIv.abort,
       })),
-      crossex: declareExecutorModule('executor', {
-        http: 'crossex', configKey: 'crossex', switchKey: 'crossex', shell: 'crossex',
-        run: when(config.crossex), beginStop: when(config.crossex), busy: when(config.crossex),
-      }, crossexModule(crossex && {
-        views: crossex.views, loop: crossex.loop, abort: crossex.abort, busy: () => crossexSwitchBlockers(crossex),
-      }, moduleNotifier, moduleLog)),
       news: declareExecutorModule('executor', {
         http: 'news', configKey: 'news', switchKey: 'news', shell: 'news',
         run: newsLifecycle, beginStop: newsLifecycle,
@@ -1244,8 +1216,7 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
     moduleHttp: boundModules.http,
     onStatusSource: read => { runtimeStatusReader = read; },
     tradeRequests: {
-      ...independentTradeRequestReaders({ unwind: asterUnwind.views, asterWick: asterWick.views, apyx: apyx?.views.exec, apyxFlashLoop: apyx?.views.flashLoop, options: options?.views, crossex: crossex?.views,
-        mev: mev.views }),
+      ...independentTradeRequestReaders({ unwind: asterUnwind.views, asterWick: asterWick.views, apyx: apyx?.views.exec, apyxFlashLoop: apyx?.views.flashLoop, options: options?.views, mev: mev.views }),
       dex: dexTradeRequestReader(dex?.forward),
       'oil-rules': oilRules?.tradeRequests,
     },
@@ -1364,7 +1335,6 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
         { label: 'asterUnwind.close', run: () => asterUnwind.close() },
         { label: 'asterWick.drain', run: () => asterWick?.drain() },
         { label: 'locks.release', run: () => locks.release() },
-        { label: 'stopCrossex', run: () => stopCrossex() },
         { label: 'stopOptions', run: () => stopOptions() },
         { label: 'releaseOil', run: () => releaseOil() },
         { label: 'closeLogs', run: () => closeLogs() },
@@ -1396,7 +1366,7 @@ async function main(): Promise<void> {
     // Read and validated offline (keys must derive their signers); nothing is sent anywhere.
     // Only noted, not refused: at boot or with Tailscale logged out the address is missing, and 127.0.0.1 still serves.
     const local = config.host === null || Object.values(networkInterfaces()).flat().some(item => item?.address === config.host);
-    process.stdout.write(`配置有效：${config.pairs.length} 个配对（${config.pairs.map(pair => pair.id).join('、') || '尚未导入'}），${secrets.accounts.size} 个账户，端口 ${config.port}，飞书${secrets.feishu ? '已配置' : '未配置'}，监听 127.0.0.1${config.host ? ` 与 ${urlHost(config.host)}` : ''}，登录密码${password ? '已设置' : '未设置'}，页面 ${app.assets.size} 个文件${oilSummary(config.oil)}${optionsSummary(config.options)}${monitorSummary(config.monitor)}${assetSummary(config.asset)}${crossexSummary(config.crossex)}${asterWickSummary(config.asterWick)}${mevSummary(config.mev, secrets.mev)}${watchSummary(config.watch)}${config.disabledModules?.length ? `，已关闭的模块：${config.disabledModules.map(key => SWITCH_LABELS[key]).join('、')}（配置保留，不启动）` : ''}\n`);
+    process.stdout.write(`配置有效：${config.pairs.length} 个配对（${config.pairs.map(pair => pair.id).join('、') || '尚未导入'}），${secrets.accounts.size} 个账户，端口 ${config.port}，飞书${secrets.feishu ? '已配置' : '未配置'}，监听 127.0.0.1${config.host ? ` 与 ${urlHost(config.host)}` : ''}，登录密码${password ? '已设置' : '未设置'}，页面 ${app.assets.size} 个文件${oilSummary(config.oil)}${optionsSummary(config.options)}${monitorSummary(config.monitor)}${assetSummary(config.asset)}${asterWickSummary(config.asterWick)}${mevSummary(config.mev, secrets.mev)}${watchSummary(config.watch)}${config.disabledModules?.length ? `，已关闭的模块：${config.disabledModules.map(key => SWITCH_LABELS[key]).join('、')}（配置保留，不启动）` : ''}\n`);
     if (!local) process.stdout.write(`注意：${config.host} 现在不在本机网卡上（地址写错，或 Tailscale 尚未连接）；服务会持续重试，在此之前页面只能经 127.0.0.1 打开\n`);
     return;
   }

@@ -65,11 +65,11 @@ test('v1 查询区分查不到与域不可读，超时不会等待失联的读�
   assert.deepEqual(await answer, unavailable);
 });
 
-test('v1 查询沿用期权和 CrossEx 原编号，同号跨域交由各自权威核对', async () => {
+test('v1 查询沿用期权和 MEV 原编号，同号跨域交由各自权威核对', async () => {
   const legacy = 'external-cancel-001';
   const { handle } = tradeRequestStatusHttp({
     options: { operations: ['cancel'], read: () => ({ state: 'unknown' }) },
-    crossex: { operations: ['cancel'], read: ({ requestId: id }, { subject }) => {
+    mev: { operations: ['cancel'], read: ({ requestId: id }, { subject }) => {
       assert.equal(id, legacy);
       if (subject !== 'session-a') return { state: 'unknown' };
       return { state: 'accepted', receipt: { acceptedAt: null, reference: { kind: 'order', id: 'order-1' } },
@@ -80,11 +80,11 @@ test('v1 查询沿用期权和 CrossEx 原编号，同号跨域交由各自权�
   assert.deepEqual(await handle(request(lookup('options'))), { status: 200, body: {
     version: 1, domain: 'options', operation: 'cancel', requestId: legacy, state: 'unknown',
   } });
-  assert.deepEqual(await handle(request(lookup('crossex'), 'session-b')), { status: 200, body: {
-    version: 1, domain: 'crossex', operation: 'cancel', requestId: legacy, state: 'unknown',
+  assert.deepEqual(await handle(request(lookup('mev'), 'session-b')), { status: 200, body: {
+    version: 1, domain: 'mev', operation: 'cancel', requestId: legacy, state: 'unknown',
   } });
-  assert.deepEqual(await handle(request(lookup('crossex'))), { status: 200, body: {
-    version: 1, domain: 'crossex', operation: 'cancel', requestId: legacy, state: 'accepted',
+  assert.deepEqual(await handle(request(lookup('mev'))), { status: 200, body: {
+    version: 1, domain: 'mev', operation: 'cancel', requestId: legacy, state: 'accepted',
     receipt: { acceptedAt: null, reference: { kind: 'order', id: 'order-1' } }, result: { state: 'available', value: { state: 'pending' } },
   } });
 });

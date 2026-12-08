@@ -36,7 +36,7 @@ flowchart TB
 | --- | --- |
 | `control` | 提供浏览器入口、页面资源和在线更新交接，按本机协议转发请求。执行面校验会话，各执行域受理自身交易请求。[控制面](../src/control/main.ts) · [执行面 HTTP](../src/http.ts) |
 | `market` | 由专用服务账户运行。公开行情、历史、快照和资金费率排行，以及 Var 标的筛选、EQN 快讯和异动由本进程采集。Var 向执行面提供公开标的目录和限流期限。主配置、账户凭据和执行数据目录受服务权限隔离。[行情装配](../src/market/modules.ts) · [公开采集](../src/market/observer-data.ts) · [服务单元](../deploy/trading-platform-market.service) |
-| `executor` | 处理页面会话、只读令牌、业务装配和公开读投影。主租约和主 SQLite 承载通用双腿、ASTER 划转及 ADL。GTX 用独立账本，并在发包前检查同一主租约。期权、CrossEx、Ondo 和 MEV 保留各自的受理、凭据和结果核对方式。原油、海力士和金油沿用各自的交易政策。[服务入口](../src/service/main.ts) · [执行模块](../src/service/executor-modules.ts) · [GTX](aster-unwind.md) |
+| `executor` | 处理页面会话、只读令牌、业务装配和公开读投影。主租约和主 SQLite 承载通用双腿、ASTER 划转及 ADL。GTX 用独立账本，并在发包前检查同一主租约。期权、Ondo 和 MEV 保留各自的受理、凭据和结果核对方式。原油、海力士和金油沿用各自的交易政策。[服务入口](../src/service/main.ts) · [执行模块](../src/service/executor-modules.ts) · [GTX](aster-unwind.md) |
 | `dex` | 用独立服务账户和状态目录装配 DEX 采集、录制、策略与执行。专用 SQLite、场所凭据、签名、在途意图和持仓核对由 DEX 持有。执行面按本机协议访问。[DEX 服务单元](../deploy/trading-platform-dex.service) · [DEX 协议](../src/dex/protocol.ts) |
 | 安装、导入与更新助手 | 按已有权限处理配置、迁移及独立组件激活。常驻服务通过交接接口提交请求，root 助手核对入口和文件权限后处理。[模块导入](module-import.md) · [系统更新](update.md) |
 
@@ -57,15 +57,15 @@ OKX 原有的 `depositCatalog` 和 `depositBook` 向 market 提供受限的合�
 
 实际宿主先核对工厂的 `owner`，再按能力声明检查必需、可选与禁止的绑定。接入模块时登记其最小读取器、写回调和生命周期。HTTP 方法、路径、页面标志、开关键和配置归属都在启动时核对。错误宿主、重复路由、无效绑定或缺失必需能力会使该次装配失败，已启动资源随之清退。[宿主校验](../src/module-capabilities.ts) · [执行模块合同](../src/executor-module.ts) · [路由注册](../src/module-routes.ts)
 
-- `market` 装配公开盘口、资金费率排行、Var 与 EQN 的采集和检查点，并提供期权、Ondo 和 CrossEx 使用的公开行情操作组。
-- `executor` 装配原油、海力士、金油、原生跨所、ASTER 划转与 ADL、GTX、资产、资金费组合、期权、CrossEx、Ondo 与 MEV 的业务。监控与排行、Var 筛选、EQN 快讯和 DEX 的页面入口在此处理会话和授权转发。Variational 会话续期登记一次。
+- `market` 装配公开盘口、资金费率排行、Var 与 EQN 的采集和检查点，并提供期权和 Ondo 使用的公开行情操作组。
+- `executor` 装配原油、海力士、金油、原生跨所、ASTER 划转与 ADL、GTX、资产、资金费组合、期权、Ondo 与 MEV 的业务。监控与排行、Var 筛选、EQN 快讯和 DEX 的页面入口在此处理会话和授权转发。Variational 会话续期登记一次。
 - `dex` 装配自己的行情、录制、签名和交易执行。受控的页面与状态查询经 executor 转发。
 
 HTTP 宿主管理 Origin、会话与写请求标记、只读令牌白名单和脱敏、体积上限、展示缓存、断连与流式传输。共享执行入口、运行状态、日志、通知、导入和更新仍由宿主提供，优先匹配其固定路由。业务以普通或参数路径注册处理器，可声明未知子路径的响应、较大的输入上限和发送前复核。配置已有 root 助手认可、模块已有会话或令牌授权时，登记路由复用原权限。新增授权仍须明确修改白名单及相关配置合同。[执行面 HTTP](../src/http.ts) · [公共执行接口](../src/http-execution.ts) · [只读令牌](mcp.md)
 
 Var 筛选在 `market` 使用公开资金费率和公开标的源。执行面只读取当前连接代次的公开目录，给原生跨所提供标的列表与详情。EQN 由 market 采集，执行面继续按现有会话、开关和只读令牌权限提供页面，Var 关注列表写操作仍要求会话和页面请求标记。未配置 market 的本地预览可直接采集。已配置 market 时，同一连接代次明确不支持该操作才启用旧版采集；普通断链返回暂不可用并清除旧目录。资金费率排行继续由已配置合约价差的监控模块登记，页面通过会话读取。停用或未配置时返回 404，暂停时返回 423 并作废在途应答，排行上游断开或不兼容时返回 503。[Var 标的筛选](var-screener.md) · [EQN 快讯](news.md) · [观察桥](../src/service/observer-bridge.ts) · [排行转发](../src/service/funding-ranking.ts)
 
-配置和启停使用固定的配置声明、现有设置页和导入命令。root 助手从受控交接读取固定模块键。执行账户、期权、CrossEx 和 Ondo 各自报告仍需处理的任务，例如期权启动失败时仍须核对旧委托。模块可暂停新信号，在途任务由原执行方核对。工作台的配置和数据继续通过现有导入路径接入。[配置声明](../src/service/module-config.ts) · [忙碌判断](../src/service/module-guard.ts) · [模块开关](module-switch.md) · [导入流程](module-import.md)
+配置和启停使用固定的配置声明、现有设置页和导入命令。root 助手从受控交接读取固定模块键。执行账户、期权和 Ondo 各自报告仍需处理的任务，例如期权启动失败时仍须核对旧委托。模块可暂停新信号，在途任务由原执行方核对。工作台的配置和数据继续通过现有导入路径接入。[配置声明](../src/service/module-config.ts) · [忙碌判断](../src/service/module-guard.ts) · [模块开关](module-switch.md) · [导入流程](module-import.md)
 
 **数据与权限。** 公共行情、私有账户读取、交易写入分开装配。快照保留场所、合约及单位、来源时间、接收时间和适用的连接代次。交易执行在发送前按场所能力复核新鲜度、账户绑定和数量约束。展示可以保留带过期标记的旧值。行情重连会使上一代盘口失去交易资格，资产账户撤权也可能让有效期内的充值证明失效。网页会话、只读令牌和本地回放各走自己的既有权限入口。[盘口复核](../src/service/market-books.ts) · [充值证明核验](../src/service/chain-arb-ledger.ts) · [只读令牌](mcp.md)
 
@@ -100,7 +100,7 @@ flowchart TB
 | 批次 | 改动范围 | 交付与验收 |
 | --- | --- | --- |
 | A · 依赖与发布基线 | 在测试中区分值导入、类型引用与字面量动态导入。记录 Worker、Python 子脚本、只用于本地预览的读取器、root 助手。既有例外登记具体引用与原因。 | 拦住新增文件级运行时循环和底层对业务实现的反向依赖。沿用 DEX 隔离打包用例，源码指纹与安装激活条件分别列出。仅增加边界测试为 R1，更改打包归属或服务激活另立子批。[打包规则](../deploy/component-digests.mjs) · [安装验证](../deploy/test-install.sh) |
-| B · 公共读取 | B1 为原油、海力士、金油各装配一个公共双腿读取器。B2 让筛选器、实盘连接器和原生价差详情复用 Var 公开目录解析。B3 将 CrossEx 筛选设置格式、默认值和校验提到共用入口，监控仍负责保存与交接。 | B1 已覆盖按腿回退 REST、源时间倒退、跨轮应答、连接换代和读超时。B2 已核对来源与接收时刻、资金费和 OI 单位、缺失值及报价分档。B3 已核对旧设置和 revision、并发与失配保存、导入失败恢复和机会资格复查。[读取器](../src/dual-leg/market-reader.ts) · [Var 解析](../src/vendor/variational-stats.ts) · [B3 审查](reviews/2026-12-03-architecture-b3.md) |
+| B · 公共读取 | B1 为原油、海力士、金油各装配一个公共双腿读取器。B2 让筛选器、实盘连接器和原生价差详情复用 Var 公开目录解析。（原 B3 对应的共用筛选设置已随对应模块一并下线。） | B1 已覆盖按腿回退 REST、源时间倒退、跨轮应答、连接换代和读超时。B2 已核对来源与接收时刻、资金费和 OI 单位、缺失值及报价分档。[读取器](../src/dual-leg/market-reader.ts) · [Var 解析](../src/vendor/variational-stats.ts) · [B3 历史审查](reviews/2026-12-03-architecture-b3.md) |
 | C · 模块接入样板 | C1 将 Var 标的筛选的视图、目录读取和后台循环装配成一个只读模块。C2 将原生跨所的即时开仓判断接回生产规则，与 C1 离线回放共用。持续 30 秒触发作为离线样例。 | C1 已覆盖限流期限重启恢复、停用后的迟到应答和检查点损坏。C2 已分别核对两类时戳、连接换代、两条规则争用同一账户合约，以及受理后规则登记失败的同库回滚。[只读模块](../src/service/var-screener.ts) · [策略回放](../test/native-spread-strategy-replay.test.ts) · [C2 审查](reviews/2026-12-03-architecture-c2.md) |
 | D · DEX 内部分工 | D1 单独装配逐笔录制。D2 让定时采样、盘口推送和固定样本回放共用持仓回归平仓门槛。D3a 提取未决订单恢复证据，D3b 分开状态机落库、委托发送交接与场所适配器签名发包。 | D1 已覆盖录制启停、线程退出、重启续录和断档。D2 已对照时间衰减、加权基线和首次触发。D3 已验证并发减仓部分成交后重开 SQLite、换账户保留未决委托、混合 xyz/io 发送顺序和相邻版本接续。[D2 审查](reviews/2026-12-03-architecture-d2.md) · [D3a 审查](reviews/2026-12-03-architecture-d3a.md) · [D3b 审查](reviews/2026-12-03-architecture-d3b.md) |
 | E · 原生执行器 | E1 提取两腿和四腿预览的分批计划。E2 提取同库受理。E3 分开委托推进与连接器启动，E4 分开查单证据与中断判定。执行器保有写者租约、准入、结算和对冲推进。 | E1 已覆盖严格拆分失败、平仓缩批及数量。E2 已验证四腿第二组失败回滚、累计名义、原生规则同事务和上一版受理回执。E3/E4 已验证发包前失去写权、迟到查单、部分成交对冲、接管事务回滚及相邻版账本。[E1 审查](reviews/2026-12-03-architecture-e1.md) · [E2 审查](reviews/2026-12-03-architecture-e2.md) · [E3 审查](reviews/2026-12-03-architecture-e3.md) · [E4 审查](reviews/2026-12-03-architecture-e4.md) · [执行语义](executor.md) |
@@ -126,12 +126,11 @@ A 建立发布影响的基线。C 已用生产策略和额外离线策略验收�
 | 现有引用 | 迁移时的处理 |
 | --- | --- |
 | ASTER 盘口从账户推送模块借用 `SocketLike` | G 批已将套接字形状移到 [ASTER 目录](../src/aster/socket.ts)，账户推送模块原名转出。私有流的 listen key 及续期仍归 ASTER 账户推送。登录和 MEV 密钥校验各自归鉴权与 MEV 模块。[盘口](../src/aster/depth-stream.ts) · [私有流](../src/service/stream.ts) |
-| `vendor` 的 CrossEx 服务曾引用监控设置存储 | B3 已将设置格式、默认值和校验移到 [共用配置](../src/vendor/perpetual-crossex-config.ts)，[监控存储](../src/monitor/perpetual-crossex-store.ts) 继续负责文件读写与交接。 |
 | 资产、链上套利复用网络与到账证明，资产同步还反向导入 `currentLedger` | G 批已提取 [账本查询](../src/asset/ledger-read.ts)，同步不再加载持锁的存储，`store/sync` 的循环例外已删除。链上业务声明目录与到账证明接口，资产存储实现后由服务注入，原有用例覆盖账户更换与撤权后的旧证明。共用的中止等待移到 [公共文件](../src/until-aborted.ts)，链上套利对资产目录没有运行时引用。币安连接器和监控读取器各自的同名函数在中止时的错误处理不同，有意保留。同步锁、凭据和快照事务仍由资产端管理。[资产存储](../src/asset/store.ts) · [证明装配](../src/service/chain-arb-ledger.ts) |
 | 期权与行情服务互引，DEX 同时有协议、宿主和引擎 | 保留已有协议。G 批登记了两条运行边：期权客户端在没有行情服务时动态加载本地公开行情，行情侧只复用 Bybit 分页且不加载签名客户端，其余均为类型引用。D 批已拆录制，第二种独立引擎出现时再抽注册接口。[期权客户端](../src/options/client.ts) · [行情读取](../src/market/options-data.ts) · [DEX 宿主](../src/dex/host.ts) |
 | 网页直接导入精度与 K 线代码，静态资源位置相对 `web-assets.ts` 计算 | 各批没有搬移这些公共文件，现有导入保持不变。以后搬移时同步调整实际使用方，或短期保留兼容入口，并用页面构建和包内资源加载验证路径。[前端合约读取](../web/src/native-spread-requests.ts) · [K 线缓存](../web/src/monitor-candle-cache.ts) · [资源路径](../src/web-assets.ts) |
 | 工作台导入器与六个模块导入器互相引用 | H 批已将身份切换与凭据解密移到 [导入公共函数](../src/service/import-shared.ts)，模块导入器不再引用调用它们的导入器。该文件只由 root 助手加载，已记入 `helperOnly`。[导入器](../src/service/import-workbench.ts) · [归属清单](../deploy/component-digests.mjs) |
-| 契约、交易所接入和执行器反向引用业务目录 | H 批按职责下沉：合约识别归 [交易所接入](../src/live/native-symbols.ts)，原生委托契约归 [契约层](../src/native-contracts.ts)，公开盘口归 [交易所接入](../src/live/public-books.ts)，持仓视图归 [公共读取](../src/dual-leg/native-portfolio.ts)，中间价、按名义取量与调平计算归 [通用执行](../src/legs/pair-balance.ts)，展示深度归 [CrossEx 服务目录](../src/vendor/crossex/display-depth.ts)。原生规则账本由 [服务入口](../src/service/main.ts) 注入执行器，同事务受理的语义不变。 |
+| 契约、交易所接入和执行器反向引用业务目录 | H 批按职责下沉：合约识别归 [交易所接入](../src/live/native-symbols.ts)，原生委托契约归 [契约层](../src/native-contracts.ts)，公开盘口归 [交易所接入](../src/live/public-books.ts)，持仓视图归 [公共读取](../src/dual-leg/native-portfolio.ts)，中间价、按名义取量与调平计算归 [通用执行](../src/legs/pair-balance.ts)。原生规则账本由 [服务入口](../src/service/main.ts) 注入执行器，同事务受理的语义不变。 |
 
 ## 6. 发布、回退与最终验收
 
@@ -185,7 +184,7 @@ H 批随 `v0.162.1` 发布，紧邻回退版本为 `v0.162.0`。本批搬移代�
 | --- | --- |
 | DEX Worker | `engine.ts` 按 URL 打开或转交 `history-worker`、`arb-history-worker`、`scalp-worker` 和 `replay-worker`。`lead-streams.ts` 使用 `lead-worker`，`recorder.ts` 使用 `tick-worker`。`lead-runtime-worker.ts` 和执行 SQLite 检查点的 `checkpoint-worker.ts` 都在新线程加载自身。这 8 个入口计入 DEX 源码摘要，跨线程加载单独检查。CI 生成的 WASM 与 Go 运行库也随 DEX 发布。[入口清单](../test/architecture.test.ts) · [打包脚本](../deploy/package.sh) |
 | Python 子脚本 | 资产读取器使用 `scripts/variational-balance.py`，归执行面。Var 传输使用 `scripts/variational-request.py`，执行面包含它，行情与 DEX 组件在传输模块可达时也包含。`import-workbook.py` 是随包分发的手工转换工具。[组件指纹](../deploy/component-digests.mjs) |
-| 本地读取器 | `localReaders` 按“调用文件 → 被读取文件”逐条列出安装后由行情 IPC 替换的边，包含监控、永续价格与资金费历史、CrossEx 深度和资金费等。删边仅作用于已安装执行面对应的调用点；同一文件经其他运行路径到达时仍计入摘要。[完整引用对](../deploy/component-digests.mjs) |
+| 本地读取器 | `localReaders` 按“调用文件 → 被读取文件”逐条列出安装后由行情 IPC 替换的边，包含监控、永续价格与资金费历史等。删边仅作用于已安装执行面对应的调用点；同一文件经其他运行路径到达时仍计入摘要。[完整引用对](../deploy/component-digests.mjs) |
 | 安装、导入和更新 | root 单元实际启动 `service/import-helper.ts` 和 `service/update-helper.ts`，安装器还调用配置助手、探针和 DEX 库交接工具。`helperOnly` 仅排除未知归属文件的兜底纳入；常驻执行面仍使用 `import-channel.ts`，控制面仍使用 `service/update.ts`。控制探针按现有 `src/control/` 规则归控制面。[导入单元](../deploy/trading-platform-import.service) · [更新单元](../deploy/trading-platform-update.service) · [归属清单](../deploy/component-digests.mjs) |
 
 ### 四组件的源码摘要与安装激活
@@ -213,7 +212,7 @@ H 批随 `v0.162.1` 发布，紧邻回退版本为 `v0.162.0`。本批搬移代�
 | 模块与宿主 | 各模块通过业务声明提供路径、循环和停用检查。新增观察模块通常只改本域和启动登记。设置项和只读令牌授权继续按现有合同显式登记。主进程统一管理运行就绪、续租、账本清理、进程间通知、账户流及共享资源关闭，并让已有在途工作按原顺序接管。[模块装配](../src/service/executor-modules.ts) · [运行调度](../src/runtime.ts) · [模块审查](reviews/2026-12-04-architecture-modules.md) |
 | 共用交易执行 | 原油、海力士、金油和原生规则由各自的政策产生计划或意图。双腿执行统一办理受理、原号去重、合约锁、订单查撤与补对冲。原生即时和持续规则复用同一受理事务和最终报价时效检查。共同接入原 SQLite 账本。新策略复用既有执行方式时，只需策略判断、状态及明确接线。[执行模块目录](../src/execution-entry-modules.ts) · [两腿执行](../src/legs/executor.ts) · [策略审查](reviews/2026-12-04-architecture-strategy.md) |
 | ASTER | 划转、ADL 和持仓在 ASTER 域装配，继续使用同一 executor 的主写者和主账本。恢复在同一事务按既有顺序处理。GTX 仍用独立账本，发包前借用同进程的实时租约检查，停机时允许核对与撤销已有原单。旧 `/api/state` 的 ASTER 字段由窄读取投影提供。[ASTER 域审查](reviews/2026-12-04-architecture-execution.md) · [状态投影](../src/service/aster-page.ts) |
-| 独立执行与公开数据 | 期权、CrossEx、Ondo 和 MEV 沿用本域的 RFQ、场所委托、会话或链上确认边界。DEX 执行由 dex 自己持有账本和签名。市场进程继续持有公开资金费率排行的来源与检查点，executor 只按监控开关、代次及会话权限转发。root 助手继续经原交接目录接收设置与更新请求。[市场与 DEX 审查](reviews/2026-12-04-architecture-market.md) · [导入交接](module-import.md) |
+| 独立执行与公开数据 | 期权、Ondo 和 MEV 沿用本域的 RFQ、场所委托、会话或链上确认边界。DEX 执行由 dex 自己持有账本和签名。市场进程继续持有公开资金费率排行的来源与检查点，executor 只按监控开关、代次及会话权限转发。root 助手继续经原交接目录接收设置与更新请求。[市场与 DEX 审查](reviews/2026-12-04-architecture-market.md) · [导入交接](module-import.md) |
 
 ### 验收证据
 
@@ -240,7 +239,7 @@ Windows 原生的模块工作树在 `3ab568d` 完成类型检查。第一组 40 
 | 四服务、原业务规则与权威账本 | 启动单元和进程边界核对 `control`、`executor`、`market` 与 `dex`。ASTER 划转与 ADL 继续共用主 SQLite 与主租约，GTX 独立账本借用该租约，MEV 仍由 executor 管理。DEX 自有状态和签名。原油、海力士规则与已有归属按定向业务测试核对。[执行装配](../test/executor-modules.test.ts) · [GTX](../test/aster-unwind.test.ts) · [海力士调平](../test/hynix-rebalance.test.ts) · [DEX 服务](../deploy/trading-platform-dex.service) |
 | Var、EQN 和资金费率归 market | Var、EQN 的采集和限流状态由 market 的公开能力运行，执行面按启用和代次提供受控入口。旧 market 在同一连接代次明确不支持时，执行面启用兼容采集。双向 IPC、原生目录、429 期限、两步独立回退、资金费率排行有固定用例。[公开采集](../test/market-observers.test.ts) · [限流交接](../test/var-cooldown-handoff.test.ts) · [资金费率排行](../test/market-funding-ranking.test.ts) · [权限单元](../deploy/trading-platform-market.service) |
 | 宿主按 `owner` 和 `requires` 装配 | 正常工厂和实际启动入口检查宿主归属、最少能力、路由重复和缺失。观察绑定失败能关主库、清退资源以及同目录重启，DEX 在打开账本前拒绝错误令牌投影。原模块停用与清退继续走原入口。[宿主能力](../test/module-host-capabilities.test.ts) · [执行装配](../test/executor-modules.test.ts) |
-| 各域原号受理与只读查询 | 主执行、ASTER 与 GTX、期权、CrossEx、Ondo、MEV 及 DEX 用各自权威域保存受理。用不同会话、重复编号、重启、响应丢失和旧发行版核对原引用及派发数。[主域](../test/trade-request-main.test.ts) · [HTTP](../test/http.test.ts) · [CrossEx](../test/crossex/live-runtime.test.mjs) · [期权](../test/options.test.ts) · [Ondo](../test/ondo-service.test.ts) · [MEV](../test/mev-setup.test.ts) · [DEX](../test/dex-trade-commands.test.ts) |
+| 各域原号受理与只读查询 | 主执行、ASTER 与 GTX、期权、Ondo、MEV 及 DEX 用各自权威域保存受理。用不同会话、重复编号、重启、响应丢失和旧发行版核对原引用及派发数。[主域](../test/trade-request-main.test.ts) · [HTTP](../test/http.test.ts) · [期权](../test/options.test.ts) · [Ondo](../test/ondo-service.test.ts) · [MEV](../test/mev-setup.test.ts) · [DEX](../test/dex-trade-commands.test.ts) |
 | 行情中断时查撤、补对冲和报价保护 | 断链时按原订单查撤，已确认成交按实际量补对冲。首腿和调平遵守有效盘口与原截止，旧代次、过期与超前均无新增风险委托。[行情连续性](../test/market-continuity.test.ts) · [海力士调平](../test/hynix-rebalance.test.ts) |
 
 ### 固定点证据
@@ -248,7 +247,7 @@ Windows 原生的模块工作树在 `3ab568d` 完成类型检查。第一组 40 
 - **公开采集与回退。** `ab7bf010cd0038545f3a711b2c25e06ef06ce1e5` 的公开采集、资金费率、Var 和 EQN 测试 56 项通过。旧 executor 配新 market 时旧进程继续采集，新 market 等待启用声明。新 executor 配旧 market 时，同一连接明确不支持才启动旧采集，换代后先清退兼容采集，再由新 market 接管。原生目录恢复，旧订阅归零。`f9814403a4a1da7cafb469dc0f4cd7d869d5d8ee` 收到替身 429 后在原子写入与 IPC 投影之间停止。安装交接将原期限交给正式版，期限前请求为 0，期限后恢复一次公开请求。`45201d25ecbcbcd6c1ece201ddad825b03488dd5` 的原生 Git Bash 安装夹具再验证先回 market、后回 executor，和旧 IPC 较短期限的保护。四个服务单元的原归属、原有 OKX 窄投影及 market 状态与执行账本的路径隔离按固定源码核对。
 - **正常宿主与路由。** `45201d25ecbcbcd6c1ece201ddad825b03488dd5` 的拓扑、装配和路由 55 项通过。正常生产入口拒绝错误宿主、重复或缺失绑定。DEX 令牌投影在打开账本前校验。`control → executor → DEX` 的回执由原会话读回。`8cb617b606bc6e13356f20c7554d67a91b3d6bb5` 又验证一个清理回调报错后继续清退，其余资源释放且同目录能重启。
 - **主域原号与会话。** `45201d25ecbcbcd6c1ece201ddad825b03488dd5` 实测旧→新→旧和新→旧→新各重开同一主 SQLite。原号 `24bada5c-5a8a-4e2d-8112-6cb69e50817d` 与 `f0678094-84b1-4aa2-a216-bd9115173ce4` 各保留 1 个任务，两个场所各 1 次委托。原会话查回原任务，其他会话查不到，未登录返回 401。真实正式版 MEV 路由收到版本化部署请求 `06a23bd4-49bf-4616-92b5-f72f2c602083` 在分派前返回 404，替身链写入为 0。旧客户端的普通旧入口仍能提交 1 次。
-- **各业务域恢复。** `8cb617b606bc6e13356f20c7554d67a91b3d6bb5` 核对生产装配的资源清退，CrossEx 与正式旧版同库混跑，MEV 部署掉答后的交易哈希，期权、RFQ 和 Ondo 的最初业务引用，GTX 持租清退与重新启动。CrossEx 83 项通过，23 项按工作台账户写者的既有条件跳过。独立域测试中，两项旧测试夹具因沿用旧查询挂载返回 503，临时改用生产装配后均读回原回执。另两项实账户锁和文件链接失败在 Windows 的正式回退版上同样出现。
+- **各业务域恢复。** `8cb617b606bc6e13356f20c7554d67a91b3d6bb5` 核对生产装配的资源清退，MEV 部署掉答后的交易哈希，期权、RFQ 和 Ondo 的最初业务引用，GTX 持租清退与重新启动。独立域测试中，两项旧测试夹具因沿用旧查询挂载返回 503，临时改用生产装配后均读回原回执。另两项实账户锁和文件链接失败在 Windows 的正式回退版上同样出现。
 - **DEX 操作号。** `d5cfd37dfb521b8832331e5d146c22144c577898` 的原号 `dex-v1-settings-write-f26e03d1-8ec7-438c-9fe7-05f854066f9a` 写入后丢失响应，独立 DEX 重启后原号查回修订 1。业务受理和原号查询各 1 次。同一正式回退发行包的旧测速入口拒绝新格式并发出 0 笔探针，裸 UUID `21d78d70-9662-4c25-8b64-bb75d7c10a78` 保持兼容，重复受理只发 1 笔替身探针。
 - **行情连续性。** `45201d25ecbcbcd6c1ece201ddad825b03488dd5` 复用原行情连续性与海力士调平测试，27 项通过。另用该点的 executor 配正式旧版的市场进程替身，断线时按原单 `pa1-d2b275efa7f24790a1580567-0` 查询 2 次、撤 1 次、无新增委托。海力士原请求 `4e7ae236-024a-423e-8048-cfedeee1be0c` 在行情断开时等待，新行情代次有效后同一任务提交 1 次，主租约代次保持 1。已有用例同时覆盖确认成交的补对冲与过期、超前、旧代次盘口的发单保护。[行情连续性](../test/market-continuity.test.ts) · [海力士调平](../test/hynix-rebalance.test.ts)
 
@@ -259,5 +258,5 @@ Windows 原生的模块工作树在 `3ab568d` 完成类型检查。第一组 40 
 - **服务与行情。** 在最终候选上启动独立的 control、executor、market 和 DEX。登录经 control 转发到 executor，Var、EQN 与 DEX 页面均可读取。单独停 market 时 Var 返回 503，DEX 保持 200。新 market 实例接管后 Var 恢复 200。此前 `e509990cf55162bc6140818097eee5bf399d229e` 单跑控制面重启，control PID 变更，executor PID 与主租约代次保持，控制面停机期间完成两腿任务、划转及 ADL。正式候选定向回归覆盖行情断线、Var 429 交接与宿主声明。Var 搜索和 EQN 信息展开的实机页面证据见 `810e0893d6d6b9a0791aeaae5a24ae5225cd3985`，两者在 1280 与 390 像素下均可操作。[行情连续性](../test/market-continuity.test.ts) · [公开采集](../test/market-observers.test.ts) · [宿主和回执](../test/executor-modules.test.ts)
 - **主执行与 ASTER。** `ed806d460f5aa2842e7d6cc0a0646c70300c9652` 的独立复核对两份正式回退源码各跑 6 项，覆盖旧版首次安装原生模块时拒绝 `exec-v1` 新号、合法旧 UUID、同号跨域隔离和停发。`e509990cf55162bc6140818097eee5bf399d229e` 验证 ASTER 换绑不沿用旧授权。包含 v0.167.1 的 13 项及 v0.166.2 的 3 项均通过。Edge 在 1280 与 390 像素下遇到两笔旧编号查询异常时，刷新未发新 POST，两个新配对版本分别成功操作。原配对接受的交易继续按原会话查询。[主域接管](../test/trade-request-main.test.ts) · [HTTP 回退](../test/http.test.ts) · [主域独立复核](reviews/2026-12-04-architecture-trade-requests.md)
 - **DEX 相邻同库。** 最终候选按正式旧版→候选→正式旧版→候选四次打开同一临时库。请求 `dex-v1-settings-write-9ef657f9-b3ed-4c78-a2cb-98d95f80cc04.jaY6LRWYoHwHi_s2tgcP1HizbiZqP9EONBEoD2dwjEI` 持久受理后丢失 IPC 应答，HTTP 返回 502。旧版仍读到设置修订 1 及四项剥头皮延时字段。回升后一次原号 GET 查回修订 1，业务受理 1 次。另用正式旧测速 HTTP 验证带参数指纹的新号在分派前返回 400，裸 UUID 仍只受理一次。最终候选 DEX 限额页面在 1280 与 390 像素下保留完整原号，刷新和核对后总计仅 1 次 POST。[DEX 编号与回执](../test/dex-trade-commands.test.ts) · [旧测速](../test/dex-order-bench.test.ts) · [剥头皮只读状态](../test/mcp-readonly.test.ts)
-- **CrossEx 与 MEV 页面。** 最终候选在两份正式旧源码上分别通过 CrossEx 同库测试。旧页面待核对 A 与 B 时，确认 A 后仍保留 B，B 单独确认后旧页面的待核对状态清空。服务侧持久拒绝用原号查回，合法新号只撤一次。Edge 在 1280 与 390 像素以替身复核新版撤单 `6c862d90-baa1-47c5-8f34-6ee72b57d5b4`，掉答后刷新只查原号，同一场所订单被锁定，另一笔仍可撤。MEV 最终候选页面连接真实 `v0.167.1` HTTP 宿主，部署请求 `e3f9bfe8-da25-4947-aeb8-f471d0fc7cd7` 只发 1 次版本化 POST，旧版分派前返回 404。刷新后查询保持原号，链替身写入 0。普通旧客户端经旧路径仍可提交。[CrossEx 同库与撤单](../test/crossex/live-runtime.test.mjs) · [页面回执](../web/test/domain-trade-requests.test.mjs)
+- **MEV 页面。** MEV 最终候选页面连接真实 `v0.167.1` HTTP 宿主，部署请求 `e3f9bfe8-da25-4947-aeb8-f471d0fc7cd7` 只发 1 次版本化 POST，旧版分派前返回 404。刷新后查询保持原号，链替身写入 0。普通旧客户端经旧路径仍可提交。[页面回执](../web/test/domain-trade-requests.test.mjs)
 - **组件发布。** `810e0893d6d6b9a0791aeaae5a24ae5225cd3985` 的发行源码曾因运行时引用开发依赖 `ethers` 导致组件指纹程序退出 1。`8e251872caa40825f23022f9dddbe01813da2221` 的无依赖归档和最终候选均生成四个组件指纹。Ubuntu 安装检查和七组真实 systemd 场景是正式发布门禁，证据由固定候选的 GitHub Actions `platform-plan`、`platform-systemd` 和安装检查任务保留。[组件指纹](../deploy/component-digests.mjs) · [候选 CI](../.github/workflows/ci.yml) · [Ubuntu 场景表](../scripts/ci-systemd.mjs)

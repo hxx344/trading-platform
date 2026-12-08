@@ -15,7 +15,6 @@ const aliases = new Map([
 ]);
 
 export const canonicalBase = (exchange, nativeBase) => aliases.get(exchange)?.get(nativeBase) ?? nativeBase;
-export const crossexBase = (exchange, nativeBase) => exchange === 'kraken' ? canonicalBase(exchange, nativeBase) : nativeBase;
 
 // Accept legacy native base values as well as the canonical value. Never accept
 // an arbitrary rawBase supplied by a feed as a declaration of equivalence.
@@ -23,11 +22,4 @@ export function validBaseMapping(exchange, base, rawBase = base) {
   return typeof base === 'string' && /^[A-Z0-9]{1,30}$/.test(base)
     && typeof rawBase === 'string' && /^[A-Z0-9]{1,30}$/.test(rawBase)
     && (base === rawBase || base === canonicalBase(exchange, rawBase));
-}
-
-// Blocklists have no venue field. Either verified spelling blocks the whole
-// alias family, including old settings saved before normalization was added.
-const blockedAliases = new Map([['LUNA2', ['LUNA']], ['LUNA', ['LUNA2']], ['BTC', ['XBT']], ['XBT', ['BTC']]]);
-export function isBaseBlocked(blocked, base) {
-  return blocked.has(base) || (blockedAliases.get(base) ?? []).some(alias => blocked.has(alias));
 }

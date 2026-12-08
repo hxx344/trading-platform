@@ -1,4 +1,4 @@
-// 复制自 project-aggregation 工作台 modules/crossex 依赖的 npm 包 decimal.js 10.6.0 的 decimal.mjs（工作台提交 7745181 锁定版本），未改动；MIT 许可，原文头保留如下。
+// 复制自 npm 包 decimal.js 10.6.0 的 decimal.mjs（锁定版本），未改动；MIT 许可，原文头保留如下。
 /*!
  *  decimal.js v10.6.0
  *  An arbitrary-precision Decimal type for JavaScript.

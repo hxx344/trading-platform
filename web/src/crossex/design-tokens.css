@@ -1,6 +1,0 @@
-/* 继承全局 tokens.css 深色令牌，保留 CrossEx 自身局部别名。 */
-.crossex-page {
-&{
-  --font-sans: var(--font-ui);
-}
-}

@@ -43,7 +43,7 @@ export async function discoverKrakenMarkets({ fetchImpl = fetch, signal, now = D
       contractKind: 'linear', multiplier: 1, contractUnit: '每枚', fundingIntervalHours: null,
       assetClass: 'crypto', comparable: true, identityVerified: true,
       identitySource: `Kraken instruments: base=${row.base};quote=USD;type=flexible_futures;contractSize=1;tradfi=false;isExpired=false`,
-      crossexSymbol: `KRAKEN_FUTURE_${base}_USD`, delisting: delistingAt !== null, delistingAt,
+      delisting: delistingAt !== null, delistingAt,
     });
   }
   return markets.sort((a, b) => a.base.localeCompare(b.base) || a.symbol.localeCompare(b.symbol));

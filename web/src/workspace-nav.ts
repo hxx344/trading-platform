@@ -13,7 +13,7 @@ export const workspaceLabels: Record<WorkspaceId, string> = {
   options: '期权', onchain: '链上', research: '研究室', system: '系统',
 };
 
-export type NavEntry = 'native-spread' | 'asset' | 'positions' | 'daily-report' | 'monitor' | 'news' | 'var-screener' | 'oil' | 'hynix' | 'goldoil' | 'crossex' | 'varlighter' | 'aster-wick' | 'pairs' | 'fundingbook' | 'mev' | 'chain-arb' | 'apyx' | 'options' | 'status' | 'logs' | 'feishu-alerts' | 'settings';
+export type NavEntry = 'native-spread' | 'asset' | 'positions' | 'daily-report' | 'monitor' | 'news' | 'var-screener' | 'oil' | 'hynix' | 'goldoil' | 'varlighter' | 'aster-wick' | 'pairs' | 'fundingbook' | 'mev' | 'chain-arb' | 'apyx' | 'options' | 'status' | 'logs' | 'feishu-alerts' | 'settings';
 
 /** Every entry of the side navigation, in its order inside the workspace. A new page is registered here. */
 export const navEntries: Record<NavEntry, { workspace: WorkspaceId; text: string; href: string }> = {
@@ -32,7 +32,6 @@ export const navEntries: Record<NavEntry, { workspace: WorkspaceId; text: string
   // 金油（docs/goldoil.md）：与原油共用执行账户，与海力士同条件显示。
   goldoil: { workspace: 'trading', text: '金油', href: '#/goldoil' },
   'native-spread': { workspace: 'trading', text: '原生跨所套利', href: '#/native-spread' },
-  crossex: { workspace: 'trading', text: 'CrossEx', href: '#/crossex' },
   // DEX 价差（原 Var/Lighter 价差回归，docs/varlighter.md、docs/dexspread.md）：config.json 写了 "varLighter": false 时没有。
   varlighter: { workspace: 'trading', text: 'DEX 价差', href: '#/varlighter' },
   // Aster 接针 + Binance 同步对冲（docs/aster-wick.md）：总是显示；还没配置账户时页面是账户配置向导。
@@ -53,7 +52,7 @@ export const navEntries: Record<NavEntry, { workspace: WorkspaceId; text: string
   settings: { workspace: 'system', text: '设置', href: '#/settings' },
 };
 
-/** The entry a route belongs to: the pair views sit under 配对组, every options tab under 期权, every CrossEx tab under CrossEx. */
+/** The entry a route belongs to: the pair views sit under 配对组, every options tab under 期权. */
 export function entryOf(route: Route): NavEntry {
   switch (route.page) {
     case 'overview': case 'pair': return 'pairs';

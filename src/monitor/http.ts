@@ -40,8 +40,7 @@ export interface MonitorHttpViews {
     depth?(input: unknown): Promise<unknown>; exit?(input: unknown): Promise<unknown>; fx?(): Promise<unknown>; marketMetrics?(input: unknown): Promise<unknown>;
     fundingHistory?(input: unknown): Promise<unknown>; scannerData?(input: unknown): Promise<unknown>; priceHistory?(input: unknown): Promise<unknown>;
     quality?(input: unknown): Promise<unknown>;
-    diagnostics?(): unknown; opportunities?(version: 1 | 2): unknown;
-    crossExSettings?(): unknown; updateCrossExSettings?(input: unknown): Promise<unknown>;
+    diagnostics?(): unknown;
     alerts?(): unknown; alertsUpdate?(input: unknown): Promise<unknown>; alertsReview?(input: unknown): Promise<unknown>;
     /** M-5e1: the paper positions' view, and a create / update / close / delete answering the new view; refusals carry an HTTP `status`. */
     paperView?(): unknown; paperUpdate?(input: unknown): Promise<unknown>;
@@ -163,54 +162,13 @@ export function monitorHttp(monitor: MonitorHttpViews | undefined): ModuleHttp {
         return answer(typeof status === 'number' && status >= 400 && status < 600 ? status : 502, { code, message: error instanceof Error ? error.message : inspection === 'metrics' ? '市场指标读取失败' : inspection === 'funding-history' ? '历史资金费读取失败' : inspection === 'scanner-data' ? '筛选数据读取失败' : inspection === 'price-history' ? '成交价历史读取失败' : inspection === 'quality' ? '质量资料读取失败' : '盘口查询失败' });
       }
     }
-    const perpetualAction = /^\/api\/monitor\/perpetual\/(diagnostics|opportunities(?:-v2)?|crossex-settings|alerts(?:\/reviews)?)$/.exec(url.pathname)?.[1];
+    const perpetualAction = /^\/api\/monitor\/perpetual\/(diagnostics|alerts(?:\/reviews)?)$/.exec(url.pathname)?.[1];
     if (perpetualAction) {
       const market = monitor;
       const collector = market?.state().markets.includes('perpetual') ? market.perpetual?.() : undefined;
       if (!collector) return answer(404, { code: 'not_found', message: '本服务没有配置合约价差行情监控' });
       const actions: Record<string, (() => unknown) | undefined> = {
-        'GET diagnostics': collector.diagnostics, 'GET opportunities': collector.opportunities && (() => collector.opportunities!(1)),
-        'GET opportunities-v2': collector.opportunities && (() => {
-          const rawQuotes = url.searchParams.get('quotes');
-          const rawLimit = url.searchParams.get('limit');
-          if (rawQuotes !== null && rawQuotes !== '0' && rawQuotes !== '1') {
-            throw new ContractError(400, 'invalid_query', 'quotes 须为 0 或 1');
-          }
-          let limit: number | undefined;
-          if (rawLimit !== null) {
-            if (!/^\d{1,3}$/.test(rawLimit) || Number(rawLimit) > 200) {
-              throw new ContractError(400, 'invalid_query', 'limit 须为 0–200 的整数');
-            }
-            limit = Number(rawLimit);
-          }
-          const view = collector.opportunities!(2);
-          if (!view || typeof view !== 'object' || Array.isArray(view)) throw new Error('合约价差机会视图无效');
-          const snapshot = view as Record<string, unknown>;
-          const allQuotes = Array.isArray(snapshot.quotes) ? snapshot.quotes : [];
-          const allSignals = Array.isArray(snapshot.signals) ? snapshot.signals : [];
-          const signals = limit === undefined ? allSignals : allSignals.slice(0, limit);
-          // CrossEx also consumes this snapshot. Only its market data belongs in a public-scope response.
-          const obj = request.access === 'read-token'
-            ? {
-              schemaVersion: snapshot.schemaVersion, mode: snapshot.mode, source: snapshot.source, monitorId: snapshot.monitorId,
-              generatedAt: snapshot.generatedAt, status: snapshot.status, staleAfterMs: snapshot.staleAfterMs,
-              exchanges: snapshot.exchanges, fx: snapshot.fx, quotes: snapshot.quotes,
-              signals: signals.map(({ id, pairKey, base, quoteCurrency, long, short, grossSpreadPercent,
-                referenceBuyPrice, referenceSellPrice, observedAt, expiresAt }) => ({
-                id, pairKey, base, quoteCurrency, long, short, grossSpreadPercent, referenceBuyPrice, referenceSellPrice, observedAt, expiresAt,
-              })),
-              errorCode: snapshot.errorCode, error: snapshot.error,
-            }
-            : limit === undefined ? snapshot : { ...snapshot, signals };
-          if (rawQuotes === null && limit === undefined) return obj;
-          return {
-            ...obj,
-            ...(rawQuotes === '0' ? { quotes: [], quoteCount: allQuotes.length } : {}),
-            ...(limit !== undefined ? { totalSignals: allSignals.length } : {}),
-          };
-        }),
-        'GET crossex-settings': collector.crossExSettings, 'GET alerts': collector.alerts,
-        'PUT crossex-settings': collector.updateCrossExSettings && (async () => collector.updateCrossExSettings!(await request.readJson())),
+        'GET diagnostics': collector.diagnostics, 'GET alerts': collector.alerts,
         'PUT alerts': collector.alertsUpdate && (async () => collector.alertsUpdate!(await request.readJson())),
         'POST alerts/reviews': collector.alertsReview && (async () => collector.alertsReview!(await request.readJson())),
       };

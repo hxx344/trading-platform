@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { ContractError } from '../src/contracts.ts';
-import { ALERT_CATEGORIES, ALERT_GROUPS, crossexCategory, healthCategory, mevCategory, openAlertSettings, optionsCategory, unwindCategory, type AlertCategory, type AlertGroup } from '../src/service/feishu-alerts.ts';
+import { ALERT_CATEGORIES, ALERT_GROUPS, healthCategory, mevCategory, openAlertSettings, optionsCategory, unwindCategory, type AlertCategory, type AlertGroup } from '../src/service/feishu-alerts.ts';
 import { EVENT_CATEGORIES, createNotifier, describeEvent, type EventRow, type JobSummary } from '../src/service/feishu.ts';
 import { STATUS_NAMES } from '../src/options/engine.ts';
 import { hedgeText, type Hedge } from '../src/options/hedge.ts';
@@ -36,8 +36,6 @@ test('按标题归类：进度与恢复单列，其余（含没见过的标题�
   assert.equal(healthCategory('【行情服务不可用恢复】行情进程，异常共约 2 分钟'), 'health-recovery');
   assert.equal(healthCategory('【永续行情断流（已恢复）】binance：断流'), 'health-recovery');
   assert.equal(healthCategory('【DEX 价差服务已重启】DEX 价差进程换了新实例'), 'health-recovery');
-  for (const title of ['已确认', '已结束', '已启动']) assert.equal(crossexCategory(`【CrossEx ${title}】x`), 'crossex-progress', title);
-  for (const title of ['订单结果未知', '需人工处理', '账户读取失败', '执行锁失效', '执行锁已恢复', '执行锁恢复失败', '执行锁恢复未完成', '未启动', '新消息']) assert.equal(crossexCategory(`【CrossEx ${title}】x`), 'crossex-fault', title);
   assert.equal(unwindCategory('【双边拆单启动】配对 p'), 'unwind-progress');
   assert.equal(unwindCategory('【双边拆单平仓完成】配对 p'), 'unwind-progress');
   for (const title of ['暂停告警', '暂停', '停服告警']) assert.equal(unwindCategory(`【双边拆单${title}】x`), 'unwind-fault', title);

@@ -14,8 +14,6 @@ test('api：只读预览与反查 POST 路由超时不误报实盘未知，空�
     '/api/four-leg/preview',
     '/api/native-spread/refresh',
     '/api/options/plans',
-    '/api/crossex/preview',
-    '/api/crossex/open-capacity',
     '/api/read-token/lookup',
     '/api/varlighter/backtest',
     '/api/varlighter/lead/analyze',
@@ -97,7 +95,7 @@ test('api：/api/asset/import 按 apply=false 区分只读预览与写入语义�
 test('api：写入接口仅 204 或 content-length 0 返回空对象，截断 HTTP 200 抛无 status 的未知错误', async () => {
   await withFetch(async () => new Response(null, { status: 204 }), async () => {
     assert.deepEqual(await api('/api/confirm', { body: { previewId: 'p1' } }), {});
-    assert.deepEqual(await api('/api/crossex/settings', { body: { x: 1 }, method: 'PUT' }), {});
+    assert.deepEqual(await api('/api/settings', { body: { x: 1 }, method: 'PUT' }), {});
   });
 
   await withFetch(async () => new Response('', { status: 200, headers: { 'content-length': '0' } }), async () => {

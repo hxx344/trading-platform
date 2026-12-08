@@ -1,6 +1,5 @@
 import { assetHttp, type AssetHttpViews } from '../src/asset/http.ts';
 import { asterLedgerHttp, asterUnwindHttp } from '../src/aster/module-http.ts';
-import { crossexHttp, type CrossexHttpViews } from '../src/crossex/module-http.ts';
 import { dexHttp } from '../src/dex/http.ts';
 import type { Executor } from '../src/executor.ts';
 import { fundingBookHttp } from '../src/fundingbook/http.ts';
@@ -27,7 +26,6 @@ export interface ServiceViews extends ExecutorViews {
   monitor?: MonitorHttpViews;
   options?: OptionsHttpViews;
   asset?: AssetHttpViews;
-  crossex?: CrossexHttpViews;
   varlighter?: Parameters<typeof dexHttp>[0];
   mev?: Parameters<typeof mevHttp>[0];
   fundingbook?: Parameters<typeof fundingBookHttp>[0];
@@ -42,7 +40,7 @@ export function createExecutorServer({ executor, views, moduleHttp, shell, ...op
   const additional = moduleHttp ?? views?.moduleHttp;
   const fixtures = registerModuleHttp([
     oilHttp(views?.oil), hynixHttp(views?.hynix), goldoilHttp(views?.goldoil), nativeSpreadHttp(executor, views?.nativeSpread),
-    optionsHttp(views?.options), crossexHttp(views?.crossex),
+    optionsHttp(views?.options),
     asterLedgerHttp(executor, views?.balanceHistory), asterUnwindHttp(views?.asterUnwind),
     monitorHttp(views?.monitor), assetHttp(views?.asset), dexHttp(views?.varlighter),
     mevHttp(views?.mev), fundingBookHttp(views?.fundingbook),
@@ -58,7 +56,7 @@ export function createExecutorServer({ executor, views, moduleHttp, shell, ...op
         ...(executor.nativeConfigured() ? { nativeSpread: true } : {}),
         ...(additional?.enabled('varScreener') ? { varScreener: true } : {}),
         oil: !!views?.oil, options: !!views?.options, asset: !!views?.asset,
-        crossex: !!views?.crossex, news: additional?.enabled('news') ?? false,
+        news: additional?.enabled('news') ?? false,
         varlighter: !!views?.varlighter, mev: !!views?.mev, fundingbook: !!views?.fundingbook,
       },
       monitor: monitorScopes(views?.monitor?.state()),

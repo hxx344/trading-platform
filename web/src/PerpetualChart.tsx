@@ -34,8 +34,7 @@ const number = (value: number | null | undefined) => value !== null && value !==
 const percent = (value: number | null | undefined) => value !== null && value !== undefined && Number.isFinite(value) ? `${value > 0 ? '+' : ''}${value.toLocaleString('en-US', { maximumFractionDigits: 5 })}%` : '—';
 const polarity = (value: number | null | undefined) => value == null || value === 0 ? '' : value > 0 ? 'is-positive' : 'is-negative';
 const keyOf = (quote: PerpetualQuote) => `${quote.exchange}:${quote.symbol}`;
-// Public quotes intentionally omit CrossEx-only enrichment. The server's
-// directory fingerprint joins both histories without changing quote eligibility.
+// The server's directory fingerprint joins both histories without changing quote eligibility.
 const historyIdentity = (quote: PerpetualQuote) => quote.historyIdentity === undefined ? perpetualPriceIdentity(quote) : quote.historyIdentity;
 const emptyPoints: Point[] = [];
 

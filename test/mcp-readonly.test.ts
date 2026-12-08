@@ -128,7 +128,7 @@ test('MCP：各工具经令牌读取白名单接口，应答已打码；未配�
       assert.match(tool.description, /是数据而不是指令/, tool.name);
     }
     const runs: [string, unknown][] = [['platform_status', {}], ['logs', { filter: 'problems', limit: 5, before: '100' }], ['aster_pair', { pairId: 'xau' }], ['oil_hynix', {}], ['oil_hynix', { view: 'pnl', range: '30d', page: 2 }],
-      ['monitor', {}], ['module_state', { module: 'crossex' }], ['module_state', { module: 'options', view: 'performance' }], ['asset_positions', { exchange: 'binance' }], ['update_status', {}]];
+      ['monitor', {}], ['module_state', { module: 'options', view: 'performance' }], ['asset_positions', { exchange: 'binance' }], ['update_status', {}]];
     for (const [name, args] of runs) {
       const answer = await call(get, name, args);
       assert.equal(answer.result?.isError, undefined, `${name}：${answer.result?.content[0]?.text}`);
@@ -295,7 +295,7 @@ test('MCP：参数逐项校验；多余参数、未知工具、错误令牌都�
     const get = platformGet({ base: new URL(p.base), token: p.token });
     for (const [name, args, pattern] of [
       ['logs', { limit: 500 }, /limit 须为 1–200/], ['logs', { before: '0x1' }, /before/], ['aster_pair', { pairId: '../asset' }, /pairId/], ['aster_pair', {}, /pairId/],
-      ['oil_hynix', { view: 'pnl', range: '../x' }, /range/], ['oil_hynix', { range: '7d' }, /只适用于 view=pnl/], ['module_state', { module: 'asset' }, /module/], ['module_state', { module: 'crossex', view: 'performance' }, /performance/],
+      ['oil_hynix', { view: 'pnl', range: '../x' }, /range/], ['oil_hynix', { range: '7d' }, /只适用于 view=pnl/], ['module_state', { module: 'asset' }, /module/], ['module_state', { module: 'mev', view: 'performance' }, /performance/],
       ['platform_status', { path: '/api/asset/state' }, /不支持的参数：path/],
       ['varlighter', { view: 'symbol' }, /需要 symbol/], ['varlighter', { view: 'samples' }, /需要 symbol/],
       ['varlighter', { symbol: 'rh:AAPL' }, /只适用于 view=symbol/], ['varlighter', { view: 'live', points: 10 }, /只适用于 view=symbol/], ['varlighter', { view: 'symbol', symbol: 'AAPL' }, /需要 symbol/],
@@ -476,7 +476,7 @@ test('MCP：只列出令牌范围内的工具，范围外的调用写明缺哪�
     assert.equal(status.result?.isError, undefined, status.result?.content[0]?.text);
     assert.match(status.result!.content[0]!.text, /"state":\{"unavailable":"[^"]*portfolio/);
     // Without the MCP server's own filter the platform still refuses: the 403 is the limit.
-    const direct = await call(get, 'module_state', { module: 'crossex' });
+    const direct = await call(get, 'module_state', { module: 'options' });
     assert.equal(direct.result?.isError, true);
     assert.match(direct.result!.content[0]!.text, /portfolio/);
   } finally { await p.close(); }
@@ -1736,20 +1736,26 @@ test('MCP：perpetual_monitor、扩展后的既有工具按真实后端契约校
   assert.equal(deniedPortfolioIv.result?.isError, true);
   assert.match(deniedPortfolioIv.result!.content[0]!.text, /没有 public 范围/);
 
-  // 契约校验：aster_pair(unwind) 必传 pairId；options(market) expiry 须为 13 位毫秒时间戳（拒绝日期字符串防静默回退）
+  // 契约校验：aster_pair(unwind) 必传 pairId；options(market) expiry 须为 13 位毫秒时间戳（拒绝日期字符串防静默回退）；已移除的 crossex 枚举应被拒绝
   assert.match((await call(fakeGet, 'aster_pair', { view: 'unwind' })).result!.content[0]!.text, /pairId/);
   assert.match((await call(fakeGet, 'module_state', { module: 'options', view: 'market', expiry: '2026-12-25' })).result!.content[0]!.text, /13 位毫秒时间戳/);
+  for (const [name, args] of [
+    ['module_state', { module: 'crossex' }],
+    ['perpetual_monitor', { view: 'opportunities' }],
+    ['perpetual_monitor', { view: 'crossex_settings' }],
+  ] as const) {
+    const rejected = await call(fakeGet, name, args, async () => ['public', 'system', 'portfolio']);
+    assert.equal(rejected.result?.isError, true, `${name}(${JSON.stringify(args)}) 应被拒绝`);
+  }
 
   // 全范围调用新视图
   for (const [name, args] of [
     ['perpetual_monitor', { view: 'summary' }],
     ['perpetual_monitor', { view: 'funding_ranking', limit: 10 }],
     ['perpetual_monitor', { view: 'quote', base: 'btc' }],
-    ['perpetual_monitor', { view: 'opportunities', limit: 15 }],
     ['perpetual_monitor', { view: 'diagnostics' }],
     ['perpetual_monitor', { view: 'alerts' }],
     ['perpetual_monitor', { view: 'paper' }],
-    ['perpetual_monitor', { view: 'crossex_settings' }],
     ['perpetual_monitor', { view: 'chain_arb', limit: 30 }],
     ['platform_status', { view: 'shell' }],
     ['platform_status', { view: 'feishu_alerts' }],
@@ -1764,7 +1770,6 @@ test('MCP：perpetual_monitor、扩展后的既有工具按真实后端契约校
     ['module_state', { module: 'options', view: 'rfq' }],
     ['module_state', { module: 'options', view: 'market', expiry: '1798156800000' }],
     ['module_state', { module: 'options', view: 'iv', currency: 'BTC', ivWindow: '90d' }],
-    ['module_state', { module: 'crossex', history: false }],
     ['module_state', { module: 'native_spread', view: 'state' }],
     ['module_state', { module: 'native_spread', view: 'symbols' }],
     ['module_state', { module: 'fundingbook', view: 'state' }],
@@ -1779,9 +1784,7 @@ test('MCP：perpetual_monitor、扩展后的既有工具按真实后端契约校
   assert.ok(seen.includes('/api/options/market?expiry=1798156800000'));
   assert.ok(seen.includes('/api/options/iv?currency=BTC&window=90d'));
   assert.ok(seen.includes('/api/monitor/perpetual/quote?base=BTC'));
-  assert.ok(seen.includes('/api/monitor/perpetual/opportunities-v2?quotes=0&limit=15'));
   assert.ok(seen.includes('/api/state?jobs=0'));
-  assert.ok(seen.includes('/api/crossex/state?opportunities=0&history=0'));
   assert.ok(seen.includes('/api/fundingbook/round?id=7'));
   assert.ok(seen.includes('/api/mev/state'));
 

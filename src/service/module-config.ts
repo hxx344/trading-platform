@@ -4,7 +4,6 @@ export const MODULE_CONFIG = [
   { key: 'options', kind: 'parkable', label: '期权' },
   { key: 'monitor', kind: 'parkable', label: '行情监控' },
   { key: 'asset', kind: 'parkable', label: '资产账本' },
-  { key: 'crossex', kind: 'parkable', label: 'CrossEx' },
   { key: 'asterWick', kind: 'block' },
   { key: 'mev', kind: 'block' },
   { key: 'news', kind: 'flag', label: '快讯与异动行情', description: 'EQN 快讯' },

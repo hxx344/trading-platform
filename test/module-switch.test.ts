@@ -42,11 +42,11 @@ test('配置：disabledModules 里的模块照常校验，但服务启动用的�
 
 test('开关计划：有配置块的模块进出 disabledModules，默认开启的功能写 false 或删掉键；没变化不算改动', () => {
   const config = { ...base, monitor: { anthropic: {} }, asset: {}, varLighter: false };
-  assert.deepEqual(stateOf(config), { oil: 'absent', options: 'absent', monitor: 'on', asset: 'on', crossex: 'absent', news: 'on', varScreener: 'on' });
+  assert.deepEqual(stateOf(config), { oil: 'absent', options: 'absent', monitor: 'on', asset: 'on', news: 'on', varScreener: 'on' });
   const off = planModuleSwitch(config, { asset: false, monitor: false, news: false });
   assert.deepEqual(off.config, { ...config, news: false, disabledModules: ['monitor', 'asset'] }, '按模块固定顺序写，其余键原样保留');
   assert.equal(changesText(off.changes), '关闭行情监控、资产账本、快讯与异动行情');
-  assert.deepEqual(stateOf(off.config), { oil: 'absent', options: 'absent', monitor: 'off', asset: 'off', crossex: 'absent', news: 'off', varScreener: 'on' });
+  assert.deepEqual(stateOf(off.config), { oil: 'absent', options: 'absent', monitor: 'off', asset: 'off', news: 'off', varScreener: 'on' });
   assert.ok(parseServiceConfig(off.config), '写出的配置通过服务的解析');
   const back = planModuleSwitch(off.config, { monitor: true, asset: true, news: true, varScreener: false });
   assert.deepEqual(back.config, { ...config, varScreener: false });
@@ -55,26 +55,26 @@ test('开关计划：有配置块的模块进出 disabledModules，默认开启�
   const same = planModuleSwitch(config, { monitor: true, news: true });
   assert.deepEqual([same.changes, same.config], [[], config]);
   assert.throws(() => planModuleSwitch(config, { oil: false }), /尚未配置.*从工作台导入/);
-  assert.throws(() => planModuleSwitch(config, { crossex: true }), /尚未配置/);
+  assert.throws(() => planModuleSwitch(config, { options: true }), /尚未配置/);
 
   // Legacy Ondo block + disabledModules containing 'ondo': toggling other modules yields valid config and accurate moduleStates.
   const legacy = { ...base, asset: {}, ondo: { initial: { mode: 'observe' } }, disabledModules: ['ondo', 'asset'] };
-  assert.deepEqual(stateOf(legacy), { oil: 'absent', options: 'absent', monitor: 'absent', asset: 'off', crossex: 'absent', news: 'on', varScreener: 'on' });
+  assert.deepEqual(stateOf(legacy), { oil: 'absent', options: 'absent', monitor: 'absent', asset: 'off', news: 'on', varScreener: 'on' });
   const toggledAsset = planModuleSwitch(legacy, { asset: true });
   assert.deepEqual(toggledAsset.config, { ...base, asset: {}, ondo: { initial: { mode: 'observe' } } });
   assert.ok(parseServiceConfig(toggledAsset.config));
-  assert.deepEqual(stateOf(toggledAsset.config), { oil: 'absent', options: 'absent', monitor: 'absent', asset: 'on', crossex: 'absent', news: 'on', varScreener: 'on' });
+  assert.deepEqual(stateOf(toggledAsset.config), { oil: 'absent', options: 'absent', monitor: 'absent', asset: 'on', news: 'on', varScreener: 'on' });
 
   const legacyOnlyOndo = { ...base, ondo: {}, disabledModules: ['ondo'] };
   const toggledNews = planModuleSwitch(legacyOnlyOndo, { news: false });
   assert.deepEqual(toggledNews.config, { ...base, ondo: {}, news: false });
   assert.ok(parseServiceConfig(toggledNews.config));
-  assert.deepEqual(stateOf(toggledNews.config), { oil: 'absent', options: 'absent', monitor: 'absent', asset: 'absent', crossex: 'absent', news: 'off', varScreener: 'on' });
+  assert.deepEqual(stateOf(toggledNews.config), { oil: 'absent', options: 'absent', monitor: 'absent', asset: 'absent', news: 'off', varScreener: 'on' });
 });
 
 test('页面请求：modules 只接受已知模块的布尔值，不能和导入内容混用', () => {
   assert.deepEqual(parseImportBody({ action: 'modules', modules: { news: false, oil: true } }), { action: 'modules', modules: { oil: true, news: false } });
-  for (const modules of [undefined, {}, [], { news: 'off' }, { news: 1 }, { varLighter: false }, { mev: false }, { asterWick: false }, { nope: true }]) {
+  for (const modules of [undefined, {}, [], { news: 'off' }, { news: 1 }, { varLighter: false }, { mev: false }, { asterWick: false }, { crossex: false }, { nope: true }]) {
     assert.throws(() => parseImportBody({ action: 'modules', modules }), (error: unknown) => error instanceof ContractError && error.status === 400 && error.code === 'import_modules', JSON.stringify(modules));
   }
   assert.throws(() => parseImportBody({ action: 'modules', modules: { news: false }, pairs: ['p1'] }), /不能和导入内容一起提交/);
@@ -173,17 +173,19 @@ test('导入助手：模块开关只改 config.json，检查后重启；检查�
   } finally { rmSync(root, { recursive: true, force: true }); }});
 
 test('服务受理前：关闭正忙的模块被拒绝并说明原因；开启、已关闭的模块和其他请求不查', () => {
-  const states = moduleStates({ ...base, oil: {}, options: {}, crossex: {}, asset: {}, disabledModules: ['options'] });
+  const states = moduleStates({ ...base, oil: {}, options: {}, asset: {}, disabledModules: ['options'] });
   const calls: string[] = [];
   const probes = {
     oil: () => { calls.push('oil'); return ['有 2 个未结束的执行任务', '有 1 条原生跨所套利规则未结束']; },
     options: () => { calls.push('options'); return ['不该被问到']; },
-    crossex: () => { calls.push('crossex'); throw new Error('读不到'); },
   };
-  const refused = (body: unknown, code: string, pattern: RegExp) => assert.throws(() => guardModuleSwitch(body, states, probes), (error: unknown) => error instanceof ContractError && error.status === 409 && error.code === code && pattern.test(error.message));
+  const refused = (body: unknown, code: string, pattern: RegExp, customProbes: Parameters<typeof guardModuleSwitch>[2] = probes) => assert.throws(() => guardModuleSwitch(body, states, customProbes), (error: unknown) => error instanceof ContractError && error.status === 409 && error.code === code && pattern.test(error.message));
   refused({ action: 'modules', modules: { oil: false } }, 'module_busy', /执行账户.*有 2 个未结束的执行任务；有 1 条原生跨所套利规则未结束/);
   // A probe that cannot read is not taken for idle.
-  refused({ action: 'modules', modules: { crossex: false } }, 'module_busy', /CrossEx：无法确认是否有在途操作（读不到）/);
+  refused({ action: 'modules', modules: { asset: false } }, 'module_busy', /资产账本：无法确认是否有在途操作（读不到）/, {
+    ...probes,
+    asset: () => { calls.push('asset'); throw new Error('读不到'); },
+  });
   refused({ action: 'modules', modules: { monitor: true } }, 'module_absent', /行情监控尚未配置/);
   calls.length = 0;
   // Switching on, switching off what is already off, and modules without a probe pass.

@@ -9,7 +9,6 @@ import { createMonitorData } from './monitor-data.ts';
 import { createOptionData } from './options-data.ts';
 import { createNewsOperations, createVarScreenerOperations } from './observer-data.ts';
 import type { MarketOperations } from './protocol.ts';
-import { createVenueFeeds } from './venue-feeds.ts';
 
 const readGroup = { owner: 'market', capabilities: { call: 'required' } } as const;
 const feedGroup = { owner: 'market', capabilities: { call: 'required', stream: 'required', close: 'required' } } as const;
@@ -21,7 +20,6 @@ const marketModules = {
   monitor: feedGroup,
   news: feedGroup,
   varScreener: feedGroup,
-  crossex: feedGroup,
 } as const satisfies Record<string, OwnedCapabilityDeclaration<keyof MarketOperations>>;
 
 /** Static IPC groups. Ranking shares the monitor feed. */
@@ -39,7 +37,5 @@ export function createMarketModules(
   const news = bindMarketOperations('news', marketModules.news, createNewsOperations(observers.news));
   const varScreener = bindMarketOperations('varScreener', marketModules.varScreener,
     createVarScreenerOperations(directory, { externalFunding: () => screenerFunding, ...observers.varScreener }));
-  const venues = createVenueFeeds();
-  const crossex = bindMarketOperations('crossex', marketModules.crossex, venues);
-  return { books, options, deribitIv, fundingRanking, monitor, news, varScreener, crossex };
+  return { books, options, deribitIv, fundingRanking, monitor, news, varScreener };
 }

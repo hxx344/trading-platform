@@ -6,9 +6,9 @@ export const READ_BASE = 'x-pa-read-base';
 const displayGets = [
   /^\/api\/monitor\/(?:oil|goldoil|hynix|anthropic)\/quote$/,
   /^\/api\/monitor\/(?:oil|hynix)\/(?:funding|exchanges\/[a-z]{1,20}(?:\/funding-history)?)$/,
-  /^\/api\/monitor\/perpetual\/(?:quote|summary|fx|paper|opportunities(?:-v2)?)$/,
+  /^\/api\/monitor\/perpetual\/(?:quote|summary|fx|paper)$/,
   /^\/api\/asset\/(?:positions|fills|state|ledger|period|history|daily-changes|withdrawals|cash-flows)$/,
-  /^\/api\/(?:oil\/pnl|options\/(?:performance|iv)|crossex\/instruments|logs(?:\/problems)?)$/,
+  /^\/api\/(?:oil\/pnl|options\/(?:performance|iv)|logs(?:\/problems)?)$/,
   /^\/api\/transfer-pairs\/[\w-]{1,64}\/(?:history|balances)$/,
   /^\/api\/adl\/pairs\/[\w-]{1,64}\/incidents$/,
   // The page reads these every 2 and 5 seconds, and between two reads the lists mostly stay as they were.
@@ -16,7 +16,7 @@ const displayGets = [
   /^\/api\/var-screener(?:\/(?:screen|funding-stats|history))?$/,
   /^\/api\/apyx(?:\/history)?$/,
   // Pure read-only historical/catalog/paper views (never live positions, balances, pending orders, wallets, previews, or credential status).
-  // Note: arb/history, opportunities(-v2), and active fundingbook/state advance timestamps and gain bandwidth savings via READ_BASE delta patches.
+  // Note: arb/history and active fundingbook/state advance timestamps and gain bandwidth savings via READ_BASE delta patches.
   /^\/api\/varlighter\/(?:arb\/history|scalp\/(?:telemetry|profit))$/,
   /^\/api\/fundingbook\/(?:state|round)$/,
   /^\/api\/aster-wick\/(?:telemetry|history)$/,

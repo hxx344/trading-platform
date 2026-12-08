@@ -3,7 +3,7 @@
 // server-side tests import it. The states are those of src/service/module-switch.ts, restated here because the page
 // does not build against node modules.
 
-export type SwitchKey = 'oil' | 'options' | 'monitor' | 'asset' | 'crossex' | 'news' | 'varScreener';
+export type SwitchKey = 'oil' | 'options' | 'monitor' | 'asset' | 'news' | 'varScreener';
 /** on: runs; off: switched off, settings kept; absent: never set up. */
 export interface ModuleState { key: SwitchKey; label: string; state: 'on' | 'off' | 'absent' }
 
@@ -11,9 +11,8 @@ export interface ModuleState { key: SwitchKey; label: string; state: 'on' | 'off
 export const SWITCH_EFFECTS: Record<SwitchKey, string> = {
   oil: '「原油」「海力士」「金油」页面停用，原生跨所套利不能再用 Binance / Bybit / OKX 账户下单。交易所里已有的持仓与挂单不会被平掉或撤销。',
   options: '「期权」页面停用，定时开仓、任务执行与对账停止。账户里的期权持仓不会被平掉。',
-  monitor: '行情监控、合约价差、链上折价套利的采集与告警停止；CrossEx 的机会来源、资金费组合和原生跨所详情用到的合约价差行情一并停止，原油与海力士的盘口改为逐次读取。',
+  monitor: '行情监控、合约价差、链上折价套利的采集与告警停止；资金费组合和原生跨所详情用到的合约价差行情一并停止，原油与海力士的盘口改为逐次读取。',
   asset: '「资产」「持仓」页面停用，账本同步停止。已有的账本数据保留。',
-  crossex: '「CrossEx」页面停用，不再下单和核对委托。Gate 账户里已有的持仓与挂单不会被平掉或撤销。',
   news: '「快讯」页面与行情监控的「异动行情」页签停用，不再连接 EQN。',
   varScreener: '「Var 标的筛选」页面停用，原生跨所套利的标的列表退回内置清单。',
 };

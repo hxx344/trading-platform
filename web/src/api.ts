@@ -9,7 +9,7 @@ import { invalidateMutationReads, invalidateReadViews, readDisplayView } from '.
 export class ApiError extends Error {
   status: number;
   code: string | undefined;
-  /** The parsed error body, for callers that read fields besides code and message (CrossEx: requestStatus). */
+  /** The parsed error body, for callers that read fields besides code and message. */
   body: unknown;
   constructor(message: string, status: number, code?: string, body?: unknown) { super(message); this.status = status; this.code = code; this.body = body; }
 }
@@ -28,7 +28,7 @@ export function isFourLegConfirmation(value: unknown): boolean {
   return hasId(first?.id) && hasId(second?.id) && first.id !== second.id;
 }
 
-// A write is a POST unless the route takes another method (CrossEx settings: PUT); either way it carries x-pa-executor.
+// A write is a POST unless the route takes another method (e.g. PUT); either way it carries x-pa-executor.
 export async function api<T>(path: string, { body, signal, timeoutMs = 15_000, method = 'POST' }: { body?: unknown; signal?: AbortSignal; timeoutMs?: number; method?: 'POST' | 'PUT' } = {}): Promise<T> {
   const controller = new AbortController();
   const verb = body === undefined ? 'GET' : method;
@@ -40,7 +40,7 @@ export async function api<T>(path: string, { body, signal, timeoutMs = 15_000, m
   const payload = body === undefined ? undefined : JSON.stringify(body);
   // Preview and apply share the same route. Only an explicit preview in the submitted JSON is read-only.
   const importPreview = verb === 'POST' && pathname === '/api/asset/import' && payload !== undefined && JSON.parse(payload)?.apply === false;
-  const query = verb === 'POST' && /^\/api\/(?:preview|four-leg\/preview|native-spread\/(?:preview|request-status|refresh)|options\/plans|crossex\/(?:open-capacity|preview)|read-token\/lookup|var-screener\/watch|apyx\/refresh|varlighter\/(?:backtest|arb\/backtest|lead\/analyze|recording\/retention-preview)|monitor\/perpetual\/(?:price-history|depth|exit)|aster\/unwind\/preview)$/.test(pathname);
+  const query = verb === 'POST' && /^\/api\/(?:preview|four-leg\/preview|native-spread\/(?:preview|request-status|refresh)|options\/plans|read-token\/lookup|var-screener\/watch|apyx\/refresh|varlighter\/(?:backtest|arb\/backtest|lead\/analyze|recording\/retention-preview)|monitor\/perpetual\/(?:price-history|depth|exit)|aster\/unwind\/preview)$/.test(pathname);
   const writing = numberedWrite || (verb !== 'GET' && !display && !query && !importPreview);
   const key = display ? path + '\n' + verb + '\n' + (payload ?? '') : undefined;
   const readTimeout = importPreview ? '原表预览超时，请重新选择文件' : '数据读取超时，稍后自动重试';

@@ -24,7 +24,6 @@
 // M-5e2: records the workbench import left pending (perpetual-paper-positions.import.json) are merged on the broadcast timer
 // while the collector runs, and when it starts: the paper service is stopped (its writes drained), the store merges the file,
 // and the service is built again on the merged records; page writes wait for it. While the collector is off nothing is merged.
-// M-5f serves CrossEx signals from this collector. The FX and spot-transfer data come from the market process in production.
 // Quotes live in memory only; a restart or a switch-off starts from empty.
 // Node's own WebSocket is used (it takes request headers); like fetch it goes through Node's global dispatcher, so with
 // NODE_USE_ENV_PROXY=1 and HTTPS_PROXY (README) both the directory reads and the sockets use the proxy.
@@ -32,13 +31,6 @@ import { createPerpetualAlertService, type OpportunityNotifications } from '../v
 import type { PerpetualAlertStore } from '../vendor/perpetual-alert-store.mjs';
 import { randomUUID } from 'node:crypto';
 import { anySignal } from '../any-signal.mjs';
-import { isBaseBlocked } from '../vendor/asset-identity.mjs';
-import { createCrossExFilterService, type CrossExFilterOptions } from '../vendor/perpetual-crossex-service.mjs';
-import { createSpotTransferReader } from '../vendor/perpetual-spot-transfer.mjs';
-import { createPerpetualOpportunities } from '../vendor/perpetual-opportunities.mjs';
-import { createOpportunitiesV2Reader } from '../vendor/perpetual-opportunities-v2.mjs';
-import type { PerpetualOpportunities, PerpetualOpportunitiesV2 } from '../vendor/perpetual-opportunities.ts';
-import type { PerpetualFxSnapshot } from '../vendor/perpetual-fx.ts';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { constants as zlibConstants, createGzip } from 'node:zlib';
 import type { ModuleSse } from '../module-routes.ts';
@@ -84,8 +76,6 @@ export interface PerpetualStatusView {
 }
 
 export interface PerpetualOptions extends PerpetualFeedOptions {
-  crossEx?: CrossExFilterOptions;
-  fxRefreshMs?: number;
   /** IPC substitutes the complete venue collector and public data readers in the execution service. */
   remote?: RemotePerpetual;
   alerts?: { store?: PerpetualAlertStore; notifications?: OpportunityNotifications; unavailableReason?: string };
@@ -143,12 +133,6 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
     paper: paperOptions, remote,
   } = options;
   const feed = remote ? null : createPerpetualFeed(options);
-  const crossEx = createCrossExFilterService({ clock, read: remote?.spotTransfer ?? createSpotTransferReader({ clock, fetchImpl }), ...options.crossEx });
-  const readV2 = createOpportunitiesV2Reader();
-  const fxRefreshMs = options.fxRefreshMs ?? (remote || exchanges === EXCHANGES ? 60_000 : 0);
-  let sourceRevision = 0, fxGeneration = 0;
-  let fxSnapshot: PerpetualFxSnapshot | null = null, fxTimer: ReturnType<typeof setInterval> | undefined;
-  let fxRequest: Promise<PerpetualFxSnapshot> | null = null;
   const quotes = new Map<string, PerpetualQuote>(), publishedQuotes = new Map<string, PerpetualQuote>(), publishDirty = new Set<string>();
   const clients = new Map<ModuleSse, { needsSnapshot: boolean; detach(): void }>();
   const fresh = () => new Map<string, FeedVenue>(exchanges.map(({ id, name, kind }) => [id, { id, name, kind, marketCount: 0, lastMessageAt: null, error: null, reconnects: 0, lastProtocolError: null, online: false }]));
@@ -164,13 +148,10 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
   let healthEventId = 0;
   const healthEvents: { id: number; exchange: string; at: number; reason: string }[] = [];
   function receive(event: FeedEvent): void {
-    if (event.type === 'reset' || event.type === 'quotes' || (event.type === 'catalog' && event.last)) sourceRevision++;
     switch (event.type) {
       case 'reset':
         feedHealth = undefined; lastPublishMs = null; visitedQuotes = null; healthEvents.length = 0;
         feedEpoch = remote?.epoch() ?? null;
-        resetFx();
-        if (remote) { crossEx.resetSource(); if (fxRefreshMs > 0) queueMicrotask(refreshFx); }
         for (const key of quotes.keys()) if (clients.size) publishDirty.add(key);
         quotes.clear(); bookTimes.clear(); catalogs.clear(); assembling.clear(); states = fresh(); connectionCount = 0;
         break;
@@ -206,47 +187,12 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
   }
   function disconnected(): void {
     feedHealth = undefined; feedEpoch = null; booksAfter = clock(); connectionCount = 0; assembling.clear();
-    resetFx(); crossEx.resetSource();
     for (const [id, state] of states) states.set(id, { ...state, online: false, error: '行情服务连接中断，等待重新订阅。' });
   }
   let running = false, sequence = 0, streamId = randomUUID();
   let legReads: AbortController;
   // A new one per start: stop() aborts its controller for good (the workbench's service is never restarted).
   let execution: Pick<PerpetualExecutionService, 'fx' | 'depth' | 'exit' | 'stop'> | null = null;
-  function resetFx() { fxGeneration++; fxSnapshot = null; fxRequest = null; }
-  function readFx(): Promise<PerpetualFxSnapshot> {
-    if (fxRequest) return fxRequest;
-    const generation = fxGeneration, epoch = remote?.epoch();
-    const request = inspect(service => service.fx()).then(data => {
-      if (generation !== fxGeneration || epoch !== remote?.epoch()) throw new PerpetualInspectionError(503, '行情服务连接已更新');
-      fxSnapshot = data;
-      return data;
-    }).finally(() => { if (fxRequest === request) fxRequest = null; });
-    fxRequest = request;
-    return request;
-  }
-  function refreshFx() { if (execution && (!remote || feedEpoch)) void readFx().catch(() => undefined); }
-  function opportunities(version: 1): PerpetualOpportunities;
-  function opportunities(version: 2): PerpetualOpportunitiesV2;
-  function opportunities(version: 1 | 2): PerpetualOpportunities | PerpetualOpportunitiesV2;
-  function opportunities(version: 1 | 2) {
-    const filter = crossEx.filter(), current = snapshot(), error = crossEx.storageError();
-    const sourceDown = remote && (!feedEpoch || feedEpoch !== remote.epoch());
-    if (error || sourceDown) { current.status = 'unavailable'; current.storageError = error || '行情服务连接中断'; current.quotes = []; }
-    // Keep contracts and marks for existing positions. Only the source times of two still-connected book sides can
-    // qualify an entry: the display feed also admits local receipt times and may retain a lost socket's last book.
-    current.quotes = current.quotes.map(quote => {
-      const times = bookTimes.get(`${quote.exchange}:${quote.symbol}`);
-      const at = times && times[0] > booksAfter && times[1] <= current.generatedAt + 1_000 ? times[0] : undefined;
-      return quote.bidAskAt === at ? quote : { ...quote, bidAskAt: at };
-    });
-    const directory = (exchange: string, symbol: string) => {
-      const market = getMarket(exchange, symbol);
-      return market && quotes.get(`${exchange}:${symbol}`)?.historyIdentity === perpetualPriceIdentity(market) ? market : undefined;
-    };
-    return version === 2 ? readV2(current, current.generatedAt, directory, sourceDown ? null : fxSnapshot, sourceRevision, filter)
-      : createPerpetualOpportunities(current, current.generatedAt, directory, filter);
-  }
   async function inspect<T>(read: (service: NonNullable<typeof execution>) => Promise<T>): Promise<T> {
     if (!execution) throw new PerpetualInspectionError(503, '合约价差采集未运行，开启后再查询盘口');
     try { return await read(execution); }
@@ -452,15 +398,12 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
         clock, ...(fetchImpl ? { fetchImpl } : {}), ...executionOptions,
       });
       marketMetrics.start(); fundingHistory.start(); priceHistory.start(); quality.start();
-      crossEx.start();
-      if (fxRefreshMs > 0) { refreshFx(); fxTimer = setInterval(refreshFx, fxRefreshMs); fxTimer.unref(); }
       // A pending import is merged before the paper service starts (the merge starts the rebuilt one); a merge still running
       // from an earlier start starts it too.
       if (!adoptPaper()) paper.start();
       opportunityAlerts.start();
       // The workbench checks the paper positions on its broadcast timer too; the service observes at most once a minute.
       broadcastTimer = setInterval(() => {
-        crossEx.checkImport();
         void opportunityAlerts.check().catch(() => undefined);
         // A failed save keeps the broadcast going; the log gets one line when saving starts or stops failing (the page shows it too).
         // A pending import is merged first, in the same chain, so it never runs beside a check.
@@ -481,24 +424,15 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
     stop(): void {
       if (!running) return;
       running = false; legReads.abort(); closeStreams();
-      clearInterval(fxTimer); resetFx(); sourceRevision++;
       execution?.stop(); execution = null;
       // A merge in progress is waited for, then the service it built is stopped (unless the collector was started again).
       const paperStopping = adopting ? adopting.then(() => (running ? undefined : paper.stop())) : paper.stop();
-      metricsStopping = Promise.all([marketMetrics.stop(), fundingHistory.stop(), priceHistory.stop(), quality.stop(), opportunityAlerts.stop(), paperStopping, crossEx.stop()].map(stopping => stopping.catch(() => undefined))).then(() => undefined);
+      metricsStopping = Promise.all([marketMetrics.stop(), fundingHistory.stop(), priceHistory.stop(), quality.stop(), opportunityAlerts.stop(), paperStopping].map(stopping => stopping.catch(() => undefined))).then(() => undefined);
       feedRun++; unsubscribe?.(); unsubscribe = undefined; clearInterval(broadcastTimer);
       quotes.clear(); bookTimes.clear(); catalogs.clear(); assembling.clear(); connectionCount = 0; booksAfter = -Infinity;
       states = fresh(); feedHealth = undefined; lastPublishMs = null; visitedQuotes = null; healthEvents.length = 0; sequence = 0; streamId = randomUUID();
     },
     snapshot,
-    opportunities,
-    // The in-process CrossEx consumer evaluates each funding pair independently of the top price signals.
-    fundingTransferFilter: () => running && (!remote || feedEpoch) && !crossEx.storageError() ? crossEx.filter() : null,
-    crossExSettings: crossEx.view,
-    async updateCrossExSettings(input: unknown) {
-      try { return await crossEx.update(input); }
-      catch (error) { throw new PerpetualInspectionError((error as { status?: number }).status ?? 400, reason(error)); }
-    },
     alerts: opportunityAlerts.view,
     async alertsUpdate(input: unknown) {
       if (!running) throw new PerpetualInspectionError(503, '合约价差采集未运行');
@@ -508,14 +442,13 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
       if (!running) throw new PerpetualInspectionError(503, '合约价差采集未运行');
       return opportunityAlerts.review(input);
     },
-    /** The overview counts visible bases while the quote and venue health counts cover the whole feed. */
+    /** The overview counts bases while the quote and venue health counts cover the whole feed. */
     summary(): PerpetualSummary {
       const now = clock(), live = connected(), freshVenues = new Set<string>(), onlineVenues = new Set<string>(), bases = new Set<string>();
-      const blocked = new Set(crossEx.filter().blockedBases);
       let freshCount = 0, quoteUpdatedAt: number | null = null;
       for (const quote of quotes.values()) {
         const at = quote.bidAskAt;
-        if (!isBaseBlocked(blocked, quote.base)) bases.add(quote.base);
+        bases.add(quote.base);
         const book = (quote.bid ?? 0) > 0 && (quote.ask ?? 0) >= quote.bid! && Number.isFinite(at) && at! <= now + MAX_FUTURE_MS;
         const mark = (quote.mark ?? 0) > 0 && Number.isFinite(quote.markAt) && quote.markAt! <= now + MAX_FUTURE_MS;
         // Funding and receipt times never renew a retained price.
@@ -587,7 +520,7 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
     /** M-5a: closing a position into the current public books (the workbench's exit action). */
     exit: (input: unknown) => inspect(service => service.exit(input)),
     /** M-5a: the spot FX rates of USDC, USD1, USDG and USD in USDT (cached a minute). */
-    fx: readFx,
+    fx: () => inspect(service => service.fx()),
     /**
      * M-5b1: the 24h volume and open interest of up to 30 current pairs (the workbench's metrics action); registers the legs
      * for the 30 s refresh and answers from the cache at once. 503 while stopped, 400 for an invalid batch.

@@ -4,11 +4,11 @@
 import { DatabaseSync } from 'node:sqlite';
 import { ContractError, exactKeys } from '../contracts.ts';
 
-export type AlertGroup = 'system' | 'aster' | 'aster-wick' | 'apyx' | 'trading' | 'options' | 'crossex' | 'dex' | 'mev';
+export type AlertGroup = 'system' | 'aster' | 'aster-wick' | 'apyx' | 'trading' | 'options' | 'dex' | 'mev';
 
 export const ALERT_GROUPS: Record<AlertGroup, string> = {
   system: '系统与服务', aster: 'ASTER 配对', 'aster-wick': 'Aster 接针', apyx: 'Apyx 脱锚执行', trading: '双腿交易（原油、海力士、金油、原生跨所）', options: '期权',
-  crossex: 'CrossEx', dex: 'DEX 价差', mev: 'MEV 套利',
+  dex: 'DEX 价差', mev: 'MEV 套利',
 };
 
 interface CategoryDef {
@@ -46,8 +46,6 @@ export const ALERT_CATEGORIES = [
   { id: 'rules-blocked', group: 'trading', name: '自动规则受阻', detail: '原油、海力士、金油自动规则受阻', critical: true },
   { id: 'options-fault', group: 'options', name: '期权异常', detail: '期权未启动、订单状态未确认、任务部分成交、失败或已停止、询价未成交或回退、定时开仓未执行、M50 信号缺失、AI 提案凭据过期或异常', critical: true },
   { id: 'options-progress', group: 'options', name: '期权进度', detail: '任务已确认、已完成（对冲单全部成交或没有对冲），询价开仓已成交，M50 开仓或换边建议，AI 提案建议与凭据恢复，重试后已启动', critical: false },
-  { id: 'crossex-fault', group: 'crossex', name: 'CrossEx 异常', detail: '订单结果未知、需人工处理、账户读取失败、执行锁失效、恢复后待核对订单与恢复失败、未启动', critical: true },
-  { id: 'crossex-progress', group: 'crossex', name: 'CrossEx 进度', detail: '执行已确认、已结束，重试后已启动', critical: false },
   { id: 'dex-live', group: 'dex', name: 'DEX 价差实盘与测速', detail: '实盘已停止、持仓需人工处理、对冲单或平仓单未发出、当日亏损上限、测速单待核对或意外成交，以及 DEX 价差服务上次异常退出', critical: true },
   { id: 'mev-fault', group: 'mev', name: 'MEV 停止实盘与失联', detail: 'MEV 套利已停止实盘（风控触发、主控断连或页面停止）及远端节点失联', critical: true },
   { id: 'mev-info', group: 'mev', name: 'MEV 运行信息', detail: '开始实盘、日汇总、执行合约部署、热钱包录入与移除及远端节点恢复', critical: false },
@@ -61,7 +59,6 @@ export const alertCategoryName = (id: AlertCategory): string => { const item = B
 // that matches nothing falls into the module's fault category: a new message is never muted by a progress switch.
 /** health-watch.ts: recoveries and restarts apart from the outages ("仍未恢复" is a repeat of the outage). */
 export const healthCategory = (text: string): AlertCategory => /^【[^】]*(?:(?<!仍未)恢复|（已恢复）|已重启)】/.test(text) ? 'health-recovery' : 'health-outage';
-export const crossexCategory = (text: string): AlertCategory => /^【CrossEx (?:已确认|已结束|已启动)】/.test(text) ? 'crossex-progress' : 'crossex-fault';
 export const unwindCategory = (text: string): AlertCategory => /^【双边拆单(?:启动|平仓完成)】/.test(text) ? 'unwind-progress' : 'unwind-fault';
 export const mevCategory = (text: string): AlertCategory =>
   /^【(?:ETH MEV ?|MEV 套利)(?:开始实盘|日汇总(?:更新)?|远端节点已恢复)?】/.test(text) ? 'mev-info' : 'mev-fault';

@@ -615,7 +615,7 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
     if (commonRoute) return serveModule(request, response, url, method, commonRoute);
     if (request.method === 'GET' && url.pathname === '/api/shell') {
       const mounted = shell?.();
-      const defaults = { oil: false, options: false, asset: false, crossex: false, news: false, varlighter: false, mev: false, fundingbook: false, asterWick: false };
+      const defaults = { oil: false, options: false, asset: false, news: false, varlighter: false, mev: false, fundingbook: false, asterWick: false };
       return send(response, 200, {
         generation: executor.generation, retired: executor.retired, transport: executor.environment === 'mainnet' ? 'live' : 'simulated',
         modules: { ...defaults, ...mounted?.modules },

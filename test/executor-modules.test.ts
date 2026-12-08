@@ -32,7 +32,6 @@ import { activeConfig, parseServiceConfig } from '../src/service/config.ts';
 import { assembleExecutorModules } from '../src/service/executor-modules.ts';
 import { prepareObserverModules } from '../src/service/observer-modules.ts';
 import { fundingRankingHttp } from '../src/service/funding-ranking.ts';
-import { crossexSwitchBlockers } from '../src/service/crossex.ts';
 import { guardModuleSwitch } from '../src/service/module-guard.ts';
 import { moduleStates } from '../src/service/module-switch.ts';
 import { optionsSwitchBlockers } from '../src/service/options.ts';
@@ -49,19 +48,16 @@ import { fakeVarScreener } from './var-screener-fake.ts';
 
 const OPTIONS_STOP_PATH = '/api/options/tasks/0123456789abcdef/stop';
 
-test('执行服务模块装配：期权或 CrossEx 启动失败时仍阻止关闭', () => {
+test('执行服务模块装配：期权启动失败时仍阻止关闭', () => {
   const modules = assembleExecutorModules({
     options: declareExecutorModule('executor', { switchKey: 'options', busy: 'required' }, {
       switchKey: 'options', busy: () => optionsSwitchBlockers({ running: () => undefined }),
     }),
-    crossex: declareExecutorModule('executor', { switchKey: 'crossex', busy: 'required' }, {
-      switchKey: 'crossex', busy: () => crossexSwitchBlockers({ runtime: () => undefined }),
-    }),
   });
-  const states = moduleStates({ options: {}, crossex: {} });
-  assert.throws(() => guardModuleSwitch({ action: 'modules', modules: { options: false, crossex: false } }, states, modules.probes),
+  const states = moduleStates({ options: {} });
+  assert.throws(() => guardModuleSwitch({ action: 'modules', modules: { options: false } }, states, modules.probes),
     error => error instanceof ContractError && error.status === 409 && error.code === 'module_busy'
-      && /期权还没有启动成功.*CrossEx.*还没有启动成功/.test(error.message));
+      && /期权还没有启动成功/.test(error.message));
 });
 
 test('执行服务模块装配：停用检查依赖显式声明的开关', () => {
@@ -69,7 +65,7 @@ test('执行服务模块装配：停用检查依赖显式声明的开关', () =>
     options: declareExecutorModule('executor', { busy: 'required' }, { busy: () => [] }),
   }), /停用检查必须声明模块开关：options/);
   assert.throws(() => assembleExecutorModules({
-    options: declareExecutorModule('executor', { switchKey: 'options', busy: 'required' }, { switchKey: 'crossex', busy: () => [] }),
+    options: declareExecutorModule('executor', { switchKey: 'options', busy: 'required' }, { switchKey: 'oil', busy: () => [] }),
   }), /模块开关键绑定与声明不一致：options/);
 });
 
@@ -95,7 +91,7 @@ test('停机回调出错也会通知其余模块', () => {
   assert.equal(stopped, true);
 });
 
-test('真实执行入口区分未就绪和已停用的期权、CrossEx', { timeout: 15_000 }, async t => {
+test('真实执行入口区分未就绪和已停用的期权', { timeout: 15_000 }, async t => {
   const root = mkdtempSync(join(tmpdir(), 'tp-supervised-modules-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const startService = await loadService();
@@ -104,8 +100,7 @@ test('真实执行入口区分未就绪和已停用的期权、CrossEx', { timeo
       const dir = join(root, disabled ? 'disabled' : 'unready');
       const raw = {
         options: { accountId: '112233445566', limits: { maxRiskUsd: 500, maxMarginUsd: 1_000 } },
-        crossex: { accountUid: '665544332211', limits: { notionalPerLeg: 100, maxOpen: 3, maxTotalNotional: 1_000 } },
-        ...(disabled ? { disabledModules: ['options', 'crossex'] } : {}),
+        ...(disabled ? { disabledModules: ['options'] } : {}),
       };
       const options = serviceOptions(dir, raw);
       const importDir = join(dir, 'import');
@@ -115,28 +110,26 @@ test('真实执行入口区分未就绪和已停用的期权、CrossEx', { timeo
       const credentials = { apiKey: 'offline-fixture', apiSecret: 'offline-fixture' };
       const run = await startService({
         ...options, importDir, modules: moduleStates(raw),
-        secrets: { ...options.secrets, bybitOptions: credentials, gate: credentials },
-        optionsFetch: unavailable, crossexOptions: { fetchImpl: unavailable },
+        secrets: { ...options.secrets, bybitOptions: credentials },
+        optionsFetch: unavailable,
       });
       try {
         const { link, cookie } = await serviceLogin(dir);
         const get = (path: string) => fetch(new URL(path, link), { headers: { cookie } });
         const shell = await (await get('/api/shell')).json() as ShellView;
         assert.equal(shell.modules.options, !disabled);
-        assert.equal(shell.modules.crossex, !disabled);
         assert.equal((await get('/api/options/state')).status, disabled ? 404 : 503);
-        assert.equal((await get('/api/crossex/state')).status, disabled ? 404 : 503);
         if (disabled) {
           assert.equal(upstreamCalls, 0);
         } else {
           const request = await fetch(new URL('/api/import', link), {
             method: 'POST', headers: { cookie, 'x-pa-executor': '1', 'content-type': 'application/json' },
-            body: JSON.stringify({ action: 'modules', modules: { options: false, crossex: false } }),
+            body: JSON.stringify({ action: 'modules', modules: { options: false } }),
           });
           assert.equal(request.status, 409);
           const body = await request.json() as { code: string; message: string };
           assert.equal(body.code, 'module_busy');
-          assert.match(body.message, /期权还没有启动成功.*CrossEx.*还没有启动成功/);
+          assert.match(body.message, /期权还没有启动成功/);
         }
       } finally { await run.shutdown(); await run.done; }
       assert.throws(() => readFileSync(join(importDir, 'request.json')), { code: 'ENOENT' });
@@ -935,7 +928,7 @@ test('生产回执：control 经执行器到 DEX，独立域按原登录会话�
   }
   assert.equal(reads.length, calls, '只读令牌和未登录请求不会抵达 DEX');
 
-  for (const [domain, operation] of [['options', 'task-start'], ['crossex', 'confirm'], ['mev', 'deploy']] as const) {
+  for (const [domain, operation] of [['options', 'task-start'], ['mev', 'deploy']] as const) {
     const id = randomUUID();
     const noop = await get(statusPath(domain, operation, id));
     const state = domain === 'mev' ? 'unknown' : 'unavailable';
@@ -945,7 +938,7 @@ test('生产回执：control 经执行器到 DEX，独立域按原登录会话�
     assert.equal(otherOperation.status, 400, domain);
   }
   assert.equal((await get('/api/trade-requests/v0/status')).status, 404);
-  assert.equal((await post(tradeRequestWritePath('/api/crossex/settings'), { requestId: randomUUID() })).status, 404);
+  assert.equal((await post(tradeRequestWritePath('/api/ondo/settings'), { requestId: randomUUID() })).status, 404);
 
   const dexClosed = once(dex.server, 'close');
   dex.close();

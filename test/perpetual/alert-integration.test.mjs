@@ -14,9 +14,6 @@ import { sendFeishu } from '../../src/service/feishu.ts';
 import { openPerpetualAlertStore, parsePerpetualAlertState, PERPETUAL_ALERT_FILE, PERPETUAL_ALERT_IMPORT } from '../../src/vendor/perpetual-alert-store.mjs';
 import { initialPerpetualAlertState } from '../../src/vendor/perpetual-alert-engine.mjs';
 import { createPerpetualAlertService } from '../../src/vendor/perpetual-alert-service.mjs';
-import { createCrossExFilterService } from '../../src/vendor/perpetual-crossex-service.mjs';
-import { openCrossExSettingsStore, PERPETUAL_CROSSEX_FILE, PERPETUAL_CROSSEX_IMPORT_FILE } from '../../src/monitor/perpetual-crossex-store.ts';
-import { initialCrossExSettings, validateCrossExState } from '../../src/vendor/perpetual-crossex-config.ts';
 import { fakePerpetualVenues } from '../perpetual-fake.ts';
 
 const rule = { id: 'btc', name: 'ETH 报价', base: 'ETH', enabled: true, longKey: 'binance:ETHUSDT', shortKey: 'bybit:ETHUSDT',
@@ -143,40 +140,27 @@ test('同一所其他连接仍在线时，失效合约盘口不能累计提醒�
   } finally { monitor.stop(); await monitor.settled(); }
 });
 
-test('提醒和 CrossEx 导入采用本机修订号，来源极值在编辑和重启后仍可用', async t => {
+test('提醒导入采用本机修订号，来源极值在编辑和重启后仍可用', async t => {
   for (const revision of [Number.MAX_SAFE_INTEGER - 1, Number.MAX_SAFE_INTEGER]) {
     const dir = mkdtempSync(join(tmpdir(), 'tp-opportunity-revision-'));
     t.after(() => rmSync(dir, { recursive: true, force: true }));
     const pending = join(dir, PERPETUAL_ALERT_IMPORT);
     writeFileSync(pending, JSON.stringify({ ...initialPerpetualAlertState(), revision }));
-    writeFileSync(join(dir, PERPETUAL_CROSSEX_IMPORT_FILE), JSON.stringify({ ...initialCrossExSettings(), revision }));
     const openAlerts = () => openPerpetualAlertStore(join(dir, 'perpetual'), pending);
-    const openFilter = () => openCrossExSettingsStore(dir, () => {});
     const store = openAlerts();
     assert.equal((await store.adoptPending()).revision, 1);
     const alerts = createPerpetualAlertService({ store });
-    const filter = createCrossExFilterService({ store: openFilter() });
-    assert.equal(filter.view().revision, 1);
     const first = await alerts.update({ revision: 1, enabled: false, rules: [rule] });
-    const second = await filter.update({ revision: 1, config: { requireSpotTransfer: false, blockedBases: ['ETH'] } });
-    assert.equal(first.revision, 2); assert.equal(second.revision, 2);
+    assert.equal(first.revision, 2);
     const restartedAlerts = createPerpetualAlertService({ store: openAlerts() });
-    const restartedFilter = createCrossExFilterService({ store: openFilter() });
     assert.equal(restartedAlerts.view().config.rules[0].id, rule.id);
-    assert.deepEqual(restartedFilter.view().config.blockedBases, ['ETH']);
     assert.equal((await restartedAlerts.update({ revision: 2, enabled: false, rules: [] })).revision, 3);
-    assert.equal((await restartedFilter.update({ revision: 2, config: { requireSpotTransfer: false, blockedBases: [] } })).revision, 3);
 
     // Even a manually restored local file exactly at the boundary remains readable after a refused overflow.
     writeFileSync(join(dir, 'perpetual', PERPETUAL_ALERT_FILE), JSON.stringify({ ...initialPerpetualAlertState(), revision: Number.MAX_SAFE_INTEGER }));
-    writeFileSync(join(dir, PERPETUAL_CROSSEX_FILE), JSON.stringify({ ...initialCrossExSettings(), revision: Number.MAX_SAFE_INTEGER }));
     const saturatedAlerts = createPerpetualAlertService({ store: openAlerts() });
-    const saturatedFilter = createCrossExFilterService({ store: openFilter() });
     await assert.rejects(saturatedAlerts.update({ revision: Number.MAX_SAFE_INTEGER, enabled: false, rules: [rule] }), { status: 409 });
-    await assert.rejects(saturatedFilter.update({ revision: Number.MAX_SAFE_INTEGER, config: { requireSpotTransfer: false, blockedBases: ['ETH'] } }), { status: 409 });
     assert.deepEqual(openAlerts().get().config.rules, []);
-    assert.deepEqual(openFilter().get().config.blockedBases, []);
   }
   assert.throws(() => parsePerpetualAlertState({ ...initialPerpetualAlertState(), revision: Number.MAX_SAFE_INTEGER + 1 }));
-  assert.throws(() => validateCrossExState({ ...initialCrossExSettings(), revision: Number.MAX_SAFE_INTEGER + 1 }));
 });

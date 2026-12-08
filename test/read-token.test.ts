@@ -109,7 +109,7 @@ test('只读令牌：白名单外的 GET、所有 POST、页面、静态资源�
     // Every /api path literal the routes know, and the dynamic ones by example: each is either on the list or refused.
     const sources = [
       '../src/http.ts', '../src/http-execution.ts', '../src/http-operations.ts', '../src/http-settings.ts',
-      ...['aster', 'crossex', 'goldoil', 'hynix', 'native-spread', 'oil', 'options'].map(module => `../src/${module}/module-http.ts`),
+      ...['aster', 'goldoil', 'hynix', 'native-spread', 'oil', 'options'].map(module => `../src/${module}/module-http.ts`),
       '../src/options/iv-http.ts',
       ...['apyx', 'asset', 'aster-wick', 'dex', 'fundingbook', 'mev', 'monitor'].map(module => `../src/${module}/http.ts`),
       '../src/service/funding-ranking.ts', '../src/service/news.ts', '../src/service/var-screener.ts', '../src/service/observer-http.ts',
@@ -119,8 +119,8 @@ test('只读令牌：白名单外的 GET、所有 POST、页面、静态资源�
     const literals = [...new Set([...source.matchAll(/'(\/api\/[a-z0-9/_-]+)'/g)].map(match => match[1]!))];
     const dynamic = ['/api/transfer-pairs/xau/balances', '/api/jobs/00000000-0000-4000-8000-000000000000', '/api/monitor/oil/exchanges/gate', '/api/monitor/oil/exchanges/gate/funding-history',
       '/api/monitor/oil/funding', '/api/monitor/perpetual/quote', '/api/monitor/perpetual/summary', '/api/monitor/perpetual/stream', '/api/monitor/perpetual/depth', '/api/monitor/perpetual/fx',
-      '/api/monitor/perpetual/chain-arb', '/api/monitor/perpetual/chain-arb-scan', '/api/crossex/instruments', '/api/crossex/market',
-      '/api/crossex/bootstrap', '/api/crossex/requests/x', '/api/options/market', '/api/options/preview', '/api/options/rfq', '/api/options/ai',
+      '/api/monitor/perpetual/chain-arb', '/api/monitor/perpetual/chain-arb-scan',
+      '/api/options/market', '/api/options/preview', '/api/options/rfq', '/api/options/ai',
       '/api/options/iv', '/api/options/iv/alerts', '/api/options/iv/alerts/test',
       '/api/native-spread/details', '/api/native-spread/var-session', '/api/native-spread/hl-account', '/api/native-spread/aster-account', '/api/native-spread/bitget-account', '/api/asset/state', '/api/asset/ledger',
       '/api/asset/positions', '/api/asset/fills', '/api/observe', '/api/import', '/api/read-token', '/', '/assets/index.js', '/login', '/api/ready', '/api/unknown',
@@ -154,7 +154,7 @@ test('只读令牌：白名单外的 GET、所有 POST、页面、静态资源�
     // The list itself: only pure local GET reads (plus /api/asset/positions, docs/mcp.md 9); never other asset, import, observe, exchange/RPC fetch, SSE, credential or write routes.
     for (const { path } of READ_TOKEN_ROUTES) {
       if (path === '/api/asset/positions') continue;
-      assert.doesNotMatch(String(path), /asset|import|observe|exchanges|stream|rewards\/book|crossex\/(?:instruments|market|bootstrap|requests)|options\/preview|native-spread\/(?:details|var-session|hl-account|aster-account|bitget-account)|perpetual\/(?:fx|chain-arb$|chain-arb-scan)|session|read-token|check|apply/);
+      assert.doesNotMatch(String(path), /asset|import|observe|exchanges|stream|rewards\/book|options\/preview|native-spread\/(?:details|var-session|hl-account|aster-account|bitget-account)|perpetual\/(?:fx|chain-arb$|chain-arb-scan)|session|read-token|check|apply/);
     }
     assert.equal(readTokenScope(new URL('/api/asset/positions', 'http://x')), 'portfolio');
     assert.equal(readTokenScope(new URL('/api/asset/positions?exchange=binance&wait=1&schemaVersion=1', 'http://x')), 'portfolio');
@@ -182,7 +182,7 @@ test('只读令牌：白名单外的 GET、所有 POST、页面、静态资源�
     assert.equal(readTokenAllows(new URL('/api/options/iv/alerts', 'http://x')), false);
     assert.equal(readTokenAllows(new URL('/api/options/ai', 'http://x')), false);
     assert.equal(readTokenScope(new URL('/api/monitor/perpetual/quote?base=BTC', 'http://x')), 'public');
-    assert.equal(readTokenScope(new URL('/api/monitor/perpetual/opportunities-v2?quotes=0&limit=20', 'http://x')), 'public');
+    assert.equal(readTokenAllows(new URL('/api/monitor/perpetual/opportunities-v2?quotes=0&limit=20', 'http://x')), false);
     assert.equal(readTokenScope(new URL('/api/var-screener?symbol=BTC', 'http://x')), 'public');
     assert.equal(readTokenScope(new URL('/api/var-screener/screen?sort=paybackAsc&limit=20&window=24h', 'http://x')), 'public');
     assert.equal(readTokenScope(new URL('/api/var-screener/funding-stats?symbol=BTC&grade=medium_plus&limit=20', 'http://x')), 'public');
@@ -201,9 +201,8 @@ test('只读令牌：白名单外的 GET、所有 POST、页面、静态资源�
     assert.equal(readTokenAllows(new URL('/api/monitor/perpetual/fx', 'http://x')), false);
     assert.equal(readTokenAllows(new URL('/api/monitor/perpetual/chain-arb', 'http://x')), false);
     assert.equal(readTokenAllows(new URL('/api/asset/state', 'http://x')), false);
-    // history=0 only shortens the answer; funding would ask the exchange.
-    assert.equal(readTokenScope(new URL('/api/crossex/state?opportunities=0&history=0', 'http://x')), 'portfolio');
-    assert.equal(readTokenAllows(new URL('/api/crossex/state?history=0&funding=1', 'http://x')), false);
+    assert.equal(readTokenAllows(new URL('/api/crossex/state?opportunities=0&history=0', 'http://x')), false);
+    assert.equal(readTokenAllows(new URL('/api/monitor/perpetual/crossex-settings', 'http://x')), false);
     assert.equal(readTokenAllows(new URL('/api/varlighter/live', 'http://x')), true);
     assert.equal(readTokenAllows(new URL('/api/varlighter/scalp', 'http://x')), true);
     assert.equal(readTokenAllows(new URL('/api/varlighter/scalp/telemetry?hours=24&limit=40', 'http://x')), true);
@@ -427,7 +426,7 @@ test('打码：字段名不分大小写与下划线；地址类字段里的地�
   assert.equal(out.wallet, (out.addresses as string[])[0]);
   assert.equal(out.text, `see ${out.wallet}`);
   assert.match((out.addresses as string[])[1]!, /^acct-/);
-  assert.equal((out.signers as Record<string, unknown>).a, 1, '标识字段下的对象按普通对象处理（CrossEx live.account 是余额对象）');
+  assert.equal((out.signers as Record<string, unknown>).a, 1, '标识字段下的对象按普通对象处理');
   assert.equal(out.at, '1970-01-01T00:00:00.000Z');
   assert.equal(out.price, '1.25');
   assert.equal(out.label, 'xau');
@@ -1556,13 +1555,8 @@ test('只读令牌：MEV 的 rpcHost/executor/owner/operator/fault/hash 全部�
   } finally { await s.close(); }
 });
 
-test('只读令牌：/api/monitor/perpetual/quote?base= 与 opportunities-v2?quotes=0&limit= 服务端裁剪与 400 校验', async () => {
+test('只读令牌：/api/monitor/perpetual/quote?base= 服务端裁剪与 400 校验', async () => {
   clock.now = Date.UTC(2026, 10, 19);
-  const publicSignal = {
-    id: 's1', pairKey: 'BTC-binance-bybit', base: 'BTC', quoteCurrency: 'USDT',
-    long: { exchange: 'binance', symbol: 'BTCUSDT' }, short: { exchange: 'bybit', symbol: 'BTCUSDT' },
-    grossSpreadPercent: 1, referenceBuyPrice: 100, referenceSellPrice: 101, observedAt: clock.now, expiresAt: clock.now + 10_000,
-  };
   const s = await start({
     extra: {
       monitor: {
@@ -1578,12 +1572,6 @@ test('只读令牌：/api/monitor/perpetual/quote?base= 与 opportunities-v2?quo
             ],
           }),
           summary: () => ({ status: 'live', baseCount: 2, quoteCount: 2 }),
-          opportunities: () => ({
-            status: 'live',
-            quotes: [{ symbol: 'BTCUSDT' }, { symbol: 'ETHUSDT' }],
-            signals: [{ ...publicSignal, spotTransfer: { networks: ['synthetic'], checkedAt: 1, expiresAt: 2 } }, { id: 's2', base: 'ETH' }],
-            crossexFilter: { requireSpotTransfer: true, blockedBases: ['EXAMPLE'], revision: 7, excluded: 4 },
-          }),
         }),
       },
     },
@@ -1597,31 +1585,6 @@ test('只读令牌：/api/monitor/perpetual/quote?base= 与 opportunities-v2?quo
     assert.equal(baseBody.totalQuotes, 2);
     assert.deepEqual(baseBody.quotes.map(q => q.base), ['BTC']);
     assert.equal((await s.read(pub, '/api/monitor/perpetual/quote?base=bad/sym')).status, 400);
-
-    const opp = await s.read(pub, '/api/monitor/perpetual/opportunities-v2?quotes=0&limit=1');
-    assert.equal(opp.status, 200);
-    const oppBody = await opp.json() as { quotes: unknown[]; quoteCount: number; signals: { id: string }[]; totalSignals: number };
-    assert.deepEqual(oppBody.quotes, []);
-    assert.equal(oppBody.quoteCount, 2);
-    assert.deepEqual(oppBody.signals.map(sig => sig.id), ['s1']);
-    assert.equal(oppBody.totalSignals, 2);
-    assert.equal(Object.hasOwn(oppBody, 'crossexFilter'), false);
-    assert.deepEqual(oppBody.signals[0], publicSignal);
-    assert.equal((await s.read(pub, '/api/monitor/perpetual/opportunities-v2?quotes=2')).status, 400);
-    assert.equal((await s.read(pub, '/api/monitor/perpetual/opportunities-v2?limit=999')).status, 400);
-
-    // 不带参数时保持原样返回
-    const fullOpp = await s.read(pub, '/api/monitor/perpetual/opportunities-v2');
-    assert.equal(fullOpp.status, 200);
-    const fullOppBody = await fullOpp.json() as { quotes: unknown[]; signals: object[] };
-    assert.equal(fullOppBody.quotes.length, 2);
-    assert.equal(fullOppBody.signals.length, 2);
-    assert.equal(Object.hasOwn(fullOppBody, 'crossexFilter'), false);
-    assert.deepEqual(fullOppBody.signals[0], publicSignal);
-    const page = await fetch(s.base + '/api/monitor/perpetual/opportunities-v2', { headers: { cookie: s.cookie } });
-    const pageBody = await page.json() as { crossexFilter: unknown; signals: { spotTransfer?: unknown }[] };
-    assert.deepEqual(pageBody.crossexFilter, { requireSpotTransfer: true, blockedBases: ['EXAMPLE'], revision: 7, excluded: 4 });
-    assert.deepEqual(pageBody.signals[0]!.spotTransfer, { networks: ['synthetic'], checkedAt: 1, expiresAt: 2 });
   } finally { await s.close(); }
 });
 

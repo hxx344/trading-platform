@@ -43,7 +43,7 @@ export interface SummaryInput {
   streams: { connected: boolean; lastError: string | null }[];
   budget: { usedLastMinute: number; limitPerMinute: number; coolingUntil: number | null; reason?: string | null };
   intervalMinutes: number;
-  /** One line each from other modules (CrossEx: groups, total notional, pending orders), shown above the footer. */
+  /** One line each from other modules, shown above the footer. */
   extraLines?: string[];
   /** The configured oil and options modules (disabled ones are not configured), after the pairs. */
   modules?: SummaryModule[];

@@ -30,7 +30,7 @@ test('startService wires late collector and independent checks in local and spli
   t.mock.module(new URL('../../src/service/monitor.ts', import.meta.url), { namedExports: { ...monitor,
     openMonitor(...[config, dir, options]: Parameters<typeof monitor.openMonitor>) {
       if (failOpen) throw new Error('monitor fixture unavailable');
-      const runtime = monitor.openMonitor(config, dir, { ...options, perpetualOptions: { exchanges: [], fxRefreshMs: 0 } });
+      const runtime = monitor.openMonitor(config, dir, { ...options, perpetualOptions: { exchanges: [] } });
       collector = runtime.perpetual;
       if (collector) t.mock.method(collector, 'book', () => {
         if (!collector?.running()) return null;

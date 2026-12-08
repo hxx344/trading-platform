@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { asterLedgerModule, asterUnwindModule } from '../src/aster/module.ts';
-import { crossexModule } from '../src/crossex/module.ts';
 import { declareExecutorModule, type RunContext } from '../src/executor-module.ts';
 import { createGoldOilMarket } from '../src/goldoil/market.ts';
 import { goldoilModule } from '../src/goldoil/module.ts';
@@ -11,7 +10,6 @@ import { nativeSpreadModule, variationalSessionModule } from '../src/native-spre
 import { createOilMarket } from '../src/oil/market.ts';
 import { oilModule } from '../src/oil/module.ts';
 import { optionsModule } from '../src/options/module.ts';
-import { crossexSwitchBlockers } from '../src/service/crossex.ts';
 import { assembleExecutorModules } from '../src/service/executor-modules.ts';
 import { oilSwitchBlockers, oilViews, openOilRules } from '../src/service/oil.ts';
 import { optionsSwitchBlockers } from '../src/service/options.ts';
@@ -25,7 +23,6 @@ const unexpected = () => assert.fail('调用了测试未安排的业务动作');
 const silentNotifier = { notify: () => null, notifyOnce: () => false };
 const oilDeclaration = { http: 'oil', configKey: 'oil', switchKey: 'oil', shell: 'oil' } as const;
 const optionsDeclaration = { http: 'options', configKey: 'options', switchKey: 'options', shell: 'options' } as const;
-const crossexDeclaration = { http: 'crossex', configKey: 'crossex', switchKey: 'crossex', shell: 'crossex' } as const;
 const lifecycle = { run: 'required', beginStop: 'required' } as const;
 const supervised = { ...lifecycle, busy: 'required' } as const;
 
@@ -67,14 +64,13 @@ test('未配置交易模块保留路由，不启动后台任务或停用探测',
     hynix: declareExecutorModule('executor', { http: 'hynix' }, hynixModule(undefined)),
     goldoil: declareExecutorModule('executor', { http: 'goldoil' }, goldoilModule(undefined)),
     options: declareExecutorModule('executor', optionsDeclaration, optionsModule(undefined, silentNotifier)),
-    crossex: declareExecutorModule('executor', crossexDeclaration, crossexModule(undefined, silentNotifier, unexpected)),
   });
-  assert.deepEqual(modules.shell(), { modules: { oil: false, options: false, crossex: false }, monitor: null });
+  assert.deepEqual(modules.shell(), { modules: { oil: false, options: false }, monitor: null });
   assert.deepEqual(modules.probes, {});
   assert.deepEqual(modules.run(context), []);
   modules.beginStop();
   for (const [method, path] of [['GET', '/api/oil/rules'], ['GET', '/api/hynix/state'], ['GET', '/api/goldoil/state'],
-    ['POST', '/api/options/rfq/cancel'], ['PUT', '/api/crossex/settings']]) {
+    ['POST', '/api/options/rfq/cancel']]) {
     assert.ok(modules.http.match(method!, path!), `${method} ${path}`);
   }
 });
@@ -125,14 +121,13 @@ test('原生规则能力与 Variational 续期单独登记，断开会话后同�
   assert.deepEqual(events, ['refresh', 'native', 'refresh', 'remove', 'asset', 'stop-refresh']);
 });
 
-test('期权、CrossEx 与 ASTER 按登记顺序停新动作', async t => {
+test('期权与 ASTER 按登记顺序停新动作', async t => {
   const h = createHarness();
   t.after(() => h.dispose());
   const { transferHistory, setTransferEnabled, setTransferConfig, adlHistory, setAdlConfig, restartAdl } = h.ex;
   const events: string[] = [];
-  let optionsInspections = 0, crossexInspections = 0;
+  let optionsInspections = 0;
   const optionsStatus = { running() { optionsInspections++; return undefined; } };
-  const crossexStatus = { runtime() { crossexInspections++; return undefined; } };
   const notifier = {
     notify(_text: string, category?: string) { events.push(category!); return null; },
     notifyOnce(_key: string, _text: string, category?: string) { events.push(category!); return true; },
@@ -147,15 +142,6 @@ test('期权、CrossEx 与 ASTER 按登记顺序停新动作', async t => {
       async loop(_context, { notify }) { notify('【期权已启动】'); },
       abort() { events.push('options-abort'); },
     }, notifier)),
-    crossex: declareExecutorModule('executor', { ...crossexDeclaration, ...supervised }, crossexModule({
-      views: {
-        state: empty, bootstrap: empty, settings: empty, refresh: emptyAsync, instruments: emptyAsync, market: emptyAsync,
-        preview: emptyAsync, openCapacity: emptyAsync, confirm: emptyAsync, cancel: emptyAsync, request: emptyAsync, failure: unexpected,
-      },
-      busy: () => crossexSwitchBlockers(crossexStatus),
-      async loop(_context, { notifyOnce }) { notifyOnce('previous-request', '【CrossEx 已启动】'); },
-      abort() { events.push('crossex-abort'); },
-    }, notifier, unexpected)),
     ledger: declareExecutorModule('executor', { http: 'asterLedger' },
       asterLedgerModule({ transferHistory, setTransferEnabled, setTransferConfig, adlHistory, setAdlConfig, restartAdl }, undefined)),
     unwind: declareExecutorModule('executor', { http: 'asterUnwind', ...lifecycle }, asterUnwindModule({
@@ -164,15 +150,13 @@ test('期权、CrossEx 与 ASTER 按登记顺序停新动作', async t => {
       beginStop() { events.push('unwind-stop'); },
     })),
   });
-  assert.deepEqual(modules.shell().modules, { options: true, crossex: true });
+  assert.deepEqual(modules.shell().modules, { options: true });
   for (let check = 1; check <= 2; check++) {
     assert.match(modules.probes.options?.().join(' ') ?? '', /期权还没有启动成功/);
-    assert.match(modules.probes.crossex?.().join(' ') ?? '', /CrossEx 还没有启动成功/);
     assert.equal(optionsInspections, check);
-    assert.equal(crossexInspections, check);
   }
   const runs = modules.run(context);
   modules.beginStop();
-  assert.deepEqual(events, ['options-progress', 'crossex-progress', 'unwind-run', 'options-abort', 'crossex-abort', 'unwind-stop']);
+  assert.deepEqual(events, ['options-progress', 'unwind-run', 'options-abort', 'unwind-stop']);
   await Promise.all(runs);
 });

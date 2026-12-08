@@ -42,9 +42,6 @@ const localReaders = new Map([
   ['src/vendor/perpetual-price-history-service.mjs', ['src/vendor/perpetual-price-reader.mjs']],
   ['src/vendor/perpetual-funding-history-service.mjs', ['src/vendor/perpetual-funding-reader.mjs']],
   ['src/vendor/perpetual-quality-service.mjs', ['src/vendor/perpetual-fundamentals.mjs']],
-  ['src/vendor/crossex/terminal-market.mjs', ['src/vendor/crossex/terminal-feed.mjs', 'src/vendor/crossex/candle-reader.mjs']],
-  ['src/vendor/crossex/market.mjs', ['src/vendor/crossex/funding-client.mjs']],
-  ['src/vendor/crossex/clients.mjs', ['src/vendor/crossex/depth-reader.mjs']],
 ]);
 function reachable(entry, installedExecutor = false) {
   const files = new Set([entry]);
@@ -66,7 +63,7 @@ const leakedWorker = [...executor].filter(path => path.startsWith('src/mev-worke
 if (leakedWorker.length) throw new Error('执行面不得导入独立 MEV Worker 运行时：' + leakedWorker.join(', '));
 // Helpers run at import/installation time. The import handoff and service submitter are runtime dependencies.
 const helperOnly = new Set(['update-helper', 'take-handoff', 'watch-config', 'mev-setup', 'import-helper', 'import-helper-channel', 'import-workbench', 'import-shared',
-  'import-modules', 'import-options', 'import-crossex', 'import-monitor-alerts',
+  'import-modules', 'import-options', 'import-monitor-alerts',
   'import-monitor-variational', 'import-monitor-paper', 'import-perpetual-settings', 'workbench-source'].map(name => 'src/service/' + name + '.ts'));
 helperOnly.add('src/market/probe.ts');
 helperOnly.add('src/dex/probe.ts');

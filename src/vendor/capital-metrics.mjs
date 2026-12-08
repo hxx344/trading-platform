@@ -1,6 +1,6 @@
 // From workbench server/capital-metrics.mjs (7745181).
 /**
- * Pure capital and return-on-capital helpers shared by Monitor and CrossEx.
+ * Pure capital and return-on-capital helpers for Monitor.
  *
  * Percentages are percentage points (1 = 1%), never decimal fractions.
  * Capital is expressed relative to the long leg's entry notional so callers can

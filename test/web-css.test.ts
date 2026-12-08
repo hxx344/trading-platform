@@ -1,6 +1,6 @@
 // The page stylesheets are concatenated into one file by the build, so a block left open in one of them swallows every
 // file imported after it: v0.54.0–v0.59.0 shipped positions.css with its last `@media(pointer:coarse){` unclosed, and the
-// options, CrossEx and (unreleased) Ondo styles only applied on touch screens.
+// options and Ondo styles only applied on touch screens.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { globSync, readFileSync } from 'node:fs';

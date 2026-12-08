@@ -9,7 +9,7 @@
 - 侧栏「总览与资产」工作区新增常驻页面「AI 每日汇报」（`#/daily-report`）。
 - 复用期权 AI 底层的服务器无头 `agy` 运行器与已登录账号；默认每天 **12:00（UTC+8）** 触发口径（定时开关默认关闭，支持页面一键开启、微调触发时间与模型参数、手动「立即生成」及按 `runId`「中止生成」）。
 - 页面内置「独立飞书日报机器人」配置面板（Webhook URL + 可选签名密钥 Secret，支持「发送测试卡片」「移除机器人」），**绝不复用** `secrets.json` 中的告警机器人 `feishu` 或定时摘要机器人 `feishuScheduled`。
-- 每日汇报聚合全平台已启用模块的只读快照，包含**资产账本总净值日变动**（服务端直出精确 KPI）、系统健康与 24h 问题日志聚类、ASTER/原油/海力士/金油/原生跨所/期权/CrossEx/Aster 接针/DEX 价差/MEV/Apyx/资金费组合等策略摘要、行情与资金费机会及 EQN 快讯，附带昨日对比（Delta）与行动建议，推送为飞书卡片 2.0 并在页面留档查看历史与重发。
+- 每日汇报聚合全平台已启用模块的只读快照，包含**资产账本总净值日变动**（服务端直出精确 KPI）、系统健康与 24h 问题日志聚类、ASTER/原油/海力士/金油/原生跨所/期权/Aster 接针/DEX 价差/MEV/Apyx/资金费组合等策略摘要、行情与资金费机会及 EQN 快讯，附带昨日对比（Delta）与行动建议，推送为飞书卡片 2.0 并在页面留档查看历史与重发。
 
 **影响面**
 
@@ -47,7 +47,7 @@
 ## 4 资产账本净值日变动与双重脱敏边界
 
 - **净值口径**：服务端只读读取 `asset.state()`、`asset.ledger()`、`asset.dailyChanges()`（走 `reader.snapshot()` 单只读事务，零外网请求），采用 UTC+8 自然日与 12:00 UTC+8 日报对齐。页面与飞书卡片顶部的总净值、日变动、持有/出金、已知资金流、已知持仓贡献与未解释差额全部直接绑定随日报落库的 `facts.netWorth`；若最新快照非今日（`staleSnapshot`）、跨日（`gapDays > 1`）或含缺失估值（`partial`）均显式标出，严禁把 `unexplained` 命名为交易收益。
-- **全平台采集与双重脱敏**：`src/daily-report/collector.ts` 并发采集系统健康/问题日志、资产与持仓缓存、ASTER、原油/海力士/金油/原生跨所、期权与 Deribit IV、CrossEx、Aster 接针、DEX 价差（经 `dex.forward.page(..., noFetch: true)` IPC）、MEV、Apyx（`touch: false`）、资金费组合、行情监控/Var 筛选与 EQN 快讯。所有快照先经显式字段投影，再经每轮随机密钥 `createRedactor(randomBytes(32))` 统一脱敏；日志与快讯包裹在每轮随机 `nonce` 不可信边界内；发送前再由 `assertNoSecretLeak` 拦截任何意外残留的飞书 Webhook、`tpr_` 令牌、PEM 私钥或 64 位十六进制私钥；总提示词按 5 档分级裁剪控制在 44 KiB 目标内（远低于 96 KiB 上限）。
+- **全平台采集与双重脱敏**：`src/daily-report/collector.ts` 并发采集系统健康/问题日志、资产与持仓缓存、ASTER、原油/海力士/金油/原生跨所、期权与 Deribit IV、Aster 接针、DEX 价差（经 `dex.forward.page(..., noFetch: true)` IPC）、MEV、Apyx（`touch: false`）、资金费组合、行情监控/Var 筛选与 EQN 快讯。所有快照先经显式字段投影，再经每轮随机密钥 `createRedactor(randomBytes(32))` 统一脱敏；日志与快讯包裹在每轮随机 `nonce` 不可信边界内；发送前再由 `assertNoSecretLeak` 拦截任何意外残留的飞书 Webhook、`tpr_` 令牌、PEM 私钥或 64 位十六进制私钥；总提示词按 5 档分级裁剪控制在 44 KiB 目标内（远低于 96 KiB 上限）。
 
 ## 5 定时调度、昨日记忆与飞书卡片 2.0
 

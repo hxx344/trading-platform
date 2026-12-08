@@ -207,7 +207,7 @@ EQN 与 Var 采集迁移后的回退同样用当前或更新的安装器，例�
 
 “当前版本”指**执行面**安装的 `VERSION`（或 `package.json`）。拆分部署时控制面、行情与 DEX 服务可能处于别的版本，本版不比较各组件版本，页面写明「执行面 vX → 目标」；组件版本不一致时须按 README 先统一或逐个组件人工核对，这是已知限制。
 
-顶层配置键另有通用检查：每个版本都拒绝不认识的 `config.json` 顶层键。`CONFIG_KEY_SINCE` 记录每个键首次被接受的版本（`git log -S` 与 `git grep <tag>` 核对 `src/service/config.ts`，例如 v0.34.0 没有 `crossex`、v0.79.1 没有 `varLighter`、v0.148.0 没有 `varScreener`），表中每个键在该版本都有一条阻塞规则（包括 `"varLighter": false`、`"varScreener": false` 这种关闭写法）；不在表里的键返回一条「config.json 有规则表未登记的顶层键」未知项。测试核对该表与当前 `config.ts`、`module-config.ts` 接受的键一致。
+顶层配置键另有通用检查：每个版本都拒绝不认识的 `config.json` 顶层键。`CONFIG_KEY_SINCE` 记录每个键首次被接受的版本（`git log -S` 与 `git grep <tag>` 核对 `src/service/config.ts`，例如 v0.79.1 没有 `varLighter`、v0.148.0 没有 `varScreener`），表中每个键在该版本都有一条阻塞规则（包括 `"varLighter": false`、`"varScreener": false` 这种关闭写法）；不在表里的键返回一条「config.json 有规则表未登记的顶层键」未知项。测试核对该表与当前 `config.ts`、`module-config.ts` 接受的键一致。
 
 只读事实来自 `config.json` 的字段结构、其 `secretsFile` 指向文件的顶层键名、执行面数据目录内少量文件是否存在，以及现有 DEX 剥头皮只读视图。文件必须是普通文件且不超过 1 MiB；JSON 解析或条件判断失败一律为未知。应答只含固定文案、版本、计数、字段名和存在性，不包含文件路径、错误原文或任何凭据值。
 

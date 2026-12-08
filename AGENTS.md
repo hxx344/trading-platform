@@ -38,7 +38,6 @@
 | 海力士双腿交易 | [docs/hynix.md](docs/hynix.md) |
 | 金油双腿交易（XAU 对 CL / BZ） | [docs/goldoil.md](docs/goldoil.md) |
 | 合约价差原生跨所套利（手动、自动规则与持仓归属） | [docs/native-spread.md](docs/native-spread.md) |
-| Gate CrossEx 跨所交易 | [docs/crossex.md](docs/crossex.md) |
 | 期权 Greeks | [docs/options.md](docs/options.md) |
 | Var / Lighter 价差回归（Lighter RH 与主网，采集、基线、回测、模拟盘、实盘准备） | [docs/varlighter.md](docs/varlighter.md) |
 | 通用 DEX 价差（Var/Lighter 推广为任意两腿、Entropy 等新场所、自定义配对与乘数） | [docs/dexspread.md](docs/dexspread.md)、[docs/varlighter.md](docs/varlighter.md) |

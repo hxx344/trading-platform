@@ -69,7 +69,7 @@ export const ROLLBACK_KNOWN_RELEASES: readonly string[] = ('v0.1.0,v0.2.0,v0.2.1
  */
 export const CONFIG_KEY_SINCE: Readonly<Record<string, string>> = {
   secretsFile: 'v0.1.0', pairs: 'v0.1.0', port: 'v0.1.0', budget: 'v0.1.0', host: 'v0.4.0', oil: 'v0.8.0', summary: 'v0.10.0',
-  options: 'v0.11.0', monitor: 'v0.12.0', asset: 'v0.12.0', crossex: 'v0.35.0', watch: 'v0.47.0', ondo: 'v0.60.0', news: 'v0.72.0',
+  options: 'v0.11.0', monitor: 'v0.12.0', asset: 'v0.12.0', watch: 'v0.47.0', ondo: 'v0.60.0', news: 'v0.72.0',
   varLighter: 'v0.80.0', mev: 'v0.84.0', varScreener: 'v0.149.0', disabledModules: 'v0.155.0', asterWick: 'v0.180.0',
 };
 
@@ -385,10 +385,10 @@ export const ROLLBACK_RULES: readonly RollbackRule[] = [
   },
   {
     id: 'read-token-redaction', before: 'v0.196.2', verdict: 'manual', title: '只读令牌的私有引用打码',
-    detail: '旧版本会再次向 portfolio 令牌返回订单与成交原始编号，向 public 令牌返回完整 CrossEx 筛选设置；已发出的应答不能撤回',
-    steps: ['回退前吊销能读账户资料的 portfolio 令牌', '吊销不应读取 CrossEx 设置的 public 令牌'],
+    detail: '旧版本会再次向 portfolio 令牌返回订单与成交原始编号；已发出的应答不能撤回',
+    steps: ['回退前吊销能读账户资料的 portfolio 令牌'],
     when: readTokenFile,
-    sources: [src('docs/mcp.md', '回退前应吊销能读相关账户资料的令牌'), src('docs/mcp.md', '前可吊销不应读取 CrossEx 设置的公开行情令牌'), src('docs/reviews/2026-11-19-mcp-readonly.md', '前应吊销相关 `portfolio` 令牌')],
+    sources: [src('docs/mcp.md', '回退前应吊销能读相关账户资料的令牌'), src('docs/reviews/2026-11-19-mcp-readonly.md', '前应吊销相关 `portfolio` 令牌')],
   },
   {
     id: 'oil-submitted-requests', before: 'v0.196.2', verdict: 'manual', title: '已提交的调平与交易请求',
@@ -983,13 +983,6 @@ export const ROLLBACK_RULES: readonly RollbackRule[] = [
     steps: ['从 config.json 删掉 monitor.perpetual（只配了合约价差时删掉整个 monitor）'],
     when: facts => anyKey(facts, [['monitor', 'perpetual']]),
     sources: [readme('v0.36.0'), src('docs/monitor.md', 'M-4a：采集器与接口')],
-  },
-  {
-    id: 'crossex-config', before: 'v0.35.0', verdict: 'blocking', title: 'CrossEx 配置',
-    detail: '旧版本拒绝未知配置键：不认识 config.json 的 crossex 与密钥文件的 gate',
-    steps: ['在 CrossEx 页确认没有进行中的执行与待处理订单', '从 config.json 删掉 crossex、从密钥文件删掉 gate'],
-    when: facts => anyKey(facts, [['crossex']], ['gate']),
-    sources: [src('docs/crossex.md', '旧版本拒绝未知配置键，须先从 `config.json` 删掉 `crossex`')],
   },
   {
     id: 'feishu-monitor', before: 'v0.30.0', verdict: 'blocking', title: '行情告警机器人',

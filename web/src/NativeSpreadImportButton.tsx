@@ -14,7 +14,7 @@ export function NativeSpreadImportButton({ row, pairLabel, options, readNow }: {
   const [clickFailure, setClickFailure] = useState<{ reason: string; at: number } | null>(null);
   const selection = prepareNativeSpreadImport(row, options);
   const reason = selection.reason ?? (clickFailure && options.now < clickFailure.at ? clickFailure.reason : null);
-  return <div className="scanner-crossex-import scanner-native-import" data-native-spread-import="">
+  return <div className="scanner-native-import" data-native-spread-import="">
     <button type="button" disabled={Boolean(reason)} aria-label={`导入原生套利：${pairLabel}`} aria-describedby={reason ? reasonId : undefined} onClick={event => {
       event.stopPropagation();
       // A retained detail row can expire between the last render and this click.

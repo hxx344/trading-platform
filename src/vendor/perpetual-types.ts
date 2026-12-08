@@ -57,7 +57,6 @@ export interface PerpetualQuote {
   rawBase?: string;
   contractKind?: "linear" | "quanto";
   counterCurrency?: string;
-  crossexSymbol?: string;
   marketId?: number;
   /** Current directory fingerprint for funding/price history; null means unverified. */
   historyIdentity?: string | null;
@@ -65,7 +64,7 @@ export interface PerpetualQuote {
   /** Official directory classification; missing fields remain unverified. */
   assetClass?: string;
   identitySource?: string;
-  /** Explicit crypto category evidence for the limited CrossEx paper feed. */
+  /** Explicit crypto category evidence from official venue metadata. */
   identityVerified?: boolean;
   /** Official venue lifecycle metadata, independent of price freshness. */
   delisting?: boolean;

@@ -34,7 +34,6 @@ export interface DailyReportCollectors {
   aster?: () => unknown;
   dualLeg?: () => unknown;
   options?: () => unknown;
-  crossex?: () => unknown;
   asterWick?: () => unknown;
   dex?: (signal: AbortSignal) => Promise<unknown>;
   mev?: () => unknown;
@@ -491,7 +490,6 @@ export async function collectDailyReportContext(
     asterResult,
     dualLegResult,
     optionsResult,
-    crossexResult,
     asterWickResult,
     dexResult,
     mevResult,
@@ -527,7 +525,6 @@ export async function collectDailyReportContext(
     collectors.aster ? runBounded(() => collectors.aster!(), totalSignal) : Promise.resolve(null),
     collectors.dualLeg ? runBounded(() => collectors.dualLeg!(), totalSignal) : Promise.resolve(null),
     collectors.options ? runBounded(() => collectors.options!(), totalSignal) : Promise.resolve(null),
-    collectors.crossex ? runBounded(() => collectors.crossex!(), totalSignal) : Promise.resolve(null),
     collectors.asterWick ? runBounded(() => collectors.asterWick!(), totalSignal) : Promise.resolve(null),
     collectors.dex ? runBounded(sig => collectors.dex!(sig), totalSignal) : Promise.resolve(null),
     collectors.mev ? runBounded(() => collectors.mev!(), totalSignal) : Promise.resolve(null),
@@ -596,7 +593,6 @@ export async function collectDailyReportContext(
     ['aster', 'ASTER 配对与拆单', asterResult],
     ['dualLeg', '双腿与原生跨所（原油/海力士/金油）', dualLegResult],
     ['options', '期权与 IV 监控', optionsResult],
-    ['crossex', 'CrossEx', crossexResult, '/api/crossex/state'],
     ['asterWick', 'Aster 接针', asterWickResult],
     ['dex', 'DEX 价差（实盘/剥头皮/套利）', dexResult, '/api/varlighter/state'],
     ['mev', 'MEV 套利', mevResult],

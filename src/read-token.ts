@@ -366,7 +366,6 @@ export const READ_TOKEN_ROUTES: readonly { path: string | RegExp; scope: ReadSco
   { path: '/api/monitor/goldoil/alerts', scope: 'portfolio', query: [] },
   { path: '/api/monitor/perpetual/alerts', scope: 'portfolio', query: [] },
   { path: '/api/monitor/perpetual/paper', scope: 'portfolio', query: [] },
-  { path: '/api/monitor/perpetual/crossex-settings', scope: 'portfolio', query: [] },
   { path: '/api/monitor/perpetual/chain-arb-background', scope: 'portfolio', query: [] },
   { path: '/api/native-spread/state', scope: 'portfolio', query: [] },
   { path: '/api/native-spread/symbols', scope: 'portfolio', query: [] },
@@ -378,8 +377,6 @@ export const READ_TOKEN_ROUTES: readonly { path: string | RegExp; scope: ReadSco
   // Pure in-memory option chain & RFQ snapshots (src/options/engine.ts), no exchange call.
   { path: '/api/options/market', scope: 'portfolio', query: ['expiry'] },
   { path: '/api/options/rfq', scope: 'portfolio', query: [] },
-  // history=0 only leaves the recent trades and the account book out of the answer; funding would ask the exchange and stays out.
-  { path: '/api/crossex/state', scope: 'portfolio', query: ['opportunities', 'history'] },
   { path: '/api/update', scope: 'system', query: [] },
   // docs/mcp.md 8.3: Var/Lighter (public market data and the strategy state, local database only), the server's own load,
   // the monitors' quote snapshots and the EQN feed. None asks an exchange; Var/Lighter's POSTs (backtest included) stay out.
@@ -408,7 +405,6 @@ export const READ_TOKEN_ROUTES: readonly { path: string | RegExp; scope: ReadSco
   { path: '/api/monitor/perpetual/summary', scope: 'public', query: [] },
   { path: '/api/monitor/perpetual/funding-ranking', scope: 'public', query: [] },
   { path: '/api/monitor/perpetual/quote', scope: 'public', query: ['base'] },
-  { path: '/api/monitor/perpetual/opportunities-v2', scope: 'public', query: ['quotes', 'limit'] },
   // Reading the moves keeps the EQN poll going for another 90 seconds (src/news/feed.ts): public, bounded, no credential.
   { path: '/api/news', scope: 'public', query: [] },
   { path: '/api/news/moves', scope: 'public', query: [] },

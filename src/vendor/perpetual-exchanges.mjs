@@ -27,9 +27,8 @@ const STABLE_QUOTES = new Set(['USDT', 'USDC', 'USD1']);
 const SCALED_BASES = new Set(['PEPE', 'SHIB', 'BONK', 'FLOKI', 'LUNC', 'XEC', 'SATS', 'RATS', 'CAT', 'CHEEMS', 'BABYDOGE', 'WHY', 'MOG', 'TOSHI', 'NOT', 'BTT', 'DOGS', 'TURBO', 'MUMU', 'NEIRO', 'APU']);
 const HL_SCALED = new Set(['kPEPE', 'kSHIB', 'kBONK', 'kFLOKI', 'kLUNC', 'kDOGS']);
 const VERIFIED_US_SHARES = new Set(['SNDK', 'NBIS', 'GPRO', 'IONQ']);
-// Bybit's ordinary crypto category is an explicit empty string, not a missing
-// field. CrossEx additionally checks the matching verified Binance COIN quote.
-const CROSSEX_STANDARD_CRYPTO = new Set(['BTC', 'ETH', 'SOL', 'XRP', 'DOGE', 'ADA', 'AVAX', 'LINK', 'LTC', 'BCH', 'DOT', 'BNB', 'SUI', 'TRX', 'TON']);
+// Bybit's ordinary crypto category is an explicit empty string, not a missing field.
+const STANDARD_CRYPTO = new Set(['BTC', 'ETH', 'SOL', 'XRP', 'DOGE', 'ADA', 'AVAX', 'LINK', 'LTC', 'BCH', 'DOT', 'BNB', 'SUI', 'TRX', 'TON']);
 const ADDITIONAL_IDS = new Set(ADDITIONAL_EXCHANGES.map(exchange => exchange.id));
 
 function number(value, positive = false) {
@@ -259,7 +258,7 @@ export async function discoverMarkets(exchangeId, { fetchImpl = fetch, signal, n
       if (page.length > BYBIT_CATALOG_PAGE_SIZE) throw new Error('Bybit: market page exceeds requested limit');
       rows.push(...page
         .filter(row => row.status === 'Trading' && row.contractType === 'LinearPerpetual' && !row.isPreListing && STABLE_QUOTES.has(row.quoteCoin) && row.settleCoin === row.quoteCoin)
-        .map(row => market(exchangeId, row.symbol, row.baseCoin, row.quoteCoin, { ...classifyMarketIdentity(exchangeId, row.baseCoin, row), ...delistingMetadata(exchangeId, row), ...listingTime(row.launchTime, now), ...bybitTakerMetadata(row, now), collateralCurrency: row.settleCoin, crossexVerified: ['', 'crypto', 'innovation'].includes(row.symbolType), identityVerified: row.symbolType === 'innovation' || (row.symbolType === '' && CROSSEX_STANDARD_CRYPTO.has(row.baseCoin)), fundingIntervalHours: number(row.fundingInterval, true) === null ? null : Number(row.fundingInterval) / 60 })));
+        .map(row => market(exchangeId, row.symbol, row.baseCoin, row.quoteCoin, { ...classifyMarketIdentity(exchangeId, row.baseCoin, row), ...delistingMetadata(exchangeId, row), ...listingTime(row.launchTime, now), ...bybitTakerMetadata(row, now), collateralCurrency: row.settleCoin, identityVerified: row.symbolType === 'innovation' || (row.symbolType === '' && STANDARD_CRYPTO.has(row.baseCoin)), fundingIntervalHours: number(row.fundingInterval, true) === null ? null : Number(row.fundingInterval) / 60 })));
       cursor = data.result.nextPageCursor ?? '';
       if (typeof cursor !== 'string' || cursor.length > 4096) throw new Error('Bybit: invalid pagination cursor');
       if (cursor && seen.has(cursor)) throw new Error('Bybit: repeated pagination cursor');
@@ -273,7 +272,7 @@ export async function discoverMarkets(exchangeId, { fetchImpl = fetch, signal, n
       .map(row => {
         const rawBase = row.ctValCcy || row.instId.split('-')[0], identity = classifyMarketIdentity(exchangeId, rawBase, row);
         const rate = identity.assetClass === 'crypto' && ['4', '5'].includes(String(row.groupId)) ? 0.0005 : null;
-        return market(exchangeId, row.instId, rawBase, row.settleCcy, { ...identity, ...delistingMetadata(exchangeId, row), ...listingTime(row.listTime, now), ...takerMetadata(rate, 'okx-standard', now), crossexVerified: ['1', '2'].includes(String(row.instCategory)) && row.ruleType === 'normal' && row.ctValCcy === rawBase && Number(row.ctVal) > 0 && Number(row.ctMult) === 1 });
+        return market(exchangeId, row.instId, rawBase, row.settleCcy, { ...identity, ...delistingMetadata(exchangeId, row), ...listingTime(row.listTime, now), ...takerMetadata(rate, 'okx-standard', now) });
       });
   } else if (exchangeId === 'bitget') {
     const results = await Promise.allSettled(['USDT-FUTURES', 'USDC-FUTURES'].map(async productType => {
@@ -295,19 +294,19 @@ export async function discoverMarkets(exchangeId, { fetchImpl = fetch, signal, n
       // Keep announced delistings while trading. A true flag with zero open
       // positions is explicitly already delisted in Gate's contract schema.
       .filter(row => row.type === 'direct' && row.name?.endsWith('_USDT') && (!row.status || row.status === 'trading') && !(row.in_delisting === true && number(row.position_size) === 0))
-      .map(row => market(exchangeId, row.name, row.name.slice(0, -5), 'USDT', { ...classifyMarketIdentity(exchangeId, row.name.slice(0, -5), row), ...delistingMetadata(exchangeId, row), contractSize: number(row.quanto_multiplier, true), crossexVerified: ['', 'crypto'].includes(row.contract_type) && row.is_pre_market === false && Number(row.quanto_multiplier) > 0, fundingIntervalHours: number(row.funding_interval, true) === null ? null : Number(row.funding_interval) / 3600 }));
+      .map(row => market(exchangeId, row.name, row.name.slice(0, -5), 'USDT', { ...classifyMarketIdentity(exchangeId, row.name.slice(0, -5), row), ...delistingMetadata(exchangeId, row), contractSize: number(row.quanto_multiplier, true), fundingIntervalHours: number(row.funding_interval, true) === null ? null : Number(row.funding_interval) / 3600 }));
   } else if (exchangeId === 'hyperliquid') {
     const data = await request('https://api.hyperliquid.xyz/info', options, { type: 'meta' });
     rows = assertArray(data.universe, exchangeId)
       .filter(row => !row.isDelisted && row.name && !row.name.includes(':'))
-      .map(row => market(exchangeId, row.name, row.name, ['HYPE', 'PURR'].includes(row.name) ? 'USDC' : 'USDT', { settlementCurrency: 'USDC', fundingIntervalHours: 1, assetClass: 'crypto', crossexVerified: Number.isInteger(row.szDecimals) && row.szDecimals >= 0 && Number(row.maxLeverage) > 0, identitySource: 'Hyperliquid native meta.universe + independently verified Binance COIN identity; contract-specifications USDC settlement' }));
+      .map(row => market(exchangeId, row.name, row.name, ['HYPE', 'PURR'].includes(row.name) ? 'USDC' : 'USDT', { settlementCurrency: 'USDC', fundingIntervalHours: 1, assetClass: 'crypto', identitySource: 'Hyperliquid native meta.universe + independently verified Binance COIN identity; contract-specifications USDC settlement' }));
   } else if (exchangeId === 'lighter') {
     const data = await request('https://mainnet.zklighter.elliot.ai/api/v1/orderBookDetails', options);
     rows = assertArray(data.order_book_details, exchangeId)
       .filter(row => row.status === 'active' && row.market_type === 'perp' && Number.isInteger(row.market_id))
       // Lighter's public market fee fields are percentages, not fractions.
       // https://apidocs.lighter.xyz/reference/orderbooks
-      .map(row => market(exchangeId, row.symbol, row.symbol, 'USDC', { ...classifyMarketIdentity(exchangeId, row.symbol, row), ...takerMetadata(row.taker_fee, 'lighter-standard', now, 100), crossexVerified: Number(row.funding_premium_multiplier) === 100, marketId: row.market_id, fundingIntervalHours: 1 }));
+      .map(row => market(exchangeId, row.symbol, row.symbol, 'USDC', { ...classifyMarketIdentity(exchangeId, row.symbol, row), ...takerMetadata(row.taker_fee, 'lighter-standard', now, 100), marketId: row.market_id, fundingIntervalHours: 1 }));
   } else {
     throw new Error(`Unsupported exchange: ${exchangeId}`);
   }
@@ -390,7 +389,7 @@ export function createSubscriptions(exchangeId, inputMarkets) {
         poll: { messages: group.map((row, id) => ({ method: 'post', id, request: { type: 'info', payload: { type: 'l2Book', coin: row.symbol } } })), intervalMs: AUXILIARY_BOOK_POLL_MS, sendIntervalMs: 100, staleBookAfterMs: 15_000, maxPerMinute: 60 } }));
   }
   if (exchangeId === 'lighter') {
-    // Request unchanged real BBOs with room for CrossEx's 5s pair-time gap.
+    // Request unchanged real BBOs with room for a 5s pair-time gap.
     // Two client messages every 3s use 40/minute, below the 200/minute IP cap.
     return [connection('wss://mainnet.zklighter.elliot.ai/stream', markets,
       [{ type: 'subscribe', channel: 'market_stats/all' }],

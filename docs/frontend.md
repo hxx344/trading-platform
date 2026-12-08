@@ -48,7 +48,6 @@
 | 交易中心 | 原油 | `#/oil` | 服务已接入原油执行 | 《原油页样式》《原油自动规则区块》《原油盈亏与资金费》，页面内容见 [oil.md](oil.md) 第 3 节 |
 | 交易中心 | 海力士 | `#/hynix` | 同原油，两者共用执行账户 | 《海力士页》，页面内容见 [hynix.md](hynix.md) 第 3 节 |
 | 交易中心 | 金油 | `#/goldoil` | 同原油，三者共用执行账户 | 《金油页（G1，v0.74.0）》，页面内容见 [goldoil.md](goldoil.md) 第 3 节 |
-| 交易中心 | CrossEx | `#/crossex`，子页 `#/crossex/trade`、`#/crossex/hedge`、`#/crossex/orders`、`#/crossex/settings` | 已配置 CrossEx，后台重试期间也显示 | 《CrossEx 页》 |
 | 交易中心 | DEX 价差（原 Var/Lighter 价差） | `#/varlighter`，子页 `#/varlighter/detail/<场所:代码|场所:代码[@乘数]>`、`#/varlighter/scalp`、`#/varlighter/accounts`、`#/varlighter/ready`、`#/varlighter/lead`、`#/varlighter/order-bench`、`#/varlighter/arb` | 服务开启了该模块（默认开启，`"varLighter": false` 关闭） | 《DEX 价差页》、《DEX 价差：Binance 领先测速（v0.115.0）》、《DEX 价差：下单测速（v0.122.0）》、《DEX 价差：XYZ 接入与自适应套利（v0.141.0）》、《DEX 价差：Entropy 单边剥头皮实盘页签（v0.157.0，R3，回滚版本 v0.156.0）》、《DEX 价差：独立剥头皮账户、Binance 美股永续领先源与多账户成本面板（v0.162.0，R3，回滚版本 v0.161.4）》，内容见 [varlighter.md](varlighter.md) 第 10 节、[dexspread.md](dexspread.md) 第 10–49 节 |
 | 策略与风险 | 配对组 | `#/`、`#/pair/<配对>` | 总是 | F1–F3、《ASTER 页面按工作台重排（F4）》 |
 | 策略与风险 | 资金费组合 | `#/fundingbook`，子页 `#/fundingbook/plan`、`#/fundingbook/paper`、`#/fundingbook/settings` | 总是显示（默认未启用，在本页设置里打开） | 《资金费组合页》，内容见 [fundingbook.md](fundingbook.md) |
@@ -447,7 +446,7 @@
 
 **页面**
 
-- 原来的顶部品牌栏与横向标签去掉，改为左侧栏。分组与顺序：总览与资产（资产）、市场与机会（行情监控）、交易中心（原油、海力士、CrossEx）、策略与风险（配对组）、期权（期权）、链上、研究室、系统（运行状态、日志、设置）。没有入口的工作区不显示（同工作台）；各模块入口的显示条件不变。
+- 原来的顶部品牌栏与横向标签去掉，改为左侧栏。分组与顺序：总览与资产（资产）、市场与机会（行情监控）、交易中心（原油、海力士）、策略与风险（配对组）、期权（期权）、链上、研究室、系统（运行状态、日志、设置）。没有入口的工作区不显示（同工作台）；各模块入口的显示条件不变。
 - 地址不变（同工作台 #380）：`#/`、`#/pair/<配对>`、`#/status` 等照旧，书签和飞书消息里的链接不受影响，因此不需要旧地址跳转。默认页仍是配对组。
 - 顶栏放面包屑（所在工作区 › 页面名）。手机宽度（≤760px）侧栏收起，顶栏左侧“打开导航”按钮拉出抽屉，点遮罩、按 Esc 或选中页面后收起，收起后焦点回到按钮。工作台手机宽度的底部快捷栏不做（入口少，抽屉够用）。
 - 页面内容不变：页头（交易服务、连接状态、写者代次、刷新）和各页内容照旧放在右侧内容区。
@@ -479,48 +478,6 @@
 
 **回滚**：`sudo bash install.sh --version v0.32.0`，不用改配置。
 
-## CrossEx 页
-
-**对照的工作台页面**：工作台 `modules/crossex/src/`（提交 `7745181`），按它嵌在 Hub 里显示的样子（`hub-embedded`，不显示模块自己的顶栏）。代码在 `web/src/crossex/`，每个文件头写明来源与差异；没有改动的文件只换了导入路径。左侧栏「交易中心」组里原油之后的「CrossEx」入口（`web/src/workspace-nav.ts` 登记，面包屑为“交易中心 › CrossEx”，五个子页都高亮这一项）在导航摘要列出 CrossEx 时出现（含已配置但未启动、后台重试的情况）；子页切换仍用页面自己的标签行。
-
-**页面**：五个子页照工作台：持仓（账户概览、持仓组与指标、ADL、历史与成交）、手动委托（行情、K 线、盘口、下单）、跨所对冲（两腿选择、价差、开仓额度、预览确认）、订单（委托查询与撤单、执行记录）、设置。读取沿用工作台的 `createLatestRead` 轮询、服务时钟与按子页决定的读取路径，没有改成 `use-live-resource`（外壳只用它判断要不要显示导航入口）；浏览器标签页隐藏或离线时完全停止读取（`page-activity.ts`），回到前台立即读一次，工作台独立打开时在后台仍按 30 秒一次继续读。写入走 `api.ts`，带 `x-pa-executor`；下单与撤单经 `RequestIds.run` 发出，写入应答后的处理集中在 `write-outcome.ts`（有单元测试）：
-  - 请求编号：成功或服务明确拒绝（`not_submitted`，或 401、408 以外的 4xx）才换编号；500/503、超时、断网与 401 结果未知，沿用原编号，查清后对同一订单重试仍是同一编号（规则 5）。工作台是同一预览或订单的编号一直保留到连接变化。
-  - 待确认请求（sessionStorage）与确认框照工作台：发送前先存待确认请求，存不下就不发；成功且状态已定、或服务证明未提交时清掉，其余情况保留，查清之前不能再下单（「查询最新状态」按请求编号向服务查询）；只有服务证明未提交（或请求没发出浏览器）时确认框留着，显示「重新预览」，其余情况关闭确认框转到订单页。
-  - 写入、账户刷新与原请求查询遇到 401 立即显示外壳的重新登录提示。
-
-**与工作台的差异**
-
-- 地址改为 `/api/crossex/*`；bootstrap 是 `{ now, config, connection, limits }`，没有 csrfToken 与 Monitor 密码标志。
-- 设置页的连接区块只读：显示 UID、API Key 尾号、连接状态、读取 / 交易权限、持仓模式、最近校验和 `config.json` 的硬上限（`crossex.limits`），不填写、不断开密钥（密钥在 secrets.json，经「设置 → 从工作台导入」或配置文件管理）。额度表单的字段与字段文案不变；因为去掉了行情连接，区块标题与 aria-label 由「行情与额度设置」改为「手动开仓额度与检查」，保存按钮为「保存额度设置」。用 `PUT /api/crossex/settings` 保存，服务以超过硬上限为由拒绝时显示服务的提示。
-- 顶栏：去掉工作台的「行情实时 / 行情陈旧」标记（它指 Monitor 行情来源，本服务没有）；未连接账户时右上按钮是「账户设置」（工作台「连接账户」，本页不能连接，只能查看设置）。页面内容区是 `div.crossex-main`（工作台是 `<main>`，这里外壳已有 `<main>`，不再嵌套）。页脚「源代码」指向本仓库 https://github.com/hxx344/trading-platform（AGPL 要求提供运行版本的源代码），参考项目与许可链接不变。
-- 去掉 Hub 桥接、Monitor ↗ 按钮、Market Monitor 地址与密码；对冲页的机会列表与「从 Monitor 导入」删掉，改为提示「机会列表与持有情景待行情监控 M-4 接入，可直接在上方选择合约。」，手动选择两腿照常可用。
-- 等行情监控 M-4（C5）的部分：Monitor 机会列表与对冲页的「持有情景」。持有情景要用机会里的资金费，本服务的 state 没有这份数据（`fundingOpportunities` 为空），所以暂不显示；组件与判断照工作台保留，接入后自动出现。
-- recharts 换成 `svg-plot.tsx`；收益曲线（ProfitChart）没有迁移。进度条、盘口深度条与数量对比条改用 SVG（`FillBar.tsx`），因为 CSP 不允许 `style` 宽度。`decimal.js` 用本仓库的 `src/vendor/decimal.mjs`：`web/src/crossex/decimal.mjs` 只是转出它的两行文件，旁边的 `decimal.d.mts`（decimal.js 10.6.0 的类型定义原样复制）提供类型，因为 `src/vendor` 里没有这份声明。
-
-**样式**
-
-- 工作台的 12 个样式文件（account-history、adl-indicator、base-currency-picker、dark-theme、design-tokens、hedge-leg-selector、holding-scenario、open-capacity、position-actions、position-metrics、relayout、styles）原样复制到 `web/src/crossex/`，文件头写明来源与提交号，只删掉本页没用到的规则（Monitor 与机会列表、资金费表、连接表单等）。
-- 隔离：每个文件整份包在 `.aster-desk .crossex-page { … }` 里，`:root` 与 `body` 改成 `&`；Vite 构建时把嵌套展开成带前缀的普通选择器。页面根是 `<div class="crossex-page"><div class="app hub-embedded">`，工作台 `.hub-embedded …` 的规则照样生效。
-- 工作台规则里的 `main` 选择器改为 `.crossex-main`（styles.css 4 处、relayout.css 1 处），对应页面内容区不再是 `<main>`；所有这类规则一起多一个类，彼此的先后不变。
-- `web/src/crossex/crossex.css` 按工作台的引入顺序汇总这些文件，由 `CrossexPage.tsx` 引入，随页面分包加载，排在 `aster.css` 之后：CrossEx 的规则多一个 `.crossex-page` 类，权重总比外壳的 `.aster-desk .xxx` 高。`styles.css` 末尾的 CrossEx 一节是本服务自己的规则：FillBar 的尺寸与颜色、设置页硬上限列表占满一行。
-
-**验证**：`node --test --test-reporter=dot 'web/test/crossex/*.test.mjs'`（工作台界面测试迁移版）。浏览器：`scripts/dev-monitor.ts` 提供真实外壳与 CSP，Playwright 拦截 `/api/crossex/*` 返回替身数据（取自工作台 `tests/crossex-position-metrics.browser.mjs`），五个子页在 1280 与 390 宽度下没有 CSP 报错、没有横向溢出；设置页超过硬上限时显示服务的拒绝提示，保存成功显示「已保存」。
-
-**回滚**：先删掉 `config.json` 的 `crossex` 与 secrets.json 的 `gate`，再 `sudo bash install.sh --version v0.34.0`。
-
-**性能、图形与字号（基线 v0.128.0）**
-
-范围与读取上的改动见 [crossex.md](crossex.md) 开头一节。页面上：
-
-- 本服务另加、工作台没有的图形：K 线的最新价线与持仓线（`live-display.ts` 的 `positionMarks`）、价差趋势的开仓价差参考线（`SvgPlot` 的 `references`）、收益构成的方向条、账户总览的占比条与分档色、订单与执行的状态标签（`statusTone`）和成交进度条（`FillBar`）。样式都写在 `styles.css` 末尾 CrossEx 一节，只用设计令牌；颜色旁边都有文字或方向，不只靠颜色区分。
-- 规则 3 的例外：复制来的 8 个样式文件里 `font-size` 为 8、9、10 px 的 83 处直接改成 11 px，其余内容不动。理由是外壳的字号下限是 11 px，这些文字在 1280 宽度下难以辨认；逐条覆盖要写 83 条同名规则。以后从工作台同步这些文件时，先同步再重做这一步替换。
-- CrossEx 的样式随页面分包加载，排在 `styles.css` 之后；`styles.css` 里覆盖工作台同名规则的选择器要比 `.crossex-page .xxx` 多一个类（收益构成的两条即如此）。
-- K 线在 390 宽度下整图按比例缩小，坐标文字随之变小，沿用工作台的画法，没有另做手机版坐标。
-
-**验证**：`pnpm build:web` 后 `node scripts/dev-crossex.ts`（真实外壳与 CSP、替身数据），五个子页在 1280 与 375 宽度（浏览器面板的手机预设，比 390 更窄）下无横向溢出、无 CSP 报错、没有小于 11 px 的文字；交易页切到有持仓的合约能看到开仓线与图外强平价的说明，持仓详情能看到开仓价差说明与亏损时的构成条，订单页能看到状态标签与进度条。`web/test/crossex/*.test.mjs` 114 项通过。
-
-**回滚**：`sudo bash install.sh --version v0.128.0`。
-
 ## 行情监控页：合约价差（Monitor M-4b，v0.37.0）
 
 **对照的工作台页面**：`modules/monitor/app/perpetual-panel.tsx` 的「发现机会」工作区（提交 `c84ba27`），零件取自 `app/perpetual-scanner-parts.tsx`，读取 hook 改写自 `hooks/use-perpetual-feed.ts`；`lib/perpetual-{feed,display,scanner}.ts` 复制到 `web/src/`，文件头写明来源与提交；`lib/perpetual-{types,spreads,fees,fx}.ts` 只保留 `src/vendor/` 一份，页面直接从那里导入（见 [monitor.md](monitor.md) 的「单份来源」）。
@@ -528,7 +485,7 @@
 **页面**：`web/src/MonitorPerpetual.tsx`。行情页加「合约价差」标签（排在海力士之后，同工作台 `lib/monitors.ts` 的名称）；面板照工作台排版：标题“合约价差套利”与刷新按钮；工具栏（价格套利 / 资金费套利 / 全部报价、交易所多选、币种搜索、RWA / 加密 / 类别）；状态行；排名表（类型、组合、资金费率、资金费差、年化、报价、开仓价差、报价时间）与分页（每页 30 条）；全部报价表（含下架提示）；“监控工具与设置 → 更多筛选与排序设置”里的价差排序、报价口径、平台组合与重置。表格在自己的框内横向滚动，390 宽度的全部报价表按工作台改为卡片。
 
 **与工作台的差别**：
-- 不搬（留给 M-5）：成交额、持仓量、资本与 ROC、已结算资金费历史、质量列、组合展开详情、图表与持仓跟踪工作区、自选与屏蔽、范围筛选、列选择与表头排序、跨计价币（汇率）、CrossEx 导入、报价健康、提醒、手动组合、推送开关。存储里即使有自选、屏蔽或跨计价币的设置，本页也按关闭处理，写回时原样保留这些字段。
+- 不搬（留给 M-5）：成交额、持仓量、资本与 ROC、已结算资金费历史、质量列、组合展开详情、图表与持仓跟踪工作区、自选与屏蔽、范围筛选、列选择与表头排序、跨计价币（汇率）、报价健康、提醒、手动组合。存储里即使有自选、屏蔽或跨计价币的设置，本页也按关闭处理，写回时原样保留这些字段。
 - 读取走 `api()`（401 转到会话失效，其它错误显示服务给的原因），地址 `/api/monitor/perpetual/stream|quote`；页面隐藏时轮询放慢到 30 秒。
 - 服务回答采集器未运行（`status: unavailable`，例如刚打开“运行监控”开关的那一秒）时，每 3 秒重连一次并立即显示新快照，不等工作台的 20 / 30 秒重试；开关重新打开后约 6–8 秒出数据（原样照搬时约 35 秒）。
 - 数据说明一行只写本页有的列：资金费差折算 / 8h、年化外推、净价差的算法（毛价差 − 四次公开 taker 费 − 0.10% 滑点预算）。
@@ -546,7 +503,7 @@
 **页面**：排名行末的展开按钮打开详情行：顶部“行情已暂停”条与「收起并恢复」，下架提示，页签「成交与持有」（按金额校验盘口）、「平仓与跟踪」（平仓收益测算）、「各平台报价」。展开期间行情连接停掉，排名、页码与报价冻结在展开时，状态行显示“查看详情 · 行情刷新已暂停”，刷新按钮变为「收起并恢复」。「更多筛选与排序设置」加「计价币范围」；选跨计价币时状态行下方显示汇率提示与可展开的汇率详情。「监控工具与设置」里加手动配对。
 
 **与工作台的差别**：
-- 不搬：质量依据页签、持有情景与价差趋势、价差图表按钮、CrossEx 导入、提醒与屏蔽按钮、平仓页签的登记方式切换与登记按钮（属 M-5b–M-5e）。
+- 不搬：质量依据页签、持有情景与价差趋势、价差图表按钮、提醒与屏蔽按钮、平仓页签的登记方式切换与登记按钮（属 M-5b–M-5e）。
 - 请求走 `api()`；汇率 hook 只看是否需要（跨计价币或手动配对有跨币组合），不再接宿主的读取活动。
 - 详情限宽：工作台按 `100vw` 限宽（模块在 iframe 里），本服务按表格容器宽度（`perpetual.css` 末尾的补充段）。
 
@@ -580,7 +537,7 @@
 **页面**：工具栏「筛选」按钮（有生效条件时显示条数）与范围面板（多空成交额、多空持仓量、开仓价差、资金费差、年化、24h / 7天 / 30天实际资金费，金额支持 K / M / B，无效输入就地提示，「全部清除」「收起」后焦点回到按钮）；筛选状态行（候选数、匹配数、待采集、缺失或过期）与排序状态行的“排序数据待采集”；排名表加 24h / 7天 / 30天实际资金费三列（列菜单 15 列，只差质量列）；成交额、持仓量（分多空腿）与三个历史列开放表头排序；展开详情加过去 1 / 3 / 7 / 30 天已结算资金费净累计与双腿明细。
 
 **与工作台的差别**：
-- 不搬：质量列（M-5d）、价差图表与资金费稳定度（M-5c）、自选与屏蔽、现货充提（M-5f）。
+- 不搬：质量列（M-5d）、价差图表与资金费稳定度（M-5c）、自选与屏蔽（M-5f）。
 - 范围存储同步读取，没有工作台挂载后的 ready 标志；含已到下架时间的腿的组合不请求汇总数据，需要时计为缺失，三个历史列退回逐页读取的已结算记录（见 monitor.md M-5b2 实施记录）。
 - `monitor.css` 的 `td small` 两条规则改用 `:where(.monitor-desk)`，恢复工作台的特异度（同上）。
 
@@ -600,7 +557,7 @@
 - 地址：图表状态用工作台同名查询参数，放在 hash 路由 `#/monitor` 之前；`MonitorPage.tsx` 先认 `?monitor=perpetual`，前进后退时按它切回市场；切到别的市场时用 `replaceState`、离开图表时用 `pushState` 连同 `monitor` 一起去掉图表参数（工作台离开图表保留 `?monitor=perpetual`）。
 - 图表分块外加 `LazyBoundary`（`web/src/LazyBoundary.tsx`），加载失败就地提示刷新，不整页卸载。
 - 两个 hook 走 `api()`，图表组件多一个 `onExpired` 属性（401 转登录）。
-- 不搬：持仓跟踪工作区（M-5e）、价差趋势（M-5d），CrossEx 导入列（M13）不在本仓库，所以行点击的排除列表没有 `[data-crossex-import]`。
+- 不搬：持仓跟踪工作区（M-5e）、价差趋势（M-5d）。
 
 **样式**：`perpetual-chart.css` 原样复制（规则只供图表组件用）；`perpetual.css` 按工作区导航、组合单元格按钮与可点击行重新过滤（约 540 行）。
 
@@ -751,7 +708,7 @@ v0.88.0 起页面标题与左侧栏入口从「Var/Lighter 价差」改为「DEX
 
 **对照的工作台页面**：工作台没有这个页面，骨架照本仓库的 Ondo 页（`wb-heading`、`panel`、`callout`、表格样式同 `ondo.css` 的 `.om-table`）；最初的回退版本 v0.79.1。代码在 `web/src/varlighter/`，内容见 [varlighter.md](varlighter.md) 第 9、10 节；`config.json` 写 `"varLighter": false` 时左侧栏没有入口。
 
-- 左侧栏入口在「交易中心」组 CrossEx 之后。五个页签都在地址里：`#/varlighter`、`#/varlighter/detail/<配对键>`（如 `var:AAPL|rh:AAPL`、`lighter:SOL|rh:ETH@0.05`，冒号、竖线与 @ 不转义；v0.88.0 以前的 `rh:AAPL` 升级为 `var:AAPL|rh:AAPL`，只有代码的旧地址回到默认配对）、`#/varlighter/paper`、`#/varlighter/accounts`、`#/varlighter/ready`。
+- 左侧栏入口在「交易中心」组原生跨所套利之后。五个页签都在地址里：`#/varlighter`、`#/varlighter/detail/<配对键>`（如 `var:AAPL|rh:AAPL`、`lighter:SOL|rh:ETH@0.05`，冒号、竖线与 @ 不转义；v0.88.0 以前的 `rh:AAPL` 升级为 `var:AAPL|rh:AAPL`，只有代码的旧地址回到默认配对）、`#/varlighter/paper`、`#/varlighter/accounts`、`#/varlighter/ready`。
 - 页头右侧每个来源一枚状态：Var 报价时效（没有组合或手动配对用到 Var 时不显示）、每个采集中的行情流场所（Lighter RH、Lighter 主网、Entropy：行情流、配对数、盘口快照新鲜度，悬停看错误）、模拟盘暂停。
 - 价差总览：四个读数卡（配对数按组合分列、手动配对另计）、筛选（代码或名称、场所组合与「手动」、只看已启用或有持仓）、可排序表格；同一代码在几个组合里是几行，带「Var↔RH」这类组合标签（手动配对用警示色）。表头写「卖 A / 买 A」，A 是配对键里的第一条腿；信号列与持仓写 A 一侧的方向简写（悬停看两腿全称），资金费列写两腿场所。有失联配对（下架、规格改判或 30 分钟无样本）时表格上方多一个「失联的标的」面板，写明原因，可停用或按最后样本平仓；处理完最后一行后结果提示留在原处。已启用且在冷却中的配对在模拟盘列写冷却截止时刻。
 - 标的详情：下拉按「代码 · 两腿场所（手动） · 名称」选配对；手动配对多一条说明（两腿合约、乘数、备注）；读数里「两腿合约」写两腿代码、乘数、手续费与行情流腿的市场编号；走势图（中间价基差、卖 A 与买 A 的可成交价差、基线与入场带、开平仓点）、按时段统计、参数与回测（方向按两腿场所写全称）、下单预演（每条行情流腿各一段下单字段）、该配对的成交。「与已保存参数一致」按规整后的参数比较（v0.88.0 修复刚打开就显示“有未保存的修改”）。
@@ -862,7 +819,7 @@ v0.101.2 的单币页和排名使用所选 Gate 或 OKX 账户当前充值地址
 
 ## 合约价差工作台工具
 
-「行情监控 → 合约价差」沿用工作台 `7745181` 的 `modules/monitor/app/perpetual-panel.tsx`、买卖方向、分组与筛选口径。展示按币种分组的价格和资金费机会、费差 24h、回本时间与本金收益估算，支持星标组合、屏蔽组合与币种、查看关联持仓、报价健康和提醒。使用同源的平台接口和现有账户会话。跨所对冲预填须匹配当前可用合约目录。样式来自同版本的 perpetual、scanner、health、alerts 和 related-strip 规则。回退版本为 v0.102.0。
+「行情监控 → 合约价差」沿用工作台 `7745181` 的 `modules/monitor/app/perpetual-panel.tsx`、买卖方向、分组与筛选口径。展示按币种分组的价格和资金费机会、费差 24h、回本时间与本金收益估算，支持星标组合、屏蔽组合、查看关联持仓、报价健康和提醒，并提供跳转原生跨所套利的入口。使用同源的平台接口和现有账户会话。样式来自同版本的 perpetual、scanner、health、alerts 和 related-strip 规则。回退版本为 v0.102.0。
 
 Bitget 在「资产 → 交易所连接」提供充值核验入口，可选择经典或统一账户。连接卡片显示核验状态。扫描页在「扫描交易所」中勾选 Bitget 后，可单独设置两条路线的费率；现货和永续与其他交易所一同按整笔预算的预计净收益率排序。「单币复核」沿用对应交易所、链、完整合约、预算和费率。回滚与测算口径见[链上折价套利](chain-arb.md)。
 
@@ -870,16 +827,16 @@ Bitget 在「资产 → 交易所连接」提供充值核验入口，可选择�
 
 默认 16 列的排名表原先要约 1947px，内容区又限宽 1600px（表格容器约 1518px），1920 及更宽的屏幕也要左右滑动。只改样式（`perpetual.css` 末尾的补充段），与工作台不同之处：
 
-- 单元格左右内边距 11px 改 5px；币种列最小宽度 150px 改 118px（手机宽度仍是 155px）、类型列 46px 改 32px；CrossEx 列去掉 144px 最小宽度，单元格定宽 120px，桌面宽度下按钮高 30px；组合列去掉 215px 最小宽度，合约代码最多 72px 后省略（悬停看全称）；排序箭头与资金费倒计时的留白缩小。
+- 单元格左右内边距 11px 改 5px；币种列最小宽度 150px 改 118px（手机宽度仍是 155px）、类型列 46px 改 32px；组合列去掉 215px 最小宽度，合约代码最多 72px 后省略（悬停看全称）；排序箭头与资金费倒计时的留白缩小。
 - 表头说明与 ROC 的次要文字在列宽不够时按词折成两行（`word-break: keep-all` 加最小宽度），不在中文词内断开。
 - 合约价差面板在场时内容区不限宽（`.app-content-inner:has(.perp-scanner)`），宽屏把多出的宽度给表格；其他行情页签仍限宽 1600px，超过 1920 的屏幕上切到合约价差时页签行会左移。
 - 末列表头的读屏文字是贴在右缘外的 1px 绝对定位块，系统缩放 125% 时表格放得下也会多出横向滚动条，改为贴左缘。
 
-**验证**：`scripts/dev-monitor.ts` 替身行情，内置浏览器（设备像素比 1.25）。默认 16 列：1920 宽度表格 1614px 等于容器宽度、没有横向滚动条（改前 1947px）；1440 与 1280 宽度容器 1134px / 974px，表格最小约 1531px，仍在自己的框内横向滚动；390 宽度同样在框内滚动，页面无横向溢出。行高由约 72px 降到 64px。展开详情里的 CrossEx 按钮尺寸不变，无 CSP 报错。未与运行中的工作台并排截图。
+**验证**：`scripts/dev-monitor.ts` 替身行情，内置浏览器（设备像素比 1.25）。默认 16 列：1920 宽度表格 1614px 等于容器宽度、没有横向滚动条（改前 1947px）；1440 与 1280 宽度容器 1134px / 974px，表格最小约 1531px，仍在自己的框内横向滚动；390 宽度同样在框内滚动，页面无横向溢出。行高由约 72px 降到 64px，无 CSP 报错。未与运行中的工作台并排截图。
 
 ### 交易入口列对齐（R1）
 
-交易入口单元格沿用了数值列的右对齐，「导入 CrossEx」与「原生套利」又各按内容定宽：只有一个入口带禁用原因时整组变窄，按钮在行与行之间左右错位；宽屏上表格的富余宽度还会摊进这一列（实盘截图里约 430px），错位更明显。只改样式（`perpetual.css` 末尾的补充段）：两个入口放进两条 104px 的等宽轨道并靠左排，表头列宽固定 224px，富余宽度留给数据列。禁用原因的文案与读屏关联不变，展开详情里的入口不受影响。
+交易入口单元格沿用了数值列的右对齐，按钮按内容定宽时会在行与行之间左右错位；宽屏上表格的富余宽度还会摊进这一列，错位更明显。只改样式（`perpetual.css` 末尾的补充段）：交易入口放进 104px 固定轨道并靠左排，富余宽度留给数据列。禁用原因的文案与读屏关联不变，展开详情里的入口不受影响。
 
 **验证**：`scripts/dev-monitor.ts` 替身行情，内置浏览器。资金费套利视图 1280 与 1920 宽度下各行两个按钮的左缘一致（改前带与不带原因的行相差 51px），列宽 225px；18 列时表格由 1686px 降到 1631px。390 宽度表格仍在自己的框内横向滚动，页面无横向溢出；控制台只有未配置模块的入口探测 404。未与运行中的工作台并排截图。
 
@@ -911,7 +868,7 @@ DEX 价差详情在采集缺口处断开价差、基线和入场带。图形限�
 在严格保留主页面 CSP（`style-src 'self'; script-src 'self'`）与既有业务文案、请求编号规则的前提下，收敛全站跨模块视觉与交互差异（允许模块样式统一遵循本仓库共享设计令牌，不再要求与旧工作台逐像素一致）：
 
 - **统一根令牌与深色质感**（`web/src/tokens.css`）：抽出全局表面层级（`--surface-0` 至 `--surface-6` 拉开暗色背景、侧栏、卡片与悬停对比度）、面板顶部高光（`--panel-highlight`）、补全 `--font-mono` 中文字体回退，并加入全局深色细滚动条。修复 `button:disabled` 默认禁用光标为 `not-allowed`（仅 `[aria-busy="true"]` / `[data-busy]` 显示 `wait`），统一表头粘性定位、行悬停反馈与图表面板渐变填充。
-- **消除双页头与桌面端可折叠侧栏**（`web/src/App.tsx`、`shell.css`、`topbar-status.css`、`updates.css`）：移除原本占据首屏的全局 `<h1>交易服务</h1>` 区块，将连接状态、写者代次、同步时刻和快捷刷新按钮整合进顶栏 `topbar-right` 胶囊；异常与陈旧提示改为顶部按需显示 `Callout`。为各子页补齐紧凑单行 `<h1>` 与统一版心留白（`--content-max-width: 1600px`），去除非 ASTER 页面外层的 `.aster-desk` 包裹依赖及 CrossEx 样式上的 `.aster-desk` 前缀。新增桌面端侧栏一键收起/展开（56px 图标栏与 212px 完整栏，状态记入浏览器本地存储）。
+- **消除双页头与桌面端可折叠侧栏**（`web/src/App.tsx`、`shell.css`、`topbar-status.css`、`updates.css`）：移除原本占据首屏的全局 `<h1>交易服务</h1>` 区块，将连接状态、写者代次、同步时刻和快捷刷新按钮整合进顶栏 `topbar-right` 胶囊；异常与陈旧提示改为顶部按需显示 `Callout`。为各子页补齐紧凑单行 `<h1>` 与统一版心留白（`--content-max-width: 1600px`），去除非 ASTER 页面外层的 `.aster-desk` 包裹依赖。新增桌面端侧栏一键收起/展开（56px 图标栏与 212px 完整栏，状态记入浏览器本地存储）。
 - **暗色登录页**（`src/http.ts`）：`loginForm` 与 `LOGIN_REQUIRED` 改用与主站一致的深色居中卡片、四格品牌标记与主色按钮，保留原有表单字段、提交路径与安全响应头。
 - **暗色模态确认框与加载骨架屏**（`web/src/AppDialog.tsx`、`app-dialog-queue.ts`、`StateViews.tsx`）：将全站原生 `alert()` / `confirm()` 替换为基于 `<dialog>` 的暗色排队对话框与生命周期防重入守卫 `useDialogGuard()`；加载态 `StatePanel` / `LoadingFallback` 增加纯 CSS 骨架占位条。
 - **回滚**：回退到 `v0.106.2`（本批不改接口、数据库或配置格式）。
@@ -998,9 +955,9 @@ DEX 价差详情在采集缺口处断开价差、基线和入场带。图形限�
 
 ## 合约价差原生跨所套利（v0.150.0，回滚版本 v0.149.1）
 
-机会表（`td[data-column="crossexImport"]`）及展开详情（`.perp-detail-actions`）中，「原生套利」（`NativeSpreadImportButton`）与「导入 CrossEx」（`CrossExImportButton`）在 `.scanner-trade-entries` 内并列展示，点击前通过 `readNow()` 实时复核可用性、盘口新鲜度与规则校验（`prepareNativeSpreadImport`，不可用时禁用并展示简明原因、阻止触发整行点击打开图表弹窗），跳转时剥离 `?monitor=perpetual` 并带入精确的 `#/native-spread/<SYMBOL>/<long>/<short>`。「监控工具与设置」新增与「CrossEx 七所」并列的「原生三所」筛选预设（`.scanner-venue-presets`），顶部工作区入口链接改用 `.perp-workspace-nav a` / `.perp-workspace-link` 统一样式。表格入口列通过 `.scanner-trade-entries`（`inline-grid`、`grid-auto-flow: column`、`grid-auto-columns: max-content`、`gap: 6px`）及 `.scanner-crossex-import > small`（`104px` 固定槽宽）约束列宽，避免多行说明文本溢出到邻近列。「交易中心 → 原生跨所套利」（`NativeSpreadPage.tsx`）将固定下拉框改为带 12 币种 `<datalist id="native-spread-symbols">` 的可编辑文本输入框并校验 `isNativeSymbol`，支持直接预览与下单动态 USDT 永续合约。运行语义与回退步骤见 [原生跨所套利](native-spread.md)。
+机会表（`td[data-column="tradeEntry"]`）及展开详情（`.perp-detail-actions`）中，「原生套利」（`NativeSpreadImportButton`）在 `.scanner-trade-entries` 内展示，点击前通过 `readNow()` 实时复核可用性、盘口新鲜度与规则校验（`prepareNativeSpreadImport`，不可用时禁用并展示简明原因、阻止触发整行点击打开图表弹窗），跳转时剥离 `?monitor=perpetual` 并带入精确的 `#/native-spread/<SYMBOL>/<long>/<short>`。「监控工具与设置」提供「原生三所」筛选预设（`.scanner-venue-presets`），顶部工作区入口链接改用 `.perp-workspace-nav a` / `.perp-workspace-link` 统一样式。表格入口列通过 `.scanner-trade-entries` 与 `104px` 固定槽宽约束列宽，避免多行说明文本溢出到邻近列。「交易中心 → 原生跨所套利」（`NativeSpreadPage.tsx`）将固定下拉框改为带 12 币种 `<datalist id="native-spread-symbols">` 的可编辑文本输入框并校验 `isNativeSymbol`，支持直接预览与下单动态 USDT 永续合约。运行语义与回退步骤见 [原生跨所套利](native-spread.md)。
 
-浏览器验收（`scripts/dev-monitor.ts --port 4739`，模拟环境）：首轮全流程验证涵盖登录、非三所/RWA/下架禁用按钮点击不跳转、「原生三所」筛选显示 `交易所（3 / 5）`、展开 `ARB` 详情见并列双入口、点击 `ARB`（`Bybit↔Binance`）跳转 `#/native-spread/ARBUSDT/bybit/binance`、数量 `10` 预览并提交模拟成交（`POST /api/confirm` 200，任务 `631d252c` 完成）；修复表格 `inline-grid` 溢出后复测，1280×800 下 `td[data-column="crossexImport"]`（`x=371.60..614.40`，宽 `242.80px`）内 `.scanner-trade-entries.right=608.60px`（`<= td.right`）且与「类型」（`left=614.40px`）、「组合」（`left=647.20px`）零重叠，顶部导航对齐（`y=3.2, h=36`）；390×844 下页面主体宽 `380px` 零横向溢出，`.scanner-table-wrap` 宽 `322.4px`、横向滚动 `scrollLeft=0` 与 `+130px` 时列内留白 `5.8px` 且零截断、零控制台/页面错误及零 CSP 违规（仅未挂载接口预期 404 及页面切换主动取消请求）。
+浏览器验收（`scripts/dev-monitor.ts --port 4739`，模拟环境）：首轮全流程验证涵盖登录、非三所/RWA/下架禁用按钮点击不跳转、「原生三所」筛选显示 `交易所（3 / 5）`、展开 `ARB` 详情见「原生套利」入口、点击 `ARB`（`Bybit↔Binance`）跳转 `#/native-spread/ARBUSDT/bybit/binance`、数量 `10` 预览并提交模拟成交（`POST /api/confirm` 200，任务 `631d252c` 完成）；修复表格 `inline-grid` 溢出后复测，1280×800 下交易入口列 `.scanner-trade-entries` 不溢出单元格且与「类型」、「组合」零重叠，顶部导航对齐（`y=3.2, h=36`）；390×844 下页面主体宽 `380px` 零横向溢出，`.scanner-table-wrap` 宽 `322.4px`、横向滚动 `scrollLeft=0` 与 `+130px` 时列内留白 `5.8px` 且零截断、零控制台/页面错误及零 CSP 违规（仅未挂载接口预期 404 及页面切换主动取消请求）。
 
 ## Var 标的筛选页（回滚版本 v0.148.0；历史资金费与回本增补回滚版本 v0.172.1）
 
@@ -1065,7 +1022,7 @@ DEX 价差详情在采集缺口处断开价差、基线和入场带。图形限�
 - 设置页在「从工作台导入」下加「模块开关」面板（`web/src/ModuleSwitches.tsx`），只在服务有导入助手时显示（`/api/status` 的 `modules`）。每行：模块名与关闭后的影响、状态（已开启 / 已关闭 / 未配置）、「关闭」或「开启」按钮；未配置的写「先导入」。范围、请求、拦截规则与回滚见 [module-switch.md](module-switch.md)。
 - 请求与轮询从导入面板抽到 `web/src/import-request.ts`，两个面板共用；请求体与确认文案在 `web/src/module-switch-form.ts`，由 `test/module-switch.test.ts` 覆盖。
 - 样式：`styles.css` 的 `table.data.module-switch-table`。影响说明放在模块名下的小字里换行，状态与按钮两列不折行，取消 `table.data` 在窄屏的 640px 最小宽度，390 宽度不需要横向滚动。
-- 本地预览：`pnpm build:web; node scripts/dev-settings.ts [--port 4736]`（替身助手，CrossEx 恒为忙，用来看拒绝提示）。
+- 本地预览：`pnpm build:web; node scripts/dev-settings.ts [--port 4736]`（替身助手，配置保存在内存中演示模块启停）。
 
 **验证**：无头浏览器 1280 与 390 宽度，见 [module-switch.md](module-switch.md) 第 6 节。
 
@@ -1181,7 +1138,7 @@ DEX 价差详情在采集缺口处断开价差、基线和入场带。图形限�
 承接 `v0.183.1` / `v0.185.1` Var 标的筛选优化经验，由 4 条无文件冲突并行战线统一合入，全面降低全站首屏/切页脚本体积、接口往返载荷与后端重复 SQLite/聚合开销；不改动实盘下单执行、风控状态机、凭据鉴权与数据库表列定义。
 
 - **DEX 价差全链路提速（`#/varlighter`）**：`VarLighterPage` 主分块由 `368.98 kB` 降至 `48.30 kB`（gzip `16.98 kB`，降幅 `86.9%`），7 个子页签按需懒加载、4 个独立页签去瀑布并行挂载且后台 `/state` 降至 30s；领先测速消除 1s 刷盘击穿 30s 存储摘要并以 `?compact=1` + `catalogVersion` 复用合约目录（常规载荷缩减 `54.6%`）；服务端为平仓统计、Entropy 成交切片与事件索引增加版本化只读缓存。详见 [dexspread.md](dexspread.md) 与 [2026-12-06-perf-varlighter.md](reviews/2026-12-06-perf-varlighter.md)。
-- **多页前端拆包、图标合包与资源上限扩容**：抽离 `web/src/trading-shared.tsx` 切断海力士/金油/原生跨所对原油页的静态耦合，`OilPage` 主块降至 `27.73 kB`；为原油、海力士、原生跨所、期权（隔离 `OptionsRfq` + `crypto`）、合约监控（14 个折叠工具/图表子块）、CrossEx（5 个子页签/复核弹窗）及资产页（连接/导入）补齐按需懒加载；`web/vite.config.ts` 新增 `vendor-icons`（`17.09 kB`）合并零碎 `lucide-react` 图标块，`src/web-assets.ts` 将 `MAX_ASSETS` 由 `96` 扩至 `192`（四路合入终版共 `104` 个资产文件，预留 88 个余量）。详见 [2026-12-06-perf-web-bundles.md](reviews/2026-12-06-perf-web-bundles.md)。
+- **多页前端拆包、图标合包与资源上限扩容**：抽离 `web/src/trading-shared.tsx` 切断海力士/金油/原生跨所对原油页的静态耦合，`OilPage` 主块降至 `27.73 kB`；为原油、海力士、原生跨所、期权（隔离 `OptionsRfq` + `crypto`）、合约监控（14 个折叠工具/图表子块）及资产页（连接/导入）补齐按需懒加载；`web/vite.config.ts` 新增 `vendor-icons`（`17.09 kB`）合并零碎 `lucide-react` 图标块，`src/web-assets.ts` 将 `MAX_ASSETS` 由 `96` 扩至 `192`（四路合入终版共 `104` 个资产文件，预留 88 个余量）。详见 [2026-12-06-perf-web-bundles.md](reviews/2026-12-06-perf-web-bundles.md)。
 - **后端只读缓存与 SQLite 热路径**：修复 `/api/apyx/history` 时间戳漂移导致 `ReadViewCache` 204 失效的问题并缓存 5 档区间查询；严守红线（排除实盘持仓、盘口、下单预览、Apyx CoW 执行、Aster 接针凭据配置及飞书机器人状态）扩充 `displayGets` 的 204 / `READ_BASE` 增量协商覆盖；为 `MevStore`/`MevEngine` 与 `WickStore` 补齐 SQLite 语句预编译与写版本号缓存，`AsterWickPage` 仅在就绪且位于概览页签（`state !== null && tab === 'overview'`）订阅 `/telemetry?hours=24`。详见 [apyx.md](apyx.md)、[mev.md](mev.md)、[aster-wick.md](aster-wick.md) 与 [2026-12-06-perf-backend-cache.md](reviews/2026-12-06-perf-backend-cache.md)。
 - **公开/纸面页 `retain` 切页复用与 `memo` 隔离 2s 重绘**：为 `ApyxPage`（监控与历史）、`OptionsIv`、`NewsPage`、`MonitorMoves` 与 `FundingBookPage` 5 处公开/纸面读路径启用 `useLiveResource` `retain` 复用（含模块停用、`generation` 换代、401/403/404/423、写后一致及防时钟回拨失效守卫，严禁触碰 `execLive`/实盘持仓/盘口）；引入页面隐藏停表的 `useCoarseNow` 修复 `AssetPositions` `memo` 击穿，并对 7 处非交易台展示组件补齐 `memo` 隔离 `App` 每 2s `/api/shell` 心跳重绘。详见 [2026-12-06-perf-web-retain-memo.md](reviews/2026-12-06-perf-web-retain-memo.md)。
 - **回滚**：`sudo bash install.sh --version v0.186.0`（无配置与数据库表结构迁移，新增只读索引完全向后兼容）。

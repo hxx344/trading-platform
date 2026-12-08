@@ -140,7 +140,7 @@ test('控制面把展示数据版本原样交给执行器，并保留其无正�
   assert.equal(await checked.text(), '');
 });
 
-for (const [method, path] of [['POST', '/api/confirm'], ['PUT', '/api/crossex/settings']] as const) {
+for (const [method, path] of [['POST', '/api/confirm'], ['PUT', '/api/monitor/perpetual/alerts']] as const) {
   test(`控制面 ${method} 已落盘但缺少响应头时，页面沿用原编号核对，业务拒绝保留 HTTP 状态`, async t => {
     const arrivals: string[] = [];
     let mode: 'disconnect' | 'mismatch' | 'respond' | 'refuse' | 'busy' = 'disconnect';

@@ -397,7 +397,6 @@ test('回退预览：未逐条核对区间按 (max(目标, 核对版本), 当前
 
 test('回退预览：顶层配置键晚于目标版本时阻塞，规则表外的键判未知', () => {
   for (const [key, value, current, target, id] of [
-    ['crossex', {}, 'v0.35.0', 'v0.34.0', 'crossex-config'],
     ['varScreener', false, 'v0.149.0', 'v0.148.0', 'var-screener-flag'],
     ['varLighter', false, 'v0.80.0', 'v0.79.1', 'var-lighter-module'],
   ] as const) {

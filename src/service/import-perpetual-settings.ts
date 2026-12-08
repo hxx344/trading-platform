@@ -3,13 +3,10 @@ import { spawnSync } from 'node:child_process';
 import { linkSync, lstatSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join } from 'node:path';
 import { sourceBytes, sourceEntry, workbenchIdentity } from './workbench-source.ts';
-import { PERPETUAL_CROSSEX_FILE, PERPETUAL_CROSSEX_IMPORT_FILE } from '../monitor/perpetual-crossex-store.ts';
-import { validateCrossExState } from '../vendor/perpetual-crossex-config.ts';
 import { parsePerpetualAlertState, PERPETUAL_ALERT_FILE, PERPETUAL_ALERT_IMPORT } from '../vendor/perpetual-alert-store.mjs';
 
 const files = {
   alerts: { label: '机会提醒', source: PERPETUAL_ALERT_FILE, current: join('perpetual', PERPETUAL_ALERT_FILE), pending: PERPETUAL_ALERT_IMPORT, limit: 1_000_000, parse: parsePerpetualAlertState },
-  filter: { label: '币种屏蔽与充提筛选', source: 'crossex-settings.json', current: PERPETUAL_CROSSEX_FILE, pending: PERPETUAL_CROSSEX_IMPORT_FILE, limit: 16_384, parse: validateCrossExState },
 };
 type Kind = keyof typeof files;
 type Sources = Partial<Record<Kind, unknown>>;
@@ -18,7 +15,7 @@ const kinds = Object.keys(files) as Kind[];
 const exists = (file: string) => lstatSync(file, { throwIfNoEntry: false }) !== undefined;
 function targetExists(dir: string, kind: Kind) {
   const { current, pending } = files[kind];
-  const claimed = kind === 'alerts' ? pending.replace(/\.json$/, '.loading.json') : pending + '.loading';
+  const claimed = pending.replace(/\.json$/, '.loading.json');
   return [current, pending, claimed].some(name => exists(join(dir, name)));
 }
 

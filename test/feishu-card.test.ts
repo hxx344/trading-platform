@@ -48,7 +48,6 @@ test('色调分类：准确区分严重红、告警橙、机会青、恢复绿�
   assert.equal(classifyAlertTone('海力士两腿失衡·建议调平', '偏差'), 'warning');
   assert.equal(classifyAlertTone('原油阈值告警', '档位 1'), 'warning');
   assert.equal(classifyAlertTone('行情服务不可用仍未恢复', '连不上'), 'critical');
-  assert.equal(classifyAlertTone('CrossEx 执行锁恢复失败', '失败'), 'critical');
   assert.equal(classifyAlertTone('Apyx 脱锚执行自动恢复已阻止', '原因'), 'critical');
 
   assert.equal(classifyAlertTone('保证金平衡恢复', '配对 p1'), 'recovery');
@@ -82,7 +81,6 @@ test('色调分类：准确区分严重红、告警橙、机会青、恢复绿�
   assert.equal(classifyAlertTone('Aster 接针凭据失效停机', '签名错误'), 'critical');
   assert.equal(classifyAlertTone('Aster 接针冷启动停机', '请立即人工核对'), 'critical');
   assert.equal(classifyAlertTone('DEX 价差实盘已停止', '风控触发'), 'critical');
-  assert.equal(classifyAlertTone('CrossEx 执行锁再次失效', '租约丢失'), 'critical');
   assert.equal(classifyAlertTone('DEX 下单测速意外成交', '请核对仓位'), 'critical');
   assert.equal(classifyAlertTone('DEX 测速单待核对', '状态未确认'), 'warning');
   assert.equal(classifyAlertTone('Apyx 脱锚执行已启动', '模式：实盘，档位 -4%/$1000'), 'info');

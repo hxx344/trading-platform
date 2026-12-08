@@ -873,7 +873,7 @@ test('正式旧版首次启用原生前没有原生表，同库拒绝主执行�
 });
 
 test('HTTP v1：只有执行器已鉴权的注册别名能设置可信编号标记', async t => {
-  const h = createHarness(), path = '/api/crossex/receipt-fixture';
+  const h = createHarness(), path = '/api/options/receipt-fixture';
   t.after(() => h.dispose());
   const readTokens = createReadTokens({ dir: h.dir, log: () => {} });
   const issued = readTokens.generate({ name: 'ro', scopes: ['public', 'system', 'portfolio'] });
@@ -884,7 +884,7 @@ test('HTTP v1：只有执行器已鉴权的注册别名能设置可信编号标�
     },
   }] }]);
   const server = createExecutorServer({ executor: h.ex, accessToken: TOKEN, moduleHttp, readTokens, tradeRequests: {
-    crossex: { operations: ['fixture'], writePaths: [path], read: () => ({ state: 'unknown' }) },
+    options: { operations: ['fixture'], writePaths: [path], read: () => ({ state: 'unknown' }) },
   } });
   const { base } = await listenServer(server);
   try {

@@ -1,5 +1,4 @@
-// 来自工作台 c84ba27 的 modules/monitor/lib/perpetual-spreads.ts；页面屏蔽沿用服务端的币种别名。
-import { isBaseBlocked } from "./asset-identity.mjs";
+// 来自工作台 c84ba27 的 modules/monitor/lib/perpetual-spreads.ts。
 import type { EquityPriceField, PerpetualExchange, PerpetualPairMode, PerpetualPriceMode, PerpetualQuote, PerpetualSnapshot } from "./perpetual-types.ts";
 import { contractFeeMaxAgeMs, defaultQualityBudget, resolveTakerFee, validFeePercent, type QualityBudget } from "./perpetual-fees.ts";
 import { quoteCurrencyFx, type PerpetualFxSnapshot } from "./perpetual-fx.ts";
@@ -256,14 +255,6 @@ function collectPerpetualSpreads(snapshot: PerpetualSnapshot, filters: Perpetual
   for (const [base, quotes] of groups) rows.push(...context.collect(base, quotes, bestPerBase));
   // Compare fields directly: no per-comparison key allocation or locale-dependent ties.
   return rows.sort(context.compare);
-}
-
-/** Page-only projection. A missing saved list must not briefly reveal blocked assets. */
-export function visiblePerpetualSnapshot(snapshot: PerpetualSnapshot | null, blockedBases: ReadonlySet<string> | null): PerpetualSnapshot | null {
-  if (!snapshot || !blockedBases) return null;
-  if (!blockedBases.size) return snapshot;
-  const quotes = snapshot.quotes.filter(quote => !isBaseBlocked(blockedBases, quote.base));
-  return quotes.length === snapshot.quotes.length ? snapshot : { ...snapshot, quotes };
 }
 
 export interface PerpetualQuoteSelection {

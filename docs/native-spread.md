@@ -1,7 +1,7 @@
 # 合约价差原生跨所套利
 
 入口包括：
-- 「行情监控 → 合约价差 → 原生跨所套利」及机会表与展开详情中的「原生套利」并列入口（与「导入 CrossEx」同列 `.scanner-trade-entries` / `.perp-detail-actions`），「监控工具与设置」提供「原生三所」筛选预设；
+- 「行情监控 → 合约价差 → 原生跨所套利」及机会表与展开详情中的「原生套利」入口（`.scanner-trade-entries` / `.perp-detail-actions`），「监控工具与设置」提供「原生三所」筛选预设；
 - 「市场与机会 → Var 标的筛选」（`#/var-screener`）标的列表「跨所」入口与展开卡「去原生跨所」链接（`#/native-spread/<SYMBOL>/<longVenue>/<shortVenue>`，支持 1:1 加密永续及存在已核对 1:1 CEX 匹配外所费率的股票/ETF 永续，且在 `modules.nativeSpread` 启用时展示，按资金费套利有利方向预填多空场所）；
 - 交易中心「原生跨所套利」（`#/native-spread`）使用可编辑合约输入框（保留常用 12 币种 `<datalist>` 建议，占位例含 `BTCUSDT / INTC`）与「双边标的详情」工作区。新增交易工作区沿用平台双腿委托的预览、确认和任务进度；手动模式可分别开仓、平仓，自动模式按用户确认的数量、开平阈值和轮数在执行服务运行。配对的买卖场所、开平阈值和额度设计参考 [Astro 的配对说明](https://github.com/astro-btc/Astro/blob/main/SDK-API.md)。
 

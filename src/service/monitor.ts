@@ -24,7 +24,6 @@ import { createGoldOilMonitor, type GoldOilMonitor } from '../monitor/goldoil.ts
 import { createPerpetualMonitor, type PerpetualMonitor, type PerpetualOptions } from '../monitor/perpetual.ts';
 import { createMonitorControl, type MonitorControl } from '../monitor/control.ts';
 import { PERPETUAL_CACHE_FILE, openPerpetualCache, type PerpetualCache } from '../monitor/perpetual-cache.ts';
-import { openCrossExSettingsStore } from '../monitor/perpetual-crossex-store.ts';
 import { PERPETUAL_PAPER_FILE, openPerpetualPaperStore, perpetualPaperAdoptionLine, type PerpetualPaperFileStore } from '../monitor/perpetual-paper-store.ts';
 import { MONITOR_FILE, createMonitorStore, type MonitorStore } from '../monitor/store.ts';
 import { createVariationalSession, type VariationalSession } from '../monitor/variational-session.ts';
@@ -111,14 +110,7 @@ export function openMonitor(config: MonitorConfig, dir: string, { fetchImpl, now
     // file is left as it is for the operator to repair or restore.
     let opportunityStore: PerpetualAlertStore | undefined, opportunityUnavailable = '';
     let paperStore: PerpetualPaperFileStore | undefined, paperUnavailable = '';
-    let crossEx: PerpetualOptions['crossEx'];
     if (config.perpetual) {
-      const writeLog = log ?? (line => process.stderr.write(line + '\n'));
-      try { crossEx = { store: openCrossExSettingsStore(dir, writeLog) }; }
-      catch (error) {
-        crossEx = { unavailableReason: '无法读取 CrossEx 筛选设置，修复后重启服务' };
-        writeLog('合约价差：' + crossEx.unavailableReason + '：' + (error instanceof Error ? error.message : String(error)));
-      }
       try { opportunityStore = openPerpetualAlertStore(join(dir, 'perpetual'), join(dir, PERPETUAL_ALERT_IMPORT)); }
       catch (error) {
         opportunityUnavailable = error instanceof Error ? error.message : '机会提醒文件无法读取';
@@ -143,7 +135,7 @@ export function openMonitor(config: MonitorConfig, dir: string, { fetchImpl, now
         alerts: { store: opportunityStore, unavailableReason: opportunityUnavailable, notifications: alertHooks?.sendOpportunity ? {
           configured: () => Boolean(alertHooks.robot()), send: alertHooks.sendOpportunity,
         } : undefined },
-        paper: { store: paperStore, unavailableReason: paperUnavailable }, ...perpetualOptions, crossEx: { ...crossEx, ...perpetualOptions?.crossEx }, ...(remote ? { remote: remote.perpetual } : {}),
+        paper: { store: paperStore, unavailableReason: paperUnavailable }, ...perpetualOptions, ...(remote ? { remote: remote.perpetual } : {}),
         quality: { ...perpetualQualityEnv(env, log ?? (line => process.stderr.write(`${line}\n`))), ...perpetualOptions?.quality } }) : null;
       const localChain = config.perpetual && !remote ? createChainArbMarket({ now, fetchImpl: chainArbFetch ?? fetchImpl, WebSocketImpl }) : undefined;
       const source = remote ?? localChain;

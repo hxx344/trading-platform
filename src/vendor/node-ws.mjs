@@ -1,12 +1,11 @@
-// 本仓新写（非复制）：npm 包 ws 的最小兼容适配，基于 Node 24 全局 WebSocket，只覆盖 src/vendor/crossex 复制代码用到的部分，
-// 让复制文件除 import 路径外保持原样。行情监控的 src/vendor/perpetual-depth.mjs 的 NodeWebSocket 也继承本类（盘口快照
-// 依赖下面的 Buffer 消息、close 只触发一次与 terminate 同步 close），改动时一并照顾。约定：
+// 本仓新写（非复制）：npm 包 ws 的最小兼容适配，基于 Node 24 全局 WebSocket。行情监控的 src/vendor/perpetual-depth.mjs
+// 的 NodeWebSocket 继承本类（盘口快照依赖下面的 Buffer 消息、close 只触发一次与 terminate 同步 close），改动时一并照顾。约定：
 // - 构造 (url, { maxPayload, handshakeTimeout })：handshakeTimeout 毫秒内未连上即报 error 并关闭；单条消息超过 maxPayload
 //   字节即报 error 并断开（全局 WebSocket 先收完整条再交付，因此只能在交付时拒绝，不能像 ws 那样在读帧时提前截断）。
 //   其它 ws 选项（perMessageDeflate、followRedirects）被忽略：全局 WebSocket 不跟随重定向。
 // - .on('open' | 'message' | 'error' | 'close')；message 参数同 ws：(Buffer, isBinary)；close 参数 (code, Buffer reason)，只触发一次。
 // - readyState、send、close、terminate（立即断开并同步触发 close）；ping() 为空操作（全局 WebSocket 不能发 ping 帧，
-//   终端行情连接被对端因空闲关闭时，terminal-market 的 read() 按原逻辑 5 秒后重连）。
+//   连接被对端因空闲关闭时由调用方按各自重连逻辑恢复）。
 import { EventEmitter } from 'node:events';
 
 const CONNECTING = 0, OPEN = 1, CLOSING = 2, CLOSED = 3;

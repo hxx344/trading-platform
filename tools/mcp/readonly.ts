@@ -781,16 +781,14 @@ function projectPerpetualPaper(raw: unknown, includeSamples: boolean): unknown {
   return next;
 }
 
-const PERPETUAL_VIEWS = ['summary', 'funding_ranking', 'quote', 'opportunities', 'diagnostics', 'alerts', 'paper', 'crossex_settings', 'chain_arb'] as const;
+const PERPETUAL_VIEWS = ['summary', 'funding_ranking', 'quote', 'diagnostics', 'alerts', 'paper', 'chain_arb'] as const;
 const PERPETUAL_VIEW_SCOPE: Record<typeof PERPETUAL_VIEWS[number], Scope> = {
   summary: 'public',
   funding_ranking: 'public',
   quote: 'public',
-  opportunities: 'public',
   diagnostics: 'system',
   alerts: 'portfolio',
   paper: 'portfolio',
-  crossex_settings: 'portfolio',
   chain_arb: 'portfolio',
 };
 
@@ -931,28 +929,20 @@ export const TOOLS: readonly Tool[] = [
   {
     name: 'module_state', scope: ['public', 'portfolio'],
     annotations: READONLY_ANNOTATIONS,
-    outputHint: '请关闭 opportunities/history 或改看单轮 roundId',
-    description: `各独立模块状态：options（state|performance|rfq|market|iv；iv 属 public 范围，可传 currency=BTC|ETH 与 ivWindow=7d|30d|90d|365d；market 可传 expiry 13 位毫秒时间戳）、crossex（opportunities/history 布尔裁剪）、native_spread（state|symbols）、fundingbook（state|round+roundId）、mev（state，自动预算裁剪）。${SHORT_NOTE}`,
+    outputHint: '请改看单轮 roundId',
+    description: `各独立模块状态：options（state|performance|rfq|market|iv；iv 属 public 范围，可传 currency=BTC|ETH 与 ivWindow=7d|30d|90d|365d；market 可传 expiry 13 位毫秒时间戳）、native_spread（state|symbols）、fundingbook（state|round+roundId）、mev（state，自动预算裁剪）。${SHORT_NOTE}`,
     inputSchema: schema({
-      module: { type: 'string', enum: ['options', 'crossex', 'native_spread', 'fundingbook', 'mev'] },
+      module: { type: 'string', enum: ['options', 'native_spread', 'fundingbook', 'mev'] },
       view: { type: 'string', enum: ['state', 'performance', 'rfq', 'market', 'iv', 'symbols', 'round'] },
-      opportunities: { type: 'boolean' },
-      history: { type: 'boolean' },
       expiry: { type: 'string', pattern: EXPIRY_PATTERN.source },
       currency: { type: 'string', enum: ['BTC', 'ETH'] },
       ivWindow: { type: 'string', enum: ['7d', '30d', '90d', '365d'] },
       roundId: { type: 'integer', minimum: 1, maximum: 1_000_000_000 },
     }, ['module']),
     run: async (args, get, scopes) => {
-      const module = pick(args, 'module', ['options', 'crossex', 'native_spread', 'fundingbook', 'mev'] as const, 'options');
+      const module = pick(args, 'module', ['options', 'native_spread', 'fundingbook', 'mev'] as const, 'options');
       const view = pick(args, 'view', ['state', 'performance', 'rfq', 'market', 'iv', 'symbols', 'round'] as const, 'state');
       requireScope(scopes, module === 'options' && view === 'iv' ? 'public' : 'portfolio', `module_state(${module}:${view})`);
-      if (args.opportunities !== undefined && (typeof args.opportunities !== 'boolean' || module !== 'crossex')) {
-        throw new ToolInputError('opportunities 只适用于 crossex，取 true 或 false');
-      }
-      if (args.history !== undefined && (typeof args.history !== 'boolean' || module !== 'crossex')) {
-        throw new ToolInputError('history 只适用于 crossex，取 true 或 false');
-      }
       if (args.expiry !== undefined && (module !== 'options' || view !== 'market')) {
         throw new ToolInputError('expiry 只适用于 options 的 view=market');
       }
@@ -1008,14 +998,6 @@ export const TOOLS: readonly Tool[] = [
           return raw;
         }
         return optional(get, `/api/options/${view}`);
-      }
-      if (module === 'crossex') {
-        if (view !== 'state') throw new ToolInputError('crossex 只支持 view=state');
-        const qs = new URLSearchParams();
-        if (args.opportunities !== true) qs.set('opportunities', '0');
-        if (args.history === false) qs.set('history', '0');
-        const query = qs.toString();
-        return optional(get, `/api/crossex/state${query ? `?${query}` : ''}`);
       }
       if (module === 'native_spread') {
         if (view !== 'state' && view !== 'symbols') throw new ToolInputError('native_spread 的 view 须为 state 或 symbols');
@@ -1305,23 +1287,21 @@ export const TOOLS: readonly Tool[] = [
   {
     name: 'perpetual_monitor', scope: ['public', 'system', 'portfolio'],
     annotations: READONLY_ANNOTATIONS,
-    outputHint: '请缩小 limit 或关闭 includeQuotes / includeSamples',
-    description: `合约价差与资金费监控（不含 SSE）：public（summary/funding_ranking/quote+base/opportunities）、system（diagnostics）、portfolio（alerts/paper/crossex_settings/chain_arb）。${SHORT_NOTE}`,
+    outputHint: '请缩小 limit 或关闭 includeSamples',
+    description: `合约价差与资金费监控（不含 SSE）：public（summary/funding_ranking/quote+base）、system（diagnostics）、portfolio（alerts/paper/chain_arb）。${SHORT_NOTE}`,
     inputSchema: schema({
       view: { type: 'string', enum: [...PERPETUAL_VIEWS] },
       base: { type: 'string', pattern: BASE_PATTERN.source },
       limit: { type: 'integer', minimum: 1, maximum: 200 },
-      includeQuotes: { type: 'boolean' },
       includeSamples: { type: 'boolean' },
     }),
     run: async (args, get, scopes) => {
       const view = pick(args, 'view', PERPETUAL_VIEWS, 'summary');
       requireScope(scopes, PERPETUAL_VIEW_SCOPE[view], `perpetual_monitor(${view})`);
       if (args.base !== undefined && view !== 'quote') throw new ToolInputError('base 只适用于 view=quote');
-      if (args.includeQuotes !== undefined && view !== 'opportunities') throw new ToolInputError('includeQuotes 只适用于 view=opportunities');
       if (args.includeSamples !== undefined && view !== 'paper') throw new ToolInputError('includeSamples 只适用于 view=paper');
-      if (args.limit !== undefined && view !== 'funding_ranking' && view !== 'opportunities' && view !== 'chain_arb') {
-        throw new ToolInputError('limit 只适用于 view=funding_ranking、opportunities 或 chain_arb');
+      if (args.limit !== undefined && view !== 'funding_ranking' && view !== 'chain_arb') {
+        throw new ToolInputError('limit 只适用于 view=funding_ranking 或 chain_arb');
       }
       if (view === 'summary') return optional(get, '/api/monitor/perpetual/summary');
       if (view === 'funding_ranking') {
@@ -1346,16 +1326,6 @@ export const TOOLS: readonly Tool[] = [
         }
         return raw;
       }
-      if (view === 'opportunities') {
-        const limit = int(args, 'limit', 1, 200, 30);
-        const includeQuotes = bool(args, 'includeQuotes', false);
-        const raw = await optional(get, `/api/monitor/perpetual/opportunities-v2?quotes=${includeQuotes ? 1 : 0}&limit=${limit}`);
-        if (isPlainObject(raw) && Array.isArray(raw.signals)) {
-          const { signals, ...rest } = raw;
-          return fitArrayBudget(rest, 'signals', signals, BUDGET_BYTES);
-        }
-        return raw;
-      }
       if (view === 'diagnostics') return optional(get, '/api/monitor/perpetual/diagnostics');
       if (view === 'alerts') {
         const raw = await optional(get, '/api/monitor/perpetual/alerts');
@@ -1368,7 +1338,6 @@ export const TOOLS: readonly Tool[] = [
       if (view === 'paper') {
         return projectPerpetualPaper(await optional(get, '/api/monitor/perpetual/paper'), bool(args, 'includeSamples', false));
       }
-      if (view === 'crossex_settings') return optional(get, '/api/monitor/perpetual/crossex-settings');
       // chain_arb
       const limit = int(args, 'limit', 1, 100, 20);
       return projectChainArb(await optional(get, '/api/monitor/perpetual/chain-arb-background'), limit);

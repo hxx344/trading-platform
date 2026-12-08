@@ -37,7 +37,6 @@ test('展示资料的版本协商仅适用于列出的读取，执行盘口、�
   for (const path of ['/api/asset/positions', '/api/asset/fills', '/api/asset/cash-flows', '/api/oil/pnl', '/api/options/performance', '/api/options/iv',
     '/api/monitor/hynix/quote', '/api/monitor/oil/exchanges/bybit/funding-history', '/api/transfer-pairs/oil/balances',
     '/api/adl/pairs/gold/incidents', '/api/logs/problems', '/api/news', '/api/news/moves', '/api/apyx', '/api/apyx/history',
-    '/api/monitor/perpetual/opportunities', '/api/monitor/perpetual/opportunities-v2',
     '/api/varlighter/arb/history', '/api/varlighter/scalp/telemetry', '/api/varlighter/scalp/profit',
     '/api/fundingbook/state', '/api/fundingbook/round',
     '/api/aster-wick/telemetry', '/api/aster-wick/history',
@@ -47,7 +46,6 @@ test('展示资料的版本协商仅适用于列出的读取，执行盘口、�
   }
   for (const path of ['/api/oil/state', '/api/oil/market', '/api/hynix/state', '/api/hynix/market', '/api/goldoil/state', '/api/goldoil/market',
     '/api/state', '/api/jobs/1',
-    '/api/crossex/state', '/api/crossex/market', '/api/crossex/bootstrap', '/api/crossex/requests/req-1',
     '/api/options/state', '/api/options/market', '/api/options/preview', '/api/options/rfq',
     '/api/monitor/oil/exchanges/variational/session', '/api/read-token',
     '/api/varlighter/symbol', '/api/varlighter/readiness', '/api/varlighter/entropy-cost', '/api/feishu-alerts',
@@ -61,7 +59,7 @@ test('展示资料的版本协商仅适用于列出的读取，执行盘口、�
     assert.equal(isDisplayRead('GET', path), false, path);
     assert.equal(isDisplayRead('POST', path), false, path);
   }
-  for (const path of ['/api/monitor/perpetual/depth', '/api/monitor/perpetual/exit', '/api/confirm', '/api/crossex/confirm', '/api/monitor/perpetual/paper', '/api/apyx/refresh']) {
+  for (const path of ['/api/monitor/perpetual/depth', '/api/monitor/perpetual/exit', '/api/confirm', '/api/monitor/perpetual/paper', '/api/apyx/refresh']) {
     assert.equal(isDisplayRead('POST', path), false, path);
   }
 });
@@ -673,9 +671,7 @@ test('会话只读 JSON 按 Accept-Encoding 异步 gzip：覆盖全量/204/小�
 test('新纳入 displayGets 路由支持 ReadViewCache 204 与增量，红线接口保持无协商实时返回', async t => {
   const harness = createHarness();
   let telCount = 1;
-  let oppGenAt = 1000;
   let arbNow = 2000;
-  const largeSignals = Array.from({ length: 40 }, (_, i) => ({ symbol: `SIG${i}`, detail: `opp-${i}-${'s'.repeat(40)}` }));
   const arbPoints = Array.from({ length: 40 }, (_, i) => ({ at: 1000 + i * 60_000, spreadBps: 10 + i, pad: 'p'.repeat(40) }));
   const server = createExecutorServer({
     executor: harness.ex,
@@ -729,14 +725,6 @@ test('新纳入 displayGets 路由支持 ReadViewCache 204 与增量，红线接
           { method: 'GET', path: '/api/varlighter/entropy-cost', handle: () => ({ status: 200, body: { configured: true, fills: [] } }) },
         ],
       },
-      {
-        key: 'monitorPerp',
-        enabled: () => true,
-        routes: [
-          { method: 'GET', path: '/api/monitor/perpetual/opportunities', handle: () => ({ status: 200, body: { generatedAt: oppGenAt, signals: largeSignals } }) },
-          { method: 'GET', path: '/api/monitor/perpetual/opportunities-v2', handle: () => ({ status: 200, body: { generatedAt: oppGenAt, quotes: largeSignals, signals: [] } }) },
-        ],
-      },
     ]),
   });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -755,8 +743,6 @@ test('新纳入 displayGets 路由支持 ReadViewCache 204 与增量，红线接
     '/api/fundingbook/round?id=1',
     '/api/varlighter/scalp/telemetry?hours=24',
     '/api/varlighter/scalp/profit?hours=24',
-    '/api/monitor/perpetual/opportunities',
-    '/api/monitor/perpetual/opportunities-v2',
   ]) {
     const r1 = await rawHttp(base + path, { headers: { cookie, [READ_CACHE]: '1' } });
     assert.equal(r1.status, 200);
@@ -767,13 +753,6 @@ test('新纳入 displayGets 路由支持 ReadViewCache 204 与增量，红线接
   }
 
   // 动态时间戳类只读视图验证 READ_BASE 增量补丁
-  const opp1 = await rawHttp(base + '/api/monitor/perpetual/opportunities-v2', { headers: { cookie, [READ_CACHE]: '1' } });
-  const oppVer = String(opp1.headers[READ_VERSION] ?? '');
-  oppGenAt = 1005;
-  const opp2 = await rawHttp(base + '/api/monitor/perpetual/opportunities-v2', { headers: { cookie, [READ_CACHE]: oppVer } });
-  assert.equal(opp2.status, 200);
-  assert.equal(opp2.headers[READ_BASE], oppVer);
-
   const arb1 = await rawHttp(base + '/api/varlighter/arb/history', { headers: { cookie, [READ_CACHE]: '1' } });
   const arbVer = String(arb1.headers[READ_VERSION] ?? '');
   arbNow = 2005;

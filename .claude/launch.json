@@ -2,12 +2,6 @@
   "version": "0.0.1",
   "configurations": [
     {
-      "name": "crossex-preview",
-      "runtimeExecutable": "node",
-      "runtimeArgs": ["scripts/dev-crossex.ts", "--port", "4733"],
-      "port": 4733
-    },
-    {
       "name": "monitor-preview",
       "runtimeExecutable": "node",
       "runtimeArgs": ["scripts/dev-monitor.ts", "--port", "4731"],

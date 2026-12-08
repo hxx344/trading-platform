@@ -14,8 +14,8 @@ export type AliasKind = 'acct' | 'addr' | 'tx';
 export const IDENTIFIER_FIELDS: ReadonlySet<string> = new Set([
   // Wallets and signers (ASTER, on-chain, MEV executor contract).
   'user', 'users', 'signer', 'signers', 'address', 'addresses', 'wallet', 'walletaddress', 'owner', 'trader', 'accountaddress', 'executor',
-  // Exchange accounts: ids, uids (Gate `user_id`, CrossEx `accountUid`), the ***last4 forms (`account`, `mainAccountId`).
-  // An object under one of these names (CrossEx `live.account`) is walked like any other.
+  // Exchange accounts: ids, uids (Gate `user_id`), the ***last4 forms (`account`, `mainAccountId`).
+  // An object under one of these names is walked like any other.
   'account', 'accountid', 'accountids', 'accountuid', 'accountindex', 'mainaccountid', 'subaccount', 'subaccountid', 'subaccountids', 'subuid', 'uid', 'userid', 'masteruid', 'email',
   // DEX fills and pending probes can contain a 16-byte client order reference and an account fingerprint.
   'cloid', 'accounthash',
@@ -56,14 +56,6 @@ const DIAGNOSTIC_FIELD = /^(?:text|line|message|[a-z]*error|[a-z]*reason|detail|
 const DIAGNOSTIC_LIST_FIELD = /^(?:[a-z]*reasons|[a-z]*errors|[a-z]*problems|messages|notes|blockers)$/i;
 // Fixed slot/filter literals on `account` in `/api/varlighter/entropy-cost` are static role enums, not user identifiers.
 const SCALP_ACCOUNT_ENUMS: ReadonlySet<string> = new Set(['all', 'entropy', 'entropy_scalp']);
-
-// Gate repeats exchange identifiers under different keys in trades, ledger entries, external orders and their raw
-// receipts. Local execution IDs and list cursors are still usable by a reader.
-function crossexReference(name: string, container: string, row: object): boolean {
-  if (['orderId', 'order_id', 'transaction_id', 'business_id', 'clientText'].includes(name)) return true;
-  if (name === 'id') return container === 'accountBook' || (container === 'orders' && 'external' in row && row.external === true);
-  return name === 'text' && ['recentTrades', 'orders', 'legs', 'raw'].includes(container);
-}
 
 /** `seen` receives each alias with its original, for the page's lookup. */
 export function createRedactor(key: Buffer, seen: (alias: string, original: string) => void = () => {}): Redactor {
@@ -123,7 +115,6 @@ export function createRedactor(key: Buffer, seen: (alias: string, original: stri
           ? field.map(item => typeof item === 'string' ? cleanDiagnostic(item) : item)
           : field;
       if ((dex && DEX_CLIENT_NUMBERS.has(fieldKey(name)))
-        || (path === '/api/crossex/state' && crossexReference(name, container, value))
         || (path === '/api/varlighter/entropy-cost' && container === 'fills' && (name === 'tid' || name === 'oid'))) {
         out[key] = whole(field, name, path, true);
       } else if (path === '/api/varlighter/accounts' && (container === 'trades' || container === 'funding') && name === 'id' && typeof field === 'string') {

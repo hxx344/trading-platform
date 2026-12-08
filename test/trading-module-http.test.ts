@@ -3,7 +3,6 @@ import { request } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { test } from 'node:test';
 import { asterLedgerHttp, asterUnwindHttp } from '../src/aster/module-http.ts';
-import { crossexHttp, type CrossexHttpViews } from '../src/crossex/module-http.ts';
 import { goldoilHttp } from '../src/goldoil/module-http.ts';
 import { createExecutorServer, sessionCookieName } from '../src/http.ts';
 import { hynixHttp } from '../src/hynix/module-http.ts';
@@ -146,17 +145,10 @@ test('原生资金费接口转发配对查询、拒绝重复参数，未接线�
   });
 });
 
-test('静态交易路由保留 PUT、原请求编号和未配置的前缀回退', async () => {
+test('静态交易路由保留未配置的前缀回退与请求体大小限制', async () => {
   const empty = () => ({});
-  const read = async () => ({});
-  const crossex: CrossexHttpViews = {
-    state: empty, bootstrap: empty, settings: body => body, refresh: read, instruments: read, market: read,
-    preview: read, openCapacity: read, confirm: read, cancel: read,
-    async request(id) { return { id }; },
-    failure: () => assert.fail('路径解码错误沿用独立响应'),
-  };
   await withTradingHttp(executor => [
-    asterLedgerHttp(executor, undefined), asterUnwindHttp(undefined), crossexHttp(crossex), oilHttp(undefined),
+    asterLedgerHttp(executor, undefined), asterUnwindHttp(undefined), oilHttp(undefined),
     goldoilHttp({ market: () => ({ available: true }), state: empty }),
     hynixHttp({ market: empty, state: () => ({ balance: 'original' }), saveBalanceSettings: body => body }),
   ], async (base, cookie) => {
@@ -174,18 +166,6 @@ test('静态交易路由保留 PUT、原请求编号和未配置的前缀回退'
       assert.equal(response.status, 404, path);
       assert.deepEqual(await response.json(), { code: 'not_found', message }, path);
     }
-    const settings = await fetch(base + '/api/crossex/settings', {
-      method: 'PUT', headers: { ...jsonHeaders, cookie }, body: JSON.stringify({ lot: 12 }),
-    });
-    assert.equal(settings.status, 200);
-    assert.deepEqual(await settings.json(), { lot: 12 });
-
-    const receipt = await get('/api/crossex/requests/original%252Fnumber');
-    assert.equal(receipt.status, 200);
-    assert.deepEqual(await receipt.json(), { id: 'original%2Fnumber' });
-    const bad = await get('/api/crossex/requests/%XY');
-    assert.equal(bad.status, 400);
-    assert.deepEqual(await bad.json(), { code: 'crossex', message: '请求编号无效' });
 
     assert.deepEqual(await (await get('/api/hynix/state')).json(), { balance: 'original' });
     assert.deepEqual(await (await get('/api/goldoil/market')).json(), { available: true });

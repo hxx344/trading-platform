@@ -328,7 +328,7 @@ export function optionsSwitchBlockers(options: Pick<OptionsSupervisor, 'running'
 }
 
 /**
- * Options as one part of the service that may be down while the rest runs (as CrossEx, crossex.ts): a start that fails
+ * Options as one part of the service that may be down while the rest runs: a start that fails
  * (lock, start check, options.sqlite, the state document) is logged, posted to Feishu once per reason per process,
  * answered on /api/options as 503 and tried again every retryMs. A failed module holds no lock, has no engine and sends
  * nothing; each retry is a whole new start (lock, start check, state restored as at a service start). Throws only for what

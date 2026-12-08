@@ -1,6 +1,6 @@
 // A local preview of the settings page's module switches (docs/module-switch.md). The root helper is stood in for
 // here: a switch is planned by the real module-switch.ts on a config kept in memory, refused by the real guard while a
-// module is "busy" (CrossEx always is in this preview), and answered in the helper's phases a second or two apart.
+// module is "busy", and answered in the helper's phases a second or two apart.
 // Nothing is written outside a throwaway data directory and nothing goes to the network.
 //   pnpm build:web; node scripts/dev-settings.ts [--port 4736]
 import { randomUUID } from 'node:crypto';
@@ -28,11 +28,11 @@ const { binance, bybit, aster, asterTrading } = createSimulatedVenues(Date.now);
 const executor = createExecutor({ store, connectors: [binance, bybit], transfers: aster, adl: asterTrading, positions: asterTrading });
 if (!executor.acquire()) throw new Error('写入租约被占用');
 
-// Oil, monitor, asset and CrossEx set up (asset switched off), options never imported.
-let config: Json = { secretsFile: '/etc/trading-platform/secrets.json', pairs: [], oil: {}, monitor: {}, asset: {}, crossex: {}, disabledModules: ['asset'] };
+// Oil, monitor and asset set up (asset switched off), options never imported.
+let config: Json = { secretsFile: '/etc/trading-platform/secrets.json', pairs: [], oil: {}, monitor: {}, asset: {}, disabledModules: ['asset'] };
 let result: ImportResult | null = null;
 const submit = (body: unknown): { id: string; at: number } => {
-  guardModuleSwitch(body, moduleStates(config), { crossex: () => ['仍有活动或待核实委托'] });
+  guardModuleSwitch(body, moduleStates(config), {});
   const parsed = parseImportBody(body);
   const id = randomUUID(), at = Date.now();
   const answer = (phase: ImportResult['phase'], message: string, more: Partial<ImportResult> = {}) => { result = { id, action: parsed.action, at: Date.now(), phase, message, ...more }; };

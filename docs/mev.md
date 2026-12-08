@@ -27,7 +27,7 @@
 | `web/src/mev/` | 前端六页签（主网 Etherscan、远端节点状态条、Builder 通道健康、贿赂/净利/Gas 指标、PBS/Backrun/长尾发现设置，以及内置交互式节点与 Worker 部署指南 `#/mev/deploy`） |
 | `deploy/install-mev-worker.sh`、`deploy/trading-platform-mev-worker.service` | 面向未来 Reth+Lighthouse Linux 节点机的增量幂等一键安装脚本与 systemd 沙箱单元 |
 
-不碰：ASTER 划转/ADL/接针、原油/海力士/金油、原生跨所、期权、CrossEx、Ondo、DEX 价差、资金费组合、资产账本、行情监控、快讯；`src/apyx/` 仅薄复用 `src/eth/` 保持零行为变更。
+不碰：ASTER 划转/ADL/接针、原油/海力士/金油、原生跨所、期权、Ondo、DEX 价差、资金费组合、资产账本、行情监控、快讯；`src/apyx/` 仅薄复用 `src/eth/` 保持零行为变更。
 
 ### 1.3 资金与凭据边界
 

@@ -54,10 +54,6 @@ export interface DailyReportWiringInput {
   optionsIv?: {
     view(currency: 'BTC' | 'ETH', window: '30d' | '90d' | '180d' | '365d'): unknown;
   } | null;
-  crossex?: {
-    running(): boolean;
-    state(): unknown;
-  } | null;
   asterWick?: {
     state(): unknown;
   } | null;
@@ -76,7 +72,6 @@ export interface DailyReportWiringInput {
   monitor?: {
     status(): unknown;
     perpetualSummary?: () => unknown;
-    perpetualOpportunities?: () => unknown;
     chainArbBackground?: () => unknown;
   } | null;
   varScreener?: ((signal?: AbortSignal) => Promise<unknown>) | null;
@@ -721,44 +716,6 @@ export function buildDailyReportCollectors(input: DailyReportWiringInput): Daily
     };
   }
 
-  if (input.crossex) {
-    collectors.crossex = () => {
-      if (!input.crossex!.running()) return { running: false, _degraded: true, note: 'CrossEx 未启动（后台重试中）' };
-      const state = safeCall(() => input.crossex!.state());
-      if (!isObj(state)) return null;
-      const live = isObj(state.live) ? state.live : state;
-      const conn = isObj(live.connection) ? live.connection : null;
-      const acct = isObj(live.account) ? live.account : null;
-      const orders = Array.isArray(live.orders) ? live.orders.filter(isObj) : [];
-      const activeOrders = orders.filter(o => {
-        const st = String(o.status ?? o.state ?? '').toUpperCase();
-        return !['FILLED', 'CANCELED', 'CANCELLED', 'REJECTED', 'EXPIRED', 'CLOSED'].includes(st);
-      });
-      const rawReasons = Array.isArray(live.alerts) ? live.alerts : [];
-      return {
-        mode: strOrNull(state.mode),
-        status: strOrNull(live.status) ?? strOrNull(live.freshnessState),
-        stale: boolOrNull(live.stale),
-        partial: boolOrNull(live.partial),
-        tradingAllowed: boolOrNull(live.tradingAllowed),
-        connected: conn ? boolOrNull(conn.enabled) ?? boolOrNull(conn.connected) : null,
-        positionCount: Array.isArray(live.positions) ? live.positions.length : 0,
-        activeOrderCount: activeOrders.length,
-        executionCount: Array.isArray(live.executions) ? live.executions.length : 0,
-        account: acct ? {
-          accountMode: strOrNull(acct.account_mode),
-          positionMode: strOrNull(acct.position_mode),
-          totalEquity: numOrNull(acct.total_equity),
-          availableMargin: numOrNull(acct.total_available_margin),
-          unrealizedPnl: numOrNull(acct.total_unrealized_pnl),
-          maintenanceMarginRate: numOrNull(acct.total_maintenance_margin_rate),
-        } : null,
-        // Named `reasons` so read-redact.ts DIAGNOSTIC_LIST_FIELD also cleans any transport URLs/IPs.
-        reasons: rawReasons.slice(0, 6).map(r => cleanText(r)).filter((r): r is string => Boolean(r)),
-      };
-    };
-  }
-
   if (input.asterWick) {
     collectors.asterWick = () => {
       const state = safeCall(() => input.asterWick!.state());
@@ -952,21 +909,6 @@ export function buildDailyReportCollectors(input: DailyReportWiringInput): Daily
       if (input.monitor) {
         out.monitorStatus = safeCall(() => input.monitor!.status());
         out.perpetualSummary = safeCall(input.monitor.perpetualSummary);
-        // PerpetualOpportunitiesV2 (src/vendor/perpetual-opportunities-v2.mjs:73-76):
-        // signals[].{ base, pairKey, long: { exchange }, short: { exchange }, grossSpreadPercent }
-        const opp = safeCall(input.monitor.perpetualOpportunities);
-        if (isObj(opp)) {
-          const list = Array.isArray(opp.signals) ? opp.signals.filter(isObj) : [];
-          if (list.length) {
-            out.topPerpetualOpportunities = list.slice(0, 6).map(item => ({
-              base: strOrNull(item.base),
-              pairKey: strOrNull(item.pairKey),
-              longVenue: isObj(item.long) ? strOrNull(item.long.exchange) : null,
-              shortVenue: isObj(item.short) ? strOrNull(item.short.exchange) : null,
-              grossSpreadPercent: numOrNull(item.grossSpreadPercent),
-            }));
-          }
-        }
         const chainArb = safeCall(input.monitor.chainArbBackground);
         if (isObj(chainArb)) {
           const settings = isObj(chainArb.settings) ? chainArb.settings : null;

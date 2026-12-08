@@ -9,10 +9,10 @@ import { FLASH_LOOP_MARKETS, validWsRpcUrl, type FlashLoopMarketKey } from '../.
 import { useDialogGuard } from './AppDialog.tsx';
 import { copyTextSafe, downloadJsonFile } from './apyx-browser-utils.ts';
 import {
-  DEFAULT_VAULT_V3_GUARD_DRAFT, etherscanTxUrl, shortHex, validateVaultGuardDraft, type VaultGuardDraft,
+  DEFAULT_VAULT_V3_GUARD_DRAFT, etherscanTxUrl, recommendCowVaultGuardDraft, shortHex, validateVaultGuardDraft, type VaultGuardDraft,
 } from './apyx-exec-form.ts';
 import {
-  DEFAULT_FLASH_LOOP_GUARD_DRAFT, validateFlashLoopGuardDraft, type FlashLoopGuardDraft,
+  DEFAULT_FLASH_LOOP_GUARD_DRAFT, defaultFlashLoopGuardDraftForMarket, recommendFlashLoopGuardDraft, validateFlashLoopGuardDraft, type FlashLoopGuardDraft,
 } from './apyx-flash-loop-form.ts';
 import { readFlashLoopBinding } from './apyx-flash-loop-binding.ts';
 import { readVaultBinding } from './apyx-vault-binding.ts';
@@ -55,6 +55,11 @@ export interface ApyxVaultDeployPanelProps {
   autoBind?: AutoBindViewState;
   onRetryBind?: () => void;
   onSwitchToManualBind?: () => void;
+  /** 可选：实时保守锚 CR / apyUSD 兑换率 / Morpho 预言机价，用于一键按当前净值推荐部署护栏。 */
+  anchorCr?: number | null;
+  apyVaultRate?: number | null;
+  morphoOraclePrice?: number | null;
+  morphoOracleMarketKey?: FlashLoopMarketKey | null;
   onDeployed: (result: DeployedVaultResult, profileFile: DeployedProfileFile) => void;
 }
 
@@ -206,6 +211,10 @@ export default function ApyxVaultDeployPanel({
   autoBind,
   onRetryBind,
   onSwitchToManualBind,
+  anchorCr = null,
+  apyVaultRate = null,
+  morphoOraclePrice = null,
+  morphoOracleMarketKey = null,
   onDeployed,
 }: ApyxVaultDeployPanelProps) {
   const dialog = useDialogGuard();
@@ -248,6 +257,7 @@ export default function ApyxVaultDeployPanel({
   const [market, setMarket] = useState<FlashLoopMarketKey>('apyusd-usdc');
   const [routers, setRouters] = useState<LoopDeployRouterId[]>(LOOP_DEPLOY_ROUTERS.filter(r => r.defaultOn).map(r => r.id));
   const [loopGuard, setLoopGuard] = useState<FlashLoopGuardDraft>({ ...DEFAULT_FLASH_LOOP_GUARD_DRAFT });
+  const [loopGuardTouched, setLoopGuardTouched] = useState(false);
 
   const [pending, setPending] = useState<PendingVaultDeploy | null>(() => readPendingVaultDeploy(kind));
   const [deployed, setDeployed] = useState<{ result: DeployedVaultResult; profileFile: DeployedProfileFile } | null>(null);
@@ -554,7 +564,16 @@ export default function ApyxVaultDeployPanel({
   const loopField = (key: keyof FlashLoopGuardDraft, label: string, id: string) => (
     <div className="apyx-field">
       <label htmlFor={id}>{label}</label>
-      <input id={id} type="text" disabled={locked || pending !== null} value={String(loopGuard[key])} onChange={e => setLoopGuard(prev => ({ ...prev, [key]: e.target.value }))} />
+      <input
+        id={id}
+        type="text"
+        disabled={locked || pending !== null}
+        value={String(loopGuard[key])}
+        onChange={e => {
+          setLoopGuardTouched(true);
+          setLoopGuard(prev => ({ ...prev, [key]: e.target.value }));
+        }}
+      />
     </div>
   );
 
@@ -799,7 +818,21 @@ export default function ApyxVaultDeployPanel({
       {kind === 'loop' ? (
         <div className="apyx-field">
           <label htmlFor={`${idp}-market`}>Morpho 市场</label>
-          <select id={`${idp}-market`} disabled={locked || pending !== null} value={market} onChange={e => setMarket(e.target.value as FlashLoopMarketKey)}>
+          <select
+            id={`${idp}-market`}
+            disabled={locked || pending !== null}
+            value={market}
+            onChange={e => {
+              const nextMarket = e.target.value as FlashLoopMarketKey;
+              setMarket(nextMarket);
+              if (!loopGuardTouched) {
+                const ref = morphoOracleMarketKey && nextMarket === morphoOracleMarketKey ? morphoOraclePrice : null;
+                setLoopGuard(prev => (ref && ref > 0
+                  ? recommendFlashLoopGuardDraft(ref, nextMarket, prev)
+                  : defaultFlashLoopGuardDraftForMarket(nextMarket, prev)));
+              }
+            }}
+          >
             {Object.values(FLASH_LOOP_MARKETS).map(m => <option key={m.key} value={m.key}>{m.label}（LLTV {m.lltvBps / 100}%）</option>)}
           </select>
         </div>
@@ -807,15 +840,38 @@ export default function ApyxVaultDeployPanel({
 
       <div className="apyx-deploy-summary">
         {kind === 'cow' ? (
-          <>默认护栏：USDC / apxUSD{enableApyUsd ? ' + apyUSD' : ''} · {enableKyber ? '开启' : '关闭'} Kyber DSLO · apxUSD 买 ≤ {cowGuard.maxBuyPrice} / 卖 ≥ {cowGuard.minSellPrice} · EIP-712 域 <code>{domainName.trim() || 'Vault'}</code> v{domainVersion.trim() || '1'} · Owner {ownerInput ? shortHex(ownerInput, 8, 6) : '冷钱包'}。部署后护栏可在 Owner 操作台修改。</>
+          <>默认护栏：USDC / apxUSD{enableApyUsd ? ` + apyUSD（买 ≤ ${cowGuard.secondaryMaxBuyPrice} / 卖 ≥ ${cowGuard.secondaryMinSellPrice}）` : ''} · {enableKyber ? '开启' : '关闭'} Kyber DSLO · apxUSD 买 ≤ {cowGuard.maxBuyPrice} / 卖 ≥ {cowGuard.minSellPrice} · EIP-712 域 <code>{domainName.trim() || 'Vault'}</code> v{domainVersion.trim() || '1'} · Owner {ownerInput ? shortHex(ownerInput, 8, 6) : '冷钱包'}。部署后护栏可在 Owner 操作台修改。</>
         ) : (
-          <>默认护栏：路由 {LOOP_DEPLOY_ROUTERS.filter(r => routers.includes(r.id)).map(r => r.label).join(' + ') || '未选'} · LTV 硬顶 {loopGuard.maxLtvBps} bps · 总债务 ≤ {loopGuard.maxTotalDebt} {loanSymbol} · Owner {ownerInput ? shortHex(ownerInput, 8, 6) : '冷钱包'}。部署后护栏与路由可在 Owner 操作台修改。</>
+          <>默认护栏：买 ≤ {loopGuard.maxBuyPrice} / 卖 ≥ {loopGuard.minSellPrice}（紧急 ≥ {loopGuard.emergencyMinSellPrice}）· 路由 {LOOP_DEPLOY_ROUTERS.filter(r => routers.includes(r.id)).map(r => r.label).join(' + ') || '未选'} · LTV 硬顶 {loopGuard.maxLtvBps} bps · 总债务 ≤ {loopGuard.maxTotalDebt} {loanSymbol} · Owner {ownerInput ? shortHex(ownerInput, 8, 6) : '冷钱包'}。部署后护栏与路由可在 Owner 操作台修改。</>
         )}
       </div>
 
       <details className="apyx-details">
         <summary><ChevronDown size={14} aria-hidden="true" /><Sliders size={14} aria-hidden="true" />高级参数（自定义 Owner / 外部 Operator / 风控护栏 / 自定义 RPC，一般无需修改）</summary>
         <div className="apyx-details-body">
+          <div className="apyx-btn-row">
+            <button
+              type="button"
+              className="button secondary"
+              disabled={locked || pending !== null}
+              onClick={() => {
+                if (kind === 'cow') {
+                  setCowGuard(prev => recommendCowVaultGuardDraft({
+                    vaultVersion: 3,
+                    anchorCr,
+                    apyVaultRate,
+                    base: prev,
+                  }));
+                } else {
+                  setLoopGuardTouched(false);
+                  const ref = morphoOracleMarketKey && market === morphoOracleMarketKey ? morphoOraclePrice : null;
+                  setLoopGuard(prev => recommendFlashLoopGuardDraft(ref, market, prev));
+                }
+              }}
+            >
+              按当前净值推荐护栏
+            </button>
+          </div>
           <div className="apyx-form-grid">
             <div className="apyx-field apyx-field-span-2">
               <label htmlFor={`${idp}-owner`}>冷钱包 Owner（默认为当前连接的钱包，可改为 Safe）</label>

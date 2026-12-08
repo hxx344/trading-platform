@@ -2,8 +2,8 @@
 // 公开仓库严禁内置任何部署字节码或业务合约源码：运行时仅依赖合约通用接口与 expectedCodeHash 指纹校验。
 import { keccak256 } from '../aster/eip712.ts';
 import { AbiReader, bytesOf, concatBytes, hexOf, isAddress, isHex, lower, selector, type Hex } from '../mev/codec.ts';
-import { APYX_CONTRACTS, ETH_MAINNET_CHAIN_ID } from './contracts.ts';
-import { FLASH_LOOP_CONTRACTS, MORPHO_APY_USDC_LLTV_18 } from './flash-loop-types.ts';
+import { APYX_CONTRACTS, APYX_DECIMALS, ETH_MAINNET_CHAIN_ID } from './contracts.ts';
+import { FLASH_LOOP_CONTRACTS, FLASH_LOOP_MARKETS, MORPHO_APY_USDC_LLTV_18, type FlashLoopMarketKey } from './flash-loop-types.ts';
 import {
   EMPTY_BYTECODE_HASH,
   ZERO_BYTES32,
@@ -172,15 +172,15 @@ export interface PoolSwapAdapterSplitBranch {
 }
 
 /**
- * 贴合 apyUSD 现实净值（约 $1.05）并留足安全区间的 v2 默认 11 项静态护栏：
- * - 告别旧版 $1.50/$1.55 脱离现实的宽护栏（同时收窄热钱包抽水空间并避免正常回归卖单锁死）；
- * - emergencyMinSellPrice 默认 $0.80 仅在超过独立 emergencyLtvBps（默认 7500 bps，较 maxLtvBps=6800 留足 700 bps 滞回带）且严格降债降 LTV 时激活；
+ * 贴合当前主网 apyUSD 真实净值（vaultRate ≈ 1.4713、CR ≈ 0.9112 → fullNav ≈ $1.34）的 v2 默认 11 项静态护栏：
+ * - 修复旧版 $1.02/$1.05 在 apyUSD 复利上行后 100% 拦死插针买单的问题，仍严格维持 minSellPrice > maxBuyPrice 跨边隔离；
+ * - emergencyMinSellPrice 默认 $1.00 仅在超过独立 emergencyLtvBps（默认 7500 bps，较 maxLtvBps=6800 留足 700 bps 滞回带）且严格降债降 LTV 时激活；
  * - maxBribeWei 默认 0（关闭条件贿赂，须冷钱包显式开启）。
  */
 export const DEFAULT_FLASH_LOOP_GUARD_CONFIG: FlashLoopGuardConfig = {
-  maxBuyPrice: 102_000_000n, // $1.02 USDC / apyUSD（1e8 标度）
-  minSellPrice: 105_000_000n, // $1.05 USDC / apyUSD（allowOperatorDeLoop=true 时严格高于 maxBuyPrice）
-  emergencyMinSellPrice: 80_000_000n, // $0.80 USDC / apyUSD（仅超 emergencyLtvBps 且严格降债降 LTV 时激活）
+  maxBuyPrice: 126_000_000n, // $1.26 USDC / apyUSD（1e8 标度）
+  minSellPrice: 128_000_000n, // $1.28 USDC / apyUSD（allowOperatorDeLoop=true 时严格高于 maxBuyPrice）
+  emergencyMinSellPrice: 100_000_000n, // $1.00 USDC / apyUSD（仅超 emergencyLtvBps 且严格降债降 LTV 时激活）
   maxLtvBps: 6_800,
   emergencyLtvBps: 7_500, // 75.00%（与 68.00% 保持 700 bps 滞回带 >= 200 bps，严格低于 86.00% LLTV）
   maxTotalDebt: 50_000n * 1_000_000n,
@@ -190,6 +190,42 @@ export const DEFAULT_FLASH_LOOP_GUARD_CONFIG: FlashLoopGuardConfig = {
   maxBribeWei: 0n,
   allowOperatorDeLoop: true,
 };
+
+/** 按 Morpho 市场区分的默认静态护栏三价（1e8 标度，均满足 minSellPrice > maxBuyPrice >= emergencyMinSellPrice）。 */
+export const FLASH_LOOP_MARKET_GUARD_PRICES: Readonly<Record<
+  FlashLoopMarketKey,
+  Pick<FlashLoopGuardConfig, 'maxBuyPrice' | 'minSellPrice' | 'emergencyMinSellPrice'>
+>> = {
+  'apyusd-usdc': {
+    maxBuyPrice: 126_000_000n,
+    minSellPrice: 128_000_000n,
+    emergencyMinSellPrice: 100_000_000n,
+  },
+  'apyusd-apxusd': {
+    maxBuyPrice: 143_000_000n,
+    minSellPrice: 144_000_000n,
+    emergencyMinSellPrice: 115_000_000n,
+  },
+};
+
+export function defaultFlashLoopGuardConfigForMarket(marketKey: FlashLoopMarketKey): FlashLoopGuardConfig {
+  const spec = FLASH_LOOP_MARKETS[marketKey] ?? FLASH_LOOP_MARKETS['apyusd-usdc'];
+  const prices = FLASH_LOOP_MARKET_GUARD_PRICES[marketKey] ?? FLASH_LOOP_MARKET_GUARD_PRICES['apyusd-usdc'];
+  const scaleLoan = (v6: bigint): bigint => {
+    if (spec.loanDecimals === APYX_DECIMALS.usdc) return v6;
+    if (spec.loanDecimals > APYX_DECIMALS.usdc) return v6 * (10n ** BigInt(spec.loanDecimals - APYX_DECIMALS.usdc));
+    return v6 / (10n ** BigInt(APYX_DECIMALS.usdc - spec.loanDecimals));
+  };
+  const D = DEFAULT_FLASH_LOOP_GUARD_CONFIG;
+  return {
+    ...D,
+    ...prices,
+    maxTotalDebt: scaleLoan(D.maxTotalDebt),
+    maxDebtIncreasePerTx: scaleLoan(D.maxDebtIncreasePerTx),
+    maxEquityPerTx: scaleLoan(D.maxEquityPerTx),
+    maxEquityTopUpPerTx: scaleLoan(D.maxEquityTopUpPerTx),
+  };
+}
 
 export const GUARD_CONFIG_TUPLE_SIG = '(uint256,uint256,uint256,uint16,uint16,uint256,uint256,uint256,uint256,uint256,bool)';
 export const MARKET_PARAMS_TUPLE_SIG = '(address,address,address,address,uint256)';

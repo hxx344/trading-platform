@@ -832,3 +832,12 @@ Morpho 开仓以实际预算变化计本金，减仓分别记录撤押量与实�
 本次发布前的主线正式版为 `v0.222.0`，该版本的 Apyx 与本轮审计基线一致。回退前完成上述待核事项，再通过系统更新或 `install.sh --version v0.222.0` 恢复平台。
 
 [跨仓验证与独立审查记录](reviews/2026-12-08-apyx-cow-morpho-recovery.md)
+
+## 18 历史插针回测参数适配与实时净值护栏推荐（R3）
+
+基于 2026-07-30 至 2026-12-08 以太坊主网（Chainlink 839 轮 Capped CR、Curve `apxUSD/USDC` 与 `apyUSD/apxUSD` 全量成交、Morpho 两池小时流动性与利率）及 Binance `STRCUSDT` 1 分钟 K 线与资金费率回测，在严守全部既有风控门禁（跨边隔离 `minSellPrice > maxBuyPrice`、冷钱包卖单显式授权、LTV/急跌/流动性/高息拦截）的前提下，校准以下默认参数与前端护栏推荐：
+
+- **Morpho 循环贷 `apyUSD/USDC`**：保持 `minDiscountPct = 8.0%`（4% 硬下界不变）、`minMorphoAvailableUsdc = 100,000`、`maxMorphoBorrowApyPct = 30%` 与休市 LTV 钳制不变；默认回归退出线 `targetExitCrRatioPct` 由 `96.5%` 上调至 `97.5%`。
+- **Morpho 循环贷 `apyUSD/apxUSD`（零 STRC 池）**：新增按市场区分的策略预设（`FLASH_LOOP_MARKET_DEFAULTS`）与下界（`apyusd-apxusd` 允许 `minDiscountPct` 下探至 `3.0%`，预设 `3.5% / 98.5% / enableBinanceHedge=false`；`apyusd-usdc` 仍严守 `4.0%` 下界）。页面切换市场时仅同步未自定义的默认值，并提供「应用当前市场推荐」一键按钮。
+- **链上静态护栏默认值与实时净值推荐**：将 `DEFAULT_FLASH_LOOP_GUARD_CONFIG` / `DEFAULT_FLASH_LOOP_GUARD_DRAFT` 从过时的 `$1.02 / $1.05 / $0.80` 更新为贴合当前主网净值（`vaultRate ≈ 1.4713`、`CR ≈ 0.9112`）的 `$1.26 / $1.28 / $1.00`（`apyusd-apxusd` 对应 `1.43 / 1.44 / 1.15` apxUSD）；将 CoW v3 默认副标的护栏从 `$1.20 / $1.22` 更新为 `$1.26 / $1.28`（仍保持 `allowSellOrders=false`、`allowSecondarySellOrders=false` 冷钱包显式开启）。部署台与 Owner 操作台均新增「按当前净值推荐护栏」/「按当前 CR/净值推荐护栏」，始终满足跨边隔离且不静默覆盖用户已填护栏。
+- **影响面与回滚**：不改数据库表结构，不新增配置键，不影响已持久化的 SQLite 配置与已部署合约状态（已部署金库须由冷钱包 Owner 在操作台签署 `setGuardConfig` 生效）。回滚版本为 `v0.223.1`。

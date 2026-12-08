@@ -7,6 +7,7 @@ import {
   APYX_MORPHO_APY_APX_MARKET_PARAMS,
   APYX_MORPHO_MARKET_PARAMS,
   DEFAULT_FLASH_LOOP_GUARD_CONFIG,
+  defaultFlashLoopGuardConfigForMarket,
   MORPHO_LOOP_NOT_AUTHORIZED_SELECTOR,
   MORPHO_LOOP_POSITION_ADJUSTED_TOPIC,
   MORPHO_LOOP_UINT256_MAX,
@@ -434,10 +435,10 @@ test('flash-loop-codec：解码 getState(23字/736B)/getPositionState(9字)/getM
   assert.equal(decodedState.owner, OWNER_ADDR);
   assert.equal(decodedState.operator, OP_ADDR);
   assert.equal(decodedState.marketId, FLASH_LOOP_CONTRACTS.morphoApyUsdcMarketId.toLowerCase());
-  // 贴合 apyUSD 现实净值的 v2 默认护栏
-  assert.equal(decodedState.maxBuyPrice, 102_000_000n);
-  assert.equal(decodedState.minSellPrice, 105_000_000n);
-  assert.equal(decodedState.emergencyMinSellPrice, 80_000_000n);
+  // 贴合当前主网 apyUSD 净值的 v2 默认护栏
+  assert.equal(decodedState.maxBuyPrice, 126_000_000n);
+  assert.equal(decodedState.minSellPrice, 128_000_000n);
+  assert.equal(decodedState.emergencyMinSellPrice, 100_000_000n);
   assert.equal(decodedState.maxLtvBps, 6800);
   assert.equal(decodedState.emergencyLtvBps, 7500);
   assert.equal(decodedState.maxDebtIncreasePerTx, 25_000_000_000n);
@@ -1096,14 +1097,27 @@ test('R3 回归 [P1-7 / P3-1]：18d apyusd-apxusd 护栏默认缩放与描述格
 
   // 2) P1-7：parseFlashLoopGuardConfigInput 按 loanDecimals 缩放缺省债务/本金上限默认值
   const d18 = parseFlashLoopGuardConfigInput({}, MORPHO_APY_USDC_LLTV_18, 18);
-  assert.equal(d18.maxBuyPrice, 102_000_000n);
-  assert.equal(d18.minSellPrice, 105_000_000n);
-  assert.equal(d18.emergencyMinSellPrice, 80_000_000n);
+  assert.equal(d18.maxBuyPrice, 126_000_000n);
+  assert.equal(d18.minSellPrice, 128_000_000n);
+  assert.equal(d18.emergencyMinSellPrice, 100_000_000n);
   assert.equal(d18.maxTotalDebt, 50_000n * 10n ** 18n);
   assert.equal(d18.maxDebtIncreasePerTx, 25_000n * 10n ** 18n);
   assert.equal(d18.maxEquityPerTx, 20_000n * 10n ** 18n);
   assert.equal(d18.maxEquityTopUpPerTx, 2_000n * 10n ** 18n);
   assert.equal(d18.maxBribeWei, 0n);
+
+  // 按市场默认静态护栏：apyusd-apxusd 使用 1.43/1.44/1.15 并自动缩放 18d 负债上限
+  const mUsdc = defaultFlashLoopGuardConfigForMarket('apyusd-usdc');
+  assert.equal(mUsdc.maxBuyPrice, 126_000_000n);
+  assert.equal(mUsdc.minSellPrice, 128_000_000n);
+  assert.equal(mUsdc.emergencyMinSellPrice, 100_000_000n);
+  assert.equal(mUsdc.maxTotalDebt, 50_000n * 1_000_000n);
+  const mApx = defaultFlashLoopGuardConfigForMarket('apyusd-apxusd');
+  assert.equal(mApx.maxBuyPrice, 143_000_000n);
+  assert.equal(mApx.minSellPrice, 144_000_000n);
+  assert.equal(mApx.emergencyMinSellPrice, 115_000_000n);
+  assert.equal(mApx.maxTotalDebt, 50_000n * 10n ** 18n);
+  assert.ok(mApx.minSellPrice > mApx.maxBuyPrice && mApx.emergencyMinSellPrice <= mApx.minSellPrice);
 
   // 部分字段缺省时，maxDebtIncreasePerTx 随 18d maxTotalDebt 正确夹紧而非回退到 6d 常量
   const partial18 = parseFlashLoopGuardConfigInput(

@@ -47,6 +47,8 @@ import {
   fmtUsdPrice,
 } from './apyx-form.ts';
 import {
+  applyFlashLoopMarketPresetToDraft,
+  applyFlashLoopMarketSwitchToDraft,
   APYX_FLASH_LOOP_BASE,
   computeRemainingShortQty,
   computeRouteSlippageBps,
@@ -63,6 +65,7 @@ import {
   FLASH_LOOP_STATUS_TONES,
   FLASH_LOOP_SUBMIT_LABELS,
   FLASH_LOOP_TX_KIND_LABELS,
+  getFlashLoopMinDiscountMin,
   FLASH_LOOP_TX_STATUS_LABELS,
   FLASH_LOOP_TX_STATUS_TONES,
   FLASH_LOOP_WATCHER_LABELS,
@@ -1392,6 +1395,18 @@ export function ApyxFlashLoopTab({
               放弃修改
             </button>
           ) : null}
+          <button
+            type="button"
+            className="apyx-seg-btn"
+            disabled={busy !== null}
+            onClick={() => setDraftState(prev => ({
+              ...prev,
+              dirty: true,
+              draft: applyFlashLoopMarketPresetToDraft(prev.draft),
+            }))}
+          >
+            应用当前市场推荐
+          </button>
           <button type="button" className="button primary" disabled={busy !== null || !draftState.dirty} onClick={() => void handleSaveConfig()}>
             <Save size={14} aria-hidden="true" /> {busy === 'fl-config' ? '保存中…' : '保存参数'}
           </button>
@@ -1431,13 +1446,23 @@ export function ApyxFlashLoopTab({
         </label>
         <div className="apyx-field">
           <label>目标 Morpho 市场</label>
-          <select value={draftState.draft.marketKey} onChange={e => mutateDraft({ marketKey: e.target.value as FlashLoopMarketKey })}>
+          <select
+            value={draftState.draft.marketKey}
+            onChange={e => {
+              const nextMarket = e.target.value as FlashLoopMarketKey;
+              setDraftState(prev => ({
+                ...prev,
+                dirty: true,
+                draft: applyFlashLoopMarketSwitchToDraft(prev.draft, nextMarket),
+              }));
+            }}
+          >
             {(Object.keys(FLASH_LOOP_MARKET_LABELS) as FlashLoopMarketKey[]).map(k => (
               <option key={k} value={k}>{FLASH_LOOP_MARKET_LABELS[k]}</option>
             ))}
           </select>
         </div>
-        {draftField('minDiscountPct', '开仓最低折价（%，4–40）')}
+        {draftField('minDiscountPct', `开仓最低折价（%，${getFlashLoopMinDiscountMin(draftState.draft.marketKey)}–40）`)}
         {draftField('maxDiscountPct', '防接飞刀最高折价上限（%，8–60，须高于触发线）')}
         {draftField('crDropStepPct', 'CR 单次骤降熔断步长（%，0.5–20）')}
         {draftField('minCappedCr', '最低允许官方 Capped CR（0.50–0.99）')}

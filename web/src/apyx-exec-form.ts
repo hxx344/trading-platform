@@ -561,11 +561,71 @@ export const DEFAULT_VAULT_V3_GUARD_DRAFT: VaultGuardDraft = {
   maxOrderDuration: '600',
   allowSellOrders: false,
   vaultVersion: 3,
-  secondaryMaxBuyPrice: '1.20',
-  secondaryMinSellPrice: '1.22',
+  secondaryMaxBuyPrice: '1.26',
+  secondaryMinSellPrice: '1.28',
   allowSecondarySellOrders: false,
   maxProtocolFeeUnits: '100',
 };
+
+/**
+ * 按实时保守锚 CR 与 apyUSD vaultRate 推算 CoW / Kyber 金库静态护栏：
+ * - apxUSD：买 ≤ 0.945×CR，卖 ≥ max(买+0.02, 0.965×CR)（如 CR=0.911 → 0.86/0.88；CR=1.00 → 0.95/0.97）；
+ * - apyUSD (v3)：按 fullNav = CR × vaultRate 推算买 ≤ 0.94×fullNav，卖 ≥ max(买+0.02, 0.955×fullNav)；
+ * - 始终严守 minSellPrice > maxBuyPrice，且不静默开启 allowSellOrders / allowSecondarySellOrders。
+ */
+export function recommendCowVaultGuardDraft(input: {
+  vaultVersion?: 2 | 3;
+  anchorCr?: number | null;
+  apyVaultRate?: number | null;
+  base?: Partial<VaultGuardDraft>;
+}): VaultGuardDraft {
+  const isV3 = input.vaultVersion === 3 || input.base?.vaultVersion === 3;
+  const fallback = isV3 ? DEFAULT_VAULT_V3_GUARD_DRAFT : DEFAULT_VAULT_GUARD_DRAFT;
+  const clamp2 = (v: number, lo: number, hi: number): number => Math.round(Math.min(hi, Math.max(lo, v)) * 100) / 100;
+  const fmt2 = (n: number): string => (Math.round(n * 100) / 100).toFixed(2);
+
+  let maxBuyPrice = fallback.maxBuyPrice;
+  let minSellPrice = fallback.minSellPrice;
+  const cr = input.anchorCr;
+  if (typeof cr === 'number' && Number.isFinite(cr) && cr >= 0.15 && cr <= 1.2) {
+    const buy = clamp2(cr * 0.945, 0.10, 1.04);
+    const sell = clamp2(Math.max(buy + 0.02, cr * 0.965), Math.round((buy + 0.01) * 100) / 100, 1.20);
+    maxBuyPrice = fmt2(buy);
+    minSellPrice = fmt2(sell);
+  }
+
+  const out: VaultGuardDraft = {
+    ...fallback,
+    ...input.base,
+    maxBuyPrice,
+    minSellPrice,
+    allowSellOrders: input.base?.allowSellOrders ?? false,
+  };
+  if (!isV3) {
+    delete out.vaultVersion;
+    return out;
+  }
+
+  let secondaryMaxBuyPrice = DEFAULT_VAULT_V3_GUARD_DRAFT.secondaryMaxBuyPrice!;
+  let secondaryMinSellPrice = DEFAULT_VAULT_V3_GUARD_DRAFT.secondaryMinSellPrice!;
+  const vr = input.apyVaultRate;
+  if (typeof cr === 'number' && Number.isFinite(cr) && cr >= 0.15 && typeof vr === 'number' && Number.isFinite(vr) && vr >= 0.5) {
+    const fullNav = cr * vr;
+    if (Number.isFinite(fullNav) && fullNav >= 0.20) {
+      const secBuy = clamp2(fullNav * 0.94, 0.10, 2.99);
+      const secSell = clamp2(Math.max(secBuy + 0.02, fullNav * 0.955), Math.round((secBuy + 0.01) * 100) / 100, 3.50);
+      secondaryMaxBuyPrice = fmt2(secBuy);
+      secondaryMinSellPrice = fmt2(secSell);
+    }
+  }
+  return {
+    ...out,
+    vaultVersion: 3,
+    secondaryMaxBuyPrice,
+    secondaryMinSellPrice,
+    allowSecondarySellOrders: input.base?.allowSecondarySellOrders ?? false,
+  };
+}
 
 export function guardDraftFromVaultState(vault: ApyxOnchainVaultState | SerializedVaultGuardConfig | null | undefined): VaultGuardDraft {
   if (!vault) return { ...DEFAULT_VAULT_GUARD_DRAFT };
@@ -590,8 +650,8 @@ export function guardDraftFromVaultState(vault: ApyxOnchainVaultState | Serializ
   return {
     ...base,
     vaultVersion: 3,
-    secondaryMaxBuyPrice: secBuyRaw ? format1e8(secBuyRaw, 8) : '1.20',
-    secondaryMinSellPrice: secSellRaw ? format1e8(secSellRaw, 8) : '1.22',
+    secondaryMaxBuyPrice: secBuyRaw ? format1e8(secBuyRaw, 8) : DEFAULT_VAULT_V3_GUARD_DRAFT.secondaryMaxBuyPrice,
+    secondaryMinSellPrice: secSellRaw ? format1e8(secSellRaw, 8) : DEFAULT_VAULT_V3_GUARD_DRAFT.secondaryMinSellPrice,
     allowSecondarySellOrders: vault.allowSecondarySellOrders ?? false,
     maxProtocolFeeUnits: vault.maxProtocolFeeUnits !== null && vault.maxProtocolFeeUnits !== undefined ? String(vault.maxProtocolFeeUnits) : '100',
   };

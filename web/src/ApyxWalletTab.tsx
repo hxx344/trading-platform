@@ -59,6 +59,7 @@ const ApyxVaultDeployGuide = lazy(() => import('./ApyxVaultDeployPanel.tsx').the
 
 export interface ApyxWalletTabProps {
   state: ApyxExecStateView;
+  apyVaultRate?: number | null;
   liveError?: string | null;
   otherModuleOperators?: readonly (string | null | undefined)[];
   deploySession?: DeploySessionMemory;
@@ -70,6 +71,7 @@ export interface ApyxWalletTabProps {
 
 export function ApyxWalletTab({
   state,
+  apyVaultRate = null,
   liveError = null,
   otherModuleOperators = [],
   deploySession,
@@ -841,6 +843,8 @@ export function ApyxWalletTab({
                     if (last) void runAutoBind(last.result, last.profileFile);
                   }}
                   onSwitchToManualBind={switchFromDeployToManualBind}
+                  anchorCr={state.anchor.anchorCr}
+                  apyVaultRate={apyVaultRate}
                   onDeployed={applyDeployedVault}
                 />
                 <ApyxVaultDeployGuide kind="cow" />
@@ -1001,6 +1005,7 @@ export function ApyxWalletTab({
           binding={binding}
           liveError={liveError}
           state={state}
+          apyVaultRate={apyVaultRate}
           offlineEmergency={false}
           onOfflineEmergencyChange={setForceOfflineConsole}
           onRefresh={onRefresh}

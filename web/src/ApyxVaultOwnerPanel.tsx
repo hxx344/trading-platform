@@ -51,6 +51,7 @@ import {
   formatRawToken,
   guardDraftFromVaultState,
   isZeroEthAddress,
+  recommendCowVaultGuardDraft,
   shortHex,
   VAULT_OWNER_ACTIONS,
   vaultReadyChecklist,
@@ -90,6 +91,7 @@ import { Callout } from './StateViews.tsx';
 
 export interface ApyxVaultOwnerPanelProps {
   state: ApyxExecStateView;
+  apyVaultRate?: number | null;
   binding: VaultBinding | null;
   liveError: string | null;
   offlineEmergency?: boolean;
@@ -131,6 +133,7 @@ interface ReadOnlyVaultVerification {
 
 export function ApyxVaultOwnerPanel({
   state,
+  apyVaultRate = null,
   binding,
   liveError,
   offlineEmergency = false,
@@ -1453,6 +1456,18 @@ export function ApyxVaultOwnerPanel({
                   </button>
                 ) : null}
                 {v?.maxBuyPriceRaw ? <button type="button" className="button secondary" onClick={() => replaceAdvGuard(guardDraftFromVaultState(v))}>载入服务端快照护栏</button> : null}
+                <button
+                  type="button"
+                  className="button secondary"
+                  onClick={() => replaceAdvGuard(recommendCowVaultGuardDraft({
+                    vaultVersion: isV3Vault ? 3 : 2,
+                    anchorCr: state.anchor.anchorCr,
+                    apyVaultRate,
+                    base: advDraft.guard,
+                  }))}
+                >
+                  按当前 CR/净值推荐护栏
+                </button>
                 <button type="button" className="button secondary" onClick={() => replaceAdvGuard(isV3Vault ? DEFAULT_VAULT_V3_GUARD_DRAFT : DEFAULT_VAULT_GUARD_DRAFT)}>
                   {isV3Vault ? '使用 v3 默认护栏' : '使用默认护栏'}
                 </button>
@@ -1470,8 +1485,8 @@ export function ApyxVaultOwnerPanel({
                 </label>
               </div>
               {(isV3Vault || advDraft.guard.vaultVersion === 3) ? <>
-                <div className="apyx-field"><label htmlFor="apyx-ag-secbuy">apyUSD 最高买价（USD，禁用须买卖均填 0）</label><input id="apyx-ag-secbuy" type="text" value={advDraft.guard.secondaryMaxBuyPrice ?? '1.20'} onChange={e => updateAdvGuard({ vaultVersion: 3, secondaryMaxBuyPrice: e.target.value })} /></div>
-                <div className="apyx-field"><label htmlFor="apyx-ag-secsell">apyUSD 最低卖价（USD，禁用须买卖均填 0）</label><input id="apyx-ag-secsell" type="text" value={advDraft.guard.secondaryMinSellPrice ?? '1.22'} onChange={e => updateAdvGuard({ vaultVersion: 3, secondaryMinSellPrice: e.target.value })} /></div>
+                <div className="apyx-field"><label htmlFor="apyx-ag-secbuy">apyUSD 最高买价（USD，禁用须买卖均填 0）</label><input id="apyx-ag-secbuy" type="text" value={advDraft.guard.secondaryMaxBuyPrice ?? DEFAULT_VAULT_V3_GUARD_DRAFT.secondaryMaxBuyPrice} onChange={e => updateAdvGuard({ vaultVersion: 3, secondaryMaxBuyPrice: e.target.value })} /></div>
+                <div className="apyx-field"><label htmlFor="apyx-ag-secsell">apyUSD 最低卖价（USD，禁用须买卖均填 0）</label><input id="apyx-ag-secsell" type="text" value={advDraft.guard.secondaryMinSellPrice ?? DEFAULT_VAULT_V3_GUARD_DRAFT.secondaryMinSellPrice} onChange={e => updateAdvGuard({ vaultVersion: 3, secondaryMinSellPrice: e.target.value })} /></div>
                 <div className="apyx-field"><label htmlFor="apyx-ag-fee">Kyber 最高协议费（units/100k，100=0.10%）</label><input id="apyx-ag-fee" type="text" value={advDraft.guard.maxProtocolFeeUnits ?? '100'} onChange={e => updateAdvGuard({ vaultVersion: 3, maxProtocolFeeUnits: e.target.value })} /></div>
                 <div className="apyx-field">
                   <label>apyUSD 卖单开关</label>

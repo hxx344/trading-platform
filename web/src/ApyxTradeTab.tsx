@@ -1381,6 +1381,9 @@ export function ApyxTradeTab({ state, liveError, onRefresh, onCommit, onExpired 
               <input type="checkbox" checked={draft.apyUsdEnabled} onChange={e => mutateDraft(d => ({ ...d, apyUsdEnabled: e.target.checked }))} />
               <span>同步挂单 apyUSD/USDC（按 full NAV 定价）</span>
             </label>
+            {state.wallet.vault?.vaultVersion === 3 && state.wallet.vault.secondaryBaseMatches ? (
+              <small className="apyx-ref-foot">v3 金库已支持 apyUSD：同预算下接针效率更高，开启前请确认冷钱包护栏已贴合当前净值。</small>
+            ) : null}
           </div>
         </div>
         {draft.apyUsdEnabled ? (

@@ -497,7 +497,7 @@ test('observe mode: full 3-way route quote & simulated open/exit without real tx
 
     // Now simulate reversion -> auto deloop via Pendle V4 (apyUSD/apxUSD near fair vaultRate 1.45)
     nowMs += 120_000;
-    snap = makeSnapshot({ now: nowMs, cappedCr: 0.99, apxBuy: 0.97, apxSell: 0.965, apyInApx: 1.445 }); // 96.5*1.445/(0.99*1.45) = 97.14% >= 96.5%
+    snap = makeSnapshot({ now: nowMs, cappedCr: 0.99, apxBuy: 0.975, apxSell: 0.972, apyInApx: 1.448 }); // 97.2*1.448/(0.99*1.45) = 98.05% >= 97.5%
     ws.pushBlock(26_572_502);
 
     await waitFor(() => engine.stateView().activePositions.length === 0);
@@ -3490,7 +3490,7 @@ test('R3 Round-2 复审回归 [P1-A / P1-B / P1-C / P2-1]：refreshWalletOnchain
     debtUsdc: 4_000n * 1_000_000n,
     borrowShares: 3_600_000_000_000n,
   });
-  let snap = makeSnapshot({ now: nowMs, blockNumber: 26_580_010, cappedCr: 0.99, apxBuy: 0.97, apxSell: 0.968, apyInApx: 1.445 });
+  let snap = makeSnapshot({ now: nowMs, blockNumber: 26_580_010, cappedCr: 0.99, apxBuy: 0.975, apxSell: 0.972, apyInApx: 1.448 });
   const binanceState: FakeBinanceState = { bid: '99.90', ask: '100.10', now: () => nowMs, shortQty: '0', longQty: '0', openOrders: [], placed: [] };
   const builderCalls: Array<{ url: string; method: string; sig: string | null; body: Record<string, unknown> }> = [];
   let onEstimateGasHook: (() => Promise<void> | void) | null = null;
@@ -3671,7 +3671,7 @@ test('R3 Round-2 复审回归 [P1-A / P1-B / P1-C / P2-1]：refreshWalletOnchain
       stopDone = true;
     };
     chain.blockNumber = 26_580_014;
-    snap = makeSnapshot({ now: nowMs, blockNumber: 26_580_014, cappedCr: 0.99, apxBuy: 0.97, apxSell: 0.968, apyInApx: 1.445 });
+    snap = makeSnapshot({ now: nowMs, blockNumber: 26_580_014, cappedCr: 0.99, apxBuy: 0.975, apxSell: 0.972, apyInApx: 1.448 });
     ws.pushBlock(26_580_014);
     await waitFor(() => stopDone && engine.stateView().status === 'stopped');
     await new Promise(r => setTimeout(r, 25));

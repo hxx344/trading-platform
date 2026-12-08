@@ -186,6 +186,11 @@ export interface FlashLoopConfig {
 
 export const FLASH_LOOP_CONFIG_BOUNDS = {
   minDiscountPct: { min: 4, max: 40 },
+  /** apyUSD/apxUSD 零 STRC 池仅含纯汇率折价（历史最大 6.92%），允许最低折价下探至 3%；apyUSD/USDC 仍严守 4%。 */
+  minDiscountPctByMarket: {
+    'apyusd-usdc': 4,
+    'apyusd-apxusd': 3,
+  } as Readonly<Record<FlashLoopMarketKey, number>>,
   maxDiscountPct: { min: 8, max: 60 },
   crDropStepPct: { min: 0.5, max: 20 },
   minCappedCr: { min: 0.5, max: 0.99 },
@@ -214,13 +219,47 @@ export const FLASH_LOOP_CONFIG_BOUNDS = {
   maxConsecutiveReverts: { min: 1, max: 10 },
 } as const;
 
+/** 按 Morpho 市场区分的推荐策略初值（依据 2026-07~12 主网实盘插针回测校准；不改变既有 SQLite 已保存配置）。 */
+export const FLASH_LOOP_MARKET_DEFAULTS: Readonly<Record<
+  FlashLoopMarketKey,
+  Pick<FlashLoopConfig, 'minDiscountPct' | 'targetExitCrRatioPct' | 'enableBinanceHedge'>
+>> = {
+  'apyusd-usdc': {
+    minDiscountPct: 8.0,
+    targetExitCrRatioPct: 97.5,
+    enableBinanceHedge: true,
+  },
+  'apyusd-apxusd': {
+    minDiscountPct: 3.5,
+    targetExitCrRatioPct: 98.5,
+    enableBinanceHedge: false,
+  },
+};
+
+export function getFlashLoopMinDiscountMin(marketKey: FlashLoopMarketKey): number {
+  return FLASH_LOOP_CONFIG_BOUNDS.minDiscountPctByMarket[marketKey] ?? FLASH_LOOP_CONFIG_BOUNDS.minDiscountPct.min;
+}
+
+export function getDefaultFlashLoopConfigForMarket(marketKey: FlashLoopMarketKey): FlashLoopConfig {
+  const preset = FLASH_LOOP_MARKET_DEFAULTS[marketKey] ?? FLASH_LOOP_MARKET_DEFAULTS['apyusd-usdc'];
+  return {
+    ...DEFAULT_FLASH_LOOP_CONFIG,
+    builderEndpoints: [...DEFAULT_FLASH_LOOP_CONFIG.builderEndpoints],
+    rpcUrls: [...DEFAULT_FLASH_LOOP_CONFIG.rpcUrls],
+    marketKey,
+    minDiscountPct: preset.minDiscountPct,
+    targetExitCrRatioPct: preset.targetExitCrRatioPct,
+    enableBinanceHedge: preset.enableBinanceHedge,
+  };
+}
+
 export const DEFAULT_FLASH_LOOP_CONFIG: FlashLoopConfig = {
   enabled: false,
   minDiscountPct: 8.0,
   maxDiscountPct: 22.0,
   crDropStepPct: 5.0,
   minCappedCr: 0.8,
-  targetExitCrRatioPct: 96.5,
+  targetExitCrRatioPct: 97.5,
   equityPerTradeUsdc: 2_000,
   maxTotalDebtUsdc: 50_000,
   targetSafeLtvPct: 65,
@@ -383,7 +422,14 @@ export function validateFlashLoopConfig(raw: unknown, options?: ValidateFlashLoo
 
   const B = FLASH_LOOP_CONFIG_BOUNDS;
   const D = DEFAULT_FLASH_LOOP_CONFIG;
-  const minDiscountPct = roundTo(finiteInRange(obj.minDiscountPct, B.minDiscountPct.min, B.minDiscountPct.max, '最低折价触发线(%)'), 100);
+  const rawMarketKey = obj.marketKey === undefined ? D.marketKey : obj.marketKey;
+  if (typeof rawMarketKey !== 'string' || !VALID_MARKET_KEYS.has(rawMarketKey as FlashLoopMarketKey)) {
+    throw new ContractError(400, 'invalid_config', 'marketKey 须为 apyusd-usdc 或 apyusd-apxusd');
+  }
+  const marketKey = rawMarketKey as FlashLoopMarketKey;
+
+  const minDiscountMin = getFlashLoopMinDiscountMin(marketKey);
+  const minDiscountPct = roundTo(finiteInRange(obj.minDiscountPct, minDiscountMin, B.minDiscountPct.max, '最低折价触发线(%)'), 100);
   const rawMaxDiscount = obj.maxDiscountPct === undefined
     ? Math.min(B.maxDiscountPct.max, Math.max(D.maxDiscountPct, roundTo(minDiscountPct + 5, 100)))
     : obj.maxDiscountPct;
@@ -434,12 +480,6 @@ export function validateFlashLoopConfig(raw: unknown, options?: ValidateFlashLoo
   if (exitMaxBorrowApyPct < maxMorphoBorrowApyPct) {
     throw new ContractError(400, 'invalid_config', `高利率退出阈值 exitMaxBorrowApyPct（${exitMaxBorrowApyPct}%）不能低于新开仓利率上限 maxMorphoBorrowApyPct（${maxMorphoBorrowApyPct}%）`);
   }
-
-  const rawMarketKey = obj.marketKey === undefined ? D.marketKey : obj.marketKey;
-  if (typeof rawMarketKey !== 'string' || !VALID_MARKET_KEYS.has(rawMarketKey as FlashLoopMarketKey)) {
-    throw new ContractError(400, 'invalid_config', 'marketKey 须为 apyusd-usdc 或 apyusd-apxusd');
-  }
-  const marketKey = rawMarketKey as FlashLoopMarketKey;
 
   if (typeof obj.routerPreference !== 'string' || !VALID_ROUTER_PREFERENCES.has(obj.routerPreference as FlashLoopRouterPreference)) {
     throw new ContractError(400, 'invalid_config', 'routerPreference 须为 auto / paraswap / pendle / curve_ng / adapter（通用无特征金库仅执行白名单路由器，Direct 仅作链上只读参考）');

@@ -55,6 +55,7 @@ import {
   DEFAULT_FLASH_LOOP_CONFIG,
   findFlashLoopMarketById,
   FLASH_LOOP_CONTRACTS,
+  getDefaultFlashLoopConfigForMarket,
   getFlashLoopMarket,
   planFlashLoopSizing,
   sanitizeFlashLoopError,
@@ -143,6 +144,7 @@ test('validateFlashLoopConfig：默认配置合法，且严守全部硬边界与
   const valid = validateFlashLoopConfig(DEFAULT_FLASH_LOOP_CONFIG);
   assert.equal(valid.enabled, false);
   assert.equal(valid.minDiscountPct, 8);
+  assert.equal(valid.targetExitCrRatioPct, 97.5);
   assert.equal(valid.targetSafeLtvPct, 65);
   assert.equal(valid.emergencyDeLoopLtvPct, 78);
   assert.equal(valid.submitMode, 'bundle');
@@ -153,9 +155,23 @@ test('validateFlashLoopConfig：默认配置合法，且严守全部硬边界与
   assert.equal('wsRpcUrl' in DEFAULT_FLASH_LOOP_CONFIG, false);
   assert.throws(() => validateFlashLoopConfig({ ...DEFAULT_FLASH_LOOP_CONFIG, extra: 1 }), /未知配置字段/);
   assert.throws(() => validateFlashLoopConfig({ ...DEFAULT_FLASH_LOOP_CONFIG, wsRpcUrl: 'wss://eth.example.com/key' }), /未知配置字段/);
-  // 折价越界拒绝
+  // 折价越界拒绝（apyusd-usdc 严守 4% 下限；apyusd-apxusd 零 STRC 池下探至 3%）
   assert.throws(() => validateFlashLoopConfig({ ...DEFAULT_FLASH_LOOP_CONFIG, minDiscountPct: 3.9 }), /最低折价/);
+  assert.throws(() => validateFlashLoopConfig({ ...DEFAULT_FLASH_LOOP_CONFIG, minDiscountPct: 3.5 }), /最低折价/);
   assert.throws(() => validateFlashLoopConfig({ ...DEFAULT_FLASH_LOOP_CONFIG, minDiscountPct: 40.1 }), /最低折价/);
+  const apxMarketDefault = validateFlashLoopConfig(getDefaultFlashLoopConfigForMarket('apyusd-apxusd'));
+  assert.equal(apxMarketDefault.marketKey, 'apyusd-apxusd');
+  assert.equal(apxMarketDefault.minDiscountPct, 3.5);
+  assert.equal(apxMarketDefault.targetExitCrRatioPct, 98.5);
+  assert.equal(apxMarketDefault.enableBinanceHedge, false);
+  assert.equal(
+    validateFlashLoopConfig({ ...apxMarketDefault, minDiscountPct: 3.0 }).minDiscountPct,
+    3,
+  );
+  assert.throws(
+    () => validateFlashLoopConfig({ ...apxMarketDefault, minDiscountPct: 2.9 }),
+    /最低折价/,
+  );
   // 退出比率必须严格高于开仓上限 (100 - minDiscountPct)
   assert.throws(
     () => validateFlashLoopConfig({ ...DEFAULT_FLASH_LOOP_CONFIG, minDiscountPct: 10, targetExitCrRatioPct: 90 }),

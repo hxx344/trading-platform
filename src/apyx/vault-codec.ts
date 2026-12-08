@@ -143,8 +143,8 @@ export const DEFAULT_VAULT_GUARD_CONFIG_V3: VaultGuardConfigV3 = {
   minSellPrice: 94_000_000n,
   maxOrderDuration: 600,
   allowSellOrders: false,
-  secondaryMaxBuyPrice: 120_000_000n,
-  secondaryMinSellPrice: 122_000_000n,
+  secondaryMaxBuyPrice: 126_000_000n,
+  secondaryMinSellPrice: 128_000_000n,
   allowSecondarySellOrders: false,
   maxProtocolFeeUnits: 100,
 };

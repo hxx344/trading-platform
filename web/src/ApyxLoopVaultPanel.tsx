@@ -91,6 +91,7 @@ import {
   parseFlashLoopProfileJson,
   rawToBigInt,
   rawToString,
+  recommendFlashLoopGuardDraft,
   resolveKnownEscapeRouterLabel,
   resolveOwnerDeLoopLowFloorAck,
   shortHex,
@@ -790,6 +791,8 @@ function FlashLoopBindSection({
             onRegenerateOperatorKey={handleRegenerateDeployKey}
             customKeyMode={deployCustomKeyMode}
             onCustomKeyModeChange={setDeployCustomKeyMode}
+            morphoOraclePrice={state.morpho.oraclePrice}
+            morphoOracleMarketKey={state.morpho.marketKey ?? state.config.marketKey ?? 'apyusd-usdc'}
             rpcUrl={deployRpcUrl}
             onRpcUrlChange={setDeployRpcUrl}
             wsRpcUrl={deployWsRpcUrl}
@@ -3691,10 +3694,28 @@ function FlashLoopOwnerConsole({
                       disabled={busy !== null}
                       onClick={() => {
                         setAdvGuardSelected(true);
-                        updateAdvDraft(prev => ({ ...prev, guard: { ...DEFAULT_FLASH_LOOP_GUARD_DRAFT } }));
+                        const loanAddr = advDraft.marketLoanToken.trim().toLowerCase();
+                        const targetMarketKey = advDraft.action === 'setMarket'
+                          ? (loanAddr === APYX_CONTRACTS.apxUsd.toLowerCase()
+                            ? 'apyusd-apxusd'
+                            : loanAddr === APYX_CONTRACTS.usdc.toLowerCase()
+                              ? 'apyusd-usdc'
+                              : pinnedMarket.key)
+                          : pinnedMarket.key;
+                        const liveMarketKey = independentSnap
+                          ? pinnedMarket.key
+                          : (state.morpho.marketKey ?? state.config.marketKey ?? 'apyusd-usdc');
+                        const liveRef = independentSnap
+                          ? morphoOraclePriceToNumber(independentSnap.onchainPosition.oraclePrice, effectiveLoanDecimals)
+                          : state.morpho.oraclePrice;
+                        const refForTarget = targetMarketKey === liveMarketKey ? liveRef : null;
+                        updateAdvDraft(prev => ({
+                          ...prev,
+                          guard: recommendFlashLoopGuardDraft(refForTarget, targetMarketKey, prev.guard),
+                        }));
                       }}
                     >
-                      使用推荐默认
+                      按当前净值推荐护栏
                     </button>
                   </div>
                 </div>

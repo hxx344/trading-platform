@@ -12,7 +12,7 @@ import {
   APYX_CONTRACTS, COW_CONTRACTS, COW_MAINNET_DOMAIN_SEPARATOR_HEX, KYBER_DSLO_CONTRACTS, KYBER_DSLO_DOMAIN_SEPARATOR_HEX,
 } from '../src/apyx/contracts.ts';
 import { FLASH_LOOP_CONTRACTS, FLASH_LOOP_MARKETS } from '../src/apyx/flash-loop-types.ts';
-import { DEFAULT_VAULT_V3_GUARD_DRAFT, parseVaultProfileJson, validateVaultGuardDraft } from '../web/src/apyx-exec-form.ts';
+import { DEFAULT_VAULT_V3_GUARD_DRAFT, parseVaultProfileJson, recommendCowVaultGuardDraft, validateVaultGuardDraft } from '../web/src/apyx-exec-form.ts';
 import { DEFAULT_FLASH_LOOP_GUARD_DRAFT, parseFlashLoopProfileJson, validateFlashLoopGuardDraft } from '../web/src/apyx-flash-loop-form.ts';
 import {
   AUTO_BIND_RETRY_DELAYS_MS, VAULT_DEPLOY_CONSTRUCTOR_TYPES, buildCowDeployPlan, buildDeployedProfile, buildLoopDeployPlan, checkDeployedCode,
@@ -112,9 +112,31 @@ test('CoW 金库构造参数：协议与币对取平台常量，Kyber 与 apyUSD
   assert.equal(g[1], 94_000_000n);
   assert.equal(g[2], 600n);
   assert.equal(g[3], false);
-  assert.equal(g[4], 120_000_000n);
-  assert.equal(g[5], 122_000_000n);
+  assert.equal(g[4], 126_000_000n);
+  assert.equal(g[5], 128_000_000n);
   assert.equal(g[7], 100n);
+
+  // 按实时 CR / vaultRate 推荐 CoW v3 护栏：严守跨边隔离且绝不静默打开卖单开关
+  const recLowCr = recommendCowVaultGuardDraft({ vaultVersion: 3, anchorCr: 0.9112, apyVaultRate: 1.4713 });
+  assert.equal(recLowCr.maxBuyPrice, '0.86');
+  assert.equal(recLowCr.minSellPrice, '0.88');
+  assert.equal(recLowCr.secondaryMaxBuyPrice, '1.26');
+  assert.equal(recLowCr.secondaryMinSellPrice, '1.28');
+  assert.equal(recLowCr.allowSellOrders, false);
+  assert.equal(recLowCr.allowSecondarySellOrders, false);
+  assert.equal(validateVaultGuardDraft({ ...recLowCr, allowSellOrders: true, allowSecondarySellOrders: true }).ok, true);
+
+  const recHighCr = recommendCowVaultGuardDraft({ vaultVersion: 3, anchorCr: 1.0, apyVaultRate: 1.4713 });
+  assert.equal(recHighCr.maxBuyPrice, '0.95');
+  assert.equal(recHighCr.minSellPrice, '0.97');
+  assert.equal(recHighCr.secondaryMaxBuyPrice, '1.38');
+  assert.equal(recHighCr.secondaryMinSellPrice, '1.41');
+  assert.equal(validateVaultGuardDraft({ ...recHighCr, allowSellOrders: true, allowSecondarySellOrders: true }).ok, true);
+
+  const recFallback = recommendCowVaultGuardDraft({ vaultVersion: 3, anchorCr: null, apyVaultRate: null });
+  assert.equal(recFallback.secondaryMaxBuyPrice, '1.26');
+  assert.equal(recFallback.secondaryMinSellPrice, '1.28');
+  assert.equal(validateVaultGuardDraft(recFallback).ok, true);
 
   // 关闭 Kyber 与 apyUSD：对应地址、域分隔符、副标的护栏与费率全部归零
   const off = buildCowDeployPlan(artifact, {

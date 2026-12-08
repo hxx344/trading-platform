@@ -44,6 +44,8 @@ import {
   type FlashLoopVaultBinding,
 } from '../web/src/apyx-flash-loop-binding.ts';
 import {
+  applyFlashLoopMarketPresetToDraft,
+  applyFlashLoopMarketSwitchToDraft,
   buildFlAddEquityBudgetRequest,
   buildFlOwnerDeLoopRequest,
   buildFlOwnerWithdrawCollateralRequest,
@@ -61,8 +63,10 @@ import {
   createIndependentSnapshotController,
   CURVE_ROUTER_NG_ADDRESS,
   DEFAULT_FLASH_LOOP_GUARD_DRAFT,
+  defaultFlashLoopGuardDraftForMarket,
   evaluateOwnerDeLoopOracleFloor,
   FLASH_LOOP_GUARD_UI_BOUNDS,
+  recommendFlashLoopGuardDraft,
   FLASH_LOOP_OWNER_ACTIONS,
   flashLoopConfigToDraft,
   flashLoopDeLoopBlocker,
@@ -380,15 +384,15 @@ test('金库静态 GuardConfig 护栏常数收窄至合理单价区间且跨边�
   assert.equal(validateFlashLoopGuardDraft({ ...DEFAULT_FLASH_LOOP_GUARD_DRAFT, maxLtvBps: '6800', emergencyLtvBps: '8600' }).ok, false);
   // emergencyMinSellPrice === minSellPrice 时允许 0 或 [maxLtvBps, lltv)
   assert.equal(
-    validateFlashLoopGuardDraft({ ...DEFAULT_FLASH_LOOP_GUARD_DRAFT, emergencyMinSellPrice: '1.05', emergencyLtvBps: '0' }).ok,
+    validateFlashLoopGuardDraft({ ...DEFAULT_FLASH_LOOP_GUARD_DRAFT, emergencyMinSellPrice: DEFAULT_FLASH_LOOP_GUARD_DRAFT.minSellPrice, emergencyLtvBps: '0' }).ok,
     true,
   );
   assert.equal(
-    validateFlashLoopGuardDraft({ ...DEFAULT_FLASH_LOOP_GUARD_DRAFT, emergencyMinSellPrice: '1.05', emergencyLtvBps: '6799' }).ok,
+    validateFlashLoopGuardDraft({ ...DEFAULT_FLASH_LOOP_GUARD_DRAFT, emergencyMinSellPrice: DEFAULT_FLASH_LOOP_GUARD_DRAFT.minSellPrice, emergencyLtvBps: '6799' }).ok,
     false,
   );
   assert.equal(
-    validateFlashLoopGuardDraft({ ...DEFAULT_FLASH_LOOP_GUARD_DRAFT, emergencyMinSellPrice: '1.05', emergencyLtvBps: '6800' }).ok,
+    validateFlashLoopGuardDraft({ ...DEFAULT_FLASH_LOOP_GUARD_DRAFT, emergencyMinSellPrice: DEFAULT_FLASH_LOOP_GUARD_DRAFT.minSellPrice, emergencyLtvBps: '6800' }).ok,
     true,
   );
 
@@ -403,6 +407,48 @@ test('金库静态 GuardConfig 护栏常数收窄至合理单价区间且跨边�
   );
   assert.match(flashLoopGuardSummary(serializeFlashLoopGuardConfig(DEFAULT_FLASH_LOOP_GUARD_CONFIG)), /LTV ≤ 68%/);
   assert.match(flashLoopGuardSummary(serializeFlashLoopGuardConfig(DEFAULT_FLASH_LOOP_GUARD_CONFIG)), /紧急 LTV 75%/);
+  assert.match(flashLoopGuardSummary(null), /\$1\.26.*\$1\.28.*\$1\.00/);
+
+  // 实时净值推荐护栏：满足跨边隔离、通过前端校验，极端参考价与缺失值均安全回退
+  const recUsdc = recommendFlashLoopGuardDraft(1.3407, 'apyusd-usdc');
+  assert.equal(recUsdc.maxBuyPrice, '1.26');
+  assert.equal(recUsdc.minSellPrice, '1.28');
+  assert.equal(recUsdc.emergencyMinSellPrice, '1.01');
+  assert.equal(validateFlashLoopGuardDraft(recUsdc, MORPHO_APY_USDC_LLTV_18, 6, { referencePrice: 1.3407 }).ok, true);
+
+  const recApx = recommendFlashLoopGuardDraft(1.4713, 'apyusd-apxusd');
+  assert.equal(recApx.maxBuyPrice, '1.43');
+  assert.equal(recApx.minSellPrice, '1.44');
+  assert.equal(recApx.emergencyMinSellPrice, '1.15');
+  assert.equal(validateFlashLoopGuardDraft(recApx, MORPHO_APY_USDC_LLTV_18, 18, { referencePrice: 1.4713 }).ok, true);
+
+  for (const edgeRef of [0.21, 4.99, null, Number.NaN, -1]) {
+    const rec = recommendFlashLoopGuardDraft(edgeRef, 'apyusd-usdc');
+    assert.ok(Number(rec.minSellPrice) > Number(rec.maxBuyPrice));
+    assert.ok(Number(rec.emergencyMinSellPrice) <= Number(rec.minSellPrice));
+    assert.equal(
+      validateFlashLoopGuardDraft(rec, MORPHO_APY_USDC_LLTV_18, 6, edgeRef && edgeRef > 0 ? { referencePrice: edgeRef } : {}).ok,
+      true,
+    );
+  }
+  assert.deepEqual(recommendFlashLoopGuardDraft(null, 'apyusd-apxusd'), defaultFlashLoopGuardDraftForMarket('apyusd-apxusd'));
+
+  // 市场切换自动联动未改动默认值，保留用户自定义字段；前端表单按市场校验折价下限
+  const baseDraft = flashLoopConfigToDraft(DEFAULT_FLASH_LOOP_CONFIG);
+  const switchedToApx = applyFlashLoopMarketSwitchToDraft(baseDraft, 'apyusd-apxusd');
+  assert.equal(switchedToApx.marketKey, 'apyusd-apxusd');
+  assert.equal(switchedToApx.minDiscountPct, '3.5');
+  assert.equal(switchedToApx.targetExitCrRatioPct, '98.5');
+  assert.equal(switchedToApx.enableBinanceHedge, false);
+  assert.equal(validateFlashLoopConfigDraft(switchedToApx).ok, true);
+  assert.equal(validateFlashLoopConfigDraft({ ...switchedToApx, minDiscountPct: '2.9' }).ok, false);
+  assert.equal(validateFlashLoopConfigDraft({ ...baseDraft, minDiscountPct: '3.5' }).ok, false);
+
+  const customDraft = { ...baseDraft, minDiscountPct: '11' };
+  const switchedCustom = applyFlashLoopMarketSwitchToDraft(customDraft, 'apyusd-apxusd');
+  assert.equal(switchedCustom.minDiscountPct, '11');
+  assert.equal(switchedCustom.targetExitCrRatioPct, '98.5');
+  assert.equal(applyFlashLoopMarketPresetToDraft(switchedCustom).minDiscountPct, '3.5');
 });
 
 test('防周末陈旧 CR 杠杆与健康因子预览与后端 computeRealAnchorLtvCapBps 精确一致', () => {

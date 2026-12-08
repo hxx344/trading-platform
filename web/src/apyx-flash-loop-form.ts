@@ -12,8 +12,11 @@ import {
   findFlashLoopMarketById,
   FLASH_LOOP_CONFIG_BOUNDS,
   FLASH_LOOP_CONTRACTS,
+  FLASH_LOOP_MARKET_DEFAULTS,
   FLASH_LOOP_MARKETS,
+  getDefaultFlashLoopConfigForMarket,
   getFlashLoopMarket,
+  getFlashLoopMinDiscountMin,
   MORPHO_APY_USDC_LLTV_18,
   MORPHO_APY_USDC_LLTV_BPS,
   validBuilderUrl,
@@ -780,12 +783,49 @@ function roundScale(value: number, scale: number): number {
   return Math.round(value * scale) / scale;
 }
 
+export function applyFlashLoopMarketSwitchToDraft(
+  draft: FlashLoopConfigDraft,
+  nextMarket: FlashLoopMarketKey,
+): FlashLoopConfigDraft {
+  const prevMarket: FlashLoopMarketKey = draft.marketKey === 'apyusd-apxusd' ? 'apyusd-apxusd' : 'apyusd-usdc';
+  if (prevMarket === nextMarket) return { ...draft, marketKey: nextMarket };
+  const prevPreset = FLASH_LOOP_MARKET_DEFAULTS[prevMarket];
+  const nextPreset = FLASH_LOOP_MARKET_DEFAULTS[nextMarket];
+  const sameNum = (raw: string, target: number): boolean => {
+    const n = Number(raw.trim());
+    return Number.isFinite(n) && Math.abs(n - target) < 1e-6;
+  };
+  return {
+    ...draft,
+    marketKey: nextMarket,
+    minDiscountPct: sameNum(draft.minDiscountPct, prevPreset.minDiscountPct) ? String(nextPreset.minDiscountPct) : draft.minDiscountPct,
+    targetExitCrRatioPct: sameNum(draft.targetExitCrRatioPct, prevPreset.targetExitCrRatioPct) ? String(nextPreset.targetExitCrRatioPct) : draft.targetExitCrRatioPct,
+    enableBinanceHedge: draft.enableBinanceHedge === prevPreset.enableBinanceHedge ? nextPreset.enableBinanceHedge : draft.enableBinanceHedge,
+  };
+}
+
+export function applyFlashLoopMarketPresetToDraft(
+  draft: FlashLoopConfigDraft,
+  marketKey: FlashLoopMarketKey = draft.marketKey === 'apyusd-apxusd' ? 'apyusd-apxusd' : 'apyusd-usdc',
+): FlashLoopConfigDraft {
+  const preset = FLASH_LOOP_MARKET_DEFAULTS[marketKey];
+  return {
+    ...draft,
+    marketKey,
+    minDiscountPct: String(preset.minDiscountPct),
+    targetExitCrRatioPct: String(preset.targetExitCrRatioPct),
+    enableBinanceHedge: preset.enableBinanceHedge,
+  };
+}
+
 export function validateFlashLoopConfigDraft(
   draft: FlashLoopConfigDraft,
 ): { ok: true; config: FlashLoopConfig } | { ok: false; error: string } {
   const B = FLASH_LOOP_CONFIG_BOUNDS;
+  const marketKey: FlashLoopMarketKey = draft.marketKey === 'apyusd-apxusd' ? 'apyusd-apxusd' : 'apyusd-usdc';
+  const minDiscountMin = getFlashLoopMinDiscountMin(marketKey);
 
-  const minDiscount = parseFiniteNum(draft.minDiscountPct, B.minDiscountPct.min, B.minDiscountPct.max, '最低折价触发线(%)');
+  const minDiscount = parseFiniteNum(draft.minDiscountPct, minDiscountMin, B.minDiscountPct.max, '最低折价触发线(%)');
   if (!minDiscount.ok) return minDiscount;
   const minDiscountPct = roundScale(minDiscount.value, 100);
 
@@ -1342,9 +1382,9 @@ export interface FlashLoopGuardDraft {
 }
 
 export const DEFAULT_FLASH_LOOP_GUARD_DRAFT: FlashLoopGuardDraft = {
-  maxBuyPrice: '1.02',
-  minSellPrice: '1.05',
-  emergencyMinSellPrice: '0.80',
+  maxBuyPrice: '1.26',
+  minSellPrice: '1.28',
+  emergencyMinSellPrice: '1.00',
   maxLtvBps: '6800',
   emergencyLtvBps: '7500',
   maxTotalDebt: '50000',
@@ -1354,6 +1394,82 @@ export const DEFAULT_FLASH_LOOP_GUARD_DRAFT: FlashLoopGuardDraft = {
   maxBribeEth: '0',
   allowOperatorDeLoop: true,
 };
+
+export const FLASH_LOOP_MARKET_GUARD_DRAFT_PRICES: Readonly<Record<
+  FlashLoopMarketKey,
+  Pick<FlashLoopGuardDraft, 'maxBuyPrice' | 'minSellPrice' | 'emergencyMinSellPrice'>
+>> = {
+  'apyusd-usdc': {
+    maxBuyPrice: '1.26',
+    minSellPrice: '1.28',
+    emergencyMinSellPrice: '1.00',
+  },
+  'apyusd-apxusd': {
+    maxBuyPrice: '1.43',
+    minSellPrice: '1.44',
+    emergencyMinSellPrice: '1.15',
+  },
+};
+
+export function defaultFlashLoopGuardDraftForMarket(
+  marketKey: FlashLoopMarketKey = 'apyusd-usdc',
+  base?: Partial<FlashLoopGuardDraft>,
+): FlashLoopGuardDraft {
+  const prices = FLASH_LOOP_MARKET_GUARD_DRAFT_PRICES[marketKey] ?? FLASH_LOOP_MARKET_GUARD_DRAFT_PRICES['apyusd-usdc'];
+  return {
+    ...DEFAULT_FLASH_LOOP_GUARD_DRAFT,
+    ...base,
+    ...prices,
+  };
+}
+
+function fmtPrice2(n: number): string {
+  return (Math.round(n * 100) / 100).toFixed(2);
+}
+
+/**
+ * 按实时预言机参考价（loan/apyUSD）推算贴合当前净值的静态护栏三价：
+ * - apyusd-usdc：买 ≤ 0.94×ref（覆盖 -8% 插针并留 2% 裕度），卖 ≥ max(买+0.02, 0.955×ref)（放行 97.5% 回归），紧急卖 ≥ 0.75×ref；
+ * - apyusd-apxusd：买 ≤ 0.972×ref（覆盖 -3.5% 纯汇率折价），卖 ≥ max(买+0.01, 0.979×ref)（放行 98.5% 回归），紧急卖 ≥ 0.78×ref；
+ * - 始终严守 minSellPrice > maxBuyPrice >= emergencyMinSellPrice，且落在前端合理边界与 [0.25x, 2.5x]（紧急 [0.15x, 2.5x]）内。
+ */
+export function recommendFlashLoopGuardDraft(
+  referencePrice: number | null | undefined,
+  marketKey: FlashLoopMarketKey = 'apyusd-usdc',
+  base?: Partial<FlashLoopGuardDraft>,
+): FlashLoopGuardDraft {
+  const fallback = defaultFlashLoopGuardDraftForMarket(marketKey, base);
+  if (typeof referencePrice !== 'number' || !Number.isFinite(referencePrice) || referencePrice <= 0) {
+    return fallback;
+  }
+  const b = FLASH_LOOP_GUARD_UI_BOUNDS;
+  const minBound = Math.max(Number(b.maxBuyPriceMinRaw) / 1e8, Math.ceil(referencePrice * b.referencePriceMinRatio * 100) / 100);
+  const maxBound = Math.min(Number(b.minSellPriceMaxRaw) / 1e8, Math.floor(referencePrice * b.referencePriceMaxRatio * 100) / 100);
+  if (!Number.isFinite(minBound) || !Number.isFinite(maxBound) || maxBound - minBound < 0.01) {
+    return fallback;
+  }
+  const isApx = marketKey === 'apyusd-apxusd';
+  const buyRatio = isApx ? 0.972 : 0.94;
+  const sellRatio = isApx ? 0.979 : 0.955;
+  const minGap = isApx ? 0.01 : 0.02;
+  const emgRatio = isApx ? 0.78 : 0.75;
+
+  const clamp2 = (v: number, lo: number, hi: number): number => Math.round(Math.min(hi, Math.max(lo, v)) * 100) / 100;
+  const maxBuy = clamp2(referencePrice * buyRatio, minBound, Math.round((maxBound - 0.01) * 100) / 100);
+  const minSell = clamp2(Math.max(maxBuy + minGap, referencePrice * sellRatio), Math.round((maxBuy + 0.01) * 100) / 100, maxBound);
+  const emgMinBound = Math.max(Number(b.emergencyMinSellPriceMinRaw) / 1e8, Math.ceil(referencePrice * b.referencePriceEmergencyMinRatio * 100) / 100);
+  const emgSell = emgMinBound <= minSell ? clamp2(referencePrice * emgRatio, emgMinBound, minSell) : minSell;
+
+  return {
+    ...DEFAULT_FLASH_LOOP_GUARD_DRAFT,
+    ...base,
+    maxBuyPrice: fmtPrice2(maxBuy),
+    minSellPrice: fmtPrice2(minSell),
+    emergencyMinSellPrice: fmtPrice2(emgSell),
+  };
+}
+
+export { FLASH_LOOP_MARKET_DEFAULTS, getDefaultFlashLoopConfigForMarket, getFlashLoopMinDiscountMin };
 
 export function guardDraftFromFlashLoopSerialized(
   cfg: SerializedFlashLoopGuardConfig | SerializedFlashLoopVaultState | null | undefined,
@@ -1555,7 +1671,7 @@ export function flashLoopGuardSummary(
   routes?: { paraswapAllowed?: boolean | null; pendleAllowed?: boolean | null; curveNgAllowed?: boolean | null; adapterAllowed?: boolean | null },
 ): string {
   if (!cfg) {
-    return '推荐 v2 静态护栏：买价 ≤ $1.02 · 卖价 ≥ $1.05 · 紧急卖价 ≥ $0.80 · LTV ≤ 68% · 紧急 LTV 75% · 总债 ≤ $50k · 单笔债增 ≤ $25k · 单笔本金 ≤ $20k · 单笔补债 ≤ $2k · 贿赂顶 0 ETH · 热钱包平仓 开';
+    return '推荐 v2 静态护栏：买价 ≤ $1.26 · 卖价 ≥ $1.28 · 紧急卖价 ≥ $1.00 · LTV ≤ 68% · 紧急 LTV 75% · 总债 ≤ $50k · 单笔债增 ≤ $25k · 单笔本金 ≤ $20k · 单笔补债 ≤ $2k · 贿赂顶 0 ETH · 热钱包平仓 开';
   }
   const loanDecimals = 'loanDecimals' in cfg && typeof cfg.loanDecimals === 'number' ? cfg.loanDecimals : APYX_DECIMALS.usdc;
   const ltv = `${(cfg.maxLtvBps / 100).toFixed(2).replace(/\.00$/, '')}%`;

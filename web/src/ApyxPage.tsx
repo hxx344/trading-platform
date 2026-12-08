@@ -614,6 +614,7 @@ export function ApyxPage({ tab, onExpired }: { tab: ApyxTab; onExpired: () => vo
       execState ? (
         <ApyxWalletTab
           state={execState}
+          apyVaultRate={snap?.protocol.apyVaultRate ?? null}
           liveError={execLive.error?.message ?? null}
           otherModuleOperators={cowOtherModuleOperators}
           deploySession={cowDeploySession}

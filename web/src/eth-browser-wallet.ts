@@ -371,16 +371,11 @@ export async function switchToEthereumMainnet(provider: Eip1193Provider): Promis
  * 经浏览器钱包签署并广播以太坊主网交易：
  * 发送前实时重查 eth_chainId === 0x1 与 eth_accounts[0]，显式写入 chainId: '0x1'，防止弹窗前用户切链或切号造成误签。
  */
-export async function sendBrowserTx(
+async function assertBrowserSender(
   provider: Eip1193Provider,
-  params: {
-    expectedFrom: string | null;
-    rejectFrom?: string | null | readonly (string | null | undefined)[];
-    to: string | null;
-    data: string;
-    valueHex?: string;
-  },
-): Promise<{ txHash: string; from: string }> {
+  expectedFrom: string | null,
+  rejectFrom: string | null | undefined | readonly (string | null | undefined)[],
+): Promise<string> {
   const [chainRaw, accountsRaw] = await Promise.all([
     provider.request({ method: 'eth_chainId' }),
     provider.request({ method: 'eth_accounts' }),
@@ -394,24 +389,53 @@ export async function sendBrowserTx(
     throw new Error('浏览器钱包连接已断开，请重新点击「连接钱包」');
   }
   const activeLower = active.toLowerCase();
-  if (params.expectedFrom && !sameApyxAddress(activeLower, params.expectedFrom)) {
-    throw new Error(`当前钱包账号（${activeLower}）与要求地址（${params.expectedFrom.toLowerCase()}）不一致，请在钱包内切换账号后重试`);
+  if (expectedFrom && !sameApyxAddress(activeLower, expectedFrom)) {
+    throw new Error(`当前钱包账号（${activeLower}）与要求地址（${expectedFrom.toLowerCase()}）不一致，请在钱包内切换账号后重试`);
   }
-  const rejectedList = Array.isArray(params.rejectFrom)
-    ? params.rejectFrom
-    : (params.rejectFrom ? [params.rejectFrom] : []);
+  const rejectedList = Array.isArray(rejectFrom)
+    ? rejectFrom
+    : (rejectFrom ? [rejectFrom] : []);
   if (rejectedList.some(addr => {
     const trimmed = typeof addr === 'string' ? addr.trim() : '';
     return Boolean(trimmed && RAW_ETH_ADDR_RE.test(trimmed) && activeLower === trimmed.toLowerCase());
   })) {
     throw new Error('冷热分权拦截：当前连接的浏览器钱包地址与服务器 Operator 热钱包相同，请切换至冷钱包或独立钱包');
   }
+  return activeLower;
+}
+
+function assertCalldataHex(data: string): void {
+  if (!/^0x[0-9a-fA-F]+$/.test(data) || data.length % 2 !== 0) {
+    throw new Error('交易 calldata 格式无效');
+  }
+}
+
+async function requestBrowserTxHash(provider: Eip1193Provider, txObject: Record<string, string>): Promise<string> {
+  const txHashRaw = await provider.request({
+    method: 'eth_sendTransaction',
+    params: [txObject],
+  });
+  if (typeof txHashRaw !== 'string' || !TX_HASH_RE.test(txHashRaw)) {
+    throw new Error('浏览器钱包未返回有效的交易哈希');
+  }
+  return txHashRaw.toLowerCase();
+}
+
+export async function sendBrowserTx(
+  provider: Eip1193Provider,
+  params: {
+    expectedFrom: string | null;
+    rejectFrom?: string | null | readonly (string | null | undefined)[];
+    to: string | null;
+    data: string;
+    valueHex?: string;
+  },
+): Promise<{ txHash: string; from: string }> {
+  const activeLower = await assertBrowserSender(provider, params.expectedFrom, params.rejectFrom);
   if (typeof params.to !== 'string' || !validEthAddress(params.to) || params.to.toLowerCase() === ZERO_ADDR) {
     throw new Error('目标合约地址格式无效');
   }
-  if (!/^0x[0-9a-fA-F]+$/.test(params.data) || params.data.length % 2 !== 0) {
-    throw new Error('交易 calldata 格式无效');
-  }
+  assertCalldataHex(params.data);
   let normalizedValue = '0x0';
   if (params.valueHex !== undefined) {
     const rawVal = typeof params.valueHex === 'string' ? params.valueHex.trim() : '';
@@ -421,22 +445,81 @@ export async function sendBrowserTx(
     normalizedValue = `0x${BigInt(rawVal).toString(16)}`;
   }
 
-  const txObject: Record<string, string> = {
+  const txHash = await requestBrowserTxHash(provider, {
     from: activeLower,
     to: params.to.toLowerCase(),
     data: params.data,
     value: normalizedValue,
     chainId: ETH_MAINNET_CHAIN_HEX,
-  };
-
-  const txHashRaw = await provider.request({
-    method: 'eth_sendTransaction',
-    params: [txObject],
   });
-  if (typeof txHashRaw !== 'string' || !TX_HASH_RE.test(txHashRaw)) {
-    throw new Error('浏览器钱包未返回有效的交易哈希');
+  return { txHash, from: activeLower };
+}
+
+/** 读取账户在 pending 视图下的下一个 nonce（部署前用于预测 CREATE 地址）。 */
+export async function readBrowserPendingNonce(provider: Eip1193Provider, address: string): Promise<number> {
+  const target = normalizedApyxAddress(address);
+  if (!target) throw new Error('地址格式无效');
+  const raw = await provider.request({ method: 'eth_getTransactionCount', params: [target, 'pending'] });
+  if (typeof raw !== 'string' || !/^0x[0-9a-f]+$/i.test(raw)) throw new Error('钱包节点返回的 nonce 格式无效');
+  const nonce = Number(BigInt(raw));
+  if (!Number.isSafeInteger(nonce)) throw new Error('钱包节点返回的 nonce 超出范围');
+  return nonce;
+}
+
+/** 读取已广播交易的发送方与 nonce（钱包可能自行改 nonce，以链上交易为准）。 */
+export async function readBrowserTxSenderNonce(
+  provider: Eip1193Provider,
+  txHash: string,
+): Promise<{ from: string; nonce: number } | null> {
+  const raw = await provider.request({ method: 'eth_getTransactionByHash', params: [txHash] });
+  if (!raw || typeof raw !== 'object') return null;
+  const tx = raw as Record<string, unknown>;
+  const from = normalizedApyxAddress(tx.from);
+  if (!from || typeof tx.nonce !== 'string' || !/^0x[0-9a-f]+$/i.test(tx.nonce)) return null;
+  const nonce = Number(BigInt(tx.nonce));
+  return Number.isSafeInteger(nonce) ? { from, nonce } : null;
+}
+
+/** 经浏览器钱包发合约创建交易（无 to 字段、value = 0），校验链号、账号与冷热分权。 */
+export async function sendBrowserDeployTx(
+  provider: Eip1193Provider,
+  params: {
+    expectedFrom: string;
+    rejectFrom?: readonly (string | null | undefined)[];
+    data: string;
+  },
+): Promise<{ txHash: string; from: string }> {
+  const activeLower = await assertBrowserSender(provider, params.expectedFrom, params.rejectFrom);
+  assertCalldataHex(params.data);
+  const txHash = await requestBrowserTxHash(provider, {
+    from: activeLower,
+    data: params.data,
+    value: '0x0',
+    chainId: ETH_MAINNET_CHAIN_HEX,
+  });
+  return { txHash, from: activeLower };
+}
+
+/** 经浏览器钱包节点读取合约运行码（必须为以太坊主网）。 */
+export async function readBrowserCode(
+  provider: Eip1193Provider,
+  address: string,
+  options: { timeoutMs?: number; signal?: AbortSignal } = {},
+): Promise<string> {
+  const target = normalizedApyxAddress(address);
+  if (!target) throw new Error('地址格式无效');
+  const timeoutMs = options.timeoutMs ?? 15_000;
+  const [chainRaw, codeRaw] = await Promise.all([
+    raceWithTimeoutAndSignal(provider.request({ method: 'eth_chainId' }), timeoutMs, options.signal),
+    raceWithTimeoutAndSignal(provider.request({ method: 'eth_getCode', params: [target, 'latest'] }), timeoutMs, options.signal),
+  ]);
+  if (normalizeChainIdHex(chainRaw) !== ETH_MAINNET_CHAIN_HEX) {
+    throw new Error('钱包节点须为以太坊主网（chainId = 1）');
   }
-  return { txHash: txHashRaw.toLowerCase(), from: activeLower };
+  if (typeof codeRaw !== 'string' || !/^0x([0-9a-f]{2})*$/i.test(codeRaw)) {
+    throw new Error('钱包节点返回的合约代码格式无效');
+  }
+  return codeRaw.toLowerCase();
 }
 
 function parseRawReceipt(txHash: string, raw: unknown): BrowserTxReceipt | null {

@@ -2,7 +2,7 @@
 // 未配置时绑定通用金库（支持粘贴或导入 profile.json）；已绑定时展示本机身份核对、检查清单、金库状态与冷钱包 Owner 操作台。
 // 传统 EOA 热钱包不再提供接入入口，已有的 EOA 配置只保留撤销授权与移除。
 import { ChevronDown, ExternalLink, KeyRound, ShieldCheck, Trash2 } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import type { ApyxExecStateView } from '../../src/apyx/exec-engine.ts';
 import { APYX_DECIMALS, COW_CONTRACTS } from '../../src/apyx/contracts.ts';
 import { api, ApiError } from './api.ts';
@@ -41,6 +41,10 @@ import {
   VAULT_TX_KIND_LABELS,
 } from './apyx-exec-form.ts';
 import { Callout, TableEmpty } from './StateViews.tsx';
+import type { DeployedVaultResult } from './ApyxVaultDeployPanel.tsx';
+
+const ApyxVaultDeployPanel = lazy(() => import('./ApyxVaultDeployPanel.tsx'));
+const ApyxVaultDeployGuide = lazy(() => import('./ApyxVaultDeployPanel.tsx').then(m => ({ default: m.ApyxVaultDeployGuide })));
 
 export interface ApyxWalletTabProps {
   state: ApyxExecStateView;
@@ -113,6 +117,14 @@ export function ApyxWalletTab({ state, liveError = null, onRefresh, onExpired }:
         ? '已从 profile.json 填入，请核对后点击「核对并保存本机身份」'
         : '已从 profile.json 填入表单，请核对后填入 Operator 私钥并绑定',
     });
+  };
+
+  const applyDeployedVault = (result: DeployedVaultResult) => {
+    setVaultAddressInput(result.vaultAddress);
+    setExpectedCodeHashInput(result.expectedCodeHash);
+    setDomainNameInput(result.domainName ?? '');
+    setDomainVersionInput(result.domainVersion ?? '1');
+    setExpectedOwnerInput(result.owner);
   };
 
   const handleSetupWallet = async () => {
@@ -433,8 +445,12 @@ export function ApyxWalletTab({ state, liveError = null, onRefresh, onExpired }:
               <Callout tone="warning">当前为非本机且非 Tailscale 的明文 HTTP 访问，建议通过 HTTPS、Tailscale 或本机隧道录入私钥。</Callout>
             ) : null}
             <Callout tone="info">
-              先在私有合约仓离线部署金库并导出 <code>profile.json</code>，在这里导入后核对冷钱包 Owner，再填入 Operator 私钥即可绑定。
+              还没有金库时，用下方「一键部署」以冷钱包直接部署，完成后会自动填好绑定表单；已有金库就导入 <code>profile.json</code>，核对冷钱包 Owner 后填入 Operator 私钥即可绑定。
             </Callout>
+            <Suspense fallback={null}>
+              <ApyxVaultDeployPanel kind="cow" operatorPrivateKey={operatorPrivateKey} disabled={busy} onDeployed={applyDeployedVault} />
+              <ApyxVaultDeployGuide kind="cow" />
+            </Suspense>
 
             <div className="apyx-subcard" aria-label="导入 profile.json">
               <div className="apyx-subcard-head">

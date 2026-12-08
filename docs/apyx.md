@@ -915,20 +915,24 @@ Morpho 开仓以实际预算变化计本金，减仓分别记录撤押量与实�
 
 现在开仓后的估算利率须低于 `exitMaxBorrowApyPct × 0.9`：
 
-- 引擎把这条利率上限按 IRM 曲线反解成交易后利用率上限（`maxPostUtilizationBpsForBorrowApyCap`），与默认 92% 取小，传给 `solveOptimalFlashLoopSize` 与 `planFlashLoopSizing`，求解器自动缩量。开仓预览使用同一上限。
+- `borrowApy` 是按秒复利的 APY，IRM 曲线倍数作用于利率，所以先换算成连续复利利率再缩放，避免线性缩放低估开仓后利率。
+- 引擎把这条利率上限按 IRM 曲线反解成交易后利用率上限（`maxPostUtilizationBpsForBorrowApyCap`），与默认 92% 取小，传给开仓路径的 `solveOptimalFlashLoopSize` 与 `planFlashLoopSizing`，求解器自动缩量。页面开仓预览的规模估算保持原样，不计利用率上限。
 - 当前利率已达上限时，`checkOpenSafetyGates` 以 `post_open_borrow_apy_exceeded` 拦截新开仓，状态页阻塞项同步提示。
-- 签名前按最终闪电贷金额再估算一次开仓后利率，超过上限即拒绝。
+- 签名前按最终闪电贷金额以复利口径再估算一次开仓后利率，超过上限即拒绝。
 - 缺少利率或池子总额时不额外收紧；实盘缺少利率仍按原规则拦截开仓。
 
 ### 20.2 截止块已过的在途交易不再锁住减险
 
 紧急降杠杆、健康度守护、自动退出和人工减仓原先只要有在途交易就停下。带截止块的交易要等最新块超过截止块 25 块、且 finalized 块越过截止块才判为丢弃，约 13 分钟。私有通道发出的减险交易没被打包时，这段时间内 LTV 越线也不会再发减险交易，且守护进程没有告警。
 
-现在减险路径改用 `reduceRiskBlockingTxs`：
+现在守护进程、人工减仓、直接还款和自动退出改用 `reduceRiskBlockingTxs`：
 
-- 非开仓交易在已核实的 HTTP 区块高度超过截止块 2 块后，不再阻塞新的减险交易。合约对过期交易必然以 `DeadlineExpired` 回滚。
+- 非开仓交易只有同时满足以下条件才不再阻塞新的减险交易：已核实的同一份链上快照区块超过截止块 2 块；快照里的 operator nonce 仍等于该交易的 nonce；该交易没有已见回执、待补日志证据的记录。合约对过期交易必然以 `DeadlineExpired` 回滚。
+- nonce 已推进时旧交易可能已在截止块内上链、只是回执尚未核实，此时仍然阻塞，避免两笔都执行。
 - 新交易按链上 `latest` nonce 签名。旧交易未上链时两笔同 nonce，只会有一笔上链，旧记录由既有对账收敛为 `dropped` 或 `replaced`。
 - 旧交易随后被判丢弃时，仍在途或已在链尖确认的其他 deloop 指向的仓位保持 `unwinding`，不会被改回 `hedged`。
+- 同 nonce 的多笔在途 deloop 在外部强平检测里按 nonce 只计撤押量最大的一笔。
+- 自动退出只处理 `hedged` 仓位，旧交易指向的仓位停在 `unwinding`，由守护进程的紧急降杠杆接手。
 - 守护进程被未过期的在途交易阻塞时发出限流告警，提示可用冷钱包执行 `ownerRepay` 或 `ownerDeLoop`。
 - 开仓门禁仍要求没有任何在途交易。不带截止块的 `operator_repay` 与 `emergency_pause` 仍走原有的 120 秒同 nonce 替换。
 
@@ -947,7 +951,8 @@ Morpho 开仓以实际预算变化计本金，减仓分别记录撤押量与实�
 ### 20.4 改动文件与验证
 
 - 后端：`src/apyx/flash-loop-math.ts`、`src/apyx/flash-loop-engine.ts`、`src/apyx/exec-store.ts`、`src/apyx/kyber-engine.ts`。
-- 测试：`test/apyx-flash-loop-infra.test.ts`（利率上限反解）、`test/apyx-flash-loop-engine.test.ts`（阻塞项提示，守护进程阻塞告警、截止块过后同 nonce 接手、旧交易丢弃不改回仓位）、`test/apyx-kyber-engine.test.ts`（碎单桶部分终局不合仓、缺现价跳过、全部终局合仓对冲并清桶）。
+- 测试：`test/apyx-flash-loop-infra.test.ts`（利率上限复利口径反解）、`test/apyx-flash-loop-engine.test.ts`（阻塞项提示，守护进程阻塞告警、nonce 已推进时不接手、截止块过后同 nonce 接手、旧交易丢弃不改回仓位）、`test/apyx-kyber-engine.test.ts`（经轮询入口：碎单桶部分终局不合仓、缺现价跳过、全部终局合仓对冲并清桶、来源不一致不合仓）。
+- [独立审查记录](reviews/2026-12-09-apyx-audit-p1-fixes.md)
 - 本地只做类型检查，测试在分支 CI 上运行。
 
 ### 20.5 回滚

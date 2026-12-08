@@ -4589,7 +4589,17 @@ test('Phase 0 [P0-4 + Red Line #4]: emergency operatorRepay priority, binary-spl
     assert.ok(alerts.some(a => a.text.includes('在途交易阻塞自动减险')), 'keeper blocked by in-flight tx must alert instead of returning silently');
     assert.equal(engine.stateView().recentTxs.filter(t => t.kind === 'deloop' && t.status === 'inflight').length, 1);
 
+    // 截止块已过但链上 nonce 已推进（旧交易可能已在截止块内上链、回执尚未核实）：不得放行，否则两笔都会执行
     chain.blockNumber = splitDeloopTx.deadlineBlock! + 3;
+    chain.operatorNonce = splitDeloopTx.nonce + 1;
+    nowMs += 360_000;
+    chain.blockTimestampSec = Math.floor(nowMs / 1000);
+    await engine.maintenanceTick();
+    assert.equal(builderCalls.length, 0, 'advanced operator nonce means the expired tx may have landed: keeper must not sign a second deloop');
+    assert.equal(engine.stateView().recentTxs.filter(t => t.kind === 'deloop' && t.status === 'inflight').length, 1);
+    chain.operatorNonce = splitDeloopTx.nonce;
+
+    chain.blockNumber = splitDeloopTx.deadlineBlock! + 4;
     nowMs += 360_000;
     chain.blockTimestampSec = Math.floor(nowMs / 1000);
     await engine.maintenanceTick();

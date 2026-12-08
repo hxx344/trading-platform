@@ -1236,6 +1236,26 @@ export function estimatePostTradeBorrowApyPct(
 }
 
 /**
+ * 按复利口径估算交易后借款 APY（%）：currentBorrowApyPct 为按秒复利的 APY，曲线倍数作用于连续复利利率，
+ * 再换算回 APY。用于与高息退出线（同为 APY）比较。
+ */
+export function estimatePostTradeCompoundBorrowApyPct(
+  currentBorrowApyPct: number,
+  totalSupplyRaw: bigint,
+  totalBorrowRaw: bigint,
+  borrowDeltaRaw: bigint,
+): number {
+  if (!Number.isFinite(currentBorrowApyPct) || currentBorrowApyPct <= 0) return 0;
+  const rate0 = Math.log1p(currentBorrowApyPct / 100);
+  if (totalSupplyRaw <= 0n) return Math.expm1(rate0 * MORPHO_IRM_CURVE_STEEPNESS) * 100;
+  const u0 = Math.max(0, Math.min(1, Number((totalBorrowRaw * 1_000_000n) / totalSupplyRaw) / 1_000_000));
+  const uPost = Math.max(0, Math.min(1, Number(((totalBorrowRaw + borrowDeltaRaw) * 1_000_000n) / totalSupplyRaw) / 1_000_000));
+  const c0 = morphoIrmCurveMultiplier(u0);
+  if (c0 <= 0) return currentBorrowApyPct;
+  return Math.expm1(rate0 * (morphoIrmCurveMultiplier(uPost) / c0)) * 100;
+}
+
+/**
  * 开仓后借款利率相对高息退出线保留的比例缓冲：开仓后的估算利率须不高于 exitMaxBorrowApyPct × 0.9，
  * 避免本笔借款把利用率推过 IRM 拐点后，下一块即被高息退出平仓、冷却后再开的循环。
  */
@@ -1263,7 +1283,8 @@ export function maxPostUtilizationBpsForBorrowApyCap(
   if (currentBorrowApyPct >= capPct) return u0FloorBps;
   const c0 = morphoIrmCurveMultiplier(u0);
   if (c0 <= 0) return u0FloorBps;
-  const targetMult = c0 * (capPct / currentBorrowApyPct);
+  // borrowApy 为按秒复利的 APY：曲线倍数作用于利率（APR），先换算成连续复利利率再求倍数。
+  const targetMult = c0 * (Math.log1p(capPct / 100) / Math.log1p(currentBorrowApyPct / 100));
   let uMax: number;
   if (targetMult <= 1) {
     const err = (targetMult - 1) / (1 - 1 / MORPHO_IRM_CURVE_STEEPNESS);

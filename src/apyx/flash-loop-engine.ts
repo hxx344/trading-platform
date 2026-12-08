@@ -84,7 +84,7 @@ import {
   computeProjectedLtvPct,
   computeSafeRepaySharesFromMinOut,
   estimateAccruedMorphoDebt,
-  estimatePostTradeBorrowApyPct,
+  estimatePostTradeCompoundBorrowApyPct,
   FLASH_LOOP_POST_OPEN_APY_EXIT_BUFFER_RATIO,
   flashLoopPostOpenBorrowApyCapPct,
   maxPostUtilizationBpsForBorrowApyCap,
@@ -6743,7 +6743,7 @@ export class ApyxFlashLoopEngine {
         }
 
         if (ctx.borrowApy !== null && ctx.totalSupplyRaw !== null && ctx.totalBorrowRaw !== null && ctx.totalSupplyRaw > 0n) {
-          const postOpenApyPct = estimatePostTradeBorrowApyPct(ctx.borrowApy * 100, ctx.totalSupplyRaw, ctx.totalBorrowRaw, candFlashRaw);
+          const postOpenApyPct = estimatePostTradeCompoundBorrowApyPct(ctx.borrowApy * 100, ctx.totalSupplyRaw, ctx.totalBorrowRaw, candFlashRaw);
           if (postOpenApyPct > postOpenUtilCap.postOpenApyCapPct) {
             this.lastError = `开仓后估算借款年化 ${postOpenApyPct.toFixed(2)}% 超过上限 ${postOpenUtilCap.postOpenApyCapPct.toFixed(2)}%（高息退出线 ${cfg.exitMaxBorrowApyPct}% × ${FLASH_LOOP_POST_OPEN_APY_EXIT_BUFFER_RATIO}），拒绝开仓以免下一块被高息退出`;
             throw new ContractError(409, 'post_open_borrow_apy_exceeded', this.lastError);
@@ -8066,13 +8066,31 @@ export class ApyxFlashLoopEngine {
    */
   private reduceRiskBlockingTxs(mode: FlashLoopMode, vaultAddress: string | null, operatorAddress: string | null): FlashLoopTxRecord[] {
     const pending = this.store.listPendingExecTxs(mode, vaultAddress, operatorAddress);
-    const verifiedHead = this.lastVerifiedHttpBlock?.blockNumber ?? null;
-    if (verifiedHead === null) return pending;
+    // 只认同一份已核实的链上快照：快照块已越过截止块，且快照里的 operator nonce 仍停在该交易的 nonce 上，
+    // 说明它在截止块内没有上链，之后上链也必然回滚并占用同一 nonce；新交易取 latest nonce 时与它互斥。
+    const oc = this.onchainStatus;
+    if (!oc || oc.error || !oc.codeVerified || oc.blockNumber <= 0) return pending;
+    if (this.lastVerifiedHttpBlock && oc.blockNumber > this.lastVerifiedHttpBlock.blockNumber) return pending;
     return pending.filter(tx => !(
       tx.kind !== 'open'
       && tx.deadlineBlock !== null
-      && verifiedHead > tx.deadlineBlock + EXPIRED_DEADLINE_BYPASS_MARGIN_BLOCKS
+      && oc.blockNumber > tx.deadlineBlock + EXPIRED_DEADLINE_BYPASS_MARGIN_BLOCKS
+      && tx.operatorAddress !== null
+      && lower(tx.operatorAddress) === lower(oc.operatorAddress)
+      && oc.operatorNonce === tx.nonce
+      && !this.txHasSeenReceipt(tx)
     ));
+  }
+
+  /** 已见过回执、正在补全日志证据的在途交易，不论截止块都不得放行。 */
+  private txHasSeenReceipt(tx: FlashLoopTxRecord): boolean {
+    if (tx.error === pendingLoopEvidence) return true;
+    if (!tx.contextJson) return false;
+    try {
+      return Boolean((JSON.parse(tx.contextJson) as { pendingReceipt?: unknown }).pendingReceipt);
+    } catch {
+      return true;
+    }
   }
 
   private clearBundleNullCounter(txId: string): void {
@@ -10155,6 +10173,8 @@ export class ApyxFlashLoopEngine {
     // 仅扣除「尚未记账但在途、可能已在最新块撤押」的 pending deloop 最大撤押量；
     // pending open / operator_repay / emergency_pause、规范 tip_confirmed 交易及 Binance 未结对冲单均不会减少 Morpho 链上抵押，绝不屏蔽强平检测！
     const pendingExecTxs = this.store.listPendingExecTxs('live', vaultAddr, opAddr);
+    // 同一 nonce 的多笔在途 deloop（截止块过期后的同 nonce 接手）最多只有一笔上链：按 nonce 只取撤押量最大的一笔。
+    const perNonceDeloopCol = new Map<number, bigint>();
     let inFlightDeloopCol = 0n;
     for (const ptx of pendingExecTxs) {
       if (ptx.kind !== 'deloop') continue;
@@ -10173,19 +10193,24 @@ export class ApyxFlashLoopEngine {
       }
       if (isCloseAll) {
         inFlightDeloopCol = localTotalRemCol;
+        perNonceDeloopCol.clear();
         break;
       }
+      let txCol = 0n;
       if (parsedCol !== null && parsedCol > 0n) {
-        inFlightDeloopCol += parsedCol;
+        txCol = parsedCol;
       } else {
         // 缺少精确 withdrawApyRaw 时仅对目标持仓做保守扣减
         for (let i = 0; i < active.length; i++) {
           if (this.deloopTxTargetsPosition(ptx, active[i]!.id)) {
-            inFlightDeloopCol += remCols[i]!;
+            txCol += remCols[i]!;
           }
         }
       }
+      const prevCol = perNonceDeloopCol.get(ptx.nonce) ?? 0n;
+      if (txCol > prevCol) perNonceDeloopCol.set(ptx.nonce, txCol);
     }
+    for (const col of perNonceDeloopCol.values()) inFlightDeloopCol += col;
     const expectedMinOnchainCol = localTotalRemCol > inFlightDeloopCol ? localTotalRemCol - inFlightDeloopCol : 0n;
     if (expectedMinOnchainCol <= COLLATERAL_RECONCILE_DUST_RAW) return;
     if (ps.collateral + COLLATERAL_RECONCILE_DUST_RAW >= expectedMinOnchainCol) return;
@@ -11895,10 +11920,6 @@ export class ApyxFlashLoopEngine {
             vaultCurrentCollateralApy18: ps ? ps.collateral : this.sumObserveCol18(),
             lltvBps: marketMeta.lltvBps,
             loanDecimals: loanDec,
-            maxPostUtilizationBps: resolvePostOpenUtilizationCap(cfg, ctx).maxPostUtilizationBps,
-            ...(ctx.totalSupplyRaw !== null && ctx.totalBorrowRaw !== null && ctx.totalSupplyRaw > 0n
-              ? { morphoTotalSupplyUsdc6: ctx.totalSupplyRaw, morphoTotalBorrowUsdc6: ctx.totalBorrowRaw }
-              : {}),
             ...(ctx.morphoSingletonLoanBalanceRaw !== null ? { morphoSingletonLoanBalanceRaw: ctx.morphoSingletonLoanBalanceRaw } : {}),
           });
         }

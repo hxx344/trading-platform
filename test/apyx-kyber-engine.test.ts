@@ -2069,12 +2069,19 @@ test('P1 回归：2 确认入桶的碎单晋升终局后整桶合仓并对冲，
       log: () => undefined,
       getVaultAddress: () => VAULT_ADDR,
       getBinanceAccountKey: () => 'acc-1',
+      createRpc: () => null,
     } as unknown as KyberEngineHost;
-    const merge = (new ApyxKyberChannel() as unknown as {
-      mergeFinalizedDustBuckets(h: KyberEngineHost, p: {
-        cfg: ApyxExecConfig; effectiveHedgeRatio: number; strcLivePrice: number | null; strcRules: ApyxStrcRulesView | null; signal: AbortSignal;
-      }): Promise<number>;
-    });
+    // 经真实调用位置 pollOrdersAndFills 触发合仓（无可用 RPC 时本拍在合仓之后返回）
+    const channel = new ApyxKyberChannel();
+    const countHedgedDust = () => store.listKyberFillEventsByOrder(orderA).concat(store.listKyberFillEventsByOrder(orderB))
+      .filter(f => f.positionId !== null).length;
+    const merge = {
+      async mergeFinalizedDustBuckets(h: KyberEngineHost, p: Parameters<ApyxKyberChannel['pollOrdersAndFills']>[1]): Promise<number> {
+        const before = hedged.length;
+        await channel.pollOrdersAndFills(h, p);
+        return hedged.length - before;
+      },
+    };
     const params = {
       cfg: DEFAULT_APYX_EXEC_CONFIG,
       effectiveHedgeRatio: 0.75,
@@ -2111,6 +2118,23 @@ test('P1 回归：2 确认入桶的碎单晋升终局后整桶合仓并对冲，
 
     // 4) 已清桶后重复调用不再开仓
     assert.equal(await merge.mergeFinalizedDustBuckets(host, params), 0);
+    assert.equal(countHedgedDust(), 2);
+
+    // 5) 桶内成员来源不一致（不同 Binance 账户）时不合仓，桶保持原状
+    const orderC = '0x' + 'c5'.repeat(32);
+    store.insertKyberOrder({ ...baseOrder(orderC, '13'), binanceAccountKey: 'acc-2' });
+    const txA2 = '0x' + 'a6'.repeat(32);
+    const txC = '0x' + 'c7'.repeat(32);
+    for (const [orderHash, txHash, block] of [[orderA, txA2, 21_600_020], [orderC, txC, 21_600_022]] as const) {
+      store.accumulateKyberDustAndMaybeOpenPosition({
+        orderHash, txHash, logIndex: 1, makingAmountRaw: '4000000', takingAmountRaw: '4400000000000000000', feeAmountRaw: '4000',
+        blockNumber: block, blockHash: '0x' + block.toString(16).padStart(64, '0'), confirmations: 2, updatedAt: 1_800_000_030_000,
+      });
+      assert.equal(store.promoteKyberProvisionalFill(txHash, 1, 1_800_000_031_000), true);
+    }
+    assert.equal(await merge.mergeFinalizedDustBuckets(host, params), 0);
+    assert.equal(store.getKyberDust('apxUSD', VAULT_ADDR)?.accumulatedUsdcRaw, '8000000');
+    assert.equal(store.getKyberFillEvent(txC, 1)?.positionId, null);
     store.close();
   } finally {
     try { rmSync(dir, { recursive: true, force: true, maxRetries: 6, retryDelay: 40 }); } catch { /* Windows SQLite lock release */ }

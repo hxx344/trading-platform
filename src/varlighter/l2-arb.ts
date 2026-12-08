@@ -170,6 +170,26 @@ export function quantizePairQty(rawA: number, ratio: number, aDecimals: number |
   return { aQty, bQty };
 }
 
+/** 按双腿步长及持仓上界定量成对数量，确保 A/B 均不突破 maxA / maxB（cross_unwind 防 reduceOnly 拒单用）。 */
+export function quantizeBoundedPairQty(
+  rawA: number,
+  ratio: number,
+  aDecimals: number | null,
+  bDecimals: number | null,
+  maxA = Infinity,
+  maxB = Infinity,
+): { aQty: number; bQty: number } {
+  let capA = Math.min(rawA, maxA);
+  if (Number.isFinite(maxB) && ratio > 0) capA = Math.min(capA, maxB / ratio);
+  const res = quantizePairQty(capA, ratio, aDecimals, bDecimals);
+  if (res.aQty <= 0 || res.bQty <= 0) return res;
+  if (res.aQty > maxA + QTY_EPS || res.bQty > maxB + QTY_EPS) {
+    const stepA = aDecimals !== null ? 10 ** -aDecimals : capA * 1e-6;
+    return quantizePairQty(Math.max(0, capA - stepA), ratio, aDecimals, bDecimals);
+  }
+  return res;
+}
+
 /**
  * 双边 L2 逐档联合穿档规划（fail-closed）：
  * - a_rich（卖 A 买 B）：要求 aBid * (1 - aFee) >= ratio * bAsk * (1 + bFee) * (1 + (midline + band + invAdd)/1e4)

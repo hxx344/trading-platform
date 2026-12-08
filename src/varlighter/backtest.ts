@@ -238,11 +238,13 @@ export function runBacktest(symbol: string, kind: AssetKind, samples: Iterable<S
             });
             if (oppDec.kind === 'open') {
               const confirmed = confirmOpen(sample, baseline, oppParams, oppDec, settings.maxQuoteAgeSec);
-              if (typeof confirmed !== 'string') {
+              if (typeof confirmed === 'string') {
+                blocked[confirmed] = (blocked[confirmed] ?? 0) + 1;
+              } else {
                 if (l2Band) {
                   const minClipFloor = adaptive.l2MinOrderUsd ?? 10;
                   const usedNotional = openClips.reduce((sum, item) => sum + item.pos.notionalUsd, 0);
-                  let remBudgetUsd = Math.min(cachedAdaptive.clipUsd, usedNotional + adaptive.maxPairNotionalUsd);
+                  let remBudgetUsd = usedNotional + Math.min(cachedAdaptive.clipUsd, adaptive.maxPairNotionalUsd);
                   const ordered = openClips
                     .map((clip, idx) => ({ clip, idx, pnl: markToMarket(clip.pos, confirmed.spread).pnlBps }))
                     .sort((a, b) => {

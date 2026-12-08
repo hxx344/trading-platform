@@ -459,7 +459,8 @@ test('需求2：解除 maxClipsPerPair 与 maxOpen 连续加仓 + 跨片减仓�
   await h.engine.live()!.idle(); // 再加 0.5 -> 共 0.9
   assert.equal(h.engine.live()!.active().length, 2);
 
-  await h.engine.views.arbConfig({ ...h.engine.views.arb().config, clipUsd: 160, maxPairNotionalUsd: 200 });
+  // 保持 clipUsd=65（无需伪装抬高到 160）即持有 0.9 ($90) 时一枪翻仓 1.4 ($140 -> 反向新仓 0.5=$50 <= clipUsd=65)!
+  await h.engine.views.arbConfig({ ...h.engine.views.arb().config, clipUsd: 65, maxPairNotionalUsd: 200 });
   h.clock += 5_000;
   const beforeFlip = h.orderLog.length;
   // L2 深度允许 1.4（0.9 旧 + 0.5 反手），placeBatch reduceOnly=false 一枪跨零！
@@ -475,6 +476,7 @@ test('需求2：解除 maxClipsPerPair 与 maxOpen 连续加仓 + 跨片减仓�
   const pNew = postFlipActive[0]!;
   assert.equal(pNew.direction, 'a_cheap');
   assert.equal(pNew.l2NetExec, undefined);
+  assert.equal(pNew.singleLeg, false);
   assert.ok(Math.abs(pNew.a.qty - 0.5) < 1e-6 && Math.abs(pNew.b.qty - 0.5) < 1e-6, `pNew=${JSON.stringify({ a: pNew.a.qty, b: pNew.b.qty, orders: flipOrders, clipsBefore: postFlipActive.length })} arbLog=${JSON.stringify(h.store.events(6))}`);
   assert.ok((pNew.strategy?.notionalUsd ?? 999) < 60, 'P_new.strategy.notionalUsd 按 0.5 新仓缩放，非原翻仓总额 140');
 });
@@ -498,7 +500,7 @@ test('需求2 顺序链路 & 异常：未跨零强制 hedgeReduceOnly=true、同
   await hSeq.engine.live()!.idle();
   assert.equal(hSeq.engine.live()!.active().length, 2); // 0.5 + 0.5 = 1.0
 
-  await hSeq.engine.views.arbConfig({ ...hSeq.engine.views.arb().config, clipUsd: 160 });
+  // 保持 clipUsd=60（无需抬高到 160）holding 1.0 -> 翻仓 1.5
   const beforeSeqFlip = hSeq.orderLog.length;
   hSeq.fillScript = order => {
     if (order.venue === 'entropy' && !order.reduceOnly) return { filledQty: 0.6, note: 'partial_uncrossed' };
@@ -530,7 +532,6 @@ test('需求2 顺序链路 & 异常：未跨零强制 hedgeReduceOnly=true、同
   hAsym.clock += 5_000;
   hAsym.pushL2Symbol('NVDA', [[100.15, 1.0]], [[100.17, 1.0]], [[99.98, 1.0]], [[100.00, 1.0]]);
   await hAsym.engine.live()!.idle(); // old = 1.0 (0.5 + 0.5)
-  await hAsym.engine.views.arbConfig({ ...hAsym.engine.views.arb().config, clipUsd: 160 });
   hAsym.fillScript = order => {
     if (!order.reduceOnly && order.batch) {
       return { filledQty: order.venue === 'xyz' ? 1.2 : 0.7, note: 'split_across_zero' };
@@ -559,7 +560,6 @@ test('需求2 顺序链路 & 异常：未跨零强制 hedgeReduceOnly=true、同
   hAsym.clock += 5_000;
   hAsym.pushL2Symbol('NVDA', [[100.15, 1.0]], [[100.17, 1.0]], [[99.98, 1.0]], [[100.00, 1.0]]);
   await hAsym.engine.live()!.idle(); // old = 1.0
-  await hAsym.engine.views.arbConfig({ ...hAsym.engine.views.arb().config, clipUsd: 160 });
   hAsym.fillScript = order => {
     if (!order.reduceOnly && order.batch) {
       return { filledQty: order.venue === 'xyz' ? 1.4 : 1.1, note: 'over_crossed' };
@@ -577,7 +577,10 @@ test('需求2 顺序链路 & 异常：未跨零强制 hedgeReduceOnly=true、同
   assert.equal(overRepairs[0]!.qty, 0.3);
   assert.equal(overRepairs[0]!.reduceOnly, true);
   assert.equal(hAsym.engine.live()!.active().length, 1);
-  assert.ok(Math.abs(hAsym.engine.live()!.active()[0]!.a.qty - 0.1) < 1e-6);
+  const overNew = hAsym.engine.live()!.active()[0]!;
+  assert.ok(Math.abs(overNew.a.qty - 0.1) < 1e-6);
+  assert.equal(overNew.singleLeg, false, 'P0-1: 过零修复后晋升的新仓 P_new 保持平衡，singleLeg 必须为 false');
+  assert.equal(hAsym.engine.views.live().marks?.[overNew.id]?.dualRail, true, 'P_new 恢复 dualRail=true 标记');
 
   // 4) MarginGuardian 触发或余额不足拦截翻仓新仓时，自动无感降级为 reduceOnly=true 纯平旧仓！
   const hGuard = setupNetEngineHarness({ profile: 'l2_band', clipUsd: 60, maxPairNotionalUsd: 200, marginUsedPct: 10 });
@@ -594,7 +597,6 @@ test('需求2 顺序链路 & 异常：未跨零强制 hedgeReduceOnly=true、同
   await hGuard.engine.guardianTick();
   await hGuard.engine.live()!.idle();
   assert.equal(hGuard.engine.live()!.active().length, 1, 'MarginGuardian 触发先平 1 片，仍留 1 片 open 等待对侧且持续阻断新开仓');
-  await hGuard.engine.views.arbConfig({ ...hGuard.engine.views.arb().config, clipUsd: 160 });
   hGuard.clock += 5_000;
   const beforeDowngrade = hGuard.orderLog.length;
   hGuard.pushL2Symbol('NVDA', [[99.85, 2.0]], [[99.88, 3.0]], [[100.00, 3.0]], [[100.02, 2.0]]);
@@ -615,7 +617,6 @@ test('需求2 顺序链路 & 异常：未跨零强制 hedgeReduceOnly=true、同
   hCrash.clock += 5_000;
   hCrash.pushL2Symbol('NVDA', [[100.15, 1.0]], [[100.17, 1.0]], [[99.98, 1.0]], [[100.00, 1.0]]);
   await hCrash.engine.live()!.idle(); // old = 1.0 (-1.0 xyz, +1.0 io)
-  await hCrash.engine.views.arbConfig({ ...hCrash.engine.views.arb().config, clipUsd: 160 });
   // 模拟交易所实际已成交 1.5（净仓变更为 xyz=+0.5, io=-0.5），但回报丢包返 unknown
   hCrash.fillScript = order => {
     const coin = order.coin!;
@@ -657,7 +658,6 @@ test('需求2 顺序链路 & 异常：未跨零强制 hedgeReduceOnly=true、同
   hCrash2.clock += 5_000;
   hCrash2.pushL2Symbol('NVDA', [[100.15, 1.0]], [[100.17, 1.0]], [[99.98, 1.0]], [[100.00, 1.0]]);
   await hCrash2.engine.live()!.idle(); // old = 1.0
-  await hCrash2.engine.views.arbConfig({ ...hCrash2.engine.views.arb().config, clipUsd: 160 });
   // slotA (xyz) 返回 done 1.5；slotB (io) 实际在交易所成交 1.5 但回报返回 unknown
   hCrash2.fillScript = order => {
     const coin = order.coin!;
@@ -905,7 +905,7 @@ test('需求3 & 回测：l2PreSendGuard 三处开关、quoteProblem/growthMode �
   await hGrowth.engine.live()!.idle();
   assert.equal(hGrowth.orderLog.length, 0, 'l2PreSendGuard=false 下 requireGrowthMode=true 仍严格拦截非 growthMode 合约');
 
-  // 4) backtest.ts 同步测试：纯双轨无 revert/stop/timeout、突破 maxClipsPerPair=1 连续叠仓、部分减仓与一枪跨零翻仓
+  // 4) backtest.ts 同步测试（P1-1）：clipUsd=60 叠两片 $60=$120 后无 revert/stop/timeout，对侧一枪平清 $120 并反向新建 ~$60 openPosition！
   const sym = pair.key;
   const samples: Sample[] = [];
   for (let i = 0; i < 65; i++) {
@@ -919,7 +919,7 @@ test('需求3 & 回测：l2PreSendGuard 三处开关、quoteProblem/growthMode �
   samples.push(sampleAt(sym, baseT + 180_000, 100.00, 100.00)); // 中轴回归：不得平
   samples.push(sampleAt(sym, baseT + 240_000, 102.00, 100.00)); // 深亏 > stopBps：不得止损
   samples.push(sampleAt(sym, baseT + 120 * 60_000, 102.00, 100.00)); // 超最长持有：不得超时
-  samples.push(sampleAt(sym, baseT + 121 * 60_000, 99.85, 100.00)); // 对侧双轨（clipUsd=$150 > $120，跨零建新 $30！）
+  samples.push(sampleAt(sym, baseT + 121 * 60_000, 99.85, 100.00)); // 对侧双轨（clipUsd=$60，突破单笔 $60 上限平 $120 并反手建新 ~$60！）
   const bt = runBacktest(
     sym,
     'equity',
@@ -935,7 +935,7 @@ test('需求3 & 回测：l2PreSendGuard 三处开关、quoteProblem/growthMode �
       pairs: [sym],
       profile: 'l2_band',
       inventoryMode: 'rolling',
-      clipUsd: 150,
+      clipUsd: 60,
       maxPairNotionalUsd: 200,
       maxClipsPerPair: 1,
       clipCooldownSec: 1,
@@ -949,6 +949,373 @@ test('需求3 & 回测：l2PreSendGuard 三处开关、quoteProblem/growthMode �
     } as ArbConfig,
   );
   assert.equal(bt.trades.some(tr => tr.reason === 'revert' || tr.reason === 'stop' || tr.reason === 'timeout'), false, 'backtest l2_band 无中轴/止损/超时平仓');
-  assert.equal(bt.trades.length, 2, '两笔叠仓均由对侧轨道一次性跨片平清');
+  assert.equal(bt.trades.length, 4, 'clipUsd=60 连续叠加至 $200 的全部 4 片均由对侧轨道一次性跨片平清');
   assert.equal(bt.trades.every(tr => tr.reason === 'rolling_unwind'), true);
+  assert.ok(bt.open && bt.open.direction === 'a_cheap' && bt.open.notionalUsd >= 55 && bt.open.notionalUsd <= 65,
+    `backtest 应在一枪清仓 $200 后建起 ~$60 反向持仓：${JSON.stringify(bt.open)}`);
+});
+
+test('P0-2/P1-2/P1-3/P2-1/P2-2/P2-3/P3-2：降级三路、非对称精度余量守恒、多片去粉尘、rollbackTargetLock/孤儿清理与 gateOf 回归', async t => {
+  // A) 非 1:1 乘数（ratio=10）cross_unwind 受 oldTotalB/ratio 严格封顶 + rollbackTargetLock + 孤儿清理 + 部分减仓单腿 audit
+  const dirA = makeTempDir('dex-l2-ratio-');
+  const storeA = openVarLighterStore(path.join(dirA, 'varlighter.sqlite'));
+  t.after(() => { try { storeA.close(); } catch { /* noop */ } removeTempDir(dirA); });
+  const keysA = createLiveKeysStore(dirA);
+  keysA.set('entropy', { address: MAIN_ADDR, privateKey: AGENT_PK });
+  const { accountHashOf } = await import('../src/varlighter/livekeys.ts');
+  const hHashA = accountHashOf('xyz', keysA.read().keys)!;
+  const hHashB = accountHashOf('entropy', keysA.read().keys)!;
+  let clkA = T0;
+  const basePair = makePair('NVDA', 10);
+  const pairA: PairInfo = {
+    ...basePair,
+    a: { ...basePair.a, market: { ...basePair.a.market, sizeDecimals: 4, minBase: 0.0001, minQuote: 1 } },
+    b: { ...basePair.b, market: { ...basePair.b.market, sizeDecimals: 2, minBase: 0.01, minQuote: 1 } },
+  };
+  storeA.setState(LIVE_SETTINGS_KEY, { ...DEFAULT_LIVE_SETTINGS, on: true, pairs: [pairA.key], limits: { ...DEFAULT_LIVE_SETTINGS.limits, slippageBps: 50 } }, clkA);
+  storeA.setState(LIVE_EXEC_MORE_KEY, { firstLeg: 'entropy', hedgeWaitSec: 0, hedgeRetryMs: 500, hedgeAbortBps: 10, hedgeEdgeBps: 1, revertMinNetBps: 0 }, clkA);
+  storeA.setState(LIVE_EXEC_BRAKES_KEY, { hedgeQuietMs: 0, openQuoteMaxAgeMs: 15_000, openSignalMaxLagMs: 5_000, volatilityPauseBps: 0, volatilityPauseSec: 0, missPauseCount: 0, missPauseSec: 0, momentumBlockBps: 0 }, clkA);
+
+  const c1: LivePosition = {
+    id: 'r-c1', symbol: pairA.key, direction: 'a_rich', ratio: 10, state: 'open', step: 'settle',
+    openedAt: clkA - 20_000, updatedAt: clkA - 20_000, closedAt: null,
+    a: { venue: 'xyz', accountHash: hHashA, symbol: 'xyz:NVDA', side: 'sell', qty: 0.3, entryQuote: 30, exitQty: 0, exitQuote: 0, feesUsd: 0.03, estimated: false, market: pairA.a.market, code: 'NVDA' },
+    b: { venue: 'entropy', accountHash: hHashB, symbol: 'io:NVDA', side: 'buy', qty: 3.0, entryQuote: 30, exitQty: 0, exitQuote: 0, feesUsd: 0.03, estimated: false, market: pairA.b.market, code: 'NVDA' },
+    plan: { qty: 0.3, limit: 100 }, pending: null, tries: 0, retryAt: 0, closeReason: null, singleLeg: false, netUsd: null, note: '',
+    strategy: { entrySpread: 10, entryBaseline: 0, entryRegime: 'rth', notionalUsd: 30, aFeeBps: 0.9, bFeeBps: 0.2, estimated: false, arb: true, l2Band: true },
+  };
+  const c2: LivePosition = {
+    ...structuredClone(c1),
+    id: 'r-c2',
+    state: 'closing',
+    closeReason: 'rolling_unwind',
+    closingBy: 'missing-orphan-carrier',
+    a: { ...c1.a, qty: 0.2, entryQuote: 20, feesUsd: 0.02 },
+    b: { ...c1.b, qty: 2.0, entryQuote: 20, feesUsd: 0.02 },
+    plan: { qty: 0.2, limit: 100 },
+    strategy: { ...c1.strategy!, notionalUsd: 20 },
+  };
+  storeA.saveLive(c1);
+  storeA.saveLive(c2);
+
+  const ratioOrders: Array<{ leg: string; qty: number; reduceOnly: boolean; side: string; batch: boolean }> = [];
+  let failOnceOnCommit = true;
+  const traderA = createLiveTrader({
+    store: {
+      ...storeA,
+      writeLiveTransaction(work) {
+        if (failOnceOnCommit) { failOnceOnCommit = false; throw new Error('PRE_SEND_FAIL'); }
+        return storeA.writeLiveTransaction(work);
+      },
+    },
+    keys: keysA,
+    now: () => clkA,
+    log: () => {},
+    signalFor: () => new AbortController().signal,
+    trader: venue => ({
+      async place(o) {
+        ratioOrders.push({ leg: venue, qty: o.qty, reduceOnly: o.reduceOnly, side: o.side, batch: false });
+        return { kind: 'done', filledQty: o.qty, avgPrice: venue === 'xyz' ? 100 : 10, note: 'repair' };
+      },
+      async placeBatch(batch) {
+        return batch.map(o => {
+          const v = o.dex === 'xyz' ? 'xyz' : 'entropy';
+          ratioOrders.push({ leg: v, qty: o.qty, reduceOnly: o.reduceOnly, side: o.side, batch: true });
+          return { kind: 'done', filledQty: o.qty, avgPrice: v === 'xyz' ? 100 : 10, note: 'ok' };
+        });
+      },
+      async resolve() { return { kind: 'absent', reason: 'none' }; },
+    }),
+    pairOf: () => pairA,
+    quote: leg => leg.venue === 'xyz'
+      ? { bid: 99.85, ask: 99.88, at: clkA, changedAt: clkA - 500, bidSz: 5, askSz: 5 }
+      : { bid: 10.00, ask: 10.01, at: clkA, changedAt: clkA - 500, bidSz: 50, askSz: 50 },
+    takerFeeBps: leg => leg.market.takerFeeBps ?? 1,
+    account: () => ({ at: clkA, snapshot: { equity: 50_000, collateral: 50_000, available: 50_000, unrealizedPnl: 0, accountMode: 'unifiedAccount', positions: [] } }),
+    readAccount: async () => ({ equity: 50_000, collateral: 50_000, available: 50_000, unrealizedPnl: 0, accountMode: 'unifiedAccount', positions: [] }),
+    venueProblem: () => null,
+    otherExpectedEntropy: () => 0,
+    otherCommittedEntropy: () => 0,
+  });
+
+  // 孤儿 c2 自动解锁恢复为 open！
+  const unlockedOrphan = traderA.active().find(p => p.id === 'r-c2')!;
+  assert.equal(unlockedOrphan.state, 'open', '启动自动解除无主 closingBy 孤儿锁定');
+  assert.equal(unlockedOrphan.closingBy, undefined);
+
+  const cuCommit = traderA.prepare(pairA, {
+    direction: 'a_cheap', notionalUsd: 50, signalAt: clkA, openMode: 'parallel_ioc', iocSlippageBps: 40, l2Band: true,
+    clipPolicy: { isArb: true, maxClipsPerPair: 1, maxPairNotionalUsd: 500, clipCooldownMs: 1000, inventoryMode: 'rolling', profile: 'l2_band', l2HedgeMode: 'wide_ioc' },
+    exactPlan: { aQty: 0.50, bQty: 5.00, aExpected: 99.88, bExpected: 10.00, notionalUsd: 50 },
+    l2NetExec: {
+      mode: 'cross_unwind',
+      targets: [
+        { id: 'r-c1', remA: 0.3, remB: 3.0, oldNotionalUsd: 30 },
+        { id: 'r-c2', remA: 0.2, remB: 2.0, oldNotionalUsd: 20 },
+      ],
+      oldTotalA: 0.50,
+      oldTotalB: 4.50, // P1-3: 故意低于 0.50 * 10 = 5.00，验证 cross_unwind 封顶不超过 oldTotalB=4.50 (aQty=0.45, bQty=4.50)！
+      oldTotalNotionalUsd: 50,
+      oldDirection: 'a_rich',
+    },
+    strategy: { entrySpread: -12, entryBaseline: 0, entryRegime: 'rth', aFeeBps: 0.9, bFeeBps: 0.2, estimated: false, arb: true, l2Band: true },
+  }, sampleAt(pairA.key, clkA, 99.865, 10.005));
+  assert.equal(typeof cuCommit, 'function');
+  (cuCommit as () => void)();
+  await traderA.idle();
+  // P2-1: 首次 commit 时 writeLiveTransaction 抛错触发 NotSentError -> rollbackTargetLock 恢复 item.pos.closingBy === undefined！
+  assert.equal(traderA.active().every(p => p.closingBy === undefined), true, 'P2-1: rollbackTargetLock 清除 r-c1/r-c2 closingBy');
+  clkA += 6_000;
+  traderA.tick();
+  await traderA.idle();
+  assert.equal(ratioOrders.length, 2);
+  assert.equal(ratioOrders[0]!.qty, 0.45, 'P1-3: cross_unwind A 腿受 oldTotalB/ratio 封顶为 0.45');
+  assert.equal(ratioOrders[1]!.qty, 4.5, 'P1-3: cross_unwind B 腿受 oldTotalB 封顶为 4.50');
+  const remainingR2 = traderA.active().find(p => p.id === 'r-c2');
+  assert.ok(remainingR2 && Math.abs(remainingR2.b.qty - remainingR2.b.exitQty - 0.5) < 1e-6 && Math.abs(remainingR2.a.qty - remainingR2.a.exitQty - 0.05) < 1e-6);
+
+  // A-bis) P0-2 & P3-2：aDec=4 (stepA=0.0001), bDec=2 (stepB=0.01), ratio=1 下 A 部分成交 0.2450 vs B 0.25（差值 0.0050 < coarseB=0.01 且均未平完 r-c -> closedTargets=[]）
+  //       1) step: 'settle' 必须捕获并触发 reduceOnly=true 补齐 0.0050 A；
+  //       2) P3-2: partial cross_unwind 无 closedTargets 时，singles 仍正确累计并记录事件！
+  const dirStep = makeTempDir('dex-l2-step-');
+  const storeStep = openVarLighterStore(path.join(dirStep, 'varlighter.sqlite'));
+  t.after(() => { try { storeStep.close(); } catch { /* noop */ } removeTempDir(dirStep); });
+  const keysStep = createLiveKeysStore(dirStep);
+  keysStep.set('entropy', { address: MAIN_ADDR, privateKey: AGENT_PK });
+  const hashStepA = accountHashOf('xyz', keysStep.read().keys)!;
+  const hashStepB = accountHashOf('entropy', keysStep.read().keys)!;
+  let clkStep = T0;
+  const pairStepBase = makePair('NVDA', 1);
+  const pairStep: PairInfo = {
+    ...pairStepBase,
+    a: { ...pairStepBase.a, market: { ...pairStepBase.a.market, sizeDecimals: 4, minBase: 0.0001, minQuote: 0.1 } },
+    b: { ...pairStepBase.b, market: { ...pairStepBase.b.market, sizeDecimals: 2, minBase: 0.01, minQuote: 0.1 } },
+  };
+  storeStep.setState(LIVE_SETTINGS_KEY, { ...DEFAULT_LIVE_SETTINGS, on: true, pairs: [pairStep.key], limits: { ...DEFAULT_LIVE_SETTINGS.limits, slippageBps: 50 } }, clkStep);
+  storeStep.setState(LIVE_EXEC_MORE_KEY, { firstLeg: 'entropy', hedgeWaitSec: 0, hedgeRetryMs: 500, hedgeAbortBps: 10, hedgeEdgeBps: 1, revertMinNetBps: 0 }, clkStep);
+  storeStep.setState(LIVE_EXEC_BRAKES_KEY, { hedgeQuietMs: 0, openQuoteMaxAgeMs: 15_000, openSignalMaxLagMs: 5_000, volatilityPauseBps: 0, volatilityPauseSec: 0, missPauseCount: 0, missPauseSec: 0, momentumBlockBps: 0 }, clkStep);
+  const stepOld1: LivePosition = {
+    id: 'step-c1', symbol: pairStep.key, direction: 'a_rich', ratio: 1, state: 'open', step: 'settle',
+    openedAt: clkStep - 10_000, updatedAt: clkStep - 10_000, closedAt: null,
+    a: { venue: 'xyz', accountHash: hashStepA, symbol: 'xyz:NVDA', side: 'sell', qty: 0.30, entryQuote: 30, exitQty: 0, exitQuote: 0, feesUsd: 0.03, estimated: false, market: pairStep.a.market, code: 'NVDA' },
+    b: { venue: 'entropy', accountHash: hashStepB, symbol: 'io:NVDA', side: 'buy', qty: 0.30, entryQuote: 30, exitQty: 0, exitQuote: 0, feesUsd: 0.03, estimated: false, market: pairStep.b.market, code: 'NVDA' },
+    plan: { qty: 0.30, limit: 100 }, pending: null, tries: 0, retryAt: 0, closeReason: null, singleLeg: false, netUsd: null, note: '',
+    strategy: { entrySpread: 10, entryBaseline: 0, entryRegime: 'rth', notionalUsd: 30, aFeeBps: 0.9, bFeeBps: 0.2, estimated: false, arb: true, l2Band: true },
+  };
+  const stepOld2: LivePosition = {
+    ...structuredClone(stepOld1),
+    id: 'step-c2',
+    a: { ...stepOld1.a, qty: 0.20, entryQuote: 20, feesUsd: 0.02 },
+    b: { ...stepOld1.b, qty: 0.20, entryQuote: 20, feesUsd: 0.02 },
+    plan: { qty: 0.20, limit: 100 },
+    strategy: { ...stepOld1.strategy!, notionalUsd: 20 },
+  };
+  storeStep.saveLive(stepOld1);
+  storeStep.saveLive(stepOld2);
+  const stepOrders: Array<{ leg: string; qty: number; reduceOnly: boolean; side: string; batch: boolean }> = [];
+  const traderStep = createLiveTrader({
+    store: storeStep,
+    keys: keysStep,
+    now: () => clkStep,
+    log: () => {},
+    signalFor: () => new AbortController().signal,
+    trader: venue => ({
+      async place(o) {
+        stepOrders.push({ leg: venue, qty: o.qty, reduceOnly: o.reduceOnly, side: o.side, batch: false });
+        return { kind: 'done', filledQty: o.qty, avgPrice: 100, note: 'repair' };
+      },
+      async placeBatch(batch) {
+        return batch.map(o => {
+          const v = o.dex === 'xyz' ? 'xyz' : 'entropy';
+          const filled = v === 'xyz' ? 0.2450 : o.qty; // A 只成交 0.2450 (< 0.25, 差值 0.0050 < stepB=0.01!), step-c1/step-c2 均部分减仓不清零
+          stepOrders.push({ leg: v, qty: filled, reduceOnly: o.reduceOnly, side: o.side, batch: true });
+          return { kind: 'done', filledQty: filled, avgPrice: 100, note: 'partial_fill' };
+        });
+      },
+      async resolve() { return { kind: 'absent', reason: 'none' }; },
+    }),
+    pairOf: () => pairStep,
+    quote: leg => leg.venue === 'xyz'
+      ? { bid: 99.85, ask: 99.88, at: clkStep, changedAt: clkStep - 500, bidSz: 5, askSz: 5 }
+      : { bid: 100.00, ask: 100.02, at: clkStep, changedAt: clkStep - 500, bidSz: 5, askSz: 5 },
+    takerFeeBps: leg => leg.market.takerFeeBps ?? 1,
+    account: () => ({ at: clkStep, snapshot: { equity: 50_000, collateral: 50_000, available: 50_000, unrealizedPnl: 0, accountMode: 'unifiedAccount', positions: [] } }),
+    readAccount: async () => ({ equity: 50_000, collateral: 50_000, available: 50_000, unrealizedPnl: 0, accountMode: 'unifiedAccount', positions: [] }),
+    venueProblem: () => null,
+    otherExpectedEntropy: () => 0,
+    otherCommittedEntropy: () => 0,
+  });
+  const stepCommit = traderStep.prepare(pairStep, {
+    direction: 'a_cheap', notionalUsd: 25, signalAt: clkStep, openMode: 'parallel_ioc', iocSlippageBps: 40, l2Band: true,
+    clipPolicy: { isArb: true, maxClipsPerPair: 1, maxPairNotionalUsd: 500, clipCooldownMs: 1000, inventoryMode: 'rolling', profile: 'l2_band', l2HedgeMode: 'wide_ioc' },
+    exactPlan: { aQty: 0.25, bQty: 0.25, aExpected: 99.88, bExpected: 100.00, notionalUsd: 25 },
+    l2NetExec: {
+      mode: 'cross_unwind',
+      targets: [
+        { id: 'step-c1', remA: 0.30, remB: 0.30, oldNotionalUsd: 30 },
+        { id: 'step-c2', remA: 0.20, remB: 0.20, oldNotionalUsd: 20 },
+      ],
+      oldTotalA: 0.50,
+      oldTotalB: 0.50,
+      oldTotalNotionalUsd: 50,
+      oldDirection: 'a_rich',
+    },
+    strategy: { entrySpread: -12, entryBaseline: 0, entryRegime: 'rth', aFeeBps: 0.9, bFeeBps: 0.2, estimated: false, arb: true, l2Band: true },
+  }, sampleAt(pairStep.key, clkStep, 99.865, 100.01));
+  assert.equal(typeof stepCommit, 'function');
+  (stepCommit as () => void)();
+  await traderStep.idle();
+  const stepRepair = stepOrders.filter(o => !o.batch);
+  assert.equal(stepRepair.length, 1, `P0-2: 细粒度 A 步长 mismatch 0.0050 (< stepB=0.01) 必须触发补齐, stepOrders=${JSON.stringify(stepOrders)}`);
+  assert.equal(stepRepair[0]!.leg, 'xyz');
+  assert.equal(stepRepair[0]!.side, 'buy');
+  assert.equal(stepRepair[0]!.reduceOnly, true);
+  assert.ok(Math.abs(stepRepair[0]!.qty - 0.005) < 1e-6);
+  const rtAfterStep = storeStep.state<{ singles?: Record<string, number> }>('liveRuntime');
+  assert.equal(rtAfterStep?.singles?.[pairStep.key], 1, 'P3-2: partial cross_unwind 无 closedTargets 时仍应计入连续单腿统计');
+  assert.equal(storeStep.liveTotals().trades, 0, '部分减仓无 closedTargets 时 deleteLive 零幻象已平记录');
+  // A2) P1-2 verifyEntropy 后 firstLegProblem 价差塌缩降级
+  let verifyFlipHook: (() => void) | null = null;
+  let subQuote = { bid: 99.85, ask: 99.88, bBid: 10.00, bAsk: 10.01 };
+  const downOrdersA2: Array<{ leg: string; qty: number; reduceOnly: boolean }> = [];
+  const dirA2 = makeTempDir('dex-l2-down2-');
+  const storeA2 = openVarLighterStore(path.join(dirA2, 'varlighter.sqlite'));
+  t.after(() => { try { storeA2.close(); } catch { /* noop */ } removeTempDir(dirA2); });
+  const keysA2 = createLiveKeysStore(dirA2);
+  keysA2.set('entropy', { address: MAIN_ADDR, privateKey: AGENT_PK });
+  const hHashA2 = accountHashOf('xyz', keysA2.read().keys)!;
+  const hHashB2 = accountHashOf('entropy', keysA2.read().keys)!;
+  let clkA2 = T0;
+  const pairA2 = makePair('NVDA', 1);
+  storeA2.setState(LIVE_SETTINGS_KEY, { ...DEFAULT_LIVE_SETTINGS, on: true, pairs: [pairA2.key], limits: { ...DEFAULT_LIVE_SETTINGS.limits, slippageBps: 50 } }, clkA2);
+  storeA2.setState(LIVE_EXEC_MORE_KEY, { firstLeg: 'entropy', hedgeWaitSec: 0, hedgeRetryMs: 500, hedgeAbortBps: 10, hedgeEdgeBps: 1, revertMinNetBps: 0 }, clkA2);
+  storeA2.setState(LIVE_EXEC_BRAKES_KEY, { hedgeQuietMs: 0, openQuoteMaxAgeMs: 15_000, openSignalMaxLagMs: 5_000, volatilityPauseBps: 0, volatilityPauseSec: 0, missPauseCount: 0, missPauseSec: 0, momentumBlockBps: 0 }, clkA2);
+  storeA2.saveLive({
+    ...c2,
+    id: 'p-hold-big', symbol: pairA2.key, ratio: 1, state: 'open', step: 'settle', closingBy: undefined,
+    a: { venue: 'xyz', accountHash: hHashA2, symbol: 'xyz:NVDA', side: 'sell', qty: 0.6, entryQuote: 60, exitQty: 0, exitQuote: 0, feesUsd: 0.05, estimated: false, market: pairA2.a.market, code: 'NVDA' },
+    b: { venue: 'entropy', accountHash: hHashB2, symbol: 'io:NVDA', side: 'buy', qty: 0.6, entryQuote: 60, exitQty: 0, exitQuote: 0, feesUsd: 0.05, estimated: false, market: pairA2.b.market, code: 'NVDA' },
+    plan: { qty: 0.6, limit: 100 },
+  });
+  const traderA2 = createLiveTrader({
+    store: storeA2,
+    keys: keysA2,
+    now: () => clkA2,
+    log: () => {},
+    signalFor: () => new AbortController().signal,
+    trader: venue => ({
+      async place(o) { downOrdersA2.push({ leg: venue, qty: o.qty, reduceOnly: o.reduceOnly }); return { kind: 'done', filledQty: o.qty, avgPrice: 100, note: 'ok' }; },
+      async placeBatch(batch) {
+        return batch.map(o => {
+          const v = o.dex === 'xyz' ? 'xyz' : 'entropy';
+          downOrdersA2.push({ leg: v, qty: o.qty, reduceOnly: o.reduceOnly });
+          return { kind: 'done', filledQty: o.qty, avgPrice: 100, note: 'ok' };
+        });
+      },
+      async resolve() { return { kind: 'absent', reason: 'none' }; },
+    }),
+    verifyEntropy: async () => { verifyFlipHook?.(); return () => {}; },
+    pairOf: () => pairA2,
+    quote: leg => leg.venue === 'xyz'
+      ? { bid: subQuote.bid, ask: subQuote.ask, at: clkA2, changedAt: clkA2 - 500, bidSz: 5, askSz: 5 }
+      : { bid: subQuote.bBid, ask: subQuote.bAsk, at: clkA2, changedAt: clkA2 - 500, bidSz: 5, askSz: 5 },
+    takerFeeBps: leg => leg.market.takerFeeBps ?? 1,
+    account: () => ({ at: clkA2, snapshot: { equity: 50_000, collateral: 50_000, available: 50_000, unrealizedPnl: 0, accountMode: 'unifiedAccount', positions: [] } }),
+    readAccount: async () => ({ equity: 50_000, collateral: 50_000, available: 50_000, unrealizedPnl: 0, accountMode: 'unifiedAccount', positions: [] }),
+    venueProblem: () => null,
+    otherExpectedEntropy: () => 0,
+    otherCommittedEntropy: () => 0,
+  });
+  // verifyEntropy 期间对侧价差塌缩（< entryBps=10），pre-send firstLegProblem 触发，cross_zero_flip (0.9) 自动降级为 cross_unwind (0.6 reduceOnly=true)！
+  subQuote = { bid: 99.85, ask: 99.86, bBid: 100.00, bAsk: 100.01 };
+  verifyFlipHook = () => { subQuote = { bid: 99.98, ask: 99.99, bBid: 100.00, bAsk: 100.01 }; }; // spread only 1 bps < entryBps=10
+  const flipShrinkCommit = traderA2.prepare(pairA2, {
+    direction: 'a_cheap', notionalUsd: 90, signalAt: clkA2, openMode: 'parallel_ioc', iocSlippageBps: 40, l2Band: true,
+    clipPolicy: { isArb: true, maxClipsPerPair: 1, maxPairNotionalUsd: 500, clipCooldownMs: 1000, inventoryMode: 'rolling', profile: 'l2_band', l2HedgeMode: 'wide_ioc', l2PreSendGuard: true },
+    check: { entryBps: 10, exitBps: 0, stopBps: 20, slippageBps: 40, minNetBps: 1 },
+    exactPlan: { aQty: 0.9, bQty: 0.9, aExpected: 99.86, bExpected: 100.00, notionalUsd: 90 },
+    l2NetExec: { mode: 'cross_zero_flip', targets: [{ id: 'p-hold-big', remA: 0.6, remB: 0.6, oldNotionalUsd: 60 }], oldTotalA: 0.6, oldTotalB: 0.6, oldTotalNotionalUsd: 60, oldDirection: 'a_rich' },
+    strategy: { entrySpread: -15, entryBaseline: 0, entryRegime: 'rth', aFeeBps: 0.9, bFeeBps: 0.2, estimated: false, arb: true, l2Band: true },
+  }, sampleAt(pairA2.key, clkA2, 99.855, 100.005));
+  assert.equal(typeof flipShrinkCommit, 'function');
+  (flipShrinkCommit as () => void)();
+  await traderA2.idle();
+  assert.equal(downOrdersA2.length, 2);
+  assert.equal(downOrdersA2.every(o => o.reduceOnly === true), true, 'P1-2: verifyEntropy 后价差塌缩应降级为 reduceOnly=true 纯平 0.6');
+  assert.equal(downOrdersA2[0]!.qty, 0.6);
+  assert.equal(traderA2.active().length, 0);
+
+  // B) P1-2 hedgeQuietMs / autoSizeByBalance 部分可用余额降级 + P2-2 多片防尾单粉尘 + P2-3 gateOf
+  const hDown = setupNetEngineHarness({ profile: 'l2_band', clipUsd: 50, maxPairNotionalUsd: 100 });
+  t.after(() => hDown.close());
+  await hDown.start();
+  hDown.clock += 5_000;
+  hDown.pushL2Symbol('NVDA', [[100.10, 1.0]], [[100.12, 1.0]], [[99.98, 1.0]], [[100.00, 1.0]]);
+  await hDown.engine.live()!.idle();
+  hDown.clock += 5_000;
+  hDown.pushL2Symbol('NVDA', [[100.15, 1.0]], [[100.17, 1.0]], [[99.98, 1.0]], [[100.00, 1.0]]);
+  await hDown.engine.live()!.idle();
+  assert.equal(hDown.engine.live()!.active().length, 2); // 0.5 + 0.5 = 1.0 ($100 === maxPairNotionalUsd -> roomUsd=0)
+  // P2-3: 设 confirmMs=500，推送对侧双轨样本时，尽管 maxPairNotionalUsd 满仓（同向 roomUsd=0），gateOf 应报无阻塞（blocker=null, reached=true）！
+  hDown.engine.views.liveSettings({ exec: { ...(hDown.store.state<Record<string, unknown>>(LIVE_EXEC_KEY) ?? {}), confirmMs: 500 } });
+  hDown.clock += 5_000;
+  hDown.pushL2Symbol('NVDA', [[99.85, 2.0]], [[99.88, 3.0]], [[100.00, 3.0]], [[100.02, 2.0]]);
+  const gateRow = hDown.engine.views.arb().candidates.find(c => c.key.includes('NVDA'));
+  assert.equal(gateRow?.gate?.blocker, null, 'P2-3: maxPairNotionalUsd 满仓但对侧可平/翻时，gateOf 不误报阻塞');
+  assert.equal(gateRow?.gate?.reached, true);
+  // 清场前恢复 confirmMs=0 并拉高占用资金令可用余额仅余 $70（sharedCap=$35 < flipRev=$50 >= minFloor=$10），验证 autoSizeByBalance=true 下照样降级为 reduceOnly=true 纯平 1.0！
+  hDown.engine.views.liveSettings({ exec: { ...(hDown.store.state<Record<string, unknown>>(LIVE_EXEC_KEY) ?? {}), confirmMs: 0 } });
+  hDown.marginUsedUsd = 49_930;
+  await hDown.engine.refreshAccounts(() => new AbortController().signal);
+  hDown.clock += 5_000;
+  const beforeMarginDown = hDown.orderLog.length;
+  hDown.pushL2Symbol('NVDA', [[99.84, 2.0]], [[99.87, 3.0]], [[100.00, 3.0]], [[100.02, 2.0]]);
+  await hDown.engine.live()!.idle();
+  const marginDownOrders = hDown.orderLog.slice(beforeMarginDown);
+  assert.equal(marginDownOrders.length, 2);
+  assert.equal(marginDownOrders.every(o => o.reduceOnly === true), true, 'P1-2: autoSizeByBalance 缩量不足 flipRevUsd 时自动降级 reduceOnly=true 纯平');
+  assert.equal(marginDownOrders[0]!.qty, 0.98);
+  assert.equal(hDown.engine.live()!.active().length, 0);
+
+  const hQuiet = setupNetEngineHarness({ profile: 'l2_band', clipUsd: 60, maxPairNotionalUsd: 200 });
+  t.after(() => hQuiet.close());
+  await hQuiet.start();
+  hQuiet.clock += 5_000;
+  hQuiet.pushL2Symbol('NVDA', [[100.10, 0.8]], [[100.12, 0.8]], [[99.98, 0.8]], [[100.00, 0.8]]);
+  await hQuiet.engine.live()!.idle();
+  hQuiet.clock += 5_000;
+  hQuiet.pushL2Symbol('NVDA', [[100.15, 0.8]], [[100.17, 0.8]], [[99.98, 0.8]], [[100.00, 0.8]]);
+  await hQuiet.engine.live()!.idle(); // old = 0.8 (0.4 + 0.4)
+  // 打开 hedgeQuietMs=300ms：pushL2Symbol 刷新对冲腿 changedAt 距 now 仅 1-2ms，市场刹车会拦开新仓，但翻仓单应自动降级为 reduceOnly=true 纯平 0.8！
+  hQuiet.store.setState(LIVE_EXEC_BRAKES_KEY, { hedgeQuietMs: 300, openQuoteMaxAgeMs: 15_000, openSignalMaxLagMs: 5_000, volatilityPauseBps: 200, volatilityPauseSec: 300, missPauseCount: 3, missPauseSec: 300, momentumBlockBps: 0 }, hQuiet.clock);
+  await hQuiet.restart();
+  hQuiet.clock += 5_000;
+  const beforeQuiet = hQuiet.orderLog.length;
+  hQuiet.pushL2Symbol('NVDA', [[99.85, 2.0]], [[99.88, 2.6]], [[100.00, 2.6]], [[100.02, 2.0]]);
+  await hQuiet.engine.live()!.idle();
+  const quietOrders = hQuiet.orderLog.slice(beforeQuiet);
+  assert.equal(quietOrders.length, 2);
+  assert.equal(quietOrders.every(o => o.reduceOnly === true), true, 'P1-2: hedgeQuietMs 拦截开新时自动降级为 reduceOnly=true 纯平旧仓');
+  assert.equal(quietOrders[0]!.qty, 0.8);
+  assert.equal(hQuiet.engine.live()!.active().length, 0);
+
+  // P2-2 多片跨片去粉尘：持 2 片 $50 (0.5+0.5=1.0)，对侧 L2 深度 0.95 ($95) 不得留下 $5 (<$10 minOrderUsd) 残片
+  const hDust = setupNetEngineHarness({ profile: 'l2_band', clipUsd: 95, maxPairNotionalUsd: 200 });
+  t.after(() => hDust.close());
+  await hDust.start();
+  await hDust.engine.views.arbConfig({ ...hDust.engine.views.arb().config, clipUsd: 50 });
+  hDust.clock += 5_000;
+  hDust.pushL2Symbol('NVDA', [[100.10, 1.0]], [[100.12, 1.0]], [[99.98, 1.0]], [[100.00, 1.0]]);
+  await hDust.engine.live()!.idle();
+  hDust.clock += 5_000;
+  hDust.pushL2Symbol('NVDA', [[100.15, 1.0]], [[100.17, 1.0]], [[99.98, 1.0]], [[100.00, 1.0]]);
+  await hDust.engine.live()!.idle(); // old = 1.0 (0.5 + 0.5)
+  await hDust.engine.views.arbConfig({ ...hDust.engine.views.arb().config, clipUsd: 95 });
+  hDust.clock += 5_000;
+  hDust.pushL2Symbol('NVDA', [[99.88, 1.0]], [[99.90, 1.9]], [[100.00, 1.9]], [[100.02, 1.0]]); // 0.5 * 1.9 = 0.95!
+  await hDust.engine.live()!.idle();
+  for (const rem of hDust.engine.live()!.active()) {
+    const remUsd = Math.max((rem.a.qty - rem.a.exitQty) * 100, (rem.b.qty - rem.b.exitQty) * 100);
+    assert.ok(remUsd >= 10 - 1e-6, `P2-2: 跨片减仓后剩余切片名义 ${remUsd} 不得低于 minOrderUsd=10`);
+  }
 });

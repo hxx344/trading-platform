@@ -99,7 +99,7 @@ import { ENTROPY_COST_AFTER_FILL_MS, ENTROPY_COST_POLL_MS, ENTROPY_REFERRER_REBA
 import { createAgentProofCache } from './agent-proof.ts';
 import { createRebateLedger, type RebateLedgerQuery } from './rebate-ledger.ts';
 import { ARB_CONFIG_KEY, ARB_MAX_PAIRS, DEFAULT_ARB_CONFIG, computeAdaptiveParams, computeSyncedLivePairs, persistableArbConfig, readArbConfig, summarizeArbTelemetry, type AdaptiveSnapshot, type ArbConfig, type ArbTelemetry, type ArbTelemetryPosition } from './arb-adaptive.ts';
-import { computeInvAddBps, isAddingInventoryDirection, planL2BandArb, quantizePairQty, type L2BandPlan } from './l2-arb.ts';
+import { computeInvAddBps, isAddingInventoryDirection, planL2BandArb, quantizeBoundedPairQty, quantizePairQty, type L2BandPlan } from './l2-arb.ts';
 import { ATTENTION_BLOCKS, DEFAULT_GLOBAL, DEFAULT_SYMBOL, DIRECTIONS, ParamsError, closePosition, closeSpread, confirmOpen, decide, effectiveExitBps, openEconomics, slippageBudgetBps, legFeeBps,
   deviationToClose, markToMarket, openBlocker, openPosition, positionSpread, readGlobalParams, readSymbolParams, recommendParams, upgradeDirection, upgradeGlobal,
   CLOSE_REASON_NAMES, DIRECTION_NAMES, type DecideOverrides, type Direction, type GlobalParams, type LegFees, type Position, type SymbolParams } from './strategy.ts';
@@ -2989,7 +2989,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
           clearPendingSignal(pair.key);
         } else {
           const limits = liveTrader?.settings().limits;
-          const maxOrderUsd = Math.min(snap.clipUsd, limits?.perTradeUsd ?? snap.clipUsd);
+          const openMaxOrderUsd = Math.min(snap.clipUsd, limits?.perTradeUsd ?? snap.clipUsd);
           const netNotional = signedNetNotionalOf(clips);
           const absNet = Math.abs(netNotional);
           const existingDir = clips[0]?.direction ?? null;
@@ -3017,12 +3017,17 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
             const aMid = (bookA.snapshot.bids[0]![0] + bookA.snapshot.asks[0]![0]) / 2;
             const bMid = (bookB.snapshot.bids[0]![0] + bookB.snapshot.asks[0]![0]) / 2;
             const currentOldUsd = Math.max(oldTotalA * aMid, oldTotalB * bMid, absNet);
-            const canFlipOpen = Boolean(liveTrader) && openClips.length === clips.length && arbConfig.maxPairNotionalUsd >= minOrderUsd;
-            const unwindHeadroom = canFlipOpen ? currentOldUsd + arbConfig.maxPairNotionalUsd : currentOldUsd;
+            const maxReverseUsd = Math.min(snap.clipUsd, arbConfig.maxPairNotionalUsd);
+            const unwindOnlyMaxUsd = Math.min(currentOldUsd, limits?.perTradeUsd ?? currentOldUsd);
+            const canFlipOpen = Boolean(liveTrader) && openClips.length === clips.length && maxReverseUsd >= minOrderUsd;
+            const unwindHeadroom = canFlipOpen ? currentOldUsd + maxReverseUsd : currentOldUsd;
+            const unwindMaxOrderUsd = canFlipOpen
+              ? Math.min(currentOldUsd + maxReverseUsd, limits?.perTradeUsd ?? (currentOldUsd + maxReverseUsd))
+              : unwindOnlyMaxUsd;
             const unwindRes = planL2BandArb({
               pair, direction: oppDir, aBook: bookA.snapshot, bBook: bookB.snapshot,
               aFeeBps: fees.aFeeBps, bFeeBps: fees.bFeeBps, midlineBps: baseline.median, bandBps: bandFor(oppDir), invAddBps: 0,
-              takeFraction, minOrderUsd, maxOrderUsd, headroomUsd: unwindHeadroom, now: time, maxBookAgeMs,
+              takeFraction, minOrderUsd, maxOrderUsd: unwindMaxOrderUsd, headroomUsd: unwindHeadroom, now: time, maxBookAgeMs,
             });
             if (unwindRes.ok) {
               const rawPlan = unwindRes.plan;
@@ -3077,12 +3082,12 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
                   const downgradeRes = planL2BandArb({
                     pair, direction: oppDir, aBook: bookA.snapshot, bBook: bookB.snapshot,
                     aFeeBps: fees.aFeeBps, bFeeBps: fees.bFeeBps, midlineBps: baseline.median, bandBps: bandFor(oppDir), invAddBps: 0,
-                    takeFraction, minOrderUsd, maxOrderUsd, headroomUsd: currentOldUsd, now: time, maxBookAgeMs,
+                    takeFraction, minOrderUsd, maxOrderUsd: unwindOnlyMaxUsd, headroomUsd: currentOldUsd, now: time, maxBookAgeMs,
                   });
                   if (downgradeRes.ok) {
                     const dp = downgradeRes.plan;
                     const capped = dp.aQty > oldTotalA || dp.bQty > oldTotalB
-                      ? { ...dp, ...quantizePairQty(Math.min(dp.aQty, oldTotalA), pair.ratio, aDec, bDec) }
+                      ? { ...dp, ...quantizeBoundedPairQty(dp.aQty, pair.ratio, aDec, bDec, oldTotalA, oldTotalB) }
                       : dp;
                     if (capped.aQty > 0 && capped.bQty > 0) {
                       chosenUnwind = { plan: capped, spread: syntheticSpreadFromL2Plan(pair, sample, capped), mode: 'unwind' };
@@ -3091,7 +3096,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
                 }
               } else {
                 const capped = rawPlan.aQty > oldTotalA || rawPlan.bQty > oldTotalB
-                  ? { ...rawPlan, ...quantizePairQty(Math.min(rawPlan.aQty, oldTotalA), pair.ratio, aDec, bDec) }
+                  ? { ...rawPlan, ...quantizeBoundedPairQty(rawPlan.aQty, pair.ratio, aDec, bDec, oldTotalA, oldTotalB) }
                   : rawPlan;
                 if (capped.aQty > 0 && capped.bQty > 0) {
                   chosenUnwind = { plan: capped, spread: syntheticSpreadFromL2Plan(pair, sample, capped), mode: 'unwind' };
@@ -3110,7 +3115,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
               const res = planL2BandArb({
                 pair, direction: dir, aBook: bookA.snapshot, bBook: bookB.snapshot,
                 aFeeBps: fees.aFeeBps, bFeeBps: fees.bFeeBps, midlineBps: baseline.median, bandBps: bandFor(dir), invAddBps: invAdd,
-                takeFraction, minOrderUsd, maxOrderUsd, headroomUsd: roomUsd, now: time, maxBookAgeMs,
+                takeFraction, minOrderUsd, maxOrderUsd: openMaxOrderUsd, headroomUsd: roomUsd, now: time, maxBookAgeMs,
               });
               if (!res.ok) continue;
               if (!chosenOpen || res.plan.vwapNetEdgeBps > chosenOpen.plan.vwapNetEdgeBps) {
@@ -3137,49 +3142,99 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
               const orderedClips = orderRollingUnwindClips(openClips, chosenUnwind.spread);
               const firstClip = orderedClips[0]!;
               if (!liveTrader?.closeBlock?.(firstClip.id, 'rolling_unwind')) {
+                let effectiveUnwind = chosenUnwind;
+                let targets: LivePosition[] = [];
+                if (effectiveUnwind.mode === 'cross_zero_flip') {
+                  targets = orderedClips;
+                } else {
+                  let accA = 0;
+                  for (const item of orderedClips) {
+                    targets.push(item);
+                    accA += remAOf(item);
+                    if (accA >= effectiveUnwind.plan.aQty - stepA / 2) break;
+                  }
+                  if (targets.length >= 2) {
+                    const lastClip = targets[targets.length - 1]!;
+                    const prevClips = targets.slice(0, -1);
+                    const prevA = roundQty(prevClips.reduce((sum, c) => sum + remAOf(c), 0), aDec);
+                    const prevB = roundQty(prevClips.reduce((sum, c) => sum + remBOf(c), 0), bDec);
+                    const takeLastA = effectiveUnwind.plan.aQty - prevA;
+                    const takeLastB = effectiveUnwind.plan.bQty - prevB;
+                    const remAfterA = roundQty(Math.max(0, remAOf(lastClip) - takeLastA), aDec);
+                    const remAfterB = roundQty(Math.max(0, remBOf(lastClip) - takeLastB), bDec);
+                    const minRemUsd = Math.max(minOrderUsd, pair.a.market.minQuote, pair.b.market.minQuote);
+                    const minRemA = Math.max(stepA, pair.a.market.minBase);
+                    const minRemB = Math.max(stepB, pair.b.market.minBase);
+                    const remAfterUsd = Math.max(remAfterA * effectiveUnwind.plan.aWorstPx, remAfterB * effectiveUnwind.plan.bWorstPx);
+                    const leavesDust = (remAfterA >= stepA / 2 || remAfterB >= stepB / 2)
+                      && (remAfterA < minRemA - 1e-12 || remAfterB < minRemB - 1e-12 || remAfterUsd < minRemUsd - 1e-6);
+                    if (leavesDust) {
+                      const prevTotalUsd = roundQty(prevClips.reduce((sum, c) => sum + Math.max(remAOf(c) * effectiveUnwind.plan.aWorstPx, remBOf(c) * effectiveUnwind.plan.bWorstPx, remainingNotionalOf(c)), 0), 2);
+                      const lastClipUsd = Math.max(remAOf(lastClip) * effectiveUnwind.plan.aWorstPx, remBOf(lastClip) * effectiveUnwind.plan.bWorstPx);
+                      const keepBufferUsd = Math.max(minRemUsd * 1.08, stepA * effectiveUnwind.plan.aWorstPx * 2, stepB * effectiveUnwind.plan.bWorstPx * 2);
+                      const maxTargetWithKeepUsd = prevTotalUsd + lastClipUsd - keepBufferUsd;
+                      let trimmedPlan: L2BandPlan | null = null;
+                      if (maxTargetWithKeepUsd >= prevTotalUsd + minRemUsd) {
+                        const trimRes = planL2BandArb({
+                          pair, direction: oppDir!, aBook: bookA.snapshot, bBook: bookB.snapshot,
+                          aFeeBps: fees.aFeeBps, bFeeBps: fees.bFeeBps, midlineBps: baseline.median, bandBps: bandFor(oppDir!), invAddBps: 0,
+                          takeFraction, minOrderUsd, maxOrderUsd: Math.min(maxTargetWithKeepUsd, limits?.perTradeUsd ?? maxTargetWithKeepUsd), headroomUsd: maxTargetWithKeepUsd, now: time, maxBookAgeMs,
+                        });
+                        if (trimRes.ok && trimRes.plan.aQty <= prevA + remAOf(lastClip) - stepA / 2) {
+                          const rAfterA = roundQty(remAOf(lastClip) - Math.max(0, trimRes.plan.aQty - prevA), aDec);
+                          const rAfterB = roundQty(remBOf(lastClip) - Math.max(0, trimRes.plan.bQty - prevB), bDec);
+                          const rAfterUsd = Math.max(rAfterA * trimRes.plan.aWorstPx, rAfterB * trimRes.plan.bWorstPx);
+                          if (rAfterA >= minRemA - 1e-12 && rAfterB >= minRemB - 1e-12 && rAfterUsd >= minRemUsd - 1e-6) {
+                            trimmedPlan = trimRes.plan;
+                          }
+                        }
+                      }
+                      if (trimmedPlan) {
+                        effectiveUnwind = { plan: trimmedPlan, spread: syntheticSpreadFromL2Plan(pair, sample, trimmedPlan), mode: 'unwind' };
+                      } else {
+                        const boundaryPlan = { ...effectiveUnwind.plan, ...quantizeBoundedPairQty(prevA, pair.ratio, aDec, bDec, prevA, prevB) };
+                        const boundaryNotional = Math.round(Math.max(boundaryPlan.aQty * boundaryPlan.aAvgPx, boundaryPlan.bQty * boundaryPlan.bAvgPx) * 100) / 100;
+                        targets = prevClips;
+                        effectiveUnwind = {
+                          plan: { ...boundaryPlan, aNotionalUsd: boundaryPlan.aQty * boundaryPlan.aAvgPx, bNotionalUsd: boundaryPlan.bQty * boundaryPlan.bAvgPx, notionalUsd: boundaryNotional },
+                          spread: syntheticSpreadFromL2Plan(pair, sample, boundaryPlan),
+                          mode: 'unwind',
+                        };
+                      }
+                    }
+                  }
+                }
                 const firstRemA = remAOf(firstClip), firstRemB = remBOf(firstClip);
-                const fitsSingle = chosenUnwind.mode === 'unwind'
-                  && chosenUnwind.plan.aQty <= firstRemA + stepA / 2
-                  && chosenUnwind.plan.bQty <= firstRemB + stepB / 2;
+                const fitsSingle = effectiveUnwind.mode === 'unwind'
+                  && effectiveUnwind.plan.aQty <= firstRemA + stepA / 2
+                  && effectiveUnwind.plan.bQty <= firstRemB + stepB / 2;
                 if (fitsSingle) {
                   closeSteps.push({
                     pair, sample, params: { ...holdParams(firstClip, time), regimes: ALL_REGIMES }, position: strategyOf(firstClip), closeTarget: firstClip,
-                    adaptive: snap, baseline, decision: { kind: 'close', reason: 'rolling_unwind', spread: chosenUnwind.spread, deviation: dev },
-                    signalAt, l2Plan: chosenUnwind.plan, partialTarget: { aQty: chosenUnwind.plan.aQty, bQty: chosenUnwind.plan.bQty }, bookAt: latestBookAt,
+                    adaptive: snap, baseline, decision: { kind: 'close', reason: 'rolling_unwind', spread: effectiveUnwind.spread, deviation: dev },
+                    signalAt, l2Plan: effectiveUnwind.plan, partialTarget: { aQty: effectiveUnwind.plan.aQty, bQty: effectiveUnwind.plan.bQty }, bookAt: latestBookAt,
                   });
                 } else {
-                  let targets: LivePosition[];
-                  if (chosenUnwind.mode === 'cross_zero_flip') {
-                    targets = orderedClips;
-                  } else {
-                    targets = [];
-                    let accA = 0;
-                    for (const item of orderedClips) {
-                      targets.push(item);
-                      accA += remAOf(item);
-                      if (accA >= chosenUnwind.plan.aQty - stepA / 2) break;
-                    }
-                  }
                   const subsetTotalA = roundQty(targets.reduce((sum, c) => sum + remAOf(c), 0), aDec);
                   const subsetTotalB = roundQty(targets.reduce((sum, c) => sum + remBOf(c), 0), bDec);
                   const subsetNotional = targets.reduce((sum, c) => sum + remainingNotionalOf(c), 0);
-                  const rich = chosenUnwind.plan.direction === 'a_rich';
+                  const rich = effectiveUnwind.plan.direction === 'a_rich';
                   const dirParams: SymbolParams = {
                     ...params,
                     enabled: true,
                     regimes: ALL_REGIMES,
-                    notionalUsd: chosenUnwind.plan.notionalUsd,
+                    notionalUsd: effectiveUnwind.plan.notionalUsd,
                     entryBps: rich ? snap.entryBpsRich : snap.entryBpsCheap,
                     exitBps: rich ? snap.exitBpsRich : snap.exitBpsCheap,
                     stopBps: snap.stopBps,
                     maxHoldMinutes: rich ? snap.maxHoldMinutesRich : snap.maxHoldMinutesCheap,
-                    directions: [chosenUnwind.plan.direction],
+                    directions: [effectiveUnwind.plan.direction],
                   };
                   openStep = {
                     pair, sample, params: dirParams, position: null, closeTarget: null, adaptive: snap, baseline,
-                    decision: dec, signalAt, l2Plan: chosenUnwind.plan, bookAt: latestBookAt,
+                    decision: dec, signalAt, l2Plan: effectiveUnwind.plan, bookAt: latestBookAt,
                     l2NetExec: {
-                      mode: chosenUnwind.mode === 'cross_zero_flip' ? 'cross_zero_flip' : 'cross_unwind',
+                      mode: effectiveUnwind.mode === 'cross_zero_flip' ? 'cross_zero_flip' : 'cross_unwind',
                       targets: targets.map(c => ({
                         id: c.id,
                         remA: remAOf(c),
@@ -3440,7 +3495,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     const openClips = clips.filter(item => item.state === 'open');
     const closeEvalClips = clips.filter(isCloseEvalClip);
     const canTryOpen = tradable(pair, storedOf(pair.key)) && (!clips.length || (isArbPair(pair.key) && openClips.length === clips.length && (isL2BandPair(pair.key) || clips.length < arbConfig.maxClipsPerPair)));
-    if (!closeEvalClips.length && !canTryOpen) { clearPendingStop(pair.key); clearPendingSignal(pair.key); clearPairStops(pair.key); return 'other'; }
+    if (!closeEvalClips.length && !canTryOpen) { clearPendingSignal(pair.key); clearPairStops(pair.key); return 'other'; }
     try {
       const a = liveLeg(pair.a, time, time, undefined, PUSH_DEPTH_REUSE_MS), b = liveLeg(pair.b, time, time, undefined, PUSH_DEPTH_REUSE_MS);
       if (!a || !b) { clearPendingSignal(pair.key); return 'other'; }
@@ -3716,18 +3771,76 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       const bookA = liveL2BookOf(pair.a), bookB = liveL2BookOf(pair.b);
       if (!bookA || !bookB) return done(blockOf(effectiveParams) ?? wait('等待双边 L2 完整盘口'));
       const feeOneWay = fees.aFeeBps + fees.bFeeBps;
+      const openClips = clips.filter(c => c.state === 'open' && !c.closingBy);
+      const existingDir = clips[0]?.direction ?? null;
+      const oppDir: Direction | null = existingDir ? (existingDir === 'a_rich' ? 'a_cheap' : 'a_rich') : null;
+      const bandFor = (dir: Direction) => dir === 'a_rich'
+        ? (snap.breakdown?.l2BandRichBps ?? Math.max(0.5, snap.entryBpsRich - feeOneWay))
+        : (snap.breakdown?.l2BandCheapBps ?? Math.max(0.5, snap.entryBpsCheap - feeOneWay));
+      const takeFraction = arbConfig.l2TakeFraction ?? 0.5;
+      const minOrderUsd = arbConfig.l2MinOrderUsd ?? 10;
+      const perTradeUsd = liveTrader.settings().limits.perTradeUsd;
+      const maxBookAgeMs = settings.global.maxQuoteAgeSec * 1_000;
+
+      if (oppDir && existingDir && openClips.length > 0 && params.directions.includes(oppDir)) {
+        const aDec = pair.a.market.sizeDecimals, bDec = pair.b.market.sizeDecimals;
+        const stepA = aDec !== null ? 10 ** -aDec : 1e-8;
+        const roundQty = (qty: number, dec: number | null) => dec === null ? qty : Math.round(qty * (10 ** dec)) / (10 ** dec);
+        const oldTotalA = roundQty(openClips.reduce((s, c) => s + Math.max(0, c.a.qty - c.a.exitQty), 0), aDec);
+        const oldTotalB = roundQty(openClips.reduce((s, c) => s + Math.max(0, c.b.qty - c.b.exitQty), 0), bDec);
+        const aMid = (bookA.snapshot.bids[0]![0] + bookA.snapshot.asks[0]![0]) / 2;
+        const bMid = (bookB.snapshot.bids[0]![0] + bookB.snapshot.asks[0]![0]) / 2;
+        const currentOldUsd = Math.max(oldTotalA * aMid, oldTotalB * bMid, Math.abs(netNotional));
+        const maxRevUsd = Math.min(snap.clipUsd, arbConfig.maxPairNotionalUsd);
+        const canFlip = openClips.length === clips.length && maxRevUsd >= minOrderUsd;
+        const oppMaxOrder = canFlip ? Math.min(currentOldUsd + maxRevUsd, perTradeUsd) : Math.min(currentOldUsd, perTradeUsd);
+        const oppHeadroom = canFlip ? currentOldUsd + maxRevUsd : currentOldUsd;
+        const oppRes = planL2BandArb({
+          pair, direction: oppDir, aBook: bookA.snapshot, bBook: bookB.snapshot,
+          aFeeBps: fees.aFeeBps, bFeeBps: fees.bFeeBps, midlineBps: baseline.median, bandBps: bandFor(oppDir), invAddBps: 0,
+          takeFraction, minOrderUsd, maxOrderUsd: oppMaxOrder, headroomUsd: oppHeadroom, now: time, maxBookAgeMs,
+        });
+        if (oppRes.ok) {
+          const oppSpread = syntheticSpreadFromL2Plan(pair, sample, oppRes.plan);
+          const oppDev = oppDir === 'a_rich' ? oppSpread.sellA - baseline.median : baseline.median - oppSpread.buyA;
+          if (oppRes.plan.aQty <= oldTotalA + stepA / 2) {
+            return done(null, true, oppDev, oppRes.plan.vwapNetEdgeBps);
+          }
+          const rawRevA = roundQty(oppRes.plan.aQty - oldTotalA, aDec);
+          const rawRevB = roundQty(oppRes.plan.bQty - oldTotalB, bDec);
+          const revNotionalUsd = Math.round(Math.max(rawRevA * oppRes.plan.aWorstPx, rawRevB * oppRes.plan.bWorstPx) * 100) / 100;
+          const flipParams: SymbolParams = {
+            ...effectiveParams,
+            notionalUsd: revNotionalUsd,
+            entryBps: oppDir === 'a_rich' ? snap.entryBpsRich : snap.entryBpsCheap,
+            exitBps: oppDir === 'a_rich' ? snap.exitBpsRich : snap.exitBpsCheap,
+            maxHoldMinutes: oppDir === 'a_rich' ? snap.maxHoldMinutesRich : snap.maxHoldMinutesCheap,
+            directions: [oppDir],
+          };
+          const flipBlock = blockOf(flipParams, { expectedNetBps: Math.max(effectiveGlobal.minNetBps, oppRes.plan.vwapNetEdgeBps), costBps: oppSpread.buyA - oppSpread.sellA }, oppDir);
+          if (!flipBlock) return done(null, true, oppDev, oppRes.plan.vwapNetEdgeBps);
+          const downRes = planL2BandArb({
+            pair, direction: oppDir, aBook: bookA.snapshot, bBook: bookB.snapshot,
+            aFeeBps: fees.aFeeBps, bFeeBps: fees.bFeeBps, midlineBps: baseline.median, bandBps: bandFor(oppDir), invAddBps: 0,
+            takeFraction, minOrderUsd, maxOrderUsd: Math.min(currentOldUsd, perTradeUsd), headroomUsd: currentOldUsd, now: time, maxBookAgeMs,
+          });
+          if (downRes.ok) {
+            const downSpread = syntheticSpreadFromL2Plan(pair, sample, downRes.plan);
+            const downDev = oppDir === 'a_rich' ? downSpread.sellA - baseline.median : baseline.median - downSpread.buyA;
+            return done(null, true, downDev, downRes.plan.vwapNetEdgeBps);
+          }
+        }
+      }
+
       const roomUsd = Math.max(0, arbConfig.maxPairNotionalUsd - Math.abs(netNotional));
       for (const dir of effectiveParams.directions) {
-        const bandDir = dir === 'a_rich'
-          ? (snap.breakdown?.l2BandRichBps ?? Math.max(0.5, snap.entryBpsRich - feeOneWay))
-          : (snap.breakdown?.l2BandCheapBps ?? Math.max(0.5, snap.entryBpsCheap - feeOneWay));
+        const bandDir = bandFor(dir);
         const adding = isAddingInventoryDirection(netNotional, dir);
         const invAdd = computeInvAddBps(netNotional, arbConfig.maxPairNotionalUsd, adding, arbConfig.l2InvFloorFrac ?? 0.25, arbConfig.l2InvScaleBps ?? 10);
         const res = planL2BandArb({
           pair, direction: dir, aBook: bookA.snapshot, bBook: bookB.snapshot,
           aFeeBps: fees.aFeeBps, bFeeBps: fees.bFeeBps, midlineBps: baseline.median, bandBps: bandDir, invAddBps: invAdd,
-          takeFraction: arbConfig.l2TakeFraction ?? 0.5, minOrderUsd: arbConfig.l2MinOrderUsd ?? 10,
-          maxOrderUsd: Math.min(snap.clipUsd, liveTrader.settings().limits.perTradeUsd), headroomUsd: roomUsd, now: time, maxBookAgeMs: settings.global.maxQuoteAgeSec * 1_000,
+          takeFraction, minOrderUsd, maxOrderUsd: Math.min(snap.clipUsd, perTradeUsd), headroomUsd: roomUsd, now: time, maxBookAgeMs,
         });
         if (res.ok) {
           const spread = syntheticSpreadFromL2Plan(pair, sample, res.plan);

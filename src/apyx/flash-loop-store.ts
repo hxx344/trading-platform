@@ -209,6 +209,7 @@ interface PreparedStatements {
   getPositionByOpenTx: StatementSync;
   listActivePositionsAll: StatementSync;
   listActivePositionsMode: StatementSync;
+  listArchivedLiveDebt: StatementSync;
   insertTx: StatementSync;
   updateTx: StatementSync;
   getTx: StatementSync;
@@ -477,6 +478,8 @@ export class ApyxFlashLoopStore {
       `),
       getPosition: this.db.prepare('SELECT * FROM fl_positions WHERE id = ?'),
       getPositionByOpenTx: this.db.prepare('SELECT * FROM fl_positions WHERE open_tx_hash = ?'),
+      listArchivedLiveDebt: this.db.prepare(`SELECT * FROM fl_positions WHERE mode = 'live' AND status = 'closed'
+        AND LTRIM(borrow_shares_raw, '0') != '' ORDER BY created_at DESC, id DESC`),
       listActivePositionsAll: this.db.prepare("SELECT * FROM fl_positions WHERE status != 'closed' ORDER BY created_at DESC"),
       listActivePositionsMode: this.db.prepare("SELECT * FROM fl_positions WHERE status != 'closed' AND mode = ? ORDER BY created_at DESC"),
       insertTx: this.db.prepare(`
@@ -808,6 +811,11 @@ export class ApyxFlashLoopStore {
       ? this.stmts.listActivePositionsMode.all(mode)
       : this.stmts.listActivePositionsAll.all()) as Record<string, unknown>[];
     return rows.map(r => this.mapPosition(r));
+  }
+
+  listArchivedLiveDebt(): FlashLoopPositionRecord[] {
+    const rows = this.stmts.listArchivedLiveDebt.all() as Record<string, unknown>[];
+    return rows.map(row => this.mapPosition(row));
   }
 
   listClosedPositions(options: { before: PageCursor | null; limit: number; mode: FlashLoopMode | 'all' }): {

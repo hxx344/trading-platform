@@ -134,14 +134,14 @@ function openSupplyAndBudget(collateral: bigint, equity: bigint): Array<Record<s
   ];
 }
 
-function repayLog(assets: bigint, shares: bigint) {
+function repayLog(assets: bigint, shares: bigint, market: string = MOCK_MARKET_ID) {
   const vaultWord = padTopicAddr(VAULT_ADDR);
-  return { address: APYX_CONTRACTS.morphoBlue, topics: [eventTopic('Repay(bytes32,address,address,uint256,uint256)'), MOCK_MARKET_ID, vaultWord, vaultWord],
+  return { address: APYX_CONTRACTS.morphoBlue, topics: [eventTopic('Repay(bytes32,address,address,uint256,uint256)'), market, vaultWord, vaultWord],
     data: coder.encode(['uint256', 'uint256'], [assets, shares]) };
 }
 
-function operatorRepayLogs(assets: bigint, shares: bigint) {
-  return [...(assets > 0n ? [repayLog(assets, shares)] : []),
+function operatorRepayLogs(assets: bigint, shares: bigint, market: string = MOCK_MARKET_ID) {
+  return [...(assets > 0n ? [repayLog(assets, shares, market)] : []),
     makePositionAdjustedLog(VAULT_ADDR, OP_ADDR, 5, APYX_CONTRACTS.morphoBlue, assets, shares)];
 }
 
@@ -13772,6 +13772,149 @@ test('vault receipt evidence uses the actual equity, market, operator and legacy
   assert.deepEqual(read('deloop', indexed.filter((_, i) => i !== 4)), { ...expected, spent: null });
 });
 
+test('历史归档的 40 份额与同库活仓 10 份额按证据还款，重启继续核账并隔离市场', async t => {
+  for (const proved of [true, false]) await t.test(proved ? '份额已核实' : '总份额不符', async sub => {
+    const dir = tempDir('apyx-archived-debt-');
+    const now = 1_810_000_000_000, block = 26_572_950, usd = 10n ** 6n, apy = 10n ** 18n;
+    const chain = defaultMockChain({ blockNumber: block, blockTimestampSec: now / 1000, finalizedBlockNumber: block - 10,
+      collateralApy: 100n * apy, debtUsdc: 50n * usd, borrowShares: 50n * usd, operatorNonce: 2 });
+    const binance: FakeBinanceState = { bid: '99.90', ask: '100.10', now: () => now, shortQty: '0', longQty: '0', openOrders: [], placed: [] };
+    const create = () => new ApyxFlashLoopEngine({ dataDir: dir, getMonitorSnapshot: () => makeSnapshot({ now, blockNumber: chain.blockNumber }),
+      binance: makeFakeBinance(binance), binanceBinding: BINANCE_BINDING, createRpcClient: () => makeFakeRpc(chain),
+      now: () => now, sleep: async () => undefined, log: () => undefined });
+    const hash = (n: number) => '0x' + BigInt(n).toString(16).padStart(64, '0');
+    const otherMarket = FLASH_LOOP_CONTRACTS.morphoApyApxMarketId;
+    const signal = new AbortController().signal;
+    let engine = create();
+    function addRepayment(nonce: number, marketId: string, before: bigint | undefined, decimals: number) {
+      engine.store.insertTx({ kind: 'operator_repay', id: 'pay' + nonce, txHash: hash(nonce), nonce, mode: 'live', positionId: null,
+        status: 'inflight', targetBlock: block, blockNumber: null, blockHash: null, submitMode: 'bundle', routerMode: 'pendle',
+        builderSummaryJson: null, gasUsed: null, effectiveGasPriceWei: null, feeEth: null, equityUsdc: 0, debtDeltaUsdc: 0, apyDelta: 0,
+        walletAddress: VAULT_ADDR, operatorAddress: OP_ADDR, deadlineBlock: block + 15, error: null, createdAt: now, updatedAt: now,
+        contextJson: JSON.stringify({ marketId, loanDecimals: decimals, preBorrowSharesRaw: before?.toString() }) });
+    }
+    function receipt(nonce: number, height: number, market: string, amount: bigint) {
+      const logs = operatorRepayLogs(amount, amount, market);
+      chain.blockNumber = height;
+      chain.operatorNonce = nonce + 1;
+      chain.blockHashes.set(height, hash(height));
+      chain.receipts.set(hash(nonce), { transactionHash: hash(nonce), from: OP_ADDR, to: VAULT_ADDR, blockNumber: '0x' + height.toString(16),
+        blockHash: hash(height), status: '0x1', logs });
+    }
+    try {
+      await engine.setupWallet(BASE_WALLET);
+      const base = { mode: 'live' as const, vaultAddress: VAULT_ADDR, equityUsdc: 60, debtUsdc: 40, collateralApy: 100, equityUsdcRaw: String(60n * usd),
+        debtUsdcRaw: String(40n * usd), collateralApyRaw: String(100n * apy), borrowSharesRaw: String(40n * usd), closedCollateralApyRaw: String(100n * apy),
+        repaidDebtUsdcRaw: '0', entryPriceUsdc: 1, entryAnchorCr: 1, entryVaultRate: 1, entryVaultRate18: String(apy), routerUsed: 'pendle' as const,
+        closeTxHash: hash(80), hedgeSymbol: 'STRCUSDT', hedgeRatio: 1, targetHedgeQty: '1', hedgeQty: '1', unwoundHedgeQty: '1', hedgeAvgPrice: '100',
+        unwindAvgPrice: '95', hedgeFeeUsdc: 2, realizedPnlUsdc: 45, attentionReason: null, binanceAccountKey: BINANCE_ACCOUNT_KEY,
+        marketKey: 'apyusd-usdc', marketId: MOCK_MARKET_ID, createdAt: now - 100, updatedAt: now - 50 };
+      engine.store.insertPosition({ ...base, id: 'old', openTxHash: hash(70), status: 'closed', closedAt: now - 50 });
+      const active = { ...base, status: 'hedged' as const, closedAt: null, closeTxHash: null, closedCollateralApyRaw: '0', hedgeQty: '0', unwoundHedgeQty: '0',
+        hedgeAvgPrice: null, unwindAvgPrice: null, hedgeFeeUsdc: 0, realizedPnlUsdc: null, debtUsdc: 10, debtUsdcRaw: String(10n * usd), borrowSharesRaw: String(10n * usd) };
+      engine.store.insertPosition({ ...active, id: 'live', openTxHash: hash(71) });
+      engine.store.insertPosition({ ...active, id: 'other', openTxHash: hash(72), marketKey: 'apyusd-apxusd', marketId: otherMarket,
+        debtUsdc: 7, debtUsdcRaw: String(7n * apy), borrowSharesRaw: String(7n * apy) });
+      await engine.drain();
+      engine = create();
+      addRepayment(2, MOCK_MARKET_ID, (proved ? 50n : 60n) * usd, 6);
+      chain.debtUsdc = chain.borrowShares = 25n * usd;
+      receipt(2, block, MOCK_MARKET_ID, 25n * usd);
+      await engine.recoverOnBoot(signal);
+      const old = engine.store.getPosition('old')!, live = engine.store.getPosition('live')!;
+      assert.equal(JSON.parse(engine.store.getTx('pay2')!.contextJson!).repaidSharesRaw, String(25n * usd));
+      if (proved) {
+        assert.equal(old.borrowSharesRaw, String(20n * usd));
+        assert.equal(live.borrowSharesRaw, String(5n * usd));
+        assert.equal(old.repaidDebtUsdcRaw, String(20n * usd));
+        assert.equal(old.realizedPnlUsdc, 82, '25 remaining net + 60 equity - 5 closed-hedge PnL + 2 fees');
+        assert.equal(old.status, 'unwinding');
+        assert.equal(old.closedAt, null);
+        receipt(2, block + 1, MOCK_MARKET_ID, 20n * usd);
+        chain.debtUsdc = chain.borrowShares = 30n * usd;
+        await engine.recoverOnBoot(signal);
+        assert.equal(engine.store.getPosition('old')?.borrowSharesRaw, String(24n * usd));
+        assert.equal(engine.store.getPosition('old')?.realizedPnlUsdc, 86);
+      } else {
+        assert.equal(old.borrowSharesRaw, String(40n * usd));
+        assert.equal(live.borrowSharesRaw, String(10n * usd));
+        assert.equal(old.realizedPnlUsdc, 45);
+        assert.equal(live.realizedPnlUsdc, null);
+        assert.equal(old.status, 'attention');
+        assert.ok(engine.store.getMeta('reorg_ledger_hold:old'));
+        assert.ok(engine.store.getMeta('repay_applied:pay2'));
+        assert.ok(engine.store.getTx('pay2')?.error);
+      }
+      chain.finalizedBlockNumber = chain.blockNumber;
+      await engine.drain();
+      engine = create();
+      await engine.recoverOnBoot(signal);
+      assert.equal(engine.store.getPosition('other')?.borrowSharesRaw, String(7n * apy));
+      addRepayment(3, MOCK_MARKET_ID, 30n * usd, 6);
+      chain.debtUsdc = chain.borrowShares = 0n;
+      receipt(3, block + 2, MOCK_MARKET_ID, 30n * usd);
+      await engine.recoverOnBoot(signal);
+      assert.equal(engine.store.getPosition('old')?.status, proved ? 'closed' : 'attention');
+      assert.equal(engine.store.getPosition('old')?.realizedPnlUsdc, proved ? 5 : 45);
+      assert.equal(engine.store.getPosition('old')?.repaidDebtUsdcRaw, String((proved ? 40n : 0n) * usd));
+      assert.equal(engine.store.getPosition('live')?.repaidDebtUsdcRaw, String((proved ? 10n : 0n) * usd));
+      addRepayment(4, otherMarket, 7n * apy, 18);
+      receipt(4, block + 3, otherMarket, 7n * apy);
+      await engine.recoverOnBoot(signal);
+      assert.equal(engine.store.getPosition('other')?.borrowSharesRaw, '0');
+      assert.equal(engine.store.getPosition('other')?.repaidDebtUsdcRaw, String(7n * apy));
+      if (proved) await sub.test('三仓各一份额且末仓为零，零权重正还款持久待核', async () => {
+        const ids = ['tiny1', 'tiny2', 'tiny3'];
+        for (const [i, id] of ids.entries()) {
+          engine.store.insertPosition({ ...active, id, openTxHash: hash(90 + i), marketKey: 'apyusd-apxusd', marketId: otherMarket,
+            debtUsdcRaw: '1', borrowSharesRaw: '1', createdAt: now + i });
+        }
+        addRepayment(5, otherMarket, undefined, 18);
+        receipt(5, block + 4, otherMarket, 2n);
+        await engine.recoverOnBoot(signal);
+        const rows = ids.map(id => engine.store.getPosition(id)!);
+        assert.equal(rows.reduce((sum, p) => sum + BigInt(p.borrowSharesRaw), 0n), 1n);
+        assert.equal(rows.reduce((sum, p) => sum + BigInt(p.repaidDebtUsdcRaw), 0n), 2n);
+        assert.equal(engine.store.getPosition('other')?.repaidDebtUsdcRaw, String(7n * apy));
+        addRepayment(6, otherMarket, 1n, 18);
+        receipt(6, block + 5, otherMarket, 1n);
+        await engine.recoverOnBoot(signal);
+        const prior = ids.map(id => engine.store.getPosition(id)!.repaidDebtUsdcRaw);
+        assert.deepEqual(prior, ['1', '1', '1']);
+        addRepayment(7, otherMarket, 0n, 18);
+        receipt(7, block + 6, otherMarket, 1n);
+        await engine.recoverOnBoot(signal);
+        chain.finalizedBlockNumber = chain.blockNumber;
+        await engine.drain();
+        engine = create();
+        await engine.recoverOnBoot(signal);
+        assert.deepEqual(ids.map(id => engine.store.getPosition(id)!.repaidDebtUsdcRaw), prior);
+        assert.equal(engine.store.getPosition('other')?.repaidDebtUsdcRaw, String(7n * apy));
+        assert.equal(engine.store.getPosition('live')?.status, 'hedged');
+        assert.equal(JSON.parse(engine.store.getTx('pay7')!.contextJson!).repaidAssetsRaw, '1');
+        assert.ok(engine.store.getTx('pay7')?.error);
+        assert.ok(engine.store.getMeta('repay_applied:pay7'));
+        engine.store.insertPosition({ ...active, id: 'last-share', openTxHash: hash(99), marketKey: 'apyusd-apxusd', marketId: otherMarket,
+          debtUsdcRaw: '1', borrowSharesRaw: '1', createdAt: now + 10 });
+        addRepayment(8, otherMarket, undefined, 18);
+        receipt(8, block + 7, otherMarket, 2n);
+        await engine.recoverOnBoot(signal);
+        assert.match(engine.store.getTx('pay8')?.error ?? '', /超过仓位合计份额/);
+        assert.equal(engine.store.getPosition('last-share')?.borrowSharesRaw, '1');
+        addRepayment(9, otherMarket, 2n, 18);
+        receipt(9, block + 8, otherMarket, 1n);
+        await engine.recoverOnBoot(signal);
+        assert.match(engine.store.getTx('pay9')?.error ?? '', /交易前链上总份额/);
+        assert.equal(engine.store.getPosition('last-share')?.repaidDebtUsdcRaw, '0');
+      });
+      assert.equal(binance.placed.length, 0);
+    } finally {
+      await engine.drain();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
 test('partial receipts survive restart, canonical equity replaces the original amount, and a collateral refund retains the STRC hedge', async () => {
   const dir = tempDir('apyx-loop-receipt-restart-');
   let now = 1_810_000_000_000;
@@ -13838,8 +13981,36 @@ test('partial receipts survive restart, canonical equity replaces the original a
     assert.equal(binance.placed.length, 1, 'the recovered open has one hedge');
     binance.placed.length = 0;
     assert.equal(engine.store.getPosition(pos.id)?.equityUsdcRaw, String(7n * usd), 'old, still unfinalized estimates must be rechecked in their original block');
+    // On a new block the completed hedge is held temporarily while the provider indexes the evidence.
+    putReceipt(openHash, block + 1, makeOpen(0n).slice(1));
+    await engine.recoverOnBoot(signal);
+    assert.equal(engine.store.getPosition(pos.id)?.status, 'attention');
+    const pendingOpen = engine.store.getTx('open')!;
+    assert.equal(JSON.parse(pendingOpen.contextJson!).pendingReceipt.openHedgeHoldPositionId, pos.id);
+    await engine.drain();
+    engine = newEngine();
     putReceipt(openHash, block + 1, makeOpen(0n));
     await engine.recoverOnBoot(signal);
+    assert.equal(engine.store.getPosition(pos.id)?.status, 'hedged');
+    assert.equal(engine.store.getPosition(pos.id)?.attentionReason, null);
+    assert.equal(binance.placed.length, 0);
+
+    // An older temporary record has the transaction's pending proof but no explicit transition owner field.
+    const oldPendingContext = JSON.parse(pendingOpen.contextJson!);
+    delete oldPendingContext.pendingReceipt.openHedgeHoldPositionId;
+    engine.store.updateTx({ ...pendingOpen, contextJson: JSON.stringify(oldPendingContext) });
+    engine.store.updatePosition({ ...engine.store.getPosition(pos.id)!, status: 'attention', attentionReason: pendingOpen.error });
+    await engine.recoverOnBoot(signal);
+    assert.equal(engine.store.getPosition(pos.id)?.status, 'hedged');
+    assert.equal(engine.store.getPosition(pos.id)?.attentionReason, null);
+    engine.store.updateTx({ ...pendingOpen, contextJson: JSON.stringify(oldPendingContext) });
+    const manuallyHeld = { ...engine.store.getPosition(pos.id)!, status: 'attention' as const, attentionReason: '账户另有核账事项' };
+    engine.store.updatePosition(manuallyHeld);
+    await engine.recoverOnBoot(signal);
+    assert.equal(engine.store.getPosition(pos.id)?.attentionReason, manuallyHeld.attentionReason);
+    assert.equal(engine.store.getPosition(pos.id)?.status, 'attention');
+    assert.equal(binance.placed.length, 0);
+    engine.store.updatePosition({ ...engine.store.getPosition(pos.id)!, status: 'hedged', attentionReason: null });
     assert.equal(engine.store.getPosition(pos.id)?.equityUsdcRaw, '0');
     assert.equal(engine.store.getTx('open')?.equityUsdc, 0);
     chain.finalizedBlockNumber = block + 1;

@@ -499,6 +499,7 @@ interface OpenTxContext {
   preDebtUsdcRaw: string;
   preBorrowSharesRaw: string;
   preLoanBalanceRaw?: string;
+  pendingReceipt?: { blockHash?: string; openHedgeHoldPositionId?: string };
 }
 
 interface DeLoopTxContext {
@@ -971,6 +972,20 @@ function verifiedReceiptContext(ctx: object | null, proof: LoopSettlement): stri
   }
   delete complete.pendingReceipt;
   return JSON.stringify(complete);
+}
+
+function repaymentAllocations(snapshots: ReorgPositionSnapshot[], assets: bigint, shares: bigint): Array<{ assets: bigint; shares: bigint }> {
+  const total = snapshots.reduce((sum, s) => sum + BigInt(s.prevBorrowSharesRaw), 0n);
+  if (total === 0n) return snapshots.map(() => ({ assets: 0n, shares: 0n }));
+  let cumulative = 0n;
+  return snapshots.map(s => {
+    const previous = cumulative;
+    cumulative += BigInt(s.prevBorrowSharesRaw);
+    return {
+      assets: assets * cumulative / total - assets * previous / total,
+      shares: shares * cumulative / total - shares * previous / total,
+    };
+  });
 }
 
 function completeSettlement(proof: LoopSettlement | null): boolean {
@@ -8672,6 +8687,12 @@ export class ApyxFlashLoopEngine {
           return;
         }
         const oldCol = BigInt(pos.collateralApyRaw);
+        // Older pending records used this exact reason exclusively when suspending an already hedged open.
+        const heldPosition = ctx?.pendingReceipt?.openHedgeHoldPositionId;
+        const resumeHedged = pos.status === 'attention' && pos.attentionReason === pendingLoopEvidence
+          && latestTx.error === pendingLoopEvidence && oldCol === newCol && latestTx.txHash.toLowerCase() === pos.openTxHash?.toLowerCase()
+          && (heldPosition === pos.id || (heldPosition === undefined && typeof ctx?.pendingReceipt?.blockHash === 'string'))
+          && !this.store.getMeta(`reorg_ledger_hold:${pos.id}`) && !this.store.getMeta(`collateral_sale_hold:${pos.id}`);
         const colDiff = newCol > oldCol ? newCol - oldCol : oldCol - newCol;
         const colDriftExceedsThreshold = oldCol > 0n && colDiff * 10_000n > oldCol * 100n;
         const entryPriceUsdc = colNum > 0 ? Math.round(((equityNum + debtNum) / colNum) * 1e6) / 1e6 : pos.entryPriceUsdc;
@@ -8680,7 +8701,7 @@ export class ApyxFlashLoopEngine {
           : null;
         this.store.updatePosition({
           ...pos,
-          status: colDriftExceedsThreshold ? 'attention' : pos.status,
+          status: colDriftExceedsThreshold ? 'attention' : resumeHedged ? 'hedged' : pos.status,
           equityUsdc: equityNum,
           equityUsdcRaw: newEquity.toString(),
           debtUsdc: debtNum,
@@ -8689,7 +8710,7 @@ export class ApyxFlashLoopEngine {
           collateralApyRaw: newCol.toString(),
           borrowSharesRaw: newShares.toString(),
           entryPriceUsdc,
-          attentionReason: driftMsg ?? pos.attentionReason,
+          attentionReason: driftMsg ?? (resumeHedged ? null : pos.attentionReason),
           updatedAt: nowMs,
         });
         if (driftMsg) {
@@ -8926,12 +8947,24 @@ export class ApyxFlashLoopEngine {
             if (this.positionBelongsToMarket(p, txVault, marketIdLower)) targetPosIds.add(p.id);
           }
         }
+        const archived = this.archivedRepayPositions(txVault, marketIdLower);
+        for (const p of archived.owned) targetPosIds.add(p.id);
         const higherConflicts = this.findHigherNonceTipConflicts(
           latestTx,
           txVault,
           targetPosIds,
           snapshots === null,
         );
+        const allocationIssue = this.repaymentAllocationIssue(ctx, snapshots, archived, newRepaidAssets, newRepaidShares);
+        if (allocationIssue) {
+          this.store.updateTx({ ...baseTxUpdate, debtDeltaUsdc: -scaleBigInt(newRepaidAssets, loanDec, 2), error: allocationIssue });
+          if (!this.store.getMeta(`repay_archived_review:${latestTx.id}`)) {
+            this.store.setMeta(`repay_archived_review:${latestTx.id}`, JSON.stringify(archived));
+          }
+          this.retainReorgConflict(latestTx, txVault, marketIdLower, targetPosIds, higherConflicts, allocationIssue);
+          alertText = allocationIssue;
+          return;
+        }
         if (higherConflicts.length > 0 || this.hasReorgLedgerHold(targetPosIds, txVault, marketIdLower)) {
           this.store.updateTx({ ...baseTxUpdate, debtDeltaUsdc: -scaleBigInt(newRepaidAssets, loanDec, 2) });
           const conflictSummary = higherConflicts.map(c => `${c.kind}#${c.nonce}(${c.txHash.slice(0, 12)})`).join('、');
@@ -8958,23 +8991,17 @@ export class ApyxFlashLoopEngine {
           ...baseTxUpdate,
           debtDeltaUsdc: -scaleBigInt(newRepaidAssets, loanDec, 2),
         });
-        const totalShares = snapshots.reduce((sum, s) => sum + BigInt(s.prevBorrowSharesRaw), 0n);
-        let usedRepaid = 0n;
-        let usedShares = 0n;
+        const allocations = repaymentAllocations(snapshots, newRepaidAssets, newRepaidShares);
         for (let i = 0; i < snapshots.length; i++) {
           const s = snapshots[i]!;
           const pos = this.store.getPosition(s.positionId);
           if (!pos) continue;
-          const isLast = i === snapshots.length - 1;
           const prevShares = BigInt(s.prevBorrowSharesRaw);
-          const allocRepaid = isLast
-            ? newRepaidAssets - usedRepaid
-            : (totalShares > 0n ? (newRepaidAssets * prevShares) / totalShares : newRepaidAssets / BigInt(snapshots.length));
-          const allocShares = isLast
-            ? newRepaidShares - usedShares
-            : (totalShares > 0n ? (newRepaidShares * prevShares) / totalShares : newRepaidShares / BigInt(snapshots.length));
-          usedRepaid += allocRepaid;
-          usedShares += allocShares;
+          const { assets: allocRepaid, shares: allocShares } = allocations[i]!;
+          if (s.prevStatus === 'closed' && prevShares > 0n) {
+            this.applyArchivedDebtRepay(pos, s, allocRepaid, allocShares, loanDec, nowMs);
+            continue;
+          }
           const remainingShares = prevShares > allocShares ? prevShares - allocShares : 0n;
           const basePnl = allocRepaid === 0n ? s.prevRealizedPnlUsdc
             : Math.round(((s.prevRealizedPnlUsdc ?? 0) - scaleBigInt(allocRepaid, loanDec, 2)) * 100) / 100;
@@ -9311,7 +9338,10 @@ export class ApyxFlashLoopEngine {
               updatedAt: nowMs,
             });
           }
-          this.store.setMeta(snapKey, null);
+          if (snapshots.some(s => s.prevStatus === 'closed' && BigInt(s.prevBorrowSharesRaw) > 0n)) {
+            this.retainReorgConflict(latest, latest.walletAddress ?? this.vaultAddress() ?? '', txMarket,
+              new Set(snapshots.map(s => s.positionId)), [], '历史归档仓的还款已重组孤立；原净盈亏与执行快照已保留，请核对债务份额');
+          } else this.store.setMeta(snapKey, null);
         } else {
           const vaultAddr = latest.walletAddress ? lower(latest.walletAddress) : null;
           for (const pos of this.store.listActivePositions('live')) {
@@ -9618,6 +9648,62 @@ export class ApyxFlashLoopEngine {
     return !!address && lower(address) === lower(vault) && lower(market) === lower(marketId);
   }
 
+  private archivedRepayPositions(vault: string, marketId: string): { owned: FlashLoopPositionRecord[]; unbound: FlashLoopPositionRecord[] } {
+    const owned: FlashLoopPositionRecord[] = [], unbound: FlashLoopPositionRecord[] = [];
+    for (const pos of this.store.listArchivedLiveDebt()) {
+      const market = pos.marketId ?? getFlashLoopMarket(pos.marketKey === 'apyusd-apxusd' ? 'apyusd-apxusd' : 'apyusd-usdc').marketId;
+      if (lower(market) !== lower(marketId)) continue;
+      const origin = !pos.vaultAddress && pos.openTxHash ? this.store.getTxByHash(pos.openTxHash) : null;
+      const address = pos.vaultAddress ?? origin?.walletAddress;
+      if (!address) unbound.push(pos);
+      else if (lower(address) === lower(vault)) owned.push(pos);
+    }
+    return { owned, unbound };
+  }
+
+  private repaymentAllocationIssue(
+    ctx: Partial<OperatorRepayTxContext> | null, snapshots: ReorgPositionSnapshot[] | null,
+    archived: { owned: FlashLoopPositionRecord[]; unbound: FlashLoopPositionRecord[] }, paid: bigint, burned: bigint,
+  ): string | null {
+    const legacy = snapshots?.filter(s => s.prevStatus === 'closed' && BigInt(s.prevBorrowSharesRaw) > 0n) ?? [];
+    const total = snapshots?.reduce((sum, s) => sum + BigInt(s.prevBorrowSharesRaw), 0n) ?? 0n;
+    if (total === 0n && (paid > 0n || burned > 0n)) return '本次规范还款有到账金额或已烧份额，找不到对应仓位的借款份额；保留原账与回执，请人工核对';
+    if (burned > total) return '本次规范回执已烧份额超过仓位合计份额；保留原账与还款回执，请人工核对';
+    const sharesMatch = typeof ctx?.preBorrowSharesRaw === 'string' && /^\d+$/.test(ctx.preBorrowSharesRaw)
+      && BigInt(ctx.preBorrowSharesRaw) === total;
+    if (ctx?.preBorrowSharesRaw != null && !sharesMatch) return '交易前链上总份额与本市场仓位账不一致，保留原账与规范还款回执，请人工核对';
+    if (archived.unbound.length && !sharesMatch) return '历史归档残债的原金库和本次还款份额未核齐，保留原账与规范回执，请人工核对';
+    if (!legacy.length && !archived.owned.length) return null;
+    if (archived.owned.some(pos => !legacy.some(s => s.positionId === pos.id)) || !sharesMatch || burned === 0n) {
+      return '历史已归档仓仍有债务份额，交易前链上总份额、存量仓分摊或本次还款未能核齐；原账及规范还款回执已保留，请人工核对';
+    }
+    for (const s of legacy) {
+      const pos = this.store.getPosition(s.positionId);
+      if (!pos || !Number.isFinite(s.prevRealizedPnlUsdc) || s.prevClosedAt == null || s.prevAttentionReason
+        || BigInt(s.prevClosedCollateralApyRaw) !== BigInt(pos.collateralApyRaw)
+        || !isZero(sub(pos.hedgeQty, pos.unwoundHedgeQty))
+        || (!isZero(pos.unwoundHedgeQty) && ![pos.hedgeAvgPrice, pos.unwindAvgPrice].every(p => p && Number(p) > 0 && Number.isFinite(Number(p))))) {
+        return '历史已归档仓的净盈亏、撤押或已平对冲无法核实；原账及规范还款回执已保留，请人工核对';
+      }
+    }
+    return null;
+  }
+
+  private applyArchivedDebtRepay(
+    pos: FlashLoopPositionRecord, before: ReorgPositionSnapshot, paid: bigint, burned: bigint, decimals: number, now: number,
+  ): void {
+    const remaining = BigInt(before.prevBorrowSharesRaw) - burned;
+    const netPnl = Math.round((before.prevRealizedPnlUsdc! - scaleBigInt(paid, decimals, 2)) * 100) / 100;
+    const otherAttention = pos.status === 'attention' && !!pos.attentionReason;
+    const complete = remaining === 0n && !otherAttention;
+    // An archived row stores final net PnL. Restore the open-row basis once if debt remains.
+    const pnl = complete ? netPnl : Math.round((netPnl + pos.equityUsdc - this.computeHedgePnlUsdc(pos) + pos.hedgeFeeUsdc) * 100) / 100;
+    this.store.updatePosition({ ...pos, borrowSharesRaw: remaining.toString(),
+      repaidDebtUsdcRaw: (BigInt(before.prevRepaidDebtUsdcRaw) + paid).toString(), realizedPnlUsdc: pnl,
+      status: otherAttention ? 'attention' : complete ? 'closed' : 'unwinding',
+      closedAt: complete ? now : null, updatedAt: now });
+  }
+
   private deferLoopEvidence(tx: FlashLoopTxRecord, proof: LoopSettlement | null, blockNumber: number, blockHash: string): void {
     const current = this.store.getTx(tx.id);
     if (!current || current.finalityState === 'finalized' || current.finalityState === 'reorged') return;
@@ -9627,14 +9713,15 @@ export class ApyxFlashLoopEngine {
       repaidSharesRaw: proof.shares.toString(), proceedsRaw: proof.proceeds.toString(),
     } : {};
     const candidate = ctx.pendingReceipt?.blockHash === blockHash ? ctx.pendingReceipt : {};
-    const contextJson = JSON.stringify({ ...ctx, pendingReceipt: { ...candidate, blockNumber, blockHash, ...partial } });
+    const pos = current.kind === 'open' && current.finalityState === 'tip_confirmed'
+      ? (current.positionId ? this.store.getPosition(current.positionId) : this.store.getPositionByOpenTxHash(current.txHash)) : null;
+    const suspendHedge = pos?.status === 'hedged' && !pos.attentionReason;
+    const openHedgeHoldPositionId = suspendHedge ? pos.id : ctx.pendingReceipt?.openHedgeHoldPositionId;
+    const contextJson = JSON.stringify({ ...ctx, pendingReceipt: { ...candidate, blockNumber, blockHash, ...partial, openHedgeHoldPositionId } });
     if (current.error === pendingLoopEvidence && current.contextJson === contextJson) return;
     this.store.tx(() => {
       this.store.updateTx({ ...current, contextJson, error: pendingLoopEvidence, updatedAt: this.now() });
-      if (current.kind === 'open' && current.finalityState === 'tip_confirmed' && current.positionId) {
-        const pos = this.store.getPosition(current.positionId);
-        if (pos?.status === 'hedged') this.store.updatePosition({ ...pos, status: 'attention', attentionReason: pendingLoopEvidence, updatedAt: this.now() });
-      }
+      if (suspendHedge) this.store.updatePosition({ ...pos, status: 'attention', attentionReason: pendingLoopEvidence, updatedAt: this.now() });
     });
     if (current.error !== pendingLoopEvidence) this.onAlert?.('apyx-fault', pendingLoopEvidence);
   }
@@ -9825,6 +9912,7 @@ export class ApyxFlashLoopEngine {
       const loanDec = ctx?.loanDecimals ?? marketMeta.loanDecimals;
       if (settlement?.kind !== 'operator_repay') return;
       const { assets: repaidAssets, shares: repaidShares } = settlement;
+      let allocationIssue: string | null = null;
 
       this.store.tx(() => {
         const freshTx = this.store.getTx(tx.id);
@@ -9844,34 +9932,30 @@ export class ApyxFlashLoopEngine {
           error: null,
           updatedAt: nowMs,
         });
-        const targets = this.store.listActivePositions('live').filter(p => this.positionBelongsToMarket(p, vaultAddr, marketIdLower));
-        const totalShares = targets.reduce((s, p) => s + BigInt(p.borrowSharesRaw), 0n);
-        const repaySnapshots: ReorgPositionSnapshot[] = [];
-        let usedRepaid = 0n;
-        let usedShares = 0n;
-        for (let i = 0; i < targets.length; i++) {
+        const archived = this.archivedRepayPositions(vaultAddr, marketIdLower);
+        const targets = this.store.listActivePositions('live').filter(p => this.positionBelongsToMarket(p, vaultAddr, marketIdLower)).concat(archived.owned);
+        const repaySnapshots: ReorgPositionSnapshot[] = targets.map(pos => ({
+          positionId: pos.id, prevStatus: pos.status, prevClosedCollateralApyRaw: pos.closedCollateralApyRaw,
+          prevRepaidDebtUsdcRaw: pos.repaidDebtUsdcRaw, prevBorrowSharesRaw: pos.borrowSharesRaw, prevCloseTxHash: pos.closeTxHash,
+          prevRealizedPnlUsdc: pos.realizedPnlUsdc, prevClosedAt: pos.closedAt, prevAttentionReason: pos.attentionReason,
+        }));
+        const targetIds = new Set(targets.map(p => p.id));
+        allocationIssue = this.repaymentAllocationIssue(ctx, repaySnapshots, archived, repaidAssets, repaidShares)
+          ?? (this.hasReorgLedgerHold(targetIds, vaultAddr, marketIdLower) ? '本市场尚有待核的仓位账目，保留原账及本次规范还款回执，请人工核对' : null);
+        if (allocationIssue) {
+          if (archived.unbound.length) this.store.setMeta(`repay_archived_review:${freshTx.id}`, JSON.stringify(archived.unbound));
+          this.retainReorgConflict(freshTx, vaultAddr, marketIdLower, targetIds, [], allocationIssue);
+          this.store.updateTx({ ...this.store.getTx(freshTx.id)!, error: allocationIssue });
+        }
+        const allocations = allocationIssue ? [] : repaymentAllocations(repaySnapshots, repaidAssets, repaidShares);
+        for (let i = 0; i < allocations.length; i++) {
           const pos = targets[i]!;
-          repaySnapshots.push({
-            positionId: pos.id,
-            prevStatus: pos.status,
-            prevClosedCollateralApyRaw: pos.closedCollateralApyRaw,
-            prevRepaidDebtUsdcRaw: pos.repaidDebtUsdcRaw,
-            prevBorrowSharesRaw: pos.borrowSharesRaw,
-            prevCloseTxHash: pos.closeTxHash,
-            prevRealizedPnlUsdc: pos.realizedPnlUsdc,
-            prevClosedAt: pos.closedAt,
-            prevAttentionReason: pos.attentionReason,
-          });
-          const isLast = i === targets.length - 1;
           const prevShares = BigInt(pos.borrowSharesRaw);
-          const allocRepaid = isLast
-            ? repaidAssets - usedRepaid
-            : (totalShares > 0n ? (repaidAssets * prevShares) / totalShares : repaidAssets / BigInt(targets.length));
-          const allocShares = isLast
-            ? repaidShares - usedShares
-            : (totalShares > 0n ? (repaidShares * prevShares) / totalShares : repaidShares / BigInt(targets.length));
-          usedRepaid += allocRepaid;
-          usedShares += allocShares;
+          const { assets: allocRepaid, shares: allocShares } = allocations[i]!;
+          if (pos.status === 'closed') {
+            this.applyArchivedDebtRepay(pos, repaySnapshots[i]!, allocRepaid, allocShares, loanDec, nowMs);
+            continue;
+          }
           this.store.updatePosition({
             ...pos,
             borrowSharesRaw: (prevShares > allocShares ? prevShares - allocShares : 0n).toString(),
@@ -9882,7 +9966,7 @@ export class ApyxFlashLoopEngine {
           });
           if (pos.status === 'unwinding' && prevShares > 0n && allocShares >= prevShares) this.tryFinalizePosition(pos.id, false);
         }
-        if (initialFinality === 'tip_confirmed') {
+        if (initialFinality === 'tip_confirmed' || allocationIssue) {
           this.store.setMeta(`repay_applied:${freshTx.id}`, JSON.stringify(repaySnapshots));
         }
         if (freshTx.walletAddress && freshTx.operatorAddress) {
@@ -9892,6 +9976,7 @@ export class ApyxFlashLoopEngine {
           this.convergeSiblingNonceInflight(freshTx, finalizedBlockHash, nowMs);
         }
       });
+      if (allocationIssue) this.onAlert?.('apyx-fault', allocationIssue);
       return;
     }
 

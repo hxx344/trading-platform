@@ -5089,6 +5089,7 @@ export class ApyxExecEngine {
               // 独立唤醒已证实同一规范块中的胜者。胜者的成交、余额核对仍由正常巡检完成。
               ownConfirmed = ownPendingSibling;
             } else {
+              if (block) this.confirmedUidCancelBlocks.delete(replHash);
               this.log(
                 `Vault 交易 ${tx.kind}（${tx.txHash.slice(0, 12)}…，nonce ${tx.nonce}）命中的替代交易 ${ownPendingSibling.kind}（${ownPendingSibling.txHash.slice(0, 12)}…）仍在 pending，暂缓本拍结清直至核实最终回执`,
               );

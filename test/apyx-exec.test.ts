@@ -1491,7 +1491,8 @@ test('CoW 订单簿长时间不返回，持久化撤单按真实时间唤醒并�
     const world = await createVmVaultWorld({ ownerAddr: OTHER_ADDR, operatorAddr: TEST_ADDR, nowSec: sec, vaultVersion: 3 });
     const cow = makeFakeCow(), bn = makeFakeBinance({ now: Date.now, bid: '100', ask: '100.1', shortQty: '0' });
     let expensive = many || stop, estimates = 0, blocked = false, finished = false, holdHistory = false;
-    let hideWinner: string | undefined, winnerChecks = 0;
+    let winnerHash: string | undefined, winnerView: 'unavailable' | 'different' | 'current' = 'unavailable';
+    let winnerChecks = 0, differingChecks = 0, matchingChecks = 0;
     const logs: string[] = [];
     let release!: () => void;
     const held = new Promise<void>(resolve => { release = resolve; });
@@ -1513,10 +1514,26 @@ test('CoW 订单簿长时间不返回，持久化撤单按真实时间唤醒并�
       }
       return value;
     }, async batch(calls) {
-      if (hideWinner && calls.some(c => c.method === 'eth_getTransactionReceipt' && c.params[0] === hideWinner)
-          && calls.some(c => c.method === 'eth_getBlockByNumber' && c.params[0] === 'finalized')) {
+      const receiptIndex = calls.findIndex(c => c.method === 'eth_getTransactionReceipt' && c.params[0] === winnerHash);
+      const headIndex = calls.findIndex(c => c.method === 'eth_getBlockByNumber' && c.params[0] === 'finalized');
+      if (winnerHash && receiptIndex >= 0 && headIndex >= 0) {
         winnerChecks++;
-        throw new Error('暂未取得胜者的最终回执');
+        if (winnerView === 'unavailable') throw new Error('暂未取得胜者的最终回执');
+        const replies = await world.rpc.batch(calls);
+        if (winnerView === 'different') {
+          // 胜者回执和该节点的最终头相符，但另一个节点给原交易的替代证明指向同高度另一块。
+          const receipt = replies[receiptIndex];
+          assert.ok(receipt?.ok && receipt.result);
+          const fields = receipt.result as { blockNumber: string; blockHash: string };
+          const block = await world.rpc.request('eth_getBlockByNumber', [fields.blockNumber, false]) as Record<string, unknown>;
+          const otherHash = numericBlockHash(90421);
+          replies[headIndex] = { ok: true, result: { ...block, hash: otherHash } };
+          replies[receiptIndex] = { ok: true, result: { ...fields, blockHash: otherHash } };
+          differingChecks++;
+        } else {
+          matchingChecks++;
+        }
+        return replies;
       }
       return (await world.rpc.batch(calls)).map((r, i) => {
         if (calls[i]!.method === 'eth_estimateGas') { estimates++; if (expensive) return { ok: true, result: toQuantity(8_000_000n) }; }
@@ -1593,7 +1610,7 @@ test('CoW 订单簿长时间不返回，持久化撤单按真实时间唤醒并�
         const winner = engine.store.listPendingVaultTxs(world.vaultAddress).find(tx => tx.txHash !== first!.txHash)!;
         assert.equal(winner.nonce, first!.nonce);
         assert.deepEqual(winner.orderUids.toSorted(), (overlap ? [shared!, y.uid] : [y.uid]).sort());
-        hideWinner = winner.txHash;
+        winnerHash = winner.txHash;
         await world.settle(y, bought.toString());
         await world.minePending();
         world.advanceBlock();
@@ -1602,8 +1619,17 @@ test('CoW 订单簿长时间不返回，持久化撤单按真实时间唤醒并�
         assert.equal(engine.store.listPendingVaultTxs(world.vaultAddress).length, 2);
         assert.notEqual(engine.store.getCowOrder(missing!)?.cancelRequestedAt, null);
         assert.equal(new Set(world.broadcastVaultCalls.map(tx => tx.txHash)).size, 2);
-        hideWinner = undefined;
+        if (overlap) {
+          winnerView = 'different';
+          await waitFor(() => differingChecks >= 2);
+          assert.equal(finished, false);
+          assert.equal(engine.store.listPendingVaultTxs(world.vaultAddress).length, 2);
+          assert.notEqual(engine.store.getCowOrder(missing!)?.cancelRequestedAt, null);
+          assert.equal(new Set(world.broadcastVaultCalls.map(tx => tx.txHash)).size, 2);
+        }
+        winnerView = 'current';
         await waitFor(() => engine.store.listRecentVaultTxs().some(tx => tx.nonce === first!.nonce + 1));
+        assert.ok(matchingChecks > 0, '只有重新读到与原交易替代证明一致的最终回执才补撤');
         const txs = engine.store.listRecentVaultTxs();
         assert.deepEqual(txs.find(tx => tx.nonce === first!.nonce + 1)?.orderUids, [missing!]);
         assert.equal(txs.find(tx => tx.txHash === first!.txHash)?.status, 'replaced');

@@ -2664,7 +2664,7 @@ DEX 页面发送策略设置、配对策略切换、双腿实盘与单边剥头�
 ### 66.6 影响面、失败时的表现与回滚
 
 - **影响面与待改/新增文件清单**：
-  - **M1 新增**：`src/varlighter/maker-types.ts`、`src/varlighter/maker-signal.ts`、`src/varlighter/maker-paper.ts`、`src/varlighter/maker-engine.ts`、`web/src/varlighter/VarLighterMaker.tsx`、`web/src/varlighter/varlighter-maker-form.ts`、`test/dex-maker-signal.test.ts`、`test/dex-maker-paper.test.ts`、`web/test/varlighter-maker-form.test.mjs`。
+  - **M1 新增**：`src/varlighter/maker-types.ts`、`src/varlighter/maker-signal.ts`、`src/varlighter/maker-paper.ts`、`src/varlighter/maker-engine.ts`、`web/src/varlighter/VarLighterMaker.tsx`、`web/src/varlighter/varlighter-maker-form.ts`、`test/dex-maker-signal.test.ts`、`test/dex-maker-paper.test.ts`、`web/test/varlighter-maker-form.test.mjs`、`web/browser/varlighter-maker.test.mjs`、`docs/reviews/2026-12-08-dexspread-maker-m1.md`。
   - **M1 修改**：
     - `src/varlighter/binance-scalp-feed.ts`（`TimedTopQuote` 增可选 `src`、支持 `onSymbolTick` 与 `matchBinanceMakerEntry`；支持合并 `scalp` 与 `maker` 目标列表，不因 `scalp.on = false` 停订）；
     - `src/varlighter/feeds.ts`（`DepthSnapshot` 增可选 `src`、`HyperliquidStream`/`LighterStream` 暴露 `onDepth` 回调并记录 `medianLagMs`）；
@@ -2682,7 +2682,7 @@ DEX 页面发送策略设置、配对策略切换、双腿实盘与单边剥头�
   - M2 撤单失败、连续单腿未对冲或重启对账不一致：立即停止新开单，残余单腿走独立减险通道（L084），仍无法收敛则标 `attention` 并告警人工介入。
   - 长驻连接与定时器：全部使用 `anySignal`（L206），停服、关闭总开关与切页时释放全部定时器与订阅。
 - **回滚**：
-  - 回滚版本为各自合入发布前的上一正式版（`sudo bash install.sh --version <上一正式版>`；M1 规划基线为 `v0.213.0`）。
+  - 回滚版本为各自合入发布前的上一正式版（`sudo bash install.sh --version <上一正式版>`；M1 合入基线回滚版本为 **`v0.215.0`**，`4ad2ddf5`）。
   - 数据库仅新增可忽略的 `state` 键与独立只增表 `maker_orders` / `maker_trades`，旧版不读不写，降级无需迁移或删库。M2 实盘降级前须先在页面停止 `maker` 实盘并确认 Entropy 无在途 ALO 挂单、两腿持仓归零。
 
 ### 66.7 本次不做（登记）
@@ -2698,7 +2698,7 @@ DEX 页面发送策略设置、配对策略切换、双腿实盘与单边剥头�
 - **M1 验证**：
   - `pnpm check`、`pnpm build:web`。
   - 后端定向单测：`test/dex-maker-signal.test.ts`（Microprice/OFI、真假价差拆分、Post-Only 不穿盘口、毒流撤单不受防抖限制、滞后与深度不足拦截）、`test/dex-maker-paper.test.ts`（`550ms` 挂单生效与 `alo_rejected`、`500ms` 撤单在途被打穿 `filled_during_cancel`、`strict` vs `optimistic` 成交口径、Lighter `250+320ms` 延迟 VWAP 对冲、`+1s/+3s/+10s` Markout、会话绑定停止 L202、重启恢复与写库失败降级）。
-  - 前端与浏览器验收：`web/test/varlighter-maker-form.test.mjs`；在 `scripts/dev-varlighter.ts` 替身后端上完成 1280 与 390 宽度页面验收（核对无 CSP 报错、无横向溢出、观察盘开关与指标渲染正常）。
+  - 前端与浏览器验收：`web/test/varlighter-maker-form.test.mjs`、`web/browser/varlighter-maker.test.mjs`（真实 CSP 下 1280/390 无溢出与 L202 会话保护）；并在 `scripts/dev-varlighter.ts` 替身后端上完成 1280 与 390 宽度页面验收。
 - **M2 验证**：
   - `test/dex-maker-live.test.ts`：覆盖 `Alo` 挂出/拒单、`cancelByCloid`、私有 WS `orderUpdates`/`userFills` 正常与断线 REST 兜底、部分成交增量对冲与最小步长残量处理（L208）、发单前落库失败拒发与重启恢复（L212）、同账户跨 `arb` 互斥与 L205 仓位归属核对、连续异常熔断与减险独立上限（L084）。
   - 真实账户最小名义实测并回填 [live-results.md](live-results.md)（Entropy `Alo` 挂单/拒单/撤单实测延迟、私有 WS `userFills` 到达延迟、Lighter 对冲实盘滑点）。

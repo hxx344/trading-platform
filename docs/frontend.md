@@ -1276,11 +1276,11 @@ DEX 价差详情在采集缺口处断开价差、基线和入场带。图形限�
 - **样式与 CSP**：新增规则全部使用设计令牌放在按需懒加载的独立样式表 `web/src/daily-report.css`（不增加首页入口体积，960px 两列、640px 单列，宽表包裹于 `.dr-table-wrap`），零内联 `style=`、零 `<script>`。
 - **验收与回滚**：通过离线预览 `scripts/dev-daily-report.ts --port 4744` 在真实无头 Chromium 的 `1280×800` 与 `390×844` 双视口完成全流程验收（配置独立机器人、发送测试卡片、`AppDialog` 移除确认、保存定时、生成含精确净值 KPI 日报、`agy` 凭据过期横幅、恢复与历史归档切换、重发卡片，两视口零横向溢出、零 `[style]`、零 JS/CSP 错误）；**回滚版本**：**`v0.210.0`**（`sudo bash install.sh --version v0.210.0`，零配置/数据库迁移）。
 
-## DEX 价差：预测型 Entropy ALO 挂单页签（`#/varlighter/maker` & `#/varlighter?tab=maker`，M1，R2，回滚版本 v0.214.0）
+## DEX 价差：预测型 Entropy ALO 挂单页签（`#/varlighter/maker` & `#/varlighter?tab=maker`，M1，R2，回滚版本 v0.215.0）
 
 - **定位与路由**：作为 DEX 价差页（[VarLighterPage.tsx](file:///web/src/varlighter/VarLighterPage.tsx)）的独立懒加载页签接入 `VARLIGHTER_TABS`（`预测挂单`），`route-parse.ts` 同时解析 `#/varlighter/maker` 与 `#/varlighter?tab=maker`；表单、校验与诊断格式化抽离进无 DOM 模块 `web/src/varlighter/varlighter-maker-form.ts`（由 `web/test/varlighter-maker-form.test.mjs` 断言与后端 `src/varlighter/maker-types.ts` 范围常量 1:1 一致）。
 - **观察模式与防误操作护栏**：
   - M1 阶段「实盘模式（M2 开放）」切换按钮强制禁用且前后端均拒绝 `mode: 'live'`，无任何私钥或实盘发单路径；
   - 顶部 KPI 与配置区展示会话编号（`sessionId`）、返佣前后净盈亏、T3 Maker 返佣模型（`userAddRate` / 目录折算）、ALO 挂单漏斗与撤单逃逸率（`canceled / (canceled + filledDuringCancel)`）、Binance / Lighter `+1s/+3s/+10s` 毒流 Markout 与 Lighter `250+320ms` 延迟对冲滑点分位（avg / p50 / p90）；
   - 「立即停机撤单」强制核对当前 `sessionId + mode` 发 `maker-stop`（L202）；参数草稿使用 `mergeMakerServerIntoDraft` 防止后台轮询覆盖未保存编辑；SQLite 写失败与日亏上限触发显式告警横幅。
-- **样式、CSP 与验收**：样式追加在 `web/src/varlighter/varlighter.css` 末尾（`.vl-maker-*`，纯设计令牌，1100px 两列、650px 单列，首页入口 zero bloat），零内联 `style=`、零 `<script>`、零 `<img>`。在 `scripts/dev-varlighter.ts` 替身后端完成真实无头 Chromium `1280×800` 与 `390×844` 双视口验收，全流程及总览/剥头皮零回归。**回滚版本**：**`v0.214.0`**（`b6a60c9c`，纯新增 KV/遥测表，旧版本不读不写）。
+- **样式、CSP 与验收**：样式追加在 `web/src/varlighter/varlighter.css` 末尾（`.vl-maker-*`，纯设计令牌，1100px 两列、650px 单列，首页入口 zero bloat），零内联 `style=`、零 `<script>`、零 `<img>`。在 `scripts/dev-varlighter.ts` 替身后端与 `web/browser/varlighter-maker.test.mjs` 完成真实无头 Chromium `1280×800` 与 `390×844` 双视口验收（含 L202 确认框期间会话漂移拦截），全流程及总览/剥头皮零回归。**回滚版本**：**`v0.215.0`**（`4ad2ddf5`，纯新增 KV/遥测表，旧版本不读不写）。

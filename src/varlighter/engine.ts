@@ -48,7 +48,7 @@ import { ASSET_KINDS, COMBOS, DEFAULT_COMBOS, KIND_NAMES, LEG_SYMBOL, LIVE_VENUE
   type AssetKind, type Combo, type CustomPair, type HyperliquidVenue, type Leg, type LegInfo, type LiveVenue, type MarketSpec, type PairInfo, type Regime, type Sample, type SizeBucket, type Spread, type VarListing, type VenueId } from './model.ts';
 const ALL_REGIMES: Regime[] = [...REGIMES];
 import { orderPlan, type OrderPlan } from './plan.ts';
-import { LIVE_EXEC_RANGES, LiveError, REVERT_MIN_SLIPPAGE_BPS, createLiveTrader, type ArbClipPolicy, type BlockerMemo, type LiveBlock, type LivePosition, type LiveSignal, type LiveTrader } from './live.ts';
+import { LIVE_EXEC_RANGES, LiveError, REVERT_MIN_SLIPPAGE_BPS, createLiveTrader, type ArbClipPolicy, type BlockerMemo, type LiveBlock, type LiveExecSettings, type LivePosition, type LiveSettings, type LiveSignal, type LiveTrader } from './live.ts';
 import { createScalpTrader, type ScalpClosedTrade, type ScalpFeeRate, type ScalpLiveCandidate, type ScalpLiveOrder, type ScalpTrader } from './scalp-live.ts';
 import { scalpOrderTiming, scalpStats, type ScalpStatsView, type ScalpTimedOrder } from './scalp-stats.ts';
 import { chainTiming, createScalpChainSchedule, fetchOrderStatus, syncScalpChain } from './scalp-chain.ts';
@@ -4932,6 +4932,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       singleLegRate: filledSum >= 1 ? singleSum / filledSum : null,
       ewmaSlippageBps: slipCount > 0 ? slipSum / slipCount : null,
     };
+    const liveExecCfg = liveTrader?.exec() ?? null;
     return {
       now: time,
       config: arbConfig,
@@ -4941,7 +4942,16 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       liveSlippageBps: liveCfg?.limits.slippageBps ?? settings.global.slippageBps,
       liveMaxOpen: liveCfg?.limits.maxOpen ?? arbConfig.maxClipsPerPair,
       liveDailyLossUsd: liveCfg?.limits.dailyLossUsd ?? settings.global.dailyLossLimitUsd,
-      liveOpenLegASlippageBps: liveTrader?.exec().openLegASlippageBps ?? 2,
+      liveOpenLegASlippageBps: liveExecCfg?.openLegASlippageBps ?? 2,
+      ...(liveExecCfg && {
+        liveExec: {
+          firstLeg: liveExecCfg.firstLeg,
+          openLegASlippageBps: liveExecCfg.openLegASlippageBps,
+          confirmMs: liveExecCfg.confirmMs,
+          hedgeQuietMs: liveExecCfg.hedgeQuietMs,
+          autoSizeByBalance: liveExecCfg.autoSizeByBalance,
+        },
+      }),
       hlAccountMode,
       hlSharedMargin: hlAccountMode === 'unifiedAccount' && !xyzStandaloneAccount,
       xyzComboEnabled: settings.combos.includes('xyz|entropy') || settings.combos.includes('lighter|xyz') || settings.combos.includes('rh|xyz'),
@@ -5060,11 +5070,11 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
 
   function commitArbConfig(next: ArbConfig, command?: DexCommandWrite, stagedLive?: ReturnType<typeof stageLiveSettings>): ArbConfig {
     const time = now();
-    writeDexChange(command, command?.requestId ?? 'arb/config', () => {
+    writeDexChange(command, command?.requestId ?? 'arb/config', () => store.writeLiveTransaction(() => {
       stagedLive?.write();
       store.setState(ARB_CONFIG_KEY, persistableArbConfig(next), time);
       store.event(time, 'live', null, `自适应套利已更新：${next.enabled ? '启用' : '关闭'}，配对 ${next.pairs.length} 个，模式 ${next.openMode}，切片 ${next.clipUsd} USD（最多 ${next.maxClipsPerPair} 笔）`);
-    }, next);
+    }), next);
     stagedLive?.apply();
     arbConfig = next;
     arbConfigRev++;
@@ -5083,12 +5093,79 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     return next;
   }
 
+  const ARB_SYNC_LIVE_TOP_KEYS = new Set(['limits', 'exec']);
+  const ARB_SYNC_LIVE_LIMIT_KEYS = new Set(['perTradeUsd', 'maxOpen', 'slippageBps']);
+  const ARB_SYNC_LIVE_EXEC_KEYS = new Set(['firstLeg', 'openLegASlippageBps', 'confirmMs', 'hedgeQuietMs', 'autoSizeByBalance']);
+  type ArbSyncLivePatch = {
+    limits?: Partial<Pick<LiveSettings['limits'], 'perTradeUsd' | 'maxOpen' | 'slippageBps'>>;
+    exec?: Partial<Pick<LiveExecSettings, 'firstLeg' | 'openLegASlippageBps' | 'confirmMs' | 'hedgeQuietMs' | 'autoSizeByBalance'>>;
+  };
+  function parseArbSyncLive(raw: unknown): ArbSyncLivePatch {
+    if (!isObject(raw)) return reject('invalid_params', 'syncLive 须为对象');
+    const topKeys = Object.keys(raw);
+    if (!topKeys.length) return reject('invalid_params', 'syncLive 不能为空对象');
+    for (const key of topKeys) {
+      if (!ARB_SYNC_LIVE_TOP_KEYS.has(key)) return reject('invalid_params', `syncLive 不允许包含字段 ${key.slice(0, 40)}`);
+    }
+    const patch: ArbSyncLivePatch = {};
+    if (Object.hasOwn(raw, 'limits')) {
+      if (!isObject(raw.limits)) return reject('invalid_params', 'syncLive.limits 须为对象');
+      const keys = Object.keys(raw.limits);
+      if (!keys.length) return reject('invalid_params', 'syncLive.limits 不能为空对象');
+      const limits: Record<string, unknown> = {};
+      for (const key of keys) {
+        if (!ARB_SYNC_LIVE_LIMIT_KEYS.has(key)) return reject('invalid_params', `syncLive.limits 不允许包含字段 ${key.slice(0, 40)}`);
+        if (raw.limits[key] === undefined) return reject('invalid_params', `syncLive.limits.${key} 不能为空`);
+        limits[key] = raw.limits[key];
+      }
+      patch.limits = limits as ArbSyncLivePatch['limits'];
+    }
+    if (Object.hasOwn(raw, 'exec')) {
+      if (!isObject(raw.exec)) return reject('invalid_params', 'syncLive.exec 须为对象');
+      const keys = Object.keys(raw.exec);
+      if (!keys.length) return reject('invalid_params', 'syncLive.exec 不能为空对象');
+      const exec: Record<string, unknown> = {};
+      for (const key of keys) {
+        if (!ARB_SYNC_LIVE_EXEC_KEYS.has(key)) return reject('invalid_params', `syncLive.exec 不允许包含字段 ${key.slice(0, 40)}`);
+        if (raw.exec[key] === undefined) return reject('invalid_params', `syncLive.exec.${key} 不能为空`);
+        exec[key] = raw.exec[key];
+      }
+      patch.exec = exec as ArbSyncLivePatch['exec'];
+    }
+    return patch;
+  }
+  function buildArbSyncLiveBody(syncLive: ArbSyncLivePatch, extraPairs?: string[]): Record<string, unknown> {
+    const trader = liveOf();
+    const out: Record<string, unknown> = {};
+    if (extraPairs !== undefined) out.pairs = extraPairs;
+    if (syncLive.limits) {
+      const current = trader.settings().limits;
+      // 先按原值做类型与上下限校验，避免负数/NaN/非整数被 Math.max 静默吞掉
+      const validated = stageLiveSettings({ limits: { ...current, ...syncLive.limits } }).next.limits;
+      // 后端强制只升不降（降额须在实盘准备页经 live/settings 显式操作），保留 dailyLossUsd 不变
+      out.limits = {
+        ...current,
+        perTradeUsd: syncLive.limits.perTradeUsd !== undefined ? Math.max(current.perTradeUsd, validated.perTradeUsd) : current.perTradeUsd,
+        maxOpen: syncLive.limits.maxOpen !== undefined ? Math.max(current.maxOpen, validated.maxOpen) : current.maxOpen,
+        slippageBps: syncLive.limits.slippageBps !== undefined ? Math.max(current.slippageBps, validated.slippageBps) : current.slippageBps,
+      };
+    }
+    if (syncLive.exec) out.exec = syncLive.exec;
+    return out;
+  }
+
   let configSaveSeq = 0;
   function updateArbConfig(body: unknown, command?: DexCommandWrite): ArbConfig | Promise<ArbConfig> {
     if (!isObject(body)) return reject('invalid_params', '自适应套利设置须为对象');
-    const { syncLivePairs, ...configBody } = body;
+    const hasSyncLive = Object.hasOwn(body, 'syncLive');
+    const { syncLivePairs, syncLive, ...configBody } = body;
     if (syncLivePairs !== undefined && typeof syncLivePairs !== 'boolean') {
       return reject('invalid_params', 'syncLivePairs 须为布尔值');
+    }
+    const parsedSyncLive = hasSyncLive ? parseArbSyncLive(syncLive) : null;
+    if (parsedSyncLive) {
+      // 同步前置校验 syncLive（确保 !liveTrader 返回 503，非法范围/类型返回 400 且不改变 configSaveSeq）。
+      stageLiveSettings(buildArbSyncLiveBody(parsedSyncLive));
     }
     let next: ArbConfig;
     try { next = readArbConfig(configBody, arbConfig); }
@@ -5106,23 +5183,20 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       const sameSet = syncedPairs.length === currentLive.pairs.length && syncedPairs.every(key => currentLive.pairs.includes(key));
       if (!sameSet) {
         const seq = ++configSaveSeq;
-        if (command) return applyLiveSettings({ pairs: syncedPairs }, {
+        return applyLiveSettings({ pairs: syncedPairs }, {
           applicable: () => seq === configSaveSeq,
           beforeCommit: () => assertArbDepthLimit(next),
-          runCommit: stageLive => commitArbConfig(next, command, stageLive()),
+          runCommit: stageLive => commitArbConfig(
+            next,
+            command,
+            parsedSyncLive ? stageLiveSettings(buildArbSyncLiveBody(parsedSyncLive, syncedPairs)) : stageLive(),
+          ),
         });
-        const liveResult = applyLiveSettings(
-          { pairs: syncedPairs },
-          { applicable: () => seq === configSaveSeq, beforeCommit: () => assertArbDepthLimit(next) },
-        );
-        if (liveResult && typeof (liveResult as Promise<unknown>).then === 'function') {
-          return Promise.resolve(liveResult).then(() => commitArbConfig(next));
-        }
-        return commitArbConfig(next);
       }
     }
     ++configSaveSeq;
-    return commitArbConfig(next, command);
+    const stagedLive = parsedSyncLive ? stageLiveSettings(buildArbSyncLiveBody(parsedSyncLive)) : undefined;
+    return commitArbConfig(next, command, stagedLive);
   }
 
   /**

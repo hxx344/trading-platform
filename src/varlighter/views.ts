@@ -922,6 +922,14 @@ export interface ArbSummaryView {
   ewmaSlippageBps: number | null;
 }
 
+export interface ArbLiveExecSummary {
+  firstLeg: 'a' | 'entropy';
+  openLegASlippageBps: number;
+  confirmMs: number;
+  hedgeQuietMs: number;
+  autoSizeByBalance: boolean;
+}
+
 export interface ArbView {
   now: number;
   config: ArbConfig;
@@ -932,6 +940,7 @@ export interface ArbView {
   liveMaxOpen?: number;
   liveDailyLossUsd?: number;
   liveOpenLegASlippageBps?: number;
+  liveExec?: ArbLiveExecSummary;
   hlAccountMode: string | null;
   hlSharedMargin: boolean;
   xyzComboEnabled: boolean;

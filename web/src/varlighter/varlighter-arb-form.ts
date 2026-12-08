@@ -1,6 +1,6 @@
 // 自适应套利页签（#/varlighter/arb，docs/dexspread.md 第 37 节）不依赖 DOM 的表单转换、脏草稿保护、候选排序与格式化。
 import { DEFAULT_ARB_CONFIG, type ArbConfig, type ArbInventoryMode, type ArbL2HedgeMode, type ArbOpenMode, type ArbProfile } from '../../../src/varlighter/arb-adaptive.ts';
-import type { ArbCandidateView } from '../../../src/varlighter/views.ts';
+import type { ArbCandidateView, ArbLiveExecSummary } from '../../../src/varlighter/views.ts';
 import {
   normalizeFormValue,
   parseFiniteNumber,
@@ -67,8 +67,8 @@ export const ARB_NUMBER_FIELDS: readonly ArbNumberField[] = [
 ];
 
 export const ARB_OPEN_MODE_OPTIONS: readonly { value: ArbOpenMode; label: string }[] = [
-  { value: 'parallel_ioc', label: '双腿并发保护 IOC（0 挂单，推荐）' },
-  { value: 'sequential', label: '顺序先发腿后对冲（旧模式）' },
+  { value: 'parallel_ioc', label: '双腿并发保护 IOC（单钱包 placeBatch）' },
+  { value: 'sequential', label: '顺序先发薄盘后对冲（宽哥 io→xyz 实盘）' },
 ];
 
 export const ARB_PROFILE_OPTIONS: readonly { value: ArbProfile; label: string }[] = [
@@ -210,36 +210,246 @@ export type ArbTuningPayload = Omit<ArbConfig, 'enabled' | 'pairs'>;
 
 export type ArbCandidateFilter = 'all' | 'selected' | 'xyz';
 
-export const KUANGE_IO_XYZ_PRESET_NOTE = '保守起步 $300 / $2,000（大仓参考 $1,500 / $10,000）';
+export type KuangeScaleTier = 'conservative' | 'original';
 
-export function applyKuangeIoXyzPreset(form: ArbConfigForm): ArbConfigForm {
+export interface KuangeScaleTierSpec {
+  id: KuangeScaleTier;
+  label: string;
+  shortLabel: string;
+  clipUsd: number;
+  maxPairNotionalUsd: number;
+}
+
+export const KUANGE_IO_XYZ_TIERS: readonly KuangeScaleTierSpec[] = [
+  { id: 'conservative', label: '保守起步（$300 / $2,000）', shortLabel: '$300 / $2k', clipUsd: 300, maxPairNotionalUsd: 2_000 },
+  { id: 'original', label: '宽哥原版大仓（$1,500 / $10,000）', shortLabel: '$1.5k / $10k', clipUsd: 1_500, maxPairNotionalUsd: 10_000 },
+];
+
+export const kuangeTierSpec = (tier: KuangeScaleTier): KuangeScaleTierSpec =>
+  KUANGE_IO_XYZ_TIERS.find(item => item.id === tier) ?? KUANGE_IO_XYZ_TIERS[0]!;
+
+export const KUANGE_LIVE_EXEC_PRESET: ArbLiveExecSummary = {
+  firstLeg: 'entropy',
+  openLegASlippageBps: 2,
+  confirmMs: 0,
+  hedgeQuietMs: 0,
+  autoSizeByBalance: true,
+};
+
+export const KUANGE_LIVE_LIMIT_FLOOR = {
+  maxOpen: 8,
+  slippageBps: 50,
+} as const;
+
+export const KUANGE_IO_XYZ_PRESET_NOTE = '1:1 对齐宽哥实盘：顺序开仓（io 先发 2 bps → xyz 宽滑点 IOC）、L2 穿档滚动、对冲静默 0 ms；不动总开关、配对、日亏上限与杠杆';
+
+export interface KuangeLiveLimitsTarget {
+  perTradeUsd: number;
+  maxOpen: number;
+  slippageBps: number;
+}
+
+export interface KuangeLiveSummary {
+  livePerTradeUsd: number;
+  liveMaxOpen?: number;
+  liveSlippageBps: number;
+  liveOpenLegASlippageBps?: number;
+  liveExec?: ArbLiveExecSummary;
+}
+
+export interface KuangeSyncLivePayload {
+  limits: KuangeLiveLimitsTarget;
+  exec: ArbLiveExecSummary;
+}
+
+export interface KuangeDiffItem {
+  scope: 'arb' | 'limits' | 'exec';
+  label: string;
+  current: string;
+  target: string;
+}
+
+export interface KuangeAlignment {
+  aligned: boolean;
+  diffs: KuangeDiffItem[];
+  unknownExecFields: string[];
+  targetLimits: KuangeLiveLimitsTarget;
+  syncLive: KuangeSyncLivePayload;
+}
+
+export const KUANGE_ARB_BAND_BOUNDS = {
+  minEntryBps: 2,
+  maxEntryBps: 50,
+  minExitBps: DEFAULT_ARB_CONFIG.minExitBps,
+  maxExitBps: DEFAULT_ARB_CONFIG.maxExitBps,
+  fundingWeight: DEFAULT_ARB_CONFIG.fundingWeight,
+  maxFundingTiltBps: DEFAULT_ARB_CONFIG.maxFundingTiltBps,
+  refreshSec: DEFAULT_ARB_CONFIG.refreshSec,
+} as const;
+
+const safeLimitFloor = (value: number | undefined, floor: number, integer = false): number => {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return floor;
+  const normalized = integer ? Math.floor(value) : value;
+  return Math.max(normalized, floor);
+};
+
+export function computeKuangeLiveLimits(
+  current: { perTradeUsd: number; maxOpen?: number; slippageBps: number },
+  tier: KuangeScaleTier = 'conservative',
+): KuangeLiveLimitsTarget {
+  const spec = kuangeTierSpec(tier);
+  return {
+    perTradeUsd: safeLimitFloor(current.perTradeUsd, spec.clipUsd),
+    maxOpen: safeLimitFloor(current.maxOpen, KUANGE_LIVE_LIMIT_FLOOR.maxOpen, true),
+    slippageBps: safeLimitFloor(current.slippageBps, KUANGE_LIVE_LIMIT_FLOOR.slippageBps),
+  };
+}
+
+export function applyKuangeIoXyzPreset(form: ArbConfigForm, tier: KuangeScaleTier = 'conservative'): ArbConfigForm {
+  const spec = kuangeTierSpec(tier);
   return {
     ...form,
     profile: 'l2_band',
     inventoryMode: 'rolling',
-    openMode: 'parallel_ioc',
+    openMode: 'sequential',
     l2HedgeMode: 'wide_ioc',
     requireGrowthMode: true,
-    clipUsd: '300',
-    maxPairNotionalUsd: '2000',
+    clipUsd: String(spec.clipUsd),
+    maxPairNotionalUsd: String(spec.maxPairNotionalUsd),
     maxClipsPerPair: '8',
     clipCooldownSec: '1',
     clipStepBps: '0',
     minIocSlippageBps: '25',
     maxIocSlippageBps: '50',
-    minEntryBps: '2',
-    maxEntryBps: '50',
-    minExitBps: String(DEFAULT_ARB_CONFIG.minExitBps),
-    maxExitBps: String(DEFAULT_ARB_CONFIG.maxExitBps),
-    fundingWeight: String(DEFAULT_ARB_CONFIG.fundingWeight),
-    maxFundingTiltBps: String(DEFAULT_ARB_CONFIG.maxFundingTiltBps),
-    refreshSec: String(DEFAULT_ARB_CONFIG.refreshSec),
+    minEntryBps: String(KUANGE_ARB_BAND_BOUNDS.minEntryBps),
+    maxEntryBps: String(KUANGE_ARB_BAND_BOUNDS.maxEntryBps),
+    minExitBps: String(KUANGE_ARB_BAND_BOUNDS.minExitBps),
+    maxExitBps: String(KUANGE_ARB_BAND_BOUNDS.maxExitBps),
+    fundingWeight: String(KUANGE_ARB_BAND_BOUNDS.fundingWeight),
+    maxFundingTiltBps: String(KUANGE_ARB_BAND_BOUNDS.maxFundingTiltBps),
+    refreshSec: String(KUANGE_ARB_BAND_BOUNDS.refreshSec),
     l2TakeFraction: '0.5',
     l2MinOrderUsd: '10',
     l2InvFloorFrac: '0.25',
     l2InvScaleBps: '10',
     l2UpperBps: '',
     l2LowerBps: '',
+  };
+}
+
+const fmtBandPair = (upper: number | null | undefined, lower: number | null | undefined): string =>
+  upper == null && lower == null ? '自动统计' : `${upper ?? '自动'} / ${lower ?? '自动'} bps`;
+
+export function inspectKuangeAlignment(
+  config: ArbConfig,
+  live: KuangeLiveSummary,
+  tier: KuangeScaleTier = 'conservative',
+): KuangeAlignment {
+  const spec = kuangeTierSpec(tier);
+  const targetLimits = computeKuangeLiveLimits(
+    { perTradeUsd: live.livePerTradeUsd, maxOpen: live.liveMaxOpen, slippageBps: live.liveSlippageBps },
+    tier,
+  );
+  const diffs: KuangeDiffItem[] = [];
+  const profile = config.profile ?? 'standard';
+  const invMode = config.inventoryMode ?? 'discrete';
+  const hedgeMode = config.l2HedgeMode ?? (profile === 'l2_band' ? 'wide_ioc' : 'economic');
+
+  if (profile !== 'l2_band') diffs.push({ scope: 'arb', label: '策略档位', current: profile, target: 'l2_band' });
+  if (invMode !== 'rolling') diffs.push({ scope: 'arb', label: '库存模式', current: invMode, target: 'rolling' });
+  if (config.openMode !== 'sequential') diffs.push({ scope: 'arb', label: '开仓方式', current: '并发 IOC', target: '顺序对冲' });
+  if (hedgeMode !== 'wide_ioc') diffs.push({ scope: 'arb', label: '顺序对冲', current: hedgeMode, target: 'wide_ioc' });
+  if (config.requireGrowthMode !== true) diffs.push({ scope: 'arb', label: '10× 费率拦截', current: '关', target: '开' });
+  if (config.clipUsd !== spec.clipUsd) diffs.push({ scope: 'arb', label: '单笔上限', current: `$${config.clipUsd}`, target: `$${spec.clipUsd}` });
+  if (config.maxPairNotionalUsd !== spec.maxPairNotionalUsd) diffs.push({ scope: 'arb', label: '单币总上限', current: `$${config.maxPairNotionalUsd}`, target: `$${spec.maxPairNotionalUsd}` });
+  if (config.maxClipsPerPair !== 8) diffs.push({ scope: 'arb', label: '最大切片数', current: `${config.maxClipsPerPair} 笔`, target: '8 笔' });
+  if (config.clipCooldownSec !== 1) diffs.push({ scope: 'arb', label: '下单冷却', current: `${config.clipCooldownSec} s`, target: '1 s' });
+  if (config.clipStepBps !== 0) diffs.push({ scope: 'arb', label: '阶梯递进', current: `${config.clipStepBps} bps`, target: '0 bps' });
+  if (config.minIocSlippageBps !== 25 || config.maxIocSlippageBps !== 50) {
+    diffs.push({ scope: 'arb', label: '第二腿滑点区间', current: `${config.minIocSlippageBps}–${config.maxIocSlippageBps} bps`, target: '25–50 bps' });
+  }
+  const takeFrac = config.l2TakeFraction ?? DEFAULT_ARB_CONFIG.l2TakeFraction!;
+  const minOrd = config.l2MinOrderUsd ?? DEFAULT_ARB_CONFIG.l2MinOrderUsd!;
+  const invFloor = config.l2InvFloorFrac ?? DEFAULT_ARB_CONFIG.l2InvFloorFrac!;
+  const invScale = config.l2InvScaleBps ?? DEFAULT_ARB_CONFIG.l2InvScaleBps!;
+  const upper = config.l2UpperBps ?? null;
+  const lower = config.l2LowerBps ?? null;
+  if (takeFrac !== 0.5) diffs.push({ scope: 'arb', label: 'L2 吃单比例', current: String(takeFrac), target: '0.5' });
+  if (minOrd !== 10) diffs.push({ scope: 'arb', label: 'L2 最小下单', current: `$${minOrd}`, target: '$10' });
+  if (invFloor !== 0.25) diffs.push({ scope: 'arb', label: '库存加价起点', current: String(invFloor), target: '0.25' });
+  if (invScale !== 10) diffs.push({ scope: 'arb', label: '满仓惩罚加价', current: `${invScale} bps`, target: '10 bps' });
+  if (upper !== null || lower !== null) diffs.push({ scope: 'arb', label: '上下轨偏离', current: fmtBandPair(upper, lower), target: '自动统计' });
+  if (config.minEntryBps !== KUANGE_ARB_BAND_BOUNDS.minEntryBps || config.maxEntryBps !== KUANGE_ARB_BAND_BOUNDS.maxEntryBps) {
+    diffs.push({
+      scope: 'arb',
+      label: '入场阈值区间',
+      current: `${config.minEntryBps}–${config.maxEntryBps} bps`,
+      target: `${KUANGE_ARB_BAND_BOUNDS.minEntryBps}–${KUANGE_ARB_BAND_BOUNDS.maxEntryBps} bps`,
+    });
+  }
+  if (config.minExitBps !== KUANGE_ARB_BAND_BOUNDS.minExitBps || config.maxExitBps !== KUANGE_ARB_BAND_BOUNDS.maxExitBps) {
+    diffs.push({
+      scope: 'arb',
+      label: '出场阈值区间',
+      current: `${config.minExitBps}–${config.maxExitBps} bps`,
+      target: `${KUANGE_ARB_BAND_BOUNDS.minExitBps}–${KUANGE_ARB_BAND_BOUNDS.maxExitBps} bps`,
+    });
+  }
+  if (config.fundingWeight !== KUANGE_ARB_BAND_BOUNDS.fundingWeight || config.maxFundingTiltBps !== KUANGE_ARB_BAND_BOUNDS.maxFundingTiltBps) {
+    diffs.push({
+      scope: 'arb',
+      label: '资金费率倾斜',
+      current: `${config.fundingWeight} / ${config.maxFundingTiltBps} bps`,
+      target: `${KUANGE_ARB_BAND_BOUNDS.fundingWeight} / ${KUANGE_ARB_BAND_BOUNDS.maxFundingTiltBps} bps`,
+    });
+  }
+  if (config.refreshSec !== KUANGE_ARB_BAND_BOUNDS.refreshSec) {
+    diffs.push({ scope: 'arb', label: '参数刷新间隔', current: `${config.refreshSec} s`, target: `${KUANGE_ARB_BAND_BOUNDS.refreshSec} s` });
+  }
+
+  if (!Number.isFinite(live.livePerTradeUsd) || live.livePerTradeUsd < targetLimits.perTradeUsd) {
+    diffs.push({ scope: 'limits', label: '实盘单笔上限', current: Number.isFinite(live.livePerTradeUsd) ? `$${live.livePerTradeUsd}` : '异常', target: `$${targetLimits.perTradeUsd}` });
+  }
+  const curMaxOpen = live.liveMaxOpen ?? 1;
+  if (!Number.isFinite(curMaxOpen) || curMaxOpen < targetLimits.maxOpen) {
+    diffs.push({ scope: 'limits', label: '实盘同时上限', current: Number.isFinite(curMaxOpen) ? `${curMaxOpen} 笔` : '异常', target: `${targetLimits.maxOpen} 笔` });
+  }
+  if (!Number.isFinite(live.liveSlippageBps) || live.liveSlippageBps < targetLimits.slippageBps) {
+    diffs.push({ scope: 'limits', label: '实盘保护滑点', current: Number.isFinite(live.liveSlippageBps) ? `${live.liveSlippageBps} bps` : '异常', target: `${targetLimits.slippageBps} bps` });
+  }
+
+  const unknownExecFields: string[] = [];
+  if (live.liveExec) {
+    if (live.liveExec.firstLeg !== KUANGE_LIVE_EXEC_PRESET.firstLeg) {
+      diffs.push({ scope: 'exec', label: '优先第一腿', current: live.liveExec.firstLeg === 'entropy' ? 'Entropy' : 'A 腿', target: 'Entropy' });
+    }
+    if (live.liveExec.openLegASlippageBps !== KUANGE_LIVE_EXEC_PRESET.openLegASlippageBps) {
+      diffs.push({ scope: 'exec', label: '第一腿滑点', current: `${live.liveExec.openLegASlippageBps} bps`, target: `${KUANGE_LIVE_EXEC_PRESET.openLegASlippageBps} bps` });
+    }
+    if (live.liveExec.confirmMs !== KUANGE_LIVE_EXEC_PRESET.confirmMs) {
+      diffs.push({ scope: 'exec', label: '信号确认', current: `${live.liveExec.confirmMs} ms`, target: '0 ms' });
+    }
+    if (live.liveExec.hedgeQuietMs !== KUANGE_LIVE_EXEC_PRESET.hedgeQuietMs) {
+      diffs.push({ scope: 'exec', label: '对冲腿静默', current: `${live.liveExec.hedgeQuietMs} ms`, target: '0 ms' });
+    }
+    if (live.liveExec.autoSizeByBalance !== KUANGE_LIVE_EXEC_PRESET.autoSizeByBalance) {
+      diffs.push({ scope: 'exec', label: '余额自动缩量', current: '关', target: '开' });
+    }
+  } else {
+    unknownExecFields.push('优先第一腿', '信号确认', '对冲腿静默', '余额自动缩量');
+    if (live.liveOpenLegASlippageBps === undefined) {
+      unknownExecFields.push('第一腿滑点');
+    } else if (live.liveOpenLegASlippageBps !== KUANGE_LIVE_EXEC_PRESET.openLegASlippageBps) {
+      diffs.push({ scope: 'exec', label: '第一腿滑点', current: `${live.liveOpenLegASlippageBps} bps`, target: `${KUANGE_LIVE_EXEC_PRESET.openLegASlippageBps} bps` });
+    }
+  }
+
+  return {
+    aligned: diffs.length === 0 && unknownExecFields.length === 0,
+    diffs,
+    unknownExecFields,
+    targetLimits,
+    syncLive: { limits: targetLimits, exec: { ...KUANGE_LIVE_EXEC_PRESET } },
   };
 }
 

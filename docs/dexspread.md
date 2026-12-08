@@ -2948,5 +2948,27 @@ DEX 页面发送策略设置、配对策略切换、双腿实盘与单边剥头�
   - R2 独立只读审查（首审 `fbdbfa98` 发现 1 P1 / 1 P2 / 1 P3 全部在 `d1e76eae` 修复 → 二轮增量复审 P0/P1/P2/P3 均为 0）登记在 [2026-12-09-dexspread-arb-simplify.md](reviews/2026-12-09-dexspread-arb-simplify.md)。
   - **回滚（回滚版本 `v0.227.0`，`bfc8fdc0`）**：纯前端页面与预览脚本改动，不涉及后端接口、配置键或 SQLite 结构变更，可直接无损回滚。
 
+## 70. 一键宽哥实盘 1:1 预设原子同步（R3，回滚版本 v0.228.0）
+
+针对此前前端「宽哥预设」仅填充草稿（未落盘）、误填 `openMode: 'parallel_ioc'` 且未联动「实盘准备」页签下的优先第一腿与限额/执行参数的问题，新增跨 `ArbConfig` + `LiveSettings.limits` + `LiveExecSettings` 的一键原子同步能力：
+
+- **用户可见行为**：
+  - 在 `#/varlighter/arb` 策略参数顶部提供「宽哥实盘 1:1 同步」条，支持选择 **保守起步（$300 / $2,000）** 或 **宽哥原版大仓（$1,500 / $10,000）** 两档规模。
+  - 实时对比当前服务端 `ArbConfig`、实盘限额与 `liveExec` 摘要，展示对齐徽标与差异项（兼容旧服务端缺省 `liveExec`）。
+  - 点击「一键同步宽哥实盘参数」弹出确认框列出全部待同步项（`l2_band`、`rolling`、`sequential`、`wide_ioc`、`firstLeg='entropy'`、`openLegASlippageBps=2`、`confirmMs=0`、`hedgeQuietMs=0`、`autoSizeByBalance=true` 及只升不降的 `perTradeUsd`/`maxOpen`/`slippageBps`），并明确承诺**不动 `live.on`、白名单 `pairs`、`dailyLossUsd`、`maxLeverage` 与保证金守卫开关**；确认后一次请求原子落盘并刷新表单。
+- **影响面**：
+  - 后端：`src/varlighter/views.ts`（`ArbView.liveExec` 可选摘要）、`src/varlighter/engine.ts`（`arbView()`、`commitArbConfig()` 统一单事务提交、`updateArbConfig()` 白名单校验可选 `syncLive`）。
+  - 前端：`web/src/varlighter/varlighter-arb-form.ts`、`web/src/varlighter/VarLighterArb.tsx`、`web/src/varlighter/varlighter.css`。
+  - 测试与文档：`test/dex-arb-adaptive.test.ts`、`web/test/varlighter-arb-form.test.mjs`、`docs/dexspread.md`。
+- **失败表现与回滚**：
+  - `syncLive` 含越权键（`on`/`pairs`/`dailyLossUsd`/`maxLeverage` 或未知键、`__proto__`、`{ syncLive: undefined }`）或非法值时同步返回 400、`!liveTrader` 返回 503；后端对 `syncLive.limits` 强制校验原值并只升不降，事务内任一步失败整体回滚（命令通道返回 `unknown` 且 DB / 内存均不留半写）。
+  - **回滚版本 `v0.228.0`（`a5c6f031`）**：不新增数据库表、状态键或持久化字段，`syncLive` 绝不落入 `arbConfig`，`liveExec` 沿用原有分键存储，可直接无损回滚。
+- **审查与验证**：
+  - R3 独立只读审查（首审 `pro` 档检出 2 P1 / 3 P2 / 1 P3 → 修复后二轮 `flash` 增量复审全部 P1/P2 清零）登记在 [2026-12-09-dexspread-kuange-sync.md](reviews/2026-12-09-dexspread-kuange-sync.md)。
+  - 本地 `pnpm check`、`pnpm build:web`、定向单测（`varlighter-arb-form`、`dex-l2-arb`、`dex-arb-adaptive`、`dex-trade-commands` 44/44 通过）及 `scripts/dev-varlighter.ts` 浏览器双视口（`1280×800`、`390×844`）验收均通过。
+- **本次不做**：
+  - 不自动打开实盘总开关 `live.on` 或增删 `pairs` 白名单；不改动 `dailyLossUsd`、`maxLeverage` 与保证金守卫设置；不改「实盘准备」页签布局。
+
+
 
 

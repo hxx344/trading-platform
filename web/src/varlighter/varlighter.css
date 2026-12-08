@@ -322,6 +322,11 @@ a.vl-symbol:hover{color:var(--accent)}
 .vl-arb-mode select{max-width:260px}
 .vl-arb-mode small{flex-basis:100%;color:var(--text-tertiary);font-size:.6875rem}
 .vl-arb-preset-row{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;flex-basis:100%}
+.vl-arb-kuange{display:flex;flex-direction:column;gap:6px;margin:10px 14px 2px;padding:10px 12px;border:1px solid var(--surface-4);border-radius:var(--radius-sm);background:var(--surface-1)}
+.vl-arb-kuange-head{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px 12px}
+.vl-arb-kuange-status{display:inline-flex;flex-wrap:wrap;align-items:center;gap:6px 8px;font-size:.8125rem}
+.vl-arb-kuange-actions{display:inline-flex;flex-wrap:wrap;align-items:center;gap:8px}
+.vl-arb-kuange small{line-height:1.5;word-break:break-word}
 .vl-arb-guards{display:flex;flex-wrap:wrap;align-items:center;gap:8px 22px;padding:2px 14px 12px}
 .vl-arb-guards .vl-live-checkrow small{margin-left:4px;font-weight:400}
 .vl-arb-adv-group{border-top:1px solid var(--surface-4);margin-top:6px;padding-top:6px}

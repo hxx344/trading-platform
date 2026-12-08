@@ -3,9 +3,9 @@ import assert from 'node:assert/strict';
 import { ARB_CONFIG_RANGES, ARB_MAX_PAIRS, DEFAULT_ARB_CONFIG, readArbConfig } from '../../src/varlighter/arb-adaptive.ts';
 import {
   ARB_COLLAPSED_KEYS, ARB_GUARDIAN_KEYS, ARB_INVENTORY_MODE_OPTIONS, ARB_LEGACY_KEYS, ARB_NUMBER_FIELDS, ARB_OPEN_MODE_OPTIONS, ARB_PROFILE_OPTIONS,
-  KUANGE_IO_XYZ_PRESET_NOTE, applyKuangeIoXyzPreset, arbCollapsedConflictCount, arbCollapsedErrorCount,
-  arbConfigForm, arbFieldErrors, arbFundingCarryBpsPerHour, arbLimitConflicts, arbMinOrderFloorUsd, arbVisibleFields, followServerArbForm, growthModeLabel,
-  hasArbErrorsIn, parseArbConfigForm, sameArbForm, sortArbCandidates,
+  KUANGE_IO_XYZ_PRESET_NOTE, KUANGE_IO_XYZ_TIERS, KUANGE_LIVE_EXEC_PRESET, applyKuangeIoXyzPreset, arbCollapsedConflictCount, arbCollapsedErrorCount,
+  arbConfigForm, arbFieldErrors, arbFundingCarryBpsPerHour, arbLimitConflicts, arbMinOrderFloorUsd, arbVisibleFields, computeKuangeLiveLimits,
+  followServerArbForm, growthModeLabel, hasArbErrorsIn, inspectKuangeAlignment, parseArbConfigForm, sameArbForm, sortArbCandidates,
 } from '../src/varlighter/varlighter-arb-form.ts';
 import { parseRoute } from '../src/route-parse.ts';
 import { pairLabel } from '../src/varlighter/varlighter-form.ts';
@@ -224,17 +224,27 @@ test('adaptive arb L089 dirty draft guard and candidate helpers', () => {
   assert.equal(arbVisibleFields(kuangeBadGuard, kuangeGuardErrors).guardian.length, 3);
   assert.equal(parseArbConfigForm(kuangeBadGuard).ok, false);
 
-  // l2_band 可选空轨 + 宽哥保守起步预设（含从脏旧字段一键切回有效状态）
-  assert.ok(KUANGE_IO_XYZ_PRESET_NOTE.includes('300'));
+  // l2_band 可选空轨 + 宽哥实盘 1:1 预设（保守起步 & 原版大仓两档，含从脏旧字段一键切回有效状态）
+  assert.ok(KUANGE_IO_XYZ_PRESET_NOTE.includes('顺序开仓'));
+  assert.deepEqual(KUANGE_IO_XYZ_TIERS.map(t => [t.id, t.clipUsd, t.maxPairNotionalUsd]), [
+    ['conservative', 300, 2000],
+    ['original', 1500, 10000],
+  ]);
   const kuangeForm = applyKuangeIoXyzPreset({ ...base, minExitBps: 'bad', refreshSec: 'bad' });
   const kuangeParsed = parseArbConfigForm(kuangeForm);
   assert.equal(kuangeParsed.ok, true);
   if (kuangeParsed.ok) {
     assert.equal(kuangeParsed.value.profile, 'l2_band');
     assert.equal(kuangeParsed.value.inventoryMode, 'rolling');
+    assert.equal(kuangeParsed.value.openMode, 'sequential');
     assert.equal(kuangeParsed.value.l2HedgeMode, 'wide_ioc');
     assert.equal(kuangeParsed.value.clipUsd, 300);
     assert.equal(kuangeParsed.value.maxPairNotionalUsd, 2000);
+    assert.equal(kuangeParsed.value.maxClipsPerPair, 8);
+    assert.equal(kuangeParsed.value.clipCooldownSec, 1);
+    assert.equal(kuangeParsed.value.clipStepBps, 0);
+    assert.equal(kuangeParsed.value.minIocSlippageBps, 25);
+    assert.equal(kuangeParsed.value.maxIocSlippageBps, 50);
     assert.equal(kuangeParsed.value.l2UpperBps, null);
     assert.equal(kuangeParsed.value.l2LowerBps, null);
     assert.equal(kuangeParsed.value.requireGrowthMode, true);
@@ -244,6 +254,78 @@ test('adaptive arb L089 dirty draft guard and candidate helpers', () => {
     assert.equal(verified.l2UpperBps, 3.5);
     assert.equal(verified.l2LowerBps, null);
   }
+  const kuangeOriginal = parseArbConfigForm(applyKuangeIoXyzPreset(base, 'original'));
+  assert.equal(kuangeOriginal.ok, true);
+  if (kuangeOriginal.ok) {
+    assert.equal(kuangeOriginal.value.openMode, 'sequential');
+    assert.equal(kuangeOriginal.value.clipUsd, 1500);
+    assert.equal(kuangeOriginal.value.maxPairNotionalUsd, 10000);
+  }
+
+  // 实盘限额只升不降（低则抬升，高则保留）
+  assert.deepEqual(computeKuangeLiveLimits({ perTradeUsd: 100, maxOpen: 3, slippageBps: 30 }, 'conservative'), {
+    perTradeUsd: 300, maxOpen: 8, slippageBps: 50,
+  });
+  assert.deepEqual(computeKuangeLiveLimits({ perTradeUsd: 2500, maxOpen: 12, slippageBps: 80 }, 'original'), {
+    perTradeUsd: 2500, maxOpen: 12, slippageBps: 80,
+  });
+  assert.deepEqual(computeKuangeLiveLimits({ perTradeUsd: 1000, maxOpen: 3, slippageBps: 30 }, 'original'), {
+    perTradeUsd: 1500, maxOpen: 8, slippageBps: 50,
+  });
+  // 非有限数 / 非正数 / 小数 maxOpen 兜底至目标下限，不传播 NaN/Infinity
+  assert.deepEqual(computeKuangeLiveLimits({ perTradeUsd: Number.NaN, maxOpen: Number.POSITIVE_INFINITY, slippageBps: -10 }, 'conservative'), {
+    perTradeUsd: 300, maxOpen: 8, slippageBps: 50,
+  });
+  assert.deepEqual(computeKuangeLiveLimits({ perTradeUsd: 400, maxOpen: 10.9, slippageBps: 60 }, 'conservative'), {
+    perTradeUsd: 400, maxOpen: 10, slippageBps: 60,
+  });
+
+  // 差异检测：全对齐、多项差异、l2_band 自动轨道边界漂移、旧服务端未返回 liveExec 兼容
+  const alignedCfg = kuangeParsed.ok ? readArbConfig(kuangeParsed.value, DEFAULT_ARB_CONFIG) : DEFAULT_ARB_CONFIG;
+  const fullAligned = inspectKuangeAlignment(alignedCfg, {
+    livePerTradeUsd: 1000, liveMaxOpen: 8, liveSlippageBps: 50, liveOpenLegASlippageBps: 2, liveExec: { ...KUANGE_LIVE_EXEC_PRESET },
+  }, 'conservative');
+  assert.equal(fullAligned.aligned, true);
+  assert.deepEqual(fullAligned.diffs, []);
+  assert.deepEqual(fullAligned.unknownExecFields, []);
+
+  const driftedBounds = inspectKuangeAlignment(
+    { ...alignedCfg, minEntryBps: 6, maxEntryBps: 80, minExitBps: -4, fundingWeight: 0, refreshSec: 600 },
+    { livePerTradeUsd: 500, liveMaxOpen: 8, liveSlippageBps: 50, liveOpenLegASlippageBps: 2, liveExec: { ...KUANGE_LIVE_EXEC_PRESET } },
+    'conservative',
+  );
+  assert.equal(driftedBounds.aligned, false, 'l2_band 自动轨道边界（minEntryBps/maxEntryBps 等）偏离时不得误报已对齐');
+  assert.ok(driftedBounds.diffs.some(d => d.label === '入场阈值区间'));
+  assert.ok(driftedBounds.diffs.some(d => d.label === '出场阈值区间'));
+  assert.ok(driftedBounds.diffs.some(d => d.label === '资金费率倾斜'));
+  assert.ok(driftedBounds.diffs.some(d => d.label === '参数刷新间隔'));
+
+  const drifted = inspectKuangeAlignment(
+    { ...alignedCfg, openMode: 'parallel_ioc' },
+    {
+      livePerTradeUsd: 100, liveMaxOpen: 3, liveSlippageBps: 30, liveOpenLegASlippageBps: 5,
+      liveExec: { firstLeg: 'a', openLegASlippageBps: 5, confirmMs: 200, hedgeQuietMs: 300, autoSizeByBalance: false },
+    },
+    'conservative',
+  );
+  assert.equal(drifted.aligned, false);
+  assert.ok(drifted.diffs.some(d => d.label === '开仓方式'));
+  assert.ok(drifted.diffs.some(d => d.label === '实盘单笔上限' && d.target === '$300'));
+  assert.ok(drifted.diffs.some(d => d.label === '实盘同时上限' && d.target === '8 笔'));
+  assert.ok(drifted.diffs.some(d => d.label === '实盘保护滑点' && d.target === '50 bps'));
+  assert.ok(drifted.diffs.some(d => d.label === '优先第一腿'));
+  assert.ok(drifted.diffs.some(d => d.label === '对冲腿静默'));
+  assert.deepEqual(drifted.syncLive, {
+    limits: { perTradeUsd: 300, maxOpen: 8, slippageBps: 50 },
+    exec: KUANGE_LIVE_EXEC_PRESET,
+  });
+
+  const legacyServer = inspectKuangeAlignment(alignedCfg, {
+    livePerTradeUsd: 500, liveMaxOpen: 8, liveSlippageBps: 50, liveOpenLegASlippageBps: 4,
+  }, 'conservative');
+  assert.equal(legacyServer.aligned, false, '旧服务端缺 liveExec 时不得误判已对齐');
+  assert.ok(legacyServer.unknownExecFields.includes('优先第一腿'));
+  assert.ok(legacyServer.diffs.some(d => d.label === '第一腿滑点'));
 
   // P1-4 & P2-1：l2_band 下前端解析与表单构造统一锁定 inventoryMode=rolling，且最小地板价按 l2MinOrderUsd 计算
   const forcedForm = arbConfigForm({ ...DEFAULT_ARB_CONFIG, profile: 'l2_band', inventoryMode: 'discrete' });

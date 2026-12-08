@@ -10,7 +10,9 @@ import { addressOf } from '../src/aster/eip712.ts';
 import {
   HyperliquidStream, LighterStream, bookDepthNotional, depthSnapshot, effectiveBookDepth, mergeBookSideLevels, type SocketLike,
 } from '../src/varlighter/feeds.ts';
-import { routePage, varLighterViews } from '../src/dex/host.ts';
+import { routeDexTrade, routePage, varLighterViews } from '../src/dex/host.ts';
+import { DEX_COMMAND_PATH, DEX_COMMAND_STATUS } from '../src/dex/trade-commands.ts';
+import { dexCommandFixtureId } from './dex-command-fixture.ts';
 import { DexOutcomeUnknown, createDexClient } from '../src/dex/ipc.ts';
 import { READ_TOKEN_MAX_BYTES, readTokenAllows, readTokenScope } from '../src/read-token.ts';
 import { fetchAccount, type AccountSnapshot } from '../src/varlighter/accounts.ts';
@@ -3713,4 +3715,258 @@ test('阶段 1：rh|xyz 组合与 RWA 标的归类、thin_edge 档位与 48h 上
   }
   const arbState = engine.views.arb();
   assert.equal(arbState.xyzComboEnabled, true, '开启 rh|xyz 后 xyzComboEnabled 应为 true');
+});
+
+test('arb/config syncLive atomically syncs Kuange live limits & exec while enforcing whitelist and preserving safety bounds', async t => {
+  const dir = makeTempDir('arb-kuange-sync-');
+  const dbFile = path.join(dir, 'varlighter.sqlite');
+  const store = openVarLighterStore(dbFile);
+  const keys = createLiveKeysStore(dir);
+  store.setState(LIVE_SETTINGS_KEY, {
+    on: false,
+    pairs: ['xyz:NVDA|entropy:NVDA'],
+    limits: { perTradeUsd: 100, maxOpen: 3, dailyLossUsd: 25, slippageBps: 30 },
+  }, 1000);
+  store.setState(LIVE_EXEC_KEY, { ...DEFAULT_LIVE_EXEC, openLegASlippageBps: 5, confirmMs: 250, autoSizeByBalance: false, maxLeverage: 4 }, 1000);
+  const engine = createVarLighterEngine({
+    store, liveKeys: keys, now: () => 2000, signerProblem: () => null,
+    fetchImpl: async () => new Response('[]', { status: 200 }),
+    connect: () => ({ readyState: 1, onopen: null, onmessage: null, onclose: null, onerror: null, send() {}, close() {} }),
+  });
+  const views = varLighterViews({ engine, error: null });
+
+  // 1) arbView 返回 liveExec 摘要
+  const before = engine.views.arb();
+  assert.deepEqual(before.liveExec, {
+    firstLeg: 'entropy',
+    openLegASlippageBps: 5,
+    confirmMs: 250,
+    hedgeQuietMs: 300,
+    autoSizeByBalance: false,
+  });
+
+  // 2) 白名单与非法值拦截（绝不改写数据库）
+  const arbSnap = store.state(ARB_CONFIG_KEY);
+  const liveSnap = store.state(LIVE_SETTINGS_KEY);
+  for (const badBody of [
+    { syncLive: null },
+    { syncLive: [] },
+    { syncLive: {} },
+    { syncLive: { on: true } },
+    { syncLive: { pairs: ['xyz:DRAM|entropy:DRAM'] } },
+    { syncLive: { limits: {} } },
+    { syncLive: { limits: { dailyLossUsd: 999 } } },
+    { syncLive: { limits: { perTradeUsd: 5 } } },
+    { syncLive: { limits: { maxOpen: 2.5 } } },
+    { syncLive: { exec: {} } },
+    { syncLive: { exec: { maxLeverage: 5 } } },
+    { syncLive: { exec: { firstLeg: 'b' } } },
+    { syncLive: { exec: { hedgeQuietMs: -1 } } },
+  ]) {
+    const res = await routePage(views, { method: 'POST', path: 'arb/config', query: [], body: badBody }, () => {});
+    assert.equal(res.status, 400, JSON.stringify(badBody));
+    assert.deepEqual(store.state(ARB_CONFIG_KEY), arbSnap);
+    assert.deepEqual(store.state(LIVE_SETTINGS_KEY), liveSnap);
+  }
+
+  // 3) 正常原子同步：arbConfig + limits + exec 同事务落盘，不改 on/pairs/dailyLossUsd/maxLeverage，不落盘 syncLive
+  const okRes = await routePage(views, {
+    method: 'POST', path: 'arb/config', query: [],
+    body: {
+      profile: 'l2_band', inventoryMode: 'rolling', openMode: 'sequential', l2HedgeMode: 'wide_ioc',
+      requireGrowthMode: true, clipUsd: 300, maxPairNotionalUsd: 2000, maxClipsPerPair: 8, clipCooldownSec: 1,
+      clipStepBps: 0, minIocSlippageBps: 25, maxIocSlippageBps: 50,
+      l2TakeFraction: 0.5, l2MinOrderUsd: 10, l2InvFloorFrac: 0.25, l2InvScaleBps: 10, l2UpperBps: null, l2LowerBps: null,
+      syncLive: {
+        limits: { perTradeUsd: 300, maxOpen: 8, slippageBps: 50 },
+        exec: { firstLeg: 'entropy', openLegASlippageBps: 2, confirmMs: 0, hedgeQuietMs: 0, autoSizeByBalance: true },
+      },
+    },
+  }, () => {});
+  assert.equal(okRes.status, 200);
+
+  const afterArb = engine.views.arb();
+  assert.equal(afterArb.config.profile, 'l2_band');
+  assert.equal(afterArb.config.openMode, 'sequential');
+  assert.equal(afterArb.livePerTradeUsd, 300);
+  assert.equal(afterArb.liveMaxOpen, 8);
+  assert.equal(afterArb.liveSlippageBps, 50);
+  assert.equal(afterArb.liveDailyLossUsd, 25, '不得修改 dailyLossUsd');
+  assert.deepEqual(afterArb.liveExec, {
+    firstLeg: 'entropy', openLegASlippageBps: 2, confirmMs: 0, hedgeQuietMs: 0, autoSizeByBalance: true,
+  });
+  const afterLive = engine.views.live();
+  assert.equal(afterLive.settings.on, false, '不得修改总开关 on');
+  assert.deepEqual(afterLive.settings.pairs, ['xyz:NVDA|entropy:NVDA'], '不得修改白名单 pairs');
+  assert.equal(afterLive.exec.maxLeverage, 4, '不得修改 maxLeverage');
+  assert.equal('syncLive' in (store.state(ARB_CONFIG_KEY) as Record<string, unknown>), false, 'syncLive 绝不落入 arbConfig');
+
+  // 4) 重启重读持久化一致
+  engine.close();
+  const reopenedStore = openVarLighterStore(dbFile);
+  const reopened = createVarLighterEngine({
+    store: reopenedStore, liveKeys: keys, now: () => 3000, signerProblem: () => null,
+    fetchImpl: async () => new Response('[]', { status: 200 }),
+    connect: () => ({ readyState: 1, onopen: null, onmessage: null, onclose: null, onerror: null, send() {}, close() {} }),
+  });
+  t.after(() => { reopened.close(); removeTempDir(dir); });
+  const reloadedArb = reopened.views.arb();
+  assert.equal(reloadedArb.config.openMode, 'sequential');
+  assert.equal(reloadedArb.livePerTradeUsd, 300);
+  assert.equal(reloadedArb.liveMaxOpen, 8);
+  assert.equal(reloadedArb.liveSlippageBps, 50);
+  assert.equal(reloadedArb.liveDailyLossUsd, 25);
+  assert.deepEqual(reloadedArb.liveExec, {
+    firstLeg: 'entropy', openLegASlippageBps: 2, confirmMs: 0, hedgeQuietMs: 0, autoSizeByBalance: true,
+  });
+  assert.equal(reopened.views.live().exec.maxLeverage, 4);
+
+  // 5) 后端只升不降保护（并发/直接调用传入更低 limits 不调低现有限额，非法值仍返回 400）
+  const keepHigherRes = await routePage(varLighterViews({ engine: reopened, error: null }), {
+    method: 'POST', path: 'arb/config', query: [],
+    body: {
+      openMode: 'sequential',
+      syncLive: { limits: { perTradeUsd: 150, maxOpen: 2, slippageBps: 25 } },
+    },
+  }, () => {});
+  assert.equal(keepHigherRes.status, 200);
+  assert.equal(reopened.views.arb().livePerTradeUsd, 300, '后端不得经 syncLive 调低 perTradeUsd');
+  assert.equal(reopened.views.arb().liveMaxOpen, 8, '后端不得经 syncLive 调低 maxOpen');
+  assert.equal(reopened.views.arb().liveSlippageBps, 50, '后端不得经 syncLive 调低 slippageBps');
+  assert.equal(reopened.views.arb().liveDailyLossUsd, 25);
+
+  for (const invalidEdge of [
+    { syncLive: undefined },
+    { syncLive: { guardianEnabled: false } },
+    JSON.parse('{"syncLive":{"__proto__":{"polluted":true}}}'),
+    { syncLive: { limits: { perTradeUsd: -10 } } },
+    { syncLive: { limits: { perTradeUsd: Number.NaN } } },
+    { syncLive: { limits: { maxOpen: 1.5 } } },
+  ]) {
+    const res = await routePage(varLighterViews({ engine: reopened, error: null }), {
+      method: 'POST', path: 'arb/config', query: [], body: invalidEdge,
+    }, () => {});
+    assert.equal(res.status, 400, JSON.stringify(invalidEdge));
+  }
+
+  // 6) syncLive + syncLivePairs 联动仍在同一事务保持 dailyLossUsd
+  const bothRes = await routePage(varLighterViews({ engine: reopened, error: null }), {
+    method: 'POST', path: 'arb/config', query: [],
+    body: {
+      enabled: true,
+      pairs: ['xyz:NVDA|entropy:NVDA', 'xyz:DRAM|entropy:DRAM'],
+      syncLivePairs: true,
+      syncLive: { limits: { perTradeUsd: 1500 } },
+    },
+  }, () => {});
+  assert.equal(bothRes.status, 200);
+  assert.equal(reopened.views.arb().livePerTradeUsd, 1500);
+  assert.equal(reopened.views.arb().liveDailyLossUsd, 25);
+  assert.ok(reopened.views.live().settings.pairs.includes('xyz:DRAM|entropy:DRAM'));
+
+  // 7) 经 commands/v1/arb-config 命令通道：原子提交与相同 requestId 幂等重放不覆盖后续修改
+  const cmdViews = varLighterViews({ engine: reopened, error: null });
+  const cmdInput = {
+    openMode: 'sequential',
+    clipUsd: 300,
+    maxPairNotionalUsd: 2000,
+    syncLive: { limits: { perTradeUsd: 2000, maxOpen: 10, slippageBps: 60 }, exec: { confirmMs: 0, hedgeQuietMs: 0 } },
+  };
+  const reqId = dexCommandFixtureId('arb-config', cmdInput);
+  const tradeSubj = 'k'.repeat(43);
+  const firstCmd = await routeDexTrade(cmdViews, {
+    method: 'POST', path: `${DEX_COMMAND_PATH}arb-config`, query: [], tradeSubject: tradeSubj,
+    body: { requestId: reqId, input: cmdInput },
+  }, () => {});
+  assert.equal(firstCmd.status, 200);
+  assert.equal(reopened.views.arb().livePerTradeUsd, 2000);
+  assert.equal(reopened.views.arb().liveMaxOpen, 10);
+  // 后续单独修改 clipUsd，再重放旧 requestId 必须直接返回原回执且不覆盖后续改动
+  const laterRes = await routePage(cmdViews, {
+    method: 'POST', path: 'arb/config', query: [],
+    body: { clipUsd: 500 },
+  }, () => {});
+  assert.equal(laterRes.status, 200);
+  assert.equal(reopened.views.arb().config.clipUsd, 500);
+  const replayCmd = await routeDexTrade(cmdViews, {
+    method: 'POST', path: `${DEX_COMMAND_PATH}arb-config`, query: [], tradeSubject: tradeSubj,
+    body: { requestId: reqId, input: cmdInput },
+  }, () => {});
+  assert.equal(replayCmd.status, 200);
+  assert.equal(reopened.views.arb().config.clipUsd, 500, '旧 requestId 幂等重放不得覆盖后续配置');
+});
+
+test('arb/config syncLive returns 503 when live trading is unavailable and rolls back atomically on write failure', async t => {
+  const dir = makeTempDir('arb-kuange-fail-');
+  const store = openVarLighterStore(path.join(dir, 'varlighter.sqlite'));
+  const noLiveEngine = createVarLighterEngine({
+    store, now: () => 2000, signerProblem: () => null,
+    fetchImpl: async () => new Response('[]', { status: 200 }),
+    connect: () => ({ readyState: 1, onopen: null, onmessage: null, onclose: null, onerror: null, send() {}, close() {} }),
+  });
+  t.after(() => { noLiveEngine.close(); removeTempDir(dir); });
+  assert.equal(noLiveEngine.views.arb().liveExec, undefined);
+  const res503 = await routePage(varLighterViews({ engine: noLiveEngine, error: null }), {
+    method: 'POST', path: 'arb/config', query: [],
+    body: { openMode: 'sequential', syncLive: { limits: { perTradeUsd: 300 } } },
+  }, () => {});
+  assert.equal(res503.status, 503);
+  assert.equal(store.state(ARB_CONFIG_KEY), null);
+
+  // 模拟事务内写入 arbConfig 失败时，stagedLive 写库一起回滚
+  const dir2 = makeTempDir('arb-kuange-tx-');
+  const rawStore = openVarLighterStore(path.join(dir2, 'varlighter.sqlite'));
+  rawStore.setState(LIVE_SETTINGS_KEY, {
+    on: false, pairs: [], limits: { perTradeUsd: 100, maxOpen: 1, dailyLossUsd: 20, slippageBps: 30 },
+  }, 1000);
+  let failArbKey = false;
+  const flakyStore = {
+    ...rawStore,
+    setState(key: string, value: unknown, at: number) {
+      if (failArbKey && key === ARB_CONFIG_KEY) throw new Error('disk full simulated');
+      return rawStore.setState(key, value, at);
+    },
+  };
+  const keys = createLiveKeysStore(dir2);
+  const txEngine = createVarLighterEngine({
+    store: flakyStore, liveKeys: keys, now: () => 2000, signerProblem: () => null,
+    fetchImpl: async () => new Response('[]', { status: 200 }),
+    connect: () => ({ readyState: 1, onopen: null, onmessage: null, onclose: null, onerror: null, send() {}, close() {} }),
+  });
+  t.after(() => { txEngine.close(); removeTempDir(dir2); });
+  failArbKey = true;
+  const failRes = await routePage(varLighterViews({ engine: txEngine, error: null }), {
+    method: 'POST', path: 'arb/config', query: [],
+    body: { openMode: 'sequential', syncLive: { limits: { perTradeUsd: 300, maxOpen: 8, slippageBps: 50 }, exec: { hedgeQuietMs: 0 } } },
+  }, () => {});
+  assert.equal(failRes.status, 500);
+  // 事务整体回滚：DB 中的 liveSettings 与 arbConfig、以及内存中的 liveTrader 均未改变
+  assert.equal((rawStore.state(LIVE_SETTINGS_KEY) as LiveSettings).limits.perTradeUsd, 100);
+  assert.equal(rawStore.state(ARB_CONFIG_KEY), null);
+  assert.equal(txEngine.views.arb().livePerTradeUsd, 100);
+  assert.equal(txEngine.views.arb().liveExec?.hedgeQuietMs, 300);
+
+  // 经 commands/v1/arb-config 走 DexCommandStore 事务回滚时，命令核对结果保持 unknown 且 DB/内存干净
+  const txCmdViews = varLighterViews({ engine: txEngine, error: null });
+  const failInput = {
+    openMode: 'sequential',
+    syncLive: { limits: { perTradeUsd: 400, maxOpen: 8, slippageBps: 50 }, exec: { hedgeQuietMs: 0 } },
+  };
+  const failReqId = dexCommandFixtureId('arb-config', failInput);
+  const txSubj = 't'.repeat(43);
+  const failCmdRes = await routeDexTrade(txCmdViews, {
+    method: 'POST', path: `${DEX_COMMAND_PATH}arb-config`, query: [], tradeSubject: txSubj,
+    body: { requestId: failReqId, input: failInput },
+  }, () => {});
+  assert.equal(failCmdRes.status, 200);
+  assert.equal((failCmdRes.body as { state?: string }).state, 'unknown');
+  const statusRes = await routeDexTrade(txCmdViews, {
+    method: 'GET', path: DEX_COMMAND_STATUS, query: [['operation', 'arb-config'], ['requestId', failReqId]], tradeSubject: txSubj,
+  }, () => {});
+  assert.equal(statusRes.status, 200);
+  assert.equal((statusRes.body as { state?: string }).state, 'unknown');
+  assert.equal((rawStore.state(LIVE_SETTINGS_KEY) as LiveSettings).limits.perTradeUsd, 100);
+  assert.equal(rawStore.state(ARB_CONFIG_KEY), null);
+  assert.equal(txEngine.views.arb().livePerTradeUsd, 100);
+  assert.equal(txEngine.views.arb().liveExec?.hedgeQuietMs, 300);
 });

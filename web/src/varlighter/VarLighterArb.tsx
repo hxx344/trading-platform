@@ -14,9 +14,10 @@ import { mergeServerDraft, type DraftState } from './form-shared.ts';
 import { Badge, EquityChart, Metric, useGuardedWrite, useWrite } from './parts.tsx';
 import {
   ARB_INVENTORY_MODE_OPTIONS, ARB_L2_HEDGE_MODE_OPTIONS, ARB_OPEN_MODE_OPTIONS, ARB_PROFILE_OPTIONS, KUANGE_IO_XYZ_PRESET_NOTE,
-  applyKuangeIoXyzPreset, arbCollapsedConflictCount, arbCollapsedErrorCount, arbConfigForm, arbFieldErrors, arbFundingCarryBpsPerHour,
-  arbLimitConflicts, arbMinOrderFloorUsd, arbVisibleFields, growthModeLabel, parseArbConfigForm, sameArbForm, sortArbCandidates,
-  type ArbCandidateFilter, type ArbConfigForm, type ArbNumberField,
+  KUANGE_IO_XYZ_TIERS, KUANGE_LIVE_EXEC_PRESET, applyKuangeIoXyzPreset, arbCollapsedConflictCount, arbCollapsedErrorCount, arbConfigForm,
+  arbFieldErrors, arbFundingCarryBpsPerHour, arbLimitConflicts, arbMinOrderFloorUsd, arbVisibleFields, computeKuangeLiveLimits,
+  growthModeLabel, inspectKuangeAlignment, kuangeTierSpec, parseArbConfigForm, sameArbForm, sortArbCandidates,
+  type ArbCandidateFilter, type ArbConfigForm, type ArbNumberField, type KuangeScaleTier,
 } from './varlighter-arb-form.ts';
 import { IDENTITY_LABELS, REGIME_LABELS, VARLIGHTER_AGENT_CHECK_TIMEOUT_MS, VARLIGHTER_BASE, age, bps, pairModeBody, pairModeConfirmOptions, pairStrategyMode, percent, plain, settingsBody, signedUsd, usd, varLighterHref, venueShort } from './varlighter-form.ts';
 
@@ -43,9 +44,10 @@ export function VarLighterArb({
 }) {
   const live = useLiveResource<ArbView>(ARB_PATH, { intervalMs: ARB_REFRESH_MS, timeoutMs: READ_TIMEOUT_MS, parse: parseArbView, onExpired });
   const data = live.data;
-  const write = useWrite();
+  const write = useGuardedWrite();
   const modeWrite = useGuardedWrite();
   const comboWrite = useWrite();
+  const [kuangeTier, setKuangeTier] = useState<KuangeScaleTier>('conservative');
   const [filter, setFilter] = useState<ArbCandidateFilter>('selected');
   const [query, setQuery] = useState('');
   const [expandedKey, setExpandedKey] = useState<string | null>(null);
@@ -158,6 +160,8 @@ export function VarLighterArb({
   const savedUnlinked = data.config.enabled ? data.candidates.filter(c => c.arbSelected && !c.liveSelected) : [];
   const dormantPairs = !data.config.enabled && data.config.pairs.length > 0 ? data.config.pairs : [];
   const sortedCandidates = sortArbCandidates(data.candidates, query, filter, data.config.enabled);
+  const kuangeTierInfo = kuangeTierSpec(kuangeTier);
+  const kuangeAlignment = inspectKuangeAlignment(data.config, data, kuangeTier);
 
   const saveConfig = () => {
     if (!parsed.ok || write.busyRef.current !== null) return;
@@ -180,6 +184,80 @@ export function VarLighterArb({
         return `自适应套利参数已保存（${savedCfg.enabled ? `当前运行 ${savedCfg.pairs.length} 对` : '当前未启用任何配对'}）`;
       },
     );
+  };
+
+  const syncKuangePreset = () => {
+    if (write.busyRef.current !== null) return;
+    const snapData = dataRef.current;
+    if (!snapData) return;
+    const preSyncDraft = formRef.current ?? form;
+    // 以服务端基准配置（而非本地未保存草稿）应用宽哥预设，确保未保存的保证金守卫草稿不会被静默落盘或阻断同步
+    const presetForm = applyKuangeIoXyzPreset(arbConfigForm(snapData.config), kuangeTier);
+    const parsedPreset = parseArbConfigForm(presetForm);
+    if (!parsedPreset.ok) {
+      setAdvOpen(true);
+      void write.dialog.alert(`无法同步宽哥预设：${parsedPreset.error}。请先修正服务端异常配置后再试。`, { title: '参数校验未通过', tone: 'warning' });
+      return;
+    }
+    const snapKeyOf = (view: ArbView) => JSON.stringify({
+      config: view.config,
+      livePerTradeUsd: view.livePerTradeUsd,
+      liveMaxOpen: view.liveMaxOpen ?? null,
+      liveSlippageBps: view.liveSlippageBps,
+      liveExec: view.liveExec ?? null,
+    });
+    const preConfirmSnap = snapKeyOf(snapData);
+    const diffSummary = kuangeAlignment.diffs.length
+      ? kuangeAlignment.diffs.map(item => `· ${item.label}：${item.current} → ${item.target}`).join('\n')
+      : kuangeAlignment.unknownExecFields.length
+        ? `· 将核对并写入实盘执行项（${kuangeAlignment.unknownExecFields.join('、')}）`
+        : '· 当前已与该档位对齐，确认后将重新核对并原子落盘。';
+    const draftHint = dirty ? '\n\n注意：当前表单有未保存编辑，确认后将以服务端基准叠加宽哥实盘参数并立即保存。' : '';
+    const message = [
+      `将一次性原子同步「自适应策略」与「实盘限额 / 执行」为宽哥实盘同款（${kuangeTierInfo.label}）：`,
+      diffSummary,
+      '',
+      '保持不变：实盘总开关、配对白名单、当日亏损上限、杠杆倍率与保证金守卫设置（实盘上限仅抬升不调低）。',
+    ].join('\n') + draftHint;
+    void write.confirmAndRun({
+      key: 'kuange-sync',
+      confirm: { title: `一键同步宽哥实盘（${kuangeTierInfo.shortLabel}）`, message, confirmLabel: '确认同步并保存', tone: 'default' },
+      afterConfirm: () => {
+        if (write.busyRef.current !== null) return false;
+        const latest = dataRef.current;
+        if (!latest) return false;
+        if (snapKeyOf(latest) !== preConfirmSnap) {
+          void write.dialog.alert('确认期间自适应配置或实盘参数已变化，请核对最新差异后再同步', { title: '状态已变更', tone: 'warning' });
+          return false;
+        }
+        return true;
+      },
+      send: async () => {
+        const curData = dataRef.current!;
+        const freshLimits = computeKuangeLiveLimits(
+          { perTradeUsd: curData.livePerTradeUsd, maxOpen: curData.liveMaxOpen, slippageBps: curData.liveSlippageBps },
+          kuangeTier,
+        );
+        const savedCfg = await dexCommand<ArbConfig>(
+          'arb-config',
+          { ...parsedPreset.value, syncLive: { limits: freshLimits, exec: { ...KUANGE_LIVE_EXEC_PRESET } } },
+          VARLIGHTER_AGENT_CHECK_TIMEOUT_MS,
+        );
+        await Promise.all([live.refresh(), onStateChanged()]).catch(() => {});
+        return savedCfg;
+      },
+      done: savedCfg => {
+        const nextBase = arbConfigForm(savedCfg), nextText = JSON.stringify(nextBase);
+        setFormState(prev => {
+          if (!prev) return { serverText: nextText, base: nextBase, form: nextBase, diverged: false };
+          const editedInFlight = !sameArbForm(prev.form, preSyncDraft);
+          if (!editedInFlight) return { serverText: nextText, base: nextBase, form: nextBase, diverged: false };
+          return { serverText: nextText, base: nextBase, form: prev.form, diverged: !sameArbForm(prev.form, nextBase) };
+        });
+        setHydratedSparks({});
+        return `已一键同步宽哥实盘参数（${kuangeTierInfo.label}）：顺序开仓 io→xyz、L2 穿档滚动及实盘限额 / 执行已原子落盘`;
+      },
+    });
   };
 
   const changePairMode = (row: ArbCandidateView, targetMode: 'adaptive' | 'off') => {
@@ -395,16 +473,61 @@ export function VarLighterArb({
         </span>
       </div>
 
+      <div className="vl-arb-kuange" aria-label="宽哥实盘 1:1 预设同步">
+        <div className="vl-arb-kuange-head">
+          <div className="vl-arb-kuange-status">
+            <strong>宽哥实盘 1:1 预设</strong>
+            {kuangeAlignment.aligned ? (
+              <Badge tone="ok">已与宽哥实盘对齐</Badge>
+            ) : kuangeAlignment.diffs.length > 0 ? (
+              <Badge tone="warn">存在 {kuangeAlignment.diffs.length} 项差异</Badge>
+            ) : (
+              <Badge tone="info">旧服务端未返回执行摘要</Badge>
+            )}
+          </div>
+          <div className="vl-arb-kuange-actions">
+            <div className="vl-seg" role="group" aria-label="宽哥预设仓位档位">
+              {KUANGE_IO_XYZ_TIERS.map(item => (
+                <button
+                  key={item.id}
+                  type="button"
+                  aria-pressed={kuangeTier === item.id}
+                  disabled={write.busy !== null}
+                  onClick={() => setKuangeTier(item.id)}
+                >
+                  {item.id === 'conservative' ? `保守起步 ${item.shortLabel}` : `原版大仓 ${item.shortLabel}`}
+                </button>
+              ))}
+            </div>
+            <button
+              type="button"
+              className={kuangeAlignment.aligned ? 'button secondary' : 'button primary'}
+              disabled={write.busy !== null}
+              onClick={syncKuangePreset}
+            >
+              {write.busy === 'kuange-sync' ? <LoaderCircle size={14} className="spin" aria-hidden="true" /> : null}
+              一键同步宽哥实盘参数
+            </button>
+          </div>
+        </div>
+        <small className="muted">
+          {kuangeAlignment.diffs.length > 0 ? (
+            <>
+              待同步项：{kuangeAlignment.diffs.slice(0, 5).map(item => `${item.label}（${item.current} → ${item.target}）`).join(' · ')}
+              {kuangeAlignment.diffs.length > 5 ? ` 等共 ${kuangeAlignment.diffs.length} 项` : ''}
+            </>
+          ) : kuangeAlignment.unknownExecFields.length > 0 ? (
+            <>后端未提供实盘执行摘要（{kuangeAlignment.unknownExecFields.join('、')}），请确认后端已升级且实盘模块就绪后再核对</>
+          ) : (
+            KUANGE_IO_XYZ_PRESET_NOTE
+          )}
+        </small>
+      </div>
+
       {!isL2Band ? (
         <div className="vl-arb-banner">
           <Callout tone="info">
-            当前使用旧版<strong>{form.profile === 'thin_edge' ? '薄边际' : '标准'}</strong>档位，原配置已完整保留不会静默改动。推荐切换为参数更精简的宽哥 L2 穿档模式：
-            <div className="vl-live-inline">
-              <button type="button" className="button primary" onClick={() => setForm(applyKuangeIoXyzPreset)}>
-                一键切换为宽哥 L2 模式（$300 / $2,000）
-              </button>
-              <small className="muted">{KUANGE_IO_XYZ_PRESET_NOTE}</small>
-            </div>
+            当前使用旧版<strong>{form.profile === 'thin_edge' ? '薄边际' : '标准'}</strong>档位，原配置已完整保留不会静默改动。点击上方「一键同步宽哥实盘参数」即可原子切换至宽哥实盘 L2 顺序模式并同步实盘限额与执行参数。
           </Callout>
         </div>
       ) : null}
@@ -414,14 +537,6 @@ export function VarLighterArb({
           <Badge tone={activeSelectedCount > 0 ? 'info' : ''}>{activeSelectedCount > 0 ? `已启用 ${activeSelectedCount} 对` : '暂无启用配对'}</Badge>
           <small>在 <a href={varLighterHref('overview')}>价差总览</a> 将双行情流配对设为「自适应」即可启停，实盘白名单自动同步</small>
         </span>
-        {isL2Band ? (
-          <div className="vl-arb-preset-row">
-            <button type="button" className="button secondary" onClick={() => setForm(applyKuangeIoXyzPreset)}>
-              填入宽哥起步值（$300 / $2,000）
-            </button>
-            <small className="muted">{KUANGE_IO_XYZ_PRESET_NOTE}</small>
-          </div>
-        ) : null}
       </div>
 
       {Object.keys(conflicts).length ? (
@@ -502,7 +617,7 @@ export function VarLighterArb({
                 <select value={form.l2HedgeMode} onChange={e => setForm(v => ({ ...v, l2HedgeMode: e.target.value as ArbConfigForm['l2HedgeMode'] }))}>
                   {ARB_L2_HEDGE_MODE_OPTIONS.map(opt => <option key={opt.value} value={opt.value}>{opt.label}</option>)}
                 </select>
-                <small>单钱包推荐并发 placeBatch；切顺序模式时 wide_ioc 让 xyz 直接宽滑点吃齐不回补 io</small>
+                <small>宽哥实盘 99.4% 用顺序模式 + wide_ioc：先发 io 紧限价，成交后 xyz 宽滑点一次吃齐不回补 io</small>
               </label>
             ) : null}
           </div>

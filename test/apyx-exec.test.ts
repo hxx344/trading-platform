@@ -1481,14 +1481,18 @@ test('CoW 金库同一 FOK 重入后按最终到账恢复，原预对冲与未�
 });
 
 test('CoW 订单簿长时间不返回，持久化撤单按真实时间唤醒并跟踪原回执', { concurrency: true }, async t => {
-  await Promise.all(['单查悬挂时分批补撤', '启动历史悬挂时恢复已回滚的全库作废', '已知 UID 哈希回滚后补撤', '广播应答丢失后确认原哈希', '停机取消唤醒'].map(name => t.test(name, async () => {
+  await Promise.all(['单查悬挂时分批补撤', '启动历史悬挂时恢复已回滚的全库作废', '已知 UID 哈希回滚后补撤', '广播应答丢失后确认原哈希',
+    '同 nonce 人工急停替代只补原 UID', '同 nonce 替代只补交集以外的 UID', '停机取消唤醒'].map(name => t.test(name, async () => {
     const many = name === '单查悬挂时分批补撤', wholeVault = name.startsWith('启动'), stop = name.startsWith('停机');
     const lostReply = name.startsWith('广播');
+    const replacement = name.startsWith('同 nonce'), overlap = name.includes('交集');
     const dir = mkdtempSync(join(tmpdir(), 'apyx-cow-independent-'));
     const now = Date.now(), sec = Math.floor(now / 1000);
     const world = await createVmVaultWorld({ ownerAddr: OTHER_ADDR, operatorAddr: TEST_ADDR, nowSec: sec, vaultVersion: 3 });
     const cow = makeFakeCow(), bn = makeFakeBinance({ now: Date.now, bid: '100', ask: '100.1', shortQty: '0' });
     let expensive = many || stop, estimates = 0, blocked = false, finished = false, holdHistory = false;
+    let hideWinner: string | undefined, winnerChecks = 0;
+    const logs: string[] = [];
     let release!: () => void;
     const held = new Promise<void>(resolve => { release = resolve; });
     const peerUids = new Set<string>();
@@ -1509,6 +1513,11 @@ test('CoW 订单簿长时间不返回，持久化撤单按真实时间唤醒并�
       }
       return value;
     }, async batch(calls) {
+      if (hideWinner && calls.some(c => c.method === 'eth_getTransactionReceipt' && c.params[0] === hideWinner)
+          && calls.some(c => c.method === 'eth_getBlockByNumber' && c.params[0] === 'finalized')) {
+        winnerChecks++;
+        throw new Error('暂未取得胜者的最终回执');
+      }
       return (await world.rpc.batch(calls)).map((r, i) => {
         if (calls[i]!.method === 'eth_estimateGas') { estimates++; if (expensive) return { ok: true, result: toQuantity(8_000_000n) }; }
         return r;
@@ -1516,7 +1525,7 @@ test('CoW 订单簿长时间不返回，持久化撤单按真实时间唤醒并�
     } };
     const open = () => new ApyxExecEngine({ dataDir: dir, getMonitorSnapshot: () => makeSnapshot({ now: Date.now() }),
       binance: bn.connector, binanceBinding: BINANCE_BINDING, cowClient: cow.client, createRpcClient: () => rpc,
-      fetchImpl: async () => { throw new Error('离线测试'); }, log: () => {} });
+      fetchImpl: async () => { throw new Error('离线测试'); }, log: line => logs.push(line) });
     let engine = open(), foreground: Promise<void> | undefined;
     const ctrl = new AbortController();
     const waitFor = async (done: () => boolean) => {
@@ -1538,7 +1547,7 @@ test('CoW 订单簿长时间不返回，持久化撤单按真实时间唤醒并�
         return r;
       };
       const original = insert(0, sec + 180), validTo = Math.floor(Date.now() / 1000) + (stop ? 8 : 45);
-      for (let i = 1; i <= (many ? 51 : 1); i++) peerUids.add(insert(i, validTo).uid);
+      for (let i = 1; i <= (many ? 51 : overlap ? 2 : 1); i++) peerUids.add(insert(i, validTo).uid);
       assert.ok(engine.store.claimProvisionalBuyFill({ orderUid: original.uid, positionId: 'wake-hedge', hedgeRatio: 1,
         executedSellRaw: original.sellAmount, executedBuyRaw: (bought + 1n).toString(), blockNumber: 26_599_998,
         blockHash: numericBlockHash(123), updatedAt: now }));
@@ -1559,14 +1568,64 @@ test('CoW 订单簿长时间不返回，持久化撤单按真实时间唤醒并�
       } else {
         if (!many && !stop) {
           world.setDeferReceipts(true);
-          if (!lostReply) world.revertNextExecution('invalidateOrders');
+          if (!lostReply && !replacement) world.revertNextExecution('invalidateOrders');
         }
         foreground = engine.tick(ctrl.signal);
       }
       void foreground.then(() => { finished = true; }, () => { finished = true; });
       await waitFor(() => blocked && (!many || estimates >= 2));
       expensive = false;
-      if (stop) {
+      if (replacement) {
+        const [first] = engine.store.listPendingVaultTxs(world.vaultAddress);
+        assert.deepEqual(first?.orderUids.toSorted(), [...peerUids].sort());
+        const [missing, shared] = peerUids;
+        const y = insert(100, validTo);
+        if (overlap) {
+          // 已登记的同 nonce 签名可以部分覆盖原批次；使用相同执行入口生成真实签名和在途记录。
+          await (engine as unknown as { executeVaultOperatorTx(a: { kind: 'invalidate_orders'; orderUids: string[] },
+            o: { reason: string; signal: AbortSignal; urgentGas: boolean; allowAfterTipReceipt: boolean; throwOnError: boolean }): Promise<unknown>; })
+            .executeVaultOperatorTx({ kind: 'invalidate_orders', orderUids: [shared!, y.uid] },
+              { reason: '部分覆盖的同 nonce 撤单', signal: ctrl.signal, urgentGas: true, allowAfterTipReceipt: true, throwOnError: true });
+        } else {
+          await engine.emergencyCancel({ requestId: 'other-live-buy' }, 'test');
+          assert.equal(engine.stateView().status, 'halted');
+        }
+        const winner = engine.store.listPendingVaultTxs(world.vaultAddress).find(tx => tx.txHash !== first!.txHash)!;
+        assert.equal(winner.nonce, first!.nonce);
+        assert.deepEqual(winner.orderUids.toSorted(), (overlap ? [shared!, y.uid] : [y.uid]).sort());
+        hideWinner = winner.txHash;
+        await world.settle(y, bought.toString());
+        await world.minePending();
+        world.advanceBlock();
+        world.setDeferReceipts(false);
+        await waitFor(() => winnerChecks > 0 && logs.some(l => l.includes(first!.txHash.slice(0, 12)) && l.includes('仍在 pending，暂缓本拍结清')));
+        assert.equal(engine.store.listPendingVaultTxs(world.vaultAddress).length, 2);
+        assert.notEqual(engine.store.getCowOrder(missing!)?.cancelRequestedAt, null);
+        assert.equal(new Set(world.broadcastVaultCalls.map(tx => tx.txHash)).size, 2);
+        hideWinner = undefined;
+        await waitFor(() => engine.store.listRecentVaultTxs().some(tx => tx.nonce === first!.nonce + 1));
+        const txs = engine.store.listRecentVaultTxs();
+        assert.deepEqual(txs.find(tx => tx.nonce === first!.nonce + 1)?.orderUids, [missing!]);
+        assert.equal(txs.find(tx => tx.txHash === first!.txHash)?.status, 'replaced');
+        assert.equal(txs.find(tx => tx.txHash === winner.txHash)?.status, 'sent', '保留胜者原记录待巡检结算');
+        assert.equal(Date.now() < validTo * 1000, true);
+        assert.equal(finished, false);
+        assert.equal(bn.placed.length, 1);
+        release();
+        await foreground;
+        await engine.recoverOnBoot(ctrl.signal);
+        assert.equal(engine.store.listRecentVaultTxs().find(tx => tx.txHash === winner.txHash)?.status, 'confirmed');
+        const filled = engine.store.getCowOrder(y.uid)!;
+        assert.equal(filled.status, 'filled');
+        assert.equal(filled.executedBuyRaw, bought.toString());
+        assert.equal(engine.store.getPosition(filled.positionId!)?.entryUsdcRaw, y.sellAmount);
+        assert.equal(engine.store.getCowOrder(missing!)?.status, 'canceled');
+        if (shared) assert.equal(engine.store.getCowOrder(shared)?.status, 'canceled');
+        assert.equal(engine.store.getPosition('wake-hedge')?.status, 'attention');
+        assert.equal(bn.placed.length, 2);
+        assert.equal(new Set(world.broadcastVaultCalls.map(tx => tx.txHash)).size, 3);
+        return;
+      } else if (stop) {
         engine.shutdown();
         await new Promise(resolve => setTimeout(resolve, 4_500));
         assert.equal(world.broadcastVaultCalls.length, 0);

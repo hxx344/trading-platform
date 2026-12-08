@@ -835,7 +835,7 @@ export class ApyxExecEngine {
   private clearUidCancelWake: (() => void) | null = null;
   private uidCancelReceiptWork: Promise<Set<number>> | null = null;
   private nextUidReceiptPollAt = 0;
-  private readonly confirmedUidCancelHashes = new Set<string>();
+  private readonly confirmedUidCancelBlocks = new Map<string, { number: number; hash: string }>();
   private readonly vaultReceiptChecks = new Map<string, ReturnType<typeof checkApproveReceipt>>();
   private lastVaultRejectRefreshAt = 0;
   private lastCowSignAlertAt = 0;
@@ -4926,10 +4926,10 @@ export class ApyxExecEngine {
         }
         const res = await check;
         if (signal.aborted || this.closed || epoch !== this.walletEpoch) return filledBuyTiers;
-        if (cancelWakeHashes && res.state === 'confirmed') {
+        if (cancelWakeHashes && res.state === 'confirmed' && res.blockNumber !== null && res.blockHash !== null) {
           // 只确认撤单已上链，保留完整回执给正常巡检结算可能的成交。后台唤醒不等待订单簿。
           this.store.recordScopedCowCancelReceipt({ ...tx, status: 'confirmed', updatedAt: this.now() });
-          this.confirmedUidCancelHashes.add(tx.txHash);
+          this.confirmedUidCancelBlocks.set(lower(tx.txHash), { number: res.blockNumber, hash: lower(res.blockHash) });
           continue;
         }
         if (res.state === 'pending') {
@@ -5071,11 +5071,10 @@ export class ApyxExecEngine {
         const nowMs = this.now();
         const confirmedSiblings = this.store.listConfirmedVaultTxsByNonce(tx.vaultAddress, tx.operatorAddress, tx.nonce);
         const replHash = res.replacementTxHash ? lower(res.replacementTxHash) : null;
-        const ownConfirmed = replHash
+        let ownConfirmed = replHash
           ? confirmedSiblings.find(c => lower(c.txHash) === replHash) ?? null
           : confirmedSiblings[0] ?? null;
-        // R3 Round-2 P1：若替换哈希命中仍在 pending 的己方同 (vault, operator, nonce) 伴生 RBF 交易，
-        // 暂缓本拍结清（不标 replaced、不清 cancelRequestedAt、不发 apyx-fault），待伴生交易落库 confirmed/reverted 后下一拍统一收敛。
+        // 同 (vault, operator, nonce) 伴生交易的最终回执决定实际作废范围。
         if (!ownConfirmed && replHash) {
           const ownPendingSibling = this.store.listPendingVaultTxs(tx.vaultAddress).find(
             p => lower(p.vaultAddress) === lower(tx.vaultAddress)
@@ -5085,10 +5084,16 @@ export class ApyxExecEngine {
               && lower(p.txHash) !== lower(tx.txHash),
           );
           if (ownPendingSibling) {
-            this.log(
-              `Vault 交易 ${tx.kind}（${tx.txHash.slice(0, 12)}…，nonce ${tx.nonce}）命中的替代交易 ${ownPendingSibling.kind}（${ownPendingSibling.txHash.slice(0, 12)}…）仍在 pending，暂缓本拍结清待伴生交易落库后统一收敛`,
-            );
-            continue;
+            const block = this.confirmedUidCancelBlocks.get(replHash);
+            if (block && block.number === res.blockNumber && block.hash === res.blockHash?.toLowerCase()) {
+              // 独立唤醒已证实同一规范块中的胜者。胜者的成交、余额核对仍由正常巡检完成。
+              ownConfirmed = ownPendingSibling;
+            } else {
+              this.log(
+                `Vault 交易 ${tx.kind}（${tx.txHash.slice(0, 12)}…，nonce ${tx.nonce}）命中的替代交易 ${ownPendingSibling.kind}（${ownPendingSibling.txHash.slice(0, 12)}…）仍在 pending，暂缓本拍结清直至核实最终回执`,
+              );
+              continue;
+            }
           }
         }
         const changed = this.store.updateVaultTx({
@@ -5117,6 +5122,7 @@ export class ApyxExecEngine {
                   (tx.kind === 'bump_epoch' || tx.kind === 'emergency_pause' || (tx.kind === 'invalidate_orders' && resetUids.has(uidLower)))
                   && !coveredUids.has(uidLower)
                   && !this.hasPendingVaultCancelFor(order)
+                  && !this.store.isUidOnlyCowCancel(order.orderUid)
                 ) {
                   this.store.updateCowOrder({
                     ...order,
@@ -5155,6 +5161,7 @@ export class ApyxExecEngine {
             if (
               (tx.kind === 'bump_epoch' || tx.kind === 'emergency_pause' || (tx.kind === 'invalidate_orders' && resetUids.has(order.orderUid.toLowerCase())))
               && !this.hasPendingVaultCancelFor(order)
+              && !this.store.isUidOnlyCowCancel(order.orderUid)
             ) {
               this.store.updateCowOrder({
                 ...order,
@@ -8303,8 +8310,8 @@ export class ApyxExecEngine {
     const due = scope && this.store.nextUidOnlyCowCancelAt(scope);
     const pending = this.walletMode() === 'vault' ? this.store.pendingUidOnlyCowCancelReceipts(owner, now) : [];
     const pendingHashes = new Set(pending.map(tx => tx.hash));
-    for (const hash of this.confirmedUidCancelHashes) if (!pendingHashes.has(hash)) this.confirmedUidCancelHashes.delete(hash);
-    const receipts = pending.filter(tx => !this.confirmedUidCancelHashes.has(tx.hash));
+    for (const hash of this.confirmedUidCancelBlocks.keys()) if (!pendingHashes.has(hash)) this.confirmedUidCancelBlocks.delete(hash);
+    const receipts = pending.filter(tx => !this.confirmedUidCancelBlocks.has(tx.hash));
     const interval = receipts.reduce((ms, tx) => Math.min(ms, Math.max(1000, Math.floor((tx.expiresAt - now) / 2))), ACTIVE_TICK_MS);
     this.nextUidReceiptPollAt = receipts.length ? Math.min(this.nextUidReceiptPollAt || Infinity, now + interval) : 0;
     const receiptAt = receipts.length && !this.uidCancelReceiptWork ? this.nextUidReceiptPollAt : Infinity;

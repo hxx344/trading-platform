@@ -1185,7 +1185,7 @@ export class ApyxExecStore {
       SET status = ?, block_number = ?, block_hash = ?, updated_at = ?, error = ?, receipt_recheck_at = ?
       WHERE tx_hash = ? AND status IN ('prepared','sent')
     `).run(rec.status, rec.blockNumber, rec.blockHash, rec.updatedAt, rec.error, finalized ? null : 0, rec.txHash).changes);
-    if (!finalized || (rec.status !== 'confirmed' && rec.status !== 'reverted')
+    if (!finalized || (rec.status !== 'confirmed' && rec.status !== 'reverted' && rec.status !== 'replaced')
         || (rec.kind !== 'invalidate_orders' && rec.kind !== 'bump_epoch' && rec.kind !== 'emergency_pause')) return update();
     return this.tx(() => {
       const changed = update();
@@ -1700,17 +1700,22 @@ export class ApyxExecStore {
   }
 
   pendingUidOnlyCowCancelReceipts(owner: string, now: number): { hash: string; expiresAt: number }[] {
-    const rows = this.db.prepare(`SELECT t.tx_hash, min(o.valid_to) AS valid_to FROM apyx_vault_txs t JOIN apyx_cow_orders o
-      ON lower(o.owner) = t.vault_address AND o.status = 'canceling' AND o.cancel_uid_only = 1 AND o.wallet_mode = 'vault'
-      WHERE t.vault_address = ? AND t.status IN ('prepared','sent') AND t.kind IN ('invalidate_orders','bump_epoch','emergency_pause')
-      AND o.valid_to > ? AND (t.kind <> 'invalidate_orders' OR o.order_uid IN (SELECT value FROM json_each(
-        CASE WHEN json_valid(t.order_uids_json) THEN t.order_uids_json ELSE '[]' END))) GROUP BY t.tx_hash`).all(owner, Math.floor(now / 1000));
+    const rows = this.db.prepare(`WITH targets AS (
+        SELECT t.vault_address, t.operator_address, t.nonce, min(o.valid_to) AS valid_to FROM apyx_vault_txs t JOIN apyx_cow_orders o
+        ON lower(o.owner) = t.vault_address AND o.status = 'canceling' AND o.cancel_uid_only = 1 AND o.wallet_mode = 'vault'
+        WHERE t.vault_address = ? AND t.status IN ('prepared','sent') AND t.kind IN ('invalidate_orders','bump_epoch','emergency_pause')
+        AND o.valid_to > ? AND (t.kind <> 'invalidate_orders' OR o.order_uid IN (SELECT value FROM json_each(
+          CASE WHEN json_valid(t.order_uids_json) THEN t.order_uids_json ELSE '[]' END)))
+        GROUP BY t.vault_address, t.operator_address, t.nonce
+      ) SELECT s.tx_hash, targets.valid_to FROM targets JOIN apyx_vault_txs s USING (vault_address, operator_address, nonce)
+      WHERE s.status IN ('prepared','sent')`).all(owner, Math.floor(now / 1000));
     return rows.map(row => ({ hash: String(row.tx_hash), expiresAt: Number(row.valid_to) * 1000 }));
   }
 
   recordScopedCowCancelReceipt(tx: ApyxVaultTxRecord): void {
+    if (tx.kind !== 'invalidate_orders' && tx.kind !== 'bump_epoch' && tx.kind !== 'emergency_pause') return;
     const confirmed = tx.status === 'confirmed';
-    if (!confirmed && tx.status !== 'reverted') return;
+    if (!confirmed && tx.status !== 'reverted' && tx.status !== 'replaced') return;
     const protection = confirmed ? 'o.cancel_requested_at IS NULL' : `o.cancel_requested_at IS NOT NULL AND NOT EXISTS (
       SELECT 1 FROM apyx_vault_txs t WHERE t.vault_address = lower(o.owner)
         AND (t.status IN ('prepared','sent') OR (t.status = 'confirmed' AND t.receipt_recheck_at IS NULL))

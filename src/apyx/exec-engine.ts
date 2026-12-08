@@ -4210,7 +4210,6 @@ export class ApyxExecEngine {
             }
           }
           if (epoch !== this.walletEpoch) return;
-          if (historyError) throw new Error(historyError);
           // P1-5：仅对未过期且远端非 cancelled/expired 的未送达撤单主动补撤并参与 bootRecovered 门禁，避免已过期/终态单永久卡死冷启动
           const findUnsubmittedLiveCancels = () => {
             const checkSec = Math.floor(this.now() / 1000);
@@ -4228,6 +4227,8 @@ export class ApyxExecEngine {
             await this.cancelOrderBatch(toResubmit, '冷启动主动补撤未送达活单', signal, { allowAfterTipReceipt: true });
             if (epoch !== this.walletEpoch) return;
           }
+          // 本地已持久化的撤单不依赖历史列表可用；缺页仍会阻止本轮启动实盘。
+          if (historyError) throw new Error(historyError);
           const unsubmitted = findUnsubmittedLiveCancels();
           if (unsubmitted.length > 0) {
             const action = mode === 'vault' ? 'Vault 待撤挂单尚未送达链上作废' : 'EOA 待撤挂单尚未送达订单簿';
@@ -6544,7 +6545,9 @@ export class ApyxExecEngine {
           fill.walletEpoch === this.walletEpoch && !signal.aborted ? this.store.finalizeProvisionalBuyFill(claimParams) : null);
         if (!finalizedBuy) return NO_COW_FILL;
         if (finalizedBuy.haltReason) {
-          await this.triggerHalt(finalizedBuy.haltReason);
+          await this.triggerHalt(finalizedBuy.haltReason, {
+            ...finalizedBuy.order, binanceAccountKey: finalizedBuy.order.binanceAccountKey ?? finalizedBuy.position.binanceAccountKey,
+          });
         } else if (finalizedBuy.position.status === 'hedging') {
           await this.hedgeOpenedPosition(finalizedBuy.order, finalizedBuy.position, finalizedBuy.deltaApxRaw, finalizedBuy.deltaUsdcRaw, signal);
         }
@@ -8063,7 +8066,7 @@ export class ApyxExecEngine {
     reason: string,
     signal: AbortSignal,
     waitInFlightMs = 2_000,
-    options: { urgentGas?: boolean; allowAfterTipReceipt?: boolean } = {},
+    options: { urgentGas?: boolean; allowAfterTipReceipt?: boolean; cowOrder?: ApyxCowOrderRecord } = {},
   ): Promise<void> {
     // 有界等待已进入 postOrder 的在途发单落定（响应 signal 并在上限退出），防止单笔挂起拖垮急停或 drain 撤单
     if (waitInFlightMs > 0 && this.inFlightOrderSubmits.size > 0 && !signal.aborted) {
@@ -8086,8 +8089,14 @@ export class ApyxExecEngine {
     // 覆盖 prepared / open / canceling / unknown 全部未终态买单，防止先前的撤单失败被跳过；
     // #68 P1：仅跳过活跃 2 确认预对冲态（provisional_hedging/provisional_hedged），未过期的 reorg_reverted 活买单必须撤销，防 CoW Solver 在平空后二次撮合成交造成裸多！
     const nowSec = Math.floor(this.now() / 1000);
-    const active = this.store.listTrackingCowOrders().filter(
+    const tracking = this.store.listTrackingCowOrders();
+    const scope = options.cowOrder;
+    const matchesCowScope = (o: ApyxCowOrderRecord) => !scope || (o.mode === 'live' && o.walletMode === scope.walletMode
+      && lower(o.owner) === lower(scope.owner) && o.vaultAddress?.toLowerCase() === scope.vaultAddress?.toLowerCase()
+      && (o.binanceAccountKey ?? null) === (scope.binanceAccountKey ?? null));
+    const active = tracking.filter(
       o => o.side === 'buy_apx'
+        && matchesCowScope(o)
         && nowSec < o.validTo
         && !isFinalizingRolloverTail(o, nowSec)
         && canCancelProvisionalState(o, nowSec)
@@ -8105,6 +8114,7 @@ export class ApyxExecEngine {
       && Boolean(options.urgentGas)
       && liveVaultCow.length > 0
       && liveVaultKyber.length > 0
+      && !tracking.some(o => o.mode === 'live' && lower(o.owner) === vault && nowSec < o.validTo && !matchesCowScope(o))
     ) {
       const pauseRes = await this.executeVaultOperatorTx(
         { kind: 'emergency_pause' },
@@ -8391,18 +8401,19 @@ export class ApyxExecEngine {
       return;
     }
 
-    const hasActiveVaultSell = this.store.listTrackingCowOrders('live').some(
-      o => o.side === 'sell_apx' && o.walletMode === 'vault' && lower(o.owner) === tradeAddr
-        && !toCancelNow.some(c => c.orderUid === o.orderUid),
+    const cancelAccounts = new Set(toCancelNow.map(o => o.binanceAccountKey ?? null));
+    const hasProtectedVaultOrder = this.store.listTrackingCowOrders('live').some(
+      o => o.walletMode === 'vault' && lower(o.owner) === tradeAddr && !toCancelNow.some(c => c.orderUid === o.orderUid)
+        && (o.side === 'sell_apx' || (o.validTo > vaultNowSec && !cancelAccounts.has(o.binanceAccountKey ?? null))),
     );
-    const preferBumpEpoch = toCancelNow.length > VAULT_BUMP_EPOCH_BATCH_THRESHOLD && !hasActiveVaultSell;
+    const preferBumpEpoch = toCancelNow.length > VAULT_BUMP_EPOCH_BATCH_THRESHOLD && !hasProtectedVaultOrder;
     let usedBumpEpoch = false;
     let coveredOrders: ApyxCowOrderRecord[] = toCancelNow.slice(0, VAULT_MAX_INVALIDATE_BATCH);
     const overflowCount = !preferBumpEpoch && toCancelNow.length > VAULT_MAX_INVALIDATE_BATCH
       ? toCancelNow.length - coveredOrders.length
       : 0;
     if (overflowCount > 0) {
-      const overflowMsg = `Vault 待撤未过期活买单共 ${toCancelNow.length} 笔超过单批上限 ${VAULT_MAX_INVALIDATE_BATCH}，因存在活跃退出卖单无法用 bumpOrderEpoch，已优先作废最新 ${coveredOrders.length} 笔，尚余 ${overflowCount} 笔保持 canceling 待后续批次继续作废`;
+      const overflowMsg = `Vault 待撤未过期活买单共 ${toCancelNow.length} 笔超过单批上限 ${VAULT_MAX_INVALIDATE_BATCH}，为保留其他账户挂单或退出卖单，已优先作废最新 ${coveredOrders.length} 笔，尚余 ${overflowCount} 笔保持 canceling 待后续批次继续作废`;
       this.log(overflowMsg);
       this.onAlert?.('apyx-fault', `【Apyx Vault 分批作废告警】${overflowMsg}`);
     }
@@ -8433,7 +8444,7 @@ export class ApyxExecEngine {
         || res.errorCode === 'gas_too_high'
         || (res.errorCode === 'low_eth_gas' && toCancelNow.length >= 2 && ethWeiNow >= VAULT_DRAIN_MIN_ETH_WEI)
       );
-      if (canTryBumpFallback && !hasActiveVaultSell && (allowAfterTipReceipt || this.store.listPendingVaultTxs(tradeAddr).length === 0)) {
+      if (canTryBumpFallback && !hasProtectedVaultOrder && (allowAfterTipReceipt || this.store.listPendingVaultTxs(tradeAddr).length === 0)) {
         // P1-10 + L084：高 Gas / 费用超限（且 Operator 仍有非零 ETH）时自动回退省 8x Gas 的 O(1) bumpOrderEpoch（启用减险独立高 Gas 预算）
         this.log(`Vault invalidateOrders 因 ${res.errorCode} 受阻，自动回退 O(1) bumpOrderEpoch() 全撤`);
         usedBumpEpoch = true;
@@ -8445,8 +8456,8 @@ export class ApyxExecEngine {
           urgentGas: true,
           allowAfterTipReceipt,
         });
-      } else if (canTryBumpFallback && hasActiveVaultSell && !options.urgentGas && res.errorCode === 'fee_too_high' && (allowAfterTipReceipt || this.store.listPendingVaultTxs(tradeAddr).length === 0)) {
-        // 存在在途退出卖单时避免 bumpOrderEpoch 误伤卖单，启用 L084 减险独立高 Gas 预算重发 invalidateOrders
+      } else if (canTryBumpFallback && hasProtectedVaultOrder && !options.urgentGas && res.errorCode === 'fee_too_high' && (allowAfterTipReceipt || this.store.listPendingVaultTxs(tradeAddr).length === 0)) {
+        // 需要保留同金库其他订单时，启用减险 Gas 预算重试按 UID 作废。
         res = await this.executeVaultOperatorTx(action, {
           reason: `${reason}（L084 高 Gas 减险通道）`,
           signal,
@@ -8511,7 +8522,7 @@ export class ApyxExecEngine {
     }
   }
 
-  private async triggerHalt(reason: string): Promise<void> {
+  private async triggerHalt(reason: string, cowOrder?: ApyxCowOrderRecord): Promise<void> {
     this.controlEpoch++;
     const hadPending = this.pendingAutoResume;
     this.pendingAutoResume = null;
@@ -8538,7 +8549,7 @@ export class ApyxExecEngine {
     } catch (err) {
       this.log(`落盘 halt_reason 失败：${sanitizeExecError(err)}`);
     }
-    await this.cancelAllActiveBuyOrders(`熔断停机：${reason}`, this.ioStopCtrl.signal, 2_000, { urgentGas: true }).catch(() => undefined);
+    await this.cancelAllActiveBuyOrders(`熔断停机：${reason}`, this.ioStopCtrl.signal, 2_000, { urgentGas: true, cowOrder }).catch(() => undefined);
     this.onAlert?.('apyx-fault', `【Apyx 脱锚执行熔断停机】${reason}`);
   }
 

@@ -761,6 +761,121 @@ test('实盘同秒重启遇到相同 UID 保留原单，下一秒正常挂单；
   }
 });
 
+test('CoW 终局盈余停机事务后断电，重启补撤原账户买单并保留已送达和在途作废', async t => {
+  for (const vaultMode of [false, true]) await t.test(vaultMode ? 'Vault' : 'EOA', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'apyx-cow-halt-cancel-'));
+    const now = 1_800_000_000_000;
+    const world = await createVmVaultWorld({ ownerAddr: OTHER_ADDR, operatorAddr: TEST_ADDR, nowSec: now / 1000, deferReceipts: true });
+    const eoaChain = { filledAmounts: new Map<string, bigint>(), trades: [] as ReturnType<typeof tradeLog>[], blockTime: () => now / 1000 };
+    let loseBroadcastReply = vaultMode;
+    const rpc: RpcClient = vaultMode ? { ...world.rpc, async request(method, params) {
+      const result = await world.rpc.request(method, params);
+      if (method === 'eth_sendRawTransaction' && loseBroadcastReply) {
+        loseBroadcastReply = false;
+        throw new Error('广播响应超时');
+      }
+      return result;
+    } } : makeFakeRpc(eoaChain);
+    const owner = vaultMode ? world.vaultAddress : TEST_ADDR;
+    let historyUnavailable = false;
+    const cow = makeFakeCow({ failList: () => historyUnavailable });
+    const bn = makeFakeBinance({ now: () => now, bid: '100', ask: '100.1', shortQty: '0' });
+    const open = () => new ApyxExecEngine({ dataDir: dir, getMonitorSnapshot: () => makeSnapshot({ now, cappedCr: 0.99 }),
+      binance: bn.connector, binanceBinding: BINANCE_BINDING, cowClient: cow.client, createRpcClient: () => rpc,
+      now: () => now, sleep: async () => {}, log: () => {} });
+    let engine = open();
+    const reboot = async () => {
+      engine.close();
+      engine = open();
+      await engine.recoverOnBoot(new AbortController().signal);
+    };
+    try {
+      await engine.setupWallet(vaultMode ? { ...world.binding, operatorPrivateKey: TEST_PK } : { privateKey: TEST_PK });
+      await engine.start({ requestId: 'halt-cancel-start', mode: 'live', expectedRevision: 1,
+        confirmWallet: owner, confirmBinanceAccount: BINANCE_BINDING.accountId }, 's1');
+      await engine.tick();
+      const opened = engine.store.listTrackingCowOrders('live');
+      assert.equal(opened.length, 3);
+      const [original, a, b] = opened;
+      assert.ok(original && a && b);
+      for (const row of opened) assert.equal(cow.orders.get(row.orderUid)?.status, 'open');
+      const foreign = historicalCowOrder(owner, original.validTo + 1, BigInt(a.sellAmountRaw), BigInt(a.buyAmountRaw), false, TEST_PK);
+      cow.orders.set(foreign.uid, foreign);
+      engine.store.insertCowOrder({ ...a, orderUid: foreign.uid, validTo: foreign.validTo, binanceAccountKey: 'another-account' });
+      const otherOwner = vaultMode ? TEST_ADDR : world.vaultAddress;
+      const otherWallet = historicalCowOrder(otherOwner, original.validTo, BigInt(b.sellAmountRaw), BigInt(b.buyAmountRaw), false, TEST_PK);
+      cow.orders.set(otherWallet.uid, otherWallet);
+      engine.store.insertCowOrder({ ...b, orderUid: otherWallet.uid, walletMode: vaultMode ? 'eoa' : 'vault', owner: otherOwner,
+        signingScheme: vaultMode ? 'eip712' : 'eip1271', vaultAddress: vaultMode ? null : otherOwner });
+      const received = BigInt(original.buyAmountRaw) + 10n ** 18n;
+      const positionId = 'prehedged-position';
+      assert.ok(engine.store.claimProvisionalBuyFill({ orderUid: original.orderUid, positionId, hedgeRatio: 1,
+        executedSellRaw: original.sellAmountRaw, executedBuyRaw: (received + 1n).toString(), blockNumber: 26_599_998,
+        blockHash: numericBlockHash(123), updatedAt: now }));
+      assert.equal((await engine.hedger.hedgePosition(positionId, DEFAULT_APYX_EXEC_CONFIG, new AbortController().signal, { provisional: true })).ok, true);
+      engine.store.markProvisionalHedged(original.orderUid, positionId, now);
+      const reported = cow.orders.get(original.orderUid)!;
+      if (vaultMode) await world.settle(reported, received.toString());
+      else {
+        fillCowReport(reported, received.toString());
+        eoaChain.filledAmounts.set(reported.uid, BigInt(original.sellAmountRaw));
+        eoaChain.trades.push(tradeLog(reported, toQuantity(25_000_000), fakeBlockHash(25_000_000)));
+      }
+      const proof = await readOnchainCowFilledAmount(rpc, original.orderUid, {});
+      assert.equal(await matchesFinalizedCowTrade(rpc, proof, original, proof.amount, received, {}), true);
+      // 只执行真实 SQLite 终局事务，立即重开。内存中的 triggerHalt 与场所撤单均没有机会执行。
+      assert.ok(engine.store.finalizeProvisionalBuyFill({ orderUid: original.orderUid, executedSellRaw: proof.amount.toString(),
+        executedBuyRaw: received.toString(), updatedAt: now, finalized: proof })?.haltReason);
+      assert.equal(engine.store.getRuntimeIntentRaw(), null);
+      for (const peer of [a, b]) assert.equal(engine.store.getCowOrder(peer.orderUid)?.status, 'canceling');
+      assert.equal(cow.canceledBatches.length + world.broadcastVaultCalls.length, 0);
+      let failedUid: string | null = b.orderUid;
+      const cancel = cow.client.cancelOrders;
+      cow.client.cancelOrders = async (request, signal) => {
+        if (failedUid && request.orderUids.includes(failedUid)) throw new Error('撤单暂未送达');
+        return cancel(request, signal);
+      };
+      await reboot();
+      if (vaultMode) {
+        const [pending] = engine.store.listPendingVaultTxs(owner);
+        assert.equal(pending?.kind, 'invalidate_orders');
+        assert.equal(world.broadcastVaultCalls.length, 1);
+        assert.equal(engine.store.getCowOrder(pending!.orderUids[0]!)?.cancelRequestedAt, null);
+        historyUnavailable = true;
+        await reboot();
+        assert.equal(engine.store.listPendingVaultTxs(owner)[0]?.txHash, pending!.txHash);
+        assert.equal(world.broadcastVaultCalls.length, 1);
+        await world.minePending();
+        await reboot();
+        assert.equal(new Set(world.broadcastVaultCalls.map(tx => tx.txHash)).size, 2, '订单簿历史不可用时仍能按已持久化 UID 作废');
+        historyUnavailable = false;
+        await world.minePending();
+        await reboot();
+        assert.equal(new Set(world.broadcastVaultCalls.map(tx => tx.txHash)).size, 2);
+        assert.ok(world.broadcastVaultCalls.every(tx => tx.fn === 'invalidateOrders'));
+        for (const peer of [a, b]) assert.equal(engine.store.getCowOrder(peer.orderUid)?.status, 'canceled');
+      } else {
+        assert.deepEqual(cow.canceledBatches.flat(), [a.orderUid]);
+        assert.equal(engine.store.getCowOrder(b.orderUid)?.cancelRequestedAt, null);
+        failedUid = null;
+        await reboot();
+        assert.deepEqual(cow.canceledBatches.flat(), [a.orderUid, b.orderUid]);
+      }
+      await reboot();
+      assert.equal(cow.canceledBatches.length + new Set(world.broadcastVaultCalls.map(tx => tx.txHash)).size, 2);
+      for (const other of [foreign, otherWallet]) {
+        assert.equal(engine.store.getCowOrder(other.uid)?.status, 'open');
+        assert.equal(cow.orders.get(other.uid)?.status, 'open');
+      }
+      assert.equal(engine.store.getPosition(positionId)?.status, 'attention');
+      assert.equal(bn.placed.length, 1);
+    } finally {
+      engine.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
 test('浅重组、finalized 滞后与 RPC 中断跨重启：同一笔最终 FOK 只对冲一次', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'apyx-finality-'));
   let now = 1_800_000_000_000;

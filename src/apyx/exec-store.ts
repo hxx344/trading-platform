@@ -1950,6 +1950,13 @@ export class ApyxExecStore {
           haltReason = `CoW 买单 ${order.orderUid.slice(0, 12)} 最终到账 ${bought} 与预确认的 ${order.provisionalBuyRaw} 不同，已保留原 STRC 对冲，请核对敞口`;
           this.setMeta('halt_reason', haltReason);
           this.clearRuntimeIntent();
+          // 与停机一同提交。恢复仅需按原 UID 补撤，已送达的撤单和仍在确认的成交保留原状态。
+          this.db.prepare(`UPDATE apyx_cow_orders SET status = 'canceling', updated_at = ?, error = ?
+            WHERE mode = 'live' AND side = 'buy_apx' AND wallet_mode = ? AND lower(owner) = ?
+              AND lower(vault_address) IS ? AND binance_account_key IS ? AND valid_to > ?
+              AND status IN ('prepared','open','unknown') AND (provisional_state IS NULL OR provisional_state = 'reorg_reverted')`)
+            .run(params.updatedAt, haltReason, order.walletMode, lower(order.owner), order.vaultAddress?.toLowerCase() ?? null,
+              order.binanceAccountKey ?? pos.binanceAccountKey ?? null, Math.floor(params.updatedAt / 1000));
         }
         nextPos = { ...pos, status: hedgeStarted ? 'attention' : 'hedging', apxQtyRaw: bought.toString(),
           entryAvgPriceUsd: cowEntryPrice(sold, bought, order.limitPriceUsd), targetStrcQty: hedgeStarted ? pos.targetStrcQty : '0',

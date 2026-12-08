@@ -18,11 +18,11 @@ import { scaleBigInt } from './abi.ts';
 import { APYX_CONTRACTS, APYX_DECIMALS, APYX_HEDGE_SYMBOL, COW_CONTRACTS, ETH_MAINNET_CHAIN_ID, MAX_RPC_HEAD_JUMP_BLOCKS, isVaultRecoveryAction, vaultHeadIsCurrent } from './contracts.ts';
 import { apyxCowApproval, createCowClient, CowApiError, verifyApyxCowExecution, verifyApyxCowOrder, type CowClient, type CowRemoteOrder } from './cow-client.ts';
 import {
-  computeCowOrderDigest, COW_DEFAULT_APP_DATA, COW_DEFAULT_APP_DATA_HASH, COW_INVALIDATED_FILLED_AMOUNT,
-  COW_KNOWN_APP_DATA_HASHES, COW_MAX_BATCH_CANCEL, COW_MIN_TTL_SEC, encodeCowFilledAmountCall,
-  hashCowOrderStruct, isKnownCowAppDataHash, packCowOrderUid, signCowCancellations, signCowOrder, signVaultCowOrder, unpackCowOrderUid,
+  COW_DEFAULT_APP_DATA, COW_DEFAULT_APP_DATA_HASH, COW_INVALIDATED_FILLED_AMOUNT,
+  COW_MAX_BATCH_CANCEL, COW_MIN_TTL_SEC, encodeCowFilledAmountCall,
+  isKnownCowAppDataHash, signCowCancellations, signCowOrder, signVaultCowOrder, unpackCowOrderUid,
 } from './cow-eip712.ts';
-import { ApyxExecStore, cowProofKey, cowRealizedPnlUsd, MANUAL_SHORT_CLOSE_REASON, type CowBlockProof } from './exec-store.ts';
+import { ApyxExecStore, COW_EXPIRE_CHAIN_GRACE_SEC, cowProofKey, cowRealizedPnlUsd, MANUAL_SHORT_CLOSE_REASON, verifyStoredCowUid, type CowBlockProof } from './exec-store.ts';
 import { restoreCowProof, type CowProofProgress } from './cow-finality.ts';
 import {
   APYX_CRASH_RESUME_MAX_COUNT,
@@ -208,7 +208,6 @@ function vaultSigningError(
 const ACTIVE_TICK_MS = 5_000;
 const IDLE_TICK_MS = 15_000;
 const CANCEL_SETTLE_GRACE_MS = 30_000;
-const COW_EXPIRE_CHAIN_GRACE_SEC = 60;
 const COW_MAX_REFRESH_LEAD_SEC = 120;
 export const MAX_FINALIZING_TAILS_PER_TIER = 12;
 export const MAX_FINALIZING_TAIL_AGE_SEC = 1_800;
@@ -537,15 +536,6 @@ function orderNotionalUsdc(order: ApyxCowOrderRecord): number {
 /** 处于临期接力窗内、且尚未发起撤单的正常 open 买单。 */
 export function isActiveProvisionalFill(order: ApyxCowOrderRecord): boolean {
   return order.provisionalState === 'provisional_hedging' || order.provisionalState === 'provisional_hedged';
-}
-
-function verifyStoredCowUid(order: ApyxCowOrderRecord): void {
-  const matched = COW_KNOWN_APP_DATA_HASHES.some(appDataHash => {
-    const digest = computeCowOrderDigest(hashCowOrderStruct({ sellToken: order.sellToken, buyToken: order.buyToken, receiver: order.owner,
-      sellAmount: BigInt(order.sellAmountRaw), buyAmount: BigInt(order.buyAmountRaw), validTo: order.validTo, appDataHash }));
-    return packCowOrderUid(digest, order.owner, order.validTo) === order.orderUid;
-  });
-  if (!matched) throw new Error('本地签名条款无法还原 UID');
 }
 
 /** 统一撤单口径：活跃 2 确认预对冲态不可撤；仅未过期活单可撤，已过期则不再白烧 EOA 配额或 Vault Gas。 */
@@ -6753,7 +6743,14 @@ export class ApyxExecEngine {
     const invalidated = fill.amount === COW_INVALIDATED_FILLED_AMOUNT;
     // 同一 FOK 可在重组后以不同盈余结算。最终收付由规范 Trade 决定，预确认数量仅用于核对原仓与已有对冲。
     const provisional = isActiveProvisionalFill(current) && current.provisionalSellRaw != null && current.provisionalBuyRaw != null;
-    if (current.status === 'attention' && (invalidated || fill.amount === 0n || !this.isExitForAttention(current))) return NO_COW_FILL;
+    if (current.status === 'attention') {
+      if (!this.isExitForAttention(current) || fill.orderUid !== current.orderUid) return NO_COW_FILL;
+      if (invalidated || fill.amount === 0n) {
+        const id = this.store.archiveUnfilledExitForAttention(current.orderUid, fill, this.now());
+        if (id) this.tryFinalizePosition(id, true);
+        return NO_COW_FILL;
+      }
+    }
     if (!invalidated && fill.amount > 0n && (provisional || this.isExitForAttention(current))) {
       let trade;
       try {
@@ -6907,7 +6904,7 @@ export class ApyxExecEngine {
       }
       return;
     }
-    if (this.store.positionFillState(pos) !== 'verified' || (pos.status === 'attention' && (this.store.hasRevertedFillForPosition(pos.id) || this.hedger.positionExecutionIssue(pos)
+    if (this.store.positionFillState(pos) !== 'verified' || (pos.mode === 'live' && pos.status === 'attention' && (this.store.hasRevertedFillForPosition(pos.id) || this.hedger.positionExecutionIssue(pos)
         || (this.tradingAddress() !== null && (this.tradingAddress() !== pos.tradingAddress?.toLowerCase() || this.walletMode() !== pos.walletMode))))) return;
     const realizedPnl = cowRealizedPnlUsd(pos);
     if (realizedPnl === null || (pos.mode === 'live' && !this.store.hasConfirmedSellTotal(pos))) {

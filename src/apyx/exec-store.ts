@@ -9,9 +9,9 @@ import { validTradeRequestId } from '../trade-request.ts';
 import { scaleBigInt } from './abi.ts';
 import { keccak256 } from '../aster/eip712.ts';
 import { bytesOf, hexOf, isAddress, lower, minimalBytes, rlpEncode } from '../mev/codec.ts';
-import type { ApyxReceiptSearch } from './wallet.ts';
+import type { ApyxReceiptSearch, CowFinalizedFill } from './wallet.ts';
 import { APYX_CONTRACTS, APYX_DECIMALS, APYX_EXEC_DB_FILE } from './contracts.ts';
-import { unpackCowOrderUid } from './cow-eip712.ts';
+import { computeCowOrderDigest, COW_INVALIDATED_FILLED_AMOUNT, COW_KNOWN_APP_DATA_HASHES, hashCowOrderStruct, packCowOrderUid, unpackCowOrderUid } from './cow-eip712.ts';
 import {
   DEFAULT_APYX_EXEC_CONFIG,
   isTrackingCowStatus,
@@ -308,6 +308,16 @@ export function cowRealizedPnlUsd(pos: ApyxPositionRecord): number | null {
 }
 
 export const MANUAL_SHORT_CLOSE_REASON = '已请求仅平清 STRC 空单，须核清原委托和关联卖单；剩余空仓可再次人工平清';
+export const COW_EXPIRE_CHAIN_GRACE_SEC = 60;
+
+export function verifyStoredCowUid(order: ApyxCowOrderRecord): void {
+  const matched = COW_KNOWN_APP_DATA_HASHES.some(appDataHash => {
+    const digest = computeCowOrderDigest(hashCowOrderStruct({ sellToken: order.sellToken, buyToken: order.buyToken, receiver: order.owner,
+      sellAmount: BigInt(order.sellAmountRaw), buyAmount: BigInt(order.buyAmountRaw), validTo: order.validTo, appDataHash }));
+    return packCowOrderUid(digest, order.owner, order.validTo) === order.orderUid;
+  });
+  if (!matched) throw new Error('本地签名条款无法还原 UID');
+}
 
 export class ApyxExecStore {
   readonly db: DatabaseSync;
@@ -1930,18 +1940,40 @@ export class ApyxExecStore {
     });
   }
 
+  private unaccountedExitPosition(order: ApyxCowOrderRecord, sold: string, bought: string): ApyxPositionRecord | null {
+    const pos = order.positionId ? this.getPosition(order.positionId) : null;
+    if (order.side !== 'sell_apx' || !pos || pos.mode !== 'live' || pos.status !== 'attention'
+        || !pos.tradingAddress || !order.binanceAccountKey || order.binanceAccountKey !== pos.binanceAccountKey
+        || order.provisionalState !== null || order.provisionalBlockNumber != null || order.provisionalBlockHash != null
+        || order.provisionalSellRaw != null || order.provisionalBuyRaw != null
+        || this.positionFillState(pos) !== 'verified' || !this.hasConfirmedSellTotal(pos)
+        || BigInt(order.accountedApxRaw) !== 0n || BigInt(order.executedSellRaw) !== 0n || BigInt(order.executedBuyRaw) !== 0n
+        || !matchesClaimedFill({ ...order, status: 'filled', executedSellRaw: sold, executedBuyRaw: bought, accountedApxRaw: sold }, pos)) return null;
+    return pos;
+  }
+
+  archiveUnfilledExitForAttention(uid: string, proof: CowFinalizedFill, now: number): string | null {
+    return this.tx(() => {
+      const row = this.db.prepare("SELECT * FROM apyx_cow_orders WHERE order_uid = ? AND status = 'attention' AND finalized_proof_version IS NOT 1").get(uid);
+      if (!row || proof.orderUid !== uid) return null;
+      const order = this.mapCowOrder(row);
+      const expired = proof.amount === 0n && proof.coversExpiry && now >= (order.validTo + COW_EXPIRE_CHAIN_GRACE_SEC) * 1000;
+      // EOA 的作废可以覆盖先前成交，金库只允许从零作废。
+      const canceled = order.walletMode === 'vault' && proof.amount === COW_INVALIDATED_FILLED_AMOUNT;
+      if (!expired && !canceled) return null;
+      verifyStoredCowUid(order);
+      const pos = this.unaccountedExitPosition(order, order.sellAmountRaw, order.buyAmountRaw);
+      return pos && this.confirmCowArchive(order, canceled ? 'canceled' : 'expired', proof, now) ? pos.id : null;
+    });
+  }
+
   /** 未入账的原卖单凭最终 Trade 认领收付款，原仓的独立异常保持可见。 */
   claimExitForAttention(params: CowFillClaim & { finalized: CowBlockProof }): ApyxPositionRecord | null {
     return this.tx(() => {
       const order = this.getCowOrder(params.orderUid);
-      const pos = order?.positionId ? this.getPosition(order.positionId) : null;
-      if (!order || order.side !== 'sell_apx' || !pos || pos.mode !== 'live' || pos.status !== 'attention'
-        || !pos.tradingAddress || !order.binanceAccountKey || order.binanceAccountKey !== pos.binanceAccountKey
-        || order.provisionalState !== null || this.positionFillState(pos) !== 'verified' || !this.hasConfirmedSellTotal(pos)
-        || BigInt(order.accountedApxRaw) !== 0n || BigInt(order.executedSellRaw) !== 0n || BigInt(order.executedBuyRaw) !== 0n
-        || BigInt(pos.apxSoldRaw) + BigInt(params.executedSellRaw) > BigInt(pos.apxQtyRaw)
-        || !matchesClaimedFill({ ...order, status: 'filled', executedSellRaw: params.executedSellRaw,
-          executedBuyRaw: params.executedBuyRaw, accountedApxRaw: params.executedSellRaw }, pos)) return null;
+      if (!order) return null;
+      const pos = this.unaccountedExitPosition(order, params.executedSellRaw, params.executedBuyRaw);
+      if (!pos || BigInt(pos.apxSoldRaw) + BigInt(params.executedSellRaw) > BigInt(pos.apxQtyRaw)) return null;
       const restored = this.db.prepare(`UPDATE apyx_cow_orders SET status = 'canceling' WHERE order_uid = ?
         AND finalized_proof_version IS NOT 1 AND (status IN ('prepared', 'open', 'canceling', 'unknown', 'attention', 'canceled', 'expired')
           OR (archive_origin IS NOT NULL AND status = 'rejected'))`).run(order.orderUid);

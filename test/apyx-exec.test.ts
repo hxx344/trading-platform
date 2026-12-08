@@ -2359,6 +2359,61 @@ test('CoW 普通归档等待原卖单的最终证据，迟到收款按原仓认�
   });
 });
 
+test('异常原卖单仅凭覆盖到期的最终零成交解除归档阻断，保留独立风险和已记资金', async t => {
+  for (const scenario of ['原仓结清', '独立异常', '残留预平证据', 'EOA 作废'] as const) await t.test(scenario, async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'apyx-attention-zero-sale-'));
+    let now = 1_800_000_000_000, finalizedSec = now / 1000;
+    const validTo = finalizedSec + 60, pos = heldApxPosition('zero-sale', now);
+    const cow = makeFakeCow(), bn = makeFakeBinance({ now: () => now, shortQty: '0' });
+    const rpc = { blockTime: () => now / 1000, finalizedTime: () => finalizedSec, filledAmounts: new Map<string, bigint>() };
+    const engine = new ApyxExecEngine({ dataDir: dir, getMonitorSnapshot: () => makeSnapshot({ now }), binance: bn.connector,
+      binanceBinding: BINANCE_BINDING, cowClient: cow.client, createRpcClient: () => makeFakeRpc(rpc), now: () => now, sleep: async () => {}, log: () => {} });
+    try {
+      await engine.setupWallet({ privateKey: TEST_PK });
+      const sold = 250n * 10n ** 18n;
+      engine.store.insertPosition({ ...pos, unwoundStrcQty: pos.hedgedStrcQty, unwindAvgPrice: pos.hedgeAvgPrice,
+        apxSoldRaw: String(sold), exitUsdcRaw: '200000000' });
+      recordProvenBuy(engine, pos.id, now);
+      recordClaimedOrder(engine, pos.id, now, true, sold, 200_000_000n);
+      const disputed = historicalCowOrder(TEST_ADDR, validTo, sold, 210_000_000n, true);
+      engine.store.insertCowOrder({ orderUid: disputed.uid, owner: TEST_ADDR, mode: 'live', side: 'sell_apx', tierIndex: null, positionId: pos.id,
+        binanceAccountKey: TEST_BINANCE_KEY, sellToken: disputed.sellToken, buyToken: disputed.buyToken, sellAmountRaw: disputed.sellAmount,
+        buyAmountRaw: disputed.buyAmount, executedSellRaw: '0', executedBuyRaw: '0', accountedApxRaw: '0', limitPriceUsd: 0.84, anchorCrAtCreate: 0.99,
+        discountPct: null, validTo, status: 'attention', createdAt: now, updatedAt: now, cancelRequestedAt: null, error: '旧订单簿曾报告成交' });
+      if (scenario === '残留预平证据') engine.store.db.prepare("UPDATE apyx_cow_orders SET provisional_sell_raw = '1' WHERE order_uid = ?").run(disputed.uid);
+      if (scenario === 'EOA 作废') rpc.filledAmounts.set(disputed.uid, (1n << 256n) - 1n);
+      fillCowReport(disputed);
+      cow.orders.set(disputed.uid, disputed);
+      await engine.unwindPosition({ requestId: 'close', positionId: pos.id, forceCloseShortOnly: true }, 's1');
+      if (scenario === '独立异常') engine.store.updatePosition({ ...engine.store.getPosition(pos.id)!, attentionReason: '另有链上转账待核' });
+      await engine.tick();
+      assert.equal(engine.store.getCowOrder(disputed.uid)?.status, 'attention');
+      now += 180_000;
+      await engine.tick();
+      assert.equal(engine.store.getCowOrder(disputed.uid)?.status, 'attention', '本地宽限已过，最终链尚未覆盖有效期');
+      assert.equal(engine.store.getPosition(pos.id)?.realizedPnlUsd, null);
+      now += 31_000;
+      finalizedSec = now / 1000;
+      await engine.tick();
+      const after = engine.store.getPosition(pos.id)!;
+      if (scenario === '残留预平证据' || scenario === 'EOA 作废') {
+        assert.equal(engine.store.getCowOrder(disputed.uid)?.status, 'attention');
+        assert.equal(after.realizedPnlUsd, null);
+      } else {
+        assert.equal(engine.store.getCowOrder(disputed.uid)?.status, 'expired');
+        assert.equal(engine.store.hasUnsettledExitOrder(after), false);
+        assert.equal(after.status, scenario === '原仓结清' ? 'closed' : 'attention');
+        if (scenario === '独立异常') assert.equal(after.attentionReason, '另有链上转账待核');
+        assert.equal(after.realizedPnlUsd, -25);
+        assert.equal(engine.store.sumTodayRealizedPnl(now, 'live'), -25);
+      }
+      assert.equal(after.apxSoldRaw, String(sold));
+      assert.equal(after.exitUsdcRaw, '200000000');
+      assert.equal(bn.placed.length, 0);
+    } finally { engine.close(); rmSync(dir, { recursive: true, force: true }); }
+  });
+});
+
 test('CoW 仅平空按已证实售出份额计入损益与日亏，升级仅订正可核实的旧结算', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'apyx-partial-sale-pnl-'));
   const now = 1_800_000_000_000;
@@ -2461,16 +2516,33 @@ test('同账户另一 CoW 仓的原单核清后，原进程按已证实的卖出
     recordClaimedOrder(engine, pos.id, now, true, BigInt(pos.apxQtyRaw), BigInt(pos.entryUsdcRaw));
     await engine.tick();
     assert.equal(engine.store.getPosition(pos.id)?.status, 'unwinding');
-    assert.deepEqual(bn.placed, []);
+    assert.equal(bn.placed.length, 0);
     online = true;
     now += 29_000;
     await engine.tick();
-    assert.deepEqual(bn.placed, []);
+    assert.equal(bn.placed.length, 0);
     now += 1000;
     await engine.tick();
     assert.equal(engine.store.getPosition(pos.id)?.status, 'closed');
     assert.deepEqual(bn.placed.map(o => [o.side, o.quantity]), [['buy', '3.9']]);
     assert.equal(engine.store.getPosition(peer.id)?.status, 'attention');
+  } finally { engine.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('未配置钱包时建立的观察仓在配置钱包后仍可仅平空结算', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'apyx-observe-close-later-wallet-'));
+  const now = 1_800_000_000_000, bn = makeFakeBinance({ now: () => now, shortQty: '0' });
+  const engine = new ApyxExecEngine({ dataDir: dir, getMonitorSnapshot: () => makeSnapshot({ now }), binanceBinding: BINANCE_BINDING,
+    binance: bn.connector, cowClient: makeFakeCow().client, createRpcClient: () => makeFakeRpc({}), now: () => now, sleep: async () => {}, log: () => {} });
+  try {
+    const pos = heldApxPosition('old-observe', now);
+    engine.store.insertPosition({ ...pos, mode: 'observe', tradingAddress: '0x' + '0'.repeat(40), binanceAccountKey: null,
+      unwoundStrcQty: pos.hedgedStrcQty, unwindAvgPrice: pos.hedgeAvgPrice });
+    await engine.setupWallet({ privateKey: TEST_PK });
+    await engine.unwindPosition({ requestId: 'simulate', positionId: pos.id, forceCloseShortOnly: true }, 's1');
+    assert.equal(engine.store.getPosition(pos.id)?.status, 'closed');
+    assert.equal(engine.store.getPosition(pos.id)?.realizedPnlUsd, 0);
+    assert.equal(bn.placed.length, 0);
   } finally { engine.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -6347,7 +6419,10 @@ test('Red Team R2 回归：晚成交/孤儿 sell_apx 闭环、submitWork 不覆�
     assert.ok(orphanSellPos, '孤儿已成交 sell_apx 必须创建 attention 持仓');
     assert.equal(orphanSellPos!.apxSoldRaw, sellApxRaw.toString());
     assert.ok(engine.stateView().liveBlockers.some(b => b.includes('待人工核对')));
-    await engine.dismissPosition({ requestId: 'dismiss-orphan-sell', positionId: orphanSellPos!.id }, 's1');
+    await assert.rejects(engine.dismissPosition({ requestId: 'dismiss-orphan-sell', positionId: orphanSellPos!.id }, 's1'), { code: 'open_orders' });
+    await engine.dismissPosition({ requestId: 'dismiss-reviewed-orphan-sell', positionId: orphanSellPos!.id,
+      force: true, note: '已人工核对孤儿卖单的原钱包收款及交易所敞口' }, 's1');
+    assert.match(engine.store.getPosition(orphanSellPos!.id)?.attentionReason ?? '', /退出卖单终局收付待核.*人工核对孤儿卖单/);
     await engine.start({ requestId: 'clear-halt-2', mode: 'observe', expectedRevision: 1 }, 's1');
     await engine.stop({ requestId: 'clear-halt-2-stop', expectedSessionId: engine.stateView().sessionId! }, 's1');
     await engine.recoverOnBoot(new AbortController().signal);

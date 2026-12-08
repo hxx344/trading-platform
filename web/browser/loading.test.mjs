@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { after, before, describe, test } from 'node:test';
 import { writeFileSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
+import { gunzipSync } from 'node:zlib';
 import { loadWebApp } from '../../src/web-assets.ts';
 import { hash, launchBrowser, openPage } from './fixture.mjs';
 import { buildInfo, instrument, loadingSite, network } from './loading-fixture.mjs';
@@ -90,18 +91,19 @@ test('#68 生产构建分空/非空数据，三次冷开、一次暖开与 ident
   report.runs.push(...emptyRuns, ...nonemptyRuns);
   const requested = new Set(report.runs.flatMap(run => run.chunks.map(chunk => chunk.name)));
   const jsAssets = [...loadWebApp(process.env.TP_WEB_TEST_DIST).assets]
-    .filter(([name]) => name.endsWith('.js'));
+    .filter(([name]) => name.endsWith('.js'))
+    .map(([name, asset]) => [name, asset.body ?? gunzipSync(asset.gzip)]);
   const vaultChunks = jsAssets
-    .filter(([, asset]) => asset.body.includes('revokeRelayerApprovals') && asset.body.includes('approveRelayer'));
+    .filter(([, body]) => body.includes('revokeRelayerApprovals') && body.includes('approveRelayer'));
   assert.ok(vaultChunks.length > 0, '发布包须包含冷钱包本地核验使用的通用金库意图编码分块');
   for (const [name] of vaultChunks) assert.ok(!requested.has(name), '配对首页不应下载金库本地核验分块 ' + name);
   const flVaultChunks = jsAssets
-    .filter(([, asset]) => asset.body.includes('ownerWithdrawCollateral') && asset.body.includes('isRouterAllowed'));
+    .filter(([, body]) => body.includes('ownerWithdrawCollateral') && body.includes('isRouterAllowed'));
   assert.ok(flVaultChunks.length > 0, '发布包须包含循环贷冷钱包本地核验使用的意图编码分块');
   for (const [name] of flVaultChunks) assert.ok(!requested.has(name), '配对首页不应下载循环贷金库本地核验分块 ' + name);
-  for (const [name, asset] of jsAssets) {
-    assert.ok(!asset.body.includes('ApyxCowVault'), '发布包不应包含旧合约标识 ApyxCowVault：' + name);
-    assert.ok(!asset.body.includes('ApyxFlashLoopVault'), '发布包不应包含旧合约标识 ApyxFlashLoopVault：' + name);
+  for (const [name, body] of jsAssets) {
+    assert.ok(!body.includes('ApyxCowVault'), '发布包不应包含旧合约标识 ApyxCowVault：' + name);
+    assert.ok(!body.includes('ApyxFlashLoopVault'), '发布包不应包含旧合约标识 ApyxFlashLoopVault：' + name);
   }
   if (process.env.TP_WEB_BASELINE_REPORT) writeFileSync(process.env.TP_WEB_BASELINE_REPORT, JSON.stringify(report, null, 2) + '\n');
   t.diagnostic(JSON.stringify(report));

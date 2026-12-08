@@ -42,3 +42,7 @@
 - **未在本地运行（交由 Linux CI 验收）**：
   - `deploy/test-install.sh`、`deploy/test-platform-systemd.sh`（涉及 `deploy/*.service` 单元环境变量与真实 systemd 启停，推送后在 GitHub Actions Ubuntu runner 上等全套 CI 与发布门禁通过）
   - Windows 非管理员环境下 `test/service.test.ts`（3 项目录 `fsync` EPERM）与 `test/web.test.ts`（1 项 `symlink` EPERM）依赖 Linux 权限语义，由 Linux CI 全量单元测试分片验证
+
+## 主线 CI 发现与补修
+
+- `v0.228.0` 主线 CI（`48157221842`）的 8 组安装测试、9 组真实 systemd 验收、6 片单元测试、`check`、`lint` 与 `watch` 全部通过；仅 `web-browser (1)` 的 `web/browser/loading.test.mjs:95`（未纳入 tsc 检查的 `.mjs` 文件）直接读取了 `loadWebApp().assets` 的 `asset.body`。已修复为 `asset.body ?? gunzipSync(asset.gzip)` 并顺延以 `v0.229.1` 重新发布。

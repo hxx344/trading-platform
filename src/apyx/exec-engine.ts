@@ -8294,8 +8294,8 @@ export class ApyxExecEngine {
   }
 
   private scheduleUidOnlyCowCancelWake(signal: AbortSignal): void {
-    this.clearUidCancelWake?.();
     if (signal.aborted || this.closed || this.draining || this.rotatingOperator || this.uidCancelDispatch) return;
+    this.clearUidCancelWake?.();
     const owner = this.tradingAddress();
     if (!owner) return;
     const now = this.now();

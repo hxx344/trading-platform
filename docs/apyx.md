@@ -895,8 +895,8 @@ Morpho 开仓以实际预算变化计本金，减仓分别记录撤押量与实�
 
 ### 19.3 失败模式与回滚方案
 
-- **回滚基线**：`v0.225.0`（`7a207467`，Apyx 逻辑与 `v0.224.1` `fcc191bb` 完全一致）。
-- **兼容性保护**：不得向 `scripts/apyx-rollback-config.ts` 的 `FLASH_LOOP_V0206_ONLY_KEYS` 追加新键（`test/apyx.test.ts` 精确断言其 10 项剥离集合）；`v0.225.0`（含 `v0.224.1`）的 `parsePersistedFlashLoopConfig` 已开启 `allowUnknown: true`，回滚时会自动忽略 `discountLadderEnabled` 与 `discountLadder` 并回退至基础 `minDiscountPct` / `targetSafeLtvPct` / `offHoursMaxSafeLtvPct`，无需迁移数据库或重部署合约；若曾通过 Safe 调高金库 `maxLtvBps`，按需由冷钱包回调即可。
+- **回滚基线**：`v0.225.1`（`a80b6c0d`，Apyx 逻辑与 `v0.224.1` `fcc191bb` 完全一致）。
+- **兼容性保护**：不得向 `scripts/apyx-rollback-config.ts` 的 `FLASH_LOOP_V0206_ONLY_KEYS` 追加新键（`test/apyx.test.ts` 精确断言其 10 项剥离集合）；`v0.225.1`（含 `v0.224.1`）的 `parsePersistedFlashLoopConfig` 已开启 `allowUnknown: true`，回滚时会自动忽略 `discountLadderEnabled` 与 `discountLadder` 并回退至基础 `minDiscountPct` / `targetSafeLtvPct` / `offHoursMaxSafeLtvPct`，无需迁移数据库或重部署合约；若曾通过 Safe 调高金库 `maxLtvBps`，按需由冷钱包回调即可。
 
 ### 19.4 最小必要验证清单
 

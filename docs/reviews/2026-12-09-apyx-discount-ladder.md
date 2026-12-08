@@ -2,8 +2,8 @@
 
 2026-12-09，**R3 高风险**（Apyx Morpho 闪电循环贷 1–5 档动态折价阶梯入场、渐进累计负债解锁、休市开仓/持仓 LTV 双口径、0ms 与外部路由大单滑点降档、合约 `vaultMaxLtvBps` 硬钳制、以及前端阶梯编辑与金库静态护栏推荐联动）。方案、影响面与回滚路径见 [docs/apyx.md](../apyx.md) §19。
 
-- **提交范围**：固定审查提交 `0369ef0f`（功能基线，对照 `fcc191bb`）与 `b8d9dd92`（首轮审查修复）
-- **回滚版本**：`v0.225.0`（`7a207467`，Apyx 代码与 `v0.224.1` `fcc191bb` 一致，含完整 `allowUnknown: true` 持久化兼容解析；回退时自动忽略 `discountLadderEnabled` 与 `discountLadder`，无需迁移数据库或重部署合约，未向 `FLASH_LOOP_V0206_ONLY_KEYS` 新增键）
+- **提交范围**：固定审查提交 `0369ef0f`（功能基线，对照 `fcc191bb`）与 `b8d9dd92`（首轮审查修复）；合入 `v0.225.1`（`a80b6c0d`）后无冲突变基至主线对应提交 `f08e0d4c` 与 `7ae3da0e`（非文档文件树哈希完全一致）
+- **回滚版本**：`v0.225.1`（`a80b6c0d`，Apyx 代码与 `v0.224.1` `fcc191bb` 一致，含完整 `allowUnknown: true` 持久化兼容解析；回退时自动忽略 `discountLadderEnabled` 与 `discountLadder`，无需迁移数据库或重部署合约，未向 `FLASH_LOOP_V0206_ONLY_KEYS` 新增键）
 
 ## 首轮独立 R3 审查（`fcc191bb..0369ef0f`）
 

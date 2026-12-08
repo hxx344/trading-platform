@@ -582,6 +582,9 @@ test('live mode: WS newHeads N+1 open + Morpho liquidity dynamic shrinking + Par
         maxTotalDebtUsdc: 300_000,
         minMorphoAvailableUsdc: 100_000,
         morphoLiquidityBufferPct: 85,
+        // 夹具在 15% 利用率下给 16% 借款利率，按 Morpho 曲线反推开仓后利率上限会先于流动性缓冲收缩规模；
+        // 本用例专测流动性缓冲，把高息退出线调高使开仓后利率上限不约束（该上限另有专门用例）。
+        exitMaxBorrowApyPct: 150,
       },
     }, 'sess-live');
     assert.equal(cfgSave.revision, 2);

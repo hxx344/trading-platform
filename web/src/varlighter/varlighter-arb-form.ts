@@ -183,7 +183,7 @@ export function arbConfigForm(config: ArbConfig): ArbConfigForm {
   const form = {
     openMode: config.openMode,
     profile,
-    inventoryMode: config.inventoryMode ?? 'discrete',
+    inventoryMode: profile === 'l2_band' ? 'rolling' : (config.inventoryMode ?? 'discrete'),
     l2HedgeMode: config.l2HedgeMode ?? (profile === 'l2_band' ? 'wide_ioc' : 'economic'),
     requireGrowthMode: config.requireGrowthMode,
     guardianEnabled: config.guardianEnabled === true,
@@ -245,7 +245,7 @@ export function parseArbConfigForm(form: ArbConfigForm): Parsed<ArbTuningPayload
   const next = {
     openMode: form.openMode,
     profile: form.profile,
-    inventoryMode: form.inventoryMode,
+    inventoryMode: form.profile === 'l2_band' ? 'rolling' : form.inventoryMode,
     l2HedgeMode: form.l2HedgeMode,
     requireGrowthMode: form.requireGrowthMode,
     guardianEnabled: form.guardianEnabled,
@@ -295,6 +295,15 @@ export const arbFundingCarryBpsPerHour = (aHourly: number | null, bHourly: numbe
   aHourly !== null && bHourly !== null && Number.isFinite(aHourly) && Number.isFinite(bHourly)
     ? (aHourly - bHourly) * 1e4
     : null;
+
+export const arbMinOrderFloorUsd = (
+  minQuoteA: number,
+  minQuoteB: number,
+  config: Pick<ArbConfig, 'profile' | 'l2MinOrderUsd'>,
+): number => {
+  const minBase = (config.profile ?? 'standard') === 'l2_band' ? (config.l2MinOrderUsd ?? 10) : 15;
+  return Math.max(minBase, Math.ceil(minQuoteA * 1.2), Math.ceil(minQuoteB * 1.2));
+};
 
 export function growthModeLabel(mode: 'enabled' | 'disabled' | null): { text: string; tone: 'ok' | 'bad' | '' } {
   if (mode === 'disabled') return { text: '10× 费率拦截', tone: 'bad' };

@@ -4,7 +4,7 @@ import { ARB_CONFIG_RANGES, ARB_MAX_PAIRS, DEFAULT_ARB_CONFIG, readArbConfig } f
 import {
   ARB_ADVANCED_KEYS, ARB_GUARDIAN_KEYS, ARB_INVENTORY_MODE_OPTIONS, ARB_NUMBER_FIELDS, ARB_OPEN_MODE_OPTIONS, ARB_PROFILE_OPTIONS,
   KUANGE_IO_XYZ_PRESET_NOTE, applyKuangeIoXyzPreset,
-  arbConfigForm, arbFieldErrors, arbFundingCarryBpsPerHour, arbLimitConflicts, arbVisibleFields, followServerArbForm, growthModeLabel,
+  arbConfigForm, arbFieldErrors, arbFundingCarryBpsPerHour, arbLimitConflicts, arbMinOrderFloorUsd, arbVisibleFields, followServerArbForm, growthModeLabel,
   hasArbErrorsIn, parseArbConfigForm, sameArbForm, sortArbCandidates,
 } from '../src/varlighter/varlighter-arb-form.ts';
 import { parseRoute } from '../src/route-parse.ts';
@@ -174,4 +174,14 @@ test('adaptive arb L089 dirty draft guard and candidate helpers', () => {
     assert.equal(verified.l2UpperBps, 3.5);
     assert.equal(verified.l2LowerBps, null);
   }
+
+  // P1-4 & P2-1：l2_band 下前端解析与表单构造统一锁定 inventoryMode=rolling，且最小地板价按 l2MinOrderUsd 计算
+  const forcedForm = arbConfigForm({ ...DEFAULT_ARB_CONFIG, profile: 'l2_band', inventoryMode: 'discrete' });
+  assert.equal(forcedForm.inventoryMode, 'rolling');
+  const parsedForced = parseArbConfigForm({ ...kuangeForm, inventoryMode: 'discrete' });
+  assert.equal(parsedForced.ok, true);
+  if (parsedForced.ok) assert.equal(parsedForced.value.inventoryMode, 'rolling');
+  assert.equal(arbMinOrderFloorUsd(10, 10, { profile: 'l2_band', l2MinOrderUsd: 10 }), 12);
+  assert.equal(arbMinOrderFloorUsd(10, 10, { profile: 'l2_band', l2MinOrderUsd: 25 }), 25);
+  assert.equal(arbMinOrderFloorUsd(10, 10, { profile: 'standard', l2MinOrderUsd: 10 }), 15);
 });

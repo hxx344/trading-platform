@@ -112,6 +112,15 @@ export const ARB_CONFIG_RANGES = {
 const NULLABLE_NUMERIC_KEYS = new Set<string>(['l2UpperBps', 'l2LowerBps']);
 
 const INTEGER_KEYS = new Set<string>(['maxClipsPerPair', 'clipCooldownSec', 'refreshSec', 'guardianIntervalSec']);
+const L2_ONLY_KEYS: ReadonlyArray<keyof ArbConfig> = [
+  'l2TakeFraction',
+  'l2MinOrderUsd',
+  'l2InvFloorFrac',
+  'l2InvScaleBps',
+  'l2UpperBps',
+  'l2LowerBps',
+  'l2HedgeMode',
+];
 export const ARB_MAX_PAIRS = 50;
 const isObject = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value);
 const clamp = (value: number, low: number, high: number): number => Math.min(high, Math.max(low, value));
@@ -209,7 +218,16 @@ export function readArbConfig(value: unknown, base: ArbConfig = DEFAULT_ARB_CONF
   if (next.minEntryBps >= next.maxEntryBps) return fail('最小入场偏离须小于最大入场偏离');
   if (next.minExitBps > next.maxExitBps) return fail('最小出场偏离不能大于最大出场偏离');
   if ((next.guardianRecoverPct ?? 65) >= (next.guardianTriggerPct ?? 75)) return fail('保证金恢复阈值须小于触发阈值');
+  if (next.profile === 'l2_band') next.inventoryMode = 'rolling';
   return next;
+}
+
+/** 序列化持久化配置：非 l2_band 档位剥离 L2 扩展键，确保切回 standard/thin_edge 后可直接回滚到 v0.224.1（fcc191bb）读取。 */
+export function persistableArbConfig(config: ArbConfig): ArbConfig {
+  if ((config.profile ?? 'standard') === 'l2_band') return config;
+  const out = { ...config, pairs: [...config.pairs] } as ArbConfig & Record<string, unknown>;
+  for (const key of L2_ONLY_KEYS) delete out[key];
+  return out;
 }
 
 /**
@@ -643,7 +661,7 @@ export function computeAdaptiveParams(input: AdaptiveInput): AdaptiveSnapshot {
       ? 'l2_band'
       : 'standard';
   const l2Band = profile === 'l2_band';
-  const inventoryMode: ArbInventoryMode = config.inventoryMode === 'rolling' ? 'rolling' : 'discrete';
+  const inventoryMode: ArbInventoryMode = l2Band || config.inventoryMode === 'rolling' ? 'rolling' : 'discrete';
   const l2HedgeMode: ArbL2HedgeMode = l2Band ? (config.l2HedgeMode ?? 'wide_ioc') : (config.l2HedgeMode ?? 'economic');
 
   const cost = Math.max(0, chosen.costMedian);

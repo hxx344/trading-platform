@@ -18,11 +18,12 @@ import { accountHashOf, effectiveEntropyKey, keyVenueOf, type EntropyKey, type L
 import { VENUE_NAMES, hyperliquidCoinOf, isHyperliquidVenue, parsePairKey, type LegInfo, type LiveVenue, type MarketSpec, type PairInfo, type Regime, type Sample } from './model.ts';
 import { cloidOf, scrub, type OrderConfirmSource, type OrderOutcome, type OrderSubmitTransport, type ResolveOutcome, type VenueTrader } from './orders.ts';
 import { floorTo, hedgeBound, limitPrice, orderPlan, type OrderPlan } from './plan.ts';
+import { quantizePairQty } from './l2-arb.ts';
 import { FIRST_LEG_MISSED_NOTE, createLiveSummary, summaryRowOf } from './live-summary.ts';
 import { pendingVenueOrder, recoverFromAccount, stepOf, validateOrderOutcome } from './live-recovery.ts';
 import { startCommittedOrders } from './live-send.ts';
 import { COOLDOWN_KEY, type LiveSummaryRow } from './store.ts';
-import { openEconomics, openEconomicsBlock, THIN_BLOCK, type Direction } from './strategy.ts';
+import { COST_BLOCK, openEconomics, openEconomicsBlock, THIN_BLOCK, type Direction } from './strategy.ts';
 
 export const LIVE_SETTINGS_KEY = 'liveSettings', LIVE_RUNTIME_KEY = 'liveRuntime';
 export const LIVE_EXEC_KEY = 'liveExec', LIVE_SKIP_STATS_KEY = 'liveSkipStats';
@@ -413,9 +414,10 @@ export function createLiveTrader(deps: LiveDeps) {
   const isL2BandPosition = (position: LivePosition): boolean =>
     Boolean(position.strategy?.l2Band || position.strategy?.clipPolicy?.profile === 'l2_band');
   const remainingFrac = (position: LivePosition): number => {
-    if (position.a.qty > 0) return Math.max(0, Math.min(1, remainingOf(position.a) / position.a.qty));
-    if (position.b.qty > 0) return Math.max(0, Math.min(1, remainingOf(position.b) / position.b.qty));
-    return 1;
+    const fracs: number[] = [];
+    if (position.a.qty > 0) fracs.push(Math.max(0, Math.min(1, remainingOf(position.a) / position.a.qty)));
+    if (position.b.qty > 0) fracs.push(Math.max(0, Math.min(1, remainingOf(position.b) / position.b.qty)));
+    return fracs.length ? Math.min(...fracs) : 1;
   };
   const clipRemainingNotional = (position: LivePosition): number =>
     (position.strategy?.notionalUsd ?? position.plan.qty * position.plan.limit) * remainingFrac(position);
@@ -1088,6 +1090,10 @@ export function createLiveTrader(deps: LiveDeps) {
     if (check) {
       if (deviation < check.entryBps) return `实时价差偏离 ${fmt(deviation, 1)} 基点低于入场阈值 ${fmt(check.entryBps, 1)}`;
       if (!Number.isFinite(check.stopBps)) return '没有本次开仓的止损门槛，等待新信号';
+      if (strategy.l2Band || strategy.clipPolicy?.profile === 'l2_band') {
+        if (buyA - sellA >= check.stopBps) return COST_BLOCK;
+        return null;
+      }
       const economics = openEconomics({ deviation, spread: { buyA, sellA } }, check, { slippageBps: check.slippageBps, aFeeBps: strategy.aFeeBps, bFeeBps: strategy.bFeeBps });
       const reason = openEconomicsBlock(economics, check.stopBps, check.minNetBps);
       return reason === THIN_BLOCK ? `实时预期净利 ${fmt(economics.expectedNetBps, 1)} 基点不足 ${fmt(check.minNetBps, 1)}` : reason;
@@ -1121,7 +1127,7 @@ export function createLiveTrader(deps: LiveDeps) {
     return quoteProblem(a, position.a.side, position.plan.limit)
       ?? quoteProblem(b, position.b.side, position.plan.bLimit)
       ?? marketBrakeProblem(position.symbol, a, b, pair[first], first === 'a' ? b : a, position[first].side)
-      ?? (position.strategy?.check && !isL2BandPosition(position) ? liveSpreadProblem(a, b, position.ratio, position.direction, position.strategy) : null);
+      ?? (position.strategy?.check ? liveSpreadProblem(a, b, position.ratio, position.direction, position.strategy) : null);
   }
 
   /** 推进一笔持仓，直到要等（结果未知、没有报价、等重试）或到了稳定状态。 */
@@ -1462,7 +1468,8 @@ export function createLiveTrader(deps: LiveDeps) {
         };
       });
       const beforeExitA = position.a.exitQty, beforeExitB = position.b.exitQty, beforeTries = position.tries;
-      const wasRevert = position.closeReason === 'revert';
+      const prevCloseReason = position.closeReason;
+      const wasGentle = prevCloseReason === 'revert' || prevCloseReason === 'rolling_unwind';
       let sentClose: boolean;
       try {
         sentClose = await sendBatch(position, specs, () => { position.tries++; }, () => { position.tries = beforeTries; });
@@ -1481,7 +1488,7 @@ export function createLiveTrader(deps: LiveDeps) {
       // 保利限价下一条腿成交、另一条没成交：不等，下一轮立刻按原来的滑点平剩下的；
       // 发送期间若已升级为止损/超时/手动则保持 retryAt=0 立即宽滑点收尾；顺序保利 tries 用尽且零成交时立刻退回持有并进入冷却。
       const moved = position.a.exitQty !== beforeExitA || position.b.exitQty !== beforeExitB;
-      const escalated = wasRevert && position.closeReason !== 'revert';
+      const escalated = wasGentle && position.closeReason !== 'revert' && position.closeReason !== 'rolling_unwind';
       if (escalated) {
         position.retryAt = 0;
         save(position);
@@ -1982,17 +1989,7 @@ export function createLiveTrader(deps: LiveDeps) {
       if (!reason && signal.exactPlan) {
         const ep = signal.exactPlan;
         const scale = ep.notionalUsd > 0 && effectiveNotionalUsd < ep.notionalUsd - 1e-6 ? effectiveNotionalUsd / ep.notionalUsd : 1;
-        const rawA = ep.aQty * scale, rawB = ep.bQty * scale;
-        const aDec = pair.a.market.sizeDecimals ?? 6, bDec = pair.b.market.sizeDecimals ?? 6;
-        let qA: number, qB: number;
-        if (pair.ratio === 1 && pair.a.market.sizeDecimals !== null && pair.b.market.sizeDecimals !== null) {
-          const commonDec = Math.min(pair.a.market.sizeDecimals, pair.b.market.sizeDecimals);
-          qA = floorTo(rawA, commonDec);
-          qB = qA;
-        } else {
-          qA = floorTo(rawA, aDec);
-          qB = floorTo(rawB, bDec);
-        }
+        const { aQty: qA, bQty: qB } = quantizePairQty(ep.aQty * scale, pair.ratio, pair.a.market.sizeDecimals, pair.b.market.sizeDecimals);
         const sideA: Side = signal.direction === 'a_rich' ? 'sell' : 'buy';
         const sideB: Side = signal.direction === 'a_rich' ? 'buy' : 'sell';
         const [limitA, limitAText] = limitPrice(pair.a, sideA, ep.aExpected, slipA);
@@ -2050,9 +2047,10 @@ export function createLiveTrader(deps: LiveDeps) {
       if (plan && !plan.ready) reason = plan.checks.find(check => !check.ok)?.label ?? '下单预演没有通过';
       // 样本可能有一腿是旧的：两腿此刻的可成交价都不能比预演的限价差，且实时双腿价差仍满足开仓门槛（L100）。
       if (plan && !reason) {
+        const spreadStrategy = { ...signal.strategy, notionalUsd: effectiveNotionalUsd, ...(signal.check && { check: signal.check }), ...(l2Band && { l2Band: true }) };
         reason = quoteProblem(pair.a, plan.legs[0].side, Number(plan.legs[0].limit))
           ?? quoteProblem(pair.b, plan.legs[1].side, Number(plan.legs[1].limit))
-          ?? (!l2Band && signal.check ? liveSpreadProblem(pair.a, pair.b, pair.ratio, signal.direction, { ...signal.strategy, notionalUsd: effectiveNotionalUsd, check: signal.check }) : null);
+          ?? (signal.check ? liveSpreadProblem(pair.a, pair.b, pair.ratio, signal.direction, spreadStrategy) : null);
       }
       if (plan && !reason) {
         const leadInfo = first === 'a' ? pair.a : pair.b, hedgeInfo = first === 'a' ? pair.b : pair.a;
@@ -2074,7 +2072,9 @@ export function createLiveTrader(deps: LiveDeps) {
             return;
           }
         }
-        const lateQuote = quoteProblem(pair.a, legA.side, Number(legA.limit)) ?? quoteProblem(pair.b, legB.side, Number(legB.limit));
+        const lateQuote = quoteProblem(pair.a, legA.side, Number(legA.limit))
+          ?? quoteProblem(pair.b, legB.side, Number(legB.limit))
+          ?? (signal.check ? liveSpreadProblem(pair.a, pair.b, pair.ratio, signal.direction, { ...signal.strategy, notionalUsd: effectiveNotionalUsd, check: signal.check, ...(l2Band && { l2Band: true }) }) : null);
         if (lateQuote) { skip(pair.key, lateQuote); return; }
         const lateLag = signalLagProblem(decisionAt);
         if (lateLag) { skip(pair.key, lateLag); return; }

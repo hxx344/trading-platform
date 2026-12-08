@@ -97,7 +97,7 @@ import { BaselineTracker, LIVE_BASELINE_GAP_MS, downsample, suggestedEntryBps, s
 import { ENTROPY_COST_AFTER_FILL_MS, ENTROPY_COST_POLL_MS, ENTROPY_REFERRER_REBATE_RATE, ENTROPY_T3_SELF_REBATE_RATE, accountHashOf as entropyAccountHashOf, createEntropyCostCollector, entropyTier3Fee } from './entropy-cost.ts';
 import { createAgentProofCache } from './agent-proof.ts';
 import { createRebateLedger, type RebateLedgerQuery } from './rebate-ledger.ts';
-import { ARB_CONFIG_KEY, ARB_MAX_PAIRS, DEFAULT_ARB_CONFIG, computeAdaptiveParams, computeSyncedLivePairs, readArbConfig, summarizeArbTelemetry, type AdaptiveSnapshot, type ArbConfig, type ArbTelemetry, type ArbTelemetryPosition } from './arb-adaptive.ts';
+import { ARB_CONFIG_KEY, ARB_MAX_PAIRS, DEFAULT_ARB_CONFIG, computeAdaptiveParams, computeSyncedLivePairs, persistableArbConfig, readArbConfig, summarizeArbTelemetry, type AdaptiveSnapshot, type ArbConfig, type ArbTelemetry, type ArbTelemetryPosition } from './arb-adaptive.ts';
 import { computeInvAddBps, isAddingInventoryDirection, planL2BandArb, type L2BandPlan } from './l2-arb.ts';
 import { ATTENTION_BLOCKS, DEFAULT_GLOBAL, DEFAULT_SYMBOL, DIRECTIONS, ParamsError, closePosition, closeSpread, confirmOpen, decide, effectiveExitBps, openEconomics, slippageBudgetBps, legFeeBps,
   deviationToClose, markToMarket, openBlocker, openPosition, positionSpread, readGlobalParams, readSymbolParams, recommendParams, upgradeDirection, upgradeGlobal,
@@ -2269,22 +2269,26 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
    * 实盘持仓还原成策略持仓：入场按两腿实际成交均价（B 乘乘数），两腿还没都成交时按开仓信号里的价差；
    * v0.112.0 以前开的仓没有策略读数，名义取 A 腿开仓成交额、基线取当前基线、手续费取当前的。
    */
-  function strategyOf(position: LivePosition): Position {
+  function strategyOf(position: LivePosition, activeRemaining = true): Position {
     const saved = position.strategy, pair = pairOf(position.symbol), ratio = position.ratio;
     const aEntry = position.a.qty > 0 ? position.a.entryQuote / position.a.qty : null, bEntry = position.b.qty > 0 ? ratio * position.b.entryQuote / position.b.qty : null;
-    const remaining = position.a.qty - position.a.exitQty;
+    const remainingA = Math.max(0, position.a.qty - position.a.exitQty);
+    const remainingB = Math.max(0, position.b.qty - position.b.exitQty);
     const entrySpread = aEntry !== null && bEntry !== null && aEntry > 0 && bEntry > 0 && Number.isFinite(aEntry) && Number.isFinite(bEntry)
       ? (aEntry - bEntry) / bEntry * 1e4
       : saved?.entrySpread ?? 0;
     const fees = saved ?? (pair ? feesOf(pair) : null);
     const baseline = saved?.entryBaseline ?? (pair ? baselineOf(pair, now())?.median : undefined) ?? entrySpread;
     const rawNotional = saved?.notionalUsd ?? (position.a.entryQuote > 0 ? position.a.entryQuote : position.plan.qty * position.plan.limit);
-    const remFrac = position.a.qty > 0 ? Math.max(0, Math.min(1, remaining / position.a.qty)) : 1;
-    const notionalUsd = position.a.exitQty > 0 ? rawNotional * remFrac : rawNotional;
+    const fracs: number[] = [];
+    if (position.a.qty > 0) fracs.push(Math.max(0, Math.min(1, remainingA / position.a.qty)));
+    if (position.b.qty > 0) fracs.push(Math.max(0, Math.min(1, remainingB / position.b.qty)));
+    const remFrac = activeRemaining && fracs.length ? Math.min(...fracs) : 1;
+    const notionalUsd = remFrac < 1 ? rawNotional * remFrac : rawNotional;
     return {
       id: position.id, symbol: position.symbol, direction: position.direction, openedAt: position.openedAt, ratio,
-      qty: position.a.qty > 0 ? Math.max(0, remaining) : position.plan.qty,
-      bQty: Math.max(0, position.b.qty - position.b.exitQty),
+      qty: position.a.qty > 0 ? (activeRemaining ? remainingA : position.a.qty) : position.plan.qty,
+      bQty: position.b.qty > 0 ? (activeRemaining ? remainingB : position.b.qty) : (position.plan.bQty ?? position.plan.qty * ratio),
       notionalUsd,
       entrySpread, entryBaseline: baseline, entryRegime: saved?.entryRegime ?? (pair ? regimeOf(pair.kind, position.openedAt) : 'all'),
       aEntry: aEntry ?? position.plan.limit, bEntry: bEntry ?? (position.plan.bLimit ?? 0) * ratio,
@@ -3115,7 +3119,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     } else if (!closeSteps.length && !revertCandidates.length) {
       clearPendingSignal(pair.key);
     }
-    if (rolling && !closeSteps.length && !openStep && revertCandidates.length > 0) {
+    if (rolling && !closeSteps.length && !openStep && !pendingSignal && revertCandidates.length > 0) {
       closeSteps.push(revertCandidates[0]!.step);
     }
     return { closeSteps, openStep, pendingSignal };
@@ -4016,10 +4020,10 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       maxClipsPerPair: arbConfig.maxClipsPerPair,
       clipStepBps: arbConfig.clipStepBps,
       maxFundingTiltBps: arbConfig.maxFundingTiltBps,
-      minFloorUsd: minOrderFloorUsd(pair),
+      minFloorUsd: minOrderFloorUsd(pair, arbConfig),
       openMode: arbConfig.openMode,
       profile: arbConfig.profile ?? 'standard',
-      inventoryMode: arbConfig.inventoryMode ?? 'discrete',
+      inventoryMode: arbConfig.profile === 'l2_band' ? 'rolling' : (arbConfig.inventoryMode ?? 'discrete'),
     };
     const refreshSec = arbConfig.refreshSec;
     const openMode = arbConfig.openMode;
@@ -4099,7 +4103,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
   function liveTradeOf(position: LivePosition): LiveTradeView | null {
     const { a, b, ratio } = position;
     if (position.closedAt === null || position.netUsd === null || !(a.qty > 0 && b.qty > 0 && a.exitQty > 0 && b.exitQty > 0)) return null;
-    const entry = strategyOf(position), aExit = a.exitQuote / a.exitQty, bExit = ratio * b.exitQuote / b.exitQty, costUsd = a.feesUsd + b.feesUsd;
+    const entry = strategyOf(position, false), aExit = a.exitQuote / a.exitQty, bExit = ratio * b.exitQuote / b.exitQty, costUsd = a.feesUsd + b.feesUsd;
     return {
       ...entry, qty: a.qty, bQty: b.qty, closedAt: position.closedAt, aExit, bExit, exitSpread: (aExit - bExit) / bExit * 1e4, reason: position.closeReason ?? 'signal',
       grossUsd: position.netUsd + costUsd, costUsd, netUsd: position.netUsd, netBps: entry.notionalUsd > 0 ? position.netUsd / entry.notionalUsd * 10_000 : 0, fundingUsd: null,
@@ -5015,7 +5019,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     const time = now();
     writeDexChange(command, command?.requestId ?? 'arb/config', () => {
       stagedLive?.write();
-      store.setState(ARB_CONFIG_KEY, next, time);
+      store.setState(ARB_CONFIG_KEY, persistableArbConfig(next), time);
       store.event(time, 'live', null, `自适应套利已更新：${next.enabled ? '启用' : '关闭'}，配对 ${next.pairs.length} 个，模式 ${next.openMode}，切片 ${next.clipUsd} USD（最多 ${next.maxClipsPerPair} 笔）`);
     }, next);
     stagedLive?.apply();
@@ -5233,7 +5237,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
           store.setState(SETTINGS_KEY, fresh.nextSettings, time);
         }
         if (fresh.arbChanged) {
-          store.setState(ARB_CONFIG_KEY, fresh.nextArb, time);
+          store.setState(ARB_CONFIG_KEY, persistableArbConfig(fresh.nextArb), time);
         }
         store.event(time, 'settings', key, `${pairTitle(key)} 策略模式切换为「${modeText}」${fresh.newlyConfirmed ? '（已确认规格）' : ''}${fresh.liveChanged ? '（同步实盘白名单）' : ''}`);
         stagedLive?.write();

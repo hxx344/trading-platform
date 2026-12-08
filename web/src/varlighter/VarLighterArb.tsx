@@ -14,7 +14,7 @@ import { mergeServerDraft, type DraftState } from './form-shared.ts';
 import { Badge, EquityChart, Metric, useGuardedWrite, useWrite } from './parts.tsx';
 import {
   ARB_ADVANCED_KEYS, ARB_INVENTORY_MODE_OPTIONS, ARB_L2_HEDGE_MODE_OPTIONS, ARB_L2_KEYS, ARB_OPEN_MODE_OPTIONS, ARB_PROFILE_OPTIONS, KUANGE_IO_XYZ_PRESET_NOTE, applyKuangeIoXyzPreset,
-  arbConfigForm, arbFieldErrors, arbFundingCarryBpsPerHour, arbLimitConflicts, arbVisibleFields,
+  arbConfigForm, arbFieldErrors, arbFundingCarryBpsPerHour, arbLimitConflicts, arbMinOrderFloorUsd, arbVisibleFields,
   growthModeLabel, hasArbErrorsIn, parseArbConfigForm, sameArbForm, sortArbCandidates,
   type ArbCandidateFilter, type ArbConfigForm, type ArbNumberField,
 } from './varlighter-arb-form.ts';
@@ -417,9 +417,14 @@ export function VarLighterArb({
         </label>
         <label className="vl-arb-mode">
           <span>库存模式</span>
-          <select value={form.inventoryMode} onChange={e => setForm(v => ({ ...v, inventoryMode: e.target.value as ArbConfigForm['inventoryMode'] }))}>
+          <select
+            value={form.profile === 'l2_band' ? 'rolling' : form.inventoryMode}
+            disabled={form.profile === 'l2_band'}
+            onChange={e => setForm(v => ({ ...v, inventoryMode: e.target.value as ArbConfigForm['inventoryMode'] }))}
+          >
             {ARB_INVENTORY_MODE_OPTIONS.map(opt => <option key={opt.value} value={opt.value}>{opt.label}</option>)}
           </select>
+          {form.profile === 'l2_band' ? <small>L2 穿档档位强制使用连续净库存滚动（rolling）</small> : null}
         </label>
         <label className="vl-arb-mode">
           <span>开仓执行方式</span>
@@ -591,7 +596,7 @@ export function VarLighterArb({
                       </td>
                       <td className="num">
                         {data.config.openMode === 'sequential' ? '顺序（实盘配置）' : adapt ? `${plain(adapt.iocSlippageBps)} bps` : '—'}
-                        <small>{adapt ? `${usd(adapt.clipUsd, 0)} USD · 底 ${Math.ceil(Math.max(15, row.a.minQuote * 1.2, row.b.minQuote * 1.2))}` : '—'}</small>
+                        <small>{adapt ? `${usd(adapt.clipUsd, 0)} USD · 底 ${arbMinOrderFloorUsd(row.a.minQuote, row.b.minQuote, data.config)}` : '—'}</small>
                       </td>
                       <td className="num">
                         {carry === null ? '—' : `${carry >= 0 ? '+' : ''}${plain(carry, 2)}/h`}
@@ -743,7 +748,7 @@ export function VarLighterArb({
           ) : null}
           {btResult.view.adaptiveTrace && btResult.view.adaptiveTrace.length >= 2 ? (() => {
             const btCand = data.candidates.find(c => c.key === btResult.symbol);
-            const btMinFloor = btCand ? Math.max(15, Math.ceil(btCand.a.minQuote * 1.2), Math.ceil(btCand.b.minQuote * 1.2)) : 15;
+            const btMinFloor = btCand ? arbMinOrderFloorUsd(btCand.a.minQuote, btCand.b.minQuote, btResult.config) : (btResult.config.profile === 'l2_band' ? (btResult.config.l2MinOrderUsd ?? 10) : 15);
             return (
               <ArbBacktestTraceChart
                 symbol={btResult.symbol}

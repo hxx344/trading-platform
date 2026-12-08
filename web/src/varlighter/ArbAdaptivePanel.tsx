@@ -16,6 +16,7 @@ import {
   buildArbPlotSeries, resolveArbHudState, type ArbHudState, type ArbPlotRow,
 } from './varlighter-arb-viz.ts';
 import { REGIME_LABELS, VARLIGHTER_BASE, bps, plain, signedUsd, usd, venueShort } from './varlighter-form.ts';
+import { arbMinOrderFloorUsd } from './varlighter-arb-form.ts';
 
 const HOURS_OPTIONS = [
   { value: 6, label: '6 小时' },
@@ -874,7 +875,7 @@ export function ArbAdaptivePanel({
   const bounds: ArbConfigBounds = useMemo(() => {
     const minQuoteA = selectedRow?.a.minQuote ?? 10;
     const minQuoteB = selectedRow?.b.minQuote ?? 10;
-    const minFloor = Math.max(15, Math.ceil(minQuoteA * 1.2), Math.ceil(minQuoteB * 1.2));
+    const minFloor = arbMinOrderFloorUsd(minQuoteA, minQuoteB, config);
     const liveBounds = buildArbConfigBounds(config, livePerTradeUsd, liveSlippageBps, minFloor);
     return selectedRow ? liveBounds : (history?.symbol === targetKey ? history.configBounds : liveBounds);
   }, [history, targetKey, selectedRow, config, livePerTradeUsd, liveSlippageBps]);

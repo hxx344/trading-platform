@@ -151,7 +151,7 @@ export function walkDepthLevels(levels: L2BookSide, targetQty: number): DepthWal
 }
 
 /** 按两条腿步长精度对齐数量；同乘数 1 时取较粗精度保证 1:1 相等，异乘数沿用 plan.ts 向下取整逻辑。 */
-function quantizePairQty(rawA: number, ratio: number, aDecimals: number | null, bDecimals: number | null): { aQty: number; bQty: number } {
+export function quantizePairQty(rawA: number, ratio: number, aDecimals: number | null, bDecimals: number | null): { aQty: number; bQty: number } {
   if (!(rawA > 0) || !Number.isFinite(rawA)) return { aQty: 0, bQty: 0 };
   if (ratio === 1 && aDecimals !== null && bDecimals !== null) {
     const stepDec = Math.min(aDecimals, bDecimals);

@@ -218,8 +218,9 @@ function asPairInfo(pair: ArbReplayPair): PairInfo {
   };
 }
 
-export function minOrderFloorUsd(pair: Pick<ArbReplayPair, 'a' | 'b'>): number {
-  return Math.max(15, Math.ceil(pair.a.market.minQuote * 1.2), Math.ceil(pair.b.market.minQuote * 1.2));
+export function minOrderFloorUsd(pair: Pick<ArbReplayPair, 'a' | 'b'>, config?: { profile?: 'standard' | 'thin_edge' | 'l2_band'; l2MinOrderUsd?: number }): number {
+  const minBase = config?.profile === 'l2_band' ? (config.l2MinOrderUsd ?? 10) : 15;
+  return Math.max(minBase, Math.ceil(pair.a.market.minQuote * 1.2), Math.ceil(pair.b.market.minQuote * 1.2));
 }
 
 export function toArbSparkPoint(snap: AdaptiveSnapshot): ArbSparkPoint {

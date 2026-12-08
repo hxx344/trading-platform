@@ -10,25 +10,28 @@ import path from 'node:path';
 import { makeTempDir, removeTempDir } from './helpers/temp-dir.ts';
 import { addressOf } from '../src/aster/eip712.ts';
 import {
-  ARB_CONFIG_KEY, DEFAULT_ARB_CONFIG, EMPTY_ARB_TELEMETRY, computeAdaptiveParams, formatAdaptiveReasons, readArbConfig,
+  ARB_CONFIG_KEY, DEFAULT_ARB_CONFIG, EMPTY_ARB_TELEMETRY, computeAdaptiveParams, formatAdaptiveReasons, persistableArbConfig, readArbConfig,
 } from '../src/varlighter/arb-adaptive.ts';
-import { adaptivePointFromSnapshot } from '../src/varlighter/arb-history.ts';
+import { adaptivePointFromSnapshot, minOrderFloorUsd } from '../src/varlighter/arb-history.ts';
+import { runBacktest } from '../src/varlighter/backtest.ts';
 import type { RegimeStats } from '../src/varlighter/stats.ts';
 import { createVarLighterEngine, SETTINGS_KEY } from '../src/varlighter/engine.ts';
 import { DEPTH_MAX_GAP_MS, HyperliquidStream, type SocketLike } from '../src/varlighter/feeds.ts';
 import { computeInvAddBps, directionInventorySign, isAddingInventoryDirection, planL2BandArb } from '../src/varlighter/l2-arb.ts';
 import {
+  DEFAULT_LIVE_EXEC,
   DEFAULT_LIVE_SETTINGS,
   LIVE_EXEC_BRAKES_KEY,
   LIVE_EXEC_KEY,
   LIVE_EXEC_MORE_KEY,
   LIVE_EXEC_STOP_KEY,
   LIVE_SETTINGS_KEY,
+  createLiveTrader,
 } from '../src/varlighter/live.ts';
 import { createLiveKeysStore, type LiveKeys } from '../src/varlighter/livekeys.ts';
 import { pairKey, type LiveVenue, type PairInfo, type Sample } from '../src/varlighter/model.ts';
 import { openVarLighterStore } from '../src/varlighter/store.ts';
-import { DEFAULT_GLOBAL } from '../src/varlighter/strategy.ts';
+import { DEFAULT_GLOBAL, DEFAULT_SYMBOL } from '../src/varlighter/strategy.ts';
 import { agentResponse } from './fixtures/dex-agent.ts';
 
 const T0 = Date.parse('2026-12-05T00:45:00Z'); // 周五夜盘 19:45 NY，跨过 20:00 NY 即进入周末时段
@@ -182,17 +185,35 @@ test('l2-arb 纯函数：computeInvAddBps 线性惩罚与减仓归零、planL2Ba
     aFeeBps: 1, bFeeBps: 1, midlineBps: 0, bandBps: 3, invAddBps: 0,
     takeFraction: 0.5, minOrderUsd: 10, maxOrderUsd: 300, headroomUsd: 5,
   }).ok, false);
+
+  // a_cheap 反向穿档（买 A asks 卖 B bids）
+  const cheapRes = planL2BandArb({
+    pair, direction: 'a_cheap',
+    aBook: { bids: [[179.50, 5.0]], asks: [[179.82, 0.8], [179.88, 1.0], [180.02, 5.0]], at: T0 },
+    bBook: { bids: [[180.00, 0.8], [179.98, 1.0], [179.85, 5.0]], asks: [[180.10, 5.0]], at: T0 },
+    aFeeBps: 1, bFeeBps: 1, midlineBps: 0, bandBps: 3, invAddBps: 0,
+    takeFraction: 0.5, minOrderUsd: 10, maxOrderUsd: 1000, headroomUsd: 2000, now: T0, maxBookAgeMs: 10_000,
+  });
+  assert.equal(cheapRes.ok, true);
+  if (cheapRes.ok) {
+    assert.equal(cheapRes.plan.direction, 'a_cheap');
+    assert.equal(cheapRes.plan.aQty, 0.9);
+    assert.equal(cheapRes.plan.bQty, 0.9);
+    assert.equal(cheapRes.plan.levelsUsedA, 2);
+  }
 });
 
-test('HyperliquidStream：l2Book 支持 fast:true 订阅退订一致性并暴露 depthUpdatedAt', () => {
+test('HyperliquidStream：l2Book 支持 fast:true 订阅退订一致性并暴露 depthUpdatedAt', async () => {
   let clock = T0;
   const sent: Array<{ method: string; subscription?: Record<string, unknown> }> = [];
   let sock!: SocketLike;
+  let connects = 0;
   const stream = new HyperliquidStream({
     venue: 'entropy',
     fastDepth: true,
     now: () => clock,
     connect: () => {
+      connects++;
       sock = {
         readyState: 1, onopen: null, onmessage: null, onclose: null, onerror: null,
         send(raw: string) { sent.push(JSON.parse(raw)); },
@@ -214,14 +235,34 @@ test('HyperliquidStream：l2Book 支持 fast:true 订阅退订一致性并暴露
   sock.onmessage?.({ data: JSON.stringify({ channel: 'l2Book', data: { coin: 'io:NVDA', time: clock, levels: [[{ px: '179.9', sz: '10' }], [{ px: '180.1', sz: '10' }]] } }) });
   assert.equal(stream.depthUpdatedAt(1), clock);
 
+  // 保持 bbo 活跃但 l2Book 超过 DEPTH_MAX_GAP_MS 时，tick() 须用带 fast:true 的原订阅退订并重订
+  sent.length = 0;
+  clock += DEPTH_MAX_GAP_MS + 100;
+  sock.onmessage?.({ data: JSON.stringify({ channel: 'bbo', data: { coin: 'io:NVDA', time: clock, bbo: [{ px: '179.9', sz: '10' }, { px: '180.1', sz: '10' }] } }) });
+  stream.tick();
+  assert.equal(stream.depthUpdatedAt(1), null, '超过 DEPTH_MAX_GAP_MS 后返回 null');
+  assert.deepEqual(sent.filter(m => m.method === 'unsubscribe' || m.method === 'subscribe'), [
+    { method: 'unsubscribe', subscription: { type: 'l2Book', coin: 'io:NVDA', fast: true } },
+    { method: 'subscribe', subscription: { type: 'l2Book', coin: 'io:NVDA', fast: true } },
+  ]);
+
+  // 断线重连仍保持 fast:true
+  sent.length = 0;
+  const prevConnects = connects;
+  sock.onclose?.({});
+  for (let i = 0; i < 60 && connects === prevConnects; i++) {
+    await new Promise(resolve => setTimeout(resolve, 25));
+  }
+  assert.equal(connects, prevConnects + 1);
+  sock.onopen?.({});
+  const reconnectFastSub = sent.find(m => m.method === 'subscribe' && m.subscription?.type === 'l2Book');
+  assert.deepEqual(reconnectFastSub?.subscription, { type: 'l2Book', coin: 'io:NVDA', fast: true });
+
   // 关闭 fastDepth 时必须用带 fast:true 的原订阅退订再无 fast 重订
   sent.length = 0;
   stream.setFastDepth(false);
   assert.deepEqual(sent[0], { method: 'unsubscribe', subscription: { type: 'l2Book', coin: 'io:NVDA', fast: true } });
   assert.deepEqual(sent[1], { method: 'subscribe', subscription: { type: 'l2Book', coin: 'io:NVDA' } });
-
-  clock += DEPTH_MAX_GAP_MS + 1;
-  assert.equal(stream.depthUpdatedAt(1), null, '超过 DEPTH_MAX_GAP_MS 后返回 null');
   stream.close();
 });
 
@@ -241,7 +282,22 @@ test('arb-adaptive：l2_band 免 4×滑点、保留 growthMode 拦截、24/7 周
     l2InvScaleBps: 10,
   });
   assert.equal(cfg.profile, 'l2_band');
+  assert.equal(cfg.inventoryMode, 'rolling');
   assert.equal(cfg.l2HedgeMode, 'wide_ioc');
+  const forcedRolling = readArbConfig({ ...cfg, inventoryMode: 'discrete' });
+  assert.equal(forcedRolling.inventoryMode, 'rolling', 'l2_band 下 readArbConfig 强制归一化 inventoryMode=rolling');
+  const persistedStd = persistableArbConfig({ ...cfg, profile: 'standard', inventoryMode: 'discrete' });
+  const v224Keys = new Set([
+    'enabled', 'pairs', 'openMode', 'profile', 'inventoryMode', 'clipUsd', 'maxPairNotionalUsd', 'maxClipsPerPair',
+    'clipCooldownSec', 'clipStepBps', 'minIocSlippageBps', 'maxIocSlippageBps', 'minEntryBps', 'maxEntryBps',
+    'minExitBps', 'maxExitBps', 'fundingWeight', 'maxFundingTiltBps', 'requireGrowthMode', 'refreshSec',
+    'guardianEnabled', 'guardianTriggerPct', 'guardianRecoverPct', 'guardianIntervalSec',
+  ]);
+  for (const k of Object.keys(persistedStd)) {
+    assert.ok(v224Keys.has(k), `非 l2_band 持久化不得写出 v0.224.1 不认识的字段 ${k}`);
+  }
+  assert.equal(minOrderFloorUsd(makePair(), cfg), 12);
+  assert.equal(minOrderFloorUsd(makePair(), { ...cfg, profile: 'standard' }), 15);
   assert.throws(() => readArbConfig({ ...DEFAULT_ARB_CONFIG, l2TakeFraction: 0.05 }), /l2TakeFraction/);
   assert.throws(() => readArbConfig({ ...DEFAULT_ARB_CONFIG, l2HedgeMode: 'bad' as unknown as 'wide_ioc' }), /wide_ioc/);
 
@@ -612,6 +668,34 @@ test('引擎实盘：l2Book fast:true 订阅、placeBatch 动态算量、stale-b
   const fullCloseOrders = h.orderLog.slice(-2);
   assert.ok(fullCloseOrders.every(o => o.reduceOnly && Math.abs(o.qty - 0.6) < 1e-6));
 
+  // P1-2 & P2-1：已平仓详单名义与 netBps 不得归零，configBounds 最小地板价与 l2MinOrderUsd 对齐
+  const detailView = h.engine.views.symbol('xyz:NVDA|entropy:NVDA', 24);
+  assert.ok(detailView.trades.length >= 1);
+  assert.ok(detailView.trades[0]!.notionalUsd > 100, `已平仓名义金额不得归零，got ${detailView.trades[0]!.notionalUsd}`);
+  assert.ok(detailView.trades[0]!.netBps > 0, `已平仓净收益率不得归零，got ${detailView.trades[0]!.netBps}`);
+  const histView = await h.engine.views.arbHistory('xyz:NVDA|entropy:NVDA', 24);
+  assert.equal(histView.configBounds.minFloorUsd, 12);
+
+  // P1-5：切回 standard 并保存后，SQLite 持久配置剥离 L2 键以便无损回滚到 v0.224.1
+  await h.engine.views.arbConfig({
+    ...h.engine.views.arb().config,
+    profile: 'standard',
+    inventoryMode: 'discrete',
+  });
+  const storedAfterSwitchBack = h.store.state<Record<string, unknown>>(ARB_CONFIG_KEY)!;
+  assert.equal('l2TakeFraction' in storedAfterSwitchBack, false);
+  assert.equal('l2HedgeMode' in storedAfterSwitchBack, false);
+  // 还原为 l2_band 继续验证周末 24/7 开仓与 fast:true 重订
+  await h.engine.views.arbConfig({
+    ...h.engine.views.arb().config,
+    profile: 'l2_band',
+    inventoryMode: 'rolling',
+    l2UpperBps: 3,
+    l2LowerBps: 3,
+    l2HedgeMode: 'wide_ioc',
+  });
+  await new Promise(resolve => setImmediate(resolve));
+
   // 6) 周末 24/7 平滑降级实盘开仓不被 FALLBACK_BLOCK 拦截（从 19:45 NY 跨入 20:15 NY 周末时段并刷新账户快照）
   h.clock = T_WEEKEND - 1_000;
   await h.engine.refreshAccounts(() => new AbortController().signal);
@@ -704,4 +788,322 @@ test('引擎实盘：薄盘 not_filled 免 5 分钟熔断冷却，sequential wid
   assert.equal(partialFailSeq[2]!.reduceOnly, true);
   assert.equal(h.engine.live()!.active().length, 1);
   assert.equal(h.engine.live()!.active()[0]!.singleLeg, true);
+});
+
+test('R3 失败路径：P0 发包前价差塌缩拦截、P1-3 异乘数缩量、P1-2 B 腿半减仓、wide_ioc UNKNOWN 恢复与紧急升级取消 partialClose', async t => {
+  const dir = makeTempDir('dex-l2-fail-');
+  let store = openVarLighterStore(path.join(dir, 'varlighter.sqlite'));
+  t.after(() => { try { store.close(); } catch { /* noop */ } removeTempDir(dir); });
+  const keys = createLiveKeysStore(dir);
+  keys.set('entropy', { address: MAIN_ADDR, privateKey: AGENT_PK });
+  let clock = T0;
+
+  let curPair = makePair(1, 2, 3);
+  let curQ = { aBid: 180.20, aAsk: 180.30, bBid: 179.90, bAsk: 180.00 };
+  let availableUsd = 50_000;
+  let verifyHook: (() => Promise<void>) | null = null;
+  let nextPlace: ((order: { venue: LiveVenue; side: 'buy' | 'sell'; qty: number; limit: number; reduceOnly: boolean }) => Promise<{ kind: 'done' | 'unknown'; filledQty?: number; avgPrice?: number | null; reason?: string }>) | null = null;
+  let nextResolve: (() => Promise<{ kind: 'done'; filledQty: number; avgPrice: number | null; note: string } | { kind: 'absent'; reason: string }>) | null = null;
+  const sentOrders: Array<{ venue: LiveVenue; side: 'buy' | 'sell'; qty: number; limit: number; reduceOnly: boolean; batch: boolean }> = [];
+
+  const execSeed = {
+    openLegASlippageBps: 5,
+    confirmMs: 0,
+    notFilledCooldownSec: 1,
+    autoSizeByBalance: true,
+    maxLeverage: 1,
+  };
+  const execMoreSeed = {
+    firstLeg: 'entropy' as const,
+    hedgeWaitSec: 3,
+    hedgeRetryMs: 500,
+    hedgeAbortBps: 10,
+    hedgeEdgeBps: 1,
+    revertMinNetBps: 0,
+  };
+  const execBrakesSeed = { ...DEFAULT_LIVE_EXEC, missPauseCount: 3 };
+  store.setState(LIVE_EXEC_KEY, execSeed, clock);
+  store.setState(LIVE_EXEC_MORE_KEY, execMoreSeed, clock);
+  store.setState(LIVE_EXEC_BRAKES_KEY, { hedgeQuietMs: 0, openQuoteMaxAgeMs: 15_000, openSignalMaxLagMs: 2_000, volatilityPauseBps: 200, volatilityPauseSec: 300, missPauseCount: 3, missPauseSec: 300, momentumBlockBps: 0 }, clock);
+  store.setState(LIVE_EXEC_STOP_KEY, { stopConfirmMs: 0 }, clock);
+  void execBrakesSeed;
+
+  const bootTrader = () => {
+    const trader = createLiveTrader({
+      store,
+      keys,
+      now: () => clock,
+      log: () => {},
+      trader: venue => ({
+        async place(order) {
+          sentOrders.push({ venue, side: order.side, qty: order.qty, limit: order.limit, reduceOnly: order.reduceOnly, batch: false });
+          if (nextPlace) {
+            const res = await nextPlace({ venue, side: order.side, qty: order.qty, limit: order.limit, reduceOnly: order.reduceOnly });
+            if (res.kind === 'unknown') return { kind: 'unknown', reason: res.reason ?? 'timeout' };
+            return { kind: 'done', filledQty: res.filledQty ?? order.qty, avgPrice: res.avgPrice ?? order.limit, note: 'custom' };
+          }
+          return { kind: 'done', filledQty: order.qty, avgPrice: order.limit, note: 'filled' };
+        },
+        async placeBatch(orders) {
+          const out: Array<{ kind: 'done'; filledQty: number; avgPrice: number | null; note: string }> = [];
+          for (const order of orders) {
+            const legVenue: LiveVenue = order.dex === 'xyz' ? 'xyz' : 'entropy';
+            sentOrders.push({ venue: legVenue, side: order.side, qty: order.qty, limit: order.limit, reduceOnly: order.reduceOnly, batch: true });
+            out.push({ kind: 'done', filledQty: order.qty, avgPrice: order.limit, note: 'batch_filled' });
+          }
+          return out;
+        },
+        async resolve() {
+          if (nextResolve) return await nextResolve();
+          return { kind: 'absent', reason: 'none' };
+        },
+      }),
+      venueProblem: () => null,
+      async verifyEntropy() {
+        if (verifyHook) await verifyHook();
+        return () => {};
+      },
+      pairOf: key => (key === curPair.key ? curPair : undefined),
+      quote: leg => ({
+        bid: leg.venue === curPair.a.venue ? curQ.aBid : curQ.bBid,
+        ask: leg.venue === curPair.a.venue ? curQ.aAsk : curQ.bAsk,
+        at: clock,
+        changedAt: clock,
+      }),
+      takerFeeBps: leg => leg.venue === 'xyz' ? 0.9 : 0.2,
+      account: () => ({
+        at: clock,
+        snapshot: {
+          collateral: availableUsd, available: availableUsd, equity: availableUsd, marginUsed: 0, positions: [],
+        },
+      }),
+      async readAccount() {
+        return { collateral: availableUsd, available: availableUsd, equity: availableUsd, marginUsed: 0, positions: [] };
+      },
+      signalFor: () => new AbortController().signal,
+      isRollingPair: () => true,
+      cooldownMs: () => 1_000,
+    });
+    trader.update({ on: true, pairs: [curPair.key], limits: { perTradeUsd: 1_000, maxOpen: 8, dailyLossUsd: 500, slippageBps: 60 } }, () => true);
+    return trader;
+  };
+
+  let trader = bootTrader();
+  const sampleNow = sampleAt(clock, curQ.aBid, curQ.bAsk);
+  const clipPolicy = { isArb: true, maxClipsPerPair: 8, maxPairNotionalUsd: 2_000, clipCooldownMs: 1_000, inventoryMode: 'rolling' as const, profile: 'l2_band' as const, l2HedgeMode: 'wide_ioc' as const };
+  const strategyMeta = { settingsRevision: 1, entrySpread: 11, entryBaseline: 0, entryRegime: 'rth' as const, aFeeBps: 0.9, bFeeBps: 0.2, estimated: false };
+
+  // 1) P0：verifyEntropy 等待期间行情反转价差塌缩（仍在 ±60bps 限价内），firstLegProblem 必须拦截 0 发单
+  verifyHook = async () => {
+    curQ = { aBid: 179.96, aAsk: 180.06, bBid: 180.00, bAsk: 180.10 }; // 价差已倒挂至 -7.8 bps < entryBps 4.1
+  };
+  const p0Commit = trader.prepare(curPair, {
+    direction: 'a_rich', notionalUsd: 180, signalAt: clock,
+    openMode: 'parallel_ioc', iocSlippageBps: 50, l2Band: true, clipPolicy,
+    exactPlan: { aQty: 1.0, bQty: 1.0, aExpected: 180.20, bExpected: 180.00, notionalUsd: 180 },
+    check: { entryBps: 4.1, exitBps: -1.5, stopBps: 25, slippageBps: 20, minNetBps: 1 },
+    strategy: strategyMeta,
+  }, sampleNow);
+  assert.equal(typeof p0Commit, 'function');
+  (p0Commit as () => void)();
+  await trader.idle();
+  assert.equal(sentOrders.length, 0, 'P0：价差塌缩后并发通道不得发任何委托');
+  assert.equal(trader.active().length, 0);
+  const p0Closed = store.liveClosed(2);
+  assert.equal(p0Closed[0]?.closeReason, 'not_filled');
+  assert.match(p0Closed[0]?.note ?? '', /实时价差偏离/);
+
+  // 同样在 sequential wide_ioc 下拦截
+  verifyHook = async () => {
+    curQ = { aBid: 179.96, aAsk: 180.06, bBid: 180.00, bAsk: 180.10 };
+  };
+  curQ = { aBid: 180.20, aAsk: 180.30, bBid: 179.90, bAsk: 180.00 };
+  clock += 2_000;
+  const p0SeqCommit = trader.prepare(curPair, {
+    direction: 'a_rich', notionalUsd: 180, signalAt: clock,
+    openMode: 'sequential', iocSlippageBps: 50, l2Band: true, clipPolicy,
+    exactPlan: { aQty: 1.0, bQty: 1.0, aExpected: 180.20, bExpected: 180.00, notionalUsd: 180 },
+    check: { entryBps: 4.1, exitBps: -1.5, stopBps: 25, slippageBps: 20, minNetBps: 1 },
+    strategy: strategyMeta,
+  }, sampleAt(clock, 180.2, 180.0));
+  assert.equal(typeof p0SeqCommit, 'function');
+  (p0SeqCommit as () => void)();
+  await trader.idle();
+  assert.equal(sentOrders.length, 0, 'P0：顺序通道价差塌缩也不得发单');
+
+  // 2) P1-3：ratio=2 异乘数配对触发同池余额缩量（单腿 180.4、共池可用 300 < 360）须按 quantizePairQty 对齐比例
+  verifyHook = null;
+  curPair = makePair(2, 1, 0); // ratio=2, aDec=1, bDec=0
+  trader.update({ on: true, pairs: [curPair.key], limits: { perTradeUsd: 1_000, maxOpen: 8, dailyLossUsd: 500, slippageBps: 60 } }, () => true);
+  curQ = { aBid: 180.40, aAsk: 180.60, bBid: 89.90, bAsk: 90.00 };
+  availableUsd = 300;
+  clock += 605_000; // 越过开仓 60s 波动刹车窗口
+  const ratioShrinkCommit = trader.prepare(curPair, {
+    direction: 'a_rich', notionalUsd: 180.40, signalAt: clock,
+    openMode: 'parallel_ioc', iocSlippageBps: 50, l2Band: true, clipPolicy,
+    exactPlan: { aQty: 1.0, bQty: 2, aExpected: 180.40, bExpected: 90.00, notionalUsd: 180.40 },
+    check: { entryBps: 4.1, exitBps: -1.5, stopBps: 25, slippageBps: 20, minNetBps: 1 },
+    strategy: strategyMeta,
+  }, sampleAt(clock, 180.4, 90.0));
+  if (typeof ratioShrinkCommit === 'string') assert.fail(`unexpected prepare block: ${ratioShrinkCommit}`);
+  ratioShrinkCommit();
+  await trader.idle();
+  assert.equal(sentOrders.length, 2);
+  assert.equal(sentOrders[0]!.qty, 0.5, 'ratio=2 缩量下 A 须同步降至与整型 B=1 匹配的 0.5');
+  assert.equal(sentOrders[1]!.qty, 1);
+  trader.signalClose(curPair.key, 'manual');
+  await trader.idle();
+  assert.equal(trader.active().length, 0);
+
+  // 3) P1-2 & P2：first:'b' 下 B=1.0, A=0.4 触发 B 腿 flatten 0.6（b.exitQty=0.6, a.exitQty=0）；
+  // 验证 remainingFrac 按双腿最小残余 0.4 计算（残仓 ~$72 允许开第二片而不误判满仓）
+  curPair = makePair(1, 2, 3);
+  trader.update({ on: true, pairs: [curPair.key], limits: { perTradeUsd: 1_000, maxOpen: 8, dailyLossUsd: 500, slippageBps: 60 } }, () => true);
+  availableUsd = 50_000;
+  curQ = { aBid: 180.20, aAsk: 180.30, bBid: 179.90, bAsk: 180.00 };
+  clock += 605_000; // 清掉 manual 10m 冷却
+  nextPlace = async order => {
+    if (order.venue === 'entropy' && !order.reduceOnly) return { kind: 'done', filledQty: 1.0, avgPrice: 180.0 };
+    if (order.venue === 'xyz' && !order.reduceOnly) return { kind: 'done', filledQty: 0.4, avgPrice: 180.2 };
+    return { kind: 'done', filledQty: order.qty, avgPrice: 180.0 };
+  };
+  const bFirstCommit = trader.prepare(curPair, {
+    direction: 'a_rich', notionalUsd: 180, signalAt: clock,
+    openMode: 'sequential', iocSlippageBps: 50, l2Band: true, clipPolicy,
+    exactPlan: { aQty: 1.0, bQty: 1.0, aExpected: 180.20, bExpected: 180.00, notionalUsd: 180 },
+    check: { entryBps: 4.1, exitBps: -1.5, stopBps: 25, slippageBps: 20, minNetBps: 1 },
+    strategy: strategyMeta,
+  }, sampleAt(clock, 180.2, 180.0));
+  assert.equal(typeof bFirstCommit, 'function');
+  (bFirstCommit as () => void)();
+  await trader.idle();
+  assert.equal(trader.active().length, 1);
+  const posBTrim = trader.active()[0]!;
+  assert.equal(posBTrim.a.qty, 0.4);
+  assert.equal(posBTrim.b.qty, 1.0);
+  assert.equal(posBTrim.b.exitQty, 0.6);
+  // 若 maxPairNotionalUsd=100，按原满仓 180 算会被拦，按双腿真实残仓 72 则越过 1s 间隔冷却后还可再开；而 maxPairNotionalUsd=70 则拦住
+  clock += 1_500;
+  const roomPolicy = { ...clipPolicy, maxPairNotionalUsd: 100 };
+  const secondClipBlocked = trader.blocker(curPair, 50, undefined, roomPolicy, 'a_rich');
+  assert.equal(secondClipBlocked, null, 'B 腿半减仓后残仓 72 < 100，clipRemainingNotional 须按 72 缩量放行');
+  const tightRoomBlocked = trader.blocker(curPair, 50, undefined, { ...clipPolicy, maxPairNotionalUsd: 70 }, 'a_rich');
+  assert.match(tightRoomBlocked?.reason ?? '', /上限 70/);
+  nextPlace = null;
+  trader.signalClose(curPair.key, 'manual');
+  await trader.idle();
+
+  // 4) P2：partialClose 滚动减仓在途遭遇 stop 紧急升级 -> 删除 partialClose、retryAt=0 立即全平完剩余全部持仓
+  clock += 605_000;
+  const openFull = trader.prepare(curPair, {
+    direction: 'a_rich', notionalUsd: 180, signalAt: clock,
+    openMode: 'parallel_ioc', iocSlippageBps: 50, l2Band: true, clipPolicy,
+    exactPlan: { aQty: 1.0, bQty: 1.0, aExpected: 180.20, bExpected: 180.00, notionalUsd: 180 },
+    check: { entryBps: 4.1, exitBps: -1.5, stopBps: 25, slippageBps: 20, minNetBps: 1 },
+    strategy: strategyMeta,
+  }, sampleAt(clock, 180.2, 180.0));
+  (openFull as () => void)();
+  await trader.idle();
+  const activePos = trader.active()[0]!;
+  const okPartial = trader.signalClosePosition(activePos.id, 'rolling_unwind', clock + 1_000, { aQty: 0.4, bQty: 0.4 });
+  assert.equal(okPartial, true);
+  // 立即升级 stop，验证 partialClose 清除且全平 1.0 而非停留在 0.4
+  clock += 1_001;
+  trader.signalClose(curPair.key, 'stop', clock);
+  assert.equal(trader.active()[0]!.partialClose, undefined);
+  await trader.idle();
+  assert.equal(trader.active().length, 0, 'stop 升级后须整笔平清全部残仓');
+
+  // 5) P2：wide_ioc 第二腿回报 unknown 后重启恢复（resolvePending 不重发 hedge 单并立即平清残仓）
+  clock += 605_000;
+  sentOrders.length = 0;
+  nextPlace = async order => {
+    if (order.venue === 'entropy' && !order.reduceOnly) return { kind: 'done', filledQty: 1.0, avgPrice: 180.0 };
+    if (order.venue === 'xyz' && !order.reduceOnly) return { kind: 'unknown', reason: 'timeout' };
+    return { kind: 'done', filledQty: order.qty, avgPrice: 180.0 };
+  };
+  const unkCommit = trader.prepare(curPair, {
+    direction: 'a_rich', notionalUsd: 180, signalAt: clock,
+    openMode: 'sequential', iocSlippageBps: 50, l2Band: true, clipPolicy,
+    exactPlan: { aQty: 1.0, bQty: 1.0, aExpected: 180.20, bExpected: 180.00, notionalUsd: 180 },
+    check: { entryBps: 4.1, exitBps: -1.5, stopBps: 25, slippageBps: 20, minNetBps: 1 },
+    strategy: strategyMeta,
+  }, sampleAt(clock, 180.2, 180.0));
+  (unkCommit as () => void)();
+  await trader.idle();
+  assert.equal(trader.active().length, 1);
+  assert.ok(trader.active()[0]!.pending, '第二腿 unknown 后进入 pending 状态等待查证，不重发第二腿');
+  const xyzSendsBeforeRestart = sentOrders.filter(o => o.venue === 'xyz' && !o.reduceOnly).length;
+  assert.equal(xyzSendsBeforeRestart, 1);
+
+  // 模拟进程重启，越过 2s unknown 重试等待后由 resolve 返回 xyz 实际成交 0.3
+  store.close();
+  store = openVarLighterStore(path.join(dir, 'varlighter.sqlite'));
+  trader = bootTrader();
+  nextPlace = null;
+  nextResolve = async () => ({ kind: 'done', filledQty: 0.3, avgPrice: 180.05, note: 'resolved' });
+  clock += 2_500;
+  await trader.drive();
+  await trader.idle();
+  const xyzSendsAfterRestart = sentOrders.filter(o => o.venue === 'xyz' && !o.reduceOnly).length;
+  assert.equal(xyzSendsAfterRestart, 1, '重启恢复只查证 pending，绝不重发 xyz 对冲单（L039）');
+  assert.equal(trader.active().length, 1);
+  assert.equal(trader.active()[0]!.b.exitQty, 0.7, '查实 xyz 成交 0.3 后立即 reduce-only 平清多余 0.7 io 仓位');
+  assert.equal(trader.active()[0]!.singleLeg, true);
+});
+
+test('R3 回测：P1-1 l2_band 切片不足/confirmOpen 拒绝不崩溃，P2-4 24/7 周末时段正常回测与平滑过渡', () => {
+  const pairKeyStr = 'xyz:NVDA|entropy:NVDA';
+  const samples: Sample[] = [];
+  // 预热：周五 17:30 NY .. 19:50 NY，随后跨入 周五 20:00+ NY 周末时段（regime='weekend'）
+  const start = T0 - 120 * 60_000;
+  for (let i = 0; i < 180; i++) {
+    const t = start + i * 60_000;
+    const weekend = t >= T_WEEKEND - 15 * 60_000;
+    const regime: Sample['regime'] = weekend ? 'weekend' : 'ext';
+    // step=0 先开 $300，step=1 拉大价差越过 invAdd 且剩余额度 $8 < minClipFloor $10 触发 '切片名义不足'，step=5 反向平仓
+    const step = i % 20;
+    const wave = step === 0 ? 180.25 : step === 1 ? 180.50 : step === 5 ? 179.75 : 180 + (i % 3 - 1) * 0.02;
+    const base = sampleAt(t, wave, 180, regime);
+    if (weekend && step === 2) {
+      // 无 decisionAt 样本触发 NO_QUOTE_TIME 字符串分支
+      samples.push({ ...base, decisionAt: null });
+    } else if (weekend && step === 3) {
+      // 再制造一根 aMid=180.25 但缺 decisionAt 的开仓候选，稳定触发 confirmOpen 字符串分支
+      samples.push({ ...sampleAt(t, 180.25, 180, regime), decisionAt: null });
+    } else {
+      samples.push(base);
+    }
+  }
+  const l2Cfg = readArbConfig({
+    ...DEFAULT_ARB_CONFIG,
+    enabled: true,
+    pairs: [pairKeyStr],
+    profile: 'l2_band',
+    inventoryMode: 'rolling',
+    clipUsd: 300,
+    maxPairNotionalUsd: 315, // 第一笔开完 300 后剩余 15 正常，或若设成 308 则第二笔 clipNotional=8 < minClipFloor(10) 触发字符串拦截!
+    maxClipsPerPair: 4,
+    clipCooldownSec: 1,
+    minEntryBps: 2,
+    l2MinOrderUsd: 10,
+    refreshSec: 60,
+  });
+  const tightCapCfg = { ...l2Cfg, maxPairNotionalUsd: 308 }; // 第一笔 300 -> 剩余 8 < l2MinOrderUsd(10) -> confirmed='切片名义不足'
+  const res = runBacktest(
+    pairKeyStr,
+    'equity',
+    samples,
+    T0,
+    samples.at(-1)!.t + 1_000,
+    { ...DEFAULT_SYMBOL, enabled: true, regimes: ['rth', 'ext', 'overnight'] }, // 特意不含 'weekend'！
+    { ...DEFAULT_GLOBAL, minSamples: 20, windowHours: 24, slippageBps: 20, minNetBps: 1, xyzFeeBps: 0.9, entropyFeeBps: 0.2 },
+    { aFeeBps: 0.9, bFeeBps: 0.2 },
+    tightCapCfg,
+  );
+  assert.ok(res.summary.trades >= 1, '即使 params.regimes 未勾选周末时段，l2_band 仍可在 24/7 周末时段回测开平仓');
+  assert.ok((res.summary.blocked['切片名义不足'] ?? 0) >= 1, 'P1-1：命中 clipNotional < minClipFloor 正常计入 blocked 而不崩溃');
+  assert.ok((res.summary.blocked['缺少决策或逐腿报价时间证据'] ?? 0) >= 1, 'P1-1：命中 confirmOpen 字符串返回正常计入 blocked 而不崩溃');
+  const smoothedCross = res.adaptiveTrace?.some((pt, idx) => idx > 0 && res.adaptiveTrace![idx - 1]!.regime !== pt.regime && pt.smoothed);
+  assert.equal(smoothedCross, true, 'P2-4：backtest adaptiveTrace 在 l2_band 跨时段切换时保留 smoothed=true');
 });

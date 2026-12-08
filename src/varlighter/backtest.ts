@@ -3,7 +3,8 @@
 import { computeAdaptiveParams, summarizeSortedArbTelemetry, type AdaptiveSnapshot, type ArbConfig, type ArbTelemetryPosition } from './arb-adaptive.ts';
 import { adaptivePointFromSnapshot, capArbHistory, type ArbHistoryPoint } from './arb-history.ts';
 import { computeInvAddBps } from './l2-arb.ts';
-import { bothLive, parsePairKey, spreadOf, upgradeKey, type AssetKind, type MarketSpec, type PairInfo, type Sample, type VarPriceSource, type VenueId } from './model.ts';
+import { REGIMES, bothLive, parsePairKey, spreadOf, upgradeKey, type AssetKind, type MarketSpec, type PairInfo, type Regime, type Sample, type VarPriceSource, type VenueId } from './model.ts';
+const ALL_REGIMES: Regime[] = [...REGIMES];
 import { BaselineTracker, LIVE_BASELINE_GAP_MS, targetRegimeStats } from './stats.ts';
 import { DEFAULT_SYMBOL, ParamsError, closePosition, closeSpread, confirmOpen, decide, fundingEstimate, markToMarket, openEconomics, openBlocker, openPosition, readGlobalParams, readSymbolParams, type ClosedTrade, type Direction, type GlobalParams, type LegFees, type Position, type SymbolParams } from './strategy.ts';
 
@@ -152,15 +153,23 @@ export function runBacktest(symbol: string, kind: AssetKind, samples: Iterable<S
           });
           lastAdaptiveAt = sample.t;
           const spread = spreadOf(sample, adaptive.clipUsd <= 1_000 ? '1k' : '100k');
+          const traceL2 = adaptive.profile === 'l2_band';
           adaptiveTrace.push(adaptivePointFromSnapshot({
             snap: cachedAdaptive,
             medianBps: baseline?.median ?? null,
             richDeviation: baseline && spread ? Math.round((spread.sellA - baseline.median) * 100) / 100 : null,
             cheapDeviation: baseline && spread ? Math.round((baseline.median - spread.buyA) * 100) / 100 : null,
-            smoothed: Boolean(prevAdaptive?.ready && cachedAdaptive.breakdown !== null && prevAdaptive.regime === sample.regime && prevAdaptive.fallback === cachedAdaptive.fallback),
+            smoothed: Boolean(
+              prevAdaptive?.ready
+              && cachedAdaptive.breakdown !== null
+              && (traceL2
+                ? prevAdaptive.breakdown?.profile === 'l2_band'
+                : prevAdaptive.regime === sample.regime && prevAdaptive.fallback === cachedAdaptive.fallback && (prevAdaptive.breakdown?.profile ?? 'standard') === (adaptive.profile ?? 'standard')),
+            ),
           }));
         }
         const l2Band = adaptive.profile === 'l2_band';
+        const effectiveL2 = l2Band ? { ...effective, regimes: ALL_REGIMES } : effective;
         const rolling = (adaptive.inventoryMode ?? 'discrete') === 'rolling' || l2Band;
         let closedThisTick = false;
         let revertClosedThisTick = false;
@@ -194,7 +203,7 @@ export function runBacktest(symbol: string, kind: AssetKind, samples: Iterable<S
             ? (clip.pos.direction === 'a_rich' ? cachedAdaptive.exitBpsRich : cachedAdaptive.exitBpsCheap)
             : null;
           const baseExit = dirExit !== null && Number.isFinite(dirExit) ? Math.max(clip.exitBps, dirExit) : clip.exitBps;
-          const clipParams: SymbolParams = { ...effective, exitBps: baseExit, stopBps: clip.stopBps, maxHoldMinutes: clip.maxHoldMinutes };
+          const clipParams: SymbolParams = { ...effectiveL2, exitBps: baseExit, stopBps: clip.stopBps, maxHoldMinutes: clip.maxHoldMinutes };
           const closeDec = decide(sample, baseline, clipParams, clip.pos);
           if (closeDec.kind === 'close') {
             const spreadUsed = closeSpread(sample, clip.pos) ?? closeDec.spread;
@@ -209,12 +218,12 @@ export function runBacktest(symbol: string, kind: AssetKind, samples: Iterable<S
         if (rolling && openClips.length > 0 && !closedThisTick && baseline && cachedAdaptive.ready
           && sample.t - lastRollingCloseAt >= adaptive.clipCooldownSec * 1_000) {
           const oppDir: Direction = openClips[0]!.pos.direction === 'a_rich' ? 'a_cheap' : 'a_rich';
-          if (effective.directions.includes(oppDir)) {
+          if (effectiveL2.directions.includes(oppDir)) {
             const oppEntry = oppDir === 'a_rich' ? cachedAdaptive.entryBpsRich : cachedAdaptive.entryBpsCheap;
             const oppExit = oppDir === 'a_rich' ? cachedAdaptive.exitBpsRich : cachedAdaptive.exitBpsCheap;
             const oppHold = oppDir === 'a_rich' ? cachedAdaptive.maxHoldMinutesRich : cachedAdaptive.maxHoldMinutesCheap;
             const oppParams: SymbolParams = {
-              ...effective,
+              ...effectiveL2,
               notionalUsd: cachedAdaptive.clipUsd,
               entryBps: oppEntry,
               exitBps: oppExit,
@@ -262,9 +271,9 @@ export function runBacktest(symbol: string, kind: AssetKind, samples: Iterable<S
               ? computeInvAddBps(usedNotional, adaptive.maxPairNotionalUsd, openClips.length > 0, adaptive.l2InvFloorFrac ?? 0.25, adaptive.l2InvScaleBps ?? 10)
               : openClips.length * adaptive.clipStepBps;
             const clipNotional = Math.min(cachedAdaptive.clipUsd, Math.floor(adaptive.maxPairNotionalUsd - usedNotional));
-            const allowedDirs = openClips.length > 0 ? [openClips[0]!.pos.direction] : effective.directions;
+            const allowedDirs = openClips.length > 0 ? [openClips[0]!.pos.direction] : effectiveL2.directions;
             const evalParams: SymbolParams = {
-              ...effective,
+              ...effectiveL2,
               notionalUsd: Math.max(10, clipNotional),
               entryBps: Math.min(cachedAdaptive.entryBpsRich, cachedAdaptive.entryBpsCheap) + tierShift,
               exitBps: Math.min(cachedAdaptive.exitBpsRich, cachedAdaptive.exitBpsCheap),
@@ -283,12 +292,17 @@ export function runBacktest(symbol: string, kind: AssetKind, samples: Iterable<S
               const dirParams: SymbolParams = { ...evalParams, entryBps: dirEntry, exitBps: dirExit, maxHoldMinutes: dirHold, directions: [openDec.direction] };
               const minClipFloor = l2Band ? (adaptive.l2MinOrderUsd ?? 10) : 15;
               const confirmed = clipNotional < minClipFloor ? '切片名义不足' : confirmOpen(sample, baseline, dirParams, openDec, settings.maxQuoteAgeSec);
-              const econ = openEconomics(confirmed as Exclude<typeof confirmed, string>, dirParams, costs, typeof confirmed !== 'string' && confirmed.spread.varSource === 'token' ? openDec : undefined);
-              const l2Econ = l2Band ? { costBps: econ.costBps, expectedNetBps: Math.max(settings.minNetBps, openDec.deviation - (fees ? fees.aFeeBps + fees.bFeeBps : 0)) } : econ;
-              const reason = typeof confirmed === 'string' ? confirmed : openBlocker(sample, dirParams, { ...settings, maxOpenPositions: Math.max(settings.maxOpenPositions, adaptive.maxClipsPerPair), maxTotalNotionalUsd: Math.max(settings.maxTotalNotionalUsd, adaptive.maxPairNotionalUsd) }, {
-                openPositions: openClips.length, openNotionalUsd: usedNotional, dailyNetUsd: dayNet, cooldownUntil, eligible: true, feeUnknown: !fees, fallbackBaseline: l2Band ? false : baseline.fallback,
-                ...l2Econ,
-              });
+              let reason: string | null;
+              if (typeof confirmed === 'string') {
+                reason = confirmed;
+              } else {
+                const econ = openEconomics(confirmed, dirParams, costs, confirmed.spread.varSource === 'token' ? openDec : undefined);
+                const l2Econ = l2Band ? { costBps: econ.costBps, expectedNetBps: Math.max(settings.minNetBps, confirmed.deviation - (fees ? 2 * (fees.aFeeBps + fees.bFeeBps) : 0)) } : econ;
+                reason = openBlocker(sample, dirParams, { ...settings, maxOpenPositions: Math.max(settings.maxOpenPositions, adaptive.maxClipsPerPair), maxTotalNotionalUsd: Math.max(settings.maxTotalNotionalUsd, adaptive.maxPairNotionalUsd) }, {
+                  openPositions: openClips.length, openNotionalUsd: usedNotional, dailyNetUsd: dayNet, cooldownUntil, eligible: true, feeUnknown: !fees, fallbackBaseline: l2Band ? false : baseline.fallback,
+                  ...l2Econ,
+                });
+              }
               if (reason) blocked[reason] = (blocked[reason] ?? 0) + 1;
               else if (typeof confirmed !== 'string') {
                 const pos = openPosition(`bt-${++sequence}`, sample, dirParams, confirmed, baseline, costs);

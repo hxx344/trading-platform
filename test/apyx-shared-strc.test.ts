@@ -395,3 +395,70 @@ test('原单仅在另一引擎的已认证快照出现过，重启后继续按�
     });
   }
 });
+
+test('Morpho 原单暂未核清时 CoW 保留已确认的现货成交，重启后完成该仓应有的对冲', async t => {
+  for (const side of ['sell_apx', 'buy_apx'] as const) await t.test(side, async () => {
+    await withTempDir('apyx-shared-strc-wait-', async dir => {
+      const exchange = sharedBinance();
+      let engines = openEngines(dir, exchange);
+      try {
+        if (side === 'sell_apx') await openBoth(engines, exchange);
+        else {
+          recordLoopOpen(engines.loop, exchange.now());
+          await engines.loop.recoverOnBoot(signal);
+        }
+        recordLoopSale(engines.loop);
+        const gate = exchange.interruptNextClose('1');
+        const issuing = engines.loop.recoverOnBoot(signal);
+        const pending = await Promise.race([gate.queried, issuing.then(() => { throw new Error('缺少循环贷原单'); })]);
+        gate.release();
+        await issuing;
+        recordCowFill(engines.cow, side, exchange.now());
+        const before = exchange.placed.length;
+        await engines.cow.recoverOnBoot(signal);
+        assert.equal(exchange.placed.length, before);
+
+        engines.close();
+        exchange.fill(pending, pending.quantity, true);
+        engines = openEngines(dir, exchange);
+        await engines.loop.recoverOnBoot(signal);
+        await engines.cow.recoverOnBoot(signal);
+        const pos = engines.cow.store.getPosition('cow')!;
+        assert.deepEqual(exchange.placed.slice(before).map(o => [o.side, o.quantity]), [[side === 'sell_apx' ? 'buy' : 'sell', '8']], pos.attentionReason ?? pos.status);
+        assert.equal(exchange.state.shortQty, side === 'sell_apx' ? '0' : '8');
+        assert.equal(pos.unwoundStrcQty, side === 'sell_apx' ? '8' : '0');
+        assert.equal(engines.loop.store.getPosition('loop')!.unwoundHedgeQty, '4');
+      } finally { engines.close(); }
+    });
+  });
+});
+
+test('CoW 平空原单尚待终态时，已确认的循环贷开仓在核清后补上 STRC', async () => {
+  await withTempDir('apyx-shared-strc-loop-wait-', async dir => {
+    const exchange = sharedBinance();
+    let engines = openEngines(dir, exchange);
+    try {
+      recordCowFill(engines.cow, 'buy_apx', exchange.now());
+      await engines.cow.recoverOnBoot(signal);
+      const gate = exchange.interruptNextClose('1');
+      const closing = manualCowClose(engines.cow);
+      const pending = await Promise.race([gate.queried, closing.then(() => { throw new Error('缺少 CoW 原平空单'); })]);
+      gate.release();
+      await closing;
+      recordLoopOpen(engines.loop, exchange.now());
+      const before = exchange.placed.length;
+      await engines.loop.recoverOnBoot(signal);
+      assert.equal(exchange.placed.length, before);
+      engines.close();
+      exchange.fill(pending, pending.quantity, true);
+      engines = openEngines(dir, exchange);
+      await engines.cow.recoverOnBoot(signal);
+      await engines.loop.recoverOnBoot(signal);
+      const pos = engines.loop.store.getPosition('loop')!;
+      assert.deepEqual(exchange.placed.slice(before).map(o => [o.side, o.quantity]), [['sell', '4']], pos.attentionReason ?? pos.status);
+      assert.equal(engines.cow.store.getPosition('cow')!.unwoundStrcQty, '8');
+      assert.equal(pos.hedgeQty, '4');
+      assert.equal(exchange.state.shortQty, '4');
+    } finally { engines.close(); }
+  });
+});

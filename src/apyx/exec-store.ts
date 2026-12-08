@@ -307,6 +307,8 @@ export function cowRealizedPnlUsd(pos: ApyxPositionRecord): number | null {
   return Number(rounded) / 100;
 }
 
+export const MANUAL_SHORT_CLOSE_REASON = '已请求仅平清 STRC 空单，须核清原委托和关联卖单；剩余空仓可再次人工平清';
+
 export class ApyxExecStore {
   readonly db: DatabaseSync;
   private txDepth = 0;
@@ -1514,12 +1516,26 @@ export class ApyxExecStore {
     return Boolean(kyberRow);
   }
 
+  hasRevertedFillForPosition(positionId: string): boolean {
+    return Boolean(this.db.prepare(`SELECT 1 FROM apyx_cow_orders WHERE position_id = ? AND provisional_state = 'reorg_reverted'
+      UNION ALL SELECT 1 FROM apyx_kyber_fill_events WHERE position_id = ? AND state = 'reorg_reverted' LIMIT 1`).get(positionId, positionId));
+  }
+
   hasUnsettledExitOrder(pos: ApyxPositionRecord): boolean {
     return Boolean(this.db.prepare(`SELECT 1 FROM apyx_cow_orders WHERE position_id = ? AND mode = ? AND side = 'sell_apx'
       AND (status IN ('prepared', 'open', 'canceling', 'unknown', 'attention')
         OR (mode = 'live' AND finalized_proof_version IS NOT 1
           AND (status IN ('canceled', 'expired', 'filled') OR (status = 'rejected' AND archive_origin IS NOT NULL)))) LIMIT 1`)
       .get(pos.id, pos.mode));
+  }
+
+  attentionExitOrders(owner: string): ApyxCowOrderRecord[] {
+    const rows = this.db.prepare(`SELECT o.* FROM apyx_cow_orders o JOIN apyx_positions p ON p.id = o.position_id
+      WHERE p.status = 'attention' AND p.mode = 'live' AND o.mode = p.mode AND o.status = 'attention' AND o.side = 'sell_apx'
+        AND lower(o.owner) = ? AND lower(p.trading_address) = ? AND o.wallet_mode = p.wallet_mode
+        AND o.binance_account_key = p.binance_account_key AND o.provisional_state IS NULL AND o.finalized_proof_version IS NOT 1
+        AND o.accounted_apx_raw = '0' AND o.executed_sell_raw = '0' AND o.executed_buy_raw = '0'`).all(owner, owner);
+    return rows.map(row => this.mapCowOrder(row));
   }
 
   /** P0-3 / P1-2：核验该实盘仓位的原买单已 finalized 且存在活跃 2 确认预平空卖单（仅放行卖单预平空减险，不放行结仓或新卖单）。 */
@@ -1914,8 +1930,8 @@ export class ApyxExecStore {
     });
   }
 
-  /** 旧零成交归档的卖单，终局 Trade 到齐后仅向尚在人工核对的原仓认领收付款。 */
-  claimArchivedExitForAttention(params: CowFillClaim & { finalized: CowBlockProof }): ApyxPositionRecord | null {
+  /** 未入账的原卖单凭最终 Trade 认领收付款，原仓的独立异常保持可见。 */
+  claimExitForAttention(params: CowFillClaim & { finalized: CowBlockProof }): ApyxPositionRecord | null {
     return this.tx(() => {
       const order = this.getCowOrder(params.orderUid);
       const pos = order?.positionId ? this.getPosition(order.positionId) : null;
@@ -1927,8 +1943,8 @@ export class ApyxExecStore {
         || !matchesClaimedFill({ ...order, status: 'filled', executedSellRaw: params.executedSellRaw,
           executedBuyRaw: params.executedBuyRaw, accountedApxRaw: params.executedSellRaw }, pos)) return null;
       const restored = this.db.prepare(`UPDATE apyx_cow_orders SET status = 'canceling' WHERE order_uid = ?
-        AND finalized_proof_version IS NOT 1 AND (status IN ('canceled', 'expired')
-          OR (archive_origin IS NOT NULL AND status IN ('rejected', 'prepared', 'open', 'canceling', 'unknown')))`).run(order.orderUid);
+        AND finalized_proof_version IS NOT 1 AND (status IN ('prepared', 'open', 'canceling', 'unknown', 'attention', 'canceled', 'expired')
+          OR (archive_origin IS NOT NULL AND status = 'rejected'))`).run(order.orderUid);
       if (restored.changes !== 1) return null;
       return this.claimSellFillAndRecordExit(params)!.position;
     });
@@ -2209,7 +2225,10 @@ export class ApyxExecStore {
       const pos = order.positionId ? this.getPosition(order.positionId) : null;
       const updated = { ...order, status: 'attention' as const, updatedAt: params.now, error: params.reason };
       if (pos && pos.status !== 'closed') {
-        this.updatePosition({ ...pos, status: 'attention', attentionReason: params.reason, updatedAt: params.now });
+        const related = order.side === 'sell_apx' && order.provisionalState === null && pos.status === 'attention';
+        if (!related || pos.attentionReason === null || this.canArchiveManualShortClose(pos)) {
+          this.updatePosition({ ...pos, status: 'attention', attentionReason: params.reason, updatedAt: params.now });
+        }
       } else {
         // 已关闭仓位保留历史账。仅有 filledAmount 时，买币数量未知，留给人工核对。
         const fill = !pos && BigInt(order.accountedApxRaw) === 0n ? params.fill : undefined;
@@ -2350,6 +2369,31 @@ export class ApyxExecStore {
         .run(owner, binding, id);
     }
     return { ...pos, tradingAddress: owner, binanceAccountKey: binding };
+  }
+
+  rememberManualShortClose(pos: ApyxPositionRecord): void {
+    const key = 'manual_short_close:' + pos.id;
+    if (this.getMeta(key) === null) this.setMeta(key, JSON.stringify([pos.mode, pos.walletMode, pos.tradingAddress?.toLowerCase(), pos.binanceAccountKey]));
+  }
+
+  hasManualShortClose(pos: ApyxPositionRecord): boolean {
+    if (pos.status === 'attention' && pos.attentionReason === MANUAL_SHORT_CLOSE_REASON) this.rememberManualShortClose(pos);
+    return this.getMeta('manual_short_close:' + pos.id) === JSON.stringify([pos.mode, pos.walletMode, pos.tradingAddress?.toLowerCase(), pos.binanceAccountKey]);
+  }
+
+  canArchiveManualShortClose(pos: ApyxPositionRecord): boolean {
+    return pos.attentionReason === MANUAL_SHORT_CLOSE_REASON || (pos.attentionReason !== null
+      && pos.attentionReason === this.getMeta('manual_close_pending_reason:' + pos.id));
+  }
+
+  rememberManualOrderWait(pos: ApyxPositionRecord, reason: string): void {
+    if (this.hasManualShortClose(pos) && this.canArchiveManualShortClose(pos)) this.setMeta('manual_close_pending_reason:' + pos.id, reason);
+  }
+
+  acceptedPositionUnwinds(id: string): { request_id: string; payload_hash: string; session_id: string | null }[] {
+    return this.db.prepare(`SELECT request_id, payload_hash, CASE WHEN json_valid(response_json) THEN json_extract(response_json,'$.sessionId') END AS session_id
+      FROM apyx_commands WHERE operation = 'unwind' AND state = 'accepted' AND reference_kind = 'apyx-position' AND reference_id = ?`).all(id) as
+      { request_id: string; payload_hash: string; session_id: string | null }[];
   }
 
   hasConfirmedSellTotal(pos: ApyxPositionRecord): boolean {

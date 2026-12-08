@@ -18,7 +18,7 @@ import type { TradeRequestRejectionCode } from '../trade-request.ts';
 import { ABI_SELECTORS, decodeAddress, decodeUint256, encodeCall, encodeUint256, scaleBigInt } from './abi.ts';
 import { APYX_CONTRACTS, APYX_DECIMALS, APYX_HEDGE_SYMBOL, APYX_REFERENCE, ETH_MAINNET_CHAIN_ID, MAX_RPC_HEAD_JUMP_BLOCKS, MORPHO_CORE_MARKETS, isFlashLoopRecoveryAction, vaultHeadIsCurrent } from './contracts.ts';
 import { anchorStrcRef, computeConservativeAnchor, hedgeAccountKey, idleAutoResumeView, priceAtOffsetBps } from './exec-types.ts';
-import { computeSafeCloseShortCap, unattributedCloseOrderIssue, type ApyxL205Coordinator, type ApyxL205ParticipantLedger } from './l205-coordinator.ts';
+import { ApyxPeerOrderPendingError, computeSafeCloseShortCap, unattributedCloseOrderIssue, type ApyxL205Coordinator, type ApyxL205ParticipantLedger } from './l205-coordinator.ts';
 import { submitFlashLoopTransaction, type BuilderEndpointResult, type SubmitFlashLoopTxResult } from './flash-loop-builder.ts';
 import { encodeExecuteFlashLoopCall, MORPHO_LOOP_UINT256_MAX } from './flash-loop-codec.ts';
 import { decodeLoopSettlement, matchesLoopReceipt, type FlashLoopReceipt as RpcTxReceipt, type LoopSettlement } from './flash-loop-receipt.ts';
@@ -561,6 +561,7 @@ interface ReorgPositionSnapshot {
   prevAttentionReason: string | null;
   prevCollateralSaleHold?: string | null;
   appliedSwapUsdcRaw?: string;
+  appliedWithdrawnApyRaw?: string;
   appliedRepaidUsdcRaw?: string;
 }
 
@@ -992,6 +993,27 @@ function verifiedReceiptContext(ctx: object | null, proof: LoopSettlement): stri
   return JSON.stringify(complete);
 }
 
+interface SaleAllocation {
+  positionId: string;
+  previousHash: string | null;
+  previousClosed: string;
+  withdrawn: string;
+  proceeds: string;
+  repaid: string;
+}
+
+function saleReceiptContext(ctx: object | null, proof: LoopSettlement, blockHash: string, applied: ReorgPositionSnapshot[]): string {
+  const allocations: SaleAllocation[] = applied.map(s => ({
+    positionId: s.positionId, previousHash: s.prevCloseTxHash, previousClosed: s.prevClosedCollateralApyRaw,
+    withdrawn: s.appliedWithdrawnApyRaw!, proceeds: s.appliedSwapUsdcRaw!, repaid: s.appliedRepaidUsdcRaw!,
+  }));
+  return verifiedReceiptContext({ ...ctx, saleAllocationBlock: blockHash, allocations }, proof);
+}
+
+function rawAmount(value: unknown): value is string {
+  return typeof value === 'string' && /^\d{1,78}$/.test(value);
+}
+
 function repaymentAllocations(snapshots: ReorgPositionSnapshot[], assets: bigint, shares: bigint): Array<{ assets: bigint; shares: bigint }> {
   const total = snapshots.reduce((sum, s) => sum + BigInt(s.prevBorrowSharesRaw), 0n);
   if (total === 0n) return snapshots.map(() => ({ assets: 0n, shares: 0n }));
@@ -1223,6 +1245,13 @@ export class FlashLoopStrcHedger {
       h => h.mode === 'live' && (!h.binanceAccountKey || h.binanceAccountKey === key),
     );
     if (pending.length > 0) {
+      if (pending.every(h => {
+        const owner = this.store.getPosition(h.positionId);
+        return h.clientOrderId.trim() && h.positionId !== pos.id && h.binanceAccountKey === key && owner?.mode === 'live'
+          && owner.status !== 'closed' && owner.binanceAccountKey === key && !this.accountIssue(owner);
+      })) {
+        throw new ApyxPeerOrderPendingError('同账户其他持仓的 STRC 委托尚未核清');
+      }
       throw new Error('同账户还有未核清的 STRC 委托，无法确定可下单数量');
     }
     const rawPosNet = sub(pos.hedgeQty, pos.unwoundHedgeQty);
@@ -1243,6 +1272,7 @@ export class FlashLoopStrcHedger {
       });
       this.recordOpenOrderEvidence(check.accountSnapshot);
       if (check.status !== 'ok') {
+        if (check.driftKind === 'peer_unsettled') throw new ApyxPeerOrderPendingError(check.reason ?? '同账户兄弟引擎的 STRC 原单尚未核清');
         throw new Error(check.reason ?? 'Binance 发单前 L205 子账本核验未通过');
       }
       if (check.driftKind === 'adl_deficit') {
@@ -1400,6 +1430,9 @@ export class FlashLoopStrcHedger {
     error: unknown,
     fallbackRemaining: string,
   ): FlashLoopHedgeOutcome {
+    if (error instanceof ApyxPeerOrderPendingError) {
+      return { ok: false, retryable: true, filledQty: '0', avgPrice: null, remainingQty: fallbackRemaining, attentionReason: null };
+    }
     // P2：链上开仓确认后的单次瞬时 Binance 只读失败，保留 hedging 状态待下一拍自动恢复，仅超有界次数后才升格人工 + 熔断
     if (role === 'hedge' && pos.status === 'hedging' && isTransientBinanceReadError(error)) {
       const nextCount = (this.transientPreflightFailures.get(positionId) ?? 0) + 1;
@@ -1540,6 +1573,7 @@ export class FlashLoopStrcHedger {
     if (manual && pos.status === 'hedging') return '该持仓正在执行开空对冲';
     if (role === 'hedge' && this.store.getMeta(`manual_short_close:${pos.id}`) !== null) return manualShortCloseReason(pos);
     if (role === 'hedge' && this.store.getMeta(`late_open_sale:${pos.id}`) !== null) return '原开空单与已撤押数量尚待核清';
+    if (role === 'hedge' && pos.mode === 'live' && pos.closedCollateralApyRaw !== '0') return '持仓已有撤押记录，须按实际剩余抵押核对原开空目标';
     if (pos.mode !== 'live' || manual) return null;
     const ledgerHold = this.store.getMeta(`reorg_ledger_hold:${pos.id}`);
     if (ledgerHold) return ledgerHold;
@@ -1948,6 +1982,9 @@ export class FlashLoopStrcHedger {
               return { ok: false, filledQty: totalFilled, avgPrice: totalAvg, remainingQty: remaining, attentionReason: null };
             }
             const reason = `Binance 减险平空第 ${attempt} 轮复验未通过：${sanitizeFlashLoopError(error)}`;
+            if (error instanceof ApyxPeerOrderPendingError) {
+              return { ok: false, retryable: true, filledQty: totalFilled, avgPrice: totalAvg, remainingQty: remaining, attentionReason: null };
+            }
             this.escalateAttention(positionId, reason);
             return { ok: false, filledQty: totalFilled, avgPrice: totalAvg, remainingQty: remaining, attentionReason: reason };
           }
@@ -4058,48 +4095,107 @@ export class ApyxFlashLoopEngine {
     }
   }
 
-  private provedSale(pos: FlashLoopPositionRecord): { key: string; single: boolean } | null {
-    if (!this.wallet || !pos.closeTxHash || pos.status === 'closed' || this.hedger.pendingOpenEvidence(pos)
+  private provedSale(pos: FlashLoopPositionRecord, hash = pos.closeTxHash, closed = pos.closedCollateralApyRaw) {
+    if (!this.wallet || !hash || pos.status === 'closed' || this.hedger.pendingOpenEvidence(pos)
       || this.store.getMeta(`reorg_ledger_hold:${pos.id}`) || this.store.getMeta(`collateral_sale_hold:${pos.id}`)) return null;
-    const tx = this.store.getTxByHash(pos.closeTxHash);
+    const tx = this.store.getTxByHash(hash);
     if (tx?.kind !== 'deloop' || tx.mode !== 'live' || tx.status !== 'confirmed'
       || (tx.finalityState !== 'tip_confirmed' && tx.finalityState !== 'finalized') || unverifiedTip(tx)
       || this.tipOrphanedTxIds.has(tx.id) || this.tipProbeFailedTxIds.has(tx.id)) return null;
-    const ctx = JSON.parse(tx.contextJson!) as Partial<DeLoopTxContext> & { withdrawnCollateralRaw?: string; collateralSpentRaw?: string };
+    const ctx = JSON.parse(tx.contextJson!) as Partial<DeLoopTxContext> & {
+      withdrawnCollateralRaw?: string; collateralSpentRaw?: string; swapProceedsRaw?: string; repaidAssetsRaw?: string; allocations?: SaleAllocation[]; saleAllocationBlock?: string;
+    };
     const vault = this.vaultAddress(), market = this.activeMarketMeta().marketIdLower;
     if (!vault || tx.walletAddress?.toLowerCase() !== vault || !this.positionBelongsToMarket(pos, vault, market)
-      || typeof ctx.marketId !== 'string' || ctx.marketId.toLowerCase() !== market || typeof ctx.withdrawnCollateralRaw !== 'string'
-      || !/^\d{1,78}$/.test(ctx.withdrawnCollateralRaw) || ctx.collateralSpentRaw !== ctx.withdrawnCollateralRaw || BigInt(ctx.withdrawnCollateralRaw) <= 0n
-      || !/^\d{1,78}$/.test(pos.closedCollateralApyRaw) || !/^\d{1,78}$/.test(pos.collateralApyRaw)
-      || BigInt(pos.closedCollateralApyRaw) > BigInt(pos.collateralApyRaw)) return null;
-    const single = (tx.positionId === pos.id && !ctx.closeAll || Array.isArray(ctx.targetPositionIds) && ctx.targetPositionIds.length === 1 && ctx.targetPositionIds[0] === pos.id)
-      && ctx.withdrawnCollateralRaw === pos.closedCollateralApyRaw;
-    return { key: JSON.stringify([tx.txHash.toLowerCase(), pos.closedCollateralApyRaw, pos.collateralApyRaw]), single };
+      || typeof ctx.marketId !== 'string' || ctx.marketId.toLowerCase() !== market || !rawAmount(ctx.withdrawnCollateralRaw)
+      || ctx.collateralSpentRaw !== ctx.withdrawnCollateralRaw || BigInt(ctx.withdrawnCollateralRaw) <= 0n
+      || !rawAmount(closed) || !rawAmount(pos.collateralApyRaw) || BigInt(closed) > BigInt(pos.collateralApyRaw)) return null;
+    const key = JSON.stringify([tx.txHash.toLowerCase(), closed, pos.collateralApyRaw]);
+    let allocation: SaleAllocation | undefined;
+    if (ctx.saleAllocationBlock === tx.blockHash && Array.isArray(ctx.allocations)) {
+      allocation = ctx.allocations.find(a => a?.positionId === pos.id);
+    } else {
+      // 旧库 tip 保留逐仓前置快照。按原顺序、原抵押分母和末仓余数重放同一笔回执的分摊。
+      const saved = this.store.getMeta(`deloop_applied:${tx.id}`);
+      let snapshots: ReorgPositionSnapshot[] | null = null;
+      try { if (saved) snapshots = JSON.parse(saved); } catch { return null; }
+      if (Array.isArray(snapshots) && snapshots.length) {
+        const remaining: bigint[] = [];
+        const ids = new Set<string>();
+        for (const s of snapshots) {
+          const owner = s && typeof s.positionId === 'string' && this.store.getPosition(s.positionId);
+          if (!owner || !this.positionBelongsToMarket(owner, vault, market) || !rawAmount(owner.collateralApyRaw)
+            || ids.has(owner.id) || !rawAmount(s.prevClosedCollateralApyRaw) || BigInt(s.prevClosedCollateralApyRaw) > BigInt(owner.collateralApyRaw)) return null;
+          ids.add(owner.id);
+          remaining.push(BigInt(owner.collateralApyRaw) - BigInt(s.prevClosedCollateralApyRaw));
+        }
+        const denominator = remaining.reduce((sum, amount) => sum + amount, 0n), withdrawn = BigInt(ctx.withdrawnCollateralRaw);
+        if (withdrawn > denominator) return null;
+        let allocated = 0n;
+        for (const [i, s] of snapshots.entries()) {
+          const part = i === snapshots.length - 1 ? withdrawn - allocated : withdrawn * remaining[i]! / denominator;
+          allocated += part;
+          if (s.positionId === pos.id) allocation = { positionId: pos.id, previousHash: s.prevCloseTxHash, previousClosed: s.prevClosedCollateralApyRaw,
+            withdrawn: part.toString(), proceeds: s.appliedSwapUsdcRaw!, repaid: s.appliedRepaidUsdcRaw! };
+        }
+      } else if ((tx.positionId === pos.id && !ctx.closeAll || Array.isArray(ctx.targetPositionIds)
+        && ctx.targetPositionIds.length === 1 && ctx.targetPositionIds[0] === pos.id) && ctx.withdrawnCollateralRaw === closed) {
+        allocation = { positionId: pos.id, previousHash: null, previousClosed: '0', withdrawn: closed, proceeds: ctx.swapProceedsRaw!, repaid: ctx.repaidAssetsRaw! };
+      } else if (!saved && !ctx.saleAllocationBlock && Array.isArray(ctx.targetPositionIds) && ctx.targetPositionIds.includes(pos.id)
+        && this.store.getMeta(`late_open_sale:${pos.id}`) === key) {
+        // 旧版已逐仓保存的目标仍能证明应平比例，缺失的分仓现金流不能据此补算。
+        return { key, allocation: null };
+      }
+    }
+    if (!allocation || !rawAmount(allocation.previousClosed) || !rawAmount(allocation.withdrawn)
+      || BigInt(allocation.withdrawn) > BigInt(ctx.withdrawnCollateralRaw)
+      || BigInt(allocation.previousClosed) + BigInt(allocation.withdrawn) !== BigInt(closed)
+      || BigInt(allocation.previousClosed) > 0n && typeof allocation.previousHash !== 'string') return null;
+    return { key, allocation };
   }
 
-  private rememberLegacySalesWithPendingOpens(): void {
-    for (const h of this.store.listUnsettledHedges()) {
-      if (h.mode !== 'live' || h.role !== 'hedge') continue;
-      const key = `late_open_sale:${h.positionId}`;
-      if (this.store.getMeta(key) !== null) continue;
-      const pos = this.store.getPosition(h.positionId);
-      const sale = pos && this.provedSale(pos);
-      if (sale?.single) this.store.setMeta(key, sale.key);
+  private rememberSaleUnwinds(): void {
+    const pendingOpens = new Set(this.store.listUnsettledHedges().filter(h => h.mode === 'live' && h.role === 'hedge').map(h => h.positionId));
+    for (const pos of this.store.listActivePositions('live')) {
+      const key = `late_open_sale:${pos.id}`;
+      if (!pos.closeTxHash || this.store.getMeta(key) !== null || !rawAmount(pos.closedCollateralApyRaw) || !rawAmount(pos.collateralApyRaw)) continue;
+      if (!pendingOpens.has(pos.id) && cmp(cumulativeUnwindForCollateral(pos, BigInt(pos.closedCollateralApyRaw)), pos.unwoundHedgeQty) <= 0) continue;
+      const sale = this.provedSale(pos);
+      if (sale) this.store.setMeta(key, sale.key);
+      else if (pos.status === 'unwinding' && this.wallet && this.positionBelongsToMarket(pos, this.vaultAddress()!, this.activeMarketMeta().marketIdLower)) {
+        const tx = this.store.getTxByHash(pos.closeTxHash);
+        if (tx?.kind === 'deloop' && tx.status === 'confirmed' && tx.finalityState === 'finalized' && !unverifiedTip(tx)) {
+          this.store.updatePosition({ ...pos, status: 'attention', attentionReason: '规范售出回执缺少本仓可核对的抵押分摊，请人工核对', updatedAt: this.now() });
+        }
+      }
     }
   }
 
-  private async retrySalesWithLateHedges(signal: AbortSignal): Promise<void> {
-    for (const pos of this.store.listActivePositions('live')) {
+  private async retrySaleUnwinds(signal: AbortSignal, positionIds?: string[], urgent = true): Promise<void> {
+    for (const id of positionIds ?? this.store.listActivePositions('live').map(p => p.id)) {
       if (signal.aborted || this.closed) return;
+      const pos = this.store.getPosition(id);
+      if (!pos || pos.status === 'closed') continue;
       const key = `late_open_sale:${pos.id}`, saved = this.store.getMeta(key);
-      if (!saved || this.provedSale(pos)?.key !== saved || this.store.listUnsettledHedges().some(h => h.positionId === pos.id)) continue;
+      if (!saved) {
+        if (positionIds && pos.status === 'unwinding') this.finishSaleUnwind(pos);
+        continue;
+      }
+      if (this.provedSale(pos)?.key !== saved || this.store.listUnsettledHedges().some(h => h.positionId === pos.id)) continue;
       const verified = () => {
         const fresh = this.store.getPosition(pos.id);
         return !!fresh && this.store.getMeta(key) === saved && this.provedSale(fresh)?.key === saved;
       };
       const target = cumulativeUnwindForCollateral(pos, BigInt(pos.closedCollateralApyRaw));
       if (cmp(target, pos.unwoundHedgeQty) > 0) {
-        const outcome = await this.hedger.unwindTo(pos.id, target, this.configState.config, signal, undefined, true, false, verified);
+        const bindingIssue = this.hedger.accountIssue(pos);
+        if (bindingIssue) {
+          const reason = `平仓后平空账户校验失败：${bindingIssue}`;
+          if (pos.status !== 'attention' || !pos.attentionReason) this.store.updatePosition({ ...pos, status: 'attention', attentionReason: reason, updatedAt: this.now() });
+          this.scheduleHalt(reason, 'security');
+          continue;
+        }
+        const outcome = await this.hedger.unwindTo(pos.id, target, this.configState.config, signal, undefined, urgent, false, verified);
         if (!outcome.ok) {
           const after = this.store.getPosition(pos.id);
           if (pos.status === 'attention' && pos.attentionReason && after?.attentionReason === outcome.attentionReason
@@ -4115,11 +4211,13 @@ export class ApyxFlashLoopEngine {
       if (cmp(gap, '0') > 0 && cmp(gap, this.hedger.lastRules()?.minQty ?? '0') >= 0
         || this.store.listUnsettledHedges().some(h => h.positionId === pos.id)) continue;
       this.store.setMeta(key, null);
-      if (fresh.status === 'unwinding') {
-        this.tryFinalizePosition(pos.id, false);
-        if (BigInt(fresh.closedCollateralApyRaw) < BigInt(fresh.collateralApyRaw)) this.store.updatePosition({ ...fresh, status: 'hedged', updatedAt: this.now() });
-      }
+      if (fresh.status === 'unwinding') this.finishSaleUnwind(fresh);
     }
+  }
+
+  private finishSaleUnwind(pos: FlashLoopPositionRecord): void {
+    this.tryFinalizePosition(pos.id, false);
+    if (BigInt(pos.closedCollateralApyRaw) < BigInt(pos.collateralApyRaw)) this.store.updatePosition({ ...pos, status: 'hedged', updatedAt: this.now() });
   }
 
   private async runBootRecovery(signal: AbortSignal): Promise<void> {
@@ -4132,14 +4230,14 @@ export class ApyxFlashLoopEngine {
       await this.reconcilePendingTxs(signal);
       if (epoch !== this.walletEpoch) return;
 
-      this.rememberLegacySalesWithPendingOpens();
+      this.rememberSaleUnwinds();
       const hedgeRecov = await this.hedger.recoverUnsettledHedges(signal);
       this.nextHedgeRecheckAt = this.now() + UNSETTLED_HEDGE_RECHECK_MS;
       if (epoch !== this.walletEpoch) return;
       if (hedgeRecov.attentionIds.length > 0) {
         this.log(`冷启动恢复发现 ${hedgeRecov.attentionIds.length} 笔需人工核对的 STRC 对冲仓`);
       }
-      await this.retrySalesWithLateHedges(signal);
+      await this.retrySaleUnwinds(signal);
 
       // 恢复在途对冲/平仓持仓（实盘已确认开仓但崩溃前未完成对冲时立即补对冲；崩溃遗留 unwinding 且无在途 deloop 时补平剩余空单，P0-3 / P1-6 / P2-6）
       const activeLive = this.store.listActivePositions('live');
@@ -9003,12 +9101,6 @@ export class ApyxFlashLoopEngine {
           return;
         }
 
-        this.store.updateTx({
-          ...baseTxUpdate,
-          debtDeltaUsdc: -scaleBigInt(newRepaid, loanDec, 2),
-          apyDelta: -scaleBigInt(newWithdrawn, APYX_DECIMALS.apyUsd, 6),
-        });
-
         const remCols = snapshots.map(s => {
           const pos = this.store.getPosition(s.positionId);
           const posCol = pos ? BigInt(pos.collateralApyRaw) : 0n;
@@ -9088,6 +9180,7 @@ export class ApyxFlashLoopEngine {
 
           updatedSnapshots.push({
             ...s,
+            appliedWithdrawnApyRaw: allocWithdrawn.toString(),
             appliedSwapUsdcRaw: allocSwap.toString(),
             appliedRepaidUsdcRaw: allocRepaid.toString(),
           });
@@ -9119,6 +9212,8 @@ export class ApyxFlashLoopEngine {
             updatedAt: nowMs,
           });
         }
+        this.store.updateTx({ ...baseTxUpdate, contextJson: saleReceiptContext({ ...ctx, marketId: marketIdLower }, settlement, newBlockHash, updatedSnapshots),
+          debtDeltaUsdc: -scaleBigInt(newRepaid, loanDec, 2), apyDelta: -scaleBigInt(newWithdrawn, APYX_DECIMALS.apyUsd, 6) });
         this.store.setMeta(`deloop_applied:${latestTx.id}`, JSON.stringify(updatedSnapshots));
         return;
       }
@@ -10177,8 +10272,8 @@ export class ApyxFlashLoopEngine {
       const loanDec = ctx?.loanDecimals ?? marketMeta.loanDecimals;
       if (settlement?.kind !== 'deloop') return;
       const { withdrawn: withdrawnApy, assets: repaidUsdc, shares: repaidShares, proceeds: usdcFromSwap } = settlement;
-      const saleIssue = collateralSaleIssue(settlement);
-      const plannedUnwinds: Array<{ positionId: string; target: string; fullOnchainClosed: boolean }> = [];
+      let saleIssue = collateralSaleIssue(settlement);
+      const salePositions: string[] = [];
       let settledNow = false;
 
       // P0-2 + P0-3 + P1-2 + P2-1：单事务原子确认 fl_txs 并按纯 BigInt 比例守恒分摊撤押/还债/份额/兑换 USDC，严禁覆写 attention 态
@@ -10187,7 +10282,7 @@ export class ApyxFlashLoopEngine {
         if (!freshTx || (freshTx.status !== 'inflight' && freshTx.status !== 'prepared')) {
           return;
         }
-        this.store.updateTx({
+        const confirmation: FlashLoopTxRecord = {
           ...freshTx,
           status: 'confirmed',
           finalityState: initialFinality,
@@ -10199,10 +10294,10 @@ export class ApyxFlashLoopEngine {
           feeEth,
           debtDeltaUsdc: -scaleBigInt(repaidUsdc, loanDec, 2),
           apyDelta: -scaleBigInt(withdrawnApy, APYX_DECIMALS.apyUsd, 6),
-          contextJson: verifiedReceiptContext(ctx, settlement),
+          contextJson: verifiedReceiptContext({ ...ctx, marketId: marketIdLower }, settlement),
           error: saleIssue,
           updatedAt: nowMs,
-        });
+        };
         settledNow = true;
 
         const targetIdSet = new Set<string>();
@@ -10219,7 +10314,10 @@ export class ApyxFlashLoopEngine {
           const p = this.store.getPosition(pid);
           if (p && p.status !== 'closed' && this.positionBelongsToMarket(p, vaultAddr, marketIdLower)) targets.push(p);
         }
-        if (targets.length === 0) return;
+        if (targets.length === 0) {
+          this.store.updateTx(confirmation);
+          return;
+        }
 
         const remCols = targets.map(p => {
           const posCol = BigInt(p.collateralApyRaw);
@@ -10227,6 +10325,10 @@ export class ApyxFlashLoopEngine {
           return posCol > prevClosed ? posCol - prevClosed : 0n;
         });
         const totalRemCol = remCols.reduce((a, b) => a + b, 0n);
+        if (withdrawnApy > totalRemCol && !saleIssue) {
+          saleIssue = '规范回执撤押量超过本次目标仓的剩余抵押总量，须人工核对逐仓售出分摊';
+          confirmation.error = saleIssue;
+        }
 
         const posSharesList = targets.map(p => {
           const s = BigInt(p.borrowSharesRaw);
@@ -10275,6 +10377,7 @@ export class ApyxFlashLoopEngine {
             prevClosedAt: pos.closedAt,
             prevAttentionReason: pos.attentionReason,
             prevCollateralSaleHold: this.store.getMeta(`collateral_sale_hold:${pos.id}`),
+            appliedWithdrawnApyRaw: allocWithdrawn.toString(),
             appliedSwapUsdcRaw: allocSwap.toString(),
             appliedRepaidUsdcRaw: allocRepaid.toString(),
           });
@@ -10283,7 +10386,6 @@ export class ApyxFlashLoopEngine {
           const prevClosed = BigInt(pos.closedCollateralApyRaw);
           const nextClosed = prevClosed + allocWithdrawn > posCol ? posCol : prevClosed + allocWithdrawn;
           const nextRepaid = BigInt(pos.repaidDebtUsdcRaw) + allocRepaid;
-          const fullOnchainClosed = nextClosed >= posCol;
           const nextBorrowShares = prevShares > allocShares ? prevShares - allocShares : 0n;
 
           const target = cumulativeUnwindForCollateral(pos, nextClosed);
@@ -10309,12 +10411,12 @@ export class ApyxFlashLoopEngine {
           });
           const saleKey = `late_open_sale:${pos.id}`;
           const pendingOpen = this.store.listUnsettledHedges().some(h => h.positionId === pos.id && h.role === 'hedge' && h.mode === 'live');
-          if (pendingOpen || this.store.getMeta(saleKey) !== null) {
+          if (pendingOpen || cmp(target, pos.unwoundHedgeQty) > 0 || this.store.getMeta(saleKey) !== null) {
             this.store.setMeta(saleKey, JSON.stringify([freshTx.txHash.toLowerCase(), nextClosed.toString(), pos.collateralApyRaw]));
-          } else if (!hold) {
-            plannedUnwinds.push({ positionId: pos.id, target, fullOnchainClosed });
           }
+          if (!hold) salePositions.push(pos.id);
         }
+        this.store.updateTx({ ...confirmation, contextJson: saleReceiptContext({ ...ctx, marketId: marketIdLower }, settlement, blockHash, deloopSnapshots) });
         if (initialFinality === 'tip_confirmed' && deloopSnapshots.length > 0) {
           this.store.setMeta(`deloop_applied:${freshTx.id}`, JSON.stringify(deloopSnapshots));
         }
@@ -10325,47 +10427,7 @@ export class ApyxFlashLoopEngine {
         this.scheduleHalt(saleIssue, 'security');
         this.onAlert?.('apyx-fault', saleIssue);
       }
-      // P0-2 + P1-6：只要该仓存在待平 STRC 既有空单且归属原 Binance 账户一致，即无条件执行平空（不受当前 enableBinanceHedge 开关门控；账户失配则转 attention 并熔断，严禁误平外部仓！）
-      const urgentUnwind = ctx?.urgent !== false;
-      for (const item of plannedUnwinds) {
-        if (signal.aborted) break;
-        let unwindOk = true;
-        if (cmp(item.target, '0') > 0) {
-          const targetPos = this.store.getPosition(item.positionId);
-          const issue = targetPos ? this.hedger.accountIssue(targetPos) : '持仓记录缺失';
-          if (issue) {
-            if (targetPos) {
-              this.store.updatePosition({
-                ...targetPos,
-                status: 'attention',
-                attentionReason: `平仓后平空账户校验失败（严禁误平外部仓）：${issue}`,
-                updatedAt: this.now(),
-              });
-            }
-            this.scheduleHalt(`平仓后平空账户校验失败：${issue}`, 'security');
-            unwindOk = false;
-          } else {
-            const unwindRes = await this.hedger.unwindTo(
-              item.positionId,
-              item.target,
-              this.configState.config,
-              signal,
-              undefined,
-              urgentUnwind,
-            );
-            unwindOk = unwindRes.ok;
-          }
-        }
-        if (unwindOk && !signal.aborted) {
-          this.tryFinalizePosition(item.positionId, false);
-          if (!item.fullOnchainClosed) {
-            const afterPartial = this.store.getPosition(item.positionId);
-            if (afterPartial && afterPartial.status === 'unwinding') {
-              this.store.updatePosition({ ...afterPartial, status: 'hedged', updatedAt: this.now() });
-            }
-          }
-        }
-      }
+      await this.retrySaleUnwinds(signal, salePositions, ctx?.urgent !== false);
       return;
     }
 
@@ -10405,6 +10467,45 @@ export class ApyxFlashLoopEngine {
     return (entry - exit) * qty;
   }
 
+  /** 从本仓每次规范售出的分摊回溯总回款。归档过再转待核的旧仓可能已扣过本金。 */
+  private provedSaleCash(pos: FlashLoopPositionRecord): number | null {
+    let hash = pos.closeTxHash, closed = pos.closedCollateralApyRaw, proceeds = 0n, repaidBySales = 0n;
+    const seen = new Set<string>();
+    if (!rawAmount(closed) || BigInt(closed) <= 0n || !rawAmount(pos.repaidDebtUsdcRaw)) return null;
+    while (BigInt(closed) > 0n) {
+      if (!hash || seen.has(hash)) return null;
+      seen.add(hash);
+      const allocation = this.provedSale(pos, hash, closed)?.allocation;
+      if (!allocation || !rawAmount(allocation.proceeds) || !rawAmount(allocation.repaid)) return null;
+      proceeds += BigInt(allocation.proceeds);
+      repaidBySales += BigInt(allocation.repaid);
+      hash = allocation.previousHash;
+      closed = allocation.previousClosed;
+    }
+    const repaid = BigInt(pos.repaidDebtUsdcRaw);
+    return repaidBySales > repaid ? null : scaleBigInt(proceeds - repaid, this.activeMarketMeta().loanDecimals, 8);
+  }
+
+  private hasCompleteHedgeFills(pos: FlashLoopPositionRecord): boolean {
+    let opened = '0', unwound = '0', fees = 0;
+    for (const h of this.store.listHedgesByPosition(pos.id)) {
+      if (isZero(h.filledQty)) continue;
+      if (h.mode !== 'live' || !pos.binanceAccountKey || h.binanceAccountKey !== pos.binanceAccountKey
+        || !Number.isFinite(Number(h.avgPrice)) || !(Number(h.avgPrice) > 0) || h.feeUsd === null || !Number.isFinite(h.feeUsd) || h.feeUsd < 0) return false;
+      if (h.role === 'hedge') opened = add(opened, h.filledQty);
+      else unwound = add(unwound, h.filledQty);
+      fees += h.feeUsd;
+    }
+    return cmp(opened, pos.hedgeQty) === 0 && cmp(unwound, pos.unwoundHedgeQty) === 0 && Math.abs(fees - pos.hedgeFeeUsdc) < 0.0001;
+  }
+
+  private settledPnl(pos: FlashLoopPositionRecord, cash: number | null): number | null {
+    if (cash === null || this.store.getMeta(`external_short_archive:${pos.id}`) || !Number.isFinite(cash) || !Number.isFinite(pos.equityUsdc)
+      || !Number.isFinite(pos.hedgeFeeUsdc) || !isZero(pos.unwoundHedgeQty)
+      && ![pos.hedgeAvgPrice, pos.unwindAvgPrice].every(p => Number.isFinite(Number(p)) && Number(p) > 0)) return null;
+    return Math.round((cash - pos.equityUsdc + this.computeHedgePnlUsdc(pos) - pos.hedgeFeeUsdc) * 100) / 100;
+  }
+
   private tryFinalizePosition(positionId: string, forceShortOnly: boolean): void {
     const pos = this.store.getPosition(positionId);
     if (!pos || pos.status === 'closed' || pos.status === 'attention') return;
@@ -10420,11 +10521,9 @@ export class ApyxFlashLoopEngine {
       return;
     }
     if (shortClosed && onchainClosed) {
-      const hedgePnl = this.computeHedgePnlUsdc(pos);
-      const basePnl = pos.realizedPnlUsdc ?? 0;
       const finalPnl = forceShortOnly && pos.mode === 'observe'
-        ? Math.round((hedgePnl - pos.hedgeFeeUsdc) * 100) / 100
-        : Math.round((basePnl - pos.equityUsdc + hedgePnl - pos.hedgeFeeUsdc) * 100) / 100;
+        ? Math.round((this.computeHedgePnlUsdc(pos) - pos.hedgeFeeUsdc) * 100) / 100
+        : this.settledPnl(pos, pos.mode === 'observe' ? pos.realizedPnlUsdc ?? 0 : pos.closeTxHash ? this.provedSaleCash(pos) : pos.realizedPnlUsdc);
       const at = this.now();
       this.store.updatePosition({
         ...pos,
@@ -11031,10 +11130,11 @@ export class ApyxFlashLoopEngine {
           status: 'closed',
           closedAt: at,
           updatedAt: at,
-          ...(snapshot ? { realizedPnlUsdc: null } : {}),
+          ...(pos.mode === 'live' ? { realizedPnlUsdc: !snapshot && this.hasCompleteHedgeFills(pos) ? this.settledPnl(pos, this.provedSaleCash(pos)) : null } : {}),
           attentionReason: snapshot ? `人工核实归档：原账户 STRC 已全平；账面差额 ${sub(pos.hedgeQty, pos.unwoundHedgeQty)}，外部成交价待核。${note}`
             : note ? `人工核实归档：${note}` : '人工核实归档',
         });
+        this.store.setMeta(`late_open_sale:${pos.id}`, null);
         for (const h of pos.mode === 'observe' ? this.store.listHedgesByPosition(pos.id) : []) {
           if (h.status === 'inflight' || h.status === 'unknown') {
             this.store.updateHedge({
@@ -12240,14 +12340,14 @@ export class ApyxFlashLoopEngine {
       await this.recoverOnBoot(signal);
     } else if (this.hedger.configured() && this.hedger.activeInFlightCount() === 0 && this.now() >= this.nextHedgeRecheckAt) {
       this.nextHedgeRecheckAt = this.now() + UNSETTLED_HEDGE_RECHECK_MS;
-      this.rememberLegacySalesWithPendingOpens();
+      this.rememberSaleUnwinds();
       retrySales = true;
       if (this.store.listUnsettledHedges().some(h => h.mode === 'live')) await this.hedger.recoverUnsettledHedges(signal);
     }
     if (this.wallet) {
       await this.refreshWalletOnchainState(signal, false);
       await this.reconcilePendingTxs(signal);
-      if (retrySales) await this.retrySalesWithLateHedges(signal);
+      if (retrySales) await this.retrySaleUnwinds(signal);
       await this.retryPendingHedgingPositions(signal);
       await this.reconcileOnchainPositionConservation(signal);
       await this.runHealthFactorKeeper(signal);

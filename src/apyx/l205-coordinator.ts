@@ -15,6 +15,9 @@ import { hedgeAccountKey, sanitizeExecError } from './exec-types.ts';
 
 export type ApyxL205EngineId = 'cow' | 'flash_loop';
 
+/** 同账户其他仓位的已归属原单待核。获取终态后仍须重新执行全部发单检查。 */
+export class ApyxPeerOrderPendingError extends Error {}
+
 export interface ApyxL205KnownOrder {
   clientOrderId: string;
   remoteId: string | null;
@@ -60,6 +63,7 @@ export type ApyxL205DriftKind =
   | 'external_conflict'
   | 'exclusive_conflict'
   | 'participant_issue'
+  | 'peer_unsettled'
   | 'external_long'
   | 'external_short'
   | 'adl_deficit'
@@ -679,7 +683,7 @@ export class ApyxL205Coordinator {
       if (isPeer && blockOnPeerUnsettled && filteredUnsettled.length > 0) {
         return makeBlockedResult(
           accountKey,
-          'participant_issue',
+          filteredUnsettled.every(o => o.clientOrderId.trim()) ? 'peer_unsettled' : 'participant_issue',
           `同账户${ENGINE_LABELS[id]}仍有 ${filteredUnsettled.length} 笔未核清 STRC 委托（${filteredUnsettled[0]!.clientOrderId}）`,
           { byEngine, totalOwnNetShort, accountSnapshot: snapshot },
         );

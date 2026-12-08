@@ -2301,10 +2301,12 @@ test('升级旧 CoW 执行库只重开自动结仓遗留的实盘 STRC 差额，
   } finally { engine.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
-test('CoW 普通归档等待原卖单的最终证据，过期单的迟到收款按原仓认领一次', async t => {
-  for (const hasReport of [true, false]) await t.test(hasReport ? '有订单簿明细' : '按链上 Trade 独立记账', async () => {
+test('CoW 普通归档等待原卖单的最终证据，迟到收款按原仓认领一次', async t => {
+  const scenarios = [['expired', true], ['expired', false], ['open', false], ['canceling', false], ['attention', false]] as const;
+  for (const [status, hasReport] of scenarios) await t.test(`${status} ${hasReport ? '有订单簿明细' : '按链上 Trade 独立记账'}`, async () => {
     const dir = mkdtempSync(join(tmpdir(), 'apyx-dismiss-sell-proof-'));
-    const now = 1_800_000_000_000, cow = makeFakeCow();
+    let now = 1_800_000_000_000;
+    const cow = makeFakeCow();
     const rpc = { filledAmounts: new Map<string, bigint>(), trades: [] as ReturnType<typeof tradeLog>[] };
     const bn = makeFakeBinance({ now: () => now, shortQty: '0' });
     const engine = new ApyxExecEngine({ dataDir: dir, getMonitorSnapshot: () => makeSnapshot({ now }),
@@ -2315,18 +2317,24 @@ test('CoW 普通归档等待原卖单的最终证据，过期单的迟到收款�
       const pos = heldApxPosition('awaiting-sell', now);
       engine.store.insertPosition({ ...pos, status: 'attention', attentionReason: '已核对 STRC，等待现货', unwoundStrcQty: pos.hedgedStrcQty, unwindAvgPrice: '100' });
       recordProvenBuy(engine, pos.id, now);
-      const sold = 250n * 10n ** 18n, bought = 225_000_000n;
+      const sold = 250n * 10n ** 18n, bought = 200_000_000n;
       const sell = historicalCowOrder(TEST_ADDR, now / 1000 - 120, sold, bought, true);
       engine.store.insertCowOrder({ orderUid: sell.uid, owner: TEST_ADDR, mode: 'live', side: 'sell_apx', tierIndex: null, positionId: pos.id,
         binanceAccountKey: TEST_BINANCE_KEY, sellToken: sell.sellToken, buyToken: sell.buyToken, sellAmountRaw: sell.sellAmount, buyAmountRaw: sell.buyAmount,
         executedSellRaw: '0', executedBuyRaw: '0', accountedApxRaw: '0', limitPriceUsd: 0.9, anchorCrAtCreate: 0.99, discountPct: null,
-        validTo: sell.validTo, status: 'expired', createdAt: now - 300_000, updatedAt: now, cancelRequestedAt: null, error: null });
+        validTo: sell.validTo, status, createdAt: now - 300_000, updatedAt: now, cancelRequestedAt: null, error: null });
       await assert.rejects(engine.dismissPosition({ requestId: 'ordinary', positionId: pos.id }, 's1'), /退出卖单终局收付待核/);
       await assert.rejects(engine.dismissPosition({ requestId: 'no-audit', positionId: pos.id, force: true }, 's1'), { code: 'audit_note_required' });
       assert.equal(engine.store.getPosition(pos.id)?.status, 'attention');
       fillCowReport(sell);
       if (hasReport) cow.orders.set(sell.uid, sell);
       rpc.filledAmounts.set(sell.uid, sold);
+      if (status === 'attention') {
+        await engine.tick();
+        assert.equal(engine.store.getCowOrder(sell.uid)?.status, 'attention');
+        assert.equal(engine.store.getPosition(pos.id)?.exitUsdcRaw, '0');
+        now += 31_000;
+      }
       const tradeBlock = 25_000_000 - 12;
       rpc.trades.push(tradeLog(sell, '0x' + tradeBlock.toString(16), fakeBlockHash(tradeBlock)));
       await engine.recoverOnBoot(new AbortController().signal);
@@ -2335,8 +2343,15 @@ test('CoW 普通归档等待原卖单的最终证据，过期单的迟到收款�
       assert.equal(engine.store.getPosition(pos.id)?.apxSoldRaw, String(sold));
       assert.equal(engine.store.getPosition(pos.id)?.exitUsdcRaw, String(bought));
       assert.equal(engine.store.getPosition(pos.id)?.status, 'attention');
+      assert.equal(engine.store.getPosition(pos.id)?.attentionReason, '已核对 STRC，等待现货');
       assert.equal(engine.store.hasConfirmedSellTotal(engine.store.getPosition(pos.id)!), true);
       assert.deepEqual(bn.placed, []);
+      if (status === 'attention') {
+        await engine.dismissPosition({ positionId: pos.id, requestId: 'verified-dismiss' }, 's1');
+        assert.equal(engine.store.getPosition(pos.id)?.realizedPnlUsd, -25);
+        assert.equal(engine.store.sumTodayRealizedPnl(now, 'live'), -25);
+        return;
+      }
       engine.store.db.prepare('UPDATE apyx_cow_orders SET finalized_proof_version = NULL WHERE order_uid = ?').run(sell.uid);
       await engine.dismissPosition({ positionId: pos.id, requestId: 'explicit', force: true, note: '已离线核清原账户流水' }, 's1');
       assert.match(engine.store.getPosition(pos.id)?.attentionReason ?? '', /退出卖单终局收付待核.*已离线核清原账户流水/);
@@ -2421,6 +2436,104 @@ test('CoW 网络恢复后同进程按原号限频结清部分成交，已转人�
     assert.equal(engine.store.getPosition(pos.id)?.status, 'attention');
     assert.deepEqual(bn.placed, []);
   } finally { engine.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('同账户另一 CoW 仓的原单核清后，原进程按已证实的卖出数量平空一次', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'apyx-other-position-wait-'));
+  let now = 1_800_000_000_000, online = false;
+  const pos = heldApxPosition('sold', now), peer = heldApxPosition('peer', now - 1000);
+  const bn = makeFakeBinance({ now: () => now, shortQty: pos.hedgedStrcQty });
+  const engine = new ApyxExecEngine({ dataDir: dir, getMonitorSnapshot: () => makeSnapshot({ now }), binanceBinding: BINANCE_BINDING,
+    binance: { ...bn.connector, async query(_binding, order, opts) {
+      assert.equal(opts.remoteId, '499');
+      if (!online) throw new Error('暂不能核实原单');
+      return { clientOrderId: order.clientOrderId, remoteId: '499', symbol: order.symbol, side: order.side, quantity: order.quantity,
+        status: 'expired', terminal: true, filledQuantity: '0', averagePrice: null, updatedAt: now };
+    } }, cowClient: makeFakeCow().client, createRpcClient: () => makeFakeRpc({}), now: () => now, sleep: async () => {}, log: () => {} });
+  try {
+    engine.store.insertPosition({ ...peer, status: 'attention', hedgedStrcQty: '0', hedgeAvgPrice: null, attentionReason: '核对原单' });
+    recordProvenBuy(engine, peer.id, peer.openedAt);
+    engine.store.insertHedge({ clientOrderId: 'other-order', positionId: peer.id, binanceAccountKey: TEST_BINANCE_KEY, mode: 'live', role: 'hedge',
+      attempt: 1, symbol: 'STRCUSDT', side: 'sell', positionSide: 'short', reduceOnly: false, orderType: 'LIMIT_IOC', limitPrice: '100',
+      qty: '1', filledQty: '0', avgPrice: null, feeUsd: null, status: 'unknown', remoteId: '499', sentAt: now, ackAt: now, error: null });
+    engine.store.insertPosition({ ...pos, status: 'unwinding', apxSoldRaw: pos.apxQtyRaw, exitUsdcRaw: pos.entryUsdcRaw });
+    recordProvenBuy(engine, pos.id, now);
+    recordClaimedOrder(engine, pos.id, now, true, BigInt(pos.apxQtyRaw), BigInt(pos.entryUsdcRaw));
+    await engine.tick();
+    assert.equal(engine.store.getPosition(pos.id)?.status, 'unwinding');
+    assert.deepEqual(bn.placed, []);
+    online = true;
+    now += 29_000;
+    await engine.tick();
+    assert.deepEqual(bn.placed, []);
+    now += 1000;
+    await engine.tick();
+    assert.equal(engine.store.getPosition(pos.id)?.status, 'closed');
+    assert.deepEqual(bn.placed.map(o => [o.side, o.quantity]), [['buy', '3.9']]);
+    assert.equal(engine.store.getPosition(peer.id)?.status, 'attention');
+  } finally { engine.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('人工仅平空原单跨断线后记入末次成交和日亏，独立异常继续留在原仓', async t => {
+  for (const path of ['同进程', '旧版受理凭据', '独立异常'] as const) await t.test(path, async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'apyx-manual-close-ledger-'));
+    let now = 1_800_000_000_000, online = false;
+    const pos = heldApxPosition('short-only', now);
+    const state: Parameters<typeof makeFakeBinance>[0] = { now: () => now, shortQty: pos.hedgedStrcQty,
+      placeHook(order) {
+        state.shortQty = '2.9';
+        return { clientOrderId: order.clientOrderId, remoteId: '638', symbol: order.symbol, side: order.side, quantity: order.quantity,
+          status: 'partially-filled', filledQuantity: '1', averagePrice: '100', terminal: false, updatedAt: now };
+      } };
+    const bn = makeFakeBinance(state);
+    const open = () => new ApyxExecEngine({ dataDir: dir, getMonitorSnapshot: () => makeSnapshot({ now }), binanceBinding: BINANCE_BINDING,
+      binance: { ...bn.connector, async query(_binding, order, opts) {
+        assert.equal(opts.remoteId, '638');
+        if (!online) throw new Error('查询连接断开');
+        state.shortQty = '0';
+        return { clientOrderId: order.clientOrderId, remoteId: '638', symbol: order.symbol, side: order.side, quantity: order.quantity,
+          status: 'filled', terminal: true, filledQuantity: order.quantity, averagePrice: '101', updatedAt: now };
+      } }, cowClient: makeFakeCow().client, createRpcClient: () => makeFakeRpc({}), now: () => now, sleep: async () => {}, log: () => {} });
+    let engine = open();
+    try {
+      await engine.tick();
+      engine.store.insertPosition({ ...pos, apxSoldRaw: (250n * 10n ** 18n).toString(), exitUsdcRaw: '200000000' });
+      recordProvenBuy(engine, pos.id, now);
+      recordClaimedOrder(engine, pos.id, now, true, 250n * 10n ** 18n, 200_000_000n);
+      await engine.unwindPosition({ requestId: 'only', positionId: pos.id, forceCloseShortOnly: true }, 's1');
+      const pending = engine.store.getPosition(pos.id)!;
+      assert.match(pending.attentionReason ?? '', /有界核查未达终态/);
+      assert.equal(pending.unwoundStrcQty, '1');
+      assert.equal(pending.realizedPnlUsd, null);
+      if (path === '旧版受理凭据') {
+        engine.store.setMeta('manual_short_close:' + pos.id, null);
+        engine.store.setMeta('manual_close_pending_reason:' + pos.id, null);
+        engine.close();
+        engine = open();
+      } else if (path === '独立异常') {
+        engine.store.updatePosition({ ...pending, attentionReason: '另有钱包流水待核实' });
+        now += 30_000;
+        await engine.tick();
+        assert.equal(engine.store.getPosition(pos.id)?.attentionReason, '另有钱包流水待核实');
+      }
+      online = true;
+      now += 30_000;
+      await engine.tick();
+      const done = engine.store.getPosition(pos.id)!;
+      assert.equal(done.unwoundStrcQty, '3.9');
+      assert.equal(done.unwindAvgPrice, '101');
+      const pnl = Math.round((-25 - 3.9 - done.hedgeFeeUsd) * 100) / 100;
+      assert.equal(done.realizedPnlUsd, pnl);
+      assert.equal(engine.store.sumTodayRealizedPnl(now, 'live'), pnl);
+      assert.equal(done.status, path === '独立异常' ? 'attention' : 'closed');
+      if (path === '独立异常') assert.equal(done.attentionReason, '另有钱包流水待核实');
+      now += 86_400_000;
+      await engine.tick();
+      assert.equal(engine.store.getPosition(pos.id)?.closedAt, done.closedAt);
+      assert.equal(engine.store.sumTodayRealizedPnl(now, 'live'), 0);
+      assert.equal(bn.placed.length, 1);
+    } finally { engine.close(); rmSync(dir, { recursive: true, force: true }); }
+  });
 });
 
 test('CoW 最后一次查无和写入未创建之间收到同账户原号或部分成交，保留新证据', async t => {

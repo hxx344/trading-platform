@@ -2125,7 +2125,7 @@ test('#48 P2-1 回归：L205 协调器对已切走子账户的兄弟引擎仍核
     blockOnPeerUnsettled: true,
   });
   assert.equal(evalRes.status, 'blocked', 'P2-1：即使兄弟引擎已切至 ACC_B，其留在 ACC_A 的历史未结委托也绝不可漏检');
-  assert.equal(evalRes.driftKind, 'participant_issue');
+  assert.equal(evalRes.driftKind, 'peer_unsettled');
   assert.match(evalRes.reason ?? '', /fl-old-on-a/);
 
   // 2) commitActivation 在 allowConcurrentSameAccount=true 下必须二次复核兄弟引擎的 hasUnknownBinding

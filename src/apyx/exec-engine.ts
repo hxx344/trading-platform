@@ -22,7 +22,7 @@ import {
   COW_KNOWN_APP_DATA_HASHES, COW_MAX_BATCH_CANCEL, COW_MIN_TTL_SEC, encodeCowFilledAmountCall,
   hashCowOrderStruct, isKnownCowAppDataHash, packCowOrderUid, signCowCancellations, signCowOrder, signVaultCowOrder, unpackCowOrderUid,
 } from './cow-eip712.ts';
-import { ApyxExecStore, cowProofKey, cowRealizedPnlUsd, type CowBlockProof } from './exec-store.ts';
+import { ApyxExecStore, cowProofKey, cowRealizedPnlUsd, MANUAL_SHORT_CLOSE_REASON, type CowBlockProof } from './exec-store.ts';
 import { restoreCowProof, type CowProofProgress } from './cow-finality.ts';
 import {
   APYX_CRASH_RESUME_MAX_COUNT,
@@ -69,7 +69,7 @@ import {
   type ApyxWalletMode,
   type ConservativeAnchorResult,
 } from './exec-types.ts';
-import { ApyxStrcHedger, type ApyxStrcRulesView } from './hedger.ts';
+import { ApyxStrcHedger, UNSETTLED_HEDGE_RECHECK_MS, type ApyxStrcRulesView } from './hedger.ts';
 import { createKyberClient, type KyberClient } from './kyber-client.ts';
 import {
   ApyxKyberChannel,
@@ -229,8 +229,6 @@ const PROVISIONAL_MIN_CONFIRMATIONS = 2;
 const DRAIN_WAIT_MS = 4_000;
 const DRAIN_CANCEL_TIMEOUT_MS = 3_000;
 const URGENT_STRC_BOOK_TIMEOUT_MS = 2_000;
-const MANUAL_SHORT_CLOSE_REASON = '已请求仅平清 STRC 空单，须核清原委托和关联卖单；剩余空仓可再次人工平清';
-const UNSETTLED_HEDGE_RECHECK_MS = 30_000;
 const STRC_HISTORY_WINDOW_MS = 6 * 60_000;
 const WALLET_POLL_FAST_MS = 15_000;
 const WALLET_POLL_RUNNING_MS = 20_000;
@@ -539,6 +537,15 @@ function orderNotionalUsdc(order: ApyxCowOrderRecord): number {
 /** 处于临期接力窗内、且尚未发起撤单的正常 open 买单。 */
 export function isActiveProvisionalFill(order: ApyxCowOrderRecord): boolean {
   return order.provisionalState === 'provisional_hedging' || order.provisionalState === 'provisional_hedged';
+}
+
+function verifyStoredCowUid(order: ApyxCowOrderRecord): void {
+  const matched = COW_KNOWN_APP_DATA_HASHES.some(appDataHash => {
+    const digest = computeCowOrderDigest(hashCowOrderStruct({ sellToken: order.sellToken, buyToken: order.buyToken, receiver: order.owner,
+      sellAmount: BigInt(order.sellAmountRaw), buyAmount: BigInt(order.buyAmountRaw), validTo: order.validTo, appDataHash }));
+    return packCowOrderUid(digest, order.owner, order.validTo) === order.orderUid;
+  });
+  if (!matched) throw new Error('本地签名条款无法还原 UID');
 }
 
 /** 统一撤单口径：活跃 2 确认预对冲态不可撤；仅未过期活单可撤，已过期则不再白烧 EOA 配额或 Vault Gas。 */
@@ -1949,9 +1956,12 @@ export class ApyxExecEngine {
             throw new ContractError(409, 'binance_missing', '未配置 Binance 执行账户，无法平清 STRC 空单');
           }
           // 在首次 Binance 写入前记录人工决定。断电后的原单仍查证，余额留给人工续平，原有异常原因保留。
-          if (latestPos.status === 'hedged' || latestPos.status === 'unwinding') {
-            this.store.updatePosition({ ...latestPos, status: 'attention', attentionReason: MANUAL_SHORT_CLOSE_REASON, updatedAt: this.now() });
-          }
+          this.store.tx(() => {
+            this.store.rememberManualShortClose(latestPos);
+            if (latestPos.status === 'hedged' || latestPos.status === 'unwinding') {
+              this.store.updatePosition({ ...latestPos, status: 'attention', attentionReason: MANUAL_SHORT_CLOSE_REASON, updatedAt: this.now() });
+            }
+          });
           if (cmp(netShort, '0') > 0) {
             // 一旦进入交易所下单阶段即标为已受理，即使减仓部分完成或转 attention 也绝不落盘 rejected（L204）
             markDispatched();
@@ -2112,6 +2122,8 @@ export class ApyxExecEngine {
         this.store.updatePosition({
           ...pos,
           status: 'closed',
+          realizedPnlUsd: pos.realizedPnlUsd ?? (!hasPendingRisk && this.store.positionFillState(pos) === 'verified'
+            && (pos.mode !== 'live' || this.store.hasConfirmedSellTotal(pos)) ? cowRealizedPnlUsd(pos) : null),
           closedAt: pos.closedAt ?? at,
           updatedAt: at,
           attentionReason,
@@ -3602,6 +3614,13 @@ export class ApyxExecEngine {
     } else if (this.hedger.configured() && this.hedger.activeInFlightCount() === 0 && tickNow >= this.nextHedgeRecheckAt) {
       this.nextHedgeRecheckAt = tickNow + UNSETTLED_HEDGE_RECHECK_MS;
       if (this.store.listUnsettledHedges().some(h => h.mode === 'live')) await this.hedger.recoverUnsettledHedges(signal);
+      for (const pos of this.store.listActivePositions('live')) {
+        if (signal.aborted || this.closed) return;
+        if (pos.status === 'attention' && this.store.hasManualShortClose(pos)) this.tryFinalizePosition(pos.id, true);
+        else if (this.store.getMeta('strc_peer_wait:' + pos.id) && (pos.status === 'hedging' || pos.status === 'unwinding' || pos.status === 'hedged')) {
+          await this.recoverConfirmedExposure(pos, signal);
+        }
+      }
       if (signal.aborted || this.closed) return;
     }
 
@@ -4141,6 +4160,18 @@ export class ApyxExecEngine {
       if (epoch !== this.walletEpoch) return;
       await this.retryUidOnlyCowCancels(signal);
       if (epoch !== this.walletEpoch || signal.aborted) return;
+      // 旧版只在仓位说明或已受理命令的哈希中保留人工决定。只接受能重建原请求的凭据。
+      for (const pos of this.store.listActivePositions('live')) {
+        if (pos.status !== 'attention' || this.store.hasManualShortClose(pos) || this.store.getMeta('manual_short_close:' + pos.id)) continue;
+        const proven = this.store.acceptedPositionUnwinds(pos.id).some(rec => [undefined, null, rec.session_id].some(expectedSessionId =>
+          hashPayload('unwind', { requestId: rec.request_id, positionId: pos.id, expectedSessionId, forceCloseShortOnly: true }) === rec.payload_hash));
+        if (!proven || this.hedger.positionExecutionIssue(pos)) continue;
+        this.store.rememberManualShortClose(pos);
+        const pending = this.store.listUnsettledHedges().some(h => h.positionId === pos.id && h.binanceAccountKey === pos.binanceAccountKey
+          && h.role === 'unwind' && h.side === 'buy' && h.reduceOnly && h.symbol === APYX_HEDGE_SYMBOL
+          && ['', '（曾观测到活动挂单）'].some(detail => pos.attentionReason === `Binance 委托 ${h.clientOrderId} 有界核查未达终态${detail}，请人工核对`));
+        if (pending) this.store.setMeta('manual_close_pending_reason:' + pos.id, pos.attentionReason);
+      }
       const hedgeRec = await this.hedger.recoverUnsettledHedges(signal);
       this.nextHedgeRecheckAt = this.now() + UNSETTLED_HEDGE_RECHECK_MS;
       if (epoch !== this.walletEpoch) return;
@@ -4453,14 +4484,7 @@ export class ApyxExecEngine {
     for (const order of this.store.unverifiedArchivedCowOrders(8)) {
       if (signal.aborted || epoch !== this.walletEpoch) return;
       try {
-        const matched = COW_KNOWN_APP_DATA_HASHES.some(appDataHash => {
-          const digest = computeCowOrderDigest(hashCowOrderStruct({
-            sellToken: order.sellToken, buyToken: order.buyToken, receiver: order.owner, sellAmount: BigInt(order.sellAmountRaw),
-            buyAmount: BigInt(order.buyAmountRaw), validTo: order.validTo, appDataHash,
-          }));
-          return packCowOrderUid(digest, order.owner, order.validTo) === order.orderUid;
-        });
-        if (!matched) throw new Error('旧库签名条款无法还原 UID');
+        verifyStoredCowUid(order);
       } catch (error) {
         await this.markCowAttention(order, sanitizeExecError(error));
         continue;
@@ -4571,7 +4595,7 @@ export class ApyxExecEngine {
     for (const snapshot of activeLive) {
       if (signal.aborted) break;
       const pos = this.store.positionForExecution(snapshot.id);
-      if (pos?.status === 'attention' && pos.attentionReason === MANUAL_SHORT_CLOSE_REASON) this.tryFinalizePosition(pos.id, true);
+      if (pos?.status === 'attention' && this.store.hasManualShortClose(pos)) this.tryFinalizePosition(pos.id, true);
       if (!pos || pos.status === 'attention' || pos.status === 'closed') continue;
       if (pos.venue === 'kyber' && !kyberHedgeBindingMatches(pos, this.vaultAddress(), hedgeAccountKey(this.binanceBinding))) continue;
       // 旧版人工仅平空没有写下意图。实平已超出终局卖出比例且没有预平空时，剩余现货和空仓须交由人工核实。
@@ -4711,24 +4735,30 @@ export class ApyxExecEngine {
         if (adlHaltReason) await this.triggerHalt(adlHaltReason);
         continue;
       }
-      if (!await this.checkPositionForExecution(pos)) continue;
-      if (pos.status === 'hedging') {
-        await this.enqueuePositionWork(pos.id, async () => {
-          const latestBefore = this.store.positionForExecution(pos.id);
-          if (!latestBefore || latestBefore.status !== 'hedging') return;
-          const res = await this.hedger.hedgePosition(latestBefore.id, this.configState.config, signal);
-          const latest = this.store.getPosition(pos.id);
-          if (res.ok && latest && latest.status === 'hedging') {
-            this.store.updatePosition({ ...latest, status: 'hedged', updatedAt: this.now() });
-            this.onAlert?.(
-              'apyx-progress',
-              `【Apyx 重启续对冲完成】持仓 ${pos.id.slice(0, 8)} 已补齐 STRCUSDT 对冲（累计空单 ${latest.hedgedStrcQty}）`,
-            );
-          }
-        });
-      } else if ((pos.status === 'unwinding' || pos.status === 'hedged') && BigInt(pos.apxSoldRaw) > 0n) {
-        await this.unwindAfterSellFill(pos, signal);
-      }
+      await this.recoverConfirmedExposure(pos, signal);
+    }
+  }
+
+  private async recoverConfirmedExposure(pos: ApyxPositionRecord, signal: AbortSignal): Promise<void> {
+    if (this.store.hasManualShortClose(pos) || (pos.venue === 'kyber' && !kyberHedgeBindingMatches(pos, this.vaultAddress(), hedgeAccountKey(this.binanceBinding)))
+        || (this.tradingAddress() !== null && pos.tradingAddress && this.tradingAddress() !== pos.tradingAddress.toLowerCase())
+        || !await this.checkPositionForExecution(pos)) return;
+    if (pos.status === 'hedging') {
+      await this.enqueuePositionWork(pos.id, async () => {
+        const latestBefore = this.store.positionForExecution(pos.id);
+        if (!latestBefore || latestBefore.status !== 'hedging') return;
+        const res = await this.hedger.hedgePosition(latestBefore.id, this.configState.config, signal);
+        const latest = this.store.getPosition(pos.id);
+        if (res.ok && latest && latest.status === 'hedging') {
+          this.store.updatePosition({ ...latest, status: 'hedged', updatedAt: this.now() });
+          this.onAlert?.(
+            'apyx-progress',
+            `【Apyx 重启续对冲完成】持仓 ${pos.id.slice(0, 8)} 已补齐 STRCUSDT 对冲（累计空单 ${latest.hedgedStrcQty}）`,
+          );
+        }
+      });
+    } else if ((pos.status === 'unwinding' || pos.status === 'hedged') && BigInt(pos.apxSoldRaw) > 0n) {
+      await this.unwindAfterSellFill(pos, signal);
     }
   }
 
@@ -5941,7 +5971,9 @@ export class ApyxExecEngine {
     snap: ApyxSnapshotView,
     signal: AbortSignal,
   ): Promise<{ hadAnyLiveFill: boolean; filledBuyTiers: Set<number>; erroredBuyTiers: Set<number> }> {
+    const owner = this.tradingAddress();
     const tracking = this.store.listTrackingCowOrders();
+    if (owner) tracking.push(...this.store.attentionExitOrders(owner));
     const epoch = this.walletEpoch;
     if (this.lastFinalizingPollEpoch !== epoch) {
       this.lastFinalizingPollEpoch = epoch;
@@ -5965,8 +5997,8 @@ export class ApyxExecEngine {
     const throttledUids = new Set<string>();
     for (const order of orderedTracking) {
       if (order.mode !== 'live') continue;
-      const isThrottledFinalizingTail = isFinalizingRolloverTail(order, nowSec)
-        && nowSec >= order.validTo + COW_EXPIRE_CHAIN_GRACE_SEC;
+      const isThrottledFinalizingTail = order.status === 'attention' || (isFinalizingRolloverTail(order, nowSec)
+        && nowSec >= order.validTo + COW_EXPIRE_CHAIN_GRACE_SEC);
       if (isThrottledFinalizingTail) {
         const lastPoll = this.lastFinalizingPollAt.get(order.orderUid);
         if (lastPoll !== undefined && nowMs >= lastPoll && nowMs - lastPoll < FINALIZING_TAIL_POLL_INTERVAL_MS) {
@@ -5975,7 +6007,7 @@ export class ApyxExecEngine {
         }
         this.lastFinalizingPollAt.set(order.orderUid, nowMs);
       }
-      liveToFetch.push(order);
+      if (order.status !== 'attention') liveToFetch.push(order);
     }
     const prefetched = liveToFetch.length > 1
       ? await this.prefetchRemoteCowOrders(liveToFetch, signal, epoch)
@@ -6012,6 +6044,10 @@ export class ApyxExecEngine {
         }
       };
       try {
+        if (order.status === 'attention') {
+          recordFill(await this.reconcileCowWithoutDetails(order, signal, '重新核对原卖单的最终收付'));
+          continue;
+        }
         const cached = prefetched?.get(order.orderUid);
         let remote: CowRemoteOrder | null;
         if (cached) {
@@ -6067,7 +6103,7 @@ export class ApyxExecEngine {
           const hasPersistedProvisional = isActiveProvisionalFill(order)
             && order.provisionalSellRaw != null
             && order.provisionalBuyRaw != null;
-          if (hasPersistedProvisional) {
+          if (hasPersistedProvisional || this.isExitForAttention(order)) {
             const promo = await this.reconcileCowWithoutDetails(
               order,
               signal,
@@ -6517,7 +6553,9 @@ export class ApyxExecEngine {
     const nowSec = Math.floor(nowMs / 1000);
     const afterGrace = nowSec >= local.validTo + COW_EXPIRE_CHAIN_GRACE_SEC;
     const tracking = isTrackingCowStatus(local.status);
-    if (local.status === 'attention' || (!tracking && !hasReportedCowFill(remote))) return NO_COW_FILL;
+    if (local.status === 'attention') return this.isExitForAttention(local)
+      ? await this.reconcileCowWithoutDetails(local, signal, '重新核对原卖单的最终收付', chainFill) : NO_COW_FILL;
+    if (!tracking && !hasReportedCowFill(remote)) return NO_COW_FILL;
     const sold = BigInt(remote.executedSellAmount);
     const bought = BigInt(remote.executedBuyAmount);
     // 重启时订单簿可能仍返回重组前的盈余。已经认领的最终 Trade 不能被迟到的回报覆盖。
@@ -6568,7 +6606,7 @@ export class ApyxExecEngine {
         return NO_COW_FILL;
       }
       if (fill.amount > 0n && fill.amount !== COW_INVALIDATED_FILLED_AMOUNT
-          && (isActiveProvisionalFill(local) || this.isArchivedExitForAttention(local))) {
+          && (isActiveProvisionalFill(local) || this.isExitForAttention(local))) {
         return await this.reconcileCowWithoutDetails(local, signal, '核对原单的最终收付', fill);
       }
       if (!await this.verifyCowAmounts(local, fill, sold, bought, signal) || fill.walletEpoch !== this.walletEpoch || signal.aborted) return NO_COW_FILL;
@@ -6697,10 +6735,9 @@ export class ApyxExecEngine {
     }
   }
 
-  private isArchivedExitForAttention(order: ApyxCowOrderRecord): boolean {
+  private isExitForAttention(order: ApyxCowOrderRecord): boolean {
     return order.side === 'sell_apx' && order.positionId !== null && order.provisionalState === null
       && this.tradingAddress() === order.owner.toLowerCase() && this.walletMode() === order.walletMode
-      && (!isTrackingCowStatus(order.status) || this.store.wasArchivedCowOrder(order.orderUid))
       && this.store.getPosition(order.positionId)?.status === 'attention';
   }
 
@@ -6716,9 +6753,11 @@ export class ApyxExecEngine {
     const invalidated = fill.amount === COW_INVALIDATED_FILLED_AMOUNT;
     // 同一 FOK 可在重组后以不同盈余结算。最终收付由规范 Trade 决定，预确认数量仅用于核对原仓与已有对冲。
     const provisional = isActiveProvisionalFill(current) && current.provisionalSellRaw != null && current.provisionalBuyRaw != null;
-    if (!invalidated && fill.amount > 0n && (provisional || this.isArchivedExitForAttention(current))) {
+    if (current.status === 'attention' && (invalidated || fill.amount === 0n || !this.isExitForAttention(current))) return NO_COW_FILL;
+    if (!invalidated && fill.amount > 0n && (provisional || this.isExitForAttention(current))) {
       let trade;
       try {
+        if (!provisional) verifyStoredCowUid(current);
         if (!this.wallet) throw new Error('未配置主网 RPC');
         const rpc = this.rpcForWallet(this.wallet, signal);
         trade = await this.withCowProof(current.orderUid, 'trade', progress => readFinalizedCowTrade(rpc, fill, current, progress));
@@ -6733,17 +6772,19 @@ export class ApyxExecEngine {
         return NO_COW_FILL;
       }
       const latest = this.store.getCowOrder(current.orderUid);
-      if (!latest || latest.status === 'attention') return NO_COW_FILL;
+      if (!latest) return NO_COW_FILL;
       if (latest.status === 'filled' && sold === BigInt(latest.executedSellRaw) && bought === BigInt(latest.executedBuyRaw)) {
         return NO_COW_FILL;
       }
-      if (this.isArchivedExitForAttention(latest)) {
-        const pos = this.store.claimArchivedExitForAttention({ orderUid: latest.orderUid, executedSellRaw: sold.toString(),
+      if (this.isExitForAttention(latest)) {
+        const pos = this.store.claimExitForAttention({ orderUid: latest.orderUid, executedSellRaw: sold.toString(),
           executedBuyRaw: bought.toString(), updatedAt: this.now(), finalized: fill });
         if (pos) {
           this.tryFinalizePosition(pos.id, true);
           return { isLiveFill: true, buyUsdcRaw: 0n, blockNumber: fill.number };
         }
+        await this.markCowAttention(latest, '最终 Trade 与原仓累计或账户不一致，保留原账');
+        return NO_COW_FILL;
       }
       const orphan = latest.side === 'buy_apx' ? latest.tierIndex === null : latest.positionId === null;
       if (!isTrackingCowStatus(latest.status) || orphan || this.store.wasArchivedCowOrder(latest.orderUid)
@@ -6813,7 +6854,7 @@ export class ApyxExecEngine {
   ): Promise<void> {
     const adlHaltReason = await this.enqueuePositionWork(pos.id, async (): Promise<string | null> => {
       const latest = this.store.getPosition(pos.id);
-      if (latest?.status === 'attention' && latest.attentionReason === MANUAL_SHORT_CLOSE_REASON) this.tryFinalizePosition(pos.id, true);
+      if (latest?.status === 'attention' && this.store.hasManualShortClose(latest)) this.tryFinalizePosition(pos.id, true);
       if (!latest || latest.status === 'closed' || latest.status === 'attention') return null;
       let adlDetected = false;
       let adlDeficit = '0';
@@ -6849,7 +6890,7 @@ export class ApyxExecEngine {
 
   private tryFinalizePosition(positionId: string, forceClose: boolean): void {
     const pos = this.store.getPosition(positionId);
-    if (!pos || pos.status === 'closed' || (pos.status === 'attention' && (!forceClose || pos.attentionReason !== MANUAL_SHORT_CLOSE_REASON))) return;
+    if (!pos || pos.status === 'closed' || (pos.status === 'attention' && (!forceClose || !this.store.hasManualShortClose(pos)))) return;
     if (this.store.listUnsettledHedges().some(h => h.positionId === positionId)) return;
     if (this.store.hasUnsettledExitOrder(pos)) return;
     // P0-3：无论是否 forceClose，只要该仓仍存在未终局 provisional_hedging/provisional_hedged 买单或卖单，禁止提前标为 closed
@@ -6866,7 +6907,8 @@ export class ApyxExecEngine {
       }
       return;
     }
-    if (this.store.positionFillState(pos) !== 'verified') return;
+    if (this.store.positionFillState(pos) !== 'verified' || (pos.status === 'attention' && (this.store.hasRevertedFillForPosition(pos.id) || this.hedger.positionExecutionIssue(pos)
+        || (this.tradingAddress() !== null && (this.tradingAddress() !== pos.tradingAddress?.toLowerCase() || this.walletMode() !== pos.walletMode))))) return;
     const realizedPnl = cowRealizedPnlUsd(pos);
     if (realizedPnl === null || (pos.mode === 'live' && !this.store.hasConfirmedSellTotal(pos))) {
       const reason = '累计已卖数量、实收 USDC 或成本与原仓位的已认领卖单不一致，须人工核对';
@@ -6876,12 +6918,18 @@ export class ApyxExecEngine {
     }
 
     const at = this.now();
+    if (pos.status === 'attention' && !this.store.canArchiveManualShortClose(pos)) {
+      if (pos.realizedPnlUsd !== realizedPnl || pos.closedAt === null) this.store.updatePosition({
+        ...pos, realizedPnlUsd: realizedPnl, closedAt: pos.closedAt ?? at, updatedAt: at,
+      });
+      return;
+    }
     this.store.updatePosition({
       ...pos,
       status: 'closed',
       attentionReason: null,
       realizedPnlUsd: realizedPnl,
-      closedAt: at,
+      closedAt: pos.closedAt ?? at,
       updatedAt: at,
     });
     this.onAlert?.(

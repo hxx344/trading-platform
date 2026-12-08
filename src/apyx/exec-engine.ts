@@ -251,6 +251,13 @@ const APY_LOWER = lower(APYX_CONTRACTS.apyUsd);
 const SETTLEMENT_LOWER = lower(COW_CONTRACTS.settlement);
 const APY_COW_TIER_INDEX_OFFSET = 100;
 
+function automaticExitTargetRatio(config: ApyxExecConfig, pos: ApyxPositionRecord, snap: ApyxSnapshotView, nowMs: number): number {
+  const netCarry = computeNetCarryDailyBps({ strcFundingAnnualized: snap.strc.fundingAnnualized, hedgeRatio: pos.hedgeRatio });
+  const heldDays = Math.max(0, (nowMs - pos.openedAt) / 86_400_000);
+  const discount = netCarry !== null && netCarry > 0 ? Math.min(0.015, netCarry / 10_000 * heldDays) : 0;
+  return Math.max(0.95, config.exitTargetRatio - discount);
+}
+
 function curveSpotPriceForAsset(snap: ApyxSnapshotView, baseAsset: ApyxBaseAsset, direction: 'sell' | 'buy'): number | null {
   if (baseAsset === 'apyUSD') {
     const leg1 = direction === 'sell' ? snap.curves.apyApx.spotSellPrice : snap.curves.apyApx.spotBuyPrice;
@@ -6792,22 +6799,14 @@ export class ApyxExecEngine {
       const liveStrcReady = pos.mode !== 'live' || strcLive.fresh;
       // S5 + P1-2：computeNetCarryDailyBps 返回「日净成本 bps」（正值=做空付资费/负 carry，负值=做空收资费/正 carry）；
       // 仅在负 carry（netCarryDailyBps > 0，持仓持续付资费失血）时随持有天数平滑下调退出目标，正 carry 时不提前折价卖出
-      const netCarryDailyBps = computeNetCarryDailyBps({
-        strcFundingAnnualized: snap.strc.fundingAnnualized,
-        hedgeRatio: pos.hedgeRatio,
-      });
-      const holdDays = Math.max(0, (nowMs - pos.openedAt) / 86_400_000);
-      const carryAdjust = netCarryDailyBps !== null && netCarryDailyBps > 0
-        ? Math.min(0.015, (netCarryDailyBps / 10_000) * holdDays)
-        : 0;
-      const effectiveExitTargetRatio = Math.max(0.95, cfg.exitTargetRatio - carryAdjust);
+      const effectiveExitTargetRatio = automaticExitTargetRatio(cfg, pos, snap, nowMs);
       const targetReached = anchorReady && targetAnchorNav !== null && targetAnchorNav > 0 && liveStrcReady
         && (curveSell / targetAnchorNav) >= effectiveExitTargetRatio;
 
       // 非紧急退场（含 unwinding 续挂）严格要求保守锚与实盘 Binance 盘口均就绪，否则 fail-closed 等待恢复；超时强平不受此限（L084）
       if (timedOut || (anchorReady && targetAnchorNav !== null && liveStrcReady && (pos.status === 'unwinding' || targetReached))) {
         try {
-          await this.submitExitSellOrderForPosition(pos.id, timedOut, signal, undefined, effectiveExitTargetRatio);
+          await this.submitExitSellOrderForPosition(pos.id, timedOut, signal, undefined, cfg);
         } catch (error) {
           this.log(`持仓 ${pos.id.slice(0, 8)} 自动挂退出卖单失败：${sanitizeExecError(error)}`);
         }
@@ -6853,7 +6852,7 @@ export class ApyxExecEngine {
     urgent: boolean,
     signal: AbortSignal,
     markDispatched?: () => void,
-    exitTargetRatioOverride?: number,
+    automaticConfig?: ApyxExecConfig,
   ): Promise<void> {
     return this.enqueuePositionWork(positionId, async () => {
       const initialPos = this.store.positionForExecution(positionId);
@@ -6935,7 +6934,8 @@ export class ApyxExecEngine {
         const posAsset: ApyxBaseAsset = pos.baseAsset ?? 'apxUSD';
         const isApyPos = posAsset === 'apyUSD';
         const posCurveSell = curveSpotPriceForAsset(snap, posAsset, 'sell');
-        const targetRatio = exitTargetRatioOverride ?? latestCfg.exitTargetRatio;
+        if (automaticConfig && (automaticConfig !== latestCfg || (urgent && nowMs - pos.openedAt < latestCfg.maxHoldHours * 3_600_000))) return;
+        const targetRatio = automaticConfig ? automaticExitTargetRatio(latestCfg, pos, snap, nowMs) : latestCfg.exitTargetRatio;
         const pricing = computeExitSellPricing({
           curveSellPrice: posCurveSell,
           urgent,
@@ -7195,7 +7195,8 @@ export class ApyxExecEngine {
         strcLive.source === 'binance_connector',
       );
       const posCurveSell = curveSpotPriceForAsset(snap, posAsset, 'sell');
-      const targetRatio = exitTargetRatioOverride ?? latestCfg.exitTargetRatio;
+      if (automaticConfig && (automaticConfig !== latestCfg || (urgent && nowMs - posAfterQuote.openedAt < latestCfg.maxHoldHours * 3_600_000))) return;
+      const targetRatio = automaticConfig ? automaticExitTargetRatio(latestCfg, posAfterQuote, snap, nowMs) : latestCfg.exitTargetRatio;
       const pricing = computeExitSellPricing({
         curveSellPrice: posCurveSell,
         urgent,

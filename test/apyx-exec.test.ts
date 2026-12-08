@@ -1318,6 +1318,51 @@ test('CoW 退出报价期间金库暂停或链头过期时保留持仓，恢复�
   }
 });
 
+test('CoW 自动退出在报价返回后重验策略目标、到期条件和资金费率', async t => {
+  for (const change of ['target', 'timeout', 'funding'] as const) await t.test(change, async () => {
+    const now = 1_800_000_000_000;
+    const dir = mkdtempSync(join(tmpdir(), 'apyx-cow-exit-revision-'));
+    const world = await createVmVaultWorld({ ownerAddr: OTHER_ADDR, operatorAddr: TEST_ADDR, nowSec: now / 1000,
+      guardConfig: { ...DEFAULT_VAULT_GUARD_CONFIG, allowSellOrders: true, minSellPrice: 90_000_000n } });
+    const cow = makeFakeCow();
+    const bn = makeFakeBinance({ now: () => now, bid: '99.99', ask: '100.01', shortQty: '3.9' });
+    let fundingAnnualized = change === 'funding' ? -0.365 : 0;
+    const engine = new ApyxExecEngine({ dataDir: dir, getMonitorSnapshot: () => {
+      const snap = makeSnapshot({ now, cappedCr: 0.99, strcOracleUsd: 100, strcMark: 100,
+        curveSell: change === 'target' ? 0.98 : change === 'timeout' ? 0.95 : 0.964, curveBuy: 0.999 });
+      return { ...snap, strc: { ...snap.strc, fundingAnnualized } };
+    }, binance: bn.connector, binanceBinding: BINANCE_BINDING, cowClient: cow.client, createRpcClient: () => world.rpc,
+    now: () => now, sleep: async () => {}, log: () => {} });
+    try {
+      await engine.setupWallet({ ...world.binding, operatorPrivateKey: TEST_PK });
+      const pos = { ...heldApxPosition(`quote-${change}`, now - (change === 'timeout' ? 80 : 48) * 3_600_000),
+        walletMode: 'vault' as const, tradingAddress: world.vaultAddress, vaultAddress: world.vaultAddress };
+      engine.store.insertPosition(pos);
+      recordProvenBuy(engine, pos.id, pos.openedAt);
+      await world.mintApxToVault(BigInt(pos.apxQtyRaw));
+      await engine.start({ requestId: 'start-quote-revision', mode: 'live', expectedRevision: 1,
+        confirmWallet: world.vaultAddress, confirmBinanceAccount: BINANCE_BINDING.accountId }, 's1');
+      let sellQuotes = 0;
+      cow.client.getQuote = async req => {
+        if (req.sellToken.toLowerCase() !== APYX_CONTRACTS.apxUsd.toLowerCase()) return null;
+        sellQuotes++;
+        if (change === 'funding') fundingAnnualized = 0.365;
+        else await engine.saveConfig({ requestId: 'adjust-exit', expectedRevision: 1, config: { ...DEFAULT_APYX_EXEC_CONFIG,
+          ...(change === 'target' ? { exitTargetRatio: 1 } : { maxHoldHours: 120 }) } }, 's1');
+        return null;
+      };
+      await engine.tick();
+      assert.equal(sellQuotes, 1);
+      assert.equal(engine.store.getPosition(pos.id)?.status, 'hedged');
+      assert.equal(engine.store.listTrackingCowOrders('live').some(o => o.side === 'sell_apx'), false);
+      assert.equal([...cow.orders.values()].some(o => o.sellToken.toLowerCase() === APYX_CONTRACTS.apxUsd.toLowerCase()), false);
+    } finally {
+      await engine.drain();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
 test('CoW 的 apyUSD 买卖孤儿单按原币种和原始数量归入异常仓', () => {
   const dir = mkdtempSync(join(tmpdir(), 'apyx-cow-asset-recovery-'));
   let store = ApyxExecStore.openInDir(dir);

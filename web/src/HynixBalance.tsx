@@ -4,7 +4,7 @@ import { api, writeTradeRequest } from './api.ts';
 import { useDialogGuard } from './AppDialog.tsx';
 import { clock, label } from './labels.ts';
 import type { Account } from './types.ts';
-import { LEVEL_LABEL, LEVEL_TONE, METHOD_LABEL, balanceAlertBody, balanceAlertConfirmText, contractName, effectiveAlertEnabled, followsServer, legParts, netText, percent2, rebalanceConfirmText, rebalanceIntent, sameSettings, settingsFormError, sideName, suggestionText, suggestionUsable, usdt2, venueLabel, type AlertOverride, type SettingsForm } from './hynix-balance.ts';
+import { LEVEL_LABEL, LEVEL_TONE, METHOD_LABEL, balanceAlertBody, balanceAlertConfirmText, contractName, crossOffsetSummary, effectiveAlertEnabled, followsServer, legParts, netText, percent2, rebalanceConfirmText, rebalanceIntent, sameSettings, settingsFormError, sideName, suggestionText, suggestionUsable, usdt2, venueLabel, type AlertOverride, type SettingsForm } from './hynix-balance.ts';
 import type { HynixBalanceLeg, HynixBalanceRow, HynixBalanceSettings, HynixBalanceView, HynixRebalancePreview, OilConfirmResult, OilJob, RebalanceMethod } from './oil-types.ts';
 import { ACCOUNT_MODE, JOB_STATUS, errorText, operation } from './trading-shared.tsx';
 import { acceptedJobText, executeOrderConfirm, leaveOrderPreview } from './order-confirm.ts';
@@ -34,14 +34,15 @@ function BalanceRowView({ row, locked, pending, onRebalance }: { row: HynixBalan
   const venue = venueLabel(row.venue);
   const at = <small>持仓 {clock(row.positionsAt)} · 盘口 {clock(row.quotesAt)}</small>;
   const head = <th scope="row"><strong>{venue}</strong>{row.status === 'unavailable' ? null : at}</th>;
+  const crossText = row.status === 'unavailable' ? null : crossOffsetSummary(row.crossOffsets);
   if (row.status === 'unavailable') return <tr data-hynix-balance={row.venue}>{head}<td data-label="多头腿">—</td><td data-label="空头腿">—</td><td data-label="净敞口">—</td><td data-label="占比">—</td>
     <td data-label="状态"><Level row={row} /></td><td data-label="建议"><span className="execution-warning spread-error">{row.reason}</span></td></tr>;
   if (row.status === 'none') return <tr data-hynix-balance={row.venue}>{head}<td data-label="多头腿">—</td><td data-label="空头腿">—</td><td data-label="净敞口">—</td><td data-label="占比">—</td>
-    <td data-label="状态"><Level row={row} /></td><td data-label="建议">没有海力士持仓</td></tr>;
+    <td data-label="状态"><Level row={row} /></td><td data-label="建议">{crossText ? <span><span>已跨所对冲，无单所敞口</span><small>{crossText}</small></span> : '没有海力士持仓'}</td></tr>;
   if (row.status === 'unpaired') return <tr data-hynix-balance={row.venue}>{head}
     <LegCell heading="多头腿" legs={row.legs.filter(item => item.side === 'long')} /><LegCell heading="空头腿" legs={row.legs.filter(item => item.side === 'short')} />
     <td data-label="净敞口">—</td><td data-label="占比">—</td><td data-label="状态"><Level row={row} /></td>
-    <td data-label="建议"><span><span className="execution-warning spread-error">{row.reason}</span><small>两腿不成对，不提供调平；请先人工处理</small></span></td></tr>;
+    <td data-label="建议"><span><span className="execution-warning spread-error">{row.reason}</span>{crossText ? <small>{crossText}</small> : null}<small>两腿不成对，不提供调平；请先人工处理</small></span></td></tr>;
   const methods: RebalanceMethod[] = ['reduce', 'add'];
   const button = (method: RebalanceMethod): ReactNode => {
     const usable = suggestionUsable(row.suggest?.[method]);
@@ -53,7 +54,7 @@ function BalanceRowView({ row, locked, pending, onRebalance }: { row: HynixBalan
     <LegCell heading="多头腿" legs={[row.long]} /><LegCell heading="空头腿" legs={[row.short]} />
     <td data-label="净敞口">{netText(row.gap, row.netSide)}</td><td data-label="占比"><span>{percent2(row.percent)}<small>占较大一腿</small></span></td>
     <td data-label="状态"><Level row={row} /></td>
-    <td data-label="建议"><span>{methods.map(method => <small key={method} className="spread-error">{suggestionText(method, row.suggest?.[method])}</small>)}<span>{button('reduce')} {button('add')}</span></span></td>
+    <td data-label="建议"><span>{crossText ? <small>{crossText}</small> : null}{methods.map(method => <small key={method} className="spread-error">{suggestionText(method, row.suggest?.[method])}</small>)}<span>{button('reduce')} {button('add')}</span></span></td>
   </tr>;
 }
 
@@ -292,7 +293,7 @@ export function BalancePanel({ balance, accounts, stale, receivedAt, onSaved, on
   const alertTitle = !balance.settingsAvailable ? (balance.settingsError ?? '设置库不可用，暂不可切换') : stale ? '执行状态未刷新，暂不可切换' : undefined;
   return <section className="trading-panel execution-panel" id="hynixBalance" aria-labelledby="hynix-balance-title">
     <header className="trading-panel-heading"><div><h2 id="hynix-balance-title">两腿名义平衡</h2>
-      <p>同一交易所同一账户的 ADR 与正股 · 名义金额 = 数量 × 合约乘数 × 盘口中间价 · 占比 = 净敞口 ÷ 较大一腿名义 · 建议数量向下取整到下单步长，实际数量以预览为准</p></div>
+      <p>同一交易所同一账户的 ADR 与正股（已自动剔除跨所同合约对冲仓位） · 名义金额 = 数量 × 合约乘数 × 盘口中间价 · 占比 = 净敞口 ÷ 较大一腿名义 · 建议数量向下取整到下单步长，实际数量以预览为准</p></div>
       <button className="button secondary" type="button" id="hynixBalanceAlertToggle" data-alert-enabled={alertEnabled ? 'true' : 'false'}
         disabled={alertBusy || stale || !balance.settingsAvailable} title={alertTitle} onClick={() => void toggleAlert()}>
         {alertBusy ? <LoaderCircle size={15} className="spin" aria-hidden="true" /> : alertEnabled ? <BellOff size={15} aria-hidden="true" /> : <Bell size={15} aria-hidden="true" />}

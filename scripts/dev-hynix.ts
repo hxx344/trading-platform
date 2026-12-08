@@ -1,7 +1,7 @@
 // A local preview of the oil, SK hynix and gold-oil pages on the simulated Binance and Bybit venues of src/simulation.ts: the
 // executor (two-leg and rebalance jobs), the oil, hynix and gold-oil books and positions loops, and the hynix balance settings in a
 // throwaway data directory, removed on exit. Nothing goes to the network. It starts with unequal hynix legs (Binance:
-// short 10 ADR against long 0.9 ordinary share; Bybit: a single long ADR leg), so the balance panel has something to show.
+// short 10 ADR against long 0.9 ordinary share; Bybit: a single short ADR leg), so the balance panel has something to show.
 // Unlike the service it takes no account locks and writes no environment marker, so it also runs on Windows.
 //   pnpm build:web; node scripts/dev-hynix.ts [--port 4732]
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
@@ -35,7 +35,7 @@ for (const binding of SIM_BINDINGS) executor.registerAccount(binding);
 
 binance.setPosition(SIM_ACCOUNTS.binance, 'SKHYUSDT', 'short', '10');
 binance.setPosition(SIM_ACCOUNTS.binance, 'SKHYNIXUSDT', 'long', '0.9');
-bybit.setPosition(SIM_ACCOUNTS.bybit, 'SKHYUSDT', 'long', '1');
+bybit.setPosition(SIM_ACCOUNTS.bybit, 'SKHYUSDT', 'short', '1');
 
 const connectors = [binance, bybit];
 // The service builds this in prepareOil after the live start checks; here the simulated venues stand in for the accounts.

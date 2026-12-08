@@ -1,15 +1,18 @@
 // SK hynix market display for the service page (docs/hynix.md): the ADR and ordinary-share books on each configured venue and
 // the accounts' hynix positions, read the same way as oil's, and the two legs' notional balance per venue (section 7.4). The
 // spread rules judge on these books (docs/hynix.md 8.2); a preview and a send read their own.
-import { HYNIX_ADR, HYNIX_ORDINARY, HYNIX_SYMBOLS, VENUE_NAMES, parseInstrument, type Instrument, type Venue } from '../contracts.ts';
+import { ContractError, HYNIX_ADR, HYNIX_ORDINARY, HYNIX_SYMBOLS, VENUE_NAMES, parseInstrument, type Instrument, type PositionSide, type Venue } from '../contracts.ts';
 import type { VenueConnector } from '../connector.ts';
+import { isZero, mul } from '../decimal.ts';
 import { createMarketReader, type BookSlot, type MarketReadConnector, type MarketReadOptions } from '../dual-leg/market-reader.ts';
 import { MARKET_READ_MS, MARKET_TIMEOUT_MS, POSITIONS_READ_MS, POSITIONS_TIMEOUT_MS, boundedRead } from '../dual-leg/read-timing.ts';
-import { balanceLevel, pairBalance, rebalanceOrder, type BalanceLevel, type BalanceThresholds, type PairBalance, type RebalanceOrder } from './balance.ts';
+import type { RebalanceHeldLeg } from '../legs/rebalance-policy.ts';
+import { balanceLevel, baseToContracts, offsetCrossVenuePositions, pairBalance, rebalanceOrder, type BalanceLevel, type BalanceThresholds, type ContractSides, type PairBalance, type RebalanceOrder, type VenueBaseHoldings } from './balance.ts';
 import { midOf, premiumPercent } from './sizing.ts';
 
 /** Contract rules change rarely: a good read is kept this long before it is read again (a failed one is retried next round). */
 export const RULES_READ_MS = 10 * 60_000;
+const CROSS_REBALANCE_DISABLED = '存在跨所对冲仓位，不能直接按单所原始持仓调平；请先人工核对';
 
 interface HynixMarketOptions extends MarketReadOptions {
   connectors: readonly (MarketReadConnector & Pick<VenueConnector, 'instrument'>)[];
@@ -18,13 +21,58 @@ interface HynixMarketOptions extends MarketReadOptions {
 type Rules = Pick<Instrument, 'contractSize' | 'quantityStep' | 'minQuantity'>;
 interface RulesSlot { rules: Rules | null; readAt: number | null; failedAt: number | null; error: string | null }
 
+/** One cross-venue same-contract offset deducted from a venue before evaluating single-venue pair balance. */
+export interface CrossVenueOffset {
+  symbol: string;
+  side: PositionSide;
+  /** Deducted quantity in this venue's contract units. */
+  quantity: string;
+  counterparty: Venue;
+}
+
+/** One external peer venue's hynix holdings snapshot (in base units) for cross-venue netting. */
+export interface CrossVenuePeerSnapshot {
+  venue: Venue;
+  /** True when the peer's latest snapshot is present, error-free and within its freshness window. */
+  ok: boolean;
+  /** True before the peer has completed its first position read. */
+  neverRead: boolean;
+  /** Human-readable reason when ok is false. */
+  reason: string | null;
+  /** Base-unit holdings from the latest valid snapshot (null when unread or unavailable). */
+  holdings: Readonly<Record<string, ContractSides>> | null;
+}
+
 /** One venue's balance row. Amounts stay exact decimal strings; the page rounds them for display. */
 export type BalanceRow = { venue: Venue; positionsAt: number | null; quotesAt: number | null } & (
   | { status: 'unavailable'; reason: string }
-  | (PairBalance & { level: BalanceLevel; suggest?: { reduce: RebalanceOrder | { error: string }; add: RebalanceOrder | { error: string } } })
+  | (PairBalance & {
+      level: BalanceLevel;
+      crossOffsets?: CrossVenueOffset[];
+      suggest?: { reduce: RebalanceOrder | { error: string }; add: RebalanceOrder | { error: string } };
+    })
 );
 
 const message = (error: unknown): string => (error instanceof Error ? error.message : String(error)).slice(0, 160);
+const CONTRACT_LABELS: Record<string, string> = { [HYNIX_ADR]: 'ADR', [HYNIX_ORDINARY]: '正股' };
+const SIDE_LABELS: Record<PositionSide, string> = { long: '多头', short: '空头' };
+
+function formatPeerUnavailable(peers: readonly Pick<CrossVenuePeerSnapshot, 'venue' | 'reason'>[]): string {
+  return `跨所对家持仓不可用：${peers.map(peer => `${VENUE_NAMES[peer.venue]}（${peer.reason ?? '持仓不可用'}）`).join('；')}`;
+}
+
+function hasAnyHolding(holdings: Readonly<Record<string, ContractSides>>): boolean {
+  return HYNIX_SYMBOLS.some(symbol => !isZero(holdings[symbol]?.long ?? '0') || !isZero(holdings[symbol]?.short ?? '0'));
+}
+
+function hasOppositeHolding(peerHoldings: Readonly<Record<string, ContractSides>> | null, ownHoldings: Readonly<Record<string, ContractSides>>): boolean {
+  if (peerHoldings === null) return true;
+  return HYNIX_SYMBOLS.some(symbol => {
+    const ownLong = !isZero(ownHoldings[symbol]?.long ?? '0'), ownShort = !isZero(ownHoldings[symbol]?.short ?? '0');
+    const peerLong = !isZero(peerHoldings[symbol]?.long ?? '0'), peerShort = !isZero(peerHoldings[symbol]?.short ?? '0');
+    return (ownLong && peerShort) || (ownShort && peerLong);
+  });
+}
 
 /**
  * Same venue: the ADR's premium over a tenth of the ordinary share, in percent. mid from both midpoints; sell = ADR bid
@@ -72,14 +120,74 @@ export function createHynixMarket(options: HynixMarketOptions) {
     await Promise.all([reader.refreshPositions(), refreshRules()]);
   }
 
+  type PositionsAccount = ReturnType<typeof reader.positionsView>['accounts'][number];
+
+  function oilPeerState(account: PositionsAccount, time: number, positionsMaxAge: number): CrossVenuePeerSnapshot {
+    const venue = account.venue;
+    if (account.receivedAt === null || account.long === null || account.short === null) {
+      return { venue, ok: false, neverRead: true, reason: account.error ? `持仓尚未读到（${account.error}）` : '持仓尚未读到', holdings: null };
+    }
+    let missingRule: string | null = null;
+    const holdings: Record<string, ContractSides> = {};
+    for (const symbol of HYNIX_SYMBOLS) {
+      const longContracts = account.long[symbol] ?? '0', shortContracts = account.short[symbol] ?? '0';
+      const hasPos = !isZero(longContracts) || !isZero(shortContracts);
+      const contractSize = rules.get(`${venue}:${symbol}`)?.rules?.contractSize ?? null;
+      if (hasPos && contractSize === null) {
+        missingRule = symbol;
+        break;
+      }
+      holdings[symbol] = {
+        long: !isZero(longContracts) ? mul(longContracts, contractSize!) : '0',
+        short: !isZero(shortContracts) ? mul(shortContracts, contractSize!) : '0',
+      };
+    }
+    const validHoldings = missingRule === null ? holdings : null;
+    if (account.error !== null) return { venue, ok: false, neverRead: false, reason: `持仓最近一次读取失败：${account.error}`, holdings: validHoldings };
+    if (time - account.receivedAt > positionsMaxAge) return { venue, ok: false, neverRead: false, reason: '持仓读数已过期', holdings: validHoldings };
+    if (missingRule !== null) {
+      const error = rules.get(`${venue}:${missingRule}`)?.error;
+      return { venue, ok: false, neverRead: false, reason: `${missingRule} 合约规则未读到${error ? `（${error}）` : ''}`, holdings: null };
+    }
+    return { venue, ok: true, neverRead: false, reason: null, holdings: validHoldings };
+  }
+
+  function mergePeerStates(accounts: readonly PositionsAccount[], peers: readonly CrossVenuePeerSnapshot[], time: number, positionsMaxAge: number): CrossVenuePeerSnapshot[] {
+    const seen = new Set<Venue>();
+    const merged: CrossVenuePeerSnapshot[] = [];
+    for (const account of accounts) {
+      seen.add(account.venue);
+      merged.push(oilPeerState(account, time, positionsMaxAge));
+    }
+    for (const peer of peers) {
+      if (seen.has(peer.venue)) continue;
+      seen.add(peer.venue);
+      merged.push(peer);
+    }
+    return merged;
+  }
+
   /**
    * One row per configured account (one per venue). A row with positions or either book missing, failed or older than two
    * read spacings plus a timeout, or without both contracts' rules, is unavailable: no reading and no suggestion.
+   * Cross-venue opposing positions in the same contract (across oil accounts and optional external peers) are deducted
+   * before evaluating single-venue balance so cross-exchange arbitrage legs are not flagged as single-venue imbalances.
    */
-  function balanceView(settings: BalanceThresholds): BalanceRow[] {
+  function balanceView(settings: BalanceThresholds, peers: readonly CrossVenuePeerSnapshot[] = []): BalanceRow[] {
     const time = now();
     const quoteMaxAge = 2 * MARKET_READ_MS + quoteTimeoutMs, positionsMaxAge = 2 * POSITIONS_READ_MS + positionsTimeoutMs;
-    return reader.positionsView().accounts.map((account): BalanceRow => {
+    const accounts = reader.positionsView().accounts;
+    const peerStates = mergePeerStates(accounts, peers, time, positionsMaxAge);
+    const healthyHoldings: VenueBaseHoldings[] = [];
+    const unhealthyPeers: CrossVenuePeerSnapshot[] = [];
+    for (const peer of peerStates) {
+      if (peer.ok && peer.holdings !== null) healthyHoldings.push({ venue: peer.venue, holdings: peer.holdings });
+      else unhealthyPeers.push(peer);
+    }
+    const netByVenue = new Map(offsetCrossVenuePositions(HYNIX_SYMBOLS, healthyHoldings).map(item => [item.venue, item] as const));
+    const peerByVenue = new Map(peerStates.map(peer => [peer.venue, peer] as const));
+
+    return accounts.map((account): BalanceRow => {
       const venue = account.venue, adr = slot(venue, HYNIX_ADR), ordinary = slot(venue, HYNIX_ORDINARY);
       const base = { venue, positionsAt: account.receivedAt, quotesAt: oldest(adr, ordinary) };
       const unavailable = (reason: string): BalanceRow => ({ ...base, status: 'unavailable', reason });
@@ -95,14 +203,95 @@ export function createHynixMarket(options: HynixMarketOptions) {
       for (const [symbol, item] of [[HYNIX_ADR, adrRules], [HYNIX_ORDINARY, ordinaryRules]] as const) {
         if (!item) { const error = rules.get(`${venue}:${symbol}`)?.error; return unavailable(`${VENUE_NAMES[venue]} ${symbol} 合约规则未读到${error ? `（${error}）` : ''}`); }
       }
-      const held = (symbol: string, item: BookSlot, contract: Rules) => ({ symbol, long: account.long![symbol] ?? '0', short: account.short![symbol] ?? '0', price: mid(item)!, contractSize: contract.contractSize });
+      const rawHoldings = peerByVenue.get(venue)?.holdings;
+      if (!rawHoldings || !hasAnyHolding(rawHoldings)) return { ...base, status: 'none', level: 'ok' };
+      const net = netByVenue.get(venue)!;
+      const contractSizeOf = (symbol: string): string => symbol === HYNIX_ADR ? adrRules!.contractSize : ordinaryRules!.contractSize;
+      const held = (symbol: string, item: BookSlot, contract: Rules) => ({
+        symbol,
+        long: baseToContracts(net.residual[symbol]!.long, contract.contractSize),
+        short: baseToContracts(net.residual[symbol]!.short, contract.contractSize),
+        price: mid(item)!,
+        contractSize: contract.contractSize,
+      });
       const balance = pairBalance(held(HYNIX_ADR, adr, adrRules!), held(HYNIX_ORDINARY, ordinary, ordinaryRules!));
+      const otherUnhealthy = unhealthyPeers.filter(peer => peer.venue !== venue);
+      if (balance.status === 'unpaired' && otherUnhealthy.length > 0) {
+        return unavailable(formatPeerUnavailable(otherUnhealthy));
+      }
+      if (balance.status === 'paired' && otherUnhealthy.length > 0) {
+        const blocking = otherUnhealthy.filter(peer => peer.neverRead || hasOppositeHolding(peer.holdings, rawHoldings));
+        if (blocking.length > 0) return unavailable(formatPeerUnavailable(blocking));
+      }
+      const crossOffsets: CrossVenueOffset[] = net.offsets.map(offset => ({
+        symbol: offset.symbol,
+        side: offset.side,
+        quantity: baseToContracts(offset.baseQuantity, contractSizeOf(offset.symbol)),
+        counterparty: offset.counterparty,
+      }));
       const level = balanceLevel(balance, settings);
-      if (balance.status !== 'paired') return { ...base, ...balance, level };
+      const offsetField = crossOffsets.length ? { crossOffsets } : {};
+      if (balance.status !== 'paired') return { ...base, ...balance, level, ...offsetField };
+      if (crossOffsets.length > 0) {
+        const blocked = { error: CROSS_REBALANCE_DISABLED };
+        return { ...base, ...balance, level, ...offsetField, suggest: { reduce: blocked, add: blocked } };
+      }
       const instruments = { [HYNIX_ADR]: adrRules!, [HYNIX_ORDINARY]: ordinaryRules! };
       return { ...base, ...balance, level, suggest: { reduce: rebalanceOrder(balance, 'reduce', instruments), add: rebalanceOrder(balance, 'add', instruments) } };
     });
   }
-  return { refreshQuotes: reader.refreshQuotes, refreshPositions, view, positionsView: reader.positionsView, balanceView };
+
+  /**
+   * Synchronous fail-closed guard for single-venue manual rebalance (L205): refuses with 503 if any other configured peer
+   * cannot be verified fresh, and with 409 if this venue's holdings have any cross-venue same-contract hedge.
+   */
+  function checkCrossRebalance(venue: Venue, held?: readonly RebalanceHeldLeg[], peers: readonly CrossVenuePeerSnapshot[] = []): void {
+    const time = now();
+    const positionsMaxAge = 2 * POSITIONS_READ_MS + positionsTimeoutMs;
+    const accounts = reader.positionsView().accounts;
+    const peerStates = mergePeerStates(accounts, peers, time, positionsMaxAge);
+    const otherPeers = peerStates.filter(peer => peer.venue !== venue);
+    const unhealthy = otherPeers.filter(peer => !peer.ok || peer.holdings === null);
+    if (unhealthy.length > 0) {
+      throw new ContractError(503, 'rebalance_cross_unavailable', `无法核对跨所海力士持仓（${formatPeerUnavailable(unhealthy)}），暂不能手动调平`);
+    }
+    if (otherPeers.length === 0) return;
+
+    let ownHoldings: Readonly<Record<string, ContractSides>>;
+    if (held !== undefined) {
+      const bySymbol = new Map(held.map(item => [item.symbol, item] as const));
+      const built: Record<string, ContractSides> = {};
+      for (const symbol of HYNIX_SYMBOLS) {
+        const entry = bySymbol.get(symbol);
+        const longContracts = entry?.long ?? '0', shortContracts = entry?.short ?? '0';
+        const hasPos = !isZero(longContracts) || !isZero(shortContracts);
+        const contractSize = entry?.contractSize ?? rules.get(`${venue}:${symbol}`)?.rules?.contractSize ?? null;
+        if (hasPos && contractSize === null) {
+          throw new ContractError(503, 'rebalance_cross_unavailable', `${VENUE_NAMES[venue]} ${symbol} 合约规则未读到，无法核对跨所海力士持仓`);
+        }
+        built[symbol] = {
+          long: !isZero(longContracts) ? mul(longContracts, contractSize!) : '0',
+          short: !isZero(shortContracts) ? mul(shortContracts, contractSize!) : '0',
+        };
+      }
+      ownHoldings = built;
+    } else {
+      const ownPeer = peerStates.find(peer => peer.venue === venue);
+      if (!ownPeer || !ownPeer.ok || ownPeer.holdings === null) return;
+      ownHoldings = ownPeer.holdings;
+    }
+
+    const results = offsetCrossVenuePositions(HYNIX_SYMBOLS, [
+      { venue, holdings: ownHoldings },
+      ...otherPeers.map(peer => ({ venue: peer.venue, holdings: peer.holdings! })),
+    ]);
+    const ownResult = results.find(item => item.venue === venue);
+    if (ownResult && ownResult.offsets.length > 0) {
+      const detail = ownResult.offsets.map(item => `${CONTRACT_LABELS[item.symbol] ?? item.symbol} ${SIDE_LABELS[item.side]}对 ${VENUE_NAMES[item.counterparty]}`).join('、');
+      throw new ContractError(409, 'rebalance_cross_conflict', `${VENUE_NAMES[venue]} 存在跨所对冲海力士仓位（${detail}），禁止直接按单所原始持仓调平；请先人工核对`);
+    }
+  }
+
+  return { refreshQuotes: reader.refreshQuotes, refreshPositions, view, positionsView: reader.positionsView, balanceView, checkCrossRebalance };
 }
 export type HynixMarket = ReturnType<typeof createHynixMarket>;

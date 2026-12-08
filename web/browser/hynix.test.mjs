@@ -233,4 +233,52 @@ test('#57 原编号待核对时，替换确认中的新预览仍随持仓变化�
   assert.notEqual(sent[0].requestId, original.requestId);
   assert.deepEqual(await page.evaluate(key => JSON.parse(sessionStorage.getItem(key)), key), [{ ...original, retained: true }]);
 });
+
+test('跨所同合约抵扣：纯跨所显示正常无单所敞口、混合持仓展示剔除明细并禁用调平、对家不可用标不可用（桌面与手机宽无横向溢出）', async t => {
+  for (const size of [undefined, mobile]) {
+    let market, clock, exchange, peers = [];
+    const site = await serve(t, async h => {
+      bindAccounts(h.ex);
+      clock = h.clock;
+      exchange = h.binance;
+      exchange.setPosition(SIM_ACCOUNTS.binance, 'SKHYUSDT', 'long', '150');
+      peers = [{ venue: 'variational', ok: true, neverRead: false, reason: null, holdings: { SKHYUSDT: { long: '0', short: '150' }, SKHYNIXUSDT: { long: '0', short: '0' } } }];
+      market = createHynixMarket({ connectors: [exchange, h.bybit], accounts: SIM_BINDINGS, now: () => clock.now });
+      await market.refreshQuotes();
+      await market.refreshPositions();
+      const balance = openHynixBalance(h.dir);
+      t.after(() => balance.close());
+      return { views: { hynix: hynixViews({ hynix: market }, h.ex, balance, { readPeers: () => peers }) } };
+    });
+    const page = await openPage(t, browser, site, size);
+    await freeze(page, new Date(clock.now).toISOString());
+    await page.goto(site.origin + '/#/hynix');
+    await page.locator('#hynixBalance').waitFor();
+
+    // 1) Pure cross-venue hedge (screenshot scenario): normal status, no false alarm, shows counterparty offset.
+    const bnRow = page.locator('[data-hynix-balance="binance"]');
+    await visibleText(bnRow, /正常/);
+    await visibleText(bnRow, /已跨所对冲，无单所敞口/);
+    await visibleText(bnRow, /已剔除跨所对冲：多 150 份 ADR（对 Variational）/);
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth), true, '无横向溢出');
+
+    // 2) Mixed holdings: shows residual + offset note, both rebalance buttons disabled.
+    exchange.setPosition(SIM_ACCOUNTS.binance, 'SKHYUSDT', 'long', '0');
+    exchange.setPosition(SIM_ACCOUNTS.binance, 'SKHYUSDT', 'short', '160');
+    exchange.setPosition(SIM_ACCOUNTS.binance, 'SKHYNIXUSDT', 'long', '0.9');
+    peers = [{ venue: 'variational', ok: true, neverRead: false, reason: null, holdings: { SKHYUSDT: { long: '150', short: '0' }, SKHYNIXUSDT: { long: '0', short: '0' } } }];
+    await market.refreshPositions();
+    await page.getByRole('button', { name: '刷新执行状态' }).click();
+    await visibleText(bnRow, /ADR 10/);
+    await visibleText(bnRow, /已剔除跨所对冲：空 150 份 ADR（对 Variational）/);
+    assert.equal(await page.locator('[data-hynix-rebalance="binance:reduce"]').isDisabled(), true);
+    assert.equal(await page.locator('[data-hynix-rebalance="binance:add"]').isDisabled(), true);
+
+    // 3) Unreadable counterparty with prior opposing position -> unavailable.
+    peers = [{ venue: 'variational', ok: false, neverRead: false, reason: '会话失效', holdings: { SKHYUSDT: { long: '150', short: '0' }, SKHYNIXUSDT: { long: '0', short: '0' } } }];
+    await page.getByRole('button', { name: '刷新执行状态' }).click();
+    await visibleText(bnRow, /不可用/);
+    await visibleText(bnRow, /Variational（会话失效）/);
+  }
+});
 });

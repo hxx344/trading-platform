@@ -3,7 +3,7 @@
 import { units } from '../decimal.ts';
 import { VENUE_NAMES, type Venue } from '../contracts.ts';
 import type { BalanceLeg, BalanceSettings } from './balance.ts';
-import type { BalanceRow } from './market.ts';
+import type { BalanceRow, CrossVenueOffset } from './market.ts';
 
 /**
  * A level above ok must hold this long before the first alert, and ok must hold this long after an alert before the
@@ -30,14 +30,19 @@ const legText = (leg: BalanceLeg) => `${SIDE[leg.side]} ${leg.symbol} ${leg.quan
 const orderText = (order: { symbol: string; side: 'long' | 'short'; action: 'open' | 'close'; quantity: string } | { error: string }) =>
   'error' in order ? `不提供（${order.error}）` : `${order.action === 'close' ? '平' : '开'}${SIDE[order.side]} ${order.symbol} ${order.quantity}`;
 
+const crossText = (offsets?: readonly CrossVenueOffset[]): string => offsets?.length
+  ? `（已剔除跨所对冲：${offsets.map(item => `${SIDE[item.side]} ${item.symbol} ${item.quantity} 对 ${VENUE_NAMES[item.counterparty]}`).join('、')}）`
+  : '';
+
 /** The reading in one message: legs, gap and its side, percent, both lines and the two suggestions (no account id). */
 export function describeBalance(row: Exclude<BalanceRow, { status: 'unavailable' }>, settings: BalanceSettings): string {
   const lines = `调平线 ${settings.rebalancePercent}%、硬上限 ${settings.hardPercent}%、最小差额 ${settings.minGapUsdt} USDT`;
-  if (row.status === 'none') return `${VENUE_NAMES[row.venue]} 海力士两腿均无持仓`;
-  if (row.status === 'unpaired') return `${VENUE_NAMES[row.venue]} 两腿不成对：${row.reason}；持仓 ${row.legs.map(legText).join('、')}；不提供调平建议，请先人工处理（${lines}）`;
+  const cross = crossText(row.crossOffsets);
+  if (row.status === 'none') return cross ? `${VENUE_NAMES[row.venue]} 海力士持仓已跨所对冲，无单所敞口${cross}` : `${VENUE_NAMES[row.venue]} 海力士两腿均无持仓`;
+  if (row.status === 'unpaired') return `${VENUE_NAMES[row.venue]} 两腿不成对：${row.reason}；持仓 ${row.legs.map(legText).join('、')}${cross}；不提供调平建议，请先人工处理（${lines}）`;
   const net = row.netSide === null ? '两腿相等' : `${row.netSide === 'long' ? '多头腿' : '空头腿'}较大，净${SIDE[row.netSide]}`;
   const suggest = row.suggest ? `；建议：减仓调平 ${orderText(row.suggest.reduce)}；加仓调平 ${orderText(row.suggest.add)}` : '';
-  return `${VENUE_NAMES[row.venue]} 多头腿 ${row.long.symbol} ${row.long.quantity}（名义 ${fixed2(row.long.notional)} USDT），空头腿 ${row.short.symbol} ${row.short.quantity}（名义 ${fixed2(row.short.notional)} USDT）；`
+  return `${VENUE_NAMES[row.venue]} 多头腿 ${row.long.symbol} ${row.long.quantity}（名义 ${fixed2(row.long.notional)} USDT），空头腿 ${row.short.symbol} ${row.short.quantity}（名义 ${fixed2(row.short.notional)} USDT）${cross}；`
     + `净敞口 ${fixed2(row.gap)} USDT（${net}），占较大一腿 ${fixed2(row.percent)}%；${lines}${suggest}`;
 }
 
@@ -74,7 +79,7 @@ export function createBalanceAlerts({ notify, busy, now = Date.now, log = line =
         state.okSince ??= time;
         if (time - state.okSince < BALANCE_ALERT_DELAY_MS) return;
       }
-      if (state?.alerted && !send(row.venue, `【海力士两腿已恢复平衡】${row.status === 'none' ? `${VENUE_NAMES[row.venue]} 海力士持仓已全部平掉` : detail}`)) return;
+      if (state?.alerted && !send(row.venue, `【海力士两腿已恢复平衡】${row.status === 'none' && !row.crossOffsets?.length ? `${VENUE_NAMES[row.venue]} 海力士持仓已全部平掉` : detail}`)) return;
       states.delete(row.venue);
       return;
     }

@@ -92,13 +92,15 @@ export type RebalanceMethod = 'reduce' | 'add';
 export interface HynixBalanceThresholds { rebalancePercent: string; hardPercent: string; minGapUsdt: string }
 export interface HynixBalanceSettings extends HynixBalanceThresholds { alertEnabled: boolean }
 export interface HynixBalanceLeg { symbol: string; side: 'long' | 'short'; quantity: string; price: string; notional: string }
+/** One cross-venue same-contract offset deducted before single-venue balance is evaluated. */
+export interface HynixCrossOffset { symbol: string; side: 'long' | 'short'; quantity: string; counterparty: string }
 /** The one order that levels the legs, or why it is not offered. */
 export type RebalanceSuggestion = { symbol: string; side: 'long' | 'short'; action: 'open' | 'close'; quantity: string } | { error: string };
 export type HynixBalanceRow = { venue: string; positionsAt: number | null; quotesAt: number | null } & (
   | { status: 'unavailable'; reason: string }
-  | { status: 'none'; level: 'ok' | 'rebalance' | 'hard' }
-  | { status: 'unpaired'; reason: string; legs: HynixBalanceLeg[]; level: 'ok' | 'rebalance' | 'hard' }
-  | { status: 'paired'; long: HynixBalanceLeg; short: HynixBalanceLeg; gap: string; netSide: 'long' | 'short' | null; percent: string; level: 'ok' | 'rebalance' | 'hard'; suggest?: { reduce: RebalanceSuggestion; add: RebalanceSuggestion } }
+  | { status: 'none'; level: 'ok' | 'rebalance' | 'hard'; crossOffsets?: HynixCrossOffset[] }
+  | { status: 'unpaired'; reason: string; legs: HynixBalanceLeg[]; level: 'ok' | 'rebalance' | 'hard'; crossOffsets?: HynixCrossOffset[] }
+  | { status: 'paired'; long: HynixBalanceLeg; short: HynixBalanceLeg; gap: string; netSide: 'long' | 'short' | null; percent: string; level: 'ok' | 'rebalance' | 'hard'; crossOffsets?: HynixCrossOffset[]; suggest?: { reduce: RebalanceSuggestion; add: RebalanceSuggestion } }
 );
 export interface HynixBalanceView { settings: HynixBalanceSettings; settingsAvailable: boolean; settingsError: string | null; venues: HynixBalanceRow[] }
 /** GET /api/hynix/state: the oil state's shape on the hynix contracts, with the balance (absent from services before H2). */

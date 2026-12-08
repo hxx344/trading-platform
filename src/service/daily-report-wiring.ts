@@ -272,15 +272,19 @@ function projectDualLegState(raw: unknown, kind: 'oil' | 'hynix' | 'goldoil'): R
       settingsAvailable: boolOrNull(raw.balance.settingsAvailable),
       settingsError: cleanText(raw.balance.settingsError),
       alertEnabled: isObj(raw.balance.settings) ? boolOrNull(raw.balance.settings.alertEnabled) : null,
-      venues: venues.slice(0, 6).map(v => ({
-        venue: strOrNull(v.venue),
-        status: strOrNull(v.status),
-        level: strOrNull(v.level),
-        percent: numOrNull(v.percent),
-        gap: numOrNull(v.gap),
-        netSide: strOrNull(v.netSide),
-        reason: cleanText(v.reason),
-      })),
+      venues: venues.slice(0, 6).map(v => {
+        const crossOffsets = Array.isArray(v.crossOffsets) ? v.crossOffsets.filter(isObj) : [];
+        return {
+          venue: strOrNull(v.venue),
+          status: strOrNull(v.status),
+          level: strOrNull(v.level),
+          percent: numOrNull(v.percent),
+          gap: numOrNull(v.gap),
+          netSide: strOrNull(v.netSide),
+          reason: cleanText(v.reason),
+          ...(crossOffsets.length ? { crossOffsetCount: crossOffsets.length } : {}),
+        };
+      }),
     };
   }
   if (kind === 'goldoil' && Array.isArray(raw.goldoilHeld)) {

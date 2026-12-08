@@ -2,6 +2,13 @@ import type { Instrument, PositionSide, Quote, Venue } from '../contracts.ts';
 import type { RebalanceMethod, RebalanceOrder } from './pair-balance.ts';
 import type { Pair } from './pair-policy.ts';
 
+export interface RebalanceHeldLeg {
+  readonly symbol: string;
+  readonly long: string;
+  readonly short: string;
+  readonly contractSize?: string;
+}
+
 export interface RebalanceLegRead {
   readonly symbol: string;
   readonly long: string;

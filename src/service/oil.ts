@@ -2,14 +2,16 @@
 // that block is there; the service without it runs exactly as before. Before anything is opened the accounts are locked
 // on this host and every account passes its venue's key and identity check, so a bad key or a second process refuses start.
 import type { VenueConnector } from '../connector.ts';
-import { MARKET_NAMES, VENUE_NAMES, accountKey, marketOfSymbols, type Venue } from '../contracts.ts';
+import { ContractError, HYNIX_ADR, HYNIX_ORDINARY, HYNIX_SYMBOLS, MARKET_NAMES, VENUE_NAMES, accountKey, marketOfSymbols, type Venue } from '../contracts.ts';
+import { add } from '../decimal.ts';
+import type { NativePortfolioView } from '../dual-leg/native-portfolio.ts';
 import type { Executor } from '../executor.ts';
 import { createLiveConnectors, holdAccountLocks, preflightLive } from '../live/setup.ts';
 import type { FetchLike } from '../live/http.ts';
 import type { LiveCredentials } from '../live/values.ts';
 import { MARKET_READ_MS, POSITIONS_READ_MS } from '../dual-leg/read-timing.ts';
 import { createOilMarket, type OilMarket } from '../oil/market.ts';
-import { createHynixMarket, type HynixMarket } from '../hynix/market.ts';
+import { createHynixMarket, type CrossVenuePeerSnapshot, type HynixMarket } from '../hynix/market.ts';
 import { createGoldOilMarket, type GoldOilMarket } from '../goldoil/market.ts';
 import { DEFAULT_BALANCE_SETTINGS, type BalanceSettings } from '../hynix/balance.ts';
 import { createBalanceStore, HYNIX_DATABASE } from '../hynix/balance-store.ts';
@@ -19,7 +21,6 @@ import type { TradeRequestStatusReader } from '../trade-request.ts';
 import { createOilPnl, LEDGER_SYNC_MS, OIL_PNL_DATABASE, PNL_RANGES, PNL_SAMPLE_MS, type PnlRange } from '../oil/pnl.ts';
 import type { RuleExecutor } from '../oil/rule-live.ts';
 import type { PushedBooks } from '../dual-leg/pushed-books.ts';
-import { ContractError } from '../contracts.ts';
 import { join } from 'node:path';
 import type { MarketClient } from '../market/ipc.ts';
 import { useMarketBooks } from './market-books.ts';
@@ -259,32 +260,91 @@ export function hynixBusy(executor: Pick<Executor, 'unfinished' | 'jobView'>): (
   });
 }
 
+/** Projects non-oil venues from the native-spread portfolio into cross-venue hynix peer snapshots (in base units). */
+export function nativePortfolioHynixPeers(
+  portfolio: Pick<NativePortfolioView, 'accounts' | 'readEveryMs' | 'timeoutMs'> | null | undefined,
+  oilVenues: ReadonlySet<Venue>,
+  now: () => number = Date.now,
+): CrossVenuePeerSnapshot[] {
+  if (!portfolio) return [];
+  const time = now();
+  const maxAge = 2 * portfolio.readEveryMs + portfolio.timeoutMs;
+  const hynixSet = new Set<string>(HYNIX_SYMBOLS);
+  const peers: CrossVenuePeerSnapshot[] = [];
+  for (const account of portfolio.accounts) {
+    if (oilVenues.has(account.venue)) continue;
+    const { positions } = account;
+    let holdings: Record<string, { long: string; short: string }> | null = null;
+    if (positions.data !== null) {
+      holdings = {
+        [HYNIX_ADR]: { long: '0', short: '0' },
+        [HYNIX_ORDINARY]: { long: '0', short: '0' },
+      };
+      for (const row of positions.data) {
+        if (!hynixSet.has(row.symbol)) continue;
+        const bucket = holdings[row.symbol]!;
+        bucket[row.side] = add(bucket[row.side], row.quantity);
+      }
+    }
+    const receivedAt = positions.receivedAt;
+    if (receivedAt === null || positions.data === null) {
+      peers.push({ venue: account.venue, ok: false, neverRead: receivedAt === null, reason: positions.error ? `持仓尚未读到（${positions.error}）` : '持仓尚未读到', holdings: null });
+    } else if (positions.error !== null) {
+      peers.push({ venue: account.venue, ok: false, neverRead: false, reason: `持仓最近一次读取失败：${positions.error}`, holdings });
+    } else if (time - receivedAt > maxAge) {
+      peers.push({ venue: account.venue, ok: false, neverRead: false, reason: '持仓读数已过期', holdings });
+    } else {
+      peers.push({ venue: account.venue, ok: true, neverRead: false, reason: null, holdings });
+    }
+  }
+  return peers;
+}
+
+/** Reads extra cross-venue hynix peers (venues outside oil.config.accounts) from the executor's native portfolio. */
+export function executorHynixPeers(
+  oil: Partial<Pick<OilRuntime, 'config'>>,
+  executor: Partial<Pick<Executor, 'nativeConfigured' | 'nativeState'>>,
+  now: () => number = Date.now,
+): () => CrossVenuePeerSnapshot[] {
+  const oilVenues = new Set(oil.config?.accounts?.map(account => account.venue) ?? []);
+  return () => typeof executor.nativeConfigured === 'function' && executor.nativeConfigured()
+    ? nativePortfolioHynixPeers(executor.nativeState!().portfolio, oilVenues, now)
+    : [];
+}
+
 /** The balance alert judged after each hynix positions round (docs/hynix.md 7.4). */
 export function hynixBalanceCheck(
   oil: OilRuntime,
   balance: Pick<HynixBalanceRuntime, 'settings'> & Partial<Pick<HynixBalanceRuntime, 'alertEpoch'>>,
-  options: Parameters<typeof createBalanceAlerts>[0],
+  options: Parameters<typeof createBalanceAlerts>[0] & { readPeers?: () => readonly CrossVenuePeerSnapshot[] },
 ): () => void {
-  const alerts = createBalanceAlerts(options);
+  const { readPeers, ...alertOptions } = options;
+  const alerts = createBalanceAlerts(alertOptions);
   let lastEpoch = balance.alertEpoch?.() ?? 0;
   return () => {
     const epoch = balance.alertEpoch?.() ?? 0;
     if (epoch !== lastEpoch) { alerts.reset(); lastEpoch = epoch; }
     const settings = balance.settings();
     if (!settings.alertEnabled) { alerts.reset(); return; }
-    alerts.judge(oil.hynix.balanceView(settings), settings);
+    alerts.judge(oil.hynix.balanceView(settings, readPeers?.() ?? []), settings);
   };
 }
 
 /** The page's hynix reads (docs/hynix.md): the books and premium, the accounts, hynix positions, hynix jobs and the balance. */
-export function hynixViews(oil: OilRuntime, executor: Executor, balance: HynixBalanceRuntime) {
+export function hynixViews(
+  oil: OilRuntime,
+  executor: Executor,
+  balance: HynixBalanceRuntime,
+  { readPeers }: { readPeers?: () => readonly CrossVenuePeerSnapshot[] } = {},
+) {
+  const peersOf = readPeers ?? executorHynixPeers(oil, executor);
   return {
     market: () => oil.hynix.view(),
     state: () => {
       const settings = balance.settings();
       return {
         accounts: executor.accounts(), positions: oil.hynix.positionsView(), jobs: executor.recentJobs(20, 'hynix'),
-        balance: { settings, settingsAvailable: balance.available, settingsError: balance.error, venues: oil.hynix.balanceView(settings) },
+        balance: { settings, settingsAvailable: balance.available, settingsError: balance.error, venues: oil.hynix.balanceView(settings, peersOf()) },
       };
     },
     saveBalanceSettings: (body: unknown) => balance.save(body),

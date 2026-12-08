@@ -9,12 +9,12 @@ import { join } from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { ContractError } from '../src/contracts.ts';
 import { SIM_ACCOUNTS, SIM_BINDINGS, createSimulatedVenues } from '../src/simulation.ts';
-import { createHynixMarket, RULES_READ_MS, type BalanceRow } from '../src/hynix/market.ts';
+import { createHynixMarket, RULES_READ_MS, type BalanceRow, type CrossVenuePeerSnapshot } from '../src/hynix/market.ts';
 import { pushedBooks, type CollectorBook } from '../src/dual-leg/pushed-books.ts';
 import { DEFAULT_BALANCE_SETTINGS } from '../src/hynix/balance.ts';
 import { createBalanceStore, HYNIX_DATABASE } from '../src/hynix/balance-store.ts';
-import { BALANCE_ALERT_DELAY_MS, BALANCE_ALERT_REPEAT_MS, BALANCE_FAILURE_LOG_MS, createBalanceAlerts, fixed2 } from '../src/hynix/balance-alert.ts';
-import { hynixBalanceCheck, hynixBusy, hynixViews, oilLoops, openHynixBalance, type OilRuntime } from '../src/service/oil.ts';
+import { BALANCE_ALERT_DELAY_MS, BALANCE_ALERT_REPEAT_MS, BALANCE_FAILURE_LOG_MS, createBalanceAlerts, describeBalance, fixed2 } from '../src/hynix/balance-alert.ts';
+import { hynixBalanceCheck, hynixBusy, hynixViews, nativePortfolioHynixPeers, oilLoops, openHynixBalance, type OilRuntime } from '../src/service/oil.ts';
 import { createExecutorServer } from './executor-http-fixture.ts';
 import { createHarness } from './harness.ts';
 
@@ -36,7 +36,7 @@ test('读数：成对给名义、净敞口、占比、级别与两个建议；�
   // ADR short 10 at mid 41.22 = 412.2; ordinary long 0.9 at mid 400.2 = 360.18: the short leg is 52.02 larger.
   v.binance.setPosition(SIM_ACCOUNTS.binance, 'SKHYUSDT', 'short', '10');
   v.binance.setPosition(SIM_ACCOUNTS.binance, 'SKHYNIXUSDT', 'long', '0.9');
-  v.bybit.setPosition(SIM_ACCOUNTS.bybit, 'SKHYUSDT', 'long', '1');
+  v.bybit.setPosition(SIM_ACCOUNTS.bybit, 'SKHYUSDT', 'short', '1');
   await v.read();
   const rows = v.market.balanceView(WIDE);
   assert.deepEqual(rows.map(item => item.venue), ['binance', 'bybit']);
@@ -58,11 +58,11 @@ test('读数：成对给名义、净敞口、占比、级别与两个建议；�
   assert.equal(unpaired.status, 'unpaired');
   if (unpaired.status !== 'unpaired') return;
   assert.equal(unpaired.reason, '只有单腿持仓，另一腿为空');
-  assert.deepEqual(unpaired.legs.map(item => [item.symbol, item.side, item.quantity, item.notional]), [['SKHYUSDT', 'long', '1', '41.24']]);
+  assert.deepEqual(unpaired.legs.map(item => [item.symbol, item.side, item.quantity, item.notional]), [['SKHYUSDT', 'short', '1', '41.24']]);
   assert.equal(unpaired.level, 'hard');
   assert.equal('suggest' in unpaired, false);
 
-  v.bybit.setPosition(SIM_ACCOUNTS.bybit, 'SKHYUSDT', 'long', '0');
+  v.bybit.setPosition(SIM_ACCOUNTS.bybit, 'SKHYUSDT', 'short', '0');
   await v.read();
   const flat = row(v.market.balanceView(WIDE), 'bybit');
   assert.deepEqual([flat.status, (flat as { level?: string }).level], ['none', 'ok']);
@@ -647,4 +647,151 @@ test('设置库写盘失败回滚与发送失败节流清零：双键事务失�
   clock.now += BALANCE_ALERT_DELAY_MS;
   alert.judge([pairedRow('hard')], WIDE);
   assert.equal(failLogs.length, 2, '关再开清空 failures 后再次发送失败立即记日志');
+});
+
+test('跨所海力士持仓抵扣：CEX 互抵、nativePortfolio 非 oil 场所去重累加、部分抵扣留残余、混合持仓禁用建议、四腿同所保持建议', async () => {
+  const v = venues();
+  // 1) Pure CEX-CEX cross hedge: Binance long 150 ADR vs Bybit short 150 ADR -> both none/ok with crossOffsets.
+  v.binance.setPosition(SIM_ACCOUNTS.binance, 'SKHYUSDT', 'long', '150');
+  v.bybit.setPosition(SIM_ACCOUNTS.bybit, 'SKHYUSDT', 'short', '150');
+  await v.read();
+  const cexCross = v.market.balanceView(WIDE);
+  const bnCex = row(cexCross, 'binance'), byCex = row(cexCross, 'bybit');
+  assert.equal(bnCex.status, 'none');
+  assert.equal(byCex.status, 'none');
+  if (bnCex.status === 'none') assert.deepEqual(bnCex.crossOffsets, [{ symbol: 'SKHYUSDT', side: 'long', quantity: '150', counterparty: 'bybit' }]);
+  if (byCex.status === 'none') assert.deepEqual(byCex.crossOffsets, [{ symbol: 'SKHYUSDT', side: 'short', quantity: '150', counterparty: 'binance' }]);
+
+  // 2) Screenshot scenario via nativePortfolio: Binance long 150 ADR, Bybit flat, Variational short 150 ADR + OKX/Bitget multi-marginMode summing & oil dedup.
+  v.bybit.setPosition(SIM_ACCOUNTS.bybit, 'SKHYUSDT', 'short', '0');
+  await v.read();
+  const peers = nativePortfolioHynixPeers({
+    readEveryMs: 15_000,
+    timeoutMs: 10_000,
+    accounts: [
+      // Duplicate oil venue in nativePortfolio must be ignored so Binance is never double-counted.
+      { venue: 'binance', accountId: '***1', accountMode: 'standard', balance: { data: null, receivedAt: null, failedAt: null, error: null }, positions: { data: [{ symbol: 'SKHYUSDT', side: 'short', quantity: '999' } as never], receivedAt: v.clock.now, failedAt: null, error: null } },
+      { venue: 'variational', accountId: '***2', accountMode: 'standard', balance: { data: null, receivedAt: null, failedAt: null, error: null }, positions: { data: [{ symbol: 'SKHYUSDT', side: 'short', quantity: '100' } as never, { symbol: 'SKHYUSDT', side: 'short', quantity: '50' } as never], receivedAt: v.clock.now, failedAt: null, error: null } },
+    ],
+  }, new Set(['binance', 'bybit']), () => v.clock.now);
+  assert.deepEqual(peers.map(p => [p.venue, p.ok, p.holdings?.SKHYUSDT]), [['variational', true, { long: '0', short: '150' }]]);
+  const varCross = v.market.balanceView(WIDE, peers);
+  const bnVar = row(varCross, 'binance');
+  assert.equal(bnVar.status, 'none');
+  if (bnVar.status === 'none') {
+    assert.deepEqual(bnVar.crossOffsets, [{ symbol: 'SKHYUSDT', side: 'long', quantity: '150', counterparty: 'variational' }]);
+    assert.match(describeBalance(bnVar, WIDE), /已跨所对冲，无单所敞口（已剔除跨所对冲：多 SKHYUSDT 150 对 Variational）/);
+  }
+
+  // 3) Partial cross hedge: Binance long 150 ADR vs Variational short 100 ADR -> residual long 50 ADR still unpaired/hard.
+  const partialPeer: CrossVenuePeerSnapshot = { venue: 'variational', ok: true, neverRead: false, reason: null, holdings: { SKHYUSDT: { long: '0', short: '100' }, SKHYNIXUSDT: { long: '0', short: '0' } } };
+  const partialRow = row(v.market.balanceView(WIDE, [partialPeer]), 'binance');
+  assert.equal(partialRow.status, 'unpaired');
+  if (partialRow.status === 'unpaired') {
+    assert.equal(partialRow.level, 'hard');
+    assert.deepEqual(partialRow.legs.map(l => [l.symbol, l.side, l.quantity]), [['SKHYUSDT', 'long', '50']]);
+    assert.deepEqual(partialRow.crossOffsets, [{ symbol: 'SKHYUSDT', side: 'long', quantity: '100', counterparty: 'variational' }]);
+  }
+
+  // 4) Mixed holdings: Binance short 160 ADR / long 0.9 ordinary + Variational long 150 ADR -> residual short 10 / long 0.9, suggest blocked.
+  v.binance.setPosition(SIM_ACCOUNTS.binance, 'SKHYUSDT', 'long', '0');
+  v.binance.setPosition(SIM_ACCOUNTS.binance, 'SKHYUSDT', 'short', '160');
+  v.binance.setPosition(SIM_ACCOUNTS.binance, 'SKHYNIXUSDT', 'long', '0.9');
+  await v.read();
+  const varLongPeer: CrossVenuePeerSnapshot = { venue: 'variational', ok: true, neverRead: false, reason: null, holdings: { SKHYUSDT: { long: '150', short: '0' }, SKHYNIXUSDT: { long: '0', short: '0' } } };
+  const mixedRow = row(v.market.balanceView(WIDE, [varLongPeer]), 'binance');
+  assert.equal(mixedRow.status, 'paired');
+  if (mixedRow.status === 'paired') {
+    assert.deepEqual([mixedRow.short.quantity, mixedRow.long.quantity, mixedRow.gap], ['10', '0.9', '52.02']);
+    assert.deepEqual(mixedRow.crossOffsets, [{ symbol: 'SKHYUSDT', side: 'short', quantity: '150', counterparty: 'variational' }]);
+    assert.ok(mixedRow.suggest && 'error' in mixedRow.suggest.reduce && 'error' in mixedRow.suggest.add);
+    assert.match(mixedRow.suggest.reduce.error, /存在跨所对冲仓位/);
+  }
+
+  // 5) Four-leg same-venue pairs: Binance short 10 ADR / long 0.9 ordinary, Bybit long 10 ADR / short 0.9 ordinary -> 0 crossOffsets, suggestions active.
+  v.binance.setPosition(SIM_ACCOUNTS.binance, 'SKHYUSDT', 'short', '10');
+  v.bybit.setPosition(SIM_ACCOUNTS.bybit, 'SKHYUSDT', 'long', '10');
+  v.bybit.setPosition(SIM_ACCOUNTS.bybit, 'SKHYNIXUSDT', 'short', '0.9');
+  await v.read();
+  const fourLeg = v.market.balanceView(WIDE);
+  for (const venue of ['binance', 'bybit'] as const) {
+    const item = row(fourLeg, venue);
+    assert.equal(item.status, 'paired');
+    if (item.status === 'paired') {
+      assert.equal(item.crossOffsets, undefined);
+      assert.ok(item.suggest && !('error' in item.suggest.reduce) && !('error' in item.suggest.add));
+    }
+  }
+});
+
+test('跨所对家异常语义与告警恢复文案：单腿/未首读/反向对家断线标不可用并保持告警态，无关零仓对家断线不盲化真实告警，跨所补齐恢复写明已跨所对冲', async () => {
+  const v = venues();
+  v.binance.setPosition(SIM_ACCOUNTS.binance, 'SKHYUSDT', 'long', '150');
+  await v.read();
+
+  // Unread peer on startup marks unpaired single-leg venue unavailable so startup never false-alarms.
+  const unreadPeer: CrossVenuePeerSnapshot = { venue: 'variational', ok: false, neverRead: true, reason: '持仓尚未读到', holdings: null };
+  const unreadBn = row(v.market.balanceView(WIDE, [unreadPeer]), 'binance');
+  assert.equal(unreadBn.status, 'unavailable');
+  assert.match(reason(unreadBn), /跨所对家持仓不可用：Variational（持仓尚未读到）/);
+  // Flat Bybit is unaffected by unreadable peers.
+  assert.equal(row(v.market.balanceView(WIDE, [unreadPeer]), 'bybit').status, 'none');
+
+  // Stale peer via nativePortfolioHynixPeers (> 2*readEveryMs + timeoutMs = 40s).
+  const stalePeers = nativePortfolioHynixPeers({
+    readEveryMs: 15_000,
+    timeoutMs: 10_000,
+    accounts: [{ venue: 'variational', accountId: '***2', accountMode: 'standard', balance: { data: null, receivedAt: null, failedAt: null, error: null }, positions: { data: [], receivedAt: v.clock.now - 40_001, failedAt: null, error: null } }],
+  }, new Set(['binance', 'bybit']), () => v.clock.now);
+  assert.deepEqual([stalePeers[0]!.ok, stalePeers[0]!.neverRead, stalePeers[0]!.reason], [false, false, '持仓读数已过期']);
+  assert.equal(row(v.market.balanceView(WIDE, stalePeers), 'binance').status, 'unavailable');
+
+  // Same-venue paired Binance: unrelated failed peer (last known 0 hynix) does NOT blind real imbalance; failed peer that held opposite leg DOES mark unavailable.
+  v.binance.setPosition(SIM_ACCOUNTS.binance, 'SKHYUSDT', 'long', '0');
+  v.binance.setPosition(SIM_ACCOUNTS.binance, 'SKHYUSDT', 'short', '10');
+  v.binance.setPosition(SIM_ACCOUNTS.binance, 'SKHYNIXUSDT', 'long', '0.9');
+  await v.read();
+  const unrelatedDown: CrossVenuePeerSnapshot = { venue: 'bitget', ok: false, neverRead: false, reason: '读取超时', holdings: { SKHYUSDT: { long: '0', short: '0' }, SKHYNIXUSDT: { long: '0', short: '0' } } };
+  assert.equal(row(v.market.balanceView(WIDE, [unrelatedDown]), 'binance').status, 'paired', '无关零仓对家故障不得盲化同所失衡');
+  const oppositeDown: CrossVenuePeerSnapshot = { venue: 'variational', ok: false, neverRead: false, reason: '会话失效', holdings: { SKHYUSDT: { long: '150', short: '0' }, SKHYNIXUSDT: { long: '0', short: '0' } } };
+  const masked = row(v.market.balanceView(WIDE, [oppositeDown]), 'binance');
+  assert.equal(masked.status, 'unavailable', '上次持有反向海力士仓位的对家断线时须标不可用防误报');
+  assert.match(reason(masked), /Variational（会话失效）/);
+
+  // Alert lifecycle: unpaired alert fires -> peer goes down (L110 holds state, no recovery) -> peer comes back with full cross hedge -> recovery says 已跨所对冲.
+  v.binance.setPosition(SIM_ACCOUNTS.binance, 'SKHYUSDT', 'short', '0');
+  v.binance.setPosition(SIM_ACCOUNTS.binance, 'SKHYNIXUSDT', 'long', '0');
+  v.binance.setPosition(SIM_ACCOUNTS.binance, 'SKHYUSDT', 'long', '150');
+  await v.read();
+  const sent: string[] = [];
+  let peerList: CrossVenuePeerSnapshot[] = [{ venue: 'variational', ok: true, neverRead: false, reason: null, holdings: { SKHYUSDT: { long: '0', short: '0' }, SKHYNIXUSDT: { long: '0', short: '0' } } }];
+  const check = hynixBalanceCheck(
+    { hynix: v.market } as unknown as OilRuntime,
+    { settings: () => WIDE },
+    { notify: text => sent.push(text), busy: () => false, now: () => v.clock.now, readPeers: () => peerList },
+  );
+  check();
+  v.clock.now += BALANCE_ALERT_DELAY_MS;
+  await v.read();
+  check();
+  assert.equal(sent.length, 1);
+  assert.match(sent[0]!, /只有单腿持仓/);
+
+  // Peer temporarily fails -> unavailable holds alert state (no spurious recovery).
+  peerList = [unreadPeer];
+  v.clock.now += BALANCE_ALERT_DELAY_MS;
+  await v.read();
+  check();
+  assert.equal(sent.length, 1);
+
+  // Peer recovers holding opposing 150 short ADR -> 60s later recovery message distinguishes cross-hedged from flat.
+  peerList = [{ venue: 'variational', ok: true, neverRead: false, reason: null, holdings: { SKHYUSDT: { long: '0', short: '150' }, SKHYNIXUSDT: { long: '0', short: '0' } } }];
+  await v.read();
+  check();
+  assert.equal(sent.length, 1);
+  v.clock.now += BALANCE_ALERT_DELAY_MS;
+  await v.read();
+  check();
+  assert.equal(sent.length, 2);
+  assert.match(sent[1]!, /^【海力士两腿已恢复平衡】Binance 海力士持仓已跨所对冲，无单所敞口（已剔除跨所对冲：多 SKHYUSDT 150 对 Variational）$/);
 });

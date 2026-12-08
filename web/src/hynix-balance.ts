@@ -1,13 +1,13 @@
 // The H2 two-leg balance panel of the SK hynix page (docs/hynix.md section 7): reading GET /api/hynix/state's balance,
 // formatting it, checking the threshold form and building the rebalance preview intent. Kept free of the DOM so the tests
 // import it.
-import type { HynixBalanceLeg, HynixBalanceRow, HynixBalanceSettings, HynixBalanceThresholds, HynixBalanceView, HynixRebalancePreview, RebalanceMethod, RebalanceSuggestion } from './oil-types.ts';
+import type { HynixBalanceLeg, HynixBalanceRow, HynixBalanceSettings, HynixBalanceThresholds, HynixBalanceView, HynixCrossOffset, HynixRebalancePreview, RebalanceMethod, RebalanceSuggestion } from './oil-types.ts';
 
 export const REBALANCE_TIMEOUT_MS = 60_000;
 const NAME: Record<string, string> = { SKHYUSDT: 'ADR', SKHYNIXUSDT: '正股' };
 /** How a quantity of each contract is counted: ADR in units (份), the ordinary share in shares (股). */
 const UNIT: Record<string, string> = { SKHYUSDT: '份 ADR', SKHYNIXUSDT: '股正股' };
-const VENUE: Record<string, string> = { binance: 'Binance', bybit: 'Bybit', okx: 'OKX' };
+const VENUE: Record<string, string> = { binance: 'Binance', bybit: 'Bybit', okx: 'OKX', variational: 'Variational', hyperliquid: 'Hyperliquid', aster: 'Aster', bitget: 'Bitget' };
 export const contractName = (symbol: string | undefined): string => symbol ? NAME[symbol] ?? symbol : '—';
 export const venueLabel = (venue: string | undefined): string => venue ? VENUE[venue] ?? venue : '—';
 export const sideName = (side: string | null | undefined): string => side === 'long' ? '多头' : side === 'short' ? '空头' : '—';
@@ -43,6 +43,16 @@ function leg(value: unknown): HynixBalanceLeg | null {
   if (!isObject(value) || typeof value.symbol !== 'string') return null;
   return { symbol: value.symbol, side: value.side === 'short' ? 'short' : 'long', quantity: text(value.quantity) ?? '—', price: text(value.price) ?? '—', notional: text(value.notional) ?? '—' };
 }
+function crossOffset(value: unknown): HynixCrossOffset | null {
+  if (!isObject(value) || typeof value.symbol !== 'string' || typeof value.quantity !== 'string' || typeof value.counterparty !== 'string') return null;
+  if (value.side !== 'long' && value.side !== 'short') return null;
+  return { symbol: value.symbol, side: value.side, quantity: value.quantity, counterparty: value.counterparty };
+}
+function readCrossOffsets(value: unknown): HynixCrossOffset[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const parsed = value.map(crossOffset).filter((item): item is HynixCrossOffset => item !== null);
+  return parsed.length ? parsed : undefined;
+}
 function suggestion(value: unknown): RebalanceSuggestion {
   if (!isObject(value)) return { error: '没有建议' };
   if (typeof value.error === 'string') return { error: value.error };
@@ -66,12 +76,14 @@ export function readBalance(raw: unknown): HynixBalanceView | null {
   const venues = raw.venues.filter(isObject).map((row): HynixBalanceRow => {
     const base = { venue: text(row.venue) ?? '—', positionsAt: typeof row.positionsAt === 'number' ? row.positionsAt : null, quotesAt: typeof row.quotesAt === 'number' ? row.quotesAt : null };
     const level = isLevel(row.level) ? row.level : 'hard';
-    if (row.status === 'none') return { ...base, status: 'none', level: isLevel(row.level) ? row.level : 'ok' };
-    if (row.status === 'unpaired') return { ...base, status: 'unpaired', reason: text(row.reason) ?? '两腿不成对', legs: Array.isArray(row.legs) ? row.legs.map(leg).filter((item): item is HynixBalanceLeg => item !== null) : [], level: 'hard' };
+    const crossOffsets = readCrossOffsets(row.crossOffsets);
+    const offsetField = crossOffsets ? { crossOffsets } : {};
+    if (row.status === 'none') return { ...base, status: 'none', level: isLevel(row.level) ? row.level : 'ok', ...offsetField };
+    if (row.status === 'unpaired') return { ...base, status: 'unpaired', reason: text(row.reason) ?? '两腿不成对', legs: Array.isArray(row.legs) ? row.legs.map(leg).filter((item): item is HynixBalanceLeg => item !== null) : [], level: 'hard', ...offsetField };
     if (row.status === 'paired') {
       const long = leg(row.long), short = leg(row.short);
       if (long && short) return {
-        ...base, status: 'paired', long, short, gap: text(row.gap) ?? '—', netSide: row.netSide === 'long' || row.netSide === 'short' ? row.netSide : null, percent: text(row.percent) ?? '—', level,
+        ...base, status: 'paired', long, short, gap: text(row.gap) ?? '—', netSide: row.netSide === 'long' || row.netSide === 'short' ? row.netSide : null, percent: text(row.percent) ?? '—', level, ...offsetField,
         ...(isObject(row.suggest) ? { suggest: { reduce: suggestion(row.suggest.reduce), add: suggestion(row.suggest.add) } } : {}),
       };
       return { ...base, status: 'unavailable', reason: '读数不完整' };
@@ -79,6 +91,12 @@ export function readBalance(raw: unknown): HynixBalanceView | null {
     return { ...base, status: 'unavailable', reason: text(row.reason) ?? '读数不可用' };
   });
   return { settings, settingsAvailable: raw.settingsAvailable !== false, settingsError: text(raw.settingsError), venues };
+}
+
+/** Summary of cross-venue same-contract hedges deducted from a venue's single-venue balance row. */
+export function crossOffsetSummary(offsets: readonly HynixCrossOffset[] | undefined): string | null {
+  if (!offsets?.length) return null;
+  return `已剔除跨所对冲：${offsets.map(item => `${item.side === 'long' ? '多' : '空'} ${item.quantity} ${UNIT[item.symbol] ?? item.symbol}（对 ${venueLabel(item.counterparty)}）`).join('、')}`;
 }
 
 /** "0.9 股正股 · 360.18 USDT"-style parts of one leg. */

@@ -3,6 +3,7 @@ import { commandDigest, recordCommand, replayedCommand } from './command-receipt
 import { reject, VENUE_NAMES, type Action, type Confirm, type Venue } from '../contracts.ts';
 import type { FourLegPreview, Job, JobGroup, PlannedLeg, Preview, RebalanceCounter } from './executor.ts';
 import type { RebalanceMethod } from './pair-balance.ts';
+import type { RebalanceHeldLeg } from './rebalance-policy.ts';
 import type { PairJobRecords } from './job-history.ts';
 import type { Store } from '../store.ts';
 
@@ -24,7 +25,7 @@ export function createAcceptance<View>({
   generation: () => number;
   draining: () => boolean;
   accountMatches: (leg: PlannedLeg) => boolean;
-  requireRebalanceAuthority: (venue: Venue, accountKey: string) => void;
+  requireRebalanceAuthority: (venue: Venue, accountKey: string, held?: readonly RebalanceHeldLeg[]) => void;
   checkPlanNotional: (plan: Preview, action: Action) => void;
   checkPairOwnership: (plan: Preview, session: string) => void;
   jobFields: PairJobRecords['jobFields'];
@@ -82,7 +83,13 @@ export function createAcceptance<View>({
     }
     // A rebalance also holds its other leg, which no leg of the plan names.
     for (const resource of lockResources(plan).slice(plan.legs.length)) if (db.prepare('SELECT 1 FROM locks WHERE resource = ?').get(resource)) reject('symbol_locked', '另一腿合约已有未结束任务', 409);
-    if (plan.rebalance) requireRebalanceAuthority(plan.legs[0].venue, plan.legs[0].accountKey);
+    if (plan.rebalance) {
+      const target = plan.legs[0], counter = plan.rebalance.counter;
+      requireRebalanceAuthority(target.venue, target.accountKey, [
+        { symbol: target.symbol, long: target.side === 'long' ? target.baseline : '0', short: target.side === 'short' ? target.baseline : '0', contractSize: target.instrument.contractSize },
+        { symbol: counter.symbol, long: counter.side === 'long' ? counter.quantity : '0', short: counter.side === 'short' ? counter.quantity : '0' },
+      ]);
+    }
     const action = plan.rebalance ? REBALANCE_ACTION[plan.rebalance.method] : plan.intent.action;
     // Inside the write transaction, so two confirms cannot both fit under the running total.
     checkPlanNotional(plan, action);

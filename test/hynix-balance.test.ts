@@ -3,7 +3,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { ContractError } from '../src/contracts.ts';
-import { DEFAULT_BALANCE_SETTINGS, balanceLevel, pairBalance, parseBalanceAlert, parseBalanceSettings, parseBalanceSettingsPatch, parseBalanceThresholds, rebalanceOrder, rebalanceStillFits, type HeldContract, type PairBalance } from '../src/hynix/balance.ts';
+import { DEFAULT_BALANCE_SETTINGS, balanceLevel, baseToContracts, offsetCrossVenuePositions, pairBalance, parseBalanceAlert, parseBalanceSettings, parseBalanceSettingsPatch, parseBalanceThresholds, rebalanceOrder, rebalanceStillFits, type HeldContract, type PairBalance } from '../src/hynix/balance.ts';
 
 const adr = (long: string, short: string, price = '125.74'): HeldContract => ({ symbol: 'SKHYUSDT', long, short, price, contractSize: '1' });
 const ordinary = (long: string, short: string, price = '843.6'): HeldContract => ({ symbol: 'SKHYNIXUSDT', long, short, price, contractSize: '1' });
@@ -103,4 +103,79 @@ test('发送前复核：确认张数的名义不超过当前差额 1.5 倍且合
   assert.equal(rebalanceStillFits(pairBalance(adr('10', '0', '40'), ordinary('0', '1', '400')), 'reduce', order, '1'), false);
   assert.equal(rebalanceStillFits(pairBalance(adr('0', '0'), ordinary('0', '0')), 'reduce', order, '1'), false);
   assert.equal(rebalanceStillFits(pairBalance(adr('10', '0', '40'), ordinary('0', '0')), 'reduce', order, '1'), false);
+});
+
+test('跨所同合约抵扣：纯跨所全额/部分抵扣、不同合约乘数换算、四腿同所保护、Stage 1 优先、混合持仓与原油双合约通用', () => {
+  const HYNIX = ['SKHYUSDT', 'SKHYNIXUSDT'] as const;
+  // Pure cross-venue hedge (screenshot scenario): Binance long 150 ADR vs Variational short 150 ADR -> both 0 residual.
+  const pure = offsetCrossVenuePositions(HYNIX, [
+    { venue: 'binance', holdings: { SKHYUSDT: { long: '150', short: '0' }, SKHYNIXUSDT: { long: '0', short: '0' } } },
+    { venue: 'variational', holdings: { SKHYUSDT: { long: '0', short: '150' } } },
+  ]);
+  assert.deepEqual(pure[0]!.residual.SKHYUSDT, { long: '0', short: '0' });
+  assert.deepEqual(pure[0]!.offsets, [{ symbol: 'SKHYUSDT', side: 'long', baseQuantity: '150', counterparty: 'variational' }]);
+  assert.deepEqual(pure[1]!.residual.SKHYUSDT, { long: '0', short: '0' });
+
+  // Partial cross-venue hedge: Binance long 150 vs Bybit short 100 -> Binance keeps long 50 residual.
+  const partial = offsetCrossVenuePositions(HYNIX, [
+    { venue: 'binance', holdings: { SKHYUSDT: { long: '150', short: '0' } } },
+    { venue: 'bybit', holdings: { SKHYUSDT: { long: '0', short: '100' } } },
+  ]);
+  assert.deepEqual(partial[0]!.residual.SKHYUSDT, { long: '50', short: '0' });
+  assert.deepEqual(partial[0]!.offsets, [{ symbol: 'SKHYUSDT', side: 'long', baseQuantity: '100', counterparty: 'bybit' }]);
+  assert.deepEqual(partial[1]!.residual.SKHYUSDT, { long: '0', short: '0' });
+
+  // Contract size conversion (e.g. OKX contractSize = 0.1: 1500 contracts = 150 base units against Binance 150 contracts).
+  assert.equal(baseToContracts('150', '0.1'), '1500');
+  assert.equal(baseToContracts('150', '1'), '150');
+  assert.equal(baseToContracts('0', '0.1'), '0');
+
+  // Four-leg same-venue pairs on Binance and Bybit NEVER cross-net against each other.
+  const fourLeg = offsetCrossVenuePositions(HYNIX, [
+    { venue: 'binance', holdings: { SKHYUSDT: { long: '100', short: '0' }, SKHYNIXUSDT: { long: '0', short: '10' } } },
+    { venue: 'bybit', holdings: { SKHYUSDT: { long: '0', short: '100' }, SKHYNIXUSDT: { long: '10', short: '0' } } },
+  ]);
+  assert.deepEqual([fourLeg[0]!.sameVenuePaired, fourLeg[1]!.sameVenuePaired], [true, true]);
+  assert.deepEqual(fourLeg[0]!.offsets, []);
+  assert.deepEqual(fourLeg[1]!.offsets, []);
+  assert.deepEqual(fourLeg[0]!.residual.SKHYUSDT, { long: '100', short: '0' });
+  assert.deepEqual(fourLeg[1]!.residual.SKHYUSDT, { long: '0', short: '100' });
+
+  // Stage 1 priority: Bybit <-> Variational unpaired cross hedge resolves first and does not touch Binance same-venue pair.
+  const staged = offsetCrossVenuePositions(HYNIX, [
+    { venue: 'binance', holdings: { SKHYUSDT: { long: '0', short: '10' }, SKHYNIXUSDT: { long: '1', short: '0' } } },
+    { venue: 'bybit', holdings: { SKHYUSDT: { long: '150', short: '0' } } },
+    { venue: 'variational', holdings: { SKHYUSDT: { long: '0', short: '150' } } },
+  ]);
+  assert.deepEqual(staged[0]!.offsets, []);
+  assert.deepEqual(staged[0]!.residual.SKHYUSDT, { long: '0', short: '10' });
+  assert.deepEqual(staged[1]!.residual.SKHYUSDT, { long: '0', short: '0' });
+  assert.deepEqual(staged[2]!.residual.SKHYUSDT, { long: '0', short: '0' });
+
+  // Stage 2 mixed holdings: Binance same-venue (short 10 ADR / long 1 ordinary) + cross-venue (short 150 ADR) vs Variational long 150 ADR.
+  const mixed = offsetCrossVenuePositions(HYNIX, [
+    { venue: 'binance', holdings: { SKHYUSDT: { long: '0', short: '160' }, SKHYNIXUSDT: { long: '1', short: '0' } } },
+    { venue: 'variational', holdings: { SKHYUSDT: { long: '150', short: '0' } } },
+  ]);
+  assert.deepEqual(mixed[0]!.residual.SKHYUSDT, { long: '0', short: '10' });
+  assert.deepEqual(mixed[0]!.residual.SKHYNIXUSDT, { long: '1', short: '0' });
+  assert.deepEqual(mixed[0]!.offsets, [{ symbol: 'SKHYUSDT', side: 'short', baseQuantity: '150', counterparty: 'variational' }]);
+
+  // Hedge-mode dual-sided on Binance (+150 ADR, -10 ADR, +1 ordinary) vs Variational -150 ADR -> Stage 1 leaves -10 ADR / +1 ordinary.
+  const hedgeMode = offsetCrossVenuePositions(HYNIX, [
+    { venue: 'binance', holdings: { SKHYUSDT: { long: '150', short: '10' }, SKHYNIXUSDT: { long: '1', short: '0' } } },
+    { venue: 'variational', holdings: { SKHYUSDT: { long: '0', short: '150' } } },
+  ]);
+  assert.equal(hedgeMode[0]!.sameVenuePaired, false);
+  assert.deepEqual(hedgeMode[0]!.residual.SKHYUSDT, { long: '0', short: '10' });
+  assert.deepEqual(hedgeMode[0]!.residual.SKHYNIXUSDT, { long: '1', short: '0' });
+  assert.deepEqual(hedgeMode[0]!.offsets, [{ symbol: 'SKHYUSDT', side: 'long', baseQuantity: '150', counterparty: 'variational' }]);
+
+  // Generic contract pair compatibility: Oil [CLUSDT, BZUSDT] cross-venue netting works with the same pure function.
+  const oil = offsetCrossVenuePositions(['CLUSDT', 'BZUSDT'], [
+    { venue: 'binance', holdings: { CLUSDT: { long: '20', short: '0' }, BZUSDT: { long: '0', short: '0' } } },
+    { venue: 'bybit', holdings: { CLUSDT: { long: '0', short: '20' }, BZUSDT: { long: '0', short: '0' } } },
+  ]);
+  assert.deepEqual(oil[0]!.residual.CLUSDT, { long: '0', short: '0' });
+  assert.deepEqual(oil[0]!.offsets, [{ symbol: 'CLUSDT', side: 'long', baseQuantity: '20', counterparty: 'bybit' }]);
 });

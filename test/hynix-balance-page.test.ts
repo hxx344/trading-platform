@@ -2,7 +2,7 @@
 // balance defensively, suggestion and confirm wording, the threshold form and the rebalance preview body.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { balanceAlertBody, balanceAlertConfirmText, effectiveAlertEnabled, fixed2, followsServer, netText, percent2, readBalance, rebalanceConfirmText, rebalanceIntent, settingsFormError, suggestionText, suggestionUsable, usdt2 } from '../web/src/hynix-balance.ts';
+import { balanceAlertBody, balanceAlertConfirmText, crossOffsetSummary, effectiveAlertEnabled, fixed2, followsServer, netText, percent2, readBalance, rebalanceConfirmText, rebalanceIntent, settingsFormError, suggestionText, suggestionUsable, usdt2, venueLabel } from '../web/src/hynix-balance.ts';
 
 test('金额与占比：两位小数，按十进制字符串四舍五入，不丢大数精度；空值与非数字显示破折号', () => {
   assert.equal(fixed2('52.02'), '52.02');
@@ -76,6 +76,23 @@ test('读取 balance：旧服务没有时为 null；各状态按约定读出；�
   assert.equal(view.venues[4]!.status === 'unavailable' && view.venues[4]!.reason, '读数不完整');
   const broken = readBalance({ settings: { rebalancePercent: '2', hardPercent: '5', minGapUsdt: '50' }, settingsAvailable: false, settingsError: '设置库打不开', venues: [] });
   assert.deepEqual([broken?.settingsAvailable, broken?.settingsError], [false, '设置库打不开']);
+
+  // Cross-venue offset parsing and formatting (compatible with older services omitting crossOffsets).
+  const cross = readBalance({
+    settings: { rebalancePercent: '2', hardPercent: '5', minGapUsdt: '50' }, settingsAvailable: true, settingsError: null,
+    venues: [
+      { venue: 'binance', positionsAt: 1, quotesAt: 1, status: 'none', level: 'ok', crossOffsets: [{ symbol: 'SKHYUSDT', side: 'long', quantity: '150', counterparty: 'variational' }, { bad: true }] },
+    ],
+  });
+  assert.ok(cross);
+  const crossRow = cross.venues[0]!;
+  assert.equal(crossRow.status, 'none');
+  if (crossRow.status === 'none') {
+    assert.deepEqual(crossRow.crossOffsets, [{ symbol: 'SKHYUSDT', side: 'long', quantity: '150', counterparty: 'variational' }]);
+    assert.equal(crossOffsetSummary(crossRow.crossOffsets), '已剔除跨所对冲：多 150 份 ADR（对 Variational）');
+  }
+  assert.equal(crossOffsetSummary(undefined), null);
+  assert.deepEqual(['variational', 'hyperliquid', 'aster', 'bitget'].map(venueLabel), ['Variational', 'Hyperliquid', 'Aster', 'Bitget']);
 });
 
 test('阈值表单：同服务的规则，给出中文原因；通过时去掉首尾空白', () => {

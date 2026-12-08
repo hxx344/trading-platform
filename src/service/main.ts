@@ -65,7 +65,7 @@ import { readImportResult } from './import-handoff.ts';
 import { legacyUpdateJob } from './update-legacy.ts';
 import { createRollbackPreviewView } from './rollback-preview.ts';
 import type { UpdateFetch } from './update.ts';
-import { goldoilViews, hynixBalanceCheck, hynixBusy, hynixViews, oilViews, openHynixBalance, openOilPnl, openOilRules, oilSwitchBlockers, prepareOil, registerOilAccounts, strandedOilJobs, type OilRulesRuntime, type OilRuntime } from './oil.ts';
+import { executorHynixPeers, goldoilViews, hynixBalanceCheck, hynixBusy, hynixViews, nativePortfolioHynixPeers, oilViews, openHynixBalance, openOilPnl, openOilRules, oilSwitchBlockers, prepareOil, registerOilAccounts, strandedOilJobs, type OilRulesRuntime, type OilRuntime } from './oil.ts';
 import { oilSummary } from './oil-config.ts';
 import { closeMonitor, monitorStatus, openMonitor, settleMonitor, type MonitorRuntime } from './monitor.ts';
 import type { PerpetualMonitor } from '../monitor/perpetual.ts';
@@ -217,13 +217,15 @@ export async function wireService(config: ServiceConfig, secrets: ServiceSecrets
   // With oil or Variational / screener, enable native spreads and register available connectors.
   const nativeSpreads = !!oil || !!enableNativeSpreads || !!store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='native_spread_rules'").get();
   const connectors = [...(oil?.connectors ?? []), ...(variationalConnector ? [variationalConnector] : []), ...(hyperliquidConnector ? [hyperliquidConnector] : []), ...venueConnectors];
+  const oilVenues = oil ? new Set(oil.config.accounts.map(account => account.venue)) : new Set<Venue>();
   const executor: Executor = createExecutor({ store, connectors, environment: 'mainnet', now, transfers, adl: trading, positions: trading, enableGuard, transferConfigGuard, adlOnlyEnabledPairs: true,
     ...(nativeSpreads ? { nativeRules: createNativeRules } : {}),
     ...(checkExternalNativeConflict ? { checkExternalNativeConflict } : {}),
-    checkHynixRebalance(venue, key) {
+    checkHynixRebalance(venue, key, held) {
       const rules = getOilRules?.();
       if (!rules) throw new ContractError(503, 'rules_unavailable', '无法核对海力士规则持仓，暂不能手动调平');
       rules.checkHynixRebalance(venue, key);
+      if (oil) oil.hynix.checkCrossRebalance(venue, held, executor.nativeConfigured() ? nativePortfolioHynixPeers(executor.nativeState().portfolio, oilVenues, now) : []);
     },
   });
   const warnings: string[] = [];
@@ -799,7 +801,8 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
   const oilPnl = oil ? openOilPnl(oil, dir) : undefined;
   // Hynix balance settings in their own file; one that cannot open keeps the default thresholds and refuses saves.
   const hynixBalance = oil ? openHynixBalance(dir) : undefined;
-  const hynixCheck = oil && hynixBalance ? hynixBalanceCheck(oil, hynixBalance, { notify: text => notifier.notify(text, 'hynix-balance'), busy: hynixBusy(executor), log: line => process.stderr.write(`${line}\n`) }) : undefined;
+  const readHynixPeers = oil ? executorHynixPeers(oil, executor) : undefined;
+  const hynixCheck = oil && hynixBalance ? hynixBalanceCheck(oil, hynixBalance, { notify: text => notifier.notify(text, 'hynix-balance'), busy: hynixBusy(executor), log: line => process.stderr.write(`${line}\n`), readPeers: readHynixPeers }) : undefined;
   const oilText = `${oil ? `；原油执行账户 ${oil.config.accounts.length} 个` : ''}${options ? `；期权账户 1 个${options.running() ? '' : '（未启动，后台重试）'}` : ''}`;
   const closeBeforeRuntime = async () => {
     const failures: unknown[] = [];
@@ -1024,7 +1027,7 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
     ...(watch ? { watch: watch.status() } : {}), ...(modules && importDir ? { modules } : {}),
     ...(config.monitor ? { monitor: { available: monitor !== null, error: monitorError, ...(monitor ? monitorStatus(monitor) : { anthropic: null, oil: null, goldoil: null, hynix: null, perpetual: null }) } } : {}) });
   const oilViewSet = oil ? oilViews(oil, executor, oilRules, oilPnl) : undefined;
-  const hynixViewSet = oil ? hynixViews(oil, executor, hynixBalance!) : undefined;
+  const hynixViewSet = oil ? hynixViews(oil, executor, hynixBalance!, { readPeers: readHynixPeers }) : undefined;
   const goldoilViewSet = oil ? goldoilViews(oil, executor) : undefined;
   const dailyReportStore = openDailyReportStore(join(dir, DAILY_REPORT_DATABASE), { log: moduleLog });
   let runtimeStatusReader: () => Record<string, unknown> = statusView;

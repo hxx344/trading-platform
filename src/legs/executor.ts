@@ -15,7 +15,7 @@ import { midOf, proportionalHedge } from './sizing.ts';
 import type { RebalanceMethod } from './pair-balance.ts';
 import { createJobHistory, type PairJobRecords } from './job-history.ts';
 import type { LegRuleReads, PairExecutionPolicies } from './pair-policy.ts';
-import type { RebalanceLegRead, RebalancePolicy } from './rebalance-policy.ts';
+import type { RebalanceHeldLeg, RebalanceLegRead, RebalancePolicy } from './rebalance-policy.ts';
 import { createAcceptance, REBALANCE_ACTION } from './acceptance.ts';
 import { applyStopCommand, commandResolution, commandDigest as digest, decidePreviewCommand, installCommandReceipts, readCommandReceipt, recordCommand, replayedCommand } from './command-receipts.ts';
 import type { TradeRequestResolution } from '../trade-request.ts';
@@ -385,7 +385,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     pairs: PairExecutionPolicies;
     rebalance: RebalancePolicy;
     records: PairJobRecords;
-    requireRebalanceAuthority(venue: Venue, accountKey: string): void;
+    requireRebalanceAuthority(venue: Venue, accountKey: string, held?: readonly RebalanceHeldLeg[]): void;
   },
   lifecycle: ExecutionLifecycle,
   openLedgerExtension: (authority: ExecutionAuthority) => LedgerExtension<Pruned, PublicApi>,
@@ -1078,7 +1078,12 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     };
     const reads = await Promise.all([readLeg(rebalance.symbols[0]), readLeg(rebalance.symbols[1])]);
     const at = now();
-    requireRebalanceAuthority(venue, account.account_key);
+    requireRebalanceAuthority(venue, account.account_key, reads.map(read => ({
+      symbol: read.symbol,
+      long: positionOf(read.snapshot, read.symbol, 'long'),
+      short: positionOf(read.snapshot, read.symbol, 'short'),
+      contractSize: read.instrument.contractSize,
+    })));
     for (const { quote } of reads) checkBook(quote, at, budgets.previewQuoteMaxAgeMs);
     if (!sameQuoteWindow(reads.map(read => read.quote), budgets.pairQuoteWindowMs)) reject('quote_window', `两腿盘口时间相差超过 ${budgets.pairQuoteWindowMs} 毫秒，请重新预览`, 409);
     const [first, second] = reads;
@@ -1488,6 +1493,10 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     ])) {
       reject('rebalance_changed', '当前两腿盘口已不支持原先确认的调平方向或数量，请重新预览', 409);
     }
+    requireRebalanceAuthority(leg.venue, leg.accountKey, [
+      { symbol: leg.symbol, long: positionOf(snapshot, leg.symbol, 'long'), short: positionOf(snapshot, leg.symbol, 'short'), contractSize: targetRules.contractSize },
+      { symbol: counter.symbol, long: positionOf(counterSnapshot, counter.symbol, 'long'), short: positionOf(counterSnapshot, counter.symbol, 'short'), contractSize: counterRules.contractSize },
+    ]);
     return books;
   }
   /** What this job has yet to fill on a leg; a close needs at least that much position left. */

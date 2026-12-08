@@ -8,7 +8,8 @@ import { randomUUID } from 'node:crypto';
 import { ContractError, parseIntent } from '../src/contracts.ts';
 import { add, cmp, mul, sub } from '../src/decimal.ts';
 import type { OrderRequest } from '../src/connector.ts';
-import { SIM_ACCOUNTS } from '../src/simulation.ts';
+import { SIM_ACCOUNTS, SIM_BINDINGS } from '../src/simulation.ts';
+import { createHynixMarket, type CrossVenuePeerSnapshot } from '../src/hynix/market.ts';
 import { createNotifier } from '../src/service/feishu.ts';
 import { SESSION, bindAccounts, createHarness, previewAndConfirm, settle, type Harness } from './harness.ts';
 
@@ -472,3 +473,67 @@ test('调平保持原张数时发送前须重新核对目标合约面值', () =>
   assert.equal(h.binance.arrived.place, 0);
   assert.match(h.ex.jobView(job.id).reason ?? '', /合约规格已变化/);
 }));
+
+test('跨所海力士持仓调平护栏：预览实读后/确认事务/发送前拦截 409、对家不可读 503 fail-closed、四腿同所正常放行', async () => {
+  let market: ReturnType<typeof createHynixMarket>;
+  let externalPeers: CrossVenuePeerSnapshot[] = [];
+  const h = createHarness({
+    checkHynixRebalance: (venue, _key, held) => market.checkCrossRebalance(venue, held, externalPeers),
+  });
+  try {
+    bindAccounts(h.ex);
+    market = createHynixMarket({ connectors: [h.binance, h.bybit], accounts: SIM_BINDINGS, now: () => h.clock.now });
+    holdUneven(h);
+
+    // 1) Fail-closed before Bybit has completed its first position read -> 503 rebalance_cross_unavailable.
+    await assert.rejects(h.ex.preview(rebalance('reduce'), SESSION), error => error instanceof ContractError && error.code === 'rebalance_cross_unavailable' && error.status === 503);
+
+    // Refresh both venues so Bybit is fresh and flat; also test external peer unavailable -> 503.
+    await market.refreshQuotes();
+    await market.refreshPositions();
+    externalPeers = [{ venue: 'variational', ok: false, neverRead: false, reason: '会话失效', holdings: null }];
+    await assert.rejects(h.ex.preview(rebalance('reduce'), SESSION), error => error instanceof ContractError && error.code === 'rebalance_cross_unavailable' && error.status === 503);
+
+    // 2) Mixed holdings detected via live read in preview (even BEFORE oil.hynix cache refreshes) -> 409 rebalance_cross_conflict.
+    externalPeers = [{ venue: 'variational', ok: true, neverRead: false, reason: null, holdings: { SKHYUSDT: { long: '10', short: '0' }, SKHYNIXUSDT: { long: '0', short: '0' } } }];
+    // Add extra short ADR directly on exchange without refreshing market cache to simulate 15s cache lag.
+    h.binance.setPosition(BN, 'SKHYUSDT', 'short', '15');
+    await assert.rejects(h.ex.preview(rebalance('reduce'), SESSION), error => error instanceof ContractError && error.code === 'rebalance_cross_conflict' && error.status === 409);
+
+    // 3) Confirm write-transaction gate: preview succeeds cleanly, then counterparty opens cross leg before confirm -> 409 & 0 jobs created.
+    h.binance.setPosition(BN, 'SKHYUSDT', 'short', '5');
+    externalPeers = [];
+    await market.refreshPositions();
+    const previewForConfirm = await h.ex.preview(rebalance('reduce'), SESSION);
+    externalPeers = [{ venue: 'variational', ok: true, neverRead: false, reason: null, holdings: { SKHYUSDT: { long: '5', short: '0' }, SKHYNIXUSDT: { long: '0', short: '0' } } }];
+    assert.throws(
+      () => h.ex.confirm({ previewId: previewForConfirm.id, requestId: randomUUID(), confirmLive: true }, SESSION),
+      error => error instanceof ContractError && error.code === 'rebalance_cross_conflict' && error.status === 409,
+    );
+    assert.deepEqual(h.ex.unfinished(), []);
+
+    // 4) Pre-send guardRebalance gate: preview + confirm succeed cleanly, then counterparty opens cross leg before tick -> fails job, 0 orders sent, locks released.
+    externalPeers = [];
+    const previewForSend = await h.ex.preview(rebalance('reduce'), SESSION);
+    const { job: guardedJob } = h.ex.confirm({ previewId: previewForSend.id, requestId: randomUUID(), confirmLive: true }, SESSION);
+    externalPeers = [{ venue: 'variational', ok: true, neverRead: false, reason: null, holdings: { SKHYUSDT: { long: '5', short: '0' }, SKHYNIXUSDT: { long: '0', short: '0' } } }];
+    await h.ex.tick();
+    const failedView = h.ex.jobView(guardedJob.id);
+    assert.equal(failedView.status, 'failed');
+    assert.match(failedView.reason ?? '', /存在跨所对冲海力士仓位/);
+    assert.equal(failedView.locked, false);
+    assert.equal(h.binance.calls.place, 0);
+
+    // 5) Four-leg same-venue pairs on Binance & Bybit -> rebalance proceeds and completes normally.
+    externalPeers = [];
+    h.bybit.setPosition(SIM_ACCOUNTS.bybit, 'SKHYUSDT', 'long', '5');
+    h.bybit.setPosition(SIM_ACCOUNTS.bybit, 'SKHYNIXUSDT', 'short', '0.25');
+    await market.refreshPositions();
+    const { jobId } = await previewAndConfirm(h, rebalance('reduce'));
+    const done = await settle(h, jobId);
+    assert.equal(done.status, 'completed', done.reason ?? '');
+    assert.equal(h.binance.calls.place, 1);
+  } finally {
+    h.dispose();
+  }
+});

@@ -4,7 +4,7 @@
 import { cmp, decimal } from '../decimal.ts';
 import { exactKeys, reject } from '../contracts.ts';
 import type { PairBalance } from '../legs/pair-balance.ts';
-export { pairBalance, rebalanceOrder, rebalanceStillFits, type BalanceLeg, type HeldContract, type PairBalance, type RebalanceMethod, type RebalanceOrder } from '../legs/pair-balance.ts';
+export { baseToContracts, offsetCrossVenuePositions, pairBalance, rebalanceOrder, rebalanceStillFits, type BalanceLeg, type ContractSides, type CrossVenueBaseOffset, type CrossVenueNetResult, type HeldContract, type PairBalance, type RebalanceMethod, type RebalanceOrder, type VenueBaseHoldings } from '../legs/pair-balance.ts';
 
 /** Percent of the larger leg's notional, and USDT. A gap under minGapUsdt is left alone whatever its percent. */
 export interface BalanceThresholds { rebalancePercent: string; hardPercent: string; minGapUsdt: string }

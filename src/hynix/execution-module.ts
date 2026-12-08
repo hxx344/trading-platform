@@ -1,11 +1,12 @@
 import { reject, type Venue } from '../contracts.ts';
 import type { ExecutionEntryContext, ExecutionEntryModule } from '../execution-entry-contracts.ts';
 import { notionalPairPolicy } from '../legs/pair-policy.ts';
+import type { RebalanceHeldLeg } from '../legs/rebalance-policy.ts';
 import { hynixRebalancePolicy } from './execution-policy.ts';
 
 export interface HynixExecutionOptions {
-  /** Checks rule-owned positions on the bound account synchronously, including inside the confirm transaction. */
-  checkHynixRebalance?: (venue: Venue, accountKey: string) => void;
+  /** Checks rule-owned and cross-venue positions on the bound account synchronously, including inside the confirm transaction and before sending. */
+  checkHynixRebalance?: (venue: Venue, accountKey: string, held?: readonly RebalanceHeldLeg[]) => void;
 }
 
 export function createHynixExecution(

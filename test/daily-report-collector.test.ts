@@ -859,6 +859,19 @@ test('日报专项修复边界：永续停止与单所停滞不误报 all_live�
   assert.equal(logsCol.facts.problemLogCount24h, 3, '3 条未配对【服务启动】必须全部保留在问题日志中');
   assert.equal((logsCol.payload.system as { suppressedLifecycleLogs24h?: number }).suppressedLifecycleLogs24h, 3);
 
+  // D2) 24h 窗口前已完成的正常 stop+start 必须消费掉该 stop，绝不得误吞窗口后 10 分钟内的未配对 OOM 启动
+  const boundaryCrashCol = await collectDailyReportContext(makeBase({
+    problemLogs: () => ({
+      items: [
+        { at: NOW - 86_400_000 - 120_000, text: '告警：【服务停止】收到停止信号，正常退出' },
+        { at: NOW - 86_400_000 - 110_000, text: '告警：【服务启动】trading-platform 0.217.0 已启动' },
+        { at: NOW - 86_400_000 + 5_000, text: '告警：【服务启动】trading-platform 0.217.0 已启动' },
+      ],
+    }),
+  }), { includeNews: false, includeOpportunities: false, now: NOW, signal: new AbortController().signal });
+  assert.equal(boundaryCrashCol.facts.problemLogCount24h, 1, '窗口前已消费的 stop 不得误配对窗口后的未配对 OOM 启动');
+  assert.equal((boundaryCrashCol.payload.system as { suppressedLifecycleLogs24h?: number }).suppressedLifecycleLogs24h ?? 0, 0);
+
   // E) 不完整资金流（pending > 0）与旧记录（无 cashFlowStatus）不得渲染为 0.00
   const incompleteCol = await collectDailyReportContext(makeBase({
     asset: {

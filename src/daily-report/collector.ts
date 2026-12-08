@@ -368,8 +368,9 @@ function summarizeProblemLogs(raw: unknown, now: number): { total24h: number; su
     if (!cleaned) continue;
     const inWindow = at === null || at >= cutoff;
     const kind = classifyLifecycleLog(cleaned);
-    // Keep pre-cutoff graceful stops only as pairing context for starts right after the 24h boundary.
-    if (!inWindow && kind !== 'stop') continue;
+    // Keep pre-cutoff graceful stops/starts only as pairing context across the 24h boundary
+    // so a completed pre-cutoff stop+start consumes its stop and never swallows a post-cutoff crash start.
+    if (!inWindow && kind !== 'stop' && kind !== 'start') continue;
     parsed.push({ idx: i, at, cleaned, inWindow, kind });
   }
 

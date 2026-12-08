@@ -43,6 +43,8 @@ export interface ApyxL205Participant {
   accountKey(): string | null;
   /** 同步读取指定 accountKey 下的本地子账本状态（只读 SQLite/内存，严禁发起网络 IO）。 */
   readLedger(accountKey: string): ApyxL205ParticipantLedger;
+  /** 仅为原账户中已登记的在途原单保存交易所编号。 */
+  rememberHedgeRemoteId?(accountKey: string, clientOrderId: string, remoteId: string): void;
   /** 供对外（oil 开关、native-spread、aster-wick）判断本引擎是否占用 STRCUSDT。 */
   isExternallyBusy(): boolean;
 }
@@ -263,6 +265,18 @@ export class ApyxL205Coordinator {
       this.participants.delete(participant.engineId);
       this.releaseActivation(participant.engineId);
     };
+  }
+
+  /** 任一引擎已核实身份的账户快照，都可能是另一引擎断线期间唯一的受理证据。 */
+  rememberAccountOpenOrders(accountKey: string, orders: readonly OpenOrder[], alreadyRecordedBy?: ApyxL205EngineId): void {
+    for (const order of orders) {
+      if (order.symbol !== APYX_HEDGE_SYMBOL || !order.clientOrderId || !order.remoteId) continue;
+      for (const participant of this.participants.values()) {
+        if (participant.engineId !== alreadyRecordedBy) {
+          participant.rememberHedgeRemoteId?.(accountKey, order.clientOrderId, order.remoteId);
+        }
+      }
+    }
   }
 
   /** 标记某引擎建库失败/降级（fail-closed：无法读取其子账本时禁止另一引擎操作共享账户）。 */
@@ -902,6 +916,7 @@ export class ApyxL205Coordinator {
         if (snapshot.venue !== 'binance' || snapshot.accountId !== params.binding.accountId) {
           return makeBlockedResult(key, 'participant_issue', 'Binance 返回的真实账户与原绑定不一致');
         }
+        this.rememberAccountOpenOrders(key, snapshot.openOrders);
       } catch (error) {
         return makeBlockedResult(
           key,

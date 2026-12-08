@@ -589,6 +589,31 @@ test('原账户快照返回前兄弟执行库下线，恢复账本后才释放�
   }
 });
 
+test('共享账户仅在另一引擎快照出现过的 STRC 原号也能保留，账户身份不符时忽略', async () => {
+  const coord = createApyxL205Coordinator();
+  const seen: string[][] = [];
+  coord.registerParticipant({
+    engineId: 'cow', accountKey: () => TEST_BINANCE_KEY, isExternallyBusy: () => false,
+    readLedger: () => makeLedger('0', { unsettledOrders: [{ clientOrderId: 'cow-open', remoteId: null }] }),
+    rememberHedgeRemoteId: (...ids) => { seen.push(ids); },
+  });
+  const orders = [
+    { symbol: APYX_HEDGE_SYMBOL, clientOrderId: 'cow-open', remoteId: 'remote-45' },
+    { symbol: APYX_HEDGE_SYMBOL, clientOrderId: null, remoteId: 'anonymous' },
+    { symbol: 'BTCUSDT', clientOrderId: 'unrelated', remoteId: 'remote-91' },
+  ];
+  const snapshot = makeAccountSnap('0', { openOrders: orders });
+  const { connector } = makeFakeBinance({ now: Date.now, bid: '100', ask: '101', shortQty: '0', openOrders: [] });
+  const checked = () => coord.verifyAccount({ engineId: 'flash_loop', binance: connector,
+    binding: BINANCE_BINDING, signal: new AbortController().signal });
+  connector.account = async () => ({ ...snapshot, accountId: 'wrong-account' });
+  assert.equal((await checked()).status, 'blocked');
+  assert.deepEqual(seen, []);
+  connector.account = async () => snapshot;
+  assert.equal((await checked()).status, 'blocked');
+  assert.deepEqual(seen, [[TEST_BINANCE_KEY, 'cow-open', 'remote-45']]);
+});
+
 test('[P2 #3] 减险第 5 轮市价平空点差保护收紧：超应急上限拒发市价单并告警升级 attention，硬顶不可突破 1000 bps', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'apyx-r5-spread-'));
   const store = ApyxExecStore.openInDir(dir);
@@ -1092,7 +1117,7 @@ test('轨道 A 回归 [P1-9 / P2-1 / P2-2 / P2-5 / P2-6]：1 ULP 均价重算、
         id: 'pos-ulp-1', binanceAccountKey: TEST_BINANCE_KEY, mode: 'live', walletMode: 'eoa', vaultAddress: null,
         tradingAddress: TEST_ADDR, status: 'hedging', apxQtyRaw: (1500n * 10n ** 18n).toString(), apxSoldRaw: '0',
         entryUsdcRaw: '1425000000', exitUsdcRaw: '0', entryAvgPriceUsd: 0.95, exitAvgPriceUsd: null,
-        anchorCrAtEntry: 0.99, hedgeRatio: 1.0, targetStrcQty: '1500.001', hedgedStrcQty: '0', unwoundStrcQty: '0',
+        anchorCrAtEntry: 0.99, hedgeRatio: 1.0, targetStrcQty: '1500.002', hedgedStrcQty: '0', unwoundStrcQty: '0',
         hedgeAvgPrice: null, unwindAvgPrice: null, hedgeFeeUsd: 0, realizedPnlUsd: null,
         openedAt: now, closedAt: null, updatedAt: now, attentionReason: null,
       };
@@ -1101,15 +1126,15 @@ test('轨道 A 回归 [P1-9 / P2-1 / P2-2 / P2-5 / P2-6]：1 ULP 均价重算、
       store.saveHedgeAndAccruePosition({
         clientOrderId: 'apx-ulp-h1', binanceAccountKey: TEST_BINANCE_KEY, positionId: pos.id, mode: 'live',
         role: 'hedge', attempt: 1, symbol: APYX_HEDGE_SYMBOL, side: 'sell', positionSide: 'short', reduceOnly: false,
-        orderType: 'LIMIT_IOC', limitPrice: '99.5', qty: '1500.001', filledQty: '1500', avgPrice: '100.0001',
+        orderType: 'LIMIT_IOC', limitPrice: '99.5', qty: '1500.002', filledQty: '1500', avgPrice: '100.0001',
         feeUsd: 50, status: 'unknown', remoteId: 'r-ulp-1', sentAt: now, ackAt: now, error: null,
       }, now);
       // 增量成交 +0.001，累计 avgPrice 末位舍入回落 1 ULP 至 100.0000（-0.05 <= 半 ULP 上界 ~0.15）
       const res = store.saveHedgeAndAccruePosition({
         clientOrderId: 'apx-ulp-h1', binanceAccountKey: TEST_BINANCE_KEY, positionId: pos.id, mode: 'live',
         role: 'hedge', attempt: 1, symbol: APYX_HEDGE_SYMBOL, side: 'sell', positionSide: 'short', reduceOnly: false,
-        orderType: 'LIMIT_IOC', limitPrice: '99.5', qty: '1500.001', filledQty: '1500.001', avgPrice: '100.0000',
-        feeUsd: 50.01, status: 'filled', remoteId: 'r-ulp-1', sentAt: now, ackAt: now + 100, error: null,
+        orderType: 'LIMIT_IOC', limitPrice: '99.5', qty: '1500.002', filledQty: '1500.001', avgPrice: '100.0000',
+        feeUsd: 50.01, status: 'unknown', remoteId: 'r-ulp-1', sentAt: now, ackAt: now + 100, error: null,
       }, now + 100);
       assert.equal(res.deltaQty, '0.001');
       const updatedPos = store.getPosition(pos.id)!;

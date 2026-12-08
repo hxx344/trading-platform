@@ -8328,7 +8328,7 @@ export class ApyxExecEngine {
       if (this.closed || this.draining || signal.aborted) return;
       if (receiptAt <= this.now() && !this.uidCancelReceiptWork) {
         this.nextUidReceiptPollAt = this.now() + interval;
-        const receiptSignal = AbortSignal.any([signal, this.loopStopCtrl.signal]);
+        const receiptSignal = anySignal([signal, this.loopStopCtrl.signal]);
         this.uidCancelReceiptWork = this.reconcilePendingVaultTxs(receiptSignal, new Set(receipts.map(tx => tx.hash)));
         void this.uidCancelReceiptWork.finally(() => {
           this.uidCancelReceiptWork = null;
@@ -8354,7 +8354,7 @@ export class ApyxExecEngine {
     });
     try {
       if (!orders.length) return;
-      const dispatchSignal = AbortSignal.any([signal, this.loopStopCtrl.signal]);
+      const dispatchSignal = anySignal([signal, this.loopStopCtrl.signal]);
       this.uidCancelDispatch = this.cancelOrderBatch(orders, '终局到账与预对冲不同，按已登记的 CoW UID 撤单', dispatchSignal, {
         cancelScope: 'uids', urgentGas: true, allowAfterTipReceipt: true,
       });

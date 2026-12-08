@@ -587,7 +587,7 @@ test('Kyber 关闭预对冲时等待规范块证据，同单多笔成交共享�
 });
 
 test('Kyber 同笔成交随交易在新块确认，沿用原记录和碎单金额', async t => {
-  const { store, chain, logs, halts, addOrder, poll } = makeKyberRecoveryFixture(t);
+  const { store, chain, logs, receipts, halts, addOrder, poll } = makeKyberRecoveryFixture(t);
   const height = chain.finalized - 25;
   const orderHash = addOrder(1, height - 2, 1n);
   const txHash = blockHashFor(80_010);
@@ -597,6 +597,9 @@ test('Kyber 同笔成交随交易在新块确认，沿用原记录和碎单金�
     confirmations: 2, updatedAt: 1_800_000_000_000 });
   logs.push(makeOrderFilledLog({ orderHash, remainingMakerAmount: 0n, makingAmount: 1_000_000n,
     takingAmount: qty, txHash, logIndex: 4, blockNumber: height + 1, blockHash: blockHashFor(height + 1) }));
+  await poll();
+  assert.equal(store.getKyberFillEvent(txHash, 2)?.state, 'dust_accumulated', '整张规范回执尚不可读时保留旧索引');
+  receipts.set(txHash, { transactionHash: txHash, blockNumber: `0x${(height + 1).toString(16)}`, blockHash: blockHashFor(height + 1), status: '0x1', logs });
   const result = await poll();
   assert.equal(result.filledCount, 0);
   assert.equal(store.getKyberFillEvent(txHash, 2), null);
@@ -620,6 +623,7 @@ test('Kyber 成交暂时离链又按相同日志索引重入，整次只记一�
   assert.equal(store.getKyberFillEvent(txHash, 2)?.state, 'dust_accumulated');
   logs.push(makeOrderFilledLog({ orderHash, remainingMakerAmount: 0n, makingAmount: 1_000_000n,
     takingAmount: 1_000_000_000_000_000_000n, txHash, logIndex: 2, blockNumber: height + 1, blockHash: blockHashFor(height + 1) }));
+  receipts.set(txHash, { transactionHash: txHash, blockNumber: `0x${(height + 1).toString(16)}`, blockHash: blockHashFor(height + 1), status: '0x1', logs });
   chain.finalized = chain.latest;
   await poll();
   assert.equal(store.getKyberFillEvent(txHash, 2)?.state, 'finalized');
@@ -643,7 +647,6 @@ test('Kyber 范围索引漏掉重入交易时从回执定位规范块，再核�
   receipts.set(txHash, { transactionHash: txHash, blockNumber: `0x${newBlock.toString(16)}`, blockHash, status: '0x1', logs: [fill] });
   chain.onRange = () => [];
   await poll();
-  assert.equal(store.getKyberFillEvent(txHash, 2)?.state, 'dust_accumulated');
   await poll();
   assert.equal(store.getKyberFillEvent(txHash, 2), null);
   assert.equal(store.getKyberFillEvent(txHash, 3)?.state, 'finalized');
@@ -651,11 +654,37 @@ test('Kyber 范围索引漏掉重入交易时从回执定位规范块，再核�
   assert.deepEqual(halts, []);
 });
 
-for (const receiptOnly of [false, true]) {
-  test(`Kyber 同一交易索引在规范链改属另一跟踪订单，保留两单证据和原对冲（仅回执=${receiptOnly}）`, async t => {
+test('Kyber 撤前余量有差额时先定位离链成交，已有补扫队列也能从规范回执找回', async t => {
+  const { store, chain, logs, receipts, addOrder, poll, halts } = makeKyberRecoveryFixture(t);
+  const height = chain.finalized - 40, cancelHeight = height + 3;
+  const orderHash = addOrder(1, height - 2, 1n), txHash = blockHashFor(80_016);
+  const qty = 400_000_000_000_000_000n;
+  store.accumulateKyberDustAndMaybeOpenPosition({ orderHash, txHash, logIndex: 2, makingAmountRaw: '400000',
+    takingAmountRaw: String(qty), feeAmountRaw: '0', blockNumber: height, blockHash: blockHashFor(height, 7),
+    confirmations: 2, updatedAt: 1_800_000_000_000 });
+  const newBlock = height + 1, blockHash = blockHashFor(newBlock);
+  const fill = makeOrderFilledLog({ orderHash, remainingMakerAmount: 600_000n, makingAmount: 400_000n,
+    takingAmount: qty, txHash, logIndex: 3, blockNumber: newBlock, blockHash });
+  logs.push(fill, { address: KYBER_DSLO_CONTRACTS.protocol, topics: [KYBER_ORDER_CANCELED_TOPIC, `0x${VAULT_ADDR.slice(2).padStart(64, '0')}`],
+    data: abiCoder.encode(['bytes32', 'uint256'], [orderHash, 600_001n]), transactionHash: blockHashFor(81_016),
+    logIndex: '0x4', blockNumber: cancelHeight, blockHash: blockHashFor(cancelHeight) });
+  receipts.set(txHash, { transactionHash: txHash, blockNumber: `0x${newBlock.toString(16)}`, blockHash, status: '0x1', logs: [fill] });
+  store.setMeta(`kyber_cancel_block:${orderHash}`, String(cancelHeight));
+  store.setMeta('kyber_cancel_rescans', JSON.stringify([{ orderHash, blockHash: blockHashFor(cancelHeight), nextBlock: height - 500, endBlock: cancelHeight }]));
+  chain.onRange = () => [];
+  await poll();
+  assert.equal(store.getKyberFillEvent(txHash, 3)?.state, 'finalized');
+  for (let i = 0; i < 6; i++) await poll();
+  assert.equal(store.getKyberOrder(orderHash)?.status, 'canceled');
+  assert.equal(store.getKyberOrder(orderHash)?.filledMakingRaw, '400000');
+  assert.deepEqual(halts, []);
+});
+
+for (const source of ['range', 'receipt', 'both-orders-in-receipt']) {
+  test(`Kyber 同一交易索引在规范链改属另一跟踪订单，保留两单证据和原对冲（${source}）`, async t => {
     const { store, chain, logs, receipts, addOrder, poll, host, halts } = makeKyberRecoveryFixture(t);
     const height = chain.finalized - 30;
-    const a = addOrder(1, height - 2, 0n), b = addOrder(2, height - 2, 1n);
+    const a = addOrder(1, height - 2, source === 'both-orders-in-receipt' ? 1n : 0n), b = addOrder(2, height - 2, 1n);
     const txHash = blockHashFor(80_014), qty = 1_000_000_000_000_000_000n;
     const claimed = store.claimKyberFillAndOpenPosition({ orderHash: a, txHash, logIndex: 2, makingAmountRaw: '1000000',
       takingAmountRaw: String(qty), feeAmountRaw: '0', blockNumber: height, blockHash: blockHashFor(height, 7),
@@ -663,12 +692,16 @@ for (const receiptOnly of [false, true]) {
     store.updatePosition({ ...claimed.position, status: 'provisional_hedged', hedgedStrcQty: '1' });
     let unwinds = 0;
     host.hedger.unwindShort = async () => { unwinds++; throw new Error('unexpected unwind'); };
-    const newBlock = height + 1, blockHash = blockHashFor(newBlock);
+    const newBlock = source === 'both-orders-in-receipt' ? height : height + 1, blockHash = blockHashFor(newBlock);
     const fill = makeOrderFilledLog({ orderHash: b, remainingMakerAmount: 0n, makingAmount: 1_000_000n,
       takingAmount: qty, txHash, logIndex: 2, blockNumber: newBlock, blockHash });
     logs.push(fill);
-    receipts.set(txHash, { transactionHash: txHash, blockNumber: `0x${newBlock.toString(16)}`, blockHash, status: '0x1', logs: [fill] });
-    if (receiptOnly) chain.onRange = () => [];
+    if (source === 'both-orders-in-receipt') {
+      logs.push(makeOrderFilledLog({ orderHash: a, remainingMakerAmount: 0n, makingAmount: 1_000_000n,
+        takingAmount: qty, txHash, logIndex: 3, blockNumber: newBlock, blockHash }));
+    }
+    receipts.set(txHash, { transactionHash: txHash, blockNumber: `0x${newBlock.toString(16)}`, blockHash, status: '0x1', logs });
+    if (source !== 'range') chain.onRange = () => [];
     await poll();
     await poll();
     await poll();

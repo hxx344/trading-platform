@@ -205,9 +205,13 @@ export function computeKyberCommittedUsdc(
 
 const kyberOrderConflictKey = (orderHash: string) => `kyber_order_fill_conflict:${orderHash}`;
 
+type KyberMinedReceipt = { transactionHash?: string; blockHash?: string; blockNumber?: string; status?: string; logs?: unknown };
+
 // 回执必须属于已证明的规范块。列表中保留其他订单，才能识别重入后变更的成交归属。
-function confirmedKyberReceiptFills(logs: unknown, status: unknown, txHash: string, blockHash: string, height: number): KyberOrderFilledEvent[] | null {
-  if (!Array.isArray(logs)) return null;
+function confirmedKyberReceiptFills(receipt: KyberMinedReceipt | null | undefined, txHash: string, blockHash: string, height: number): KyberOrderFilledEvent[] | null {
+  if (!receipt || receipt.transactionHash?.toLowerCase() !== txHash || receipt.blockHash?.toLowerCase() !== blockHash
+    || checkedBlockNumber(receipt.blockNumber) !== height || !Array.isArray(receipt.logs)) return null;
+  const { logs, status } = receipt;
   if (status === '0x0') return logs.length === 0 ? [] : null;
   if (status !== '0x1') return null;
   const events: KyberOrderFilledEvent[] = [];
@@ -981,6 +985,7 @@ export class ApyxKyberChannel {
             host.store.setMeta(kyberFillBlockKey(existing.orderHash, decoded.txHash), String(logBlockNum));
             if (atOrBelowFinalized) {
               const hash = await verifyKyberBlockFinalized(rpc, logBlockNum, finalizedBlock, this.finalityProgress);
+              signal.throwIfAborted();
               if (hash === decoded.blockHash) await this.holdCrossOrderFill(host, decoded);
             }
             continue;
@@ -1145,6 +1150,15 @@ export class ApyxKyberChannel {
     // 2) 2 确认预对冲单的重组监控与 EIP-2935 finalized 终局证明 + remainingRaw 守恒核验
     const pendingFills = host.store.listProvisionalKyberFillEvents();
     const orderProofs = new Map<string, ReturnType<ApyxKyberChannel['proveOrderFills']>>();
+    const receipts = new Map<string, Promise<KyberMinedReceipt | null | undefined>>();
+    const readReceipt = (txHash: string) => {
+      let receipt = receipts.get(txHash);
+      if (!receipt) {
+        receipt = rpc.request('eth_getTransactionReceipt', [txHash]) as Promise<KyberMinedReceipt | null | undefined>;
+        receipts.set(txHash, receipt);
+      }
+      return receipt;
+    };
     for (const fill of pendingFills) {
       if (signal.aborted) break;
       const order = host.store.getKyberOrder(fill.orderHash);
@@ -1152,11 +1166,10 @@ export class ApyxKyberChannel {
 
       if (fill.blockNumber <= finalizedBlock.number) {
         if (!scanCoversFinalized) continue;
-        if (rescanOrders.has(order.orderHash)) continue;
         try {
           let proof = orderProofs.get(order.orderHash);
           if (!proof) {
-            proof = this.proveOrderFills(host.store, rpc, order, finalizedBlock);
+            proof = this.proveOrderFills(host, rpc, order, finalizedBlock, latestBlock.number, readReceipt, signal);
             orderProofs.set(order.orderHash, proof);
           }
           const { verified, localFills } = await proof;
@@ -1182,27 +1195,7 @@ export class ApyxKyberChannel {
           } else if (sameTx.length === 0) {
             // 同一个块哈希不能有两份不同的回执。索引缺项只能重读，不能据此平掉保护仓位。
             if (verified.blockHashes.get(fill.blockNumber) === fill.blockHash) continue;
-            const hint = host.store.getMeta(hintKey);
-            if (hint !== null && Number(hint) > finalizedBlock.number) continue;
-            const receipt = await rpc.request('eth_getTransactionReceipt', [fill.txHash]);
-            if (signal.aborted) break;
-            if (receipt !== null) {
-              const row = receipt as { transactionHash?: string; blockHash?: string; blockNumber?: string; status?: string; logs?: unknown } | undefined;
-              if (row?.transactionHash?.toLowerCase() !== fill.txHash || !/^0x[0-9a-f]{64}$/i.test(row.blockHash ?? '')) continue;
-              const height = checkedBlockNumber(row.blockNumber);
-              if (height > latestBlock.number) continue;
-              if (hint !== String(height)) host.store.setMeta(hintKey, String(height));
-              const hash = row.blockHash!.toLowerCase();
-              if (verified.blockHashes.get(height) !== hash) continue;
-              const events = confirmedKyberReceiptFills(row.logs, row.status, fill.txHash, hash, height);
-              if (!events) continue;
-              let conflict = false;
-              for (const event of events) {
-                if (await this.holdCrossOrderFill(host, event)) conflict = true;
-              }
-              if (conflict || events.some(event => event.orderHash === order.orderHash)) continue;
-            }
-            // 先从回执补记范围查询漏掉的重入高度。仅在决定回滚时要求订单已过有效期并且其他规范成交守恒。
+            // proveOrderFills 已在整单守恒前补查原交易的重入位置与规范回执。
             if (finalizedBlock.timestamp <= order.expiredAt + 60 || !verified.conservationOk) continue;
             const reason = `Kyber 预对冲成交（${fill.txHash.slice(0, 12)}…#${fill.logIndex}）在主网 finalized 规范块中不存在（发生重组回滚）`;
             await this.handleReorgOrMismatch(host, fill.txHash, fill.logIndex, fill.positionId, reason, cfg, signal);
@@ -1293,12 +1286,36 @@ export class ApyxKyberChannel {
     });
   }
 
-  private async proveOrderFills(store: ApyxExecStore, rpc: RpcClient, order: ApyxKyberOrderRecord, finalHeader: FinalityBlockHeader) {
+  private async proveOrderFills(host: KyberEngineHost, rpc: RpcClient, order: ApyxKyberOrderRecord, finalHeader: FinalityBlockHeader,
+    latestHeight: number, readReceipt: (hash: string) => Promise<KyberMinedReceipt | null | undefined>, signal: AbortSignal) {
+    const store = host.store;
     const localFills = store.listKyberFillEventsByOrder(order.orderHash).filter(f => f.state !== 'reorg_reverted');
     const heights = new Set(localFills.map(f => f.blockNumber).filter(n => n <= finalHeader.number));
-    for (const txHash of new Set(localFills.map(f => f.txHash))) {
-      const hint = store.getMeta(kyberFillBlockKey(order.orderHash, txHash));
+    const displaced = new Map<string, KyberMinedReceipt | null>();
+    for (const fill of localFills) {
+      const hintKey = kyberFillBlockKey(order.orderHash, fill.txHash);
+      const hint = store.getMeta(hintKey);
       if (hint !== null && /^\d+$/.test(hint) && Number(hint) <= finalHeader.number) heights.add(Number(hint));
+      if (fill.state === 'finalized' || fill.blockNumber > finalHeader.number || displaced.has(fill.txHash)) continue;
+      const canonical = await verifyKyberBlockFinalized(rpc, fill.blockNumber, finalHeader, this.finalityProgress);
+      if (canonical === fill.blockHash) continue;
+      // 先定位本单所有离链交易，再核对撤前余额。另一笔晚到的成交也会改变整单守恒。
+      const row = await readReceipt(fill.txHash);
+      signal.throwIfAborted();
+      if (row === null) {
+        if (hint !== null && Number(hint) > finalHeader.number) throw new FinalityProofPending('等待候选重入块最终确认');
+        displaced.set(fill.txHash, null);
+        continue;
+      }
+      if (row?.transactionHash?.toLowerCase() !== fill.txHash || !/^0x[0-9a-f]{64}$/i.test(row.blockHash ?? '')) {
+        throw new FinalityProofPending('交易回执身份尚未核实');
+      }
+      const height = checkedBlockNumber(row.blockNumber);
+      if (height > latestHeight) throw new FinalityProofPending('重入块超过本轮链头');
+      if (hint !== String(height)) store.setMeta(hintKey, String(height));
+      if (height > finalHeader.number) throw new FinalityProofPending('重入块尚未最终确认');
+      heights.add(height);
+      displaced.set(fill.txHash, row);
     }
     const verified = await verifyKyberOrderFinality(rpc, {
       orderHash: order.orderHash as Hex, makingAmountRaw: BigInt(order.makingAmountRaw),
@@ -1306,7 +1323,31 @@ export class ApyxKyberChannel {
       candidateBlockNumbers: [...heights], finalHeader, progress: this.finalityProgress,
       cancelEvidence: { owner: order.owner, candidateHeight: store.getMeta(kyberCancelBlockKey(order.orderHash)) },
     });
+    signal.throwIfAborted();
+    for (const [txHash, row] of displaced) {
+      const candidates = verified.canonicalFills.filter(event => event.txHash === txHash);
+      if (row === null) {
+        if (candidates.length) throw new FinalityProofPending('规范成交与暂缺回执待核对');
+        continue;
+      }
+      const height = checkedBlockNumber(row.blockNumber);
+      const hash = verified.blockHashes.get(height);
+      const events = hash && confirmedKyberReceiptFills(row, txHash, hash, height);
+      if (!events || await this.hasReceiptConflict(host, events)) throw new FinalityProofPending('完整规范回执或成交归属待核对');
+      const own = events.filter(event => event.orderHash === order.orderHash);
+      if (own.length !== candidates.length || !candidates.every(candidate => own.some(event => event.logIndex === candidate.logIndex
+        && event.makingAmount === candidate.makingAmount && event.takingAmount === candidate.takingAmount
+        && event.remainingMakerAmount === candidate.remainingMakerAmount))) throw new FinalityProofPending('回执与锁块成交尚不一致');
+    }
     return { verified, localFills };
+  }
+
+  private async hasReceiptConflict(host: KyberEngineHost, events: KyberOrderFilledEvent[]): Promise<boolean> {
+    let conflict = false;
+    for (const event of events) {
+      if (await this.holdCrossOrderFill(host, event)) conflict = true;
+    }
+    return conflict;
   }
 
   private async holdCrossOrderFill(host: KyberEngineHost, event: KyberOrderFilledEvent): Promise<boolean> {

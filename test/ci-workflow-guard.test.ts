@@ -229,6 +229,46 @@ test('ci-perf-audit：预算判定、分片浏览器识别、连续恢复不刷�
   assert.match(md, /超预算告警/);
   assert.match(md, /web-browser \(1\)/);
 
+  // Re-run of one failed shard: attempt-1 jobs started before the attempt-2 run_started_at and must not be
+  // charged as queueing, nor may the short attempt-2 span be judged as the run's wall time.
+  // GitHub stamps every job of the re-run, copied or not, with the new run_attempt.
+  const rerunJobs = [
+    makeJob('platform-plan', 2, 10),
+    makeJob('check', 2, 34),
+    makeJob('test (1)', 11, 53, [['Run npm test', 21, 51]]),
+    makeJob('test (2)', 146, 195, [['Run npm test', 156, 193]]),
+  ].map(job => ({ ...job, run_attempt: 2 }));
+  const rerun = evaluateRunPerformance({
+    run: { id: 102, event: 'push', head_branch: 'main', head_sha: 'c'.repeat(40), run_attempt: 2, created_at: iso(0), run_started_at: iso(140), updated_at: iso(196) },
+    jobs: rerunJobs,
+    recentNormalWallSecs: [20, 21, 22, 20, 21],
+  });
+  assert.equal(rerun.partialRerun, true);
+  assert.equal(rerun.runAttempt, 2);
+  assert.deepEqual(rerun.findings.map(f => f.code), []);
+  assert.equal(rerun.topJobs.find(j => j.name === 'test (2)')?.queueSec, 6);
+  assert.equal(rerun.topJobs.find(j => j.name === 'test (1)')?.queueSec, 1);
+  assert.match(renderAuditMarkdown({ audit: rerun, runUrl: 'https://example/runs/102', staticDrift: null, streak: null }), /只重跑了部分任务/);
+  // The same timestamps as a single attempt are a genuinely slow run and stay reported.
+  const naive = evaluateRunPerformance({
+    run: { id: 103, event: 'push', head_branch: 'main', head_sha: 'd'.repeat(40), run_attempt: 1, run_started_at: iso(0), updated_at: iso(196) },
+    jobs: rerunJobs.map(job => ({ ...job, run_attempt: 1 })),
+  });
+  assert.equal(naive.partialRerun, false);
+  assert.ok(naive.findings.some(f => f.code === 'normal_wall'));
+  // A queued root job in the re-run attempt is still reported.
+  const rerunQueued = evaluateRunPerformance({
+    run: { id: 104, event: 'push', head_branch: 'main', head_sha: 'e'.repeat(40), run_attempt: 2, created_at: iso(0), run_started_at: iso(140), updated_at: iso(230) },
+    jobs: [makeJob('platform-plan', 2, 10), makeJob('check', 180, 210)].map(job => ({ ...job, run_attempt: 2 })),
+  });
+  assert.deepEqual(rerunQueued.findings.map(f => f.code), ['runner_queue']);
+  // With two earlier attempts the copied job's own attempt start is unknown, so no queue time is invented.
+  const thirdAttempt = evaluateRunPerformance({
+    run: { id: 105, event: 'push', head_branch: 'main', head_sha: 'f'.repeat(40), run_attempt: 3, created_at: iso(0), run_started_at: iso(300), updated_at: iso(340) },
+    jobs: [makeJob('platform-plan', 2, 10), makeJob('check', 150, 180), makeJob('test (1)', 150, 190, [['Run npm test', 160, 188]]), makeJob('lint', 302, 330)].map(job => ({ ...job, run_attempt: 3 })),
+  });
+  assert.deepEqual(thirdAttempt.findings.map(f => f.code), []);
+
   // Streak state machine: no recovery spam on runs 4..N when no issue is open.
   const w1 = nextStreakState({}, { runId: 1, status: 'warn' });
   assert.equal(w1.issueAction, 'none');

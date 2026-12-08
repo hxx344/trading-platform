@@ -164,6 +164,13 @@ function stepDuration(job, predicate) {
 export function evaluateRunPerformance({ run, jobs, recentNormalWallSecs = [], staticDrift = null, budgets = DEFAULT_BUDGETS }) {
   const activeJobs = (jobs ?? []).filter(j => j.conclusion !== 'skipped' && j.started_at && j.completed_at);
   const runStartMs = Date.parse(run.run_started_at || run.created_at);
+  // "Re-run failed jobs" copies the untouched jobs into the new attempt with their original timestamps and the
+  // new run_attempt, while run_started_at moves to the re-run. A job that started before run_started_at is such
+  // a copy; its own attempt began at created_at only when exactly one attempt preceded this one.
+  const latestAttempt = Number.isSafeInteger(run.run_attempt) && run.run_attempt > 0 ? run.run_attempt : 1;
+  const carriedOver = j => latestAttempt > 1 && Date.parse(j.started_at) < runStartMs;
+  const partialRerun = activeJobs.some(carriedOver);
+  const firstAttemptStartMs = latestAttempt === 2 ? Date.parse(run.created_at ?? '') : NaN;
   const runEndMs = activeJobs.length
     ? Math.max(...activeJobs.map(j => Date.parse(j.completed_at)))
     : Date.parse(run.updated_at || run.created_at);
@@ -189,7 +196,10 @@ export function evaluateRunPerformance({ run, jobs, recentNormalWallSecs = [], s
     const isDependent = j.name.startsWith('platform-systemd') || j.name.startsWith('signal-runtime')
       || /^test \(\d+\)$/.test(j.name) || j.name === 'web-browser' || j.name.startsWith('web-browser (');
     const isHeavyDependent = j.name.startsWith('platform-systemd') || j.name.startsWith('signal-runtime');
-    const refMs = isDependent ? planEndMs : runStartMs;
+    const carried = carriedOver(j);
+    const attemptStartMs = carried ? firstAttemptStartMs : runStartMs;
+    const sameAttemptAsPlan = planJob && carriedOver(planJob) === carried && (!carried || latestAttempt === 2);
+    const refMs = isDependent && planJob ? (sameAttemptAsPlan ? planEndMs : attemptStartMs) : attemptStartMs;
     const startMs = Date.parse(j.started_at);
     const queueSec = Number.isFinite(refMs) && Number.isFinite(startMs) && startMs > refMs ? Math.round((startMs - refMs) / 1000) : 0;
     return {
@@ -205,8 +215,8 @@ export function evaluateRunPerformance({ run, jobs, recentNormalWallSecs = [], s
     findings.push({ level, code, metric, actual, budget, detail, action });
   };
 
-  const baselineMedianSec = category === 'normal' && recentNormalWallSecs.length >= 3 ? median(recentNormalWallSecs) : null;
-  if (category === 'normal') {
+  const baselineMedianSec = category === 'normal' && !partialRerun && recentNormalWallSecs.length >= 3 ? median(recentNormalWallSecs) : null;
+  if (category === 'normal' && !partialRerun) {
     if (wallSec > budgets.normalWallAlertSec) {
       pushFinding('alert', 'normal_wall', '常规 CI 总耗时', `${wallSec}s`, `<=${budgets.normalWallAlertSec}s`,
         `最慢任务：${jobStats[0]?.name ?? '-'}（${jobStats[0]?.durSec ?? 0}s，排队 ${jobStats[0]?.queueSec ?? 0}s）`,
@@ -394,6 +404,8 @@ export function evaluateRunPerformance({ run, jobs, recentNormalWallSecs = [], s
     wallSec,
     baselineMedianSec,
     activeJobCount: activeJobs.length,
+    runAttempt: latestAttempt,
+    partialRerun,
     topJobs: jobStats.slice(0, 5),
     testSummary: testMax ? { max: testMax, min: testMin, skew: testSkew, shards: testStepDurs.length } : null,
     status,
@@ -439,6 +451,9 @@ export function renderAuditMarkdown({ audit, runUrl, staticDrift, streak }) {
     `- **类型 / 墙钟 / 活跃任务**：\`${audit.category}\` / **${audit.wallSec}s** / ${audit.activeJobCount} jobs`
       + (audit.baselineMedianSec !== null ? `（近主线常规中位数 ${audit.baselineMedianSec}s）` : ''),
   ];
+  if (audit.partialRerun) {
+    lines.push(`- **重跑**：第 ${audit.runAttempt} 次尝试只重跑了部分任务，墙钟仅为本次尝试的跨度，不参与总耗时与基线判定；排队等待按各任务所在尝试的起点计算`);
+  }
   if (audit.testSummary) {
     lines.push(`- **单测分片（${audit.testSummary.shards} 片）**：最慢 \`${audit.testSummary.max.name}\` ${audit.testSummary.max.sec}s，最快 \`${audit.testSummary.min.name}\` ${audit.testSummary.min.sec}s，偏斜 **${audit.testSummary.skew}x**`);
   }
@@ -651,7 +666,8 @@ async function runAudit(opts) {
   const historyBody = await ghJson(api, repo, 'actions/workflows/ci.yml/runs?branch=main&event=push&status=success&per_page=20', token);
   const recentNormalWallSecs = [];
   for (const r of historyBody.workflow_runs ?? []) {
-    if (r.id >= run.id || recentNormalWallSecs.length >= 10) continue;
+    // A re-run's run_started_at..updated_at spans only its last attempt and would drag the median down.
+    if (r.id >= run.id || recentNormalWallSecs.length >= 10 || (r.run_attempt ?? 1) > 1) continue;
     const dur = durationSec(r.run_started_at || r.created_at, r.updated_at);
     if (dur > 0 && dur <= 160) recentNormalWallSecs.push(dur);
   }

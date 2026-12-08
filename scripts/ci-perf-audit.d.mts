@@ -59,6 +59,8 @@ export interface AuditResult {
   wallSec: number;
   baselineMedianSec: number | null;
   activeJobCount: number;
+  runAttempt: number;
+  partialRerun: boolean;
   topJobs: Array<{ name: string; durSec: number; queueSec: number; isDependent: boolean }>;
   testSummary: { max: { name: string; sec: number }; min: { name: string; sec: number }; skew: number; shards: number } | null;
   status: 'ok' | 'warn' | 'alert';
@@ -104,7 +106,7 @@ export function analyzeStaticDrift(input: {
   budgets?: CiPerfBudgets;
 }): StaticDriftReport;
 export function evaluateRunPerformance(input: {
-  run: { id: number; event: string; head_branch: string; head_sha: string; run_started_at?: string; created_at?: string; updated_at?: string };
+  run: { id: number; event: string; head_branch: string; head_sha: string; run_attempt?: number; run_started_at?: string; created_at?: string; updated_at?: string };
   jobs: Array<{
     name: string;
     conclusion?: string | null;

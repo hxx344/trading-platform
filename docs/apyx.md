@@ -526,7 +526,7 @@ EOA 以热钱包、Vault 以金库作为订单所有者和收款人。单笔查�
 
 **验证**
 
-- `test/apyx-page.test.ts` 覆盖表单只产出金库载荷。`test/apyx-exec.test.ts` 新增一条用例：未绑定钱包时，`mode: 'eoa'`、不带 `mode`、`mode: 'VAULT'`、`mode` 为数组、请求体为数组 / `null` / 字符串都返回 400 `eoa_setup_removed`，钱包保持未配置且不写钱包文件；金库载荷混带 `privateKey` 返回 400 `unknown_field`；正常金库载荷经 HTTP 绑定成功，Operator 取自 `operatorPrivateKey`。另在已绑定金库的用例里断言被拒绝的 EOA 请求不改动金库。
+- `test/apyx-page.test.ts` 覆盖表单只产出金库载荷。`test/apyx-exec-vault.test.ts` 新增一条用例：未绑定钱包时，`mode: 'eoa'`、不带 `mode`、`mode: 'VAULT'`、`mode` 为数组、请求体为数组 / `null` / 字符串都返回 400 `eoa_setup_removed`，钱包保持未配置且不写钱包文件；金库载荷混带 `privateKey` 返回 400 `unknown_field`；正常金库载荷经 HTTP 绑定成功，Operator 取自 `operatorPrivateKey`。另在已绑定金库的用例里断言被拒绝的 EOA 请求不改动金库。
 - 已运行：`pnpm check` 通过；`node --test` 跑 12 个 `test/apyx-*.test.ts`，186 项全部通过；`pnpm build:web` 通过；`web/browser/loading.test.mjs` 通过（在审查修复之前跑的）。审查记录见 [reviews/2026-12-07-apyx-simplify-eoa.md](reviews/2026-12-07-apyx-simplify-eoa.md)。
 - 替身后端 `scripts/dev-apyx.ts`（已配置与 `--unconfigured`）上用 Chrome 在 1280 与 390 宽度看过五个页签：无整页横向溢出，控制台只有替身缺失接口的 404（改动前同样存在）。
 - 未运行：全量 `pnpm test`（只跑了 Apyx 相关测试，其余由 CI 覆盖）；已有 EOA 钱包文件的页面状态（替身没有这个场景，只过了类型检查）；真实主网与真实账户。

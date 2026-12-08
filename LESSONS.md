@@ -417,9 +417,9 @@ Base 交易可能先收到回执，再遇到短重组、索引延迟或缺少 L1
 
 同 nonce 有多份回执时，先核对各自的最终交易身份。候选或费用仍待核对时保留该组，继续处理其他交易和本区块的池、日报。两个不同哈希均获最终证明才判冲突。离线证据见 `test/mev-engine.test.ts` 的多 nonce 逐块处理、乱序回执、旧账本同 nonce 回滚或替换、跨午夜补费和重启用例。
 
-发送应答中的哈希须与本地签名一致。节点称 nonce 太低时，仍须按原哈希核对；回执缺失且原交易仍可见时，不能单凭 nonce 已使用就判定被替换。用错号回显、随后可见的原回执以及重启的无编号部署验证。见 `test/apyx-exec.test.ts` 和 `test/mev-setup.test.ts`，均使用替身节点。
+发送应答中的哈希须与本地签名一致。节点称 nonce 太低时，仍须按原哈希核对；回执缺失且原交易仍可见时，不能单凭 nonce 已使用就判定被替换。用错号回显、随后可见的原回执以及重启的无编号部署验证。见 `test/apyx-exec-cow-positions.test.ts` 和 `test/mev-setup.test.ts`，均使用替身节点。
 
-同一 Operator 的部署、授权和金库操作共用以太坊账户 nonce。取消向导会删掉热私钥，仍须保留原签名交易的公开占号记录。加价时按原费用还原哈希，确认 Owner、Operator 和构造参数相同。分别验证保留原暂存满五分钟后加价、取消后换 Owner、跨操作重启和切到落后节点的情况，见 `test/apyx-exec.test.ts` 与 `test/apyx-deploy-nonce.test.ts`。
+同一 Operator 的部署、授权和金库操作共用以太坊账户 nonce。取消向导会删掉热私钥，仍须保留原签名交易的公开占号记录。加价时按原费用还原哈希，确认 Owner、Operator 和构造参数相同。分别验证保留原暂存满五分钟后加价、取消后换 Owner、跨操作重启和切到落后节点的情况，见 `test/apyx-exec*.test.ts` 与 `test/apyx-deploy-nonce.test.ts`。
 
 <a id="l214"></a>
 
@@ -497,7 +497,7 @@ Apyx 的实时理论 CR 用 STRC 永续现价除以 Chainlink `STRC / USD`，再
 
 **以后做法：** 故障转移广播层按节点逐一记录每次尝试的处置（`accepted` / `rejected` / `unknown`）并通过结构化结果/错误对象暴露；仅当**全部**已尝试节点均明确确定性拒收且零节点出现超时、网络错误、5xx/429、回显哈希不符或 `nonce too low` 时，才允许整体归类为 `rejected`；只要存在任一 `unknown`，整体必须返回 `unknown` 并保留 `txHash` 与 `nonce`，让调用方保持 `sent`/`inflight` 经链上回执与规范 nonce 收敛（配合 L213）。
 
-**如何验证与证据：** `src/apyx/wallet.ts`（`broadcastRawTransaction`、`FailoverBroadcastError`）、`src/apyx/flash-loop-wallet.ts`、`src/apyx/flash-loop-builder.ts`、`src/apyx/exec-engine.ts`、`src/apyx/flash-loop-engine.ts` 及 `test/apyx-wallet-finality.test.ts`、`test/apyx-flash-loop-infra.test.ts`、`test/apyx-exec.test.ts`、`test/apyx-flash-loop-engine.test.ts` 中「节点 A 超时 + 节点 B 明确拒收 -> 保留 `unknown` 并持续链上收敛」离线回归用例。未在真实主网节点上执行广播验证。
+**如何验证与证据：** `src/apyx/wallet.ts`（`broadcastRawTransaction`、`FailoverBroadcastError`）、`src/apyx/flash-loop-wallet.ts`、`src/apyx/flash-loop-builder.ts`、`src/apyx/exec-engine.ts`、`src/apyx/flash-loop-engine.ts` 及 `test/apyx-wallet-finality.test.ts`、`test/apyx-flash-loop-infra.test.ts`、`test/apyx-exec-regressions.test.ts`、`test/apyx-flash-loop-engine.test.ts` 中「节点 A 超时 + 节点 B 明确拒收 -> 保留 `unknown` 并持续链上收敛」离线回归用例。未在真实主网节点上执行广播验证。
 
 <a id="l221"></a>
 
@@ -521,7 +521,7 @@ Apyx 的实时理论 CR 用 STRC 永续现价除以 Chainlink `STRC / USD`，再
 
 **以后做法：** 应急放行与死 nonce 阻断统一按 nonce 分组统计（低 nonce 组须 exact 1 笔 `>=2` 规范确认且 `latestNonce > n`，目标 RBF 最高 nonce 组须 `latestNonce <= maxNonce` 且零规范/未证回执，估算计划强制 `overrideNonce >= chainNonce`）；双轨收敛采用两阶段并在命中仍在 `pending` 的同 `(vault, operator, nonce)` 己方伴生交易时跨拍暂缓结清；`tip_confirmed` 晋升 `finalized` 前检测到块高或块哈希变更须先拉规范回执重算账本（拉取失败留 `tip_confirmed` 不删快照），高 nonce 冲突查询覆盖 `tip_confirmed` 与 `finalized` 并按 `(mode, wallet, operator)` 隔离；`emergency_pause` 己方替换仅在伴生交易未终局失败（非 `reverted`/`rejected`/`dropped`）时才豁免 `security` 熔断。
 
-**如何验证与证据：** `src/apyx/exec-engine.ts`、`src/apyx/wallet.ts`、`src/apyx/flash-loop-engine.ts`、`src/apyx/flash-loop-store.ts` 及 `test/apyx-exec.test.ts`、`test/apyx-flash-loop-engine.test.ts` 中多 nonce RBF、死 nonce 阻断、pending 伴生暂缓、良性重组直达 finalized 与轮换 Operator 隔离离线回归用例；详见[Apyx 全栈安全审计整改记录](docs/reviews/2026-12-08-apyx-full-audit-remediation.md)。未在真实主网节点上验证。
+**如何验证与证据：** `src/apyx/exec-engine.ts`、`src/apyx/wallet.ts`、`src/apyx/flash-loop-engine.ts`、`src/apyx/flash-loop-store.ts` 及 `test/apyx-exec-regressions.test.ts`、`test/apyx-flash-loop-engine.test.ts` 中多 nonce RBF、死 nonce 阻断、pending 伴生暂缓、良性重组直达 finalized 与轮换 Operator 隔离离线回归用例；详见[Apyx 全栈安全审计整改记录](docs/reviews/2026-12-08-apyx-full-audit-remediation.md)。未在真实主网节点上验证。
 
 <a id="l223"></a>
 
@@ -533,7 +533,7 @@ Apyx 的实时理论 CR 用 STRC 永续现价除以 Chainlink `STRC / USD`，再
 
 **以后做法：** 多节点故障转移层在探测邻节点后须二次复核共识上限并剔除离群节点，跳变超步长时重建 `corroborated` 集合，并在自愈降高时通过 `onWatermarkHealed` 回调通知引擎；引擎侧仅在降幅超过 `MAX_RPC_HEAD_JUMP_BLOCKS`（64 块）时同步下调自身已核实基线与运行中 `watcher.resetHighWatermark(...)`（保留正常小幅滞后 `#14 P2-6` 拦截），且不在复用缓存 RPC 时用旧引擎高度反灌节点层、在 `await` 后重读基线；所有更新 `lastVerifiedHttpBlock` 或 HTTP 锚点的路径必须强制校验非零区块时间戳通过 `vaultHeadIsCurrent`，严禁缺失/异常时间戳或裸 `eth_blockNumber` 续期锚点；`readBoundVault` 区分块号边界越界（`headBoundsValid` 失败即拒收清缓存）与仅时间戳陈旧（`vault.error` 阻断实盘同时保持待机节流）。
 
-**如何验证与证据：** `src/apyx/contracts.ts`、`src/apyx/wallet.ts`、`src/apyx/exec-engine.ts`、`src/apyx/flash-loop-wallet.ts`、`src/apyx/flash-loop-watcher.ts`、`src/apyx/flash-loop-engine.ts` 及 `test/apyx-wallet-finality.test.ts`、`test/apyx-exec.test.ts`、`test/apyx-flash-loop-infra.test.ts`、`test/apyx-flash-loop-engine.test.ts` 中 3 节点冷启动探测、运行态 watcher 共识自愈、`zero_ts`/`blocknum_only` 不续期锚点与 `RPC 降耗回归 B/D` 离线回归用例；详见[Apyx 安全审计整改审查记录](docs/reviews/2026-12-08-apyx-audit-fixes.md)。未在真实主网节点上验证。
+**如何验证与证据：** `src/apyx/contracts.ts`、`src/apyx/wallet.ts`、`src/apyx/exec-engine.ts`、`src/apyx/flash-loop-wallet.ts`、`src/apyx/flash-loop-watcher.ts`、`src/apyx/flash-loop-engine.ts` 及 `test/apyx-wallet-finality.test.ts`、`test/apyx-exec-vault.test.ts`、`test/apyx-flash-loop-infra.test.ts`、`test/apyx-flash-loop-engine.test.ts` 中 3 节点冷启动探测、运行态 watcher 共识自愈、`zero_ts`/`blocknum_only` 不续期锚点与 `RPC 降耗回归 B/D` 离线回归用例；详见[Apyx 安全审计整改审查记录](docs/reviews/2026-12-08-apyx-audit-fixes.md)。未在真实主网节点上验证。
 
 <a id="l224"></a>
 

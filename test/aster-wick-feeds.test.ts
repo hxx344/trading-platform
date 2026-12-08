@@ -244,7 +244,7 @@ test('normalizeWickConfig 校验 symbolBookFreshnessMs 默认值与边界，前�
 
 // ---- 2. AsterPublicFeed parsing, L100 guards, keepalive, hot-sub, cache clear ----------------------
 
-test('AsterPublicFeed 解析 @bookTicker/@aggTrade、L100 单调拒绝、异常帧过滤、热订阅与断连清缓存', () => {
+test('AsterPublicFeed 解析 @bookTicker/@aggTrade、L100 单调拒绝、异常帧过滤、热订阅与协议错退避重连', async () => {
   let wall = 1_700_000_000_000;
   let mono = 10_000;
   const { factory, sockets } = makeMockWsFactory();
@@ -308,10 +308,21 @@ test('AsterPublicFeed 解析 @bookTicker/@aggTrade、L100 单调拒绝、异常�
     assert.equal(trades[0]!.price, '0.196');
     assert.equal(trades[0]!.isBuyerMaker, true);
 
-    // Duplicate/older aggTradeId rejected
+    // Duplicate/older aggTradeId, zero/missing qty, and combined stream prefix mismatch rejected
     feed.ingestPayload({ e: 'aggTrade', s: 'ALGOUSDT', a: 5001, p: '0.1950', q: '100', T: wall + 60, m: true });
     feed.ingestPayload({ e: 'aggTrade', s: 'ALGOUSDT', a: 5000, p: '0.1950', q: '100', T: wall + 60, m: true });
+    feed.ingestPayload({ e: 'aggTrade', s: 'ALGOUSDT', a: 5002, p: '0.1950', q: '0', T: wall + 61, m: true });
+    feed.ingestPayload({ e: 'aggTrade', s: 'ALGOUSDT', a: 5003, p: '0.1950', T: wall + 62, m: true });
+    feed.ingestPayload({
+      stream: 'dogeusdt@aggTrade',
+      data: { e: 'aggTrade', s: 'ALGOUSDT', a: 5004, p: '0.1950', q: '10', T: wall + 63, m: true },
+    });
     assert.equal(trades.length, 1);
+
+    // T: 0 must fall back to valid E instead of setting tradeTime=0
+    feed.ingestPayload({ e: 'aggTrade', s: 'ALGOUSDT', a: 5005, p: '0.1950', q: '10', T: 0, E: wall + 70, m: true });
+    assert.equal(trades.length, 2);
+    assert.equal(trades[1]!.tradeTime, wall + 70);
 
     // Hot SUBSCRIBE / UNSUBSCRIBE updates chunk without reconnecting, prunes removed symbol
     feed.setSymbols(['ALGOUSDT', 'DOGEUSDT']);
@@ -323,17 +334,35 @@ test('AsterPublicFeed 解析 @bookTicker/@aggTrade、L100 单调拒绝、异常�
     assert.ok(sockets[0]!.sent.some(msg => msg.includes('"UNSUBSCRIBE"') && msg.includes('algousdt@bookTicker')));
     assert.equal(feed.getBook('ALGOUSDT'), null);
 
+    // Post-UNSUBSCRIBE in-flight WS frame for removed ALGOUSDT must be dropped (P2-4)
+    sockets[0]!.emit('message', {
+      data: JSON.stringify({
+        stream: 'algousdt@bookTicker',
+        data: { e: 'bookTicker', u: 200, s: 'ALGOUSDT', b: '0.1998', B: '100', a: '0.2002', A: '100', T: wall + 90 },
+      }),
+    });
+    assert.equal(feed.getBook('ALGOUSDT'), null);
+
     // Ingest DOGEUSDT then verify control ack does not crash or emit ticks
-    feed.ingestPayload({ e: 'bookTicker', u: 1, s: 'DOGEUSDT', b: '0.1000', B: '100', a: '0.1002', A: '100', T: wall + 100 });
+    sockets[0]!.emit('message', {
+      data: JSON.stringify({
+        stream: 'dogeusdt@bookTicker',
+        data: { e: 'bookTicker', u: 1, s: 'DOGEUSDT', b: '0.1000', B: '100', a: '0.1002', A: '100', T: wall + 100 },
+      }),
+    });
     assert.ok(feed.getBook('DOGEUSDT', 30_000));
     sockets[0]!.emit('message', { data: JSON.stringify({ id: 1, result: ['dogeusdt@bookTicker', 'dogeusdt@aggTrade'] }) });
     assert.equal(books.length, 2);
 
-    // Protocol error triggers close, clears cache, and opens replacement socket with hot-updated symbol set
+    // Protocol error closes socket, clears cache, and schedules exponential backoff (NOT sync zero-delay reconnect, P1-1)
     sockets[0]!.emit('message', { data: JSON.stringify({ code: 3, msg: 'Invalid request' }) });
     assert.equal(sockets[0]!.closed, true);
     assert.equal(feed.getBook('DOGEUSDT'), null);
     assert.equal(feed.health().outageCount, 1);
+    assert.equal(sockets.length, 1); // backoff scheduled (1000ms for attempt=1), not zero-delay!
+
+    // After backoff elapses, replacement socket opens with latest hot-updated DOGEUSDT set only
+    await new Promise(resolve => setTimeout(resolve, 1_150));
     assert.equal(sockets.length, 2);
     assert.ok(sockets[1]!.url.includes('dogeusdt@bookTicker/dogeusdt@aggTrade'));
     assert.ok(!sockets[1]!.url.includes('algousdt'));
@@ -684,5 +713,321 @@ test('Binance 分层新鲜度：全局流活跃时安静小币种 20s 不断挂�
     feed.stop();
     store.close();
     cleanDir(dir);
+  }
+});
+
+// ---- 6. AsterPublicFeed watchdog (keepalive vs business silence, empty subs, keepalive fail, 23h50m, multi-shard shrink) ----
+
+test('AsterPublicFeed 看门狗：保活回包不掩盖 95s 业务静默、空订阅与发送失败走退避、23h50m 轮换与多分片缩容不复活旧分片', () => {
+  let wall = 1_700_000_000_000;
+  let mono = 10_000;
+  const { factory, sockets } = makeMockWsFactory();
+  const feed = new AsterPublicFeed({
+    wsFactory: factory,
+    now: () => wall,
+    monoNow: () => mono,
+  });
+
+  try {
+    feed.setSymbols(['ALGOUSDT']);
+    feed.start();
+    sockets[0]!.emit('open');
+
+    // 1) At +31s: 30s LIST_SUBSCRIPTIONS keepalive is sent; control ack refreshes lastRecvMono ONLY (not lastMarketMono!)
+    mono += 31_000; wall += 31_000;
+    feed.checkWatchdog();
+    assert.equal(sockets[0]!.sent.length, 1);
+    assert.ok(sockets[0]!.sent[0]!.includes('"LIST_SUBSCRIPTIONS"'));
+    sockets[0]!.emit('message', { data: JSON.stringify({ id: 1, result: ['algousdt@bookTicker', 'algousdt@aggTrade'] }) });
+    assert.equal(sockets[0]!.closed, false);
+
+    // At +65s: another keepalive + control ack; still under 95s business silence
+    mono += 34_000; wall += 34_000;
+    feed.checkWatchdog();
+    assert.equal(sockets[0]!.sent.length, 2);
+    sockets[0]!.emit('message', { data: JSON.stringify({ id: 2, result: ['algousdt@bookTicker', 'algousdt@aggTrade'] }) });
+    assert.equal(sockets[0]!.closed, false);
+
+    // At +96s (>95s with zero business ticks despite fresh control acks): watchdog closes and schedules backoff (no sync socket)
+    mono += 31_000; wall += 31_000;
+    feed.checkWatchdog();
+    assert.equal(sockets[0]!.closed, true);
+    assert.equal(sockets.length, 1);
+    assert.match(feed.health().lastError ?? '', /业务行情静默/);
+
+    // 2) Empty LIST_SUBSCRIPTIONS result triggers backoff retry
+    feed.stop();
+    feed.setSymbols(['DOGEUSDT']);
+    feed.start();
+    const s2 = sockets[1]!;
+    s2.emit('open');
+    s2.emit('message', { data: JSON.stringify({ id: 9, result: [] }) });
+    assert.equal(s2.closed, true);
+    assert.match(feed.health().lastError ?? '', /订阅列表为空/);
+
+    // 3) Keepalive send failure triggers backoff retry
+    feed.stop();
+    feed.setSymbols(['DOGEUSDT']);
+    feed.start();
+    const s3 = sockets[2]!;
+    s3.ws.send = () => { throw new Error('broken pipe'); };
+    s3.emit('open');
+    mono += 31_000; wall += 31_000;
+    feed.checkWatchdog();
+    assert.equal(s3.closed, true);
+    assert.match(feed.health().lastError ?? '', /保活发送失败/);
+
+    // 4) 23h50m periodic rotation reconnects cleanly while receiving business ticks
+    feed.stop();
+    feed.setSymbols(['DOGEUSDT']);
+    feed.start();
+    const s4 = sockets[3]!;
+    s4.emit('open');
+    const beforePeriodic = sockets.length;
+    mono += (23 * 60 + 50) * 60_000; wall += (23 * 60 + 50) * 60_000;
+    // Deliver a fresh market tick right before periodic check so silence check does not fire first
+    s4.emit('message', {
+      data: JSON.stringify({
+        stream: 'dogeusdt@bookTicker',
+        data: { e: 'bookTicker', u: 1, s: 'DOGEUSDT', b: '0.1', B: '10', a: '0.11', A: '10', T: wall },
+      }),
+    });
+    feed.checkWatchdog();
+    assert.equal(s4.closed, true);
+    assert.equal(sockets.length, beforePeriodic + 1);
+
+    // 5) Multi-shard (>80 symbols) shrink while shard 2 is in backoff retry forces reconnectAll (P2-2)
+    feed.stop();
+    const many = Array.from({ length: 90 }, (_, i) => `SYM${i}USDT`);
+    feed.setSymbols(many);
+    feed.start();
+    const shardStart = sockets.length - 2;
+    sockets[shardStart]!.emit('open');
+    sockets[shardStart + 1]!.emit('open');
+    // Shard 2 disconnects -> enters pendingRetries=1
+    sockets[shardStart + 1]!.emit('close');
+    const countBeforeShrink = sockets.length;
+    // Shrink to 1 symbol: MUST reconnectAll (increment generation, abort shard 2 retry), NOT hot UNSUBSCRIBE
+    feed.setSymbols(['SYM0USDT']);
+    assert.equal(sockets.length, countBeforeShrink + 1);
+    assert.equal(sockets[shardStart]!.closed, true);
+  } finally {
+    feed.stop();
+  }
+});
+
+// ---- 7. BinanceBookFeed multi-shard freshness, wall-clock jump, post-UNSUBSCRIBE drop, shrink safety ----
+
+test('BinanceBookFeed 多分片独立保鲜、墙钟跳变拒收、退订在途帧丢弃与多分片缩容防旧分片复活', () => {
+  let wall = 1_700_000_000_000;
+  let mono = 100_000;
+  const { factory, sockets } = makeMockWsFactory();
+  const feed = new BinanceBookFeed({ wsFactory: factory, now: () => wall, monoNow: () => mono });
+
+  try {
+    // 190 altcoins -> splits into 2 shards (179 + 11), BOTH shards include BTCUSDT heartbeat canary
+    const syms = Array.from({ length: 190 }, (_, i) => `ALT${String(i).padStart(3, '0')}USDT`);
+    feed.setSymbols(syms);
+    feed.start();
+    assert.equal(sockets.length, 2);
+    assert.ok(sockets[0]!.url.includes('btcusdt@bookTicker'));
+    assert.ok(sockets[1]!.url.includes('btcusdt@bookTicker'));
+    sockets[0]!.emit('open');
+    sockets[1]!.emit('open');
+
+    // Feed initial ticks on both shards via real WS message events
+    sockets[0]!.emit('message', { data: JSON.stringify({ data: { s: 'BTCUSDT', b: '60000', a: '60001', T: wall } }) });
+    sockets[0]!.emit('message', { data: JSON.stringify({ data: { s: 'ALT000USDT', b: '1.00', a: '1.01', T: wall } }) });
+    sockets[1]!.emit('message', { data: JSON.stringify({ data: { s: 'BTCUSDT', b: '60000', a: '60001', T: wall } }) });
+    sockets[1]!.emit('message', { data: JSON.stringify({ data: { s: 'ALT185USDT', b: '2.00', a: '2.01', T: wall } }) });
+    assert.ok(feed.getFreshBook('ALT000USDT', 1_500, 60_000));
+    assert.ok(feed.getFreshBook('ALT185USDT', 1_500, 60_000));
+
+    // Advance 2s: ONLY Shard 1 receives BTCUSDT; Shard 2 goes silent (> 1.5s)!
+    wall += 2_000; mono += 2_000;
+    sockets[0]!.emit('message', { data: JSON.stringify({ data: { s: 'BTCUSDT', b: '60001', a: '60002', T: wall } }) });
+    // Shard 1 symbol stays fresh (quiet altcoin within 60s), Shard 2 symbol immediately rejected (P1-2)!
+    assert.ok(feed.getFreshBook('ALT000USDT', 1_500, 60_000));
+    assert.equal(feed.getFreshBook('ALT185USDT', 1_500, 60_000), null);
+
+    // Wall-clock jump while monotonic clock stays frozen (VM wake): isFresh & getFreshBook immediately reject (P1-2)
+    wall += 5_000;
+    assert.equal(feed.isFresh(1_500), false);
+    assert.equal(feed.getFreshBook('ALT000USDT', 1_500, 60_000), null);
+
+    // Multi-shard shrink while Shard 2 is in backoff retry forces reconnectAll (P2-2)
+    sockets[1]!.emit('close');
+    const beforeShrink = sockets.length;
+    feed.setSymbols(['ALT000USDT']);
+    assert.equal(sockets.length, beforeShrink + 1);
+    assert.equal(sockets[0]!.closed, true);
+
+    // Single shard open -> hot UNSUBSCRIBE drops in-flight WS frames for removed symbol (P2-4)
+    const activeSock = sockets[beforeShrink]!;
+    activeSock.emit('open');
+    feed.setSymbols(['ALT000USDT', 'ALT001USDT']);
+    feed.setSymbols(['ALT000USDT']);
+    activeSock.emit('message', { data: JSON.stringify({ data: { s: 'ALT001USDT', b: '3.00', a: '3.01', T: wall } }) });
+    assert.equal(feed.getBook('ALT001USDT'), null);
+  } finally {
+    feed.stop();
+  }
+});
+
+// ---- 8. Shadow GTX budget, live hedge retry REST force, engine shadow E2E & lifecycle stop ----------
+
+test('影子 GTX 拒单不耗刷新配额、实盘对冲重试强制 REST、引擎影子 WS 端到端成交与停流生命周期', async () => {
+  const dir = tempDir();
+  let clock = 1_700_000_000_000;
+  let mono = 50_000;
+  const sig = new AbortController().signal;
+  const store = openWickStore(dir, () => clock);
+  const binFeed = new BinanceBookFeed({ now: () => clock, monoNow: () => mono });
+  const astFeed = new AsterPublicFeed({ now: () => clock, monoNow: () => mono });
+
+  try {
+    // 1) Shadow GTX -5022 reject must NOT burn maxRestRefreshPerMin (P2-3)
+    const config: WickConfig = { ...DEFAULT_WICK_CONFIG, maxRestRefreshPerMin: 6 };
+    const algo = makeUniverseEntry('ALGOUSDT', clock);
+    const doge = makeUniverseEntry('DOGEUSDT', clock);
+    const quoter = new WickQuoter({
+      asterAccountId: 'shadow-acc',
+      aster: makeFakeAsterApi({}, () => clock),
+      feed: binFeed,
+      getAsterBook: (symbol, maxAgeMs) => astFeed.getBook(symbol, maxAgeMs),
+      store,
+      onFill: () => {},
+      now: () => clock,
+    });
+    binFeed.ingestPayload({ s: 'BTCUSDT', b: '60000', a: '60001', T: clock });
+    binFeed.ingestPayload({ s: 'ALGOUSDT', b: '0.1999', a: '0.2001', T: clock });
+    binFeed.ingestPayload({ s: 'DOGEUSDT', b: '0.1999', a: '0.2001', T: clock });
+    // ALGOUSDT ask=0.1900 crosses all 3 buy tiers -> locally rejected; sell 3 tiers + DOGEUSDT buy 3 tiers = 6 slots fit budget!
+    astFeed.ingestPayload({ e: 'bookTicker', u: 1, s: 'ALGOUSDT', b: '0.1890', B: '100', a: '0.1900', A: '100', T: clock });
+    astFeed.ingestPayload({ e: 'bookTicker', u: 1, s: 'DOGEUSDT', b: '0.1999', B: '100', a: '0.2001', A: '100', T: clock });
+
+    await quoter.reconcileAll({ universe: [algo, doge], config, mode: 'shadow', canOpenNew: true, blockedSymbols: new Set(), signal: sig });
+    assert.equal(quoter.listSlotSummaries().filter(s => s.symbol === 'ALGOUSDT' && s.side === 'buy').length, 0);
+    assert.equal(quoter.listSlotSummaries().filter(s => s.symbol === 'ALGOUSDT' && s.side === 'sell').length, 3);
+    // Without P2-3 fix, the 3 rejected ALGOUSDT buys would have burned 3 of 6 budget leaving DOGEUSDT with 0 slots!
+    assert.equal(quoter.listSlotSummaries().filter(s => s.symbol === 'DOGEUSDT').length, 3);
+
+    // 2) Live hedger: attempt 1 uses quiet WS book (0 REST), attempt 2 & 3 force live REST quote (P2-5)
+    let restQuoteCalls = 0;
+    let placeAttempts = 0;
+    const binance = makeFakeBinanceConnector({
+      quote: async symbol => {
+        restQuoteCalls++;
+        return { venue: 'binance', symbol, bid: '0.1999', ask: '0.2001', receivedAt: clock, sourceTime: clock, connectionGeneration: 1, sequence: 1, complete: true };
+      },
+      place: async (_b, req, opts) => {
+        opts.beforeSend();
+        placeAttempts++;
+        if (placeAttempts < 3) {
+          return {
+            clientOrderId: req.clientOrderId, remoteId: `bn-${placeAttempts}`, symbol: req.symbol, side: req.side,
+            quantity: req.quantity, filledQuantity: '0', averagePrice: null, status: 'canceled', terminal: true, updatedAt: clock,
+          };
+        }
+        return {
+          clientOrderId: req.clientOrderId, remoteId: `bn-${placeAttempts}`, symbol: req.symbol, side: req.side,
+          quantity: req.quantity, filledQuantity: req.quantity, averagePrice: '0.2001', status: 'filled', terminal: true, updatedAt: clock,
+        };
+      },
+    });
+    const hedger = new WickHedger({
+      binance, binanceBinding: BINDING, feed: binFeed, store,
+      getRules: symbol => makeRules(symbol),
+      onPositionRepriced: () => {}, onFillOpened: () => {}, onHaltRequired: reason => assert.fail(reason), onAlert: () => {},
+      now: () => clock,
+    });
+    // Quiet ALGOUSDT for 20s while BTCUSDT stays fresh
+    clock += 20_000; mono += 20_000;
+    binFeed.ingestPayload({ s: 'BTCUSDT', b: '60000', a: '60001', T: clock });
+    await hedger.handleAsterFill({
+      clientOrderId: 'wk-c1-retry-rest', exchangeOrderId: 'ast-retry-1', symbol: 'ALGOUSDT',
+      side: 'buy', filledQty: '100', avgPrice: '0.1960', status: 'filled',
+      tradeTime: clock, receivedAt: clock, mode: 'live',
+    }, DEFAULT_WICK_CONFIG, sig);
+    assert.equal(placeAttempts, 3);
+    assert.equal(restQuoteCalls, 2); // attempt 1 used WS cache, attempts 2 & 3 forced live REST quote!
+  } finally {
+    astFeed.stop();
+    binFeed.stop();
+    store.close();
+    cleanDir(dir);
+  }
+
+  // 3) WickEngine shadow E2E WS fill + pause / emergencyCancel stop asterFeed lifecycle (P2-1)
+  const dir2 = tempDir();
+  const binMock = makeMockWsFactory();
+  const astMock = makeMockWsFactory();
+  const entry = makeUniverseEntry('ALGOUSDT', clock);
+  const engine = new WickEngine({
+    dataDir: dir2,
+    asterAccountName: 'wick',
+    asterAccountId: '0x2222',
+    binanceSource: 'oil',
+    binanceBinding: BINDING,
+    aster: makeFakeAsterApi({}, () => clock),
+    binance: makeFakeBinanceConnector(),
+    l205Check: async () => ({ blocked: new Map() }),
+    wsFactory: binMock.factory,
+    asterWsFactory: astMock.factory,
+    now: () => clock,
+    log: () => undefined,
+  });
+
+  try {
+    await engine.initialize(sig);
+    engine.scanner.scan = async () => ({ scannedAt: clock, active: [entry], excluded: [], l205BlockedSymbols: [], error: null });
+    const started = await engine.start({ mode: 'shadow', requestId: 'sh-start-1', expectedSessionId: engine.stateView().sessionId }, 'sess-sh');
+    assert.equal(started.status, 'shadow');
+    assert.equal(engine.asterFeed.health().startedAt !== null, true);
+
+    binMock.sockets[0]!.emit('open');
+    astMock.sockets[0]!.emit('open');
+    engine.feed.ingestPayload({ s: 'BTCUSDT', b: '60000', a: '60001', T: clock });
+    engine.feed.ingestPayload({ s: 'ALGOUSDT', b: '0.1999', a: '0.2001', T: clock });
+    engine.asterFeed.ingestPayload({ e: 'bookTicker', u: 1, s: 'ALGOUSDT', b: '0.1999', B: '100', a: '0.2001', A: '100', T: clock });
+
+    await engine.quoter.reconcileAll({
+      universe: [entry],
+      config: engine.stateView().config,
+      mode: 'shadow',
+      canOpenNew: true,
+      blockedSymbols: new Set(),
+      signal: sig,
+    });
+    const buyT1 = engine.quoter.listSlotSummaries().find(s => s.side === 'buy' && s.tier === 1)!;
+    assert.ok(buyT1.price);
+
+    // Real-time Aster @aggTrade wick hits buyT1 -> triggers shadow fill -> opens & hedges shadow position
+    engine.asterFeed.ingestPayload({ e: 'aggTrade', s: 'ALGOUSDT', a: 777, p: buyT1.price, q: '500', T: clock, m: true });
+    // Wait briefly for async hedger.handleAsterFill microtasks
+    for (let i = 0; i < 20 && engine.store.listActivePositions('shadow').length === 0; i++) {
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    const shadowPositions = engine.store.listActivePositions('shadow');
+    assert.equal(shadowPositions.length, 1);
+    assert.equal(shadowPositions[0]!.symbol, 'ALGOUSDT');
+    assert.equal(shadowPositions[0]!.status, 'hedged');
+
+    // pause() stops asterFeed cleanly (P2-1)
+    const paused = await engine.pause({ requestId: 'sh-pause-1', expectedSessionId: engine.stateView().sessionId }, 'sess-sh');
+    assert.equal(paused.status, 'paused');
+    assert.equal(engine.asterFeed.health().startedAt, null);
+    assert.equal(engine.asterFeed.health().connected, false);
+
+    // start() restarts asterFeed, then emergencyCancel() stops it again (P2-1)
+    await engine.start({ mode: 'shadow', requestId: 'sh-start-2', expectedSessionId: engine.stateView().sessionId }, 'sess-sh');
+    assert.ok(engine.asterFeed.health().startedAt !== null);
+    const halted = await engine.emergencyCancel({ requestId: 'sh-emg-1', expectedSessionId: engine.stateView().sessionId, reason: '测试急停' }, 'sess-sh');
+    assert.equal(halted.status, 'halted');
+    assert.equal(engine.asterFeed.health().startedAt, null);
+    assert.equal(engine.asterFeed.health().connected, false);
+  } finally {
+    await engine.drain();
+    cleanDir(dir2);
   }
 });

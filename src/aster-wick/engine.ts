@@ -1746,6 +1746,7 @@ export class WickEngine {
       this.status = 'paused';
       this.pauseReason = pauseReason;
       this.recoveryNotice = null;
+      this.asterFeed.stop();
       this.persistRuntimeState('paused');
       return { referenceId: this.sessionId, value: this.stateView() };
     });
@@ -1819,6 +1820,7 @@ export class WickEngine {
       this.lifecycleGeneration++;
       this.readGeneration++;
       this.status = 'draining';
+      this.asterFeed.stop();
       // Persist halted intent immediately BEFORE async cancels so a crash or SIGTERM mid-cancel never resumes running
       this.persistRuntimeState('halted', { haltReason: safeReason, pauseReason: null, lossCooldownUntil: null });
       await Promise.allSettled([
@@ -1999,6 +2001,7 @@ export class WickEngine {
     this.status = 'halted';
     this.haltReason = safe;
     this.asterStreamWarmupUntil = null;
+    this.asterFeed.stop();
     this.readGeneration++;
     this.persistRuntimeState('halted');
     void this.quoter.cancelAll(this.mode, this.stopCtrl.signal).catch(err => {
@@ -2019,6 +2022,7 @@ export class WickEngine {
       this.lossCooldownUntil = this.now() + this.config.lossPauseMinutes * 60_000;
       this.status = 'paused';
       this.pauseReason = `连续 ${today.consecutiveLosses} 笔净亏，自动暂停 ${this.config.lossPauseMinutes} 分钟`;
+      this.asterFeed.stop();
       this.persistRuntimeState('paused');
       void this.quoter.cancelAll('live', this.stopCtrl.signal).catch(err => {
         if (!this.dbClosed) this.log(`连亏暂停全撤异常：${sanitizeErrorText(err)}`);

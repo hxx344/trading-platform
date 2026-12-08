@@ -474,9 +474,16 @@ export class WickHedger {
     };
   }
 
-  private async readFreshBinanceQuote(symbol: string, config: WickConfig, signal: AbortSignal): Promise<{ bid: string; ask: string; spreadBps: number }> {
-    const ws = this.feed.getFreshBook(symbol, Math.max(3_000, config.bookFreshnessMs), config.symbolBookFreshnessMs);
-    if (ws) return { bid: ws.bid, ask: ws.ask, spreadBps: ws.spreadBps };
+  private async readFreshBinanceQuote(
+    symbol: string,
+    config: WickConfig,
+    signal: AbortSignal,
+    forceRest = false,
+  ): Promise<{ bid: string; ask: string; spreadBps: number }> {
+    if (!forceRest) {
+      const ws = this.feed.getFreshBook(symbol, Math.max(3_000, config.bookFreshnessMs), config.symbolBookFreshnessMs);
+      if (ws) return { bid: ws.bid, ask: ws.ask, spreadBps: ws.spreadBps };
+    }
     const q = await this.binance.quote(symbol, { signal });
     return { bid: q.bid, ask: q.ask, spreadBps: diffBps(q.ask, q.bid) };
   }
@@ -631,7 +638,8 @@ export class WickHedger {
 
       let book: { bid: string; ask: string; spreadBps: number };
       try {
-        book = await this.readFreshBinanceQuote(symbol, config, signal);
+        // Attempt 1 uses low-latency WS cache; retries (especially attempt 3 market fallback spread gate) force live REST quote (P2-5)
+        book = await this.readFreshBinanceQuote(symbol, config, signal, attempt > 1);
       } catch (error) {
         lastError = `读取 Binance 盘口失败：${sanitizeErrorText(error)}`;
         continue;

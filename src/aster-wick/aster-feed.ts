@@ -13,6 +13,7 @@ const MAX_SYMBOLS_PER_CONN = 80; // 160 streams/conn (aggTrade + bookTicker) <= 
 const KEEPALIVE_MS = 30_000;
 const SILENT_RECONNECT_MS = 95_000;
 const PERIODIC_RECONNECT_MS = (23 * 60 + 50) * 60_000;
+const STABLE_RESET_MS = 10_000;
 const MAX_BACKOFF_MS = 15_000;
 
 export interface AsterBookTick {
@@ -61,10 +62,14 @@ export interface AsterPublicFeedOptions {
 
 interface SocketMeta {
   chunk: string[];
+  attempt: number;
   createdAtMono: number;
   openedAtMono: number | null;
   lastRecvMono: number | null;
+  lastMarketMono: number | null;
+  hasMarketMsg: boolean;
   lastKeepaliveSentMono: number | null;
+  triggerRetry: (reason: string) => void;
 }
 
 function streamsFor(symbols: readonly string[]): string[] {
@@ -92,6 +97,8 @@ export class AsterPublicFeed {
   private stopCtrl: AbortController | null = null;
   private readonly sockets = new Map<WsLike, SocketMeta>();
   private connectedSockets = 0;
+  private chunkCount = 0;
+  private pendingRetries = 0;
   private startedAt: number | null = null;
   private lastMessageAt: number | null = null;
   private lastMessageMono: number | null = null;
@@ -135,7 +142,13 @@ export class AsterPublicFeed {
       return;
     }
 
-    if (sorted.length <= MAX_SYMBOLS_PER_CONN && this.sockets.size === 1 && this.connectedSockets === 1) {
+    if (
+      sorted.length <= MAX_SYMBOLS_PER_CONN
+      && this.chunkCount === 1
+      && this.pendingRetries === 0
+      && this.sockets.size === 1
+      && this.connectedSockets === 1
+    ) {
       const entry = this.sockets.entries().next().value;
       if (entry) {
         const [sock, meta] = entry;
@@ -177,49 +190,59 @@ export class AsterPublicFeed {
   }
 
   /** Inject one raw Aster combined or single stream frame (also used for deterministic tests). */
-  ingestPayload(raw: unknown): void {
-    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return;
+  ingestPayload(raw: unknown): boolean {
+    return this.ingestMessage(raw, null);
+  }
+
+  private ingestMessage(raw: unknown, sourceMeta: SocketMeta | null): boolean {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false;
     const envelope = raw as Record<string, unknown>;
     const streamName = typeof envelope.stream === 'string' ? envelope.stream.toLowerCase() : null;
     const data = (envelope.data && typeof envelope.data === 'object' && !Array.isArray(envelope.data)
       ? envelope.data
       : envelope) as Record<string, unknown>;
-    if (data.st !== undefined && data.st !== 1) return;
+    if (data.st !== undefined && data.st !== 1) return false;
 
     const eventType = typeof data.e === 'string' ? data.e : null;
     const isBookTicker = eventType === 'bookTicker' || (eventType === null && streamName !== null && streamName.endsWith('@bookticker'));
     const isAggTrade = eventType === 'aggTrade' || (eventType === null && streamName !== null && streamName.endsWith('@aggtrade'));
-    if (!isBookTicker && !isAggTrade) return;
+    if (!isBookTicker && !isAggTrade) return false;
 
     const symbol = typeof data.s === 'string' ? data.s.trim().toUpperCase() : '';
-    if (!symbol) return;
+    if (!symbol) return false;
+    if (streamName !== null) {
+      const atIdx = streamName.indexOf('@');
+      if (atIdx <= 0 || streamName.slice(0, atIdx).toUpperCase() !== symbol) return false;
+    }
+    // Drop post-UNSUBSCRIBE in-flight frames arriving on an active WS connection (P2-4)
+    if (sourceMeta !== null && !sourceMeta.chunk.includes(symbol)) return false;
 
     const receivedAt = this.now();
     const monoAt = this.monoNow();
 
     if (isBookTicker) {
-      if (data.b === undefined || data.a === undefined) return;
+      if (data.b === undefined || data.a === undefined) return false;
       let bid: string;
       let ask: string;
       try {
         bid = decimal(String(data.b), 'positive');
         ask = decimal(String(data.a), 'positive');
-        if (data.B !== undefined && isZero(decimal(String(data.B), 'nonnegative'))) return;
-        if (data.A !== undefined && isZero(decimal(String(data.A), 'nonnegative'))) return;
+        if (data.B !== undefined && isZero(decimal(String(data.B), 'nonnegative'))) return false;
+        if (data.A !== undefined && isZero(decimal(String(data.A), 'nonnegative'))) return false;
       } catch {
-        return;
+        return false;
       }
-      if (cmp(bid, ask) > 0) return;
-      const eventTime = typeof data.T === 'number' && Number.isFinite(data.T)
+      if (cmp(bid, ask) > 0) return false;
+      const eventTime = typeof data.T === 'number' && Number.isFinite(data.T) && data.T > 0
         ? data.T
-        : typeof data.E === 'number' && Number.isFinite(data.E)
+        : typeof data.E === 'number' && Number.isFinite(data.E) && data.E > 0
           ? data.E
           : receivedAt;
       const updateId = typeof data.u === 'number' && Number.isSafeInteger(data.u) ? data.u : null;
       const prev = this.books.get(symbol);
       if (prev) {
-        if (eventTime < prev.eventTime) return;
-        if (eventTime === prev.eventTime && updateId !== null && prev.updateId !== null && updateId <= prev.updateId) return;
+        if (eventTime < prev.eventTime) return false;
+        if (eventTime === prev.eventTime && updateId !== null && prev.updateId !== null && updateId <= prev.updateId) return false;
       }
       const tick: AsterBookTick = {
         symbol,
@@ -234,26 +257,30 @@ export class AsterPublicFeed {
       this.books.set(symbol, tick);
       this.lastMessageAt = receivedAt;
       this.lastMessageMono = monoAt;
+      if (sourceMeta) {
+        sourceMeta.lastMarketMono = monoAt;
+        sourceMeta.hasMarketMsg = true;
+      }
       try {
         this.onBookTick?.(tick);
       } catch { /* isolate feed from consumer error */ }
-      return;
+      return true;
     }
 
-    // aggTrade frame
-    if (data.p === undefined) return;
+    // aggTrade frame (requires positive trade price and positive quantity)
+    if (data.p === undefined || data.q === undefined) return false;
     let price: string;
     let qty: string;
     try {
       price = decimal(String(data.p), 'positive');
-      qty = data.q === undefined ? '0' : decimal(String(data.q), 'nonnegative');
+      qty = decimal(String(data.q), 'positive');
     } catch {
-      return;
+      return false;
     }
     const aggTradeId = typeof data.a === 'number' && Number.isSafeInteger(data.a) ? data.a : null;
-    const tradeTime = typeof data.T === 'number' && Number.isFinite(data.T)
+    const tradeTime = typeof data.T === 'number' && Number.isFinite(data.T) && data.T > 0
       ? data.T
-      : typeof data.E === 'number' && Number.isFinite(data.E)
+      : typeof data.E === 'number' && Number.isFinite(data.E) && data.E > 0
         ? data.E
         : receivedAt;
     const isBuyerMaker = typeof data.m === 'boolean' ? data.m : null;
@@ -261,9 +288,9 @@ export class AsterPublicFeed {
     const prevAgg = this.lastAgg.get(symbol);
     if (prevAgg) {
       if (aggTradeId !== null && prevAgg.id !== null) {
-        if (aggTradeId <= prevAgg.id) return;
+        if (aggTradeId <= prevAgg.id) return false;
       } else if (tradeTime < prevAgg.time) {
-        return;
+        return false;
       }
     }
     this.lastAgg.set(symbol, {
@@ -272,6 +299,10 @@ export class AsterPublicFeed {
     });
     this.lastMessageAt = receivedAt;
     this.lastMessageMono = monoAt;
+    if (sourceMeta) {
+      sourceMeta.lastMarketMono = monoAt;
+      sourceMeta.hasMarketMsg = true;
+    }
 
     const trade: AsterAggTrade = {
       symbol,
@@ -286,6 +317,7 @@ export class AsterPublicFeed {
     try {
       this.onAggTrade?.(trade);
     } catch { /* isolate feed from consumer error */ }
+    return true;
   }
 
   getBook(symbol: string, maxAgeMs?: number): AsterBookTick | null {
@@ -328,8 +360,13 @@ export class AsterPublicFeed {
     const ctrl = new AbortController();
     this.stopCtrl = ctrl;
 
+    const chunks: string[][] = [];
     for (let i = 0; i < this.symbols.length; i += MAX_SYMBOLS_PER_CONN) {
-      this.openChunk(this.symbols.slice(i, i + MAX_SYMBOLS_PER_CONN), gen, ctrl.signal, 0);
+      chunks.push(this.symbols.slice(i, i + MAX_SYMBOLS_PER_CONN));
+    }
+    this.chunkCount = chunks.length;
+    for (const chunk of chunks) {
+      this.openChunk(chunk, gen, ctrl.signal, 0);
     }
   }
 
@@ -344,14 +381,6 @@ export class AsterPublicFeed {
       this.scheduleRetry(chunk, gen, signal, attempt + 1);
       return;
     }
-    const meta: SocketMeta = {
-      chunk: [...chunk],
-      createdAtMono: this.monoNow(),
-      openedAtMono: null,
-      lastRecvMono: null,
-      lastKeepaliveSentMono: null,
-    };
-    this.sockets.set(ws, meta);
     let opened = false;
     let closed = false;
 
@@ -365,6 +394,35 @@ export class AsterPublicFeed {
       if (this.connectedSockets === 0) this.lastMessageMono = null;
       try { ws.close(); } catch { /* ignore */ }
     };
+
+    const nextAttemptAfterClose = (currentMeta: SocketMeta): number => {
+      const stable = opened
+        && currentMeta.hasMarketMsg
+        && currentMeta.openedAtMono !== null
+        && this.monoNow() - currentMeta.openedAtMono >= STABLE_RESET_MS;
+      return stable ? 0 : attempt + 1;
+    };
+
+    const meta: SocketMeta = {
+      chunk: [...chunk],
+      attempt,
+      createdAtMono: this.monoNow(),
+      openedAtMono: null,
+      lastRecvMono: null,
+      lastMarketMono: null,
+      hasMarketMsg: false,
+      lastKeepaliveSentMono: null,
+      triggerRetry: (reason: string) => {
+        if (closed || !this.active || gen !== this.generation || signal.aborted) return;
+        const retryChunk = this.sockets.get(ws)?.chunk ?? chunk;
+        const nextAttempt = nextAttemptAfterClose(meta);
+        signal.removeEventListener('abort', onAbort);
+        cleanup();
+        this.recordOutage(reason);
+        this.scheduleRetry(retryChunk, gen, signal, nextAttempt);
+      },
+    };
+    this.sockets.set(ws, meta);
 
     const onAbort = () => cleanup();
     signal.addEventListener('abort', onAbort, { once: true });
@@ -395,13 +453,14 @@ export class AsterPublicFeed {
         if (obj.e === undefined && !('stream' in obj) && !('data' in obj)) {
           if ('error' in obj || (obj.code !== undefined && !['0', '200'].includes(String(obj.code)))) {
             const detail = typeof obj.msg === 'string' ? obj.msg : String(obj.code ?? 'protocol_error');
-            this.recordOutage(`Aster WS 协议错误：${detail.slice(0, 80)}`);
-            this.reconnectAll();
+            meta.triggerRetry(`Aster WS 协议错误：${detail.slice(0, 80)}`);
+          } else if (Array.isArray(obj.result) && obj.result.length === 0 && meta.chunk.length > 0) {
+            meta.triggerRetry('Aster WS 订阅列表为空');
           }
           return;
         }
       }
-      this.ingestPayload(parsed);
+      this.ingestMessage(parsed, meta);
     });
 
     ws.addEventListener('error', () => {
@@ -413,10 +472,11 @@ export class AsterPublicFeed {
       signal.removeEventListener('abort', onAbort);
       const wasActive = !closed && this.active && gen === this.generation && !signal.aborted;
       const retryChunk = this.sockets.get(ws)?.chunk ?? chunk;
+      const nextAttempt = nextAttemptAfterClose(meta);
       cleanup();
       if (wasActive) {
         this.recordOutage('Aster WS 断开');
-        this.scheduleRetry(retryChunk, gen, signal, opened ? 0 : attempt + 1);
+        this.scheduleRetry(retryChunk, gen, signal, nextAttempt);
       }
     });
   }
@@ -424,24 +484,26 @@ export class AsterPublicFeed {
   private scheduleRetry(chunk: string[], gen: number, signal: AbortSignal, attempt: number): void {
     if (!this.active || gen !== this.generation || signal.aborted) return;
     const delayMs = Math.min(MAX_BACKOFF_MS, 500 * Math.pow(2, Math.min(attempt, 5)));
+    this.pendingRetries++;
     const waitSig = anySignal([signal], delayMs);
     const onDone = () => {
+      if (gen === this.generation) this.pendingRetries = Math.max(0, this.pendingRetries - 1);
       if (signal.aborted || gen !== this.generation || !this.active) return;
       this.openChunk(chunk, gen, signal, attempt);
     };
     waitSig.addEventListener('abort', onDone, { once: true });
   }
 
-  private checkWatchdog(): void {
+  /** Periodic watchdog for business-stream silence, 23h50m rotation, and 30s LIST_SUBSCRIPTIONS keepalive. */
+  checkWatchdog(): void {
     if (!this.active || this.sockets.size === 0) return;
     const mNow = this.monoNow();
-    for (const [sock, meta] of this.sockets.entries()) {
-      const refMono = meta.lastRecvMono ?? meta.openedAtMono ?? meta.createdAtMono;
-      const silentMs = mNow - refMono;
+    for (const [sock, meta] of [...this.sockets.entries()]) {
+      const marketRefMono = meta.lastMarketMono ?? meta.openedAtMono ?? meta.createdAtMono;
+      const silentMs = mNow - marketRefMono;
       if (silentMs > SILENT_RECONNECT_MS) {
-        this.recordOutage(`Aster WS 静默超过 ${Math.round(silentMs)} ms`);
-        this.reconnectAll();
-        return;
+        meta.triggerRetry(`Aster WS 业务行情静默超过 ${Math.round(silentMs)} ms`);
+        continue;
       }
       if (meta.openedAtMono !== null && mNow - meta.openedAtMono >= PERIODIC_RECONNECT_MS) {
         this.log?.('Aster 公开行情流达到 23h50m 例行重连');
@@ -455,9 +517,8 @@ export class AsterPublicFeed {
           try {
             sock.send(JSON.stringify({ method: 'LIST_SUBSCRIPTIONS', id: this.subMsgId++ }));
           } catch {
-            this.recordOutage('Aster WS 保活发送失败');
-            this.reconnectAll();
-            return;
+            meta.triggerRetry('Aster WS 保活发送失败');
+            continue;
           }
         }
       }
@@ -477,6 +538,8 @@ export class AsterPublicFeed {
     }
     this.sockets.clear();
     this.connectedSockets = 0;
+    this.chunkCount = 0;
+    this.pendingRetries = 0;
     this.lastMessageMono = null;
     this.books.clear();
     this.lastAgg.clear();

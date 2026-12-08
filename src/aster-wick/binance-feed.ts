@@ -64,7 +64,8 @@ interface SocketMeta {
   chunk: string[];
   createdAtMono: number;
   openedAtMono: number | null;
-  lastMsgMono: number | null;
+  lastBookMono: number | null;
+  lastBookAt: number | null;
 }
 
 export class BinanceBookFeed {
@@ -83,6 +84,8 @@ export class BinanceBookFeed {
   private stopCtrl: AbortController | null = null;
   private readonly sockets = new Map<WsLike, SocketMeta>();
   private connectedSockets = 0;
+  private chunkCount = 0;
+  private pendingRetries = 0;
   private startedAt: number | null = null;
   private connectedAtMono: number | null = null;
   private lastMessageAt: number | null = null;
@@ -125,7 +128,13 @@ export class BinanceBookFeed {
     if (!this.active) return;
 
     // Hot incremental SUBSCRIBE/UNSUBSCRIBE on single live socket to avoid spurious outages (P2-2 / Round-2 P1-4)
-    if (sorted.length <= MAX_STREAMS_PER_CONN && this.sockets.size === 1 && this.connectedSockets === 1) {
+    if (
+      sorted.length <= MAX_STREAMS_PER_CONN
+      && this.chunkCount === 1
+      && this.pendingRetries === 0
+      && this.sockets.size === 1
+      && this.connectedSockets === 1
+    ) {
       const entry = this.sockets.entries().next().value;
       if (entry) {
         const [sock, meta] = entry;
@@ -170,11 +179,18 @@ export class BinanceBookFeed {
   }
 
   /** Inject one raw bookTicker payload (also useful for deterministic tests). */
-  ingestPayload(raw: unknown): void {
-    if (!raw || typeof raw !== 'object') return;
+  ingestPayload(raw: unknown): boolean {
+    return this.ingestMessage(raw, null);
+  }
+
+  private ingestMessage(raw: unknown, sourceMeta: SocketMeta | null): boolean {
+    if (!raw || typeof raw !== 'object') return false;
     const envelope = raw as Record<string, unknown>;
     const data = (envelope.data && typeof envelope.data === 'object' ? envelope.data : envelope) as Record<string, unknown>;
-    if (typeof data.s !== 'string' || typeof data.b !== 'string' || typeof data.a !== 'string') return;
+    if (typeof data.s !== 'string' || typeof data.b !== 'string' || typeof data.a !== 'string') return false;
+    const symbol = data.s.toUpperCase();
+    // Drop post-UNSUBSCRIBE in-flight frames arriving on an active WS socket (P2-4)
+    if (sourceMeta !== null && !sourceMeta.chunk.includes(symbol)) return false;
     let bid: string, ask: string, bidQty: string, askQty: string;
     try {
       bid = decimal(data.b, 'positive');
@@ -182,25 +198,25 @@ export class BinanceBookFeed {
       bidQty = decimal(typeof data.B === 'string' ? data.B : '0', 'nonnegative');
       askQty = decimal(typeof data.A === 'string' ? data.A : '0', 'nonnegative');
     } catch {
-      return;
+      return false;
     }
-    if (Number(bid) > Number(ask)) return;
+    if (Number(bid) > Number(ask)) return false;
     const receivedAt = this.now();
     const monoAt = this.monoNow();
     const mid = midDecimal(bid, ask);
     const spreadBps = diffBps(ask, bid);
-    const eventTime = typeof data.T === 'number' && Number.isFinite(data.T)
+    const eventTime = typeof data.T === 'number' && Number.isFinite(data.T) && data.T > 0
       ? data.T
-      : typeof data.E === 'number' && Number.isFinite(data.E)
+      : typeof data.E === 'number' && Number.isFinite(data.E) && data.E > 0
         ? data.E
         : receivedAt;
 
     // L100: ignore out-of-order older exchange frames for the same symbol
-    const prevTick = this.books.get(data.s);
-    if (prevTick && eventTime < prevTick.eventTime) return;
+    const prevTick = this.books.get(symbol);
+    if (prevTick && eventTime < prevTick.eventTime) return false;
 
     const tick: LiveBookTick = {
-      symbol: data.s,
+      symbol,
       bid,
       bidQty,
       ask,
@@ -214,12 +230,24 @@ export class BinanceBookFeed {
     this.books.set(tick.symbol, tick);
     this.lastMessageAt = receivedAt;
     this.lastMessageMono = monoAt;
+    if (sourceMeta) {
+      sourceMeta.lastBookMono = monoAt;
+      sourceMeta.lastBookAt = receivedAt;
+    } else if (this.active) {
+      for (const meta of this.sockets.values()) {
+        if (meta.chunk.includes(symbol) || this.chunkCount <= 1) {
+          meta.lastBookMono = monoAt;
+          meta.lastBookAt = receivedAt;
+        }
+      }
+    }
     if (this.stableSince === null) this.stableSince = receivedAt;
     const momentum = this.updateMomentum(tick.symbol, Number(mid), monoAt);
     this.momentumCache.set(tick.symbol, momentum);
     try {
       this.onTick?.(tick, momentum);
     } catch { /* isolate feed from consumer error */ }
+    return true;
   }
 
   getBook(symbol: string, maxAgeMs?: number): LiveBookTick | null {
@@ -234,8 +262,9 @@ export class BinanceBookFeed {
   }
 
   /**
-   * Returns a symbol's cached book only when BOTH the overall WS stream is fresh within `streamMaxAgeMs`
-   * AND this symbol has a valid book from the current connection within `symbolMaxAgeMs`.
+   * Returns a symbol's cached book only when BOTH the symbol's owning WS shard (and global stream)
+   * are fresh within `streamMaxAgeMs` (monotonic + wall-clock, L100) AND this symbol has a valid book
+   * from the current connection within `symbolMaxAgeMs`.
    */
   getFreshBook(symbol: string, streamMaxAgeMs: number, symbolMaxAgeMs: number): LiveBookTick | null {
     const tick = this.books.get(symbol);
@@ -244,6 +273,20 @@ export class BinanceBookFeed {
     const wallNow = this.now();
     if (this.active) {
       if (!this.isFresh(streamMaxAgeMs)) return null;
+      if (this.chunkCount > 1) {
+        let ownerFresh = false;
+        for (const meta of this.sockets.values()) {
+          if (!meta.chunk.includes(symbol)) continue;
+          if (meta.lastBookMono === null || meta.lastBookAt === null) continue;
+          const shardAgeMono = monoNow - meta.lastBookMono;
+          const shardAgeWall = wallNow - meta.lastBookAt;
+          if (shardAgeMono >= -1_000 && shardAgeMono <= streamMaxAgeMs && shardAgeWall <= streamMaxAgeMs + 2_000) {
+            ownerFresh = true;
+            break;
+          }
+        }
+        if (!ownerFresh) return null;
+      }
     } else {
       if (this.lastMessageMono === null || this.lastMessageAt === null) return null;
       const streamAgeMono = monoNow - this.lastMessageMono;
@@ -263,7 +306,8 @@ export class BinanceBookFeed {
   isFresh(maxAgeMs: number): boolean {
     if (!this.active || this.lastMessageMono === null || this.lastMessageAt === null) return false;
     const ageMono = this.monoNow() - this.lastMessageMono;
-    return ageMono >= -1_000 && ageMono <= maxAgeMs;
+    const ageWall = this.now() - this.lastMessageAt;
+    return ageMono >= -1_000 && ageMono <= maxAgeMs && ageWall <= maxAgeMs + 2_000;
   }
 
   health(): BinanceFeedHealth {
@@ -344,9 +388,18 @@ export class BinanceBookFeed {
     this.stopCtrl = ctrl;
 
     const chunks: string[][] = [];
-    for (let i = 0; i < this.symbols.length; i += MAX_STREAMS_PER_CONN) {
-      chunks.push(this.symbols.slice(i, i + MAX_STREAMS_PER_CONN));
+    if (this.symbols.length <= MAX_STREAMS_PER_CONN) {
+      chunks.push([...this.symbols]);
+    } else {
+      // Multi-shard: include BTCUSDT on every shard as an active heartbeat canary so each shard's
+      // liveness is verified independently without false-positive staleness on quiet altcoins (P1-2).
+      const others = this.symbols.filter(s => s !== 'BTCUSDT');
+      const perShard = MAX_STREAMS_PER_CONN - 1;
+      for (let i = 0; i < others.length; i += perShard) {
+        chunks.push(['BTCUSDT', ...others.slice(i, i + perShard)]);
+      }
     }
+    this.chunkCount = chunks.length;
     for (const chunk of chunks) {
       this.openChunk(chunk, gen, ctrl.signal, 0);
     }
@@ -368,7 +421,8 @@ export class BinanceBookFeed {
       chunk: [...chunk],
       createdAtMono: this.monoNow(),
       openedAtMono: null,
-      lastMsgMono: null,
+      lastBookMono: null,
+      lastBookAt: null,
     };
     this.sockets.set(ws, meta);
     let opened = false;
@@ -381,7 +435,9 @@ export class BinanceBookFeed {
       this.sockets.delete(ws);
       if (opened) this.connectedSockets = Math.max(0, this.connectedSockets - 1);
       if (saved) {
+        const hasOtherActiveShard = this.connectedSockets > 0;
         for (const sym of saved.chunk) {
+          if (sym === 'BTCUSDT' && hasOtherActiveShard) continue;
           this.books.delete(sym);
           this.samples.delete(sym);
           this.momentumCache.delete(sym);
@@ -411,8 +467,7 @@ export class BinanceBookFeed {
         const rawData = (event as { data?: unknown })?.data;
         const text = typeof rawData === 'string' ? rawData : rawData instanceof Uint8Array ? Buffer.from(rawData).toString('utf8') : String(rawData ?? '');
         const parsed = JSON.parse(text);
-        meta.lastMsgMono = this.monoNow();
-        this.ingestPayload(parsed);
+        this.ingestMessage(parsed, meta);
       } catch { /* ignore malformed frame */ }
     });
 
@@ -436,8 +491,10 @@ export class BinanceBookFeed {
   private scheduleRetry(chunk: string[], gen: number, signal: AbortSignal, attempt: number): void {
     if (!this.active || gen !== this.generation || signal.aborted) return;
     const delayMs = Math.min(MAX_BACKOFF_MS, 500 * Math.pow(2, Math.min(attempt, 5)));
+    this.pendingRetries++;
     const waitSig = anySignal([signal], delayMs);
     const onDone = () => {
+      if (gen === this.generation) this.pendingRetries = Math.max(0, this.pendingRetries - 1);
       if (signal.aborted || gen !== this.generation || !this.active) return;
       this.openChunk(chunk, gen, signal, attempt);
     };
@@ -448,7 +505,7 @@ export class BinanceBookFeed {
     if (!this.active || this.sockets.size === 0) return;
     const mNow = this.monoNow();
     for (const meta of this.sockets.values()) {
-      const refMono = meta.lastMsgMono ?? meta.openedAtMono ?? meta.createdAtMono;
+      const refMono = meta.lastBookMono ?? meta.openedAtMono ?? meta.createdAtMono;
       const age = mNow - refMono;
       if (age > STALE_RECONNECT_MS) {
         this.recordOutage(`Binance WS 静默超过 ${Math.round(age)} ms`);
@@ -473,6 +530,8 @@ export class BinanceBookFeed {
     }
     this.sockets.clear();
     this.connectedSockets = 0;
+    this.chunkCount = 0;
+    this.pendingRetries = 0;
     this.connectedAtMono = null;
     this.lastMessageMono = null;
     this.books.clear();

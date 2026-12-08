@@ -245,7 +245,7 @@ export class WickQuoter {
   handleAsterBookTicker(tick: AsterBookTick, config: WickConfig, mode: WickMode, allowShadowFill: boolean): void {
     const at = this.now();
     const lastSample = this.lastEmaSampleAt.get(tick.symbol);
-    if (lastSample === undefined || at - lastSample >= EMA_SAMPLE_MIN_INTERVAL_MS) {
+    if (lastSample === undefined || at < lastSample || at - lastSample >= EMA_SAMPLE_MIN_INTERVAL_MS) {
       const binTick = this.feed.getFreshBook(tick.symbol, config.bookFreshnessMs, config.symbolBookFreshnessMs);
       if (binTick) this.observeAsterMid(tick.symbol, tick.mid, binTick.mid);
     }
@@ -469,6 +469,7 @@ export class WickQuoter {
 
           // Phase B: slot is completely empty and confirmed free -> place new GTX order (abort immediately if cancelAll ran mid-loop, Round-2 P0-1)
           if (signal.aborted || this.cancelAllEpoch !== startCancelEpoch) return;
+          if (mode === 'shadow' && this.rejectShadowCrossedGtx(slot, desiredPrice, at)) continue;
           if (!this.canSpendRefresh(config.maxRestRefreshPerMin, at)) continue;
           await this.placeSlot(slot, desiredPrice, desiredQty, anchor, targetBps, mode, signal, config.bookFreshnessMs, config.symbolBookFreshnessMs);
         }
@@ -621,7 +622,7 @@ export class WickQuoter {
       if (astWsBook) {
         const at = this.now();
         const lastSample = this.lastEmaSampleAt.get(entry.symbol);
-        if (lastSample === undefined || at - lastSample >= EMA_SAMPLE_MIN_INTERVAL_MS) {
+        if (lastSample === undefined || at < lastSample || at - lastSample >= EMA_SAMPLE_MIN_INTERVAL_MS) {
           this.observeAsterMid(entry.symbol, astWsBook.mid, binTick.mid);
         }
         continue;
@@ -758,6 +759,32 @@ export class WickQuoter {
     return true;
   }
 
+  private rejectShadowCrossedGtx(slot: QuoteSlot, price: string, at: number): boolean {
+    const astBook = this.getAsterBook?.(slot.symbol, ASTER_WS_BOOK_FRESHNESS_MS);
+    if (!astBook) return false;
+    const crosses = slot.side === 'buy'
+      ? cmp(price, astBook.ask) >= 0
+      : cmp(price, astBook.bid) <= 0;
+    if (!crosses) return false;
+    const lastLog = this.lastShadowRejectLogAt.get(slot.key);
+    if (lastLog === undefined || at < lastLog || at - lastLog >= SHADOW_GTX_REJECT_LOG_INTERVAL_MS) {
+      this.lastShadowRejectLogAt.set(slot.key, at);
+      this.store.insertTelemetry({
+        at,
+        mode: 'shadow',
+        kind: 'gtx_reject',
+        symbol: slot.symbol,
+        wsDelayMs: null,
+        prepMs: null,
+        roundTripMs: 0,
+        expectedSlipBps: null,
+        actualSlipBps: null,
+        note: `影子 GTX -5022 保护拒单 (${slot.side} T${slot.tier} @ ${price}, Aster ${astBook.bid}/${astBook.ask})`,
+      });
+    }
+    return true;
+  }
+
   private tryFillShadowSlot(slot: QuoteSlot, fillPrice: string, tradeTime: number, at: number): boolean {
     const order = slot.order;
     if (
@@ -862,31 +889,7 @@ export class WickQuoter {
     try {
       if (mode === 'shadow') {
         if (slot.pendingCancel || this.cancelAllEpoch !== startCancelEpoch) return;
-        const astBook = this.getAsterBook?.(slot.symbol, ASTER_WS_BOOK_FRESHNESS_MS);
-        if (astBook) {
-          const crosses = slot.side === 'buy'
-            ? cmp(price, astBook.ask) >= 0
-            : cmp(price, astBook.bid) <= 0;
-          if (crosses) {
-            const lastLog = this.lastShadowRejectLogAt.get(slot.key);
-            if (lastLog === undefined || at - lastLog >= SHADOW_GTX_REJECT_LOG_INTERVAL_MS) {
-              this.lastShadowRejectLogAt.set(slot.key, at);
-              this.store.insertTelemetry({
-                at,
-                mode: 'shadow',
-                kind: 'gtx_reject',
-                symbol: slot.symbol,
-                wsDelayMs: null,
-                prepMs: null,
-                roundTripMs: 0,
-                expectedSlipBps: null,
-                actualSlipBps: null,
-                note: `影子 GTX -5022 保护拒单 (${slot.side} T${slot.tier} @ ${price}, Aster ${astBook.bid}/${astBook.ask})`,
-              });
-            }
-            return;
-          }
-        }
+        if (this.rejectShadowCrossedGtx(slot, price, at)) return;
         this.store.upsertOrder(record);
         slot.order = record;
         this.orderToSlot.set(clientOrderId, slot.key);

@@ -717,7 +717,7 @@ export const accountPnlTone = (value: number | null | undefined): 'up' | 'down' 
 
 // ---- 实盘执行优化与订单遥测 ----
 /** 与 src/varlighter/live.ts 的 LIVE_LIMIT_RANGES、LIVE_EXEC_RANGES 一致（页面不引入后端模块的值，web/test/varlighter-form.test.mjs 断言两边相同）。 */
-export const LIVE_LIMIT_RANGES = { perTradeUsd: [10, 100_000], maxOpen: [1, 20], dailyLossUsd: [1, 100_000], slippageBps: [1, 300] } as const;
+export const LIVE_LIMIT_RANGES = { perTradeUsd: [10, 100_000], maxOpen: [1, 30], dailyLossUsd: [1, 100_000], slippageBps: [1, 300] } as const;
 export const LIVE_EXEC_RANGES = {
   openLegASlippageBps: [0, 30], confirmMs: [0, 10_000], notFilledCooldownSec: [5, 3_600], maxLeverage: [1, 5],
   hedgeWaitSec: [0, 30], hedgeRetryMs: [200, 5_000], hedgeAbortBps: [1, 300], hedgeEdgeBps: [0, 100], revertMinNetBps: [-100, 100],
@@ -737,7 +737,7 @@ type RangeField<K extends string> = Omit<NumericFieldSpec<K>, 'optional'> & { hi
 export type LiveLimitsForm = Record<keyof LiveLimits, string>;
 export const LIVE_LIMIT_FIELDS: readonly RangeField<keyof LiveLimits>[] = [
   { key: 'perTradeUsd', label: '单笔名义（美元）', min: LIVE_LIMIT_RANGES.perTradeUsd[0], max: LIVE_LIMIT_RANGES.perTradeUsd[1], hint: '10–100000；每笔取它与配对参数里名义金额中较小的一个' },
-  { key: 'maxOpen', label: '同时持仓（笔）', min: LIVE_LIMIT_RANGES.maxOpen[0], max: LIVE_LIMIT_RANGES.maxOpen[1], integer: true, hint: '1–20 的整数；到上限后不再开新仓' },
+  { key: 'maxOpen', label: '同时持仓（笔）', min: LIVE_LIMIT_RANGES.maxOpen[0], max: LIVE_LIMIT_RANGES.maxOpen[1], integer: true, hint: '1–30 的整数；到上限后不再开新仓' },
   { key: 'dailyLossUsd', label: '当日亏损上限（美元）', min: LIVE_LIMIT_RANGES.dailyLossUsd[0], max: LIVE_LIMIT_RANGES.dailyLossUsd[1], hint: '1–100000；UTC 日内已实现亏损到这个数就不再开仓' },
   { key: 'slippageBps', label: '第二腿与平仓限价保护（基点）', min: LIVE_LIMIT_RANGES.slippageBps[0], max: LIVE_LIMIT_RANGES.slippageBps[1], hint: '1–300；开仓第二腿与平仓 IOC 限价离一档最多这么远' },
 ];
@@ -896,9 +896,12 @@ export function positionMarkCells(mark: LivePositionMark | null | undefined, hel
 
 // ---- 实盘成交与结果计数 ----
 type ClosedPosition = Pick<LivePosition, 'id' | 'a' | 'b' | 'closedAt' | 'updatedAt' | 'closeReason' | 'singleLeg' | 'orders' | 'note'>;
-/** 实盘表允许用户手动发起平仓（含正在等待/重试保利回归平仓的持仓，直接升级为 manual 强平）。 */
+/** 某实盘场所是否已有可用下单凭据：xyz 优先认独立 xyz 凭据，未单独配置时回退主 entropy 凭据。 */
+export const hasLiveKeyForVenue = (keys: Partial<Record<'lighter' | 'rh' | 'entropy' | 'xyz' | 'entropy_scalp', boolean>>, venue: string): boolean =>
+  Boolean((venue === 'lighter' || venue === 'rh' || venue === 'entropy' || venue === 'xyz' || venue === 'entropy_scalp' ? keys[venue] : false) || (venue === 'xyz' && keys.entropy));
+/** 实盘表允许用户手动发起平仓（含正在等待/重试保利回归或滚动减仓的持仓，直接升级为 manual 强平）。 */
 export const canManualClosePosition = (position: Pick<LivePosition, 'state' | 'closeReason'>): boolean =>
-  position.state === 'open' || (position.state === 'closing' && position.closeReason === 'revert');
+  position.state === 'open' || (position.state === 'closing' && (position.closeReason === 'revert' || position.closeReason === 'rolling_unwind'));
 /** 至少一条腿有开仓成交。 */
 export const hasFill = (position: Pick<LivePosition, 'a' | 'b'>): boolean => position.a.qty > 0 || position.b.qty > 0;
 const closedTime = (position: Pick<LivePosition, 'closedAt' | 'updatedAt'>) => position.closedAt ?? position.updatedAt;

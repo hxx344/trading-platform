@@ -314,8 +314,8 @@ export interface VenueAccountView {
   configured: boolean;
   hasTradingKey: boolean;
   accountMode?: string | null;
-  /** Hyperliquid unifiedAccount 下 XYZ 与 Entropy 共用同一 USDC 池，页面提示且总计不重复计入。 */
-  sharedMarginWith?: 'entropy' | null;
+  /** Hyperliquid 同址或 unifiedAccount 下与另一场所（Entropy / XYZ）共用账户池时标出主场所，页面提示且总计不重复计入。 */
+  sharedMarginWith?: 'entropy' | 'xyz' | null;
   at: number | null;
   stale: boolean;
   error: string | null;

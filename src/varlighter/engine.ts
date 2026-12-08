@@ -276,8 +276,43 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     const base = envAccounts(), page = liveKeys?.accounts() ?? {}, pageProblem = liveKeys?.read().problem ?? null;
     if (pageProblem) return { accounts: {}, problem: pageProblem };
     if (!Object.keys(page).length) return base;
-    return { accounts: { ...(base.problem ? {} : base.accounts), ...page }, problem: null };
+    const merged: DexAccounts = { ...(base.problem ? {} : base.accounts), ...page };
+    // 页面已配置主 Entropy 且未单独配置 XYZ 时，实盘 XYZ 统一回退复用主 Entropy，不继承旧 keys.env 的异址 xyz，防止账户与守卫地址分裂。
+    if (page.entropy && !page.xyz) delete merged.xyz;
+    return { accounts: merged, problem: null };
   };
+  let activeAccountsRefresh: { startedAt: number; promise: Promise<void> } | null = null;
+  function waitWithSignal(promise: Promise<void>, signal: AbortSignal): Promise<void> {
+    if (signal.aborted) return Promise.reject(new Error('账户刷新已中止'));
+    return new Promise<void>((resolve, reject) => {
+      const onAbort = () => reject(new Error('账户刷新已中止'));
+      signal.addEventListener('abort', onAbort, { once: true });
+      promise.then(
+        () => { signal.removeEventListener('abort', onAbort); resolve(); },
+        error => { signal.removeEventListener('abort', onAbort); reject(error); },
+      );
+    });
+  }
+  /** 周期轮询、手动刷新与 Guardian 共用的单飞协调包装，避免并发刷新互相递增 readSeq 导致正常响应被误丢为 stale。 */
+  async function refreshAccountsCoordinated(signalFor: () => AbortSignal, minStartedAt?: number): Promise<void> {
+    while (activeAccountsRefresh) {
+      const inflight = activeAccountsRefresh;
+      if (minStartedAt === undefined || inflight.startedAt >= minStartedAt) {
+        await waitWithSignal(inflight.promise, signalFor());
+        return;
+      }
+      await waitWithSignal(inflight.promise.catch(() => {}), signalFor());
+    }
+    const startedAt = now();
+    const run = refreshAccounts(signalFor);
+    const entry = { startedAt, promise: run };
+    activeAccountsRefresh = entry;
+    try {
+      await run;
+    } finally {
+      if (activeAccountsRefresh === entry) activeAccountsRefresh = null;
+    }
+  }
   const readSeq = new Map<AccountVenue, number>();
   const histSeq = new Map<AccountVenue, number>();
   /** 各场所账户最近一次读取：成功时 at 与 snapshot 一起更新；失败只记 error，旧快照留着但过了时限不算数。 */
@@ -1147,7 +1182,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     },
     refreshAccounts: async signal => {
       const epoch = ++accountsScheduleEpoch;
-      await refreshAccounts(() => anySignal([liveStop.signal, signal], REQUEST_TIMEOUT_MS));
+      await refreshAccountsCoordinated(() => anySignal([liveStop.signal, signal], REQUEST_TIMEOUT_MS), now());
       if (accountsScheduleEpoch === epoch) nextAccounts = now() + ACCOUNT_POLL_MS;
     },
     openPositions: () => liveTrader?.active() ?? [],
@@ -1446,6 +1481,12 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       }
       if (venue === 'entropy' && candidate.entropy && xyzAddr && candidate.entropy.address.toLowerCase() === xyzAddr.toLowerCase()) {
         return reject('invalid_keys', '主 Entropy 账户地址不能与 XYZ 独立账户相同', 400);
+      }
+      if (venue === 'xyz' && candidate.xyz && scalpAddr && candidate.xyz.address.toLowerCase() === scalpAddr.toLowerCase()) {
+        return reject('invalid_keys', 'XYZ 独立账户地址不能与剥头皮专用账户相同，请使用独立主钱包或子账户', 400);
+      }
+      if (venue === 'entropy_scalp' && candidate.entropy_scalp && xyzAddr && candidate.entropy_scalp.address.toLowerCase() === xyzAddr.toLowerCase()) {
+        return reject('invalid_keys', '剥头皮专用账户地址不能与 XYZ 独立账户相同，请使用独立主钱包或子账户', 400);
       }
       if (venue === 'entropy_scalp') {
         for (const pos of scalpTrader?.active() ?? []) {
@@ -2685,7 +2726,8 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     return false;
   }
   const isRevertClosing = (clip: LivePosition): boolean => clip.state === 'closing' && clip.closeReason === 'revert';
-  const isCloseEvalClip = (clip: LivePosition): boolean => clip.state === 'open' || isRevertClosing(clip);
+  const isRollingUnwindClosing = (clip: LivePosition): boolean => clip.state === 'closing' && clip.closeReason === 'rolling_unwind';
+  const isCloseEvalClip = (clip: LivePosition): boolean => clip.state === 'open' || isRevertClosing(clip) || isRollingUnwindClosing(clip);
   function settleStopAfter(current: LivePosition, decision: ReturnType<typeof decide>, time: number): void {
     const pending = pendingStops.get(current.id);
     if (!pending) return;
@@ -2802,13 +2844,13 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     const closeOverrides = revertCloseOverrides();
     let queuedRevert = false;
     for (const clip of evalCloseClips) {
-      const revertClosing = isRevertClosing(clip);
+      const gentleClosing = isRevertClosing(clip) || isRollingUnwindClosing(clip);
       const pos = strategyOf(clip);
       const rules = holdParams(clip, time);
       // 仅对常规未单腿的开放/回归持仓附加实时保利净利底线；已单腿（v0.147.0）及 stop/timeout 绝不拦阻。
       const dec = decide(sample, baseline, rules, pos, undefined, !clip.singleLeg ? closeOverrides : undefined);
       const suppressedRevert = dec.kind === 'close' && dec.reason === 'revert'
-        && (revertClosing || (rolling && (anyClosing || queuedRevert)) || Boolean(liveTrader?.closeBlock?.(clip.id, 'revert')));
+        && (gentleClosing || (rolling && (anyClosing || queuedRevert)) || Boolean(liveTrader?.closeBlock?.(clip.id, 'revert')));
       settleStopAfter(clip, suppressedRevert ? { kind: 'hold', deviation: dec.deviation } : dec, time);
       if (suppressedRevert) continue;
       if (dec.kind === 'close' && closeConfirmed(clip, dec, sample, time)) {
@@ -4263,9 +4305,9 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     const time = now(), cutoff = time - ACCOUNT_HISTORY_WINDOW_MS;
     const { accounts, problem } = accountSource();
     const keysRead = liveKeys?.read();
-    const xyzShown = xyzConfigured() || accountReads.has('xyz') || accountHistories.has('xyz');
     const configured = problem ? [] : activeAccountVenues(accounts);
     const configuredSet = new Set(configured);
+    const xyzShown = configuredSet.has('xyz') || Boolean(keysRead?.keys.xyz) || xyzConfigured() || accountReads.has('xyz') || accountHistories.has('xyz');
     const scalpShown = configuredSet.has('entropy_scalp') || Boolean(keysRead?.keys.entropy_scalp)
       || accountReads.has('entropy_scalp') || accountHistories.has('entropy_scalp')
       || Boolean(scalpTrader?.ordersExpected());
@@ -4280,12 +4322,16 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
         || (entRead?.hash === entHash && entRead.snapshot?.accountMode === 'unifiedAccount'));
     const scalpSameAsMain = configuredSet.has('entropy') && configuredSet.has('entropy_scalp')
       && Boolean(accounts.entropy?.address && accounts.entropy_scalp?.address && accounts.entropy.address.toLowerCase() === accounts.entropy_scalp.address.toLowerCase());
+    const scalpSameAsXyz = !scalpSameAsMain && configuredSet.has('xyz') && configuredSet.has('entropy_scalp')
+      && Boolean((accounts.xyz?.address ?? accounts.entropy?.address) && accounts.entropy_scalp?.address
+        && (accounts.xyz?.address ?? accounts.entropy?.address)!.toLowerCase() === accounts.entropy_scalp.address.toLowerCase());
+    const scalpDuplicateTarget: 'entropy' | 'xyz' | null = scalpSameAsMain ? 'entropy' : scalpSameAsXyz ? 'xyz' : null;
     const venues: VenueAccountView[] = [];
     const positionsList: VenuePositionView[] = [];
     const tradesList: AccountTrade[] = [];
     const fundingList: AccountFunding[] = [];
     const curveScopes = configured
-      .filter(venue => !(venue === 'xyz' && xyzUnifiedShared) && !(venue === 'entropy_scalp' && scalpSameAsMain))
+      .filter(venue => !(venue === 'xyz' && xyzUnifiedShared) && !(venue === 'entropy_scalp' && scalpDuplicateTarget !== null))
       .map(venue => ({ venue, hash: accountHashOf(venue, accounts)! }));
     const curves = readEquityCurves(curveScopes, cutoff, pointsLimit);
 
@@ -4326,7 +4372,11 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
         configured: isConf,
         hasTradingKey,
         accountMode: snap?.accountMode ?? null,
-        ...(((venue === 'xyz' && xyzUnifiedShared) || (venue === 'entropy_scalp' && scalpSameAsMain)) && { sharedMarginWith: 'entropy' as const }),
+        ...((venue === 'xyz' && xyzUnifiedShared)
+          ? { sharedMarginWith: 'entropy' as const }
+          : (venue === 'entropy_scalp' && scalpDuplicateTarget !== null)
+            ? { sharedMarginWith: scalpDuplicateTarget }
+            : {}),
         at,
         stale,
         error: read?.error ?? null,
@@ -4352,7 +4402,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
         pnlCurve: sampleExtrema(histSnap?.pnlSeries ?? [], pointsLimit, point => point.at, point => point.pnlUsd),
       });
 
-      const duplicateScalpMain = venue === 'entropy_scalp' && scalpSameAsMain;
+      const duplicateScalpMain = venue === 'entropy_scalp' && scalpDuplicateTarget !== null;
       if (snap && !duplicateScalpMain) {
         for (const item of snap.positions) {
           const { markPrice, markEstimated } = markPriceFor(venue, item.symbol, item.size, item.valueUsd, time);
@@ -4387,9 +4437,9 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     tradesList.sort((a, b) => b.at - a.at);
     fundingList.sort((a, b) => b.at - a.at);
     const configuredViews = venues.filter(item => item.configured);
-    const activeSummaryViews = configuredViews.filter(item => !(item.venue === 'entropy_scalp' && scalpSameAsMain));
+    const activeSummaryViews = configuredViews.filter(item => !(item.venue === 'entropy_scalp' && scalpDuplicateTarget !== null));
     const withSnap = activeSummaryViews.filter(item => item.equity !== null);
-    const balanceViews = withSnap.filter(item => item.sharedMarginWith !== 'entropy');
+    const balanceViews = withSnap.filter(item => !item.sharedMarginWith);
     const withHistory = activeSummaryViews.filter(item => item.historyAt !== null);
     const feeList = withHistory.filter(item => !item.tradesError && item.summary.feeUsd !== null);
     const realizedList = withHistory.filter(item => !item.tradesError && item.summary.realizedPnlUsd !== null);
@@ -4462,7 +4512,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     nextAccounts = time + ACCOUNT_POLL_MS;
     nextAccountHistory = time + ACCOUNT_HISTORY_POLL_MS;
     const signalFor = () => anySignal([liveStop.signal], REQUEST_TIMEOUT_MS);
-    const run: Promise<void> = Promise.all([refreshAccounts(signalFor), refreshAccountHistory(signalFor)])
+    const run: Promise<void> = Promise.all([refreshAccountsCoordinated(signalFor), refreshAccountHistory(signalFor)])
       .then(() => undefined, error => { log(`varlighter: 手动刷新账户失败：${scrub(message(error))}`); })
       .finally(() => {
         if (accountsScheduleEpoch === accEpoch) nextAccounts = now() + ACCOUNT_POLL_MS;
@@ -4950,6 +5000,8 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       if (fresh.arbChanged) {
         arbConfig = fresh.nextArb;
         arbConfigRev++;
+        marginGuardian.syncConfig(arbConfig);
+        if (arbConfig.enabled && arbConfig.guardianEnabled) nextGuardian = Math.min(nextGuardian, now());
       }
       stagedLive?.apply();
       clearArbCaches();
@@ -4958,8 +5010,9 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       queueActiveBaselines();
       if (!hadXyz && xyzConfigured()) scheduleImmediateAccountsRefresh();
       if (mode !== 'off' && isDualLive && pairUsesEntropy(key) && liveTrader?.settings().on && running && !traders) {
-        const entropyKey = liveKeys?.read().keys.entropy;
-        if (entropyKey) entropySlot.refreshProof(entropyKey);
+        const currentKeys = liveKeys?.read().keys;
+        if (currentKeys?.entropy && entropyOrdersExpected(currentKeys)) entropySlot.refreshProof(currentKeys.entropy);
+        if (currentKeys?.xyz && xyzOrdersExpected(currentKeys)) xyzSlot.refreshProof(currentKeys.xyz);
       }
       return result;
     };
@@ -5090,10 +5143,10 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
             background('var', () => pollVar(request()).catch(error => { varSource.error = message(error); }));
           }
           // 没有配置账户时这一轮不发任何请求；结束时按 L049 顺延下一次轮询，并在周期序号变更时保留期间触发的立即重刷。
-          if (time >= nextAccounts && !busy.has('accounts') && !activeRefresh) {
+          if (time >= nextAccounts && !busy.has('accounts') && !busy.has('guardian') && !activeRefresh) {
             const epoch = accountsScheduleEpoch;
             background('accounts', async () => {
-              try { await refreshAccounts(request); }
+              try { await refreshAccountsCoordinated(request); }
               finally { if (accountsScheduleEpoch === epoch) nextAccounts = now() + ACCOUNT_POLL_MS; }
             });
           }

@@ -993,3 +993,67 @@ test('阶段 2：配置独立 xyz 账户且均为 unifiedAccount 时不去重不
   assert.equal(v.totals.marginUsedUsd, 150);
   assert.equal(v.totals.positionsCount, 2);
 });
+
+test('R3 修复回归：keys.env 含异址 xyz 而 liveKeys 仅配 entropy 时不分裂；xyz 禁止与 scalp 同址且立即可见', async t => {
+  const dir = makeTempDir('dex-acc-xyz-r3-');
+  const store = openVarLighterStore(path.join(dir, 'v.sqlite'));
+  const MAIN_A = '0x' + '11'.repeat(20);
+  const ENV_XYZ_B = '0x' + '22'.repeat(20);
+  const SCALP_C = '0x' + '33'.repeat(20);
+  const PK_A = '0x' + '44'.repeat(32);
+  const PK_C = '0x' + '55'.repeat(32);
+  const liveKeys = createLiveKeysStore(dir);
+  liveKeys.set('entropy', { address: MAIN_A, privateKey: PK_A });
+  store.setState(SETTINGS_KEY, { revision: 1, global: DEFAULT_GLOBAL, symbols: {}, confirmed: [], combos: ['xyz|entropy'], pairs: [] }, T0);
+
+  const fetchedUsers: { dex?: string; user?: string }[] = [];
+  const fetchImpl = (async (_url: string, init: RequestInit) => {
+    const body = JSON.parse(String(init.body)) as { type: string; user?: string; dex?: string };
+    if (body.type === 'clearinghouseState') {
+      fetchedUsers.push({ dex: body.dex, user: body.user?.toLowerCase() });
+      return json({ marginSummary: { accountValue: '0', totalMarginUsed: '50' }, withdrawable: '450', assetPositions: [] });
+    }
+    if (body.type === 'userAbstraction') return json('unifiedAccount');
+    if (body.type === 'spotClearinghouseState') return json({ balances: [{ coin: 'USDC', token: 0, total: '500', hold: '50' }] });
+    return json([]);
+  }) as unknown as typeof fetch;
+
+  const eng = createVarLighterEngine({
+    store, now: () => T0, fetchImpl, liveKeys,
+    connect: () => ({ readyState: 0, onopen: null, onmessage: null, onclose: null, onerror: null, send() {}, close() {} }) as unknown as SocketLike,
+    accounts: () => ({ accounts: { entropy: { address: MAIN_A }, xyz: { address: ENV_XYZ_B } }, problem: null }),
+    signerProblem: () => null,
+  });
+  t.after(() => { eng.close(); removeTempDir(dir); });
+
+  // 1) liveKeys 仅配 entropy 未配 xyz 时，不继承 keys.env 里的异址 xyz（P1-5）
+  await eng.refreshAccounts(() => new AbortController().signal);
+  const xyzFetch = fetchedUsers.find(item => item.dex === 'xyz');
+  assert.equal(xyzFetch?.user, MAIN_A, 'xyz 必须一致回退到 liveKeys.entropy 地址，不拉取旧 keys.env 异址');
+  const accView = eng.views.accounts();
+  const xyzCard = accView.venues.find(x => x.venue === 'xyz')!;
+  assert.equal(xyzCard.hasTradingKey, true);
+  assert.equal(xyzCard.sharedMarginWith, 'entropy');
+  assert.equal(eng.views.arb().hlSharedMargin, true);
+
+  // 2) setLiveKeys 禁止 xyz 与 entropy_scalp 使用同一地址（P1-6）
+  liveKeys.set('entropy_scalp', { address: SCALP_C, privateKey: PK_C });
+  assert.throws(
+    () => eng.views.liveKeys({ venue: 'xyz', address: SCALP_C, privateKey: PK_A }),
+    /不能与剥头皮专用账户相同/,
+  );
+
+  // 3) 独立录入 liveKeys.xyz 且尚未开启 xyz 组合、未首轮刷新前，accountsView 立即包含 xyz 卡片（P2-5）
+  const dir2 = makeTempDir('dex-acc-xyz-shown-');
+  const store2 = openVarLighterStore(path.join(dir2, 'v.sqlite'));
+  const keys2 = createLiveKeysStore(dir2);
+  keys2.set('xyz', { address: ENV_XYZ_B, privateKey: PK_A });
+  const eng2 = createVarLighterEngine({
+    store: store2, now: () => T0, fetchImpl, liveKeys: keys2,
+    connect: () => ({ readyState: 0, onopen: null, onmessage: null, onclose: null, onerror: null, send() {}, close() {} }) as unknown as SocketLike,
+    signerProblem: () => null,
+  });
+  t.after(() => { eng2.close(); removeTempDir(dir2); });
+  const viewBeforeRefresh = eng2.views.accounts();
+  assert.ok(viewBeforeRefresh.venues.some(v => v.venue === 'xyz' && v.configured), '未首轮刷新前已录入的 xyz 凭据立即可见');
+});

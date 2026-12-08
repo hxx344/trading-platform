@@ -57,36 +57,66 @@ function makePos(id: string, symbol: string, aVenue: LiveVenue, bVenue: LiveVenu
   };
 }
 
-test('Margin Guardian 纯函数：使用率口径、同址/独立池去重与最大名义切片选择', () => {
-  // marginUsed 优先；缺省时回退 equity - available；equity <= 0 返回 null；夹紧 [0, 100]
+test('Margin Guardian 纯函数：使用率口径、unified/separate 池划分、poolKey 脱敏与最大名义切片/温和单升级', () => {
+  // 1) 非统一模式：marginUsed 优先；缺省时回退 equity - available；equity <= 0 返回 null；夹紧 [0, 100]
   assert.equal(computeMarginUsagePct({ equity: 1000, collateral: 1000, available: 200, marginUsed: 750 }).usagePct, 75);
   assert.equal(computeMarginUsagePct({ equity: 1000, collateral: 1000, available: 220, marginUsed: null }).usagePct, 78);
   assert.equal(computeMarginUsagePct({ equity: 0, collateral: 0, available: 0, marginUsed: 0 }).usagePct, null);
   assert.equal(computeMarginUsagePct({ equity: 100, collateral: 100, available: -50, marginUsed: 150 }).usagePct, 100);
+  // 2) unifiedAccount 模式（P0-1）：即使单盘 entropy 的 marginUsed=0，也要按全账户 equity-available=800 算得 80%，绝不漏报
+  assert.equal(
+    computeMarginUsagePct({ equity: 1000, collateral: 1000, available: 200, marginUsed: 0, accountMode: 'unifiedAccount' }).usagePct,
+    80,
+    'unifiedAccount 单盘空仓时必须按共享现货冻结额反映跨盘占用',
+  );
 
-  // 同址合并去重 vs 独立 xyz 分离
-  const sharedPools = resolveGuardianPools({ lighter: { accountIndex: 1 }, entropy: { address: MAIN_ADDR } }, ['lighter', 'entropy', 'xyz']);
+  // 3) unifiedAccount 同址合并去重，且 poolKey 严禁包含明文 0x 地址（P1-3）
+  const sharedPools = resolveGuardianPools(
+    { lighter: { accountIndex: 1 }, entropy: { address: MAIN_ADDR } },
+    ['lighter', 'entropy', 'xyz'],
+    { entropy: 'unifiedAccount', xyz: 'unifiedAccount' },
+  );
   assert.equal(sharedPools.length, 2);
   const hlPool = sharedPools.find(p => p.venues.includes('entropy'))!;
   assert.deepEqual(hlPool.venues, ['entropy', 'xyz']);
+  assert.equal(hlPool.poolKey.toLowerCase().includes(MAIN_ADDR.toLowerCase()), false, 'poolKey 不得暴露明文地址');
 
-  const separatePools = resolveGuardianPools({ entropy: { address: MAIN_ADDR }, xyz: { address: XYZ_ADDR } }, ['entropy', 'xyz']);
+  // 4) separate 模式（disabled/default）同地址必须分池独立评估（P0-1）
+  const sameAddrSeparate = resolveGuardianPools(
+    { entropy: { address: MAIN_ADDR } },
+    ['entropy', 'xyz'],
+    { entropy: 'disabled', xyz: 'disabled' },
+  );
+  assert.equal(sameAddrSeparate.length, 2);
+  assert.deepEqual(sameAddrSeparate.map(p => p.venues), [['entropy'], ['xyz']]);
+  assert.equal(sameAddrSeparate.some(p => p.poolKey.toLowerCase().includes(MAIN_ADDR.toLowerCase())), false);
+
+  // 5) 独立 xyz 地址始终分池
+  const separatePools = resolveGuardianPools(
+    { entropy: { address: MAIN_ADDR }, xyz: { address: XYZ_ADDR } },
+    ['entropy', 'xyz'],
+    { entropy: 'unifiedAccount', xyz: 'unifiedAccount' },
+  );
   assert.equal(separatePools.length, 2);
   assert.deepEqual(separatePools.map(p => p.venues), [['entropy'], ['xyz']]);
 
-  // 从 open 状态中选名义额最大的一笔（跳过 closing / opening）
+  // 6) 选片优先级：open 优先；无 open 时升级 closing(revert | rolling_unwind)（P1-4）
   const pSmall = makePos('p1', 'lighter:NVDA|entropy:NVDA', 'lighter', 'entropy', 300, T0);
-  const pClosingBig = makePos('p2', 'lighter:AAPL|entropy:AAPL', 'lighter', 'entropy', 1200, T0, 'closing');
+  const pClosingRevert: LivePosition = { ...makePos('p2', 'lighter:AAPL|entropy:AAPL', 'lighter', 'entropy', 1200, T0, 'closing'), closeReason: 'revert' };
+  const pClosingRolling: LivePosition = { ...makePos('p4', 'lighter:META|entropy:META', 'lighter', 'entropy', 900, T0, 'closing'), closeReason: 'rolling_unwind' };
+  const pClosingStop: LivePosition = { ...makePos('p5', 'lighter:AMD|entropy:AMD', 'lighter', 'entropy', 2000, T0, 'closing'), closeReason: 'stop' };
   const pLarge = makePos('p3', 'lighter:TSLA|entropy:TSLA', 'lighter', 'entropy', 800, T0 + 1000);
-  const picked = pickGuardianUnwindClip([pSmall, pClosingBig, pLarge], ['entropy', 'xyz']);
-  assert.equal(picked?.id, 'p3');
+  assert.equal(pickGuardianUnwindClip([pSmall, pClosingRevert, pLarge], ['entropy', 'xyz'])?.id, 'p3', '存在 open 切片时优先选最大 open');
+  assert.equal(pickGuardianUnwindClip([pClosingStop, pClosingRolling, pClosingRevert], ['entropy', 'xyz'])?.id, 'p2', '无 open 时升级最大名义额 revert/rolling_unwind');
+  assert.equal(pickGuardianUnwindClip([pClosingStop, pClosingRolling], ['entropy', 'xyz'])?.id, 'p4', '支持升级 rolling_unwind 切片');
+  assert.equal(pickGuardianUnwindClip([pClosingStop], ['entropy', 'xyz']), null, '不重复挑已处于 stop/margin_guardian 的切片');
 });
 
 test('Margin Guardian 状态机：L091 强制先刷新再减仓、过期/失败不盲平仓、滞回恢复与 L206 定时器清理', async () => {
   let clock = T0;
   let refreshCount = 0;
   let refreshMode: 'ok' | 'throw' | 'stale_ts' = 'ok';
-  let entSnap = { collateral: 1000, available: 200, equity: 1000, marginUsed: 800, positions: [] as never[] };
+  let entSnap = { collateral: 1000, available: 200, equity: 1000, marginUsed: 0, accountMode: 'unifiedAccount', positions: [] as never[] };
   let entReadAt = T0;
   let positions: LivePosition[] = [
     makePos('c1', 'lighter:NVDA|entropy:NVDA', 'lighter', 'entropy', 400, T0),
@@ -144,7 +174,7 @@ test('Margin Guardian 状态机：L091 强制先刷新再减仓、过期/失败�
 
   // 4) 使用率降至 70%（介于 recover 65% 与 trigger 75% 之间）-> 滞回期间仍维持拦截且继续减剩余 c1
   clock += 30_000;
-  entSnap = { collateral: 1000, available: 300, equity: 1000, marginUsed: 700, positions: [] };
+  entSnap = { collateral: 1000, available: 300, equity: 1000, marginUsed: 0, accountMode: 'unifiedAccount', positions: [] };
   await guardian.runCycle(cfg, new AbortController().signal);
   assert.equal(closedCalls.length, 2);
   assert.equal(closedCalls[1]!.id, 'c1');
@@ -152,7 +182,7 @@ test('Margin Guardian 状态机：L091 强制先刷新再减仓、过期/失败�
 
   // 5) 使用率降至 64% (<= 65%) -> 解除拦截并记录恢复审计事件
   clock += 30_000;
-  entSnap = { collateral: 1000, available: 360, equity: 1000, marginUsed: 640, positions: [] };
+  entSnap = { collateral: 1000, available: 360, equity: 1000, marginUsed: 0, accountMode: 'unifiedAccount', positions: [] };
   const recView = await guardian.runCycle(cfg, new AbortController().signal);
   assert.equal(guardian.blockReason(cfg, 'entropy'), null);
   assert.equal(guardian.blockReason(cfg, 'xyz'), null);
@@ -330,9 +360,85 @@ test('Engine 端到端 Margin Guardian：>=75% 拦截新开仓 + 选最大切片
   assert.equal(staleRes.activeVenues.find(v => v.venue === 'entropy')?.status, 'stale');
   assert.deepEqual(engine.live()!.active().map(p => p.id), ['pos-small'], '快照失败不得盲平 pos-small');
 
-  // 验证 GET /api/varlighter/arb 只读载荷与 read-token 兼容
+  // 验证 GET /api/varlighter/arb 只读载荷与 read-token 兼容，且绝不泄露明文地址（P1-3）
   const arbPayload = engine.views.arb();
   assert.ok(arbPayload.guardian && arbPayload.guardian.enabled === true);
+  assert.equal(JSON.stringify(arbPayload.guardian).toLowerCase().includes(MAIN_ADDR.toLowerCase()), false, 'arbView.guardian 不得暴露明文地址');
+  assert.equal(JSON.stringify(engine.liveAlerts()).toLowerCase().includes(MAIN_ADDR.toLowerCase()), false, 'liveAlerts 不得暴露明文地址');
   assert.equal(readTokenAllows(new URL('http://localhost/api/varlighter/arb')), true);
   assert.ok(Buffer.byteLength(JSON.stringify(arbPayload), 'utf8') < READ_TOKEN_MAX_BYTES * 0.5);
+
+  // 验证并发 refreshAccountsNow 与 guardianTick 协调单飞，不因 readSeq 互相丢弃误报 stale（P1-2）
+  forceEntFail = false;
+  entMarginUsed = 2000;
+  clock += 30_000;
+  const manual = engine.views.accountsRefresh();
+  assert.equal(manual.triggered, true);
+  const afterConcurrent = await engine.guardianTick();
+  assert.equal(afterConcurrent.activeVenues.find(v => v.venue === 'entropy')?.status, 'normal', '并发手动刷新与 Guardian 不得互相废除 readSeq 导致误判 stale');
+});
+
+test('Margin Guardian P0/P1 边界：separate 同址分池隔离、arbConfig.enabled=false 清态与在途改阈值失效', async () => {
+  let clock = T0;
+  let refreshDelayRelease: (() => void) | null = null;
+  let entSnap = { collateral: 1000, available: 900, equity: 1000, marginUsed: 100, accountMode: 'disabled', positions: [] as never[] };
+  let xyzSnap = { collateral: 1000, available: 150, equity: 1000, marginUsed: 850, accountMode: 'disabled', positions: [] as never[] };
+  const positions: LivePosition[] = [
+    makePos('p-ent', 'lighter:NVDA|entropy:NVDA', 'lighter', 'entropy', 1000, T0),
+    makePos('p-xyz', 'lighter:TSLA|xyz:TSLA', 'lighter', 'xyz', 500, T0 + 100),
+  ];
+  const closedCalls: string[] = [];
+
+  const cfgOn = readArbConfig({ enabled: true, guardianEnabled: true, guardianTriggerPct: 75, guardianRecoverPct: 65, guardianIntervalSec: 30 });
+  const guardian = createMarginGuardian({
+    now: () => clock,
+    maxAgeMs: 180_000,
+    activeVenues: () => ['entropy', 'xyz'],
+    accounts: () => ({ entropy: { address: MAIN_ADDR } }),
+    readAccount: venue => venue === 'xyz'
+      ? { at: clock, snapshot: xyzSnap, error: null }
+      : { at: clock, snapshot: entSnap, error: null },
+    refreshAccounts: async () => {
+      if (refreshDelayRelease) {
+        await new Promise<void>(resolve => {
+          const prev = refreshDelayRelease!;
+          refreshDelayRelease = () => { prev(); resolve(); };
+        });
+      }
+    },
+    openPositions: () => positions,
+    requestClosePosition: id => { closedCalls.push(id); return true; },
+  });
+
+  // 1) separate 模式同地址：xyz 85% 触发且只减 p-xyz，entropy 10% 保持 normal 不受波及（P0-1）
+  const sepView = await guardian.runCycle(cfgOn, new AbortController().signal);
+  assert.equal(sepView.activeVenues.find(v => v.venue === 'xyz')?.status, 'triggered');
+  assert.equal(sepView.activeVenues.find(v => v.venue === 'entropy')?.status, 'normal');
+  assert.equal(guardian.blockReason(cfgOn, 'entropy'), null, 'separate 模式下 entropy 不应被 xyz 触发连带封锁');
+  assert.ok(guardian.blockReason(cfgOn, 'xyz'));
+  assert.deepEqual(closedCalls, ['p-xyz'], '只能平 xyz 池仓位，绝不误平更大的 entropy 仓位');
+
+  // 2) arbConfig.enabled 切为 false（即使 guardianEnabled 仍为 true）立即清态、解除拦截与告警（P1-1）
+  const cfgArbOff = readArbConfig({ enabled: false, guardianEnabled: true, guardianTriggerPct: 75, guardianRecoverPct: 65, guardianIntervalSec: 30 });
+  guardian.syncConfig(cfgArbOff);
+  assert.equal(guardian.blockReason(cfgArbOff, 'xyz'), null);
+  assert.deepEqual(guardian.alerts(cfgArbOff), []);
+  assert.equal(guardian.view(cfgArbOff).enabled, false);
+  assert.deepEqual(guardian.view(cfgArbOff).blockedVenues, []);
+
+  // 3) 在途 refresh 期间调高触发阈值（75% -> 90%）：configEpoch 递增，旧周期结果不得写入 poolState（P1-1）
+  guardian.syncConfig(cfgOn);
+  let release!: () => void;
+  refreshDelayRelease = () => {};
+  const waitGate = new Promise<void>(resolve => { release = resolve; });
+  refreshDelayRelease = () => release();
+  clock += 30_000;
+  const inflight = guardian.runCycle(cfgOn, new AbortController().signal);
+  await new Promise(resolve => setImmediate(resolve));
+  const cfgRaised = readArbConfig({ enabled: true, guardianEnabled: true, guardianTriggerPct: 90, guardianRecoverPct: 80, guardianIntervalSec: 30 });
+  guardian.syncConfig(cfgRaised);
+  refreshDelayRelease();
+  await waitGate;
+  await inflight;
+  assert.equal(guardian.blockReason(cfgRaised, 'xyz'), null, '旧阈值周期被 configEpoch 作废，不得按旧 75% 写入触发态');
 });

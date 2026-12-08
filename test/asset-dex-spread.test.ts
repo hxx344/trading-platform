@@ -496,4 +496,13 @@ test('XYZ 独立账户接入资产账本：独立汇总、同地址与已连接 
   dexRow = view.ledger!.assets.find(a => a.mode === 'dex-spread')!;
   assert.equal(dexRow.value, 300);
   assert.equal(w.control.hlCalls.filter(a => a === ADDR_A).length, 1);
+
+  // xyz 与 entropy_scalp 同址时也自动去重，不双倍计入（P1-6）
+  w.control.dexState = { accounts: { entropy: { address: ADDR_A }, xyz: { address: ADDR_B }, entropy_scalp: { address: ADDR_B } }, problem: null };
+  w.control.hlCalls.length = 0;
+  t.mock.timers.tick(31_000);
+  view = await w.store.sync({});
+  dexRow = view.ledger!.assets.find(a => a.mode === 'dex-spread')!;
+  assert.equal(dexRow.value, 750, 'xyz 与 entropy_scalp 同地址去重后只计入一次');
+  assert.equal(w.control.hlCalls.filter(a => a === ADDR_B).length, 1);
 });

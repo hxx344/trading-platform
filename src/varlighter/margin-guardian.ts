@@ -1,5 +1,6 @@
 // 跨所保证金率自动减仓 Guardian（docs/dexspread.md 第 67.2 节）：
 // 纯决策 + L091 强制先刷新账户快照再减仓 + 迟滞恢复 + L206 停服清理定时器。
+import { createHash } from 'node:crypto';
 import { anySignal } from '../any-signal.mjs';
 import type { DexAccounts } from '../dex/keys.ts';
 import type { AccountSnapshot } from './accounts.ts';
@@ -85,6 +86,8 @@ const MAX_RECENT_EVENTS = 20;
 const clamp = (value: number, low: number, high: number): number => Math.min(high, Math.max(low, value));
 const round2 = (value: number): number => Math.round(value * 100) / 100;
 const positionNotional = (pos: LivePosition): number => pos.strategy?.notionalUsd ?? (pos.plan.qty * pos.plan.limit);
+/** 将 Hyperliquid 钱包地址转为单向短哈希，确保 poolKey 与告警键不暴露明文 0x 地址（L215）。 */
+const hlPoolHash = (address: string): string => createHash('sha256').update(`hl-pool:${address.toLowerCase()}`).digest('hex').slice(0, 12);
 
 export function guardianSettingsFrom(config: Pick<ArbConfig, 'guardianEnabled' | 'guardianTriggerPct' | 'guardianRecoverPct' | 'guardianIntervalSec'>): MarginGuardianSettings {
   return {
@@ -95,9 +98,12 @@ export function guardianSettingsFrom(config: Pick<ArbConfig, 'guardianEnabled' |
   };
 }
 
-/** 计算账户保证金使用率：equity > 0 时按 (marginUsed ?? (equity - available)) / equity * 100 夹紧至 [0, 100]。 */
+/** 计算账户保证金使用率：
+ * - Hyperliquid unifiedAccount 下全账户可用余额来自共享现货账本，单 DEX 的 marginUsed 不含其他 HIP-3 盘占用，
+ *   因此按 max(equity - available, marginUsed ?? 0) 反映全池真实占用，防止单盘空仓漏报；
+ * - 其余模式（separate / Lighter / RH）按 (marginUsed ?? (equity - available)) / equity * 100 夹紧至 [0, 100]。 */
 export function computeMarginUsagePct(
-  snapshot: Pick<AccountSnapshot, 'equity' | 'collateral' | 'available' | 'marginUsed'> | null | undefined,
+  snapshot: Pick<AccountSnapshot, 'equity' | 'collateral' | 'available' | 'marginUsed' | 'accountMode'> | null | undefined,
 ): { usagePct: number | null; equityUsd: number | null; availableUsd: number | null; marginUsedUsd: number | null } {
   if (!snapshot) return { usagePct: null, equityUsd: null, availableUsd: null, marginUsedUsd: null };
   const rawEquity = snapshot.equity ?? snapshot.collateral;
@@ -110,57 +116,104 @@ export function computeMarginUsagePct(
       marginUsedUsd: null,
     };
   }
-  const marginUsed = snapshot.marginUsed !== null && snapshot.marginUsed !== undefined && Number.isFinite(snapshot.marginUsed)
+  const finiteMargin = snapshot.marginUsed !== null && snapshot.marginUsed !== undefined && Number.isFinite(snapshot.marginUsed)
     ? snapshot.marginUsed
-    : rawEquity - avail;
+    : null;
+  const derivedMargin = Math.max(0, rawEquity - avail);
+  const marginUsed = snapshot.accountMode === 'unifiedAccount'
+    ? (finiteMargin !== null ? Math.max(derivedMargin, finiteMargin) : derivedMargin)
+    : (finiteMargin !== null ? finiteMargin : derivedMargin);
   const usagePct = clamp((marginUsed / rawEquity) * 100, 0, 100);
   return { usagePct, equityUsd: rawEquity, availableUsd: avail, marginUsedUsd: marginUsed };
 }
 
-/** 根据当前账户映射去重保证金池：xyz 未配独立地址并与 entropy 同址时合并为同一 HL 保证金池。 */
-export function resolveGuardianPools(accounts: DexAccounts, venues: readonly LiveVenue[]): GuardianPoolInfo[] {
+export type GuardianAccountModeLookup =
+  | Partial<Record<LiveVenue, string | null | undefined>>
+  | ((venue: LiveVenue) => string | null | undefined);
+
+/** 根据当前账户映射与 Hyperliquid 账户模式划分保证金池：
+ * 仅当 entropy 与 xyz 共用同一地址且确认处于 unifiedAccount 时合并为一个共享池（poolKey 使用单向哈希，不含明文地址）；
+ * separate（default/disabled）或尚未确认统一模式时严格按场所分池独立评估。 */
+export function resolveGuardianPools(
+  accounts: DexAccounts,
+  venues: readonly LiveVenue[],
+  accountModes?: GuardianAccountModeLookup,
+): GuardianPoolInfo[] {
   const uniqueVenues = [...new Set(venues)];
   const pools: GuardianPoolInfo[] = [];
-  const hlByAddress = new Map<string, GuardianPoolInfo>();
+  const hlUnifiedByHash = new Map<string, GuardianPoolInfo>();
+  const modeOf = (venue: LiveVenue): string | null => {
+    if (!accountModes) return null;
+    const raw = typeof accountModes === 'function' ? accountModes(venue) : accountModes[venue];
+    return typeof raw === 'string' ? raw : null;
+  };
+  const hlAddrOf = (venue: 'entropy' | 'xyz'): string | null =>
+    (venue === 'xyz' ? (accounts.xyz?.address ?? accounts.entropy?.address) : accounts.entropy?.address)?.toLowerCase() ?? null;
+  const entAddr = hlAddrOf('entropy');
+  const xyzAddr = hlAddrOf('xyz');
+  const sameHlAddr = Boolean(entAddr && xyzAddr && entAddr === xyzAddr);
+  const entMode = modeOf('entropy');
+  const xyzMode = modeOf('xyz');
+  const unifiedSharedHl = sameHlAddr && (entMode === 'unifiedAccount' || xyzMode === 'unifiedAccount');
 
   for (const venue of uniqueVenues) {
     if (venue === 'lighter' || venue === 'rh') {
       pools.push({ poolKey: venue, primaryVenue: venue, sharedWith: null, venues: [venue] });
       continue;
     }
-    const addr = (venue === 'xyz' ? (accounts.xyz?.address ?? accounts.entropy?.address) : accounts.entropy?.address)?.toLowerCase();
-    const poolKey = addr ? `hl:${addr}` : venue;
-    const hit = addr ? hlByAddress.get(poolKey) : undefined;
-    if (hit) {
-      hit.venues.push(venue);
-      if (venue === 'entropy' && hit.primaryVenue === 'xyz') {
-        hit.primaryVenue = 'entropy';
-        hit.sharedWith = null;
+    const addr = hlAddrOf(venue);
+    const hash = addr ? hlPoolHash(addr) : null;
+    if (hash && unifiedSharedHl) {
+      const poolKey = `hl:${hash}`;
+      const hit = hlUnifiedByHash.get(poolKey);
+      if (hit) {
+        hit.venues.push(venue);
+        if (venue === 'entropy' && hit.primaryVenue === 'xyz') {
+          hit.primaryVenue = 'entropy';
+          hit.sharedWith = null;
+        }
+        continue;
       }
+      const created: GuardianPoolInfo = { poolKey, primaryVenue: venue, sharedWith: null, venues: [venue] };
+      pools.push(created);
+      hlUnifiedByHash.set(poolKey, created);
       continue;
     }
-    const created: GuardianPoolInfo = { poolKey, primaryVenue: venue, sharedWith: null, venues: [venue] };
-    pools.push(created);
-    if (addr) hlByAddress.set(poolKey, created);
+    const poolKey = hash ? `hl:${hash}:${venue}` : venue;
+    pools.push({ poolKey, primaryVenue: venue, sharedWith: null, venues: [venue] });
   }
   return pools;
 }
 
-/** 从涉及目标保证金池且处于 open 状态的持仓切片中，选出名义额最大的一笔（L084/第 67.2 节）。 */
+const isEscalatableGuardianClose = (pos: LivePosition): boolean =>
+  pos.state === 'closing' && (pos.closeReason === 'revert' || pos.closeReason === 'rolling_unwind');
+
+const sortByGuardianPriority = (a: LivePosition, b: LivePosition): number => {
+  const diff = positionNotional(b) - positionNotional(a);
+  if (Math.abs(diff) > 1e-6) return diff;
+  if (a.openedAt !== b.openedAt) return a.openedAt - b.openedAt;
+  return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+};
+
+/** 从涉及目标保证金池的持仓切片中选出待减仓目标（L084/第 67.2 节）：
+ * 优先选 open 状态名义额最大的一笔；若无 open 切片，则选正在温和/限价平仓（revert / rolling_unwind）的最大名义额切片升级为紧急 margin_guardian。 */
 export function pickGuardianUnwindClip(
   positions: readonly LivePosition[],
   poolVenues: readonly LiveVenue[],
 ): LivePosition | null {
   const targetSet = new Set<LiveVenue>(poolVenues);
-  const candidates = positions.filter(pos => pos.state === 'open' && (targetSet.has(pos.a.venue) || targetSet.has(pos.b.venue)));
-  if (!candidates.length) return null;
-  candidates.sort((a, b) => {
-    const diff = positionNotional(b) - positionNotional(a);
-    if (Math.abs(diff) > 1e-6) return diff;
-    if (a.openedAt !== b.openedAt) return a.openedAt - b.openedAt;
-    return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
-  });
-  return candidates[0]!;
+  const inPool = positions.filter(pos => targetSet.has(pos.a.venue) || targetSet.has(pos.b.venue));
+  const openCandidates = inPool.filter(pos => pos.state === 'open');
+  if (openCandidates.length) {
+    openCandidates.sort(sortByGuardianPriority);
+    return openCandidates[0]!;
+  }
+  const closingCandidates = inPool.filter(isEscalatableGuardianClose);
+  if (closingCandidates.length) {
+    closingCandidates.sort(sortByGuardianPriority);
+    return closingCandidates[0]!;
+  }
+  return null;
 }
 
 interface PoolRuntimeState {
@@ -179,6 +232,13 @@ export function createMarginGuardian(deps: MarginGuardianDeps) {
   let lastCheckAt: number | null = null;
   let inFlight: Promise<ArbGuardianView> | null = null;
   let configEpoch = 0;
+  let lastConfigSig: string | null = null;
+
+  const isActive = (config: ArbConfig): boolean => config.enabled === true && guardianSettingsFrom(config).enabled;
+  const configSigOf = (config: ArbConfig): string => {
+    const s = guardianSettingsFrom(config);
+    return `${isActive(config) ? 1 : 0}:${s.triggerPct}:${s.recoverPct}:${s.intervalSec}`;
+  };
 
   const pushEvent = (ev: GuardianEvent) => {
     recentEvents.unshift(ev);
@@ -187,20 +247,24 @@ export function createMarginGuardian(deps: MarginGuardianDeps) {
   };
 
   function resolvePoolsNow(): GuardianPoolInfo[] {
-    return resolveGuardianPools(deps.accounts(), deps.activeVenues());
+    return resolveGuardianPools(deps.accounts(), deps.activeVenues(), venue => deps.readAccount(venue)?.snapshot?.accountMode);
   }
 
   function syncConfig(config: ArbConfig): void {
-    const settings = guardianSettingsFrom(config);
-    if (!settings.enabled) {
+    const active = isActive(config);
+    const sig = configSigOf(config);
+    if (lastConfigSig !== null && sig !== lastConfigSig) {
       configEpoch++;
+    }
+    lastConfigSig = sig;
+    if (!active) {
       poolState.clear();
     }
   }
 
   function blockReason(config: ArbConfig, venue: LiveVenue): string | null {
     const settings = guardianSettingsFrom(config);
-    if (!settings.enabled) return null;
+    if (!isActive(config)) return null;
     const pools = resolvePoolsNow();
     const pool = pools.find(p => p.venues.includes(venue));
     const state = pool ? poolState.get(pool.poolKey) : undefined;
@@ -214,7 +278,7 @@ export function createMarginGuardian(deps: MarginGuardianDeps) {
 
   function alerts(config: ArbConfig): { key: string; text: string }[] {
     const settings = guardianSettingsFrom(config);
-    if (!settings.enabled) return [];
+    if (!isActive(config)) return [];
     const out: { key: string; text: string }[] = [];
     for (const pool of resolvePoolsNow()) {
       const state = poolState.get(pool.poolKey);
@@ -236,23 +300,24 @@ export function createMarginGuardian(deps: MarginGuardianDeps) {
 
   function view(config: ArbConfig, time = deps.now()): ArbGuardianView {
     const settings = guardianSettingsFrom(config);
+    const active = isActive(config);
     const pools = resolvePoolsNow();
     const activeVenues: GuardianVenueView[] = [];
     const blockedVenues: LiveVenue[] = [];
 
     for (const pool of pools) {
-      const runtime = poolState.get(pool.poolKey);
+      const runtime = active ? poolState.get(pool.poolKey) : undefined;
       for (const venue of pool.venues) {
-        const read = deps.readAccount(venue);
+        const read = deps.readAccount(venue) ?? (venue !== pool.primaryVenue ? deps.readAccount(pool.primaryVenue) : null);
         const computed = computeMarginUsagePct(read?.snapshot);
         const sharedWith = venue !== pool.primaryVenue ? pool.primaryVenue : null;
-        const staleRead = settings.enabled && (
+        const staleRead = active && (
           !read || read.at === null || read.snapshot === null || read.error !== null || time - read.at > deps.maxAgeMs
         );
-        const status: GuardianVenueStatus = !settings.enabled
+        const status: GuardianVenueStatus = !active
           ? 'normal'
           : runtime?.status ?? (staleRead ? 'stale' : 'normal');
-        if (settings.enabled && status !== 'normal') blockedVenues.push(venue);
+        if (active && status !== 'normal') blockedVenues.push(venue);
         activeVenues.push({
           venue,
           name: VENUE_NAMES[venue],
@@ -264,12 +329,12 @@ export function createMarginGuardian(deps: MarginGuardianDeps) {
           marginUsedUsd: runtime?.marginUsedUsd ?? computed.marginUsedUsd,
           snapshotAt: runtime?.snapshotAt ?? read?.at ?? null,
           status,
-          error: runtime?.error ?? read?.error ?? null,
+          error: active ? (runtime?.error ?? read?.error ?? null) : (read?.error ?? null),
         });
       }
     }
     return {
-      enabled: settings.enabled,
+      enabled: active,
       triggerPct: settings.triggerPct,
       recoverPct: settings.recoverPct,
       intervalSec: settings.intervalSec,
@@ -282,7 +347,8 @@ export function createMarginGuardian(deps: MarginGuardianDeps) {
 
   async function runCycle(config: ArbConfig, parentSignal: AbortSignal): Promise<ArbGuardianView> {
     const settings = guardianSettingsFrom(config);
-    if (!settings.enabled || !config.enabled) {
+    syncConfig(config);
+    if (!isActive(config)) {
       poolState.clear();
       return view(config);
     }
@@ -329,7 +395,16 @@ export function createMarginGuardian(deps: MarginGuardianDeps) {
             && item.read.at >= cycleStartedAt - 1)
           .sort((a, b) => (a.venue === pool.primaryVenue ? -1 : b.venue === pool.primaryVenue ? 1 : b.read!.at! - a.read!.at!));
 
-        const chosen = validReads[0];
+        const evaluated = validReads
+          .map(item => ({ item, metrics: computeMarginUsagePct(item.read!.snapshot) }))
+          .sort((a, b) => {
+            const aPct = a.metrics.usagePct ?? -1;
+            const bPct = b.metrics.usagePct ?? -1;
+            if (Math.abs(bPct - aPct) > 1e-6) return bPct - aPct;
+            return a.item.venue === pool.primaryVenue ? -1 : b.item.venue === pool.primaryVenue ? 1 : b.item.read!.at! - a.item.read!.at!;
+          });
+        const best = evaluated[0];
+        const chosen = best?.item;
         const fallbackErr = refreshErrMsg
           ?? candidateReads.map(c => c.read?.error).find(Boolean)
           ?? '账户快照过期或未就绪';
@@ -357,7 +432,7 @@ export function createMarginGuardian(deps: MarginGuardianDeps) {
           continue;
         }
 
-        const metrics = computeMarginUsagePct(chosen.read.snapshot);
+        const metrics = best!.metrics;
         if (metrics.usagePct === null) {
           poolState.set(pool.poolKey, {
             status: 'stale',

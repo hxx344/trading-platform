@@ -24,7 +24,7 @@ import {
   VARLIGHTER_TABS, reasonLabel, ACCOUNT_VENUE_FILTERS, accountActivityFoot, filterAccountPositions, filterAccountTrades, filterAccountFunding, selectedEquitySeries, selectedVenuePnlCurve, formatCurrencyAmount, signedCurrencyAmount, formatRatePct, marginModeLabel, tradeDirLabel, accountHealthBadge,
   liveExecFields, liveExecForm, parseLiveExec, tradeTelemetrySummary, RECORD_VENUE_OPTIONS, RECORD_SYMBOLS_MAX, recordCandidates, recordSymbolInput, recordSymbolLegs, recordingStatus, recordingToggleBody, binanceRecordingConnection,
   SCALP_FIELDS, SCALP_HOURS, SCALP_HOW_LABELS, formatScalpFeeInput, holdText, scalpBody, scalpForm,
-  baselineMissing, blockedAtEntry, breakdownRows, canManualClosePosition, firstLegMissRate, firstLegMissed, firstLegSent, followServerForm, gateNote, liveCandidateStatus, liveLimitsForm, liveOutcomes, liveSwitchForm, msText, orderTelemetryStats, outcomeCounts, outcomeText, parseLiveLimits, positionMarkCells, quantile, rangeFieldErrors, sameLiveForm,
+  baselineMissing, blockedAtEntry, breakdownRows, canManualClosePosition, firstLegMissRate, firstLegMissed, firstLegSent, followServerForm, gateNote, hasLiveKeyForVenue, liveCandidateStatus, liveLimitsForm, liveOutcomes, liveSwitchForm, msText, orderTelemetryStats, outcomeCounts, outcomeText, parseLiveLimits, positionMarkCells, quantile, rangeFieldErrors, sameLiveForm,
   tradedPositions, untradedPositions, BRAKE_EXEC_KEYS, CORE_EXEC_KEYS, LIVE_EXEC_FIELDS, LIVE_EXEC_RANGES, LIVE_LIMIT_FIELDS, LIVE_LIMIT_RANGES,
 } from '../src/varlighter/varlighter-form.ts';
 import { parseRoute } from '../src/route-parse.ts';
@@ -597,7 +597,7 @@ test('live limit and exec ranges match the server and reject what it rejects', (
   assert.deepEqual(readLiveSettings({ on: false, pairs: [], limits: parsed.value }, () => true).limits, DEFAULT_LIVE_SETTINGS.limits, '服务端接受页面生成的限额');
   const cases = [
     [{ perTradeUsd: '9' }, '单笔名义（美元）须在 10 到 100000 之间'],
-    [{ maxOpen: '21' }, '同时持仓（笔）须在 1 到 20 之间'],
+    [{ maxOpen: '31' }, '同时持仓（笔）须在 1 到 30 之间'],
     [{ maxOpen: '1.5' }, '同时持仓（笔）须为整数'],
     [{ dailyLossUsd: '' }, '当日亏损上限（美元）须填数字'],
     [{ slippageBps: '301' }, '第二腿与平仓限价保护（基点）须在 1 到 300 之间'],
@@ -608,7 +608,7 @@ test('live limit and exec ranges match the server and reject what it rejects', (
   }
   assert.deepEqual(parseLiveLimits({ ...form, dailyLossUsd: ' 5e\u22120 ' }), { ok: true, value: { ...DEFAULT_LIVE_SETTINGS.limits, dailyLossUsd: 5 } }, '校验与取值用同一种写法：全角减号当负号');
   assert.deepEqual(rangeFieldErrors(LIVE_LIMIT_FIELDS, form), {});
-  assert.deepEqual(rangeFieldErrors(LIVE_LIMIT_FIELDS, { ...form, maxOpen: '0', slippageBps: 'abc' }), { maxOpen: '须为 1 到 20 的整数', slippageBps: '须为 1 到 300 之间的数' });
+  assert.deepEqual(rangeFieldErrors(LIVE_LIMIT_FIELDS, { ...form, maxOpen: '0', slippageBps: 'abc' }), { maxOpen: '须为 1 到 30 的整数', slippageBps: '须为 1 到 300 之间的数' });
   assert.deepEqual(rangeFieldErrors(LIVE_EXEC_FIELDS, { ...liveExecForm(DEFAULT_LIVE_EXEC), confirmMs: '10001' }), { confirmMs: '须为 0 到 10000 的整数' });
 });
 
@@ -1028,6 +1028,10 @@ test('order-bench tab helpers: route, preview matches server, validation, mode b
   assert.equal(liveCandidateStatus({ enabled: true, arb: true }), '自适应套利运行中');
   assert.equal(canManualClosePosition({ state: 'open', closeReason: null }), true);
   assert.equal(canManualClosePosition({ state: 'closing', closeReason: 'revert' }), true);
+  assert.equal(canManualClosePosition({ state: 'closing', closeReason: 'rolling_unwind' }), true);
+  assert.equal(hasLiveKeyForVenue({ rh: true, xyz: true, entropy: false }, 'xyz'), true, '仅配独立 xyz 无主 entropy 不应报缺凭据');
+  assert.equal(hasLiveKeyForVenue({ rh: true, xyz: false, entropy: true }, 'xyz'), true, '未配独立 xyz 时可回退主 entropy');
+  assert.equal(hasLiveKeyForVenue({ rh: true, xyz: false, entropy: false }, 'xyz'), false, '两者均未配置时才报缺凭据');
   for (const blocked of [
     { state: 'closing', closeReason: 'stop' },
     { state: 'closing', closeReason: 'timeout' },

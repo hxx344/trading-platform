@@ -2755,7 +2755,7 @@ DEX 页面发送策略设置、配对策略切换、双腿实盘与单边剥头�
    - **零破坏向后兼容回退**：
      - 未单独配置 `xyz` 凭据时：`xyz` 自动回退复用 `entropy` 凭据与地址（`sharedMarginWith: 'entropy'`），与第 37 节完全一致。
      - 单独配置 `xyz` 凭据后：`xyz` 使用自身 `address` / `master` / `privateKey` 独立建 trader、独立核验代理授权、独立读余额/持仓/成交/资金费与权益曲线（不再标记 `sharedMarginWith: 'entropy'`、不再对 `xyz|entropy` 误做同池对半缩量、不再将不同地址的 `xyz` 与 `entropy` 误合并进同一 `placeBatch`），从而允许同一标的在 `xyz` 子账户与主账户间或跨 Lighter 主网 / Lighter RH 隔离运行不互相冲销。
-   - `removeLiveKeys('xyz')` / `setLiveKeys('xyz')` 同步校验 `xyz` 活跃持仓与在途订单，防止带仓换号/删钥；只读账户（`--set-dex-keys`）与资产账本同步支持可选 `xyz` 地址。
+   - `removeLiveKeys('xyz')` / `setLiveKeys('xyz')` 同步校验 `xyz` 活跃持仓与在途订单，防止带仓换号/删钥（并禁止 `xyz` 与 `entropy` 或 `entropy_scalp` 同址）；底层 `keys-setup.ts` 已预留可选第 5 行 `xyz` 只读地址（`deploy/install.sh` 交互提示按 §67.4 保持原有 4 行不变），资产账本同步对 `entropy`/`xyz`/`entropy_scalp` 同址自动去重。
 3. **跨所保证金率自动减仓 Guardian（新增 [margin-guardian.ts](../src/varlighter/margin-guardian.ts)，接入 [engine.ts](../src/varlighter/engine.ts) / [live.ts](../src/varlighter/live.ts) / [views.ts](../src/varlighter/views.ts)）**：
    - `ArbConfig` 新增可选向后兼容配置（默认 `guardianEnabled: false`，不意外平掉存量用户持仓）：
      - `guardianEnabled?: boolean`（默认 `false`）
@@ -2796,7 +2796,7 @@ DEX 页面发送策略设置、配对策略切换、双腿实盘与单边剥头�
 ### 67.4 本次不做（登记）
 
 - 不在平台内代建 Hyperliquid 子账户或做跨所/主子账户 USDC 自动划转（仍在交易所端操作）。
-- 不绕过 `liveSettings.limits.maxOpen` 与 `dailyLossUsd` 全局实盘硬限额（多切片滚动时由用户按需在实盘设置里调大 `maxOpen`）。
+- 不绕过 `liveSettings.limits.maxOpen` 与 `dailyLossUsd` 全局实盘硬限额（`LIVE_LIMIT_RANGES.maxOpen` 上限同步放宽至 `30` 以匹配 `maxClipsPerPair: 1..30`，多切片滚动时由用户按需在实盘设置里调大 `maxOpen`）。
 - 不改变 `maker`（第 66 节）与 `entropy_scalp`（第 49–61 节）既有逻辑。
 - 不修改 `install.sh` 与 systemd 单元（除非 `--set-dex-keys` 需支持可选 `xyz` 只读地址时仅作向后兼容补充并同步单测）。
 

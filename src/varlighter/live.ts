@@ -35,7 +35,7 @@ export const LIVE_EXEC_STOP_KEY = 'liveExecStop';
 export interface LiveLimits { /** 单笔名义（美元）。 */ perTradeUsd: number; /** 同时持有的实盘笔数。 */ maxOpen: number; /** 当日已实现亏损到这个数就不再开仓。 */ dailyLossUsd: number; /** 开仓对冲腿与平仓的限价保护（基点）。 */ slippageBps: number }
 export interface LiveSettings { on: boolean; pairs: string[]; limits: LiveLimits }
 export const DEFAULT_LIVE_SETTINGS: LiveSettings = { on: false, pairs: [], limits: { perTradeUsd: 100, maxOpen: 1, dailyLossUsd: 20, slippageBps: 30 } };
-export const LIVE_LIMIT_RANGES = { perTradeUsd: [10, 100_000], maxOpen: [1, 20], dailyLossUsd: [1, 100_000], slippageBps: [1, 300] } as const;
+export const LIVE_LIMIT_RANGES = { perTradeUsd: [10, 100_000], maxOpen: [1, 30], dailyLossUsd: [1, 100_000], slippageBps: [1, 300] } as const;
 
 export interface LiveExecSettings {
   /** 开仓第一腿的限价滑点保护（基点，默认 2）；第二腿与平仓继续用 limits.slippageBps。 */

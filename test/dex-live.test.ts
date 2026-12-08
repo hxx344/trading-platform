@@ -1241,7 +1241,7 @@ test('实盘设置：未知字段、越界、未知配对键一律拒绝且不�
     ['pairs 不是数组', { ...good, pairs: NVDA.key }], ['未知配对键', { ...good, pairs: ['lighter:NOPE|entropy:NOPE'] }], ['配对键不是字符串', { ...good, pairs: [7] }],
     ['有一个未知配对键', { ...good, pairs: [NVDA.key, 'x'] }], ['超过 50 个配对', { ...good, pairs: Array(51).fill(NVDA.key) }],
     ['limits 不是对象', { ...good, limits: [] }], ['limits 未知字段', { ...good, limits: { ...limits, leverage: 5 } }], ['limits 缺字段', { ...good, limits: { perTradeUsd: 100, maxOpen: 1, dailyLossUsd: 20 } }],
-    ...([['perTradeUsd', 9.99], ['perTradeUsd', 100_001], ['perTradeUsd', '100'], ['perTradeUsd', NaN], ['perTradeUsd', Infinity], ['perTradeUsd', -100], ['maxOpen', 0], ['maxOpen', 21], ['maxOpen', 1.5],
+    ...([['perTradeUsd', 9.99], ['perTradeUsd', 100_001], ['perTradeUsd', '100'], ['perTradeUsd', NaN], ['perTradeUsd', Infinity], ['perTradeUsd', -100], ['maxOpen', 0], ['maxOpen', 31], ['maxOpen', 1.5],
       ['dailyLossUsd', 0], ['dailyLossUsd', 0.99], ['dailyLossUsd', 100_001], ['dailyLossUsd', null], ['slippageBps', 0], ['slippageBps', 301], ['slippageBps', -1]] as [keyof LiveLimits, unknown][])
       .map(([key, value]): [string, unknown] => [`${key} = ${String(value)}`, { ...good, limits: { ...limits, [key]: value } }]),
   ];
@@ -1260,11 +1260,11 @@ test('实盘设置：未知字段、越界、未知配对键一律拒绝且不�
   assert.equal(live.settings().on, true);
   assert.deepEqual(live.update({ on: false }, known).on, false);
   // 边界值可以；配对去重排序。
-  const edge = { perTradeUsd: 10, maxOpen: 20, dailyLossUsd: 100_000, slippageBps: 300 };
+  const edge = { perTradeUsd: 10, maxOpen: 30, dailyLossUsd: 100_000, slippageBps: 300 };
   assert.deepEqual(live.update({ on: true, pairs: [NVDA.key, GOLD.key, NVDA.key], limits: edge }, known), { on: true, pairs: [GOLD.key, NVDA.key].sort(), limits: edge });
   assert.deepEqual(h.store.state(LIVE_SETTINGS_KEY), live.settings());
   assert.deepEqual(h.boot().settings(), live.settings(), '重启后还在');
-  assert.ok(h.events().some(text => /^实盘设置已更新：总开关开，配对 2 个，单笔 10 美元、最多 20 笔、当日亏损上限 100000 美元$/.test(text)));
+  assert.ok(h.events().some(text => /^实盘设置已更新：总开关开，配对 2 个，单笔 10 美元、最多 30 笔、当日亏损上限 100000 美元$/.test(text)));
   // 库里的设置坏了（旧版本、手改）：按默认（关）处理，不带着半懂的限额开实盘。
   h.store.setState(LIVE_SETTINGS_KEY, { on: true, pairs: [NVDA.key], limits: { ...limits, perTradeUsd: 1e9 } }, T0);
   assert.deepEqual(h.boot().settings(), DEFAULT_LIVE_SETTINGS);

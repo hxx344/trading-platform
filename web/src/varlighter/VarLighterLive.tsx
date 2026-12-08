@@ -11,7 +11,7 @@ import type { EntropyCostAccountFilter, EntropyCostView, LiveView, StateView } f
 import { Badge, Metric, stampText, useGuardedWrite, useWrite } from './parts.tsx';
 import { RebateLedgerPanel } from './VarLighterRebateLedger.tsx';
 import {
-  BRAKE_EXEC_KEYS, CORE_EXEC_KEYS, LIVE_FIRST_LEG_OPTIONS, LIVE_LIMIT_FIELDS, VARLIGHTER_AGENT_CHECK_TIMEOUT_MS, VARLIGHTER_BASE, age, bps, breakdownRows, canManualClosePosition, directionLabel, duration, firstLegMissRate, firstLegMissed, followServerForm, liveCandidateStatus, liveExecFields, liveOutcomes, liveSwitchForm, msText, orderTelemetryStats, outcomeText, pairLabel, pairModeBody, pairModeConfirmOptions, parseLiveExec, sameLiveForm, parseLiveLimits, partitionLivePairs, percent, plain,
+  BRAKE_EXEC_KEYS, CORE_EXEC_KEYS, LIVE_FIRST_LEG_OPTIONS, LIVE_LIMIT_FIELDS, VARLIGHTER_AGENT_CHECK_TIMEOUT_MS, VARLIGHTER_BASE, age, bps, breakdownRows, canManualClosePosition, directionLabel, duration, firstLegMissRate, firstLegMissed, followServerForm, hasLiveKeyForVenue, liveCandidateStatus, liveExecFields, liveOutcomes, liveSwitchForm, msText, orderTelemetryStats, outcomeText, pairLabel, pairModeBody, pairModeConfirmOptions, parseLiveExec, sameLiveForm, parseLiveLimits, partitionLivePairs, percent, plain,
   positionMarkCells, price, rangeFieldErrors, reasonLabel, rebateAudit, signedUsd, tone, tradeTelemetrySummary, tradedPositions, untradedPositions, usd, varLighterHref, venueShort, type BreakdownKind, type LiveSwitchForm,
 } from './varlighter-form.ts';
 
@@ -127,7 +127,7 @@ function SwitchPanel({ stateView, view, onChanged }: { stateView?: StateView; vi
   const savedOnRef = useRef(saved.on);
   savedOnRef.current = saved.on;
   const dirty = !sameLiveForm(form, liveSwitchForm(saved, savedExec));
-  const missing = (key: string) => { const item = view.candidates.find(row => row.key === key); return item ? [item.a.venue, item.b.venue].filter(venue => !view.keys[(venue === 'xyz' ? 'entropy' : venue) as KeyVenue]) : []; };
+  const missing = (key: string) => { const item = view.candidates.find(row => row.key === key); return item ? [item.a.venue, item.b.venue].filter(venue => !hasLiveKeyForVenue(view.keys, venue)) : []; };
   const catalogReady = stateView
     ? stateView.rows.length > 0 || stateView.sources.venues.some(v => v.catalog.ok)
     : view.candidates.length > 0;

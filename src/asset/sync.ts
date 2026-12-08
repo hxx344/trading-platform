@@ -678,6 +678,9 @@ export async function refresh(ctx: SyncContext, refreshPositions?: () => Promise
       if ((venue === 'entropy_scalp' || venue === 'xyz') && dexState.accounts.entropy && hashAddress(dexState.accounts.entropy.address) === accountHash) {
         return { kind: 'deduped', venue };
       }
+      if (venue === 'entropy_scalp' && dexState.accounts.xyz && hashAddress(dexState.accounts.xyz.address) === accountHash) {
+        return { kind: 'deduped', venue };
+      }
       try {
         const res = await sources.syncHyperliquid({ walletAddress: entry.address }, {});
         return { kind: 'keep', record: { venue, accountHash, value: res.total, details: res.details, updatedAt: res.updatedAt, error: null } };

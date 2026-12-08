@@ -314,7 +314,8 @@ export function VarLighterAccounts({ onExpired }: { onExpired: () => void }) {
 function VenueCard({ venue, now }: { venue: VenueAccountView; now: number }) {
   const health = accountHealthBadge(venue);
   const entropyMode = venue.venue === 'entropy' || venue.venue === 'entropy_scalp' || venue.venue === 'xyz' ? entropyAccountModeBadge(venue.accountMode ?? null) : null;
-  const duplicateMainEntropy = venue.venue === 'entropy_scalp' && venue.sharedMarginWith === 'entropy';
+  const duplicateScalpTarget = venue.venue === 'entropy_scalp' && (venue.sharedMarginWith === 'entropy' || venue.sharedMarginWith === 'xyz') ? venue.sharedMarginWith : null;
+  const duplicateTargetLabel = duplicateScalpTarget === 'xyz' ? 'XYZ 独立账户' : '主 Entropy';
   const currency = venue.collateralAsset;
   const errors = [venue.error, venue.authRequired ? null : venue.tradesError, venue.authRequired ? null : venue.fundingError].filter((item, index, list): item is string => Boolean(item) && list.indexOf(item) === index);
   return <section className="panel vl-acc-card" aria-label={`${venue.name} 账户`}>
@@ -323,8 +324,8 @@ function VenueCard({ venue, now }: { venue: VenueAccountView; now: number }) {
       <span>
         {venue.configured ? <Badge tone={venue.hasTradingKey ? 'info' : ''}>{venue.hasTradingKey ? '已录 API 密钥' : '只读账户'}</Badge> : null}
         {entropyMode ? <Badge tone={entropyMode.tone}>{entropyMode.label}</Badge> : null}
-        {duplicateMainEntropy
-          ? <Badge tone="warn">与主 Entropy 地址重复 · 已去重</Badge>
+        {duplicateScalpTarget
+          ? <Badge tone="warn">与{duplicateTargetLabel}地址重复 · 已去重</Badge>
           : venue.sharedMarginWith === 'entropy'
             ? <Badge tone="info">共享统一保证金</Badge>
             : venue.venue === 'xyz' && venue.configured
@@ -333,8 +334,8 @@ function VenueCard({ venue, now }: { venue: VenueAccountView; now: number }) {
         <Badge tone={health.tone}>{health.label}</Badge>
       </span>
     </div>
-    {duplicateMainEntropy
-      ? <p className="vl-note">剥头皮 Entropy 与主 Entropy 当前使用同一 Hyperliquid 主钱包地址；上方汇总权益、保证金与可用余额已去重，且实盘剥头皮会拒绝启动，请在实盘配置中改填独立主钱包或子账户。</p>
+    {duplicateScalpTarget
+      ? <p className="vl-note">剥头皮 Entropy 与{duplicateTargetLabel}当前使用同一 Hyperliquid 钱包地址；上方汇总权益、保证金与可用余额已去重，且实盘剥头皮会拒绝启动，请在实盘配置中改填独立主钱包或子账户。</p>
       : venue.sharedMarginWith === 'entropy'
         ? <p className="vl-note">与 Entropy 共用 Hyperliquid 统一账户 USDC 池；上方账户总权益、保证金与可用余额已自动去重，不重复计入。</p>
         : null}

@@ -43,7 +43,7 @@ import { DEFAULT_GLOBAL, DEFAULT_SYMBOL } from '../src/varlighter/strategy.ts';
 import { SETTINGS_KEY } from '../src/varlighter/engine.ts';
 import type { OrderBenchProbeView, OrderBenchRunView, Settings } from '../src/varlighter/views.ts';
 import { ORDER_BENCH_HISTORY_KEY, summarizeBenchProbes } from '../src/varlighter/order-bench.ts';
-import { LiveKeysError, type LiveKeys, type LiveKeysStore } from '../src/varlighter/livekeys.ts';
+import { LiveKeysError, parseLiveKeys, type LiveKeys, type LiveKeysStore } from '../src/varlighter/livekeys.ts';
 import { cloidOf, type VenueTrader } from '../src/varlighter/orders.ts';
 import { DEFAULT_LIVE_EXEC, DEFAULT_LIVE_SETTINGS, LIVE_EXEC_KEY, LIVE_SETTINGS_KEY, LIVE_SKIP_STATS_KEY, type LiveLeg, type LiveOrderTelemetry, type LivePosition } from '../src/varlighter/live.ts';
 import type { SocketLike } from '../src/varlighter/feeds.ts';
@@ -1375,10 +1375,11 @@ const previewLiveKeys: LiveKeysStore = {
   }),
   set: (venue, value) => {
     if (!value || typeof value !== 'object') throw new LiveKeysError('预览凭据无效');
+    const parsed = parseLiveKeys({ version: 1, [venue]: value });
     if (venue === 'entropy' || venue === 'xyz' || venue === 'entropy_scalp') {
-      if (previewKeysState[venue]) previewKeysState[venue] = { ...previewKeysState[venue]! };
-    } else if (previewKeysState[venue]) {
-      previewKeysState[venue] = { ...previewKeysState[venue]! };
+      if (parsed[venue]) previewKeysState[venue] = parsed[venue];
+    } else if (parsed[venue]) {
+      previewKeysState[venue] = parsed[venue];
     }
   },
   remove: venue => { delete previewKeysState[venue]; },

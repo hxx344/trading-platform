@@ -449,8 +449,10 @@ export type VaultDeployProbe =
   | { kind: 'code-mismatch'; record: PendingVaultDeploy }
   | { kind: 'reverted' }
   | { kind: 'address-mismatch'; contractAddress: string | null }
-  | { kind: 'nonce-consumed'; record: PendingVaultDeploy }
-  | { kind: 'waiting'; record: PendingVaultDeploy };
+  /** verified：nonce 取自链上已广播交易（可判「部署没有发生」）；否则只是发送前的预估，需人工核对。 */
+  | { kind: 'nonce-consumed'; record: PendingVaultDeploy; verified: boolean }
+  /** receiptConfirmed：回执已成功、地址相符，只是节点暂时读不到代码。 */
+  | { kind: 'waiting'; record: PendingVaultDeploy; receiptConfirmed?: boolean };
 
 /**
  * 单次核对在途部署（L039/L092/L093）：
@@ -462,10 +464,13 @@ export type VaultDeployProbe =
  */
 export async function probeVaultDeploy(record: PendingVaultDeploy, io: VaultDeployProbeIo): Promise<VaultDeployProbe> {
   let rec = record;
+  let receiptConfirmed = false;
+  let nonceVerified = false;
   if (rec.txHash) {
     const receipt = await io.receipt(rec.txHash).catch(() => null);
     if (receipt?.status === 'reverted') return { kind: 'reverted' };
     if (receipt?.status === 'confirmed') {
+      receiptConfirmed = true;
       const contractAddress = receipt.contractAddress ? receipt.contractAddress.toLowerCase() : null;
       if (!contractAddress) return { kind: 'address-mismatch', contractAddress: null };
       if (contractAddress !== rec.predictedAddress) {
@@ -476,6 +481,13 @@ export async function probeVaultDeploy(record: PendingVaultDeploy, io: VaultDepl
         }
         rec = { ...rec, nonce: tx.nonce, predictedAddress: contractAddress };
       }
+    } else {
+      // 无回执（未出块或被替换）：先用链上交易的 nonce 修正预测地址，读不到就保持「未核实」
+      const tx = await io.txSenderNonce(rec.txHash).catch(() => null);
+      if (tx && tx.from.toLowerCase() === rec.from) {
+        nonceVerified = true;
+        if (tx.nonce !== rec.nonce) rec = { ...rec, nonce: tx.nonce, predictedAddress: predictDeployAddress(rec.from, tx.nonce) };
+      }
     }
   }
   const code = await io.code(rec.predictedAddress).catch(() => null);
@@ -483,7 +495,9 @@ export async function probeVaultDeploy(record: PendingVaultDeploy, io: VaultDepl
   const verdict = checkDeployedCode(code, rec.expectedCodeHash);
   if (verdict === 'match') return { kind: 'deployed', record: rec };
   if (verdict === 'mismatch') return { kind: 'code-mismatch', record: rec };
+  // 回执已证明部署成功：代码为空只可能是节点滞后，绝不判「没有发生」（L093）
+  if (receiptConfirmed) return { kind: 'waiting', record: rec, receiptConfirmed: true };
   const latest = await io.latestNonce(rec.from).catch(() => null);
-  if (latest !== null && latest > rec.nonce) return { kind: 'nonce-consumed', record: rec };
+  if (latest !== null && latest > rec.nonce) return { kind: 'nonce-consumed', record: rec, verified: nonceVerified };
   return { kind: 'waiting', record: rec };
 }

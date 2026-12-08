@@ -8,11 +8,17 @@ import { ParamsError, type Direction, type GlobalParams, type LegFees } from './
 export const ARB_CONFIG_KEY = 'arbConfig';
 export type ArbOpenMode = 'parallel_ioc' | 'sequential';
 export const ARB_OPEN_MODES: readonly ArbOpenMode[] = ['parallel_ioc', 'sequential'];
+export type ArbProfile = 'standard' | 'thin_edge';
+export const ARB_PROFILES: readonly ArbProfile[] = ['standard', 'thin_edge'];
+export type ArbInventoryMode = 'discrete' | 'rolling';
+export const ARB_INVENTORY_MODES: readonly ArbInventoryMode[] = ['discrete', 'rolling'];
 
 export interface ArbConfig {
   enabled: boolean;
   pairs: string[];
   openMode: ArbOpenMode;
+  profile?: ArbProfile;
+  inventoryMode?: ArbInventoryMode;
   clipUsd: number;
   maxPairNotionalUsd: number;
   maxClipsPerPair: number;
@@ -28,12 +34,18 @@ export interface ArbConfig {
   maxFundingTiltBps: number;
   requireGrowthMode: boolean;
   refreshSec: number;
+  guardianEnabled?: boolean;
+  guardianTriggerPct?: number;
+  guardianRecoverPct?: number;
+  guardianIntervalSec?: number;
 }
 
 export const DEFAULT_ARB_CONFIG: ArbConfig = {
   enabled: false,
   pairs: [],
   openMode: 'parallel_ioc',
+  profile: 'standard',
+  inventoryMode: 'discrete',
   clipUsd: 500,
   maxPairNotionalUsd: 2_000,
   maxClipsPerPair: 3,
@@ -49,12 +61,16 @@ export const DEFAULT_ARB_CONFIG: ArbConfig = {
   maxFundingTiltBps: 2.5,
   requireGrowthMode: true,
   refreshSec: 300,
+  guardianEnabled: false,
+  guardianTriggerPct: 75,
+  guardianRecoverPct: 65,
+  guardianIntervalSec: 30,
 };
 
 export const ARB_CONFIG_RANGES = {
   clipUsd: [10, 50_000],
   maxPairNotionalUsd: [10, 500_000],
-  maxClipsPerPair: [1, 5],
+  maxClipsPerPair: [1, 30],
   clipCooldownSec: [1, 120],
   clipStepBps: [0, 20],
   minIocSlippageBps: [2, 100],
@@ -66,9 +82,12 @@ export const ARB_CONFIG_RANGES = {
   fundingWeight: [0, 1.5],
   maxFundingTiltBps: [0, 8],
   refreshSec: [60, 1_800],
+  guardianTriggerPct: [40, 95],
+  guardianRecoverPct: [20, 90],
+  guardianIntervalSec: [10, 300],
 } as const;
 
-const INTEGER_KEYS = new Set<string>(['maxClipsPerPair', 'clipCooldownSec', 'refreshSec']);
+const INTEGER_KEYS = new Set<string>(['maxClipsPerPair', 'clipCooldownSec', 'refreshSec', 'guardianIntervalSec']);
 export const ARB_MAX_PAIRS = 50;
 const isObject = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value);
 const clamp = (value: number, low: number, high: number): number => Math.min(high, Math.max(low, value));
@@ -81,7 +100,17 @@ export function readArbConfig(value: unknown, base: ArbConfig = DEFAULT_ARB_CONF
   const allowed = new Set(Object.keys(DEFAULT_ARB_CONFIG));
   const unknown = Object.keys(value).find(key => !allowed.has(key));
   if (unknown) return fail(`自适应套利设置包含未知字段 ${unknown.slice(0, 40)}`);
-  const next: ArbConfig = { ...base, pairs: [...base.pairs] };
+  const next: ArbConfig = {
+    ...DEFAULT_ARB_CONFIG,
+    ...base,
+    pairs: [...base.pairs],
+    profile: base.profile ?? DEFAULT_ARB_CONFIG.profile,
+    inventoryMode: base.inventoryMode ?? DEFAULT_ARB_CONFIG.inventoryMode,
+    guardianEnabled: base.guardianEnabled ?? DEFAULT_ARB_CONFIG.guardianEnabled,
+    guardianTriggerPct: base.guardianTriggerPct ?? DEFAULT_ARB_CONFIG.guardianTriggerPct,
+    guardianRecoverPct: base.guardianRecoverPct ?? DEFAULT_ARB_CONFIG.guardianRecoverPct,
+    guardianIntervalSec: base.guardianIntervalSec ?? DEFAULT_ARB_CONFIG.guardianIntervalSec,
+  };
   if ('enabled' in value) {
     if (typeof value.enabled !== 'boolean') return fail('自适应套利开关须为布尔值');
     next.enabled = value.enabled;
@@ -95,6 +124,22 @@ export function readArbConfig(value: unknown, base: ArbConfig = DEFAULT_ARB_CONF
       return fail('开仓方式须为 parallel_ioc 或 sequential');
     }
     next.openMode = value.openMode as ArbOpenMode;
+  }
+  if ('profile' in value) {
+    if (typeof value.profile !== 'string' || !ARB_PROFILES.includes(value.profile as ArbProfile)) {
+      return fail('策略档位须为 standard 或 thin_edge');
+    }
+    next.profile = value.profile as ArbProfile;
+  }
+  if ('inventoryMode' in value) {
+    if (typeof value.inventoryMode !== 'string' || !ARB_INVENTORY_MODES.includes(value.inventoryMode as ArbInventoryMode)) {
+      return fail('库存模式须为 discrete 或 rolling');
+    }
+    next.inventoryMode = value.inventoryMode as ArbInventoryMode;
+  }
+  if ('guardianEnabled' in value) {
+    if (typeof value.guardianEnabled !== 'boolean') return fail('保证金守卫开关须为布尔值');
+    next.guardianEnabled = value.guardianEnabled;
   }
   if ('pairs' in value) {
     if (!Array.isArray(value.pairs) || value.pairs.length > ARB_MAX_PAIRS) {
@@ -120,6 +165,7 @@ export function readArbConfig(value: unknown, base: ArbConfig = DEFAULT_ARB_CONF
   if (next.minIocSlippageBps > next.maxIocSlippageBps) return fail('最小保护滑点不能大于最大保护滑点');
   if (next.minEntryBps >= next.maxEntryBps) return fail('最小入场偏离须小于最大入场偏离');
   if (next.minExitBps > next.maxExitBps) return fail('最小出场偏离不能大于最大出场偏离');
+  if ((next.guardianRecoverPct ?? 65) >= (next.guardianTriggerPct ?? 75)) return fail('保证金恢复阈值须小于触发阈值');
   return next;
 }
 
@@ -301,6 +347,8 @@ export interface AdaptiveBreakdown {
   fastReversion?: boolean;
   singleLegPenaltyBps?: number;
   fillRatePct?: number;
+  profile?: ArbProfile;
+  inventoryMode?: ArbInventoryMode;
 }
 
 export interface AdaptiveReasonInput {
@@ -325,6 +373,8 @@ export interface AdaptiveReasonInput {
   fillRatePct?: number | null;
   iocSlippageBps: number | null;
   smoothed?: boolean;
+  profile?: ArbProfile;
+  inventoryMode?: ArbInventoryMode;
 }
 
 /** 统一生成实时快照与历史回放共用的自适应参数合成说明，保证多端文案与单源数值严格一致。 */
@@ -334,12 +384,20 @@ export function formatAdaptiveReasons(input: AdaptiveReasonInput): string[] {
     return Object.is(r, -0) ? 0 : r;
   };
   const minNet = Object.is(input.minNetBps, -0) ? 0 : input.minNetBps;
+  const thinEdge = input.profile === 'thin_edge';
+  const statLine = input.devBlendBps != null && input.sigmaBps != null
+    ? `${thinEdge ? '薄边际统计' : '统计分布'} 目标 ${norm1(input.statTargetBps)} bps（${thinEdge ? 'P90/σ 混权' : 'P90/95 混权'} ${norm1(input.devBlendBps)}, σ=${norm1(input.sigmaBps)}${input.halfLifeMin != null ? `, 半衰期 ${norm1(input.halfLifeMin)}m` : ''}）`
+    : `${thinEdge ? '薄边际统计' : '统计分布'} 目标 ${norm1(input.statTargetBps)} bps${input.samples !== undefined ? `（样本 ${input.samples}）` : ''}`;
   const reasons: string[] = [
     `成本底线 ${norm1(input.costFloorBps)} bps（半盘口 ${norm1(input.halfBookBps)} + 往返费率 ${norm1(input.feeRoundTripBps)} + 4×滑点 ${norm1(input.slip4xBps)} + 净利 ${minNet}）`,
-    input.devBlendBps != null && input.sigmaBps != null
-      ? `统计分布 目标 ${norm1(input.statTargetBps)} bps（P90/95 混权 ${norm1(input.devBlendBps)}, σ=${norm1(input.sigmaBps)}${input.halfLifeMin != null ? `, 半衰期 ${norm1(input.halfLifeMin)}m` : ''}）`
-      : `统计分布 目标 ${norm1(input.statTargetBps)} bps${input.samples !== undefined ? `（样本 ${input.samples}）` : ''}`,
+    statLine,
   ];
+  if (thinEdge) {
+    reasons.push('薄边际档位（thin_edge，最长持仓上限放宽至 48h）');
+  }
+  if (input.inventoryMode === 'rolling') {
+    reasons.push('连续净库存滚动（rolling，反向信号逐片减仓与跨零翻边）');
+  }
   if (typeof input.fastReversion === 'boolean') {
     reasons.push(
       input.fastReversion
@@ -526,13 +584,15 @@ export function computeAdaptiveParams(input: AdaptiveInput): AdaptiveSnapshot {
     : safeGlobalSlip;
   const costFloor = cost / 2 + feeRt + 4 * effSlip + safeMinNet;
 
+  const profile: ArbProfile = config.profile === 'thin_edge' ? 'thin_edge' : 'standard';
+  const inventoryMode: ArbInventoryMode = config.inventoryMode === 'rolling' ? 'rolling' : 'discrete';
   const dev95 = chosen.deviation95;
   const dev90 = finiteOpt(chosen.deviation90) ?? dev95;
   const sigma = Math.max(0, finiteOpt(chosen.sigma) ?? Math.max(0.5, dev95 / 1.96));
   const halfLifeMin = finiteOpt(chosen.halfLifeMin);
   const crossingsPerDay = finiteOpt(chosen.crossingsPerDay);
-  const devBlend = 0.6 * dev95 + 0.4 * dev90;
-  const statTarget = Math.max(devBlend - cost / 2, 1.8 * sigma);
+  const devBlend = profile === 'thin_edge' ? 0.5 * dev90 + 0.5 * sigma : 0.6 * dev95 + 0.4 * dev90;
+  const statTarget = Math.max(devBlend - cost / 2, (profile === 'thin_edge' ? 1.2 : 1.8) * sigma);
 
   const singleLegPenalty = singleLegRate !== null && singleLegRate > 0.15 ? 2.0 : 0;
   const netPenalty = ewmaNet !== null && ewmaNet < 0 ? Math.min(3.0, Math.abs(ewmaNet)) : 0;
@@ -584,6 +644,7 @@ export function computeAdaptiveParams(input: AdaptiveInput): AdaptiveSnapshot {
     previous?.ready
     && previous.regime === regime
     && previous.fallback === fallback
+    && (previous.breakdown?.profile ?? 'standard') === profile
     && [previous.entryBpsRich, previous.entryBpsCheap, previous.exitBpsRich, previous.exitBpsCheap, previous.iocSlippageBps].every(Number.isFinite),
   );
   if (smooth && previous) {
@@ -598,7 +659,9 @@ export function computeAdaptiveParams(input: AdaptiveInput): AdaptiveSnapshot {
 
   const baseEntry = Math.min(entryBpsRich, entryBpsCheap);
   const stopBps = round1(clamp(cost + Math.max(3 * baseEntry, 4.5 * sigma), 25, 250));
-  const baseHold = halfLifeMin !== null ? Math.round(clamp(Math.ceil(6 * halfLifeMin), 30, 720)) : 360;
+  const baseHold = profile === 'thin_edge'
+    ? (halfLifeMin !== null ? Math.round(clamp(Math.ceil(8 * halfLifeMin), 60, 2880)) : 480)
+    : (halfLifeMin !== null ? Math.round(clamp(Math.ceil(6 * halfLifeMin), 30, 720)) : 360);
   const maxHoldMinutesRich = carryOf('a_rich') < -0.5 ? Math.max(30, Math.round(baseHold * 0.65)) : baseHold;
   const maxHoldMinutesCheap = carryOf('a_cheap') < -0.5 ? Math.max(30, Math.round(baseHold * 0.65)) : baseHold;
 
@@ -630,6 +693,8 @@ export function computeAdaptiveParams(input: AdaptiveInput): AdaptiveSnapshot {
     fastReversion,
     ...(round1(telemetryAdj) > 0 ? { singleLegPenaltyBps: singleLegPenalty } : {}),
     ...(fillRate !== null && fillRate < 0.85 ? { fillRatePct: Math.round(fillRate * 100) } : {}),
+    profile,
+    inventoryMode,
   };
   const reasons = formatAdaptiveReasons({
     costFloorBps: breakdown.costFloorBps,
@@ -653,6 +718,8 @@ export function computeAdaptiveParams(input: AdaptiveInput): AdaptiveSnapshot {
     fillRatePct: breakdown.fillRatePct,
     iocSlippageBps,
     smoothed: smooth,
+    profile,
+    inventoryMode,
   });
 
   if (clipUsd < minFloor) {

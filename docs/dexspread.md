@@ -2812,4 +2812,11 @@ DEX 页面发送策略设置、配对策略切换、双腿实盘与单边剥头�
   - `web/test/varlighter-arb-form.test.mjs`、`web/test/varlighter-form.test.mjs` 覆盖所有新表单字段与校验边界。
   - 在 `scripts/dev-varlighter.ts` 替身后端（`127.0.0.1`）上分别按 `1280×800` 与 `390×844` 宽度浏览器走查自适应套利页、实盘准备页（XYZ 独立凭据卡片）与账户页，0 Console/Page/CSP 错误、无横向溢出。
 
+### 67.6 实施回填与验证边界
+
+- **连续滚动与 `thin_edge` 实现细节**：
+  - `thin_edge` 档位下，入场统计目标按 `0.5 × deviation90 + 0.5 × sigma - cost / 2` 与 `1.2 × sigma` 温和取优（仍严格受 `minEntryBps`、`costFloorBps` 与 `requireGrowthMode` 约束），持仓上限为 `clamp(ceil(8 × halfLifeMin), 60, 2880)` 分钟（默认回落 480 分钟，最高 48 小时；`standard` 为 60–720 分钟）。
+  - `inventoryMode === 'rolling'` 在实盘引擎（`engine.ts`）与因果回测（`backtest.ts`）中均保证「紧急 `stop` / `timeout`（立即免冷却全平） > 反向入场信号 `rolling_unwind`（`confirmOpen` 使用 `decisionAt: sample.decisionAt ?? time`，按 `clipCooldownSec` 节拍逐片减仓至归零再跨零翻边） > 常规 `revert`（按 `clipCooldownSec` 逐片分拍平仓）」。
+- **`xyz` 独立账户同步扩展**：除交易引擎与凭据存储外，同步补全了只读密钥规划（[keys.ts](../src/dex/keys.ts)、[keys-setup.ts](../src/dex/keys-setup.ts)）及资产账本同址/已连 HL 钱包双去重（[dex-spread.ts](../src/asset/dex-spread.ts)、[sync.ts](../src/asset/sync.ts)、[asset-dex-spread.test.ts](../test/asset-dex-spread.test.ts)），并在 `scripts/test-durations.json` 登记两份新增单测。
+- **验证与交接状态**：`pnpm check`、`pnpm build:web` 及 67.5 所列全部前后端定向单测已在 Windows 本机通过；`scripts/dev-varlighter.ts` 启动后的 `1280×800` / `390×844` 实机浏览器走查与 R3 独立审查留待主会话验收阶段统一执行。
 

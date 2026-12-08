@@ -5,6 +5,7 @@ import type { CurveCoverage, EquityPoint } from './account-curves.ts';
 import type { AccountAsset, AccountFunding, AccountHistorySummary, AccountPnlPoint, AccountTrade, AccountVenue } from './accounts.ts';
 import type { AdaptiveSnapshot, ArbConfig, ArbTelemetry } from './arb-adaptive.ts';
 import type { ArbConfigBounds, ArbHistoryPoint, ArbHistorySummary, ArbSparkPoint } from './arb-history.ts';
+import type { ArbGuardianView } from './margin-guardian.ts';
 import type { BacktestResult } from './backtest.ts';
 import type { ScalpLiveConfig, ScalpLivePairParams, ScalpPreset, ScalpPresetId, ScalpResult } from './scalp.ts';
 import type { ScalpClosedTrade, ScalpLiveOrder, ScalpLivePosition, ScalpPairSummaryRow, ScalpSkipStats } from './scalp-live.ts';
@@ -848,6 +849,7 @@ export interface OrderBenchView {
 
 // ---- 自适应套利（#/varlighter/arb，docs/dexspread.md 第 37 节） ----
 export type { ArbConfigBounds, ArbHistoryPoint, ArbHistorySummary, ArbSparkPoint } from './arb-history.ts';
+export type { ArbGuardianView, GuardianEvent, GuardianEventKind, GuardianVenueStatus, GuardianVenueView } from './margin-guardian.ts';
 
 export interface ArbHistoryView {
   symbol: string;
@@ -931,6 +933,7 @@ export interface ArbView {
   hlAccountMode: string | null;
   hlSharedMargin: boolean;
   xyzComboEnabled: boolean;
+  guardian?: ArbGuardianView;
   summary: ArbSummaryView;
   candidates: ArbCandidateView[];
   regimeNames: Record<Regime, string>;

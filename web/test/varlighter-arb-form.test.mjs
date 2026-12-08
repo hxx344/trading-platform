@@ -2,8 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { ARB_CONFIG_RANGES, ARB_MAX_PAIRS, DEFAULT_ARB_CONFIG, readArbConfig } from '../../src/varlighter/arb-adaptive.ts';
 import {
-  ARB_ADVANCED_KEYS, ARB_NUMBER_FIELDS, ARB_OPEN_MODE_OPTIONS, arbConfigForm, arbFieldErrors, arbFundingCarryBpsPerHour,
-  arbLimitConflicts, arbVisibleFields, followServerArbForm, growthModeLabel, hasArbErrorsIn, parseArbConfigForm, sameArbForm, sortArbCandidates,
+  ARB_ADVANCED_KEYS, ARB_GUARDIAN_KEYS, ARB_INVENTORY_MODE_OPTIONS, ARB_NUMBER_FIELDS, ARB_OPEN_MODE_OPTIONS, ARB_PROFILE_OPTIONS,
+  arbConfigForm, arbFieldErrors, arbFundingCarryBpsPerHour, arbLimitConflicts, arbVisibleFields, followServerArbForm, growthModeLabel,
+  hasArbErrorsIn, parseArbConfigForm, sameArbForm, sortArbCandidates,
 } from '../src/varlighter/varlighter-arb-form.ts';
 import { parseRoute } from '../src/route-parse.ts';
 import { pairLabel } from '../src/varlighter/varlighter-form.ts';
@@ -19,15 +20,36 @@ test('adaptive arb form parsing, bounds and relation validation', () => {
 
   const parsed = parseArbConfigForm({
     ...form,
+    profile: 'thin_edge',
+    inventoryMode: 'rolling',
+    guardianEnabled: true,
     clipUsd: '800',
+    maxClipsPerPair: '30',
     minExitBps: '−4',
+    guardianTriggerPct: '80',
+    guardianRecoverPct: '65',
+    guardianIntervalSec: '20',
   });
   assert.equal(parsed.ok, true);
   if (parsed.ok) {
+    assert.equal(parsed.value.profile, 'thin_edge');
+    assert.equal(parsed.value.inventoryMode, 'rolling');
+    assert.equal(parsed.value.guardianEnabled, true);
     assert.equal(parsed.value.clipUsd, 800);
+    assert.equal(parsed.value.maxClipsPerPair, 30);
     assert.equal(parsed.value.minExitBps, -4);
+    assert.equal(parsed.value.guardianTriggerPct, 80);
+    assert.equal(parsed.value.guardianRecoverPct, 65);
+    assert.equal(parsed.value.guardianIntervalSec, 20);
     assert.equal('pairs' in parsed.value, false);
   }
+  assert.equal(ARB_PROFILE_OPTIONS.map(o => o.value).join(','), 'standard,thin_edge');
+  assert.equal(ARB_INVENTORY_MODE_OPTIONS.map(o => o.value).join(','), 'discrete,rolling');
+
+  const badGuardianRel = parseArbConfigForm({ ...form, guardianTriggerPct: '70', guardianRecoverPct: '70' });
+  assert.equal(badGuardianRel.ok, false);
+  assert.ok(arbFieldErrors({ ...form, guardianTriggerPct: '70', guardianRecoverPct: '70' }).guardianRecoverPct);
+  assert.ok(hasArbErrorsIn(arbFieldErrors({ ...form, guardianTriggerPct: '70', guardianRecoverPct: '70' }), ARB_GUARDIAN_KEYS));
 
   const badInteger = parseArbConfigForm({ ...form, maxClipsPerPair: '2.5' });
   assert.equal(badInteger.ok, false);
@@ -95,7 +117,7 @@ test('adaptive arb L089 dirty draft guard and candidate helpers', () => {
   assert.deepEqual(sortArbCandidates(rows, '', 'selected').map(r => r.key), ['xyz:NVDA|entropy:NVDA']);
   assert.deepEqual(sortArbCandidates(rows, '', 'selected', false).map(r => r.key), [], 'arbEnabled=false 时不展示休眠入选');
   assert.deepEqual(sortArbCandidates(rows, 'gold', 'xyz').map(r => r.key), ['xyz:GOLD|entropy:GOLD']);
-  assert.equal(ARB_NUMBER_FIELDS.length, 14);
+  assert.equal(ARB_NUMBER_FIELDS.length, 17);
 
   // 分组显示（顺序模式隐藏 IOC 滑点）与实盘上限冲突提醒
   const parallelFields = arbVisibleFields('parallel_ioc');
@@ -103,7 +125,8 @@ test('adaptive arb L089 dirty draft guard and candidate helpers', () => {
   const seqErrFields = arbVisibleFields('sequential', { minIocSlippageBps: '最小保护 IOC 滑点须在 2 到 100 之间' });
   const seqCrossErrors = arbFieldErrors({ ...edited, openMode: 'sequential', minIocSlippageBps: '40', maxIocSlippageBps: '20', minEntryBps: '90', maxEntryBps: '80' });
   const seqCrossFields = arbVisibleFields('sequential', seqCrossErrors);
-  assert.equal(parallelFields.core.length + parallelFields.advanced.length, 14);
+  assert.equal(parallelFields.core.length + parallelFields.advanced.length + parallelFields.guardian.length, 17);
+  assert.equal(parallelFields.guardian.length, 3);
   assert.equal(seqFields.core.some(f => f.key === 'minIocSlippageBps' || f.key === 'maxIocSlippageBps'), false);
   assert.equal(seqFields.core.length, 5);
   assert.equal(seqErrFields.core.length, 7, '顺序模式下若 IOC 滑点字段仍有格式错误，保留显示以便修正');

@@ -29,7 +29,7 @@ import {
 } from '../src/varlighter/live.ts';
 import { accountHashOf, createLiveKeysStore, keyVenueOf, type LiveKeys } from '../src/varlighter/livekeys.ts';
 import {
-  COMBOS, comboPairs, hyperliquidCoinOf, isHyperliquidVenue, pairKey, parseHyperliquidMarkets,
+  COMBOS, DEFAULT_COMBOS, REVIEW_KINDS, comboPairs, hyperliquidCoinOf, isHyperliquidVenue, kindOf, pairKey, parseHyperliquidMarkets, regimeOf,
   type LiveVenue, type MarketSpec, type PairInfo, type Sample,
 } from '../src/varlighter/model.ts';
 import { ORDER_EXPIRY_MS, cloidOf, createEntropyTrader, createLighterTrader, verifyEntropyAgent, type BatchVenueOrder, type OrderOutcome, type ResolveOutcome, type VenueOrder } from '../src/varlighter/orders.ts';
@@ -3619,4 +3619,98 @@ test('自适应持仓出场线演化：快照单向收紧、停用/未就绪回�
   const bt = runBacktest('xyz:NVDA|entropy:NVDA', 'equity', btSamples, T0, T0 + 25 * 60_000, DEFAULT_SYMBOL, { ...DEFAULT_GLOBAL, minSamples: 10, slippageBps: 1, minNetBps: 1 }, { aFeeBps: 0.9, bFeeBps: 0.2 }, btCfg);
   assert.ok((bt.adaptiveTrace?.length ?? 0) >= 6, `满仓期间也应继续刷新 adaptiveTrace，实际 ${bt.adaptiveTrace?.length}`);
   assert.ok(bt.trades.length >= 1 && bt.trades[0]!.reason === 'revert', '回测应随时间衰减在回落点完成 revert 平仓');
+});
+
+test('阶段 1：rh|xyz 组合与 RWA 标的归类、thin_edge 档位与 48h 上限、maxClipsPerPair=1..30 与 Guardian 参数 400 校验', async t => {
+  assert.equal(COMBOS.includes('rh|xyz'), true);
+  assert.equal(DEFAULT_COMBOS.includes('rh|xyz'), false);
+  for (const sym of ['SPY', 'US500', 'US100', 'SP500', 'XYZ100'] as const) {
+    assert.equal(REVIEW_KINDS[sym], 'etf');
+    assert.equal(kindOf(sym), 'etf');
+    assert.equal(regimeOf('etf', Date.parse('2026-12-01T15:00:00Z')), 'rth');
+  }
+  for (const sym of ['SKHYNIX', 'SKHYNIXUSD'] as const) assert.equal(kindOf(sym), 'equity');
+  for (const sym of ['CL', 'WTI'] as const) assert.equal(kindOf(sym), 'commodity');
+  for (const sym of ['SILVER', 'GOLD'] as const) assert.equal(kindOf(sym), 'metal');
+
+  const dir = makeTempDir('dex-p1-cfg-');
+  const store = openVarLighterStore(path.join(dir, 'v.sqlite'));
+  const keys = createLiveKeysStore(dir);
+  const rhXyzKey = pairKey({ venue: 'rh', symbol: 'NVDA' }, { venue: 'xyz', symbol: 'NVDA' });
+  const xyzPair: PairInfo = {
+    key: rhXyzKey,
+    a: { venue: 'rh', symbol: 'NVDA', market: { venue: 'rh', symbol: 'NVDA', name: 'NVDA', id: 1, mark: 180, index: 180, fundingHourly: 0, sizeDecimals: 2, priceDecimals: 2, minBase: 0.01, minQuote: 10, takerFeeBps: 0.2 } },
+    b: { venue: 'xyz', symbol: 'NVDA', market: { venue: 'xyz', symbol: 'NVDA', name: 'NVDA', id: 1, coin: 'xyz:NVDA', growthMode: 'enabled', deployerFeeScale: 1, mark: 180, index: 180, fundingHourly: 0, sizeDecimals: 2, priceDecimals: 2, minBase: 0.01, minQuote: 10, takerFeeBps: 0.9 } },
+    ratio: 1, symbol: 'NVDA', name: 'NVDA', kind: 'equity', identity: 'review', gapBps: 0, custom: false, note: '',
+  };
+  const baseStats = {
+    regime: 'rth' as const, samples: 200, median: 0, mean: 0, sigma: 7, std: 8, p05: -10, p25: -4, p75: 4, p95: 13,
+    costMedian: 2.0, halfLifeMin: 500, crossingsPerDay: 2, opportunityShare: 0.2, deviation75: 6.5, deviation90: 9.0, deviation95: 13.0,
+  };
+  const stdSnap = computeAdaptiveParams({
+    config: { ...DEFAULT_ARB_CONFIG, profile: 'standard', minEntryBps: 4, maxEntryBps: 80 },
+    pair: xyzPair, regime: 'rth', stats: baseStats, allStats: baseStats, minSamples: 20,
+    fees: { aFeeBps: 0.2, bFeeBps: 0.9 }, globalCosts: { slippageBps: 1, minNetBps: 1 },
+    liveLimitsSlippageBps: 25, livePerTradeUsd: 500, funding: { aHourly: 0, bHourly: 0 },
+    latestSample: null, telemetry: EMPTY_ARB_TELEMETRY, previous: null, now: Date.parse('2026-12-01T15:00:00Z'),
+  });
+  const thinSnap = computeAdaptiveParams({
+    config: { ...DEFAULT_ARB_CONFIG, profile: 'thin_edge', inventoryMode: 'rolling', minEntryBps: 4, maxEntryBps: 80 },
+    pair: xyzPair, regime: 'rth', stats: baseStats, allStats: baseStats, minSamples: 20,
+    fees: { aFeeBps: 0.2, bFeeBps: 0.9 }, globalCosts: { slippageBps: 1, minNetBps: 1 },
+    liveLimitsSlippageBps: 25, livePerTradeUsd: 500, funding: { aHourly: 0, bHourly: 0 },
+    latestSample: null, telemetry: EMPTY_ARB_TELEMETRY, previous: null, now: Date.parse('2026-12-01T15:00:00Z'),
+  });
+  assert.equal(stdSnap.ready && thinSnap.ready, true);
+  assert.ok(thinSnap.entryBpsRich < stdSnap.entryBpsRich, 'thin_edge 使用温和入场目标且仍受 costFloor 保护');
+  assert.ok(thinSnap.entryBpsRich >= (thinSnap.breakdown?.costFloorBps ?? 0));
+  assert.equal(stdSnap.maxHoldMinutesRich, 720);
+  assert.equal(thinSnap.maxHoldMinutesRich, 2880, 'thin_edge 支持 48h (2880m) 持仓上限');
+  assert.ok(thinSnap.reasons.some(r => r.includes('thin_edge') && r.includes('48h')));
+  assert.ok(thinSnap.reasons.some(r => r.includes('rolling')));
+
+  const gmBlocked = computeAdaptiveParams({
+    config: { ...DEFAULT_ARB_CONFIG, profile: 'thin_edge', requireGrowthMode: true },
+    pair: { ...xyzPair, b: { ...xyzPair.b, market: { ...xyzPair.b.market, growthMode: 'disabled' } } },
+    regime: 'rth', stats: baseStats, allStats: baseStats, minSamples: 20,
+    fees: { aFeeBps: 0.2, bFeeBps: 0.9 }, globalCosts: { slippageBps: 1, minNetBps: 1 },
+    liveLimitsSlippageBps: 25, livePerTradeUsd: 500, funding: { aHourly: 0, bHourly: 0 },
+    latestSample: null, telemetry: EMPTY_ARB_TELEMETRY, previous: null, now: Date.parse('2026-12-01T15:00:00Z'),
+  });
+  assert.equal(gmBlocked.ready, false);
+
+  store.setState(SETTINGS_KEY, {
+    revision: 1, global: { ...DEFAULT_GLOBAL, slippageBps: 1, minNetBps: 1 },
+    symbols: {}, confirmed: [rhXyzKey], combos: ['rh|xyz'], pairs: [], auto: [],
+  }, 1000);
+  const engine = createVarLighterEngine({
+    store, liveKeys: keys, now: () => 2000, signerProblem: () => null,
+    fetchImpl: async () => new Response('[]', { status: 200 }),
+    connect: () => ({ readyState: 1, onopen: null, onmessage: null, onclose: null, onerror: null, send() {}, close() {} }),
+  });
+  t.after(() => { engine.close(); removeTempDir(dir); });
+  const views = varLighterViews({ engine, error: null });
+
+  const goodRes = await routePage(views, {
+    method: 'POST', path: 'arb/config', query: [],
+    body: { maxClipsPerPair: 30, profile: 'thin_edge', inventoryMode: 'rolling', guardianEnabled: true, guardianTriggerPct: 80, guardianRecoverPct: 60, guardianIntervalSec: 45 },
+  }, () => {});
+  assert.equal(goodRes.status, 200);
+  const savedBeforeInvalid = store.state(ARB_CONFIG_KEY);
+  assert.equal((savedBeforeInvalid as { maxClipsPerPair: number }).maxClipsPerPair, 30);
+
+  for (const badBody of [
+    { maxClipsPerPair: 31 },
+    { profile: 'invalid_profile' },
+    { inventoryMode: 'invalid_mode' },
+    { guardianTriggerPct: 70, guardianRecoverPct: 70 },
+    { guardianTriggerPct: 39 },
+    { guardianIntervalSec: 9 },
+  ]) {
+    const res = await routePage(views, { method: 'POST', path: 'arb/config', query: [], body: badBody }, () => {});
+    assert.equal(res.status, 400, JSON.stringify(badBody));
+    assert.deepEqual(store.state(ARB_CONFIG_KEY), savedBeforeInvalid, '400 校验失败绝不改写数据库');
+  }
+  const arbState = engine.views.arb();
+  assert.equal(arbState.xyzComboEnabled, true, '开启 rh|xyz 后 xyzComboEnabled 应为 true');
 });

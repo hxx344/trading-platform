@@ -19,7 +19,7 @@ import {
   formFromConfig, formatDbBytes, formatEventVenue, formatLagMs, lagTone, lagVerdict, leadCatalogNeedsRefresh, leadWatcherRequest, mergeCompactLeadView,
 } from '../src/varlighter/varlighter-lead-form.ts';
 import {
-  EMPTY_PAIR_FORM, backtestBody, bps, bytesPerDay, chartRange, chartRows, comboLabel, comboShort, customPairKey, customPairRequest, directionLabel, directionShort, fundingAnnual, globalBaseFields, globalFields, globalForm, globalRequest, parseState,
+  EMPTY_PAIR_FORM, backtestBody, bps, bytesPerDay, chartRange, chartRows, COMBO_OPTIONS, comboLabel, comboShort, customPairKey, customPairRequest, directionLabel, directionShort, fundingAnnual, globalBaseFields, globalFields, globalForm, globalRequest, parseState,
   SIMPLE_SORT_KEYS, directionSides, entryProgress, isLegacyUnlinked, isVarPair, matchesCombo, overviewRowMatchesEnabled, pairLabel, pairModeBody, pairModeConfirmOptions, pairStrategyMode, partitionLivePairs, readOverviewMode, rebateAudit, settingsBody, signal, sortRows, costBreakdown, symbolForm, symbolRequest, toggleConfirmed, usd, varLighterHref, AUTO_FIELDS, autoBody, autoFormPatch,
   VARLIGHTER_TABS, reasonLabel, ACCOUNT_VENUE_FILTERS, accountActivityFoot, filterAccountPositions, filterAccountTrades, filterAccountFunding, selectedEquitySeries, selectedVenuePnlCurve, formatCurrencyAmount, signedCurrencyAmount, formatRatePct, marginModeLabel, tradeDirLabel, accountHealthBadge,
   liveExecFields, liveExecForm, parseLiveExec, tradeTelemetrySummary, RECORD_VENUE_OPTIONS, RECORD_SYMBOLS_MAX, recordCandidates, recordSymbolInput, recordSymbolLegs, recordingStatus, recordingToggleBody, binanceRecordingConnection,
@@ -355,7 +355,10 @@ test('readouts, labels and addresses', () => {
   assert.equal(bytesPerDay(1e6, null, 3_600_000), '—');
   for (const tab of ['overview', 'detail', 'accounts', 'ready']) assert.equal(parseRoute(varLighterHref(tab)).tab, tab);
   assert.deepEqual(parseRoute('#/varlighter/paper'), { page: 'varlighter', tab: 'overview', symbol: null }, 'v0.112.0 去掉模拟盘页签，旧地址回到总览');
-  assert.deepEqual([reasonLabel('stop'), reasonLabel('not_filled'), reasonLabel('nope'), reasonLabel(null)], ['止损', '未开成', 'nope', '—']);
+  assert.deepEqual([reasonLabel('stop'), reasonLabel('not_filled'), reasonLabel('rolling_unwind'), reasonLabel('margin_guardian'), reasonLabel('nope'), reasonLabel(null)], ['止损', '未开成', '反向滚动减仓', '保证金减仓', 'nope', '—']);
+  assert.equal(COMBO_OPTIONS.includes('rh|xyz'), true);
+  assert.equal(comboShort('rh|xyz'), 'RH↔XYZ');
+  assert.match(comboLabel('rh|xyz'), /Lighter RH.*XYZ/);
   for (const key of ['var:AAPL|rh:AAPL', 'lighter:NVDA|entropy:NVDA', 'lighter:SOL|rh:ETH@0.05']) assert.deepEqual(parseRoute(varLighterHref('detail', key)), { page: 'varlighter', tab: 'detail', symbol: key }, key);
   assert.deepEqual(parseRoute('#/varlighter/detail/rh:AAPL'), { page: 'varlighter', tab: 'detail', symbol: 'var:AAPL|rh:AAPL' }, 'v0.88.0 以前的链接升级为 Var 对该场所');
   assert.deepEqual(parseRoute('#/varlighter/detail/lighter%3ABTC'), { page: 'varlighter', tab: 'detail', symbol: 'var:BTC|lighter:BTC' }, '转义过的冒号也认');

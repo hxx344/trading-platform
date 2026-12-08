@@ -13,7 +13,7 @@ import { ArbAdaptivePanel, ArbBacktestTraceChart, ArbMiniSpark } from './ArbAdap
 import { mergeServerDraft, type DraftState } from './form-shared.ts';
 import { Badge, EquityChart, Metric, useGuardedWrite, useWrite } from './parts.tsx';
 import {
-  ARB_ADVANCED_KEYS, ARB_OPEN_MODE_OPTIONS, arbConfigForm, arbFieldErrors, arbFundingCarryBpsPerHour, arbLimitConflicts, arbVisibleFields,
+  ARB_ADVANCED_KEYS, ARB_INVENTORY_MODE_OPTIONS, ARB_OPEN_MODE_OPTIONS, ARB_PROFILE_OPTIONS, arbConfigForm, arbFieldErrors, arbFundingCarryBpsPerHour, arbLimitConflicts, arbVisibleFields,
   growthModeLabel, hasArbErrorsIn, parseArbConfigForm, sameArbForm, sortArbCandidates,
   type ArbCandidateFilter, type ArbConfigForm, type ArbNumberField,
 } from './varlighter-arb-form.ts';
@@ -222,15 +222,15 @@ export function VarLighterArb({
     );
   };
 
-  const enableXyzCombo = () => {
-    const nextCombos = [...new Set([...stateViewRef.current.settings.combos, 'xyz|entropy'])] as typeof stateView.settings.combos;
+  const enableXyzCombo = (combosToAdd: ('xyz|entropy' | 'rh|xyz')[] = ['xyz|entropy']) => {
+    const nextCombos = [...new Set([...stateViewRef.current.settings.combos, ...combosToAdd])] as typeof stateView.settings.combos;
     void comboWrite.run(
       'combo',
       async () => {
         await dexCommand('settings', settingsBody(stateViewRef.current.settings, { combos: nextCombos }));
         await Promise.all([live.refresh(), onStateChanged()]).catch(() => {});
       },
-      () => '已开启 XYZ ↔ Entropy 自动配对组合',
+      () => `已开启 ${combosToAdd.join(' / ')} 自动配对组合`,
     );
   };
 
@@ -255,15 +255,65 @@ export function VarLighterArb({
 
     {!data.xyzComboEnabled ? (
       <Callout tone="info">
-        尚未开启 <strong>XYZ ↔ Entropy</strong> 自动配对组合，启用后会自动拉取 Hyperliquid HIP-3 <code>xyz</code> 目录与盘口。
+        尚未开启 <strong>XYZ</strong> 自动配对组合（<code>XYZ ↔ Entropy</code> / <code>RH ↔ XYZ</code>），启用后会自动拉取 Hyperliquid HIP-3 <code>xyz</code> 目录与盘口。
         <div className="vl-live-inline">
-          <button type="button" className="button primary" disabled={comboWrite.busy !== null} onClick={enableXyzCombo}>
+          <button type="button" className="button primary" disabled={comboWrite.busy !== null} onClick={() => enableXyzCombo(['xyz|entropy'])}>
             {comboWrite.busy === 'combo' ? <LoaderCircle size={14} className="spin" aria-hidden="true" /> : <Play size={14} aria-hidden="true" />}
             开启 XYZ ↔ Entropy 组合
+          </button>
+          <button type="button" className="button secondary" disabled={comboWrite.busy !== null} onClick={() => enableXyzCombo(['rh|xyz'])}>
+            开启 RH ↔ XYZ 组合
           </button>
           {comboWrite.message ? <span className={comboWrite.message.tone === 'error' ? 'vl-down' : 'muted'}>{comboWrite.message.text}</span> : null}
         </div>
       </Callout>
+    ) : null}
+
+    {data.guardian && data.guardian.activeVenues.length > 0 ? (
+      <section className="panel vl-guardian-panel" aria-label="跨所保证金守卫状态">
+        <div className="panel-heading">
+          <h2>
+            跨所保证金使用率
+            <Badge tone={!data.guardian.enabled ? '' : data.guardian.blockedVenues.length > 0 ? 'bad' : 'ok'}>
+              {!data.guardian.enabled ? '守卫未开启' : data.guardian.blockedVenues.length > 0 ? `已拦新开（${data.guardian.blockedVenues.map(v => data.venueNames[v]).join('、')}）` : '监控正常'}
+            </Badge>
+          </h2>
+          <span className="muted">
+            触发 ≥ {data.guardian.triggerPct}% · 恢复 ≤ {data.guardian.recoverPct}% · 巡检 {data.guardian.intervalSec}s
+            {data.guardian.lastCheckAt ? ` · 上次 ${age(data.guardian.lastCheckAt, data.now)}` : ''}
+          </span>
+        </div>
+        <div className="vl-guardian-grid">
+          {data.guardian.activeVenues.map(item => {
+            const pct = item.usagePct === null ? 0 : Math.max(0, Math.min(100, item.usagePct));
+            const toneColor = item.status === 'triggered' ? 'var(--error)' : item.status === 'stale' ? 'var(--warning)' : 'var(--emerald)';
+            return (
+              <div key={item.venue} className="vl-guardian-card">
+                <div className="vl-guardian-head">
+                  <strong>{item.name}{item.sharedWith ? <small>（共用 {data.venueNames[item.sharedWith]}）</small> : null}</strong>
+                  <span className="vl-mono">
+                    {item.usagePct === null ? '—' : `${plain(item.usagePct, 1)}%`}
+                    {' '}
+                    <Badge tone={item.status === 'triggered' ? 'bad' : item.status === 'stale' ? 'warn' : 'ok'}>
+                      {item.status === 'triggered' ? '触发减仓' : item.status === 'stale' ? '快照异常' : '正常'}
+                    </Badge>
+                  </span>
+                </div>
+                <svg className="vl-guardian-bar" viewBox="0 0 100 6" height="6" preserveAspectRatio="none" aria-hidden="true">
+                  <rect x="0" y="0" width="100" height="6" rx="3" fill="var(--surface-4)" />
+                  <rect x="0" y="0" width={pct.toFixed(1)} height="6" rx="3" fill={toneColor} />
+                </svg>
+                <small className="muted">
+                  权益 {usd(item.equityUsd, 0)} · 可用 {usd(item.availableUsd, 0)}{item.error ? ` · ${item.error}` : ''}
+                </small>
+              </div>
+            );
+          })}
+        </div>
+        {data.guardian.recentEvents.length > 0 ? (
+          <p className="vl-note">最近守卫审计：{data.guardian.recentEvents[0]!.note}</p>
+        ) : null}
+      </section>
     ) : null}
 
     {data.liveHalt ? (
@@ -297,7 +347,7 @@ export function VarLighterArb({
       <Metric
         label="已入选 / 就绪配对"
         value={`${summary.selectedPairs} / ${summary.readyPairs}`}
-        foot={`模式 ${data.config.openMode === 'parallel_ioc' ? '并发 IOC' : '顺序对冲'} · 生效切片 ${usd(Math.min(data.config.clipUsd, data.livePerTradeUsd), 0)}${data.config.clipUsd > data.livePerTradeUsd ? `（受实盘 ${usd(data.livePerTradeUsd, 0)} 截断）` : ''}`}
+        foot={`档位 ${data.config.profile === 'thin_edge' ? '薄边际 thin_edge' : '标准'} · 库存 ${data.config.inventoryMode === 'rolling' ? '连续滚动 rolling' : '离散切片'} · 模式 ${data.config.openMode === 'parallel_ioc' ? '并发 IOC' : '顺序对冲'} · 生效切片 ${usd(Math.min(data.config.clipUsd, data.livePerTradeUsd), 0)}${data.config.clipUsd > data.livePerTradeUsd ? `（受实盘 ${usd(data.livePerTradeUsd, 0)} 截断）` : ''}`}
       />
       <Metric
         label="自适应在持切片"
@@ -321,7 +371,7 @@ export function VarLighterArb({
     <section className="panel" aria-label="自适应策略参数">
       <div className="panel-heading">
         <h2><SlidersHorizontal size={15} aria-hidden="true" /> 自适应参数调优</h2>
-        <span className="muted">P90/95 分位数 + 成本底线 + 资金费倾斜 + EMA 平滑（0 挂单，仅保护 IOC）</span>
+        <span className="muted">{form.profile === 'thin_edge' ? '薄边际 P90/σ 温和目标（48h 上限）' : 'P90/95 分位数（12h 上限）'} + 成本底线 + 资金费倾斜 + EMA 平滑（0 挂单，仅保护 IOC）</span>
       </div>
       <div className="vl-arb-toggles">
         <span className="vl-arb-mode">
@@ -335,6 +385,18 @@ export function VarLighterArb({
             onChange={e => setForm(v => ({ ...v, requireGrowthMode: e.target.checked }))}
           />
           <span>拦截非 growthMode 10× 费率合约（如 GOLD 等未开减费标的）</span>
+        </label>
+        <label className="vl-arb-mode">
+          <span>策略档位</span>
+          <select value={form.profile} onChange={e => setForm(v => ({ ...v, profile: e.target.value as ArbConfigForm['profile'] }))}>
+            {ARB_PROFILE_OPTIONS.map(opt => <option key={opt.value} value={opt.value}>{opt.label}</option>)}
+          </select>
+        </label>
+        <label className="vl-arb-mode">
+          <span>库存模式</span>
+          <select value={form.inventoryMode} onChange={e => setForm(v => ({ ...v, inventoryMode: e.target.value as ArbConfigForm['inventoryMode'] }))}>
+            {ARB_INVENTORY_MODE_OPTIONS.map(opt => <option key={opt.value} value={opt.value}>{opt.label}</option>)}
+          </select>
         </label>
         <label className="vl-arb-mode">
           <span>开仓执行方式</span>
@@ -362,6 +424,20 @@ export function VarLighterArb({
         </summary>
         <div className="vl-arb-grid">{visible.advanced.map(field => renderArbField(field))}</div>
       </details>
+
+      <div className="vl-arb-guardian-cfg">
+        <div className="vl-arb-toggles">
+          <label className="vl-live-checkrow">
+            <input
+              type="checkbox"
+              checked={form.guardianEnabled}
+              onChange={e => setForm(v => ({ ...v, guardianEnabled: e.target.checked }))}
+            />
+            <span>启用跨所保证金守卫（Margin Guardian：触发拦新开仓并逐片 reduceOnly 减仓，L091 先重读快照）</span>
+          </label>
+        </div>
+        <div className="vl-arb-grid">{visible.guardian.map(field => renderArbField(field))}</div>
+      </div>
 
       {formState.diverged ? (
         <Callout tone="warning" role="status">
@@ -658,7 +734,7 @@ function ArbBreakdownDetail({ row }: { row: ArbCandidateView }) {
           <div><dt>成本底线</dt><dd>{plain(bd.costFloorBps)} bps</dd></div>
           <div><dt>半盘口 / 往返费</dt><dd>{plain(bd.bookCostBps / 2)} + {plain(bd.feeRoundTripBps)} bps</dd></div>
           <div><dt>有效滑点（EWMA）</dt><dd>{plain(bd.effSlippageBps)} bps</dd></div>
-          <div><dt>统计目标（P90/95）</dt><dd>{plain(bd.statTargetBps)} bps</dd></div>
+          <div><dt>统计目标（{bd.profile === 'thin_edge' ? 'P90/σ 薄边际' : 'P90/95'}）</dt><dd>{plain(bd.statTargetBps)} bps</dd></div>
           <div><dt>实盘质量惩罚</dt><dd>+{plain(bd.telemetryAdjBps)} bps</dd></div>
           <div><dt>1k 盘口冲击</dt><dd>{bd.impact1kBps === null ? '—' : `${plain(bd.impact1kBps)} bps`}</dd></div>
         </dl>

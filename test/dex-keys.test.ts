@@ -82,7 +82,8 @@ test('录入助手：空行沿用、- 去掉、格式不对被拒；文件 600�
   assert.deepEqual(parseKeysInput('12\n\n-\n'), { lighter: '12', rh: null, entropy: 'none', entropy_scalp: null });
   assert.deepEqual(parseKeysInput(`12\n\n-\n${SCALP_ADDRESS}\n`), { lighter: '12', rh: null, entropy: 'none', entropy_scalp: SCALP_ADDRESS });
   assert.deepEqual(parseKeysInput(''), { lighter: null, rh: null, entropy: null, entropy_scalp: null });
-  assert.throws(() => parseKeysInput('1\n2\n3\n4\n5\n'), /须为三或四行/);
+  assert.deepEqual(parseKeysInput(`1\n2\n${ADDRESS}\n${SCALP_ADDRESS}\n0x00000000000000000000000000000000000000ef\n`), { lighter: '1', rh: '2', entropy: ADDRESS, entropy_scalp: SCALP_ADDRESS, xyz: '0x00000000000000000000000000000000000000ef' });
+  assert.throws(() => parseKeysInput('1\n2\n3\n4\n5\n6\n'), /须为三到五行/);
   const first = planKeys({}, { lighter: '12345', rh: null, entropy: ADDRESS, entropy_scalp: null });
   assert.deepEqual([first.accounts, first.changed], [{ lighter: { accountIndex: 12345 }, entropy: { address: ADDRESS.toLowerCase() } }, true]);
   assert.equal(first.summary, 'DEX 价差实盘账户：已配置 Lighter、Entropy');
@@ -463,4 +464,25 @@ test('实盘准备页：没有录入时待接入；录入后显示各场所余�
   assert.match(item('funding').detail, /portfolioMargin/);
   assert.equal(item('accounts').status, 'warn');
   assert.match(item('accounts').detail, /读不到 Entropy（/);
+});
+
+test('阶段 2：dex/keys 与 keys-setup 可选 xyz 独立账户编解码、校验与 5 行交互输入', () => {
+  const XYZ_ADDR = '0x00000000000000000000000000000000000000ef';
+  const ENT_ADDR = '0x00000000000000000000000000000000000000ab';
+  const encoded = encodeDexKeys({ entropy: { address: ENT_ADDR }, xyz: { address: XYZ_ADDR } });
+  const decoded = decodeDexKeysFile(encoded);
+  assert.deepEqual(decoded, { entropy: { address: ENT_ADDR }, xyz: { address: XYZ_ADDR } });
+  assert.deepEqual(configuredVenues(decoded), ['entropy', 'xyz']);
+  assert.throws(() => parseDexAccounts({ version: 1, xyz: { address: '0x12' } }), /xyz/i);
+  assert.throws(() => parseDexAccounts({ version: 1, xyz: { address: XYZ_ADDR, privateKey: '0x' + '11'.repeat(32) } }), /未知|不允许|privateKey/);
+
+  const parsed4 = parseKeysInput(`10\n20\n${ENT_ADDR}\n`);
+  assert.equal('xyz' in parsed4, false);
+  const parsed5 = parseKeysInput(`10\n20\n${ENT_ADDR}\n\n${XYZ_ADDR}\n`);
+  assert.equal(parsed5.xyz, XYZ_ADDR);
+  const added = planKeys(parsed4.entropy ? { entropy: { address: ENT_ADDR } } : {}, parsed5);
+  assert.equal(added.accounts.xyz?.address, XYZ_ADDR);
+  assert.equal(added.summary.includes(XYZ_ADDR), false, '摘要不回显原地址');
+  const cleared = planKeys(added.accounts, parseKeysInput('\n\n\n\nnone\n'));
+  assert.equal(cleared.accounts.xyz, undefined);
 });

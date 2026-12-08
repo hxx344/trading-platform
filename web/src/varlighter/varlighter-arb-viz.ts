@@ -164,6 +164,8 @@ export function resolveArbHudState(
           ...(pt.fastReversion !== undefined ? { fastReversion: pt.fastReversion } : {}),
           ...(pt.singleLegPenaltyBps !== undefined ? { singleLegPenaltyBps: pt.singleLegPenaltyBps } : {}),
           ...(pt.fillRatePct !== undefined ? { fillRatePct: pt.fillRatePct } : {}),
+          ...(pt.profile !== undefined ? { profile: pt.profile } : {}),
+          ...(pt.inventoryMode !== undefined ? { inventoryMode: pt.inventoryMode } : {}),
         }
       : null;
     const reasons = breakdown
@@ -192,6 +194,8 @@ export function resolveArbHudState(
           fillRatePct: breakdown.fillRatePct,
           iocSlippageBps: valid ? pt.iocSlippageBps : null,
           smoothed: Boolean(pt.smoothed),
+          profile: breakdown.profile,
+          inventoryMode: breakdown.inventoryMode,
         })
       : [];
     return {

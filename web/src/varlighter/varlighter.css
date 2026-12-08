@@ -320,6 +320,12 @@ a.vl-symbol:hover{color:var(--accent)}
 .vl-arb-mode{display:inline-flex;flex-wrap:wrap;align-items:center;gap:6px 8px;color:var(--text-secondary);font-size:.75rem}
 .vl-arb-mode select{max-width:260px}
 .vl-arb-mode small{flex-basis:100%;color:var(--text-tertiary);font-size:.6875rem}
+.vl-arb-guardian-cfg{border-top:1px solid var(--surface-4);margin-top:4px}
+.vl-guardian-panel .vl-guardian-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:10px 14px;padding:10px 14px 12px}
+.vl-guardian-card{display:flex;flex-direction:column;gap:6px;padding:8px 10px;border:1px solid var(--surface-4);border-radius:var(--radius-sm);background:var(--surface-1)}
+.vl-guardian-head{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:.8125rem}
+.vl-guardian-head small{color:var(--text-tertiary);font-weight:400}
+.vl-guardian-bar{width:100%;display:block}
 .vl-arb-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px 16px;padding:10px 14px 14px}
 .vl-arb-detail-row>td{padding:0;background:var(--surface-1);white-space:normal}
 .vl-arb-detail{padding:12px 14px;display:flex;flex-direction:column;gap:10px}

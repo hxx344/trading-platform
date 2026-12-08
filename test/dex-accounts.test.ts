@@ -951,3 +951,45 @@ test('同一主地址同时配置 entropy 与 entropy_scalp 时，accountsView �
   assert.equal(v2.totals.marginUsedUsd, 40);
   assert.equal(v2.totals.positionsCount, 2);
 });
+
+test('阶段 2：配置独立 xyz 账户且均为 unifiedAccount 时不去重不标 sharedMarginWith，独立求和与曲线隔离', async t => {
+  const dir = makeTempDir('dex-acc-xyz-sep-');
+  const store = openVarLighterStore(path.join(dir, 'v.sqlite'));
+  const MAIN = '0x' + 'aa'.repeat(20);
+  const XYZ_SEP = '0x' + 'cc'.repeat(20);
+  store.setState(SETTINGS_KEY, { revision: 1, global: DEFAULT_GLOBAL, symbols: {}, confirmed: [], combos: ['xyz|entropy'], pairs: [] }, T0);
+  const fetchImpl = (async (_url: string, init: RequestInit) => {
+    const body = JSON.parse(String(init.body)) as { type: string; user?: string; dex?: string };
+    const u = (body.user ?? '').toLowerCase();
+    if (body.type === 'userAbstraction') return json('unifiedAccount');
+    if (body.type === 'spotClearinghouseState') {
+      return json({ balances: [{ coin: 'USDC', token: 0, total: u === XYZ_SEP ? '400' : '600', hold: u === XYZ_SEP ? '50' : '100' }] });
+    }
+    if (body.type === 'clearinghouseState') {
+      return json({
+        marginSummary: { accountValue: '0', totalMarginUsed: u === XYZ_SEP ? '50' : '100' },
+        withdrawable: u === XYZ_SEP ? '350' : '500',
+        assetPositions: [{ type: 'oneWay', position: { coin: u === XYZ_SEP ? 'xyz:NVDA' : 'io:NVDA', szi: '1', positionValue: u === XYZ_SEP ? '180' : '180', unrealizedPnl: '0' } }],
+      });
+    }
+    return json([]);
+  }) as unknown as typeof fetch;
+  const eng = createVarLighterEngine({
+    store, now: () => T0, fetchImpl,
+    connect: () => ({ readyState: 0, onopen: null, onmessage: null, onclose: null, onerror: null, send() {}, close() {} }) as unknown as SocketLike,
+    accounts: () => ({ accounts: { entropy: { address: MAIN }, xyz: { address: XYZ_SEP } }, problem: null }),
+    signerProblem: () => null,
+  });
+  t.after(() => { eng.close(); removeTempDir(dir); });
+  await eng.refreshAccounts(() => new AbortController().signal);
+  const v = eng.views.accounts();
+  const entView = v.venues.find(x => x.venue === 'entropy')!;
+  const xyzView = v.venues.find(x => x.venue === 'xyz')!;
+  assert.equal(entView.configured, true);
+  assert.equal(xyzView.configured, true);
+  assert.equal(entView.sharedMarginWith, undefined, '不同地址统一账户不得标记 sharedMarginWith');
+  assert.equal(xyzView.sharedMarginWith, undefined, '不同地址统一账户不得标记 sharedMarginWith');
+  assert.equal(v.totals.equityUsd, 1000, '独立 xyz 与主 entropy 统一账户应累加而非去重');
+  assert.equal(v.totals.marginUsedUsd, 150);
+  assert.equal(v.totals.positionsCount, 2);
+});

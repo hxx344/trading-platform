@@ -10,11 +10,11 @@
 import { writeDexChange, type DexCommandWrite } from '../dex/command-write.ts';
 import type { KeyVenue } from '../dex/keys.ts';
 import type { AccountSnapshot } from './accounts.ts';
-import type { ArbOpenMode } from './arb-adaptive.ts';
+import type { ArbInventoryMode, ArbOpenMode } from './arb-adaptive.ts';
 import type { EntropyExecStatus } from './entropy-exec.ts';
 import { effectiveBookDepth, type DepthSnapshot } from './feeds.ts';
 import type { LighterPrivateStatus } from './lighter-private.ts';
-import { accountHashOf, keyVenueOf, type EntropyKey, type LiveKeys, type LiveKeysStore } from './livekeys.ts';
+import { accountHashOf, effectiveEntropyKey, keyVenueOf, type EntropyKey, type LiveKeys, type LiveKeysStore } from './livekeys.ts';
 import { VENUE_NAMES, hyperliquidCoinOf, isHyperliquidVenue, parsePairKey, type LegInfo, type LiveVenue, type MarketSpec, type PairInfo, type Regime, type Sample } from './model.ts';
 import { cloidOf, scrub, type OrderConfirmSource, type OrderOutcome, type OrderSubmitTransport, type ResolveOutcome, type VenueTrader } from './orders.ts';
 import { floorTo, hedgeBound, limitPrice, orderPlan } from './plan.ts';
@@ -110,7 +110,7 @@ export interface LiveLeg {
   /** 开仓时的合约规格与代码：配对后来被移出目录时，平仓仍按它下单。 */ market?: MarketSpec; code?: string;
 }
 /** 多切片控制与归属边界。 */
-export interface ArbClipPolicy { maxClipsPerPair: number; maxPairNotionalUsd: number; clipCooldownMs: number; isArb?: boolean }
+export interface ArbClipPolicy { maxClipsPerPair: number; maxPairNotionalUsd: number; clipCooldownMs: number; isArb?: boolean; inventoryMode?: ArbInventoryMode }
 /** 开仓门槛上下文（来自引擎规则）：用于在提交前与发 A 腿前按最新盘口复算两腿实时价差与预期净利。 */
 export interface LiveEntryCheck { entryBps: number; exitBps: number; stopBps: number; slippageBps: number; minNetBps: number }
 /** 开仓那一刻的策略读数（第 18、19 节）：引擎据此把实盘持仓还原成策略持仓来判断平仓与记录遥测。 */
@@ -240,6 +240,8 @@ export interface LiveDeps {
   onEntropyFill?: () => void;
   /** 外部开仓阻塞检查（如对应场所标的正在下单测速或单边剥头皮占用，L039/L205）。 */
   externalBlock?: (venue: LiveVenue, symbol: string) => { reason: string; attention: boolean } | null;
+  /** 配对是否处于连续净库存滚动模式（inventoryMode === 'rolling'）。 */
+  isRollingPair?: (symbol: string) => boolean;
   /** 同一 Entropy 账户下其他实盘引擎（如单边剥头皮）在某合约上的预期净持仓（只记本引擎之外，防重复递归）。 */
   otherExpectedEntropy?: (symbol: string) => number;
   /** 同一 Entropy 账户下其他实盘引擎在 readAt 之后尚未被账户快照反映的已占保证金。 */
@@ -387,6 +389,24 @@ export function createLiveTrader(deps: LiveDeps) {
   const missHistory = new Map<string, number[]>();
   const quoteHistory = new Map<string, { at: number; bid: number; ask: number; mid: number }[]>();
   const revertCooldownUntil = new Map<string, number>();
+  const pairStaggerCloseAt = new Map<string, number>();
+  const sameHlPool = (keys: LiveKeys): boolean => {
+    const ent = keys.entropy?.address.toLowerCase();
+    const xyz = (keys.xyz ?? keys.entropy)?.address.toLowerCase();
+    return Boolean(ent && xyz && ent === xyz);
+  };
+  const isRollingPosition = (position: LivePosition): boolean =>
+    Boolean(deps.isRollingPair?.(position.symbol) ?? (position.strategy?.clipPolicy?.inventoryMode === 'rolling'));
+  const staggerUnwindBlock = (position: LivePosition, reason: string): string | null => {
+    if ((reason !== 'revert' && reason !== 'rolling_unwind') || !isRollingPosition(position)) return null;
+    if ([...active.values()].some(other => other.id !== position.id && other.symbol === position.symbol && other.state === 'closing')) {
+      return '同配对滚动平仓执行中，等待本片完成';
+    }
+    const cooldownMs = deps.cooldownMs?.(position.symbol, reason) ?? position.strategy?.clipPolicy?.clipCooldownMs ?? ARB_REVERT_MIN_COOLDOWN_MS;
+    const lastCloseAt = pairStaggerCloseAt.get(position.symbol) ?? -Infinity;
+    if (now() - lastCloseAt < cooldownMs) return '连续滚动平仓节拍冷却中';
+    return null;
+  };
   let skipSavedAt = -Infinity, skipDirty = false;
   // 实盘页的累计与分组：启动时读一次，之后每结束一笔累加；成交列表到下一笔结束前不变，读一次留着。
   const summary = (() => {
@@ -672,7 +692,11 @@ export function createLiveTrader(deps: LiveDeps) {
     const time = now();
     const previousNote = position.note, previousUpdatedAt = position.updatedAt;
     if (!position.finishPending) {
-      const minCooldown = position.strategy?.arb && reason === 'revert' ? ARB_REVERT_MIN_COOLDOWN_MS : MIN_COOLDOWN_MS;
+      const minCooldown = isRollingPosition(position) && (reason === 'revert' || reason === 'rolling_unwind')
+        ? 1_000
+        : position.strategy?.arb && (reason === 'revert' || reason === 'rolling_unwind')
+          ? ARB_REVERT_MIN_COOLDOWN_MS
+          : MIN_COOLDOWN_MS;
       const duration = reason === 'not_filled' ? Math.max(5_000, execSettings.notFilledCooldownSec * 1_000)
         : Math.max(minCooldown, deps.cooldownMs?.(position.symbol, reason) ?? 0);
       position.finishPending = { reason, note: note || position.note, at: time, cooldownUntil: time + duration };
@@ -807,7 +831,7 @@ export function createLiveTrader(deps: LiveDeps) {
     for (const name of ['a', 'b'] as const) {
       const leg = position[name];
       const original = leg.accountHash;
-      if (original && !keys[keyVenueOf(leg.venue)]) return '交易凭据已不在，无法继续下单';
+      if (original && !keys[keyVenueOf(leg.venue, keys)]) return '交易凭据已不在，无法继续下单';
       if (!original || accountHashOf(leg.venue, keys) !== original) return `${VENUE_NAMES[leg.venue]} 原账户指纹缺失或与当前凭据不符，请核对原账户的订单与持仓后人工结清`;
       const current = deps.pairOf(position.symbol)?.[name];
       if (current && leg.market && (current.venue !== leg.venue || current.market.id !== leg.market.id || current.market.symbol !== leg.market.symbol || current.market.coin !== leg.market.coin)) return '配对市场与原订单不符，请核对并人工结清';
@@ -825,7 +849,7 @@ export function createLiveTrader(deps: LiveDeps) {
     if (binding) { stuck(position, binding); return false; }
     for (const spec of specs) {
       const venue = position[spec.order.leg].venue;
-      if (!keys[keyVenueOf(venue)]) throw new NotSentError(`${VENUE_NAMES[venue]} 的凭据已不在`);
+      if (!keys[keyVenueOf(venue, keys)]) throw new NotSentError(`${VENUE_NAMES[venue]} 的凭据已不在`);
     }
     // 服务正在停止：不落意图、不发（信号已经中止，发出去也只会被记成结果未知）。
     if (deps.stopped?.()) throw new NotSentError('服务正在停止');
@@ -882,14 +906,20 @@ export function createLiveTrader(deps: LiveDeps) {
           const current = deps.keys.read().keys;
           if (bindingProblem(position, current)) throw new Error('发送前交易凭据已变化');
           for (const entry of committed) {
-            if (current[keyVenueOf(entry.venue)]?.privateKey !== keys[keyVenueOf(entry.venue)]?.privateKey) {
+            const prevCred = keyVenueOf(entry.venue, keys), nextCred = keyVenueOf(entry.venue, current);
+            if (prevCred !== nextCred || current[nextCred]?.privateKey !== keys[prevCred]?.privateKey) {
               throw new Error('发送前交易凭据已变化');
             }
           }
           if (deps.stopped?.()) throw new Error('服务正在停止');
           if (firstOpen) {
-            if (current.entropy?.privateKey !== keys.entropy?.privateKey) throw new Error('发送前 Hyperliquid 授权凭据已变化');
-            for (const entry of openEntries) entry.requireHedgeAgent?.();
+            for (const entry of openEntries) {
+              if (isHyperliquidVenue(entry.venue)) {
+                const prevCred = keyVenueOf(entry.venue, keys), nextCred = keyVenueOf(entry.venue, current);
+                if (prevCred !== nextCred || current[nextCred]?.privateKey !== keys[prevCred]?.privateKey) throw new Error('发送前 Hyperliquid 授权凭据已变化');
+              }
+              entry.requireHedgeAgent?.();
+            }
             const changed = signalLagProblem(firstOpen.pend.signalAt ?? position.openedAt) ?? firstLegProblem(position);
             if (changed) throw new Error(changed);
           }
@@ -897,10 +927,15 @@ export function createLiveTrader(deps: LiveDeps) {
       },
       beforeSend(entry) {
         const current = deps.keys.read().keys;
-        if (bindingProblem(position, current) || current[keyVenueOf(entry.venue)]?.privateKey !== keys[keyVenueOf(entry.venue)]?.privateKey) throw new Error('发送前交易凭据已变化');
+        const prevCred = keyVenueOf(entry.venue, keys), nextCred = keyVenueOf(entry.venue, current);
+        if (bindingProblem(position, current) || prevCred !== nextCred || current[nextCred]?.privateKey !== keys[prevCred]?.privateKey) throw new Error('发送前交易凭据已变化');
         if (deps.stopped?.()) throw new Error('服务正在停止');
         if (entry.openGuard) {
-          if ((isHyperliquidVenue(position.a.venue) || isHyperliquidVenue(position.b.venue)) && current.entropy?.privateKey !== keys.entropy?.privateKey) throw new Error('发送前 Hyperliquid 授权凭据已变化');
+          for (const venue of [position.a.venue, position.b.venue]) {
+            if (!isHyperliquidVenue(venue)) continue;
+            const hlPrev = keyVenueOf(venue, keys), hlNext = keyVenueOf(venue, current);
+            if (hlPrev !== hlNext || current[hlNext]?.privateKey !== keys[hlPrev]?.privateKey) throw new Error('发送前 Hyperliquid 授权凭据已变化');
+          }
           entry.requireHedgeAgent?.();
           if (!anyPassedBeforeSend) {
             const changed = signalLagProblem(entry.pend.signalAt ?? position.openedAt) ?? firstLegProblem(position);
@@ -1103,13 +1138,23 @@ export function createLiveTrader(deps: LiveDeps) {
         const toLead = (qty: number) => leadName === 'a' ? qty / position.ratio : qty * position.ratio;
         if (position.step === 'a') {
           if (parallel) {
-            let requireAgent: (() => void) | undefined;
-            if ((isHyperliquidVenue(a.venue) || isHyperliquidVenue(b.venue)) && deps.verifyEntropy) {
-              const key = deps.keys.read().keys.entropy;
-              if (!key) { stuck(position, 'Hyperliquid 原账户凭据已移除'); return; }
-              try { requireAgent = await deps.verifyEntropy(key, deps.signalFor()); }
-              catch (error) { finish(position, 'not_filled', scrub(message(error))); return; }
-              if (deps.stopped?.()) return;
+            let requireAgentA: (() => void) | undefined;
+            let requireAgentB: (() => void) | undefined;
+            if (deps.verifyEntropy) {
+              const keysNow = deps.keys.read().keys;
+              const verifiedByCred = new Map<KeyVenue, () => void>();
+              for (const legInfoItem of [a, b]) {
+                if (!isHyperliquidVenue(legInfoItem.venue)) continue;
+                const cred = keyVenueOf(legInfoItem.venue, keysNow);
+                if (verifiedByCred.has(cred)) continue;
+                const key = effectiveEntropyKey(legInfoItem.venue, keysNow);
+                if (!key) { stuck(position, `${VENUE_NAMES[legInfoItem.venue]} 原账户凭据已移除`); return; }
+                try { verifiedByCred.set(cred, await deps.verifyEntropy(key, deps.signalFor())); }
+                catch (error) { finish(position, 'not_filled', scrub(message(error))); return; }
+                if (deps.stopped?.()) return;
+              }
+              if (isHyperliquidVenue(a.venue)) requireAgentA = verifiedByCred.get(keyVenueOf(a.venue, keysNow));
+              if (isHyperliquidVenue(b.venue)) requireAgentB = verifiedByCred.get(keyVenueOf(b.venue, keysNow));
             }
             const spreadReason = firstLegProblem(position);
             if (spreadReason) { skip(position.symbol, spreadReason); finish(position, 'not_filled', spreadReason); return; }
@@ -1121,8 +1166,8 @@ export function createLiveTrader(deps: LiveDeps) {
             const sentBoth = await sendBatch(
               position,
               [
-                { slot: 'pending', info: a, order: { leg: 'a', purpose: 'open', side: position.a.side, qty, limit, expectedPrice: expected ?? limit, signalAt, reduceOnly: false }, requireHedgeAgent: requireAgent, openGuard: true },
-                { slot: 'pendingB', info: b, order: { leg: 'b', purpose: 'hedge', side: position.b.side, qty: bQty, limit: bLimit, expectedPrice: bExpected ?? bLimit, signalAt, reduceOnly: false }, requireHedgeAgent: requireAgent, openGuard: true },
+                { slot: 'pending', info: a, order: { leg: 'a', purpose: 'open', side: position.a.side, qty, limit, expectedPrice: expected ?? limit, signalAt, reduceOnly: false }, requireHedgeAgent: requireAgentA, openGuard: true },
+                { slot: 'pendingB', info: b, order: { leg: 'b', purpose: 'hedge', side: position.b.side, qty: bQty, limit: bLimit, expectedPrice: bExpected ?? bLimit, signalAt, reduceOnly: false }, requireHedgeAgent: requireAgentB, openGuard: true },
               ],
               () => { position.step = 'settle'; },
               () => { position.step = 'a'; },
@@ -1133,7 +1178,8 @@ export function createLiveTrader(deps: LiveDeps) {
           // 先发其他场所时，也应先证实此后能用原 Hyperliquid 账户对冲，再重新看报价。
           let requireHedgeAgent: (() => void) | undefined;
           if (isHyperliquidVenue(hedge.venue) && deps.verifyEntropy) {
-            const key = deps.keys.read().keys.entropy;
+            const keysNow = deps.keys.read().keys;
+            const key = effectiveEntropyKey(hedge.venue, keysNow);
             if (!key) { stuck(position, `${VENUE_NAMES[hedge.venue]} 原账户凭据已移除`); return; }
             try { requireHedgeAgent = await deps.verifyEntropy(key, deps.signalFor()); }
             catch (error) { finish(position, 'not_filled', scrub(message(error))); return; }
@@ -1400,10 +1446,11 @@ export function createLiveTrader(deps: LiveDeps) {
     }
     if (!checks.size) { mismatchStreak = 0; blindSince = null; return; }
     const problems: string[] = [];
+    const currentKeys = deps.keys.read().keys;
     for (const check of checks.values()) {
       const read = deps.account(check.venue);
       // 没录凭据的场所不核对。
-      if (!read && !deps.keys.read().keys[keyVenueOf(check.venue)]) continue;
+      if (!read && !currentKeys[keyVenueOf(check.venue, currentKeys)]) continue;
       // 只用动作结束之后、三分钟以内读到的账户；读数一直不够新而手里有持仓，本身要告警。
       if (!read || time - read.at > ACCOUNT_FRESH_MS) {
         blindSince ??= time;
@@ -1463,7 +1510,7 @@ export function createLiveTrader(deps: LiveDeps) {
     let tightVenue: LiveVenue = pair.a.venue, tightAvail = Infinity, tightCap = Infinity;
     const reads: Partial<Record<LiveVenue, { at: number; snapshot: AccountSnapshot }>> = {};
     for (const venue of [pair.a.venue, pair.b.venue]) {
-      const credVenue = keyVenueOf(venue);
+      const credVenue = keyVenueOf(venue, keys);
       if (!keys[credVenue]) return act(`${VENUE_NAMES[venue]} 还没有录入凭据`);
       let missing = memo?.venues.get(venue);
       if (missing === undefined) { missing = deps.venueProblem(venue); memo?.venues.set(venue, missing); }
@@ -1472,7 +1519,9 @@ export function createLiveTrader(deps: LiveDeps) {
       if (!read || now() - read.at > ACCOUNT_FRESH_MS) return act(`${VENUE_NAMES[venue]} 账户读数不够新`);
       reads[venue] = read;
     }
+    const poolShared = sameHlPool(keys);
     const sharedHl = isHyperliquidVenue(pair.a.venue) && isHyperliquidVenue(pair.b.venue)
+      && poolShared
       && !(isSeparateHlMode(reads[pair.a.venue]!.snapshot.accountMode) && isSeparateHlMode(reads[pair.b.venue]!.snapshot.accountMode));
     if (sharedHl) {
       const readA = reads[pair.a.venue]!, readB = reads[pair.b.venue]!;
@@ -1490,7 +1539,7 @@ export function createLiveTrader(deps: LiveDeps) {
       for (const venue of [pair.a.venue, pair.b.venue]) {
         const read = reads[venue]!;
         let committed = committedSinceRead(venue, read.at, draft);
-        if (isHyperliquidVenue(venue) && read.snapshot.accountMode === 'unifiedAccount') {
+        if (isHyperliquidVenue(venue) && poolShared && read.snapshot.accountMode === 'unifiedAccount') {
           committed += committedSinceRead(venue === 'entropy' ? 'xyz' : 'entropy', read.at, draft);
         }
         const effectiveAvail = Math.max(0, read.snapshot.available - committed);
@@ -1520,7 +1569,7 @@ export function createLiveTrader(deps: LiveDeps) {
     }
     const open = [...active.values()].filter(position => position !== draft);
     const samePair = open.filter(position => position.symbol === pair.key);
-    if (clipPolicy && clipPolicy.maxClipsPerPair > 1) {
+    if (clipPolicy && (clipPolicy.maxClipsPerPair > 1 || (clipPolicy.isArb && clipPolicy.inventoryMode === 'rolling'))) {
       if (samePair.some(position => position.state !== 'open')) return wait('这个配对有在途持仓，等成交后再加仓');
       if (direction && samePair.some(position => position.direction !== direction)) return wait('这个配对已有反向持仓');
       if (samePair.length >= clipPolicy.maxClipsPerPair) return wait(`这个配对切片已到上限 ${clipPolicy.maxClipsPerPair} 笔`);
@@ -1694,7 +1743,8 @@ export function createLiveTrader(deps: LiveDeps) {
   const kick = () => { void drive().catch(error => log(`varlighter: 实盘推进失败：${message(error)}`)); };
 
   function requestClose(position: LivePosition, reason: string, signalAt = now(), command?: DexCommandWrite): boolean {
-    if (position.state === 'closing' && position.closeReason === 'revert' && reason !== 'revert') {
+    const isPaced = position.closeReason === 'revert' || position.closeReason === 'rolling_unwind';
+    if (position.state === 'closing' && isPaced && reason !== position.closeReason && reason !== 'revert' && reason !== 'rolling_unwind') {
       saveCloseTransition(position, () => {
         position.closeReason = reason;
         position.closeSignalAt = signalAt;
@@ -1705,11 +1755,15 @@ export function createLiveTrader(deps: LiveDeps) {
       return true;
     }
     if (position.state === 'open') {
+      if ((reason === 'revert' || reason === 'rolling_unwind') && staggerUnwindBlock(position, reason) !== null) return false;
       if (reason === 'revert' && revertCloseBlock(position) !== null) return false;
       saveCloseTransition(position, () => {
         position.state = 'closing'; position.closeReason = reason; position.closeSignalAt = signalAt; position.tries = 0; position.retryAt = 0;
       }, () => {
         revertCooldownUntil.delete(position.id);
+        if ((reason === 'revert' || reason === 'rolling_unwind') && isRollingPosition(position)) {
+          pairStaggerCloseAt.set(position.symbol, now());
+        }
       }, command);
       return true;
     }
@@ -1905,7 +1959,10 @@ export function createLiveTrader(deps: LiveDeps) {
     /** 查询当前仓位是否因回归保利或冷却被挡下（引擎侧用于避免无效刷事件与写样本）。 */
     closeBlock(id: string, reason: string): string | null {
       const position = active.get(id);
-      return position && reason === 'revert' ? revertCloseBlock(position) : null;
+      if (!position) return null;
+      if (reason === 'revert') return staggerUnwindBlock(position, reason) ?? revertCloseBlock(position);
+      if (reason === 'rolling_unwind') return staggerUnwindBlock(position, reason);
+      return null;
     },
     /** 策略给出平仓信号：这个配对持有中的实盘持仓（或指定 positionId 的单个切片）两腿并发只减仓平掉；返回是否实际受理。 */
     signalClose(key: string, reason: string, signalAt = now(), positionId?: string): boolean {
@@ -1963,7 +2020,7 @@ export function createLiveTrader(deps: LiveDeps) {
       const position = isObject(body) && typeof body.id === 'string' ? active.get(body.id) : undefined;
       if (!position) throw new LiveError('not_found', '没有这笔实盘持仓', 404);
       if (position.finishPending) throw new LiveError('busy', FINISH_WAIT_NOTE, 409);
-      if (position.state !== 'open' && !(position.state === 'closing' && position.closeReason === 'revert')) {
+      if (position.state !== 'open' && !(position.state === 'closing' && (position.closeReason === 'revert' || position.closeReason === 'rolling_unwind'))) {
         throw new LiveError('busy', position.state === 'stuck' ? '这笔持仓需要人工处理' : '这笔持仓正在开仓或平仓中', 409);
       }
       requestClose(position, 'manual', now(), command);
@@ -1994,14 +2051,23 @@ export function createLiveTrader(deps: LiveDeps) {
       return { ok: true };
     },
     /** 某场所的凭据能否移除：还有持仓用着就不能（移除 Entropy 凭据时同时拦截未平的 XYZ 持仓）。 */
-    venueInUse: (venue: KeyVenue | LiveVenue) => [...active.values()].some(position => position.a.venue === venue || position.b.venue === venue || keyVenueOf(position.a.venue) === venue || keyVenueOf(position.b.venue) === venue),
+    venueInUse: (venue: KeyVenue | LiveVenue) => {
+      const current = deps.keys.read().keys;
+      return [...active.values()].some(position =>
+        position.a.venue === venue
+        || position.b.venue === venue
+        || keyVenueOf(position.a.venue, current) === venue
+        || keyVenueOf(position.b.venue, current) === venue,
+      );
+    },
     expectedEntropy: (symbol: string) => {
       const coin = /^io:/i.test(symbol) ? symbol : hyperliquidCoinOf('entropy', symbol);
       return selfExpected('entropy', coin);
     },
     committedEntropy: (readAt: number) => {
       let used = selfCommittedSinceRead('entropy', readAt);
-      if (deps.account('entropy')?.snapshot.accountMode === 'unifiedAccount') {
+      const current = deps.keys.read().keys;
+      if (sameHlPool(current) && deps.account('entropy')?.snapshot.accountMode === 'unifiedAccount') {
         used += selfCommittedSinceRead('xyz', readAt);
       }
       return used;

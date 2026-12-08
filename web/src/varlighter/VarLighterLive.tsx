@@ -16,20 +16,24 @@ import {
 } from './varlighter-form.ts';
 
 const LIVE_PATH = `${VARLIGHTER_BASE}/live`;
-type KeyVenue = 'lighter' | 'rh' | 'entropy' | 'entropy_scalp';
+type KeyVenue = 'lighter' | 'rh' | 'entropy' | 'xyz' | 'entropy_scalp';
 const KEY_FIELDS: Record<KeyVenue, { title: string; hint: string; fields: { key: string; label: string; secret?: boolean; optional?: boolean; hint?: string }[] }> = {
   lighter: { title: 'Lighter 主网', hint: '在 Lighter 主网的 API 密钥页新建一把 API 密钥，填它的编号与私钥。', fields: [
     { key: 'accountIndex', label: '账户编号' }, { key: 'apiKeyIndex', label: 'API 密钥编号', hint: '4 到 254' }, { key: 'privateKey', label: 'API 私钥', secret: true, hint: '80 位十六进制' }] },
   rh: { title: 'Lighter RH', hint: 'RH 链是另一套账户与密钥，要在 RH 上单独新建。', fields: [
     { key: 'accountIndex', label: '账户编号' }, { key: 'apiKeyIndex', label: 'API 密钥编号', hint: '4 到 254，157 保留' }, { key: 'privateKey', label: 'API 私钥', secret: true, hint: '80 位十六进制' }] },
-  entropy: { title: 'Entropy / XYZ（Hyperliquid）', hint: '在 Hyperliquid 的 API 页生成 API 钱包并授权，填主账户地址与 API 钱包的私钥（Entropy 与 XYZ 共用）。', fields: [
+  entropy: { title: 'Entropy / 默认 XYZ（Hyperliquid）', hint: '在 Hyperliquid 的 API 页生成 API 钱包并授权，填主账户地址与 API 钱包私钥（未单独配置 XYZ 凭据时由 XYZ 复用）。', fields: [
     { key: 'address', label: '主账户地址', hint: '0x 开头，40 位十六进制' }, { key: 'privateKey', label: 'API 钱包私钥', secret: true, hint: '64 位十六进制；不是主钱包私钥' }] },
+  xyz: { title: 'XYZ（独立账户 / Hyperliquid 子账户，可选）', hint: '默认留空则复用主 Entropy；填独立主钱包或主账户名下的 Hyperliquid 子账户（地址不可与主 Entropy 相同）后，XYZ 独立核算保证金、持仓与签名，不再对半缩量。', fields: [
+    { key: 'address', label: 'XYZ 账户地址', hint: '0x 开头，40 位十六进制；独立主钱包地址，或子账户地址' },
+    { key: 'master', label: '所属主账户地址（仅子账户）', optional: true, hint: '用子账户时填它所属的主账户地址（可填主 Entropy 主账户）；用独立主钱包时留空' },
+    { key: 'privateKey', label: 'API 钱包私钥', secret: true, hint: '64 位十六进制；不是主钱包私钥。子账户用所属主账户授权的 API 钱包' }] },
   entropy_scalp: { title: 'Entropy 剥头皮（独立账户）', hint: '单边剥头皮专用的非统一 Hyperliquid 账户：可以是独立主钱包，也可以是某个主账户名下的子账户（地址不可与主 Entropy 相同）。用子账户时 API 钱包由所属主账户授权。', fields: [
     { key: 'address', label: '剥头皮账户地址', hint: '0x 开头，40 位十六进制；独立主钱包地址，或子账户地址' },
     { key: 'master', label: '所属主账户地址（仅子账户）', optional: true, hint: '用子账户时填它所属的主账户地址，可以就是主 Entropy 的主账户；用独立主钱包时留空。替换凭据时须重新填写' },
     { key: 'privateKey', label: 'API 钱包私钥', secret: true, hint: '64 位十六进制；不是主钱包私钥。子账户用所属主账户授权的 API 钱包' }] },
 };
-const KEY_VENUES = ['lighter', 'rh', 'entropy', 'entropy_scalp'] as const;
+const KEY_VENUES = ['lighter', 'rh', 'entropy', 'xyz', 'entropy_scalp'] as const;
 const STATE_TEXT: Record<LiveState, string> = { opening: '开仓中', open: '持仓中', closing: '平仓中', stuck: '需要人工处理', closed: '已结束' };
 const STATE_TONE: Record<LiveState, 'ok' | 'warn' | 'bad' | 'info' | ''> = { opening: 'info', open: 'ok', closing: 'info', stuck: 'bad', closed: '' };
 const legQty = (position: LivePosition, leg: 'a' | 'b') => { const item = position[leg]; return Math.max(0, item.qty - item.exitQty); };
@@ -318,7 +322,7 @@ function KeysPanel({ view, onChanged }: { view: LiveView; onChanged: () => Promi
     <div className="vl-actions vl-pause"><Callout tone="warning">只填交易所的 API 密钥私钥或 API 钱包私钥（只能交易、不能提币）。不要填主钱包私钥或助记词。请通过 HTTPS 或可信网络打开本页再录入。</Callout>
       {view.keysProblem ? <Callout tone="error">{view.keysProblem}</Callout> : null}
       {view.signerProblem ? <Callout tone="warning">Lighter 签名器不可用：{view.signerProblem}。两条 Lighter 链暂时下不了单，Entropy / XYZ 不受影响。</Callout> : null}</div>
-    <div className="vl-live-keys">{KEY_VENUES.map(venue => <KeyForm key={venue} venue={venue} configured={view.keys[venue]} onChanged={onChanged} />)}</div>
+    <div className="vl-live-keys">{KEY_VENUES.map(venue => <KeyForm key={venue} venue={venue} configured={Boolean(view.keys[venue])} onChanged={onChanged} />)}</div>
   </section>;
 }
 function KeyForm({ venue, configured, onChanged }: { venue: KeyVenue; configured: boolean; onChanged: () => Promise<void> }) {

@@ -4,7 +4,7 @@ import { computeAdaptiveParams, summarizeSortedArbTelemetry, type AdaptiveSnapsh
 import { adaptivePointFromSnapshot, capArbHistory, type ArbHistoryPoint } from './arb-history.ts';
 import { bothLive, parsePairKey, spreadOf, upgradeKey, type AssetKind, type MarketSpec, type PairInfo, type Sample, type VarPriceSource, type VenueId } from './model.ts';
 import { BaselineTracker, LIVE_BASELINE_GAP_MS, targetRegimeStats } from './stats.ts';
-import { DEFAULT_SYMBOL, ParamsError, closePosition, closeSpread, confirmOpen, decide, fundingEstimate, openEconomics, openBlocker, openPosition, readGlobalParams, readSymbolParams, type ClosedTrade, type GlobalParams, type LegFees, type Position, type SymbolParams } from './strategy.ts';
+import { DEFAULT_SYMBOL, ParamsError, closePosition, closeSpread, confirmOpen, decide, fundingEstimate, markToMarket, openEconomics, openBlocker, openPosition, readGlobalParams, readSymbolParams, type ClosedTrade, type Direction, type GlobalParams, type LegFees, type Position, type SymbolParams } from './strategy.ts';
 
 export interface BacktestSummary {
   trades: number; wins: number; winRate: number | null;
@@ -103,6 +103,7 @@ export function runBacktest(symbol: string, kind: AssetKind, samples: Iterable<S
   let telemetryHead = 0;
   let cachedAdaptive: AdaptiveSnapshot | null = null;
   let lastAdaptiveAt = -Infinity;
+  let lastRollingCloseAt = -Infinity;
   const adaptiveTrace: ArbHistoryPoint[] = [];
 
   for (const sample of samples) {
@@ -158,6 +159,33 @@ export function runBacktest(symbol: string, kind: AssetKind, samples: Iterable<S
             smoothed: Boolean(prevAdaptive?.ready && cachedAdaptive.breakdown !== null && prevAdaptive.regime === sample.regime && prevAdaptive.fallback === cachedAdaptive.fallback),
           }));
         }
+        const rolling = (adaptive.inventoryMode ?? 'discrete') === 'rolling';
+        let closedThisTick = false;
+        let revertClosedThisTick = false;
+        const recordAdaptiveClose = (idx: number, reason: ClosedTrade['reason'], spreadUsed: ReturnType<typeof closeSpread>) => {
+          const clip = openClips[idx]!;
+          const trade = closePosition(clip.pos, sample.t, spreadUsed!, reason, settings, fundingEstimate(clip.pos, sample.t, sample.aFunding, sample.bFunding));
+          trades.push(trade);
+          cumulative += trade.netUsd; dayNet += trade.netUsd;
+          peak = Math.max(peak, cumulative); maxDrawdown = Math.max(maxDrawdown, peak - cumulative);
+          equity.push({ t: sample.t, net: cumulative });
+          telemetryRecords.push({
+            symbol, openedAt: trade.openedAt, updatedAt: sample.t, closedAt: sample.t, closeReason: trade.reason, singleLeg: false, netUsd: trade.netUsd,
+            a: { qty: trade.qty, entryQuote: trade.qty * trade.aEntry, exitQty: trade.qty },
+            b: { qty: trade.bQty ?? trade.qty * trade.ratio, exitQty: trade.bQty ?? trade.qty * trade.ratio },
+            plan: { qty: trade.qty, limit: trade.aEntry },
+            strategy: { notionalUsd: trade.notionalUsd },
+          });
+          openClips.splice(idx, 1);
+          closedThisTick = true;
+          if (reason === 'revert' || reason === 'rolling_unwind') {
+            lastRollingCloseAt = sample.t;
+            cooldownUntil = sample.t + adaptive.clipCooldownSec * 1_000;
+          } else {
+            cooldownUntil = sample.t + params.cooldownMinutes * 60_000;
+          }
+        };
+        const revertCandidates: { idx: number; pnlBps: number; openedAt: number; spreadUsed: NonNullable<ReturnType<typeof closeSpread>> }[] = [];
         for (let i = openClips.length - 1; i >= 0; i--) {
           const clip = openClips[i]!;
           const dirExit = cachedAdaptive.ready
@@ -167,23 +195,60 @@ export function runBacktest(symbol: string, kind: AssetKind, samples: Iterable<S
           const clipParams: SymbolParams = { ...effective, exitBps: baseExit, stopBps: clip.stopBps, maxHoldMinutes: clip.maxHoldMinutes };
           const closeDec = decide(sample, baseline, clipParams, clip.pos);
           if (closeDec.kind === 'close') {
-            const trade = closePosition(clip.pos, sample.t, closeSpread(sample, clip.pos) ?? closeDec.spread, closeDec.reason, settings, fundingEstimate(clip.pos, sample.t, sample.aFunding, sample.bFunding));
-            trades.push(trade);
-            cumulative += trade.netUsd; dayNet += trade.netUsd;
-            peak = Math.max(peak, cumulative); maxDrawdown = Math.max(maxDrawdown, peak - cumulative);
-            equity.push({ t: sample.t, net: cumulative });
-            telemetryRecords.push({
-              symbol, openedAt: trade.openedAt, updatedAt: sample.t, closedAt: sample.t, closeReason: trade.reason, singleLeg: false, netUsd: trade.netUsd,
-              a: { qty: trade.qty, entryQuote: trade.qty * trade.aEntry, exitQty: trade.qty },
-              b: { qty: trade.bQty ?? trade.qty * trade.ratio, exitQty: trade.bQty ?? trade.qty * trade.ratio },
-              plan: { qty: trade.qty, limit: trade.aEntry },
-              strategy: { notionalUsd: trade.notionalUsd },
-            });
-            openClips.splice(i, 1);
-            cooldownUntil = sample.t + (closeDec.reason === 'revert' ? adaptive.clipCooldownSec * 1_000 : params.cooldownMinutes * 60_000);
+            const spreadUsed = closeSpread(sample, clip.pos) ?? closeDec.spread;
+            if (rolling && closeDec.reason === 'revert') {
+              revertCandidates.push({ idx: i, pnlBps: markToMarket(clip.pos, spreadUsed).pnlBps, openedAt: clip.pos.openedAt, spreadUsed });
+            } else {
+              recordAdaptiveClose(i, closeDec.reason, spreadUsed);
+            }
           }
         }
-        if (openClips.length < adaptive.maxClipsPerPair) {
+        let rolledOutThisTick = false;
+        if (rolling && openClips.length > 0 && !closedThisTick && baseline && cachedAdaptive.ready
+          && sample.t - lastRollingCloseAt >= adaptive.clipCooldownSec * 1_000) {
+          const oppDir: Direction = openClips[0]!.pos.direction === 'a_rich' ? 'a_cheap' : 'a_rich';
+          if (effective.directions.includes(oppDir)) {
+            const oppEntry = oppDir === 'a_rich' ? cachedAdaptive.entryBpsRich : cachedAdaptive.entryBpsCheap;
+            const oppExit = oppDir === 'a_rich' ? cachedAdaptive.exitBpsRich : cachedAdaptive.exitBpsCheap;
+            const oppHold = oppDir === 'a_rich' ? cachedAdaptive.maxHoldMinutesRich : cachedAdaptive.maxHoldMinutesCheap;
+            const oppParams: SymbolParams = {
+              ...effective,
+              notionalUsd: cachedAdaptive.clipUsd,
+              entryBps: oppEntry,
+              exitBps: oppExit,
+              stopBps: cachedAdaptive.stopBps,
+              maxHoldMinutes: oppHold,
+              directions: [oppDir],
+            };
+            const oppDec = decide(sample, baseline, oppParams, null, undefined, {
+              entryBpsByDir: { a_rich: cachedAdaptive.entryBpsRich, a_cheap: cachedAdaptive.entryBpsCheap },
+            });
+            if (oppDec.kind === 'open') {
+              const confirmed = confirmOpen(sample, baseline, oppParams, oppDec, settings.maxQuoteAgeSec);
+              if (typeof confirmed !== 'string') {
+                let bestIdx = 0;
+                let bestPnl = markToMarket(openClips[0]!.pos, confirmed.spread).pnlBps;
+                for (let j = 1; j < openClips.length; j++) {
+                  const pnl = markToMarket(openClips[j]!.pos, confirmed.spread).pnlBps;
+                  if (pnl > bestPnl + 1e-9 || (Math.abs(pnl - bestPnl) <= 1e-9 && openClips[j]!.pos.openedAt < openClips[bestIdx]!.pos.openedAt)) {
+                    bestIdx = j;
+                    bestPnl = pnl;
+                  }
+                }
+                const target = openClips[bestIdx]!;
+                recordAdaptiveClose(bestIdx, 'rolling_unwind', closeSpread(sample, target.pos) ?? confirmed.spread);
+                rolledOutThisTick = true;
+              }
+            }
+          }
+        }
+        if (rolling && !closedThisTick && !rolledOutThisTick && revertCandidates.length > 0 && sample.t - lastRollingCloseAt >= adaptive.clipCooldownSec * 1_000) {
+          revertCandidates.sort((a, b) => a.openedAt - b.openedAt);
+          const pick = revertCandidates[0]!;
+          recordAdaptiveClose(pick.idx, 'revert', pick.spreadUsed);
+          revertClosedThisTick = true;
+        }
+        if (!rolledOutThisTick && !revertClosedThisTick && openClips.length < adaptive.maxClipsPerPair) {
           const lastOpenAt = openClips.reduce((max, item) => Math.max(max, item.pos.openedAt), -Infinity);
           const clipSpacingOk = openClips.length === 0 || sample.t - lastOpenAt >= adaptive.clipCooldownSec * 1_000;
           if (!cachedAdaptive.ready && baseline) {

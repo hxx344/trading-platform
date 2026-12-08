@@ -3,7 +3,7 @@
 // 与 arbSnapshotFor、runBacktest 共享同一套参数计算引擎，不读取未来数据、不写数据库。
 import {
   computeAdaptiveParams, summarizeSortedArbTelemetry,
-  type AdaptiveSnapshot, type ArbConfig, type ArbOpenMode, type ArbTelemetryPosition,
+  type AdaptiveSnapshot, type ArbConfig, type ArbInventoryMode, type ArbOpenMode, type ArbProfile, type ArbTelemetryPosition,
 } from './arb-adaptive.ts';
 import {
   spreadOf, type AssetKind, type MarketSpec, type PairInfo, type Regime, type Sample, type SizeBucket, type VenueId,
@@ -80,6 +80,8 @@ export interface ArbHistoryPoint {
   fastReversion?: boolean;
   singleLegPenaltyBps?: number;
   fillRatePct?: number;
+  profile?: ArbProfile;
+  inventoryMode?: ArbInventoryMode;
   // 同刻可观测价差偏离对照
   medianBps: number | null;
   richDeviation: number | null;
@@ -120,6 +122,8 @@ export interface ArbConfigBounds {
   maxFundingTiltBps: number;
   minFloorUsd: number;
   openMode: ArbOpenMode;
+  profile?: ArbProfile;
+  inventoryMode?: ArbInventoryMode;
 }
 
 export interface ReplayArbHistoryInput {
@@ -275,6 +279,8 @@ export function adaptivePointFromSnapshot(input: {
     ...(bd?.fastReversion !== undefined ? { fastReversion: bd.fastReversion } : {}),
     ...(bd?.singleLegPenaltyBps !== undefined ? { singleLegPenaltyBps: bd.singleLegPenaltyBps } : {}),
     ...(bd?.fillRatePct !== undefined ? { fillRatePct: bd.fillRatePct } : {}),
+    ...(bd?.profile !== undefined ? { profile: bd.profile } : {}),
+    ...(bd?.inventoryMode !== undefined ? { inventoryMode: bd.inventoryMode } : {}),
     medianBps: input.medianBps ?? null,
     richDeviation: input.richDeviation ?? null,
     cheapDeviation: input.cheapDeviation ?? null,

@@ -23,7 +23,8 @@ export function startCommittedOrders<T extends CommittedOrder>(
 ): OrderDispatch {
   const canBatch = orders.length > 1
     && orders.every(entry => isHyperliquidVenue(entry.venue) && entry.pend.accountHash === accountHashOf(entry.venue, options.keys))
-    && new Set(orders.map(entry => keyVenueOf(entry.venue))).size === 1;
+    && new Set(orders.map(entry => keyVenueOf(entry.venue, options.keys))).size === 1
+    && new Set(orders.map(entry => (entry.venue === 'xyz' ? (options.keys.xyz ?? options.keys.entropy) : options.keys.entropy)?.address.toLowerCase())).size === 1;
   const trader = canBatch ? options.traderFor(orders[0]!.venue) : undefined;
   if (trader?.placeBatch) {
     const batch: BatchVenueOrder[] = orders.map(entry => ({

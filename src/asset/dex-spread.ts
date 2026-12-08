@@ -15,10 +15,11 @@ export const DEX_SPREAD_VENUE_NAMES: Record<DexVenue, string> = {
   lighter: 'Lighter 主网',
   rh: 'Lighter RH',
   entropy: 'Entropy（Hyperliquid）',
+  xyz: 'XYZ（Hyperliquid）',
   entropy_scalp: 'Entropy 剥头皮（Hyperliquid）',
 };
 
-const VALID_VENUES = new Set<string>(['lighter', 'rh', 'entropy', 'entropy_scalp']);
+const VALID_VENUES = new Set<string>(['lighter', 'rh', 'entropy', 'xyz', 'entropy_scalp']);
 const isRecord = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value);
 
 const digest = (tag: string, text: string): string => createHash('sha256').update(`${tag}:${text}`).digest('hex');
@@ -202,7 +203,7 @@ export function pruneDexSpreadOnConnect(
     const indexSet = identity.indexHashes ? new Set(identity.indexHashes) : null;
     const matches = (item: DexSpreadStoredAccount) => {
       if (exchange === 'hyperliquid') {
-        return (item.venue === 'entropy' || item.venue === 'entropy_scalp') && item.accountHash === identity.walletHash;
+        return (item.venue === 'entropy' || item.venue === 'xyz' || item.venue === 'entropy_scalp') && item.accountHash === identity.walletHash;
       }
       return item.venue === 'rh' && (item.l1Hash === identity.walletHash || (indexSet !== null && indexSet.has(item.accountHash)));
     };

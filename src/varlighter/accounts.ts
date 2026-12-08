@@ -456,7 +456,7 @@ export function parseLighterPnl(value: unknown): AccountPnlPoint[] {
 
 export async function fetchAccount(fetchImpl: FetchLike, signal: AbortSignal, venue: AccountVenue, accounts: DexAccounts): Promise<AccountSnapshot> {
   if (venue === 'entropy' || venue === 'xyz' || venue === 'entropy_scalp') {
-    const account = venue === 'entropy_scalp' ? accounts.entropy_scalp : accounts.entropy;
+    const account = venue === 'entropy_scalp' ? accounts.entropy_scalp : venue === 'xyz' ? (accounts.xyz ?? accounts.entropy) : accounts.entropy;
     if (!account) throw new Error('没有配置账户');
     const dex = venue === 'xyz' ? XYZ_ENDPOINTS.dex : ENTROPY_ENDPOINTS.dex;
     // 账户地址放在请求体里，不进地址栏。
@@ -558,7 +558,7 @@ function maxRawTs(list: readonly unknown[]): number | null {
 export async function fetchAccountHistory({ fetchImpl, signalFor, venue, accounts, now, marketNames, authToken }: FetchHistoryOptions): Promise<AccountHistorySnapshot> {
   const cutoff = now - ACCOUNT_HISTORY_WINDOW_MS;
   if (venue === 'entropy' || venue === 'xyz' || venue === 'entropy_scalp') {
-    const account = venue === 'entropy_scalp' ? accounts.entropy_scalp : accounts.entropy;
+    const account = venue === 'entropy_scalp' ? accounts.entropy_scalp : venue === 'xyz' ? (accounts.xyz ?? accounts.entropy) : accounts.entropy;
     if (!account) throw new Error('没有配置账户');
     const dex = venue === 'xyz' ? XYZ_ENDPOINTS.dex : ENTROPY_ENDPOINTS.dex;
     const fetchFills = async (): Promise<{ trades: AccountTrade[]; truncated: boolean }> => {

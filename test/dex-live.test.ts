@@ -3435,3 +3435,68 @@ test('v0.156.0 回归：closing(revert) 手动与并发升级不覆写 retryAt�
     h8.check();
   }
 });
+
+test('阶段 2：配置独立 xyz 账户后同池不误做 unifiedAccount 对半缩量且不跨地址 placeBatch', async t => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'dex-live-xyz-sep-'));
+  const store = openVarLighterStore(path.join(dir, 'varlighter.sqlite'));
+  t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+
+  const XYZ_ADDR = '0x00000000000000000000000000000000000000ef';
+  const XYZ_PK = '0x' + '33'.repeat(32);
+  const keys: LiveKeys = {
+    ...ALL_KEYS,
+    xyz: { address: XYZ_ADDR, privateKey: XYZ_PK },
+  };
+  const xyzLeg: LegInfo = {
+    venue: 'xyz', symbol: 'NVDA',
+    market: { venue: 'xyz', symbol: 'NVDA', name: 'NVDA', id: 21, coin: 'xyz:NVDA', growthMode: 'enabled', mark: 100, index: null, fundingHourly: 0, sizeDecimals: 2, priceDecimals: 2, minBase: 0.01, minQuote: 10, takerFeeBps: 0 },
+  };
+  const ioLeg = leg('entropy', 'NVDA', 3);
+  const xyzPair = pairOf(xyzLeg, ioLeg);
+  let batchCalls = 0;
+  const placed: LiveVenue[] = [];
+  const makeTrader = (venue: LiveVenue): VenueTrader => ({
+    async place(o) {
+      placed.push(venue);
+      return { kind: 'done', filledQty: o.qty, avgPrice: o.limit, note: 'filled' };
+    },
+    async placeBatch() {
+      batchCalls++;
+      return [];
+    },
+    async resolve() { return { kind: 'absent', reason: 'none' }; },
+  });
+  const live = createLiveTrader({
+    store,
+    stopped: () => false,
+    now: () => T0,
+    log: () => {},
+    keys: { read: () => ({ keys, problem: null }), view: () => ({ lighter: true, rh: true, entropy: true, xyz: true, entropy_scalp: false }), accounts: () => ({}), set() {}, remove() {} },
+    trader: venue => makeTrader(venue),
+    venueProblem: () => null,
+    verifyEntropy: async () => () => {},
+    pairOf: key => key === xyzPair.key ? xyzPair : undefined,
+    quote: info => info.venue === 'xyz' ? { bid: 100.29, ask: 100.31, at: T0, changedAt: T0 - 1_000 } : { bid: 99.99, ask: 100.01, at: T0, changedAt: T0 - 1_000 },
+    takerFeeBps: () => 0,
+    account: () => ({
+      at: T0,
+      snapshot: { collateral: 200, available: 100, accountMode: 'unifiedAccount', positions: [] },
+    }),
+    readAccount: async () => ({ collateral: 200, available: 100, accountMode: 'unifiedAccount', positions: [] }),
+    signalFor: () => new AbortController().signal,
+  });
+  live.update({ on: true, pairs: [xyzPair.key], limits: { perTradeUsd: 100, maxOpen: 2, dailyLossUsd: 50, slippageBps: 30 } }, key => key === xyzPair.key);
+  live.update({ exec: { ...LEGACY_EXEC, ...LEGACY_BRAKES, autoSizeByBalance: false } }, () => true);
+
+  // available=100 各账户：若误按同池对半缩量上限仅 50 将被拒；独立地址应允许开满 100 并拆为两笔 place（禁止跨地址 placeBatch）
+  assert.equal(live.blocker(xyzPair, 100), null);
+  const prepared = live.prepare(xyzPair, sig('a_rich', 100), sample(xyzPair.key, T0, 100.3, 100));
+  assert.equal(typeof prepared, 'function', typeof prepared === 'string' ? prepared : 'expected committer');
+  (prepared as () => void)();
+  await live.idle();
+  assert.equal(batchCalls, 0, '独立 xyz 与主 entropy 地址不同时绝不跨地址合并 placeBatch');
+  assert.deepEqual(placed.sort(), ['entropy', 'xyz']);
+  assert.equal(live.active().length, 1);
+  assert.equal(live.active()[0]!.a.accountHash, accountHashOf('xyz', { xyz: { address: XYZ_ADDR } }));
+  assert.equal(live.active()[0]!.b.accountHash, accountHashOf('entropy', { entropy: { address: ADDRESS } }));
+});

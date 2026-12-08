@@ -93,6 +93,8 @@ const buildArbConfigBounds = (
   maxPairNotionalUsd: config.maxPairNotionalUsd, maxClipsPerPair: config.maxClipsPerPair,
   clipStepBps: config.clipStepBps, maxFundingTiltBps: config.maxFundingTiltBps,
   minFloorUsd, openMode: config.openMode,
+  profile: config.profile ?? 'standard',
+  inventoryMode: config.inventoryMode ?? 'discrete',
 });
 
 /** 候选配对行内迷你入场阈值曲线或范围指示 */
@@ -205,7 +207,7 @@ function ArbFormulaBar({
       <div className="vl-arb-formula-head">
         <span className="vl-arb-formula-title">
           <Waves size={14} aria-hidden="true" />
-          参数合成能量拆解（基准 = max(成本底线, P90/95 统计 + 遥测惩罚) ± 资金费倾斜）
+          参数合成能量拆解（基准 = max(成本底线, {bd?.profile === 'thin_edge' ? 'P90/σ 薄边际统计' : 'P90/95 统计'} + 遥测惩罚) ± 资金费倾斜）
         </span>
         {bd ? (
           <span className="vl-arb-formula-badge">
@@ -252,7 +254,7 @@ function ArbFormulaBar({
             <div className="vl-arb-formula-labels">
               <span>统计 &amp; 惩罚 <b>{plain(seg.statTargetBps + seg.telemetryAdjBps)} bps</b></span>
               <span className="vl-arb-formula-parts">
-                <i className="dot stat" />P90/95 统计 {plain(seg.statTargetBps)}
+                <i className="dot stat" />{bd.profile === 'thin_edge' ? 'P90/σ 统计' : 'P90/95 统计'} {plain(seg.statTargetBps)}
                 <i className="dot tel" />遥测惩罚 +{plain(seg.telemetryAdjBps)}
                 <i className="dot imp" />1k 冲击 {bd.impact1kBps === null ? '—' : `${plain(bd.impact1kBps)} bps`}
               </span>

@@ -6,7 +6,7 @@ import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, w
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { addressOf } from '../src/aster/eip712.ts';
-import { LIVE_KEYS_FILE, LiveKeysError, accountHashOf, createLiveKeysStore, parseLiveKeys } from '../src/varlighter/livekeys.ts';
+import { LIVE_KEYS_FILE, LiveKeysError, accountHashOf, createLiveKeysStore, effectiveEntropyKey, entropyKey, keyVenueOf, parseLiveKeys } from '../src/varlighter/livekeys.ts';
 import { agentResponse } from './fixtures/dex-agent.ts';
 import { VarLighterError, createVarLighterEngine } from '../src/varlighter/engine.ts';
 import { localDexForward, varLighterViews } from '../src/dex/host.ts';
@@ -309,7 +309,7 @@ test('实盘凭据：Lighter 字段严格解析，API 密钥编号与账户编�
   // RH 上 157 保留，主网上可以用。
   assert.match(refusal(() => store.set('rh', lighter({ apiKeyIndex: 157 })), 'RH 157'), /Lighter RH 上 157 保留/);
   assert.match(refusal(() => store.set('rh', lighter({ apiKeyIndex: '157' })), 'RH "157"'), /157 保留/);
-  assert.deepEqual(store.view(), { lighter: false, rh: false, entropy: false, entropy_scalp: false }, '被拒的都没有写入');
+  assert.deepEqual(store.view(), { lighter: false, rh: false, entropy: false, xyz: false, entropy_scalp: false }, '被拒的都没有写入');
   store.set('lighter', lighter({ apiKeyIndex: 157 }));
   assert.equal(store.read().keys.lighter!.apiKeyIndex, 157);
   // 边界值与宽松写法：编号可以是数字文本，私钥可带 0x、大写、首尾空白，存下来统一成小写不带 0x。
@@ -334,7 +334,7 @@ test('实盘凭据：Entropy 字段严格解析，填主钱包私钥时拒绝', 
     ['主钱包私钥（私钥带 0x 大写）', entropy({ address: owner.toLowerCase(), privateKey: '0X' + ENTROPY_KEY.toUpperCase() }), /就是主账户的钱包私钥/],
   ];
   for (const [label, value, pattern] of bad) assert.match(refusal(() => store.set('entropy', value), label), pattern, label);
-  assert.deepEqual(store.view(), { lighter: false, rh: false, entropy: false, entropy_scalp: false });
+  assert.deepEqual(store.view(), { lighter: false, rh: false, entropy: false, xyz: false, entropy_scalp: false });
   store.set('entropy', { address: ` ${ADDRESS} `, privateKey: ` ${ENTROPY_KEY.toUpperCase()} ` });
   assert.deepEqual(store.read().keys.entropy, { address: ADDRESS.toLowerCase(), privateKey: '0x' + ENTROPY_KEY }, '地址统一小写，私钥统一成 0x 加小写');
   store.set('entropy', entropy({ privateKey: '0x' + ENTROPY_KEY }));
@@ -418,7 +418,7 @@ test('实盘凭据文件：整体解析拒绝未知版本、未知场所与坏�
 test('实盘凭据：录入与移除往返，文件 600，页面只看到布尔值，账户标识里没有私钥', t => {
   const dir = temp(t, 'dex-livekeys-c-'), file = path.join(dir, LIVE_KEYS_FILE);
   const store = createLiveKeysStore(dir);
-  assert.deepEqual([store.read(), store.view(), store.accounts(), existsSync(file)], [{ keys: {}, problem: null }, { lighter: false, rh: false, entropy: false, entropy_scalp: false }, {}, false]);
+  assert.deepEqual([store.read(), store.view(), store.accounts(), existsSync(file)], [{ keys: {}, problem: null }, { lighter: false, rh: false, entropy: false, xyz: false, entropy_scalp: false }, {}, false]);
   store.remove('lighter');
   assert.equal(existsSync(file), false, '本来就没有时移除不建文件');
 
@@ -430,7 +430,7 @@ test('实盘凭据：录入与移除往返，文件 600，页面只看到布尔�
   store.set('rh', lighter({ accountIndex: RH_ACCOUNT, apiKeyIndex: 9, privateKey: RH_KEY }));
   if (process.platform !== 'win32') assert.equal(statSync(file).mode & 0o777, 0o600, '覆盖后仍是 600');
   assert.deepEqual(readdirSync(dir), [LIVE_KEYS_FILE]);
-  assert.deepEqual(store.view(), { lighter: true, rh: true, entropy: true, entropy_scalp: false });
+  assert.deepEqual(store.view(), { lighter: true, rh: true, entropy: true, xyz: false, entropy_scalp: false });
   assert.ok(Object.values(store.view()).every(value => typeof value === 'boolean'), '页面只看到布尔值');
   assert.deepEqual(store.accounts(), { lighter: { accountIndex: ACCOUNT }, rh: { accountIndex: RH_ACCOUNT }, entropy: { address: ADDRESS.toLowerCase() } });
   noSecret(JSON.stringify(store.view()), 'view');
@@ -448,17 +448,17 @@ test('实盘凭据：录入与移除往返，文件 600，页面只看到布尔�
   assert.equal(readFileSync(file, 'utf8'), before);
 
   store.remove('rh');
-  assert.deepEqual(store.view(), { lighter: true, rh: false, entropy: true, entropy_scalp: false });
+  assert.deepEqual(store.view(), { lighter: true, rh: false, entropy: true, xyz: false, entropy_scalp: false });
   assert.ok(!readFileSync(file, 'utf8').includes(RH_KEY), '移除后文件里不再有这把私钥');
   store.remove('rh');
-  assert.deepEqual(store.view(), { lighter: true, rh: false, entropy: true, entropy_scalp: false }, '重复移除无害');
+  assert.deepEqual(store.view(), { lighter: true, rh: false, entropy: true, xyz: false, entropy_scalp: false }, '重复移除无害');
   store.remove('lighter');
   store.remove('entropy');
   assert.deepEqual([existsSync(file), readdirSync(dir), store.read()], [false, [], { keys: {}, problem: null }], '全部移除时删除文件');
   // 剥头皮专用 Entropy 账户与主交易 Entropy 账户各自独立计算 accountHash，互不影响。
   store.set('entropy', entropy());
   store.set('entropy_scalp', { address: SCALP_ADDRESS, privateKey: ENTROPY_KEY });
-  assert.deepEqual(store.view(), { lighter: false, rh: false, entropy: true, entropy_scalp: true });
+  assert.deepEqual(store.view(), { lighter: false, rh: false, entropy: true, xyz: false, entropy_scalp: true });
   assert.deepEqual(store.accounts(), { entropy: { address: ADDRESS.toLowerCase() }, entropy_scalp: { address: SCALP_ADDRESS.toLowerCase() } });
   assert.notEqual(accountHashOf('entropy', store.accounts()), accountHashOf('entropy_scalp', store.accounts()));
   assert.notEqual(accountHashOf('entropy', { entropy: { address: ADDRESS.toLowerCase() } }), accountHashOf('entropy_scalp', { entropy_scalp: { address: ADDRESS.toLowerCase() } }), '同地址不同用途的指纹前缀不同');
@@ -474,10 +474,10 @@ test('实盘凭据：文件被删除或在服务器上被换掉后，下一次�
   store.set('entropy', entropy());
   assert.equal(store.read().keys.lighter!.privateKey, LIGHTER_KEY);
   rmSync(file);
-  assert.deepEqual([store.read(), store.view(), store.accounts()], [{ keys: {}, problem: null }, { lighter: false, rh: false, entropy: false, entropy_scalp: false }, {}], '删除文件即吊销，不用缓存');
+  assert.deepEqual([store.read(), store.view(), store.accounts()], [{ keys: {}, problem: null }, { lighter: false, rh: false, entropy: false, xyz: false, entropy_scalp: false }, {}], '删除文件即吊销，不用缓存');
   // 换成只有 RH 的文件（内容长度不同）：读到新的，不沿用旧缓存。
   writeFileSync(file, JSON.stringify({ version: 1, rh: lighter({ accountIndex: RH_ACCOUNT, privateKey: RH_KEY }) }) + '\n');
-  assert.deepEqual([store.view(), store.read().keys.rh?.privateKey, store.read().keys.lighter], [{ lighter: false, rh: true, entropy: false, entropy_scalp: false }, RH_KEY, undefined]);
+  assert.deepEqual([store.view(), store.read().keys.rh?.privateKey, store.read().keys.lighter], [{ lighter: false, rh: true, entropy: false, xyz: false, entropy_scalp: false }, RH_KEY, undefined]);
 });
 
 test('实盘凭据：文件读不懂时不使用、说明原因，录入与移除都拒绝且不动文件；报错不带私钥', t => {
@@ -502,7 +502,7 @@ test('实盘凭据：文件读不懂时不使用、说明原因，录入与移�
     assert.match(read.problem!, /^实盘凭据文件读不懂，未使用：/, label);
     assert.match(read.problem!, pattern, label);
     noSecret(read.problem!, `${label} 的原因`);
-    assert.deepEqual([store.view(), store.accounts()], [{ lighter: false, rh: false, entropy: false, entropy_scalp: false }, {}], label);
+    assert.deepEqual([store.view(), store.accounts()], [{ lighter: false, rh: false, entropy: false, xyz: false, entropy_scalp: false }, {}], label);
     assert.match(refusal(() => store.set('rh', lighter({ privateKey: RH_KEY })), `${label} 时录入`), /请先在服务器上删除 live-keys\.json 再重新录入/);
     assert.match(refusal(() => store.remove('lighter'), `${label} 时移除`), /请先在服务器上删除 live-keys\.json/);
     assert.equal(readFileSync(file, 'utf8'), content, `${label}：被拒的改动不动文件`);
@@ -512,7 +512,7 @@ test('实盘凭据：文件读不懂时不使用、说明原因，录入与移�
   rmSync(file);
   assert.deepEqual(store.read(), { keys: {}, problem: null });
   store.set('rh', lighter({ privateKey: RH_KEY }));
-  assert.deepEqual(store.view(), { lighter: false, rh: true, entropy: false, entropy_scalp: false });
+  assert.deepEqual(store.view(), { lighter: false, rh: true, entropy: false, xyz: false, entropy_scalp: false });
   // 路径是目录（不是普通文件）时当作没有。
   rmSync(file);
   const odd = temp(t, 'dex-livekeys-f-');
@@ -554,4 +554,70 @@ test('实盘接口：场所有实盘持仓时只能给同一个账户换密钥�
   assert.equal(engine.views.state().trading.open, 1);
   assert.ok(engine.views.live().events.some(item => item.message === '实盘开仓：测试'));
   noSecret(JSON.stringify(engine.views.live()), 'live view');
+});
+
+test('阶段 2：xyz 可选独立/子账户凭据回退复用、同址拒绝 400 与持仓占用保护 409', async t => {
+  const dir = temp(t, 'dex-livekeys-xyz-');
+  const store = createLiveKeysStore(dir);
+  const MAIN_ADDR = '0x00000000000000000000000000000000000000ab';
+  const XYZ_ADDR = '0x00000000000000000000000000000000000000ef';
+  const MASTER_ADDR = '0x0000000000000000000000000000000000000099';
+  const PK1 = '0x' + '11'.repeat(32);
+  const PK2 = '0x' + '33'.repeat(32);
+  store.set('entropy', { address: MAIN_ADDR, privateKey: PK1 });
+
+  // 未配置 xyz 时回退复用主 entropy（保留 xyz 用途前缀隔离账户指纹）
+  assert.equal(keyVenueOf('xyz', store.read().keys), 'entropy');
+  assert.equal(effectiveEntropyKey('xyz', store.read().keys)?.address, MAIN_ADDR);
+  const fallbackXyzHash = accountHashOf('xyz', store.accounts());
+  assert.ok(fallbackXyzHash);
+  assert.notEqual(fallbackXyzHash, accountHashOf('entropy', store.accounts()));
+
+  // 可单独解析并持久化可选 xyz（含 master 子账户）
+  const subKey = entropyKey({ address: XYZ_ADDR, privateKey: PK2, master: ` ${MASTER_ADDR} ` }, 'xyz');
+  assert.deepEqual(subKey, { address: XYZ_ADDR, privateKey: PK2, master: MASTER_ADDR });
+  store.set('xyz', subKey);
+  assert.equal(keyVenueOf('xyz', store.read().keys), 'xyz');
+  assert.equal(effectiveEntropyKey('xyz', store.read().keys)?.address, XYZ_ADDR);
+  assert.notEqual(accountHashOf('xyz', store.accounts()), fallbackXyzHash);
+  assert.notEqual(accountHashOf('xyz', store.accounts()), accountHashOf('entropy', store.accounts()));
+  assert.equal(store.view().xyz, true);
+
+  // 引擎层校验：同址返回 400；xyz 有活跃持仓时变更/移除返回 409 且不修改凭据文件
+  const db = openVarLighterStore(path.join(dir, 'varlighter.sqlite'));
+  db.saveLive({
+    id: 'xyz-active-1', symbol: 'xyz:NVDA|entropy:NVDA', direction: 'a_rich', ratio: 1, state: 'open', step: 'settle',
+    openedAt: 1000, updatedAt: 1000, closedAt: null,
+    a: { venue: 'xyz', accountHash: accountHashOf('xyz', store.accounts())!, symbol: 'xyz:NVDA', side: 'sell', qty: 1, entryQuote: 180, exitQty: 0, exitQuote: 0, feesUsd: 0, estimated: false },
+    b: { venue: 'entropy', accountHash: accountHashOf('entropy', store.accounts())!, symbol: 'io:NVDA', side: 'buy', qty: 1, entryQuote: 180, exitQty: 0, exitQuote: 0, feesUsd: 0, estimated: false },
+    plan: { qty: 1, limit: 180 }, pending: null, tries: 0, retryAt: 0, closeReason: null, singleLeg: false, netUsd: null, note: '',
+  });
+  const engine = createVarLighterEngine({
+    store: db, liveKeys: store, now: () => 20_000, signerProblem: () => null,
+    connect: () => ({ readyState: 0, onopen: null, onmessage: null, onclose: null, onerror: null, send() {}, close() {} }),
+    fetchImpl: async (_url, init) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as { type?: string; user?: string };
+      if (body.type === 'userRole' && body.user === XYZ_ADDR) return new Response(JSON.stringify({ role: 'subAccount', data: { master: MASTER_ADDR } }));
+      if (body.type === 'userRole') return new Response(JSON.stringify({ role: 'agent', data: { user: MASTER_ADDR } }));
+      if (body.type === 'extraAgents') return new Response(JSON.stringify([{ address: addressOf(PK2), name: 'offline', validUntil: 4_102_444_800_000 }]));
+      return agentResponse(body.type, MAIN_ADDR) ?? new Response('{}', { status: 200 });
+    },
+    traders: () => { throw new Error('不该下单'); },
+  });
+  try {
+    const file = path.join(dir, LIVE_KEYS_FILE), before = readFileSync(file, 'utf8');
+    const expectErrStatus = async (fn: () => unknown, want: number) => {
+      try { await fn(); assert.fail(`期望抛错 status=${want}`); } catch (err) {
+        assert.ok(err instanceof VarLighterError);
+        assert.equal(err.status, want);
+      }
+    };
+    await expectErrStatus(() => engine.views.liveKeys({ venue: 'xyz', address: MAIN_ADDR.toUpperCase().replace('0X', '0x'), privateKey: PK2 }), 400);
+    await expectErrStatus(() => engine.views.liveKeys({ venue: 'entropy', address: XYZ_ADDR, privateKey: PK1 }), 400);
+    await expectErrStatus(() => engine.views.liveKeys({ venue: 'xyz', address: '0x00000000000000000000000000000000000000cd', privateKey: PK2 }), 409);
+    await expectErrStatus(() => engine.views.liveKeysRemove({ venue: 'xyz' }), 409);
+    assert.equal(readFileSync(file, 'utf8'), before, '被拒操作不改写 live-keys.json');
+  } finally {
+    engine.close();
+  }
 });

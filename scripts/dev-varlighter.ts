@@ -183,7 +183,7 @@ const now = Date.now();
   store.addSamples([gone]);
   const settings: Settings = {
     revision: 1, global, symbols: { ...symbols, [gone.symbol]: { ...DEFAULT_SYMBOL, enabled: true } }, confirmed: ['xyz:NVDA|entropy:NVDA'],
-    combos: ['var|rh', 'var|lighter', 'var|entropy', 'rh|entropy', 'lighter|entropy', 'xyz|entropy'], pairs: [{ a: { venue: 'rh', symbol: 'ETH' }, b: { venue: 'lighter', symbol: 'ETH' }, ratio: 1, kind: 'crypto', note: '预览：两条行情流' }],
+    combos: ['var|rh', 'var|lighter', 'var|entropy', 'rh|lighter', 'rh|entropy', 'lighter|entropy', 'xyz|entropy', 'lighter|xyz', 'rh|xyz'], pairs: [{ a: { venue: 'rh', symbol: 'ETH' }, b: { venue: 'lighter', symbol: 'ETH' }, ratio: 1, kind: 'crypto', note: '预览：两条行情流' }],
     auto: ['lighter:NVDA|entropy:NVDA'],
   };
   store.setState(SETTINGS_KEY, settings, now);
@@ -1363,18 +1363,23 @@ const previewLiveKeys: LiveKeysStore = {
     lighter: Boolean(previewKeysState.lighter),
     rh: Boolean(previewKeysState.rh),
     entropy: Boolean(previewKeysState.entropy),
+    xyz: Boolean(previewKeysState.xyz),
     entropy_scalp: Boolean(previewKeysState.entropy_scalp),
   }),
   accounts: () => ({
     ...(previewKeysState.lighter ? { lighter: { accountIndex: previewKeysState.lighter.accountIndex } } : {}),
     ...(previewKeysState.rh ? { rh: { accountIndex: previewKeysState.rh.accountIndex } } : {}),
     ...(previewKeysState.entropy ? { entropy: { address: previewKeysState.entropy.address } } : {}),
+    ...(previewKeysState.xyz ? { xyz: { address: previewKeysState.xyz.address } } : {}),
     ...(previewKeysState.entropy_scalp ? { entropy_scalp: { address: previewKeysState.entropy_scalp.address } } : {}),
   }),
   set: (venue, value) => {
     if (!value || typeof value !== 'object') throw new LiveKeysError('预览凭据无效');
-    if (venue === 'entropy' || venue === 'entropy_scalp') previewKeysState[venue] = { ...previewKeysState[venue]! };
-    else previewKeysState[venue] = { ...previewKeysState[venue]! };
+    if (venue === 'entropy' || venue === 'xyz' || venue === 'entropy_scalp') {
+      if (previewKeysState[venue]) previewKeysState[venue] = { ...previewKeysState[venue]! };
+    } else if (previewKeysState[venue]) {
+      previewKeysState[venue] = { ...previewKeysState[venue]! };
+    }
   },
   remove: venue => { delete previewKeysState[venue]; },
 };

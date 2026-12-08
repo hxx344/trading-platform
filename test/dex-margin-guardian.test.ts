@@ -1,0 +1,338 @@
+// 跨所保证金率自动减仓 Guardian 单测（docs/dexspread.md 第 67.2 节）：
+// 覆盖 usagePct 计算与限幅、xyz/entropy 同址去重与独立分离、>= triggerPct 拦新开仓 + 选最大名义 open 切片 reduceOnly 减仓、
+// L091 减仓前强制重读快照与过期/失败 fail-closed 不盲平仓、<= recoverPct 滞回恢复、L084 独立于 revertMinNetBps、L206 定时器清理及 engine 端到端。
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import path from 'node:path';
+import { makeTempDir, removeTempDir } from './helpers/temp-dir.ts';
+import { addressOf } from '../src/aster/eip712.ts';
+import { READ_TOKEN_MAX_BYTES, readTokenAllows } from '../src/read-token.ts';
+import { DEFAULT_ARB_CONFIG, readArbConfig } from '../src/varlighter/arb-adaptive.ts';
+import { createVarLighterEngine } from '../src/varlighter/engine.ts';
+import type { SocketLike } from '../src/varlighter/feeds.ts';
+import { DEFAULT_LIVE_EXEC, DEFAULT_LIVE_SETTINGS, LIVE_EXEC_KEY, LIVE_SETTINGS_KEY, type LivePosition } from '../src/varlighter/live.ts';
+import { createLiveKeysStore, accountHashOf, type LiveKeys } from '../src/varlighter/livekeys.ts';
+import {
+  computeMarginUsagePct,
+  createMarginGuardian,
+  pickGuardianUnwindClip,
+  resolveGuardianPools,
+  startMarginGuardianTimer,
+} from '../src/varlighter/margin-guardian.ts';
+import { hyperliquidCoinOf, isHyperliquidVenue, pairKey, type LiveVenue, type MarketSpec } from '../src/varlighter/model.ts';
+import { openVarLighterStore } from '../src/varlighter/store.ts';
+import { ARB_CONFIG_KEY } from '../src/varlighter/arb-adaptive.ts';
+import { agentResponse } from './fixtures/dex-agent.ts';
+
+const T0 = Date.parse('2026-12-01T15:00:00Z');
+const MAIN_ADDR = '0x1111111111111111111111111111111111111111';
+const XYZ_ADDR = '0x3333333333333333333333333333333333333333';
+const AGENT_PK = '0x' + '22'.repeat(32);
+
+function makePos(id: string, symbol: string, aVenue: LiveVenue, bVenue: LiveVenue, notionalUsd: number, openedAt = T0, state: LivePosition['state'] = 'open'): LivePosition {
+  const [rawA, rawB] = symbol.split('|');
+  const aSym = rawA?.split(':')[1] ?? 'NVDA';
+  const bSym = rawB?.split(':')[1] ?? aSym;
+  return {
+    id,
+    symbol,
+    direction: 'a_rich',
+    ratio: 1,
+    state,
+    step: 'settle',
+    openedAt,
+    updatedAt: openedAt,
+    closedAt: null,
+    a: { venue: aVenue, accountHash: 'ah', symbol: aSym, side: 'sell', qty: notionalUsd / 100, entryQuote: notionalUsd, exitQty: 0, exitQuote: 0, feesUsd: 0, estimated: false },
+    b: { venue: bVenue, accountHash: 'bh', symbol: bSym, side: 'buy', qty: notionalUsd / 100, entryQuote: notionalUsd, exitQty: 0, exitQuote: 0, feesUsd: 0, estimated: false },
+    plan: { qty: notionalUsd / 100, limit: 100 },
+    pending: null,
+    tries: 0,
+    retryAt: 0,
+    closeReason: null,
+    singleLeg: false,
+    netUsd: null,
+    note: '',
+    strategy: { settingsRevision: 1, entrySpread: 15, entryBaseline: 0, entryRegime: 'rth', aFeeBps: 0.2, bFeeBps: 0.2, estimated: false, arb: true, notionalUsd },
+  };
+}
+
+test('Margin Guardian 纯函数：使用率口径、同址/独立池去重与最大名义切片选择', () => {
+  // marginUsed 优先；缺省时回退 equity - available；equity <= 0 返回 null；夹紧 [0, 100]
+  assert.equal(computeMarginUsagePct({ equity: 1000, collateral: 1000, available: 200, marginUsed: 750 }).usagePct, 75);
+  assert.equal(computeMarginUsagePct({ equity: 1000, collateral: 1000, available: 220, marginUsed: null }).usagePct, 78);
+  assert.equal(computeMarginUsagePct({ equity: 0, collateral: 0, available: 0, marginUsed: 0 }).usagePct, null);
+  assert.equal(computeMarginUsagePct({ equity: 100, collateral: 100, available: -50, marginUsed: 150 }).usagePct, 100);
+
+  // 同址合并去重 vs 独立 xyz 分离
+  const sharedPools = resolveGuardianPools({ lighter: { accountIndex: 1 }, entropy: { address: MAIN_ADDR } }, ['lighter', 'entropy', 'xyz']);
+  assert.equal(sharedPools.length, 2);
+  const hlPool = sharedPools.find(p => p.venues.includes('entropy'))!;
+  assert.deepEqual(hlPool.venues, ['entropy', 'xyz']);
+
+  const separatePools = resolveGuardianPools({ entropy: { address: MAIN_ADDR }, xyz: { address: XYZ_ADDR } }, ['entropy', 'xyz']);
+  assert.equal(separatePools.length, 2);
+  assert.deepEqual(separatePools.map(p => p.venues), [['entropy'], ['xyz']]);
+
+  // 从 open 状态中选名义额最大的一笔（跳过 closing / opening）
+  const pSmall = makePos('p1', 'lighter:NVDA|entropy:NVDA', 'lighter', 'entropy', 300, T0);
+  const pClosingBig = makePos('p2', 'lighter:AAPL|entropy:AAPL', 'lighter', 'entropy', 1200, T0, 'closing');
+  const pLarge = makePos('p3', 'lighter:TSLA|entropy:TSLA', 'lighter', 'entropy', 800, T0 + 1000);
+  const picked = pickGuardianUnwindClip([pSmall, pClosingBig, pLarge], ['entropy', 'xyz']);
+  assert.equal(picked?.id, 'p3');
+});
+
+test('Margin Guardian 状态机：L091 强制先刷新再减仓、过期/失败不盲平仓、滞回恢复与 L206 定时器清理', async () => {
+  let clock = T0;
+  let refreshCount = 0;
+  let refreshMode: 'ok' | 'throw' | 'stale_ts' = 'ok';
+  let entSnap = { collateral: 1000, available: 200, equity: 1000, marginUsed: 800, positions: [] as never[] };
+  let entReadAt = T0;
+  let positions: LivePosition[] = [
+    makePos('c1', 'lighter:NVDA|entropy:NVDA', 'lighter', 'entropy', 400, T0),
+    makePos('c2', 'lighter:TSLA|xyz:TSLA', 'lighter', 'xyz', 900, T0 + 100),
+  ];
+  const closedCalls: { id: string; reason: string; at: number }[] = [];
+
+  const cfg = readArbConfig({ enabled: true, guardianEnabled: true, guardianTriggerPct: 75, guardianRecoverPct: 65, guardianIntervalSec: 30 });
+  const guardian = createMarginGuardian({
+    now: () => clock,
+    maxAgeMs: 180_000,
+    activeVenues: () => ['lighter', 'entropy', 'xyz'],
+    accounts: () => ({ lighter: { accountIndex: 1 }, entropy: { address: MAIN_ADDR } }),
+    readAccount: venue => venue === 'lighter'
+      ? { at: clock, snapshot: { collateral: 1000, available: 800, equity: 1000, marginUsed: 200, positions: [] }, error: null }
+      : { at: entReadAt, snapshot: entSnap, error: null },
+    refreshAccounts: async () => {
+      refreshCount++;
+      if (refreshMode === 'throw') throw new Error('network error');
+      if (refreshMode === 'ok') entReadAt = clock;
+    },
+    openPositions: () => positions,
+    requestClosePosition: (id, reason, at) => {
+      closedCalls.push({ id, reason, at });
+      positions = positions.filter(p => p.id !== id);
+      return true;
+    },
+  });
+
+  // 1) L091：快照过期未更新且 refresh 未刷新出新鲜快照 -> stale，拦截新开仓但不盲平仓
+  refreshMode = 'stale_ts';
+  entReadAt = T0 - 200_000;
+  const staleView = await guardian.runCycle(cfg, new AbortController().signal);
+  assert.equal(refreshCount, 1);
+  assert.equal(closedCalls.length, 0, '快照过期不得盲平仓');
+  assert.match(guardian.blockReason(cfg, 'entropy') ?? '', /过期/);
+  assert.match(guardian.blockReason(cfg, 'xyz') ?? '', /同池|过期/);
+  assert.equal(staleView.activeVenues.find(v => v.venue === 'entropy')?.status, 'stale');
+
+  // 2) refresh 抛出异常 -> fail-closed 拦新开仓但不平仓
+  clock += 30_000;
+  refreshMode = 'throw';
+  await guardian.runCycle(cfg, new AbortController().signal);
+  assert.equal(refreshCount, 2);
+  assert.equal(closedCalls.length, 0, '拉取失败不得盲平仓');
+  assert.ok(guardian.blockReason(cfg, 'entropy'));
+
+  // 3) 恢复刷新且使用率 80% >= 75% -> 触发并选最大名义额 c2 (900 USD) 发起 reduceOnly 平仓
+  clock += 30_000;
+  refreshMode = 'ok';
+  const triggeredView = await guardian.runCycle(cfg, new AbortController().signal);
+  assert.equal(refreshCount, 3);
+  assert.deepEqual(closedCalls, [{ id: 'c2', reason: 'margin_guardian', at: clock }]);
+  assert.ok(triggeredView.blockedVenues.includes('entropy') && triggeredView.blockedVenues.includes('xyz'));
+
+  // 4) 使用率降至 70%（介于 recover 65% 与 trigger 75% 之间）-> 滞回期间仍维持拦截且继续减剩余 c1
+  clock += 30_000;
+  entSnap = { collateral: 1000, available: 300, equity: 1000, marginUsed: 700, positions: [] };
+  await guardian.runCycle(cfg, new AbortController().signal);
+  assert.equal(closedCalls.length, 2);
+  assert.equal(closedCalls[1]!.id, 'c1');
+  assert.ok(guardian.blockReason(cfg, 'entropy'), '70% > recoverPct 65% 仍维持拦截');
+
+  // 5) 使用率降至 64% (<= 65%) -> 解除拦截并记录恢复审计事件
+  clock += 30_000;
+  entSnap = { collateral: 1000, available: 360, equity: 1000, marginUsed: 640, positions: [] };
+  const recView = await guardian.runCycle(cfg, new AbortController().signal);
+  assert.equal(guardian.blockReason(cfg, 'entropy'), null);
+  assert.equal(guardian.blockReason(cfg, 'xyz'), null);
+  assert.ok(recView.recentEvents.some(e => e.kind === 'recovered'));
+
+  // 6) L206 定时器在 stopSignal 中止时立即停止，无泄漏回调
+  const ctrl = new AbortController();
+  let ticks = 0;
+  startMarginGuardianTimer({
+    signal: ctrl.signal,
+    intervalMs: () => 20,
+    onTick: () => { ticks++; },
+  });
+  ctrl.abort();
+  await new Promise(resolve => setTimeout(resolve, 60));
+  assert.equal(ticks, 0);
+});
+
+test('Engine 端到端 Margin Guardian：>=75% 拦截新开仓 + 选最大切片宽滑点减仓（跳过 revertMinNetBps）+ 只读视图兼容', async t => {
+  const dir = makeTempDir('dex-guardian-e2e-');
+  const store = openVarLighterStore(path.join(dir, 'varlighter.sqlite'));
+  const keys = createLiveKeysStore(dir);
+
+  const allKeys: LiveKeys = {
+    lighter: { accountIndex: 101, apiKeyIndex: 4, privateKey: 'aa'.repeat(40) },
+    entropy: { address: MAIN_ADDR, privateKey: AGENT_PK },
+  };
+  keys.set('lighter', allKeys.lighter);
+  keys.set('entropy', allKeys.entropy);
+
+  let clock = T0;
+  let entMarginUsed = 1000;
+  let forceEntFail = false;
+  let openShouldFail = false;
+  const placedOrders: { venue: LiveVenue; symbol: string; reduceOnly: boolean; limit: number }[] = [];
+
+  const mkSpec = (venue: LiveVenue, symbol: string, id: number): MarketSpec => ({
+    venue, symbol, name: symbol, id, mark: 100, index: 100, fundingHourly: 0,
+    sizeDecimals: 2, priceDecimals: 2, minBase: 0.01, minQuote: 10, takerFeeBps: venue === 'lighter' ? 0 : 0.9,
+    ...(isHyperliquidVenue(venue) && { coin: hyperliquidCoinOf(venue, symbol), growthMode: 'enabled', deployerFeeScale: 1 }),
+  });
+
+  store.setState(LIVE_SETTINGS_KEY, {
+    ...DEFAULT_LIVE_SETTINGS,
+    on: true,
+    pairs: ['lighter:NVDA|entropy:NVDA', 'lighter:AAPL|entropy:AAPL', 'lighter:MSFT|entropy:MSFT'],
+    limits: { ...DEFAULT_LIVE_SETTINGS.limits, perTradeUsd: 1000, maxOpen: 10, slippageBps: 40 },
+  }, clock);
+  // 设很高的保利阈值，证明 Guardian 平仓（closeReason: margin_guardian）遵守 L084 不被 revertMinNetBps 拦住
+  store.setState(LIVE_EXEC_KEY, { ...DEFAULT_LIVE_EXEC, revertMinNetBps: 50 }, clock);
+  store.setState(ARB_CONFIG_KEY, {
+    ...DEFAULT_ARB_CONFIG,
+    enabled: true,
+    pairs: ['lighter:NVDA|entropy:NVDA', 'lighter:AAPL|entropy:AAPL', 'lighter:MSFT|entropy:MSFT'],
+    guardianEnabled: true,
+    guardianTriggerPct: 75,
+    guardianRecoverPct: 65,
+    guardianIntervalSec: 30,
+  }, clock);
+
+  const posSmall = makePos('pos-small', 'lighter:NVDA|entropy:NVDA', 'lighter', 'entropy', 200, T0);
+  posSmall.a.accountHash = accountHashOf('lighter', keys.accounts())!;
+  posSmall.b.accountHash = accountHashOf('entropy', keys.accounts())!;
+  const posLarge = makePos('pos-large', 'lighter:AAPL|entropy:AAPL', 'lighter', 'entropy', 700, T0 + 1000);
+  posLarge.a.accountHash = accountHashOf('lighter', keys.accounts())!;
+  posLarge.b.accountHash = accountHashOf('entropy', keys.accounts())!;
+  store.saveLive(posSmall);
+  store.saveLive(posLarge);
+
+  const sockets = new Map<string, SocketLike>();
+  const silent = (): SocketLike => {
+    const s: SocketLike = { readyState: 1, onopen: null, onmessage: null, onclose: null, onerror: null, send() {}, close() { s.readyState = 3; } };
+    return s;
+  };
+  const connectMock = (url: string) => {
+    const sock = silent();
+    if (url.includes('zklighter')) sockets.set('lighter', sock);
+    else if (url.includes('hyperliquid')) sockets.set('entropy', sock);
+    queueMicrotask(() => sock.onopen?.(undefined as unknown as Event));
+    return sock;
+  };
+
+  const fetchImpl = (async (input: string | URL, init?: RequestInit) => {
+    const url = String(input);
+    const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : null;
+    if (url.includes('zklighter') && url.includes('orderBook')) {
+      return Response.json({ code: 200, order_book_details: [{ symbol: 'NVDA', market_id: 1, supported_size_decimals: 2, supported_price_decimals: 2, min_base_amount: '0.01', min_quote_amount: '10', market_type: 'perp', status: 'active' }, { symbol: 'AAPL', market_id: 2, supported_size_decimals: 2, supported_price_decimals: 2, min_base_amount: '0.01', min_quote_amount: '10', market_type: 'perp', status: 'active' }, { symbol: 'MSFT', market_id: 9, supported_size_decimals: 2, supported_price_decimals: 2, min_base_amount: '0.01', min_quote_amount: '10', market_type: 'perp', status: 'active' }] });
+    }
+    if (url.includes('zklighter') && url.includes('/account')) {
+      return Response.json({ code: 200, total: 1, accounts: [{ code: 0, account_index: 101, index: 101, l1_address: '0x1', available_balance: '8000', collateral: '10000', positions: [{ market_id: 1, symbol: 'NVDA', sign: -1, position: '2', position_value: '200' }, { market_id: 2, symbol: 'AAPL', sign: -1, position: '7', position_value: '700' }] }] });
+    }
+    if (body?.type === 'metaAndAssetCtxs') {
+      return Response.json([{ universe: [{ name: 'io:NVDA', szDecimals: 2, growthMode: 'enabled' }, { name: 'io:AAPL', szDecimals: 2, growthMode: 'enabled' }, { name: 'io:MSFT', szDecimals: 2, growthMode: 'enabled' }], collateralToken: 0 }, [{ markPx: '100', oraclePx: '100', funding: '0' }, { markPx: '100', oraclePx: '100', funding: '0' }, { markPx: '100', oraclePx: '100', funding: '0' }]]);
+    }
+    if (body?.type === 'userAbstraction') return Response.json('unifiedAccount');
+    if (body?.type === 'spotClearinghouseState') {
+      if (forceEntFail) throw new Error('hl rpc down');
+      return Response.json({ balances: [{ coin: 'USDC', token: 0, total: '10000', hold: String(entMarginUsed) }] });
+    }
+    if (body?.type === 'clearinghouseState') {
+      if (forceEntFail) throw new Error('hl rpc down');
+      return Response.json({
+        marginSummary: { accountValue: '10000', totalMarginUsed: String(entMarginUsed) },
+        withdrawable: String(10000 - entMarginUsed),
+        assetPositions: [{ type: 'oneWay', position: { coin: 'io:NVDA', szi: '2', positionValue: '200' } }, { type: 'oneWay', position: { coin: 'io:AAPL', szi: '7', positionValue: '700' } }],
+      });
+    }
+    return agentResponse(body?.type, MAIN_ADDR, addressOf(AGENT_PK)) ?? Response.json({});
+  }) as unknown as typeof fetch;
+
+  const engine = createVarLighterEngine({
+    store,
+    liveKeys: keys,
+    now: () => clock,
+    fetchImpl,
+    connect: connectMock,
+    signerProblem: () => null,
+    traders: venue => ({
+      async place(order) {
+        placedOrders.push({ venue, symbol: order.market.symbol, reduceOnly: order.reduceOnly, limit: order.limit });
+        if (!order.reduceOnly && openShouldFail) return { kind: 'done', filledQty: 0, avgPrice: null, note: 'mock fail' };
+        return { kind: 'done', filledQty: order.qty, avgPrice: order.limit, note: 'filled' };
+      },
+      async resolve() { return { kind: 'absent', reason: 'none' }; },
+    }),
+  });
+  t.after(() => { engine.close(); removeTempDir(dir); });
+
+  await engine.refreshCatalog(new AbortController().signal, 'lighter');
+  await engine.refreshCatalog(new AbortController().signal, 'entropy');
+  engine.startStreams();
+  await new Promise(resolve => setImmediate(resolve));
+
+  const pushBook = (venue: 'lighter' | 'entropy', marketId: number, symbol: string, bid: number, ask: number) => {
+    const s = sockets.get(venue);
+    if (!s?.onmessage) return;
+    if (venue === 'lighter') {
+      s.onmessage({ data: JSON.stringify({ type: 'subscribed/market_stats', channel: 'market_stats:all', market_stats: { [String(marketId)]: { market_id: marketId, best_bid_price: String(bid), best_ask_price: String(ask), mark_price: '100', index_price: '100', current_funding_rate: '0' } } }) });
+      s.onmessage({ data: JSON.stringify({ type: 'subscribed/order_book', channel: `order_book:${marketId}`, order_book: { bids: [{ price: String(bid), size: '50' }], asks: [{ price: String(ask), size: '50' }] } }) });
+    } else {
+      s.onmessage({ data: JSON.stringify({ channel: 'l2Book', data: { coin: `io:${symbol}`, levels: [[{ px: String(bid), sz: '50' }], [{ px: String(ask), sz: '50' }]], time: clock } }) });
+    }
+  };
+  pushBook('lighter', 1, 'NVDA', 99.9, 100.1);
+  pushBook('lighter', 2, 'AAPL', 99.9, 100.1);
+  pushBook('entropy', 1, 'NVDA', 99.9, 100.1);
+  pushBook('entropy', 2, 'AAPL', 99.9, 100.1);
+
+  // 拉高 Entropy 保证金使用率至 80%（>=75%）
+  entMarginUsed = 8000;
+  const gView = await engine.guardianTick();
+  assert.ok(gView.blockedVenues.includes('entropy'));
+  assert.ok(engine.liveAlerts().some(a => a.key.startsWith('guardian:triggered:')));
+
+  await engine.live()!.idle();
+  // pos-large (700) 应已被减仓平掉，pos-small (200) 仍在；且只发出了 reduceOnly 单
+  const remainingIds = engine.live()!.active().map(p => p.id);
+  assert.deepEqual(remainingIds, ['pos-small'], `remaining=${JSON.stringify(engine.live()!.active().map(p => ({ id: p.id, state: p.state, note: p.note })))}`);
+  assert.ok(placedOrders.some(o => o.symbol === 'AAPL' && o.reduceOnly), 'pos-large 已发起 reduceOnly 减仓');
+  assert.equal(store.liveClosed(5)[0]?.closeReason, 'margin_guardian');
+
+  // 新开仓检查应被 Guardian 拦截（fail-closed）
+  const ms = mkSpec('lighter', 'MSFT', 9);
+  const block = engine.live()!.blocker(
+    { key: pairKey({ venue: 'lighter', symbol: 'MSFT' }, { venue: 'entropy', symbol: 'MSFT' }), a: { venue: 'lighter', symbol: 'MSFT', market: ms }, b: { venue: 'entropy', symbol: 'MSFT', market: mkSpec('entropy', 'MSFT', 9) }, ratio: 1, symbol: 'MSFT', name: 'MSFT', kind: 'equity', identity: 'verified', gapBps: 0, custom: false, note: '' },
+    200,
+  );
+  assert.match(block?.reason ?? '', /保证金守卫触发/);
+
+  // 强制造假拉取失败：转入 stale，仍拦截新开仓但不再平 pos-small
+  clock += 30_000;
+  forceEntFail = true;
+  const staleRes = await engine.guardianTick();
+  await engine.live()!.idle();
+  assert.equal(staleRes.activeVenues.find(v => v.venue === 'entropy')?.status, 'stale');
+  assert.deepEqual(engine.live()!.active().map(p => p.id), ['pos-small'], '快照失败不得盲平 pos-small');
+
+  // 验证 GET /api/varlighter/arb 只读载荷与 read-token 兼容
+  const arbPayload = engine.views.arb();
+  assert.ok(arbPayload.guardian && arbPayload.guardian.enabled === true);
+  assert.equal(readTokenAllows(new URL('http://localhost/api/varlighter/arb')), true);
+  assert.ok(Buffer.byteLength(JSON.stringify(arbPayload), 'utf8') < READ_TOKEN_MAX_BYTES * 0.5);
+});

@@ -155,8 +155,15 @@ export interface ClosedTrade extends Position {
   exitVarSource?: VarPriceSource;
   /** 资金费估算（美元），只作参考，不计入 netUsd。 */ fundingUsd: number | null;
 }
-export type CloseReason = 'revert' | 'stop' | 'timeout' | 'manual';
-export const CLOSE_REASON_NAMES: Record<CloseReason, string> = { revert: '回归平仓', stop: '止损', timeout: '超时平仓', manual: '手动平仓' };
+export type CloseReason = 'revert' | 'stop' | 'timeout' | 'manual' | 'rolling_unwind' | 'margin_guardian';
+export const CLOSE_REASON_NAMES: Record<CloseReason, string> = {
+  revert: '回归平仓',
+  stop: '止损',
+  timeout: '超时平仓',
+  manual: '手动平仓',
+  rolling_unwind: '反向滚动减仓',
+  margin_guardian: '保证金减仓',
+};
 
 export type Decision =
   | { kind: 'open'; direction: Direction; spread: Spread; deviation: number }

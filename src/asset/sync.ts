@@ -665,7 +665,7 @@ export async function refresh(ctx: SyncContext, refreshPositions?: () => Promise
       }
     };
 
-    const syncHyperliquidDexVenue = async (venue: 'entropy' | 'entropy_scalp', entry: { address: string } | undefined): Promise<VenueOutcome> => {
+    const syncHyperliquidDexVenue = async (venue: 'entropy' | 'xyz' | 'entropy_scalp', entry: { address: string } | undefined): Promise<VenueOutcome> => {
       if (!entry) return { kind: 'none' };
       const accountHash = hashAddress(entry.address);
       const prev = prevState.accounts.find(item => item.venue === venue && item.accountHash === accountHash);
@@ -675,7 +675,7 @@ export async function refresh(ctx: SyncContext, refreshPositions?: () => Promise
       if ((hlDedup.kind === 'active' || hlDedup.kind === 'retained') && accountHash === hlDedup.walletHash) {
         return { kind: 'deduped', venue };
       }
-      if (venue === 'entropy_scalp' && dexState.accounts.entropy && hashAddress(dexState.accounts.entropy.address) === accountHash) {
+      if ((venue === 'entropy_scalp' || venue === 'xyz') && dexState.accounts.entropy && hashAddress(dexState.accounts.entropy.address) === accountHash) {
         return { kind: 'deduped', venue };
       }
       try {
@@ -739,10 +739,11 @@ export async function refresh(ctx: SyncContext, refreshPositions?: () => Promise
       }
     };
 
-    const [lighterOut, rhOut, entropyOut, entropyScalpOut] = await Promise.all([
+    const [lighterOut, rhOut, entropyOut, xyzOut, entropyScalpOut] = await Promise.all([
       lighterTask(),
       rhTask(),
       syncHyperliquidDexVenue('entropy', dexState.accounts.entropy),
+      syncHyperliquidDexVenue('xyz', dexState.accounts.xyz),
       syncHyperliquidDexVenue('entropy_scalp', dexState.accounts.entropy_scalp),
     ]);
     const hlEncryptedAtStart = hlConn?.encrypted ?? null;
@@ -762,7 +763,7 @@ export async function refresh(ctx: SyncContext, refreshPositions?: () => Promise
       } else if (rhDedupInfo.kind === 'none') {
         updateDedupIdentity(database, 'rh-lighter', undefined);
       }
-      const outcomes = [lighterOut, rhOut, entropyOut, entropyScalpOut];
+      const outcomes = [lighterOut, rhOut, entropyOut, xyzOut, entropyScalpOut];
       const nextState: DexSpreadStoredState = {
         accounts: outcomes.flatMap(item => item.kind === 'keep' ? [item.record] : []),
         deduped: outcomes.flatMap(item => item.kind === 'deduped' ? [item.venue] : []),

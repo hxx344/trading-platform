@@ -34,8 +34,8 @@ export type Venue = 'rh' | 'lighter';
  * 自动配对的场所组合「A|B」：两个场所里同代码的永续自动成对（A 在前）。默认开 Var 对 RH、主网、Entropy 与主网对 Entropy；
  * RH 对主网、RH 对 Entropy、XYZ 对 Entropy、主网对 XYZ 可在实盘准备页或自适应套利页打开（docs/dexspread.md 第 4、37 节）。
  */
-export type Combo = 'var|rh' | 'var|lighter' | 'var|entropy' | 'rh|lighter' | 'rh|entropy' | 'lighter|entropy' | 'xyz|entropy' | 'lighter|xyz';
-export const COMBOS: readonly Combo[] = ['var|rh', 'var|lighter', 'var|entropy', 'rh|lighter', 'rh|entropy', 'lighter|entropy', 'xyz|entropy', 'lighter|xyz'];
+export type Combo = 'var|rh' | 'var|lighter' | 'var|entropy' | 'rh|lighter' | 'rh|entropy' | 'lighter|entropy' | 'xyz|entropy' | 'lighter|xyz' | 'rh|xyz';
+export const COMBOS: readonly Combo[] = ['var|rh', 'var|lighter', 'var|entropy', 'rh|lighter', 'rh|entropy', 'lighter|entropy', 'xyz|entropy', 'lighter|xyz', 'rh|xyz'];
 export const DEFAULT_COMBOS: readonly Combo[] = ['var|rh', 'var|lighter', 'var|entropy', 'lighter|entropy'];
 export const comboVenues = (combo: Combo): [VenueId, VenueId] => combo.split('|') as [VenueId, VenueId];
 export const comboName = (combo: Combo): string => comboVenues(combo).map(venue => VENUE_NAMES[venue]).join(' ↔ ');
@@ -126,6 +126,10 @@ export const REVIEW_KINDS: Readonly<Record<string, AssetKind>> = {
   RAY: 'crypto', RIVER: 'crypto', S: 'crypto', SKY: 'crypto', SPX: 'crypto', STABLE: 'crypto', STBL: 'crypto', STRK: 'crypto',
   SYRUP: 'crypto', VIRTUAL: 'crypto', WLFI: 'crypto', ZK: 'crypto', ZORA: 'crypto', WEN: 'crypto',
   OAI: 'private', ANTH: 'private', ANTHROPIC: 'private', TCNT: 'other', XIAOMI: 'other', SKHX: 'equity', DRAM: 'equity', GPRO: 'equity', IONQ: 'equity',
+  SPY: 'etf', US500: 'etf', US100: 'etf', SP500: 'etf', XYZ100: 'etf',
+  SKHYNIXUSD: 'equity', SKHYNIX: 'equity',
+  CL: 'commodity', WTI: 'commodity',
+  SILVER: 'metal', GOLD: 'metal',
 };
 /**
  * Entropy 上按「每股」计价、已与别家股票合约逐个对过规格的代码（同 src/vendor/perpetual-additional-exchanges.mjs 的 ENTROPY_EQUITIES）。

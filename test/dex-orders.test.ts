@@ -1934,3 +1934,44 @@ test('Entropy 子账户经 WS 下单：帧里的 vaultAddress 与签名同样带
     assert.equal(h.sent.length, 0, '没有再走 HTTP');
   } finally { stream.close(); }
 });
+
+test('阶段 2：xyz 独立账户 vs 主 entropy 账户独立鉴权、独立签名且不共用 nonce 序列', async () => {
+  const XYZ_ADDR = '0x00000000000000000000000000000000000000ef';
+  const XYZ_PK = '0x' + '33'.repeat(32);
+  const XYZ_SPEC = market('xyz', 4, { coin: 'xyz:NVDA' });
+  const sentBodies: { url: string; body: Record<string, unknown> }[] = [];
+  const fetchImpl = async (url: string, init: RequestInit) => {
+    const body = JSON.parse(String(init.body ?? '{}')) as Record<string, unknown>;
+    sentBodies.push({ url, body });
+    if (url === EXCHANGE) return filled('0.5', '100.2');
+    if (body.type === 'perpDexs') return json([null, { name: 'xyz' }, { name: ENTROPY_ENDPOINTS.dex }]);
+    if (body.type === 'userRole') {
+      const user = String(body.user ?? '').toLowerCase();
+      return json({ role: 'agent', data: { user: user === addressOf(XYZ_PK).toLowerCase() ? XYZ_ADDR : ADDRESS } });
+    }
+    if (body.type === 'extraAgents') {
+      const user = String(body.user ?? '').toLowerCase();
+      const agent = user === XYZ_ADDR ? addressOf(XYZ_PK) : addressOf(ENTROPY_KEY);
+      return json([{ address: agent, name: 'offline', validUntil: 4_102_444_800_000 }]);
+    }
+    return json({});
+  };
+  let clk = T0;
+  let nEnt = 0, nXyz = 0;
+  const ioTrader = createEntropyTrader({ key: { address: ADDRESS, privateKey: ENTROPY_KEY }, dex: 'io', nextNonce: () => T0 + 100 + (++nEnt), fetchImpl, now: () => clk });
+  const xyzTrader = createEntropyTrader({ key: { address: XYZ_ADDR, privateKey: XYZ_PK }, dex: 'xyz', nextNonce: () => T0 + 5000 + (++nXyz), fetchImpl, now: () => clk });
+
+  const [rIo, rXyz] = await Promise.all([
+    ioTrader.place(order(IO, 7001), signalFor),
+    xyzTrader.place(order(XYZ_SPEC, 7002), signalFor),
+  ]);
+  assert.equal(rIo.kind, 'done');
+  assert.equal(rXyz.kind, 'done');
+  const exchanges = sentBodies.filter(x => x.url === EXCHANGE).map(x => x.body as { nonce: number; signature: unknown; action: PackValue });
+  assert.equal(exchanges.length, 2);
+  const ioEx = exchanges.find(b => b.nonce === T0 + 101)!;
+  const xyzEx = exchanges.find(b => b.nonce === T0 + 5001)!;
+  assert.deepEqual(ioEx.signature, signL1Action(ioEx.action, ioEx.nonce, ENTROPY_KEY, true));
+  assert.deepEqual(xyzEx.signature, signL1Action(xyzEx.action, xyzEx.nonce, XYZ_PK, true));
+  assert.notDeepEqual(ioEx.signature, xyzEx.signature);
+});

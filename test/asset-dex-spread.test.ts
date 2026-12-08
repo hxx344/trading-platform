@@ -465,3 +465,35 @@ test('Entropy 剥头皮账户接入资产账本：独立汇总、同地址与已
   assert.equal(dexRow.value, 300, '同地址重复录入时 entropy_scalp 相对 entropy 去重');
   assert.equal(w.control.hlCalls.filter(a => a === ADDR_A).length, 1);
 });
+
+test('XYZ 独立账户接入资产账本：独立汇总、同地址与已连接 HL 钱包双去重', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setInterval'], now: NOW + 28_800_000 });
+  const w = setup(t);
+  w.control.hlValues.set(ADDR_A, 300);
+  w.control.hlValues.set(ADDR_B, 450);
+  w.control.dexState = { accounts: { entropy: { address: ADDR_A }, xyz: { address: ADDR_B } }, problem: null };
+
+  let view = await w.store.sync({});
+  let dexRow = view.ledger!.assets.find(a => a.mode === 'dex-spread')!;
+  assert.equal(dexRow.value, 750);
+  assert.equal(dexRow.status, '只读同步 · 2 个账号');
+  assert.match(dexRow.details?.at(-1)?.account ?? '', /XYZ（Hyperliquid）/);
+
+  // 已连接同地址 Hyperliquid 钱包时去重剥离 xyz，保留主 entropy
+  view = await w.store.connect({ exchange: 'hyperliquid', walletAddress: ADDR_B });
+  assert.equal(view.ledger!.assets.find(a => a.mode === 'hyperliquid')?.value, 450);
+  dexRow = view.ledger!.assets.find(a => a.mode === 'dex-spread')!;
+  assert.equal(dexRow.value, 300);
+
+  // 同地址重复录入时 xyz 相对 entropy 去重
+  await w.store.disconnect({ exchange: 'hyperliquid' });
+  await w.store.connect({ exchange: 'hyperliquid', walletAddress: L1_X });
+  w.control.hlValues.set(L1_X, 50);
+  w.control.dexState = { accounts: { entropy: { address: ADDR_A }, xyz: { address: ADDR_A } }, problem: null };
+  w.control.hlCalls.length = 0;
+  t.mock.timers.tick(31_000);
+  view = await w.store.sync({});
+  dexRow = view.ledger!.assets.find(a => a.mode === 'dex-spread')!;
+  assert.equal(dexRow.value, 300);
+  assert.equal(w.control.hlCalls.filter(a => a === ADDR_A).length, 1);
+});

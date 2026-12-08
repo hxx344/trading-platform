@@ -323,7 +323,13 @@ function VenueCard({ venue, now }: { venue: VenueAccountView; now: number }) {
       <span>
         {venue.configured ? <Badge tone={venue.hasTradingKey ? 'info' : ''}>{venue.hasTradingKey ? '已录 API 密钥' : '只读账户'}</Badge> : null}
         {entropyMode ? <Badge tone={entropyMode.tone}>{entropyMode.label}</Badge> : null}
-        {duplicateMainEntropy ? <Badge tone="warn">与主 Entropy 地址重复 · 已去重</Badge> : venue.sharedMarginWith === 'entropy' ? <Badge tone="info">共享统一保证金</Badge> : null}
+        {duplicateMainEntropy
+          ? <Badge tone="warn">与主 Entropy 地址重复 · 已去重</Badge>
+          : venue.sharedMarginWith === 'entropy'
+            ? <Badge tone="info">共享统一保证金</Badge>
+            : venue.venue === 'xyz' && venue.configured
+              ? <Badge tone="ok">独立保证金</Badge>
+              : null}
         <Badge tone={health.tone}>{health.label}</Badge>
       </span>
     </div>

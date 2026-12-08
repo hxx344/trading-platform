@@ -45,7 +45,7 @@ export const venueShort = (venue: VenueId | 'entropy_scalp' | 'binance'): string
       : VENUE_OPTIONS.find(item => item.id === venue)?.short ?? venue;
 export const venueLabel = (venue: VenueId): string => VENUE_OPTIONS.find(item => item.id === venue)?.label ?? venue;
 /** 自动配对的场所组合（与 model.ts 的 COMBOS 同序）。 */
-export const COMBO_OPTIONS: readonly Combo[] = ['var|rh', 'var|lighter', 'var|entropy', 'rh|lighter', 'rh|entropy', 'lighter|entropy', 'xyz|entropy', 'lighter|xyz'];
+export const COMBO_OPTIONS: readonly Combo[] = ['var|rh', 'var|lighter', 'var|entropy', 'rh|lighter', 'rh|entropy', 'lighter|entropy', 'xyz|entropy', 'lighter|xyz', 'rh|xyz'];
 export const comboLabel = (combo: Combo): string => { const [a, b] = combo.split('|') as [VenueId, VenueId]; return `${venueLabel(a)} ↔ ${venueLabel(b)}`; };
 export const comboShort = (combo: Combo): string => { const [a, b] = combo.split('|') as [VenueId, VenueId]; return `${venueShort(a)}↔${venueShort(b)}`; };
 const LEG = /^(var|rh|lighter|entropy|xyz):([A-Za-z0-9._-]{1,24})$/;
@@ -76,7 +76,7 @@ export const directionLabel = (direction: Direction, a: VenueId | null, b: Venue
 /** 表格里的简写：B 腿总是反向，只写 A 一侧。 */
 export const directionShort = (direction: Direction, a: VenueId | null): string => `${direction === 'a_rich' ? '卖' : '买'} ${a ? venueShort(a) : 'A'}`;
 export const REASON_LABELS: Record<string, string> = {
-  revert: '回归平仓', stop: '止损', timeout: '超时平仓', manual: '手动平仓', signal: '策略平仓', not_filled: '未开成', single_leg: '单腿', dismissed: '已人工处理',
+  revert: '回归平仓', stop: '止损', timeout: '超时平仓', manual: '手动平仓', rolling_unwind: '反向滚动减仓', margin_guardian: '保证金减仓', signal: '策略平仓', not_filled: '未开成', single_leg: '单腿', dismissed: '已人工处理',
   // v0.112.0 以前的实盘持仓跟随的模拟持仓不在了时的平仓原因，只出现在旧记录里。
   paper_gone: '模拟持仓不在了',
 };

@@ -860,6 +860,7 @@ export default function ApyxVaultDeployPanel({
                     vaultVersion: 3,
                     anchorCr,
                     apyVaultRate,
+                    hasSecondaryBase: enableApyUsd,
                     base: prev,
                   }));
                 } else {

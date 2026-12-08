@@ -1463,6 +1463,9 @@ export function ApyxVaultOwnerPanel({
                     vaultVersion: isV3Vault ? 3 : 2,
                     anchorCr: state.anchor.anchorCr,
                     apyVaultRate,
+                    hasSecondaryBase: isV3Vault && v?.vaultVersion === 3 && v.secondaryBaseMatches !== undefined
+                      ? v.secondaryBaseMatches
+                      : undefined,
                     base: advDraft.guard,
                   }))}
                 >

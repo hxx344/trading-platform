@@ -228,9 +228,15 @@ export function ApyxFlashLoopTab({
     historyAbortRef.current?.abort();
   }, []);
 
-  const mutateDraft = (patch: Partial<FlashLoopConfigDraft>) => {
+  const mutateDraft = (
+    update: Partial<FlashLoopConfigDraft> | ((prev: FlashLoopConfigDraft) => FlashLoopConfigDraft),
+  ) => {
     editSeqRef.current += 1;
-    setDraftState(prev => ({ ...prev, dirty: true, draft: { ...prev.draft, ...patch } }));
+    setDraftState(prev => ({
+      ...prev,
+      dirty: true,
+      draft: typeof update === 'function' ? update(prev.draft) : { ...prev.draft, ...update },
+    }));
   };
 
   const handleApiError = (error: unknown, fallback: string) => {
@@ -1399,11 +1405,7 @@ export function ApyxFlashLoopTab({
             type="button"
             className="apyx-seg-btn"
             disabled={busy !== null}
-            onClick={() => setDraftState(prev => ({
-              ...prev,
-              dirty: true,
-              draft: applyFlashLoopMarketPresetToDraft(prev.draft),
-            }))}
+            onClick={() => mutateDraft(prev => applyFlashLoopMarketPresetToDraft(prev))}
           >
             应用当前市场推荐
           </button>
@@ -1447,14 +1449,11 @@ export function ApyxFlashLoopTab({
         <div className="apyx-field">
           <label>目标 Morpho 市场</label>
           <select
+            disabled={busy !== null}
             value={draftState.draft.marketKey}
             onChange={e => {
               const nextMarket = e.target.value as FlashLoopMarketKey;
-              setDraftState(prev => ({
-                ...prev,
-                dirty: true,
-                draft: applyFlashLoopMarketSwitchToDraft(prev.draft, nextMarket),
-              }));
+              mutateDraft(prev => applyFlashLoopMarketSwitchToDraft(prev, nextMarket));
             }}
           >
             {(Object.keys(FLASH_LOOP_MARKET_LABELS) as FlashLoopMarketKey[]).map(k => (

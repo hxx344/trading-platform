@@ -3695,12 +3695,13 @@ function FlashLoopOwnerConsole({
                       onClick={() => {
                         setAdvGuardSelected(true);
                         const loanAddr = advDraft.marketLoanToken.trim().toLowerCase();
+                        const recognizedSetMarket = loanAddr === APYX_CONTRACTS.apxUsd.toLowerCase()
+                          ? 'apyusd-apxusd'
+                          : loanAddr === APYX_CONTRACTS.usdc.toLowerCase()
+                            ? 'apyusd-usdc'
+                            : null;
                         const targetMarketKey = advDraft.action === 'setMarket'
-                          ? (loanAddr === APYX_CONTRACTS.apxUsd.toLowerCase()
-                            ? 'apyusd-apxusd'
-                            : loanAddr === APYX_CONTRACTS.usdc.toLowerCase()
-                              ? 'apyusd-usdc'
-                              : pinnedMarket.key)
+                          ? (recognizedSetMarket ?? pinnedMarket.key)
                           : pinnedMarket.key;
                         const liveMarketKey = independentSnap
                           ? pinnedMarket.key
@@ -3708,7 +3709,10 @@ function FlashLoopOwnerConsole({
                         const liveRef = independentSnap
                           ? morphoOraclePriceToNumber(independentSnap.onchainPosition.oraclePrice, effectiveLoanDecimals)
                           : state.morpho.oraclePrice;
-                        const refForTarget = targetMarketKey === liveMarketKey ? liveRef : null;
+                        const canReuseLiveRef = advDraft.action === 'setMarket'
+                          ? recognizedSetMarket !== null && recognizedSetMarket === liveMarketKey
+                          : targetMarketKey === liveMarketKey;
+                        const refForTarget = canReuseLiveRef ? liveRef : null;
                         updateAdvDraft(prev => ({
                           ...prev,
                           guard: recommendFlashLoopGuardDraft(refForTarget, targetMarketKey, prev.guard),

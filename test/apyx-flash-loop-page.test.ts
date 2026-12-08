@@ -422,16 +422,31 @@ test('金库静态 GuardConfig 护栏常数收窄至合理单价区间且跨边�
   assert.equal(recApx.emergencyMinSellPrice, '1.15');
   assert.equal(validateFlashLoopGuardDraft(recApx, MORPHO_APY_USDC_LLTV_18, 18, { referencePrice: 1.4713 }).ok, true);
 
-  for (const edgeRef of [0.21, 4.99, null, Number.NaN, -1]) {
+  for (const edgeRef of [0.084, 0.21, 4.99, null, Number.NaN, -1]) {
     const rec = recommendFlashLoopGuardDraft(edgeRef, 'apyusd-usdc');
     assert.ok(Number(rec.minSellPrice) > Number(rec.maxBuyPrice));
-    assert.ok(Number(rec.emergencyMinSellPrice) <= Number(rec.minSellPrice));
+    assert.ok(Number(rec.emergencyMinSellPrice) <= Number(rec.maxBuyPrice));
     assert.equal(
       validateFlashLoopGuardDraft(rec, MORPHO_APY_USDC_LLTV_18, 6, edgeRef && edgeRef > 0 ? { referencePrice: edgeRef } : {}).ok,
       true,
     );
   }
   assert.deepEqual(recommendFlashLoopGuardDraft(null, 'apyusd-apxusd'), defaultFlashLoopGuardDraftForMarket('apyusd-apxusd'));
+
+  // 关闭独立紧急低卖价（emergencyLtvBps = '0' 或 < maxLtvBps + 200）时，推荐护栏保持 emergencyMinSellPrice === minSellPrice 并通过校验
+  const disabledEmgBase = { ...DEFAULT_FLASH_LOOP_GUARD_DRAFT, emergencyMinSellPrice: '1.28', emergencyLtvBps: '0' };
+  const recDisabledEmg = recommendFlashLoopGuardDraft(1.3407, 'apyusd-usdc', disabledEmgBase);
+  assert.equal(recDisabledEmg.emergencyMinSellPrice, recDisabledEmg.minSellPrice);
+  assert.equal(recDisabledEmg.emergencyLtvBps, '0');
+  assert.equal(validateFlashLoopGuardDraft(recDisabledEmg, MORPHO_APY_USDC_LLTV_18, 6, { referencePrice: 1.3407 }).ok, true);
+  const recDisabledEmgFallback = recommendFlashLoopGuardDraft(null, 'apyusd-usdc', disabledEmgBase);
+  assert.equal(recDisabledEmgFallback.emergencyMinSellPrice, recDisabledEmgFallback.minSellPrice);
+  assert.equal(validateFlashLoopGuardDraft(recDisabledEmgFallback, MORPHO_APY_USDC_LLTV_18, 6).ok, true);
+
+  // R3 静态防线：ApyxFlashLoopTab 的市场切换与「应用当前市场推荐」均走 mutateDraft（遵守 L089 editSeqRef 乐观锁）
+  const flTabSrc = readFileSync(join(process.cwd(), 'web/src/ApyxFlashLoopTab.tsx'), 'utf8');
+  assert.match(flTabSrc, /mutateDraft\(prev => applyFlashLoopMarketPresetToDraft\(prev\)\)/);
+  assert.match(flTabSrc, /mutateDraft\(prev => applyFlashLoopMarketSwitchToDraft\(prev, nextMarket\)\)/);
 
   // 市场切换自动联动未改动默认值，保留用户自定义字段；前端表单按市场校验折价下限
   const baseDraft = flashLoopConfigToDraft(DEFAULT_FLASH_LOOP_CONFIG);

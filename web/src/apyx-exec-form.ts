@@ -577,9 +577,10 @@ export function recommendCowVaultGuardDraft(input: {
   vaultVersion?: 2 | 3;
   anchorCr?: number | null;
   apyVaultRate?: number | null;
+  hasSecondaryBase?: boolean;
   base?: Partial<VaultGuardDraft>;
 }): VaultGuardDraft {
-  const isV3 = input.vaultVersion === 3 || input.base?.vaultVersion === 3;
+  const isV3 = input.vaultVersion !== undefined ? input.vaultVersion === 3 : input.base?.vaultVersion === 3;
   const fallback = isV3 ? DEFAULT_VAULT_V3_GUARD_DRAFT : DEFAULT_VAULT_GUARD_DRAFT;
   const clamp2 = (v: number, lo: number, hi: number): number => Math.round(Math.min(hi, Math.max(lo, v)) * 100) / 100;
   const fmt2 = (n: number): string => (Math.round(n * 100) / 100).toFixed(2);
@@ -587,29 +588,50 @@ export function recommendCowVaultGuardDraft(input: {
   let maxBuyPrice = fallback.maxBuyPrice;
   let minSellPrice = fallback.minSellPrice;
   const cr = input.anchorCr;
-  if (typeof cr === 'number' && Number.isFinite(cr) && cr >= 0.15 && cr <= 1.2) {
+  const crValid = typeof cr === 'number' && Number.isFinite(cr) && cr >= 0.15 && cr <= 1.2;
+  if (crValid) {
     const buy = clamp2(cr * 0.945, 0.10, 1.04);
     const sell = clamp2(Math.max(buy + 0.02, cr * 0.965), Math.round((buy + 0.01) * 100) / 100, 1.20);
     maxBuyPrice = fmt2(buy);
     minSellPrice = fmt2(sell);
   }
 
-  const out: VaultGuardDraft = {
-    ...fallback,
-    ...input.base,
+  const baseCommon: VaultGuardDraft = {
     maxBuyPrice,
     minSellPrice,
+    maxOrderDuration: input.base?.maxOrderDuration ?? fallback.maxOrderDuration,
     allowSellOrders: input.base?.allowSellOrders ?? false,
   };
   if (!isV3) {
-    delete out.vaultVersion;
-    return out;
+    return baseCommon;
+  }
+
+  const isZeroPrice = (raw: string | undefined): boolean => {
+    if (raw === undefined) return false;
+    const t = raw.trim();
+    return t !== '' && /^0(?:\.0+)?$/.test(t);
+  };
+  const baseSecondaryDisabled = input.base !== undefined
+    && isZeroPrice(input.base.secondaryMaxBuyPrice)
+    && isZeroPrice(input.base.secondaryMinSellPrice)
+    && !input.base.allowSecondarySellOrders;
+  const secondaryEnabled = input.hasSecondaryBase !== undefined ? input.hasSecondaryBase : !baseSecondaryDisabled;
+
+  if (!secondaryEnabled) {
+    return {
+      ...baseCommon,
+      vaultVersion: 3,
+      secondaryMaxBuyPrice: '0',
+      secondaryMinSellPrice: '0',
+      allowSecondarySellOrders: false,
+      maxProtocolFeeUnits: input.base?.maxProtocolFeeUnits ?? DEFAULT_VAULT_V3_GUARD_DRAFT.maxProtocolFeeUnits,
+    };
   }
 
   let secondaryMaxBuyPrice = DEFAULT_VAULT_V3_GUARD_DRAFT.secondaryMaxBuyPrice!;
   let secondaryMinSellPrice = DEFAULT_VAULT_V3_GUARD_DRAFT.secondaryMinSellPrice!;
   const vr = input.apyVaultRate;
-  if (typeof cr === 'number' && Number.isFinite(cr) && cr >= 0.15 && typeof vr === 'number' && Number.isFinite(vr) && vr >= 0.5) {
+  if (crValid && typeof vr === 'number' && Number.isFinite(vr) && vr >= 0.5 && vr <= 20) {
     const fullNav = cr * vr;
     if (Number.isFinite(fullNav) && fullNav >= 0.20) {
       const secBuy = clamp2(fullNav * 0.94, 0.10, 2.99);
@@ -619,11 +641,12 @@ export function recommendCowVaultGuardDraft(input: {
     }
   }
   return {
-    ...out,
+    ...baseCommon,
     vaultVersion: 3,
     secondaryMaxBuyPrice,
     secondaryMinSellPrice,
     allowSecondarySellOrders: input.base?.allowSecondarySellOrders ?? false,
+    maxProtocolFeeUnits: input.base?.maxProtocolFeeUnits ?? DEFAULT_VAULT_V3_GUARD_DRAFT.maxProtocolFeeUnits,
   };
 }
 

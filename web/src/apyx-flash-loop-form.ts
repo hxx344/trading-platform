@@ -1438,34 +1438,66 @@ export function recommendFlashLoopGuardDraft(
   marketKey: FlashLoopMarketKey = 'apyusd-usdc',
   base?: Partial<FlashLoopGuardDraft>,
 ): FlashLoopGuardDraft {
-  const fallback = defaultFlashLoopGuardDraftForMarket(marketKey, base);
+  const b = FLASH_LOOP_GUARD_UI_BOUNDS;
+  const fallbackRaw = defaultFlashLoopGuardDraftForMarket(marketKey, base);
+  const maxLtvVal = Number(fallbackRaw.maxLtvBps.trim());
+  const emgLtvVal = Number(fallbackRaw.emergencyLtvBps.trim());
+  const emergencyFloorAllowed = Number.isInteger(maxLtvVal)
+    && Number.isInteger(emgLtvVal)
+    && emgLtvVal > 0
+    && emgLtvVal >= maxLtvVal + b.minEmergencyLtvGapBps;
+  const fallback: FlashLoopGuardDraft = emergencyFloorAllowed
+    ? fallbackRaw
+    : { ...fallbackRaw, emergencyMinSellPrice: fallbackRaw.minSellPrice };
+
   if (typeof referencePrice !== 'number' || !Number.isFinite(referencePrice) || referencePrice <= 0) {
     return fallback;
   }
-  const b = FLASH_LOOP_GUARD_UI_BOUNDS;
-  const minBound = Math.max(Number(b.maxBuyPriceMinRaw) / 1e8, Math.ceil(referencePrice * b.referencePriceMinRatio * 100) / 100);
-  const maxBound = Math.min(Number(b.minSellPriceMaxRaw) / 1e8, Math.floor(referencePrice * b.referencePriceMaxRatio * 100) / 100);
-  if (!Number.isFinite(minBound) || !Number.isFinite(maxBound) || maxBound - minBound < 0.01) {
+
+  let minCents = Math.max(
+    Math.ceil(Number(b.maxBuyPriceMinRaw) / 1e6),
+    Math.ceil(referencePrice * b.referencePriceMinRatio * 100 - 1e-9),
+  );
+  if (minCents / 100 < referencePrice * b.referencePriceMinRatio) minCents += 1;
+  let maxCents = Math.min(
+    Math.floor(Number(b.minSellPriceMaxRaw) / 1e6),
+    Math.floor(referencePrice * b.referencePriceMaxRatio * 100 + 1e-9),
+  );
+  if (maxCents / 100 > referencePrice * b.referencePriceMaxRatio) maxCents -= 1;
+  if (!Number.isFinite(minCents) || !Number.isFinite(maxCents) || maxCents - minCents < 1) {
     return fallback;
   }
+
   const isApx = marketKey === 'apyusd-apxusd';
   const buyRatio = isApx ? 0.972 : 0.94;
   const sellRatio = isApx ? 0.979 : 0.955;
-  const minGap = isApx ? 0.01 : 0.02;
+  const minGapCents = isApx ? 1 : 2;
   const emgRatio = isApx ? 0.78 : 0.75;
 
-  const clamp2 = (v: number, lo: number, hi: number): number => Math.round(Math.min(hi, Math.max(lo, v)) * 100) / 100;
-  const maxBuy = clamp2(referencePrice * buyRatio, minBound, Math.round((maxBound - 0.01) * 100) / 100);
-  const minSell = clamp2(Math.max(maxBuy + minGap, referencePrice * sellRatio), Math.round((maxBuy + 0.01) * 100) / 100, maxBound);
-  const emgMinBound = Math.max(Number(b.emergencyMinSellPriceMinRaw) / 1e8, Math.ceil(referencePrice * b.referencePriceEmergencyMinRatio * 100) / 100);
-  const emgSell = emgMinBound <= minSell ? clamp2(referencePrice * emgRatio, emgMinBound, minSell) : minSell;
+  const clampCents = (v: number, lo: number, hi: number): number => Math.min(hi, Math.max(lo, Math.round(v)));
+  const maxBuyCents = clampCents(referencePrice * buyRatio * 100, minCents, maxCents - 1);
+  const minSellCents = clampCents(Math.max(maxBuyCents + minGapCents, referencePrice * sellRatio * 100), maxBuyCents + 1, maxCents);
+
+  let emgCents = minSellCents;
+  if (emergencyFloorAllowed) {
+    let emgMinCents = Math.max(
+      Math.ceil(Number(b.emergencyMinSellPriceMinRaw) / 1e6),
+      Math.ceil(referencePrice * b.referencePriceEmergencyMinRatio * 100 - 1e-9),
+    );
+    if (emgMinCents / 100 < referencePrice * b.referencePriceEmergencyMinRatio) emgMinCents += 1;
+    if (emgMinCents <= maxBuyCents) {
+      emgCents = clampCents(referencePrice * emgRatio * 100, emgMinCents, maxBuyCents);
+    } else if (emgMinCents <= minSellCents) {
+      emgCents = clampCents(referencePrice * emgRatio * 100, emgMinCents, minSellCents);
+    }
+  }
 
   return {
     ...DEFAULT_FLASH_LOOP_GUARD_DRAFT,
     ...base,
-    maxBuyPrice: fmtPrice2(maxBuy),
-    minSellPrice: fmtPrice2(minSell),
-    emergencyMinSellPrice: fmtPrice2(emgSell),
+    maxBuyPrice: fmtPrice2(maxBuyCents / 100),
+    minSellPrice: fmtPrice2(minSellCents / 100),
+    emergencyMinSellPrice: fmtPrice2(emgCents / 100),
   };
 }
 

@@ -2,9 +2,9 @@
 // that block is there; the service without it runs exactly as before. Before anything is opened the accounts are locked
 // on this host and every account passes its venue's key and identity check, so a bad key or a second process refuses start.
 import type { VenueConnector } from '../connector.ts';
-import { ContractError, HYNIX_ADR, HYNIX_ORDINARY, HYNIX_SYMBOLS, MARKET_NAMES, VENUE_NAMES, accountKey, marketOfSymbols, type Venue } from '../contracts.ts';
+import { ContractError, HYNIX_ADR, HYNIX_ORDINARY, HYNIX_SYMBOLS, MARKET_NAMES, VENUE_NAMES, accountKey, isCexVenue, marketOfSymbols, type Venue } from '../contracts.ts';
 import { add } from '../decimal.ts';
-import type { NativePortfolioView } from '../dual-leg/native-portfolio.ts';
+import type { NativePortfolioAccountsSnapshot } from '../dual-leg/native-portfolio.ts';
 import type { Executor } from '../executor.ts';
 import { createLiveConnectors, holdAccountLocks, preflightLive } from '../live/setup.ts';
 import type { FetchLike } from '../live/http.ts';
@@ -260,56 +260,90 @@ export function hynixBusy(executor: Pick<Executor, 'unfinished' | 'jobView'>): (
   });
 }
 
-/** Projects non-oil venues from the native-spread portfolio into cross-venue hynix peer snapshots (in base units). */
+/**
+ * Projects non-CEX, non-oil venues from the native-spread portfolio into cross-venue hynix peer snapshots (in base units).
+ * Historical CEX rows left in SQLite accounts are skipped because configured CEX venues are authoritatively read by
+ * oil.hynix.positionsView(). Any expected external venue missing from portfolio.accounts (e.g. expired credentials or
+ * unavailable connector) emits an unavailable snapshot with holdings: null so balance fails safe and rebalance fails closed.
+ */
 export function nativePortfolioHynixPeers(
-  portfolio: Pick<NativePortfolioView, 'accounts' | 'readEveryMs' | 'timeoutMs'> | null | undefined,
+  portfolio: Pick<NativePortfolioAccountsSnapshot, 'accounts' | 'readEveryMs' | 'timeoutMs'> | null | undefined,
   oilVenues: ReadonlySet<Venue>,
   now: () => number = Date.now,
+  expectedExternalVenues: readonly Venue[] = [],
 ): CrossVenuePeerSnapshot[] {
-  if (!portfolio) return [];
-  const time = now();
-  const maxAge = 2 * portfolio.readEveryMs + portfolio.timeoutMs;
-  const hynixSet = new Set<string>(HYNIX_SYMBOLS);
   const peers: CrossVenuePeerSnapshot[] = [];
-  for (const account of portfolio.accounts) {
-    if (oilVenues.has(account.venue)) continue;
-    const { positions } = account;
-    let holdings: Record<string, { long: string; short: string }> | null = null;
-    if (positions.data !== null) {
-      holdings = {
-        [HYNIX_ADR]: { long: '0', short: '0' },
-        [HYNIX_ORDINARY]: { long: '0', short: '0' },
-      };
-      for (const row of positions.data) {
-        if (!hynixSet.has(row.symbol)) continue;
-        const bucket = holdings[row.symbol]!;
-        bucket[row.side] = add(bucket[row.side], row.quantity);
+  const seen = new Set<Venue>();
+  if (portfolio) {
+    const time = now();
+    const maxAge = 2 * portfolio.readEveryMs + portfolio.timeoutMs;
+    const hynixSet = new Set<string>(HYNIX_SYMBOLS);
+    for (const account of portfolio.accounts) {
+      if (isCexVenue(account.venue) || oilVenues.has(account.venue)) continue;
+      seen.add(account.venue);
+      const { positions } = account;
+      let holdings: Record<string, { long: string; short: string }> | null = null;
+      if (positions.data !== null) {
+        holdings = {
+          [HYNIX_ADR]: { long: '0', short: '0' },
+          [HYNIX_ORDINARY]: { long: '0', short: '0' },
+        };
+        for (const row of positions.data) {
+          if (!hynixSet.has(row.symbol)) continue;
+          const bucket = holdings[row.symbol]!;
+          bucket[row.side] = add(bucket[row.side], row.quantity);
+        }
+      }
+      const receivedAt = positions.receivedAt;
+      if (receivedAt === null || positions.data === null) {
+        peers.push({ venue: account.venue, ok: false, neverRead: receivedAt === null, reason: positions.error ? `持仓尚未读到（${positions.error}）` : '持仓尚未读到', holdings: null });
+      } else if (positions.error !== null) {
+        peers.push({ venue: account.venue, ok: false, neverRead: false, reason: `持仓最近一次读取失败：${positions.error}`, holdings });
+      } else if (time - receivedAt > maxAge) {
+        peers.push({ venue: account.venue, ok: false, neverRead: false, reason: '持仓读数已过期', holdings });
+      } else {
+        peers.push({ venue: account.venue, ok: true, neverRead: false, reason: null, holdings });
       }
     }
-    const receivedAt = positions.receivedAt;
-    if (receivedAt === null || positions.data === null) {
-      peers.push({ venue: account.venue, ok: false, neverRead: receivedAt === null, reason: positions.error ? `持仓尚未读到（${positions.error}）` : '持仓尚未读到', holdings: null });
-    } else if (positions.error !== null) {
-      peers.push({ venue: account.venue, ok: false, neverRead: false, reason: `持仓最近一次读取失败：${positions.error}`, holdings });
-    } else if (time - receivedAt > maxAge) {
-      peers.push({ venue: account.venue, ok: false, neverRead: false, reason: '持仓读数已过期', holdings });
-    } else {
-      peers.push({ venue: account.venue, ok: true, neverRead: false, reason: null, holdings });
-    }
+  }
+  for (const venue of expectedExternalVenues) {
+    if (isCexVenue(venue) || oilVenues.has(venue) || seen.has(venue)) continue;
+    seen.add(venue);
+    peers.push({ venue, ok: false, neverRead: false, reason: '账户连接不可用或凭据已失效', holdings: null });
   }
   return peers;
 }
 
-/** Reads extra cross-venue hynix peers (venues outside oil.config.accounts) from the executor's native portfolio. */
+/** Reads extra cross-venue hynix peers (external non-CEX venues) from the executor's lightweight native portfolio snapshot. */
 export function executorHynixPeers(
   oil: Partial<Pick<OilRuntime, 'config'>>,
-  executor: Partial<Pick<Executor, 'nativeConfigured' | 'nativeState'>>,
-  now: () => number = Date.now,
+  executor: Partial<Pick<Executor, 'nativeConfigured' | 'nativePortfolioAccounts' | 'nativeState' | 'accounts'>>,
+  options: (() => number) | { now?: () => number; configuredExternalVenues?: () => readonly Venue[] } = {},
 ): () => CrossVenuePeerSnapshot[] {
+  const now = typeof options === 'function' ? options : (options.now ?? Date.now);
+  const configuredExternalVenues = typeof options === 'function' ? undefined : options.configuredExternalVenues;
   const oilVenues = new Set(oil.config?.accounts?.map(account => account.venue) ?? []);
-  return () => typeof executor.nativeConfigured === 'function' && executor.nativeConfigured()
-    ? nativePortfolioHynixPeers(executor.nativeState!().portfolio, oilVenues, now)
-    : [];
+  return () => {
+    const expected = new Set<Venue>();
+    if (typeof executor.accounts === 'function') {
+      for (const account of executor.accounts()) {
+        if (!isCexVenue(account.venue) && !oilVenues.has(account.venue)) expected.add(account.venue);
+      }
+    }
+    if (configuredExternalVenues) {
+      for (const venue of configuredExternalVenues()) {
+        if (!isCexVenue(venue) && !oilVenues.has(venue)) expected.add(venue);
+      }
+    }
+    const nativeOn = typeof executor.nativeConfigured === 'function' && executor.nativeConfigured();
+    const portfolio = nativeOn
+      ? (typeof executor.nativePortfolioAccounts === 'function'
+        ? executor.nativePortfolioAccounts()
+        : executor.nativeState?.().portfolio)
+      : null;
+    if (!portfolio && expected.size === 0) return [];
+    return nativePortfolioHynixPeers(portfolio, oilVenues, now, [...expected]);
+  };
 }
 
 /** The balance alert judged after each hynix positions round (docs/hynix.md 7.4). */

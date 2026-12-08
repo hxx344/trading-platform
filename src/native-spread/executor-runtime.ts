@@ -1,7 +1,7 @@
 import { exactKeys, reject, text, UUID, VENUES, type AccountBinding, type Environment, type Quote, type Venue } from '../contracts.ts';
 import { anySignal } from '../any-signal.mjs';
 import type { VenueConnector } from '../connector.ts';
-import { createNativePortfolio, emptyNativePortfolioView } from '../dual-leg/native-portfolio.ts';
+import { createNativePortfolio, emptyNativePortfolioView, type NativePortfolioAccountsSnapshot } from '../dual-leg/native-portfolio.ts';
 import { commandResolution, commandDigest as digest, readCommandReceipt } from '../legs/command-receipts.ts';
 import type { TradeRequestResolution } from '../trade-request.ts';
 import type { createExecutorCore, FourLegPreview, PairPreview, Preview, Job } from '../legs/executor.ts';
@@ -135,6 +135,9 @@ export function createNativeExecution({ db, connectors, environment, executor, p
     nativeConfigured: () => nativeSpreads,
     nativeRequestStatus,
     nativeState: () => nativeStateView(),
+    nativePortfolioAccounts: (): NativePortfolioAccountsSnapshot => nativePortfolio
+      ? nativePortfolio.accountsSnapshot()
+      : { readEveryMs: NATIVE_PORTFOLIO_READ_MS, timeoutMs: executor.budgets.callTimeoutMs, accounts: [] },
     refreshNativePortfolio: async (options: { minIntervalMs?: number } = {}) => {
       assertWriter();
       if (pairExecution.draining) reject('shutting_down', '服务正在停止', 503);

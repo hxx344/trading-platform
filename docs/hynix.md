@@ -120,23 +120,23 @@ H2（v0.52.0）在此之上加了同所两腿名义平衡的读数、阈值设�
 2026-12-08 用户要求：跨所套利中若有两个不同交易所上的反向同合约海力士（或原油）仓位，不应计入单所不平衡。定级 R3（涉及手动调平的执行器准入与发送前资金安全护栏；回滚基线 `v0.214.0`）。
 
 - **用户可见行为**：
-  - 单所「两腿名义平衡」读数与后台飞书失衡告警在计算前，先按合约品种剔除跨交易所的反向同合约持仓（覆盖原油/海力士执行账户内的 Binance / Bybit / OKX 互抵，以及原生跨所持仓中的 Variational / Hyperliquid / Aster / Bitget 等对家）。
+  - 单所「两腿名义平衡」读数与后台飞书失衡告警在计算前，先按合约品种剔除跨交易所的反向同合约持仓（覆盖原油/海力士执行账户内的 Binance / Bybit / OKX 互抵，以及原生跨所持仓中的 Variational / Bitget、Hyperliquid 主区与 `io` 区、Aster USDT 永续对家；不含 Hyperliquid `xyz:` 等未接入子区与 Aster 非 USDT 结算合约如 `SKHYNIXUSD1`）。
   - 纯跨所对冲（如 Binance 多 150 份 ADR 对 Variational/Bybit 空 150 份 ADR）剔除后无单所敞口，状态显示「正常 / 已跨所对冲，无单所敞口」并附已剔除跨所明细，不再误报失衡；部分跨所对冲时仅未对冲残余继续按 `unpaired / 尽快处理` 展示并告警。
   - 同一交易所同时混有同所配对与跨所对冲腿时，剔除跨所腿后按同所残余展示平衡读数，并明确标示已剔除的跨所仓位；该交易所禁用一键单所调平，防止按原始持仓误平跨所腿。
   - 四腿同所对冲（两家交易所各自持同所 ADR 对正股）不互相跨所抵扣，各自单所平衡读数、失衡告警与手动调平均保持原样。
-  - 跨所对家持仓尚未完成首读、读取失败或过期时：本所存在未对冲单腿，或本所同所持仓对应的不可读对家尚未首读 / 上次快照曾持反向海力士仓位时，本所行标为「不可用」并点名对家原因，告警按既有语义保持上一状态（L110）；本所空仓，或无关对家（上次读数中无反向海力士持仓）断线时不阻塞本所读数与告警。
+  - 跨所对家持仓尚未完成首读、读取失败、过期，或已配置/已绑定的外部场所因凭据过期/连接不可用而退出原生持仓槽位时：本所存在未对冲单腿，或本所同所持仓对应的不可读对家尚未首读 / 无法取得历史持仓（`holdings: null`） / 上次快照曾持反向海力士仓位时，本所行标为「不可用」并点名对家原因，告警按既有语义保持上一状态（L110）；本所空仓，或无关对家（上次读数中无反向海力士持仓）断线时不阻塞本所读数与告警。
 - **口径与算法**：
   - 通用两阶段确定性抵扣纯函数位于 `src/legs/pair-balance.ts`（`offsetCrossVenuePositions`，按标的基准数量 `quantity × contractSize` 运算，兼容海力士 `['SKHYUSDT', 'SKHYNIXUSDT']` 与未来原油 `['CLUSDT', 'BZUSDT']`）：
     1. 按纯数量识别各所是否同所成对（`sameVenuePaired`：两合约各持一侧且一多一空，不依赖价格）；
-    2. 阶段 1 优先在非同所成对（`unpaired`）交易所之间按 `VENUES` 固定顺序逐合约互抵；
-    3. 阶段 2 仅当阶段 1 仍有非同所成对残余时，再与同所成对（`sameVenuePaired`）交易所的反向同合约腿抵扣；严禁两家 `sameVenuePaired` 交易所互相抵扣。
-  - 数据源去重：`oil` 执行账户内的交易所（Binance / Bybit / OKX）以 `oil.hynix.positionsView()` 为唯一权威；其余非 `oil` 场所取自 `executor.nativeState().portfolio`，同所多保证金模式（`cross`/`isolated`）按 `(venue, symbol, side)` 累加基准数量。
+    2. 阶段 1 先在所有品种上完成非同所成对（`unpaired`）交易所之间按 `VENUES` 固定顺序的互抵；
+    3. 阶段 1 结束后重新计算各所残余的 `sameVenuePaired`（使对冲模式下抵扣掉跨所腿后恢复干净同所配对的交易所不再参与阶段 2），再在所有品种上执行阶段 2（非同所成对残余与 `sameVenuePaired` 交易所反向同合约腿抵扣）；严禁两家 `sameVenuePaired` 交易所互相抵扣。
+  - 数据源去重：`oil` 执行账户内的 CEX（Binance / Bybit / OKX）以 `oil.hynix.positionsView()` 为唯一权威，原生持仓快照跳过所有 `isCexVenue` 场所（避免已移除的旧 CEX 账户记录污染其余场所）；其余外部场所取自轻量级内存快照 `executor.nativePortfolioAccounts()`，并结合已绑定账户与已配置外部场所做缺失兜底，同所多保证金模式（`cross`/`isolated`）按 `(venue, symbol, side)` 累加基准数量。
 - **手动调平资金护栏（L205）**：
   - 读数层：凡存在 `crossOffsets` 的 `paired` 行，两个调平建议均返回不可用原因，前端禁用调平按钮。
-  - 执行器层：`requireRebalanceAuthority` 扩展可选实时持仓参数，在 `previewRebalance`（实读交易所持仓后）、`confirm` 写事务内、`guardRebalance`（发送委托前）三处同步校验 `checkCrossRebalance`：任一其他配置对家不可读时 fail-closed 返回 `503 rebalance_cross_unavailable`；检测到跨所对冲时返回 `409 rebalance_cross_conflict` 并阻断发单。
-- **影响面**：`src/legs/pair-balance.ts`、`src/legs/rebalance-policy.ts`、`src/legs/executor.ts`、`src/legs/acceptance.ts`、`src/hynix/*`、`src/service/{oil,main,daily-report-wiring}.ts`、`web/src/{oil-types,hynix-balance,HynixBalance}.*`。不修改任何 SQLite 表结构、配置文件或持久化任务 JSON。
-- **失败与回滚**：对家不可读时告警采用 fail-safe（标 `unavailable` 维持原告警态），调平采用 fail-closed（拒绝预览/确认/发单）。回滚执行 `sudo bash install.sh --version v0.214.0`，无需清理库文件或修改配置。
-- **本次不做**：原油与金油模块当前无单所名义平衡面板与失衡告警（公共算法已按双合约泛型化，后续接入可直接复用）；不做混合持仓下的自动残余量调平；不新增独立跨所差额告警面板。
+  - 执行器层：`requireRebalanceAuthority` 扩展可选实时持仓参数（预览期把另一腿 `contractSize` 存入短期 `RebalancePreview` 供 `confirm` 写事务直接使用，落盘 `RebalanceJob` 保持旧版四字段不变），在 `previewRebalance`（实读交易所持仓后）、`confirm` 写事务内、`guardRebalance`（发送委托前）三处同步校验 `checkCrossRebalance`：任一其他配置/绑定对家不可读或凭据失效时 fail-closed 返回 `503 rebalance_cross_unavailable`；检测到跨所对冲时返回 `409 rebalance_cross_conflict` 并阻断发单。
+- **影响面**：`src/legs/pair-balance.ts`、`src/legs/rebalance-policy.ts`、`src/legs/executor.ts`、`src/legs/acceptance.ts`、`src/dual-leg/native-portfolio.ts`、`src/native-spread/executor-runtime.ts`、`src/hynix/*`、`src/service/{oil,main,daily-report-wiring}.ts`、`web/src/{oil-types,hynix-balance,HynixBalance}.*`。不修改任何 SQLite 表结构、配置文件或持久化任务 JSON。
+- **失败与回滚**：对家不可读或凭据失效时告警采用 fail-safe（标 `unavailable` 维持原告警态），调平采用 fail-closed（拒绝预览/确认/发单）。回滚执行 `sudo bash install.sh --version v0.214.0`，无需清理库文件或修改配置。
+- **本次不做**：原油与金油模块当前无单所名义平衡面板与失衡告警（公共算法已按双合约泛型化，后续接入可直接复用）；不扩展 Hyperliquid `xyz:` 等未接入子区或 Aster 非 USDT 结算合约（如 `SKHYNIXUSD1`）的原生持仓读取；不做混合持仓下的自动残余量调平；不新增独立跨所差额告警面板。
 
 ## 8 分批与价差自动规则（H3）
 

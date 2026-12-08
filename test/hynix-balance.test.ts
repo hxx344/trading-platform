@@ -161,15 +161,39 @@ test('跨所同合约抵扣：纯跨所全额/部分抵扣、不同合约乘数�
   assert.deepEqual(mixed[0]!.residual.SKHYNIXUSDT, { long: '1', short: '0' });
   assert.deepEqual(mixed[0]!.offsets, [{ symbol: 'SKHYUSDT', side: 'short', baseQuantity: '150', counterparty: 'variational' }]);
 
-  // Hedge-mode dual-sided on Binance (+150 ADR, -10 ADR, +1 ordinary) vs Variational -150 ADR -> Stage 1 leaves -10 ADR / +1 ordinary.
+  // Hedge-mode dual-sided on Binance (+150 ADR, -10 ADR, +1 ordinary) vs Variational -150 ADR -> Stage 1 leaves -10 ADR / +1 ordinary (recomputed sameVenuePaired = true).
   const hedgeMode = offsetCrossVenuePositions(HYNIX, [
     { venue: 'binance', holdings: { SKHYUSDT: { long: '150', short: '10' }, SKHYNIXUSDT: { long: '1', short: '0' } } },
     { venue: 'variational', holdings: { SKHYUSDT: { long: '0', short: '150' } } },
   ]);
-  assert.equal(hedgeMode[0]!.sameVenuePaired, false);
+  assert.equal(hedgeMode[0]!.sameVenuePaired, true);
   assert.deepEqual(hedgeMode[0]!.residual.SKHYUSDT, { long: '0', short: '10' });
   assert.deepEqual(hedgeMode[0]!.residual.SKHYNIXUSDT, { long: '1', short: '0' });
   assert.deepEqual(hedgeMode[0]!.offsets, [{ symbol: 'SKHYUSDT', side: 'long', baseQuantity: '150', counterparty: 'variational' }]);
+
+  // Hedge-mode + four-leg coexistence (dual-sided on SKHYUSDT): Stage 1 nets Binance vs Variational, recomputes Binance as sameVenuePaired, so Stage 2 must NOT touch Bybit's four-leg pair.
+  const hedgePlusFourAdr = offsetCrossVenuePositions(HYNIX, [
+    { venue: 'binance', holdings: { SKHYUSDT: { long: '10', short: '150' }, SKHYNIXUSDT: { long: '0', short: '1' } } },
+    { venue: 'bybit', holdings: { SKHYUSDT: { long: '0', short: '20' }, SKHYNIXUSDT: { long: '2', short: '0' } } },
+    { venue: 'variational', holdings: { SKHYUSDT: { long: '150', short: '0' } } },
+  ]);
+  assert.equal(hedgePlusFourAdr[0]!.sameVenuePaired, true);
+  assert.deepEqual(hedgePlusFourAdr[0]!.residual, { SKHYUSDT: { long: '10', short: '0' }, SKHYNIXUSDT: { long: '0', short: '1' } });
+  assert.deepEqual(hedgePlusFourAdr[0]!.offsets, [{ symbol: 'SKHYUSDT', side: 'short', baseQuantity: '150', counterparty: 'variational' }]);
+  assert.deepEqual(hedgePlusFourAdr[1]!.offsets, []);
+  assert.deepEqual(hedgePlusFourAdr[1]!.residual, { SKHYUSDT: { long: '0', short: '20' }, SKHYNIXUSDT: { long: '2', short: '0' } });
+
+  // Hedge-mode + four-leg coexistence (dual-sided on second symbol SKHYNIXUSDT): Stage 1 runs across ALL symbols before Stage 2 runs on ANY symbol.
+  const hedgePlusFourOrd = offsetCrossVenuePositions(HYNIX, [
+    { venue: 'binance', holdings: { SKHYUSDT: { long: '10', short: '0' }, SKHYNIXUSDT: { long: '15', short: '1' } } },
+    { venue: 'bybit', holdings: { SKHYUSDT: { long: '0', short: '20' }, SKHYNIXUSDT: { long: '2', short: '0' } } },
+    { venue: 'variational', holdings: { SKHYNIXUSDT: { long: '0', short: '15' } } },
+  ]);
+  assert.equal(hedgePlusFourOrd[0]!.sameVenuePaired, true);
+  assert.deepEqual(hedgePlusFourOrd[0]!.residual, { SKHYUSDT: { long: '10', short: '0' }, SKHYNIXUSDT: { long: '0', short: '1' } });
+  assert.deepEqual(hedgePlusFourOrd[0]!.offsets, [{ symbol: 'SKHYNIXUSDT', side: 'long', baseQuantity: '15', counterparty: 'variational' }]);
+  assert.deepEqual(hedgePlusFourOrd[1]!.offsets, []);
+  assert.deepEqual(hedgePlusFourOrd[1]!.residual, { SKHYUSDT: { long: '0', short: '20' }, SKHYNIXUSDT: { long: '2', short: '0' } });
 
   // Generic contract pair compatibility: Oil [CLUSDT, BZUSDT] cross-venue netting works with the same pure function.
   const oil = offsetCrossVenuePositions(['CLUSDT', 'BZUSDT'], [

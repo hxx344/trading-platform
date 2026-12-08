@@ -138,6 +138,8 @@ interface PairPlan { plan: PairPreview; quoteEvidence: readonly [Quote, Quote] }
 export interface RebalancePreview extends PreviewBase {
   intent: RebalanceIntent;
   legs: [PlannedLeg];
+  /** Internal counter-leg contract size captured at preview for confirm's authority check; stripped by publicPreview and jobs. */
+  counterContractSize?: string;
   rebalance: RebalancePlan & {
     before: { longNotional: string; shortNotional: string; gap: string; percent: string; netSide: PositionSide | null };
     after: { gap: string; netSide: PositionSide | null };
@@ -1117,6 +1119,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
       : `名义金额按价格保护界限计 ${notional} USDT；单笔上限 ${limits.perJob} USDT，累计开仓上限 ${limits.totalOpen} USDT（确认时按当时累计再核一次，超限拒绝）。`;
     const value: RebalancePreview = {
       id: randomUUID(), expiresAt: at + budgets.previewTtlMs, writerGeneration: generation, intent, legs, notional,
+      counterContractSize: other.instrument.contractSize,
       rebalance: { method, counter: { ...counter, positionMode: otherMode }, before, after },
       notes: [
         `${method === 'reduce' ? '减仓调平' : '加仓调平'}：${action === 'close' ? '平' : '加'} ${venueName} ${order.symbol} ${sideName(order.side)} ${order.quantity}${action === 'close' ? '（只减仓）' : ''}，只发这一笔，未成交部分不补发。`,
@@ -1386,10 +1389,13 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
   const attemptOf = (op: Operation): number => op.attempt ?? 0;
   const legOps = (jobId: string, index: 0 | 1): Operation[] => opsOf(jobId).filter(item => item.leg === index).sort((a, b) => attemptOf(a) - attemptOf(b));
   /** Page and API view of a preview: account principals are masked like everywhere else. */
-  const publicPreview = (value: Preview) => ({
-    ...value,
-    legs: value.legs.map(({ accountKey: _key, accountId, ...leg }) => ({ ...leg, accountId: maskId(accountId) })),
-  });
+  const publicPreview = (value: Preview) => {
+    const { counterContractSize: _counterContractSize, ...rest } = value as Preview & { counterContractSize?: string };
+    return {
+      ...rest,
+      legs: value.legs.map(({ accountKey: _key, accountId, ...leg }) => ({ ...leg, accountId: maskId(accountId) })),
+    };
+  };
 
   function bindingStillValid(leg: PlannedLeg): AccountBinding {
     const row = accountFor(leg.venue);

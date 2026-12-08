@@ -3,13 +3,19 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { ContractError, parseIntent } from '../src/contracts.ts';
 import { add, cmp, mul, sub } from '../src/decimal.ts';
-import type { OrderRequest } from '../src/connector.ts';
-import { SIM_ACCOUNTS, SIM_BINDINGS } from '../src/simulation.ts';
+import type { OrderRequest, VenueConnector } from '../src/connector.ts';
+import { SIM_ACCOUNTS, SIM_BINDINGS, createSimulatedVenues } from '../src/simulation.ts';
+import { createExecutor } from '../src/executor.ts';
+import { createNativeRules } from '../src/native-spread/rules.ts';
+import { openStore } from '../src/store.ts';
 import { createHynixMarket, type CrossVenuePeerSnapshot } from '../src/hynix/market.ts';
+import { executorHynixPeers, type OilRuntime } from '../src/service/oil.ts';
 import { createNotifier } from '../src/service/feishu.ts';
 import { SESSION, bindAccounts, createHarness, previewAndConfirm, settle, type Harness } from './harness.ts';
 
@@ -535,5 +541,101 @@ test('跨所海力士持仓调平护栏：预览实读后/确认事务/发送前
     assert.equal(h.binance.calls.place, 1);
   } finally {
     h.dispose();
+  }
+});
+
+test('外部对家凭据失效从 nativePortfolio 消失时三道调平护栏均 503 fail-closed，且确认事务直接复用预览期另一腿合约乘数', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pa-rebalance-cross-'));
+  const store = openStore(join(dir, 'executor.sqlite'));
+  const clock = { now: Date.UTC(2026, 10, 12, 1, 0, 0) };
+  try {
+    const { binance, bybit } = createSimulatedVenues(() => clock.now);
+    let varAvailable = true;
+    const varConnector: VenueConnector = {
+      venue: 'variational',
+      capabilities: { ...binance.capabilities },
+      available: () => varAvailable,
+      accountBalance: async () => ({ venue: 'variational', accountId: '0xvar', currency: 'USDC', equity: '10000', available: '5000', walletBalance: '10000', unrealizedPnl: '0', initialMargin: '0', maintMargin: '0', usdt: null, receivedAt: clock.now }),
+      nativePositions: async () => ({ venue: 'variational', accountId: '0xvar', receivedAt: clock.now, positions: [] }),
+      instrument: async () => { throw new Error('unused'); },
+      quote: async () => { throw new Error('unused'); },
+      account: async () => { throw new Error('unused'); },
+      place: async () => { throw new Error('unused'); },
+      query: async () => { throw new Error('unused'); },
+      cancel: async () => { throw new Error('unused'); },
+    };
+
+    // Start with a fresh HynixMarket whose Binance rules cache for SKHYNIXUSDT is intentionally NOT populated
+    // (only Bybit refreshed; Binance instrument() fails once during refreshPositions so rules cache stays null),
+    // proving confirmInTransaction relies on preview's counterContractSize instead of the 10m rules cache.
+    const market = createHynixMarket({ connectors: [binance, bybit], accounts: SIM_BINDINGS, now: () => clock.now });
+    let readPeers: ReturnType<typeof executorHynixPeers> | undefined;
+    const ex = createExecutor({
+      store,
+      connectors: [binance, bybit, varConnector],
+      nativeRules: createNativeRules,
+      now: () => clock.now,
+      budgets: { callTimeoutMs: 50 },
+      checkHynixRebalance: (venue, _key, held) => market.checkCrossRebalance(venue, held, readPeers?.() ?? []),
+    });
+    readPeers = executorHynixPeers({ config: { accounts: [...SIM_BINDINGS] } as OilRuntime['config'] }, ex, { now: () => clock.now });
+    assert.equal(ex.acquire(), true);
+    for (const binding of SIM_BINDINGS) ex.registerAccount(binding);
+    ex.registerAccount({ venue: 'variational', environment: 'simulated', accountId: '0xvar', accountMode: 'one-way', credentialVersion: 1 });
+    await ex.refreshNativePortfolio();
+
+    binance.setPosition(BN, 'SKHYUSDT', 'short', '5');
+    binance.setPosition(BN, 'SKHYNIXUSDT', 'long', '0.25');
+    // Fail Binance instrument read during market.refreshPositions so market's Binance rules cache stays empty, while Bybit is fresh & flat.
+    const origInstrument = binance.instrument.bind(binance);
+    let failMarketRuleRead = true;
+    binance.instrument = async (symbol, opts) => {
+      if (failMarketRuleRead && symbol === 'SKHYNIXUSDT') throw new Error('transient rule read error');
+      return origInstrument(symbol, opts);
+    };
+    await market.refreshQuotes();
+    await market.refreshPositions();
+    failMarketRuleRead = false;
+
+    // 1) Even without Binance SKHYNIXUSDT cached in HynixMarket rules, preview & confirm succeed using preview's counterContractSize,
+    //    and publicPreview / persisted job JSON omit counterContractSize.
+    const previewOk = await ex.preview(rebalance('reduce'), SESSION);
+    assert.equal(Object.hasOwn(ex.publicPreview(previewOk), 'counterContractSize'), false);
+    assert.deepEqual(ex.publicPreview(previewOk).rebalance?.counter, { symbol: 'SKHYNIXUSDT', side: 'long', quantity: '0.25', positionMode: 'one-way' });
+
+    // 2) Variational credentials expire between preview and confirm -> confirm fails closed with 503 and creates 0 jobs.
+    varAvailable = false;
+    assert.throws(
+      () => ex.confirm({ previewId: previewOk.id, requestId: randomUUID(), confirmLive: true }, SESSION),
+      error => error instanceof ContractError && error.code === 'rebalance_cross_unavailable' && error.status === 503,
+    );
+    assert.deepEqual(ex.unfinished(), []);
+
+    // 3) While expired, preview also fails closed with 503.
+    await assert.rejects(
+      ex.preview(rebalance('reduce'), SESSION),
+      error => error instanceof ContractError && error.code === 'rebalance_cross_unavailable' && error.status === 503,
+    );
+
+    // 4) Recover Variational, preview + confirm succeed (persisted job counter stays exact 4 fields),
+    //    then expire Variational before tick -> guardRebalance fails job with 503 reason, sends 0 orders, releases locks.
+    varAvailable = true;
+    await ex.refreshNativePortfolio();
+    const previewSend = await ex.preview(rebalance('reduce'), SESSION);
+    const { job } = ex.confirm({ previewId: previewSend.id, requestId: randomUUID(), confirmLive: true }, SESSION);
+    const persisted = JSON.parse(String((store.db.prepare('SELECT json FROM jobs WHERE id = ?').get(job.id) as { json: string }).json));
+    assert.deepEqual(persisted.rebalance.counter, { symbol: 'SKHYNIXUSDT', side: 'long', quantity: '0.25', positionMode: 'one-way' });
+
+    varAvailable = false;
+    await ex.tick();
+    const failed = ex.jobView(job.id);
+    assert.equal(failed.status, 'failed');
+    assert.match(failed.reason ?? '', /Variational（账户连接不可用或凭据已失效）/);
+    assert.equal(failed.locked, false);
+    assert.equal(binance.calls.place, 0);
+    ex.close();
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
   }
 });

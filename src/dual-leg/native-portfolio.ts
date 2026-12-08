@@ -154,6 +154,12 @@ export interface NativePortfolioSummary {
   byCurrency: NativeCurrencySummary[];
 }
 
+export interface NativePortfolioAccountsSnapshot {
+  readEveryMs: number;
+  timeoutMs: number;
+  accounts: NativeAccountPortfolioView[];
+}
+
 export interface NativePortfolioView {
   now: number;
   readAt: number | null;
@@ -609,15 +615,19 @@ export function createNativePortfolio({
     await run;
   }
 
-  function view(rules: readonly NativeRuleSummary[], configuredVenues: readonly Venue[]): NativePortfolioView {
-    const current = syncSlots().map<NativeAccountPortfolioView>(slot => ({
+  function accountsSnapshot(): NativePortfolioAccountsSnapshot {
+    const accounts = syncSlots().map<NativeAccountPortfolioView>(slot => ({
       venue: slot.binding.venue,
       accountId: maskAccountId(slot.binding.accountId),
       accountMode: slot.binding.accountMode,
       balance: { ...slot.balance, data: slot.balance.data ? { ...slot.balance.data, usdt: slot.balance.data.usdt ? { ...slot.balance.data.usdt } : null } : null },
       positions: { ...slot.positions, data: slot.positions.data ? slot.positions.data.map(item => ({ ...item })) : null },
     }));
-    return summarizeNativePortfolio(current, rules, configuredVenues, readAt, timeoutMs, now());
+    return { readEveryMs: NATIVE_PORTFOLIO_READ_MS, timeoutMs, accounts };
+  }
+
+  function view(rules: readonly NativeRuleSummary[], configuredVenues: readonly Venue[]): NativePortfolioView {
+    return summarizeNativePortfolio(accountsSnapshot().accounts, rules, configuredVenues, readAt, timeoutMs, now());
   }
 
   function close(): void {
@@ -625,5 +635,5 @@ export function createNativePortfolio({
     slots.clear();
   }
 
-  return { refresh, view, close };
+  return { refresh, accountsSnapshot, view, close };
 }

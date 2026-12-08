@@ -47,8 +47,10 @@ function isSameVenuePaired(symbols: readonly [string, string], holdings: Readonl
 
 /**
  * Removes opposing same-contract holdings across venues in base units before single-venue pair balance is evaluated.
- * Stage 1 nets unpaired venues against each other first; Stage 2 nets any remaining unpaired leg against a same-venue
- * paired venue (mixed holdings). Two same-venue paired venues (four-leg) never net against each other.
+ * Stage 1 nets unpaired venues against each other across all symbols first, then recomputes sameVenuePaired so a
+ * hedge-mode venue whose cross leg just netted out is recognized as paired before Stage 2 runs. Stage 2 nets any
+ * remaining unpaired leg against a same-venue paired venue (mixed holdings). Two same-venue paired venues (four-leg)
+ * never net against each other.
  */
 export function offsetCrossVenuePositions(symbols: readonly [string, string], venues: readonly VenueBaseHoldings[]): CrossVenueNetResult[] {
   const states = venues.map((entry, index) => {
@@ -90,6 +92,11 @@ export function offsetCrossVenuePositions(symbols: readonly [string, string], ve
         if (!shortEntry.sameVenuePaired) netPair(longEntry, shortEntry, symbol);
       }
     }
+  }
+  for (const entry of ordered) {
+    entry.sameVenuePaired = isSameVenuePaired(symbols, entry.residual);
+  }
+  for (const symbol of symbols) {
     for (const longEntry of ordered) {
       if (longEntry.sameVenuePaired) continue;
       for (const shortEntry of ordered) {

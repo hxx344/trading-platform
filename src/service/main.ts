@@ -65,7 +65,7 @@ import { readImportResult } from './import-handoff.ts';
 import { legacyUpdateJob } from './update-legacy.ts';
 import { createRollbackPreviewView } from './rollback-preview.ts';
 import type { UpdateFetch } from './update.ts';
-import { executorHynixPeers, goldoilViews, hynixBalanceCheck, hynixBusy, hynixViews, nativePortfolioHynixPeers, oilViews, openHynixBalance, openOilPnl, openOilRules, oilSwitchBlockers, prepareOil, registerOilAccounts, strandedOilJobs, type OilRulesRuntime, type OilRuntime } from './oil.ts';
+import { executorHynixPeers, goldoilViews, hynixBalanceCheck, hynixBusy, hynixViews, oilViews, openHynixBalance, openOilPnl, openOilRules, oilSwitchBlockers, prepareOil, registerOilAccounts, strandedOilJobs, type OilRulesRuntime, type OilRuntime } from './oil.ts';
 import { oilSummary } from './oil-config.ts';
 import { closeMonitor, monitorStatus, openMonitor, settleMonitor, type MonitorRuntime } from './monitor.ts';
 import type { PerpetualMonitor } from '../monitor/perpetual.ts';
@@ -190,7 +190,7 @@ function nativeVenueMarket(market: VenueMarketSource): NativeVenueMarket {
 }
 
 /** Builds the connectors and the executor on an open store and brings the registered pairs in line with the config. */
-export async function wireService(config: ServiceConfig, secrets: ServiceSecrets, store: ReturnType<typeof openStore>, { fetchImpl, now = Date.now, log = (line: string) => process.stderr.write(`${line}\n`), leaseWaitMs = LEASE_WAIT_MS, oil, getOilRules, variationalConnector, hyperliquidConnector, venueConnectors = [], enableNativeSpreads, syncVariationalAccount, syncHyperliquidAccount, syncVenueAccounts, checkExternalNativeConflict }: { fetchImpl?: (url: string, init: RequestInit) => Promise<Response>; now?: () => number; log?: (line: string) => void; leaseWaitMs?: number; oil?: OilRuntime; getOilRules?: () => OilRulesRuntime | undefined; variationalConnector?: VenueConnector; hyperliquidConnector?: VenueConnector; venueConnectors?: readonly VenueConnector[]; enableNativeSpreads?: boolean; syncVariationalAccount?: (executor: Executor) => void; syncHyperliquidAccount?: (executor: Executor) => void; syncVenueAccounts?: (executor: Executor) => void; checkExternalNativeConflict?: (symbol: string, venues: readonly Venue[]) => void } = {}): Promise<ServiceWiring> {
+export async function wireService(config: ServiceConfig, secrets: ServiceSecrets, store: ReturnType<typeof openStore>, { fetchImpl, now = Date.now, log = (line: string) => process.stderr.write(`${line}\n`), leaseWaitMs = LEASE_WAIT_MS, oil, getOilRules, variationalConnector, hyperliquidConnector, venueConnectors = [], enableNativeSpreads, syncVariationalAccount, syncHyperliquidAccount, syncVenueAccounts, configuredExternalVenues, checkExternalNativeConflict }: { fetchImpl?: (url: string, init: RequestInit) => Promise<Response>; now?: () => number; log?: (line: string) => void; leaseWaitMs?: number; oil?: OilRuntime; getOilRules?: () => OilRulesRuntime | undefined; variationalConnector?: VenueConnector; hyperliquidConnector?: VenueConnector; venueConnectors?: readonly VenueConnector[]; enableNativeSpreads?: boolean; syncVariationalAccount?: (executor: Executor) => void; syncHyperliquidAccount?: (executor: Executor) => void; syncVenueAccounts?: (executor: Executor) => void; configuredExternalVenues?: () => readonly Venue[]; checkExternalNativeConflict?: (symbol: string, venues: readonly Venue[]) => void } = {}): Promise<ServiceWiring> {
   assertDistinctSigners(config, secrets);
   const address = (name: string): string => secrets.accounts.get(name)!.user;
   const byAddress = new Map([...secrets.accounts.values()].map(item => [item.user, item]));
@@ -217,7 +217,7 @@ export async function wireService(config: ServiceConfig, secrets: ServiceSecrets
   // With oil or Variational / screener, enable native spreads and register available connectors.
   const nativeSpreads = !!oil || !!enableNativeSpreads || !!store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='native_spread_rules'").get();
   const connectors = [...(oil?.connectors ?? []), ...(variationalConnector ? [variationalConnector] : []), ...(hyperliquidConnector ? [hyperliquidConnector] : []), ...venueConnectors];
-  const oilVenues = oil ? new Set(oil.config.accounts.map(account => account.venue)) : new Set<Venue>();
+  let readHynixPeers: ReturnType<typeof executorHynixPeers> | undefined;
   const executor: Executor = createExecutor({ store, connectors, environment: 'mainnet', now, transfers, adl: trading, positions: trading, enableGuard, transferConfigGuard, adlOnlyEnabledPairs: true,
     ...(nativeSpreads ? { nativeRules: createNativeRules } : {}),
     ...(checkExternalNativeConflict ? { checkExternalNativeConflict } : {}),
@@ -225,9 +225,10 @@ export async function wireService(config: ServiceConfig, secrets: ServiceSecrets
       const rules = getOilRules?.();
       if (!rules) throw new ContractError(503, 'rules_unavailable', '无法核对海力士规则持仓，暂不能手动调平');
       rules.checkHynixRebalance(venue, key);
-      if (oil) oil.hynix.checkCrossRebalance(venue, held, executor.nativeConfigured() ? nativePortfolioHynixPeers(executor.nativeState().portfolio, oilVenues, now) : []);
+      if (oil) oil.hynix.checkCrossRebalance(venue, held, readHynixPeers?.() ?? []);
     },
   });
+  readHynixPeers = oil ? executorHynixPeers(oil, executor, { now, ...(configuredExternalVenues ? { configuredExternalVenues } : {}) }) : undefined;
   const warnings: string[] = [];
   try {
     // A crashed instance leaves its lease for up to a minute; wait it out here rather than crash-looping under systemd.
@@ -625,6 +626,12 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
   });
   const bitgetConnector = createBitgetConnector({ credentials: bitgetAccount.credentials, market: bitgetMarket, ...(bitgetFetch ? { fetchImpl: bitgetFetch } : {}) });
   const venueMarkets = { aster: nativeVenueMarket(asterMarket), bitget: nativeVenueMarket(bitgetMarket) };
+  const configuredExternalVenues = (): Venue[] => [
+    ...(variationalSession.view().configured ? ['variational' as const] : []),
+    ...(hyperliquidAccount.view().configured ? ['hyperliquid' as const] : []),
+    ...(asterAccount.view().configured ? ['aster' as const] : []),
+    ...(bitgetAccount.view().configured ? ['bitget' as const] : []),
+  ];
   try {
     wiring = await wireService(config, secrets, store, {
       ...(fetchImpl ? { fetchImpl } : {}),
@@ -633,7 +640,8 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
       variationalConnector: varConnector,
       hyperliquidConnector: hlConnector,
       venueConnectors: [asterConnector, bitgetConnector],
-      enableNativeSpreads: Boolean(varDirectory || variationalSession.view().configured || hyperliquidAccount.view().configured || asterAccount.view().configured || bitgetAccount.view().configured),
+      enableNativeSpreads: Boolean(varDirectory || configuredExternalVenues().length > 0),
+      configuredExternalVenues,
       syncVariationalAccount: exec => {
         executorRef = exec;
         variationalSession.syncTradingAccount();
@@ -801,7 +809,7 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
   const oilPnl = oil ? openOilPnl(oil, dir) : undefined;
   // Hynix balance settings in their own file; one that cannot open keeps the default thresholds and refuses saves.
   const hynixBalance = oil ? openHynixBalance(dir) : undefined;
-  const readHynixPeers = oil ? executorHynixPeers(oil, executor) : undefined;
+  const readHynixPeers = oil ? executorHynixPeers(oil, executor, { configuredExternalVenues }) : undefined;
   const hynixCheck = oil && hynixBalance ? hynixBalanceCheck(oil, hynixBalance, { notify: text => notifier.notify(text, 'hynix-balance'), busy: hynixBusy(executor), log: line => process.stderr.write(`${line}\n`), readPeers: readHynixPeers }) : undefined;
   const oilText = `${oil ? `；原油执行账户 ${oil.config.accounts.length} 个` : ''}${options ? `；期权账户 1 个${options.running() ? '' : '（未启动，后台重试）'}` : ''}`;
   const closeBeforeRuntime = async () => {

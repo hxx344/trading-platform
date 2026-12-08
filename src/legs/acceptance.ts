@@ -87,7 +87,12 @@ export function createAcceptance<View>({
       const target = plan.legs[0], counter = plan.rebalance.counter;
       requireRebalanceAuthority(target.venue, target.accountKey, [
         { symbol: target.symbol, long: target.side === 'long' ? target.baseline : '0', short: target.side === 'short' ? target.baseline : '0', contractSize: target.instrument.contractSize },
-        { symbol: counter.symbol, long: counter.side === 'long' ? counter.quantity : '0', short: counter.side === 'short' ? counter.quantity : '0' },
+        {
+          symbol: counter.symbol,
+          long: counter.side === 'long' ? counter.quantity : '0',
+          short: counter.side === 'short' ? counter.quantity : '0',
+          ...(plan.counterContractSize ? { contractSize: plan.counterContractSize } : {}),
+        },
       ]);
     }
     const action = plan.rebalance ? REBALANCE_ACTION[plan.rebalance.method] : plan.intent.action;

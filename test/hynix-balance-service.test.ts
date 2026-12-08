@@ -14,7 +14,11 @@ import { pushedBooks, type CollectorBook } from '../src/dual-leg/pushed-books.ts
 import { DEFAULT_BALANCE_SETTINGS } from '../src/hynix/balance.ts';
 import { createBalanceStore, HYNIX_DATABASE } from '../src/hynix/balance-store.ts';
 import { BALANCE_ALERT_DELAY_MS, BALANCE_ALERT_REPEAT_MS, BALANCE_FAILURE_LOG_MS, createBalanceAlerts, describeBalance, fixed2 } from '../src/hynix/balance-alert.ts';
-import { hynixBalanceCheck, hynixBusy, hynixViews, nativePortfolioHynixPeers, oilLoops, openHynixBalance, type OilRuntime } from '../src/service/oil.ts';
+import { executorHynixPeers, hynixBalanceCheck, hynixBusy, hynixViews, nativePortfolioHynixPeers, oilLoops, openHynixBalance, type OilRuntime } from '../src/service/oil.ts';
+import type { VenueConnector } from '../src/connector.ts';
+import { createExecutor } from '../src/executor.ts';
+import { createNativeRules } from '../src/native-spread/rules.ts';
+import { openStore } from '../src/store.ts';
 import { createExecutorServer } from './executor-http-fixture.ts';
 import { createHarness } from './harness.ts';
 
@@ -794,4 +798,83 @@ test('跨所对家异常语义与告警恢复文案：单腿/未首读/反向对
   check();
   assert.equal(sent.length, 2);
   assert.match(sent[1]!, /^【海力士两腿已恢复平衡】Binance 海力士持仓已跨所对冲，无单所敞口（已剔除跨所对冲：多 SKHYUSDT 150 对 Variational）$/);
+});
+
+test('废弃 CEX 槽位不污染平衡，且外部对家凭据失效从 nativePortfolio 消失时仍 fail-safe 标不可用', async () => {
+  const v = venues();
+  v.binance.setPosition(SIM_ACCOUNTS.binance, 'SKHYUSDT', 'long', '150');
+  await v.read();
+
+  // Historical removed CEX (e.g. okx left in SQLite accounts with error) must be skipped and never poison Binance/Bybit.
+  const withoutLegacyCex = nativePortfolioHynixPeers({
+    readEveryMs: 15_000,
+    timeoutMs: 10_000,
+    accounts: [
+      { venue: 'okx', accountId: '***9', accountMode: 'cross', balance: { data: null, receivedAt: null, failedAt: v.clock.now, error: 'OKX 连接器不支持读取账户余额' }, positions: { data: null, receivedAt: null, failedAt: v.clock.now, error: 'OKX 连接器不支持读取原生持仓' } },
+      { venue: 'variational', accountId: '***2', accountMode: 'one-way', balance: { data: null, receivedAt: v.clock.now, failedAt: null, error: null }, positions: { data: [{ symbol: 'SKHYUSDT', side: 'short', quantity: '150' } as never], receivedAt: v.clock.now, failedAt: null, error: null } },
+    ],
+  }, new Set(['binance', 'bybit']), () => v.clock.now);
+  assert.deepEqual(withoutLegacyCex.map(p => [p.venue, p.ok]), [['variational', true]]);
+  assert.equal(row(v.market.balanceView(WIDE, withoutLegacyCex), 'binance').status, 'none');
+
+  // Real executor + nativePortfolio: when external connector available() flips false (expired JWT), activeNativeBindings drops it,
+  // yet executorHynixPeers MUST emit variational as ok: false / holdings: null so balanceView fails safe instead of false-alarming.
+  const dir = mkdtempSync(join(tmpdir(), 'pa-hynix-peer-'));
+  const store = openStore(join(dir, 'executor.sqlite'));
+  try {
+    let varAvailable = true;
+    const varConnector: VenueConnector = {
+      venue: 'variational',
+      capabilities: { ...v.binance.capabilities },
+      available: () => varAvailable,
+      accountBalance: async () => ({ venue: 'variational', accountId: '0xvar', currency: 'USDC', equity: '10000', available: '5000', walletBalance: '10000', unrealizedPnl: '0', initialMargin: '0', maintMargin: '0', usdt: null, receivedAt: v.clock.now }),
+      nativePositions: async () => ({
+        venue: 'variational', accountId: '0xvar', receivedAt: v.clock.now,
+        positions: [{ symbol: 'SKHYUSDT', venueSymbol: 'SKHY', side: 'short', quantity: '150', contracts: '150', contractSize: '1', entryPrice: '41', markPrice: '41', notional: '6150', unrealizedPnl: '0', leverage: null, liquidationPrice: null, updatedAt: v.clock.now, quoteCurrency: 'USDC', marginMode: 'cross' }],
+      }),
+      instrument: async () => { throw new Error('unused'); },
+      quote: async () => { throw new Error('unused'); },
+      account: async () => { throw new Error('unused'); },
+      place: async () => { throw new Error('unused'); },
+      query: async () => { throw new Error('unused'); },
+      cancel: async () => { throw new Error('unused'); },
+    };
+    const executor = createExecutor({ store, connectors: [v.binance, v.bybit, varConnector], nativeRules: createNativeRules, now: () => v.clock.now });
+    assert.equal(executor.acquire(), true);
+    for (const binding of SIM_BINDINGS) executor.registerAccount(binding);
+    executor.registerAccount({ venue: 'variational', environment: 'simulated', accountId: '0xvar', accountMode: 'one-way', credentialVersion: 1 });
+    await executor.refreshNativePortfolio();
+
+    let configuredExternal: ('variational' | 'bitget')[] = ['variational'];
+    const readPeers = executorHynixPeers({ config: { accounts: [...SIM_BINDINGS] } as OilRuntime['config'] }, executor, {
+      now: () => v.clock.now,
+      configuredExternalVenues: () => configuredExternal,
+    });
+
+    // Healthy external peer: Binance long 150 ADR vs Variational short 150 ADR -> none (cross-hedged).
+    assert.equal(row(v.market.balanceView(WIDE, readPeers()), 'binance').status, 'none');
+
+    // Credentials expire -> available() flips false -> slot disappears from nativePortfolioAccounts(), yet peer is still reported unavailable (holdings: null).
+    varAvailable = false;
+    assert.equal(executor.nativePortfolioAccounts().accounts.some(a => a.venue === 'variational'), false);
+    const expiredPeers = readPeers();
+    assert.deepEqual(expiredPeers.map(p => [p.venue, p.ok, p.holdings]), [['variational', false, null]]);
+    const bnUnavail = row(v.market.balanceView(WIDE, expiredPeers), 'binance');
+    assert.equal(bnUnavail.status, 'unavailable', '外部对家凭据失效时必须标不可用，不能退化成单腿误报');
+    assert.match(reason(bnUnavail), /Variational（账户连接不可用或凭据已失效）/);
+
+    // Even if an external venue was never registered (e.g. startup auth error) while configuredExternalVenues lists it -> still emitted unavailable.
+    configuredExternal = ['variational', 'bitget'];
+    const withUnregistered = readPeers();
+    assert.deepEqual(withUnregistered.map(p => [p.venue, p.ok, p.holdings]), [['variational', false, null], ['bitget', false, null]]);
+
+    // Once user intentionally clears both accounts (unregistered AND no longer configured), peers return empty cleanly.
+    configuredExternal = [];
+    assert.equal(executor.unregisterAccount('variational'), true);
+    assert.deepEqual(readPeers(), []);
+    executor.close();
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

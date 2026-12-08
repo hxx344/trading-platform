@@ -7005,7 +7005,12 @@ test('v0.206.0 [P0 #2]: off-hours de-leveraging genuinely lowers LTV below cap (
     chain.collateralApy = col0 - wdCol;
     chain.debtUsdc = debt0 - repaidUsdc;
     chain.borrowShares = shares0 - repShares;
-    chain.ltvBps = (chain.debtUsdc * 10n ** 24n * 10_000n) / (chain.collateralApy * chain.oraclePrice);
+    const market = chain.morphoMarket!;
+    market.totalBorrowAssets -= repaidUsdc;
+    market.totalBorrowShares -= repShares;
+    // Morpho oracleScale = 36 + loanDecimals - collateralDecimals; loanRaw / collateralValueRaw uses 1e36.
+    const currentLtvBps = () => chain.debtUsdc * 10n ** 36n * 10_000n / (chain.collateralApy * chain.oraclePrice);
+    chain.ltvBps = currentLtvBps();
     chain.operatorNonce += 1;
     const confirmBlk = 26_810_002;
     const confirmHash = '0x' + 'b2'.repeat(32);
@@ -7026,7 +7031,7 @@ test('v0.206.0 [P0 #2]: off-hours de-leveraging genuinely lowers LTV below cap (
     assert.equal(engine.store.getTx(deloopTx.id)?.status, 'confirmed');
     const postProjectedLtv = engine.stateView().anchor.projectedLtvPct;
     assert.ok(
-      postProjectedLtv !== null && postProjectedLtv !== undefined && postProjectedLtv < 58,
+      postProjectedLtv !== null && postProjectedLtv !== undefined && postProjectedLtv > 50 && postProjectedLtv < 58,
       `P0 #2(d): after step 1, projectedLtvPct (${postProjectedLtv}%) MUST drop strictly below 58%`,
     );
 
@@ -7053,34 +7058,75 @@ test('v0.206.0 [P0 #2]: off-hours de-leveraging genuinely lowers LTV below cap (
     assert.equal(builderCalls.length, 0, 'P0 #2(d): 2nd block MUST NOT re-trigger de-leveraging once LTV dropped below cap');
     assert.equal(engine.stateView().recentTxs.length, txCountBeforeBlk2);
 
-    // (iii) Idle USDC priority: restore high-LTV state WITH idle USDC -> MUST emit zero-slippage operator_repay instead of deloop!
-    chain.collateralApy = col0;
-    chain.debtUsdc = debt0;
-    chain.borrowShares = shares0;
-    chain.ltvBps = 6_200n;
-    chain.usdcBalance = 3_000n * 1_000_000n; // enough to pay down excess debt cleanly without selling collateral
-    const posRestore = engine.store.getPosition('pos-p02-1')!;
-    assert.equal(posRestore.status, 'hedged');
-    assert.equal(posRestore.unwoundHedgeQty, '4.78');
-    const proportional = BigInt(posRestore.closedCollateralApyRaw) * 1000n;
+    // (iii) STRC falls again while idle USDC arrives at the same partially unwound vault.
+    const beforeRepay = engine.store.getPosition('pos-p02-1')!;
+    assert.equal(beforeRepay.status, 'hedged');
+    assert.equal(beforeRepay.unwoundHedgeQty, '4.78');
+    assert.equal(BigInt(beforeRepay.borrowSharesRaw), chain.borrowShares);
+    assert.equal(BigInt(beforeRepay.collateralApyRaw) - BigInt(beforeRepay.closedCollateralApyRaw), chain.collateralApy);
+    const proportional = BigInt(beforeRepay.closedCollateralApyRaw) * 1000n;
     assert.ok(proportional > col0 * 478n && proportional < col0 * 479n, '不足 0.01 STRC 的本次比例余量仍计入本仓，后续减仓继续累计');
-    engine.store.updatePosition({ ...posRestore, status: 'hedged', closedCollateralApyRaw: '0', repaidDebtUsdcRaw: '0', updatedAt: nowMs });
+    const hedgeOrders = engine.store.listHedgesByPosition(beforeRepay.id);
+    const previousOrderCount = binanceState.placed.length;
+    assert.equal(Number(binanceState.shortQty), 5.22);
+    chain.usdcBalance += 3_000n * 1_000_000n;
     chain.blockNumber = 26_810_004;
+    nowMs += 12_000;
+    chain.blockTimestampSec = Math.floor(nowMs / 1000);
+    binanceState.bid = '59.90';
+    binanceState.ask = '60.10';
+    snap = makeSnapshot({ now: nowMs, blockNumber: chain.blockNumber, cappedCr: 0.99, cappedCrOffHours: true,
+      cappedCrUpdatedAt: weekendCrAtMs, cappedCrSampleFresh: true, cappedCrState: 'off_hours',
+      strcOracleUsd: 100, strcMark: 60, apxBuy: 0.82, apxSell: 0.81, apyInApx: 1.43 });
     ws.pushBlock(26_810_004);
     await waitFor(() => engine.stateView().recentTxs.some(t => t.kind === 'operator_repay' && t.status === 'inflight'));
     const idleRepayTx = engine.stateView().recentTxs.find(t => t.kind === 'operator_repay' && t.status === 'inflight')!;
-    const idleRepayCtx = JSON.parse(idleRepayTx.contextJson ?? '{}') as { repayAssetsRaw: string };
-    assert.ok(BigInt(idleRepayCtx.repayAssetsRaw) > 0n, 'P0 #2(a): idle USDC must be used for zero-slippage operatorRepay');
-    engine.store.updateTx({ ...idleRepayTx, status: 'dropped', updatedAt: nowMs });
+    const idleRepayCtx = JSON.parse(idleRepayTx.contextJson!);
+    const paid = BigInt(idleRepayCtx.repayAssetsRaw);
+    assert.equal(idleRepayCtx.preBorrowSharesRaw, beforeRepay.borrowSharesRaw);
+    assert.equal(idleRepayCtx.repaySharesRaw, '0');
+    assert.ok(paid > 0n && paid <= chain.usdcBalance && paid < chain.debtUsdc);
+    const burned = paid * (market.totalBorrowShares + 1_000_000n) / (market.totalBorrowAssets + 1n);
+    assert.ok(burned > 0n && burned < chain.borrowShares);
+    chain.usdcBalance -= paid;
+    chain.debtUsdc -= paid;
+    chain.borrowShares -= burned;
+    market.totalBorrowAssets -= paid;
+    market.totalBorrowShares -= burned;
+    chain.ltvBps = currentLtvBps();
+    chain.operatorNonce++;
+    chain.blockNumber = chain.finalizedBlockNumber = 26_810_005;
+    const repayBlockHash = '0x' + 'b5'.repeat(32);
+    chain.blockHashes.set(chain.blockNumber, repayBlockHash);
+    chain.receipts.set(idleRepayTx.txHash, { transactionHash: idleRepayTx.txHash, from: OP_ADDR, to: VAULT_ADDR, status: '0x1',
+      blockNumber: '0x' + chain.blockNumber.toString(16), blockHash: repayBlockHash, logs: operatorRepayLogs(paid, burned) });
+    await engine.maintenanceTick();
+    const settledRepay = engine.store.getTx(idleRepayTx.id)!;
+    assert.equal(settledRepay.status, 'confirmed');
+    assert.equal(settledRepay.finalityState, 'finalized');
+    const repayEvidence = JSON.parse(settledRepay.contextJson!);
+    assert.equal(repayEvidence.repaidAssetsRaw, paid.toString());
+    assert.equal(repayEvidence.repaidSharesRaw, burned.toString());
+    const afterRepay = engine.store.getPosition(beforeRepay.id)!;
+    assert.equal(afterRepay.status, 'hedged');
+    assert.equal(afterRepay.borrowSharesRaw, chain.borrowShares.toString());
+    assert.equal(BigInt(afterRepay.repaidDebtUsdcRaw), repaidUsdc + paid);
+    assert.equal(afterRepay.closedCollateralApyRaw, beforeRepay.closedCollateralApyRaw);
+    assert.equal(afterRepay.collateralApyRaw, beforeRepay.collateralApyRaw);
+    assert.equal(afterRepay.hedgeQty, beforeRepay.hedgeQty);
+    assert.equal(afterRepay.unwoundHedgeQty, '4.78');
+    assert.equal(afterRepay.hedgeFeeUsdc, beforeRepay.hedgeFeeUsdc);
+    assert.deepEqual(engine.store.listHedgesByPosition(beforeRepay.id), hedgeOrders);
+    assert.equal(binanceState.placed.length, previousOrderCount);
+    assert.equal(Number(binanceState.shortQty), 5.22);
 
     // (v) Stale feed RPC (>2h offline) MUST NOT falsely trigger market-closed offHours de-leveraging!
     builderCalls.length = 0;
-    chain.usdcBalance = 0n;
     chain.crValid = false; // wallet RPC has no fresh CR either
     await (engine as unknown as { refreshWalletOnchainState(s: AbortSignal, f: boolean): Promise<boolean> }).refreshWalletOnchainState(new AbortController().signal, true);
     snap = makeSnapshot({
       now: nowMs,
-      blockNumber: 26_810_005,
+      blockNumber: 26_810_006,
       cappedCr: 0.99,
       cappedCrOffHours: true,
       cappedCrUpdatedAt: nowMs - 4 * 3_600_000,
@@ -7096,7 +7142,7 @@ test('v0.206.0 [P0 #2]: off-hours de-leveraging genuinely lowers LTV below cap (
     assert.equal(staleCtx.offHours, false, 'P0 #2(c): stale feed RPC (>2h) MUST NEVER set offHours=true');
     await (engine as unknown as {
       evaluateActivePositionExits(b: number, c: unknown, sig: AbortSignal, e: number, sid: string | null): Promise<void>;
-    }).evaluateActivePositionExits(26_810_005, staleCtx, new AbortController().signal, (engine as unknown as { controlEpoch: number }).controlEpoch, engine.stateView().sessionId);
+    }).evaluateActivePositionExits(26_810_006, staleCtx, new AbortController().signal, (engine as unknown as { controlEpoch: number }).controlEpoch, engine.stateView().sessionId);
     assert.equal(builderCalls.length, 0, 'P0 #2(c): stale feed RPC must submit ZERO off-hours de-leveraging txs');
   } finally {
     await engine.drain();

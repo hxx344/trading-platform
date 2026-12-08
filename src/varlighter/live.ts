@@ -1556,7 +1556,7 @@ export function createLiveTrader(deps: LiveDeps) {
         const reqBandBps = Math.max(0, check.entryBps - feeOneWay);
         const netEdgeBps = direction === 'a_rich'
           ? ((qa.bid * (1 - strategy.aFeeBps / 1e4)) / (ratio * qb.ask * (1 + strategy.bFeeBps / 1e4)) - 1) * 1e4 - strategy.entryBaseline
-          : strategy.entryBaseline - ((qa.ask * (1 + strategy.aFeeBps / 1e4)) / (ratio * qb.bid * (1 - strategy.bFeeBps / 1e4)) - 1) * 1e4;
+          : ((ratio * qb.bid * (1 - strategy.bFeeBps / 1e4)) / (qa.ask * (1 + strategy.aFeeBps / 1e4)) - 1) * 1e4 + strategy.entryBaseline;
         if (!Number.isFinite(netEdgeBps) || netEdgeBps < reqBandBps - 1e-6) {
           return `实时净溢价 ${fmt(netEdgeBps, 1)} 基点低于轨道门槛 ${fmt(reqBandBps, 1)}`;
         }
@@ -1815,11 +1815,14 @@ export function createLiveTrader(deps: LiveDeps) {
             ({ aQty: qA, bQty: qB } = quantizeBoundedPairQty(qA - stepAVal, pos.ratio, a.market.sizeDecimals, b.market.sizeDecimals, m.oldTotalA, m.oldTotalB));
             nextUsd = Math.round(Math.max(qA * expA, qB * expB) * 100) / 100;
           }
+          const coversAllOld = qA >= m.oldTotalA - stepAVal / 2 && qB >= m.oldTotalB - stepOf(b) / 2;
           const minOk = qA > 0 && qB > 0 && nextUsd <= settings.limits.perTradeUsd
-            && (a.market.minBase <= 0 || qA >= a.market.minBase)
-            && (b.market.minBase <= 0 || qB >= b.market.minBase)
-            && (a.market.minQuote <= 0 || qA * expA >= a.market.minQuote)
-            && (b.market.minQuote <= 0 || qB * expB >= b.market.minQuote);
+            && (coversAllOld || (
+              (a.market.minBase <= 0 || qA >= a.market.minBase)
+              && (b.market.minBase <= 0 || qB >= b.market.minBase)
+              && (a.market.minQuote <= 0 || qA * expA >= a.market.minQuote)
+              && (b.market.minQuote <= 0 || qB * expB >= b.market.minQuote)
+            ));
           if (!minOk) return false;
           const prevMode = m.mode, prevQty = pos.plan.qty, prevBQty = pos.plan.bQty, prevNotional = pos.strategy?.notionalUsd;
           m.mode = 'cross_unwind';

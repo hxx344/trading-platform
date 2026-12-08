@@ -406,6 +406,7 @@ interface L2HarnessOptions {
   maxPairNotionalUsd?: number;
   l2MinOrderUsd?: number;
   deployerFeeScale?: string;
+  xyzFeeBps?: number | null;
   userFeesSnap?: { userCrossRate: number; referralDiscount?: number; stakingDiscount?: number };
   liveOn?: boolean;
   directions?: ('a_rich' | 'a_cheap')[];
@@ -479,7 +480,7 @@ function setupL2EngineHarness(t: test.TestContext, opts: L2HarnessOptions = {}) 
 
   store.setState(SETTINGS_KEY, {
     revision: 1,
-    global: { ...DEFAULT_GLOBAL, minSamples: 15, slippageBps: 20, minNetBps: 1, xyzFeeBps: 0.9, entropyFeeBps: 0.2 },
+    global: { ...DEFAULT_GLOBAL, minSamples: 15, slippageBps: 20, minNetBps: 1, xyzFeeBps: opts.xyzFeeBps === undefined ? 0.9 : opts.xyzFeeBps, entropyFeeBps: 0.2 },
     symbols: opts.directions ? { [pairKeyStr]: { ...DEFAULT_SYMBOL, directions: opts.directions } } : {},
     confirmed: [pairKeyStr],
     combos: ['xyz|entropy'],
@@ -1138,6 +1139,7 @@ test('R3 回测：P1-1 l2_band 切片不足/confirmOpen 拒绝不崩溃，P2-4 2
 test('§72：l2_band HL 实扣毛费口径（忽略 entropyFeeBps=0.2）、过期 L2 帧安静过滤与 live 毛费记账', async t => {
   const h = setupL2EngineHarness(t, {
     deployerFeeScale: '1',
+    xyzFeeBps: null,
     userFeesSnap: { userCrossRate: 0.00045, referralDiscount: 0.04, stakingDiscount: 0 },
     liveOn: false,
   });
@@ -1161,6 +1163,41 @@ test('§72：l2_band HL 实扣毛费口径（忽略 entropyFeeBps=0.2）、过�
   const symView = h.engine.views.symbol(pairKeyStr, 24);
   assert.equal(symView.fees.a, 0.864);
   assert.equal(symView.fees.b, 0.864);
+
+  // 验证 P3：userFees 快照刷新后 arbSnapshots 缓存即时失效，不滞后 refreshSec
+  h.store.addEntropyFeeSnapshot({
+    accountHash: entropyAccountHashOf(MAIN_ADDR),
+    at: h.clock + 100,
+    userCrossRate: 0.00045,
+    userAddRate: 0.00015,
+    referralDiscount: 0,
+    stakingDiscount: 0,
+    hypePriceUsd: 25,
+    assumedFeeBps: 0.2,
+  });
+  const candAfterSnap = h.engine.views.arb().candidates.find(c => c.key === pairKeyStr);
+  assert.equal(candAfterSnap?.feeRoundTripBps, 3.6, 'userFees 快照更新后 arbView 应立即切换至 0.9 bps/腿（往返 3.6）');
+  assert.equal(candAfterSnap?.adaptive?.breakdown?.feeRoundTripBps, 3.6, 'arbSnapshots 缓存应随 userFees 快照变化立即失效');
+  // 恢复 4% 折扣快照（0.864 bps）继续测试
+  h.store.addEntropyFeeSnapshot({
+    accountHash: entropyAccountHashOf(MAIN_ADDR),
+    at: h.clock + 200,
+    userCrossRate: 0.00045,
+    userAddRate: 0.00015,
+    referralDiscount: 0.04,
+    stakingDiscount: 0,
+    hypePriceUsd: 25,
+    assumedFeeBps: 0.2,
+  });
+
+  // 验证 P2-3：xyzFeeBps 显式手动填写时尊重手动值，而 entropyFeeBps=0.2 仍按 HL 实扣毛费忽略
+  const stBeforeManual = h.engine.views.state().settings;
+  h.engine.views.settings({ revision: stBeforeManual.revision, global: { ...stBeforeManual.global, xyzFeeBps: 1.25, entropyFeeBps: 0.2 } });
+  const manualRow = h.engine.views.state().rows.find(r => r.key === pairKeyStr);
+  assert.equal(manualRow?.aFeeBps, 1.25, '显式填写 xyzFeeBps 时应尊重手动值');
+  assert.equal(manualRow?.bFeeBps, 0.864, 'entropy 仍应忽略默认 0.2 返佣值并采用实扣毛费 0.864');
+  const stAfterManual = h.engine.views.state().settings;
+  h.engine.views.settings({ revision: stAfterManual.revision, global: { ...stAfterManual.global, xyzFeeBps: null, entropyFeeBps: 0.2 } });
 
   // 1) 过期 L2 帧安静过滤：先推一帧穿档 L2（此时 live.on=false 不发单），同毫秒再推更差 BBO，再开启 live.on 并触发 BBO 推送 -> 必须 0 发单、0 skip
   h.clock += 5_000;
@@ -1355,5 +1392,136 @@ test('§72：l2_band 纯双轨三类解冻护栏（live.on=false、兄弟 stuck�
     assert.equal(h.engine.live()!.active().length, 0, '粉尘残仓应由对侧轨道一次性全平归零');
     const dustOrders = h.orderLog.slice(ordersBefore);
     assert.ok(dustOrders.length === 2 && dustOrders.every(o => o.reduceOnly && Math.abs(o.qty - 0.03) < 1e-6), '粉尘全平单应为 reduceOnly 且精确覆盖剩余 0.03');
+  }
+
+  // 场景 5（R3 P1-2）：关闭 arbConfig.enabled / 移出配对后，存量 l2_band 仓仍保持纯双轨减仓（不回退旧 stop/revert 平仓，且对侧轨道可 reduceOnly 平清）
+  {
+    const h = setupL2EngineHarness(t, { maxOrderUsd: 300, maxPairNotionalUsd: 2000, clipCooldownSec: 1 });
+    t.after(() => h.close());
+    await h.engine.refreshCatalog(new AbortController().signal, 'xyz');
+    await h.engine.refreshCatalog(new AbortController().signal, 'entropy');
+    h.engine.startStreams();
+    await new Promise(resolve => setImmediate(resolve));
+    await h.engine.refreshAccounts(() => new AbortController().signal);
+
+    h.clock += 5_000;
+    h.pushL2([[180.22, 2.0]], [[180.30, 5.0]], [[179.95, 5.0]], [[180.00, 2.0]]);
+    await h.engine.live()!.idle();
+    assert.equal(h.engine.live()!.active().length, 1);
+
+    // 停用自适应套利（enabled=false）
+    h.engine.views.arbConfig({ enabled: false, pairs: [] });
+    const ordersAfterDisable = h.orderLog.length;
+    // 推送回到中轴且超过止损线的极端同向价差：不应触发旧 revert/stop 平仓
+    h.clock += 2_000;
+    h.pushL2([[180.90, 5.0]], [[180.95, 5.0]], [[179.95, 5.0]], [[180.00, 5.0]]);
+    await h.engine.live()!.idle();
+    assert.equal(h.engine.live()!.active().length, 1, '停用 arbConfig 后存量 l2_band 仓绝不应回退触发旧 stop/revert 平仓');
+    assert.equal(h.orderLog.length, ordersAfterDisable);
+
+    // 推送对侧轨道 a_cheap 深度：仍可通过纯双轨 reduceOnly 平清且绝不反手新开
+    h.clock += 2_000;
+    h.pushL2([[179.60, 5.0]], [[179.70, 10.0]], [[180.00, 10.0]], [[180.10, 5.0]]);
+    await h.engine.live()!.idle();
+    assert.equal(h.engine.live()!.active().length, 0, '停用 arbConfig 后存量 l2_band 仓仍应由对侧 L2 轨道纯减仓平清');
+    const closeOrders = h.orderLog.slice(ordersAfterDisable);
+    assert.ok(closeOrders.length === 2 && closeOrders.every(o => o.reduceOnly), '停用后对侧减仓必须全部 reduceOnly=true');
+  }
+
+  // 场景 6（R3 P2-2）：live.on=true（可翻仓态）+ 粉尘残仓 + 薄盘口（<$20 无法凑够新开 $10）仍可自动回退为纯减仓平清粉尘
+  {
+    const h = setupL2EngineHarness(t, { maxOrderUsd: 300, maxPairNotionalUsd: 2000, l2MinOrderUsd: 10, clipCooldownSec: 1 });
+    t.after(() => h.close());
+    await h.engine.refreshCatalog(new AbortController().signal, 'xyz');
+    await h.engine.refreshCatalog(new AbortController().signal, 'entropy');
+    h.engine.startStreams();
+    await new Promise(resolve => setImmediate(resolve));
+    await h.engine.refreshAccounts(() => new AbortController().signal);
+
+    h.clock += 5_000;
+    h.pushL2([[180.22, 2.0]], [[180.30, 5.0]], [[179.95, 5.0]], [[180.00, 2.0]]);
+    await h.engine.live()!.idle();
+    const orig = h.engine.live()!.active()[0]!;
+    h.store.saveLive({
+      ...orig,
+      a: { ...orig.a, qty: 1.0, exitQty: 0.97, exitQuote: 0.97 * 180 },
+      b: { ...orig.b, qty: 1.0, exitQty: 0.97, exitQuote: 0.97 * 180 },
+    });
+    await h.restart();
+    // 保持 live.on = true，但对侧可穿深度只有 0.08（$14.4 -> takeFraction 0.5 下仅 $7.2 < minOrderUsd $10）
+    const ordersBefore = h.orderLog.length;
+    h.clock += 2_000;
+    h.pushL2([[179.60, 5.0]], [[179.70, 0.08]], [[180.00, 0.08]], [[180.10, 5.0]]);
+    await h.engine.live()!.idle();
+    assert.equal(h.engine.live()!.active().length, 0, '可翻仓态遇薄盘口时，粉尘残仓应自动回退纯减仓一次性平清');
+    const dustOrders = h.orderLog.slice(ordersBefore);
+    assert.ok(dustOrders.length === 2 && dustOrders.every(o => o.reduceOnly && Math.abs(o.qty - 0.03) < 1e-6));
+  }
+
+  // 场景 7（R3 P1-1）：a_cheap 方向非零大基线（-100 bps）下 liveSpreadProblem 与 planL2BandArb 乘性公式严格等价，不误拒合法边界信号
+  {
+    const dir = makeTempDir('dex-l2-acheap-eq-');
+    t.after(() => removeTempDir(dir));
+    const store = openVarLighterStore(path.join(dir, 'v.sqlite'));
+    const keys = createLiveKeysStore(dir);
+    keys.set('entropy', { address: MAIN_ADDR, privateKey: AGENT_PK });
+    let clock = T0;
+    const curPair = makePair(1, 2, 2);
+    // midline = -100 bps，band = 10 bps => reqBps = band - midline = +110 bps，fee = 0.864 / leg
+    const aFee = 0.864, bFee = 0.864;
+    const midline = -100, band = 10;
+    // 构造刚好略过门槛 (+0.05 bps 净余量) 的 a_cheap 盘口：bBid * (1-bFee) / (aAsk * (1+aFee)) = 1 + (110.05)/1e4
+    const aAsk = 100.0;
+    const bBid = aAsk * (1 + aFee / 1e4) * (1 + 110.05 / 1e4) / (1 - bFee / 1e4);
+    const aBook = { bids: [[aAsk - 0.02, 5]] as [number, number][], asks: [[aAsk, 5]] as [number, number][], at: clock };
+    const bBook = { bids: [[bBid, 5]] as [number, number][], asks: [[bBid + 0.02, 5]] as [number, number][], at: clock };
+    const planRes = planL2BandArb({
+      pair: curPair, direction: 'a_cheap', aBook, bBook,
+      aFeeBps: aFee, bFeeBps: bFee, midlineBps: midline, bandBps: band, invAddBps: 0,
+      takeFraction: 0.5, minOrderUsd: 10, maxOrderUsd: 300, now: clock, maxBookAgeMs: 10_000,
+    });
+    assert.equal(planRes.ok, true, 'planL2BandArb 应放行刚好越过 -100 bps 基线 + 10 bps 轨道的 a_cheap 信号');
+
+    store.setState(LIVE_SETTINGS_KEY, {
+      ...DEFAULT_LIVE_SETTINGS,
+      on: true,
+      pairs: [curPair.key],
+      limits: { ...DEFAULT_LIVE_SETTINGS.limits, perTradeUsd: 1000, maxOpen: 4, slippageBps: 60 },
+    }, clock);
+    store.setState(LIVE_EXEC_KEY, { ...DEFAULT_LIVE_EXEC, confirmMs: 0, openLegASlippageBps: 3, autoSizeByBalance: true, maxLeverage: 1 }, clock);
+    store.setState(LIVE_EXEC_BRAKES_KEY, { hedgeQuietMs: 0, openQuoteMaxAgeMs: 15_000, openSignalMaxLagMs: 2_000, volatilityPauseBps: 200, volatilityPauseSec: 300, missPauseCount: 3, missPauseSec: 300, momentumBlockBps: 0 }, clock);
+    const trader = createLiveTrader({
+      store, keys, now: () => clock, log: () => {},
+      pairOf: k => (k === curPair.key ? curPair : undefined),
+      strategyProblem: () => null,
+      venueProblem: () => null,
+      quote: leg => leg.venue === 'xyz'
+        ? { bid: aAsk - 0.02, ask: aAsk, at: clock, changedAt: clock, bidSz: 5, askSz: 5 }
+        : { bid: bBid, ask: bBid + 0.02, at: clock, changedAt: clock, bidSz: 5, askSz: 5 },
+      depth: () => null,
+      takerFeeBps: () => 0.2,
+      account: () => ({ at: clock, snapshot: { collateral: 50_000, equity: 50_000, available: 49_000, marginUsed: 0, positions: [] } }),
+      async readAccount() { return { collateral: 50_000, equity: 50_000, available: 49_000, marginUsed: 0, positions: [] }; },
+      signalFor: () => new AbortController().signal,
+      trader: () => ({
+        async place(order) { return { kind: 'done' as const, filledQty: order.qty, avgPrice: order.limit, note: 'ok' }; },
+        async placeBatch(orders) { return orders.map(o => ({ kind: 'done' as const, filledQty: o.qty, avgPrice: o.limit, note: 'ok' })); },
+        async resolve() { return { kind: 'absent' as const, reason: 'none' }; },
+      }),
+    });
+    const prep = trader.prepare(curPair, {
+      direction: 'a_cheap',
+      notionalUsd: planRes.plan.notionalUsd,
+      signalAt: clock,
+      openMode: 'parallel_ioc',
+      iocSlippageBps: 40,
+      l2Band: true,
+      clipPolicy: { isArb: true, maxClipsPerPair: 4, maxPairNotionalUsd: 2000, clipCooldownMs: 1000, inventoryMode: 'rolling', profile: 'l2_band', l2HedgeMode: 'wide_ioc', l2PreSendGuard: true },
+      exactPlan: { aQty: planRes.plan.aQty, bQty: planRes.plan.bQty, aExpected: planRes.plan.aWorstPx, bExpected: planRes.plan.bWorstPx, notionalUsd: planRes.plan.notionalUsd },
+      check: { entryBps: band + aFee + bFee, exitBps: 0, stopBps: 50, slippageBps: 20, minNetBps: 1 },
+      strategy: { entrySpread: -110.05, entryBaseline: midline, entryRegime: 'rth', aFeeBps: aFee, bFeeBps: bFee, estimated: false, l2Band: true },
+    }, sampleAt(clock, aAsk, bBid));
+    assert.equal(typeof prep, 'function', `liveSpreadProblem 在 a_cheap 非零大基线边界必须与 planL2BandArb 严格等价（实际返回：${typeof prep === 'string' ? prep : 'ok'}）`);
+    store.close();
   }
 });

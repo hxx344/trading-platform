@@ -7,6 +7,7 @@ import type { RpcClient } from '../src/mev/rpc.ts';
 import { APYX_CONTRACTS, KYBER_DSLO_CONTRACTS } from '../src/apyx/contracts.ts';
 import {
   KYBER_FEE_COLLECTED_TOPIC,
+  KYBER_ORDER_CANCELED_TOPIC,
   KYBER_ORDER_FILLED_TOPIC,
   encodeKyberNonceCall,
   encodeKyberRemainingRawCall,
@@ -15,6 +16,7 @@ import {
 import {
   readKyberNonceAtBlock,
   readKyberRemainingRawAtBlock,
+  hasFinalizedKyberOrderCancel,
   verifyKyberBlockFinalized,
   verifyKyberOrderFinality,
 } from '../src/apyx/kyber-finality.ts';
@@ -32,7 +34,7 @@ function blockHashFor(num: number, salt = 0): Hex {
 
 function makeOrderFilledLog(opts: {
   orderHash: Hex;
-  remainingRawAfter: bigint;
+  remainingMakerAmount: bigint;
   makingAmount: bigint;
   takingAmount: bigint;
   txHash: Hex;
@@ -49,7 +51,7 @@ function makeOrderFilledLog(opts: {
     ],
     data: abiCoder.encode(
       ['uint256', 'uint256', 'uint256'],
-      [opts.remainingRawAfter, opts.makingAmount, opts.takingAmount],
+      [opts.remainingMakerAmount, opts.makingAmount, opts.takingAmount],
     ),
     transactionHash: opts.txHash,
     logIndex: `0x${opts.logIndex.toString(16)}`,
@@ -137,6 +139,7 @@ function makeMockFinalityRpc(opts: {
         const filter = (params?.[0] ?? {}) as { blockHash?: string; topics?: Array<string | null> };
         const blockHash = String(filter.blockHash ?? '').toLowerCase();
         const topic0 = filter.topics?.[0]?.toLowerCase() ?? null;
+        assert.notEqual(topic0, KYBER_FEE_COLLECTED_TOPIC, '单笔订单费用应能由其规范成交流水计算');
         const list = opts.logsByBlockHash.get(blockHash) ?? [];
         return list.filter(l => !topic0 || l.topics?.[0]?.toLowerCase() === topic0);
       }
@@ -158,7 +161,7 @@ test('verifyKyberBlockFinalized 使用 EIP-2935 历史根验证规范块，未�
     number: 110,
     hash: blockHashFor(110),
     parentHash: blockHashFor(109),
-    timestamp: (1_800_000_000 + 110 * 12) * 1000,
+    timestamp: 1_800_000_000 + 110 * 12,
   };
   const rpc = makeMockFinalityRpc({
     canonicalBlockHashes: canonical,
@@ -180,7 +183,7 @@ test('verifyKyberBlockFinalized 使用 EIP-2935 历史根验证规范块，未�
   assert.equal(await readKyberNonceAtBlock(rpc, MAKER_ADDR, finalHeader.hash), 12n);
 });
 
-test('verifyKyberOrderFinality：完全成交 + FeeCollected 守恒通过；部分成交守恒通过；链上硬撤单 remainingRaw=1 通过', async () => {
+test('verifyKyberOrderFinality：完全成交逐笔计费，同交易其他订单费用单列；部分成交守恒通过；链上硬撤单 remainingRaw=1 通过', async () => {
   const h100 = blockHashFor(100);
   const h105 = blockHashFor(105);
   const h110 = blockHashFor(110);
@@ -189,7 +192,7 @@ test('verifyKyberOrderFinality：完全成交 + FeeCollected 守恒通过；部�
     number: 110,
     hash: h110,
     parentHash: blockHashFor(109),
-    timestamp: (1_800_000_000 + 110 * 12) * 1000,
+    timestamp: 1_800_000_000 + 110 * 12,
   };
   const tx1 = ('0x' + '11'.repeat(32)) as Hex;
   const tx2 = ('0x' + '22'.repeat(32)) as Hex;
@@ -201,7 +204,7 @@ test('verifyKyberOrderFinality：完全成交 + FeeCollected 守恒通过；部�
       [h100, [
         makeOrderFilledLog({
           orderHash: ORDER_HASH,
-          remainingRawAfter: 600_000_001n,
+          remainingMakerAmount: 600_000_000n,
           makingAmount: 400_000_000n,
           takingAmount: 440_000_000_000_000_000_000n,
           txHash: tx1,
@@ -210,11 +213,12 @@ test('verifyKyberOrderFinality：完全成交 + FeeCollected 守恒通过；部�
           blockHash: h100,
         }),
         makeFeeLog({ amount: 400_000n, txHash: tx1, logIndex: 3, blockNumber: 100, blockHash: h100 }),
+        makeFeeLog({ amount: 75_000n, txHash: tx1, logIndex: 4, blockNumber: 100, blockHash: h100 }), // 同笔交易另一订单
       ]],
       [h105, [
         makeOrderFilledLog({
           orderHash: ORDER_HASH,
-          remainingRawAfter: 1n,
+          remainingMakerAmount: 0n,
           makingAmount: 600_000_000n,
           takingAmount: 660_000_000_000_000_000_000n,
           txHash: tx2,
@@ -231,7 +235,6 @@ test('verifyKyberOrderFinality：完全成交 + FeeCollected 守恒通过；部�
     orderHash: ORDER_HASH,
     makingAmountRaw: 1_000_000_000n,
     feeUnits: 100,
-    makerAsset: APYX_CONTRACTS.usdc,
     candidateBlockNumbers: [100, 105],
     finalHeader,
   });
@@ -248,7 +251,7 @@ test('verifyKyberOrderFinality：完全成交 + FeeCollected 守恒通过；部�
       [h100, [
         makeOrderFilledLog({
           orderHash: ORDER_HASH,
-          remainingRawAfter: 600_000_001n,
+          remainingMakerAmount: 600_000_000n,
           makingAmount: 400_000_000n,
           takingAmount: 440_000_000_000_000_000_000n,
           txHash: tx1,
@@ -264,22 +267,21 @@ test('verifyKyberOrderFinality：完全成交 + FeeCollected 守恒通过；部�
     orderHash: ORDER_HASH,
     makingAmountRaw: 1_000_000_000n,
     feeUnits: 100,
-    makerAsset: APYX_CONTRACTS.usdc,
     candidateBlockNumbers: [100],
     finalHeader,
   });
   assert.equal(partialRes.conservationOk, true);
   assert.equal(partialRes.remainingMakerAtFinalized, 600_000_000n);
-  assert.equal(partialRes.totalFeeRaw, 400_000n); // 无 FeeCollected 日志时按公式兜底
+  assert.equal(partialRes.totalFeeRaw, 400_000n);
 
-  // 3) 部分成交后链上硬撤单（remainingRaw=1, canceledOnchain=true）-> 允许
+  // 3) 部分成交后取得了最终撤单事件，撤前余量与已核实的成交相符
   const canceledRpc = makeMockFinalityRpc({
     canonicalBlockHashes: canonical,
     logsByBlockHash: new Map([
       [h100, [
         makeOrderFilledLog({
           orderHash: ORDER_HASH,
-          remainingRawAfter: 600_000_001n,
+          remainingMakerAmount: 600_000_000n,
           makingAmount: 400_000_000n,
           takingAmount: 440_000_000_000_000_000_000n,
           txHash: tx1,
@@ -288,6 +290,12 @@ test('verifyKyberOrderFinality：完全成交 + FeeCollected 守恒通过；部�
           blockHash: h100,
         }),
       ]],
+      [h105, [{
+        address: KYBER_DSLO_CONTRACTS.protocol,
+        topics: [KYBER_ORDER_CANCELED_TOPIC, abiCoder.encode(['address'], [MAKER_ADDR])],
+        data: abiCoder.encode(['bytes32', 'uint256'], [ORDER_HASH, 600_000_001n]),
+        transactionHash: tx2, logIndex: 0, blockNumber: 105, blockHash: h105,
+      }]],
     ]),
     remainingRawAtFinalized: 1n,
   });
@@ -295,24 +303,26 @@ test('verifyKyberOrderFinality：完全成交 + FeeCollected 守恒通过；部�
     orderHash: ORDER_HASH,
     makingAmountRaw: 1_000_000_000n,
     feeUnits: 100,
-    makerAsset: APYX_CONTRACTS.usdc,
     candidateBlockNumbers: [100],
     finalHeader,
-    canceledOnchain: true,
+    cancelEvidence: { owner: MAKER_ADDR, candidateHeight: '105' },
   });
   assert.equal(canceledRes.conservationOk, true);
 
-  // 4) 同场景若无链上撤单记录（canceledOnchain=false）-> fail-closed 怀疑漏扫块
+  assert.equal(await hasFinalizedKyberOrderCancel(canceledRpc, {
+    orderHash: ORDER_HASH, owner: MAKER_ADDR, makingAmountRaw: '1000000000', filledMakingRaw: '200000000',
+  }, finalHeader, '105'), false, '另一个撤前余量不能证明本地累计正确');
+
+  // 4) 同场景缺少链上撤单证据时，保留待核状态
   const missingFillRes = await verifyKyberOrderFinality(canceledRpc, {
     orderHash: ORDER_HASH,
     makingAmountRaw: 1_000_000_000n,
     feeUnits: 100,
-    makerAsset: APYX_CONTRACTS.usdc,
     candidateBlockNumbers: [100],
     finalHeader,
-    canceledOnchain: false,
   });
   assert.equal(missingFillRes.conservationOk, false);
+  assert.equal(missingFillRes.awaitingCancelEvidence, true);
   assert.match(missingFillRes.conservationError ?? '', /疑似漏扫/);
 
   // 5) remainingRaw=0（从未成交）却出现成交日志 -> fail-closed
@@ -322,7 +332,7 @@ test('verifyKyberOrderFinality：完全成交 + FeeCollected 守恒通过；部�
       [h100, [
         makeOrderFilledLog({
           orderHash: ORDER_HASH,
-          remainingRawAfter: 600_000_001n,
+          remainingMakerAmount: 600_000_000n,
           makingAmount: 400_000_000n,
           takingAmount: 440_000_000_000_000_000_000n,
           txHash: tx1,
@@ -338,7 +348,6 @@ test('verifyKyberOrderFinality：完全成交 + FeeCollected 守恒通过；部�
     orderHash: ORDER_HASH,
     makingAmountRaw: 1_000_000_000n,
     feeUnits: 100,
-    makerAsset: APYX_CONTRACTS.usdc,
     candidateBlockNumbers: [100],
     finalHeader,
   });
@@ -352,7 +361,7 @@ test('verifyKyberOrderFinality：完全成交 + FeeCollected 守恒通过；部�
       [h100, [
         makeOrderFilledLog({
           orderHash: ORDER_HASH,
-          remainingRawAfter: 600_000_001n,
+          remainingMakerAmount: 600_000_000n,
           makingAmount: 400_000_000n,
           takingAmount: 440_000_000_000_000_000_000n,
           txHash: tx1,
@@ -368,10 +377,26 @@ test('verifyKyberOrderFinality：完全成交 + FeeCollected 守恒通过；部�
     orderHash: ORDER_HASH,
     makingAmountRaw: 1_000_000_000n,
     feeUnits: 100,
-    makerAsset: APYX_CONTRACTS.usdc,
     candidateBlockNumbers: [100],
     finalHeader,
   });
   assert.equal(mismatchRes.conservationOk, false);
   assert.match(mismatchRes.conservationError ?? '', /不一致/);
+});
+
+test('Kyber 锁块日志读取异常与空集可区分，块高或哈希不符时保留原账', async () => {
+  const header = { number: 42, hash: blockHashFor(42), parentHash: blockHashFor(41), timestamp: 1_800_000_000 };
+  const event = makeOrderFilledLog({ orderHash: ORDER_HASH, remainingMakerAmount: 0n, makingAmount: 1000n,
+    takingAmount: 1100n, txHash: blockHashFor(9), logIndex: 1, blockNumber: 42, blockHash: header.hash });
+  const params = { orderHash: ORDER_HASH, makingAmountRaw: 1000n, feeUnits: 0,
+    candidateBlockNumbers: [42], finalHeader: header };
+  for (const response of [null, {}, [{ ...event, blockNumber: '0x29' }], [{ ...event, blockHash: blockHashFor(41) }], [{ ...event, data: '0x' }]]) {
+    const rpc = { request: async () => response } as unknown as RpcClient;
+    await assert.rejects(verifyKyberOrderFinality(rpc, params), /日志/);
+  }
+  const rpc = makeMockFinalityRpc({ canonicalBlockHashes: new Map([[42, header.hash]]),
+    logsByBlockHash: new Map(), remainingRawAtFinalized: 0n });
+  const empty = await verifyKyberOrderFinality(rpc, params);
+  assert.equal(empty.blockHashes.get(42), header.hash);
+  assert.deepEqual(empty.canonicalFills, []);
 });

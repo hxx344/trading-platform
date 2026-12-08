@@ -24,6 +24,7 @@ import type { KyberClient } from '../src/apyx/kyber-client.ts';
 import {
   computeKyberOrderDigest,
   encodeKyberLinearGetters,
+  encodeKyberNonceCall,
   encodeKyberStandardPredicate,
   packKyberFeeConfig,
   type KyberDsloOrder,
@@ -54,6 +55,7 @@ import {
   DEFAULT_APYX_EXEC_CONFIG,
   evaluateProtocolFundamentals,
   hedgeAccountKey,
+  type ApyxKyberOrderRecord,
   type ApyxPositionRecord,
 } from '../src/apyx/exec-types.ts';
 import { ApyxStrcHedger } from '../src/apyx/hedger.ts';
@@ -2718,6 +2720,7 @@ const MOCK_VAULT_IFACE = new Interface([
   'function invalidateOrder(bytes orderUid)',
   'function bumpOrderEpoch()',
   'function emergencyPause()',
+  'function advanceProtocolNonce()',
   'function pause()',
   'function unpause()',
   'function setOperator(address newOperator)',
@@ -2776,6 +2779,7 @@ async function createVmVaultWorld(options: {
   let operator = options.operatorAddr.toLowerCase();
   let paused = false;
   let orderEpoch = 1n;
+  let protocolNonce = 0n;
   let guard: VaultGuardConfig = { ...(options.guardConfig ?? DEFAULT_VAULT_GUARD_CONFIG) };
 
   let blockNumber = 26_600_000n;
@@ -2827,7 +2831,7 @@ async function createVmVaultWorld(options: {
           guard.maxBuyPrice, guard.minSellPrice, guard.maxOrderDuration, guard.allowSellOrders,
           domainSeparator, COW_MAINNET_DOMAIN_SEPARATOR_HEX,
           KYBER_DSLO_CONTRACTS.protocol, KYBER_DSLO_DOMAIN_SEPARATOR_HEX, KYBER_DSLO_CONTRACTS.feeRecipient,
-          100, APYX_CONTRACTS.apyUsd, 18, 125_000_000n, 90_000_000n, true, 0n, 3,
+          100, APYX_CONTRACTS.apyUsd, 18, 125_000_000n, 90_000_000n, true, protocolNonce, 3,
         ],
       ).toLowerCase();
     }
@@ -2962,6 +2966,11 @@ async function createVmVaultWorld(options: {
       if (!isAuth) return { ok: false, fn: parsed.name, gasUsed: 30_000n };
       if (commit && !paused) { paused = true; orderEpoch += 1n; }
       return { ok: true, fn: 'emergencyPause', gasUsed: 45_000n };
+    }
+    if (parsed.name === 'advanceProtocolNonce') {
+      if (!isAuth || vaultVersion !== 3) return { ok: false, fn: parsed.name, gasUsed: 30_000n };
+      if (commit) protocolNonce++;
+      return { ok: true, fn: parsed.name, gasUsed: 45_000n };
     }
     if (parsed.name === 'pause') {
       if (sender !== owner) return { ok: false, fn: parsed.name, gasUsed: 30_000n };
@@ -14313,6 +14322,147 @@ test('resetWallet 失败路径：磁盘为有效未加载钱包或存在活跃�
   } finally {
     rmSync(dir1, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     rmSync(dir2, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test('Kyber 暂停及全撤使用规范回执块 nonce，重启后恢复核验并保留硬撤出口', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'apyx-kyber-pause-'));
+  let now = 1_805_000_000_000;
+  const world = await createVmVaultWorld({ ownerAddr: OTHER_ADDR, operatorAddr: TEST_ADDR, nowSec: now / 1000, vaultVersion: 3 });
+  const reads: unknown[] = [];
+  const nonceAtBlock = new Map<string, bigint>();
+  const rpc: RpcClient = {
+    async request(method, params) {
+      const call = params[0] as { to?: string; data?: string } | undefined;
+      if (method === 'eth_call' && call?.to === KYBER_DSLO_CONTRACTS.protocol) {
+        assert.equal(call.data, encodeKyberNonceCall(world.vaultAddress));
+        const ref = params[1] as { blockHash: string; requireCanonical: boolean };
+        reads.push(ref);
+        const nonce = nonceAtBlock.get(ref.blockHash);
+        if (!ref.requireCanonical || nonce === undefined) throw new Error('规范块上的历史 nonce 暂时不可读');
+        return AbiCoder.defaultAbiCoder().encode(['uint256'], [nonce]);
+      }
+      return world.rpc.request(method, params);
+    },
+    batch: calls => world.rpc.batch(calls),
+  };
+  const openEngine = () => new ApyxExecEngine({
+    dataDir: dir, getMonitorSnapshot: () => makeSnapshot({ now }), binance: makeFakeBinance({ now: () => now }).connector,
+    binanceBinding: BINANCE_BINDING, cowClient: makeFakeCow().client, createRpcClient: () => rpc, now: () => now, log: () => {},
+  });
+  let eng = openEngine();
+  const reconcile = () => (eng as unknown as {
+    reconcilePendingVaultTxs(signal: AbortSignal): Promise<Set<number>>;
+  }).reconcilePendingVaultTxs(new AbortController().signal);
+  const addOrder = (n: number, overrides: Partial<ApyxKyberOrderRecord> = {}) => {
+    const orderHash = numericBlockHash(n);
+    eng.store.insertKyberOrder({
+      orderHash, mode: 'live', walletMode: 'vault', vaultAddress: world.vaultAddress, operatorAddress: TEST_ADDR,
+      baseAsset: 'apxUSD', side: 'buy', tierIndex: 0, positionId: null, owner: world.vaultAddress,
+      makerAsset: APYX_CONTRACTS.usdc, takerAsset: APYX_CONTRACTS.apxUsd, makingAmountRaw: '100', takingAmountRaw: '110',
+      filledMakingRaw: '0', filledTakingRaw: '0', accountedTakingRaw: '0', feeBps: 0, feeConfig: '0', salt: String(n),
+      predicateHex: '0x', orderJson: '{}', limitPriceUsd: 0.9, anchorCrAtCreate: 1, entryVaultRate: null, discountPct: 10,
+      expiredAt: Math.floor(now / 1000) + 300, protocolNonce: '0', status: 'open', createdAt: now, updatedAt: now,
+      cancelRequestedAt: null, error: null, ...overrides,
+    });
+    return () => eng.store.getKyberOrder(orderHash)!;
+  };
+  try {
+    await eng.setupWallet({ ...world.binding, operatorPrivateKey: TEST_PK });
+    const uncertain = addOrder(1, { status: 'unknown' });
+    const partial = addOrder(2, { status: 'partial', filledMakingRaw: '20' });
+    const protectedOrder = addOrder(3);
+    const individuallyCanceled = addOrder(7, { status: 'canceling', cancelRequestedAt: now });
+    const higherNonce = addOrder(10, { protocolNonce: '1' });
+    const observed = addOrder(4, { mode: 'observe' });
+    const foreign = addOrder(5, { owner: OTHER_ADDR, vaultAddress: OTHER_ADDR });
+    const foreignBefore = foreign();
+    await eng.vaultEmergencyPause({ requestId: 'pause-kyber-1', confirmWallet: world.vaultAddress }, 'test');
+    assert.equal(uncertain().status, 'canceling');
+    assert.equal(observed().status, 'open');
+    assert.deepEqual(foreign(), foreignBefore);
+
+    const pauseTx = eng.store.listPendingVaultTxs()[0]!;
+    const receipt = await world.rpc.request('eth_getTransactionReceipt', [pauseTx.txHash]) as { blockHash: string };
+    const sibling = { ...pauseTx, txHash: numericBlockHash(200), kind: 'cancel_kyber_orders' as const, orderUids: [uncertain().orderHash] };
+    const independent = { ...sibling, txHash: numericBlockHash(201), nonce: 10, orderUids: [protectedOrder().orderHash] };
+    eng.store.insertVaultTx(sibling);
+    eng.store.insertVaultTx(independent);
+    await reconcile();
+    assert.deepEqual(reads, [{ blockHash: receipt.blockHash, requireCanonical: true }]);
+    const pending = eng.store.listPendingVaultTxs().find(tx => tx.txHash === pauseTx.txHash)!;
+    assert.equal(pending.status, 'sent');
+    assert.equal(pending.blockHash, receipt.blockHash);
+    assert.match(uncertain().error!, /暂无法核实/);
+
+    // 历史 Operator 的逐单撤单已经拿到最终回执。随后恢复的旧暂停只说明该块的 nonce 相同。
+    const explicit = { ...sibling, txHash: numericBlockHash(202), operatorAddress: OTHER_ADDR, orderUids: [individuallyCanceled().orderHash] };
+    eng.store.insertVaultTx(explicit);
+    eng.store.updateVaultTx({ ...explicit, status: 'confirmed', blockNumber: pending.blockNumber, blockHash: pending.blockHash }, true);
+    eng.store.updateKyberOrder({ ...individuallyCanceled(), error: '逐单硬撤已确认' });
+    eng.close();
+    eng = openEngine();
+    nonceAtBlock.set(receipt.blockHash, 0n);
+    await reconcile();
+    assert.equal(eng.store.listRecentVaultTxs().find(tx => tx.txHash === pauseTx.txHash)?.status, 'confirmed');
+    assert.equal(reads.length, 2);
+    assert.equal(uncertain().cancelRequestedAt, null);
+    assert.match(uncertain().error!, /仍可能成交/);
+    assert.equal(higherNonce().status, 'open');
+    assert.match(higherNonce().error!, /低于本单的 1，未证明本单失效/);
+    assert.equal(partial().status, 'partial');
+    assert.equal(partial().cancelRequestedAt, null);
+    assert.equal(protectedOrder().status, 'canceling');
+    assert.match(protectedOrder().error!, /其他在途撤单/);
+    assert.equal(individuallyCanceled().error, '逐单硬撤已确认');
+    eng.store.updateVaultTx({ ...independent, status: 'rejected' });
+
+    now += 1000;
+    await eng.vaultEmergencyPause({ requestId: 'pause-kyber-again', confirmWallet: world.vaultAddress }, 'test');
+    const repeatedPause = eng.store.listPendingVaultTxs()[0]!;
+    const repeatedReceipt = await world.rpc.request('eth_getTransactionReceipt', [repeatedPause.txHash]) as { blockHash: string };
+    await reconcile();
+    assert.equal(eng.store.listPendingVaultTxs()[0]?.status, 'sent');
+    world.advanceBlock();
+    now += 1000;
+    const submittedUnknown = addOrder(8, { status: 'unknown' });
+    await eng.advanceKyberNonce({ requestId: 'advance-kyber-2', confirmWallet: world.vaultAddress }, 'test');
+    assert.equal(submittedUnknown().status, 'canceling');
+    const advanceTx = eng.store.listPendingVaultTxs().find(tx => tx.kind === 'advance_kyber_nonce')!;
+    const advanceReceipt = await world.rpc.request('eth_getTransactionReceipt', [advanceTx.txHash]) as { blockHash: string };
+    nonceAtBlock.set(advanceReceipt.blockHash, 1n);
+    now += 1000;
+    const later = addOrder(6, { protocolNonce: '1' });
+    const laterBefore = later();
+    const lateOld = addOrder(9, { status: 'unknown', protocolNonce: '0' });
+    await reconcile();
+    assert.deepEqual(reads.at(-1), { blockHash: advanceReceipt.blockHash, requireCanonical: true });
+    assert.equal(reads.length, 5);
+    assert.equal(uncertain().status, 'canceling');
+    assert.match(uncertain().error!, /已失效，等待成交结清/);
+    assert.equal(partial().filledMakingRaw, '20');
+    assert.deepEqual(later(), laterBefore);
+    assert.match(lateOld().error!, /已失效/);
+    assert.match(higherNonce().error!, /仍为下单值 1，本单仍可能成交/);
+    assert.deepEqual(foreign(), foreignBefore);
+
+    // 暂停的历史读取在后续硬撤确认之后才恢复，即使再重启，旧 nonce 也不能覆盖已证失效的挂单。
+    eng.close();
+    eng = openEngine();
+    nonceAtBlock.set(repeatedReceipt.blockHash, 0n);
+    await reconcile();
+    assert.equal(eng.store.listPendingVaultTxs().length, 0);
+    assert.match(uncertain().error!, /已失效/);
+    assert.deepEqual(later(), laterBefore);
+    eng.store.updateKyberOrder({ ...later(), status: 'unknown' });
+    await eng.emergencyCancel({ requestId: 'halt-kyber-3' }, 'test');
+    assert.equal(later().status, 'canceling');
+    assert.equal(eng.store.listPendingVaultTxs()[0]?.kind, 'advance_kyber_nonce');
+    assert.equal(observed().status, 'canceled');
+    assert.deepEqual(foreign(), foreignBefore);
+  } finally {
+    eng.close();
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 

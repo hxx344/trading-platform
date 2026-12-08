@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import test from 'node:test';
+import test, { type TestContext } from 'node:test';
 import { AbiCoder, Wallet } from 'ethers';
 import { rollbackApyxConfigToV0205 } from '../scripts/apyx-rollback-config.ts';
 import type { Hex } from '../src/mev/codec.ts';
@@ -26,6 +26,7 @@ import {
   DEFAULT_APYX_EXEC_CONFIG,
   hedgeAccountKey,
   type ApyxExecConfig,
+  type ApyxKyberOrderRecord,
   type ConservativeAnchorResult,
 } from '../src/apyx/exec-types.ts';
 import { ApyxExecStore } from '../src/apyx/exec-store.ts';
@@ -39,6 +40,7 @@ import {
   encodeKyberRemainingRawCall,
   encodeKyberStandardPredicate,
   KYBER_FEE_COLLECTED_TOPIC,
+  KYBER_ORDER_CANCELED_TOPIC,
   KYBER_ORDER_FILLED_TOPIC,
   packKyberFeeConfig,
   type KyberDsloOrder,
@@ -324,7 +326,7 @@ function makeMockSnap(apyVaultRate = 1.08): ApyxSnapshotView {
 
 function makeOrderFilledLog(opts: {
   orderHash: Hex;
-  remainingRawAfter: bigint;
+  remainingMakerAmount: bigint;
   makingAmount: bigint;
   takingAmount: bigint;
   txHash: Hex;
@@ -341,13 +343,20 @@ function makeOrderFilledLog(opts: {
     ],
     data: abiCoder.encode(
       ['uint256', 'uint256', 'uint256'],
-      [opts.remainingRawAfter, opts.makingAmount, opts.takingAmount],
+      [opts.remainingMakerAmount, opts.makingAmount, opts.takingAmount],
     ),
     transactionHash: opts.txHash,
     logIndex: `0x${opts.logIndex.toString(16)}`,
     blockNumber: `0x${opts.blockNumber.toString(16)}`,
     blockHash: opts.blockHash,
   };
+}
+
+type LogTopicFilter = Array<string | string[] | null>;
+
+function matchesLogTopics(log: RawRpcLogLike, filter?: LogTopicFilter): boolean {
+  return (filter ?? []).every((expected, i) => expected === null || (Array.isArray(expected) ? expected : [expected])
+    .some(topic => topic.toLowerCase() === log.topics?.[i]?.toLowerCase()));
 }
 
 function makeFeeLog(opts: {
@@ -371,6 +380,236 @@ function makeFeeLog(opts: {
     blockHash: opts.blockHash,
   };
 }
+
+function makeKyberRecoveryFixture(t: TestContext) {
+  const store = new ApyxExecStore(':memory:');
+  t.after(() => store.close());
+  const chain = { latest: 5000, finalized: 4990, canonicalLogsAvailable: true,
+    onRange: undefined as ((from: number, to: number) => unknown) | undefined };
+  const timestamp = (height: number) => 1_800_000_000 + 12 * (height - 5000);
+  const now = () => timestamp(chain.latest) * 1000;
+  const logs: RawRpcLogLike[] = [];
+  const ranges: { from: number; to: number; topics?: LogTopicFilter }[] = [];
+  const remaining = new Map<string, bigint>();
+  const remainingCalls: string[] = [];
+  const halts: string[] = [];
+  const rpc = {
+    async request(method: string, params: readonly unknown[] = []) {
+      if (method === 'eth_getBlockByNumber') {
+        const tag = params[0];
+        const number = tag === 'latest' ? chain.latest : tag === 'finalized' ? chain.finalized : Number(BigInt(String(tag)));
+        return { number: `0x${number.toString(16)}`, timestamp: `0x${timestamp(number).toString(16)}`,
+          hash: blockHashFor(number), parentHash: blockHashFor(number - 1) };
+      }
+      if (method === 'eth_getLogs') {
+        const filter = params[0] as { fromBlock?: string; toBlock?: string; blockHash?: string; topics?: LogTopicFilter };
+        if (filter.blockHash) {
+          if (!chain.canonicalLogsAvailable) throw new Error('规范块日志索引暂不可读');
+          return logs.filter(log => log.blockHash === filter.blockHash && matchesLogTopics(log, filter.topics));
+        }
+        const from = Number(BigInt(filter.fromBlock!)), to = Number(BigInt(filter.toBlock!));
+        ranges.push({ from, to, topics: filter.topics });
+        const override = chain.onRange?.(from, to);
+        if (override !== undefined) return override;
+        return logs.filter(log => Number(log.blockNumber) >= from && Number(log.blockNumber) <= to && matchesLogTopics(log, filter.topics));
+      }
+      if (method === 'eth_call') {
+        const call = params[0] as { to: string; data: string };
+        if (call.to === HISTORY_STORAGE) return blockHashFor(Number(BigInt(call.data)));
+        const hash = `0x${call.data.slice(-64)}`;
+        if (call.data === encodeKyberRemainingRawCall(hash) && remaining.has(hash)) {
+          remainingCalls.push(hash);
+          return abiCoder.encode(['uint256'], [remaining.get(hash)!]);
+        }
+      }
+      throw new Error(`unexpected rpc ${method}`);
+    },
+    async batch() { throw new Error('unused'); },
+  } as unknown as RpcClient;
+  const binance = makeFakeBinance();
+  const hedger = new ApyxStrcHedger({ store, binance: binance.connector, binanceBinding: BINANCE_BINDING, now, sleep: async () => {}, log() {} });
+  const host: KyberEngineHost = {
+    store, hedger, kyber: makeFakeKyberClient().client, now, provisionalConfirmations: 2, log() {},
+    getMode: () => 'live', getVaultAddress: () => VAULT_ADDR, getOperatorAddress: () => OP_ADDR,
+    getOperatorPrivateKey: () => null, getVaultDomain: () => null, getBinanceAccountKey: () => hedgeAccountKey(BINANCE_BINDING),
+    getOnchainWallet: () => null, getOnchainVault: () => null, createRpc: () => rpc,
+    executeVaultOperatorTx: async () => { throw new Error('unused'); },
+    triggerHalt: async reason => { halts.push(reason); }, getCowActiveBuyUsdc: () => 0, isQuoteContextValid: () => false,
+  };
+  function addOrder(id: number, createdHeight: number, remainingRaw: bigint, overrides: Partial<ApyxKyberOrderRecord> = {}) {
+    const hash = blockHashFor(100_000 + id);
+    const createdAt = timestamp(createdHeight) * 1000;
+    store.insertKyberOrder({
+      orderHash: hash, mode: 'live', walletMode: 'vault', vaultAddress: VAULT_ADDR, operatorAddress: OP_ADDR, binanceAccountKey: hedgeAccountKey(BINANCE_BINDING),
+      baseAsset: 'apxUSD', side: 'buy', tierIndex: 0, positionId: null, owner: VAULT_ADDR, makerAsset: APYX_CONTRACTS.usdc,
+      takerAsset: APYX_CONTRACTS.apxUsd, makingAmountRaw: '1000000', takingAmountRaw: '1000000000000000000',
+      filledMakingRaw: '0', filledTakingRaw: '0', accountedTakingRaw: '0', feeBps: 0, feeConfig: '0', salt: String(id),
+      predicateHex: '0x', orderJson: '{}', limitPriceUsd: 1, anchorCrAtCreate: 1, entryVaultRate: null, discountPct: 0,
+      expiredAt: timestamp(createdHeight) + 180, protocolNonce: '0', status: 'open', createdAt, updatedAt: createdAt,
+      cancelRequestedAt: null, error: null, ...overrides,
+    });
+    remaining.set(hash, remainingRaw);
+    return hash;
+  }
+  const poll = (signal = new AbortController().signal) => new ApyxKyberChannel().pollOrdersAndFills(host, {
+    cfg: { ...DEFAULT_APYX_EXEC_CONFIG, kyberProvisionalHedgeEnabled: false }, effectiveHedgeRatio: 1,
+    strcLivePrice: 100, strcRules: STRC_RULES, signal,
+  });
+  return { store, chain, logs, ranges, remainingCalls, halts, binance, timestamp, addOrder, poll, host };
+}
+
+test('Kyber 批量撤单只操作当前模式与实盘金库的订单', async t => {
+  const { store, addOrder, host } = makeKyberRecoveryFixture(t);
+  const foreign = addOrder(21, 1000, 0n, { owner: OP_ADDR, vaultAddress: OP_ADDR });
+  const mismatched = addOrder(22, 1000, 0n, { owner: OP_ADDR, vaultAddress: VAULT_ADDR });
+  const live = addOrder(23, 1000, 0n);
+  const observe = addOrder(24, 1000, 0n, { mode: 'observe' });
+  const rows = [foreign, mismatched, observe].map(hash => store.getKyberOrder(hash)!);
+  const channel = new ApyxKyberChannel();
+  const signal = new AbortController().signal;
+  let sent = 0;
+  host.executeVaultOperatorTx = async () => { sent++; return { tx: null }; };
+  await channel.cancelOrderBatch(host, rows, '关闭通道', signal, { forceAdvanceNonce: true });
+  assert.equal(sent, 0);
+  assert.ok(rows.every(row => store.getKyberOrder(row.orderHash)?.status === 'open'));
+  await channel.cancelOrderBatch({ ...host, getMode: () => 'observe' }, [rows[2]!, store.getKyberOrder(live)!], '观察模式停机', signal);
+  assert.equal(store.getKyberOrder(observe)?.status, 'canceled');
+  assert.equal(store.getKyberOrder(live)?.status, 'open');
+  assert.equal(sent, 0);
+});
+
+test('Kyber 旧游标从订单有效期回补，中断和无效响应后继续处理历史成交', async t => {
+  const { store, chain, logs, ranges, remainingCalls, halts, addOrder, poll } = makeKyberRecoveryFixture(t);
+  const partial = addOrder(1, 1000, 600_001n);
+  const empty = addOrder(2, 1000, 0n);
+  const txHash = blockHashFor(80_000);
+  logs.push(makeOrderFilledLog({ orderHash: partial, remainingMakerAmount: 600_000n, makingAmount: 400_000n,
+    takingAmount: 400_000_000_000_000_000n, txHash, logIndex: 0, blockNumber: 1001, blockHash: blockHashFor(1001) }));
+  logs.push(makeFeeLog({ amount: 55n, txHash, logIndex: 1, blockNumber: 1001, blockHash: blockHashFor(1001) }));
+  store.setMeta(KYBER_FILL_SCAN_CURSOR_KEY, String(chain.latest - 2));
+  const ac = new AbortController();
+  chain.onRange = () => { if (ranges.length === 2) ac.abort(); };
+  await poll(ac.signal);
+  assert.equal(ranges.length, 2);
+  assert.ok(ranges[0]!.from <= 1000);
+  const completed = ranges[0]!.to;
+  const interrupted = ranges[1]!.from;
+  assert.equal(JSON.parse(store.getMeta(KYBER_FILL_SCAN_CURSOR_KEY)!).finalized, completed);
+  assert.equal(store.getKyberFillEvent(txHash, 0)?.feeAmountRaw, '0');
+  assert.equal(store.getKyberOrder(partial)?.status, 'partial');
+
+  chain.onRange = () => null;
+  await poll();
+  assert.ok(ranges.at(-1)!.from <= interrupted && ranges.at(-1)!.to >= interrupted);
+  assert.equal(JSON.parse(store.getMeta(KYBER_FILL_SCAN_CURSOR_KEY)!).finalized, completed);
+  assert.equal(store.getKyberOrder(empty)?.status, 'open');
+  assert.deepEqual(remainingCalls, []);
+
+  chain.onRange = undefined;
+  await poll();
+  assert.equal(store.getKyberOrder(empty)?.status, 'open');
+  assert.equal(store.getKyberFillEvent(txHash, 0)?.state, 'dust_accumulated');
+  for (let i = 0; i < 3 && store.getKyberOrder(empty)?.status === 'open'; i++) await poll();
+  assert.equal(store.getKyberFillEvent(txHash, 0)?.state, 'finalized');
+  assert.equal(store.getKyberOrder(partial)?.filledMakingRaw, '400000');
+  assert.equal(store.getKyberOrder(partial)?.status, 'expired');
+  assert.equal(store.getKyberOrder(empty)?.status, 'expired');
+  assert.ok(ranges.every(range => range.to - range.from < 100));
+  assert.ok(ranges.every(range => matchesLogTopics(logs[0]!, range.topics) && !matchesLogTopics(logs[1]!, range.topics)));
+  assert.deepEqual(halts, []);
+});
+
+test('Kyber 短窗口发现旧订单的迟到成交后，补齐更早的一笔再核对总账', async t => {
+  const { store, logs, ranges, remainingCalls, halts, addOrder, poll } = makeKyberRecoveryFixture(t);
+  const oldOrder = addOrder(1, 4910, 400_001n, { status: 'expired' });
+  addOrder(2, 4968, 0n);
+  for (const [height, making, remaining] of [[4911, 400_000n, 600_000n], [4924, 200_000n, 400_000n]] as const) {
+    logs.push(makeOrderFilledLog({ orderHash: oldOrder, remainingMakerAmount: remaining, makingAmount: making,
+      takingAmount: making * 10n ** 12n, txHash: blockHashFor(80_000 + height), logIndex: 0,
+      blockNumber: height, blockHash: blockHashFor(height) }));
+  }
+  await poll();
+  assert.ok(ranges[0]!.from > 4911 && ranges[0]!.from <= 4924);
+  assert.equal(store.getKyberOrder(oldOrder)?.filledMakingRaw, '200000');
+  assert.deepEqual(remainingCalls, []);
+  await poll();
+  assert.equal(store.getKyberOrder(oldOrder)?.filledMakingRaw, '600000');
+  assert.ok(store.listKyberFillEventsByOrder(oldOrder).every(fill => fill.state === 'finalized'));
+  assert.deepEqual(halts, []);
+});
+
+test('Kyber 关闭预对冲时等待规范块证据，同单多笔成交共享一次终局余额查询', async t => {
+  const { store, chain, logs, remainingCalls, halts, binance, addOrder, poll } = makeKyberRecoveryFixture(t);
+  const height = chain.finalized - 30;
+  const orderHash = addOrder(1, height - 2, 1n, { makingAmountRaw: '500000000', takingAmountRaw: String(500n * 10n ** 18n) });
+  const largeTx = blockHashFor(80_010), dustTx = blockHashFor(80_011);
+  logs.push(makeOrderFilledLog({ orderHash, remainingMakerAmount: 1_000_000n, makingAmount: 499_000_000n,
+    takingAmount: 499n * 10n ** 18n, txHash: largeTx, logIndex: 3, blockNumber: height, blockHash: blockHashFor(height) }));
+  logs.push(makeOrderFilledLog({ orderHash, remainingMakerAmount: 0n, makingAmount: 1_000_000n,
+    takingAmount: 10n ** 18n, txHash: dustTx, logIndex: 4, blockNumber: height, blockHash: blockHashFor(height) }));
+  chain.canonicalLogsAvailable = false;
+  await poll();
+  assert.equal(binance.orders.length, 0);
+  assert.equal(halts.length, 0);
+
+  chain.canonicalLogsAvailable = true;
+  const callsBefore = remainingCalls.length;
+  await poll();
+  assert.equal(remainingCalls.length - callsBefore, 1);
+  assert.equal(store.getKyberFillEvent(largeTx, 3)?.state, 'finalized');
+  assert.equal(store.getKyberFillEvent(dustTx, 4)?.state, 'finalized');
+  assert.equal(binance.orders.length, 1);
+  assert.ok(binance.netShortQty() > 0);
+  await poll();
+  assert.equal(binance.orders.length, 1);
+  assert.deepEqual(halts, []);
+});
+
+test('Kyber 同笔成交随交易在新块确认，沿用原记录和碎单金额', async t => {
+  const { store, chain, logs, halts, addOrder, poll } = makeKyberRecoveryFixture(t);
+  const height = chain.finalized - 25;
+  const orderHash = addOrder(1, height - 2, 1n);
+  const txHash = blockHashFor(80_010);
+  const qty = 1_000_000_000_000_000_000n;
+  store.accumulateKyberDustAndMaybeOpenPosition({ orderHash, txHash, logIndex: 2, makingAmountRaw: '1000000',
+    takingAmountRaw: String(qty), feeAmountRaw: '0', blockNumber: height, blockHash: blockHashFor(height, 7),
+    confirmations: 2, updatedAt: 1_800_000_000_000 });
+  logs.push(makeOrderFilledLog({ orderHash, remainingMakerAmount: 0n, makingAmount: 1_000_000n,
+    takingAmount: qty, txHash, logIndex: 4, blockNumber: height + 1, blockHash: blockHashFor(height + 1) }));
+  const result = await poll();
+  assert.equal(result.filledCount, 0);
+  assert.equal(store.getKyberFillEvent(txHash, 2), null);
+  assert.equal(store.getKyberFillEvent(txHash, 4)?.state, 'finalized');
+  assert.equal(store.getKyberFillEvent(txHash, 4)?.blockNumber, height + 1);
+  assert.equal(store.getKyberOrder(orderHash)?.status, 'filled');
+  assert.equal(store.getKyberOrder(orderHash)?.filledMakingRaw, '1000000');
+  assert.equal(store.getKyberDust('apxUSD', VAULT_ADDR)?.accumulatedUsdcRaw, '1000000');
+  assert.deepEqual(halts, []);
+});
+
+test('Kyber 到期订单按批次核对，硬撤以最终块里的协议事件及撤前余额为准', async t => {
+  const { store, chain, logs, remainingCalls, halts, addOrder, poll } = makeKyberRecoveryFixture(t);
+  const height = chain.finalized - 30;
+  const unproven: Hex[] = [];
+  for (let i = 0; i < 9; i++) unproven.push(addOrder(i, height, 1n, { status: 'canceling', cancelRequestedAt: 1_800_000_000_000 }));
+  const canceled = addOrder(10, height, 1n);
+  const partialUnknown = addOrder(11, height, 1n);
+  const empty = addOrder(12, height, 0n);
+  for (const [index, hash] of [canceled, partialUnknown].entries()) {
+    logs.push({ address: KYBER_DSLO_CONTRACTS.protocol, topics: [KYBER_ORDER_CANCELED_TOPIC, `0x${VAULT_ADDR.slice(2).padStart(64, '0')}`],
+      data: abiCoder.encode(['bytes32', 'uint256'], [hash, index === 0 ? 0n : 400_001n]),
+      blockNumber: height + 1, blockHash: blockHashFor(height + 1), transactionHash: blockHashFor(80_000 + index), logIndex: index });
+  }
+  await poll();
+  assert.equal(remainingCalls.length, 8);
+  assert.equal(store.getKyberOrder(canceled)?.status, 'open');
+  await poll();
+  assert.equal(store.getKyberOrder(canceled)?.status, 'canceled');
+  assert.equal(store.getKyberOrder(partialUnknown)?.status, 'open');
+  assert.equal(store.getKyberOrder(empty)?.status, 'expired');
+  assert.ok(unproven.every(hash => store.getKyberOrder(hash)?.status === 'canceling'));
+  assert.deepEqual(halts, []);
+});
 
 test('createKyberClient：可注入 fetchImpl 完成 sign-message / postOrder / listAccountOrders 与异常分类', async () => {
   const getters = encodeKyberLinearGetters(1_000_000_000n, 1_100_000_000_000_000_000_000n);
@@ -580,8 +819,7 @@ test('Kyber 共享 maxTotalUsdc 预算 + apyUSD ERC-4626 全额 NAV 定价与 va
           return null;
         }
         if (method === 'eth_getLogs') {
-          const filter = (params?.[0] ?? {}) as { fromBlock?: string; toBlock?: string; blockHash?: string; topics?: Array<string | null> };
-          const topic0 = filter.topics?.[0]?.toLowerCase() ?? null;
+          const filter = (params?.[0] ?? {}) as { fromBlock?: string; toBlock?: string; blockHash?: string; topics?: LogTopicFilter };
           let matched: RawRpcLogLike[] = [];
           if (filter.blockHash) {
             for (const [n, ch] of canonicalHashes.entries()) {
@@ -597,7 +835,7 @@ test('Kyber 共享 maxTotalUsdc 预算 + apyUSD ERC-4626 全额 NAV 定价与 va
               matched.push(...(logsByHeight.get(b) ?? []));
             }
           }
-          return matched.filter(l => !topic0 || l.topics?.[0]?.toLowerCase() === topic0);
+          return matched.filter(log => matchesLogTopics(log, filter.topics));
         }
         if (method === 'eth_call') {
           const call = (params?.[0] ?? {}) as { to?: string; data?: string };
@@ -716,7 +954,7 @@ test('Kyber 共享 maxTotalUsdc 预算 + apyUSD ERC-4626 全额 NAV 定价与 va
     logsByHeight.set(fillBlock, [
       makeOrderFilledLog({
         orderHash: apyOrder.orderHash as Hex,
-        remainingRawAfter: 400_000_001n,
+        remainingMakerAmount: 400_000_000n,
         makingAmount: fillMaking,
         takingAmount: fillTaking,
         txHash: fillTx,
@@ -769,6 +1007,17 @@ test('Kyber 共享 maxTotalUsdc 预算 + apyUSD ERC-4626 全额 NAV 定价与 va
     assert.equal(store.getPosition(positionsAfterProvisional[0]!.id)?.status, 'hedged');
     assert.equal(halts.length, 0);
     assert.equal(txActions.length, 0);
+    remainingByHash.set(apxOrder.orderHash, 0n);
+    const expiryPoll = { cfg, effectiveHedgeRatio: 0.75, strcLivePrice: 100, strcRules: STRC_RULES, signal: ac.signal };
+    nowRef.ms = (apyOrder.expiredAt + 60) * 1000;
+    await channel.pollOrdersAndFills(host, expiryPoll);
+    assert.equal(store.getKyberOrder(apxOrder.orderHash)?.status, 'open');
+    assert.equal(store.getKyberOrder(apyOrder.orderHash)?.status, 'partial');
+    nowRef.ms += 1000;
+    await channel.pollOrdersAndFills(host, expiryPoll);
+    assert.equal(store.getKyberOrder(apxOrder.orderHash)?.status, 'expired');
+    assert.equal(store.getKyberOrder(apyOrder.orderHash)?.status, 'expired');
+    assert.equal(store.getKyberOrder(apyOrder.orderHash)?.filledMakingRaw, '400000000');
     store.close();
   } finally {
     try { rmSync(dir, { recursive: true, force: true, maxRetries: 6, retryDelay: 40 }); } catch { /* Windows SQLite lock release */ }
@@ -820,13 +1069,12 @@ test('Kyber 深重组自动 reduceOnly 回滚空单并停机 + Dust Accumulator 
           return receipts.get(String(params?.[0] ?? '').toLowerCase()) ?? null;
         }
         if (method === 'eth_getLogs') {
-          const filter = (params?.[0] ?? {}) as { fromBlock?: string; toBlock?: string; topics?: Array<string | null> };
-          const topic0 = filter.topics?.[0]?.toLowerCase() ?? null;
+          const filter = (params?.[0] ?? {}) as { fromBlock?: string; toBlock?: string; topics?: LogTopicFilter };
           const from = Number(BigInt(filter.fromBlock ?? '0x0'));
           const to = Number(BigInt(filter.toBlock ?? '0x0'));
           const matched: RawRpcLogLike[] = [];
           for (let b = from; b <= to; b++) matched.push(...(logsByHeight.get(b) ?? []));
-          return matched.filter(l => !topic0 || l.topics?.[0]?.toLowerCase() === topic0);
+          return matched.filter(log => matchesLogTopics(log, filter.topics));
         }
         throw new Error(`unexpected rpc ${method}`);
       },
@@ -898,7 +1146,7 @@ test('Kyber 深重组自动 reduceOnly 回滚空单并停机 + Dust Accumulator 
     logsByHeight.set(20_000_200, [
       makeOrderFilledLog({
         orderHash: ord.orderHash as Hex,
-        remainingRawAfter: 996_000_001n,
+        remainingMakerAmount: 996_000_000n,
         makingAmount: 4_000_000n, // $4
         takingAmount: 4_300_000_000_000_000_000n,
         txHash: dustTx,
@@ -925,7 +1173,7 @@ test('Kyber 深重组自动 reduceOnly 回滚空单并停机 + Dust Accumulator 
     logsByHeight.get(20_000_200)!.push(
       makeOrderFilledLog({
         orderHash: ord.orderHash as Hex,
-        remainingRawAfter: 496_000_001n,
+        remainingMakerAmount: 496_000_000n,
         makingAmount: 500_000_000n,
         takingAmount: 537_000_000_000_000_000_000n,
         txHash: bigTx,

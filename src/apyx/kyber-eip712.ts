@@ -59,7 +59,8 @@ export interface KyberParsedPredicate {
 export interface KyberOrderFilledEvent {
   taker: string;
   orderHash: Hex;
-  remainingRawAfter: bigint;
+  /** OrderFilled 的事件值是余量；remainingRaw() 的存储值才加一。 */
+  remainingMakerAmount: bigint;
   makingAmount: bigint;
   takingAmount: bigint;
   txHash: Hex;
@@ -435,13 +436,33 @@ export function decodeKyberOrderFilledLog(
   return {
     taker,
     orderHash,
-    remainingRawAfter: reader.uint(0),
+    remainingMakerAmount: reader.uint(0),
     makingAmount: reader.uint(32),
     takingAmount: reader.uint(64),
     txHash: log.transactionHash.toLowerCase() as Hex,
     logIndex,
     blockNumber,
     blockHash: log.blockHash.toLowerCase() as Hex,
+  };
+}
+
+/** OrderCanceled 未给 orderHash 建索引，按 maker 查出的同块日志仍需核对 data 中的订单哈希。 */
+export function decodeKyberCancelLog(log: RawRpcLogLike, protocol: string = KYBER_DSLO_CONTRACTS.protocol) {
+  if (!log || log.removed === true || log.address?.toLowerCase() !== protocol.toLowerCase()) return null;
+  const topics = log.topics;
+  if (topics?.length !== 2 || topics[0]?.toLowerCase() !== KYBER_ORDER_CANCELED_TOPIC
+    || !/^0x0{24}[a-f0-9]{40}$/i.test(topics[1] ?? '') || !/^0x[a-f0-9]{128}$/i.test(log.data ?? '')
+    || !/^0x[a-f0-9]{64}$/i.test(log.blockHash ?? '') || !/^0x[a-f0-9]{64}$/i.test(log.transactionHash ?? '')
+    || parseHexNum(log.logIndex) === null) return null;
+  const blockNumber = parseHexNum(log.blockNumber);
+  if (blockNumber === null) return null;
+  const data = log.data!.toLowerCase();
+  return {
+    owner: `0x${topics[1]!.slice(26).toLowerCase()}`,
+    orderHash: data.slice(0, 66),
+    remainingRaw: BigInt(`0x${data.slice(66)}`),
+    blockNumber,
+    blockHash: log.blockHash!.toLowerCase(),
   };
 }
 

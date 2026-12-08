@@ -230,6 +230,21 @@ export interface ClaimCowFillResult {
   deltaUsdcRaw: bigint;
 }
 
+const kyberBuySourceColumns = `f.base_asset AS fill_asset, o.order_hash, o.base_asset, o.side, o.mode, o.wallet_mode,
+  o.owner, lower(o.vault_address) AS vault_address, o.binance_account_key, o.maker_asset, o.taker_asset`;
+
+function matchesKyberBuySource(row: Record<string, unknown>, source: ApyxKyberOrderRecord | ApyxPositionRecord): boolean {
+  const owner = 'owner' in source ? source.owner : source.tradingAddress ?? source.vaultAddress;
+  const orderHash = 'owner' in source ? source.orderHash : source.kyberOrderHash;
+  const base = source.baseAsset ?? 'apxUSD';
+  return row.side === 'buy' && row.mode === source.mode && row.wallet_mode === source.walletMode
+    && row.owner === owner?.toLowerCase() && row.vault_address === (source.vaultAddress?.toLowerCase() ?? null)
+    && row.binance_account_key === (source.binanceAccountKey ?? null)
+    && (source.mode !== 'live' || source.binanceAccountKey != null || row.order_hash === orderHash)
+    && row.base_asset === base && row.fill_asset === base && row.maker_asset === APYX_CONTRACTS.usdc.toLowerCase()
+    && row.taker_asset === (base === 'apyUSD' ? APYX_CONTRACTS.apyUsd : APYX_CONTRACTS.apxUsd).toLowerCase();
+}
+
 /** 核对本地已认领 FOK 的方向、原生数量与 UID 内的主体；成交最终性由 CoW 认领入口负责。 */
 function matchesClaimedFill(order: ApyxCowOrderRecord, pos: ApyxPositionRecord): boolean {
   const buy = order.side === 'buy_apx';
@@ -1154,6 +1169,18 @@ export class ApyxExecStore {
     return rows.map(ApyxExecStore.mapVaultTx);
   }
 
+  hasConfirmedKyberOrderCancel(vaultAddress: string, orderHash: string): boolean {
+    return Boolean(this.db.prepare(`
+      SELECT 1 FROM apyx_vault_txs
+      WHERE status = 'confirmed' AND receipt_recheck_at IS NULL AND kind = 'cancel_kyber_orders'
+        AND block_number IS NOT NULL AND block_hash IS NOT NULL
+        AND vault_address = ? COLLATE NOCASE
+        AND EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(order_uids_json) THEN order_uids_json ELSE '[]' END)
+                    WHERE value = ? COLLATE NOCASE)
+      LIMIT 1
+    `).get(vaultAddress, orderHash));
+  }
+
   listRecentVaultTxs(limit = 15, vaultAddress?: string): ApyxVaultTxRecord[] {
     const sql = vaultAddress
       ? 'SELECT * FROM apyx_vault_txs WHERE vault_address = ? ORDER BY created_at DESC LIMIT ?'
@@ -1312,14 +1339,31 @@ export class ApyxExecStore {
     return !!this.db.prepare('SELECT 1 FROM apyx_cow_orders WHERE order_uid = ? AND archive_origin IS NOT NULL').get(uid);
   }
 
+  private kyberBuyEvidence(pos: ApyxPositionRecord): 'verified' | 'pending' | 'reverted' | 'missing' {
+    const rows = this.db.prepare(`SELECT f.state, f.making_amount_raw, f.taking_amount_raw, ${kyberBuySourceColumns}
+      FROM apyx_kyber_fill_events f LEFT JOIN apyx_kyber_orders o ON o.order_hash = f.order_hash
+      WHERE f.position_id = ?`).all(pos.id);
+    // 旧账可能只关联了触发合仓的最后一笔碎单。先核对组成整仓的两种资产，才能授权整仓操作。
+    let making = 0n, taking = 0n;
+    for (const row of rows) {
+      if (!matchesKyberBuySource(row, pos)) return 'missing';
+      const spent = BigInt(String(row.making_amount_raw)), bought = BigInt(String(row.taking_amount_raw));
+      if (spent <= 0n || bought <= 0n) return 'missing';
+      making += spent;
+      taking += bought;
+    }
+    if (!rows.length || making !== BigInt(pos.entryUsdcRaw) || taking !== BigInt(pos.apxQtyRaw)) return 'missing';
+    if (rows.every(row => row.state === 'finalized')) return 'verified';
+    if (rows.every(row => row.state === 'reorg_reverted')) return 'reverted';
+    return rows.every(row => row.state === 'finalized' || row.state === 'dust_accumulated'
+      || row.state === 'provisional_hedging' || row.state === 'provisional_hedged') ? 'pending' : 'missing';
+  }
+
   positionFillState(pos: ApyxPositionRecord): 'verified' | 'pending' | 'missing' {
     if (pos.mode !== 'live') return 'verified';
     if (pos.venue === 'kyber') {
-      const pendingKyber = this.db.prepare(
-        `SELECT 1 FROM apyx_kyber_fill_events WHERE position_id = ?
-         AND state IN ('provisional_hedging', 'provisional_hedged') LIMIT 1`,
-      ).get(pos.id);
-      if (pendingKyber) return 'pending';
+      const buy = this.kyberBuyEvidence(pos);
+      if (buy !== 'verified') return buy === 'pending' ? buy : 'missing';
       const pendingCowSell = this.db.prepare(
         `SELECT 1 FROM apyx_cow_orders WHERE position_id = ? AND mode = 'live'
          AND ((status = 'filled' AND finalized_proof_version IS NOT 1)
@@ -1328,10 +1372,7 @@ export class ApyxExecStore {
          LIMIT 1`,
       ).get(pos.id);
       if (pendingCowSell) return 'pending';
-      const verifiedKyber = this.db.prepare(
-        `SELECT 1 FROM apyx_kyber_fill_events WHERE position_id = ? AND state = 'finalized' LIMIT 1`,
-      ).get(pos.id);
-      return verifiedKyber ? 'verified' : 'missing';
+      return 'verified';
     }
     const pending = this.db.prepare(
       `SELECT 1 FROM apyx_cow_orders WHERE position_id = ? AND mode = 'live'
@@ -1353,7 +1394,7 @@ export class ApyxExecStore {
     if (cowRow) return true;
     const kyberRow = this.db.prepare(
       `SELECT 1 FROM apyx_kyber_fill_events WHERE position_id = ?
-       AND state IN ('provisional_hedging', 'provisional_hedged') LIMIT 1`,
+       AND state IN ('provisional_hedging', 'provisional_hedged', 'dust_accumulated') LIMIT 1`,
     ).get(positionId);
     return Boolean(kyberRow);
   }
@@ -1362,15 +1403,7 @@ export class ApyxExecStore {
   hasVerifiedBuyWithProvisionalSell(pos: ApyxPositionRecord): boolean {
     if (pos.mode !== 'live') return false;
     if (pos.venue === 'kyber') {
-      const pendingBuy = this.db.prepare(
-        `SELECT 1 FROM apyx_kyber_fill_events WHERE position_id = ?
-         AND state IN ('provisional_hedging', 'provisional_hedged') LIMIT 1`,
-      ).get(pos.id);
-      if (pendingBuy) return false;
-      const verifiedBuy = this.db.prepare(
-        `SELECT 1 FROM apyx_kyber_fill_events WHERE position_id = ? AND state = 'finalized' LIMIT 1`,
-      ).get(pos.id);
-      return Boolean(verifiedBuy) && this.provisionalSoldApxRawForPosition(pos) > 0n;
+      return this.kyberBuyEvidence(pos) === 'verified' && this.provisionalSoldApxRawForPosition(pos) > 0n;
     }
     const buyOrUnfinalizedPending = this.db.prepare(
       `SELECT 1 FROM apyx_cow_orders WHERE position_id = ? AND mode = 'live'
@@ -1387,11 +1420,7 @@ export class ApyxExecStore {
   hasProvisionalBuyFill(pos: ApyxPositionRecord): boolean {
     if (pos.mode !== 'live') return false;
     if (pos.venue === 'kyber') {
-      const row = this.db.prepare(
-        `SELECT 1 FROM apyx_kyber_fill_events WHERE position_id = ?
-         AND state IN ('provisional_hedging', 'provisional_hedged') LIMIT 1`,
-      ).get(pos.id);
-      return Boolean(row);
+      return this.kyberBuyEvidence(pos) === 'pending';
     }
     const rows = this.db.prepare(
       `SELECT * FROM apyx_cow_orders WHERE position_id = ? AND side = 'buy_apx' AND mode = 'live'
@@ -1413,10 +1442,7 @@ export class ApyxExecStore {
   hasProvisionalReorgUnwind(pos: ApyxPositionRecord): boolean {
     if (pos.mode !== 'live') return false;
     if (pos.venue === 'kyber') {
-      const kyberRow = this.db.prepare(
-        `SELECT 1 FROM apyx_kyber_fill_events WHERE position_id = ? AND state = 'reorg_reverted' LIMIT 1`,
-      ).get(pos.id);
-      return Boolean(kyberRow);
+      return this.kyberBuyEvidence(pos) === 'reverted';
     }
     const row = this.db.prepare(
       `SELECT 1 FROM apyx_cow_orders WHERE position_id = ? AND side = 'buy_apx' AND mode = 'live'
@@ -2735,10 +2761,32 @@ export class ApyxExecStore {
     });
   }
 
-  /**
-   * 碎单（Dust Accumulator）原子记账：
-   * 未达 Binance 最小下单门槛的碎单累加进 apyx_kyber_dust_buffer；若累加后跨过门槛且传入 openPosition，则在同事务开仓并清零碎单桶。
-   */
+  /** 旧库只存桶的合计。按入账顺序倒查，凑足本桶即停；不能跳过最近的异账户碎单去选更早的同额记录。 */
+  private kyberDustMembers(order: ApyxKyberOrderRecord, qty: bigint, usdc: bigint, fee: bigint) {
+    const members: { txHash: string; logIndex: number; state: KyberFillEventState; sameSource: boolean }[] = [];
+    if (qty === 0n && usdc === 0n && fee === 0n) return members;
+    // 直接逆读 rowid，找到本桶就停止，避免先按状态索引读完并排序所有未分配旧账。
+    const rows = this.db.prepare(`SELECT f.tx_hash, f.log_index, f.state, f.making_amount_raw, f.taking_amount_raw,
+      f.fee_amount_raw, ${kyberBuySourceColumns}
+      FROM apyx_kyber_fill_events f NOT INDEXED JOIN apyx_kyber_orders o ON o.order_hash = f.order_hash
+      WHERE o.owner = ? AND f.base_asset = ? AND f.position_id IS NULL AND f.state IN ('dust_accumulated', 'finalized')
+      ORDER BY f.rowid DESC`);
+    for (const row of rows.iterate(order.owner.toLowerCase(), order.baseAsset)) {
+      const making = BigInt(String(row.making_amount_raw)), taking = BigInt(String(row.taking_amount_raw));
+      const feeRaw = BigInt(String(row.fee_amount_raw));
+      if (making <= 0n || taking <= 0n || feeRaw < 0n) return null;
+      qty -= taking;
+      usdc -= making;
+      fee -= feeRaw;
+      members.push({ txHash: String(row.tx_hash), logIndex: Number(row.log_index),
+        state: row.state as KyberFillEventState, sameSource: matchesKyberBuySource(row, order) });
+      if (qty === 0n && usdc === 0n && fee === 0n) return members;
+      if (qty <= 0n || usdc <= 0n || fee < 0n) return null;
+    }
+    return null;
+  }
+
+  /** 同一事务登记碎单。达到门槛且能核实桶内所有来源时，关联这些成交，开仓并清桶。 */
   accumulateKyberDustAndMaybeOpenPosition(params: {
     orderHash: string;
     txHash: string;
@@ -2765,21 +2813,27 @@ export class ApyxExecStore {
       const deltaMaking = BigInt(params.makingAmountRaw);
       const deltaTaking = BigInt(params.takingAmountRaw);
       const deltaFee = BigInt(params.feeAmountRaw);
-      if (deltaMaking <= 0n || deltaTaking <= 0n) {
-        throw new Error('Kyber 碎单数量必须为正整数');
+      if (deltaMaking <= 0n || deltaTaking <= 0n || deltaFee < 0n) {
+        throw new Error('Kyber 碎单数量须为正整数，手续费须为非负整数');
       }
       const prevDust = this.getKyberDust(order.baseAsset, order.owner);
       const totalQty = BigInt(prevDust?.accumulatedQtyRaw ?? '0') + deltaTaking;
       const totalUsdc = BigInt(prevDust?.accumulatedUsdcRaw ?? '0') + deltaMaking;
       const totalFee = BigInt(prevDust?.accumulatedFeeRaw ?? '0') + deltaFee;
 
-      let openedPos: ApyxPositionRecord | null = null;
-      let fillState: KyberFillEventState = 'dust_accumulated';
-      let nextDustQty = totalQty;
-      let nextDustUsdc = totalUsdc;
-      let nextDustFee = totalFee;
+      this.db.prepare(`
+        INSERT INTO apyx_kyber_fill_events (
+          tx_hash, log_index, order_hash, base_asset, making_amount_raw, taking_amount_raw,
+          fee_amount_raw, block_number, block_hash, confirmations, state, position_id,
+          created_at, updated_at, error
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, NULL)
+      `).run(txHashNorm, params.logIndex, orderHashNorm, order.baseAsset, deltaMaking.toString(), deltaTaking.toString(),
+        deltaFee.toString(), params.blockNumber, params.blockHash.toLowerCase(), params.confirmations,
+        params.openPosition?.provisional === false ? 'finalized' : 'dust_accumulated', params.updatedAt, params.updatedAt);
 
-      if (params.openPosition) {
+      let openedPos: ApyxPositionRecord | null = null;
+      const members = params.openPosition ? this.kyberDustMembers(order, totalQty, totalUsdc, totalFee) : null;
+      if (params.openPosition && members && members.every(fill => fill.sameSource)) {
         const baseDecimals = order.baseAsset === 'apyUSD' ? APYX_DECIMALS.apyUsd : APYX_DECIMALS.apxUsd;
         const baseNum = scaleBigInt(totalQty, baseDecimals, 6);
         const usdcNum = scaleBigInt(totalUsdc, APYX_DECIMALS.usdc, 6);
@@ -2797,7 +2851,7 @@ export class ApyxExecStore {
           kyberOrderHash: orderHashNorm,
           sourceFillTxHash: txHashNorm,
           sourceFillLogIndex: params.logIndex,
-          status: params.openPosition.provisional ? 'provisional_hedging' : 'hedging',
+          status: members.some(fill => fill.state !== 'finalized') ? 'provisional_hedging' : 'hedging',
           apxQtyRaw: totalQty.toString(),
           apxSoldRaw: '0',
           entryUsdcRaw: totalUsdc.toString(),
@@ -2819,10 +2873,13 @@ export class ApyxExecStore {
           attentionReason: null,
         };
         this.insertPosition(openedPos);
-        fillState = params.openPosition.provisional ? 'provisional_hedging' : 'finalized';
-        nextDustQty = 0n;
-        nextDustUsdc = 0n;
-        nextDustFee = 0n;
+        const link = this.db.prepare(`UPDATE apyx_kyber_fill_events SET position_id = ?, state = ?, updated_at = ?
+          WHERE tx_hash = ? AND log_index = ? AND position_id IS NULL`);
+        for (const fill of members) {
+          const state = fill.txHash === txHashNorm && fill.logIndex === params.logIndex && params.openPosition.provisional
+            ? 'provisional_hedging' : fill.state;
+          link.run(openedPos.id, state, params.updatedAt, fill.txHash, fill.logIndex);
+        }
       }
 
       this.db.prepare(`
@@ -2834,40 +2891,8 @@ export class ApyxExecStore {
           accumulated_usdc_raw = excluded.accumulated_usdc_raw,
           accumulated_fee_raw = excluded.accumulated_fee_raw,
           updated_at = excluded.updated_at
-      `).run(order.baseAsset, order.owner.toLowerCase(), nextDustQty.toString(), nextDustUsdc.toString(), nextDustFee.toString(), params.updatedAt);
-
-      this.db.prepare(`
-        INSERT INTO apyx_kyber_fill_events (
-          tx_hash, log_index, order_hash, base_asset, making_amount_raw, taking_amount_raw,
-          fee_amount_raw, block_number, block_hash, confirmations, state, position_id,
-          created_at, updated_at, error
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(
-        txHashNorm,
-        params.logIndex,
-        orderHashNorm,
-        order.baseAsset,
-        deltaMaking.toString(),
-        deltaTaking.toString(),
-        deltaFee.toString(),
-        params.blockNumber,
-        params.blockHash.toLowerCase(),
-        params.confirmations,
-        fillState,
-        openedPos?.id ?? null,
-        params.updatedAt,
-        params.updatedAt,
-        null,
-      );
-
-      if (openedPos) {
-        this.db.prepare(`
-          UPDATE apyx_kyber_fill_events
-          SET position_id = ?, updated_at = ?
-          WHERE base_asset = ? AND position_id IS NULL AND state = 'dust_accumulated'
-            AND order_hash IN (SELECT order_hash FROM apyx_kyber_orders WHERE owner = ?)
-        `).run(openedPos.id, params.updatedAt, order.baseAsset, order.owner.toLowerCase());
-      }
+      `).run(order.baseAsset, order.owner.toLowerCase(), openedPos ? '0' : totalQty.toString(),
+        openedPos ? '0' : totalUsdc.toString(), openedPos ? '0' : totalFee.toString(), params.updatedAt);
 
       const nextFilledMaking = BigInt(order.filledMakingRaw) + deltaMaking;
       const nextFilledTaking = BigInt(order.filledTakingRaw) + deltaTaking;
@@ -2908,7 +2933,8 @@ export class ApyxExecStore {
     return res.changes === 1;
   }
 
-  promoteKyberProvisionalFill(txHash: string, logIndex: number, updatedAt: number): boolean {
+  promoteKyberProvisionalFill(txHash: string, logIndex: number, updatedAt: number,
+    canonical?: { blockNumber: number; blockHash: string; logIndex: number }): boolean {
     return this.tx(() => {
       const fill = this.getKyberFillEvent(txHash, logIndex);
       if (!fill) return false;
@@ -2916,12 +2942,19 @@ export class ApyxExecStore {
       if (fill.state === 'reorg_reverted') return false;
       this.db.prepare(`
         UPDATE apyx_kyber_fill_events
-        SET state = 'finalized', updated_at = ?, error = NULL
+        SET state = 'finalized', updated_at = ?, error = NULL, block_number = ?, block_hash = ?, log_index = ?
         WHERE tx_hash = ? AND log_index = ?
-      `).run(updatedAt, fill.txHash, fill.logIndex);
+      `).run(updatedAt, canonical?.blockNumber ?? fill.blockNumber, canonical?.blockHash ?? fill.blockHash,
+        canonical?.logIndex ?? fill.logIndex, fill.txHash, fill.logIndex);
       if (fill.positionId) {
         const pos = this.getPosition(fill.positionId);
+        if (canonical && canonical.logIndex !== fill.logIndex) {
+          this.db.prepare(`UPDATE apyx_positions SET source_fill_log_index = ?, updated_at = ?
+            WHERE id = ? AND source_fill_tx_hash = ? AND source_fill_log_index = ?`)
+            .run(canonical.logIndex, updatedAt, fill.positionId, fill.txHash, fill.logIndex);
+        }
         if (pos && (pos.status === 'provisional_hedged' || pos.status === 'provisional_hedging')) {
+          if (this.kyberBuyEvidence(pos) !== 'verified') return true;
           const promotedStatus = pos.status === 'provisional_hedged' ? 'hedged' : 'hedging';
           this.updatePosition({ ...pos, status: promotedStatus, updatedAt });
         }
@@ -2939,12 +2972,17 @@ export class ApyxExecStore {
     return this.tx(() => {
       const fill = this.getKyberFillEvent(params.txHash, params.logIndex);
       if (!fill || fill.state === 'reorg_reverted' || fill.state === 'finalized') return false;
+      const order = this.getKyberOrder(fill.orderHash);
+      const dust = order && fill.state === 'dust_accumulated' && !fill.positionId ? this.getKyberDust(order.baseAsset, order.owner) : null;
+      // 先核对本桶成员，清过桶的旧成交仍会收到重组证明，但不能扣走后来累积的余额。
+      const inDust = dust && order && this.kyberDustMembers(order, BigInt(dust.accumulatedQtyRaw),
+        BigInt(dust.accumulatedUsdcRaw), BigInt(dust.accumulatedFeeRaw))
+        ?.some(member => member.txHash === fill.txHash && member.logIndex === fill.logIndex);
       this.db.prepare(`
         UPDATE apyx_kyber_fill_events
         SET state = 'reorg_reverted', updated_at = ?, error = ?
         WHERE tx_hash = ? AND log_index = ?
       `).run(params.updatedAt, params.reason, fill.txHash, fill.logIndex);
-      const order = this.getKyberOrder(fill.orderHash);
       if (order) {
         const decMaking = BigInt(fill.makingAmountRaw);
         const decTaking = BigInt(fill.takingAmountRaw);
@@ -2961,28 +2999,17 @@ export class ApyxExecStore {
           WHERE order_hash = ?
         `).run(nextMaking.toString(), nextTaking.toString(), nextAcc.toString(), params.updatedAt, params.reason, order.orderHash);
       }
-      if (fill.state === 'dust_accumulated' && !fill.positionId && order) {
-        const curDust = this.getKyberDust(order.baseAsset, order.owner);
-        if (curDust) {
-          const decQty = BigInt(fill.takingAmountRaw);
-          const decUsdc = BigInt(fill.makingAmountRaw);
-          const decFee = BigInt(fill.feeAmountRaw);
-          const curQty = BigInt(curDust.accumulatedQtyRaw);
-          const curUsdc = BigInt(curDust.accumulatedUsdcRaw);
-          const curFee = BigInt(curDust.accumulatedFeeRaw);
-          this.db.prepare(`
-            UPDATE apyx_kyber_dust_buffer
-            SET accumulated_qty_raw = ?, accumulated_usdc_raw = ?, accumulated_fee_raw = ?, updated_at = ?
-            WHERE base_asset = ? AND wallet_address = ?
-          `).run(
-            (curQty > decQty ? curQty - decQty : 0n).toString(),
-            (curUsdc > decUsdc ? curUsdc - decUsdc : 0n).toString(),
-            (curFee > decFee ? curFee - decFee : 0n).toString(),
-            params.updatedAt,
-            order.baseAsset,
-            order.owner.toLowerCase(),
-          );
-        }
+      if (inDust && dust) {
+        this.db.prepare(`
+          UPDATE apyx_kyber_dust_buffer
+          SET accumulated_qty_raw = ?, accumulated_usdc_raw = ?, accumulated_fee_raw = ?, updated_at = ?
+          WHERE base_asset = ? AND wallet_address = ?
+        `).run(
+          (BigInt(dust.accumulatedQtyRaw) - BigInt(fill.takingAmountRaw)).toString(),
+          (BigInt(dust.accumulatedUsdcRaw) - BigInt(fill.makingAmountRaw)).toString(),
+          (BigInt(dust.accumulatedFeeRaw) - BigInt(fill.feeAmountRaw)).toString(),
+          params.updatedAt, dust.baseAsset, dust.walletAddress,
+        );
       }
       if (fill.positionId) {
         const pos = this.getPosition(fill.positionId);

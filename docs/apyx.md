@@ -661,7 +661,7 @@ EOA 以热钱包、Vault 以金库作为订单所有者和收款人。单笔查�
   2. **同步覆盖 `apxUSD/USDC` 与 `apyUSD/USDC`**：金库 v3 原生支持主标的（`baseToken`，如 `apxUSD`）与可选副标的（`secondaryBaseToken`，如 `apyUSD`）两套独立静态价格上下界及卖出开关；公开仓执行引擎以 `apyFullNavUsd = effectiveAnchorCr * apyVaultRate` 计算 `apyUSD/USDC` 买卖挂单限价，并按 `filledApyRaw * apyVaultRate * anchorCr * hedgeRatio / strcPrice` 换算 Binance `STRCUSDT` 对冲量。
   3. **单金库共享资金池与防超买**：同一金库内 CoW + Kyber（含 `apxUSD` 与 `apyUSD`）共用 `maxTotalUsdc` 上限，硬约束 `CoW 活跃买单 + Kyber 活跃买单 + 未终局/预对冲买单 + 现有持仓 <= 1.0x maxTotalUsdc`。部分成交采用 **Chunk-per-Fill + Dust Accumulator**：单笔成交满足 Binance `minQty` 与 `1.25 * minNotional` 时直接建独立 `apyx_positions` 持仓行并走共享 `ApyxStrcHedger`/`ApyxL205Coordinator` 对冲；碎单并入 `apyx_kyber_dust_buffer` 累计对冲，同时立刻触发剩余挂单撤单防连续碎单扫单。
   4. **短 TTL 零 Gas 轮转 + 紧急链上硬撤单**：常规价格微调使用短过期窗口（`120–180s`）自然到期接力（零 Gas）；STRC 急跌 / 价格向下漂移 `>= 80 bps` / 紧急停机 / 碎单保护触发 L084 高 Gas 链上硬撤单（`cancelProtocolOrders` 或 O(1) `advanceProtocolNonce` 推进 `DSLO.nonce`，均允许在 `_paused == true` 时调用，封堵 `DSLOProtocol` 首笔成交后缓存 `isValidSignature` 导致 `pause()`/`bumpOrderEpoch()` 无法拦截续笔成交的协议特性）。Vault v3 ERC-1271 明确不开放链下 `CancelOrder` 签名。
-  5. **2 确认快轨预对冲与 EIP-2935 终局核验**：Kyber 通道同步启用 2 确认 `provisional_hedging` 预对冲（含深重组 `reduceOnly` 自动回滚），终局阶段经 EIP-2935 祖先证明复核规范块 `OrderFilled`/`FeeCollected` 日志，并核对 `finalized` 块上 `DSLO.remainingRaw(orderHash)` 守恒（不一致即 fail-closed 停机告警）。
+  5. **2 确认快轨预对冲与 EIP-2935 终局核验**：Kyber 通道同步启用 2 确认 `provisional_hedging` 预对冲（含深重组 `reduceOnly` 自动回滚），终局阶段经 EIP-2935 祖先证明复核规范块内本单的 `OrderFilled` 日志并逐笔计算 maker 费用，并核对 `finalized` 块上 `DSLO.remainingRaw(orderHash)` 守恒（不一致即 fail-closed 停机告警）。
   6. **风控与告警默认阈值按主网实证放宽**：CoW 与 Flash-Loop 的 `crDropStepPct` 默认值调整为 `5.0%`（原 `1.5%`/`3.0%`），`minCappedCr` 默认值调整为 `0.80`（原 `0.85`/`0.88`）；行情告警 `curveUsdcShareMinPct` 默认值调整为 `8.5%`（原 `15%`）。
 
 ### 13.2 影响面与待改文件清单
@@ -768,3 +768,15 @@ EOA 以热钱包、Vault 以金库作为订单所有者和收款人。单笔查�
 - **数据库与配置兼容**：未变更 SQLite schema 版本，未新增必填配置项，无私有合约改动。
 - **回滚方案**：软件回滚基线为 **`v0.219.1`**（`dfe1729a`，`sudo bash install.sh --version v0.219.1`）。
 - **R3 独立审查记录**：[2026-12-08-apyx-audit-fixes.md](reviews/2026-12-08-apyx-audit-fixes.md)（原审查基线 `b71dfce0` + 二轮修复 `80c940e3` + 三轮收口 `cff196bf`，变基至 `v0.219.1` 对应 `69d4b4d4` / `5ac0fdf2` / `6ec5519d`；三轮独立只读 R3 审查通过，P0/P1/P2/P3 清零）。
+
+## 16 平台与私库联合审计（R3，软件回滚版本 v0.219.4）
+
+本轮从平台 `10f05e94` 和私库 `5df714c` 核对资金路径。Kyber 对账需要区分日志读取失败、成交仍待证明、订单自然到期及硬撤已生效。扫描中断后从已核实的高度续读，订单到期使用链上秒时间戳。只有规范链上的完整证据才能改变成交和对冲的终态。同一轮、同一订单与最终块的重复读取可以复用。
+
+影响范围包括 Kyber 扫描与终局核验、持仓和碎单账本、资金执行器的金库回执处理、Morpho 市场采集及相应用例。核对旧金库时需区分本机记录的撤单请求、金库暂停和协议已确认的失效状态。执行器在回执所属的规范块读取一次协议 nonce，再按钱包和订单判断失效范围。私库适配器按收款人余额增量核对每条路径及整单的兑换下限。编译产物随私库 `v1.0.1` 发布。
+
+扫描游标升级后会补读最早未结订单的有效期。每次分片用一次日志读取取得成交和撤单，费用按协议对每笔成交独立向上取整。终局复核只取本单的成交日志，同一批内同单、同一最终块的证明只做一次。[DSLO 已公开验证的合约源码](https://sourcify.dev/server/v2/contract/1/0xcab2fa2eeab7065b45cbcf6e3936dde2506b4f6c?fields=sources)
+
+旧库合仓的两种资产数量与其来源明细均须相符。重组后同一笔成交重新入块时，先验证新位置和金额；多笔碎单合仓后仅有一笔被回滚时，保留对冲待核。关闭预对冲时，只有规范成交及整仓归属均已核实才发起对冲。
+
+节点暂时不能证明结果时保留订单、对冲与已有进度。开发期间同步到 `v0.219.4`，其 Apyx 基线与 `v0.219.2` 一致。软件可回退 `v0.219.4`，回退前暂停新挂单并核对未结订单，旧版重建其整数扫描游标。合约源码更新只适用于后续部署，已部署地址、持仓和授权由冷钱包持有人管理。验证范围为本地源码、离线替身和 CI。

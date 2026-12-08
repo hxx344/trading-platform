@@ -44,6 +44,7 @@ import {
   idleAutoResumeView,
   isPositionApxCleared,
   isTrackingCowStatus,
+  isTrackingKyberStatus,
   parseApyxExecRuntimeIntent,
   sanitizeExecError,
   validateApyxExecConfig,
@@ -74,10 +75,12 @@ import {
   computeKyberCommittedUsdc,
   deserializeKyberOrder,
   hasPendingVaultKyberCancelFor,
+  isLiveKyberOrderInVault,
   KYBER_MAX_CANCEL_BATCH,
   splitTierAmounts,
   type KyberEngineHost,
 } from './kyber-engine.ts';
+import { kyberFillBlockKey, readKyberNonceAtBlock } from './kyber-finality.ts';
 import type { ApyxL205Coordinator } from './l205-coordinator.ts';
 import type { ApyxSnapshotView } from './model.ts';
 import {
@@ -137,6 +140,10 @@ import {
 import { VAULT_MAX_INVALIDATE_BATCH } from './vault-codec.ts';
 
 const EMPTY_OWNER = '0x' + '0'.repeat(40);
+
+function verifiedKyberNonceKey(vault: string): string {
+  return `kyber_verified_protocol_nonce:${lower(vault)}`;
+}
 
 function vaultIdentityError(v: ApyxOnchainVaultState, owner: string | null): ContractError | null {
   if (v.codeHashMismatch) {
@@ -2574,7 +2581,7 @@ export class ApyxExecEngine {
           }
         }
         for (const kOrder of this.store.listActiveKyberOrders('live')) {
-          if (lower(kOrder.owner) === vaultAddr && ['prepared', 'open', 'partial', 'canceling'].includes(kOrder.status)) {
+          if (isLiveKyberOrderInVault(kOrder, vaultAddr) && kOrder.createdAt <= tx.createdAt && !this.hasProvenKyberCancel(kOrder)) {
             this.store.updateKyberOrder({
               orderHash: kOrder.orderHash,
               status: 'canceling',
@@ -2771,7 +2778,7 @@ export class ApyxExecEngine {
         }
         const h = raw.trim().toLowerCase();
         const rec = this.store.getKyberOrder(h);
-        if (!rec || lower(rec.owner) !== vaultAddr) {
+        if (!rec || !isLiveKyberOrderInVault(rec, vaultAddr)) {
           throw new ContractError(404, 'kyber_order_not_found', `未找到属于当前金库的 Kyber 订单 ${h.slice(0, 12)}…`);
         }
         const parsed = deserializeKyberOrder(rec.orderJson);
@@ -2800,7 +2807,7 @@ export class ApyxExecEngine {
       const isUnknown = res.broadcastOutcome === 'unknown';
       for (const h of normalizedHashes) {
         const rec = this.store.getKyberOrder(h);
-        if (rec && ['prepared', 'open', 'partial', 'canceling'].includes(rec.status)) {
+        if (rec && isTrackingKyberStatus(rec.status)) {
           this.store.updateKyberOrder({
             orderHash: h,
             status: 'canceling',
@@ -2844,7 +2851,7 @@ export class ApyxExecEngine {
       const nowMs = this.now();
       const isUnknown = res.broadcastOutcome === 'unknown';
       for (const rec of this.store.listActiveKyberOrders('live')) {
-        if (lower(rec.owner) === vaultAddr && ['prepared', 'open', 'partial', 'canceling'].includes(rec.status)) {
+        if (isLiveKyberOrderInVault(rec, vaultAddr) && rec.createdAt <= tx.createdAt && !this.hasProvenKyberCancel(rec)) {
           this.store.updateKyberOrder({
             orderHash: rec.orderHash,
             status: 'canceling',
@@ -4482,7 +4489,8 @@ export class ApyxExecEngine {
               const blk = parseApyxBlockHeader(blockReply.result);
               if (blk.number === fill.blockNumber && blk.hash === lower(fill.blockHash)) {
                 kyberCanon = 'canonical';
-              } else if (blk.number === fill.blockNumber && receiptReply?.ok && receiptReply.result === null) {
+                } else if (blk.number === fill.blockNumber && receiptReply?.ok && receiptReply.result === null
+                  && this.store.getMeta(kyberFillBlockKey(fill.orderHash, fill.txHash)) === null) {
                 kyberCanon = 'negated';
               }
             }
@@ -4499,14 +4507,14 @@ export class ApyxExecEngine {
             });
             await this.enqueuePositionWork(pos.id, async () => {
               const latestPos = this.store.positionForExecution(pos.id);
-              if (latestPos && cmp(sub(latestPos.hedgedStrcQty, latestPos.unwoundStrcQty), '0') > 0) {
+              if (latestPos && this.store.hasProvisionalReorgUnwind(latestPos) && cmp(sub(latestPos.hedgedStrcQty, latestPos.unwoundStrcQty), '0') > 0) {
                 await this.hedger.unwindShort(latestPos.id, this.configState.config, signal, { preferMaker: false, reorgUnwind: true });
               }
             });
             await this.triggerHalt(reason);
             continue;
           }
-          if (kyberCanon !== 'canonical') continue;
+          if (kyberCanon !== 'canonical' || !this.configState.config.kyberProvisionalHedgeEnabled) continue;
           if (pos.status === 'provisional_hedging') {
             await this.enqueuePositionWork(pos.id, async () => {
               const latestBefore = this.store.positionForExecution(pos.id);
@@ -4734,6 +4742,91 @@ export class ApyxExecEngine {
     this.unverifiedLiveBuyFills = kept.length > 0 ? { walletEpoch: epoch, fills: kept } : null;
   }
 
+  private hasProvenKyberCancel(order: ApyxKyberOrderRecord): boolean {
+    const nonce = this.store.getMeta(verifiedKyberNonceKey(order.owner));
+    return (nonce !== null && BigInt(nonce) > BigInt(order.protocolNonce))
+      || this.store.hasConfirmedKyberOrderCancel(order.owner, order.orderHash);
+  }
+
+  private async recordVaultReceipt(receipt: ApyxVaultTxRecord, rpc: RpcClient, signal: AbortSignal, epoch: number): Promise<boolean> {
+    const byNonce = receipt.kind === 'advance_kyber_nonce' || receipt.kind === 'emergency_pause';
+    if (receipt.status !== 'confirmed' || (!byNonce && receipt.kind !== 'cancel_kyber_orders')) {
+      return this.store.updateVaultTx(receipt, true);
+    }
+    const vault = lower(receipt.vaultAddress);
+    const hashes = new Set(receipt.orderUids.map(lower));
+    const targets = this.store.listActiveKyberOrders('live').filter(order => isLiveKyberOrderInVault(order, vault)
+      && (byNonce || hashes.has(lower(order.orderHash))));
+    if (targets.length === 0) return this.store.updateVaultTx(receipt, true);
+
+    let nonce: bigint | null = null;
+    let waiting: string | null = null;
+    if (byNonce) {
+      try {
+        if (!receipt.blockHash) throw new Error('缺少规范回执区块哈希');
+        // 旧版 emergencyPause 允许协议 nonce 推进失败，重复暂停也可能成功返回。
+        nonce = await readKyberNonceAtBlock(rpc, vault, receipt.blockHash as Hex);
+      } catch (err) {
+        waiting = `Vault ${receipt.kind} 回执已确认，暂无法核实该块的 Kyber 协议 nonce，继续对账：${sanitizeExecError(err)}`;
+      }
+    }
+    if (signal.aborted || this.closed || epoch !== this.walletEpoch) return false;
+
+    const nowMs = this.now();
+    let stillAtRisk = 0;
+    const changed = this.store.tx(() => {
+      // nonce 暂时读不到时保留原哈希与已核实的块，重启后仍从在途队列继续核验。
+      // 最终回执和关联订单一次落库，避免交易先终态、订单永久漏掉。
+      if (!this.store.updateVaultTx({ ...receipt, status: waiting ? 'sent' : receipt.status, error: waiting ?? receipt.error }, !waiting)) return false;
+      if (nonce !== null) {
+        const knownNonce = this.store.getMeta(verifiedKyberNonceKey(vault));
+        if (knownNonce === null || nonce > BigInt(knownNonce)) this.store.setMeta(verifiedKyberNonceKey(vault), nonce.toString());
+      }
+      for (const target of targets) {
+        const order = this.store.getKyberOrder(target.orderHash);
+        if (!order || !isTrackingKyberStatus(order.status)) continue;
+        if (waiting) {
+          if (order.createdAt <= receipt.createdAt && order.error !== waiting && !this.hasProvenKyberCancel(order)) {
+            this.store.updateKyberOrder({ ...order, updatedAt: nowMs, error: waiting });
+          }
+          continue;
+        }
+        const orderNonce = byNonce ? BigInt(order.protocolNonce) : null;
+        if (nonce !== null && orderNonce !== null && nonce <= orderNonce) {
+          // 更高代次的其他挂单未被这笔交易覆盖。只解开本轮实际进入撤单状态的订单。
+          if (order.createdAt > receipt.createdAt || (nonce < orderNonce && order.status !== 'canceling')) continue;
+          // 原回执重试可能晚于另一笔已经核实的全撤或逐单硬撤。历史相同 nonce 不能推翻较新的失效证据。
+          if (this.hasProvenKyberCancel(order)) continue;
+          const detail = nonce === orderNonce
+            ? `回执块的 Kyber 协议 nonce 仍为下单值 ${nonce}，本单仍可能成交`
+            : `回执块的 Kyber 协议 nonce ${nonce} 低于本单的 ${orderNonce}，未证明本单失效`;
+          const otherPending = hasPendingVaultKyberCancelFor(this.store, order, receipt);
+          const error = `${detail}，${otherPending ? '继续核对其他在途撤单' : '可逐单硬撤或重新递增协议 nonce'}`;
+          if (!otherPending && order.status === 'canceling') {
+            this.store.rollbackKyberCancelingOrder({
+              orderHash: order.orderHash, status: BigInt(order.filledMakingRaw) > 0n ? 'partial' : 'open', updatedAt: nowMs, error,
+            });
+          } else {
+            this.store.updateKyberOrder({ ...order, cancelRequestedAt: otherPending ? order.cancelRequestedAt : null, updatedAt: nowMs, error });
+          }
+          stillAtRisk++;
+          continue;
+        }
+        this.store.updateKyberOrder({
+          ...order, status: 'canceling', cancelRequestedAt: order.cancelRequestedAt ?? nowMs, updatedAt: nowMs,
+          error: nonce === null
+            ? 'Vault cancelProtocolOrders 已链上确认，等待成交与撤单终局结清'
+            : `回执块的 Kyber 协议 nonce 已从下单值 ${orderNonce} 推进至 ${nonce}，本单已失效，等待成交结清`,
+        });
+      }
+      return true;
+    });
+    if (changed && stillAtRisk > 0) {
+      this.onAlert?.('apyx-fault', `【Apyx Kyber 撤单待处理】Vault ${receipt.kind} 已确认，${stillAtRisk} 笔订单的协议 nonce 未证实失效，请核对在途撤单或继续硬撤`);
+    }
+    return changed && !waiting;
+  }
+
   private async reconcilePendingVaultTxs(signal: AbortSignal): Promise<Set<number>> {
     const filledBuyTiers = new Set<number>();
     if (!this.wallet || !this.vaultAddress()) return filledBuyTiers;
@@ -4751,6 +4844,7 @@ export class ApyxExecEngine {
           submittedAt: tx.createdAt,
           searches: this.receiptSearches,
           now: this.now,
+          knownBlock: tx.blockNumber !== null && tx.blockHash ? { number: tx.blockNumber, hash: tx.blockHash } : undefined,
         });
         if (signal.aborted || this.closed || epoch !== this.walletEpoch) return filledBuyTiers;
         if (res.state === 'pending') {
@@ -4765,14 +4859,14 @@ export class ApyxExecEngine {
           continue;
         }
         const nowMs = this.now();
-        const changed = this.store.updateVaultTx({
+        const changed = await this.recordVaultReceipt({
           ...tx,
           status: res.state,
           blockNumber: res.blockNumber,
           blockHash: res.blockHash,
           updatedAt: nowMs,
           error: res.state === 'reverted' ? 'Vault 链上风控交易执行回滚' : res.detail ?? null,
-        }, true);
+        }, rpc, signal, epoch);
         if (!changed) continue;
 
         const uids = tx.orderUids.map(x => x.toLowerCase());
@@ -4832,25 +4926,7 @@ export class ApyxExecEngine {
             if (hadLiveFill && this.wallet && !signal.aborted && !this.draining) {
               await this.refreshWalletOnchainState(signal, true).catch(() => undefined);
             }
-          } else if (tx.kind === 'cancel_kyber_orders' || tx.kind === 'advance_kyber_nonce') {
-            const txVault = lower(tx.vaultAddress);
-            const targetHashes = tx.kind === 'cancel_kyber_orders' ? new Set(uids) : null;
-            for (const kOrder of this.store.listActiveKyberOrders('live')) {
-              if (lower(kOrder.owner) !== txVault) continue;
-              if (targetHashes !== null && !targetHashes.has(kOrder.orderHash.toLowerCase())) continue;
-              if (['prepared', 'open', 'partial', 'canceling'].includes(kOrder.status)) {
-                this.store.updateKyberOrder({
-                  orderHash: kOrder.orderHash,
-                  status: 'canceling',
-                  cancelRequestedAt: kOrder.cancelRequestedAt ?? nowMs,
-                  updatedAt: nowMs,
-                  error: tx.kind === 'advance_kyber_nonce'
-                    ? 'Vault advanceProtocolNonce 已链上确认，等待终局结清'
-                    : 'Vault cancelProtocolOrders 已链上确认，等待终局结清',
-                });
-              }
-            }
-          } else {
+          } else if (tx.kind === 'emergency_pause' || tx.kind === 'bump_epoch') {
             const txVault = lower(tx.vaultAddress);
             for (const order of this.store.listTrackingCowOrders('live')) {
               if (order.walletMode !== 'vault' || lower(order.owner) !== txVault) continue;
@@ -4864,29 +4940,15 @@ export class ApyxExecEngine {
                 });
               }
             }
-            if (tx.kind === 'emergency_pause') {
-              for (const kOrder of this.store.listActiveKyberOrders('live')) {
-                if (lower(kOrder.owner) !== txVault) continue;
-                if (['prepared', 'open', 'partial', 'canceling'].includes(kOrder.status)) {
-                  this.store.updateKyberOrder({
-                    orderHash: kOrder.orderHash,
-                    status: 'canceling',
-                    cancelRequestedAt: kOrder.cancelRequestedAt ?? nowMs,
-                    updatedAt: nowMs,
-                    error: 'Vault emergencyPause 已链上确认（含 DSLO increaseNonce）',
-                  });
-                }
-              }
-            }
           }
         } else {
           // reverted：解除已送达锁以便下拍重试或人工介入（含 emergency_pause 双通道恢复）
           const resetUids = new Set(uids);
           if (tx.kind === 'cancel_kyber_orders' || tx.kind === 'advance_kyber_nonce' || tx.kind === 'emergency_pause') {
             for (const kOrder of this.store.listActiveKyberOrders('live')) {
-              if (kOrder.status === 'canceling' && lower(kOrder.owner) === lower(tx.vaultAddress)) {
+              if (kOrder.status === 'canceling' && isLiveKyberOrderInVault(kOrder, lower(tx.vaultAddress)) && kOrder.createdAt <= tx.createdAt) {
                 if (tx.kind !== 'cancel_kyber_orders' || resetUids.has(kOrder.orderHash.toLowerCase())) {
-                  if (hasPendingVaultKyberCancelFor(this.store, kOrder)) continue;
+                  if (hasPendingVaultKyberCancelFor(this.store, kOrder) || this.hasProvenKyberCancel(kOrder)) continue;
                   const restoredStatus = BigInt(kOrder.filledMakingRaw) > 0n ? 'partial' : 'open';
                   this.store.rollbackKyberCancelingOrder({
                     orderHash: kOrder.orderHash,
@@ -4984,12 +5046,13 @@ export class ApyxExecEngine {
           }
           if (ownConfirmed.kind !== 'advance_kyber_nonce' && ownConfirmed.kind !== 'emergency_pause') {
             for (const ko of this.store.listActiveKyberOrders('live')) {
-              if (ko.status === 'canceling' && ko.walletMode === 'vault' && lower(ko.owner) === lower(tx.vaultAddress)) {
+              if (ko.status === 'canceling' && isLiveKyberOrderInVault(ko, lower(tx.vaultAddress)) && ko.createdAt <= tx.createdAt) {
                 const hashLower = ko.orderHash.toLowerCase();
                 if (
                   (tx.kind === 'advance_kyber_nonce' || tx.kind === 'emergency_pause' || (tx.kind === 'cancel_kyber_orders' && resetUids.has(hashLower)))
                   && !coveredUids.has(hashLower)
                   && !hasPendingVaultKyberCancelFor(this.store, ko)
+                  && !this.hasProvenKyberCancel(ko)
                 ) {
                   const restoredStatus = BigInt(ko.filledMakingRaw) > 0n ? 'partial' : 'open';
                   this.store.rollbackKyberCancelingOrder({
@@ -5021,10 +5084,11 @@ export class ApyxExecEngine {
           }
         }
         for (const ko of this.store.listActiveKyberOrders('live')) {
-          if (ko.status === 'canceling' && ko.walletMode === 'vault' && lower(ko.owner) === lower(tx.vaultAddress)) {
+          if (ko.status === 'canceling' && isLiveKyberOrderInVault(ko, lower(tx.vaultAddress)) && ko.createdAt <= tx.createdAt) {
             if (
               (tx.kind === 'advance_kyber_nonce' || tx.kind === 'emergency_pause' || (tx.kind === 'cancel_kyber_orders' && resetUids.has(ko.orderHash.toLowerCase())))
               && !hasPendingVaultKyberCancelFor(this.store, ko)
+              && !this.hasProvenKyberCancel(ko)
             ) {
               const restoredStatus = BigInt(ko.filledMakingRaw) > 0n ? 'partial' : 'open';
               this.store.rollbackKyberCancelingOrder({
@@ -8030,15 +8094,12 @@ export class ApyxExecEngine {
         && canCancelProvisionalState(o, nowSec)
         && (o.status === 'prepared' || o.status === 'open' || o.status === 'canceling' || o.status === 'unknown'),
     );
-    const activeKyber = this.store.listActiveKyberOrders().filter(
-      o => o.side === 'buy'
-        && nowSec < o.expiredAt
-        && (o.status === 'prepared' || o.status === 'open' || o.status === 'partial' || o.status === 'canceling'),
-    );
-    const liveVaultCow = active.filter(o => o.mode === 'live' && o.walletMode === 'vault');
-    const liveVaultKyber = activeKyber.filter(o => o.mode === 'live' && o.walletMode === 'vault');
-    // P0-3：v3 金库紧急急停同时存在实盘 CoW 与 Kyber 活买单时，发单笔原子 emergency_pause（一次链上 tx 同时停机 + 推 CoW orderEpoch + 推 Kyber DSLO nonce），避免双通道串行发两笔抢占同 nonce
-    let coveredByAtomicPause = false;
+    const activeKyber = this.store.listActiveKyberOrders().filter(o => o.side === 'buy' && nowSec < o.expiredAt);
+    const vault = this.vaultAddress();
+    const liveVaultCow = active.filter(o => o.mode === 'live' && o.walletMode === 'vault' && lower(o.owner) === vault);
+    const liveVaultKyber = activeKyber.filter(o => isLiveKyberOrderInVault(o, vault) && !this.hasProvenKyberCancel(o));
+    // 两个通道均有本仓活买单时只广播一笔暂停；旧金库的 DSLO nonce 是否推进由回执对账核实。
+    let pauseInFlight = false;
     if (
       this.walletMode() === 'vault'
       && this.onchainVault?.vaultVersion === 3
@@ -8055,39 +8116,44 @@ export class ApyxExecEngine {
           allowAfterTipReceipt: options.allowAfterTipReceipt ?? true,
         },
       );
-      if ((pauseRes.tx && pauseRes.tx.status === 'sent') || pauseRes.broadcastOutcome === 'unknown') {
-        coveredByAtomicPause = true;
+      if (pauseRes.tx?.status === 'sent' || pauseRes.broadcastOutcome === 'unknown') {
+        pauseInFlight = true;
         const t = this.now();
+        const broadcastUnknown = pauseRes.broadcastOutcome === 'unknown';
+        const pauseNote = broadcastUnknown ? 'emergency_pause 广播结果未知，待链上对账' : '已发送 emergency_pause，待链上对账';
         for (const o of liveVaultCow) {
           this.store.updateCowOrder({
             ...o,
             status: 'canceling',
-            cancelRequestedAt: o.cancelRequestedAt ?? t,
+            cancelRequestedAt: broadcastUnknown ? o.cancelRequestedAt : (o.cancelRequestedAt ?? t),
             updatedAt: t,
-            error: pauseRes.tx ? `${reason}（已发原子 emergency_pause）` : `${reason}（emergency_pause 广播结果未知，待链上对账）`,
+            error: `${reason}（${pauseNote}）`,
           });
         }
         for (const ko of liveVaultKyber) {
           this.store.updateKyberOrder({
             ...ko,
             status: 'canceling',
-            cancelRequestedAt: ko.cancelRequestedAt ?? t,
+            cancelRequestedAt: broadcastUnknown ? ko.cancelRequestedAt : (ko.cancelRequestedAt ?? t),
             updatedAt: t,
-            error: pauseRes.tx ? `${reason}（已发原子 emergency_pause）` : `${reason}（emergency_pause 广播结果未知，待链上对账）`,
+            error: `${reason}（${pauseNote}）`,
           });
         }
       }
     }
-    const remainingCow = coveredByAtomicPause ? active.filter(o => !(o.mode === 'live' && o.walletMode === 'vault')) : active;
+    const remainingCow = pauseInFlight
+      ? active.filter(o => !(o.mode === 'live' && o.walletMode === 'vault' && lower(o.owner) === vault)) : active;
     if (remainingCow.length > 0) {
       await this.cancelOrderBatch(remainingCow, reason, signal, {
         ...options,
         allowAfterTipReceipt: options.allowAfterTipReceipt ?? true,
       });
     }
-    const remainingKyber = coveredByAtomicPause ? activeKyber.filter(o => !(o.mode === 'live' && o.walletMode === 'vault')) : activeKyber;
-    if (remainingKyber.length > 0) {
-      await this.kyberChannel.cancelOrderBatch(this.kyberHost(), remainingKyber, reason, signal, {
+    // 冷启动后的会话模式可能与历史挂单不同。观察单只在本地撤，当前金库的实盘单保留链上硬撤语义。
+    const observedKyber = activeKyber.filter(o => o.mode === 'observe');
+    for (const [mode, orders] of [['observe', observedKyber], ['live', pauseInFlight ? [] : liveVaultKyber]] as const) {
+      if (orders.length === 0) continue;
+      await this.kyberChannel.cancelOrderBatch({ ...this.kyberHost(), getMode: () => mode }, orders, reason, signal, {
         urgentGas: options.urgentGas,
         forceAdvanceNonce: Boolean(options.urgentGas),
         allowAfterTipReceipt: options.allowAfterTipReceipt ?? true,

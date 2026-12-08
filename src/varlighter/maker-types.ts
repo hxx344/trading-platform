@@ -388,6 +388,7 @@ export interface MakerPosition {
   entryGrossFeeUsd: number;
   entryRebateUsd: number;
   entryNetFeeUsd: number;
+  entryLighterTakerFeeBps?: number;
   hedgePending: boolean;
   closingPending: boolean;
   closeRetries: number;

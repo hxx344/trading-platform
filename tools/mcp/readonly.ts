@@ -428,13 +428,24 @@ export function projectMakerView(raw: unknown, opts: { trades: number; symbol?: 
   out.tradesShown = tradesSlice.length;
   out.recentOrders = ordersSlice;
   out.trades = tradesSlice;
-  while (Buffer.byteLength(JSON.stringify(out)) > SCALP_OUTPUT_BUDGET_BYTES && (tradesSlice.length > 0 || ordersSlice.length > 0)) {
-    if (tradesSlice.length > 0) tradesSlice = tradesSlice.slice(0, Math.floor(tradesSlice.length / 2));
-    else ordersSlice = ordersSlice.slice(0, Math.floor(ordersSlice.length / 2));
-    out.tradesShown = tradesSlice.length;
-    out.tradesTrimmedForSize = matchedTrades.length;
-    out.recentOrders = ordersSlice;
-    out.trades = tradesSlice;
+  while (Buffer.byteLength(JSON.stringify(out)) > SCALP_OUTPUT_BUDGET_BYTES) {
+    if (tradesSlice.length > 0) {
+      tradesSlice = tradesSlice.slice(0, Math.floor(tradesSlice.length / 2));
+      out.tradesShown = tradesSlice.length;
+      out.tradesTrimmedForSize = matchedTrades.length;
+      out.trades = tradesSlice;
+    } else if (ordersSlice.length > 0) {
+      ordersSlice = ordersSlice.slice(0, Math.floor(ordersSlice.length / 2));
+      out.recentOrders = ordersSlice;
+    } else if (Array.isArray(out.events) && out.events.length > 0) {
+      out.events = out.events.slice(0, Math.floor(out.events.length / 2));
+    } else if (Array.isArray(out.candidates) && out.candidates.length > 0) {
+      const nextLen = Math.floor(out.candidates.length / 2);
+      out.candidates = out.candidates.slice(0, nextLen);
+      if (typeof out.candidatesTotal === 'number') out.candidatesOmitted = out.candidatesTotal - nextLen;
+    } else {
+      break;
+    }
   }
   return out;
 }

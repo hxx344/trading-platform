@@ -1,0 +1,134 @@
+// 预测型 Entropy ALO 挂单页（#/varlighter/maker & #/varlighter?tab=maker）真实无头 Chrome 浏览器验收（1280×800 与 390×844）。
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { after, before, describe, test } from 'node:test';
+import { localDexForward, openVarLighter, varLighterViews } from '../../src/dex/host.ts';
+import { DEFAULT_MAKER_PAIR } from '../../src/varlighter/maker-types.ts';
+import { launchBrowser, mobile, openPage, serve, viewport } from './fixture.mjs';
+
+let browser;
+before(async () => { browser = await launchBrowser(); });
+after(async () => { await browser?.close(); });
+
+async function checkMakerLayout(page, label) {
+  const metrics = await page.evaluate(() => {
+    const overflow = Math.max(0, document.documentElement.scrollWidth - window.innerWidth);
+    const root = document.querySelector('[aria-label="预测挂单全局控制与模拟盘参数"]');
+    const styled = document.querySelectorAll('[style]').length;
+    const imgs = document.querySelectorAll('img').length;
+    return { overflow, hasRoot: Boolean(root), styled, imgs };
+  });
+  assert.equal(metrics.hasRoot, true, `${label}: 缺少预测挂单参数面板`);
+  assert.equal(metrics.styled, 0, `${label}: 严禁在页面出现内联 style=`);
+  assert.equal(metrics.imgs, 0, `${label}: 不应渲染 img 标签`);
+  assert.equal(metrics.overflow, 0, `${label}: 出现横向溢出 ${metrics.overflow}px`);
+}
+
+describe('varlighter-maker', () => {
+test('预测挂单 M1 页签：1280/390 零溢出零 CSP、双路由可达、M2 实盘锁定与 L202 会话停机交互', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'tp-web-maker-'));
+  const clock = 1_733_650_000_000;
+  const holder = openVarLighter(
+    dir,
+    {
+      fetchImpl: async url => {
+        const u = String(url);
+        if (u.includes('orderBookDetails')) {
+          return Response.json({
+            code: 200,
+            order_book_details: [{
+              symbol: 'NVDA', market_id: 110, market_type: 'perp', status: 'active',
+              size_decimals: 1, price_decimals: 2, min_base_amount: '0.1', min_quote_amount: '10',
+              taker_fee: '0.0000', maker_fee: '0.0000', mark_price: '182',
+            }],
+          });
+        }
+        if (u.includes('exchangeInfo')) {
+          return Response.json({
+            serverTime: clock,
+            symbols: [{
+              symbol: 'NVDAUSDT', baseAsset: 'NVDA', quoteAsset: 'USDT', marginAsset: 'USDT',
+              status: 'TRADING', contractType: 'TRADIFI_PERPETUAL', underlyingType: 'EQUITY',
+            }],
+          });
+        }
+        if (u.includes('info')) {
+          return Response.json([
+            { universe: [{ name: 'io:NVDA', szDecimals: 2, maxLeverage: 10, growthMode: 'enabled' }], collateralToken: 0 },
+            [{ markPx: '182', midPx: '182', oraclePx: '182', funding: '0', openInterest: '1000', dayNtlVlm: '10000' }],
+          ]);
+        }
+        return Response.json({});
+      },
+      connect: () => { throw new Error('浏览器验收不连真实行情 WS'); },
+    },
+    () => {},
+  );
+  t.after(() => {
+    holder.engine?.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  assert.ok(holder.engine, 'engine 须初始化成功');
+  await holder.engine.refreshCatalog(new AbortController().signal, 'lighter');
+  await holder.engine.refreshCatalog(new AbortController().signal, 'entropy');
+  for (let i = 0; i < 10; i++) await new Promise(r => setImmediate(r));
+  holder.engine.views.makerConfig({
+    on: true,
+    pairs: { 'lighter:NVDA|entropy:NVDA': { ...DEFAULT_MAKER_PAIR, enabled: true, notionalUsd: 300 } },
+  });
+
+  const forward = localDexForward(varLighterViews(holder), () => {});
+  const site = await serve(t, () => ({ views: { varlighter: forward } }));
+
+  for (const [label, size] of [['desktop-1280', viewport], ['mobile-390', mobile]]) {
+    const page = await openPage(t, browser, site, size);
+    await page.route('**/*', route => new URL(route.request().url()).origin === site.origin ? route.continue() : route.abort());
+
+    // 1. #/varlighter?tab=maker 路由与核心模块渲染
+    await page.goto(`${site.origin}/#/varlighter?tab=maker`);
+    await page.getByText('路线 B · M1 观察模式模拟盘').first().waitFor();
+    await page.getByText('全局策略、模式门禁与高保真模拟盘参数').first().waitFor();
+    const liveBtn = page.getByRole('button', { name: '实盘模式（M2 开放）' });
+    assert.equal(await liveBtn.isDisabled(), true, `${label}: M1 阶段实盘模式按钮须禁用`);
+    await checkMakerLayout(page, `${label}:tab-query`);
+
+    // 2. #/varlighter/maker 路径别名同样直达同一页签并支持桌面端遥测窗口切换与参数保存
+    await page.goto(`${site.origin}/#/varlighter/maker`);
+    await page.getByText('挂单寿命、毒流逃逸、Markout 遥测与模拟盘成交流水').first().waitFor();
+    await checkMakerLayout(page, `${label}:route-alias`);
+
+    if (label === 'desktop-1280') {
+      await page.getByRole('tab', { name: '1 小时' }).click();
+      await page.getByLabel('按配对筛选遥测').selectOption('lighter:NVDA|entropy:NVDA');
+      assert.equal(await page.getByLabel('按配对筛选遥测').inputValue(), 'lighter:NVDA|entropy:NVDA');
+
+      // 切换严格度为 optimistic 并点击「保存全部配置」-> 校验后端生效
+      await page.getByLabel('模拟盘严格度').selectOption('optimistic');
+      await page.getByRole('button', { name: '保存全部配置' }).click();
+      await page.getByText('已保存预测挂单配置').first().waitFor();
+      assert.equal(holder.engine.views.maker({ touch: false }).config.paper.strictness, 'optimistic');
+
+      // P1-3 / L202 验证：打开停机确认弹框期间若后端 sessionId 已轮转，点击确认后客户端拦截且不关停新会话
+      const oldSession = holder.engine.views.maker({ touch: false }).sessionId;
+      await page.getByRole('button', { name: '立即停机撤单' }).click();
+      await page.getByText(`将核对当前会话 ${oldSession}`).first().waitFor();
+
+      // 模拟另一标签页先停旧启新（刷新 sessionId）
+      holder.engine.views.makerStop({ sessionId: oldSession, mode: 'observe' });
+      holder.engine.views.makerConfig({ on: true });
+      const newSession = holder.engine.views.maker({ touch: false }).sessionId;
+      assert.notEqual(newSession, oldSession);
+
+      // 等待一次后台 2s 轮询刷新到新 sessionId，再点击旧弹框的「确认停机撤单」，校验警告且新会话仍保持开启
+      await page.getByText(newSession).first().waitFor();
+      await page.getByRole('button', { name: '确认停机撤单' }).click();
+      await page.getByText('当前运行会话或模式在确认期间已变更').first().waitFor();
+      assert.equal(holder.engine.views.maker({ touch: false }).config.on, true, '新会话绝不能被过期停机弹框关停');
+      await page.getByRole('button', { name: '关闭对话框' }).click();
+    }
+  }
+});
+});

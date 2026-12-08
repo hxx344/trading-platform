@@ -135,23 +135,36 @@ export function VarLighterMaker({
     });
   };
 
-  const handleStopSession = () => saveWrite.confirmAndRun({
-    key: 'maker-stop',
-    canRun: () => sessionRef.current.on && Boolean(sessionRef.current.sessionId),
-    confirm: {
-      title: '停机并撤回全部观察盘挂单',
-      message: `将核对当前会话 ${data.sessionId}（${data.mode}）并立即关闭预测挂单总开关，撤回全部活动挂单；在途撤单若被穿透仍按真实成交结清。确认停机？`,
-      confirmLabel: '确认停机撤单',
-      tone: 'danger',
-    },
-    afterConfirm: () => sessionRef.current.on && Boolean(sessionRef.current.sessionId),
-    send: async () => {
-      const res = await dexCommand('maker-stop', { sessionId: sessionRef.current.sessionId, mode: sessionRef.current.mode });
-      await Promise.all([live.refresh().catch(() => {}), telemetry.refresh().catch(() => {}), onStateChanged().catch(() => {})]);
-      return res;
-    },
-    done: () => '已验证会话停机并撤回活跃挂单',
-  });
+  const handleStopSession = () => {
+    const snap = {
+      sessionId: data.sessionId,
+      mode: data.mode,
+      on: data.config.on,
+    };
+    return saveWrite.confirmAndRun({
+      key: 'maker-stop',
+      canRun: () => snap.on && Boolean(snap.sessionId),
+      confirm: {
+        title: '停机并撤回全部观察盘挂单',
+        message: `将核对当前会话 ${snap.sessionId}（${snap.mode}）并立即关闭预测挂单总开关，撤回全部活动挂单；在途撤单若被穿透仍按真实成交结清。确认停机？`,
+        confirmLabel: '确认停机撤单',
+        tone: 'danger',
+      },
+      afterConfirm: () => {
+        if (sessionRef.current.on && sessionRef.current.sessionId === snap.sessionId && sessionRef.current.mode === snap.mode) {
+          return true;
+        }
+        void saveWrite.dialog.alert('当前运行会话或模式在确认期间已变更，请核对新状态后再试。', { title: '会话已变更', tone: 'warning' });
+        return false;
+      },
+      send: async () => {
+        const res = await dexCommand('maker-stop', { sessionId: snap.sessionId, mode: snap.mode });
+        await Promise.all([live.refresh().catch(() => {}), telemetry.refresh().catch(() => {}), onStateChanged().catch(() => {})]);
+        return res;
+      },
+      done: () => '已验证会话停机并撤回活跃挂单',
+    });
+  };
 
   const handleResetPaper = () => opWrite.confirmAndRun({
     key: 'maker-reset',
@@ -179,7 +192,18 @@ export function VarLighterMaker({
 
   const selectedCandidate = data.candidates.find(c => c.pairKey === selectedKey) ?? null;
   const selectedPairForm = selectedKey ? form.pairs[selectedKey] ?? null : null;
-  const telemetryData = telemetry.data && telemetry.data.hours === telemetryHours ? telemetry.data : null;
+  const telemetryData = telemetry.data && telemetry.data.hours === telemetryHours && (telemetry.data.symbol ?? '') === telemetryPair
+    ? telemetry.data
+    : null;
+  const pairOptionsBase = [
+    ...new Set([
+      ...(telemetryData?.availablePairs ?? []),
+      ...data.candidates.map(c => c.pairKey),
+    ]),
+  ];
+  const telemetryPairOptions = telemetryPair && !pairOptionsBase.includes(telemetryPair)
+    ? [telemetryPair, ...pairOptionsBase]
+    : pairOptionsBase;
   const activeFunnel = telemetryData ? telemetryData.funnel : data.funnel;
   const activeMarkout = telemetryData ? telemetryData.markoutSummary : data.markoutSummary;
   const activeSlip = telemetryData ? telemetryData.hedgeSlipDist : data.hedgeSlipDist;
@@ -662,7 +686,7 @@ export function VarLighterMaker({
             aria-label="按配对筛选遥测"
           >
             <option value="">全部配对</option>
-            {(telemetryData?.availablePairs ?? data.candidates.map(c => c.pairKey)).map(pk => (
+            {telemetryPairOptions.map(pk => (
               <option key={pk} value={pk}>{pk}</option>
             ))}
           </select>

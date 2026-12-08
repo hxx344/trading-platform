@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { withTempDir } from './helpers/temp-dir.ts';
 import { createMakerPaperSimulator, type MakerPairMarketContext } from '../src/varlighter/maker-paper.ts';
-import { DEFAULT_MAKER_CONFIG, DEFAULT_MAKER_PAIR, parseMakerConfig, type MakerOrderRecord, type MakerTradeRecord } from '../src/varlighter/maker-types.ts';
+import { DEFAULT_MAKER_CONFIG, DEFAULT_MAKER_PAIR, MAKER_ACTIVE_KEY, MAKER_CONFIG_KEY, parseMakerConfig, type MakerOrderRecord, type MakerTradeRecord } from '../src/varlighter/maker-types.ts';
 import { createMakerEngine } from '../src/varlighter/maker-engine.ts';
 import { openVarLighterStore, VARLIGHTER_FILE } from '../src/varlighter/store.ts';
 import { VarLighterError } from '../src/varlighter/errors.ts';
@@ -436,5 +436,298 @@ test('深度槽位分级抢占上限（MAX_DEPTH_MARKETS=10）与阻塞标记', 
     assert.ok(fullBlocked.length >= 1, `应有至少 1 个超出 ${MAX_DEPTH_MARKETS} 槽位的配对标为深度订阅槽位已满，实际 blockers=${mv.candidates.map(c => c.blocker).join(',')}`);
   } finally {
     engine.close();
+  }
+}));
+
+test('紧急强平等待在途减仓单撤清（P1-1）：撤成后仅平仓一次，绝不并发删仓或留孤儿对冲', () => {
+  for (const scenario of ['cancel_complete', 'fill_during_cancel'] as const) {
+    let clock = 500_000;
+    const trades: MakerTradeRecord[] = [];
+    const orders: MakerOrderRecord[] = [];
+    const sim = createMakerPaperSimulator({
+      now: () => clock,
+      onOrderUpdate: o => orders.push({ ...o }),
+      onTradeClosed: t => trades.push({ ...t }),
+    });
+    sim.updateConfig({
+      on: true,
+      paper: { strictness: 'optimistic', simPlaceLatencyMs: 0, simCancelLatencyMs: 500, simFillNotifyMs: 250, simHedgeLatencyMs: 320 },
+      pairs: {
+        [PAIR]: {
+          ...DEFAULT_MAKER_PAIR,
+          enabled: true,
+          minEdgeBps: 0,
+          exitEdgeBps: -10,
+          maxHoldSec: 600,
+          stopLossBps: 20,
+          minQuoteLifeMs: 2_000,
+          requoteDriftBps: 50,
+          toxicMoveBps: 100,
+        },
+      },
+    });
+
+    // 1. 挂买单并待确认上架后再打穿成交开多仓
+    sim.stepPair(makeCtx(clock, { bidE: 182.00, askE: 182.10, bidL: 182.25, askL: 182.30, microB: 182.08 }), clock);
+    const buyOrd = sim.activeOrders().find(o => o.side === 'buy');
+    assert.ok(buyOrd);
+    clock += 100;
+    sim.stepPair(makeCtx(clock, { bidE: 182.00, askE: 182.10, bidL: 182.25, askL: 182.30, microB: 182.08 }), clock);
+    assert.equal(buyOrd.status, 'resting');
+    clock += 100;
+    sim.stepPair(makeCtx(clock, { bidE: buyOrd.quotePrice - 0.1, askE: buyOrd.quotePrice - 0.01, bidL: 182.25, askL: 182.30, microB: 182.08 }), clock);
+    assert.equal(sim.activePositions().length, 1);
+
+    // 2. 结算开仓对冲（570ms）
+    clock += 600;
+    sim.tickTimers(clock, () => makeCtx(clock, { bidE: 182.00, askE: 182.10, bidL: 182.25, askL: 182.30, microB: 182.08 }));
+    assert.equal(sim.activePositions()[0]!.hedgePending, false);
+
+    // 3. 挂出 role='close' 减仓卖单，等确认上架后处于 resting
+    clock += 100;
+    sim.stepPair(makeCtx(clock, { bidE: 182.00, askE: 182.20, bidL: 182.25, askL: 182.30, microB: 182.10 }), clock);
+    const closeOrd = sim.activeOrders().find(o => o.side === 'sell' && o.role === 'close');
+    assert.ok(closeOrd, '应挂出减仓卖单');
+    clock += 100;
+    sim.stepPair(makeCtx(clock, { bidE: 182.00, askE: 182.20, bidL: 182.25, askL: 182.30, microB: 182.10 }), clock);
+    assert.equal(closeOrd.status, 'resting');
+
+    // 4. 触发 stop_loss（Entropy 下跌而 Lighter 保持 182.25/182.30，真实跨所价差亏损 > 20bps）：因存在在途 activeClose，仅发撤单请求，不能立刻删仓！
+    clock += 100;
+    sim.stepPair(makeCtx(clock, { bidE: 181.20, askE: 181.30, bidL: 182.25, askL: 182.30, microB: 182.10 }), clock);
+    assert.equal(sim.activePositions().length, 1, '撤单 500ms 在途期不能并发强平删仓');
+    assert.equal(trades.length, 0);
+    assert.equal(closeOrd.status, 'pending_cancel');
+
+    if (scenario === 'cancel_complete') {
+      // 5a. 等满 500ms 撤单落地，再触发一次仅完成单次强平，无孤儿对冲
+      clock += 500;
+      sim.stepPair(makeCtx(clock, { bidE: 181.20, askE: 181.30, bidL: 182.25, askL: 182.30, microB: 182.10 }), clock);
+      assert.equal(closeOrd.status, 'canceled');
+      assert.equal(sim.activePositions().length, 0);
+      assert.equal(trades.length, 1);
+      assert.equal(trades[0]!.reason, 'stop_loss');
+      assert.equal(sim.pendingHedgeCount(), 0);
+    } else {
+      // 5b. 200ms 时反抽打穿减仓卖单，判为 filled_during_cancel 并排对冲；后续 tick 即使仍满足亏损也绝不二次平仓
+      clock += 200;
+      const fillCtx = makeCtx(clock, { bidE: closeOrd.quotePrice + 0.05, askE: closeOrd.quotePrice + 0.15, bidL: 182.25, askL: 182.30, microB: 182.10 });
+      sim.stepPair(fillCtx, clock);
+      assert.equal(closeOrd.status, 'filled_during_cancel');
+      assert.equal(sim.activePositions().length, 1);
+      assert.equal(sim.activePositions()[0]!.closingPending, true);
+      assert.equal(trades.length, 0);
+
+      clock += 200;
+      sim.stepPair(makeCtx(clock, { bidE: 181.20, askE: 181.30, bidL: 182.25, askL: 182.30, microB: 182.10 }), clock);
+      assert.equal(trades.length, 0, '对冲在途期间禁止再次强平');
+
+      clock += 400;
+      sim.tickTimers(clock, () => makeCtx(clock, { bidE: 181.20, askE: 181.30, bidL: 182.25, askL: 182.30, microB: 182.10 }));
+      assert.equal(sim.activePositions().length, 0);
+      assert.equal(trades.length, 1, '只能生成一笔平仓成交');
+      assert.equal(sim.pendingHedgeCount(), 0);
+    }
+  }
+});
+
+test('紧急减险 L084：与开仓 maxQuoteAgeSec 解耦、1s 节流防耗尽、5 次熔断及重开清零', () => {
+  let clock = 600_000;
+  const trades: MakerTradeRecord[] = [];
+  const sim = createMakerPaperSimulator({ now: () => clock, onTradeClosed: t => trades.push({ ...t }) });
+  sim.updateConfig({
+    on: true,
+    limits: { maxQuoteAgeSec: 5 },
+    paper: { strictness: 'optimistic', simPlaceLatencyMs: 0, simCancelLatencyMs: 500, simFillNotifyMs: 100, simHedgeLatencyMs: 100 },
+    pairs: { [PAIR]: { ...DEFAULT_MAKER_PAIR, enabled: true, minEdgeBps: 0, exitEdgeBps: -5, stopLossBps: 15, maxHoldSec: 10, toxicMoveBps: 100 } },
+  });
+
+  // 1) 开仓并结算
+  sim.stepPair(makeCtx(clock, { bidE: 182.00, askE: 182.10, bidL: 182.25, askL: 182.30, microB: 182.08 }), clock);
+  const b1 = sim.activeOrders().find(o => o.side === 'buy')!;
+  clock += 100;
+  sim.stepPair(makeCtx(clock, { bidE: 182.00, askE: 182.10, bidL: 182.25, askL: 182.30, microB: 182.08 }), clock);
+  clock += 50;
+  sim.stepPair(makeCtx(clock, { bidE: b1.quotePrice - 0.1, askE: b1.quotePrice - 0.01, bidL: 182.25, askL: 182.30, microB: 182.08 }), clock);
+  clock += 250;
+  sim.tickTimers(clock, () => makeCtx(clock, { bidE: 182.00, askE: 182.10, bidL: 182.25, askL: 182.30, microB: 182.08 }));
+
+  // 2) 盘口已 8s 未刷新（超过开仓 maxQuoteAgeSec=5s，但未超减险 60s）仍应成功强平
+  clock += 8_000;
+  const stale8s = makeCtx(clock - 8_000, { bidE: 181.20, askE: 181.30, bidL: 182.25, askL: 182.30, microB: 182.10 });
+  sim.stepPair(stale8s, clock);
+  assert.equal(trades.length, 1, '8s 盘口应突破开仓 maxQuoteAgeSec 限制直接减险平仓');
+  assert.equal(sim.activePositions().length, 0);
+
+  // 3) 再开一仓测试超期 65s 断流盘口的 1s 退避、5 次熔断与重开清零
+  sim.stepPair(makeCtx(clock, { bidE: 182.00, askE: 182.10, bidL: 182.25, askL: 182.30, microB: 182.08 }), clock);
+  const b2 = sim.activeOrders().find(o => o.side === 'buy')!;
+  clock += 100;
+  sim.stepPair(makeCtx(clock, { bidE: 182.00, askE: 182.10, bidL: 182.25, askL: 182.30, microB: 182.08 }), clock);
+  clock += 50;
+  sim.stepPair(makeCtx(clock, { bidE: b2.quotePrice - 0.1, askE: b2.quotePrice - 0.01, bidL: 182.25, askL: 182.30, microB: 182.08 }), clock);
+  clock += 250;
+  sim.tickTimers(clock, () => makeCtx(clock, { bidE: 182.00, askE: 182.10, bidL: 182.25, askL: 182.30, microB: 182.08 }));
+  const openedAt = sim.activePositions()[0]!.openedAt;
+
+  // 推进超过 maxHoldSec=10s 且无深度（65s 断流 / null）
+  clock = openedAt + 70_000;
+  const deadCtx: MakerPairMarketContext = { ...makeCtx(clock - 65_000, { bidE: 182.00, askE: 182.10 }), entropyDepth: null, lighterDepth: null };
+  for (let i = 0; i < 6; i++) {
+    clock += 50;
+    sim.stepPair(deadCtx, clock);
+  }
+  assert.equal(sim.activePositions()[0]!.closeRetries, 1, '300ms 内高频步进受 1s 退避约束，只能计 1 次');
+
+  for (let step = 2; step <= 5; step++) {
+    clock += 1_050;
+    sim.stepPair(deadCtx, clock);
+    assert.equal(sim.activePositions()[0]!.closeRetries, step);
+  }
+  assert.ok(sim.runtime().halt?.includes('连续 5 次失败'), '达到 5 次上限必须进入 halt 熔断');
+  assert.equal(sim.config().on, false, '熔断后应自动关闭总开关停发新挂单');
+
+  // 人工重开开关时清零 closeRetries，行情恢复后立即正常平仓
+  sim.updateConfig({ on: true });
+  assert.equal(sim.activePositions()[0]!.closeRetries, 0);
+  assert.equal(sim.runtime().halt, null);
+  sim.stepPair(makeCtx(clock, { bidE: 182.00, askE: 182.10, bidL: 182.25, askL: 182.30, microB: 182.08 }), clock);
+  assert.equal(sim.activePositions().length, 0);
+});
+
+test('Lighter 单侧深度不足时立刻撤回对应侧 Entropy 挂单（豁免 minQuoteLifeMs）且断流跳过 Markout', () => {
+  let clock = 700_000;
+  const orders: MakerOrderRecord[] = [];
+  const sim = createMakerPaperSimulator({ now: () => clock, onOrderUpdate: o => orders.push({ ...o }) });
+  sim.updateConfig({
+    on: true,
+    limits: { maxQuoteAgeSec: 2 },
+    paper: { strictness: 'optimistic', simPlaceLatencyMs: 0, simCancelLatencyMs: 500, simFillNotifyMs: 100, simHedgeLatencyMs: 100 },
+    pairs: { [PAIR]: { ...DEFAULT_MAKER_PAIR, enabled: true, minEdgeBps: 0, exitEdgeBps: -5, minQuoteLifeMs: 5_000, toxicMoveBps: 100 } },
+  });
+
+  // 1) 双边均可报价 -> 等 src 确认上架进入 resting
+  sim.stepPair(makeCtx(clock, { bidE: 182.00, askE: 182.20, bidL: 182.25, askL: 182.35, microB: 182.10 }), clock);
+  clock += 100;
+  sim.stepPair(makeCtx(clock, { bidE: 182.00, askE: 182.20, bidL: 182.25, askL: 182.35, microB: 182.10 }), clock);
+  const buy = sim.activeOrders().find(o => o.side === 'buy')!;
+  const sell = sim.activeOrders().find(o => o.side === 'sell')!;
+  assert.equal(buy.status, 'resting');
+  assert.equal(sell.status, 'resting');
+
+  // 2) 仅撤掉 Lighter 买盘深度（使 BUY 挂单的对冲端 vwapSellL=null，SELL 对冲端 vwapBuyL 充足），在 < minQuoteLifeMs 内必须仅撤买单
+  clock += 100;
+  const oneSideMissing = makeCtx(clock, { bidE: 182.00, askE: 182.20, bidL: 182.25, askL: 182.35, microB: 182.10 });
+  oneSideMissing.lighterDepth = { ...oneSideMissing.lighterDepth!, bids: [[182.25, 0.01]] };
+  sim.stepPair(oneSideMissing, clock);
+  assert.equal(buy.status, 'pending_cancel', 'BUY 对冲端 Lighter 买盘深度不足须豁免 minQuoteLifeMs 立即撤单');
+  assert.equal(sell.status, 'resting', 'SELL 对冲端 Lighter 卖盘充足应保持挂单');
+
+  // 3) 卖单打穿成交后测试断流 Markout：+1s 时 Binance 已超过 maxQuoteAgeSec=2s 断流，须保留 null 不写假 0 bps
+  clock += 100;
+  sim.stepPair(makeCtx(clock, { bidE: sell.quotePrice + 0.05, askE: sell.quotePrice + 0.15, bidL: 182.25, askL: 182.35, microB: 182.10 }), clock);
+  assert.equal(sell.status, 'filled');
+
+  clock += 1_200;
+  const staleBinanceCtx = makeCtx(clock, { bidE: 182.00, askE: 182.20, bidL: 182.40, askL: 182.45, microB: 182.50 });
+  staleBinanceCtx.binanceFeature = { ...staleBinanceCtx.binanceFeature!, at: clock - 3_000 };
+  sim.tickTimers(clock, () => staleBinanceCtx);
+  assert.equal(sell.markout1sBps, null, 'Binance 断流超过 maxQuoteAgeSec 时 Markout+1s 须保持 null');
+  assert.notEqual(sell.markoutL1sBps, null, 'Lighter 仍新鲜时应独立记录 Lighter Markout+1s');
+});
+
+test('SQLite 状态写失败原子回滚 updateConfig/stop/resetPaper、启动收敛与 limit=0', () => withTempDir('tp-maker-atomic-', dir => {
+  let clock = 800_000;
+  const dbPath = join(dir, VARLIGHTER_FILE);
+  const store = openVarLighterStore(dbPath);
+  const fault = new DatabaseSync(dbPath);
+  try {
+    // 预插入一条重启前遗留未终结的挂单 + 一笔带 hedgePending=true 与费率的遗留持仓
+    const staleOrd: MakerOrderRecord = {
+      id: 'mo-stale-boot', sessionId: 'mk-old', mode: 'observe', pairKey: PAIR, symbol: 'NVDA', side: 'buy',
+      role: 'open', strictness: 'strict', qty: 2, quotePrice: 182.0, predFairE: 182.1, refMicroB: 182.1,
+      refLighterMid: 182.2, queueAheadSz: 0, status: 'resting', cancelReason: null, touched: false,
+      simPlaceMs: 550, simCancelMs: 500, simNotifyMs: 250, simHedgeMs: 320, createdAt: clock - 5000,
+      restingAt: clock - 4000, cancelReqAt: null, doneAt: null, fillPrice: null, hedgeExpectedPx: 182.2,
+      hedgePrice: null, hedgeAt: null, hedgeSlipBps: null, cancelTotalMs: null,
+      markout1sBps: null, markout3sBps: null, markout10sBps: null, markoutL1sBps: null, markoutL3sBps: null, markoutL10sBps: null, note: 'boot',
+    };
+    const fillOrd: MakerOrderRecord = { ...staleOrd, id: 'mo-fill-boot', status: 'filled', doneAt: clock - 1000, fillPrice: 182.0 };
+    store.upsertMakerOrder(staleOrd);
+    store.upsertMakerOrder(fillOrd);
+    store.setState(MAKER_ACTIVE_KEY, [{
+      id: 'mp-boot', sessionId: 'mk-old', mode: 'observe', pairKey: PAIR, symbol: 'NVDA', hedgeVenue: 'lighter',
+      entropySymbol: 'NVDA', side: 'buy', qty: 2, notionalUsd: 364, openedAt: clock - 1000,
+      entryOrderId: 'mo-fill-boot', entryPriceE: 182.0, entryPriceL: 182.2, entryHedgeExpectedPx: 182.2,
+      entryHedgeSlipBps: null, entryGrossFeeUsd: 0, entryRebateUsd: 0, entryNetFeeUsd: 0,
+      entryLighterTakerFeeBps: 2.5, hedgePending: true, closingPending: false, closeRetries: 0,
+      entryMicroB: 182.1, entryLighterMid: 182.2, markout1sBps: null, markout3sBps: null, markout10sBps: null,
+    }], clock);
+
+    let lBook: DepthSnapshot | null = makeBook(clock, 182.25, 182.35, 20, 20, clock);
+    const maker = createMakerEngine({
+      store,
+      now: () => clock,
+      monoNow: () => clock,
+      log: () => {},
+      getVenueMarkets: v => v === 'entropy' ? [ENT_SPEC] : v === 'lighter' ? [LIGHTER_SPEC] : [],
+      getVenueMarket: (v, s) => v === 'entropy' && s === 'NVDA' ? ENT_SPEC : v === 'lighter' && s === 'NVDA' ? LIGHTER_SPEC : undefined,
+      getStream: v => ({ depth: () => (v === 'lighter' ? lBook : null), topAt: () => null }) as unknown as ReturnType<Parameters<typeof createMakerEngine>[0]['getStream']>,
+      isDepthSubscribed: () => true,
+      isDepthSlotFull: () => false,
+      streamsRunning: () => true,
+      pairsSnapshot: () => [],
+      feeSnapshot: () => null,
+      fallbackEntropyFeeBps: () => 0.2,
+      hedgeVenueFeeBps: () => 2.5,
+      binanceFeed: {
+        top: () => null, isSubscribed: () => true,
+        matchMakerSymbol: () => ({ symbol: 'NVDAUSDT', baseAsset: 'NVDA', quoteAsset: 'USDT' }),
+        status: () => ({ catalogAt: null, catalogOkAt: null, catalogError: null, connected: false, lastMessageAt: null, reconnects: 0, lastError: null, targetCount: 0, subscribedCount: 0, lag: null }) as unknown as ReturnType<Parameters<typeof createMakerEngine>[0]['binanceFeed']['status']>,
+      },
+      onConfigOrStateChanged: () => {},
+    });
+    maker.rebuildCandidates();
+
+    // 启动后遗留 resting 挂单须已收敛为 canceled，而 filled 挂单保留，并支持 limit=0 仅查统计
+    const ordersBoot = store.makerOrdersRecent(0, clock + 1000, PAIR, 10);
+    assert.equal(ordersBoot.find(o => o.id === 'mo-stale-boot')?.status, 'canceled');
+    assert.equal(ordersBoot.find(o => o.id === 'mo-fill-boot')?.status, 'filled');
+    const telZero = maker.telemetryView({ hours: '24', limit: '0', symbol: PAIR });
+    assert.equal(telZero.orders.length, 0);
+    assert.equal(telZero.trades.length, 0);
+    assert.ok(telZero.ordersTotal >= 2);
+
+    // 推进时钟完成重启前挂起的 pendingHedge 对冲（250+320=570ms）：校验保留 2.5 bps 费率并回填 hedge_price 到 SQLite
+    clock += 600;
+    maker.tick(clock);
+    const settledPos = maker.positions().find(p => p.id === 'mp-boot');
+    assert.ok(settledPos && settledPos.hedgePending === false);
+    assert.ok(settledPos.entryNetFeeUsd > 0, '跨重启对冲须扣减保留的 Lighter 吃单手续费');
+    const backfilledOrd = store.makerOrdersRecent(0, clock + 1000, PAIR, 10).find(o => o.id === 'mo-fill-boot');
+    assert.equal(backfilledOrd?.hedgePrice, settledPos.entryPriceL);
+
+    // 注入 state 写失败触发器 -> updateConfig(on:true) 失败时内存态必须回滚保持 on=false 并置 dbPaused=true
+    fault.exec(`CREATE TRIGGER fail_maker_cfg BEFORE INSERT ON state WHEN NEW.key = '${MAKER_CONFIG_KEY}' BEGIN SELECT RAISE(ABORT, 'disk full cfg'); END`);
+    assert.throws(() => maker.updateConfig({ on: true }), /disk full cfg/);
+    assert.equal(maker.config().on, false, 'SQLite 提交失败时内存 config.on 须回滚');
+    assert.equal(maker.view({ touch: false }).dbPaused, true);
+
+    // 解除故障后重新开启，应恢复 dbPaused=false 并核对 stop 回滚
+    fault.exec('DROP TRIGGER fail_maker_cfg');
+    const opened = maker.updateConfig({ on: true, pairs: { [PAIR]: { ...DEFAULT_MAKER_PAIR, enabled: true } } });
+    assert.equal(opened.on, true);
+    assert.equal(maker.view({ touch: false }).dbPaused, false);
+    const sidBefore = maker.runtime().sessionId;
+
+    fault.exec(`CREATE TRIGGER fail_maker_stop BEFORE UPDATE ON state WHEN NEW.key = '${MAKER_CONFIG_KEY}' BEGIN SELECT RAISE(ABORT, 'disk full stop'); END`);
+    assert.throws(() => maker.stop({ sessionId: sidBefore, mode: 'observe' }), /disk full stop/);
+    assert.equal(maker.config().on, true, 'stop 写库失败后内存 config.on 须回滚');
+    assert.equal(maker.runtime().sessionId, sidBefore, 'stop 写库失败后 sessionId 不得轮转');
+    fault.exec('DROP TRIGGER fail_maker_stop');
+    maker.close();
+  } finally {
+    fault.close();
+    store.close();
   }
 }));

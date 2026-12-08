@@ -185,10 +185,11 @@ export function createMakerEngine(options: MakerEngineOptions) {
     savedConfig = store.state(MAKER_CONFIG_KEY);
     savedRuntime = store.state(MAKER_RUNTIME_KEY);
     savedPositions = store.state(MAKER_ACTIVE_KEY);
+    const bootAt = now();
+    store.reconcileStaleMakerOrders(bootAt);
     const storedSince = store.state<number>(MAKER_SINCE_KEY);
     if (typeof storedSince !== 'number' || !Number.isFinite(storedSince) || storedSince <= 0) {
-      const initAt = now();
-      store.setState(MAKER_SINCE_KEY, initAt, initAt);
+      store.setState(MAKER_SINCE_KEY, bootAt, bootAt);
     }
   } catch (error) {
     log(`varlighter: 读取预测挂单初始状态失败：${error instanceof Error ? error.message.slice(0, 160) : String(error)}`);
@@ -197,6 +198,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
   const pendingOrderWrites = new Map<string, MakerOrderRecord>();
   const pendingTradeWrites = new Map<string, MakerTradeRecord>();
   const pendingMarkoutPatches = new Map<string, { markout1sBps: number | null; markout3sBps: number | null; markout10sBps: number | null }>();
+  const pendingOrderHedgePatches = new Map<string, { hedgePrice: number; hedgeAt: number; hedgeSlipBps: number }>();
   let lastDbErrorMono = -Infinity;
   let lastFlushMs = 0;
   let browsed = false;
@@ -245,6 +247,14 @@ export function createMakerEngine(options: MakerEngineOptions) {
     }
   };
 
+  const enqueueOrderHedgeRetry = (orderId: string, patch: { hedgePrice: number; hedgeAt: number; hedgeSlipBps: number }) => {
+    pendingOrderHedgePatches.delete(orderId);
+    pendingOrderHedgePatches.set(orderId, patch);
+    while (pendingOrderHedgePatches.size > RETRY_QUEUE_MAX) {
+      pendingOrderHedgePatches.delete(pendingOrderHedgePatches.keys().next().value!);
+    }
+  };
+
   const sim = createMakerPaperSimulator(
     {
       now,
@@ -255,6 +265,15 @@ export function createMakerEngine(options: MakerEngineOptions) {
         } catch (error) {
           enqueueOrderRetry(order);
           logDbError('预测挂单订单写库失败，已暂停新挂单等待恢复', error);
+        }
+      },
+      onOrderHedgeBackfill: (orderId, patch) => {
+        dataEpoch++;
+        try {
+          store.backfillMakerOrderHedge(orderId, patch.hedgePrice, patch.hedgeAt, patch.hedgeSlipBps);
+        } catch (error) {
+          enqueueOrderHedgeRetry(orderId, patch);
+          logDbError('预测挂单对冲价补写失败', error);
         }
       },
       onTradeClosed: trade => {
@@ -323,12 +342,23 @@ export function createMakerEngine(options: MakerEngineOptions) {
         break;
       }
     }
+    while (pendingOrderHedgePatches.size && drainedOk) {
+      const [id, p] = pendingOrderHedgePatches.entries().next().value!;
+      try {
+        store.backfillMakerOrderHedge(id, p.hedgePrice, p.hedgeAt, p.hedgeSlipBps);
+        pendingOrderHedgePatches.delete(id);
+      } catch (error) {
+        drainedOk = false;
+        logDbError('预测挂单对冲价补写失败', error);
+        break;
+      }
+    }
 
     if (drainedOk && (force || sim.consumeDirty() || t - lastFlushMs >= STATE_FLUSH_INTERVAL_MS)) {
       try {
         persistRuntimeAndPositions(t);
         lastFlushMs = t;
-        if (sim.dbStatus().paused && pendingOrderWrites.size === 0 && pendingTradeWrites.size === 0 && pendingMarkoutPatches.size === 0) {
+        if (sim.dbStatus().paused && pendingOrderWrites.size === 0 && pendingTradeWrites.size === 0 && pendingMarkoutPatches.size === 0 && pendingOrderHedgePatches.size === 0) {
           sim.setDbProblem(null);
         }
       } catch (error) {
@@ -604,7 +634,13 @@ export function createMakerEngine(options: MakerEngineOptions) {
       }
 
       const hedgeQtyL = hedgeMid && hedgeMid > 0 ? pCfg.notionalUsd / hedgeMid : 0;
-      const lighterImpactOk = ctx.lighterDepth && hedgeQtyL > 0 ? vwapByQty(ctx.lighterDepth.bids, hedgeQtyL) !== null : true;
+      const lighterImpactOk = ctx.lighterDepth && hedgeQtyL > 0
+        ? (heldPos
+            ? (heldPos.side === 'buy'
+                ? vwapByQty(ctx.lighterDepth.asks, heldPos.qty) !== null
+                : vwapByQty(ctx.lighterDepth.bids, heldPos.qty) !== null)
+            : (vwapByQty(ctx.lighterDepth.bids, hedgeQtyL) !== null || vwapByQty(ctx.lighterDepth.asks, hedgeQtyL) !== null))
+        : true;
       if (!blocker && !lighterImpactOk) blocker = 'Lighter 深度不足';
 
       const entLagMs = ctx.entropySrcMs !== null ? Math.max(0, t - ctx.entropySrcMs) : ctx.entropyMedianLagMs;
@@ -731,7 +767,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
   function telemetryView(query?: { hours?: string | null; limit?: string | null; symbol?: string | null }): MakerTelemetryView {
     const t = now();
     const hours = parseIntBound(query?.hours, 0, MAKER_TELEMETRY_MAX_HOURS, MAKER_TELEMETRY_DEFAULT_HOURS);
-    const limit = parseIntBound(query?.limit, 1, MAKER_TELEMETRY_MAX_LIMIT, MAKER_TELEMETRY_DEFAULT_LIMIT);
+    const limit = parseIntBound(query?.limit, 0, MAKER_TELEMETRY_MAX_LIMIT, MAKER_TELEMETRY_DEFAULT_LIMIT);
     const rawSym = query?.symbol?.trim() || null;
     const symbol = rawSym && parseMakerPairKey(rawSym) ? rawSym : null;
     const from = hours === 0
@@ -763,10 +799,45 @@ export function createMakerEngine(options: MakerEngineOptions) {
     };
   }
 
+  function withDbAtomicity<T>(fn: () => T): T {
+    const snap = sim.snapshot();
+    const prevOrders = new Map(pendingOrderWrites);
+    const prevTrades = new Map(pendingTradeWrites);
+    const prevMarkouts = new Map(pendingMarkoutPatches);
+    const prevHedgePatches = new Map(pendingOrderHedgePatches);
+    try {
+      const out = fn();
+      if (
+        sim.dbStatus().paused
+        && pendingOrderWrites.size === 0
+        && pendingTradeWrites.size === 0
+        && pendingMarkoutPatches.size === 0
+        && pendingOrderHedgePatches.size === 0
+      ) {
+        sim.setDbProblem(null);
+      }
+      return out;
+    } catch (error) {
+      sim.restore(snap);
+      pendingOrderWrites.clear();
+      for (const [k, v] of prevOrders) pendingOrderWrites.set(k, v);
+      pendingTradeWrites.clear();
+      for (const [k, v] of prevTrades) pendingTradeWrites.set(k, v);
+      pendingMarkoutPatches.clear();
+      for (const [k, v] of prevMarkouts) pendingMarkoutPatches.set(k, v);
+      pendingOrderHedgePatches.clear();
+      for (const [k, v] of prevHedgePatches) pendingOrderHedgePatches.set(k, v);
+      cachedViewStats = null;
+      dataEpoch++;
+      logDbError('预测挂单写库事务失败，已回滚内存状态并暂停新挂单', error);
+      throw error;
+    }
+  }
+
   function updateConfig(body: unknown, command?: DexCommandWrite): MakerConfig {
     const t = now();
     let nextCfg = parseMakerConfig(body, sim.config());
-    writeDexChange(
+    withDbAtomicity(() => writeDexChange(
       command,
       String(t),
       () => {
@@ -774,7 +845,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
         store.setState(MAKER_CONFIG_KEY, nextCfg, t);
         persistRuntimeAndPositions(t);
       },
-    );
+    ));
     cachedViewStats = null;
     rebuildCandidates();
     options.onConfigOrStateChanged();
@@ -788,7 +859,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
     const t = now();
     const prevSessionId = sim.sessionId();
     let nextCfg = sim.config();
-    writeDexChange(
+    withDbAtomicity(() => writeDexChange(
       command,
       prevSessionId,
       () => {
@@ -796,7 +867,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
         store.setState(MAKER_CONFIG_KEY, nextCfg, t);
         persistRuntimeAndPositions(t);
       },
-    );
+    ));
     cachedViewStats = null;
     options.onConfigOrStateChanged();
     return nextCfg;
@@ -805,7 +876,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
   function resetPaper(command?: DexCommandWrite): { ok: true; sessionId: string } {
     const t = now();
     let result = { sessionId: sim.sessionId() };
-    writeDexChange(
+    withDbAtomicity(() => writeDexChange(
       command,
       'reset',
       () => {
@@ -813,7 +884,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
         store.resetMakerPaper(t, sim.runtime());
         store.setState(MAKER_SINCE_KEY, t, t);
       },
-    );
+    ));
     cachedViewStats = null;
     options.onConfigOrStateChanged();
     return { ok: true, sessionId: result.sessionId };
@@ -875,6 +946,9 @@ export function createMakerEngine(options: MakerEngineOptions) {
         for (const [key, pCfg] of Object.entries(cfg.pairs)) {
           if (pCfg.enabled) addForPair(key);
         }
+      }
+      if (browsed) {
+        for (const entry of candidateList) addForPair(entry.pairKey);
       }
       return [...syms];
     },

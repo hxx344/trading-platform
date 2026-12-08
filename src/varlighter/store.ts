@@ -754,6 +754,8 @@ export function openVarLighterStore(file: string) {
       reason = excluded.reason, markout_1s_bps = excluded.markout_1s_bps, markout_3s_bps = excluded.markout_3s_bps,
       markout_10s_bps = excluded.markout_10s_bps`);
   const backfillMakerTradeMarkoutStmt = db.prepare('UPDATE maker_trades SET markout_1s_bps = ?, markout_3s_bps = ?, markout_10s_bps = ? WHERE id = ?');
+  const backfillMakerOrderHedgeStmt = db.prepare('UPDATE maker_orders SET hedge_price = ?, hedge_at = ?, hedge_slip_bps = ? WHERE id = ? AND hedge_at IS NULL');
+  const reconcileStaleMakerOrdersStmt = db.prepare("UPDATE maker_orders SET status = 'canceled', done_at = ?, cancel_reason = COALESCE(cancel_reason, '进程重启遗留挂起单收敛为已撤') WHERE status IN ('pending_place', 'resting', 'pending_cancel')");
   const selectMakerTradesAll = db.prepare(`SELECT ${makerTradeColumns} FROM maker_trades WHERE closed_at >= ? AND closed_at <= ? ORDER BY closed_at DESC, id DESC LIMIT ?`);
   const selectMakerTradesPair = db.prepare(`SELECT ${makerTradeColumns} FROM maker_trades WHERE pair_key = ? AND closed_at >= ? AND closed_at <= ? ORDER BY closed_at DESC, id DESC LIMIT ?`);
   const countMakerTradesAll = db.prepare('SELECT COUNT(*) AS n FROM maker_trades WHERE closed_at >= ? AND closed_at <= ?');
@@ -1308,6 +1310,12 @@ export function openVarLighterStore(file: string) {
     },
     backfillMakerTradeMarkout(tradeId: string, markout1sBps: number | null, markout3sBps: number | null, markout10sBps: number | null): void {
       backfillMakerTradeMarkoutStmt.run(markout1sBps, markout3sBps, markout10sBps, tradeId);
+    },
+    backfillMakerOrderHedge(orderId: string, hedgePrice: number, hedgeAt: number, hedgeSlipBps: number): void {
+      backfillMakerOrderHedgeStmt.run(hedgePrice, hedgeAt, hedgeSlipBps, orderId);
+    },
+    reconcileStaleMakerOrders(at: number): number {
+      return Number(reconcileStaleMakerOrdersStmt.run(at).changes);
     },
     makerTradesRecent(from: number, to: number, pairKey: string | null, limit: number): MakerTradeRecord[] {
       if (limit <= 0) return [];

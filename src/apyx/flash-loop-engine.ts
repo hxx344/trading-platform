@@ -10757,7 +10757,8 @@ export class ApyxFlashLoopEngine {
         if (pos.status === 'hedging') {
           throw new ContractError(409, 'hedging_in_progress', '该持仓正在执行开空对冲，请待对冲落定或核查后再执行仅平空单');
         }
-        if (this.store.listUnsettledHedges().some(h => h.positionId === pos.id && h.role === 'hedge')) {
+        const unsettled = this.store.listUnsettledHedges().filter(h => h.positionId === pos.id);
+        if (unsettled.some(h => h.role === 'hedge')) {
           throw new ContractError(409, 'unsettled_hedges', '该持仓仍有未结清的 STRC 开空委托，请先核清原单');
         }
         if (pos.mode === 'live') {
@@ -10765,7 +10766,11 @@ export class ApyxFlashLoopEngine {
           if (pendingDeloops.some(tx => this.deloopTxTargetsPosition(tx, pos.id))) {
             throw new ContractError(409, 'deloop_tx_pending', '该持仓存在在途链上平仓交易尚未结清，禁止提前仅平空单防并发双平');
           }
-          if (cmp(pos.hedgeQty, pos.unwoundHedgeQty) > 0 || this.store.listUnsettledHedges().some(h => h.positionId === pos.id)) {
+          if (isZero(pos.hedgeQty) && isZero(pos.unwoundHedgeQty) && unsettled.length === 0) {
+            this.tryFinalizePosition(pos.id, true);
+            return { referenceId: pos.id, value: this.stateView() };
+          }
+          if (cmp(pos.hedgeQty, pos.unwoundHedgeQty) > 0 || unsettled.length > 0) {
             if (!this.hedger.configured()) throw new ContractError(409, 'binance_missing', '未配置 Binance 执行账户，无法平清 STRC 空单');
             const issue = this.hedger.accountIssue(pos);
             if (issue) throw new ContractError(409, 'binance_account_mismatch', issue);

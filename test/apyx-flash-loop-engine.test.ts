@@ -14366,6 +14366,10 @@ test('共享 STRC 的循环贷累计平空、人工归属和旧委托恢复', as
       engine.store.insertPosition(position('first', '10'));
       engine.store.insertPosition({ ...position('simulation', '8'), mode: 'observe', binanceAccountKey: null });
       engine.store.insertPosition({ ...position('other-account', '8'), binanceAccountKey: 'other-account' });
+      engine.store.insertPosition(position('never-hedged', '0'));
+      await engine.manualDeLoop({ ...input, requestId: 'empty', positionId: 'never-hedged' }, 'operator');
+      assert.equal(engine.store.getPosition('never-hedged')?.status, 'hedged');
+      assert.equal(engine.store.getMeta('manual_short_close:never-hedged'), null);
       state.placeHook = req => {
         state.shortQty = '7';
         (engine as unknown as { ioStopCtrl: AbortController }).ioStopCtrl.abort();

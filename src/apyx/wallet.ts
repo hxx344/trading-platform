@@ -568,17 +568,19 @@ export function walletWithRotatedOperator<T extends { vaultAddress: string; oper
 }
 
 /** 旧 Operator 可能已经通过另一节点发送交易，须等交易计数到达最终区块。 */
-export async function checkRotationNonce(rpc: RpcClient, previousOperator: string): Promise<void> {
+export async function checkRotationNonce(rpc: RpcClient, previousOperator: string): Promise<number> {
   const replies = await rpc.batch(['finalized', 'latest', 'pending'].map(tag => ({
     method: 'eth_getTransactionCount', params: [previousOperator, tag],
   })));
   const counts = replies.map(r => r.ok && typeof r.result === 'string' && /^0x[0-9a-f]+$/i.test(r.result) ? BigInt(r.result) : null);
-  if (counts.length !== 3 || counts.some(count => count === null)) {
+  const final = counts[0];
+  if (counts.length !== 3 || final == null || final > BigInt(Number.MAX_SAFE_INTEGER) || counts.includes(null)) {
     throw new ContractError(502, 'rpc_incomplete', '无法核实原 Operator 的主网交易计数');
   }
-  if (counts.some(count => count !== counts[0])) {
+  if (counts.some(count => count !== final)) {
     throw new ContractError(409, 'operator_nonce_pending', '原 Operator 尚有未终局交易，请等待最终确认后再换钥');
   }
+  return Number(final);
 }
 
 /** 校验页面录入热钱包/通用金库配置，并强制拒绝与 ASTER / MEV 等模块或 Owner/Vault 地址混用。 */

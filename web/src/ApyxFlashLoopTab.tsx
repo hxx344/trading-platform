@@ -1087,6 +1087,7 @@ export function ApyxFlashLoopTab({
       offlineEmergency={Boolean(binding && forceOfflineConsole)}
       onOfflineEmergencyChange={setForceOfflineConsole}
       onRememberBinding={rememberBinding}
+      onRotationPinSaved={setBinding}
       onClearBinding={() => { setDeployedProfile(null); clearBinding(); }}
       liveError={liveError}
       latestQuote={quoteResult}

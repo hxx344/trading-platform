@@ -347,16 +347,17 @@ async function checkApyxLayout(page, label) {
 }
 
 describe('apyx-vault-binding', () => {
-  test('同库 Operator 换钥仅在独立角色和服务端回执都匹配后更新本机绑定，可恢复丢失的正确回执', async t => {
+  test('同库 Operator 换钥核对角色与回执，丢回包或本机保存失败后可只读恢复绑定', async t => {
     const key = '0x' + '92'.repeat(32);
     const operator = computeAddress(key).toLowerCase();
+    const otherKey = '0x' + '84'.repeat(32);
     for (const [name, pageName, storageKey] of [
       ['exec', 'wallet', VAULT_BINDING_STORAGE_KEY], ['flash-loop', 'flash-loop', FLASH_LOOP_BINDING_STORAGE_KEY],
     ]) {
       const cow = name === 'exec';
       const pin = { vaultAddress: PINNED_VAULT, owner: PINNED_OWNER, operator: PINNED_OPERATOR,
-        ...(cow ? { expectedCodeHash: COW_CODE_HASH, domainName: 'VaultCore', domainVersion: '1' }
-          : { expectedCodeHash: FL_CODE_HASH, marketId: MARKET_ID }) };
+        ...(cow ? { expectedCodeHash: COW_CODE_HASH, domainName: 'VaultCore', domainVersion: '1', vaultVersion: 2 }
+          : { expectedCodeHash: FL_CODE_HASH, marketId: MARKET_ID, adapterAddress: computeAddress(otherKey).toLowerCase(), adapterCodeHash: keccak256('0x6000') }) };
       const stateHex = cow ? AbiCoder.defaultAbiCoder().encode(
         ['address', 'address', 'address', 'bool', 'uint256', 'address', 'address', 'address', 'address', 'uint8', 'uint8',
           'uint256', 'uint256', 'uint16', 'bool', 'bytes32', 'bytes32'],
@@ -398,8 +399,17 @@ describe('apyx-vault-binding', () => {
         }));
         const page = await openPage(t, browser, site, size);
         await page.route(/^https:\/\//, route => route.abort());
-        await page.addInitScript(({ pin, storageKey, stateHex, code }) => {
+        await page.addInitScript(({ pin, storageKey, stateHex, code, blockWrite, throwOnWrite }) => {
           localStorage.setItem(storageKey, JSON.stringify(pin));
+          window.blockRotationPinWrite = blockWrite;
+          const setItem = Storage.prototype.setItem;
+          Storage.prototype.setItem = function (name, value) {
+            if (name === storageKey && window.blockRotationPinWrite) {
+              if (throwOnWrite) throw new DOMException('Storage is disabled', 'SecurityError');
+              return;
+            }
+            return setItem.call(this, name, value);
+          };
           window.ethereum = { isMetaMask: true, async request({ method, params }) {
             if (method === 'eth_accounts') return [];
             if (method === 'eth_chainId') return '0x1';
@@ -408,7 +418,7 @@ describe('apyx-vault-binding', () => {
             if (method === 'eth_call' && params[0].to === pin.vaultAddress && params[0].from === pin.owner) return stateHex;
             throw new Error('unexpected fixture method');
           } };
-        }, { pin, storageKey, stateHex, code: cow ? '0x600160005260206000f3' : '0x600560005260206000f3' });
+        }, { pin, storageKey, stateHex, code: cow ? '0x600160005260206000f3' : '0x600560005260206000f3', blockWrite: size === viewport, throwOnWrite: cow });
         await page.goto(`${site.origin}/#/apyx/${pageName}`);
         await page.getByText('更换已任命的 Operator', { exact: true }).click();
         const field = page.getByLabel('新 Operator 私钥');
@@ -417,9 +427,9 @@ describe('apyx-vault-binding', () => {
           await page.getByRole('dialog').getByRole('button', { name: '核验并更换', exact: true }).click();
         };
         const getPin = () => page.evaluate(k => JSON.parse(localStorage.getItem(k)), storageKey);
-        await field.fill('0x' + '84'.repeat(32));
+        await field.fill(otherKey);
         await submit();
-        await page.getByText('独立节点未确认新 Operator，或金库仍在移交所有权。').waitFor();
+        await page.getByText(cow ? '独立节点未确认新 Operator，或金库仍在移交所有权。' : '新 Operator 与本机固定的 PoolSwapAdapter 地址相同。').waitFor();
         assert.equal(posts, 0);
         await field.fill(key);
         await submit();
@@ -427,6 +437,23 @@ describe('apyx-vault-binding', () => {
           await page.getByText('服务端回报未通过新 Operator 和原金库身份核验。').waitFor();
           assert.deepEqual(await getPin(), pin);
           await submit();
+        } else {
+          await page.getByText('服务器已更换 Operator，本机绑定未保存。请恢复浏览器存储后重试。').waitFor();
+          assert.equal(serverOperator, operator);
+          assert.equal(posts, 1);
+          assert.deepEqual(await getPin(), pin);
+          assert.equal(await field.inputValue(), '');
+          assert.equal(await field.isDisabled(), true);
+          assert.equal(await page.getByText('新 Operator 已核验，服务器与本机绑定已同步。').count(), 0);
+          const retry = page.getByRole('button', { name: '重试保存本机绑定' });
+          await page.evaluate(() => { window.blockRotationPinWrite = false; });
+          serverOperator = PINNED_OPERATOR;
+          await retry.click();
+          await page.getByText('服务端回报未通过新 Operator 和原金库身份核验。').waitFor();
+          assert.deepEqual(await getPin(), pin);
+          assert.equal(posts, 1);
+          serverOperator = operator;
+          await retry.click();
         }
         await page.getByText('新 Operator 已核验，服务器与本机绑定已同步。').waitFor();
         assert.deepEqual(await getPin(), { ...pin, operator });

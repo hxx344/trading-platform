@@ -4085,6 +4085,84 @@ test('CoW 同库 Operator 换钥须保留终局持仓、原 RPC 与停机状态�
   }
 });
 
+test('CoW 同库 Operator 换钥只凭规范最终块结清旧部署 nonce，迟到的新线索仍阻断', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'apyx-rotation-deploy-nonce-'));
+  const now = 1_800_000_000_000;
+  const world = await createVmVaultWorld({ nowSec: now / 1000, ownerAddr: '0x' + 'a5'.repeat(20), operatorAddr: TEST_ADDR });
+  // 测试专钥生成的不可执行部署线索；最终账户交易数也可证明同一 nonce 已由替换交易消耗。
+  const tx = Transaction.from(await TEST_WALLET.signTransaction({
+    type: 2, chainId: 1, nonce: 4, maxFeePerGas: 2n, maxPriorityFeePerGas: 1n, gasLimit: 1n, data: '0x60',
+  }));
+  const hash = tx.hash!;
+  const oldTx = { type: '0x2', chainId: '0x1', hash, from: TEST_ADDR, to: null, value: '0x0', nonce: '0x4',
+    maxFeePerGas: '0x2', maxPriorityFeePerGas: '0x1', gas: '0x1', input: tx.data,
+    yParity: toQuantity(tx.signature!.yParity), r: tx.signature!.r, s: tx.signature!.s };
+  let historicReply: typeof oldTx | null = null;
+  let tagCount = '0x5';
+  let canonicalCount: string | null = null;
+  let canonicalReads = 0;
+  let duringProof: (() => void) | undefined;
+  const final = await world.rpc.request('eth_getBlockByNumber', ['finalized', false]) as { hash: string };
+  const rpc: RpcClient = {
+    async request(method, params) {
+      if (method === 'eth_getTransactionCount' && typeof params[1] === 'object') {
+        assert.deepEqual(params, [TEST_ADDR, { blockHash: final.hash, requireCanonical: true }]);
+        canonicalReads++;
+        duringProof?.();
+        if (canonicalCount === null) throw new Error('no canonical state');
+        return canonicalCount;
+      }
+      return world.rpc.request(method, params);
+    },
+    async batch(calls) {
+      const replies = await world.rpc.batch(calls);
+      return replies.map((r, i) => {
+        const { method, params } = calls[i]!;
+        if (method === 'eth_getTransactionByHash' && params[0] === hash) return { ok: true, result: historicReply };
+        if (method === 'eth_getTransactionCount' && params[0] === TEST_ADDR) return { ok: true, result: tagCount };
+        return r;
+      });
+    },
+  };
+  const engine = new ApyxExecEngine({ dataDir: dir, getMonitorSnapshot: () => makeSnapshot({ now }), cowClient: makeFakeCow().client,
+    createRpcClient: () => rpc, now: () => now, log: () => {} });
+  const request = { confirmVault: world.vaultAddress, previousOperator: TEST_ADDR, operatorPrivateKey: OTHER_PK };
+  try {
+    await engine.setupWallet({ ...world.binding, operatorPrivateKey: TEST_PK });
+    await world.setVaultOperator(OTHER_ADDR);
+    engine.store.db.prepare("INSERT INTO apyx_unlocated_deploys(tx_hash, request_id, payload_hash, accepted_at) VALUES (?, '', '', ?)").run(hash, now);
+    for (const reply of [null, { ...oldTx, nonce: '0x3' }]) {
+      historicReply = reply;
+      await assert.rejects(engine.rotateOperator(request), { code: 'wallet_tx_unverified' });
+      assert.equal(engine.store.unlocatedDeploys(TEST_ADDR, 1).length, 1);
+    }
+    historicReply = oldTx;
+    for (const count of [null, '0x4']) {
+      canonicalCount = count;
+      await assert.rejects(engine.rotateOperator(request), { code: 'wallet_tx_unverified' });
+      assert.equal(engine.store.unlocatedDeploys(TEST_ADDR, 1).length, 0);
+      assert.equal(engine.store.highestUnverifiedNonce(TEST_ADDR), 4);
+    }
+    assert.equal(canonicalReads, 2);
+    canonicalCount = '0x5';
+    duringProof = () => engine.store.importDeployNonce({ sender: TEST_ADDR, nonce: 6, txHash: numericBlockHash(601), intentHash: numericBlockHash(602), at: now });
+    await assert.rejects(engine.rotateOperator(request), { code: 'wallet_tx_unverified' });
+    assert.equal(engine.store.highestUnverifiedNonce(TEST_ADDR), 6);
+    assert.equal(JSON.parse(readFileSync(join(dir, APYX_WALLET_FILE), 'utf8')).operatorPrivateKey === TEST_PK, true);
+    duringProof = undefined;
+    canonicalCount = tagCount = '0x7';
+    const state = await engine.rotateOperator(request);
+    assert.equal(state.wallet.operatorAddress, OTHER_ADDR);
+    assert.equal(state.status, 'stopped');
+    assert.equal(engine.store.highestUnverifiedNonce(TEST_ADDR), null);
+    assert.equal(engine.store.db.prepare('SELECT state FROM apyx_deploy_nonces WHERE tx_hash = ?').get(hash)?.state, 'consumed');
+    assert.equal(world.broadcastVaultCalls.length, 0);
+  } finally {
+    engine.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('通用金库绑定、6 元组身份校验、三参 approveRelayer 与 Operator 撤权恢复通道', async () => {
   const now = 1_800_000_000_000;
   const owner = '0x' + 'a5'.repeat(20);

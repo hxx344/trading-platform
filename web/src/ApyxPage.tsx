@@ -588,6 +588,7 @@ export function ApyxPage({ tab, onExpired }: { tab: ApyxTab; onExpired: () => vo
                     saveFlashLoopBinding(pin);
                     setOfflineFlashPin(pin);
                   }}
+                  onRotationPinSaved={setOfflineFlashPin}
                   onClearBinding={() => {
                     clearFlashLoopBinding();
                     setOfflineFlashPin(null);

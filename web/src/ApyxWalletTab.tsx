@@ -1103,7 +1103,7 @@ export function ApyxWalletTab({
               <div><dt>主网 RPC 节点 / Nonce</dt><dd className="apyx-mono">{w.rpcHost}{oc ? ` · #${oc.nonce}` : ''}</dd></div>
             </dl>
 
-            <ApyxOperatorRotation config={cowRotation} state={state} onRemember={rememberBinding} onCommit={onCommit} onExpired={onExpired} />
+            <ApyxOperatorRotation config={cowRotation} state={state} onPinSaved={setBinding} onCommit={onCommit} onExpired={onExpired} />
             <details className="apyx-details">
               <summary>
                 <ChevronDown size={14} aria-hidden="true" />

@@ -2135,7 +2135,6 @@ export class ApyxExecEngine {
         || this.store.listProvisionalKyberFillEvents().length || this.store.listUnsettledHedges().some(h => h.mode === 'live')
         || this.store.listKyberDust().some(d => BigInt(d.accumulatedUsdcRaw) > 0n || BigInt(d.accumulatedQtyRaw) > 0n)
         || this.store.listPendingApproveTxs().length || this.store.listPendingVaultTxs().length
-        || this.store.unlocatedDeploys(sender, 1).length || this.store.highestUnverifiedNonce(sender) !== null
         || this.store.legacyReceipts(sender, vault, Number.MAX_SAFE_INTEGER).length) {
       throw new ContractError(409, 'unsettled_writes', '仍有待结清的订单、成交、对冲或 Operator 交易，请核清后再更换');
     }
@@ -2174,7 +2173,12 @@ export class ApyxExecEngine {
       this.rotatingOperator = rotate;
       try {
         if (parsed.wallet.mode === 'vault') {
-          if (before) await checkRotationNonce(rpc, walletOperatorAddress(before));
+          if (before) {
+            const sender = walletOperatorAddress(before);
+            const nextNonce = await checkRotationNonce(rpc, sender);
+            // 与签名前核对共用只读路径：先定位旧部署，再用规范最终块的账户计数结清历史 nonce。
+            await this.checkWalletNonceBeforeSigning(rpc, sender, nextNonce, 'previousOperator' in body ? body.previousOperator : undefined);
+          }
           const res = await this.readBoundVault(rpc, parsed.wallet, false, before ?? parsed.wallet);
           preOnchainWallet = res.onchain;
           preOnchainVault = res.vault;
@@ -2206,6 +2210,13 @@ export class ApyxExecEngine {
       }
       // 首次绑定和换钥均可能与另一模块的链上核验并发，落盘前再次检查地址归属。
       parseApyxWalletSetup(parsed.wallet, this.otherWallets());
+      if (before) {
+        const sender = walletOperatorAddress(before);
+        if (this.store.unlocatedDeploys(sender, 1).length || this.store.highestUnverifiedNonce(sender) !== null) {
+          throw new ContractError(409, 'wallet_tx_unverified', '原 Operator 仍有待核实的历史交易');
+        }
+        if (!isDeepStrictEqual(this.requireActiveWalletOnDisk(), before)) throw new ContractError(409, 'wallet_changed', '核验期间原钱包文件已变化');
+      }
       writeApyxWallet(this.dataDir, parsed.wallet);
       if (parsed.wallet.mode === 'vault' && preOnchainWallet && preOnchainVault && preHeadCurrent) {
         const usable = !preOnchainVault.error

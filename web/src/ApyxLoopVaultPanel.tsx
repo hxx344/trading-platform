@@ -3855,6 +3855,7 @@ export function ApyxLoopVaultPanel({
   onDeploySessionChange,
   onDeployedProfile,
   onRememberBinding,
+  onRotationPinSaved,
   onClearBinding,
   liveError,
   offlineEmergency = false,
@@ -3872,6 +3873,7 @@ export function ApyxLoopVaultPanel({
   onDeploySessionChange?: Dispatch<SetStateAction<DeploySessionMemory>>;
   onDeployedProfile?: (profileFile: DeployedProfileFile) => void;
   onRememberBinding: (pin: FlashLoopVaultBinding, options?: { offlineEmergency?: boolean }) => void;
+  onRotationPinSaved: (pin: FlashLoopVaultBinding) => void;
   onClearBinding: () => void;
   liveError: string | null;
   offlineEmergency?: boolean;
@@ -3916,7 +3918,7 @@ export function ApyxLoopVaultPanel({
         当前已切换至纯本机应急恢复模式（本机固定循环贷金库 {shortHex(binding.vaultAddress, 10, 8)}，原因：{rawBackendConflict ?? '手动开启应急恢复'}）。本模式已清空并忽略不可信后端字段，仅开放暂停、禁用路由、逃生平仓、提资与所有权移交等恢复操作，严禁正向入金与启用路由。
       </Callout>
     ) : null}
-    {!effectiveOffline ? <ApyxOperatorRotation config={loopRotation} state={state} onRemember={onRememberBinding} onCommit={onCommit} onExpired={onExpired} /> : null}
+    {!effectiveOffline ? <ApyxOperatorRotation config={loopRotation} state={state} onPinSaved={onRotationPinSaved} onCommit={onCommit} onExpired={onExpired} /> : null}
     <FlashLoopOwnerConsole
       key={JSON.stringify(binding)}
       state={effectiveState}

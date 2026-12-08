@@ -11156,7 +11156,7 @@ export class ApyxFlashLoopEngine {
     return this.bindWallet(body, true);
   }
 
-  private requireRotationWallet(): FlashLoopWalletFile {
+  private requireRotationWalletOnDisk(): FlashLoopWalletFile {
     if (!this.wallet) throw new ContractError(409, 'wallet_missing', '请先绑定循环贷金库');
     const disk = this.ensureWalletOnDisk(this.wallet);
     if (!disk) throw new ContractError(409, 'wallet_changed', '磁盘上的循环贷钱包文件已吊销');
@@ -11164,6 +11164,11 @@ export class ApyxFlashLoopEngine {
       this.purgeRevokedWalletMemory('磁盘上的循环贷钱包配置已变化，须重新核对原绑定');
       throw new ContractError(409, 'wallet_changed', '磁盘上的循环贷钱包配置已变化，请重新核对绑定');
     }
+    return disk;
+  }
+
+  private requireRotationWallet(): FlashLoopWalletFile {
+    const disk = this.requireRotationWalletOnDisk();
     if (this.closed || this.draining || this.status === 'running' || this.status === 'paused' || this.pendingAutoResume
         || this.maintenanceInFlight || this.bootRecoveryPromise || this.blockEvalInFlight || this.pendingHalts.size
         || this.inFlightCommands.size || this.hedger.activeInFlightCount()) {
@@ -11263,6 +11268,7 @@ export class ApyxFlashLoopEngine {
       }
 
       parseFlashLoopWalletSetup(parsed.wallet, this.otherWallets());
+      if (before && !isDeepStrictEqual(this.requireRotationWalletOnDisk(), before)) throw new ContractError(409, 'wallet_changed', '核验期间原钱包文件已变化');
       writeFlashLoopWallet(this.dataDir, parsed.wallet);
       if (rotate) this.receiptSearches.clear();
       const boundAt = this.now();

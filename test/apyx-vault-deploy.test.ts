@@ -16,8 +16,8 @@ import { DEFAULT_VAULT_V3_GUARD_DRAFT, parseVaultProfileJson, validateVaultGuard
 import { DEFAULT_FLASH_LOOP_GUARD_DRAFT, parseFlashLoopProfileJson, validateFlashLoopGuardDraft } from '../web/src/apyx-flash-loop-form.ts';
 import {
   VAULT_DEPLOY_CONSTRUCTOR_TYPES, buildCowDeployPlan, buildDeployedProfile, buildLoopDeployPlan, checkDeployedCode,
-  clearPendingVaultDeploy, parseVaultArtifact, predictDeployAddress, readPendingVaultDeploy, savePendingVaultDeploy,
-  stripPlanData, type VaultArtifact,
+  clearPendingVaultDeploy, parseVaultArtifact, predictDeployAddress, probeVaultDeploy, readPendingVaultDeploy, savePendingVaultDeploy,
+  stripPlanData, type PendingVaultDeploy, type VaultArtifact, type VaultDeployProbeIo,
 } from '../web/src/apyx-vault-deploy.ts';
 import { sendBrowserDeployTx, type Eip1193Provider } from '../web/src/eth-browser-wallet.ts';
 
@@ -219,7 +219,7 @@ test('部署后 profile.json 与私有仓同构，可被页面导入解析；地
   assert.equal(checkDeployedCode('0x6000', codeHash), 'mismatch');
 });
 
-test('在途部署记录：按金库类型分开保存、零字节码、损坏或过期即清除', () => {
+test('在途部署记录：按金库类型分开保存、零字节码、损坏即清除，不按时间静默删除', () => {
   const mem = new Map<string, string>();
   const g = globalThis as unknown as { localStorage?: unknown };
   const prev = g.localStorage;
@@ -235,16 +235,23 @@ test('在途部署记录：按金库类型分开保存、零字节码、损坏�
       startedAt: now, plan: stripPlanData(plan.value),
     });
     assert.equal([...mem.values()].some(v => v.includes(RUNTIME.slice(2))), false, '在途记录不得保存字节码');
-    const back = readPendingVaultDeploy('cow', now + 1000);
+    const back = readPendingVaultDeploy('cow');
     assert.ok(back);
     assert.equal(back.predictedAddress, predictDeployAddress(OWNER, 3), '预测地址按 (from, nonce) 重算，不信任存储值');
-    assert.equal(readPendingVaultDeploy('loop', now), null);
-    assert.equal(readPendingVaultDeploy('cow', now + 25 * 3600_000), null);
-    assert.equal(mem.size, 0);
-    mem.set('tp:apyx:vault-deploy:v1:loop', '{"kind":"loop","txHash":"bad"}');
-    assert.equal(readPendingVaultDeploy('loop', now), null);
-    assert.equal(mem.size, 0);
+    assert.equal(readPendingVaultDeploy('loop'), null);
+    assert.equal(mem.size, 1, '记录只由用户手动清除');
     clearPendingVaultDeploy('cow');
+    assert.equal(mem.size, 0);
+    // 意图记录：钱包尚未返回哈希
+    savePendingVaultDeploy({
+      kind: 'cow', txHash: null, from: OWNER, nonce: 4, predictedAddress: '', expectedCodeHash: keccak256(RUNTIME),
+      startedAt: now, plan: stripPlanData(plan.value),
+    });
+    assert.equal(readPendingVaultDeploy('cow')?.txHash, null);
+    clearPendingVaultDeploy('cow');
+    mem.set('tp:apyx:vault-deploy:v1:loop', '{"kind":"loop","txHash":"bad"}');
+    assert.equal(readPendingVaultDeploy('loop'), null);
+    assert.equal(mem.size, 0);
   } finally {
     g.localStorage = prev;
   }
@@ -271,6 +278,66 @@ test('创建交易：不带 to、value 为 0，校验主网、账号与冷热分
   await assert.rejects(sendBrowserDeployTx(provider('0x1', OPERATOR), { expectedFrom: OWNER, data: '0x6000' }), /不一致/);
   await assert.rejects(sendBrowserDeployTx(provider('0x1', OWNER), { expectedFrom: OWNER, data: '0x600' }), /calldata/);
   assert.equal(sent.length, 1);
+});
+
+test('在途核对：确定结果才进终态，读不到一律等待，替换与 nonce 修正可找回', async () => {
+  const plan = buildCowDeployPlan(loaded('cow'), {
+    owner: OWNER, operator: OPERATOR, domainName: 'Vault', domainVersion: '1', enableKyber: true, enableApyUsd: true, guard: cowGuard(),
+  });
+  assert.ok(plan.ok);
+  const COLD = '0x3333333333333333333333333333333333333333';
+  const HASH = `0x${'ab'.repeat(32)}`;
+  const rec = (patch: Partial<PendingVaultDeploy> = {}): PendingVaultDeploy => ({
+    kind: 'cow', txHash: HASH, from: COLD, nonce: 7, predictedAddress: predictDeployAddress(COLD, 7),
+    expectedCodeHash: keccak256(RUNTIME), startedAt: 0, plan: stripPlanData(plan.value), ...patch,
+  });
+  const io = (o: { receipt?: Awaited<ReturnType<VaultDeployProbeIo['receipt']>>; tx?: { from: string; nonce: number } | null; code?: Record<string, string | null>; latest?: number | null; fail?: boolean }): VaultDeployProbeIo => ({
+    receipt: async () => { if (o.fail) throw new Error('rpc'); return o.receipt ?? null; },
+    txSenderNonce: async () => o.tx ?? null,
+    code: async addr => { if (o.fail) throw new Error('rpc'); return o.code && addr in o.code ? o.code[addr] : '0x'; },
+    latestNonce: async () => o.latest ?? null,
+  });
+  const at7 = predictDeployAddress(COLD, 7);
+  const at8 = predictDeployAddress(COLD, 8);
+
+  assert.equal((await probeVaultDeploy(rec(), io({ receipt: { status: 'reverted', contractAddress: null } }))).kind, 'reverted');
+  assert.equal((await probeVaultDeploy(rec(), io({ receipt: { status: 'confirmed', contractAddress: at7 }, code: { [at7]: RUNTIME } }))).kind, 'deployed');
+  assert.equal((await probeVaultDeploy(rec(), io({ receipt: { status: 'confirmed', contractAddress: at7 }, code: { [at7]: '0x6000' } }))).kind, 'code-mismatch');
+  // 被加速替换：原哈希无回执，预测地址已有代码
+  assert.equal((await probeVaultDeploy(rec(), io({ code: { [at7]: RUNTIME } }))).kind, 'deployed');
+  // 只有意图记录（无哈希）也能按预测地址找回
+  assert.equal((await probeVaultDeploy(rec({ txHash: null }), io({ code: { [at7]: RUNTIME } }))).kind, 'deployed');
+  // nonce 猜错：回执给出 nonce 8 的地址，链上交易确认 nonce 8 → 修正后核对
+  const fixed = await probeVaultDeploy(rec(), io({ receipt: { status: 'confirmed', contractAddress: at8 }, tx: { from: COLD, nonce: 8 }, code: { [at8]: RUNTIME } }));
+  assert.equal(fixed.kind, 'deployed');
+  assert.ok(fixed.kind === 'deployed' && fixed.record.nonce === 8 && fixed.record.predictedAddress === at8);
+  // 回执地址与链上 nonce 推算不符 → 终态拒绝；读不到交易 → 继续等待
+  assert.equal((await probeVaultDeploy(rec(), io({ receipt: { status: 'confirmed', contractAddress: OWNER }, tx: { from: COLD, nonce: 8 } }))).kind, 'address-mismatch');
+  assert.equal((await probeVaultDeploy(rec(), io({ receipt: { status: 'confirmed', contractAddress: at8 }, tx: null }))).kind, 'waiting');
+  // nonce 已被占用且预测地址无代码 → nonce-consumed；尚未越过 → waiting
+  assert.equal((await probeVaultDeploy(rec(), io({ latest: 8 }))).kind, 'nonce-consumed');
+  assert.equal((await probeVaultDeploy(rec(), io({ latest: 7 }))).kind, 'waiting');
+  // 读取失败不当成「没有」
+  assert.equal((await probeVaultDeploy(rec(), io({ fail: true, latest: 99 }))).kind, 'waiting');
+  assert.equal((await probeVaultDeploy(rec(), io({ code: { [at7]: null }, latest: 99 }))).kind, 'waiting');
+});
+
+test('创建交易：本地校验全部通过后才回调 onBeforeSend，再调用 eth_sendTransaction', async () => {
+  const order: string[] = [];
+  const provider: Eip1193Provider = {
+    async request({ method }) {
+      if (method === 'eth_chainId') return '0x1';
+      if (method === 'eth_accounts') return [OWNER];
+      if (method === 'eth_sendTransaction') { order.push('send'); throw Object.assign(new Error('timeout'), { code: -32603 }); }
+      throw new Error(method);
+    },
+  };
+  await assert.rejects(sendBrowserDeployTx(provider, { expectedFrom: OWNER, data: '0x6000', onBeforeSend: from => { order.push(`intent:${from}`); } }), /timeout/);
+  assert.deepEqual(order, [`intent:${OWNER}`, 'send']);
+  order.length = 0;
+  await assert.rejects(sendBrowserDeployTx(provider, { expectedFrom: OWNER, rejectFrom: [OWNER], data: '0x6000', onBeforeSend: () => { order.push('intent'); } }), /冷热分权/);
+  await assert.rejects(sendBrowserDeployTx(provider, { expectedFrom: OWNER, data: '0x600', onBeforeSend: () => { order.push('intent'); } }), /calldata/);
+  assert.deepEqual(order, [], '校验失败时不落意图记录、不发送');
 });
 
 test('部署面板静态门禁：严守 CSP、零字节码、零旧合约名，私钥只用于本机推导地址', () => {

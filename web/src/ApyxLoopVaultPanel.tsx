@@ -512,6 +512,7 @@ function FlashLoopBindSection({
           kind="loop"
           operatorPrivateKey={operatorPrivateKey}
           disabled={busy}
+          knownOperators={[state.wallet.operatorAddress]}
           onDeployed={result => {
             setVaultAddress(result.vaultAddress);
             setExpectedCodeHash(result.expectedCodeHash);

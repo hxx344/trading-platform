@@ -367,11 +367,12 @@ export function checkDeployedCode(code: string, expectedCodeHash: string): 'matc
   return keccak256(clean).toLowerCase() === expectedCodeHash.toLowerCase() ? 'match' : 'mismatch';
 }
 
-// ---- 在途部署记录（localStorage，零私钥，24 小时过期） ----
+// ---- 在途部署记录（localStorage，零私钥；只由用户手动清除，不按时间静默删除） ----
 
 export interface PendingVaultDeploy {
   kind: VaultDeployKind;
-  txHash: string;
+  /** null 表示已落意图记录、钱包尚未返回哈希（结果未知，不得重发）。 */
+  txHash: string | null;
   from: string;
   nonce: number;
   predictedAddress: string;
@@ -380,7 +381,6 @@ export interface PendingVaultDeploy {
   plan: Omit<CowDeployPlan, 'data'> | Omit<LoopDeployPlan, 'data'>;
 }
 
-const PENDING_DEPLOY_TTL_MS = 24 * 60 * 60_000;
 const pendingDeployKey = (kind: VaultDeployKind) => `tp:apyx:vault-deploy:v1:${kind}`;
 
 interface StorageLike { getItem(k: string): string | null; setItem(k: string, v: string): void; removeItem(k: string): void }
@@ -404,7 +404,7 @@ export function clearPendingVaultDeploy(kind: VaultDeployKind): void {
   try { localStore()?.removeItem(pendingDeployKey(kind)); } catch { /* ignore */ }
 }
 
-export function readPendingVaultDeploy(kind: VaultDeployKind, now = Date.now()): PendingVaultDeploy | null {
+export function readPendingVaultDeploy(kind: VaultDeployKind): PendingVaultDeploy | null {
   try {
     const store = localStore();
     const raw = store?.getItem(pendingDeployKey(kind));
@@ -412,14 +412,14 @@ export function readPendingVaultDeploy(kind: VaultDeployKind, now = Date.now()):
     const r = JSON.parse(raw) as Partial<PendingVaultDeploy>;
     const plan = r.plan as Record<string, unknown> | undefined;
     const valid = r.kind === kind
-      && typeof r.txHash === 'string' && /^0x[0-9a-f]{64}$/.test(r.txHash)
+      && (r.txHash === null || (typeof r.txHash === 'string' && /^0x[0-9a-f]{64}$/.test(r.txHash)))
       && normalizedApyxAddress(r.from) !== null
       && typeof r.nonce === 'number' && Number.isSafeInteger(r.nonce) && r.nonce >= 0
       && typeof r.expectedCodeHash === 'string' && /^0x[0-9a-f]{64}$/.test(r.expectedCodeHash)
       && typeof r.startedAt === 'number' && Number.isFinite(r.startedAt)
       && plan && typeof plan === 'object' && plan.kind === kind
       && normalizedApyxAddress(plan.owner) !== null && normalizedApyxAddress(plan.operator) !== null;
-    if (!valid || now - (r.startedAt as number) > PENDING_DEPLOY_TTL_MS) {
+    if (!valid) {
       store?.removeItem(pendingDeployKey(kind));
       return null;
     }
@@ -429,4 +429,61 @@ export function readPendingVaultDeploy(kind: VaultDeployKind, now = Date.now()):
   } catch {
     return null;
   }
+}
+
+// ---- 在途部署核对（纯判定，I/O 由调用方注入，便于测试） ----
+
+export interface VaultDeployProbeIo {
+  /** 回执；读取失败或尚未出块返回 null。 */
+  receipt(txHash: string): Promise<{ status: 'confirmed' | 'reverted'; contractAddress: string | null } | null>;
+  /** 已广播交易的发送方与 nonce；读不到返回 null。 */
+  txSenderNonce(txHash: string): Promise<{ from: string; nonce: number } | null>;
+  /** 合约运行码；读取失败返回 null（与「确认无代码」的 '0x' 区分）。 */
+  code(address: string): Promise<string | null>;
+  /** 发送方已上链 nonce；读取失败返回 null。 */
+  latestNonce(address: string): Promise<number | null>;
+}
+
+export type VaultDeployProbe =
+  | { kind: 'deployed'; record: PendingVaultDeploy }
+  | { kind: 'code-mismatch'; record: PendingVaultDeploy }
+  | { kind: 'reverted' }
+  | { kind: 'address-mismatch'; contractAddress: string | null }
+  | { kind: 'nonce-consumed'; record: PendingVaultDeploy }
+  | { kind: 'waiting'; record: PendingVaultDeploy };
+
+/**
+ * 单次核对在途部署（L039/L092/L093）：
+ * - 回执 reverted → 终态失败；confirmed 且合约地址与预测不符 → 以链上交易 nonce 重算，仍不符才判地址不一致。
+ * - 无回执（未出块、被加速替换或只有意图记录）→ 按 (from, nonce) 预测地址查代码。
+ * - 预测地址无代码且 latest nonce 已越过记录 nonce → 'nonce-consumed'（调用方隔一轮复读仍如此才算终态）。
+ * - 任一读取失败都只返回 'waiting'，不把「读不到」当成「没有」。
+ * 返回的 record 可能已按链上 nonce 修正，调用方应回写。
+ */
+export async function probeVaultDeploy(record: PendingVaultDeploy, io: VaultDeployProbeIo): Promise<VaultDeployProbe> {
+  let rec = record;
+  if (rec.txHash) {
+    const receipt = await io.receipt(rec.txHash).catch(() => null);
+    if (receipt?.status === 'reverted') return { kind: 'reverted' };
+    if (receipt?.status === 'confirmed') {
+      const contractAddress = receipt.contractAddress ? receipt.contractAddress.toLowerCase() : null;
+      if (!contractAddress) return { kind: 'address-mismatch', contractAddress: null };
+      if (contractAddress !== rec.predictedAddress) {
+        const tx = await io.txSenderNonce(rec.txHash).catch(() => null);
+        if (!tx) return { kind: 'waiting', record: rec };
+        if (tx.from.toLowerCase() !== rec.from || predictDeployAddress(rec.from, tx.nonce) !== contractAddress) {
+          return { kind: 'address-mismatch', contractAddress };
+        }
+        rec = { ...rec, nonce: tx.nonce, predictedAddress: contractAddress };
+      }
+    }
+  }
+  const code = await io.code(rec.predictedAddress).catch(() => null);
+  if (code === null) return { kind: 'waiting', record: rec };
+  const verdict = checkDeployedCode(code, rec.expectedCodeHash);
+  if (verdict === 'match') return { kind: 'deployed', record: rec };
+  if (verdict === 'mismatch') return { kind: 'code-mismatch', record: rec };
+  const latest = await io.latestNonce(rec.from).catch(() => null);
+  if (latest !== null && latest > rec.nonce) return { kind: 'nonce-consumed', record: rec };
+  return { kind: 'waiting', record: rec };
 }

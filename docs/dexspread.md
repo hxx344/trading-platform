@@ -2891,15 +2891,14 @@ DEX 页面发送策略设置、配对策略切换、双腿实盘与单边剥头�
    - **保守默认与前端配置（[views.ts](../src/varlighter/views.ts) / `web/src/varlighter/`）**：
      - 自适应套利页面 `VarLighterArb.tsx` & `varlighter-arb-form.ts` 新增 `l2_band` 档位选项及专属参数区（`takeFraction`、最小单笔、库存加价起算占比/满仓加价、手动半宽覆盖、顺序对冲模式），并提供「宽哥 `io ⇄ xyz` 保守起步预设（单笔 `$300` / 单币 `$2,000`）」与「宽哥实盘同款参考说明（单笔 `$1,500` / 单币 `$10,000`）」。
 
-### 68.3 影响面、待新增/修改文件清单、失败表现与回滚
+### 68.3 影响面、实际改动清单、失败表现与回滚
 
-- **待新增文件**：
-  - `src/varlighter/l2-arb.ts`（双边 L2 逐档穿档规划与线性库存加价纯函数）
-  - `test/dex-l2-arb.test.ts`（覆盖 L2 多档联合穿档、费率与中轴偏移、库存阶梯、旧盘口防重、顺序宽滑点对冲与按量部分减仓）
-- **待修改文件**：
-  - 后端：`src/varlighter/feeds.ts`、`src/varlighter/arb-adaptive.ts`、`src/varlighter/engine.ts`、`src/varlighter/live.ts`、`src/varlighter/backtest.ts`、`src/varlighter/views.ts`、`scripts/dev-varlighter.ts`、`scripts/test.ts`、`scripts/test-durations.json`。
-  - 前端：`web/src/varlighter/varlighter-arb-form.ts`、`web/src/varlighter/VarLighterArb.tsx`、`web/src/varlighter/ArbAdaptivePanel.tsx`（以及必要样式 `web/src/varlighter/varlighter.css`）。
-  - 测试：`test/dex-arb-adaptive.test.ts`、`test/dex-live.test.ts`、`test/dex-rolling-inventory.test.ts`、`test/dex-feeds.test.ts`（如存在）、`web/test/varlighter-arb-form.test.mjs`。
+- **新增文件**：
+  - `src/varlighter/l2-arb.ts`（双边 L2 逐档穿档规划 `planL2BandArb`、双腿数量步长与乘数对齐 `quantizePairQty` 与线性库存加价 `computeInvAddBps`）
+  - `test/dex-l2-arb.test.ts`（7 组单测：纯函数与 `a_cheap`/fail-closed、`HyperliquidStream` `fast: true` 订阅退订与超时/重连保持、`arb-adaptive` 24/7 周末降级与 `v0.224.1` 键兼容性、引擎实盘 `placeBatch`/stale-book/`partialClose`/粉尘全平/`not_filled` 冷却/顺序 `wide_ioc`、P0/P1/P2 失败路径与回测回归）
+- **修改文件**：
+  - 后端：`src/varlighter/feeds.ts`、`src/varlighter/arb-adaptive.ts`、`src/varlighter/arb-history.ts`、`src/varlighter/backtest.ts`、`src/varlighter/engine.ts`、`src/varlighter/live.ts`、`src/varlighter/views.ts`、`scripts/test-durations.json`。
+  - 前端：`web/src/varlighter/varlighter-arb-form.ts`、`web/src/varlighter/VarLighterArb.tsx`、`web/src/varlighter/ArbAdaptivePanel.tsx`、`web/src/varlighter/varlighter-arb-viz.ts`、`web/src/varlighter/varlighter.css`、`web/test/varlighter-arb-form.test.mjs`、`web/test/varlighter-arb-viz.test.mjs`。
 - **失败时的表现**：
   - `arbConfig` 新字段校验非法时返回 400、不落盘不污染内存。
   - 任一腿 `l2Book` 未就绪、断流、过期或无满足阈值的可穿深度：fail-closed 拦单，绝不退回固定名义盲打。
@@ -2908,7 +2907,7 @@ DEX 页面发送策略设置、配对策略切换、双腿实盘与单边剥头�
   - 部分减仓计算出的残余数量低于交易所最小下单量或最小名义额时，自动回退整片平仓或拒绝拆碎，防止遗留无法平掉的粉尘仓。
 - **回滚（回滚版本 `v0.224.1`，`fcc191bb`）**：
   - 不改 SQLite 表结构、`config.json` 与已有状态键格式；`ArbConfig` 新增字段均可选。
-  - 若需回滚到 `v0.224.1`：先在页面将 `arbConfig.profile` 切回 `'standard'` 或 `'thin_edge'`（并平清当前持仓），即可无损回滚旧版本（旧版 `readArbConfig` 会拒绝未知 `l2_*` 字段与 `'l2_band'` 枚举，回滚前切回并在保存时清理或保留默认兼容导出）。
+  - 若需回滚到 `v0.224.1`：先在页面将 `arbConfig.profile` 切回 `'standard'` 或 `'thin_edge'` 并保存（`commitArbConfig` 与 `setPairMode` 写入 SQLite 时均通过 `persistableArbConfig()` 自动剥离全部 7 个 `l2*` 字段，保证旧版 `readArbConfig` 的 24 键白名单可直接解析，不会静默重置为 `DEFAULT_ARB_CONFIG`），同时平清当前持仓，即可无损回滚旧版本。
 
 ### 68.4 本次不做
 
@@ -2916,15 +2915,19 @@ DEX 页面发送策略设置、配对策略切换、双腿实盘与单边剥头�
 - 不改动 `install.sh` 与 systemd 单元。
 - 不自动替用户在交易所创建子账户或跨账户划转 USDC（继续复用第 67 节的独立 `xyz` 凭据配置）。
 
-### 68.5 预期验证计划（供新会话编码期执行）
+### 68.5 实际落地做法、独立审查与验证记录（已实施）
 
-- **静态与构建**：`pnpm check`、`pnpm build:web`。
-- **后端定向单测**：
-  - `test/dex-l2-arb.test.ts`：双边 L2 逐档穿档算量（薄盘微单 vs 厚盘截顶）、非零 `midlineBps` 与 `growthMode` 双边费率（`1.728 bps`）、线性库存加价（加仓加价 / 减仓 0 罚分）、过期/缺盘口 fail-closed。
-  - `test/dex-live.test.ts`、`test/dex-rolling-inventory.test.ts`、`test/dex-arb-adaptive.test.ts`：覆盖 stale-book 防重打、薄盘 `not_filled` 免 5 分钟熔断、`l2HedgeMode: 'wide_ioc'` 第一腿成交后第二腿宽滑点直吃不回补 `io`、部分减仓防粉尘与重启恢复一致性。
-- **前端单测与浏览器验收**：
-  - `web/test/varlighter-arb-form.test.mjs` 覆盖 `l2_band` 档位与全部新增参数边界校验。
-  - 在 `scripts/dev-varlighter.ts`（`127.0.0.1`）上分别按 `1280×800` 与 `390×844` 走查自适应套利页，0 Console/Page/CSP 错误、无横向溢出。
-- **独立审查与发布**：按 `AGENTS.md` 与 `docs/code-review.md` 执行 R3 首轮高深度独立审查 + 修复后轻量增量复审，再按 `/release` 原子推送与发布。
+- **关键实现细节（含首轮审查闭环修正）**：
+  - **发包前价差保护（L100）**：`live.ts` 的 `liveSpreadProblem` 在 `l2_band` 模式下豁免 `4 × slippageBps` 固定成本罚分，但严格保留 `deviation < check.entryBps` 与 `buyA - sellA >= check.stopBps`（`COST_BLOCK`），并在 `prepare()`、`commit()` 闭包与 `firstLegProblem()` 三处共检，防止 `busy` 排队或 `verifyEntropy` 期间价差塌缩仍按宽保护限价盲打。
+  - **统一口径与防零/错配**：`readArbConfig`、`computeAdaptiveParams`、`configBounds` 与前端表单 `varlighter-arb-form.ts` / `VarLighterArb.tsx` 统一把 `l2_band` 强制锁定为 `inventoryMode: 'rolling'`；`minOrderFloorUsd`（`arb-history.ts`）与 `arbMinOrderFloorUsd`（前端）统一按 `l2_band ? l2MinOrderUsd : 15` 计算最小下单地板；`engine.ts` 将 `strategyOf(position, activeRemaining = true)` 与 `liveTradeOf` 传递的 `activeRemaining = false` 明确拆分，并在 `strategyOf` 与 `live.ts` `remainingFrac` 中取双腿剩余比例最小值，同时兼容部分减仓、B 腿回补减余和已平仓历史收益率详情。
+  - **比例重对齐与异常路径**：`exactPlan` 余额自动缩量统一复用 `l2-arb.ts` 导出的 `quantizePairQty`，保证 `ratio !== 1`（如 `ratio = 2`）及缺少单边精度时不产生成对数量错配；`backtest.ts` 将 `openEconomics` 移入 `confirmed !== 'string'` 安全分支并放宽 `ALL_REGIMES` 与跨时段 `smoothed` 轨迹；`live.ts` `sendBatch` 平仓返回分支扩展 `wasGentle` 覆盖 `rolling_unwind`，使强平升级立即消除退避重试等待。
+- **审查记录与基线提交**：
+  - 完整审查记录见 [2026-12-09-dexspread-l2-band.md](reviews/2026-12-09-dexspread-l2-band.md)。
+  - R3 首轮（`pro` 档）审查 `origin/main..cf879ab3` 检出 1 P0、5 P1、5 P2；在 `673419cd` 全部闭环并补充失败路径回归测试；R3 二轮增量复审（`flash` 档）核验 `cf879ab3..673419cd` 后 P0=0、P1=0、P2=0（1 条不影响功能/数据的 P3 已登记），满足合并门槛。
+- **本地验证与浏览器验收**：
+  - `pnpm check` 与 `pnpm build:web` 通过；
+  - 后端单测（`dex-l2-arb` 7/7 及 `dex-arb-adaptive`、`dex-rolling-inventory`、`dex-live`、`dex-orders`、`dex-fast-pipeline`、`dex-hyperliquid`、`dex-low-latency-ws`、`dex-feed-latency`、`architecture`、`boundaries` 共 206 项通过）与前端单测（`varlighter-arb-form`、`varlighter-arb-viz` 共 4 项通过）；
+  - 在 `scripts/dev-varlighter.ts`（`127.0.0.1:4749`）上使用 Chromium 对 `#/varlighter/arb` 完成 `1280×800` 与 `390×844` 双视口验收（宽哥保守起步 `$300 / $2,000` 预设、`l2_band` 7 项参数、库存模式锁定为 `rolling`、HTTP 200 保存后地板更新为 `底 12`、回测运行、零 JS/CSP 错误与零横向溢出）。
+- **未在本机实测项**：真实账户 Hyperliquid `io ⇄ xyz` 实盘委托撮合与完整全仓 Linux CI（交由分支与主线 GitHub Actions 运行验证）。
 
 

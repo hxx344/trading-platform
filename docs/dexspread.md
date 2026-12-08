@@ -2843,3 +2843,88 @@ DEX 页面发送策略设置、配对策略切换、双腿实盘与单边剥头�
   - 浏览器实机验收在 `scripts/dev-varlighter.ts`（`127.0.0.1:4749`）覆盖 `1280×800` 与 `390×844` 全部受影响页签（`arb` / `ready` / `accounts`），确认表单拦截、配置持久化、0 控制台/页面/CSP 错误及无横向溢出。
   - 变基到 `origin/main`（`454bee40`）后复跑 `pnpm check`、`pnpm build:web` 及 12 个后端测试文件 + 2 个前端单测文件全部通过；Windows 跳过的 Linux 平台行为与全量回归交由主线 GitHub Actions CI 验证。
 
+## 68. 方案 A：`io ⇄ xyz` L2 穿档动态算量与连续净库存 1:1 轨道套利（R3，定案，回滚版本 v0.224.1）
+
+基于对 `@yourQuantGuy` 公开仓库 `entropy-arb` 及实盘双钱包（`0xBcfb6743...` `io` ⇄ `0x45b66c3a...` `xyz`，2026-11-20 至 2026-12-04 共 1,887 组配对成交）的逐笔反推，在现有 `varlighter` 自适应套利（第 37 / 40 / 42 / 67 节）中深度融入 `io ⇄ xyz` 1:1 复刻档位（方案 A），完整复用现有 WS `post` 下单通道、SQLite 崩溃恢复、双钱包/子账户隔离、保证金守护（`MarginGuardian`）与返佣账本，补齐 5 项核心差距。
+
+### 68.1 实盘反推基线（1:1 对照锚点）
+
+- **真实执行拓扑**：与开源版双腿并发不同，实盘 99.4%（1,875 / 1,887）采用 **`io` 薄盘先发 IOC → 等回执（中位 `708ms`）→ `xyz` 等量宽滑点 IOC 对冲**，100% Taker，94.5% 数量匹配 `≥99%`；同时保留单钱包下走 `placeBatch` 原子双腿进块能力。
+- **定价与库存核心**：非零结构性中轴 `midline_bps`（`io` 相对 `xyz` 实测常驻 `+2.5 ~ +5.0 bps`）+ 上下双轨（半宽约 `3.5 ~ 5.0 bps`）+ 按净仓位占比线性递增的加仓罚分 `inv_add_bps`（减仓方向罚分为 `0`），**开仓与减仓共用同一套双轨阈值**。
+- **L2 穿档动态算量**：遍历两腿 `l2Book`（`fast: true`），取每档边际净溢价均达标的最大可穿量 `q_max`，按 `q_max × take_fraction`（默认 `0.5`）在 `[$10, maxOrderUsd]` 间自适应伸缩（薄币 `NBIS`/`EWY` 中位仅 `$25–$151`，厚币 `NVDA`/`DRAM` 直接打满 `$1,500`）。
+- **费率与运行时段**：双方 Tier-0 + `growthMode` + 4% 推荐折扣下实扣 `0.864 bps/边`（双边 `1.728 bps`）；24/7 全天候运行（周末正常高频成交），连发最小冷却约 `1.5s`，靠 `l2Book` 快照更新时间防重复触发。
+
+### 68.2 用户可见行为与核心设计
+
+1. **新增纯函数模块：双边 L2 逐档联合穿档规划器（新增 [l2-arb.ts](../src/varlighter/l2-arb.ts)）**：
+   - 无 I/O 纯函数，供 `engine.ts`、`live.ts` 预演与 `backtest.ts` 共用。
+   - `planL2BandArb(input)`：接收两腿最新 `DepthSnapshot`（`bids`/`asks` + 更新时间）、双边实扣费率（`aFeeBps`/`bFeeBps`）、方向（`a_rich` 卖 A 买 B / `a_cheap` 买 A 卖 B）、非零中轴 `midlineBps`、基础半宽 `bandBps`、库存加价 `invAddBps`、`takeFraction`、`minOrderUsd`、`maxOrderUsd`、`headroomUsd`、数量步长与最小下单量。
+   - 双指针逐档扫描两腿对手盘，每一步切分 `slice = min(aRem, bRem)` 并校验边际价差是否清过双边手续费与 `midline ± (band + invAdd)`；累计得出 `qMaxBase`、双腿 VWAP、加权边际净溢价 `edgeBps`，并按 `floorStep(min(qMaxBase * takeFraction, capBase))` 计算本次动态下单量。
+   - 任一腿 `l2Book` 未就绪、过期或盘口无效时 fail-closed 返回阻塞原因，不退回固定 `clipUsd` 盲打。
+   - `computeInvAddBps(netNotionalUsd, maxPairNotionalUsd, isAdding, floorFrac, scaleBps)`：仅在同向加仓且 `|net| / maxPairNotionalUsd > floorFrac` 时按占比线性加价至 `scaleBps`；减仓或跨零方向恒返回 `0`。
+2. **`HyperliquidStream` 支持 `l2Book` 快速推送与快照更新时间戳（[feeds.ts](../src/varlighter/feeds.ts)）**：
+   - `l2Book` 订阅支持可选 `fast: true`（在 `HyperliquidStream` 对 `l2Book` 频道透传 `{ type: 'l2Book', coin, ...(fast ? { fast: true } : {}) }`，并保持退订字段一致）。
+   - 暴露每市场 `depthUpdatedAt(marketId): number | null`（记录最近一次有效 L2 帧接收时刻），供旧盘口防重打使用。
+   - `engine.ts` 确保启用 `profile === 'l2_band'` 的配对始终在两腿流上注册 `setDepthMarkets` 深度订阅（不限于 `parallel_ioc`）。
+3. **新增自适应档位 `profile: 'l2_band'`（[arb-adaptive.ts](../src/varlighter/arb-adaptive.ts) / [engine.ts](../src/varlighter/engine.ts)）**：
+   - `ArbProfile` 扩展为 `'standard' | 'thin_edge' | 'l2_band'`（默认仍 `'standard'`，存量配置零变化）。
+   - `ArbConfig` 新增可选向后兼容字段（均有默认值，旧配置缺失时自动补全）：
+     - `l2TakeFraction?: number`（`[0.1, 1.0]`，默认 `0.5`）
+     - `l2MinOrderUsd?: number`（`[10, 500]`，默认 `10`）
+     - `l2InvFloorFrac?: number`（`[0, 0.9]`，默认 `0.25`）
+     - `l2InvScaleBps?: number`（`[0, 30]`，默认 `10`）
+     - `l2UpperBps?: number | null` / `l2LowerBps?: number | null`（`null` 表示自动统计，手动范围 `[0.5, 50]`，用于直接锁定宽哥同款 `3.5–5.0 bps` 半宽）
+     - `l2HedgeMode?: 'wide_ioc' | 'economic'`（默认 `l2_band` 下为 `'wide_ioc'`，其他档位为 `'economic'`）
+   - **24/7 非零中轴与薄门槛**：
+     - `midline` 沿用滚动基线中位数（非零），周末或低活跃 `regime` 样本不足时平滑降级到全时段 `allStats` / 全时段基线，保证 24/7 持续运行。
+     - `l2_band` 档位下不再强加 `4 × effSlip` 成本地板，直接以「L2 穿档边际价差清过真实双边费率 + `bandBps + invAddBps`」作为准入依据（继续严格保留 `requireGrowthMode` 10× 费率硬护栏）。
+     - 若配置了 `l2UpperBps` / `l2LowerBps` 则直接作为半宽；否则由 `chosen` 滚动分位（如 `p90` 扣费空间）自动计算并受 `[minEntryBps, maxEntryBps]` 约束。
+4. **连续净库存按量减仓、旧盘口防重打与第二腿宽滑点对冲（[live.ts](../src/varlighter/live.ts) / [engine.ts](../src/varlighter/engine.ts)）**：
+   - **旧盘口防重打（Stale-book guard）**：`engine.ts` / `live.ts` 按配对记录上次提交下单时两腿 `l2Book` 更新时间戳，要求至少一腿 L2 快照更新晚于 `lastTradedBookAt` 才允许下一次触发；同时放宽 `l2_band` 的漏单节拍：不因 `not_filled` 触发 30 秒长冷却与 `missPauseCount` 5 分钟熔断暂停，冷却按 `clipCooldownSec`（支持最低 `1s`）控制。
+   - **净库存占比加价与按量部分减仓**：
+     - 不修改 SQLite 表结构，继续沿用 `LivePosition` 持久化与重启恢复（L039 / L095）。
+     - `l2_band` 下加仓罚分改按当前同配对净名义额占比 `|netNotionalUsd| / maxPairNotionalUsd` 计算（避免微单按切片个数误叠满罚分）。
+     - 反向轨道触发减仓时，根据 L2 穿档得到的本次可平量 `targetQty` 发起减仓：优先选浮盈最优/最早切片，若单笔切片量大于 `targetQty` 且剩余部分仍满足两腿最小下单额，支持对该切片发起**部分减仓（partial reduceOnly close）**并精确更新已平数量 `exitQty`/`exitQuote`（或在不满足最小残余时按整片收口），避免薄盘强砸整片大单。
+   - **顺序对冲宽滑点直吃（`l2HedgeMode: 'wide_ioc'`）**：
+     - `openMode: 'sequential'` + `firstLeg: 'entropy'` 下，第一腿 `io` IOC 成交后，第二腿 `xyz` 直接以宽保护滑点（`iocSlippageBps`，默认 `25–50 bps`）按实际成交量一次性发 IOC 吃齐，不再被 `hedgeEdgeBps` 经济边界卡住或因 3 秒等待超时回补 `io`；若出现部分成交残余 delta，立即在有界重试内发 reduce-only IOC 补平，异常超限转告警人工接管。
+   - **单钱包原子批单兼容**：若未配置独立 `xyz` 凭据且选择 `openMode: 'parallel_ioc'`，自动复用既有 `startCommittedOrders` 的 `placeBatch` 单笔原子双腿进块路径，并同样使用 `planL2BandArb` 算出的动态数量。
+   - **保守默认与前端配置（[views.ts](../src/varlighter/views.ts) / `web/src/varlighter/`）**：
+     - 自适应套利页面 `VarLighterArb.tsx` & `varlighter-arb-form.ts` 新增 `l2_band` 档位选项及专属参数区（`takeFraction`、最小单笔、库存加价起算占比/满仓加价、手动半宽覆盖、顺序对冲模式），并提供「宽哥 `io ⇄ xyz` 保守起步预设（单笔 `$300` / 单币 `$2,000`）」与「宽哥实盘同款参考说明（单笔 `$1,500` / 单币 `$10,000`）」。
+
+### 68.3 影响面、待新增/修改文件清单、失败表现与回滚
+
+- **待新增文件**：
+  - `src/varlighter/l2-arb.ts`（双边 L2 逐档穿档规划与线性库存加价纯函数）
+  - `test/dex-l2-arb.test.ts`（覆盖 L2 多档联合穿档、费率与中轴偏移、库存阶梯、旧盘口防重、顺序宽滑点对冲与按量部分减仓）
+- **待修改文件**：
+  - 后端：`src/varlighter/feeds.ts`、`src/varlighter/arb-adaptive.ts`、`src/varlighter/engine.ts`、`src/varlighter/live.ts`、`src/varlighter/backtest.ts`、`src/varlighter/views.ts`、`scripts/dev-varlighter.ts`、`scripts/test.ts`、`scripts/test-durations.json`。
+  - 前端：`web/src/varlighter/varlighter-arb-form.ts`、`web/src/varlighter/VarLighterArb.tsx`、`web/src/varlighter/ArbAdaptivePanel.tsx`（以及必要样式 `web/src/varlighter/varlighter.css`）。
+  - 测试：`test/dex-arb-adaptive.test.ts`、`test/dex-live.test.ts`、`test/dex-rolling-inventory.test.ts`、`test/dex-feeds.test.ts`（如存在）、`web/test/varlighter-arb-form.test.mjs`。
+- **失败时的表现**：
+  - `arbConfig` 新字段校验非法时返回 400、不落盘不污染内存。
+  - 任一腿 `l2Book` 未就绪、断流、过期或无满足阈值的可穿深度：fail-closed 拦单，绝不退回固定名义盲打。
+  - 同一帧 L2 快照未更新：stale-book 守卫拦截，绝不连打两枪。
+  - 第二腿对冲遇网络异常或超有界重试次数：按既有 `resolvePending` / `stuck` 与 `halt` 机制落库并告警，绝不静默丢单或重复发第一腿（L039 / L095）。
+  - 部分减仓计算出的残余数量低于交易所最小下单量或最小名义额时，自动回退整片平仓或拒绝拆碎，防止遗留无法平掉的粉尘仓。
+- **回滚（回滚版本 `v0.224.1`，`fcc191bb`）**：
+  - 不改 SQLite 表结构、`config.json` 与已有状态键格式；`ArbConfig` 新增字段均可选。
+  - 若需回滚到 `v0.224.1`：先在页面将 `arbConfig.profile` 切回 `'standard'` 或 `'thin_edge'`（并平清当前持仓），即可无损回滚旧版本（旧版 `readArbConfig` 会拒绝未知 `l2_*` 字段与 `'l2_band'` 枚举，回滚前切回并在保存时清理或保留默认兼容导出）。
+
+### 68.4 本次不做
+
+- 不改动 `maker`（第 66 节）、`entropy_scalp`（第 49–61 节）与 `MarginGuardian` 核心滞回逻辑。
+- 不改动 `install.sh` 与 systemd 单元。
+- 不自动替用户在交易所创建子账户或跨账户划转 USDC（继续复用第 67 节的独立 `xyz` 凭据配置）。
+
+### 68.5 预期验证计划（供新会话编码期执行）
+
+- **静态与构建**：`pnpm check`、`pnpm build:web`。
+- **后端定向单测**：
+  - `test/dex-l2-arb.test.ts`：双边 L2 逐档穿档算量（薄盘微单 vs 厚盘截顶）、非零 `midlineBps` 与 `growthMode` 双边费率（`1.728 bps`）、线性库存加价（加仓加价 / 减仓 0 罚分）、过期/缺盘口 fail-closed。
+  - `test/dex-live.test.ts`、`test/dex-rolling-inventory.test.ts`、`test/dex-arb-adaptive.test.ts`：覆盖 stale-book 防重打、薄盘 `not_filled` 免 5 分钟熔断、`l2HedgeMode: 'wide_ioc'` 第一腿成交后第二腿宽滑点直吃不回补 `io`、部分减仓防粉尘与重启恢复一致性。
+- **前端单测与浏览器验收**：
+  - `web/test/varlighter-arb-form.test.mjs` 覆盖 `l2_band` 档位与全部新增参数边界校验。
+  - 在 `scripts/dev-varlighter.ts`（`127.0.0.1`）上分别按 `1280×800` 与 `390×844` 走查自适应套利页，0 Console/Page/CSP 错误、无横向溢出。
+- **独立审查与发布**：按 `AGENTS.md` 与 `docs/code-review.md` 执行 R3 首轮高深度独立审查 + 修复后轻量增量复审，再按 `/release` 原子推送与发布。
+
+

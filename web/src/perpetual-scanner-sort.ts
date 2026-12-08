@@ -5,11 +5,12 @@ import { scannerCapitalMetrics } from "./perpetual-capital.ts";
 import { scannerAmountValue, scannerCurrencyValue, scannerHistoryValue, type ScannerRangeData, type ScannerRangeValue } from "./perpetual-scanner-filters.ts";
 import { annualizedFundingPercent } from "./perpetual-scanner.ts";
 import { normalizedFunding8h, perpetualSpreadKey, quoteIsFresh, type PerpetualFilters, type PerpetualSpread } from "../../src/vendor/perpetual-spreads.ts";
+import { compareVarStabilityMeta, hasVarStabilityScore, type VarPairMeta } from "./perpetual-variational.ts";
 
-export type ScannerSortColumn = "fundingSpread" | "annualized" | "volume" | "openInterest" | "quote" | "spread" | "capital" | "roc" | "history24h" | "history7d" | "history30d";
+export type ScannerSortColumn = "fundingSpread" | "fundingStability" | "annualized" | "volume" | "openInterest" | "quote" | "spread" | "capital" | "roc" | "history24h" | "history7d" | "history30d";
 export interface ScannerSort { column: ScannerSortColumn; direction: "asc" | "desc"; leg?: "long" | "short" }
 
-const columns = new Set<string>(["fundingSpread", "annualized", "volume", "openInterest", "quote", "spread", "capital", "roc", "history24h", "history7d", "history30d"]);
+const columns = new Set<string>(["fundingSpread", "fundingStability", "annualized", "volume", "openInterest", "quote", "spread", "capital", "roc", "history24h", "history7d", "history30d"]);
 const legColumns = new Set<ScannerSortColumn>(["volume", "openInterest", "quote"]);
 const historyWindows: Partial<Record<ScannerSortColumn, FundingWindowHours>> = { history24h: 24, history7d: 168, history30d: 720 };
 
@@ -40,7 +41,13 @@ export function scannerSortRequirements(sort: ScannerSort | null): { metrics: bo
   return { metrics, historyHours: hours === undefined ? [] : [hours], needsFx: metrics || sort?.column === "quote" };
 }
 
-type SortData = ScannerRangeData & { net: boolean; priceMode: PerpetualFilters["priceMode"]; staleAfterMs: number; capital?: CapitalAssumptions };
+type SortData = ScannerRangeData & {
+  net: boolean;
+  priceMode: PerpetualFilters["priceMode"];
+  staleAfterMs: number;
+  capital?: CapitalAssumptions;
+  varMetaByKey?: ReadonlyMap<string, VarPairMeta>;
+};
 const finite = (value: number | null | undefined): number | null => typeof value === "number" && Number.isFinite(value) ? value : null;
 const numeric = (value: ScannerRangeValue): number | null => typeof value === "number" ? finite(value) : null;
 
@@ -71,6 +78,22 @@ function sortValue(row: PerpetualSpread, sort: ScannerSort, data: SortData): num
 /** Sort all matched rows before pagination. Missing evidence stays last in both directions. */
 export function sortScannerRows(rows: readonly PerpetualSpread[], sort: ScannerSort, data: SortData): PerpetualSpread[] {
   const direction = sort.direction === "asc" ? 1 : -1;
+  if (sort.column === "fundingStability") {
+    const varMeta = data.varMetaByKey;
+    return rows.map(row => {
+      const key = perpetualSpreadKey(row);
+      const meta = varMeta?.get(key);
+      return { row, key, meta, hasScore: hasVarStabilityScore(meta) };
+    }).sort((left, right) => {
+      if (!left.hasScore && right.hasScore) return 1;
+      if (left.hasScore && !right.hasScore) return -1;
+      if (left.hasScore && right.hasScore) {
+        const cmp = compareVarStabilityMeta(left.meta, right.meta);
+        if (cmp !== 0) return cmp * direction;
+      }
+      return left.key < right.key ? -1 : left.key > right.key ? 1 : 0;
+    }).map(entry => entry.row);
+  }
   return rows.map(row => ({ row, key: perpetualSpreadKey(row), value: sortValue(row, sort, data) })).sort((left, right) => {
     if (left.value === null && right.value !== null) return 1;
     if (left.value !== null && right.value === null) return -1;

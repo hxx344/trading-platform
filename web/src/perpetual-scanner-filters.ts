@@ -126,6 +126,7 @@ export function scannerAmountValue(quote: PerpetualQuote, field: "volume24h" | "
 }
 
 export function scannerHistoryValue(row: PerpetualSpread, hours: FundingWindowHours, data: ScannerRangeData): ScannerRangeValue {
+  if (row.long.exchange === "variational" || row.short.exchange === "variational") return "missing";
   const total = data.history?.[scannerHistoryPairKey(row)]?.[hours];
   if (!total || total.status === "pending") return "pending";
   if (total.status !== "ready" || total.hours !== hours || total.netPercent === null || !Number.isFinite(total.netPercent)

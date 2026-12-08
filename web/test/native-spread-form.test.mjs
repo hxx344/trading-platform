@@ -4,7 +4,7 @@ import {
   balanceCurrencyLabel, formatFundingRate, formatNativeMoney, formatNativePercent, formatNativePrice, formatNativeQty, hasOkxMarginMismatch,
   matchNativeSymbols, nativeFundingKey, nativeFundingPath,
   isPortfolioStale, makeNativeTicket, nativeAssetClassLabel, nativeMarginModeLabel, nativeOpportunity, nativePair, nativeReadState,
-  prefillNativeClose, prepareNativeSpreadImport, varScreenerNativeHref,
+  prefillNativeClose, prepareNativeSpreadImport, prepareVarNativeSpreadImport, varScreenerNativeHref,
 } from '../src/native-spread-form.ts';
 import { parseRoute } from '../src/route-parse.ts';
 
@@ -289,4 +289,59 @@ test('合约候选：前缀优先、包含其次，超出上限时报告总数',
   assert.deepEqual(matchNativeSymbols(symbols, ' bt '), { items: ['BTCUSDT', 'BTTUSDT', 'WBTCUSDT'], total: 3 });
   assert.deepEqual(matchNativeSymbols(symbols, 'usdt', 2), { items: ['BTCUSDT', 'ETHUSDT'], total: 5 });
   assert.deepEqual(matchNativeSymbols(symbols, 'DOGE'), { items: [], total: 0 });
+});
+
+test('prepareVarNativeSpreadImport 支持含 Variational 的资金费行并严格保留方向与白名单', () => {
+  const makeVarMeta = (patch = {}) => ({
+    varItem: {
+      symbol: 'KAITO',
+      category: 'crypto',
+      contractType: 'perpetual',
+      marketStatus: 'open',
+      quoteStale: false,
+      ...(patch.varItem ?? {}),
+    },
+    varSide: patch.varSide ?? 'long',
+    extVenue: patch.extVenue ?? 'binance',
+    extSymbol: patch.extSymbol ?? 'KAITOUSDT',
+    extQuote: patch.extQuote ?? quote('binance', 'KAITOUSDT', { base: 'KAITO' }),
+    restAt: patch.restAt !== undefined ? patch.restAt : NOW - 5_000,
+    restStaleAfterMs: patch.restStaleAfterMs ?? 180_000,
+  });
+
+  const resLong = prepareVarNativeSpreadImport(makeVarMeta(), { connected: true, now: NOW });
+  assert.equal(resLong.reason, null);
+  assert.equal(resLong.href, '#/native-spread/KAITOUSDT/variational/binance');
+  assert.deepEqual(parseRoute(resLong.href), { page: 'native-spread', pair: { symbol: 'KAITOUSDT', longVenue: 'variational', shortVenue: 'binance' } });
+
+  const resShort = prepareVarNativeSpreadImport(makeVarMeta({
+    varSide: 'short',
+    extVenue: 'okx',
+    extSymbol: 'KAITO-USDT-SWAP',
+    extQuote: quote('okx', 'KAITO-USDT-SWAP', { base: 'KAITO' }),
+  }), { connected: true, now: NOW });
+  assert.equal(resShort.reason, null);
+  assert.equal(resShort.href, '#/native-spread/KAITOUSDT/okx/variational');
+
+  const resEq = prepareVarNativeSpreadImport(makeVarMeta({
+    varItem: { symbol: 'NVDA', category: 'equity' },
+    varSide: 'long',
+    extVenue: 'entropy',
+    extSymbol: 'io:NVDA',
+    extQuote: quote('entropy', 'io:NVDA', { base: 'EQUITY:NVDA', quoteCurrency: 'USDC', assetClass: 'equity' }),
+  }), { connected: true, now: NOW });
+  assert.equal(resEq.reason, null);
+  assert.equal(resEq.href, '#/native-spread/NVDAUSDT/variational/hyperliquid');
+
+  assert.match(prepareVarNativeSpreadImport(makeVarMeta(), { connected: false, now: NOW }).reason, /未配置/);
+  assert.match(prepareVarNativeSpreadImport(makeVarMeta({ extVenue: 'gate', extSymbol: 'KAITO_USDT', extQuote: quote('gate', 'KAITO_USDT', { base: 'KAITO' }) }), { connected: true, now: NOW }).reason, /原生跨所/);
+  assert.match(prepareVarNativeSpreadImport(makeVarMeta({ varItem: { marketStatus: 'closed' } }), { connected: true, now: NOW }).reason, /休市/);
+  assert.match(prepareVarNativeSpreadImport(makeVarMeta({ varItem: { quoteStale: true } }), { connected: true, now: NOW }).reason, /过期/);
+  assert.match(prepareVarNativeSpreadImport(makeVarMeta({ restAt: NOW - 300_000 }), { connected: true, now: NOW }).reason, /过期/);
+  assert.match(prepareVarNativeSpreadImport(makeVarMeta({ extQuote: quote('binance', 'KAITOUSDT', { base: 'KAITO', delisting: true }) }), { connected: true, now: NOW }).reason, /下架/);
+  assert.ok(prepareVarNativeSpreadImport(makeVarMeta({ varItem: { symbol: 'PEPE' }, extVenue: 'hyperliquid', extSymbol: 'kPEPE', extQuote: quote('hyperliquid', 'kPEPE', { base: 'PEPE', quoteCurrency: 'USDC' }) }), { connected: true, now: NOW }).reason);
+  assert.ok(prepareVarNativeSpreadImport(makeVarMeta({ varItem: { symbol: 'FAKEEQ', category: 'equity' }, extSymbol: 'FAKEEQUSDT', extQuote: quote('binance', 'FAKEEQUSDT', { base: 'EQUITY:FAKEEQ', assetClass: 'equity' }) }), { connected: true, now: NOW }).reason);
+  assert.ok(prepareVarNativeSpreadImport(makeVarMeta({ varItem: { symbol: 'BRK.B', category: 'equity' }, extSymbol: 'BRK.BUSDT', extQuote: quote('binance', 'BRK.BUSDT', { base: 'EQUITY:BRK.B', assetClass: 'equity' }) }), { connected: true, now: NOW }).reason);
+  assert.ok(prepareVarNativeSpreadImport(makeVarMeta({ varItem: { symbol: 'NVDA', category: 'equity' }, extVenue: 'hyperliquid', extSymbol: 'NVDA', extQuote: quote('hyperliquid', 'NVDA', { base: 'EQUITY:NVDA', quoteCurrency: 'USDC', assetClass: 'equity' }) }), { connected: true, now: NOW }).reason);
+  assert.match(prepareVarNativeSpreadImport(makeVarMeta({ extQuote: quote('binance', 'KAITOUSDT', { base: 'KAITO', fundingRate: null, fundingAt: null }) }), { connected: true, now: NOW }).reason, /资金费/);
 });

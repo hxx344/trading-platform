@@ -1321,3 +1321,13 @@ Bitget 只有 BTC、ETH、SOL 三个合约走 WebSocket，其余合约靠每 5 �
 批量快照现在同时读取 `current-fund-rate`（不带 `symbol`，一次返回该产品全部合约的 `nextUpdate` 与 `fundingRateInterval`），用它补上下次结算时间，周期也以它为准（合约目录的 `fundInterval` 只在它缺失时使用）。结算时间表每分钟重读一次，表内最早的结算时间已过时每次快照都重读，直到交易所给出新一期。已过的结算时间不写入报价。该接口失败时沿用上一份结算时间表，盘口与费率照常更新。
 
 只多一个公开只读请求，不碰凭据、下单与数据库。回滚到 `v0.206.0` 不需要改配置。[实现](../src/vendor/perpetual-exchanges.mjs) · [测试](../test/perpetual/bitget-funding-schedule.test.mjs)
+
+## 合约价差「资金费套利」可选并入 Variational 与资费稳定性（R2）
+
+在保留独立 `#/var-screener`（OI + 三档点差双低筛选与原生目录投影）的前提下，合约价差页的「资金费套利」模式（`view === "rank" && filters.sortBy === "funding"`）在 `modules.varScreener === true` 时提供「含 Variational」可选开关（默认关闭，偏好持久化于 `tp:perpetual-var-funding:v1`）：
+
+- **纯前端按需合成（零后端/IPC/SQLite/配置改动）**：仅在开启时轮询 `/api/var-screener`（20 秒）与 `/api/var-screener/funding-stats?window=24h|3d|7d`（60 秒，主表优先不抢首屏）；价差模式与关闭开关时零额外请求。
+- **命名空间与口径**：严格复用 1:1 加密缩放归一（兼容 `1000PEPE`/`kPEPE`）与已核对 1:1 股票/ETF（`EQUITY:<SYM>`），排除商品/指数/其他/Swap/休市/过期/下架合约；Variational 无实时盘口 WS，不伪造买卖一档，`spreadPercent = NaN`、`netSpreadPercent = null`，默认 `spread.min="0"` 在开启时自动清除（用户自定义范围则展示提示与一键清除）；资金费率跨币（USDC 对 USDT 等稳定币）自动放行并标「跨币结算」。
+- **稳定性、点差回本与详情曲线**：支持 `24h`/`3d`/`7d` 稳定度窗口、`全部/样本充足/较稳+/仅高稳` 筛选、「仅看含 Var」开关与 `fundingStability` 表头排序（按当前行方向对齐 `orientedMeanDiffAnn`/`orientedMeanDiff8hPct`，识别「历史反向」「已反转」，非 Var 行与缺稳定度行升降序均置底）；正费差方向展示 Var 点差回本（吃单口径）；点击/展开 Var 行显示 Variational 统计卡、点差回本/稳定度拆解及复用的 15 分钟桶 `SvgPlot` 历史曲线，提供方向保留的「原生套利」跳转。
+- **后端 400 隔离**：`partitionMetricPairsForBackend` 彻底剥离 `variational:*` 防止污染 `/api/monitor/perpetual/{quality,funding-history,metrics,scanner-data}`，按需用未下架的 11 所真实报价水合辅助腿（单所外所标 `unsupported`）；`PerpetualChart` 直接拦截 `variational:` 链接。
+- **审查与回滚**：[审查记录](reviews/2026-12-09-perpetual-var-funding.md) · 纯前端变更无配置或数据库迁移，回滚至 `v0.226.0`（`sudo bash install.sh --version v0.226.0`）。

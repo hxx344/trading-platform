@@ -139,7 +139,8 @@ function PerpetualChart({ selection, snapshot, active, now, onSelectionChange, o
   const pairs = useMemo(() => [pair], [pair]);
   const quotes = useMemo(() => [selection.longKey, selection.shortKey].map(key => snapshot?.quotes.find(quote => keyOf(quote) === key && quote.base === selection.base)), [snapshot, selection.longKey, selection.shortKey, selection.base]);
   const [longQuote, shortQuote] = quotes;
-  const usable = Boolean(longQuote && shortQuote && longQuote.comparable !== false && shortQuote.comparable !== false && longQuote.historyIdentity !== null && shortQuote.historyIdentity !== null);
+  const hasVariational = selection.longKey.startsWith('variational:') || selection.shortKey.startsWith('variational:');
+  const usable = Boolean(!hasVariational && longQuote && shortQuote && longQuote.comparable !== false && shortQuote.comparable !== false && longQuote.historyIdentity !== null && shortQuote.historyIdentity !== null);
   const funding = usePerpetualFundingHistory(pairs, active && usable, onExpired);
   const prices = usePerpetualPriceHistory(usable ? pair : null, selection.days, active && usable, onExpired, longQuote?.historyIdentity, shortQuote?.historyIdentity);
   const clock = now > 0 ? now : snapshot?.generatedAt ?? 0;
@@ -215,7 +216,7 @@ function PerpetualChart({ selection, snapshot, active, now, onSelectionChange, o
     <div className="perp-chart-actions"><button type="button" onClick={onBack}><ArrowLeft size={16}/>返回机会</button><div><button type="button" onClick={() => onSelectionChange({ ...selection, longKey: selection.shortKey, shortKey: selection.longKey })}><ArrowLeftRight size={16}/>交换多空</button><button type="button" onClick={() => void copy()}><Copy size={15}/>复制链接</button></div></div>
     <header className="perp-chart-heading"><div><span>{selection.base} · 永续合约</span><h3 id="perpetual-chart-heading" tabIndex={-1}>创建价差图表</h3></div><p>历史收盘价与真实结算 · 北京时间</p></header>
     {copied.key === selectionKey ? <p role="status" className="perp-chart-copy-status">{copied.message}</p> : null}
-    {!usable ? <p role="status" className="perp-chart-warning">{snapshot ? '当前目录中缺少所选合约或该合约不可比较。已保留组合名称与已有历史，暂停发起新读取。' : '正在读取所选合约目录…'}</p> : null}
+    {!usable ? <p role="status" className="perp-chart-warning">{hasVariational ? 'Variational 无公开小时成交价与历史已结算接口，不适用本图表；请返回「资金费套利」展开该组合查看 15 分钟桶历史资金费走势。' : snapshot ? '当前目录中缺少所选合约或该合约不可比较。已保留组合名称与已有历史，暂停发起新读取。' : '正在读取所选合约目录…'}</p> : null}
     {connectionError ? <p role="status" className="perp-chart-warning">{connectionError} · 已取得的历史继续保留。</p> : null}
     <div className="perp-chart-direction"><QuoteBrief quote={longQuote} contract={selection.longKey} side="long" name={names[0]} now={clock} staleAfter={snapshot?.staleAfterMs ?? 30000}/><QuoteBrief quote={shortQuote} contract={selection.shortKey} side="short" name={names[1]} now={clock} staleAfter={snapshot?.staleAfterMs ?? 30000}/></div>
     <div className="perp-chart-windows" aria-label="资金费稳定度窗口">{analyses.map(item => <button type="button" key={item.days} aria-label={`查看 ${item.days} 天资金费稳定度`} aria-pressed={selection.days === item.days} onClick={() => onSelectionChange({ ...selection, days: item.days })}>

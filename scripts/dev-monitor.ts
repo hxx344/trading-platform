@@ -27,8 +27,11 @@ import { createNativeRules } from '../src/native-spread/rules.ts';
 import { createNativeSpreadFunding } from '../src/native-spread/funding.ts';
 import { nativeSpreadHttp } from '../src/native-spread/module-http.ts';
 import { nativeSpreadExecution } from '../src/service/executor-capabilities.ts';
+import { createVarScreenerModule, varScreenerHttp } from '../src/service/var-screener.ts';
+import { fakeVarScreener, seedFakeFundingHistory } from '../test/var-screener-fake.ts';
+import { FUNDING_HISTORY_STEP_MS, bucketFloor, openVarFundingStore } from '../src/var-screener/funding-store.ts';
 
-const { values } = parseArgs({ options: { port: { type: 'string', default: '4731' }, 'seed-native': { type: 'boolean', default: false } } });
+const { values } = parseArgs({ options: { port: { type: 'string', default: '4731' }, 'seed-native': { type: 'boolean', default: false }, 'with-var-screener': { type: 'boolean', default: false } } });
 const port = Number(values.port);
 if (!Number.isInteger(port) || port < 1 || port > 65_535) throw new Error('--port 无效');
 const app = loadWebApp();
@@ -109,18 +112,69 @@ const nativeFunding = createNativeSpreadFunding({
   variationalFetch: (async () => fundingJson({ predicted_funding_rate: 0.1752, funding_interval_s: 3600 })) as never,
 });
 const monitorPage = monitorViews(monitor);
+const screener = values['with-var-screener'] ? (() => {
+  seedFakeFundingHistory(dir);
+  // 补充 ETH 历史桶（与替身合约价差重叠），方便在「合约价差 → 资金费套利 → 含 Variational」直接验收高稳/较稳/反向与曲线。
+  const fundingStore = openVarFundingStore({ dir, now: Date.now, log: () => {} });
+  try {
+    const latest = bucketFloor(Date.now()) - FUNDING_HISTORY_STEP_MS;
+    const totalBuckets = 96 * 4;
+    for (let i = totalBuckets - 1; i >= 0; i--) {
+      const at = latest - i * FUNDING_HISTORY_STEP_MS;
+      const step = totalBuckets - 1 - i;
+      fundingStore.record([
+        {
+          symbol: 'ETH',
+          venue: 'binance',
+          varAnn: 0.085 + Math.sin(step / 12) * 0.008,
+          extAnn: 0.24 + Math.cos(step / 10) * 0.012,
+          varSpreadBaseBps: 1.4,
+          varSpread1kBps: 1.8,
+          varSpread100kBps: 5.5,
+          extSpreadBps: 0.6,
+          extTakerFeeBps: 5,
+        },
+        {
+          symbol: 'ETH',
+          venue: 'bybit',
+          varAnn: 0.085 + Math.sin(step / 7) * 0.015,
+          extAnn: step === 320 ? 0.05 : 0.19 + Math.cos(step / 8) * 0.02,
+          varSpreadBaseBps: 1.4,
+          varSpread1kBps: 1.8,
+          varSpread100kBps: 5.5,
+          extSpreadBps: 0.8,
+          extTakerFeeBps: 5.5,
+        },
+      ], at);
+    }
+  } finally {
+    fundingStore.close();
+  }
+  return createVarScreenerModule(fakeVarScreener(), dir);
+})() : null;
 const run = runExecutor({
   executor, store, dir, port, app, passes: ['jobs'],
   ...demoHttp(executor, {
-    modules: [monitorHttp(monitorPage), newsHttp(() => newsViews(news)), nativeSpreadHttp(nativeSpreadExecution(executor), { funding: nativeFunding })], flags: { news: true },
+    modules: [
+      monitorHttp(monitorPage),
+      newsHttp(() => newsViews(news)),
+      nativeSpreadHttp(nativeSpreadExecution(executor), { funding: nativeFunding }),
+      ...(screener ? [varScreenerHttp(() => screener.views)] : []),
+    ],
+    flags: { news: true, ...(screener ? { varScreener: true } : {}) },
     monitor: () => monitorScopes(monitorPage.state()),
     views: {
       feishuAlerts: { view: () => alertSettings.view(), save: body => alertSettings.save(body) },
       status: () => ({ monitor: { available: true, error: null, ...monitorStatus(monitor) } }),
     },
   }),
-  startedMessage: `行情监控预览（替身行情）已启动，数据目录 ${dir}`,
-  background: context => [executor.nativeLoop(context), ...monitorLoops(monitor, context), newsLoop(news, fakeNews(), context)],
+  startedMessage: `行情监控预览（替身行情${screener ? ' + Variational 标的筛选' : ''}）已启动，数据目录 ${dir}`,
+  background: context => [
+    executor.nativeLoop(context),
+    ...monitorLoops(monitor, context),
+    newsLoop(news, fakeNews(), context),
+    ...(screener ? [screener.run(context)] : []),
+  ],
   onStopping: () => stopMonitor(monitor),
   onStopped: async () => { await settleMonitor(monitor); closeMonitor(monitor); alertSettings.close(); },
 });

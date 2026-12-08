@@ -6,7 +6,7 @@ import { isDynamicNativeSymbol, isNativeBase, isNativeSymbol, knownEquityTickerO
 import { canonicalBase } from '../../src/vendor/asset-identity.mjs';
 import { normalizedFunding8h, quoteIsFresh, quotePrice, type PerpetualSpread } from '../../src/vendor/perpetual-spreads.ts';
 import type { PerpetualPriceMode, PerpetualQuote } from '../../src/vendor/perpetual-types.ts';
-import type { ExternalVenueFunding, VarStatsListing } from '../../src/var-screener/model.ts';
+import type { ExternalVenueFunding, VarScreenerItem, VarStatsListing } from '../../src/var-screener/model.ts';
 
 export const VENUE_SETTLE: Record<Venue, 'USDT' | 'USDC'> = VENUE_SETTLE_ASSET;
 
@@ -141,6 +141,60 @@ export function varScreenerNativeHref(
     }
   }
   return `#/native-spread/${symbol}/${longVenue}/${shortVenue}`;
+}
+
+export interface VarNativeSpreadImportMeta {
+  varItem: Pick<VarScreenerItem, 'symbol' | 'category' | 'contractType' | 'marketStatus' | 'quoteStale'>;
+  varSide: 'long' | 'short';
+  extVenue: string;
+  extSymbol: string;
+  extQuote: PerpetualQuote;
+  restAt: number | null;
+  restStaleAfterMs: number;
+}
+
+/** 合约价差资金费模式中含 Variational 组合的「原生套利」跳转校验（保留行内既有做多/做空方向）。 */
+export function prepareVarNativeSpreadImport(
+  meta: VarNativeSpreadImportMeta,
+  options: Pick<NativeSpreadImportOptions, 'connected' | 'now'>,
+): NativeSpreadImportResult {
+  const unavailable = (reason: string): NativeSpreadImportResult => ({ pair: null, href: null, reason });
+  if (!options.connected) return unavailable('未配置原生执行账户');
+  const { varItem, varSide, extVenue, extSymbol, extQuote, restAt, restStaleAfterMs } = meta;
+  if (varItem.contractType !== 'perpetual') return unavailable('Var 非永续合约暂不支持');
+  if (varItem.marketStatus === 'closed') return unavailable('Var 标的当前休市');
+  if (varItem.quoteStale || restAt === null || !Number.isFinite(restAt) || restAt > options.now + 5_000 || options.now - restAt > restStaleAfterMs) {
+    return unavailable('Var 统计已过期，请刷新');
+  }
+  const isCrypto = varItem.category === 'crypto';
+  const isVerifiedEquity = (varItem.category === 'equity' || varItem.category === 'etf') && knownEquityTickerOf(varItem.symbol) === varItem.symbol;
+  if (!isCrypto && !isVerifiedEquity) return unavailable('仅支持 1:1 加密或已核对股票/ETF');
+  if (varItem.symbol.length > 16) return unavailable('不在原生永续范围');
+  const symbol = `${varItem.symbol}USDT`;
+  if (!isNativeSymbol(symbol)) return unavailable('不在原生永续范围');
+
+  const peer = extVenue === 'entropy' ? (isVerifiedEquity ? 'hyperliquid' : null) : extVenue;
+  if (peer === null || !(SCREENER_PEER_VENUES as readonly string[]).includes(peer)) {
+    return unavailable('外所暂不支持 Var 原生跨所');
+  }
+  if (extQuote.delisting === true || (typeof extQuote.delistingAt === 'number' && Number.isFinite(extQuote.delistingAt) && extQuote.delistingAt > 0)) {
+    return unavailable('外所合约已公告下架');
+  }
+  if (extSymbol !== nativeVenueSymbol(peer as ScreenerPeerVenue, varItem.symbol)) {
+    return unavailable('外所合约代码与原生不匹配');
+  }
+  if (isVerifiedEquity && verifiedEquityBase(extVenue, extSymbol) !== varItem.symbol) {
+    return unavailable('股票/ETF 合约未通过 1:1 核对');
+  }
+  if (normalizedFunding8h(extQuote, options.now) === null) {
+    return unavailable('外所资金费资料不完整');
+  }
+
+  const longVenue: Venue = varSide === 'long' ? 'variational' : (peer as ScreenerPeerVenue);
+  const shortVenue: Venue = varSide === 'short' ? 'variational' : (peer as ScreenerPeerVenue);
+  const pair = nativePair(symbol, longVenue, shortVenue);
+  if (!pair) return unavailable('组合暂不支持原生跨所');
+  return { pair, href: nativeSpreadHref(pair), reason: null };
 }
 
 export interface NativeForm extends NativePair {

@@ -82,6 +82,7 @@ export type {
   VarScreenerFilters,
   VarScreenerFundingStatsView,
   VarScreenerHistoryView,
+  VarScreenerItem,
   VarScreenerResult,
   VarScreenerRow,
   VarScreenerView,
@@ -680,4 +681,52 @@ const ADVANCED_FILTER_KEYS = [
 /** 折叠在「更多筛选」里且偏离默认值的条件数，折叠时也要让用户看到有隐藏条件在生效。 */
 export function advancedFilterCount(filters: VarScreenerFilters): number {
   return ADVANCED_FILTER_KEYS.filter(key => filters[key] !== DEFAULT_VAR_SCREENER_FILTERS[key]).length;
+}
+
+const HISTORY_GAP_BREAK_MS = 30 * 60_000;
+
+export interface VarHistoryPlotRow {
+  time: number;
+  varPct: number | null;
+  extPct: number | null;
+  diffPct: number | null;
+  point?: FundingHistoryPoint;
+}
+
+/** 构造 Var/外所历史资金费折线序列；diffSign=-1 用于空 Var/多外所行翻转净费差曲线符号，而不改动两腿原费率。 */
+export function buildVarFundingPlotSeries(points: readonly FundingHistoryPoint[], sign: 1 | -1 = 1): {
+  rows: VarHistoryPlotRow[];
+  hoverRows: VarHistoryPlotRow[];
+  xDomain: [number, number];
+  yDomain: [number, number];
+  yTicks: number[];
+} | null {
+  if (points.length === 0) return null;
+  const rows: VarHistoryPlotRow[] = [];
+  const hoverRows: VarHistoryPlotRow[] = [];
+  let minVal = 0;
+  let maxVal = 0;
+  for (let i = 0; i < points.length; i++) {
+    const p = points[i]!;
+    if (i > 0 && p.at - points[i - 1]!.at > HISTORY_GAP_BREAK_MS) {
+      rows.push({ time: points[i - 1]!.at + 1, varPct: null, extPct: null, diffPct: null });
+    }
+    const varPct = p.varAnn * 100;
+    const extPct = p.extAnn * 100;
+    const diffPct = p.diffAnn * sign * 100;
+    minVal = Math.min(minVal, varPct, extPct, diffPct);
+    maxVal = Math.max(maxVal, varPct, extPct, diffPct);
+    const row: VarHistoryPlotRow = { time: p.at, varPct, extPct, diffPct, point: p };
+    rows.push(row);
+    hoverRows.push(row);
+  }
+  const span = Math.max(10, maxVal - minVal);
+  const pad = span * 0.14;
+  const yMin = minVal - pad;
+  const yMax = maxVal + pad;
+  const yTicks = Array.from({ length: 5 }, (_, idx) => yMin + ((yMax - yMin) * idx) / 4);
+  const firstAt = points[0]!.at;
+  const lastAt = points[points.length - 1]!.at;
+  const xDomain: [number, number] = firstAt === lastAt ? [firstAt - 900_000, lastAt + 900_000] : [firstAt, lastAt];
+  return { rows, hoverRows, xDomain, yDomain: [yMin, yMax], yTicks };
 }

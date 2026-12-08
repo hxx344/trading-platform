@@ -12,7 +12,7 @@ import { normalizedFunding8h } from '../../src/vendor/perpetual-spreads.ts';
 const dateFormat = new Intl.DateTimeFormat("zh-CN", { timeZone: "Asia/Shanghai", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false });
 export const scannerPercent = (value: number | null, digits = 4) => value === null || !Number.isFinite(value) ? "—" : `${value > 0 ? "+" : value < 0 ? "−" : ""}${Math.abs(value).toFixed(digits)}%`;
 export const scannerPolarity = (value: number | null) => value !== null && value > 0 ? "positive" : value !== null && value < 0 ? "negative" : "";
-const exchangeMarks: Record<string, string> = { binance: "B", bybit: "By", okx: "OK", bitget: "Bg", gate: "G", kraken: "Kr", lighter: "L", "rh-lighter": "RH", hyperliquid: "H", aster: "A", entropy: "E" };
+const exchangeMarks: Record<string, string> = { binance: "B", bybit: "By", okx: "OK", bitget: "Bg", gate: "G", kraken: "Kr", lighter: "L", "rh-lighter": "RH", hyperliquid: "H", aster: "A", entropy: "E", variational: "V" };
 
 export function ScannerMenu({ label, children, className = "" }: { label: string; children: ReactNode; className?: string }) {
   return <details name="perpetual-scanner-menu" className={`scanner-menu ${className}`} onKeyDown={event => {
@@ -31,16 +31,22 @@ export function ScannerLeg({ quote, name, side, now }: { quote: PerpetualQuote; 
   </div>;
 }
 
-export function ScannerFundingRate({ quote, now }: { quote: PerpetualQuote; now: number }) {
+export function ScannerFundingRate({ quote, now, inferredInterval = false }: { quote: PerpetualQuote; now: number; inferredInterval?: boolean }) {
   const valid = normalizedFunding8h(quote, now) !== null;
   const rate = valid ? quote.fundingRate! * 100 : null;
   const next = quote.nextFundingAt;
   const remaining = next && Number.isFinite(next) && next > now ? Math.ceil((next - now) / 60_000) : null;
   const until = remaining === null ? "待更新" : remaining >= 60 ? `${Math.floor(remaining / 60)}h${String(remaining % 60).padStart(2, "0")}m` : `${remaining}m`;
+  const isVar = quote.exchange === "variational";
+  const rateTitle = valid
+    ? isVar
+      ? inferredInterval ? "Variational 年化资金费按 8h 折算（原始周期缺失）" : "Variational 当前资金费率（由年化费率与结算周期折算）"
+      : "当前资金费率，按交易所原周期"
+    : "资金费缺失或超过 5 分钟未更新";
   return <div className="scanner-funding-rate">
-    <span className={`scanner-value ${scannerPolarity(rate)}`} title={valid ? "当前资金费率，按交易所原周期" : "资金费缺失或超过 5 分钟未更新"}>{scannerPercent(rate)}</span>
-    <small>{quote.fundingIntervalHours && Number.isFinite(quote.fundingIntervalHours) ? `${quote.fundingIntervalHours}h` : "—"}</small>
-    <time dateTime={remaining === null ? undefined : new Date(next!).toISOString()} title={remaining === null ? "下次结算时间待更新" : `下次结算 ${dateFormat.format(next!)} 北京时间`}>{until}</time>
+    <span className={`scanner-value ${scannerPolarity(rate)}`} title={rateTitle}>{scannerPercent(rate)}</span>
+    <small>{quote.fundingIntervalHours && Number.isFinite(quote.fundingIntervalHours) ? `${quote.fundingIntervalHours}h${inferredInterval ? "*" : ""}` : "—"}</small>
+    <time dateTime={remaining === null ? undefined : new Date(next!).toISOString()} title={remaining === null ? (isVar ? "Variational 公开统计不提供下次结算倒计时" : "下次结算时间待更新") : `下次结算 ${dateFormat.format(next!)} 北京时间`}>{until}</time>
   </div>;
 }
 

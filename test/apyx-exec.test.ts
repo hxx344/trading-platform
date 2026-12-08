@@ -767,7 +767,7 @@ test('实盘同秒重启遇到相同 UID 保留原单，下一秒正常挂单；
 test('CoW 终局盈余停机事务后断电，重启补撤原账户买单并保留已送达和在途作废', async t => {
   for (const vaultMode of [false, true]) await t.test(vaultMode ? 'Vault' : 'EOA', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'apyx-cow-halt-cancel-'));
-    const now = 1_800_000_000_000;
+    let now = 1_800_000_000_000;
     const world = await createVmVaultWorld({ ownerAddr: OTHER_ADDR, operatorAddr: TEST_ADDR, nowSec: now / 1000, deferReceipts: true });
     const eoaChain = { filledAmounts: new Map<string, bigint>(), trades: [] as ReturnType<typeof tradeLog>[], blockTime: () => now / 1000 };
     let loseBroadcastReply = vaultMode;
@@ -832,16 +832,19 @@ test('CoW 终局盈余停机事务后断电，重启补撤原账户买单并保�
       assert.equal(engine.store.getRuntimeIntentRaw(), null);
       for (const peer of [a, b]) assert.equal(engine.store.getCowOrder(peer.orderUid)?.status, 'canceling');
       assert.equal(cow.canceledBatches.length + world.broadcastVaultCalls.length, 0);
-      let failedUid: string | null = b.orderUid;
+      let failEoa = true;
+      const eoaAttempts: string[][] = [];
       const cancel = cow.client.cancelOrders;
       cow.client.cancelOrders = async (request, signal) => {
-        if (failedUid && request.orderUids.includes(failedUid)) throw new Error('撤单暂未送达');
+        eoaAttempts.push([...request.orderUids].sort());
+        if (failEoa) throw new Error('撤单暂未送达');
         return cancel(request, signal);
       };
       await reboot();
       if (vaultMode) {
         const [pending] = engine.store.listPendingVaultTxs(owner);
         assert.equal(pending?.kind, 'invalidate_orders');
+        assert.deepEqual(pending?.orderUids.toSorted(), [a.orderUid, b.orderUid].sort());
         assert.equal(world.broadcastVaultCalls.length, 1);
         assert.equal(engine.store.getCowOrder(pending!.orderUids[0]!)?.cancelRequestedAt, null);
         historyUnavailable = true;
@@ -850,22 +853,28 @@ test('CoW 终局盈余停机事务后断电，重启补撤原账户买单并保�
         assert.equal(world.broadcastVaultCalls.length, 1);
         await world.minePending();
         await reboot();
-        assert.equal(new Set(world.broadcastVaultCalls.map(tx => tx.txHash)).size, 2, '订单簿历史不可用时仍能按已持久化 UID 作废');
+        assert.equal(new Set(world.broadcastVaultCalls.map(tx => tx.txHash)).size, 1);
         historyUnavailable = false;
         await world.minePending();
         await reboot();
-        assert.equal(new Set(world.broadcastVaultCalls.map(tx => tx.txHash)).size, 2);
+        assert.equal(new Set(world.broadcastVaultCalls.map(tx => tx.txHash)).size, 1);
         assert.ok(world.broadcastVaultCalls.every(tx => tx.fn === 'invalidateOrders'));
         for (const peer of [a, b]) assert.equal(engine.store.getCowOrder(peer.orderUid)?.status, 'canceled');
       } else {
-        assert.deepEqual(cow.canceledBatches.flat(), [a.orderUid]);
+        const batch = [a.orderUid, b.orderUid].sort();
+        assert.deepEqual(eoaAttempts, [batch]);
+        assert.equal(cow.canceledBatches.length, 0);
         assert.equal(engine.store.getCowOrder(b.orderUid)?.cancelRequestedAt, null);
-        failedUid = null;
+        failEoa = false;
         await reboot();
-        assert.deepEqual(cow.canceledBatches.flat(), [a.orderUid, b.orderUid]);
+        assert.deepEqual(eoaAttempts, [batch], '重开数据库也遵守上次失败的退避');
+        now += 10_000;
+        await reboot();
+        assert.deepEqual(cow.canceledBatches.flat().sort(), batch);
+        assert.deepEqual(eoaAttempts, [batch, batch]);
       }
       await reboot();
-      assert.equal(cow.canceledBatches.length + new Set(world.broadcastVaultCalls.map(tx => tx.txHash)).size, 2);
+      assert.equal(cow.canceledBatches.length + new Set(world.broadcastVaultCalls.map(tx => tx.txHash)).size, 1);
       for (const other of [foreign, otherWallet]) {
         assert.equal(engine.store.getCowOrder(other.uid)?.status, 'open');
         assert.equal(cow.orders.get(other.uid)?.status, 'open');
@@ -1317,13 +1326,30 @@ test('CoW 金库同一 FOK 重入后按最终到账恢复，原预对冲与未�
     { name: '按实际数量首次对冲', preHedged: false, crashAfterFinalize: false },
   ]) await t.test(name, async () => {
     const dir = mkdtempSync(join(tmpdir(), 'apyx-cow-final-surplus-'));
-    const now = 1_800_000_000_000;
-    const world = await createVmVaultWorld({ ownerAddr: OTHER_ADDR, operatorAddr: TEST_ADDR, nowSec: now / 1000, vaultVersion: 3 });
+    let now = 1_800_000_000_000;
+    const world = await createVmVaultWorld({ ownerAddr: OTHER_ADDR, operatorAddr: TEST_ADDR, nowSec: now / 1000, vaultVersion: 3, deferReceipts: true });
     let historyUnavailable = false;
     const cow = makeFakeCow({ failList: () => historyUnavailable });
+    const peerUids = new Set<string>();
+    let lookupFailures = 0, gasRefusals = 0, expensiveGas = preHedged;
+    const getOrder = cow.client.getOrder;
+    cow.client.getOrder = async (uid, signal) => {
+      if (peerUids.has(uid)) { lookupFailures++; throw new Error('CoW 单查 503'); }
+      return getOrder(uid, signal);
+    };
+    const rpc: RpcClient = { ...world.rpc, async batch(calls) {
+      const replies = await world.rpc.batch(calls);
+      return calls.map((call, i) => {
+        if (expensiveGas && call.method === 'eth_estimateGas') {
+          gasRefusals++;
+          return { ok: true, result: toQuantity(8_000_000n) };
+        }
+        return replies[i]!;
+      });
+    } };
     const bn = makeFakeBinance({ now: () => now, bid: '100', ask: '100.1', shortQty: '0' });
     const open = () => new ApyxExecEngine({ dataDir: dir, getMonitorSnapshot: () => makeSnapshot({ now }),
-      binance: bn.connector, binanceBinding: BINANCE_BINDING, cowClient: cow.client, createRpcClient: () => world.rpc,
+      binance: bn.connector, binanceBinding: BINANCE_BINDING, cowClient: cow.client, createRpcClient: () => rpc,
       now: () => now, sleep: async () => {}, log: () => {}, fetchImpl: async () => { throw new Error('离线测试'); } });
     let engine = open();
     try {
@@ -1342,16 +1368,17 @@ test('CoW 金库同一 FOK 重入后按最终到账恢复，原预对冲与未�
       const oldBook = { ...remote };
       fillCowReport(oldBook, oldReceived);
       cow.orders.set(remote.uid, oldBook);
-      const peerUids: string[] = [];
       const kyberHashes: string[] = [];
+      let expiringUid: string | undefined;
       if (preHedged) {
         const original = engine.store.getCowOrder(remote.uid)!;
-        // 同库九笔活单超过普通 bumpOrderEpoch 门槛。两个账户的 Kyber 买单仍使用该金库的同一协议 nonce。
-        for (let i = 1; i <= 9; i++) {
-          const peer = historicalCowOrder(world.vaultAddress, remote.validTo + i, BigInt(remote.sellAmount), minimum, false, TEST_PK);
+        // 51 笔剩 45 秒的活单必须分批；另有一笔在 Gas 恢复前过期。
+        for (let i = 0; i <= 51; i++) {
+          const peer = historicalCowOrder(world.vaultAddress, now / 1000 + (i === 0 ? 6 : 45), BigInt(remote.sellAmount) + BigInt(i), minimum, false, TEST_PK);
           cow.orders.set(peer.uid, peer);
-          engine.store.insertCowOrder({ ...original, orderUid: peer.uid, validTo: peer.validTo });
-          peerUids.push(peer.uid);
+          engine.store.insertCowOrder({ ...original, orderUid: peer.uid, validTo: peer.validTo, sellAmountRaw: peer.sellAmount });
+          peerUids.add(peer.uid);
+          if (i === 0) expiringUid = peer.uid;
         }
         kyberHashes.push(seedExecKyberOrder(engine.store, world.vaultAddress, 54001, now),
           seedExecKyberOrder(engine.store, world.vaultAddress, 54002, now, { binanceAccountKey: 'another-account' }));
@@ -1370,7 +1397,7 @@ test('CoW 金库同一 FOK 重入后按最终到账恢复，原预对冲与未�
         const proof = await readOnchainCowFilledAmount(world.rpc, remote.uid, {});
         assert.ok(engine.store.finalizeProvisionalBuyFill({ orderUid: remote.uid, executedSellRaw: proof.amount.toString(),
           executedBuyRaw: received, updatedAt: now, finalized: proof })?.haltReason);
-        assert.deepEqual(engine.store.listUidOnlyCowCancels().map(o => o.orderUid).sort(), peerUids.toSorted());
+        for (const uid of peerUids) assert.equal(engine.store.isUidOnlyCowCancel(uid), true);
         assert.equal(world.broadcastVaultCalls.length, 0);
         historyUnavailable = true;
       }
@@ -1381,7 +1408,6 @@ test('CoW 金库同一 FOK 重入后按最终到账恢复，原预对冲与未�
         engine = open();
         await engine.recoverOnBoot(new AbortController().signal);
       }
-      historyUnavailable = false;
       const order = engine.store.getCowOrder(remote.uid)!;
       assert.equal(order.status, 'filled');
       assert.equal(order.provisionalState, 'finalized');
@@ -1398,10 +1424,34 @@ test('CoW 金库同一 FOK 重入后按最终到账恢复，原预对冲与未�
       assert.equal(bn.placed.length, 1);
       if (preHedged) {
         assert.match(engine.store.getMeta('halt_reason') ?? '', /最终到账/);
-        const [tx] = engine.store.listRecentVaultTxs(2, world.vaultAddress);
-        assert.deepEqual(tx?.orderUids.toSorted(), peerUids.toSorted());
-        assert.deepEqual(world.broadcastVaultCalls.map(call => call.fn), ['invalidateOrders']);
+        if (!crashAfterFinalize) assert.equal(engine.stateView().bootRecovered, true);
+        assert.equal(gasRefusals, 1);
+        now += 1_000;
+        await engine.tick();
+        assert.equal(gasRefusals, 2, '首批失败只退避这 50 个 UID，余下的一批仍获尝试');
+        await engine.tick();
+        assert.equal(gasRefusals, 2, '快速重复 tick 不重试尚在退避的 UID');
+        assert.equal(world.broadcastVaultCalls.length, 0);
+        expensiveGas = false;
+        now += 11_000;
+        world.setTimestamp(now / 1000);
+        await engine.tick();
+        const [first] = engine.store.listPendingVaultTxs(world.vaultAddress);
+        assert.equal(first?.orderUids.length, 50);
+        await engine.tick();
+        assert.deepEqual(engine.store.listPendingVaultTxs(world.vaultAddress).map(tx => tx.txHash), [first!.txHash], '新批次不能同 nonce 替换前一批');
+        await world.minePending();
+        now += 10_000;
+        world.setTimestamp(now / 1000);
+        await engine.tick();
+        const txs = engine.store.listRecentVaultTxs(4, world.vaultAddress);
+        assert.deepEqual(txs.map(tx => tx.orderUids.length).sort((a, b) => a - b), [1, 50]);
+        assert.deepEqual(txs.flatMap(tx => tx.orderUids).sort(), [...peerUids].filter(uid => uid !== expiringUid).sort());
+        assert.ok(lookupFailures > 0);
+        assert.ok(world.broadcastVaultCalls.every(call => call.fn === 'invalidateOrders'));
+        await world.minePending();
       }
+      historyUnavailable = false;
       engine.close();
       engine = open();
       await engine.recoverOnBoot(new AbortController().signal);
@@ -1409,13 +1459,19 @@ test('CoW 金库同一 FOK 重入后按最终到账恢复，原预对冲与未�
       assert.equal(engine.store.getPosition(positionId)?.status, pos.status);
       assert.equal(engine.stateView().bootRecovered, true);
       if (preHedged) {
-        for (const uid of peerUids) assert.equal(engine.store.getCowOrder(uid)?.status, 'canceled');
+        for (const uid of peerUids) if (uid !== expiringUid) assert.equal(engine.store.getCowOrder(uid)?.status, 'canceled');
         for (const hash of kyberHashes) assert.equal(engine.store.getKyberOrder(hash)?.status, 'open');
         const vault = await world.getVaultStateView();
         assert.equal(vault.orderEpoch, 1n);
         assert.equal(vault.protocolNonce, 0n);
         assert.equal(vault.paused, false);
-        assert.deepEqual(world.broadcastVaultCalls.map(call => call.fn), ['invalidateOrders']);
+        now += 70_000;
+        world.setTimestamp(now / 1000);
+        world.advanceBlock();
+        for (let poll = 0; poll < 3; poll++) await engine.tick();
+        assert.equal(engine.store.getCowOrder(expiringUid!)?.status, 'expired', '单查持续失败时，已过期 UID 按最终链零成交归档');
+        assert.ok(world.broadcastVaultCalls.every(call => call.fn === 'invalidateOrders'));
+        assert.equal(new Set(world.broadcastVaultCalls.map(call => call.txHash)).size, 2);
       }
     } finally {
       engine.close();

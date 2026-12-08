@@ -218,6 +218,7 @@ type CowOrderEvidence = CowFinalizedFill & { walletEpoch: number };
 const MAX_CONSECUTIVE_COW_ERRORS = 3;
 const MAX_EXPIRED_COW_LOOKUP_RETRIES = 3;
 const COW_API_FREEZE_MS = 60_000;
+const COW_UID_CANCEL_RETRY_MS = 10_000;
 const COW_GET_ORDER_CONCURRENCY = 4;
 const COW_QUOTE_TIMEOUT_MS = 2_500;
 const RUNTIME_INTENT_HEARTBEAT_MS = 60_000;
@@ -830,6 +831,7 @@ export class ApyxExecEngine {
   private walletPollAppliedSeq = 0;
   private lastVaultCancelFailAt = 0;
   private lastVaultCancelFailEthWei: string | null = null;
+  private uidCancelDispatch: Promise<void> | null = null;
   private lastVaultRejectRefreshAt = 0;
   private lastCowSignAlertAt = 0;
   private unverifiedLiveBuyFills: { walletEpoch: number; fills: UnverifiedLiveBuyFill[] } | null = null;
@@ -3246,6 +3248,7 @@ export class ApyxExecEngine {
       throwOnError?: boolean;
       urgentGas?: boolean;
       allowAfterTipReceipt?: boolean;
+      scopedCowCancel?: boolean;
     },
   ): Promise<{ tx: ApyxVaultTxRecord | null; broadcastOutcome?: 'sent' | 'unknown' | 'rejected'; error?: string; errorCode?: string }> {
     return this.enqueueVaultTxWork(async () => {
@@ -3318,7 +3321,7 @@ export class ApyxExecEngine {
               : (bypass.latestNonce !== null && targetNonceGroup !== undefined && bypass.latestNonce <= BigInt(targetRbfNonce));
             const rbfNoTipReceipt = !(targetNonceGroup?.hasAnyTipReceipt) && !(targetNonceGroup?.hasCandidateReceipt);
             if (
-              rbfEligibleAction
+              rbfEligibleAction && !options.scopedCowCancel
               && allSameOpAndVault
               && targetRbfNonce >= 0
               && allLowerNoncesBypassed
@@ -3421,6 +3424,14 @@ export class ApyxExecEngine {
         );
         if (this.vaultAddress() !== vaultAddr || this.operatorAddress() !== opAddr || options.signal.aborted) {
           throw new ContractError(409, 'wallet_changed', '原 Vault、Operator 或运行状态已变化');
+        }
+        if (options.scopedCowCancel && action.kind === 'invalidate_orders') {
+          const nowSec = Math.floor(this.now() / 1000);
+          const pending = this.pendingVaultCancelUids(vaultAddr);
+          if (pending === null || action.orderUids.some(uid => {
+            const row = this.store.getCowOrder(uid);
+            return !row || row.status !== 'canceling' || row.cancelRequestedAt !== null || !canCancelProvisionalState(row, nowSec) || pending.has(uid);
+          })) return { tx: null, error: '等待 nonce 或估算 Gas 期间撤单目标状态已变化，下次只处理仍有效的 UID' };
         }
         signed = signVaultOperatorTx(plan, walletOperatorPrivateKey(this.requireActiveWalletOnDisk()));
         const t = this.now();
@@ -3571,7 +3582,8 @@ export class ApyxExecEngine {
     }
 
     // 1. 首次冷启动恢复
-    if (!this.bootRecovered) {
+    const recovering = !this.bootRecovered;
+    if (recovering) {
       await this.recoverOnBoot(signal);
     }
 
@@ -3584,6 +3596,7 @@ export class ApyxExecEngine {
       if (this.store.listPendingVaultTxs().length > 0) {
         vaultFilledBuyTiers = await this.reconcilePendingVaultTxs(signal);
       }
+      if (!recovering) await this.retryUidOnlyCowCancels(signal);
       const pollIntervalMs = this.walletPollIntervalMs();
       if (this.lastWalletPollAt === 0 || this.now() - this.lastWalletPollAt >= pollIntervalMs) {
         await this.refreshWalletOnchainState(signal, false);
@@ -4106,6 +4119,8 @@ export class ApyxExecEngine {
       if (epoch !== this.walletEpoch) return;
       await this.reconcilePendingVaultTxs(signal);
       if (epoch !== this.walletEpoch) return;
+      await this.retryUidOnlyCowCancels(signal);
+      if (epoch !== this.walletEpoch || signal.aborted) return;
       const hedgeRec = await this.hedger.recoverUnsettledHedges(signal);
       if (epoch !== this.walletEpoch) return;
       if (hedgeRec.attentionIds.length > 0) {
@@ -8155,13 +8170,7 @@ export class ApyxExecEngine {
     const nowSec = Math.floor(this.now() / 1000);
     const scope = options.cowOrder;
     if (scope) {
-      const orders = this.store.listUidOnlyCowCancels().filter(o => o.walletMode === scope.walletMode
-        && lower(o.owner) === lower(scope.owner) && o.vaultAddress?.toLowerCase() === scope.vaultAddress?.toLowerCase()
-        && (o.binanceAccountKey ?? null) === (scope.binanceAccountKey ?? null)
-        && o.cancelRequestedAt === null && canCancelProvisionalState(o, nowSec));
-      if (orders.length) await this.cancelOrderBatch(orders, reason, signal, {
-        cancelScope: 'uids', urgentGas: options.urgentGas, allowAfterTipReceipt: true,
-      });
+      await this.retryUidOnlyCowCancels(signal, scope);
       return;
     }
     const active = this.store.listTrackingCowOrders().filter(
@@ -8239,17 +8248,40 @@ export class ApyxExecEngine {
     }
   }
 
-  private hasPendingVaultCancelFor(order: ApyxCowOrderRecord): boolean {
-    const owner = lower(order.vaultAddress ?? order.owner);
+  private pendingVaultCancelUids(owner: string): Set<string> | null {
+    const uids = new Set<string>();
     for (const tx of this.store.listPendingVaultTxs(owner)) {
-      if (tx.kind === 'bump_epoch' || tx.kind === 'emergency_pause') return true;
+      if (tx.kind === 'bump_epoch' || tx.kind === 'emergency_pause') return null;
       if (tx.kind === 'invalidate_orders') {
-        if (tx.orderUids.some(u => u.toLowerCase() === order.orderUid.toLowerCase())) {
-          return true;
-        }
+        for (const uid of tx.orderUids) uids.add(uid.toLowerCase());
       }
     }
-    return false;
+    return uids;
+  }
+
+  private hasPendingVaultCancelFor(order: ApyxCowOrderRecord): boolean {
+    const pending = this.pendingVaultCancelUids(lower(order.vaultAddress ?? order.owner));
+    return pending === null || pending.has(order.orderUid.toLowerCase());
+  }
+
+  private async retryUidOnlyCowCancels(signal: AbortSignal, scope?: ApyxCowOrderRecord): Promise<void> {
+    if (this.uidCancelDispatch) return this.uidCancelDispatch;
+    const owner = this.tradingAddress(), walletMode = this.walletMode(), vaultAddress = this.vaultAddress();
+    if (!owner || !walletMode || this.closed || signal.aborted) return;
+    if (scope && (scope.walletMode !== walletMode || lower(scope.owner) !== owner || (scope.vaultAddress?.toLowerCase() ?? null) !== vaultAddress)) return;
+    const pending = walletMode === 'vault' ? this.pendingVaultCancelUids(owner) : new Set<string>();
+    if (pending === null) return;
+    const orders = this.store.claimUidOnlyCowCancelBatch({
+      owner, walletMode, vaultAddress, accountKey: scope ? scope.binanceAccountKey ?? null : undefined,
+      pendingUids: [...pending], limit: walletMode === 'vault' ? VAULT_MAX_INVALIDATE_BATCH : COW_MAX_BATCH_CANCEL,
+      now: this.now(), retryMs: COW_UID_CANCEL_RETRY_MS,
+    });
+    if (!orders.length) return;
+    this.uidCancelDispatch = this.cancelOrderBatch(orders, '终局到账与预对冲不同，按已登记的 CoW UID 撤单', signal, {
+      cancelScope: 'uids', urgentGas: true, allowAfterTipReceipt: true,
+    });
+    try { await this.uidCancelDispatch; }
+    finally { this.uidCancelDispatch = null; }
   }
 
   private computeValidToSec(
@@ -8334,7 +8366,8 @@ export class ApyxExecEngine {
         this.log(`更新观察撤单状态失败：${sanitizeExecError(err)}`);
       }
     }
-    const live = orders.filter(o => o.mode === 'live');
+    // 已登记按 UID 的意图由独立队列限频重投。订单簿 open / 404 不能触发额外发送或覆盖已送达时间。
+    const live = orders.filter(o => o.mode === 'live' && (options.cancelScope || !this.store.isUidOnlyCowCancel(o.orderUid)));
     if (live.length === 0 || !this.wallet) return;
 
     const curMode = this.walletMode()!;
@@ -8473,8 +8506,7 @@ export class ApyxExecEngine {
     const cancelAccounts = new Set(toCancelNow.map(o => o.binanceAccountKey ?? null));
     const cancelUids = new Set(toCancelNow.map(o => o.orderUid));
     // 预对冲终局差异只撤已落盘的 UID。逐笔重试和冷启动补撤都要保留同库的其他签名。
-    const uidOnly = options.cancelScope === 'uids' || (options.cancelScope !== 'wallet'
-      && this.store.listUidOnlyCowCancels().some(o => cancelUids.has(o.orderUid)));
+    const uidOnly = options.cancelScope === 'uids';
     const requiresUidInvalidation = uidOnly || this.store.listTrackingCowOrders('live').some(
       o => o.walletMode === 'vault' && lower(o.owner) === tradeAddr && !cancelUids.has(o.orderUid)
         && (o.side === 'sell_apx' || (o.validTo > vaultNowSec && !cancelAccounts.has(o.binanceAccountKey ?? null))),
@@ -8510,6 +8542,8 @@ export class ApyxExecEngine {
         throwOnError: false,
         urgentGas: options.urgentGas,
         allowAfterTipReceipt,
+        // 本批排除了已有交易覆盖的 UID，不能用同 nonce 替换另一批尚未确认的作废。
+        scopedCowCancel: uidOnly,
       });
       const ethWeiNow = this.onchainWallet ? BigInt(this.onchainWallet.ethWei) : 0n;
       const canTryBumpFallback = !res.tx && (

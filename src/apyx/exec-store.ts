@@ -602,6 +602,7 @@ export class ApyxExecStore {
     this.ensureColumn('apyx_cow_orders', 'entry_vault_rate', 'REAL');
     this.ensureColumn('apyx_cow_orders', 'rollover_state', 'TEXT');
     this.ensureColumn('apyx_cow_orders', 'cancel_uid_only', 'INTEGER NOT NULL DEFAULT 0');
+    this.ensureColumn('apyx_cow_orders', 'cancel_uid_retry_at', 'INTEGER NOT NULL DEFAULT 0');
     this.ensureColumn('apyx_cow_orders', 'provisional_state', 'TEXT');
     this.ensureColumn('apyx_cow_orders', 'provisional_block_number', 'INTEGER');
     this.ensureColumn('apyx_cow_orders', 'provisional_block_hash', 'TEXT');
@@ -1667,9 +1668,30 @@ export class ApyxExecStore {
     return rows.map(r => this.mapCowOrder(r));
   }
 
-  listUidOnlyCowCancels(): ApyxCowOrderRecord[] {
-    return this.db.prepare(`SELECT * FROM apyx_cow_orders WHERE mode = 'live' AND side = 'buy_apx'
-      AND status = 'canceling' AND cancel_uid_only = 1 ORDER BY created_at, order_uid`).all().map(row => this.mapCowOrder(row));
+  isUidOnlyCowCancel(uid: string): boolean {
+    return Boolean(this.db.prepare("SELECT 1 FROM apyx_cow_orders WHERE order_uid = ? AND status = 'canceling' AND cancel_uid_only = 1").get(uid));
+  }
+
+  claimUidOnlyCowCancelBatch(params: {
+    owner: string; walletMode: ApyxWalletMode; vaultAddress: string | null; accountKey?: string | null;
+    pendingUids: readonly string[]; limit: number; now: number; retryMs: number;
+  }): ApyxCowOrderRecord[] {
+    const { now, retryMs } = params;
+    const due = this.db.prepare(`SELECT order_uid FROM apyx_cow_orders WHERE mode = 'live' AND side = 'buy_apx'
+      AND wallet_mode = ? AND lower(owner) = ? AND lower(vault_address) IS ? AND (? OR binance_account_key IS ?)
+      AND status = 'canceling' AND cancel_uid_only = 1 AND cancel_requested_at IS NULL AND valid_to > ?
+      AND (provisional_state IS NULL OR provisional_state = 'reorg_reverted') AND cancel_uid_retry_at <= ?
+      AND order_uid NOT IN (SELECT value FROM json_each(?))
+      ORDER BY cancel_uid_retry_at, valid_to, created_at, order_uid LIMIT ?`).all(
+      params.walletMode, params.owner, params.vaultAddress, Number(params.accountKey === undefined), params.accountKey ?? null,
+      Math.floor(now / 1000), now, JSON.stringify(params.pendingUids), params.limit,
+    );
+    if (!due.length) return [];
+    // 先预留当前批次。另一个入口或重启只会拿到仍未认领的 UID，临期失败最多等剩余时间的一半。
+    return this.db.prepare(`UPDATE apyx_cow_orders SET cancel_uid_retry_at = ? + max(1000, min(?, (valid_to * 1000 - ?) / 2))
+      WHERE order_uid IN (SELECT value FROM json_each(?)) AND status = 'canceling' AND cancel_requested_at IS NULL
+        AND cancel_uid_retry_at <= ? AND (provisional_state IS NULL OR provisional_state = 'reorg_reverted')
+      RETURNING *`).all(now, retryMs, now, JSON.stringify(due.map(r => r.order_uid)), now).map(row => this.mapCowOrder(row));
   }
 
   listRecentCowOrders(limit = 50, mode?: ApyxExecMode): ApyxCowOrderRecord[] {

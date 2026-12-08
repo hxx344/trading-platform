@@ -4,7 +4,7 @@
 // - 热钱包与授权（#/apyx/wallet）：专用主网热钱包、自定义 RPC 与 GPv2VaultRelayer 有界授权；
 // - 成交记录（#/apyx/history）：已平仓交易与 STRC 对冲明细复合分页。
 import { ChevronDown, RefreshCw } from 'lucide-react';
-import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ApyxExecStateView } from '../../src/apyx/exec-engine.ts';
 import { DEFAULT_APYX_EXEC_CONFIG } from '../../src/apyx/exec-types.ts';
 import type { ApyxHistoryRange, ApyxHistoryView, ApyxSnapshotView, CurvePoolMetrics } from '../../src/apyx/model.ts';
@@ -15,6 +15,7 @@ import { ApyxAlertsPanel } from './ApyxAlertsPanel.tsx';
 import { ApyxCharts } from './ApyxCharts.tsx';
 import { ApyxHistoryTab } from './ApyxHistoryTab.tsx';
 import { ApyxTradeTab } from './ApyxTradeTab.tsx';
+import { EMPTY_DEPLOY_SESSION, type DeploySessionMemory } from './apyx-vault-deploy.ts';
 import { ApyxVaultOwnerPanel } from './ApyxVaultOwnerPanel.tsx';
 import { ApyxWalletTab } from './ApyxWalletTab.tsx';
 import {
@@ -83,6 +84,7 @@ import { useCoarseNow, useLiveResource } from './use-live-resource.ts';
 
 const ApyxFlashLoopTab = lazy(() => import('./ApyxFlashLoopTab.tsx').then(m => ({ default: m.ApyxFlashLoopTab })));
 const ApyxLoopVaultPanel = lazy(() => import('./ApyxLoopVaultPanel.tsx').then(m => ({ default: m.ApyxLoopVaultPanel })));
+const ApyxDeployMemoryBackup = lazy(() => import('./ApyxVaultDeployPanel.tsx').then(m => ({ default: m.ApyxDeployMemoryBackup })));
 
 /** P2-7：后端宕机时按本机固定身份构造最小离线的 CoW 金库应急视图，供冷钱包执行暂停/撤权/提资。 */
 function makeOfflineExecState(pin: VaultBinding): ApyxExecStateView {
@@ -330,6 +332,9 @@ export function ApyxPage({ tab, onExpired }: { tab: ApyxTab; onExpired: () => vo
   const refreshAbortRef = useRef<AbortController | null>(null);
   const [offlineVaultPin, setOfflineVaultPin] = useState<VaultBinding | null>(readVaultBinding);
   const [offlineFlashPin, setOfflineFlashPin] = useState<FlashLoopVaultBinding | null>(readFlashLoopBinding);
+  // 提升至 ApyxPage 的纯浏览器内存部署临时态（零服务端数据，401 卸载子页签或切页时不丢失未备份热私钥与刚部署的 profile.json）
+  const [cowDeploySession, setCowDeploySession] = useState<DeploySessionMemory>(() => ({ ...EMPTY_DEPLOY_SESSION }));
+  const [loopDeploySession, setLoopDeploySession] = useState<DeploySessionMemory>(() => ({ ...EMPTY_DEPLOY_SESSION }));
 
   useEffect(() => {
     const unsubVault = subscribeVaultBinding(setOfflineVaultPin);
@@ -422,6 +427,19 @@ export function ApyxPage({ tab, onExpired }: { tab: ApyxTab; onExpired: () => vo
   const syncingCached = live.cached === true && live.status === 'loading' && !live.error;
   const showCachedSyncBanner = syncingCached && (live.receivedAt === null || now - live.receivedAt > APYX_POLL_MS);
   const zone = zoneMeta(snap?.ratios.zone ?? 'unknown');
+  const flashOtherModuleOperators = useMemo(
+    () => [
+      execState?.wallet.operatorAddress,
+      execState?.wallet.vaultAddress,
+      execState?.wallet.mode === 'eoa' ? execState.wallet.address : null,
+    ],
+    [execState?.wallet.operatorAddress, execState?.wallet.vaultAddress, execState?.wallet.mode, execState?.wallet.address],
+  );
+  const cowOtherModuleOperators = useMemo(
+    () => [flashState?.wallet.operatorAddress, flashState?.wallet.vaultAddress],
+    [flashState?.wallet.operatorAddress, flashState?.wallet.vaultAddress],
+  );
+
   const maxMorphoUtil = snap
     ? snap.morpho.markets.reduce<number | null>(
       (acc, m) => (m.utilization !== null && (acc === null || m.utilization > acc) ? m.utilization : acc),
@@ -520,7 +538,9 @@ export function ApyxPage({ tab, onExpired }: { tab: ApyxTab; onExpired: () => vo
             <ApyxFlashLoopTab
               state={flashState}
               liveError={flashLive.error?.message ?? null}
-              otherModuleOperators={[execState?.wallet.operatorAddress, execState?.wallet.mode === 'eoa' ? execState.wallet.address : null]}
+              otherModuleOperators={flashOtherModuleOperators}
+              deploySession={loopDeploySession}
+              onDeploySessionChange={setLoopDeploySession}
               onRefresh={async () => { await flashLive.refresh(); }}
               onCommit={flashLive.commit}
               onExpired={onExpired}
@@ -532,6 +552,9 @@ export function ApyxPage({ tab, onExpired }: { tab: ApyxTab; onExpired: () => vo
           <StatePanel kind="error" title="无法读取 apyUSD 循环贷状态" detail={flashLive.error?.message ?? '循环贷引擎不可用或网络离线'}>
             <button type="button" className="button secondary" onClick={() => void flashLive.refresh()}>重试</button>
           </StatePanel>
+          <Suspense fallback={null}>
+            <ApyxDeployMemoryBackup kind="loop" session={loopDeploySession} onRetryRefresh={() => void flashLive.refresh()} />
+          </Suspense>
           {offlineFlashPin ? (
             <LazyBoundary what="循环贷冷钱包应急恢复台" className="panel-note err">
               <Suspense fallback={<StatePanel kind="loading" title="正在载入循环贷冷钱包应急恢复台…" />}>
@@ -572,8 +595,11 @@ export function ApyxPage({ tab, onExpired }: { tab: ApyxTab; onExpired: () => vo
         <ApyxWalletTab
           state={execState}
           liveError={execLive.error?.message ?? null}
-          otherModuleOperators={[flashState?.wallet.operatorAddress]}
+          otherModuleOperators={cowOtherModuleOperators}
+          deploySession={cowDeploySession}
+          onDeploySessionChange={setCowDeploySession}
           onRefresh={async () => { await execLive.refresh(); }}
+          onCommit={execLive.commit}
           onExpired={onExpired}
         />
       ) : execLive.status === 'error' || execLive.status === 'offline' ? (
@@ -581,6 +607,9 @@ export function ApyxPage({ tab, onExpired }: { tab: ApyxTab; onExpired: () => vo
           <StatePanel kind="error" title="无法读取 Apyx 热钱包状态" detail={execLive.error?.message ?? '执行面不可用'}>
             <button type="button" className="button secondary" onClick={() => void execLive.refresh()}>重试</button>
           </StatePanel>
+          <Suspense fallback={null}>
+            <ApyxDeployMemoryBackup kind="cow" session={cowDeploySession} onRetryRefresh={() => void execLive.refresh()} />
+          </Suspense>
           {offlineVaultPin ? (
             <ApyxVaultOwnerPanel
               key={`offline-${JSON.stringify(offlineVaultPin)}`}

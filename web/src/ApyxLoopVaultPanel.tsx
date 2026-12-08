@@ -21,7 +21,7 @@ import {
   Trash2,
   Unlock,
 } from 'lucide-react';
-import { lazy, Suspense, useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from 'react';
 import { APYX_CONTRACTS, APYX_DECIMALS } from '../../src/apyx/contracts.ts';
 import { api, ApiError } from './api.ts';
 import { useDialogGuard } from './AppDialog.tsx';
@@ -41,12 +41,15 @@ import {
 } from './apyx-flash-loop-binding.ts';
 import { readVaultBinding } from './apyx-vault-binding.ts';
 import {
+  EMPTY_DEPLOY_SESSION,
   generateUniqueOperatorKey,
   operatorAddressFromPrivateKey,
   runWithTransientBindRetry,
+  type AutoBindViewState,
   type DeployedProfileFile,
+  type DeployedVaultResult,
+  type DeploySessionMemory,
 } from './apyx-vault-deploy.ts';
-import type { AutoBindViewState, DeployedVaultResult } from './ApyxVaultDeployPanel.tsx';
 import {
   APYX_FLASH_LOOP_BASE,
   buildFlAddEquityBudgetRequest,
@@ -314,6 +317,8 @@ function FlashLoopBindSection({
   state,
   binding,
   otherModuleOperators = [],
+  deploySession,
+  onDeploySessionChange,
   onDeployedProfile,
   onOpenOfflineConsole,
   onRememberBinding,
@@ -324,6 +329,8 @@ function FlashLoopBindSection({
   state: FlashLoopStateView;
   binding: FlashLoopVaultBinding | null;
   otherModuleOperators?: readonly (string | null | undefined)[];
+  deploySession?: DeploySessionMemory;
+  onDeploySessionChange?: Dispatch<SetStateAction<DeploySessionMemory>>;
   onDeployedProfile?: (profileFile: DeployedProfileFile) => void;
   onOpenOfflineConsole?: () => void;
   onRememberBinding: (pin: FlashLoopVaultBinding, options?: { offlineEmergency?: boolean }) => void;
@@ -334,14 +341,15 @@ function FlashLoopBindSection({
   const dialog = useDialogGuard();
   const [setupMode, setSetupMode] = useState<'deploy' | 'bind'>('deploy');
   const [profileJsonInput, setProfileJsonInput] = useState('');
-  const [vaultAddress, setVaultAddress] = useState('');
-  const [expectedOwner, setExpectedOwner] = useState('');
-  const [expectedCodeHash, setExpectedCodeHash] = useState('');
-  const [marketId, setMarketId] = useState<string>(FLASH_LOOP_CONTRACTS.morphoApyUsdcMarketId);
+  const [vaultAddress, setVaultAddress] = useState(() => deploySession?.lastDeployed?.result.vaultAddress ?? '');
+  const [expectedOwner, setExpectedOwner] = useState(() => deploySession?.lastDeployed?.result.owner ?? '');
+  const [expectedCodeHash, setExpectedCodeHash] = useState(() => deploySession?.lastDeployed?.result.expectedCodeHash ?? '');
+  const [marketId, setMarketId] = useState<string>(() => deploySession?.lastDeployed?.result.marketId ?? FLASH_LOOP_CONTRACTS.morphoApyUsdcMarketId);
   const [adapterAddress, setAdapterAddress] = useState('');
   const [adapterCodeHash, setAdapterCodeHash] = useState('');
   const [operatorPrivateKey, setOperatorPrivateKey] = useState('');
   const [deployOperatorKey, setDeployOperatorKey] = useState<string>(() => {
+    if (deploySession?.operatorPrivateKey) return deploySession.operatorPrivateKey;
     try {
       return generateUniqueOperatorKey([
         state.wallet.operatorAddress,
@@ -355,15 +363,29 @@ function FlashLoopBindSection({
   });
   const deployOperatorKeyRef = useRef(deployOperatorKey);
   deployOperatorKeyRef.current = deployOperatorKey;
-  const [deployRpcUrl, setDeployRpcUrl] = useState('');
+  const [deployCustomKeyMode, setDeployCustomKeyMode] = useState(() => Boolean(deploySession?.customKeyMode));
+  const knownOperators = useMemo(() => [state.wallet.operatorAddress], [state.wallet.operatorAddress]);
+  const [deployRpcUrl, setDeployRpcUrl] = useState(() => deploySession?.rpcUrl ?? '');
   const deployRpcUrlRef = useRef(deployRpcUrl);
   deployRpcUrlRef.current = deployRpcUrl;
-  const [deployWsRpcUrl, setDeployWsRpcUrl] = useState('');
+  const [deployWsRpcUrl, setDeployWsRpcUrl] = useState(() => deploySession?.wsRpcUrl ?? '');
   const deployWsRpcUrlRef = useRef(deployWsRpcUrl);
   deployWsRpcUrlRef.current = deployWsRpcUrl;
-  const [autoBind, setAutoBind] = useState<AutoBindViewState>({ status: 'idle', message: null });
-  const lastDeployedRef = useRef<{ result: DeployedVaultResult; profileFile: DeployedProfileFile } | null>(null);
+  const [autoBind, setAutoBind] = useState<AutoBindViewState>(() => deploySession?.autoBind ?? { status: 'idle', message: null });
+  const lastDeployedRef = useRef<{ result: DeployedVaultResult; profileFile: DeployedProfileFile } | null>(deploySession?.lastDeployed ?? null);
   const autoBoundVaultRef = useRef<string | null>(null);
+  const bindAbortRef = useRef<AbortController | null>(null);
+  useEffect(() => () => { bindAbortRef.current?.abort(); }, []);
+  useEffect(() => {
+    onDeploySessionChange?.({
+      operatorPrivateKey: deployOperatorKey,
+      customKeyMode: deployCustomKeyMode,
+      rpcUrl: deployRpcUrl,
+      wsRpcUrl: deployWsRpcUrl,
+      lastDeployed: lastDeployedRef.current,
+      autoBind,
+    });
+  }, [deployOperatorKey, deployCustomKeyMode, deployRpcUrl, deployWsRpcUrl, autoBind, onDeploySessionChange]);
   const [rpcUrl, setRpcUrl] = useState('');
   const [wsRpcUrl, setWsRpcUrl] = useState('');
   const [busy, setBusy] = useState(false);
@@ -408,13 +430,16 @@ function FlashLoopBindSection({
       wsRpcUrl: deployWsRpcUrlRef.current,
     });
     if (!checked.ok) {
-      setAutoBind({ status: 'failed', message: `金库已上链，自动绑定参数校验未通过：${checked.error}`, canRetry: false, profileFile });
+      setAutoBind({ status: 'failed', message: `金库已上链，自动绑定参数校验未通过：${checked.error}`, canRetry: true, profileFile });
       return;
     }
     busyRef.current = true;
     setBusy(true);
     setNotice(null);
     setAutoBind({ status: 'binding', message: '循环贷金库已上链并核验指纹，正在自动绑定到服务器…', profileFile });
+    const ac = new AbortController();
+    bindAbortRef.current?.abort();
+    bindAbortRef.current = ac;
     try {
       const { flOperatorAddressFromKey } = await import('./apyx-flash-loop-intent.ts');
       const operatorAddr = flOperatorAddressFromKey(checked.payload.operatorPrivateKey);
@@ -432,11 +457,13 @@ function FlashLoopBindSection({
         }),
         {
           shouldAbort: () => !dialog.isAlive(),
+          signal: ac.signal,
           onRetry: (nextAttempt, totalAttempts) => {
-            if (!dialog.isAlive()) return;
+            if (!dialog.isAlive()) { ac.abort(); return; }
             setAutoBind({
               status: 'binding',
               message: `服务端节点尚未同步到新部署的区块，正在自动重试绑定（第 ${nextAttempt}/${totalAttempts} 次）…`,
+              profileFile,
             });
           },
         },
@@ -447,6 +474,7 @@ function FlashLoopBindSection({
       onRememberBinding(pin, { offlineEmergency: false });
       onCommit?.(next);
       setDeployOperatorKey('');
+      setDeployCustomKeyMode(false);
       setDeployRpcUrl('');
       setDeployWsRpcUrl('');
       setOperatorPrivateKey('');
@@ -460,10 +488,29 @@ function FlashLoopBindSection({
       setWsRpcUrl('');
       lastDeployedRef.current = null;
       setAutoBind({ status: 'idle', message: null });
+      onDeploySessionChange?.({ ...EMPTY_DEPLOY_SESSION });
       await onRefresh();
     } catch (error) {
+      if (error instanceof ApiError && error.status === 401) {
+        const failedState: AutoBindViewState = {
+          status: 'failed',
+          message: '登录会话已失效，请先点「备份私钥」并下载 profile.json 留存，再在新标签页重新登录后点「重试绑定」或前往绑定表单手动绑定。',
+          canRetry: true,
+          profileFile,
+        };
+        onDeploySessionChange?.(prev => ({
+          ...prev,
+          operatorPrivateKey: key,
+          rpcUrl: deployRpcUrlRef.current,
+          wsRpcUrl: deployWsRpcUrlRef.current,
+          lastDeployed: { result, profileFile },
+          autoBind: failedState,
+        }));
+        if (dialog.isAlive()) setAutoBind(failedState);
+        onExpired();
+        return;
+      }
       if (!dialog.isAlive()) return;
-      if (error instanceof ApiError && error.status === 401) { onExpired(); return; }
       const errText = error instanceof Error ? error.message : '绑定循环贷金库失败';
       setAutoBind({
         status: 'failed',
@@ -472,6 +519,7 @@ function FlashLoopBindSection({
         profileFile,
       });
     } finally {
+      if (bindAbortRef.current === ac) bindAbortRef.current = null;
       busyRef.current = false;
       setBusy(false);
     }
@@ -560,12 +608,13 @@ function FlashLoopBindSection({
         body: setupBody,
         timeoutMs: 25_000,
       });
-      if (lastDeployedRef.current?.result.vaultAddress === checked.payload.vaultAddress) {
+      if (sameFlAddress(lastDeployedRef.current?.result.vaultAddress, checked.payload.vaultAddress) && lastDeployedRef.current) {
         onDeployedProfile?.(lastDeployedRef.current.profileFile);
       }
       onRememberBinding(pin, { offlineEmergency: false });
       onCommit?.(next);
       setDeployOperatorKey('');
+      setDeployCustomKeyMode(false);
       setDeployRpcUrl('');
       setDeployWsRpcUrl('');
       setOperatorPrivateKey('');
@@ -579,6 +628,7 @@ function FlashLoopBindSection({
       setWsRpcUrl('');
       lastDeployedRef.current = null;
       setAutoBind({ status: 'idle', message: null });
+      onDeploySessionChange?.({ ...EMPTY_DEPLOY_SESSION });
       setNotice({
         tone: 'info',
         text: '已绑定循环贷金库，Operator 热私钥已保存；资金与管理权仍只归冷钱包 Owner',
@@ -699,12 +749,14 @@ function FlashLoopBindSection({
             operatorPrivateKey={deployOperatorKey}
             onOperatorPrivateKeyChange={setDeployOperatorKey}
             onRegenerateOperatorKey={handleRegenerateDeployKey}
+            customKeyMode={deployCustomKeyMode}
+            onCustomKeyModeChange={setDeployCustomKeyMode}
             rpcUrl={deployRpcUrl}
             onRpcUrlChange={setDeployRpcUrl}
             wsRpcUrl={deployWsRpcUrl}
             onWsRpcUrlChange={setDeployWsRpcUrl}
             disabled={busy}
-            knownOperators={[state.wallet.operatorAddress]}
+            knownOperators={knownOperators}
             otherModuleOperators={otherModuleOperators}
             autoBind={autoBind}
             onRetryBind={() => {
@@ -3760,6 +3812,8 @@ export function ApyxLoopVaultPanel({
   state,
   binding,
   otherModuleOperators = [],
+  deploySession,
+  onDeploySessionChange,
   onDeployedProfile,
   onRememberBinding,
   onClearBinding,
@@ -3775,6 +3829,8 @@ export function ApyxLoopVaultPanel({
   state: FlashLoopStateView;
   binding: FlashLoopVaultBinding | null;
   otherModuleOperators?: readonly (string | null | undefined)[];
+  deploySession?: DeploySessionMemory;
+  onDeploySessionChange?: Dispatch<SetStateAction<DeploySessionMemory>>;
   onDeployedProfile?: (profileFile: DeployedProfileFile) => void;
   onRememberBinding: (pin: FlashLoopVaultBinding, options?: { offlineEmergency?: boolean }) => void;
   onClearBinding: () => void;
@@ -3795,6 +3851,8 @@ export function ApyxLoopVaultPanel({
       state={state}
       binding={binding}
       otherModuleOperators={otherModuleOperators}
+      deploySession={deploySession}
+      onDeploySessionChange={onDeploySessionChange}
       onDeployedProfile={onDeployedProfile}
       onOpenOfflineConsole={binding && onOfflineEmergencyChange ? () => onOfflineEmergencyChange(true) : undefined}
       onRememberBinding={onRememberBinding}
@@ -3820,6 +3878,7 @@ export function ApyxLoopVaultPanel({
       </Callout>
     ) : null}
     <FlashLoopOwnerConsole
+      key={JSON.stringify(binding)}
       state={effectiveState}
       binding={binding}
       liveError={liveError ?? (effectiveOffline && rawBackendConflict ? `后端状态冲突（${rawBackendConflict}），已切换至纯本机应急恢复模式` : null)}

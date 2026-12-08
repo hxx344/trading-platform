@@ -9,6 +9,7 @@ import { APYX_CONTRACTS, COW_CONTRACTS } from '../../src/apyx/contracts.ts';
 import { DEFAULT_APYX_EXEC_CONFIG } from '../../src/apyx/exec-types.ts';
 import { DEFAULT_FLASH_LOOP_CONFIG, FLASH_LOOP_CONTRACTS, MORPHO_APY_USDC_LLTV_18 } from '../../src/apyx/flash-loop-types.ts';
 import { registerModuleHttp } from '../../src/module-routes.ts';
+import { FLASH_LOOP_BINDING_STORAGE_KEY } from '../src/apyx-flash-loop-binding.ts';
 import { VAULT_BINDING_STORAGE_KEY } from '../src/apyx-vault-binding.ts';
 import { VAULT_DEPLOY_CONSTRUCTOR_TYPES } from '../src/apyx-vault-deploy.ts';
 import { launchBrowser, mobile, openPage, serve, viewport } from './fixture.mjs';
@@ -381,7 +382,7 @@ describe('Apyx 一键部署与自动生成热钱包浏览器验收', () => {
           domainVersion: body.domainVersion,
           operator,
         };
-        return { status: 200, body: { ok: true } };
+        return { status: 200, body: makeExecState(cowBound, Date.now()) };
       },
       onLoopSetup: () => ({ status: 500, body: { error: 'unexpected' } }),
     });
@@ -569,5 +570,122 @@ describe('Apyx 一键部署与自动生成热钱包浏览器验收', () => {
     const filledKey = await page2.locator('#apyx-op-pk').inputValue();
     assert.equal(filledVault.toLowerCase(), pendingVault);
     assert.equal(filledKey, '', '不匹配的随机新私钥不得被拷入手动绑定表单');
+  });
+
+  test('R3 审查回归：401 会话过期不卡死且释放私钥备份/下载，跨标签页 storage 不销毁循环贷热私钥，跨模块互斥与非法自定义 RPC 前置拦截', async t => {
+    const cowOpKey = `0x${'00'.repeat(31)}09`;
+    const cowOpAddr = computeAddress(cowOpKey).toLowerCase();
+    const cowBoundFixed = {
+      vaultAddress: '0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+      expectedOwner: COLD_OWNER,
+      expectedCodeHash: RUNTIME_HASH,
+      domainName: 'Vault',
+      domainVersion: '1',
+      operator: cowOpAddr,
+    };
+    let loopBound = null;
+    let loopAuthStatus = 401;
+    const loopCalls = [];
+    const nonce = 15;
+    const predictedLoopVault = getCreateAddress({ from: COLD_OWNER, nonce }).toLowerCase();
+
+    const stub = makeStubModule({
+      getCowBound: () => cowBoundFixed,
+      getLoopBound: () => loopBound,
+      onCowSetup: () => ({ status: 200, body: makeExecState(cowBoundFixed, Date.now()) }),
+      onLoopSetup: body => {
+        loopCalls.push(body);
+        if (loopAuthStatus === 401) {
+          return { status: 401, body: { code: 'unauthorized', error: '会话已失效' } };
+        }
+        const operator = computeAddress(body.operatorPrivateKey).toLowerCase();
+        loopBound = {
+          vaultAddress: body.vaultAddress.toLowerCase(),
+          expectedOwner: body.expectedOwner.toLowerCase(),
+          expectedCodeHash: body.expectedCodeHash.toLowerCase(),
+          marketId: body.marketId.toLowerCase(),
+          operator,
+        };
+        return { status: 200, body: makeFlashState(loopBound, Date.now()) };
+      },
+    });
+    const site = await serve(t, () => ({
+      moduleHttp: registerModuleHttp([stub]),
+      shell: () => ({ modules: { apyx: true }, monitor: null }),
+    }));
+
+    const page = await openPage(t, browser, site, viewport);
+    await injectMockColdWallet(page, { account: COLD_OWNER, nonce, txHash: `0x${'99'.repeat(32)}`, deployedAddress: predictedLoopVault, runtimeCode: RUNTIME });
+    await page.goto(`${site.origin}/#/apyx/flash-loop`);
+    await page.getByRole('tab', { name: '一键部署新金库' }).waitFor();
+
+    const autoOp = (await page.locator('.apyx-pill.apyx-mono[title^="0x"]').first().getAttribute('title'))?.trim().toLowerCase() ?? '';
+    assert.match(autoOp, /^0x[0-9a-f]{40}$/);
+    assert.notEqual(autoOp, cowOpAddr, '自动生成的循环贷热钱包须避开 CoW 已用 Operator');
+
+    // 1) 切到「改用已有私钥」并填入 CoW 的 Operator，再切到「绑定已有金库」后切回，确认手动模式状态与私钥均由父组件保留、不误标为「已自动生成」
+    await page.getByRole('button', { name: '改用已有私钥' }).click();
+    await page.locator('input[type="password"]').first().fill(cowOpKey);
+    await page.getByRole('tab', { name: '绑定已有金库' }).click();
+    await page.getByRole('tab', { name: '一键部署新金库' }).click();
+    assert.equal(await page.locator('input[type="password"]').first().inputValue(), cowOpKey);
+
+    await page.locator('input[type="file"]').first().setInputFiles({
+      name: 'MorphoLoopVault.json',
+      mimeType: 'application/json',
+      buffer: Buffer.from(makeArtifactJson('loop'), 'utf8'),
+    });
+    await page.getByRole('button', { name: /连接 MockColdWallet/ }).click();
+
+    // 跨模块互斥：填入 CoW 的 Operator 在部署前即被拦截，绝不发链上交易
+    await page.getByRole('button', { name: '用冷钱包部署并自动绑定' }).click();
+    await page.getByText(/两个金库必须使用不同的 Operator/).waitFor();
+
+    // 切回自动生成模式并测非法自定义 RPC 在部署前拦截
+    await page.getByRole('button', { name: '改回自动生成' }).click();
+    const freshOp = (await page.locator('.apyx-pill.apyx-mono[title^="0x"]').first().getAttribute('title'))?.trim().toLowerCase() ?? '';
+    await page.locator('details:has-text("高级参数") summary').click();
+    await page.locator('#vd-loop-rpc').fill('ftp://bad-rpc.invalid');
+    await page.getByRole('button', { name: '用冷钱包部署并自动绑定' }).click();
+    await page.getByText(/HTTP RPC 须为/).waitFor();
+    await page.locator('#vd-loop-rpc').fill('');
+
+    // 2) 正常部署上链但后端返回 401：虽然 READ_SESSION_EXPIRED 会清掉服务端状态，但 ApyxPage 提升的本地内存备份卡立即展示，允许备份私钥、下载 profile.json 并重连续期
+    await page.getByRole('button', { name: '用冷钱包部署并自动绑定' }).click();
+    await page.getByRole('button', { name: '部署并自动绑定', exact: true }).click();
+    await page.getByText(/本页内存备份与续期恢复/).waitFor({ timeout: 8_000 });
+    await page.getByRole('button', { name: '下载 profile.json' }).waitFor();
+    await page.getByRole('button', { name: '备份私钥' }).click();
+    const keyAfter401 = (await page.locator('pre.apyx-code-block').textContent())?.trim() ?? '';
+    assert.equal(computeAddress(keyAfter401).toLowerCase(), freshOp, '401 清空服务端视图后内存热私钥仍完好可供备份');
+
+    // 模拟在新标签页重新登录后点击「重新连接并继续绑定」，恢复到部署页且保留热私钥与「重试绑定」按钮
+    loopAuthStatus = 200;
+    await page.getByRole('button', { name: '重新连接并继续绑定' }).click();
+    await page.getByRole('button', { name: '重试绑定' }).waitFor({ timeout: 8_000 });
+    await page.getByRole('button', { name: '备份私钥' }).click();
+    assert.equal((await page.locator('pre.apyx-code-block').textContent())?.trim(), keyAfter401);
+
+    // 3) 模拟跨标签页修改 flash-loop binding storage 事件：不得重挂载卸载 FlashLoopBindSection 或销毁内存热私钥（P1-2）
+    await page.evaluate(storageKey => {
+      const dummy = JSON.stringify({
+        vaultAddress: '0x1234567890123456789012345678901234567890',
+        owner: '0x1111111111111111111111111111111111111111',
+        operator: '0x3333333333333333333333333333333333333333',
+        expectedCodeHash: '0x' + '11'.repeat(32),
+        marketId: '0x' + '22'.repeat(32),
+      });
+      localStorage.setItem(storageKey, dummy);
+      window.dispatchEvent(new StorageEvent('storage', { key: storageKey, newValue: dummy }));
+      localStorage.removeItem(storageKey);
+      window.dispatchEvent(new StorageEvent('storage', { key: storageKey, newValue: null }));
+    }, FLASH_LOOP_BINDING_STORAGE_KEY);
+
+    // 跨标签页事件后，内存热私钥、重试按钮与下载按钮均完好，点击重试绑定直接成功
+    assert.equal((await page.locator('pre.apyx-code-block').textContent())?.trim(), keyAfter401);
+    await page.getByRole('button', { name: '重试绑定' }).click();
+    await page.getByText(/新部署的循环贷金库.*已自动绑定/).waitFor({ timeout: 8_000 });
+    assert.equal(loopCalls.length, 2);
+    assert.equal(computeAddress(loopCalls[1].operatorPrivateKey).toLowerCase(), freshOp);
   });
 });

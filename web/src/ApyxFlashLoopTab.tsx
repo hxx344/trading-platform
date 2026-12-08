@@ -21,13 +21,13 @@ import {
   Square,
   Zap,
 } from 'lucide-react';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from 'react';
 import { tradeRequestWritePath } from '../../src/trade-request.ts';
 import { api, ApiError } from './api.ts';
 import { useDialogGuard } from './AppDialog.tsx';
 import { ApyxLoopVaultPanel } from './ApyxLoopVaultPanel.tsx';
 import { copyTextSafe, downloadJsonFile } from './apyx-browser-utils.ts';
-import type { DeployedProfileFile } from './apyx-vault-deploy.ts';
+import type { DeployedProfileFile, DeploySessionMemory } from './apyx-vault-deploy.ts';
 import {
   clearFlashLoopBinding,
   flBrowserLiveStartBlocker,
@@ -104,6 +104,8 @@ export interface ApyxFlashLoopTabProps {
   state: FlashLoopStateView;
   liveError: string | null;
   otherModuleOperators?: readonly (string | null | undefined)[];
+  deploySession?: DeploySessionMemory;
+  onDeploySessionChange?: Dispatch<SetStateAction<DeploySessionMemory>>;
   onRefresh: () => Promise<void>;
   onCommit?: (next: FlashLoopStateView) => void;
   onExpired: () => void;
@@ -111,7 +113,16 @@ export interface ApyxFlashLoopTabProps {
 
 // ---- 主组件：ApyxFlashLoopTab ----
 
-export function ApyxFlashLoopTab({ state, liveError, otherModuleOperators = [], onRefresh, onCommit, onExpired }: ApyxFlashLoopTabProps) {
+export function ApyxFlashLoopTab({
+  state,
+  liveError,
+  otherModuleOperators = [],
+  deploySession,
+  onDeploySessionChange,
+  onRefresh,
+  onCommit,
+  onExpired,
+}: ApyxFlashLoopTabProps) {
   const dialog = useDialogGuard();
   const stateRef = useRef(state);
   stateRef.current = state;
@@ -1059,12 +1070,13 @@ export function ApyxFlashLoopTab({ state, liveError, otherModuleOperators = [], 
       </div>
     </div>
 
-    {/* 区块 2：通用循环贷金库接入与冷钱包操作台（含本机 5 元组核对；应急恢复态提升至 key 之上防重挂载丢失） */}
+    {/* 区块 2：通用循环贷金库接入与冷钱包操作台（本机 5 元组核对 key 仅挂在已配置态 FlashLoopOwnerConsole，避免未配置部署期间跨标签页 storage 同步销毁内存热私钥） */}
     <ApyxLoopVaultPanel
-      key={JSON.stringify(binding)}
       state={state}
       binding={binding}
       otherModuleOperators={otherModuleOperators}
+      deploySession={deploySession}
+      onDeploySessionChange={onDeploySessionChange}
       onDeployedProfile={profileFile => {
         setDeployedProfile(profileFile);
         setNotice({

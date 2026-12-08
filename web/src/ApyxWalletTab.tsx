@@ -2,7 +2,7 @@
 // 未配置时绑定通用金库（支持粘贴或导入 profile.json）；已绑定时展示本机身份核对、检查清单、金库状态与冷钱包 Owner 操作台。
 // 传统 EOA 热钱包不再提供接入入口，已有的 EOA 配置只保留撤销授权与移除。
 import { ChevronDown, ExternalLink, KeyRound, ShieldCheck, Trash2 } from 'lucide-react';
-import { lazy, Suspense, useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from 'react';
 import type { ApyxExecStateView } from '../../src/apyx/exec-engine.ts';
 import { APYX_DECIMALS, COW_CONTRACTS } from '../../src/apyx/contracts.ts';
 import { api, ApiError } from './api.ts';
@@ -22,10 +22,14 @@ import {
 } from './apyx-vault-binding.ts';
 import { readFlashLoopBinding } from './apyx-flash-loop-binding.ts';
 import {
+  EMPTY_DEPLOY_SESSION,
   generateUniqueOperatorKey,
   operatorAddressFromPrivateKey,
   runWithTransientBindRetry,
+  type AutoBindViewState,
   type DeployedProfileFile,
+  type DeployedVaultResult,
+  type DeploySessionMemory,
 } from './apyx-vault-deploy.ts';
 import { ProfileJsonFileButton, runApyxDomainTrade, type ApyxNotice } from './apyx-vault-shared.tsx';
 import { fmtDateTime } from './apyx-form.ts';
@@ -48,7 +52,6 @@ import {
   VAULT_TX_KIND_LABELS,
 } from './apyx-exec-form.ts';
 import { Callout, TableEmpty } from './StateViews.tsx';
-import type { AutoBindViewState, DeployedVaultResult } from './ApyxVaultDeployPanel.tsx';
 
 const ApyxVaultDeployPanel = lazy(() => import('./ApyxVaultDeployPanel.tsx'));
 const ApyxVaultDeployGuide = lazy(() => import('./ApyxVaultDeployPanel.tsx').then(m => ({ default: m.ApyxVaultDeployGuide })));
@@ -57,23 +60,37 @@ export interface ApyxWalletTabProps {
   state: ApyxExecStateView;
   liveError?: string | null;
   otherModuleOperators?: readonly (string | null | undefined)[];
+  deploySession?: DeploySessionMemory;
+  onDeploySessionChange?: Dispatch<SetStateAction<DeploySessionMemory>>;
   onRefresh: () => Promise<void>;
+  onCommit?: (next: ApyxExecStateView) => void;
   onExpired: () => void;
 }
 
-export function ApyxWalletTab({ state, liveError = null, otherModuleOperators = [], onRefresh, onExpired }: ApyxWalletTabProps) {
+export function ApyxWalletTab({
+  state,
+  liveError = null,
+  otherModuleOperators = [],
+  deploySession,
+  onDeploySessionChange,
+  onRefresh,
+  onCommit,
+  onExpired,
+}: ApyxWalletTabProps) {
   const dialog = useDialogGuard();
   const stateRef = useRef(state);
   stateRef.current = state;
 
   const [setupMode, setSetupMode] = useState<'deploy' | 'bind'>('deploy');
   const [profileJsonInput, setProfileJsonInput] = useState('');
-  const [vaultAddressInput, setVaultAddressInput] = useState('');
-  const [expectedCodeHashInput, setExpectedCodeHashInput] = useState('');
-  const [domainNameInput, setDomainNameInput] = useState('');
-  const [domainVersionInput, setDomainVersionInput] = useState('1');
+  const [vaultAddressInput, setVaultAddressInput] = useState(() => deploySession?.lastDeployed?.result.vaultAddress ?? '');
+  const [expectedCodeHashInput, setExpectedCodeHashInput] = useState(() => deploySession?.lastDeployed?.result.expectedCodeHash ?? '');
+  const [domainNameInput, setDomainNameInput] = useState(() => deploySession?.lastDeployed?.result.domainName ?? '');
+  const [domainVersionInput, setDomainVersionInput] = useState(() => deploySession?.lastDeployed?.result.domainVersion ?? '1');
   const [operatorPrivateKey, setOperatorPrivateKey] = useState('');
   const [deployOperatorKey, setDeployOperatorKey] = useState<string>(() => {
+    if (deploySession?.operatorPrivateKey) return deploySession.operatorPrivateKey;
+    if (state.wallet.configured) return '';
     try {
       return generateUniqueOperatorKey([
         state.wallet.operatorAddress,
@@ -87,14 +104,27 @@ export function ApyxWalletTab({ state, liveError = null, otherModuleOperators = 
   });
   const deployOperatorKeyRef = useRef(deployOperatorKey);
   deployOperatorKeyRef.current = deployOperatorKey;
-  const [deployRpcUrl, setDeployRpcUrl] = useState('');
+  const [deployCustomKeyMode, setDeployCustomKeyMode] = useState(() => Boolean(deploySession?.customKeyMode));
+  const [deployRpcUrl, setDeployRpcUrl] = useState(() => deploySession?.rpcUrl ?? '');
   const deployRpcUrlRef = useRef(deployRpcUrl);
   deployRpcUrlRef.current = deployRpcUrl;
-  const [autoBind, setAutoBind] = useState<AutoBindViewState>({ status: 'idle', message: null });
-  const lastDeployedRef = useRef<{ result: DeployedVaultResult; profileFile: DeployedProfileFile } | null>(null);
+  const [autoBind, setAutoBind] = useState<AutoBindViewState>(() => deploySession?.autoBind ?? { status: 'idle', message: null });
+  const lastDeployedRef = useRef<{ result: DeployedVaultResult; profileFile: DeployedProfileFile } | null>(deploySession?.lastDeployed ?? null);
   const autoBoundVaultRef = useRef<string | null>(null);
+  const bindAbortRef = useRef<AbortController | null>(null);
+  useEffect(() => () => { bindAbortRef.current?.abort(); }, []);
   const [deployedProfile, setDeployedProfile] = useState<DeployedProfileFile | null>(null);
-  const [expectedOwnerInput, setExpectedOwnerInput] = useState('');
+  const [expectedOwnerInput, setExpectedOwnerInput] = useState(() => deploySession?.lastDeployed?.result.owner ?? '');
+  useEffect(() => {
+    onDeploySessionChange?.({
+      operatorPrivateKey: deployOperatorKey,
+      customKeyMode: deployCustomKeyMode,
+      rpcUrl: deployRpcUrl,
+      wsRpcUrl: '',
+      lastDeployed: lastDeployedRef.current,
+      autoBind,
+    });
+  }, [deployOperatorKey, deployCustomKeyMode, deployRpcUrl, autoBind, onDeploySessionChange]);
   const [pinOperator, setPinOperator] = useState('');
   const [binding, setBinding] = useState(readVaultBinding);
   useEffect(() => subscribeVaultBinding(setBinding), []);
@@ -117,6 +147,7 @@ export function ApyxWalletTab({ state, liveError = null, otherModuleOperators = 
   useEffect(() => {
     if (!binding) setForceOfflineConsole(false);
   }, [binding]);
+  const knownOperators = useMemo(() => [state.wallet.operatorAddress], [state.wallet.operatorAddress]);
   const prevConfiguredRef = useRef(state.wallet.configured);
   useEffect(() => {
     const wasConfigured = prevConfiguredRef.current;
@@ -126,6 +157,7 @@ export function ApyxWalletTab({ state, liveError = null, otherModuleOperators = 
       autoBoundVaultRef.current = null;
       lastDeployedRef.current = null;
       setAutoBind({ status: 'idle', message: null });
+      setDeployCustomKeyMode(false);
       if (!deployOperatorKeyRef.current) {
         try {
           setDeployOperatorKey(generateUniqueOperatorKey([
@@ -210,12 +242,15 @@ export function ApyxWalletTab({ state, liveError = null, otherModuleOperators = 
       rpcUrl: deployRpcUrlRef.current,
     });
     if (!checked.ok) {
-      setAutoBind({ status: 'failed', message: `金库已上链，自动绑定参数校验未通过：${checked.error}`, canRetry: false, profileFile });
+      setAutoBind({ status: 'failed', message: `金库已上链，自动绑定参数校验未通过：${checked.error}`, canRetry: true, profileFile });
       return;
     }
     setBusySync(true);
     setNotice(null);
     setAutoBind({ status: 'binding', message: '金库已上链并核验指纹，正在自动绑定到服务器…', profileFile });
+    const ac = new AbortController();
+    bindAbortRef.current?.abort();
+    bindAbortRef.current = ac;
     try {
       const payload = checked.payload;
       const pin: VaultBinding = {
@@ -226,15 +261,17 @@ export function ApyxWalletTab({ state, liveError = null, otherModuleOperators = 
         domainName: payload.domainName,
         domainVersion: payload.domainVersion,
       };
-      await runWithTransientBindRetry(
-        () => api(`${APYX_EXEC_BASE}/wallet/setup`, { body: payload, timeoutMs: 25_000 }),
+      const next = await runWithTransientBindRetry(
+        () => api<ApyxExecStateView>(`${APYX_EXEC_BASE}/wallet/setup`, { body: payload, timeoutMs: 25_000 }),
         {
           shouldAbort: () => !dialog.isAlive(),
+          signal: ac.signal,
           onRetry: (nextAttempt, totalAttempts) => {
-            if (!dialog.isAlive()) return;
+            if (!dialog.isAlive()) { ac.abort(); return; }
             setAutoBind({
               status: 'binding',
               message: `服务端节点尚未同步到新部署的区块，正在自动重试绑定（第 ${nextAttempt}/${totalAttempts} 次）…`,
+              profileFile,
             });
           },
         },
@@ -242,9 +279,13 @@ export function ApyxWalletTab({ state, liveError = null, otherModuleOperators = 
       if (!dialog.isAlive()) return;
       autoBoundVaultRef.current = result.vaultAddress;
       rememberBinding(pin);
+      if (next && typeof next === 'object' && 'wallet' in next && next.wallet) {
+        onCommit?.(next);
+      }
       setDeployedProfile(profileFile);
       setForceOfflineConsole(false);
       setDeployOperatorKey('');
+      setDeployCustomKeyMode(false);
       setDeployRpcUrl('');
       setOperatorPrivateKey('');
       setExpectedOwnerInput('');
@@ -257,17 +298,32 @@ export function ApyxWalletTab({ state, liveError = null, otherModuleOperators = 
       setRpcUrl('');
       lastDeployedRef.current = null;
       setAutoBind({ status: 'idle', message: null });
+      onDeploySessionChange?.({ ...EMPTY_DEPLOY_SESSION });
       setNotice({
         tone: 'info',
         text: `金库已部署并自动绑定（${shortHex(result.vaultAddress, 10, 8)}），本机身份已锁定。请在下方 Owner 操作台授权或入金，并给 Operator 热钱包 ${shortHex(result.operator, 8, 6)} 转入少量 ETH 作 Gas。`,
       });
       await onRefresh();
     } catch (error) {
-      if (!dialog.isAlive()) return;
       if (error instanceof ApiError && error.status === 401) {
+        const failedState: AutoBindViewState = {
+          status: 'failed',
+          message: '登录会话已失效，请先点「备份私钥」并下载 profile.json 留存，再在新标签页重新登录后点「重试绑定」或前往绑定表单手动绑定。',
+          canRetry: true,
+          profileFile,
+        };
+        onDeploySessionChange?.(prev => ({
+          ...prev,
+          operatorPrivateKey: key,
+          rpcUrl: deployRpcUrlRef.current,
+          lastDeployed: { result, profileFile },
+          autoBind: failedState,
+        }));
+        if (dialog.isAlive()) setAutoBind(failedState);
         onExpired();
         return;
       }
+      if (!dialog.isAlive()) return;
       const errText = error instanceof Error ? error.message : '绑定金库失败';
       setAutoBind({
         status: 'failed',
@@ -276,6 +332,7 @@ export function ApyxWalletTab({ state, liveError = null, otherModuleOperators = 
         profileFile,
       });
     } finally {
+      if (bindAbortRef.current === ac) bindAbortRef.current = null;
       setBusySync(false);
     }
   };
@@ -329,16 +386,20 @@ export function ApyxWalletTab({ state, liveError = null, otherModuleOperators = 
         domainName: payload.domainName,
         domainVersion: payload.domainVersion,
       };
-      await api(`${APYX_EXEC_BASE}/wallet/setup`, {
+      const next = await api<ApyxExecStateView>(`${APYX_EXEC_BASE}/wallet/setup`, {
         body: payload,
         timeoutMs: 25_000,
       });
       rememberBinding(pin);
-      if (lastDeployedRef.current?.result.vaultAddress === payload.vaultAddress) {
+      if (next && typeof next === 'object' && 'wallet' in next && next.wallet) {
+        onCommit?.(next);
+      }
+      if (sameAddress(lastDeployedRef.current?.result.vaultAddress, payload.vaultAddress) && lastDeployedRef.current) {
         setDeployedProfile(lastDeployedRef.current.profileFile);
       }
       setForceOfflineConsole(false);
       setDeployOperatorKey('');
+      setDeployCustomKeyMode(false);
       setDeployRpcUrl('');
       setOperatorPrivateKey('');
       setExpectedOwnerInput('');
@@ -351,6 +412,7 @@ export function ApyxWalletTab({ state, liveError = null, otherModuleOperators = 
       setRpcUrl('');
       lastDeployedRef.current = null;
       setAutoBind({ status: 'idle', message: null });
+      onDeploySessionChange?.({ ...EMPTY_DEPLOY_SESSION });
       setNotice({ tone: 'info', text: '金库已绑定，Operator 私钥已保存到服务器（0o600）；资金与授权仍由冷钱包 Owner 掌握' });
       await onRefresh();
     } catch (error) {
@@ -404,6 +466,7 @@ export function ApyxWalletTab({ state, liveError = null, otherModuleOperators = 
       autoBoundVaultRef.current = null;
       lastDeployedRef.current = null;
       setAutoBind({ status: 'idle', message: null });
+      setDeployCustomKeyMode(false);
       handleRegenerateDeployKey();
       setNotice({ tone: 'info', text: isVaultMode ? 'Vault 代理配置与本地 Operator 私钥已从磁盘移除' : '热钱包已从磁盘删除' });
       await onRefresh();
@@ -718,10 +781,12 @@ export function ApyxWalletTab({ state, liveError = null, otherModuleOperators = 
                   operatorPrivateKey={deployOperatorKey}
                   onOperatorPrivateKeyChange={setDeployOperatorKey}
                   onRegenerateOperatorKey={handleRegenerateDeployKey}
+                  customKeyMode={deployCustomKeyMode}
+                  onCustomKeyModeChange={setDeployCustomKeyMode}
                   rpcUrl={deployRpcUrl}
                   onRpcUrlChange={setDeployRpcUrl}
                   disabled={busy}
-                  knownOperators={[w.operatorAddress]}
+                  knownOperators={knownOperators}
                   otherModuleOperators={otherModuleOperators}
                   autoBind={autoBind}
                   onRetryBind={() => {

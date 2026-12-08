@@ -4,7 +4,8 @@ import {
   ChevronDown, Copy, Download, ExternalLink, Eye, EyeOff, LoaderCircle, RefreshCw, Rocket, Sliders, Upload, Wallet,
 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
-import { FLASH_LOOP_MARKETS, type FlashLoopMarketKey } from '../../src/apyx/flash-loop-types.ts';
+import { validEthRpcUrl } from '../../src/apyx/contracts.ts';
+import { FLASH_LOOP_MARKETS, validWsRpcUrl, type FlashLoopMarketKey } from '../../src/apyx/flash-loop-types.ts';
 import { useDialogGuard } from './AppDialog.tsx';
 import { copyTextSafe, downloadJsonFile } from './apyx-browser-utils.ts';
 import {
@@ -21,8 +22,8 @@ import {
   buildCowDeployPlan, buildLoopDeployPlan, clearPendingVaultDeploy, formatDeployedProfileFile,
   operatorAddressFromPrivateKey, parseVaultArtifact, predictDeployAddress, probeVaultDeploy,
   readPendingVaultDeploy, savePendingVaultDeploy, stripPlanData,
-  type DeployedProfileFile, type LoopDeployRouterId, type PendingVaultDeploy, type VaultArtifact,
-  type VaultDeployKind, type VaultDeployPlan,
+  type AutoBindViewState, type DeployedProfileFile, type DeployedVaultResult, type DeploySessionMemory,
+  type LoopDeployRouterId, type PendingVaultDeploy, type VaultArtifact, type VaultDeployKind, type VaultDeployPlan,
 } from './apyx-vault-deploy.ts';
 import {
   chainIdLabel, fetchBrowserTxReceiptOnce, formatBrowserWalletError, readBrowserCode, readBrowserLatestNonce, readBrowserPendingNonce,
@@ -30,23 +31,7 @@ import {
 } from './eth-browser-wallet.ts';
 import { Callout } from './StateViews.tsx';
 
-export interface DeployedVaultResult {
-  kind: VaultDeployKind;
-  vaultAddress: string;
-  expectedCodeHash: string;
-  owner: string;
-  operator: string;
-  domainName?: string;
-  domainVersion?: string;
-  marketId?: string;
-}
-
-export interface AutoBindViewState {
-  status: 'idle' | 'binding' | 'failed' | 'missing-key';
-  message: string | null;
-  canRetry?: boolean;
-  profileFile?: DeployedProfileFile | null;
-}
+export type { AutoBindViewState, DeployedVaultResult, DeploySessionMemory };
 
 export interface ApyxVaultDeployPanelProps {
   kind: VaultDeployKind;
@@ -54,6 +39,9 @@ export interface ApyxVaultDeployPanelProps {
   operatorPrivateKey: string;
   onOperatorPrivateKeyChange?: (nextKey: string) => void;
   onRegenerateOperatorKey?: (extraExclude?: readonly (string | null | undefined)[]) => void;
+  /** 热钱包来源是否由用户手动录入已有私钥（由父组件提升保持，切出再切回时不误标为自动生成）。 */
+  customKeyMode?: boolean;
+  onCustomKeyModeChange?: (next: boolean) => void;
   rpcUrl?: string;
   onRpcUrlChange?: (next: string) => void;
   wsRpcUrl?: string;
@@ -108,6 +96,82 @@ function resultFromPlan(plan: PendingVaultDeploy['plan'], vaultAddress: string, 
   };
 }
 
+export function ApyxDeployMemoryBackup({
+  kind,
+  session,
+  onRetryRefresh,
+}: {
+  kind: VaultDeployKind;
+  session: DeploySessionMemory;
+  onRetryRefresh?: () => void;
+}) {
+  const { copiedTag, handleCopyTag } = useCopyTag(copyTextSafe);
+  const [showKey, setShowKey] = useState(false);
+  const [dlError, setDlError] = useState<string | null>(null);
+  const pending = readPendingVaultDeploy(kind);
+  const deployed = session.lastDeployed;
+  const derived = operatorAddressFromPrivateKey(session.operatorPrivateKey);
+  const hasRelevantMemory = Boolean(deployed || (pending && derived && derived === pending.plan.operator));
+  if (!hasRelevantMemory) return null;
+
+  const vaultAddr = deployed?.result.vaultAddress ?? pending?.predictedAddress ?? '';
+  const operatorAddr = deployed?.result.operator ?? pending?.plan.operator ?? derived ?? '';
+  const keyMatches = Boolean(derived && operatorAddr && derived === operatorAddr.toLowerCase());
+  const profileFile = deployed?.profileFile ?? session.autoBind.profileFile ?? null;
+
+  return <section className="panel apyx-panel">
+    <div className="panel-head">
+      <div>
+        <h2>{KIND_LABEL[kind]} · 本页内存备份与续期恢复</h2>
+        <p className="panel-sub">以下信息仅来自当前标签页内存（不含服务端数据，未写入本地存储）；请勿直接刷新页面。</p>
+      </div>
+    </div>
+    <div className="apyx-stack">
+      <Callout tone="warning">
+        登录会话已失效或服务暂不可达，但刚部署的{KIND_LABEL[kind]}（{vaultAddr ? shortHex(vaultAddr, 10, 8) : '待核对'}）与专用热钱包（{operatorAddr ? shortHex(operatorAddr, 8, 6) : '—'}）已完整暂存在当前页面内存。请先备份热私钥并下载 <code>profile.json</code>，再在新标签页重新登录后点击「重新连接并继续绑定」。
+      </Callout>
+      {dlError ? <Callout tone="error">{dlError}</Callout> : null}
+      <div className="apyx-btn-row">
+        {keyMatches && session.operatorPrivateKey ? (
+          <button type="button" className="button secondary" onClick={() => setShowKey(v => !v)}>
+            {showKey ? <EyeOff size={14} aria-hidden="true" /> : <Eye size={14} aria-hidden="true" />} {showKey ? '隐藏私钥' : '备份私钥'}
+          </button>
+        ) : null}
+        {profileFile ? (
+          <button
+            type="button"
+            className="button secondary"
+            onClick={() => {
+              if (!downloadJsonFile(profileFile.filename, profileFile.content)) {
+                setDlError('浏览器阻止了下载，请检查下载权限');
+              } else {
+                setDlError(null);
+              }
+            }}
+          >
+            <Download size={14} aria-hidden="true" /> 下载 profile.json
+          </button>
+        ) : null}
+        {onRetryRefresh ? (
+          <button type="button" className="button primary" onClick={onRetryRefresh}>
+            重新连接并继续绑定
+          </button>
+        ) : null}
+      </div>
+      {showKey && keyMatches && session.operatorPrivateKey ? (
+        <div className="apyx-stack">
+          <pre className="apyx-code-block">{session.operatorPrivateKey}</pre>
+          <div className="apyx-btn-row">
+            <button type="button" className="apyx-seg-btn" onClick={() => void handleCopyTag('mem-pk', session.operatorPrivateKey)}>
+              <Copy size={12} aria-hidden="true" /> {copiedTag === 'mem-pk' ? '已复制私钥' : '复制私钥备份'}
+            </button>
+          </div>
+        </div>
+      ) : null}
+    </div>
+  </section>;
+}
+
 export function ApyxVaultDeployGuide({ kind }: { kind: VaultDeployKind }) {
   return <details className="apyx-details">
     <summary><ChevronDown size={14} aria-hidden="true" />部署与绑定指南（CoW 金库与循环贷金库通用）</summary>
@@ -130,6 +194,8 @@ export default function ApyxVaultDeployPanel({
   operatorPrivateKey,
   onOperatorPrivateKeyChange,
   onRegenerateOperatorKey,
+  customKeyMode: controlledCustomKeyMode,
+  onCustomKeyModeChange,
   rpcUrl = '',
   onRpcUrlChange,
   wsRpcUrl = '',
@@ -159,7 +225,12 @@ export default function ApyxVaultDeployPanel({
   const [ownerInput, setOwnerInput] = useState('');
   const [ownerTouched, setOwnerTouched] = useState(false);
   const [operatorInput, setOperatorInput] = useState('');
-  const [customKeyMode, setCustomKeyMode] = useState(false);
+  const [localCustomKeyMode, setLocalCustomKeyMode] = useState(false);
+  const customKeyMode = controlledCustomKeyMode ?? localCustomKeyMode;
+  const setCustomKeyMode = (next: boolean) => {
+    setLocalCustomKeyMode(next);
+    onCustomKeyModeChange?.(next);
+  };
   const [showKeyBackup, setShowKeyBackup] = useState(false);
 
   const derivedOperator = operatorAddressFromPrivateKey(operatorPrivateKey);
@@ -185,10 +256,10 @@ export default function ApyxVaultDeployPanel({
     if (!ownerTouched && walletConn?.address) setOwnerInput(walletConn.address);
   }, [walletConn?.address, ownerTouched]);
 
-  // 自动生成的热钱包若与刚连接/切换的冷钱包或异步到达的已知 Operator 撞址，自动重新生成（仅在无在途部署、未等待补绑、非手动私钥模式下）。
+  // 自动生成的热钱包若与刚连接/切换的冷钱包或异步到达的已知 Operator 撞址，自动重新生成（仅在空闲、无在途部署、未等待补绑、非手动私钥模式下）。
   useEffect(() => {
-    const waitingBind = autoBind?.status === 'binding' || autoBind?.status === 'failed';
-    if (pending || deployed || waitingBind || customKeyMode || cleanExternalOperator || !derivedOperator || !onRegenerateOperatorKey) return;
+    const unboundDeploy = Boolean(autoBind && autoBind.status !== 'idle');
+    if (busy !== null || pending || deployed || unboundDeploy || customKeyMode || cleanExternalOperator || !derivedOperator || !onRegenerateOperatorKey) return;
     const known = collectKnownOperators(kind, knownOperators, otherModuleOperators);
     const walletAddr = walletConn?.address?.toLowerCase() ?? '';
     const ownerAddr = ownerInput.trim().toLowerCase();
@@ -198,7 +269,7 @@ export default function ApyxVaultDeployPanel({
     if (collides) {
       onRegenerateOperatorKey([walletAddr, ownerAddr, ...known.all, derivedOperator]);
     }
-  }, [pending, deployed, autoBind?.status, customKeyMode, cleanExternalOperator, derivedOperator, kind, knownOperators, otherModuleOperators, walletConn?.address, ownerInput, onRegenerateOperatorKey]);
+  }, [busy, pending, deployed, autoBind?.status, customKeyMode, cleanExternalOperator, derivedOperator, kind, knownOperators, otherModuleOperators, walletConn?.address, ownerInput, onRegenerateOperatorKey]);
 
   const onArtifactFile = async (file: File | undefined) => {
     if (!file) return;
@@ -213,6 +284,25 @@ export default function ApyxVaultDeployPanel({
 
   const buildPlan = (): { ok: true; plan: VaultDeployPlan; summary: string } | { ok: false; error: string } => {
     if (!artifact) return { ok: false, error: '请先选择编译产物' };
+    if (willAutoBind) {
+      const cleanRpc = rpcUrl.trim();
+      if (cleanRpc) {
+        if (kind === 'cow' ? !/^https?:\/\/[^\s@]+$/i.test(cleanRpc) : !validEthRpcUrl(cleanRpc)) {
+          return {
+            ok: false,
+            error: kind === 'cow'
+              ? '高级参数中的自定义主网 RPC 须为 http(s):// 地址，且不能含内联账号密码'
+              : '高级参数中的以太坊主网 HTTP RPC 须为 https://（本机/内网/Tailscale 节点允许 http://），且不能含账密或 hash',
+          };
+        }
+      }
+      if (kind === 'loop') {
+        const cleanWs = wsRpcUrl.trim();
+        if (cleanWs && !validWsRpcUrl(cleanWs)) {
+          return { ok: false, error: '高级参数中的 WebSocket RPC 须为 wss:// 或本机/内网/Tailscale ws:// 地址，且不能含账密或 hash' };
+        }
+      }
+    }
     if (kind === 'cow') {
       const checked = validateVaultGuardDraft({
         ...cowGuard,
@@ -334,7 +424,7 @@ export default function ApyxVaultDeployPanel({
   };
 
   const handleDeploy = async () => {
-    if (busyRef.current || !activeWallet) return;
+    if (busyRef.current || locked || hasUnboundDeploy || !activeWallet) return;
     const existing = readPendingVaultDeploy(kind);
     if (pending || existing) {
       if (existing) setPending(existing);
@@ -458,13 +548,13 @@ export default function ApyxVaultDeployPanel({
   const cowField = (key: keyof VaultGuardDraft, label: string, id: string) => (
     <div className="apyx-field">
       <label htmlFor={id}>{label}</label>
-      <input id={id} type="text" value={String(cowGuard[key] ?? '')} onChange={e => setCowGuard(prev => ({ ...prev, [key]: e.target.value }))} />
+      <input id={id} type="text" disabled={locked || pending !== null} value={String(cowGuard[key] ?? '')} onChange={e => setCowGuard(prev => ({ ...prev, [key]: e.target.value }))} />
     </div>
   );
   const loopField = (key: keyof FlashLoopGuardDraft, label: string, id: string) => (
     <div className="apyx-field">
       <label htmlFor={id}>{label}</label>
-      <input id={id} type="text" value={String(loopGuard[key])} onChange={e => setLoopGuard(prev => ({ ...prev, [key]: e.target.value }))} />
+      <input id={id} type="text" disabled={locked || pending !== null} value={String(loopGuard[key])} onChange={e => setLoopGuard(prev => ({ ...prev, [key]: e.target.value }))} />
     </div>
   );
 
@@ -472,17 +562,20 @@ export default function ApyxVaultDeployPanel({
   const idp = `vd-${kind}`;
   const isAutoBinding = autoBind?.status === 'binding';
   const hasPendingBind = autoBind?.status === 'binding' || autoBind?.status === 'failed';
+  const hasUnboundDeploy = Boolean(autoBind && autoBind.status !== 'idle');
   const locked = disabled || busy !== null || isAutoBinding;
   const willAutoBind = Boolean(derivedOperator && !hasExternalOperatorOverride);
   const pendingKeyMatches = Boolean(pending && derivedOperator && derivedOperator === pending.plan.operator);
   const keyEditLocked = locked || pending !== null || hasPendingBind || Boolean(deployed && derivedOperator === deployed.result.operator);
   const step1Done = artifact !== null;
   const step2Done = Boolean(walletConn?.isMainnet && operatorAddr);
-  const canDeploy = Boolean(!locked && !hasPendingBind && artifact && walletConn?.isMainnet && operatorAddr && pending === null);
+  const canDeploy = Boolean(!locked && !hasUnboundDeploy && artifact && walletConn?.isMainnet && operatorAddr && pending === null);
   const deployBlocker = pending
     ? '先处理上方待核对的部署'
     : isAutoBinding
     ? '正在自动绑定…'
+    : autoBind?.status === 'missing-key'
+    ? '刚部署的金库尚未绑定，请先前往「绑定已有金库」补填原私钥完成绑定'
     : hasPendingBind
     ? '刚部署的金库尚未绑定，请先重试绑定或切到绑定表单完成绑定'
     : !artifact
@@ -747,28 +840,28 @@ export default function ApyxVaultDeployPanel({
             {kind === 'cow' ? <>
               <div className="apyx-field">
                 <label htmlFor={`${idp}-dn`}>EIP-712 domainName</label>
-                <input id={`${idp}-dn`} type="text" value={domainName} onChange={e => setDomainName(e.target.value)} />
+                <input id={`${idp}-dn`} type="text" disabled={locked || pending !== null} value={domainName} onChange={e => setDomainName(e.target.value)} />
               </div>
               <div className="apyx-field">
                 <label htmlFor={`${idp}-dv`}>EIP-712 domainVersion</label>
-                <input id={`${idp}-dv`} type="text" value={domainVersion} onChange={e => setDomainVersion(e.target.value)} />
+                <input id={`${idp}-dv`} type="text" disabled={locked || pending !== null} value={domainVersion} onChange={e => setDomainVersion(e.target.value)} />
               </div>
               {cowField('maxBuyPrice', 'apxUSD 静态最高买价', `${idp}-mb`)}
               {cowField('minSellPrice', 'apxUSD 静态最低卖价', `${idp}-ms`)}
               {cowField('maxOrderDuration', '订单最长有效期（秒，60–600）', `${idp}-dur`)}
-              <label className="apyx-check"><input type="checkbox" checked={cowGuard.allowSellOrders} onChange={e => setCowGuard(prev => ({ ...prev, allowSellOrders: e.target.checked }))} /> 允许 apxUSD 卖单</label>
-              <label className="apyx-check"><input type="checkbox" checked={enableApyUsd} onChange={e => setEnableApyUsd(e.target.checked)} /> 启用 apyUSD 副标的</label>
+              <label className="apyx-check"><input type="checkbox" disabled={locked || pending !== null} checked={cowGuard.allowSellOrders} onChange={e => setCowGuard(prev => ({ ...prev, allowSellOrders: e.target.checked }))} /> 允许 apxUSD 卖单</label>
+              <label className="apyx-check"><input type="checkbox" disabled={locked || pending !== null} checked={enableApyUsd} onChange={e => setEnableApyUsd(e.target.checked)} /> 启用 apyUSD 副标的</label>
               {enableApyUsd ? <>
                 {cowField('secondaryMaxBuyPrice', 'apyUSD 静态最高买价', `${idp}-smb`)}
                 {cowField('secondaryMinSellPrice', 'apyUSD 静态最低卖价', `${idp}-sms`)}
-                <label className="apyx-check"><input type="checkbox" checked={Boolean(cowGuard.allowSecondarySellOrders)} onChange={e => setCowGuard(prev => ({ ...prev, allowSecondarySellOrders: e.target.checked }))} /> 允许 apyUSD 卖单</label>
+                <label className="apyx-check"><input type="checkbox" disabled={locked || pending !== null} checked={Boolean(cowGuard.allowSecondarySellOrders)} onChange={e => setCowGuard(prev => ({ ...prev, allowSecondarySellOrders: e.target.checked }))} /> 允许 apyUSD 卖单</label>
               </> : null}
-              <label className="apyx-check"><input type="checkbox" checked={enableKyber} onChange={e => setEnableKyber(e.target.checked)} /> 启用 Kyber DSLO 通道</label>
+              <label className="apyx-check"><input type="checkbox" disabled={locked || pending !== null} checked={enableKyber} onChange={e => setEnableKyber(e.target.checked)} /> 启用 Kyber DSLO 通道</label>
               {enableKyber ? cowField('maxProtocolFeeUnits', 'Kyber 最高协议费（units / 100k，100–500）', `${idp}-fee`) : null}
             </> : <>
               {LOOP_DEPLOY_ROUTERS.map(r => (
                 <label key={r.id} className="apyx-check">
-                  <input type="checkbox" checked={routers.includes(r.id)} onChange={e => setRouters(prev => e.target.checked ? [...prev, r.id] : prev.filter(x => x !== r.id))} /> 初始路由 {r.label}
+                  <input type="checkbox" disabled={locked || pending !== null} checked={routers.includes(r.id)} onChange={e => setRouters(prev => e.target.checked ? [...prev, r.id] : prev.filter(x => x !== r.id))} /> 初始路由 {r.label}
                 </label>
               ))}
               {loopField('maxBuyPrice', `静态最高买价（${loanSymbol} / apyUSD）`, `${idp}-mb`)}
@@ -781,7 +874,7 @@ export default function ApyxVaultDeployPanel({
               {loopField('maxEquityPerTx', `单笔自有本金硬顶（${loanSymbol}）`, `${idp}-eq`)}
               {loopField('maxEquityTopUpPerTx', `单笔平仓补债上限（${loanSymbol}）`, `${idp}-top`)}
               {loopField('maxBribeEth', '单笔条件贿赂硬顶（ETH）', `${idp}-bribe`)}
-              <label className="apyx-check"><input type="checkbox" checked={loopGuard.allowOperatorDeLoop} onChange={e => setLoopGuard(prev => ({ ...prev, allowOperatorDeLoop: e.target.checked }))} /> 允许热钱包平仓</label>
+              <label className="apyx-check"><input type="checkbox" disabled={locked || pending !== null} checked={loopGuard.allowOperatorDeLoop} onChange={e => setLoopGuard(prev => ({ ...prev, allowOperatorDeLoop: e.target.checked }))} /> 允许热钱包平仓</label>
             </>}
           </div>
           <p className="apyx-ref-foot">协议、代币与市场地址都取平台内置的主网常量，不可修改。{kind === 'loop' ? '价格护栏请对照当前预言机价格核对后再部署。' : ''}</p>

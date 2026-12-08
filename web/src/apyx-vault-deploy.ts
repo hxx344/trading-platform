@@ -369,6 +369,43 @@ export interface DeployedProfileFile {
   profile: Record<string, unknown>;
 }
 
+export interface DeployedVaultResult {
+  kind: VaultDeployKind;
+  vaultAddress: string;
+  expectedCodeHash: string;
+  owner: string;
+  operator: string;
+  domainName?: string;
+  domainVersion?: string;
+  marketId?: string;
+}
+
+export interface AutoBindViewState {
+  status: 'idle' | 'binding' | 'failed' | 'missing-key';
+  message: string | null;
+  canRetry?: boolean;
+  profileFile?: DeployedProfileFile | null;
+}
+
+/** 仅存在当前标签页内存（提升至 ApyxPage 持有）的部署临时态；不含任何服务端数据、绝不写浏览器存储。 */
+export interface DeploySessionMemory {
+  operatorPrivateKey: string;
+  customKeyMode: boolean;
+  rpcUrl: string;
+  wsRpcUrl: string;
+  lastDeployed: { result: DeployedVaultResult; profileFile: DeployedProfileFile } | null;
+  autoBind: AutoBindViewState;
+}
+
+export const EMPTY_DEPLOY_SESSION: DeploySessionMemory = {
+  operatorPrivateKey: '',
+  customKeyMode: false,
+  rpcUrl: '',
+  wsRpcUrl: '',
+  lastDeployed: null,
+  autoBind: { status: 'idle', message: null },
+};
+
 /** 生成可下载的 profile.json 文件名与文本内容（零私钥）。 */
 export function formatDeployedProfileFile(
   plan: VaultDeployPlan | PendingVaultDeploy['plan'],
@@ -436,14 +473,12 @@ const TRANSIENT_BIND_ERROR_CODES = new Set([
   'rpc_incomplete',
 ]);
 
-/** 仅把后端确定尚未落盘的 RPC 滞后/节点暂不可用归类为可自动重试错误；401/400/角色冲突/超时绝不盲目重试。 */
+/** 仅把后端确定尚未落盘的 RPC 滞后/节点暂不可用归类为可自动重试错误；裸 502/401/400/角色冲突/超时绝不盲目重试（L039/L092）。 */
 export function isTransientBindRpcError(error: unknown): boolean {
   if (!error || typeof error !== 'object') return false;
-  const err = error as { status?: unknown; code?: unknown };
+  const err = error as { code?: unknown };
   const code = typeof err.code === 'string' ? err.code : '';
-  const status = typeof err.status === 'number' ? err.status : null;
-  if (TRANSIENT_BIND_ERROR_CODES.has(code)) return true;
-  return status === 502 && code === '';
+  return TRANSIENT_BIND_ERROR_CODES.has(code);
 }
 
 /** 部署上链后自动绑定的有界退避重试：仅针对服务端 RPC 尚未追上最新区块等瞬态错误，组件卸载或中止时立即停止。 */
@@ -453,21 +488,31 @@ export async function runWithTransientBindRetry<T>(
     delaysMs?: readonly number[];
     onRetry?: (nextAttempt: number, totalAttempts: number, delayMs: number, error: unknown) => void;
     shouldAbort?: () => boolean;
+    signal?: AbortSignal;
     sleep?: (ms: number) => Promise<void>;
   } = {},
 ): Promise<T> {
   const delays = opts.delaysMs ?? AUTO_BIND_RETRY_DELAYS_MS;
   const totalAttempts = delays.length + 1;
-  const sleep = opts.sleep ?? (ms => new Promise<void>(resolve => { globalThis.setTimeout(resolve, ms); }));
+  const aborted = () => Boolean(opts.signal?.aborted || opts.shouldAbort?.());
+  const sleep = opts.sleep ?? (ms => new Promise<void>(resolve => {
+    if (opts.signal?.aborted) { resolve(); return; }
+    const onAbort = () => { globalThis.clearTimeout(timer); resolve(); };
+    const timer = globalThis.setTimeout(() => {
+      opts.signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    opts.signal?.addEventListener('abort', onAbort, { once: true });
+  }));
   for (let i = 0; ; i += 1) {
     try {
       return await attempt(i);
     } catch (error) {
-      if (i >= delays.length || opts.shouldAbort?.() || !isTransientBindRpcError(error)) throw error;
+      if (i >= delays.length || aborted() || !isTransientBindRpcError(error)) throw error;
       const delayMs = delays[i]!;
       opts.onRetry?.(i + 2, totalAttempts, delayMs, error);
       await sleep(delayMs);
-      if (opts.shouldAbort?.()) throw error;
+      if (aborted()) throw error;
     }
   }
 }

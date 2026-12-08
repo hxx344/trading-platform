@@ -749,7 +749,7 @@ EOA 以热钱包、Vault 以金库作为订单所有者和收款人。单笔查�
 - 不部署 `PoolSwapAdapter`：循环贷绑定时它是可选项，仍按原方式在 `profile.json` 中补填。
 - 不经服务端或服务器热钱包代发：部署交易只由冷钱包签名。
 
-### 14.6 一键部署极简化、自动生成热钱包与部署后自动绑定（R3，回滚版本 v0.219.5）
+### 14.6 一键部署极简化、自动生成热钱包与部署后自动绑定（R3，回滚版本 v0.219.6）
 
 - **用户可见行为**：
   1. 两处未配置金库卡片（「热钱包与授权」态 A 与「apyUSD 循环贷」绑定区）改为顶部模式切换：默认直接展示**「一键部署新金库」**，次页签为**「绑定已有金库」**（完整保留原有 `profile.json` 导入、手工表单与纯本机应急恢复入口）。若本机存在未决的在途部署记录，默认停留在「一键部署新金库」并展示核对恢复栏。
@@ -761,15 +761,15 @@ EOA 以热钱包、Vault 以金库作为订单所有者和收款人。单笔查�
 - **影响面与待改文件**：
   - `web/src/apyx-vault-deploy.ts`：新增无 DOM 纯逻辑 `generateUniqueOperatorKey`、`operatorAddressFromPrivateKey`、`isTransientBindRpcError`、`runWithTransientBindRetry`、`formatDeployedProfileFile`。
   - `web/src/ApyxVaultDeployPanel.tsx`：3 步极简展开视图、自动热钱包展示/换一把/可选备份/改用已有私钥、折叠「高级参数」、待核对记录与内存私钥匹配提示、绑定重试展示（保持零 `api`/`fetch` 与零私钥持久化边界）。
-  - `web/src/ApyxPage.tsx`、`web/src/ApyxWalletTab.tsx`、`web/src/ApyxFlashLoopTab.tsx`、`web/src/ApyxLoopVaultPanel.tsx`：模式切换、双模块互相透传 `knownOperators`、内存自动热钱包管理、部署后有界重试自动绑定与就绪态 `profile.json` 下载入口。
+  - `web/src/ApyxPage.tsx`、`web/src/ApyxWalletTab.tsx`、`web/src/ApyxFlashLoopTab.tsx`、`web/src/ApyxLoopVaultPanel.tsx`：模式切换、双模块互相透传 `otherModuleOperators`（含另一模块金库地址）、`ApyxPage` 托管的纯浏览器内存部署会话（不含服务端数据，401 会话失效触发子面板卸载时渲染独立纯本地备份卡保留私钥备份、`profile.json` 下载与重连入口，绝不因卸树失钥）、部署后有界重试自动绑定（CoW 绑定后即时 `onCommit`）与就绪态 `profile.json` 下载入口。
   - `web/src/styles.css`：如有需要仅增补 `.aster-desk .apyx-*` 局部样式（零内联样式）。
   - `test/apyx-vault-deploy.test.ts`、`web/browser/apyx-vault-deploy.test.mjs`：补充自动热钱包冲突避让、瞬态 RPC 重试判定、profile 构造、私钥不落盘静态门禁与无头 Chrome 双端验收测试。
   - **不改**：后端接口、引擎校验、SQLite、钱包磁盘格式与私有合约仓。
 - **失败边界与回滚**：
   - 自动生成热钱包撞址（含切换冷钱包撞址）在生成与发送前双重拦截，后端 `wallet_shared` 仍为最终兜底。
-  - 自动绑定仅对确定未落盘的瞬态 RPC 滞后错误做有限重试；对 `401`、`400`、`operator_mismatch`、`wallet_shared`、`vault_code_mismatch` 与客户端超时绝不盲目重试。
+  - 自动绑定仅对后端明确返回未落盘错误码（`vault_code_missing` / `rpc_unavailable` / `rpc_incomplete`）做有限重试；对裸 `502`、`401`、`400`、`operator_mismatch`、`wallet_shared`、`vault_code_mismatch` 与客户端超时绝不盲目重试。遇到 `401` 会话失效时立即切入失败态释放「备份私钥」「下载 `profile.json`」与「重试绑定」，避免刷新页面丢失内存私钥。
   - 页面刷新导致内存私钥丢失时，不丢失在途部署记录；上链后用户可凭备份私钥绑定，或先下载 `profile.json` 并由冷钱包在 Owner 操作台更换 Operator。
-  - 回滚：纯前端改动，无配置或数据迁移，回退到 `v0.219.5`（`sudo bash install.sh --version v0.219.5`）即可。
+  - 回滚：纯前端改动，无配置或数据迁移，回退到 `v0.219.6`（`sudo bash install.sh --version v0.219.6`）即可。
 - **本次不做**：不把自动生成的 Operator 私钥写入浏览器持久存储；不在服务端生成私钥；不合并两个金库。
 
 ## 15 安全审计整改与高水位防毒化加固（v0.219.2，R3，回滚版本 v0.219.1）

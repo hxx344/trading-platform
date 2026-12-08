@@ -418,10 +418,10 @@ test('自动绑定瞬态 RPC 重试：仅重试确定未落盘的节点滞后错
   assert.equal(isTransientBindRpcError({ status: 409, code: 'vault_code_missing' }), true);
   assert.equal(isTransientBindRpcError({ status: 502, code: 'rpc_unavailable' }), true);
   assert.equal(isTransientBindRpcError({ status: 502, code: 'rpc_incomplete' }), true);
-  assert.equal(isTransientBindRpcError({ status: 502, code: '' }), true);
-  assert.equal(isTransientBindRpcError({ status: 502 }), true);
 
   for (const nonTransient of [
+    { status: 502, code: '' },
+    { status: 502 },
     { status: 401, code: 'unauthorized' },
     { status: 400, code: 'bad_request' },
     { status: 409, code: 'wallet_exists' },
@@ -492,6 +492,24 @@ test('自动绑定瞬态 RPC 重试：仅重试确定未落盘的节点滞后错
     /lag-3/,
   );
   assert.equal(exhaustTries, 3);
+
+  // AbortSignal 在默认定时器等待期间立即中止并退出（不空等 60 秒）
+  const ac = new AbortController();
+  const t0 = Date.now();
+  let sigTries = 0;
+  await assert.rejects(
+    runWithTransientBindRetry(async () => {
+      sigTries += 1;
+      throw Object.assign(new Error('lag-signal'), { status: 409, code: 'vault_code_missing' });
+    }, {
+      delaysMs: [60_000],
+      signal: ac.signal,
+      onRetry: () => { setTimeout(() => ac.abort(), 15); },
+    }),
+    /lag-signal/,
+  );
+  assert.equal(sigTries, 1);
+  assert.ok(Date.now() - t0 < 2_000, 'AbortSignal 应立即取消退避定时器');
 });
 
 test('部署面板静态门禁：严守 CSP、零字节码、零旧合约名，私钥只用于本机推导地址且不落盘', () => {

@@ -1929,7 +1929,10 @@ export class ApyxStrcHedger {
                   error: '满请求有效期连续查无且后置账户空仓/净仓核对一致，确认未创建',
                 };
                 try {
-                  this.store.updateHedge(rejected);
+                  if (!this.store.rejectUncreatedHedge(rejected)) {
+                    return { settled: false, hedge: this.store.getHedge(current.clientOrderId) ?? current,
+                      reason: '原单在判定未创建前出现新证据或归属变化，保留原号继续核查' };
+                  }
                 } catch (dbErr) {
                   const reason = this.handleDbWriteFailure(current.clientOrderId, '核查确认未创建落库', dbErr);
                   return { settled: false, hedge: current, reason };

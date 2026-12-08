@@ -22,7 +22,7 @@ import {
   COW_KNOWN_APP_DATA_HASHES, COW_MAX_BATCH_CANCEL, COW_MIN_TTL_SEC, encodeCowFilledAmountCall,
   hashCowOrderStruct, isKnownCowAppDataHash, packCowOrderUid, signCowCancellations, signCowOrder, signVaultCowOrder, unpackCowOrderUid,
 } from './cow-eip712.ts';
-import { ApyxExecStore, cowProofKey, type CowBlockProof } from './exec-store.ts';
+import { ApyxExecStore, cowProofKey, cowRealizedPnlUsd, type CowBlockProof } from './exec-store.ts';
 import { restoreCowProof, type CowProofProgress } from './cow-finality.ts';
 import {
   APYX_CRASH_RESUME_MAX_COUNT,
@@ -230,6 +230,7 @@ const DRAIN_WAIT_MS = 4_000;
 const DRAIN_CANCEL_TIMEOUT_MS = 3_000;
 const URGENT_STRC_BOOK_TIMEOUT_MS = 2_000;
 const MANUAL_SHORT_CLOSE_REASON = '已请求仅平清 STRC 空单，须核清原委托和关联卖单；剩余空仓可再次人工平清';
+const UNSETTLED_HEDGE_RECHECK_MS = 30_000;
 const STRC_HISTORY_WINDOW_MS = 6 * 60_000;
 const WALLET_POLL_FAST_MS = 15_000;
 const WALLET_POLL_RUNNING_MS = 20_000;
@@ -814,6 +815,7 @@ export class ApyxExecEngine {
   private lastMarginPreflightNotional = 0;
   private lastMarginPreflightResult: { ok: boolean; reason: string | null } = { ok: true, reason: null };
   private lastTickAt = 0;
+  private nextHedgeRecheckAt = 0;
 
   // 钱包与主网状态
   private walletEpoch = 0;
@@ -2074,8 +2076,9 @@ export class ApyxExecEngine {
         const netShort = sub(pos.hedgedStrcQty, pos.unwoundStrcQty);
         const hasResidualShort = !isZero(netShort);
         const openOrders = this.store.listTrackingCowOrders(pos.mode).filter(o => o.positionId === pos.id);
+        const unsettledExit = this.store.hasUnsettledExitOrder(pos);
         const unsettledHedges = this.store.listUnsettledHedges().filter(h => h.positionId === pos.id);
-        const hasPendingRisk = hasResidualShort || openOrders.length > 0 || unsettledHedges.length > 0;
+        const hasPendingRisk = hasResidualShort || openOrders.length > 0 || unsettledExit || unsettledHedges.length > 0;
 
         if (hasPendingRisk && !force) {
           if (hasResidualShort) {
@@ -2085,11 +2088,11 @@ export class ApyxExecEngine {
               `持仓仍有未平清的 Binance STRC 空单敞口（净空 ${netShort} STRC），禁止直接归档；请先平清或确认现场后使用 force=true 并填写核对备注`,
             );
           }
-          if (openOrders.length > 0) {
+          if (openOrders.length > 0 || unsettledExit) {
             throw new ContractError(
               409,
               'open_orders',
-              `持仓仍有 ${openOrders.length} 笔关联未结 CoW 挂单，请待挂单撤销或到期结清后再归档；若已人工核实请使用 force=true 并填写核对备注`,
+              `持仓跟踪中的 CoW 挂单 ${openOrders.length} 笔，退出卖单终局收付${unsettledExit ? '待核' : '已核'}。请核清后归档；若已人工核实请使用 force=true 并填写核对备注`,
             );
           }
           throw new ContractError(
@@ -2099,12 +2102,12 @@ export class ApyxExecEngine {
           );
         }
         if (hasPendingRisk && !note) {
-          throw new ContractError(400, 'audit_note_required', '存在残余空单、未结挂单或未结对冲委托时，强制归档必须填写人工核对备注');
+          throw new ContractError(400, 'audit_note_required', '存在残余空单、未结挂单、卖单终局收付待核或未结对冲委托时，强制归档必须填写人工核对备注');
         }
 
         const at = this.now();
         const attentionReason = hasPendingRisk
-          ? `人工核实归档（强制覆盖：净空 ${netShort} STRC，关联挂单 ${openOrders.length}，未结对冲 ${unsettledHedges.length}）：${note}`
+          ? `人工核实归档（强制覆盖：净空 ${netShort} STRC，关联挂单 ${openOrders.length}，退出卖单终局收付${unsettledExit ? '待核' : '已核'}，未结对冲 ${unsettledHedges.length}）：${note}`
           : (note ? `人工核实归档：${note}` : '人工核实归档');
         this.store.updatePosition({
           ...pos,
@@ -3596,6 +3599,10 @@ export class ApyxExecEngine {
     if (recovering) {
       await this.recoverOnBoot(signal);
       if (signal.aborted || this.closed) return;
+    } else if (this.hedger.configured() && this.hedger.activeInFlightCount() === 0 && tickNow >= this.nextHedgeRecheckAt) {
+      this.nextHedgeRecheckAt = tickNow + UNSETTLED_HEDGE_RECHECK_MS;
+      if (this.store.listUnsettledHedges().some(h => h.mode === 'live')) await this.hedger.recoverUnsettledHedges(signal);
+      if (signal.aborted || this.closed) return;
     }
 
     // 2. 刷新热钱包/Vault 主网状态与在途链上交易回执
@@ -4135,6 +4142,7 @@ export class ApyxExecEngine {
       await this.retryUidOnlyCowCancels(signal);
       if (epoch !== this.walletEpoch || signal.aborted) return;
       const hedgeRec = await this.hedger.recoverUnsettledHedges(signal);
+      this.nextHedgeRecheckAt = this.now() + UNSETTLED_HEDGE_RECHECK_MS;
       if (epoch !== this.walletEpoch) return;
       if (hedgeRec.attentionIds.length > 0) {
         await this.triggerHalt(`重启恢复发现 ${hedgeRec.attentionIds.length} 笔未结实盘 STRC 对冲异常，已转人工`);
@@ -6559,8 +6567,9 @@ export class ApyxExecEngine {
         }
         return NO_COW_FILL;
       }
-      if (fill.amount > 0n && fill.amount !== COW_INVALIDATED_FILLED_AMOUNT && isActiveProvisionalFill(local)) {
-        return await this.reconcileCowWithoutDetails(local, signal, '核对预成交订单的最终收付', fill);
+      if (fill.amount > 0n && fill.amount !== COW_INVALIDATED_FILLED_AMOUNT
+          && (isActiveProvisionalFill(local) || this.isArchivedExitForAttention(local))) {
+        return await this.reconcileCowWithoutDetails(local, signal, '核对原单的最终收付', fill);
       }
       if (!await this.verifyCowAmounts(local, fill, sold, bought, signal) || fill.walletEpoch !== this.walletEpoch || signal.aborted) return NO_COW_FILL;
       // RPC 在途时，另一条恢复路径可能已经记账、撤单或改变钱包。
@@ -6688,6 +6697,13 @@ export class ApyxExecEngine {
     }
   }
 
+  private isArchivedExitForAttention(order: ApyxCowOrderRecord): boolean {
+    return order.side === 'sell_apx' && order.positionId !== null && order.provisionalState === null
+      && this.tradingAddress() === order.owner.toLowerCase() && this.walletMode() === order.walletMode
+      && (!isTrackingCowStatus(order.status) || this.store.wasArchivedCowOrder(order.orderUid))
+      && this.store.getPosition(order.positionId)?.status === 'attention';
+  }
+
   private async reconcileCowWithoutDetails(
     order: ApyxCowOrderRecord, signal: AbortSignal, reason = '订单簿未提供可核实的成交明细', chainFill?: CowOrderEvidence,
   ): Promise<CowFillResult> {
@@ -6699,13 +6715,8 @@ export class ApyxExecEngine {
     const detail = `${reason}，主网 finalized 的 filledAmount=${fill.amount}`;
     const invalidated = fill.amount === COW_INVALIDATED_FILLED_AMOUNT;
     // 同一 FOK 可在重组后以不同盈余结算。最终收付由规范 Trade 决定，预确认数量仅用于核对原仓与已有对冲。
-    if (
-      !invalidated
-      && fill.amount > 0n
-      && isActiveProvisionalFill(current)
-      && current.provisionalSellRaw != null
-      && current.provisionalBuyRaw != null
-    ) {
+    const provisional = isActiveProvisionalFill(current) && current.provisionalSellRaw != null && current.provisionalBuyRaw != null;
+    if (!invalidated && fill.amount > 0n && (provisional || this.isArchivedExitForAttention(current))) {
       let trade;
       try {
         if (!this.wallet) throw new Error('未配置主网 RPC');
@@ -6725,6 +6736,14 @@ export class ApyxExecEngine {
       if (!latest || latest.status === 'attention') return NO_COW_FILL;
       if (latest.status === 'filled' && sold === BigInt(latest.executedSellRaw) && bought === BigInt(latest.executedBuyRaw)) {
         return NO_COW_FILL;
+      }
+      if (this.isArchivedExitForAttention(latest)) {
+        const pos = this.store.claimArchivedExitForAttention({ orderUid: latest.orderUid, executedSellRaw: sold.toString(),
+          executedBuyRaw: bought.toString(), updatedAt: this.now(), finalized: fill });
+        if (pos) {
+          this.tryFinalizePosition(pos.id, true);
+          return { isLiveFill: true, buyUsdcRaw: 0n, blockNumber: fill.number };
+        }
       }
       const orphan = latest.side === 'buy_apx' ? latest.tierIndex === null : latest.positionId === null;
       if (!isTrackingCowStatus(latest.status) || orphan || this.store.wasArchivedCowOrder(latest.orderUid)
@@ -6835,7 +6854,6 @@ export class ApyxExecEngine {
     if (this.store.hasUnsettledExitOrder(pos)) return;
     // P0-3：无论是否 forceClose，只要该仓仍存在未终局 provisional_hedging/provisional_hedged 买单或卖单，禁止提前标为 closed
     if (this.store.hasActiveProvisionalOrderForPosition(positionId)) return;
-    const soldApx = BigInt(pos.apxSoldRaw);
     const netShort = sub(pos.hedgedStrcQty, pos.unwoundStrcQty);
     const minStep = this.hedger.lastRules()?.minQty ?? '0.01';
     const apxCleared = forceClose || isPositionApxCleared(pos);
@@ -6849,21 +6867,14 @@ export class ApyxExecEngine {
       return;
     }
     if (this.store.positionFillState(pos) !== 'verified') return;
-    if (!forceClose && pos.mode === 'live' && !this.store.hasConfirmedSellTotal(pos)) {
-      const reason = '累计已卖 apxUSD 与原钱包的已认领卖单不一致，须人工核对';
+    const realizedPnl = cowRealizedPnlUsd(pos);
+    if (realizedPnl === null || (pos.mode === 'live' && !this.store.hasConfirmedSellTotal(pos))) {
+      const reason = '累计已卖数量、实收 USDC 或成本与原仓位的已认领卖单不一致，须人工核对';
       this.store.updatePosition({ ...pos, status: 'attention', attentionReason: reason, updatedAt: this.now() });
       this.scheduleHalt(reason);
       return;
     }
 
-    const entryUsdc = scaleBigInt(BigInt(pos.entryUsdcRaw), APYX_DECIMALS.usdc, 6);
-    const exitUsdc = scaleBigInt(BigInt(pos.exitUsdcRaw), APYX_DECIMALS.usdc, 6);
-    const spotPnl = forceClose && soldApx === 0n ? 0 : exitUsdc - entryUsdc;
-    let hedgePnl = 0;
-    if (pos.hedgeAvgPrice && pos.unwindAvgPrice && !isZero(pos.unwoundStrcQty)) {
-      hedgePnl = (Number(pos.hedgeAvgPrice) - Number(pos.unwindAvgPrice)) * Number(pos.unwoundStrcQty);
-    }
-    const realizedPnl = Math.round((spotPnl + hedgePnl - pos.hedgeFeeUsd) * 100) / 100;
     const at = this.now();
     this.store.updatePosition({
       ...pos,

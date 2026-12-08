@@ -1436,10 +1436,9 @@ test('审计 P3：对冲核查路径（reconcileUnknownHedge）、GTX 挂单与 
       };
 
       let saveCalls = 0;
-      const origUpdateHedge = store.updateHedge.bind(store);
       const origSaveAndAccrue = store.saveHedgeAndAccruePosition.bind(store);
       if (sc === 'uncreated') {
-        store.updateHedge = () => { throw new Error('SQLITE_FULL: disk full'); };
+        store.rejectUncreatedHedge = () => { throw new Error('SQLITE_FULL: disk full'); };
       } else if (sc === 'non_terminal' || sc === 'terminal') {
         store.saveHedgeAndAccruePosition = () => { throw new Error('SQLITE_IOERR: disk write failed'); };
       } else if (sc === 'gtx_cancel_terminal') {
@@ -1449,8 +1448,6 @@ test('审计 P3：对冲核查路径（reconcileUnknownHedge）、GTX 挂单与 
           throw new Error('SQLITE_IOERR: gtx cancel write failed');
         };
       }
-      // 保留 origUpdateHedge 引用避免未使用警告
-      void origUpdateHedge;
 
       const halts: string[] = [];
       const alerts: Array<{ topic: string; text: string }> = [];

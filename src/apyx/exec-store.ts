@@ -289,6 +289,24 @@ function cowEntryPrice(soldUsdc: bigint, boughtBase: bigint, fallback: number): 
   return base > 0 ? Math.round(usdc / base * 1e6) / 1e6 : fallback;
 }
 
+/** 现货成本按原生已售数量分摊，余数一直保留到两腿损益与手续费汇总后再舍入到美分。 */
+export function cowRealizedPnlUsd(pos: ApyxPositionRecord): number | null {
+  const quantity = BigInt(pos.apxQtyRaw), sold = BigInt(pos.apxSoldRaw);
+  const entry = BigInt(pos.entryUsdcRaw), proceeds = BigInt(pos.exitUsdcRaw);
+  if (quantity <= 0n || sold < 0n || sold > quantity || entry < 0n || proceeds < 0n || (sold === 0n && proceeds !== 0n)) return null;
+  const scale = units('1'), valueScale = scale * scale;
+  const hedge = pos.hedgeAvgPrice && pos.unwindAvgPrice
+    ? (units(pos.hedgeAvgPrice) - units(pos.unwindAvgPrice)) * units(pos.unwoundStrcQty) : 0n;
+  const fee = units(pos.hedgeFeeUsd.toFixed(4)) * scale;
+  const spot = (proceeds * quantity - entry * sold) * (valueScale / 10n ** BigInt(APYX_DECIMALS.usdc));
+  const denominator = valueScale * quantity;
+  const cents = (spot + (hedge - fee) * quantity) * 100n;
+  // 与 Math.round 相同，恰好半分向正方向舍入。
+  const remainder = (cents % denominator) * 2n;
+  const rounded = cents / denominator + (remainder >= denominator ? 1n : remainder < -denominator ? -1n : 0n);
+  return Number(rounded) / 100;
+}
+
 export class ApyxExecStore {
   readonly db: DatabaseSync;
   private txDepth = 0;
@@ -652,6 +670,7 @@ export class ApyxExecStore {
     this.ensureColumn('apyx_unlocated_deploys', 'lookup_round', 'INTEGER NOT NULL DEFAULT 0');
     this.db.exec('CREATE INDEX IF NOT EXISTS idx_apyx_unlocated_round ON apyx_unlocated_deploys(lookup_round, accepted_at, tx_hash)');
     this.importLegacyDeployCommands();
+    this.repairArchivedPartialSalePnl();
     this.recoverArchivedStrcBalances();
 
     if (version < APYX_EXEC_SCHEMA_VERSION) {
@@ -682,6 +701,32 @@ export class ApyxExecStore {
           now, row.id, row.hedged_strc_qty, row.unwound_strc_qty);
       }
     });
+  }
+
+  private repairArchivedPartialSalePnl(): void {
+    const rows = this.db.prepare(`SELECT * FROM apyx_positions WHERE mode = 'live' AND status = 'closed'
+      AND closed_at IS NOT NULL AND realized_pnl_usd IS NOT NULL AND attention_reason IS NULL
+      AND apx_sold_raw <> '0' AND apx_sold_raw <> apx_qty_raw`).all();
+    for (const row of rows) {
+      const pos = this.mapPosition(row);
+      const sold = BigInt(pos.apxSoldRaw);
+      if (sold <= 0n || sold >= BigInt(pos.apxQtyRaw)) continue;
+      const pnl = cowRealizedPnlUsd(pos);
+      if (pnl === null || pnl === pos.realizedPnlUsd || this.hasUnsettledExitOrder(pos)
+        || this.positionFillState(pos) !== 'verified' || !this.hasConfirmedSellTotal(pos)) continue;
+      // 只订正能复现旧版整仓扣成本公式的记录，避免覆盖人工校账或其他来源的历史损益。
+      const oldSpot = scaleBigInt(BigInt(pos.exitUsdcRaw), APYX_DECIMALS.usdc, 6) - scaleBigInt(BigInt(pos.entryUsdcRaw), APYX_DECIMALS.usdc, 6);
+      const oldHedge = pos.hedgeAvgPrice && pos.unwindAvgPrice
+        ? (Number(pos.hedgeAvgPrice) - Number(pos.unwindAvgPrice)) * Number(pos.unwoundStrcQty) : 0;
+      if (Math.round((oldSpot + oldHedge - pos.hedgeFeeUsd) * 100) / 100 !== pos.realizedPnlUsd) continue;
+      this.tx(() => {
+        const changed = this.db.prepare(`UPDATE apyx_positions SET realized_pnl_usd = ? WHERE id = ? AND status = 'closed'
+          AND attention_reason IS NULL AND updated_at = ? AND realized_pnl_usd = ?`).run(pnl, pos.id, pos.updatedAt, pos.realizedPnlUsd);
+        if (changed.changes === 1) this.setMeta('partial_sale_pnl:' + pos.id, JSON.stringify({
+          closedAt: pos.closedAt, previousPnlUsd: pos.realizedPnlUsd, correctedPnlUsd: pnl,
+        }));
+      });
+    }
   }
 
   private importLegacyDeployCommands(): void {
@@ -1869,6 +1914,26 @@ export class ApyxExecStore {
     });
   }
 
+  /** 旧零成交归档的卖单，终局 Trade 到齐后仅向尚在人工核对的原仓认领收付款。 */
+  claimArchivedExitForAttention(params: CowFillClaim & { finalized: CowBlockProof }): ApyxPositionRecord | null {
+    return this.tx(() => {
+      const order = this.getCowOrder(params.orderUid);
+      const pos = order?.positionId ? this.getPosition(order.positionId) : null;
+      if (!order || order.side !== 'sell_apx' || !pos || pos.mode !== 'live' || pos.status !== 'attention'
+        || !pos.tradingAddress || !order.binanceAccountKey || order.binanceAccountKey !== pos.binanceAccountKey
+        || order.provisionalState !== null || this.positionFillState(pos) !== 'verified' || !this.hasConfirmedSellTotal(pos)
+        || BigInt(order.accountedApxRaw) !== 0n || BigInt(order.executedSellRaw) !== 0n || BigInt(order.executedBuyRaw) !== 0n
+        || BigInt(pos.apxSoldRaw) + BigInt(params.executedSellRaw) > BigInt(pos.apxQtyRaw)
+        || !matchesClaimedFill({ ...order, status: 'filled', executedSellRaw: params.executedSellRaw,
+          executedBuyRaw: params.executedBuyRaw, accountedApxRaw: params.executedSellRaw }, pos)) return null;
+      const restored = this.db.prepare(`UPDATE apyx_cow_orders SET status = 'canceling' WHERE order_uid = ?
+        AND finalized_proof_version IS NOT 1 AND (status IN ('canceled', 'expired')
+          OR (archive_origin IS NOT NULL AND status IN ('rejected', 'prepared', 'open', 'canceling', 'unknown')))`).run(order.orderUid);
+      if (restored.changes !== 1) return null;
+      return this.claimSellFillAndRecordExit(params)!.position;
+    });
+  }
+
   /**
    * 红线 #2 (a)（L212）：2 确认快轨预对冲——发 Binance 空单前单事务原子落盘 provisional_hedging。
    * 买单 status 保持 tracking（槽位不提前释放，L213），accounted_apx_raw 保持 '0'，等待 finalized 正式终结。
@@ -2414,6 +2479,16 @@ export class ApyxExecStore {
     this.db.prepare(`UPDATE apyx_hedges SET remote_id = ?
       WHERE client_order_id = ? AND binance_account_key = ? AND mode = 'live'
         AND status IN ('inflight', 'unknown') AND remote_id IS NULL`).run(remoteId, clientOrderId, accountKey);
+  }
+
+  rejectUncreatedHedge(rec: ApyxHedgeRecord): boolean {
+    if (!rec.binanceAccountKey || rec.remoteId !== null || cmp(rec.filledQty, '0') !== 0) return false;
+    return this.db.prepare(`UPDATE apyx_hedges SET status = 'rejected', ack_at = ?, error = ?
+      WHERE client_order_id = ? AND position_id = ? AND binance_account_key = ? AND mode = 'live'
+        AND status IN ('inflight', 'unknown') AND remote_id IS NULL AND filled_qty = ?
+        AND EXISTS (SELECT 1 FROM apyx_positions p WHERE p.id = apyx_hedges.position_id
+          AND p.mode = 'live' AND p.status <> 'closed' AND p.binance_account_key = apyx_hedges.binance_account_key)`)
+      .run(rec.ackAt, rec.error, rec.clientOrderId, rec.positionId, rec.binanceAccountKey, rec.filledQty).changes === 1;
   }
 
   updateHedge(rec: ApyxHedgeRecord): void {

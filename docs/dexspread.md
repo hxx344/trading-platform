@@ -2585,3 +2585,119 @@ DEX 页面发送策略设置、配对策略切换、双腿实盘与单边剥头�
 - `pnpm check`、`pnpm build:web`；`test/dex-scalp-chain.test.ts`：应答解析（终态、没对上被拒、查无、还挂着、自编号不符、时刻缺失与回退到 `timestamp`）；查单请求只带地址与自编号；同步一轮（成交明细优先、没成交的才发请求、刚发出的与等成交明细的先不动、一轮的笔数上限且新的在前、别的账户的成交明细不算、请求失败就停下且不计次数、应答读不懂只算这一笔且有上限、停服时不再发、查无与还挂着满 3 次不再查、重试间隔、范围之外不采用、边界上采用）；库（订单整行覆盖不冲掉上链时刻、保留期之外不查、随订单一起清理）；`summary.chain` 的分组与覆盖；调度（30 秒一轮、没有积压推后、新订单提前、失败的退避不被新订单提前、时钟回拨）；引擎主循环里自动补查已有订单并在遥测视图给出结果。「有在途订单时跳过」「没有剥头皮账户时不跑」各只有一行判断，没有单独的用例。
 - R3 独立审查与分支 CI 见 [reviews/2026-12-06-dexspread-scalp-order-chain-time.md](reviews/2026-12-06-dexspread-scalp-order-chain-time.md)。测试在分支 CI 上运行。
 - 真实账户上待实测（登记在 [live-results.md](live-results.md)）：交易所对被拒 IOC 订单的留存时长、`statusTimestamp` 是否就是上链区块时间（与成交订单的成交时间对一遍）、没成交订单的 `sendToChainMs` 分布。
+
+## 66. 预测型 Entropy ALO 挂单 + Lighter 快腿对冲与观察模式模拟盘（路线 B，定案，总级 R3 / M1 观察盘 R2）
+
+起因：2026-12-08 实盘复盘（`lighter:NVDA|entropy:NVDA` 与 `lighter:SNDK|entropy:SNDK` 10 笔净亏 -1.12 美元，Entropy 腿开仓平均滑点 +13.35 bps、Lighter 腿 -0.19 bps；同期 `binance:NVDAUSDT|entropy:NVDA` 剥头皮 275 笔净亏 -17.76 美元）证实了同一物理瓶颈：Entropy WS 行情滞后中位 ~266 ms，IOC 订单上链确认中位 528 ms、总往返 P50 755 ms；在 111 笔未成交 IOC 样本中，盘口可成交率在发单后 400–600 ms 从 88% 骤降至 41%，而 Hyperliquid 同块规则下撤单优先于吃单。继续走“落后腿追单吃 IOC”无法跑赢做市商，需要改为**慢腿（Entropy）预测挂单（Post-Only / ALO）提前占坑 + 快腿（Lighter）毫秒级对冲**，并先通过**高保真观察模式模拟盘**在真实行情与真实延迟口径下验证成交率、毒流撤单逃逸率与净期望后再开实盘。
+
+### 66.1 分期与定级
+
+为隔离资金风险与保持单会话可控，路线 B 拆为两期推进，共享同一套信号层与策略状态机：
+
+| 期次 | 范围 | 风险定级 | 上线门槛 |
+| --- | --- | --- | --- |
+| **M1（首期，观察模式模拟盘）** | 预测信号引擎（Binance 微价格/OFI + 公允价基差拆解 + L2 深度倾斜 + Entropy 滞后感知）、高保真观察盘撮合与延迟模拟器（`mode: 'observe'`）、状态持久化、只读 API / MCP 与 `#/varlighter?tab=maker` 页面 | **R2**（不签单、不读实盘私钥、只增不改表，不影响既有 `arb` 与 `scalp`） | 独立只读审查 + 单测 + 浏览器 1280/390 验收；建议在服务器连续跑 24–72 小时观察指标 |
+| **M2（二期，实盘 ALO 执行）** | Entropy `Alo` 挂单与 `cancelByCloid`、Hyperliquid 私有 WS（`orderUpdates` / `userFills`）+ REST 对账、Lighter 对冲复用、跨引擎同账户/同标的互斥锁与仓位归属核对（L205）、发单前落库与在途恢复（L212）、`mode: 'live'` 实盘切换与风控熔断 | **R3**（资金下单、撤单、共享账户写边界、状态机持久化） | 高深度档独立 R3 审查 + 失败场景与重启恢复单测 + 真实最小名义实测登记到 [live-results.md](live-results.md) |
+
+### 66.2 用户可见行为
+
+- **页面新增子页签「预测挂单」**（`#/varlighter?tab=maker`，挂在 DEX 价差页独立页签 `INDEPENDENT_TABS` 下，遵循 [frontend.md](frontend.md) 规则，复用现有卡片、表格、表单与 CSP 约束）：
+  - **运行模式与总开关**：显式区分 `观察模式（模拟盘）` 与 `实盘模式`（M1 仅开放观察模式，实盘按钮置灰并注明 M2 接入；停机操作遵循 L202，携带 `sessionId` 与 `mode` 校验，防旧标签页误停新会话）。
+  - **核心指标条与毒流诊断面板**：展示累计模拟/实盘净盈亏（返佣前与返佣后分列）、成交笔数与胜率、挂单漏斗（发单 → Post-Only 拒单 → 挂出 → 主动改撤 → 正常成交 / 撤单在途被打穿）、**成交后 `+1s / +3s / +10s` Markout（bps）**、撤单逃逸率与 Lighter 对冲滑点分布。
+  - **配对配置与风控**：按 `lighter:<SYM>|entropy:<SYM>` 或 `rh:<SYM>|entropy:<SYM>` 启用（须自动匹配到 Binance 对应合约作为领先参考源），配置单笔名义、最大同时持仓、日亏上限、最小净边际 `minEdgeBps`、毒流急动撤单阈值 `toxicMoveBps`、最大持仓秒数 `maxHoldSec`、观察盘模拟延迟与成交严格度（`strict` / `optimistic`）。
+  - **实时挂单、持仓、成交明细与事件流**：显示当前虚拟/实盘挂单价、相对公允价偏离、对冲仓位、每笔成交的挂单价/对冲价/Markout 与撤单原因。
+- **接口与只读 MCP**：
+  - `GET /api/varlighter/maker`、`GET /api/varlighter/maker/telemetry`、`POST /api/varlighter/commands/v1/maker-config`、`maker-stop`（带 `sessionId`/`mode`）、`maker-reset-paper`、`maker-close`（M2）、`maker-resume`（M2）。
+  - MCP `varlighter` 新增 `view="maker"` 与 `view="maker_telemetry"`，只读暴露配置、诊断指标、实时挂单、仓位与近期模拟/实盘明细，不暴露任何凭据或私有引用（L215）。
+
+### 66.3 信号与报价模型（拟新增 `src/varlighter/maker-signal.ts`，纯函数）
+
+所有输入来自主进程实时流：Binance `<symbol>@bookTicker`（复用 `binance-scalp-feed.ts` 3 路竞速 WS，需将其目标集合扩展为 `scalp ∪ maker` 活跃标的，并在 `TimedTopQuote` 补带交易所撮合时间 `src`）、Entropy `bbo` + `l2Book`、Lighter `order_book` + `ticker`。
+
+1. **领先特征**：
+   - Binance 微价格 `microB = (bidB * askQtyB + askB * bidQtyB) / (bidQtyB + askQtyB)` 与一档量失衡 `imbB = (bidQtyB - askQtyB) / (bidQtyB + askQtyB)`。
+   - 短窗（默认 300 ms / 1000 ms）价格动量 `velBps` 与 Cont-Kukanov-Stoikov 一档 OFI 归一化分值 `ofiScore`。
+   - Entropy / Lighter 前 3 档 L2 深度倾斜 `depthImbE` / `depthImbL`（来自 `LiveStream.depth()`）。
+2. **真假价差拆分与目标公允价**：
+   - 滚动 EWMA 维护跨所长期基差 `basis_EB = ewma(midE - microB)` 与 `basis_LB = ewma(midL - microB)`（剔除 USDT/USDC 微差与资金费结构差）。
+   - 预测 Entropy 短期公允价：`predFairE = microB * (1 + basis_EB / 1e4) * (1 + k_ofi * ofiScore + k_vel * velBps)`。
+   - Lighter 实时对冲可执行价：按当前下单名义金额沿 Lighter L2 深度计算买/卖 VWAP（`vwapAskL` / `vwapBidL`，遵循 L208 十进制/步长边界核对）。
+3. **Entropy Post-Only 挂单定价与库存优先**：
+   - **开仓挂单（空仓）**：挂卖单（做空 Entropy + 做多 Lighter）定价不低于 `max(ceilTick(bidE + tickE), vwapAskL 换算价 + minEdgeBps, predFairE + safetySkewBps)`；挂买单对称，确保严格不穿越 Entropy 对手盘一档，且距盘口偏移落在 `[minQuoteOffsetBps, maxQuoteOffsetBps]` 区间内。
+   - **减仓挂单（持仓中）**：优先只挂减仓方向（`reduceOnly`），允许放宽边际至 `exitEdgeBps` 以提高周转；触及 `maxHoldSec` 或 `stopLossBps` 时切入减险平仓（遵循 L084：独立重试上限与滑点保护，不共用开仓门禁）。
+   - **改价防抖**：仅当目标价偏离当前挂单 ≥ `requoteDriftBps`（且至少 1 tick）且存活 ≥ `minQuoteLifeMs`（默认 800 ms）时改挂，控制 API 权重。
+4. **毒流保护撤单（立即执行，不受 `minQuoteLifeMs` 节流）**：
+   - 任一条件触发即撤单并进入短冷却（默认 `toxicCooldownMs = 1500 ms`）：
+     - Binance 短窗朝打穿我方挂单方向急动 ≥ `toxicMoveBps`（默认 3 bps）；
+     - Binance `ofiScore` 反向超阈值；
+     - `predFairE` 穿越我方挂单保护边界；
+     - Entropy 行情滞后 `now - srcE > maxEntropyLagMs`（默认 800 ms）或任一腿报价过期/断流；
+     - Lighter 实时深度不足覆盖当前挂单名义金额。
+
+### 66.4 观察模式模拟盘的高保真撮合口径（拟新增 `src/varlighter/maker-paper.ts`）
+
+严禁沿用 0 ms 即时成交假设；默认参数锚定第 63–65 节服务器实测延迟，宁偏保守：
+
+- **异步挂单生效**：发出挂单后经 `simPlaceLatencyMs`（默认 `550 ms`，对齐实测 `sendToChainMs` P50 528 ms）才进入 `resting`；若在生效时刻（按 Entropy `src` 交易所时间轴，缺失按 `t - medianLagMs` 估）盘口已穿越挂单价，判为 **`alo_rejected`**，不挂出也不成交。
+- **异步撤单与“逃逸失败”**：发出撤单后经 `simCancelLatencyMs`（默认 `500 ms`，全程撤单耗时统计遵循 L203）才变为 `canceled`；**在此在途窗口内若 Entropy 盘口打穿挂单价，必须判为 `filled_during_cancel`（被毒流打成交）** 并如实进入对冲与 Markout 统计。
+- **成交判定（默认 `strict`）**：
+  - `strict`：仅当 Entropy 盘口**严格穿过**挂单价（买单 `askE < quoteBidE` 或卖单 `bidE > quoteAskE`），或同价累计盘口消失量超过挂单时前方队列量 `queueAheadSz` 时判成交；仅触及同价记 `touchWithoutFill`、不计成交。
+  - `optimistic`（对照项）：盘口触及挂单价即判成交，仅作收益上界参照。
+- **Lighter 对冲延迟与深度滑点**：Entropy 模拟成交后，经 `simFillNotifyMs`（默认 `250 ms`，对齐 `matchToAckMs` P50 231 ms）策略感知成交，再经 `simHedgeLatencyMs`（默认 `320 ms`，对齐实盘 Lighter 确认耗时）按届时 Lighter L2 深度 VWAP 成交。
+- **Markout 与成本口径**：每笔成交后在 `+1s / +3s / +10s` 自动采样 Binance `microB` 与 Lighter 中间价，计算方向一致的 Markout（负值代表被毒流打穿）；费用同时记录**返佣前净额**与**含预期返佣净额**，不把未到手返佣混成毛利。
+- **不跨档漂移（L210）**：模拟挂单与对冲均按开仓锁定的固定名义金额/数量计算深度 VWAP，不随中途市值微漂跨档。
+
+### 66.5 M2 实盘执行层与共享账户协调设计
+
+- **Entropy 挂撤单与私有流**：
+  - `src/live/hyperliquid-signing.ts`：`iocOrderAction` 扩展 `tif: 'Ioc' | 'Gtc' | 'Alo'`；复用已有 `cancelByCloidAction`。
+  - `src/varlighter/orders.ts`：为 Entropy 增补 `placeAlo`、`cancelByCloid`；正确解析同步应答中的 `resting`（返回 `oid` + `resting` 状态，不再判为 `unknown`）与 Post-Only 拒单文案（`Post only order would have immediately matched` → `aloRejected: true`）。
+  - 新增 `src/varlighter/entropy-private.ts`：订阅 Hyperliquid 私有 WS `orderUpdates` 与 `userFills`（按地址，走 `anySignal` 遵守 L206），将成交与撤单终态毫秒级推给引擎；断线/超时兜底走 `orderStatus` + `userFillsByTime` 分页核对（遵守 L039、L092、L093）。
+- **Lighter 对冲复用**：
+  - 复用 `createLighterTrader` + `LighterPrivateStream`；`engine.ts` `syncPrivateStreams()` 纳入 `maker` 实盘对 Lighter/RH 私有流的保活需求。
+- **跨引擎互斥与 L205 / L212 强约束**：
+  - **账户与标的互斥**：同一账户下，某标的在 `arb`（`live.ts`）启用或有持仓时，`maker` 禁止启用实盘；反之亦然。`engine.ts` 将 `maker` 实盘占用接入 `live.ts` 的 `externalBlock`、`otherExpectedEntropy` / `otherCommittedEntropy`，并补齐 Lighter/RH 侧的同口径仓位归属核对（L205），避免 `live.ts` `reconcile()` 误判持仓不符而停机；`setLiveKeys` / `removeLiveKeys` 同步检查 `maker` 活跃挂单与持仓。
+  - **发单前落库（L212）**：挂单、撤单与收到成交后触发的 Lighter 对冲意图，均在发单前通过 `store.writeLiveTransaction`（`PRAGMA synchronous=FULL`）落盘；进程重启时，存在未结挂单/在途对冲的标的先走有界查单 + 撤残单 + 账户持仓核对（L054、L091、L095），判不清则转 `attention` 停发人工处理。
+  - **部分成交对冲**：Entropy ALO 产生部分成交时，按增量成交量（遵循 L208 最小步长对齐；低于 Lighter 最小手数时暂存残量待后续成交凑齐或撤单后统一按规则收敛）即时发 Lighter IOC 对冲，并更新已对冲进度落库。
+  - **客户单号区间隔离**：`maker` 使用独立 `clientId` 区间（如 `2^46 .. 2^47 - 1`），与 `live.ts`（`< 2^41`）和 `scalp-live.ts`（`2^45 .. 2^46 - 1`）零重叠。
+
+### 66.6 影响面、失败时的表现与回滚
+
+- **影响面与待改/新增文件清单**：
+  - **M1 新增**：`src/varlighter/maker-types.ts`、`src/varlighter/maker-signal.ts`、`src/varlighter/maker-paper.ts`、`src/varlighter/maker-engine.ts`、`web/src/varlighter/VarLighterMaker.tsx`、`web/src/varlighter/varlighter-maker-form.ts`、`test/dex-maker-signal.test.ts`、`test/dex-maker-paper.test.ts`、`web/test/varlighter-maker-form.test.mjs`。
+  - **M1 修改**：
+    - `src/varlighter/binance-scalp-feed.ts`（`TimedTopQuote` 增可选 `src`；支持合并 `scalp` 与 `maker` 目标列表，不因 `scalp.on = false` 停订）；
+    - `src/varlighter/engine.ts`（接入 `makerEngine`、在 `updateDepth()` 槽位上限 `MAX_DEPTH_MARKETS = 10` 内按优先级为 `maker` 启用标的分配 Entropy `l2Book` 与 Lighter `order_book`+`ticker` 槽位，槽位不足时显式报阻塞原因不静默降级）；
+    - `src/varlighter/store.ts`（`state` 表新增 `maker_*` KV 键 + 新增只加不改的遥测明细表 `maker_orders` / `maker_trades`，遵守保留期清理）；
+    - `src/varlighter/views.ts`、`src/dex/http.ts`、`src/dex/host.ts`、`src/dex/trade-commands.ts`、`tools/mcp/readonly.ts`；
+    - `web/src/route-parse.ts`、`web/src/varlighter/varlighter-form.ts`、`web/src/varlighter/VarLighterPage.tsx`、`web/src/styles.css`（仅在文末《本服务》新增一节，不改旧样式）、`scripts/dev-varlighter.ts`、`scripts/test.ts`。
+  - **M2 新增/修改**（在 M1 基础上增量叠加）：新增 `src/varlighter/entropy-private.ts`、`src/varlighter/maker-live.ts`、`test/dex-maker-live.test.ts`；修改 `src/live/hyperliquid-signing.ts`、`src/varlighter/orders.ts`、`src/varlighter/engine.ts`、`src/varlighter/live.ts`。
+  - **不改动范围**：`arb`（`live.ts`）现有开平仓策略逻辑、`scalp-live.ts` 现有逻辑、`ticks.sqlite` 表结构与录制线程、`install.sh` 与 systemd 单元。
+- **失败时的表现**：
+  - Binance 竞速流、Entropy `l2Book` 或 Lighter `order_book` 任一断流/超时：自动撤销当前虚拟/实盘挂单并暂停新挂单，不降级用陈旧价格或慢速 `market_stats/all` 瞎挂。
+  - `updateDepth()` 槽位已满（超过 10 个深度标的）：对应配对在候选列表标明「深度订阅槽位已满」，拒绝启用，不挤占既有 `arb` 持仓标的槽位。
+  - 写库失败（`varlighter.sqlite`）：M1 观察盘记限流日志并暂停新虚拟挂单；M2 实盘发单前落库失败直接拒发（L212），不会出现未记账订单。
+  - M2 撤单失败、连续单腿未对冲或重启对账不一致：立即停止新开单，残余单腿走独立减险通道（L084），仍无法收敛则标 `attention` 并告警人工介入。
+  - 长驻连接与定时器：全部使用 `anySignal`（L206），停服、关闭总开关与切页时释放全部定时器与订阅。
+- **回滚**：
+  - 回滚版本为各自合入发布前的上一正式版（`sudo bash install.sh --version <上一正式版>`；M1 规划基线为 `v0.213.0`）。
+  - 数据库仅新增可忽略的 `state` 键与独立只增表 `maker_orders` / `maker_trades`，旧版不读不写，降级无需迁移或删库。M2 实盘降级前须先在页面停止 `maker` 实盘并确认 Entropy 无在途 ALO 挂单、两腿持仓归零。
+
+### 66.7 本次不做（登记）
+
+- **M1 不接任何实盘私钥与真实下单**：先靠高保真观察盘在真实行情流上跑够样本，验证 Markout、撤单逃逸率与净边际为正后再开 M2。
+- **不做多档阶梯同时挂多单**：每标的每方向同一时间最多维护 1 张活跃 ALO 挂单，先跑通单档闭环再考虑多档。
+- **M2 首版不做 `batchModify`**：先用 `cancelByCloid + placeAlo` 保持状态机与 L212 幂等追踪清晰，后续如确有改单延迟瓶颈再单独评估 `batchModify`。
+- **不把 Arcus / `xyz` 强绑定为 M1 必填源**：M1 先用已在主进程就绪的 Binance 3 路竞速流作为核心公允价锚；若观察盘数据显示单源 Binance 在美股休市或极端波动时段仍有误报，再把 Arcus 接入主进程做多源共识。
+- **不改既有 `arb` 与 `scalp` 的默认参数或开关状态**。
+
+### 66.8 预期验证计划（供新会话编码期执行）
+
+- **M1 验证**：
+  - `pnpm check`、`pnpm build:web`。
+  - 后端定向单测：`test/dex-maker-signal.test.ts`（Microprice/OFI、真假价差拆分、Post-Only 不穿盘口、毒流撤单不受防抖限制、滞后与深度不足拦截）、`test/dex-maker-paper.test.ts`（`550ms` 挂单生效与 `alo_rejected`、`500ms` 撤单在途被打穿 `filled_during_cancel`、`strict` vs `optimistic` 成交口径、Lighter `250+320ms` 延迟 VWAP 对冲、`+1s/+3s/+10s` Markout、会话绑定停止 L202、重启恢复与写库失败降级）。
+  - 前端与浏览器验收：`web/test/varlighter-maker-form.test.mjs`；在 `scripts/dev-varlighter.ts` 替身后端上完成 1280 与 390 宽度页面验收（核对无 CSP 报错、无横向溢出、观察盘开关与指标渲染正常）。
+- **M2 验证**：
+  - `test/dex-maker-live.test.ts`：覆盖 `Alo` 挂出/拒单、`cancelByCloid`、私有 WS `orderUpdates`/`userFills` 正常与断线 REST 兜底、部分成交增量对冲与最小步长残量处理（L208）、发单前落库失败拒发与重启恢复（L212）、同账户跨 `arb` 互斥与 L205 仓位归属核对、连续异常熔断与减险独立上限（L084）。
+  - 真实账户最小名义实测并回填 [live-results.md](live-results.md)（Entropy `Alo` 挂单/拒单/撤单实测延迟、私有 WS `userFills` 到达延迟、Lighter 对冲实盘滑点）。
+

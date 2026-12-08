@@ -1,6 +1,6 @@
 import { createServer, type IncomingMessage, type RequestListener, type Server, type ServerResponse } from 'node:http';
 import { createServer as createNetServer, type AddressInfo } from 'node:net';
-import { constants as zlibConstants, createGzip } from 'node:zlib';
+import { constants as zlibConstants, createGzip, gunzipSync } from 'node:zlib';
 import type { ModuleSse } from './module-routes.ts';
 import { ContractError } from './contracts.ts';
 import type { WebAsset } from './web-assets.ts';
@@ -42,7 +42,7 @@ export function sendWebAsset(response: ServerResponse, asset: WebAsset, acceptEn
     response.end();
     return;
   }
-  const body = compressed ?? asset.body;
+  const body = compressed ?? asset.body ?? (asset.gzip ? gunzipSync(asset.gzip) : Buffer.alloc(0));
   response.writeHead(200, { ...ASSET_HEADERS, vary: 'Accept-Encoding', 'content-type': asset.type, 'content-length': body.length,
     ...(compressed ? { 'content-encoding': 'gzip' } : {}) });
   response.end(body);

@@ -328,7 +328,7 @@ export class RollingWindow {
       this.cachedMedian = null;
       if (evicted > 1 || !fromPush || this.count < 2) this.cachedSigma = null;
     }
-    if (this.head > 4096 && this.head * 2 > this.times.length) {
+    if (this.head > 256 && this.head * 2 > this.times.length) {
       this.times.splice(0, this.head);
       this.values.splice(0, this.head);
       this.seqs.splice(0, this.head);

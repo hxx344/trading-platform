@@ -93,7 +93,7 @@ export function openWickStore(dir: string, now: () => number = Date.now, account
   let scope: string | null = null;
   const db = new DatabaseSync(join(dir, WICK_DB_FILE));
   try {
-    db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;');
+    db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000; PRAGMA cache_size=-256; PRAGMA temp_store=FILE;');
     const currentVersion = (db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version;
     if (currentVersion > WICK_SCHEMA_VERSION) {
       throw new Error(`Aster 接针数据库版本 ${currentVersion} 高于当前程序支持版本 ${WICK_SCHEMA_VERSION}`);

@@ -73,6 +73,8 @@ const SCHEMA_SQL = `
 PRAGMA journal_mode=WAL;
 PRAGMA synchronous=NORMAL;
 PRAGMA busy_timeout=2000;
+PRAGMA cache_size=-256;
+PRAGMA temp_store=FILE;
 CREATE TABLE IF NOT EXISTS oracle_rounds (
   round_id TEXT PRIMARY KEY,
   updated_at INTEGER NOT NULL,

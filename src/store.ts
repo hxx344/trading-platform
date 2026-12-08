@@ -118,7 +118,7 @@ export function openStore(file: string, { busyTimeoutMs = 5000, walResetBytes = 
     const mode = (db.prepare('PRAGMA journal_mode=WAL').get() as { journal_mode: string }).journal_mode;
     if (mode !== 'wal') throw new StoreError('journal_mode', `数据库未能进入 WAL 模式：${mode}`);
     // journal_size_limit truncates the WAL back to 64 MiB after a checkpoint; it does not cap a WAL that readers keep from being reset (see maintainWal).
-    db.exec(`PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=${Math.trunc(busyTimeoutMs)}; PRAGMA journal_size_limit=${WAL_SIZE_LIMIT_BYTES};`);
+    db.exec(`PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=${Math.trunc(busyTimeoutMs)}; PRAGMA journal_size_limit=${WAL_SIZE_LIMIT_BYTES}; PRAGMA cache_size=-1024; PRAGMA temp_store=FILE;`);
   } catch (error) { db.close(); throw error; }
 
   function tx<T>(operation: () => T): T {

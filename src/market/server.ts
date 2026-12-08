@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { FRAME_LIMIT, HEARTBEAT_MS, INPUT_LIMIT, INSTANCE_HEADER, MARKET_PATH, MarketError, OPERATION_NAME, OUTPUT_LIMIT, RPC_TIMEOUT_MS, type MarketOperations } from './protocol.ts';
 import { anySignal } from '../any-signal.mjs';
 
@@ -25,10 +26,18 @@ function json(res: ServerResponse, status: number, value: unknown): void {
 export function createMarketServer(groups: Readonly<Record<string, MarketOperations>>, build: string, { callTimeoutMs = RPC_TIMEOUT_MS, maxCalls = 128 } = {}) {
   const instance = randomUUID();
   const stopped = new AbortController();
+  const loop = monitorEventLoopDelay({ resolution: 20 });
+  loop.enable();
+  let loopReset = Date.now(), lastLoopMs: number | null = null;
+  const processStatus = () => {
+    if (Date.now() - loopReset >= 60_000) { lastLoopMs = loop.count ? loop.percentile(99) / 1e6 : null; loop.reset(); loopReset = Date.now(); }
+    const memory = process.memoryUsage();
+    return { rss: memory.rss, heapUsed: memory.heapUsed, loopDelayMs: lastLoopMs ?? (loop.count ? loop.percentile(99) / 1e6 : null) };
+  };
   let calls = 0, streams = 0;
   async function handle(req: IncomingMessage, res: ServerResponse) {
     res.setHeader(INSTANCE_HEADER, instance);
-    if (req.method === 'GET' && req.url === MARKET_PATH + 'status') return json(res, 200, { build, instance, protocol: 1 });
+    if (req.method === 'GET' && req.url === MARKET_PATH + 'status') return json(res, 200, { build, instance, protocol: 1, process: processStatus() });
     const match = /^\/market\/v1\/(call|stream)\/([^/?]+)$/.exec(req.url ?? '');
     if (req.method !== 'POST' || !match || !OPERATION_NAME.test(match[2])) return json(res, 404, { message: '未知行情操作' });
     if (req.headers['content-type'] !== 'application/json') return json(res, 415, { message: '行情请求需要 JSON' });
@@ -98,6 +107,7 @@ export function createMarketServer(groups: Readonly<Record<string, MarketOperati
     server,
     close() {
       if (closing) return closing;
+      loop.disable();
       const serverClosed = server.listening ? once(server, 'close').then(() => undefined) : Promise.resolve();
       stopped.abort(); server.close(); server.closeAllConnections();
       const pending: Promise<unknown>[] = [serverClosed];

@@ -57,18 +57,35 @@ const reductionKey = (id: string) => `dexCommandReduction:v1:${id}`;
 type Claim = CommandIdentity & { rowKey: string | null };
 type Lookup = Claim | null | 'unavailable';
 
+const MAX_RETAINED_CLAIMS = 2_000;
+
 export function createDexCommandStore(store: CommandStorage, now: () => number) {
   const retainedClaims = new Map<string, Claim>();
+  function retainClaim(id: string, claim: Claim): void {
+    retainedClaims.delete(id);
+    retainedClaims.set(id, claim);
+    if (retainedClaims.size <= MAX_RETAINED_CLAIMS) return;
+    for (const [key, entry] of retainedClaims) {
+      if (entry.rowKey !== null) {
+        retainedClaims.delete(key);
+        if (retainedClaims.size <= MAX_RETAINED_CLAIMS) break;
+      }
+    }
+  }
   function find(id: string): Lookup {
     const retained = retainedClaims.get(id);
-    if (retained) return retained;
+    if (retained) {
+      retainedClaims.delete(id);
+      retainedClaims.set(id, retained);
+      return retained;
+    }
     const primary = dexCommandKey(id), fallback = reductionKey(id);
     try {
       const row = store.commandIdentity(primary, fallback);
       if (row === null) return null;
       if (!record(row) || !isIdentity(row) || (row.key !== primary && row.key !== fallback)) return 'unavailable';
       const claim = { subject: row.subject, operation: row.operation, fingerprint: row.fingerprint, rowKey: row.key };
-      retainedClaims.set(id, claim);
+      retainClaim(id, claim);
       return claim;
     } catch { return 'unavailable'; }
   }
@@ -95,7 +112,7 @@ export function createDexCommandStore(store: CommandStorage, now: () => number) 
       observed.prior = find(id);
       if (observed.prior === null) store.setState(rowKey, row, now());
     });
-    if (observed.prior === null) retainedClaims.set(id, { ...row, rowKey });
+    if (observed.prior === null) retainClaim(id, { ...row, rowKey });
     return observed.prior;
   }
 
@@ -175,7 +192,7 @@ export function createDexCommandStore(store: CommandStorage, now: () => number) 
           if (uncertain !== null) return existingReply(uncertain);
           // With no durable claim, only a validated pure-stop id can prove its intent after restart.
           if (!pureStop) throw error;
-          retainedClaims.set(requestId, { ...row, rowKey: null });
+          retainClaim(requestId, { ...row, rowKey: null });
         }
         return reduce(reduction);
       }

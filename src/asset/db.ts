@@ -97,12 +97,12 @@ export interface AssetDb extends QueryDatabase {
  */
 export type AssetDbMode = 'import' | 'read' | 'service' | 'snapshot';
 const SETUP: Record<AssetDbMode, string> = {
-  import: `PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000; ${SCHEMA}`,
-  read: 'PRAGMA busy_timeout = 5000;',
-  snapshot: 'PRAGMA busy_timeout = 1000;',
+  import: `PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000; PRAGMA cache_size = -512; PRAGMA temp_store = FILE; ${SCHEMA}`,
+  read: 'PRAGMA busy_timeout = 5000; PRAGMA cache_size = -512; PRAGMA temp_store = FILE;',
+  snapshot: 'PRAGMA busy_timeout = 1000; PRAGMA cache_size = -512; PRAGMA temp_store = FILE;',
   // node:sqlite waits synchronously, so the service, which also runs ADL and transfers, waits at most a second for an
   // import's transaction (the import itself waits 5 s); a write that cannot get the file in time answers 503.
-  service: `PRAGMA busy_timeout = 1000; ${LOCK_TABLE} ${CONNECTIONS_TABLE} ${FILL_CACHE_TABLE} ${POSITION_SNAPSHOT_TABLE} ${HISTORY_TABLE} DELETE FROM sync_locks WHERE 0;`,
+  service: `PRAGMA busy_timeout = 1000; PRAGMA cache_size = -512; PRAGMA temp_store = FILE; ${LOCK_TABLE} ${CONNECTIONS_TABLE} ${FILL_CACHE_TABLE} ${POSITION_SNAPSHOT_TABLE} ${HISTORY_TABLE} DELETE FROM sync_locks WHERE 0;`,
 };
 
 export function openAssetDb(file: string, { readOnly = false, mode = readOnly ? 'read' : 'import' }: { readOnly?: boolean; mode?: AssetDbMode } = {}): AssetDb {

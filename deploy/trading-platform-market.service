@@ -9,6 +9,8 @@ StartLimitIntervalSec=0
 Type=simple
 User=trading-platform-market
 Group=trading-platform-market-ipc
+Environment=MALLOC_ARENA_MAX=2
+Environment=NODE_OPTIONS=--max-old-space-size=384
 EnvironmentFile=-@APP_DIR@/market.env
 WorkingDirectory=@APP_DIR@/market
 RuntimeDirectory=trading-platform-market

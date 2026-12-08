@@ -26,7 +26,7 @@ export interface CandleWrite<Row = AnthropicCandleRow> {
 export function createMonitorStore({ file, now = Date.now }: { file: string; now?: () => number }) {
   const db = new DatabaseSync(file);
   try {
-    db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=2000;
+    db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=2000; PRAGMA cache_size=-512; PRAGMA temp_store=FILE;
     CREATE TABLE IF NOT EXISTS anthropic_candles (time INTEGER PRIMARY KEY, binance REAL, xyz REAL, io REAL, rh REAL);
     CREATE TABLE IF NOT EXISTS oil_candles (time INTEGER PRIMARY KEY, brent REAL, wti REAL);
     CREATE TABLE IF NOT EXISTS goldoil_candles (time INTEGER PRIMARY KEY, xau REAL, wti REAL, brent REAL);

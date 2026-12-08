@@ -184,11 +184,18 @@ export function createPerpetualFeed({
           else if (next.fundingAt !== previous?.fundingAt || next.fundingRate !== previous?.fundingRate || fundingSource !== fundingRateSourceAt(previous)) {
             state.funding.set(update.symbol, { connectionId: connection.id, sourceAt: fundingSource, receivedAt: now, transport });
           }
-          const owner = sides.get(key) ?? {};
-          if (update.bid != null && update.bid === next.bid && next.bidAt === stamped) owner.bid = { connection, at: stamped, source };
-          if (update.ask != null && update.ask === next.ask && next.askAt === stamped) owner.ask = { connection, at: stamped, source };
-          if (owner.bid || owner.ask) sides.set(key, owner);
-          pendingQuotes.set(key, withMarketMetadata(next, market));
+          let owner = sides.get(key);
+          if (!owner) { owner = {}; sides.set(key, owner); }
+          if (update.bid != null && update.bid === next.bid && next.bidAt === stamped) {
+            if (owner.bid) { owner.bid.connection = connection; owner.bid.at = stamped; owner.bid.source = source; }
+            else owner.bid = { connection, at: stamped, source };
+          }
+          if (update.ask != null && update.ask === next.ask && next.askAt === stamped) {
+            if (owner.ask) { owner.ask.connection = connection; owner.ask.at = stamped; owner.ask.source = source; }
+            else owner.ask = { connection, at: stamped, source };
+          }
+          if (!owner.bid && !owner.ask) sides.delete(key);
+          pendingQuotes.set(key, next);
           if (transport === 'ws') connection.lastQuoteAt = now;
           state.lastMessageAt = now; state.error = null; attempt = 0;
           if (observationIntervalMs <= 0) observe();

@@ -265,6 +265,8 @@ export class ApyxFlashLoopStore {
         PRAGMA synchronous = FULL;
         PRAGMA foreign_keys = ON;
         PRAGMA busy_timeout = 2000;
+        PRAGMA cache_size = -256;
+        PRAGMA temp_store = FILE;
       `);
       this.migrate();
       this.stmts = this.prepareAll();

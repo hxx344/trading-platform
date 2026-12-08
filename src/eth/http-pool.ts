@@ -4,7 +4,7 @@
 
 export const ETH_KEEP_ALIVE_TIMEOUT_MS = 60_000;
 export const ETH_KEEP_ALIVE_MAX_TIMEOUT_MS = 60_000;
-export const ETH_KEEP_ALIVE_CONNECTIONS = 32;
+export const ETH_KEEP_ALIVE_CONNECTIONS = 12;
 export const ETH_KEEP_ALIVE_CONNECT_TIMEOUT_MS = 10_000;
 
 export type EthFetchImpl = (url: string, init: RequestInit) => Promise<Response>;

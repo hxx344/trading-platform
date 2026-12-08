@@ -47,7 +47,7 @@ function openDatabase(file: string): DatabaseSync {
     if (mode !== 'wal') throw new Error(`未能进入 WAL 模式：${mode}`);
     const version = (db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version;
     if (version > SCHEMA_VERSION) throw new Error(`库版本 ${version} 比本版本能读的 ${SCHEMA_VERSION} 新`);
-    db.exec(`PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000;
+    db.exec(`PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000; PRAGMA cache_size=-512; PRAGMA temp_store=FILE;
       CREATE TABLE IF NOT EXISTS ledger (account TEXT NOT NULL, id TEXT NOT NULL, time INTEGER NOT NULL, symbol TEXT NOT NULL, kind TEXT NOT NULL, amount TEXT NOT NULL, PRIMARY KEY (account, id));
       CREATE INDEX IF NOT EXISTS ledger_time ON ledger (account, time);
       CREATE TABLE IF NOT EXISTS ledger_sync (account TEXT NOT NULL, symbol TEXT NOT NULL, start INTEGER NOT NULL, covered_until INTEGER NOT NULL, synced_at INTEGER, failed_at INTEGER, error TEXT, PRIMARY KEY (account, symbol));

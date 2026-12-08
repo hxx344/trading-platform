@@ -311,6 +311,8 @@ export interface LiveStream {
   depthError(marketId: number): string | null;
   /** 切换 Hyperliquid l2Book 的 fast: true 订阅开关。 */
   setFastDepth?(enabled: boolean): void;
+  /** 调整内存中一档历史窗口保留时长（无 Var 腿时可缩短以降低堆占用）。 */
+  setHistoryMs?(ms: number): void;
 }
 
 /** 盘口快照迟迟不到（订阅没有回应）就重新订阅。 */
@@ -322,9 +324,9 @@ const BOOK_RESYNC_MAX_MS = 60_000;
  * 一侧盘口只保留离最优价最近的这么多档。深的市场（如 Lighter RH 的 BTC）一侧本来就超过 5000 档，超出时裁掉远端，
  * 记下裁剪边界：边界以外的增量不再收，边界以内仍是准确的。价格冲击只用到最优附近，几千档足够算出 10 万美元的冲击。
  */
-export const BOOK_KEEP_LEVELS = 5_000;
+export const BOOK_KEEP_LEVELS = 1_000;
 /** 超出保留档数这么多才裁一次，免得每条增量都排序。 */
-const BOOK_TRIM_SLACK = 1_000;
+const BOOK_TRIM_SLACK = 200;
 /** 一条消息里一侧超过这么多档就作废重订（防异常大的消息）。 */
 const BOOK_MESSAGE_LEVELS = 100_000;
 /** 盘口这么久没有任何消息、market_stats 却报了不同的买卖价，就认为盘口订阅没跟上，作废重订（实测 market_stats 比盘口最多晚约 10 秒）。 */
@@ -402,9 +404,13 @@ export class LighterStream implements LiveStream {
   private readonly tickers = new Map<number, LighterTicker>();
   /** 当前最新一档挂单量：仅用于实时查数，不影响历史事件数组长度。 */
   private readonly liveTopSizes = new Map<number, LiveTopSize>();
+  private historyMs = HISTORY_MS;
 
   private readonly options: { url?: string; venue?: Venue; connect: Connect; now?: () => number; log?: (line: string) => void; onTop?: TopListener; onDepth?: DepthListener };
   constructor(options: { url?: string; venue?: Venue; connect: Connect; now?: () => number; log?: (line: string) => void; onTop?: TopListener; onDepth?: DepthListener }) { this.options = options; }
+  setHistoryMs(ms: number): void {
+    if (Number.isFinite(ms)) this.historyMs = Math.max(60_000, Math.min(HISTORY_MS, Math.trunc(ms)));
+  }
   private now(): number { return (this.options.now ?? Date.now)(); }
   get venueName(): string { return VENUE_NAMES[this.options.venue ?? 'rh']; }
   get running(): boolean { return !this.closed && (this.socket !== null || this.retry !== null); }
@@ -585,7 +591,7 @@ export class LighterStream implements LiveStream {
       }
       for (const id of [...this.tickers.keys()]) this.expireTicker(id, now);
     }
-    const cutoff = now - HISTORY_MS;
+    const cutoff = now - this.historyMs;
     for (const points of this.top.values()) {
       prune(points, cutoff);
       const confirmations = points[0]?.confirmations;
@@ -962,10 +968,14 @@ export class HyperliquidStream implements LiveStream {
   private confirms: number[] = [];
   private postId = 0;
   private readonly posts = new Map<number, BookConfirmation>();
+  private historyMs = HISTORY_MS;
   private readonly options: { url?: string; venue?: HyperliquidVenue; connect: Connect; now?: () => number; log?: (line: string) => void; onTop?: TopListener; onDepth?: DepthListener; fastDepth?: boolean };
   constructor(options: { url?: string; venue?: HyperliquidVenue; connect: Connect; now?: () => number; log?: (line: string) => void; onTop?: TopListener; onDepth?: DepthListener; fastDepth?: boolean }) {
     this.options = options;
     this.fastDepth = Boolean(options.fastDepth);
+  }
+  setHistoryMs(ms: number): void {
+    if (Number.isFinite(ms)) this.historyMs = Math.max(60_000, Math.min(HISTORY_MS, Math.trunc(ms)));
   }
   private now(): number { return (this.options.now ?? Date.now)(); }
   get venueName(): string { return VENUE_NAMES[this.options.venue ?? 'entropy']; }
@@ -1170,7 +1180,7 @@ export class HyperliquidStream implements LiveStream {
       this.confirms.push(now);
       this.send({ method: 'post', id: request.id, request: { type: 'info', payload: { type: 'l2Book', coin } } });
     }
-    const cutoff = now - HISTORY_MS;
+    const cutoff = now - this.historyMs;
     for (const points of this.top.values()) prune(points, cutoff);
     for (const points of this.topChanges.values()) prune(points, cutoff);
     for (const points of this.ctx.values()) prune(points, cutoff);

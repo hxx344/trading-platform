@@ -25,7 +25,7 @@ import { runInThisContext } from 'node:vm';
 
 export interface LighterOrderInput { marketIndex: number; clientOrderIndex: number; baseAmount: number; price: number; isAsk: boolean; /** 0 限价、1 市价 */ orderType: number; /** 0 IOC、1 GTT、2 只挂单 */ timeInForce: number; reduceOnly: boolean; triggerPrice: number; orderExpiry: number; nonce: number }
 export interface LighterSignedTx { txType: number; txInfo: string; txHash: string }
-export interface LighterSigner { signCreateOrder(order: LighterOrderInput): LighterSignedTx; /** deadline 为秒级时间戳 */ createAuthToken(deadlineSec: number): string }
+export interface LighterSigner { signCreateOrder(order: LighterOrderInput): LighterSignedTx; /** deadline 为秒级时间戳 */ createAuthToken(deadlineSec: number): string; close?(): void }
 export interface LighterSignerConfig { chainId: number; /** 80 位十六进制，不带 0x */ privateKey: string; apiKeyIndex: number; accountIndex: number }
 
 export class LighterSignerError extends Error {
@@ -320,6 +320,13 @@ async function start(config: { chainId: number; privateKey: string; apiKeyIndex:
       const parts = typeof token === 'string' ? token.split(':') : [];
       if (parts.length !== 4 || parts[0] !== String(deadline) || parts[1] !== String(accountIndex) || parts[2] !== String(apiKeyIndex) || !/^[0-9a-f]{160}$/.test(parts[3])) throw new LighterSignerError('签名器返回的鉴权令牌格式不对');
       return token as string;
+    },
+    close() {
+      dead = true;
+      go.exited = true;
+      for (const timer of go._scheduledTimeouts?.values() ?? []) clearTimeout(timer as ReturnType<typeof setTimeout>);
+      go._scheduledTimeouts?.clear();
+      try { go.exit(0); } catch { /* 忽略已退出 */ }
     },
   };
 }

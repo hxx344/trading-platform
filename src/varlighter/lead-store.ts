@@ -53,7 +53,8 @@ export function openLeadStore(file: string) {
       PRAGMA synchronous=NORMAL;
       PRAGMA busy_timeout=2000;
       PRAGMA journal_size_limit=8388608;
-      PRAGMA temp_store=MEMORY;
+      PRAGMA temp_store=FILE;
+      PRAGMA cache_size=-1024;
       CREATE TABLE IF NOT EXISTS lead_watchers (
         symbol TEXT PRIMARY KEY,
         config_json TEXT NOT NULL,

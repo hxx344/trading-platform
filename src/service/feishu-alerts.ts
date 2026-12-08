@@ -95,7 +95,7 @@ export function openAlertSettings(file: string, { robot, groups, onChange, now =
   let db: DatabaseSync | null = null, error: string | null = null;
   try {
     db = new DatabaseSync(file);
-    db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=2000;
+    db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=2000; PRAGMA cache_size=-256; PRAGMA temp_store=FILE;
       CREATE TABLE IF NOT EXISTS alert_switches (category TEXT PRIMARY KEY, enabled INTEGER NOT NULL, updated_at INTEGER NOT NULL);`);
     for (const row of db.prepare('SELECT category, enabled, updated_at AS at FROM alert_switches').all() as { category: string; enabled: number; at: number }[]) {
       if (!BY_ID.has(row.category)) continue;

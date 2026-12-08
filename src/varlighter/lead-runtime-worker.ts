@@ -1,6 +1,7 @@
 // 领先测速独立工作线程：把 9 条公开参考/DEX WebSocket 流、1 秒攒批落盘与 lead.sqlite 清理彻底移出 DEX 实盘主事件循环。
 // 遵守 L211：仅透传白名单代理环境变量，严禁把主线程完整环境块或凭据传入 Worker。
 import { existsSync } from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
 import { Worker, isMainThread, parentPort, workerData } from 'node:worker_threads';
 import { createLeadTester } from './lead-streams.ts';
 import { LeadError } from './lead.ts';
@@ -83,6 +84,21 @@ export interface LeadTesterProxyOptions {
   analyzeTimeoutMs?: number;
 }
 
+export function hasEnabledLeadWatcher(file: string): boolean {
+  if (file === ':memory:' || !existsSync(file)) return false;
+  let db: DatabaseSync | null = null;
+  try {
+    db = new DatabaseSync(file, { readOnly: true });
+    db.exec('PRAGMA busy_timeout=500; PRAGMA query_only=ON; PRAGMA cache_size=-128');
+    const row = db.prepare('SELECT 1 AS hit FROM lead_watchers WHERE enabled = 1 LIMIT 1').get() as { hit?: number } | undefined;
+    return row?.hit === 1;
+  } catch {
+    return false;
+  } finally {
+    try { db?.close(); } catch { /* 忽略关闭错误 */ }
+  }
+}
+
 export function createLeadTesterWorkerProxy(options: LeadTesterProxyOptions) {
   const { leadStoreFile, log, dexMarkets, analyzeTimeoutMs } = options;
   let worker: Worker | null = null;
@@ -107,6 +123,7 @@ export function createLeadTesterWorkerProxy(options: LeadTesterProxyOptions) {
       workerData: data,
       env: proxyEnvOnly(),
       execArgv: [],
+      resourceLimits: { maxOldGenerationSizeMb: 192 },
     });
     worker = w;
     w.on('message', (msg: WorkerMessage) => {
@@ -143,8 +160,8 @@ export function createLeadTesterWorkerProxy(options: LeadTesterProxyOptions) {
     return w;
   }
 
-  // 若历史上已经存在 lead.sqlite，则在独立线程中立即启动常驻监控（不阻塞主线程）。
-  if (leadStoreFile !== ':memory:' && existsSync(leadStoreFile)) {
+  // 仅当 lead.sqlite 中存在已启用的测速监视项时才在启动期拉起常驻 Worker，全部暂停时按需启动。
+  if (hasEnabledLeadWatcher(leadStoreFile)) {
     spawn();
   }
 

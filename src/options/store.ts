@@ -36,7 +36,7 @@ export function openOptionsStore(file: string): OptionsStore {
   try {
     const mode = (db.prepare('PRAGMA journal_mode=WAL').get() as { journal_mode: string }).journal_mode;
     if (mode !== 'wal') throw new Error(`期权状态库未能进入 WAL 模式：${mode}`);
-    db.exec('PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000; CREATE TABLE IF NOT EXISTS state (id INTEGER PRIMARY KEY CHECK (id = 1), version INTEGER NOT NULL, json TEXT NOT NULL, updated_at INTEGER NOT NULL); '
+    db.exec('PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000; PRAGMA cache_size=-256; PRAGMA temp_store=FILE; CREATE TABLE IF NOT EXISTS state (id INTEGER PRIMARY KEY CHECK (id = 1), version INTEGER NOT NULL, json TEXT NOT NULL, updated_at INTEGER NOT NULL); '
       + 'CREATE TABLE IF NOT EXISTS executions (exec_id TEXT PRIMARY KEY, exec_time INTEGER NOT NULL, json TEXT NOT NULL); '
       + 'CREATE INDEX IF NOT EXISTS executions_time ON executions(exec_time, exec_id); '
       + 'CREATE TABLE IF NOT EXISTS samples (group_id TEXT NOT NULL, time INTEGER NOT NULL, pnl TEXT NOT NULL, PRIMARY KEY (group_id, time))');

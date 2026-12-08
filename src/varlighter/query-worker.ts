@@ -4,7 +4,28 @@
 import type { Worker, WorkerOptions } from 'node:worker_threads';
 
 /** 隔离主线程环境变量与执行参数的 Worker 构造选项。 */
-export const isolatedWorkerOptions = (workerData: unknown): WorkerOptions => ({ workerData, env: {}, execArgv: [] });
+export const isolatedWorkerOptions = (workerData: unknown): WorkerOptions => ({
+  workerData,
+  env: {},
+  execArgv: [],
+  resourceLimits: { maxOldGenerationSizeMb: 256 },
+});
+
+/** 轻量并发闸门：限制同时运行的离线查询/重放 Worker 数量，避免多 Isolate 并发撑爆内存。 */
+export function createConcurrencyGate(limit: number) {
+  let active = 0;
+  const waiters: (() => void)[] = [];
+  return async function run<T>(task: () => Promise<T>): Promise<T> {
+    if (active >= limit) await new Promise<void>(resolve => waiters.push(resolve));
+    active++;
+    try { return await task(); }
+    finally {
+      active--;
+      const next = waiters.shift();
+      if (next) next();
+    }
+  };
+}
 
 export interface ManagedWorkerOptions {
   timeoutMs: number;

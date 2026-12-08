@@ -231,7 +231,7 @@ const ROBOT_NAME = { scheduled: '定时机器人', event: '告警机器人' } as
 
 export function createSummary({ file, intervalMinutes, robot, collect, now = Date.now, fetchImpl, log = line => process.stderr.write(`${line}\n`) }: SummaryOptions) {
   const db = new DatabaseSync(file);
-  db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=2000;
+  db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=2000; PRAGMA cache_size=-256; PRAGMA temp_store=FILE;
     CREATE TABLE IF NOT EXISTS summary_schedule (id INTEGER PRIMARY KEY CHECK (id = 1), next_due_at INTEGER NOT NULL, interval_ms INTEGER NOT NULL,
       attempts INTEGER NOT NULL DEFAULT 0, retry_at INTEGER, last_sent_at INTEGER, last_error TEXT, last_error_at INTEGER);`);
   // Added in v0.10.1, after the table: the page's interval (null: follow config.json), the robot the schedule was made

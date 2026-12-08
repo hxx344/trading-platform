@@ -80,6 +80,72 @@ function fundingRun(points) {
   return { max, positiveRunMs: points.at(-1)[0] - points[start][0] + FUNDING_STEP, positiveRunCapped: start === 0 };
 }
 
+/** 紧凑浮点序列：用连续 Float64Array 替代数十万小元组数组，消除启动恢复与稳态堆开销。 */
+class PackedSeries {
+  constructor(stride, maxPoints) {
+    this.stride = stride;
+    this.maxPoints = maxPoints;
+    this.data = new Float64Array(Math.min(8, maxPoints) * stride);
+    this.length = 0;
+  }
+  lastTime() {
+    return this.length > 0 ? this.data[(this.length - 1) * this.stride] : -Infinity;
+  }
+  ensureSpace() {
+    const cap = this.data.length / this.stride;
+    if (this.length < cap) return;
+    if (cap < this.maxPoints) {
+      const nextCap = Math.min(this.maxPoints, cap * 2);
+      const next = new Float64Array(nextCap * this.stride);
+      next.set(this.data);
+      this.data = next;
+      return;
+    }
+    this.data.copyWithin(0, this.stride, this.length * this.stride);
+    this.length--;
+  }
+  push2(t, v1) {
+    if (this.length > 0 && t <= this.lastTime()) return false;
+    this.ensureSpace();
+    const off = this.length * 2;
+    this.data[off] = t;
+    this.data[off + 1] = v1;
+    this.length++;
+    return true;
+  }
+  push4(t, v1, v2, v3) {
+    if (this.length > 0 && t <= this.lastTime()) return false;
+    this.ensureSpace();
+    const off = this.length * 4;
+    this.data[off] = t;
+    this.data[off + 1] = v1;
+    this.data[off + 2] = v2;
+    this.data[off + 3] = v3;
+    this.length++;
+    return true;
+  }
+  prune(cutoffExclusive) {
+    let drop = 0;
+    const s = this.stride;
+    while (drop < this.length && this.data[drop * s] <= cutoffExclusive) drop++;
+    if (drop === 0) return;
+    if (drop >= this.length) { this.length = 0; return; }
+    this.data.copyWithin(0, drop * s, this.length * s);
+    this.length -= drop;
+  }
+  slicePoints(minExclusive, maxInclusive) {
+    const out = [], s = this.stride, data = this.data;
+    for (let i = 0; i < this.length; i++) {
+      const off = i * s, t = data[off];
+      if (t <= minExclusive) continue;
+      if (t > maxInclusive) break;
+      if (s === 2) out.push([t, data[off + 1]]);
+      else out.push([t, data[off + 1], data[off + 2], data[off + 3]]);
+    }
+    return out;
+  }
+}
+
 /** Bounded per-pair rings. Never splice different venues, directions, units or missing minutes together. */
 export function createQualityHistory({ maxPairs = 1000 } = {}) {
   const pairs = new Map();
@@ -94,7 +160,7 @@ export function createQualityHistory({ maxPairs = 1000 } = {}) {
         if (!oldest) return null;
         pairs.delete(oldest[0]);
       }
-      item = { base, longKey, shortKey, identity, selectedAt: now, spread: [], funding: [], convergence: [], convergenceCache: null };
+      item = { base, longKey, shortKey, identity, selectedAt: now, spread: new PackedSeries(2, 60), funding: new PackedSeries(4, 288), convergence: new PackedSeries(2, 288), convergenceCache: null };
       pairs.set(key, item);
     }
     return item;
@@ -102,18 +168,23 @@ export function createQualityHistory({ maxPairs = 1000 } = {}) {
   function ingest(bucket, rows, now = bucket) {
     if (!Number.isSafeInteger(bucket) || bucket % QUALITY_SAMPLE_MS !== 0 || bucket > now || bucket <= now - QUALITY_FUNDING_WINDOW_MS || !Array.isArray(rows)) return;
     lastBucket = Math.max(lastBucket, bucket);
-    for (const row of rows.slice(0, maxPairs)) {
+    const priceCutoff = now - QUALITY_PRICE_WINDOW_MS;
+    const fundingCutoff = now - QUALITY_FUNDING_WINDOW_MS;
+    const isFundingStep = bucket % FUNDING_STEP === 0;
+    const limit = Math.min(rows.length, maxPairs);
+    for (let i = 0; i < limit; i++) {
+      const row = rows[i];
       if (!Array.isArray(row) || row.length !== 7) continue;
       const [base, longKey, shortKey, identity, spread, longFunding, shortFunding] = row;
       if ([base, longKey, shortKey, identity].some(value => typeof value !== 'string' || value.length > 500)) continue;
       const item = ensure(base, longKey, shortKey, identity, bucket);
       if (!item) continue;
-      if (finite(spread) && bucket > now - QUALITY_PRICE_WINDOW_MS && (!item.spread.length || item.spread.at(-1)[0] < bucket)) item.spread.push([bucket, spread]);
-      if (bucket % FUNDING_STEP === 0 && finite(spread) && (!item.convergence.length || item.convergence.at(-1)[0] < bucket)) { item.convergence.push([bucket, spread]); item.convergenceCache = null; }
-      if (bucket % FUNDING_STEP === 0 && finite(longFunding) && finite(shortFunding) && (!item.funding.length || item.funding.at(-1)[0] < bucket)) item.funding.push([bucket, shortFunding - longFunding, longFunding, shortFunding]);
-      item.spread = item.spread.filter(point => point[0] > now - QUALITY_PRICE_WINDOW_MS).slice(-60);
-      item.funding = item.funding.filter(point => point[0] > now - QUALITY_FUNDING_WINDOW_MS).slice(-288);
-      item.convergence = item.convergence.filter(point => point[0] > now - QUALITY_FUNDING_WINDOW_MS).slice(-288);
+      if (finite(spread) && bucket > priceCutoff) item.spread.push2(bucket, spread);
+      if (isFundingStep && finite(spread) && item.convergence.push2(bucket, spread)) item.convergenceCache = null;
+      if (isFundingStep && finite(longFunding) && finite(shortFunding)) item.funding.push4(bucket, shortFunding - longFunding, longFunding, shortFunding);
+      item.spread.prune(priceCutoff);
+      item.funding.prune(fundingCutoff);
+      item.convergence.prune(fundingCutoff);
     }
   }
   function sample(snapshot, now, watched = []) {
@@ -157,10 +228,10 @@ export function createQualityHistory({ maxPairs = 1000 } = {}) {
     get(base, longKey, shortKey, now, includeSeries = false, expectedIdentity) {
       const candidate = pairs.get(keyOf(base, longKey, shortKey));
       const item = expectedIdentity && candidate?.identity !== expectedIdentity ? undefined : candidate;
-      const prices = item?.spread.filter(point => point[0] > now - QUALITY_PRICE_WINDOW_MS && point[0] <= now) ?? [];
-      const funding = item?.funding.filter(point => point[0] > now - QUALITY_FUNDING_WINDOW_MS && point[0] <= now) ?? [];
+      const prices = item ? item.spread.slicePoints(now - QUALITY_PRICE_WINDOW_MS, now) : [];
+      const funding = item ? item.funding.slicePoints(now - QUALITY_FUNDING_WINDOW_MS, now) : [];
       const convergenceAt = Math.floor(now / FUNDING_STEP) * FUNDING_STEP;
-      if (item && item.convergenceCache?.at !== convergenceAt) item.convergenceCache = { at: convergenceAt, value: convergenceStats(item.convergence.filter(point => point[0] > convergenceAt - QUALITY_FUNDING_WINDOW_MS && point[0] <= convergenceAt), convergenceAt) };
+      if (item && item.convergenceCache?.at !== convergenceAt) item.convergenceCache = { at: convergenceAt, value: convergenceStats(item.convergence.slicePoints(convergenceAt - QUALITY_FUNDING_WINDOW_MS, convergenceAt), convergenceAt) };
       const convergence = item?.convergenceCache?.value ?? convergenceStats([], convergenceAt);
       return { base, longKey, shortKey, identity: expectedIdentity ?? item?.identity, spread: stats(prices, 60), funding: { ...stats(funding, 288), ...fundingRun(funding), longStddev: stats(funding, 288, 2).stddev, shortStddev: stats(funding, 288, 3).stddev }, convergence, ...(includeSeries ? { priceSeries: prices.map(point => [...point]) } : {}) };
     },

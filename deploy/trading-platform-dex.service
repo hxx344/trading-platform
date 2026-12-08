@@ -9,6 +9,8 @@ StartLimitIntervalSec=0
 Type=simple
 User=trading-platform-dex
 Group=trading-platform-dex-ipc
+Environment=MALLOC_ARENA_MAX=2
+Environment=NODE_OPTIONS=--max-old-space-size=512
 EnvironmentFile=-@APP_DIR@/dex.env
 # Venue accounts for live trading (docs/dexspread.md 12.13): root-owned 0600, so only systemd opens the file; the
 # service can merely see whether it is still the one it was started with. The content stays in /proc/<pid>/environ for

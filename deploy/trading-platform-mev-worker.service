@@ -10,6 +10,8 @@ StartLimitIntervalSec=0
 Type=simple
 User=mev-worker
 Group=mev-worker
+Environment=MALLOC_ARENA_MAX=2
+Environment=NODE_OPTIONS=--max-old-space-size=384
 @SUPPLEMENTARY_GROUPS@EnvironmentFile=-@CONF_DIR@/environment
 WorkingDirectory=@APP_DIR@/current
 StateDirectory=mev-worker

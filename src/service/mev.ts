@@ -200,7 +200,7 @@ export function openMev(source: MevSource, dir: string, options: MevOptions, hoo
     let db: DatabaseSync | undefined;
     try {
       db = new DatabaseSync(requestFile);
-      db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=2000;');
+      db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=2000; PRAGMA cache_size=-256; PRAGMA temp_store=FILE;');
       deploymentRequests = openDomainRequestJournal(db);
       requestDb = db;
       requestsUnavailable = false;

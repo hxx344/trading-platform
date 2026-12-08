@@ -30,6 +30,68 @@ function indexRows(rows, field) {
   }
   return result;
 }
+function projectRows(rows, field, pick) {
+  if (!Array.isArray(rows) || rows.length > 20_000) return null;
+  const result = new Map();
+  for (const raw of rows) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    const key = raw[field];
+    if (typeof key !== 'string' || !key || result.has(key)) return null;
+    result.set(key, pick(raw));
+  }
+  return result;
+}
+function projectBulk(transform) {
+  return value => {
+    try {
+      const compact = transform(value.data);
+      return compact === null ? value : { data: compact, fetchedAt: value.fetchedAt, projected: true };
+    } catch { return value; }
+  };
+}
+const projectBinanceTickers = projectBulk(data => projectRows(data, 'symbol', row => ({ quoteVolume: row.quoteVolume, closeTime: row.closeTime })));
+const projectOkxOi = projectBulk(data => {
+  if (!data || typeof data !== 'object' || Array.isArray(data) || !['0', '00000', '200'].includes(String(data.code))) return null;
+  return projectRows(data.data, 'instId', row => ({ oiUsd: row.oiUsd, ts: row.ts }));
+});
+const projectBybitLinear = projectBulk(data => {
+  if (!data || typeof data !== 'object' || Array.isArray(data) || data.retCode !== 0) return null;
+  const rows = projectRows(data.result?.list, 'symbol', row => ({ singleOpenInterestValue: row.singleOpenInterestValue, openInterestValue: row.openInterestValue, turnover24h: row.turnover24h }));
+  return rows ? { time: data.time, rows } : null;
+});
+const projectBitgetTickers = projectBulk(data => {
+  if (!data || typeof data !== 'object' || Array.isArray(data) || !['0', '00000', '200'].includes(String(data.code))) return null;
+  return projectRows(data.data, 'symbol', row => ({ ts: row.ts, quoteVolume: row.quoteVolume, holdingAmount: row.holdingAmount, markPrice: row.markPrice }));
+});
+const projectGateUsdt = projectBulk(data => projectRows(data, 'contract', row => ({ volume_24h_quote: row.volume_24h_quote, total_size: row.total_size, mark_price: row.mark_price })));
+const projectKrakenTickers = projectBulk(data => {
+  if (!data || typeof data !== 'object' || Array.isArray(data) || data.result !== 'success') return null;
+  const rows = projectRows(data.tickers, 'symbol', row => ({ tag: row.tag, pair: row.pair, volumeQuote: row.volumeQuote, openInterest: row.openInterest, markPrice: row.markPrice }));
+  return rows ? { serverTime: data.serverTime, rows } : null;
+});
+const projectHyperliquid = projectBulk(data => {
+  if (!Array.isArray(data) || data.length !== 2 || !data[0] || typeof data[0] !== 'object' || Array.isArray(data[0]) || !Array.isArray(data[0].universe) || !Array.isArray(data[1])) return null;
+  const universe = data[0].universe, contexts = data[1];
+  if (universe.length !== contexts.length || universe.length > 20_000) return null;
+  const rows = new Map();
+  for (let i = 0; i < universe.length; i++) {
+    const u = universe[i], c = contexts[i];
+    if (!u || typeof u !== 'object' || Array.isArray(u) || typeof u.name !== 'string' || !u.name || rows.has(u.name)) return null;
+    if (!c || typeof c !== 'object' || Array.isArray(c)) return null;
+    rows.set(u.name, { isDelisted: u.isDelisted, dayNtlVlm: c.dayNtlVlm, openInterest: c.openInterest, markPx: c.markPx });
+  }
+  return { collateralToken: data[0].collateralToken, rows };
+});
+const projectLighterDetails = projectBulk(data => {
+  if (!data || typeof data !== 'object' || Array.isArray(data) || !['0', '00000', '200'].includes(String(data.code)) || !Array.isArray(data.order_book_details) || data.order_book_details.length > 20_000) return null;
+  const rows = [];
+  for (const item of data.order_book_details) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) return null;
+    rows.push({ market_id: item.market_id, symbol: item.symbol, market_type: item.market_type, daily_quote_token_volume: item.daily_quote_token_volume });
+  }
+  return rows;
+});
+
 function success(data, exchange) {
   object(data);
   if (exchange === 'bybit' && data.retCode !== 0) throw Error('Bybit 指标接口返回失败');
@@ -143,7 +205,7 @@ export function createPerpetualMetricsReader({ fetchImpl = fetch, clock = Date.n
       return { data, fetchedAt: clock() };
     });
   }
-  function cached(key, url, init, signal, ttl = cacheMs) {
+  function cached(key, url, init, signal, ttl = cacheMs, transform) {
     signal?.throwIfAborted();
     let entry = cache.get(key);
     if (entry && !entry.promise && clock() >= entry.expires) { cache.delete(key); entry = null; }
@@ -154,7 +216,8 @@ export function createPerpetualMetricsReader({ fetchImpl = fetch, clock = Date.n
       entry = { controller: new AbortController(), users: 0, expires: Infinity, promise: null };
       cache.set(key, entry);
       entry.promise = request(url, init, entry.controller.signal).then(value => {
-        entry.value = value; entry.expires = clock() + ttl; return value;
+        const stored = transform ? transform(value) : value;
+        entry.value = stored; entry.expires = clock() + ttl; return stored;
       }, error => {
         entry.error = error; entry.expires = clock() + Math.max(60_000, Math.min(900_000, error.retryAfterMs ?? 60_000)); throw error;
       }).finally(() => { entry.promise = null; if (entry.controller.signal.aborted && cache.get(key) === entry) cache.delete(key); });
@@ -171,7 +234,7 @@ export function createPerpetualMetricsReader({ fetchImpl = fetch, clock = Date.n
       if (signal?.aborted) cancel();
     });
   }
-  const get = (key, url, signal, ttl) => cached(key, url, {}, signal, ttl);
+  const get = (key, url, signal, ttl, transform) => cached(key, url, {}, signal, ttl, transform);
   const sourceBucket = () => Math.floor(clock() / STEP) * STEP;
   async function okxVolume(market, signal, state) {
     const key = `${market.symbol}:${market.quoteCurrency}`, end = Math.floor(clock() / STEP) * STEP;
@@ -212,14 +275,15 @@ export function createPerpetualMetricsReader({ fetchImpl = fetch, clock = Date.n
     const ex = market.exchange, symbol = market.symbol, currency = market.quoteCurrency;
     if (ex === 'binance') {
       const results = await Promise.allSettled([
-        get('binance:tickers', 'https://fapi.binance.com/fapi/v1/ticker/24hr', signal),
+        get('binance:tickers', 'https://fapi.binance.com/fapi/v1/ticker/24hr', signal, cacheMs, projectBinanceTickers),
         get(`binance:oi:${symbol}:${sourceBucket()}`, `https://fapi.binance.com/futures/data/openInterestHist?${new URLSearchParams({ symbol, period: '5m', limit: '1' })}`, signal, STEP),
       ]);
       signal?.throwIfAborted();
       if (results.every(row => row.status === 'rejected')) throw results[0].reason;
       let volume24h = missing('Binance 成交额读取失败'), openInterest = missing('Binance 持仓金额读取失败');
       if (results[0].status === 'fulfilled') {
-        const { data, fetchedAt } = results[0].value, row = indexRows(data, 'symbol').get(symbol);
+        const { data, fetchedAt, projected } = results[0].value;
+        const row = projected ? data.get(symbol) : indexRows(data, 'symbol').get(symbol);
         volume24h = row ? metric(row.quoteVolume, currency, observed(row.closeTime, fetchedAt), 'Binance 24h ticker quoteVolume') : missing('批量接口未返回该合约成交额');
       }
       if (results[1].status === 'fulfilled') {
@@ -230,17 +294,21 @@ export function createPerpetualMetricsReader({ fetchImpl = fetch, clock = Date.n
       return { volume24h, openInterest };
     }
     if (ex === 'okx') {
-      const results = await Promise.allSettled([get('okx:oi', 'https://www.okx.com/api/v5/public/open-interest?instType=SWAP', signal), okxVolume(market, signal, readerState)]);
+      const results = await Promise.allSettled([get('okx:oi', 'https://www.okx.com/api/v5/public/open-interest?instType=SWAP', signal, cacheMs, projectOkxOi), okxVolume(market, signal, readerState)]);
       signal?.throwIfAborted(); if (results.every(row => row.status === 'rejected')) throw results[0].reason;
       let openInterest = missing('OKX 持仓金额读取失败'), volume24h = missing('OKX 成交额读取失败'), state;
-      if (results[0].status === 'fulfilled') { const { data, fetchedAt } = results[0].value, row = indexRows(success(data, ex).data, 'instId').get(symbol); openInterest = row ? metric(row.oiUsd, 'USD', observed(row.ts, fetchedAt), 'OKX public/open-interest oiUsd') : missing('批量接口未返回该合约持仓金额'); }
+      if (results[0].status === 'fulfilled') {
+        const { data, fetchedAt, projected } = results[0].value;
+        const row = projected ? data.get(symbol) : indexRows(success(data, ex).data, 'instId').get(symbol);
+        openInterest = row ? metric(row.oiUsd, 'USD', observed(row.ts, fetchedAt), 'OKX public/open-interest oiUsd') : missing('批量接口未返回该合约持仓金额');
+      }
       if (results[1].status === 'fulfilled') { volume24h = results[1].value.metric; state = results[1].value.state; }
       return { volume24h, openInterest, readerState: state };
     }
     let fetched, row;
     if (ex === 'bybit') {
-      fetched = await get('bybit:linear', 'https://api.bybit.com/v5/market/tickers?category=linear', signal);
-      row = indexRows(success(fetched.data, ex).result?.list, 'symbol').get(symbol);
+      fetched = await get('bybit:linear', 'https://api.bybit.com/v5/market/tickers?category=linear', signal, cacheMs, projectBybitLinear);
+      row = fetched.projected ? fetched.data.rows.get(symbol) : indexRows(success(fetched.data, ex).result?.list, 'symbol').get(symbol);
       if (!row) throw Error('Bybit 批量接口未返回该合约');
       const at = observed(fetched.data.time, fetched.fetchedAt);
       // The current official schema explicitly labels the legacy field as both
@@ -249,46 +317,56 @@ export function createPerpetualMetricsReader({ fetchImpl = fetch, clock = Date.n
       return { volume24h: metric(row.turnover24h, currency, at, 'Bybit turnover24h'), openInterest: metric(single ?? (both === null ? null : both / 2), currency, at, single !== null ? 'Bybit singleOpenInterestValue（单边）' : 'Bybit openInterestValue（官方双边值 ÷ 2）') };
     }
     if (ex === 'bitget') {
-      fetched = await get(`bitget:${market.productType}`, `https://api.bitget.com/api/v2/mix/market/tickers?productType=${encodeURIComponent(market.productType)}`, signal);
-      row = indexRows(success(fetched.data, ex).data, 'symbol').get(symbol); if (!row) throw Error('Bitget 批量接口未返回该合约');
+      fetched = await get(`bitget:${market.productType}`, `https://api.bitget.com/api/v2/mix/market/tickers?productType=${encodeURIComponent(market.productType)}`, signal, cacheMs, projectBitgetTickers);
+      row = fetched.projected ? fetched.data.get(symbol) : indexRows(success(fetched.data, ex).data, 'symbol').get(symbol);
+      if (!row) throw Error('Bitget 批量接口未返回该合约');
       const at = observed(row.ts, fetched.fetchedAt);
       return { volume24h: metric(row.quoteVolume, currency, at, 'Bitget quoteVolume（24h 计价币成交额）'), openInterest: metric(multiply(row.holdingAmount, row.markPrice), currency, at, 'Bitget holdingAmount（币）× 同次快照 markPrice') };
     }
     if (ex === 'gate') {
-      fetched = await get('gate:usdt', 'https://api.gateio.ws/api/v4/futures/usdt/tickers', signal);
-      row = indexRows(fetched.data, 'contract').get(symbol); if (!row) throw Error('Gate 批量接口未返回该合约');
+      fetched = await get('gate:usdt', 'https://api.gateio.ws/api/v4/futures/usdt/tickers', signal, cacheMs, projectGateUsdt);
+      row = fetched.projected ? fetched.data.get(symbol) : indexRows(fetched.data, 'contract').get(symbol);
+      if (!row) throw Error('Gate 批量接口未返回该合约');
       return { volume24h: metric(row.volume_24h_quote, currency, fetched.fetchedAt, 'Gate volume_24h_quote；时间为接口接收时刻'), openInterest: metric(multiply(row.total_size, row.mark_price, market.contractSize ?? null), currency, fetched.fetchedAt, 'Gate total_size（张）× quanto_multiplier（币/张）× mark_price；时间为接口接收时刻', '缺少持仓张数、已核实的合约乘数或标记价格') };
     }
     if (ex === 'kraken') {
-      fetched = await get('kraken:tickers', 'https://futures.kraken.com/derivatives/api/v3/tickers?contractType=flexible_futures', signal);
-      row = indexRows(success(fetched.data, ex).tickers, 'symbol').get(symbol); if (!row || row.tag !== 'perpetual') throw Error('Kraken 批量接口未返回该永续合约');
+      fetched = await get('kraken:tickers', 'https://futures.kraken.com/derivatives/api/v3/tickers?contractType=flexible_futures', signal, cacheMs, projectKrakenTickers);
+      row = fetched.projected ? fetched.data.rows.get(symbol) : indexRows(success(fetched.data, ex).tickers, 'symbol').get(symbol);
+      if (!row || row.tag !== 'perpetual') throw Error('Kraken 批量接口未返回该永续合约');
       if (typeof row.pair !== 'string' || row.pair.split(':')[1] !== 'USD' || row.pair.split(':')[0].replace(/^XBT$/, 'BTC') !== market.base) throw Error('Kraken 指标合约币种不匹配');
       const at = observed(fetched.data.serverTime, fetched.fetchedAt);
       return { volume24h: metric(row.volumeQuote, 'USD', at, 'Kraken Multi-M volumeQuote（24h USD 成交额）'), openInterest: metric(multiply(row.openInterest, row.markPrice), 'USD', at, 'Kraken PF openInterest（每币线性合约）× markPrice') };
     }
     if (ex === 'hyperliquid' || ex === 'entropy') {
       const dex = ex === 'entropy' ? 'io' : '';
-      fetched = await cached(`hyperliquid:${dex}`, 'https://api.hyperliquid.xyz/info', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ type: 'metaAndAssetCtxs', ...(dex ? { dex } : {}) }) }, signal);
-      const data = list(fetched.data), universe = list(object(data[0]).universe), contexts = list(data[1]);
-      if (data.length !== 2 || universe.length !== contexts.length || (ex === 'entropy' && data[0].collateralToken !== 0)) throw Error('Hyperliquid 指标与目录不匹配');
-      indexRows(universe, 'name');
-      const index = universe.findIndex(item => item.name === symbol);
-      if (index < 0 || universe[index].isDelisted) throw Error('Hyperliquid 指标合约不匹配');
-      row = object(contexts[index]);
+      fetched = await cached(`hyperliquid:${dex}`, 'https://api.hyperliquid.xyz/info', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ type: 'metaAndAssetCtxs', ...(dex ? { dex } : {}) }) }, signal, cacheMs, projectHyperliquid);
+      if (fetched.projected) {
+        if (ex === 'entropy' && fetched.data.collateralToken !== 0) throw Error('Hyperliquid 指标与目录不匹配');
+        row = fetched.data.rows.get(symbol);
+        if (!row || row.isDelisted) throw Error('Hyperliquid 指标合约不匹配');
+      } else {
+        const data = list(fetched.data), universe = list(object(data[0]).universe), contexts = list(data[1]);
+        if (data.length !== 2 || universe.length !== contexts.length || (ex === 'entropy' && data[0].collateralToken !== 0)) throw Error('Hyperliquid 指标与目录不匹配');
+        indexRows(universe, 'name');
+        const index = universe.findIndex(item => item.name === symbol);
+        if (index < 0 || universe[index].isDelisted) throw Error('Hyperliquid 指标合约不匹配');
+        row = object(contexts[index]);
+      }
       // Native contracts quote USDT except HYPE/PURR (USDC); USDC collateral
       // does not change the price denomination. HIP-3 io uses its verified USDC.
       return { volume24h: metric(row.dayNtlVlm, currency, fetched.fetchedAt, `${ex} dayNtlVlm；时间为接口接收时刻`), openInterest: metric(multiply(row.openInterest, row.markPx), currency, fetched.fetchedAt, `${ex} openInterest（原合约单位）× 原始 markPx；时间为接口接收时刻`) };
     }
     if (Object.hasOwn(LIGHTER_HOSTS, ex)) {
-      fetched = await get(`${ex}:details`, `${LIGHTER_HOSTS[ex]}/api/v1/orderBookDetails`, signal);
-      const rows = list(success(fetched.data, ex).order_book_details);
+      fetched = await get(`${ex}:details`, `${LIGHTER_HOSTS[ex]}/api/v1/orderBookDetails`, signal, cacheMs, projectLighterDetails);
+      const rows = fetched.projected ? fetched.data : list(success(fetched.data, ex).order_book_details);
       const found = rows.filter(item => object(item).market_id === market.marketId);
       if (found.length !== 1 || found[0].symbol !== symbol || found[0].market_type !== 'perp') throw Error('Lighter 指标合约标识不匹配');
       row = found[0];
       return { volume24h: metric(row.daily_quote_token_volume, currency, fetched.fetchedAt, `${ex} daily_quote_token_volume；时间为接口接收时刻`), openInterest: missing('官方 REST open_interest 未明确币量或金额单位，暂不换算', `${ex} orderBookDetails：持仓金额口径待核实`) };
     }
-    fetched = await get('aster:tickers', 'https://fapi.asterdex.com/fapi/v1/ticker/24hr', signal);
-    row = indexRows(fetched.data, 'symbol').get(symbol); if (!row) throw Error('Aster 批量接口未返回该合约');
+    fetched = await get('aster:tickers', 'https://fapi.asterdex.com/fapi/v1/ticker/24hr', signal, cacheMs, projectBinanceTickers);
+    row = fetched.projected ? fetched.data.get(symbol) : indexRows(fetched.data, 'symbol').get(symbol);
+    if (!row) throw Error('Aster 批量接口未返回该合约');
     return { volume24h: metric(row.quoteVolume, currency, observed(row.closeTime, fetched.fetchedAt), 'Aster 24h ticker quoteVolume'), openInterest: missing('Aster 官方市场接口文档尚无可核实的持仓金额字段', 'Aster 官方市场数据接口') };
   };
   // Only already settled responses qualify for the collector's bounded fast

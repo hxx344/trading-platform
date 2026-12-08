@@ -257,7 +257,7 @@ function openDatabase(file: string): DatabaseSync {
     if (mode !== 'wal') throw new Error(`未能进入 WAL 模式：${mode}`);
     const version = (db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version;
     if (version > RULES_SCHEMA_VERSION) throw new Error(`库版本 ${version} 比本版本能读的 ${RULES_SCHEMA_VERSION} 新`);
-    db.exec('PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000; CREATE TABLE IF NOT EXISTS rules (id TEXT PRIMARY KEY, revision INTEGER NOT NULL, created_at INTEGER NOT NULL, config TEXT NOT NULL, state TEXT NOT NULL)');
+    db.exec('PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000; PRAGMA cache_size=-256; PRAGMA temp_store=FILE; CREATE TABLE IF NOT EXISTS rules (id TEXT PRIMARY KEY, revision INTEGER NOT NULL, created_at INTEGER NOT NULL, config TEXT NOT NULL, state TEXT NOT NULL)');
     // A table left by something else is refused before the version is stamped on it.
     const columns = (db.prepare('PRAGMA table_info(rules)').all() as { name: string }[]).map(column => column.name).join(',');
     if (columns !== 'id,revision,created_at,config,state') throw new Error(`rules 表结构不符：${columns}`);

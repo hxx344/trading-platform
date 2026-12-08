@@ -95,7 +95,7 @@ export function openDependencyHistory({ file, now = Date.now, log = line => proc
   const startedAt = now();
   const pendingRestart = new Map<string, string[]>();
   try {
-    db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=${BUSY_TIMEOUT_MS};
+    db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=${BUSY_TIMEOUT_MS}; PRAGMA cache_size=-256; PRAGMA temp_store=FILE;
       CREATE TABLE IF NOT EXISTS dependency_runs (run_id TEXT PRIMARY KEY, started_at INTEGER NOT NULL, last_seen_at INTEGER, stopped_at INTEGER);
       CREATE INDEX IF NOT EXISTS dependency_runs_started ON dependency_runs(started_at);
       CREATE TABLE IF NOT EXISTS dependency_events (id TEXT PRIMARY KEY, run_id TEXT NOT NULL, dep_key TEXT NOT NULL, title TEXT NOT NULL, subject TEXT NOT NULL,

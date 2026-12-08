@@ -226,7 +226,7 @@ export function directTickSink(file: string, handlers: TickSinkHandlers, now: ()
 export function workerTickSink(file: string, handlers: TickSinkHandlers, now: () => number = Date.now,
   // 引擎向写入端传递的第四参供进程内参考腿使用。工作线程自行创建行情连接。
   _refs?: DirectTickRefs,
-  startWorker = (tickFile: string, retentionMs?: number) => new Worker(new URL('./tick-worker.ts', import.meta.url), { workerData: { tickFile, ...(retentionMs !== undefined ? { retentionMs } : {}) } satisfies TickWorkerData, env: proxyEnvOnly(), execArgv: [] })): TickSink {
+  startWorker = (tickFile: string, retentionMs?: number) => new Worker(new URL('./tick-worker.ts', import.meta.url), { workerData: { tickFile, ...(retentionMs !== undefined ? { retentionMs } : {}) } satisfies TickWorkerData, env: proxyEnvOnly(), execArgv: [], resourceLimits: { maxOldGenerationSizeMb: 192 } })): TickSink {
   let worker: Worker | null = null, closed = false, retryAt = -Infinity, closing: Promise<void> | null = null;
   const firstRetention = handlers.retentionMs?.();
   let retentionMs = validRetentionMs(firstRetention) ? firstRetention : undefined;

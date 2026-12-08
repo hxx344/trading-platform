@@ -125,11 +125,13 @@ function sameActivity(previous: VarListingDetail | undefined, current: VarListin
 }
 
 function publishDirectory(read: VarScreenerFeed['directory'], emit: Emit): () => void {
+  let previousSnapshot: ReturnType<VarScreenerFeed['directory']> | undefined;
   let previousBases: readonly string[] | undefined;
   const previousRows = new Map<string, VarListingDetail>();
   const timer = setInterval(() => {
     const snapshot = read();
-    if (!snapshot) return;
+    if (!snapshot || snapshot === previousSnapshot) return;
+    previousSnapshot = snapshot;
     const { bases, fetchedAt } = snapshot;
     const full = bases !== previousBases;
     if (full) previousRows.clear();

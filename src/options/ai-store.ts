@@ -72,7 +72,7 @@ export function openOptionsAiStore(file: string, { defaultQty = DEFAULT_AI_SETTI
   let openError: string | null = null;
   try {
     db = new DatabaseSync(file);
-    db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000;
+    db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000; PRAGMA cache_size=-256; PRAGMA temp_store=FILE;
       CREATE TABLE IF NOT EXISTS ai_config (id INTEGER PRIMARY KEY CHECK (id = 1), revision INTEGER NOT NULL, json TEXT NOT NULL, updated_at INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS ai_proposals (id TEXT PRIMARY KEY, created_at INTEGER NOT NULL, status TEXT NOT NULL, action TEXT NOT NULL, fingerprint TEXT NOT NULL, json TEXT NOT NULL);
       CREATE INDEX IF NOT EXISTS ai_proposals_created ON ai_proposals(created_at DESC, id DESC);

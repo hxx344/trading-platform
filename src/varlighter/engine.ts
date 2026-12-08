@@ -23,7 +23,8 @@ import { DEPTH_MAX_GAP_MS, HyperliquidStream, LighterStream, MAX_DEPTH_MARKETS, 
 import { EntropyExecStream } from './entropy-exec.ts';
 import type { HistoryJob, HistoryWorkerResult } from './history-worker.ts';
 import type { ArbHistoryJob, ArbHistoryWorkerResult } from './arb-history-worker.ts';
-import { EpochTtlCache, HistoryWindowCache, isolatedWorkerOptions, runManagedWorker } from './query-worker.ts';
+import { EpochTtlCache, HistoryWindowCache, createConcurrencyGate, isolatedWorkerOptions, runManagedWorker } from './query-worker.ts';
+import { closeCheckpointWorker } from './checkpoint-worker.ts';
 import { capArbHistory, minOrderFloorUsd, replayArbHistory, toArbReplayPair, toArbSparkPoint } from './arb-history.ts';
 import { createMarginGuardian } from './margin-guardian.ts';
 import { createLeadTester } from './lead-streams.ts';
@@ -715,9 +716,18 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     streamOf: venue => live.get(venue)!.stream,
     reader: () => ticksDb(),
   });
-  let tickReader: TickReader | null = null, tickReaderLogAt = -Infinity;
+  let tickReader: TickReader | null = null, tickReaderLogAt = -Infinity, tickReaderLastAt = -Infinity;
+  const TICK_READER_IDLE_MS = 5 * 60_000;
+  const INACTIVE_TRACKER_LIMIT = 48;
   const traderCache = new Map<AccountVenue, { id: string; trader: VenueTrader }>();
   const lighterSignerCache = new Map<'lighter' | 'rh', { id: string; signer: Promise<LighterSigner> }>();
+  const closeSignerEntry = (entry: { signer: Promise<LighterSigner> } | undefined): void => {
+    entry?.signer.then(s => s.close?.(), () => undefined);
+  };
+  const closeAllSigners = (): void => {
+    for (const entry of lighterSignerCache.values()) closeSignerEntry(entry);
+    lighterSignerCache.clear();
+  };
   const lighterTokenCache = new Map<'lighter' | 'rh', { id: string; token: string; at: number }>();
   const privateStreams = new Map<'lighter' | 'rh', { id: string; stream: LighterPrivateStream }>();
   let entropyExecStream: EntropyExecStream | null = null;
@@ -735,6 +745,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     return () => {
       const hit = lighterSignerCache.get(venue);
       if (hit && hit.id === id) return hit.signer;
+      closeSignerEntry(hit);
       // 签名器建一次；建失败时下次再试。
       const signer = (lighterSigner
         ? lighterSigner(venue, key)
@@ -909,6 +920,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       lastSnapshotAt.delete(target);
     }
     if (venue === 'lighter' || venue === 'rh') {
+      closeSignerEntry(lighterSignerCache.get(venue));
       lighterSignerCache.delete(venue);
       lighterTokenCache.delete(venue);
       const priv = privateStreams.get(venue);
@@ -2424,10 +2436,27 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
   }
 
   /** 基线跟踪器：首次用到时从库里预热最近一个窗口的样本。窗口或最少样本改了就全部重建。 */
+  function touchTracker(key: string, value: BaselineTracker): BaselineTracker {
+    trackers.delete(key);
+    trackers.set(key, value);
+    return value;
+  }
+  function trimInactiveTrackers(): void {
+    if (trackers.size <= INACTIVE_TRACKER_LIMIT) return;
+    const active = activeKeys();
+    let inactive = 0;
+    for (const key of trackers.keys()) if (!active.has(key)) inactive++;
+    if (inactive <= INACTIVE_TRACKER_LIMIT) return;
+    for (const key of trackers.keys()) {
+      if (active.has(key)) continue;
+      trackers.delete(key);
+      if (--inactive <= INACTIVE_TRACKER_LIMIT) break;
+    }
+  }
   function tracker(pair: PairInfo): BaselineTracker {
     const found = trackers.get(pair.key);
     // 手动配对删了再按同键加回、类别改了时，按新类别重建（时段划分随类别不同）。
-    return found && found.kind === pair.kind ? found : buildTracker(pair);
+    return found && found.kind === pair.kind ? touchTracker(pair.key, found) : buildTracker(pair);
   }
   /** 从库里预热一个配对的基线：只读基线用到的列；两腿都是行情流的配对约每分钟才计一条，逐条定位着读、不读中间的。 */
   function buildTracker(pair: PairInfo): BaselineTracker {
@@ -2438,7 +2467,8 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       const prev = store.latest(pair.key);
       if (prev) lastLiveAt.set(pair.key, prev.t);
     }
-    trackers.set(pair.key, built);
+    touchTracker(pair.key, built);
+    trimInactiveTrackers();
     warmQueue.delete(pair.key);
     return built;
   }
@@ -2452,7 +2482,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
   /** 页面用的基线：后台循环在跑时不在请求里现读库，没预热的排队交给循环分批做，这次返回 null（页面标「预热中」）。 */
   function trackerForView(pair: PairInfo): BaselineTracker | null {
     const found = trackers.get(pair.key);
-    if (found && found.kind === pair.kind) return found;
+    if (found && found.kind === pair.kind) return touchTracker(pair.key, found);
     if (!looping) return buildTracker(pair);
     warmQueue.add(pair.key);
     return null;
@@ -2572,6 +2602,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
   /** 启停各场所的行情流：有组合、手动配对、剥头皮或预测挂单用到的场所才连。 */
   function syncStreams(): void {
     const used = usedVenues();
+    const historyMs = used.has('var') ? 12 * 60_000 : 3 * 60_000;
     for (const runtime of live.values()) {
       const want = running && used.has(runtime.venue);
       if (want && !runtime.stream) {
@@ -2596,9 +2627,12 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
         runtime.stream = isHyperliquidVenue(runtime.venue)
           ? new HyperliquidStream({ venue: runtime.venue, connect: open, now, log, onTop: id => onTop(runtime.venue, id), onDepth, fastDepth: wantsFastDepth(runtime.venue) })
           : new LighterStream({ venue: runtime.venue, connect: open, now, log, onTop: id => onTop(runtime.venue, id), onDepth });
+        runtime.stream.setHistoryMs?.(historyMs);
         runtime.stream.start();
         if (isHyperliquidVenue(runtime.venue)) syncHyperliquidMarkets(runtime.venue);
         updateDepth();
+      } else if (want && runtime.stream) {
+        runtime.stream.setHistoryMs?.(historyMs);
       }
       if (!want && runtime.stream) { runtime.stream.close(); runtime.stream = null; runtime.depth.clear(); runtime.tickIds = new Set(); nonRecordingDepthCount.set(runtime.venue, 0); }
     }
@@ -3756,6 +3790,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
   }
 
   const historyWorkers = new Set<Worker>();
+  const historyGate = createConcurrencyGate(2);
   const historyEpochByPair = new Map<string, number>();
   let historyEpochAll = 0;
   function historyAsync(pair: PairInfo, hours: number, time: number, bucket: SizeBucket, entryBps: number): Promise<History> {
@@ -3773,7 +3808,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
         file: store.file, symbol: pair.key, kind: pair.kind, from, to: time, windowMs,
         minSamples: settings.global.minSamples, gapMs, livePair, bucket, entryBps, gapBeforeMs,
       };
-      return runManagedWorker<HistoryWorkerResult>(
+      return historyGate(() => runManagedWorker<HistoryWorkerResult>(
         new Worker(new URL('./history-worker.ts', import.meta.url), isolatedWorkerOptions(job)),
         {
           timeoutMs: HISTORY_WORKER_TIMEOUT_MS,
@@ -3782,7 +3817,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
           onTimeout: () => new VarLighterError(504, 'history_timeout', '历史走势加载超时，请缩短窗口重试'),
           onIncomplete: () => new Error('历史走势加载未完成'),
         },
-      ).then(result => {
+      )).then(result => {
         const value: History = { points: result.points, samples: result.samples, stats: result.stats };
         const fresh = startAllEpoch === historyEpochAll
           && startPairEpoch === (historyEpochByPair.get(pair.key) ?? 0)
@@ -3969,7 +4004,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
         closedPositions: closed,
       };
       const telemetryTrades24h = summarizeArbTelemetry(closed, pair.key, time - 86_400_000, time).trades;
-      return runManagedWorker<ArbHistoryWorkerResult>(
+      return historyGate(() => runManagedWorker<ArbHistoryWorkerResult>(
         new Worker(new URL('./arb-history-worker.ts', import.meta.url), isolatedWorkerOptions(job)),
         {
           timeoutMs: HISTORY_WORKER_TIMEOUT_MS,
@@ -3978,7 +4013,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
           onTimeout: () => new VarLighterError(504, 'history_timeout', '自适应参数演化加载超时，请缩短窗口重试'),
           onIncomplete: () => new Error('自适应参数演化加载未完成'),
         },
-      ).then(result => {
+      )).then(result => {
         const value: ArbHistoryCached = {
           points: result.points,
           summary: result.summary,
@@ -4234,8 +4269,9 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
 
   /** 逐笔录制库的只读连接：库文件还没建出来（还没录过）时为 null；文件在而打不开时报 503，不当成「没有数据」。 */
   function ticksDb(): TickReader | null {
-    if (tickReader || resolvedTickFile === null || resolvedTickFile === ':memory:' || !existsSync(resolvedTickFile)) return tickReader;
-    try { tickReader = openTickReader(resolvedTickFile); }
+    if (tickReader) { tickReaderLastAt = now(); return tickReader; }
+    if (resolvedTickFile === null || resolvedTickFile === ':memory:' || !existsSync(resolvedTickFile)) return null;
+    try { tickReader = openTickReader(resolvedTickFile); tickReaderLastAt = now(); }
     catch (error) {
       const time = now();
       if (time - tickReaderLogAt >= 60_000) { tickReaderLogAt = time; log(`varlighter: 逐笔录制库打不开：${message(error)}`); }
@@ -5464,6 +5500,10 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
           if (time >= nextPrune && !busy.has('prune')) { nextPrune = time + PRUNE_MS; background('prune', () => pruneSamples(time, () => context.stopped())); }
           if (time >= nextCheckpoint) {
             nextCheckpoint = time + WAL_CHECKPOINT_MS;
+            if (tickReader && time - tickReaderLastAt >= TICK_READER_IDLE_MS) {
+              try { tickReader.close(); } catch { /* 忽略关闭错误 */ }
+              tickReader = null;
+            }
             if (!liveTrader?.isBusy() && !scalpTrader?.isBusy()) {
               background('WAL 检查点', async () => { await store.checkpointInBackground(); });
             }
@@ -5492,6 +5532,8 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
           ...[...historyWorkers].map(w => w.terminate()),
         ]);
         historyWorkers.clear();
+        closeAllSigners();
+        closeCheckpointWorker();
         await watcher; await Promise.allSettled([...jobs, ...(activeRefresh ? [activeRefresh] : []), entropyCost.idle()]);
         makerEngine.close();
         flushScalpTelemetry(true);
@@ -5516,6 +5558,8 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       void orderBencher.idle();
       void recording.close();
       if (tickReader) { try { tickReader.close(); } catch { /* 正在关闭 */ } tickReader = null; }
+      closeAllSigners();
+      closeCheckpointWorker();
       makerEngine.close();
       flushScalpTelemetry(true);
       syncStreams(); store.close();

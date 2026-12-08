@@ -22,7 +22,7 @@ function openDatabase(file: string): DatabaseSync {
     if (mode !== 'wal') throw new Error(`未能进入 WAL 模式：${mode}`);
     const version = (db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version;
     if (version > HYNIX_SCHEMA_VERSION) throw new Error(`库版本 ${version} 比本版本能读的 ${HYNIX_SCHEMA_VERSION} 新`);
-    db.exec('PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000; CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, json TEXT NOT NULL)');
+    db.exec('PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000; PRAGMA cache_size=-256; PRAGMA temp_store=FILE; CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, json TEXT NOT NULL)');
     const columns = (db.prepare('PRAGMA table_info(settings)').all() as { name: string }[]).map(column => column.name).join(',');
     if (columns !== 'key,json') throw new Error(`settings 表结构不符：${columns}`);
     db.exec(`PRAGMA user_version=${HYNIX_SCHEMA_VERSION}`);

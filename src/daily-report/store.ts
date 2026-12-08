@@ -94,7 +94,7 @@ export function openDailyReportStore(
   let writeMetaStmt: ReturnType<DatabaseSync['prepare']> | undefined;
   try {
     db = new DatabaseSync(file);
-    db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000;
+    db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000; PRAGMA cache_size=-256; PRAGMA temp_store=FILE;
       CREATE TABLE IF NOT EXISTS dr_config (id INTEGER PRIMARY KEY CHECK (id = 1), revision INTEGER NOT NULL, json TEXT NOT NULL, updated_at INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS dr_reports (id TEXT PRIMARY KEY, report_date TEXT NOT NULL, created_at INTEGER NOT NULL, status TEXT NOT NULL, delivery_status TEXT NOT NULL, json TEXT NOT NULL);
       CREATE INDEX IF NOT EXISTS dr_reports_created ON dr_reports(created_at DESC, id DESC);

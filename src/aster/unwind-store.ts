@@ -197,7 +197,7 @@ export interface UnwindStore {
 export function openUnwindStore(dir: string): UnwindStore {
   const db = new DatabaseSync(join(dir, UNWIND_DB_FILE));
   try {
-    db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;');
+    db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000; PRAGMA cache_size=-256; PRAGMA temp_store=FILE;');
     const currentVersion = (db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version;
     if (currentVersion > UNWIND_SCHEMA_VERSION) throw new Error(`拆单数据库版本 ${currentVersion} 高于当前程序支持的版本`);
     if (currentVersion === 0) {

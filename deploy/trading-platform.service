@@ -13,6 +13,8 @@ Type=simple
 User=trading-platform
 Group=trading-platform-ipc
 SupplementaryGroups=trading-platform trading-platform-market-ipc trading-platform-dex-ipc
+Environment=MALLOC_ARENA_MAX=2
+Environment=NODE_OPTIONS=--max-old-space-size=384
 EnvironmentFile=-@CONF_DIR@/environment
 UnsetEnvironment=COINGECKO_DEMO_API_KEY PERPETUAL_COIN_IDS
 WorkingDirectory=@APP_DIR@/executor

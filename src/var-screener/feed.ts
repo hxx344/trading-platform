@@ -14,7 +14,7 @@ import {
   type ExternalFundingSource,
 } from './external-funding.ts';
 import { MAX_STATS_RETRY_MS } from './cooldown.ts';
-import { openVarFundingStore, type FundingBucketSample, type VarFundingStatsFilter } from './funding-store.ts';
+import { bucketFloor, openVarFundingStore, type FundingBucketSample, type VarFundingStatsFilter } from './funding-store.ts';
 import { VarScreenerHistory } from './history.ts';
 
 export { MAX_STATS_RETRY_MS } from './cooldown.ts';
@@ -170,9 +170,20 @@ export function createVarScreenerFeed({
   const listingsByBase = new Map<string, VarStatsListing>();
   const extKeyByBase = new Map<string, string | null>();
 
-  function recordFundingBucket(at: number): void {
+  let lastPollBucketAt = -1;
+  let lastPollAttemptAt = -Infinity;
+  let settledPollBucketAt = -1;
+  let directoryRevision = 0;
+  let cachedDirectory: { rev: number; validUntil: number; value: { fetchedAt: number; bases: string[]; rows: VarListingDetail[] } } | null = null;
+
+  function recordFundingBucket(at: number, fromFallback = false): void {
     if (stopped.signal.aborted || !snapshot) return;
     if (at - snapshot.fetchedAt > STATS_POLL_MS * 3) return;
+    const bucketAt = bucketFloor(at);
+    if (!fromFallback) {
+      if (settledPollBucketAt === bucketAt) return;
+      if (lastPollBucketAt === bucketAt && at - lastPollAttemptAt < 2 * 60_000) return;
+    }
     const ext = extCollector.snapshot();
     if (ext.byKey.size === 0) return;
     const batch: FundingBucketSample[] = [];
@@ -196,7 +207,14 @@ export function createVarScreenerFeed({
         });
       }
     }
-    if (batch.length > 0) fundingStore.record(batch, at);
+    if (batch.length > 0) {
+      const written = fundingStore.record(batch, at);
+      if (!fromFallback) {
+        lastPollBucketAt = bucketAt;
+        lastPollAttemptAt = at;
+        if (written === 0) settledPollBucketAt = bucketAt;
+      }
+    }
   }
 
   const extCollector = createExternalFundingCollector({
@@ -205,7 +223,7 @@ export function createVarScreenerFeed({
     now,
     log,
     enableFallback: externalFundingFallback,
-    onFallbackUpdated: at => recordFundingBucket(at),
+    onFallbackUpdated: at => recordFundingBucket(at, true),
   });
   const timers = new Set<ReturnType<typeof setTimeout>>();
 
@@ -301,8 +319,17 @@ export function createVarScreenerFeed({
       try { parsed = JSON.parse(event.data); } catch { return; }
       const map = parseMarketStatusFrame(parsed);
       if (!map) return;
-      marketStatuses.clear();
-      for (const [symbol, state] of map) marketStatuses.set(symbol, state);
+      let changed = map.size !== marketStatuses.size;
+      if (!changed) {
+        for (const [symbol, state] of map) {
+          if (marketStatuses.get(symbol) !== state) { changed = true; break; }
+        }
+      }
+      if (changed) {
+        marketStatuses.clear();
+        for (const [symbol, state] of map) marketStatuses.set(symbol, state);
+        directoryRevision++;
+      }
     });
     current.addEventListener('error', () => { /* close follows */ });
     current.addEventListener('close', () => {
@@ -362,6 +389,7 @@ export function createVarScreenerFeed({
     if (pricesWs.state !== next) {
       pricesWs.state = next;
       pricesWs.since = now();
+      directoryRevision++;
     }
   };
 
@@ -448,6 +476,7 @@ export function createVarScreenerFeed({
       targetList = targetList.filter(sym => listingBySymbol.has(sym));
     }
     watchingSymbols = targetList.slice(0, MAX_WATCH_SYMBOLS);
+    directoryRevision++;
 
     const nextDesired = new Map<string, VarInstrumentSpec>();
     nextDesired.set(SENTINEL_KEY, SENTINEL_SPEC);
@@ -528,6 +557,7 @@ export function createVarScreenerFeed({
   function clearAllLiveQuotes(): void {
     for (const entry of priceEntries.values()) clearEntryQuote(entry);
     pricesWs.lastTickAt = null;
+    directoryRevision++;
   }
 
   function sleepPricesSocket(): void {
@@ -633,6 +663,7 @@ export function createVarScreenerFeed({
             } else {
               entry.unsupportedUntil = now() + UNSUPPORTED_TTL_MS;
             }
+            directoryRevision++;
           }
         }
         return;
@@ -668,6 +699,7 @@ export function createVarScreenerFeed({
       entry.at = parsed.at;
       entry.receivedAt = now();
       pricesWs.lastTickAt = entry.receivedAt;
+      directoryRevision++;
     });
     current.addEventListener('error', () => { /* close follows */ });
     current.addEventListener('close', () => {
@@ -757,6 +789,7 @@ export function createVarScreenerFeed({
       directoryBases = null;
       restAt = parsed.fetchedAt;
       restError = null;
+      directoryRevision++;
       history.record(parsed.listings, parsed.fetchedAt);
       for (let i = 0; i < parsed.listings.length; i++) {
         const item = parsed.listings[i]!;
@@ -991,9 +1024,21 @@ export function createVarScreenerFeed({
     directory() {
       const bases = getNativeBases();
       if (!bases || !snapshot) return null;
-      const { fetchedAt } = snapshot, currentNow = now(), watching = new Set(watchingSymbols);
+      const currentNow = now();
+      if (cachedDirectory && cachedDirectory.rev === directoryRevision && currentNow < cachedDirectory.validUntil) {
+        return cachedDirectory.value;
+      }
+      const { fetchedAt } = snapshot, watching = new Set(watchingSymbols);
+      let validUntil = Infinity;
+      for (const entry of priceEntries.values()) {
+        if (entry.unsupportedUntil > currentNow && entry.unsupportedUntil < validUntil) {
+          validUntil = entry.unsupportedUntil;
+        }
+      }
       const rows = Array.from(listingsByBase.values(), listing => listingDetail(listing, fetchedAt, currentNow, watching.has(listing.symbol)));
-      return { fetchedAt, bases, rows };
+      const value = { fetchedAt, bases, rows };
+      cachedDirectory = { rev: directoryRevision, validUntil, value };
+      return value;
     },
 
     close(): void {

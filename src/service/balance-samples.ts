@@ -35,7 +35,7 @@ export function createBalanceSamples({ file, now = Date.now }: { file: string; n
   let pruneStmt: StatementSync;
   let historyStmt: StatementSync;
   try {
-    db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=2000;
+    db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=2000; PRAGMA cache_size=-256; PRAGMA temp_store=FILE;
     CREATE TABLE IF NOT EXISTS balance_samples (pair_id TEXT NOT NULL, at INTEGER NOT NULL, long_available TEXT NOT NULL, long_equity TEXT NOT NULL,
       short_available TEXT NOT NULL, short_equity TEXT NOT NULL, fresh INTEGER NOT NULL, PRIMARY KEY (pair_id, at)) WITHOUT ROWID;
     CREATE INDEX IF NOT EXISTS balance_samples_at ON balance_samples(at);`);

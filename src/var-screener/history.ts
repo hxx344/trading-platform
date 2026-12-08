@@ -12,12 +12,17 @@ interface CachedHistoryStats {
   stats: VarScreenerHistoryStats;
 }
 
+const INITIAL_RING_CAP = 32;
+
 interface Series {
-  times: number[];
-  oi: number[];
-  spreadBase: number[];
-  spread1k: number[];
-  spread100k: number[];
+  cap: number;
+  head: number;
+  len: number;
+  times: Float64Array;
+  oi: Float64Array;
+  spreadBase: Float64Array;
+  spread1k: Float64Array;
+  spread100k: Float64Array;
   lastAt: number;
   cached: CachedHistoryStats | null;
 }
@@ -26,12 +31,68 @@ const SCRATCH = new Float64Array(MAX_HISTORY_SAMPLES);
 
 const orNaN = (value: number | null): number => (value !== null && Number.isFinite(value) ? value : Number.NaN);
 
-function firstIndexAtOrAfter(times: readonly number[], cutoff: number): number {
+function createSeries(): Series {
+  return {
+    cap: INITIAL_RING_CAP,
+    head: 0,
+    len: 0,
+    times: new Float64Array(INITIAL_RING_CAP),
+    oi: new Float64Array(INITIAL_RING_CAP),
+    spreadBase: new Float64Array(INITIAL_RING_CAP),
+    spread1k: new Float64Array(INITIAL_RING_CAP),
+    spread100k: new Float64Array(INITIAL_RING_CAP),
+    lastAt: -Infinity,
+    cached: null,
+  };
+}
+
+function ringAt(series: Series, offset: number): number {
+  const idx = series.head + offset;
+  return idx >= series.cap ? idx - series.cap : idx;
+}
+
+function growSeries(series: Series): void {
+  const nextCap = Math.min(MAX_HISTORY_SAMPLES, series.cap * 2);
+  const copy = (src: Float64Array): Float64Array => {
+    const dst = new Float64Array(nextCap);
+    const tailLen = Math.min(series.len, series.cap - series.head);
+    dst.set(src.subarray(series.head, series.head + tailLen), 0);
+    if (tailLen < series.len) dst.set(src.subarray(0, series.len - tailLen), tailLen);
+    return dst;
+  };
+  series.times = copy(series.times);
+  series.oi = copy(series.oi);
+  series.spreadBase = copy(series.spreadBase);
+  series.spread1k = copy(series.spread1k);
+  series.spread100k = copy(series.spread100k);
+  series.cap = nextCap;
+  series.head = 0;
+}
+
+function pushSeries(series: Series, at: number, oi: number, spreadBase: number, spread1k: number, spread100k: number): void {
+  if (series.len === series.cap) {
+    if (series.cap < MAX_HISTORY_SAMPLES) {
+      growSeries(series);
+    } else {
+      series.head = (series.head + 1) % series.cap;
+      series.len--;
+    }
+  }
+  const slot = ringAt(series, series.len);
+  series.times[slot] = at;
+  series.oi[slot] = oi;
+  series.spreadBase[slot] = spreadBase;
+  series.spread1k[slot] = spread1k;
+  series.spread100k[slot] = spread100k;
+  series.len++;
+}
+
+function firstIndexAtOrAfter(series: Series, cutoff: number): number {
   let lo = 0;
-  let hi = times.length;
+  let hi = series.len;
   while (lo < hi) {
     const mid = (lo + hi) >>> 1;
-    if (times[mid]! < cutoff) lo = mid + 1;
+    if (series.times[ringAt(series, mid)]! < cutoff) lo = mid + 1;
     else hi = mid;
   }
   return lo;
@@ -72,14 +133,16 @@ function nthElement(arr: Float64Array, n: number, k: number): number {
   return arr[k]!;
 }
 
-function medianFromSlice(values: readonly number[], startIdx: number): number | null {
-  const len = values.length;
+function medianFromSlice(values: Float64Array, head: number, cap: number, len: number, startIdx: number): number | null {
   const span = len - startIdx;
   if (span <= 0) return null;
   const buf = span <= SCRATCH.length ? SCRATCH : new Float64Array(span);
   let count = 0;
-  for (let i = startIdx; i < len; i++) {
-    const v = values[i]!;
+  let slot = head + startIdx;
+  if (slot >= cap) slot -= cap;
+  for (let i = 0; i < span; i++) {
+    const v = values[slot]!;
+    if (++slot === cap) slot = 0;
     if (Number.isFinite(v)) buf[count++] = v;
   }
   if (count === 0) return null;
@@ -95,13 +158,11 @@ function medianFromSlice(values: readonly number[], startIdx: number): number | 
 
 function pruneSeries(series: Series, cutoff: number): void {
   let drop = 0;
-  while (drop < series.times.length && series.times[drop]! < cutoff) drop++;
+  while (drop < series.len && series.times[ringAt(series, drop)]! < cutoff) drop++;
   if (drop === 0) return;
-  series.times.splice(0, drop);
-  series.oi.splice(0, drop);
-  series.spreadBase.splice(0, drop);
-  series.spread1k.splice(0, drop);
-  series.spread100k.splice(0, drop);
+  series.head = (series.head + drop) % series.cap;
+  series.len -= drop;
+  if (series.len === 0) series.head = 0;
   series.cached = null;
 }
 
@@ -118,37 +179,33 @@ export class VarScreenerHistory {
     for (const item of listings) {
       let series = this.byTicker.get(item.ticker);
       if (!series) {
-        series = { times: [], oi: [], spreadBase: [], spread1k: [], spread100k: [], lastAt: -Infinity, cached: null };
+        series = createSeries();
         this.byTicker.set(item.ticker, series);
       }
       if (at - series.lastAt < HISTORY_STEP_MS) continue;
       series.lastAt = at;
       series.cached = null;
-      series.times.push(at);
-      series.oi.push(orNaN(item.totalOiUsd));
-      series.spreadBase.push(orNaN(item.spreadBaseBps));
-      series.spread1k.push(orNaN(item.spread1kBps));
-      series.spread100k.push(orNaN(item.spread100kBps));
+      pushSeries(
+        series,
+        at,
+        orNaN(item.totalOiUsd),
+        orNaN(item.spreadBaseBps),
+        orNaN(item.spread1kBps),
+        orNaN(item.spread100kBps),
+      );
       pruneSeries(series, cutoff);
-      if (series.times.length > MAX_HISTORY_SAMPLES) {
-        const extra = series.times.length - MAX_HISTORY_SAMPLES;
-        series.times.splice(0, extra);
-        series.oi.splice(0, extra);
-        series.spreadBase.splice(0, extra);
-        series.spread1k.splice(0, extra);
-        series.spread100k.splice(0, extra);
-      }
     }
 
     for (const [ticker, series] of this.byTicker) {
       pruneSeries(series, cutoff);
-      if (series.times.length === 0) this.byTicker.delete(ticker);
+      if (series.len === 0) this.byTicker.delete(ticker);
     }
 
     let minTime: number | null = null;
     for (const series of this.byTicker.values()) {
-      const first = series.times[0];
-      if (first !== undefined && (minTime === null || first < minTime)) minTime = first;
+      if (series.len === 0) continue;
+      const first = series.times[series.head]!;
+      if (minTime === null || first < minTime) minTime = first;
     }
     this.earliestAt = minTime ?? at;
   }
@@ -169,18 +226,18 @@ export class VarScreenerHistory {
     if (cached && cutoff > cached.minCutoffExclusive && cutoff <= cached.maxCutoffInclusive) {
       return { ...cached.stats };
     }
-    const len = series.times.length;
-    const startIdx = firstIndexAtOrAfter(series.times, cutoff);
+    const len = series.len;
+    const startIdx = firstIndexAtOrAfter(series, cutoff);
     const stats: VarScreenerHistoryStats = {
       samples: len - startIdx,
-      oiMedian24h: medianFromSlice(series.oi, startIdx),
-      spreadBaseMedian24h: medianFromSlice(series.spreadBase, startIdx),
-      spread1kMedian24h: medianFromSlice(series.spread1k, startIdx),
-      spread100kMedian24h: medianFromSlice(series.spread100k, startIdx),
+      oiMedian24h: medianFromSlice(series.oi, series.head, series.cap, len, startIdx),
+      spreadBaseMedian24h: medianFromSlice(series.spreadBase, series.head, series.cap, len, startIdx),
+      spread1kMedian24h: medianFromSlice(series.spread1k, series.head, series.cap, len, startIdx),
+      spread100kMedian24h: medianFromSlice(series.spread100k, series.head, series.cap, len, startIdx),
     };
     series.cached = {
-      minCutoffExclusive: startIdx > 0 ? series.times[startIdx - 1]! : -Infinity,
-      maxCutoffInclusive: startIdx < len ? series.times[startIdx]! : Infinity,
+      minCutoffExclusive: startIdx > 0 ? series.times[ringAt(series, startIdx - 1)]! : -Infinity,
+      maxCutoffInclusive: startIdx < len ? series.times[ringAt(series, startIdx)]! : Infinity,
       stats,
     };
     return { ...stats };

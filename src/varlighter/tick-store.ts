@@ -52,6 +52,8 @@ export function openTickStore(file: string) {
       PRAGMA synchronous=NORMAL;
       PRAGMA busy_timeout=2000;
       PRAGMA journal_size_limit=16777216;
+      PRAGMA cache_size=-1024;
+      PRAGMA temp_store=FILE;
       BEGIN IMMEDIATE;
     `);
     const hadSignals = db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'signals'").get();
@@ -213,7 +215,7 @@ export function openTickReader(file: string) {
   const db = new DatabaseSync(file, { readOnly: true });
   const prepared = (() => {
     try {
-      db.exec('PRAGMA busy_timeout=2000; PRAGMA query_only=ON');
+      db.exec('PRAGMA busy_timeout=2000; PRAGMA query_only=ON; PRAGMA cache_size=-512; PRAGMA temp_store=FILE');
       const tableInfo = db.prepare('PRAGMA table_info(ticks)');
       // 写入端迁移之前旧库缺后加的列：缺的按 NULL 读，每次读取时再看一眼，补齐后换成带列的语句。
       const columns = (): { qty: boolean; src: boolean } => {

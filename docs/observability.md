@@ -52,7 +52,7 @@ v0.75.0 起。改动定级 R2（只读与告警，不改交易执行）；会话
 
 ## 3 服务器状态（`GET /api/host`）
 
-- 页面会话与只读令牌都能读（令牌从 v0.83.0 起，见 [mcp.md](mcp.md) 第 8.3 节）。内容：CPU 占用（两次读取内核计数之差，首次间隔 250 ms 采样，1 秒内的重复读取复用上次结果）、负载、内存与交换区、数据目录和系统盘（同一文件系统时合并为一行）、开机时长；交易服务进程的常驻内存、堆内存、运行时长和事件循环延迟（平均、p99、最大，约每分钟重新统计）；以及服务连线：行情服务、DEX 价差服务（带它的内存与事件循环延迟）、控制面、ASTER 用户推送、永续行情、副服务器心跳，各一行，没配置的不列。
+- 页面会话与只读令牌都能读（令牌从 v0.83.0 起，见 [mcp.md](mcp.md) 第 8.3 节）。内容：CPU 占用（两次读取内核计数之差，首次间隔 250 ms 采样，1 秒内的重复读取复用上次结果）、负载、内存与交换区、数据目录和系统盘（同一文件系统时合并为一行）、开机时长；交易服务进程的常驻内存、堆内存、运行时长和事件循环延迟（平均、p99、最大，约每分钟重新统计）；以及服务连线：行情服务（带它的内存与事件循环延迟）、DEX 价差服务（带它的内存与事件循环延迟）、控制面、ASTER 用户推送、永续行情、副服务器心跳，各一行，没配置的不列。
 - 只用本机系统调用，不出网，不含路径、主机名和进程号。
 - 页面顶栏右侧每 3 秒读一次（页面隐藏时暂停），往返耗时即“本机 → 服务器”的延迟，见 [frontend.md](frontend.md)《顶栏服务器负载与连线》。
 
@@ -67,3 +67,13 @@ Linux 顶栏内存使用率采用同次读取的 `/proc/meminfo` 中的 `MemAvai
 CI 从 `deploy/install.sh` 读取固定 Node，由 `scripts/ci-signal-plan.mjs` 决定是否触发验收。中止信号、运行时验收脚本、固定 Node 版本或 `src/legs/executor.ts` 中的 `DEFAULT_LEG_BUDGETS.leaseTtlMs` 发生变化（或该字段无法严格解析为正整数字面量），或在标签、主线、勾选 `install_full`、显式指定 `signal_runtime_candidate` 时，运行 9 项 GC 守卫，再用回环 HTTP 做 2 轮预热和 6 轮测量，每轮 30 秒；普通未合并分支的手动运行若未改动上述内容则跳过。触发时的默认候选为 `24.22.1`，手动运行 `ci.yml` 可通过 `signal_runtime_candidate` 指定精确版本（留空按变更决定）。运行报告记录提交、源码摘要、Node/undici、成功与中止数、堆增长、事件循环延迟和续租余量。
 
 手动补验沿提交的第一父历史查询各版本标签对应的 GitHub Release，跳过未发布、草稿和预发布版本。找到已公开的正式版后，读取该版及本提交安装器的 Node 固定版，并纳入同一 SHA 主线任务已经安排的版本。发布门禁独立核实公开发布记录，逐版本核对 GC、混合负载和报告上传步骤。无法核实发布记录、版本来源或成功步骤时阻止发布。
+
+## 6 内存治理与运行护栏（v0.228.0 起）
+
+改动定级 R3（涉及 `deploy/*.service` 单元环境变量与多进程 Worker/SQLite 运行时边界，不改交易语义、接口协议与数据库结构版本号）。回滚版本 `v0.227.0`：不新增迁移或配置项，直接回退即可。
+
+- **进程内存硬护栏（`deploy/trading-platform*.service`）**：全部服务单元在 `EnvironmentFile=` 之前默认设置 `MALLOC_ARENA_MAX=2`（抑制 glibc 多 arena 原生堆膨胀）与按进程分级的 `NODE_OPTIONS=--max-old-space-size=...`（执行器 384 MB、DEX 512 MB、行情 384 MB、控制面 128 MB、MEV Worker 384 MB），仍允许通过环境文件覆盖。
+- **行情进程遥测**：`GET /market/v1/status` 返回 `process: { rss, heapUsed, loopDelayMs }`（20 ms 分辨率、60 秒 p99 窗口），`src/service/health-watch.ts` 读取后随 `GET /api/host` 展示行情服务 RSS 与事件循环 p99 延迟。
+- **DEX 进程（`src/varlighter/*`、`src/dex/command-store.ts`）**：WAL 检查点改为懒启动单复用的低堆限制 Worker（`maxOldGenerationSizeMb: 64`，空闲 5 分钟自动退出）；`lead-runtime-worker` 启动前只读检查 `lead_watchers` 是否有 `enabled = 1`，全暂停时不拉起常驻 Worker；查询/录制/领先测速 Worker 均设置 `resourceLimits` 且后台历史查询并发限流 2；`RollingWindow` 压缩阈值降至 256，深度截断上限降至 1000 档，非 Variational 场景流历史窗口缩至 3 分钟；空闲 `tickReader` 5 分钟关闭；Lighter Go WASM 签名器提供 `close()` 并在替换、清理缓存和退出时释放；`trackers`（非活跃上限 48）与 `retainedClaims`（上限 2000，永不驱逐 `rowKey === null` 的纯停发兜底记录）改为有界 LRU。
+- **行情进程（`src/var-screener/*`、`src/monitor/perpetual-feed.ts`、`src/vendor/perpetual-metrics-reader.mjs`）**：`var-screener` 24 小时滚动历史改用按需倍增的环形 `Float64Array`，7 天资金费索引改用 stride-4 `Float64Array` 紧凑序列；15 分钟资金费桶落盘后跳过同桶多余的 30 秒全市场扫描（留一次 2 分钟补录，降级路径照常写入）；目录快照带版本号与 `unsupportedUntil` 失效边界避免空转重建；永续外部指标缓存拉取即投影裁剪未用字段；WS 盘口热路径原地更新对象。
+- **执行器与控制面（`src/web-assets.ts`、`src/http-public.ts`、`src/control/main.ts`、`src/vendor/perpetual-quality-history.mjs`、`src/eth/http-pool.ts`、各 SQLite store）**：可压缩 JS/CSS 静态资源仅常驻 gzip 副本（非 gzip 客户端按需 `gunzipSync`）；控制面热切换留存的 `previousAssets` 5 分钟后自动释放；永续质量历史改用紧凑 `Float64Array`；以太坊 HTTP 连接池上限由 32 降至 12；各 SQLite 持久连接统一按频次设置 `PRAGMA cache_size`（-256 / -512 / -1024 / -2048）与 `PRAGMA temp_store=FILE`。

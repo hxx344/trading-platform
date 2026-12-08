@@ -99,6 +99,9 @@ const SCHEMA_SQL = `
 PRAGMA journal_mode=WAL;
 PRAGMA synchronous=NORMAL;
 PRAGMA busy_timeout=2000;
+PRAGMA cache_size=-1024;
+PRAGMA journal_size_limit=8388608;
+PRAGMA temp_store=FILE;
 CREATE TABLE IF NOT EXISTS pair_funding_samples (
   symbol TEXT NOT NULL,
   venue TEXT NOT NULL,
@@ -134,43 +137,66 @@ function quantile(sorted: ArrayLike<number>, q: number): number {
   return sorted[lo]! + (sorted[hi]! - sorted[lo]!) * (pos - lo);
 }
 
-/** 计算单对在指定窗口内的资费稳定性（所有均值、中位数、标准差均基于带符号费差 extAnn - varAnn）。 */
-export function computeFundingStability(
-  points: readonly CompactPoint[],
+/** 紧凑浮点缓冲（每点 4 个 Float64：at, varAnn, extAnn, diffAnn），消除百万级小对象的堆与 GC 扫描开销。 */
+class CompactSeries {
+  data: Float64Array;
+  length = 0;
+
+  constructor(initialCap = 16) {
+    this.data = new Float64Array(initialCap * 4);
+  }
+
+  push(at: number, varAnn: number, extAnn: number, diffAnn: number): void {
+    const needed = (this.length + 1) * 4;
+    if (needed > this.data.length) {
+      const nextCap = Math.max(this.length * 2, 16);
+      const next = new Float64Array(nextCap * 4);
+      next.set(this.data);
+      this.data = next;
+    }
+    const off = this.length * 4;
+    this.data[off] = at;
+    this.data[off + 1] = varAnn;
+    this.data[off + 2] = extAnn;
+    this.data[off + 3] = diffAnn;
+    this.length++;
+  }
+
+  at(index: number): number {
+    return this.data[index * 4]!;
+  }
+
+  lastAt(): number {
+    return this.length > 0 ? this.data[(this.length - 1) * 4]! : -Infinity;
+  }
+
+  dropPrefix(drop: number): void {
+    if (drop <= 0) return;
+    if (drop >= this.length) {
+      this.length = 0;
+      return;
+    }
+    this.data.copyWithin(0, drop * 4, this.length * 4);
+    this.length -= drop;
+  }
+}
+
+function finalizeFundingStability(
+  n: number,
+  sumVar: number,
+  sumExt: number,
+  sumDiff: number,
+  minDiff: number,
+  maxDiff: number,
+  diffs: Float64Array,
+  flips: number,
+  firstAt: number,
+  lastAt: number,
   window: FundingHistoryWindow,
   symbol: string,
   venue: string,
-): PairFundingDetailStats | null {
-  const n = points.length;
-  if (n === 0) return null;
+): PairFundingDetailStats {
   const rule = FUNDING_WINDOW_RULES[window];
-
-  let sumVar = 0;
-  let sumExt = 0;
-  let sumDiff = 0;
-  let minDiff = Infinity;
-  let maxDiff = -Infinity;
-  const diffs = new Float64Array(n);
-  let lastSign: 1 | -1 | 0 = 0;
-  let flips = 0;
-
-  for (let i = 0; i < n; i++) {
-    const p = points[i]!;
-    sumVar += p.varAnn;
-    sumExt += p.extAnn;
-    sumDiff += p.diffAnn;
-    diffs[i] = p.diffAnn;
-    if (p.diffAnn < minDiff) minDiff = p.diffAnn;
-    if (p.diffAnn > maxDiff) maxDiff = p.diffAnn;
-    if (p.diffAnn >= FLIP_DEADBAND_ABS) {
-      if (lastSign === -1) flips++;
-      lastSign = 1;
-    } else if (p.diffAnn <= -FLIP_DEADBAND_ABS) {
-      if (lastSign === 1) flips++;
-      lastSign = -1;
-    }
-  }
-
   const meanVar = round6(sumVar / n);
   const meanExt = round6(sumExt / n);
   const meanDiffRaw = sumDiff / n;
@@ -190,8 +216,6 @@ export function computeFundingStability(
   const medianDiff = round6(quantile(diffs, 0.5));
   const iqrDiff = n >= 4 ? round6(quantile(diffs, 0.75) - quantile(diffs, 0.25)) : null;
 
-  const firstAt = points[0]!.at;
-  const lastAt = points[n - 1]!.at;
   const spanHours = round1(Math.max(0, lastAt - firstAt) / 3_600_000);
 
   let dominantDir: FundingDominantDirection = 'flat';
@@ -201,9 +225,10 @@ export function computeFundingStability(
   let sameDirPct: number | null = null;
   if (dominantDir !== 'flat') {
     let same = 0;
+    const positiveDir = dominantDir === 'long_var_short_ext';
     for (let i = 0; i < n; i++) {
-      const d = points[i]!.diffAnn;
-      if (dominantDir === 'long_var_short_ext' ? d > 0 : d < 0) same++;
+      const d = diffs[i]!;
+      if (positiveDir ? d > 0 : d < 0) same++;
     }
     sameDirPct = round1((same / n) * 100);
   }
@@ -255,6 +280,94 @@ export function computeFundingStability(
     grade,
     latestAt: lastAt,
   };
+}
+
+function computeFundingStabilitySeries(
+  series: CompactSeries,
+  start: number,
+  end: number,
+  window: FundingHistoryWindow,
+  symbol: string,
+  venue: string,
+): PairFundingDetailStats | null {
+  const n = end - start;
+  if (n <= 0) return null;
+  const data = series.data;
+  let sumVar = 0;
+  let sumExt = 0;
+  let sumDiff = 0;
+  let minDiff = Infinity;
+  let maxDiff = -Infinity;
+  const diffs = new Float64Array(n);
+  let lastSign: 1 | -1 | 0 = 0;
+  let flips = 0;
+
+  for (let i = 0; i < n; i++) {
+    const off = (start + i) * 4;
+    const varAnn = data[off + 1]!;
+    const extAnn = data[off + 2]!;
+    const diffAnn = data[off + 3]!;
+    sumVar += varAnn;
+    sumExt += extAnn;
+    sumDiff += diffAnn;
+    diffs[i] = diffAnn;
+    if (diffAnn < minDiff) minDiff = diffAnn;
+    if (diffAnn > maxDiff) maxDiff = diffAnn;
+    if (diffAnn >= FLIP_DEADBAND_ABS) {
+      if (lastSign === -1) flips++;
+      lastSign = 1;
+    } else if (diffAnn <= -FLIP_DEADBAND_ABS) {
+      if (lastSign === 1) flips++;
+      lastSign = -1;
+    }
+  }
+
+  return finalizeFundingStability(
+    n, sumVar, sumExt, sumDiff, minDiff, maxDiff, diffs, flips,
+    data[start * 4]!, data[(end - 1) * 4]!, window, symbol, venue,
+  );
+}
+
+/** 计算单对在指定窗口内的资费稳定性（所有均值、中位数、标准差均基于带符号费差 extAnn - varAnn）。 */
+export function computeFundingStability(
+  points: readonly CompactPoint[],
+  window: FundingHistoryWindow,
+  symbol: string,
+  venue: string,
+): PairFundingDetailStats | null {
+  const n = points.length;
+  if (n === 0) return null;
+
+  let sumVar = 0;
+  let sumExt = 0;
+  let sumDiff = 0;
+  let minDiff = Infinity;
+  let maxDiff = -Infinity;
+  const diffs = new Float64Array(n);
+  let lastSign: 1 | -1 | 0 = 0;
+  let flips = 0;
+
+  for (let i = 0; i < n; i++) {
+    const p = points[i]!;
+    sumVar += p.varAnn;
+    sumExt += p.extAnn;
+    sumDiff += p.diffAnn;
+    diffs[i] = p.diffAnn;
+    if (p.diffAnn < minDiff) minDiff = p.diffAnn;
+    if (p.diffAnn > maxDiff) maxDiff = p.diffAnn;
+    if (p.diffAnn >= FLIP_DEADBAND_ABS) {
+      if (lastSign === -1) flips++;
+      lastSign = 1;
+    } else if (p.diffAnn <= -FLIP_DEADBAND_ABS) {
+      if (lastSign === 1) flips++;
+      lastSign = -1;
+    }
+  }
+
+  return finalizeFundingStability(
+    n, sumVar, sumExt, sumDiff, minDiff, maxDiff, diffs, flips,
+    points[0]!.at, points[n - 1]!.at, window, symbol, venue,
+  );
 }
 
 function toSummary(detail: PairFundingDetailStats): PairFundingStability {
@@ -312,12 +425,12 @@ export function openVarFundingStore({
   let hydrateCursor: [string, string, number] | null = null;
   let hydrateLastSym = '';
   let hydrateLastVen = '';
-  let hydrateLastCompact: CompactPoint[] | null = null;
+  let hydrateLastCompact: CompactSeries | null = null;
   let hydrateTimer: ReturnType<typeof setTimeout> | undefined;
   let prewarmTimer: ReturnType<typeof setTimeout> | undefined;
 
   // 内存 8 天滚动点（当 persisted=true 时只存精简字段，persisted=false 时同步存完整字段供 /history 使用）。
-  const compactByPair = new Map<string, CompactPoint[]>();
+  const compactByPair = new Map<string, CompactSeries>();
   const fullByPair = new Map<string, FundingHistoryPoint[]>();
   const bucketCounts = new Map<number, number>();
 
@@ -348,12 +461,11 @@ export function openVarFundingStore({
   ): boolean {
     let compact = compactByPair.get(key);
     if (!compact) {
-      compact = [];
+      compact = new CompactSeries();
       compactByPair.set(key, compact);
     }
-    const last = compact[compact.length - 1];
-    if (last && point.at <= last.at) return false;
-    compact.push({ at: point.at, varAnn: point.varAnn, extAnn: point.extAnn, diffAnn: point.diffAnn });
+    if (point.at <= compact.lastAt()) return false;
+    compact.push(point.at, point.varAnn, point.extAnn, point.diffAnn);
     if (keepFull) {
       let full = fullByPair.get(key);
       if (!full) {
@@ -372,16 +484,16 @@ export function openVarFundingStore({
     let changed = false;
     for (const [key, series] of compactByPair) {
       let drop = 0;
-      while (drop < series.length && series[drop]!.at < cutoff) drop++;
+      while (drop < series.length && series.at(drop) < cutoff) drop++;
       if (drop === 0) continue;
       changed = true;
       for (let i = 0; i < drop; i++) {
-        const b = series[i]!.at;
+        const b = series.at(i);
         const left = (bucketCounts.get(b) ?? 1) - 1;
         if (left <= 0) bucketCounts.delete(b);
         else bucketCounts.set(b, left);
       }
-      series.splice(0, drop);
+      series.dropPrefix(drop);
       if (series.length === 0) compactByPair.delete(key);
       const full = fullByPair.get(key);
       if (full) {
@@ -449,16 +561,14 @@ export function openVarFundingStore({
     const pairs: PairFundingStability[] = [];
     for (const [key, series] of compactByPair) {
       if (series.length === 0) continue;
-      const last = series[series.length - 1]!;
-      if (last.at < cutoff) continue;
+      if (series.lastAt() < cutoff) continue;
       let start = 0;
-      while (start < series.length && series[start]!.at < cutoff) start++;
+      while (start < series.length && series.at(start) < cutoff) start++;
       let end = series.length;
-      while (end > start && series[end - 1]!.at > refBucketAt) end--;
+      while (end > start && series.at(end - 1) > refBucketAt) end--;
       if (start >= end) continue;
-      const slice = start === 0 && end === series.length ? series : series.slice(start, end);
       const [symbol, venue] = splitPairId(key);
-      const detail = computeFundingStability(slice, window, symbol, venue);
+      const detail = computeFundingStabilitySeries(series, start, end, window, symbol, venue);
       if (detail) pairs.push(toSummary(detail));
     }
     pairs.sort((a, b) => (a.symbol < b.symbol ? -1 : a.symbol > b.symbol ? 1 : a.venue < b.venue ? -1 : a.venue > b.venue ? 1 : 0));
@@ -513,19 +623,13 @@ export function openVarFundingStore({
           const key = pairId(hydrateLastSym, hydrateLastVen);
           let existing = compactByPair.get(key);
           if (!existing) {
-            existing = [];
+            existing = new CompactSeries();
             compactByPair.set(key, existing);
           }
           hydrateLastCompact = existing;
         }
-        const last = hydrateLastCompact[hydrateLastCompact.length - 1];
-        if (last && row.bucket_at <= last.at) continue;
-        hydrateLastCompact.push({
-          at: row.bucket_at,
-          varAnn: row.var_ann,
-          extAnn: row.ext_ann,
-          diffAnn: row.diff_ann,
-        });
+        if (row.bucket_at <= hydrateLastCompact.lastAt()) continue;
+        hydrateLastCompact.push(row.bucket_at, row.var_ann, row.ext_ann, row.diff_ann);
         bucketCounts.set(row.bucket_at, (bucketCounts.get(row.bucket_at) ?? 0) + 1);
         if (oldestBucketAt === null || row.bucket_at < oldestBucketAt) oldestBucketAt = row.bucket_at;
         if (latestBucketAt === null || row.bucket_at > latestBucketAt) latestBucketAt = row.bucket_at;
@@ -684,8 +788,7 @@ export function openVarFundingStore({
         if (seen.has(key)) continue;
         seen.add(key);
         const existing = compactByPair.get(key);
-        const last = existing?.[existing.length - 1];
-        if (last && bucketAt <= last.at) continue;
+        if (existing && bucketAt <= existing.lastAt()) continue;
         const varAnn = round6(s.varAnn);
         const extAnn = round6(s.extAnn);
         const diffAnn = round6(extAnn - varAnn);
@@ -846,22 +949,29 @@ export function openVarFundingStore({
       if (!readFromDb) {
         // 始终以 compactByPair 为完整时间轴，按桶合并降级后写入的 fullByPair 点差/费率，防止运行中降级丢弃降级前历史桶。
         const key = pairId(sym, ven);
-        const compact = compactByPair.get(key) ?? [];
+        const compact = compactByPair.get(key);
         const full = fullByPair.get(key);
         const fullByAt = full && full.length > 0 ? new Map<number, FundingHistoryPoint>(full.map(p => [p.at, p])) : null;
-        points = compact
-          .filter(p => p.at >= cutoff && p.at <= refBucketAt)
-          .map(p => fullByAt?.get(p.at) ?? {
-            at: p.at,
-            varAnn: p.varAnn,
-            extAnn: p.extAnn,
-            diffAnn: p.diffAnn,
-            varSpreadBaseBps: null,
-            varSpread1kBps: null,
-            varSpread100kBps: null,
-            extSpreadBps: null,
-            extTakerFeeBps: null,
-          });
+        points = [];
+        if (compact) {
+          const data = compact.data;
+          for (let i = 0; i < compact.length; i++) {
+            const off = i * 4;
+            const at = data[off]!;
+            if (at < cutoff || at > refBucketAt) continue;
+            points.push(fullByAt?.get(at) ?? {
+              at,
+              varAnn: data[off + 1]!,
+              extAnn: data[off + 2]!,
+              diffAnn: data[off + 3]!,
+              varSpreadBaseBps: null,
+              varSpread1kBps: null,
+              varSpread100kBps: null,
+              extSpreadBps: null,
+              extTakerFeeBps: null,
+            });
+          }
+        }
       }
 
       const stats = computeFundingStability(points, window, sym, ven);

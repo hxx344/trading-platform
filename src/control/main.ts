@@ -15,6 +15,7 @@ import { PROBE_HEADER, probeResponse } from './probe.ts';
 import { installCrashGuard } from '../crash-guard.ts';
 
 const CODE_ROOT = fileURLToPath(new URL('../..', import.meta.url));
+const PREVIOUS_ASSETS_TTL_MS = 5 * 60_000;
 
 function loadRelease(root: string, controlBuild: string) {
   if (readComponentBuild(root, 'control') !== controlBuild) throw new Error('目标版本需要重新启动控制面');
@@ -68,15 +69,27 @@ function failure(response: ServerResponse, error: unknown): void {
 }
 
 export function createControl(options: {
-  current: string; socketPath: string; host?: string | null; upstreamLimit?: number; importDir?: string; updateFetch?: UpdateFetch; log?: (line: string) => void;
+  current: string; socketPath: string; host?: string | null; upstreamLimit?: number; importDir?: string; updateFetch?: UpdateFetch; log?: (line: string) => void; previousAssetsTtlMs?: number;
 }) {
   const log = options.log ?? (line => process.stderr.write(`${line}\n`));
+  const previousAssetsTtlMs = Math.max(0, options.previousAssetsTtlMs ?? PREVIOUS_ASSETS_TTL_MS);
   const controlBuild = readComponentBuild(CODE_ROOT, 'control');
   let active = loadRelease(realpathSync(options.current), controlBuild);
   let previousAssets: typeof active.app.assets | undefined;
+  let previousAssetsTimer: ReturnType<typeof setTimeout> | undefined;
   let failedRoot: string | undefined;
   const updates = createUpdates({ current: active.version, dir: options.importDir ?? null, readyFile: updateReadyFile(active.root),
     fetchImpl: options.updateFetch, log });
+
+  function schedulePreviousAssetsCleanup(): void {
+    if (previousAssetsTimer) { clearTimeout(previousAssetsTimer); previousAssetsTimer = undefined; }
+    if (!previousAssets) return;
+    previousAssetsTimer = setTimeout(() => {
+      previousAssetsTimer = undefined;
+      previousAssets = undefined;
+    }, previousAssetsTtlMs);
+    previousAssetsTimer.unref?.();
+  }
 
   function reload(): void {
     let root = options.current;
@@ -86,6 +99,7 @@ export function createControl(options: {
       if (root === failedRoot) return;
       const next = loadRelease(root, controlBuild);
       previousAssets = active.app.assets;
+      schedulePreviousAssetsCleanup();
       active = next;
       updates.setCurrent(next.version);
       failedRoot = undefined;
@@ -206,7 +220,7 @@ export function createControl(options: {
   }
   const poll = setInterval(() => { void updates.tick().catch(error => log(`检查新版本出错：${error instanceof Error ? error.message : String(error)}`)); }, 15_000);
   poll.unref();
-  return { server, reload, close() { clearInterval(poll); updates.abort(); server.closeAllConnections(); } };
+  return { server, reload, close() { clearInterval(poll); if (previousAssetsTimer) { clearTimeout(previousAssetsTimer); previousAssetsTimer = undefined; } previousAssets = undefined; updates.abort(); server.closeAllConnections(); } };
 }
 
 function main(): void {

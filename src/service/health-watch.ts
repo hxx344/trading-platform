@@ -168,10 +168,16 @@ export function createHealthWatch({ marketSocketPath, dexSocketPath, controlPort
   async function checkMarket(): Promise<void> {
     if (!market || !marketSocketPath) return;
     try {
-      const status = await probeMarket(marketSocketPath) as { instance?: unknown; build?: unknown } | null;
+      const status = await probeMarket(marketSocketPath) as { instance?: unknown; build?: unknown; process?: unknown } | null;
       const instance = typeof status?.instance === 'string' ? status.instance : null;
       const build = typeof status?.build === 'string' && status.build ? status.build : null;
+      const proc = status?.process && typeof status.process === 'object' ? status.process as Record<string, unknown> : null;
       record(market, null);
+      if (proc && typeof proc.rss === 'number' && typeof proc.heapUsed === 'number' && (typeof proc.loopDelayMs === 'number' || proc.loopDelayMs === null)) {
+        market.process = { rss: proc.rss, heapUsed: proc.heapUsed, loopDelayMs: proc.loopDelayMs };
+      } else {
+        delete market.process;
+      }
       if (instance && marketInstance && instance !== marketInstance) {
         if (build && marketBuild && build !== marketBuild) {
           log('行情服务已切换至新版本实例（升级重启）');
@@ -257,12 +263,15 @@ export function createHealthWatch({ marketSocketPath, dexSocketPath, controlPort
         list.push({ id, label, state: row.ok === null ? 'unknown' : row.ok ? 'ok' : 'down',
           detail: row.ok === null ? '检测中' : row.ok ? `正常${row.restarts ? `（本次启动以来重启 ${row.restarts} 次）` : ''}` : `无法连接：${row.error ?? '未知原因'}` });
       };
-      processLine('market', '行情服务', market);
-      processLine('dex', 'DEX 价差服务', dex);
-      if (dex?.ok && dex.process) {
-        const line = list[list.length - 1]!, { rss, heapUsed, loopDelayMs } = dex.process;
+      const appendProcess = (row: ProcessHealth | null) => {
+        if (!row?.ok || !row.process) return;
+        const line = list[list.length - 1]!, { rss, heapUsed, loopDelayMs } = row.process;
         line.detail += `；内存 ${Math.round(rss / 1048576)} MB（堆 ${Math.round(heapUsed / 1048576)} MB）${loopDelayMs === null ? '' : `，事件循环延迟 p99 ${Math.round(loopDelayMs)} ms`}`;
-      }
+      };
+      processLine('market', '行情服务', market);
+      appendProcess(market);
+      processLine('dex', 'DEX 价差服务', dex);
+      appendProcess(dex);
       processLine('control', '页面控制面', control);
       const rows = streams();
       if (rows.length) {

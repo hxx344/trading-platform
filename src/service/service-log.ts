@@ -26,7 +26,7 @@ export function logLevel(text: string): LogLevel {
 
 export function createServiceLog({ file, now = Date.now }: { file: string; now?: () => number }) {
   const db = new DatabaseSync(file);
-  db.exec(`PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 2000;
+  db.exec(`PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 2000; PRAGMA cache_size = -256; PRAGMA temp_store = FILE;
     CREATE TABLE IF NOT EXISTS lines (id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, level TEXT NOT NULL, text TEXT NOT NULL);
     PRAGMA journal_size_limit=4194304;
     CREATE INDEX IF NOT EXISTS lines_at ON lines (at);

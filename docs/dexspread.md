@@ -3006,7 +3006,7 @@ DEX 页面发送策略设置、配对策略切换、双腿实盘与单边剥头�
 - **本次不做**：
   - 不自动打开实盘总开关 `live.on` 或增删 `pairs` 白名单；不改动 `dailyLossUsd`、`maxLeverage` 与保证金守卫设置；不改「实盘准备」页签布局。
 
-## 71. `l2_band` 纯双轨平仓、连续净仓跨片/一枪跨零翻仓与发包前二次价差开关（R3，回滚版本 `v0.230.0`）
+## 71. `l2_band` 纯双轨平仓、连续净仓跨片/一枪跨零翻仓与发包前二次价差开关（R3，回滚版本 `v0.230.1`）
 
 在第 68 节方案 A（`l2_band` 宽哥双轨深度档位）上线并经过第 69、70 节前端极简化与一键宽哥实盘预设同步后，进一步将实盘状态机、回测与页面在 **`arbConfig.profile === 'l2_band'`** 档位下按宽哥（`entropy_arb/engine.py`、`book.py`）三项核心机制 1:1 对齐；非 `l2_band`（`standard` / `thin_edge`）行为与既有 SQLite 表结构零改动。
 
@@ -3052,10 +3052,10 @@ DEX 页面发送策略设置、配对策略切换、双腿实盘与单边剥头�
   - 顺序对冲 `step: 'b'` 根据首腿实际成交量动态重算 `hedgeReduceOnly`，首腿未跨零时第二腿强制 `reduceOnly: true`。
   - `settle` 阶段用交易所带符号净持仓 `netA`/`netB` 与 `deltaA = netA + netB / ratio` 判定仅对有对应净持仓的腿发 `reduceOnly: true` 修复（同号裂口双腿齐平归零、超额单边回补拉齐），且在 `ratio !== 1` / 非对称精度下校验残余不匹配不超过 `step` 才放行入账，全程零增仓风险。
   - 进程启动清理无主 `closingBy` 孤儿锁定；`settleL2NetExec` 先两阶段分配算清精确 `revA`/`revB`/`isReverse`（晋升 `P_new` 时强制 `singleLeg = false`、缩放 `strategy.notionalUsd` 与 `plan`），按单事务 `writeLiveTransaction` 原子提交关闭旧片、删除无余量载体或晋升新 `P_new`，事务失败仅退避重试、崩溃重启幂等重入。
-- **回滚版本与步骤（回滚版本：`v0.230.0` `511fa7a5`）**：
+- **回滚版本与步骤（回滚版本：`v0.230.1` `018feb6d`）**：
   1. 停止新开仓并等待所有在途 `l2NetExec`/`closingBy` 协调任务结算归稳（`< 2s`）。
   2. 若关闭了 `l2PreSendGuard: false`，在页面重新开启并保存（或切回 `standard`/`thin_edge` 保存）；默认 `true` 用户配置已自动省略新键，无需改配置。
-  3. 原地退回 `v0.230.0`：存量同向多片 `open` 持仓可被旧版本直接识别并按既有规则平清（零表结构回迁）。
+  3. 原地退回 `v0.230.1`：存量同向多片 `open` 持仓可被旧版本直接识别并按既有规则平清（零表结构回迁）。
 
 #### 四、本次不做
 
@@ -3082,11 +3082,17 @@ DEX 页面发送策略设置、配对策略切换、双腿实盘与单边剥头�
 1. **静态与构建**：`pnpm check`、`pnpm build:web` 零报错。
 2. **纯双轨与兜底**：`l2_band` 下常规仓位命中中轴/止损/超时均不平仓且清空 `pendingStops`，`standard`/`thin_edge` 仍正常触发；`singleLeg` 幸存片与 `open` 态失衡片自动修平/收口；`MarginGuardian`/`manual`/`halt` 正常。
 3. **连续净仓、跨片减仓、一枪跨零与崩溃恢复**：`limits.maxOpen = 1` + `maxClipsPerPair = 1` 下连续同向加仓受 `maxPairNotionalUsd` 约束而第二配对被拦；跨多片 `reduceOnly: true` 部分/全部精确结算且无多余已平记录；一枪跨零在 `placeBatch` 与 `sequential`（`wide_ioc` / `economic`）两条链路通过，覆盖持股超出单笔 `clipUsd` 一枪翻仓、首腿未跨零强制 `reduceOnly: true`、跨零同号/单边裂口与非对称精度 `100% reduceOnly` 修复、开新被拦/保护期/余量不足/粉尘自动降级纯平、`saveLiveIntent` 后与 `apply(slotA)` 后与 `settleL2NetExec` 事务提交前崩溃重启幂等与 `recoverFromAccount` 零误差；`backtest.ts` 同步用例通过。
-4. **`l2PreSendGuard` 与回滚/前端**：开关开/关分别在 `prepare`/`commit`/`firstLegProblem` 三处生效，关闭后仍受 `quoteProblem`/`requireGrowthMode`/`MarginGuardian` 拦截；`persistableArbConfig` 剥离与默认值省略兼容 `v0.230.0`；`varlighter-arb-form` / `varlighter-form` 单测与 `dev-varlighter.ts` `1280×800` / `390×844` 浏览器验收通过。
+4. **`l2PreSendGuard` 与回滚/前端**：开关开/关分别在 `prepare`/`commit`/`firstLegProblem` 三处生效，关闭后仍受 `quoteProblem`/`requireGrowthMode`/`MarginGuardian` 拦截；`persistableArbConfig` 剥离与默认值省略兼容 `v0.230.1`；`varlighter-arb-form` / `varlighter-form` 单测与 `dev-varlighter.ts` `1280×800` / `390×844` 浏览器验收通过。
 
-### 71.5 实际落地做法、独立审查与验证记录（待实施与复审完成后回填）
+### 71.5 实际落地做法、独立审查与验证记录
 
-- 待修复 R3 首轮审查项、完成二轮增量复审与全部验证后回填。
+- **实际落地与三轮独立 R3 审查**：已完成全部编码与主线变基（基线 `v0.230.1` `018feb6d`，代码提交 `31293b8f`、`c9585492`、`ad53144d`），审查过程与全部 P0–P3 闭环记录见 [2026-12-09-dexspread-l2-band-kuange.md](reviews/2026-12-09-dexspread-l2-band-kuange.md)。首轮 `pro` 审查识别 2 个 P0、4 个 P1、4 个 P2、2 个 P3，已于 `c9585492` 全部闭环并经二轮 `flash` 复审 `11/11` 通过；二轮新识别 2 个边界 P2（翻仓降级 `cross_unwind` 改为按 `limits.perTradeUsd` 封顶防止按历史开仓名义缩量、`gateOf` 评估翻仓透传 `targetIds`）与 1 个公式同步 P3，已于 `ad53144d` 修复并新增 `C1`/`C2` 回归用例；三轮 `flash` 终审确认 **`P0 = 0 / P1 = 0 / P2 = 0 / P3 = 0`**，满足合入与发布门槛。
+- **已运行本地验证**：
+  - `pnpm check`（0 TS 错误）与 `pnpm build:web`（`759ms` 构建完成）均通过；
+  - 前端 `node --test web/test/varlighter-arb-form.test.mjs web/test/varlighter-form.test.mjs web/test/varlighter-arb-viz.test.mjs`：`32/32` 通过；
+  - 后端 13 组定向 `node --test`（`test/dex-l2-arb.test.ts`、`test/dex-l2-net-flip.test.ts`、`test/dex-rolling-inventory.test.ts`、`test/dex-margin-guardian.test.ts`、`test/dex-live.test.ts`、`test/dex-fast-pipeline.test.ts`、`test/dex-arb-adaptive.test.ts`、`test/dex-orders.test.ts`、`test/dex-spread-hotpath.test.ts`、`test/dex-service.test.ts`、`test/architecture.test.ts`、`test/boundaries.test.ts`、`test/memory-footprint.test.ts`）：`243` 项全通过；
+  - `scripts/dev-varlighter.ts`（`127.0.0.1`）无头 Chromium 浏览器双视口实测（`1280×800` 与 `390×844`）：隐藏 `maxClipsPerPair`、`l2PreSendGuard` 开关保存与状态回显、`#/varlighter/arb` 与 `#/varlighter/ready` 均 `0` 报错、`0` CSP 违例、`0` 横向溢出（`BROWSER_VERIFY_OK`）。
+- **未运行（交由 CI 与线上实盘观察）**：真实账户 `Hyperliquid io ⇄ xyz` 实盘撮合，以及 Linux systemd / 安装脚本与完整全仓 CI（本机为 Windows，由分支与主线 GitHub Actions 运行）。
 
 
 

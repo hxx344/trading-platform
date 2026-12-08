@@ -1199,7 +1199,7 @@ v0.119.0 上线后的实盘数据（2026-11-28 20:25 至 11-29 02:00，周末时
 - **类型检查与相关单测（变基至 `a2010e7` 后全部实测通过）**：`pnpm check`（零报错）；`test/dex-order-bench.test.ts`、`dex-orders`、`dex-live`、`dex-lead`、`varlighter`（172 通过，含 `dex-order-bench.test.ts` 7 项）；`dex-keys`、`dex-accounts`、`dex-service`、`mcp-readonly`（44 通过）；`web/test/varlighter-form.test.mjs`、`api.test.mjs`、`app-dialog.test.mjs`（30 通过）；`read-token` 脱敏定向用例（1 通过）；`pnpm build:web`（2141 modules，2.31 s）及 `node deploy/component-digests.mjs .`（`EXECUTOR_HAS_VARLIGHTER=false`）。Windows 本机不适用全套 POSIX 权限定向测试与 `install.sh` 验收，相关检查以主线 Ubuntu CI 为准。
 - **浏览器与三轮 R3 独立审查**：已在 `scripts/dev-varlighter.ts`（`1280×900` / `390×844`）完成一致前端代码的交互与布局复验，三轮只读 R3 复审闭环结论为 `P0 = 0, P1 = 0, P2 = 0, P3 = 1`；详细审查与核查矩阵见 [2026-11-29-dexspread-mcp-lead-and-order-bench.md](reviews/2026-11-29-dexspread-mcp-lead-and-order-bench.md)，实盘待测项见 [live-results.md](live-results.md)。
 
-### 26.6 远价 ALO 挂撤真实延迟测速（R3，回滚版本 v0.227.0）
+### 26.6 远价 ALO 挂撤真实延迟测速（R3，回滚版本 v0.229.1）
 
 针对预测挂单模拟盘参数（`simPlaceLatencyMs`、`simCancelLatencyMs`、`simFillNotifyMs`、`simHedgeLatencyMs`）需要实机标定的诉求，在既有下单测速模块（`#/varlighter/order-bench`）中为 **Entropy** 新增「远价 ALO 挂撤（`far_alo_cancel`）」探针模式（默认仍为 `far_ioc`，Lighter / RH 仅保留 `far_ioc`）：
 
@@ -1211,13 +1211,14 @@ v0.119.0 上线后的实盘数据（2026-11-28 20:25 至 11-29 02:00，周末时
      - 链上时间戳覆盖率 `chainCoverage` 与预测挂单模拟盘 4 项延时校准建议 `makerCalibration`（单向中位数 `<= 0` 时标记时钟偏移嫌疑并自动回退 RTT 比例估算，`simHedgeLatencyMs` 保持 `null` 提示参考 Lighter/RH 实测 IOC P50）。
   3. `#/varlighter/order-bench` 页面在选中 Entropy 时提供「远价 IOC / 远价 ALO 挂撤」模式切换与「撤单前驻留（ms）」输入项，二次确认弹窗显式说明会挂入簿再撤单，详情区按模式展示挂撤分段延时卡、模拟盘参数校准建议卡与逐笔挂撤明细列；历史对比表与只读 MCP `varlighter(view="order_bench")` 自动兼容新旧记录。
 - **影响面**：
-  - 后端：`src/live/hyperliquid-signing.ts`（`iocOrderAction` 放宽 `tif` 支持 `'Alo'`）、`src/varlighter/orders.ts`（`VenueTrader` 新增可选 `placeAlo`/`cancelByCloid`/`queryOrderStatus`，`createEntropyTrader` 复用内部统一 `sendAction`）、`src/varlighter/views.ts`、`src/varlighter/order-bench.ts`、`tools/mcp/readonly.ts`（工具描述文本）。
+  - 后端：`src/live/hyperliquid-signing.ts`（`iocOrderAction` 放宽 `tif` 支持 `'Alo'`）、`src/varlighter/orders.ts`（`VenueTrader` 新增可选 `placeAlo`/`cancelByCloid`/`queryOrderStatus`，`createEntropyTrader` 复用内部统一 `sendAction` 并统一识别 HTTP 429 与限流文案）、`src/varlighter/views.ts`、`src/varlighter/order-bench.ts`、`src/read-redact.ts`（`/api/varlighter/order-bench` `probes[].oid` 匿名脱敏，遵守 L215）、`tools/mcp/readonly.ts`（工具描述文本）。
   - 前端：`web/src/varlighter/varlighter-order-bench-form.ts`、`web/src/varlighter/VarLighterOrderBench.tsx`、`web/src/varlighter/varlighter.css`。
   - 零 SQLite 表结构变更、零 `install.sh` / systemd 变更、零执行面（`deploy/component-digests.mjs`）新导入。
 - **失败路径、安全护栏与回滚**：
-  - **绝不遗留幽灵挂单**：点击「停止测速」（`runStop`）只缩短驻留等待，**绝不跳过当前已挂单的 `cancelByCloid`**（撤单信号与 `runStop` 解耦，仅绑定停服 `shutdownStop` 与单次超时）；若 `placeAlo` 返回 `unknown`，立即通过 `queryOrderStatus` 核对，发现 `open`/`triggered` 立刻补撤后再按 `unknown` 中止并告警；若 `cancelByCloid` 返回 429 限流或错误/未知，按 `L203` 最多重试 3 次并结合 `orderStatus` 核实终态，若仍 `open` 或查不到确凿取消则保留 `pending` 账本、立即中止、阻断同标的实盘开仓并推飞书高优告警；若任一步发现 `filledQty > 0`，立即按 `filled` 保留 `pending`、中止并告警。
+  - **绝不遗留幽灵挂单（失败默认拒绝）**：点击「停止测速」（`runStop`）只缩短驻留等待，**绝不跳过当前已挂单的 `cancelByCloid`**（撤单信号与 `runStop` 解耦，仅绑定停服 `shutdownStop` 与单次超时）；若 `placeAlo` 返回 `unknown`，立即通过 `queryOrderStatus` 核对，凡未证实非活动终态（含 `open`/`triggered`/`absent` 或查单失败）一律补发防御性 `cancelByCloid` 并复查刷新状态后再按 `unknown`（或若查到成交按 `filled`）中止并告警；`cancelByCloid` 返回成功后仍必须由 `queryOrderStatus` 证实 `terminalCanceled && filledQty === 0` 方可标记 `ok` 并清理 `pending`，任何查单失败、`absent`、身份不符、非撤单终态或停机跳过核验一律升级为 `unknown`、保留 `pending` 账本、阻断同标的实盘开仓并推飞书高优告警；若 `cancelByCloid` 返回 429 限流或错误/未知，按 `L203` 最多重试 3 次并结合 `orderStatus` 核实终态；若任一步发现 `filledQty > 0`，立即按 `filled` 保留 `pending`、中止并告警。
   - **幂等与兼容**：`far_ioc` 幂等指纹保持原 6 元组不变，`far_alo_cancel` 追加 `probeType` 与 `cancelDelayMs`；旧版 `'far_ioc'` 历史记录加载与 `cloneRun` 零破坏。
-  - **回滚版本**：**`v0.227.0`**（`bfc8fdc0`）。因未修改 SQLite 表结构与配置文件，若历史里存在 `far_alo_cancel` 记录，旧版读取时仍具备 `prepMs`/`httpMs`/`totalMs` 等兼容字段，可直接回退无需数据迁移。
+  - **回滚版本**：**`v0.229.1`**（`78cfe08f`）。因未修改 SQLite 表结构与配置文件，若历史里存在 `far_alo_cancel` 记录，旧版读取时仍具备 `prepMs`/`httpMs`/`totalMs` 等兼容字段，可直接回退无需数据迁移。
+  - **审查与待实测**：独立 R3 首轮审查与增量复审均已闭环，见 [2026-12-09-dexspread-alo-bench-and-maker-hedge-guard.md](reviews/2026-12-09-dexspread-alo-bench-and-maker-hedge-guard.md)；线上实盘待核对项见 [live-results.md](live-results.md)。
 - **本次不做（登记）**：
   - 不为 Lighter / RH 增加 `far_alo_cancel`（仍仅支持 `far_ioc`）；
   - 不改变实盘交易 IOC 逻辑（`live.ts`、`scalp-live.ts`）或开放预测挂单实盘 M2；
@@ -2766,9 +2767,9 @@ DEX 页面发送策略设置、配对策略切换、双腿实盘与单边剥头�
    - 同一 Entropy 标的（如 `lighter:NVDA|entropy:NVDA` 与 `rh:NVDA|entropy:NVDA`）任意时刻只允许一个配对持仓或挂开仓单；`stepPairs()` 先统一推进全批盘口、基差与在途订单生命周期（确保到期撤单或同拍成交先收敛），再按预期开仓边际择优排序推进；已建仓立即撤销同标的竞对在途开仓单；在途切权需满足 `>= 5s` 驻留期且边际领先 `>= 1.0 bps`，并严禁在 `pending_cancel` 撤单在途期间并发补单；`maker-engine.ts` `view()` 在 `candidates[].blocker` 中透出占用配对提示。
 - **失败时的表现与回滚**：观察模式无真实下单与库迁移；异常配置仍由既有范围校验拦截；需回退时直接切回 **`v0.224.1`（`fcc191bb`）** 即可无损恢复原报价与自适应口径。
 
-### 66.11 预测挂单对冲腿边际失效即时撤单与挂单期漂移诊断（R2，回滚版本 `v0.227.0`）
+### 66.11 预测挂单对冲腿边际失效即时撤单与挂单期漂移诊断（R2，回滚版本 `v0.229.1`）
 
-针对线上实测（`v0.227.0` 后 188 笔已平仓仍录得 28.7% 胜率与 `-$13.07` 毛损，而 88% 成交为正常成交、`filled_during_cancel` 仅 12%、24h Markout 与对冲滑点均近零；根因在于 `checkToxicCancelForOrder` 只监控 Binance 急动/OFI/`predFairE`，忽略 Lighter/RH 对冲腿价位漂移，同时 `shouldRequote` 受自适应 3.6–3.8s `minQuoteLifeMs` 与平仓 `1.5x` 被动防抖节流，导致挂单在 10–40s 驻留期内被对冲腿单向漂移吞噬全部边际，且 `maker-paper.ts` 成交瞬间覆盖 `order.hedgeExpectedPx` 掩盖了挂单期漂移），落地两项修复（零 SQLite 表结构变更、零前端与配置变更；风险等级 **R2**，回滚版本 **`v0.227.0`**，`bfc8fdc0`）：
+针对线上实测（`v0.227.0` 后 188 笔已平仓仍录得 28.7% 胜率与 `-$13.07` 毛损，而 88% 成交为正常成交、`filled_during_cancel` 仅 12%、24h Markout 与对冲滑点均近零；根因在于 `checkToxicCancelForOrder` 只监控 Binance 急动/OFI/`predFairE`，忽略 Lighter/RH 对冲腿价位漂移，同时 `shouldRequote` 受自适应 3.6–3.8s `minQuoteLifeMs` 与平仓 `1.5x` 被动防抖节流，导致挂单在 10–40s 驻留期内被对冲腿单向漂移吞噬全部边际，且 `maker-paper.ts` 成交瞬间覆盖 `order.hedgeExpectedPx` 掩盖了挂单期漂移），落地两项修复（零 SQLite 表结构变更、零前端与配置变更；风险等级 **R2**，回滚版本 **`v0.229.1`**，`78cfe08f`）：
 
 1. **对冲腿实时边际失效即时撤单（[maker-signal.ts](../src/varlighter/maker-signal.ts)、[maker-paper.ts](../src/varlighter/maker-paper.ts)）**：
    - 从 `maker-signal.ts` 抽离并导出 `effectiveOpenBasisBps`、`closeTargetPnlBps`、`computeHedgeEdgeBufferBps` 与 `checkHedgeEdgeCancelForOrder`，与 `evaluateMakerSignal` 严格同源复用定价公式，避免改价与撤单口径分裂。
@@ -2776,7 +2777,7 @@ DEX 页面发送策略设置、配对策略切换、双腿实盘与单边剥头�
    - `maker-paper.ts` 在 `stepPair` 紧接 `checkToxicCancelForOrder` 之后执行对冲腿边际撤单检查，**不受 `minQuoteLifeMs`、`requoteDriftBps` 与平仓 `1.5x` 被动防抖节流**；平仓撤单 0 ms 冷却立即重挂，开仓撤单仅加 `min(500, toxicCooldownMs)` 单侧短冷却防反复抖动。
 2. **保留下单时预期对冲价并记录挂单期漂移（[maker-paper.ts](../src/varlighter/maker-paper.ts)）**：
    - `scheduleHedgeAndMarkout` 不再覆写 `order.hedgeExpectedPx`（仅当其为 `null` 时兜底填入），同时用局部 `fillHedgeExpectedPx` 传给 `pendingHedges.expectedHedgePx` 与 `positions` 初始化，保持 `hedgeSlipBps` 仍准确刻画「成交瞬间到对冲执行」滑点；并在 `order.note` 附加 `｜成交预期对冲 X（挂单期漂移 ±Y.YY bps）`，便于通过只读遥测直接审计挂单驻留期对冲腿漂移。
-- **失败时的表现与回滚**：仅影响模拟盘报价/撤单判定与订单备注，无真实下单与库迁移；回退 **`v0.227.0`**（`bfc8fdc0`）即可无损恢复。
+- **失败时的表现与回滚**：仅影响模拟盘报价/撤单判定与订单备注，无真实下单与库迁移；回退 **`v0.229.1`**（`78cfe08f`）即可无损恢复。
 
 ## 67. 薄边际连续净库存滚动套利、XYZ 独立子账户与跨所保证金守卫（R3，已验收，回滚版本 v0.221.0）
 

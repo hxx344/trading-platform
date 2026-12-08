@@ -492,3 +492,12 @@
 - 按 `src` 对齐两条腿重放实盘开仓、反手单时，预测成交率是否回到实盘的 31% 附近（决定回测是否改成按交易所时间取价）。原先的 146 笔都在升级之前，那段录制没有 `src`，做不了；要等升级后有新的实盘单（剥头皮总开关 2026-12-06 为关）。
 - 工作日美股时段重量一次 Entropy 腿 `t − src`，看行情密集时滞后与拖尾是否变大。
 - 回测的交易所口径（[dexspread.md](dexspread.md) 第 64 节，v0.190.0）只在单测、替身页面和 21 分钟周六录制上验证过：升级后在页面对 NVDA 用两种「撮合取价」各跑一次，核对结果说明里的带区块时间行占比与滞后中位数；有新的实盘单后，找出让回测成交率对上实盘的 `latencyMs`（反推约 600 毫秒，未直接量过）。
+
+## 待实测：Entropy 远价 ALO 挂撤测速与预测挂单对冲腿即时撤单（[dexspread.md](dexspread.md) §26.6、§66.11，v0.230.0）
+
+只在替身 Hyperliquid/Entropy 交易所、本地预览（`scripts/dev-varlighter.ts`）、无头 Chrome 浏览器验收与单元测试上验证过，尚未连过真实 Entropy 主网账户执行 `far_alo_cancel` 挂撤测速。服务器升级后核对，结果回填本节与 [dexspread.md](dexspread.md)：
+
+- **Entropy `far_alo_cancel` 实机挂撤延迟与链上时间拆解**：在 `#/varlighter/order-bench` 选 `Entropy` + `远价 ALO 挂撤`（默认偏离 `300 bps`、驻留 `300 ms`、先跑 `3–5` 笔），核实 `resting` 挂单受理耗时（`placeAckMs`）、`cancelByCloid` 撤单受理耗时（`cancelAckMs`）、`POST /info orderStatus` 返回的 `inner.timestamp` 与 `wrapper.statusTimestamp` 覆盖率（`chainCoverage`）是否稳定达到 100%、是否存在时钟偏移告警，以及零意外成交与零残留 `pending`。
+- **模拟盘 4 项延迟参数校准**：对比实测给出的 `makerCalibration`（`simPlaceLatencyMs`、`simCancelLatencyMs`、`simFillNotifyMs`）与 Lighter / RH 实测 IOC P50（对应 `simHedgeLatencyMs`），核实当前预测挂单模拟盘配置的延时参数是否偏低或偏高，再按实测值人工校准。
+- **只读 MCP 与 `oid` 脱敏**：在真实只读令牌下核对 `varlighter(view="order_bench")` 返回的 `far_alo_cancel` 记录包含挂撤统计与 `makerCalibration`，且 `probes[].oid` 均已匿名映射为 `acct-*`、与 `entropy-cost` 映射一致且无明文订单号泄露。
+- **预测挂单对冲腿边际失效即时撤单与挂单期漂移观察**：升级后观察预测挂单模拟盘 `varlighter(view="maker")` 的 `cancelReason`（对冲腿边际失效触发频次）、订单 `note` 中的「挂单期漂移 ±Y.YY bps」分布，以及已平仓胜率与毛盈亏较升级前（`28.7%` / `-$13.07`）的改善幅度。

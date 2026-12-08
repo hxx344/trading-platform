@@ -361,6 +361,7 @@ export interface ApyxExecStateView {
   wallet: {
     configured: boolean;
     filePresent?: boolean;
+    invalidFilePresent?: boolean;
     mode: ApyxWalletMode | null;
     address: string | null;
     tradingAddress: string | null;
@@ -799,6 +800,7 @@ export class ApyxExecEngine {
   private lastAttemptedRecoveryEpoch = -1;
   private wallet: ApyxWalletFile | null = null;
   private walletError: string | null = null;
+  private walletFileInvalid = false;
   private onchainWallet: ApyxOnchainWalletState | null = null;
   private onchainVault: ApyxOnchainVaultState | null = null;
   private onchainWalletError: string | null = null;
@@ -1276,6 +1278,7 @@ export class ApyxExecEngine {
     cleanApyxWalletTemps(this.dataDir);
     this.wallet = null;
     this.walletError = null;
+    this.walletFileInvalid = false;
     this.onchainWallet = null;
     this.onchainVault = null;
     try {
@@ -1286,6 +1289,7 @@ export class ApyxExecEngine {
         const others = this.otherWallets();
         if (others.some(o => lower(o) === opAddr || (vaultAddr !== null && lower(o) === vaultAddr))) {
           this.walletError = '已录入钱包与 ASTER 或 MEV 共用地址，已拒绝采用，请更换专用钱包';
+          this.walletFileInvalid = true;
           this.log(this.walletError);
         } else {
           this.wallet = loaded;
@@ -1293,7 +1297,23 @@ export class ApyxExecEngine {
       }
     } catch (error) {
       this.walletError = sanitizeExecError(error);
+      this.walletFileInvalid = true;
       this.log(`读取热钱包失败：${this.walletError}`);
+    }
+  }
+
+  /** 实时复核磁盘上的 apyx-wallet.json 是否确实无法加载或与 ASTER/MEV 地址冲突，防止绕过地址确认误删有效钱包。 */
+  private isDiskWalletInvalid(): boolean {
+    if (!hasApyxWalletFile(this.dataDir)) return false;
+    try {
+      const loaded = readApyxWallet(this.dataDir);
+      if (!loaded) return false;
+      const opAddr = walletOperatorAddress(loaded);
+      const vaultAddr = walletVaultAddress(loaded);
+      const others = this.otherWallets();
+      return others.some(o => lower(o) === opAddr || (vaultAddr !== null && lower(o) === vaultAddr));
+    } catch {
+      return true;
     }
   }
 
@@ -2109,6 +2129,7 @@ export class ApyxExecEngine {
       this.wallet = parsed.wallet;
       this.clearLiveAutoResumeIfAny();
       this.walletError = null;
+      this.walletFileInvalid = false;
       this.onchainWallet = preOnchainWallet;
       this.onchainVault = preOnchainVault;
       this.onchainWalletError = preOnchainError;
@@ -2136,6 +2157,7 @@ export class ApyxExecEngine {
     if (this.wallet) {
       this.wallet = null;
       this.walletError = null;
+      this.walletFileInvalid = false;
       this.onchainWallet = null;
       this.onchainVault = null;
       this.onchainWalletError = null;
@@ -2163,6 +2185,7 @@ export class ApyxExecEngine {
       const detail = sanitizeExecError(error);
       this.purgeRevokedWalletMemory(`磁盘上的钱包文件损坏或不可读（L207 吊销）：${detail}`);
       this.walletError = detail;
+      this.walletFileInvalid = true;
       throw new ContractError(409, 'wallet_changed', `磁盘上的钱包文件已损坏或不可读（L207 吊销）：${detail}`);
     }
     if (!disk) {
@@ -2231,8 +2254,14 @@ export class ApyxExecEngine {
       }
       const tradeAddr = this.tradingAddress();
       const raw = body && typeof body === 'object' && !Array.isArray(body) ? body as Record<string, unknown> : {};
-      const removingInvalidFile = !this.wallet && hasApyxWalletFile(this.dataDir);
-      if (removingInvalidFile) {
+      const diskPresent = !this.wallet && hasApyxWalletFile(this.dataDir);
+      let removingInvalidFile = false;
+      if (diskPresent) {
+        if (!this.isDiskWalletInvalid()) {
+          this.walletFileInvalid = false;
+          throw new ContractError(409, 'wallet_changed', '磁盘存在有效但尚未加载的钱包文件，请先核实磁盘配置或重启服务后再按钱包地址确认移除');
+        }
+        removingInvalidFile = true;
         if (typeof raw.confirm !== 'string' || raw.confirm.trim() !== APYX_REMOVE_INVALID_WALLET_CONFIRM) {
           throw new ContractError(400, 'confirm_mismatch', '确认口令无效，未清除磁盘上的无效钱包配置');
         }
@@ -2273,6 +2302,7 @@ export class ApyxExecEngine {
       this.wallet = null;
       this.clearLiveAutoResumeIfAny();
       this.walletError = null;
+      this.walletFileInvalid = false;
       this.onchainWallet = null;
       this.onchainVault = null;
       this.onchainWalletError = null;
@@ -8749,6 +8779,7 @@ export class ApyxExecEngine {
       wallet: {
         configured: Boolean(this.wallet),
         filePresent: hasApyxWalletFile(this.dataDir),
+        invalidFilePresent: !this.wallet && this.walletFileInvalid && hasApyxWalletFile(this.dataDir),
         mode: walletMode,
         address: tradeAddr,
         tradingAddress: tradeAddr,

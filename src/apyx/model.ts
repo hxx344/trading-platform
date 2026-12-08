@@ -180,6 +180,7 @@ export interface StrcVenueQuote {
   /** 年化资金费率（小数，负值表示空头付费）。 */
   fundingAnnualized: number | null;
   fundingIntervalHours: number | null;
+  fundingUpdatedAt?: number | null;
   updatedAt: number | null;
 }
 

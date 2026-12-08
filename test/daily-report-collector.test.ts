@@ -744,3 +744,182 @@ test('日报专项修复回归：DEX report-summary、跨所持仓 waitMs/unsupp
   assert.ok(collected.payload.problemLogs.some(l => l.text.includes('依赖初始化失败')));
   assert.ok(collected.payload.problemLogs.some(l => l.text.includes('自动恢复已阻止')));
 });
+
+test('日报专项修复边界：永续停止与单所停滞不误报 all_live、DEX 404 回退而 503 不回退、未配对重启与不完整资金流保留告警', async () => {
+  const makeBase = (overrides: Partial<Parameters<typeof buildDailyReportCollectors>[0]>) => buildDailyReportCollectors({
+    host: async () => ({ cpu: { usagePercent: 10 }, memory: { usedPercent: 30 }, disks: [], process: { rssBytes: 1e8, loopDelayMs: { p99: 2 } }, connections: [] }),
+    status: () => ({ health: { walBytes: 1024, loops: [] }, dependencies: { incidents: [] }, feishu: { pending: 0, failed: 0, lastError: null } }),
+    ...overrides,
+  });
+
+  // A) 永续停止（running: false + venues disabled）不可误报 all_live，须保留 stopped / offline
+  const stoppedWired = makeBase({
+    monitor: {
+      status: () => ({
+        perpetual: {
+          running: false,
+          connections: 0,
+          venues: [{ id: 'binance', status: 'disabled', reconnects: 0, error: null }],
+        },
+      }),
+      perpetualSummary: () => ({
+        running: false,
+        status: 'stopped',
+        state: 'offline',
+        exchangeCount: 1,
+        onlineExchangeCount: 0,
+        liveExchangeCount: 0,
+        baseCount: 0,
+        quoteCount: 0,
+        message: '永续监控已停止',
+      }),
+    },
+  });
+  const stoppedCol = await collectDailyReportContext(stoppedWired, { includeNews: false, includeOpportunities: true, now: NOW, signal: new AbortController().signal });
+  const stoppedMarket = stoppedCol.payload.marketOpportunities as {
+    monitorStatus: { perpetual: { allVenuesLive: boolean } };
+    perpetualSummary: { venueHealth: string; state?: string; message?: string };
+  };
+  assert.equal(stoppedMarket.monitorStatus.perpetual.allVenuesLive, false);
+  assert.equal(stoppedMarket.perpetualSummary.venueHealth, 'stopped');
+  assert.equal(stoppedMarket.perpetualSummary.state, 'offline');
+  assert.equal(stoppedMarket.perpetualSummary.message, '永续监控已停止');
+
+  // B) 单所盘口停滞（liveExchangeCount < exchangeCount 且 venues 全 live）不可被 allVenuesLive 掩盖
+  const stalledWired = makeBase({
+    monitor: {
+      status: () => ({
+        perpetual: {
+          running: true,
+          connections: 2,
+          venues: [
+            { id: 'binance', status: 'live', reconnects: 0, error: null },
+            { id: 'gate', status: 'live', reconnects: 1, error: null },
+          ],
+        },
+      }),
+      perpetualSummary: () => ({
+        running: true,
+        status: 'live',
+        state: 'partial',
+        exchangeCount: 2,
+        onlineExchangeCount: 2,
+        liveExchangeCount: 1,
+        baseCount: 500,
+        quoteCount: 1000,
+        message: '行情待更新：gate',
+      }),
+    },
+  });
+  const stalledCol = await collectDailyReportContext(stalledWired, { includeNews: false, includeOpportunities: true, now: NOW, signal: new AbortController().signal });
+  const stalledMarket = stalledCol.payload.marketOpportunities as { perpetualSummary: { venueHealth: string; message?: string } };
+  assert.equal(stalledMarket.perpetualSummary.venueHealth, 'degraded');
+  assert.equal(stalledMarket.perpetualSummary.message, '行情待更新：gate');
+
+  // C) DEX 404 回退旧版 4 视图，但 503 或抛错（断连/超时）不得回退 4 视图
+  const fallbackPaths: string[] = [];
+  const dex404Col = await collectDailyReportContext(makeBase({
+    dexForward: async req => {
+      fallbackPaths.push(req.path);
+      if (req.path === 'report-summary') return { status: 404, body: null };
+      if (req.path === 'state') return { status: 200, body: { pairTotal: 5, activeCount: 1, orphanCount: 0, rows: [], trading: { on: false, pairs: [], open: 0, openNotionalUsd: 0, todayNetUsd: 0 } } };
+      return { status: 200, body: null };
+    },
+  }), { includeNews: false, includeOpportunities: false, now: NOW, signal: new AbortController().signal });
+  assert.deepEqual(fallbackPaths, ['report-summary', 'state', 'live', 'scalp', 'arb']);
+  assert.equal((dex404Col.payload.strategies.dex as { state: { pairTotal: number } }).state.pairTotal, 5);
+
+  const errPaths: string[] = [];
+  const dex503Col = await collectDailyReportContext(makeBase({
+    dexForward: async req => {
+      errPaths.push(req.path);
+      throw new Error('ipc disconnected');
+    },
+  }), { includeNews: false, includeOpportunities: false, now: NOW, signal: new AbortController().signal });
+  assert.deepEqual(errPaths, ['report-summary'], 'DEX 断连或超时不得继续回退发 4 次重 IPC');
+  assert.equal(dex503Col.payload.strategies.dex, undefined);
+
+  // D) 未配对的【服务启动】（OOM / SIGKILL 崩溃循环）与多余的第 2 次启动不得被过滤；跨 24h 边界的配对正常折叠
+  const logsCol = await collectDailyReportContext(makeBase({
+    problemLogs: () => ({
+      items: [
+        // 跨 24h 边界：正常停止在 24h 前 30s，启动在 24h 内 10s -> 应正常配对折叠（计数 1）
+        { at: NOW - 86_400_000 - 30_000, text: '告警：【服务停止】收到停止信号，正常退出' },
+        { at: NOW - 86_400_000 + 10_000, text: '告警：【服务启动】trading-platform 0.217.0 已启动' },
+        // 无前置正常退出的 OOM 崩溃重启循环（2 次） -> 必须保留
+        { at: NOW - 3_600_000, text: '告警：【服务启动】trading-platform 0.217.0 已启动' },
+        { at: NOW - 3_540_000, text: '告警：【服务启动】trading-platform 0.217.0 已启动' },
+        // 1 次正常停止后连续 2 次启动 -> 第 1 次配对折叠，第 2 次保留
+        { at: NOW - 1_200_000, text: '告警：【服务停止】收到停止信号，正常退出' },
+        { at: NOW - 1_190_000, text: '告警：【服务启动】trading-platform 0.217.1 已启动' },
+        { at: NOW - 1_100_000, text: '告警：【服务启动】trading-platform 0.217.1 已启动' },
+      ],
+    }),
+  }), { includeNews: false, includeOpportunities: false, now: NOW, signal: new AbortController().signal });
+  assert.equal(logsCol.facts.problemLogCount24h, 3, '3 条未配对【服务启动】必须全部保留在问题日志中');
+  assert.equal((logsCol.payload.system as { suppressedLifecycleLogs24h?: number }).suppressedLifecycleLogs24h, 3);
+
+  // E) 不完整资金流（pending > 0）与旧记录（无 cashFlowStatus）不得渲染为 0.00
+  const incompleteCol = await collectDailyReportContext(makeBase({
+    asset: {
+      state: async () => ({ imported: true, snapshots: { count: 2, first: '2026-12-07', last: '2026-12-08', archived: 0 } }),
+      ledger: async () => ({ imported: true, summary: { valuation: { total: 100_000, missingValues: 0, partial: false }, measures: { held: 100_000, withdrawn: 0, adjusted: 100_000, recorded: 0 } } }),
+      dailyChanges: async () => ({
+        imported: true,
+        today: '2026-12-08',
+        days: [{
+          date: '2026-12-08',
+          previousDate: '2026-12-07',
+          gapDays: 1,
+          previousAdjusted: 99_500,
+          adjusted: 100_000,
+          change: 500,
+          heldChange: 500,
+          withdrawnChange: 0,
+          partial: false,
+          sources: [],
+          attribution: { cashFlows: { rows: [], knownNetUsd: null, pending: 2, missingRate: 1 }, knownPositionChange: 500, unexplained: 0 },
+        }],
+      }),
+      positions: async () => ({ asOf: NOW, exchanges: [] }),
+    },
+  }), { includeNews: false, includeOpportunities: false, now: NOW, signal: new AbortController().signal });
+  assert.equal(incompleteCol.facts.netWorth.cashFlowStatus, 'incomplete');
+  assert.equal(incompleteCol.facts.netWorth.cashFlowPending, 2);
+  assert.equal(incompleteCol.facts.netWorth.cashFlowMissingRate, 1);
+  const incPrompt = buildDailyReportPrompt({ collected: incompleteCol, memory: emptyDailyReportMemory(), settings: DEFAULT_DAILY_REPORT_SETTINGS, now: NOW }).prompt;
+  assert.ok(incPrompt.includes('待核实（待配对 2 笔、缺汇率 1 笔）'));
+
+  const legacyFacts = structuredClone(incompleteCol.facts);
+  delete legacyFacts.netWorth.cashFlowStatus;
+  const legacyCard = JSON.stringify(dailyReportCard({
+    id: 'rep-legacy-cf',
+    runId: 'run-legacy-cf',
+    reportDate: '2026-12-08',
+    createdAt: NOW,
+    trigger: 'manual',
+    provider: 'stub',
+    model: null,
+    effort: null,
+    deliveryStatus: 'pending',
+    deliveredAt: null,
+    deliveryError: null,
+    deliveryAttempts: 0,
+    facts: legacyFacts,
+    output: {
+      reportDate: '2026-12-08',
+      overallStatus: 'healthy',
+      headline: '旧记录测试',
+      executiveSummary: '正常',
+      netWorthSummary: '正常',
+      yesterdayComparison: '无',
+      systemHealth: { status: 'healthy', summary: '正常', highlights: [] },
+      strategySections: [],
+      marketAndNews: { summary: '正常', opportunities: [], newsHighlights: [] },
+      actionItems: [],
+      riskNotes: '无',
+    },
+  }));
+  assert.equal(legacyCard.includes('已登记资金流 0.00'), false, '缺少 cashFlowStatus 的历史记录不得误显示已登记资金流 0.00');
+  assert.equal(legacyCard.includes('已知资金流'), false, '缺少 cashFlowStatus 且 knownCashFlowUsd 为空时卡片不输出已知资金流');
+});

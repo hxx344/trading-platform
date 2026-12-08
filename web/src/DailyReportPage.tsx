@@ -587,7 +587,7 @@ export function DailyReportPage({ onExpired }: { onExpired: () => void }) {
               <strong>{nw?.status === 'ok' ? formatUsd(nw.knownPositionChangeUsd, true) : '--'}</strong>
               <small>
                 {nw?.status === 'ok'
-                  ? `资金流 ${formatUsd(nw.knownCashFlowUsd, true)} · 未解释 ${formatUsd(nw.unexplainedUsd, true)}`
+                  ? `资金流 ${nw.knownCashFlowUsd !== null ? formatUsd(nw.knownCashFlowUsd, true) : nw.cashFlowStatus === 'none' ? '0.00' : '--'} · 未解释 ${formatUsd(nw.unexplainedUsd, true)}`
                   : '未解释差额不命名为交易收益'}
               </small>
             </div>

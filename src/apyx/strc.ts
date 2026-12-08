@@ -151,6 +151,7 @@ function extractMonitorVenues(quotes: readonly StrcPerpetualQuoteInput[], t: num
       spreadBps,
       fundingAnnualized,
       fundingIntervalHours: intervalHours,
+      fundingUpdatedAt: fundingFresh ? fundingAt : null,
       updatedAt: priceAt,
     };
     const prev = byVenue.get(venue);
@@ -263,6 +264,7 @@ export function createApyxStrcClient(options: ApyxStrcOptions = {}): ApyxStrcCli
       hlCooldownUntil = 0;
       hlCooldownReason = null;
       const rawName = String((meta.universe[idx] as { name?: unknown }).name ?? 'xyz:STRC');
+      const fetchedAt = now();
       const venue: StrcVenueQuote = {
         venue: 'hyperliquid',
         symbol: rawName,
@@ -272,7 +274,8 @@ export function createApyxStrcClient(options: ApyxStrcOptions = {}): ApyxStrcCli
         spreadBps: null,
         fundingAnnualized,
         fundingIntervalHours: 1,
-        updatedAt: now(),
+        fundingUpdatedAt: fundingAnnualized !== null ? fetchedAt : null,
+        updatedAt: fetchedAt,
       };
       return {
         ok: true,
@@ -484,6 +487,7 @@ export function createApyxStrcClient(options: ApyxStrcOptions = {}): ApyxStrcCli
           spreadBps: null,
           fundingAnnualized,
           fundingIntervalHours: intervalHours,
+          fundingUpdatedAt: fundingAnnualized !== null ? updatedAt : null,
           updatedAt,
         };
         return {

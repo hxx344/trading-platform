@@ -14128,6 +14128,7 @@ test('旧版 apyx-wallet.json（cc48fa18 前格式）：严格拒载、给清晰
       const view = engine.stateView();
       assert.equal(view.wallet.configured, false, '旧版金库配置必须保持 fail-closed 拒载');
       assert.equal(view.wallet.filePresent, true, 'stateView 须告知磁盘存在无效钱包文件以便页面展示清理入口');
+      assert.equal(view.wallet.invalidFilePresent, true, '无效钱包文件须标记 invalidFilePresent=true');
       assert.ok(view.wallet.error?.includes('旧版 Apyx Vault'), `期望旧版提示，实际：${view.wallet.error}`);
       assert.equal(view.wallet.error?.includes(secretPk), false, '错误提示绝不得泄露私钥');
       assert.equal(view.wallet.error?.includes('SUPER_SECRET_KEY'), false, '错误提示绝不得泄露 RPC 密钥');
@@ -14144,6 +14145,7 @@ test('旧版 apyx-wallet.json（cc48fa18 前格式）：严格拒载、给清晰
       assert.equal(existsSync(join(dir, APYX_WALLET_FILE)), false);
       assert.equal(cleared.wallet.configured, false);
       assert.equal(cleared.wallet.filePresent, false);
+      assert.equal(cleared.wallet.invalidFilePresent, false);
       assert.equal(cleared.wallet.error, null);
 
       // 文件已清除后再次调用仍按无钱包 409 处理
@@ -14156,5 +14158,96 @@ test('旧版 apyx-wallet.json（cc48fa18 前格式）：严格拒载、给清晰
     }
   } finally {
     rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test('resetWallet 失败路径：磁盘为有效未加载钱包或存在活跃实盘持仓时拒绝 REMOVE_INVALID_WALLET 且不删文件', async () => {
+  const dir1 = mkdtempSync(join(tmpdir(), 'apyx-valid-unloaded-wallet-'));
+  const dir2 = mkdtempSync(join(tmpdir(), 'apyx-invalid-wallet-open-pos-'));
+  const validVaultFile = {
+    mode: 'vault',
+    operatorPrivateKey: '0x' + '11'.repeat(32),
+    vaultAddress: '0x3333333333333333333333333333333333333333',
+    expectedCodeHash: '0x' + '44'.repeat(32),
+    domainName: 'CustomVaultDomain',
+    domainVersion: '1',
+    expectedOwner: '0x2222222222222222222222222222222222222222',
+  };
+  try {
+    // 场景 A：启动时无钱包文件，之后外部直接写入有效通用金库文件；
+    // 此时 !this.wallet && filePresent 为真，但 invalidFilePresent=false，必须拒绝 REMOVE_INVALID_WALLET 且保留有效文件
+    const now = 1_800_000_000_000;
+    const eng1 = new ApyxExecEngine({
+      dataDir: dir1,
+      getMonitorSnapshot: () => makeSnapshot({ now }),
+      log: () => {},
+    });
+    try {
+      writeFileSync(join(dir1, APYX_WALLET_FILE), JSON.stringify(validVaultFile));
+      const v1 = eng1.stateView();
+      assert.equal(v1.wallet.configured, false);
+      assert.equal(v1.wallet.filePresent, true);
+      assert.equal(v1.wallet.invalidFilePresent, false, '未加载的有效钱包文件不得标记 invalidFilePresent');
+      await assert.rejects(
+        () => eng1.resetWallet({ confirm: 'REMOVE_INVALID_WALLET' }),
+        { status: 409, code: 'wallet_changed' },
+      );
+      assert.equal(existsSync(join(dir1, APYX_WALLET_FILE)), true, '有效钱包文件绝不得被绕过地址确认删除');
+    } finally {
+      await eng1.drain();
+    }
+
+    // 场景 B：磁盘为旧版无效钱包文件，但存在活跃实盘持仓 -> 必须拦截 409 open_positions 且不删文件
+    writeFileSync(join(dir2, APYX_WALLET_FILE), JSON.stringify({
+      mode: 'vault',
+      operatorPrivateKey: '0x' + 'ab'.repeat(32),
+      vaultAddress: '0x1111111111111111111111111111111111111111',
+      expectedOwner: '0x2222222222222222222222222222222222222222',
+    }));
+    const eng2 = new ApyxExecEngine({
+      dataDir: dir2,
+      getMonitorSnapshot: () => makeSnapshot({ now }),
+      log: () => {},
+    });
+    try {
+      eng2.store.insertPosition({
+        id: 'pos-live-open-1',
+        mode: 'live',
+        walletMode: 'vault',
+        vaultAddress: '0x1111111111111111111111111111111111111111',
+        tradingAddress: '0x1111111111111111111111111111111111111111',
+        status: 'hedged',
+        apxQtyRaw: '1000000000000000000000',
+        apxSoldRaw: '0',
+        entryUsdcRaw: '950000000',
+        exitUsdcRaw: '0',
+        entryAvgPriceUsd: 0.95,
+        exitAvgPriceUsd: null,
+        anchorCrAtEntry: 0.96,
+        hedgeRatio: 1,
+        targetStrcQty: '10',
+        hedgedStrcQty: '10',
+        unwoundStrcQty: '0',
+        hedgeAvgPrice: '100',
+        unwindAvgPrice: null,
+        hedgeFeeUsd: 0,
+        realizedPnlUsd: null,
+        openedAt: now - 60_000,
+        closedAt: null,
+        updatedAt: now - 60_000,
+        attentionReason: null,
+      });
+      assert.equal(eng2.stateView().wallet.invalidFilePresent, true);
+      await assert.rejects(
+        () => eng2.resetWallet({ confirm: 'REMOVE_INVALID_WALLET' }),
+        { status: 409, code: 'open_positions' },
+      );
+      assert.equal(existsSync(join(dir2, APYX_WALLET_FILE)), true, '存在活跃实盘持仓时不得删除无效钱包文件');
+    } finally {
+      await eng2.drain();
+    }
+  } finally {
+    rmSync(dir1, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    rmSync(dir2, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });

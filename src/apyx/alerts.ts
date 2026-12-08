@@ -1792,7 +1792,7 @@ export function createApyxAlertEngine(options: ApyxAlertEngineOptions): ApyxAler
             confirmedTrigger = breach;
           } else if (breach) {
             const primaryVenueRow = snapshot.strc.venues.find(v => v.venue === snapshot.strc.primaryVenue) ?? snapshot.strc.venues[0];
-            const sampleAt = primaryVenueRow?.updatedAt ?? snapshot.sources.strc.at ?? at;
+            const sampleAt = primaryVenueRow?.fundingUpdatedAt ?? primaryVenueRow?.updatedAt ?? snapshot.sources.strc.at ?? at;
             const maxGapMs = Math.max(snapshot.staleAfterMs, 10 * 60_000);
             if (!strcFundingStreak || sampleAt < strcFundingStreak.lastSampleAt || sampleAt - strcFundingStreak.lastSampleAt > maxGapMs) {
               strcFundingStreak = { count: 1, lastSampleAt: sampleAt };

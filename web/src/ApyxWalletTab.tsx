@@ -234,7 +234,7 @@ export function ApyxWalletTab({ state, liveError = null, onRefresh, onExpired }:
       { title: '清除无效钱包配置', confirmLabel: '确认清除', cancelLabel: '取消', tone: 'danger' },
     );
     if (!ok || !dialog.isAlive() || busyRef.current) return;
-    if (stateRef.current.wallet.configured || !stateRef.current.wallet.filePresent) {
+    if (stateRef.current.wallet.configured || !stateRef.current.wallet.invalidFilePresent) {
       setNotice({ tone: 'warning', text: '确认期间钱包状态已变化，已取消清除' });
       return;
     }
@@ -468,12 +468,16 @@ export function ApyxWalletTab({ state, liveError = null, onRefresh, onExpired }:
             {typeof window !== 'undefined' && insecurePage(window.location) ? (
               <Callout tone="warning">当前为非本机且非 Tailscale 的明文 HTTP 访问，建议通过 HTTPS、Tailscale 或本机隧道录入私钥。</Callout>
             ) : null}
-            {w.error || w.filePresent ? (
+            {w.invalidFilePresent ? (
               <Callout
                 tone="error"
-                action={w.filePresent ? { label: '清除无效钱包配置', onClick: () => void handleClearInvalidWallet() } : undefined}
+                action={{ label: '清除无效钱包配置', onClick: () => void handleClearInvalidWallet() }}
               >
                 {w.error ?? '磁盘存在无法加载的 apyx-wallet.json，请清除后重新绑定通用金库。'}
+              </Callout>
+            ) : w.filePresent ? (
+              <Callout tone="warning">
+                磁盘存在未加载的 apyx-wallet.json 文件（可能已被外部替换或尚未重启加载），请先核实磁盘配置或重启服务。
               </Callout>
             ) : null}
             <Callout tone="info">

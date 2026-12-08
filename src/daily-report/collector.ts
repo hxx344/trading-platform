@@ -22,12 +22,10 @@ const DAY_MS = 86_400_000;
 
 /** Fault keywords that must never be suppressed from problemLogs even if a line starts with a lifecycle banner. */
 const PROBLEM_LOG_FAULT_GUARD = /异常|崩溃|失败|出错|错误|超时|熔断|断开|断连|阻止|超限|租约|未恢复|未知|降级|缺失|过期|回滚|无效|警告|告警已/;
-/** Expected non-fault lifecycle notices (e.g. graceful upgrade stop/start) that should not be counted as crash loops. */
-const ROUTINE_LIFECYCLE_LOG_PATTERNS: readonly RegExp[] = [
-  /^(?:告警：)?【服务启动】/,
-  /^(?:告警：)?【服务停止】收到停止信号，正常退出/,
-  /^(?:告警：)?【(?:期权已启动|Apyx 脱锚执行已启动|Aster 接针已启动|Aster 接针已自动恢复|ETH MEV 开始实盘|MEV 套利开始实盘)】/,
-];
+const GRACEFUL_STOP_RE = /^(?:告警：)?【服务停止】收到停止信号，正常退出/;
+const SERVICE_START_RE = /^(?:告警：)?【服务启动】/;
+const POST_START_RESUME_RE = /^(?:告警：)?【(?:期权已启动|Apyx 脱锚执行已启动|Aster 接针已启动|Aster 接针已自动恢复|ETH MEV 开始实盘|MEV 套利开始实盘)】/;
+const GRACEFUL_RESTART_PAIR_WINDOW_MS = 10 * 60_000;
 
 export interface DailyReportCollectors {
   asset?: {
@@ -345,37 +343,87 @@ function summarizeAssetPositions(raw: unknown): Record<string, unknown> | null {
   }, 5_000);
 }
 
-function isRoutineLifecycleLog(cleaned: string): boolean {
-  if (PROBLEM_LOG_FAULT_GUARD.test(cleaned)) return false;
-  return ROUTINE_LIFECYCLE_LOG_PATTERNS.some(re => re.test(cleaned));
+type LifecycleKind = 'stop' | 'start' | 'resume' | null;
+
+function classifyLifecycleLog(cleaned: string): LifecycleKind {
+  if (PROBLEM_LOG_FAULT_GUARD.test(cleaned)) return null;
+  if (GRACEFUL_STOP_RE.test(cleaned)) return 'stop';
+  if (SERVICE_START_RE.test(cleaned)) return 'start';
+  if (POST_START_RESUME_RE.test(cleaned)) return 'resume';
+  return null;
 }
 
 function summarizeProblemLogs(raw: unknown, now: number): { total24h: number; suppressedLifecycleCount: number; clusters: { timeIso: string; count: number; text: string }[] } {
   const items = isObj(raw) && Array.isArray(raw.items) ? raw.items : Array.isArray(raw) ? raw : [];
   const cutoff = now - DAY_MS;
-  const buckets = new Map<string, { time: number; count: number; text: string }>();
-  let total24h = 0;
-  let suppressedLifecycleCount = 0;
-  for (const entry of items) {
+  const pairCutoff = cutoff - GRACEFUL_RESTART_PAIR_WINDOW_MS;
+  const parsed: { idx: number; at: number | null; cleaned: string; inWindow: boolean; kind: LifecycleKind }[] = [];
+  for (let i = 0; i < items.length; i++) {
+    const entry = items[i];
     if (!isObj(entry)) continue;
     const at = num(entry.at ?? entry.time);
-    if (at !== null && at < cutoff) continue;
+    if (at !== null && at < pairCutoff) continue;
     const textRaw = typeof entry.text === 'string' ? entry.text : typeof entry.line === 'string' ? entry.line : '';
     const cleaned = cleanLine(textRaw, 180);
     if (!cleaned) continue;
-    if (isRoutineLifecycleLog(cleaned)) {
+    const inWindow = at === null || at >= cutoff;
+    const kind = classifyLifecycleLog(cleaned);
+    // Keep pre-cutoff graceful stops only as pairing context for starts right after the 24h boundary.
+    if (!inWindow && kind !== 'stop') continue;
+    parsed.push({ idx: i, at, cleaned, inWindow, kind });
+  }
+
+  // Pair graceful stops -> starts -> post-start auto-resumes chronologically.
+  // Unpaired 【服务启动】 entries (e.g. OOM / SIGKILL crash loops) are strictly retained as problemLogs.
+  const kindOrder = (k: LifecycleKind): number => (k === 'stop' ? 0 : k === 'start' ? 1 : k === 'resume' ? 2 : 3);
+  const chronological = parsed
+    .filter(p => p.at !== null && p.kind !== null)
+    .sort((a, b) => (a.at! - b.at!) || (kindOrder(a.kind) - kindOrder(b.kind)) || (a.idx - b.idx));
+  const suppressedIdx = new Set<number>();
+  const availableStopTimes: number[] = [];
+  const pairedStartTimes: number[] = [];
+  for (const item of chronological) {
+    const ts = item.at!;
+    if (item.kind === 'stop') {
+      availableStopTimes.push(ts);
+      if (item.inWindow) suppressedIdx.add(item.idx);
+    } else if (item.kind === 'start') {
+      while (availableStopTimes.length > 0 && ts - availableStopTimes[0]! > GRACEFUL_RESTART_PAIR_WINDOW_MS) {
+        availableStopTimes.shift();
+      }
+      if (availableStopTimes.length > 0) {
+        availableStopTimes.shift();
+        pairedStartTimes.push(ts);
+        if (item.inWindow) suppressedIdx.add(item.idx);
+      }
+    } else if (item.kind === 'resume') {
+      while (pairedStartTimes.length > 0 && ts - pairedStartTimes[0]! > GRACEFUL_RESTART_PAIR_WINDOW_MS) {
+        pairedStartTimes.shift();
+      }
+      if (pairedStartTimes.length > 0 && item.inWindow) {
+        suppressedIdx.add(item.idx);
+      }
+    }
+  }
+
+  const buckets = new Map<string, { time: number; count: number; text: string }>();
+  let total24h = 0;
+  let suppressedLifecycleCount = 0;
+  for (const item of parsed) {
+    if (!item.inWindow) continue;
+    if (suppressedIdx.has(item.idx)) {
       suppressedLifecycleCount += 1;
       continue;
     }
     total24h += 1;
-    const key = cleaned.replace(/\d+(?:\.\d+)?/g, '#').slice(0, 90);
+    const key = item.cleaned.replace(/\d+(?:\.\d+)?/g, '#').slice(0, 90);
     const prev = buckets.get(key);
-    const ts = at ?? now;
+    const ts = item.at ?? now;
     if (prev) {
       prev.count += 1;
-      if (ts > prev.time) { prev.time = ts; prev.text = cleaned; }
+      if (ts > prev.time) { prev.time = ts; prev.text = item.cleaned; }
     } else {
-      buckets.set(key, { time: ts, count: 1, text: cleaned });
+      buckets.set(key, { time: ts, count: 1, text: item.cleaned });
     }
   }
   const clusters = [...buckets.values()]

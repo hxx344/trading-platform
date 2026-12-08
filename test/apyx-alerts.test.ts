@@ -2133,3 +2133,106 @@ test('STRC 极端负资金费两样本防抖：过滤整点单次毛刺、同时
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('STRC 资金费防抖边界：fundingUpdatedAt 不变不自确认、断鲜/超窗/改阈值重置计数、发送失败可重试', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'apyx-alerts-strc-edge-'));
+  let clock = 1_776_250_000_000;
+  const store = createApyxStore({ dir, now: () => clock, log: () => {} });
+  try {
+    const sent: string[] = [];
+    let notifyOk = true;
+    const engine = createApyxAlertEngine({
+      store,
+      now: () => clock,
+      notify: msg => {
+        if (!notifyOk) return false;
+        sent.push(msg);
+        return true;
+      },
+    });
+    const baseCfg = {
+      ...DEFAULT_APYX_ALERT_CONFIG,
+      enabled: true,
+      strcNegFundingMaxPct: 40,
+      notifyRecovery: true,
+      liveCrDiscountPct: null,
+      liveCrPremiumPct: null,
+      cappedCrDiscountPct: null,
+      cappedCrFloor: null,
+      apyVaultDiscountPct: null,
+      curveUsdcShareMinPct: null,
+      morphoUtilMaxPct: null,
+      morphoBorrowApyMaxPct: null,
+      morphoOracleDevMaxPct: null,
+      apyVaultRateDrawdownBps: null,
+      apxSupplySpikePct: null,
+      dumpTxApxUsd: null,
+      dump5mApxUsd: null,
+      crRoundDropPct: null,
+      sourceStaleEnabled: false,
+      subSourceStaleEnabled: false,
+    };
+    engine.save({ expectedRevision: 0, config: baseCfg });
+
+    const withFundingAt = (at: number, fundingAt: number, rate: number, strcFresh = true): ApyxSnapshotView => {
+      const snap = makeSnapshot({ at, strcFundingAnnualized: rate });
+      snap.sources.strc = {
+        ...snap.sources.strc,
+        ok: strcFresh,
+        at: strcFresh ? at : at - 600_000,
+      };
+      snap.strc.venues = [{
+        venue: 'binance',
+        symbol: 'STRCUSDT',
+        markPrice: 95,
+        bid: 94.95,
+        ask: 95.05,
+        spreadBps: 10.5,
+        fundingAnnualized: rate,
+        fundingIntervalHours: 8,
+        updatedAt: at,
+        fundingUpdatedAt: fundingAt,
+      }];
+      return snap;
+    };
+
+    // 1) 价格 updatedAt 推进但 fundingUpdatedAt 不变，不得自确认
+    const f1 = clock;
+    engine.evaluateSnapshot(withFundingAt(clock, f1, -1.2), clock);
+    clock += 15_000;
+    engine.evaluateSnapshot(withFundingAt(clock, f1, -1.2), clock);
+    assert.equal(sent.length, 0, '价格更新但资金费时间戳未推进时不得自确认');
+
+    // 2) STRC 数据源变陈旧（strcFresh=false）重置连续计数
+    clock += 15_000;
+    engine.evaluateSnapshot(withFundingAt(clock, f1, -1.2, false), clock);
+    clock += 15_000;
+    engine.evaluateSnapshot(withFundingAt(clock, clock, -1.2, true), clock);
+    assert.equal(sent.length, 0, '数据源陈旧后计数应清零，恢复后首次样本不得立刻触发');
+
+    // 3) 两样本间隔超过 maxGapMs（>10 分钟）重置连续计数
+    clock += 11 * 60_000;
+    engine.evaluateSnapshot(withFundingAt(clock, clock, -1.2, true), clock);
+    assert.equal(sent.length, 0, '超窗后的样本应作为新起点 count=1，不得与陈旧计数拼接');
+
+    // 4) 修改 strcNegFundingMaxPct 阈值重置计数
+    engine.save({ expectedRevision: 1, config: { ...baseCfg, strcNegFundingMaxPct: 35 } });
+    clock += 30_000;
+    engine.evaluateSnapshot(withFundingAt(clock, clock, -1.2, true), clock);
+    assert.equal(sent.length, 0, '修改阈值后应清空旧连续计数，新样本需重新累计 2 次');
+
+    // 5) 确认触发时若 notify 返回 false（入队失败），下一轮恢复后必须补发成功
+    notifyOk = false;
+    clock += 30_000;
+    engine.evaluateSnapshot(withFundingAt(clock, clock, -1.2, true), clock);
+    assert.equal(sent.length, 0);
+    notifyOk = true;
+    clock += 10_000;
+    engine.evaluateSnapshot(withFundingAt(clock, clock, -1.2, true), clock);
+    assert.equal(sent.length, 1, '队列恢复后必须经 enqueueRetryState 补发 strc_funding_extreme');
+    assert.ok(sent[0]!.includes('STRC 极端负资金费'));
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});

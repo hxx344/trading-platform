@@ -577,6 +577,7 @@ function projectPerpetualMonitor(summaryRaw: unknown, perpetualStatusRaw: unknow
   summaryProjected: unknown;
 } {
   const statusObj = isObj(perpetualStatusRaw) ? perpetualStatusRaw : null;
+  const statusRunning = statusObj ? boolOrNull(statusObj.running) : null;
   const venues = statusObj && Array.isArray(statusObj.venues) ? statusObj.venues.filter(isObj) : [];
   const degradedVenues = venues
     .filter(v => v.status !== 'live' && v.status !== 'disabled')
@@ -588,10 +589,10 @@ function projectPerpetualMonitor(summaryRaw: unknown, perpetualStatusRaw: unknow
     }));
   const liveVenueCount = venues.filter(v => v.status === 'live').length;
   const totalReconnects = venues.reduce((sum, v) => sum + (numOrNull(v.reconnects) ?? 0), 0);
-  const allVenuesLive = venues.length > 0 && degradedVenues.length === 0;
+  const allVenuesLive = statusRunning === true && liveVenueCount > 0 && degradedVenues.length === 0;
 
   const statusCompact = statusObj ? {
-    running: boolOrNull(statusObj.running),
+    running: statusRunning,
     connections: numOrNull(statusObj.connections),
     venueCount: venues.length,
     liveVenueCount,
@@ -605,18 +606,31 @@ function projectPerpetualMonitor(summaryRaw: unknown, perpetualStatusRaw: unknow
   if (summaryRaw.exchangeCount === undefined && summaryRaw.quoteCount === undefined) {
     return { statusCompact, summaryProjected: summaryRaw };
   }
+  const summaryRunning = boolOrNull(summaryRaw.running);
+  const summaryStatus = strOrNull(summaryRaw.status);
   const exchangeCount = numOrNull(summaryRaw.exchangeCount);
   const onlineExchangeCount = numOrNull(summaryRaw.onlineExchangeCount);
   const liveExchangeCount = numOrNull(summaryRaw.liveExchangeCount);
-  const allExchangesHealthy = (allVenuesLive || (exchangeCount !== null && exchangeCount > 0 && liveExchangeCount === exchangeCount)) && degradedVenues.length === 0;
+  const allExchangesHealthy = summaryRunning === true
+    && summaryStatus === 'live'
+    && degradedVenues.length === 0
+    && (venues.length === 0 || allVenuesLive)
+    && exchangeCount !== null
+    && exchangeCount > 0
+    && liveExchangeCount === exchangeCount;
+  const venueHealth = summaryRunning === false
+    ? 'stopped'
+    : allExchangesHealthy
+      ? 'all_live'
+      : 'degraded';
   const rawMessage = typeof summaryRaw.message === 'string' ? summaryRaw.message : '';
   const tailMatch = /(\d+)\s*条盘口过期或缺失/.exec(rawMessage);
   const tailInactiveBookCount = tailMatch ? Number(tailMatch[1]) : 0;
 
   const summaryProjected: Record<string, unknown> = {
-    running: boolOrNull(summaryRaw.running),
-    venueHealth: allExchangesHealthy ? 'all_live' : 'degraded',
-    status: strOrNull(summaryRaw.status),
+    running: summaryRunning,
+    venueHealth,
+    status: summaryStatus,
     exchangeCount,
     onlineExchangeCount,
     liveExchangeCount,
@@ -860,7 +874,8 @@ export function buildDailyReportCollectors(input: DailyReportWiringInput): Daily
         };
       }
       // Backward compatibility when executor talks to an older DEX process without GET report-summary (404).
-      if (fast && fast.status !== 404) return null;
+      // If fast failed (null / timeout / 5xx), do not fall through to 4 heavier IPC calls.
+      if (!fast || fast.status !== 404) return null;
       const readOk = async (path: string) => {
         const reply = await read(path);
         return reply && reply.status === 200 ? reply.body : null;

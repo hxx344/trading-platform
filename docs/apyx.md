@@ -859,3 +859,48 @@ Morpho 开仓以实际预算变化计本金，减仓分别记录撤押量与实�
 - **影响面与回滚**：不改数据库表结构，不新增配置键，不影响已持久化的 SQLite 配置与已部署合约状态（已部署金库须由冷钱包 Owner 在操作台签署 `setGuardConfig` 生效）。回滚版本为 `v0.223.1`。**回滚前置步骤**：若升级后曾在页面为 `apyusd-apxusd` 保存过 `minDiscountPct < 4`（例如市场推荐 `3.5%`），回退至 `v0.223.1` 前须先把 `minDiscountPct` 调回 `≥ 4%` 并保存（或在离线回滚前同步调整 `apyx-flash-loop.sqlite` 表 `fl_config.config_json` 中的 `minDiscountPct`），否则旧版启动校验（全市场强制 `minDiscountPct >= 4`）会拒绝加载该持久化配置。
 
 [独立 R3 审查记录](reviews/2026-12-09-apyx-spike-params-and-guards.md)
+
+## 19 闪电循环贷动态折价阶梯入场（R3，实施定案）
+
+基于 2026-07-30 至 2026-12-08 真实主网插针深度分布与回测结果，为 Morpho 闪电循环贷新增**可选的动态折价阶梯入场（Discount Ladder Entry）**：折价越深，按档位逐步解锁累计负债上限并递进抬高目标 LTV，在峰值估算 LTV 不升高的前提下提升深针盈利效率。**不修改任何链上合约**，不改 SQLite 表结构（`FLASH_LOOP_SCHEMA_VERSION = 1`），不新增 HTTP 路由与只读令牌例外。
+
+### 19.1 行为与核心不变量
+
+- **配置结构与向后兼容**（`src/apyx/flash-loop-types.ts`、`src/apyx/flash-loop-store.ts`）：
+  - `FlashLoopConfig` 新增 `discountLadderEnabled: boolean`（默认 `false`）与 `discountLadder: FlashLoopDiscountLadderRung[]`（默认 `[]`，最多 5 档）；缺省或关闭时 100% 沿用既有单一 `minDiscountPct` / `targetSafeLtvPct` / `offHoursMaxSafeLtvPct` 行为。
+  - 单档结构 `{ minDiscountPct, maxDebtSharePct, targetSafeLtvPct, offHoursMaxSafeLtvPct }`。
+  - 一键推荐预设 `FLASH_LOOP_DISCOUNT_LADDER_PRESETS`（仅用户点击填入，不自动覆盖已有配置）：
+    - `apyusd-usdc`：`8% → 累计债 50% / LTV 65%（休市 58%）`、`10% → 80% / LTV 70%（休市 63%）`、`12% → 100% / LTV 75%（休市 68%）`。
+    - `apyusd-apxusd`：`3.5% → 50% / LTV 65%（休市 65%）`、`5.0% → 80% / LTV 70%（休市 70%）`、`6.5% → 100% / LTV 75%（休市 75%）`。
+  - **强校验（前后端 1:1 镜像）**：启用时须 1..5 档；非空即逐档校验 `minDiscountPct ∈ [getFlashLoopMinDiscountMin(marketKey), 40]` 严格递增、最高档 `< maxDiscountPct`、`targetExitCrRatioPct > 100 - rung[0].minDiscountPct`；`maxDebtSharePct ∈ [5, 100]` 严格递增；`targetSafeLtvPct ∈ [10, 78]` 非递减；`offHoursMaxSafeLtvPct ∈ [10, 78]` 非递减且 `<= 本档 targetSafeLtvPct`；启用时强制 `emergencyDeLoopLtvPct >= max(cfg.targetSafeLtvPct, ...rungs.targetSafeLtvPct) + 3`。
+- **预算上限锚定链上实时负债（零状态漂移）**：
+  - 有效总债硬顶 `baseMaxDebt = vs ? min(cfgMaxDebtRaw, vs.maxTotalDebt) : cfgMaxDebtRaw`，命中档位的累计负债上限为 `rungMaxTotalDebtRaw = (baseMaxDebt * BigInt(Math.round(rung.maxDebtSharePct * 100))) / 10_000n`，实时已用取 `vaultCurrentDebtRaw`（实盘读链上 `ps.debt`，观察模式取 `sumObserveDebt6()`），天然不超过金库 `maxTotalDebt` / `maxEquityPerTx` / `maxDebtIncreasePerTx`。
+  - `checkOpenSafetyGates` 前置判定：启用阶梯且 `vaultCurrentDebt >= rungMaxTotalDebtRaw` 时静默拦截 `{ ok: false, code: 'ladder_rung_cap_reached', silent: true }`，避免每块重复请求路由器或污染故障计数。
+- **休市降杠杆防开平死循环（双口径不变量）**：
+  - 由纯函数 `resolveFlashLoopEntryPolicy(cfg, discountPct, options)` 统一产出：
+    1. 开仓休市上限 `offHoursOpenMaxSafeLtvPct` = 命中档位 `matchedRung.offHoursMaxSafeLtvPct`（用于 `checkOpenSafetyGates`、`deriveMarketContext`、`executeOpenLoop`、`quotePreview`）。
+    2. 持仓休市降杠杆线 `offHoursHoldMaxSafeLtvPct` = 启用阶梯时取 `max(cfg.offHoursMaxSafeLtvPct, ...rungs.offHoursMaxSafeLtvPct)`（用于 `evaluateActivePositionExits` 与 `runHealthFactorKeeper`），确保任意档位休市开仓恒满足 `openOffHoursCap(r) <= offHoursHoldMaxSafeLtvPct <= emergencyDeLoopLtvPct - 3%`，杜绝开仓后下一块被休市降杠杆误砍。
+- **大单滑点降档与金库 `maxLtvBps` 硬钳制**：
+  - `executeOpenLoop` 内 `solveOptimalFlashLoopSize` 使用 `activeRung.minDiscountPct`；若高档因大单滑点无解（无论 0ms `solveOptimalFlashLoopSize` 未过还是外部路由实际折价跌出当前档位且 `>= entryMinDiscountPct`）且 `matchedRungIndex > 0`，自动顺延试算低一档（同步回落该档 `maxDebtSharePct` 与 `targetSafeLtvPct`，并传递已观察到的较劣外部成交价替代盘口乐观价），`verifyQuotePostLtvAndDiscount` 严格校验最终所选档位 `minDiscountPct`，杜绝以高档 LTV 吃低档折价。若同档因外部路由滑点大于 `maxSlippageBps` 而导致 `ltvOkAtMinOut` 超限且 `equityPerTradeUsdc` 已顶格，同档按真实报价重算规模并至多再报一次以防误拒。
+  - 所有 sizing 与 `postCheck` 始终强制 `min(rungTargetLtvBps, vaultMaxLtvBps)`，绝不因策略高于合约护栏触发链上 revert；前端通过 `stateView().anchor.vaultMaxLtvClamped` 在策略区、预演条、实盘启动确认弹窗与 Owner 操作台显式告警引导 Safe 调整 `maxLtvBps`。
+  - `MEV-Share Backrun` 预筛改用 `entryMinDiscountPct - 2`（预瞄区按 Rung 0 规划，链上 `effectiveMinColOut` 仍锁 `>= Rung 0`）；`manualTrigger` 沿用命中档位或未达首档时平滑回退基础配置。
+  - 护栏推荐联动（`web/src/apyx-flash-loop-form.ts` `recommendFlashLoopGuardDraft` 扩展可选参数 `strategyConfig`）：当配置最高目标 LTV 超过 68% 时，联动推荐 `maxLtvBps = min(lltvBps - 300, max(6800, round(maxTargetLtvPct * 100) + 100))`（如 75% → `7600 bps`），并在 `emergencyFloorAllowed` 为真时同步推荐 `emergencyLtvBps >= maxLtvBps + 200`（关闭紧急低卖价时仍严守 `emergencyLtvBps = 0` 且 `emergencyMinSellPrice = minSellPrice`）。
+
+### 19.2 受影响文件清单
+
+- **后端**：`src/apyx/flash-loop-types.ts`、`src/apyx/flash-loop-store.ts`、`src/apyx/flash-loop-engine.ts`
+- **前端**：`web/src/apyx-flash-loop-form.ts`、`web/src/apyx-flash-loop-binding.ts`、`web/src/ApyxFlashLoopTab.tsx`、`web/src/ApyxLoopVaultPanel.tsx`、`web/src/styles.css`
+- **测试**：`test/apyx-flash-loop-codec.test.ts`、`test/apyx-flash-loop-infra.test.ts`、`test/apyx-flash-loop-engine.test.ts`、`test/apyx-flash-loop-page.test.ts`、`test/apyx.test.ts`、`web/browser/apyx-vault-deploy.test.mjs`
+- **文档**：`docs/apyx.md`、`docs/frontend.md`（实施后回填实际验收与审查记录链接）
+
+### 19.3 失败模式与回滚方案
+
+- **回滚基线**：`v0.224.1`（`fcc191bb`）。
+- **兼容性保护**：不得向 `scripts/apyx-rollback-config.ts` 的 `FLASH_LOOP_V0206_ONLY_KEYS` 追加新键（`test/apyx.test.ts` 精确断言其 10 项剥离集合）；`v0.224.1` 的 `parsePersistedFlashLoopConfig` 已开启 `allowUnknown: true`，回滚至 `v0.224.1` 时会自动忽略 `discountLadderEnabled` 与 `discountLadder` 并回退至基础 `minDiscountPct` / `targetSafeLtvPct` / `offHoursMaxSafeLtvPct`，无需迁移数据库或重部署合约；若曾通过 Safe 调高金库 `maxLtvBps`，按需由冷钱包回调即可。
+
+### 19.4 最小必要验证清单
+
+- 类型与构建：`pnpm check`、`pnpm build:web`。
+- 定向单测：`test/apyx-flash-loop-codec.test.ts`、`test/apyx-flash-loop-infra.test.ts`、`test/apyx-flash-loop-engine.test.ts`、`test/apyx-flash-loop-page.test.ts`、`test/apyx.test.ts`。
+- 浏览器验收（`#/apyx/flash-loop`，1280 与 390 宽度，无 CSP 报错、无横向溢出）：关闭态无回归；开启阶梯 + 一键填入推荐三档 + 增删编辑与合法/非法提示 + 保存回显；金库 `maxLtvBps` 低于阶梯最高 LTV 时钳制告警与 Owner 操作台「按当前净值推荐护栏」联动（含关闭紧急低卖价保护）。
+- 独立 R3 审查与推送发布：编码与本地自测通过后执行独立 R3 审查（遵循 [docs/code-review.md](code-review.md)），闭环归零后原子推送并发布 `v0.225.0`。

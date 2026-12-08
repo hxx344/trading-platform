@@ -2909,6 +2909,12 @@ function FlashLoopOwnerConsole({
           </div>
         </dl>
 
+        {!effectiveOffline && (state.anchor.vaultMaxLtvClamped || (vs && vs.maxLtvBps < Math.round((state.config.discountLadderEnabled && state.config.discountLadder.length > 0 ? Math.max(state.config.targetSafeLtvPct, ...state.config.discountLadder.map(r => r.targetSafeLtvPct)) : state.config.targetSafeLtvPct) * 100))) ? (
+          <Callout tone="warning">
+            金库链上 <code>maxLtvBps</code>（{formatLtvBps(vs?.maxLtvBps)}）低于策略最高目标 LTV（{(state.config.discountLadderEnabled && state.config.discountLadder.length > 0 ? Math.max(state.config.targetSafeLtvPct, ...state.config.discountLadder.map(r => r.targetSafeLtvPct)) : state.config.targetSafeLtvPct).toFixed(2)}%）。如需放开高档 LTV，请展开下方「高级工具 → setGuardConfig」，点击「按当前净值推荐护栏」并由 Safe 签署。
+          </Callout>
+        ) : null}
+
         {/* 浏览器钱包连接条（无插件时提供独立只读主网 RPC 核验，守 L216） */}
         <VaultWalletConnectionBar
           variant="fl"
@@ -3715,7 +3721,7 @@ function FlashLoopOwnerConsole({
                         const refForTarget = canReuseLiveRef ? liveRef : null;
                         updateAdvDraft(prev => ({
                           ...prev,
-                          guard: recommendFlashLoopGuardDraft(refForTarget, targetMarketKey, prev.guard),
+                          guard: recommendFlashLoopGuardDraft(refForTarget, targetMarketKey, prev.guard, state.config),
                         }));
                       }}
                     >
@@ -3723,6 +3729,11 @@ function FlashLoopOwnerConsole({
                     </button>
                   </div>
                 </div>
+                {!effectiveOffline && (state.anchor.vaultMaxLtvClamped || (vs && vs.maxLtvBps < Math.round((state.config.discountLadderEnabled && state.config.discountLadder.length > 0 ? Math.max(state.config.targetSafeLtvPct, ...state.config.discountLadder.map(r => r.targetSafeLtvPct)) : state.config.targetSafeLtvPct) * 100))) ? (
+                  <Callout tone="warning">
+                    当前策略最高目标 LTV 超过金库 <code>maxLtvBps</code>（{formatLtvBps(vs?.maxLtvBps)}），点击上方「按当前净值推荐护栏」将同步推高 <code>maxLtvBps</code>（保持关闭紧急低卖价保护时仍严守 <code>emergencyLtvBps = 0</code>）。
+                  </Callout>
+                ) : null}
                 {!advGuardSelected ? (
                   <Callout tone="info">
                     请先显式载入链上护栏、选择推荐默认，或手动编辑下方全部护栏参数后再生成载荷（后端轮询绝不静默覆盖你的输入）。

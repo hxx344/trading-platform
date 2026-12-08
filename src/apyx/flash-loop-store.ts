@@ -671,7 +671,9 @@ export class ApyxFlashLoopStore {
       const t = now();
       const def: FlashLoopConfig = {
         ...DEFAULT_FLASH_LOOP_CONFIG,
+        discountLadder: DEFAULT_FLASH_LOOP_CONFIG.discountLadder.map(r => ({ ...r })),
         builderEndpoints: [...DEFAULT_FLASH_LOOP_CONFIG.builderEndpoints],
+        rpcUrls: [...DEFAULT_FLASH_LOOP_CONFIG.rpcUrls],
       };
       this.tx(() => {
         this.stmts.insertConfig.run(JSON.stringify(def), 1, t);

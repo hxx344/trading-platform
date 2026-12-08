@@ -305,6 +305,8 @@ function makeStubModule(handlers) {
       { method: 'GET', path: '/api/apyx/flash-loop/events', handle: () => ({ status: 200, body: { events: [] } }) },
       { method: 'POST', path: '/api/apyx/exec/wallet/setup', handle: async ctx => handlers.onCowSetup(await ctx.readJson()) },
       { method: 'POST', path: '/api/apyx/flash-loop/wallet/setup', handle: async ctx => handlers.onLoopSetup(await ctx.readJson()) },
+      ...(handlers.onFlashConfig ? [{ method: 'POST', path: '/api/apyx/flash-loop/config', handle: async ctx => handlers.onFlashConfig(await ctx.readJson()) }] : []),
+      ...(handlers.extraRoutes ?? []),
     ],
     fallbacks: [],
   };
@@ -818,5 +820,218 @@ describe('Apyx 一键部署与自动生成热钱包浏览器验收', () => {
     cowStateStatus = 401;
     await page.getByText('无法读取 Apyx 热钱包状态').waitFor({ timeout: 10_000 });
     assert.equal(await page.getByText(/本页内存备份与续期恢复/).count(), 0, '外部完成绑定后发生 401 不得误弹未绑定恢复卡');
+  });
+
+  test('1280×800 与 390×844 apyUSD 闪电循环贷动态折价阶梯：3 档填入、增删校验、保存重载、6800 钳制警示、推荐护栏及确认弹窗', async t => {
+    const bound = {
+      vaultAddress: '0x4444444444444444444444444444444444444444',
+      operator: '0x5555555555555555555555555555555555555555',
+      expectedOwner: COLD_OWNER,
+      expectedCodeHash: RUNTIME_HASH,
+      marketId: FLASH_LOOP_CONTRACTS.morphoApyUsdcMarketId.toLowerCase(),
+    };
+    let savedConfig = {
+      ...DEFAULT_FLASH_LOOP_CONFIG,
+      discountLadder: [],
+      builderEndpoints: [...DEFAULT_FLASH_LOOP_CONFIG.builderEndpoints],
+      rpcUrls: [...DEFAULT_FLASH_LOOP_CONFIG.rpcUrls],
+    };
+    let revision = 4;
+    const savedPayloads = [];
+    const submittedConfigs = new Map();
+
+    const buildLoopState = now => {
+      const base = makeFlashState(bound, now);
+      const maxLtvPct = savedConfig.discountLadderEnabled && savedConfig.discountLadder.length > 0
+        ? Math.max(savedConfig.targetSafeLtvPct, ...savedConfig.discountLadder.map(r => r.targetSafeLtvPct))
+        : savedConfig.targetSafeLtvPct;
+      const clamped = 6800 < Math.round(maxLtvPct * 100);
+      return {
+        ...base,
+        revision,
+        config: savedConfig,
+        wallet: {
+          ...base.wallet,
+          onchain: {
+            ...base.wallet.onchain,
+            operatorEthWei: '500000000000000000',
+            positionState: {
+              ...base.wallet.onchain.positionState,
+              loanBalance: '20000000000',
+            },
+          },
+        },
+        binance: { configured: true, account: 'fl-test-acc', symbol: 'STRCUSDT', externalConflict: null },
+        anchor: {
+          ...base.anchor,
+          discountPct: 10.5,
+          vaultMaxLtvClamped: clamped,
+          activeLadderRungIndex: savedConfig.discountLadderEnabled ? 1 : null,
+          activeLadderMinDiscountPct: savedConfig.discountLadderEnabled ? 10 : null,
+          activeLadderMaxDebtSharePct: savedConfig.discountLadderEnabled ? 80 : null,
+          activeLadderTargetSafeLtvPct: savedConfig.discountLadderEnabled ? 70 : null,
+          offHoursHoldMaxSafeLtvPct: savedConfig.discountLadderEnabled ? 68 : savedConfig.offHoursMaxSafeLtvPct,
+        },
+      };
+    };
+
+    const stub = makeStubModule({
+      getCowBound: () => null,
+      getLoopBound: () => bound,
+      onCowSetup: () => ({ status: 500, body: { error: 'unexpected' } }),
+      onLoopSetup: () => ({ status: 500, body: { error: 'unexpected' } }),
+      onFlashState: now => ({ status: 200, body: buildLoopState(now) }),
+      onFlashConfig: body => {
+        savedPayloads.push(body);
+        savedConfig = body.config;
+        revision += 1;
+        const reply = buildLoopState(Date.now());
+        if (typeof body.requestId === 'string') submittedConfigs.set(body.requestId, reply);
+        return { status: 200, body: reply };
+      },
+      extraRoutes: [
+        { method: 'GET', path: '/api/apyx/alerts', handle: () => ({ status: 200, body: { enabled: false, alerts: [] } }) },
+        { method: 'GET', path: '/api/apyx/flash-loop/history', handle: () => ({ status: 200, body: { positions: [], txs: [], hasMore: false, nextBefore: null } }) },
+        { method: 'GET', path: '/api/apyx/exec/history', handle: () => ({ status: 200, body: { positions: [], orders: [] } }) },
+      ],
+    });
+
+    const site = await serve(t, () => ({
+      moduleHttp: registerModuleHttp([stub]),
+      tradeRequests: {
+        apyx: {
+          domain: 'apyx',
+          operations: ['fl-config'],
+          writePaths: ['/api/apyx/flash-loop/config'],
+          async read(key) {
+            const found = submittedConfigs.get(key.requestId);
+            if (found) {
+              return {
+                state: 'accepted',
+                receipt: { acceptedAt: Date.now(), reference: { kind: 'apyx-fl-config', id: key.requestId } },
+                result: { state: 'available', value: found },
+              };
+            }
+            return { state: 'unknown' };
+          },
+        },
+      },
+      shell: () => ({ modules: { apyx: true }, monitor: null }),
+    }));
+
+    const consoleErrors = [];
+    const failedResponses = [];
+    const attachChecks = async pg => {
+      pg.on('console', msg => {
+        const txt = msg.text();
+        if (msg.type() === 'error' && !txt.includes('status of 404 (Not Found)')) {
+          consoleErrors.push(txt);
+        }
+      });
+      pg.on('response', res => {
+        if (res.status() >= 400 && !/\/api\/(update|read-token|host)\b/.test(res.url())) {
+          failedResponses.push(`${res.status()} ${res.url()}`);
+        }
+      });
+      await pg.route(/^https:\/\//, async route => {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ jsonrpc: '2.0', id: 1, result: '0x0' }),
+        });
+      });
+    };
+
+    // 1) 桌面端 1280×800：预置本机 binding 以启用「启动实盘」确认弹窗测试
+    const page = await openPage(t, browser, site, viewport);
+    await attachChecks(page);
+    await page.addInitScript(({ key, binding }) => {
+      try { localStorage.setItem(key, JSON.stringify(binding)); } catch {}
+    }, {
+      key: FLASH_LOOP_BINDING_STORAGE_KEY,
+      binding: {
+        vaultAddress: bound.vaultAddress,
+        owner: bound.expectedOwner,
+        operator: bound.operator,
+        expectedCodeHash: bound.expectedCodeHash,
+        marketId: bound.marketId,
+      },
+    });
+    await page.goto(`${site.origin}/#/apyx/flash-loop`);
+    await page.getByText('启用动态折价阶梯入场').waitFor({ timeout: 8_000 });
+    await checkApyxLayout(page, 'flash-loop-disabled-1280');
+
+    // 未开启时无档位行
+    assert.equal(await page.getByLabel('第 1 档最低折价(%)').count(), 0);
+
+    // 2) 开启开关 + 点击「一键填入推荐 3 档」
+    await page.getByLabel(/启用动态折价阶梯入场/).check();
+    await page.getByRole('button', { name: '一键填入推荐 3 档' }).click();
+    await page.getByLabel('第 1 档最低折价(%)').waitFor();
+    assert.equal(await page.getByLabel('第 3 档目标 LTV(%)').inputValue(), '75');
+    // 6800 < 7500 -> 战略区与实时预览立即展示硬钳制提示
+    await page.getByText(/金库链上 maxLtvBps（68\.00%）低于策略最高目标 LTV（75\.00%）/).first().waitFor();
+
+    // 3) 测试「+ 新增档位」到 4 档、填错递增触发 Callout 错误、再「移除」回 3 档
+    await page.getByRole('button', { name: '+ 新增档位' }).click();
+    await page.getByLabel('第 4 档目标 LTV(%)').waitFor();
+    await page.getByLabel('第 1 档最低折价(%)').fill('11');
+    await page.getByText(/第 2 档最低折价（10%）须严格高于上一档（11%）/).waitFor();
+    await page.getByRole('button', { name: '移除第 4 档' }).click();
+    assert.equal(await page.getByLabel('第 4 档目标 LTV(%)').count(), 0);
+    await page.getByRole('button', { name: '一键填入推荐 3 档' }).click();
+
+    // 4) 保存参数并 reload 验证持久化回显
+    await page.getByText(/阶梯配置合法（共 3 档/).waitFor();
+    const [saveRes] = await Promise.all([
+      page.waitForResponse(r => r.url().includes('/apyx/flash-loop/config') && r.request().method() === 'POST'),
+      page.getByRole('button', { name: '保存参数' }).click(),
+    ]);
+    assert.equal(saveRes.status(), 200);
+    assert.equal(savedPayloads.length, 1);
+    assert.equal(savedPayloads[0].config.discountLadderEnabled, true);
+    assert.equal(savedPayloads[0].config.discountLadder.length, 3);
+
+    await page.reload();
+    await page.getByLabel('第 3 档目标 LTV(%)').waitFor({ timeout: 8_000 });
+    assert.equal(await page.getByLabel('第 3 档目标 LTV(%)').inputValue(), '75');
+
+    // 5) 点击「启动实盘」核对确认弹窗同时包含阶梯概要与 68.00% 钳制警告，然后取消
+    await page.getByRole('button', { name: '启动实盘' }).click();
+    await page.getByText(/动态折价阶梯：已启用（R1 ≥8%→债50%\/LTV 65%/).waitFor({ timeout: 5_000 });
+    await page.getByText(/金库 maxLtvBps 钳制告警：金库链上 maxLtvBps=68\.00% 低于策略最高目标 LTV 75\.00%/).waitFor();
+    await page.getByRole('button', { name: '取消' }).click();
+
+    // 6) 展开冷钱包 Owner 操作台 → 高级 Owner 工具 → setGuardConfig → 「按当前净值推荐护栏」
+    await page.locator('summary', { hasText: '冷钱包 Owner 操作台' }).click();
+    await page.getByText(/已超过策略当前最高目标 LTV（75\.00%）|当前策略最高目标 LTV.*75\.00%/).first().waitFor();
+    const advDetails = page.locator('details.apyx-details', { hasText: '高级 Owner 工具（20 项）' }).last();
+    await advDetails.locator('> summary').click();
+    const actionSelect = advDetails.locator('.apyx-field', { hasText: '选择操作' }).locator('select');
+    await actionSelect.selectOption('setGuardConfig');
+    const maxLtvInput = advDetails.locator('.apyx-subcard .apyx-field', { hasText: 'LTV 上限（bps' }).locator('input');
+    const emergLtvInput = advDetails.locator('.apyx-subcard .apyx-field', { hasText: '紧急降杠杆触发 LTV（bps' }).locator('input');
+    const minSellInput = advDetails.locator('.apyx-subcard .apyx-field', { hasText: '静态最低卖价' }).locator('input');
+    const emergMinSellInput = advDetails.locator('.apyx-subcard .apyx-field', { hasText: '紧急降杠杆最低卖价' }).locator('input');
+    await page.getByRole('button', { name: '按当前净值推荐护栏' }).click();
+    assert.equal(await maxLtvInput.inputValue(), '7600', '阶梯最高 75% 应将推荐 maxLtvBps 同步推高至 7600');
+    assert.equal(await emergLtvInput.inputValue(), '7800');
+
+    // 关闭紧急低卖价保护（emergencyLtvBps = 0）后再推荐护栏：不得重开 emergencyLtvBps 且保持 emergencyMinSellPrice === minSellPrice
+    await emergLtvInput.fill('0');
+    await page.getByRole('button', { name: '按当前净值推荐护栏' }).click();
+    assert.equal(await emergLtvInput.inputValue(), '0');
+    assert.equal(await emergMinSellInput.inputValue(), await minSellInput.inputValue());
+    await checkApyxLayout(page, 'flash-loop-ready-1280');
+
+    // 7) 移动端 390×844：验证阶梯与 Owner 面板零溢出、零内联 style=、零控制台错
+    const mPage = await openPage(t, browser, site, mobile);
+    await attachChecks(mPage);
+    await mPage.goto(`${site.origin}/#/apyx/flash-loop`);
+    await mPage.getByLabel('第 3 档目标 LTV(%)').waitFor({ timeout: 8_000 });
+    await mPage.locator('summary', { hasText: '冷钱包 Owner 操作台' }).click();
+    await checkApyxLayout(mPage, 'flash-loop-mobile-390');
+    assert.deepEqual(failedResponses, [], `不应产生 HTTP >=400 响应：${failedResponses.join('; ')}`);
+    assert.deepEqual(consoleErrors, [], `不应产生 console error：${consoleErrors.join('; ')}`);
   });
 });

@@ -44,6 +44,7 @@ import {
   type FlashLoopVaultBinding,
 } from '../web/src/apyx-flash-loop-binding.ts';
 import {
+  applyFlashLoopDiscountLadderPresetToDraft,
   applyFlashLoopMarketPresetToDraft,
   applyFlashLoopMarketSwitchToDraft,
   buildFlAddEquityBudgetRequest,
@@ -61,10 +62,12 @@ import {
   computeRouteSlippageBps,
   computeUnlockReceiptFeeInfo,
   createIndependentSnapshotController,
+  createNextLadderRungDraft,
   CURVE_ROUTER_NG_ADDRESS,
   DEFAULT_FLASH_LOOP_GUARD_DRAFT,
   defaultFlashLoopGuardDraftForMarket,
   evaluateOwnerDeLoopOracleFloor,
+  FLASH_LOOP_DISCOUNT_LADDER_PRESETS,
   FLASH_LOOP_GUARD_UI_BOUNDS,
   recommendFlashLoopGuardDraft,
   FLASH_LOOP_OWNER_ACTIONS,
@@ -3308,4 +3311,123 @@ test('R3 Round-2 前端与冷钱包安全复审回归（循环贷金库）：own
   const kvEnd = loopPanelSrc.indexOf('</dl>', kvStart);
   assert.ok(kvStart > 0 && kvEnd > kvStart);
   assert.doesNotMatch(loopPanelSrc.slice(kvStart, kvEnd), /style=\{\{/, '金库身份网格不得使用内联 style');
+});
+
+test('动态折价阶梯入场前端 1:1 校验、推荐预设、杠杆预演、护栏推荐联动与防内联样式门禁', () => {
+  const baseDraft = flashLoopConfigToDraft(DEFAULT_FLASH_LOOP_CONFIG);
+  assert.equal(baseDraft.discountLadderEnabled, false);
+  assert.deepEqual(baseDraft.discountLadder, []);
+
+  // 1) 一键填入推荐 3 档与市场切换联动（含 1:1 后端镜像校验）
+  const usdcPresetDraft = applyFlashLoopDiscountLadderPresetToDraft(baseDraft, 'apyusd-usdc');
+  assert.equal(usdcPresetDraft.discountLadderEnabled, true);
+  assert.equal(usdcPresetDraft.discountLadder.length, 3);
+  const usdcValid = validateFlashLoopConfigDraft(usdcPresetDraft);
+  assert.equal(usdcValid.ok, true);
+  if (usdcValid.ok) {
+    assert.deepEqual(validateFlashLoopConfig(usdcValid.config), usdcValid.config);
+    assert.deepEqual(usdcValid.config.discountLadder, [...FLASH_LOOP_DISCOUNT_LADDER_PRESETS['apyusd-usdc']]);
+  }
+
+  // 未自定义时切换至 apyusd-apxusd 自动联动推荐阶梯，并下探支持 3.5%
+  const switchedToApx = applyFlashLoopMarketSwitchToDraft(usdcPresetDraft, 'apyusd-apxusd');
+  assert.equal(switchedToApx.discountLadder[0]?.minDiscountPct, '3.5');
+  assert.equal(validateFlashLoopConfigDraft(switchedToApx).ok, true);
+
+  // 新增档位 helper + 超过 5 档与递增/非递减/emergencyDeLoop 约束 1:1 拦截
+  const nextRung = createNextLadderRungDraft(usdcPresetDraft);
+  assert.equal(nextRung.minDiscountPct, '14');
+  assert.equal(validateFlashLoopConfigDraft({ ...baseDraft, discountLadderEnabled: true, discountLadder: [] }).ok, false);
+  assert.equal(
+    validateFlashLoopConfigDraft({
+      ...usdcPresetDraft,
+      discountLadder: [...usdcPresetDraft.discountLadder, nextRung, { ...nextRung, minDiscountPct: '16' }, { ...nextRung, minDiscountPct: '18' }],
+    }).ok,
+    false,
+  );
+  assert.equal(
+    validateFlashLoopConfigDraft({
+      ...usdcPresetDraft,
+      emergencyDeLoopLtvPct: '77.9',
+    }).ok,
+    false,
+  );
+  assert.equal(
+    validateFlashLoopConfigDraft({
+      ...usdcPresetDraft,
+      discountLadder: [
+        ...usdcPresetDraft.discountLadder.slice(0, 2),
+        { minDiscountPct: '12', maxDebtSharePct: '100', targetSafeLtvPct: '75', offHoursMaxSafeLtvPct: '76' },
+      ],
+    }).ok,
+    false,
+  );
+
+  // 2) previewFlashLoopLeverage 命中高档且受金库 maxLtvBps=6800 钳制时显式标出 vaultMaxLtvClamped
+  const clampedPrev = previewFlashLoopLeverage({
+    equityUsdc: 2_000,
+    targetSafeLtvPct: 65,
+    vaultMaxLtvBps: 6_800,
+    cappedCr: 0.90,
+    liveEstimatedCr: 0.90,
+    spotApyPriceUsdc: 1.15,
+    oraclePriceUsdc: 1.32,
+    morphoAvailableUsdc: 500_000,
+    morphoLiquidityBufferPct: 85,
+    minMorphoAvailableUsdc: 100_000,
+    currentDebtUsdc: 0,
+    maxTotalDebtUsdc: 50_000,
+    discountLadderEnabled: true,
+    discountLadder: FLASH_LOOP_DISCOUNT_LADDER_PRESETS['apyusd-usdc'],
+    currentDiscountPct: 12.5,
+    offHours: false,
+  });
+  assert.equal(clampedPrev.valid, true);
+  assert.equal(clampedPrev.activeLadderRungIndex, 2);
+  assert.equal(clampedPrev.activeMaxDebtSharePct, 100);
+  assert.equal(clampedPrev.vaultMaxLtvClamped, true);
+  assert.equal(clampedPrev.targetOracleLtvCapBps, 6_800);
+  assert.equal(clampedPrev.cappedBy, 'vault_ltv');
+
+  // 3) recommendFlashLoopGuardDraft 联动最高目标 LTV（含开启/关闭紧急低卖价保护）
+  if (usdcValid.ok) {
+    const recWithFloor = recommendFlashLoopGuardDraft(1.3407, 'apyusd-usdc', DEFAULT_FLASH_LOOP_GUARD_DRAFT, usdcValid.config);
+    assert.equal(recWithFloor.maxLtvBps, '7600');
+    assert.equal(recWithFloor.emergencyLtvBps, '7800');
+    assert.equal(validateFlashLoopGuardDraft(recWithFloor, MORPHO_APY_USDC_LLTV_18, 6, { referencePrice: 1.3407 }).ok, true);
+
+    const disabledFloorBase = { ...DEFAULT_FLASH_LOOP_GUARD_DRAFT, emergencyMinSellPrice: '1.28', emergencyLtvBps: '0' };
+    const recNoFloor = recommendFlashLoopGuardDraft(1.3407, 'apyusd-usdc', disabledFloorBase, usdcValid.config);
+    assert.equal(recNoFloor.maxLtvBps, '7600');
+    assert.equal(recNoFloor.emergencyLtvBps, '0');
+    assert.equal(recNoFloor.emergencyMinSellPrice, recNoFloor.minSellPrice);
+    assert.equal(validateFlashLoopGuardDraft(recNoFloor, MORPHO_APY_USDC_LLTV_18, 6, { referencePrice: 1.3407 }).ok, true);
+  }
+
+  // 4) flashLoopLiveStartConfirmText 与 normalizeOfflineFlashState
+  const ready = makeReadyState();
+  if (usdcValid.ok) {
+    const confirmText = flashLoopLiveStartConfirmText({
+      ...ready,
+      config: usdcValid.config,
+      anchor: { ...ready.anchor, vaultMaxLtvClamped: true },
+    });
+    assert.match(confirmText, /动态折价阶梯：已启用/);
+    assert.match(confirmText, /金库 maxLtvBps 钳制告警/);
+  }
+  const normOffline = normalizeOfflineFlashState(
+    { ...ready, anchor: { ...ready.anchor, vaultMaxLtvClamped: true, activeLadderRungIndex: 2 } },
+    { vaultAddress: VAULT_ADDR, owner: OWNER_ADDR, operator: OP_ADDR, expectedCodeHash: MOCK_CODE_HASH, marketId: MARKET_ID },
+  );
+  assert.equal(normOffline.anchor.vaultMaxLtvClamped, false);
+  assert.equal(normOffline.anchor.activeLadderRungIndex, null);
+
+  // 5) 静态防线：ApyxFlashLoopTab 与 ApyxLoopVaultPanel 透传 strategyConfig、显示告警且零内联 style=
+  const flTabSrc = readFileSync(join(process.cwd(), 'web/src/ApyxFlashLoopTab.tsx'), 'utf8');
+  const flPanelSrc = readFileSync(join(process.cwd(), 'web/src/ApyxLoopVaultPanel.tsx'), 'utf8');
+  assert.match(flTabSrc, /applyFlashLoopDiscountLadderPresetToDraft/);
+  assert.match(flTabSrc, /state\.anchor\.vaultMaxLtvClamped/);
+  assert.doesNotMatch(flTabSrc, /style=\{\{/, 'ApyxFlashLoopTab 不得使用内联 style');
+  assert.match(flPanelSrc, /recommendFlashLoopGuardDraft\(refForTarget,\s*targetMarketKey,\s*prev\.guard,\s*state\.config\)/);
+  assert.match(flPanelSrc, /state\.anchor\.vaultMaxLtvClamped/);
 });

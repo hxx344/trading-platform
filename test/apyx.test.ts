@@ -1979,6 +1979,14 @@ test('P1 #5：持久化配置忽略未知键、API 严格拒收未知键，且 s
     /未知配置字段/,
   );
 
+  // 兼容旧版（v0.224.x）忽略未知字段读取 v0.225.0 阶梯配置，且 v0.225.0 无损读取缺少阶梯键的旧配置
+  const upgradedFromV224: Record<string, unknown> = { ...DEFAULT_FLASH_LOOP_CONFIG };
+  delete upgradedFromV224.discountLadderEnabled;
+  delete upgradedFromV224.discountLadder;
+  const parsedOld = parsePersistedFlashLoopConfig(upgradedFromV224);
+  assert.equal(parsedOld.discountLadderEnabled, false);
+  assert.deepEqual(parsedOld.discountLadder, []);
+
   // 2) 构造真实 v0.206.0 SQLite 库，验证 dry-run、剥离、备份、幂等与 L063 安全检查
   const dir = mkdtempSync(join(tmpdir(), 'apyx-rollback-cli-'));
   const backupDir = join(dir, 'backups');
@@ -1986,7 +1994,7 @@ test('P1 #5：持久化配置忽略未知键、API 严格拒收未知键，且 s
     const flPath = join(dir, 'apyx-flash-loop.sqlite');
     const flDb = new DatabaseSync(flPath);
     flDb.exec('PRAGMA journal_mode=WAL; CREATE TABLE fl_config (id INTEGER PRIMARY KEY CHECK (id = 1), config_json TEXT NOT NULL, revision INTEGER NOT NULL, updated_at INTEGER NOT NULL);');
-    const v206FlConfig = {
+    const v206FlConfig: Record<string, unknown> = {
       ...DEFAULT_FLASH_LOOP_CONFIG,
       enabled: true,
       minDiscountPct: 11.5,
@@ -1994,6 +2002,9 @@ test('P1 #5：持久化配置忽略未知键、API 严格拒收未知键，且 s
       marketKey: 'apyusd-apxusd',
       builderEndpoints: Array.from({ length: 10 }, (_, i) => `https://builder-${i + 1}.example.com`),
     };
+    delete v206FlConfig.discountLadderEnabled;
+    delete v206FlConfig.discountLadder;
+    assert.equal(FLASH_LOOP_V0206_ONLY_KEYS.length, 10);
     flDb.prepare('INSERT INTO fl_config (id, config_json, revision, updated_at) VALUES (1, ?, 3, ?)').run(JSON.stringify(v206FlConfig), 1_775_700_000_000);
     flDb.close();
 

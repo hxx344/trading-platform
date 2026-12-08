@@ -108,11 +108,13 @@ import {
   MORPHO_APY_USDC_LLTV_BPS,
   parseFlashLoopRuntimeIntent,
   planFlashLoopSizing,
+  resolveFlashLoopEntryPolicy,
   sanitizeEndpointLabel,
   sanitizeFlashLoopError,
   validateFlashLoopConfig,
   type ApyxAutoResumeView,
   type FlashLoopConfig,
+  type FlashLoopEntryPolicy,
   type FlashLoopMarketKey,
   type FlashLoopMode,
   type FlashLoopRouterMode,
@@ -443,6 +445,12 @@ export interface FlashLoopStateView {
     realAnchorLtvCapBps: number | null;
     projectedLtvPct?: number | null;
     oracleSkewDetected?: boolean;
+    vaultMaxLtvClamped?: boolean;
+    activeLadderRungIndex?: number | null;
+    activeLadderMinDiscountPct?: number | null;
+    activeLadderMaxDebtSharePct?: number | null;
+    activeLadderTargetSafeLtvPct?: number | null;
+    offHoursHoldMaxSafeLtvPct?: number | null;
   };
   latestQuote: FlashLoopQuoteSnapshot | null;
   activePositions: FlashLoopPositionRecord[];
@@ -4035,7 +4043,7 @@ export class ApyxFlashLoopEngine {
       const strc = await this.sampleStrcPrice(snap, this.ioStopCtrl.signal);
       if (this.controlEpoch !== tickEpoch || this.status !== 'running' || this.ioStopCtrl.signal.aborted) return;
       const ctx = this.deriveMarketContext(snap, strc.price);
-      const gate = this.checkOpenSafetyGates(snap, strc.fresh, ctx, t, { checkOpportunity: false });
+      const gate = this.checkOpenSafetyGates(snap, strc.fresh, ctx, t, { checkOpportunity: false, forMevShare: true });
       if (!gate.ok) {
         // P1 #8：MEV-Share hint 路径必须尊重安全门禁的熔断结果（如 cr_step_drop / apy_vault_rate_drawdown / apx_supply_spike / vault_paused）
         if (gate.halt) {
@@ -4046,7 +4054,12 @@ export class ApyxFlashLoopEngine {
         return;
       }
       // 仅在折价已接近触发区或同块大额 swap hint 时尝试同块 Backrun（canRevert=false 零失败 Gas）
-      if (ctx.discountPct !== null && ctx.discountPct < this.configState.config.minDiscountPct - 2) return;
+      const hintPolicy = resolveFlashLoopEntryPolicy(
+        { ...this.configState.config, offHoursMaxSafeLtvPct: this.configState.config.offHoursMaxSafeLtvPct ?? DEFAULT_OFF_HOURS_MAX_SAFE_LTV_PCT },
+        ctx.discountPct,
+        { requiresStrcHedge: ctx.marketMeta.requiresStrcHedge, offHours: ctx.offHours },
+      );
+      if (ctx.discountPct !== null && ctx.discountPct < hintPolicy.entryMinDiscountPct - 2) return;
       const baseBlock = this.lastBlockNumber ?? this.onchainStatus?.blockNumber ?? snap.blockNumber ?? 0;
       if (baseBlock <= 0) return;
       await this.executeOpenLoop({
@@ -4777,6 +4790,12 @@ export class ApyxFlashLoopEngine {
     apyNavDiscountPct: number | null;
     apyNavExitCrRatioPct: number | null;
     realAnchorLtvCapBps: number | null;
+    vaultMaxLtvClamped: boolean;
+    activeLadderRungIndex: number | null;
+    activeLadderMinDiscountPct: number | null;
+    activeLadderMaxDebtSharePct: number | null;
+    activeLadderTargetSafeLtvPct: number | null;
+    offHoursHoldMaxSafeLtvPct: number;
     currentLtvPct: number | null;
     projectedLtvPct: number | null;
     accruedDebtRaw: bigint | null;
@@ -4939,15 +4958,24 @@ export class ApyxFlashLoopEngine {
     const discountPct = apyNavDiscountPct ?? legacyApxDiscountPct;
 
     const vaultMaxLtvBps = vs ? vs.maxLtvBps : marketMeta.lltvBps - 400;
-    // P0 #2：休市期间开仓安全 LTV 上限同步收紧至 offHoursMaxSafeLtvPct，防止降杠杆后立即重开回高 LTV 陷入死循环
-    const offHoursSafeLtvPct = cfg.offHoursMaxSafeLtvPct ?? DEFAULT_OFF_HOURS_MAX_SAFE_LTV_PCT;
-    const effectiveTargetSafeLtvPct = marketMeta.requiresStrcHedge && offHours
-      ? Math.min(cfg.targetSafeLtvPct, offHoursSafeLtvPct)
-      : cfg.targetSafeLtvPct;
+    const cfgMaxDebtRaw = scaleToLoanRaw(cfg.maxTotalDebtUsdc) ?? 0n;
+    const baseMaxDebtRaw = vs ? (vs.maxTotalDebt < cfgMaxDebtRaw ? vs.maxTotalDebt : cfgMaxDebtRaw) : cfgMaxDebtRaw;
+    const entryPolicy = resolveFlashLoopEntryPolicy(
+      { ...cfg, offHoursMaxSafeLtvPct: cfg.offHoursMaxSafeLtvPct ?? DEFAULT_OFF_HOURS_MAX_SAFE_LTV_PCT },
+      discountPct,
+      {
+        requiresStrcHedge: marketMeta.requiresStrcHedge,
+        offHours,
+        baseMaxDebtRaw,
+        vaultMaxLtvBps,
+        hasOnchainVaultState: Boolean(vs),
+      },
+    );
+    // P0 #2：休市期间开仓安全 LTV 上限同步收紧至 offHoursOpenMaxSafeLtvPct，防止降杠杆后立即重开回高 LTV 陷入死循环
     const realAnchorLtvCapBps = !marketMeta.requiresStrcHedge
-      ? Math.min(Math.round(cfg.targetSafeLtvPct * 100), vaultMaxLtvBps)
+      ? entryPolicy.clampedTargetSafeLtvBps
       : (cappedCr !== null && effectiveAnchorCr !== null
-        ? computeRealAnchorLtvCapBps(Math.round(effectiveTargetSafeLtvPct * 100), cappedCr, effectiveAnchorCr, vaultMaxLtvBps)
+        ? computeRealAnchorLtvCapBps(entryPolicy.effectiveTargetSafeLtvBps, cappedCr, effectiveAnchorCr, vaultMaxLtvBps)
         : null);
 
     const inlineBorrowApy = oc?.inlineBorrowApyPct !== null && oc?.inlineBorrowApyPct !== undefined && Number.isFinite(oc.inlineBorrowApyPct)
@@ -5043,6 +5071,12 @@ export class ApyxFlashLoopEngine {
       apyNavDiscountPct,
       apyNavExitCrRatioPct,
       realAnchorLtvCapBps,
+      vaultMaxLtvClamped: entryPolicy.vaultMaxLtvClamped,
+      activeLadderRungIndex: entryPolicy.matchedRungIndex,
+      activeLadderMinDiscountPct: entryPolicy.matchedRung?.minDiscountPct ?? null,
+      activeLadderMaxDebtSharePct: entryPolicy.matchedRung?.maxDebtSharePct ?? null,
+      activeLadderTargetSafeLtvPct: entryPolicy.matchedRung?.targetSafeLtvPct ?? null,
+      offHoursHoldMaxSafeLtvPct: entryPolicy.offHoursHoldMaxSafeLtvPct,
       currentLtvPct,
       projectedLtvPct,
       accruedDebtRaw,
@@ -5255,9 +5289,38 @@ export class ApyxFlashLoopEngine {
     strcFresh: boolean,
     ctx: ReturnType<ApyxFlashLoopEngine['deriveMarketContext']>,
     nowMs: number,
-    options: { checkOpportunity: boolean },
+    options: { checkOpportunity: boolean; forMevShare?: boolean },
   ): { ok: true } | { ok: false; code: string; message: string; halt?: boolean; haltKind?: FlashLoopHaltKind; silent?: boolean } {
     const cfg = this.configState.config;
+    const normalizedCfg: FlashLoopConfig = {
+      ...cfg,
+      offHoursMaxSafeLtvPct: cfg.offHoursMaxSafeLtvPct ?? DEFAULT_OFF_HOURS_MAX_SAFE_LTV_PCT,
+    };
+    const oc = this.onchainStatus;
+    const ps = oc?.positionState ?? null;
+    const vs = oc?.vaultState ?? null;
+    const loanDec = ctx.marketMeta.loanDecimals;
+    const toLoanRaw = (amount: number): bigint => {
+      const u6 = BigInt(Math.max(0, Math.round(amount * 1e6)));
+      return loanDec >= 6 ? u6 * (10n ** BigInt(loanDec - 6)) : u6 / (10n ** BigInt(6 - loanDec));
+    };
+    const cfgMaxDebtRaw = toLoanRaw(cfg.maxTotalDebtUsdc);
+    const baseMaxDebtRaw = vs ? (vs.maxTotalDebt < cfgMaxDebtRaw ? vs.maxTotalDebt : cfgMaxDebtRaw) : cfgMaxDebtRaw;
+    const forceMevRung0 = Boolean(
+      options.forMevShare
+      && normalizedCfg.discountLadderEnabled
+      && normalizedCfg.discountLadder.length > 0
+      && (ctx.discountPct === null || ctx.discountPct < normalizedCfg.discountLadder[0]!.minDiscountPct),
+    );
+    const policy = resolveFlashLoopEntryPolicy(normalizedCfg, ctx.discountPct, {
+      requiresStrcHedge: ctx.marketMeta.requiresStrcHedge,
+      offHours: ctx.offHours,
+      baseMaxDebtRaw,
+      vaultMaxLtvBps: vs ? vs.maxLtvBps : ctx.marketMeta.lltvBps - 400,
+      hasOnchainVaultState: Boolean(vs),
+      ...(forceMevRung0 ? { forceRungIndex: 0 } : {}),
+    });
+
     if (this.store.listPendingExecTxs(this.mode, this.vaultAddress(), this.operatorAddress()).length > 0) {
       return { ok: false, code: 'tx_pending', message: '已有在途循环贷链上交易尚未结清', silent: true };
     }
@@ -5300,7 +5363,7 @@ export class ApyxFlashLoopEngine {
         return { ok: false, code: 'cooldown', message: '冷却中', silent: true };
       }
       // 大脱锚快速窗口：折价深度超过触发线 +3% 时允许 12s（1 块）短冷却，其余沿用 cooldownSec
-      const isDeepDepeg = ctx.discountPct !== null && ctx.discountPct >= cfg.minDiscountPct + DEEP_DEPEG_EXTRA_DISCOUNT_PCT;
+      const isDeepDepeg = ctx.discountPct !== null && ctx.discountPct >= policy.entryMinDiscountPct + DEEP_DEPEG_EXTRA_DISCOUNT_PCT;
       const effectiveCooldownMs = Math.min(cfg.cooldownSec, isDeepDepeg ? DEEP_DEPEG_COOLDOWN_SEC : cfg.cooldownSec) * 1000;
       if (this.lastExecAt > 0 && nowMs - this.lastExecAt < effectiveCooldownMs) {
         return { ok: false, code: 'cooldown', message: '冷却中', silent: true };
@@ -5323,8 +5386,8 @@ export class ApyxFlashLoopEngine {
       if (ctx.liveEstimatedCr === null || !Number.isFinite(ctx.liveEstimatedCr)) {
         return { ok: false, code: 'live_anchor_missing', message: '缺少 STRC 实时折算理论 CR 锚（liveEstimatedCr 缺失，fail-closed），暂停新开仓' };
       }
-      // P0 #2：休市期间若当前投影 LTV 已触及或超出休市安全上限，禁止继续开新杠杆仓
-      const offHoursSafeLtvPct = cfg.offHoursMaxSafeLtvPct ?? DEFAULT_OFF_HOURS_MAX_SAFE_LTV_PCT;
+      // P0 #2：休市期间若当前投影 LTV 已触及或超出开仓口径休市安全上限，禁止继续开新杠杆仓
+      const offHoursSafeLtvPct = policy.offHoursOpenMaxSafeLtvPct;
       if (ctx.offHours && ctx.projectedLtvPct !== null && ctx.projectedLtvPct >= offHoursSafeLtvPct) {
         return {
           ok: false,
@@ -5360,7 +5423,7 @@ export class ApyxFlashLoopEngine {
       }
     }
 
-    if (options.checkOpportunity && ctx.discountPct < cfg.minDiscountPct) {
+    if (options.checkOpportunity && ctx.discountPct < policy.entryMinDiscountPct) {
       return { ok: false, code: 'discount_below_min', message: '当前折价未达开仓阈值', silent: true };
     }
 
@@ -5471,6 +5534,18 @@ export class ApyxFlashLoopEngine {
         }
       }
     }
+
+    if (policy.ladderActive && policy.matchedRung !== null && policy.rungMaxTotalDebtRaw !== null) {
+      const vaultCurrentDebtRaw = this.mode === 'live' && ps ? ps.debt : this.sumObserveDebt6();
+      if (vaultCurrentDebtRaw >= policy.rungMaxTotalDebtRaw) {
+        return {
+          ok: false,
+          code: 'ladder_rung_cap_reached',
+          message: `已达当前折价档位（#${policy.matchedRungIndex! + 1}，≥${policy.matchedRung.minDiscountPct}%）累计负债上限 ${scaleBigInt(policy.rungMaxTotalDebtRaw, loanDec, 2)} ${ctx.marketMeta.loanSymbol}`,
+          silent: true,
+        };
+      }
+    }
     return { ok: true };
   }
 
@@ -5506,7 +5581,12 @@ export class ApyxFlashLoopEngine {
 
     const currentLtvPct = ctx.currentLtvPct;
     const projectedLtvPct = ctx.projectedLtvPct;
-    const offHoursSafeLtvPct = cfg.offHoursMaxSafeLtvPct ?? DEFAULT_OFF_HOURS_MAX_SAFE_LTV_PCT;
+    const holdPolicy = resolveFlashLoopEntryPolicy(
+      { ...cfg, offHoursMaxSafeLtvPct: cfg.offHoursMaxSafeLtvPct ?? DEFAULT_OFF_HOURS_MAX_SAFE_LTV_PCT },
+      ctx.discountPct,
+      { requiresStrcHedge: ctx.marketMeta.requiresStrcHedge, offHours: ctx.offHours },
+    );
+    const offHoursSafeLtvPct = holdPolicy.offHoursHoldMaxSafeLtvPct;
     const exitMaxBorrowApyPct = cfg.exitMaxBorrowApyPct ?? DEFAULT_EXIT_MAX_BORROW_APY_PCT;
 
     const emergencyByLtv = currentLtvPct !== null && currentLtvPct >= cfg.emergencyDeLoopLtvPct;
@@ -6043,7 +6123,12 @@ export class ApyxFlashLoopEngine {
       if (accruedHf < hf) hf = accruedHf;
     }
     const projectedLtvPct = ctx.projectedLtvPct;
-    const offHoursSafe = cfg.offHoursMaxSafeLtvPct ?? DEFAULT_OFF_HOURS_MAX_SAFE_LTV_PCT;
+    const holdPolicy = resolveFlashLoopEntryPolicy(
+      { ...cfg, offHoursMaxSafeLtvPct: cfg.offHoursMaxSafeLtvPct ?? DEFAULT_OFF_HOURS_MAX_SAFE_LTV_PCT },
+      ctx.discountPct,
+      { requiresStrcHedge: ctx.marketMeta.requiresStrcHedge, offHours: ctx.offHours },
+    );
+    const offHoursSafe = holdPolicy.offHoursHoldMaxSafeLtvPct;
 
     const needsAction = ltvPct >= cfg.emergencyDeLoopLtvPct
       || hf < 1.08
@@ -6212,12 +6297,52 @@ export class ApyxFlashLoopEngine {
         : 0n;
 
       // Phase 1 S3：若具备同块 Curve 池数学参数与 Morpho 供给/借款总额且为自动开仓，优先调用 <1ms Net EV 全局最优 (E*, F*) 求解器
-      // P0 #2：美股休市期间将开仓安全 LTV 上限同步收紧至 offHoursMaxSafeLtvPct，防止降杠杆后立即重开回高 LTV
-      const offHoursSafeLtvPct = cfg.offHoursMaxSafeLtvPct ?? DEFAULT_OFF_HOURS_MAX_SAFE_LTV_PCT;
-      const effectiveTargetSafeLtvPct = marketMeta.requiresStrcHedge && ctx.offHours
-        ? Math.min(cfg.targetSafeLtvPct, offHoursSafeLtvPct)
-        : cfg.targetSafeLtvPct;
-      const effectiveTargetSafeLtvBps = Math.round(effectiveTargetSafeLtvPct * 100);
+      // P0 #2：美股休市期间将开仓安全 LTV 上限同步收紧至 offHoursOpenMaxSafeLtvPct，防止降杠杆后立即重开回高 LTV
+      const normalizedCfg: FlashLoopConfig = {
+        ...cfg,
+        offHoursMaxSafeLtvPct: cfg.offHoursMaxSafeLtvPct ?? DEFAULT_OFF_HOURS_MAX_SAFE_LTV_PCT,
+      };
+      const basePolicy = resolveFlashLoopEntryPolicy(normalizedCfg, ctx.discountPct, {
+        requiresStrcHedge: marketMeta.requiresStrcHedge,
+        offHours: ctx.offHours,
+        baseMaxDebtRaw: vaultMaxDebt6,
+        vaultMaxLtvBps,
+        hasOnchainVaultState: Boolean(vs),
+      });
+
+      const attemptPolicies: FlashLoopEntryPolicy[] = [];
+      if (!basePolicy.ladderActive || manual) {
+        // 未启用阶梯、或 manualTrigger 命中档位沿用/未达首档平滑回退基础配置
+        attemptPolicies.push(basePolicy);
+      } else if (mevShareHint && basePolicy.matchedRungIndex === null) {
+        // MEV-Share Backrun 预瞄区按 Rung 0 规划（链上 effectiveMinColOut 仍锁 >= Rung 0）
+        attemptPolicies.push(
+          resolveFlashLoopEntryPolicy(normalizedCfg, ctx.discountPct, {
+            requiresStrcHedge: marketMeta.requiresStrcHedge,
+            offHours: ctx.offHours,
+            baseMaxDebtRaw: vaultMaxDebt6,
+            vaultMaxLtvBps,
+            hasOnchainVaultState: Boolean(vs),
+            forceRungIndex: 0,
+          }),
+        );
+      } else if (basePolicy.matchedRungIndex !== null) {
+        for (let idx = basePolicy.matchedRungIndex; idx >= 0; idx--) {
+          attemptPolicies.push(
+            resolveFlashLoopEntryPolicy(normalizedCfg, ctx.discountPct, {
+              requiresStrcHedge: marketMeta.requiresStrcHedge,
+              offHours: ctx.offHours,
+              baseMaxDebtRaw: vaultMaxDebt6,
+              vaultMaxLtvBps,
+              hasOnchainVaultState: Boolean(vs),
+              forceRungIndex: idx,
+            }),
+          );
+        }
+      } else {
+        this.lastError = `当前折价 ${ctx.discountPct?.toFixed(2) ?? '-'}% 未达到动态折价阶梯首档触发线 ${basePolicy.entryMinDiscountPct}%`;
+        throw new ContractError(409, 'sizing_rejected', this.lastError);
+      }
 
       // P2：严格执行 min(页面单笔自有本金上限, 金库余额, 链上 maxEquityPerTx, 剩余本金预算)，页面上限真实生效
       let maxEquityRaw = equityUsdc6;
@@ -6227,261 +6352,356 @@ export class ApyxFlashLoopEngine {
         if (vs.remainingEquityBudget < maxEquityRaw) maxEquityRaw = vs.remainingEquityBudget;
       }
 
-      let sizing: FlashLoopSizingPlan;
-      let evGrossEdgeUsd: number | undefined;
-      if (
-        !manual
-        && localPools
-        && ctx.totalSupplyRaw !== null
-        && ctx.totalBorrowRaw !== null
-        && ctx.totalSupplyRaw > 0n
-        && ctx.borrowApy !== null
-      ) {
-        const estGasUsd = (Number(550_000n * (baseFeeWei + staticTipWei)) / 1e18) * ethPriceUsd;
-        const maxBribeUsd = maxBribeWeiCap > 0n ? (Number(maxBribeWeiCap) / 1e18) * ethPriceUsd : 0;
-        const evPlan = solveOptimalFlashLoopSize({
-          marketKey: marketMeta.marketKey,
-          preferredEquityLoanRaw: maxEquityRaw,
-          maxEquityLoanRaw: maxEquityRaw,
-          pools: localPools,
-          effectiveAnchorCr: ctx.effectiveAnchorCr,
-          cappedCr: ctx.cappedCr,
-          morphoOraclePrice: ctx.oraclePrice24,
-          targetSafeLtvBps: effectiveTargetSafeLtvBps,
-          vaultMaxLtvBps,
-          vaultCurrentDebtLoanRaw: vaultCurrentDebt6,
-          vaultMaxTotalDebtLoanRaw: vaultMaxDebt6,
-          morphoAvailableLoanRaw: ctx.availableUsdc6,
-          minMorphoAvailableLoanRaw: toLoanRaw(cfg.minMorphoAvailableUsdc),
-          morphoLiquidityBufferPct: cfg.morphoLiquidityBufferPct,
-          morphoTotalSupplyLoanRaw: ctx.totalSupplyRaw,
-          morphoTotalBorrowLoanRaw: ctx.totalBorrowRaw,
-          currentBorrowApyPct: ctx.borrowApy * 100,
-          // P1-13：MEV-Share Backrun 模式下 pending 目标交易尚未上链，预规划折价门槛放宽至 max(0.5, minDiscountPct - 2)，链上仍由抬高的 effectiveMinColOut 守底线
-          minDiscountPct: mevShareHint ? Math.max(0.5, cfg.minDiscountPct - 2) : cfg.minDiscountPct,
-          maxDiscountPct: cfg.maxDiscountPct ?? DEFAULT_MAX_DISCOUNT_PCT,
-          targetExitCrRatioPct: cfg.targetExitCrRatioPct,
-          maxSlippageBps: cfg.maxSlippageBps,
-          maxDebtIncreasePerTxLoanRaw: vs?.maxDebtIncreasePerTx,
-          ...(ctx.morphoSingletonLoanBalanceRaw !== null ? { morphoSingletonLoanBalanceRaw: ctx.morphoSingletonLoanBalanceRaw } : {}),
-          gasCostUsd: estGasUsd,
-          loanTokenPriceUsd,
-          hedgeEnabled: this.hedgeActiveForCurrentConfig(),
-          hedgeRatio: cfg.hedgeRatio,
-          strcFundingAnnualizedPct: params.snap.strc.fundingAnnualized !== null ? params.snap.strc.fundingAnnualized * 100 : 0,
-          maxBribeUsd,
-        });
-        if (!evPlan.ok) {
-          this.lastError = evPlan.reason ?? 'Net EV 最优仓位求解未通过';
-          throw new ContractError(409, 'sizing_rejected', this.lastError);
-        }
-        evGrossEdgeUsd = evPlan.grossEdgeUsd;
-        const projDebt = vaultCurrentDebt6 + evPlan.flashAmountLoanRaw;
-        const projCol = vaultCurrentCol18 + evPlan.estimatedColOut18;
-        const maxAtLltv = maxBorrowForCollateralExact(projCol, ctx.oraclePrice24, marketMeta.lltvBps);
-        const projHf = projDebt > 0n ? Number((maxAtLltv * 10_000n) / projDebt) / 10_000 : null;
-        sizing = {
-          ok: true,
-          equityUsdc6: evPlan.equityLoanRaw,
-          flashAmountUsdc6: evPlan.flashAmountLoanRaw,
-          totalUsdc6: evPlan.totalLoanRaw,
-          estimatedApyOut18: evPlan.estimatedColOut18,
-          effectiveOracleLtvBps: evPlan.effectiveOracleLtvBps,
-          targetOracleLtvCapBps: evPlan.targetOracleLtvCapBps,
-          projectedDebtUsdc6: projDebt,
-          projectedHf: projHf,
-          postUtilizationBps: evPlan.postUtilizationBps,
-          cappedBy: 'none',
-          reason: null,
-        };
-      } else {
-        // 预留 maxSlippageBps 滑点裕度，使 planFlashLoopSizing 规划的 F 在最坏 minOut 下即满足 targetOracleLtvCapBps，
-        // 避免报价后因 minOut 略低于估算而试图突破用户页面 equityPerTradeUsdc 上限（与 solveOptimalFlashLoopSize 对齐）
-        const slipAdjustedTargetLtvBps = Math.max(
-          100,
-          Math.floor((effectiveTargetSafeLtvBps * (10_000 - Math.max(0, Math.min(2_000, cfg.maxSlippageBps)))) / 10_000) - 1,
-        );
-        const trueTargetOracleLtvCapBps = marketMeta.marketKey === 'apyusd-apxusd'
-          ? Math.min(effectiveTargetSafeLtvBps, vaultMaxLtvBps)
-          : computeRealAnchorLtvCapBps(
-            effectiveTargetSafeLtvBps,
-            ctx.cappedCr,
-            ctx.effectiveAnchorCr,
-            vaultMaxLtvBps,
-          );
-        sizing = planFlashLoopSizing({
-          equityUsdc6: maxEquityRaw,
-          effectiveAnchorCr: ctx.effectiveAnchorCr,
-          cappedCr: ctx.cappedCr,
-          vaultRate18: ctx.vaultRate18,
-          morphoOraclePrice24: ctx.oraclePrice24,
-          spotApyPriceUsdc: ctx.apySpotBuyPrice,
-          targetSafeLtvBps: slipAdjustedTargetLtvBps,
-          vaultMaxLtvBps,
-          vaultCurrentDebtUsdc6: vaultCurrentDebt6,
-          vaultMaxTotalDebtUsdc6: vaultMaxDebt6,
-          morphoAvailableUsdc6: ctx.availableUsdc6,
-          morphoLiquidityBufferPct: cfg.morphoLiquidityBufferPct,
-          minMorphoAvailableUsdc6: toLoanRaw(cfg.minMorphoAvailableUsdc),
-          vaultCurrentCollateralApy18: vaultCurrentCol18,
-          lltvBps: marketMeta.lltvBps,
-          maxDiscountPct: manual ? undefined : (cfg.maxDiscountPct ?? DEFAULT_MAX_DISCOUNT_PCT),
-          loanDecimals: loanDec,
-          ...(ctx.totalSupplyRaw !== null && ctx.totalBorrowRaw !== null && ctx.totalSupplyRaw > 0n
-            ? { morphoTotalSupplyUsdc6: ctx.totalSupplyRaw, morphoTotalBorrowUsdc6: ctx.totalBorrowRaw }
-            : {}),
-          ...(vs?.maxDebtIncreasePerTx !== undefined ? { maxDebtIncreasePerTxUsdc6: vs.maxDebtIncreasePerTx } : {}),
-          ...(ctx.morphoSingletonLoanBalanceRaw !== null ? { morphoSingletonLoanBalanceRaw: ctx.morphoSingletonLoanBalanceRaw } : {}),
-        });
-        if (sizing.ok && trueTargetOracleLtvCapBps > 0) {
-          sizing = { ...sizing, targetOracleLtvCapBps: trueTargetOracleLtvCapBps };
-        }
-      }
-
-      if (!sizing.ok) {
-        this.lastError = sizing.reason ?? '循环贷动态缩量规划未通过';
-        throw new ContractError(409, 'sizing_rejected', this.lastError);
-      }
-
-      let finalEquityRaw = sizing.equityUsdc6;
-      let finalFlashRaw = sizing.flashAmountUsdc6;
-      const totalLoanRaw = finalEquityRaw + finalFlashRaw;
-
       const vaultAddr = this.vaultAddress() ?? PREVIEW_DUMMY_VAULT;
       const opAddr = this.operatorAddress() ?? PREVIEW_DUMMY_OPERATOR;
       const rpc = this.createExecutionRpc(this.wallet, signal);
+      const effectiveMaxDiscountPct = manual ? 94 : (cfg.maxDiscountPct ?? DEFAULT_MAX_DISCOUNT_PCT);
 
-      const feePreview = computeDynamicFeePlan({
-        urgency: 'open_competitive',
-        dynamicEnabled: cfg.dynamicPriorityFee === true,
-        staticPriorityFeeWei: staticTipWei,
-        baseFeePerGasWei: baseFeeWei,
-        estimatedGas: 550_000n,
-        ethPriceUsd,
-        maxGasWeiCap,
-        grossEdgeUsd: evGrossEdgeUsd ?? ((Number(totalLoanRaw) / (10 ** loanDec)) * loanTokenPriceUsd * Math.max(0, (ctx.discountPct ?? 0) / 100)),
-        discountPct: ctx.discountPct ?? cfg.minDiscountPct,
-        maxBribeWeiCap,
-        useCoinbaseBribe: maxBribeWeiCap > 0n,
-      });
-      const clampedOpenTipWei = clampPriorityFeeForCap(feePreview.priorityFeeWei, baseFeeWei, maxGasWeiCap);
+      let chosenPolicy: FlashLoopEntryPolicy = attemptPolicies[0]!;
+      let sizing!: FlashLoopSizingPlan;
+      let evGrossEdgeUsd: number | undefined;
+      let finalEquityRaw = 0n;
+      let finalFlashRaw = 0n;
+      let totalLoanRaw = 0n;
+      let selected!: FlashLoopRouteCandidate;
+      let selectedRouterAddress = '';
+      let effectiveMinColOut = 0n;
+      let lastStepDownReason: string | null = null;
+      let observedSpotApyPriceUsdc = ctx.apySpotBuyPrice;
+      let attemptIdx = 0;
+      let sameRungSlippageRetried = false;
+      let forceExternalRateSizing = false;
 
-      const route = await quoteBestFlashLoopRoute({
-        direction: 'open',
-        marketKey: marketMeta.marketKey,
-        amountInRaw: totalLoanRaw,
-        vaultAddress: vaultAddr,
-        operatorAddress: opAddr,
-        maxSlippageBps: cfg.maxSlippageBps,
-        routerPreference,
-        allowParaswap: this.mode === 'live' ? oc?.paraswapAllowed === true : (oc?.paraswapAllowed ?? true),
-        allowPendle: this.mode === 'live' ? oc?.pendleAllowed === true : (oc?.pendleAllowed ?? true),
-        allowCurveNg: this.mode === 'live' ? oc?.curveNgAllowed === true : (oc?.curveNgAllowed ?? false),
-        allowAdapter: this.mode === 'live' ? oc?.adapterAllowed === true : (oc?.adapterAllowed ?? false),
-        adapterAddress: this.wallet?.adapterAddress ?? null,
-        localPools: localPools ?? undefined,
-        directQuote: this.directQuote,
-        rpcClient: rpc,
-        baseFeePerGasWei: baseFeeWei > 0n ? baseFeeWei : undefined,
-        priorityFeeWei: clampedOpenTipWei,
-        ethPriceUsd,
-        apyPriceUsd: ctx.apySpotBuyPrice,
-        loanTokenPriceUsd,
-        fetchImpl: this.fetchImpl,
-        paraswapBaseUrl: this.paraswapBaseUrl,
-        pendleBaseUrl: this.pendleBaseUrl,
-        signal,
-        now: this.now,
-      });
+      while (attemptIdx < attemptPolicies.length) {
+        if (!manual && (this.controlEpoch !== params.expectedEpoch || this.sessionId !== params.expectedSessionId || this.status !== 'running')) {
+          throw new ContractError(409, 'session_changed', '会话状态已变更，取消本次开仓');
+        }
+        if (signal.aborted) {
+          throw new ContractError(409, 'aborted', '开仓执行已中止');
+        }
+        const attemptPolicy = attemptPolicies[attemptIdx]!;
+        const isLastAttempt = attemptIdx === attemptPolicies.length - 1;
+        const attemptMaxDebt6 = attemptPolicy.rungMaxTotalDebtRaw ?? vaultMaxDebt6;
+        if (attemptPolicy.ladderActive && attemptPolicy.matchedRung !== null && vaultCurrentDebt6 >= attemptMaxDebt6) {
+          const capMsg = lastStepDownReason
+            ?? `金库当前负债已达第 ${attemptPolicy.matchedRungIndex! + 1} 档累计负债上限（${attemptPolicy.activeMaxDebtSharePct}%）`;
+          this.lastError = capMsg;
+          throw new ContractError(409, 'sizing_rejected', capMsg);
+        }
 
-      if (this.walletEpoch === walletEpochAtStart) {
-        this.latestQuote = {
-          ok: route.ok,
+        const effectiveTargetSafeLtvBps = attemptPolicy.effectiveTargetSafeLtvBps;
+        let attemptSizing: FlashLoopSizingPlan;
+        let attemptEvGrossEdgeUsd: number | undefined;
+
+        if (
+          !manual
+          && !forceExternalRateSizing
+          && localPools
+          && ctx.totalSupplyRaw !== null
+          && ctx.totalBorrowRaw !== null
+          && ctx.totalSupplyRaw > 0n
+          && ctx.borrowApy !== null
+        ) {
+          const estGasUsd = (Number(550_000n * (baseFeeWei + staticTipWei)) / 1e18) * ethPriceUsd;
+          const maxBribeUsd = maxBribeWeiCap > 0n ? (Number(maxBribeWeiCap) / 1e18) * ethPriceUsd : 0;
+          const evPlan = solveOptimalFlashLoopSize({
+            marketKey: marketMeta.marketKey,
+            preferredEquityLoanRaw: maxEquityRaw,
+            maxEquityLoanRaw: maxEquityRaw,
+            pools: localPools,
+            effectiveAnchorCr: ctx.effectiveAnchorCr,
+            cappedCr: ctx.cappedCr,
+            morphoOraclePrice: ctx.oraclePrice24,
+            targetSafeLtvBps: effectiveTargetSafeLtvBps,
+            vaultMaxLtvBps,
+            vaultCurrentDebtLoanRaw: vaultCurrentDebt6,
+            vaultMaxTotalDebtLoanRaw: attemptMaxDebt6,
+            morphoAvailableLoanRaw: ctx.availableUsdc6,
+            minMorphoAvailableLoanRaw: toLoanRaw(cfg.minMorphoAvailableUsdc),
+            morphoLiquidityBufferPct: cfg.morphoLiquidityBufferPct,
+            morphoTotalSupplyLoanRaw: ctx.totalSupplyRaw,
+            morphoTotalBorrowLoanRaw: ctx.totalBorrowRaw,
+            currentBorrowApyPct: ctx.borrowApy * 100,
+            // P1-13：MEV-Share Backrun 模式下 pending 目标交易尚未上链，预规划折价门槛放宽至 max(0.5, activeMinDiscountPct - 2)，链上仍由抬高的 effectiveMinColOut 守底线
+            minDiscountPct: mevShareHint ? Math.max(0.5, attemptPolicy.activeMinDiscountPct - 2) : attemptPolicy.activeMinDiscountPct,
+            maxDiscountPct: cfg.maxDiscountPct ?? DEFAULT_MAX_DISCOUNT_PCT,
+            targetExitCrRatioPct: cfg.targetExitCrRatioPct,
+            maxSlippageBps: cfg.maxSlippageBps,
+            maxDebtIncreasePerTxLoanRaw: vs?.maxDebtIncreasePerTx,
+            ...(ctx.morphoSingletonLoanBalanceRaw !== null ? { morphoSingletonLoanBalanceRaw: ctx.morphoSingletonLoanBalanceRaw } : {}),
+            gasCostUsd: estGasUsd,
+            loanTokenPriceUsd,
+            hedgeEnabled: this.hedgeActiveForCurrentConfig(),
+            hedgeRatio: cfg.hedgeRatio,
+            strcFundingAnnualizedPct: params.snap.strc.fundingAnnualized !== null ? params.snap.strc.fundingAnnualized * 100 : 0,
+            maxBribeUsd,
+          });
+          if (!evPlan.ok) {
+            lastStepDownReason = evPlan.reason ?? 'Net EV 最优仓位求解未通过';
+            if (!isLastAttempt) {
+              attemptIdx++;
+              sameRungSlippageRetried = false;
+              forceExternalRateSizing = false;
+              continue;
+            }
+            this.lastError = lastStepDownReason;
+            throw new ContractError(409, 'sizing_rejected', this.lastError);
+          }
+          attemptEvGrossEdgeUsd = evPlan.grossEdgeUsd;
+          const projDebt = vaultCurrentDebt6 + evPlan.flashAmountLoanRaw;
+          const projCol = vaultCurrentCol18 + evPlan.estimatedColOut18;
+          const maxAtLltv = maxBorrowForCollateralExact(projCol, ctx.oraclePrice24, marketMeta.lltvBps);
+          const projHf = projDebt > 0n ? Number((maxAtLltv * 10_000n) / projDebt) / 10_000 : null;
+          attemptSizing = {
+            ok: true,
+            equityUsdc6: evPlan.equityLoanRaw,
+            flashAmountUsdc6: evPlan.flashAmountLoanRaw,
+            totalUsdc6: evPlan.totalLoanRaw,
+            estimatedApyOut18: evPlan.estimatedColOut18,
+            effectiveOracleLtvBps: evPlan.effectiveOracleLtvBps,
+            targetOracleLtvCapBps: evPlan.targetOracleLtvCapBps,
+            projectedDebtUsdc6: projDebt,
+            projectedHf: projHf,
+            postUtilizationBps: evPlan.postUtilizationBps,
+            cappedBy: 'none',
+            reason: null,
+          };
+        } else {
+          // 预留 maxSlippageBps 滑点裕度，使 planFlashLoopSizing 规划的 F 在最坏 minOut 下即满足 targetOracleLtvCapBps，
+          // 避免报价后因 minOut 略低于估算而试图突破用户页面 equityPerTradeUsdc 上限（与 solveOptimalFlashLoopSize 对齐）
+          const slipAdjustedTargetLtvBps = Math.max(
+            100,
+            Math.floor((effectiveTargetSafeLtvBps * (10_000 - Math.max(0, Math.min(2_000, cfg.maxSlippageBps)))) / 10_000) - 1,
+          );
+          const trueTargetOracleLtvCapBps = marketMeta.marketKey === 'apyusd-apxusd'
+            ? Math.min(effectiveTargetSafeLtvBps, vaultMaxLtvBps)
+            : computeRealAnchorLtvCapBps(
+              effectiveTargetSafeLtvBps,
+              ctx.cappedCr,
+              ctx.effectiveAnchorCr,
+              vaultMaxLtvBps,
+            );
+          attemptSizing = planFlashLoopSizing({
+            equityUsdc6: maxEquityRaw,
+            effectiveAnchorCr: ctx.effectiveAnchorCr,
+            cappedCr: ctx.cappedCr,
+            vaultRate18: ctx.vaultRate18,
+            morphoOraclePrice24: ctx.oraclePrice24,
+            spotApyPriceUsdc: observedSpotApyPriceUsdc,
+            targetSafeLtvBps: slipAdjustedTargetLtvBps,
+            vaultMaxLtvBps,
+            vaultCurrentDebtUsdc6: vaultCurrentDebt6,
+            vaultMaxTotalDebtUsdc6: attemptMaxDebt6,
+            morphoAvailableUsdc6: ctx.availableUsdc6,
+            morphoLiquidityBufferPct: cfg.morphoLiquidityBufferPct,
+            minMorphoAvailableUsdc6: toLoanRaw(cfg.minMorphoAvailableUsdc),
+            vaultCurrentCollateralApy18: vaultCurrentCol18,
+            lltvBps: marketMeta.lltvBps,
+            maxDiscountPct: manual ? undefined : (cfg.maxDiscountPct ?? DEFAULT_MAX_DISCOUNT_PCT),
+            loanDecimals: loanDec,
+            ...(ctx.totalSupplyRaw !== null && ctx.totalBorrowRaw !== null && ctx.totalSupplyRaw > 0n
+              ? { morphoTotalSupplyUsdc6: ctx.totalSupplyRaw, morphoTotalBorrowUsdc6: ctx.totalBorrowRaw }
+              : {}),
+            ...(vs?.maxDebtIncreasePerTx !== undefined ? { maxDebtIncreasePerTxUsdc6: vs.maxDebtIncreasePerTx } : {}),
+            ...(ctx.morphoSingletonLoanBalanceRaw !== null ? { morphoSingletonLoanBalanceRaw: ctx.morphoSingletonLoanBalanceRaw } : {}),
+          });
+          if (attemptSizing.ok && trueTargetOracleLtvCapBps > 0) {
+            attemptSizing = { ...attemptSizing, targetOracleLtvCapBps: trueTargetOracleLtvCapBps };
+          }
+        }
+
+        if (!attemptSizing.ok) {
+          lastStepDownReason = attemptSizing.reason ?? '循环贷动态缩量规划未通过';
+          if (!isLastAttempt) {
+            attemptIdx++;
+            sameRungSlippageRetried = false;
+            forceExternalRateSizing = false;
+            continue;
+          }
+          this.lastError = lastStepDownReason;
+          throw new ContractError(409, 'sizing_rejected', this.lastError);
+        }
+
+        let candEquityRaw = attemptSizing.equityUsdc6;
+        let candFlashRaw = attemptSizing.flashAmountUsdc6;
+        const candTotalLoanRaw = candEquityRaw + candFlashRaw;
+
+        const feePreview = computeDynamicFeePlan({
+          urgency: 'open_competitive',
+          dynamicEnabled: cfg.dynamicPriorityFee === true,
+          staticPriorityFeeWei: staticTipWei,
+          baseFeePerGasWei: baseFeeWei,
+          estimatedGas: 550_000n,
+          ethPriceUsd,
+          maxGasWeiCap,
+          grossEdgeUsd: attemptEvGrossEdgeUsd ?? ((Number(candTotalLoanRaw) / (10 ** loanDec)) * loanTokenPriceUsd * Math.max(0, (ctx.discountPct ?? 0) / 100)),
+          discountPct: ctx.discountPct ?? attemptPolicy.activeMinDiscountPct,
+          maxBribeWeiCap,
+          useCoinbaseBribe: maxBribeWeiCap > 0n,
+        });
+        const clampedOpenTipWei = clampPriorityFeeForCap(feePreview.priorityFeeWei, baseFeeWei, maxGasWeiCap);
+
+        const route = await quoteBestFlashLoopRoute({
           direction: 'open',
-          inputAmountRaw: totalLoanRaw.toString(),
-          selected: route.selected ? serializeCandidate(route.selected) : null,
-          candidates: route.candidates.map(serializeCandidate),
-          sizing: serializeSizing(sizing),
-          reason: route.reason,
-          quotedAt: this.now(),
-        };
-      }
-
-      if (!route.ok || !route.selected || !route.selected.executable || !route.selected.routerAddress) {
-        this.lastError = `白名单路由比价全部失败：${route.reason ?? '无可用白名单路由'}`;
-        throw new ContractError(502, 'route_unavailable', this.lastError);
-      }
-      const selected = route.selected;
-      const selectedRouterAddress = selected.routerAddress!;
-
-      // P1-3 + P1-13：先按纯 BigInt 计算 MEV-Share Backrun 抬高后的链上真实底线 effectiveMinColOut，
-      // 再以其做边际 LTV 二次校核（pending 目标交易尚未上链时 pre-hint selected.minOutRaw 略低，但链上实际强制执行 effectiveMinColOut）
-      let effectiveMinColOut = selected.minOutRaw;
-      if (!manual && mevShareHint) {
-        const preNav = computeApyFullNavMetrics({
           marketKey: marketMeta.marketKey,
-          loanAmountRaw: totalLoanRaw,
-          apyAmountRaw18: selected.expectedOutRaw,
+          amountInRaw: candTotalLoanRaw,
+          vaultAddress: vaultAddr,
+          operatorAddress: opAddr,
+          maxSlippageBps: cfg.maxSlippageBps,
+          routerPreference,
+          allowParaswap: this.mode === 'live' ? oc?.paraswapAllowed === true : (oc?.paraswapAllowed ?? true),
+          allowPendle: this.mode === 'live' ? oc?.pendleAllowed === true : (oc?.pendleAllowed ?? true),
+          allowCurveNg: this.mode === 'live' ? oc?.curveNgAllowed === true : (oc?.curveNgAllowed ?? false),
+          allowAdapter: this.mode === 'live' ? oc?.adapterAllowed === true : (oc?.adapterAllowed ?? false),
+          adapterAddress: this.wallet?.adapterAddress ?? null,
+          localPools: localPools ?? undefined,
+          directQuote: this.directQuote,
+          rpcClient: rpc,
+          baseFeePerGasWei: baseFeeWei > 0n ? baseFeeWei : undefined,
+          priorityFeeWei: clampedOpenTipWei,
+          ethPriceUsd,
+          apyPriceUsd: ctx.apySpotBuyPrice,
+          loanTokenPriceUsd,
+          fetchImpl: this.fetchImpl,
+          paraswapBaseUrl: this.paraswapBaseUrl,
+          pendleBaseUrl: this.pendleBaseUrl,
+          signal,
+          now: this.now,
+        });
+
+        if (this.walletEpoch === walletEpochAtStart) {
+          this.latestQuote = {
+            ok: route.ok,
+            direction: 'open',
+            inputAmountRaw: candTotalLoanRaw.toString(),
+            selected: route.selected ? serializeCandidate(route.selected) : null,
+            candidates: route.candidates.map(serializeCandidate),
+            sizing: serializeSizing(attemptSizing),
+            reason: route.reason,
+            quotedAt: this.now(),
+          };
+        }
+
+        if (!route.ok || !route.selected || !route.selected.executable || !route.selected.routerAddress) {
+          this.lastError = `白名单路由比价全部失败：${route.reason ?? '无可用白名单路由'}`;
+          throw new ContractError(502, 'route_unavailable', this.lastError);
+        }
+        const candSelected = route.selected;
+        const candRouterAddress = candSelected.routerAddress!;
+
+        // P1-3 + P1-13：先按纯 BigInt 计算 MEV-Share Backrun 抬高后的链上真实底线 effectiveMinColOut，
+        // 再以其做边际 LTV 二次校核（pending 目标交易尚未上链时 pre-hint selected.minOutRaw 略低，但链上实际强制执行 effectiveMinColOut）
+        let candMinColOut = candSelected.minOutRaw;
+        if (!manual && mevShareHint) {
+          const preNav = computeApyFullNavMetrics({
+            marketKey: marketMeta.marketKey,
+            loanAmountRaw: candTotalLoanRaw,
+            apyAmountRaw18: candSelected.expectedOutRaw,
+            effectiveAnchorCr: ctx.effectiveAnchorCr,
+            vaultRate18: ctx.vaultRate18,
+          });
+          if (!preNav.ok || preNav.navPrice1e8 <= 0n) {
+            this.lastError = 'MEV-Share Backrun 缺少有效净值锚定价格，拒绝放行';
+            throw new ContractError(409, 'post_quote_discount_rejected', this.lastError);
+          }
+          const minDiscBps = BigInt(Math.max(0, Math.min(9_999, Math.round(attemptPolicy.activeMinDiscountPct * 100))));
+          const num = candTotalLoanRaw * (10n ** BigInt(26 - loanDec)) * 10_000n;
+          const den = preNav.navPrice1e8 * (10_000n - minDiscBps);
+          const minColForMinDiscount18 = den > 0n ? (num + den - 1n) / den : 0n;
+          if (minColForMinDiscount18 > candMinColOut) {
+            candMinColOut = minColForMinDiscount18;
+          }
+        }
+
+        // S3：拿到真实路由报价后二次校核 LTV 与真实折价（防大单滑点导致 MarginalLtvExceeded 模拟回滚或折价被滑点吞没）
+        const postCheck = verifyQuotePostLtvAndDiscount({
+          marketKey: marketMeta.marketKey,
+          equityLoanRaw: candEquityRaw,
+          flashAmountLoanRaw: candFlashRaw,
+          expectedColOut18: candSelected.expectedOutRaw,
+          minColOut18: candMinColOut,
+          morphoOraclePrice: ctx.oraclePrice24,
+          targetOracleLtvCapBps: attemptSizing.targetOracleLtvCapBps,
+          vaultMaxLtvBps,
           effectiveAnchorCr: ctx.effectiveAnchorCr,
           vaultRate18: ctx.vaultRate18,
+          minDiscountPct: manual ? 0 : attemptPolicy.activeMinDiscountPct,
+          maxDiscountPct: effectiveMaxDiscountPct,
         });
-        if (!preNav.ok || preNav.navPrice1e8 <= 0n) {
-          this.lastError = 'MEV-Share Backrun 缺少有效净值锚定价格，拒绝放行';
-          throw new ContractError(409, 'post_quote_discount_rejected', this.lastError);
-        }
-        const minDiscBps = BigInt(Math.max(0, Math.min(9_999, Math.round(cfg.minDiscountPct * 100))));
-        const num = totalLoanRaw * (10n ** BigInt(26 - loanDec)) * 10_000n;
-        const den = preNav.navPrice1e8 * (10_000n - minDiscBps);
-        const minColForMinDiscount18 = den > 0n ? (num + den - 1n) / den : 0n;
-        if (minColForMinDiscount18 > effectiveMinColOut) {
-          effectiveMinColOut = minColForMinDiscount18;
-        }
-      }
 
-      // S3：拿到真实路由报价后二次校核 LTV 与真实折价（防大单滑点导致 MarginalLtvExceeded 模拟回滚或折价被滑点吞没）
-      const postCheck = verifyQuotePostLtvAndDiscount({
-        marketKey: marketMeta.marketKey,
-        equityLoanRaw: finalEquityRaw,
-        flashAmountLoanRaw: finalFlashRaw,
-        expectedColOut18: selected.expectedOutRaw,
-        minColOut18: effectiveMinColOut,
-        morphoOraclePrice: ctx.oraclePrice24,
-        targetOracleLtvCapBps: sizing.targetOracleLtvCapBps,
-        vaultMaxLtvBps,
-        effectiveAnchorCr: ctx.effectiveAnchorCr,
-        vaultRate18: ctx.vaultRate18,
-        minDiscountPct: manual ? 0 : cfg.minDiscountPct,
-        maxDiscountPct: manual ? 94 : (cfg.maxDiscountPct ?? DEFAULT_MAX_DISCOUNT_PCT),
-      });
-      if (!postCheck.ltvOkAtMinOut) {
-        if (postCheck.recommendedFlashLoanRaw > 0n && postCheck.recommendedFlashLoanRaw < finalFlashRaw) {
-          const adjEquity = totalLoanRaw - postCheck.recommendedFlashLoanRaw;
-          const canCoverEquity = adjEquity <= maxEquityRaw
-            && (this.mode !== 'live'
-              || (ps && ps.loanBalance >= adjEquity && (!vs || (adjEquity <= vs.maxEquityPerTx && adjEquity <= vs.remainingEquityBudget))));
-          if (canCoverEquity) {
-            finalFlashRaw = postCheck.recommendedFlashLoanRaw;
-            finalEquityRaw = adjEquity;
+        // 记录外部路由真实成交均价，供同档或顺延降档缩量重算时替代偏乐观的盘口现货价，防大单滑点触发边际 LTV 越界
+        const quotedLoanHuman = Number(candTotalLoanRaw) / (10 ** loanDec);
+        const quotedColHuman = Number(candSelected.expectedOutRaw / 10n ** 10n) / 1e8;
+        const quotedExecPriceUsdc = quotedLoanHuman > 0 && quotedColHuman > 0
+          ? quotedLoanHuman / quotedColHuman
+          : null;
+        const hasWorseQuotedPrice = quotedExecPriceUsdc !== null
+          && Number.isFinite(quotedExecPriceUsdc)
+          && (observedSpotApyPriceUsdc === null || quotedExecPriceUsdc > observedSpotApyPriceUsdc);
+
+        // 若大单滑点导致最终报价折价掉出当前档位但仍高于最低入场档位且存在低一档可顺延，按低一档 LTV 与负债上限重算再报价，严禁以高档 LTV 吃低档折价
+        if (
+          !manual
+          && !mevShareHint
+          && !isLastAttempt
+          && postCheck.navMetrics.ok
+          && postCheck.navMetrics.discountPct <= effectiveMaxDiscountPct
+          && postCheck.navMetrics.discountPct < attemptPolicy.activeMinDiscountPct
+          && postCheck.navMetrics.discountPct >= basePolicy.entryMinDiscountPct
+        ) {
+          if (hasWorseQuotedPrice) observedSpotApyPriceUsdc = quotedExecPriceUsdc;
+          lastStepDownReason = postCheck.reason;
+          attemptIdx++;
+          sameRungSlippageRetried = false;
+          forceExternalRateSizing = false;
+          continue;
+        }
+
+        if (!postCheck.ltvOkAtMinOut) {
+          if (postCheck.recommendedFlashLoanRaw > 0n && postCheck.recommendedFlashLoanRaw < candFlashRaw) {
+            const adjEquity = candTotalLoanRaw - postCheck.recommendedFlashLoanRaw;
+            const canCoverEquity = adjEquity <= maxEquityRaw
+              && (this.mode !== 'live'
+                || (ps && ps.loanBalance >= adjEquity && (!vs || (adjEquity <= vs.maxEquityPerTx && adjEquity <= vs.remainingEquityBudget))));
+            if (canCoverEquity) {
+              candFlashRaw = postCheck.recommendedFlashLoanRaw;
+              candEquityRaw = adjEquity;
+            } else if (!mevShareHint && !sameRungSlippageRetried && hasWorseQuotedPrice) {
+              observedSpotApyPriceUsdc = quotedExecPriceUsdc;
+              sameRungSlippageRetried = true;
+              forceExternalRateSizing = true;
+              continue;
+            } else {
+              this.lastError = postCheck.discountOk ? (postCheck.reason ?? '报价后真实产出不满足链上边际 LTV 硬约束且自有本金不足以收敛') : '报价后真实产出不满足链上边际 LTV 硬约束且自有本金不足以收敛';
+              throw new ContractError(409, 'post_quote_ltv_exceeded', this.lastError);
+            }
           } else {
-            this.lastError = postCheck.discountOk ? (postCheck.reason ?? '报价后真实产出不满足链上边际 LTV 硬约束且自有本金不足以收敛') : '报价后真实产出不满足链上边际 LTV 硬约束且自有本金不足以收敛';
+            this.lastError = postCheck.discountOk ? (postCheck.reason ?? '报价后真实产出不满足链上边际 LTV 硬约束') : '报价后真实产出不满足链上边际 LTV 硬约束';
             throw new ContractError(409, 'post_quote_ltv_exceeded', this.lastError);
           }
-        } else {
-          this.lastError = postCheck.discountOk ? (postCheck.reason ?? '报价后真实产出不满足链上边际 LTV 硬约束') : '报价后真实产出不满足链上边际 LTV 硬约束';
-          throw new ContractError(409, 'post_quote_ltv_exceeded', this.lastError);
         }
-      }
-      const effectiveMaxDiscountPct = manual ? 94 : (cfg.maxDiscountPct ?? DEFAULT_MAX_DISCOUNT_PCT);
-      if (!manual) {
-        // P1-3：MEV-Share Backrun 绝不可绕过 maxDiscountPct 防接飞刀上限或无效净值口径
-        if (!postCheck.navMetrics.ok || postCheck.navMetrics.discountPct > effectiveMaxDiscountPct) {
-          this.lastError = postCheck.reason ?? `真实成交折价超过防接飞刀上限 ${effectiveMaxDiscountPct}%`;
-          throw new ContractError(409, 'post_quote_discount_rejected', this.lastError);
+        if (!manual) {
+          // P1-3：MEV-Share Backrun 绝不可绕过 maxDiscountPct 防接飞刀上限或无效净值口径
+          if (!postCheck.navMetrics.ok || postCheck.navMetrics.discountPct > effectiveMaxDiscountPct) {
+            this.lastError = postCheck.reason ?? `真实成交折价超过防接飞刀上限 ${effectiveMaxDiscountPct}%`;
+            throw new ContractError(409, 'post_quote_discount_rejected', this.lastError);
+          }
+          if (!postCheck.discountOk && !mevShareHint) {
+            this.lastError = postCheck.reason ?? '报价后实际成交折价偏离安全区间';
+            throw new ContractError(409, 'post_quote_discount_rejected', this.lastError);
+          }
         }
-        if (!postCheck.discountOk && !mevShareHint) {
-          this.lastError = postCheck.reason ?? '报价后实际成交折价偏离安全区间';
-          throw new ContractError(409, 'post_quote_discount_rejected', this.lastError);
-        }
+
+        chosenPolicy = attemptPolicy;
+        sizing = attemptSizing;
+        evGrossEdgeUsd = attemptEvGrossEdgeUsd;
+        finalEquityRaw = candEquityRaw;
+        finalFlashRaw = candFlashRaw;
+        totalLoanRaw = candTotalLoanRaw;
+        selected = candSelected;
+        selectedRouterAddress = candRouterAddress;
+        effectiveMinColOut = candMinColOut;
+        break;
       }
 
       const enableHedge = this.hedgeActiveForCurrentConfig();
@@ -6640,7 +6860,7 @@ export class ApyxFlashLoopEngine {
               staticPriorityFeeWei: staticTipWei,
               ethPriceUsd,
               grossEdgeUsd: openGrossEdgeUsd,
-              discountPct: ctx.discountPct ?? cfg.minDiscountPct,
+              discountPct: ctx.discountPct ?? chosenPolicy.activeMinDiscountPct,
               useCoinbaseBribe: maxBribeWeiCap > 0n,
             },
           }
@@ -10820,9 +11040,13 @@ export class ApyxFlashLoopEngine {
         this.persistAliveHeartbeat(true);
         this.startBlockWatcher();
         this.onWakeFeed?.();
+        const startedCfg = this.configState.config;
+        const startedLadderLabel = startedCfg.discountLadderEnabled && startedCfg.discountLadder.length > 0
+          ? `折价阶梯 ${startedCfg.discountLadder.length} 档（>=${startedCfg.discountLadder[0]!.minDiscountPct}%，最高 LTV ${Math.max(startedCfg.targetSafeLtvPct, ...startedCfg.discountLadder.map(r => r.targetSafeLtvPct))}%）`
+          : `折价 >=${startedCfg.minDiscountPct}%，安全 LTV ${startedCfg.targetSafeLtvPct}%`;
         this.onAlert?.(
           'apyx-progress',
-          `【Apyx 循环贷已启动】模式：${input.mode === 'live' ? '实盘' : '观察'}，市场 ${this.activeMarketMeta().marketKey}，折价 >=${this.configState.config.minDiscountPct}%，单笔自有 ${this.configState.config.equityPerTradeUsdc} ${this.activeMarketMeta().loanSymbol}，安全 LTV ${this.configState.config.targetSafeLtvPct}%，提交通道 ${this.configState.config.submitMode}`,
+          `【Apyx 循环贷已启动】模式：${input.mode === 'live' ? '实盘' : '观察'}，市场 ${this.activeMarketMeta().marketKey}，${startedLadderLabel}，单笔自有 ${startedCfg.equityPerTradeUsdc} ${this.activeMarketMeta().loanSymbol}，提交通道 ${startedCfg.submitMode}`,
         );
         return { referenceId: this.sessionId, value: this.stateView() };
       } finally {
@@ -11565,10 +11789,18 @@ export class ApyxFlashLoopEngine {
         if (ctx.effectiveAnchorCr !== null && ctx.cappedCr !== null && ctx.oraclePrice24 !== null && ctx.vaultRate18 !== null && ctx.apySpotBuyPrice !== null && ctx.availableUsdc6 !== null) {
           const cfgMaxDebt6 = toLoanRaw(cfg.maxTotalDebtUsdc);
           const vaultMaxDebt6 = vs && vs.maxTotalDebt < cfgMaxDebt6 ? vs.maxTotalDebt : cfgMaxDebt6;
-          const offHoursSafeLtvPct = cfg.offHoursMaxSafeLtvPct ?? DEFAULT_OFF_HOURS_MAX_SAFE_LTV_PCT;
-          const previewTargetSafeLtvPct = marketMeta.requiresStrcHedge && ctx.offHours
-            ? Math.min(cfg.targetSafeLtvPct, offHoursSafeLtvPct)
-            : cfg.targetSafeLtvPct;
+          const vaultMaxLtvBps = vs ? vs.maxLtvBps : marketMeta.lltvBps - 400;
+          const previewPolicy = resolveFlashLoopEntryPolicy(
+            { ...cfg, offHoursMaxSafeLtvPct: cfg.offHoursMaxSafeLtvPct ?? DEFAULT_OFF_HOURS_MAX_SAFE_LTV_PCT },
+            ctx.discountPct,
+            {
+              requiresStrcHedge: marketMeta.requiresStrcHedge,
+              offHours: ctx.offHours,
+              baseMaxDebtRaw: vaultMaxDebt6,
+              vaultMaxLtvBps,
+              hasOnchainVaultState: Boolean(vs),
+            },
+          );
           sizing = planFlashLoopSizing({
             equityUsdc6,
             effectiveAnchorCr: ctx.effectiveAnchorCr,
@@ -11576,10 +11808,10 @@ export class ApyxFlashLoopEngine {
             vaultRate18: ctx.vaultRate18,
             morphoOraclePrice24: ctx.oraclePrice24,
             spotApyPriceUsdc: ctx.apySpotBuyPrice,
-            targetSafeLtvBps: Math.round(previewTargetSafeLtvPct * 100),
-            vaultMaxLtvBps: vs ? vs.maxLtvBps : marketMeta.lltvBps - 400,
+            targetSafeLtvBps: previewPolicy.effectiveTargetSafeLtvBps,
+            vaultMaxLtvBps,
             vaultCurrentDebtUsdc6: ps ? ps.debt : this.sumObserveDebt6(),
-            vaultMaxTotalDebtUsdc6: vaultMaxDebt6,
+            vaultMaxTotalDebtUsdc6: previewPolicy.rungMaxTotalDebtRaw ?? vaultMaxDebt6,
             morphoAvailableUsdc6: ctx.availableUsdc6,
             morphoLiquidityBufferPct: cfg.morphoLiquidityBufferPct,
             minMorphoAvailableUsdc6: toLoanRaw(cfg.minMorphoAvailableUsdc),
@@ -12333,6 +12565,14 @@ export class ApyxFlashLoopEngine {
         realAnchorLtvCapBps: ctx.realAnchorLtvCapBps,
         projectedLtvPct: ctx.projectedLtvPct,
         oracleSkewDetected: ctx.oracleSkewDetected,
+        vaultMaxLtvClamped: ctx.vaultMaxLtvClamped,
+        ...(cfg.discountLadderEnabled ? {
+          activeLadderRungIndex: ctx.activeLadderRungIndex,
+          activeLadderMinDiscountPct: ctx.activeLadderMinDiscountPct,
+          activeLadderMaxDebtSharePct: ctx.activeLadderMaxDebtSharePct,
+          activeLadderTargetSafeLtvPct: ctx.activeLadderTargetSafeLtvPct,
+          offHoursHoldMaxSafeLtvPct: ctx.offHoursHoldMaxSafeLtvPct,
+        } : {}),
       },
       latestQuote: this.latestQuote,
       activePositions: this.store.listActivePositions(),

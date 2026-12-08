@@ -8740,8 +8740,10 @@ export class ApyxFlashLoopEngine {
             appliedRepaidUsdcRaw: allocRepaid.toString(),
           });
 
-          const reducedWithdrawal = BigInt(pos.closedCollateralApyRaw) > nextClosed;
-          const reorgHold = saleReason ?? (reducedWithdrawal ? '良性重组后撤押量减少，须核对已平 STRC 数量' : null);
+          const previousClosed = BigInt(pos.closedCollateralApyRaw);
+          const reorgHold = saleReason ?? (previousClosed !== nextClosed
+            ? `良性重组后撤押量${nextClosed > previousClosed ? '增加' : '减少'}，须核对已平 STRC 数量`
+            : pos.status === 'closed' && nextBorrowShares > 0n ? '良性重组后已结仓位仍有债务份额，须核对还款' : null);
           if (reorgHold) {
             this.store.setMeta(`collateral_sale_hold:${pos.id}`, reorgHold);
             alertText = reorgHold;
@@ -8853,14 +8855,22 @@ export class ApyxFlashLoopEngine {
             : (totalShares > 0n ? (newRepaidShares * prevShares) / totalShares : newRepaidShares / BigInt(snapshots.length));
           usedRepaid += allocRepaid;
           usedShares += allocShares;
+          const remainingShares = prevShares > allocShares ? prevShares - allocShares : 0n;
+          const basePnl = allocRepaid === 0n ? s.prevRealizedPnlUsdc
+            : Math.round(((s.prevRealizedPnlUsdc ?? 0) - scaleBigInt(allocRepaid, loanDec, 2)) * 100) / 100;
+          const reopenedDebt = pos.status === 'closed' && remainingShares > 0n;
+          const reason = '良性重组后已结仓位仍有债务份额，须核对还款';
           this.store.updatePosition({
             ...pos,
-            borrowSharesRaw: (prevShares > allocShares ? prevShares - allocShares : 0n).toString(),
+            ...(reopenedDebt ? { status: 'attention' as const, closedAt: null, attentionReason: reason } : {}),
+            borrowSharesRaw: remainingShares.toString(),
             repaidDebtUsdcRaw: (BigInt(s.prevRepaidDebtUsdcRaw) + allocRepaid).toString(),
-            realizedPnlUsdc: allocRepaid === 0n ? s.prevRealizedPnlUsdc
-              : Math.round(((s.prevRealizedPnlUsdc ?? 0) - scaleBigInt(allocRepaid, loanDec, 2)) * 100) / 100,
+            realizedPnlUsdc: pos.status === 'closed' && !reopenedDebt && s.prevStatus !== 'closed'
+              ? Math.round(((basePnl ?? 0) - pos.equityUsdc + this.computeHedgePnlUsdc(pos) - pos.hedgeFeeUsdc) * 100) / 100 : basePnl,
             updatedAt: nowMs,
           });
+          if (reopenedDebt) alertText = reason;
+          if (pos.status === 'unwinding' && prevShares > 0n && remainingShares === 0n) this.tryFinalizePosition(pos.id, false);
         }
         return;
       }
@@ -9690,6 +9700,7 @@ export class ApyxFlashLoopEngine {
               : Math.round(((pos.realizedPnlUsdc ?? 0) - scaleBigInt(allocRepaid, loanDec, 2)) * 100) / 100,
             updatedAt: nowMs,
           });
+          if (pos.status === 'unwinding' && prevShares > 0n && allocShares >= prevShares) this.tryFinalizePosition(pos.id, false);
         }
         if (initialFinality === 'tip_confirmed') {
           this.store.setMeta(`repay_applied:${freshTx.id}`, JSON.stringify(repaySnapshots));
@@ -9948,6 +9959,7 @@ export class ApyxFlashLoopEngine {
   private tryFinalizePosition(positionId: string, forceShortOnly: boolean): void {
     const pos = this.store.getPosition(positionId);
     if (!pos || pos.status === 'closed' || pos.status === 'attention') return;
+    if (pos.mode === 'live' && BigInt(pos.borrowSharesRaw) > 0n) return;
     // P1-9：仍有未结清（inflight/unknown）对冲单时严禁过早归档持仓
     if (this.store.listUnsettledHedges().some(h => h.positionId === positionId)) return;
     const netShort = sub(pos.hedgeQty, pos.unwoundHedgeQty);

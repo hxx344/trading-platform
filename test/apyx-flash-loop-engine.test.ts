@@ -13537,6 +13537,93 @@ test('审计 P2 & P3：Morpho Repay 解析器真实日志字节、WS 链 ID 拒�
   }
 });
 
+test('Morpho 同库两仓分别保留残债，规范块增加售出量时保留已执行的对冲', async t => {
+  for (const scenario of ['repay', 'reinclusion'] as const) await t.test(scenario, async () => {
+    const dir = tempDir('apyx-loop-close-debt-');
+    const now = 1_810_000_000_000, block = 26_572_950;
+    const usd = 10n ** 6n, apy = 10n ** 18n;
+    const chain = defaultMockChain({ blockNumber: block, blockTimestampSec: now / 1000, finalizedBlockNumber: block - 10,
+      collateralApy: 200n * apy, debtUsdc: 50n * usd, borrowShares: 50n * usd, operatorNonce: 2 });
+    const binance: FakeBinanceState = { bid: '99.90', ask: '100.10', now: () => now, shortQty: scenario === 'repay' ? '0' : '1',
+      longQty: '0', openOrders: [], placed: [] };
+    const create = () => new ApyxFlashLoopEngine({ dataDir: dir, getMonitorSnapshot: () => makeSnapshot({ now, blockNumber: chain.blockNumber }),
+      binance: makeFakeBinance(binance), binanceBinding: BINANCE_BINDING, createRpcClient: () => makeFakeRpc(chain),
+      now: () => now, sleep: async () => undefined, log: () => undefined });
+    let engine = create();
+    const closeHash = '0x' + 'a3'.repeat(32), repayHash = '0x' + 'a4'.repeat(32);
+    function receipt(txHash: string, height: number, logs: unknown[]) {
+      const hash = '0x' + BigInt(height).toString(16).padStart(64, '0');
+      chain.blockNumber = height;
+      chain.blockHashes.set(height, hash);
+      chain.receipts.set(txHash, { transactionHash: txHash, from: OP_ADDR, to: VAULT_ADDR, blockNumber: '0x' + height.toString(16), blockHash: hash, status: '0x1', logs });
+    }
+    try {
+      await engine.setupWallet(BASE_WALLET);
+      const initial = { mode: 'live' as const, status: 'hedged' as const, vaultAddress: VAULT_ADDR, equityUsdc: 60, debtUsdc: 40,
+        collateralApy: 100, equityUsdcRaw: String(60n * usd), debtUsdcRaw: String(40n * usd), collateralApyRaw: String(100n * apy),
+        borrowSharesRaw: String(40n * usd), closedCollateralApyRaw: '0', repaidDebtUsdcRaw: '0', entryPriceUsdc: 1, entryAnchorCr: 1,
+        entryVaultRate: 1, entryVaultRate18: String(apy), routerUsed: 'pendle' as const, closeTxHash: null, hedgeSymbol: 'STRCUSDT',
+        hedgeRatio: 0.8, targetHedgeQty: '1', hedgeQty: binance.shortQty, unwoundHedgeQty: '0', hedgeAvgPrice: '100', unwindAvgPrice: null,
+        hedgeFeeUsdc: 0, realizedPnlUsdc: null, attentionReason: null, binanceAccountKey: BINANCE_ACCOUNT_KEY, marketKey: 'apyusd-usdc',
+        marketId: MOCK_MARKET_ID, createdAt: now, updatedAt: now, closedAt: null };
+      engine.store.insertPosition({ ...initial, id: 'first', openTxHash: '0x' + 'a1'.repeat(32) });
+      engine.store.insertPosition({ ...initial, id: 'second', openTxHash: '0x' + 'a2'.repeat(32), hedgeQty: '0', targetHedgeQty: '0',
+        debtUsdc: 10, debtUsdcRaw: String(10n * usd), borrowSharesRaw: String(10n * usd) });
+      const common = { mode: 'live' as const, status: 'inflight' as const, targetBlock: block, blockNumber: null, blockHash: null,
+        submitMode: 'bundle' as const, routerMode: 'pendle' as const, builderSummaryJson: null, gasUsed: null, effectiveGasPriceWei: null, feeEth: null,
+        equityUsdc: 0, debtDeltaUsdc: 0, apyDelta: -100, walletAddress: VAULT_ADDR, operatorAddress: OP_ADDR, deadlineBlock: block + 10,
+        error: null, createdAt: now, updatedAt: now };
+      engine.store.insertTx({ ...common, id: 'sale', txHash: closeHash, nonce: 1, kind: 'deloop', positionId: 'first',
+        contextJson: JSON.stringify({ closeAll: false, targetPositionIds: ['first'], marketId: MOCK_MARKET_ID, routerAddress: FLASH_LOOP_CONTRACTS.pendleV4 }) });
+      const sold = scenario === 'repay' ? 100n : 40n;
+      chain.collateralApy = (200n - sold) * apy;
+      receipt(closeHash, block, deloopLogs(sold * apy, 0n, 0n, sold * usd));
+      await engine.recoverOnBoot(new AbortController().signal);
+      const first = engine.store.getPosition('first')!;
+      assert.equal(first.borrowSharesRaw, String(40n * usd));
+      assert.equal(first.closedCollateralApyRaw, String(sold * apy));
+      assert.equal(engine.store.getPosition('second')?.closedCollateralApyRaw, '0');
+      if (scenario === 'repay') {
+        assert.equal(first.status, 'unwinding');
+        assert.equal(first.closedAt, null);
+        chain.finalizedBlockNumber = block;
+        chain.operatorNonce = 3;
+        engine.store.insertTx({ ...common, id: 'repay', txHash: repayHash, nonce: 2, kind: 'operator_repay', positionId: null,
+          contextJson: JSON.stringify({ marketId: MOCK_MARKET_ID }) });
+        chain.debtUsdc = chain.borrowShares = 0n;
+        receipt(repayHash, block + 1, operatorRepayLogs(50n * usd, 50n * usd));
+        await engine.recoverOnBoot(new AbortController().signal);
+        const settled = engine.store.getPosition('first')!;
+        assert.equal(settled.borrowSharesRaw, '0');
+        assert.equal(settled.repaidDebtUsdcRaw, String(40n * usd));
+        assert.equal(settled.status, 'closed');
+        assert.equal(settled.realizedPnlUsdc, 0);
+        assert.equal(engine.store.getPosition('second')?.repaidDebtUsdcRaw, String(10n * usd));
+        assert.equal(engine.store.getPosition('second')?.status, 'hedged');
+      } else {
+        assert.equal(first.status, 'hedged');
+        assert.ok(Number(first.unwoundHedgeQty) > 0 && Number(first.unwoundHedgeQty) < 1);
+        const placed = binance.placed.length;
+        await engine.drain();
+        engine = create();
+        chain.collateralApy = 100n * apy;
+        receipt(closeHash, block + 1, deloopLogs(100n * apy, 0n, 0n, 100n * usd));
+        await engine.recoverOnBoot(new AbortController().signal);
+        const changed = engine.store.getPosition('first')!;
+        assert.equal(changed.closedCollateralApyRaw, String(100n * apy));
+        assert.equal(changed.unwoundHedgeQty, first.unwoundHedgeQty);
+        assert.equal(changed.status, 'attention');
+        assert.match(engine.store.getMeta('collateral_sale_hold:first') ?? '', /撤押量增加/);
+        await engine.maintenanceTick();
+        assert.equal(binance.placed.length, placed);
+      }
+    } finally {
+      await engine.drain();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
 test('vault receipt evidence uses the actual equity, market, operator and legacy collateral transfers', () => {
   const col = 105n;
   const debt = 45n;

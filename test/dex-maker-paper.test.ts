@@ -1345,9 +1345,11 @@ test('同 entropySymbol 跨场所开仓互斥：同批择优、滞回防互踢�
     lighterSpec: { ...LIGHTER_SPEC, venue: hedgeVenue },
   });
 
-  // 1. 同批推进：RH 买盘更高（182.22 vs Lighter 182.14，边际高出 ~4.4 bps），应仅由 RH 挂出开仓单，Lighter 不并发挂单
+  // 1. 同批推进（中间故意穿插无关标的，验证严格弱序分组排序）：RH 买盘更高（182.22 vs Lighter 182.14，边际高出 ~4.4 bps），应仅由 RH 挂出开仓单，Lighter 不并发挂单
+  const PAIR_OTHER = 'lighter:AAPL|entropy:AAPL';
   const rhBetter = () => [
     makePairCtx(PAIR_L, 'lighter', 182.14, 182.18),
+    { ...makePairCtx(PAIR_OTHER, 'lighter', 220.00, 220.05, 219.95, 220.05, 220.00), entropySymbol: 'AAPL', lighterSymbol: 'AAPL' },
     makePairCtx(PAIR_R, 'rh', 182.22, 182.26),
   ];
   sim.stepPairs(rhBetter(), clock);

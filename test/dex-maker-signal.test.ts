@@ -751,7 +751,22 @@ test('持仓成本锚定平仓、hedgePending 拦截、三阶段时间衰减与�
   }));
   assert.ok(stage3Capped.sellQuote && stage3Capped.sellQuote.quotePrice >= 130.98, `阶段 3 极端超时让利须封顶，实得 ${stage3Capped.sellQuote?.quotePrice}`);
 
-  // 5. 减仓毒流放宽与非对称改价防抖
+  // 5. 空仓（openPosition.side = 'sell'）对称成本锚验证：breakevenExitE = vwapSellL + (entryE - entryL)，不受 +8 bps basisEL 干扰
+  const shortStage1 = evaluateMakerSignal(makeCloseInput(openedAt + 1_000, {
+    basisElBps: 8,
+    openPosition: {
+      side: 'sell',
+      qty: 2.2,
+      entryPriceE: 131.00,
+      entryPriceL: 131.00,
+      openedAt,
+      hedgePending: false,
+    },
+  }));
+  assert.ok(shortStage1.buyQuote, '空仓阶段 1 应挂出保盈利减仓买单');
+  assert.ok(shortStage1.buyQuote.quotePrice <= 130.98, `空仓阶段 1 买平价不得高于成本-目标盈利，实得 ${shortStage1.buyQuote.quotePrice}`);
+
+  // 6. 减仓毒流放宽与非对称改价防抖
   const mildMove = { at: 5_000, src: 4_990, bid: 130.99, ask: 131.01, microB: 131.00, imbB: 0, velShortBps: 3.5, velLongBps: 0, ofiScore: 0 };
   assert.equal(checkToxicCancelForOrder('sell', 131.00, 131.015, mildMove, params, 0.5, { role: 'open', tickBps: 0.76 }).toxic, true);
   assert.equal(checkToxicCancelForOrder('sell', 131.00, 131.015, mildMove, params, 0.5, { role: 'close', holdRatio: 0.6, tickBps: 0.76 }).toxic, false, '减仓单应对温和急动与微幅公允价抖动放宽容忍');

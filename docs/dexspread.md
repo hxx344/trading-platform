@@ -2731,7 +2731,7 @@ DEX 页面发送策略设置、配对策略切换、双腿实盘与单边剥头�
    - 开仓报价非对称处理 `basisEL`：**惩罚侧（去除幽灵边际）100% 扣足**；**补贴侧先扣 `1.5 * basisElVolBps` 噪声折扣并封顶 `15 bps`**，避免把未确认的短期偏离当免费补贴去开亏损仓。
 2. **持仓成本锚定平仓 + 减仓通道防饥饿 + 软/硬双阶段超时（[maker-signal.ts](../src/varlighter/maker-signal.ts)、[maker-paper.ts](../src/varlighter/maker-paper.ts)）**：
    - `evaluateMakerSignal` 的 `openPosition` 扩展可选 `entryPriceE`、`entryPriceL`、`openedAt`、`hedgePending`（旧调用方缺省时兼容退回原逻辑）；`hedgePending === true` 对冲未落账前拒绝生成减仓报价。
-   - 减仓改按精确数量中性保本锚 `breakevenExitE = vwapHedgeL + (entryPriceE - entryPriceL)` 与三阶段持仓衰减目标定价：`holdRatio < 0.5` 目标由 `max(exitEdgeBps, roundTripCostFloor)` 线性降至保本；`0.5–1.0` 守在毛保本贴盘；`>= 1.0` 允许线性让利至有界上限 `min(3.0, max(1.0, 0.5 * spreadEBps))`，绝不被短期 `basisEL` 带着平亏。
+   - 减仓改按精确数量中性保本锚 `breakevenExitE = vwapHedgeL + (entryPriceE - entryPriceL)` 与三阶段持仓衰减目标定价：`holdRatio < 0.5` 目标由 `roundTripCostFloor + max(0.2, exitEdgeBps)` 线性降至净保本 `roundTripCostFloor`；`0.5–1.0` 守在净保本贴盘；`>= 1.0` 允许由 `0` 线性让利至有界上限 `min(3.0, max(1.0, 0.5 * spreadEBps))`，绝不被短期 `basisEL` 带着平亏。
    - 减仓挂单豁免 `minQuoteOffsetBps` 拦截、按持仓时长收窄 `safetySkewBps`（`0.7x / 0.35x / 0x`）、放宽毒流急动阈值（`1.5x`）且毒流撤单不写单边冷却、改挂防抖非对称（向被动方向挪远阈值放大 `1.5x`，向主动贴盘挪近照常灵敏响应）。
    - `maxHoldSec` 改为软/硬双阶段：`1x–2x maxHoldSec` 仅在双边吃盘实时 `execGrossUsd >= 0 && execNetUsd >= 0` 时提前落袋（小幅浮亏继续留给让利 ALO 追平且不消耗 L084 `closeRetries`）；触及 `stopLossBps` 或 `>= 2x maxHoldSec` 硬上限仍走原 L084 无条件减险强平。
 3. **自适应 1-tick 修正、恒正 `exitEdgeBps` 与高基差波动门槛抬升（[maker-adaptive.ts](../src/varlighter/maker-adaptive.ts)）**：

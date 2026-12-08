@@ -190,16 +190,16 @@ export class BasisDecompositionTracker {
   updateEntropy(at: number, midE: number, microB: number): number {
     if (!(midE > 0 && microB > 0)) return this.basisEbBps;
     const rawBps = ((midE - microB) / microB) * 10_000;
-    this.ebCount++;
-    if (this.lastEbAt === null || at <= this.lastEbAt) {
-      if (this.lastEbAt === null) {
-        this.firstEbAt = at;
-        this.basisEbBps = rawBps;
-        this.slowBasisEbBps = rawBps;
-      }
-      this.lastEbAt = Math.max(this.lastEbAt ?? at, at);
+    if (this.lastEbAt === null) {
+      this.ebCount++;
+      this.firstEbAt = at;
+      this.basisEbBps = rawBps;
+      this.slowBasisEbBps = rawBps;
+      this.lastEbAt = at;
       return this.basisEbBps;
     }
+    if (at <= this.lastEbAt) return this.basisEbBps;
+    this.ebCount++;
     const dt = at - this.lastEbAt;
     const alpha = 1 - Math.exp(-dt / this.halfLifeMs);
     this.basisEbBps += alpha * (rawBps - this.basisEbBps);
@@ -214,16 +214,16 @@ export class BasisDecompositionTracker {
   updateLighter(at: number, midL: number, microB: number): number {
     if (!(midL > 0 && microB > 0)) return this.basisLbBps;
     const rawBps = ((midL - microB) / microB) * 10_000;
-    this.lbCount++;
-    if (this.lastLbAt === null || at <= this.lastLbAt) {
-      if (this.lastLbAt === null) {
-        this.firstLbAt = at;
-        this.basisLbBps = rawBps;
-        this.slowBasisLbBps = rawBps;
-      }
-      this.lastLbAt = Math.max(this.lastLbAt ?? at, at);
+    if (this.lastLbAt === null) {
+      this.lbCount++;
+      this.firstLbAt = at;
+      this.basisLbBps = rawBps;
+      this.slowBasisLbBps = rawBps;
+      this.lastLbAt = at;
       return this.basisLbBps;
     }
+    if (at <= this.lastLbAt) return this.basisLbBps;
+    this.lbCount++;
     const dt = at - this.lastLbAt;
     const alpha = 1 - Math.exp(-dt / this.halfLifeMs);
     this.basisLbBps += alpha * (rawBps - this.basisLbBps);

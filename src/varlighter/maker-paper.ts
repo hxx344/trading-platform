@@ -445,9 +445,10 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
       const spreadEBps = midE > 0 ? ((ctx.entropyDepth.ask - ctx.entropyDepth.bid) / midE) * 10_000 : 0;
       const spreadLBps = midL > 0 ? ((ctx.lighterDepth.ask - ctx.lighterDepth.bid) / midL) * 10_000 : 0;
       const basis = getBasisTracker(ctx.pairKey);
+      const basisWarmed = basis.ebCount >= 5 && basis.lbCount >= 5;
       const basisElBps = basis.effectiveBasisElBps(5, 30, 0);
       const microB = bFresh ? (ctx.binanceFeature?.microB ?? null) : null;
-      const rawBasisElBps = microB && microB > 0 ? ((midE - midL) / microB) * 10_000 : null;
+      const rawBasisElBps = basisWarmed && microB && microB > 0 ? ((midE - midL) / microB) * 10_000 : null;
       const lagMs = computeEntropyLagMs(nowMs, ctx.entropyDepth.at, ctx.entropySrcMs, ctx.entropyMedianLagMs, maxAgeMs);
       tracker.observe({
         nowMs,
@@ -1528,8 +1529,9 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
           if (otherOpens.length > 0) {
             // 同标的其他配对存在在途开仓单时严禁并发下单；仅当全部已留存满最小驻留期且本配对边际显著更优时发起礼貌让权，待撤清后再挂。
             const ownerPairKey = otherOpens[0]!.pairKey;
-            const ownerCfg = config.pairs[ownerPairKey] ?? DEFAULT_MAKER_PAIR;
-            const minDwellMs = Math.max(ownerCfg.minQuoteLifeMs, pairCfg.minQuoteLifeMs, SYMBOL_MUTEX_MIN_DWELL_MS);
+            const ownerRawCfg = config.pairs[ownerPairKey] ?? DEFAULT_MAKER_PAIR;
+            const ownerEffCfg = getAdaptiveTracker(ownerPairKey).resolve(ownerRawCfg, nowMs).effective;
+            const minDwellMs = Math.max(ownerEffCfg.minQuoteLifeMs, pairCfg.minQuoteLifeMs, SYMBOL_MUTEX_MIN_DWELL_MS);
             const allRestingDwelt = otherOpens.every(
               o => o.status === 'resting' && o.restingAt !== null && nowMs - o.restingAt >= minDwellMs,
             );
@@ -1632,7 +1634,7 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
         }
       }
       const ordered = [...ctxs].sort((a, b) => {
-        if (a.entropySymbol !== b.entropySymbol) return 0;
+        if (a.entropySymbol !== b.entropySymbol) return a.entropySymbol < b.entropySymbol ? -1 : 1;
         const sa = scoreByPair.get(a.pairKey) ?? -Infinity;
         const sb = scoreByPair.get(b.pairKey) ?? -Infinity;
         if (Math.abs(sb - sa) > 0.05) return sb - sa;

@@ -969,6 +969,11 @@ function saleUnwindTarget(pos: FlashLoopPositionRecord): string {
   return `${pos.id}:${pos.closedCollateralApyRaw}/${pos.collateralApyRaw}`;
 }
 
+function partialSaleRemainder(pos: FlashLoopPositionRecord, remaining: string, rules: FlashLoopStrcRules | null): boolean {
+  return !!rules && BigInt(pos.closedCollateralApyRaw) < BigInt(pos.collateralApyRaw)
+    && cmp(floorToStep(remaining, rules.qtyStep), rules.minQty) < 0;
+}
+
 function unverifiedTip(tx: FlashLoopTxRecord): boolean {
   if (!needsLoopSettlement(tx)) return false;
   let ctx: { receiptEvidenceVersion?: number; collateralSpentRaw?: string | null; pendingReceipt?: unknown } | null;
@@ -1944,11 +1949,23 @@ export class FlashLoopStrcHedger {
       : null;
 
     const baseMaxAttempts = role === 'unwind' ? MAX_UNWIND_ATTEMPTS : MAX_HEDGE_ATTEMPTS;
-    const savedAttempt = params.sale ? this.store.getMeta(params.sale.attemptsKey) : null;
-    const budget = savedAttempt?.match(/^(\d+)\/(\d+)$/);
-    const maxAttempts = budget ? Math.min(Number(budget[2]), baseMaxAttempts + HEDGE_MAX_SLICES - 1)
-      : baseMaxAttempts + (sliceCount > 1 ? sliceCount - 1 : 0);
-    const firstAttempt = savedAttempt === null ? 1 : budget ? Number(budget[1]) + 1 : maxAttempts + 1;
+    const budget = { lastAttempt: 0, limit: baseMaxAttempts + sliceCount - 1, orders: [] as string[] };
+    if (params.sale) {
+      const saved = this.store.getMeta(params.sale.attemptsKey);
+      if (saved !== null) {
+        try {
+          const old = JSON.parse(saved) as typeof budget;
+          if (!Number.isInteger(old.limit) || old.limit < baseMaxAttempts || old.limit > baseMaxAttempts + HEDGE_MAX_SLICES - 1
+            || !Number.isInteger(old.lastAttempt) || old.lastAttempt < 1 || old.lastAttempt > old.limit || !Array.isArray(old.orders)
+            || !old.orders.length || old.orders.length > old.lastAttempt || new Set(old.orders).size !== old.orders.length
+            || !old.orders.every(id => typeof id === 'string' && id.length > 0)) throw new Error();
+          Object.assign(budget, old);
+        } catch {
+          return { ok: false, filledQty: '0', avgPrice: null, remainingQty: desiredQty, attentionReason: '本次撤押的原委托登记无法核清，须人工核对' };
+        }
+      }
+    }
+    const maxAttempts = budget.limit;
     let remaining = desiredQty;
     let totalFilled = '0';
     let totalAvg: string | null = null;
@@ -1957,11 +1974,26 @@ export class FlashLoopStrcHedger {
     let adlReason: string | null = preCheck.adlReason;
     let adlClamped = false;
 
-    for (let attempt = firstAttempt; attempt <= maxAttempts; attempt++) {
+    for (let attempt = budget.lastAttempt + 1; attempt <= maxAttempts; attempt++) {
       if (signal.aborted) {
         return { ok: false, filledQty: totalFilled, avgPrice: totalAvg, remainingQty: remaining, attentionReason: null };
       }
       if (isZero(remaining) || cmp(remaining, rules.minQty) < 0) break;
+      if (params.sale && budget.orders.length) {
+        // 额外切片次数只供有成交的减仓使用。重启后仍按这笔撤押的原单终态计数。
+        const orders = budget.orders.map(id => this.store.getHedge(id));
+        if (orders.some(h => !h || h.positionId !== positionId || h.role !== 'unwind' || h.binanceAccountKey !== currentAccKey)) {
+          lastError = '本次撤押的已登记 STRC 委托归属不明，须人工核对';
+          break;
+        }
+        if (orders.some(h => h!.status === 'unknown' || h!.status === 'inflight')) {
+          return { ok: false, retryable: true, filledQty: totalFilled, avgPrice: totalAvg, remainingQty: remaining, attentionReason: '本次撤押的原委托尚未核清' };
+        }
+        if (orders.filter(h => isZero(h!.filledQty)).length >= MAX_UNWIND_ATTEMPTS) {
+          lastError = `本次撤押已有 ${MAX_UNWIND_ATTEMPTS} 笔平空委托终态零成交，须人工核对`;
+          break;
+        }
+      }
 
       if (attempt > 1) {
         try {
@@ -2150,7 +2182,11 @@ export class FlashLoopStrcHedger {
             rec.sentAt = this.now();
             this.store.tx(() => {
               this.store.upsertHedgeInflight(rec);
-              if (params.sale) this.store.setMeta(params.sale.attemptsKey, `${attempt}/${maxAttempts}`);
+              if (params.sale) {
+                budget.lastAttempt = attempt;
+                budget.orders.push(clientOrderId);
+                this.store.setMeta(params.sale.attemptsKey, JSON.stringify(budget));
+              }
             });
             persisted = true;
           },
@@ -4172,7 +4208,8 @@ export class ApyxFlashLoopEngine {
     for (const pos of this.store.listActivePositions('live')) {
       const key = `late_open_sale:${pos.id}`;
       if (!pos.closeTxHash || this.store.getMeta(key) !== null || !rawAmount(pos.closedCollateralApyRaw) || !rawAmount(pos.collateralApyRaw)) continue;
-      if (!pendingOpens.has(pos.id) && cmp(cumulativeUnwindForCollateral(pos, BigInt(pos.closedCollateralApyRaw)), pos.unwoundHedgeQty) <= 0) continue;
+      const remaining = sub(cumulativeUnwindForCollateral(pos, BigInt(pos.closedCollateralApyRaw)), pos.unwoundHedgeQty);
+      if (!pendingOpens.has(pos.id) && (cmp(remaining, '0') <= 0 || partialSaleRemainder(pos, remaining, this.hedger.lastRules()))) continue;
       const sale = this.provedSale(pos);
       if (sale) {
         if (!this.store.getMeta(`manual_sale_unwind:${saleUnwindTarget(pos)}`)) this.store.setMeta(key, sale.key);
@@ -4243,7 +4280,7 @@ export class ApyxFlashLoopEngine {
       const currentTarget = cumulativeUnwindForCollateral(fresh, BigInt(fresh.closedCollateralApyRaw));
       if (cmp(currentTarget, target) > 0) continue;
       const gap = sub(currentTarget, fresh.unwoundHedgeQty);
-      if (cmp(gap, '0') > 0) {
+      if (cmp(gap, '0') > 0 && !partialSaleRemainder(fresh, gap, this.hedger.lastRules())) {
         keepForManual(`规范撤押仍应平 ${gap} STRC，受原账户可平量或 Binance 数量规则限制，须人工核对`);
         continue;
       }

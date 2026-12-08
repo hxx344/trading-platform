@@ -7060,6 +7060,10 @@ test('v0.206.0 [P0 #2]: off-hours de-leveraging genuinely lowers LTV below cap (
     chain.ltvBps = 6_200n;
     chain.usdcBalance = 3_000n * 1_000_000n; // enough to pay down excess debt cleanly without selling collateral
     const posRestore = engine.store.getPosition('pos-p02-1')!;
+    assert.equal(posRestore.status, 'hedged');
+    assert.equal(posRestore.unwoundHedgeQty, '4.78');
+    const proportional = BigInt(posRestore.closedCollateralApyRaw) * 1000n;
+    assert.ok(proportional > col0 * 478n && proportional < col0 * 479n, '不足 0.01 STRC 的本次比例余量仍计入本仓，后续减仓继续累计');
     engine.store.updatePosition({ ...posRestore, status: 'hedged', closedCollateralApyRaw: '0', repaidDebtUsdcRaw: '0', updatedAt: nowMs });
     chain.blockNumber = 26_810_004;
     ws.pushBlock(26_810_004);
@@ -14225,13 +14229,13 @@ test('共享 STRC 的循环贷累计平空、人工归属和旧委托恢复', as
       status: '0x1', logs: deloopLogs(withdrawn * 10n ** 18n, assets * 1_000_000n, assets * 1_000_000n, proceeds * 1_000_000n) });
   };
 
-  await t.test('规范退仓的五次终态零成交跨断电共用额度，转人工后两次巡检和重启均不重发', async () => {
-    const dir = tempDir(), state = account('4'), block = 26_572_946, interrupted = new AbortController();
+  for (const [qty, cut] of [[4, 2], [200, 5]] as const) await t.test(`规范退仓 ${qty} STRC 第 ${cut} 次中断，五笔终态零成交后两轮巡检及重启均不重发`, async () => {
+    const dir = tempDir(), state = account(String(qty)), block = 26_572_946, interrupted = new AbortController();
     let at = now;
     const chain = defaultMockChain({ blockNumber: block, finalizedBlockNumber: block - 10, blockTimestampSec: now / 1000, collateralApy: 0n, debtUsdc: 0n, borrowShares: 0n });
     state.now = () => at;
     state.placeHook = (req, n) => {
-      if (n === 2) interrupted.abort();
+      if (n === cut) interrupted.abort();
       return report(req, '0', true);
     };
     const create = () => new ApyxFlashLoopEngine({ dataDir: dir, getMonitorSnapshot: () => makeSnapshot({ now: at, blockNumber: block }),
@@ -14240,10 +14244,10 @@ test('共享 STRC 的循环贷累计平空、人工归属和旧委托恢复', as
     let engine = create();
     try {
       await engine.setupWallet(BASE_WALLET);
-      engine.store.insertPosition(position('held', '4'));
+      engine.store.insertPosition(position('held', String(qty)));
       recordSale(engine, chain, ['held'], 100n, 40n, 125n);
       await engine.recoverOnBoot(interrupted.signal);
-      assert.equal(state.placed.length, 2);
+      assert.equal(state.placed.length, cut);
       await engine.drain();
       engine = create();
       await engine.recoverOnBoot(signal);
@@ -14262,7 +14266,31 @@ test('共享 STRC 的循环贷累计平空、人工归属和旧委托恢复', as
       assert.deepEqual(engine.store.listHedgesByPosition('held').map(h => h.attempt), [1, 2, 3, 4, 5]);
       state.placeHook = undefined;
       await engine.manualDeLoop({ requestId: 'operator-retry', positionId: 'held', confirmWallet: VAULT_ADDR, forceCloseShortOnly: true }, 'operator');
-      assert.deepEqual(state.placed.slice(5).map(o => [o.side, Number(o.quantity)]), [['buy', 4]]);
+      const manual = state.placed.slice(5);
+      assert.ok(manual.length > 0 && manual.every(o => o.side === 'buy' && o.reduceOnly));
+      assert.equal(manual.reduce((sum, o) => sum + Number(o.quantity), 0), qty);
+    } finally { await engine.drain(); rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  await t.test('大额撤押四笔零成交后一笔部分成交，第六笔按实际剩余量完成', async () => {
+    const dir = tempDir(), state = account('200'), block = 26_572_945;
+    const chain = defaultMockChain({ blockNumber: block, finalizedBlockNumber: block - 10, blockTimestampSec: now / 1000, collateralApy: 0n, debtUsdc: 0n, borrowShares: 0n });
+    state.placeHook = (req, n) => {
+      const fill = n <= 4 ? '0' : n === 5 ? '10' : req.quantity;
+      state.shortQty = String(Number(state.shortQty) - Number(fill));
+      return report(req, fill, true);
+    };
+    const engine = new ApyxFlashLoopEngine({ dataDir: dir, getMonitorSnapshot: () => makeSnapshot({ now, blockNumber: block }),
+      binance: makeFakeBinance(state), binanceBinding: BINANCE_BINDING, createRpcClient: () => makeFakeRpc(chain), now: () => now, sleep: async () => {}, log: () => {} });
+    try {
+      await engine.setupWallet(BASE_WALLET);
+      engine.store.insertPosition(position('sliced', '200'));
+      recordSale(engine, chain, ['sliced'], 100n, 40n, 125n);
+      await engine.recoverOnBoot(signal);
+      assert.deepEqual(engine.store.listHedgesByPosition('sliced').map(h => Number(h.filledQty)), [0, 0, 0, 0, 10, 190]);
+      assert.equal(state.placed.length, 6);
+      assert.equal(state.shortQty, '0');
+      assert.equal(engine.store.getPosition('sliced')?.status, 'closed');
     } finally { await engine.drain(); rmSync(dir, { recursive: true, force: true }); }
   });
 

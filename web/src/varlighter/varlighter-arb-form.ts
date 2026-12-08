@@ -112,8 +112,8 @@ export interface ArbVisibleFields {
   guardian: ArbNumberField[];
   /** 高级区：旧版档位兼容参数（旧档位全量展示；l2_band 下仅兜底展示存在校验错误的字段）。 */
   legacy: ArbNumberField[];
-  /** 是否在高级区展示旧版档位/库存模式选择器。 */
-  showLegacyMode: boolean;
+  /** 是否在高级区展示旧版库存模式选择器（仅非 l2_band；l2_band 恒锁定 rolling）。 */
+  showLegacyInventory: boolean;
   /** 是否在高级区展示顺序开仓对冲模式选择器（仅 l2_band + sequential）。 */
   showL2HedgeMode: boolean;
 }
@@ -148,7 +148,7 @@ export function arbVisibleFields(
     execution: pickFields(executionKeys),
     guardian: pickFields(guardianKeys),
     legacy: pickFields(legacyKeys),
-    showLegacyMode: !isL2,
+    showLegacyInventory: !isL2,
     showL2HedgeMode: isL2 && state.openMode === 'sequential',
   };
 }
@@ -187,7 +187,7 @@ export function arbLimitConflicts(
     out.maxClipsPerPair = `受实盘同时持仓上限 ${limits.maxOpen} 笔截断，实际最多同时持 ${limits.maxOpen} 笔`;
   }
   const maxSlip = parseFiniteNumber(form.maxIocSlippageBps);
-  const usesIocSlip = form.openMode === 'parallel_ioc' || (form.profile === 'l2_band' && form.l2HedgeMode === 'wide_ioc');
+  const usesIocSlip = form.openMode === 'parallel_ioc' || (form.profile === 'l2_band' && (form.l2HedgeMode ?? 'wide_ioc') === 'wide_ioc');
   if (usesIocSlip && maxSlip !== null && maxSlip > limits.slippageBps) {
     out.maxIocSlippageBps = `受实盘限价保护 ${limits.slippageBps} bps 截断，实际最高 ${limits.slippageBps} bps`;
   }

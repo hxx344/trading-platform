@@ -130,7 +130,7 @@ test('adaptive arb L089 dirty draft guard and candidate helpers', () => {
   assert.deepEqual(l2Main.execution.map(f => f.key), ['maxClipsPerPair', 'clipCooldownSec', 'minIocSlippageBps', 'maxIocSlippageBps']);
   assert.equal(l2Main.guardian.length, 0, '守卫未开启时隐藏 3 项保证金阈值');
   assert.equal(l2Main.legacy.length, 0, 'l2_band 下隐藏全部 8 项旧版数值参数');
-  assert.equal(l2Main.showLegacyMode, false);
+  assert.equal(l2Main.showLegacyInventory, false);
   assert.equal(l2Main.showL2HedgeMode, false, '并发模式下不展示顺序对冲选项');
 
   const l2SeqWide = arbVisibleFields({ profile: 'l2_band', openMode: 'sequential', guardianEnabled: true, l2HedgeMode: 'wide_ioc' });
@@ -154,7 +154,7 @@ test('adaptive arb L089 dirty draft guard and candidate helpers', () => {
   assert.equal(legacyParallel.l2Tuning.length, 0);
   assert.equal(legacyParallel.execution.length, 4);
   assert.equal(legacyParallel.legacy.length, ARB_LEGACY_KEYS.length);
-  assert.equal(legacyParallel.showLegacyMode, true);
+  assert.equal(legacyParallel.showLegacyInventory, true);
   assert.equal(legacyParallel.showL2HedgeMode, false);
 
   const legacySeq = arbVisibleFields({ profile: 'standard', openMode: 'sequential', guardianEnabled: false });
@@ -181,8 +181,48 @@ test('adaptive arb L089 dirty draft guard and candidate helpers', () => {
     { perTradeUsd: 100, maxOpen: 1, slippageBps: 30 },
   );
   assert.deepEqual(conflictsSeq, {}, '顺序模式下不报 IOC 滑点截断冲突');
+
+  const conflictsL2SeqWide = arbLimitConflicts(
+    { profile: 'l2_band', openMode: 'sequential', l2HedgeMode: 'wide_ioc', clipUsd: '100', maxClipsPerPair: '1', maxIocSlippageBps: '50' },
+    { perTradeUsd: 100, maxOpen: 1, slippageBps: 30 },
+  );
+  assert.match(conflictsL2SeqWide.maxIocSlippageBps ?? '', /30/, 'l2_band 顺序 wide_ioc 应报 IOC 滑点截断');
+  const conflictsL2SeqDefault = arbLimitConflicts(
+    { profile: 'l2_band', openMode: 'sequential', clipUsd: '100', maxClipsPerPair: '1', maxIocSlippageBps: '50' },
+    { perTradeUsd: 100, maxOpen: 1, slippageBps: 30 },
+  );
+  assert.match(conflictsL2SeqDefault.maxIocSlippageBps ?? '', /30/, 'l2_band 顺序缺省 l2HedgeMode 与 wide_ioc 口径一致');
+  const conflictsL2SeqEcon = arbLimitConflicts(
+    { profile: 'l2_band', openMode: 'sequential', l2HedgeMode: 'economic', clipUsd: '100', maxClipsPerPair: '1', maxIocSlippageBps: '50' },
+    { perTradeUsd: 100, maxOpen: 1, slippageBps: 30 },
+  );
+  assert.deepEqual(conflictsL2SeqEcon, {}, 'l2_band 顺序 economic 不报 IOC 滑点截断');
+
   assert.equal(hasArbErrorsIn({ minEntryBps: 'bad' }, ARB_COLLAPSED_KEYS), true);
   assert.equal(hasArbErrorsIn({ clipUsd: 'bad' }, ARB_COLLAPSED_KEYS), false);
+
+  // 存量 standard / thin_edge 用户只改金额时，保留原档位与库存模式不被静默改写
+  const legacyThinBase = arbConfigForm({ ...DEFAULT_ARB_CONFIG, profile: 'thin_edge', inventoryMode: 'discrete' });
+  const legacyThinParsed = parseArbConfigForm({ ...legacyThinBase, clipUsd: '420' });
+  assert.equal(legacyThinParsed.ok, true);
+  if (legacyThinParsed.ok) {
+    assert.equal(legacyThinParsed.value.profile, 'thin_edge');
+    assert.equal(legacyThinParsed.value.inventoryMode, 'discrete');
+    assert.equal(legacyThinParsed.value.clipUsd, 420);
+  }
+  const legacyStdParsed = parseArbConfigForm({ ...base, clipUsd: '380' });
+  assert.equal(legacyStdParsed.ok, true);
+  if (legacyStdParsed.ok) {
+    assert.equal(legacyStdParsed.value.profile, 'standard');
+    assert.equal(legacyStdParsed.value.inventoryMode, 'discrete');
+  }
+
+  // 宽哥预设保留守卫字段；若守卫预先有非法值，切换后折叠区仍准确计数并兜底显露
+  const kuangeBadGuard = applyKuangeIoXyzPreset({ ...base, guardianEnabled: false, guardianTriggerPct: '60', guardianRecoverPct: '70' });
+  const kuangeGuardErrors = arbFieldErrors(kuangeBadGuard);
+  assert.equal(arbCollapsedErrorCount(kuangeGuardErrors, 'l2_band'), 2);
+  assert.equal(arbVisibleFields(kuangeBadGuard, kuangeGuardErrors).guardian.length, 3);
+  assert.equal(parseArbConfigForm(kuangeBadGuard).ok, false);
 
   // l2_band 可选空轨 + 宽哥保守起步预设（含从脏旧字段一键切回有效状态）
   assert.ok(KUANGE_IO_XYZ_PRESET_NOTE.includes('300'));

@@ -145,14 +145,14 @@ export function VarLighterArb({
     + visible.execution.length
     + visible.guardian.length
     + visible.legacy.length
-    + 1
+    + 2
     + (visible.showL2HedgeMode ? 1 : 0)
-    + (visible.showLegacyMode ? 2 : 0);
+    + (visible.showLegacyInventory ? 1 : 0);
   const advSummaryParts = [
     ...(visible.l2Tuning.length ? ['穿档与库存'] : []),
-    '执行与滑点',
+    '执行与档位',
     ...(visible.guardian.length ? ['保证金阈值'] : []),
-    ...(visible.showLegacyMode || visible.legacy.length ? ['旧版兼容'] : []),
+    ...(visible.showLegacyInventory || visible.legacy.length ? ['旧版兼容'] : []),
   ];
   const activeSelectedCount = data.config.enabled ? data.candidates.filter(c => c.arbSelected).length : 0;
   const savedUnlinked = data.config.enabled ? data.candidates.filter(c => c.arbSelected && !c.liveSelected) : [];
@@ -471,8 +471,24 @@ export function VarLighterArb({
         ) : null}
 
         <div className="vl-arb-adv-group">
-          <h3 className="vl-arb-adv-title">执行与滑点</h3>
+          <h3 className="vl-arb-adv-title">执行与档位</h3>
           <div className="vl-arb-toggles">
+            <label className="vl-arb-mode">
+              <span>策略档位</span>
+              <select
+                value={form.profile}
+                onChange={e => {
+                  const nextProfile = e.target.value as ArbConfigForm['profile'];
+                  setForm(v => ({
+                    ...v,
+                    profile: nextProfile,
+                    ...(nextProfile === 'l2_band' && v.profile !== 'l2_band' ? { inventoryMode: 'rolling', l2HedgeMode: 'wide_ioc' } : {}),
+                  }));
+                }}
+              >
+                {ARB_PROFILE_OPTIONS.map(opt => <option key={opt.value} value={opt.value}>{opt.label}</option>)}
+              </select>
+            </label>
             <label className="vl-arb-mode">
               <span>开仓执行方式</span>
               <select value={form.openMode} onChange={e => setForm(v => ({ ...v, openMode: e.target.value as ArbConfig['openMode'] }))}>
@@ -500,27 +516,11 @@ export function VarLighterArb({
           </div>
         ) : null}
 
-        {visible.showLegacyMode || visible.legacy.length ? (
+        {visible.showLegacyInventory || visible.legacy.length ? (
           <div className="vl-arb-adv-group">
             <h3 className="vl-arb-adv-title">旧版档位兼容参数</h3>
-            {visible.showLegacyMode ? (
+            {visible.showLegacyInventory ? (
               <div className="vl-arb-toggles">
-                <label className="vl-arb-mode">
-                  <span>策略档位</span>
-                  <select
-                    value={form.profile}
-                    onChange={e => {
-                      const nextProfile = e.target.value as ArbConfigForm['profile'];
-                      setForm(v => ({
-                        ...v,
-                        profile: nextProfile,
-                        ...(nextProfile === 'l2_band' && v.profile !== 'l2_band' ? { inventoryMode: 'rolling', l2HedgeMode: 'wide_ioc' } : {}),
-                      }));
-                    }}
-                  >
-                    {ARB_PROFILE_OPTIONS.map(opt => <option key={opt.value} value={opt.value}>{opt.label}</option>)}
-                  </select>
-                </label>
                 <label className="vl-arb-mode">
                   <span>库存模式</span>
                   <select

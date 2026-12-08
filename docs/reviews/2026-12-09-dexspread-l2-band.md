@@ -41,9 +41,13 @@
   - `backtest.ts:163-167,171` 对齐跨时段 `smoothed` 与 `ALL_REGIMES` 24/7 回测；
   - `test/dex-l2-arb.test.ts` 补齐 `a_cheap` 穿档、`HyperliquidStream` 超时 `tick()` 与 `onclose` 重连保持 `fast: true`、`wide_ioc` 第二腿 `unknown` 重启 `resolvePending`（L039）及 `partialClose` 紧急升级强平全数验证。
 
-### 二轮增量复审结论
+### 二轮与三轮增量复审结论
 
-- **结论**：**通过（P0 = 0，P1 = 0，P2 = 0）**，全部共享契约调用方及失败路径回归断言已核验闭环，无需升级三轮审查，满足合入与发布门槛。
+- **二轮增量复审（`cf879ab3..673419cd`，`flash` 档）**：通过（P0: 0，P1: 0，P2: 0）。
+- **分支 CI 回归纠偏（`8c7daff3..aaa8ff26`）与三轮增量复审（`flash` 档）**：
+  - 首轮分支 CI（`48138800053`）除 `test (4)` 外（`check`、`lint`、`install 1-8`、`watch`、`web-browser 1/2` 与其余 5 个测试分片）全部通过；`test (4)` 在 `test/varlighter.test.ts:3160` 检出旧版 `v0.111.2` `stuck` 部分平仓记录期望 `strategyOf().notionalUsd` 保持原开仓额（`200.8`）不缩放。
+  - 修复（`aaa8ff26`）：将 `engine.ts` 的 `strategyOf(position)` 完全还原至 `origin/main` 口径，新增独立 `remainingNotionalOf(position)` 供 `signedNetNotionalOf` 与 `arbView().openClipNotional` 使用，避免影响旧版持仓视图与全平台已平仓详情；本地 `pnpm check`、`pnpm build:web` 及含 `test/varlighter.test.ts` 在内的 228 项相关测试全通过。
+  - 三轮 `flash` 只读增量复审（`8c7daff3..aaa8ff26`）核验 `strategyOf` 与 `origin/main` 完全一致、`remainingNotionalOf` 调用口径一致，**P0 = 0，P1 = 0，P2 = 0，满足合并门槛**。
 - **[P3][不阻塞登记] `web/src/varlighter/ArbAdaptivePanel.tsx:98` `buildArbConfigBounds`**
   - **说明**：保留 `inventoryMode: config.inventoryMode ?? 'discrete'` fallback；该字段仅作透传且不被下游消费、服务端 `config` 已归一化，不影响行为与安全。
 

@@ -4141,6 +4141,11 @@ test('HTTP 层停用 EOA 接入：未绑定时拒绝各种非金库载荷且不�
     assert.equal(wallet.mode, 'vault');
     assert.equal(wallet.vaultAddress?.toLowerCase(), world.vaultAddress.toLowerCase());
     assert.equal(wallet.operatorAddress?.toLowerCase(), TEST_ADDR.toLowerCase(), 'Operator 必须来自 operatorPrivateKey，而非混带的 privateKey');
+    await world.applyOwnerCall(encodeSetOperatorCall(OTHER_ADDR));
+    const rotated = await fetch(`${base}/api/apyx/exec/wallet/rotate-operator`, { method: 'POST', headers,
+      body: JSON.stringify({ confirmVault: world.vaultAddress, previousOperator: TEST_ADDR, operatorPrivateKey: OTHER_PK }) });
+    assert.equal(rotated.status, 200);
+    assert.equal((await rotated.json() as { wallet: { operatorAddress: string } }).wallet.operatorAddress, OTHER_ADDR);
   } finally {
     await new Promise<void>(resolve => { server.closeAllConnections?.(); server.close(() => resolve()); });
     await engine.drain();

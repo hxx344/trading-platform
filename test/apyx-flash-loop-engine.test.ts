@@ -1229,6 +1229,8 @@ test('HTTP routes: /api/apyx/flash-loop/* strict 403 for read-only token, exactK
       ['GET', '/api/apyx/flash-loop/history?limit=10'],
       ['POST', '/api/apyx/flash-loop/quote'],
       ['POST', '/api/apyx/flash-loop/config'],
+      ['POST', '/api/apyx/flash-loop/wallet/rotate-operator'],
+      ['POST', '/api/apyx/exec/wallet/rotate-operator'],
       ['GET', '/api/apyx/flash-loop/nonexistent'],
     ] as const) {
       const res = await fetch(`${base}${path}`, {
@@ -1353,6 +1355,11 @@ test('HTTP routes: /api/apyx/flash-loop/* strict 403 for read-only token, exactK
     assert.equal(cdJson.to, VAULT_ADDR);
     assert.ok(cdJson.data.startsWith('0x'));
     assert.equal(cdJson.action, 'setRouter');
+    chain.vaultOperator = COW_ADDR;
+    const rotated = await fetch(`${base}/api/apyx/flash-loop/wallet/rotate-operator`, { method: 'POST', headers: sesHeaders,
+      body: JSON.stringify({ confirmVault: VAULT_ADDR, previousOperator: OP_ADDR, operatorPrivateKey: COW_PK }) });
+    assert.equal(rotated.status, 200);
+    assert.equal((await rotated.json() as { wallet: { operatorAddress: string } }).wallet.operatorAddress, COW_ADDR);
   } finally {
     await new Promise<void>(resolve => server.close(() => resolve()));
     await fl.drain();

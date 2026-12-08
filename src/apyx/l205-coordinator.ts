@@ -5,7 +5,7 @@
 //    并通过按 accountKey 隔离的串行对冲队列防止并发下单/查证竞态，解锁 CoW + 循环贷 24×7 并发实盘；
 // 3) 支持独立 Binance 子账户模式（不同 accountKey 完全物理隔离，零互相等待）；
 // 4) 对外部多头、外部额外空头与非归属挂单保持零容忍；对 ADL 减仓漂移（remoteShort < sum(ownNetShort)）
-//    提供明确识别与告警，并在减险 reduceOnly 平空通道放行按 min(remoteShort, needClose) 结清剩余裸空；
+//    提供明确识别与告警，减险时从远端空仓扣除其他仓位的份额，并校验仍可能成交的挂单；
 // 5) 任一在途对冲期间绝不 fail-open 清空既有 L205 阻断原因，任一引擎建库降级即 fail-closed 阻断共享账户。
 import type { AccountBinding, AccountSnapshot, OpenOrder } from '../contracts.ts';
 import type { VenueConnector } from '../connector.ts';
@@ -124,6 +124,12 @@ function clampNonNegative(value: string): string {
   return cmp(value, '0') > 0 ? value : '0';
 }
 
+/** OpenOrder 只有身份字段。未知平空单可能先于本单成交，账户快照不能用来预留它的剩余量。 */
+export function unattributedCloseOrderIssue(otherOwnNetShort: string, orderCount: number): string | null {
+  if (orderCount === 0 || isZero(otherOwnNetShort)) return null;
+  return `Binance 有 ${orderCount} 笔无法归属的 ${APYX_HEDGE_SYMBOL} 挂单或条件单，须保留其他仓位的 ${otherOwnNetShort} STRC 空单，待原单核清后再平空`;
+}
+
 /**
  * 统一权威减险平空上限计算（P0 #1，供 CoW 与 Flash-Loop 共用）：
  * - 在 ADL 或人工减仓（remoteShort < totalOwnNetShort）后，强制先扣减其他引擎（及本引擎其他活跃仓位）的净空仓
@@ -214,6 +220,7 @@ export class ApyxL205Coordinator {
 
   private readonly participants = new Map<ApyxL205EngineId, ApyxL205Participant>();
   private readonly degradedErrors = new Map<ApyxL205EngineId, string>();
+  private readonly detachedLedgers = new Map<ApyxL205EngineId, { clearAccounts: Set<string>; busy: boolean }>();
 
   // 进程级同步占号锁：按 accountKey 追踪 pending（正在异步预检启动中）与 active（已进入 running/live）。
   private readonly pendingClaims = new Map<ApyxL205EngineId, { accountKey: string; token: symbol }>();
@@ -234,10 +241,26 @@ export class ApyxL205Coordinator {
   registerParticipant(participant: ApyxL205Participant): () => void {
     this.participants.set(participant.engineId, participant);
     this.degradedErrors.delete(participant.engineId);
+    this.detachedLedgers.delete(participant.engineId);
     return () => {
-      if (this.participants.get(participant.engineId) === participant) {
-        this.participants.delete(participant.engineId);
+      if (this.participants.get(participant.engineId) !== participant) return;
+      // 一个执行库可能先于兄弟引擎完成 drain；其账本离线期间，不能把已有持仓视为零。
+      const clearAccounts = new Set<string>();
+      const keys = new Set([...this.participants.values()].map(p => p.accountKey()));
+      const bound = participant.accountKey();
+      let busy = false;
+      for (const key of keys) {
+        if (!key) continue;
+        try {
+          const ledger = participant.readLedger(key);
+          if (ledger.hasUnknownBinding || ledger.ledgerError || ledger.activeOnAccount || ledger.hasAttention
+            || !isZero(ledger.ownNetShort) || ledger.unsettledOrders.length
+            || (bound === key && ledger.inFlightCount > 0)) busy = true;
+          else clearAccounts.add(key);
+        } catch { busy = true; }
       }
+      this.detachedLedgers.set(participant.engineId, { clearAccounts, busy });
+      this.participants.delete(participant.engineId);
       this.releaseActivation(participant.engineId);
     };
   }
@@ -251,10 +274,15 @@ export class ApyxL205Coordinator {
     }
   }
 
-  degradedReason(excludeEngineId?: ApyxL205EngineId): string | null {
+  degradedReason(excludeEngineId?: ApyxL205EngineId, accountKey?: string): string | null {
     for (const [id, reason] of this.degradedErrors) {
       if (id !== excludeEngineId) {
         return `L205 安全阻断：${ENGINE_LABELS[id]}处于降级不可用态，无法核对共享 ${APYX_HEDGE_SYMBOL} 子账本（${reason}）`;
+      }
+    }
+    for (const [id, ledger] of this.detachedLedgers) {
+      if (id !== excludeEngineId && (accountKey ? !ledger.clearAccounts.has(accountKey) : ledger.busy)) {
+        return `${ENGINE_LABELS[id]}账本已离线，须待该账本恢复后重新核对 ${APYX_HEDGE_SYMBOL} 持仓和委托`;
       }
     }
     return null;
@@ -330,7 +358,7 @@ export class ApyxL205Coordinator {
     accountKey: string,
     extra?: ApyxL205ExternalChecks,
   ): ApyxL205ActivationResult {
-    const degraded = this.degradedReason(engineId);
+    const degraded = this.degradedReason(engineId, accountKey);
     if (degraded) return { ok: false, reason: degraded };
     const ext = this.checkExternalConflict(extra);
     if (ext) return { ok: false, reason: ext };
@@ -360,7 +388,7 @@ export class ApyxL205Coordinator {
     if (!pending || pending.token !== token || pending.accountKey !== accountKey) {
       return { ok: false, reason: 'L205 同步占号锁已失效或被并发控制操作抢占' };
     }
-    const degraded = this.degradedReason(engineId);
+    const degraded = this.degradedReason(engineId, accountKey);
     if (degraded) {
       this.pendingClaims.delete(engineId);
       return { ok: false, reason: degraded };
@@ -487,7 +515,7 @@ export class ApyxL205Coordinator {
 
   /** 对外（oil 开关、native-spread、aster-wick）统一出口：任一引擎降级、忙碌或持有占号锁即标记占用 STRCUSDT。 */
   busySymbols(): ReadonlySet<string> {
-    if (this.degradedErrors.size > 0 || this.pendingClaims.size > 0 || this.activeClaims.size > 0) {
+    if (this.degradedReason() || this.pendingClaims.size > 0 || this.activeClaims.size > 0) {
       return new Set([APYX_HEDGE_SYMBOL]);
     }
     for (const p of this.participants.values()) {
@@ -531,6 +559,9 @@ export class ApyxL205Coordinator {
       selfEngineNetShort: byEngine[params.engineId] ?? '0',
       targetPositionNetShort: params.targetPositionNetShort,
     });
+    if (this.degradedReason(params.engineId, params.accountKey)) {
+      return { ...cap, remoteAvailableAfterOthers: '0', maxCloseableShort: '0', byEngine, totalOwnNetShort };
+    }
     return { ...cap, byEngine, totalOwnNetShort };
   }
 
@@ -539,8 +570,7 @@ export class ApyxL205Coordinator {
    * 严格保证：
    * - remoteLong 必须为 0；
    * - 开仓/巡检/零影响判定（allowAdlForUnwind=false）：remoteShort === sum(ownNetShort) 且非归属挂单零容忍；
-   * - 减险 reduceOnly 平空（allowAdlForUnwind=true）：ADL 减仓、外部额外空仓与非归属挂单不阻断减险，
-   *   但严格通过统一公式 min(selfClaimedNetShort, max(0, remoteShort - otherOwnNetShort)) 截断可平上限。
+   * - 减险 reduceOnly 平空按实际剩余空仓扣除其他仓位的归属。存在未归属挂单且需要保护其他仓位时，等待原单核清。
    */
   evaluateAccountSnapshot(params: {
     engineId: ApyxL205EngineId;
@@ -582,7 +612,7 @@ export class ApyxL205Coordinator {
       selfLedgerFallback,
     } = params;
 
-    const degraded = this.degradedReason(engineId);
+    const degraded = this.degradedReason(engineId, accountKey);
     if (degraded) {
       return makeBlockedResult(accountKey, 'degraded', degraded, { accountSnapshot: snapshot });
     }
@@ -629,7 +659,7 @@ export class ApyxL205Coordinator {
         );
       }
       const isPeer = id !== engineId;
-      const filteredUnsettled = ledger.unsettledOrders.filter(o => o.clientOrderId !== excludeClientOrderId);
+      const filteredUnsettled = ledger.unsettledOrders.filter(o => isPeer || o.clientOrderId !== excludeClientOrderId);
       if (isPeer && blockOnPeerUnsettled && filteredUnsettled.length > 0) {
         return makeBlockedResult(
           accountKey,
@@ -716,6 +746,13 @@ export class ApyxL205Coordinator {
     const breakdown = Object.entries(byEngine).map(([k, v]) => `${k}=${v}`).join(' + ');
 
     if (unattributedOpenOrders.length > 0) {
+      const closeIssue = allowAdlForUnwind && unattributedCloseOrderIssue(cap.otherOwnNetShort, unattributedOpenOrders.length);
+      if (closeIssue) {
+        return makeBlockedResult(accountKey, 'unattributed_orders', closeIssue, {
+          byEngine, totalOwnNetShort, otherOwnNetShort: cap.otherOwnNetShort, remoteShort, remoteLong,
+          adlDeficit, excessShort, unattributedOpenOrders, accountSnapshot: snapshot,
+        });
+      }
       if (diff < 0) {
         const reason = `Binance 账户存在 ${unattributedOpenOrders.length} 笔无法归属的 ${APYX_HEDGE_SYMBOL} 挂单或条件单，且空仓（${remoteShort}）低于 Apyx 合并账本（${totalOwnNetShort}${breakdown ? `：${breakdown}` : ''}）少 ${adlDeficit}（疑似 ADL 减仓或外部平仓）`;
         const canUnwind = allowAdlForUnwind && allowExternalDriftForUnwind;
@@ -844,7 +881,7 @@ export class ApyxL205Coordinator {
       return makeBlockedResult('invalid', 'participant_issue', 'Binance 执行账户绑定无效');
     }
 
-    const degraded = this.degradedReason(params.engineId);
+    const degraded = this.degradedReason(params.engineId, key);
     if (degraded) return makeBlockedResult(key, 'degraded', degraded);
     const ext = this.checkExternalConflict(params.extraExternal);
     if (ext) return makeBlockedResult(key, 'external_conflict', ext);

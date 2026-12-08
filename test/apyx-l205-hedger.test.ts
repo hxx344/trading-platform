@@ -377,7 +377,7 @@ test('[P0 #1] 统一平空上限 computeSafeCloseShortCap 与共享 L205 协调�
   }
 });
 
-test('[P2 #2] 外部空仓与非归属挂单仅阻断开仓，绝不阻塞减险平空且严守本仓归属上限（含协调器与独立兜底双路径）', async () => {
+test('共享 STRC 平空须给其他仓保留空单，未归属挂单核清后按实际可用量减仓', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'apyx-l205-ext-unwind-'));
   const store = ApyxExecStore.openInDir(dir);
   const now = 1_800_000_000_000;
@@ -438,7 +438,7 @@ test('[P2 #2] 外部空仓与非归属挂单仅阻断开仓，绝不阻塞减险
     // 清理 openPos 为 closed，避免干扰后续平仓测试账本
     store.updatePosition({ ...store.getPosition(openPos.id)!, status: 'closed', closedAt: now });
 
-    // 2) 减险平空（unwindShort）遇到外部额外空仓(4) + 非归属挂单时放行，但严格仅平本仓 3.9，完整保留 Loop(5) + 外部(4) = 9
+    // 订单快照只含 ID，未知买单随时可先成交，不能用当前空仓余额代替它的剩余数量。
     const unwindPos = seedVerifiedLivePosition(store, {
       id: 'pos-unwind-ext',
       seedByte: 'b2',
@@ -447,17 +447,24 @@ test('[P2 #2] 外部空仓与非归属挂单仅阻断开仓，绝不阻塞减险
       targetStrcQty: '3.9',
       hedgedStrcQty: '3.9',
     });
-    const unwindRes = await hedger.unwindShort(unwindPos.id, DEFAULT_APYX_EXEC_CONFIG, new AbortController().signal, { manualClose: true });
-    assert.equal(unwindRes.ok, true, '外部空仓与非归属挂单不得阻塞减险 reduceOnly 平空');
+    const signal = new AbortController().signal;
+    const held = await hedger.unwindShort(unwindPos.id, DEFAULT_APYX_EXEC_CONFIG, signal, { manualClose: true });
+    assert.equal(held.ok, false);
+    assert.match(held.attentionReason ?? '', /保留其他仓位的 5 STRC/);
+    assert.equal(bn.placed.length, 0);
+    assert.equal(bnState.shortQty, '12.9');
+    bnState.openOrders = [];
+    const unwindRes = await hedger.unwindShort(unwindPos.id, DEFAULT_APYX_EXEC_CONFIG, signal, { manualClose: true });
+    assert.equal(unwindRes.ok, true);
     assert.equal(unwindRes.filledQty, '3.9');
     assert.equal(bnState.shortQty, '9', '必须保留 Loop 的 5 与外部空仓 4 共 9，绝不误平');
     assert.ok(alerts.some(t => t.includes('减险平空告警')));
 
-    // 3) 叠加场景：非归属挂单 + ADL 漂移同时发生 -> 仍放行平空但严守 ADL 上限（CoW 10 + Loop 10, remote 12 -> 仅平 2）
+    // 未知条件单可以在 ADL 后继续吃掉剩余额度。它最终先平了 2，余下 10 必须全归循环贷。
     store.updatePosition({ ...store.getPosition(unwindPos.id)!, status: 'closed', closedAt: now });
     loopShort = '10';
     bnState.shortQty = '12';
-    bnState.openOrders = [unattributedOrder];
+    bnState.openOrders = [{ symbol: APYX_HEDGE_SYMBOL, clientOrderId: null, remoteId: 'algo-201' }];
     const comboPos = seedVerifiedLivePosition(store, {
       id: 'pos-combo-adl-order',
       seedByte: 'b3',
@@ -466,10 +473,15 @@ test('[P2 #2] 外部空仓与非归属挂单仅阻断开仓，绝不阻塞减险
       targetStrcQty: '10',
       hedgedStrcQty: '10',
     });
-    const comboRes = await hedger.unwindShort(comboPos.id, DEFAULT_APYX_EXEC_CONFIG, new AbortController().signal, { manualClose: true });
-    assert.equal(comboRes.ok, true);
-    assert.equal(comboRes.adlDetected, true, '非归属挂单与 ADL 同时存在时仍须识别 ADL 漂移');
-    assert.equal(comboRes.filledQty, '2', '非归属挂单 + ADL 下仍严守 max(0, 12 - 10) = 2');
+    const beforeCombo = bn.placed.length;
+    const comboRes = await hedger.unwindShort(comboPos.id, DEFAULT_APYX_EXEC_CONFIG, signal, { manualClose: true });
+    assert.equal(comboRes.ok, false);
+    assert.equal(bn.placed.length, beforeCombo);
+    bnState.shortQty = '10';
+    bnState.openOrders = [];
+    const exhausted = await hedger.unwindShort(comboPos.id, DEFAULT_APYX_EXEC_CONFIG, signal, { manualClose: true });
+    assert.equal(exhausted.ok, false);
+    assert.equal(bn.placed.length, beforeCombo);
     assert.equal(bnState.shortQty, '10');
 
     // 4) 安全边界：外部多头（external_long）与兄弟引擎未结委托仍严格阻断平空
@@ -496,6 +508,10 @@ test('[P2 #2] 外部空仓与非归属挂单仅阻断开仓，绝不阻塞减险
     const peerBlocked = await hedger.unwindShort(guardPos.id, DEFAULT_APYX_EXEC_CONFIG, new AbortController().signal, { manualClose: true });
     assert.equal(peerBlocked.ok, false, '兄弟引擎存在未核清在途委托时净仓归属未定，必须阻断');
     assert.equal(bn.placed.length, placedBeforeLong);
+    const noImpact = shared.evaluateAccountSnapshot({ engineId: 'cow', accountKey: TEST_BINANCE_KEY,
+      snapshot: makeAccountSnap('13.9'), excludeClientOrderId: 'fl-inflight-1', blockOnPeerUnsettled: true });
+    assert.equal(noImpact.status, 'blocked', '本仓查无核验只能排除它自己的原委托');
+    assert.match(noImpact.reason ?? '', /fl-inflight-1/);
     loopUnsettled = [];
 
     // 5) 无 coordinator 独立兜底路径同样满足：外部空仓 + 非归属挂单阻断开仓、放行减险平空并严守本仓上限
@@ -531,6 +547,45 @@ test('[P2 #2] 外部空仓与非归属挂单仅阻断开仓，绝不阻塞减险
   } finally {
     store.close();
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('原账户快照返回前兄弟执行库下线，恢复账本后才释放其占用，新代次不受旧清理影响', async () => {
+  for (const sharedAccount of [true, false]) {
+    const activeBinding = sharedAccount ? BINANCE_BINDING : { ...BINANCE_BINDING, accountId: '99887767' };
+    const activeKey = hedgeAccountKey(activeBinding)!;
+    const coord = createApyxL205Coordinator();
+    const cow = {
+      engineId: 'cow' as const, accountKey: () => TEST_BINANCE_KEY,
+      readLedger: (key: string) => makeLedger(key === TEST_BINANCE_KEY ? '4' : '0'),
+      isExternallyBusy: () => true,
+    };
+    const closeOld = coord.registerParticipant(cow);
+    coord.registerParticipant({ engineId: 'flash_loop', accountKey: () => activeKey,
+      readLedger: key => makeLedger(key === activeKey ? '5' : '0'), isExternallyBusy: () => true });
+    const snapshot = { ...makeAccountSnap(sharedAccount ? '7' : '5'), accountId: activeBinding.accountId };
+    let resolveAccount!: (snapshot: AccountSnapshot) => void;
+    const received = new Promise<AccountSnapshot>(resolve => { resolveAccount = resolve; });
+    const binance = makeFakeBinance({ now: Date.now, ask: '100.05', bid: '99.95', shortQty: '5', openOrders: [] });
+    binance.connector.account = () => received;
+    const checked = coord.verifyAccount({ engineId: 'flash_loop', binance: binance.connector,
+      binding: activeBinding, signal: new AbortController().signal, targetPositionNetShort: '5', allowAdlForUnwind: true });
+    closeOld();
+    resolveAccount(snapshot);
+    const result = await checked;
+    assert.equal(result.status, sharedAccount ? 'blocked' : 'ok');
+    assert.equal(result.maxCloseableRemoteShort, sharedAccount ? '0' : '5');
+    assert.equal(coord.computeCloseShortCap({ engineId: 'flash_loop', accountKey: activeKey,
+      remoteShort: sharedAccount ? '7' : '5', targetPositionNetShort: '5' }).maxCloseableShort, sharedAccount ? '0' : '5');
+    coord.registerParticipant({ ...cow });
+    const claim = coord.beginActivation('cow', TEST_BINANCE_KEY);
+    assert.ok(claim.ok);
+    closeOld();
+    assert.equal(coord.commitActivation('cow', TEST_BINANCE_KEY, claim.token).ok, true);
+    const restored = coord.evaluateAccountSnapshot({ engineId: 'flash_loop', accountKey: activeKey, snapshot,
+      targetPositionNetShort: '5', allowAdlForUnwind: true });
+    assert.equal(restored.status, 'ok');
+    assert.equal(restored.maxCloseableRemoteShort, sharedAccount ? '3' : '5');
   }
 });
 

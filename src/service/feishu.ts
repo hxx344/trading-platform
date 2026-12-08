@@ -495,7 +495,7 @@ export function createNotifier({ file, events, latestSeq, pairs, incidentPair, j
     let prepared = stmtCache.get(sql);
     if (!prepared) {
       prepared = db.prepare(sql);
-      stmtCache.set(sql, prepared);
+      if (stmtCache.size < 64) stmtCache.set(sql, prepared);
     }
     return prepared;
   };

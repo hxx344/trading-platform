@@ -42,4 +42,4 @@ for (const res of results) {
   if (res.output) process.stderr.write(res.output);
   if (res.code !== 0) failed = true;
 }
-process.exit(failed ? 1 : 0);
+process.exitCode = failed ? 1 : 0;

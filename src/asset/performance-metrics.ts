@@ -40,8 +40,9 @@ function dayTime(date: string): number {
     const y = Number(date.slice(0, 4)), m = Number(date.slice(5, 7)), d = Number(date.slice(8, 10));
     if (Number.isInteger(y) && Number.isInteger(m) && Number.isInteger(d) && m >= 1 && m <= 12 && d >= 1 && d <= 31
       && /^\d{4}-\d{2}-\d{2}$/.test(date)) {
-      const utc = Date.UTC(y, m - 1, d);
-      const check = new Date(utc);
+      const check = new Date(Date.UTC(y, m - 1, d));
+      if (y < 100) check.setUTCFullYear(y, m - 1, d);
+      const utc = check.getTime();
       if (check.getUTCFullYear() === y && check.getUTCMonth() === m - 1 && check.getUTCDate() === d) {
         result = utc - BEIJING_OFFSET_MS;
       }

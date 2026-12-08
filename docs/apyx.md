@@ -748,3 +748,23 @@ EOA 以热钱包、Vault 以金库作为订单所有者和收款人。单笔查�
 - 不在一个面板里连续部署两个金库：绑定都在各自页签完成，分开更不容易混用 Operator。
 - 不部署 `PoolSwapAdapter`：循环贷绑定时它是可选项，仍按原方式在 `profile.json` 中补填。
 - 不经服务端或服务器热钱包代发：部署交易只由冷钱包签名。
+
+## 15 安全审计整改与高水位防毒化加固（v0.219.2，R3，回滚版本 v0.219.1）
+
+### 15.1 背景、范围与定级
+
+- **风险定级**：**R3（高风险）** — 基于对 `v0.213.0`（`702b22b6`）及私仓 `hxx344/vault-contracts`（`5df714c`，三份合约 0 漏洞，不改动合约）的全面只读审计报告，一次性修复公开仓后端与页面确认的 7 项安全/可用性缺陷及同类兄弟路径，完成三轮独立只读 R3 审查收口后变基至 `v0.219.1`（`dfe1729a`）。
+- **核心改动**：
+  1. **CoW 白名单支持 `apyUSD` 与单档签名异常隔离（[P1]）**：`src/apyx/cow-eip712.ts` 白名单放行 `USDC <-> apxUSD` 与 `USDC <-> apyUSD`（维持主网链 ID、receiver 与方向防篡改约束）；`src/apyx/exec-engine.ts` 为 CoW 买单单档签名补齐 `try/catch`、1-based 档位号日志与 60s 限频告警，单档失败不再中断其余档位或后续 Kyber 同步，同时补齐 v3 金库 `apyUSD` 退出卖单端到端覆盖。
+  2. **循环贷 WS 链 ID 校验、块高上界、截止块边界与自愈（[P2]）**：`src/apyx/flash-loop-watcher.ts` 建连首帧强制 `eth_chainId` 校验（非 `0x1` 断开并降级 HTTP）、以已校验 HTTP 锚点限制 WS 块高上界，并新增 `resetHighWatermark(newHeight, observedAtMs)` 支持运行态无损自愈；`src/apyx/flash-loop-engine.ts` 在 `setupWallet` / `updateWalletRpc` 强校 `wsRpcUrl` 主网链 ID、先停旧 WS 再清 `lastBlockNumber`/`pendingBlockNumber`/`onchainStatus`，`saveConfig` 变更 `rpcUrls` 同步重置并重启 watcher；`planFlashLoopOperatorTx`（`src/apyx/flash-loop-wallet.ts`）提前执行 `eth_chainId` 与 `deadlineBlock` 上下界校验（防止过期截止块误判 `simulation_reverted` 触发熔断），并在开/平仓遇 `deadline_block_too_far` 时清缓存、联动复位 watcher，且休市/急迫/人工与紧急降杠杆自动按实时 HTTP 块重算重试一次；对在途远截止块交易补充告警并随 `clearBundleNullCounter` 清理。
+  3. **多 RPC 高水位防虚高毒化与三层同步自愈（[P3]）**：`src/apyx/contracts.ts`（`MAX_RPC_HEAD_JUMP_BLOCKS = 64`，`vaultHeadIsCurrent` 增加 `maxHeight` 上界）、`src/apyx/wallet.ts` 与 `src/apyx/flash-loop-wallet.ts` 补齐 3+ 节点冷启动 `maybeProbePeerHeads` 后 `postProbeCeiling` 复核、跳变重建 `corroborated`、2 节点共识与单节点双拍自愈回调 `onWatermarkHealed`；`exec-engine.ts`（`vaultReadHistory`、`readBoundVault` 区分 `headBoundsValid` 与 `headCurrent` 保留 `#14 P2-6` 与待机节流）与 `flash-loop-engine.ts`（`syncHealedWatermark` 联动下调 `lastVerifiedHttpBlock`/`vaultSeenHeight`/`lastBlockNumber`/`onchainStatus`/`watcher`；`readLatestBlock`、`readFreshLatestBlockNumber`、`reconcilePendingTxs` 严拒缺失或 `0x0` 区块时间戳且禁止 `eth_blockNumber` 回退续期 `lastVerifiedHttpBlock`）实现节点层、引擎层与运行态 watcher 三层同步防毒化（见 `LESSONS.md` L223）。
+  4. **Kyber 硬撤单失败统一回退与通道互斥保护（[P2]）**：`src/apyx/exec-store.ts` 新增显式 `rollbackKyberCancelingOrder`；`src/apyx/kyber-engine.ts` 在预检失败或节点明确 `rejected` 时统一回退 `open`/`partial`（仅 `broadcastOutcome === 'unknown'` 保持 `canceling` 等待回执对账，且 `forceAdvanceNonce` + `unknown` 连带标记同金库兄弟活跃买单），`syncBuyLadder` 覆盖孤儿 `canceling` 与碎单污染 `partial` 自动重试，并在存在在途 `advance_kyber_nonce` / `emergency_pause` 时阻塞新买单；`exec-engine.ts` 的 `reconcilePendingVaultTxs` 在 `reverted`、`ownConfirmed` 替换（含替换 `emergency_pause`）与外部替换全路径补齐 `!hasPendingVaultCancelFor` / `!hasPendingVaultKyberCancelFor` 守卫。
+  5. **对冲核查与落库失败即时停机 + 静置 GTX 尽责撤单（[P3]）**：`src/apyx/hedger.ts`（`ApyxStrcHedger`）与 `src/apyx/flash-loop-engine.ts`（兄弟类 `FlashLoopStrcHedger`）将 `reconcileUnknownHedge`、`runLeg`（含 `updatePosition(targetStrcQty/targetHedgeQty)`）、`recoverUnsettledHedges` 及 `escalateAttention` 的 SQLite 写操作拆入独立 `try/catch`，写失败即刻停机并发送数据库写失败告警；静置/非终态 `LIMIT_GTX` 挂单遇写库失败时额外使用独立 3s `AbortController` 尽责撤单，防止盘口孤儿裸挂。
+  6. **Morpho Blue `Repay` 日志精准解码（[P3]）**：`src/apyx/flash-loop-engine.ts` 修正 `parseReceiptMorphoRepayEvent`（`onBehalf` 取 `topics[3]`，`assets`/`shares` 按 `data` 前 2 字解码），并统一 3 个 Morpho 事件解析器的 `marketIdLower.toLowerCase()` 归一化。
+  7. **金库页面本机绑定地址优先展示与失配告警（[P3]）**：`web/src/ApyxLoopVaultPanel.tsx` 与兄弟页 `web/src/ApyxWalletTab.tsx` 的展示地址与 Etherscan 外链优先使用本机锁定绑定地址，任一本机绑定字段与服务端回报失配时在就绪横幅与地址行显式高亮告警。
+
+### 15.2 兼容性、回滚与审查记录
+
+- **数据库与配置兼容**：未变更 SQLite schema 版本，未新增必填配置项，无私有合约改动。
+- **回滚方案**：软件回滚基线为 **`v0.219.1`**（`dfe1729a`，`sudo bash install.sh --version v0.219.1`）。
+- **R3 独立审查记录**：[2026-12-08-apyx-audit-fixes.md](reviews/2026-12-08-apyx-audit-fixes.md)（原审查基线 `b71dfce0` + 二轮修复 `80c940e3` + 三轮收口 `cff196bf`，变基至 `v0.219.1` 对应 `69d4b4d4` / `5ac0fdf2` / `6ec5519d`；三轮独立只读 R3 审查通过，P0/P1/P2/P3 清零）。

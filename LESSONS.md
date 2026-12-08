@@ -518,3 +518,15 @@ Apyx 的实时理论 CR 用 STRC 永续现价除以 Chainlink `STRC / USD`，再
 **以后做法：** 应急放行与死 nonce 阻断统一按 nonce 分组统计（低 nonce 组须 exact 1 笔 `>=2` 规范确认且 `latestNonce > n`，目标 RBF 最高 nonce 组须 `latestNonce <= maxNonce` 且零规范/未证回执，估算计划强制 `overrideNonce >= chainNonce`）；双轨收敛采用两阶段并在命中仍在 `pending` 的同 `(vault, operator, nonce)` 己方伴生交易时跨拍暂缓结清；`tip_confirmed` 晋升 `finalized` 前检测到块高或块哈希变更须先拉规范回执重算账本（拉取失败留 `tip_confirmed` 不删快照），高 nonce 冲突查询覆盖 `tip_confirmed` 与 `finalized` 并按 `(mode, wallet, operator)` 隔离；`emergency_pause` 己方替换仅在伴生交易未终局失败（非 `reverted`/`rejected`/`dropped`）时才豁免 `security` 熔断。
 
 **如何验证与证据：** `src/apyx/exec-engine.ts`、`src/apyx/wallet.ts`、`src/apyx/flash-loop-engine.ts`、`src/apyx/flash-loop-store.ts` 及 `test/apyx-exec.test.ts`、`test/apyx-flash-loop-engine.test.ts` 中多 nonce RBF、死 nonce 阻断、pending 伴生暂缓、良性重组直达 finalized 与轮换 Operator 隔离离线回归用例；详见[Apyx 全栈安全审计整改记录](docs/reviews/2026-12-08-apyx-full-audit-remediation.md)。未在真实主网节点上验证。
+
+<a id="l223"></a>
+
+### L223：多 RPC 高水位防毒化须在节点层、引擎层与运行态 WS 监听器三层同步自愈，且严禁无时间戳块号续期锚点
+
+**适用条件：** 链上执行引擎同时维护多 RPC 故障转移高水位（`createFailover*Rpc`）、引擎已核实区块历史（`vaultReadHistory` / `vaultSeenHeight` / `lastVerifiedHttpBlock`）以及运行态 WS/HTTP 区块监听器（`BlockHeadWatcher`），用于防范滞后回退、虚高块号跳变或他链 WS 误配。
+
+**根因：** Apyx `v0.219.2` 审计整改与三轮独立 R3 审查连续暴露四类同源陷阱：(1) 仅在 RPC 故障转移层实现 2 节点共识或双拍自愈而未向引擎回调时，引擎侧既有 `vaultReadHistory` / `vaultSeenHeight` 仍停留在被毒化的高水位，当拍反杀健康节点且在复用缓存 RPC 时用旧 `lastVerifiedHttpBlock` 复毒锁死；(2) 引擎同步下调水位后若未同步重置运行态 `BlockHeadWatcher` 内部单调 `lastBlockNumber`，监听器仍会按 `blockNumber < lastBlockNumber` 静默丢弃后续全部真实新块；(3) 3+ 节点冷启动并行探测邻节点后若未用邻节点共识上限复核当前主节点，单节点虚高仍会写入高水位；(4) HTTP 兜底或读块路径在 `eth_getBlockByNumber` 返回 `0x0`/缺失时间戳时未拒绝，或回退无时间戳 `eth_blockNumber` 后仍用当前本地时间续期 `lastVerifiedHttpBlock`，经 `getHttpAnchor` 绕过 watcher 保护反过来误杀健康主网 WS。
+
+**以后做法：** 多节点故障转移层在探测邻节点后须二次复核共识上限并剔除离群节点，跳变超步长时重建 `corroborated` 集合，并在自愈降高时通过 `onWatermarkHealed` 回调通知引擎；引擎侧仅在降幅超过 `MAX_RPC_HEAD_JUMP_BLOCKS`（64 块）时同步下调自身已核实基线与运行中 `watcher.resetHighWatermark(...)`（保留正常小幅滞后 `#14 P2-6` 拦截），且不在复用缓存 RPC 时用旧引擎高度反灌节点层、在 `await` 后重读基线；所有更新 `lastVerifiedHttpBlock` 或 HTTP 锚点的路径必须强制校验非零区块时间戳通过 `vaultHeadIsCurrent`，严禁缺失/异常时间戳或裸 `eth_blockNumber` 续期锚点；`readBoundVault` 区分块号边界越界（`headBoundsValid` 失败即拒收清缓存）与仅时间戳陈旧（`vault.error` 阻断实盘同时保持待机节流）。
+
+**如何验证与证据：** `src/apyx/contracts.ts`、`src/apyx/wallet.ts`、`src/apyx/exec-engine.ts`、`src/apyx/flash-loop-wallet.ts`、`src/apyx/flash-loop-watcher.ts`、`src/apyx/flash-loop-engine.ts` 及 `test/apyx-wallet-finality.test.ts`、`test/apyx-exec.test.ts`、`test/apyx-flash-loop-infra.test.ts`、`test/apyx-flash-loop-engine.test.ts` 中 3 节点冷启动探测、运行态 watcher 共识自愈、`zero_ts`/`blocknum_only` 不续期锚点与 `RPC 降耗回归 B/D` 离线回归用例；详见[Apyx 安全审计整改审查记录](docs/reviews/2026-12-08-apyx-audit-fixes.md)。未在真实主网节点上验证。

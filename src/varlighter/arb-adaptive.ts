@@ -476,8 +476,11 @@ export function formatAdaptiveReasons(input: AdaptiveReasonInput): string[] {
   const statLine = input.devBlendBps != null && input.sigmaBps != null
     ? `${statLabel} 目标 ${norm1(input.statTargetBps)} bps（${blendLabel} ${norm1(input.devBlendBps)}, σ=${norm1(input.sigmaBps)}${input.halfLifeMin != null ? `, 半衰期 ${norm1(input.halfLifeMin)}m` : ''}）`
     : `${statLabel} 目标 ${norm1(input.statTargetBps)} bps${input.samples !== undefined ? `（样本 ${input.samples}）` : ''}`;
+  const l2FeeOneWay = l2Band
+    ? Math.max(0, norm1(input.costFloorBps - minNet))
+    : norm1(input.feeRoundTripBps / 2);
   const costLine = l2Band
-    ? `成本底线 ${norm1(input.costFloorBps)} bps（往返费率 ${norm1(input.feeRoundTripBps)} + 净利 ${minNet}，L2 穿档免 4×滑点）`
+    ? `成本底线 ${norm1(input.costFloorBps)} bps（单边毛费 ${l2FeeOneWay} + 净利 ${minNet}，L2 穿档免 4×滑点）`
     : `成本底线 ${norm1(input.costFloorBps)} bps（半盘口 ${norm1(input.halfBookBps)} + 往返费率 ${norm1(input.feeRoundTripBps)} + 4×滑点 ${norm1(input.slip4xBps)} + 净利 ${minNet}）`;
   const reasons: string[] = [costLine, statLine];
   if (thinEdge) {
@@ -487,12 +490,12 @@ export function formatAdaptiveReasons(input: AdaptiveReasonInput): string[] {
     const bandSuffix = input.l2BandRichBps !== undefined && input.l2BandCheapBps !== undefined
       ? `，${input.l2ManualBand ? '手动' : '自适应'}净轨 +${norm1(input.l2BandRichBps)}/-${norm1(input.l2BandCheapBps)} bps`
       : '';
-    reasons.push(`L2 穿档轨道（l2_band，24/7 周末平滑降级${bandSuffix}，${input.l2HedgeMode === 'wide_ioc' ? 'xyz 宽滑点 IOC 对冲' : '经济边界对冲'}）`);
+    reasons.push(`L2 穿档轨道（l2_band，24/7 周末平滑降级${bandSuffix}，${input.l2HedgeMode === 'wide_ioc' ? 'xyz 宽滑点 IOC 对冲' : '经济边界对冲'}，纯反向轨滚动减仓）`);
   }
   if (input.inventoryMode === 'rolling') {
     reasons.push('连续净库存滚动（rolling，反向信号逐片减仓与跨零翻边）');
   }
-  if (typeof input.fastReversion === 'boolean') {
+  if (!l2Band && typeof input.fastReversion === 'boolean') {
     reasons.push(
       input.fastReversion
         ? '快回归显著（半衰期≤45m 且穿越≥4/天），启用强过冲平仓'
@@ -686,7 +689,7 @@ export function computeAdaptiveParams(input: AdaptiveInput): AdaptiveSnapshot {
   const effSlip = ewmaSlip !== null
     ? Math.min(safeGlobalSlip + MAX_TELEMETRY_SLIP_ADD_BPS, Math.max(safeGlobalSlip, ewmaSlip))
     : safeGlobalSlip;
-  const costFloor = l2Band ? feeRt + safeMinNet : cost / 2 + feeRt + 4 * effSlip + safeMinNet;
+  const costFloor = l2Band ? feeOneWay + safeMinNet : cost / 2 + feeRt + 4 * effSlip + safeMinNet;
 
   const dev95 = chosen.deviation95;
   const dev90 = finiteOpt(chosen.deviation90) ?? dev95;

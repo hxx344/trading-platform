@@ -181,7 +181,7 @@ export function resolveArbHudState(
           minNetBps: breakdown.minNetBps ?? Math.max(
             0,
             breakdown.profile === 'l2_band'
-              ? round1(breakdown.costFloorBps - round1(breakdown.feeRoundTripBps))
+              ? round1(breakdown.costFloorBps - round1(breakdown.feeRoundTripBps / 2))
               : round1(breakdown.costFloorBps - round1(breakdown.bookCostBps / 2) - round1(breakdown.feeRoundTripBps) - round1(4 * breakdown.effSlippageBps)),
           ),
           statTargetBps: breakdown.statTargetBps,
@@ -410,7 +410,9 @@ export function arbFormulaSegments(
   const round1 = (v: number) => Math.round(v * 10) / 10;
   const l2Band = breakdown.profile === 'l2_band';
   const halfBookBps = l2Band ? 0 : Math.max(0, round1(breakdown.bookCostBps / 2));
-  const feeRtBps = Math.max(0, round1(breakdown.feeRoundTripBps));
+  const feeRtBps = l2Band
+    ? Math.max(0, round1(breakdown.minNetBps !== undefined ? breakdown.costFloorBps - breakdown.minNetBps : breakdown.feeRoundTripBps / 2))
+    : Math.max(0, round1(breakdown.feeRoundTripBps));
   const slip4xBps = l2Band ? 0 : Math.max(0, round1(4 * breakdown.effSlippageBps));
   const minNetBps = breakdown.minNetBps !== undefined
     ? Math.max(0, round1(breakdown.minNetBps))

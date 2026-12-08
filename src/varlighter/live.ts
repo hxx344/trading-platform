@@ -655,17 +655,26 @@ export function createLiveTrader(deps: LiveDeps) {
    * 并发 IOC 瘸腿后的补对冲硬上限：取「一档 ± 滑点」「经济边界（保留 hedgeEdgeBps）」「直接平第一腿等价边界」三者中最严格的值；
    * 第一腿成交价是估算值或缺少基线时退回原始开仓计划对冲腿限价。越界或无可用界限时返回 null，立刻平掉多余第一腿而不是追单。
    */
+  /** 实盘单腿核算费率：l2_band 优先使用开仓锁定的交易所实扣毛费（strategy.aFeeBps/bFeeBps），其余档位沿用 deps.takerFeeBps。 */
+  function feeBpsOf(position: LivePosition, legName: LegName, info: LegInfo): number {
+    const st = position.strategy;
+    if (st && (st.l2Band || st.clipPolicy?.profile === 'l2_band')) {
+      const locked = legName === 'a' ? st.aFeeBps : st.bFeeBps;
+      if (typeof locked === 'number' && Number.isFinite(locked) && locked >= 0) return locked;
+    }
+    return deps.takerFeeBps(info);
+  }
   function parallelHedgeLimit(position: LivePosition, leadName: LegName, hedge: LegInfo, side: Side, top: number, leadExit: number | null, prevLimit?: number): number | null {
     const [slip] = limitPrice(hedge, side, top, settings.limits.slippageBps);
     const tight = (left: number, right: number) => side === 'buy' ? Math.min(left, right) : Math.max(left, right);
     let cap = prevLimit !== undefined ? tight(slip, prevLimit) : slip;
-    const leadLeg = position[leadName], baseline = position.strategy?.entryBaseline;
+    const leadLeg = position[leadName], hedgeName: LegName = leadName === 'a' ? 'b' : 'a', baseline = position.strategy?.entryBaseline;
     if (baseline !== undefined && Number.isFinite(baseline) && leadLeg.qty > 0 && !leadLeg.estimated) {
       const leadPrice = leadLeg.entryQuote / leadLeg.qty;
       let requiredEdgeBps = execSettings.hedgeEdgeBps;
       if (leadExit !== null && leadExit > 0 && leadPrice > 0) {
         const flattenGrossBps = (leadLeg.side === 'buy' ? leadExit - leadPrice : leadPrice - leadExit) / leadPrice * 1e4;
-        requiredEdgeBps = Math.max(requiredEdgeBps, flattenGrossBps + 2 * deps.takerFeeBps(hedge));
+        requiredEdgeBps = Math.max(requiredEdgeBps, flattenGrossBps + 2 * feeBpsOf(position, hedgeName, hedge));
       }
       const bound = hedgeBound(position.direction, leadName, leadPrice, position.ratio, baseline, requiredEdgeBps);
       if (bound === null) return null;
@@ -696,7 +705,7 @@ export function createLiveTrader(deps: LiveDeps) {
     let net = 0, gross = 0;
     for (const [name, info] of remLegs) {
       const leg = position[name], quote = quotes.get(name)!, remaining = remainingOf(leg), exit = leg.side === 'buy' ? quote.bid : quote.ask;
-      net += (leg.side === 'buy' ? 1 : -1) * (leg.exitQuote + remaining * exit - leg.entryQuote) - leg.feesUsd - remaining * exit * deps.takerFeeBps(info) / 10_000;
+      net += (leg.side === 'buy' ? 1 : -1) * (leg.exitQuote + remaining * exit - leg.entryQuote) - leg.feesUsd - remaining * exit * feeBpsOf(position, name, info) / 10_000;
       gross += remaining * exit;
     }
     if (!(gross > 0) || !Number.isFinite(net)) return -Infinity;
@@ -1266,7 +1275,7 @@ export function createLiveTrader(deps: LiveDeps) {
       if (outcome.avgPrice === null) leg.estimated = true;
       if (pending.purpose === 'open' || pending.purpose === 'hedge') { leg.qty += filled; leg.entryQuote += filled * price; }
       else { leg.exitQty += filled; leg.exitQuote += filled * price; }
-      leg.feesUsd += filled * price * deps.takerFeeBps(info) / 10_000;
+      leg.feesUsd += filled * price * feeBpsOf(position, pending.leg, info) / 10_000;
       if (leg.venue === 'entropy') {
         try { deps.onEntropyFill?.(); } catch (error) { log(`varlighter: 实盘触发 Entropy 成本同步失败：${message(error)}`); }
       }
@@ -1378,7 +1387,7 @@ export function createLiveTrader(deps: LiveDeps) {
       for (const entry of committed) {
         if (entry.venue === 'entropy' && deps.onOrderSent) {
           try {
-            deps.onOrderSent({ venue: entry.venue, address: keys.entropy!.address, cloid: cloidOf(entry.pend.clientId), positionId: position.id, purpose: entry.pend.purpose, leg: entry.info, assumedFeeBps: deps.takerFeeBps(entry.info), at: entry.pend.sentAt });
+            deps.onOrderSent({ venue: entry.venue, address: keys.entropy!.address, cloid: cloidOf(entry.pend.clientId), positionId: position.id, purpose: entry.pend.purpose, leg: entry.info, assumedFeeBps: feeBpsOf(position, entry.pend.leg, entry.info), at: entry.pend.sentAt });
           } catch (error) {
             log(`varlighter: 实盘保存 Entropy 订单关联失败：${message(error)}`);
           }
@@ -1541,12 +1550,20 @@ export function createLiveTrader(deps: LiveDeps) {
     const deviation = direction === 'a_rich' ? sellA - strategy.entryBaseline : strategy.entryBaseline - buyA;
     const check = strategy.check;
     if (check) {
-      if (deviation < check.entryBps) return `实时价差偏离 ${fmt(deviation, 1)} 基点低于入场阈值 ${fmt(check.entryBps, 1)}`;
       if (!Number.isFinite(check.stopBps)) return '没有本次开仓的止损门槛，等待新信号';
       if (strategy.l2Band || strategy.clipPolicy?.profile === 'l2_band') {
+        const feeOneWay = strategy.aFeeBps + strategy.bFeeBps;
+        const reqBandBps = Math.max(0, check.entryBps - feeOneWay);
+        const netEdgeBps = direction === 'a_rich'
+          ? ((qa.bid * (1 - strategy.aFeeBps / 1e4)) / (ratio * qb.ask * (1 + strategy.bFeeBps / 1e4)) - 1) * 1e4 - strategy.entryBaseline
+          : strategy.entryBaseline - ((qa.ask * (1 + strategy.aFeeBps / 1e4)) / (ratio * qb.bid * (1 - strategy.bFeeBps / 1e4)) - 1) * 1e4;
+        if (!Number.isFinite(netEdgeBps) || netEdgeBps < reqBandBps - 1e-6) {
+          return `实时净溢价 ${fmt(netEdgeBps, 1)} 基点低于轨道门槛 ${fmt(reqBandBps, 1)}`;
+        }
         if (buyA - sellA >= check.stopBps) return COST_BLOCK;
         return null;
       }
+      if (deviation < check.entryBps) return `实时价差偏离 ${fmt(deviation, 1)} 基点低于入场阈值 ${fmt(check.entryBps, 1)}`;
       const economics = openEconomics({ deviation, spread: { buyA, sellA } }, check, { slippageBps: check.slippageBps, aFeeBps: strategy.aFeeBps, bFeeBps: strategy.bFeeBps });
       const reason = openEconomicsBlock(economics, check.stopBps, check.minNetBps);
       return reason === THIN_BLOCK ? `实时预期净利 ${fmt(economics.expectedNetBps, 1)} 基点不足 ${fmt(check.minNetBps, 1)}` : reason;
@@ -2651,19 +2668,24 @@ export function createLiveTrader(deps: LiveDeps) {
         if (!aInfo || !bInfo) return false;
         const aDec = aInfo.market.sizeDecimals ?? 0, bDec = bInfo.market.sizeDecimals ?? 0;
         const remA = remainingOf(position.a), remB = remainingOf(position.b);
-        const closeA = floorTo(Math.min(partialTarget.aQty, remA), aDec);
-        const closeB = floorTo(Math.min(partialTarget.bQty, remB), bDec);
-        const minCloseA = Math.max(stepOf(aInfo), aInfo.market.minBase), minCloseB = Math.max(stepOf(bInfo), bInfo.market.minBase);
-        if (closeA < minCloseA || closeB < minCloseB) return false;
-        const afterA = floorTo(remA - closeA, aDec), afterB = floorTo(remB - closeB, bDec);
-        const qa = deps.quote(aInfo), qb = deps.quote(bInfo);
-        const pxA = qa ? (qa.bid + qa.ask) / 2 : (position.a.qty > 0 ? position.a.entryQuote / position.a.qty : 0);
-        const pxB = qb ? (qb.bid + qb.ask) / 2 : (position.b.qty > 0 ? position.b.entryQuote / position.b.qty : 0);
-        const minRemA = Math.max(aInfo.market.minQuote, 10), minRemB = Math.max(bInfo.market.minQuote, 10);
-        const keepPartial = afterA >= minCloseA && afterB >= minCloseB
-          && afterA * pxA >= minRemA && afterB * pxB >= minRemB;
-        if (keepPartial) {
-          nextPartial = { aTargetExit: position.a.exitQty + closeA, bTargetExit: position.b.exitQty + closeB };
+        const coversFull = partialTarget.aQty >= remA - 1e-12 && partialTarget.bQty >= remB - 1e-12;
+        if (!coversFull) {
+          const closeA = floorTo(Math.min(partialTarget.aQty, remA), aDec);
+          const closeB = floorTo(Math.min(partialTarget.bQty, remB), bDec);
+          const minCloseA = Math.max(stepOf(aInfo), aInfo.market.minBase), minCloseB = Math.max(stepOf(bInfo), bInfo.market.minBase);
+          if (closeA < minCloseA || closeB < minCloseB) return false;
+          const afterA = floorTo(remA - closeA, aDec), afterB = floorTo(remB - closeB, bDec);
+          const qa = deps.quote(aInfo), qb = deps.quote(bInfo);
+          const pxA = qa ? (qa.bid + qa.ask) / 2 : (position.a.qty > 0 ? position.a.entryQuote / position.a.qty : 0);
+          const pxB = qb ? (qb.bid + qb.ask) / 2 : (position.b.qty > 0 ? position.b.entryQuote / position.b.qty : 0);
+          const minRemA = Math.max(aInfo.market.minQuote, 10), minRemB = Math.max(bInfo.market.minQuote, 10);
+          const keepPartial = afterA >= minCloseA && afterB >= minCloseB
+            && afterA * pxA >= minRemA && afterB * pxB >= minRemB;
+          if (keepPartial) {
+            nextPartial = { aTargetExit: position.a.exitQty + closeA, bTargetExit: position.b.exitQty + closeB };
+          }
+        } else if (remA < stepOf(aInfo) - 1e-12 && remB < stepOf(bInfo) - 1e-12) {
+          return false;
         }
       }
       saveCloseTransition(position, () => {
@@ -2776,7 +2798,7 @@ export function createLiveTrader(deps: LiveDeps) {
           if (vErr) return vErr;
         }
         const samePair = [...active.values()].filter(pos => pos.symbol === pair.key);
-        if (samePair.some(pos => !targetIdSet?.has(pos.id) && (pos.state !== 'open' || Boolean(pos.closingBy)))) {
+        if (samePair.some(pos => !targetIdSet?.has(pos.id) && (pos.state === 'opening' || pos.state === 'closing' || Boolean(pos.closingBy)))) {
           return '这个配对有在途平仓，等待完成后再减仓';
         }
         for (const t of netMeta.targets) {
@@ -2841,12 +2863,17 @@ export function createLiveTrader(deps: LiveDeps) {
         const [limitA, limitAText] = limitPrice(pair.a, sideA, ep.aExpected, slipA);
         const [limitB, limitBText] = limitPrice(pair.b, sideB, ep.bExpected, slipB);
         const finalNotional = Math.round(baseNotional * 100) / 100;
+        const coversAllOld = boundedUnwind && Boolean(netMeta)
+          && qA >= netMeta!.oldTotalA - stepAVal / 2
+          && qB >= netMeta!.oldTotalB - stepOf(pair.b) / 2;
         const minOk = qA > 0 && qB > 0
           && finalNotional <= settings.limits.perTradeUsd
-          && (pair.a.market.minBase <= 0 || qA >= pair.a.market.minBase)
-          && (pair.b.market.minBase <= 0 || qB >= pair.b.market.minBase)
-          && (pair.a.market.minQuote <= 0 || qA * ep.aExpected >= pair.a.market.minQuote)
-          && (pair.b.market.minQuote <= 0 || qB * ep.bExpected >= pair.b.market.minQuote);
+          && (coversAllOld || (
+            (pair.a.market.minBase <= 0 || qA >= pair.a.market.minBase)
+            && (pair.b.market.minBase <= 0 || qB >= pair.b.market.minBase)
+            && (pair.a.market.minQuote <= 0 || qA * ep.aExpected >= pair.a.market.minQuote)
+            && (pair.b.market.minQuote <= 0 || qB * ep.bExpected >= pair.b.market.minQuote)
+          ));
         if (!minOk) return { error: 'L2 穿档数量不足最小下单规格' };
         const cappedNotional = boundedUnwind ? finalNotional : Math.min(effectiveUsd, finalNotional);
         return {

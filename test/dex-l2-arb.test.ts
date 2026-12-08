@@ -16,6 +16,7 @@ import { adaptivePointFromSnapshot, minOrderFloorUsd } from '../src/varlighter/a
 import { runBacktest } from '../src/varlighter/backtest.ts';
 import type { RegimeStats } from '../src/varlighter/stats.ts';
 import { createVarLighterEngine, SETTINGS_KEY } from '../src/varlighter/engine.ts';
+import { accountHashOf as entropyAccountHashOf } from '../src/varlighter/entropy-cost.ts';
 import { DEPTH_MAX_GAP_MS, HyperliquidStream, type SocketLike } from '../src/varlighter/feeds.ts';
 import { computeInvAddBps, directionInventorySign, isAddingInventoryDirection, planL2BandArb } from '../src/varlighter/l2-arb.ts';
 import {
@@ -322,7 +323,7 @@ test('arb-adaptive：l2_band 免 4×滑点、保留 growthMode 拦截、24/7 周
   assert.equal(blocked.ready, false);
   assert.match(blocked.blockedReason ?? '', /growthMode/);
 
-  // 虽然 global slippageBps = 15 (标准模式 4×15 = 60 bps 成本底线)，l2_band 免 4×滑点仅计 feeRt + minNet = 3.2 bps
+  // 虽然 global slippageBps = 15 (标准模式 4×15 = 60 bps 成本底线)，l2_band 免 4×滑点仅计单边毛费 + minNet = 1.1 + 1 = 2.1 bps
   const rthSnap = computeAdaptiveParams({
     config: cfg, pair: pairOk, regime: 'rth', stats: statsRth, allStats: statsAll, minSamples: 20,
     fees: { aFeeBps: 0.9, bFeeBps: 0.2 }, globalCosts: { slippageBps: 15, minNetBps: 1 },
@@ -331,7 +332,9 @@ test('arb-adaptive：l2_band 免 4×滑点、保留 growthMode 拦截、24/7 周
     previous: null, now: T0,
   });
   assert.equal(rthSnap.ready, true);
-  assert.equal(rthSnap.breakdown?.costFloorBps, 3.2);
+  assert.equal(rthSnap.breakdown?.costFloorBps, 2.1);
+  assert.ok(rthSnap.reasons.some(r => r.includes('单边毛费 1.1')), 'l2_band 原因文案应明确单边毛费');
+  assert.ok(rthSnap.reasons.some(r => r.includes('纯反向轨滚动减仓')), 'l2_band 原因文案应明确纯反向轨滚动减仓');
   assert.ok(rthSnap.entryBpsRich < 15, '免 4×滑点后不会抬到 60+ bps');
 
   // 切到周末且 weekend 样本不足时，自动 fallback allStats 并保持跨时段 EMA 平滑
@@ -402,6 +405,10 @@ interface L2HarnessOptions {
   maxOrderUsd?: number;
   maxPairNotionalUsd?: number;
   l2MinOrderUsd?: number;
+  deployerFeeScale?: string;
+  userFeesSnap?: { userCrossRate: number; referralDiscount?: number; stakingDiscount?: number };
+  liveOn?: boolean;
+  directions?: ('a_rich' | 'a_cheap')[];
 }
 
 function setupL2EngineHarness(t: test.TestContext, opts: L2HarnessOptions = {}) {
@@ -435,7 +442,15 @@ function setupL2EngineHarness(t: test.TestContext, opts: L2HarnessOptions = {}) 
     if (body?.type === 'metaAndAssetCtxs') {
       const isXyz = body.dex === 'xyz';
       return Response.json([
-        { universe: [{ name: `${isXyz ? 'xyz' : 'io'}:NVDA`, szDecimals: 2, growthMode: 'enabled' }], collateralToken: 0 },
+        {
+          universe: [{
+            name: `${isXyz ? 'xyz' : 'io'}:NVDA`,
+            szDecimals: 2,
+            growthMode: 'enabled',
+            ...(opts.deployerFeeScale !== undefined ? { deployerFeeScale: opts.deployerFeeScale } : {}),
+          }],
+          collateralToken: 0,
+        },
         [{ markPx: '180', oraclePx: '180', funding: '0' }],
       ]);
     }
@@ -465,15 +480,27 @@ function setupL2EngineHarness(t: test.TestContext, opts: L2HarnessOptions = {}) 
   store.setState(SETTINGS_KEY, {
     revision: 1,
     global: { ...DEFAULT_GLOBAL, minSamples: 15, slippageBps: 20, minNetBps: 1, xyzFeeBps: 0.9, entropyFeeBps: 0.2 },
-    symbols: {},
+    symbols: opts.directions ? { [pairKeyStr]: { ...DEFAULT_SYMBOL, directions: opts.directions } } : {},
     confirmed: [pairKeyStr],
     combos: ['xyz|entropy'],
     pairs: [],
     auto: [],
   }, clock);
+  if (opts.userFeesSnap) {
+    store.addEntropyFeeSnapshot({
+      accountHash: entropyAccountHashOf(MAIN_ADDR),
+      at: clock,
+      userCrossRate: opts.userFeesSnap.userCrossRate,
+      userAddRate: 0.00015,
+      referralDiscount: opts.userFeesSnap.referralDiscount ?? 0,
+      stakingDiscount: opts.userFeesSnap.stakingDiscount ?? 0,
+      hypePriceUsd: 25,
+      assumedFeeBps: 0.2,
+    });
+  }
   store.setState(LIVE_SETTINGS_KEY, {
     ...DEFAULT_LIVE_SETTINGS,
-    on: true,
+    on: opts.liveOn ?? true,
     pairs: [pairKeyStr],
     limits: { ...DEFAULT_LIVE_SETTINGS.limits, perTradeUsd: 1000, maxOpen: 10, slippageBps: 60 },
   }, clock);
@@ -911,7 +938,7 @@ test('R3 失败路径：P0 发包前价差塌缩拦截、P1-3 异乘数缩量、
   assert.equal(trader.active().length, 0);
   const p0Closed = store.liveClosed(2);
   assert.equal(p0Closed[0]?.closeReason, 'not_filled');
-  assert.match(p0Closed[0]?.note ?? '', /实时价差偏离/);
+  assert.match(p0Closed[0]?.note ?? '', /实时净溢价/);
 
   // 同样在 sequential wide_ioc 下拦截
   verifyHook = async () => {
@@ -1106,4 +1133,227 @@ test('R3 回测：P1-1 l2_band 切片不足/confirmOpen 拒绝不崩溃，P2-4 2
   assert.ok((res.summary.blocked['缺少决策或逐腿报价时间证据'] ?? 0) >= 1, 'P1-1：命中 confirmOpen 字符串返回正常计入 blocked 而不崩溃');
   const smoothedCross = res.adaptiveTrace?.some((pt, idx) => idx > 0 && res.adaptiveTrace![idx - 1]!.regime !== pt.regime && pt.smoothed);
   assert.equal(smoothedCross, true, 'P2-4：backtest adaptiveTrace 在 l2_band 跨时段切换时保留 smoothed=true');
+});
+
+test('§72：l2_band HL 实扣毛费口径（忽略 entropyFeeBps=0.2）、过期 L2 帧安静过滤与 live 毛费记账', async t => {
+  const h = setupL2EngineHarness(t, {
+    deployerFeeScale: '1',
+    userFeesSnap: { userCrossRate: 0.00045, referralDiscount: 0.04, stakingDiscount: 0 },
+    liveOn: false,
+  });
+  t.after(() => h.close());
+
+  await h.engine.refreshCatalog(new AbortController().signal, 'xyz');
+  await h.engine.refreshCatalog(new AbortController().signal, 'entropy');
+  h.engine.startStreams();
+  await new Promise(resolve => setImmediate(resolve));
+  await h.engine.refreshAccounts(() => new AbortController().signal);
+
+  const pairKeyStr = pairKey({ venue: 'xyz', symbol: 'NVDA' }, { venue: 'entropy', symbol: 'NVDA' });
+  const arbV = h.engine.views.arb();
+  const cand = arbV.candidates.find(c => c.key === pairKeyStr);
+  assert.ok(cand, '应找到 xyz|entropy 候选行');
+  // 0.00045 * 10000 * (0.9 / 4.5) * (1 - 0.04) = 0.864 bps/腿；往返 2 * (0.864 + 0.864) = 3.456 bps
+  assert.equal(cand.feeRoundTripBps, 3.456, 'l2_band arbView 应取 HL 实扣毛费 0.864 bps/腿，忽略 entropyFeeBps=0.2');
+  const stateRow = h.engine.views.state().rows.find(r => r.key === pairKeyStr);
+  assert.equal(stateRow?.aFeeBps, 0.864);
+  assert.equal(stateRow?.bFeeBps, 0.864);
+  const symView = h.engine.views.symbol(pairKeyStr, 24);
+  assert.equal(symView.fees.a, 0.864);
+  assert.equal(symView.fees.b, 0.864);
+
+  // 1) 过期 L2 帧安静过滤：先推一帧穿档 L2（此时 live.on=false 不发单），同毫秒再推更差 BBO，再开启 live.on 并触发 BBO 推送 -> 必须 0 发单、0 skip
+  h.clock += 5_000;
+  h.pushL2(
+    [[180.22, 2.0]],
+    [[180.30, 5.0]],
+    [[179.95, 5.0]],
+    [[180.00, 2.0]],
+  );
+  // 同毫秒 BBO 回撤到 180.02（严格劣于 L2 bid 180.22）
+  h.pushBboOnly(180.02, 180.30, 179.95, 180.00);
+  await h.engine.views.liveSettings({ on: true });
+  h.pushBboOnly(180.02, 180.30, 179.95, 180.00);
+  await h.engine.live()!.idle();
+  assert.equal(h.orderLog.length, 0, 'L2 滞后于实时更差 BBO 时应安静跳过，0 发单');
+  assert.equal(h.engine.live()!.view().skipStats.total, 0, '过期 L2 安静过滤不应污染 skips 统计');
+
+  // 2) L2 追平后立即正常开仓，且持仓锁定的策略费率与实际记账 feesUsd 均按 0.864 bps 计算（绝不按 0.2）
+  h.clock += 1_000;
+  h.pushL2(
+    [[180.22, 2.0]],
+    [[180.30, 5.0]],
+    [[179.95, 5.0]],
+    [[180.00, 2.0]],
+  );
+  await h.engine.live()!.idle();
+  const active = h.engine.live()!.active();
+  assert.equal(active.length, 1);
+  assert.equal(active[0]!.strategy?.aFeeBps, 0.864);
+  assert.equal(active[0]!.strategy?.bFeeBps, 0.864);
+  const expectedAFee = active[0]!.a.qty * 180.22 * 0.864 / 10_000;
+  const expectedBFee = active[0]!.b.qty * 180.00 * 0.864 / 10_000;
+  assert.ok(Math.abs(active[0]!.a.feesUsd - expectedAFee) < 1e-8, `A 腿 feesUsd 应按 0.864 bps 记账（实际 ${active[0]!.a.feesUsd} vs ${expectedAFee}）`);
+  assert.ok(Math.abs(active[0]!.b.feesUsd - expectedBFee) < 1e-8, `B 腿 feesUsd 应按 0.864 bps 记账（实际 ${active[0]!.b.feesUsd} vs ${expectedBFee}）`);
+});
+
+test('§72：l2_band 纯双轨三类解冻护栏（live.on=false、兄弟 stuck、单方向与粉尘残仓）及回测单向纯减仓', async t => {
+  const pairKeyStr = pairKey({ venue: 'xyz', symbol: 'NVDA' }, { venue: 'entropy', symbol: 'NVDA' });
+
+  // 场景 1：liveSettings.on = false 下，多片持仓遇到对侧大深度信号仍走 cross_unwind reduceOnly 平清，且绝不反手新开
+  {
+    const h = setupL2EngineHarness(t, { maxOrderUsd: 300, maxPairNotionalUsd: 2000, clipCooldownSec: 1 });
+    t.after(() => h.close());
+    await h.engine.refreshCatalog(new AbortController().signal, 'xyz');
+    await h.engine.refreshCatalog(new AbortController().signal, 'entropy');
+    h.engine.startStreams();
+    await new Promise(resolve => setImmediate(resolve));
+    await h.engine.refreshAccounts(() => new AbortController().signal);
+
+    // 连续开 2 片 a_rich（每片 1.0）
+    h.clock += 5_000;
+    h.pushL2([[180.22, 2.0]], [[180.30, 5.0]], [[179.95, 5.0]], [[180.00, 2.0]]);
+    await h.engine.live()!.idle();
+    h.clock += 2_000;
+    h.pushL2([[180.25, 2.0]], [[180.33, 5.0]], [[179.95, 5.0]], [[180.00, 2.0]]);
+    await h.engine.live()!.idle();
+    assert.equal(h.engine.live()!.active().length, 2);
+
+    // 关闭实盘新开总开关，推对侧超大深度 a_cheap 信号
+    h.engine.views.liveSettings({ on: false });
+    const ordersBefore = h.orderLog.length;
+    h.clock += 2_000;
+    h.pushL2([[179.60, 5.0]], [[179.70, 10.0]], [[180.00, 10.0]], [[180.10, 5.0]]);
+    await h.engine.live()!.idle();
+    assert.equal(h.engine.live()!.active().length, 0, 'live.on=false 时跨片纯减仓应把 2 片旧仓全部平清且不反手开新仓');
+    const unwindOrders = h.orderLog.slice(ordersBefore);
+    assert.ok(unwindOrders.length >= 2 && unwindOrders.every(o => o.reduceOnly), 'live.on=false 下发出的减仓单必须全部 reduceOnly=true');
+  }
+
+  // 场景 2：同配对存在兄弟 stuck 切片时，健康 open 切片仍可在对侧轨道自动减仓，且不触碰 stuck 切片、不翻仓
+  {
+    const h = setupL2EngineHarness(t, { maxOrderUsd: 300, maxPairNotionalUsd: 2000, clipCooldownSec: 1 });
+    t.after(() => h.close());
+    await h.engine.refreshCatalog(new AbortController().signal, 'xyz');
+    await h.engine.refreshCatalog(new AbortController().signal, 'entropy');
+    h.engine.startStreams();
+    await new Promise(resolve => setImmediate(resolve));
+    await h.engine.refreshAccounts(() => new AbortController().signal);
+
+    h.clock += 5_000;
+    h.pushL2([[180.22, 2.0]], [[180.30, 5.0]], [[179.95, 5.0]], [[180.00, 2.0]]);
+    await h.engine.live()!.idle();
+    h.clock += 2_000;
+    h.pushL2([[180.25, 2.0]], [[180.33, 5.0]], [[179.95, 5.0]], [[180.00, 2.0]]);
+    await h.engine.live()!.idle();
+    const [clip1, clip2] = h.engine.live()!.active();
+    assert.ok(clip1 && clip2);
+
+    // 将 clip1 置为 stuck 并重启引擎
+    h.store.saveLive({ ...clip1, state: 'stuck', note: 'simulated stuck sibling' });
+    await h.restart();
+    const ordersBefore = h.orderLog.length;
+    h.clock += 2_000;
+    h.pushL2([[179.60, 5.0]], [[179.70, 10.0]], [[180.00, 10.0]], [[180.10, 5.0]]);
+    await h.engine.live()!.idle();
+    const remaining = h.engine.live()!.active();
+    assert.equal(remaining.length, 1, '健康 open 切片应被正常平清，仅剩原 stuck 切片');
+    assert.equal(remaining[0]!.id, clip1.id);
+    assert.equal(remaining[0]!.state, 'stuck');
+    const unwindOrders = h.orderLog.slice(ordersBefore);
+    assert.ok(unwindOrders.length >= 2 && unwindOrders.every(o => o.reduceOnly), '兄弟 stuck 存在时只做 reduceOnly 减仓，不翻仓新开');
+  }
+
+  // 场景 3：单方向配置 directions=['a_rich'] 在实盘与回测中均允许在 a_cheap 轨道纯减仓且不反手开 a_cheap
+  {
+    const h = setupL2EngineHarness(t, { directions: ['a_rich'], maxOrderUsd: 300, maxPairNotionalUsd: 2000, clipCooldownSec: 1 });
+    t.after(() => h.close());
+    await h.engine.refreshCatalog(new AbortController().signal, 'xyz');
+    await h.engine.refreshCatalog(new AbortController().signal, 'entropy');
+    h.engine.startStreams();
+    await new Promise(resolve => setImmediate(resolve));
+    await h.engine.refreshAccounts(() => new AbortController().signal);
+
+    h.clock += 5_000;
+    h.pushL2([[180.22, 2.0]], [[180.30, 5.0]], [[179.95, 5.0]], [[180.00, 2.0]]);
+    await h.engine.live()!.idle();
+    assert.equal(h.engine.live()!.active().length, 1);
+
+    const ordersBefore = h.orderLog.length;
+    h.clock += 2_000;
+    h.pushL2([[179.60, 5.0]], [[179.70, 10.0]], [[180.00, 10.0]], [[180.10, 5.0]]);
+    await h.engine.live()!.idle();
+    assert.equal(h.engine.live()!.active().length, 0, '单方向 directions=[a_rich] 遇到 a_cheap 轨道必须纯减仓平清且不反手开 a_cheap');
+    const unwindOrders = h.orderLog.slice(ordersBefore);
+    assert.ok(unwindOrders.length >= 2 && unwindOrders.every(o => o.reduceOnly));
+
+    // 回测同步验证：directions=['a_rich'] 可完成 a_rich 开仓 -> a_cheap 纯减仓，且 0 笔 a_cheap 开仓
+    const btSamples: Sample[] = [];
+    const start = T0 - 90 * 60_000;
+    for (let i = 0; i < 120; i++) {
+      const tt = start + i * 60_000;
+      const step = i % 10;
+      const aMid = i >= 65 && step === 0 ? 180.25 : i >= 65 && step === 4 ? 179.75 : 180 + (i % 3 - 1) * 0.02;
+      btSamples.push(sampleAt(tt, aMid, 180));
+    }
+    const btCfg = readArbConfig({
+      ...DEFAULT_ARB_CONFIG,
+      enabled: true,
+      pairs: [pairKeyStr],
+      profile: 'l2_band',
+      inventoryMode: 'rolling',
+      clipUsd: 300,
+      maxPairNotionalUsd: 1000,
+      clipCooldownSec: 1,
+      l2UpperBps: 3,
+      l2LowerBps: 3,
+      refreshSec: 60,
+    });
+    const btRes = runBacktest(
+      pairKeyStr,
+      'equity',
+      btSamples,
+      T0 - 30 * 60_000,
+      btSamples.at(-1)!.t + 1_000,
+      { ...DEFAULT_SYMBOL, enabled: true, directions: ['a_rich'] },
+      { ...DEFAULT_GLOBAL, minSamples: 20, windowHours: 24, slippageBps: 20, minNetBps: 1 },
+      { aFeeBps: 0.864, bFeeBps: 0.864 },
+      btCfg,
+    );
+    assert.ok(btRes.summary.trades >= 1, '回测单方向 directions=[a_rich] 应在 a_cheap 轨道完成滚动减仓闭环');
+    assert.ok(btRes.trades.every(tr => tr.direction === 'a_rich'), '回测单方向配置绝不应反手新开 a_cheap 仓位');
+  }
+
+  // 场景 4：粉尘残仓（名义 $5.40 < l2MinOrderUsd=$10 & < minQuote=$10）在关闭新开开关后仍可由对侧轨道一次性 reduceOnly 全平
+  {
+    const h = setupL2EngineHarness(t, { maxOrderUsd: 300, maxPairNotionalUsd: 2000, l2MinOrderUsd: 10, clipCooldownSec: 1 });
+    t.after(() => h.close());
+    await h.engine.refreshCatalog(new AbortController().signal, 'xyz');
+    await h.engine.refreshCatalog(new AbortController().signal, 'entropy');
+    h.engine.startStreams();
+    await new Promise(resolve => setImmediate(resolve));
+    await h.engine.refreshAccounts(() => new AbortController().signal);
+
+    h.clock += 5_000;
+    h.pushL2([[180.22, 2.0]], [[180.30, 5.0]], [[179.95, 5.0]], [[180.00, 2.0]]);
+    await h.engine.live()!.idle();
+    const orig = h.engine.live()!.active()[0]!;
+    assert.ok(orig);
+
+    // 模拟部分成交后仅剩 0.03（~$5.40 < minOrderUsd $10 & < minQuote $10）粉尘残仓，并关闭新开开关
+    h.store.saveLive({
+      ...orig,
+      a: { ...orig.a, qty: 1.0, exitQty: 0.97, exitQuote: 0.97 * 180 },
+      b: { ...orig.b, qty: 1.0, exitQty: 0.97, exitQuote: 0.97 * 180 },
+    });
+    await h.restart();
+    h.engine.views.liveSettings({ on: false });
+    const ordersBefore = h.orderLog.length;
+    h.clock += 2_000;
+    h.pushL2([[179.60, 5.0]], [[179.70, 5.0]], [[180.00, 5.0]], [[180.10, 5.0]]);
+    await h.engine.live()!.idle();
+    assert.equal(h.engine.live()!.active().length, 0, '粉尘残仓应由对侧轨道一次性全平归零');
+    const dustOrders = h.orderLog.slice(ordersBefore);
+    assert.ok(dustOrders.length === 2 && dustOrders.every(o => o.reduceOnly && Math.abs(o.qty - 0.03) < 1e-6), '粉尘全平单应为 reduceOnly 且精确覆盖剩余 0.03');
+  }
 });

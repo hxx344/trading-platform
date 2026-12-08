@@ -95,7 +95,7 @@ import { accountHashOf, keyVenueOf, parseLiveKeys, LiveKeysError, type EntropyKe
 import { createLighterSigner, lighterSignerProblem, type LighterSigner } from './lighter-signer.ts';
 import { cloidOf, createEntropyTrader, createLighterTrader, EntropyAgentDenied, scrub, verifyEntropyAgent, type VenueTrader } from './orders.ts';
 import { BaselineTracker, LIVE_BASELINE_GAP_MS, downsample, suggestedEntryBps, symbolStats, targetRegimeStats, type Baseline, type RegimeStats } from './stats.ts';
-import { ENTROPY_COST_AFTER_FILL_MS, ENTROPY_COST_POLL_MS, ENTROPY_REFERRER_REBATE_RATE, ENTROPY_T3_SELF_REBATE_RATE, accountHashOf as entropyAccountHashOf, createEntropyCostCollector, entropyTier3Fee } from './entropy-cost.ts';
+import { ENTROPY_COST_AFTER_FILL_MS, ENTROPY_COST_POLL_MS, ENTROPY_REFERRER_REBATE_RATE, ENTROPY_T3_SELF_REBATE_RATE, accountHashOf as entropyAccountHashOf, createEntropyCostCollector, entropyExchangeFeeBps, entropyTier3Fee } from './entropy-cost.ts';
 import { createAgentProofCache } from './agent-proof.ts';
 import { createRebateLedger, type RebateLedgerQuery } from './rebate-ledger.ts';
 import { ARB_CONFIG_KEY, ARB_MAX_PAIRS, DEFAULT_ARB_CONFIG, computeAdaptiveParams, computeSyncedLivePairs, persistableArbConfig, readArbConfig, summarizeArbTelemetry, type AdaptiveSnapshot, type ArbConfig, type ArbTelemetry, type ArbTelemetryPosition } from './arb-adaptive.ts';
@@ -2266,7 +2266,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       stats: regimeStats,
       allStats,
       minSamples: settings.global.minSamples,
-      fees: feesOf(pair),
+      fees: feesFor(pair, settings.global, arbConfig.profile === 'l2_band'),
       globalCosts: { slippageBps: settings.global.slippageBps, minNetBps: settings.global.minNetBps },
       liveLimitsSlippageBps: limits?.slippageBps ?? settings.global.slippageBps,
       livePerTradeUsd: limits?.perTradeUsd ?? arbConfig.clipUsd,
@@ -2330,6 +2330,21 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     const updatedAt = stream.depthUpdatedAt?.(leg.market.id) ?? snapshot.at;
     return { snapshot: { bids: snapshot.bids, asks: snapshot.asks, at: snapshot.at }, updatedAt };
   };
+  /** 过期 L2 帧安静过滤：最新 BBO（含同毫秒已推进帧）严格劣于当前 L2 一档时视为脏帧静默跳过，避免用旧 L2 伪穿档发单。 */
+  const isStaleBookVsTop = (
+    leg: LegInfo,
+    book: { snapshot: { bids: readonly (readonly [number, number])[]; asks: readonly (readonly [number, number])[]; at: number }; updatedAt: number },
+    sell: boolean,
+    time: number,
+  ): boolean => {
+    const stream = isLive(leg.venue) ? live.get(leg.venue)?.stream : undefined;
+    const top = stream?.topAt(leg.market.id, time) ?? null;
+    if (!top || top.at < book.updatedAt) return false;
+    const levels = sell ? book.snapshot.bids : book.snapshot.asks;
+    if (!levels.length) return false;
+    const bookPx = levels[0]![0];
+    return sell ? top.bid < bookPx - 1e-12 : top.ask > bookPx + 1e-12;
+  };
   const syntheticSpreadFromL2Plan = (pair: PairInfo, sample: Sample, l2Plan: L2BandPlan) => {
     const aBid = l2Plan.direction === 'a_rich' ? l2Plan.aAvgPx : sample.aBid0;
     const aAsk = l2Plan.direction === 'a_cheap' ? l2Plan.aAvgPx : sample.aAsk0;
@@ -2378,10 +2393,42 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     for (const venue of makerEngine?.usedVenues() ?? []) used.add(venue);
     return used;
   }
-  /** 两腿手续费：手动值优先，其次目录；任一腿取不到为 null。 */
-  function feesOf(pair: PairInfo): LegFees | null {
-    const a = legFeeBps(settings.global, pair.a.venue, pair.a.market.takerFeeBps), b = legFeeBps(settings.global, pair.b.venue, pair.b.market.takerFeeBps);
+  const hlFeeSnapshotFor = (venue: VenueId) => {
+    if (!isHyperliquidVenue(venue)) return null;
+    const keys = liveKeys?.read().keys;
+    const accounts = accountSource().accounts;
+    const addr = venue === 'xyz'
+      ? (keys?.xyz?.address ?? accounts.xyz?.address ?? keys?.entropy?.address ?? accounts.entropy?.address ?? null)
+      : (keys?.entropy?.address ?? accounts.entropy?.address ?? null);
+    if (!addr) return null;
+    try {
+      const snap = store.latestEntropyFeeSnapshot(entropyAccountHashOf(addr));
+      return snap && snap.userCrossRate !== null ? snap : null;
+    } catch {
+      return null;
+    }
+  };
+  /**
+   * 单腿手续费（基点）：
+   * - `l2_band` 下的 Hyperliquid 场所（`entropy` / `xyz`）取交易所实扣毛费（`userFees` 快照优先，回退目录 `takerFeeBps`），
+   *   不把预期返佣（如默认 `entropyFeeBps = 0.2`）折入轨道门槛、发包前校验与账面扣费；目录未知时回退 `legFeeBps`。
+   * - 其余档位或非 HL 场所沿用 `legFeeBps`（手动值优先，其次目录）。
+   */
+  function legFeeFor(venue: VenueId, catalogBps: number | null, globalParams: GlobalParams = settings.global, l2Band = false): number | null {
+    if (l2Band && isHyperliquidVenue(venue)) {
+      const ex = entropyExchangeFeeBps(catalogBps, hlFeeSnapshotFor(venue));
+      if (ex) return Math.round(ex.feeBps * 1e6) / 1e6;
+    }
+    return legFeeBps(globalParams, venue, catalogBps);
+  }
+  function feesFor(pair: PairInfo, globalParams: GlobalParams = settings.global, l2Band = isL2BandPair(pair.key)): LegFees | null {
+    const a = legFeeFor(pair.a.venue, pair.a.market.takerFeeBps, globalParams, l2Band);
+    const b = legFeeFor(pair.b.venue, pair.b.market.takerFeeBps, globalParams, l2Band);
     return a === null || b === null ? null : { aFeeBps: a, bFeeBps: b };
+  }
+  /** 两腿手续费：`l2_band` 启用配对采用 HL 实扣毛费，其余手动值优先、其次目录；任一腿取不到为 null。 */
+  function feesOf(pair: PairInfo): LegFees | null {
+    return feesFor(pair, settings.global, isL2BandPair(pair.key));
   }
   /** 双腿策略与持仓涉及的配对键（不含仅剥头皮启用，以免剥头皮抢占双腿 l2Book 盘口槽位）。 */
   const twoLegActiveKeys = (): Set<string> => new Set([
@@ -2940,8 +2987,13 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       if (pending.pairKey === pair.key && !evalCloseIds.has(posId)) clearPendingStop(posId);
     }
     const anyClosing = clips.some(clip => clip.state === 'closing');
-    const hasSameDirRoom = !clips.length || (arb && openClips.length === clips.length && (l2Band || clips.length < arbConfig.maxClipsPerPair));
-    const canEvalRollingOpposite = rolling && tradable(pair, params) && clips.length > 0 && !anyClosing && openClips.length === clips.length;
+    const anyInFlight = clips.some(clip => clip.state === 'opening' || clip.state === 'closing' || Boolean(clip.closingBy));
+    const healthyOpenClips = clips.filter(clip => clip.state === 'open' && !clip.closingBy);
+    const hasSameDirRoom = !clips.length || (arb && openClips.length === clips.length && !anyInFlight && (l2Band || clips.length < arbConfig.maxClipsPerPair));
+    // l2_band 纯双轨减仓不依赖实盘新开总开关（liveSettings.on）与兄弟 stuck 切片状态，确保纯降风险减仓绝不被冻结；新开与翻仓仍严格受 tradable 与全量健康门控。
+    const canEvalRollingOpposite = l2Band
+      ? Boolean(liveTrader) && !anyInFlight && healthyOpenClips.length > 0
+      : rolling && tradable(pair, params) && clips.length > 0 && !anyInFlight && openClips.length === clips.length;
     const canTryOpen = tradable(pair, params) && hasSameDirRoom;
     if (!evalCloseClips.length && !canTryOpen && !canEvalRollingOpposite) {
       clearPendingSignal(pair.key);
@@ -2976,7 +3028,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     }
     let openStep: SampleStep | null = null;
     let pendingSignal = false;
-    if ((canTryOpen || canEvalRollingOpposite) && !closeSteps.length && !anyClosing && clips.every(clip => clip.state === 'open')) {
+    if ((canTryOpen || canEvalRollingOpposite) && !closeSteps.length && !anyInFlight && (l2Band || clips.every(clip => clip.state === 'open'))) {
       if (l2Band) {
         const snap = arbSnapshotFor(pair, time);
         const fees = feesOf(pair);
@@ -2988,16 +3040,22 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
         if (!snap.ready || !baseline || !fees || !bookA || !bookB || !bookFresh) {
           clearPendingSignal(pair.key);
         } else {
+          const l2BookStaleForDir = (dir: Direction): boolean => {
+            const rich = dir === 'a_rich';
+            return isStaleBookVsTop(pair.a, bookA, rich, time) || isStaleBookVsTop(pair.b, bookB, !rich, time);
+          };
           const limits = liveTrader?.settings().limits;
           const openMaxOrderUsd = Math.min(snap.clipUsd, limits?.perTradeUsd ?? snap.clipUsd);
           const netNotional = signedNetNotionalOf(clips);
           const absNet = Math.abs(netNotional);
-          const existingDir = clips[0]?.direction ?? null;
+          const existingDir = healthyOpenClips[0]?.direction ?? null;
+          const unwindClips = existingDir ? healthyOpenClips.filter(c => c.direction === existingDir) : [];
           const oppDir: Direction | null = existingDir ? (existingDir === 'a_rich' ? 'a_cheap' : 'a_rich') : null;
           const feeOneWay = fees.aFeeBps + fees.bFeeBps;
           const bandFor = (dir: Direction): number => dir === 'a_rich'
             ? (snap.breakdown?.l2BandRichBps ?? Math.max(0.5, snap.entryBpsRich - feeOneWay))
             : (snap.breakdown?.l2BandCheapBps ?? Math.max(0.5, snap.entryBpsCheap - feeOneWay));
+          const exactEntryBps = (dir: Direction, invAdd = 0): number => bandFor(dir) + invAdd + feeOneWay;
           const maxBookAgeMs = settings.global.maxQuoteAgeSec * 1_000;
           const takeFraction = arbConfig.l2TakeFraction ?? 0.5;
           const minOrderUsd = arbConfig.l2MinOrderUsd ?? 10;
@@ -3011,28 +3069,41 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
           const remBOf = (c: LivePosition) => Math.max(0, c.b.qty - c.b.exitQty);
 
           let chosenUnwind: { plan: L2BandPlan; spread: Spread; mode: 'unwind' | 'cross_zero_flip'; revNotionalUsd?: number } | null = null;
-          if (oppDir && existingDir && openClips.length > 0 && params.directions.includes(oppDir)) {
-            const oldTotalA = roundQty(openClips.reduce((sum, c) => sum + remAOf(c), 0), aDec);
-            const oldTotalB = roundQty(openClips.reduce((sum, c) => sum + remBOf(c), 0), bDec);
+          if (oppDir && existingDir && unwindClips.length > 0 && !l2BookStaleForDir(oppDir)) {
+            const oldTotalA = roundQty(unwindClips.reduce((sum, c) => sum + remAOf(c), 0), aDec);
+            const oldTotalB = roundQty(unwindClips.reduce((sum, c) => sum + remBOf(c), 0), bDec);
             const aMid = (bookA.snapshot.bids[0]![0] + bookA.snapshot.asks[0]![0]) / 2;
             const bMid = (bookB.snapshot.bids[0]![0] + bookB.snapshot.asks[0]![0]) / 2;
-            const currentOldUsd = Math.max(oldTotalA * aMid, oldTotalB * bMid, absNet);
+            const currentOldUsd = Math.max(oldTotalA * aMid, oldTotalB * bMid, unwindClips.reduce((sum, c) => sum + remainingNotionalOf(c), 0));
             const maxReverseUsd = Math.min(snap.clipUsd, arbConfig.maxPairNotionalUsd);
-            const unwindOnlyMaxUsd = Math.min(currentOldUsd, limits?.perTradeUsd ?? currentOldUsd);
-            const canFlipOpen = Boolean(liveTrader) && openClips.length === clips.length && maxReverseUsd >= minOrderUsd;
-            const unwindHeadroom = canFlipOpen ? currentOldUsd + maxReverseUsd : currentOldUsd;
+            const minNotionalFloor = Math.max(minOrderUsd, pair.a.market.minQuote, pair.b.market.minQuote);
+            const isDustUnwind = currentOldUsd < minNotionalFloor - 1e-6
+              || (pair.a.market.minBase > 0 && oldTotalA < pair.a.market.minBase - 1e-12)
+              || (pair.b.market.minBase > 0 && oldTotalB < pair.b.market.minBase - 1e-12);
+            const dustMaxUsd = Math.min(Math.max(currentOldUsd * 1.05, minOrderUsd), limits?.perTradeUsd ?? Math.max(currentOldUsd * 1.05, minOrderUsd));
+            const unwindOnlyMaxUsd = isDustUnwind ? dustMaxUsd : Math.min(currentOldUsd, limits?.perTradeUsd ?? currentOldUsd);
+            const unwindOnlyHeadroom = isDustUnwind ? currentOldUsd * 1.05 : currentOldUsd;
+            const canFlipOpen = Boolean(liveTrader)
+              && tradable(pair, params)
+              && params.directions.includes(oppDir)
+              && openClips.length === clips.length
+              && unwindClips.length === clips.length
+              && maxReverseUsd >= minOrderUsd;
+            const unwindHeadroom = canFlipOpen ? currentOldUsd + maxReverseUsd : unwindOnlyHeadroom;
             const unwindMaxOrderUsd = canFlipOpen
               ? Math.min(currentOldUsd + maxReverseUsd, limits?.perTradeUsd ?? (currentOldUsd + maxReverseUsd))
               : unwindOnlyMaxUsd;
+            const dustOnlyPlan = !canFlipOpen && isDustUnwind;
             const unwindRes = planL2BandArb({
               pair, direction: oppDir, aBook: bookA.snapshot, bBook: bookB.snapshot,
               aFeeBps: fees.aFeeBps, bFeeBps: fees.bFeeBps, midlineBps: baseline.median, bandBps: bandFor(oppDir), invAddBps: 0,
-              takeFraction, minOrderUsd, maxOrderUsd: unwindMaxOrderUsd, headroomUsd: unwindHeadroom, now: time, maxBookAgeMs,
+              takeFraction: dustOnlyPlan ? 1 : takeFraction, minOrderUsd, maxOrderUsd: unwindMaxOrderUsd, headroomUsd: unwindHeadroom, now: time, maxBookAgeMs,
+              allowDustBelowMin: dustOnlyPlan,
             });
             if (unwindRes.ok) {
               const rawPlan = unwindRes.plan;
               const rawSpread = syntheticSpreadFromL2Plan(pair, sample, rawPlan);
-              const targetIds = new Set(openClips.map(c => c.id));
+              const targetIds = new Set(unwindClips.map(c => c.id));
               if (rawPlan.aQty > oldTotalA + stepA / 2 && rawPlan.bQty > oldTotalB + stepB / 2 && canFlipOpen) {
                 const rawRevA = roundQty(rawPlan.aQty - oldTotalA, aDec);
                 const rawRevB = roundQty(rawPlan.bQty - oldTotalB, bDec);
@@ -3050,7 +3121,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
                     enabled: true,
                     regimes: ALL_REGIMES,
                     notionalUsd: revNotionalUsd,
-                    entryBps: oppRich ? snap.entryBpsRich : snap.entryBpsCheap,
+                    entryBps: exactEntryBps(oppDir, 0),
                     exitBps: oppRich ? snap.exitBpsRich : snap.exitBpsCheap,
                     stopBps: snap.stopBps,
                     maxHoldMinutes: oppRich ? snap.maxHoldMinutesRich : snap.maxHoldMinutesCheap,
@@ -3082,14 +3153,16 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
                   const downgradeRes = planL2BandArb({
                     pair, direction: oppDir, aBook: bookA.snapshot, bBook: bookB.snapshot,
                     aFeeBps: fees.aFeeBps, bFeeBps: fees.bFeeBps, midlineBps: baseline.median, bandBps: bandFor(oppDir), invAddBps: 0,
-                    takeFraction, minOrderUsd, maxOrderUsd: unwindOnlyMaxUsd, headroomUsd: currentOldUsd, now: time, maxBookAgeMs,
+                    takeFraction: isDustUnwind ? 1 : takeFraction, minOrderUsd, maxOrderUsd: unwindOnlyMaxUsd, headroomUsd: unwindOnlyHeadroom, now: time, maxBookAgeMs,
+                    allowDustBelowMin: isDustUnwind,
                   });
                   if (downgradeRes.ok) {
                     const dp = downgradeRes.plan;
                     const capped = dp.aQty > oldTotalA || dp.bQty > oldTotalB
                       ? { ...dp, ...quantizeBoundedPairQty(dp.aQty, pair.ratio, aDec, bDec, oldTotalA, oldTotalB) }
                       : dp;
-                    if (capped.aQty > 0 && capped.bQty > 0) {
+                    const dustCovered = !isDustUnwind || (capped.aQty >= oldTotalA - stepA / 2 && capped.bQty >= oldTotalB - stepB / 2);
+                    if (capped.aQty > 0 && capped.bQty > 0 && dustCovered) {
                       chosenUnwind = { plan: capped, spread: syntheticSpreadFromL2Plan(pair, sample, capped), mode: 'unwind' };
                     }
                   }
@@ -3098,7 +3171,8 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
                 const capped = rawPlan.aQty > oldTotalA || rawPlan.bQty > oldTotalB
                   ? { ...rawPlan, ...quantizeBoundedPairQty(rawPlan.aQty, pair.ratio, aDec, bDec, oldTotalA, oldTotalB) }
                   : rawPlan;
-                if (capped.aQty > 0 && capped.bQty > 0) {
+                const dustCovered = !isDustUnwind || (capped.aQty >= oldTotalA - stepA / 2 && capped.bQty >= oldTotalB - stepB / 2);
+                if (capped.aQty > 0 && capped.bQty > 0 && dustCovered) {
                   chosenUnwind = { plan: capped, spread: syntheticSpreadFromL2Plan(pair, sample, capped), mode: 'unwind' };
                 }
               }
@@ -3110,6 +3184,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
             const candidateDirs = existingDir ? (params.directions.includes(existingDir) ? [existingDir] : []) : params.directions;
             const roomUsd = Math.max(0, arbConfig.maxPairNotionalUsd - absNet);
             for (const dir of candidateDirs) {
+              if (l2BookStaleForDir(dir)) continue;
               const adding = isAddingInventoryDirection(netNotional, dir);
               const invAdd = computeInvAddBps(netNotional, arbConfig.maxPairNotionalUsd, adding, floorFrac, scaleBps);
               const res = planL2BandArb({
@@ -3123,7 +3198,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
                 chosenOpen = {
                   plan: res.plan,
                   spread: syntheticSpreadFromL2Plan(pair, sample, res.plan),
-                  entryBps: (rich ? snap.entryBpsRich : snap.entryBpsCheap) + invAdd,
+                  entryBps: exactEntryBps(dir, invAdd),
                   exitBps: rich ? snap.exitBpsRich : snap.exitBpsCheap,
                   holdMin: rich ? snap.maxHoldMinutesRich : snap.maxHoldMinutesCheap,
                 };
@@ -3139,7 +3214,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
             pendingSignal = true;
             const signalAt = confirmSignalPersistence(pair.key, dec, true, time);
             if (signalAt !== null) {
-              const orderedClips = orderRollingUnwindClips(openClips, chosenUnwind.spread);
+              const orderedClips = orderRollingUnwindClips(unwindClips, chosenUnwind.spread);
               const firstClip = orderedClips[0]!;
               if (!liveTrader?.closeBlock?.(firstClip.id, 'rolling_unwind')) {
                 let effectiveUnwind = chosenUnwind;
@@ -3224,7 +3299,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
                     enabled: true,
                     regimes: ALL_REGIMES,
                     notionalUsd: effectiveUnwind.plan.notionalUsd,
-                    entryBps: rich ? snap.entryBpsRich : snap.entryBpsCheap,
+                    entryBps: exactEntryBps(effectiveUnwind.plan.direction, 0),
                     exitBps: rich ? snap.exitBpsRich : snap.exitBpsCheap,
                     stopBps: snap.stopBps,
                     maxHoldMinutes: rich ? snap.maxHoldMinutesRich : snap.maxHoldMinutesCheap,
@@ -3732,9 +3807,9 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     if (!liveTrader) return done(wait('这个服务没有开启实盘'));
     if (pair.a.venue === 'var' || pair.b.venue === 'var') return done(wait('带 Var 腿的配对不上实盘'));
     if (!sample) return done(wait('还没有样本'));
-    const fees = feesOf(pair), costs = { slippageBps: settings.global.slippageBps, aFeeBps: fees?.aFeeBps ?? 0, bFeeBps: fees?.bFeeBps ?? 0 };
     const arb = isArbPair(pair.key);
     const l2Band = arb && arbConfig.profile === 'l2_band';
+    const fees = feesFor(pair, settings.global, l2Band), costs = { slippageBps: settings.global.slippageBps, aFeeBps: fees?.aFeeBps ?? 0, bFeeBps: fees?.bFeeBps ?? 0 };
     const snap = arb ? arbSnapshotFor(pair, time, false, closedPositions) : null;
     const netNotional = signedNetNotionalOf(clips);
     const tierShift = l2Band
@@ -3772,38 +3847,53 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       if (!bookA || !bookB) return done(blockOf(effectiveParams) ?? wait('等待双边 L2 完整盘口'));
       const feeOneWay = fees.aFeeBps + fees.bFeeBps;
       const openClips = clips.filter(c => c.state === 'open' && !c.closingBy);
-      const existingDir = clips[0]?.direction ?? null;
+      const existingDir = openClips[0]?.direction ?? null;
+      const unwindClips = existingDir ? openClips.filter(c => c.direction === existingDir) : [];
       const oppDir: Direction | null = existingDir ? (existingDir === 'a_rich' ? 'a_cheap' : 'a_rich') : null;
       const bandFor = (dir: Direction) => dir === 'a_rich'
         ? (snap.breakdown?.l2BandRichBps ?? Math.max(0.5, snap.entryBpsRich - feeOneWay))
         : (snap.breakdown?.l2BandCheapBps ?? Math.max(0.5, snap.entryBpsCheap - feeOneWay));
+      const exactEntryBps = (dir: Direction, invAdd = 0): number => bandFor(dir) + invAdd + feeOneWay;
+      const l2BookStaleForDir = (dir: Direction): boolean => {
+        const rich = dir === 'a_rich';
+        return isStaleBookVsTop(pair.a, bookA, rich, time) || isStaleBookVsTop(pair.b, bookB, !rich, time);
+      };
       const takeFraction = arbConfig.l2TakeFraction ?? 0.5;
       const minOrderUsd = arbConfig.l2MinOrderUsd ?? 10;
       const perTradeUsd = liveTrader.settings().limits.perTradeUsd;
       const maxBookAgeMs = settings.global.maxQuoteAgeSec * 1_000;
 
-      if (oppDir && existingDir && openClips.length > 0 && params.directions.includes(oppDir)) {
+      if (oppDir && existingDir && unwindClips.length > 0 && !l2BookStaleForDir(oppDir)) {
         const aDec = pair.a.market.sizeDecimals, bDec = pair.b.market.sizeDecimals;
         const stepA = aDec !== null ? 10 ** -aDec : 1e-8;
         const roundQty = (qty: number, dec: number | null) => dec === null ? qty : Math.round(qty * (10 ** dec)) / (10 ** dec);
-        const oldTotalA = roundQty(openClips.reduce((s, c) => s + Math.max(0, c.a.qty - c.a.exitQty), 0), aDec);
-        const oldTotalB = roundQty(openClips.reduce((s, c) => s + Math.max(0, c.b.qty - c.b.exitQty), 0), bDec);
+        const oldTotalA = roundQty(unwindClips.reduce((s, c) => s + Math.max(0, c.a.qty - c.a.exitQty), 0), aDec);
+        const oldTotalB = roundQty(unwindClips.reduce((s, c) => s + Math.max(0, c.b.qty - c.b.exitQty), 0), bDec);
         const aMid = (bookA.snapshot.bids[0]![0] + bookA.snapshot.asks[0]![0]) / 2;
         const bMid = (bookB.snapshot.bids[0]![0] + bookB.snapshot.asks[0]![0]) / 2;
-        const currentOldUsd = Math.max(oldTotalA * aMid, oldTotalB * bMid, Math.abs(netNotional));
+        const currentOldUsd = Math.max(oldTotalA * aMid, oldTotalB * bMid, unwindClips.reduce((s, c) => s + remainingNotionalOf(c), 0));
         const maxRevUsd = Math.min(snap.clipUsd, arbConfig.maxPairNotionalUsd);
-        const canFlip = openClips.length === clips.length && maxRevUsd >= minOrderUsd;
-        const oppMaxOrder = canFlip ? Math.min(currentOldUsd + maxRevUsd, perTradeUsd) : Math.min(currentOldUsd, perTradeUsd);
-        const oppHeadroom = canFlip ? currentOldUsd + maxRevUsd : currentOldUsd;
+        const minNotionalFloor = Math.max(minOrderUsd, pair.a.market.minQuote, pair.b.market.minQuote);
+        const isDustUnwind = currentOldUsd < minNotionalFloor - 1e-6
+          || (pair.a.market.minBase > 0 && oldTotalA < pair.a.market.minBase - 1e-12)
+          || (pair.b.market.minBase > 0 && oldTotalB < pair.b.market.minBase - 1e-12);
+        const dustMaxUsd = Math.min(Math.max(currentOldUsd * 1.05, minOrderUsd), perTradeUsd);
+        const unwindOnlyMax = isDustUnwind ? dustMaxUsd : Math.min(currentOldUsd, perTradeUsd);
+        const unwindOnlyHeadroom = isDustUnwind ? currentOldUsd * 1.05 : currentOldUsd;
+        const canFlip = tradable(pair, params) && params.directions.includes(oppDir) && openClips.length === clips.length && unwindClips.length === clips.length && maxRevUsd >= minOrderUsd;
+        const oppMaxOrder = canFlip ? Math.min(currentOldUsd + maxRevUsd, perTradeUsd) : unwindOnlyMax;
+        const oppHeadroom = canFlip ? currentOldUsd + maxRevUsd : unwindOnlyHeadroom;
+        const dustOnlyPlan = !canFlip && isDustUnwind;
         const oppRes = planL2BandArb({
           pair, direction: oppDir, aBook: bookA.snapshot, bBook: bookB.snapshot,
           aFeeBps: fees.aFeeBps, bFeeBps: fees.bFeeBps, midlineBps: baseline.median, bandBps: bandFor(oppDir), invAddBps: 0,
-          takeFraction, minOrderUsd, maxOrderUsd: oppMaxOrder, headroomUsd: oppHeadroom, now: time, maxBookAgeMs,
+          takeFraction: dustOnlyPlan ? 1 : takeFraction, minOrderUsd, maxOrderUsd: oppMaxOrder, headroomUsd: oppHeadroom, now: time, maxBookAgeMs,
+          allowDustBelowMin: dustOnlyPlan,
         });
         if (oppRes.ok) {
           const oppSpread = syntheticSpreadFromL2Plan(pair, sample, oppRes.plan);
           const oppDev = oppDir === 'a_rich' ? oppSpread.sellA - baseline.median : baseline.median - oppSpread.buyA;
-          if (oppRes.plan.aQty <= oldTotalA + stepA / 2) {
+          if (!canFlip || oppRes.plan.aQty <= oldTotalA + stepA / 2) {
             return done(null, true, oppDev, oppRes.plan.vwapNetEdgeBps);
           }
           const rawRevA = roundQty(oppRes.plan.aQty - oldTotalA, aDec);
@@ -3812,18 +3902,19 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
           const flipParams: SymbolParams = {
             ...effectiveParams,
             notionalUsd: revNotionalUsd,
-            entryBps: oppDir === 'a_rich' ? snap.entryBpsRich : snap.entryBpsCheap,
+            entryBps: exactEntryBps(oppDir, 0),
             exitBps: oppDir === 'a_rich' ? snap.exitBpsRich : snap.exitBpsCheap,
             maxHoldMinutes: oppDir === 'a_rich' ? snap.maxHoldMinutesRich : snap.maxHoldMinutesCheap,
             directions: [oppDir],
           };
-          const targetIds = new Set(openClips.map(c => c.id));
+          const targetIds = new Set(unwindClips.map(c => c.id));
           const flipBlock = blockOf(flipParams, { expectedNetBps: Math.max(effectiveGlobal.minNetBps, oppRes.plan.vwapNetEdgeBps), costBps: oppSpread.buyA - oppSpread.sellA }, oppDir, targetIds);
           if (!flipBlock) return done(null, true, oppDev, oppRes.plan.vwapNetEdgeBps);
           const downRes = planL2BandArb({
             pair, direction: oppDir, aBook: bookA.snapshot, bBook: bookB.snapshot,
             aFeeBps: fees.aFeeBps, bFeeBps: fees.bFeeBps, midlineBps: baseline.median, bandBps: bandFor(oppDir), invAddBps: 0,
-            takeFraction, minOrderUsd, maxOrderUsd: Math.min(currentOldUsd, perTradeUsd), headroomUsd: currentOldUsd, now: time, maxBookAgeMs,
+            takeFraction: isDustUnwind ? 1 : takeFraction, minOrderUsd, maxOrderUsd: unwindOnlyMax, headroomUsd: unwindOnlyHeadroom, now: time, maxBookAgeMs,
+            allowDustBelowMin: isDustUnwind,
           });
           if (downRes.ok) {
             const downSpread = syntheticSpreadFromL2Plan(pair, sample, downRes.plan);
@@ -3835,6 +3926,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
 
       const roomUsd = Math.max(0, arbConfig.maxPairNotionalUsd - Math.abs(netNotional));
       for (const dir of effectiveParams.directions) {
+        if (l2BookStaleForDir(dir)) continue;
         const bandDir = bandFor(dir);
         const adding = isAddingInventoryDirection(netNotional, dir);
         const invAdd = computeInvAddBps(netNotional, arbConfig.maxPairNotionalUsd, adding, arbConfig.l2InvFloorFrac ?? 0.25, arbConfig.l2InvScaleBps ?? 10);
@@ -3849,7 +3941,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
           const dirParams: SymbolParams = {
             ...effectiveParams,
             notionalUsd: res.plan.notionalUsd,
-            entryBps: (dir === 'a_rich' ? snap.entryBpsRich : snap.entryBpsCheap) + invAdd,
+            entryBps: exactEntryBps(dir, invAdd),
             exitBps: dir === 'a_rich' ? snap.exitBpsRich : snap.exitBpsCheap,
             maxHoldMinutes: dir === 'a_rich' ? snap.maxHoldMinutesRich : snap.maxHoldMinutesCheap,
             directions: [dir],
@@ -3915,8 +4007,9 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       const spread = sample ? spreadOf(sample, bucketOf(snap?.ready ? snap.clipUsd : params.notionalUsd)) : null;
       const mid = sample ? midBasis(sample) : null;
       const clips = openByPair.get(pair.key);
-      const aFeeBps = legFeeBps(settings.global, pair.a.venue, pair.a.market.takerFeeBps);
-      const bFeeBps = legFeeBps(settings.global, pair.b.venue, pair.b.market.takerFeeBps);
+      const l2Band = isL2BandPair(pair.key);
+      const aFeeBps = legFeeFor(pair.a.venue, pair.a.market.takerFeeBps, settings.global, l2Band);
+      const bFeeBps = legFeeFor(pair.b.venue, pair.b.market.takerFeeBps, settings.global, l2Band);
       const cost = spread ? spread.buyA - spread.sellA : null;
       const feeCost = aFeeBps !== null && bFeeBps !== null ? 2 * (aFeeBps + bFeeBps) : null;
       const totalCost = cost !== null && feeCost !== null ? cost + feeCost : null;
@@ -4298,7 +4391,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     const { pair, hours, pointsLimit } = parseArbHistoryArgs(keyRaw, hoursRaw, pointsRaw);
     const time = now();
     const from = time - hours * 3_600_000;
-    const fees = feesOf(pair);
+    const fees = feesFor(pair, settings.global, arbConfig.profile === 'l2_band');
     const limits = liveTrader?.settings().limits;
     const liveLimitsSlippageBps = limits?.slippageBps ?? settings.global.slippageBps;
     const livePerTradeUsd = limits?.perTradeUsd ?? arbConfig.clipUsd;
@@ -4377,7 +4470,10 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       regimes: regimesOf(pair.kind), hours, from, to: time, bucket,
       ...history, points,
       params: storedOf(pair.key), effective: params, auto: { on: autoKeys.has(pair.key), ...recommendation(pair.key) }, global: settings.global, latest: sample ?? null, plans,
-      fees: { a: legFeeBps(settings.global, pair.a.venue, pair.a.market.takerFeeBps), b: legFeeBps(settings.global, pair.b.venue, pair.b.market.takerFeeBps) },
+      fees: {
+        a: fees?.aFeeBps ?? legFeeFor(pair.a.venue, pair.a.market.takerFeeBps, settings.global, isL2BandPair(pair.key)),
+        b: fees?.bFeeBps ?? legFeeFor(pair.b.venue, pair.b.market.takerFeeBps, settings.global, isL2BandPair(pair.key)),
+      },
       scalpBacktestKey,
       ...(scalpBacktestKey ? { scalpFeeBps } : {}),
       position: position && current ? { ...position, state: current.state, mark: sample && current.state === 'open' ? markOf(position, sample) : null } : null,
@@ -4488,7 +4584,8 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       throw error;
     }
     const time = now(), from = time - hours * 3_600_000;
-    const fees = [legFeeBps(global, pair.a.venue, pair.a.market.takerFeeBps), legFeeBps(global, pair.b.venue, pair.b.market.takerFeeBps)];
+    const btL2Band = cfg.profile === 'l2_band';
+    const fees = [legFeeFor(pair.a.venue, pair.a.market.takerFeeBps, global, btL2Band), legFeeFor(pair.b.venue, pair.b.market.takerFeeBps, global, btL2Band)];
     const stored = storedOf(pair.key);
     const meta: AdaptiveBacktestMeta = {
       aGrowthMode: pair.a.market.growthMode ?? null,
@@ -4729,8 +4826,8 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
         a: pair.a,
         b: pair.b,
         eligible: eligible(pair),
-        aFeeBps: legFeeBps(settings.global, pair.a.venue, pair.a.market.takerFeeBps),
-        bFeeBps: legFeeBps(settings.global, pair.b.venue, pair.b.market.takerFeeBps),
+        aFeeBps: legFeeFor(pair.a.venue, pair.a.market.takerFeeBps, settings.global, isL2BandPair(pair.key)),
+        bFeeBps: legFeeFor(pair.b.venue, pair.b.market.takerFeeBps, settings.global, isL2BandPair(pair.key)),
       }));
     const items: ReadinessItem[] = [];
     const varFresh = varSource.ok !== null && time - varSource.ok < 3 * VAR_POLL_MS;
@@ -5119,7 +5216,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       const bucket = bucketOf(arbConfig.clipUsd);
       const spread = sample ? spreadOf(sample, bucket) : null;
       const midBps = sample ? midBasis(sample) : null;
-      const fees = feesOf(pair);
+      const fees = feesFor(pair, settings.global, arbConfig.profile === 'l2_band');
       const feeRoundTripBps = fees ? 2 * (fees.aFeeBps + fees.bFeeBps) : null;
       const adaptive = arbSnapshotFor(pair, time);
       if (adaptive.ready) readyPairs++;
@@ -5235,8 +5332,9 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       const spread = sample ? spreadOf(sample, bucketOf(snap?.ready ? snap.clipUsd : params.notionalUsd)) : null;
       const mid = sample ? midBasis(sample) : null;
       const clips = openByPair.get(pair.key);
-      const aFeeBps = legFeeBps(settings.global, pair.a.venue, pair.a.market.takerFeeBps);
-      const bFeeBps = legFeeBps(settings.global, pair.b.venue, pair.b.market.takerFeeBps);
+      const l2Band = isL2BandPair(pair.key);
+      const aFeeBps = legFeeFor(pair.a.venue, pair.a.market.takerFeeBps, settings.global, l2Band);
+      const bFeeBps = legFeeFor(pair.b.venue, pair.b.market.takerFeeBps, settings.global, l2Band);
       const cost = spread ? spread.buyA - spread.sellA : null;
       const feeCost = aFeeBps !== null && bFeeBps !== null ? 2 * (aFeeBps + bFeeBps) : null;
       return {

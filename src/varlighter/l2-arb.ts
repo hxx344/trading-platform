@@ -50,6 +50,8 @@ export interface L2BandPlanInput {
   readonly headroomUsd?: number;
   readonly now?: number;
   readonly maxBookAgeMs?: number;
+  /** 仅用于纯 reduceOnly 平清存量粉尘残仓：跳过 minOrderUsd/minBase/minQuote 拦截，仍强制校验盘口新鲜与穿档门槛。 */
+  readonly allowDustBelowMin?: boolean;
 }
 
 export interface L2BandPlan {
@@ -197,7 +199,7 @@ export function quantizeBoundedPairQty(
  * 返回经 takeFraction 缩放、名义 headroom 截断、双腿步长取整及 minBase/minQuote 校验后的完整下单方案。
  */
 export function planL2BandArb(input: L2BandPlanInput): L2BandPlanResult {
-  const { pair, direction, aBook, bBook, aFeeBps, bFeeBps, midlineBps, bandBps, invAddBps, takeFraction, minOrderUsd, maxOrderUsd, headroomUsd, now, maxBookAgeMs } = input;
+  const { pair, direction, aBook, bBook, aFeeBps, bFeeBps, midlineBps, bandBps, invAddBps, takeFraction, minOrderUsd, maxOrderUsd, headroomUsd, now, maxBookAgeMs, allowDustBelowMin = false } = input;
   const k = pair.ratio;
   if (!(k > 0) || !Number.isFinite(k)) return { ok: false, reason: '配对乘数无效' };
   if (!aBook || !bBook || !aBook.bids.length || !aBook.asks.length || !bBook.bids.length || !bBook.asks.length) {
@@ -230,7 +232,7 @@ export function planL2BandArb(input: L2BandPlanInput): L2BandPlanResult {
     return { ok: false, reason: '下单名义限额无效' };
   }
   const effectiveMaxUsd = headroomUsd === undefined ? maxOrderUsd : Math.min(maxOrderUsd, headroomUsd);
-  if (!Number.isFinite(effectiveMaxUsd) || effectiveMaxUsd <= 0 || effectiveMaxUsd < minOrderUsd) {
+  if (!Number.isFinite(effectiveMaxUsd) || effectiveMaxUsd <= 0 || (!allowDustBelowMin && effectiveMaxUsd < minOrderUsd)) {
     return { ok: false, reason: '剩余额度不足最小下单金额' };
   }
 
@@ -312,12 +314,14 @@ export function planL2BandArb(input: L2BandPlanInput): L2BandPlanResult {
     if (!aWalk || !bWalk) return { ok: false, reason: '限额裁剪后盘口深度不足' };
   }
 
-  if (pair.a.market.minBase > 0 && aQty < pair.a.market.minBase) return { ok: false, reason: '低于 A 腿最小下单数量' };
-  if (pair.b.market.minBase > 0 && bQty < pair.b.market.minBase) return { ok: false, reason: '低于 B 腿最小下单数量' };
-  const minNotionalA = Math.max(minOrderUsd, pair.a.market.minQuote);
-  const minNotionalB = Math.max(minOrderUsd, pair.b.market.minQuote);
-  if (aWalk.notional + 1e-9 < minNotionalA || bWalk.notional + 1e-9 < minNotionalB) {
-    return { ok: false, reason: '低于最小下单金额' };
+  if (!allowDustBelowMin) {
+    if (pair.a.market.minBase > 0 && aQty < pair.a.market.minBase) return { ok: false, reason: '低于 A 腿最小下单数量' };
+    if (pair.b.market.minBase > 0 && bQty < pair.b.market.minBase) return { ok: false, reason: '低于 B 腿最小下单数量' };
+    const minNotionalA = Math.max(minOrderUsd, pair.a.market.minQuote);
+    const minNotionalB = Math.max(minOrderUsd, pair.b.market.minQuote);
+    if (aWalk.notional + 1e-9 < minNotionalA || bWalk.notional + 1e-9 < minNotionalB) {
+      return { ok: false, reason: '低于最小下单金额' };
+    }
   }
 
   return {

@@ -876,7 +876,7 @@ export function VarLighterArb({
     <section className="panel" aria-label="因果自适应回测">
       <div className="panel-heading">
         <h2>因果步进自适应回测</h2>
-        <span className="muted">严格按时间推进重算基线与自适应阈值，验证当前草稿在历史样本下的表现</span>
+        <span className="muted">按时间推进重算基线与自适应阈值；L2 档采用实扣毛费轨道、纯对侧滚动减仓与跨零翻仓（历史样本按 BBO/1k/100k 近似 L2 深度）</span>
       </div>
       <div className="vl-toolbar">
         <label>
@@ -969,7 +969,11 @@ function ArbBreakdownDetail({ row }: { row: ArbCandidateView }) {
       {bd ? (
         <dl className="vl-arb-kv">
           <div><dt>成本底线</dt><dd>{plain(bd.costFloorBps)} bps</dd></div>
-          <div><dt>半盘口 / 往返费</dt><dd>{plain(bd.bookCostBps / 2)} + {plain(bd.feeRoundTripBps)} bps</dd></div>
+          {bd.profile === 'l2_band' ? (
+            <div><dt>单边毛费 / 净轨底线</dt><dd>{plain(bd.minNetBps !== undefined ? Math.max(0, bd.costFloorBps - bd.minNetBps) : bd.feeRoundTripBps / 2)} + {plain(bd.minNetBps ?? Math.max(0, bd.costFloorBps - bd.feeRoundTripBps / 2))} bps</dd></div>
+          ) : (
+            <div><dt>半盘口 / 往返费</dt><dd>{plain(bd.bookCostBps / 2)} + {plain(bd.feeRoundTripBps)} bps</dd></div>
+          )}
           <div><dt>有效滑点（EWMA）</dt><dd>{plain(bd.effSlippageBps)} bps</dd></div>
           <div><dt>统计目标（{bd.profile === 'l2_band' ? 'L2 P90/σ' : bd.profile === 'thin_edge' ? 'P90/σ 薄边际' : 'P90/95'}）</dt><dd>{plain(bd.statTargetBps)} bps</dd></div>
           {bd.profile === 'l2_band' && bd.l2BandRichBps !== undefined && bd.l2BandCheapBps !== undefined ? (

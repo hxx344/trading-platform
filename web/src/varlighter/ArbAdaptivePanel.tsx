@@ -227,7 +227,7 @@ function ArbFormulaBar({
               <span className="vl-arb-formula-parts">
                 {bd.profile === 'l2_band' ? (
                   <>
-                    <i className="dot fee" />往返费 {plain(seg.feeRtBps)}
+                    <i className="dot fee" />单边毛费 {plain(seg.feeRtBps)}
                     <i className="dot slip" />L2 免 4×滑点
                     <i className="dot net" />净利 {plain(seg.minNetBps)}
                   </>

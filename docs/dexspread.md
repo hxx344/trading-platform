@@ -3094,5 +3094,47 @@ DEX 页面发送策略设置、配对策略切换、双腿实盘与单边剥头�
   - `scripts/dev-varlighter.ts`（`127.0.0.1`）无头 Chromium 浏览器双视口实测（`1280×800` 与 `390×844`）：隐藏 `maxClipsPerPair`、`l2PreSendGuard` 开关保存与状态回显、`#/varlighter/arb` 与 `#/varlighter/ready` 均 `0` 报错、`0` CSP 违例、`0` 横向溢出（`BROWSER_VERIFY_OK`）。
 - **未运行（交由 CI 与线上实盘观察）**：真实账户 `Hyperliquid io ⇄ xyz` 实盘撮合，以及 Linux systemd / 安装脚本与完整全仓 CI（本机为 Windows，由分支与主线 GitHub Actions 运行）。
 
+## 72. `l2_band` 宽哥实盘最终对齐：实扣毛费口径、单边费底线与乘性发包前校验、过期 L2 过滤与纯双轨解冻护栏（R3，回滚版本 `v0.231.0`）
+
+起因：在 `v0.231.0`（第 71 节）完成 `l2_band` 纯双轨平仓、跨片连续净仓减仓与一枪跨零翻仓后，逐项对照宽哥实盘与独立 R3 审查，还存在四处实质性差距与边界隐患：
+
+1. **手续费口径偏乐观**：`l2_band` 下引擎、实盘记账、历史演化与因果回测仍沿用 `entropyFeeBps = 0.2 bps`（折算返佣后的预期净费），比 Hyperliquid `growthMode` 交易所实扣毛费（`~0.864–0.9 bps/腿`）低估约 `0.66 bps/腿`（往返 `1.33 bps`），导致轨道与发包前校验把未到手返佣提前计入开仓净利；同时 `arb-adaptive.ts` 与 `backtest.ts` 在 `l2_band` 下把成本底线/期望净利按往返 `2 × feeOneWay` 重复扣除，和每笔穿档独立扣单边毛费的实盘规则不一致。
+2. **发包前 `liveSpreadProblem` 线性近似漂移**：`live.ts` 对 `l2_band` 仍用线性 `deviation < check.entryBps`（且 `engine.ts` 传入四舍五入后的 `snap.entryBps*`），与 `planL2BandArb` 的乘性含费净溢价公式存在微小偏差。
+3. **陈旧 L2 帧噪声**：当较新 `bbo` 已变差但 `l2Book` 尚未推进时，仍会基于旧 L2 触发规划并撞上发包前拦截（或在关闭 `l2PreSendGuard` 时误发）。
+4. **纯双轨三类解冻边界**：在 `l2_band` 停用旧平仓后，若某配对存在同配对 `stuck` 切片、用户关闭实盘总开关（`liveSettings.on = false`）或取消配对勾选准备清空存量、或仅配置了单边方向（如 `['a_rich']`），原有 `canEvalRollingOpposite` 与 `params.directions.includes(oppDir)` 入口门禁会同时锁死**纯减险平仓（`cross_unwind`）**，使健康持仓丧失全部自动退出通道。
+
+定级 **R3**（涉及实盘费率口径、发包前价差门禁、纯减仓调度边界与回测对齐）。**回滚版本**：`v0.231.0`（`588b7665`）；零 SQLite 表结构与既有状态键变更，回滚无需数据迁移。
+
+### 72.1 行为与设计
+
+1. **Hyperliquid 实扣毛费全链路统一（[engine.ts](../src/varlighter/engine.ts)、[live.ts](../src/varlighter/live.ts)）**：
+   - `engine.ts` 新增 `hlFeeSnapFor(venue)`、`legFeeFor(global, venue, market, l2Band)` 与 `feesFor(pair, l2Band, global)`：`l2_band` 下对 Hyperliquid 腿（`entropy` / `xyz`）优先取交易所实扣毛费 `entropyExchangeFeeBps(market.takerFeeBps, snap)`（`userFees` 快照优先，缺快照回退目录费率；`xyz` 若用户显式填写 `xyzFeeBps` 则尊重手动值），忽略默认返佣净费 `entropyFeeBps = 0.2`。全量接入 `strategyProblem`、`arbSnapshotFor`、`strategyOf`、`evaluateSampleSteps`、`tradeDecision`、`gateOf`、`state`、`arbHistoryViewAsync`、`arbBacktest`、`arbView` 共 10 处路径；非 `l2_band` 档位保持原样。
+   - `live.ts` 新增 `feeBpsOf(position, legName, info)`：`l2_band` 持仓统一按开仓锁定的 `strategy.aFeeBps` / `bFeeBps` 记账与核算（覆盖 `apply`、`onOrderSent`、`parallelHedgeLimit`、`revertRoomBps`），不再被 `deps.takerFeeBps` 的 `0.2 bps` 覆盖。
+2. **单边毛费底线、精确未舍入轨宽与乘性发包前校验（[arb-adaptive.ts](../src/varlighter/arb-adaptive.ts)、[live.ts](../src/varlighter/live.ts)、[engine.ts](../src/varlighter/engine.ts)、[backtest.ts](../src/varlighter/backtest.ts)）**：
+   - `arb-adaptive.ts` 在 `l2_band` 下 `costFloor = feeOneWay + safeMinNet`（单边两腿毛费 + 最低净利），`formatAdaptiveReasons` 展示 `单边毛费` 且省略旧档位 `过冲平仓` 文案。
+   - `engine.ts` 在 `evaluateSampleSteps` 与 `gateOf` 为 `l2_band` 传递精确未舍入 `entryBps = bandFor(dir) + invAdd + feeOneWay`；`live.ts` `liveSpreadProblem` 在 `l2_band` 下改用与 `planL2BandArb` 代数等价的乘性含费净溢价判定（同时保留 `buyA - sellA >= check.stopBps` 点差保护，拦截文案 `实时净溢价 X 基点低于轨道门槛 Y`）。
+   - `backtest.ts` 在 `l2_band` 的 `flipExpectedNetBps` 与 `l2Econ.expectedNetBps` 同步改为扣除单边毛费 `fees.aFeeBps + fees.bFeeBps`。
+3. **过期 L2 帧安静过滤（[engine.ts](../src/varlighter/engine.ts)）**：
+   - `evaluateSampleSteps` 在 `l2_band` 下新增 `isStaleBookVsTop(dir)`：若对应腿 `topAt(id, time)` 满足 `top.at >= book.updatedAt` 且实时一档价严格差于 `l2Book[0]`，则安静跳过该帧（不发单、不污染 `skipStats`）。
+4. **纯双轨三类解冻护栏（[engine.ts](../src/varlighter/engine.ts)、[backtest.ts](../src/varlighter/backtest.ts)）**：
+   - 将**纯减险平仓（`cross_unwind` / `rolling_unwind`）**与**新增风险（新开与 `cross_zero_flip` 反向新仓）**解耦：
+     - `l2_band` 下只要存在 `openClips`、且无 `closing`/`opening` 在途单，即可评估对侧纯减仓，**不受 `liveSettings.on = false`、同配对 `stuck` 切片或单方向 `params.directions` 阻断**；`existingDir` 取 `openClips[0]?.direction`。
+     - 新开仓与 `cross_zero_flip` 反向新仓仍严格要求 `tradable(pair, params)`、无 `stuck` 同配对切片（`openClips.length === clips.length`）且 `params.directions.includes(dir)`；`backtest.ts` 同步解耦 `rolling_unwind` 与反向翻仓方向校验。
+5. **前端最小对齐（[varlighter-arb-viz.ts](../web/src/varlighter/varlighter-arb-viz.ts)、[ArbAdaptivePanel.tsx](../web/src/varlighter/ArbAdaptivePanel.tsx)、[VarLighterArb.tsx](../web/src/varlighter/VarLighterArb.tsx)）**：
+   - `l2_band` 公式拆解条与明细展示 `单边毛费`（`feeRoundTripBps / 2`）与 `单边毛费 / 净轨底线`；因果回测副标题明确标注 `l2_band` 按实扣毛费轨道走纯反向轨滚动减仓与 BBO/1k/100k 历史近似边界。
+
+### 72.2 影响面、失败与回滚
+
+- **影响面**：仅改动 `l2_band` 档位的费率口径、底线/发包前价差公式、过期 L2 过滤、反向纯减仓解冻条件与前端展示；`standard`/`thin_edge` 档位与 `l2NetExec` 事务/崩溃恢复状态机保持完全不变。
+- **失败表现**：`userFees` 快照缺失或地址无效时自动回退场所目录费率 `market.takerFeeBps`；目录费率亦缺失时 fail-closed 报「手续费未知」拒开仓；解冻护栏仅放行 `reduceOnly: true` 纯减仓，绝不在关停或单向配置下新开反向敞口。
+- **回滚**：`sudo bash install.sh --version v0.231.0`（`588b7665`），零库迁移与零配置兼容风险。
+
+### 72.3 待改文件清单
+
+- 后端：`src/varlighter/arb-adaptive.ts`、`src/varlighter/live.ts`、`src/varlighter/engine.ts`、`src/varlighter/backtest.ts`。
+- 前端：`web/src/varlighter/varlighter-arb-viz.ts`、`web/src/varlighter/ArbAdaptivePanel.tsx`、`web/src/varlighter/VarLighterArb.tsx`。
+- 单测与文档：`test/dex-l2-arb.test.ts`、`web/test/varlighter-arb-viz.test.mjs`、`docs/dexspread.md`、`docs/reviews/2026-12-09-dexspread-l2-gross-fee-guard.md`。
+
+
 
 

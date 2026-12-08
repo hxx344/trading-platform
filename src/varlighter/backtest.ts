@@ -220,7 +220,7 @@ export function runBacktest(symbol: string, kind: AssetKind, samples: Iterable<S
         if (rolling && openClips.length > 0 && !closedThisTick && baseline && cachedAdaptive.ready
           && sample.t - lastRollingCloseAt >= adaptive.clipCooldownSec * 1_000) {
           const oppDir: Direction = openClips[0]!.pos.direction === 'a_rich' ? 'a_cheap' : 'a_rich';
-          if (effectiveL2.directions.includes(oppDir)) {
+          if (l2Band || effectiveL2.directions.includes(oppDir)) {
             const oppEntry = oppDir === 'a_rich' ? cachedAdaptive.entryBpsRich : cachedAdaptive.entryBpsCheap;
             const oppExit = oppDir === 'a_rich' ? cachedAdaptive.exitBpsRich : cachedAdaptive.exitBpsCheap;
             const oppHold = oppDir === 'a_rich' ? cachedAdaptive.maxHoldMinutesRich : cachedAdaptive.maxHoldMinutesCheap;
@@ -314,10 +314,10 @@ export function runBacktest(symbol: string, kind: AssetKind, samples: Iterable<S
                     lastRollingCloseAt = sample.t;
                     cooldownUntil = sample.t + adaptive.clipCooldownSec * 1_000;
                     const flipUsd = Math.min(Math.floor(remBudgetUsd), adaptive.maxPairNotionalUsd);
-                    if (openClips.length === 0 && flipUsd >= minClipFloor) {
+                    if (openClips.length === 0 && flipUsd >= minClipFloor && effectiveL2.directions.includes(oppDir)) {
                       const flipParams: SymbolParams = { ...oppParams, notionalUsd: flipUsd };
                       const flipCostBps = confirmed.spread.buyA - confirmed.spread.sellA;
-                      const flipExpectedNetBps = Math.max(settings.minNetBps, confirmed.deviation - (fees ? 2 * (fees.aFeeBps + fees.bFeeBps) : 0));
+                      const flipExpectedNetBps = Math.max(settings.minNetBps, confirmed.deviation - (fees ? fees.aFeeBps + fees.bFeeBps : 0));
                       const flipBlock = openBlocker(sample, flipParams, {
                         ...settings,
                         maxOpenPositions: Number.MAX_SAFE_INTEGER,
@@ -402,7 +402,7 @@ export function runBacktest(symbol: string, kind: AssetKind, samples: Iterable<S
                 reason = confirmed;
               } else {
                 const econ = openEconomics(confirmed, dirParams, costs, confirmed.spread.varSource === 'token' ? openDec : undefined);
-                const l2Econ = l2Band ? { costBps: econ.costBps, expectedNetBps: Math.max(settings.minNetBps, confirmed.deviation - (fees ? 2 * (fees.aFeeBps + fees.bFeeBps) : 0)) } : econ;
+                const l2Econ = l2Band ? { costBps: econ.costBps, expectedNetBps: Math.max(settings.minNetBps, confirmed.deviation - (fees ? fees.aFeeBps + fees.bFeeBps : 0)) } : econ;
                 reason = openBlocker(sample, dirParams, { ...settings, maxOpenPositions: l2Band ? Number.MAX_SAFE_INTEGER : Math.max(settings.maxOpenPositions, adaptive.maxClipsPerPair), maxTotalNotionalUsd: Math.max(settings.maxTotalNotionalUsd, adaptive.maxPairNotionalUsd) }, {
                   openPositions: openClips.length, openNotionalUsd: usedNotional, dailyNetUsd: dayNet, cooldownUntil, eligible: true, feeUnknown: !fees, fallbackBaseline: l2Band ? false : baseline.fallback,
                   ...l2Econ,

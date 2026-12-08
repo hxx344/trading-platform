@@ -37,6 +37,13 @@ export interface KyberFinalityProgress {
   verifiedHashes?: Record<string, Hex>;
 }
 
+export interface KyberCancelMismatch {
+  status: 'mismatch';
+  blockNumber: number;
+  blockHash: string;
+  reason: string;
+}
+
 export interface KyberOrderFinalityResult {
   blockHashes: ReadonlyMap<number, Hex>;
   canonicalFills: KyberOrderFilledEvent[];
@@ -50,9 +57,10 @@ export interface KyberOrderFinalityResult {
   conservationOk: boolean;
   conservationError: string | null;
   awaitingCancelEvidence: boolean;
+  cancelMismatch: KyberCancelMismatch | null;
 }
 
-/** 证明指定高度块属于 finalized 规范祖先链，返回规范 blockHash（按需跨轮持久化游标）。 */
+/** 证明指定高度块属于 finalized 规范祖先链，返回规范 blockHash，进程内跨轮复用祖先证明进度。 */
 export async function verifyKyberBlockFinalized(
   rpc: RpcClient,
   blockNumber: number,
@@ -109,16 +117,16 @@ export async function readKyberNonceAtBlock(
 }
 
 /** 范围扫描只保存候选高度。在最终祖先块按 maker 重读撤单事件并对上撤前余量。 */
-export async function hasFinalizedKyberOrderCancel(
+export async function readFinalizedKyberOrderCancel(
   rpc: RpcClient,
   order: { orderHash: string; owner: string; makingAmountRaw: string | bigint; filledMakingRaw: string | bigint },
   finalHeader: FinalityBlockHeader,
   candidateHeight: string | null,
   progress?: KyberFinalityProgress,
-): Promise<boolean> {
-  if (!candidateHeight || !/^\d+$/.test(candidateHeight)) return false;
+): Promise<{ status: 'missing' | 'confirmed' } | KyberCancelMismatch> {
+  if (!candidateHeight || !/^\d+$/.test(candidateHeight)) return { status: 'missing' };
   const height = Number(candidateHeight);
-  if (!Number.isSafeInteger(height) || height > finalHeader.number) return false;
+  if (!Number.isSafeInteger(height) || height > finalHeader.number) return { status: 'missing' };
   const canonicalHash = await verifyKyberBlockFinalized(rpc, height, finalHeader, progress);
   const owner = order.owner.toLowerCase();
   const topic = `0x${owner.slice(2).padStart(64, '0')}`;
@@ -126,16 +134,20 @@ export async function hasFinalizedKyberOrderCancel(
     topics: [KYBER_ORDER_CANCELED_TOPIC, topic] }]);
   if (!Array.isArray(logs)) throw new Error('Kyber 撤单日志列表无效');
   const filled = BigInt(order.filledMakingRaw), total = BigInt(order.makingAmountRaw);
-  if (filled < 0n || filled >= total) return false;
+  if (filled < 0n || filled >= total) return { status: 'missing' };
   const expectedBeforeCancel = filled === 0n ? 0n : total - filled + 1n;
   for (const log of logs) {
     const event = decodeKyberCancelLog(log);
     if (!event || event.blockHash !== canonicalHash || event.blockNumber !== height || event.owner !== owner) {
       throw new Error('Kyber 撤单日志与请求的规范区块或挂单方不一致');
     }
-    if (event.orderHash === order.orderHash.toLowerCase()) return event.remainingRaw === expectedBeforeCancel;
+    if (event.orderHash === order.orderHash.toLowerCase()) {
+      if (event.remainingRaw === expectedBeforeCancel) return { status: 'confirmed' };
+      return { status: 'mismatch', blockNumber: height, blockHash: canonicalHash,
+        reason: `规范撤单前 remainingRaw=${event.remainingRaw}，已记成交 ${filled}/${total} 对应 ${expectedBeforeCancel}` };
+    }
   }
-  return false;
+  return { status: 'missing' };
 }
 
 /**
@@ -215,9 +227,18 @@ export async function verifyKyberOrderFinality(
   let conservationOk = true;
   let conservationError: string | null = null;
   let awaitingCancelEvidence = false;
+  const cancel = params.cancelEvidence;
+  const cancelResult = terminalOnchain && totalMakingRaw < params.makingAmountRaw && cancel
+    ? await readFinalizedKyberOrderCancel(rpc, { orderHash: params.orderHash, owner: cancel.owner,
+      makingAmountRaw: params.makingAmountRaw, filledMakingRaw: totalMakingRaw }, params.finalHeader, cancel.candidateHeight, progress)
+    : null;
+  const cancelMismatch = cancelResult?.status === 'mismatch' ? cancelResult : null;
   if (totalMakingRaw > params.makingAmountRaw) {
     conservationOk = false;
     conservationError = `规范成交累计 makingAmount(${totalMakingRaw}) 超出订单总量(${params.makingAmountRaw})`;
+  } else if (cancelMismatch) {
+    conservationOk = false;
+    conservationError = cancelMismatch.reason;
   } else if (!fillsContinuous) {
     conservationOk = false;
     conservationError = '规范成交事件的逐笔余量与订单总量减累计成交不一致';
@@ -234,10 +255,7 @@ export async function verifyKyberOrderFinality(
     }
   } else if (remainingRawAtFinalized === 1n) {
     // remainingRaw == 1 可能是完全成交或中途撤单；若既未全成又未观察到撤单，提示可能漏扫成交块
-    const cancel = params.cancelEvidence;
-    if (totalMakingRaw < params.makingAmountRaw && !(cancel && await hasFinalizedKyberOrderCancel(rpc, {
-      orderHash: params.orderHash, owner: cancel.owner, makingAmountRaw: params.makingAmountRaw, filledMakingRaw: totalMakingRaw,
-    }, params.finalHeader, cancel.candidateHeight, progress))) {
+    if (totalMakingRaw < params.makingAmountRaw && cancelResult?.status !== 'confirmed') {
       conservationOk = false;
       awaitingCancelEvidence = true;
       conservationError = `链上 remainingRaw=1（已终结）但规范成交(${totalMakingRaw})小于订单总量(${params.makingAmountRaw})且无链上撤单记录，疑似漏扫成交块`;
@@ -256,5 +274,6 @@ export async function verifyKyberOrderFinality(
     conservationOk,
     conservationError,
     awaitingCancelEvidence,
+    cancelMismatch,
   };
 }

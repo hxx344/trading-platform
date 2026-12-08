@@ -76,11 +76,12 @@ import {
   deserializeKyberOrder,
   hasPendingVaultKyberCancelFor,
   isLiveKyberOrderInVault,
+  kyberHedgeBindingMatches,
   KYBER_MAX_CANCEL_BATCH,
   splitTierAmounts,
   type KyberEngineHost,
 } from './kyber-engine.ts';
-import { kyberFillBlockKey, readKyberNonceAtBlock } from './kyber-finality.ts';
+import { readKyberNonceAtBlock } from './kyber-finality.ts';
 import type { ApyxL205Coordinator } from './l205-coordinator.ts';
 import type { ApyxSnapshotView } from './model.ts';
 import {
@@ -4409,7 +4410,7 @@ export class ApyxExecEngine {
       if (signal.aborted) break;
       if (!fill.positionId) continue;
       const pos = this.store.getPosition(fill.positionId);
-      if (!pos || pos.status === 'closed') continue;
+      if (!pos || pos.status === 'closed' || !kyberHedgeBindingMatches(pos, this.vaultAddress(), hedgeAccountKey(this.binanceBinding))) continue;
       const netShort = sub(pos.hedgedStrcQty, pos.unwoundStrcQty);
       if (cmp(netShort, '0') > 0) {
         await this.enqueuePositionWork(pos.id, async () => {
@@ -4462,6 +4463,7 @@ export class ApyxExecEngine {
       if (signal.aborted) break;
       const pos = this.store.positionForExecution(snapshot.id);
       if (!pos || pos.status === 'attention' || pos.status === 'closed') continue;
+      if (pos.venue === 'kyber' && !kyberHedgeBindingMatches(pos, this.vaultAddress(), hedgeAccountKey(this.binanceBinding))) continue;
       if (pos.status === 'provisional_hedging' || pos.status === 'provisional_hedged') {
         const provIssue = this.hedger.positionExecutionIssue(pos, { allowProvisionalHedge: true });
         if (provIssue) {
@@ -4471,50 +4473,26 @@ export class ApyxExecEngine {
           }
           continue;
         }
-        // P1-3（Kyber）：冷启动恢复 Kyber 预对冲仓位——先核验预确认块哈希仍位于规范链上，再决定续跑预对冲或深重组回滚
+        // P1-3（Kyber）：冷启动恢复 Kyber 预对冲仓位，先核验预确认块哈希仍位于规范链上
         if (pos.venue === 'kyber') {
           const fill = (pos.sourceFillTxHash && pos.sourceFillLogIndex != null)
             ? this.store.getKyberFillEvent(pos.sourceFillTxHash, pos.sourceFillLogIndex)
             : (this.store.listProvisionalKyberFillEvents().find(f => f.positionId === pos.id) ?? null);
           if (!fill || !this.wallet) continue;
           const rpc = this.rpcForWallet(this.wallet, signal);
-          let kyberCanon: 'canonical' | 'negated' | 'unknown' = 'unknown';
+          if (!this.configState.config.kyberProvisionalHedgeEnabled) continue;
           try {
-            const [chainReply, blockReply, receiptReply] = await rpc.batch([
+            const [chainReply, blockReply] = await rpc.batch([
               { method: 'eth_chainId', params: [] },
               { method: 'eth_getBlockByNumber', params: [toQuantity(fill.blockNumber), false] },
-              { method: 'eth_getTransactionReceipt', params: [fill.txHash] },
             ]);
-            if (chainReply?.ok && quantity(chainReply.result) === ETH_MAINNET_CHAIN_ID && blockReply?.ok && blockReply.result != null) {
-              const blk = parseApyxBlockHeader(blockReply.result);
-              if (blk.number === fill.blockNumber && blk.hash === lower(fill.blockHash)) {
-                kyberCanon = 'canonical';
-                } else if (blk.number === fill.blockNumber && receiptReply?.ok && receiptReply.result === null
-                  && this.store.getMeta(kyberFillBlockKey(fill.orderHash, fill.txHash)) === null) {
-                kyberCanon = 'negated';
-              }
-            }
+            if (!chainReply?.ok || quantity(chainReply.result) !== ETH_MAINNET_CHAIN_ID || !blockReply?.ok) continue;
+            const blk = parseApyxBlockHeader(blockReply.result);
+            // 暂时离链仍可能重入。重启时仅续做规范块的预对冲，否定成交统一交给终局轮询。
+            if (blk.number !== fill.blockNumber || blk.hash !== lower(fill.blockHash)) continue;
           } catch {
-            kyberCanon = 'unknown';
-          }
-          if (kyberCanon === 'negated') {
-            const reason = `Kyber 成交 ${fill.txHash.slice(0, 12)}…#${fill.logIndex} 重启核验原块 ${fill.blockNumber} 已遭深重组否定，平清孤儿空单并停机`;
-            this.store.revertKyberProvisionalReorg({
-              txHash: fill.txHash,
-              logIndex: fill.logIndex,
-              reason,
-              updatedAt: this.now(),
-            });
-            await this.enqueuePositionWork(pos.id, async () => {
-              const latestPos = this.store.positionForExecution(pos.id);
-              if (latestPos && this.store.hasProvisionalReorgUnwind(latestPos) && cmp(sub(latestPos.hedgedStrcQty, latestPos.unwoundStrcQty), '0') > 0) {
-                await this.hedger.unwindShort(latestPos.id, this.configState.config, signal, { preferMaker: false, reorgUnwind: true });
-              }
-            });
-            await this.triggerHalt(reason);
             continue;
           }
-          if (kyberCanon !== 'canonical' || !this.configState.config.kyberProvisionalHedgeEnabled) continue;
           if (pos.status === 'provisional_hedging') {
             await this.enqueuePositionWork(pos.id, async () => {
               const latestBefore = this.store.positionForExecution(pos.id);
@@ -4804,7 +4782,7 @@ export class ApyxExecEngine {
           const error = `${detail}，${otherPending ? '继续核对其他在途撤单' : '可逐单硬撤或重新递增协议 nonce'}`;
           if (!otherPending && order.status === 'canceling') {
             this.store.rollbackKyberCancelingOrder({
-              orderHash: order.orderHash, status: BigInt(order.filledMakingRaw) > 0n ? 'partial' : 'open', updatedAt: nowMs, error,
+              orderHash: order.orderHash, updatedAt: nowMs, error,
             });
           } else {
             this.store.updateKyberOrder({ ...order, cancelRequestedAt: otherPending ? order.cancelRequestedAt : null, updatedAt: nowMs, error });
@@ -4949,10 +4927,8 @@ export class ApyxExecEngine {
               if (kOrder.status === 'canceling' && isLiveKyberOrderInVault(kOrder, lower(tx.vaultAddress)) && kOrder.createdAt <= tx.createdAt) {
                 if (tx.kind !== 'cancel_kyber_orders' || resetUids.has(kOrder.orderHash.toLowerCase())) {
                   if (hasPendingVaultKyberCancelFor(this.store, kOrder) || this.hasProvenKyberCancel(kOrder)) continue;
-                  const restoredStatus = BigInt(kOrder.filledMakingRaw) > 0n ? 'partial' : 'open';
                   this.store.rollbackKyberCancelingOrder({
                     orderHash: kOrder.orderHash,
-                    status: restoredStatus,
                     updatedAt: nowMs,
                     error: `Vault 链上 Kyber 撤单交易（${tx.kind}）回滚，已回退原状态待重发`,
                   });
@@ -5054,10 +5030,8 @@ export class ApyxExecEngine {
                   && !hasPendingVaultKyberCancelFor(this.store, ko)
                   && !this.hasProvenKyberCancel(ko)
                 ) {
-                  const restoredStatus = BigInt(ko.filledMakingRaw) > 0n ? 'partial' : 'open';
                   this.store.rollbackKyberCancelingOrder({
                     orderHash: ko.orderHash,
-                    status: restoredStatus,
                     updatedAt: nowMs,
                     error: `Vault 链上 Kyber 硬撤交易（${tx.kind}）已被同 nonce 伴生交易替换且未覆盖本单，已回退原状态待重发`,
                   });
@@ -5090,10 +5064,8 @@ export class ApyxExecEngine {
               && !hasPendingVaultKyberCancelFor(this.store, ko)
               && !this.hasProvenKyberCancel(ko)
             ) {
-              const restoredStatus = BigInt(ko.filledMakingRaw) > 0n ? 'partial' : 'open';
               this.store.rollbackKyberCancelingOrder({
                 orderHash: ko.orderHash,
-                status: restoredStatus,
                 updatedAt: nowMs,
                 error: `Vault 链上 Kyber 硬撤交易（${tx.kind}）被替换，已回退原状态待重发`,
               });

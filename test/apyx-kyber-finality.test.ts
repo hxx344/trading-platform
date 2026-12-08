@@ -16,7 +16,7 @@ import {
 import {
   readKyberNonceAtBlock,
   readKyberRemainingRawAtBlock,
-  hasFinalizedKyberOrderCancel,
+  readFinalizedKyberOrderCancel,
   verifyKyberBlockFinalized,
   verifyKyberOrderFinality,
 } from '../src/apyx/kyber-finality.ts';
@@ -309,9 +309,18 @@ test('verifyKyberOrderFinality：完全成交逐笔计费，同交易其他订�
   });
   assert.equal(canceledRes.conservationOk, true);
 
-  assert.equal(await hasFinalizedKyberOrderCancel(canceledRpc, {
+  const inconsistent = await readFinalizedKyberOrderCancel(canceledRpc, {
     orderHash: ORDER_HASH, owner: MAKER_ADDR, makingAmountRaw: '1000000000', filledMakingRaw: '200000000',
-  }, finalHeader, '105'), false, '另一个撤前余量不能证明本地累计正确');
+  }, finalHeader, '105');
+  assert.equal(inconsistent.status, 'mismatch');
+  if (inconsistent.status === 'mismatch') {
+    assert.equal(inconsistent.blockHash, h105);
+    assert.match(inconsistent.reason, /600000001.*800000001/);
+  }
+  const missed = await verifyKyberOrderFinality(canceledRpc, { orderHash: ORDER_HASH, makingAmountRaw: 1_000_000_000n,
+    feeUnits: 100, candidateBlockNumbers: [], finalHeader, cancelEvidence: { owner: MAKER_ADDR, candidateHeight: '105' } });
+  assert.equal(missed.awaitingCancelEvidence, false);
+  assert.equal(missed.cancelMismatch?.blockNumber, 105);
 
   // 4) 同场景缺少链上撤单证据时，保留待核状态
   const missingFillRes = await verifyKyberOrderFinality(canceledRpc, {
@@ -323,6 +332,7 @@ test('verifyKyberOrderFinality：完全成交逐笔计费，同交易其他订�
   });
   assert.equal(missingFillRes.conservationOk, false);
   assert.equal(missingFillRes.awaitingCancelEvidence, true);
+  assert.equal(missingFillRes.cancelMismatch, null);
   assert.match(missingFillRes.conservationError ?? '', /疑似漏扫/);
 
   // 5) remainingRaw=0（从未成交）却出现成交日志 -> fail-closed

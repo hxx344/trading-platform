@@ -608,6 +608,7 @@ export class ApyxExecStore {
     this.ensureColumn('apyx_positions', 'source_fill_tx_hash', 'TEXT');
     this.ensureColumn('apyx_positions', 'source_fill_log_index', 'INTEGER');
     this.ensureColumn('apyx_vault_txs', 'kyber_orders_json', 'TEXT');
+    this.ensureColumn('apyx_kyber_orders', 'cancel_origin_status', 'TEXT');
     this.ensureColumn('apyx_hedges', 'binance_account_key', 'TEXT');
     this.db.exec('CREATE INDEX IF NOT EXISTS idx_apyx_cow_owner_status ON apyx_cow_orders (owner, status, valid_to);');
     this.ensureColumn('apyx_unlocated_deploys', 'lookup_round', 'INTEGER NOT NULL DEFAULT 0');
@@ -2571,31 +2572,43 @@ export class ApyxExecStore {
   updateKyberOrder(rec: Pick<ApyxKyberOrderRecord, 'orderHash' | 'status' | 'updatedAt' | 'cancelRequestedAt' | 'error'>): void {
     this.db.prepare(`
       UPDATE apyx_kyber_orders
-      SET status = ?, updated_at = ?, cancel_requested_at = ?, error = ?
+      SET cancel_origin_status = CASE WHEN ? = 'canceling'
+          THEN CASE WHEN status = 'canceling' THEN cancel_origin_status ELSE status END ELSE NULL END,
+          status = ?, updated_at = ?, cancel_requested_at = ?, error = ?
       WHERE order_hash = ? AND status IN ('prepared', 'open', 'partial', 'canceling', 'unknown')
         AND NOT (status = 'canceling' AND ? IN ('open', 'unknown'))
-    `).run(rec.status, rec.updatedAt, rec.cancelRequestedAt, rec.error, rec.orderHash.toLowerCase(), rec.status);
+    `).run(rec.status, rec.status, rec.updatedAt, rec.cancelRequestedAt, rec.error, rec.orderHash.toLowerCase(), rec.status);
   }
 
-  /**
-   * 显式将未送达或链上回滚/被未覆盖替代的 canceling 挂单回退到 open / partial 并清空 cancel_requested_at，
-   * 避免与普通状态同步共享 updateKyberOrder 时被防误降级守卫静默吞掉。
-   */
+  /** 提交响应可以晚于撤单请求。保留撤单锁和更强的部分成交证据，让后续撤单回滚采用实际响应。 */
+  recordKyberSubmissionResult(rec: { orderHash: string; status: 'open' | 'unknown' | 'rejected'; updatedAt: number; error: string | null }): void {
+    this.db.prepare(`
+      UPDATE apyx_kyber_orders SET
+        cancel_origin_status = CASE WHEN status = 'canceling' AND :result != 'rejected' THEN :result ELSE NULL END,
+        status = CASE WHEN status = 'canceling' AND :result != 'rejected' THEN status ELSE :result END,
+        cancel_requested_at = CASE WHEN status = 'canceling' AND :result != 'rejected' THEN cancel_requested_at ELSE NULL END,
+        error = CASE WHEN status = 'canceling' AND :result != 'rejected' THEN error ELSE :error END,
+        updated_at = :updatedAt
+      WHERE order_hash = :hash AND (status IN ('prepared','unknown') OR
+        (status = 'canceling' AND COALESCE(cancel_origin_status, 'unknown') IN ('prepared','unknown')))
+        AND CAST(filled_making_raw AS INTEGER) = 0
+    `).run({ result: rec.status, error: rec.error, updatedAt: rec.updatedAt, hash: rec.orderHash.toLowerCase() });
+  }
+
+  /** 仅凭原提交响应或实际成交恢复订单。旧库的撤前状态未知时保持 unknown。 */
   rollbackKyberCancelingOrder(rec: {
     orderHash: string;
-    status: 'open' | 'partial';
     updatedAt: number;
     error: string | null;
     requireUndelivered?: boolean;
   }): boolean {
-    const sql = rec.requireUndelivered
-      ? `UPDATE apyx_kyber_orders
-         SET status = ?, updated_at = ?, cancel_requested_at = NULL, error = ?
-         WHERE order_hash = ? AND status = 'canceling' AND cancel_requested_at IS NULL`
-      : `UPDATE apyx_kyber_orders
-         SET status = ?, updated_at = ?, cancel_requested_at = NULL, error = ?
-         WHERE order_hash = ? AND status = 'canceling'`;
-    const r = this.db.prepare(sql).run(rec.status, rec.updatedAt, rec.error, rec.orderHash.toLowerCase());
+    const r = this.db.prepare(`
+      UPDATE apyx_kyber_orders
+      SET status = CASE WHEN CAST(filled_making_raw AS INTEGER) > 0 THEN 'partial'
+                 WHEN cancel_origin_status IN ('prepared','open','partial') THEN cancel_origin_status ELSE 'unknown' END,
+          updated_at = ?, cancel_requested_at = NULL, cancel_origin_status = NULL, error = ?
+      WHERE order_hash = ? AND status = 'canceling' AND (? = 0 OR cancel_requested_at IS NULL)
+    `).run(rec.updatedAt, rec.error, rec.orderHash.toLowerCase(), Number(Boolean(rec.requireUndelivered)));
     return Number(r.changes ?? 0) > 0;
   }
 
@@ -2671,7 +2684,7 @@ export class ApyxExecStore {
       const totalMaking = BigInt(order.makingAmountRaw);
       const nextStatus: KyberOrderStatus = nextFilledMaking >= totalMaking
         ? 'filled'
-        : isTrackingKyberStatus(order.status) ? 'partial' : order.status;
+        : order.status !== 'canceling' && isTrackingKyberStatus(order.status) ? 'partial' : order.status;
 
       const baseDecimals = order.baseAsset === 'apyUSD' ? APYX_DECIMALS.apyUsd : APYX_DECIMALS.apxUsd;
       const baseNum = scaleBigInt(deltaTaking, baseDecimals, 6);
@@ -2900,7 +2913,7 @@ export class ApyxExecStore {
       const totalMaking = BigInt(order.makingAmountRaw);
       const nextStatus: KyberOrderStatus = nextFilledMaking >= totalMaking
         ? 'filled'
-        : isTrackingKyberStatus(order.status) ? 'partial' : order.status;
+        : order.status !== 'canceling' && isTrackingKyberStatus(order.status) ? 'partial' : order.status;
       this.db.prepare(`
         UPDATE apyx_kyber_orders
         SET filled_making_raw = ?, filled_taking_raw = ?, accounted_taking_raw = ?,

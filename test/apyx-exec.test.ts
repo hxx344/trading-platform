@@ -25,6 +25,8 @@ import {
   computeKyberOrderDigest,
   encodeKyberLinearGetters,
   encodeKyberNonceCall,
+  encodeKyberRemainingRawCall,
+  KYBER_ORDER_FILLED_TOPIC,
   encodeKyberStandardPredicate,
   packKyberFeeConfig,
   type KyberDsloOrder,
@@ -14325,6 +14327,96 @@ test('resetWallet 失败路径：磁盘为有效未加载钱包或存在活跃�
   }
 });
 
+function seedExecKyberOrder(store: ApyxExecStore, vault: string, n: number, now: number, overrides: Partial<ApyxKyberOrderRecord> = {}) {
+  const orderHash = numericBlockHash(n);
+  store.insertKyberOrder({
+    orderHash, mode: 'live', walletMode: 'vault', vaultAddress: vault, operatorAddress: TEST_ADDR,
+    baseAsset: 'apxUSD', side: 'buy', tierIndex: 0, positionId: null, owner: vault, binanceAccountKey: TEST_BINANCE_KEY,
+    makerAsset: APYX_CONTRACTS.usdc, takerAsset: APYX_CONTRACTS.apxUsd, makingAmountRaw: '100', takingAmountRaw: '110',
+    filledMakingRaw: '0', filledTakingRaw: '0', accountedTakingRaw: '0', feeBps: 0, feeConfig: '0', salt: String(n),
+    predicateHex: '0x', orderJson: '{}', limitPriceUsd: 0.9, anchorCrAtCreate: 1, entryVaultRate: null, discountPct: 10,
+    expiredAt: Math.floor(now / 1000) + 300, protocolNonce: '0', status: 'open', createdAt: now, updatedAt: now,
+    cancelRequestedAt: null, error: null, ...overrides,
+  });
+  return orderHash;
+}
+
+test('观察会话 tick 对账历史实盘 Kyber 撤单窗口的迟到成交，仅用原金库和原账户对冲', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'apyx-observe-kyber-fill-'));
+  const now = 1_805_000_000_000;
+  const world = await createVmVaultWorld({ ownerAddr: OTHER_ADDR, operatorAddr: TEST_ADDR, nowSec: now / 1000, vaultVersion: 3 });
+  const bn = makeFakeBinance({ now: () => now, shortQty: '0' });
+  const cow = makeFakeCow();
+  const hashes: string[] = [];
+  let fillHeight = 0;
+  const rpc: RpcClient = {
+    async request(method, params) {
+      if (method === 'eth_getLogs') {
+        const f = params[0] as { address?: string; topics?: Array<string | string[] | null>; blockHash?: string; fromBlock?: string; toBlock?: string };
+        if (f.address === KYBER_DSLO_CONTRACTS.protocol) {
+          if (!fillHeight || (f.blockHash ? f.blockHash !== numericBlockHash(fillHeight)
+            : Number(f.fromBlock) > fillHeight || Number(f.toBlock) < fillHeight)) return [];
+          return hashes.map((hash, i) => ({
+            address: KYBER_DSLO_CONTRACTS.protocol, topics: [KYBER_ORDER_FILLED_TOPIC, numericBlockHash(999), hash],
+            data: AbiCoder.defaultAbiCoder().encode(['uint256','uint256','uint256'], [0n, 1_000_000_000n, 1000n * 10n ** 18n]),
+            transactionHash: numericBlockHash(901 + i), logIndex: toQuantity(i), blockNumber: toQuantity(fillHeight), blockHash: numericBlockHash(fillHeight),
+          })).filter(log => (f.topics ?? []).every((value, i) => value === null || (Array.isArray(value) ? value : [value]).includes(log.topics[i]!)));
+        }
+      }
+      if (method === 'eth_call') {
+        const c = params[0] as { to?: string; data?: string };
+        if (c.to === KYBER_DSLO_CONTRACTS.protocol && (c.data === encodeKyberNonceCall(world.vaultAddress)
+          || hashes.some(hash => c.data === encodeKyberRemainingRawCall(hash)))) return AbiCoder.defaultAbiCoder().encode(['uint256'], [1n]);
+      }
+      return world.rpc.request(method, params);
+    },
+    batch: calls => world.rpc.batch(calls),
+  };
+  const openEngine = () => new ApyxExecEngine({
+    dataDir: dir, getMonitorSnapshot: () => makeSnapshot({ now }), binance: bn.connector, binanceBinding: BINANCE_BINDING,
+    cowClient: cow.client, createRpcClient: () => rpc, now: () => now, sleep: async () => {}, log: () => {},
+    fetchImpl: async () => { throw new Error('本用例不应发送外部请求'); },
+  });
+  let eng = openEngine();
+  try {
+    await eng.setupWallet({ ...world.binding, operatorPrivateKey: TEST_PK });
+    const amounts = { makingAmountRaw: '1000000000', takingAmountRaw: (1000n * 10n ** 18n).toString() };
+    hashes.push(seedExecKyberOrder(eng.store, world.vaultAddress, 801, now, { ...amounts, status: 'unknown' }),
+      seedExecKyberOrder(eng.store, world.vaultAddress, 802, now, { ...amounts, binanceAccountKey: 'another-account' }),
+      seedExecKyberOrder(eng.store, OTHER_ADDR, 803, now, amounts));
+    const observed = seedExecKyberOrder(eng.store, world.vaultAddress, 804, now, { mode: 'observe', expiredAt: now / 1000 - 1 });
+    await eng.start({ requestId: 'observing', mode: 'observe', expectedRevision: 1 }, 'test');
+    world.holdFinality(true);
+    await eng.emergencyCancel({ requestId: 'stop-open-kyber' }, 'test');
+    assert.equal(eng.store.getKyberOrder(hashes[0]!)?.status, 'canceling');
+    const mined = await world.rpc.request('eth_getBlockByNumber', ['latest', false]) as { number: string };
+    fillHeight = Number(BigInt(mined.number));
+    world.advanceBlock();
+    await eng.start({ requestId: 'resume-observing', mode: 'observe', expectedRevision: 1 }, 'test');
+    await eng.tick();
+    const positions = () => hashes.map(hash => eng.store.getPosition(eng.store.listKyberFillEventsByOrder(hash)[0]!.positionId!)!);
+    assert.deepEqual(positions().map(p => p.status), ['provisional_hedged','provisional_hedging','provisional_hedging']);
+    assert.ok(positions()[0]!.hedgedStrcQty !== '0');
+    assert.equal(bn.placed.length, 1);
+    assert.equal(eng.store.getKyberOrder(observed)?.status, 'expired');
+    assert.ok(hashes.every(hash => eng.store.getKyberOrder(hash)?.status === 'filled'));
+
+    eng.close();
+    eng = openEngine();
+    world.holdFinality(false);
+    await eng.tick();
+    assert.ok(hashes.every(hash => eng.store.listKyberFillEventsByOrder(hash)[0]?.state === 'finalized'));
+    assert.deepEqual(positions().map(p => p.hedgedStrcQty !== '0'), [true,false,false]);
+    assert.equal(bn.placed.length, 1);
+    assert.equal(cow.postCalls, 0);
+    assert.equal(eng.store.listRecentKyberOrders(20, 'live').length, hashes.length);
+    assert.deepEqual(world.broadcastVaultCalls.map(call => call.fn), ['advanceProtocolNonce']);
+  } finally {
+    eng.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('Kyber 暂停及全撤使用规范回执块 nonce，重启后恢复核验并保留硬撤出口', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'apyx-kyber-pause-'));
   let now = 1_805_000_000_000;
@@ -14355,16 +14447,7 @@ test('Kyber 暂停及全撤使用规范回执块 nonce，重启后恢复核验�
     reconcilePendingVaultTxs(signal: AbortSignal): Promise<Set<number>>;
   }).reconcilePendingVaultTxs(new AbortController().signal);
   const addOrder = (n: number, overrides: Partial<ApyxKyberOrderRecord> = {}) => {
-    const orderHash = numericBlockHash(n);
-    eng.store.insertKyberOrder({
-      orderHash, mode: 'live', walletMode: 'vault', vaultAddress: world.vaultAddress, operatorAddress: TEST_ADDR,
-      baseAsset: 'apxUSD', side: 'buy', tierIndex: 0, positionId: null, owner: world.vaultAddress,
-      makerAsset: APYX_CONTRACTS.usdc, takerAsset: APYX_CONTRACTS.apxUsd, makingAmountRaw: '100', takingAmountRaw: '110',
-      filledMakingRaw: '0', filledTakingRaw: '0', accountedTakingRaw: '0', feeBps: 0, feeConfig: '0', salt: String(n),
-      predicateHex: '0x', orderJson: '{}', limitPriceUsd: 0.9, anchorCrAtCreate: 1, entryVaultRate: null, discountPct: 10,
-      expiredAt: Math.floor(now / 1000) + 300, protocolNonce: '0', status: 'open', createdAt: now, updatedAt: now,
-      cancelRequestedAt: null, error: null, ...overrides,
-    });
+    const orderHash = seedExecKyberOrder(eng.store, world.vaultAddress, n, now, overrides);
     return () => eng.store.getKyberOrder(orderHash)!;
   };
   try {
@@ -14407,6 +14490,7 @@ test('Kyber 暂停及全撤使用规范回执块 nonce，重启后恢复核验�
     assert.equal(eng.store.listRecentVaultTxs().find(tx => tx.txHash === pauseTx.txHash)?.status, 'confirmed');
     assert.equal(reads.length, 2);
     assert.equal(uncertain().cancelRequestedAt, null);
+    assert.equal(uncertain().status, 'unknown');
     assert.match(uncertain().error!, /仍可能成交/);
     assert.equal(higherNonce().status, 'open');
     assert.match(higherNonce().error!, /低于本单的 1，未证明本单失效/);
@@ -14883,6 +14967,7 @@ test('审计 P1/P2/P3：v3 金库 apyUSD 实盘 CoW 买卖与单档签名异常�
       assert.ok(kyberOrders.length >= 2, '需要至少 2 笔 Kyber 挂单验证覆盖/未覆盖与在途保护');
       const koUncovered = kyberOrders[0]!;
       const koProtected = kyberOrders[1]!;
+      eng.store.updateKyberOrder({ ...koUncovered, status: 'unknown', updatedAt: now, error: 'Kyber 提交响应超时' });
       const cowTarget = apxBuys[0]!;
       eng.store.updateCowOrder({
         ...eng.store.getCowOrder(cowTarget.orderUid)!,
@@ -15043,7 +15128,7 @@ test('审计 P1/P2/P3：v3 金库 apyUSD 实盘 CoW 买卖与单档签名异常�
       (eng as unknown as { customCreateRpcClient?: (u: string, s: AbortSignal) => RpcClient }).customCreateRpcClient = origCreateRpc;
       assert.equal(eng.store.listRecentVaultTxs(50).find(t => t.txHash === replacedPauseHash)?.status, 'replaced');
       assert.equal(eng.store.getCowOrder(cowTarget.orderUid)?.cancelRequestedAt, null, '[A-P1-3] ownConfirmed 非全局交易替换 emergency_pause 时，未覆盖 CoW canceling 单须重置 cancelRequestedAt');
-      assert.equal(eng.store.getKyberOrder(koUncovered.orderHash)?.status, 'open', '[A-P2-4] 未覆盖且无其他在途撤单的 Kyber 单须回退 open');
+      assert.equal(eng.store.getKyberOrder(koUncovered.orderHash)?.status, 'unknown', '[A-P2-4] 未覆盖的提交超时订单须恢复 unknown');
       assert.equal(eng.store.getKyberOrder(koProtected.orderHash)?.status, 'canceling', '[A-P2-4] 仍有其他在途 cancel_kyber_orders 覆盖时，hasPendingVaultKyberCancelFor 必须阻止提前回退');
 
       // 再测外部交易替换 guardingPendingHash（nonce 2 被外部消费）-> koProtected 回退 open

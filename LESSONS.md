@@ -52,6 +52,7 @@
 | [L220](#l220) | 多节点故障转移广播任一节点结果不明时，不得因后续节点确定性拒收而判为未发出 |
 | [L221](#l221) | Morpho 同一交易内叠加 flashLoan 与 borrow 须受 2 倍单例余额约束，且撤押量须与路由输入严格一致 |
 | [L222](#l222) | 链上双轨 RBF 的应急放行、死 nonce 阻断与重组收敛须按 (operator, nonce) 分组并暂缓己方在途伴生交易 |
+| [L224](#l224) | 合并成交的持仓操作须核实全部组成和两侧资产数量 |
 
 ## 条目
 
@@ -530,3 +531,15 @@ Apyx 的实时理论 CR 用 STRC 永续现价除以 Chainlink `STRC / USD`，再
 **以后做法：** 多节点故障转移层在探测邻节点后须二次复核共识上限并剔除离群节点，跳变超步长时重建 `corroborated` 集合，并在自愈降高时通过 `onWatermarkHealed` 回调通知引擎；引擎侧仅在降幅超过 `MAX_RPC_HEAD_JUMP_BLOCKS`（64 块）时同步下调自身已核实基线与运行中 `watcher.resetHighWatermark(...)`（保留正常小幅滞后 `#14 P2-6` 拦截），且不在复用缓存 RPC 时用旧引擎高度反灌节点层、在 `await` 后重读基线；所有更新 `lastVerifiedHttpBlock` 或 HTTP 锚点的路径必须强制校验非零区块时间戳通过 `vaultHeadIsCurrent`，严禁缺失/异常时间戳或裸 `eth_blockNumber` 续期锚点；`readBoundVault` 区分块号边界越界（`headBoundsValid` 失败即拒收清缓存）与仅时间戳陈旧（`vault.error` 阻断实盘同时保持待机节流）。
 
 **如何验证与证据：** `src/apyx/contracts.ts`、`src/apyx/wallet.ts`、`src/apyx/exec-engine.ts`、`src/apyx/flash-loop-wallet.ts`、`src/apyx/flash-loop-watcher.ts`、`src/apyx/flash-loop-engine.ts` 及 `test/apyx-wallet-finality.test.ts`、`test/apyx-exec.test.ts`、`test/apyx-flash-loop-infra.test.ts`、`test/apyx-flash-loop-engine.test.ts` 中 3 节点冷启动探测、运行态 watcher 共识自愈、`zero_ts`/`blocknum_only` 不续期锚点与 `RPC 降耗回归 B/D` 离线回归用例；详见[Apyx 安全审计整改审查记录](docs/reviews/2026-12-08-apyx-audit-fixes.md)。未在真实主网节点上验证。
+
+<a id="l224"></a>
+
+### L224 合并成交的持仓操作须核实全部组成和两侧资产数量
+
+**适用条件**　一笔持仓由同一钱包的多次成交组成，交易所侧按整仓对冲或平仓。
+
+**根因**　最后触发开仓的一笔成交只代表合仓的一部分。若先前有碎单已经最终确认，按“仍待确认”查找来源会漏关联。用单笔回滚决定整仓平空，会移除其他有效成交的保护。
+
+**以后做法**　在同一事务关联当前桶的全部成员并清桶。核对钱包、执行模式、对冲账户、买入数量和支付金额，合仓时也核对累计手续费。只有全部买入最终确认才放行整仓卖出，只有全部买入都被否定才允许按整仓平空。旧账对不上时保留对冲与明细供核查。
+
+**验证与证据**　`test/apyx-kyber-ledger.test.ts` 覆盖成员先后确认、跨账户、旧桶和当前桶、单笔及全部重组、成交日志索引变化。使用 Windows 本地 SQLite 和离线替身验证。[本轮审查记录](docs/reviews/2026-12-08-apyx-vault-ledger-audit.md)

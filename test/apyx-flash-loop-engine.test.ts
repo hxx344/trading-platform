@@ -4594,8 +4594,11 @@ test('Phase 0 [P0-4 + Red Line #4]: emergency operatorRepay priority, binary-spl
     chain.operatorNonce = splitDeloopTx.nonce + 1;
     nowMs += 360_000;
     chain.blockTimestampSec = Math.floor(nowMs / 1000);
+    alerts.length = 0;
+    (engine as unknown as { lastKeeperAlertAt: number }).lastKeeperAlertAt = 0;
     await engine.maintenanceTick();
     assert.equal(builderCalls.length, 0, 'advanced operator nonce means the expired tx may have landed: keeper must not sign a second deloop');
+    assert.ok(alerts.some(a => a.text.includes('在途交易阻塞自动减险')), 'keeper must stop at the in-flight blocker (nonce advanced), not at some earlier guard');
     assert.equal(engine.stateView().recentTxs.filter(t => t.kind === 'deloop' && t.status === 'inflight').length, 1);
     chain.operatorNonce = splitDeloopTx.nonce;
 

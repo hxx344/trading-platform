@@ -45,6 +45,7 @@ import {
   unpackKyberFeeConfig,
   validateKyberOrderPolicy,
   type KyberDsloOrder,
+  type KyberOrderFilledEvent,
   type RawRpcLogLike,
 } from './kyber-eip712.ts';
 import {
@@ -55,6 +56,7 @@ import {
   kyberFillBlockKey,
   readKyberRemainingRawAtBlock,
   verifyKyberOrderFinality,
+  verifyKyberBlockFinalized,
   type KyberFinalityProgress,
   type KyberCancelMismatch,
 } from './kyber-finality.ts';
@@ -201,19 +203,24 @@ export function computeKyberCommittedUsdc(
   };
 }
 
-// 已成功重入的交易可能只成交其他订单。规范块日志和该回执都确认本单缺席后才允许回滚。
-function receiptExcludesKyberFill(logs: unknown, status: unknown, txHash: string, blockHash: string, height: number, orderHash: string): boolean {
-  if (!Array.isArray(logs)) return false;
-  if (status === '0x0') return logs.length === 0;
-  if (status !== '0x1') return false;
-  return logs.every((row: RawRpcLogLike | null) => {
+const kyberOrderConflictKey = (orderHash: string) => `kyber_order_fill_conflict:${orderHash}`;
+
+// 回执必须属于已证明的规范块。列表中保留其他订单，才能识别重入后变更的成交归属。
+function confirmedKyberReceiptFills(logs: unknown, status: unknown, txHash: string, blockHash: string, height: number): KyberOrderFilledEvent[] | null {
+  if (!Array.isArray(logs)) return null;
+  if (status === '0x0') return logs.length === 0 ? [] : null;
+  if (status !== '0x1') return null;
+  const events: KyberOrderFilledEvent[] = [];
+  for (const row of logs as (RawRpcLogLike | null)[]) {
     if (!row || row.removed || row.transactionHash?.toLowerCase() !== txHash || row.blockHash?.toLowerCase() !== blockHash
       || checkedBlockNumber(row.blockNumber) !== height || !/^0x[0-9a-f]{40}$/i.test(row.address ?? '')
-      || !Array.isArray(row.topics) || !row.topics.every(topic => /^0x[0-9a-f]{64}$/i.test(topic))) return false;
-    if (row.address!.toLowerCase() !== KYBER_DSLO_LOWER || row.topics[0]?.toLowerCase() !== KYBER_ORDER_FILLED_TOPIC) return true;
+      || !Array.isArray(row.topics) || !row.topics.every(topic => /^0x[0-9a-f]{64}$/i.test(topic))) return null;
+    if (row.address!.toLowerCase() !== KYBER_DSLO_LOWER || row.topics[0]?.toLowerCase() !== KYBER_ORDER_FILLED_TOPIC) continue;
     const fill = decodeKyberOrderFilledLog(row);
-    return Boolean(fill && fill.orderHash !== orderHash);
-  });
+    if (!fill || fill.makingAmount <= 0n || fill.takingAmount <= 0n) return null;
+    events.push(fill);
+  }
+  return events;
 }
 
 export function isLiveKyberOrderInVault(order: ApyxKyberOrderRecord, vault: string | null): boolean {
@@ -970,7 +977,15 @@ export class ApyxKyberChannel {
             continue;
           }
           const existing = host.store.getKyberFillEvent(decoded.txHash, logIndex);
-          if (existing?.blockHash === decoded.blockHash) continue;
+          if (existing && existing.orderHash !== order.orderHash) {
+            host.store.setMeta(kyberFillBlockKey(existing.orderHash, decoded.txHash), String(logBlockNum));
+            if (atOrBelowFinalized) {
+              const hash = await verifyKyberBlockFinalized(rpc, logBlockNum, finalizedBlock, this.finalityProgress);
+              if (hash === decoded.blockHash) await this.holdCrossOrderFill(host, decoded);
+            }
+            continue;
+          }
+          if (existing?.blockHash === decoded.blockHash || host.store.getMeta(kyberOrderConflictKey(order.orderHash))) continue;
           const previous = existing?.orderHash === order.orderHash ? [existing] : host.store.listKyberFillEventsByOrder(order.orderHash);
           if (previous.some(fill => fill.state !== 'reorg_reverted' && fill.orderHash === order.orderHash
             && fill.txHash === decoded.txHash && fill.blockHash !== decoded.blockHash)) {
@@ -1133,7 +1148,7 @@ export class ApyxKyberChannel {
     for (const fill of pendingFills) {
       if (signal.aborted) break;
       const order = host.store.getKyberOrder(fill.orderHash);
-      if (!order) continue;
+      if (!order || (order.status === 'attention' && host.store.getMeta(kyberOrderConflictKey(order.orderHash)))) continue;
 
       if (fill.blockNumber <= finalizedBlock.number) {
         if (!scanCoversFinalized) continue;
@@ -1160,14 +1175,13 @@ export class ApyxKyberChannel {
           }
           if (exactAmounts && verified.awaitingCancelEvidence) continue;
           if (exactAmounts && verified.conservationOk) {
-            host.store.promoteKyberProvisionalFill(fill.txHash, fill.logIndex, host.now(), match);
+            if (await this.holdCrossOrderFill(host, match)) continue;
+            if (!host.store.promoteKyberProvisionalFill(fill.txHash, fill.logIndex, host.now(), match)) continue;
             if (host.store.getMeta(hintKey) !== null) host.store.setMeta(hintKey, null);
             if (fill.positionId) await this.hedgeFill(host, cfg, signal, fill.positionId, match, false);
           } else if (sameTx.length === 0) {
             // 同一个块哈希不能有两份不同的回执。索引缺项只能重读，不能据此平掉保护仓位。
             if (verified.blockHashes.get(fill.blockNumber) === fill.blockHash) continue;
-            // 原交易在挂单有效期内仍能重新入块。最终链超过有效期并且其他规范成交守恒后，再消除敞口。
-            if (finalizedBlock.timestamp <= order.expiredAt + 60 || !verified.conservationOk) continue;
             const hint = host.store.getMeta(hintKey);
             if (hint !== null && Number(hint) > finalizedBlock.number) continue;
             const receipt = await rpc.request('eth_getTransactionReceipt', [fill.txHash]);
@@ -1179,8 +1193,17 @@ export class ApyxKyberChannel {
               if (height > latestBlock.number) continue;
               if (hint !== String(height)) host.store.setMeta(hintKey, String(height));
               const hash = row.blockHash!.toLowerCase();
-              if (verified.blockHashes.get(height) !== hash || !receiptExcludesKyberFill(row.logs, row.status, fill.txHash, hash, height, order.orderHash)) continue;
+              if (verified.blockHashes.get(height) !== hash) continue;
+              const events = confirmedKyberReceiptFills(row.logs, row.status, fill.txHash, hash, height);
+              if (!events) continue;
+              let conflict = false;
+              for (const event of events) {
+                if (await this.holdCrossOrderFill(host, event)) conflict = true;
+              }
+              if (conflict || events.some(event => event.orderHash === order.orderHash)) continue;
             }
+            // 先从回执补记范围查询漏掉的重入高度。仅在决定回滚时要求订单已过有效期并且其他规范成交守恒。
+            if (finalizedBlock.timestamp <= order.expiredAt + 60 || !verified.conservationOk) continue;
             const reason = `Kyber 预对冲成交（${fill.txHash.slice(0, 12)}…#${fill.logIndex}）在主网 finalized 规范块中不存在（发生重组回滚）`;
             await this.handleReorgOrMismatch(host, fill.txHash, fill.logIndex, fill.positionId, reason, cfg, signal);
           } else {
@@ -1284,6 +1307,30 @@ export class ApyxKyberChannel {
       cancelEvidence: { owner: order.owner, candidateHeight: store.getMeta(kyberCancelBlockKey(order.orderHash)) },
     });
     return { verified, localFills };
+  }
+
+  private async holdCrossOrderFill(host: KyberEngineHost, event: KyberOrderFilledEvent): Promise<boolean> {
+    const { store } = host;
+    const existing = store.getKyberFillEvent(event.txHash, event.logIndex);
+    if (!existing || event.orderHash === existing.orderHash || !store.getKyberOrder(event.orderHash)) return false;
+    const incident = `kyber_fill_conflict:${event.txHash}:${event.logIndex}:${event.blockHash}`;
+    if (store.getMeta(incident)) return true;
+    const reason = `Kyber 规范成交归属冲突：${event.txHash}#${event.logIndex} 在 ${event.blockHash} 归属 ${event.orderHash}`
+      + `（支付 ${event.makingAmount}，买入 ${event.takingAmount}，原始单位），旧账归属 ${existing.orderHash}，保留对冲待核`;
+    const updatedAt = host.now();
+    store.tx(() => {
+      store.setMeta(incident, event.orderHash);
+      for (const orderHash of [existing.orderHash, event.orderHash]) {
+        store.setMeta(kyberOrderConflictKey(orderHash), event.blockHash);
+        const ids = new Set(store.listKyberFillEventsByOrder(orderHash).map(fill => fill.positionId));
+        if (!ids.size) ids.add(null);
+        for (const positionId of ids) store.markKyberConservationMismatch({ orderHash, positionId, txHash: event.txHash, logIndex: event.logIndex, reason, updatedAt });
+      }
+    });
+    host.log(reason);
+    host.onAlert?.('apyx-fault', reason);
+    await host.triggerHalt(reason);
+    return true;
   }
 
   private async handleConservationMismatch(

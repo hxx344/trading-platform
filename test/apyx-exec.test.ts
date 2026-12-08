@@ -4040,11 +4040,17 @@ test('两座金库的首次绑定与换钥交错时，同一 Operator 只归先�
     }
     const cowRpc = setup === 'CoW' ? holdFirstRequest(world.rpc) : world.rpc;
     const morphoRpc = setup === 'Morpho' ? holdFirstRequest(loopRpc) : loopRpc;
+    let revokeBeforeWrite: string | null = null;
+    let ownershipChecks = 0;
+    function occupied(address: string | null): string[] {
+      if (revokeBeforeWrite && ++ownershipChecks === 2) rmSync(revokeBeforeWrite);
+      return address ? [address] : [];
+    }
     const options = { dataDir: dir, getMonitorSnapshot: () => makeSnapshot({ now }), now: () => now, log: () => {} };
     const cow: ApyxExecEngine = new ApyxExecEngine({ ...options, cowClient: makeFakeCow().client, createRpcClient: () => cowRpc,
-      otherWallets: () => loop.operatorAddress() ? [loop.operatorAddress()!] : [] });
+      otherWallets: () => occupied(loop.operatorAddress()) });
     const loop: ApyxFlashLoopEngine = new ApyxFlashLoopEngine({ ...options, createRpcClient: () => morphoRpc,
-      otherWallets: () => cow.operatorAddress() ? [cow.operatorAddress()!] : [] });
+      otherWallets: () => occupied(cow.operatorAddress()) });
     const loopBinding = { vaultAddress: loopVault, expectedOwner: owner, expectedCodeHash: computeRuntimeCodeHash(loopCode) };
     const loser = setup === 'CoW' ? cow : loop, winner = setup === 'CoW' ? loop : cow;
     try {
@@ -4060,6 +4066,13 @@ test('两座金库的首次绑定与换钥交错时，同一 Operator 只归先�
       assert.equal(winner.operatorAddress(), TEST_ADDR);
       assert.equal(loser.operatorAddress(), null);
       assert.equal(existsSync(join(dir, setup === 'CoW' ? APYX_WALLET_FILE : 'apyx-flash-loop-wallet.json')), false);
+      if (setup === 'CoW') chain.vaultOperator = OTHER_ADDR;
+      else await world.applyOwnerCall(encodeSetOperatorCall(OTHER_ADDR));
+      revokeBeforeWrite = join(dir, setup === 'CoW' ? 'apyx-flash-loop-wallet.json' : APYX_WALLET_FILE);
+      await assert.rejects(winner.rotateOperator({ confirmVault: setup === 'CoW' ? loopVault : world.vaultAddress,
+        previousOperator: TEST_ADDR, operatorPrivateKey: OTHER_PK }));
+      assert.equal(ownershipChecks, 2);
+      assert.equal(existsSync(revokeBeforeWrite), false);
     } finally {
       release();
       await Promise.all([cow.drain(), loop.drain()]);

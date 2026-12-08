@@ -14907,4 +14907,116 @@ test('审计 P1/P2/P3：v3 金库 apyUSD 实盘 CoW 买卖与单档签名异常�
       rmSync(dir, { recursive: true, force: true });
     }
   }
+
+  // 2) R3 回归 [A-P2-3]：setupWallet 预读(recordHistory=false)失败不污染 vaultReadHistory；ApyxExecEngine 多 RPC onWatermarkHealed 同拍下调 vaultReadHistory 自愈且保留 #14 P2-6
+  {
+    const dir = mkdtempSync(join(tmpdir(), 'apyx-exec-r2-heal-'));
+    let nowSec = 1_807_000_000;
+    let now = nowSec * 1000;
+    const world = await createVmVaultWorld({
+      ownerAddr: OWNER_ADDR,
+      operatorAddr: OP_ADDR,
+      nowSec,
+      vaultVersion: 3,
+      vaultApyRaw: 1_000n * 10n ** 18n,
+    });
+    const makeOffsetRpc = (offset: number, shouldFail: () => boolean): RpcClient => ({
+      async request(method, params) {
+        if (shouldFail()) throw new RpcError(-32000, 'node down', method);
+        const res = await world.rpc.request(method, params);
+        if (offset !== 0 && method === 'eth_getBlockByNumber' && params[0] === 'latest' && res && typeof res === 'object') {
+          const obj = res as { number: string; timestamp: string };
+          const nextNum = Math.max(1, Number(BigInt(obj.number)) + offset);
+          return { ...obj, number: toQuantity(nextNum), timestamp: toQuantity(nowSec) };
+        }
+        return res;
+      },
+      async batch(calls) {
+        if (shouldFail()) throw new RpcError(-32000, 'node down', calls[0]?.method);
+        const result = await world.rpc.batch(calls);
+        if (offset === 0) return result;
+        return result.map((entry, i) => {
+          const call = calls[i]!;
+          const input = call.params[0] as { to?: string; data?: string } | undefined;
+          if (!entry.ok || call.method !== 'eth_call' || input?.to?.toLowerCase() !== APYX_CONTRACTS.multicall3.toLowerCase()) {
+            return entry;
+          }
+          const [reads] = MULTICALL3_IFACE.decodeFunctionData('aggregate3', input.data!) as unknown as [Array<{ callData: string }>];
+          const [answers] = MULTICALL3_IFACE.decodeFunctionResult('aggregate3', String(entry.result)) as unknown as [Array<{ success: boolean; returnData: string }>];
+          const patched = answers.map((answer, j) => {
+            const selector = reads[j]!.callData;
+            if (selector === ABI_SELECTORS.getBlockNumber && answer.success) {
+              const [origNum] = AbiCoder.defaultAbiCoder().decode(['uint256'], answer.returnData) as unknown as [bigint];
+              const nextNum = origNum + BigInt(offset);
+              return { success: true, returnData: AbiCoder.defaultAbiCoder().encode(['uint256'], [nextNum > 0n ? nextNum : 1n]) };
+            }
+            if (selector === ABI_SELECTORS.getCurrentBlockTimestamp && answer.success) {
+              return { success: true, returnData: AbiCoder.defaultAbiCoder().encode(['uint256'], [BigInt(nowSec)]) };
+            }
+            return answer;
+          });
+          return { ok: true as const, result: MULTICALL3_IFACE.encodeFunctionResult('aggregate3', [patched]) };
+        });
+      },
+    });
+    let rogueDown = false;
+    let peersDown = true;
+    const cow = makeFakeCow();
+    const bn = makeFakeBinance({ now: () => now, shortQty: '0' });
+    const engHeal = new ApyxExecEngine({
+      dataDir: dir,
+      getMonitorSnapshot: () => makeSnapshot({ now, cappedCr: 0.99, strcMark: 100, strcOracleUsd: 100, curveSell: 0.985, curveBuy: 0.99 }),
+      binance: bn.connector,
+      binanceBinding: BINANCE_BINDING,
+      cowClient: cow.client,
+      createRpcClient: url => {
+        if (url.includes('rogue-a')) return makeOffsetRpc(5000, () => rogueDown);
+        if (url.includes('good-b')) return makeOffsetRpc(0, () => peersDown);
+        return makeOffsetRpc(1, () => peersDown);
+      },
+      now: () => now,
+      sleep: async () => {},
+      log: () => {},
+    });
+    try {
+      // (a) setupWallet 预读(recordHistory=false)通过但因预期 Owner 失配拒收时，绝不把 +5000 写入 vaultReadHistory
+      await assert.rejects(
+        () => engHeal.setupWallet({
+          ...world.binding,
+          expectedOwner: '0x000000000000000000000000000000000000dEaD',
+          operatorPrivateKey: OP_PK,
+          rpcUrl: 'https://rogue-a.rpc.test',
+          rpcUrls: ['https://rogue-a.rpc.test'],
+        }),
+        /Owner|所有权|不一致|校验/,
+      );
+      const historyMap = (engHeal as unknown as { vaultReadHistory: Map<string, { height: number }> }).vaultReadHistory;
+      assert.equal(historyMap.size, 0, '[A-P2-3] setupWallet 失败前预读(recordHistory=false)绝不得污染 vaultReadHistory');
+
+      // (b) 冷启动单源 rogueA(+5000) 落盘写入 vaultReadHistory -> 随后 rogueA 下线、goodB(+0)/goodC(+1) 恢复 -> 多节点共识触发 onWatermarkHealed 当拍下调并恢复健康
+      await engHeal.setupWallet({
+        ...world.binding,
+        operatorPrivateKey: OP_PK,
+        rpcUrl: 'https://rogue-a.rpc.test',
+        rpcUrls: ['https://rogue-a.rpc.test', 'https://good-b.rpc.test', 'https://good-c.rpc.test'],
+      });
+      const poisonedHeight = engHeal.stateView().wallet.onchain!.blockNumber;
+      assert.ok(poisonedHeight > 5000, '冷启动单源应记录 rogueA 虚高块号');
+
+      rogueDown = true;
+      peersDown = false;
+      now += 5_000;
+      nowSec = Math.floor(now / 1000);
+      world.setTimestamp(nowSec - 2);
+      const healedRes = await (engHeal as unknown as {
+        refreshWalletOnchainState(s: AbortSignal, force?: boolean): Promise<unknown>;
+      }).refreshWalletOnchainState(new AbortController().signal, true);
+      assert.ok(healedRes !== null, '[A-P2-3] 2 节点共识自愈触发 onWatermarkHealed 后须当拍恢复健康读取');
+      assert.equal(engHeal.stateView().wallet.onchainError, null);
+      assert.equal(engHeal.stateView().wallet.onchain!.blockNumber, poisonedHeight - 5000 + 1);
+    } finally {
+      await engHeal.drain();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
 });

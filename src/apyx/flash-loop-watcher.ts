@@ -111,6 +111,8 @@ export interface BlockHeadWatcher {
   stop(): void;
   getStatus(): BlockHeadWatcherStatus;
   isRunning(): boolean;
+  /** 多 RPC 共识自愈或截止块异常清理后同步下调 watcher 内部高水位，防止单调护栏永久丢弃真实新块。 */
+  resetHighWatermark(newHeight: number | null, observedAtMs?: number): void;
 }
 
 const WS_OPEN = 1;
@@ -872,10 +874,38 @@ export function createBlockHeadWatcher(options: BlockHeadWatcherOptions): BlockH
     setState('stopped');
   }
 
+  function resetHighWatermark(newHeight: number | null, observedAtMs?: number): void {
+    const t = observedAtMs ?? now();
+    if (newHeight === null) {
+      lastBlockNumber = null;
+      lastBlockHash = null;
+      lastBlockAt = null;
+      lastHead = null;
+      lastHttpAnchor = null;
+      emitStatus();
+      return;
+    }
+    if (!Number.isSafeInteger(newHeight) || newHeight <= 0) return;
+    let changed = false;
+    if (lastBlockNumber !== null && lastBlockNumber - newHeight > MAX_RPC_HEAD_JUMP_BLOCKS) {
+      lastBlockNumber = newHeight;
+      lastBlockHash = null;
+      lastBlockAt = t;
+      lastHead = null;
+      changed = true;
+    }
+    if (lastHttpAnchor !== null && lastHttpAnchor.blockNumber - newHeight > MAX_RPC_HEAD_JUMP_BLOCKS) {
+      lastHttpAnchor = { blockNumber: newHeight, observedAtMs: t };
+      changed = true;
+    }
+    if (changed) emitStatus();
+  }
+
   return {
     start,
     stop,
     getStatus: snapshotStatus,
     isRunning: () => running,
+    resetHighWatermark,
   };
 }

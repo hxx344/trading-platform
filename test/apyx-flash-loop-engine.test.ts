@@ -12835,7 +12835,31 @@ test('审计 P2 & P3：Morpho Repay 解析器真实日志字节、WS 链 ID 拒�
       };
       assert.doesNotThrow(() => JSON.stringify(eng.stateView()), 'stateView() 序列化 BigInt baseFeePerGasWei 不得抛错');
 
-      // [B-P1-2] readFreshLatestBlockNumber 遇到过期时间戳区块头须拒绝并返回 fallback，禁止回退无时间戳 eth_blockNumber
+      // [B-P1-2 / R2-P1-1] readFreshLatestBlockNumber 遇到过期或缺失(0x0)时间戳区块头均须拒绝并返回 fallback，禁止回退 eth_blockNumber 或续期 lastVerifiedHttpBlock
+      const zeroTsRpc: RpcClient = {
+        async request() { throw new Error('unused'); },
+        async batch(calls) {
+          return calls.map(c => {
+            if (c.method === 'eth_getBlockByNumber') {
+              return { ok: true as const, result: { number: '0x' + (26_572_605).toString(16), timestamp: '0x0' } };
+            }
+            if (c.method === 'eth_blockNumber') {
+              return { ok: true as const, result: '0x' + (26_572_605).toString(16) };
+            }
+            return { ok: false as const, error: new RpcError(-32601, 'unused', null) };
+          });
+        },
+      };
+      const anchorBeforeZeroTs = (eng as unknown as { lastVerifiedHttpBlock: { blockNumber: number; observedAtMs: number } | null }).lastVerifiedHttpBlock;
+      const zeroTsReadRes = await (eng as unknown as {
+        readFreshLatestBlockNumber(rpc: RpcClient, fallback: number): Promise<number>;
+      }).readFreshLatestBlockNumber(zeroTsRpc, 0);
+      assert.equal(zeroTsReadRes, 0, '[R2-P1-1] eth_getBlockByNumber 返回 0x0 时间戳时必须拒绝');
+      assert.deepEqual(
+        (eng as unknown as { lastVerifiedHttpBlock: { blockNumber: number; observedAtMs: number } | null }).lastVerifiedHttpBlock,
+        anchorBeforeZeroTs,
+        '[R2-P1-1] 无效时间戳读块绝不得续期 lastVerifiedHttpBlock',
+      );
       const staleHeadRpc: RpcClient = {
         async request() { throw new Error('unused'); },
         async batch(calls) {
@@ -13293,6 +13317,180 @@ test('审计 P2 & P3：Morpho Repay 解析器真实日志字节、WS 链 ID 拒�
       assert.equal(engHeal.stateView().wallet.lastError, null);
     } finally {
       await engHeal.drain();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // 7) R3 二轮回归 [R2-P1-1 / R2-P1-2 / B-P1-3]：
+  //    (a) 运行态 watcher 遇毒化高水位后经 syncHealedWatermark 联动下调，同连接后续真实 WS 块立即被接纳；
+  //    (b) HTTP 兜底轮询遇 timestamp=0x0 或回退滞后 eth_blockNumber 绝不续期 lastVerifiedHttpBlock，不误杀健康 WS；
+  //    (c) updateWalletRpc 先停旧 WS 并清 pendingBlockNumber/onchainStatus；saveConfig 换 rpcUrls 重置水位并重启 watcher。
+  {
+    const dir = tempDir('apyx-fl-r2-watcher-');
+    let nowMs = 1_810_000_000_000;
+    const baseBlk = 26_600_000;
+    const chainA = defaultMockChain({ blockNumber: baseBlk + 8_000, blockTimestampSec: Math.floor(nowMs / 1000) - 2 });
+    const chainB = defaultMockChain({ blockNumber: baseBlk, blockTimestampSec: Math.floor(nowMs / 1000) - 2 });
+    const chainC = defaultMockChain({ blockNumber: baseBlk + 1, blockTimestampSec: Math.floor(nowMs / 1000) - 2 });
+    let rogueAFails = false;
+    let forceHttpMode: 'normal' | 'zero_ts' | 'blocknum_only' = 'normal';
+    let laggingBlockNumOnly = baseBlk + 5;
+    const wrapNode = (base: RpcClient): RpcClient => ({
+      async request(m, p) { return base.request(m, p); },
+      async batch(calls) {
+        if (forceHttpMode !== 'normal') {
+          if (calls.length === 1 && calls[0]!.method === 'eth_getBlockByNumber') {
+            if (forceHttpMode === 'zero_ts') {
+              return [{ ok: true as const, result: { number: '0x' + (baseBlk + 5).toString(16), timestamp: '0x0' } }];
+            }
+            return [{ ok: false as const, error: new RpcError(-32601, 'method not found', null) }];
+          }
+          if (calls.length === 1 && calls[0]!.method === 'eth_blockNumber' && forceHttpMode === 'blocknum_only') {
+            return [{ ok: true as const, result: '0x' + laggingBlockNumOnly.toString(16) }];
+          }
+          // HTTP 降级期其他批量读链（如 evaluateBlock 触发的 refreshWalletOnchainState）亦失败，隔离验证兜底轮询本身绝不续期 lastVerifiedHttpBlock
+          return calls.map(() => ({ ok: false as const, error: new RpcError(-32000, 'http degraded', null) }));
+        }
+        return base.batch(calls);
+      },
+    });
+    const rpcByUrl = (url: string): RpcClient => {
+      if (url.includes('rogue-a')) {
+        const base = makeFakeRpc(chainA);
+        return {
+          async request(m, p) {
+            if (rogueAFails) throw new Error('rogue-a down');
+            return base.request(m, p);
+          },
+          async batch(c) {
+            if (rogueAFails) throw new Error('rogue-a down');
+            return base.batch(c);
+          },
+        };
+      }
+      return wrapNode(makeFakeRpc(url.includes('good-b') ? chainB : chainC));
+    };
+    const engRun = new ApyxFlashLoopEngine({
+      dataDir: dir,
+      getMonitorSnapshot: () => makeSnapshot({
+        now: nowMs,
+        blockNumber: baseBlk,
+        cappedCr: 0.99,
+        apxBuy: 0.985,
+        apxSell: 0.98,
+        morphoLiquidityUsdc: 200_000,
+        morphoUtilization: 0.3,
+        morphoBorrowApy: 0.1,
+      }),
+      binance: makeFakeBinance({ bid: '100', ask: '100.1', now: () => nowMs, shortQty: '0', longQty: '0', openOrders: [], placed: [] }),
+      binanceBinding: BINANCE_BINDING,
+      createRpcClient: url => rpcByUrl(url),
+      WebSocketImpl: FakeWebSocket as unknown as WebSocketConstructor,
+      now: () => nowMs,
+      sleep: async () => undefined,
+      log: () => undefined,
+    });
+    try {
+      FakeWebSocket.instances = [];
+      FakeWebSocket.chainIdReply = '0x1';
+      await engRun.setupWallet({
+        ...BASE_WALLET,
+        rpcUrl: 'https://rogue-a.rpc.test',
+        rpcUrls: ['https://rogue-a.rpc.test', 'https://good-b.rpc.test', 'https://good-c.rpc.test'],
+        wsRpcUrl: 'ws://127.0.0.1:8546',
+      });
+      // 启动运行态（observe 模式即可拉起真实 BlockHeadWatcher）
+      await engRun.start({ requestId: 'r2-run-1', mode: 'observe', expectedRevision: 1 }, 'sess-r2');
+      const liveWs = FakeWebSocket.instances[FakeWebSocket.instances.length - 1]!;
+      assert.ok(liveWs, 'running 态应拉起 WS watcher');
+      await new Promise(r => setTimeout(r, 15));
+
+      // (a) [R2-P1-2] 离群节点在冷启动写入 baseBlk+8000，且 WS 推送也被抬升至 baseBlk+8000
+      liveWs.pushBlock(baseBlk + 8_000, { hash: '0x' + 'aa'.repeat(32), timestamp: Math.floor(nowMs / 1000) - 1 });
+      await new Promise(r => setTimeout(r, 15));
+      assert.equal(engRun.stateView().watcher.lastBlockNumber, baseBlk + 8_000);
+
+      // rogueA 下线 -> 多节点共识自愈至 baseBlk+1，必须联动重置运行中 watcher 的单调高水位
+      rogueAFails = true;
+      nowMs += 5_000;
+      chainB.blockTimestampSec = Math.floor(nowMs / 1000) - 2;
+      chainC.blockTimestampSec = Math.floor(nowMs / 1000) - 2;
+      const healed = await (engRun as unknown as {
+        refreshWalletOnchainState(s: AbortSignal, force?: boolean): Promise<boolean>;
+      }).refreshWalletOnchainState(new AbortController().signal, true);
+      assert.equal(healed, true);
+      assert.equal(engRun.stateView().watcher.lastBlockNumber, baseBlk + 1, '[R2-P1-2] syncHealedWatermark 须联动下调运行中 watcher 内部 lastBlockNumber');
+
+      // 同一个运行中 WS 连接随后推送真实主网新块 baseBlk+2，绝不得被 watcher 单调护栏静默丢弃
+      liveWs.pushBlock(baseBlk + 2, { hash: '0x' + 'bb'.repeat(32), timestamp: Math.floor(nowMs / 1000) - 1 });
+      await new Promise(r => setTimeout(r, 15));
+      assert.equal(engRun.stateView().watcher.lastBlockNumber, baseBlk + 2, '[R2-P1-2] 自愈后运行中 watcher 须立刻接纳真实新块 baseBlk+2');
+      assert.equal(engRun.stateView().lastBlockNumber, baseBlk + 2);
+
+      // (b) [R2-P1-1] 推进 10 分钟后主网已到 baseBlk+50，HTTP 兜底轮询若遇 timestamp=0x0 或回退滞后 eth_blockNumber(baseBlk+5)，绝不续期 lastVerifiedHttpBlock，且健康 WS 重连推送 baseBlk+50 须放行
+      const anchorSnapshot = { ...(engRun as unknown as { lastVerifiedHttpBlock: { blockNumber: number; observedAtMs: number } }).lastVerifiedHttpBlock };
+      nowMs += 10 * 60_000;
+      chainB.blockNumber = baseBlk + 50;
+      chainB.blockTimestampSec = Math.floor(nowMs / 1000) - 2;
+      chainC.blockNumber = baseBlk + 50;
+      chainC.blockTimestampSec = Math.floor(nowMs / 1000) - 2;
+      // 模拟 WS 临时断线触发 HTTP 兜底，但节点返回 timestamp=0x0 与 blocknum-only 滞后高度
+      forceHttpMode = 'zero_ts';
+      liveWs.close();
+      await new Promise(r => setTimeout(r, 25));
+      assert.deepEqual(
+        (engRun as unknown as { lastVerifiedHttpBlock: { blockNumber: number; observedAtMs: number } }).lastVerifiedHttpBlock,
+        anchorSnapshot,
+        '[R2-P1-1] HTTP 兜底遇到 timestamp=0x0 绝不得续期 lastVerifiedHttpBlock',
+      );
+      forceHttpMode = 'blocknum_only';
+      laggingBlockNumOnly = baseBlk + 5;
+      // 重建 watcher 并断线触发一次 HTTP fallback poll 验证 eth_blockNumber 分支同样不续期 lastVerifiedHttpBlock
+      (engRun as unknown as { startBlockWatcher(): void }).startBlockWatcher();
+      const ws2 = FakeWebSocket.instances[FakeWebSocket.instances.length - 1]!;
+      ws2.close();
+      await new Promise(r => setTimeout(r, 25));
+      assert.deepEqual(
+        (engRun as unknown as { lastVerifiedHttpBlock: { blockNumber: number; observedAtMs: number } }).lastVerifiedHttpBlock,
+        anchorSnapshot,
+        '[R2-P1-1] HTTP 兜底回退到无时间戳 eth_blockNumber 绝不得续期 lastVerifiedHttpBlock',
+      );
+      // 随后健康 WS 建连并推送真实高度 baseBlk+50（相对 10 分钟前 anchorSnapshot，时间推移预算 50 块 + 16 块 >= 50），绝不被误杀
+      forceHttpMode = 'normal';
+      (engRun as unknown as { startBlockWatcher(): void }).startBlockWatcher();
+      const wsHealthy = FakeWebSocket.instances[FakeWebSocket.instances.length - 1]!;
+      await new Promise(r => setTimeout(r, 15));
+      wsHealthy.pushBlock(baseBlk + 50, { hash: '0x' + 'cc'.repeat(32), timestamp: Math.floor(nowMs / 1000) - 1 });
+      await new Promise(r => setTimeout(r, 15));
+      assert.equal(wsHealthy.closed, false, '[R2-P1-1] 健康 WS 推送真实主网高度 baseBlk+50 不得被未校验锚点误杀');
+      assert.equal(engRun.stateView().lastBlockNumber, baseBlk + 50);
+
+      // (c) [B-P1-3] updateWalletRpc 先停旧 WS 再清 pendingBlockNumber/onchainStatus；saveConfig 换 rpcUrls 重置块高并重启 watcher
+      (engRun as unknown as { pendingBlockNumber: number | null }).pendingBlockNumber = baseBlk + 999;
+      await engRun.updateWalletRpc({
+        rpcUrl: 'https://good-b.rpc.test',
+        rpcUrls: ['https://good-b.rpc.test', 'https://good-c.rpc.test'],
+        wsRpcUrl: 'ws://127.0.0.1:8548',
+      });
+      assert.equal(wsHealthy.closed, true, '[B-P1-3] updateWalletRpc 必须先停旧 WS watcher');
+      assert.equal((engRun as unknown as { pendingBlockNumber: number | null }).pendingBlockNumber, null, '[B-P1-3] resetBlockHeightState 必须清理 pendingBlockNumber');
+      const wsAfterRpcUpd = FakeWebSocket.instances[FakeWebSocket.instances.length - 1]!;
+      assert.equal(wsAfterRpcUpd.url, 'ws://127.0.0.1:8548');
+      await new Promise(r => setTimeout(r, 15));
+      // saveConfig 变更 rpcUrls -> 停旧 watcher、重置块高并重启新 watcher
+      const wsCountBeforeCfg = FakeWebSocket.instances.length;
+      const curRev = engRun.stateView().revision;
+      await engRun.saveConfig({
+        requestId: 'r2-cfg-rpc-change',
+        expectedRevision: curRev,
+        config: { ...engRun.stateView().config, rpcUrls: ['https://good-c.rpc.test', 'https://good-b.rpc.test'] },
+      }, 'sess-r2');
+      assert.equal(wsAfterRpcUpd.closed, true, '[B-P1-3] saveConfig 变更 rpcUrls 必须停掉旧 watcher');
+      assert.ok(FakeWebSocket.instances.length > wsCountBeforeCfg, '[B-P1-3] running 态下 saveConfig 变更 rpcUrls 必须重启新 watcher');
+      assert.equal((engRun as unknown as { lastBlockNumber: number | null }).lastBlockNumber, null, '[B-P1-3] saveConfig 变更 rpcUrls 必须重置块高缓存');
+    } finally {
+      FakeWebSocket.chainIdReply = '0x1';
+      await engRun.drain();
       rmSync(dir, { recursive: true, force: true });
     }
   }

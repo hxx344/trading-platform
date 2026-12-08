@@ -1476,6 +1476,21 @@ test('审计 P2：Kyber 硬撤单预检失败与明确拒收统一回退原状�
     await syncWith(cfgTwoTiers);
     assert.equal(fakeKyber.posted.length, postedBeforeBlock + 1, '撤单失败回退后频道应恢复正常补挂新档位');
 
+    // 6b) R3 回归 [A-P2-2 后半段]：advanceNonce 广播结果为 unknown 时，同金库兄弟活跃买单须一并标为 canceling
+    const twoActive = store.listActiveKyberOrders('live');
+    assert.ok(twoActive.length >= 2, '需要至少 2 笔同金库活跃买单验证 advanceNonce unknown 连带标记');
+    const [targetAdvOrder, siblingAdvOrder] = twoActive;
+    nowRef.ms += 65_000;
+    txOutcome = { tx: null, broadcastOutcome: 'unknown', error: 'advanceProtocolNonce rpc timeout' };
+    await channel.cancelOrderBatch(host, [targetAdvOrder!], 'advanceNonce 广播未知测试', ac.signal, { forceAdvanceNonce: true });
+    assert.equal(store.getKyberOrder(targetAdvOrder!.orderHash)?.status, 'canceling');
+    assert.equal(
+      store.getKyberOrder(siblingAdvOrder!.orderHash)?.status,
+      'canceling',
+      '[A-P2-2] advanceProtocolNonce 广播 unknown 时须连带标记同金库兄弟买单为 canceling',
+    );
+    assert.match(store.getKyberOrder(siblingAdvOrder!.orderHash)?.error ?? '', /advanceProtocolNonce/);
+
     // 7) R3 回归 [A-P2-2]：存在在途 advance_kyber_nonce 交易（如 unknown 广播）时，即便原 canceling 目标单随后成交结清，syncBuyLadder 仍须阻塞新买单
     store.insertVaultTx({
       txHash: '0x' + 'ab'.repeat(32),

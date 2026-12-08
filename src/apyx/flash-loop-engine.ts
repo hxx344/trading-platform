@@ -3349,6 +3349,7 @@ export class ApyxFlashLoopEngine {
       this.onchainStatus = null;
       this.onchainError = null;
     }
+    this.watcher?.resetHighWatermark(newHeight, observedAtMs);
     this.log(`循环贷多 RPC 高水位自愈至 #${newHeight}，已同步下调引擎已核实高度基线（原 HTTP 基线 #${prevHttp}）`);
   }
 
@@ -3702,8 +3703,8 @@ export class ApyxFlashLoopEngine {
                 ? Number(tsSec) * 1000
                 : null;
               const nowMs = this.now();
-              if (tsMs !== null && !vaultHeadIsCurrent(blockNumber, tsMs, nowMs, 0)) {
-                this.log(`HTTP 兜底轮询区块 #${blockNumber} 时间戳滞后或超前，已拒绝（禁止回退无时间戳 eth_blockNumber）`);
+              if (tsMs === null || !vaultHeadIsCurrent(blockNumber, tsMs, nowMs, 0)) {
+                this.log(`HTTP 兜底轮询区块 #${blockNumber} 缺少有效时间戳或滞后/超前，已拒绝（禁止回退无时间戳 eth_blockNumber）`);
                 return null;
               }
               this.recordVerifiedHttpBlock(blockNumber, nowMs);
@@ -3722,9 +3723,8 @@ export class ApyxFlashLoopEngine {
           if (replies[0]?.ok) {
             const num = parseHexBigInt(replies[0].result);
             if (num !== null && num > 0n && num <= BigInt(Number.MAX_SAFE_INTEGER)) {
-              const blockNumber = Number(num);
-              this.recordVerifiedHttpBlock(blockNumber);
-              return blockNumber;
+              // 无时间戳的裸块号不得续期 lastVerifiedHttpBlock（防经 getHttpAnchor 绕过 watcher 锚点保护误杀健康 WS）
+              return Number(num);
             }
           }
         } catch {
@@ -4814,8 +4814,8 @@ export class ApyxFlashLoopEngine {
             ? Number(tsSec) * 1000
             : null;
               const nowMs = this.now();
-              if (tsMs !== null && !vaultHeadIsCurrent(num, tsMs, nowMs, 0)) {
-                this.log(`实时区块读取返回过期或超前时间戳（#${num}），已拒绝（禁止回退无时间戳 eth_blockNumber）`);
+              if (tsMs === null || !vaultHeadIsCurrent(num, tsMs, nowMs, 0)) {
+                this.log(`实时区块读取返回缺失/过期/超前时间戳（#${num}），已拒绝（禁止回退无时间戳 eth_blockNumber）`);
                 return fallback;
               }
               this.recordVerifiedHttpBlock(num, nowMs);
@@ -4830,7 +4830,7 @@ export class ApyxFlashLoopEngine {
         const n = parseHexBigInt(replies[0].result);
         if (n !== null && n > 0n && n <= BigInt(Number.MAX_SAFE_INTEGER)) {
           const num = Number(n);
-          this.recordVerifiedHttpBlock(num);
+          // 无时间戳的 eth_blockNumber 回退绝不写入 lastVerifiedHttpBlock，避免污染 WS 锚点
           if (this.lastBlockNumber === null || num > this.lastBlockNumber) {
             this.lastBlockNumber = num;
           }
@@ -6287,6 +6287,7 @@ export class ApyxFlashLoopEngine {
             this.lastBlockHead = null;
             this.lastConsumedBlockHeadHash = null;
             this.pendingBlockNumber = null;
+            this.watcher?.resetHighWatermark(this.lastVerifiedHttpBlock?.blockNumber ?? null, this.now());
             this.onAlert?.('apyx-fault', `【Apyx 循环贷截止块异常】开仓规划已拦截并清理异常块高缓存：${error.message}`);
           } else if (error instanceof ContractError && error.code === 'simulation_reverted' && !mevShareHint) {
             this.simConsecutiveReverts++;
@@ -6909,6 +6910,7 @@ export class ApyxFlashLoopEngine {
             this.lastBlockHead = null;
             this.lastConsumedBlockHeadHash = null;
             this.pendingBlockNumber = null;
+            this.watcher?.resetHighWatermark(this.lastVerifiedHttpBlock?.blockNumber ?? null, this.now());
             if (isEmergency || isUrgent || params.manual === true) {
               // L084 / L219：紧急降杠杆、休市降杠杆与人工平仓绝不能被污染的缓存块高阻塞；立即清空缓存按 HTTP 实时块重算并重试一次
               this.log(`平仓（${isEmergency ? '紧急降杠杆' : isUrgent ? '休市/急迫降杠杆' : '人工平仓'}）遭遇截止块过远，重置缓存块高并按 HTTP 最新块重试：${err.message}`);
@@ -7495,7 +7497,7 @@ export class ApyxFlashLoopEngine {
           : null;
         if (latestBlockNum > 0) {
           const nowMs = this.now();
-          if (latestBlockTsMs === null || vaultHeadIsCurrent(latestBlockNum, latestBlockTsMs, nowMs, 0)) {
+          if (latestBlockTsMs !== null && vaultHeadIsCurrent(latestBlockNum, latestBlockTsMs, nowMs, 0)) {
             this.recordVerifiedHttpBlock(latestBlockNum, nowMs);
             if (this.lastBlockNumber === null || latestBlockNum > this.lastBlockNumber) {
               this.lastBlockNumber = latestBlockNum;

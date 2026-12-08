@@ -763,6 +763,10 @@ test('live position mark cells and breakdown rows degrade to dashes', () => {
   const decayed = positionMarkCells({ ...mark, exitBps: 2.8, baseExitBps: -1.5 }, 0);
   assert.equal(decayed.exitTitle.startsWith('出场线 -1.5 → 2.8（随演化/持有收紧） · '), true);
   assert.equal(positionMarkCells({ ...mark, exitBps: 1, baseExitBps: 1.01 }, 0).exitTitle.startsWith('出场线'), false);
+  // 纯双轨持仓标记：不显示止损倒计时与最长持有上限
+  const dualCells = positionMarkCells({ ...mark, dualRail: true }, 45 * 60_000, { direction: 'a_rich', state: 'open' });
+  assert.deepEqual([dualCells.exit, dualCells.exitFoot, dualCells.stop, dualCells.stopFoot, dualCells.stopWarn, dualCells.hold, dualCells.holdFoot],
+    ['—', '纯双轨（对侧平仓）', '—', '无止损', false, '45 分钟', '无超时限制']);
   assert.deepEqual(breakdownRows(undefined, 'pair'), []);
   assert.deepEqual(breakdownRows([{ key: 'lighter:NVDA|entropy:NVDA', trades: 4, wins: 3, netUsd: 1.2 }], 'pair'), [{ key: 'lighter:NVDA|entropy:NVDA', label: 'NVDA', sub: '主网↔Entropy', trades: 4, winRate: 0.75, netUsd: 1.2 }]);
   assert.equal(breakdownRows([{ key: 'not_a_reason', trades: 0, wins: 0, netUsd: 0 }], 'reason')[0].winRate, null);
@@ -1041,6 +1045,9 @@ test('order-bench tab helpers: route, preview matches server, validation, mode b
     { state: 'opening', closeReason: null },
     { state: 'stuck', closeReason: null },
     { state: 'closed', closeReason: 'revert' },
+    { state: 'open', closeReason: null, closingBy: 'coord-1' },
+    { state: 'closing', closeReason: 'rolling_unwind', closingBy: 'coord-1' },
+    { state: 'opening', closeReason: null, l2NetExec: { mode: 'cross_zero_flip' } },
   ]) {
     assert.equal(canManualClosePosition(blocked), false, `${blocked.state}:${blocked.closeReason}`);
   }

@@ -881,16 +881,23 @@ export function positionMarkCells(mark: LivePositionMark | null | undefined, hel
   const exitFoot = !finite(mark.deviation) ? held ? '缺样本或基线' : '不在持有中，不估值' : mark.deviation <= mark.exitBps ? '已到出场线' : `还差 ${plain(mark.deviation - mark.exitBps)}`;
   const room = finite(mark.pnlBps) ? mark.pnlBps + mark.stopBps : null;
   const minutes = finite(heldMs) && heldMs >= 0 ? Math.floor(heldMs / 60_000) : null;
+  const dualRail = mark.dualRail === true;
   const exitChange = finite(mark.baseExitBps) && Math.abs(mark.exitBps - mark.baseExitBps) >= 0.05
     ? `出场线 ${plain(mark.baseExitBps)} → ${plain(mark.exitBps)}（随演化/持有收紧） · `
     : '';
   return {
     pnl: finite(mark.pnlBps) ? bps(mark.pnlBps) : '—', pnlFoot, pnlTone: tone(finite(mark.pnlBps) ? mark.pnlBps : mark.netUsd),
     entry: plain(mark.entrySpread), entryFoot,
-    exit: `${plain(mark.deviation)} / ${plain(mark.exitBps)}`, exitFoot, exitTitle: `${exitChange}开仓基线 ${bps(mark.entryBaseline)} · 现在基线 ${bps(mark.baseline)} 基点；到出场线后盘口过宽且浮亏时暂缓回归平仓，止损与超时不受影响`,
-    stop: room === null ? '—' : `还差 ${plain(room)}`, stopFoot: `止损线 ${bps(-mark.stopBps)}`, stopWarn: room !== null && room <= mark.stopBps * 0.25,
-    hold: minutes === null ? '—' : `${minutes} / ${mark.maxHoldMinutes} 分钟`,
-    holdFoot: minutes === null ? '' : minutes >= mark.maxHoldMinutes ? '已到最长持有' : `还剩 ${mark.maxHoldMinutes - minutes} 分钟`,
+    exit: dualRail ? '—' : `${plain(mark.deviation)} / ${plain(mark.exitBps)}`,
+    exitFoot: dualRail ? '纯双轨（对侧平仓）' : exitFoot,
+    exitTitle: dualRail
+      ? 'l2_band 纯双轨常规持仓：不按中轴回归/止损/超时平仓，仅由对侧轨道减仓或翻仓'
+      : `${exitChange}开仓基线 ${bps(mark.entryBaseline)} · 现在基线 ${bps(mark.baseline)} 基点；到出场线后盘口过宽且浮亏时暂缓回归平仓，止损与超时不受影响`,
+    stop: dualRail ? '—' : (room === null ? '—' : `还差 ${plain(room)}`),
+    stopFoot: dualRail ? '无止损' : `止损线 ${bps(-mark.stopBps)}`,
+    stopWarn: !dualRail && room !== null && room <= mark.stopBps * 0.25,
+    hold: minutes === null ? '—' : (dualRail ? `${minutes} 分钟` : `${minutes} / ${mark.maxHoldMinutes} 分钟`),
+    holdFoot: dualRail ? '无超时限制' : (minutes === null ? '' : minutes >= mark.maxHoldMinutes ? '已到最长持有' : `还剩 ${mark.maxHoldMinutes - minutes} 分钟`),
   };
 }
 
@@ -899,9 +906,10 @@ type ClosedPosition = Pick<LivePosition, 'id' | 'a' | 'b' | 'closedAt' | 'update
 /** 某实盘场所是否已有可用下单凭据：xyz 优先认独立 xyz 凭据，未单独配置时回退主 entropy 凭据。 */
 export const hasLiveKeyForVenue = (keys: Partial<Record<'lighter' | 'rh' | 'entropy' | 'xyz' | 'entropy_scalp', boolean>>, venue: string): boolean =>
   Boolean((venue === 'lighter' || venue === 'rh' || venue === 'entropy' || venue === 'xyz' || venue === 'entropy_scalp' ? keys[venue] : false) || (venue === 'xyz' && keys.entropy));
-/** 实盘表允许用户手动发起平仓（含正在等待/重试保利回归或滚动减仓的持仓，直接升级为 manual 强平）。 */
-export const canManualClosePosition = (position: Pick<LivePosition, 'state' | 'closeReason'>): boolean =>
-  position.state === 'open' || (position.state === 'closing' && (position.closeReason === 'revert' || position.closeReason === 'rolling_unwind'));
+/** 实盘表允许用户手动发起平仓（含正在等待/重试保利回归或滚动减仓的持仓，直接升级为 manual 强平；协调锁定中的瞬态切片或执行单本身不可手动平仓）。 */
+export const canManualClosePosition = (position: Pick<LivePosition, 'state' | 'closeReason' | 'closingBy' | 'l2NetExec'>): boolean =>
+  !position.closingBy && !position.l2NetExec
+  && (position.state === 'open' || (position.state === 'closing' && (position.closeReason === 'revert' || position.closeReason === 'rolling_unwind')));
 /** 至少一条腿有开仓成交。 */
 export const hasFill = (position: Pick<LivePosition, 'a' | 'b'>): boolean => position.a.qty > 0 || position.b.qty > 0;
 const closedTime = (position: Pick<LivePosition, 'closedAt' | 'updatedAt'>) => position.closedAt ?? position.updatedAt;

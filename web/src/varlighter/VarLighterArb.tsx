@@ -445,7 +445,9 @@ export function VarLighterArb({
       <Metric
         label="自适应在持切片"
         value={`${summary.openPositions} 笔 · ${usd(summary.openNotionalUsd, 0)}`}
-        foot={`单配对上限 ${data.config.maxClipsPerPair} 笔 / ${usd(data.config.maxPairNotionalUsd, 0)}${data.liveMaxOpen !== undefined ? ` · 实盘同时 ≤ ${data.liveMaxOpen} 笔` : ''}`}
+        foot={data.config.profile === 'l2_band'
+          ? `连续净仓上限 ${usd(data.config.maxPairNotionalUsd, 0)}${data.liveMaxOpen !== undefined ? ` · 实盘并发配对 ≤ ${data.liveMaxOpen} 对` : ''}`
+          : `单配对上限 ${data.config.maxClipsPerPair} 笔 / ${usd(data.config.maxPairNotionalUsd, 0)}${data.liveMaxOpen !== undefined ? ` · 实盘同时 ≤ ${data.liveMaxOpen} 笔` : ''}`}
       />
       <Metric
         label="自适应净盈亏（今日 / 近 400 笔）"
@@ -466,7 +468,7 @@ export function VarLighterArb({
         <h2><SlidersHorizontal size={15} aria-hidden="true" /> 策略参数</h2>
         <span className="muted">
           {isL2Band
-            ? '宽哥 L2 穿档模式（按双边盘口动态算量、免 4× 滑点、24/7 连续滚动）'
+            ? '宽哥 L2 穿档模式（按双边盘口动态算量、纯双轨对侧减仓/翻仓、24/7 连续滚动）'
             : form.profile === 'thin_edge'
               ? '旧版薄边际档位（建议切换为宽哥 L2 穿档模式）'
               : '旧版标准档位（建议切换为宽哥 L2 穿档模式）'}
@@ -569,6 +571,19 @@ export function VarLighterArb({
             <small className="muted">（触发 ≥ {form.guardianTriggerPct || '—'}% · 恢复 ≤ {form.guardianRecoverPct || '—'}% · {form.guardianIntervalSec || '—'}s，高级参数可调）</small>
           </span>
         </label>
+        {visible.showL2PreSendGuard ? (
+          <label className="vl-live-checkrow">
+            <input
+              type="checkbox"
+              checked={form.l2PreSendGuard}
+              onChange={e => setForm(v => ({ ...v, l2PreSendGuard: e.target.checked }))}
+            />
+            <span>
+              发包前二次实时价差保护
+              <small className="muted">（l2PreSendGuard：开启则排队价差塌缩时拦截；关闭则对齐宽哥纯 L2 计划直发，仍保留盘口限价 / growthMode / 余额与保证金守卫）</small>
+            </span>
+          </label>
+        ) : null}
       </div>
 
       <details className="vl-help vl-arb-adv" open={advOpen} onToggle={e => setAdvOpen(e.currentTarget.open)}>
@@ -597,7 +612,7 @@ export function VarLighterArb({
                   setForm(v => ({
                     ...v,
                     profile: nextProfile,
-                    ...(nextProfile === 'l2_band' && v.profile !== 'l2_band' ? { inventoryMode: 'rolling', l2HedgeMode: 'wide_ioc' } : {}),
+                    ...(nextProfile === 'l2_band' && v.profile !== 'l2_band' ? { inventoryMode: 'rolling', l2HedgeMode: 'wide_ioc', l2PreSendGuard: true } : {}),
                   }));
                 }}
               >
@@ -760,7 +775,11 @@ export function VarLighterArb({
                       <td className="num">
                         {adapt ? `${plain(adapt.entryBpsRich)} / ${plain(adapt.entryBpsCheap)}` : '—'}
                         <small>
-                          {adapt ? `出场 ${bps(adapt.exitBpsRich)} / ${bps(adapt.exitBpsCheap)} · 止损 ${plain(adapt.stopBps, 0)}` : '—'}
+                          {adapt
+                            ? data.config.profile === 'l2_band'
+                              ? '纯双轨 · 仅对侧轨道减仓/翻仓'
+                              : `出场 ${bps(adapt.exitBpsRich)} / ${bps(adapt.exitBpsCheap)} · 止损 ${plain(adapt.stopBps, 0)}`
+                            : '—'}
                         </small>
                         <ArbMiniSpark row={rowWithSpark} />
                       </td>
@@ -777,7 +796,7 @@ export function VarLighterArb({
                       <td className="wrap">
                         <div>
                           {statusBadge}{' '}
-                          <span>{row.openClips}/{data.config.maxClipsPerPair} 笔</span>
+                          <span>{data.config.profile === 'l2_band' ? `${row.openClips} 笔` : `${row.openClips}/${data.config.maxClipsPerPair} 笔`}</span>
                           {row.openClips > 0 ? (
                             <small>
                               名义 {usd(row.openNotionalUsd, 0)}

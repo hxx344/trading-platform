@@ -3006,6 +3006,87 @@ DEX 页面发送策略设置、配对策略切换、双腿实盘与单边剥头�
 - **本次不做**：
   - 不自动打开实盘总开关 `live.on` 或增删 `pairs` 白名单；不改动 `dailyLossUsd`、`maxLeverage` 与保证金守卫设置；不改「实盘准备」页签布局。
 
+## 71. `l2_band` 纯双轨平仓、连续净仓跨片/一枪跨零翻仓与发包前二次价差开关（R3，回滚版本 `v0.230.0`）
+
+在第 68 节方案 A（`l2_band` 宽哥双轨深度档位）上线并经过第 69、70 节前端极简化与一键宽哥实盘预设同步后，进一步将实盘状态机、回测与页面在 **`arbConfig.profile === 'l2_band'`** 档位下按宽哥（`entropy_arb/engine.py`、`book.py`）三项核心机制 1:1 对齐；非 `l2_band`（`standard` / `thin_edge`）行为与既有 SQLite 表结构零改动。
+
+### 71.1 R3 定级四项（严格限定 `profile === 'l2_band'`）
+
+#### 一、用户可见行为与核心设计
+
+1. **纯双轨平仓（仅对侧轨道减仓/翻仓）**：
+   - 在 `src/varlighter/engine.ts` `evaluateSampleSteps()` 与 `src/varlighter/backtest.ts` 中，当 `profile === 'l2_band'` 时，常规平衡持仓（`!clip.singleLeg`）**跳过中轴回归 `revert`、止损 `stop` 与超时 `timeout` 评估**，并清空该配对的 `pendingStops`；仅靠对侧轨道 `planL2BandArb` 触发 `rolling_unwind` 减仓或一枪跨零翻仓。
+   - **严格保留三条安全兜底与人工通道**：
+     1. **`singleLeg` 全路径自动收口**：开仓 `settle` 阶段继续由 `live.ts` 状态机独立收口；开仓后部分回补遗留的 `clip.singleLeg === true` 切片仍保留 `stop`/`timeout`/`revert` 检查（不叠加 `revertCloseOverrides`）；`open` 态切片一旦因精度或异常出现双腿净配比失衡 `>= stepOf(excessLeg)`，`live.ts` `advance()` 立即置位 `singleLeg = true` 并以 `reduceOnly: true` 修平溢出腿或整笔 `single_leg` 收口，绝不裸露持仓。
+     2. **`MarginGuardian` 跨所保证金减仓**：保留正常触发 `reduceOnly` 减仓，跳过正处于 `closingBy` 瞬态协调中的切片，避免重复强平冲突。
+     3. **用户 `manual` 平仓与紧急 `halt`**：保留随时触发 `reduceOnly` 平仓与停机保护（协调锁定中的瞬态切片阻止人工重复点击并返回明确提示，结算完毕 `< 1–2s` 后自动释放）。
+2. **连续净仓、单笔跨片减仓与一枪跨零翻仓（零 SQLite 表结构变更）**：
+   - **解除切片数量限制**：`profile === 'l2_band'` 下 `engine.ts`、`live.ts`、`backtest.ts` 移除 `maxClipsPerPair` 限制，页面折叠高级区隐藏 `maxClipsPerPair`（无报错时）与 `limits.maxOpen` 的冲突提示（保留字段结构以兼容 `standard`/`thin_edge` 与回滚）。`limits.maxOpen` 在 `l2_band` 下按**去重配对槽位**计数，单配对可无限次同向微单加仓直至 `maxPairNotionalUsd`。
+   - **单笔跨片 / 一枪跨零统一规划（`invAddBps = 0`）**：
+     - 对侧轨道触发 `planL2BandArb` 时，若可新开反向仓，传入的 `headroomUsd = currentOldUsd + Math.min(clipUsd, maxPairNotionalUsd)`，且单笔发单规模按 `maxOrderUsd = Math.min(currentOldUsd + clipUsd, perTradeUsd)` 规划（否则退为 `currentOldUsd`），避免手持多片旧仓时被 `clipUsd` 卡死无法一枪跨零。
+     - `plan.aQty <= oldTotalA + stepA / 2` 且单片可覆盖：复用既有单笔 `partialClose`（`reduceOnly: true`）。
+     - `plan.aQty <= oldTotalA + stepA / 2` 且需跨越 `2..K` 片：创建载体单 `P_exec`（`l2NetExec.mode = 'cross_unwind'`），整笔 `reduceOnly: true` 发单。
+     - `plan.aQty > oldTotalA + stepA / 2` 且反向增量 `revA/revB` 满足 `minBase`/`minStep`/`minOrderUsd`/`maxPairNotionalUsd` 及开仓风控（余额、`MarginGuardian`、`dailyLossUsd`、`halt`/`paused`、`marketBrakeProblem`、`hedgeQuietMs`、`liveSpreadProblem`）：创建载体单 `P_exec`（`l2NetExec.mode = 'cross_zero_flip'`），以 `reduceOnly: false` 一枪全量发单；若仅反向新开被风控、资金缩量、发包前价差保护或粉尘门槛拒绝，在 `engine.ts` 规划期与 `live.ts` `prepare`/`commit`/`firstLegProblem` 均**自动降级为纯平旧仓**（`reduceOnly: true`），绝不因新仓条件未满足而错过平仓。
+   - **载体 `P_exec` 与 `closingBy` 无 DDL 协调状态机**：
+     - 仅在 `live_positions.json` 内为载体单扩展 `l2NetExec?: L2NetExecMeta`、为被协调旧切片扩展 `closingBy?: string`，`store.ts` 仅新增预编译语句 `deleteLive`（`DELETE FROM live_positions WHERE id = ?`），不修改表 DDL。
+     - `P_exec` 初始 `a.qty = 0, b.qty = 0`、`a.side/b.side = oppDir`，所有同向平旧/开新用 `purpose: 'open' | 'hedge'` 累加 `qty`，反向回补溢出用 `purpose: 'flatten'` 累加 `exitQty`，使 `selfExpected()` 始终 **1:1 等于交易所净持仓减去在途 `pending/pendingB` 的账面应有量**，无需修改 `recoverFromAccount()` 与 `selfExpected()` 公式。
+3. **发包前二次价差保护开关（`l2PreSendGuard?: boolean`，默认 `true`）**：
+   - 在 `ArbConfig` 新增 `l2PreSendGuard?: boolean`（默认 `true`），加入 `L2_ONLY_KEYS`。
+   - `persistableArbConfig()` 在非 `l2_band` 档位自动剥离该键，在 `l2_band` 且 `l2PreSendGuard !== false`（默认值）时也省略不落库，保证默认配置可零改动无损回滚到 `v0.227.2`（手动关闭为 `false` 后，回滚前需改回开启或切换档位保存）。
+   - 关闭（`l2_band && l2PreSendGuard === false`）时，跳过 `live.ts` 中 `liveSpreadProblem` 全部三处发包前二次价差复算（`prepare`、`commit` 闭包、`firstLegProblem`）；但**严格保留** `quoteProblem`（报价缺失/超龄/一档越限价）、`signalLagProblem`、`marketBrakeProblem`（加仓/翻仓新开部分）、`requireGrowthMode`、余额/杠杆/限额校验、`stale-book`、账户归属核验 `bindingProblem` 与 `MarginGuardian`。页面在主区守卫条仅对 `l2_band` 条件显露该开关，保持第 69 节极简布局。
+
+#### 二、影响面
+
+- **后端配置与存储**：`src/varlighter/arb-adaptive.ts`、`src/varlighter/store.ts`、`src/varlighter/views.ts`（`LivePositionMark.dualRail`）。
+- **后端实盘状态机与调度**：`src/varlighter/live.ts`、`src/varlighter/margin-guardian.ts`、`src/varlighter/engine.ts`。
+- **回测引擎**：`src/varlighter/backtest.ts`。
+- **前端与预览**：`web/src/varlighter/varlighter-arb-form.ts`、`web/src/varlighter/varlighter-form.ts`、`web/src/varlighter/VarLighterArb.tsx`、`web/src/varlighter/ArbAdaptivePanel.tsx`、`web/src/varlighter/VarLighterLive.tsx`、`scripts/dev-varlighter.ts`。
+- **非影响区**：`standard` / `thin_edge` 档位、`maker`、`entropy_scalp`、`install.sh`、systemd、SQLite 表 DDL 保持零改动。
+
+#### 三、失败表现、边界防御与回滚方案
+
+- **失败表现与防御**：
+  - `l2PreSendGuard` 非布尔值参数由 `readArbConfig` 拒绝（HTTP 400 / `ParamsError`）。
+  - 翻仓新增部分受限（余量不足、粉尘、`MarginGuardian`、`halt`、`dailyLossUsd`、`hedgeQuietMs`、`liveSpreadProblem`）在规划与发包前均自动无感降级为 `reduceOnly: true` 纯平旧仓。
+  - `firstLegProblem` / `quoteProblem` 在发单前拦截时不污染旧切片 `open` 状态（仅锁定并入事务时才同步切 `C_i.closingBy`；0 成交或发送前拦截立即原子还原 `C_i` 为 `open` 并清除空载体）。
+  - 顺序对冲 `step: 'b'` 根据首腿实际成交量动态重算 `hedgeReduceOnly`，首腿未跨零时第二腿强制 `reduceOnly: true`。
+  - `settle` 阶段用交易所带符号净持仓 `netA`/`netB` 与 `deltaA = netA + netB / ratio` 判定仅对有对应净持仓的腿发 `reduceOnly: true` 修复（同号裂口双腿齐平归零、超额单边回补拉齐），且在 `ratio !== 1` / 非对称精度下校验残余不匹配不超过 `step` 才放行入账，全程零增仓风险。
+  - 进程启动清理无主 `closingBy` 孤儿锁定；`settleL2NetExec` 先两阶段分配算清精确 `revA`/`revB`/`isReverse`（晋升 `P_new` 时强制 `singleLeg = false`、缩放 `strategy.notionalUsd` 与 `plan`），按单事务 `writeLiveTransaction` 原子提交关闭旧片、删除无余量载体或晋升新 `P_new`，事务失败仅退避重试、崩溃重启幂等重入。
+- **回滚版本与步骤（回滚版本：`v0.230.0` `511fa7a5`）**：
+  1. 停止新开仓并等待所有在途 `l2NetExec`/`closingBy` 协调任务结算归稳（`< 2s`）。
+  2. 若关闭了 `l2PreSendGuard: false`，在页面重新开启并保存（或切回 `standard`/`thin_edge` 保存）；默认 `true` 用户配置已自动省略新键，无需改配置。
+  3. 原地退回 `v0.230.0`：存量同向多片 `open` 持仓可被旧版本直接识别并按既有规则平清（零表结构回迁）。
+
+#### 四、本次不做
+
+- 不改动任何 SQLite 表 DDL；不事前合并改写已入库同向多片 `open` 记录；不改动 `standard`/`thin_edge` 退出与限额逻辑；不修改 `MarginGuardian` 滞回触发核心模型。
+
+### 71.2 关键状态机与结算不变式
+
+1. **双腿净敞口修复不变式（`step: 'settle'`）**：
+   - `oldSignedA = (oldDir === 'a_cheap' ? +1 : -1) * oldTotalA`、`oldSignedB = -oldSignedA` 口径对应的 B 方向净量，当前净仓 `netA = oldSignedA + execSignA * (qtyA - exitQtyA)`、`netB = oldSignedB + execSignB * (qtyB - exitQtyB)`，`deltaA = netA + netB / ratio`。
+   - 仅当某腿 `netLeg !== 0` 且与 `deltaA` 同号时，对其发送不超过 `min(|delta|, |netLeg|)` 的 `reduceOnly: true` 减仓指令（与 `P_exec[leg].side` 同向记 `'hedge'`、反向记 `'flatten'`）。
+2. **原子分摊守恒与指标防污染**：
+   - 两阶段分配先求全部旧片配额与精确 `revA`/`revB`，当 `!isReverse` 时由最后受配旧片精确吸收全部剩余 quote 与手续费（总和严格守恒 `100%`），并守卫 `revA >= stepA || revB >= stepB` 禁止错误删单；
+   - 未跨零时在同一事务内调用 `deleteLive(P_exec.id)` 删除载体单，杜绝虚假已平空行进入 `liveTotals`、`liveSummaryRows` 与 `liveTradedClosed`；
+   - 真跨零时同一事务原地将 `P_exec` 晋升为新 `P_new`（`state: 'open'`，`singleLeg: false`，清除 `l2NetExec`，缩放 `qty`/`entryQuote`/`feesUsd`/`orders`/`plan`/`strategy.notionalUsd`），使后续 `invAddBps` 与 `MarginGuardian` 按新反向净仓准确计算。
+
+### 71.3 待改文件清单
+
+- 后端：`src/varlighter/arb-adaptive.ts`、`src/varlighter/store.ts`、`src/varlighter/views.ts`、`src/varlighter/live.ts`、`src/varlighter/margin-guardian.ts`、`src/varlighter/engine.ts`、`src/varlighter/backtest.ts`。
+- 前端与预览：`web/src/varlighter/varlighter-arb-form.ts`、`web/src/varlighter/varlighter-form.ts`、`web/src/varlighter/VarLighterArb.tsx`、`web/src/varlighter/ArbAdaptivePanel.tsx`、`web/src/varlighter/VarLighterLive.tsx`、`scripts/dev-varlighter.ts`。
+- 单测与文档：`test/dex-l2-arb.test.ts`、`test/dex-l2-net-flip.test.ts`、`web/test/varlighter-arb-form.test.mjs`、`web/test/varlighter-form.test.mjs`、`scripts/test.ts`、`scripts/test-durations.json`、`docs/reviews/2026-12-09-dexspread-l2-band-kuange.md`。
+
+### 71.4 预期验证矩阵
+
+1. **静态与构建**：`pnpm check`、`pnpm build:web` 零报错。
+2. **纯双轨与兜底**：`l2_band` 下常规仓位命中中轴/止损/超时均不平仓且清空 `pendingStops`，`standard`/`thin_edge` 仍正常触发；`singleLeg` 幸存片与 `open` 态失衡片自动修平/收口；`MarginGuardian`/`manual`/`halt` 正常。
+3. **连续净仓、跨片减仓、一枪跨零与崩溃恢复**：`limits.maxOpen = 1` + `maxClipsPerPair = 1` 下连续同向加仓受 `maxPairNotionalUsd` 约束而第二配对被拦；跨多片 `reduceOnly: true` 部分/全部精确结算且无多余已平记录；一枪跨零在 `placeBatch` 与 `sequential`（`wide_ioc` / `economic`）两条链路通过，覆盖持股超出单笔 `clipUsd` 一枪翻仓、首腿未跨零强制 `reduceOnly: true`、跨零同号/单边裂口与非对称精度 `100% reduceOnly` 修复、开新被拦/保护期/余量不足/粉尘自动降级纯平、`saveLiveIntent` 后与 `apply(slotA)` 后与 `settleL2NetExec` 事务提交前崩溃重启幂等与 `recoverFromAccount` 零误差；`backtest.ts` 同步用例通过。
+4. **`l2PreSendGuard` 与回滚/前端**：开关开/关分别在 `prepare`/`commit`/`firstLegProblem` 三处生效，关闭后仍受 `quoteProblem`/`requireGrowthMode`/`MarginGuardian` 拦截；`persistableArbConfig` 剥离与默认值省略兼容 `v0.230.0`；`varlighter-arb-form` / `varlighter-form` 单测与 `dev-varlighter.ts` `1280×800` / `390×844` 浏览器验收通过。
+
+### 71.5 实际落地做法、独立审查与验证记录（待实施与复审完成后回填）
+
+- 待修复 R3 首轮审查项、完成二轮增量复审与全部验证后回填。
 
 
 

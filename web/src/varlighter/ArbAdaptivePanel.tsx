@@ -633,7 +633,7 @@ function ArbSummaryFooter({
         <span>评估点 <b>{summary.totalPoints}</b>（就绪 {readyPct}% · EMA 平滑 {summary.smoothedPoints} 次 · 切换时段 {summary.regimeTransitions} 次）</span>
         <span>卖A入场范围 <b>{fmtRange(summary.entryRichRange, ' bps')}</b> · 变化 <b>{signedBps(summary.deltaEntryRich)} bps</b></span>
         <span>买A入场范围 <b>{fmtRange(summary.entryCheapRange, ' bps')}</b> · 切片范围 <b>{summary.clipUsdRange ? `${usd(summary.clipUsdRange[0], 0)}–${usd(summary.clipUsdRange[1], 0)}` : '—'}</b></span>
-        <span>样本 <b>{sampleCount}</b> 条{telemetryTrades24h !== undefined ? ` · 24h 自适应平仓 ${telemetryTrades24h} 笔` : ''} · 上限 {usd(configBounds.maxPairNotionalUsd, 0)} / {configBounds.maxClipsPerPair} 笔</span>
+        <span>样本 <b>{sampleCount}</b> 条{telemetryTrades24h !== undefined ? ` · 24h 自适应平仓 ${telemetryTrades24h} 笔` : ''} · {configBounds.profile === 'l2_band' ? `连续净仓上限 ${usd(configBounds.maxPairNotionalUsd, 0)}` : `上限 ${usd(configBounds.maxPairNotionalUsd, 0)} / ${configBounds.maxClipsPerPair} 笔`}</span>
       </div>
       {note ? <p className="vl-arb-viz-note">{note}</p> : null}
     </div>
@@ -781,7 +781,7 @@ export function ArbAdaptivePanel({
   }, [candidates, selectedCandidates, selectedRow, showAllRail]);
   const targetKey = selectedRow?.key ?? '';
   const latestRevKey = JSON.stringify([
-    config.refreshSec, config.openMode, config.profile, config.inventoryMode, config.l2HedgeMode,
+    config.refreshSec, config.openMode, config.profile, config.inventoryMode, config.l2HedgeMode, config.l2PreSendGuard,
     config.clipUsd, config.maxPairNotionalUsd, config.maxClipsPerPair, config.clipCooldownSec, config.clipStepBps,
     config.minEntryBps, config.maxEntryBps, config.minExitBps, config.maxExitBps,
     config.minIocSlippageBps, config.maxIocSlippageBps, config.fundingWeight,
@@ -993,10 +993,16 @@ export function ArbAdaptivePanel({
           tone="emerald"
         />
         <ArbGaugeCard
-          title="回归过冲出场 & 止损"
+          title={bounds.profile === 'l2_band' ? '对侧双轨出场线' : '回归过冲出场 & 止损'}
           valueText={hud.exitBpsRich === null ? '—' : bps(hud.exitBpsRich)}
           unit="bps (卖A)"
-          subText={hud.stopBps !== null ? `买A ${bps(hud.exitBpsCheap)} · 止损 ${plain(hud.stopBps, 0)} · ≤${hud.maxHoldMinutesRich ?? '—'}/${hud.maxHoldMinutesCheap ?? '—'}m` : '止损与最长持仓待就绪'}
+          subText={
+            bounds.profile === 'l2_band'
+              ? `买A ${bps(hud.exitBpsCheap)} · 纯双轨（仅对侧减仓/翻仓，无止损与超时）`
+              : hud.stopBps !== null
+                ? `买A ${bps(hud.exitBpsCheap)} · 止损 ${plain(hud.stopBps, 0)} · ≤${hud.maxHoldMinutesRich ?? '—'}/${hud.maxHoldMinutesCheap ?? '—'}m`
+                : '止损与最长持仓待就绪'
+          }
           value={hud.exitBpsRich}
           min={bounds.minExitBps}
           max={Math.max(bounds.minExitBps + 4, bounds.maxExitBps)}

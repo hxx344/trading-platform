@@ -186,7 +186,7 @@ export function resolveGuardianPools(
 }
 
 const isEscalatableGuardianClose = (pos: LivePosition): boolean =>
-  pos.state === 'closing' && (pos.closeReason === 'revert' || pos.closeReason === 'rolling_unwind');
+  pos.state === 'closing' && !pos.closingBy && !pos.l2NetExec && (pos.closeReason === 'revert' || pos.closeReason === 'rolling_unwind');
 
 const sortByGuardianPriority = (a: LivePosition, b: LivePosition): number => {
   const diff = positionNotional(b) - positionNotional(a);
@@ -203,7 +203,7 @@ export function pickGuardianUnwindClip(
 ): LivePosition | null {
   const targetSet = new Set<LiveVenue>(poolVenues);
   const inPool = positions.filter(pos => targetSet.has(pos.a.venue) || targetSet.has(pos.b.venue));
-  const openCandidates = inPool.filter(pos => pos.state === 'open');
+  const openCandidates = inPool.filter(pos => pos.state === 'open' && !pos.closingBy && !pos.l2NetExec);
   if (openCandidates.length) {
     openCandidates.sort(sortByGuardianPriority);
     return openCandidates[0]!;

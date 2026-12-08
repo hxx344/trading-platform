@@ -197,20 +197,22 @@ export function runBacktest(symbol: string, kind: AssetKind, samples: Iterable<S
           }
         };
         const revertCandidates: { idx: number; pnlBps: number; openedAt: number; spreadUsed: NonNullable<ReturnType<typeof closeSpread>> }[] = [];
-        for (let i = openClips.length - 1; i >= 0; i--) {
-          const clip = openClips[i]!;
-          const dirExit = cachedAdaptive.ready
-            ? (clip.pos.direction === 'a_rich' ? cachedAdaptive.exitBpsRich : cachedAdaptive.exitBpsCheap)
-            : null;
-          const baseExit = dirExit !== null && Number.isFinite(dirExit) ? Math.max(clip.exitBps, dirExit) : clip.exitBps;
-          const clipParams: SymbolParams = { ...effectiveL2, exitBps: baseExit, stopBps: clip.stopBps, maxHoldMinutes: clip.maxHoldMinutes };
-          const closeDec = decide(sample, baseline, clipParams, clip.pos);
-          if (closeDec.kind === 'close') {
-            const spreadUsed = closeSpread(sample, clip.pos) ?? closeDec.spread;
-            if (rolling && closeDec.reason === 'revert') {
-              revertCandidates.push({ idx: i, pnlBps: markToMarket(clip.pos, spreadUsed).pnlBps, openedAt: clip.pos.openedAt, spreadUsed });
-            } else {
-              recordAdaptiveClose(i, closeDec.reason, spreadUsed);
+        if (!l2Band) {
+          for (let i = openClips.length - 1; i >= 0; i--) {
+            const clip = openClips[i]!;
+            const dirExit = cachedAdaptive.ready
+              ? (clip.pos.direction === 'a_rich' ? cachedAdaptive.exitBpsRich : cachedAdaptive.exitBpsCheap)
+              : null;
+            const baseExit = dirExit !== null && Number.isFinite(dirExit) ? Math.max(clip.exitBps, dirExit) : clip.exitBps;
+            const clipParams: SymbolParams = { ...effectiveL2, exitBps: baseExit, stopBps: clip.stopBps, maxHoldMinutes: clip.maxHoldMinutes };
+            const closeDec = decide(sample, baseline, clipParams, clip.pos);
+            if (closeDec.kind === 'close') {
+              const spreadUsed = closeSpread(sample, clip.pos) ?? closeDec.spread;
+              if (rolling && closeDec.reason === 'revert') {
+                revertCandidates.push({ idx: i, pnlBps: markToMarket(clip.pos, spreadUsed).pnlBps, openedAt: clip.pos.openedAt, spreadUsed });
+              } else {
+                recordAdaptiveClose(i, closeDec.reason, spreadUsed);
+              }
             }
           }
         }
@@ -237,29 +239,130 @@ export function runBacktest(symbol: string, kind: AssetKind, samples: Iterable<S
             if (oppDec.kind === 'open') {
               const confirmed = confirmOpen(sample, baseline, oppParams, oppDec, settings.maxQuoteAgeSec);
               if (typeof confirmed !== 'string') {
-                let bestIdx = 0;
-                let bestPnl = markToMarket(openClips[0]!.pos, confirmed.spread).pnlBps;
-                for (let j = 1; j < openClips.length; j++) {
-                  const pnl = markToMarket(openClips[j]!.pos, confirmed.spread).pnlBps;
-                  if (pnl > bestPnl + 1e-9 || (Math.abs(pnl - bestPnl) <= 1e-9 && openClips[j]!.pos.openedAt < openClips[bestIdx]!.pos.openedAt)) {
-                    bestIdx = j;
-                    bestPnl = pnl;
+                if (l2Band) {
+                  const minClipFloor = adaptive.l2MinOrderUsd ?? 10;
+                  const usedNotional = openClips.reduce((sum, item) => sum + item.pos.notionalUsd, 0);
+                  let remBudgetUsd = Math.min(cachedAdaptive.clipUsd, usedNotional + adaptive.maxPairNotionalUsd);
+                  const ordered = openClips
+                    .map((clip, idx) => ({ clip, idx, pnl: markToMarket(clip.pos, confirmed.spread).pnlBps }))
+                    .sort((a, b) => {
+                      if (Math.abs(a.pnl - b.pnl) > 1e-9) return b.pnl - a.pnl;
+                      return a.clip.pos.openedAt - b.clip.pos.openedAt;
+                    });
+                  const survivors: typeof openClips = [];
+                  for (const item of ordered) {
+                    const clip = item.clip;
+                    if (remBudgetUsd < minClipFloor) {
+                      survivors.push(clip);
+                      continue;
+                    }
+                    const spreadUsed = closeSpread(sample, clip.pos) ?? confirmed.spread;
+                    const clipUsd = clip.pos.notionalUsd;
+                    const remAfter = clipUsd - remBudgetUsd;
+                    if (clipUsd <= remBudgetUsd + 1e-6 || remAfter < minClipFloor) {
+                      const trade = closePosition(clip.pos, sample.t, spreadUsed, 'rolling_unwind', settings, fundingEstimate(clip.pos, sample.t, sample.aFunding, sample.bFunding));
+                      trades.push(trade);
+                      cumulative += trade.netUsd; dayNet += trade.netUsd;
+                      peak = Math.max(peak, cumulative); maxDrawdown = Math.max(maxDrawdown, peak - cumulative);
+                      equity.push({ t: sample.t, net: cumulative });
+                      telemetryRecords.push({
+                        symbol, openedAt: trade.openedAt, updatedAt: sample.t, closedAt: sample.t, closeReason: trade.reason, singleLeg: false, netUsd: trade.netUsd,
+                        a: { qty: trade.qty, entryQuote: trade.qty * trade.aEntry, exitQty: trade.qty },
+                        b: { qty: trade.bQty ?? trade.qty * trade.ratio, exitQty: trade.bQty ?? trade.qty * trade.ratio },
+                        plan: { qty: trade.qty, limit: trade.aEntry },
+                        strategy: { notionalUsd: trade.notionalUsd },
+                      });
+                      remBudgetUsd = Math.max(0, remBudgetUsd - clipUsd);
+                    } else {
+                      const closeFrac = Math.max(0, Math.min(1, remBudgetUsd / clipUsd));
+                      const closedPos: Position = {
+                        ...clip.pos,
+                        qty: clip.pos.qty * closeFrac,
+                        ...(clip.pos.bQty !== undefined && { bQty: clip.pos.bQty * closeFrac }),
+                        notionalUsd: remBudgetUsd,
+                      };
+                      const trade = closePosition(closedPos, sample.t, spreadUsed, 'rolling_unwind', settings, fundingEstimate(closedPos, sample.t, sample.aFunding, sample.bFunding));
+                      trades.push(trade);
+                      cumulative += trade.netUsd; dayNet += trade.netUsd;
+                      peak = Math.max(peak, cumulative); maxDrawdown = Math.max(maxDrawdown, peak - cumulative);
+                      equity.push({ t: sample.t, net: cumulative });
+                      telemetryRecords.push({
+                        symbol, openedAt: trade.openedAt, updatedAt: sample.t, closedAt: sample.t, closeReason: trade.reason, singleLeg: false, netUsd: trade.netUsd,
+                        a: { qty: trade.qty, entryQuote: trade.qty * trade.aEntry, exitQty: trade.qty },
+                        b: { qty: trade.bQty ?? trade.qty * trade.ratio, exitQty: trade.bQty ?? trade.qty * trade.ratio },
+                        plan: { qty: trade.qty, limit: trade.aEntry },
+                        strategy: { notionalUsd: trade.notionalUsd },
+                      });
+                      survivors.push({
+                        ...clip,
+                        pos: {
+                          ...clip.pos,
+                          qty: clip.pos.qty * (1 - closeFrac),
+                          ...(clip.pos.bQty !== undefined && { bQty: clip.pos.bQty * (1 - closeFrac) }),
+                          notionalUsd: clipUsd - remBudgetUsd,
+                        },
+                      });
+                      remBudgetUsd = 0;
+                    }
+                    rolledOutThisTick = true;
                   }
+                  if (rolledOutThisTick) {
+                    openClips.splice(0, openClips.length, ...survivors);
+                    closedThisTick = true;
+                    lastRollingCloseAt = sample.t;
+                    cooldownUntil = sample.t + adaptive.clipCooldownSec * 1_000;
+                    const flipUsd = Math.min(Math.floor(remBudgetUsd), adaptive.maxPairNotionalUsd);
+                    if (openClips.length === 0 && flipUsd >= minClipFloor) {
+                      const flipParams: SymbolParams = { ...oppParams, notionalUsd: flipUsd };
+                      const flipCostBps = confirmed.spread.buyA - confirmed.spread.sellA;
+                      const flipExpectedNetBps = Math.max(settings.minNetBps, confirmed.deviation - (fees ? 2 * (fees.aFeeBps + fees.bFeeBps) : 0));
+                      const flipBlock = openBlocker(sample, flipParams, {
+                        ...settings,
+                        maxOpenPositions: Number.MAX_SAFE_INTEGER,
+                        maxTotalNotionalUsd: Math.max(settings.maxTotalNotionalUsd, adaptive.maxPairNotionalUsd),
+                      }, {
+                        openPositions: 0,
+                        openNotionalUsd: 0,
+                        dailyNetUsd: dayNet,
+                        cooldownUntil: 0,
+                        eligible: true,
+                        feeUnknown: !fees,
+                        fallbackBaseline: false,
+                        costBps: flipCostBps,
+                        expectedNetBps: flipExpectedNetBps,
+                      });
+                      if (!flipBlock) {
+                        const revPos = openPosition(`bt-${++sequence}`, sample, flipParams, confirmed, baseline, costs);
+                        openClips.push({ pos: revPos, exitBps: oppExit, stopBps: cachedAdaptive.stopBps, maxHoldMinutes: oppHold });
+                        if (sample.captureKind === 'aligned') alignedOpens++;
+                      }
+                    }
+                  }
+                } else {
+                  let bestIdx = 0;
+                  let bestPnl = markToMarket(openClips[0]!.pos, confirmed.spread).pnlBps;
+                  for (let j = 1; j < openClips.length; j++) {
+                    const pnl = markToMarket(openClips[j]!.pos, confirmed.spread).pnlBps;
+                    if (pnl > bestPnl + 1e-9 || (Math.abs(pnl - bestPnl) <= 1e-9 && openClips[j]!.pos.openedAt < openClips[bestIdx]!.pos.openedAt)) {
+                      bestIdx = j;
+                      bestPnl = pnl;
+                    }
+                  }
+                  const target = openClips[bestIdx]!;
+                  recordAdaptiveClose(bestIdx, 'rolling_unwind', closeSpread(sample, target.pos) ?? confirmed.spread);
+                  rolledOutThisTick = true;
                 }
-                const target = openClips[bestIdx]!;
-                recordAdaptiveClose(bestIdx, 'rolling_unwind', closeSpread(sample, target.pos) ?? confirmed.spread);
-                rolledOutThisTick = true;
               }
             }
           }
         }
-        if (rolling && !closedThisTick && !rolledOutThisTick && revertCandidates.length > 0 && sample.t - lastRollingCloseAt >= adaptive.clipCooldownSec * 1_000) {
+        if (rolling && !l2Band && !closedThisTick && !rolledOutThisTick && revertCandidates.length > 0 && sample.t - lastRollingCloseAt >= adaptive.clipCooldownSec * 1_000) {
           revertCandidates.sort((a, b) => a.openedAt - b.openedAt);
           const pick = revertCandidates[0]!;
           recordAdaptiveClose(pick.idx, 'revert', pick.spreadUsed);
           revertClosedThisTick = true;
         }
-        if (!rolledOutThisTick && !revertClosedThisTick && openClips.length < adaptive.maxClipsPerPair) {
+        if (!rolledOutThisTick && !revertClosedThisTick && (l2Band || openClips.length < adaptive.maxClipsPerPair)) {
           const lastOpenAt = openClips.reduce((max, item) => Math.max(max, item.pos.openedAt), -Infinity);
           const clipSpacingOk = openClips.length === 0 || sample.t - lastOpenAt >= adaptive.clipCooldownSec * 1_000;
           if (!cachedAdaptive.ready && baseline) {
@@ -298,7 +401,7 @@ export function runBacktest(symbol: string, kind: AssetKind, samples: Iterable<S
               } else {
                 const econ = openEconomics(confirmed, dirParams, costs, confirmed.spread.varSource === 'token' ? openDec : undefined);
                 const l2Econ = l2Band ? { costBps: econ.costBps, expectedNetBps: Math.max(settings.minNetBps, confirmed.deviation - (fees ? 2 * (fees.aFeeBps + fees.bFeeBps) : 0)) } : econ;
-                reason = openBlocker(sample, dirParams, { ...settings, maxOpenPositions: Math.max(settings.maxOpenPositions, adaptive.maxClipsPerPair), maxTotalNotionalUsd: Math.max(settings.maxTotalNotionalUsd, adaptive.maxPairNotionalUsd) }, {
+                reason = openBlocker(sample, dirParams, { ...settings, maxOpenPositions: l2Band ? Number.MAX_SAFE_INTEGER : Math.max(settings.maxOpenPositions, adaptive.maxClipsPerPair), maxTotalNotionalUsd: Math.max(settings.maxTotalNotionalUsd, adaptive.maxPairNotionalUsd) }, {
                   openPositions: openClips.length, openNotionalUsd: usedNotional, dailyNetUsd: dayNet, cooldownUntil, eligible: true, feeUnknown: !fees, fallbackBaseline: l2Band ? false : baseline.fallback,
                   ...l2Econ,
                 });

@@ -116,6 +116,8 @@ export interface ArbVisibleFields {
   showLegacyInventory: boolean;
   /** 是否在高级区展示顺序开仓对冲模式选择器（仅 l2_band + sequential）。 */
   showL2HedgeMode: boolean;
+  /** 是否在主区守卫开关行展示发包前二次实时价差保护（仅 l2_band）。 */
+  showL2PreSendGuard: boolean;
 }
 
 const FIELD_BY_KEY = new Map<ArbNumberKey, ArbNumberField>(ARB_NUMBER_FIELDS.map(field => [field.key, field]));
@@ -130,6 +132,7 @@ export function arbVisibleFields(
   const isL2 = state.profile === 'l2_band';
   const usesWideSeqIoc = isL2 && (state.l2HedgeMode ?? 'wide_ioc') === 'wide_ioc';
   const hideIoc = state.openMode === 'sequential' && !usesWideSeqIoc && !hasArbErrorsIn(errMap, ARB_IOC_ONLY_KEYS);
+  const hideMaxClips = isL2 && !errMap.maxClipsPerPair;
   const showGuardian = state.guardianEnabled || hasArbErrorsIn(errMap, ARB_GUARDIAN_KEYS);
   const primaryKeys: ArbNumberKey[] = isL2
     ? [...ARB_PRIMARY_BASE_KEYS, ...ARB_PRIMARY_BAND_KEYS]
@@ -137,7 +140,9 @@ export function arbVisibleFields(
   const l2TuningKeys: ArbNumberKey[] = isL2
     ? [...ARB_L2_TUNING_KEYS]
     : [...ARB_PRIMARY_BAND_KEYS, ...ARB_L2_TUNING_KEYS].filter(key => Boolean(errMap[key]));
-  const executionKeys = ARB_EXEC_KEYS.filter(key => !hideIoc || !ARB_IOC_ONLY_KEYS.includes(key));
+  const executionKeys = ARB_EXEC_KEYS.filter(key =>
+    (!hideIoc || !ARB_IOC_ONLY_KEYS.includes(key))
+    && (!hideMaxClips || key !== 'maxClipsPerPair'));
   const guardianKeys = showGuardian ? [...ARB_GUARDIAN_KEYS] : [];
   const legacyKeys = isL2
     ? ARB_LEGACY_KEYS.filter(key => Boolean(errMap[key]))
@@ -150,6 +155,7 @@ export function arbVisibleFields(
     legacy: pickFields(legacyKeys),
     showLegacyInventory: !isL2,
     showL2HedgeMode: isL2 && state.openMode === 'sequential',
+    showL2PreSendGuard: isL2,
   };
 }
 
@@ -182,7 +188,7 @@ export function arbLimitConflicts(
   if (clipUsd !== null && clipUsd > limits.perTradeUsd) {
     out.clipUsd = `受实盘单笔硬上限 ${limits.perTradeUsd} 美元截断，实际按 ${limits.perTradeUsd} 美元开仓`;
   }
-  const maxClips = parseFiniteNumber(form.maxClipsPerPair);
+  const maxClips = form.profile === 'l2_band' ? null : parseFiniteNumber(form.maxClipsPerPair);
   if (limits.maxOpen !== undefined && maxClips !== null && maxClips > limits.maxOpen) {
     out.maxClipsPerPair = `受实盘同时持仓上限 ${limits.maxOpen} 笔截断，实际最多同时持 ${limits.maxOpen} 笔`;
   }
@@ -202,6 +208,7 @@ export type ArbConfigForm = {
   profile: ArbProfile;
   inventoryMode: ArbInventoryMode;
   l2HedgeMode: ArbL2HedgeMode;
+  l2PreSendGuard: boolean;
   requireGrowthMode: boolean;
   guardianEnabled: boolean;
 } & Record<ArbNumberKey, string>;
@@ -313,6 +320,7 @@ export function applyKuangeIoXyzPreset(form: ArbConfigForm, tier: KuangeScaleTie
     inventoryMode: 'rolling',
     openMode: 'sequential',
     l2HedgeMode: 'wide_ioc',
+    l2PreSendGuard: true,
     requireGrowthMode: true,
     clipUsd: String(spec.clipUsd),
     maxPairNotionalUsd: String(spec.maxPairNotionalUsd),
@@ -460,6 +468,7 @@ export function arbConfigForm(config: ArbConfig): ArbConfigForm {
     profile,
     inventoryMode: profile === 'l2_band' ? 'rolling' : (config.inventoryMode ?? 'discrete'),
     l2HedgeMode: config.l2HedgeMode ?? (profile === 'l2_band' ? 'wide_ioc' : 'economic'),
+    l2PreSendGuard: config.l2PreSendGuard !== false,
     requireGrowthMode: config.requireGrowthMode,
     guardianEnabled: config.guardianEnabled === true,
   } as ArbConfigForm;
@@ -475,6 +484,7 @@ const arbFormKey = (form: ArbConfigForm): string => JSON.stringify([
   form.profile,
   form.inventoryMode,
   form.l2HedgeMode,
+  form.l2PreSendGuard,
   form.requireGrowthMode,
   form.guardianEnabled,
   ARB_NUMBER_FIELDS.map(field => normalizeFormValue(form[field.key])),
@@ -522,6 +532,7 @@ export function parseArbConfigForm(form: ArbConfigForm): Parsed<ArbTuningPayload
     profile: form.profile,
     inventoryMode: form.profile === 'l2_band' ? 'rolling' : form.inventoryMode,
     l2HedgeMode: form.l2HedgeMode,
+    l2PreSendGuard: form.l2PreSendGuard,
     requireGrowthMode: form.requireGrowthMode,
     guardianEnabled: form.guardianEnabled,
   } as ArbTuningPayload;

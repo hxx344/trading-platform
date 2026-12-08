@@ -127,11 +127,12 @@ test('adaptive arb L089 dirty draft guard and candidate helpers', () => {
   const l2Main = arbVisibleFields({ profile: 'l2_band', openMode: 'parallel_ioc', guardianEnabled: false, l2HedgeMode: 'wide_ioc' });
   assert.deepEqual(l2Main.primary.map(f => f.key), ['clipUsd', 'maxPairNotionalUsd', 'l2UpperBps', 'l2LowerBps']);
   assert.deepEqual(l2Main.l2Tuning.map(f => f.key), ['l2TakeFraction', 'l2MinOrderUsd', 'l2InvFloorFrac', 'l2InvScaleBps']);
-  assert.deepEqual(l2Main.execution.map(f => f.key), ['maxClipsPerPair', 'clipCooldownSec', 'minIocSlippageBps', 'maxIocSlippageBps']);
+  assert.deepEqual(l2Main.execution.map(f => f.key), ['clipCooldownSec', 'minIocSlippageBps', 'maxIocSlippageBps']);
   assert.equal(l2Main.guardian.length, 0, '守卫未开启时隐藏 3 项保证金阈值');
   assert.equal(l2Main.legacy.length, 0, 'l2_band 下隐藏全部 8 项旧版数值参数');
   assert.equal(l2Main.showLegacyInventory, false);
   assert.equal(l2Main.showL2HedgeMode, false, '并发模式下不展示顺序对冲选项');
+  assert.equal(l2Main.showL2PreSendGuard, true);
 
   const l2SeqWide = arbVisibleFields({ profile: 'l2_band', openMode: 'sequential', guardianEnabled: true, l2HedgeMode: 'wide_ioc' });
   assert.equal(l2SeqWide.showL2HedgeMode, true, '顺序模式下展示对冲策略选项');
@@ -156,6 +157,7 @@ test('adaptive arb L089 dirty draft guard and candidate helpers', () => {
   assert.equal(legacyParallel.legacy.length, ARB_LEGACY_KEYS.length);
   assert.equal(legacyParallel.showLegacyInventory, true);
   assert.equal(legacyParallel.showL2HedgeMode, false);
+  assert.equal(legacyParallel.showL2PreSendGuard, false);
 
   const legacySeq = arbVisibleFields({ profile: 'standard', openMode: 'sequential', guardianEnabled: false });
   assert.equal(legacySeq.execution.some(f => f.key === 'minIocSlippageBps' || f.key === 'maxIocSlippageBps'), false);
@@ -336,4 +338,25 @@ test('adaptive arb L089 dirty draft guard and candidate helpers', () => {
   assert.equal(arbMinOrderFloorUsd(10, 10, { profile: 'l2_band', l2MinOrderUsd: 10 }), 12);
   assert.equal(arbMinOrderFloorUsd(10, 10, { profile: 'l2_band', l2MinOrderUsd: 25 }), 25);
   assert.equal(arbMinOrderFloorUsd(10, 10, { profile: 'standard', l2MinOrderUsd: 10 }), 15);
+
+  // 第 69 节：l2PreSendGuard 开关透传与脏值校验、l2_band 隐藏 maxClipsPerPair 及其限额冲突
+  assert.equal(kuangeForm.l2PreSendGuard, true);
+  const toggledForm = { ...kuangeForm, l2PreSendGuard: false };
+  assert.equal(sameArbForm(kuangeForm, toggledForm), false, 'l2PreSendGuard 切换应触发脏检测');
+  const parsedToggled = parseArbConfigForm(toggledForm);
+  assert.equal(parsedToggled.ok, true);
+  if (parsedToggled.ok) assert.equal(parsedToggled.value.l2PreSendGuard, false);
+  const restoredOffForm = arbConfigForm({ ...DEFAULT_ARB_CONFIG, profile: 'l2_band', l2PreSendGuard: false });
+  assert.equal(restoredOffForm.l2PreSendGuard, false);
+
+  const l2BandVisible = arbVisibleFields({ profile: 'l2_band', openMode: 'parallel_ioc', guardianEnabled: false, l2HedgeMode: 'wide_ioc' });
+  assert.equal(l2BandVisible.execution.some(f => f.key === 'maxClipsPerPair'), false, 'l2_band 下隐藏 maxClipsPerPair 字段');
+  assert.equal(l2BandVisible.showL2PreSendGuard, true);
+  const l2BandErrVisible = arbVisibleFields({ profile: 'l2_band', openMode: 'parallel_ioc', guardianEnabled: false, l2HedgeMode: 'wide_ioc' }, { maxClipsPerPair: '切片数须为整数' });
+  assert.equal(l2BandErrVisible.execution.some(f => f.key === 'maxClipsPerPair'), true, '有报错时保留 maxClipsPerPair 便于修正');
+  const l2BandConflicts = arbLimitConflicts(
+    { openMode: 'parallel_ioc', profile: 'l2_band', clipUsd: '300', maxClipsPerPair: '8', maxIocSlippageBps: '50' },
+    { perTradeUsd: 500, maxOpen: 1, slippageBps: 60 },
+  );
+  assert.equal(l2BandConflicts.maxClipsPerPair, undefined, 'l2_band 下不因 maxClipsPerPair > liveMaxOpen 报冲突');
 });

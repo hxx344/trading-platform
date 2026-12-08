@@ -396,6 +396,8 @@ function PositionsPanel({ view, onChanged }: { view: LiveView; onChanged: () => 
         <td><Badge tone={STATE_TONE[position.state]}>{STATE_TEXT[position.state]}</Badge>
           {position.openMode === 'parallel_ioc' ? <Badge tone="info">并发 IOC</Badge> : null}
           {position.strategy?.arb ? <Badge>自适应</Badge> : null}
+          {position.l2NetExec ? <Badge tone="info">{position.l2NetExec.mode === 'cross_zero_flip' ? '一枪跨零翻仓中' : '跨片平仓中'}</Badge> : null}
+          {position.closingBy ? <Badge tone="warn">协调锁定中</Badge> : null}
           {[position.pending, position.pendingB].map(order => order && <small key={order.clientId}>{position[order.leg].venue} · {position[order.leg].symbol} · 订单 {order.clientId}</small>)}
           {position.state === 'stuck' && [position.a, position.b].map(leg => <small key={leg.venue}>{leg.venue} · 原账户指纹 {leg.accountHash ?? '旧记录未保存'}</small>)}
           {position.note ? <small className="vl-live-note">{position.note}</small> : null}</td>

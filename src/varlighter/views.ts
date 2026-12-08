@@ -252,6 +252,8 @@ export interface LivePositionMark {
   entryBaseline: number | null; baseline: number | null; deviation: number | null;
   /** 这笔仓的平仓规则：当前有效出场偏离（含自适应演化与持有时间衰减）、开仓时记录的基础出场偏离（可选）、止损（基点）、最长持有（分钟）。 */
   exitBps: number; baseExitBps?: number; stopBps: number; maxHoldMinutes: number;
+  /** l2_band 纯双轨常规持仓标记（不触发中轴回归/止损/超时，仅由对侧轨道减仓/翻仓）。 */
+  dualRail?: boolean;
 }
 /** 有成交的已结束实盘持仓的分组汇总的一行：key 是配对键、UTC 日期（YYYY-MM-DD）或平仓原因。 */
 export interface LiveBreakdownRow { key: string; trades: number; wins: number; netUsd: number }

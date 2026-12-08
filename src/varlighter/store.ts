@@ -438,6 +438,7 @@ export function openVarLighterStore(file: string) {
   const netSince = db.prepare('SELECT COALESCE(SUM(net_usd), 0) AS net FROM leg_trades WHERE closed_at >= ?');
   // 实盘（docs/dexspread.md 第 13 节）：新表，旧版本不读不写。未结束与已结束的实盘持仓都在这张表里，清空模拟盘不动它。
   const upsertLive = db.prepare('INSERT INTO live_positions(id, symbol, state, opened_at, closed_at, net_usd, json) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET state = excluded.state, closed_at = excluded.closed_at, net_usd = excluded.net_usd, json = excluded.json');
+  const deleteLiveStmt = db.prepare('DELETE FROM live_positions WHERE id = ?');
   const liveActive = db.prepare("SELECT json FROM live_positions WHERE state <> 'closed' ORDER BY opened_at");
   const liveStatus = db.prepare('SELECT state FROM live_positions WHERE id = ?');
   const liveClosed = db.prepare("SELECT json FROM live_positions WHERE state = 'closed' ORDER BY closed_at DESC LIMIT ?");
@@ -1006,6 +1007,9 @@ export function openVarLighterStore(file: string) {
     saveLive(position: LivePosition): void {
       durableTransaction(() => { upsertLive.run(position.id, position.symbol, position.state, position.openedAt, position.closedAt, position.netUsd, JSON.stringify(position)); });
       if (position.state === 'closed') closedLiveRev++;
+    },
+    deleteLive(id: string): void {
+      durableTransaction(() => { deleteLiveStmt.run(id); });
     },
     saveLiveState(key: string, value: unknown, at: number): void { durableTransaction(() => { writeState.run(key, JSON.stringify(value), at); }); },
     saveLiveIntent(runtimeKey: string, runtimeValue: unknown, position: LivePosition, at: number): void {

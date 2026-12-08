@@ -1068,8 +1068,8 @@ test('R3 回测：P1-1 l2_band 切片不足/confirmOpen 拒绝不崩溃，P2-4 2
     if (weekend && step === 2) {
       // 无 decisionAt 样本触发 NO_QUOTE_TIME 字符串分支
       samples.push({ ...base, decisionAt: null });
-    } else if (weekend && step === 3) {
-      // 再制造一根 aMid=180.25 但缺 decisionAt 的开仓候选，稳定触发 confirmOpen 字符串分支
+    } else if (weekend && step === 6) {
+      // step=5 对侧双轨平清后，step=6 再制造 aMid=180.25 但缺 decisionAt 的开仓候选，稳定触发 confirmOpen 字符串分支
       samples.push({ ...sampleAt(t, 180.25, 180, regime), decisionAt: null });
     } else {
       samples.push(base);

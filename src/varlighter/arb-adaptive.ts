@@ -47,6 +47,8 @@ export interface ArbConfig {
   l2UpperBps?: number | null;
   l2LowerBps?: number | null;
   l2HedgeMode?: ArbL2HedgeMode;
+  /** l2_band 档位发包前二次实时价差保护开关（默认 true；关闭时跳过 liveSpreadProblem 复算，仍保留 quoteProblem/限价/growth/余额/MarginGuardian 校验）。 */
+  l2PreSendGuard?: boolean;
 }
 
 export const DEFAULT_ARB_CONFIG: ArbConfig = {
@@ -81,6 +83,7 @@ export const DEFAULT_ARB_CONFIG: ArbConfig = {
   l2UpperBps: null,
   l2LowerBps: null,
   l2HedgeMode: 'wide_ioc',
+  l2PreSendGuard: true,
 };
 
 export const ARB_CONFIG_RANGES = {
@@ -120,6 +123,7 @@ const L2_ONLY_KEYS: ReadonlyArray<keyof ArbConfig> = [
   'l2UpperBps',
   'l2LowerBps',
   'l2HedgeMode',
+  'l2PreSendGuard',
 ];
 export const ARB_MAX_PAIRS = 50;
 const isObject = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -150,6 +154,7 @@ export function readArbConfig(value: unknown, base: ArbConfig = DEFAULT_ARB_CONF
     l2UpperBps: base.l2UpperBps ?? DEFAULT_ARB_CONFIG.l2UpperBps,
     l2LowerBps: base.l2LowerBps ?? DEFAULT_ARB_CONFIG.l2LowerBps,
     l2HedgeMode: base.l2HedgeMode ?? DEFAULT_ARB_CONFIG.l2HedgeMode,
+    l2PreSendGuard: base.l2PreSendGuard ?? DEFAULT_ARB_CONFIG.l2PreSendGuard,
   };
   if ('enabled' in value) {
     if (typeof value.enabled !== 'boolean') return fail('自适应套利开关须为布尔值');
@@ -184,6 +189,10 @@ export function readArbConfig(value: unknown, base: ArbConfig = DEFAULT_ARB_CONF
     next.l2HedgeMode = value.l2HedgeMode as ArbL2HedgeMode;
   } else if ('profile' in value && next.profile === 'l2_band' && base.profile !== 'l2_band') {
     next.l2HedgeMode = 'wide_ioc';
+  }
+  if ('l2PreSendGuard' in value) {
+    if (typeof value.l2PreSendGuard !== 'boolean') return fail('发包前二次价差保护开关须为布尔值');
+    next.l2PreSendGuard = value.l2PreSendGuard;
   }
   if ('guardianEnabled' in value) {
     if (typeof value.guardianEnabled !== 'boolean') return fail('保证金守卫开关须为布尔值');
@@ -222,12 +231,19 @@ export function readArbConfig(value: unknown, base: ArbConfig = DEFAULT_ARB_CONF
   return next;
 }
 
-/** 序列化持久化配置：非 l2_band 档位剥离 L2 扩展键，确保切回 standard/thin_edge 后可直接回滚到 v0.224.1（fcc191bb）读取。 */
+/** 序列化持久化配置：非 l2_band 档位剥离全部 L2 扩展键（可回滚 v0.224.1）；l2_band 且 l2PreSendGuard 为默认值 true 时省略该键（可无损回滚 v0.226.0）。 */
 export function persistableArbConfig(config: ArbConfig): ArbConfig {
-  if ((config.profile ?? 'standard') === 'l2_band') return config;
-  const out = { ...config, pairs: [...config.pairs] } as ArbConfig & Record<string, unknown>;
-  for (const key of L2_ONLY_KEYS) delete out[key];
-  return out;
+  if ((config.profile ?? 'standard') !== 'l2_band') {
+    const out = { ...config, pairs: [...config.pairs] } as ArbConfig & Record<string, unknown>;
+    for (const key of L2_ONLY_KEYS) delete out[key];
+    return out;
+  }
+  if (config.l2PreSendGuard !== false) {
+    const out = { ...config, pairs: [...config.pairs] } as ArbConfig & Record<string, unknown>;
+    delete out.l2PreSendGuard;
+    return out;
+  }
+  return config;
 }
 
 /**

@@ -120,6 +120,7 @@
   "test/dex-hyperliquid.test.ts": 101,
   "test/dex-keys.test.ts": 561,
   "test/dex-l2-arb.test.ts": 1777,
+  "test/dex-l2-net-flip.test.ts": 2840,
   "test/dex-lead.test.ts": 957,
   "test/dex-lighter-signer.test.ts": 310,
   "test/dex-live.test.ts": 7500,

@@ -2722,7 +2722,7 @@ DEX 页面发送策略设置、配对策略切换、双腿实盘与单边剥头�
    - `checkFillOnBook` 引入 `seenSameSideAtPx` 追踪（仅当实盘同侧曾到达/优于挂价后再被扫穿才判 `levelEatenThrough` 成交，防止点差内侧虚拟挂单首 tick 误成），并将队列消耗边界由严格 `>` 修正为 `>=`（`queueAheadSz === 0` 需先触价 `touched`）。
 - **回滚说明**：降级回 `v0.220.0` 时，旧版 `loadMakerConfig` 严格校验未知键，若某配对在 `v0.221.0` 开启并保存了 `adaptive` 字段，旧版会安全将该配对重置为 `DEFAULT_MAKER_PAIR`（`enabled: false`，停发新单，不损坏数据库）；本版已同步补齐 `readMakerPairParamsSafe` 过滤已知键，保障后续升级/回滚平滑兼容。
 
-## 67. 薄边际连续净库存滚动套利、XYZ 独立子账户与跨所保证金守卫（R3，定案，回滚版本 v0.219.6）
+## 67. 薄边际连续净库存滚动套利、XYZ 独立子账户与跨所保证金守卫（R3，已验收，回滚版本 v0.221.0）
 
 基于对 Atoma RWA 实盘（5 个月 3,382 小时链上净值 + Hyperliquid 主/子账户全量成交与 Lighter 对照分析）的复盘，将「低成本跨所 RWA 薄边际均值回归（阶段 1）」与「连续净库存滚动、`xyz` 独立 Hyperliquid 子账户隔离、跨所保证金率自动减仓 Guardian（阶段 2）」整体纳入 `dexspread` 自适应套利体系。
 
@@ -2789,9 +2789,9 @@ DEX 页面发送策略设置、配对策略切换、双腿实盘与单边剥头�
   - `xyz` 子账户归属核验不符或与主 `entropy` 同址：录入凭据与下单前均 fail-closed 拒发，绝不误发到错误账户。
   - Guardian 账户快照过期/查询失败：fail-closed 暂停该场所新开仓并报警，但绝不凭陈旧快照盲平仓；单笔减仓失败受 `MAX_CLOSE_TRIES` 有界约束并转告警，不陷入死循环。
   - `rolling` 模式下某片处于 `closing`/未决态时，同配对禁止新开仓；进程重启后所有活跃切片按原有 `LivePosition` 持久化记录正常恢复对账。
-- **回滚（回滚版本 `v0.219.6`，`6253e5a0`）**：
+- **回滚（回滚版本 `v0.221.0`，`454bee40`）**：
   - 不改 SQLite 表结构、`config.json` 与已有状态键兼容格式（`arbConfig` 新增字段均可选且有默认值）。
-  - **带 `xyz` 独立凭据时的回滚前置（同第 51 节）**：回滚到 `v0.219.6` 前须先平清全部 `xyz` 实盘持仓并在实盘准备页移除 `xyz` 独立凭据（旧版 `parseLiveKeys` 严格拒绝未知键 `xyz`；若未配置 `xyz` 独立凭据或已移除，可直接无损回滚）。
+  - **带 `xyz` 独立凭据时的回滚前置（同第 51 节）**：回滚到 `v0.221.0` 前须先平清全部 `xyz` 实盘持仓并在实盘准备页移除 `xyz` 独立凭据（旧版 `parseLiveKeys` 严格拒绝未知键 `xyz`；若未配置 `xyz` 独立凭据或已移除，可直接无损回滚）。
 
 ### 67.4 本次不做（登记）
 
@@ -2818,5 +2818,8 @@ DEX 页面发送策略设置、配对策略切换、双腿实盘与单边剥头�
   - `thin_edge` 档位下，入场统计目标按 `0.5 × deviation90 + 0.5 × sigma - cost / 2` 与 `1.2 × sigma` 温和取优（仍严格受 `minEntryBps`、`costFloorBps` 与 `requireGrowthMode` 约束），持仓上限为 `clamp(ceil(8 × halfLifeMin), 60, 2880)` 分钟（默认回落 480 分钟，最高 48 小时；`standard` 为 60–720 分钟）。
   - `inventoryMode === 'rolling'` 在实盘引擎（`engine.ts`）与因果回测（`backtest.ts`）中均保证「紧急 `stop` / `timeout`（立即免冷却全平） > 反向入场信号 `rolling_unwind`（`confirmOpen` 使用 `decisionAt: sample.decisionAt ?? time`，按 `clipCooldownSec` 节拍逐片减仓至归零再跨零翻边） > 常规 `revert`（按 `clipCooldownSec` 逐片分拍平仓）」。
 - **`xyz` 独立账户同步扩展**：除交易引擎与凭据存储外，同步补全了只读密钥规划（[keys.ts](../src/dex/keys.ts)、[keys-setup.ts](../src/dex/keys-setup.ts)）及资产账本同址/已连 HL 钱包双去重（[dex-spread.ts](../src/asset/dex-spread.ts)、[sync.ts](../src/asset/sync.ts)、[asset-dex-spread.test.ts](../test/asset-dex-spread.test.ts)），并在 `scripts/test-durations.json` 登记两份新增单测。
-- **验证与交接状态**：`pnpm check`、`pnpm build:web` 及 67.5 所列全部前后端定向单测已在 Windows 本机通过；`scripts/dev-varlighter.ts` 启动后的 `1280×800` / `390×844` 实机浏览器走查与 R3 独立审查留待主会话验收阶段统一执行。
+- **独立验收、R3 审查与验证边界**：
+  - 独立 R3 双轨审查（首轮高深度 `pro` 发现 1 P0 / 8 P1 / 7 P2 全部修复并补齐回归测试 → 二轮轻量 `flash` 增量复审 0 P0 / 0 P1 / 0 P2 通过）已登记在 [2026-12-08-dexspread-rolling-xyz-guardian.md](reviews/2026-12-08-dexspread-rolling-xyz-guardian.md)。
+  - 浏览器实机验收在 `scripts/dev-varlighter.ts`（`127.0.0.1:4749`）覆盖 `1280×800` 与 `390×844` 全部受影响页签（`arb` / `ready` / `accounts`），确认表单拦截、配置持久化、0 控制台/页面/CSP 错误及无横向溢出。
+  - 变基到 `origin/main`（`454bee40`）后复跑 `pnpm check`、`pnpm build:web` 及 12 个后端测试文件 + 2 个前端单测文件全部通过；Windows 跳过的 Linux 平台行为与全量回归交由主线 GitHub Actions CI 验证。
 

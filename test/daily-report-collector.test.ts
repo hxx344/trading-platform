@@ -936,3 +936,213 @@ test('日报专项修复边界：永续停止与单所停滞不误报 all_live�
   assert.equal(legacyCard.includes('已登记资金流 0.00'), false, '缺少 cashFlowStatus 的历史记录不得误显示已登记资金流 0.00');
   assert.equal(legacyCard.includes('已知资金流'), false, '缺少 cashFlowStatus 且 knownCashFlowUsd 为空时卡片不输出已知资金流');
 });
+
+test('日报持仓与日志二期修复：跨所多空对冲全量归并防截断、伴随升级的 DEX/行情重启与启动报价过期折叠、依赖瞬断分级', async () => {
+  const makeBase = (overrides: Partial<Parameters<typeof buildDailyReportCollectors>[0]>) => buildDailyReportCollectors({
+    host: async () => ({ cpu: { usagePercent: 12 }, memory: { usedPercent: 40 }, disks: [], process: { rssBytes: 1e8, loopDelayMs: { p99: 4 } }, connections: [] }),
+    status: () => ({ health: { startedAt: NOW - 600_000, walBytes: 2048, loops: [] }, dependencies: { incidents: [] }, feishu: { pending: 0, failed: 0, lastError: null } }),
+    ...overrides,
+  });
+
+  // 1) Binance 有 12 个仓位，TSLAUSDT 空 50 排在第 12 位；Variational TSLA 多 50 排在第 1 位 -> 全量归并识别为已对冲，不被 top-8 截断遗漏
+  //    同时 BTCUSDT 空 2.2 保留 quantity 供期权对冲分析，且名义价值偏差 >15% 的同名标的不得误判为已对冲
+  const fillerPositions = Array.from({ length: 10 }, (_, idx) => ({
+    symbol: `FILL${idx}USDT`,
+    side: 'long',
+    quantity: '10',
+    quantityUnit: `FILL${idx}`,
+    notional: String(500 + idx * 10),
+    unrealizedPnl: '1',
+    notionalCurrency: 'USDT',
+    pnlCurrency: 'USDT',
+  }));
+  const col = await collectDailyReportContext(makeBase({
+    asset: {
+      state: async () => ({ imported: true, snapshots: { count: 2, first: '2026-12-07', last: '2026-12-08', archived: 0 } }),
+      ledger: async () => ({ imported: true, summary: { valuation: { total: 100_000, missingValues: 0, partial: false }, measures: { held: 100_000, withdrawn: 0, adjusted: 100_000, recorded: 0 } } }),
+      dailyChanges: async () => ({ imported: true, today: '2026-12-08', days: [] }),
+      positions: async () => ({
+        exchanges: [
+          {
+            id: 'binance',
+            name: 'Binance',
+            accounts: [{
+              configured: true,
+              scopes: [
+                {
+                  id: 'pm-um',
+                  label: 'Portfolio Margin · USDⓈ-M',
+                  status: 'live',
+                  positions: [
+                    ...fillerPositions,
+                    { symbol: 'BTCUSDT', side: 'short', quantity: '2.2', quantityUnit: 'BTC', contractSize: '1', notional: '104187.6', unrealizedPnl: '1483.81', notionalCurrency: 'USDT', pnlCurrency: 'USDT' },
+                    { symbol: 'TSLAUSDT', side: 'short', quantity: '50.0', quantityUnit: 'TSLA', contractSize: '1', notional: '18047.88', unrealizedPnl: '2968.82', notionalCurrency: 'USDT', pnlCurrency: 'USDT' },
+                    { symbol: 'MISMATCHUSDT', side: 'short', quantity: '10', quantityUnit: 'MISMATCH', contractSize: '1', notional: '1000', unrealizedPnl: '0', notionalCurrency: 'USDT', pnlCurrency: 'USDT' },
+                    { symbol: 'NONOTIONALUSDT', side: 'short', quantity: '5', quantityUnit: 'NONOTIONAL', contractSize: '1', notional: null, unrealizedPnl: '0', notionalCurrency: 'USDT', pnlCurrency: 'USDT' },
+                    { symbol: 'XRPUSDT', side: 'long', quantity: '100', quantityUnit: 'XRP', contractSize: '1', notional: '100', unrealizedPnl: '0', notionalCurrency: 'USDT', pnlCurrency: 'USDT' },
+                  ],
+                },
+                {
+                  id: 'pm-cm',
+                  label: 'Portfolio Margin · COIN-M（张数）',
+                  status: 'live',
+                  positions: [
+                    { symbol: 'XRPUSD_PERP', side: 'short', quantity: '100', quantityUnit: '张（10 USD/张）', contractSize: '10', notional: '100', unrealizedPnl: '0', notionalCurrency: 'USD', pnlCurrency: 'XRP' },
+                  ],
+                },
+                {
+                  id: 'options',
+                  label: '期权',
+                  status: 'live',
+                  positions: [
+                    { symbol: 'BTC-261211-52000-P', side: 'short', quantity: '1.00', quantityUnit: 'contracts', notional: null, unrealizedPnl: '-3658.45', pnlCurrency: 'USDT' },
+                  ],
+                },
+              ],
+            }],
+          },
+          {
+            id: 'variational',
+            name: 'Variational',
+            accounts: [{
+              configured: true,
+              scopes: [{
+                id: 'portfolio',
+                label: 'Omni 永续合约',
+                status: 'live',
+                positions: [
+                  { symbol: 'TSLA', side: 'long', quantity: '50', quantityUnit: 'TSLA', contractSize: '1', notional: '18041.05', unrealizedPnl: '-2960.90', notionalCurrency: 'USDC', pnlCurrency: 'USDC' },
+                  { symbol: 'MISMATCH', side: 'long', quantity: '10', quantityUnit: 'MISMATCH', contractSize: '1', notional: '5000', unrealizedPnl: '0', notionalCurrency: 'USDC', pnlCurrency: 'USDC' },
+                  { symbol: 'NONOTIONAL', side: 'long', quantity: '5', quantityUnit: 'NONOTIONAL', contractSize: '1', notional: '500', unrealizedPnl: '0', notionalCurrency: 'USDC', pnlCurrency: 'USDC' },
+                ],
+              }],
+            }],
+          },
+        ],
+      }),
+    },
+    problemLogs: () => ({
+      items: [
+        // 常规升级启停 + 100ms 启动报价过期 + 11s DEX 重启 -> 全部折叠
+        { at: NOW - 1_000_000, text: '告警：【服务停止】收到停止信号，正常退出' },
+        { at: NOW - 990_000, text: '告警：【服务启动】ASTER 保证金平衡与 ADL' },
+        { at: NOW - 989_900, text: '海力士告警：实时报价已过期，暂停阈值判断，下一轮自动重试' },
+        { at: NOW - 979_000, text: '告警：【DEX 价差服务已重启】DEX 价差进程（trading-platform-dex）换了新实例' },
+        // 运行期独立的 DEX 重启与报价过期（远离任何正常启停） -> 必须严格保留
+        { at: NOW - 300_000, text: '告警：【DEX 价差服务已重启】DEX 价差进程（trading-platform-dex）换了新实例' },
+        { at: NOW - 200_000, text: '原油告警：实时报价已过期，暂停阈值判断，下一轮自动重试' },
+      ],
+    }),
+    dependencyHistory: () => ({
+      available: true,
+      items: [
+        { id: '1', title: '行情服务不可用', state: 'recovered', alerted: false },
+        { id: '2', title: '页面控制面不可用', state: 'recovered', alerted: false },
+        { id: '3', title: '永续行情断流', state: 'recovered', alerted: true },
+        { id: '4', title: 'DEX 重启中断未明', state: 'unknown', alerted: false },
+      ],
+    }),
+  }), { includeNews: false, includeOpportunities: false, now: NOW, signal: new AbortController().signal });
+
+  const posSummary = col.payload.assetPositions as {
+    crossVenueHedged?: { asset: string; netQty: number; netPnlUsd: number; legs: string }[];
+    exchanges: { exchange: string; scopes: { scope: string; topPositions: { symbol: string; quantity?: number; hedgedCrossVenue?: boolean }[] }[] }[];
+  };
+  assert.equal(posSummary.crossVenueHedged?.length, 1, '仅名义价值对齐且同为 1x 币本位线性的 TSLA 归入已对冲，MISMATCH / 缺失 notional / COIN-M 张数均不得误判');
+  assert.equal(posSummary.crossVenueHedged![0]!.asset, 'TSLA');
+  assert.equal(posSummary.crossVenueHedged![0]!.netQty, 0);
+  assert.equal(posSummary.crossVenueHedged![0]!.netPnlUsd, 7.92);
+  assert.ok(posSummary.crossVenueHedged![0]!.legs.includes('Binance short 50') && posSummary.crossVenueHedged![0]!.legs.includes('Variational long 50'));
+  const binancePm = posSummary.exchanges.find(e => e.exchange === 'Binance')!.scopes[0]!;
+  const btcRow = binancePm.topPositions.find(p => p.symbol === 'BTCUSDT');
+  assert.equal(btcRow?.quantity, 2.2, '未对冲高价值 BTCUSDT 排在前列并保留数量');
+  const varScope = posSummary.exchanges.find(e => e.exchange === 'Variational')!.scopes[0]!;
+  assert.equal(varScope.topPositions.find(p => p.symbol === 'TSLA')?.hedgedCrossVenue, true);
+
+  // 2) 伴随升级的 4 条全部折叠，独立 DEX 重启与运行期报价过期严格保留
+  assert.equal(col.facts.problemLogCount24h, 2);
+  assert.equal((col.payload.system as { suppressedLifecycleLogs24h?: number }).suppressedLifecycleLogs24h, 4);
+  assert.ok(col.payload.problemLogs.some(l => l.text.includes('DEX 价差服务已重启')));
+  assert.ok(col.payload.problemLogs.some(l => l.text.includes('原油告警：实时报价已过期')));
+
+  // 3) 依赖历史区分 alerted24h 与 transientRecovered24h，并透传 processStartedAtIso
+  const sys = col.payload.system as {
+    processStartedAtIso?: string;
+    dependencyEvents24h?: { events24h: number; ongoing: number; alerted24h: number; transientRecovered24h?: number; recentTitles: string[] };
+  };
+  assert.equal(typeof sys.processStartedAtIso, 'string');
+  assert.equal(sys.dependencyEvents24h?.events24h, 4);
+  assert.equal(sys.dependencyEvents24h?.ongoing, 0);
+  assert.equal(sys.dependencyEvents24h?.alerted24h, 1);
+  assert.equal(sys.dependencyEvents24h?.transientRecovered24h, 2, 'unknown 状态不得误计入已恢复短暂抖动');
+  assert.deepEqual(sys.dependencyEvents24h?.recentTitles, ['永续行情断流', 'DEX 重启中断未明']);
+
+  // 4) 超大持仓触发 7,500B 预算裁剪时，优先省去冗余对冲单腿并保留 exchanges 与未对冲高风险仓位
+  const manyHedged = Array.from({ length: 18 }, (_, i) => ({
+    sym: `HDG${i}`,
+    qty: '10',
+    notional: String(5000 + i * 100),
+  }));
+  const bigCol = await collectDailyReportContext(makeBase({
+    asset: {
+      state: async () => ({ imported: true, snapshots: { count: 2, first: '2026-12-07', last: '2026-12-08', archived: 0 } }),
+      ledger: async () => ({ imported: true, summary: { valuation: { total: 100_000, missingValues: 0, partial: false }, measures: { held: 100_000, withdrawn: 0, adjusted: 100_000, recorded: 0 } } }),
+      dailyChanges: async () => ({ imported: true, today: '2026-12-08', days: [] }),
+      positions: async () => ({
+        exchanges: [
+          {
+            id: 'binance',
+            name: 'Binance',
+            accounts: [{
+              configured: true,
+              scopes: [
+                {
+                  id: 'pm-um',
+                  label: 'PM',
+                  status: 'live',
+                  positions: [
+                    { symbol: 'BTCUSDT', side: 'short', quantity: '3', quantityUnit: 'BTC', contractSize: '1', notional: '150000', unrealizedPnl: '2000', notionalCurrency: 'USDT', pnlCurrency: 'USDT' },
+                    ...manyHedged.map(h => ({ symbol: `${h.sym}USDT`, side: 'short', quantity: h.qty, quantityUnit: h.sym, contractSize: '1', notional: h.notional, unrealizedPnl: '10', notionalCurrency: 'USDT', pnlCurrency: 'USDT' })),
+                  ],
+                },
+                {
+                  id: 'options',
+                  label: 'Options',
+                  status: 'live',
+                  positions: Array.from({ length: 8 }, (_, i) => ({
+                    symbol: `BTC-261211-${50000 + i * 1000}-P`,
+                    side: 'short',
+                    quantity: '1',
+                    quantityUnit: 'contracts',
+                    notional: null,
+                    unrealizedPnl: String(-1000 - i * 100),
+                    pnlCurrency: 'USDT',
+                  })),
+                },
+              ],
+            }],
+          },
+          {
+            id: 'variational',
+            name: 'Variational',
+            accounts: [{
+              configured: true,
+              scopes: [{
+                id: 'portfolio',
+                label: 'Omni',
+                status: 'live',
+                positions: manyHedged.map(h => ({ symbol: h.sym, side: 'long', quantity: h.qty, quantityUnit: h.sym, contractSize: '1', notional: h.notional, unrealizedPnl: '-9', notionalCurrency: 'USDC', pnlCurrency: 'USDC' })),
+              }],
+            }],
+          },
+        ],
+      }),
+    },
+  }), { includeNews: false, includeOpportunities: false, now: NOW, signal: new AbortController().signal });
+  const bigPos = bigCol.payload.assetPositions as { exchanges?: { exchange: string; scopes: { topPositions: { symbol: string }[] }[] }[] };
+  assert.ok(Array.isArray(bigPos.exchanges) && bigPos.exchanges.length === 2, '超预算时绝不得整段丢弃 exchanges');
+  assert.ok(Buffer.byteLength(JSON.stringify(bigPos), 'utf8') <= 7_500);
+  const bigBinance = bigPos.exchanges!.find(e => e.exchange === 'Binance')!;
+  assert.ok(bigBinance.scopes[0]!.topPositions.some(p => p.symbol === 'BTCUSDT'), '未对冲 BTCUSDT 必须保留');
+  assert.ok(bigBinance.scopes[1]!.topPositions.length > 0, '期权仓位必须保留');
+});

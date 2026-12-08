@@ -312,3 +312,77 @@ test('M50：09:15 之前读不到信号不提示迟到，之后提示一次，�
     assert.equal(late(), 1);
   } finally { await s.engine.close(); s.dispose(); }
 });
+
+test('Bybit 期权公开行情：瞬断重试一次恢复，持续失败附带状态码；单次毛刺不刷问题日志，连续两次才记日志', async () => {
+  // 1) readOptionData: first 502 retried once and succeeds
+  let calls = 0;
+  const okReply = await readOptionData('underlying', undefined, AbortSignal.timeout(2_000), {
+    retryDelayMs: 1,
+    fetchImpl: async () => {
+      calls += 1;
+      if (calls === 1) return new Response('bad gateway', { status: 502 });
+      return new Response(JSON.stringify({ retCode: 0, time: FRIDAY, result: { list: [{ symbol: 'BTCUSDT', indexPrice: '90000' }] } }), { status: 200 });
+    },
+  });
+  assert.equal(calls, 2);
+  assert.equal((okReply.value as { indexPrice: string }).indexPrice, '90000');
+
+  // 2) readOptionData: persistent retCode error surfaces retCode in diagnostic message
+  let failCalls = 0;
+  await assert.rejects(
+    () => readOptionData('underlying', undefined, AbortSignal.timeout(2_000), {
+      retryDelayMs: 1,
+      fetchImpl: async () => {
+        failCalls += 1;
+        return new Response(JSON.stringify({ retCode: 10006, retMsg: 'Too many visits', result: {} }), { status: 200 });
+      },
+    }),
+    /Bybit 期权公开行情暂不可用（retCode 10006）/,
+  );
+  assert.equal(failCalls, 2);
+
+  // 2b) readOptionData: permanent Bybit retCode (e.g. 10001 invalid param, even without `result`) does not retry
+  let permCalls = 0;
+  await assert.rejects(
+    () => readOptionData('underlying', undefined, AbortSignal.timeout(2_000), {
+      retryDelayMs: 1,
+      fetchImpl: async () => {
+        permCalls += 1;
+        return new Response(JSON.stringify({ retCode: 10001, retMsg: 'Param error' }), { status: 200 });
+      },
+    }),
+    /Bybit 期权公开行情暂不可用（retCode 10001）/,
+  );
+  assert.equal(permCalls, 1, '缺少 result 的永久性 retCode 错误不应无效重试');
+
+  // 3) createOptionMarket: single transient failure with cached snapshot does not log; 2nd consecutive failure logs
+  const fake = new FakeOptions(() => FRIDAY);
+  let forceFail = false;
+  const client = createOptionsClient({
+    credentials: { apiKey: 'k', apiSecret: 's' },
+    fetchImpl: async (url, init) => {
+      if (forceFail) return new Response(JSON.stringify({ retCode: 10006, result: {} }), { status: 200 });
+      return fake.fetch(url, init);
+    },
+  });
+  const logs: string[] = [];
+  const market = createOptionMarket(client, { now: () => FRIDAY, log: line => logs.push(line) });
+  assert.ok(await market.refresh());
+  assert.equal(logs.length, 0);
+
+  forceFail = true;
+  assert.ok(await market.refresh(), '首次失败保留旧快照');
+  assert.equal(logs.length, 0, '有缓存快照时的单次毛刺不写问题日志');
+  assert.ok(market.error(), '但 error 字段仍记录失败原因');
+
+  assert.ok(await market.refresh(), '连续第二次失败仍保留旧快照');
+  assert.equal(logs.length, 1, '连续两次失败后写入问题日志');
+  assert.match(logs[0]!, /期权行情刷新失败/);
+
+  forceFail = false;
+  assert.ok(await market.refresh());
+  assert.equal(market.error(), null);
+  forceFail = true;
+  assert.ok(await market.refresh());
+  assert.equal(logs.length, 1, '恢复后计数清零，再次单次毛刺不刷日志');
+});

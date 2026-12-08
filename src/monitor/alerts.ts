@@ -36,6 +36,8 @@ export interface AlertEvent {
 interface Saved { version: 1; revision: number; config: AlertConfig; states: Record<string, RuleState>; events: AlertEvent[] }
 
 export const ALERT_CHECK_MS = 10_000;
+/** Startup grace window before stale/missing initial quotes are written to problem logs (view().error still surfaces them). */
+export const ALERT_STARTUP_GRACE_MS = 30_000;
 /** A failed queue write is retried after this long (the workbench retried a failed send after 60 s). */
 export const QUEUE_RETRY_MS = 60_000;
 /** One test message per minute for the service: both markets share one robot. */
@@ -294,6 +296,7 @@ export function createAlertService({ market, store, quote, hooks, gate, now = Da
     const revision = loaded && typeof loaded === 'object' && Number.isSafeInteger(loaded.revision) && loaded.revision! >= 0 ? loaded.revision! + 1 : 0;
     saved = { version: 1, revision, config: spec.defaults(), states: {}, events: [] };
   }
+  const startedAt = now();
   let checkedAt: number | null = null, lastValidAt: string | null = null, lastValues: Record<string, number> | null = null;
   let quoteReason: string | null = null, queueError: string | null = null, queueRetryAt = 0;
   /** Set while monitor.sqlite refuses the write: new alerts pause, the states in memory go on. */
@@ -360,7 +363,12 @@ export function createAlertService({ market, store, quote, hooks, gate, now = Da
     // A failed write is retried first; until it succeeds nothing new is queued, so a lost state cannot repeat an alert.
     if (storageError && !persist()) return;
     const read = quoteValues(market, quote(), at);
-    if ('reason' in read) { quoteReason = read.reason; note(read.reason); return; }
+    if ('reason' in read) {
+      quoteReason = read.reason;
+      const active = saved.config.enabled && saved.config.rules.some(rule => rule.enabled);
+      if (active && at - startedAt >= ALERT_STARTUP_GRACE_MS) note(read.reason);
+      return;
+    }
     quoteReason = null; lastValidAt = read.fetchedAt; lastValues = read.quote;
     const states: Record<string, RuleState> = {};
     const due: { rule: AlertRule; operator: 'gte' | 'lte'; value: number }[] = [];

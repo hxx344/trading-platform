@@ -25,7 +25,11 @@ const PROBLEM_LOG_FAULT_GUARD = /异常|崩溃|失败|出错|错误|超时|熔�
 const GRACEFUL_STOP_RE = /^(?:告警：)?【服务停止】收到停止信号，正常退出/;
 const SERVICE_START_RE = /^(?:告警：)?【服务启动】/;
 const POST_START_RESUME_RE = /^(?:告警：)?【(?:期权已启动|Apyx 脱锚执行已启动|Aster 接针已启动|Aster 接针已自动恢复|ETH MEV 开始实盘|MEV 套利开始实盘)】/;
+const POST_START_SUBSERVICE_RESTART_RE = /^(?:告警：)?【(?:DEX 价差服务已重启|行情服务已重启)】/;
+const POST_START_QUOTE_STALE_RE = /^(?:原油|金油比|海力士)告警：(?:实时报价已过期|尚未取得实时报价)/;
 const GRACEFUL_RESTART_PAIR_WINDOW_MS = 10 * 60_000;
+const POST_START_SUBSERVICE_WINDOW_MS = 120_000;
+const POST_START_QUOTE_GRACE_MS = 30_000;
 
 export interface DailyReportCollectors {
   asset?: {
@@ -288,6 +292,40 @@ function buildNetWorthFact(
   };
 }
 
+const OPTION_SYMBOL_RE = /-(?:\d{6}|\d{1,2}[A-Z]{3}\d{2})-\d+(?:\.\d+)?-[CP](?:-[A-Z]+)?$/i;
+const LINEAR_QUOTE_SUFFIX_RE = /(?:[-_/]?(?:USDT|USDC|USD1|FDUSD|BUSD|USD|PERP))+$/i;
+const NON_LINEAR_SCOPE_RE = /(?:option|inverse|(?:^|[-_])cm$)/i;
+
+function isOptionPosition(pos: Json, scopeId: string): boolean {
+  if (/option/i.test(scopeId)) return true;
+  const unit = typeof pos.quantityUnit === 'string' ? pos.quantityUnit.trim().toLowerCase() : '';
+  if (unit === 'contracts' || unit === 'contract') return true;
+  const sym = typeof pos.symbol === 'string' ? pos.symbol.trim() : '';
+  return OPTION_SYMBOL_RE.test(sym);
+}
+
+/** Only coin-denominated 1x linear contracts qualify for cross-venue quantity netting (excludes options, COIN-M contracts, inverse USD-face-value contracts, and non-1x multipliers). */
+function isLinearCoinPosition(pos: Json, scopeId: string): boolean {
+  if (isOptionPosition(pos, scopeId)) return false;
+  if (NON_LINEAR_SCOPE_RE.test(scopeId)) return false;
+  const unit = typeof pos.quantityUnit === 'string' ? pos.quantityUnit.trim() : '';
+  if (unit && (/^张/.test(unit) || /contracts?/i.test(unit) || /^(?:usdt|usdc|usd|usd1)$/i.test(unit))) return false;
+  const contractSize = parseNum(pos.contractSize);
+  if (contractSize !== null && Math.abs(contractSize - 1) > 1e-9) return false;
+  return true;
+}
+
+function normalizeLinearAsset(pos: Json): string | null {
+  const unit = typeof pos.quantityUnit === 'string' ? pos.quantityUnit.trim() : '';
+  if (unit && /^[A-Za-z0-9._-]{1,24}$/.test(unit) && !/^(?:contracts?|usdt|usdc|usd|usd1)$/i.test(unit)) {
+    return unit.toUpperCase();
+  }
+  const sym = typeof pos.symbol === 'string' ? pos.symbol.trim() : '';
+  if (!sym) return null;
+  const base = sym.replace(LINEAR_QUOTE_SUFFIX_RE, '').replace(/[^A-Za-z0-9._-]/g, '').toUpperCase();
+  return base || sym.toUpperCase();
+}
+
 function summarizeAssetPositions(raw: unknown): Record<string, unknown> | null {
   if (!isObj(raw) || !Array.isArray(raw.exchanges)) return null;
   const exchanges: Record<string, unknown>[] = [];
@@ -295,9 +333,32 @@ function summarizeAssetPositions(raw: unknown): Record<string, unknown> | null {
   let staleOrErrorScopes = 0;
   let loadingScopes = 0;
   let unsupportedScopes = 0;
+
+  interface LinearLeg {
+    exchange: string;
+    scopeId: string;
+    symbol: string;
+    side: 'long' | 'short';
+    qty: number;
+    notional: number | null;
+    unrealizedPnl: number | null;
+  }
+  const linearByAsset = new Map<string, LinearLeg[]>();
+  const exchangeEntries: {
+    exchange: string;
+    scopes: {
+      scope: string;
+      scopeId: string;
+      status: string;
+      error?: string;
+      positions: Json[];
+    }[];
+  }[] = [];
+
   for (const ex of raw.exchanges) {
     if (!isObj(ex) || !Array.isArray(ex.accounts)) continue;
-    const items: Record<string, unknown>[] = [];
+    const exName = String(ex.name ?? ex.id ?? '?');
+    const scopesOut: (typeof exchangeEntries)[number]['scopes'] = [];
     for (const acct of ex.accounts) {
       if (!isObj(acct) || acct.configured !== true || !Array.isArray(acct.scopes)) continue;
       for (const scope of acct.scopes) {
@@ -310,28 +371,158 @@ function summarizeAssetPositions(raw: unknown): Record<string, unknown> | null {
         if (status === 'unconfigured') continue;
         if (status === 'loading') loadingScopes += 1;
         else if (status !== 'live') staleOrErrorScopes += 1;
+        const scopeId = String(scope.id ?? '');
         const positions = Array.isArray(scope.positions) ? scope.positions.filter(isObj) : [];
         totalPositions += positions.length;
+
+        for (const pos of positions) {
+          if (!isLinearCoinPosition(pos, scopeId)) continue;
+          const side = pos.side === 'long' || pos.side === 'short' ? pos.side : null;
+          const qty = parseNum(pos.quantity);
+          const asset = normalizeLinearAsset(pos);
+          if (!side || qty === null || !(Math.abs(qty) > 0) || !asset) continue;
+          const list = linearByAsset.get(asset) ?? [];
+          list.push({
+            exchange: exName,
+            scopeId,
+            symbol: String(pos.symbol ?? pos.instrumentId ?? asset),
+            side,
+            qty: Math.abs(qty),
+            notional: parseNum(pos.notional ?? pos.notionalUsd),
+            unrealizedPnl: parseNum(pos.unrealizedPnl ?? pos.unrealizedPnlUsd),
+          });
+          linearByAsset.set(asset, list);
+        }
+
         if (positions.length > 0 || status !== 'live') {
-          items.push({
-            scope: typeof scope.label === 'string' ? scope.label : String(scope.id ?? ''),
+          scopesOut.push({
+            scope: typeof scope.label === 'string' ? scope.label : scopeId,
+            scopeId,
             status,
             ...(scope.error ? { error: cleanLine(String(scope.error), 100) } : {}),
-            positionCount: positions.length,
-            topPositions: positions.slice(0, 8).map(pos => ({
-              symbol: pos.symbol ?? pos.instrumentId ?? '?',
-              side: pos.side ?? '?',
-              notional: round(parseNum(pos.notional ?? pos.notionalUsd), 2),
-              ...(typeof pos.notionalCurrency === 'string' && pos.notionalCurrency ? { notionalCurrency: pos.notionalCurrency } : {}),
-              unrealizedPnl: round(parseNum(pos.unrealizedPnl ?? pos.unrealizedPnlUsd), 2),
-              ...(typeof pos.pnlCurrency === 'string' && pos.pnlCurrency ? { pnlCurrency: pos.pnlCurrency } : {}),
-            })),
+            positions,
           });
         }
       }
     }
-    if (items.length > 0) {
-      exchanges.push({ exchange: ex.name ?? ex.id, scopes: items });
+    if (scopesOut.length > 0) {
+      exchangeEntries.push({ exchange: exName, scopes: scopesOut });
+    }
+  }
+
+  // Identify fully hedged cross-venue / dual-leg linear positions across all active scopes before any top-N truncation.
+  const hedgedAssets = new Set<string>();
+  const crossVenueHedged: Record<string, unknown>[] = [];
+  for (const [asset, legs] of linearByAsset) {
+    let longQty = 0;
+    let shortQty = 0;
+    let longNotional = 0;
+    let shortNotional = 0;
+    let allHaveNotional = true;
+    let netPnl = 0;
+    let pnlCount = 0;
+    for (const leg of legs) {
+      if (leg.notional === null || !(Math.abs(leg.notional) > 0)) allHaveNotional = false;
+      if (leg.side === 'long') {
+        longQty += leg.qty;
+        longNotional += Math.abs(leg.notional ?? 0);
+      } else {
+        shortQty += leg.qty;
+        shortNotional += Math.abs(leg.notional ?? 0);
+      }
+      if (leg.unrealizedPnl !== null) {
+        netPnl += leg.unrealizedPnl;
+        pnlCount += 1;
+      }
+    }
+    const maxSide = Math.max(longQty, shortQty);
+    if (!(longQty > 0 && shortQty > 0 && maxSide > 0)) continue;
+    const netQty = longQty - shortQty;
+    const maxNotional = Math.max(longNotional, shortNotional);
+    // Require valid positive notional on every leg so missing notionals never bypass multiplier/unit safety checks.
+    const notionalAligned = allHaveNotional && longNotional > 0 && shortNotional > 0 && maxNotional > 0
+      && Math.abs(longNotional - shortNotional) <= maxNotional * 0.15;
+    if (Math.abs(netQty) <= maxSide * 0.02 && notionalAligned) {
+      hedgedAssets.add(asset);
+      const fmtPnl = (v: number | null) => v === null ? '?' : `${v > 0 ? '+' : ''}${round(v, 2)}`;
+      crossVenueHedged.push({
+        asset,
+        netQty: round(netQty, 6),
+        notionalUsd: round(maxNotional, 2),
+        netPnlUsd: pnlCount > 0 ? round(netPnl, 2) : null,
+        legs: legs.map(leg => `${leg.exchange} ${leg.side} ${round(leg.qty, 6)} (${fmtPnl(leg.unrealizedPnl)})`).join(' / '),
+      });
+    }
+  }
+  crossVenueHedged.sort((a, b) => Math.abs(Number(b.notionalUsd ?? 0)) - Math.abs(Number(a.notionalUsd ?? 0)));
+
+  const positionSortWeight = (pos: Json, scopeId: string): number => {
+    const notional = Math.abs(parseNum(pos.notional ?? pos.notionalUsd) ?? 0);
+    const pnl = Math.abs(parseNum(pos.unrealizedPnl ?? pos.unrealizedPnlUsd) ?? 0);
+    const linear = isLinearCoinPosition(pos, scopeId);
+    const asset = linear ? normalizeLinearAsset(pos) : null;
+    const unhedgedBonus = !asset || !hedgedAssets.has(asset) ? 1_000_000_000 : 0;
+    return unhedgedBonus + Math.max(notional, pnl * 5);
+  };
+
+  const buildExchanges = (topLimit: number, dropHedgedLegs: boolean): Record<string, unknown>[] =>
+    exchangeEntries.map(exEntry => ({
+      exchange: exEntry.exchange,
+      scopes: exEntry.scopes.map(scope => {
+        const sorted = [...scope.positions].sort((a, b) => positionSortWeight(b, scope.scopeId) - positionSortWeight(a, scope.scopeId));
+        const filtered = dropHedgedLegs
+          ? sorted.filter(pos => {
+              const asset = isLinearCoinPosition(pos, scope.scopeId) ? normalizeLinearAsset(pos) : null;
+              return !(asset && hedgedAssets.has(asset));
+            })
+          : sorted;
+        return {
+          scope: scope.scope,
+          status: scope.status,
+          ...(scope.error ? { error: scope.error } : {}),
+          positionCount: scope.positions.length,
+          ...(dropHedgedLegs && filtered.length < scope.positions.length ? { hedgedLegsOmitted: scope.positions.length - filtered.length } : {}),
+          topPositions: filtered.slice(0, topLimit).map(pos => {
+            const asset = isLinearCoinPosition(pos, scope.scopeId) ? normalizeLinearAsset(pos) : null;
+            const qty = parseNum(pos.quantity);
+            return {
+              symbol: pos.symbol ?? pos.instrumentId ?? '?',
+              side: pos.side ?? '?',
+              ...(qty !== null ? { quantity: round(qty, 6) } : {}),
+              ...(typeof pos.quantityUnit === 'string' && pos.quantityUnit ? { quantityUnit: pos.quantityUnit } : {}),
+              notional: round(parseNum(pos.notional ?? pos.notionalUsd), 2),
+              ...(typeof pos.notionalCurrency === 'string' && pos.notionalCurrency ? { notionalCurrency: pos.notionalCurrency } : {}),
+              unrealizedPnl: round(parseNum(pos.unrealizedPnl ?? pos.unrealizedPnlUsd), 2),
+              ...(typeof pos.pnlCurrency === 'string' && pos.pnlCurrency ? { pnlCurrency: pos.pnlCurrency } : {}),
+              ...(asset && hedgedAssets.has(asset) ? { hedgedCrossVenue: true } : {}),
+            };
+          }),
+        };
+      }),
+    }));
+
+  // Fit within 7,500 bytes by progressively trimming redundant hedged single-leg rows before ever letting boundJson drop `exchanges`.
+  const maxBytes = 7_500;
+  const attempts: readonly [number, boolean, number][] = [
+    [8, false, 16],
+    [8, true, 16],
+    [5, true, 12],
+    [3, true, 8],
+    [2, true, 4],
+    [1, true, 0],
+    [0, true, 0],
+  ];
+  for (const [topLimit, dropHedgedLegs, hedgedLimit] of attempts) {
+    const candidate: Record<string, unknown> = {
+      totalPositions,
+      staleOrErrorScopes,
+      ...(loadingScopes > 0 ? { loadingScopes } : {}),
+      ...(unsupportedScopes > 0 ? { unsupportedScopes } : {}),
+      exchanges: buildExchanges(topLimit, dropHedgedLegs),
+      ...(crossVenueHedged.length > 0 ? { crossVenueHedged: crossVenueHedged.slice(0, hedgedLimit) } : {}),
+    };
+    if (Buffer.byteLength(JSON.stringify(candidate), 'utf8') <= maxBytes) {
+      return candidate;
     }
   }
   return boundJson({
@@ -339,13 +530,18 @@ function summarizeAssetPositions(raw: unknown): Record<string, unknown> | null {
     staleOrErrorScopes,
     ...(loadingScopes > 0 ? { loadingScopes } : {}),
     ...(unsupportedScopes > 0 ? { unsupportedScopes } : {}),
-    exchanges,
-  }, 5_000);
+    exchanges: buildExchanges(3, true),
+    ...(crossVenueHedged.length > 0 ? { crossVenueHedged: crossVenueHedged.slice(0, 6) } : {}),
+  }, maxBytes);
 }
 
-type LifecycleKind = 'stop' | 'start' | 'resume' | null;
+type LifecycleKind = 'stop' | 'start' | 'resume' | 'post_start_restart' | 'post_start_quote' | null;
 
 function classifyLifecycleLog(cleaned: string): LifecycleKind {
+  // Post-start transient quote-stale & sub-service upgrade restart notices are only suppressed
+  // when matched inside a tight window after a paired graceful stop -> start.
+  if (POST_START_SUBSERVICE_RESTART_RE.test(cleaned)) return 'post_start_restart';
+  if (POST_START_QUOTE_STALE_RE.test(cleaned)) return 'post_start_quote';
   if (PROBLEM_LOG_FAULT_GUARD.test(cleaned)) return null;
   if (GRACEFUL_STOP_RE.test(cleaned)) return 'stop';
   if (SERVICE_START_RE.test(cleaned)) return 'start';
@@ -374,15 +570,31 @@ function summarizeProblemLogs(raw: unknown, now: number): { total24h: number; su
     parsed.push({ idx: i, at, cleaned, inWindow, kind });
   }
 
-  // Pair graceful stops -> starts -> post-start auto-resumes chronologically.
-  // Unpaired 【服务启动】 entries (e.g. OOM / SIGKILL crash loops) are strictly retained as problemLogs.
-  const kindOrder = (k: LifecycleKind): number => (k === 'stop' ? 0 : k === 'start' ? 1 : k === 'resume' ? 2 : 3);
+  // Pair graceful stops -> starts -> post-start auto-resumes & tight post-start upgrade side-effects chronologically.
+  // Unpaired 【服务启动】 entries (e.g. OOM / SIGKILL crash loops) and standalone DEX/market restarts or stale quotes are strictly retained.
+  const kindOrder = (k: LifecycleKind): number => (
+    k === 'stop' ? 0
+      : k === 'start' ? 1
+        : k === 'resume' ? 2
+          : k === 'post_start_quote' ? 3
+            : k === 'post_start_restart' ? 4
+              : 5
+  );
   const chronological = parsed
     .filter(p => p.at !== null && p.kind !== null)
     .sort((a, b) => (a.at! - b.at!) || (kindOrder(a.kind) - kindOrder(b.kind)) || (a.idx - b.idx));
   const suppressedIdx = new Set<number>();
   const availableStopTimes: number[] = [];
   const pairedStartTimes: number[] = [];
+  const hasRecentPairedStart = (ts: number, windowMs: number): boolean => {
+    for (let i = pairedStartTimes.length - 1; i >= 0; i--) {
+      const delta = ts - pairedStartTimes[i]!;
+      if (delta < 0) continue;
+      if (delta <= windowMs) return true;
+      break;
+    }
+    return false;
+  };
   for (const item of chronological) {
     const ts = item.at!;
     if (item.kind === 'stop') {
@@ -398,10 +610,15 @@ function summarizeProblemLogs(raw: unknown, now: number): { total24h: number; su
         if (item.inWindow) suppressedIdx.add(item.idx);
       }
     } else if (item.kind === 'resume') {
-      while (pairedStartTimes.length > 0 && ts - pairedStartTimes[0]! > GRACEFUL_RESTART_PAIR_WINDOW_MS) {
-        pairedStartTimes.shift();
+      if (item.inWindow && hasRecentPairedStart(ts, GRACEFUL_RESTART_PAIR_WINDOW_MS)) {
+        suppressedIdx.add(item.idx);
       }
-      if (pairedStartTimes.length > 0 && item.inWindow) {
+    } else if (item.kind === 'post_start_quote') {
+      if (item.inWindow && hasRecentPairedStart(ts, POST_START_QUOTE_GRACE_MS)) {
+        suppressedIdx.add(item.idx);
+      }
+    } else if (item.kind === 'post_start_restart') {
+      if (item.inWindow && hasRecentPairedStart(ts, POST_START_SUBSERVICE_WINDOW_MS)) {
         suppressedIdx.add(item.idx);
       }
     }
@@ -465,15 +682,28 @@ function summarizeDependencyHistory(depHistRaw: unknown): Record<string, unknown
     return { available: false, error: typeof depHistRaw.error === 'string' ? cleanLine(depHistRaw.error, 120) : '不可用' };
   }
   const items = Array.isArray(depHistRaw.items) ? depHistRaw.items.filter(isObj) : [];
-  const ongoing = items.filter(item => (
+  const isOpen = (item: Json) => (
     typeof item.state === 'string'
       ? item.state === 'open'
       : (item.recoveredAt === null || item.recoveredAt === undefined)
-  )).length;
+  );
+  const isRecovered = (item: Json) => (
+    typeof item.state === 'string'
+      ? (item.state === 'recovered' || item.state === 'recovered-pending')
+      : (item.recoveredAt !== null && item.recoveredAt !== undefined)
+  );
+  const ongoing = items.filter(isOpen).length;
+  const alertedItems = items.filter(item => item.alerted === true);
+  const transientRecovered = items.filter(item => isRecovered(item) && item.alerted === false).length;
+  const highlighted = items.filter(item => isOpen(item) || item.alerted === true || (!isRecovered(item) && item.state !== 'unwatched'));
   return {
     events24h: items.length,
     ongoing,
-    recentTitles: items.slice(0, 5).map(item => cleanLine(String(item.title ?? item.subject ?? item.key ?? '依赖异常'), 80)),
+    alerted24h: alertedItems.length,
+    ...(transientRecovered > 0 ? { transientRecovered24h: transientRecovered } : {}),
+    recentTitles: (highlighted.length > 0 ? highlighted : items.filter(item => !(isRecovered(item) && item.alerted === false)))
+      .slice(0, 5)
+      .map(item => cleanLine(String(item.title ?? item.subject ?? item.key ?? '依赖异常'), 80)),
   };
 }
 
@@ -515,11 +745,17 @@ function compactSystemView(hostRaw: unknown, statusRaw: unknown, depHistRaw: unk
   if (badConnections.length > 0) notes.push(`连线异常 ${badConnections.length} 项`);
   if (feishuRetrying > 0) notes.push(`飞书重试中 ${feishuRetrying} 条`);
 
+  const startedAt = num(health?.startedAt);
+  const processStartedAtIso = startedAt !== null
+    ? new Date(startedAt + 8 * 3_600_000).toISOString().slice(5, 16).replace('T', ' ')
+    : null;
+
   return {
     openIncidents,
     degraded,
     note: notes.length ? notes.join('；') : null,
     summary: {
+      ...(processStartedAtIso ? { processStartedAtIso } : {}),
       cpuUsagePct: round(num(cpu?.usagePercent), 1),
       load1m: Array.isArray(cpu?.loadAverage) ? round(num(cpu.loadAverage[0]), 2) : null,
       memoryUsedPct: round(num(mem?.usedPercent), 1),

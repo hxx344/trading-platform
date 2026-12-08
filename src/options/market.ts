@@ -81,6 +81,7 @@ export function createOptionMarket(client: OptionsClient, { now = Date.now, log 
   const current = () => !client.marketEpoch || (epoch !== null && epoch === client.marketEpoch()) ? snapshot : null;
   let instruments: { rows: Row[]; at: number } | null = null;
   let error: { message: string; at: number } | null = null;
+  let consecutiveFailures = 0;
   let running: Promise<ChainSnapshot | null> | null = null;
 
   async function load(forceInstruments: boolean): Promise<ChainSnapshot | null> {
@@ -97,11 +98,17 @@ export function createOptionMarket(client: OptionsClient, { now = Date.now, log 
       epoch = client.marketEpoch?.() ?? null;
       snapshot = { rows, greeks, index: index > 0 ? index : null, at };
       error = null;
+      consecutiveFailures = 0;
       return current();
     } catch (failure) {
       error = { message: describe(failure), at: time };
-      log(`期权行情刷新失败，保留上次结果：${error.message}`);
-      return current();
+      consecutiveFailures += 1;
+      const cached = current();
+      // Suppress single transient glitch when a live snapshot is still available; log on cold-start failure or >=2 consecutive failures.
+      if (!cached || consecutiveFailures >= 2) {
+        log(`期权行情刷新失败，保留上次结果：${error.message}`);
+      }
+      return cached;
     }
   }
 

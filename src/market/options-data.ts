@@ -7,16 +7,57 @@ import { exactKeys } from '../contracts.ts';
 export type OptionRead = 'instruments' | 'tickers' | 'ticker' | 'underlying' | 'indexKline';
 export interface OptionReply { value: Row | Row[] | null; sourceAt: number | null; receivedAt: number }
 
+const OPTION_RETRY_DELAY_MS = 400;
+/** Transient Bybit retCodes eligible for one quick retry (timeout, rate limit, service restart/unavailable). */
+const RETRYABLE_BYBIT_RETCODES = new Set([10000, 10006, 10016, 10018]);
+
+async function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
+  if (ms <= 0 || signal.aborted) return;
+  await new Promise<void>(resolve => {
+    const timer = setTimeout(() => { signal.removeEventListener('abort', onAbort); resolve(); }, ms);
+    const onAbort = () => { clearTimeout(timer); resolve(); };
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 export async function readOptionData(op: OptionRead, symbol: string | undefined, signal: AbortSignal,
-  { fetchImpl = fetch, now = Date.now, timeoutMs = 10000, host = 'https://api.bybit.com' }: { fetchImpl?: FetchLike; now?: () => number; timeoutMs?: number; host?: string } = {}): Promise<OptionReply> {
+  { fetchImpl = fetch, now = Date.now, timeoutMs = 10000, host = 'https://api.bybit.com', retryDelayMs = OPTION_RETRY_DELAY_MS }: { fetchImpl?: FetchLike; now?: () => number; timeoutMs?: number; host?: string; retryDelayMs?: number } = {}): Promise<OptionReply> {
   const started = now();
   let sourceAt: number | null = null;
   async function get(path: string, params: Record<string, string>) {
-    const reply = await exchange(fetchImpl, timeoutMs, { method: 'GET', url: host + path + '?' + new URLSearchParams(params) }, { signal });
-    const body = reply.data;
-    if (reply.status !== 200 || !isRecord(body) || body.retCode !== 0 || !isRecord(body.result)) throw new MarketError('Bybit 期权公开行情暂不可用');
-    if (Number.isSafeInteger(body.time) && (body.time as number) > 0) sourceAt = Math.min(sourceAt ?? Infinity, body.time as number);
-    return body.result;
+    const url = host + path + '?' + new URLSearchParams(params);
+    const maxAttempts = op === 'indexKline' ? 1 : 2;
+    let lastReason = '';
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      let reply;
+      try {
+        reply = await exchange(fetchImpl, timeoutMs, { method: 'GET', url }, { signal });
+      } catch (error) {
+        if (attempt + 1 < maxAttempts && !signal.aborted) {
+          await sleepAbortable(retryDelayMs, signal);
+          if (!signal.aborted) continue;
+        }
+        throw error;
+      }
+      const body = reply.data;
+      if (reply.status === 200 && isRecord(body) && body.retCode === 0 && isRecord(body.result)) {
+        if (Number.isSafeInteger(body.time) && (body.time as number) > 0) sourceAt = Math.min(sourceAt ?? Infinity, body.time as number);
+        return body.result;
+      }
+      const code = isRecord(body) && body.retCode !== undefined ? `retCode ${String(body.retCode)}` : `HTTP ${reply.status}`;
+      lastReason = code;
+      const retCodeNum = isRecord(body) && body.retCode !== undefined ? Number(body.retCode) : NaN;
+      const retryable = reply.status >= 500
+        || reply.status === 429
+        || reply.status === 408
+        || (reply.status === 200 && (!isRecord(body) || (body.retCode === 0 ? !isRecord(body.result) : RETRYABLE_BYBIT_RETCODES.has(retCodeNum))));
+      if (attempt + 1 < maxAttempts && retryable && !signal.aborted) {
+        await sleepAbortable(retryDelayMs, signal);
+        if (!signal.aborted) continue;
+      }
+      break;
+    }
+    throw new MarketError(lastReason ? `Bybit 期权公开行情暂不可用（${lastReason}）` : 'Bybit 期权公开行情暂不可用');
   }
   let value: OptionReply['value'];
   if (op === 'indexKline') {

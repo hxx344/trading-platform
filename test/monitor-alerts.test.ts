@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { ContractError } from '../src/contracts.ts';
-import { ALERT_TEXT_MAX, QUEUE_RETRY_MS, TEST_INTERVAL_MS, createAlertService, createTestGate, evaluateRule, validateAlertConfig, type AlertDelivery, type AlertMarket, type AlertRule } from '../src/monitor/alerts.ts';
+import { ALERT_STARTUP_GRACE_MS, ALERT_TEXT_MAX, QUEUE_RETRY_MS, TEST_INTERVAL_MS, createAlertService, createTestGate, evaluateRule, validateAlertConfig, type AlertDelivery, type AlertMarket, type AlertRule } from '../src/monitor/alerts.ts';
 import { createMonitorStore, type MonitorStore } from '../src/monitor/store.ts';
 import { createNotifier } from '../src/service/feishu.ts';
 import { parseServiceConfig } from '../src/service/config.ts';
@@ -446,5 +446,33 @@ test('消息：价格位数很大时报价行仍完整', () => {
     service.check();
     assert.ok(f.sent[0]!.length <= ALERT_TEXT_MAX, `长度 ${f.sent[0]!.length}`);
     assert.match(f.sent[0]!.split('\n')[1]!, /报价时刻 2026-11-14T08:00:00\.000Z）$/);
+  } finally { f.close(); }
+});
+
+test('启动宽限与已关闭告警：30s 预热期内或未启用时不刷报价过期日志，超时后开启状态正常记录并恢复', () => {
+  const f = fixture();
+  try {
+    // 1) 未启用告警（如金油比默认 enabled: false, rules: []）：超过预热期也不刷问题日志，但 view().error 仍展示原因
+    const goldoil = f.service('goldoil');
+    f.quote.value = null;
+    goldoil.check();
+    f.clock.now += ALERT_STARTUP_GRACE_MS + 10_000;
+    goldoil.check();
+    assert.match(goldoil.view().error ?? '', /尚未取得/);
+    assert.equal(f.logs.length, 0, '已关闭告警不因报价缺失刷问题日志');
+
+    // 2) 已启用告警：30s 预热期内不刷问题日志，超过 30s 仍过期才记日志，恢复后再记已恢复
+    const oil = f.service('oil');
+    enable(oil, [rule()]);
+    f.quote.value = oilQuote(66, 62, f.clock.now - 100_000);
+    oil.check();
+    assert.match(oil.view().error ?? '', /过期/);
+    assert.equal(f.logs.length, 0, '启动预热期内不刷报价过期日志');
+    f.clock.now += ALERT_STARTUP_GRACE_MS;
+    oil.check();
+    assert.equal(f.logs.filter(l => l.includes('实时报价已过期')).length, 1, '超过预热期仍过期应记录日志');
+    f.quote.value = oilQuote(65, 62, f.clock.now);
+    oil.check();
+    assert.equal(f.logs.filter(l => l.includes('已恢复')).length, 1, '报价恢复后记录已恢复');
   } finally { f.close(); }
 });

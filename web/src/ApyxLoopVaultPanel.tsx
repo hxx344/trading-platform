@@ -35,9 +35,18 @@ import {
   hasPinnedPoolSwapAdapter,
   isFlashLoopRecoveryIntent,
   normalizeOfflineFlashState,
+  readFlashLoopBinding,
   sameFlAddress,
   type FlashLoopVaultBinding,
 } from './apyx-flash-loop-binding.ts';
+import { readVaultBinding } from './apyx-vault-binding.ts';
+import {
+  generateUniqueOperatorKey,
+  operatorAddressFromPrivateKey,
+  runWithTransientBindRetry,
+  type DeployedProfileFile,
+} from './apyx-vault-deploy.ts';
+import type { AutoBindViewState, DeployedVaultResult } from './ApyxVaultDeployPanel.tsx';
 import {
   APYX_FLASH_LOOP_BASE,
   buildFlAddEquityBudgetRequest,
@@ -304,6 +313,8 @@ const ApyxVaultDeployGuide = lazy(() => import('./ApyxVaultDeployPanel.tsx').the
 function FlashLoopBindSection({
   state,
   binding,
+  otherModuleOperators = [],
+  onDeployedProfile,
   onOpenOfflineConsole,
   onRememberBinding,
   onRefresh,
@@ -312,6 +323,8 @@ function FlashLoopBindSection({
 }: {
   state: FlashLoopStateView;
   binding: FlashLoopVaultBinding | null;
+  otherModuleOperators?: readonly (string | null | undefined)[];
+  onDeployedProfile?: (profileFile: DeployedProfileFile) => void;
   onOpenOfflineConsole?: () => void;
   onRememberBinding: (pin: FlashLoopVaultBinding, options?: { offlineEmergency?: boolean }) => void;
   onRefresh: () => Promise<void>;
@@ -319,6 +332,7 @@ function FlashLoopBindSection({
   onExpired: () => void;
 }) {
   const dialog = useDialogGuard();
+  const [setupMode, setSetupMode] = useState<'deploy' | 'bind'>('deploy');
   const [profileJsonInput, setProfileJsonInput] = useState('');
   const [vaultAddress, setVaultAddress] = useState('');
   const [expectedOwner, setExpectedOwner] = useState('');
@@ -327,11 +341,152 @@ function FlashLoopBindSection({
   const [adapterAddress, setAdapterAddress] = useState('');
   const [adapterCodeHash, setAdapterCodeHash] = useState('');
   const [operatorPrivateKey, setOperatorPrivateKey] = useState('');
+  const [deployOperatorKey, setDeployOperatorKey] = useState<string>(() => {
+    try {
+      return generateUniqueOperatorKey([
+        state.wallet.operatorAddress,
+        readVaultBinding()?.operator,
+        readFlashLoopBinding()?.operator,
+        ...otherModuleOperators,
+      ]).privateKey;
+    } catch {
+      return '';
+    }
+  });
+  const deployOperatorKeyRef = useRef(deployOperatorKey);
+  deployOperatorKeyRef.current = deployOperatorKey;
+  const [deployRpcUrl, setDeployRpcUrl] = useState('');
+  const deployRpcUrlRef = useRef(deployRpcUrl);
+  deployRpcUrlRef.current = deployRpcUrl;
+  const [deployWsRpcUrl, setDeployWsRpcUrl] = useState('');
+  const deployWsRpcUrlRef = useRef(deployWsRpcUrl);
+  deployWsRpcUrlRef.current = deployWsRpcUrl;
+  const [autoBind, setAutoBind] = useState<AutoBindViewState>({ status: 'idle', message: null });
+  const lastDeployedRef = useRef<{ result: DeployedVaultResult; profileFile: DeployedProfileFile } | null>(null);
+  const autoBoundVaultRef = useRef<string | null>(null);
   const [rpcUrl, setRpcUrl] = useState('');
   const [wsRpcUrl, setWsRpcUrl] = useState('');
   const [busy, setBusy] = useState(false);
   const busyRef = useRef(false);
   const [notice, setNotice] = useState<ApyxNotice | null>(null);
+
+  const handleRegenerateDeployKey = (extraExclude: readonly (string | null | undefined)[] = []) => {
+    try {
+      const generated = generateUniqueOperatorKey([
+        state.wallet.operatorAddress,
+        readVaultBinding()?.operator,
+        readFlashLoopBinding()?.operator,
+        ...otherModuleOperators,
+        ...extraExclude,
+      ]);
+      setDeployOperatorKey(generated.privateKey);
+    } catch (error) {
+      setNotice({ tone: 'error', text: error instanceof Error ? error.message : '生成热钱包失败，请重试' });
+    }
+  };
+
+  const runAutoBind = async (result: DeployedVaultResult, profileFile: DeployedProfileFile) => {
+    if (busyRef.current || autoBoundVaultRef.current === result.vaultAddress) return;
+    const key = deployOperatorKeyRef.current;
+    const derived = operatorAddressFromPrivateKey(key);
+    if (!derived || derived !== result.operator.toLowerCase()) {
+      setAutoBind({
+        status: 'missing-key',
+        message: '循环贷金库已部署上链并核验指纹，合约信息已自动填入；当前内存没有对应的 Operator 私钥（可能刷新过页面或使用了外部地址），请前往「绑定已有金库」补填原私钥，或先下载 profile.json 留存。',
+        canRetry: false,
+        profileFile,
+      });
+      return;
+    }
+    const checked = validateFlashLoopBindDraft({
+      vaultAddress: result.vaultAddress,
+      expectedOwner: result.owner,
+      expectedCodeHash: result.expectedCodeHash,
+      marketId: result.marketId ?? FLASH_LOOP_CONTRACTS.morphoApyUsdcMarketId,
+      operatorPrivateKey: key,
+      rpcUrl: deployRpcUrlRef.current,
+      wsRpcUrl: deployWsRpcUrlRef.current,
+    });
+    if (!checked.ok) {
+      setAutoBind({ status: 'failed', message: `金库已上链，自动绑定参数校验未通过：${checked.error}`, canRetry: false, profileFile });
+      return;
+    }
+    busyRef.current = true;
+    setBusy(true);
+    setNotice(null);
+    setAutoBind({ status: 'binding', message: '循环贷金库已上链并核验指纹，正在自动绑定到服务器…', profileFile });
+    try {
+      const { flOperatorAddressFromKey } = await import('./apyx-flash-loop-intent.ts');
+      const operatorAddr = flOperatorAddressFromKey(checked.payload.operatorPrivateKey);
+      const pin: FlashLoopVaultBinding = {
+        vaultAddress: checked.payload.vaultAddress,
+        owner: checked.payload.expectedOwner,
+        operator: operatorAddr,
+        expectedCodeHash: checked.payload.expectedCodeHash,
+        marketId: checked.payload.marketId,
+      };
+      const next = await runWithTransientBindRetry(
+        () => api<FlashLoopStateView>(`${APYX_FLASH_LOOP_BASE}/wallet/setup`, {
+          body: checked.payload,
+          timeoutMs: 25_000,
+        }),
+        {
+          shouldAbort: () => !dialog.isAlive(),
+          onRetry: (nextAttempt, totalAttempts) => {
+            if (!dialog.isAlive()) return;
+            setAutoBind({
+              status: 'binding',
+              message: `服务端节点尚未同步到新部署的区块，正在自动重试绑定（第 ${nextAttempt}/${totalAttempts} 次）…`,
+            });
+          },
+        },
+      );
+      if (!dialog.isAlive()) return;
+      autoBoundVaultRef.current = result.vaultAddress;
+      onDeployedProfile?.(profileFile);
+      onRememberBinding(pin, { offlineEmergency: false });
+      onCommit?.(next);
+      setDeployOperatorKey('');
+      setDeployRpcUrl('');
+      setDeployWsRpcUrl('');
+      setOperatorPrivateKey('');
+      setVaultAddress('');
+      setExpectedOwner('');
+      setExpectedCodeHash('');
+      setAdapterAddress('');
+      setAdapterCodeHash('');
+      setProfileJsonInput('');
+      setRpcUrl('');
+      setWsRpcUrl('');
+      lastDeployedRef.current = null;
+      setAutoBind({ status: 'idle', message: null });
+      await onRefresh();
+    } catch (error) {
+      if (!dialog.isAlive()) return;
+      if (error instanceof ApiError && error.status === 401) { onExpired(); return; }
+      const errText = error instanceof Error ? error.message : '绑定循环贷金库失败';
+      setAutoBind({
+        status: 'failed',
+        message: `循环贷金库已上链（${shortHex(result.vaultAddress, 10, 8)}），自动绑定失败：${errText}。请点击重试，或切到绑定表单填写自定义主网 RPC 后绑定。`,
+        canRetry: true,
+        profileFile,
+      });
+    } finally {
+      busyRef.current = false;
+      setBusy(false);
+    }
+  };
+
+  const switchFromDeployToManualBind = () => {
+    const last = lastDeployedRef.current;
+    const key = deployOperatorKeyRef.current;
+    if (last && operatorAddressFromPrivateKey(key) === last.result.operator.toLowerCase()) {
+      setOperatorPrivateKey(key);
+    }
+    if (deployRpcUrlRef.current.trim() && !rpcUrl.trim()) setRpcUrl(deployRpcUrlRef.current.trim());
+    if (deployWsRpcUrlRef.current.trim() && !wsRpcUrl.trim()) setWsRpcUrl(deployWsRpcUrlRef.current.trim());
+    setSetupMode('bind');
+  };
 
   const applyProfileJson = (rawText: string) => {
     const parsed = parseFlashLoopProfileJson(rawText);
@@ -405,8 +560,14 @@ function FlashLoopBindSection({
         body: setupBody,
         timeoutMs: 25_000,
       });
+      if (lastDeployedRef.current?.result.vaultAddress === checked.payload.vaultAddress) {
+        onDeployedProfile?.(lastDeployedRef.current.profileFile);
+      }
       onRememberBinding(pin, { offlineEmergency: false });
       onCommit?.(next);
+      setDeployOperatorKey('');
+      setDeployRpcUrl('');
+      setDeployWsRpcUrl('');
       setOperatorPrivateKey('');
       setVaultAddress('');
       setExpectedOwner('');
@@ -416,6 +577,8 @@ function FlashLoopBindSection({
       setProfileJsonInput('');
       setRpcUrl('');
       setWsRpcUrl('');
+      lastDeployedRef.current = null;
+      setAutoBind({ status: 'idle', message: null });
       setNotice({
         tone: 'info',
         text: '已绑定循环贷金库，Operator 热私钥已保存；资金与管理权仍只归冷钱包 Owner',
@@ -486,8 +649,32 @@ function FlashLoopBindSection({
 
   return <section className="apyx-card" aria-label="绑定通用循环贷金库">
     <div className="apyx-card-head">
-      <h3><ShieldCheck size={15} aria-hidden="true" /> 绑定循环贷金库</h3>
-      <span className="apyx-pill warn">尚未绑定</span>
+      <h3><ShieldCheck size={15} aria-hidden="true" /> {setupMode === 'deploy' ? '一键部署新循环贷金库' : '绑定已有循环贷金库'}</h3>
+      <div className="apyx-btn-row">
+        <div className="apyx-tabs" role="tablist" aria-label="循环贷金库接入方式">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={setupMode === 'deploy'}
+            className={`apyx-seg-btn${setupMode === 'deploy' ? ' active' : ''}`}
+            disabled={busy}
+            onClick={() => setSetupMode('deploy')}
+          >
+            一键部署新金库
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={setupMode === 'bind'}
+            className={`apyx-seg-btn${setupMode === 'bind' ? ' active' : ''}`}
+            disabled={busy}
+            onClick={() => setSetupMode('bind')}
+          >
+            绑定已有金库
+          </button>
+        </div>
+        <span className="apyx-pill warn">尚未绑定</span>
+      </div>
     </div>
 
     <div className="apyx-stack">
@@ -504,129 +691,144 @@ function FlashLoopBindSection({
       {typeof window !== 'undefined' && insecurePage(window.location) ? (
         <Callout tone="warning">当前是明文 HTTP 访问（非本机、非 Tailscale），录入私钥请改用 HTTPS、Tailscale 或本机隧道。</Callout>
       ) : null}
-      <Callout tone="info">
-        还没有循环贷金库时，用下方「一键部署」以冷钱包直接部署，完成后会自动填好绑定表单；已有金库就导入 <code>profile.json</code>，再填入 Operator 热私钥即可绑定。Operator 须与 CoW 金库的不同。
-      </Callout>
-      <Suspense fallback={null}>
-        <ApyxVaultDeployPanel
-          kind="loop"
-          operatorPrivateKey={operatorPrivateKey}
-          disabled={busy}
-          knownOperators={[state.wallet.operatorAddress]}
-          onDeployed={result => {
-            setVaultAddress(result.vaultAddress);
-            setExpectedCodeHash(result.expectedCodeHash);
-            setExpectedOwner(result.owner);
-            if (result.marketId) setMarketId(result.marketId);
-            setAdapterAddress('');
-            setAdapterCodeHash('');
-          }}
-        />
-        <ApyxVaultDeployGuide kind="loop" />
-      </Suspense>
 
-      <div className="apyx-subcard" aria-label="导入循环贷 profile.json">
-        <div className="apyx-subcard-head">
-          <h3>导入 profile.json</h3>
-          <ProfileJsonFileButton
-            label="选择文件"
+      {setupMode === 'deploy' ? (
+        <Suspense fallback={null}>
+          <ApyxVaultDeployPanel
+            kind="loop"
+            operatorPrivateKey={deployOperatorKey}
+            onOperatorPrivateKeyChange={setDeployOperatorKey}
+            onRegenerateOperatorKey={handleRegenerateDeployKey}
+            rpcUrl={deployRpcUrl}
+            onRpcUrlChange={setDeployRpcUrl}
+            wsRpcUrl={deployWsRpcUrl}
+            onWsRpcUrlChange={setDeployWsRpcUrl}
             disabled={busy}
-            onApply={applyProfileJson}
-            onError={text => setNotice({ tone: 'error', text })}
-          />
-        </div>
-        <div className="apyx-field">
-          <label htmlFor="fl-profile-json">或粘贴 profile.json 内容</label>
-          <textarea
-            id="fl-profile-json"
-            className="apyx-fl-textarea"
-            rows={3}
-            value={profileJsonInput}
-            onChange={e => setProfileJsonInput(e.target.value)}
-            placeholder='{"schemaVersion":1,"contractType":"MorphoLoopVault","chainId":1,"vaultAddress":"0x…","expectedCodeHash":"0x…","owner":"0x…","marketId":"0x9c28…"}'
-          />
-        </div>
-        <div className="apyx-btn-row">
-          <button type="button" className="button secondary" disabled={busy || !profileJsonInput.trim()} onClick={() => applyProfileJson(profileJsonInput)}>
-            解析并填入
-          </button>
-        </div>
-      </div>
-
-      <div className="apyx-form-grid">
-        <div className="apyx-field apyx-field-span-2">
-          <label htmlFor="fl-bind-vault">金库合约地址（以太坊主网）</label>
-          <input
-            id="fl-bind-vault"
-            type="text"
-            value={vaultAddress}
-            onChange={e => {
-              setVaultAddress(e.target.value);
-              if (adapterAddress || adapterCodeHash) {
-                setAdapterAddress('');
-                setAdapterCodeHash('');
-              }
+            knownOperators={[state.wallet.operatorAddress]}
+            otherModuleOperators={otherModuleOperators}
+            autoBind={autoBind}
+            onRetryBind={() => {
+              const last = lastDeployedRef.current;
+              if (last) void runAutoBind(last.result, last.profileFile);
             }}
-            placeholder="0x…"
+            onSwitchToManualBind={switchFromDeployToManualBind}
+            onDeployed={(result, profileFile) => {
+              setVaultAddress(result.vaultAddress);
+              setExpectedCodeHash(result.expectedCodeHash);
+              setExpectedOwner(result.owner);
+              if (result.marketId) setMarketId(result.marketId);
+              setAdapterAddress('');
+              setAdapterCodeHash('');
+              lastDeployedRef.current = { result, profileFile };
+              void runAutoBind(result, profileFile);
+            }}
           />
+          <ApyxVaultDeployGuide kind="loop" />
+        </Suspense>
+      ) : <>
+        <div className="apyx-subcard" aria-label="导入循环贷 profile.json">
+          <div className="apyx-subcard-head">
+            <h3>导入 profile.json</h3>
+            <ProfileJsonFileButton
+              label="选择文件"
+              disabled={busy}
+              onApply={applyProfileJson}
+              onError={text => setNotice({ tone: 'error', text })}
+            />
+          </div>
+          <div className="apyx-field">
+            <label htmlFor="fl-profile-json">或粘贴 profile.json 内容</label>
+            <textarea
+              id="fl-profile-json"
+              className="apyx-fl-textarea"
+              rows={3}
+              value={profileJsonInput}
+              onChange={e => setProfileJsonInput(e.target.value)}
+              placeholder='{"schemaVersion":1,"contractType":"MorphoLoopVault","chainId":1,"vaultAddress":"0x…","expectedCodeHash":"0x…","owner":"0x…","marketId":"0x9c28…"}'
+            />
+          </div>
+          <div className="apyx-btn-row">
+            <button type="button" className="button secondary" disabled={busy || !profileJsonInput.trim()} onClick={() => applyProfileJson(profileJsonInput)}>
+              解析并填入
+            </button>
+          </div>
         </div>
-        <div className="apyx-field apyx-field-span-2">
-          <label htmlFor="fl-bind-owner">冷钱包 Owner 地址（必填，绑定时上链核验）</label>
-          <input id="fl-bind-owner" type="text" value={expectedOwner} onChange={e => setExpectedOwner(e.target.value)} placeholder="0x…" />
-        </div>
-        <div className="apyx-field apyx-field-span-2">
-          <label htmlFor="fl-bind-codehash">代码指纹 expectedCodeHash</label>
-          <input id="fl-bind-codehash" type="text" value={expectedCodeHash} onChange={e => setExpectedCodeHash(e.target.value)} placeholder="0x…（64 位十六进制）" />
-        </div>
-        <div className="apyx-field apyx-field-span-2">
-          <label htmlFor="fl-bind-market">Morpho Market ID（apyUSD / USDC 或 apyUSD / apxUSD）</label>
-          <input id="fl-bind-market" type="text" value={marketId} onChange={e => setMarketId(e.target.value)} placeholder={FLASH_LOOP_CONTRACTS.morphoApyUsdcMarketId} />
-        </div>
-        <div className="apyx-field">
-          <div className="apyx-label-row">
-            <label htmlFor="fl-bind-adapter">PoolSwapAdapter 地址（可选，需与指纹成对固定）</label>
-            {(adapterAddress || adapterCodeHash) ? (
-              <button
-                type="button"
-                className="apyx-seg-btn"
-                disabled={busy}
-                onClick={() => {
+
+        <div className="apyx-form-grid">
+          <div className="apyx-field apyx-field-span-2">
+            <label htmlFor="fl-bind-vault">金库合约地址（以太坊主网）</label>
+            <input
+              id="fl-bind-vault"
+              type="text"
+              value={vaultAddress}
+              onChange={e => {
+                setVaultAddress(e.target.value);
+                if (adapterAddress || adapterCodeHash) {
                   setAdapterAddress('');
                   setAdapterCodeHash('');
-                }}
-              >
-                清除 Adapter
-              </button>
-            ) : null}
+                }
+              }}
+              placeholder="0x…"
+            />
           </div>
-          <input id="fl-bind-adapter" type="text" value={adapterAddress} onChange={e => setAdapterAddress(e.target.value)} placeholder="0x…（未使用请留空）" />
+          <div className="apyx-field apyx-field-span-2">
+            <label htmlFor="fl-bind-owner">冷钱包 Owner 地址（必填，绑定时上链核验）</label>
+            <input id="fl-bind-owner" type="text" value={expectedOwner} onChange={e => setExpectedOwner(e.target.value)} placeholder="0x…" />
+          </div>
+          <div className="apyx-field apyx-field-span-2">
+            <label htmlFor="fl-bind-codehash">代码指纹 expectedCodeHash</label>
+            <input id="fl-bind-codehash" type="text" value={expectedCodeHash} onChange={e => setExpectedCodeHash(e.target.value)} placeholder="0x…（64 位十六进制）" />
+          </div>
+          <div className="apyx-field apyx-field-span-2">
+            <label htmlFor="fl-bind-market">Morpho Market ID（apyUSD / USDC 或 apyUSD / apxUSD）</label>
+            <input id="fl-bind-market" type="text" value={marketId} onChange={e => setMarketId(e.target.value)} placeholder={FLASH_LOOP_CONTRACTS.morphoApyUsdcMarketId} />
+          </div>
+          <div className="apyx-field">
+            <div className="apyx-label-row">
+              <label htmlFor="fl-bind-adapter">PoolSwapAdapter 地址（可选，需与指纹成对固定）</label>
+              {(adapterAddress || adapterCodeHash) ? (
+                <button
+                  type="button"
+                  className="apyx-seg-btn"
+                  disabled={busy}
+                  onClick={() => {
+                    setAdapterAddress('');
+                    setAdapterCodeHash('');
+                  }}
+                >
+                  清除 Adapter
+                </button>
+              ) : null}
+            </div>
+            <input id="fl-bind-adapter" type="text" value={adapterAddress} onChange={e => setAdapterAddress(e.target.value)} placeholder="0x…（未使用请留空）" />
+          </div>
+          <div className="apyx-field">
+            <label htmlFor="fl-bind-adapter-hash">PoolSwapAdapter 代码指纹 adapterCodeHash</label>
+            <input id="fl-bind-adapter-hash" type="text" value={adapterCodeHash} onChange={e => setAdapterCodeHash(e.target.value)} placeholder="0x…（64 位 keccak256）" />
+          </div>
+          <div className="apyx-field apyx-field-span-2">
+            <label htmlFor="fl-bind-pk">Operator 热私钥（64 位 hex，须为独立私钥，不回显）</label>
+            <input id="fl-bind-pk" type="password" autoComplete="off" value={operatorPrivateKey} onChange={e => setOperatorPrivateKey(e.target.value)} placeholder="0x…" />
+          </div>
+          <div className="apyx-field">
+            <label htmlFor="fl-bind-rpc">HTTP RPC（可选，留空用公共节点）</label>
+            <input id="fl-bind-rpc" type="text" value={rpcUrl} onChange={e => setRpcUrl(e.target.value)} placeholder="https://..." />
+          </div>
+          <div className="apyx-field">
+            <label htmlFor="fl-bind-ws">WebSocket RPC（可选，wss://）</label>
+            <input id="fl-bind-ws" type="text" value={wsRpcUrl} onChange={e => setWsRpcUrl(e.target.value)} placeholder="wss://..." />
+          </div>
         </div>
-        <div className="apyx-field">
-          <label htmlFor="fl-bind-adapter-hash">PoolSwapAdapter 代码指纹 adapterCodeHash</label>
-          <input id="fl-bind-adapter-hash" type="text" value={adapterCodeHash} onChange={e => setAdapterCodeHash(e.target.value)} placeholder="0x…（64 位 keccak256）" />
-        </div>
-        <div className="apyx-field apyx-field-span-2">
-          <label htmlFor="fl-bind-pk">Operator 热私钥（64 位 hex，须为独立私钥，不回显）</label>
-          <input id="fl-bind-pk" type="password" autoComplete="off" value={operatorPrivateKey} onChange={e => setOperatorPrivateKey(e.target.value)} placeholder="0x…" />
-        </div>
-        <div className="apyx-field">
-          <label htmlFor="fl-bind-rpc">HTTP RPC（可选，留空用公共节点）</label>
-          <input id="fl-bind-rpc" type="text" value={rpcUrl} onChange={e => setRpcUrl(e.target.value)} placeholder="https://..." />
-        </div>
-        <div className="apyx-field">
-          <label htmlFor="fl-bind-ws">WebSocket RPC（可选，wss://）</label>
-          <input id="fl-bind-ws" type="text" value={wsRpcUrl} onChange={e => setWsRpcUrl(e.target.value)} placeholder="wss://..." />
-        </div>
-      </div>
 
-      <div className="apyx-btn-row">
-        <button type="button" className="button primary" disabled={busy} onClick={() => void handleBind()}>
-          <KeyRound size={14} aria-hidden="true" /> {busy ? '链上核验中…' : '核验并绑定金库'}
-        </button>
-        <button type="button" className="button secondary" disabled={busy} onClick={() => void handleSaveOfflineEmergencyBinding()}>
-          以纯本机应急恢复模式保存绑定
-        </button>
-      </div>
+        <div className="apyx-btn-row">
+          <button type="button" className="button primary" disabled={busy} onClick={() => void handleBind()}>
+            <KeyRound size={14} aria-hidden="true" /> {busy ? '链上核验中…' : '核验并绑定金库'}
+          </button>
+          <button type="button" className="button secondary" disabled={busy} onClick={() => void handleSaveOfflineEmergencyBinding()}>
+            以纯本机应急恢复模式保存绑定
+          </button>
+        </div>
+      </>}
     </div>
   </section>;
 }
@@ -3557,6 +3759,8 @@ function FlashLoopOwnerConsole({
 export function ApyxLoopVaultPanel({
   state,
   binding,
+  otherModuleOperators = [],
+  onDeployedProfile,
   onRememberBinding,
   onClearBinding,
   liveError,
@@ -3570,6 +3774,8 @@ export function ApyxLoopVaultPanel({
 }: {
   state: FlashLoopStateView;
   binding: FlashLoopVaultBinding | null;
+  otherModuleOperators?: readonly (string | null | undefined)[];
+  onDeployedProfile?: (profileFile: DeployedProfileFile) => void;
   onRememberBinding: (pin: FlashLoopVaultBinding, options?: { offlineEmergency?: boolean }) => void;
   onClearBinding: () => void;
   liveError: string | null;
@@ -3588,6 +3794,8 @@ export function ApyxLoopVaultPanel({
     return <FlashLoopBindSection
       state={state}
       binding={binding}
+      otherModuleOperators={otherModuleOperators}
+      onDeployedProfile={onDeployedProfile}
       onOpenOfflineConsole={binding && onOfflineEmergencyChange ? () => onOfflineEmergencyChange(true) : undefined}
       onRememberBinding={onRememberBinding}
       onRefresh={onRefresh}

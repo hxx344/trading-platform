@@ -15,8 +15,9 @@ import { FLASH_LOOP_CONTRACTS, FLASH_LOOP_MARKETS } from '../src/apyx/flash-loop
 import { DEFAULT_VAULT_V3_GUARD_DRAFT, parseVaultProfileJson, validateVaultGuardDraft } from '../web/src/apyx-exec-form.ts';
 import { DEFAULT_FLASH_LOOP_GUARD_DRAFT, parseFlashLoopProfileJson, validateFlashLoopGuardDraft } from '../web/src/apyx-flash-loop-form.ts';
 import {
-  VAULT_DEPLOY_CONSTRUCTOR_TYPES, buildCowDeployPlan, buildDeployedProfile, buildLoopDeployPlan, checkDeployedCode,
-  clearPendingVaultDeploy, parseVaultArtifact, predictDeployAddress, probeVaultDeploy, readPendingVaultDeploy, savePendingVaultDeploy,
+  AUTO_BIND_RETRY_DELAYS_MS, VAULT_DEPLOY_CONSTRUCTOR_TYPES, buildCowDeployPlan, buildDeployedProfile, buildLoopDeployPlan, checkDeployedCode,
+  clearPendingVaultDeploy, formatDeployedProfileFile, generateUniqueOperatorKey, isTransientBindRpcError, operatorAddressFromPrivateKey,
+  parseVaultArtifact, predictDeployAddress, probeVaultDeploy, readPendingVaultDeploy, runWithTransientBindRetry, savePendingVaultDeploy,
   stripPlanData, type PendingVaultDeploy, type VaultArtifact, type VaultDeployProbeIo,
 } from '../web/src/apyx-vault-deploy.ts';
 import { sendBrowserDeployTx, type Eip1193Provider } from '../web/src/eth-browser-wallet.ts';
@@ -351,7 +352,149 @@ test('创建交易：本地校验全部通过后才回调 onBeforeSend，再调�
   assert.deepEqual(order, [], '校验失败时不落意图记录、不发送');
 });
 
-test('部署面板静态门禁：严守 CSP、零字节码、零旧合约名，私钥只用于本机推导地址', () => {
+test('自动生成专用热钱包：避开冷钱包、已知 Operator 与协议常量，全部碰撞时 fail-closed 报错', () => {
+  // 确定性字节序列：前两次返回 scalar=1（对应已知地址），第三次返回 scalar=2
+  const key1Bytes = new Uint8Array(32); key1Bytes[31] = 1;
+  const key2Bytes = new Uint8Array(32); key2Bytes[31] = 2;
+  const key1Hex = `0x${'00'.repeat(31)}01`;
+  const key2Hex = `0x${'00'.repeat(31)}02`;
+  const addr1 = operatorAddressFromPrivateKey(key1Hex);
+  const addr2 = operatorAddressFromPrivateKey(key2Hex);
+  assert.ok(addr1 && addr2 && addr1 !== addr2);
+  assert.equal(operatorAddressFromPrivateKey(key1Hex.slice(2)), addr1);
+  assert.equal(operatorAddressFromPrivateKey('0x1234'), null);
+  assert.equal(operatorAddressFromPrivateKey(`0x${'00'.repeat(32)}`), null);
+
+  let calls = 0;
+  const upperHexAddr1 = `0x${addr1.slice(2).toUpperCase()}`;
+  const gen = generateUniqueOperatorKey([upperHexAddr1, null, undefined, 'not-an-address'], bytes => {
+    calls += 1;
+    bytes.set(calls <= 2 ? key1Bytes : key2Bytes);
+    return bytes;
+  });
+  assert.equal(calls, 3);
+  assert.equal(gen.privateKey, key2Hex);
+  assert.equal(gen.address, addr2);
+
+  // 连续 16 次全部碰撞时必须拒绝而非返回碰撞地址
+  assert.throws(
+    () => generateUniqueOperatorKey([addr1], bytes => { bytes.set(key1Bytes); return bytes; }),
+    /未能生成不冲突的专用 Operator 热钱包/,
+  );
+
+  // 真实 CSPRNG 生成两次应当合法且互不相同
+  const a = generateUniqueOperatorKey([OWNER]);
+  const b = generateUniqueOperatorKey([OWNER, a.address]);
+  assert.match(a.privateKey, /^0x[0-9a-f]{64}$/);
+  assert.match(a.address, /^0x[0-9a-f]{40}$/);
+  assert.equal(operatorAddressFromPrivateKey(a.privateKey), a.address);
+  assert.notEqual(a.address, b.address);
+  assert.notEqual(a.address, OWNER);
+});
+
+test('formatDeployedProfileFile 生成可下载 profile.json 且零私钥', () => {
+  const vault = predictDeployAddress(OWNER, 9);
+  const codeHash = keccak256(RUNTIME);
+  const cow = buildCowDeployPlan(loaded('cow'), {
+    owner: OWNER, operator: OPERATOR, domainName: 'Vault', domainVersion: '1', enableKyber: true, enableApyUsd: true, guard: cowGuard(),
+  });
+  assert.ok(cow.ok);
+  const cowFile = formatDeployedProfileFile(stripPlanData(cow.value), vault, codeHash);
+  assert.equal(cowFile.filename, `profile-cow-${vault.slice(2, 10)}.json`);
+  assert.equal(cowFile.content.includes('privateKey'), false);
+  const parsedCow = parseVaultProfileJson(cowFile.content);
+  assert.ok(parsedCow.ok && parsedCow.profile.vaultAddress === vault);
+
+  const loop = buildLoopDeployPlan(loaded('loop'), { owner: OWNER, operator: OPERATOR, market: 'apyusd-usdc', routers: ['paraswap'], guard: loopGuard() });
+  assert.ok(loop.ok);
+  const loopFile = formatDeployedProfileFile(stripPlanData(loop.value), vault, codeHash);
+  assert.equal(loopFile.filename, `profile-loop-${vault.slice(2, 10)}.json`);
+  const parsedLoop = parseFlashLoopProfileJson(loopFile.content);
+  assert.ok(parsedLoop.ok && parsedLoop.profile.vaultAddress === vault);
+});
+
+test('自动绑定瞬态 RPC 重试：仅重试确定未落盘的节点滞后错误，401/角色冲突/超时绝不重试，卸载即停', async () => {
+  assert.deepEqual([...AUTO_BIND_RETRY_DELAYS_MS], [2_500, 4_000, 6_000]);
+  assert.equal(isTransientBindRpcError({ status: 409, code: 'vault_code_missing' }), true);
+  assert.equal(isTransientBindRpcError({ status: 502, code: 'rpc_unavailable' }), true);
+  assert.equal(isTransientBindRpcError({ status: 502, code: 'rpc_incomplete' }), true);
+  assert.equal(isTransientBindRpcError({ status: 502, code: '' }), true);
+  assert.equal(isTransientBindRpcError({ status: 502 }), true);
+
+  for (const nonTransient of [
+    { status: 401, code: 'unauthorized' },
+    { status: 400, code: 'bad_request' },
+    { status: 409, code: 'wallet_exists' },
+    { status: 409, code: 'wallet_shared' },
+    { status: 409, code: 'operator_mismatch' },
+    { status: 409, code: 'vault_code_mismatch' },
+    { status: 409, code: 'owner_mismatch' },
+    { status: 502, code: 'upstream_other' },
+    new DOMException('timeout', 'TimeoutError'),
+    new Error('network abort'),
+  ]) {
+    assert.equal(isTransientBindRpcError(nonTransient), false);
+  }
+
+  // 前两次返回 vault_code_missing / rpc_unavailable，第三次成功
+  const retryLog: Array<[number, number, number]> = [];
+  const sleeps: number[] = [];
+  let tries = 0;
+  const res = await runWithTransientBindRetry(async () => {
+    tries += 1;
+    if (tries === 1) throw Object.assign(new Error('not synced'), { status: 409, code: 'vault_code_missing' });
+    if (tries === 2) throw Object.assign(new Error('rpc down'), { status: 502, code: 'rpc_unavailable' });
+    return 'bound';
+  }, {
+    delaysMs: [10, 20, 30],
+    onRetry: (nextAttempt, totalAttempts, delayMs) => { retryLog.push([nextAttempt, totalAttempts, delayMs]); },
+    sleep: async ms => { sleeps.push(ms); },
+  });
+  assert.equal(res, 'bound');
+  assert.equal(tries, 3);
+  assert.deepEqual(retryLog, [[2, 4, 10], [3, 4, 20]]);
+  assert.deepEqual(sleeps, [10, 20]);
+
+  // 401 立刻失败不重试
+  let authTries = 0;
+  await assert.rejects(
+    runWithTransientBindRetry(async () => {
+      authTries += 1;
+      throw Object.assign(new Error('expired'), { status: 401, code: 'unauthorized' });
+    }, { delaysMs: [10, 20], sleep: async () => {} }),
+    /expired/,
+  );
+  assert.equal(authTries, 1);
+
+  // 卸载中止：sleep 后 shouldAbort 为 true 不再发下一次请求
+  let aborted = false;
+  let abortTries = 0;
+  await assert.rejects(
+    runWithTransientBindRetry(async () => {
+      abortTries += 1;
+      throw Object.assign(new Error('lag'), { status: 409, code: 'vault_code_missing' });
+    }, {
+      delaysMs: [10, 20],
+      shouldAbort: () => aborted,
+      sleep: async () => { aborted = true; },
+    }),
+    /lag/,
+  );
+  assert.equal(abortTries, 1);
+
+  // 耗尽重试次数后抛出最后一次错误
+  let exhaustTries = 0;
+  await assert.rejects(
+    runWithTransientBindRetry(async () => {
+      exhaustTries += 1;
+      throw Object.assign(new Error(`lag-${exhaustTries}`), { status: 502, code: 'rpc_incomplete' });
+    }, { delaysMs: [5, 10], sleep: async () => {} }),
+    /lag-3/,
+  );
+  assert.equal(exhaustTries, 3);
+});
+
+test('部署面板静态门禁：严守 CSP、零字节码、零旧合约名，私钥只用于本机推导地址且不落盘', () => {
   for (const rel of ['web/src/ApyxVaultDeployPanel.tsx', 'web/src/apyx-vault-deploy.ts']) {
     const raw = readFileSync(join(process.cwd(), rel), 'utf8');
     const code = raw.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
@@ -363,4 +506,8 @@ test('部署面板静态门禁：严守 CSP、零字节码、零旧合约名，�
   const panel = readFileSync(join(process.cwd(), 'web/src/ApyxVaultDeployPanel.tsx'), 'utf8');
   assert.equal(/api\(|fetch\(/.test(panel), false, '部署面板不得请求服务端');
   assert.equal(/operatorPrivateKey[^\n]*(setItem|save|JSON\.stringify)/.test(panel), false, '部署面板不得保存 Operator 私钥');
+  for (const rel of ['web/src/ApyxWalletTab.tsx', 'web/src/ApyxLoopVaultPanel.tsx']) {
+    const raw = readFileSync(join(process.cwd(), rel), 'utf8');
+    assert.equal(/(deployOperatorKey|operatorPrivateKey)[^\n]*(localStorage|sessionStorage|setItem|savePendingVaultDeploy|downloadJsonFile)/.test(raw), false, `${rel} 不得将热私钥持久化或写入下载文件`);
+  }
 });

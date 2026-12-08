@@ -3,6 +3,7 @@
 import { AbiCoder, Interface, type ParamType } from 'ethers/abi';
 import { getCreateAddress } from 'ethers/address';
 import { keccak256 } from 'ethers/crypto';
+import { computeAddress } from 'ethers/transaction';
 import { toUtf8Bytes } from 'ethers/utils';
 import {
   APYX_CONTRACTS, COW_CONTRACTS, COW_MAINNET_DOMAIN_SEPARATOR_HEX, KYBER_DSLO_CONTRACTS, KYBER_DSLO_DOMAIN_SEPARATOR_HEX,
@@ -11,7 +12,7 @@ import { FLASH_LOOP_CONTRACTS, FLASH_LOOP_MARKETS, type FlashLoopMarketKey } fro
 import type { SerializedVaultGuardConfig } from '../../src/apyx/wallet.ts';
 import type { SerializedFlashLoopGuardConfig } from '../../src/apyx/flash-loop-wallet.ts';
 import { normalizedApyxAddress } from './apyx-address.ts';
-import { isValidVaultDomainNameInput, isValidVaultDomainVersionInput } from './apyx-exec-form.ts';
+import { generateRandomEthPrivateKey, isValidVaultDomainNameInput, isValidVaultDomainVersionInput } from './apyx-exec-form.ts';
 
 export type VaultDeployKind = 'cow' | 'loop';
 
@@ -358,6 +359,117 @@ export function buildDeployedProfile(plan: VaultDeployPlan | PendingVaultDeploy[
 
 export function predictDeployAddress(from: string, nonce: number): string {
   return getCreateAddress({ from, nonce }).toLowerCase();
+}
+
+export interface DeployedProfileFile {
+  kind: VaultDeployKind;
+  vaultAddress: string;
+  filename: string;
+  content: string;
+  profile: Record<string, unknown>;
+}
+
+/** 生成可下载的 profile.json 文件名与文本内容（零私钥）。 */
+export function formatDeployedProfileFile(
+  plan: VaultDeployPlan | PendingVaultDeploy['plan'],
+  vaultAddress: string,
+  expectedCodeHash: string,
+): DeployedProfileFile {
+  const vault = normalizedApyxAddress(vaultAddress) ?? vaultAddress.toLowerCase();
+  const profile = buildDeployedProfile(plan, vault, expectedCodeHash);
+  return {
+    kind: plan.kind,
+    vaultAddress: vault,
+    filename: `profile-${plan.kind}-${vault.slice(2, 10)}.json`,
+    content: `${JSON.stringify(profile, null, 2)}\n`,
+    profile,
+  };
+}
+
+/** 从私钥仅在内存推导小写以太坊地址；格式无效返回 null。 */
+export function operatorAddressFromPrivateKey(rawKey: string): string | null {
+  const clean = rawKey.trim();
+  if (!/^(0x)?[0-9a-fA-F]{64}$/.test(clean)) return null;
+  try {
+    return computeAddress(clean.startsWith('0x') ? clean : `0x${clean}`).toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
+const PROTOCOL_RESERVED_ADDRESSES: readonly string[] = [
+  ZERO_ADDR,
+  APYX_CONTRACTS.usdc,
+  APYX_CONTRACTS.apxUsd,
+  APYX_CONTRACTS.apyUsd,
+  APYX_CONTRACTS.morphoBlue,
+  COW_CONTRACTS.settlement,
+  COW_CONTRACTS.vaultRelayer,
+  KYBER_DSLO_CONTRACTS.protocol,
+  KYBER_DSLO_CONTRACTS.feeRecipient,
+  ...LOOP_DEPLOY_ROUTERS.map(r => r.address),
+].map(addr => addr.toLowerCase());
+
+/** 在浏览器内存生成新的专用 Operator 热私钥，自动避开排除列表（冷钱包、已知其他模块 Operator 等）与平台协议常量地址。 */
+export function generateUniqueOperatorKey(
+  excludeAddresses: readonly (string | null | undefined)[] = [],
+  fillRandom?: (bytes: Uint8Array) => Uint8Array,
+): { privateKey: string; address: string } {
+  const excluded = new Set<string>(PROTOCOL_RESERVED_ADDRESSES);
+  for (const raw of excludeAddresses) {
+    const addr = normalizedApyxAddress(raw);
+    if (addr) excluded.add(addr);
+  }
+  for (let attempt = 0; attempt < 16; attempt += 1) {
+    const privateKey = generateRandomEthPrivateKey(fillRandom);
+    const address = computeAddress(privateKey).toLowerCase();
+    if (!excluded.has(address)) return { privateKey, address };
+  }
+  throw new Error('未能生成不冲突的专用 Operator 热钱包，请重试');
+}
+
+export const AUTO_BIND_RETRY_DELAYS_MS = [2_500, 4_000, 6_000] as const;
+
+const TRANSIENT_BIND_ERROR_CODES = new Set([
+  'vault_code_missing',
+  'rpc_unavailable',
+  'rpc_incomplete',
+]);
+
+/** 仅把后端确定尚未落盘的 RPC 滞后/节点暂不可用归类为可自动重试错误；401/400/角色冲突/超时绝不盲目重试。 */
+export function isTransientBindRpcError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const err = error as { status?: unknown; code?: unknown };
+  const code = typeof err.code === 'string' ? err.code : '';
+  const status = typeof err.status === 'number' ? err.status : null;
+  if (TRANSIENT_BIND_ERROR_CODES.has(code)) return true;
+  return status === 502 && code === '';
+}
+
+/** 部署上链后自动绑定的有界退避重试：仅针对服务端 RPC 尚未追上最新区块等瞬态错误，组件卸载或中止时立即停止。 */
+export async function runWithTransientBindRetry<T>(
+  attempt: (attemptIndex: number) => Promise<T>,
+  opts: {
+    delaysMs?: readonly number[];
+    onRetry?: (nextAttempt: number, totalAttempts: number, delayMs: number, error: unknown) => void;
+    shouldAbort?: () => boolean;
+    sleep?: (ms: number) => Promise<void>;
+  } = {},
+): Promise<T> {
+  const delays = opts.delaysMs ?? AUTO_BIND_RETRY_DELAYS_MS;
+  const totalAttempts = delays.length + 1;
+  const sleep = opts.sleep ?? (ms => new Promise<void>(resolve => { globalThis.setTimeout(resolve, ms); }));
+  for (let i = 0; ; i += 1) {
+    try {
+      return await attempt(i);
+    } catch (error) {
+      if (i >= delays.length || opts.shouldAbort?.() || !isTransientBindRpcError(error)) throw error;
+      const delayMs = delays[i]!;
+      opts.onRetry?.(i + 2, totalAttempts, delayMs, error);
+      await sleep(delayMs);
+      if (opts.shouldAbort?.()) throw error;
+    }
+  }
 }
 
 /** 链上运行码与产物指纹核对：空代码视为未部署，非空但不符视为异常。 */

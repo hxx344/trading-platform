@@ -1,0 +1,573 @@
+// Apyx 一键部署金库（CoW + 循环贷）自动生成热钱包与部署后自动绑定真实无头 Chrome 验收（1280×800 与 390×844）。
+import assert from 'node:assert/strict';
+import { after, before, describe, test } from 'node:test';
+import { Interface } from 'ethers/abi';
+import { getCreateAddress } from 'ethers/address';
+import { keccak256 } from 'ethers/crypto';
+import { computeAddress } from 'ethers/transaction';
+import { APYX_CONTRACTS, COW_CONTRACTS } from '../../src/apyx/contracts.ts';
+import { DEFAULT_APYX_EXEC_CONFIG } from '../../src/apyx/exec-types.ts';
+import { DEFAULT_FLASH_LOOP_CONFIG, FLASH_LOOP_CONTRACTS, MORPHO_APY_USDC_LLTV_18 } from '../../src/apyx/flash-loop-types.ts';
+import { registerModuleHttp } from '../../src/module-routes.ts';
+import { VAULT_BINDING_STORAGE_KEY } from '../src/apyx-vault-binding.ts';
+import { VAULT_DEPLOY_CONSTRUCTOR_TYPES } from '../src/apyx-vault-deploy.ts';
+import { launchBrowser, mobile, openPage, serve, viewport } from './fixture.mjs';
+
+const COLD_OWNER = '0x1111111111111111111111111111111111111111';
+const ZERO_ADDR = '0x0000000000000000000000000000000000000000';
+const RUNTIME = '0x600160005260206000f3';
+const RUNTIME_HASH = keccak256(RUNTIME).toLowerCase();
+
+function makeArtifactJson(kind) {
+  const iface = new Interface([`constructor(${VAULT_DEPLOY_CONSTRUCTOR_TYPES[kind]})`, 'function ping() view returns (uint256)']);
+  return JSON.stringify({
+    name: kind === 'cow' ? 'CowSignerVault' : 'MorphoLoopVault',
+    abi: JSON.parse(iface.formatJson()),
+    creation: `0x60aa60bb${RUNTIME.slice(2)}`,
+    runtime: RUNTIME,
+    runtimeCodeHash: RUNTIME_HASH,
+    immutables: [],
+  });
+}
+
+function makeSnapshot(now) {
+  return {
+    generatedAt: now,
+    protocol: { cappedCr: 0.99, cappedCrAt: now, apyVaultRate: 1.4696, apxSupply: 25_000_000, apySupply: 15_000_000 },
+    ratios: { apxToCr: 0.985, apyToVault: 0.98, apyToNav: 0.965, zone: 'normal' },
+    curves: {
+      apxUsdc: { pool: APYX_CONTRACTS.curveApxUsdc, buyPrice: 0.98, sellPrice: 0.975, usdcBalance: 2_000_000, apxBalance: 2_000_000 },
+      apyApx: { pool: APYX_CONTRACTS.curveApyApx, buyPrice: 1.46, sellPrice: 1.45, apxBalance: 1_500_000, apyBalance: 1_000_000 },
+    },
+    morpho: { markets: [] },
+    strc: { markPrice: 100, oracleUsd: 100, liveEstimatedCr: 0.99, offHours: false, updatedAt: now },
+    sources: { rpc: { ok: true, at: now, error: null }, morpho: { ok: true, at: now, error: null }, strc: { ok: true, at: now, error: null } },
+    storage: { persisted: true, degraded: false, error: null, oracleRounds: 1, sampleCount: 1, backfillState: 'done', oldestOracleAt: now, latestOracleAt: now, oldestSampleAt: now, latestSampleAt: now },
+  };
+}
+
+function makeExecState(bound, now) {
+  const configured = Boolean(bound);
+  return {
+    available: true,
+    mode: 'observe',
+    status: 'stopped',
+    sessionId: null,
+    bootRecovered: true,
+    bootRecoveryError: null,
+    haltReason: null,
+    cooldownUntil: null,
+    cooldownReason: null,
+    blockReason: null,
+    config: { ...DEFAULT_APYX_EXEC_CONFIG, minEthGas: 0 },
+    configRevision: 3,
+    configUpdatedAt: now,
+    anchor: {
+      ok: true, anchorCr: 0.99, cappedCr: 0.99, liveEstimatedCr: 0.99, strcAdjusted: false, reason: null,
+      strcRefPrice: 100, strcSource: 'binance_connector', strcDrop1mPct: 0, strcDrop5mPct: 0, curveApxSpotSell: 0.98,
+    },
+    tierPreviews: [],
+    wallet: configured ? {
+      configured: true,
+      mode: 'vault',
+      address: bound.vaultAddress,
+      tradingAddress: bound.vaultAddress,
+      operatorAddress: bound.operator,
+      vaultAddress: bound.vaultAddress,
+      expectedCodeHash: bound.expectedCodeHash,
+      domainName: bound.domainName,
+      domainVersion: bound.domainVersion,
+      expectedOwner: bound.expectedOwner,
+      approveSupported: false,
+      rpcHost: 'eth.example.com',
+      customRpc: false,
+      error: null,
+      onchain: {
+        address: bound.vaultAddress,
+        chainId: 1,
+        blockNumber: 25_000_000,
+        blockTimestamp: now,
+        nonce: 0,
+        ethWei: '0',
+        usdcBalanceRaw: '0',
+        apxBalanceRaw: '0',
+        usdcAllowanceRaw: '0',
+        apxAllowanceRaw: '0',
+        checkedAt: now,
+      },
+      vault: {
+        vaultAddress: bound.vaultAddress,
+        expectedCodeHash: bound.expectedCodeHash,
+        codeHashActual: bound.expectedCodeHash,
+        codeVerified: true,
+        codeHashMismatch: false,
+        codeMissing: false,
+        stateReadUnauthorized: false,
+        owner: bound.expectedOwner,
+        pendingOwner: ZERO_ADDR,
+        operator: bound.operator,
+        operatorMatches: true,
+        ownerSeparationOk: true,
+        paused: false,
+        orderEpoch: '1',
+        settlement: COW_CONTRACTS.settlement.toLowerCase(),
+        vaultRelayer: COW_CONTRACTS.vaultRelayer.toLowerCase(),
+        quoteToken: APYX_CONTRACTS.usdc.toLowerCase(),
+        baseToken: APYX_CONTRACTS.apxUsd.toLowerCase(),
+        protocolMatches: true,
+        pairMatches: true,
+        domainMatches: true,
+        maxBuyPriceRaw: '92000000',
+        minSellPriceRaw: '94000000',
+        maxOrderDuration: 600,
+        allowSellOrders: false,
+        vaultEthWei: '0',
+        checkedAt: now,
+        error: null,
+      },
+      onchainError: null,
+      pendingApproves: [],
+      recentApproves: [],
+      pendingVaultTxs: [],
+      recentVaultTxs: [],
+    } : {
+      configured: false,
+      mode: 'vault',
+      address: null,
+      tradingAddress: null,
+      operatorAddress: null,
+      vaultAddress: null,
+      expectedCodeHash: null,
+      domainName: null,
+      domainVersion: null,
+      expectedOwner: null,
+      approveSupported: false,
+      rpcHost: null,
+      customRpc: false,
+      error: null,
+      onchain: null,
+      vault: null,
+      onchainError: null,
+      pendingApproves: [],
+      recentApproves: [],
+      pendingVaultTxs: [],
+      recentVaultTxs: [],
+    },
+    binance: { configured: false, accountId: null, accountMode: null, symbol: 'STRCUSDT', rules: null, book: null, l205BlockedReason: null },
+    summary: {
+      activeOrderCount: 0, activeBuyNotionalUsdc: 0, grossBuyNotionalUsdc: 0, rolloverOrderCount: 0,
+      openPositionCount: 0, attentionPositionCount: 0, heldApxUsd: 0, heldCostUsdc: 0,
+      netShortStrcQty: '0', todayRealizedPnlUsd: 0, remainingBudgetUsdc: 3000,
+    },
+    liveReady: false,
+    liveBlockers: [],
+    activeOrders: [],
+    recentOrders: [],
+    activePositions: [],
+    recentHedges: [],
+    updatedAt: now,
+  };
+}
+
+function makeFlashState(bound, now) {
+  const configured = Boolean(bound);
+  return {
+    status: 'stopped',
+    mode: 'observe',
+    sessionId: '11111111-1111-4111-8111-111111111111',
+    revision: 4,
+    haltReason: null,
+    lastError: null,
+    lastBlockNumber: 25_000_100,
+    lastTickAt: now,
+    updatedAt: now,
+    config: { ...DEFAULT_FLASH_LOOP_CONFIG },
+    watcher: {
+      state: 'idle', wsConfigured: false, wsConnected: false, fallbackPolling: false,
+      lastBlockNumber: 25_000_100, lastBlockAt: now, lastSource: 'http', reconnectAttempts: 0, lastError: null,
+    },
+    wallet: configured ? {
+      configured: true,
+      vaultAddress: bound.vaultAddress,
+      operatorAddress: bound.operator,
+      expectedOwner: bound.expectedOwner,
+      expectedCodeHash: bound.expectedCodeHash,
+      marketId: bound.marketId,
+      rpcHost: 'eth.example.com',
+      wsRpcHost: null,
+      flashbotsIdentityAddress: '0xdddddddddddddddddddddddddddddddddddddddd',
+      onchain: {
+        chainId: 1,
+        blockNumber: 25_000_100,
+        blockTimestamp: now,
+        baseFeePerGasWei: '15000000000',
+        operatorAddress: bound.operator,
+        operatorNonce: 0,
+        operatorEthWei: '0',
+        vaultAddress: bound.vaultAddress,
+        expectedCodeHash: bound.expectedCodeHash,
+        codeHashActual: bound.expectedCodeHash,
+        codeVerified: true,
+        codeHashMismatch: false,
+        codeMissing: false,
+        stateReadUnauthorized: false,
+        marketMatches: true,
+        operatorMatches: true,
+        ownerSeparationOk: true,
+        paraswapAllowed: true,
+        pendleAllowed: true,
+        vaultEthWei: '0',
+        apxBalance: '0',
+        vaultRate18: '1469600000000000000',
+        cappedCr1e8: '99000000',
+        cappedCrUpdatedAtMs: now,
+        vaultState: {
+          owner: bound.expectedOwner,
+          pendingOwner: ZERO_ADDR,
+          operator: bound.operator,
+          paused: false,
+          morpho: APYX_CONTRACTS.morphoBlue.toLowerCase(),
+          marketId: bound.marketId,
+          loanToken: APYX_CONTRACTS.usdc.toLowerCase(),
+          collateralToken: APYX_CONTRACTS.apyUsd.toLowerCase(),
+          loanDecimals: 6,
+          collateralDecimals: 18,
+          lltv: MORPHO_APY_USDC_LLTV_18.toString(),
+          maxBuyPrice: '102000000',
+          minSellPrice: '105000000',
+          emergencyMinSellPrice: '80000000',
+          maxLtvBps: 6800,
+          emergencyLtvBps: 7500,
+          maxTotalDebt: '50000000000',
+          maxDebtIncreasePerTx: '25000000000',
+          maxEquityPerTx: '20000000000',
+          maxEquityTopUpPerTx: '2000000000',
+          remainingEquityBudget: '20000000000',
+          maxBribeWei: '0',
+          allowOperatorDeLoop: true,
+        },
+        positionState: {
+          collateral: '0', borrowShares: '0', debt: '0', oraclePrice: '1305600000000000000000000',
+          ltvBps: 0, healthFactor1e4: '0', loanBalance: '0', collateralBalance: '0', morphoAvailableLoan: '250000000000',
+        },
+        checkedAt: now,
+        error: null,
+      },
+      lastError: null,
+    } : {
+      configured: false,
+      vaultAddress: null,
+      operatorAddress: null,
+      expectedOwner: null,
+      expectedCodeHash: null,
+      marketId: null,
+      rpcHost: null,
+      wsRpcHost: null,
+      flashbotsIdentityAddress: null,
+      onchain: null,
+      lastError: null,
+    },
+    binance: { configured: false, account: null, symbol: 'STRCUSDT', externalConflict: null },
+    morpho: { availableUsdc: 250_000, utilization: 0.88, borrowApy: 0.145, oraclePrice: 1.3056, vaultRate: 1.4696 },
+    anchor: {
+      cappedCr: 0.99, liveEstimatedCr: 0.985, effectiveAnchorCr: 0.985, offHours: false,
+      apxSpotPrice: 0.98, apySpotPrice: 1.42, discountPct: 1.5, realAnchorLtvCapBps: 6800,
+    },
+    latestQuote: null,
+    activePositions: [],
+    recentTxs: [],
+    unlocks: [],
+    stats: { totalOpens: 0, totalDeLoops: 0, consecutiveReverts: 0, totalRealizedPnlUsdc: 0 },
+    blockers: [],
+  };
+}
+
+function makeStubModule(handlers) {
+  const now = Date.now();
+  return {
+    key: 'apyx',
+    enabled: () => true,
+    routes: [
+      { method: 'GET', path: '/api/apyx', handle: () => ({ status: 200, body: makeSnapshot(now) }) },
+      { method: 'GET', path: '/api/apyx/exec/state', handle: () => ({ status: 200, body: makeExecState(handlers.getCowBound(), now) }) },
+      { method: 'GET', path: '/api/apyx/exec/events', handle: () => ({ status: 200, body: { events: [] } }) },
+      { method: 'GET', path: '/api/apyx/flash-loop/state', handle: () => ({ status: 200, body: makeFlashState(handlers.getLoopBound(), now) }) },
+      { method: 'GET', path: '/api/apyx/flash-loop/events', handle: () => ({ status: 200, body: { events: [] } }) },
+      { method: 'POST', path: '/api/apyx/exec/wallet/setup', handle: async ctx => handlers.onCowSetup(await ctx.readJson()) },
+      { method: 'POST', path: '/api/apyx/flash-loop/wallet/setup', handle: async ctx => handlers.onLoopSetup(await ctx.readJson()) },
+    ],
+    fallbacks: [],
+  };
+}
+
+async function checkApyxLayout(page, label) {
+  const metrics = await page.evaluate(() => ({
+    overflow: Math.max(0, document.documentElement.scrollWidth - window.innerWidth),
+    styled: document.querySelectorAll('[style]').length,
+  }));
+  assert.equal(metrics.styled, 0, `${label}: 严禁在 Apyx 页面出现内联 style=`);
+  assert.equal(metrics.overflow, 0, `${label}: 出现横向溢出 ${metrics.overflow}px`);
+}
+
+async function injectMockColdWallet(page, { account, nonce, txHash, deployedAddress, runtimeCode, preconnected = false }) {
+  await page.addInitScript(({ account, nonce, txHash, deployedAddress, runtimeCode, preconnected }) => {
+    let connected = preconnected;
+    let sent = false;
+    const provider = {
+      async request({ method }) {
+        if (method === 'eth_chainId') return '0x1';
+        if (method === 'eth_requestAccounts') { connected = true; return [account]; }
+        if (method === 'eth_accounts') return connected ? [account] : [];
+        if (method === 'eth_getTransactionCount') return '0x' + nonce.toString(16);
+        if (method === 'eth_sendTransaction') {
+          sent = true;
+          return txHash;
+        }
+        if (method === 'eth_getTransactionByHash') {
+          return { from: account, nonce: '0x' + nonce.toString(16) };
+        }
+        if (method === 'eth_getTransactionReceipt') {
+          return sent || deployedAddress
+            ? { status: '0x1', contractAddress: deployedAddress }
+            : null;
+        }
+        if (method === 'eth_getCode') {
+          return sent || deployedAddress ? runtimeCode : '0x';
+        }
+        throw new Error('mock unsupported rpc: ' + method);
+      },
+      on() {},
+      removeListener() {},
+    };
+    const announce = () => {
+      window.dispatchEvent(new CustomEvent('eip6963:announceProvider', {
+        detail: {
+          info: { uuid: 'mock-cold-wallet', name: 'MockColdWallet', icon: '', rdns: 'io.mock.cold' },
+          provider,
+        },
+      }));
+    };
+    window.addEventListener('eip6963:requestProvider', announce);
+    announce();
+  }, { account, nonce, txHash, deployedAddress, runtimeCode, preconnected });
+}
+
+describe('Apyx 一键部署与自动生成热钱包浏览器验收', () => {
+  let browser;
+  before(async () => { browser = await launchBrowser(); });
+  after(async () => { await browser?.close(); });
+
+  test('1280×800 与 390×844 默认 3 步一键部署、自动生成热钱包零落盘，CoW 瞬态 RPC 重试后自动绑定并展示 profile.json 下载', async t => {
+    let cowBound = null;
+    const cowCalls = [];
+    const nonce = 7;
+    const predictedVault = getCreateAddress({ from: COLD_OWNER, nonce }).toLowerCase();
+    const txHash = `0x${'ab'.repeat(32)}`;
+
+    const stub = makeStubModule({
+      getCowBound: () => cowBound,
+      getLoopBound: () => null,
+      onCowSetup: body => {
+        cowCalls.push(body);
+        if (cowCalls.length === 1) {
+          return { status: 409, body: { code: 'vault_code_missing', error: '节点尚未同步到新部署的金库代码' } };
+        }
+        const operator = computeAddress(body.operatorPrivateKey).toLowerCase();
+        cowBound = {
+          vaultAddress: body.vaultAddress.toLowerCase(),
+          expectedOwner: body.expectedOwner.toLowerCase(),
+          expectedCodeHash: body.expectedCodeHash.toLowerCase(),
+          domainName: body.domainName,
+          domainVersion: body.domainVersion,
+          operator,
+        };
+        return { status: 200, body: { ok: true } };
+      },
+      onLoopSetup: () => ({ status: 500, body: { error: 'unexpected' } }),
+    });
+    const site = await serve(t, () => ({
+      moduleHttp: registerModuleHttp([stub]),
+      shell: () => ({ modules: { apyx: true }, monitor: null }),
+    }));
+
+    // 1) 桌面端 1280×800
+    const page = await openPage(t, browser, site, viewport);
+    await injectMockColdWallet(page, { account: COLD_OWNER, nonce, txHash, deployedAddress: predictedVault, runtimeCode: RUNTIME });
+    await page.goto(`${site.origin}/#/apyx/wallet`);
+    await page.getByRole('tab', { name: '一键部署新金库' }).waitFor();
+    await page.getByRole('heading', { name: '1. 选择编译产物' }).waitFor();
+    await page.getByRole('heading', { name: /2\. 冷钱包/ }).waitFor();
+    await page.getByRole('heading', { name: /3\. 确认并部署/ }).waitFor();
+
+    await checkApyxLayout(page, 'cow-deploy-1280');
+    const advancedOpen = await page.locator('details:has-text("高级参数")').evaluate(el => el.hasAttribute('open'));
+    assert.equal(advancedOpen, false, '高级参数默认应折叠');
+
+    // 自动生成的热钱包地址可见且未写入 localStorage / sessionStorage
+    const addrPill = page.locator('.apyx-pill.apyx-mono[title^="0x"]').first();
+    const firstOperator = (await addrPill.getAttribute('title'))?.trim().toLowerCase() ?? '';
+    assert.match(firstOperator, /^0x[0-9a-f]{40}$/);
+    const storageBefore = await page.evaluate(() => ({
+      local: JSON.stringify(localStorage),
+      session: JSON.stringify(sessionStorage),
+    }));
+    assert.equal(storageBefore.local.includes(firstOperator.slice(2)), false);
+    assert.equal(storageBefore.session.includes(firstOperator.slice(2)), false);
+
+    // 点「换一把」更新地址，点「备份私钥」可查看并隐藏
+    await page.getByRole('button', { name: '换一把' }).click();
+    const secondOperator = (await addrPill.getAttribute('title'))?.trim().toLowerCase() ?? '';
+    assert.match(secondOperator, /^0x[0-9a-f]{40}$/);
+    assert.notEqual(secondOperator, firstOperator);
+
+    await page.getByRole('button', { name: '备份私钥' }).click();
+    const revealedKey = (await page.locator('pre.apyx-code-block').textContent())?.trim() ?? '';
+    assert.match(revealedKey, /^0x[0-9a-f]{64}$/);
+    assert.equal(computeAddress(revealedKey).toLowerCase(), secondOperator);
+    await page.getByRole('button', { name: '隐藏私钥' }).click();
+    assert.equal(await page.locator('pre.apyx-code-block').count(), 0);
+
+    // 切到「绑定已有金库」再切回，确认传统路径完整保留
+    await page.getByRole('tab', { name: '绑定已有金库' }).click();
+    await page.getByText('导入 profile.json').waitFor();
+    await page.getByRole('tab', { name: '一键部署新金库' }).click();
+
+    // 第 1 步上传合成编译产物，第 2 步连接冷钱包，第 3 步部署并自动绑定（第 1 次 409 滞后，自动重试第 2 次成功）
+    await page.locator('input[type="file"]').first().setInputFiles({
+      name: 'CowSignerVault.json',
+      mimeType: 'application/json',
+      buffer: Buffer.from(makeArtifactJson('cow'), 'utf8'),
+    });
+    await page.getByRole('button', { name: /连接 MockColdWallet/ }).click();
+    await page.getByRole('button', { name: '用冷钱包部署并自动绑定' }).click();
+    await page.getByRole('button', { name: '部署并自动绑定', exact: true }).click();
+
+    await page.getByText(/新部署的 CoW 金库.*已自动绑定/).waitFor({ timeout: 10_000 });
+    await page.getByRole('button', { name: '下载 profile.json' }).waitFor();
+    assert.equal(cowCalls.length, 2, '应在第一次 vault_code_missing 后自动重试一次并成功');
+    assert.equal(cowCalls[1].vaultAddress.toLowerCase(), predictedVault);
+    assert.equal(cowCalls[1].expectedOwner.toLowerCase(), COLD_OWNER);
+    assert.equal(computeAddress(cowCalls[1].operatorPrivateKey).toLowerCase(), secondOperator);
+    await checkApyxLayout(page, 'cow-bound-1280');
+
+    const storageAfter = await page.evaluate(key => ({
+      pin: localStorage.getItem(key),
+      all: JSON.stringify(localStorage) + JSON.stringify(sessionStorage),
+    }), VAULT_BINDING_STORAGE_KEY);
+    assert.ok(storageAfter.pin && storageAfter.pin.includes(predictedVault));
+    assert.equal(storageAfter.all.includes(revealedKey.slice(2)), false, '热私钥绝不得写入浏览器存储');
+
+    // 2) 移动端 390×844：检查循环贷部署页零溢出与零内联样式
+    const mPage = await openPage(t, browser, site, mobile);
+    await mPage.goto(`${site.origin}/#/apyx/flash-loop`);
+    await mPage.getByRole('tab', { name: '一键部署新金库' }).waitFor();
+    await mPage.getByRole('heading', { name: '1. 选择编译产物' }).waitFor();
+    await checkApyxLayout(mPage, 'loop-deploy-390');
+  });
+
+  test('循环贷绑定失败保护内存热私钥并支持重试绑定；刷新丢失私钥后只填公参不误绑', async t => {
+    let loopBound = null;
+    let loopFailOnce = true;
+    const loopCalls = [];
+    const cowCalls = [];
+    const nonce = 11;
+    const predictedLoopVault = getCreateAddress({ from: COLD_OWNER, nonce }).toLowerCase();
+    const txHash = `0x${'cd'.repeat(32)}`;
+
+    const stub = makeStubModule({
+      getCowBound: () => null,
+      getLoopBound: () => loopBound,
+      onCowSetup: body => {
+        cowCalls.push(body);
+        return { status: 200, body: { ok: true } };
+      },
+      onLoopSetup: body => {
+        loopCalls.push(body);
+        if (loopFailOnce) {
+          loopFailOnce = false;
+          return { status: 400, body: { code: 'bad_rpc', error: '自定义 RPC 无法连通' } };
+        }
+        const operator = computeAddress(body.operatorPrivateKey).toLowerCase();
+        loopBound = {
+          vaultAddress: body.vaultAddress.toLowerCase(),
+          expectedOwner: body.expectedOwner.toLowerCase(),
+          expectedCodeHash: body.expectedCodeHash.toLowerCase(),
+          marketId: body.marketId.toLowerCase(),
+          operator,
+        };
+        return { status: 200, body: makeFlashState(loopBound, Date.now()) };
+      },
+    });
+    const site = await serve(t, () => ({
+      moduleHttp: registerModuleHttp([stub]),
+      shell: () => ({ modules: { apyx: true }, monitor: null }),
+    }));
+
+    // 1) 循环贷部署上链后首次绑定遇到非瞬态 400：保留内存私钥、禁用「换一把」与重复部署，点击「重试绑定」成功进入就绪态且保留「下载 profile.json」
+    const page = await openPage(t, browser, site, viewport);
+    await injectMockColdWallet(page, { account: COLD_OWNER, nonce, txHash, deployedAddress: predictedLoopVault, runtimeCode: RUNTIME });
+    await page.goto(`${site.origin}/#/apyx/flash-loop`);
+    await page.getByRole('tab', { name: '一键部署新金库' }).waitFor();
+    const generatedOp = (await page.locator('.apyx-pill.apyx-mono[title^="0x"]').first().getAttribute('title'))?.trim().toLowerCase() ?? '';
+    await page.locator('input[type="file"]').first().setInputFiles({
+      name: 'MorphoLoopVault.json',
+      mimeType: 'application/json',
+      buffer: Buffer.from(makeArtifactJson('loop'), 'utf8'),
+    });
+    await page.getByRole('button', { name: /连接 MockColdWallet/ }).click();
+    await page.getByRole('button', { name: '用冷钱包部署并自动绑定' }).click();
+    await page.getByRole('button', { name: '部署并自动绑定', exact: true }).click();
+
+    await page.getByRole('button', { name: '重试绑定' }).waitFor({ timeout: 8_000 });
+    assert.equal(loopCalls.length, 1);
+    assert.equal(await page.getByRole('button', { name: '换一把' }).isDisabled(), true, '待补绑时应锁定热钱包不可换一把');
+    assert.equal(await page.getByRole('button', { name: '用冷钱包部署并自动绑定' }).isDisabled(), true, '待补绑时应禁止误点重复部署');
+
+    await page.getByRole('button', { name: '重试绑定' }).click();
+    await page.getByText(/新部署的循环贷金库.*已自动绑定/).waitFor({ timeout: 8_000 });
+    await page.getByRole('button', { name: '下载 profile.json' }).waitFor();
+    assert.equal(loopCalls.length, 2);
+    assert.equal(loopCalls[1].vaultAddress.toLowerCase(), predictedLoopVault);
+    assert.equal(computeAddress(loopCalls[1].operatorPrivateKey).toLowerCase(), generatedOp);
+    await checkApyxLayout(page, 'loop-bound-1280');
+
+    // 2) 刷新页面后内存热私钥已丢失（在途记录的 Operator 与新生成的不同）：核对通过后绝不自动发绑定请求，改为引导前往手动补填私钥
+    const oldOp = '0x2222222222222222222222222222222222222222';
+    const pendingVault = getCreateAddress({ from: COLD_OWNER, nonce: 12 }).toLowerCase();
+    const page2 = await openPage(t, browser, site, viewport);
+    await injectMockColdWallet(page2, { account: COLD_OWNER, nonce: 12, txHash: `0x${'ef'.repeat(32)}`, deployedAddress: pendingVault, runtimeCode: RUNTIME });
+    await page2.addInitScript(({ pendingVault, oldOp, runtimeHash, coldOwner }) => {
+      localStorage.setItem('tp:apyx:vault-deploy:v1:cow', JSON.stringify({
+        kind: 'cow',
+        txHash: '0x' + 'ef'.repeat(32),
+        from: coldOwner,
+        nonce: 12,
+        predictedAddress: pendingVault,
+        expectedCodeHash: runtimeHash,
+        startedAt: Date.now() - 5_000,
+        plan: {
+          kind: 'cow',
+          owner: coldOwner,
+          operator: oldOp,
+          domainName: 'Vault',
+          domainVersion: '1',
+          secondaryBaseToken: null,
+          limitOrderProtocol: null,
+          protocolFeeRecipient: null,
+        },
+      }));
+    }, { pendingVault, oldOp, runtimeHash: RUNTIME_HASH, coldOwner: COLD_OWNER });
+
+    await page2.goto(`${site.origin}/#/apyx/wallet`);
+    await page2.getByText('与这笔部署的 Operator').waitFor();
+    await page2.getByRole('button', { name: '核对部署结果' }).click();
+    await page2.getByRole('button', { name: '前往填入私钥完成绑定' }).waitFor({ timeout: 8_000 });
+    assert.equal(cowCalls.length, 0, '内存私钥与链上 Operator 不一致时绝不得自动发送绑定请求');
+
+    await page2.getByRole('button', { name: '前往填入私钥完成绑定' }).click();
+    const filledVault = await page2.locator('#apyx-vault-addr').inputValue();
+    const filledKey = await page2.locator('#apyx-op-pk').inputValue();
+    assert.equal(filledVault.toLowerCase(), pendingVault);
+    assert.equal(filledKey, '', '不匹配的随机新私钥不得被拷入手动绑定表单');
+  });
+});

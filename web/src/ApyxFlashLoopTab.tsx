@@ -26,11 +26,13 @@ import { tradeRequestWritePath } from '../../src/trade-request.ts';
 import { api, ApiError } from './api.ts';
 import { useDialogGuard } from './AppDialog.tsx';
 import { ApyxLoopVaultPanel } from './ApyxLoopVaultPanel.tsx';
-import { copyTextSafe } from './apyx-browser-utils.ts';
+import { copyTextSafe, downloadJsonFile } from './apyx-browser-utils.ts';
+import type { DeployedProfileFile } from './apyx-vault-deploy.ts';
 import {
   clearFlashLoopBinding,
   flBrowserLiveStartBlocker,
   readFlashLoopBinding,
+  sameFlAddress,
   saveFlashLoopBinding,
   subscribeFlashLoopBinding,
   type FlashLoopVaultBinding,
@@ -101,6 +103,7 @@ import { Callout, TableEmpty } from './StateViews.tsx';
 export interface ApyxFlashLoopTabProps {
   state: FlashLoopStateView;
   liveError: string | null;
+  otherModuleOperators?: readonly (string | null | undefined)[];
   onRefresh: () => Promise<void>;
   onCommit?: (next: FlashLoopStateView) => void;
   onExpired: () => void;
@@ -108,7 +111,7 @@ export interface ApyxFlashLoopTabProps {
 
 // ---- 主组件：ApyxFlashLoopTab ----
 
-export function ApyxFlashLoopTab({ state, liveError, onRefresh, onCommit, onExpired }: ApyxFlashLoopTabProps) {
+export function ApyxFlashLoopTab({ state, liveError, otherModuleOperators = [], onRefresh, onCommit, onExpired }: ApyxFlashLoopTabProps) {
   const dialog = useDialogGuard();
   const stateRef = useRef(state);
   stateRef.current = state;
@@ -122,6 +125,7 @@ export function ApyxFlashLoopTab({ state, liveError, onRefresh, onCommit, onExpi
     setBusy(next);
   };
   const [notice, setNotice] = useState<ApyxNotice | null>(null);
+  const [deployedProfile, setDeployedProfile] = useState<DeployedProfileFile | null>(null);
   const [dismissedAutoResumeAt, setDismissedAutoResumeAt] = useState<number | null>(null);
 
   // 本机 5 元组绑定态与纯本机应急恢复态（均提升至 key={JSON.stringify(binding)} 之上的父组件，防止保存绑定重挂载时冲掉应急态；订阅跨标签页同步 P2-8）
@@ -957,6 +961,21 @@ export function ApyxFlashLoopTab({ state, liveError, onRefresh, onCommit, onExpi
     {/* 顶层告警提示区 */}
     {liveError ? <Callout tone="error">状态轮询失败：{liveError}</Callout> : null}
     {notice ? <Callout tone={notice.tone} action={{ label: '知道了', onClick: () => setNotice(null) }}>{notice.text}</Callout> : null}
+    {deployedProfile && state.wallet.configured && sameFlAddress(deployedProfile.vaultAddress, binding?.vaultAddress ?? state.wallet.vaultAddress) ? (
+      <Callout
+        tone="info"
+        action={{
+          label: '下载 profile.json',
+          onClick: () => {
+            if (!downloadJsonFile(deployedProfile.filename, deployedProfile.content)) {
+              setNotice({ tone: 'error', text: '浏览器阻止了下载，请检查下载权限' });
+            }
+          },
+        }}
+      >
+        新部署的循环贷金库 {shortHex(deployedProfile.vaultAddress, 10, 8)} 已自动绑定。建议下载 <code>profile.json</code> 留存，换浏览器核对身份时可直接导入。
+      </Callout>
+    ) : null}
     <AutoResumeCallout
       autoResume={state.autoResume}
       dismissedAt={dismissedAutoResumeAt}
@@ -1045,10 +1064,18 @@ export function ApyxFlashLoopTab({ state, liveError, onRefresh, onCommit, onExpi
       key={JSON.stringify(binding)}
       state={state}
       binding={binding}
+      otherModuleOperators={otherModuleOperators}
+      onDeployedProfile={profileFile => {
+        setDeployedProfile(profileFile);
+        setNotice({
+          tone: 'info',
+          text: `循环贷金库已部署并自动绑定（${shortHex(profileFile.vaultAddress, 10, 8)}），本机身份已锁定。请在下方 Owner 操作台注入本金，并给 Operator 热钱包转入少量 ETH 作 Gas。`,
+        });
+      }}
       offlineEmergency={Boolean(binding && forceOfflineConsole)}
       onOfflineEmergencyChange={setForceOfflineConsole}
       onRememberBinding={rememberBinding}
-      onClearBinding={clearBinding}
+      onClearBinding={() => { setDeployedProfile(null); clearBinding(); }}
       liveError={liveError}
       latestQuote={quoteResult}
       onRefresh={onRefresh}

@@ -749,6 +749,29 @@ EOA 以热钱包、Vault 以金库作为订单所有者和收款人。单笔查�
 - 不部署 `PoolSwapAdapter`：循环贷绑定时它是可选项，仍按原方式在 `profile.json` 中补填。
 - 不经服务端或服务器热钱包代发：部署交易只由冷钱包签名。
 
+### 14.6 一键部署极简化、自动生成热钱包与部署后自动绑定（R3，回滚版本 v0.219.5）
+
+- **用户可见行为**：
+  1. 两处未配置金库卡片（「热钱包与授权」态 A 与「apyUSD 循环贷」绑定区）改为顶部模式切换：默认直接展示**「一键部署新金库」**，次页签为**「绑定已有金库」**（完整保留原有 `profile.json` 导入、手工表单与纯本机应急恢复入口）。若本机存在未决的在途部署记录，默认停留在「一键部署新金库」并展示核对恢复栏。
+  2. 一键部署面板收敛为默认展开的 **3 步极简流程**：
+     - **第 1 步（选编译产物）**：选择本机 `CowSignerVault.json` 或 `MorphoLoopVault.json`（只在浏览器内存解析，公开仓仍零字节码）。
+     - **第 2 步（冷钱包与自动热钱包）**：连接冷钱包（Owner 默认取冷钱包地址）；页面自动在浏览器内存通过 `crypto.getRandomValues` 生成专用 Operator 热钱包（自动避开冷钱包、已知另一模块 Operator 与平台合约常量），直接展示地址并提供「换一把」、可选查看/复制私钥备份与「改用已有私钥」入口。自动生成的私钥绝不写入 `localStorage` / `sessionStorage` / `PendingVaultDeploy` / `profile.json`。
+     - **第 3 步（核对摘要并部署绑定）**：主视图只展示默认摘要（循环贷保留 Morpho 市场二选一），自定义 Owner（如 Safe）、仅填外部 Operator 地址、EIP-712 域、Kyber/apyUSD 开关、初始路由、全部风控护栏与可选自定义 RPC 收进默认折叠的「高级参数」。
+  3. **部署核验通过后自动绑定**：链上 `probeVaultDeploy` 核验合约地址与 `expectedCodeHash` 通过后，若当前标签页内存热私钥推导出的地址与已部署 Operator 一致，父页面自动调用既有 `/wallet/setup` 完成绑定与本机身份锁定；遇服务端 RPC 刚出块尚未同步（`vault_code_missing` / `rpc_unavailable` / `rpc_incomplete`）自动有界退避重试（最多 3 次，间隔 2.5s / 4s / 6s）。重试后仍失败时保留内存私钥、已填字段与「重试绑定」按钮；若期间刷新页面导致内存私钥丢失，严禁用新生成的私钥自动绑定，改填公开字段并提示补填原私钥或下载 `profile.json`。自动绑定成功进入就绪态后，顶部成功提示仍保留一次性「下载 `profile.json`」按钮。
+- **影响面与待改文件**：
+  - `web/src/apyx-vault-deploy.ts`：新增无 DOM 纯逻辑 `generateUniqueOperatorKey`、`operatorAddressFromPrivateKey`、`isTransientBindRpcError`、`runWithTransientBindRetry`、`formatDeployedProfileFile`。
+  - `web/src/ApyxVaultDeployPanel.tsx`：3 步极简展开视图、自动热钱包展示/换一把/可选备份/改用已有私钥、折叠「高级参数」、待核对记录与内存私钥匹配提示、绑定重试展示（保持零 `api`/`fetch` 与零私钥持久化边界）。
+  - `web/src/ApyxPage.tsx`、`web/src/ApyxWalletTab.tsx`、`web/src/ApyxFlashLoopTab.tsx`、`web/src/ApyxLoopVaultPanel.tsx`：模式切换、双模块互相透传 `knownOperators`、内存自动热钱包管理、部署后有界重试自动绑定与就绪态 `profile.json` 下载入口。
+  - `web/src/styles.css`：如有需要仅增补 `.aster-desk .apyx-*` 局部样式（零内联样式）。
+  - `test/apyx-vault-deploy.test.ts`、`web/browser/apyx-vault-deploy.test.mjs`：补充自动热钱包冲突避让、瞬态 RPC 重试判定、profile 构造、私钥不落盘静态门禁与无头 Chrome 双端验收测试。
+  - **不改**：后端接口、引擎校验、SQLite、钱包磁盘格式与私有合约仓。
+- **失败边界与回滚**：
+  - 自动生成热钱包撞址（含切换冷钱包撞址）在生成与发送前双重拦截，后端 `wallet_shared` 仍为最终兜底。
+  - 自动绑定仅对确定未落盘的瞬态 RPC 滞后错误做有限重试；对 `401`、`400`、`operator_mismatch`、`wallet_shared`、`vault_code_mismatch` 与客户端超时绝不盲目重试。
+  - 页面刷新导致内存私钥丢失时，不丢失在途部署记录；上链后用户可凭备份私钥绑定，或先下载 `profile.json` 并由冷钱包在 Owner 操作台更换 Operator。
+  - 回滚：纯前端改动，无配置或数据迁移，回退到 `v0.219.5`（`sudo bash install.sh --version v0.219.5`）即可。
+- **本次不做**：不把自动生成的 Operator 私钥写入浏览器持久存储；不在服务端生成私钥；不合并两个金库。
+
 ## 15 安全审计整改与高水位防毒化加固（v0.219.2，R3，回滚版本 v0.219.1）
 
 ### 15.1 背景、范围与定级

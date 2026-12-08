@@ -8,7 +8,7 @@ import { APYX_DECIMALS, COW_CONTRACTS } from '../../src/apyx/contracts.ts';
 import { api, ApiError } from './api.ts';
 import { useDialogGuard } from './AppDialog.tsx';
 import { ApyxVaultOwnerPanel } from './ApyxVaultOwnerPanel.tsx';
-import { copyTextSafe } from './apyx-browser-utils.ts';
+import { copyTextSafe, downloadJsonFile } from './apyx-browser-utils.ts';
 import {
   bindingMatchesWallet,
   clearVaultBinding,
@@ -20,6 +20,13 @@ import {
   vaultBackendConflictReason,
   type VaultBinding,
 } from './apyx-vault-binding.ts';
+import { readFlashLoopBinding } from './apyx-flash-loop-binding.ts';
+import {
+  generateUniqueOperatorKey,
+  operatorAddressFromPrivateKey,
+  runWithTransientBindRetry,
+  type DeployedProfileFile,
+} from './apyx-vault-deploy.ts';
 import { ProfileJsonFileButton, runApyxDomainTrade, type ApyxNotice } from './apyx-vault-shared.tsx';
 import { fmtDateTime } from './apyx-form.ts';
 import {
@@ -41,7 +48,7 @@ import {
   VAULT_TX_KIND_LABELS,
 } from './apyx-exec-form.ts';
 import { Callout, TableEmpty } from './StateViews.tsx';
-import type { DeployedVaultResult } from './ApyxVaultDeployPanel.tsx';
+import type { AutoBindViewState, DeployedVaultResult } from './ApyxVaultDeployPanel.tsx';
 
 const ApyxVaultDeployPanel = lazy(() => import('./ApyxVaultDeployPanel.tsx'));
 const ApyxVaultDeployGuide = lazy(() => import('./ApyxVaultDeployPanel.tsx').then(m => ({ default: m.ApyxVaultDeployGuide })));
@@ -49,21 +56,44 @@ const ApyxVaultDeployGuide = lazy(() => import('./ApyxVaultDeployPanel.tsx').the
 export interface ApyxWalletTabProps {
   state: ApyxExecStateView;
   liveError?: string | null;
+  otherModuleOperators?: readonly (string | null | undefined)[];
   onRefresh: () => Promise<void>;
   onExpired: () => void;
 }
 
-export function ApyxWalletTab({ state, liveError = null, onRefresh, onExpired }: ApyxWalletTabProps) {
+export function ApyxWalletTab({ state, liveError = null, otherModuleOperators = [], onRefresh, onExpired }: ApyxWalletTabProps) {
   const dialog = useDialogGuard();
   const stateRef = useRef(state);
   stateRef.current = state;
 
+  const [setupMode, setSetupMode] = useState<'deploy' | 'bind'>('deploy');
   const [profileJsonInput, setProfileJsonInput] = useState('');
   const [vaultAddressInput, setVaultAddressInput] = useState('');
   const [expectedCodeHashInput, setExpectedCodeHashInput] = useState('');
   const [domainNameInput, setDomainNameInput] = useState('');
   const [domainVersionInput, setDomainVersionInput] = useState('1');
   const [operatorPrivateKey, setOperatorPrivateKey] = useState('');
+  const [deployOperatorKey, setDeployOperatorKey] = useState<string>(() => {
+    try {
+      return generateUniqueOperatorKey([
+        state.wallet.operatorAddress,
+        readVaultBinding()?.operator,
+        readFlashLoopBinding()?.operator,
+        ...otherModuleOperators,
+      ]).privateKey;
+    } catch {
+      return '';
+    }
+  });
+  const deployOperatorKeyRef = useRef(deployOperatorKey);
+  deployOperatorKeyRef.current = deployOperatorKey;
+  const [deployRpcUrl, setDeployRpcUrl] = useState('');
+  const deployRpcUrlRef = useRef(deployRpcUrl);
+  deployRpcUrlRef.current = deployRpcUrl;
+  const [autoBind, setAutoBind] = useState<AutoBindViewState>({ status: 'idle', message: null });
+  const lastDeployedRef = useRef<{ result: DeployedVaultResult; profileFile: DeployedProfileFile } | null>(null);
+  const autoBoundVaultRef = useRef<string | null>(null);
+  const [deployedProfile, setDeployedProfile] = useState<DeployedProfileFile | null>(null);
   const [expectedOwnerInput, setExpectedOwnerInput] = useState('');
   const [pinOperator, setPinOperator] = useState('');
   const [binding, setBinding] = useState(readVaultBinding);
@@ -87,6 +117,29 @@ export function ApyxWalletTab({ state, liveError = null, onRefresh, onExpired }:
   useEffect(() => {
     if (!binding) setForceOfflineConsole(false);
   }, [binding]);
+  const prevConfiguredRef = useRef(state.wallet.configured);
+  useEffect(() => {
+    const wasConfigured = prevConfiguredRef.current;
+    prevConfiguredRef.current = state.wallet.configured;
+    if (wasConfigured && !state.wallet.configured) {
+      setDeployedProfile(null);
+      autoBoundVaultRef.current = null;
+      lastDeployedRef.current = null;
+      setAutoBind({ status: 'idle', message: null });
+      if (!deployOperatorKeyRef.current) {
+        try {
+          setDeployOperatorKey(generateUniqueOperatorKey([
+            stateRef.current.wallet.operatorAddress,
+            readVaultBinding()?.operator,
+            readFlashLoopBinding()?.operator,
+            ...otherModuleOperators,
+          ]).privateKey);
+        } catch {
+          // 保持空值，待用户点击「换一把」重试
+        }
+      }
+    }
+  }, [state.wallet.configured, otherModuleOperators]);
 
   const handleError = (error: unknown, fallback: string) => {
     if (error instanceof ApiError && error.status === 401) {
@@ -119,12 +172,134 @@ export function ApyxWalletTab({ state, liveError = null, onRefresh, onExpired }:
     });
   };
 
-  const applyDeployedVault = (result: DeployedVaultResult) => {
+  const handleRegenerateDeployKey = (extraExclude: readonly (string | null | undefined)[] = []) => {
+    try {
+      const generated = generateUniqueOperatorKey([
+        stateRef.current.wallet.operatorAddress,
+        readVaultBinding()?.operator,
+        readFlashLoopBinding()?.operator,
+        ...otherModuleOperators,
+        ...extraExclude,
+      ]);
+      setDeployOperatorKey(generated.privateKey);
+    } catch (error) {
+      setNotice({ tone: 'error', text: error instanceof Error ? error.message : '生成热钱包失败，请重试' });
+    }
+  };
+
+  const runAutoBind = async (result: DeployedVaultResult, profileFile: DeployedProfileFile) => {
+    if (busyRef.current || autoBoundVaultRef.current === result.vaultAddress) return;
+    const key = deployOperatorKeyRef.current;
+    const derived = operatorAddressFromPrivateKey(key);
+    if (!derived || derived !== result.operator.toLowerCase()) {
+      setAutoBind({
+        status: 'missing-key',
+        message: '金库已部署上链并核验指纹，合约信息已自动填入；当前内存没有对应的 Operator 私钥（可能刷新过页面或使用了外部地址），请前往「绑定已有金库」补填原私钥，或先下载 profile.json 留存。',
+        canRetry: false,
+        profileFile,
+      });
+      return;
+    }
+    const checked = validateWalletSetupDraft({
+      vaultAddress: result.vaultAddress,
+      expectedCodeHash: result.expectedCodeHash,
+      domainName: result.domainName ?? '',
+      domainVersion: result.domainVersion ?? '1',
+      operatorPrivateKey: key,
+      expectedOwner: result.owner,
+      rpcUrl: deployRpcUrlRef.current,
+    });
+    if (!checked.ok) {
+      setAutoBind({ status: 'failed', message: `金库已上链，自动绑定参数校验未通过：${checked.error}`, canRetry: false, profileFile });
+      return;
+    }
+    setBusySync(true);
+    setNotice(null);
+    setAutoBind({ status: 'binding', message: '金库已上链并核验指纹，正在自动绑定到服务器…', profileFile });
+    try {
+      const payload = checked.payload;
+      const pin: VaultBinding = {
+        vaultAddress: payload.vaultAddress,
+        owner: payload.expectedOwner,
+        operator: (await import('./apyx-vault-intent.ts')).operatorAddressFromKey(payload.operatorPrivateKey),
+        expectedCodeHash: payload.expectedCodeHash,
+        domainName: payload.domainName,
+        domainVersion: payload.domainVersion,
+      };
+      await runWithTransientBindRetry(
+        () => api(`${APYX_EXEC_BASE}/wallet/setup`, { body: payload, timeoutMs: 25_000 }),
+        {
+          shouldAbort: () => !dialog.isAlive(),
+          onRetry: (nextAttempt, totalAttempts) => {
+            if (!dialog.isAlive()) return;
+            setAutoBind({
+              status: 'binding',
+              message: `服务端节点尚未同步到新部署的区块，正在自动重试绑定（第 ${nextAttempt}/${totalAttempts} 次）…`,
+            });
+          },
+        },
+      );
+      if (!dialog.isAlive()) return;
+      autoBoundVaultRef.current = result.vaultAddress;
+      rememberBinding(pin);
+      setDeployedProfile(profileFile);
+      setForceOfflineConsole(false);
+      setDeployOperatorKey('');
+      setDeployRpcUrl('');
+      setOperatorPrivateKey('');
+      setExpectedOwnerInput('');
+      setVaultAddressInput('');
+      setExpectedCodeHashInput('');
+      setDomainNameInput('');
+      setDomainVersionInput('1');
+      setPinOperator('');
+      setProfileJsonInput('');
+      setRpcUrl('');
+      lastDeployedRef.current = null;
+      setAutoBind({ status: 'idle', message: null });
+      setNotice({
+        tone: 'info',
+        text: `金库已部署并自动绑定（${shortHex(result.vaultAddress, 10, 8)}），本机身份已锁定。请在下方 Owner 操作台授权或入金，并给 Operator 热钱包 ${shortHex(result.operator, 8, 6)} 转入少量 ETH 作 Gas。`,
+      });
+      await onRefresh();
+    } catch (error) {
+      if (!dialog.isAlive()) return;
+      if (error instanceof ApiError && error.status === 401) {
+        onExpired();
+        return;
+      }
+      const errText = error instanceof Error ? error.message : '绑定金库失败';
+      setAutoBind({
+        status: 'failed',
+        message: `金库已上链（${shortHex(result.vaultAddress, 10, 8)}），自动绑定失败：${errText}。请点击重试，或切到绑定表单填写自定义主网 RPC 后绑定。`,
+        canRetry: true,
+        profileFile,
+      });
+    } finally {
+      setBusySync(false);
+    }
+  };
+
+  const applyDeployedVault = (result: DeployedVaultResult, profileFile: DeployedProfileFile) => {
     setVaultAddressInput(result.vaultAddress);
     setExpectedCodeHashInput(result.expectedCodeHash);
     setDomainNameInput(result.domainName ?? '');
     setDomainVersionInput(result.domainVersion ?? '1');
     setExpectedOwnerInput(result.owner);
+    lastDeployedRef.current = { result, profileFile };
+    void runAutoBind(result, profileFile);
+  };
+
+  const switchFromDeployToManualBind = () => {
+    const last = lastDeployedRef.current;
+    const key = deployOperatorKeyRef.current;
+    if (last && operatorAddressFromPrivateKey(key) === last.result.operator.toLowerCase()) {
+      setOperatorPrivateKey(key);
+    }
+    if (deployRpcUrlRef.current.trim() && !rpcUrl.trim()) {
+      setRpcUrl(deployRpcUrlRef.current.trim());
+    }
+    setSetupMode('bind');
   };
 
   const handleSetupWallet = async () => {
@@ -159,7 +334,12 @@ export function ApyxWalletTab({ state, liveError = null, onRefresh, onExpired }:
         timeoutMs: 25_000,
       });
       rememberBinding(pin);
+      if (lastDeployedRef.current?.result.vaultAddress === payload.vaultAddress) {
+        setDeployedProfile(lastDeployedRef.current.profileFile);
+      }
       setForceOfflineConsole(false);
+      setDeployOperatorKey('');
+      setDeployRpcUrl('');
       setOperatorPrivateKey('');
       setExpectedOwnerInput('');
       setVaultAddressInput('');
@@ -169,6 +349,8 @@ export function ApyxWalletTab({ state, liveError = null, onRefresh, onExpired }:
       setPinOperator('');
       setProfileJsonInput('');
       setRpcUrl('');
+      lastDeployedRef.current = null;
+      setAutoBind({ status: 'idle', message: null });
       setNotice({ tone: 'info', text: '金库已绑定，Operator 私钥已保存到服务器（0o600）；资金与授权仍由冷钱包 Owner 掌握' });
       await onRefresh();
     } catch (error) {
@@ -218,6 +400,11 @@ export function ApyxWalletTab({ state, liveError = null, onRefresh, onExpired }:
         clearVaultBinding();
         setBinding(null);
       }
+      setDeployedProfile(null);
+      autoBoundVaultRef.current = null;
+      lastDeployedRef.current = null;
+      setAutoBind({ status: 'idle', message: null });
+      handleRegenerateDeployKey();
       setNotice({ tone: 'info', text: isVaultMode ? 'Vault 代理配置与本地 Operator 私钥已从磁盘移除' : '热钱包已从磁盘删除' });
       await onRefresh();
     } catch (error) {
@@ -479,8 +666,32 @@ export function ApyxWalletTab({ state, liveError = null, onRefresh, onExpired }:
         ) : null}
         <section className="apyx-card" aria-label="以太坊主网金库接入">
           <div className="apyx-card-head">
-            <h3><KeyRound size={14} aria-hidden="true" /> 绑定金库</h3>
-            <span className="apyx-pill warn">尚未接入</span>
+            <h3><KeyRound size={14} aria-hidden="true" /> {setupMode === 'deploy' ? '一键部署新金库' : '绑定已有金库'}</h3>
+            <div className="apyx-btn-row">
+              <div className="apyx-tabs" role="tablist" aria-label="CoW 金库接入方式">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={setupMode === 'deploy'}
+                  className={`apyx-seg-btn${setupMode === 'deploy' ? ' active' : ''}`}
+                  disabled={busy}
+                  onClick={() => setSetupMode('deploy')}
+                >
+                  一键部署新金库
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={setupMode === 'bind'}
+                  className={`apyx-seg-btn${setupMode === 'bind' ? ' active' : ''}`}
+                  disabled={busy}
+                  onClick={() => setSetupMode('bind')}
+                >
+                  绑定已有金库
+                </button>
+              </div>
+              <span className="apyx-pill warn">尚未接入</span>
+            </div>
           </div>
 
           <div className="apyx-stack">
@@ -499,89 +710,121 @@ export function ApyxWalletTab({ state, liveError = null, onRefresh, onExpired }:
                 磁盘存在未加载的 apyx-wallet.json 文件（可能已被外部替换或尚未重启加载），请先核实磁盘配置或重启服务。
               </Callout>
             ) : null}
-            <Callout tone="info">
-              还没有金库时，用下方「一键部署」以冷钱包直接部署，完成后会自动填好绑定表单；已有金库就导入 <code>profile.json</code>，核对冷钱包 Owner 后填入 Operator 私钥即可绑定。
-            </Callout>
-            <Suspense fallback={null}>
-              <ApyxVaultDeployPanel kind="cow" operatorPrivateKey={operatorPrivateKey} disabled={busy} knownOperators={[w.operatorAddress]} onDeployed={applyDeployedVault} />
-              <ApyxVaultDeployGuide kind="cow" />
-            </Suspense>
 
-            <div className="apyx-subcard" aria-label="导入 profile.json">
-              <div className="apyx-subcard-head">
-                <h3>导入 profile.json</h3>
-                <ProfileJsonFileButton
-                  label="选择本地 profile.json"
+            {setupMode === 'deploy' ? (
+              <Suspense fallback={null}>
+                <ApyxVaultDeployPanel
+                  kind="cow"
+                  operatorPrivateKey={deployOperatorKey}
+                  onOperatorPrivateKeyChange={setDeployOperatorKey}
+                  onRegenerateOperatorKey={handleRegenerateDeployKey}
+                  rpcUrl={deployRpcUrl}
+                  onRpcUrlChange={setDeployRpcUrl}
                   disabled={busy}
-                  onApply={content => applyProfileJson(content, false)}
-                  onError={text => setNotice({ tone: 'error', text })}
+                  knownOperators={[w.operatorAddress]}
+                  otherModuleOperators={otherModuleOperators}
+                  autoBind={autoBind}
+                  onRetryBind={() => {
+                    const last = lastDeployedRef.current;
+                    if (last) void runAutoBind(last.result, last.profileFile);
+                  }}
+                  onSwitchToManualBind={switchFromDeployToManualBind}
+                  onDeployed={applyDeployedVault}
                 />
+                <ApyxVaultDeployGuide kind="cow" />
+              </Suspense>
+            ) : <>
+              <div className="apyx-subcard" aria-label="导入 profile.json">
+                <div className="apyx-subcard-head">
+                  <h3>导入 profile.json</h3>
+                  <ProfileJsonFileButton
+                    label="选择本地 profile.json"
+                    disabled={busy}
+                    onApply={content => applyProfileJson(content, false)}
+                    onError={text => setNotice({ tone: 'error', text })}
+                  />
+                </div>
+                <div className="apyx-field">
+                  <label htmlFor="apyx-profile-json">或粘贴 profile.json 内容</label>
+                  <textarea
+                    id="apyx-profile-json"
+                    value={profileJsonInput}
+                    onChange={e => setProfileJsonInput(e.target.value)}
+                    placeholder='{"schemaVersion":1,"contractType":"CowSignerVault","chainId":1,"vaultAddress":"0x…","expectedCodeHash":"0x…","domainName":"…","domainVersion":"1","owner":"0x…"}'
+                  />
+                </div>
+                <div className="apyx-btn-row">
+                  <button
+                    type="button"
+                    className="button secondary"
+                    disabled={busy || !profileJsonInput.trim()}
+                    onClick={() => applyProfileJson(profileJsonInput, false)}
+                  >
+                    解析并填入表单
+                  </button>
+                </div>
               </div>
-              <div className="apyx-field">
-                <label htmlFor="apyx-profile-json">或粘贴 profile.json 内容</label>
-                <textarea
-                  id="apyx-profile-json"
-                  value={profileJsonInput}
-                  onChange={e => setProfileJsonInput(e.target.value)}
-                  placeholder='{"schemaVersion":1,"contractType":"CowSignerVault","chainId":1,"vaultAddress":"0x…","expectedCodeHash":"0x…","domainName":"…","domainVersion":"1","owner":"0x…"}'
-                />
+
+              <div className="apyx-form-grid">
+                <div className="apyx-field apyx-field-span-2">
+                  <label htmlFor="apyx-vault-addr">金库合约地址</label>
+                  <input id="apyx-vault-addr" type="text" value={vaultAddressInput} onChange={e => setVaultAddressInput(e.target.value)} placeholder="0x…" />
+                </div>
+                <div className="apyx-field apyx-field-span-2">
+                  <label htmlFor="apyx-expected-owner">冷钱包 Owner 地址（必填，绑定时与链上核对）</label>
+                  <input id="apyx-expected-owner" type="text" value={expectedOwnerInput} onChange={e => setExpectedOwnerInput(e.target.value)} placeholder="0x…" />
+                </div>
+                <div className="apyx-field apyx-field-span-2">
+                  <label htmlFor="apyx-vault-codehash">代码指纹 expectedCodeHash</label>
+                  <input id="apyx-vault-codehash" type="text" value={expectedCodeHashInput} onChange={e => setExpectedCodeHashInput(e.target.value)} placeholder="0x…（64 位十六进制）" />
+                </div>
+                <div className="apyx-field">
+                  <label htmlFor="apyx-vault-domain-name">EIP-712 domainName</label>
+                  <input id="apyx-vault-domain-name" type="text" value={domainNameInput} onChange={e => setDomainNameInput(e.target.value)} placeholder="与部署参数完全一致" />
+                </div>
+                <div className="apyx-field">
+                  <label htmlFor="apyx-vault-domain-ver">EIP-712 domainVersion</label>
+                  <input id="apyx-vault-domain-ver" type="text" value={domainVersionInput} onChange={e => setDomainVersionInput(e.target.value)} placeholder="1" />
+                </div>
+                <div className="apyx-field apyx-field-span-2">
+                  <label htmlFor="apyx-op-pk">Operator 私钥（64 位 hex，不回显、不进日志）</label>
+                  <input id="apyx-op-pk" type="password" autoComplete="off" value={operatorPrivateKey} onChange={e => setOperatorPrivateKey(e.target.value)} placeholder="0x…" />
+                </div>
+                <div className="apyx-field apyx-field-span-2">
+                  <label htmlFor="apyx-rpc-input">自定义主网 RPC（可选，留空走公共节点）</label>
+                  <input id="apyx-rpc-input" type="text" value={rpcUrl} onChange={e => setRpcUrl(e.target.value)} placeholder="https://eth-mainnet.g.alchemy.com/v2/..." />
+                </div>
               </div>
               <div className="apyx-btn-row">
-                <button
-                  type="button"
-                  className="button secondary"
-                  disabled={busy || !profileJsonInput.trim()}
-                  onClick={() => applyProfileJson(profileJsonInput, false)}
-                >
-                  解析并填入表单
+                <button type="button" className="button primary" disabled={busy} onClick={() => void handleSetupWallet()}>
+                  核验链上状态并绑定金库
+                </button>
+                <button type="button" className="button secondary" disabled={busy} onClick={() => void saveOfflineEmergencyBinding()}>
+                  以纯本机应急恢复模式保存绑定
                 </button>
               </div>
-            </div>
-
-            <div className="apyx-form-grid">
-              <div className="apyx-field apyx-field-span-2">
-                <label htmlFor="apyx-vault-addr">金库合约地址</label>
-                <input id="apyx-vault-addr" type="text" value={vaultAddressInput} onChange={e => setVaultAddressInput(e.target.value)} placeholder="0x…" />
-              </div>
-              <div className="apyx-field apyx-field-span-2">
-                <label htmlFor="apyx-expected-owner">冷钱包 Owner 地址（必填，绑定时与链上核对）</label>
-                <input id="apyx-expected-owner" type="text" value={expectedOwnerInput} onChange={e => setExpectedOwnerInput(e.target.value)} placeholder="0x…" />
-              </div>
-              <div className="apyx-field apyx-field-span-2">
-                <label htmlFor="apyx-vault-codehash">代码指纹 expectedCodeHash</label>
-                <input id="apyx-vault-codehash" type="text" value={expectedCodeHashInput} onChange={e => setExpectedCodeHashInput(e.target.value)} placeholder="0x…（64 位十六进制）" />
-              </div>
-              <div className="apyx-field">
-                <label htmlFor="apyx-vault-domain-name">EIP-712 domainName</label>
-                <input id="apyx-vault-domain-name" type="text" value={domainNameInput} onChange={e => setDomainNameInput(e.target.value)} placeholder="与部署参数完全一致" />
-              </div>
-              <div className="apyx-field">
-                <label htmlFor="apyx-vault-domain-ver">EIP-712 domainVersion</label>
-                <input id="apyx-vault-domain-ver" type="text" value={domainVersionInput} onChange={e => setDomainVersionInput(e.target.value)} placeholder="1" />
-              </div>
-              <div className="apyx-field apyx-field-span-2">
-                <label htmlFor="apyx-op-pk">Operator 私钥（64 位 hex，不回显、不进日志）</label>
-                <input id="apyx-op-pk" type="password" autoComplete="off" value={operatorPrivateKey} onChange={e => setOperatorPrivateKey(e.target.value)} placeholder="0x…" />
-              </div>
-              <div className="apyx-field apyx-field-span-2">
-                <label htmlFor="apyx-rpc-input">自定义主网 RPC（可选，留空走公共节点）</label>
-                <input id="apyx-rpc-input" type="text" value={rpcUrl} onChange={e => setRpcUrl(e.target.value)} placeholder="https://eth-mainnet.g.alchemy.com/v2/..." />
-              </div>
-            </div>
-            <div className="apyx-btn-row">
-              <button type="button" className="button primary" disabled={busy} onClick={() => void handleSetupWallet()}>
-                核验链上状态并绑定金库
-              </button>
-              <button type="button" className="button secondary" disabled={busy} onClick={() => void saveOfflineEmergencyBinding()}>
-                以纯本机应急恢复模式保存绑定
-              </button>
-            </div>
+            </>}
           </div>
         </section>
         {renderBinanceCard()}
       </>
     ) : isVault ? (      /* 态 B：ERC-1271 通用代理金库已就绪 → 本机核对卡片 + 极简 Owner 操作台 + 资产/指纹/护栏/节点/Binance/风控回执 */
       <>
+        {deployedProfile && sameAddress(deployedProfile.vaultAddress, displayVaultAddr) ? (
+          <Callout
+            tone="info"
+            action={{
+              label: '下载 profile.json',
+              onClick: () => {
+                if (!downloadJsonFile(deployedProfile.filename, deployedProfile.content)) {
+                  setNotice({ tone: 'error', text: '浏览器阻止了下载，请检查下载权限' });
+                }
+              },
+            }}
+          >
+            新部署的 CoW 金库 {shortHex(deployedProfile.vaultAddress, 10, 8)} 已自动绑定。建议下载 <code>profile.json</code> 留存，换浏览器核对身份时可直接导入。
+          </Callout>
+        ) : null}
         {binding && backendConflict ? (
           <Callout
             tone="warning"

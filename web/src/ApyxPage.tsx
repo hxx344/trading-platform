@@ -520,6 +520,7 @@ export function ApyxPage({ tab, onExpired }: { tab: ApyxTab; onExpired: () => vo
             <ApyxFlashLoopTab
               state={flashState}
               liveError={flashLive.error?.message ?? null}
+              otherModuleOperators={[execState?.wallet.operatorAddress, execState?.wallet.mode === 'eoa' ? execState.wallet.address : null]}
               onRefresh={async () => { await flashLive.refresh(); }}
               onCommit={flashLive.commit}
               onExpired={onExpired}
@@ -568,7 +569,13 @@ export function ApyxPage({ tab, onExpired }: { tab: ApyxTab; onExpired: () => vo
       ) : <StatePanel kind="loading" title="正在加载 Apyx CoW 执行状态…" />
     ) : tab === 'wallet' ? (
       execState ? (
-        <ApyxWalletTab state={execState} liveError={execLive.error?.message ?? null} onRefresh={async () => { await execLive.refresh(); }} onExpired={onExpired} />
+        <ApyxWalletTab
+          state={execState}
+          liveError={execLive.error?.message ?? null}
+          otherModuleOperators={[flashState?.wallet.operatorAddress]}
+          onRefresh={async () => { await execLive.refresh(); }}
+          onExpired={onExpired}
+        />
       ) : execLive.status === 'error' || execLive.status === 'offline' ? (
         <div className="apyx-body">
           <StatePanel kind="error" title="无法读取 Apyx 热钱包状态" detail={execLive.error?.message ?? '执行面不可用'}>

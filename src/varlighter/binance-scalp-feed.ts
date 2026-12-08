@@ -1121,6 +1121,11 @@ export function createBinanceScalpFeed(options: BinanceScalpFeedOptions) {
     targetByPair: (pairKey: string): ScalpTarget | undefined => byPair.get(pairKey),
     top: currentTop,
     topAt,
+    /** O(1) 轻量连接存活证明时刻（不触发 lagStatus 4096 样本排序，供预测挂单热路径调用）。 */
+    streamAliveAt(at = now()): number | null {
+      if (lastMessageAt === null || !slots.some(activeSlot)) return null;
+      return Math.min(at, lastMessageAt);
+    },
     status: (): BinanceScalpFeedStatus => {
       const conns = connectedCount();
       const targetConns = wantedSymbols().length > 0 ? connectionCount : 0;

@@ -932,6 +932,8 @@ export class HyperliquidStream implements LiveStream {
   /** 每个市场最近一个一档点的接收时刻与它所依据的推送的区块时间（第 63 节）。 */
   private readonly topSources = new Map<number, { at: number; src: number }>();
   private readonly lagSamples: number[] = [];
+  private cachedMedianLag: number | null = null;
+  private medianLagDirty = false;
   private readonly segments: Segment[] = [];
   private readonly marketHealth = new MarketDataHealth();
   private state: Omit<StreamStatus, 'markets'> = { connected: false, connectedAt: null, lastMessageAt: null, reconnects: 0, lastError: null, bytes: 0, bytesSince: null };
@@ -1049,8 +1051,12 @@ export class HyperliquidStream implements LiveStream {
   }
   medianLagMs(): number | null {
     if (!this.lagSamples.length) return null;
-    const sorted = [...this.lagSamples].sort((a, b) => a - b);
-    return sorted[Math.floor(sorted.length / 2)]!;
+    if (this.medianLagDirty || this.cachedMedianLag === null) {
+      const sorted = [...this.lagSamples].sort((a, b) => a - b);
+      this.cachedMedianLag = sorted[Math.floor(sorted.length / 2)]!;
+      this.medianLagDirty = false;
+    }
+    return this.cachedMedianLag;
   }
   private noteSourceLag(now: number, time: unknown): number | null {
     if (typeof time !== 'number' || !Number.isSafeInteger(time) || time <= 0) return null;
@@ -1058,6 +1064,7 @@ export class HyperliquidStream implements LiveStream {
     if (Math.abs(lag) <= 600_000) {
       this.lagSamples.push(lag);
       if (this.lagSamples.length > 128) this.lagSamples.shift();
+      this.medianLagDirty = true;
     }
     return time;
   }
@@ -1261,7 +1268,7 @@ export class HyperliquidStream implements LiveStream {
     }
     this.state.connected = false;
     this.marketHealth.disconnect();
-    this.subscribed.clear(); this.posts.clear(); this.confirmations.clear(); this.books.clear(); this.liveTopSizes.clear(); this.topSources.clear(); this.lagSamples.length = 0;
+    this.subscribed.clear(); this.posts.clear(); this.confirmations.clear(); this.books.clear(); this.liveTopSizes.clear(); this.topSources.clear(); this.lagSamples.length = 0; this.cachedMedianLag = null; this.medianLagDirty = false;
     if (socket) { socket.onopen = socket.onmessage = socket.onclose = socket.onerror = null; try { socket.close(); } catch { /* 已关闭 */ } }
     if (reason) { this.state.lastError = reason; this.state.reconnects++; }
     if (!this.closed && reason !== null) this.schedule();

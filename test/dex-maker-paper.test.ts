@@ -929,3 +929,75 @@ test('静默健康盘口下 Markout 采样与 L084 紧急减险正常放行，�
   assert.equal(sim.activePositions().length, 0, '连接存活时静默超过 60s 的盘口应能完成 L084 紧急减险平仓');
   assert.equal(trades.length, 1);
 });
+
+test('createMakerEngine 热路径走 binanceFeed.streamAliveAt 与 1s feeSnapshot 缓存，不触发 status() 重排序', () => withTempDir('tp-maker-hotpath-', dir => {
+  const store = openVarLighterStore(join(dir, 'vl.sqlite'));
+  try {
+    let clock = 900_000;
+    let statusCalls = 0;
+    let aliveCalls = 0;
+    let feeCalls = 0;
+    const eBook = makeBook(clock, 182.00, 182.10, 10, 10, clock - 200);
+    const lBook = makeBook(clock, 182.25, 182.35, 10, 10);
+    const bQuote = { bid: 182.05, ask: 182.10, bidQty: 5, askQty: 5, at: clock };
+
+    const maker = createMakerEngine({
+      store,
+      now: () => clock,
+      monoNow: () => clock,
+      log: () => {},
+      getVenueMarkets: v => (v === 'entropy' ? [ENT_SPEC] : v === 'lighter' ? [LIGHTER_SPEC] : []),
+      getVenueMarket: (v, s) => (v === 'entropy' && s === 'NVDA' ? ENT_SPEC : v === 'lighter' && s === 'NVDA' ? LIGHTER_SPEC : undefined),
+      getStream: v => ({
+        depth: () => (v === 'entropy' ? eBook : v === 'lighter' ? lBook : null),
+        topAt: () => null,
+        segmentAliveAt: () => clock,
+        medianLagMs: () => 200,
+      }) as unknown as ReturnType<Parameters<typeof createMakerEngine>[0]['getStream']>,
+      isDepthSubscribed: () => true,
+      isDepthSlotFull: () => false,
+      streamsRunning: () => true,
+      pairsSnapshot: () => [],
+      feeSnapshot: () => { feeCalls++; return null; },
+      fallbackEntropyFeeBps: () => 0.9,
+      hedgeVenueFeeBps: () => 0,
+      binanceFeed: {
+        top: () => bQuote,
+        isSubscribed: () => true,
+        matchMakerSymbol: () => ({ symbol: 'NVDAUSDT', baseAsset: 'NVDA', quoteAsset: 'USDT', contractType: 'TRADIFI_PERPETUAL', tickSize: 0.01, stepSize: 0.01, minQty: 0.01 }),
+        streamAliveAt: t => { aliveCalls++; return t; },
+        status: () => {
+          statusCalls++;
+          return { catalogAt: null, catalogOkAt: null, catalogError: null, connected: true, lastMessageAt: clock, reconnects: 0, lastError: null, targetCount: 1, subscribedCount: 1, lag: null } as unknown as ReturnType<Parameters<typeof createMakerEngine>[0]['binanceFeed']['status']>;
+        },
+      },
+      onConfigOrStateChanged: () => {},
+    });
+
+    maker.updateConfig({
+      on: true,
+      pairs: { [PAIR]: { ...DEFAULT_MAKER_PAIR, enabled: true, minEdgeBps: 0, exitEdgeBps: 0, toxicMoveBps: 100 } },
+    });
+
+    // 连续高频事件推送：绝不应调用高开销的 binanceFeed.status()，且 feeSnapshot 在 1s 内复用缓存
+    for (let i = 0; i < 20; i++) {
+      clock += 20;
+      bQuote.at = clock;
+      maker.onBinanceTick('NVDAUSDT', { ...bQuote }, clock);
+      maker.onVenueDepth('entropy', ENT_SPEC.id, { ...eBook, at: clock, src: clock - 200 }, 200);
+      maker.onVenueDepth('lighter', LIGHTER_SPEC.id, { ...lBook, at: clock }, null);
+    }
+    maker.tick(clock);
+    assert.equal(statusCalls, 0, '热路径 onBinanceTick / onVenueDepth / tick 不得调用 binanceFeed.status()');
+    assert.ok(aliveCalls > 0, '热路径应走 O(1) binanceFeed.streamAliveAt');
+    assert.equal(feeCalls, 1, '1 秒内高频事件应复用 feeSnapshot 缓存，不反复读盘/查库');
+
+    // view() 仅在构建 leadFeed 顶层字段时调用一次 status()，且主动刷新一次 feeSnapshot
+    maker.view({ touch: false });
+    assert.equal(statusCalls, 1, 'view() 无论候选多少个，仅应调用一次 binanceFeed.status()');
+    assert.equal(feeCalls, 2, 'view() 应主动刷新 feeSnapshot');
+    maker.close();
+  } finally {
+    store.close();
+  }
+}));

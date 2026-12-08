@@ -58,6 +58,7 @@ const RETRY_QUEUE_MAX = 64;
 const STATE_FLUSH_INTERVAL_MS = 1_000;
 const TIMER_STEP_MS = 100;
 const VIEW_STATS_CACHE_MS = 5_000;
+const FEE_SNAPSHOT_CACHE_MS = 1_000;
 
 export interface MakerEngineOptions {
   store: VarLighterStore;
@@ -78,6 +79,8 @@ export interface MakerEngineOptions {
     top(sym: string, t: number): TimedTopQuote | null;
     isSubscribed(sym: string): boolean;
     matchMakerSymbol(entropySymbol: string): LeadRefCatalogEntry | null;
+    /** O(1) 轻量连接存活时刻，热路径优先使用以避免 status() 内 lagStatus 排序阻塞事件循环。 */
+    streamAliveAt?(t: number): number | null;
     status(): ScalpLiveView['leadFeed'];
   };
   onConfigOrStateChanged: () => void;
@@ -205,7 +208,18 @@ export function createMakerEngine(options: MakerEngineOptions) {
   let timerHandle: ReturnType<typeof setInterval> | null = null;
   let closed = false;
   let cachedViewStats: { at: number; epoch: number; markout: MakerMarkoutStats; slip: MakerHedgeSlipDist } | null = null;
+  let cachedFeeSnap: { mono: number; value: StoredEntropyFeeSnapshot | null } | null = null;
   let dataEpoch = 1;
+
+  function feeSnapshot(fresh = false): StoredEntropyFeeSnapshot | null {
+    const mono = monoNow();
+    if (!fresh && cachedFeeSnap && mono >= cachedFeeSnap.mono && mono - cachedFeeSnap.mono < FEE_SNAPSHOT_CACHE_MS) {
+      return cachedFeeSnap.value;
+    }
+    const value = options.feeSnapshot();
+    cachedFeeSnap = { mono, value };
+    return value;
+  }
 
   // 索引缓存：pairKey -> CandidateEntry，binanceSymbol -> CandidateEntry[]，venue:marketId -> CandidateEntry[]
   let candidateList: CandidateEntry[] = [];
@@ -476,9 +490,14 @@ export function createMakerEngine(options: MakerEngineOptions) {
         if (!binanceFeature || binanceFeature.at < liveTop.at) {
           binanceFeature = sim.onBinanceQuote(bSym, liveTop);
         }
-        const feedStatus = options.binanceFeed.status();
-        if (feedStatus.connected && feedStatus.lastMessageAt !== null) {
-          binanceStreamAliveAt = Math.min(nowMs, Math.max(liveTop.at, feedStatus.lastMessageAt));
+        const feedAlive = options.binanceFeed.streamAliveAt
+          ? options.binanceFeed.streamAliveAt(nowMs)
+          : (() => {
+              const feedStatus = options.binanceFeed.status();
+              return feedStatus.connected && feedStatus.lastMessageAt !== null ? feedStatus.lastMessageAt : null;
+            })();
+        if (feedAlive !== null) {
+          binanceStreamAliveAt = Math.min(nowMs, Math.max(liveTop.at, feedAlive));
         }
       }
     }
@@ -514,7 +533,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
   }
 
   function stepTimersNow(nowMs: number): void {
-    const snap = options.feeSnapshot();
+    const snap = feeSnapshot();
     sim.tickTimers(
       nowMs,
       pairKey => {
@@ -554,7 +573,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
   function tick(nowMs = now()): void {
     if (closed) return;
     stepTimersNow(nowMs);
-    const snap = options.feeSnapshot();
+    const snap = feeSnapshot();
     for (const entry of candidateList) {
       if (!isPairActiveForTick(entry.pairKey)) continue;
       if (!options.isDepthSubscribed(entry.hedgeVenue, entry.hedgeSpec.id) || !options.isDepthSubscribed('entropy', entry.entropySpec.id)) {
@@ -574,7 +593,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
     const t = now();
     const cfg = sim.config();
     const rt = sim.runtime();
-    const snap = options.feeSnapshot();
+    const snap = feeSnapshot(true);
 
     // 构建候选列表：包含完整费率拆项、双边基差、预测信号与槽位阻塞说明
     const activePositions = sim.activePositions();
@@ -1003,7 +1022,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
       sim.onBinanceQuote(binanceSymbol, top);
       const entries = candidatesByBinance.get(binanceSymbol);
       if (!entries?.length) return;
-      const snap = options.feeSnapshot();
+      const snap = feeSnapshot();
       for (const entry of entries) {
         if (!isPairActiveForTick(entry.pairKey)) continue;
         if (!options.isDepthSubscribed(entry.hedgeVenue, entry.hedgeSpec.id) || !options.isDepthSubscribed('entropy', entry.entropySpec.id)) {
@@ -1021,7 +1040,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
       const entries = candidatesByVenueMarket.get(`${venue}:${marketId}`);
       if (!entries?.length) return;
       const t = now();
-      const snap = options.feeSnapshot();
+      const snap = feeSnapshot();
       for (const entry of entries) {
         if (!isPairActiveForTick(entry.pairKey)) continue;
         if (!options.isDepthSubscribed(entry.hedgeVenue, entry.hedgeSpec.id) || !options.isDepthSubscribed('entropy', entry.entropySpec.id)) {

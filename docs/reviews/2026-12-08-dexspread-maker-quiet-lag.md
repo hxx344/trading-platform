@@ -32,6 +32,16 @@
 
 - **结论**：通过（P0: 0，P1: 0，P2-1 已闭环，P2-2 已登记，无回归）。
 
+### 线上验证回归热修（`v0.219.5`）
+
+- **现象**：线上升级 `v0.219.4` 后约 23 秒，`trading-platform-dex` 事件循环被耗尽，页面先出现逐对递增 3 ms 的 `Entropy 行情滞后 4068/4071/4074 ms > 800 ms`，随后 `/api/varlighter/state` 10 秒超时报 503。
+- **根因**：`v0.219.4` 在 `maker-engine.ts` `contextOf()` 热路径（每次 Binance / Entropy / Lighter 推送及每 100ms 定时器都会触发）调用了 `options.binanceFeed.status()`；而 `status()` 内部调用 `lagStatus()`，每次对 3 个上限 4096 条的延迟窗口逐一拷贝排序（每调用 ~3 ms），在采样窗攒满后彻底饿死单线程事件循环，连带令接收到的 Entropy WS 帧在缓冲区排队 ~4 秒。
+- **修复**：
+  - `src/varlighter/binance-scalp-feed.ts`：新增 O(1) 零分配 `streamAliveAt(at)`，只读取活跃槽位连接状态与 `lastMessageAt`，不触发 `lagStatus()` 排序。
+  - `src/varlighter/maker-engine.ts`：`contextOf()` 改用 `streamAliveAt(nowMs)`；同时对热路径 `feeSnapshot()` 增加 1 秒 `monoNow` 缓存（`view()` 主动刷新），避免每次 tick 重复 `statSync` + SHA-256 + 查库。
+  - `src/varlighter/feeds.ts`：`HyperliquidStream.medianLagMs()` 改为脏标缓存，样本未更新时 O(1) 返回。
+  - `test/dex-binance-scalp-feed.test.ts`、`test/dex-maker-paper.test.ts`：新增 `streamAliveAt` 与热路径零 `status()` 调用 / `feeSnapshot` 缓存回归测试。
+
 ## 已运行与未运行
 
 - **已运行**：

@@ -900,6 +900,8 @@ test('bookTicker 仅挂单量变化不触发 onTick：改走 onHeartbeat 并照�
     assert.equal(feed.topAt('NVDAUSDT', clock)?.src, undefined, 'feed.topAt 不附带 src 破坏既有契约');
     assert.deepEqual(symbolTicks[1], { src: clock - 6, bidQty: 25, askQty: 8, priceChanged: false }, 'onSymbolTick 应收到 src 与挂单量变更');
     assert.equal(feed.status().lag.rawMs.n, 2, '到达延时照常采样');
+    assert.equal(feed.streamAliveAt(clock), clock, '连接正常且已收包时 streamAliveAt 返回 lastMessageAt');
+    assert.equal(feed.streamAliveAt(clock + 1_500), clock, '后续静默期内 streamAliveAt 停在 lastMessageAt 不越过当前时间');
 
     // 买一或卖一价格变化：再次触发 onTick
     clock += 200;
@@ -911,6 +913,7 @@ test('bookTicker 仅挂单量变化不触发 onTick：改走 onHeartbeat 并照�
 
     // 全部断线重连后 prevTop 清空：即使重连首帧与断线前同价，也必须触发 onTick 而非被误判为无价变
     sockets[0]!.onclose?.({});
+    assert.equal(feed.streamAliveAt(clock), null, '全部断线后 streamAliveAt 须立即返回 null');
     clock += 2_000;
     mono += 2_000;
     feed.tick();

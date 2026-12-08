@@ -41,20 +41,20 @@ export interface ArbNumberField extends NumericFieldSpec<ArbNumberKey> {
 }
 
 export const ARB_NUMBER_FIELDS: readonly ArbNumberField[] = [
-  { key: 'clipUsd', label: '单笔目标切片', min: 10, max: 50_000, unit: '美元', hint: '单笔目标上限，开仓时按两腿 3 bps 实时盘口深度（80% 折算）与 1k 冲击自动向下缩量' },
-  { key: 'maxPairNotionalUsd', label: '单配对总上限', min: 10, max: 500_000, unit: '美元', hint: '同配对全部并行切片的名义总额上限' },
+  { key: 'clipUsd', label: '单笔上限', min: 10, max: 50_000, unit: '美元', hint: '单笔最大开仓额；L2 穿档按双边可穿盘口深度自动向下缩量' },
+  { key: 'maxPairNotionalUsd', label: '单币总上限', min: 10, max: 500_000, unit: '美元', hint: '同配对在持仓位名义总额上限' },
   { key: 'maxClipsPerPair', label: '单配对最大切片数', min: 1, max: 30, integer: true, unit: '笔', hint: '同方向阶梯叠仓或连续滚动最大切片数，1–30 笔' },
-  { key: 'clipCooldownSec', label: '切片/回归冷却', min: 1, max: 120, integer: true, unit: '秒', hint: '同向叠仓间隔、滚动反向逐片减仓及回归分拍平仓节拍' },
-  { key: 'clipStepBps', label: '阶梯递进阈值', min: 0, max: 20, unit: '基点', hint: '第 k 笔切片在基线阈值上额外加 k × 步长' },
+  { key: 'clipCooldownSec', label: '下单冷却', min: 1, max: 120, integer: true, unit: '秒', hint: '连发间隔、反向逐片减仓与回归分拍平仓冷却' },
+  { key: 'clipStepBps', label: '阶梯递进阈值', min: 0, max: 20, unit: '基点', hint: '旧档位第 k 笔切片在基线阈值上额外加 k × 步长' },
   { key: 'minIocSlippageBps', label: '最小保护 IOC 滑点', min: 2, max: 100, unit: '基点', hint: '保护 IOC 限价吃单的滑点下限' },
-  { key: 'maxIocSlippageBps', label: '最大保护 IOC 滑点', min: 2, max: 150, unit: '基点', hint: '并发 IOC 抗在途同向漂移的保护上限（默认 50 bps），仍受实盘限额滑点保护约束' },
-  { key: 'minEntryBps', label: '最小入场偏离', min: 2, max: 200, unit: '基点', hint: '仍与实时成本底线取较大值（保本+最低净利）' },
-  { key: 'maxEntryBps', label: '最大入场偏离', min: 5, max: 500, unit: '基点', hint: '自适应上调的上限（低于成本底线时按底线拦截）' },
-  { key: 'minExitBps', label: '最小出场偏离', min: -20, max: 10, unit: '基点', hint: '负值为跨过基线继续吃到反向价差的过冲平仓' },
-  { key: 'maxExitBps', label: '最大出场偏离', min: -20, max: 20, unit: '基点', hint: '保守回归时的平仓偏离上限' },
-  { key: 'fundingWeight', label: '资金费倾斜权重', min: 0, max: 1.5, unit: '倍', hint: '按半衰期换算预计持有期间资金费对多空方向的非对称倾斜' },
-  { key: 'maxFundingTiltBps', label: '资金费倾斜上限', min: 0, max: 8, unit: '基点', hint: '顺/逆资金费方向入场阈值的最大偏移' },
-  { key: 'refreshSec', label: '自适应重算周期', min: 60, max: 1_800, integer: true, unit: '秒', hint: '结合 EMA 平滑滞后防抖动（默认 300 秒）' },
+  { key: 'maxIocSlippageBps', label: '最大保护 IOC 滑点', min: 2, max: 150, unit: '基点', hint: '抗在途同向漂移的保护上限（默认 50 bps），仍受实盘限额约束' },
+  { key: 'minEntryBps', label: '最小入场偏离', min: 2, max: 200, unit: '基点', hint: '旧档位统计入场下限，与实时成本底线取较大值' },
+  { key: 'maxEntryBps', label: '最大入场偏离', min: 5, max: 500, unit: '基点', hint: '旧档位自适应上调的上限' },
+  { key: 'minExitBps', label: '最小出场偏离', min: -20, max: 10, unit: '基点', hint: '旧档位过冲平仓下限（负值为跨过基线吃反向价差）' },
+  { key: 'maxExitBps', label: '最大出场偏离', min: -20, max: 20, unit: '基点', hint: '旧档位保守回归平仓上限' },
+  { key: 'fundingWeight', label: '资金费倾斜权重', min: 0, max: 1.5, unit: '倍', hint: '旧档位按半衰期换算资金费对多空方向的非对称倾斜' },
+  { key: 'maxFundingTiltBps', label: '资金费倾斜上限', min: 0, max: 8, unit: '基点', hint: '旧档位顺/逆资金费方向入场阈值的最大偏移' },
+  { key: 'refreshSec', label: '自适应重算周期', min: 60, max: 1_800, integer: true, unit: '秒', hint: '旧档位结合 EMA 平滑滞后防抖动（默认 300 秒）' },
   { key: 'guardianTriggerPct', label: '保证金触发减仓阈值', min: 40, max: 95, unit: '%', hint: '任一实盘场所保证金使用率 ≥ 此阈值时拦新开仓并逐片平仓（默认 75%）' },
   { key: 'guardianRecoverPct', label: '保证金恢复阈值', min: 20, max: 90, unit: '%', hint: '回落 ≤ 此阈值时解除拦截，须严格小于触发阈值（默认 65%）' },
   { key: 'guardianIntervalSec', label: '保证金巡检间隔', min: 10, max: 300, integer: true, unit: '秒', hint: 'Guardian 强制刷新账户快照并巡检的间隔（默认 30 秒）' },
@@ -62,8 +62,8 @@ export const ARB_NUMBER_FIELDS: readonly ArbNumberField[] = [
   { key: 'l2MinOrderUsd', label: 'L2 最小下单金额', min: 10, max: 500, unit: '美元', hint: 'L2 穿档与部分减仓后保留残仓的最小名义金额（默认 10）' },
   { key: 'l2InvFloorFrac', label: 'L2 库存加价起点', min: 0, max: 0.9, unit: '比例', hint: '净仓占比超过该比例后启动线性加价（默认 0.25）' },
   { key: 'l2InvScaleBps', label: 'L2 满仓惩罚加价', min: 0, max: 30, unit: '基点', hint: '同向满仓时附加的最大阈值加价，减仓或跨零时恒为 0（默认 10）' },
-  { key: 'l2UpperBps', label: 'L2 手动上轨净偏离', min: 0.5, max: 50, optional: true, unit: '基点', hint: '留空按统计自适应；填写 [0.5, 50] 固定 sellA（a_rich）扣费后净轨' },
-  { key: 'l2LowerBps', label: 'L2 手动下轨净偏离', min: 0.5, max: 50, optional: true, unit: '基点', hint: '留空按统计自适应；填写 [0.5, 50] 固定 buyA（a_cheap）扣费后净轨' },
+  { key: 'l2UpperBps', label: '上轨偏离（卖A买B）', min: 0.5, max: 50, optional: true, unit: '基点', hint: '留空自动统计；填写固定扣费后净上轨（宽哥参考 3.5–5）' },
+  { key: 'l2LowerBps', label: '下轨偏离（买A卖B）', min: 0.5, max: 50, optional: true, unit: '基点', hint: '留空自动统计；填写固定扣费后净下轨（宽哥参考 3.5–5）' },
 ];
 
 export const ARB_OPEN_MODE_OPTIONS: readonly { value: ArbOpenMode; label: string }[] = [
@@ -87,30 +87,90 @@ export const ARB_L2_HEDGE_MODE_OPTIONS: readonly { value: ArbL2HedgeMode; label:
   { value: 'economic', label: '沿用第二腿经济边界重试（conservative）' },
 ];
 
-export const ARB_CORE_KEYS: readonly ArbNumberKey[] = ['clipUsd', 'maxPairNotionalUsd', 'maxClipsPerPair', 'clipCooldownSec', 'clipStepBps', 'minIocSlippageBps', 'maxIocSlippageBps'];
+export const ARB_PRIMARY_BASE_KEYS: readonly ArbNumberKey[] = ['clipUsd', 'maxPairNotionalUsd'];
+export const ARB_PRIMARY_BAND_KEYS: readonly ArbNumberKey[] = ['l2UpperBps', 'l2LowerBps'];
+export const ARB_L2_TUNING_KEYS: readonly ArbNumberKey[] = ['l2TakeFraction', 'l2MinOrderUsd', 'l2InvFloorFrac', 'l2InvScaleBps'];
+export const ARB_EXEC_KEYS: readonly ArbNumberKey[] = ['maxClipsPerPair', 'clipCooldownSec', 'minIocSlippageBps', 'maxIocSlippageBps'];
 export const ARB_IOC_ONLY_KEYS: readonly ArbNumberKey[] = ['minIocSlippageBps', 'maxIocSlippageBps'];
-export const ARB_ADVANCED_KEYS: readonly ArbNumberKey[] = ['minEntryBps', 'maxEntryBps', 'minExitBps', 'maxExitBps', 'fundingWeight', 'maxFundingTiltBps', 'refreshSec'];
 export const ARB_GUARDIAN_KEYS: readonly ArbNumberKey[] = ['guardianTriggerPct', 'guardianRecoverPct', 'guardianIntervalSec'];
-export const ARB_L2_KEYS: readonly ArbNumberKey[] = ['l2TakeFraction', 'l2MinOrderUsd', 'l2InvFloorFrac', 'l2InvScaleBps', 'l2UpperBps', 'l2LowerBps'];
+export const ARB_LEGACY_KEYS: readonly ArbNumberKey[] = ['clipStepBps', 'minEntryBps', 'maxEntryBps', 'minExitBps', 'maxExitBps', 'fundingWeight', 'maxFundingTiltBps', 'refreshSec'];
+export const ARB_COLLAPSED_KEYS: readonly ArbNumberKey[] = [
+  ...ARB_L2_TUNING_KEYS,
+  ...ARB_EXEC_KEYS,
+  ...ARB_GUARDIAN_KEYS,
+  ...ARB_LEGACY_KEYS,
+];
+
+export interface ArbVisibleFields {
+  /** 主区核心参数：l2_band 下 4 项（单笔、总上限、上下轨偏离），旧档位下 2 项（单笔、总上限）。 */
+  primary: ArbNumberField[];
+  /** 高级区：L2 穿档与库存微调（l2_band 下 4 项；旧档位仅兜底展示存在校验错误的 L2 字段）。 */
+  l2Tuning: ArbNumberField[];
+  /** 高级区：执行与滑点参数（旧档位顺序模式或 l2_band 经济对冲顺序模式下无错时隐藏 IOC 滑点区间）。 */
+  execution: ArbNumberField[];
+  /** 高级区：保证金守卫阈值（仅开启守卫或存在校验错误时显示）。 */
+  guardian: ArbNumberField[];
+  /** 高级区：旧版档位兼容参数（旧档位全量展示；l2_band 下仅兜底展示存在校验错误的字段）。 */
+  legacy: ArbNumberField[];
+  /** 是否在高级区展示旧版档位/库存模式选择器。 */
+  showLegacyMode: boolean;
+  /** 是否在高级区展示顺序开仓对冲模式选择器（仅 l2_band + sequential）。 */
+  showL2HedgeMode: boolean;
+}
+
+const FIELD_BY_KEY = new Map<ArbNumberKey, ArbNumberField>(ARB_NUMBER_FIELDS.map(field => [field.key, field]));
+const pickFields = (keys: readonly ArbNumberKey[]): ArbNumberField[] =>
+  keys.map(key => FIELD_BY_KEY.get(key)!);
 
 export function arbVisibleFields(
-  openMode: ArbOpenMode,
+  state: Pick<ArbConfigForm, 'profile' | 'openMode' | 'guardianEnabled'> & Partial<Pick<ArbConfigForm, 'l2HedgeMode'>>,
   errors?: Partial<Record<ArbNumberKey, string>>,
-  profile: ArbProfile = 'standard',
-): { core: ArbNumberField[]; advanced: ArbNumberField[]; guardian: ArbNumberField[]; l2: ArbNumberField[] } {
-  const showWideSeqIoc = profile === 'l2_band';
-  const hideIoc = openMode === 'sequential' && !showWideSeqIoc && !hasArbErrorsIn(errors ?? {}, ARB_IOC_ONLY_KEYS);
-  const hideClipStep = profile === 'l2_band' && !errors?.clipStepBps;
-  const showL2 = profile === 'l2_band' || hasArbErrorsIn(errors ?? {}, ARB_L2_KEYS);
+): ArbVisibleFields {
+  const errMap = errors ?? {};
+  const isL2 = state.profile === 'l2_band';
+  const usesWideSeqIoc = isL2 && (state.l2HedgeMode ?? 'wide_ioc') === 'wide_ioc';
+  const hideIoc = state.openMode === 'sequential' && !usesWideSeqIoc && !hasArbErrorsIn(errMap, ARB_IOC_ONLY_KEYS);
+  const showGuardian = state.guardianEnabled || hasArbErrorsIn(errMap, ARB_GUARDIAN_KEYS);
+  const primaryKeys: ArbNumberKey[] = isL2
+    ? [...ARB_PRIMARY_BASE_KEYS, ...ARB_PRIMARY_BAND_KEYS]
+    : [...ARB_PRIMARY_BASE_KEYS];
+  const l2TuningKeys: ArbNumberKey[] = isL2
+    ? [...ARB_L2_TUNING_KEYS]
+    : [...ARB_PRIMARY_BAND_KEYS, ...ARB_L2_TUNING_KEYS].filter(key => Boolean(errMap[key]));
+  const executionKeys = ARB_EXEC_KEYS.filter(key => !hideIoc || !ARB_IOC_ONLY_KEYS.includes(key));
+  const guardianKeys = showGuardian ? [...ARB_GUARDIAN_KEYS] : [];
+  const legacyKeys = isL2
+    ? ARB_LEGACY_KEYS.filter(key => Boolean(errMap[key]))
+    : [...ARB_LEGACY_KEYS];
   return {
-    core: ARB_NUMBER_FIELDS.filter(field =>
-      ARB_CORE_KEYS.includes(field.key)
-      && (!hideIoc || !ARB_IOC_ONLY_KEYS.includes(field.key))
-      && (!hideClipStep || field.key !== 'clipStepBps')),
-    advanced: ARB_NUMBER_FIELDS.filter(field => ARB_ADVANCED_KEYS.includes(field.key)),
-    guardian: ARB_NUMBER_FIELDS.filter(field => ARB_GUARDIAN_KEYS.includes(field.key)),
-    l2: showL2 ? ARB_NUMBER_FIELDS.filter(field => ARB_L2_KEYS.includes(field.key)) : [],
+    primary: pickFields(primaryKeys),
+    l2Tuning: pickFields(l2TuningKeys),
+    execution: pickFields(executionKeys),
+    guardian: pickFields(guardianKeys),
+    legacy: pickFields(legacyKeys),
+    showLegacyMode: !isL2,
+    showL2HedgeMode: isL2 && state.openMode === 'sequential',
   };
+}
+
+export function arbCollapsedKeysForProfile(profile: ArbProfile): readonly ArbNumberKey[] {
+  return profile === 'l2_band'
+    ? ARB_COLLAPSED_KEYS
+    : [...ARB_PRIMARY_BAND_KEYS, ...ARB_COLLAPSED_KEYS];
+}
+
+export function arbCollapsedErrorCount(
+  errors: Partial<Record<ArbNumberKey, string>>,
+  profile: ArbProfile = 'l2_band',
+): number {
+  return arbCollapsedKeysForProfile(profile).filter(key => Boolean(errors[key])).length;
+}
+
+export function arbCollapsedConflictCount(
+  conflicts: Partial<Record<ArbNumberKey, string>>,
+  profile: ArbProfile = 'l2_band',
+): number {
+  return arbCollapsedKeysForProfile(profile).filter(key => Boolean(conflicts[key])).length;
 }
 
 export function arbLimitConflicts(
@@ -150,7 +210,7 @@ export type ArbTuningPayload = Omit<ArbConfig, 'enabled' | 'pairs'>;
 
 export type ArbCandidateFilter = 'all' | 'selected' | 'xyz';
 
-export const KUANGE_IO_XYZ_PRESET_NOTE = '保守起步 $300 / $2,000（宽哥大仓实盘参考：$1,500 / $10,000）';
+export const KUANGE_IO_XYZ_PRESET_NOTE = '保守起步 $300 / $2,000（大仓参考 $1,500 / $10,000）';
 
 export function applyKuangeIoXyzPreset(form: ArbConfigForm): ArbConfigForm {
   return {
@@ -169,6 +229,11 @@ export function applyKuangeIoXyzPreset(form: ArbConfigForm): ArbConfigForm {
     maxIocSlippageBps: '50',
     minEntryBps: '2',
     maxEntryBps: '50',
+    minExitBps: String(DEFAULT_ARB_CONFIG.minExitBps),
+    maxExitBps: String(DEFAULT_ARB_CONFIG.maxExitBps),
+    fundingWeight: String(DEFAULT_ARB_CONFIG.fundingWeight),
+    maxFundingTiltBps: String(DEFAULT_ARB_CONFIG.maxFundingTiltBps),
+    refreshSec: String(DEFAULT_ARB_CONFIG.refreshSec),
     l2TakeFraction: '0.5',
     l2MinOrderUsd: '10',
     l2InvFloorFrac: '0.25',

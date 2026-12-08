@@ -2,8 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { ARB_CONFIG_RANGES, ARB_MAX_PAIRS, DEFAULT_ARB_CONFIG, readArbConfig } from '../../src/varlighter/arb-adaptive.ts';
 import {
-  ARB_ADVANCED_KEYS, ARB_GUARDIAN_KEYS, ARB_INVENTORY_MODE_OPTIONS, ARB_NUMBER_FIELDS, ARB_OPEN_MODE_OPTIONS, ARB_PROFILE_OPTIONS,
-  KUANGE_IO_XYZ_PRESET_NOTE, applyKuangeIoXyzPreset,
+  ARB_COLLAPSED_KEYS, ARB_GUARDIAN_KEYS, ARB_INVENTORY_MODE_OPTIONS, ARB_LEGACY_KEYS, ARB_NUMBER_FIELDS, ARB_OPEN_MODE_OPTIONS, ARB_PROFILE_OPTIONS,
+  KUANGE_IO_XYZ_PRESET_NOTE, applyKuangeIoXyzPreset, arbCollapsedConflictCount, arbCollapsedErrorCount,
   arbConfigForm, arbFieldErrors, arbFundingCarryBpsPerHour, arbLimitConflicts, arbMinOrderFloorUsd, arbVisibleFields, followServerArbForm, growthModeLabel,
   hasArbErrorsIn, parseArbConfigForm, sameArbForm, sortArbCandidates,
 } from '../src/varlighter/varlighter-arb-form.ts';
@@ -123,22 +123,49 @@ test('adaptive arb L089 dirty draft guard and candidate helpers', () => {
   assert.deepEqual(sortArbCandidates(rows, 'gold', 'xyz').map(r => r.key), ['xyz:GOLD|entropy:GOLD']);
   assert.equal(ARB_NUMBER_FIELDS.length, 23);
 
-  // 分组显示（顺序模式隐藏 IOC 滑点、l2_band 显示 L2 组并保留 wide_ioc 滑点）与实盘上限冲突提醒
-  const parallelFields = arbVisibleFields('parallel_ioc');
-  const seqFields = arbVisibleFields('sequential');
-  const l2Fields = arbVisibleFields('sequential', undefined, 'l2_band');
-  const seqErrFields = arbVisibleFields('sequential', { minIocSlippageBps: '最小保护 IOC 滑点须在 2 到 100 之间' });
-  const seqCrossErrors = arbFieldErrors({ ...edited, openMode: 'sequential', minIocSlippageBps: '40', maxIocSlippageBps: '20', minEntryBps: '90', maxEntryBps: '80' });
-  const seqCrossFields = arbVisibleFields('sequential', seqCrossErrors);
-  assert.equal(parallelFields.core.length + parallelFields.advanced.length + parallelFields.guardian.length, 17);
-  assert.equal(l2Fields.l2.length, 6);
-  assert.equal(l2Fields.core.some(f => f.key === 'minIocSlippageBps'), true, 'l2_band 顺序模式下保留 wide_ioc 滑点区间');
-  assert.equal(parallelFields.guardian.length, 3);
-  assert.equal(seqFields.core.some(f => f.key === 'minIocSlippageBps' || f.key === 'maxIocSlippageBps'), false);
-  assert.equal(seqFields.core.length, 5);
-  assert.equal(seqErrFields.core.length, 7, '顺序模式下若 IOC 滑点字段仍有格式错误，保留显示以便修正');
-  assert.equal(seqCrossFields.core.length, 7, '顺序模式下若 IOC 滑点存在 min > max 跨字段错误，同样保留显示');
-  assert.equal(hasArbErrorsIn(seqCrossErrors, ARB_ADVANCED_KEYS), true, 'minEntry >= maxEntry 触发高级区自动展开错误标志');
+  // 精简后的分组显示：l2_band 主区仅 4 项、关闭守卫隐藏 3 项、旧版 8 项数值与档位选择器隐藏、出错自动兜底显露
+  const l2Main = arbVisibleFields({ profile: 'l2_band', openMode: 'parallel_ioc', guardianEnabled: false, l2HedgeMode: 'wide_ioc' });
+  assert.deepEqual(l2Main.primary.map(f => f.key), ['clipUsd', 'maxPairNotionalUsd', 'l2UpperBps', 'l2LowerBps']);
+  assert.deepEqual(l2Main.l2Tuning.map(f => f.key), ['l2TakeFraction', 'l2MinOrderUsd', 'l2InvFloorFrac', 'l2InvScaleBps']);
+  assert.deepEqual(l2Main.execution.map(f => f.key), ['maxClipsPerPair', 'clipCooldownSec', 'minIocSlippageBps', 'maxIocSlippageBps']);
+  assert.equal(l2Main.guardian.length, 0, '守卫未开启时隐藏 3 项保证金阈值');
+  assert.equal(l2Main.legacy.length, 0, 'l2_band 下隐藏全部 8 项旧版数值参数');
+  assert.equal(l2Main.showLegacyMode, false);
+  assert.equal(l2Main.showL2HedgeMode, false, '并发模式下不展示顺序对冲选项');
+
+  const l2SeqWide = arbVisibleFields({ profile: 'l2_band', openMode: 'sequential', guardianEnabled: true, l2HedgeMode: 'wide_ioc' });
+  assert.equal(l2SeqWide.showL2HedgeMode, true, '顺序模式下展示对冲策略选项');
+  assert.equal(l2SeqWide.execution.some(f => f.key === 'minIocSlippageBps'), true, 'wide_ioc 顺序模式保留 IOC 滑点区间');
+  assert.equal(l2SeqWide.guardian.length, 3, '开启守卫时展示 3 项保证金阈值');
+
+  const l2SeqEcon = arbVisibleFields({ profile: 'l2_band', openMode: 'sequential', guardianEnabled: false, l2HedgeMode: 'economic' });
+  assert.equal(l2SeqEcon.execution.some(f => f.key === 'minIocSlippageBps' || f.key === 'maxIocSlippageBps'), false, 'economic 顺序模式无错时隐藏 IOC 滑点区间');
+
+  // 隐藏字段存在错误时兜底显露，避免保存死锁
+  const l2HiddenErr = arbFieldErrors({ ...applyKuangeIoXyzPreset(base), minEntryBps: '90', maxEntryBps: '80', guardianTriggerPct: '60', guardianRecoverPct: '70' });
+  const l2Fallback = arbVisibleFields({ profile: 'l2_band', openMode: 'parallel_ioc', guardianEnabled: false, l2HedgeMode: 'wide_ioc' }, l2HiddenErr);
+  assert.deepEqual(l2Fallback.legacy.map(f => f.key), ['minEntryBps', 'maxEntryBps'], 'l2_band 下仅显露出错的旧版字段');
+  assert.equal(l2Fallback.guardian.length, 3, '守卫字段报错时即使未勾选也显露');
+  assert.equal(arbCollapsedErrorCount(l2HiddenErr, 'l2_band'), 4);
+
+  // 旧档位兼容展示：主区仅 2 项，旧版参数收进折叠区，顺序模式无错隐藏 IOC 滑点
+  const legacyParallel = arbVisibleFields({ profile: 'standard', openMode: 'parallel_ioc', guardianEnabled: false });
+  assert.deepEqual(legacyParallel.primary.map(f => f.key), ['clipUsd', 'maxPairNotionalUsd']);
+  assert.equal(legacyParallel.l2Tuning.length, 0);
+  assert.equal(legacyParallel.execution.length, 4);
+  assert.equal(legacyParallel.legacy.length, ARB_LEGACY_KEYS.length);
+  assert.equal(legacyParallel.showLegacyMode, true);
+  assert.equal(legacyParallel.showL2HedgeMode, false);
+
+  const legacySeq = arbVisibleFields({ profile: 'standard', openMode: 'sequential', guardianEnabled: false });
+  assert.equal(legacySeq.execution.some(f => f.key === 'minIocSlippageBps' || f.key === 'maxIocSlippageBps'), false);
+  assert.equal(legacySeq.execution.length, 2);
+
+  const legacyCrossErrors = arbFieldErrors({ ...edited, openMode: 'sequential', minIocSlippageBps: '40', maxIocSlippageBps: '20', minEntryBps: '90', maxEntryBps: '80', l2UpperBps: '99' });
+  const legacyCrossFields = arbVisibleFields({ profile: 'standard', openMode: 'sequential', guardianEnabled: false }, legacyCrossErrors);
+  assert.equal(legacyCrossFields.execution.length, 4, '旧档位顺序模式下 IOC 滑点跨字段错误时兜底显露');
+  assert.deepEqual(legacyCrossFields.l2Tuning.map(f => f.key), ['l2UpperBps'], '旧档位下若 L2 上轨出错仍兜底显露');
+  assert.equal(arbCollapsedErrorCount(legacyCrossErrors, 'standard'), 5);
 
   const conflictsParallel = arbLimitConflicts(
     { openMode: 'parallel_ioc', clipUsd: '500', maxClipsPerPair: '3', maxIocSlippageBps: '35' },
@@ -147,18 +174,19 @@ test('adaptive arb L089 dirty draft guard and candidate helpers', () => {
   assert.match(conflictsParallel.clipUsd ?? '', /100/);
   assert.match(conflictsParallel.maxClipsPerPair ?? '', /1/);
   assert.match(conflictsParallel.maxIocSlippageBps ?? '', /30/);
+  assert.equal(arbCollapsedConflictCount(conflictsParallel, 'l2_band'), 2, '折叠区冲突计数排除主区 clipUsd');
 
   const conflictsSeq = arbLimitConflicts(
     { openMode: 'sequential', clipUsd: '100', maxClipsPerPair: '1', maxIocSlippageBps: '50' },
     { perTradeUsd: 100, maxOpen: 1, slippageBps: 30 },
   );
   assert.deepEqual(conflictsSeq, {}, '顺序模式下不报 IOC 滑点截断冲突');
-  assert.equal(hasArbErrorsIn({ minEntryBps: 'bad' }, ARB_ADVANCED_KEYS), true);
-  assert.equal(hasArbErrorsIn({ clipUsd: 'bad' }, ARB_ADVANCED_KEYS), false);
+  assert.equal(hasArbErrorsIn({ minEntryBps: 'bad' }, ARB_COLLAPSED_KEYS), true);
+  assert.equal(hasArbErrorsIn({ clipUsd: 'bad' }, ARB_COLLAPSED_KEYS), false);
 
-  // l2_band 可选空轨 + 宽哥保守起步预设校验
+  // l2_band 可选空轨 + 宽哥保守起步预设（含从脏旧字段一键切回有效状态）
   assert.ok(KUANGE_IO_XYZ_PRESET_NOTE.includes('300'));
-  const kuangeForm = applyKuangeIoXyzPreset(base);
+  const kuangeForm = applyKuangeIoXyzPreset({ ...base, minExitBps: 'bad', refreshSec: 'bad' });
   const kuangeParsed = parseArbConfigForm(kuangeForm);
   assert.equal(kuangeParsed.ok, true);
   if (kuangeParsed.ok) {
@@ -170,6 +198,8 @@ test('adaptive arb L089 dirty draft guard and candidate helpers', () => {
     assert.equal(kuangeParsed.value.l2UpperBps, null);
     assert.equal(kuangeParsed.value.l2LowerBps, null);
     assert.equal(kuangeParsed.value.requireGrowthMode, true);
+    assert.equal(kuangeParsed.value.minExitBps, DEFAULT_ARB_CONFIG.minExitBps);
+    assert.equal(kuangeParsed.value.refreshSec, DEFAULT_ARB_CONFIG.refreshSec);
     const verified = readArbConfig({ ...DEFAULT_ARB_CONFIG, ...kuangeParsed.value, l2UpperBps: 3.5 });
     assert.equal(verified.l2UpperBps, 3.5);
     assert.equal(verified.l2LowerBps, null);

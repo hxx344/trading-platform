@@ -316,13 +316,17 @@ a.vl-symbol:hover{color:var(--accent)}
 @media (max-width:650px){.vl-bench-form{grid-template-columns:minmax(0,1fr)}.vl-bench-note-field{grid-column:span 1}}
 
 /* 自适应套利（VarLighterArb.tsx） */
+.vl-arb-banner{padding:10px 14px 0}
 .vl-arb-toggles{display:flex;flex-wrap:wrap;align-items:center;gap:10px 20px;padding:12px 14px 4px}
 .vl-arb-mode{display:inline-flex;flex-wrap:wrap;align-items:center;gap:6px 8px;color:var(--text-secondary);font-size:.75rem}
 .vl-arb-mode select{max-width:260px}
 .vl-arb-mode small{flex-basis:100%;color:var(--text-tertiary);font-size:.6875rem}
 .vl-arb-preset-row{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;flex-basis:100%}
-.vl-arb-l2-cfg{border-top:1px solid var(--surface-4);margin-top:4px}
-.vl-arb-guardian-cfg{border-top:1px solid var(--surface-4);margin-top:4px}
+.vl-arb-guards{display:flex;flex-wrap:wrap;align-items:center;gap:8px 22px;padding:2px 14px 12px}
+.vl-arb-guards .vl-live-checkrow small{margin-left:4px;font-weight:400}
+.vl-arb-adv-group{border-top:1px solid var(--surface-4);margin-top:6px;padding-top:6px}
+.vl-arb-adv-group:first-of-type{border-top:0;margin-top:2px;padding-top:2px}
+.vl-arb-adv-title{margin:0;padding:4px 14px 0;font-size:.75rem;font-weight:600;color:var(--text-secondary)}
 .vl-guardian-panel .vl-guardian-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:10px 14px;padding:10px 14px 12px}
 .vl-guardian-card{display:flex;flex-direction:column;gap:6px;padding:8px 10px;border:1px solid var(--surface-4);border-radius:var(--radius-sm);background:var(--surface-1)}
 .vl-guardian-head{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:.8125rem}

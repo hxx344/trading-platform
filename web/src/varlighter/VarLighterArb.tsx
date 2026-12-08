@@ -13,9 +13,9 @@ import { ArbAdaptivePanel, ArbBacktestTraceChart, ArbMiniSpark } from './ArbAdap
 import { mergeServerDraft, type DraftState } from './form-shared.ts';
 import { Badge, EquityChart, Metric, useGuardedWrite, useWrite } from './parts.tsx';
 import {
-  ARB_ADVANCED_KEYS, ARB_INVENTORY_MODE_OPTIONS, ARB_L2_HEDGE_MODE_OPTIONS, ARB_L2_KEYS, ARB_OPEN_MODE_OPTIONS, ARB_PROFILE_OPTIONS, KUANGE_IO_XYZ_PRESET_NOTE, applyKuangeIoXyzPreset,
-  arbConfigForm, arbFieldErrors, arbFundingCarryBpsPerHour, arbLimitConflicts, arbMinOrderFloorUsd, arbVisibleFields,
-  growthModeLabel, hasArbErrorsIn, parseArbConfigForm, sameArbForm, sortArbCandidates,
+  ARB_INVENTORY_MODE_OPTIONS, ARB_L2_HEDGE_MODE_OPTIONS, ARB_OPEN_MODE_OPTIONS, ARB_PROFILE_OPTIONS, KUANGE_IO_XYZ_PRESET_NOTE,
+  applyKuangeIoXyzPreset, arbCollapsedConflictCount, arbCollapsedErrorCount, arbConfigForm, arbFieldErrors, arbFundingCarryBpsPerHour,
+  arbLimitConflicts, arbMinOrderFloorUsd, arbVisibleFields, growthModeLabel, parseArbConfigForm, sameArbForm, sortArbCandidates,
   type ArbCandidateFilter, type ArbConfigForm, type ArbNumberField,
 } from './varlighter-arb-form.ts';
 import { IDENTITY_LABELS, REGIME_LABELS, VARLIGHTER_AGENT_CHECK_TIMEOUT_MS, VARLIGHTER_BASE, age, bps, pairModeBody, pairModeConfirmOptions, pairStrategyMode, percent, plain, settingsBody, signedUsd, usd, varLighterHref, venueShort } from './varlighter-form.ts';
@@ -111,10 +111,10 @@ export function VarLighterArb({
   }, [data?.candidates, data?.config.enabled]);
 
   const errors = formState ? arbFieldErrors(formState.form) : {};
-  const hasAdvErrors = hasArbErrorsIn(errors, ARB_ADVANCED_KEYS);
+  const collapsedErrors = formState ? arbCollapsedErrorCount(errors, formState.form.profile) : 0;
   useEffect(() => {
-    if (hasAdvErrors) setAdvOpen(true);
-  }, [hasAdvErrors]);
+    if (collapsedErrors > 0) setAdvOpen(true);
+  }, [collapsedErrors]);
 
   if (!data || !formState) {
     return live.error
@@ -133,13 +133,27 @@ export function VarLighterArb({
   const dirty = !sameArbForm(form, base);
   const parsed = parseArbConfigForm(form);
   formRef.current = form;
-  const visible = arbVisibleFields(form.openMode, errors, form.profile);
+  const isL2Band = form.profile === 'l2_band';
+  const visible = arbVisibleFields(form, errors);
   const conflicts = arbLimitConflicts(form, {
     perTradeUsd: data.livePerTradeUsd,
     maxOpen: data.liveMaxOpen,
     slippageBps: data.liveSlippageBps,
   });
-  const advErrors = ARB_ADVANCED_KEYS.filter(key => Boolean(errors[key])).length;
+  const collapsedConflicts = arbCollapsedConflictCount(conflicts, form.profile);
+  const collapsedFieldCount = visible.l2Tuning.length
+    + visible.execution.length
+    + visible.guardian.length
+    + visible.legacy.length
+    + 1
+    + (visible.showL2HedgeMode ? 1 : 0)
+    + (visible.showLegacyMode ? 2 : 0);
+  const advSummaryParts = [
+    ...(visible.l2Tuning.length ? ['穿档与库存'] : []),
+    '执行与滑点',
+    ...(visible.guardian.length ? ['保证金阈值'] : []),
+    ...(visible.showLegacyMode || visible.legacy.length ? ['旧版兼容'] : []),
+  ];
   const activeSelectedCount = data.config.enabled ? data.candidates.filter(c => c.arbSelected).length : 0;
   const savedUnlinked = data.config.enabled ? data.candidates.filter(c => c.arbSelected && !c.liveSelected) : [];
   const dormantPairs = !data.config.enabled && data.config.pairs.length > 0 ? data.config.pairs : [];
@@ -348,7 +362,7 @@ export function VarLighterArb({
       <Metric
         label="已入选 / 就绪配对"
         value={`${summary.selectedPairs} / ${summary.readyPairs}`}
-        foot={`档位 ${data.config.profile === 'l2_band' ? 'L2 穿档 l2_band' : data.config.profile === 'thin_edge' ? '薄边际 thin_edge' : '标准'} · 库存 ${(data.config.inventoryMode === 'rolling' || data.config.profile === 'l2_band') ? '连续滚动 rolling' : '离散切片'} · 模式 ${data.config.openMode === 'parallel_ioc' ? '并发 IOC' : '顺序对冲'} · 生效切片 ${usd(Math.min(data.config.clipUsd, data.livePerTradeUsd), 0)}${data.config.clipUsd > data.livePerTradeUsd ? `（受实盘 ${usd(data.livePerTradeUsd, 0)} 截断）` : ''}`}
+        foot={`${data.config.profile === 'l2_band' ? '宽哥 L2 穿档' : data.config.profile === 'thin_edge' ? '旧版薄边际' : '旧版标准'} · ${data.config.openMode === 'parallel_ioc' ? '并发 IOC' : '顺序对冲'} · 生效单笔 ${usd(Math.min(data.config.clipUsd, data.livePerTradeUsd), 0)}${data.config.clipUsd > data.livePerTradeUsd ? `（受实盘 ${usd(data.livePerTradeUsd, 0)} 截断）` : ''}`}
       />
       <Metric
         label="自适应在持切片"
@@ -371,68 +385,43 @@ export function VarLighterArb({
 
     <section className="panel" aria-label="自适应策略参数">
       <div className="panel-heading">
-        <h2><SlidersHorizontal size={15} aria-hidden="true" /> 自适应参数调优</h2>
+        <h2><SlidersHorizontal size={15} aria-hidden="true" /> 策略参数</h2>
         <span className="muted">
-          {form.profile === 'l2_band'
-            ? '双边 L2 穿档 + 线性库存加价（免 4×滑点，24/7 周末降级）'
+          {isL2Band
+            ? '宽哥 L2 穿档模式（按双边盘口动态算量、免 4× 滑点、24/7 连续滚动）'
             : form.profile === 'thin_edge'
-              ? '薄边际 P90/σ 温和目标（48h 上限） + 成本底线 + 资金费倾斜 + EMA 平滑（0 挂单，仅保护 IOC）'
-              : 'P90/95 分位数（12h 上限） + 成本底线 + 资金费倾斜 + EMA 平滑（0 挂单，仅保护 IOC）'}
+              ? '旧版薄边际档位（建议切换为宽哥 L2 穿档模式）'
+              : '旧版标准档位（建议切换为宽哥 L2 穿档模式）'}
         </span>
       </div>
+
+      {!isL2Band ? (
+        <div className="vl-arb-banner">
+          <Callout tone="info">
+            当前使用旧版<strong>{form.profile === 'thin_edge' ? '薄边际' : '标准'}</strong>档位，原配置已完整保留不会静默改动。推荐切换为参数更精简的宽哥 L2 穿档模式：
+            <div className="vl-live-inline">
+              <button type="button" className="button primary" onClick={() => setForm(applyKuangeIoXyzPreset)}>
+                一键切换为宽哥 L2 模式（$300 / $2,000）
+              </button>
+              <small className="muted">{KUANGE_IO_XYZ_PRESET_NOTE}</small>
+            </div>
+          </Callout>
+        </div>
+      ) : null}
+
       <div className="vl-arb-toggles">
         <span className="vl-arb-mode">
           <Badge tone={activeSelectedCount > 0 ? 'info' : ''}>{activeSelectedCount > 0 ? `已启用 ${activeSelectedCount} 对` : '暂无启用配对'}</Badge>
           <small>在 <a href={varLighterHref('overview')}>价差总览</a> 将双行情流配对设为「自适应」即可启停，实盘白名单自动同步</small>
         </span>
-        <div className="vl-arb-preset-row">
-          <button type="button" className="button secondary" onClick={() => setForm(applyKuangeIoXyzPreset)}>
-            一键填入宽哥 io ⇄ xyz 保守起步（$300 / $2,000）
-          </button>
-          <small className="muted">{KUANGE_IO_XYZ_PRESET_NOTE}</small>
-        </div>
-        <label className="vl-live-checkrow">
-          <input
-            type="checkbox"
-            checked={form.requireGrowthMode}
-            onChange={e => setForm(v => ({ ...v, requireGrowthMode: e.target.checked }))}
-          />
-          <span>拦截非 growthMode 10× 费率合约（如 GOLD 等未开减费标的）</span>
-        </label>
-        <label className="vl-arb-mode">
-          <span>策略档位</span>
-          <select
-            value={form.profile}
-            onChange={e => {
-              const nextProfile = e.target.value as ArbConfigForm['profile'];
-              setForm(v => ({
-                ...v,
-                profile: nextProfile,
-                ...(nextProfile === 'l2_band' && v.profile !== 'l2_band' ? { inventoryMode: 'rolling', l2HedgeMode: 'wide_ioc' } : {}),
-              }));
-            }}
-          >
-            {ARB_PROFILE_OPTIONS.map(opt => <option key={opt.value} value={opt.value}>{opt.label}</option>)}
-          </select>
-        </label>
-        <label className="vl-arb-mode">
-          <span>库存模式</span>
-          <select
-            value={form.profile === 'l2_band' ? 'rolling' : form.inventoryMode}
-            disabled={form.profile === 'l2_band'}
-            onChange={e => setForm(v => ({ ...v, inventoryMode: e.target.value as ArbConfigForm['inventoryMode'] }))}
-          >
-            {ARB_INVENTORY_MODE_OPTIONS.map(opt => <option key={opt.value} value={opt.value}>{opt.label}</option>)}
-          </select>
-          {form.profile === 'l2_band' ? <small>L2 穿档档位强制使用连续净库存滚动（rolling）</small> : null}
-        </label>
-        <label className="vl-arb-mode">
-          <span>开仓执行方式</span>
-          <select value={form.openMode} onChange={e => setForm(v => ({ ...v, openMode: e.target.value as ArbConfig['openMode'] }))}>
-            {ARB_OPEN_MODE_OPTIONS.map(opt => <option key={opt.value} value={opt.value}>{opt.label}</option>)}
-          </select>
-          {form.openMode === 'sequential' ? <small>沿用实盘准备的第一腿滑点（{data.liveOpenLegASlippageBps ?? 2} bps）与{form.profile === 'l2_band' && form.l2HedgeMode === 'wide_ioc' ? '第二腿宽滑点 IOC（25–50 bps）' : `第二腿限价保护（${data.liveSlippageBps} bps）`}</small> : null}
-        </label>
+        {isL2Band ? (
+          <div className="vl-arb-preset-row">
+            <button type="button" className="button secondary" onClick={() => setForm(applyKuangeIoXyzPreset)}>
+              填入宽哥起步值（$300 / $2,000）
+            </button>
+            <small className="muted">{KUANGE_IO_XYZ_PRESET_NOTE}</small>
+          </div>
+        ) : null}
       </div>
 
       {Object.keys(conflicts).length ? (
@@ -443,44 +432,110 @@ export function VarLighterArb({
         </div>
       ) : null}
 
-      <div className="vl-arb-grid">{visible.core.map(field => renderArbField(field, true))}</div>
+      <div className="vl-arb-grid">{visible.primary.map(field => renderArbField(field, true))}</div>
 
-      {form.profile === 'l2_band' || hasArbErrorsIn(errors, ARB_L2_KEYS) ? (
-        <div className="vl-arb-l2-cfg" aria-label="L2 穿档与连续库存参数">
-          <div className="vl-arb-toggles">
-            <label className="vl-arb-mode">
-              <span>顺序开仓对冲策略</span>
-              <select value={form.l2HedgeMode} onChange={e => setForm(v => ({ ...v, l2HedgeMode: e.target.value as ArbConfigForm['l2HedgeMode'] }))}>
-                {ARB_L2_HEDGE_MODE_OPTIONS.map(opt => <option key={opt.value} value={opt.value}>{opt.label}</option>)}
-              </select>
-              <small>single-wallet io ⇄ xyz 走并发 placeBatch；切顺序模式时 wide_ioc 让 xyz 直接宽滑点一次性吃齐不回补 io</small>
-            </label>
-          </div>
-          <div className="vl-arb-grid">{visible.l2.map(field => renderArbField(field, true))}</div>
-        </div>
-      ) : null}
+      <div className="vl-arb-guards">
+        <label className="vl-live-checkrow">
+          <input
+            type="checkbox"
+            checked={form.requireGrowthMode}
+            onChange={e => setForm(v => ({ ...v, requireGrowthMode: e.target.checked }))}
+          />
+          <span>拦截非 growthMode 10× 费率合约（如 GOLD 等未开减费标的）</span>
+        </label>
+        <label className="vl-live-checkrow">
+          <input
+            type="checkbox"
+            checked={form.guardianEnabled}
+            onChange={e => setForm(v => ({ ...v, guardianEnabled: e.target.checked }))}
+          />
+          <span>
+            启用跨所保证金守卫
+            <small className="muted">（触发 ≥ {form.guardianTriggerPct || '—'}% · 恢复 ≤ {form.guardianRecoverPct || '—'}% · {form.guardianIntervalSec || '—'}s，高级参数可调）</small>
+          </span>
+        </label>
+      </div>
 
       <details className="vl-help vl-arb-adv" open={advOpen} onToggle={e => setAdvOpen(e.currentTarget.open)}>
         <summary>
-          高级调参边界（{visible.advanced.length} 项：入场 / 出场上下限、资金费倾斜与重算周期）
-          {hasAdvErrors ? <span className="vl-warn"> · {advErrors} 项格式错误</span> : null}
+          高级参数（{collapsedFieldCount} 项：{advSummaryParts.join('、')}，通常保持默认即可）
+          {collapsedErrors > 0 ? <span className="vl-warn"> · {collapsedErrors} 项格式错误</span> : null}
+          {collapsedConflicts > 0 ? <span className="vl-warn"> · {collapsedConflicts} 项受实盘限额截断</span> : null}
         </summary>
-        <div className="vl-arb-grid">{visible.advanced.map(field => renderArbField(field))}</div>
-      </details>
 
-      <div className="vl-arb-guardian-cfg">
-        <div className="vl-arb-toggles">
-          <label className="vl-live-checkrow">
-            <input
-              type="checkbox"
-              checked={form.guardianEnabled}
-              onChange={e => setForm(v => ({ ...v, guardianEnabled: e.target.checked }))}
-            />
-            <span>启用跨所保证金守卫（Margin Guardian：触发拦新开仓并逐片 reduceOnly 减仓，L091 先重读快照）</span>
-          </label>
+        {visible.l2Tuning.length ? (
+          <div className="vl-arb-adv-group">
+            <h3 className="vl-arb-adv-title">穿档与库存微调</h3>
+            <div className="vl-arb-grid">{visible.l2Tuning.map(field => renderArbField(field, true))}</div>
+          </div>
+        ) : null}
+
+        <div className="vl-arb-adv-group">
+          <h3 className="vl-arb-adv-title">执行与滑点</h3>
+          <div className="vl-arb-toggles">
+            <label className="vl-arb-mode">
+              <span>开仓执行方式</span>
+              <select value={form.openMode} onChange={e => setForm(v => ({ ...v, openMode: e.target.value as ArbConfig['openMode'] }))}>
+                {ARB_OPEN_MODE_OPTIONS.map(opt => <option key={opt.value} value={opt.value}>{opt.label}</option>)}
+              </select>
+              {form.openMode === 'sequential' ? <small>沿用实盘准备的第一腿滑点（{data.liveOpenLegASlippageBps ?? 2} bps）与{isL2Band && form.l2HedgeMode === 'wide_ioc' ? '第二腿宽滑点 IOC（25–50 bps）' : `第二腿限价保护（${data.liveSlippageBps} bps）`}</small> : null}
+            </label>
+            {visible.showL2HedgeMode ? (
+              <label className="vl-arb-mode">
+                <span>顺序开仓对冲策略</span>
+                <select value={form.l2HedgeMode} onChange={e => setForm(v => ({ ...v, l2HedgeMode: e.target.value as ArbConfigForm['l2HedgeMode'] }))}>
+                  {ARB_L2_HEDGE_MODE_OPTIONS.map(opt => <option key={opt.value} value={opt.value}>{opt.label}</option>)}
+                </select>
+                <small>单钱包推荐并发 placeBatch；切顺序模式时 wide_ioc 让 xyz 直接宽滑点吃齐不回补 io</small>
+              </label>
+            ) : null}
+          </div>
+          <div className="vl-arb-grid">{visible.execution.map(field => renderArbField(field, true))}</div>
         </div>
-        <div className="vl-arb-grid">{visible.guardian.map(field => renderArbField(field))}</div>
-      </div>
+
+        {visible.guardian.length ? (
+          <div className="vl-arb-adv-group">
+            <h3 className="vl-arb-adv-title">跨所保证金守卫阈值</h3>
+            <div className="vl-arb-grid">{visible.guardian.map(field => renderArbField(field))}</div>
+          </div>
+        ) : null}
+
+        {visible.showLegacyMode || visible.legacy.length ? (
+          <div className="vl-arb-adv-group">
+            <h3 className="vl-arb-adv-title">旧版档位兼容参数</h3>
+            {visible.showLegacyMode ? (
+              <div className="vl-arb-toggles">
+                <label className="vl-arb-mode">
+                  <span>策略档位</span>
+                  <select
+                    value={form.profile}
+                    onChange={e => {
+                      const nextProfile = e.target.value as ArbConfigForm['profile'];
+                      setForm(v => ({
+                        ...v,
+                        profile: nextProfile,
+                        ...(nextProfile === 'l2_band' && v.profile !== 'l2_band' ? { inventoryMode: 'rolling', l2HedgeMode: 'wide_ioc' } : {}),
+                      }));
+                    }}
+                  >
+                    {ARB_PROFILE_OPTIONS.map(opt => <option key={opt.value} value={opt.value}>{opt.label}</option>)}
+                  </select>
+                </label>
+                <label className="vl-arb-mode">
+                  <span>库存模式</span>
+                  <select
+                    value={form.inventoryMode}
+                    onChange={e => setForm(v => ({ ...v, inventoryMode: e.target.value as ArbConfigForm['inventoryMode'] }))}
+                  >
+                    {ARB_INVENTORY_MODE_OPTIONS.map(opt => <option key={opt.value} value={opt.value}>{opt.label}</option>)}
+                  </select>
+                </label>
+              </div>
+            ) : null}
+            {visible.legacy.length ? <div className="vl-arb-grid">{visible.legacy.map(field => renderArbField(field))}</div> : null}
+          </div>
+        ) : null}
+      </details>
 
       {formState.diverged ? (
         <Callout tone="warning" role="status">
@@ -492,7 +547,7 @@ export function VarLighterArb({
       <div className="vl-actions">
         <button type="button" className="button primary" disabled={!parsed.ok || !dirty || write.busy !== null} onClick={saveConfig}>
           {write.busy === 'save' ? <LoaderCircle size={14} className="spin" aria-hidden="true" /> : <Save size={14} aria-hidden="true" />}
-          {dirty ? '保存自适应调参' : '参数已同步'}
+          {dirty ? '保存策略参数' : '参数已同步'}
         </button>
         {dirty ? (
           <button type="button" className="button secondary" disabled={write.busy !== null} onClick={resetDraft}>

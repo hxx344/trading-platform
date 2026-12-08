@@ -268,6 +268,19 @@ test('ci-perf-audit：预算判定、分片浏览器识别、连续恢复不刷�
     jobs: [makeJob('platform-plan', 2, 10), makeJob('check', 150, 180), makeJob('test (1)', 150, 190, [['Run npm test', 160, 188]]), makeJob('lint', 302, 330)].map(job => ({ ...job, run_attempt: 3 })),
   });
   assert.deepEqual(thirdAttempt.findings.map(f => f.code), []);
+  // A re-run of every job has no copied job: its wall time is real and stays judged.
+  const fullRerun = evaluateRunPerformance({
+    run: { id: 106, event: 'push', head_branch: 'main', head_sha: 'a'.repeat(40), run_attempt: 2, created_at: iso(0), run_started_at: iso(300), updated_at: iso(500) },
+    jobs: [makeJob('platform-plan', 302, 310), makeJob('check', 302, 334), makeJob('test (1)', 311, 496, [['Run npm test', 321, 351]])].map(job => ({ ...job, run_attempt: 2 })),
+  });
+  assert.equal(fullRerun.partialRerun, false);
+  assert.ok(fullRerun.findings.some(f => f.code === 'normal_wall'));
+  // A partial re-run within the other budgets proves no recovery: it must not count towards closing the issue.
+  const twoOk = { lastRunId: 4, warnStreak: 0, okStreak: 2, issueOpen: true };
+  const skipped = nextStreakState(twoOk, { runId: 5, status: 'ok', inconclusive: true });
+  assert.deepEqual(skipped, { state: { ...twoOk, lastRunId: 5 }, issueAction: 'none' });
+  assert.equal(nextStreakState(skipped.state, { runId: 6, status: 'ok' }).issueAction, 'close');
+  assert.equal(nextStreakState({ lastRunId: 4, warnStreak: 1, okStreak: 0, issueOpen: false }, { runId: 5, status: 'warn', inconclusive: true }).issueAction, 'upsert');
 
   // Streak state machine: no recovery spam on runs 4..N when no issue is open.
   const w1 = nextStreakState({}, { runId: 1, status: 'warn' });

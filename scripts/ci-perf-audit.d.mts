@@ -120,7 +120,7 @@ export function evaluateRunPerformance(input: {
 }): AuditResult;
 export function nextStreakState(
   prev: Partial<StreakState>,
-  next: { runId: number; status: 'ok' | 'warn' | 'alert' },
+  next: { runId: number; status: 'ok' | 'warn' | 'alert'; inconclusive?: boolean },
 ): { state: StreakState; issueAction: 'none' | 'upsert' | 'close' };
 export function renderAuditMarkdown(input: {
   audit: AuditResult;

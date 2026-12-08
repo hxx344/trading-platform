@@ -170,6 +170,7 @@ export function evaluateRunPerformance({ run, jobs, recentNormalWallSecs = [], s
   const latestAttempt = Number.isSafeInteger(run.run_attempt) && run.run_attempt > 0 ? run.run_attempt : 1;
   const carriedOver = j => latestAttempt > 1 && Date.parse(j.started_at) < runStartMs;
   const partialRerun = activeJobs.some(carriedOver);
+  // From the third attempt on, which earlier attempt a copied job ran in is unknown: its queue time reads 0.
   const firstAttemptStartMs = latestAttempt === 2 ? Date.parse(run.created_at ?? '') : NaN;
   const runEndMs = activeJobs.length
     ? Math.max(...activeJobs.map(j => Date.parse(j.completed_at)))
@@ -413,7 +414,9 @@ export function evaluateRunPerformance({ run, jobs, recentNormalWallSecs = [], s
   };
 }
 
-export function nextStreakState(prev = {}, { runId, status }) {
+// `inconclusive` marks a run whose wall time could not be judged (a partial re-run): passing the remaining budgets is
+// no evidence of recovery, so it neither advances nor resets a streak. Findings it does have still count.
+export function nextStreakState(prev = {}, { runId, status, inconclusive = false }) {
   const prevState = {
     lastRunId: Number.isSafeInteger(prev.lastRunId) ? prev.lastRunId : 0,
     warnStreak: Number.isSafeInteger(prev.warnStreak) ? prev.warnStreak : 0,
@@ -422,6 +425,9 @@ export function nextStreakState(prev = {}, { runId, status }) {
   };
   if (runId && prevState.lastRunId === runId) {
     return { state: prevState, issueAction: 'none' };
+  }
+  if (inconclusive && status === 'ok') {
+    return { state: { ...prevState, lastRunId: runId }, issueAction: 'none' };
   }
   const state = status === 'ok'
     ? { lastRunId: runId, warnStreak: 0, okStreak: prevState.okStreak + 1, issueOpen: prevState.issueOpen }
@@ -696,7 +702,7 @@ async function runAudit(opts) {
   let issueAction = 'none';
   if (allowWrite && stateFile) {
     const prev = readJsonObject(stateFile);
-    const next = nextStreakState(prev, { runId: audit.runId, status: audit.status });
+    const next = nextStreakState(prev, { runId: audit.runId, status: audit.status, inconclusive: audit.partialRerun });
     streak = next.state;
     issueAction = next.issueAction;
   }

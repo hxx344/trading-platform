@@ -13915,7 +13915,7 @@ test('历史归档的 40 份额与同库活仓 10 份额按证据还款，重启
   });
 });
 
-test('partial receipts survive restart, canonical equity replaces the original amount, and a collateral refund retains the STRC hedge', async () => {
+test('partial receipts survive restart, canonical equity replaces the original amount, and a collateral refund retains the STRC hedge', async t => {
   const dir = tempDir('apyx-loop-receipt-restart-');
   let now = 1_810_000_000_000;
   const block = 26_572_901;
@@ -13924,8 +13924,8 @@ test('partial receipts survive restart, canonical equity replaces the original a
   const chain = defaultMockChain({ blockNumber: block, blockTimestampSec: now / 1000, finalizedBlockNumber: block - 10, nonceAtBlock: n => n < block ? 1 : n < block + 4 ? 2 : n < block + 5 ? 3 : 4,
     collateralApy: 105n * apy, debtUsdc: 45n * usd, borrowShares: 45n * usd, operatorNonce: 2 });
   const binance: FakeBinanceState = { bid: '99.90', ask: '100.10', now: () => now, shortQty: '0', longQty: '0', openOrders: [], placed: [] };
-  const newEngine = () => new ApyxFlashLoopEngine({ dataDir: dir, getMonitorSnapshot: () => makeSnapshot({ now, blockNumber: chain.blockNumber }),
-    binance: makeFakeBinance(binance), binanceBinding: BINANCE_BINDING, createRpcClient: () => makeFakeRpc(chain), now: () => now, sleep: async () => undefined, log: () => undefined });
+  const newEngine = (dataDir = dir, account = binance) => new ApyxFlashLoopEngine({ dataDir, getMonitorSnapshot: () => makeSnapshot({ now, blockNumber: chain.blockNumber }),
+    binance: makeFakeBinance(account), binanceBinding: BINANCE_BINDING, createRpcClient: () => makeFakeRpc(chain), now: () => now, sleep: async () => undefined, log: () => undefined });
   const signal = new AbortController().signal;
   let engine = newEngine();
   const blockHash = (n: number) => '0x' + BigInt(n).toString(16).padStart(64, '0');
@@ -13936,8 +13936,8 @@ test('partial receipts survive restart, canonical equity replaces the original a
     chain.receipts.set(hash, { transactionHash: hash, from: OP_ADDR, to: VAULT_ADDR, blockNumber: '0x' + number.toString(16),
       blockHash: blockHash(number), status: '0x1', logs, ...extra });
   };
-  const makeOpen = (equity: bigint) => [...openSupplyAndBudget(105n * apy, equity), makeMorphoBorrowLog(VAULT_ADDR, 45n * usd, 45n * usd),
-    makePositionAdjustedLog(VAULT_ADDR, OP_ADDR, 1, FLASH_LOOP_CONTRACTS.pendleV4, 105n * apy, 45n * usd)];
+  const makeOpen = (equity: bigint, collateral = 105n * apy) => [...openSupplyAndBudget(collateral, equity), makeMorphoBorrowLog(VAULT_ADDR, 45n * usd, 45n * usd),
+    makePositionAdjustedLog(VAULT_ADDR, OP_ADDR, 1, FLASH_LOOP_CONTRACTS.pendleV4, collateral, 45n * usd)];
   try {
     await engine.setupWallet(BASE_WALLET);
     const common = { mode: 'live' as const, positionId: null, status: 'inflight' as const, targetBlock: block, blockNumber: null, blockHash: null,
@@ -13986,7 +13986,65 @@ test('partial receipts survive restart, canonical equity replaces the original a
     await engine.recoverOnBoot(signal);
     assert.equal(engine.store.getPosition(pos.id)?.status, 'attention');
     const pendingOpen = engine.store.getTx('open')!;
-    assert.equal(JSON.parse(pendingOpen.contextJson!).pendingReceipt.openHedgeHoldPositionId, pos.id);
+    const heldPos = engine.store.getPosition(pos.id)!;
+    const evidence = JSON.parse(pendingOpen.contextJson!).pendingReceipt;
+    assert.equal(evidence.openHedgeHoldPositionId, pos.id);
+    assert.equal(evidence.openHedgeQty, heldPos.hedgeQty);
+    assert.equal(evidence.openUnwoundHedgeQty, heldPos.unwoundHedgeQty);
+    for (const scenario of ['抵押量小幅变化', '人工平空', '未结委托', '旧记录已平空', '其他人工原因'] as const) await t.test(scenario, async () => {
+      const replayDir = tempDir('apyx-open-hedge-replay-');
+      const account: FakeBinanceState = { ...binance, shortQty: heldPos.hedgeQty, placed: [], openOrders: [] };
+      let replay = newEngine(replayDir, account);
+      const collateral = scenario === '抵押量小幅变化' ? 105n * apy + apy / 2n + 1n : scenario === '其他人工原因' ? 108n * apy : 105n * apy;
+      try {
+        await replay.setupWallet(BASE_WALLET);
+        const context = JSON.parse(pendingOpen.contextJson!);
+        if (scenario === '旧记录已平空') {
+          delete context.pendingReceipt.openHedgeHoldPositionId;
+          delete context.pendingReceipt.openHedgeQty;
+          delete context.pendingReceipt.openUnwoundHedgeQty;
+        }
+        replay.store.insertTx({ ...pendingOpen, contextJson: JSON.stringify(context) });
+        replay.store.insertPosition({ ...heldPos, attentionReason: scenario === '其他人工原因' ? '账户另有人工核对事项' : heldPos.attentionReason });
+        if (scenario === '人工平空' || scenario === '旧记录已平空') {
+          await replay.manualDeLoop({ requestId: 'c7100000-0000-4000-8000-000000000001', confirmWallet: VAULT_ADDR, positionId: pos.id, forceCloseShortOnly: true }, 'operator');
+          assert.equal(account.placed.length, 1);
+          assert.equal(account.placed[0]!.side, 'buy');
+          assert.equal(account.placed[0]!.reduceOnly, true);
+          assert.equal(Number(replay.store.getPosition(pos.id)!.unwoundHedgeQty), Number(heldPos.hedgeQty));
+        } else if (scenario === '未结委托') {
+          replay.store.upsertHedgeInflight({ clientOrderId: 'fl-evidence-pending', positionId: pos.id, mode: 'live', role: 'unwind', attempt: 1,
+            symbol: 'STRCUSDT', side: 'buy', positionSide: 'short', reduceOnly: true, orderType: 'LIMIT_IOC', limitPrice: '100', qty: heldPos.hedgeQty,
+            filledQty: '0', avgPrice: null, feeUsd: null, status: 'inflight', remoteId: null, sentAt: now, ackAt: null, error: null,
+            binanceAccountKey: BINANCE_ACCOUNT_KEY });
+        }
+        const sent = account.placed.length;
+        chain.collateralApy = collateral;
+        putReceipt(openHash, block + 1, makeOpen(0n, collateral));
+        const reconcileProof = () => (replay as unknown as { reconcileTipConfirmedFinality(s: AbortSignal): Promise<void> }).reconcileTipConfirmedFinality(signal);
+        await reconcileProof();
+        const confirmed = replay.store.getPosition(pos.id)!;
+        assert.equal(replay.store.getTx('open')?.error, null);
+        assert.equal(confirmed.status, 'attention');
+        assert.equal(confirmed.collateralApyRaw, String(collateral));
+        assert.notEqual(confirmed.attentionReason, heldPos.attentionReason);
+        if (scenario === '抵押量小幅变化') assert.match(confirmed.attentionReason!, /105 变为 105\.500000000000000001 apyUSD.*核对已有 STRC 对冲/);
+        else if (scenario === '其他人工原因') assert.equal(confirmed.attentionReason, '账户另有人工核对事项');
+        else if (scenario === '未结委托') assert.match(confirmed.attentionReason!, /未结 STRC 委托/);
+        else assert.match(confirmed.attentionReason!, /账面净空 0 STRC/);
+        await replay.drain();
+        replay = newEngine(replayDir, account);
+        // Repeat the proof after reopening the SQLite ledger. Venue reconciliation is independent of receipt replay.
+        await reconcileProof();
+        assert.equal(replay.store.getPosition(pos.id)?.attentionReason, confirmed.attentionReason);
+        assert.equal(replay.store.getPosition(pos.id)?.status, 'attention');
+        assert.equal(account.placed.length, sent);
+      } finally {
+        await replay.drain();
+        chain.collateralApy = 105n * apy;
+        rmSync(replayDir, { recursive: true, force: true });
+      }
+    });
     await engine.drain();
     engine = newEngine();
     putReceipt(openHash, block + 1, makeOpen(0n));
@@ -13998,6 +14056,8 @@ test('partial receipts survive restart, canonical equity replaces the original a
     // An older temporary record has the transaction's pending proof but no explicit transition owner field.
     const oldPendingContext = JSON.parse(pendingOpen.contextJson!);
     delete oldPendingContext.pendingReceipt.openHedgeHoldPositionId;
+    delete oldPendingContext.pendingReceipt.openHedgeQty;
+    delete oldPendingContext.pendingReceipt.openUnwoundHedgeQty;
     engine.store.updateTx({ ...pendingOpen, contextJson: JSON.stringify(oldPendingContext) });
     engine.store.updatePosition({ ...engine.store.getPosition(pos.id)!, status: 'attention', attentionReason: pendingOpen.error });
     await engine.recoverOnBoot(signal);

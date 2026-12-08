@@ -499,7 +499,7 @@ interface OpenTxContext {
   preDebtUsdcRaw: string;
   preBorrowSharesRaw: string;
   preLoanBalanceRaw?: string;
-  pendingReceipt?: { blockHash?: string; openHedgeHoldPositionId?: string };
+  pendingReceipt?: { blockHash?: string; openHedgeHoldPositionId?: string; openHedgeQty?: string; openUnwoundHedgeQty?: string };
 }
 
 interface DeLoopTxContext {
@@ -8688,20 +8688,38 @@ export class ApyxFlashLoopEngine {
         }
         const oldCol = BigInt(pos.collateralApyRaw);
         // Older pending records used this exact reason exclusively when suspending an already hedged open.
-        const heldPosition = ctx?.pendingReceipt?.openHedgeHoldPositionId;
-        const resumeHedged = pos.status === 'attention' && pos.attentionReason === pendingLoopEvidence
-          && latestTx.error === pendingLoopEvidence && oldCol === newCol && latestTx.txHash.toLowerCase() === pos.openTxHash?.toLowerCase()
-          && (heldPosition === pos.id || (heldPosition === undefined && typeof ctx?.pendingReceipt?.blockHash === 'string'))
-          && !this.store.getMeta(`reorg_ledger_hold:${pos.id}`) && !this.store.getMeta(`collateral_sale_hold:${pos.id}`);
+        const pending = ctx?.pendingReceipt;
+        const heldPosition = pending?.openHedgeHoldPositionId;
+        const otherHold = this.store.getMeta(`reorg_ledger_hold:${pos.id}`) ?? this.store.getMeta(`collateral_sale_hold:${pos.id}`);
+        const ownsTemporaryHold = pos.status === 'attention' && pos.attentionReason === pendingLoopEvidence
+          && latestTx.error === pendingLoopEvidence && latestTx.txHash.toLowerCase() === pos.openTxHash?.toLowerCase()
+          && (heldPosition === pos.id || (heldPosition === undefined && typeof pending?.blockHash === 'string')) && !otherHold;
         const colDiff = newCol > oldCol ? newCol - oldCol : oldCol - newCol;
         const colDriftExceedsThreshold = oldCol > 0n && colDiff * 10_000n > oldCol * 100n;
         const entryPriceUsdc = colNum > 0 ? Math.round(((equityNum + debtNum) / colNum) * 1e6) / 1e6 : pos.entryPriceUsdc;
-        const driftMsg = colDriftExceedsThreshold
-          ? `开仓交易 ${latestTx.txHash.slice(0, 12)} 良性重组重入块 #${newBlockNumber} 后抵押量由 ${scaleBigInt(oldCol, APYX_DECIMALS.apyUsd, 4)} 变为 ${scaleBigInt(newCol, APYX_DECIMALS.apyUsd, 4)} apyUSD（变动超 1% 对冲误差阈值），已更新本地账本并标记 attention 请核对 STRC 空单`
-          : null;
+        let driftMsg: string | null = null;
+        if (ownsTemporaryHold) {
+          const unsettled = this.store.listUnsettledHedges().some(h => h.positionId === pos.id);
+          const hasSavedQty = pending?.openHedgeQty !== undefined || pending?.openUnwoundHedgeQty !== undefined;
+          const sameQty = (saved: unknown, current: string) => {
+            try { return typeof saved === 'string' && cmp(saved, current) === 0; } catch { return false; }
+          };
+          const sameHedge = hasSavedQty
+            ? sameQty(pending?.openHedgeQty, pos.hedgeQty) && sameQty(pending?.openUnwoundHedgeQty, pos.unwoundHedgeQty)
+            : isZero(pos.unwoundHedgeQty) && cmp(pos.hedgeQty, pos.targetHedgeQty) === 0
+              && (!isZero(pos.hedgeQty) || ctx?.enableBinanceHedge === false || pos.hedgeRatio === 0);
+          if (colDiff !== 0n || !sameHedge || unsettled) {
+            const collateral = colDiff === 0n ? '' : `规范抵押量由 ${fromUnits(oldCol)} 变为 ${fromUnits(newCol)} apyUSD，`;
+            const hedge = unsettled ? '仍有未结 STRC 委托，' : sameHedge ? '' : '现有 STRC 对冲数量已变或缺少原始记录，';
+            driftMsg = `开仓交易 ${latestTx.txHash.slice(0, 12)} 规范回执已补齐，${collateral}${hedge}补证时账面净空 ${sub(pos.hedgeQty, pos.unwoundHedgeQty)} STRC，请核对已有 STRC 对冲`;
+          }
+        } else if (colDriftExceedsThreshold) {
+          driftMsg = `开仓交易 ${latestTx.txHash.slice(0, 12)} 良性重组重入块 #${newBlockNumber} 后抵押量由 ${fromUnits(oldCol)} 变为 ${fromUnits(newCol)} apyUSD（变动超 1% 对冲误差阈值），请核对已有 STRC 对冲`;
+        }
+        const otherReason = pos.attentionReason !== pendingLoopEvidence ? pos.attentionReason : null;
         this.store.updatePosition({
           ...pos,
-          status: colDriftExceedsThreshold ? 'attention' : resumeHedged ? 'hedged' : pos.status,
+          status: driftMsg || otherHold ? 'attention' : ownsTemporaryHold ? 'hedged' : pos.status,
           equityUsdc: equityNum,
           equityUsdcRaw: newEquity.toString(),
           debtUsdc: debtNum,
@@ -8710,7 +8728,7 @@ export class ApyxFlashLoopEngine {
           collateralApyRaw: newCol.toString(),
           borrowSharesRaw: newShares.toString(),
           entryPriceUsdc,
-          attentionReason: driftMsg ?? (resumeHedged ? null : pos.attentionReason),
+          attentionReason: otherReason ?? otherHold ?? driftMsg ?? (ownsTemporaryHold ? null : pos.attentionReason),
           updatedAt: nowMs,
         });
         if (driftMsg) {
@@ -9716,8 +9734,11 @@ export class ApyxFlashLoopEngine {
     const pos = current.kind === 'open' && current.finalityState === 'tip_confirmed'
       ? (current.positionId ? this.store.getPosition(current.positionId) : this.store.getPositionByOpenTxHash(current.txHash)) : null;
     const suspendHedge = pos?.status === 'hedged' && !pos.attentionReason;
-    const openHedgeHoldPositionId = suspendHedge ? pos.id : ctx.pendingReceipt?.openHedgeHoldPositionId;
-    const contextJson = JSON.stringify({ ...ctx, pendingReceipt: { ...candidate, blockNumber, blockHash, ...partial, openHedgeHoldPositionId } });
+    const openHedgeHoldPositionId = ctx.pendingReceipt?.openHedgeHoldPositionId ?? (suspendHedge ? pos.id : undefined);
+    const openHedgeQty = ctx.pendingReceipt?.openHedgeQty ?? (suspendHedge ? pos.hedgeQty : undefined);
+    const openUnwoundHedgeQty = ctx.pendingReceipt?.openUnwoundHedgeQty ?? (suspendHedge ? pos.unwoundHedgeQty : undefined);
+    const contextJson = JSON.stringify({ ...ctx, pendingReceipt: { ...candidate, blockNumber, blockHash, ...partial,
+      openHedgeHoldPositionId, openHedgeQty, openUnwoundHedgeQty } });
     if (current.error === pendingLoopEvidence && current.contextJson === contextJson) return;
     this.store.tx(() => {
       this.store.updateTx({ ...current, contextJson, error: pendingLoopEvidence, updatedAt: this.now() });

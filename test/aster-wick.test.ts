@@ -4290,6 +4290,7 @@ test('#147 满规模扫描、动量全网撤单、断流与补查：确定性队
       const balance = binance.accountBalance!.bind(binance);
       binance.accountBalance = (...args) => { count('binAccount'); return balance(...args); };
       const hedger = new WickHedger({ binance: { ...binance,
+        quote: async symbol => ({ venue: 'binance', symbol, bid: '96.99', ask: '97.01', receivedAt: clock, sourceTime: clock, connectionGeneration: 1, sequence: 1, complete: true }),
         place: async (_b, req, opts) => {
           opts.beforeSend(); count('binHedge');
           return { clientOrderId: req.clientOrderId, remoteId: req.clientOrderId, symbol: req.symbol, side: req.side, quantity: req.quantity,

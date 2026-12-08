@@ -257,3 +257,22 @@ WAL 模式、`schema_version = 1`，不改动 `executor-live.sqlite`：
 - **页面**：「流水与收益」页签的历史已平仓位表新增「委托」列，点「查看委托」在表下打开只读详情，再点「收起」或「关闭」收回；切换模式筛选也会关闭。详情分 Aster 腿、Binance 腿两块，各自先列角色合计与仓位汇总并排的对平表（对不上时显示两个数），再列委托分页表，「加载更多委托」按游标续读。打开时各腿只读一次，不轮询；关闭、切页签或离开页面时中止在途请求。表格放在 `.table-wrap` 内横向滚动，沿用 `.aw-table`、`Badge`、`Callout`、`TableEmpty`，未新增样式。
 - **验证**：`test/aster-wick-orders.test.ts` 覆盖同刻多笔分页与翻页中追加、模式与仓位隔离、多次接针和部分成交的合计对平、缺均价与缺费用显示未知、零成交、待查终态、仓位不存在/模式不符/未结束、参数越界和只读令牌拒绝。浏览器验收见 [reviews/2026-12-07-issue-evidence-views-and-summary.md](reviews/2026-12-07-issue-evidence-views-and-summary.md)。
 - **回滚**：回到 `v0.199.1` 即可，无数据迁移；旧版不认识该路由，返回 404。
+
+---
+
+## 13. 影子实时行情撮合与单币静默新鲜度拆分（R3，回滚基线 `v0.224.1`）
+
+### 13.1 R3 变更前对齐
+
+- **要改变的用户可见行为**：
+  1. **影子观测（`shadow`）改为 Aster 公开 WebSocket 实时撮合**：新增 `AsterPublicFeed` 订阅候选池标的的 `@aggTrade` 与 `@bookTicker`，毫秒级判定影子挂单成交（买单看成交价严格穿价或同价卖方主动吃单 `m !== false`、或卖一压穿；卖单对称），并按每币节流刷新 EMA 基差，消除原先 35 秒 REST 抽样盲区；同时对影子挂单校验即时 Aster 盘口模拟 GTX `-5022` 拒单，避免基差偏离时产生假成交。REST 轮询 `pollShadowAndBasis` 保留为 WS 覆盖不足时的兜底。
+  2. **拆清 Binance WS 连接保活与单币盘口静默容忍**：全局 WS 断流保护仍沿用 `bookFreshnessMs`（默认 `1500 ms`），断线或重连立即清空受影响分片缓存并触发 `wsOutageGuarded`；在全局流新鲜的前提下，单币允许无盘口变动的最长静默时间由新增配置 `symbolBookFreshnessMs`（默认 `60_000 ms`，范围 `5_000–300_000 ms`）约束，避免中小山寨币清淡时段因 1.5 秒无变动被每秒反复全撤并耗尽刷新配额。
+  3. **实盘语义零妥协**：`AsterPublicFeed` 仅用于影子虚拟撮合与节流 EMA 基差更新，**绝不**在 `live` 模式触发虚拟成交，也**绝不**替代或干扰真实 Aster 用户流、撤单/对冲状态机与资金账本。
+- **影响面**：
+  - 新增：`src/aster-wick/aster-feed.ts`
+  - 修改：`src/aster-wick/types.ts`、`src/aster-wick/binance-feed.ts`、`src/aster-wick/quoter.ts`、`src/aster-wick/hedger.ts`、`src/aster-wick/unwinder.ts`、`src/aster-wick/engine.ts`、`test/aster-wick.test.ts`、`docs/aster-wick.md`
+  - 明确不改：`aster-wick.sqlite` 表结构（`PRAGMA user_version = 1` 不变）、`web/` 页面与表单（`validateWickConfigDraft` 已通过 `...base` 透传后端配置）、`deploy/install.sh`、systemd 单元、其他交易模块。
+- **失败表现与回滚方案**：
+  - **回滚基线**：`v0.224.1`（`sudo bash install.sh --version v0.224.1`）。无数据库迁移，旧版加载 `wick_config` 时忽略多余键 `symbolBookFreshnessMs`；回滚前若在实盘运行，先急停撤单并结清在途实盘持仓。
+  - **典型失败降级**：`AsterPublicFeed` 断连、心跳超时或收到协议错误时清空缓存并按 L206 `anySignal` 指数退避重连，期间 `pollShadowAndBasis` 自动回退 REST 兜底，不影响实盘下单与风控；`BinanceBookFeed` 任一分片断连或静默超限时立即清缓存并触发断流保护撤单。
+- **本期明确不做**：不在前端表单新增 `symbolBookFreshnessMs` 输入框；不修改默认挂单偏离档位（A 档 ±80 bps / B 档 ±120 bps）与动量撤单阈值；不将 `AsterPublicFeed` 纳入实盘强制断流停机门禁。

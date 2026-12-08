@@ -60,6 +60,13 @@ export interface BinanceBookFeedOptions {
   wsBase?: string;
 }
 
+interface SocketMeta {
+  chunk: string[];
+  createdAtMono: number;
+  openedAtMono: number | null;
+  lastMsgMono: number | null;
+}
+
 export class BinanceBookFeed {
   private readonly wsFactory: WebSocketFactory;
   private readonly now: () => number;
@@ -74,7 +81,7 @@ export class BinanceBookFeed {
   private symbols: string[] = [];
   private active = false;
   private stopCtrl: AbortController | null = null;
-  private readonly sockets = new Map<WsLike, string[]>();
+  private readonly sockets = new Map<WsLike, SocketMeta>();
   private connectedSockets = 0;
   private startedAt: number | null = null;
   private connectedAtMono: number | null = null;
@@ -119,19 +126,22 @@ export class BinanceBookFeed {
 
     // Hot incremental SUBSCRIBE/UNSUBSCRIBE on single live socket to avoid spurious outages (P2-2 / Round-2 P1-4)
     if (sorted.length <= MAX_STREAMS_PER_CONN && this.sockets.size === 1 && this.connectedSockets === 1) {
-      const sock = this.sockets.keys().next().value!;
-      if (typeof sock.send === 'function' && sock.readyState === 1) {
-        try {
-          if (removed.length > 0) {
-            sock.send(JSON.stringify({ method: 'UNSUBSCRIBE', params: removed.map(s => `${s.toLowerCase()}@bookTicker`), id: this.subMsgId++ }));
-          }
-          if (added.length > 0) {
-            sock.send(JSON.stringify({ method: 'SUBSCRIBE', params: added.map(s => `${s.toLowerCase()}@bookTicker`), id: this.subMsgId++ }));
-          }
-          // Keep tracked chunk synchronized so reconnects re-subscribe the latest symbols (Round-2 P1-4)
-          this.sockets.set(sock, [...sorted]);
-          return;
-        } catch { /* fall through to reconnectAll */ }
+      const entry = this.sockets.entries().next().value;
+      if (entry) {
+        const [sock, meta] = entry;
+        if (typeof sock.send === 'function' && sock.readyState === 1) {
+          try {
+            if (removed.length > 0) {
+              sock.send(JSON.stringify({ method: 'UNSUBSCRIBE', params: removed.map(s => `${s.toLowerCase()}@bookTicker`), id: this.subMsgId++ }));
+            }
+            if (added.length > 0) {
+              sock.send(JSON.stringify({ method: 'SUBSCRIBE', params: added.map(s => `${s.toLowerCase()}@bookTicker`), id: this.subMsgId++ }));
+            }
+            // Keep tracked chunk synchronized so reconnects re-subscribe the latest symbols (Round-2 P1-4)
+            meta.chunk = [...sorted];
+            return;
+          } catch { /* fall through to reconnectAll */ }
+        }
       }
     }
     this.reconnectAll();
@@ -220,6 +230,29 @@ export class BinanceBookFeed {
       const ageWall = this.now() - tick.receivedAt;
       if (ageMono > maxAgeMs || ageMono < -1_000 || ageWall > maxAgeMs + 2_000) return null;
     }
+    return tick;
+  }
+
+  /**
+   * Returns a symbol's cached book only when BOTH the overall WS stream is fresh within `streamMaxAgeMs`
+   * AND this symbol has a valid book from the current connection within `symbolMaxAgeMs`.
+   */
+  getFreshBook(symbol: string, streamMaxAgeMs: number, symbolMaxAgeMs: number): LiveBookTick | null {
+    const tick = this.books.get(symbol);
+    if (!tick) return null;
+    const monoNow = this.monoNow();
+    const wallNow = this.now();
+    if (this.active) {
+      if (!this.isFresh(streamMaxAgeMs)) return null;
+    } else {
+      if (this.lastMessageMono === null || this.lastMessageAt === null) return null;
+      const streamAgeMono = monoNow - this.lastMessageMono;
+      const streamAgeWall = wallNow - this.lastMessageAt;
+      if (streamAgeMono < -1_000 || streamAgeMono > streamMaxAgeMs || streamAgeWall > streamMaxAgeMs + 2_000) return null;
+    }
+    const ageMono = monoNow - tick.monoAt;
+    const ageWall = wallNow - tick.receivedAt;
+    if (ageMono < -1_000 || ageMono > symbolMaxAgeMs || ageWall > symbolMaxAgeMs + 2_000) return null;
     return tick;
   }
 
@@ -331,15 +364,30 @@ export class BinanceBookFeed {
       this.scheduleRetry(chunk, gen, signal, attempt + 1);
       return;
     }
-    this.sockets.set(ws, [...chunk]);
+    const meta: SocketMeta = {
+      chunk: [...chunk],
+      createdAtMono: this.monoNow(),
+      openedAtMono: null,
+      lastMsgMono: null,
+    };
+    this.sockets.set(ws, meta);
     let opened = false;
     let closed = false;
 
     const cleanup = () => {
       if (closed) return;
       closed = true;
+      const saved = this.sockets.get(ws);
       this.sockets.delete(ws);
       if (opened) this.connectedSockets = Math.max(0, this.connectedSockets - 1);
+      if (saved) {
+        for (const sym of saved.chunk) {
+          this.books.delete(sym);
+          this.samples.delete(sym);
+          this.momentumCache.delete(sym);
+        }
+      }
+      if (this.connectedSockets === 0) this.lastMessageMono = null;
       try { ws.close(); } catch { /* ignore */ }
     };
 
@@ -350,7 +398,9 @@ export class BinanceBookFeed {
       if (closed || gen !== this.generation) { cleanup(); return; }
       opened = true;
       this.connectedSockets++;
-      this.connectedAtMono = this.monoNow();
+      const mNow = this.monoNow();
+      this.connectedAtMono = mNow;
+      meta.openedAtMono = mNow;
       this.lastError = null;
       if (this.stableSince === null) this.stableSince = this.now();
     });
@@ -360,7 +410,9 @@ export class BinanceBookFeed {
       try {
         const rawData = (event as { data?: unknown })?.data;
         const text = typeof rawData === 'string' ? rawData : rawData instanceof Uint8Array ? Buffer.from(rawData).toString('utf8') : String(rawData ?? '');
-        this.ingestPayload(JSON.parse(text));
+        const parsed = JSON.parse(text);
+        meta.lastMsgMono = this.monoNow();
+        this.ingestPayload(parsed);
       } catch { /* ignore malformed frame */ }
     });
 
@@ -372,7 +424,7 @@ export class BinanceBookFeed {
     ws.addEventListener('close', () => {
       signal.removeEventListener('abort', onAbort);
       const wasActive = !closed && this.active && gen === this.generation && !signal.aborted;
-      const retryChunk = this.sockets.get(ws) ?? chunk;
+      const retryChunk = this.sockets.get(ws)?.chunk ?? chunk;
       cleanup();
       if (wasActive) {
         this.recordOutage('Binance WS 断开');
@@ -394,12 +446,15 @@ export class BinanceBookFeed {
 
   private checkWatchdog(): void {
     if (!this.active || this.sockets.size === 0) return;
-    const refMono = this.lastMessageMono ?? this.connectedAtMono;
-    if (refMono === null) return;
-    const age = this.monoNow() - refMono;
-    if (age > STALE_RECONNECT_MS) {
-      this.recordOutage(`Binance WS 静默超过 ${Math.round(age)} ms`);
-      this.reconnectAll();
+    const mNow = this.monoNow();
+    for (const meta of this.sockets.values()) {
+      const refMono = meta.lastMsgMono ?? meta.openedAtMono ?? meta.createdAtMono;
+      const age = mNow - refMono;
+      if (age > STALE_RECONNECT_MS) {
+        this.recordOutage(`Binance WS 静默超过 ${Math.round(age)} ms`);
+        this.reconnectAll();
+        return;
+      }
     }
   }
 
@@ -418,6 +473,11 @@ export class BinanceBookFeed {
     }
     this.sockets.clear();
     this.connectedSockets = 0;
+    this.connectedAtMono = null;
+    this.lastMessageMono = null;
+    this.books.clear();
+    this.samples.clear();
+    this.momentumCache.clear();
   }
 }
 

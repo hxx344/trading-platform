@@ -392,7 +392,9 @@ export class WickUnwinder {
       }
 
       // Freshness-enforced Binance book on non-forced path (P1-5 / L100)
-      const binTick = this.feed.getBook(freshPos.symbol, forced ? undefined : config.bookFreshnessMs);
+      const binTick = forced
+        ? this.feed.getBook(freshPos.symbol)
+        : this.feed.getFreshBook(freshPos.symbol, config.bookFreshnessMs, config.symbolBookFreshnessMs);
       const astDepth = await this.aster.depth(freshPos.symbol, 5, { signal }).catch(() => null);
       const hasAstDepth = Boolean(astDepth && astDepth.bids.length && astDepth.asks.length);
       if (!forced && (!binTick || !hasAstDepth)) return;

@@ -4,6 +4,7 @@ import { randomBytes } from 'node:crypto';
 import { POST_ONLY_REJECT_CODE } from '../aster/client.ts';
 import { AsterOrderError, type AsterDepth, type LimitOrderReport, type LimitOrderRequest, type OpenOrderSummary } from '../aster/trading.ts';
 import { cmp, isZero, mul } from '../decimal.ts';
+import type { AsterAggTrade, AsterBookTick } from './aster-feed.ts';
 import type { BinanceBookFeed, MomentumMetrics } from './binance-feed.ts';
 import type { WickStore } from './store.ts';
 import {
@@ -25,6 +26,9 @@ const MAX_EMA_BASIS_BPS = 25;
 const MIN_BARE_BOOK_SAFE_BPS = 15;
 const MAX_CANCEL_CHECKS = 3;
 const BASIS_POLL_BATCH_SIZE = 5;
+const EMA_SAMPLE_MIN_INTERVAL_MS = 10_000;
+const SHADOW_GTX_REJECT_LOG_INTERVAL_MS = 30_000;
+const ASTER_WS_BOOK_FRESHNESS_MS = 30_000;
 
 const TERMINAL_ORDER_STATES = new Set<WickOrderRecord['status']>(['filled', 'canceled', 'expired', 'rejected']);
 
@@ -134,6 +138,7 @@ export interface QuoterDeps {
   asterAccountId: string;
   aster: QuoterAsterApi;
   feed: BinanceBookFeed;
+  getAsterBook?: (symbol: string, maxAgeMs?: number) => { bid: string; ask: string; mid: string } | null;
   store: WickStore;
   onFill: (fill: QuoterFillEvent) => void;
   onHaltRequired?: (reason: string) => void;
@@ -179,6 +184,7 @@ export class WickQuoter {
   private readonly asterAccountId: string;
   private readonly aster: QuoterAsterApi;
   private readonly feed: BinanceBookFeed;
+  private readonly getAsterBook?: (symbol: string, maxAgeMs?: number) => { bid: string; ask: string; mid: string } | null;
   private readonly store: WickStore;
   private readonly onFill: (fill: QuoterFillEvent) => void;
   private readonly onHaltRequired?: (reason: string) => void;
@@ -187,6 +193,8 @@ export class WickQuoter {
   private readonly slots = new Map<string, QuoteSlot>();
   private readonly orderToSlot = new Map<string, string>();
   private readonly emaBasis = new Map<string, number>();
+  private readonly lastEmaSampleAt = new Map<string, number>();
+  private readonly lastShadowRejectLogAt = new Map<string, number>();
   private readonly momentumCool = new Map<string, { buyUntil: number; sellUntil: number }>();
   private readonly refreshStamps: number[] = [];
   private readonly inFlightOps = new Set<Promise<unknown>>();
@@ -197,6 +205,7 @@ export class WickQuoter {
     this.asterAccountId = deps.asterAccountId;
     this.aster = deps.aster;
     this.feed = deps.feed;
+    this.getAsterBook = deps.getAsterBook;
     this.store = deps.store;
     this.onFill = deps.onFill;
     this.onHaltRequired = deps.onHaltRequired;
@@ -224,7 +233,57 @@ export class WickQuoter {
     const next = prev === undefined ? clampedSample : prev * (1 - EMA_ALPHA) + clampedSample * EMA_ALPHA;
     const rounded = Number(Math.max(-MAX_EMA_BASIS_BPS, Math.min(MAX_EMA_BASIS_BPS, next)).toFixed(2));
     this.emaBasis.set(symbol, rounded);
+    this.lastEmaSampleAt.set(symbol, this.now());
     return rounded;
+  }
+
+  /**
+   * Handle an Aster public `@bookTicker` frame:
+   * 1. Throttled EMA basis sampling (>= 10s/symbol) against fresh Binance book so high-frequency ticks never chase a wick.
+   * 2. In shadow mode only (when allowShadowFill is true), trigger virtual fills on cross-book BBO touch.
+   */
+  handleAsterBookTicker(tick: AsterBookTick, config: WickConfig, mode: WickMode, allowShadowFill: boolean): void {
+    const at = this.now();
+    const lastSample = this.lastEmaSampleAt.get(tick.symbol);
+    if (lastSample === undefined || at - lastSample >= EMA_SAMPLE_MIN_INTERVAL_MS) {
+      const binTick = this.feed.getFreshBook(tick.symbol, config.bookFreshnessMs, config.symbolBookFreshnessMs);
+      if (binTick) this.observeAsterMid(tick.symbol, tick.mid, binTick.mid);
+    }
+
+    if (mode !== 'shadow' || !allowShadowFill) return;
+    for (const side of ['buy', 'sell'] as const) {
+      for (const tier of [1, 2, 3] as const) {
+        const slot = this.slots.get(this.slotKey(tick.symbol, side, tier));
+        if (!slot?.order || slot.order.mode !== 'shadow') continue;
+        const hit = side === 'buy'
+          ? cmp(tick.ask, slot.order.price) <= 0
+          : cmp(tick.bid, slot.order.price) >= 0;
+        if (!hit) continue;
+        this.tryFillShadowSlot(slot, slot.order.price, tick.eventTime || at, at);
+      }
+    }
+  }
+
+  /**
+   * Handle an Aster public `@aggTrade` frame for shadow mode only (NEVER updates emaBasis and NEVER touches live orders).
+   * Buy resting limit order fills if trade price < order price, or == order price when buyer was maker (m !== false).
+   * Sell resting limit order fills if trade price > order price, or == order price when buyer was taker (m !== true).
+   */
+  handleAsterAggTrade(trade: AsterAggTrade, mode: WickMode, allowShadowFill: boolean): void {
+    if (mode !== 'shadow' || !allowShadowFill) return;
+    const at = this.now();
+    for (const side of ['buy', 'sell'] as const) {
+      for (const tier of [1, 2, 3] as const) {
+        const slot = this.slots.get(this.slotKey(trade.symbol, side, tier));
+        if (!slot?.order || slot.order.mode !== 'shadow') continue;
+        const priceCmp = cmp(trade.price, slot.order.price);
+        const hit = side === 'buy'
+          ? priceCmp < 0 || (priceCmp === 0 && trade.isBuyerMaker !== false)
+          : priceCmp > 0 || (priceCmp === 0 && trade.isBuyerMaker !== true);
+        if (!hit) continue;
+        this.tryFillShadowSlot(slot, slot.order.price, trade.tradeTime || at, at);
+      }
+    }
   }
 
   /** Compute fair anchor price = binMid * (1 + emaBasisBps / 10000). */
@@ -319,7 +378,7 @@ export class WickQuoter {
     for (const entry of universe) {
       if (signal.aborted || this.cancelAllEpoch !== startCancelEpoch) return;
       if (blockedSymbols.has(entry.symbol) || entry.basisPaused || entry.fundingPaused) continue;
-      const binTick = this.feed.getBook(entry.symbol, config.bookFreshnessMs);
+      const binTick = this.feed.getFreshBook(entry.symbol, config.bookFreshnessMs, config.symbolBookFreshnessMs);
       if (!binTick) {
         await this.cancelSymbol(entry.symbol, mode, signal);
         continue;
@@ -411,7 +470,7 @@ export class WickQuoter {
           // Phase B: slot is completely empty and confirmed free -> place new GTX order (abort immediately if cancelAll ran mid-loop, Round-2 P0-1)
           if (signal.aborted || this.cancelAllEpoch !== startCancelEpoch) return;
           if (!this.canSpendRefresh(config.maxRestRefreshPerMin, at)) continue;
-          await this.placeSlot(slot, desiredPrice, desiredQty, anchor, targetBps, mode, signal, config.bookFreshnessMs);
+          await this.placeSlot(slot, desiredPrice, desiredQty, anchor, targetBps, mode, signal, config.bookFreshnessMs, config.symbolBookFreshnessMs);
         }
       }
     }
@@ -541,15 +600,33 @@ export class WickQuoter {
     }
   }
 
-  /** Round-robin basis refresh & shadow virtual book fill check (rate-budget friendly: 5 symbols per round, P1-1/P1-3). */
-  async pollShadowAndBasis(universe: readonly UniverseSymbolEntry[], mode: WickMode, signal: AbortSignal): Promise<void> {
+  /** Round-robin basis refresh & shadow virtual book fallback (skips REST depth when Aster WS cache is fresh). */
+  async pollShadowAndBasis(
+    universe: readonly UniverseSymbolEntry[],
+    mode: WickMode,
+    signal: AbortSignal,
+    config?: WickConfig,
+  ): Promise<void> {
     if (universe.length === 0) return;
     const count = Math.min(BASIS_POLL_BATCH_SIZE, universe.length);
     for (let i = 0; i < count; i++) {
       if (signal.aborted) return;
       const entry = universe[(this.basisCursor++) % universe.length]!;
-      const binTick = this.feed.getBook(entry.symbol);
+      const binTick = config
+        ? this.feed.getFreshBook(entry.symbol, config.bookFreshnessMs, config.symbolBookFreshnessMs)
+        : this.feed.getBook(entry.symbol);
       if (!binTick) continue;
+
+      const astWsBook = this.getAsterBook?.(entry.symbol, ASTER_WS_BOOK_FRESHNESS_MS);
+      if (astWsBook) {
+        const at = this.now();
+        const lastSample = this.lastEmaSampleAt.get(entry.symbol);
+        if (lastSample === undefined || at - lastSample >= EMA_SAMPLE_MIN_INTERVAL_MS) {
+          this.observeAsterMid(entry.symbol, astWsBook.mid, binTick.mid);
+        }
+        continue;
+      }
+
       try {
         const depth = await this.aster.depth(entry.symbol, 5, { signal });
         if (!depth.bids.length || !depth.asks.length) continue;
@@ -564,35 +641,12 @@ export class WickQuoter {
         for (const side of ['buy', 'sell'] as const) {
           for (const tier of [1, 2, 3] as const) {
             const slot = this.slots.get(this.slotKey(entry.symbol, side, tier));
-            if (!slot?.order || slot.inFlight) continue;
+            if (!slot?.order || slot.order.mode !== 'shadow') continue;
             const hit = side === 'buy'
               ? cmp(bestAsk, slot.order.price) <= 0
               : cmp(bestBid, slot.order.price) >= 0;
             if (!hit) continue;
-            const order = slot.order;
-            const closed = mergeOrderMonotonic(this.store.getOrder(order.clientOrderId), {
-              ...order,
-              filledQty: order.qty,
-              avgPrice: order.price,
-              status: 'filled',
-              updatedAt: at,
-              closedAt: at,
-            });
-            this.store.upsertOrder(closed);
-            slot.order = null;
-            this.orderToSlot.delete(order.clientOrderId);
-            this.onFill({
-              clientOrderId: order.clientOrderId,
-              exchangeOrderId: `shadow-${order.clientOrderId}`,
-              symbol: order.symbol,
-              side: order.side,
-              filledQty: order.qty,
-              avgPrice: order.price,
-              status: 'filled',
-              tradeTime: at,
-              receivedAt: at,
-              mode: 'shadow',
-            });
+            this.tryFillShadowSlot(slot, slot.order.price, at, at);
           }
         }
       } catch {
@@ -704,6 +758,48 @@ export class WickQuoter {
     return true;
   }
 
+  private tryFillShadowSlot(slot: QuoteSlot, fillPrice: string, tradeTime: number, at: number): boolean {
+    const order = slot.order;
+    if (
+      !order
+      || order.mode !== 'shadow'
+      || slot.inFlight
+      || slot.awaitingCancelTerminal
+      || slot.pendingCancel
+      || isTerminalOrderStatus(order.status)
+    ) {
+      return false;
+    }
+    const currentDb = this.store.getOrder(order.clientOrderId);
+    if (currentDb && (currentDb.mode !== 'shadow' || currentDb.closedAt !== null || isTerminalOrderStatus(currentDb.status))) {
+      return false;
+    }
+    const closed = mergeOrderMonotonic(currentDb, {
+      ...order,
+      filledQty: order.qty,
+      avgPrice: fillPrice,
+      status: 'filled',
+      updatedAt: at,
+      closedAt: at,
+    });
+    this.store.upsertOrder(closed);
+    slot.order = null;
+    this.orderToSlot.delete(order.clientOrderId);
+    this.onFill({
+      clientOrderId: order.clientOrderId,
+      exchangeOrderId: `shadow-${order.clientOrderId}`,
+      symbol: order.symbol,
+      side: order.side,
+      filledQty: order.qty,
+      avgPrice: fillPrice,
+      status: 'filled',
+      tradeTime,
+      receivedAt: at,
+      mode: 'shadow',
+    });
+    return true;
+  }
+
   private placeSlot(
     slot: QuoteSlot,
     price: string,
@@ -713,6 +809,7 @@ export class WickQuoter {
     mode: WickMode,
     signal: AbortSignal,
     bookFreshnessMs: number,
+    symbolBookFreshnessMs: number,
   ): Promise<void> {
     if (slot.inFlight || slot.order || slot.awaitingCancelTerminal) return Promise.resolve();
     slot.inFlight = true;
@@ -720,7 +817,7 @@ export class WickQuoter {
     slot.cancelChecks = 0;
     const token = ++slot.opToken;
     const startCancelEpoch = this.cancelAllEpoch;
-    return this.trackOp(this.placeSlotInner(slot, token, startCancelEpoch, price, qty, anchorPrice, targetBps, mode, signal, bookFreshnessMs));
+    return this.trackOp(this.placeSlotInner(slot, token, startCancelEpoch, price, qty, anchorPrice, targetBps, mode, signal, bookFreshnessMs, symbolBookFreshnessMs));
   }
 
   private async placeSlotInner(
@@ -734,6 +831,7 @@ export class WickQuoter {
     mode: WickMode,
     signal: AbortSignal,
     bookFreshnessMs: number,
+    symbolBookFreshnessMs: number,
   ): Promise<void> {
     const at = this.now();
     const clientOrderId = makeOrderId('c', slot.tier);
@@ -764,6 +862,31 @@ export class WickQuoter {
     try {
       if (mode === 'shadow') {
         if (slot.pendingCancel || this.cancelAllEpoch !== startCancelEpoch) return;
+        const astBook = this.getAsterBook?.(slot.symbol, ASTER_WS_BOOK_FRESHNESS_MS);
+        if (astBook) {
+          const crosses = slot.side === 'buy'
+            ? cmp(price, astBook.ask) >= 0
+            : cmp(price, astBook.bid) <= 0;
+          if (crosses) {
+            const lastLog = this.lastShadowRejectLogAt.get(slot.key);
+            if (lastLog === undefined || at - lastLog >= SHADOW_GTX_REJECT_LOG_INTERVAL_MS) {
+              this.lastShadowRejectLogAt.set(slot.key, at);
+              this.store.insertTelemetry({
+                at,
+                mode: 'shadow',
+                kind: 'gtx_reject',
+                symbol: slot.symbol,
+                wsDelayMs: null,
+                prepMs: null,
+                roundTripMs: 0,
+                expectedSlipBps: null,
+                actualSlipBps: null,
+                note: `影子 GTX -5022 保护拒单 (${slot.side} T${slot.tier} @ ${price}, Aster ${astBook.bid}/${astBook.ask})`,
+              });
+            }
+            return;
+          }
+        }
         this.store.upsertOrder(record);
         slot.order = record;
         this.orderToSlot.set(clientOrderId, slot.key);
@@ -787,7 +910,7 @@ export class WickQuoter {
           signal,
           beforeSend: () => {
             if (signal.aborted || slot.order || slot.awaitingCancelTerminal || slot.pendingCancel || this.cancelAllEpoch !== startCancelEpoch) throw new Error('接针挂单在发送前已停止或原单待核对');
-            if (!this.feed.getBook(slot.symbol, bookFreshnessMs)) throw new Error('发送前 Binance 盘口已过期');
+            if (!this.feed.getFreshBook(slot.symbol, bookFreshnessMs, symbolBookFreshnessMs)) throw new Error('发送前 Binance 盘口已过期');
             this.store.upsertOrder(record);
             this.orderToSlot.set(clientOrderId, slot.key);
             slot.order = record;

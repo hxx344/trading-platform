@@ -10,6 +10,7 @@ import { cmp, isZero, mul, sub } from '../decimal.ts';
 import type { RunContext } from '../executor-module.ts';
 import type { FetchLike } from '../live/http.ts';
 import { PreflightError } from '../live/permissions.ts';
+import { AsterPublicFeed } from './aster-feed.ts';
 import { BinanceBookFeed, type BinanceFeedHealth, type WebSocketFactory } from './binance-feed.ts';
 import { WickHedger } from './hedger.ts';
 import { positionOrdersView, type WickOrderLeg, type WickPositionOrdersView } from './order-detail.ts';
@@ -113,6 +114,7 @@ export interface WickEngineDeps {
   onAlert?: (category: 'aster-wick-fault' | 'aster-wick-progress', text: string) => void;
   fetchImpl?: FetchLike;
   wsFactory?: WebSocketFactory;
+  asterWsFactory?: WebSocketFactory;
   now?: () => number;
   log?: (line: string) => void;
   /** Optional overrides for bounded cold-start preflight retries and Aster user-stream warmup (mainly for tests). */
@@ -204,6 +206,7 @@ export class WickEngine {
 
   readonly store: WickStore;
   readonly feed: BinanceBookFeed;
+  readonly asterFeed: AsterPublicFeed;
   readonly scanner: UniverseScanner;
   readonly quoter: WickQuoter;
   readonly hedger: WickHedger;
@@ -303,6 +306,24 @@ export class WickEngine {
       onOutage: reason => this.handleFeedOutage(reason),
     });
 
+    this.asterFeed = new AsterPublicFeed({
+      wsFactory: deps.asterWsFactory ?? deps.wsFactory,
+      now: this.now,
+      log: this.log,
+      onBookTick: tick => {
+        if (this.dbClosed || this.stopping) return;
+        if (this.status !== 'running' && this.status !== 'shadow') return;
+        const allowShadowFill = this.status === 'shadow' && this.mode === 'shadow' && !this.wsOutageGuarded && !this.marginGuarded;
+        this.quoter.handleAsterBookTicker(tick, this.config, this.mode, allowShadowFill);
+      },
+      onAggTrade: trade => {
+        if (this.dbClosed || this.stopping) return;
+        if (this.status !== 'shadow' || this.mode !== 'shadow') return;
+        const allowShadowFill = !this.wsOutageGuarded && !this.marginGuarded;
+        this.quoter.handleAsterAggTrade(trade, 'shadow', allowShadowFill);
+      },
+    });
+
     this.scanner = new UniverseScanner({
       aster: deps.aster,
       fetchImpl: deps.fetchImpl,
@@ -331,6 +352,7 @@ export class WickEngine {
       asterAccountId: this.asterAccountId,
       aster: deps.aster,
       feed: this.feed,
+      getAsterBook: (symbol, maxAgeMs) => this.asterFeed.getBook(symbol, maxAgeMs),
       store: this.store,
       onHaltRequired: reason => this.enterHalted(reason),
       onFill: fill => {
@@ -802,8 +824,7 @@ export class WickEngine {
       this.wsOutageGuarded = false;
       this.asterStreamWarmupUntil = null;
       this.lastScanAt = 0;
-      this.feed.setSymbols(allActivePositions.map(p => p.symbol));
-      this.feed.start();
+      this.syncPublicFeeds(allActivePositions.map(p => p.symbol), true);
       this.bumpSessionId();
       this.persistRuntimeState('shadow');
       this.recoveryNotice = {
@@ -838,8 +859,7 @@ export class WickEngine {
     this.wsOutageGuarded = false;
     this.asterStreamWarmupUntil = this.now() + this.asterStreamWarmupMs;
     this.lastScanAt = 0;
-    this.feed.setSymbols(this.store.listActivePositions().map(p => p.symbol));
-    this.feed.start();
+    this.syncPublicFeeds(this.store.listActivePositions().map(p => p.symbol), true);
     this.bumpSessionId();
     this.persistRuntimeState('running');
     this.recoveryNotice = {
@@ -1337,6 +1357,7 @@ export class WickEngine {
         this.unsubAsterOrders?.();
         this.unsubAsterOrders = null;
         this.feed.stop();
+        this.asterFeed.stop();
         this.status = 'stopped';
         if (!this.dbClosed) {
           this.dbClosed = true;
@@ -1656,11 +1677,10 @@ export class WickEngine {
       }
 
       // Include open position symbols (even if dropped from active universe) so unwinder keeps live feeds (Round-3 P2-2)
-      this.feed.setSymbols([
+      this.syncPublicFeeds([
         ...this.universe.active.map(u => u.symbol),
         ...this.store.listActivePositions().map(p => p.symbol),
-      ]);
-      this.feed.start();
+      ], true);
 
       this.haltReason = null;
       this.mode = input.mode;
@@ -1777,6 +1797,7 @@ export class WickEngine {
       if (this.stopping) return { referenceId: this.sessionId, value: this.stateView() };
       this.assertNotInterrupted(myGen, '停止');
       this.feed.stop();
+      this.asterFeed.stop();
       this.status = 'stopped';
       this.pauseReason = null;
       this.recoveryNotice = null;
@@ -2020,6 +2041,15 @@ export class WickEngine {
     this.marginGuarded = ratio !== null && ratio < this.config.minAsterFreeMarginRatio;
   }
 
+  private syncPublicFeeds(symbols: readonly string[], ensureStarted: boolean): void {
+    this.feed.setSymbols(symbols);
+    this.asterFeed.setSymbols(symbols);
+    if (ensureStarted) {
+      if (this.feed.health().startedAt === null) this.feed.start();
+      if (this.asterFeed.health().startedAt === null) this.asterFeed.start();
+    }
+  }
+
   private async refreshUniverse(signal: AbortSignal): Promise<void> {
     if (this.scanInFlight) return;
     this.scanInFlight = true;
@@ -2033,7 +2063,9 @@ export class WickEngine {
       for (const u of snap.active) this.universeBySymbol.set(u.symbol, u);
       if (this.status === 'running' || this.status === 'shadow') {
         const openPosSyms = this.store.listActivePositions().map(p => p.symbol);
-        this.feed.setSymbols([...snap.active.map(u => u.symbol), ...openPosSyms]);
+        const allSyms = [...snap.active.map(u => u.symbol), ...openPosSyms];
+        this.feed.setSymbols(allSyms);
+        this.asterFeed.setSymbols(allSyms);
       }
       if (this.mode === 'live' && this.status === 'running') {
         await this.ensureLeverages(snap.active, signal);
@@ -2208,8 +2240,7 @@ export class WickEngine {
           this.pauseReason = null;
           this.status = 'running';
           // Always sync full universe + active positions into feed on cooldown resume (feed may already be running with subset symbols)
-          this.feed.setSymbols([...this.universe.active.map(u => u.symbol), ...this.store.listActivePositions().map(p => p.symbol)]);
-          if (this.feed.health().startedAt === null) this.feed.start();
+          this.syncPublicFeeds([...this.universe.active.map(u => u.symbol), ...this.store.listActivePositions().map(p => p.symbol)], true);
           this.persistRuntimeState('running');
         }
       } else {
@@ -2218,8 +2249,7 @@ export class WickEngine {
         this.lossCooldownUntil = null;
         this.pauseReason = null;
         this.status = 'shadow';
-        this.feed.setSymbols([...this.universe.active.map(u => u.symbol), ...this.store.listActivePositions().map(p => p.symbol)]);
-        if (this.feed.health().startedAt === null) this.feed.start();
+        this.syncPublicFeeds([...this.universe.active.map(u => u.symbol), ...this.store.listActivePositions().map(p => p.symbol)], true);
         this.persistRuntimeState('shadow');
       }
     }
@@ -2288,12 +2318,12 @@ export class WickEngine {
       await this.unwinder.tick(this.config, signal);
     }
 
-    // 6. Non-blocking batch basis/shadow depth poll (5 symbols every 15s = ~40 weight/min, P1-1)
-    const basisCadence = this.mode === 'shadow' ? 5_000 : BASIS_POLL_MS;
+    // 6. Non-blocking batch basis/shadow depth fallback (15s normally; 5s in shadow only when Aster public WS is disconnected)
+    const basisCadence = this.mode === 'shadow' && !this.asterFeed.health().connected ? 5_000 : BASIS_POLL_MS;
     if ((this.status === 'running' || this.status === 'shadow') && at - this.lastBasisPollAt >= basisCadence && !this.basisPollInFlight) {
       this.basisPollInFlight = true;
       this.lastBasisPollAt = at;
-      void this.quoter.pollShadowAndBasis(this.universe.active, this.mode, signal)
+      void this.quoter.pollShadowAndBasis(this.universe.active, this.mode, signal, this.config)
         .catch(error => { this.log(`基差与影子盘口轮询异常：${sanitizeErrorText(error)}`); })
         .finally(() => { this.basisPollInFlight = false; });
     }

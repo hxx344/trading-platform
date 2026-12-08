@@ -79,6 +79,7 @@ export interface WickConfig {
   btc1mCrashBps: number;
   btcCrashExtraBps: number;
   bookFreshnessMs: number;
+  symbolBookFreshnessMs: number;
   leverage: number;
   /** Hedging */
   hedgeSlip1Bps: number;
@@ -147,6 +148,7 @@ export const DEFAULT_WICK_CONFIG: WickConfig = {
   btc1mCrashBps: 150,
   btcCrashExtraBps: 40,
   bookFreshnessMs: 1_500,
+  symbolBookFreshnessMs: 60_000,
   leverage: 3,
   hedgeSlip1Bps: 35,
   hedgeSlip2Bps: 80,
@@ -601,6 +603,7 @@ export function normalizeWickConfig(input: unknown, base: WickConfig = DEFAULT_W
     btc1mCrashBps: readNum(obj, 'btc1mCrashBps', base.btc1mCrashBps, 30, 500),
     btcCrashExtraBps: readNum(obj, 'btcCrashExtraBps', base.btcCrashExtraBps, 10, 200),
     bookFreshnessMs: readNum(obj, 'bookFreshnessMs', base.bookFreshnessMs, 500, 5_000, true),
+    symbolBookFreshnessMs: readNum(obj, 'symbolBookFreshnessMs', base.symbolBookFreshnessMs, 5_000, 300_000, true),
     leverage: readNum(obj, 'leverage', base.leverage, 1, 20, true),
     hedgeSlip1Bps,
     hedgeSlip2Bps,

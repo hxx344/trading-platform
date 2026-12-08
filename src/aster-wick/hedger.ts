@@ -474,8 +474,8 @@ export class WickHedger {
     };
   }
 
-  private async readFreshBinanceQuote(symbol: string, signal: AbortSignal): Promise<{ bid: string; ask: string; spreadBps: number }> {
-    const ws = this.feed.getBook(symbol, 3_000);
+  private async readFreshBinanceQuote(symbol: string, config: WickConfig, signal: AbortSignal): Promise<{ bid: string; ask: string; spreadBps: number }> {
+    const ws = this.feed.getFreshBook(symbol, Math.max(3_000, config.bookFreshnessMs), config.symbolBookFreshnessMs);
     if (ws) return { bid: ws.bid, ask: ws.ask, spreadBps: ws.spreadBps };
     const q = await this.binance.quote(symbol, { signal });
     return { bid: q.bid, ask: q.ask, spreadBps: diffBps(q.ask, q.bid) };
@@ -565,7 +565,7 @@ export class WickHedger {
 
     // Shadow mode: instant zero-order simulated fill from live Binance book
     if (mode === 'shadow') {
-      const book = await this.readFreshBinanceQuote(symbol, signal).catch(() => ({
+      const book = await this.readFreshBinanceQuote(symbol, config, signal).catch(() => ({
         bid: asterAvgPrice,
         ask: asterAvgPrice,
         spreadBps: 2,
@@ -631,7 +631,7 @@ export class WickHedger {
 
       let book: { bid: string; ask: string; spreadBps: number };
       try {
-        book = await this.readFreshBinanceQuote(symbol, signal);
+        book = await this.readFreshBinanceQuote(symbol, config, signal);
       } catch (error) {
         lastError = `读取 Binance 盘口失败：${sanitizeErrorText(error)}`;
         continue;

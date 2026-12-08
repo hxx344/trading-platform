@@ -4,7 +4,40 @@
 // - MAX_FUTURE_MS 与 withMarketMetadata 改为导出（原文件只在模块内用）；
 // - perpetualPriceIdentity 原从 lib/perpetual-price-history.ts 导入（该文件另引入页面的读取节流），这里只抄这一行函数。
 
-export const perpetualPriceIdentity = (market) => JSON.stringify([market.exchange, market.symbol, market.base, market.quoteCurrency, market.marketId ?? null, market.multiplier ?? 1, market.contractUnit ?? null, market.collateralCurrency ?? null]);
+const priceIdentityCache = new WeakMap();
+export function perpetualPriceIdentity(market) {
+  const marketId = market.marketId ?? null;
+  const multiplier = market.multiplier ?? 1;
+  const contractUnit = market.contractUnit ?? null;
+  const collateralCurrency = market.collateralCurrency ?? null;
+  const cached = priceIdentityCache.get(market);
+  if (
+    cached !== undefined
+    && cached.exchange === market.exchange
+    && cached.symbol === market.symbol
+    && cached.base === market.base
+    && cached.quoteCurrency === market.quoteCurrency
+    && cached.marketId === marketId
+    && cached.multiplier === multiplier
+    && cached.contractUnit === contractUnit
+    && cached.collateralCurrency === collateralCurrency
+  ) {
+    return cached.value;
+  }
+  const value = JSON.stringify([market.exchange, market.symbol, market.base, market.quoteCurrency, marketId, multiplier, contractUnit, collateralCurrency]);
+  priceIdentityCache.set(market, {
+    exchange: market.exchange,
+    symbol: market.symbol,
+    base: market.base,
+    quoteCurrency: market.quoteCurrency,
+    marketId,
+    multiplier,
+    contractUnit,
+    collateralCurrency,
+    value,
+  });
+  return value;
+}
 
 export const PERPETUAL_STALE_MS = 30_000;
 export const MAX_FUTURE_MS = 5_000;
@@ -17,6 +50,13 @@ const equityFields = new Set(['bid', 'ask', 'mark', 'equityIndex']);
 const streamValueFields = [...fields, 'base', 'quoteCurrency', 'multiplier', 'displayBase', 'contractUnit', 'collateralCurrency', 'historyIdentity', 'comparable', 'transport', ...catalogFields];
 const streamTimeFields = ['bidAt', 'askAt', 'bidAskAt', 'markAt', 'equityIndexAt', 'lastAt', 'fundingAt', 'fundingIntervalHoursUpdatedAt', 'nextFundingAtUpdatedAt', 'receivedAt', 'sourceTime'];
 const equityUnitTimes = ['bidAt', 'askAt', 'bidAskAt', 'markAt', 'equityIndexAt'];
+const equityUnitTimeSet = new Set(equityUnitTimes);
+const streamTimeSpecs = streamTimeFields.map(field => ({
+  field,
+  valueField: field === 'fundingAt' ? 'fundingRate' : field.endsWith('UpdatedAt') ? field.slice(0, -9) : field.slice(0, -2),
+  isBidAsk: field === 'bidAskAt',
+  isEquityUnit: equityUnitTimeSet.has(field),
+}));
 const ranksAsEquity = quote => quote.base.startsWith('EQUITY:') && quote.comparable !== false;
 const historyIdentities = new WeakMap();
 // Funding evidence survives local quote copies and stays out of serialized frames.
@@ -41,6 +81,38 @@ function sameEquityEvidence(a, b) {
   return true;
 }
 
+function diffPerpetualQuote(old, quote, freshnessMs) {
+  const changes = {};
+  let hasChanges = false;
+  for (const field of streamValueFields) {
+    if (old[field] !== quote[field]) {
+      changes[field] = quote[field] ?? null;
+      hasChanges = true;
+    }
+  }
+  if (!sameEquityEvidence(old.equityEvidence, quote.equityEvidence)) {
+    changes.equityEvidence = quote.equityEvidence ?? null;
+    hasChanges = true;
+  }
+  const confirmed = Math.floor(quote.receivedAt / freshnessMs) > Math.floor(old.receivedAt / freshnessMs);
+  const equity = ranksAsEquity(quote);
+  // A price change includes its own original timestamp. Unchanged book/mark/rate
+  // confirmations stay paced except when their timing is evidence in the equity unit check.
+  for (const spec of streamTimeSpecs) {
+    const field = spec.field;
+    const changed = Object.hasOwn(changes, spec.valueField) || (spec.isBidAsk && (Object.hasOwn(changes, 'bid') || Object.hasOwn(changes, 'ask')));
+    if ((confirmed || changed || (equity && spec.isEquityUnit)) && old[field] !== quote[field]) {
+      changes[field] = quote[field] ?? null;
+      hasChanges = true;
+    }
+  }
+  if (!hasChanges) return null;
+  // Receipt time is transport metadata, never a substitute for field timestamps.
+  changes.receivedAt = quote.receivedAt;
+  if (old.sourceTime !== quote.sourceTime) changes.sourceTime = quote.sourceTime;
+  return changes;
+}
+
 /** Only changed fields cross the wire. The retained baseline is exactly what readers received. */
 export function createPerpetualPatch(snapshot, previous, freshnessMs = 5_000) {
   const patches = [], seen = new Set();
@@ -49,22 +121,8 @@ export function createPerpetualPatch(snapshot, previous, freshnessMs = 5_000) {
     seen.add(key);
     if (old === quote) continue;
     if (!old) { patches.push([key, quote]); previous.set(key, quote); continue; }
-    const changes = {};
-    for (const field of streamValueFields) if (old[field] !== quote[field]) changes[field] = quote[field] ?? null;
-    if (!sameEquityEvidence(old.equityEvidence, quote.equityEvidence)) changes.equityEvidence = quote.equityEvidence ?? null;
-    const confirmed = Math.floor(quote.receivedAt / freshnessMs) > Math.floor(old.receivedAt / freshnessMs);
-    const equity = ranksAsEquity(quote);
-    // A price change includes its own original timestamp. Unchanged book/mark/rate
-    // confirmations stay paced except when their timing is evidence in the equity unit check.
-    for (const field of streamTimeFields) {
-      const valueField = field === 'fundingAt' ? 'fundingRate' : field.endsWith('UpdatedAt') ? field.slice(0, -9) : field.slice(0, -2);
-      const changed = Object.hasOwn(changes, valueField) || (field === 'bidAskAt' && (Object.hasOwn(changes, 'bid') || Object.hasOwn(changes, 'ask')));
-      if ((confirmed || changed || (equity && equityUnitTimes.includes(field))) && old[field] !== quote[field]) changes[field] = quote[field] ?? null;
-    }
-    if (!Object.keys(changes).length) continue;
-    // Receipt time is transport metadata, never a substitute for field timestamps.
-    changes.receivedAt = quote.receivedAt;
-    if (old.sourceTime !== quote.sourceTime) changes.sourceTime = quote.sourceTime;
+    const changes = diffPerpetualQuote(old, quote, freshnessMs);
+    if (!changes) continue;
     patches.push([key, changes]); previous.set(key, { ...old, ...changes });
   }
   const removed = [];
@@ -75,17 +133,20 @@ export function createPerpetualPatch(snapshot, previous, freshnessMs = 5_000) {
 
 /** Visit only changed identities. Unchanged quote confirmations retain the same pacing. */
 export function createPerpetualChangedPatch(metadata, quotes, previous, keys, freshnessMs = 5_000) {
-  const changed = [], baseline = new Map(), removed = [];
-  for (const key of keys) {
+  const patches = [], removed = [];
+  const uniqueKeys = keys instanceof Set ? keys : new Set(keys);
+  for (const key of uniqueKeys) {
     const quote = quotes.get(key);
     if (!quote) { if (previous.delete(key)) removed.push(key); continue; }
-    changed.push(quote);
-    if (previous.has(key)) baseline.set(key, previous.get(key));
+    const old = previous.get(key);
+    if (old === quote) continue;
+    if (!old) { patches.push([key, quote]); previous.set(key, quote); continue; }
+    const changes = diffPerpetualQuote(old, quote, freshnessMs);
+    if (!changes) continue;
+    patches.push([key, changes]); previous.set(key, { ...old, ...changes });
   }
-  const frame = createPerpetualPatch({ ...metadata, quotes: changed }, baseline, freshnessMs);
-  for (const [key, quote] of baseline) previous.set(key, quote);
-  frame.removed = removed;
-  return frame;
+  const out = { ...metadata }; delete out.quotes;
+  return { ...out, type: 'patch', patches, removed };
 }
 
 /** Shared incremental frame, preserving actual field times while pacing unchanged price confirmations. */

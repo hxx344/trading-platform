@@ -231,3 +231,37 @@ test('服务配置：asset 可选，只接受空对象；只配 asset 时可以�
   assert.equal(assetSummary(undefined), '');
   assert.match(assetSummary({}), /资产账本已启用/);
 });
+
+test('资产读视图缓存：同版本复用对象，跨连接行修改、本进程写入与跨日均立即失效', async () => {
+  const w = workspace();
+  let clock = NOW;
+  const store = createAssetStore(join(w.dataDir, ASSET_DB_FILE), { now: () => clock });
+  try {
+    w.load();
+    const l1 = await store.ledger();
+    const l2 = await store.ledger();
+    assert.equal(l1, l2, '同一数据版本内重复读取应命中视图缓存');
+
+    // 另一连接直接更新数据行（不改 import-info），PRAGMA data_version 变化必须使缓存立即失效。
+    const other = new DatabaseSync(join(w.dataDir, ASSET_DB_FILE));
+    try {
+      other.prepare("UPDATE settings SET value = '7.5' WHERE key = 'fx'").run();
+    } finally { other.close(); }
+    const l3 = await store.ledger();
+    assert.notEqual(l3, l2, '外部连接写入后必须失效缓存');
+    assert.equal(l3.ledger!.fx, 7.5);
+
+    // 本进程写操作（editFx）后缓存必须立即失效。
+    await store.editFx({ fx: 7.25 });
+    const l4 = await store.ledger();
+    assert.equal(l4.ledger!.fx, 7.25);
+
+    // 北京时间跨日后 ledger 的 today 变更必须失效缓存。
+    clock += 24 * 3_600_000;
+    const l5 = await store.ledger();
+    assert.notEqual(l5.today, l4.today);
+  } finally {
+    store.close();
+    w.done();
+  }
+});

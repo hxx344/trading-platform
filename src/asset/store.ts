@@ -12,6 +12,7 @@ import { dirname, join } from 'node:path';
 import type { AssetDb, SnapshotDb } from './db.ts';
 import type { DexAccountsState } from '../dex/keys.ts';
 import { assertOwnFiles, openAssetDb } from './db.ts';
+import { markImmutableView } from '../read-view-server.ts';
 import type { QueryDatabase } from './query.ts';
 import type { Asset } from './types.ts';
 import type { SourceLedger } from './seed.ts';
@@ -185,7 +186,30 @@ export function createAssetStore(file: string, { now = Date.now, fetch: fetcher 
   const gateDeposits = createGateDepositSource(() => savedConnection('gate'), vault.unseal, fetcher, now);
   const bitgetDeposits = createBitgetDepositSource(() => savedConnection('bitget'), vault.unseal, fetcher, now);
   const binanceDeposits = createBinanceDepositSource(() => savedConnection('binance'), vault.unseal, fetcher, now);
-  const dropReader = () => { const open = reader; reader = null; open?.close(); };
+  const dropReader = () => { const open = reader; reader = null; open?.close(); readCache.clear(); };
+  /** 读视图缓存：键包含文件身份(dev:ino)、SQLite data_version、本进程写序号与日期/Var 会话指纹，确保跨进程 import 或本进程写入后立即可见。 */
+  const readCache = new Map<string, { key: string; value: unknown }>();
+  let localWriteSeq = 0;
+  const dataVersionOf = (database: SnapshotDb): number => {
+    const row = database.prepare('PRAGMA data_version').get<{ data_version: number }>();
+    return Number(row?.data_version ?? -1);
+  };
+  const sharedVarKeyOf = (view: ReturnType<typeof sharedVarView>): string =>
+    view ? `${view.configured ? 1 : 0}:${view.status}:${view.revision}` : '';
+  async function cachedSnapshot<T extends object>(
+    slot: string,
+    extraKey: string,
+    read: (database: SnapshotDb, info: ImportInfo) => Promise<T>,
+  ): Promise<T | null> {
+    return await snapshot(async (database, info) => {
+      const cacheKey = `${opened}|${dataVersionOf(database)}|${localWriteSeq}|${info.importedAt}|${extraKey}`;
+      const hit = readCache.get(slot);
+      if (hit && hit.key === cacheKey) return hit.value as T;
+      const value = markImmutableView(await read(database, info));
+      readCache.set(slot, { key: cacheKey, value });
+      return value;
+    });
+  }
   /** Which file is at the path: a file deleted and imported again is a new one, and the open handle would keep reading the deleted one. */
   const identity = (): string | null => {
     try { const stat = statSync(file, { bigint: true }); return `${stat.dev}:${stat.ino}`; }
@@ -255,7 +279,11 @@ export function createAssetStore(file: string, { now = Date.now, fetch: fetcher 
     const lease = await acquireSyncLock(database, { now });
     try { return await change(database, lease); }
     // A failed release must not turn a saved change into an error; the lock then runs out after its TTL.
-    finally { await lease.release().catch(() => undefined); }
+    finally {
+      localWriteSeq++;
+      readCache.clear();
+      await lease.release().catch(() => undefined);
+    }
   }
   /** The open file for the positions and fills services, read again on every use (a re-import reopens it); null before the import. */
   async function source(): Promise<() => AssetDb | null> {
@@ -266,14 +294,19 @@ export function createAssetStore(file: string, { now = Date.now, fetch: fetcher 
   const stamp = (info: ImportInfo) => ({ imported: true, importedAt: info.importedAt });
   async function ledger(): Promise<AssetLedgerView> {
     const day = today();
-    return await snapshot(async (database, info) => ({ ...stamp(info), today: day, ...ledgerView(await readLedger(database, false, now(), sharedVarView()), day) })) ?? notImported.ledger(day);
+    const sv = sharedVarView();
+    return await cachedSnapshot('ledger', `${day}|${sharedVarKeyOf(sv)}`, async (database, info) => ({
+      ...stamp(info), today: day, ...ledgerView(await readLedger(database, false, now(), sv), day),
+    })) ?? notImported.ledger(day);
   }
   async function cashFlows(): Promise<AssetCashFlowsView> {
-    return await snapshot(async (database, info) => ({ ...stamp(info), ...cashFlowsView(await loadCashFlows(database)) })) ?? notImported.cashFlows();
+    return await cachedSnapshot('cashFlows', '', async (database, info) => ({
+      ...stamp(info), ...cashFlowsView(await loadCashFlows(database)),
+    })) ?? notImported.cashFlows();
   }
   return {
     async state() {
-      return await snapshot(async (database, info): Promise<AssetState> => {
+      return await cachedSnapshot('state', '', async (database, info): Promise<AssetState> => {
         const [assets, daily, archived, source] = await Promise.all([
           database.prepare('SELECT COUNT(*) AS count FROM assets').first<{ count: number }>(),
           database.prepare(`SELECT COUNT(*) AS count, MIN(date) AS first, MAX(date) AS last FROM snapshots WHERE ${DAILY_KEY}`).first<{ count: number; first: string | null; last: string | null }>(),
@@ -291,17 +324,25 @@ export function createAssetStore(file: string, { now = Date.now, fetch: fetcher 
     ledger,
     async history() {
       const day = today();
-      return await snapshot(async (database, info) => ({ ...stamp(info), today: day, ...historyView(await readLedger(database, true, now(), sharedVarView()), day) })) ?? notImported.history(day);
+      const sv = sharedVarView();
+      return await cachedSnapshot('history', `${day}|${sharedVarKeyOf(sv)}`, async (database, info) => ({
+        ...stamp(info), today: day, ...historyView(await readLedger(database, true, now(), sv), day),
+      })) ?? notImported.history(day);
     },
     async dailyChanges() {
       const at = now();
-      const found = snapshot(async (database, info) => ({ ...stamp(info), ...await readDailyChanges(database, at) }));
+      const day = chinaDay(new Date(at));
+      const found = await cachedSnapshot('dailyChanges', day, async (database, info) => ({
+        ...stamp(info), ...await readDailyChanges(database, at),
+      }));
       if (found) return found;
-      const day = today();
       return { imported: false, importedAt: null, today: day, windowStart: shiftDay(day, -(DAILY_CHANGE_DAYS - 1)), days: [] };
     },
     async withdrawals() {
-      return await snapshot(async (database, info) => ({ ...stamp(info), ...withdrawalsView(await readLedger(database, false, now(), sharedVarView())) })) ?? notImported.withdrawals();
+      const sv = sharedVarView();
+      return await cachedSnapshot('withdrawals', sharedVarKeyOf(sv), async (database, info) => ({
+        ...stamp(info), ...withdrawalsView(await readLedger(database, false, now(), sv)),
+      })) ?? notImported.withdrawals();
     },
     cashFlows,
     okxScanDirectory: okxDirectory.okxScanDirectory,

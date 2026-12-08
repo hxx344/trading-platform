@@ -150,3 +150,32 @@ test('保持不动的标的在超预算缩仓与合计不为零时也不动', as
   const still = await solve({ ...base, current: uneven, hold: [false, true] });
   assert.deepEqual(still.w.map(row => row[1]), uneven.map(row => row[1]), '合计偏了也不清掉');
 });
+
+test('多标的稀疏可交易与非对称协方差输入：增量风险计算与全量 accountRisk 精确一致', async () => {
+  const accs = [account('a1', 0.02), account('a2', 0.01), account('a3', 0.015), account('a4', 0.012)];
+  const B = 8;
+  // 构造略微非对称的协方差矩阵，验证增量 u 向量与 accountRisk 对称化口径完全一致。
+  const asymCov = Array.from({ length: B }, (_, i) => Array.from({ length: B }, (_, j) =>
+    i === j ? (0.02 + i * 0.002) ** 2 : 0.65 * (0.02 + i * 0.002) * (0.02 + j * 0.002) + (i < j ? 1e-6 : -1e-6)));
+  // 第 5、6 标的仅 0 或 1 个可交易账户，应被跳过且保持 0 仓。
+  const apr: (number | null)[][] = accs.map((_, a) => Array.from({ length: B }, (_, b) => {
+    if (b === 5) return null;
+    if (b === 6) return a === 0 ? 0.09 : null;
+    return 0.01 + ((a * 3 + b) % 5) * 0.025;
+  }));
+  const current = accs.map(() => Array(B).fill(0));
+  const res = await solve({
+    accounts: accs, cov: asymCov, apr, current,
+    capital: 25_000, reserve: 0.05, sigmas: 5, horizonDays: 90, maxGross: 10, minLeg: 50,
+  });
+  for (let b = 0; b < B; b++) {
+    assert.ok(Math.abs(net(res.w, b)) < 1e-6, `标的 ${b} 净敞口不为零`);
+    if (b === 5 || b === 6) assert.ok(res.w.every(row => row[b] === 0), `不可配对标的 ${b} 必须零仓`);
+  }
+  assert.ok(res.required <= 25_000 * 0.95 + 1e-6);
+  for (const [a, row] of res.w.entries()) {
+    const ref = accountRisk(row, accs[a]!, asymCov, 5);
+    assert.ok(Math.abs(res.risk[a]!.sigma - ref.sigma) < 1e-9);
+    assert.ok(Math.abs(res.risk[a]!.required - ref.required) < 1e-9);
+  }
+});

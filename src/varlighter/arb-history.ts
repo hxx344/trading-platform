@@ -2,13 +2,13 @@
 // 无 I/O 纯计算，严格仅用历史各时刻已到达样本与已平仓遥测推进 BaselineTracker + symbolStats + computeAdaptiveParams，
 // 与 arbSnapshotFor、runBacktest 共享同一套参数计算引擎，不读取未来数据、不写数据库。
 import {
-  computeAdaptiveParams, summarizeArbTelemetry,
+  computeAdaptiveParams, summarizeSortedArbTelemetry,
   type AdaptiveSnapshot, type ArbConfig, type ArbOpenMode, type ArbTelemetryPosition,
 } from './arb-adaptive.ts';
 import {
   spreadOf, type AssetKind, type MarketSpec, type PairInfo, type Regime, type Sample, type SizeBucket, type VenueId,
 } from './model.ts';
-import { BaselineTracker, LIVE_BASELINE_GAP_MS, symbolStats } from './stats.ts';
+import { BaselineTracker, LIVE_BASELINE_GAP_MS, targetRegimeStats } from './stats.ts';
 import type { GlobalParams, LegFees } from './strategy.ts';
 
 export interface ArbReplayLeg {
@@ -456,6 +456,8 @@ export function replayArbHistory(input: ReplayArbHistoryInput): ReplayArbHistory
   const pairClosed = closedPositions
     .filter(p => p.symbol === pairInfo.key && p.closedAt !== null)
     .sort((x, y) => (x.closedAt ?? x.updatedAt) - (y.closedAt ?? y.updatedAt));
+  let closedStart = 0;
+  let closedEnd = 0;
 
   let firstSampleAt: number | null = null;
   let firstInRangeAt: number | null = null;
@@ -490,15 +492,16 @@ export function replayArbHistory(input: ReplayArbHistoryInput): ReplayArbHistory
         || (isLastInRange && sample.t > lastEvalAt);
 
       if (shouldEval) {
-        const past = spacedWindow(historyWindow, historyHead, gapMs);
-        let stats = symbolStats(pairInfo.kind, past, refEntryBps, bucket);
-        if (bucket !== '1k' && stats.at(-1)!.costMedian === null) {
-          stats = symbolStats(pairInfo.kind, past, refEntryBps, '1k');
+        const past = gapMs > 0 ? spacedWindow(historyWindow, historyHead, gapMs) : historyWindow;
+        const startIdx = gapMs > 0 ? 0 : historyHead;
+        let { regimeStats, allStats } = targetRegimeStats(pairInfo.kind, past, refEntryBps, bucket, sample.regime, startIdx);
+        if (bucket !== '1k' && allStats.costMedian === null) {
+          ({ regimeStats, allStats } = targetRegimeStats(pairInfo.kind, past, refEntryBps, '1k', sample.regime, startIdx));
         }
-        const regimeStats = stats.find(item => item.regime === sample.regime) ?? null;
-        const allStats = stats.at(-1) ?? null;
-        const causalClosed = pairClosed.filter(p => (p.closedAt ?? p.updatedAt) <= sample.t);
-        const telemetry = summarizeArbTelemetry(causalClosed, pairInfo.key, sample.t - 86_400_000, sample.t);
+        const telCutoff = sample.t - 86_400_000;
+        while (closedEnd < pairClosed.length && (pairClosed[closedEnd]!.closedAt ?? pairClosed[closedEnd]!.updatedAt) <= sample.t) closedEnd++;
+        while (closedStart < closedEnd && (pairClosed[closedStart]!.closedAt ?? pairClosed[closedStart]!.updatedAt) < telCutoff) closedStart++;
+        const telemetry = summarizeSortedArbTelemetry(pairClosed, closedStart, closedEnd, sample.t);
         const snap = computeAdaptiveParams({
           config,
           pair: pairInfo,

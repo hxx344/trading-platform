@@ -18,8 +18,8 @@ import type { SamplesView } from '../src/varlighter/views.ts';
 import { TOKEN_BLOCK_PAUSE_MS, TOKEN_ERROR_KEEP_MS, TOKEN_SYMBOL_PAUSE_MS, TOKEN_QUOTE_MAX_AGE_MS, TOKEN_QUOTE_PHASE_MS, createVarQuoter, parseTokenQuote, varInstrument, type VarQuoter } from '../src/varlighter/varquote.ts';
 import { VARIATIONAL_SESSION_FILE } from '../src/monitor/variational-session.ts';
 import { fakeVariationalToken } from './monitor-fake.ts';
-import { pairMarkets, parsePairKey, parseRhMarkets, parseVarListings, parseVarQuote, regimeOf, spreadOf, midBasis, type Sample, type Spread } from '../src/varlighter/model.ts';
-import { BaselineTracker, RollingWindow, baselineHalfLifeSamples, regimeStats, suggestedEntryBps, type Baseline } from '../src/varlighter/stats.ts';
+import { pairMarkets, parsePairKey, parseRhMarkets, parseVarListings, parseVarQuote, readSpreadBounds, regimeOf, spreadOf, midBasis, type Sample, type Spread } from '../src/varlighter/model.ts';
+import { BaselineTracker, RollingWindow, baselineHalfLifeSamples, regimeStats, suggestedEntryBps, targetRegimeStats, type Baseline } from '../src/varlighter/stats.ts';
 import { AUTO_BLOCK, DEFAULT_GLOBAL, DEFAULT_SYMBOL, closePosition, decide, deviationToClose, effectiveExitBps, evaluateRevertExit, markToMarket, openBlocker, openPosition, positionSpread, readGlobalParams, readSymbolParams, recommendParams, type GlobalParams, type Position, type SymbolParams } from '../src/varlighter/strategy.ts';
 import { backtestRequest, chartEquity, runBacktest } from '../src/varlighter/backtest.ts';
 import { BOOK_KEEP_LEVELS, CONNECT_TIMEOUT_MS, DEPTH_MAX_GAP_MS, ENTROPY_IDLE_PING_MS, HyperliquidStream, LighterStream, depthAt, depthSnapshot, vwap, type SocketLike } from '../src/varlighter/feeds.ts';
@@ -3886,6 +3886,37 @@ test('指数衰减加权基线：半衰期、抗短毛刺、跟踪中枢抬升�
   assert.equal(hugeWin.size, 2);
   assert.equal(hugeWin.median(), 2);
   assert.ok(hugeWin.sigma()! >= 0.5);
+
+  // 分块分裂（>300 条）与极小半衰期触发 REBASE_WEIGHT_LIMIT 重基准后，仍保持有限且与精确定义一致。
+  const rebaseWin = new RollingWindow(1000 * 60_000, 1);
+  for (let i = 0; i < 420; i++) {
+    rebaseWin.push(T0 + i * 60_000, (i % 17) - 8 + (i >= 410 ? 25 : 0));
+  }
+  const med = rebaseWin.median()!;
+  const sig = rebaseWin.sigma()!;
+  assert.ok(Number.isFinite(med) && med > 15, `重基准后加权中位数应受近期主导，实际 ${med}`);
+  assert.ok(Number.isFinite(sig) && sig >= 0.5, `重基准后加权离散度应有限，实际 ${sig}`);
+
+  // targetRegimeStats（含 n < 32 与 n >= 32 Quickselect 路径）与 readSpreadBounds 一致性。
+  const richSamples: Sample[] = Array.from({ length: 60 }, (_, i) => ({
+    ...sample(T0 + i * 60_000, 100 + Math.sin(i / 4) * 0.2),
+    regime: i < 20 ? 'overnight' : 'rth',
+  }));
+  const boundsBuf = new Float64Array(2);
+  for (const s of richSamples.slice(0, 10)) {
+    const sp = spreadOf(s, '1k');
+    const ok = readSpreadBounds(s, '1k', boundsBuf);
+    assert.equal(ok, sp !== null);
+    if (sp) {
+      assert.ok(Math.abs(boundsBuf[0]! - sp.sellA) < 1e-12);
+      assert.ok(Math.abs(boundsBuf[1]! - sp.buyA) < 1e-12);
+    }
+  }
+  const tgtRth = targetRegimeStats('equity', richSamples, 8, '1k', 'rth');
+  assert.deepEqual(tgtRth.allStats, regimeStats('all', richSamples, 8, '1k'));
+  assert.deepEqual(tgtRth.regimeStats, regimeStats('rth', richSamples.filter(s => s.regime === 'rth'), 8, '1k'));
+  const tgtOn = targetRegimeStats('equity', richSamples, 8, '1k', 'overnight');
+  assert.deepEqual(tgtOn.regimeStats, regimeStats('overnight', richSamples.filter(s => s.regime === 'overnight'), 8, '1k'));
 });
 
 test('持仓时间衰减出场：30% 前保持基础线，30%-90% 线性向保利位上移且不低于基础线', () => {

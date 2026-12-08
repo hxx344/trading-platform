@@ -27,11 +27,29 @@ export type AnnualizedMetrics = {
 const DAY_MS = 86_400_000;
 export const MIN_MONTHLY_SPAN_DAYS = 7;
 
+const DAY_TIME_CACHE = new Map<string, number>();
+const DAY_TIME_CACHE_MAX = 4096;
+const BEIJING_OFFSET_MS = 8 * 3_600_000;
+
 // These are civil dates from assetTrend(), not timestamps in the browser zone.
 function dayTime(date: string): number {
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return NaN;
-  const time = Date.parse(date + 'T00:00:00+08:00');
-  return Number.isFinite(time) && new Date(time + 8 * 3_600_000).toISOString().slice(0, 10) === date ? time : NaN;
+  const cached = DAY_TIME_CACHE.get(date);
+  if (cached !== undefined) return cached;
+  let result = NaN;
+  if (date.length === 10 && date.charCodeAt(4) === 45 && date.charCodeAt(7) === 45) {
+    const y = Number(date.slice(0, 4)), m = Number(date.slice(5, 7)), d = Number(date.slice(8, 10));
+    if (Number.isInteger(y) && Number.isInteger(m) && Number.isInteger(d) && m >= 1 && m <= 12 && d >= 1 && d <= 31
+      && /^\d{4}-\d{2}-\d{2}$/.test(date)) {
+      const utc = Date.UTC(y, m - 1, d);
+      const check = new Date(utc);
+      if (check.getUTCFullYear() === y && check.getUTCMonth() === m - 1 && check.getUTCDate() === d) {
+        result = utc - BEIJING_OFFSET_MS;
+      }
+    }
+  }
+  if (DAY_TIME_CACHE.size >= DAY_TIME_CACHE_MAX) DAY_TIME_CACHE.clear();
+  DAY_TIME_CACHE.set(date, result);
+  return result;
 }
 
 function normalizedDays(points: readonly PerformancePoint[]): PerformancePoint[] {

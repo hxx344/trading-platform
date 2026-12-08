@@ -91,7 +91,7 @@ import { LighterPrivateStream, type LighterPrivateStatus } from './lighter-priva
 import { accountHashOf, keyVenueOf, parseLiveKeys, LiveKeysError, type EntropyKey, type LighterKey, type LiveKeys, type LiveKeysStore } from './livekeys.ts';
 import { createLighterSigner, lighterSignerProblem, type LighterSigner } from './lighter-signer.ts';
 import { cloidOf, createEntropyTrader, createLighterTrader, EntropyAgentDenied, scrub, verifyEntropyAgent, type VenueTrader } from './orders.ts';
-import { BaselineTracker, LIVE_BASELINE_GAP_MS, downsample, suggestedEntryBps, symbolStats, type Baseline, type RegimeStats } from './stats.ts';
+import { BaselineTracker, LIVE_BASELINE_GAP_MS, downsample, suggestedEntryBps, symbolStats, targetRegimeStats, type Baseline, type RegimeStats } from './stats.ts';
 import { ENTROPY_COST_AFTER_FILL_MS, ENTROPY_COST_POLL_MS, ENTROPY_REFERRER_REBATE_RATE, ENTROPY_T3_SELF_REBATE_RATE, accountHashOf as entropyAccountHashOf, createEntropyCostCollector, entropyTier3Fee } from './entropy-cost.ts';
 import { createAgentProofCache } from './agent-proof.ts';
 import { createRebateLedger, type RebateLedgerQuery } from './rebate-ledger.ts';
@@ -2094,10 +2094,8 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     const from = time - Math.min(settings.global.windowHours, AUTO_WINDOW_MAX_HOURS) * 3_600_000;
     const samples = gap > 0 ? store.liveRecommendationSamples(pair.key, from, time, gap) : store.samples(pair.key, from, time);
     const refEntry = storedOf(pair.key).entryBps;
-    let stats = symbolStats(pair.kind, samples, refEntry, bucket);
-    if (bucket !== '1k' && stats.at(-1)!.costMedian === null) stats = symbolStats(pair.kind, samples, refEntry, '1k');
-    const regimeStats = stats.find(item => item.regime === regime) ?? null;
-    const allStats = stats.at(-1) ?? null;
+    let { regimeStats, allStats } = targetRegimeStats(pair.kind, samples, refEntry, bucket, regime);
+    if (bucket !== '1k' && allStats.costMedian === null) ({ regimeStats, allStats } = targetRegimeStats(pair.kind, samples, refEntry, '1k', regime));
     const sample = latest.get(pair.key) ?? null;
     const telemetry = viewArbTelemetry(pair.key, time, closedPositions);
     const limits = liveTrader?.settings().limits;

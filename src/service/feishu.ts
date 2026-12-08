@@ -5,7 +5,7 @@
 import { redactDiagnostic } from '../redact-diagnostic.ts';
 import { createHmac } from 'node:crypto';
 import { anySignal } from '../any-signal.mjs';
-import { DatabaseSync } from 'node:sqlite';
+import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import type { FeishuSecret } from './config.ts';
 import { alertCategoryName, type AlertCategory } from './feishu-alerts.ts';
 import {
@@ -490,6 +490,15 @@ export function createNotifier({ file, events, latestSeq, pairs, incidentPair, j
     db.prepare("UPDATE outbox SET guarded_due_at = next_at, next_at = ? WHERE sent_at IS NULL AND repeat_key GLOB 'chain-arb-deposit:*' AND guarded_due_at IS NULL").run(GUARDED_LEGACY_DUE);
     db.exec('CREATE INDEX IF NOT EXISTS outbox_current_due ON outbox(COALESCE(guarded_due_at, next_at)) WHERE sent_at IS NULL');
   });
+  const stmtCache = new Map<string, StatementSync>();
+  const stmt = (sql: string): StatementSync => {
+    let prepared = stmtCache.get(sql);
+    if (!prepared) {
+      prepared = db.prepare(sql);
+      stmtCache.set(sql, prepared);
+    }
+    return prepared;
+  };
   /** The queued message's id, or null without a robot (the text is only logged then). */
   const insert = (text: string, at: number, repeatKey: string | null = null, category?: AlertCategory, card: FeishuCard | null = null): number | null => {
     text = redactDiagnostic(text);
@@ -506,20 +515,20 @@ export function createNotifier({ file, events, latestSeq, pairs, incidentPair, j
     }
     // Logged once the row is in (a rolled-back insert would otherwise read as an alert that went out).
     const guarded = repeatKey !== null || text.startsWith('【链上折价套利】');
-    const id = feishu ? Number(db.prepare('INSERT INTO outbox(created_at, text, next_at, repeat_key, guarded_due_at, card_json) VALUES (?, ?, ?, ?, ?, ?)')
+    const id = feishu ? Number(stmt('INSERT INTO outbox(created_at, text, next_at, repeat_key, guarded_due_at, card_json) VALUES (?, ?, ?, ?, ?, ?)')
       .run(at, text.slice(0, MAX_TEXT), guarded ? GUARDED_LEGACY_DUE : at, repeatKey, guarded ? at : null, cardJson).lastInsertRowid) : null;
     log(`告警：${text}`);
     return id;
   };
   /** False when the same ongoing problem was already posted within REPEAT_MS. */
   const fresh = (key: string, at: number): boolean => {
-    const last = db.prepare('SELECT at FROM repeats WHERE key = ?').get(key) as { at: number } | undefined;
+    const last = stmt('SELECT at FROM repeats WHERE key = ?').get(key) as { at: number } | undefined;
     if (last && at - last.at < REPEAT_MS) return false;
-    db.prepare('INSERT INTO repeats(key, at) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET at = excluded.at').run(key, at);
+    stmt('INSERT INTO repeats(key, at) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET at = excluded.at').run(key, at);
     return true;
   };
   /** False when a message with this key was already queued (kept for the outbox retention period). */
-  const first = (key: string, at: number): boolean => Number(db.prepare('INSERT OR IGNORE INTO once(key, at) VALUES (?, ?)').run(key, at).changes) > 0;
+  const first = (key: string, at: number): boolean => Number(stmt('INSERT OR IGNORE INTO once(key, at) VALUES (?, ?)').run(key, at).changes) > 0;
   /**
    * In memory, per switched-on pair out of order: since when it waits (restarted by a confirmed transfer), when the trouble
    * first began, when it was last reported, and the reason for a first report that could not be queued.
@@ -543,7 +552,7 @@ export function createNotifier({ file, events, latestSeq, pairs, incidentPair, j
 
   function pollEvents(at: number): void {
     for (;;) {
-      const after = (db.prepare('SELECT seq FROM cursor WHERE id = 1').get() as { seq: number }).seq;
+      const after = (stmt('SELECT seq FROM cursor WHERE id = 1').get() as { seq: number }).seq;
       const rows = events(after, EVENTS_PER_POLL);
       if (!rows.length) break;
       observeProgress(rows, at);
@@ -552,7 +561,7 @@ export function createNotifier({ file, events, latestSeq, pairs, incidentPair, j
           const message = describeEvent(row, incidentPair, job);
           if (message && (!message.repeatKey || fresh(message.repeatKey, at)) && (!message.onceKey || first(message.onceKey, at))) insert(message.text, at, null, message.category);
         }
-        db.prepare('UPDATE cursor SET seq = ? WHERE id = 1').run(rows.at(-1)!.seq);
+        stmt('UPDATE cursor SET seq = ? WHERE id = 1').run(rows.at(-1)!.seq);
       });
       if (rows.length < EVENTS_PER_POLL) break;
     }
@@ -667,7 +676,7 @@ export function createNotifier({ file, events, latestSeq, pairs, incidentPair, j
         pruneAt = at + PRUNE_EVERY_MS;
       }
       if (!feishu) return;
-      const due = db.prepare('SELECT id, text, attempts, repeat_key AS key, created_at AS created, card_json AS cardJson FROM outbox WHERE sent_at IS NULL AND COALESCE(guarded_due_at, next_at) <= ? ORDER BY id LIMIT ?').all(at, LINES_PER_POST) as { id: number; text: string; attempts: number; key: string | null; created: number; cardJson: string | null }[];
+      const due = stmt('SELECT id, text, attempts, repeat_key AS key, created_at AS created, card_json AS cardJson FROM outbox WHERE sent_at IS NULL AND COALESCE(guarded_due_at, next_at) <= ? ORDER BY id LIMIT ?').all(at, LINES_PER_POST) as { id: number; text: string; attempts: number; key: string | null; created: number; cardJson: string | null }[];
       if (!due.length) return;
       // Old versions can still have produced rows after a downgrade. Keyless chain-arb alerts and legacy keys never post.
       const candidates = due.map(row => {
@@ -731,14 +740,14 @@ export function createNotifier({ file, events, latestSeq, pairs, incidentPair, j
         }
         try {
           await postCard(card);
-          tx(() => { for (const row of batch) db.prepare('UPDATE outbox SET sent_at = ?, last_error = NULL WHERE id = ?').run(now(), row.id); });
+          tx(() => { for (const row of batch) stmt('UPDATE outbox SET sent_at = ?, last_error = NULL WHERE id = ?').run(now(), row.id); });
         } catch (error) {
           const reason = error instanceof Error ? redactDiagnostic(error.message).slice(0, 200) : '未知错误';
           log(`飞书发送失败：${reason}`);
           tx(() => {
             for (const row of batch) {
               const dueColumn = row.key === null ? 'next_at' : 'guarded_due_at';
-              db.prepare(`UPDATE outbox SET attempts = attempts + 1, ${dueColumn} = ?, last_error = ? WHERE id = ?`)
+              stmt(`UPDATE outbox SET attempts = attempts + 1, ${dueColumn} = ?, last_error = ? WHERE id = ?`)
                 .run(now() + Math.min(RETRY_MAX_MS, RETRY_BASE_MS * 2 ** row.attempts), reason, row.id);
             }
           });
@@ -749,8 +758,8 @@ export function createNotifier({ file, events, latestSeq, pairs, incidentPair, j
       if (candidates.some(item => item.deadline <= finalNow)) {
         tx(() => { for (const { row, deadline } of candidates) {
           if (deadline > finalNow) continue;
-          const removed = db.prepare('DELETE FROM outbox WHERE id = ? AND sent_at IS NULL').run(row.id);
-          if (removed.changes > 0 && row.key) db.prepare('DELETE FROM repeats WHERE key = ? AND at = ?').run(row.key, row.created);
+          const removed = stmt('DELETE FROM outbox WHERE id = ? AND sent_at IS NULL').run(row.id);
+          if (removed.changes > 0 && row.key) stmt('DELETE FROM repeats WHERE key = ? AND at = ?').run(row.key, row.created);
         } });
       }
     } finally { sending = false; }
@@ -758,27 +767,27 @@ export function createNotifier({ file, events, latestSeq, pairs, incidentPair, j
 
   return {
     poll, notify, notifyCard, notifyOnce, notifyRepeating, flush,
-    pending: (): number => (db.prepare('SELECT COUNT(*) AS n FROM outbox WHERE sent_at IS NULL').get() as { n: number }).n,
+    pending: (): number => (stmt('SELECT COUNT(*) AS n FROM outbox WHERE sent_at IS NULL').get() as { n: number }).n,
     /** For the status page: the outbox's counts, its last delivery and failure, and its newest messages. */
     status() {
-      const counts = db.prepare('SELECT COUNT(*) AS pending, COALESCE(SUM(attempts > 0), 0) AS retrying FROM outbox WHERE sent_at IS NULL').get() as { pending: number; retrying: number };
-      const sent = db.prepare('SELECT MAX(sent_at) AS at FROM outbox').get() as { at: number | null };
-      const failed = db.prepare('SELECT last_error AS error, COALESCE(guarded_due_at, next_at) AS nextAt FROM outbox WHERE sent_at IS NULL AND last_error IS NOT NULL ORDER BY id DESC LIMIT 1').get() as { error: string; nextAt: number } | undefined;
-      const recent = (db.prepare(`SELECT id, created_at AS createdAt, text, attempts, COALESCE(guarded_due_at, next_at) AS nextAt, sent_at AS sentAt, last_error AS lastError FROM outbox ORDER BY id DESC LIMIT ${STATUS_RECENT}`).all() as unknown as
+      const counts = stmt('SELECT COUNT(*) AS pending, COALESCE(SUM(attempts > 0), 0) AS retrying FROM outbox WHERE sent_at IS NULL').get() as { pending: number; retrying: number };
+      const sent = stmt('SELECT MAX(sent_at) AS at FROM outbox').get() as { at: number | null };
+      const failed = stmt('SELECT last_error AS error, COALESCE(guarded_due_at, next_at) AS nextAt FROM outbox WHERE sent_at IS NULL AND last_error IS NOT NULL ORDER BY id DESC LIMIT 1').get() as { error: string; nextAt: number } | undefined;
+      const recent = (stmt(`SELECT id, created_at AS createdAt, text, attempts, COALESCE(guarded_due_at, next_at) AS nextAt, sent_at AS sentAt, last_error AS lastError FROM outbox ORDER BY id DESC LIMIT ${STATUS_RECENT}`).all() as unknown as
         { id: number; createdAt: number; text: string; attempts: number; nextAt: number; sentAt: number | null; lastError: string | null }[]);
       return { configured: feishu !== null, pending: counts.pending, retrying: counts.retrying, lastSentAt: sent.at, lastError: failed ? redactDiagnostic(failed.error) : null, nextRetryAt: failed?.nextAt ?? null, retentionMs: RETENTION_MS, recent: recent.map(row => ({ ...row, text: redactDiagnostic(row.text), lastError: row.lastError && redactDiagnostic(row.lastError) })) };
     },
     /** Delivery of queued messages by id (market alert history); an id missing from the result has left the outbox (retention). */
     delivery(ids: readonly number[]): Map<number, { sentAt: number | null; attempts: number; lastError: string | null; nextAt: number }> {
       const result = new Map<number, { sentAt: number | null; attempts: number; lastError: string | null; nextAt: number }>();
-      const read = db.prepare('SELECT sent_at AS sentAt, attempts, last_error AS lastError, COALESCE(guarded_due_at, next_at) AS nextAt FROM outbox WHERE id = ?');
+      const read = stmt('SELECT sent_at AS sentAt, attempts, last_error AS lastError, COALESCE(guarded_due_at, next_at) AS nextAt FROM outbox WHERE id = ?');
       for (const id of ids) {
         const row = read.get(id) as { sentAt: number | null; attempts: number; lastError: string | null; nextAt: number } | undefined;
         if (row) result.set(id, { sentAt: row.sentAt, attempts: row.attempts, lastError: row.lastError && redactDiagnostic(row.lastError), nextAt: row.nextAt });
       }
       return result;
     },
-    close: (): void => db.close(),
+    close: (): void => { stmtCache.clear(); db.close(); },
   };
 }
 export type Notifier = ReturnType<typeof createNotifier>;

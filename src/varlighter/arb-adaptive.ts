@@ -197,18 +197,14 @@ const TELEMETRY_ALPHA = 0.3;
 /** 实盘滑点 EWMA 对 costFloor 单腿滑点的最大额外加幅（防止 4× 放大锁死入场阈值）。 */
 const MAX_TELEMETRY_SLIP_ADD_BPS = 0.75;
 
-export function summarizeArbTelemetry(
-  positions: readonly ArbTelemetryPosition[],
-  pairKey: string,
-  sinceMs: number,
-  nowMs: number = sinceMs + 86_400_000,
+/** 对已按平仓时刻升序排列且属于同一配对的遥测切片 [startIdx, endIdx) 直接汇总，避免重复过滤与排序。 */
+export function summarizeSortedArbTelemetry(
+  sortedPositions: readonly ArbTelemetryPosition[],
+  startIdx: number,
+  endIdx: number,
+  nowMs: number,
 ): ArbTelemetry {
-  const closedAtOf = (pos: ArbTelemetryPosition) => pos.closedAt ?? pos.updatedAt;
-  const matched = positions
-    .filter(pos => pos.symbol === pairKey && pos.closedAt !== null && closedAtOf(pos) >= sinceMs)
-    .sort((x, y) => closedAtOf(x) - closedAtOf(y));
-  if (!matched.length) return { ...EMPTY_ARB_TELEMETRY };
-
+  if (startIdx >= endIdx) return { ...EMPTY_ARB_TELEMETRY };
   const todayCutoff = dayStart(nowMs);
   let sentCount = 0;
   let filledCount = 0;
@@ -220,7 +216,8 @@ export function summarizeArbTelemetry(
   const slipSamples: number[] = [];
   const netBpsSamples: number[] = [];
 
-  for (const pos of matched) {
+  for (let i = startIdx; i < endIdx; i++) {
+    const pos = sortedPositions[i]!;
     const orders = pos.orders ?? [];
     if (orders.some(order => order.role === 'openA' || order.role === 'openB')) sentCount++;
     const hasOpenFill = pos.a.qty > 0 || pos.b.qty > 0;
@@ -233,7 +230,7 @@ export function summarizeArbTelemetry(
         slipSamples.push(order.slippageBps);
       }
     }
-    const closedTime = closedAtOf(pos);
+    const closedTime = pos.closedAt ?? pos.updatedAt;
     if (hasOpenFill && pos.netUsd !== null && Number.isFinite(pos.netUsd)) {
       totalNetUsd += pos.netUsd;
       if (closedTime >= todayCutoff) todayNetUsd += pos.netUsd;
@@ -271,6 +268,19 @@ export function summarizeArbTelemetry(
     totalNetUsd,
     todayNetUsd,
   };
+}
+
+export function summarizeArbTelemetry(
+  positions: readonly ArbTelemetryPosition[],
+  pairKey: string,
+  sinceMs: number,
+  nowMs: number = sinceMs + 86_400_000,
+): ArbTelemetry {
+  const closedAtOf = (pos: ArbTelemetryPosition) => pos.closedAt ?? pos.updatedAt;
+  const matched = positions
+    .filter(pos => pos.symbol === pairKey && pos.closedAt !== null && closedAtOf(pos) >= sinceMs)
+    .sort((x, y) => closedAtOf(x) - closedAtOf(y));
+  return summarizeSortedArbTelemetry(matched, 0, matched.length, nowMs);
 }
 
 export interface AdaptiveBreakdown {

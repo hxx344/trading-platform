@@ -1088,6 +1088,17 @@ test('Apyx 存储缓存与 feed.history 时间戳锚定：稳定命中且写入/
     const afterRound = store.history('24h', t + 1_000, 'done');
     assert.equal(afterRound.oracleRounds.length, 2);
 
+    // 4b) 无新写入时时钟前进命中前向缓存（复用降采样数组引用，但更新 from/to/generatedAt）；左边界滑出最早点时必须失效重查
+    const fwd1 = store.history('24h', t + 5_000, 'done');
+    const fwd2 = store.history('24h', t + 15_000, 'done');
+    assert.equal(fwd2.samples, fwd1.samples, '窗口内无新写入且未滑出最早样本时应复用缓存样本数组');
+    assert.equal(fwd2.oracleRounds, fwd1.oracleRounds);
+    assert.equal(fwd2.to, t + 15_000);
+    assert.equal(fwd2.from, t + 15_000 - 24 * 3_600_000);
+    const oldestSampleAt = fwd1.samples[0]!.at;
+    const slid = store.history('24h', oldestSampleAt + 24 * 3_600_000 + 60_000, 'done');
+    assert.ok(slid.samples.length < fwd1.samples.length, '左边界越过最早样本时必须失效缓存并淘汰旧点');
+
     // 5) range='all' 途中触发 DB 异常降级时，from 必须同步回退到降级后内存态起点而非旧 DB 起点
     const degradeDir = mkdtempSync(join(tmpdir(), 'apyx-degrade-from-'));
     try {

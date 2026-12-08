@@ -66,74 +66,217 @@ export async function solve(input: SolveInput, pause: () => Promise<void> = asyn
 
   // 起点是当前仓位；某个标的有做不了的腿、或各账户合计不为零时，这个标的从全部平掉开始。保持不动的标的不清零，
   // 下面按比例缩回预算时也不缩。
-  const w = current.map(row => row.slice());
+  const w = new Float64Array(A * B);
+  const curFlat = new Float64Array(A * B);
+  const aprHz = new Float64Array(A * B);
+  const symCov = new Float64Array(B * B);
+  const diagCov = new Float64Array(B);
+  for (let p = 0; p < B; p++) {
+    diagCov[p] = cov[p][p];
+    for (let q = 0; q < B; q++) symCov[p * B + q] = 0.5 * (cov[p][q] + cov[q][p]);
+  }
+  const mmrArr = new Float64Array(A);
+  const invMaxLev = new Float64Array(A);
+  const costRate2 = new Float64Array(A);
+  for (let a = 0; a < A; a++) {
+    mmrArr[a] = accounts[a].mmr;
+    invMaxLev[a] = 1 / accounts[a].maxLeverage;
+    costRate2[a] = accounts[a].costRate * 2;
+    const base = a * B;
+    for (let b = 0; b < B; b++) {
+      w[base + b] = current[a][b];
+      curFlat[base + b] = current[a][b];
+      aprHz[base + b] = (apr[a][b] ?? 0) * hz;
+    }
+  }
   for (let b = 0; b < B; b++) {
     let net = 0, gross = 0, blocked = false;
-    for (let a = 0; a < A; a++) { net += w[a][b]; gross += Math.abs(w[a][b]); if (w[a][b] !== 0 && !tradable(a, b) && !kept(b)) blocked = true; }
-    if (!kept(b) && (blocked || Math.abs(net) > 0.01 * gross)) for (let a = 0; a < A; a++) w[a][b] = 0;
+    for (let a = 0; a < A; a++) {
+      const val = w[a * B + b];
+      net += val; gross += Math.abs(val);
+      if (val !== 0 && !tradable(a, b) && !kept(b)) blocked = true;
+    }
+    if (!kept(b) && (blocked || Math.abs(net) > 0.01 * gross)) {
+      for (let a = 0; a < A; a++) w[a * B + b] = 0;
+    }
   }
 
-  const carry = (a: number, row: readonly number[]): number => {
-    let value = 0;
-    for (let b = 0; b < B; b++) if (row[b] !== 0) value += -row[b] * (apr[a][b] ?? 0) * hz - accounts[a].costRate * 2 * increase(row[b], current[a][b]);
-    return value;
+  // 仅保留至少有两个可交易账户的标的，跳过 excludeBase、hold 及不可交易腿。
+  const activeBaseIds: number[] = [];
+  const activeBaseAccounts: Int32Array[] = [];
+  for (let b = 0; b < B; b++) {
+    const list: number[] = [];
+    for (let a = 0; a < A; a++) if (tradable(a, b)) list.push(a);
+    if (list.length >= 2) {
+      activeBaseIds.push(b);
+      activeBaseAccounts.push(Int32Array.from(list));
+    }
+  }
+
+  // 维护每个账户的协方差乘积 u[a * B + k] = Σ_m w[a, m] * symCov[k, m]，使单次坐标试探的方差与收益更新均为 O(1)。
+  const u = new Float64Array(A * B);
+  const varArr = new Float64Array(A);
+  const grossArr = new Float64Array(A);
+  const reqArr = new Float64Array(A);
+  const carried = new Float64Array(A);
+  let totalGross = 0, totalRequired = 0;
+
+  const carryTerm = (a: number, b: number, val: number): number => {
+    if (val === 0) return 0;
+    const idx = a * B + b;
+    return -val * aprHz[idx] - costRate2[a] * increase(val, curFlat[idx]);
   };
-  let risk = w.map((row, a) => accountRisk(row, accounts[a], cov, sigmas));
+
+  const syncAccount = (a: number): void => {
+    const base = a * B;
+    let gross = 0, variance = 0, c = 0;
+    for (let k = 0; k < B; k++) u[base + k] = 0;
+    for (let m = 0; m < B; m++) {
+      const wm = w[base + m];
+      if (wm === 0) continue;
+      gross += Math.abs(wm);
+      c += -wm * aprHz[base + m] - costRate2[a] * increase(wm, curFlat[base + m]);
+      const covRow = m * B;
+      for (let k = 0; k < B; k++) u[base + k] += wm * symCov[covRow + k];
+    }
+    for (let m = 0; m < B; m++) {
+      const wm = w[base + m];
+      if (wm !== 0) variance += wm * u[base + m];
+    }
+    const sigma = Math.sqrt(Math.max(0, variance));
+    const mm = gross * mmrArr[a];
+    varArr[a] = variance;
+    grossArr[a] = gross;
+    reqArr[a] = Math.max(sigmas * sigma + mm, gross * invMaxLev[a]);
+    carried[a] = c;
+  };
+
+  const syncAll = (): void => {
+    totalGross = 0; totalRequired = 0;
+    for (let a = 0; a < A; a++) {
+      syncAccount(a);
+      totalGross += grossArr[a];
+      totalRequired += reqArr[a];
+    }
+  };
+
+  syncAll();
   // 已有仓位的所需资金超过预算时（手续费、亏损或波动率上升吃掉了余量）：超得不多（还在预留的一半以内）就留着不动，
   // 只是不许再加；超得多就先按比例缩到预算以内。所需资金对仓位是一次齐次的，按比例缩正好落在预算上。固定 λ 的
   // 坐标上升做不了这件事：单一息差时目标是线性的，λ 小了一点不减，大了全部减光。
-  const before = risk.reduce((sum, item) => sum + item.required, 0);
+  const before = totalRequired;
   if (before > capital * (1 - input.reserve / 2)) {
     const scale = budget / before * 0.999;
-    for (const row of w) for (let b = 0; b < B; b++) if (!kept(b)) row[b] *= scale;
-    risk = w.map((row, a) => accountRisk(row, accounts[a], cov, sigmas));
+    for (let a = 0; a < A; a++) {
+      const base = a * B;
+      for (let b = 0; b < B; b++) if (!kept(b)) w[base + b] *= scale;
+    }
+    syncAll();
   }
-  const carried = w.map((row, a) => carry(a, row));
-  let totalGross = risk.reduce((sum, item) => sum + item.gross, 0), totalRequired = risk.reduce((sum, item) => sum + item.required, 0);
   const limit = Math.max(budget, totalRequired);
 
   const floor = Math.max(minLeg, capital / 1000), top = Math.max(floor, grossCap / 8), epsilon = 1e-7 * capital;
   /** 固定 λ 的坐标上升；`bounded` 时所需资金不许超过预算（已经超了的只许往下走）。 */
   async function run(lambda: number, bounded: boolean): Promise<void> {
+    const activeCount = activeBaseIds.length;
     for (let step = top; step >= floor; step /= 2) {
+      let stepMoved = false;
       for (let sweep = 0; sweep < 60; sweep++) {
         let moved = false;
-        for (let b = 0; b < B; b++) for (let i = 0; i < A; i++) {
-          if (!tradable(i, b)) continue;
-          for (let j = 0; j < A; j++) {
-            if (j === i || !tradable(j, b)) continue;
-            const wi = w[i][b], wj = w[j][b];
-            w[i][b] = Math.abs(wi + step) < 1e-9 ? 0 : wi + step;
-            w[j][b] = Math.abs(wj - step) < 1e-9 ? 0 : wj - step;
-            const ri = accountRisk(w[i], accounts[i], cov, sigmas), rj = accountRisk(w[j], accounts[j], cov, sigmas);
-            const ci = carry(i, w[i]), cj = carry(j, w[j]);
-            const gross = totalGross - risk[i].gross - risk[j].gross + ri.gross + rj.gross;
-            const required = totalRequired - risk[i].required - risk[j].required + ri.required + rj.required;
-            const gain = ci + cj - carried[i] - carried[j] - lambda * (required - totalRequired);
-            if (gain > epsilon && (gross <= grossCap || gross <= totalGross) && (!bounded || required <= budget || required <= totalRequired)) {
-              risk[i] = ri; risk[j] = rj; carried[i] = ci; carried[j] = cj; totalGross = gross; totalRequired = required; moved = true;
-            } else { w[i][b] = wi; w[j][b] = wj; }
+        for (let bi = 0; bi < activeCount; bi++) {
+          const b = activeBaseIds[bi];
+          const accs = activeBaseAccounts[bi];
+          const accLen = accs.length;
+          const diagB = diagCov[b];
+          const covRow = b * B;
+          for (let ii = 0; ii < accLen; ii++) {
+            const i = accs[ii];
+            const baseI = i * B;
+            const mmrI = mmrArr[i], invLevI = invMaxLev[i];
+            for (let jj = 0; jj < accLen; jj++) {
+              if (jj === ii) continue;
+              const j = accs[jj];
+              const baseJ = j * B;
+              const wi = w[baseI + b], wj = w[baseJ + b];
+              const ni = Math.abs(wi + step) < 1e-9 ? 0 : wi + step;
+              const nj = Math.abs(wj - step) < 1e-9 ? 0 : wj - step;
+              const di = ni - wi, dj = nj - wj;
+
+              const varI = varArr[i] + di * (2 * u[baseI + b] + di * diagB);
+              const grossI = grossArr[i] - Math.abs(wi) + Math.abs(ni);
+              const reqI = Math.max(sigmas * Math.sqrt(Math.max(0, varI)) + grossI * mmrI, grossI * invLevI);
+
+              const varJ = varArr[j] + dj * (2 * u[baseJ + b] + dj * diagB);
+              const grossJ = grossArr[j] - Math.abs(wj) + Math.abs(nj);
+              const reqJ = Math.max(sigmas * Math.sqrt(Math.max(0, varJ)) + grossJ * mmrArr[j], grossJ * invMaxLev[j]);
+
+              const gross = totalGross - grossArr[i] - grossArr[j] + grossI + grossJ;
+              const required = totalRequired - reqArr[i] - reqArr[j] + reqI + reqJ;
+              const deltaCarry = (carryTerm(i, b, ni) - carryTerm(i, b, wi)) + (carryTerm(j, b, nj) - carryTerm(j, b, wj));
+              const gain = deltaCarry - lambda * (required - totalRequired);
+
+              if (gain > epsilon && (gross <= grossCap || gross <= totalGross) && (!bounded || required <= budget || required <= totalRequired)) {
+                w[baseI + b] = ni;
+                w[baseJ + b] = nj;
+                for (let k = 0; k < B; k++) {
+                  const ck = symCov[covRow + k];
+                  u[baseI + k] += di * ck;
+                  u[baseJ + k] += dj * ck;
+                }
+                varArr[i] = varI; varArr[j] = varJ;
+                grossArr[i] = grossI; grossArr[j] = grossJ;
+                reqArr[i] = reqI; reqArr[j] = reqJ;
+                carried[i] += carryTerm(i, b, ni) - carryTerm(i, b, wi);
+                carried[j] += carryTerm(j, b, nj) - carryTerm(j, b, wj);
+                totalGross = gross; totalRequired = required;
+                moved = true; stepMoved = true;
+              }
+            }
           }
         }
         await pause();
         if (!moved) break;
       }
+      // 每档步长收束后全量重算一次协方差乘积与风险，消除长时间增量更新的浮点漂移。
+      if (stepMoved) syncAll();
     }
   }
-  const snapshot = () => ({ w: w.map(row => row.slice()), risk: risk.slice(), carried: carried.slice(), totalGross, totalRequired });
-  const restore = (saved: ReturnType<typeof snapshot>): void => {
-    for (let a = 0; a < A; a++) { w[a] = saved.w[a].slice(); risk[a] = saved.risk[a]; carried[a] = saved.carried[a]; }
+
+  interface SavedState {
+    w: Float64Array; u: Float64Array; varArr: Float64Array; grossArr: Float64Array; reqArr: Float64Array; carried: Float64Array;
+    totalGross: number; totalRequired: number;
+  }
+  const makeBuffer = (): SavedState => ({
+    w: new Float64Array(A * B), u: new Float64Array(A * B), varArr: new Float64Array(A),
+    grossArr: new Float64Array(A), reqArr: new Float64Array(A), carried: new Float64Array(A),
+    totalGross: 0, totalRequired: 0,
+  });
+  const saveInto = (target: SavedState): void => {
+    target.w.set(w); target.u.set(u); target.varArr.set(varArr);
+    target.grossArr.set(grossArr); target.reqArr.set(reqArr); target.carried.set(carried);
+    target.totalGross = totalGross; target.totalRequired = totalRequired;
+  };
+  const restore = (saved: SavedState): void => {
+    w.set(saved.w); u.set(saved.u); varArr.set(saved.varArr);
+    grossArr.set(saved.grossArr); reqArr.set(saved.reqArr); carried.set(saved.carried);
     totalGross = saved.totalGross; totalRequired = saved.totalRequired;
   };
 
-  const initial = snapshot();
-  let best: { saved: ReturnType<typeof snapshot>; net: number; lambda: number } | null = null;
+  const initial = makeBuffer();
+  saveInto(initial);
+  const bestBuf = makeBuffer();
+  let hasBest = false, bestNet = -Infinity, bestLambda = 0;
+
   /** 从起点按这个 λ 解一遍；满足预算且净收入更高就留下。返回解出来的总名义金额。 */
   async function attempt(lambda: number): Promise<number> {
     restore(initial);
     await run(lambda, true);
-    const net = carried.reduce((sum, value) => sum + value, 0);
-    if (totalRequired <= limit + 1e-6 && (!best || net > best.net + epsilon)) best = { saved: snapshot(), net, lambda };
+    let net = 0;
+    for (let a = 0; a < A; a++) net += carried[a];
+    if (totalRequired <= limit + 1e-6 && (!hasBest || net > bestNet + epsilon)) {
+      saveInto(bestBuf);
+      hasBest = true; bestNet = net; bestLambda = lambda;
+    }
     return totalGross;
   }
   await attempt(0);
@@ -142,28 +285,29 @@ export async function solve(input: SolveInput, pause: () => Promise<void> = asyn
   while (high < 64 && await attempt(high) > 0) high *= 2;
   const grid = 16;
   for (let index = 1; index < grid; index++) await attempt(high * index / grid);
-  const found = best as { lambda: number } | null, center = found?.lambda ?? 0, width = high / grid;
+  const center = hasBest ? bestLambda : 0, width = high / grid;
   for (let index = -4; index <= 4; index++) if (index !== 0 && center + width * index / 5 > 0) await attempt(center + width * index / 5);
-  const chosen = best as { saved: ReturnType<typeof snapshot>; lambda: number } | null;
   let lambda = 0;
-  if (chosen) { restore(chosen.saved); lambda = chosen.lambda; }
-  else {
-    // 没有一个解满足预算（当前仓位本身就超了，且哪个 λ 都没把它减下来）：全部平掉。
-    for (let a = 0; a < A; a++) { w[a].fill(0); risk[a] = accountRisk(w[a], accounts[a], cov, sigmas); carried[a] = 0; }
-    totalGross = 0; totalRequired = 0;
+  const wOut: number[][] = Array.from({ length: A }, () => new Array<number>(B).fill(0));
+  if (hasBest) {
+    lambda = bestLambda;
+    for (let a = 0; a < A; a++) {
+      const base = a * B;
+      for (let b = 0; b < B; b++) wOut[a][b] = bestBuf.w[base + b];
+    }
   }
 
   // 小于最小单腿金额的腿去掉；由此多出的净敞口从同方向最大的那条腿上减掉，减不掉就整个标的不做。
   for (let b = 0; b < B; b++) {
     if (kept(b)) continue;
-    for (let a = 0; a < A; a++) if (w[a][b] !== 0 && Math.abs(w[a][b]) < minLeg) w[a][b] = 0;
+    for (let a = 0; a < A; a++) if (wOut[a][b] !== 0 && Math.abs(wOut[a][b]) < minLeg) wOut[a][b] = 0;
     let net = 0;
-    for (let a = 0; a < A; a++) net += w[a][b];
+    for (let a = 0; a < A; a++) net += wOut[a][b];
     if (Math.abs(net) < 1e-9) continue;
     let target = -1;
-    for (let a = 0; a < A; a++) if (w[a][b] * net > 0 && (target < 0 || Math.abs(w[a][b]) > Math.abs(w[target][b]))) target = a;
-    if (target >= 0 && Math.abs(w[target][b]) - Math.abs(net) >= minLeg) w[target][b] -= net;
-    else for (let a = 0; a < A; a++) w[a][b] = 0;
+    for (let a = 0; a < A; a++) if (wOut[a][b] * net > 0 && (target < 0 || Math.abs(wOut[a][b]) > Math.abs(wOut[target][b]))) target = a;
+    if (target >= 0 && Math.abs(wOut[target][b]) - Math.abs(net) >= minLeg) wOut[target][b] -= net;
+    else for (let a = 0; a < A; a++) wOut[a][b] = 0;
   }
   const requiredOf = (rows: readonly (readonly number[])[]): number => rows.reduce((sum, row, a) => sum + accountRisk(row, accounts[a], cov, sigmas).required, 0);
   const grossOf = (rows: readonly (readonly number[])[]): number => rows.reduce((sum, row) => sum + row.reduce((part, value) => part + Math.abs(value), 0), 0);
@@ -171,31 +315,32 @@ export async function solve(input: SolveInput, pause: () => Promise<void> = asyn
   // 价格每跌一点、所需资金每降一点就会加一点仓，涨回来又按比例缩，手续费来回付。保持原样后超出预算就不用它。
   const band = input.band ?? 0;
   if (band > 0) {
-    const banded = w.map(row => row.slice());
+    const banded = wOut.map(row => row.slice());
     let reverted = false;
     for (let b = 0; b < B; b++) {
       if (kept(b) || b === excludeBase) continue;
       let side = 0, delta = 0, open = false;
-      for (let a = 0; a < A; a++) { side += Math.abs(current[a][b]) / 2; delta = Math.max(delta, Math.abs(w[a][b] - current[a][b])); if (w[a][b] !== 0) open = true; }
+      for (let a = 0; a < A; a++) { side += Math.abs(current[a][b]) / 2; delta = Math.max(delta, Math.abs(wOut[a][b] - current[a][b])); if (wOut[a][b] !== 0) open = true; }
       if (!open || side === 0 || delta === 0 || delta >= Math.max(minLeg, band * side)) continue;
       for (let a = 0; a < A; a++) banded[a][b] = current[a][b];
       reverted = true;
     }
-    if (reverted && requiredOf(banded) <= limit + 1e-6 && grossOf(banded) <= Math.max(grossCap, grossOf(w)) + 1e-6) for (let a = 0; a < A; a++) w[a] = banded[a];
+    if (reverted && requiredOf(banded) <= limit + 1e-6 && grossOf(banded) <= Math.max(grossCap, grossOf(wOut)) + 1e-6) for (let a = 0; a < A; a++) wOut[a] = banded[a];
   }
   // 去掉小腿可能去掉了对冲、让账户的波动金额变大：复核一遍，超出就按比例缩回（保持不动的标的不缩）。
-  const after = requiredOf(w);
+  const after = requiredOf(wOut);
   if (after > limit + 1e-6) {
     const scale = limit / after * 0.999;
-    for (let a = 0; a < A; a++) for (let b = 0; b < B; b++) if (!kept(b)) w[a][b] *= scale;
-  }  const finalRisk = w.map((row, a) => accountRisk(row, accounts[a], cov, sigmas));
+    for (let a = 0; a < A; a++) for (let b = 0; b < B; b++) if (!kept(b)) wOut[a][b] *= scale;
+  }
+  const finalRisk = wOut.map((row, a) => accountRisk(row, accounts[a], cov, sigmas));
   let income = 0, cost = 0;
   for (let a = 0; a < A; a++) for (let b = 0; b < B; b++) {
-    if (w[a][b] === 0) continue;
-    income += -w[a][b] * (apr[a][b] ?? 0) * hz;
-    cost += accounts[a].costRate * 2 * increase(w[a][b], current[a][b]);
+    if (wOut[a][b] === 0) continue;
+    income += -wOut[a][b] * (apr[a][b] ?? 0) * hz;
+    cost += accounts[a].costRate * 2 * increase(wOut[a][b], current[a][b]);
   }
-  return { w, risk: finalRisk, income, cost, required: finalRisk.reduce((sum, item) => sum + item.required, 0), lambda };
+  return { w: wOut, risk: finalRisk, income, cost, required: finalRisk.reduce((sum, item) => sum + item.required, 0), lambda };
 }
 
 /** 把本金分给各账户：先给够所需资金，余下的按所需资金的比例分；没有仓位时全部放在第一个账户。 */

@@ -19,7 +19,7 @@ import { closeMonitor, settleMonitor, monitorLoops, monitorStatus, monitorViews,
 import { createExecutorServer } from './executor-http-fixture.ts';
 import { EXCHANGES, createSubscriptions, discoverMarkets } from '../src/vendor/perpetual-exchanges.mjs';
 import { MAX_CATALOG_BYTES } from '../src/vendor/perpetual-collection-policy.mjs';
-import type { PerpetualMarket, PerpetualUpdate } from '../src/vendor/perpetual-stream.mjs';
+import { createPerpetualChangedPatch, perpetualPriceIdentity, type PerpetualMarket, type PerpetualQuote, type PerpetualUpdate } from '../src/vendor/perpetual-stream.mjs';
 import { disabledNotice } from '../web/src/monitor-control.ts';
 import { createHarness } from './harness.ts';
 
@@ -533,4 +533,29 @@ test('停止与重启的竞态（反向）：新一轮先连上、旧一轮的�
 test('gzip：Accept-Encoding 含 gzip 且 q 不为 0 时才压缩', () => {
   assert.deepEqual(['gzip', 'br, GZIP', 'gzip;q=0.5', 'deflate, gzip ; q=1', 'gzip;q=0', 'gzip; q = 0', 'gzip;q=abc', 'br', '', undefined, 'x-gzip'].map(value => acceptsGzip(value)),
     [true, true, true, true, false, false, false, false, false, false, false]);
+});
+
+test('perpetualPriceIdentity 缓存感知原地字段变更，createPerpetualChangedPatch 正确处理重复键与移除', () => {
+  const market: PerpetualMarket = { id: 'alpha:BTC-PERP', exchange: 'alpha', symbol: 'BTC-PERP', base: 'BTC', quoteCurrency: 'USDT', marketId: 1, multiplier: 1 };
+  const id1 = perpetualPriceIdentity(market);
+  assert.equal(perpetualPriceIdentity(market), id1);
+  market.marketId = 12;
+  const id2 = perpetualPriceIdentity(market);
+  assert.notEqual(id2, id1, '原地修改 marketId 后必须重新计算身份键');
+  assert.equal(id2, JSON.stringify(['alpha', 'BTC-PERP', 'BTC', 'USDT', 12, 1, null, null]));
+
+  const q1: PerpetualQuote = {
+    exchange: 'alpha', symbol: 'BTC-PERP', base: 'BTC', quoteCurrency: 'USDT', multiplier: 1,
+    bid: 100, ask: 101, mark: 100.5, last: 100.5, fundingRate: 0.0001, fundingIntervalHours: 8, nextFundingAt: 10_000,
+    bidAt: 1_000, askAt: 1_000, bidAskAt: 1_000, receivedAt: 1_000, sourceTime: 1_000, transport: 'ws',
+  };
+  const q2: PerpetualQuote = { ...q1, bid: 102, bidAt: 2_000, bidAskAt: 2_000, receivedAt: 2_000, sourceTime: 2_000 };
+  const quotes = new Map<string, PerpetualQuote>([['alpha:BTC-PERP', q2]]);
+  const previous = new Map<string, PerpetualQuote>([['alpha:BTC-PERP', q1], ['alpha:ETH-PERP', { ...q1, symbol: 'ETH-PERP', base: 'ETH' }]]);
+  const meta = { schemaVersion: 1 as const, monitorId: 'perpetual' as const, streamId: 's1', sequence: 2, status: 'live' as const, generatedAt: 2_000, staleAfterMs: 30_000, exchanges: [], storageError: null };
+  const frame = createPerpetualChangedPatch(meta, quotes, previous, ['alpha:BTC-PERP', 'alpha:BTC-PERP', 'alpha:ETH-PERP']);
+  assert.equal(frame.patches.length, 1);
+  assert.equal((frame.patches[0]![1] as Record<string, unknown>).bid, 102);
+  assert.deepEqual(frame.removed, ['alpha:ETH-PERP']);
+  assert.equal(previous.has('alpha:ETH-PERP'), false);
 });

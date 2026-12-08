@@ -61,7 +61,7 @@ function detailChanges(previous: DetailRow[] | undefined, current: DetailRow[] |
   const sum = (rows: DetailRow[]) => {
     const map = new Map<string, { label: string; value: number }>();
     for (const row of rows) {
-      const key = JSON.stringify([row.account, row.coin]), item = map.get(key);
+      const key = `${row.account.length}:${row.account}:${row.coin}`, item = map.get(key);
       if (item) item.value += row.value; else map.set(key, { label: row.account + ' · ' + row.coin, value: row.value });
     }
     return map;

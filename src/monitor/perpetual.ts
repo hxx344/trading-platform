@@ -312,31 +312,47 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
   }
   let broadcastTimer: ReturnType<typeof setInterval> | undefined;
 
-  function snapshot(): PerpetualSnapshot {
+  function snapshotMetadata(): Omit<PerpetualSnapshot, 'quotes'> {
     const now = clock();
     const isFresh = (time: number | undefined) => Number.isFinite(time) && time! >= now - staleAfterMs && time! <= now + MAX_FUTURE_MS;
-    const values = [...quotes.values()], counts = new Map<string, { all: number; fresh: number; freshBook: number; staleBook: number; missingBook: number }>();
-    for (const quote of values) {
-      const own = counts.get(quote.exchange) ?? { all: 0, fresh: 0, freshBook: 0, staleBook: 0, missingBook: 0 }; own.all++;
+    const counts = new Map<string, { all: number; fresh: number; freshBook: number; staleBook: number; missingBook: number }>();
+    for (const quote of quotes.values()) {
+      let own = counts.get(quote.exchange);
+      if (!own) {
+        own = { all: 0, fresh: 0, freshBook: 0, staleBook: 0, missingBook: 0 };
+        counts.set(quote.exchange, own);
+      }
+      own.all++;
       const book = (quote.bid ?? 0) > 0 && (quote.ask ?? 0) >= quote.bid! && Number.isFinite(quote.bidAskAt) && quote.bidAskAt! <= now + MAX_FUTURE_MS;
       if (book) { if (isFresh(quote.bidAskAt)) own.freshBook++; else own.staleBook++; } else own.missingBook++;
       if ((book && isFresh(quote.bidAskAt)) || ((quote.mark ?? 0) > 0 && isFresh(quote.markAt))) own.fresh++;
-      counts.set(quote.exchange, own);
     }
     const live = connected();
-    const exchangeViews: PerpetualExchange[] = [...states.values()].map(state => {
-      const own = counts.get(state.id) ?? { all: 0, fresh: 0, freshBook: 0, staleBook: 0, missingBook: 0 };
-      const status = !running ? 'disabled' : live.has(state.id) && own.fresh ? 'live' : own.all ? 'stale' : state.error ? 'error' : 'connecting';
-      return { id: state.id, name: state.name, kind: state.kind, status, marketCount: state.marketCount, quoteCount: own.fresh, freshBookCount: own.freshBook, staleBookCount: own.staleBook, missingBookCount: own.missingBook, lastMessageAt: state.lastMessageAt, error: state.error };
-    });
-    const liveCount = exchangeViews.filter(exchange => exchange.status === 'live').length;
-    return { schemaVersion: 1, monitorId: 'perpetual', streamId, sequence, status: liveCount === states.size && liveCount > 0 ? 'live' : liveCount ? 'partial' : quotes.size ? 'snapshot' : running ? 'connecting' : 'unavailable', generatedAt: now, staleAfterMs, exchanges: exchangeViews, quotes: values, storageError: null };
+    const exchangeViews: PerpetualExchange[] = [];
+    let liveCount = 0;
+    for (const state of states.values()) {
+      const own = counts.get(state.id);
+      const all = own ? own.all : 0;
+      const fresh = own ? own.fresh : 0;
+      const status = !running ? 'disabled' : live.has(state.id) && fresh ? 'live' : all ? 'stale' : state.error ? 'error' : 'connecting';
+      if (status === 'live') liveCount++;
+      exchangeViews.push({
+        id: state.id, name: state.name, kind: state.kind, status, marketCount: state.marketCount,
+        quoteCount: fresh, freshBookCount: own ? own.freshBook : 0, staleBookCount: own ? own.staleBook : 0, missingBookCount: own ? own.missingBook : 0,
+        lastMessageAt: state.lastMessageAt, error: state.error,
+      });
+    }
+    return { schemaVersion: 1, monitorId: 'perpetual', streamId, sequence, status: liveCount === states.size && liveCount > 0 ? 'live' : liveCount ? 'partial' : quotes.size ? 'snapshot' : running ? 'connecting' : 'unavailable', generatedAt: now, staleAfterMs, exchanges: exchangeViews, storageError: null };
+  }
+
+  function snapshot(): PerpetualSnapshot {
+    return { ...snapshotMetadata(), quotes: [...quotes.values()] };
   }
 
   function broadcast(): void {
     if (!clients.size) return;
     const begun = performance.now(); visitedQuotes = publishDirty.size;
-    const baseSequence = sequence++, current = snapshot();
+    const baseSequence = sequence++, current = snapshotMetadata();
     const delta = createPerpetualChangedPatch(current, quotes, publishedQuotes, publishDirty);
     publishDirty.clear();
     const message = `data: ${JSON.stringify({ ...delta, baseSequence })}\n\n`;
@@ -360,10 +376,10 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
 
   function streamSse(stream: ModuleSse): void {
     if (stream.signal.aborted || stream.closed) return;
-    const initial = snapshot();
+    const initial: PerpetualSnapshot = clients.size
+      ? { ...snapshotMetadata(), quotes: [...publishedQuotes.values()] }
+      : snapshot();
     if (!clients.size) { publishedQuotes.clear(); publishDirty.clear(); for (const quote of initial.quotes) publishedQuotes.set(`${quote.exchange}:${quote.symbol}`, quote); }
-    // Join the shared patch baseline exactly, including when the newest quote has not been published.
-    else initial.quotes = [...publishedQuotes.values()];
     const detach = () => {
       stream.signal.removeEventListener('abort', detach);
       clients.delete(stream);
@@ -470,7 +486,7 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
       };
     },
     diagnostics() {
-      const view = snapshot();
+      const view = snapshotMetadata();
       const health = feedHealth && view.generatedAt - feedHealth.sampledAt <= 15_000 ? feedHealth : undefined;
       return { generatedAt: view.generatedAt,
         collection: { observationIntervalMs: options.observationIntervalMs ?? STREAM_OBSERVATION_MS, discoveryIntervalMs: options.discoveryIntervalMs ?? MARKET_CATALOG_MS,
@@ -486,7 +502,7 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
         }) };
     },
     status(): PerpetualStatusView {
-      const views = new Map(snapshot().exchanges.map(exchange => [exchange.id, exchange]));
+      const views = new Map(snapshotMetadata().exchanges.map(exchange => [exchange.id, exchange]));
       return {
         running, quotes: quotes.size, clients: clients.size, connections: connectionCount,
         venues: [...states.values()].map(state => ({ id: state.id, status: views.get(state.id)!.status, marketCount: state.marketCount, reconnects: state.reconnects, lastMessageAt: state.lastMessageAt, error: state.error, lastProtocolError: state.lastProtocolError })),

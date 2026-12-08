@@ -7,7 +7,7 @@
 // never thrown into the watch: the in-memory incidents and their Feishu posts carry on as before.
 import { randomBytes } from 'node:crypto';
 import { basename, dirname } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import { redactDiagnostic } from '../redact-diagnostic.ts';
 
 export const DEPENDENCY_HISTORY_FILE = 'dependency-history.sqlite';
@@ -139,6 +139,15 @@ export function openDependencyHistory({ file, now = Date.now, log = line => proc
   const touchRun = db.prepare('UPDATE dependency_runs SET last_seen_at = ? WHERE run_id = ?');
   const setHealthy = db.prepare('UPDATE dependency_events SET healthy_seen_at = COALESCE(healthy_seen_at, ?) WHERE id = ?');
   const setContinued = db.prepare('UPDATE dependency_events SET continued_by = COALESCE(continued_by, ?) WHERE id = ?');
+  const stmtCache = new Map<string, StatementSync>();
+  const stmt = (sql: string): StatementSync => {
+    let prepared = stmtCache.get(sql);
+    if (!prepared) {
+      prepared = db.prepare(sql);
+      if (stmtCache.size < 64) stmtCache.set(sql, prepared);
+    }
+    return prepared;
+  };
 
   const unwritten = () => dirty.size + notices.length + restartUpdates.size;
   const markDirty = (episode: Episode) => {
@@ -149,24 +158,24 @@ export function openDependencyHistory({ file, now = Date.now, log = line => proc
 
   function prune(at: number): void {
     const cutoff = at - HISTORY_RETENTION_MS;
-    db.prepare('DELETE FROM dependency_events WHERE end_reason IS NOT NULL AND last_at < ?').run(cutoff);
-    const { n } = db.prepare('SELECT COUNT(*) AS n FROM dependency_events').get() as { n: number };
+    stmt('DELETE FROM dependency_events WHERE end_reason IS NOT NULL AND last_at < ?').run(cutoff);
+    const { n } = stmt('SELECT COUNT(*) AS n FROM dependency_events').get() as { n: number };
     if (n > HISTORY_MAX_EVENTS) {
-      db.prepare('DELETE FROM dependency_events WHERE id IN (SELECT id FROM dependency_events WHERE end_reason IS NOT NULL ORDER BY last_at, id LIMIT ?)').run(n - HISTORY_MAX_EVENTS);
+      stmt('DELETE FROM dependency_events WHERE id IN (SELECT id FROM dependency_events WHERE end_reason IS NOT NULL ORDER BY last_at, id LIMIT ?)').run(n - HISTORY_MAX_EVENTS);
     }
     // An event still open keeps its posts however old they are (a problem lasting past the retention keeps its alert);
     // over the count the posts of ended events go first.
-    db.prepare(`DELETE FROM dependency_notices WHERE event_id NOT IN (SELECT id FROM dependency_events)
+    stmt(`DELETE FROM dependency_notices WHERE event_id NOT IN (SELECT id FROM dependency_events)
       OR (queued_at < ? AND event_id NOT IN (SELECT id FROM dependency_events WHERE end_reason IS NULL))`).run(cutoff);
-    const notes = (db.prepare('SELECT COUNT(*) AS n FROM dependency_notices').get() as { n: number }).n;
+    const notes = (stmt('SELECT COUNT(*) AS n FROM dependency_notices').get() as { n: number }).n;
     if (notes > HISTORY_MAX_NOTICES) {
-      db.prepare(`DELETE FROM dependency_notices WHERE (event_id, kind, queued_at) IN (SELECT n.event_id, n.kind, n.queued_at FROM dependency_notices n
+      stmt(`DELETE FROM dependency_notices WHERE (event_id, kind, queued_at) IN (SELECT n.event_id, n.kind, n.queued_at FROM dependency_notices n
         JOIN dependency_events e ON e.id = n.event_id ORDER BY e.end_reason IS NULL, n.queued_at, n.event_id, n.kind LIMIT ?)`).run(notes - HISTORY_MAX_NOTICES);
     }
-    db.prepare('DELETE FROM dependency_runs WHERE run_id != ? AND COALESCE(last_seen_at, started_at) < ?').run(runId, cutoff);
-    const runs = (db.prepare('SELECT COUNT(*) AS n FROM dependency_runs').get() as { n: number }).n;
+    stmt('DELETE FROM dependency_runs WHERE run_id != ? AND COALESCE(last_seen_at, started_at) < ?').run(runId, cutoff);
+    const runs = (stmt('SELECT COUNT(*) AS n FROM dependency_runs').get() as { n: number }).n;
     if (runs > HISTORY_MAX_RUNS) {
-      db.prepare('DELETE FROM dependency_runs WHERE run_id IN (SELECT run_id FROM dependency_runs WHERE run_id != ? ORDER BY rowid LIMIT ?)').run(runId, runs - HISTORY_MAX_RUNS);
+      stmt('DELETE FROM dependency_runs WHERE run_id IN (SELECT run_id FROM dependency_runs WHERE run_id != ? ORDER BY rowid LIMIT ?)').run(runId, runs - HISTORY_MAX_RUNS);
     }
   }
 
@@ -261,10 +270,10 @@ export function openDependencyHistory({ file, now = Date.now, log = line => proc
     const where = ['detected_at <= ?', 'last_at >= ?'], params: (string | number)[] = [to, from];
     if (input.key) { where.push('dep_key = ?'); params.push(input.key); }
     if (cursor) { where.push('(detected_at < ? OR (detected_at = ? AND id < ?))'); params.push(Number(cursor[1]), Number(cursor[1]), cursor[2]!); }
-    const rows = db.prepare(`SELECT * FROM dependency_events WHERE ${where.join(' AND ')} ORDER BY detected_at DESC, id DESC LIMIT ?`).all(...params, limit + 1) as unknown as EventRow[];
+    const rows = stmt(`SELECT * FROM dependency_events WHERE ${where.join(' AND ')} ORDER BY detected_at DESC, id DESC LIMIT ?`).all(...params, limit + 1) as unknown as EventRow[];
     const page = rows.slice(0, limit);
     // In the order the processes started (rowid), not by their wall clock: a clock set back must not reorder the restarts.
-    const runs = db.prepare('SELECT run_id, started_at, last_seen_at, stopped_at FROM dependency_runs ORDER BY rowid').all() as unknown as RunRow[];
+    const runs = stmt('SELECT run_id, started_at, last_seen_at, stopped_at FROM dependency_runs ORDER BY rowid').all() as unknown as RunRow[];
     const nextStart = new Map<string, number | null>(runs.map((run, index) => [run.run_id, runs[index + 1]?.started_at ?? null]));
     const runOf = new Map(runs.map(run => [run.run_id, run]));
     const noticeRows = page.length ? db.prepare(`SELECT event_id AS eventId, kind, queued_at AS queuedAt, outbox_id AS outboxId FROM dependency_notices
@@ -273,7 +282,7 @@ export function openDependencyHistory({ file, now = Date.now, log = line => proc
     for (const n of notices) if (page.some(row => row.id === n.eventId) && !noticeRows.some(row => row.eventId === n.eventId && row.kind === n.kind && row.queuedAt === n.queuedAt)) noticeRows.push(n);
     const known = deliveries([...new Set(noticeRows.map(row => row.outboxId).filter((id): id is number => id !== null))]);
     const items = page.map(row => view(row, at, runOf, nextStart, noticeRows.filter(n => n.eventId === row.id), known));
-    const keys = db.prepare('SELECT dep_key AS key, title, subject FROM dependency_events GROUP BY dep_key ORDER BY dep_key').all() as { key: string; title: string; subject: string }[];
+    const keys = stmt('SELECT dep_key AS key, title, subject FROM dependency_events GROUP BY dep_key ORDER BY dep_key').all() as { key: string; title: string; subject: string }[];
     const gaps: GapView[] = [];
     for (let index = 1; index < runs.length; index++) {
       const before = runs[index - 1]!, after = runs[index]!, gapFrom = before.last_seen_at ?? before.started_at;
@@ -327,6 +336,7 @@ export function openDependencyHistory({ file, now = Date.now, log = line => proc
       recorder.flush(at);
       try { db.prepare('UPDATE dependency_runs SET stopped_at = ? WHERE run_id = ?').run(at, runId); } catch { /* the next start still marks the gap */ }
       closed = true;
+      stmtCache.clear();
       db.close();
     },
   };

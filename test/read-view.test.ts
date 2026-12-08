@@ -7,7 +7,7 @@ import { createExecutorServer } from './executor-http-fixture.ts';
 import { CONTROL_HEADER, EXECUTION_HEADER, LEGACY_UPDATE_HEADER } from '../src/http-public.ts';
 import { registerModuleHttp } from '../src/module-routes.ts';
 import { isDisplayRead, MAX_VIEW_LENGTH, READ_BASE, READ_CACHE, READ_VERSION, ReadViewCache, restoreView, versionLength } from '../src/read-view.ts';
-import { readViewReply } from '../src/read-view-server.ts';
+import { markImmutableView, readViewReply } from '../src/read-view-server.ts';
 import { api, ApiError } from '../web/src/api.ts';
 import { createHarness } from './harness.ts';
 
@@ -774,4 +774,26 @@ test('新纳入 displayGets 路由支持 ReadViewCache 204 与增量，红线接
     assert.equal(res.status, 200);
     assert.equal(res.headers[READ_VERSION], undefined, `${redline} 红线接口绝不能携带 READ_VERSION`);
   }
+});
+
+test('markImmutableView 跳过重复序列化与哈希，未标记对象原地变更仍实时反映', () => {
+  const cache = new ReadViewCache();
+  let stringifyCalls = 0;
+  const immutable = markImmutableView({
+    items: records,
+    toJSON() { stringifyCalls++; return { items: this.items }; },
+  });
+  const first = readViewReply(cache, 'immutable-view', '1', immutable);
+  const ver = first.headers[READ_VERSION]!;
+  assert.equal(stringifyCalls, 1);
+  const second = readViewReply(cache, 'immutable-view', ver, immutable);
+  assert.equal(second.status, 204);
+  assert.equal(stringifyCalls, 1, '已标记不可变视图复用缓存的序列化文本与版本，不得再次 JSON.stringify');
+
+  const mutable = { count: 1, items: records };
+  const m1 = readViewReply(cache, 'mutable-view', '1', mutable);
+  mutable.count = 2;
+  const m2 = readViewReply(cache, 'mutable-view', m1.headers[READ_VERSION], mutable);
+  assert.equal(m2.status, 200, '未标记对象原地修改后必须重新计算差异而非误返 204');
+  assert.equal(JSON.parse(restoreView(m1.text, JSON.parse(m2.text), versionLength(m2.headers[READ_VERSION]!))).count, 2);
 });

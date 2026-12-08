@@ -458,24 +458,63 @@ type PublicPriceSource = Bucket | 'interpolated' | 'mixed';
 export type VarPriceSource = 'token' | PublicPriceSource;
 
 type BookSide = 'Bid' | 'Ask';
+/** 直接按静态属性读取盘口价，避免热路径模板字符串拼接与动态属性查找。 */
+function rawQuotePrice(sample: PriceSample, side: Side, bookSide: BookSide, bucket: Bucket): number | null | undefined {
+  if (side === 'a') {
+    if (bookSide === 'Bid') return bucket === '1k' ? sample.aBid1k : bucket === '100k' ? sample.aBid100k : sample.aBid0;
+    return bucket === '1k' ? sample.aAsk1k : bucket === '100k' ? sample.aAsk100k : sample.aAsk0;
+  }
+  if (bookSide === 'Bid') return bucket === '1k' ? sample.bBid1k : bucket === '100k' ? sample.bBid100k : sample.bBid0;
+  return bucket === '1k' ? sample.bAsk1k : bucket === '100k' ? sample.bAsk100k : sample.bAsk0;
+}
+
 /** 将对齐时刻该侧的 VWAP 冲击平移到选用的一档。 */
 function quoteAtTop(sample: PriceSample, side: Side, bookSide: BookSide, bucket: Bucket, top: number): number | null {
-  const price = sample[`${side}${bookSide}${bucket}`];
+  const price = rawQuotePrice(sample, side, bookSide, bucket);
   if (price == null) return null;
-  const aligned = sample[`${side}${bookSide}0`];
+  const aligned = rawQuotePrice(sample, side, bookSide, '0') as number;
   const filled = bookSide === 'Bid' ? top - Math.max(0, aligned - price) : top + Math.max(0, price - aligned);
   return filled > 0 && Number.isFinite(filled) ? filled : null;
 }
 
 function publicLeg(sample: PriceSample, side: Side, bucket: SizeBucket, bid: number, ask: number): (LegPrice & { bucket: Bucket }) | null {
   let used: Bucket = bucket;
-  if (sample[`${side}Bid${used}`] == null || sample[`${side}Ask${used}`] == null) {
+  if (rawQuotePrice(sample, side, 'Bid', used) == null || rawQuotePrice(sample, side, 'Ask', used) == null) {
     if (bucket === '100k') return null;
     used = '0';
   }
   const filledBid = quoteAtTop(sample, side, 'Bid', used, bid), filledAsk = quoteAtTop(sample, side, 'Ask', used, ask);
   if (filledBid === null || filledAsk === null || filledAsk < filledBid) return null;
   return { bid: filledBid, ask: filledAsk, mid: (bid + ask) / 2, estimated: used !== bucket, bucket: used };
+}
+
+/** 零分配版本：仅输出指定档位的 sellA / buyA 基点到 out[0] / out[1]，供高频统计与回测复用。 */
+export function readSpreadBounds(sample: PriceSample, bucket: SizeBucket, out: Float64Array): boolean {
+  let aBid: number | null | undefined, aAsk: number | null | undefined;
+  let bBid: number | null | undefined, bAsk: number | null | undefined;
+  if (bucket === '1k') {
+    aBid = sample.aBid1k; aAsk = sample.aAsk1k;
+    if (aBid == null || aAsk == null) { aBid = sample.aBid0; aAsk = sample.aAsk0; }
+    bBid = sample.bBid1k; bAsk = sample.bAsk1k;
+    if (bBid == null || bAsk == null) { bBid = sample.bBid0; bAsk = sample.bAsk0; }
+  } else {
+    aBid = sample.aBid100k; aAsk = sample.aAsk100k;
+    if (aBid == null || aAsk == null) return false;
+    bBid = sample.bBid100k; bAsk = sample.bAsk100k;
+    if (bBid == null || bAsk == null) return false;
+  }
+  const aBid0 = sample.aBid0, aAsk0 = sample.aAsk0, bBid0 = sample.bBid0, bAsk0 = sample.bAsk0;
+  const fABid = aBid0 - Math.max(0, aBid0 - aBid);
+  const fAAsk = aAsk0 + Math.max(0, aAsk - aAsk0);
+  if (!(fABid > 0 && Number.isFinite(fABid) && fAAsk > 0 && Number.isFinite(fAAsk) && fAAsk >= fABid)) return false;
+  const fBBid = bBid0 - Math.max(0, bBid0 - bBid);
+  const fBAsk = bAsk0 + Math.max(0, bAsk - bAsk0);
+  if (!(fBBid > 0 && Number.isFinite(fBBid) && fBAsk > 0 && Number.isFinite(fBAsk) && fBAsk >= fBBid)) return false;
+  const ratio = sample.ratio;
+  const bMid = ratio * ((bBid0 + bAsk0) * 0.5);
+  out[0] = (fABid - ratio * fBAsk) / bMid * 10_000;
+  out[1] = (fAAsk - ratio * fBBid) / bMid * 10_000;
+  return true;
 }
 
 /** 指定公共档位的可成交价差。开仓信号只看对齐样本，大档缺价时不能用小档发现信号。 */

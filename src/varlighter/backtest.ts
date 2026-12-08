@@ -1,9 +1,9 @@
 // 单标的回测（docs/varlighter.md 第 6 节）：用已采集的对齐样本按时间重放，与模拟盘同一套基线、开平仓与风控规则。
 // 基线在每个样本判断之后才把该样本计入，不看未来；from 之前的样本只用来预热基线。
-import { computeAdaptiveParams, summarizeArbTelemetry, type AdaptiveSnapshot, type ArbConfig, type ArbTelemetryPosition } from './arb-adaptive.ts';
+import { computeAdaptiveParams, summarizeSortedArbTelemetry, type AdaptiveSnapshot, type ArbConfig, type ArbTelemetryPosition } from './arb-adaptive.ts';
 import { adaptivePointFromSnapshot, capArbHistory, type ArbHistoryPoint } from './arb-history.ts';
 import { bothLive, parsePairKey, spreadOf, upgradeKey, type AssetKind, type MarketSpec, type PairInfo, type Sample, type VarPriceSource, type VenueId } from './model.ts';
-import { BaselineTracker, LIVE_BASELINE_GAP_MS, symbolStats } from './stats.ts';
+import { BaselineTracker, LIVE_BASELINE_GAP_MS, targetRegimeStats } from './stats.ts';
 import { DEFAULT_SYMBOL, ParamsError, closePosition, closeSpread, confirmOpen, decide, fundingEstimate, openEconomics, openBlocker, openPosition, readGlobalParams, readSymbolParams, type ClosedTrade, type GlobalParams, type LegFees, type Position, type SymbolParams } from './strategy.ts';
 
 export interface BacktestSummary {
@@ -96,9 +96,11 @@ export function runBacktest(symbol: string, kind: AssetKind, samples: Iterable<S
   const pair = adaptive ? syntheticPair(symbol, kind, meta) : null;
   const historyWindow: Sample[] = [];
   let historyHead = 0;
+  let historyDenseGaps = 0;
   const statsWindowMs = Math.min(global.windowHours, 72) * 3_600_000;
   const openClips: { pos: Position; exitBps: number; stopBps: number; maxHoldMinutes: number }[] = [];
   const telemetryRecords: ArbTelemetryPosition[] = [];
+  let telemetryHead = 0;
   let cachedAdaptive: AdaptiveSnapshot | null = null;
   let lastAdaptiveAt = -Infinity;
   const adaptiveTrace: ArbHistoryPoint[] = [];
@@ -107,7 +109,12 @@ export function runBacktest(symbol: string, kind: AssetKind, samples: Iterable<S
     if (sample.t > to) break;
     if (adaptive) {
       const cutoff = sample.t - statsWindowMs;
-      while (historyHead < historyWindow.length && historyWindow[historyHead]!.t < cutoff) historyHead++;
+      while (historyHead < historyWindow.length && historyWindow[historyHead]!.t < cutoff) {
+        if (gapMs > 0 && historyHead + 1 < historyWindow.length && historyWindow[historyHead + 1]!.t - historyWindow[historyHead]!.t < gapMs) {
+          historyDenseGaps--;
+        }
+        historyHead++;
+      }
       if (historyHead > 2048 && historyHead * 2 > historyWindow.length) {
         historyWindow.splice(0, historyHead);
         historyHead = 0;
@@ -124,11 +131,15 @@ export function runBacktest(symbol: string, kind: AssetKind, samples: Iterable<S
 
       if (adaptive && pair) {
         if (!cachedAdaptive || sample.t - lastAdaptiveAt >= adaptive.refreshSec * 1_000 || cachedAdaptive.regime !== sample.regime) {
-          const past = spacedWindow(historyWindow, historyHead, gapMs);
-          const stats = symbolStats(kind, past, effective.entryBps, adaptive.clipUsd <= 1_000 ? '1k' : '100k');
-          const regimeStats = stats.find(item => item.regime === sample.regime) ?? null;
-          const allStats = stats.at(-1) ?? null;
-          const telemetry = summarizeArbTelemetry(telemetryRecords, symbol, sample.t - 86_400_000, sample.t);
+          const bucket = adaptive.clipUsd <= 1_000 ? '1k' : '100k';
+          const { regimeStats, allStats } = gapMs > 0 && historyDenseGaps > 0
+            ? targetRegimeStats(kind, spacedWindow(historyWindow, historyHead, gapMs), effective.entryBps, bucket, sample.regime)
+            : targetRegimeStats(kind, historyWindow, effective.entryBps, bucket, sample.regime, historyHead);
+          const telCutoff = sample.t - 86_400_000;
+          while (telemetryHead < telemetryRecords.length && (telemetryRecords[telemetryHead]!.closedAt ?? telemetryRecords[telemetryHead]!.updatedAt) < telCutoff) {
+            telemetryHead++;
+          }
+          const telemetry = summarizeSortedArbTelemetry(telemetryRecords, telemetryHead, telemetryRecords.length, sample.t);
           const prevAdaptive = cachedAdaptive;
           cachedAdaptive = computeAdaptiveParams({
             config: adaptive, pair, regime: sample.regime, stats: regimeStats, allStats,
@@ -240,7 +251,12 @@ export function runBacktest(symbol: string, kind: AssetKind, samples: Iterable<S
       last = sample;
     }
     tracker.push(sample);
-    if (adaptive) historyWindow.push(sample);
+    if (adaptive) {
+      if (gapMs > 0 && historyWindow.length > historyHead && sample.t - historyWindow[historyWindow.length - 1]!.t < gapMs) {
+        historyDenseGaps++;
+      }
+      historyWindow.push(sample);
+    }
   }
   let openMarkUsd: number | null = null, openMarkEstimated: boolean | null = null, openMarkVarSource: VarPriceSource | null = null;
   if (adaptive && openClips.length && last) {

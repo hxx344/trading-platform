@@ -31,19 +31,26 @@ const value = (text: unknown): string | null => typeof text === 'string' && text
 export function createBalanceSamples({ file, now = Date.now }: { file: string; now?: () => number }) {
   const db = new DatabaseSync(file);
   let insert: StatementSync;
+  let newestStmt: StatementSync;
+  let pruneStmt: StatementSync;
+  let historyStmt: StatementSync;
   try {
     db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=2000;
     CREATE TABLE IF NOT EXISTS balance_samples (pair_id TEXT NOT NULL, at INTEGER NOT NULL, long_available TEXT NOT NULL, long_equity TEXT NOT NULL,
       short_available TEXT NOT NULL, short_equity TEXT NOT NULL, fresh INTEGER NOT NULL, PRIMARY KEY (pair_id, at)) WITHOUT ROWID;
     CREATE INDEX IF NOT EXISTS balance_samples_at ON balance_samples(at);`);
     insert = db.prepare('INSERT OR IGNORE INTO balance_samples(pair_id, at, long_available, long_equity, short_available, short_equity, fresh) VALUES (?, ?, ?, ?, ?, ?, ?)');
+    newestStmt = db.prepare('SELECT MAX(at) AS at FROM balance_samples WHERE pair_id = ?');
+    pruneStmt = db.prepare('DELETE FROM balance_samples WHERE (pair_id, at) IN (SELECT pair_id, at FROM balance_samples WHERE at < ? ORDER BY at LIMIT ?)');
+    historyStmt = db.prepare(`SELECT MAX(at) AS at, long_available, long_equity, short_available, short_equity, fresh FROM balance_samples
+      WHERE pair_id = ? AND at >= ? AND at <= ? GROUP BY CAST(at / ? AS INTEGER) ORDER BY at`);
   } catch (error) { db.close(); throw error; }
   /** The newest sample per pair, read from the file once and then kept in step. */
   const newest = new Map<string, number>();
   const newestOf = (pairId: string): number => {
     let at = newest.get(pairId);
     if (at === undefined) {
-      at = (db.prepare('SELECT MAX(at) AS at FROM balance_samples WHERE pair_id = ?').get(pairId) as { at: number | null }).at ?? 0;
+      at = (newestStmt.get(pairId) as { at: number | null }).at ?? 0;
       newest.set(pairId, at);
     }
     return at;
@@ -75,7 +82,7 @@ export function createBalanceSamples({ file, now = Date.now }: { file: string; n
     const at = now();
     if (at - prunedAt < PRUNE_EVERY_MS) return 0;
     prunedAt = at;
-    return Number(db.prepare('DELETE FROM balance_samples WHERE (pair_id, at) IN (SELECT pair_id, at FROM balance_samples WHERE at < ? ORDER BY at LIMIT ?)').run(at - SAMPLE_RETENTION_MS, PRUNE_BATCH).changes);
+    return Number(pruneStmt.run(at - SAMPLE_RETENTION_MS, PRUNE_BATCH).changes);
   }
 
   /** The pair's samples over the range, the last one of each stretch when there are more than MAX_POINTS stretches. */
@@ -84,8 +91,7 @@ export function createBalanceSamples({ file, now = Date.now }: { file: string; n
     if (!window) return null;
     const { from, to, bucketMs } = window;
     // SQLite returns the other columns of the row that holds MAX(at) in its group.
-    const rows = db.prepare(`SELECT MAX(at) AS at, long_available, long_equity, short_available, short_equity, fresh FROM balance_samples
-      WHERE pair_id = ? AND at >= ? AND at <= ? GROUP BY CAST(at / ? AS INTEGER) ORDER BY at`).all(pairId, from, to, bucketMs) as {
+    const rows = historyStmt.all(pairId, from, to, bucketMs) as {
       at: number; long_available: string; long_equity: string; short_available: string; short_equity: string; fresh: number }[];
     const points: BalancePoint[] = rows.map(row => ({ at: row.at, long: { available: row.long_available, equity: row.long_equity }, short: { available: row.short_available, equity: row.short_equity }, fresh: row.fresh === 1 }));
     return { pairId, range, ...window, points };

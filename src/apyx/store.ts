@@ -306,8 +306,17 @@ export function createApyxStore(options: ApyxStoreOptions = {}): ApyxStore {
   }
   let stmts: ApyxStmts | null = null;
   type CachedStatus = Omit<ApyxStorageStatus, 'backfillState'>;
+  interface CachedHistoryEntry {
+    from: number;
+    to: number;
+    maxStoredAt: number;
+    firstSampleAt: number | null;
+    firstRoundAt: number | null;
+    usedPrevRound: boolean;
+    view: Omit<ApyxHistoryView, 'storage'>;
+  }
   let statusCache: CachedStatus | null = null;
-  const historyCache = new Map<ApyxHistoryRange, { to: number; view: Omit<ApyxHistoryView, 'storage'> }>();
+  const historyCache = new Map<ApyxHistoryRange, CachedHistoryEntry>();
   let degraded = false;
   let dbError: string | null = null;
   let closed = false;
@@ -762,28 +771,42 @@ export function createApyxStore(options: ApyxStoreOptions = {}): ApyxStore {
 
     history(range: ApyxHistoryRange, now: number, backfillState: ApyxStorageStatus['backfillState'] = 'idle'): ApyxHistoryView {
       const storage = readStatus(backfillState);
-      const cached = historyCache.get(range);
-      if (cached && cached.to === now) {
-        return {
-          range: cached.view.range,
-          from: cached.view.from,
-          to: cached.view.to,
-          generatedAt: cached.view.generatedAt,
-          storage,
-          reference: cached.view.reference,
-          samples: cached.view.samples,
-          oracleRounds: cached.view.oracleRounds,
-        };
-      }
       const duration = rangeDurationMs(range);
       const to = now;
       const earliest = [storage.oldestOracleAt, storage.oldestSampleAt].filter((v): v is number => v !== null);
       const from = duration !== null
         ? Math.max(0, to - duration)
         : (earliest.length > 0 ? Math.min(...earliest) : Math.max(0, to - APYX_SAMPLE_RETENTION_MS));
+      const cached = historyCache.get(range);
+      if (cached) {
+        const exactMatch = cached.to === to;
+        const forwardSafe = !exactMatch
+          && to > cached.to
+          && cached.to >= cached.maxStoredAt
+          && (
+            duration === null
+            || (
+              (cached.firstSampleAt === null || from <= cached.firstSampleAt)
+              && (cached.usedPrevRound || cached.firstRoundAt === null || from <= cached.firstRoundAt)
+            )
+          );
+        if (exactMatch || forwardSafe) {
+          return {
+            range: cached.view.range,
+            from: exactMatch ? cached.view.from : from,
+            to,
+            generatedAt: now,
+            storage,
+            reference: cached.view.reference,
+            samples: cached.view.samples,
+            oracleRounds: cached.view.oracleRounds,
+          };
+        }
+      }
 
       let rawSamples: ApyxSamplePoint[] = [];
       let rawRounds: ApyxOracleRoundPoint[] = [];
+      let usedPrevRound = false;
       let readFromDb = false;
 
       const conn = activeDbForRead();
@@ -807,7 +830,10 @@ export function createApyxStore(options: ApyxStoreOptions = {}): ApyxStore {
             const prev = prepared.prevRound.get(from) as {
               round_id: string; updated_at: number; cr: number;
             } | undefined;
-            if (prev) rawRounds = [{ roundId: prev.round_id, at: Number(prev.updated_at), cr: Number(prev.cr) }];
+            if (prev) {
+              rawRounds = [{ roundId: prev.round_id, at: Number(prev.updated_at), cr: Number(prev.cr) }];
+              usedPrevRound = true;
+            }
           }
           recordDbSuccess();
           readFromDb = true;
@@ -817,6 +843,7 @@ export function createApyxStore(options: ApyxStoreOptions = {}): ApyxStore {
       }
 
       if (!readFromDb) {
+        usedPrevRound = false;
         rawSamples = [...memSamples.values()]
           .filter(p => duration === null || (p.at >= from && p.at <= to))
           .sort((a, b) => a.at - b.at);
@@ -826,7 +853,10 @@ export function createApyxStore(options: ApyxStoreOptions = {}): ApyxStore {
           : allMemRounds.filter(r => r.at >= from && r.at <= to);
         if (duration !== null && rawRounds.length === 0) {
           const prev = allMemRounds.filter(r => r.at < from).pop();
-          if (prev) rawRounds = [prev];
+          if (prev) {
+            rawRounds = [prev];
+            usedPrevRound = true;
+          }
         }
       }
 
@@ -845,7 +875,18 @@ export function createApyxStore(options: ApyxStoreOptions = {}): ApyxStore {
         samples: downsampleMinMax(rawSamples, APYX_MAX_HISTORY_POINTS, p => p.apxToCr ?? p.apxUsd),
         oracleRounds: downsampleMinMax(rawRounds, APYX_MAX_HISTORY_POINTS, r => r.cr),
       };
-      historyCache.set(range, { to, view: baseView });
+      if (readFromDb || !filePath || degraded) {
+        const maxStoredAt = Math.max(finalStorage.latestSampleAt ?? -Infinity, finalStorage.latestOracleAt ?? -Infinity);
+        historyCache.set(range, {
+          from: finalFrom,
+          to,
+          maxStoredAt,
+          firstSampleAt: rawSamples.length > 0 ? rawSamples[0]!.at : null,
+          firstRoundAt: rawRounds.length > 0 ? rawRounds[0]!.at : null,
+          usedPrevRound,
+          view: baseView,
+        });
+      }
       return {
         range: baseView.range,
         from: baseView.from,

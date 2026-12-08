@@ -268,6 +268,12 @@ function matchesClaimedFill(order: ApyxCowOrderRecord, pos: ApyxPositionRecord):
   }
 }
 
+function cowEntryPrice(soldUsdc: bigint, boughtBase: bigint, fallback: number): number {
+  const base = scaleBigInt(boughtBase, APYX_DECIMALS.apxUsd, 6);
+  const usdc = scaleBigInt(soldUsdc, APYX_DECIMALS.usdc, 6);
+  return base > 0 ? Math.round(usdc / base * 1e6) / 1e6 : fallback;
+}
+
 export class ApyxExecStore {
   readonly db: DatabaseSync;
   private txDepth = 0;
@@ -604,6 +610,21 @@ export class ApyxExecStore {
     this.ensureColumn('apyx_positions', 'venue', "TEXT DEFAULT 'cow'");
     this.ensureColumn('apyx_positions', 'base_asset', "TEXT DEFAULT 'apxUSD'");
     this.ensureColumn('apyx_positions', 'entry_vault_rate', 'REAL');
+    // 旧版新建 CoW 异常仓时漏存币种。只订正由同一笔订单创建、收付与可见账本完全一致的记录。
+    this.db.prepare(`UPDATE apyx_positions AS p SET base_asset = 'apyUSD', entry_vault_rate = COALESCE(p.entry_vault_rate, o.entry_vault_rate)
+      FROM apyx_cow_orders o WHERE o.position_id = p.id AND o.status = 'attention' AND p.status = 'attention'
+        AND o.mode = 'live' AND p.mode = o.mode AND o.wallet_mode = 'vault' AND p.wallet_mode = o.wallet_mode
+        AND lower(o.owner) = lower(p.trading_address) AND lower(o.vault_address) = lower(p.vault_address)
+        AND p.venue = 'cow' AND p.base_asset = 'apxUSD' AND o.base_asset = 'apyUSD'
+        AND p.opened_at = o.updated_at AND p.attention_reason = o.error AND p.apx_qty_raw = o.accounted_apx_raw
+        AND ((o.side = 'buy_apx' AND lower(o.sell_token) = ? AND lower(o.buy_token) = ?
+          AND p.apx_sold_raw = '0' AND p.entry_usdc_raw = o.executed_sell_raw AND p.exit_usdc_raw = '0'
+          AND p.apx_qty_raw = o.executed_buy_raw)
+         OR (o.side = 'sell_apx' AND lower(o.sell_token) = ? AND lower(o.buy_token) = ?
+          AND p.apx_sold_raw = o.executed_sell_raw AND p.entry_usdc_raw = '0' AND p.exit_usdc_raw = o.executed_buy_raw
+          AND p.apx_qty_raw = p.apx_sold_raw))
+        AND NOT EXISTS (SELECT 1 FROM apyx_cow_orders peer WHERE peer.position_id = p.id AND peer.order_uid <> o.order_uid)`)
+      .run(lower(APYX_CONTRACTS.usdc), lower(APYX_CONTRACTS.apyUsd), lower(APYX_CONTRACTS.apyUsd), lower(APYX_CONTRACTS.usdc));
     this.ensureColumn('apyx_positions', 'kyber_order_hash', 'TEXT');
     this.ensureColumn('apyx_positions', 'source_fill_tx_hash', 'TEXT');
     this.ensureColumn('apyx_positions', 'source_fill_log_index', 'INTEGER');
@@ -1340,6 +1361,11 @@ export class ApyxExecStore {
     return !!this.db.prepare('SELECT 1 FROM apyx_cow_orders WHERE order_uid = ? AND archive_origin IS NOT NULL').get(uid);
   }
 
+  hasFinalizedCowFill(uid: string): boolean {
+    return Boolean(this.db.prepare(`SELECT 1 FROM apyx_cow_orders WHERE order_uid = ? AND status = 'filled'
+      AND finalized_proof_version = 1 AND finalized_block_hash IS NOT NULL AND finalized_anchor_hash IS NOT NULL`).get(uid));
+  }
+
   private kyberBuyEvidence(pos: ApyxPositionRecord): 'verified' | 'pending' | 'reverted' | 'missing' {
     const rows = this.db.prepare(`SELECT f.state, f.making_amount_raw, f.taking_amount_raw, ${kyberBuySourceColumns}
       FROM apyx_kyber_fill_events f LEFT JOIN apyx_kyber_orders o ON o.order_hash = f.order_hash
@@ -1670,9 +1696,6 @@ export class ApyxExecStore {
       const claim = this.claimCowFill(params, 'buy_apx');
       if (!claim) return null;
       if (claim.order.positionId) throw new Error('CoW 买单已关联持仓，须核对先前的记账');
-      const apxNum = scaleBigInt(claim.deltaApxRaw, APYX_DECIMALS.apxUsd, 6);
-      const usdcNum = scaleBigInt(claim.deltaUsdcRaw, APYX_DECIMALS.usdc, 6);
-      const avgPrice = apxNum > 0 ? Math.round((usdcNum / apxNum) * 1e6) / 1e6 : claim.order.limitPriceUsd;
       const pos: ApyxPositionRecord = {
         id: params.positionId,
         mode: claim.order.mode,
@@ -1688,7 +1711,7 @@ export class ApyxExecStore {
         apxSoldRaw: '0',
         entryUsdcRaw: claim.deltaUsdcRaw.toString(),
         exitUsdcRaw: '0',
-        entryAvgPriceUsd: avgPrice,
+        entryAvgPriceUsd: cowEntryPrice(claim.deltaUsdcRaw, claim.deltaApxRaw, claim.order.limitPriceUsd),
         exitAvgPriceUsd: null,
         anchorCrAtEntry: claim.order.anchorCrAtCreate,
         hedgeRatio: params.hedgeRatio,
@@ -1769,9 +1792,6 @@ export class ApyxExecStore {
           || BigInt(order.accountedApxRaw) !== 0n) {
         throw new Error('CoW 2 确认预对冲成交量与签名条款冲突');
       }
-      const apxNum = scaleBigInt(bought, APYX_DECIMALS.apxUsd, 6);
-      const usdcNum = scaleBigInt(sold, APYX_DECIMALS.usdc, 6);
-      const avgPrice = apxNum > 0 ? Math.round((usdcNum / apxNum) * 1e6) / 1e6 : order.limitPriceUsd;
       const pos: ApyxPositionRecord = {
         id: params.positionId,
         mode: 'live',
@@ -1787,7 +1807,7 @@ export class ApyxExecStore {
         apxSoldRaw: '0',
         entryUsdcRaw: sold.toString(),
         exitUsdcRaw: '0',
-        entryAvgPriceUsd: avgPrice,
+        entryAvgPriceUsd: cowEntryPrice(sold, bought, order.limitPriceUsd),
         exitAvgPriceUsd: null,
         anchorCrAtEntry: order.anchorCrAtCreate,
         hedgeRatio: params.hedgeRatio,
@@ -1904,7 +1924,7 @@ export class ApyxExecStore {
   /**
    * 红线 #2 (b)(c)：主网 finalized + EIP-2935 终局证明到达时，按 orderUid 精确去重晋升已有预对冲仓位，绝不新建二号仓或双倍对冲。
    */
-  finalizeProvisionalBuyFill(params: CowFillClaim): (ClaimCowFillResult & { position: ApyxPositionRecord; alreadyHedged: boolean }) | null {
+  finalizeProvisionalBuyFill(params: CowFillClaim & { finalized: CowBlockProof }): (ClaimCowFillResult & { position: ApyxPositionRecord; haltReason: string | null }) | null {
     return this.tx(() => {
       const order = this.getCowOrder(params.orderUid);
       if (!order || order.side !== 'buy_apx' || !isTrackingCowStatus(order.status)) return null;
@@ -1912,43 +1932,48 @@ export class ApyxExecStore {
       if (!order.positionId) throw new Error('预对冲买单缺少关联持仓，须人工核对');
       const sold = BigInt(params.executedSellRaw);
       const bought = BigInt(params.executedBuyRaw);
-      if (order.provisionalSellRaw !== sold.toString() || order.provisionalBuyRaw !== bought.toString()) {
-        throw new Error(`主网 finalized 成交量（${sold}/${bought}）与 2 确认预对冲记录（${order.provisionalSellRaw}/${order.provisionalBuyRaw}）不一致`);
-      }
+      if (order.provisionalSellRaw !== sold.toString() || !order.provisionalBuyRaw) throw new Error('预对冲买单缺少一致的 FOK 卖出量或预确认买量');
       const claim = this.claimCowFill(params, 'buy_apx');
       if (!claim) return null;
-      this.db.prepare(`UPDATE apyx_cow_orders SET provisional_state = 'finalized' WHERE order_uid = ?`).run(order.orderUid);
       const pos = this.getPosition(order.positionId);
       if (!pos) throw new Error('预对冲买单关联持仓不存在，须人工核对');
-      let alreadyHedged = true;
+      let haltReason: string | null = null;
       let nextPos = pos;
-      if (pos.status === 'provisional_hedged') {
+      if (order.provisionalBuyRaw !== bought.toString()) {
+        if (pos.status === 'closed' || !matchesClaimedFill(claim.order, pos)
+            || pos.apxQtyRaw !== order.provisionalBuyRaw || pos.entryUsdcRaw !== order.provisionalSellRaw || BigInt(pos.apxSoldRaw) !== 0n) {
+          throw new Error('无法将最终买量归入原预对冲持仓，须核对已有账本');
+        }
+        const hedgeStarted = pos.status !== 'provisional_hedging' || cmp(pos.hedgedStrcQty, '0') !== 0
+          || this.listHedgesByPosition(pos.id).some(h => h.status === 'inflight' || h.status === 'unknown' || cmp(h.filledQty, '0') !== 0);
+        if (hedgeStarted) {
+          haltReason = `CoW 买单 ${order.orderUid.slice(0, 12)} 最终到账 ${bought} 与预确认的 ${order.provisionalBuyRaw} 不同，已保留原 STRC 对冲，请核对敞口`;
+          this.setMeta('halt_reason', haltReason);
+          this.clearRuntimeIntent();
+        }
+        nextPos = { ...pos, status: hedgeStarted ? 'attention' : 'hedging', apxQtyRaw: bought.toString(),
+          entryAvgPriceUsd: cowEntryPrice(sold, bought, order.limitPriceUsd), targetStrcQty: hedgeStarted ? pos.targetStrcQty : '0',
+          attentionReason: haltReason, updatedAt: params.updatedAt };
+      } else if (pos.status === 'provisional_hedged') {
         nextPos = { ...pos, status: 'hedged', updatedAt: params.updatedAt };
-        this.updatePosition(nextPos);
-        alreadyHedged = true;
       } else if (pos.status === 'provisional_hedging') {
         nextPos = { ...pos, status: 'hedging', updatedAt: params.updatedAt };
-        this.updatePosition(nextPos);
-        alreadyHedged = false;
       }
-      return { ...claim, order: this.getCowOrder(order.orderUid)!, position: nextPos, alreadyHedged };
+      if (nextPos !== pos) this.updatePosition(nextPos);
+      return { ...claim, order: this.getCowOrder(order.orderUid)!, position: nextPos, haltReason };
     });
   }
 
   /** 红线 #2 (b)(c)：卖单终局证明到达时按 orderUid 精确去重结清（已有 unwoundStrcQty 不重复平空）。 */
-  finalizeProvisionalSellFill(params: CowFillClaim): (ClaimCowFillResult & { position: ApyxPositionRecord }) | null {
+  finalizeProvisionalSellFill(params: CowFillClaim & { finalized: CowBlockProof }): (ClaimCowFillResult & { position: ApyxPositionRecord }) | null {
     return this.tx(() => {
       const order = this.getCowOrder(params.orderUid);
       if (!order || order.side !== 'sell_apx' || !isTrackingCowStatus(order.status)) return null;
       if (order.provisionalState !== 'provisional_hedging' && order.provisionalState !== 'provisional_hedged') return null;
       const sold = BigInt(params.executedSellRaw);
-      const bought = BigInt(params.executedBuyRaw);
-      if (order.provisionalSellRaw !== sold.toString() || order.provisionalBuyRaw !== bought.toString()) {
-        throw new Error(`主网 finalized 卖单成交量（${sold}/${bought}）与 2 确认预平空记录（${order.provisionalSellRaw}/${order.provisionalBuyRaw}）不一致`);
-      }
+      if (order.provisionalSellRaw !== sold.toString() || !order.provisionalBuyRaw) throw new Error('预平空卖单缺少一致的 FOK 卖出量或预确认买量');
       const res = this.claimSellFillAndRecordExit(params);
       if (!res) return null;
-      this.db.prepare(`UPDATE apyx_cow_orders SET provisional_state = 'finalized' WHERE order_uid = ?`).run(order.orderUid);
       return { ...res, order: this.getCowOrder(order.orderUid)! };
     });
   }
@@ -2021,6 +2046,7 @@ export class ApyxExecStore {
         const price = apxNum > 0 ? Math.round(scaleBigInt(usdc, APYX_DECIMALS.usdc, 6) / apxNum * 1e6) / 1e6 : 0;
         this.insertPosition({
           id: params.positionId, mode: order.mode, walletMode: order.walletMode, vaultAddress: order.vaultAddress,
+          venue: 'cow', baseAsset: order.baseAsset, entryVaultRate: order.entryVaultRate,
           tradingAddress: order.owner, status: 'attention', apxQtyRaw: apx.toString(), apxSoldRaw: isBuy ? '0' : apx.toString(),
           binanceAccountKey: order.binanceAccountKey,
           entryUsdcRaw: isBuy ? usdc.toString() : '0', exitUsdcRaw: isBuy ? '0' : usdc.toString(),

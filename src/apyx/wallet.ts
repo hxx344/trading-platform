@@ -1882,11 +1882,11 @@ export async function verifyCowOrphanApproval(
 
 const COW_TRADE_TOPIC = eventTopic('Trade(address,address,address,uint256,uint256,uint256,bytes)');
 
-/** FOK 在有效期内最多一个 Trade。由最终头或最后有效块反查，单次 getLogs 至多 32 块。 */
-export async function matchesFinalizedCowTrade(
+/** FOK 在有效期内最多一个 Trade。由最终头或最后有效块反查，返回该 UID 在规范块的实际收付。 */
+export async function readFinalizedCowTrade(
   rpc: RpcClient, block: CowFinalizedFill, order: { orderUid: string; owner: string; sellToken: string; buyToken: string; createdAt?: number },
-  sold: bigint, bought: bigint, progress: CowProofProgress,
-): Promise<boolean> {
+  progress: CowProofProgress,
+): Promise<{ sold: bigint; bought: bigint }> {
   if (block.orderUid !== order.orderUid || unpackCowOrderUid(order.orderUid).owner !== order.owner.toLowerCase()) {
     throw new Error('GPv2 Trade 查询与已核验的 UID 或所有者不一致');
   }
@@ -1895,7 +1895,7 @@ export async function matchesFinalizedCowTrade(
   const ownerTopic = abiEncode(['address'], [order.owner]);
   const tradeData = (sell: bigint, buy: bigint) => abiEncode(['address', 'address', 'uint', 'uint', 'uint', 'bytes'],
     [order.sellToken, order.buyToken, sell, buy, 0n, order.orderUid]);
-  const expected = tradeData(sold, bought);
+  const expectedLength = tradeData(0n, 0n).length;
   const filter = { address: SETTLEMENT_LOWER, topics: [COW_TRADE_TOPIC, ownerTopic] };
   const logsAt = async (where: { fromBlock: string; toBlock: string } | { blockHash: string }) => {
     const logs = await rpc.request('eth_getLogs', [{ ...filter, ...where }]);
@@ -1903,7 +1903,7 @@ export async function matchesFinalizedCowTrade(
     return logs.filter(log => {
       if (log?.removed !== false || log.address?.toLowerCase() !== SETTLEMENT_LOWER || log.topics?.length !== 2
           || log.topics[0]?.toLowerCase() !== COW_TRADE_TOPIC || log.topics[1]?.toLowerCase() !== ownerTopic
-          || typeof log.data !== 'string' || log.data.length !== expected.length) return false;
+          || typeof log.data !== 'string' || log.data.length !== expectedLength) return false;
       const data = log.data.toLowerCase();
       return data === tradeData(decodeUint256(data, 2), decodeUint256(data, 3));
     });
@@ -1954,9 +1954,18 @@ export async function matchesFinalizedCowTrade(
   // FOK 只结算一次。重复投递可合并，规范块或实际收付互斥时保留待核。
   if (provenAmounts.size > 1 || provenBlocks.size > 1) throw new Error('同一 UID 的最终 GPv2 Trade 出现互斥收付或不同结算块，等待一致证据');
   if (pending) throw pending;
-  if (provenAmounts.size === 1) return provenAmounts.has(expected);
+  const [data] = provenAmounts;
+  if (data) return { sold: decodeUint256(data, 2), bought: decodeUint256(data, 3) };
   if (sawOtherBranch) throw new Error('GPv2 Trade 区块哈希均不属于最终祖先，等待规范成交日志');
   throw new Error('尚未定位到该 UID 的 GPv2 Trade，等待日志索引可读');
+}
+
+export async function matchesFinalizedCowTrade(
+  rpc: RpcClient, block: CowFinalizedFill, order: { orderUid: string; owner: string; sellToken: string; buyToken: string; createdAt?: number },
+  sold: bigint, bought: bigint, progress: CowProofProgress,
+): Promise<boolean> {
+  const trade = await readFinalizedCowTrade(rpc, block, order, progress);
+  return trade.sold === sold && trade.bought === bought;
 }
 
 export interface CowProvisionalFill {

@@ -1192,6 +1192,181 @@ function heldApxPosition(id: string, now: number) {
   };
 }
 
+test('CoW 金库同一 FOK 重入后按最终到账恢复，原预对冲与未发对冲分别处理', async t => {
+  for (const preHedged of [true, false]) await t.test(preHedged ? '保留已发空单并停机' : '按实际数量首次对冲', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'apyx-cow-final-surplus-'));
+    const now = 1_800_000_000_000;
+    const world = await createVmVaultWorld({ ownerAddr: OTHER_ADDR, operatorAddr: TEST_ADDR, nowSec: now / 1000 });
+    const cow = makeFakeCow();
+    const bn = makeFakeBinance({ now: () => now, bid: '100', ask: '100.1', shortQty: '0' });
+    const open = () => new ApyxExecEngine({ dataDir: dir, getMonitorSnapshot: () => makeSnapshot({ now }),
+      binance: bn.connector, binanceBinding: BINANCE_BINDING, cowClient: cow.client, createRpcClient: () => world.rpc,
+      now: () => now, sleep: async () => {}, log: () => {} });
+    let engine = open();
+    try {
+      await engine.setupWallet({ ...world.binding, operatorPrivateKey: TEST_PK });
+      const minimum = 500n * 10n ** 18n;
+      const oldReceived = (minimum + 20n * 10n ** 18n).toString();
+      const received = (minimum + (preHedged ? 5n : 40n) * 10n ** 18n).toString();
+      const remote = historicalCowOrder(world.vaultAddress, now / 1000 + 180, 400_000_000n, minimum, false, TEST_PK);
+      engine.store.insertCowOrder({ orderUid: remote.uid, mode: 'live', walletMode: 'vault', vaultAddress: world.vaultAddress,
+        owner: world.vaultAddress, operatorAddress: TEST_ADDR, vaultEpoch: '1', signingScheme: 'eip1271', binanceAccountKey: TEST_BINANCE_KEY,
+        side: 'buy_apx', tierIndex: 0, positionId: null, sellToken: remote.sellToken, buyToken: remote.buyToken,
+        sellAmountRaw: remote.sellAmount, buyAmountRaw: remote.buyAmount, executedSellRaw: '0', executedBuyRaw: '0', accountedApxRaw: '0',
+        limitPriceUsd: 0.8, anchorCrAtCreate: 1, discountPct: 20, validTo: remote.validTo, status: 'open',
+        createdAt: now, updatedAt: now, cancelRequestedAt: null, error: null });
+      const positionId = 'original-buy';
+      assert.ok(engine.store.claimProvisionalBuyFill({ orderUid: remote.uid, positionId, hedgeRatio: 1,
+        executedSellRaw: remote.sellAmount, executedBuyRaw: oldReceived, blockNumber: 26_599_998,
+        blockHash: numericBlockHash(123), updatedAt: now }));
+      if (preHedged) {
+        const result = await engine.hedger.hedgePosition(positionId, DEFAULT_APYX_EXEC_CONFIG, new AbortController().signal, { provisional: true });
+        assert.equal(result.ok, true);
+        engine.store.markProvisionalHedged(remote.uid, positionId, now);
+      }
+      engine.close();
+      const oldBook = { ...remote };
+      fillCowReport(oldBook, oldReceived);
+      cow.orders.set(remote.uid, oldBook);
+      await world.settle(remote, received);
+      engine = open();
+      await engine.recoverOnBoot(new AbortController().signal);
+      const order = engine.store.getCowOrder(remote.uid)!;
+      assert.equal(order.status, 'filled');
+      assert.equal(order.provisionalState, 'finalized');
+      assert.equal(order.provisionalBuyRaw, oldReceived);
+      assert.equal(order.executedSellRaw, remote.sellAmount);
+      assert.equal(order.executedBuyRaw, received);
+      assert.equal(order.accountedApxRaw, received);
+      const pos = engine.store.getPosition(positionId)!;
+      assert.equal(pos.apxQtyRaw, received);
+      assert.equal(pos.entryUsdcRaw, remote.sellAmount);
+      assert.equal(pos.status, preHedged ? 'attention' : 'hedged');
+      assert.equal(pos.hedgedStrcQty, preHedged ? '5.2' : '5.4');
+      assert.equal(engine.store.positionFillState(pos), 'verified');
+      assert.equal(bn.placed.length, 1);
+      if (preHedged) assert.match(engine.store.getMeta('halt_reason') ?? '', /最终到账/);
+      engine.close();
+      engine = open();
+      await engine.recoverOnBoot(new AbortController().signal);
+      assert.equal(bn.placed.length, 1);
+      assert.equal(engine.store.getPosition(positionId)?.status, pos.status);
+      assert.equal(engine.stateView().bootRecovered, true);
+    } finally {
+      engine.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+test('CoW 退出报价期间金库暂停或链头过期时保留持仓，恢复后按当前 epoch 签单', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'apyx-cow-exit-epoch-'));
+  let now = 1_800_000_000_000;
+  const world = await createVmVaultWorld({ ownerAddr: OTHER_ADDR, operatorAddr: TEST_ADDR, nowSec: now / 1000,
+    guardConfig: { ...DEFAULT_VAULT_GUARD_CONFIG, allowSellOrders: true } });
+  const cow = makeFakeCow();
+  const bn = makeFakeBinance({ now: () => now, shortQty: '3.9' });
+  const engine = new ApyxExecEngine({ dataDir: dir, getMonitorSnapshot: () => makeSnapshot({ now, curveSell: 0.99 }),
+    binance: bn.connector, binanceBinding: BINANCE_BINDING, cowClient: cow.client, createRpcClient: () => world.rpc,
+    now: () => now, sleep: async () => {}, log: () => {} });
+  try {
+    await engine.setupWallet({ ...world.binding, operatorPrivateKey: TEST_PK });
+    const pos = { ...heldApxPosition('quote-epoch', now), walletMode: 'vault' as const, tradingAddress: world.vaultAddress, vaultAddress: world.vaultAddress };
+    engine.store.insertPosition(pos);
+    recordProvenBuy(engine, pos.id, now);
+    await world.mintApxToVault(BigInt(pos.apxQtyRaw));
+    cow.client.getQuote = async () => {
+      await world.pauseVault();
+      await engine.refreshOnchainNow();
+      return null;
+    };
+    await assert.rejects(engine.unwindPosition({ requestId: 'quote-paused', positionId: pos.id }, 's1'), { code: 'wallet_changed' });
+    assert.equal(cow.postCalls, 0);
+    await world.applyOwnerCall(new Interface(['function unpause()']).encodeFunctionData('unpause'));
+    cow.client.getQuote = async () => { now += 121_000; return null; };
+    await assert.rejects(engine.unwindPosition({ requestId: 'quote-stale', positionId: pos.id }, 's1'), { code: 'rpc_stale' });
+    assert.equal(engine.store.getPosition(pos.id)?.status, 'hedged');
+    assert.equal(cow.postCalls, 0);
+    world.setTimestamp(now / 1000);
+    cow.client.getQuote = async () => null;
+    await engine.unwindPosition({ requestId: 'quote-current', positionId: pos.id }, 's1');
+    const [sell] = engine.store.listTrackingCowOrders('live');
+    assert.equal(sell?.vaultEpoch, (await world.getVaultStateView()).orderEpoch.toString());
+    assert.equal(cow.postCalls, 1);
+    const remote = cow.orders.get(sell.orderUid)!;
+    const provisionalUsdc = BigInt(remote.buyAmount) + 2_000_000n;
+    assert.ok(engine.store.claimProvisionalSellFill({ orderUid: remote.uid, executedSellRaw: remote.sellAmount,
+      executedBuyRaw: provisionalUsdc.toString(), blockNumber: 26_599_998, blockHash: numericBlockHash(123), updatedAt: now }));
+    const unwind = await engine.hedger.unwindShort(pos.id, DEFAULT_APYX_EXEC_CONFIG, new AbortController().signal,
+      { provisionalSoldApxRaw: BigInt(sell.sellAmountRaw) });
+    assert.equal(unwind.ok, true);
+    engine.store.markProvisionalHedged(remote.uid, null, now);
+    const finalUsdc = BigInt(remote.buyAmount) + 1n;
+    await world.settle(remote, finalUsdc.toString());
+    fillCowReport(remote, provisionalUsdc.toString()); // 订单簿仍报先前的盈余
+    const reductions = bn.placed.length;
+    await engine.tick();
+    const settled = engine.store.getPosition(pos.id)!;
+    assert.equal(settled.apxSoldRaw, remote.sellAmount);
+    assert.equal(settled.exitUsdcRaw, finalUsdc.toString());
+    assert.equal(settled.status, 'closed');
+    assert.equal(engine.store.getCowOrder(remote.uid)?.provisionalBuyRaw, provisionalUsdc.toString());
+    assert.equal(bn.placed.length, reductions);
+  } finally {
+    await engine.drain();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('CoW 的 apyUSD 买卖孤儿单按原币种和原始数量归入异常仓', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'apyx-cow-asset-recovery-'));
+  let store = ApyxExecStore.openInDir(dir);
+  const now = 1_800_000_000_000;
+  const vault = OTHER_ADDR;
+  try {
+    for (const buy of [true, false]) {
+      const sellToken = buy ? APYX_CONTRACTS.usdc : APYX_CONTRACTS.apyUsd;
+      const buyToken = buy ? APYX_CONTRACTS.apyUsd : APYX_CONTRACTS.usdc;
+      const base = 100n * 10n ** 18n, usdc = 105n * 10n ** 6n;
+      const sold = buy ? usdc : base, bought = buy ? base : usdc;
+      const signed = signVaultCowOrder({ sellToken, buyToken, receiver: vault, sellAmount: sold, buyAmount: bought, validTo: now / 1000 + 180 },
+        { vaultAddress: vault, operatorPrivateKey: TEST_PK, domainName: TEST_VAULT_DOMAIN_NAME, domainVersion: TEST_VAULT_DOMAIN_VERSION,
+          orderEpoch: 1n, allowSecondaryBase: true, nowSec: now / 1000 });
+      store.insertCowOrder({ orderUid: signed.orderUid, mode: 'live', walletMode: 'vault', vaultAddress: vault,
+        owner: vault, operatorAddress: TEST_ADDR, signingScheme: 'eip1271', vaultEpoch: '1', baseAsset: 'apyUSD', entryVaultRate: 1.05,
+        side: buy ? 'buy_apx' : 'sell_apx', tierIndex: null, positionId: null, sellToken, buyToken,
+        sellAmountRaw: sold.toString(), buyAmountRaw: bought.toString(), executedSellRaw: '0', executedBuyRaw: '0', accountedApxRaw: '0',
+        limitPriceUsd: 1.05, anchorCrAtCreate: 0, discountPct: null, validTo: signed.payload.validTo, status: 'unknown',
+        createdAt: now, updatedAt: now, cancelRequestedAt: null, error: null });
+      const positionId = buy ? 'orphan-buy' : 'orphan-sell';
+      assert.equal(store.recordCowFillAttention({ orderUid: signed.orderUid, previousStatus: 'unknown', fill: { sold, bought },
+        positionId, hedgeRatio: 0.8, reason: '孤儿成交待核', now }), true);
+      const pos = store.getPosition(positionId)!;
+      assert.equal(pos.baseAsset, 'apyUSD');
+      assert.equal(pos.entryVaultRate, 1.05);
+      assert.equal(pos.apxQtyRaw, base.toString());
+      assert.equal(pos.apxSoldRaw, buy ? '0' : base.toString());
+      assert.equal(pos.entryUsdcRaw, buy ? usdc.toString() : '0');
+      assert.equal(pos.exitUsdcRaw, buy ? '0' : usdc.toString());
+    }
+    store.db.exec("UPDATE apyx_positions SET base_asset = 'apxUSD', entry_vault_rate = NULL");
+    store.close();
+    store = ApyxExecStore.openInDir(dir);
+    for (const pos of store.listActivePositions('live')) {
+      assert.equal(pos.baseAsset, 'apyUSD');
+      assert.equal(pos.entryVaultRate, 1.05);
+      assert.equal(pos.status, 'attention');
+    }
+    store.db.prepare("UPDATE apyx_positions SET base_asset = 'apxUSD', trading_address = ? WHERE id = 'orphan-buy'").run(TEST_ADDR);
+    store.close();
+    store = ApyxExecStore.openInDir(dir);
+    assert.equal(store.getPosition('orphan-buy')?.baseAsset, 'apxUSD', '原交易主体冲突时旧记录保留待核');
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('原买单缺最终 Trade 时人工卖出与轮询平空都等待，补证后仅在原账户按累计量补一次', async t => {
   for (const sameAccount of [true, false]) await t.test(sameAccount ? '原 UID' : '更换 UID', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'apyx-combined-evidence-'));

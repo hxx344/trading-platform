@@ -97,6 +97,7 @@ import {
   hasApyxWalletFile,
   inspectOnchainVaultSignature,
   matchesFinalizedCowTrade,
+  readFinalizedCowTrade,
   parseApyxBlockHeader,
   parseApyxWalletRpcConfig,
   parseApyxWalletSetup,
@@ -6378,9 +6379,9 @@ export class ApyxExecEngine {
     if (local.status === 'attention' || (!tracking && !hasReportedCowFill(remote))) return NO_COW_FILL;
     const sold = BigInt(remote.executedSellAmount);
     const bought = BigInt(remote.executedBuyAmount);
-    // 已完成的相同收付无需再查询历史链状态；旧版导入的孤儿单可能把实际成交量存为了委托量。
-    if (local.status === 'filled' && sold === BigInt(local.executedSellRaw) && bought === BigInt(local.executedBuyRaw)
-        && BigInt(local.accountedApxRaw) === (local.side === 'buy_apx' ? bought : sold)) return NO_COW_FILL;
+    // 重启时订单簿可能仍返回重组前的盈余。已经认领的最终 Trade 不能被迟到的回报覆盖。
+    if (local.status === 'filled' && BigInt(local.accountedApxRaw) === BigInt(local.side === 'buy_apx' ? local.executedBuyRaw : local.executedSellRaw)
+        && ((sold === BigInt(local.executedSellRaw) && bought === BigInt(local.executedBuyRaw)) || this.store.hasFinalizedCowFill(local.orderUid))) return NO_COW_FILL;
     try {
       verifyApyxCowOrder(remote, local.owner, local.walletMode === 'vault' ? 'eip1271' : 'eip712', local);
       verifyApyxCowExecution(remote);
@@ -6424,6 +6425,9 @@ export class ApyxExecEngine {
           await this.finishProvisionalReorgNegation(archived.order, archived.position, archived.fullReason, signal);
         }
         return NO_COW_FILL;
+      }
+      if (fill.amount > 0n && fill.amount !== COW_INVALIDATED_FILLED_AMOUNT && isActiveProvisionalFill(local)) {
+        return await this.reconcileCowWithoutDetails(local, signal, '核对预成交订单的最终收付', fill);
       }
       if (!await this.verifyCowAmounts(local, fill, sold, bought, signal) || fill.walletEpoch !== this.walletEpoch || signal.aborted) return NO_COW_FILL;
       // RPC 在途时，另一条恢复路径可能已经记账、撤单或改变钱包。
@@ -6528,9 +6532,13 @@ export class ApyxExecEngine {
     try {
       const claimParams = { orderUid: current.orderUid, executedSellRaw, executedBuyRaw, updatedAt: this.now(), finalized: fill };
       if (current.side === 'buy_apx') {
-        const finalizedBuy = this.store.finalizeProvisionalBuyFill(claimParams);
+        if (!current.positionId) throw new Error('预对冲买单缺少关联持仓');
+        const finalizedBuy = await this.enqueuePositionWork(current.positionId, async () =>
+          fill.walletEpoch === this.walletEpoch && !signal.aborted ? this.store.finalizeProvisionalBuyFill(claimParams) : null);
         if (!finalizedBuy) return NO_COW_FILL;
-        if (!finalizedBuy.alreadyHedged) {
+        if (finalizedBuy.haltReason) {
+          await this.triggerHalt(finalizedBuy.haltReason);
+        } else if (finalizedBuy.position.status === 'hedging') {
           await this.hedgeOpenedPosition(finalizedBuy.order, finalizedBuy.position, finalizedBuy.deltaApxRaw, finalizedBuy.deltaUsdcRaw, signal);
         }
         return { isLiveFill: current.mode === 'live', buyUsdcRaw: finalizedBuy.deltaUsdcRaw, blockNumber: fill.number };
@@ -6555,7 +6563,7 @@ export class ApyxExecEngine {
     const afterGrace = Math.floor(this.now() / 1000) >= order.validTo + COW_EXPIRE_CHAIN_GRACE_SEC;
     const detail = `${reason}，主网 finalized 的 filledAmount=${fill.amount}`;
     const invalidated = fill.amount === COW_INVALIDATED_FILLED_AMOUNT;
-    // P1 #3：已落盘 2 确认预对冲数量的订单，即使 CoW OrderBook API 缺明细或故障，只要主网 finalized filledAmount 与 Trade 日志吻合，直接完成终局晋升
+    // 同一 FOK 可在重组后以不同盈余结算。最终收付由规范 Trade 决定，预确认数量仅用于核对原仓与已有对冲。
     if (
       !invalidated
       && fill.amount > 0n
@@ -6563,9 +6571,19 @@ export class ApyxExecEngine {
       && current.provisionalSellRaw != null
       && current.provisionalBuyRaw != null
     ) {
-      const sold = BigInt(current.provisionalSellRaw);
-      const bought = BigInt(current.provisionalBuyRaw);
-      if (!await this.verifyCowAmounts(current, fill, sold, bought, signal) || fill.walletEpoch !== this.walletEpoch || signal.aborted) {
+      let trade;
+      try {
+        if (!this.wallet) throw new Error('未配置主网 RPC');
+        const rpc = this.rpcForWallet(this.wallet, signal);
+        trade = await this.withCowProof(current.orderUid, 'trade', progress => readFinalizedCowTrade(rpc, fill, current, progress));
+      } catch (error) {
+        if (fill.walletEpoch === this.walletEpoch && !signal.aborted) this.notePendingCowOrder(current, `等待主网最终 Trade 日志核验：${sanitizeExecError(error)}`);
+        return NO_COW_FILL;
+      }
+      if (fill.walletEpoch !== this.walletEpoch || signal.aborted) return NO_COW_FILL;
+      const { sold, bought } = trade;
+      if (sold !== fill.amount || sold !== BigInt(current.sellAmountRaw) || bought <= 0n || bought < BigInt(current.buyAmountRaw)) {
+        await this.markCowAttention(current, `最终 Trade 卖出 ${sold}、买入 ${bought}，与 filledAmount=${fill.amount} 或签名 FOK 条款不一致`);
         return NO_COW_FILL;
       }
       const latest = this.store.getCowOrder(current.orderUid);
@@ -7068,54 +7086,6 @@ export class ApyxExecEngine {
         }
       }
 
-      // L100：在同一时间窗校验主网监控快照与 Binance STRC 盘口，计算与触发判定同源的保守定价锚与卖单底线
-      const latestCfg = this.configState.config;
-      const latestMaxStrcAgeMs = latestCfg.maxStrcStaleSec * 1000;
-      const snap = this.getMonitorSnapshot();
-      const nowMs = this.now();
-      const rpcAgeMs = snap.sources.rpc.at !== null ? nowMs - snap.sources.rpc.at : Infinity;
-      if (!snap.sources.rpc.ok || rpcAgeMs > latestCfg.maxRpcStaleSec * 1000) {
-        throw new ContractError(502, 'rpc_stale', '以太坊主网监控行情未就绪或已过期，拒绝盲目挂出退出卖单');
-      }
-      const strcLive = this.resolveFreshStrcPrice('live', snap, binanceBook, nowMs, latestMaxStrcAgeMs);
-      // 实盘非紧急退场无论是否休市均强制要求 Binance STRC 盘口新鲜，与买单门禁一致（L100）；urgent 强平跳过此限（L084）
-      if (!urgent && !strcLive.fresh) {
-        throw new ContractError(
-          502,
-          'anchor_unavailable',
-          'Binance STRCUSDT 实时盘口过期或不可用，按 fail-closed 暂停挂出非紧急退出卖单',
-        );
-      }
-      const anchor = this.computeAnchorForSnapshot(
-        snap,
-        strcLive.price,
-        latestCfg.minCappedCr,
-        nowMs,
-        strcLive.source === 'binance_connector',
-      );
-      const posCurveSell = curveSpotPriceForAsset(snap, posAsset, 'sell');
-      const targetRatio = exitTargetRatioOverride ?? latestCfg.exitTargetRatio;
-      const pricing = computeExitSellPricing({
-        curveSellPrice: posCurveSell,
-        urgent,
-        exitTargetRatio: targetRatio,
-        exitDiscountBps: latestCfg.exitDiscountBps,
-        anchor,
-        fallbackAnchorCr: pos.anchorCrAtEntry,
-        baseAsset: posAsset,
-        apyVaultRate: snap.protocol.apyVaultRate ?? pos.entryVaultRate ?? null,
-      });
-      if (!pricing.ok) {
-        throw new ContractError(502, pricing.code, pricing.reason);
-      }
-      const liveApyRate = isApyPos ? validSaneVaultRate(snap.protocol.apyVaultRate ?? pos.entryVaultRate ?? null) : null;
-      const navAnchor = isApyPos
-        ? (liveApyRate !== null ? computeApyFullNavUsd(anchor.anchorCr!, liveApyRate) : null)
-        : anchor.anchorCr!;
-      if (!urgent && pos.status === 'hedged' && (!navAnchor || (posCurveSell! / navAnchor) < targetRatio)) {
-        return;
-      }
-
       const apxBal = BigInt(isApyPos ? (walletState.onchain.apyBalanceRaw ?? '0') : walletState.onchain.apxBalanceRaw);
       const apxAllow = BigInt(isApyPos ? (walletState.onchain.apyAllowanceRaw ?? '0') : walletState.onchain.apxAllowanceRaw);
       const remainingAfterRecheck = BigInt(pos.apxQtyRaw) - BigInt(pos.apxSoldRaw);
@@ -7190,6 +7160,62 @@ export class ApyxExecEngine {
       }
       const remAfterQuote = BigInt(posAfterQuote.apxQtyRaw) - BigInt(posAfterQuote.apxSoldRaw);
       if (remAfterQuote < actualSell) return;
+
+      if (this.onchainWallet !== walletState.onchain || this.onchainVault !== walletState.vault || this.onchainWalletError !== null) {
+        throw new ContractError(409, 'wallet_changed', '获取 CoW 退出报价期间链上钱包或金库状态已更新，请按最新余额和授权重试');
+      }
+      if (walletState.vault && this.wallet.mode === 'vault') {
+        const issue = vaultSigningError(walletState.vault, walletExpectedOwner(this.wallet), walletState.onchain,
+          this.now(), this.getVaultReadHistory(this.wallet)?.height ?? 0);
+        if (issue) throw issue;
+      }
+      // L100：在同一时间窗校验主网监控快照与 Binance STRC 盘口，计算与触发判定同源的保守定价锚与卖单底线
+      const latestCfg = this.configState.config;
+      const latestMaxStrcAgeMs = latestCfg.maxStrcStaleSec * 1000;
+      const snap = this.getMonitorSnapshot();
+      const nowMs = this.now();
+      const rpcAgeMs = snap.sources.rpc.at !== null ? nowMs - snap.sources.rpc.at : Infinity;
+      if (!snap.sources.rpc.ok || rpcAgeMs > latestCfg.maxRpcStaleSec * 1000) {
+        throw new ContractError(502, 'rpc_stale', '以太坊主网监控行情未就绪或已过期，拒绝盲目挂出退出卖单');
+      }
+      const strcLive = this.resolveFreshStrcPrice('live', snap, binanceBook, nowMs, latestMaxStrcAgeMs);
+      // 实盘非紧急退场无论是否休市均强制要求 Binance STRC 盘口新鲜，与买单门禁一致（L100）；urgent 强平跳过此限（L084）
+      if (!urgent && !strcLive.fresh) {
+        throw new ContractError(
+          502,
+          'anchor_unavailable',
+          'Binance STRCUSDT 实时盘口过期或不可用，按 fail-closed 暂停挂出非紧急退出卖单',
+        );
+      }
+      const anchor = this.computeAnchorForSnapshot(
+        snap,
+        strcLive.price,
+        latestCfg.minCappedCr,
+        nowMs,
+        strcLive.source === 'binance_connector',
+      );
+      const posCurveSell = curveSpotPriceForAsset(snap, posAsset, 'sell');
+      const targetRatio = exitTargetRatioOverride ?? latestCfg.exitTargetRatio;
+      const pricing = computeExitSellPricing({
+        curveSellPrice: posCurveSell,
+        urgent,
+        exitTargetRatio: targetRatio,
+        exitDiscountBps: latestCfg.exitDiscountBps,
+        anchor,
+        fallbackAnchorCr: posAfterQuote.anchorCrAtEntry,
+        baseAsset: posAsset,
+        apyVaultRate: snap.protocol.apyVaultRate ?? posAfterQuote.entryVaultRate ?? null,
+      });
+      if (!pricing.ok) {
+        throw new ContractError(502, pricing.code, pricing.reason);
+      }
+      const liveApyRate = isApyPos ? validSaneVaultRate(snap.protocol.apyVaultRate ?? posAfterQuote.entryVaultRate ?? null) : null;
+      const navAnchor = isApyPos
+        ? (liveApyRate !== null ? computeApyFullNavUsd(anchor.anchorCr!, liveApyRate) : null)
+        : anchor.anchorCr!;
+      if (!urgent && posAfterQuote.status === 'hedged' && (!navAnchor || (posCurveSell! / navAnchor) < targetRatio)) {
+        return;
+      }
 
       let finalSellLimitPrice = pricing.sellLimitPrice;
       const quoteMaxBound = isApyPos ? 3.5 : 1.05;
@@ -7295,7 +7321,7 @@ export class ApyxExecEngine {
         throw new ContractError(409, 'cow_sign_rejected', `CoW 退出卖单签名被拒：${sanitizeExecError(err)}`);
       }
 
-      const prevStatus = pos.status;
+      const prevStatus = posAfterQuote.status;
       const rec: ApyxCowOrderRecord = {
         orderUid: signed.orderUid,
         mode: 'live',
@@ -7330,7 +7356,7 @@ export class ApyxExecEngine {
       };
       const prepared = this.store.tx(() => {
         if (!this.store.insertCowOrder(rec)) return false;
-        this.store.updatePosition({ ...pos!, status: 'unwinding', updatedAt: nowMs });
+        this.store.updatePosition({ ...posAfterQuote, status: 'unwinding', updatedAt: nowMs });
         return true;
       });
       if (!prepared) {

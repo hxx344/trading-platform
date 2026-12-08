@@ -12,15 +12,17 @@ import {
 import {
   DEFAULT_FLASH_LOOP_GUARD_DRAFT, validateFlashLoopGuardDraft, type FlashLoopGuardDraft,
 } from './apyx-flash-loop-form.ts';
+import { readFlashLoopBinding } from './apyx-flash-loop-binding.ts';
+import { readVaultBinding } from './apyx-vault-binding.ts';
 import { useBrowserWalletSession, type ApyxNotice } from './apyx-vault-shared.tsx';
 import {
   LOOP_DEPLOY_ROUTERS, VAULT_ARTIFACT_MAX_BYTES, VAULT_DEPLOY_CONTRACT_NAME,
-  buildCowDeployPlan, buildDeployedProfile, buildLoopDeployPlan, checkDeployedCode, clearPendingVaultDeploy,
-  parseVaultArtifact, predictDeployAddress, readPendingVaultDeploy, savePendingVaultDeploy, stripPlanData,
+  buildCowDeployPlan, buildDeployedProfile, buildLoopDeployPlan, clearPendingVaultDeploy,
+  parseVaultArtifact, predictDeployAddress, probeVaultDeploy, readPendingVaultDeploy, savePendingVaultDeploy, stripPlanData,
   type LoopDeployRouterId, type PendingVaultDeploy, type VaultArtifact, type VaultDeployKind, type VaultDeployPlan,
 } from './apyx-vault-deploy.ts';
 import {
-  chainIdLabel, fetchBrowserTxReceiptOnce, formatBrowserWalletError, readBrowserCode, readBrowserPendingNonce,
+  chainIdLabel, fetchBrowserTxReceiptOnce, formatBrowserWalletError, readBrowserCode, readBrowserLatestNonce, readBrowserPendingNonce,
   readBrowserTxSenderNonce, sendBrowserDeployTx, switchToEthereumMainnet, type Eip1193Provider,
 } from './eth-browser-wallet.ts';
 import { Callout } from './StateViews.tsx';
@@ -41,6 +43,8 @@ export interface ApyxVaultDeployPanelProps {
   /** 下方绑定表单里已填的 Operator 私钥（只在本机内存推导地址，不保存、不发送）。 */
   operatorPrivateKey: string;
   disabled?: boolean;
+  /** 两个模块已知的 Operator 地址（服务端状态里的 Operator 等），部署时一律拒绝作发送方或 Owner（L207）。 */
+  knownOperators?: readonly (string | null | undefined)[];
   onDeployed: (result: DeployedVaultResult) => void;
 }
 
@@ -50,6 +54,21 @@ function operatorFromKey(key: string): string | null {
   const clean = key.trim();
   if (!/^(0x)?[0-9a-fA-F]{64}$/.test(clean)) return null;
   try { return computeAddress(clean.startsWith('0x') ? clean : `0x${clean}`).toLowerCase(); } catch { return null; }
+}
+
+function isUserRejection(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const err = error as { code?: unknown; message?: unknown };
+  return Number(err.code) === 4001 || (typeof err.message === 'string' && /user rejected|user denied|rejected the request/i.test(err.message));
+}
+
+/** 本机绑定记录里两个模块的 Operator（本机 pin 可信）与父组件传入的已知 Operator。 */
+function collectKnownOperators(extra: readonly (string | null | undefined)[]): { cow: string[]; loop: string[]; all: string[] } {
+  const norm = (v: unknown) => (typeof v === 'string' && /^0x[0-9a-fA-F]{40}$/.test(v.trim()) && !/^0x0{40}$/.test(v.trim()) ? v.trim().toLowerCase() : null);
+  const cow = [norm(readVaultBinding()?.operator)].filter((v): v is string => v !== null);
+  const loop = [norm(readFlashLoopBinding()?.operator)].filter((v): v is string => v !== null);
+  const all = [...new Set([...cow, ...loop, ...extra.map(norm).filter((v): v is string => v !== null)])];
+  return { cow, loop, all };
 }
 
 function resultFromPlan(plan: PendingVaultDeploy['plan'], vaultAddress: string, expectedCodeHash: string): DeployedVaultResult {
@@ -82,7 +101,7 @@ export function ApyxVaultDeployGuide({ kind }: { kind: VaultDeployKind }) {
   </details>;
 }
 
-export default function ApyxVaultDeployPanel({ kind, operatorPrivateKey, disabled = false, onDeployed }: ApyxVaultDeployPanelProps) {
+export default function ApyxVaultDeployPanel({ kind, operatorPrivateKey, disabled = false, knownOperators = [], onDeployed }: ApyxVaultDeployPanelProps) {
   const dialog = useDialogGuard();
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
@@ -178,12 +197,13 @@ export default function ApyxVaultDeployPanel({ kind, operatorPrivateKey, disable
     await switchToEthereumMainnet(provider);
   };
 
-  const finishWithCode = (record: PendingVaultDeploy, address: string, verdict: 'match' | 'empty' | 'mismatch'): boolean => {
-    if (verdict === 'mismatch') {
-      setNotice({ tone: 'error', text: `地址 ${address} 上的代码与编译产物指纹不一致，已停止自动填表。请到 Etherscan 核对后再清除这条部署记录。` });
-      return true;
-    }
-    if (verdict === 'empty') return false;
+  const persistRecord = (record: PendingVaultDeploy) => {
+    savePendingVaultDeploy(record);
+    setPending(record);
+  };
+
+  const finishDeployed = (record: PendingVaultDeploy) => {
+    const address = record.predictedAddress;
     const result = resultFromPlan(record.plan, address, record.expectedCodeHash);
     const profile = buildDeployedProfile(record.plan, address, record.expectedCodeHash);
     clearPendingVaultDeploy(kind);
@@ -191,32 +211,56 @@ export default function ApyxVaultDeployPanel({ kind, operatorPrivateKey, disable
     setDeployed({ result, profile });
     onDeployed(result);
     setNotice({ tone: 'info', text: `部署成功：${KIND_LABEL[kind]}地址 ${address}，链上代码指纹已核对。下方绑定表单已自动填好，请核对 Operator 私钥后点绑定。` });
-    return true;
   };
 
-  const checkPending = async (record: PendingVaultDeploy, provider: Eip1193Provider, waitMs: number) => {
+  /** 轮询核对在途部署；只有链上确定的结果才进入终态，读不到一律视为「仍在等待」（L039/L092/L093）。 */
+  const checkPending = async (initial: PendingVaultDeploy, provider: Eip1193Provider, waitMs: number) => {
+    let record = initial;
+    let nonceConsumedOnce = false;
     const deadline = Date.now() + waitMs;
     for (;;) {
-      const receipt = await fetchBrowserTxReceiptOnce(provider, record.txHash).catch(() => null);
-      if (receipt?.status === 'reverted') {
+      const probe = await probeVaultDeploy(record, {
+        receipt: txHash => fetchBrowserTxReceiptOnce(provider, txHash),
+        txSenderNonce: txHash => readBrowserTxSenderNonce(provider, txHash),
+        code: address => readBrowserCode(provider, address),
+        latestNonce: address => readBrowserLatestNonce(provider, address),
+      });
+      if (!dialog.isAlive()) return;
+      if (probe.kind === 'deployed') { finishDeployed(probe.record); return; }
+      if (probe.kind === 'reverted') {
         setNotice({ tone: 'error', text: '部署交易在链上执行失败（reverted），参数可能不满足合约约束。请清除记录后核对参数重试。' });
         return;
       }
-      if (receipt?.status === 'confirmed') {
-        if (!receipt.contractAddress || receipt.contractAddress !== record.predictedAddress) {
-          setNotice({ tone: 'error', text: `回执中的合约地址（${receipt.contractAddress ?? '空'}）与按 nonce 预测的地址不一致，已停止自动填表。` });
+      if (probe.kind === 'address-mismatch') {
+        setNotice({ tone: 'error', text: `回执中的合约地址（${probe.contractAddress ?? '空'}）与冷钱包这笔交易的 nonce 推算结果不一致，已停止自动填表。请到 Etherscan 核对后再清除这条部署记录。` });
+        return;
+      }
+      if (probe.record !== record) { record = probe.record; persistRecord(record); }
+      if (probe.kind === 'code-mismatch') {
+        setNotice({ tone: 'error', text: `地址 ${record.predictedAddress} 上的代码与编译产物指纹不一致，已停止自动填表。请到 Etherscan 核对后再清除这条部署记录。` });
+        return;
+      }
+      if (probe.kind === 'nonce-consumed') {
+        if (nonceConsumedOnce) {
+          setNotice({
+            tone: 'error',
+            text: `冷钱包 nonce ${record.nonce} 已被其他交易占用，预测地址上没有合约：部署没有发生（可能在钱包里被取消，或钱包改用了别的 nonce）。请到 Etherscan 查看冷钱包 ${record.from} 的交易，确认没有新合约后再清除记录、重新部署。`,
+          });
           return;
         }
-        const code = await readBrowserCode(provider, record.predictedAddress);
-        if (finishWithCode(record, record.predictedAddress, checkDeployedCode(code, record.expectedCodeHash))) return;
+        // 隔一轮复读仍如此才判终态，排除节点读数不一致
+        nonceConsumedOnce = true;
       } else {
-        // 交易可能已被钱包加速替换：按 (from, nonce) 预测地址直接查代码
-        const code = await readBrowserCode(provider, record.predictedAddress).catch(() => '0x');
-        if (finishWithCode(record, record.predictedAddress, checkDeployedCode(code, record.expectedCodeHash))) return;
-      }
-      if (Date.now() >= deadline) {
-        setNotice({ tone: 'warning', text: '部署交易尚未确认，可能仍在打包。稍后点「核对部署结果」，或到 Etherscan 查看。' });
-        return;
+        nonceConsumedOnce = false;
+        if (Date.now() >= deadline) {
+          setNotice({
+            tone: 'warning',
+            text: record.txHash
+              ? '部署交易尚未确认，可能仍在打包。稍后点「核对部署结果」，或到 Etherscan 查看。'
+              : '钱包没有返回交易哈希，部署结果未知。请勿重复部署：先在钱包里查看是否已发出，稍后点「核对部署结果」。',
+          });
+          return;
+        }
       }
       await new Promise(resolve => window.setTimeout(resolve, 4_000));
       if (!dialog.isAlive()) return;
@@ -225,47 +269,75 @@ export default function ApyxVaultDeployPanel({ kind, operatorPrivateKey, disable
 
   const handleDeploy = async () => {
     if (busyRef.current || !activeWallet) return;
+    const existing = readPendingVaultDeploy(kind);
+    if (pending || existing) {
+      if (existing) setPending(existing);
+      setNotice({ tone: 'error', text: '已有一笔部署待核对，请先核对结果或确认未发生后清除记录，避免重复部署。' });
+      return;
+    }
     const built = buildPlan();
     if (!built.ok) { setNotice({ tone: 'error', text: built.error }); return; }
     const plan = built.plan;
+    const known = collectKnownOperators(knownOperators);
+    const otherModuleOperators = kind === 'cow' ? known.loop : known.cow;
+    if (known.all.includes(plan.owner)) { setNotice({ tone: 'error', text: 'Owner 不能是平台已知的 Operator 热钱包地址' }); return; }
+    if (otherModuleOperators.includes(plan.operator)) {
+      setNotice({ tone: 'error', text: `Operator 与${kind === 'cow' ? '循环贷金库' : 'CoW 金库'}已绑定的 Operator 相同，两个金库必须使用不同的 Operator` });
+      return;
+    }
     setBusySync('deploy');
     setNotice(null);
+    const intentBox: { record: PendingVaultDeploy | null } = { record: null };
     try {
       const provider = activeWallet.provider;
       await ensureMainnet(provider);
       const accounts = await provider.request({ method: 'eth_requestAccounts' });
       const from = Array.isArray(accounts) && typeof accounts[0] === 'string' ? accounts[0].toLowerCase() : '';
       if (!from) throw new Error('浏览器钱包未返回账号');
-      if (from === plan.operator) throw new Error('冷热分权拦截：当前钱包地址就是 Operator，请切换到冷钱包');
+      if (from === plan.operator || known.all.includes(from)) throw new Error('冷热分权拦截：当前钱包地址是 Operator 热钱包，请切换到冷钱包');
       const nonceGuess = await readBrowserPendingNonce(provider, from);
       const ok = await dialog.confirm(
         `用冷钱包 ${shortHex(from, 8, 6)} 部署 ${KIND_LABEL[kind]}？\n\nOwner：${plan.owner}\nOperator：${plan.operator}\n预测地址：${predictDeployAddress(from, nonceGuess)}\n\n${built.summary}\n\n部署后 Owner、Operator 可由冷钱包修改，护栏也可在 Owner 操作台调整。Gas 由冷钱包支付。`,
         { title: `部署 ${KIND_LABEL[kind]}`, confirmLabel: '用冷钱包部署' },
       );
       if (!ok) return;
-      const sent = await sendBrowserDeployTx(provider, { expectedFrom: from, rejectFrom: [plan.operator], data: plan.data });
+      if (readPendingVaultDeploy(kind)) throw new Error('已有一笔部署待核对（可能在另一个标签页发出），已停止发送');
+      const sent = await sendBrowserDeployTx(provider, {
+        expectedFrom: from,
+        rejectFrom: [plan.operator, ...known.all],
+        data: plan.data,
+        // 本地校验全部通过、调用 eth_sendTransaction 之前先落意图记录：之后任何异常都按「结果未知」处理，不提示重试
+        onBeforeSend: sender => {
+          const record: PendingVaultDeploy = {
+            kind, txHash: null, from: sender, nonce: nonceGuess, predictedAddress: predictDeployAddress(sender, nonceGuess),
+            expectedCodeHash: artifact!.runtimeCodeHash, startedAt: Date.now(), plan: stripPlanData(plan),
+          };
+          intentBox.record = record;
+          persistRecord(record);
+        },
+      });
+      const base = intentBox.record;
+      if (!base) throw new Error('内部错误：缺少部署意图记录');
       let nonce = nonceGuess;
       for (let i = 0; i < 5; i += 1) {
         const tx = await readBrowserTxSenderNonce(provider, sent.txHash).catch(() => null);
         if (tx && tx.from === sent.from) { nonce = tx.nonce; break; }
         await new Promise(resolve => window.setTimeout(resolve, 1_000));
       }
-      const record: PendingVaultDeploy = {
-        kind,
-        txHash: sent.txHash,
-        from: sent.from,
-        nonce,
-        predictedAddress: predictDeployAddress(sent.from, nonce),
-        expectedCodeHash: artifact!.runtimeCodeHash,
-        startedAt: Date.now(),
-        plan: stripPlanData(plan),
-      };
-      savePendingVaultDeploy(record);
-      setPending(record);
+      const record: PendingVaultDeploy = { ...base, txHash: sent.txHash, from: sent.from, nonce, predictedAddress: predictDeployAddress(sent.from, nonce) };
+      persistRecord(record);
       setNotice({ tone: 'info', text: '部署交易已发出，正在等待上链确认…' });
       await checkPending(record, provider, 180_000);
     } catch (error) {
-      setNotice({ tone: 'error', text: formatBrowserWalletError(error, '部署失败') });
+      if (intentBox.record && isUserRejection(error)) {
+        clearPendingVaultDeploy(kind);
+        setPending(null);
+        setNotice({ tone: 'error', text: formatBrowserWalletError(error, '部署失败') });
+      } else if (intentBox.record) {
+        setNotice({ tone: 'warning', text: `${formatBrowserWalletError(error, '钱包没有返回结果')}。部署交易可能已经发出，请勿重复部署：稍后点「核对部署结果」，或到 Etherscan 查看冷钱包的交易。` });
+      } else {
+        setNotice({ tone: 'error', text: formatBrowserWalletError(error, '部署失败') });
+      }
     } finally {
       setBusySync(null);
     }
@@ -316,7 +388,7 @@ export default function ApyxVaultDeployPanel({ kind, operatorPrivateKey, disable
       {pending ? (
         <Callout tone="info">
           <div className="apyx-stack">
-            <span>有一笔 {KIND_LABEL[kind]} 部署交易待核对：<a href={etherscanTxUrl(pending.txHash)} target="_blank" rel="noreferrer noopener" className="apyx-link">{shortHex(pending.txHash, 10, 6)} <ExternalLink size={12} aria-hidden="true" /></a>，预测地址 <code>{pending.predictedAddress}</code></span>
+            <span>有一笔 {KIND_LABEL[kind]} 部署交易待核对：{pending.txHash ? <a href={etherscanTxUrl(pending.txHash)} target="_blank" rel="noreferrer noopener" className="apyx-link">{shortHex(pending.txHash, 10, 6)} <ExternalLink size={12} aria-hidden="true" /></a> : <>钱包未返回哈希（冷钱包 <code>{pending.from}</code>，nonce {pending.nonce}）</>}，预测地址 <code>{pending.predictedAddress}</code>。核对完成或确认未发生前不能再次部署。</span>
             <div className="apyx-btn-row">
               <button type="button" className="button secondary" disabled={locked || !activeWallet} onClick={() => void handleRecheck()}>
                 {busy === 'recheck' ? <LoaderCircle size={14} className="spin" aria-hidden="true" /> : null}核对部署结果
@@ -424,13 +496,13 @@ export default function ApyxVaultDeployPanel({ kind, operatorPrivateKey, disable
           <label className="apyx-check"><input type="checkbox" checked={loopGuard.allowOperatorDeLoop} onChange={e => setLoopGuard(prev => ({ ...prev, allowOperatorDeLoop: e.target.checked }))} /> 允许热钱包平仓</label>
         </>}
       </div>
-      <p className="apyx-ref-foot">协议、代币与市场地址都取平台内置的主网常量，不可修改。部署后护栏可在 Owner 操作台调整。</p>
+      <p className="apyx-ref-foot">协议、代币与市场地址都取平台内置的主网常量，不可修改。{kind === 'loop' ? '价格护栏请对照当前预言机价格核对后再部署。' : ''}部署后护栏可在 Owner 操作台调整。</p>
 
       <div className="apyx-btn-row">
-        <button type="button" className="button primary" disabled={locked || !artifact || !walletConn} onClick={() => void handleDeploy()}>
+        <button type="button" className="button primary" disabled={locked || !artifact || !walletConn || pending !== null} onClick={() => void handleDeploy()}>
           {busy === 'deploy' ? <LoaderCircle size={14} className="spin" aria-hidden="true" /> : <Rocket size={14} aria-hidden="true" />} 用冷钱包部署
         </button>
-        {!artifact ? <span className="apyx-ref-foot">先选择编译产物</span> : !walletConn ? <span className="apyx-ref-foot">先连接冷钱包</span> : null}
+        {pending ? <span className="apyx-ref-foot">先处理上方待核对的部署</span> : !artifact ? <span className="apyx-ref-foot">先选择编译产物</span> : !walletConn ? <span className="apyx-ref-foot">先连接冷钱包</span> : null}
       </div>
     </div>
   </details>;

@@ -711,14 +711,14 @@ EOA 以热钱包、Vault 以金库作为订单所有者和收款人。单笔查�
 1. 两处「绑定金库」卡片新增可折叠的「一键部署新金库」面板与「部署与绑定指南」：
    - **选择编译产物**：用户在页面选择私有仓 `artifacts/<合约>.json`。文件只在浏览器内存解析，不上传服务器、不写本地存储、不进公开仓。
    - **产物校验（fail-closed）**：`name` 与当前页签一致；`creation`、`runtime` 为合法十六进制；`immutables` 为空；`keccak256(runtime) === runtimeCodeHash`；`creation` 内含完整 `runtime`（无 immutable 时运行码逐字节嵌在创建码里）；构造函数参数类型与平台期望一致（CoW v3 为 14 参、循环贷为 6 参，含内层元组类型）；文件上限 512 KB。
-   - **连接冷钱包**：Owner 默认取当前连接的冷钱包地址，可改为 Safe 等其他地址；Operator 填地址，或在下方绑定表单已填 Operator 私钥时自动推导；Owner 与 Operator 不得相同，Operator 不得为零地址，冷钱包不得等于 Operator。
+   - **连接冷钱包**：Owner 默认取当前连接的冷钱包地址，可改为 Safe 等其他地址；Operator 填地址，或在下方绑定表单已填 Operator 私钥时自动推导；Owner 与 Operator 不得相同，Operator 不得为零地址，冷钱包不得等于 Operator。另外，本机两个模块绑定记录里的 Operator 与服务端状态里的 Operator 一律不得作发送方或 Owner；Operator 不得与另一个模块已绑定的 Operator 相同（L207）。
    - **参数**：
      - CoW 金库：报价币 USDC、主标的 apxUSD、协议地址（CoW Settlement、Relayer、域分隔符）全部取平台常量，不可编辑；「启用 Kyber DSLO 通道」与「启用 apyUSD 副标的」默认开启（平台 v3 核验要求的取值）；EIP-712 `domainName` 与 `domainVersion` 可编辑，默认 `Vault` 与 `1`；静态护栏复用 `validateVaultGuardDraft` 的 v3 规则，默认值同 `DEFAULT_VAULT_V3_GUARD_DRAFT`。
      - 循环贷金库：Morpho 市场从平台白名单 `FLASH_LOOP_MARKETS` 二选一（apyUSD/USDC 或 apyUSD/apxUSD）；初始路由默认勾选 ParaSwap V6.2 与 Pendle V4，CurveRouterNg 可选；11 项护栏复用 `validateFlashLoopGuardDraft`，默认值同 `DEFAULT_FLASH_LOOP_GUARD_DRAFT`。
      - 此外沿用私有仓 `deploy-tool.ts` 的地址互斥规则：协议地址、代币、Owner 与 Operator 互不重合。
    - **发送创建交易**：用产物 ABI `encodeDeploy` 拼参数后，经浏览器钱包发 `eth_sendTransaction`，交易不带 `to` 字段、`value = 0`。发送前实时重读 `eth_chainId === 0x1` 与当前账号；冷钱包付 Gas。服务端全程不参与，也不接触冷钱包。
-   - **在途记录与恢复**：发送前先读 `eth_getTransactionCount(from, 'pending')` 得到 nonce，预测地址 `getCreateAddress(from, nonce)`。拿到哈希后，把 `{kind, txHash, from, nonce, predictedAddress, expectedCodeHash, 公开部署参数}` 存入 `localStorage`（不含私钥，24 小时过期）。刷新页面或钱包加速替换交易后，按预测地址查 `eth_getCode` 也能找回结果。
-   - **上链核验**：回执 `status = 1` 且 `contractAddress` 等于预测地址；再经钱包节点读 `eth_getCode`，核对 `keccak256(code) === runtimeCodeHash`。任一不符都不填表，并给出明确提示。
+   - **在途记录与恢复**：发送前先读 `eth_getTransactionCount(from, 'pending')` 得到 nonce，预测地址 `getCreateAddress(from, nonce)`。本地校验全部通过、调用 `eth_sendTransaction` **之前**先把意图记录 `{kind, txHash: null, from, nonce, predictedAddress, expectedCodeHash, 公开部署参数}` 存入 `localStorage`（不含私钥）。拿到哈希后补全 `txHash`，再按链上交易的 nonce 修正预测地址。钱包明确拒签（4001）时删除记录；其余异常（超时、断连、刷新）一律保留记录，提示「结果未知，勿重复部署」（L092）。记录存在期间不能再次部署（含另一标签页），记录只由用户手动清除，不按时间静默删除。刷新页面、钱包加速替换交易或只有意图记录时，都按预测地址查 `eth_getCode` 找回结果。
+   - **上链核验**（`probeVaultDeploy`，纯判定、可测）：回执 `status = 1` 时，`contractAddress` 须等于预测地址；不等时用 `eth_getTransactionByHash` 读回链上 nonce 重算，仍不等才判地址不一致。再经钱包节点读 `eth_getCode`，核对 `keccak256(code) === runtimeCodeHash`。任一不符都不填表，并给出明确提示。预测地址无代码且 `eth_getTransactionCount(from, 'latest')` 已越过记录的 nonce，隔一轮复读仍如此，才判「nonce 已被其他交易占用，部署没有发生」终态，提示到 Etherscan 核对后清除。任何读取失败都只当「仍在等待」，不当成「没有」（L093）。
    - **完成**：自动把金库地址、Owner、代码指纹（CoW 另含域名与版本、循环贷另含 marketId）填入下方原有绑定表单，并提供 `profile.json` 下载。该文件与私有仓 `buildCowProfile` / `buildMorphoProfile` 输出同构，可被 `parseVaultProfileJson` / `parseFlashLoopProfileJson` 解析。用户随后填 Operator 私钥，点原有「核验链上状态并绑定金库」完成绑定，服务端照旧做全部链上核验。
 2. **指南**写成同一份内容：一个冷钱包当 Owner，两把独立的 Operator 热钱包；先部署 CoW 金库再部署循环贷金库（顺序无关）；各自绑定；绑定后在 Owner 操作台授权或入金；最后为 Operator 准备 Gas。
 
@@ -738,9 +738,10 @@ EOA 以热钱包、Vault 以金库作为订单所有者和收款人。单笔查�
 ### 14.4 失败边界与回滚
 
 - 产物被篡改或版本不符时，在发送前拒绝。即使绕过前端，上链后的代码指纹核对与服务端绑定核验（`protocolMatches`、`pairMatches`、`kyberProtocolMatches`、`secondaryBaseMatches`、市场参数）仍会拒绝绑定。部署失败最坏只损失一笔冷钱包 Gas，不影响已绑定的金库与引擎。
-- 钱包拒签、断网、超时：在途记录保留，页面重开后可「继续核对」，也可手动清除。交易被替换或取消时，按预测地址查不到代码，提示用户到 Etherscan 核对后清除。
+- 钱包拒签：删除意图记录，可直接重试。断网、超时、刷新：在途或意图记录保留，部署按钮锁定，页面重开后点「核对部署结果」，确认未发生后才可手动清除。交易被加速替换时按预测地址找回；被取消（同 nonce 被其他交易占用）时给出「部署没有发生」终态。
 - 公开仓零字节码边界不变：页面与发布包不嵌入任何创建码或运行码，产物由用户在本机选取，只在内存中使用。
-- 回滚：纯前端改动，没有任何数据或格式迁移，直接 `sudo bash install.sh --version v0.217.0` 即可。已部署的金库照常可用 `profile.json` 或手填方式绑定。
+- 回滚：前端改动加一条服务端阻断项提示文字（`flash-loop-engine.ts`），没有任何数据或格式迁移，直接 `sudo bash install.sh --version v0.217.0` 即可。已部署的金库照常可用 `profile.json` 或手填方式绑定。浏览器里残留的 `tp:apyx:vault-deploy:v1:*` 记录旧版不读取，无害。
+- 审查记录：[docs/reviews/2026-12-08-apyx-vault-deploy.md](reviews/2026-12-08-apyx-vault-deploy.md)。
 
 ### 14.5 明确不做
 

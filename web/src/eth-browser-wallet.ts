@@ -457,9 +457,18 @@ export async function sendBrowserTx(
 
 /** 读取账户在 pending 视图下的下一个 nonce（部署前用于预测 CREATE 地址）。 */
 export async function readBrowserPendingNonce(provider: Eip1193Provider, address: string): Promise<number> {
+  return readBrowserNonce(provider, address, 'pending');
+}
+
+/** 已上链（latest）的 nonce：大于某笔交易的 nonce 即说明该 nonce 已被某笔交易占用。 */
+export async function readBrowserLatestNonce(provider: Eip1193Provider, address: string): Promise<number> {
+  return readBrowserNonce(provider, address, 'latest');
+}
+
+async function readBrowserNonce(provider: Eip1193Provider, address: string, tag: 'pending' | 'latest'): Promise<number> {
   const target = normalizedApyxAddress(address);
   if (!target) throw new Error('地址格式无效');
-  const raw = await provider.request({ method: 'eth_getTransactionCount', params: [target, 'pending'] });
+  const raw = await provider.request({ method: 'eth_getTransactionCount', params: [target, tag] });
   if (typeof raw !== 'string' || !/^0x[0-9a-f]+$/i.test(raw)) throw new Error('钱包节点返回的 nonce 格式无效');
   const nonce = Number(BigInt(raw));
   if (!Number.isSafeInteger(nonce)) throw new Error('钱包节点返回的 nonce 超出范围');
@@ -487,10 +496,13 @@ export async function sendBrowserDeployTx(
     expectedFrom: string;
     rejectFrom?: readonly (string | null | undefined)[];
     data: string;
+    /** 全部本地校验通过、即将调用 eth_sendTransaction 前回调（用于先落「意图记录」，结果未知时不重发）。 */
+    onBeforeSend?: (from: string) => void;
   },
 ): Promise<{ txHash: string; from: string }> {
   const activeLower = await assertBrowserSender(provider, params.expectedFrom, params.rejectFrom);
   assertCalldataHex(params.data);
+  params.onBeforeSend?.(activeLower);
   const txHash = await requestBrowserTxHash(provider, {
     from: activeLower,
     data: params.data,

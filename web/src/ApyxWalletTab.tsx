@@ -448,7 +448,7 @@ export function ApyxWalletTab({ state, liveError = null, onRefresh, onExpired }:
               还没有金库时，用下方「一键部署」以冷钱包直接部署，完成后会自动填好绑定表单；已有金库就导入 <code>profile.json</code>，核对冷钱包 Owner 后填入 Operator 私钥即可绑定。
             </Callout>
             <Suspense fallback={null}>
-              <ApyxVaultDeployPanel kind="cow" operatorPrivateKey={operatorPrivateKey} disabled={busy} onDeployed={applyDeployedVault} />
+              <ApyxVaultDeployPanel kind="cow" operatorPrivateKey={operatorPrivateKey} disabled={busy} knownOperators={[w.operatorAddress]} onDeployed={applyDeployedVault} />
               <ApyxVaultDeployGuide kind="cow" />
             </Suspense>
 

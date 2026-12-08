@@ -2201,13 +2201,11 @@ export class ApyxExecEngine {
       if (this.closed || (this.mode === 'live' && this.status === 'running')) {
         throw new ContractError(409, 'live_running', '实盘运行中禁止更换热钱包，请先停止实盘');
       }
-      if (before && candidate) {
-        // 另一模块可能在本次 RPC 核验期间认领了同一把新钥。
-        parseApyxWalletSetup(candidate, this.otherWallets());
-      } else if (this.wallet) {
+      if (!before && this.wallet) {
         throw new ContractError(409, 'wallet_exists', '已录入热钱包，如需更换请先移除当前热钱包');
       }
-
+      // 首次绑定和换钥均可能与另一模块的链上核验并发，落盘前再次检查地址归属。
+      parseApyxWalletSetup(parsed.wallet, this.otherWallets());
       writeApyxWallet(this.dataDir, parsed.wallet);
       if (parsed.wallet.mode === 'vault' && preOnchainWallet && preOnchainVault && preHeadCurrent) {
         const usable = !preOnchainVault.error

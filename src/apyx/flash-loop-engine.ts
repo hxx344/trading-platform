@@ -11097,9 +11097,7 @@ export class ApyxFlashLoopEngine {
         throw new ContractError(502, 'rpc_incomplete', preOnchain.error);
       }
 
-      if (before && candidate) {
-        parseFlashLoopWalletSetup(candidate, this.otherWallets());
-      }
+      parseFlashLoopWalletSetup(parsed.wallet, this.otherWallets());
       writeFlashLoopWallet(this.dataDir, parsed.wallet);
       if (rotate) this.receiptSearches.clear();
       const boundAt = this.now();

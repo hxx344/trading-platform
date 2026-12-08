@@ -39,6 +39,7 @@ import {
   signVaultCowOrder,
 } from '../src/apyx/cow-eip712.ts';
 import { createCowClient, CowApiError, type CowClient, type CowRemoteOrder } from '../src/apyx/cow-client.ts';
+import { ApyxFlashLoopEngine } from '../src/apyx/flash-loop-engine.ts';
 import {
   ApyxExecEngine,
   computeBuyLadderBudget,
@@ -108,6 +109,8 @@ import { createHarness } from './harness.ts';
 import {
   cowReport,
   createExecMockRpc,
+  createFlashLoopMockRpc,
+  defaultFlashLoopMockChain,
   EIP2935_HISTORY_ADDR as historyAddress,
   executeMockAggregate3,
   logsForBlock,
@@ -3953,6 +3956,60 @@ test('旧库的 FOK 部分回报保留原账，冷启动与已进入 Binance 队
     await engine.drain();
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('两座金库的首次绑定与换钥交错时，同一 Operator 只归先落盘的一方', async t => {
+  for (const setup of ['CoW', 'Morpho'] as const) await t.test(setup, async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'apyx-bind-rotate-race-'));
+    const now = 1_800_000_000_000, owner = '0x' + 'a5'.repeat(20);
+    const world = await createVmVaultWorld({ nowSec: now / 1000, ownerAddr: owner, operatorAddr: setup === 'CoW' ? TEST_ADDR : OTHER_ADDR });
+    const loopVault = '0x' + 'c4'.repeat(20);
+    const loopCode = '0x600160015260206001f3';
+    const chain = defaultFlashLoopMockChain({ vaultAddress: loopVault, vaultOwner: owner,
+      vaultOperator: setup === 'Morpho' ? TEST_ADDR : OTHER_ADDR, runtimeCode: loopCode }, { blockTimestampSec: now / 1_000 });
+    const loopRpc = createFlashLoopMockRpc(chain, { defaultRuntimeCode: loopCode });
+    let enter!: () => void, release!: () => void;
+    const entered = new Promise<void>(resolve => { enter = resolve; });
+    const resume = new Promise<void>(resolve => { release = resolve; });
+    let waiting = true;
+    function holdFirstRequest(rpc: RpcClient): RpcClient {
+      async function wait() {
+        if (!waiting) return;
+        waiting = false;
+        enter();
+        await resume;
+      }
+      return { request: async (...args) => { await wait(); return rpc.request(...args); },
+        batch: async (...args) => { await wait(); return rpc.batch(...args); } };
+    }
+    const cowRpc = setup === 'CoW' ? holdFirstRequest(world.rpc) : world.rpc;
+    const morphoRpc = setup === 'Morpho' ? holdFirstRequest(loopRpc) : loopRpc;
+    const options = { dataDir: dir, getMonitorSnapshot: () => makeSnapshot({ now }), now: () => now, log: () => {} };
+    const cow: ApyxExecEngine = new ApyxExecEngine({ ...options, cowClient: makeFakeCow().client, createRpcClient: () => cowRpc,
+      otherWallets: () => loop.operatorAddress() ? [loop.operatorAddress()!] : [] });
+    const loop: ApyxFlashLoopEngine = new ApyxFlashLoopEngine({ ...options, createRpcClient: () => morphoRpc,
+      otherWallets: () => cow.operatorAddress() ? [cow.operatorAddress()!] : [] });
+    const loopBinding = { vaultAddress: loopVault, expectedOwner: owner, expectedCodeHash: computeRuntimeCodeHash(loopCode) };
+    const loser = setup === 'CoW' ? cow : loop, winner = setup === 'CoW' ? loop : cow;
+    try {
+      await winner.setupWallet({ ...(setup === 'CoW' ? loopBinding : world.binding), operatorPrivateKey: OTHER_PK });
+      const pending = assert.rejects(loser.setupWallet({ ...(setup === 'CoW' ? world.binding : loopBinding), operatorPrivateKey: TEST_PK }), { code: 'wallet_shared' });
+      await entered;
+      if (setup === 'CoW') chain.vaultOperator = TEST_ADDR;
+      else await world.applyOwnerCall(encodeSetOperatorCall(TEST_ADDR));
+      await winner.rotateOperator({ confirmVault: setup === 'CoW' ? loopVault : world.vaultAddress,
+        previousOperator: OTHER_ADDR, operatorPrivateKey: TEST_PK });
+      release();
+      await pending;
+      assert.equal(winner.operatorAddress(), TEST_ADDR);
+      assert.equal(loser.operatorAddress(), null);
+      assert.equal(existsSync(join(dir, setup === 'CoW' ? APYX_WALLET_FILE : 'apyx-flash-loop-wallet.json')), false);
+    } finally {
+      release();
+      await Promise.all([cow.drain(), loop.drain()]);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
 
 test('CoW 同库 Operator 换钥须保留终局持仓、原 RPC 与停机状态，等待中的磁盘吊销优先', async () => {

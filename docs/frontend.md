@@ -1284,3 +1284,10 @@ DEX 价差详情在采集缺口处断开价差、基线和入场带。图形限�
   - 顶部 KPI 与配置区展示会话编号（`sessionId`）、返佣前后净盈亏、T3 Maker 返佣模型（`userAddRate` / 目录折算）、ALO 挂单漏斗与撤单逃逸率（`canceled / (canceled + filledDuringCancel)`）、Binance / Lighter `+1s/+3s/+10s` 毒流 Markout 与 Lighter `250+320ms` 延迟对冲滑点分位（avg / p50 / p90）；
   - 「立即停机撤单」强制核对当前 `sessionId + mode` 发 `maker-stop`（L202）；参数草稿使用 `mergeMakerServerIntoDraft` 防止后台轮询覆盖未保存编辑；SQLite 写失败与日亏上限触发显式告警横幅。
 - **样式、CSP 与验收**：样式追加在 `web/src/varlighter/varlighter.css` 末尾（`.vl-maker-*`，纯设计令牌，1100px 两列、650px 单列，首页入口 zero bloat），零内联 `style=`、零 `<script>`、零 `<img>`。在 `scripts/dev-varlighter.ts` 替身后端与 `web/browser/varlighter-maker.test.mjs` 完成真实无头 Chromium `1280×800` 与 `390×844` 双视口验收（含 L202 确认框期间会话漂移拦截），全流程及总览/剥头皮零回归。**回滚版本**：**`v0.215.0`**（`4ad2ddf5`，纯新增 KV/遥测表，旧版本不读不写）。
+
+## Apyx 闪电循环贷：动态折价阶梯入场与金库护栏联动（`#/apyx/flash-loop`，R3，回滚版本 v0.225.0）
+
+- **改动范围与构建卫生**：覆盖 `web/src/apyx-flash-loop-form.ts`、`web/src/apyx-flash-loop-binding.ts`、`web/src/ApyxFlashLoopTab.tsx`、`web/src/ApyxLoopVaultPanel.tsx`、`web/src/styles.css`（新增 `.apyx-fl-ladder-*` 与 760px 下两列栅格断点，零内联 `style=`、零 CSP 违例）及 `web/browser/apyx-vault-deploy.test.mjs`。
+- **阶梯编辑与 1:1 校验**：策略参数区新增「启用动态折价阶梯入场」开关、「一键填入推荐 3 档」预设同步与 `+ 新增档位` / `移除`（最多 5 档）；`validateFlashLoopConfigDraft` 镜像后端 `1–5` 档单调性、市场折价下限与 `emergencyDeLoopLtvPct >= max + 3` 约束并展示实时状态 `Callout`；切换市场或点击推荐时同步预设阶梯（遵循 L089 `mutateDraft` 递增 `editSeqRef`）。
+- **实时预演与护栏钳制联动**：`previewFlashLoopLeverage` 同步展示当前命中档位徽章与累计负债比例上限（未绑定金库时按 `lltvBps - 400 = 8200` 与 `hasOnchainVaultState: false` 对齐后端，不误标合约钳制）；当链上 `vs.maxLtvBps` 低于策略最高目标 LTV 时，在预演条、策略 `Callout`（区分未保存草稿先保存再推荐）、实盘启动确认弹窗及 Owner 操作台显式告警；Owner 操作台点击「按当前净值推荐护栏」联动推高 `maxLtvBps`（最高 75% → `7600 bps`），并在关闭紧急低卖价保护时严守 `emergencyLtvBps = '0'` 与 `emergencyMinSellPrice === minSellPrice`。
+- **验收与回滚**：`test/apyx-flash-loop-page.test.ts` 与 `web/browser/apyx-vault-deploy.test.mjs` 在真实无头 Chrome `1280×800` 与 `390×844` 双视口实测通过（9/9，含关闭态回归、推荐 3 档、增删错填校验、保存重载持久化、6800 钳制警示与推荐护栏、零 `pageerror`/CSP 违例/内联 `style=`/横向溢出）；**回滚版本**：**`v0.225.0`**（`7a207467`，Apyx 逻辑同 `v0.224.1` `fcc191bb`，详细机制与审查闭环见 [apyx.md](apyx.md) §19 与 [2026-12-09-apyx-discount-ladder.md](reviews/2026-12-09-apyx-discount-ladder.md)）。

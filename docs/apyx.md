@@ -895,12 +895,12 @@ Morpho 开仓以实际预算变化计本金，减仓分别记录撤押量与实�
 
 ### 19.3 失败模式与回滚方案
 
-- **回滚基线**：`v0.224.1`（`fcc191bb`）。
-- **兼容性保护**：不得向 `scripts/apyx-rollback-config.ts` 的 `FLASH_LOOP_V0206_ONLY_KEYS` 追加新键（`test/apyx.test.ts` 精确断言其 10 项剥离集合）；`v0.224.1` 的 `parsePersistedFlashLoopConfig` 已开启 `allowUnknown: true`，回滚至 `v0.224.1` 时会自动忽略 `discountLadderEnabled` 与 `discountLadder` 并回退至基础 `minDiscountPct` / `targetSafeLtvPct` / `offHoursMaxSafeLtvPct`，无需迁移数据库或重部署合约；若曾通过 Safe 调高金库 `maxLtvBps`，按需由冷钱包回调即可。
+- **回滚基线**：`v0.225.0`（`7a207467`，Apyx 逻辑与 `v0.224.1` `fcc191bb` 完全一致）。
+- **兼容性保护**：不得向 `scripts/apyx-rollback-config.ts` 的 `FLASH_LOOP_V0206_ONLY_KEYS` 追加新键（`test/apyx.test.ts` 精确断言其 10 项剥离集合）；`v0.225.0`（含 `v0.224.1`）的 `parsePersistedFlashLoopConfig` 已开启 `allowUnknown: true`，回滚时会自动忽略 `discountLadderEnabled` 与 `discountLadder` 并回退至基础 `minDiscountPct` / `targetSafeLtvPct` / `offHoursMaxSafeLtvPct`，无需迁移数据库或重部署合约；若曾通过 Safe 调高金库 `maxLtvBps`，按需由冷钱包回调即可。
 
 ### 19.4 最小必要验证清单
 
 - 类型与构建：`pnpm check`、`pnpm build:web`。
 - 定向单测：`test/apyx-flash-loop-codec.test.ts`、`test/apyx-flash-loop-infra.test.ts`、`test/apyx-flash-loop-engine.test.ts`、`test/apyx-flash-loop-page.test.ts`、`test/apyx.test.ts`。
 - 浏览器验收（`#/apyx/flash-loop`，1280 与 390 宽度，无 CSP 报错、无横向溢出）：关闭态无回归；开启阶梯 + 一键填入推荐三档 + 增删编辑与合法/非法提示 + 保存回显；金库 `maxLtvBps` 低于阶梯最高 LTV 时钳制告警与 Owner 操作台「按当前净值推荐护栏」联动（含关闭紧急低卖价保护）。
-- 独立 R3 审查与推送发布：已完成首轮 R3 独立审查与缺陷修复，待增量复审归零后落盘 `docs/reviews/2026-12-09-apyx-discount-ladder.md` 与 `docs/frontend.md` 回填并发布 `v0.225.0`。
+- 独立 R3 审查与推送发布：已完成首轮与二轮增量复审闭环（[独立 R3 审查记录](reviews/2026-12-09-apyx-discount-ladder.md)），P0=0 / P1=0 / P2=0 后变基至最新主线并发布 `v0.226.0`。

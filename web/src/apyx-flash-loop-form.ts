@@ -1281,6 +1281,8 @@ export interface FlashLoopLeveragePreviewInput {
   discountLadder?: readonly (FlashLoopDiscountLadderRung | FlashLoopDiscountLadderRungDraft)[];
   currentDiscountPct?: number | null;
   offHours?: boolean;
+  /** 是否存在真实的链上金库 vaultState（未绑定金库时回退 LLTV-400 且不触发合约钳制告警）。 */
+  hasOnchainVaultState?: boolean;
 }
 
 export interface FlashLoopLeveragePreview {
@@ -1342,6 +1344,7 @@ export function previewFlashLoopLeverage(input: FlashLoopLeveragePreviewInput): 
     discountLadder,
     currentDiscountPct = null,
     offHours = false,
+    hasOnchainVaultState = Number.isFinite(vaultMaxLtvBps) && vaultMaxLtvBps > 0,
   } = input;
 
   const parsedRungs = parsePreviewLadderRungs(discountLadder);
@@ -1366,8 +1369,10 @@ export function previewFlashLoopLeverage(input: FlashLoopLeveragePreviewInput): 
   const maxConfiguredTargetLtvPct = ladderActive
     ? Math.max(Number.isFinite(targetSafeLtvPct) ? targetSafeLtvPct : 0, ...parsedRungs.map(r => r.targetSafeLtvPct))
     : (Number.isFinite(targetSafeLtvPct) ? targetSafeLtvPct : 0);
-  const safeVaultMaxBps = Number.isFinite(vaultMaxLtvBps) && vaultMaxLtvBps > 0 ? Math.floor(vaultMaxLtvBps) : 6_800;
-  const vaultMaxLtvClamped = safeVaultMaxBps < Math.round(maxConfiguredTargetLtvPct * 100);
+  const safeVaultMaxBps = Number.isFinite(vaultMaxLtvBps) && vaultMaxLtvBps > 0
+    ? Math.floor(vaultMaxLtvBps)
+    : (MORPHO_APY_USDC_LLTV_BPS - 400);
+  const vaultMaxLtvClamped = Boolean(hasOnchainVaultState && safeVaultMaxBps < Math.round(maxConfiguredTargetLtvPct * 100));
 
   if (
     !Number.isFinite(equityUsdc) || equityUsdc <= 0
@@ -1437,7 +1442,7 @@ export function previewFlashLoopLeverage(input: FlashLoopLeveragePreviewInput): 
   let estFlashUsdc = k >= 0.995 ? equityUsdc * 10 : (equityUsdc * k) / (1 - k);
   let cappedBy: FlashLoopLeveragePreview['cappedBy'] = weekendClamped
     ? 'weekend_cr'
-    : (safeVaultMaxBps < targetSafeBps ? 'vault_ltv' : 'none');
+    : (hasOnchainVaultState && safeVaultMaxBps < targetSafeBps ? 'vault_ltv' : 'none');
 
   const remainingDebt = Math.max(0, effectiveMaxTotalDebtUsdc - Math.max(0, currentDebtUsdc));
   if (estFlashUsdc > remainingDebt) {

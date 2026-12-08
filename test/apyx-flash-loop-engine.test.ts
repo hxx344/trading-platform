@@ -14797,7 +14797,7 @@ test('R3 动态折价阶梯入场：渐进负债解锁、休市双口径防震�
   const ladder = [...FLASH_LOOP_DISCOUNT_LADDER_PRESETS['apyusd-usdc']];
   // 辅助函数：构造按 USDC srcAmount / apyUSD closeAmount 动态计算输出的 Mock 路由 + Builder
   const makeDynamicFetch = (opts: {
-    getOpenPriceUsdcPerApy: (usdcInRaw: bigint) => number;
+    getOpenPriceUsdcPerApy: (usdcInRaw: bigint, router?: 'paraswap' | 'pendle') => number;
     builderCalls: Array<{ url: string; method: string; sig: string | null; body: Record<string, unknown> }>;
     paraswapCalls?: bigint[];
   }): typeof fetch => {
@@ -14816,7 +14816,7 @@ test('R3 动态折价阶梯入场：渐进负债解锁、休市双口径防震�
         const amtRaw = BigInt(parsed.searchParams.get('amount') ?? '0');
         if (srcToken === APYX_CONTRACTS.usdc.toLowerCase()) {
           opts.paraswapCalls?.push(amtRaw);
-          const priceUsdcPerApy = opts.getOpenPriceUsdcPerApy(amtRaw);
+          const priceUsdcPerApy = opts.getOpenPriceUsdcPerApy(amtRaw, 'paraswap');
           const price6 = BigInt(Math.max(1, Math.round(priceUsdcPerApy * 1_000_000)));
           const destOut18 = (amtRaw * 10n ** 18n) / price6;
           return new Response(JSON.stringify({
@@ -14845,7 +14845,7 @@ test('R3 动态折价阶梯入场：渐进负债解锁、休市双口径防震�
         const srcToken = body.inputs?.[0]?.token?.toLowerCase();
         const amtRaw = BigInt(body.inputs?.[0]?.amount ?? '0');
         if (srcToken === APYX_CONTRACTS.usdc.toLowerCase()) {
-          const priceUsdcPerApy = opts.getOpenPriceUsdcPerApy(amtRaw) * 1.03; // 比 ParaSwap 差 3%，确保选 ParaSwap
+          const priceUsdcPerApy = opts.getOpenPriceUsdcPerApy(amtRaw, 'pendle') * 1.03; // 比 ParaSwap 差 3%，确保选 ParaSwap
           const price6 = BigInt(Math.max(1, Math.round(priceUsdcPerApy * 1_000_000)));
           const destOut18 = (amtRaw * 10n ** 18n) / price6;
           return new Response(JSON.stringify({
@@ -15383,6 +15383,210 @@ test('R3 动态折价阶梯入场：渐进负债解锁、休市双口径防震�
       );
       assert.equal(policyOffRung.matchedRungIndex, 0, 'MEV-Share 放宽窗口应回落第 0 档');
       assert.equal(policyOffRung.activeTargetSafeLtvPct, 65);
+    } finally {
+      await engine.drain();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // (d) 独立审查 P1-1 / P1-2 / P2-1 失败路径回归：
+  // 1. vaultMaxLtvBps=6800 < Rung 2 (75%) 且无 localPools 时，自动开仓与 manualTrigger 均须顺畅成交（不得 409 post_quote_ltv_exceeded）；
+  // 2. 存在 localPools 且 Rung 2 本地通过，外部路由先滑出 Rung 2 至 Rung 1（10.8%），须切到外部价并经同档滑点收敛成交（含第二次微滑点至 10.4%）；
+  // 3. 休市 projectedLtvPct=64% 经 Rung 2（68%）门禁后滑点降档到 Rung 1（63%），必须在循环体内拒单 off_hours_ltv_exceeded。
+  {
+    const dir = makeTempDir('apyx-fl-ladder-d-');
+    let nowMs = 1_843_000_000_000;
+    const crAtMs = nowMs - 100_000;
+    const blk = 27_400_000;
+    const chain = defaultMockChain({
+      blockNumber: blk,
+      finalizedBlockNumber: blk - 10,
+      blockTimestampSec: Math.floor(nowMs / 1000),
+      crUpdatedAtSec: BigInt(Math.floor(crAtMs / 1000)),
+      operatorNonce: 40,
+      guardConfig: {
+        ...DEFAULT_FLASH_LOOP_GUARD_CONFIG,
+        maxLtvBps: 6_800,
+        emergencyLtvBps: 7_500,
+        maxTotalDebt: 100_000n * 1_000_000n,
+        maxDebtIncreasePerTx: 100_000n * 1_000_000n,
+        maxEquityPerTx: 50_000n * 1_000_000n,
+      },
+      usdcBalance: 50_000n * 1_000_000n,
+      remainingEquityBudget: 100_000n * 1_000_000n,
+    });
+    let snap = makeSnapshot({ now: nowMs, blockNumber: blk, cappedCrUpdatedAt: crAtMs, cappedCr: 0.99, vaultRate: 1.45, apyInApx: 1.43, apxBuy: 0.96, apxSell: 0.955 });
+    const binState: FakeBinanceState = { bid: '99.90', ask: '100.10', now: () => nowMs, shortQty: '0', longQty: '0', openOrders: [], placed: [] };
+    const builderCalls: Array<{ url: string; method: string; sig: string | null; body: Record<string, unknown> }> = [];
+    const paraswapCalls: bigint[] = [];
+    let forceDiscountSequence: number[] = [];
+    let defaultDiscount = 13.0;
+    const engine = new ApyxFlashLoopEngine({
+      dataDir: dir,
+      getMonitorSnapshot: () => snap,
+      binance: makeFakeBinance(binState),
+      binanceBinding: BINANCE_BINDING,
+      createRpcClient: () => makeFakeRpc(chain),
+      fetchImpl: makeDynamicFetch({
+        getOpenPriceUsdcPerApy: (_amt, router) => {
+          const disc = router === 'pendle'
+            ? (forceDiscountSequence[0] ?? defaultDiscount)
+            : (forceDiscountSequence.length > 0 ? forceDiscountSequence.shift()! : defaultDiscount);
+          return 1.4355 * (1 - disc / 100);
+        },
+        builderCalls,
+        paraswapCalls,
+      }),
+      now: () => nowMs,
+      sleep: async () => undefined,
+      log: () => undefined,
+    });
+    try {
+      await engine.setupWallet(BASE_WALLET);
+      await engine.saveConfig({
+        requestId: 'ladder-d-cfg',
+        expectedRevision: 1,
+        config: {
+          ...DEFAULT_FLASH_LOOP_CONFIG,
+          discountLadderEnabled: true,
+          discountLadder: ladder,
+          maxTotalDebtUsdc: 50_000,
+          equityPerTradeUsdc: 2_000,
+          emergencyDeLoopLtvPct: 78,
+          cooldownSec: 12,
+          builderEndpoints: ['https://relay.flashbots.net'],
+          rpcUrls: ['http://127.0.0.1:8545'],
+        },
+      }, 'sess-ladder-d');
+      await (engine as unknown as { sampleStrcPrice(s: ApyxSnapshotView, sig: AbortSignal): Promise<unknown> }).sampleStrcPrice(snap, new AbortController().signal);
+      await (engine as unknown as { refreshWalletOnchainState(s: AbortSignal, f: boolean): Promise<boolean> }).refreshWalletOnchainState(new AbortController().signal, true);
+      const started = await engine.start({
+        requestId: 'ladder-d-start',
+        mode: 'live',
+        expectedRevision: 2,
+        confirmWallet: VAULT_ADDR,
+        confirmBinanceAccount: BINANCE_BINDING.accountId,
+      }, 'sess-ladder-d');
+      (engine as unknown as { stopBlockWatcher(): void }).stopBlockWatcher();
+
+      // P1-1a: 无 localPools + vaultMaxLtvBps=6800 + Rung 2 (75%) -> evaluateBlock 自动开仓不得抛 post_quote_ltv_exceeded
+      snap = makeSnapshot({ now: nowMs, blockNumber: blk + 1, cappedCrUpdatedAt: crAtMs, cappedCr: 0.99, vaultRate: 1.45, apyInApx: 1.43, apxBuy: 0.873346, apxSell: 0.87 });
+      defaultDiscount = 13.0;
+      const beforeP11a = builderCalls.length;
+      await (engine as unknown as { evaluateBlock(b: number, sig: AbortSignal): Promise<void> }).evaluateBlock(
+        blk + 1, new AbortController().signal,
+      );
+      assert.ok(builderCalls.length > beforeP11a, 'P1-1: 无 localPools 且 maxLtvBps=6800 时自动开仓必须在钳制后留够滑点裕度成交');
+
+      // P1-1b: 相同 6800 钳制下，manualTrigger 同样须顺利提交而不抛 409 post_quote_ltv_exceeded
+      for (const tx of engine.store.listPendingExecTxs('live')) {
+        engine.store.updateTx({ ...tx, status: 'dropped', finalityState: 'finalized', updatedAt: nowMs });
+      }
+      nowMs += 20_000;
+      const manClamped = await engine.manualTrigger({
+        requestId: 'ladder-d-manual-6800',
+        expectedSessionId: started.sessionId!,
+        confirmWallet: VAULT_ADDR,
+      }, 'sess-ladder-d');
+      assert.ok(manClamped.recentTxs.some(t => t.kind === 'open' && t.status === 'inflight'), 'P1-1: manualTrigger 在 maxLtvBps=6800 钳制下不得误拒');
+
+      // P1-2: 存在 localPools（深池让 0ms Rung 2 通过），外部报价先滑出到 10.8%（降档到 Rung 1），后续外部报价 10.8% 再微滑到 10.4%（同档自愈收敛）
+      for (const tx of engine.store.listPendingExecTxs('live')) {
+        engine.store.updateTx({ ...tx, status: 'dropped', finalityState: 'finalized', updatedAt: nowMs });
+      }
+      nowMs += 20_000;
+      chain.guardConfig.maxLtvBps = 7_600;
+      chain.guardConfig.emergencyLtvBps = 7_800;
+      await (engine as unknown as { refreshWalletOnchainState(s: AbortSignal, f: boolean): Promise<boolean> }).refreshWalletOnchainState(new AbortController().signal, true);
+
+      const deepPoolSnap = makeSnapshot({ now: nowMs, blockNumber: blk + 2, cappedCrUpdatedAt: crAtMs, cappedCr: 0.99, vaultRate: 1.45, apyInApx: 1.43, apxBuy: 0.873346, apxSell: 0.87 });
+      // 使用深池且充裕的 2.5:1 apxUSD/USDC 储备，确保 0ms solveOptimalFlashLoopSize 实得折价 >13% 并放行 Rung 2 (12%)
+      deepPoolSnap.curves.apxUsdc.math = {
+        amp: '5',
+        feeRaw: '4000000',
+        offpegFeeMultiplierRaw: '20000000000',
+        baseBalanceRaw: (5_200_000n * 10n ** 18n).toString(),
+        quoteBalanceRaw: (2_000_000n * 1_000_000n).toString(),
+        baseDecimals: 18,
+        quoteDecimals: 6,
+      };
+      deepPoolSnap.curves.apyApx.math = {
+        amp: '500',
+        feeRaw: '4000000',
+        offpegFeeMultiplierRaw: '20000000000',
+        baseBalanceRaw: (4_200_000n * 10n ** 18n).toString(),
+        quoteBalanceRaw: (6_000_000n * 10n ** 18n).toString(),
+        baseDecimals: 18,
+        quoteDecimals: 18,
+      };
+      snap = deepPoolSnap;
+      paraswapCalls.length = 0;
+      forceDiscountSequence = [10.8, 10.8]; // Rung 2 外部报价 10.8% -> 降档并锁定外部定价 -> Rung 1 外部报价仍是 10.8% 必须一步收敛
+      const beforeP12a = builderCalls.length;
+      await (engine as unknown as { evaluateBlock(b: number, sig: AbortSignal): Promise<void> }).evaluateBlock(
+        blk + 2, new AbortController().signal,
+      );
+      assert.equal(paraswapCalls.length, 2, 'P1-2: localPools 降档后锁定外部价格经 planFlashLoopSizing 精确缩量，两次报价即可成交');
+      assert.ok(paraswapCalls[1]! < paraswapCalls[0]!, 'P1-2: 切至 Rung 1 外部价后的借款总额须严格小于 Rung 2');
+      assert.ok(builderCalls.length > beforeP12a);
+
+      // P1-2b: 加上 maxLtvBps=6800 + 二次微滑点（Call1=10.8%, Call2=10.2%, Call3=10.2%）触发 Rung 1 同档滑点再收敛
+      for (const tx of engine.store.listPendingExecTxs('live')) {
+        engine.store.updateTx({ ...tx, status: 'dropped', finalityState: 'finalized', updatedAt: nowMs });
+      }
+      nowMs += 20_000;
+      chain.guardConfig.maxLtvBps = 6_800;
+      await (engine as unknown as { refreshWalletOnchainState(s: AbortSignal, f: boolean): Promise<boolean> }).refreshWalletOnchainState(new AbortController().signal, true);
+      paraswapCalls.length = 0;
+      forceDiscountSequence = [10.8, 10.1, 10.1]; // Rung 2 外部给 10.8%，Rung 1 再滑至 10.1%（超 maxSlippageBps），同档二次收敛必须成功
+      const beforeP12b = builderCalls.length;
+      await (engine as unknown as { evaluateBlock(b: number, sig: AbortSignal): Promise<void> }).evaluateBlock(
+        blk + 3, new AbortController().signal,
+      );
+      assert.equal(paraswapCalls.length, 3);
+      assert.ok(paraswapCalls[2]! < paraswapCalls[1]!);
+      assert.ok(builderCalls.length > beforeP12b);
+
+      // P2-1: 休市期间 projectedLtvPct=64%（过 Rung 2 68% 门禁，>= Rung 1 63%），外部报价滑落到 10.8% 时必须拒绝对 Rung 1 加仓
+      for (const tx of engine.store.listPendingExecTxs('live')) {
+        engine.store.updateTx({ ...tx, status: 'dropped', finalityState: 'finalized', updatedAt: nowMs });
+      }
+      nowMs += 20_000;
+      const wkCrAtMs = nowMs - 4 * 3_600_000;
+      chain.crUpdatedAtSec = BigInt(Math.floor(wkCrAtMs / 1000));
+      chain.guardConfig.maxLtvBps = 7_600;
+      chain.collateralApy = 10_000n * 10n ** 18n;
+      chain.debtUsdc = 9_188n * 1_000_000n; // 9188 / 14355 = 64.005% (>63%, <68%)
+      chain.borrowShares = chain.debtUsdc * 1_000_000n;
+      chain.ltvBps = 6_400n;
+      chain.healthFactor1e4 = 13_437n;
+      await (engine as unknown as { refreshWalletOnchainState(s: AbortSignal, f: boolean): Promise<boolean> }).refreshWalletOnchainState(new AbortController().signal, true);
+      snap = makeSnapshot({
+        now: nowMs,
+        blockNumber: blk + 4,
+        cappedCr: 0.99,
+        cappedCrOffHours: true,
+        cappedCrUpdatedAt: wkCrAtMs,
+        cappedCrSampleFresh: true,
+        cappedCrState: 'off_hours',
+        strcOracleUsd: 100,
+        strcMark: 100,
+        vaultRate: 1.45,
+        apyInApx: 1.43,
+        apxBuy: 0.873346,
+        apxSell: 0.87,
+      });
+      await (engine as unknown as { sampleStrcPrice(s: ApyxSnapshotView, sig: AbortSignal): Promise<unknown> }).sampleStrcPrice(snap, new AbortController().signal);
+      defaultDiscount = 10.8;
+      forceDiscountSequence = [];
+      const beforeP21 = builderCalls.length;
+      await assert.rejects(
+        () => (engine as unknown as { evaluateBlock(b: number, sig: AbortSignal): Promise<void> }).evaluateBlock(
+          blk + 4, new AbortController().signal,
+        ),
+        (err: unknown) => (err as { code?: string })?.code === 'off_hours_ltv_exceeded',
+      );
+      assert.equal(builderCalls.length, beforeP21, 'P2-1: 休市投影 LTV 64% 在降档至 Rung 1 (63%) 时必须拦截 off_hours_ltv_exceeded');
     } finally {
       await engine.drain();
       rmSync(dir, { recursive: true, force: true });

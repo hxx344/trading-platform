@@ -969,8 +969,9 @@ describe('Apyx 一键部署与自动生成热钱包浏览器验收', () => {
     await page.getByRole('button', { name: '一键填入推荐 3 档' }).click();
     await page.getByLabel('第 1 档最低折价(%)').waitFor();
     assert.equal(await page.getByLabel('第 3 档目标 LTV(%)').inputValue(), '75');
-    // 6800 < 7500 -> 战略区与实时预览立即展示硬钳制提示
+    // 6800 < 7500 -> 战略区与实时预览立即展示硬钳制提示，且未保存前明确提示先保存再点 Owner 推荐（P2-3）
     await page.getByText(/金库链上 maxLtvBps（68\.00%）低于策略最高目标 LTV（75\.00%）/).first().waitFor();
+    await page.getByText(/请先点击「保存参数」落盘后/).waitFor();
 
     // 3) 测试「+ 新增档位」到 4 档、填错递增触发 Callout 错误、再「移除」回 3 档
     await page.getByRole('button', { name: '+ 新增档位' }).click();
@@ -988,6 +989,7 @@ describe('Apyx 一键部署与自动生成热钱包浏览器验收', () => {
       page.getByRole('button', { name: '保存参数' }).click(),
     ]);
     assert.equal(saveRes.status(), 200);
+    await page.getByText(/如需释放高档 LTV，请到上方冷钱包 Owner 操作台/).waitFor();
     assert.equal(savedPayloads.length, 1);
     assert.equal(savedPayloads[0].config.discountLadderEnabled, true);
     assert.equal(savedPayloads[0].config.discountLadder.length, 3);

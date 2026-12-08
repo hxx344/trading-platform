@@ -943,6 +943,8 @@ export interface FlashLoopSizingInput {
   maxDebtIncreasePerTxUsdc6?: bigint;
   /** 可选：Morpho Blue 单例合约当前持有的 loanToken 余额（最小单位）；单笔闪电贷受 floor(balance / 2) 硬封顶（P1-C1）。 */
   morphoSingletonLoanBalanceRaw?: bigint;
+  /** 可选：预留最大滑点裕度（bps，0–2000）；在完成 CR 折算与 vaultMaxLtvBps 硬钳制后扣减，确保 minOut 满足边际 LTV 不等式。 */
+  slippageMarginBps?: number;
 }
 
 export type FlashLoopSizingCapReason =
@@ -1020,6 +1022,7 @@ export function planFlashLoopSizing(input: FlashLoopSizingInput): FlashLoopSizin
   const maxLeverage = input.maxLeverage ?? DEFAULT_FLASH_LOOP_MAX_LEVERAGE;
   const maxPostUtilBps = input.maxPostUtilizationBps ?? DEFAULT_MAX_POST_UTILIZATION_BPS;
 
+  const slippageMarginBps = input.slippageMarginBps ?? 0;
   if (
     input.equityUsdc6 <= 0n
     || input.vaultRate18 <= 0n
@@ -1044,6 +1047,9 @@ export function planFlashLoopSizing(input: FlashLoopSizingInput): FlashLoopSizin
     || !Number.isSafeInteger(maxPostUtilBps)
     || maxPostUtilBps <= 0
     || maxPostUtilBps > 10_000
+    || !Number.isFinite(slippageMarginBps)
+    || slippageMarginBps < 0
+    || slippageMarginBps > 2_000
   ) {
     return emptySizingPlan(currentDebt, 0, 'invalid_inputs', '循环贷规模计算参数无效');
   }
@@ -1062,6 +1068,11 @@ export function planFlashLoopSizing(input: FlashLoopSizingInput): FlashLoopSizin
   if (targetOracleLtvCapBps <= 0) {
     return emptySizingPlan(currentDebt, 0, 'ltv_cap_zero', '防陈旧 CR 折算后的安全 LTV 上限为零');
   }
+  // 须在完成 CR 折算与 vaultMaxLtvBps 钳制后再扣减滑点裕度，避免 vaultMaxLtvBps < targetSafeLtvBps 时滑点裕度被吞没导致 minOut 越界
+  const safeSlipBps = Math.floor(slippageMarginBps);
+  const planningLtvCapBps = safeSlipBps > 0
+    ? Math.max(100, Math.floor((targetOracleLtvCapBps * (10_000 - safeSlipBps)) / 10_000) - 1)
+    : targetOracleLtvCapBps;
 
   // P0-5：防接飞刀最大折价上限拦截（真实脱锚/预言机滞后熔断）
   if (input.maxDiscountPct !== undefined) {
@@ -1122,7 +1133,7 @@ export function planFlashLoopSizing(input: FlashLoopSizingInput): FlashLoopSizin
   // collateralScale = 10^(26 - loanDecimals)，denScale = 10^(14 + loanDecimals)
   const collateralScale = 10n ** BigInt(26 - loanDecimals);
   const denScale = 10n ** BigInt(14 + loanDecimals);
-  const num = input.morphoOraclePrice24 * BigInt(targetOracleLtvCapBps);
+  const num = input.morphoOraclePrice24 * BigInt(planningLtvCapBps);
   const den = spotPrice1e8 * denScale;
 
   const equityUsdc6 = input.equityUsdc6;
@@ -1189,7 +1200,7 @@ export function planFlashLoopSizing(input: FlashLoopSizingInput): FlashLoopSizin
   let totalUsdc6 = equityUsdc6 + flashAmountUsdc6;
   let estimatedApyOut18 = (totalUsdc6 * collateralScale) / spotPrice1e8;
   for (let iter = 0; iter < 4; iter++) {
-    const maxAllowed = maxBorrowForCollateral(estimatedApyOut18, input.morphoOraclePrice24, targetOracleLtvCapBps);
+    const maxAllowed = maxBorrowForCollateral(estimatedApyOut18, input.morphoOraclePrice24, planningLtvCapBps);
     if (flashAmountUsdc6 <= maxAllowed) break;
     flashAmountUsdc6 = maxAllowed;
     totalUsdc6 = equityUsdc6 + flashAmountUsdc6;

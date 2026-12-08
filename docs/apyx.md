@@ -881,8 +881,8 @@ Morpho 开仓以实际预算变化计本金，减仓分别记录撤押量与实�
     1. 开仓休市上限 `offHoursOpenMaxSafeLtvPct` = 命中档位 `matchedRung.offHoursMaxSafeLtvPct`（用于 `checkOpenSafetyGates`、`deriveMarketContext`、`executeOpenLoop`、`quotePreview`）。
     2. 持仓休市降杠杆线 `offHoursHoldMaxSafeLtvPct` = 启用阶梯时取 `max(cfg.offHoursMaxSafeLtvPct, ...rungs.offHoursMaxSafeLtvPct)`（用于 `evaluateActivePositionExits` 与 `runHealthFactorKeeper`），确保任意档位休市开仓恒满足 `openOffHoursCap(r) <= offHoursHoldMaxSafeLtvPct <= emergencyDeLoopLtvPct - 3%`，杜绝开仓后下一块被休市降杠杆误砍。
 - **大单滑点降档与金库 `maxLtvBps` 硬钳制**：
-  - `executeOpenLoop` 内 `solveOptimalFlashLoopSize` 使用 `activeRung.minDiscountPct`；若高档因大单滑点无解（无论 0ms `solveOptimalFlashLoopSize` 未过还是外部路由实际折价跌出当前档位且 `>= entryMinDiscountPct`）且 `matchedRungIndex > 0`，自动顺延试算低一档（同步回落该档 `maxDebtSharePct` 与 `targetSafeLtvPct`，并传递已观察到的较劣外部成交价替代盘口乐观价），`verifyQuotePostLtvAndDiscount` 严格校验最终所选档位 `minDiscountPct`，杜绝以高档 LTV 吃低档折价。若同档因外部路由滑点大于 `maxSlippageBps` 而导致 `ltvOkAtMinOut` 超限且 `equityPerTradeUsdc` 已顶格，同档按真实报价重算规模并至多再报一次以防误拒。
-  - 所有 sizing 与 `postCheck` 始终强制 `min(rungTargetLtvBps, vaultMaxLtvBps)`，绝不因策略高于合约护栏触发链上 revert；前端通过 `stateView().anchor.vaultMaxLtvClamped` 在策略区、预演条、实盘启动确认弹窗与 Owner 操作台显式告警引导 Safe 调整 `maxLtvBps`。
+  - `executeOpenLoop` 内 `solveOptimalFlashLoopSize` 使用 `activeRung.minDiscountPct`；若高档因大单滑点无解（无论 0ms `solveOptimalFlashLoopSize` 未过还是外部路由实际折价跌出当前档位且 `>= entryMinDiscountPct`）且 `matchedRungIndex > 0`，自动顺延试算低一档（同步回落该档 `maxDebtSharePct`、`targetSafeLtvPct` 与休市开仓 `offHoursOpenMaxSafeLtvPct` 复核；若由外部劣于本地的报价触发降档，锁定后续档位改用外部实际成交价经 `planFlashLoopSizing` 重算），`verifyQuotePostLtvAndDiscount` 严格校验最终所选档位 `minDiscountPct`，杜绝以高档 LTV 吃低档折价。若同档因外部路由滑点大于 `maxSlippageBps` 而导致 `ltvOkAtMinOut` 超限且 `equityPerTradeUsdc` 已顶格，同档按真实报价重算规模并至多再报一次以防误拒；`planFlashLoopSizing` 通过 `slippageMarginBps` 在完成 CR 折算与 `vaultMaxLtvBps` 钳制后再扣减滑点裕度，保证低于高档 LTV 的 `maxLtvBps` 护栏下仍可顺畅成单。
+  - 所有 sizing 与 `postCheck` 始终强制 `min(rungTargetLtvBps, vaultMaxLtvBps)`，绝不因策略高于合约护栏触发链上 revert；前端通过 `stateView().anchor.vaultMaxLtvClamped` 在策略区、预演条、实盘启动确认弹窗与 Owner 操作台显式告警引导先保存参数后由 Safe 调整 `maxLtvBps`（未绑定金库时按 `lltvBps - 400 = 8200` 对齐后端，不误报钳制）。
   - `MEV-Share Backrun` 预筛改用 `entryMinDiscountPct - 2`（预瞄区按 Rung 0 规划，链上 `effectiveMinColOut` 仍锁 `>= Rung 0`）；`manualTrigger` 沿用命中档位或未达首档时平滑回退基础配置。
   - 护栏推荐联动（`web/src/apyx-flash-loop-form.ts` `recommendFlashLoopGuardDraft` 扩展可选参数 `strategyConfig`）：当配置最高目标 LTV 超过 68% 时，联动推荐 `maxLtvBps = min(lltvBps - 300, max(6800, round(maxTargetLtvPct * 100) + 100))`（如 75% → `7600 bps`），并在 `emergencyFloorAllowed` 为真时同步推荐 `emergencyLtvBps >= maxLtvBps + 200`（关闭紧急低卖价时仍严守 `emergencyLtvBps = 0` 且 `emergencyMinSellPrice = minSellPrice`）。
 
@@ -890,8 +890,8 @@ Morpho 开仓以实际预算变化计本金，减仓分别记录撤押量与实�
 
 - **后端**：`src/apyx/flash-loop-types.ts`、`src/apyx/flash-loop-store.ts`、`src/apyx/flash-loop-engine.ts`
 - **前端**：`web/src/apyx-flash-loop-form.ts`、`web/src/apyx-flash-loop-binding.ts`、`web/src/ApyxFlashLoopTab.tsx`、`web/src/ApyxLoopVaultPanel.tsx`、`web/src/styles.css`
-- **测试**：`test/apyx-flash-loop-codec.test.ts`、`test/apyx-flash-loop-infra.test.ts`、`test/apyx-flash-loop-engine.test.ts`、`test/apyx-flash-loop-page.test.ts`、`test/apyx.test.ts`、`web/browser/apyx-vault-deploy.test.mjs`
-- **文档**：`docs/apyx.md`、`docs/frontend.md`（实施后回填实际验收与审查记录链接）
+- **测试**：`test/apyx-flash-loop-infra.test.ts`、`test/apyx-flash-loop-engine.test.ts`、`test/apyx-flash-loop-page.test.ts`、`test/apyx.test.ts`、`web/browser/apyx-vault-deploy.test.mjs`
+- **文档**：`docs/apyx.md`、`docs/frontend.md`、`docs/reviews/2026-12-09-apyx-discount-ladder.md`
 
 ### 19.3 失败模式与回滚方案
 
@@ -903,4 +903,4 @@ Morpho 开仓以实际预算变化计本金，减仓分别记录撤押量与实�
 - 类型与构建：`pnpm check`、`pnpm build:web`。
 - 定向单测：`test/apyx-flash-loop-codec.test.ts`、`test/apyx-flash-loop-infra.test.ts`、`test/apyx-flash-loop-engine.test.ts`、`test/apyx-flash-loop-page.test.ts`、`test/apyx.test.ts`。
 - 浏览器验收（`#/apyx/flash-loop`，1280 与 390 宽度，无 CSP 报错、无横向溢出）：关闭态无回归；开启阶梯 + 一键填入推荐三档 + 增删编辑与合法/非法提示 + 保存回显；金库 `maxLtvBps` 低于阶梯最高 LTV 时钳制告警与 Owner 操作台「按当前净值推荐护栏」联动（含关闭紧急低卖价保护）。
-- 独立 R3 审查与推送发布：编码与本地自测通过后执行独立 R3 审查（遵循 [docs/code-review.md](code-review.md)），闭环归零后原子推送并发布 `v0.225.0`。
+- 独立 R3 审查与推送发布：已完成首轮 R3 独立审查与缺陷修复，待增量复审归零后落盘 `docs/reviews/2026-12-09-apyx-discount-ladder.md` 与 `docs/frontend.md` 回填并发布 `v0.225.0`。

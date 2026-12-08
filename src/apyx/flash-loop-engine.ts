@@ -6388,6 +6388,17 @@ export class ApyxFlashLoopEngine {
           this.lastError = capMsg;
           throw new ContractError(409, 'sizing_rejected', capMsg);
         }
+        if (
+          !manual
+          && ctx.marketMeta.requiresStrcHedge
+          && ctx.offHours
+          && ctx.projectedLtvPct !== null
+          && ctx.projectedLtvPct >= attemptPolicy.offHoursOpenMaxSafeLtvPct
+        ) {
+          const offHoursMsg = `美股休市期间投影 LTV（${ctx.projectedLtvPct.toFixed(2)}%）已达或超过第 ${(attemptPolicy.matchedRungIndex ?? 0) + 1} 档休市开仓上限 ${attemptPolicy.offHoursOpenMaxSafeLtvPct}%`;
+          this.lastError = offHoursMsg;
+          throw new ContractError(409, 'off_hours_ltv_exceeded', offHoursMsg);
+        }
 
         const effectiveTargetSafeLtvBps = attemptPolicy.effectiveTargetSafeLtvBps;
         let attemptSizing: FlashLoopSizingPlan;
@@ -6467,20 +6478,6 @@ export class ApyxFlashLoopEngine {
             reason: null,
           };
         } else {
-          // 预留 maxSlippageBps 滑点裕度，使 planFlashLoopSizing 规划的 F 在最坏 minOut 下即满足 targetOracleLtvCapBps，
-          // 避免报价后因 minOut 略低于估算而试图突破用户页面 equityPerTradeUsdc 上限（与 solveOptimalFlashLoopSize 对齐）
-          const slipAdjustedTargetLtvBps = Math.max(
-            100,
-            Math.floor((effectiveTargetSafeLtvBps * (10_000 - Math.max(0, Math.min(2_000, cfg.maxSlippageBps)))) / 10_000) - 1,
-          );
-          const trueTargetOracleLtvCapBps = marketMeta.marketKey === 'apyusd-apxusd'
-            ? Math.min(effectiveTargetSafeLtvBps, vaultMaxLtvBps)
-            : computeRealAnchorLtvCapBps(
-              effectiveTargetSafeLtvBps,
-              ctx.cappedCr,
-              ctx.effectiveAnchorCr,
-              vaultMaxLtvBps,
-            );
           attemptSizing = planFlashLoopSizing({
             equityUsdc6: maxEquityRaw,
             effectiveAnchorCr: ctx.effectiveAnchorCr,
@@ -6488,8 +6485,9 @@ export class ApyxFlashLoopEngine {
             vaultRate18: ctx.vaultRate18,
             morphoOraclePrice24: ctx.oraclePrice24,
             spotApyPriceUsdc: observedSpotApyPriceUsdc,
-            targetSafeLtvBps: slipAdjustedTargetLtvBps,
+            targetSafeLtvBps: effectiveTargetSafeLtvBps,
             vaultMaxLtvBps,
+            slippageMarginBps: cfg.maxSlippageBps,
             vaultCurrentDebtUsdc6: vaultCurrentDebt6,
             vaultMaxTotalDebtUsdc6: attemptMaxDebt6,
             morphoAvailableUsdc6: ctx.availableUsdc6,
@@ -6505,9 +6503,6 @@ export class ApyxFlashLoopEngine {
             ...(vs?.maxDebtIncreasePerTx !== undefined ? { maxDebtIncreasePerTxUsdc6: vs.maxDebtIncreasePerTx } : {}),
             ...(ctx.morphoSingletonLoanBalanceRaw !== null ? { morphoSingletonLoanBalanceRaw: ctx.morphoSingletonLoanBalanceRaw } : {}),
           });
-          if (attemptSizing.ok && trueTargetOracleLtvCapBps > 0) {
-            attemptSizing = { ...attemptSizing, targetOracleLtvCapBps: trueTargetOracleLtvCapBps };
-          }
         }
 
         if (!attemptSizing.ok) {
@@ -6629,15 +6624,22 @@ export class ApyxFlashLoopEngine {
           maxDiscountPct: effectiveMaxDiscountPct,
         });
 
-        // 记录外部路由真实成交均价，供同档或顺延降档缩量重算时替代偏乐观的盘口现货价，防大单滑点触发边际 LTV 越界
+        // 记录本轮 Sizing 隐含均价与外部路由真实成交均价，供同档或顺延降档缩量重算时替代偏乐观价，防大单滑点触发边际 LTV 越界
         const quotedLoanHuman = Number(candTotalLoanRaw) / (10 ** loanDec);
+        const plannedColHuman = Number(attemptSizing.estimatedApyOut18 / 10n ** 10n) / 1e8;
+        const plannedExecPriceUsdc = quotedLoanHuman > 0 && plannedColHuman > 0
+          ? quotedLoanHuman / plannedColHuman
+          : observedSpotApyPriceUsdc;
+        const priceBaselineForAttempt = plannedExecPriceUsdc !== null && Number.isFinite(plannedExecPriceUsdc)
+          ? plannedExecPriceUsdc
+          : observedSpotApyPriceUsdc;
         const quotedColHuman = Number(candSelected.expectedOutRaw / 10n ** 10n) / 1e8;
         const quotedExecPriceUsdc = quotedLoanHuman > 0 && quotedColHuman > 0
           ? quotedLoanHuman / quotedColHuman
           : null;
         const hasWorseQuotedPrice = quotedExecPriceUsdc !== null
           && Number.isFinite(quotedExecPriceUsdc)
-          && (observedSpotApyPriceUsdc === null || quotedExecPriceUsdc > observedSpotApyPriceUsdc);
+          && (priceBaselineForAttempt === null || quotedExecPriceUsdc > priceBaselineForAttempt);
 
         // 若大单滑点导致最终报价折价掉出当前档位但仍高于最低入场档位且存在低一档可顺延，按低一档 LTV 与负债上限重算再报价，严禁以高档 LTV 吃低档折价
         if (
@@ -6649,11 +6651,13 @@ export class ApyxFlashLoopEngine {
           && postCheck.navMetrics.discountPct < attemptPolicy.activeMinDiscountPct
           && postCheck.navMetrics.discountPct >= basePolicy.entryMinDiscountPct
         ) {
-          if (hasWorseQuotedPrice) observedSpotApyPriceUsdc = quotedExecPriceUsdc;
+          if (hasWorseQuotedPrice) {
+            observedSpotApyPriceUsdc = quotedExecPriceUsdc;
+            forceExternalRateSizing = true;
+          }
           lastStepDownReason = postCheck.reason;
           attemptIdx++;
           sameRungSlippageRetried = false;
-          forceExternalRateSizing = false;
           continue;
         }
 

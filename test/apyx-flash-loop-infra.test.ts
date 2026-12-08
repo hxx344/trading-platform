@@ -4864,4 +4864,64 @@ test('validateFlashLoopConfig 与 resolveFlashLoopEntryPolicy：动态折价阶�
   });
   assert.equal(pUnclamped.clampedTargetSafeLtvBps, 7500);
   assert.equal(pUnclamped.vaultMaxLtvClamped, false);
+
+  // 5) P1-1 回归：vaultMaxLtvBps < targetSafeLtvBps 且带 slippageMarginBps 时，须在完成 CR 与 vaultMaxLtvBps 钳制后再扣滑点（并不得二次乘以 CR）
+  const oracle24 = 1_435_500_000_000_000_000_000_000n;
+  const clampedSizing = planFlashLoopSizing({
+    equityUsdc6: 2_000n * 1_000_000n,
+    effectiveAnchorCr: 0.99,
+    cappedCr: 0.99,
+    vaultRate18: 1_450_000_000_000_000_000n,
+    morphoOraclePrice24: oracle24,
+    spotApyPriceUsdc: 1.248885, // 13% 折价
+    targetSafeLtvBps: 7_500,
+    vaultMaxLtvBps: 6_800,
+    slippageMarginBps: 80,
+    vaultCurrentDebtUsdc6: 0n,
+    vaultMaxTotalDebtUsdc6: 50_000n * 1_000_000n,
+    morphoAvailableUsdc6: 500_000n * 1_000_000n,
+    morphoLiquidityBufferPct: 85,
+    minMorphoAvailableUsdc6: 100_000n * 1_000_000n,
+    loanDecimals: 6,
+  });
+  assert.equal(clampedSizing.ok, true);
+  assert.equal(clampedSizing.targetOracleLtvCapBps, 6_800);
+  assert.equal(clampedSizing.cappedBy, 'vault_max_ltv');
+  const worstMinOut18 = (clampedSizing.estimatedApyOut18 * 9_920n) / 10_000n;
+  const postClampedCheck = verifyQuotePostLtvAndDiscount({
+    marketKey: 'apyusd-usdc',
+    equityLoanRaw: clampedSizing.equityUsdc6,
+    flashAmountLoanRaw: clampedSizing.flashAmountUsdc6,
+    expectedColOut18: clampedSizing.estimatedApyOut18,
+    minColOut18: worstMinOut18,
+    morphoOraclePrice: oracle24,
+    targetOracleLtvCapBps: clampedSizing.targetOracleLtvCapBps,
+    vaultMaxLtvBps: 6_800,
+    effectiveAnchorCr: 0.99,
+    vaultRate18: 1_450_000_000_000_000_000n,
+    minDiscountPct: 8,
+    maxDiscountPct: 22,
+  });
+  assert.equal(postClampedCheck.ltvOkAtMinOut, true, '先钳制 6800 后扣 80bps 滑点，最坏 minOut 下边际 LTV 必须严格通过');
+
+  const crTightSizing = planFlashLoopSizing({
+    equityUsdc6: 2_000n * 1_000_000n,
+    effectiveAnchorCr: 0.90,
+    cappedCr: 0.99,
+    vaultRate18: 1_450_000_000_000_000_000n,
+    morphoOraclePrice24: oracle24,
+    spotApyPriceUsdc: 1.248885, // 13% 折价（杠杆约 4.5x < 5x maxLeverage，确保测到 CR 折算与滑点留白）
+    targetSafeLtvBps: 7_500,
+    vaultMaxLtvBps: 7_600,
+    slippageMarginBps: 80,
+    vaultCurrentDebtUsdc6: 0n,
+    vaultMaxTotalDebtUsdc6: 50_000n * 1_000_000n,
+    morphoAvailableUsdc6: 500_000n * 1_000_000n,
+    morphoLiquidityBufferPct: 85,
+    minMorphoAvailableUsdc6: 100_000n * 1_000_000n,
+    loanDecimals: 6,
+  });
+  assert.equal(crTightSizing.targetOracleLtvCapBps, 6_818, 'CR 折算结果不得与滑点裕度叠加错位');
+  assert.equal(crTightSizing.cappedBy, 'none');
+  assert.ok(crTightSizing.effectiveOracleLtvBps >= 6_740 && crTightSizing.effectiveOracleLtvBps <= 6_765);
 });

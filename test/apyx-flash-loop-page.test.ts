@@ -3389,6 +3389,31 @@ test('动态折价阶梯入场前端 1:1 校验、推荐预设、杠杆预演、
   assert.equal(clampedPrev.targetOracleLtvCapBps, 6_800);
   assert.equal(clampedPrev.cappedBy, 'vault_ltv');
 
+  // 2b) P2-2 回归：无链上 vaultState（观察模式）按 LLTV-400 (8200) 口径预演且不误报 vaultMaxLtvClamped
+  const observePrev = previewFlashLoopLeverage({
+    equityUsdc: 2_000,
+    targetSafeLtvPct: 65,
+    vaultMaxLtvBps: 8_200,
+    hasOnchainVaultState: false,
+    cappedCr: 0.90,
+    liveEstimatedCr: 0.90,
+    spotApyPriceUsdc: 1.15,
+    oraclePriceUsdc: 1.32,
+    morphoAvailableUsdc: 500_000,
+    morphoLiquidityBufferPct: 85,
+    minMorphoAvailableUsdc: 100_000,
+    currentDebtUsdc: 0,
+    maxTotalDebtUsdc: 50_000,
+    discountLadderEnabled: true,
+    discountLadder: FLASH_LOOP_DISCOUNT_LADDER_PRESETS['apyusd-usdc'],
+    currentDiscountPct: 12.5,
+    offHours: false,
+  });
+  assert.equal(observePrev.valid, true);
+  assert.equal(observePrev.vaultMaxLtvClamped, false);
+  assert.equal(observePrev.cappedBy, 'none');
+  assert.equal(observePrev.targetOracleLtvCapBps, 7_500);
+
   // 3) recommendFlashLoopGuardDraft 联动最高目标 LTV（含开启/关闭紧急低卖价保护）
   if (usdcValid.ok) {
     const recWithFloor = recommendFlashLoopGuardDraft(1.3407, 'apyusd-usdc', DEFAULT_FLASH_LOOP_GUARD_DRAFT, usdcValid.config);
@@ -3428,6 +3453,8 @@ test('动态折价阶梯入场前端 1:1 校验、推荐预设、杠杆预演、
   assert.match(flTabSrc, /applyFlashLoopDiscountLadderPresetToDraft/);
   assert.match(flTabSrc, /state\.anchor\.vaultMaxLtvClamped/);
   assert.doesNotMatch(flTabSrc, /style=\{\{/, 'ApyxFlashLoopTab 不得使用内联 style');
+  assert.match(flTabSrc, /hasOnchainVaultState:\s*Boolean\(vs\)/);
+  assert.match(flTabSrc, /draftState\.dirty/);
   assert.match(flPanelSrc, /recommendFlashLoopGuardDraft\(refForTarget,\s*targetMarketKey,\s*prev\.guard,\s*state\.config\)/);
   assert.match(flPanelSrc, /state\.anchor\.vaultMaxLtvClamped/);
 });

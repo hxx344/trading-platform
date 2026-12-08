@@ -900,7 +900,8 @@ export function ApyxFlashLoopTab({
     return previewFlashLoopLeverage({
       equityUsdc: Number(d.equityPerTradeUsdc),
       targetSafeLtvPct: Number(d.targetSafeLtvPct),
-      vaultMaxLtvBps: vs?.maxLtvBps ?? 6_800,
+      vaultMaxLtvBps: vs ? vs.maxLtvBps : (activeMarket.lltvBps - 400),
+      hasOnchainVaultState: Boolean(vs),
       cappedCr: state.anchor.cappedCr,
       liveEstimatedCr: state.anchor.liveEstimatedCr,
       spotApyPriceUsdc: state.anchor.apySpotPrice,
@@ -1478,14 +1479,18 @@ export function ApyxFlashLoopTab({
         <small>{leveragePreview.note}</small>
         {showVaultMaxLtvClampWarn ? (
           <small className="apyx-num-warn">
-            ⚠️ 金库链上 maxLtvBps（{formatLtvBps(vs?.maxLtvBps)}）低于策略最高目标 LTV（{draftMaxTargetLtvPct.toFixed(2)}%），开仓将强制钳制在合约上限；建议在上方 Owner 操作台由 Safe 调高 maxLtvBps。
+            ⚠️ 金库链上 maxLtvBps（{formatLtvBps(vs?.maxLtvBps)}）低于策略最高目标 LTV（{draftMaxTargetLtvPct.toFixed(2)}%），开仓将强制钳制在合约上限；{draftState.dirty
+              ? '请先保存下方策略参数，再到上方 Owner 操作台由 Safe 调高 maxLtvBps。'
+              : '建议在上方 Owner 操作台由 Safe 调高 maxLtvBps。'}
           </small>
         ) : null}
       </div>
 
       {showVaultMaxLtvClampWarn ? (
         <Callout tone="warning">
-          金库合约护栏 <code>maxLtvBps</code>（{formatLtvBps(vs?.maxLtvBps)}）低于策略最高目标 LTV（{draftMaxTargetLtvPct.toFixed(2)}%）。实盘与预演将强制钳制在 <code>min(档位目标 LTV, vaultMaxLtvBps)</code> 以防链上回滚；如需释放高档 LTV，请到上方冷钱包 Owner 操作台执行 <code>setGuardConfig</code> 并点击「按当前净值推荐护栏」。
+          金库合约护栏 <code>maxLtvBps</code>（{formatLtvBps(vs?.maxLtvBps)}）低于策略最高目标 LTV（{draftMaxTargetLtvPct.toFixed(2)}%）。实盘与预演将强制钳制在 <code>min(档位目标 LTV, vaultMaxLtvBps)</code> 以防链上回滚；{draftState.dirty
+            ? <>下方配置尚有未保存改动，请先点击「保存参数」落盘后，再到上方冷钱包 Owner 操作台执行 <code>setGuardConfig</code> 并点击「按当前净值推荐护栏」。</>
+            : <>如需释放高档 LTV，请到上方冷钱包 Owner 操作台执行 <code>setGuardConfig</code> 并点击「按当前净值推荐护栏」。</>}
         </Callout>
       ) : null}
 

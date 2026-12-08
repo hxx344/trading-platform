@@ -14214,6 +14214,133 @@ test('共享 STRC 的循环贷累计平空、人工归属和旧委托恢复', as
     store, binance: makeFakeBinance(state), binanceBinding: BINANCE_BINDING, now: () => now, sleep: async () => {}, log: () => {},
   });
 
+  await t.test('自动平仓报价期间人工已平 10，稍后的交易登记保留最新手续费及人工待核', async () => {
+    const dir = tempDir(), state = account('10'), apy = 10n ** 18n;
+    const chain = defaultMockChain({ blockTimestampSec: now / 1000, collateralApy: 100n * apy, debtUsdc: 40_000_000n, borrowShares: 40_000_000n });
+    const fetchQuote = makeRouterAndBuilderFetch({ paraswapOpenOut: 1n, pendleOpenOut: 1n, paraswapCloseOut: 125_000_000n, pendleCloseOut: 125_000_000n });
+    let releaseQuote!: () => void, entered!: () => void;
+    const gate = new Promise<void>(r => { releaseQuote = r; }), started = new Promise<void>(r => { entered = r; });
+    const engine = new ApyxFlashLoopEngine({ dataDir: dir, getMonitorSnapshot: () => makeSnapshot({ now, blockNumber: chain.blockNumber }),
+      binance: makeFakeBinance(state), binanceBinding: BINANCE_BINDING, createRpcClient: () => makeFakeRpc(chain), now: () => now, sleep: async () => {}, log: () => {},
+      fetchImpl: (async (url, init) => { if (String(url).includes('pendle.finance')) { entered(); await gate; } return fetchQuote(url, init); }) as typeof fetch });
+    try {
+      await engine.setupWallet(BASE_WALLET);
+      engine.store.insertPosition(position('target', '10'));
+      // 分别驱动后台退仓与人工接口，隔离无关的行情 watcher 和 Keeper 时钟。
+      Object.assign(engine, { mode: 'live', status: 'running', sessionId: 'sale-session' });
+      const live = engine as unknown as { controlEpoch: number; executeDeLoopInternal(input: object): Promise<FlashLoopTxRecord | null> };
+      const deloop = live.executeDeLoopInternal({ blockNumber: chain.blockNumber, positionId: 'target', closeAll: true,
+        routerPreference: 'pendle', signal, reason: '自动平仓', throwOnError: true, manual: false, expectedEpoch: live.controlEpoch, expectedSessionId: engine.stateView().sessionId });
+      try {
+        await Promise.race([started, deloop.then(() => { throw new Error('未经过平仓报价'); })]);
+        await engine.manualDeLoop({ requestId: 'manual-during-quote', positionId: 'target', confirmWallet: VAULT_ADDR, forceCloseShortOnly: true }, 'operator');
+      } finally { releaseQuote(); }
+      const manual = engine.store.getPosition('target')!;
+      assert.equal(manual.unwoundHedgeQty, '10');
+      assert.ok(manual.hedgeFeeUsdc > 0);
+      assert.ok(await deloop);
+      const saved = engine.store.getPosition('target')!;
+      assert.equal(saved.unwoundHedgeQty, '10');
+      assert.equal(saved.hedgeFeeUsdc, manual.hedgeFeeUsdc);
+      assert.equal(saved.attentionReason, manual.attentionReason);
+      assert.equal(saved.status, 'attention');
+      assert.equal(state.placed.length, 1);
+    } finally { releaseQuote(); await engine.drain(); rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  for (const [label, withdrawn, spent, expected] of [
+    ['全退', 100, 100, 10], ['部分', 40, 40, 4], ['抵押品退回金库', 100, 90, 0],
+  ] as const) await t.test(`规范减仓后开空原单迟到：${label}`, async () => {
+    const dir = tempDir(), state = account('0'), block = 26_572_950, apy = 10n ** 18n;
+    let at = now;
+    state.now = () => at;
+    const chain = defaultMockChain({ blockNumber: block, blockTimestampSec: at / 1000, finalizedBlockNumber: block - 10,
+      collateralApy: BigInt(100 - withdrawn) * apy, debtUsdc: 0n, borrowShares: 0n });
+    const create = () => new ApyxFlashLoopEngine({ dataDir: dir, getMonitorSnapshot: () => makeSnapshot({ now: at, blockNumber: block }),
+      binance: makeFakeBinance(state), binanceBinding: BINANCE_BINDING, createRpcClient: () => makeFakeRpc(chain),
+      now: () => at, sleep: async () => {}, log: () => {} });
+    let engine = create();
+    try {
+      await engine.setupWallet(BASE_WALLET);
+      engine.store.insertPosition({ ...position('late', '0'), status: 'attention', attentionReason: '人工待核原开空' });
+      engine.store.insertHedge({ ...order('original', 'late'), role: 'hedge', side: 'sell', reduceOnly: false, qty: '10', remoteId: 'remote-original' });
+      const txHash = '0x' + 'da'.repeat(32), blockHash = '0x' + BigInt(block).toString(16).padStart(64, '0');
+      engine.store.insertTx({ id: 'close-late', kind: 'deloop', mode: 'live', positionId: 'late', status: 'inflight', txHash, nonce: 1,
+        targetBlock: block, blockNumber: null, blockHash: null, submitMode: 'bundle', routerMode: 'pendle', builderSummaryJson: null,
+        gasUsed: null, effectiveGasPriceWei: null, feeEth: null, equityUsdc: null, debtDeltaUsdc: null, apyDelta: -withdrawn, walletAddress: VAULT_ADDR,
+        operatorAddress: OP_ADDR, deadlineBlock: block + 6, contextJson: JSON.stringify({ positionId: 'late', targetPositionIds: ['late'],
+          marketId: MOCK_MARKET_ID, routerAddress: FLASH_LOOP_CONTRACTS.pendleV4 }), error: null, createdAt: now, updatedAt: now });
+      if (label === '全退') {
+        for (const [index, context] of ['{', JSON.stringify({ receiptEvidenceVersion: 1, marketId: MOCK_MARKET_ID, collateralSpentRaw: 'broken', withdrawnCollateralRaw: 'broken' })].entries()) {
+          const id = `unproved-${index}`, hash = '0x' + String(index + 1).repeat(64);
+          engine.store.insertPosition({ ...position(id, '0'), status: 'attention', closeTxHash: hash });
+          engine.store.insertTx({ ...engine.store.getTx('close-late')!, id, positionId: id, txHash: hash, nonce: 3 + index, status: 'confirmed', finalityState: 'finalized', contextJson: context });
+          engine.store.setMeta(`late_open_sale:${id}`, JSON.stringify([hash, '0', String(100n * apy)]));
+        }
+      }
+      chain.blockHashes.set(block, blockHash);
+      chain.receipts.set(txHash, { transactionHash: txHash, from: OP_ADDR, to: VAULT_ADDR, blockNumber: '0x' + block.toString(16), blockHash,
+        status: '0x1', logs: deloopLogs(BigInt(withdrawn) * apy, 40_000_000n, 40_000_000n, 125_000_000n, FLASH_LOOP_CONTRACTS.pendleV4, BigInt(spent) * apy) });
+      await engine.recoverOnBoot(signal);
+      assert.equal(engine.store.getHedge('original')?.status, 'unknown');
+      assert.equal(engine.store.getPosition('late')?.closedCollateralApyRaw, String(BigInt(withdrawn) * apy));
+      assert.equal(state.placed.length, 0);
+      state.shortQty = '10';
+      state.queryHook = req => { assert.equal(req.clientOrderId, 'original'); return { ...report(req, '10', true), status: 'filled' }; };
+      if (withdrawn === 40) {
+        at += 31_000;
+        await engine.maintenanceTick(signal);
+      } else {
+        await engine.drain();
+        engine = create();
+        await engine.recoverOnBoot(signal);
+      }
+      await engine.recoverOnBoot(signal);
+      assert.deepEqual(state.placed.map(o => [o.side, Number(o.quantity)]), expected ? [['buy', expected]] : []);
+      assert.equal(engine.store.getPosition('late')?.hedgeQty, '10');
+      assert.equal(engine.store.getPosition('late')?.unwoundHedgeQty, String(expected));
+      assert.equal(engine.store.getPosition('late')?.status, 'attention');
+      assert.equal(engine.store.getPosition('late')?.attentionReason, '人工待核原开空');
+    } finally { await engine.drain(); rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  await t.test('实盘已全退无对冲的 125 收回保留 25 损益，ADL 归档须原账户现场全空', async () => {
+    const dir = tempDir(), state = account('4'), chain = defaultMockChain({ blockTimestampSec: now / 1000 });
+    const engine = new ApyxFlashLoopEngine({ dataDir: dir, getMonitorSnapshot: () => makeSnapshot({ now }),
+      binance: makeFakeBinance(state), binanceBinding: BINANCE_BINDING, createRpcClient: () => makeFakeRpc(chain), now: () => now, sleep: async () => {}, log: () => {} });
+    try {
+      await engine.setupWallet(BASE_WALLET);
+      const zero = { ...position('zero', '0'), equityUsdc: 100, borrowSharesRaw: '0', closedCollateralApyRaw: String(100n * 10n ** 18n), realizedPnlUsdc: 125 };
+      engine.store.insertPosition(zero);
+      await engine.manualDeLoop({ requestId: 'zero-pnl', positionId: 'zero', confirmWallet: VAULT_ADDR, forceCloseShortOnly: true }, 'operator');
+      assert.equal(engine.store.getPosition('zero')?.realizedPnlUsdc, 25);
+      engine.store.insertPosition({ ...zero, id: 'adl', hedgeQty: '10', unwoundHedgeQty: '6', unwindAvgPrice: '100', status: 'attention' });
+      engine.store.insertPosition(position('peer', '4'));
+      const dismiss = (requestId: string) => engine.dismissPosition({ requestId, positionId: 'adl', note: '交易所账单核对完毕' }, 'operator');
+      await assert.rejects(() => dismiss('peer-not-flat'), { code: 'hedge_remaining' });
+      state.shortQty = '0';
+      state.longQty = '1';
+      await assert.rejects(() => dismiss('external-long'), { code: 'hedge_remaining' });
+      state.longQty = '0';
+      state.openOrders = [{ symbol: 'STRCUSDT' }];
+      await assert.rejects(() => dismiss('conditional'), { code: 'hedge_remaining' });
+      state.openOrders = [];
+      state.accountId = 'another-uid';
+      await assert.rejects(() => dismiss('wrong-uid'), /真实账户与原绑定不一致/);
+      state.accountId = BINANCE_BINDING.accountId;
+      engine.store.insertHedge(order('unresolved', 'peer'));
+      await assert.rejects(() => dismiss('unknown-order'), { code: 'unsettled_hedges' });
+      engine.store.updateHedge({ ...engine.store.getHedge('unresolved')!, status: 'canceled' });
+      await dismiss('flat');
+      assert.equal(engine.store.getPosition('adl')?.status, 'closed');
+      assert.equal(engine.store.getPosition('adl')?.unwoundHedgeQty, '6');
+      assert.equal(engine.store.getPosition('adl')?.realizedPnlUsdc, null);
+      assert.equal(engine.store.getPosition('peer')?.hedgeQty, '4');
+      assert.equal(JSON.parse(engine.store.getMeta('external_short_archive:adl')!).externalDifference, '4');
+      assert.equal(state.placed.length, 0);
+    } finally { await engine.drain(); rmSync(dir, { recursive: true, force: true }); }
+  });
+
   await t.test('旧单累计 2 后查无，恢复至 4 后两次六枚目标只发 2，ADL 仍保留他仓 4', async () => {
     const dir = tempDir(), store = ApyxFlashLoopStore.openInDir(dir);
     const state = account('12'), hedger = runner(store, state);

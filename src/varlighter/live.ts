@@ -2870,7 +2870,7 @@ export function createLiveTrader(deps: LiveDeps) {
         : resolveBlocker(pair, revCheckUsd ?? requestedUsd, signal.clipPolicy, signal.direction, targetIdSet);
       if (!reason && isCrossFlipMode() && (typeof checked === 'string' || (revCheckUsd !== null && checked.notionalUsd < revCheckUsd))) {
         activeMode = 'cross_unwind';
-        checked = { notionalUsd: Math.min(netMeta!.oldTotalNotionalUsd, settings.limits.perTradeUsd) };
+        checked = { notionalUsd: settings.limits.perTradeUsd };
       } else if (!reason && typeof checked === 'string') {
         reason = checked;
       }
@@ -2932,7 +2932,7 @@ export function createLiveTrader(deps: LiveDeps) {
         if (openGuardErr) {
           if (isCrossFlipMode() && signal.exactPlan && netMeta) {
             activeMode = 'cross_unwind';
-            const rebuilt = buildPlanFromExact(signal.exactPlan, Math.min(netMeta.oldTotalNotionalUsd, settings.limits.perTradeUsd), true);
+            const rebuilt = buildPlanFromExact(signal.exactPlan, settings.limits.perTradeUsd, true);
             if ('error' in rebuilt) {
               reason = rebuilt.error;
               plan = null;
@@ -2957,7 +2957,7 @@ export function createLiveTrader(deps: LiveDeps) {
         const tryCommitDowngrade = (fallbackMsg: string): boolean => {
           if (!isCrossFlipMode() || !signal.exactPlan || !netMeta) { skip(pair.key, fallbackMsg); return false; }
           activeMode = 'cross_unwind';
-          const rebuilt = buildPlanFromExact(signal.exactPlan, Math.min(netMeta.oldTotalNotionalUsd, settings.limits.perTradeUsd), true);
+          const rebuilt = buildPlanFromExact(signal.exactPlan, settings.limits.perTradeUsd, true);
           if ('error' in rebuilt) { skip(pair.key, rebuilt.error); return false; }
           const qErr = quoteProblem(pair.a, rebuilt.plan.legs[0].side, Number(rebuilt.plan.legs[0].limit))
             ?? quoteProblem(pair.b, rebuilt.plan.legs[1].side, Number(rebuilt.plan.legs[1].limit));

@@ -1318,4 +1318,86 @@ test('P0-2/P1-2/P1-3/P2-1/P2-2/P2-3/P3-2：降级三路、非对称精度余量�
     const remUsd = Math.max((rem.a.qty - rem.a.exitQty) * 100, (rem.b.qty - rem.b.exitQty) * 100);
     assert.ok(remUsd >= 10 - 1e-6, `P2-2: 跨片减仓后剩余切片名义 ${remUsd} 不得低于 minOrderUsd=10`);
   }
+
+  // C) 二轮复审 P2 修复回归：
+  // C1) prepare/commit 翻仓降级遇到现价涨幅大于历史 oldTotalNotionalUsd 时，仍按当前旧仓全量 oldTotalA=1.0 平清而非按历史名义缩水到 0.83
+  const dirUp = makeTempDir('dex-l2-markup-');
+  const storeUp = openVarLighterStore(path.join(dirUp, 'varlighter.sqlite'));
+  t.after(() => { try { storeUp.close(); } catch { /* noop */ } removeTempDir(dirUp); });
+  const keysUp = createLiveKeysStore(dirUp);
+  keysUp.set('entropy', { address: MAIN_ADDR, privateKey: AGENT_PK });
+  const hashUpA = accountHashOf('xyz', keysUp.read().keys)!;
+  const hashUpB = accountHashOf('entropy', keysUp.read().keys)!;
+  let clkUp = T0;
+  const pairUp = makePair('NVDA', 1);
+  storeUp.setState(LIVE_SETTINGS_KEY, { ...DEFAULT_LIVE_SETTINGS, on: true, pairs: [pairUp.key], limits: { ...DEFAULT_LIVE_SETTINGS.limits, perTradeUsd: 1000, slippageBps: 50 } }, clkUp);
+  storeUp.setState(LIVE_EXEC_MORE_KEY, { firstLeg: 'entropy', hedgeWaitSec: 0, hedgeRetryMs: 500, hedgeAbortBps: 10, hedgeEdgeBps: 1, revertMinNetBps: 0 }, clkUp);
+  storeUp.setState(LIVE_EXEC_BRAKES_KEY, { hedgeQuietMs: 300, openQuoteMaxAgeMs: 15_000, openSignalMaxLagMs: 5_000, volatilityPauseBps: 0, volatilityPauseSec: 0, missPauseCount: 0, missPauseSec: 0, momentumBlockBps: 0 }, clkUp);
+  storeUp.saveLive({
+    id: 'up-old-1', symbol: pairUp.key, direction: 'a_rich', ratio: 1, state: 'open', step: 'settle',
+    openedAt: clkUp - 20_000, updatedAt: clkUp - 20_000, closedAt: null,
+    a: { venue: 'xyz', accountHash: hashUpA, symbol: 'xyz:NVDA', side: 'sell', qty: 1.0, entryQuote: 100, exitQty: 0, exitQuote: 0, feesUsd: 0.05, estimated: false, market: pairUp.a.market, code: 'NVDA' },
+    b: { venue: 'entropy', accountHash: hashUpB, symbol: 'io:NVDA', side: 'buy', qty: 1.0, entryQuote: 100, exitQty: 0, exitQuote: 0, feesUsd: 0.05, estimated: false, market: pairUp.b.market, code: 'NVDA' },
+    plan: { qty: 1.0, limit: 100 }, pending: null, tries: 0, retryAt: 0, closeReason: null, singleLeg: false, netUsd: null, note: '',
+    strategy: { entrySpread: 10, entryBaseline: 0, entryRegime: 'rth', notionalUsd: 100, aFeeBps: 0.9, bFeeBps: 0.2, estimated: false, arb: true, l2Band: true },
+  });
+  const upOrders: Array<{ qty: number; reduceOnly: boolean }> = [];
+  const traderUp = createLiveTrader({
+    store: storeUp,
+    keys: keysUp,
+    now: () => clkUp,
+    log: () => {},
+    signalFor: () => new AbortController().signal,
+    trader: () => ({
+      async place(o) { upOrders.push({ qty: o.qty, reduceOnly: o.reduceOnly }); return { kind: 'done', filledQty: o.qty, avgPrice: 120, note: 'ok' }; },
+      async placeBatch(b) { return b.map(o => { upOrders.push({ qty: o.qty, reduceOnly: o.reduceOnly }); return { kind: 'done', filledQty: o.qty, avgPrice: 120, note: 'ok' }; }); },
+      async resolve() { return { kind: 'absent', reason: 'none' }; },
+    }),
+    pairOf: () => pairUp,
+    // B 腿刚在 10ms 前变价触发 hedgeQuietMs=300 拦截开新 -> 走 prepare 降级；市价由 100 涨至 120（oldTotalNotionalUsd=100 < 现价估值=120）
+    quote: leg => leg.venue === 'xyz'
+      ? { bid: 119.80, ask: 119.85, at: clkUp, changedAt: clkUp - 500, bidSz: 5, askSz: 5 }
+      : { bid: 120.00, ask: 120.05, at: clkUp, changedAt: clkUp - 10, bidSz: 5, askSz: 5 },
+    takerFeeBps: leg => leg.market.takerFeeBps ?? 1,
+    account: () => ({ at: clkUp, snapshot: { equity: 50_000, collateral: 50_000, available: 50_000, unrealizedPnl: 0, accountMode: 'unifiedAccount', positions: [] } }),
+    readAccount: async () => ({ equity: 50_000, collateral: 50_000, available: 50_000, unrealizedPnl: 0, accountMode: 'unifiedAccount', positions: [] }),
+    venueProblem: () => null,
+    otherExpectedEntropy: () => 0,
+    otherCommittedEntropy: () => 0,
+  });
+  const markupCommit = traderUp.prepare(pairUp, {
+    direction: 'a_cheap', notionalUsd: 180, signalAt: clkUp, openMode: 'parallel_ioc', iocSlippageBps: 40, l2Band: true,
+    clipPolicy: { isArb: true, maxClipsPerPair: 1, maxPairNotionalUsd: 500, clipCooldownMs: 1000, inventoryMode: 'rolling', profile: 'l2_band', l2HedgeMode: 'wide_ioc' },
+    exactPlan: { aQty: 1.5, bQty: 1.5, aExpected: 119.85, bExpected: 120.00, notionalUsd: 180 },
+    l2NetExec: { mode: 'cross_zero_flip', targets: [{ id: 'up-old-1', remA: 1.0, remB: 1.0, oldNotionalUsd: 100 }], oldTotalA: 1.0, oldTotalB: 1.0, oldTotalNotionalUsd: 100, oldDirection: 'a_rich' },
+    strategy: { entrySpread: -12, entryBaseline: 0, entryRegime: 'rth', aFeeBps: 0.9, bFeeBps: 0.2, estimated: false, arb: true, l2Band: true },
+  }, sampleAt(pairUp.key, clkUp, 119.825, 120.025));
+  assert.equal(typeof markupCommit, 'function');
+  (markupCommit as () => void)();
+  await traderUp.idle();
+  assert.equal(upOrders.length, 2);
+  assert.equal(upOrders.every(o => o.reduceOnly === true), true);
+  assert.equal(upOrders[0]!.qty, 1.0, '二轮 P2: 降级纯平不得按历史开仓名义 100 缩成 0.83，必须全平当前 1.0');
+  assert.equal(traderUp.active().length, 0);
+
+  // C2) gateOf 评估微小残仓（$8 < minOrderUsd=10）一枪翻仓时正确透传 targetIds，不被误报「已有反向持仓」
+  const hTinyGate = setupNetEngineHarness({ profile: 'l2_band', clipUsd: 60, maxPairNotionalUsd: 200 });
+  t.after(() => hTinyGate.close());
+  // 预插一笔仅 $8 残仓（0.08 * 100 = $8 < minOrderUsd=10，downRes 无法单独平清，唯有透传 targetIds 放行翻仓才 unblocked）
+  const tinyKey = pairKey({ venue: 'xyz', symbol: 'NVDA' }, { venue: 'entropy', symbol: 'NVDA' });
+  hTinyGate.store.saveLive({
+    id: 'tiny-rem-1', symbol: tinyKey, direction: 'a_rich', ratio: 1, state: 'open', step: 'settle',
+    openedAt: T0 - 20_000, updatedAt: T0 - 20_000, closedAt: null,
+    a: { venue: 'xyz', accountHash: hHashA, symbol: 'xyz:NVDA', side: 'sell', qty: 0.08, entryQuote: 8, exitQty: 0, exitQuote: 0, feesUsd: 0.01, estimated: false, market: makePair('NVDA', 1).a.market, code: 'NVDA' },
+    b: { venue: 'entropy', accountHash: hHashB, symbol: 'io:NVDA', side: 'buy', qty: 0.08, entryQuote: 8, exitQty: 0, exitQuote: 0, feesUsd: 0.01, estimated: false, market: makePair('NVDA', 1).b.market, code: 'NVDA' },
+    plan: { qty: 0.08, limit: 100 }, pending: null, tries: 0, retryAt: 0, closeReason: null, singleLeg: false, netUsd: null, note: '',
+    strategy: { entrySpread: 10, entryBaseline: 0, entryRegime: 'rth', notionalUsd: 8, aFeeBps: 0.9, bFeeBps: 0.2, estimated: false, arb: true, l2Band: true },
+  });
+  await hTinyGate.restart();
+  hTinyGate.engine.views.liveSettings({ exec: { ...(hTinyGate.store.state<Record<string, unknown>>(LIVE_EXEC_KEY) ?? {}), confirmMs: 500 } });
+  hTinyGate.clock += 5_000;
+  hTinyGate.pushL2Symbol('NVDA', [[99.85, 2.0]], [[99.88, 1.3]], [[100.00, 1.3]], [[100.02, 2.0]]);
+  const tinyCand = hTinyGate.engine.views.arb().candidates.find(c => c.key === tinyKey);
+  assert.equal(tinyCand?.gate?.blocker, null, '二轮 P2: gateOf 翻仓应透传 targetIds 放行 $8 残仓翻仓，不误报已有反向持仓');
+  assert.equal(tinyCand?.gate?.reached, true);
 });

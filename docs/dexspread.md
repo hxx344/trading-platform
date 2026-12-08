@@ -3023,7 +3023,7 @@ DEX 页面发送策略设置、配对策略切换、双腿实盘与单边剥头�
 2. **连续净仓、单笔跨片减仓与一枪跨零翻仓（零 SQLite 表结构变更）**：
    - **解除切片数量限制**：`profile === 'l2_band'` 下 `engine.ts`、`live.ts`、`backtest.ts` 移除 `maxClipsPerPair` 限制，页面折叠高级区隐藏 `maxClipsPerPair`（无报错时）与 `limits.maxOpen` 的冲突提示（保留字段结构以兼容 `standard`/`thin_edge` 与回滚）。`limits.maxOpen` 在 `l2_band` 下按**去重配对槽位**计数，单配对可无限次同向微单加仓直至 `maxPairNotionalUsd`。
    - **单笔跨片 / 一枪跨零统一规划（`invAddBps = 0`）**：
-     - 对侧轨道触发 `planL2BandArb` 时，若可新开反向仓，传入的 `headroomUsd = currentOldUsd + Math.min(clipUsd, maxPairNotionalUsd)`，且单笔发单规模按 `maxOrderUsd = Math.min(currentOldUsd + clipUsd, perTradeUsd)` 规划（否则退为 `currentOldUsd`），避免手持多片旧仓时被 `clipUsd` 卡死无法一枪跨零。
+     - 对侧轨道触发 `planL2BandArb` 时，若可新开反向仓，传入的 `headroomUsd = currentOldUsd + Math.min(clipUsd, maxPairNotionalUsd)`，且单笔发单规模按 `maxOrderUsd = Math.min(currentOldUsd + Math.min(clipUsd, maxPairNotionalUsd), perTradeUsd)` 规划（否则退为 `currentOldUsd`），避免手持多片旧仓时被 `clipUsd` 卡死无法一枪跨零。
      - `plan.aQty <= oldTotalA + stepA / 2` 且单片可覆盖：复用既有单笔 `partialClose`（`reduceOnly: true`）。
      - `plan.aQty <= oldTotalA + stepA / 2` 且需跨越 `2..K` 片：创建载体单 `P_exec`（`l2NetExec.mode = 'cross_unwind'`），整笔 `reduceOnly: true` 发单。
      - `plan.aQty > oldTotalA + stepA / 2` 且反向增量 `revA/revB` 满足 `minBase`/`minStep`/`minOrderUsd`/`maxPairNotionalUsd` 及开仓风控（余额、`MarginGuardian`、`dailyLossUsd`、`halt`/`paused`、`marketBrakeProblem`、`hedgeQuietMs`、`liveSpreadProblem`）：创建载体单 `P_exec`（`l2NetExec.mode = 'cross_zero_flip'`），以 `reduceOnly: false` 一枪全量发单；若仅反向新开被风控、资金缩量、发包前价差保护或粉尘门槛拒绝，在 `engine.ts` 规划期与 `live.ts` `prepare`/`commit`/`firstLegProblem` 均**自动降级为纯平旧仓**（`reduceOnly: true`），绝不因新仓条件未满足而错过平仓。

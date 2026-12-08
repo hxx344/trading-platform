@@ -3759,13 +3759,13 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       openPositions: risk.openPositions, openNotionalUsd: risk.openNotionalUsd, dailyNetUsd: risk.dailyNetUsd, cooldownUntil: cooldown[pair.key] ?? 0, eligible: eligible(pair),
       legBusy: legBusy(pair, risk.openKeys), feeUnknown: !fees, fallbackBaseline: l2Band ? false : (baseline?.fallback ?? false), autoPending: arb ? false : autoPending(pair.key),
     };
-    const blockOf = (evalParams: SymbolParams, economics?: { expectedNetBps: number; costBps: number }, dir?: Direction): LiveBlock | null => {
+    const blockOf = (evalParams: SymbolParams, economics?: { expectedNetBps: number; costBps: number }, dir?: Direction, l2Targets?: ReadonlySet<string>): LiveBlock | null => {
       if (snap && !snap.ready) {
         const msg = snap.blockedReason ?? '自适应参数未就绪';
         return { reason: msg, attention: msg.includes('growthMode') || msg.includes('手续费未知') };
       }
       const reason = openBlocker(sample, evalParams, effectiveGlobal, { ...context, ...economics });
-      return reason === null ? liveTrader.blocker(pair, evalParams.notionalUsd, risk.memo, clipPolicy, dir) : { reason, attention: ATTENTION_BLOCKS.has(reason) };
+      return reason === null ? liveTrader.blocker(pair, evalParams.notionalUsd, risk.memo, clipPolicy, dir, l2Targets) : { reason, attention: ATTENTION_BLOCKS.has(reason) };
     };
     if (l2Band && snap && baseline && fees && !warming) {
       const bookA = liveL2BookOf(pair.a), bookB = liveL2BookOf(pair.b);
@@ -3817,7 +3817,8 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
             maxHoldMinutes: oppDir === 'a_rich' ? snap.maxHoldMinutesRich : snap.maxHoldMinutesCheap,
             directions: [oppDir],
           };
-          const flipBlock = blockOf(flipParams, { expectedNetBps: Math.max(effectiveGlobal.minNetBps, oppRes.plan.vwapNetEdgeBps), costBps: oppSpread.buyA - oppSpread.sellA }, oppDir);
+          const targetIds = new Set(openClips.map(c => c.id));
+          const flipBlock = blockOf(flipParams, { expectedNetBps: Math.max(effectiveGlobal.minNetBps, oppRes.plan.vwapNetEdgeBps), costBps: oppSpread.buyA - oppSpread.sellA }, oppDir, targetIds);
           if (!flipBlock) return done(null, true, oppDev, oppRes.plan.vwapNetEdgeBps);
           const downRes = planL2BandArb({
             pair, direction: oppDir, aBook: bookA.snapshot, bBook: bookB.snapshot,

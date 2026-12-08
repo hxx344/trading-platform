@@ -32,7 +32,7 @@ export interface DailyReportWiringInput {
     state(): Promise<unknown>;
     ledger(): Promise<unknown>;
     dailyChanges(): Promise<unknown>;
-    positions(options: { wait?: boolean; signal?: AbortSignal }): Promise<unknown>;
+    positions(options: { wait?: boolean; waitMs?: number; signal?: AbortSignal }): Promise<unknown>;
   } | null;
   host: () => Promise<unknown>;
   status: () => unknown;
@@ -266,24 +266,52 @@ function projectDualLegState(raw: unknown, kind: 'oil' | 'hynix' | 'goldoil'): R
     jobs: summarizeJobs(raw.jobs),
   };
   if (kind === 'hynix' && isObj(raw.balance)) {
-    // BalanceRow (src/hynix/market.ts:79-105 & src/legs/pair-balance.ts:18-21): venue, status, level, reason, percent, gap, netSide
+    // BalanceRow (src/hynix/market.ts:47-60 & src/legs/pair-balance.ts:125-128): discriminated union by status ('none' | 'unpaired' | 'paired' | 'unavailable')
     const venues = Array.isArray(raw.balance.venues) ? raw.balance.venues.filter(isObj) : [];
     out.balance = {
       settingsAvailable: boolOrNull(raw.balance.settingsAvailable),
       settingsError: cleanText(raw.balance.settingsError),
       alertEnabled: isObj(raw.balance.settings) ? boolOrNull(raw.balance.settings.alertEnabled) : null,
       venues: venues.slice(0, 6).map(v => {
+        const status = strOrNull(v.status);
         const crossOffsets = Array.isArray(v.crossOffsets) ? v.crossOffsets.filter(isObj) : [];
-        return {
+        const reason = cleanText(v.reason);
+        const row: Record<string, unknown> = {
           venue: strOrNull(v.venue),
-          status: strOrNull(v.status),
+          status,
           level: strOrNull(v.level),
-          percent: numOrNull(v.percent),
-          gap: numOrNull(v.gap),
-          netSide: strOrNull(v.netSide),
-          reason: cleanText(v.reason),
-          ...(crossOffsets.length ? { crossOffsetCount: crossOffsets.length } : {}),
         };
+        if (status === 'paired') {
+          row.percent = numOrNull(v.percent);
+          row.gap = numOrNull(v.gap);
+          row.netSide = strOrNull(v.netSide);
+          if (reason) row.reason = reason;
+        } else if (status === 'unpaired') {
+          if (reason) row.reason = reason;
+          const legs = Array.isArray(v.legs) ? v.legs.filter(isObj) : [];
+          if (legs.length) {
+            row.legs = legs.slice(0, 6).map(l => ({
+              symbol: strOrNull(l.symbol),
+              side: strOrNull(l.side),
+              quantity: strOrNull(l.quantity),
+              notional: strOrNull(l.notional),
+            }));
+          }
+        } else if (status === 'none') {
+          if (crossOffsets.length) row.offsetBalanced = true;
+        } else if (reason) {
+          row.reason = reason;
+        }
+        if (crossOffsets.length) {
+          row.crossOffsetCount = crossOffsets.length;
+          row.crossOffsets = crossOffsets.slice(0, 8).map(c => ({
+            symbol: strOrNull(c.symbol),
+            side: strOrNull(c.side),
+            quantity: strOrNull(c.quantity),
+            counterparty: strOrNull(c.counterparty),
+          }));
+        }
+        return row;
       }),
     };
   }
@@ -423,9 +451,9 @@ function projectDexState(raw: unknown): Record<string, unknown> | null {
   const active = rows.filter(r => r.enabled === true || r.arb === true || isObj(r.position));
   const trading = isObj(raw.trading) ? raw.trading : null;
   return {
-    pairTotal: rows.length,
-    activeCount: active.length,
-    orphanCount: Array.isArray(raw.orphans) ? raw.orphans.length : 0,
+    pairTotal: numOrNull(raw.pairTotal) ?? rows.length,
+    activeCount: numOrNull(raw.activeCount) ?? active.length,
+    orphanCount: numOrNull(raw.orphanCount) ?? (Array.isArray(raw.orphans) ? raw.orphans.length : 0),
     trading: trading ? {
       on: boolOrNull(trading.on),
       pairCount: Array.isArray(trading.pairs) ? trading.pairs.length : 0,
@@ -539,9 +567,70 @@ function projectDexArb(raw: unknown): Record<string, unknown> | null {
     liveOn: boolOrNull(raw.liveOn),
     liveHalt: cleanText(raw.liveHalt),
     summary: isObj(raw.summary) ? raw.summary : null,
-    candidateCount: candidates.length,
-    activeCount: active.length,
+    candidateCount: numOrNull(raw.candidateCount) ?? candidates.length,
+    activeCount: numOrNull(raw.activeCount) ?? active.length,
   };
+}
+
+function projectPerpetualMonitor(summaryRaw: unknown, perpetualStatusRaw: unknown): {
+  statusCompact: Record<string, unknown> | null;
+  summaryProjected: unknown;
+} {
+  const statusObj = isObj(perpetualStatusRaw) ? perpetualStatusRaw : null;
+  const venues = statusObj && Array.isArray(statusObj.venues) ? statusObj.venues.filter(isObj) : [];
+  const degradedVenues = venues
+    .filter(v => v.status !== 'live' && v.status !== 'disabled')
+    .map(v => ({
+      id: strOrNull(v.id),
+      status: strOrNull(v.status),
+      reconnects: numOrNull(v.reconnects),
+      error: cleanText(v.error, 80),
+    }));
+  const liveVenueCount = venues.filter(v => v.status === 'live').length;
+  const totalReconnects = venues.reduce((sum, v) => sum + (numOrNull(v.reconnects) ?? 0), 0);
+  const allVenuesLive = venues.length > 0 && degradedVenues.length === 0;
+
+  const statusCompact = statusObj ? {
+    running: boolOrNull(statusObj.running),
+    connections: numOrNull(statusObj.connections),
+    venueCount: venues.length,
+    liveVenueCount,
+    allVenuesLive,
+    totalReconnects,
+    ...(degradedVenues.length ? { degradedVenues } : {}),
+  } : null;
+
+  if (!isObj(summaryRaw)) return { statusCompact, summaryProjected: summaryRaw };
+  // Preserve lightweight stubs or non-PerpetualSummary objects as-is.
+  if (summaryRaw.exchangeCount === undefined && summaryRaw.quoteCount === undefined) {
+    return { statusCompact, summaryProjected: summaryRaw };
+  }
+  const exchangeCount = numOrNull(summaryRaw.exchangeCount);
+  const onlineExchangeCount = numOrNull(summaryRaw.onlineExchangeCount);
+  const liveExchangeCount = numOrNull(summaryRaw.liveExchangeCount);
+  const allExchangesHealthy = (allVenuesLive || (exchangeCount !== null && exchangeCount > 0 && liveExchangeCount === exchangeCount)) && degradedVenues.length === 0;
+  const rawMessage = typeof summaryRaw.message === 'string' ? summaryRaw.message : '';
+  const tailMatch = /(\d+)\s*条盘口过期或缺失/.exec(rawMessage);
+  const tailInactiveBookCount = tailMatch ? Number(tailMatch[1]) : 0;
+
+  const summaryProjected: Record<string, unknown> = {
+    running: boolOrNull(summaryRaw.running),
+    venueHealth: allExchangesHealthy ? 'all_live' : 'degraded',
+    status: strOrNull(summaryRaw.status),
+    exchangeCount,
+    onlineExchangeCount,
+    liveExchangeCount,
+    baseCount: numOrNull(summaryRaw.baseCount),
+    quoteCount: numOrNull(summaryRaw.quoteCount),
+    ...(venues.length > 0 ? { totalReconnects } : {}),
+    ...(tailInactiveBookCount > 0 ? { tailInactiveBookCount } : {}),
+    ...(!allExchangesHealthy ? {
+      state: strOrNull(summaryRaw.state),
+      message: cleanText(rawMessage, 160),
+      ...(degradedVenues.length ? { degradedVenues } : {}),
+    } : {}),
+  };
+  return { statusCompact, summaryProjected };
 }
 
 function projectVarScreener(raw: unknown): Record<string, unknown> | null {
@@ -604,7 +693,7 @@ export function buildDailyReportCollectors(input: DailyReportWiringInput): Daily
       state: () => asset.state(),
       ledger: () => asset.ledger(),
       dailyChanges: () => asset.dailyChanges(),
-      positions: signal => asset.positions({ wait: false, signal }),
+      positions: signal => asset.positions({ wait: true, waitMs: 4_500, signal }),
     };
   }
 
@@ -752,19 +841,35 @@ export function buildDailyReportCollectors(input: DailyReportWiringInput): Daily
   if (input.dexForward) {
     const forward = input.dexForward;
     collectors.dex = async signal => {
-      const read = async (path: string) => {
+      const read = async (path: string): Promise<{ status: number; body: unknown } | null> => {
         try {
-          const reply = await forward({ method: 'GET', path, query: [], noFetch: true }, signal);
-          return reply.status === 200 ? reply.body : null;
+          return await forward({ method: 'GET', path, query: [], noFetch: true }, signal);
         } catch {
           return null;
         }
       };
+      const fast = await read('report-summary');
+      if (fast && fast.status === 200 && isObj(fast.body)) {
+        const body = fast.body;
+        if (!body.state && !body.live && !body.scalp && !body.arb) return null;
+        return {
+          state: projectDexState(body.state),
+          live: projectDexLive(body.live),
+          scalp: projectDexScalp(body.scalp),
+          arb: projectDexArb(body.arb),
+        };
+      }
+      // Backward compatibility when executor talks to an older DEX process without GET report-summary (404).
+      if (fast && fast.status !== 404) return null;
+      const readOk = async (path: string) => {
+        const reply = await read(path);
+        return reply && reply.status === 200 ? reply.body : null;
+      };
       const [stateRaw, liveRaw, scalpRaw, arbRaw] = await Promise.all([
-        read('state'),
-        read('live'),
-        read('scalp'),
-        read('arb'),
+        readOk('state'),
+        readOk('live'),
+        readOk('scalp'),
+        readOk('arb'),
       ]);
       if (!stateRaw && !liveRaw && !scalpRaw && !arbRaw) return null;
       return {
@@ -911,8 +1016,17 @@ export function buildDailyReportCollectors(input: DailyReportWiringInput): Daily
     collectors.market = async signal => {
       const out: Record<string, unknown> = {};
       if (input.monitor) {
-        out.monitorStatus = safeCall(() => input.monitor!.status());
-        out.perpetualSummary = safeCall(input.monitor.perpetualSummary);
+        const rawMonitorStatus = safeCall(() => input.monitor!.status());
+        const rawPerpSummary = safeCall(input.monitor.perpetualSummary);
+        const perpStatusRaw = isObj(rawMonitorStatus) ? rawMonitorStatus.perpetual : null;
+        const { statusCompact, summaryProjected } = projectPerpetualMonitor(
+          rawPerpSummary ?? (isObj(perpStatusRaw) ? perpStatusRaw.summary : null),
+          perpStatusRaw,
+        );
+        out.monitorStatus = isObj(rawMonitorStatus) && statusCompact
+          ? { ...rawMonitorStatus, perpetual: statusCompact }
+          : rawMonitorStatus;
+        out.perpetualSummary = summaryProjected;
         const chainArb = safeCall(input.monitor.chainArbBackground);
         if (isObj(chainArb)) {
           const settings = isObj(chainArb.settings) ? chainArb.settings : null;

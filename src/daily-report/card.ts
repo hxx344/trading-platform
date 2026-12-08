@@ -96,7 +96,11 @@ function buildNetWorthElements(record: DailyReportRecord): unknown[] {
       ...(!noDailyBaseline && nw.liveAdjustedUsd !== null && nw.adjustedUsd !== null && Math.abs(nw.liveAdjustedUsd - nw.adjustedUsd) >= 0.01
         ? [`实时账本 ${fmtUsd(nw.liveAdjustedUsd)}`]
         : []),
-      ...(nw.knownCashFlowUsd !== null ? [`已知资金流 ${fmtUsd(nw.knownCashFlowUsd, true)}`] : []),
+      ...(nw.knownCashFlowUsd !== null
+        ? [`已知资金流 ${fmtUsd(nw.knownCashFlowUsd, true)}`]
+        : nw.cashFlowStatus === 'none'
+          ? ['已登记资金流 0.00']
+          : []),
       ...(nw.knownPositionChangeUsd !== null ? [`已知持仓贡献 ${fmtUsd(nw.knownPositionChangeUsd, true)}`] : []),
       ...(nw.unexplainedUsd !== null ? [`未解释差额 ${fmtUsd(nw.unexplainedUsd, true)}`] : []),
     ];

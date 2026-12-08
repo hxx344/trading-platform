@@ -306,3 +306,47 @@ test('依赖巡检：告警入队失败时不记作已发，下一轮补发首�
   await step(1_000);
   assert.equal(sent.filter(text => text.startsWith('【行情服务已重启】')).length, 1);
 });
+
+test('依赖巡检：DEX 与行情服务版本升级换新实例（build 变化且无崩溃）不误报重启告警，同版本重启或带崩溃仍告警', async () => {
+  const clock = { now: 0 };
+  const sent: string[] = [], logs: string[] = [];
+  let dexState = { instance: 'd1', build: 'build-v1', protocol: 1, process: { rss: 1, heapUsed: 1, loopDelayMs: 1 }, crash: null as { at: number; key: string; text: string } | null, token: null };
+  let marketState = { instance: 'm1', build: 'mkt-v1' };
+  const watch = createHealthWatch({
+    marketSocketPath: '/run/market.sock',
+    dexSocketPath: '/run/dex.sock',
+    now: () => clock.now,
+    log: line => logs.push(line),
+    notify: text => sent.push(text),
+    streams: () => [],
+    probeMarket: async () => ({ ...marketState }),
+    probeDex: async () => ({ ...dexState }),
+  });
+  await watch.tick();
+  assert.equal(sent.length, 0);
+
+  // 1) 正常版本升级（build 变化且无 crash）：仅记普通日志，不发重启告警、不增 restarts
+  dexState = { ...dexState, instance: 'd2', build: 'build-v2', crash: null };
+  marketState = { instance: 'm2', build: 'mkt-v2' };
+  clock.now += 10_000;
+  await watch.tick();
+  assert.equal(sent.length, 0, '版本升级切换实例不应触发重启告警');
+  assert.equal(watch.view().dex?.restarts, 0);
+  assert.equal(watch.view().market?.restarts, 0);
+  assert.ok(logs.some(l => l.includes('DEX 价差服务已切换至新版本实例')));
+  assert.ok(logs.some(l => l.includes('行情服务已切换至新版本实例')));
+
+  // 2) 同版本意外重启（build 不变）：必须触发告警并计入 restarts
+  dexState = { ...dexState, instance: 'd3', build: 'build-v2', crash: null };
+  clock.now += 10_000;
+  await watch.tick();
+  assert.equal(watch.view().dex?.restarts, 1);
+  assert.equal(sent.filter(text => text.startsWith('【DEX 价差服务已重启】')).length, 1);
+
+  // 3) 即使 build 变化但携带崩溃记录：仍必须告警
+  dexState = { ...dexState, instance: 'd4', build: 'build-v3', crash: { at: clock.now, key: 'k1', text: 'boom' } };
+  clock.now += 10_000;
+  await watch.tick();
+  assert.equal(watch.view().dex?.restarts, 2);
+  assert.equal(sent.filter(text => text.startsWith('【DEX 价差服务已重启】')).length, 2);
+});

@@ -14103,3 +14103,58 @@ test('R3 Round-2 回归 [P2-2]：多 nonce 待终局场景下 executeVaultOperat
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('旧版 apyx-wallet.json（cc48fa18 前格式）：严格拒载、给清晰脱敏迁移提示并支持受控清理', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'apyx-legacy-wallet-'));
+  const secretPk = '0x' + 'ab'.repeat(32);
+  const secretRpc = 'https://eth-mainnet.g.alchemy.com/v2/SUPER_SECRET_KEY_12345';
+  try {
+    writeFileSync(join(dir, APYX_WALLET_FILE), JSON.stringify({
+      mode: 'vault',
+      operatorPrivateKey: secretPk,
+      vaultAddress: '0x1111111111111111111111111111111111111111',
+      expectedOwner: '0x2222222222222222222222222222222222222222',
+      creationTxHash: '0x' + 'cd'.repeat(32),
+      rpcUrl: secretRpc,
+    }));
+
+    const now = 1_800_000_000_000;
+    const engine = new ApyxExecEngine({
+      dataDir: dir,
+      getMonitorSnapshot: () => makeSnapshot({ now }),
+      log: () => {},
+    });
+    try {
+      const view = engine.stateView();
+      assert.equal(view.wallet.configured, false, '旧版金库配置必须保持 fail-closed 拒载');
+      assert.equal(view.wallet.filePresent, true, 'stateView 须告知磁盘存在无效钱包文件以便页面展示清理入口');
+      assert.ok(view.wallet.error?.includes('旧版 Apyx Vault'), `期望旧版提示，实际：${view.wallet.error}`);
+      assert.equal(view.wallet.error?.includes(secretPk), false, '错误提示绝不得泄露私钥');
+      assert.equal(view.wallet.error?.includes('SUPER_SECRET_KEY'), false, '错误提示绝不得泄露 RPC 密钥');
+
+      // 错误确认口令拒绝清除
+      await assert.rejects(
+        () => engine.resetWallet({ confirm: '0x1111111111111111111111111111111111111111' }),
+        { status: 400, code: 'confirm_mismatch' },
+      );
+      assert.equal(existsSync(join(dir, APYX_WALLET_FILE)), true);
+
+      // 显式确认口令清除无效旧文件
+      const cleared = await engine.resetWallet({ confirm: 'REMOVE_INVALID_WALLET' });
+      assert.equal(existsSync(join(dir, APYX_WALLET_FILE)), false);
+      assert.equal(cleared.wallet.configured, false);
+      assert.equal(cleared.wallet.filePresent, false);
+      assert.equal(cleared.wallet.error, null);
+
+      // 文件已清除后再次调用仍按无钱包 409 处理
+      await assert.rejects(
+        () => engine.resetWallet({ confirm: 'REMOVE_INVALID_WALLET' }),
+        { status: 409, code: 'wallet_missing' },
+      );
+    } finally {
+      await engine.drain();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});

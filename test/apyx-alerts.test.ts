@@ -1025,10 +1025,10 @@ test('P2：旧版 15 键 apyx.sqlite 告警配置向后兼容升级 + 6 类新�
   }), clock);
   assert.equal(sent.length, 0);
 
-  // 3) 同时触发 5 项数值前兆告警 + GraphQL 高 TVL 新池高利率（低 TVL 新池忽略）
+  // 3) 同时触发 5 项数值前兆告警 + GraphQL 高 TVL 新池高利率（低 TVL 新池忽略）；
+  //    STRC 极端负资金费需连续 2 个不同时间戳样本确认，首轮不误报，次轮新样本确认触发
   clock += 30_000;
-  engine.evaluateSnapshot(makeSnapshot({
-    at: clock,
+  const breachParams = {
     apxMid: 0.955,
     cappedCr: 0.96,
     estimatedLiveCr: 0.958,
@@ -1046,7 +1046,16 @@ test('P2：旧版 15 键 apyx.sqlite 告警配置向后兼容升级 + 6 类新�
       borrowApy: 0.55,
       oracleVsSpotPct: 0.4,
     },
-  }), clock);
+  };
+  engine.evaluateSnapshot(makeSnapshot({ at: clock, ...breachParams }), clock);
+  assert.equal(
+    engine.view().history.some(h => h.kind === 'strc_funding_extreme'),
+    false,
+    'STRC 负资金费单次样本毛刺不得立刻触发告警',
+  );
+  // 第 2 个不同时间戳新鲜样本确认触发 strc_funding_extreme
+  clock += 30_000;
+  engine.evaluateSnapshot(makeSnapshot({ at: clock, ...breachParams }), clock);
 
   const triggeredKinds = engine.view().history.map(h => h.kind);
   assert.ok(triggeredKinds.includes('morpho_borrow_apy_high'));
@@ -2048,6 +2057,76 @@ test('P2-6 alerts.ts：砸盘与 CR 骤降入队失败不丢告警且有界重�
       cappedCrUpdatedAt: clock - 5_000,
     }), clock);
     assert.equal(sent.length, sentBeforeDupCheck, '提交 lastCrRound 后不得重复告警');
+
+    store.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('STRC 极端负资金费两样本防抖：过滤整点单次毛刺、同时间戳不自确认、两连样本触发且恢复即时推送', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'apyx-alerts-strc-debounce-'));
+  try {
+    const store = createApyxStore({ dir, now: () => clock, log: () => {} });
+    const sent: string[] = [];
+    let clock = 1_776_200_000_000;
+    const engine = createApyxAlertEngine({
+      store,
+      now: () => clock,
+      notify: msg => { sent.push(msg); return true; },
+    });
+    engine.save({
+      expectedRevision: 0,
+      config: {
+        ...DEFAULT_APYX_ALERT_CONFIG,
+        enabled: true,
+        strcNegFundingMaxPct: 40,
+        notifyRecovery: true,
+        liveCrDiscountPct: null,
+        liveCrPremiumPct: null,
+        cappedCrDiscountPct: null,
+        cappedCrFloor: null,
+        apyVaultDiscountPct: null,
+        curveUsdcShareMinPct: null,
+        morphoUtilMaxPct: null,
+        morphoBorrowApyMaxPct: null,
+        morphoOracleDevMaxPct: null,
+        apyVaultRateDrawdownBps: null,
+        apxSupplySpikePct: null,
+        dumpTxApxUsd: null,
+        dump5mApxUsd: null,
+        crRoundDropPct: null,
+        sourceStaleEnabled: false,
+        subSourceStaleEnabled: false,
+      },
+    });
+
+    // 1) 模拟 09:00 整点结算毛刺（-289.26%），同时间戳重复轮询也不自确认
+    const spikeSnap = makeSnapshot({ at: clock, strcFundingAnnualized: -2.8926 });
+    engine.evaluateSnapshot(spikeSnap, clock);
+    clock += 15_000;
+    engine.evaluateSnapshot(spikeSnap, clock); // 同一 sample updatedAt
+    assert.equal(sent.length, 0, '单次样本及同时间戳重复轮询不得触发告警');
+
+    // 2) 09:01 反转回 +227.14% -> 计数清零，零告警零恢复
+    clock += 45_000;
+    engine.evaluateSnapshot(makeSnapshot({ at: clock, strcFundingAnnualized: 2.2714 }), clock);
+    assert.equal(sent.length, 0);
+
+    // 3) 真正持续极端负资金费：两个不同时间戳的新鲜样本确认触发
+    clock += 60_000;
+    engine.evaluateSnapshot(makeSnapshot({ at: clock, strcFundingAnnualized: -0.95 }), clock);
+    assert.equal(sent.length, 0);
+    clock += 60_000;
+    engine.evaluateSnapshot(makeSnapshot({ at: clock, strcFundingAnnualized: -1.05 }), clock);
+    assert.equal(sent.length, 1);
+    assert.ok(sent[0]!.includes('STRC 极端负资金费'));
+
+    // 4) 回归正常后单次即发恢复卡（不对恢复做防抖）
+    clock += 60_000;
+    engine.evaluateSnapshot(makeSnapshot({ at: clock, strcFundingAnnualized: -0.05 }), clock);
+    assert.equal(sent.length, 2);
+    assert.ok(sent[1]!.includes('STRC 资金费率已恢复'));
 
     store.close();
   } finally {

@@ -827,6 +827,8 @@ export function createApyxAlertEngine(options: ApyxAlertEngineOptions): ApyxAler
   let rpcProblemSince: number | null = null;
   let strcProblemSince: number | null = null;
   let morphoProblemSince: number | null = null;
+  // STRC 极端负资金费需连续 2 个不同时间戳的新鲜样本确认，过滤整点结算窗口的单点毛刺（仅驻内存，重启自动清零）
+  let strcFundingStreak: { count: number; lastSampleAt: number } | null = null;
   let lastTestAt = 0;
   // 推送入队失败时保留规则武装状态并做有界退避重试，避免关键告警永久丢失或刷爆内存历史
   const ENQUEUE_RETRY_BACKOFFS_MS = [0, 15_000, 60_000, 300_000] as const;
@@ -1576,7 +1578,10 @@ export function createApyxAlertEngine(options: ApyxAlertEngineOptions): ApyxAler
         }
       }
 
-      if (!cfg.enabled) return;
+      if (!cfg.enabled) {
+        strcFundingStreak = null;
+        return;
+      }
 
       const ownBatch = !explicitBatch;
       try {
@@ -1765,7 +1770,8 @@ export function createApyxAlertEngine(options: ApyxAlertEngineOptions): ApyxAler
           morphoProblemSince = null;
         }
 
-        // 13. P2 前兆告警(4)：STRC 永续极端负资金费率（独立于主 ETH RPC，仅要求 STRC 源新鲜）
+        // 13. P2 前兆告警(4)：STRC 永续极端负资金费率（独立于主 ETH RPC，仅要求 STRC 源新鲜；
+        // 武装态需连续 2 个不同时间戳的新鲜样本才触发，过滤整点结算瞬时毛刺；已触发态保持即时恢复）
         if (
           cfg.strcNegFundingMaxPct !== null
           && strcFresh
@@ -1776,12 +1782,33 @@ export function createApyxAlertEngine(options: ApyxAlertEngineOptions): ApyxAler
           const rearmAt = Math.max(0, roundDigits(cfg.strcNegFundingMaxPct - h, 2));
           const sev: ApyxAlertSeverity = negFundingPct >= Math.max(cfg.strcNegFundingMaxPct * 1.5, 80) ? 'critical' : 'warning';
           const venue = snapshot.strc.primaryVenue ?? snapshot.strc.source;
+          const breach = negFundingPct >= cfg.strcNegFundingMaxPct;
+          const rearm = negFundingPct <= rearmAt && negFundingPct < cfg.strcNegFundingMaxPct;
+          const prevStrcRule = ruleStates.get('strc_funding_extreme');
+          const isArmed = prevStrcRule ? prevStrcRule.armed : true;
+          let confirmedTrigger = false;
+          if (!isArmed) {
+            if (rearm) strcFundingStreak = null;
+            confirmedTrigger = breach;
+          } else if (breach) {
+            const primaryVenueRow = snapshot.strc.venues.find(v => v.venue === snapshot.strc.primaryVenue) ?? snapshot.strc.venues[0];
+            const sampleAt = primaryVenueRow?.updatedAt ?? snapshot.sources.strc.at ?? at;
+            const maxGapMs = Math.max(snapshot.staleAfterMs, 10 * 60_000);
+            if (!strcFundingStreak || sampleAt < strcFundingStreak.lastSampleAt || sampleAt - strcFundingStreak.lastSampleAt > maxGapMs) {
+              strcFundingStreak = { count: 1, lastSampleAt: sampleAt };
+            } else if (sampleAt > strcFundingStreak.lastSampleAt) {
+              strcFundingStreak = { count: strcFundingStreak.count + 1, lastSampleAt: sampleAt };
+            }
+            confirmedTrigger = strcFundingStreak.count >= 2;
+          } else {
+            strcFundingStreak = null;
+          }
           evaluateStateRule({
             ruleKey: 'strc_funding_extreme',
             kind: 'strc_funding_extreme',
             severity: sev,
-            triggered: negFundingPct >= cfg.strcNegFundingMaxPct,
-            rearm: negFundingPct <= rearmAt && negFundingPct < cfg.strcNegFundingMaxPct,
+            triggered: confirmedTrigger,
+            rearm,
             value: negFundingPct,
             threshold: cfg.strcNegFundingMaxPct,
             cooldownMs,
@@ -1808,6 +1835,8 @@ export function createApyxAlertEngine(options: ApyxAlertEngineOptions): ApyxAler
               detail: `恢复线负费 ≤ ${rearmAt}%`,
             },
           });
+        } else {
+          strcFundingStreak = null;
         }
 
         // 后续链上与价差规则均要求 ETH RPC 快照新鲜，严防过期缓存误报（D2/L049）
@@ -2430,6 +2459,9 @@ export function createApyxAlertEngine(options: ApyxAlertEngineOptions): ApyxAler
       if (prev.morphoUtilMaxPct !== next.morphoUtilMaxPct) rearmPrefix('morpho_util_high:', at);
       if (prev.morphoBorrowApyMaxPct !== next.morphoBorrowApyMaxPct) rearmPrefix('morpho_borrow_apy_high:', at);
       if (prev.morphoOracleDevMaxPct !== next.morphoOracleDevMaxPct) rearmPrefix('morpho_oracle_deviation:', at);
+      if (prev.strcNegFundingMaxPct !== next.strcNegFundingMaxPct || !next.enabled || next.strcNegFundingMaxPct === null) {
+        strcFundingStreak = null;
+      }
       if (prev.strcNegFundingMaxPct !== next.strcNegFundingMaxPct) rearmKey('strc_funding_extreme', at);
       if (prev.apyVaultRateDrawdownBps !== next.apyVaultRateDrawdownBps) rearmKey('apy_vault_rate_drawdown', at);
       if (prev.apxSupplySpikePct !== next.apxSupplySpikePct) rearmKey('apx_supply_spike', at);

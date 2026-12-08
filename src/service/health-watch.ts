@@ -156,9 +156,9 @@ export function createHealthWatch({ marketSocketPath, dexSocketPath, controlPort
   let restartPending: boolean | 'failing' = false;
   const blank = (): ProcessHealth => ({ ok: null, checkedAt: null, lastOkAt: null, error: null, restarts: 0 });
   const market = marketSocketPath ? blank() : null, control = controlPort !== undefined ? blank() : null;
-  let marketInstance: string | null = null;
+  let marketInstance: string | null = null, marketBuild: string | null = null;
   const dex = dexSocketPath ? blank() : null;
-  let dexInstance: string | null = null, dexRestartPending: boolean | 'failing' = false;
+  let dexInstance: string | null = null, dexBuild: string | null = null, dexRestartPending: boolean | 'failing' = false;
   const record = (row: ProcessHealth, error: unknown | null) => {
     row.checkedAt = now();
     row.ok = error === null;
@@ -168,11 +168,20 @@ export function createHealthWatch({ marketSocketPath, dexSocketPath, controlPort
   async function checkMarket(): Promise<void> {
     if (!market || !marketSocketPath) return;
     try {
-      const status = await probeMarket(marketSocketPath) as { instance?: unknown } | null;
+      const status = await probeMarket(marketSocketPath) as { instance?: unknown; build?: unknown } | null;
       const instance = typeof status?.instance === 'string' ? status.instance : null;
+      const build = typeof status?.build === 'string' && status.build ? status.build : null;
       record(market, null);
-      if (instance && marketInstance && instance !== marketInstance) { market.restarts += 1; restartPending = true; }
+      if (instance && marketInstance && instance !== marketInstance) {
+        if (build && marketBuild && build !== marketBuild) {
+          log('行情服务已切换至新版本实例（升级重启）');
+        } else {
+          market.restarts += 1;
+          restartPending = true;
+        }
+      }
       if (instance) marketInstance = instance;
+      if (build) marketBuild = build;
     } catch (error) { record(market, error); }
     // Outside the probe: a notifier that cannot queue is not a market that cannot be reached.
     if (restartPending) {
@@ -186,10 +195,19 @@ export function createHealthWatch({ marketSocketPath, dexSocketPath, controlPort
     if (!dex || !dexSocketPath) return;
     try {
       const status = await probeDex(dexSocketPath);
+      const build = typeof status.build === 'string' && status.build ? status.build : null;
       record(dex, null);
       dex.process = status.process;
-      if (dexInstance && status.instance !== dexInstance) { dex.restarts += 1; dexRestartPending = true; }
+      if (dexInstance && status.instance !== dexInstance) {
+        if (build && dexBuild && build !== dexBuild && !status.crash) {
+          log('DEX 价差服务已切换至新版本实例（升级重启）');
+        } else {
+          dex.restarts += 1;
+          dexRestartPending = true;
+        }
+      }
       dexInstance = status.instance;
+      if (build) dexBuild = build;
     } catch (error) { record(dex, error); }
     if (dexRestartPending) {
       try { notify('【DEX 价差服务已重启】DEX 价差进程（trading-platform-dex）换了新实例，采集与模拟盘已重新开始；如非升级所致，请查看该服务日志（journalctl -u trading-platform-dex）'); dexRestartPending = false; }

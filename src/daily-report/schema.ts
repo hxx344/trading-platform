@@ -91,6 +91,9 @@ export interface DailyNetWorthFact {
   heldChangeUsd: number | null;
   withdrawnChangeUsd: number | null;
   knownCashFlowUsd: number | null;
+  cashFlowStatus?: 'known' | 'none' | 'incomplete' | 'missing';
+  cashFlowPending?: number;
+  cashFlowMissingRate?: number;
   knownPositionChangeUsd: number | null;
   unexplainedUsd: number | null;
   topSources: DailyNetWorthSourceFact[];

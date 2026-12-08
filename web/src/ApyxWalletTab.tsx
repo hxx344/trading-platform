@@ -227,6 +227,30 @@ export function ApyxWalletTab({ state, liveError = null, onRefresh, onExpired }:
     }
   };
 
+  const handleClearInvalidWallet = async () => {
+    if (busyRef.current) return;
+    const ok = await dialog.confirm(
+      '确认从服务器磁盘清除无法加载的旧版或损坏 apyx-wallet.json 配置？\n（链上金库合约与资产不受影响；清除后可导入新版 profile.json 重新绑定通用金库）',
+      { title: '清除无效钱包配置', confirmLabel: '确认清除', cancelLabel: '取消', tone: 'danger' },
+    );
+    if (!ok || !dialog.isAlive() || busyRef.current) return;
+    if (stateRef.current.wallet.configured || !stateRef.current.wallet.filePresent) {
+      setNotice({ tone: 'warning', text: '确认期间钱包状态已变化，已取消清除' });
+      return;
+    }
+    setBusySync(true);
+    setNotice(null);
+    try {
+      await api(`${APYX_EXEC_BASE}/wallet/reset`, { body: { confirm: 'REMOVE_INVALID_WALLET' }, timeoutMs: 15_000 });
+      setNotice({ tone: 'info', text: '磁盘上的无效钱包配置已清除，现在可以绑定新版通用金库' });
+      await onRefresh();
+    } catch (error) {
+      handleError(error, '清除无效钱包配置失败');
+    } finally {
+      setBusySync(false);
+    }
+  };
+
   const handleRevokeApproval = async (token: 'USDC' | 'apxUSD') => {
     if (busyRef.current) return;
     const snap = stateRef.current.wallet;
@@ -443,6 +467,14 @@ export function ApyxWalletTab({ state, liveError = null, onRefresh, onExpired }:
           <div className="apyx-stack">
             {typeof window !== 'undefined' && insecurePage(window.location) ? (
               <Callout tone="warning">当前为非本机且非 Tailscale 的明文 HTTP 访问，建议通过 HTTPS、Tailscale 或本机隧道录入私钥。</Callout>
+            ) : null}
+            {w.error || w.filePresent ? (
+              <Callout
+                tone="error"
+                action={w.filePresent ? { label: '清除无效钱包配置', onClick: () => void handleClearInvalidWallet() } : undefined}
+              >
+                {w.error ?? '磁盘存在无法加载的 apyx-wallet.json，请清除后重新绑定通用金库。'}
+              </Callout>
             ) : null}
             <Callout tone="info">
               还没有金库时，用下方「一键部署」以冷钱包直接部署，完成后会自动填好绑定表单；已有金库就导入 <code>profile.json</code>，核对冷钱包 Owner 后填入 Operator 私钥即可绑定。

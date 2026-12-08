@@ -21,7 +21,7 @@
 
 **失败时会怎样、怎么回退**
 
-- 单模块采集超时（3 秒单源上限、8 秒总采集上限）或失败：仅该采集源标为 `unavailable`/`degraded`，其余模块照常生成汇报，绝不阻塞交易主循环。
+- 单模块采集超时（默认 3 秒、DEX 摘要 5 秒、跨所持仓 5.5 秒、总采集上限 8 秒）或失败：仅该采集源标为 `unavailable`/`degraded`，其余模块照常生成汇报，绝不阻塞交易主循环。
 - `daily-report.sqlite` 不可打开或写库失败：降级为 503 与页面提示，异常全程隔离不产生 `unhandledRejection`。
 - 独立日报机器人未配置或飞书发送失败：日报仍落库留档（标 `skipped` 或 `failed`），页面提供「重发到飞书」按钮，绝不降级发往告警或定时摘要机器人。
 - `agy` 凭据过期：自动暂停定时汇报、页面展示 `sudo -u trading-platform HOME=/var/lib/trading-platform agy acp --login` 恢复指引、按 `episode` 单轮去重发一条系统告警；重新登录后手动生成一次即自动恢复。
@@ -47,7 +47,7 @@
 ## 4 资产账本净值日变动与双重脱敏边界
 
 - **净值口径**：服务端只读读取 `asset.state()`、`asset.ledger()`、`asset.dailyChanges()`（走 `reader.snapshot()` 单只读事务，零外网请求），采用 UTC+8 自然日与 12:00 UTC+8 日报对齐。页面与飞书卡片顶部的总净值、日变动、持有/出金、已知资金流、已知持仓贡献与未解释差额全部直接绑定随日报落库的 `facts.netWorth`；若最新快照非今日（`staleSnapshot`）、跨日（`gapDays > 1`）或含缺失估值（`partial`）均显式标出，严禁把 `unexplained` 命名为交易收益。
-- **全平台采集与双重脱敏**：`src/daily-report/collector.ts` 并发采集系统健康/问题日志、资产与持仓缓存、ASTER、原油/海力士/金油/原生跨所、期权与 Deribit IV、Aster 接针、DEX 价差（经 `dex.forward.page(..., noFetch: true)` IPC）、MEV、Apyx（`touch: false`）、资金费组合、行情监控/Var 筛选与 EQN 快讯。所有快照先经显式字段投影，再经每轮随机密钥 `createRedactor(randomBytes(32))` 统一脱敏；日志与快讯包裹在每轮随机 `nonce` 不可信边界内；发送前再由 `assertNoSecretLeak` 拦截任何意外残留的飞书 Webhook、`tpr_` 令牌、PEM 私钥或 64 位十六进制私钥；总提示词按 5 档分级裁剪控制在 44 KiB 目标内（远低于 96 KiB 上限）。
+- **全平台采集与双重脱敏**：`src/daily-report/collector.ts` 并发采集系统健康/问题日志（折叠常规升级启停通知、严格保留故障类日志）、资产与持仓缓存（`wait: true, waitMs: 4500`，排除 `unsupported` 范围误计异常）、ASTER、原油/海力士（保留跨所抵消 `crossOffsets` 明细、按 `status` 分支投影）/金油/原生跨所、期权与 Deribit IV、Aster 接针、DEX 价差（优先 `dex.forward.page` 轻量只读路由 `GET report-summary`，兼容旧版 404 回退 4 路，均 `noFetch: true`）、MEV、Apyx（`touch: false`）、资金费组合、行情监控（区分交易所全部 live 与真实断流）/Var 筛选与 EQN 快讯。所有快照先经显式字段投影，再经每轮随机密钥 `createRedactor(randomBytes(32))` 统一脱敏；日志与快讯包裹在每轮随机 `nonce` 不可信边界内；发送前再由 `assertNoSecretLeak` 拦截任何意外残留的飞书 Webhook、`tpr_` 令牌、PEM 私钥或 64 位十六进制私钥；总提示词按 5 档分级裁剪控制在 44 KiB 目标内（远低于 96 KiB 上限）。
 
 ## 5 定时调度、昨日记忆与飞书卡片 2.0
 

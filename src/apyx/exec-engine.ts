@@ -98,6 +98,7 @@ import {
   parseDecimalToRaw,
   planApproveTransaction,
   planVaultOperatorTx,
+  APYX_REMOVE_INVALID_WALLET_CONFIRM,
   readApyxWallet,
   readLegacyDeployIdentity,
   readOnchainCowFilledAmount,
@@ -359,6 +360,7 @@ export interface ApyxExecStateView {
   };
   wallet: {
     configured: boolean;
+    filePresent?: boolean;
     mode: ApyxWalletMode | null;
     address: string | null;
     tradingAddress: string | null;
@@ -2228,10 +2230,17 @@ export class ApyxExecEngine {
         throw new ContractError(409, 'live_running', '实盘运行或暂停中禁止移除热钱包，请先停止并结清在途订单');
       }
       const tradeAddr = this.tradingAddress();
-      if (!tradeAddr || !this.wallet) throw new ContractError(409, 'wallet_missing', '当前未录入热钱包');
       const raw = body && typeof body === 'object' && !Array.isArray(body) ? body as Record<string, unknown> : {};
-      if (typeof raw.confirm !== 'string' || lower(raw.confirm.trim()) !== tradeAddr) {
-        throw new ContractError(400, 'confirm_mismatch', this.walletMode() === 'vault' ? '确认地址与当前 Vault 金库地址不一致' : '确认地址与当前热钱包地址不一致');
+      const removingInvalidFile = !this.wallet && hasApyxWalletFile(this.dataDir);
+      if (removingInvalidFile) {
+        if (typeof raw.confirm !== 'string' || raw.confirm.trim() !== APYX_REMOVE_INVALID_WALLET_CONFIRM) {
+          throw new ContractError(400, 'confirm_mismatch', '确认口令无效，未清除磁盘上的无效钱包配置');
+        }
+      } else {
+        if (!tradeAddr || !this.wallet) throw new ContractError(409, 'wallet_missing', '当前未录入热钱包');
+        if (typeof raw.confirm !== 'string' || lower(raw.confirm.trim()) !== tradeAddr) {
+          throw new ContractError(400, 'confirm_mismatch', this.walletMode() === 'vault' ? '确认地址与当前 Vault 金库地址不一致' : '确认地址与当前热钱包地址不一致');
+        }
       }
       if (this.store.listTrackingCowOrders('live').length > 0) {
         throw new ContractError(409, 'open_orders', '仍有未结清的实盘 CoW 挂单，请等其撤销或过期结清后再移除热钱包');
@@ -2242,7 +2251,7 @@ export class ApyxExecEngine {
       if (this.store.listProvisionalKyberFillEvents().length > 0) {
         throw new ContractError(409, 'provisional_kyber_fills', '仍有等待主网 finalized 终局核验的 Kyber 成交事件，请等其终局后再移除热钱包');
       }
-      if (this.store.listKyberDust(tradeAddr).some(d => BigInt(d.accumulatedUsdcRaw) > 0n || BigInt(d.accumulatedQtyRaw) > 0n)) {
+      if (this.store.listKyberDust(tradeAddr ?? undefined).some(d => BigInt(d.accumulatedUsdcRaw) > 0n || BigInt(d.accumulatedQtyRaw) > 0n)) {
         throw new ContractError(409, 'unhedged_kyber_dust', '仍有未归并的 Kyber 尾差碎单缓冲余额，请人工核对归零后再移除热钱包');
       }
       if (this.store.listActivePositions('live').length > 0) {
@@ -2273,7 +2282,11 @@ export class ApyxExecEngine {
       this.bootRecovered = false;
       this.bootRecoveryError = null;
       this.bootRecoveryPromise = null;
-      this.onAlert?.('apyx-progress', `【Apyx 钱包配置已移除】原交易地址 ${tradeAddr.slice(0, 6)}…${tradeAddr.slice(-4)} 已从磁盘删除`);
+      if (removingInvalidFile) {
+        this.onAlert?.('apyx-progress', '【Apyx 无效钱包配置已清除】磁盘上的旧版或损坏 apyx-wallet.json 已移除');
+      } else {
+        this.onAlert?.('apyx-progress', `【Apyx 钱包配置已移除】原交易地址 ${tradeAddr!.slice(0, 6)}…${tradeAddr!.slice(-4)} 已从磁盘删除`);
+      }
       return this.stateView();
     });
   }
@@ -8735,6 +8748,7 @@ export class ApyxExecEngine {
       },
       wallet: {
         configured: Boolean(this.wallet),
+        filePresent: hasApyxWalletFile(this.dataDir),
         mode: walletMode,
         address: tradeAddr,
         tradingAddress: tradeAddr,

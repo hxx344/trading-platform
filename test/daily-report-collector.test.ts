@@ -498,3 +498,249 @@ test('采集器与真实模块接线：单日快照实时口径隔离、全部�
   assert.ok(serialized.includes('12345.67'));
   assert.ok(serialized.includes('SOL'));
 });
+
+test('日报专项修复回归：DEX report-summary、跨所持仓 waitMs/unsupported、海力士 crossOffsets、0笔资金流、永续 all_live 与常规启停过滤', async () => {
+  let receivedPositionsOpts: { wait?: boolean; waitMs?: number } | null = null;
+  const dexPaths: string[] = [];
+  const wired = buildDailyReportCollectors({
+    asset: {
+      state: async () => ({ imported: true, snapshots: { count: 3, first: '2026-12-06', last: '2026-12-08', archived: 0 } }),
+      ledger: async () => ({
+        imported: true,
+        summary: {
+          valuation: { total: 100_000, missingValues: 0, partial: false },
+          measures: { held: 100_000, withdrawn: 0, adjusted: 100_000, recorded: 0 },
+        },
+      }),
+      dailyChanges: async () => ({
+        imported: true,
+        today: '2026-12-08',
+        days: [{
+          date: '2026-12-08',
+          previousDate: '2026-12-07',
+          gapDays: 1,
+          previousAdjusted: 99_500,
+          adjusted: 100_000,
+          change: 500,
+          heldChange: 500,
+          withdrawnChange: 0,
+          partial: false,
+          sources: [],
+          attribution: {
+            cashFlows: { rows: [], knownNetUsd: null, pending: 0, missingRate: 0 },
+            knownPositionChange: 503.84,
+            unexplained: -3.84,
+          },
+        }],
+      }),
+      positions: async opts => {
+        receivedPositionsOpts = { wait: opts.wait, waitMs: opts.waitMs };
+        return {
+          asOf: NOW,
+          exchanges: [
+            {
+              id: 'okx',
+              name: 'OKX',
+              accounts: [{
+                configured: true,
+                scopes: [
+                  { id: 'swap', label: 'OKX 永续', status: 'live', positions: [] },
+                  { id: 'option', label: 'OKX 期权', status: 'unsupported', positions: [] },
+                  { id: 'margin', label: 'OKX 杠杆', status: 'unsupported', positions: [] },
+                ],
+              }],
+            },
+            {
+              id: 'binance',
+              name: 'Binance',
+              accounts: [{
+                configured: true,
+                scopes: [
+                  { id: 'futures', label: 'Binance 合约', status: 'live', positions: [{ symbol: 'SKHYUSDT', side: 'LONG', notional: '15000', notionalCurrency: 'USDT', unrealizedPnl: '120', pnlCurrency: 'USDT' }] },
+                ],
+              }],
+            },
+          ],
+        };
+      },
+    },
+    host: async () => ({ cpu: { usagePercent: 12 }, memory: { usedPercent: 40 }, disks: [], process: { rssBytes: 1e8, loopDelayMs: { p99: 4 } }, connections: [] }),
+    status: () => ({ health: { walBytes: 512_000, loops: [] }, dependencies: { incidents: [] }, feishu: { pending: 0, failed: 0, lastError: null } }),
+    problemLogs: () => ({
+      items: [
+        { at: NOW - 300_000, text: '告警：【服务停止】收到停止信号，正常退出' },
+        { at: NOW - 290_000, text: '告警：【服务启动】trading-platform 0.217.0 已启动' },
+        { at: NOW - 280_000, text: '告警：【Aster 接针已自动恢复】已恢复监听' },
+        { at: NOW - 270_000, text: '告警：【服务启动】但依赖初始化失败（真实故障不可被过滤）' },
+        { at: NOW - 260_000, text: '告警：【Aster 接针自动恢复已阻止】存在未结清仓位' },
+      ],
+    }),
+    hynixState: () => ({
+      accounts: [{ venue: 'binance', accountMode: 'hedge', credentialVersion: 1 }],
+      positions: { readAt: NOW, accounts: [{ venue: 'binance', long: { SKHYUSDT: '150' }, short: {}, openOrders: 0, receivedAt: NOW, failedAt: null, error: null }] },
+      jobs: [],
+      balance: {
+        settingsAvailable: true,
+        settingsError: null,
+        settings: { alertEnabled: false },
+        venues: [
+          {
+            venue: 'binance',
+            status: 'none',
+            level: 'ok',
+            crossOffsets: [{ symbol: 'SKHYUSDT', side: 'long', quantity: '150', counterparty: 'variational' }],
+          },
+          {
+            venue: 'bybit',
+            status: 'unpaired',
+            level: 'hard',
+            reason: '只有单腿持仓',
+            legs: [{ symbol: 'HYNIX', side: 'long', quantity: '10', notional: '1000' }],
+          },
+        ],
+      },
+    }),
+    dexForward: async req => {
+      dexPaths.push(req.path);
+      if (req.path === 'report-summary') {
+        return {
+          status: 200,
+          body: {
+            state: { pairTotal: 38, activeCount: 1, orphanCount: 0, rows: [{ key: 'k1', symbol: 'NVDA', enabled: true, mid: 10, gate: null, position: null }], trading: { on: false, pairs: [], open: 0, openNotionalUsd: 0, todayNetUsd: 0 } },
+            live: { settings: { on: false }, halt: null, paused: {}, positions: [], marks: {}, todayNetUsd: 0, totals: { trades: 0, netUsd: 0, wins: 0 } },
+            scalp: { config: { on: false }, halt: null, paused: {}, positions: [], todayNetUsd: 0, totals: { trades: 0, wins: 0, netUsd: 0 }, stats: null, leadFeed: { connected: true, targetCount: 5, subscribedCount: 5, lastError: null } },
+            arb: { config: { enabled: false }, liveOn: false, liveHalt: null, summary: { selectedPairs: 0, openPositions: 0 }, candidateCount: 20, activeCount: 0 },
+          },
+        };
+      }
+      return { status: 404, body: null };
+    },
+    monitor: {
+      status: () => ({
+        oil: { ok: true },
+        perpetual: {
+          running: true,
+          connections: 11,
+          venues: [
+            { id: 'binance', status: 'live', reconnects: 0, error: null },
+            { id: 'gate', status: 'live', reconnects: 0, error: null },
+          ],
+          summary: {
+            running: true,
+            status: 'live',
+            state: 'partial',
+            exchangeCount: 2,
+            onlineExchangeCount: 2,
+            liveExchangeCount: 2,
+            baseCount: 500,
+            quoteCount: 1759,
+            message: '255 条盘口过期或缺失',
+          },
+        },
+        alerts: { goldoil: { enabled: false } },
+      }),
+      perpetualSummary: () => ({
+        running: true,
+        status: 'live',
+        state: 'partial',
+        exchangeCount: 2,
+        onlineExchangeCount: 2,
+        liveExchangeCount: 2,
+        baseCount: 500,
+        quoteCount: 1759,
+        message: '255 条盘口过期或缺失',
+      }),
+    },
+  });
+
+  const collected = await collectDailyReportContext(wired, {
+    includeNews: false,
+    includeOpportunities: true,
+    now: NOW,
+    signal: new AbortController().signal,
+  });
+
+  // 1) DEX uses single lightweight report-summary path without falling back to 4 heavy views
+  assert.deepEqual(dexPaths, ['report-summary']);
+  const dexProj = collected.payload.strategies.dex as { state: { pairTotal: number; activeCount: number }; arb: { candidateCount: number } };
+  assert.equal(dexProj.state.pairTotal, 38);
+  assert.equal(dexProj.state.activeCount, 1);
+  assert.equal(dexProj.arb.candidateCount, 20);
+
+  // 2) asset.positions waits boundedly and excludes unsupported scopes from staleOrErrorScopes
+  assert.deepEqual(receivedPositionsOpts, { wait: true, waitMs: 4_500 });
+  const posSummary = collected.payload.assetPositions as { totalPositions: number; staleOrErrorScopes: number; unsupportedScopes: number };
+  assert.equal(posSummary.totalPositions, 1);
+  assert.equal(posSummary.staleOrErrorScopes, 0);
+  assert.equal(posSummary.unsupportedScopes, 2);
+
+  // 3) Hynix crossOffsets preserved cleanly and no bogus null percent/gap/netSide on non-paired rows
+  const hynixVenues = (collected.payload.strategies.dualLeg as { hynix: { balance: { venues: Record<string, unknown>[] } } }).hynix.balance.venues;
+  assert.equal(hynixVenues[0]!.status, 'none');
+  assert.equal(hynixVenues[0]!.offsetBalanced, true);
+  assert.equal('percent' in hynixVenues[0]!, false);
+  assert.equal('gap' in hynixVenues[0]!, false);
+  assert.deepEqual(hynixVenues[0]!.crossOffsets, [{ symbol: 'SKHYUSDT', side: 'long', quantity: '150', counterparty: 'variational' }]);
+  assert.equal(hynixVenues[1]!.status, 'unpaired');
+  assert.equal('percent' in hynixVenues[1]!, false);
+  assert.equal(Array.isArray(hynixVenues[1]!.legs), true);
+
+  // 4) Zero recorded cash flows rendered explicitly (not '缺失') in prompt and card
+  assert.equal(collected.facts.netWorth.knownCashFlowUsd, null);
+  assert.equal(collected.facts.netWorth.cashFlowStatus, 'none');
+  const builtPrompt = buildDailyReportPrompt({
+    collected,
+    memory: emptyDailyReportMemory(),
+    settings: DEFAULT_DAILY_REPORT_SETTINGS,
+    now: NOW,
+  }).prompt;
+  assert.ok(builtPrompt.includes('0.00 USD（区间内 0 笔已登记资金流）'));
+  assert.ok(builtPrompt.includes('不得作为故障、降级或重复行动建议写入 actionItems'));
+
+  const cardJson = JSON.stringify(dailyReportCard({
+    id: 'rep-cf-0',
+    runId: 'run-cf-0',
+    reportDate: '2026-12-08',
+    createdAt: NOW,
+    trigger: 'manual',
+    provider: 'stub',
+    model: null,
+    effort: null,
+    deliveryStatus: 'pending',
+    deliveredAt: null,
+    deliveryError: null,
+    deliveryAttempts: 0,
+    facts: collected.facts,
+    output: {
+      reportDate: '2026-12-08',
+      overallStatus: 'healthy',
+      headline: '测试',
+      executiveSummary: '正常',
+      netWorthSummary: '正常',
+      yesterdayComparison: '无',
+      systemHealth: { status: 'healthy', summary: '正常', highlights: [] },
+      strategySections: [],
+      marketAndNews: { summary: '正常', opportunities: [], newsHighlights: [] },
+      actionItems: [],
+      riskNotes: '无',
+    },
+  }));
+  assert.ok(cardJson.includes('已登记资金流 0.00'));
+
+  // 5) Perpetual all_live strips noisy tail stale message while reporting tailInactiveBookCount
+  const marketOut = collected.payload.marketOpportunities as {
+    monitorStatus: { perpetual: { allVenuesLive: boolean; liveVenueCount: number } };
+    perpetualSummary: { venueHealth: string; tailInactiveBookCount: number; message?: string; state?: string };
+  };
+  assert.equal(marketOut.monitorStatus.perpetual.allVenuesLive, true);
+  assert.equal(marketOut.perpetualSummary.venueHealth, 'all_live');
+  assert.equal(marketOut.perpetualSummary.tailInactiveBookCount, 255);
+  assert.equal(marketOut.perpetualSummary.message, undefined);
+  assert.equal(marketOut.perpetualSummary.state, undefined);
+
+  // 6) Routine lifecycle notices folded into suppressedLifecycleLogs24h while faults are strictly retained
+  assert.equal(collected.facts.problemLogCount24h, 2);
+  assert.equal((collected.payload.system as { suppressedLifecycleLogs24h?: number }).suppressedLifecycleLogs24h, 3);
+  assert.ok(collected.payload.problemLogs.some(l => l.text.includes('依赖初始化失败')));
+  assert.ok(collected.payload.problemLogs.some(l => l.text.includes('自动恢复已阻止')));
+});

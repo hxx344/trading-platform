@@ -400,6 +400,26 @@ export function cleanApyxWalletTemps(dir: string): void {
   }
 }
 
+/** 清理磁盘上无法加载（旧版或损坏）的 apyx-wallet.json 时前端必须显式传入的确认口令。 */
+export const APYX_REMOVE_INVALID_WALLET_CONFIRM = 'REMOVE_INVALID_WALLET';
+
+/** 纯结构诊断：仅检查字段名与 mode，绝不读取或回显任何私钥、地址或 RPC URL 内容。 */
+function diagnoseInvalidWalletObject(parsed: unknown): string {
+  if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+    const raw = parsed as Record<string, unknown>;
+    if (raw.mode === 'vault') {
+      const hasLegacyCreationTx = Object.prototype.hasOwnProperty.call(raw, 'creationTxHash');
+      const missingGenericFields = !Object.prototype.hasOwnProperty.call(raw, 'expectedCodeHash')
+        || !Object.prototype.hasOwnProperty.call(raw, 'domainName')
+        || !Object.prototype.hasOwnProperty.call(raw, 'domainVersion');
+      if (hasLegacyCreationTx || missingGenericFields) {
+        return `检测到旧版 Apyx Vault 钱包配置（${APYX_WALLET_FILE} 缺少 expectedCodeHash / EIP-712 域配置，已按安全策略拒绝加载）；请先清除旧钱包配置后再重新绑定通用金库`;
+      }
+    }
+  }
+  return `${APYX_WALLET_FILE} 格式无效`;
+}
+
 /** 读取数据目录中的 apyx-wallet.json；不存在返回 null，损坏则抛不含内容的安全错。 */
 export function readApyxWallet(dir: string): ApyxWalletFile | null {
   let text: string;
@@ -409,7 +429,7 @@ export function readApyxWallet(dir: string): ApyxWalletFile | null {
   }
   let parsed: unknown;
   try { parsed = JSON.parse(text); } catch { throw new Error(`${APYX_WALLET_FILE} 不是有效的 JSON`); }
-  if (!validWalletObject(parsed)) throw new Error(`${APYX_WALLET_FILE} 格式无效`);
+  if (!validWalletObject(parsed)) throw new Error(diagnoseInvalidWalletObject(parsed));
   return parsed;
 }
 

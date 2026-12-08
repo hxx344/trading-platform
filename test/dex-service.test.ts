@@ -92,6 +92,11 @@ test('执行面转发：DEX 正常时原样返回，停了以后读与写都是 
   t.after(async () => { client.close(); await dex.stop(); removeTempDir(dir); });
   await dex.ready;
   assert.equal((await client.page({ method: 'GET', path: 'state', query: [] })).status, 200);
+  const summaryRes = await client.page({ method: 'GET', path: 'report-summary', query: [], noFetch: true });
+  assert.equal(summaryRes.status, 200);
+  const summaryBody = summaryRes.body as { state?: { pairTotal?: number }; arb?: { candidateCount?: number } };
+  assert.equal(typeof summaryBody.state?.pairTotal, 'number');
+  assert.equal(typeof summaryBody.arb?.candidateCount, 'number');
   assert.equal((await client.page({ method: 'GET', path: 'nothing', query: [] })).status, 404);
   await dex.stop();
   for (const request of [{ method: 'GET', path: 'state', query: [] }, { method: 'POST', path: 'settings', query: [], body: {} }, { method: 'POST', path: 'backtest', query: [], body: {} }] satisfies DexPageRequest[]) {

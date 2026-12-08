@@ -15,8 +15,19 @@ import {
 } from './schema.ts';
 
 const SOURCE_TIMEOUT_MS = 3_000;
+const POSITIONS_TIMEOUT_MS = 5_500;
+const DEX_TIMEOUT_MS = 5_000;
 const TOTAL_TIMEOUT_MS = 8_000;
 const DAY_MS = 86_400_000;
+
+/** Fault keywords that must never be suppressed from problemLogs even if a line starts with a lifecycle banner. */
+const PROBLEM_LOG_FAULT_GUARD = /异常|崩溃|失败|出错|错误|超时|熔断|断开|断连|阻止|超限|租约|未恢复|未知|降级|缺失|过期|回滚|无效|警告|告警已/;
+/** Expected non-fault lifecycle notices (e.g. graceful upgrade stop/start) that should not be counted as crash loops. */
+const ROUTINE_LIFECYCLE_LOG_PATTERNS: readonly RegExp[] = [
+  /^(?:告警：)?【服务启动】/,
+  /^(?:告警：)?【服务停止】收到停止信号，正常退出/,
+  /^(?:告警：)?【(?:期权已启动|Apyx 脱锚执行已启动|Aster 接针已启动|Aster 接针已自动恢复|ETH MEV 开始实盘|MEV 套利开始实盘)】/,
+];
 
 export interface DailyReportCollectors {
   asset?: {
@@ -198,6 +209,18 @@ function buildNetWorthFact(
   const attribution = isObj(latest?.attribution) ? latest.attribution : null;
   const cashFlows = isObj(attribution?.cashFlows) ? attribution.cashFlows : null;
   const knownCashFlowUsd = round(num(cashFlows?.knownNetUsd), 2);
+  const cashFlowPending = num(cashFlows?.pending) ?? 0;
+  const cashFlowMissingRate = num(cashFlows?.missingRate) ?? 0;
+  const cashFlowRows = Array.isArray(cashFlows?.rows) ? cashFlows.rows : null;
+  const cashFlowStatus: DailyNetWorthFact['cashFlowStatus'] = knownCashFlowUsd !== null
+    ? 'known'
+    : !cashFlows
+      ? 'missing'
+      : (cashFlowPending > 0 || cashFlowMissingRate > 0)
+        ? 'incomplete'
+        : ((cashFlowRows !== null && cashFlowRows.length === 0) || (num(cashFlows.pending) === 0 && num(cashFlows.missingRate) === 0))
+          ? 'none'
+          : 'missing';
   const knownPositionChangeUsd = round(num(attribution?.knownPositionChange), 2);
   const unexplainedUsd = round(num(attribution?.unexplained), 2);
 
@@ -257,6 +280,9 @@ function buildNetWorthFact(
     heldChangeUsd,
     withdrawnChangeUsd,
     knownCashFlowUsd,
+    cashFlowStatus,
+    ...(cashFlowPending > 0 ? { cashFlowPending } : {}),
+    ...(cashFlowMissingRate > 0 ? { cashFlowMissingRate } : {}),
     knownPositionChangeUsd,
     unexplainedUsd,
     topSources,
@@ -269,6 +295,8 @@ function summarizeAssetPositions(raw: unknown): Record<string, unknown> | null {
   const exchanges: Record<string, unknown>[] = [];
   let totalPositions = 0;
   let staleOrErrorScopes = 0;
+  let loadingScopes = 0;
+  let unsupportedScopes = 0;
   for (const ex of raw.exchanges) {
     if (!isObj(ex) || !Array.isArray(ex.accounts)) continue;
     const items: Record<string, unknown>[] = [];
@@ -277,7 +305,13 @@ function summarizeAssetPositions(raw: unknown): Record<string, unknown> | null {
       for (const scope of acct.scopes) {
         if (!isObj(scope)) continue;
         const status = typeof scope.status === 'string' ? scope.status : 'unknown';
-        if (status !== 'live') staleOrErrorScopes += 1;
+        if (status === 'unsupported') {
+          unsupportedScopes += 1;
+          continue;
+        }
+        if (status === 'unconfigured') continue;
+        if (status === 'loading') loadingScopes += 1;
+        else if (status !== 'live') staleOrErrorScopes += 1;
         const positions = Array.isArray(scope.positions) ? scope.positions.filter(isObj) : [];
         totalPositions += positions.length;
         if (positions.length > 0 || status !== 'live') {
@@ -302,14 +336,26 @@ function summarizeAssetPositions(raw: unknown): Record<string, unknown> | null {
       exchanges.push({ exchange: ex.name ?? ex.id, scopes: items });
     }
   }
-  return boundJson({ totalPositions, staleOrErrorScopes, exchanges }, 5_000);
+  return boundJson({
+    totalPositions,
+    staleOrErrorScopes,
+    ...(loadingScopes > 0 ? { loadingScopes } : {}),
+    ...(unsupportedScopes > 0 ? { unsupportedScopes } : {}),
+    exchanges,
+  }, 5_000);
 }
 
-function summarizeProblemLogs(raw: unknown, now: number): { total24h: number; clusters: { timeIso: string; count: number; text: string }[] } {
+function isRoutineLifecycleLog(cleaned: string): boolean {
+  if (PROBLEM_LOG_FAULT_GUARD.test(cleaned)) return false;
+  return ROUTINE_LIFECYCLE_LOG_PATTERNS.some(re => re.test(cleaned));
+}
+
+function summarizeProblemLogs(raw: unknown, now: number): { total24h: number; suppressedLifecycleCount: number; clusters: { timeIso: string; count: number; text: string }[] } {
   const items = isObj(raw) && Array.isArray(raw.items) ? raw.items : Array.isArray(raw) ? raw : [];
   const cutoff = now - DAY_MS;
   const buckets = new Map<string, { time: number; count: number; text: string }>();
   let total24h = 0;
+  let suppressedLifecycleCount = 0;
   for (const entry of items) {
     if (!isObj(entry)) continue;
     const at = num(entry.at ?? entry.time);
@@ -317,6 +363,10 @@ function summarizeProblemLogs(raw: unknown, now: number): { total24h: number; cl
     const textRaw = typeof entry.text === 'string' ? entry.text : typeof entry.line === 'string' ? entry.line : '';
     const cleaned = cleanLine(textRaw, 180);
     if (!cleaned) continue;
+    if (isRoutineLifecycleLog(cleaned)) {
+      suppressedLifecycleCount += 1;
+      continue;
+    }
     total24h += 1;
     const key = cleaned.replace(/\d+(?:\.\d+)?/g, '#').slice(0, 90);
     const prev = buckets.get(key);
@@ -336,7 +386,7 @@ function summarizeProblemLogs(raw: unknown, now: number): { total24h: number; cl
       count: item.count,
       text: item.text,
     }));
-  return { total24h, clusters };
+  return { total24h, suppressedLifecycleCount, clusters };
 }
 
 function summarizeNews(raw: unknown, now: number): { timeIso: string; source: string; text: string }[] {
@@ -509,7 +559,7 @@ export async function collectDailyReportContext(
         }, totalSignal)
       : Promise.resolve(null),
     collectors.asset?.positions
-      ? runBounded(sig => collectors.asset!.positions!(sig), totalSignal)
+      ? runBounded(sig => collectors.asset!.positions!(sig), totalSignal, POSITIONS_TIMEOUT_MS)
       : Promise.resolve(null),
     collectors.system
       ? runBounded(async () => {
@@ -526,7 +576,7 @@ export async function collectDailyReportContext(
     collectors.dualLeg ? runBounded(() => collectors.dualLeg!(), totalSignal) : Promise.resolve(null),
     collectors.options ? runBounded(() => collectors.options!(), totalSignal) : Promise.resolve(null),
     collectors.asterWick ? runBounded(() => collectors.asterWick!(), totalSignal) : Promise.resolve(null),
-    collectors.dex ? runBounded(sig => collectors.dex!(sig), totalSignal) : Promise.resolve(null),
+    collectors.dex ? runBounded(sig => collectors.dex!(sig), totalSignal, DEX_TIMEOUT_MS) : Promise.resolve(null),
     collectors.mev ? runBounded(() => collectors.mev!(), totalSignal) : Promise.resolve(null),
     collectors.apyx ? runBounded(() => collectors.apyx!(), totalSignal) : Promise.resolve(null),
     collectors.fundingbook ? runBounded(() => collectors.fundingbook!(), totalSignal) : Promise.resolve(null),
@@ -584,7 +634,10 @@ export async function collectDailyReportContext(
     problemLogCount24h = logs.total24h;
     // Pass '/api/varlighter/logs' so createRedactor enables full DEX cloid / numeric clientId / fingerprint masking.
     problemLogs = redactor(logs.clusters, '/api/varlighter/logs') as { timeIso: string; count: number; text: string }[];
-    systemSummary = redactor(compact.summary, '/api/varlighter/system') as Record<string, unknown>;
+    const sysPayload = logs.suppressedLifecycleCount > 0
+      ? { ...compact.summary, suppressedLifecycleLogs24h: logs.suppressedLifecycleCount }
+      : compact.summary;
+    systemSummary = redactor(sysPayload, '/api/varlighter/system') as Record<string, unknown>;
     recordSource('system', '系统与健康状态', compact.degraded ? 'degraded' : 'ok', compact.note);
   }
 

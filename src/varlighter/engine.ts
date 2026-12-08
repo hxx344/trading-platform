@@ -4443,6 +4443,97 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     };
   }
 
+  /** 日报专用的轻量只读汇总：不触发行情流/外部拉取、不遍历全量非活跃对或历史成交与事件。 */
+  function reportSummary() {
+    const time = now(), openByPair = heldByPair(), allOpen = liveTrader?.active() ?? [];
+    const openNotionalUsd = allOpen.reduce((sum, item) => sum + strategyOf(item).notionalUsd, 0), todayNetUsd = viewTodayNetUsd(time);
+    const risk = { openPositions: allOpen.length, openNotionalUsd, dailyNetUsd: todayNetUsd, openKeys: [...openByPair.keys()], memo: { venues: new Map() } as BlockerMemo };
+    const activePairs = pairs.filter(pair => paramsOf(pair.key).enabled || isArbPair(pair.key) || (openByPair.get(pair.key)?.length ?? 0) > 0);
+    const activeRows = activePairs.slice(0, 12).map(pair => {
+      const sample = latest.get(pair.key) ?? null, params = paramsOf(pair.key);
+      const arb = isArbPair(pair.key);
+      const snap = arb ? arbSnapshotFor(pair, time) : null;
+      const track = trackerForView(pair), baseline = track ? track.value(regimeOf(pair.kind, time), time) : null;
+      const spread = sample ? spreadOf(sample, bucketOf(snap?.ready ? snap.clipUsd : params.notionalUsd)) : null;
+      const mid = sample ? midBasis(sample) : null;
+      const clips = openByPair.get(pair.key);
+      const aFeeBps = legFeeBps(settings.global, pair.a.venue, pair.a.market.takerFeeBps);
+      const bFeeBps = legFeeBps(settings.global, pair.b.venue, pair.b.market.takerFeeBps);
+      const cost = spread ? spread.buyA - spread.sellA : null;
+      const feeCost = aFeeBps !== null && bFeeBps !== null ? 2 * (aFeeBps + bFeeBps) : null;
+      return {
+        key: pair.key,
+        symbol: pair.symbol,
+        enabled: params.enabled,
+        arb,
+        mid,
+        z: baseline && mid !== null ? (mid - baseline.median) / baseline.sigma : null,
+        totalCost: cost !== null && feeCost !== null ? cost + feeCost : null,
+        gate: (params.enabled || arb) && !clips?.length ? gateOf(pair, params, sample, baseline, !track, risk, time, []) : null,
+        position: clips?.length ? { open: clips.length } : null,
+      };
+    });
+    const stateSummary = {
+      pairTotal: pairs.length,
+      activeCount: activePairs.length,
+      orphanCount: orphans().length,
+      rows: activeRows,
+      trading: { on: liveTrader?.settings().on ?? false, pairs: liveTrader?.settings().pairs ?? [], open: allOpen.length, openNotionalUsd, todayNetUsd },
+    };
+    const liveSummary = liveTrader && liveKeys ? (() => {
+      const read = liveKeys.read(), base = liveTrader.view();
+      const positions = base.positions.slice(0, 10);
+      return {
+        settings: { on: base.settings.on },
+        halt: base.halt,
+        paused: base.paused,
+        keysProblem: read.problem,
+        signerProblem: signerProblem(),
+        positions,
+        marks: Object.fromEntries(positions.map(position => [position.id, liveMarkOf(position, base.now)])),
+        todayNetUsd: base.todayNetUsd,
+        totals: base.totals,
+        outcomes: base.outcomes,
+        ...(base.breakdown ? { breakdown: { byDay: base.breakdown.byDay.slice(0, 7) } } : {}),
+      };
+    })() : null;
+    const scalpSummary = scalpTrader ? (() => {
+      const base = scalpTrader.view();
+      return {
+        config: { on: base.config.on },
+        halt: base.halt,
+        paused: base.paused,
+        positions: base.positions.slice(0, 10),
+        todayNetUsd: base.todayNetUsd,
+        totals: base.totals,
+        stats: scalpStatsCache ? { ...scalpStatsCache.value, at: scalpStatsCache.at } : null,
+        leadFeed: binanceScalpFeed.status(),
+      };
+    })() : null;
+    const candidatePairs = pairs.filter(pair => pair.a.venue !== 'var' && pair.b.venue !== 'var' && pair.identity !== 'mismatch');
+    const activeArbSet = new Set(arbConfig.enabled ? arbConfig.pairs : []);
+    const arbOpen = allOpen.filter(item => item.strategy?.arb === true);
+    const arbOpenNotionalUsd = arbOpen.reduce((sum, item) => sum + strategyOf(item).notionalUsd, 0);
+    const { todayNetUsd: arbTodayNetUsd, totalNetUsd: arbTotalNetUsd, trades: arbTrades, wins: arbWins } = viewArbTotals(time);
+    const arbSummary = {
+      config: { enabled: arbConfig.enabled },
+      liveOn: liveTrader?.settings().on ?? false,
+      liveHalt: liveTrader?.halt() ?? null,
+      summary: {
+        selectedPairs: activeArbSet.size,
+        openPositions: arbOpen.length,
+        openNotionalUsd: arbOpenNotionalUsd,
+        todayNetUsd: arbTodayNetUsd,
+        totalNetUsd: arbTotalNetUsd,
+        trades: arbTrades,
+        wins: arbWins,
+      },
+      candidateCount: candidatePairs.length,
+      activeCount: activeArbSet.size,
+    };
+    return { now: time, state: stateSummary, live: liveSummary, scalp: scalpSummary, arb: arbSummary };
+  }
+
   function assertArbDepthLimit(next: ArbConfig): void {
     if (!next.enabled) return;
     const holding = [...held().keys()];
@@ -4764,7 +4855,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
         default: return undefined;
       }
     },
-    views: { state, symbol: symbolView, symbolAsync: symbolViewAsync, samples: samplesPage, ticks: ticksPage, signals: signalsPage, backtest, scalpBacktest, settings: updateSettings, pairMode: setPairMode, recording: recording.update, recordingPreview: recording.retentionPreview, readiness,
+    views: { state, reportSummary, symbol: symbolView, symbolAsync: symbolViewAsync, samples: samplesPage, ticks: ticksPage, signals: signalsPage, backtest, scalpBacktest, settings: updateSettings, pairMode: setPairMode, recording: recording.update, recordingPreview: recording.retentionPreview, readiness,
       accounts: accountsView, accountsRefresh: refreshAccountsNow,
       live: liveView, liveKeys: setLiveKeys, liveKeysRemove: removeLiveKeys, liveSettings, liveClose, liveDismiss, liveResume,
       scalp: scalpView, scalpTelemetry: scalpTelemetryView, scalpProfit: scalpProfitView, scalpConfig, scalpClose, scalpDismiss, scalpResume,

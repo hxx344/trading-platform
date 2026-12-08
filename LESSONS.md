@@ -330,7 +330,9 @@ Ubuntu 上还遇到过执行器按 `Content-Length` 收齐请求、返回 200 �
 
 执行任务的终态也不等于可以撤掉处理入口：`attention` 虽计入 `final`，仍保留合约锁，可能还有未核对敞口或结果未知的委托。关闭执行账户或移除场所前，除 `unfinished()` 还要查 `locks` 连 `jobs` 的 `status='attention'`，人工确认释放锁之后才允许关闭。`src/service/oil.ts` 的 `heldAttentionJobs` 与 `test/module-switch.test.ts` 覆盖计数；证据见 `docs/reviews/2026-12-03-module-switch.md`，未在真实账户上验证。
 
-多引擎共享同一交易所账户与合约（如 Apyx CoW 与 Flash-Loop 共用 Binance `STRCUSDT`）并遭遇 ADL 时，若某个引擎按 `min(ownShort, remoteShort)` 限额平空，会吃掉兄弟引擎持有的空单造成裸多。须由共享协调器按 `maxCloseableShort = min(selfClaimedNetShort, max(0, remoteShort - otherOwnNetShort))` 统一扣除全部兄弟引擎及本引擎其余活跃仓位的空仓归属（ADL 使可平量低于最小手数时升级 `attention` 而非返回成功）；同时存在外部空单或未归属挂单时不得阻塞减险平空（在发出告警的前提下仍严格受 `maxCloseableShort` 约束），仅继续阻塞开空、巡检与 `external_long`。见 `src/apyx/l205-coordinator.ts`（`computeSafeCloseShortCap`）、`src/apyx/hedger.ts`、`src/apyx/flash-loop-engine.ts`、`test/apyx-l205-hedger.test.ts` 与 `test/apyx-flash-loop-engine.test.ts`，均使用模拟交易所，未在真实账户上验证。
+CoW 和循环贷共用 Binance `STRCUSDT` 时，账户快照只给出总仓位。先算本仓仍可平的上限 `min(本仓已确认净空, max(0, 远端净空 - 其余各仓已确认净空))`，再扣本仓仍可能成交的平空余量。两个策略各持有 10 和 5，ADL 后远端剩 12，本仓另有 4 在途时，最多只能新发 3。远端多出的空仓也不能划归本仓。交易所的普通挂单和条件单若缺少可核验的归属与数量，有其他仓位需保护时，暂停平空并按原单核对。账本暂时离线时，只放行其退出前已核实无敞口和在途委托的账户。
+
+交易所最小下单量只限制新单。部分成交留下的正余额仍归原仓，即使余额低于最小下单量，也应继续计入共享账户账本。验证时用两套 SQLite 账本连接同一个模拟账户，核对送单量、两次重启后的回执与每个仓位的余额。见 `test/apyx-l205-hedger.test.ts`、`test/apyx-shared-strc.test.ts` 与[本轮审查记录](docs/reviews/2026-12-09-apyx-shared-strc.md)。以上场景使用离线交易所。
 
 ### L206：长驻进程不用 AbortSignal.any 组合长期信号
 

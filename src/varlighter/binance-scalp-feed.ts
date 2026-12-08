@@ -775,11 +775,11 @@ export function createBinanceScalpFeed(options: BinanceScalpFeedOptions) {
 
       const validExchangeAt = exchangeAt !== null && Math.abs(at - exchangeAt) <= LAG_MAX_ABS_MS ? exchangeAt : null;
       const bidQty = nonNeg(data.B), askQty = nonNeg(data.A);
+      // feed.top() / topAt() 须保持旧契约字段集（不附带 src 破坏深比较）；Binance 撮合时间 src 仅透传给 maker onSymbolTick。
       const top: TimedTopQuote = {
         bid,
         ask,
         at,
-        ...(validExchangeAt !== null ? { src: validExchangeAt } : {}),
         ...(bidQty !== null ? { bidQty } : {}),
         ...(askQty !== null ? { askQty } : {}),
       };
@@ -835,7 +835,8 @@ export function createBinanceScalpFeed(options: BinanceScalpFeedOptions) {
       }
       if (onSymbolTick && !replayed) {
         try {
-          onSymbolTick(sym, top, at, priceChanged);
+          const makerTop = validExchangeAt !== null ? { ...top, src: validExchangeAt } : top;
+          onSymbolTick(sym, makerTop, at, priceChanged);
         } catch (error) {
           const msg = cleanText(error);
           lastError = `回调失败：${msg}`;
@@ -1074,7 +1075,6 @@ export function createBinanceScalpFeed(options: BinanceScalpFeedOptions) {
         bid: point.bid,
         ask: point.ask,
         at: point.at,
-        ...(point.src !== undefined ? { src: point.src } : {}),
         ...(point.bidQty !== undefined ? { bidQty: point.bidQty } : {}),
         ...(point.askQty !== undefined ? { askQty: point.askQty } : {}),
       };

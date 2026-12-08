@@ -860,6 +860,7 @@ test('bookTicker 仅挂单量变化不触发 onTick：改走 onHeartbeat 并照�
   const sockets: FakeSocket[] = [];
   const ticks: { bid: number; ask: number; at: number }[] = [];
   const heartbeats: { bid: number; ask: number; at: number }[] = [];
+  const symbolTicks: { src?: number; bidQty?: number | null; askQty?: number | null; priceChanged: boolean }[] = [];
 
   const feed = createBinanceScalpFeed({
     fetchImpl: async () => Response.json({
@@ -872,6 +873,7 @@ test('bookTicker 仅挂单量变化不触发 onTick：改走 onHeartbeat 并照�
     stopSignal: new AbortController().signal,
     onTick: (_pair, _sym, top) => { ticks.push({ bid: top.bid, ask: top.ask, at: top.at }); },
     onHeartbeat: (_pair, _sym, top) => { heartbeats.push({ bid: top.bid, ask: top.ask, at: top.at }); },
+    onSymbolTick: (_sym, top, _at, priceChanged) => { symbolTicks.push({ src: top.src, bidQty: top.bidQty, askQty: top.askQty, priceChanged }); },
   });
 
   try {
@@ -893,7 +895,10 @@ test('bookTicker 仅挂单量变化不触发 onTick：改走 onHeartbeat 并照�
     assert.equal(ticks.length, 1, '纯挂单量变化不触发信号回调 onTick');
     assert.equal(heartbeats.length, 1, '纯挂单量变化触发轻量心跳 onHeartbeat');
     assert.equal(feed.top('NVDAUSDT', clock)?.at, clock, 'latestTops.at 照常刷新');
+    assert.equal(feed.top('NVDAUSDT', clock)?.src, undefined, 'feed.top 不附带 src 破坏既有契约');
     assert.equal(feed.topAt('NVDAUSDT', clock)?.at, clock, 'history 照常保鲜');
+    assert.equal(feed.topAt('NVDAUSDT', clock)?.src, undefined, 'feed.topAt 不附带 src 破坏既有契约');
+    assert.deepEqual(symbolTicks[1], { src: clock - 6, bidQty: 25, askQty: 8, priceChanged: false }, 'onSymbolTick 应收到 src 与挂单量变更');
     assert.equal(feed.status().lag.rawMs.n, 2, '到达延时照常采样');
 
     // 买一或卖一价格变化：再次触发 onTick

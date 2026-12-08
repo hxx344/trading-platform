@@ -1,13 +1,13 @@
 # DEX 价差：预测型 Entropy ALO 挂单 M1（观察模式模拟盘与独立页签）独立 R2 审查记录
 
 - **日期**：2026-12-08
-- **目标版本与回滚基线**：目标正式版 **`v0.216.0`**，回滚基线 **`v0.215.0`**（`4ad2ddf5`）。
+- **目标版本与回滚基线**：目标正式版 **`v0.217.0`**（修正 `v0.216.0` CI 检出的 `binance-scalp-feed.ts` `top`/`topAt` 返回契约兼容性），回滚基线 **`v0.215.0`**（`4ad2ddf5`）。
 - **变更范围与提交链**：
   - **方案定案**：`8f3ff17e`（`docs/dexspread.md` §66 路线 B 定案与 M1 实施约束）；
   - **实施基线（`R1_SHA`）**：`ec884d65`（已变基至 `origin/main` `4ad2ddf5`，含 `src/varlighter/maker-{types,signal,paper,engine}.ts`、`binance-scalp-feed.ts`、`feeds.ts`、`entropy-cost.ts`、`store.ts`、`views.ts`、`engine.ts`、`src/dex/{host,http,trade-commands}.ts`、`src/{read-token,read-view}.ts`、`tools/mcp/readonly.ts`、`web/src/{route-parse,varlighter/*}.ts|tsx`、`scripts/dev-varlighter.ts`、前后端单测与文档）；
   - **一轮整改（`FIX1_SHA`）**：`b5b99a22`（原审修复基线）；
   - **二轮整改（`FIX2_SHA`）**：`091090c2`；
-  - **审查记录与发布提交**：见本记录与后续 `chore(release): v0.216.0`。
+  - **审查记录与 CI 修复发布**：见本记录、`fix(varlighter): 保持 binanceFeed top/topAt 契约`（CI 失败收敛）与 `chore(release): v0.217.0`。
 - **风险等级**：**R2（中风险）** — 新增 DEX 价差子模块、`mode: 'observe'` 高保真模拟盘、SQLite `maker_orders`/`maker_trades` 遥测持久表、只读 API/MCP 与 `#/varlighter/maker` 页签；**M1 阶段前后端与校验器均强制拒绝 `mode: 'live'`，不接入任何实盘私钥、签名器或真实下单通道。**
 
 ## 一、三轮独立只读 R2 审查发现与闭环清单
@@ -23,11 +23,11 @@
 
 > 注：首轮 P3 第 10 项（`checkFillOnBook` 同价加单后撤单造成的队列消耗近似）属观测模拟器固有 L2 快照无逐笔成交明细的边界限制，按 M1 观察盘模型设计保留，不影响实盘（M1 无实盘路径）。
 
-## 二、验证与发布前检查结果（最终版 `091090c2` 及发布提交 `v0.216.0` 前全量复跑）
+## 二、验证与发布前检查结果（`v0.217.0` 全量复跑）
 
 - **类型检查与构建**：`pnpm check`（`tsc -p tsconfig.json && tsc -p web/tsconfig.json`）通过；`pnpm build:web` 通过。
 - **后端、只读鉴权、IPC、MCP 与 CSS 专项单测**：
-  - `test/dex-maker-signal.test.ts`、`test/dex-maker-paper.test.ts`（含 P1/P2 全场景及多步事务回滚回归）、`test/dex-entropy-cost.test.ts`、`test/read-token-dex.test.ts`、`test/read-redact.test.ts`、`test/executor-modules.test.ts`、`test/read-token.test.ts`、`test/read-view.test.ts`、`test/web-css.test.ts`、`test/dex-trade-commands.test.ts`、`test/mcp-readonly.test.ts` 全部通过。
+  - 全部 32 项 `test/dex-*.test.ts`（含修正后的 `test/dex-binance-scalp-feed.test.ts`、`test/dex-scalp-telemetry.test.ts` 与新增 `test/dex-maker-{signal,paper}.test.ts`）、`test/read-token-dex.test.ts`、`test/read-redact.test.ts`、`test/executor-modules.test.ts`、`test/read-token.test.ts`、`test/read-view.test.ts`、`test/web-css.test.ts`、`test/mcp-readonly.test.ts` 全部通过。
   - Windows 本机运行 `test/web.test.ts` 时，仅 `symlinkSync` 用例因普通用户权限触发 `EPERM`，其余用例通过；完整 `test/web.test.ts`、`install.sh`、systemd 与 ShellCheck/Watch 等 Linux 平台验证以 GitHub Actions Linux CI 结果为准（已明确禁止通过 WSL 兜底验证）。
 - **前端表单与浏览器验收**：
   - `web/test/varlighter-maker-form.test.mjs`、`web/test/varlighter-form.test.mjs`、`web/test/varlighter-scalp-form.test.mjs`、`web/browser/varlighter-maker.test.mjs`、`web/browser/loading.test.mjs` 全部通过；

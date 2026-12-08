@@ -3,8 +3,8 @@
 - **日期**：2026-12-09
 - **等级**：R3（涉及实时双边 L2 穿档算量、`HyperliquidStream` `l2Book fast:true`、单钱包 `placeBatch`、顺序 `wide_ioc` 宽滑点追单与残仓强平、连续净库存部分滚动减仓状态机、24/7 基线降级及旧版本配置回滚边界）
 - **审查方式**：R3 首轮高深度独立只读审查（`pro` 档，审 `origin/main..cf879ab3`）→ 全量修复 1 P0、5 P1、5 P2 并补齐失败路径回归测试（`673419cd`）→ 二轮增量独立只读复审（`flash` 档，审 `cf879ab3..673419cd` 差异、全部闭环清单及 4 项共享契约直接调用方）通过
-- **回滚版本**：`v0.224.1`（`fcc191bb`；未修改 SQLite 表结构与 `config.json` 格式。回滚前先在页面将自适应档位切回 `'standard'` 或 `'thin_edge'` 并保存——`persistableArbConfig()` 自动剥离新增 `l2*` 字段使 `ARB_CONFIG_KEY` 严格回到 `v0.224.1` 24 键白名单，并平清持仓后即可无损降级）
-- **改动范围**：设计提交 `90d89d49`、功能基线 `cf879ab3`、修复提交 `673419cd`，共 17 个代码/配置/测试文件（新增 `src/varlighter/l2-arb.ts`、`test/dex-l2-arb.test.ts`；修改 `src/varlighter/{feeds,arb-adaptive,arb-history,backtest,engine,live,views}.ts`、`web/src/varlighter/{VarLighterArb,ArbAdaptivePanel}.tsx`、`web/src/varlighter/{varlighter-arb-form,varlighter-arb-viz}.ts`、`web/src/varlighter/varlighter.css`、`scripts/test-durations.json` 及 `web/test/*`）
+- **回滚版本**：`v0.224.2`（`fe706139`，亦兼容 `v0.224.1` `fcc191bb`；未修改 SQLite 表结构与 `config.json` 格式。回滚前先在页面将自适应档位切回 `'standard'` 或 `'thin_edge'` 并保存——`persistableArbConfig()` 自动剥离新增 `l2*` 字段使 `ARB_CONFIG_KEY` 严格回到旧版 24 键白名单，并平清持仓后即可无损降级）
+- **改动范围**：设计提交 `8c23fff8`、功能基线 `1408750a`、首轮修复 `ec3ba70e`、CI 纠偏 `54a6c078`（含原基线 `cf879ab3` / `673419cd` / `aaa8ff26` 变基到 `origin/main` `v0.224.2`），共 17 个代码/配置/测试文件（新增 `src/varlighter/l2-arb.ts`、`test/dex-l2-arb.test.ts`；修改 `src/varlighter/{feeds,arb-adaptive,arb-history,backtest,engine,live,views}.ts`、`web/src/varlighter/{VarLighterArb,ArbAdaptivePanel}.tsx`、`web/src/varlighter/{varlighter-arb-form,varlighter-arb-viz}.ts`、`web/src/varlighter/varlighter.css`、`scripts/test-durations.json` 及 `web/test/*`）
 
 ## 问题与处置
 

@@ -2843,7 +2843,7 @@ DEX 页面发送策略设置、配对策略切换、双腿实盘与单边剥头�
   - 浏览器实机验收在 `scripts/dev-varlighter.ts`（`127.0.0.1:4749`）覆盖 `1280×800` 与 `390×844` 全部受影响页签（`arb` / `ready` / `accounts`），确认表单拦截、配置持久化、0 控制台/页面/CSP 错误及无横向溢出。
   - 变基到 `origin/main`（`454bee40`）后复跑 `pnpm check`、`pnpm build:web` 及 12 个后端测试文件 + 2 个前端单测文件全部通过；Windows 跳过的 Linux 平台行为与全量回归交由主线 GitHub Actions CI 验证。
 
-## 68. 方案 A：`io ⇄ xyz` L2 穿档动态算量与连续净库存 1:1 轨道套利（R3，定案，回滚版本 v0.224.1）
+## 68. 方案 A：`io ⇄ xyz` L2 穿档动态算量与连续净库存 1:1 轨道套利（R3，已实施，回滚版本 v0.224.2）
 
 基于对 `@yourQuantGuy` 公开仓库 `entropy-arb` 及实盘双钱包（`0xBcfb6743...` `io` ⇄ `0x45b66c3a...` `xyz`，2026-11-20 至 2026-12-04 共 1,887 组配对成交）的逐笔反推，在现有 `varlighter` 自适应套利（第 37 / 40 / 42 / 67 节）中深度融入 `io ⇄ xyz` 1:1 复刻档位（方案 A），完整复用现有 WS `post` 下单通道、SQLite 崩溃恢复、双钱包/子账户隔离、保证金守护（`MarginGuardian`）与返佣账本，补齐 5 项核心差距。
 
@@ -2905,9 +2905,9 @@ DEX 页面发送策略设置、配对策略切换、双腿实盘与单边剥头�
   - 同一帧 L2 快照未更新：stale-book 守卫拦截，绝不连打两枪。
   - 第二腿对冲遇网络异常或超有界重试次数：按既有 `resolvePending` / `stuck` 与 `halt` 机制落库并告警，绝不静默丢单或重复发第一腿（L039 / L095）。
   - 部分减仓计算出的残余数量低于交易所最小下单量或最小名义额时，自动回退整片平仓或拒绝拆碎，防止遗留无法平掉的粉尘仓。
-- **回滚（回滚版本 `v0.224.1`，`fcc191bb`）**：
+- **回滚（回滚版本 `v0.224.2`，`fe706139`；亦兼容 `v0.224.1`）**：
   - 不改 SQLite 表结构、`config.json` 与已有状态键格式；`ArbConfig` 新增字段均可选。
-  - 若需回滚到 `v0.224.1`：先在页面将 `arbConfig.profile` 切回 `'standard'` 或 `'thin_edge'` 并保存（`commitArbConfig` 与 `setPairMode` 写入 SQLite 时均通过 `persistableArbConfig()` 自动剥离全部 7 个 `l2*` 字段，保证旧版 `readArbConfig` 的 24 键白名单可直接解析，不会静默重置为 `DEFAULT_ARB_CONFIG`），同时平清当前持仓，即可无损回滚旧版本。
+  - 若需回滚到 `v0.224.2`（或 `v0.224.1`）：先在页面将 `arbConfig.profile` 切回 `'standard'` 或 `'thin_edge'` 并保存（`commitArbConfig` 与 `setPairMode` 写入 SQLite 时均通过 `persistableArbConfig()` 自动剥离全部 7 个 `l2*` 字段，保证旧版 `readArbConfig` 的 24 键白名单可直接解析，不会静默重置为 `DEFAULT_ARB_CONFIG`），同时平清当前持仓，即可无损回滚旧版本。
 
 ### 68.4 本次不做
 

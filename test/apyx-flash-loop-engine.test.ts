@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -360,6 +360,67 @@ test('flash-loop store: WAL/NORMAL/busy_timeout/schema-version fail-closed, opti
     rawDb.close();
     assert.throws(() => ApyxFlashLoopStore.openInDir(dir), /高于当前程序支持版本/);
   } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Morpho 同库 Operator 换钥保留未平仓账本与其他密钥，拒绝未终局、市场冲突和迟到覆盖', async () => {
+  const dir = tempDir('apyx-fl-rotation-');
+  const now = 1_800_000_000_000;
+  const chain = defaultMockChain();
+  const engine = new ApyxFlashLoopEngine({ dataDir: dir, getMonitorSnapshot: () => makeSnapshot({ now }),
+    createRpcClient: () => makeFakeRpc(chain), now: () => now, log: () => {} });
+  const path = join(dir, FLASH_LOOP_WALLET_FILE);
+  const req = { confirmVault: VAULT_ADDR, previousOperator: OP_ADDR, operatorPrivateKey: COW_PK };
+  try {
+    await engine.setupWallet({ ...BASE_WALLET, rpcUrl: 'https://rotation.invalid', adapterAddress: '0x' + 'c8'.repeat(20) });
+    const file = JSON.parse(readFileSync(path, 'utf8'));
+    const id = 'retained';
+    const openHash = '0x' + '8b'.repeat(32);
+    const hash = chain.blockHashes.get(chain.blockNumber)!;
+    engine.store.insertPosition({ id, mode: 'live', status: 'hedged', vaultAddress: VAULT_ADDR, binanceAccountKey: BINANCE_ACCOUNT_KEY,
+      marketKey: 'apyusd-usdc', marketId: MOCK_MARKET_ID, equityUsdc: 500, debtUsdc: 500, collateralApy: 1000,
+      equityUsdcRaw: '500000000', debtUsdcRaw: '500000000', collateralApyRaw: (1000n * 10n ** 18n).toString(), borrowSharesRaw: '500000000',
+      closedCollateralApyRaw: '0', repaidDebtUsdcRaw: '0', entryPriceUsdc: 1, entryAnchorCr: 0.99, entryVaultRate: 1.45,
+      routerUsed: 'paraswap', openTxHash: openHash, closeTxHash: null, hedgeSymbol: 'STRCUSDT', hedgeRatio: 1,
+      targetHedgeQty: '5', hedgeQty: '5', unwoundHedgeQty: '0', hedgeAvgPrice: '100', unwindAvgPrice: null, hedgeFeeUsdc: 0,
+      realizedPnlUsdc: null, attentionReason: null, createdAt: now, updatedAt: now, closedAt: null });
+    engine.store.insertTx({ id: 'open', kind: 'open', mode: 'live', positionId: id, status: 'confirmed', finalityState: 'tip_confirmed',
+      txHash: openHash, nonce: 3, targetBlock: null, blockNumber: chain.blockNumber, blockHash: hash, submitMode: 'bundle',
+      routerMode: 'paraswap', builderSummaryJson: null, gasUsed: '500000', effectiveGasPriceWei: '1000000000', feeEth: 0.0005,
+      equityUsdc: 500, debtDeltaUsdc: 500, apyDelta: 1000, walletAddress: VAULT_ADDR, operatorAddress: OP_ADDR,
+      deadlineBlock: null, contextJson: null, error: null, createdAt: now, updatedAt: now });
+    await assert.rejects(engine.rotateOperator(req), { code: 'unsettled_writes' });
+    engine.store.updateTx({ ...engine.store.getTx('open')!, finalityState: 'finalized', finalizedBlockHash: hash });
+    const pos = engine.store.getPosition(id)!;
+    const open = engine.store.getTx('open')!;
+    await assert.rejects(engine.resetWallet({ confirm: VAULT_ADDR }), { code: 'active_live_state' });
+    await assert.rejects(engine.rotateOperator({ ...req, flashbotsIdentityKey: COW_PK }), { code: 'unknown_field' });
+    await assert.rejects(engine.rotateOperator(req), { code: 'operator_mismatch' });
+    chain.vaultOperator = COW_ADDR;
+    chain.overrideMarketId = FLASH_LOOP_CONTRACTS.morphoApyApxMarketId;
+    await assert.rejects(engine.rotateOperator(req), { code: 'market_mismatch' });
+    delete chain.overrideMarketId;
+    chain.onReadState = () => engine.store.updatePosition({ ...pos, status: 'hedging' });
+    await assert.rejects(engine.rotateOperator(req), { code: 'unsettled_position' });
+    delete chain.onReadState;
+    engine.store.updatePosition(pos);
+    assert.deepEqual(JSON.parse(readFileSync(path, 'utf8')), file);
+    const state = await engine.rotateOperator(req);
+    assert.equal(state.status, 'stopped');
+    assert.equal(state.wallet.operatorAddress, COW_ADDR);
+    assert.deepEqual(engine.store.getTx('open'), open);
+    assert.deepEqual(engine.store.getPosition(id), pos);
+    assert.deepEqual(JSON.parse(readFileSync(path, 'utf8')), { ...file, operatorPrivateKey: COW_PK });
+    assert.ok(!JSON.stringify(state).includes(COW_PK));
+    chain.vaultOperator = OP_ADDR;
+    const replaced = { ...file, operatorPrivateKey: COW_PK, rpcUrl: 'https://changed.invalid' };
+    chain.onReadState = () => writeFileSync(path, JSON.stringify(replaced));
+    await assert.rejects(engine.rotateOperator({ ...req, previousOperator: COW_ADDR, operatorPrivateKey: OP_PK }), { code: 'wallet_changed' });
+    assert.deepEqual(JSON.parse(readFileSync(path, 'utf8')), replaced);
+    assert.equal(chain.sendRawTxCalls, 0);
+  } finally {
+    engine.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });

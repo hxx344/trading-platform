@@ -33,6 +33,7 @@ import {
 } from './apyx-vault-deploy.ts';
 import { ProfileJsonFileButton, runApyxDomainTrade, type ApyxNotice } from './apyx-vault-shared.tsx';
 import { fmtDateTime } from './apyx-form.ts';
+import { ApyxOperatorRotation, cowRotation } from './ApyxOperatorRotation.tsx';
 import {
   APYX_EXEC_BASE,
   etherscanAddressUrl,
@@ -1102,6 +1103,7 @@ export function ApyxWalletTab({
               <div><dt>主网 RPC 节点 / Nonce</dt><dd className="apyx-mono">{w.rpcHost}{oc ? ` · #${oc.nonce}` : ''}</dd></div>
             </dl>
 
+            <ApyxOperatorRotation config={cowRotation} state={state} onRemember={rememberBinding} onCommit={onCommit} onExpired={onExpired} />
             <details className="apyx-details">
               <summary>
                 <ChevronDown size={14} aria-hidden="true" />

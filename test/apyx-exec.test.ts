@@ -3908,6 +3908,79 @@ test('旧库的 FOK 部分回报保留原账，冷启动与已进入 Binance 队
   }
 });
 
+test('CoW 同库 Operator 换钥须保留终局持仓、原 RPC 与停机状态，等待中的磁盘吊销优先', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'apyx-operator-rotation-'));
+  const now = 1_800_000_000_000;
+  const world = await createVmVaultWorld({ nowSec: now / 1000, ownerAddr: '0x' + 'a5'.repeat(20), operatorAddr: TEST_ADDR });
+  let atNonce: (() => void) | undefined;
+  let noncePending = false;
+  const rpc: RpcClient = {
+    request: (method, params) => world.rpc.request(method, params),
+    async batch(calls) {
+      const replies = await world.rpc.batch(calls);
+      if (calls.some(call => call.method === 'eth_getTransactionCount' && call.params[1] === 'finalized')) {
+        atNonce?.();
+        if (noncePending) return replies.map((r, i) => calls[i]!.params[1] === 'pending' ? { ok: true, result: '0x99' } : r);
+      }
+      return replies;
+    },
+  };
+  const engine = new ApyxExecEngine({ dataDir: dir, getMonitorSnapshot: () => makeSnapshot({ now }), cowClient: makeFakeCow().client,
+    createRpcClient: () => rpc, now: () => now, log: () => {} });
+  const path = join(dir, APYX_WALLET_FILE);
+  const req = { confirmVault: world.vaultAddress, previousOperator: TEST_ADDR, operatorPrivateKey: OTHER_PK };
+  try {
+    await engine.setupWallet({ ...world.binding, operatorPrivateKey: TEST_PK, rpcUrl: 'https://rotation.invalid/mainnet' });
+    const file = JSON.parse(readFileSync(path, 'utf8'));
+    const pos = { ...heldApxPosition('retained-position', now), walletMode: 'vault' as const, tradingAddress: world.vaultAddress, vaultAddress: world.vaultAddress };
+    engine.store.insertPosition(pos);
+    recordProvenBuy(engine, pos.id, now);
+    const archived = engine.store.listRecentCowOrders(1, 'live')[0]!;
+    await assert.rejects(engine.resetWallet({ confirm: world.vaultAddress }), { code: 'open_positions' });
+    await assert.rejects(engine.rotateOperator({ ...req, rpcUrl: 'https://replacement.invalid' }), { code: 'unknown_field' });
+    await assert.rejects(engine.rotateOperator({ ...req, previousOperator: OTHER_ADDR }), { code: 'wallet_changed' });
+    await assert.rejects(engine.rotateOperator(req), { code: 'operator_mismatch' });
+    await world.applyOwnerCall(encodeSetOperatorCall(OTHER_ADDR));
+    noncePending = true;
+    await assert.rejects(engine.rotateOperator(req), { code: 'operator_nonce_pending' });
+    noncePending = false;
+    world.setTimestamp(now / 1000 - 300);
+    await assert.rejects(engine.rotateOperator(req), { code: 'rpc_incomplete' });
+    world.setTimestamp(now / 1000);
+    atNonce = () => engine.store.enqueueCowOrphans(world.vaultAddress, 'vault', [archived.orderUid]);
+    await assert.rejects(engine.rotateOperator(req), { code: 'unsettled_writes' });
+    atNonce = undefined;
+    engine.store.finishCowOrphanCheck(world.vaultAddress, 'vault', archived.orderUid, null);
+    const kyber = { orderHash: numericBlockHash(719), mode: 'live' as const, walletMode: 'vault' as const,
+      vaultAddress: null, operatorAddress: null, positionId: null, owner: world.vaultAddress,
+      baseAsset: 'apxUSD' as const, side: 'buy' as const, tierIndex: 0, makerAsset: APYX_CONTRACTS.usdc, takerAsset: APYX_CONTRACTS.apxUsd,
+      makingAmountRaw: '1000000', takingAmountRaw: '1000000000000000000', filledMakingRaw: '0', filledTakingRaw: '0', accountedTakingRaw: '0',
+      feeBps: 0, feeConfig: '0', salt: '1', predicateHex: '0x', orderJson: '{}', limitPriceUsd: 1, anchorCrAtCreate: 1,
+      entryVaultRate: null, discountPct: 0, expiredAt: now / 1000, protocolNonce: '0', status: 'attention' as const,
+      createdAt: now, updatedAt: now, cancelRequestedAt: null, error: '成交归属待核' };
+    engine.store.insertKyberOrder(kyber);
+    await assert.rejects(engine.rotateOperator(req), { code: 'unsettled_writes' });
+    engine.store.db.prepare('DELETE FROM apyx_kyber_orders WHERE order_hash = ?').run(kyber.orderHash);
+    assert.deepEqual(JSON.parse(readFileSync(path, 'utf8')), file);
+    const state = await engine.rotateOperator(req);
+    assert.equal(state.status, 'stopped');
+    assert.equal(state.wallet.operatorAddress, OTHER_ADDR);
+    assert.equal(state.wallet.vault?.operatorMatches, true);
+    assert.equal(engine.store.getRuntimeIntentRaw(), null);
+    assert.deepEqual(engine.store.getCowOrder(archived.orderUid), archived);
+    assert.equal(engine.store.getPosition(pos.id)?.hedgedStrcQty, pos.hedgedStrcQty);
+    assert.deepEqual(JSON.parse(readFileSync(path, 'utf8')), { ...file, operatorPrivateKey: OTHER_PK });
+    assert.ok(!JSON.stringify(state).includes(OTHER_PK));
+    await world.applyOwnerCall(encodeSetOperatorCall(TEST_ADDR));
+    atNonce = () => rmSync(path);
+    await assert.rejects(engine.rotateOperator({ ...req, previousOperator: OTHER_ADDR, operatorPrivateKey: TEST_PK }), { code: 'wallet_changed' });
+    assert.equal(existsSync(path), false);
+  } finally {
+    engine.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('通用金库绑定、6 元组身份校验、三参 approveRelayer 与 Operator 撤权恢复通道', async () => {
   const now = 1_800_000_000_000;
   const owner = '0x' + 'a5'.repeat(20);

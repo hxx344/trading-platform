@@ -2,7 +2,9 @@
 import assert from 'node:assert/strict';
 import { after, before, describe, test } from 'node:test';
 import { keccak256 } from 'ethers/crypto';
-import { APYX_CONTRACTS, COW_CONTRACTS } from '../../src/apyx/contracts.ts';
+import { AbiCoder, computeAddress, TypedDataEncoder } from 'ethers';
+import { APYX_CONTRACTS, COW_CONTRACTS, COW_MAINNET_DOMAIN_SEPARATOR_HEX } from '../../src/apyx/contracts.ts';
+import { defaultFlashLoopMockChain, encodeFlashLoopVaultStateReturn } from '../../test/helpers/apyx-fixtures.ts';
 import { DEFAULT_APYX_EXEC_CONFIG } from '../../src/apyx/exec-types.ts';
 import { computeRuntimeCodeHash } from '../../src/apyx/flash-loop-codec.ts';
 import {
@@ -345,6 +347,97 @@ async function checkApyxLayout(page, label) {
 }
 
 describe('apyx-vault-binding', () => {
+  test('同库 Operator 换钥仅在独立角色和服务端回执都匹配后更新本机绑定，可恢复丢失的正确回执', async t => {
+    const key = '0x' + '92'.repeat(32);
+    const operator = computeAddress(key).toLowerCase();
+    for (const [name, pageName, storageKey] of [
+      ['exec', 'wallet', VAULT_BINDING_STORAGE_KEY], ['flash-loop', 'flash-loop', FLASH_LOOP_BINDING_STORAGE_KEY],
+    ]) {
+      const cow = name === 'exec';
+      const pin = { vaultAddress: PINNED_VAULT, owner: PINNED_OWNER, operator: PINNED_OPERATOR,
+        ...(cow ? { expectedCodeHash: COW_CODE_HASH, domainName: 'VaultCore', domainVersion: '1' }
+          : { expectedCodeHash: FL_CODE_HASH, marketId: MARKET_ID }) };
+      const stateHex = cow ? AbiCoder.defaultAbiCoder().encode(
+        ['address', 'address', 'address', 'bool', 'uint256', 'address', 'address', 'address', 'address', 'uint8', 'uint8',
+          'uint256', 'uint256', 'uint16', 'bool', 'bytes32', 'bytes32'],
+        [PINNED_OWNER, ZERO_ADDR, operator, false, 2, COW_CONTRACTS.settlement, COW_CONTRACTS.vaultRelayer,
+          APYX_CONTRACTS.usdc, APYX_CONTRACTS.apxUsd, 6, 18, 92_000_000, 95_000_000, 600, true,
+          TypedDataEncoder.hashDomain({ name: 'VaultCore', version: '1', chainId: 1, verifyingContract: PINNED_VAULT }), COW_MAINNET_DOMAIN_SEPARATOR_HEX],
+      ) : encodeFlashLoopVaultStateReturn(defaultFlashLoopMockChain({ vaultAddress: PINNED_VAULT, vaultOwner: PINNED_OWNER, vaultOperator: operator }));
+      for (const size of [viewport, mobile]) {
+        let serverOperator = PINNED_OPERATOR;
+        let posts = 0;
+        const now = Date.now();
+        function view(engine, spoof = false) {
+          const owner = spoof ? SPOOFED_OWNER : PINNED_OWNER;
+          const state = engine === 'exec' ? makeExecState(PINNED_VAULT, owner, now) : makeFlashState(PINNED_VAULT, owner, now);
+          state.wallet.operatorAddress = serverOperator;
+          const chain = engine === 'exec' ? state.wallet.vault : state.wallet.onchain;
+          chain.stateReadUnauthorized = serverOperator === PINNED_OPERATOR;
+          chain.operatorMatches = !chain.stateReadUnauthorized;
+          if (engine === 'exec') chain.operator = serverOperator;
+          else chain.vaultState.operator = serverOperator;
+          return state;
+        }
+        const site = await serve(t, () => ({
+          moduleHttp: registerModuleHttp([{ key: 'apyx', enabled: () => true, routes: [
+            { method: 'GET', path: '/api/apyx', handle: () => ({ status: 200, body: makeMinimalSnapshot(now) }) },
+            ...['exec', 'flash-loop'].map(engine => ({ method: 'GET', path: `/api/apyx/${engine}/state`, handle: () => ({ status: 200, body: view(engine) }) })),
+            { method: 'POST', path: `/api/apyx/${name}/wallet/rotate-operator`, async handle(request) {
+              const body = await request.readJson();
+              assert.equal(request.access, 'session');
+              assert.equal(body.operatorPrivateKey === key, true);
+              assert.equal(body.confirmVault, PINNED_VAULT);
+              assert.equal(body.previousOperator, PINNED_OPERATOR);
+              posts++;
+              serverOperator = operator;
+              return { status: 200, body: view(name, size === mobile) };
+            } },
+          ] }]),
+          shell: () => ({ modules: { apyx: true }, monitor: null }),
+        }));
+        const page = await openPage(t, browser, site, size);
+        await page.route(/^https:\/\//, route => route.abort());
+        await page.addInitScript(({ pin, storageKey, stateHex, code }) => {
+          localStorage.setItem(storageKey, JSON.stringify(pin));
+          window.ethereum = { isMetaMask: true, async request({ method, params }) {
+            if (method === 'eth_accounts') return [];
+            if (method === 'eth_chainId') return '0x1';
+            if (method === 'eth_getBlockByNumber') return { number: '0x1817990', timestamp: '0x' + Math.floor(Date.now() / 1000).toString(16) };
+            if (method === 'eth_getCode' && params[0] === pin.vaultAddress) return code;
+            if (method === 'eth_call' && params[0].to === pin.vaultAddress && params[0].from === pin.owner) return stateHex;
+            throw new Error('unexpected fixture method');
+          } };
+        }, { pin, storageKey, stateHex, code: cow ? '0x600160005260206000f3' : '0x600560005260206000f3' });
+        await page.goto(`${site.origin}/#/apyx/${pageName}`);
+        await page.getByText('更换已任命的 Operator', { exact: true }).click();
+        const field = page.getByLabel('新 Operator 私钥');
+        const submit = async () => {
+          await page.getByRole('button', { name: '核验并更换 Operator' }).click();
+          await page.getByRole('dialog').getByRole('button', { name: '核验并更换', exact: true }).click();
+        };
+        const getPin = () => page.evaluate(k => JSON.parse(localStorage.getItem(k)), storageKey);
+        await field.fill('0x' + '84'.repeat(32));
+        await submit();
+        await page.getByText('独立节点未确认新 Operator，或金库仍在移交所有权。').waitFor();
+        assert.equal(posts, 0);
+        await field.fill(key);
+        await submit();
+        if (size === mobile) {
+          await page.getByText('服务端回报未通过新 Operator 和原金库身份核验。').waitFor();
+          assert.deepEqual(await getPin(), pin);
+          await submit();
+        }
+        await page.getByText('新 Operator 已核验，服务器与本机绑定已同步。').waitFor();
+        assert.deepEqual(await getPin(), { ...pin, operator });
+        assert.equal(posts, 1);
+        assert.equal(await field.inputValue(), '');
+        assert.equal(await page.evaluate(k => JSON.stringify(localStorage).includes(k), key), false);
+        await checkApyxLayout(page, `${name}/rotation/${size.width}`);
+      }
+    }
+  });
+
   test('ApyxLoopVaultPanel 与 ApyxWalletTab：本机固定地址优先展示、服务端篡改告警与未核对隐藏外链（1280/390 零溢出零 CSP）', async t => {
     const now = Date.now();
     let serverVault = PINNED_VAULT;

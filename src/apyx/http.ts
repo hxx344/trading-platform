@@ -442,6 +442,8 @@ export function apyxHttp(apyx: ApyxViews | undefined): ModuleHttp {
       execRoute('POST', `${EXEC_BASE}/wallet/rpc`, async (exec, request) => {
         return ok(await exec.updateWalletRpc(await request.readJson()));
       }, 25_000),
+      execRoute('POST', `${EXEC_BASE}/wallet/rotate-operator`, async (exec, request) =>
+        ok(await exec.rotateOperator(await request.readJson())), 25_000),
       execRoute('POST', `${EXEC_BASE}/wallet/reset`, async (exec, request) => {
         const body = exactKeys(await request.readJson(), ['confirm']);
         return ok(await exec.resetWallet(body));
@@ -615,6 +617,8 @@ export function apyxHttp(apyx: ApyxViews | undefined): ModuleHttp {
         const body = exactKeys(await request.readJson(), [], ['rpcUrl', 'rpcUrls', 'wsRpcUrl', 'adapterAddress']);
         return ok(await fl.updateWalletRpc(body));
       }, 25_000),
+      flRoute('POST', `${FL_BASE}/wallet/rotate-operator`, async (fl, request) =>
+        ok(await fl.rotateOperator(await request.readJson())), 25_000),
       flRoute('POST', `${FL_BASE}/wallet/reset`, async (fl, request) => {
         const body = exactKeys(await request.readJson(), ['confirm']);
         return ok(await fl.resetWallet(body));

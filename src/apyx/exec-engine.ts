@@ -6,6 +6,7 @@
 // - 暂停/停机/熔断期间持续跟踪未到期 CoW 挂单，杜绝晚成交漏对冲；
 // - 全部编号写操作串行队列执行、并发去重并持久保存 accepted / rejected 回执（L204）。
 import { createHash, randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { anySignal } from '../any-signal.mjs';
 import { untilAborted } from '../until-aborted.ts';
 import { ContractError, type AccountBinding, type PageCursor } from '../contracts.ts';
@@ -89,6 +90,7 @@ import {
   buildVaultOwnerCalldata,
   checkApproveReceipt,
   checkLegacyNonceBeforeSigning,
+  checkRotationNonce,
   type ApyxReceiptSearches,
   cleanApyxWalletTemps,
   createEthMainnetRpc,
@@ -101,6 +103,7 @@ import {
   parseApyxBlockHeader,
   parseApyxWalletRpcConfig,
   parseApyxWalletSetup,
+  walletWithRotatedOperator,
   parseDecimalToRaw,
   planApproveTransaction,
   planVaultOperatorTx,
@@ -812,6 +815,7 @@ export class ApyxExecEngine {
 
   // 钱包与主网状态
   private walletEpoch = 0;
+  private rotatingOperator = false;
   private receiptSearches: ApyxReceiptSearches = new Map();
   private legacyReceiptWork: Promise<void> | null = null;
   private lastAttemptedRecoveryEpoch = -1;
@@ -2108,28 +2112,70 @@ export class ApyxExecEngine {
 
   // ---- 热钱包与有界链上授权接口 ----
 
-  async setupWallet(body: unknown): Promise<ApyxExecStateView> {
+  setupWallet(body: unknown): Promise<ApyxExecStateView> {
+    return this.bindWallet(body, false);
+  }
+
+  rotateOperator(body: unknown): Promise<ApyxExecStateView> {
+    return this.bindWallet(body, true);
+  }
+
+  private requireRotationWallet(): ApyxVaultWalletFile {
+    const disk = this.requireActiveWalletOnDisk();
+    if (disk.mode !== 'vault') throw new ContractError(409, 'vault_mode_required', '仅已绑定的金库可更换 Operator');
+    if (this.closed || this.draining || this.status === 'running' || this.status === 'paused' || this.pendingAutoResume
+        || this.tickInflight || this.bootRecoveryPromise || this.legacyReceiptWork || this.pendingHalts.size
+        || this.inFlightCommands.size || this.inFlightOrderSubmits.size || this.positionLocks.size || this.hedger.activeInFlightCount()) {
+      throw new ContractError(409, 'engine_busy', '请先停止执行、取消自动恢复，并等待当前核对与写入完成');
+    }
+    const vault = walletTradingAddress(disk);
+    const sender = walletOperatorAddress(disk);
+    if (this.store.listTrackingCowOrders('live').length || this.store.unverifiedArchivedCowOrders(1).length || this.store.pendingCowOrphans(vault, 'vault', 1).length
+        || this.store.listProvisionalReorgRecoveryOrders().length || this.store.listActiveKyberOrders('live').length || this.store.hasAttentionKyberOrder(vault)
+        || this.store.listProvisionalKyberFillEvents().length || this.store.listUnsettledHedges().some(h => h.mode === 'live')
+        || this.store.listKyberDust().some(d => BigInt(d.accumulatedUsdcRaw) > 0n || BigInt(d.accumulatedQtyRaw) > 0n)
+        || this.store.listPendingApproveTxs().length || this.store.listPendingVaultTxs().length
+        || this.store.unlocatedDeploys(sender, 1).length || this.store.highestUnverifiedNonce(sender) !== null
+        || this.store.legacyReceipts(sender, vault, Number.MAX_SAFE_INTEGER).length) {
+      throw new ContractError(409, 'unsettled_writes', '仍有待结清的订单、成交、对冲或 Operator 交易，请核清后再更换');
+    }
+    if (this.store.listActivePositions('live').some(p => p.status !== 'hedged' || p.walletMode !== 'vault'
+        || lower(p.vaultAddress ?? p.tradingAddress ?? '') !== vault || (p.tradingAddress && lower(p.tradingAddress) !== vault)
+        || this.store.positionFillState(p) !== 'verified')) {
+      throw new ContractError(409, 'unsettled_position', '仅允许保留已终局、已完成对冲且归属当前金库的持仓');
+    }
+    return disk;
+  }
+
+  private bindWallet(body: unknown, rotate: boolean): Promise<ApyxExecStateView> {
     return this.enqueueLifecycle(async () => {
       if (this.mode === 'live' && this.status === 'running') {
         throw new ContractError(409, 'live_running', '实盘运行中禁止更换热钱包，请先停止实盘');
       }
-      if (this.wallet) {
+      if (!rotate && this.wallet) {
         throw new ContractError(409, 'wallet_exists', '已录入热钱包，如需更换请先移除当前热钱包');
       }
       if (!body || typeof body !== 'object' || Array.isArray(body)) throw new ContractError(400, 'invalid_body', '请求体须为 JSON 对象');
-      const parsed = parseApyxWalletSetup(body, this.otherWallets());
+      const before = rotate ? this.requireRotationWallet() : null;
+      const candidate = before ? walletWithRotatedOperator(before, body) : null;
+      const parsed = parseApyxWalletSetup(candidate ?? body, this.otherWallets());
+      if (candidate) parsed.wallet = candidate;
 
       // 先在内存中做主网链上核对（expectedCodeHash、协议/币对/自定义 EIP-712 域、expectedOwner 与 ownerSeparationOk），核验通过后再落盘
-      this.rpcCooldowns.clear();
-      resetFailoverHeadState(this.rpcCooldowns);
-      const rpc = this.rpcForWallet(parsed.wallet, this.ioStopCtrl.signal);
+      if (!rotate) {
+        this.rpcCooldowns.clear();
+        resetFailoverHeadState(this.rpcCooldowns);
+      }
+      const rpc = this.rpcForWallet(before ?? parsed.wallet, this.ioStopCtrl.signal);
       let preOnchainWallet: ApyxOnchainWalletState | null = null;
       let preOnchainVault: ApyxOnchainVaultState | null = null;
       let preHeadCurrent = false;
       let preOnchainError: string | null = null;
+      this.rotatingOperator = rotate;
       try {
         if (parsed.wallet.mode === 'vault') {
-          const res = await this.readBoundVault(rpc, parsed.wallet, false);
+          if (before) await checkRotationNonce(rpc, walletOperatorAddress(before));
+          const res = await this.readBoundVault(rpc, parsed.wallet, false, before ?? parsed.wallet);
           preOnchainWallet = res.onchain;
           preOnchainVault = res.vault;
           preHeadCurrent = res.headCurrent;
@@ -2138,7 +2184,11 @@ export class ApyxExecEngine {
           preHeadCurrent = true;
         }
       } catch (error) {
+        if (rotate && error instanceof ContractError) throw error;
         preOnchainError = sanitizeExecError(error);
+      } finally {
+        this.rotatingOperator = false;
+        if (before && !isDeepStrictEqual(this.requireRotationWallet(), before)) throw new ContractError(409, 'wallet_changed', '核验期间原钱包文件已变化');
       }
 
       if (parsed.mode === 'vault') {
@@ -2151,7 +2201,10 @@ export class ApyxExecEngine {
       if (this.closed || (this.mode === 'live' && this.status === 'running')) {
         throw new ContractError(409, 'live_running', '实盘运行中禁止更换热钱包，请先停止实盘');
       }
-      if (this.wallet) {
+      if (before && candidate) {
+        // 另一模块可能在本次 RPC 核验期间认领了同一把新钥。
+        parseApyxWalletSetup(candidate, this.otherWallets());
+      } else if (this.wallet) {
         throw new ContractError(409, 'wallet_exists', '已录入热钱包，如需更换请先移除当前热钱包');
       }
 
@@ -2167,6 +2220,7 @@ export class ApyxExecEngine {
         });
       }
       this.walletEpoch++;
+      if (rotate) this.receiptSearches.clear();
       this.wallet = parsed.wallet;
       this.clearLiveAutoResumeIfAny();
       this.walletError = null;
@@ -2462,7 +2516,7 @@ export class ApyxExecEngine {
     });
   }
 
-  private async readBoundVault(rpc: RpcClient, wallet: ApyxVaultWalletFile, recordHistory = true) {
+  private async readBoundVault(rpc: RpcClient, wallet: ApyxVaultWalletFile, recordHistory = true, historyWallet = wallet) {
     const state = await readOnchainVaultWalletState(
       rpc,
       wallet.vaultAddress,
@@ -2471,7 +2525,7 @@ export class ApyxExecEngine {
       walletVaultDomain(wallet)!,
       this.now,
     );
-    const prevHistory = this.getVaultReadHistory(wallet);
+    const prevHistory = this.getVaultReadHistory(historyWallet);
     const seenHeight = prevHistory?.height ?? 0;
     const nowMs = this.now();
     const maxHeight = prevHistory && prevHistory.height > 0
@@ -3457,6 +3511,7 @@ export class ApyxExecEngine {
   }
 
   tick(signal: AbortSignal = this.ioStopCtrl.signal): Promise<void> {
+    if (this.rotatingOperator) return Promise.resolve();
     if (this.tickInflight) return this.tickInflight;
     const work = this.runTick(signal).finally(() => {
       if (this.tickInflight === work) this.tickInflight = null;
@@ -4009,7 +4064,7 @@ export class ApyxExecEngine {
 
   /** 冷启动核对（单飞互斥）：恢复未结 approve、Binance STRC 委托、中断中的 hedging/unwinding 持仓与远端孤儿 CoW 单。 */
   recoverOnBoot(signal: AbortSignal): Promise<void> {
-    if (signal.aborted || this.closed) return Promise.resolve();
+    if (signal.aborted || this.closed || this.rotatingOperator) return Promise.resolve();
     if (this.bootRecoveryPromise) return this.bootRecoveryPromise;
     let p!: Promise<void>;
     p = (async () => {

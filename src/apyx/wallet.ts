@@ -9,7 +9,7 @@
 import { closeSync, existsSync, fsyncSync, openSync, readdirSync, readFileSync, renameSync, rmSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomBytes } from 'node:crypto';
-import { ContractError } from '../contracts.ts';
+import { ContractError, exactSecretKeys } from '../contracts.ts';
 import {
   checkedBlockNumber as receiptBlockHeight, FinalityProofPending as ReceiptAncestryPending,
   parseFinalityBlockHeader as parseApyxBlockHeader, resolveFinalizedAncestor, type FinalityBlockHeader as ReceiptBlock, type FinalityCursor,
@@ -551,6 +551,33 @@ function normalizePrivateKeyInput(rawKey: unknown, label = '私钥'): { privateK
     return { privateKey, address: lower(addressOf(privateKey)) };
   } catch {
     throw new ContractError(400, 'invalid_key', `${label}超出 secp256k1 有效范围`);
+  }
+}
+
+/** 换钥请求只确认原绑定，并提供新私钥。身份、RPC 与其他秘密一律取自已复核的原文件。 */
+export function walletWithRotatedOperator<T extends { vaultAddress: string; operatorPrivateKey: string }>(disk: T, body: unknown): T {
+  const raw = exactSecretKeys(body, ['confirmVault', 'previousOperator', 'operatorPrivateKey']);
+  const previous = lower(addressOf(disk.operatorPrivateKey));
+  if (typeof raw.confirmVault !== 'string' || lower(raw.confirmVault.trim()) !== lower(disk.vaultAddress)
+      || typeof raw.previousOperator !== 'string' || lower(raw.previousOperator.trim()) !== previous) {
+    throw new ContractError(409, 'wallet_changed', '金库或原 Operator 已变化，请重新核对当前绑定');
+  }
+  const key = normalizePrivateKeyInput(raw.operatorPrivateKey, '新 Operator 私钥');
+  if (key.address === previous) throw new ContractError(400, 'operator_unchanged', '新 Operator 与原 Operator 相同');
+  return { ...disk, operatorPrivateKey: key.privateKey };
+}
+
+/** 旧 Operator 可能已经通过另一节点发送交易，须等交易计数到达最终区块。 */
+export async function checkRotationNonce(rpc: RpcClient, previousOperator: string): Promise<void> {
+  const replies = await rpc.batch(['finalized', 'latest', 'pending'].map(tag => ({
+    method: 'eth_getTransactionCount', params: [previousOperator, tag],
+  })));
+  const counts = replies.map(r => r.ok && typeof r.result === 'string' && /^0x[0-9a-f]+$/i.test(r.result) ? BigInt(r.result) : null);
+  if (counts.length !== 3 || counts.some(count => count === null)) {
+    throw new ContractError(502, 'rpc_incomplete', '无法核实原 Operator 的主网交易计数');
+  }
+  if (counts.some(count => count !== counts[0])) {
+    throw new ContractError(409, 'operator_nonce_pending', '原 Operator 尚有未终局交易，请等待最终确认后再换钥');
   }
 }
 

@@ -2653,6 +2653,12 @@ export class ApyxExecStore {
     return rows.map(r => this.mapKyberOrder(r));
   }
 
+  /** 旧版待核买单可能只有 owner，或尚未关联成交仓位。 */
+  hasAttentionKyberOrder(vault: string): boolean {
+    return !!this.db.prepare(`SELECT 1 FROM apyx_kyber_orders WHERE status = 'attention' AND mode = 'live'
+      AND (owner = ? COLLATE NOCASE OR vault_address = ? COLLATE NOCASE) LIMIT 1`).get(vault, vault);
+  }
+
   listRecentKyberOrders(limit = 30, mode?: ApyxExecMode): ApyxKyberOrderRecord[] {
     const sql = mode
       ? 'SELECT * FROM apyx_kyber_orders WHERE mode = ? ORDER BY created_at DESC LIMIT ?'

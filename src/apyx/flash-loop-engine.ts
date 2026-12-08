@@ -6,6 +6,7 @@
 // - Bundle / PrivateTx 模式全部 Builder 拒绝时严禁滑落公开内存池（防夹子与失败 Gas）；
 // - L202 / L204 / L205 / L206 / L207 / L208 全量闭环，全程零外部运行时依赖。
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { anySignal } from '../any-signal.mjs';
 import { addressOf, keccak256 } from '../aster/eip712.ts';
 import { ContractError, type AccountBinding, type AccountSnapshot, type Instrument, type PageCursor, type Quote } from '../contracts.ts';
@@ -133,8 +134,10 @@ import {
 import type { ApyxSnapshotView, CurvePoolMathParams } from './model.ts';
 import {
   checkApproveReceipt,
+  checkRotationNonce,
   createEthMainnetRpc,
   parseDecimalToRaw,
+  walletWithRotatedOperator,
   type ApyxReceiptSearches,
 } from './wallet.ts';
 
@@ -2620,6 +2623,8 @@ export class ApyxFlashLoopEngine {
   private blockEvalInFlight: Promise<void> | null = null;
   private pendingBlockNumber: number | null = null;
   private tickInFlight: Promise<void> | null = null;
+  private rotatingOperator = false;
+  private maintenanceInFlight = 0;
   private lifecycleQueue: Promise<unknown> = Promise.resolve();
   private txExecQueue: Promise<unknown> = Promise.resolve();
   private reconcileQueue: Promise<void> = Promise.resolve();
@@ -3832,6 +3837,7 @@ export class ApyxFlashLoopEngine {
   // ---- Boot Recovery & Onchain Sync ----
 
   async recoverOnBoot(signal: AbortSignal): Promise<void> {
+    if (this.rotatingOperator) return;
     if (this.bootRecoveryPromise) return this.bootRecoveryPromise;
     const p = this.runBootRecovery(signal).finally(() => {
       if (this.bootRecoveryPromise === p) this.bootRecoveryPromise = null;
@@ -10977,34 +10983,81 @@ export class ApyxFlashLoopEngine {
 
   // ---- Wallet Setup & Owner Calldata ----
 
-  async setupWallet(body: unknown): Promise<FlashLoopStateView> {
+  setupWallet(body: unknown): Promise<FlashLoopStateView> {
+    return this.bindWallet(body, false);
+  }
+
+  rotateOperator(body: unknown): Promise<FlashLoopStateView> {
+    return this.bindWallet(body, true);
+  }
+
+  private requireRotationWallet(): FlashLoopWalletFile {
+    if (!this.wallet) throw new ContractError(409, 'wallet_missing', '请先绑定循环贷金库');
+    const disk = this.ensureWalletOnDisk(this.wallet);
+    if (!disk) throw new ContractError(409, 'wallet_changed', '磁盘上的循环贷钱包文件已吊销');
+    if (!isDeepStrictEqual(disk, this.wallet)) {
+      this.purgeRevokedWalletMemory('磁盘上的循环贷钱包配置已变化，须重新核对原绑定');
+      throw new ContractError(409, 'wallet_changed', '磁盘上的循环贷钱包配置已变化，请重新核对绑定');
+    }
+    if (this.closed || this.draining || this.status === 'running' || this.status === 'paused' || this.pendingAutoResume
+        || this.maintenanceInFlight || this.bootRecoveryPromise || this.blockEvalInFlight || this.pendingHalts.size
+        || this.inFlightCommands.size || this.hedger.activeInFlightCount()) {
+      throw new ContractError(409, 'engine_busy', '请先停止循环贷执行、取消自动恢复，并等待当前核对与写入完成');
+    }
+    if (this.store.listPendingTxs('live').length || this.store.listTipConfirmedTxs('live').length
+        || this.store.listUnsettledHedges().some(h => h.mode === 'live')) {
+      throw new ContractError(409, 'unsettled_writes', '仍有待结清的循环贷交易或 STRC 对冲，请核清后再更换');
+    }
+    for (const pos of this.store.listActivePositions('live')) {
+      const open = pos.openTxHash ? this.store.getTxByHash(pos.openTxHash) : null;
+      if (pos.status !== 'hedged' || !this.positionBelongsToMarket(pos, disk.vaultAddress, disk.marketId)
+          || open?.kind !== 'open' || open.mode !== 'live' || open.positionId !== pos.id || open.status !== 'confirmed'
+          || open.finalityState !== 'finalized' || !open.blockHash || open.blockHash !== open.finalizedBlockHash
+          || lower(open.walletAddress ?? '') !== disk.vaultAddress) {
+        throw new ContractError(409, 'unsettled_position', '仅允许保留已终局、已完成对冲且归属当前金库及市场的循环贷持仓');
+      }
+    }
+    return disk;
+  }
+
+  private bindWallet(body: unknown, rotate: boolean): Promise<FlashLoopStateView> {
     return this.enqueueLifecycle(async () => {
       if (this.mode === 'live' && this.status === 'running') {
         throw new ContractError(409, 'live_running', '循环贷实盘运行中禁止更换热钱包，请先停止实盘');
       }
-      if (this.wallet) {
+      if (!rotate && this.wallet) {
         throw new ContractError(409, 'wallet_exists', '已配置循环贷金库，如需更换请先移除当前配置');
       }
-      const parsed = parseFlashLoopWalletSetup(body, this.otherWallets());
-      const targetVaultLower = lower(parsed.vaultAddress);
-      const foreign = this.findForeignLiveState(targetVaultLower);
-      if (foreign.foreignPosCount > 0 || foreign.foreignTxCount > 0 || foreign.foreignHedgeCount > 0) {
-        throw new ContractError(409, 'active_live_state', '数据库存在归属其他循环贷金库的未平仓实盘持仓、在途交易或未结清对冲单，禁止直接绑定新金库或覆盖磁盘旧钱包文件');
+      const before = rotate ? this.requireRotationWallet() : null;
+      const candidate = before ? walletWithRotatedOperator(before, body) : null;
+      const parsed = parseFlashLoopWalletSetup(candidate ?? body, this.otherWallets());
+      if (candidate) parsed.wallet = candidate;
+      if (!rotate) {
+        const foreign = this.findForeignLiveState(lower(parsed.vaultAddress));
+        if (foreign.foreignPosCount > 0 || foreign.foreignTxCount > 0 || foreign.foreignHedgeCount > 0) {
+          throw new ContractError(409, 'active_live_state', '数据库存在归属其他循环贷金库的未平仓实盘持仓、在途交易或未结清对冲单，禁止直接绑定新金库或覆盖磁盘旧钱包文件');
+        }
       }
 
-      if (parsed.wallet.wsRpcUrl) {
+      if (!rotate && parsed.wallet.wsRpcUrl) {
         await this.verifyWsMainnetChainId(parsed.wallet.wsRpcUrl, this.ioStopCtrl.signal);
       }
 
       // 在首次读取链上前清空旧水位与旧故障转移缓存，保留本次探测出的故障节点冷却态
-      this.resetBlockHeightState();
+      if (!rotate) this.resetBlockHeightState();
       const rpc = this.createExecutionRpc(parsed.wallet, this.ioStopCtrl.signal);
       let preOnchain: FlashLoopOnchainStatus | null = null;
       let preError: string | null = null;
+      this.rotatingOperator = rotate;
       try {
+        if (before) await checkRotationNonce(rpc, flashLoopOperatorAddress(before));
         preOnchain = await this.readBoundFlashLoopVault(rpc, parsed.wallet, false);
       } catch (error) {
+        if (rotate && error instanceof ContractError) throw error;
         preError = sanitizeFlashLoopError(error);
+      } finally {
+        this.rotatingOperator = false;
+        if (before && !isDeepStrictEqual(this.requireRotationWallet(), before)) throw new ContractError(409, 'wallet_changed', '核验期间原钱包文件已变化');
       }
       if (this.closed || this.draining) {
         throw new ContractError(409, 'engine_stopped', '服务正在停机，已中止循环贷金库绑定');
@@ -11044,7 +11097,11 @@ export class ApyxFlashLoopEngine {
         throw new ContractError(502, 'rpc_incomplete', preOnchain.error);
       }
 
+      if (before && candidate) {
+        parseFlashLoopWalletSetup(candidate, this.otherWallets());
+      }
       writeFlashLoopWallet(this.dataDir, parsed.wallet);
+      if (rotate) this.receiptSearches.clear();
       const boundAt = this.now();
       this.vaultSeenHeight.set(this.vaultHeightKey(parsed.wallet), { height: preOnchain.blockNumber, observedAtMs: boundAt });
       this.recordVerifiedHttpBlock(preOnchain.blockNumber, boundAt);
@@ -11657,8 +11714,13 @@ export class ApyxFlashLoopEngine {
   }
 
   /** 执行单次巡检（供后台循环与确定性测试复用）。 */
-  async maintenanceTick(signal: AbortSignal = this.ioStopCtrl.signal): Promise<void> {
-    if (this.closed || signal.aborted) return;
+  maintenanceTick(signal: AbortSignal = this.ioStopCtrl.signal): Promise<void> {
+    if (this.closed || signal.aborted || this.rotatingOperator) return Promise.resolve();
+    this.maintenanceInFlight++;
+    return this.runMaintenanceTick(signal).finally(() => { this.maintenanceInFlight--; });
+  }
+
+  private async runMaintenanceTick(signal: AbortSignal): Promise<void> {
     if (!this.bootRecovered) {
       await this.recoverOnBoot(signal);
     }

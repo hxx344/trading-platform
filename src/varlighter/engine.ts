@@ -2269,27 +2269,20 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
    * 实盘持仓还原成策略持仓：入场按两腿实际成交均价（B 乘乘数），两腿还没都成交时按开仓信号里的价差；
    * v0.112.0 以前开的仓没有策略读数，名义取 A 腿开仓成交额、基线取当前基线、手续费取当前的。
    */
-  function strategyOf(position: LivePosition, activeRemaining = true): Position {
+  function strategyOf(position: LivePosition): Position {
     const saved = position.strategy, pair = pairOf(position.symbol), ratio = position.ratio;
     const aEntry = position.a.qty > 0 ? position.a.entryQuote / position.a.qty : null, bEntry = position.b.qty > 0 ? ratio * position.b.entryQuote / position.b.qty : null;
-    const remainingA = Math.max(0, position.a.qty - position.a.exitQty);
-    const remainingB = Math.max(0, position.b.qty - position.b.exitQty);
+    const remaining = position.a.qty - position.a.exitQty;
     const entrySpread = aEntry !== null && bEntry !== null && aEntry > 0 && bEntry > 0 && Number.isFinite(aEntry) && Number.isFinite(bEntry)
       ? (aEntry - bEntry) / bEntry * 1e4
       : saved?.entrySpread ?? 0;
     const fees = saved ?? (pair ? feesOf(pair) : null);
     const baseline = saved?.entryBaseline ?? (pair ? baselineOf(pair, now())?.median : undefined) ?? entrySpread;
-    const rawNotional = saved?.notionalUsd ?? (position.a.entryQuote > 0 ? position.a.entryQuote : position.plan.qty * position.plan.limit);
-    const fracs: number[] = [];
-    if (position.a.qty > 0) fracs.push(Math.max(0, Math.min(1, remainingA / position.a.qty)));
-    if (position.b.qty > 0) fracs.push(Math.max(0, Math.min(1, remainingB / position.b.qty)));
-    const remFrac = activeRemaining && fracs.length ? Math.min(...fracs) : 1;
-    const notionalUsd = remFrac < 1 ? rawNotional * remFrac : rawNotional;
     return {
       id: position.id, symbol: position.symbol, direction: position.direction, openedAt: position.openedAt, ratio,
-      qty: position.a.qty > 0 ? (activeRemaining ? remainingA : position.a.qty) : position.plan.qty,
-      bQty: position.b.qty > 0 ? (activeRemaining ? remainingB : position.b.qty) : (position.plan.bQty ?? position.plan.qty * ratio),
-      notionalUsd,
+      qty: position.a.qty > 0 ? Math.max(0, remaining) : position.plan.qty,
+      bQty: Math.max(0, position.b.qty - position.b.exitQty),
+      notionalUsd: saved?.notionalUsd ?? (position.a.entryQuote > 0 ? position.a.entryQuote : position.plan.qty * position.plan.limit),
       entrySpread, entryBaseline: baseline, entryRegime: saved?.entryRegime ?? (pair ? regimeOf(pair.kind, position.openedAt) : 'all'),
       aEntry: aEntry ?? position.plan.limit, bEntry: bEntry ?? (position.plan.bLimit ?? 0) * ratio,
       estimated: (saved?.estimated ?? false) || position.a.estimated || position.b.estimated || aEntry === null || bEntry === null,
@@ -2297,11 +2290,19 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       ...(saved?.entryCostBps !== undefined && { entryCostBps: saved.entryCostBps }),
     };
   }
+  const remainingNotionalOf = (position: LivePosition): number => {
+    const rawNotional = position.strategy?.notionalUsd ?? (position.a.entryQuote > 0 ? position.a.entryQuote : position.plan.qty * position.plan.limit);
+    const fracs: number[] = [];
+    if (position.a.qty > 0) fracs.push(Math.max(0, Math.min(1, (position.a.qty - position.a.exitQty) / position.a.qty)));
+    if (position.b.qty > 0) fracs.push(Math.max(0, Math.min(1, (position.b.qty - position.b.exitQty) / position.b.qty)));
+    const remFrac = fracs.length ? Math.min(...fracs) : 1;
+    return remFrac < 1 ? rawNotional * remFrac : rawNotional;
+  };
   const signedNetNotionalOf = (clips: readonly LivePosition[]): number => {
     let net = 0;
     for (const clip of clips) {
       const sign = clip.direction === 'a_cheap' ? 1 : -1;
-      net += sign * strategyOf(clip).notionalUsd;
+      net += sign * remainingNotionalOf(clip);
     }
     return net;
   };
@@ -4103,7 +4104,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
   function liveTradeOf(position: LivePosition): LiveTradeView | null {
     const { a, b, ratio } = position;
     if (position.closedAt === null || position.netUsd === null || !(a.qty > 0 && b.qty > 0 && a.exitQty > 0 && b.exitQty > 0)) return null;
-    const entry = strategyOf(position, false), aExit = a.exitQuote / a.exitQty, bExit = ratio * b.exitQuote / b.exitQty, costUsd = a.feesUsd + b.feesUsd;
+    const entry = strategyOf(position), aExit = a.exitQuote / a.exitQty, bExit = ratio * b.exitQuote / b.exitQty, costUsd = a.feesUsd + b.feesUsd;
     return {
       ...entry, qty: a.qty, bQty: b.qty, closedAt: position.closedAt, aExit, bExit, exitSpread: (aExit - bExit) / bExit * 1e4, reason: position.closeReason ?? 'signal',
       grossUsd: position.netUsd + costUsd, costUsd, netUsd: position.netUsd, netBps: entry.notionalUsd > 0 ? position.netUsd / entry.notionalUsd * 10_000 : 0, fundingUsd: null,
@@ -4814,7 +4815,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       const track = trackerForView(pair);
       const baseline = track ? track.value(regime, time) : null;
       const clips = openByPair.get(pair.key) ?? [];
-      const openClipNotional = clips.reduce((sum, item) => sum + strategyOf(item).notionalUsd, 0);
+      const openClipNotional = clips.reduce((sum, item) => sum + remainingNotionalOf(item), 0);
       const bucket = bucketOf(arbConfig.clipUsd);
       const spread = sample ? spreadOf(sample, bucket) : null;
       const midBps = sample ? midBasis(sample) : null;

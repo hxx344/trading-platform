@@ -1135,7 +1135,7 @@ export const TOOLS: readonly Tool[] = [
     name: 'varlighter', scope: 'portfolio',
     annotations: READONLY_ANNOTATIONS,
     outputHint: '请缩小 points、limit、trades、funding、events、series，开启 activeOnly，或关闭 includeCatalog / includeLive',
-    description: `DEX 价差与剥头皮（var/rh/lighter/entropy/xyz，配对键如 var:AAPL|rh:AAPL，剥头皮 binance:NVDAUSDT|entropy:NVDA）：state(activeOnly)、symbol、samples、ticks(leg=a|b|binance|arcus)、signals、live(trades)、scalp(symbol/trades)、scalp_telemetry、scalp_profit、maker(symbol/trades)、maker_telemetry(hours/limit/symbol)、arb(symbol/includeCatalog)、arb_history、accounts、entropy_cost、readiness、lead、lead_analyze、order_bench。回测用 varlighter_backtest。${SHORT_NOTE}`,
+    description: `DEX 价差与剥头皮（var/rh/lighter/entropy/xyz，配对键如 var:AAPL|rh:AAPL，剥头皮 binance:NVDAUSDT|entropy:NVDA）：state(activeOnly)、symbol、samples、ticks(leg=a|b|binance|arcus)、signals、live(trades)、scalp(symbol/trades)、scalp_telemetry、scalp_profit、maker(symbol/trades)、maker_telemetry(hours/limit/symbol)、arb(symbol/includeCatalog)、arb_history、accounts、entropy_cost、readiness、lead、lead_analyze、order_bench（含远价 IOC 与 Entropy 远价 ALO 挂撤延时及模拟盘校准建议）。回测用 varlighter_backtest。${SHORT_NOTE}`,
     inputSchema: schema({
       view: { type: 'string', enum: [...VARLIGHTER_VIEWS] },
       leg: { type: 'string', enum: ['a', 'b', 'binance', 'arcus'] },

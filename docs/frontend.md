@@ -1297,3 +1297,9 @@ DEX 价差详情在采集缺口处断开价差、基线和入场带。图形限�
 - **范围与架构**：纯前端按需合成，不改任何后端接口或配置；新增无 DOM 纯逻辑模块 `web/src/perpetual-variational.ts`、按需懒加载详情组件 `web/src/PerpetualVarDetail.tsx`（约 4.4 kB），抽离复用 `VarPairFundingHistoryChart`（`VarScreenerHistoryPanel.tsx`）与纯折线构造 `buildVarFundingPlotSeries`（`var-screener.ts`），并在 `native-spread-form.ts` 新增 `prepareVarNativeSpreadImport` 保留行内做多/做空方向。详细口径见 [monitor.md](monitor.md) 与 [审查记录](reviews/2026-12-09-perpetual-var-funding.md)。
 - **样式与 CSP**：新增样式统一收敛在 `web/src/perpetual.css` 末尾 `.perp-scanner` 作用域下（含 `.perp-var-detail` 复用的 `.var-hist-*` 曲线与图例样式，全用设计令牌），零内联 `style=`、零 `<script>`。
 - **验收与回滚**：离线预览 `node scripts/dev-monitor.ts --with-var-screener --port 4736` 在 `1280×800` 与 `390×844` 双视口走通价格模式隔离、资金费模式开启「含 Variational」、`24h`/`3d`/`7d` 切换、稳定度筛选与列排序、展开 15 分钟桶历史曲线与报价卡、方向保留的「原生套利」跳转及切回价格模式收起；核验零 `console.error` / `pageerror` / CSP 违例、零 `[style]`、零 `/api/monitor/perpetual/*` HTTP 400 与 `variational:` 泄漏、移动端零横向溢出。**回滚版本**：**`v0.226.0`**（`151d4b4f`）。
+
+## DEX 价差：下单测速 Entropy 远价 ALO 挂撤模式（`#/varlighter/order-bench`，R3，回滚版本 v0.227.0）
+
+- **入口与范围**：沿用 `#/varlighter/order-bench` 页面与 `web/src/varlighter/varlighter-order-bench-form.ts`、`VarLighterOrderBench.tsx`、`varlighter.css`（零新增路由、零内联 `style=`、零 `<script>`）。
+- **交互与展示**：仅当场所选中 `Entropy` 时开放「测速方式」（`远价 IOC` / `远价 ALO 挂撤`）切换与「撤单前驻留（毫秒，`100..3000`，默认 `300`）」输入项；切换至 Lighter / RH 自动重置回 `far_ioc` 并隐藏驻留字段；二次确认弹窗显式提示会真实挂入簿再撤单；详情区按 `run.method === 'far_alo_cancel'` 展示挂单/撤单受理与链上时间指标卡、模拟盘 4 项延迟参数校准建议卡及逐笔挂撤耗时列，旧版 `far_ioc` 历史记录展示保持不变。
+- **验收与回滚**：`web/test/varlighter-order-bench-form.test.mjs`、`web/test/varlighter-form.test.mjs` 与 `web/browser/varlighter-order-bench.test.mjs` 在真实无头 Chrome `1280×800` 与 `390×844` 双视口通过（涵盖 Entropy 远价 ALO 挂撤模式切换、非 Entropy 场所自动回退并隐藏驻留框、确认弹框校验、真实启动与完成后的 ALO KPI / 4 项模拟盘延时参数建议卡 / 逐笔链上拆解列、点击旧版 `far_ioc` 历史行无回归切换，以及零横向溢出、零 `[style]` 内联样式、零 CSP 与非 404 控制台报错、零 `/api/varlighter/*` 失败响应），且 `web/browser/varlighter-maker.test.mjs` 回归通过。**回滚版本**：**`v0.227.0`**（`bfc8fdc0`）。

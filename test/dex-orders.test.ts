@@ -1975,3 +1975,88 @@ test('阶段 2：xyz 独立账户 vs 主 entropy 账户独立鉴权、独立签�
   assert.deepEqual(xyzEx.signature, signL1Action(xyzEx.action, xyzEx.nonce, XYZ_PK, true));
   assert.notDeepEqual(ioEx.signature, xyzEx.signature);
 });
+
+test('Entropy ALO 挂单、cancelByCloid 撤单与 queryOrderStatus 链上时间戳解析', async () => {
+  const h = entropyHarness();
+  const target = order(IO, 8001, { verifyIdentity: true });
+
+  // 1. ALO 成功 resting
+  h.exchange = () => json({ status: 'ok', response: { type: 'order', data: { statuses: [{ resting: { oid: 901234 } }] } } });
+  const rRest = await h.trader.placeAlo!(target, signalFor);
+  assert.equal(rRest.kind, 'resting');
+  if (rRest.kind === 'resting') {
+    assert.equal(rRest.oid, 901234);
+    assert.equal(typeof rRest.sendAt, 'number');
+    assert.equal(typeof rRest.ackAt, 'number');
+  }
+  const sentOrder = h.sent().at(-1)!.body as { action: { type: string; orders: { t: { limit: { tif: string } }; c: string }[] } };
+  assert.equal(sentOrder.action.type, 'order');
+  assert.equal(sentOrder.action.orders[0]!.t.limit.tif, 'Alo');
+  assert.equal(sentOrder.action.orders[0]!.c, cloidOf(8001));
+
+  // 2. ALO 触价被拒（aloRejected）与 429 限流（rateLimited）
+  h.exchange = () => json({ status: 'ok', response: { type: 'order', data: { statuses: [{ error: 'Post only order would have immediately matched' }] } } });
+  const rAloRej = await h.trader.placeAlo!(target, signalFor);
+  assert.equal(rAloRej.kind, 'rejected');
+  if (rAloRej.kind === 'rejected') assert.equal(rAloRej.aloRejected, true);
+
+  h.exchange = () => text('rate limited', 429);
+  const r429 = await h.trader.placeAlo!(target, signalFor);
+  assert.equal(r429.kind, 'rejected');
+  if (r429.kind === 'rejected') assert.equal(r429.rateLimited, true);
+
+  // 3. ALO 意外成交
+  h.exchange = () => filled('0.5', '100.2');
+  const rFill = await h.trader.placeAlo!(target, signalFor);
+  assert.equal(rFill.kind, 'filled');
+  if (rFill.kind === 'filled') {
+    assert.equal(rFill.filledQty, 0.5);
+    assert.equal(rFill.avgPrice, 100.2);
+  }
+
+  // 4. cancelByCloid 成功、错误与 429
+  h.exchange = () => json({ status: 'ok', response: { type: 'cancel', data: { statuses: ['success'] } } });
+  const cOk = await h.trader.cancelByCloid!({ market: IO, clientId: 8001 }, signalFor);
+  assert.equal(cOk.kind, 'canceled');
+  const sentCancel = h.sent().at(-1)!.body as { action: { type: string; cancels: { asset: number; cloid: string }[] } };
+  assert.equal(sentCancel.action.type, 'cancelByCloid');
+  assert.equal(sentCancel.action.cancels[0]!.cloid, cloidOf(8001));
+
+  h.exchange = () => json({ status: 'ok', response: { type: 'cancel', data: { statuses: [{ error: 'Order was never placed, already canceled, or filled.' }] } } });
+  const cErr = await h.trader.cancelByCloid!({ market: IO, clientId: 8001 }, signalFor);
+  assert.equal(cErr.kind, 'rejected');
+
+  h.exchange = () => text('too many requests', 429);
+  const c429 = await h.trader.cancelByCloid!({ market: IO, clientId: 8001 }, signalFor);
+  assert.equal(c429.kind, 'rejected');
+  if (c429.kind === 'rejected') assert.equal(c429.rateLimited, true);
+
+  // 5. queryOrderStatus：返回链上挂单/终态时间戳，识别 open 与身份篡改
+  const baseRow = { oid: 901234, coin: 'io:NVDA', cloid: cloidOf(8001), side: 'B', origSz: '0.5', sz: '0.5', timestamp: T0 + 210 };
+  h.status = () => json({ status: 'order', order: { status: 'canceled', statusTimestamp: T0 + 780, order: baseRow } });
+  const qCanceled = await h.trader.queryOrderStatus!(target, signalFor);
+  assert.equal(qCanceled.kind, 'order');
+  if (qCanceled.kind === 'order') {
+    assert.equal(qCanceled.terminalCanceled, true);
+    assert.equal(qCanceled.working, false);
+    assert.equal(qCanceled.filledQty, 0);
+    assert.equal(qCanceled.placeChainAt, T0 + 210);
+    assert.equal(qCanceled.statusChainAt, T0 + 780);
+  }
+
+  h.status = () => json({ status: 'order', order: { status: 'open', statusTimestamp: T0 + 210, order: baseRow } });
+  const qOpen = await h.trader.queryOrderStatus!(target, signalFor);
+  assert.equal(qOpen.kind, 'order');
+  if (qOpen.kind === 'order') {
+    assert.equal(qOpen.working, true);
+    assert.equal(qOpen.terminalCanceled, false);
+  }
+
+  h.status = () => json({ status: 'order', order: { status: 'canceled', statusTimestamp: T0 + 780, order: { ...baseRow, cloid: cloidOf(9999) } } });
+  const qMismatch = await h.trader.queryOrderStatus!(target, signalFor);
+  assert.equal(qMismatch.kind, 'unknown');
+
+  h.status = () => json({ status: 'unknownOid' });
+  const qAbsent = await h.trader.queryOrderStatus!(target, signalFor);
+  assert.equal(qAbsent.kind, 'absent');
+});

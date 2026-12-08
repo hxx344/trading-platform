@@ -9,24 +9,31 @@ import { api } from '../api.ts';
 import { useDialogGuard } from '../AppDialog.tsx';
 import { Callout, StatePanel, TableEmpty } from '../StateViews.tsx';
 import { useLiveResource } from '../use-live-resource.ts';
-import type { OrderBenchPendingView, OrderBenchReceiptView, OrderBenchRunView, OrderBenchVenue, OrderBenchVenueView, OrderBenchView } from '../../../src/varlighter/views.ts';
+import type { OrderBenchMethod, OrderBenchPendingView, OrderBenchReceiptView, OrderBenchRunView, OrderBenchVenue, OrderBenchVenueView, OrderBenchView } from '../../../src/varlighter/views.ts';
 import { Badge, Metric, stampMsText, stampText, useWrite } from './parts.tsx';
 import { dexCommand, submitDexCommand } from './dex-trade-requests.ts';
 import { VARLIGHTER_BASE, age, price, usd, varLighterHref } from './varlighter-form.ts';
 import {
   DEFAULT_ORDER_BENCH_FORM,
+  ORDER_BENCH_DEFAULT_CANCEL_DELAY_MS,
+  ORDER_BENCH_MAX_CANCEL_DELAY_MS,
   ORDER_BENCH_MAX_COUNT,
   ORDER_BENCH_MAX_INTERVAL_MS,
   ORDER_BENCH_MAX_NOTIONAL_USD,
   ORDER_BENCH_MAX_OFFSET_BPS,
+  ORDER_BENCH_METHODS,
+  ORDER_BENCH_METHOD_LABELS,
+  ORDER_BENCH_MIN_CANCEL_DELAY_MS,
   ORDER_BENCH_MIN_INTERVAL_MS,
   ORDER_BENCH_MIN_OFFSET_BPS,
   benchClassificationBadge,
+  benchMethodLabel,
   benchStatusBadge,
   defaultBenchSymbol,
   entropyAccountModeBadge,
   entropyAccountModeShort,
   formatBenchMs,
+  formatSignedBenchMs,
   isFreshBenchMarket,
   orderBenchConfirmText,
   orderBenchRequestStore,
@@ -175,7 +182,17 @@ export function VarLighterOrderBench({ onExpired }: { onExpired: () => void }) {
 
   const setVenue = (venue: OrderBenchVenue) => {
     const view = venues.find(item => item.venue === venue) ?? null;
-    setForm(current => ({ ...current, venue, symbol: defaultBenchSymbol(view) }));
+    setForm(current => ({
+      ...current,
+      venue,
+      probeType: venue === 'entropy' ? current.probeType : 'far_ioc',
+      symbol: defaultBenchSymbol(view),
+    }));
+  };
+
+  const setProbeType = (probeType: OrderBenchMethod) => {
+    if (form.venue !== 'entropy' && probeType === 'far_alo_cancel') return;
+    setForm(current => ({ ...current, probeType }));
   };
 
   const handleStart = async () => {
@@ -199,6 +216,8 @@ export function VarLighterOrderBench({ onExpired }: { onExpired: () => void }) {
     if (
       recheck.body.venue !== confirmedBody.venue
       || recheck.body.symbol !== confirmedBody.symbol
+      || recheck.body.probeType !== confirmedBody.probeType
+      || recheck.body.cancelDelayMs !== confirmedBody.cancelDelayMs
       || recheck.body.count !== confirmedBody.count
       || recheck.body.intervalMs !== confirmedBody.intervalMs
       || recheck.body.offsetBps !== confirmedBody.offsetBps
@@ -292,7 +311,7 @@ export function VarLighterOrderBench({ onExpired }: { onExpired: () => void }) {
     ) : null}
 
     <Callout tone="warning">
-      下单测速会复用实盘连接器与 nonce 队列发送真实「远价 Buy IOC」探针（买一折让 100–500 基点、单笔上限 ${data.maxNotionalUsd}、严禁在有同标的实盘持仓时运行）。
+      下单测速会复用实盘连接器与 nonce 队列发送真实远价买单探针（三场所支持「远价 Buy IOC」，Entropy 另支持「远价 Buy ALO 挂单→驻留撤单→链上时间戳核对」；买一折让 100–500 基点、单笔上限 ${data.maxNotionalUsd}、严禁在有同标的实盘持仓时运行）。
       设计为零成交；若发生意外成交或结果未知会立即中止并触发告警，不计入 <code>entropy_cost</code>。
     </Callout>
 
@@ -330,7 +349,12 @@ export function VarLighterOrderBench({ onExpired }: { onExpired: () => void }) {
     <section className="panel" aria-label="发起下单测速">
       <div className="panel-heading">
         <h2>发起下单测速</h2>
-        <span className="muted">只测 Buy IOC（reduceOnly: false）· 历史上限 {data.historyLimit} 次 · <a href={varLighterHref('ready')}>管理实盘凭据 →</a></span>
+        <span className="muted">
+          {form.venue === 'entropy' && form.probeType === 'far_alo_cancel'
+            ? 'Entropy 远价 Buy ALO 挂单 + cancelByCloid 撤单（reduceOnly: false）'
+            : 'Buy IOC（reduceOnly: false）'}
+          {' '}· 历史上限 {data.historyLimit} 次 · <a href={varLighterHref('ready')}>管理实盘凭据 →</a>
+        </span>
       </div>
 
       <div className="vl-toolbar">
@@ -347,6 +371,21 @@ export function VarLighterOrderBench({ onExpired }: { onExpired: () => void }) {
             </button>
           ))}
         </div>
+        {form.venue === 'entropy' ? (
+          <div className="vl-seg" role="group" aria-label="选择测速方式">
+            {ORDER_BENCH_METHODS.map(method => (
+              <button
+                type="button"
+                key={method}
+                disabled={Boolean(activeRun)}
+                aria-pressed={form.probeType === method}
+                onClick={() => setProbeType(method)}
+              >
+                {ORDER_BENCH_METHOD_LABELS[method]}
+              </button>
+            ))}
+          </div>
+        ) : null}
         <span className="grow" />
         <button type="button" className="button secondary" onClick={() => void live.refresh()}>
           <RefreshCw size={14} aria-hidden="true" />
@@ -410,6 +449,19 @@ export function VarLighterOrderBench({ onExpired }: { onExpired: () => void }) {
           <small>{ORDER_BENCH_MIN_OFFSET_BPS} 到 {ORDER_BENCH_MAX_OFFSET_BPS} 基点（买一向下折让，如 300 = -3%）</small>
         </label>
 
+        {form.venue === 'entropy' && form.probeType === 'far_alo_cancel' ? (
+          <label className="vl-field">
+            撤单前驻留（毫秒）
+            <input
+              inputMode="numeric"
+              value={form.cancelDelayMs}
+              disabled={Boolean(activeRun)}
+              onChange={event => setForm(current => ({ ...current, cancelDelayMs: event.target.value }))}
+            />
+            <small>{ORDER_BENCH_MIN_CANCEL_DELAY_MS} 到 {ORDER_BENCH_MAX_CANCEL_DELAY_MS} ms（默认 {ORDER_BENCH_DEFAULT_CANCEL_DELAY_MS} ms，挂入簿后再撤单）</small>
+          </label>
+        ) : null}
+
         <label className="vl-field vl-bench-note-field">
           备注（可选，最多 60 字）
           <input
@@ -426,7 +478,11 @@ export function VarLighterOrderBench({ onExpired }: { onExpired: () => void }) {
       <div className={`vl-bench-preview${preview.ok ? '' : ' warn'}`}>
         {preview.ok
           ? <>
-              单笔预览：买一 <strong>{price(preview.bid)}</strong> → 远价 Buy IOC 限价 <strong>{price(preview.limit)}</strong>，数量 <strong>{price(preview.qty)}</strong>，估算名义 <strong>{usd(preview.notionalUsd)}</strong>
+              单笔预览：买一 <strong>{price(preview.bid)}</strong> →{' '}
+              {form.venue === 'entropy' && form.probeType === 'far_alo_cancel'
+                ? <>远价 Buy ALO 挂单限价 <strong>{price(preview.limit)}</strong>（驻留 {form.cancelDelayMs} ms 后撤单）</>
+                : <>远价 Buy IOC 限价 <strong>{price(preview.limit)}</strong></>}
+              ，数量 <strong>{price(preview.qty)}</strong>，估算名义 <strong>{usd(preview.notionalUsd)}</strong>
               <span className="muted">（远低于安全上限 ${ORDER_BENCH_MAX_NOTIONAL_USD}）</span>
             </>
           : <span>无法发单：{preview.reason}</span>}
@@ -511,8 +567,14 @@ export function VarLighterOrderBench({ onExpired }: { onExpired: () => void }) {
                 <small>{age(run.startedAt, data.now)}</small>
               </td>
               <td>
-                <span className="vl-symbol">{run.venueName} · {run.symbol}</span>
-                <small>折让 {run.offsetBps} bps · {run.probes.length}/{run.count} 笔</small>
+                <span className="vl-symbol">
+                  {run.venueName} · {run.symbol}
+                  {run.method === 'far_alo_cancel' ? <> <Badge tone="info">ALO 挂撤</Badge></> : null}
+                </span>
+                <small>
+                  折让 {run.offsetBps} bps · {run.probes.length}/{run.count} 笔
+                  {run.method === 'far_alo_cancel' ? ` · 驻留 ${run.cancelDelayMs ?? ORDER_BENCH_DEFAULT_CANCEL_DELAY_MS} ms` : ''}
+                </small>
               </td>
               <td>
                 {run.venue === 'entropy'
@@ -520,10 +582,15 @@ export function VarLighterOrderBench({ onExpired }: { onExpired: () => void }) {
                   : <Badge tone={run.privateWsSubscribed ? 'ok' : 'warn'}>{run.privateWsSubscribed ? '私有 WS 已订阅' : 'REST 轮询确认'}</Badge>}
               </td>
               <td className="num">{formatBenchMs(run.infoRttMs)}</td>
-              <td className="num">{formatBenchMs(run.summary.httpMs?.p50)}</td>
               <td className="num">
-                {formatBenchMs(run.summary.totalMs?.p50)}
-                {run.summary.totalMs ? <small>P90 {run.summary.totalMs.p90} ms</small> : null}
+                {run.method === 'far_alo_cancel'
+                  ? <>挂 {formatBenchMs(run.summary.placeAckMs?.p50)}<small>撤 {formatBenchMs(run.summary.cancelAckMs?.p50)}</small></>
+                  : formatBenchMs(run.summary.httpMs?.p50)}
+              </td>
+              <td className="num">
+                {run.method === 'far_alo_cancel'
+                  ? <>链挂 {formatSignedBenchMs(run.summary.placeSendToChainMs?.p50)}<small>链撤 {formatSignedBenchMs(run.summary.cancelSendToChainMs?.p50)}</small></>
+                  : <>{formatBenchMs(run.summary.totalMs?.p50)}{run.summary.totalMs ? <small>P90 {run.summary.totalMs.p90} ms</small> : null}</>}
               </td>
               <td className="num">
                 {formatBenchMs(run.summary.coldTotalMs)}
@@ -575,16 +642,21 @@ function RunDetailPanel({ run, now, isActive }: { run: OrderBenchRunView | null;
   const modeBadge = run.venue === 'entropy' ? entropyAccountModeBadge(run.accountMode) : null;
   const { summary } = run;
   const anom = summary.filledCount + summary.unknownCount;
+  const isAlo = run.method === 'far_alo_cancel';
+  const cal = summary.makerCalibration ?? null;
 
   return <section className="panel" aria-label="本次测速详情">
     <div className="panel-heading">
       <div className="vl-bench-detail-title">
         <h2>{isActive ? '实时测速中' : '测速详情'}：{run.venueName} · {run.symbol}</h2>
+        <Badge tone={isAlo ? 'info' : ''}>{benchMethodLabel(run.method)}</Badge>
         <Badge tone={st.tone}>{st.label}</Badge>
         {modeBadge ? <Badge tone={modeBadge.tone}>{modeBadge.label}</Badge> : null}
       </div>
       <span className="muted">
-        开始 {stampMsText(run.startedAt)}（{age(run.startedAt, now)}）· 折让 {run.offsetBps} bps · 进度 {run.probes.length} / {run.count}
+        开始 {stampMsText(run.startedAt)}（{age(run.startedAt, now)}）· 折让 {run.offsetBps} bps
+        {isAlo ? ` · 驻留 ${run.cancelDelayMs ?? ORDER_BENCH_DEFAULT_CANCEL_DELAY_MS} ms` : ''}
+        {' '}· 进度 {run.probes.length} / {run.count}
         {run.note ? ` · ${run.note}` : ''}
       </span>
     </div>
@@ -599,76 +671,178 @@ function RunDetailPanel({ run, now, isActive }: { run: OrderBenchRunView | null;
       </div>
     ) : null}
 
-    <div className="vl-metrics inset">
-      <Metric
-        label="公共接口基线"
-        value={formatBenchMs(run.infoRttMs)}
-        foot={`${run.venue === 'entropy' ? 'POST /info perpDexs（排除纯网络 RTT）' : 'GET orderBookDetails'}${typeof run.setupMs === 'number' && Number.isFinite(run.setupMs) ? ` · 启动预热 ${formatBenchMs(run.setupMs)}` : ''}`}
-      />
-      <Metric
-        label="提交耗时 P50"
-        value={formatBenchMs(summary.httpMs?.p50)}
-        foot={summary.httpMs ? `P90 ${summary.httpMs.p90} · 均值 ${summary.httpMs.mean} ms（${summary.httpMs.min}–${summary.httpMs.max}）${summary.submitTransports ? ` · WS ${summary.submitTransports.ws} / HTTP ${summary.submitTransports.http}` : ''}` : '暂无成功探针'}
-      />
-      <Metric
-        label="全链路确认 P50"
-        value={formatBenchMs(summary.totalMs?.p50)}
-        foot={summary.totalMs ? `P90 ${summary.totalMs.p90} ms${summary.prepMs ? ` · 准备 P50 ${formatBenchMs(summary.prepMs.p50)}` : ''} · 同步 ${summary.confirmSources.sync} / WS ${summary.confirmSources.ws} / REST ${summary.confirmSources.rest}` : '暂无成功探针'}
-      />
-      <Metric
-        label="首单 vs 预热中位"
-        value={`${formatBenchMs(summary.coldTotalMs)} / ${formatBenchMs(summary.warmMedianTotalMs)}`}
-        foot={summary.warmMedianHttpMs !== null ? `预热提交中位 ${summary.warmMedianHttpMs} ms` : '仅 1 笔或暂无预热样本'}
-      />
-      <Metric
-        label="探针分布"
-        value={`${summary.okCount} / ${summary.attempted}`}
-        tone={anom > 0 ? 'down' : summary.okCount > 0 ? 'up' : ''}
-        foot={`正常零成交 ${summary.okCount} · 前置拒绝 ${summary.rejectedCount} · 异常 ${anom}`}
-      />
-      <Metric
-        label={run.venue === 'entropy' ? 'Entropy 账户模式' : 'Lighter 回报通道'}
-        value={run.venue === 'entropy' ? entropyAccountModeShort(run.accountMode) : (run.privateWsSubscribed ? '私有 WS 已订阅' : 'REST 轮询')}
-        foot={run.venue === 'entropy'
-          ? `${run.accountModeLabel ?? run.accountMode ?? 'userAbstraction 状态'}${run.entropyWsReady === true ? ' · 下单 WS 就绪' : run.entropyWsReady === false ? ' · 下单走 HTTP' : ''}`
-          : '发送与撤单确认通道'}
-      />
-    </div>
+    {isAlo ? (
+      <>
+        <div className="vl-metrics inset">
+          <Metric
+            label="公共接口基线"
+            value={formatBenchMs(run.infoRttMs)}
+            foot={`POST /info perpDexs${typeof run.setupMs === 'number' && Number.isFinite(run.setupMs) ? ` · 启动预热 ${formatBenchMs(run.setupMs)}` : ''}`}
+          />
+          <Metric
+            label="挂单受理 P50"
+            value={formatBenchMs(summary.placeAckMs?.p50)}
+            foot={summary.placeAckMs ? `P90 ${summary.placeAckMs.p90} · 准备 P50 ${formatBenchMs(summary.placePrepMs?.p50)}${summary.submitTransports ? ` · WS ${summary.submitTransports.ws} / HTTP ${summary.submitTransports.http}` : ''}` : '暂无成功探针'}
+          />
+          <Metric
+            label="撤单全链路 P50"
+            value={formatBenchMs(summary.cancelAckMs?.p50)}
+            foot={summary.cancelAckMs ? `P90 ${summary.cancelAckMs.p90} · 准备 P50 ${formatBenchMs(summary.cancelPrepMs?.p50)}（${summary.cancelAckMs.min}–${summary.cancelAckMs.max} ms）` : '暂无成功探针'}
+          />
+          <Metric
+            label="链上生效 P50（挂 / 撤）"
+            value={`${formatSignedBenchMs(summary.placeSendToChainMs?.p50)} / ${formatSignedBenchMs(summary.cancelSendToChainMs?.p50)}`}
+            foot={summary.chainCoverage
+              ? `回执 ${formatSignedBenchMs(summary.placeChainToAckMs?.p50)} / ${formatSignedBenchMs(summary.cancelChainToAckMs?.p50)} · 链上覆盖 ${summary.chainCoverage.covered}/${summary.chainCoverage.total}`
+              : '等待 orderStatus 链上时间戳'}
+          />
+          <Metric
+            label="探针分布"
+            value={`${summary.okCount} / ${summary.attempted}`}
+            tone={anom > 0 ? 'down' : summary.okCount > 0 ? 'up' : ''}
+            foot={`正常挂撤 ${summary.okCount} · 前置拒绝 ${summary.rejectedCount} · 异常 ${anom}`}
+          />
+          <Metric
+            label="Entropy 账户模式"
+            value={entropyAccountModeShort(run.accountMode)}
+            foot={`${run.accountModeLabel ?? run.accountMode ?? 'userAbstraction 状态'}${run.entropyWsReady === true ? ' · 下单 WS 就绪' : run.entropyWsReady === false ? ' · 下单走 HTTP' : ''}`}
+          />
+        </div>
 
-    {run.probes.length ? <div className="vl-table"><table>
-      <thead>
-        <tr>
-          <th className="num">#</th>
-          <th>发送时刻</th>
-          <th className="num">买一</th>
-          <th className="num">限价 / 数量</th>
-          <th className="num">名义</th>
-          <th className="num" title="含前置校验、意图落盘、排队、签名与发包前复核">准备</th>
-          <th className="num" title="从实际发包（WS send / HTTP fetch）到收到受理回执">提交</th>
-          <th className="num" title="从单笔探针开始准备到最终确认的完整耗时">总确认</th>
-          <th>提交 / 确认</th>
-          <th>分类</th>
-          <th>回执与自编号</th>
-        </tr>
-      </thead>
-      <tbody>
-        {run.probes.map(probe => {
-          const badge = benchClassificationBadge(probe.classification);
-          return <tr key={probe.seq}>
-            <td className="num">{probe.seq}</td>
-            <td>{stampMsText(probe.sentAt)}</td>
-            <td className="num">{price(probe.bid)}<small>卖一 {price(probe.ask)}</small></td>
-            <td className="num">{price(probe.limit)}<small>{price(probe.qty)}</small></td>
-            <td className="num">{usd(probe.notionalUsd)}</td>
-            <td className="num">{formatBenchMs(probe.prepMs)}</td>
-            <td className="num">{formatBenchMs(probe.httpMs)}</td>
-            <td className="num">{formatBenchMs(probe.totalMs)}</td>
-            <td>{probe.submitTransport ? `${probe.submitTransport.toUpperCase()} / ` : ''}{probe.confirmSource ?? '—'}</td>
-            <td><Badge tone={badge.tone}>{badge.label}</Badge></td>
-            <td className="wrap">{probe.status}<small>clientId {probe.clientId}{probe.cloid ? ` · ${probe.cloid.slice(0, 10)}…` : ''}</small></td>
-          </tr>;
-        })}
-      </tbody>
-    </table></div> : <TableEmpty>{isActive ? '正在执行基线探测与第 1 笔远价 IOC 探针…' : '本次运行没有记录到已发送的探针'}</TableEmpty>}
+        {cal ? (
+          <div className={`vl-bench-calibration${cal.clockSkewSuspected ? ' warn' : ''}`} aria-label="预测挂单模拟盘延时校准建议">
+            <div className="vl-bench-cal-head">
+              <strong>预测挂单模拟盘延时参数建议</strong>
+              <span className="muted">
+                样本 {cal.sampleCount} 笔 · 链上时间戳 {cal.chainSampleCount} 笔
+                {cal.clockSkewSuspected ? ' · 检测到时钟偏移已自动回退 RTT 估算' : ''}
+              </span>
+            </div>
+            <div className="vl-bench-cal-grid">
+              <div><span>挂单生效 <code>simPlaceLatencyMs</code></span><strong>{formatBenchMs(cal.simPlaceLatencyMs)}</strong></div>
+              <div><span>撤单生效 <code>simCancelLatencyMs</code></span><strong>{formatBenchMs(cal.simCancelLatencyMs)}</strong></div>
+              <div><span>成交通知 <code>simFillNotifyMs</code></span><strong>{formatBenchMs(cal.simFillNotifyMs)}</strong></div>
+              <div><span>对冲下单 <code>simHedgeLatencyMs</code></span><strong>参考 Lighter/RH IOC P50</strong></div>
+            </div>
+            <small>{cal.note}</small>
+          </div>
+        ) : null}
+
+        {run.probes.length ? <div className="vl-table"><table>
+          <thead>
+            <tr>
+              <th className="num">#</th>
+              <th>发送时刻</th>
+              <th className="num">买一</th>
+              <th className="num">限价 / 数量</th>
+              <th className="num" title="ALO 挂单提交受理耗时（附准备耗时）">挂单受理</th>
+              <th className="num" title="cancelByCloid 从发起到确认撤销的全链路耗时（含重试）">撤单受理</th>
+              <th className="num" title="链上挂单时间拆解：发包到上链 / 上链到收到回执">链上挂单（发→链 / 链→回）</th>
+              <th className="num" title="链上撤单时间拆解：发包到上链 / 上链到收到回执">链上撤单（发→链 / 链→回）</th>
+              <th>分类</th>
+              <th>回执与自编号</th>
+            </tr>
+          </thead>
+          <tbody>
+            {run.probes.map(probe => {
+              const badge = benchClassificationBadge(probe.classification);
+              return <tr key={probe.seq}>
+                <td className="num">{probe.seq}</td>
+                <td>{stampMsText(probe.sentAt)}</td>
+                <td className="num">{price(probe.bid)}<small>卖一 {price(probe.ask)}</small></td>
+                <td className="num">{price(probe.limit)}<small>{price(probe.qty)} · {usd(probe.notionalUsd)}</small></td>
+                <td className="num">{formatBenchMs(probe.placeAckMs)}<small>准备 {formatBenchMs(probe.placePrepMs)}</small></td>
+                <td className="num">{formatBenchMs(probe.cancelAckMs)}<small>{probe.cancelAttempts ? `尝试 ${probe.cancelAttempts} 次` : '未发撤单'}</small></td>
+                <td className="num">{formatSignedBenchMs(probe.placeSendToChainMs)} / {formatSignedBenchMs(probe.placeChainToAckMs)}</td>
+                <td className="num">{formatSignedBenchMs(probe.cancelSendToChainMs)} / {formatSignedBenchMs(probe.cancelChainToAckMs)}</td>
+                <td><Badge tone={badge.tone}>{badge.label}</Badge></td>
+                <td className="wrap">
+                  {probe.status}
+                  <small>
+                    clientId {probe.clientId}
+                    {probe.cloid ? ` · ${probe.cloid.slice(0, 10)}…` : ''}
+                    {probe.chainStatus ? ` · 链态 ${probe.chainStatus}` : ''}
+                  </small>
+                </td>
+              </tr>;
+            })}
+          </tbody>
+        </table></div> : <TableEmpty>{isActive ? '正在执行基线探测与第 1 笔远价 ALO 挂撤探针…' : '本次运行没有记录到已发送的探针'}</TableEmpty>}
+      </>
+    ) : (
+      <>
+        <div className="vl-metrics inset">
+          <Metric
+            label="公共接口基线"
+            value={formatBenchMs(run.infoRttMs)}
+            foot={`${run.venue === 'entropy' ? 'POST /info perpDexs（排除纯网络 RTT）' : 'GET orderBookDetails'}${typeof run.setupMs === 'number' && Number.isFinite(run.setupMs) ? ` · 启动预热 ${formatBenchMs(run.setupMs)}` : ''}`}
+          />
+          <Metric
+            label="提交耗时 P50"
+            value={formatBenchMs(summary.httpMs?.p50)}
+            foot={summary.httpMs ? `P90 ${summary.httpMs.p90} · 均值 ${summary.httpMs.mean} ms（${summary.httpMs.min}–${summary.httpMs.max}）${summary.submitTransports ? ` · WS ${summary.submitTransports.ws} / HTTP ${summary.submitTransports.http}` : ''}` : '暂无成功探针'}
+          />
+          <Metric
+            label="全链路确认 P50"
+            value={formatBenchMs(summary.totalMs?.p50)}
+            foot={summary.totalMs ? `P90 ${summary.totalMs.p90} ms${summary.prepMs ? ` · 准备 P50 ${formatBenchMs(summary.prepMs.p50)}` : ''} · 同步 ${summary.confirmSources.sync} / WS ${summary.confirmSources.ws} / REST ${summary.confirmSources.rest}` : '暂无成功探针'}
+          />
+          <Metric
+            label="首单 vs 预热中位"
+            value={`${formatBenchMs(summary.coldTotalMs)} / ${formatBenchMs(summary.warmMedianTotalMs)}`}
+            foot={summary.warmMedianHttpMs !== null ? `预热提交中位 ${summary.warmMedianHttpMs} ms` : '仅 1 笔或暂无预热样本'}
+          />
+          <Metric
+            label="探针分布"
+            value={`${summary.okCount} / ${summary.attempted}`}
+            tone={anom > 0 ? 'down' : summary.okCount > 0 ? 'up' : ''}
+            foot={`正常零成交 ${summary.okCount} · 前置拒绝 ${summary.rejectedCount} · 异常 ${anom}`}
+          />
+          <Metric
+            label={run.venue === 'entropy' ? 'Entropy 账户模式' : 'Lighter 回报通道'}
+            value={run.venue === 'entropy' ? entropyAccountModeShort(run.accountMode) : (run.privateWsSubscribed ? '私有 WS 已订阅' : 'REST 轮询')}
+            foot={run.venue === 'entropy'
+              ? `${run.accountModeLabel ?? run.accountMode ?? 'userAbstraction 状态'}${run.entropyWsReady === true ? ' · 下单 WS 就绪' : run.entropyWsReady === false ? ' · 下单走 HTTP' : ''}`
+              : '发送与撤单确认通道'}
+          />
+        </div>
+
+        {run.probes.length ? <div className="vl-table"><table>
+          <thead>
+            <tr>
+              <th className="num">#</th>
+              <th>发送时刻</th>
+              <th className="num">买一</th>
+              <th className="num">限价 / 数量</th>
+              <th className="num">名义</th>
+              <th className="num" title="含前置校验、意图落盘、排队、签名与发包前复核">准备</th>
+              <th className="num" title="从实际发包（WS send / HTTP fetch）到收到受理回执">提交</th>
+              <th className="num" title="从单笔探针开始准备到最终确认的完整耗时">总确认</th>
+              <th>提交 / 确认</th>
+              <th>分类</th>
+              <th>回执与自编号</th>
+            </tr>
+          </thead>
+          <tbody>
+            {run.probes.map(probe => {
+              const badge = benchClassificationBadge(probe.classification);
+              return <tr key={probe.seq}>
+                <td className="num">{probe.seq}</td>
+                <td>{stampMsText(probe.sentAt)}</td>
+                <td className="num">{price(probe.bid)}<small>卖一 {price(probe.ask)}</small></td>
+                <td className="num">{price(probe.limit)}<small>{price(probe.qty)}</small></td>
+                <td className="num">{usd(probe.notionalUsd)}</td>
+                <td className="num">{formatBenchMs(probe.prepMs)}</td>
+                <td className="num">{formatBenchMs(probe.httpMs)}</td>
+                <td className="num">{formatBenchMs(probe.totalMs)}</td>
+                <td>{probe.submitTransport ? `${probe.submitTransport.toUpperCase()} / ` : ''}{probe.confirmSource ?? '—'}</td>
+                <td><Badge tone={badge.tone}>{badge.label}</Badge></td>
+                <td className="wrap">{probe.status}<small>clientId {probe.clientId}{probe.cloid ? ` · ${probe.cloid.slice(0, 10)}…` : ''}</small></td>
+              </tr>;
+            })}
+          </tbody>
+        </table></div> : <TableEmpty>{isActive ? '正在执行基线探测与第 1 笔远价 IOC 探针…' : '本次运行没有记录到已发送的探针'}</TableEmpty>}
+      </>
+    )}
   </section>;
 }

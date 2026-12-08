@@ -701,7 +701,78 @@ const now = Date.now();
       probes,
     };
   };
+  const previewAloProbes: OrderBenchProbeView[] = [
+    { placeAckMs: 632, cancelAckMs: 575, placeSendToChainMs: 418, placeChainToAckMs: 214, cancelSendToChainMs: 366, cancelChainToAckMs: 209 },
+    { placeAckMs: 604, cancelAckMs: 552, placeSendToChainMs: 396, placeChainToAckMs: 208, cancelSendToChainMs: 350, cancelChainToAckMs: 202 },
+    { placeAckMs: 618, cancelAckMs: 564, placeSendToChainMs: 407, placeChainToAckMs: 211, cancelSendToChainMs: 358, cancelChainToAckMs: 206 },
+  ].map((s, idx) => {
+    const startedAt = now - 240_000;
+    const sentAt = startedAt + idx * 1_500;
+    const clientId = 2 ** 46 + 100 + idx + 1;
+    const cancelSendAt = sentAt + s.placeAckMs + 300;
+    return {
+      seq: idx + 1,
+      sentAt,
+      clientId,
+      cloid: cloidOf(clientId),
+      bid: 182.1,
+      ask: 182.2,
+      limit: 176.64,
+      qty: 0.07,
+      notionalUsd: 12.36,
+      prepMs: 6,
+      httpMs: s.placeAckMs,
+      totalMs: s.placeAckMs + 6,
+      confirmSource: 'sync',
+      submitTransport: 'ws',
+      classification: 'ok',
+      status: '已挂入簿并撤单',
+      oid: 901000 + idx + 1,
+      placeSendAt: sentAt,
+      placeAckAt: sentAt + s.placeAckMs,
+      placePrepMs: 6,
+      placeAckMs: s.placeAckMs,
+      cancelSendAt,
+      cancelAckAt: cancelSendAt + s.cancelAckMs,
+      cancelPrepMs: 5,
+      cancelAckMs: s.cancelAckMs,
+      cancelAttempts: 1,
+      placeChainAt: sentAt + s.placeSendToChainMs,
+      cancelChainAt: cancelSendAt + s.cancelSendToChainMs,
+      placeSendToChainMs: s.placeSendToChainMs,
+      placeChainToAckMs: s.placeChainToAckMs,
+      cancelSendToChainMs: s.cancelSendToChainMs,
+      cancelChainToAckMs: s.cancelChainToAckMs,
+      chainStatus: 'canceled',
+    };
+  });
   const previewBenchHistory: OrderBenchRunView[] = [
+    {
+      id: 'preview-ob-alo-1',
+      venue: 'entropy',
+      venueName: 'Entropy',
+      symbol: 'NVDA',
+      method: 'far_alo_cancel',
+      cancelDelayMs: 300,
+      count: previewAloProbes.length,
+      intervalMs: 1_500,
+      offsetBps: 300,
+      note: 'Entropy 远价 ALO 挂撤实测（预览）',
+      status: 'completed',
+      startedAt: now - 240_000,
+      finishedAt: now - 234_000,
+      infoRttMs: 21,
+      setupMs: 26,
+      accountMode: 'default',
+      accountModeLabel: '手动分账（default）',
+      privateWsSubscribed: null,
+      entropyWsReady: true,
+      unexpectedFill: false,
+      unknownOutcome: false,
+      error: null,
+      summary: summarizeBenchProbes(previewAloProbes, 'far_alo_cancel'),
+      probes: previewAloProbes,
+    },
     buildPreviewBenchRun('preview-ob-1', 'entropy', 'Entropy', 600_000, 21, 'unifiedAccount', '统一账户（unifiedAccount）', null, '统一账户切换前（预览对照）', [
       { httpMs: 846, totalMs: 851, source: 'sync' },
       { httpMs: 744, totalMs: 748, source: 'sync' },
@@ -1425,6 +1496,51 @@ const createPreviewTraders = (): ((venue: LiveVenue) => VenueTrader) => {
         totalMs: prepMs + waitMs,
       };
     },
+    ...(venue === 'entropy' ? {
+      async placeAlo(_order, signalFor) {
+        const sig = signalFor();
+        if (sig.aborted) return { kind: 'unknown', reason: '测速已停止' };
+        const sendAt = Date.now();
+        const prepMs = 6;
+        const httpMs = 210 + (++seq % 3) * 15;
+        await new Promise<void>(resolve => {
+          const timer = setTimeout(resolve, httpMs);
+          sig.addEventListener('abort', () => { clearTimeout(timer); resolve(); }, { once: true });
+        });
+        if (sig.aborted) return { kind: 'unknown', reason: '测速已停止', sendAt };
+        const ackAt = Date.now();
+        return { kind: 'resting', oid: 800000 + seq, note: '已挂入簿', sendAt, ackAt, prepMs, httpMs, totalMs: prepMs + httpMs, submitTransport: 'ws' };
+      },
+      async cancelByCloid(_order, signalFor) {
+        const sig = signalFor();
+        if (sig.aborted) return { kind: 'unknown', reason: '测速已停止' };
+        const sendAt = Date.now();
+        const prepMs = 5;
+        const httpMs = 190 + (seq % 3) * 12;
+        await new Promise<void>(resolve => {
+          const timer = setTimeout(resolve, httpMs);
+          sig.addEventListener('abort', () => { clearTimeout(timer); resolve(); }, { once: true });
+        });
+        if (sig.aborted) return { kind: 'unknown', reason: '测速已停止', sendAt };
+        const ackAt = Date.now();
+        return { kind: 'canceled', note: '已撤单', sendAt, ackAt, prepMs, httpMs, totalMs: prepMs + httpMs, submitTransport: 'ws' };
+      },
+      async queryOrderStatus(ord) {
+        const nowMs = Date.now();
+        return {
+          kind: 'order',
+          status: 'canceled',
+          working: false,
+          terminalCanceled: true,
+          filledQty: 0,
+          origQty: ord.qty,
+          oid: 800000 + seq,
+          placeChainAt: nowMs - 560,
+          statusChainAt: nowMs - 90,
+          note: '查单结果：canceled',
+        };
+      },
+    } : {}),
     async resolve() {
       return { kind: 'absent', reason: '预览模式无未决订单' };
     },

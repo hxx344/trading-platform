@@ -412,6 +412,7 @@ test('下单测速参数与单笔探针计算：$30 硬上限、报价过期、8
   assert.deepEqual(req, {
     venue: 'entropy',
     symbol: 'NVDA',
+    probeType: 'far_ioc',
     count: 5,
     intervalMs: 1500,
     offsetBps: 300,
@@ -1446,6 +1447,240 @@ test('测速计时口径：setupMs 单独记录启动预热，单笔 prepMs/tota
     assert.equal(abortedView.history[0]!.status, 'stopped');
     assert.equal(abortedView.history[0]!.setupMs, null);
     assert.equal(abortedView.history[0]!.probes.length, 0);
+  } finally {
+    ac.abort();
+    store.close();
+  }
+}));
+
+test('远价 ALO 挂撤参数校验：仅 Entropy 支持、cancelDelayMs 范围与幂等指纹隔离', () => {
+  const okAlo = readOrderBenchRequest({ confirmed: true, venue: 'entropy', symbol: 'NVDA', probeType: 'far_alo_cancel', cancelDelayMs: 400, count: 3, intervalMs: 1000, offsetBps: 300 });
+  assert.equal(okAlo.probeType, 'far_alo_cancel');
+  assert.equal(okAlo.cancelDelayMs, 400);
+
+  const defaultDelay = readOrderBenchRequest({ confirmed: true, venue: 'entropy', symbol: 'NVDA', probeType: 'far_alo_cancel' });
+  assert.equal(defaultDelay.cancelDelayMs, 300);
+
+  const defaultIoc = readOrderBenchRequest({ confirmed: true, venue: 'entropy', symbol: 'NVDA' });
+  assert.equal(defaultIoc.probeType, 'far_ioc');
+  assert.equal(defaultIoc.cancelDelayMs, undefined);
+
+  assert.throws(() => readOrderBenchRequest({ confirmed: true, venue: 'lighter', symbol: 'NVDA', probeType: 'far_alo_cancel' }), /仅支持 Entropy/);
+  assert.throws(() => readOrderBenchRequest({ confirmed: true, venue: 'rh', symbol: 'NVDA', probeType: 'far_alo_cancel' }), /仅支持 Entropy/);
+  assert.throws(() => readOrderBenchRequest({ confirmed: true, venue: 'entropy', symbol: 'NVDA', probeType: 'far_ioc', cancelDelayMs: 300 }), /不支持设置撤单前驻留/);
+  assert.throws(() => readOrderBenchRequest({ confirmed: true, venue: 'entropy', symbol: 'NVDA', probeType: 'far_alo_cancel', cancelDelayMs: 50 }), /100 到 3000/);
+  assert.throws(() => readOrderBenchRequest({ confirmed: true, venue: 'entropy', symbol: 'NVDA', probeType: 'far_alo_cancel', cancelDelayMs: 5000 }), /100 到 3000/);
+  assert.throws(() => readOrderBenchRequest({ confirmed: false, venue: 'entropy', symbol: 'NVDA', probeType: 'far_alo_cancel' }), /真实挂入簿再撤单/);
+});
+
+test('Entropy 远价 ALO 挂撤测速全路径：正常链上拆解与校准、时钟偏移回退、429 跨重试 L203、停跑必撤单、未知补撤与残单阻断', () => withTempDir('tp-dex-bench-alo-', async dir => {
+  const ac = new AbortController();
+  const store = openVarLighterStore(path.join(dir, VARLIGHTER_FILE));
+  try {
+    const keys = setupKeys(dir);
+    let wall = T0;
+    let mono = 10_000;
+    let scenario: 'normal' | 'skew' | 'retry429' | 'stopDuringDwell' | 'placeUnknownOpen' | 'cancelStillOpen' | 'cancelFilled' = 'normal';
+    let cancelCalls = 0;
+    let placeCalls = 0;
+    let dwellEntered = () => {};
+    let dwellGate = new Promise<void>(resolve => { dwellEntered = resolve; });
+    let holdDwell = false;
+
+    const bencher = createOrderBencher({
+      store,
+      keys,
+      now: () => wall,
+      monoNow: () => mono,
+      log: () => {},
+      fetchImpl: (async (_url, init) => {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { type?: string };
+        if (body.type === 'perpDexs') return Response.json([null, { name: 'io' }]);
+        if (body.type === 'userAbstraction') return Response.json('default');
+        return Response.json({});
+      }) as typeof fetch,
+      pause: async (ms, signal) => {
+        if (holdDwell && ms === 300) {
+          dwellEntered();
+          await new Promise<void>(resolve => {
+            if (signal.aborted) { resolve(); return; }
+            signal.addEventListener('abort', () => resolve(), { once: true });
+          });
+          return !signal.aborted;
+        }
+        wall += ms;
+        mono += ms;
+        return !signal.aborted;
+      },
+      trader: () => ({
+        async place() { return { kind: 'done', filledQty: 0, avgPrice: null, note: '未成交：Order could not immediately match' }; },
+        async resolve() { return { kind: 'absent', reason: 'noop' }; },
+        async placeAlo() {
+          placeCalls++;
+          const sendAt = wall;
+          mono += 350;
+          wall += 350;
+          if (scenario === 'placeUnknownOpen') {
+            return { kind: 'unknown', reason: 'HTTP 504', sendAt, prepMs: 5, totalMs: 350, submitTransport: 'ws' };
+          }
+          return { kind: 'resting', oid: 5000 + placeCalls, note: '已挂入簿', sendAt, ackAt: wall, prepMs: 5, httpMs: 345, totalMs: 350, submitTransport: 'ws' };
+        },
+        async cancelByCloid() {
+          cancelCalls++;
+          const sendAt = wall;
+          if (scenario === 'retry429' && cancelCalls === 1) {
+            mono += 80;
+            wall += 80;
+            return { kind: 'rejected', note: '撤单未受理（HTTP 429）', rateLimited: true, sendAt, ackAt: wall, prepMs: 4, httpMs: 76, totalMs: 80, submitTransport: 'ws' };
+          }
+          mono += 300;
+          wall += 300;
+          return { kind: 'canceled', note: '已撤单', sendAt, ackAt: wall, prepMs: 4, httpMs: 296, totalMs: 300, submitTransport: 'ws' };
+        },
+        async queryOrderStatus(ord) {
+          if (scenario === 'placeUnknownOpen') {
+            return { kind: 'order', status: 'open', working: true, terminalCanceled: false, filledQty: 0, origQty: ord.qty, oid: 7777, placeChainAt: wall - 100, statusChainAt: wall - 100, note: '查单结果：open' };
+          }
+          if (scenario === 'cancelStillOpen') {
+            return { kind: 'order', status: 'open', working: true, terminalCanceled: false, filledQty: 0, origQty: ord.qty, oid: 8888, placeChainAt: wall - 600, statusChainAt: wall - 600, note: '查单结果：open' };
+          }
+          if (scenario === 'cancelFilled') {
+            return { kind: 'order', status: 'filled', working: false, terminalCanceled: false, filledQty: ord.qty, origQty: ord.qty, oid: 9999, placeChainAt: wall - 600, statusChainAt: wall - 100, note: '查单结果：filled' };
+          }
+          if (scenario === 'skew') {
+            // 模拟本机时钟领先交易所：placeChainAt 比 placeSendAt 早 40ms，触发 clockSkewSuspected 回退 RTT 比例估算
+            return {
+              kind: 'order',
+              status: 'canceled',
+              working: false,
+              terminalCanceled: true,
+              filledQty: 0,
+              origQty: ord.qty,
+              oid: 5000 + placeCalls,
+              placeChainAt: wall - 950 - 40,
+              statusChainAt: wall - 300 + 180,
+              note: '查单结果：canceled',
+            };
+          }
+          // 正常路径：挂单 sendToChain=220ms / chainToAck=130ms，撤单 sendToChain=190ms / chainToAck=110ms
+          const cancelAckAt = wall;
+          const cancelSendAt = cancelAckAt - 300;
+          const placeSendAt = cancelSendAt - 300 - 350;
+          return {
+            kind: 'order',
+            status: 'canceled',
+            working: false,
+            terminalCanceled: true,
+            filledQty: 0,
+            origQty: ord.qty,
+            oid: 5000 + placeCalls,
+            placeChainAt: placeSendAt + 220,
+            statusChainAt: cancelSendAt + 190,
+            note: '查单结果：canceled',
+          };
+        },
+      }),
+      venueProblem: () => null,
+      markets: () => [MARKET_NVDA('entropy')],
+      market: () => MARKET_NVDA('entropy'),
+      quote: () => ({ bid: 182.1, ask: 182.2, at: wall }),
+      hasActivePosition: () => false,
+      privateWsSubscribed: () => false,
+      entropyWsReady: () => true,
+      stopped: () => false,
+      stopSignal: ac.signal,
+    });
+
+    // 1. 正常 2 笔远价 ALO 挂撤：核对链上拆解与模拟盘校准建议
+    scenario = 'normal';
+    bencher.start({ confirmed: true, venue: 'entropy', symbol: 'NVDA', probeType: 'far_alo_cancel', cancelDelayMs: 300, count: 2, intervalMs: 500, offsetBps: 300, note: 'ALO 实测' });
+    const vNorm = await waitDone(() => bencher.view());
+    const rNorm = vNorm.history[0]!;
+    assert.equal(rNorm.method, 'far_alo_cancel');
+    assert.equal(rNorm.cancelDelayMs, 300);
+    assert.equal(rNorm.status, 'completed');
+    assert.equal(rNorm.summary.okCount, 2);
+    assert.equal(rNorm.summary.placeAckMs?.p50, 345);
+    assert.equal(rNorm.summary.cancelAckMs?.p50, 300);
+    assert.equal(rNorm.summary.placeSendToChainMs?.p50, 220);
+    assert.equal(rNorm.summary.placeChainToAckMs?.p50, 130);
+    assert.equal(rNorm.summary.cancelSendToChainMs?.p50, 190);
+    assert.equal(rNorm.summary.cancelChainToAckMs?.p50, 110);
+    assert.deepEqual(rNorm.summary.chainCoverage, { covered: 2, total: 2 });
+    assert.equal(rNorm.summary.makerCalibration?.clockSkewSuspected, false);
+    assert.equal(rNorm.summary.makerCalibration?.simPlaceLatencyMs, 220);
+    assert.equal(rNorm.summary.makerCalibration?.simCancelLatencyMs, 190);
+    assert.equal(rNorm.summary.makerCalibration?.simFillNotifyMs, 130);
+    assert.equal(rNorm.summary.makerCalibration?.simHedgeLatencyMs, null);
+    assert.equal(vNorm.pending.length, 0);
+
+    // 2. 时钟偏移回退：单向中位数 <= 0 时不截断负值且 makerCalibration 自动回退 RTT 比例估算
+    scenario = 'skew';
+    bencher.start({ confirmed: true, venue: 'entropy', symbol: 'NVDA', probeType: 'far_alo_cancel', cancelDelayMs: 300, count: 1, intervalMs: 500, offsetBps: 300 });
+    const vSkew = await waitDone(() => bencher.view());
+    const rSkew = vSkew.history[0]!;
+    assert.equal(rSkew.status, 'completed');
+    assert.ok((rSkew.probes[0]!.placeSendToChainMs ?? 0) < 0, '保留负值暴露时钟偏移');
+    assert.equal(rSkew.summary.makerCalibration?.clockSkewSuspected, true);
+    assert.equal(rSkew.summary.makerCalibration?.simPlaceLatencyMs, Math.round(345 * 0.65));
+    assert.equal(rSkew.summary.makerCalibration?.simCancelLatencyMs, Math.round(300 * 0.65));
+    assert.equal(rSkew.summary.makerCalibration?.simFillNotifyMs, Math.round(345 * 0.35));
+
+    // 3. 撤单遇 429 重试（L203）：cancelAckMs 必须累计首次撤单 80ms + 退避 200ms + 二次撤单 300ms = 580ms，不重置计时器
+    scenario = 'retry429';
+    cancelCalls = 0;
+    bencher.start({ confirmed: true, venue: 'entropy', symbol: 'NVDA', probeType: 'far_alo_cancel', cancelDelayMs: 300, count: 1, intervalMs: 500, offsetBps: 300 });
+    const v429 = await waitDone(() => bencher.view());
+    const r429 = v429.history[0]!;
+    assert.equal(r429.status, 'completed');
+    assert.equal(r429.probes[0]!.cancelAttempts, 2);
+    assert.equal(r429.probes[0]!.cancelAckMs, 580);
+
+    // 4. 驻留期间点击停止（runStop）：只缩短驻留，绝不跳过撤单且不再发第 2 笔
+    scenario = 'normal';
+    cancelCalls = 0;
+    holdDwell = true;
+    dwellGate = new Promise<void>(resolve => { dwellEntered = resolve; });
+    const startedStop = bencher.start({ confirmed: true, venue: 'entropy', symbol: 'NVDA', probeType: 'far_alo_cancel', cancelDelayMs: 300, count: 3, intervalMs: 500, offsetBps: 300 });
+    await dwellGate;
+    bencher.stop({ runId: startedStop.active!.id });
+    holdDwell = false;
+    const vStopped = await waitDone(() => bencher.view());
+    assert.equal(vStopped.history[0]!.status, 'stopped');
+    assert.equal(vStopped.history[0]!.probes.length, 1);
+    assert.equal(vStopped.history[0]!.probes[0]!.classification, 'ok');
+    assert.equal(cancelCalls, 1, '点击停止必须先撤清当前已挂 ALO 单');
+    assert.equal(vStopped.pending.length, 0);
+
+    // 5. placeAlo 返回 unknown 且查单发现仍在簿：立即补发 cancelByCloid 防幽灵挂单，同时仍按 unknown 保留 pending 并中止告警
+    scenario = 'placeUnknownOpen';
+    cancelCalls = 0;
+    bencher.start({ confirmed: true, venue: 'entropy', symbol: 'NVDA', probeType: 'far_alo_cancel', cancelDelayMs: 300, count: 2, intervalMs: 500, offsetBps: 300 });
+    const vUnk = await waitDone(() => bencher.view());
+    assert.equal(vUnk.history[0]!.status, 'aborted');
+    assert.equal(vUnk.history[0]!.unknownOutcome, true);
+    assert.equal(cancelCalls, 1, '挂单未知但查单为 open 时必须立即补撤');
+    assert.equal(vUnk.pending.length, 1);
+    await bencher.settle({ ...vUnk.pending[0]!, confirm: String(vUnk.pending[0]!.clientId) });
+
+    // 6. 撤单成功回执后 orderStatus 仍显示 open：严禁丢弃，必须升级 unknown 保留 pending 并中止
+    scenario = 'cancelStillOpen';
+    bencher.start({ confirmed: true, venue: 'entropy', symbol: 'NVDA', probeType: 'far_alo_cancel', cancelDelayMs: 300, count: 1, intervalMs: 500, offsetBps: 300 });
+    const vOpen = await waitDone(() => bencher.view());
+    assert.equal(vOpen.history[0]!.status, 'aborted');
+    assert.equal(vOpen.history[0]!.unknownOutcome, true);
+    assert.equal(vOpen.pending.length, 1);
+    await bencher.settle({ ...vOpen.pending[0]!, confirm: String(vOpen.pending[0]!.clientId) });
+
+    // 7. 撤单后查单发现意外成交：立即升级 filled 保留 pending 并中止
+    scenario = 'cancelFilled';
+    bencher.start({ confirmed: true, venue: 'entropy', symbol: 'NVDA', probeType: 'far_alo_cancel', cancelDelayMs: 300, count: 1, intervalMs: 500, offsetBps: 300 });
+    const vFilled = await waitDone(() => bencher.view());
+    assert.equal(vFilled.history[0]!.status, 'aborted');
+    assert.equal(vFilled.history[0]!.unexpectedFill, true);
+    assert.equal(vFilled.pending.length, 1);
+    assert.equal(vFilled.pending[0]!.status, 'filled');
+    await bencher.settle({ ...vFilled.pending[0]!, confirm: String(vFilled.pending[0]!.clientId) });
   } finally {
     ac.abort();
     store.close();

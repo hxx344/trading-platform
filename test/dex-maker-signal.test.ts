@@ -7,11 +7,15 @@ import {
   BasisDecompositionTracker,
   BinanceLeadTracker,
   alignMakerQty,
+  checkHedgeEdgeCancelForOrder,
   checkToxicCancelForOrder,
+  closeTargetPnlBps,
   computeEntropyLagMs,
+  computeHedgeEdgeBufferBps,
   computeMicroprice,
   computeToxicFairBufferBps,
   effectiveFreshAt,
+  effectiveOpenBasisBps,
   evaluateMakerSignal,
   hyperliquidTickAt,
   roundEntropyPostOnlyPrice,
@@ -822,4 +826,105 @@ test('自适应新公式：1-tick 盘口合法贴一档、exitEdgeBps 恒正且�
     cycleMs: 1_050,
   });
   assert.ok(hiVol.exitEdgeBps >= 0.2 && hiVol.exitEdgeBps <= hiVol.minEdgeBps - 0.5);
+});
+
+test('对冲腿实时边际失效即时撤单：开仓/平仓成本锚同源口径、缓冲边界与深度缺失必撤', () => {
+  assert.equal(computeHedgeEdgeBufferBps(0), 0.25);
+  assert.equal(computeHedgeEdgeBufferBps(1.0), 0.35);
+  assert.equal(computeHedgeEdgeBufferBps(10), 1.0);
+  assert.equal(effectiveOpenBasisBps('buy', -4, 1), -4);
+  assert.equal(effectiveOpenBasisBps('buy', 4, 2), 1);
+  assert.equal(closeTargetPnlBps(0, 1.0, 2.0), 1.0);
+  assert.equal(closeTargetPnlBps(0.7, 1.0, 2.0), 0);
+  assert.equal(closeTargetPnlBps(1.5, 1.0, 2.0), -0.5);
+
+  // 1. 深度缺失直接触发撤单
+  const noDepth = checkHedgeEdgeCancelForOrder({
+    side: 'buy',
+    role: 'open',
+    quotePrice: 182.0,
+    vwapL: null,
+    netCostBps: 0.5,
+    basisElBps: 0,
+    basisElVolBps: 0,
+    params: { minEdgeBps: 3.0, exitEdgeBps: 0.5 },
+  });
+  assert.equal(noDepth.cancel, true);
+
+  // 2. 开仓买单：minEdgeBps=3.0 => openFloorBps=1.5，tickBps=1.0 => buffer=0.35，触发阈值为 1.15 bps
+  const openSafe = checkHedgeEdgeCancelForOrder({
+    side: 'buy',
+    role: 'open',
+    quotePrice: 100.0,
+    vwapL: 100.017, // liveEdge = 1.7 - 0.5 = 1.2 bps >= 1.15
+    netCostBps: 0.5,
+    basisElBps: 0,
+    basisElVolBps: 0,
+    params: { minEdgeBps: 3.0, exitEdgeBps: 0.5 },
+    tickBps: 1.0,
+  });
+  assert.equal(openSafe.cancel, false);
+
+  const openBreached = checkHedgeEdgeCancelForOrder({
+    side: 'buy',
+    role: 'open',
+    quotePrice: 100.0,
+    vwapL: 100.012, // liveEdge = 1.2 - 0.5 = 0.7 bps < 1.15
+    netCostBps: 0.5,
+    basisElBps: 0,
+    basisElVolBps: 0,
+    params: { minEdgeBps: 3.0, exitEdgeBps: 0.5 },
+    tickBps: 1.0,
+  });
+  assert.equal(openBreached.cancel, true);
+  assert.match(openBreached.reason ?? '', /开仓实时边际/);
+
+  // 3. 平仓卖单（持仓成本锚）：entryE=100, entryL=100, netCost=0.5 => roundTrip=1.0 bps
+  // holdRatio=0.3 时 closeFloorBps=min(0, positive)=0，buffer=0.35 => 触发阈值 -0.35 bps
+  const closeOk = checkHedgeEdgeCancelForOrder({
+    side: 'sell',
+    role: 'close',
+    quotePrice: 100.01,
+    vwapL: 100.002, // breakeven=100.002, liveNet=(100.01-100.002)/100*10000 - 1.0 = -0.20 bps >= -0.35
+    netCostBps: 0.5,
+    basisElBps: 0,
+    basisElVolBps: 0,
+    params: { minEdgeBps: 3.0, exitEdgeBps: 0.5 },
+    tickBps: 1.0,
+    spreadEBps: 2.0,
+    openPosition: { entryPriceE: 100, entryPriceL: 100, holdRatio: 0.3, hedgePending: false },
+  });
+  assert.equal(closeOk.cancel, false);
+
+  const closeBreached = checkHedgeEdgeCancelForOrder({
+    side: 'sell',
+    role: 'close',
+    quotePrice: 100.01,
+    vwapL: 100.012, // liveNet = -0.2 - 1.0 = -1.2 bps < -0.35
+    netCostBps: 0.5,
+    basisElBps: 0,
+    basisElVolBps: 0,
+    params: { minEdgeBps: 3.0, exitEdgeBps: 0.5 },
+    tickBps: 1.0,
+    spreadEBps: 2.0,
+    openPosition: { entryPriceE: 100, entryPriceL: 100, holdRatio: 0.3, hedgePending: false },
+  });
+  assert.equal(closeBreached.cancel, true);
+  assert.match(closeBreached.reason ?? '', /平仓实时净利/);
+
+  // 4. 软超时后（holdRatio=2.0，spreadEBps=2.0 => maxConcession=1.0 => closeFloorBps=-1.0，阈值=-1.35）：-1.2 bps 允许继续挂单
+  const closeConcessionAllowed = checkHedgeEdgeCancelForOrder({
+    side: 'sell',
+    role: 'close',
+    quotePrice: 100.01,
+    vwapL: 100.012,
+    netCostBps: 0.5,
+    basisElBps: 0,
+    basisElVolBps: 0,
+    params: { minEdgeBps: 3.0, exitEdgeBps: 0.5 },
+    tickBps: 1.0,
+    spreadEBps: 2.0,
+    openPosition: { entryPriceE: 100, entryPriceL: 100, holdRatio: 2.0, hedgePending: false },
+  });
+  assert.equal(closeConcessionAllowed.cancel, false);
 });

@@ -66,8 +66,8 @@ export interface OrderRequest {
 export interface OrderAction { [key: string]: PackValue; type: 'order'; orders: PackValue[]; grouping: 'na' }
 
 const CLOID = /^0x[0-9a-f]{32}$/;
-/** IOC 限价单的动作。键的顺序固定为 a b p s r t c 与 type orders grouping，改动会改变签名。 */
-export function iocOrderAction(orders: readonly OrderRequest[], tif: 'Ioc' | 'Gtc' = 'Ioc'): OrderAction {
+/** 限价单动作（支持 IOC / GTC / ALO）。键的顺序固定为 a b p s r t c 与 type orders grouping，改动会改变签名。 */
+export function iocOrderAction(orders: readonly OrderRequest[], tif: 'Ioc' | 'Gtc' | 'Alo' = 'Ioc'): OrderAction {
   return {
     type: 'order',
     orders: orders.map(order => {

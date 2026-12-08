@@ -15,6 +15,7 @@ import {
   BASIS_STRUCTURAL_WARMUP_MS,
   BasisDecompositionTracker,
   BinanceLeadTracker,
+  checkHedgeEdgeCancelForOrder,
   checkToxicCancelForOrder,
   computeEntropyLagMs,
   computeToxicFairBufferBps,
@@ -564,7 +565,19 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
     const expectedHedge = ctx.lighterDepth
       ? vwapByQty(hedgeSide === 'buy' ? ctx.lighterDepth.asks : ctx.lighterDepth.bids, order.qty)
       : null;
-    order.hedgeExpectedPx = expectedHedge ?? order.hedgeExpectedPx ?? lighterMid;
+    const quoteHedgePx = order.hedgeExpectedPx;
+    const fillHedgeExpectedPx = expectedHedge ?? quoteHedgePx ?? lighterMid;
+    // 保留下单时刻记录的 order.hedgeExpectedPx（仅缺省时兜底），同时把挂单驻留期对冲腿漂移写入 note 供审计。
+    if (order.hedgeExpectedPx === null) {
+      order.hedgeExpectedPx = fillHedgeExpectedPx;
+    }
+    if (quoteHedgePx !== null && quoteHedgePx > 0 && expectedHedge !== null && expectedHedge > 0) {
+      const driftDir = order.side === 'buy' ? 1 : -1;
+      const restingDriftBps = (driftDir * (expectedHedge - quoteHedgePx) / quoteHedgePx) * 10_000;
+      const sign = restingDriftBps >= 0 ? '+' : '';
+      const driftNote = `成交预期对冲 ${fillHedgeExpectedPx.toPrecision(6)}（挂单期漂移 ${sign}${restingDriftBps.toFixed(2)} bps）`;
+      order.note = order.note ? `${order.note}｜${driftNote}` : driftNote;
+    }
 
     // 取消同标的另一方向活跃挂单（单仓管理，不双边叠加裸敞口）。
     const oppKey = orderSlotKey(order.pairKey, hedgeSide);
@@ -602,8 +615,8 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
         openedAt: fillAt,
         entryOrderId: order.id,
         entryPriceE: order.quotePrice,
-        entryPriceL: order.hedgeExpectedPx,
-        entryHedgeExpectedPx: order.hedgeExpectedPx,
+        entryPriceL: fillHedgeExpectedPx,
+        entryHedgeExpectedPx: fillHedgeExpectedPx,
         entryHedgeSlipBps: null,
         entryGrossFeeUsd: grossFeeUsd,
         entryRebateUsd: rebateUsd,
@@ -637,7 +650,7 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
       fillPriceE: order.quotePrice,
       filledAt: fillAt,
       hedgeExecuteAt: fillAt + hedgeDelayMs,
-      expectedHedgePx: order.hedgeExpectedPx,
+      expectedHedgePx: fillHedgeExpectedPx,
       entryMicroB: microB,
       entryLighterMid: lighterMid,
       entropyGrossFeeBps: order.entropyGrossFeeBps,
@@ -1473,6 +1486,10 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
         ? (ctx.entropyDepth.bid + ctx.entropyDepth.ask) / 2
         : 0;
       const tickBpsE = midE > 0 ? (hyperliquidTickAt(midE, priceDecimalsE) / midE) * 10_000 : 0;
+      const spreadEBps = midE > 0 && ctx.entropyDepth && ctx.entropyDepth.ask >= ctx.entropyDepth.bid
+        ? ((ctx.entropyDepth.ask - ctx.entropyDepth.bid) / midE) * 10_000
+        : 0;
+      const netCostBps = ctx.entropyMakerFee.netFeeBps + ctx.lighterTakerFeeBps;
       const fairBufferBps = computeToxicFairBufferBps(pairCfg, tickBpsE);
       const bookRange = ctx.entropyDepth ? { bidE: ctx.entropyDepth.bid, askE: ctx.entropyDepth.ask } : null;
       const posHoldRatio = pos && pairCfg.maxHoldSec > 0 ? Math.max(0, (nowMs - pos.openedAt) / (pairCfg.maxHoldSec * 1_000)) : 0;
@@ -1496,6 +1513,40 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
               requestCancel(ord, nowMs, toxic.reason ?? '毒流撤单');
               if (ord.role === 'open') {
                 setSideCooldown(ctx.pairKey, side, nowMs + pairCfg.toxicCooldownMs, nowMs);
+              }
+              stateDirty = true;
+              continue;
+            }
+          }
+          // 对冲腿实时边际失效即时撤单：不受 minQuoteLifeMs 与平仓 1.5x 被动防抖节流。
+          if (ord.status !== 'pending_cancel') {
+            const ordVwapL = ctx.lighterDepth
+              ? vwapByQty(ord.side === 'buy' ? ctx.lighterDepth.bids : ctx.lighterDepth.asks, ord.qty)
+              : null;
+            const hedgeEdge = checkHedgeEdgeCancelForOrder({
+              side: ord.side,
+              role: ord.role,
+              quotePrice: ord.quotePrice,
+              vwapL: ordVwapL,
+              netCostBps,
+              basisElBps,
+              basisElVolBps,
+              params: pairCfg,
+              tickBps: tickBpsE,
+              spreadEBps,
+              openPosition: pos && ord.role === 'close'
+                ? {
+                    entryPriceE: pos.entryPriceE,
+                    entryPriceL: pos.entryPriceL,
+                    holdRatio: posHoldRatio,
+                    hedgePending: pos.hedgePending,
+                  }
+                : null,
+            });
+            if (hedgeEdge.cancel) {
+              requestCancel(ord, nowMs, hedgeEdge.reason ?? '对冲腿边际失效撤单');
+              if (ord.role === 'open') {
+                setSideCooldown(ctx.pairKey, side, nowMs + Math.min(500, pairCfg.toxicCooldownMs), nowMs);
               }
               stateDirty = true;
               continue;

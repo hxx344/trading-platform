@@ -715,6 +715,7 @@ export interface LeadView {
 }
 
 // ---- 下单测速（#/varlighter/order-bench） ----
+export type OrderBenchMethod = 'far_ioc' | 'far_alo_cancel';
 export type OrderBenchClassification = 'ok' | 'rejected' | 'filled' | 'unknown';
 export type OrderBenchRunStatus = 'running' | 'completed' | 'stopped' | 'aborted';
 
@@ -735,6 +736,24 @@ export interface OrderBenchProbeView {
   submitTransport?: OrderSubmitTransport | null;
   classification: OrderBenchClassification;
   status: string;
+  /** 以下字段仅 far_alo_cancel（Entropy 远价 ALO 挂撤）模式填充。 */
+  oid?: number | null;
+  placeSendAt?: number | null;
+  placeAckAt?: number | null;
+  placePrepMs?: number | null;
+  placeAckMs?: number | null;
+  cancelSendAt?: number | null;
+  cancelAckAt?: number | null;
+  cancelPrepMs?: number | null;
+  cancelAckMs?: number | null;
+  cancelAttempts?: number | null;
+  placeChainAt?: number | null;
+  cancelChainAt?: number | null;
+  placeSendToChainMs?: number | null;
+  placeChainToAckMs?: number | null;
+  cancelSendToChainMs?: number | null;
+  cancelChainToAckMs?: number | null;
+  chainStatus?: string | null;
 }
 
 export interface OrderBenchLatencyStatsView {
@@ -744,6 +763,18 @@ export interface OrderBenchLatencyStatsView {
   p90: number;
   max: number;
   mean: number;
+}
+
+export interface OrderBenchMakerCalibrationView {
+  sampleCount: number;
+  chainSampleCount: number;
+  clockSkewSuspected: boolean;
+  simPlaceLatencyMs: number | null;
+  simCancelLatencyMs: number | null;
+  simFillNotifyMs: number | null;
+  /** 对冲腿不在此模式测量，需参考 Lighter/RH 远价 IOC 确认 P50。 */
+  simHedgeLatencyMs: null;
+  note: string;
 }
 
 export interface OrderBenchSummaryView {
@@ -760,6 +791,17 @@ export interface OrderBenchSummaryView {
   warmMedianHttpMs: number | null;
   confirmSources: { sync: number; ws: number; rest: number };
   submitTransports?: { ws: number; http: number };
+  /** 以下字段仅 far_alo_cancel 模式汇总填充。 */
+  placePrepMs?: OrderBenchLatencyStatsView | null;
+  placeAckMs?: OrderBenchLatencyStatsView | null;
+  cancelPrepMs?: OrderBenchLatencyStatsView | null;
+  cancelAckMs?: OrderBenchLatencyStatsView | null;
+  placeSendToChainMs?: OrderBenchLatencyStatsView | null;
+  placeChainToAckMs?: OrderBenchLatencyStatsView | null;
+  cancelSendToChainMs?: OrderBenchLatencyStatsView | null;
+  cancelChainToAckMs?: OrderBenchLatencyStatsView | null;
+  chainCoverage?: { covered: number; total: number } | null;
+  makerCalibration?: OrderBenchMakerCalibrationView | null;
 }
 
 export interface OrderBenchRunView {
@@ -767,7 +809,9 @@ export interface OrderBenchRunView {
   venue: OrderBenchVenue;
   venueName: string;
   symbol: string;
-  method: 'far_ioc';
+  method: OrderBenchMethod;
+  /** 仅 far_alo_cancel 模式：挂入簿后撤单前的驻留毫秒数。 */
+  cancelDelayMs?: number | null;
   count: number;
   intervalMs: number;
   offsetBps: number;

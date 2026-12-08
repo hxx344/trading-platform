@@ -6,7 +6,7 @@
 // - 毒流保护撤单（立即触发，不受 minQuoteLifeMs 防抖节流）与常规改价防抖。
 import type { TimedTopQuote } from './binance-scalp-feed.ts';
 import type { DepthSnapshot } from './feeds.ts';
-import type { MakerPairParams, MakerSide } from './maker-types.ts';
+import type { MakerOrderRole, MakerPairParams, MakerSide } from './maker-types.ts';
 import type { MarketSpec } from './model.ts';
 import { floorTo, roundHyperliquidPrice } from './plan.ts';
 
@@ -452,6 +452,127 @@ export function computeToxicFairBufferBps(params: Pick<MakerPairParams, 'safetyS
   return Math.max(0.3, Math.min(5.0, Math.max(0.5, 0.5 * safeTick, 0.5 * params.safetySkewBps)));
 }
 
+/** 开仓非对称基差核算：惩罚侧（消除幽灵边际）100% 计入；补贴侧扣除 1.5x 基差抖动并限幅，防止短窗噪声诱发负价差逆向开仓。 */
+export function effectiveOpenBasisBps(side: MakerSide, basisElBps: number, basisElVolBps: number): number {
+  const clampedBasis = Number.isFinite(basisElBps) ? Math.max(-30, Math.min(30, basisElBps)) : 0;
+  const safeVol = Number.isFinite(basisElVolBps) && basisElVolBps > 0 ? basisElVolBps : 0;
+  if (side === 'buy') {
+    if (clampedBasis <= 0) return clampedBasis;
+    return Math.min(MAX_OPEN_BASIS_SUBSIDY_BPS, Math.max(0, clampedBasis - 1.5 * safeVol));
+  }
+  if (clampedBasis >= 0) return clampedBasis;
+  return -Math.min(MAX_OPEN_BASIS_SUBSIDY_BPS, Math.max(0, -clampedBasis - 1.5 * safeVol));
+}
+
+/** 平仓阶段目标毛利：前期盈利目标线性回落至 0 保本，中段精确毛保本，软超时后在 1x–2x maxHoldSec 内有限让利（严格低于双边吃盘强平成本）。 */
+export function closeTargetPnlBps(holdRatio: number, exitEdgeBps: number, spreadEBps: number): number {
+  const safeHold = Number.isFinite(holdRatio) && holdRatio > 0 ? holdRatio : 0;
+  const safeSpread = Number.isFinite(spreadEBps) && spreadEBps > 0 ? spreadEBps : 0;
+  const profitTarget = Math.max(0.2, Number.isFinite(exitEdgeBps) ? exitEdgeBps : 0);
+  if (safeHold < 0.5) return profitTarget * (1 - safeHold / 0.5);
+  if (safeHold < 1.0) return 0;
+  const maxConcession = Math.min(3.0, Math.max(1.0, 0.5 * safeSpread));
+  return -maxConcession * Math.min(1, safeHold - 1.0);
+}
+
+/** 对冲腿实时边际失效即时撤单缓冲（bps）：兼顾 1-tick 盘口抖动与快速止血。 */
+export function computeHedgeEdgeBufferBps(tickBps = 0): number {
+  const safeTick = Number.isFinite(tickBps) && tickBps > 0 ? tickBps : 0;
+  return Math.max(0.25, Math.min(1.0, 0.35 * safeTick));
+}
+
+export interface MakerHedgeEdgeCheckInput {
+  side: MakerSide;
+  role: MakerOrderRole;
+  quotePrice: number;
+  vwapL: number | null;
+  netCostBps: number;
+  basisElBps: number;
+  basisElVolBps: number;
+  params: Pick<MakerPairParams, 'minEdgeBps' | 'exitEdgeBps'>;
+  tickBps?: number;
+  spreadEBps?: number;
+  openPosition?: {
+    entryPriceE: number;
+    entryPriceL: number;
+    holdRatio: number;
+    hedgePending?: boolean;
+  } | null;
+}
+
+export interface MakerHedgeEdgeCheck {
+  cancel: boolean;
+  liveEdgeBps: number | null;
+  floorBps: number | null;
+  reason: string | null;
+}
+
+/**
+ * 监控对冲腿（Lighter / RH）盘口漂移：当已挂出订单的实时预期净边际跌破底线减去缓冲时立即撤单，
+ * 不受 minQuoteLifeMs 与平仓 1.5x 被动防抖节流，与 evaluateMakerSignal 严格同源复用定价公式。
+ */
+export function checkHedgeEdgeCancelForOrder(input: MakerHedgeEdgeCheckInput): MakerHedgeEdgeCheck {
+  const { side, role, quotePrice, vwapL, netCostBps, basisElBps, basisElVolBps, params } = input;
+  if (vwapL === null || !(vwapL > 0) || !Number.isFinite(vwapL) || !(quotePrice > 0) || !Number.isFinite(quotePrice)) {
+    return { cancel: true, liveEdgeBps: null, floorBps: null, reason: '对冲腿深度不足，触发即时撤单' };
+  }
+  const edgeBufferBps = computeHedgeEdgeBufferBps(input.tickBps ?? 0);
+  if (role === 'open') {
+    const appliedBasis = effectiveOpenBasisBps(side, basisElBps, basisElVolBps);
+    const adjVwapL = vwapL * (1 + appliedBasis / 10_000);
+    const liveEdgeBps = ((side === 'buy' ? adjVwapL - quotePrice : quotePrice - adjVwapL) / adjVwapL) * 10_000 - netCostBps;
+    const openFloorBps = params.minEdgeBps <= 0
+      ? params.minEdgeBps
+      : Math.max(0, params.minEdgeBps - Math.max(1.0, 0.5 * params.minEdgeBps));
+    if (liveEdgeBps < openFloorBps - edgeBufferBps) {
+      return {
+        cancel: true,
+        liveEdgeBps,
+        floorBps: openFloorBps,
+        reason: `对冲腿漂移致开仓实时边际 ${liveEdgeBps.toFixed(2)} bps < 底线 ${openFloorBps.toFixed(2)} bps（缓冲 ${edgeBufferBps.toFixed(2)} bps）`,
+      };
+    }
+    return { cancel: false, liveEdgeBps, floorBps: openFloorBps, reason: null };
+  }
+
+  const pos = input.openPosition;
+  const hasCostAnchor = Boolean(
+    pos
+    && !pos.hedgePending
+    && Number.isFinite(pos.entryPriceE) && pos.entryPriceE > 0
+    && Number.isFinite(pos.entryPriceL) && pos.entryPriceL > 0,
+  );
+  if (hasCostAnchor && pos) {
+    const roundTripCostFloorBps = Math.max(0, 2 * netCostBps);
+    const costAnchorBreakeven = vwapL + (pos.entryPriceE - pos.entryPriceL);
+    const liveNetBps = ((side === 'buy' ? costAnchorBreakeven - quotePrice : quotePrice - costAnchorBreakeven) / pos.entryPriceE) * 10_000 - roundTripCostFloorBps;
+    const closeFloorBps = Math.min(0, closeTargetPnlBps(pos.holdRatio, params.exitEdgeBps, input.spreadEBps ?? 0));
+    if (liveNetBps < closeFloorBps - edgeBufferBps) {
+      return {
+        cancel: true,
+        liveEdgeBps: liveNetBps,
+        floorBps: closeFloorBps,
+        reason: `对冲腿漂移致平仓实时净利 ${liveNetBps.toFixed(2)} bps < 底线 ${closeFloorBps.toFixed(2)} bps（缓冲 ${edgeBufferBps.toFixed(2)} bps）`,
+      };
+    }
+    return { cancel: false, liveEdgeBps: liveNetBps, floorBps: closeFloorBps, reason: null };
+  }
+
+  const clampedBasis = Number.isFinite(basisElBps) ? Math.max(-30, Math.min(30, basisElBps)) : 0;
+  const adjVwapL = vwapL * (1 + clampedBasis / 10_000);
+  const liveEdgeBps = ((side === 'buy' ? adjVwapL - quotePrice : quotePrice - adjVwapL) / adjVwapL) * 10_000 - netCostBps;
+  const closeFloorBps = Math.min(0, params.exitEdgeBps);
+  if (liveEdgeBps < closeFloorBps - edgeBufferBps) {
+    return {
+      cancel: true,
+      liveEdgeBps,
+      floorBps: closeFloorBps,
+      reason: `对冲腿漂移致平仓实时边际 ${liveEdgeBps.toFixed(2)} bps < 底线 ${closeFloorBps.toFixed(2)} bps（缓冲 ${edgeBufferBps.toFixed(2)} bps）`,
+    };
+  }
+  return { cancel: false, liveEdgeBps, floorBps: closeFloorBps, reason: null };
+}
+
 export function checkToxicCancelForOrder(
   side: MakerSide,
   quotePrice: number,
@@ -604,25 +725,6 @@ export function evaluateMakerSignal(input: MakerSignalInput): MakerSignalEvaluat
     && typeof input.openPosition.entryPriceL === 'number' && Number.isFinite(input.openPosition.entryPriceL) && input.openPosition.entryPriceL > 0,
   );
 
-  // 开仓非对称基差核算：惩罚侧（消除幽灵边际）100% 计入；补贴侧扣除 1.5x 基差抖动并限幅，防止短窗噪声诱发负价差逆向开仓。
-  const effectiveOpenBasisBps = (side: MakerSide): number => {
-    if (side === 'buy') {
-      if (basisElBps <= 0) return basisElBps;
-      return Math.min(MAX_OPEN_BASIS_SUBSIDY_BPS, Math.max(0, basisElBps - 1.5 * basisElVolBps));
-    }
-    if (basisElBps >= 0) return basisElBps;
-    return -Math.min(MAX_OPEN_BASIS_SUBSIDY_BPS, Math.max(0, -basisElBps - 1.5 * basisElVolBps));
-  };
-
-  // 平仓阶段目标毛利：前期盈利目标线性回落至 0 保本，中段精确毛保本，软超时后在 1x–2x maxHoldSec 内有限让利（严格低于双边吃盘强平成本）。
-  const closeTargetPnlBps = (): number => {
-    const profitTarget = Math.max(0.2, params.exitEdgeBps);
-    if (holdRatio < 0.5) return profitTarget * (1 - holdRatio / 0.5);
-    if (holdRatio < 1.0) return 0;
-    const maxConcession = Math.min(3.0, Math.max(1.0, 0.5 * spreadEBps));
-    return -maxConcession * Math.min(1, holdRatio - 1.0);
-  };
-
   const evalSide = (side: MakerSide): { quote: MakerQuoteCandidate | null; reject: string | null } => {
     if (input.openPosition) {
       if (input.openPosition.hedgePending) {
@@ -647,11 +749,11 @@ export function evaluateMakerSignal(input: MakerSignalInput): MakerSignalEvaluat
         const entryE = input.openPosition!.entryPriceE!;
         const entryL = input.openPosition!.entryPriceL!;
         const roundTripCostFloorBps = Math.max(0, 2 * netCostBps);
-        const targetPnl = closeTargetPnlBps();
+        const targetPnl = closeTargetPnlBps(holdRatio, params.exitEdgeBps, spreadEBps);
         costAnchorBreakeven = vwapSellL + (entryE - entryL);
         hedgeFloor = costAnchorBreakeven - (entryE * (targetPnl + roundTripCostFloorBps)) / 10_000;
       } else {
-        const appliedBasis = role === 'open' ? effectiveOpenBasisBps('buy') : basisElBps;
+        const appliedBasis = role === 'open' ? effectiveOpenBasisBps('buy', basisElBps, basisElVolBps) : basisElBps;
         const adjVwapSellL = vwapSellL * (role === 'open' ? (1 + appliedBasis / 10_000) : basisElFactor);
         edgeBasePx = adjVwapSellL;
         hedgeFloor = adjVwapSellL * (1 - (edgeBps + netCostBps) / 10_000);
@@ -691,11 +793,11 @@ export function evaluateMakerSignal(input: MakerSignalInput): MakerSignalEvaluat
       const entryE = input.openPosition!.entryPriceE!;
       const entryL = input.openPosition!.entryPriceL!;
       const roundTripCostFloorBps = Math.max(0, 2 * netCostBps);
-      const targetPnl = closeTargetPnlBps();
+      const targetPnl = closeTargetPnlBps(holdRatio, params.exitEdgeBps, spreadEBps);
       costAnchorBreakeven = vwapBuyL + (entryE - entryL);
       hedgeCeil = costAnchorBreakeven + (entryE * (targetPnl + roundTripCostFloorBps)) / 10_000;
     } else {
-      const appliedBasis = role === 'open' ? effectiveOpenBasisBps('sell') : basisElBps;
+      const appliedBasis = role === 'open' ? effectiveOpenBasisBps('sell', basisElBps, basisElVolBps) : basisElBps;
       const adjVwapBuyL = vwapBuyL * (role === 'open' ? (1 + appliedBasis / 10_000) : basisElFactor);
       edgeBasePx = adjVwapBuyL;
       hedgeCeil = adjVwapBuyL * (1 + (edgeBps + netCostBps) / 10_000);

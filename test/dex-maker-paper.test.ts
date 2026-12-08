@@ -1401,3 +1401,80 @@ test('同 entropySymbol 跨场所开仓互斥：同批择优、滞回防互踢�
   assert.equal(sim.activeOrders().filter(o => o.pairKey === PAIR_R && o.role === 'open').length, 0, '同标的持仓期间另一配对严禁开仓');
   assert.deepEqual(sim.openOwnerForSymbol('NVDA'), { kind: 'position', pairKey: PAIR_L });
 });
+
+test('对冲腿边际失效即时撤单绕过 minQuoteLifeMs 与平仓 1.5x 防抖，并保留下单预期对冲价与挂单期漂移诊断', () => {
+  let clock = 2_000_000;
+  const recordedOrders: MakerOrderRecord[] = [];
+  const sim = createMakerPaperSimulator({
+    now: () => clock,
+    onOrderUpdate: ord => { recordedOrders.push({ ...ord }); },
+  });
+  sim.updateConfig({
+    on: true,
+    paper: { strictness: 'optimistic', simPlaceLatencyMs: 0, simCancelLatencyMs: 200, simFillNotifyMs: 100, simHedgeLatencyMs: 100 },
+    pairs: {
+      [PAIR]: {
+        ...DEFAULT_MAKER_PAIR,
+        enabled: true,
+        minEdgeBps: 3.0,
+        exitEdgeBps: 0.5,
+        minQuoteLifeMs: 4_000, // 故意拉长至 4s 验证即时撤单不受其节流
+        requoteDriftBps: 30,
+        toxicMoveBps: 100,
+        toxicCooldownMs: 2_000,
+      },
+    },
+  });
+
+  // 1. 开仓：Lighter 买一 182.12，Entropy 买一 182.00 / 卖一 182.10 => 挂买单（预期对冲价 182.12），推进 100ms 让 srcE 跨过 placeEffectiveAt 转为 resting
+  sim.stepPair(makeCtx(clock, { bidE: 182.00, askE: 182.10, bidL: 182.12, askL: 182.16, microB: 182.05 }), clock);
+  clock += 100;
+  sim.stepPair(makeCtx(clock, { bidE: 182.00, askE: 182.10, bidL: 182.12, askL: 182.16, microB: 182.05 }), clock);
+  const openBuy = sim.activeOrders().find(o => o.side === 'buy' && o.role === 'open')!;
+  assert.ok(openBuy, '应成功挂出开仓买单');
+  assert.equal(openBuy.status, 'resting');
+  const origQuoteHedgePx = openBuy.hedgeExpectedPx;
+  assert.ok(origQuoteHedgePx !== null && Math.abs(origQuoteHedgePx - 182.12) < 1e-9, `origQuoteHedgePx=${origQuoteHedgePx}`);
+
+  // 2. 仅过 100ms（远小于 4000ms minQuoteLifeMs），Binance 纹丝不动，但 Lighter 买一暴跌至 181.98 击穿开仓边际底线 => 必须立刻 pending_cancel！
+  clock += 100;
+  sim.stepPair(makeCtx(clock, { bidE: 182.00, askE: 182.10, bidL: 181.98, askL: 182.02, microB: 182.05 }), clock);
+  const afterDrift = sim.activeOrders().find(o => o.id === openBuy.id)!;
+  assert.equal(afterDrift.status, 'pending_cancel', '对冲腿漂移击穿开仓边际须绕过 minQuoteLifeMs 即时撤单');
+  assert.match(afterDrift.cancelReason ?? '', /对冲腿漂移致开仓实时边际/);
+
+  // 3. 在途撤单仅剩 100ms 时若盘口打穿，验证 filled_during_cancel 保留原 order.hedgeExpectedPx 且 note 写入挂单期漂移，对冲滑点按成交瞬间预期计算
+  clock += 100;
+  sim.stepPair(makeCtx(clock, { bidE: openBuy.quotePrice - 0.05, askE: openBuy.quotePrice - 0.01, bidL: 182.02, askL: 182.06, microB: 182.05 }), clock);
+  const filledRec = [...recordedOrders].reverse().find(o => o.id === openBuy.id && o.status === 'filled_during_cancel');
+  assert.ok(filledRec, '在途撤单被打穿应记录 filled_during_cancel');
+  assert.equal(filledRec.hedgeExpectedPx, origQuoteHedgePx, '严禁覆写下单时刻的 order.hedgeExpectedPx');
+  assert.match(filledRec.note, /成交预期对冲 182\.02.*挂单期漂移 -5\.49 bps/, 'order.note 应记录挂单驻留期对冲漂移');
+
+  // 4. 推进 250ms 完成开仓对冲落账（按 182.02 对冲），使 hedgeSlipBps 仍为 0 bps
+  clock += 250;
+  const ctxHedge = makeCtx(clock, { bidE: 182.00, askE: 182.10, bidL: 182.02, askL: 182.06, microB: 182.05 });
+  sim.tickTimers(clock, () => ctxHedge);
+  sim.stepPair(ctxHedge, clock);
+  const hedgedRec = [...recordedOrders].reverse().find(o => o.id === openBuy.id && o.hedgePrice !== null);
+  assert.ok(hedgedRec);
+  assert.ok(hedgedRec.hedgeSlipBps !== null && Math.abs(hedgedRec.hedgeSlipBps) < 1e-9, 'hedgeSlipBps 仍准确衡量成交瞬间至对冲执行的滑点');
+
+  // 5. 持仓后挂出平仓卖单，先推进 100ms 使其进入 resting；再过 100ms（仍远小于 4000ms），Lighter 卖一逆向上涨击穿成本锚保本底线 => 平仓单也必须即时撤单，且撤成后 0ms 冷却立即重挂！
+  const closeSell = sim.activeOrders().find(o => o.side === 'sell' && o.role === 'close')!;
+  assert.ok(closeSell, '开仓对冲完成后应挂出平仓卖单');
+  clock += 100;
+  sim.stepPair(makeCtx(clock, { bidE: 182.00, askE: 182.10, bidL: 182.02, askL: 182.06, microB: 182.05 }), clock);
+  assert.equal(sim.activeOrders().find(o => o.id === closeSell.id)?.status, 'resting');
+  clock += 100;
+  sim.stepPair(makeCtx(clock, { bidE: 182.00, askE: 182.10, bidL: 182.18, askL: 182.22, microB: 182.05 }), clock);
+  const closeDrifted = sim.activeOrders().find(o => o.id === closeSell.id)!;
+  assert.equal(closeDrifted.status, 'pending_cancel', '平仓单对冲腿边际失效须绕过 minQuoteLifeMs 与 1.5x 防抖即时撤单');
+  assert.match(closeDrifted.cancelReason ?? '', /对冲腿漂移致平仓实时净利/);
+
+  // 6. 撤单按 Entropy src 时间轴落地（保持 bidE 低于原卖单价避免撤单在途被扫穿成交），平仓 0ms 冷却应立即可挂出新平仓卖单
+  clock += 300;
+  sim.stepPair(makeCtx(clock, { bidE: 182.00, askE: 182.30, bidL: 182.18, askL: 182.22, microB: 182.20 }), clock);
+  const newClose = sim.activeOrders().find(o => o.side === 'sell' && o.role === 'close');
+  assert.ok(newClose && newClose.id !== closeSell.id, '平仓撤单 0ms 冷却后应立即重挂');
+});

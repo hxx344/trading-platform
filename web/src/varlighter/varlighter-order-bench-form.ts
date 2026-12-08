@@ -4,6 +4,7 @@ import type {
   OrderBenchClassification,
   OrderBenchLatencyStatsView,
   OrderBenchMarketOption,
+  OrderBenchMethod,
   OrderBenchReceiptView,
   OrderBenchRunStatus,
   OrderBenchVenue,
@@ -17,6 +18,11 @@ import { entropyAccountModeBadge, price, usd, type BenchBadgeTone } from './varl
 export { entropyAccountModeBadge, type BenchBadgeTone };
 
 export const ORDER_BENCH_VENUES: readonly OrderBenchVenue[] = ['entropy', 'lighter', 'rh'];
+export const ORDER_BENCH_METHODS: readonly OrderBenchMethod[] = ['far_ioc', 'far_alo_cancel'];
+export const ORDER_BENCH_METHOD_LABELS: Record<OrderBenchMethod, string> = {
+  far_ioc: '远价 IOC',
+  far_alo_cancel: '远价 ALO 挂撤',
+};
 export const ORDER_BENCH_VENUE_LABELS: Record<OrderBenchVenue, string> = {
   entropy: 'Entropy',
   lighter: 'Lighter 主网',
@@ -27,6 +33,9 @@ export const ORDER_BENCH_MIN_INTERVAL_MS = 500;
 export const ORDER_BENCH_MAX_INTERVAL_MS = 10_000;
 export const ORDER_BENCH_MIN_OFFSET_BPS = 100;
 export const ORDER_BENCH_MAX_OFFSET_BPS = 500;
+export const ORDER_BENCH_DEFAULT_CANCEL_DELAY_MS = 300;
+export const ORDER_BENCH_MIN_CANCEL_DELAY_MS = 100;
+export const ORDER_BENCH_MAX_CANCEL_DELAY_MS = 3_000;
 export const ORDER_BENCH_MAX_NOTIONAL_USD = 30;
 export const ORDER_BENCH_QUOTE_MAX_AGE_MS = 15_000;
 
@@ -34,6 +43,8 @@ const SYMBOL_RE = /^[A-Za-z0-9._-]{1,24}$/;
 
 export interface OrderBenchForm {
   venue: OrderBenchVenue;
+  probeType: OrderBenchMethod;
+  cancelDelayMs: string;
   symbol: string;
   count: string;
   intervalMs: string;
@@ -43,6 +54,8 @@ export interface OrderBenchForm {
 
 export const DEFAULT_ORDER_BENCH_FORM: OrderBenchForm = {
   venue: 'entropy',
+  probeType: 'far_ioc',
+  cancelDelayMs: String(ORDER_BENCH_DEFAULT_CANCEL_DELAY_MS),
   symbol: '',
   count: '5',
   intervalMs: '1500',
@@ -57,6 +70,8 @@ export type OrderBenchPreview =
 export interface OrderBenchStartBody {
   venue: OrderBenchVenue;
   symbol: string;
+  probeType?: OrderBenchMethod;
+  cancelDelayMs?: number;
   count: number;
   intervalMs: number;
   offsetBps: number;
@@ -232,6 +247,17 @@ export function validateOrderBenchForm(
   if (!venueView.hasKey) return { ok: false, error: `${venueView.name} 未录入实盘下单凭据，请先到实盘准备页录入` };
   if (venueView.venueProblem) return { ok: false, error: venueView.venueProblem };
 
+  const probeType: OrderBenchMethod = form.probeType === 'far_alo_cancel' ? 'far_alo_cancel' : 'far_ioc';
+  if (probeType === 'far_alo_cancel' && form.venue !== 'entropy') {
+    return { ok: false, error: '远价 ALO 挂撤测速仅支持 Entropy 场所' };
+  }
+  let cancelDelayMs: number | undefined;
+  if (probeType === 'far_alo_cancel') {
+    const parsedDelay = parseIntField(form.cancelDelayMs, '撤单前驻留（毫秒）', ORDER_BENCH_MIN_CANCEL_DELAY_MS, ORDER_BENCH_MAX_CANCEL_DELAY_MS);
+    if (typeof parsedDelay === 'string') return { ok: false, error: parsedDelay };
+    cancelDelayMs = parsedDelay;
+  }
+
   const symbol = form.symbol.trim();
   if (!SYMBOL_RE.test(symbol)) return { ok: false, error: '请选择有效的测速标的' };
   const market = venueView.markets.find(m => m.symbol === symbol)
@@ -256,6 +282,7 @@ export function validateOrderBenchForm(
     body: {
       venue: form.venue,
       symbol: market.symbol,
+      ...(probeType === 'far_alo_cancel' ? { probeType, cancelDelayMs } : {}),
       count,
       intervalMs,
       offsetBps,
@@ -275,7 +302,15 @@ export function orderBenchConfirmText(
   preview: Extract<OrderBenchPreview, { ok: true }>,
 ): string {
   const notePart = body.note ? `；备注「${body.note}」` : '';
+  if (body.probeType === 'far_alo_cancel') {
+    const delay = body.cancelDelayMs ?? ORDER_BENCH_DEFAULT_CANCEL_DELAY_MS;
+    return `将在 ${venueName}（${market.symbol}）按 ${body.intervalMs} ms 间隔发送 ${body.count} 笔真实远价 Buy ALO（Post-Only）挂单，挂入簿驻留 ${delay} ms 后按自编号撤单并核对链上时间戳（买一折让 ${body.offsetBps} 基点，当前参考限价 ${price(preview.limit)}、数量 ${price(preview.qty)}、名义约 ${usd(preview.notionalUsd)}，单笔上限 $${ORDER_BENCH_MAX_NOTIONAL_USD}${notePart}）。若发生意外成交或撤单结果未知会立即中止并告警。确认启动？`;
+  }
   return `将在 ${venueName}（${market.symbol}）按 ${body.intervalMs} ms 间隔发送 ${body.count} 笔真实远价 Buy IOC 探针（买一折让 ${body.offsetBps} 基点，当前参考限价 ${price(preview.limit)}、数量 ${price(preview.qty)}、名义约 ${usd(preview.notionalUsd)}，单笔上限 $${ORDER_BENCH_MAX_NOTIONAL_USD}${notePart}）。设计为零成交，若发生意外成交或结果未知会立即中止并告警。确认启动？`;
+}
+
+export function benchMethodLabel(method: OrderBenchMethod | undefined): string {
+  return method === 'far_alo_cancel' ? ORDER_BENCH_METHOD_LABELS.far_alo_cancel : ORDER_BENCH_METHOD_LABELS.far_ioc;
 }
 
 export function entropyAccountModeShort(mode: string | null): string {
@@ -307,6 +342,12 @@ export function benchStatusBadge(status: OrderBenchRunStatus): { tone: BenchBadg
 
 export function formatBenchMs(value: number | null | undefined): string {
   return typeof value === 'number' && Number.isFinite(value) ? `${Math.round(value)} ms` : '—';
+}
+
+export function formatSignedBenchMs(value: number | null | undefined): string {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return '—';
+  const rounded = Math.round(value);
+  return `${rounded} ms`;
 }
 
 export function formatBenchStats(stats: OrderBenchLatencyStatsView | null): string {

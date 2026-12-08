@@ -935,6 +935,7 @@ test('order-bench tab helpers: route, preview matches server, validation, mode b
   assert.deepEqual(readOrderBenchRequest(valid.body), {
     venue: 'entropy',
     symbol: 'NVDA',
+    probeType: 'far_ioc',
     count: 5,
     intervalMs: 1500,
     offsetBps: 300,

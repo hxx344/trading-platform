@@ -15,13 +15,15 @@ import { median, quantile } from './lead.ts';
 import type { LiveAlert } from './live.ts';
 import { accountHashOf, type LiveKeys, type LiveKeysStore } from './livekeys.ts';
 import { VENUE_NAMES, type MarketSpec } from './model.ts';
-import { cloidOf, scrub, type OrderConfirmSource, type OrderOutcome, type OrderSubmitTransport, type VenueOrder, type VenueTrader } from './orders.ts';
+import { cloidOf, scrub, type AloPlaceOutcome, type CancelOutcome, type OrderConfirmSource, type OrderOutcome, type OrderStatusInspect, type OrderSubmitTransport, type VenueOrder, type VenueTrader } from './orders.ts';
 import { roundHyperliquidPrice, roundTo } from './plan.ts';
 import type {
   OrderBenchClassification,
   OrderBenchLatencyStatsView,
   OrderBenchLegacyView,
+  OrderBenchMakerCalibrationView,
   OrderBenchMarketOption,
+  OrderBenchMethod,
   OrderBenchPendingView,
   OrderBenchProbeView,
   OrderBenchReceiptView,
@@ -39,11 +41,15 @@ const ORDER_BENCH_ACTIVE_KEY = 'orderBenchActive';
 export const ORDER_BENCH_PENDING_KEY = 'orderBenchPending';
 export const ORDER_BENCH_REVIEWED_KEY = 'orderBenchReviewedThrough';
 export const ORDER_BENCH_VENUES: readonly OrderBenchVenue[] = ['entropy', 'lighter', 'rh'];
+export const ORDER_BENCH_METHODS: readonly OrderBenchMethod[] = ['far_ioc', 'far_alo_cancel'];
 export const ORDER_BENCH_MAX_COUNT = 10;
 export const ORDER_BENCH_MIN_INTERVAL_MS = 500;
 export const ORDER_BENCH_MAX_INTERVAL_MS = 10_000;
 export const ORDER_BENCH_MIN_OFFSET_BPS = 100;
 export const ORDER_BENCH_MAX_OFFSET_BPS = 500;
+export const ORDER_BENCH_DEFAULT_CANCEL_DELAY_MS = 300;
+export const ORDER_BENCH_MIN_CANCEL_DELAY_MS = 100;
+export const ORDER_BENCH_MAX_CANCEL_DELAY_MS = 3_000;
 export const ORDER_BENCH_MAX_NOTIONAL_USD = 30;
 export const ORDER_BENCH_HISTORY_LIMIT = 30;
 export const ORDER_BENCH_QUOTE_MAX_AGE_MS = 15_000;
@@ -52,6 +58,12 @@ const PROBE_TIMEOUT_MS = 15_000;
 const BASELINE_TIMEOUT_MS = 8_000;
 const MAX_CONSECUTIVE_REJECTED = 3;
 const MAX_ALERTS = 20;
+const ALO_CANCEL_MAX_ATTEMPTS = 3;
+const ALO_CANCEL_RETRY_DELAYS_MS = [200, 500] as const;
+const ALO_STATUS_POLL_DELAYS_MS = [0, 250, 250] as const;
+const ALO_UNKNOWN_POLL_DELAYS_MS = [0, 250] as const;
+const CHAIN_TS_BACK_SKEW_MS = 5_000;
+const CHAIN_TS_FORWARD_MAX_MS = 60_000;
 const SYMBOL_RE = /^[A-Za-z0-9._-]{1,24}$/;
 const receiptKey = (requestId: string) => `orderBenchReceipt:${requestId}`;
 const MAX_CLIENT_ID = 2 ** 48 - 1;
@@ -72,6 +84,8 @@ export interface OrderBenchRequest {
   requestId?: string;
   venue: OrderBenchVenue;
   symbol: string;
+  probeType: OrderBenchMethod;
+  cancelDelayMs?: number;
   count: number;
   intervalMs: number;
   offsetBps: number;
@@ -116,6 +130,7 @@ export interface OrderBenchDeps {
   entropyWsReady?: () => boolean;
   cachedAccountMode?: () => string | null;
   syncPrivateStreams?: () => void;
+  pause?: (ms: number, signal: AbortSignal) => Promise<boolean>;
   stopped: () => boolean;
   stopSignal: AbortSignal;
 }
@@ -142,15 +157,39 @@ function readInt(raw: unknown, name: string, min: number, max: number, fallback:
 export function readOrderBenchRequest(raw: unknown): OrderBenchRequest {
   if (!isRecord(raw)) fail(400, 'invalid_body', '下单测速请求格式须为对象');
   const obj = raw as Record<string, unknown>;
-  const allowed = new Set(['requestId', 'venue', 'symbol', 'count', 'intervalMs', 'offsetBps', 'note', 'confirmed']);
+  const allowed = new Set(['requestId', 'venue', 'symbol', 'probeType', 'cancelDelayMs', 'count', 'intervalMs', 'offsetBps', 'note', 'confirmed']);
   for (const key of Object.keys(obj)) {
     if (!allowed.has(key)) fail(400, 'invalid_body', `包含未知参数 ${key.slice(0, 40)}`);
   }
-  if (obj.confirmed !== true) fail(400, 'confirmation_required', '下单测速会发送真实交易所远价 IOC 买单，请先确认后再启动');
+  let probeType: OrderBenchMethod = 'far_ioc';
+  if (obj.probeType !== undefined) {
+    if (typeof obj.probeType !== 'string' || !(ORDER_BENCH_METHODS as readonly string[]).includes(obj.probeType)) {
+      fail(400, 'invalid_body', '测速方式须为 far_ioc 或 far_alo_cancel');
+    }
+    probeType = obj.probeType as OrderBenchMethod;
+  }
+  if (obj.confirmed !== true) {
+    fail(
+      400,
+      'confirmation_required',
+      probeType === 'far_alo_cancel'
+        ? '远价 ALO 挂撤测速会真实挂入簿再撤单，请先确认后再启动'
+        : '下单测速会发送真实交易所远价 IOC 买单，请先确认后再启动',
+    );
+  }
   if (typeof obj.venue !== 'string' || !(ORDER_BENCH_VENUES as readonly string[]).includes(obj.venue)) {
     fail(400, 'invalid_body', '场所须为 entropy、lighter 或 rh');
   }
   const venue = obj.venue as OrderBenchVenue;
+  if (probeType === 'far_alo_cancel' && venue !== 'entropy') {
+    fail(400, 'invalid_body', '远价 ALO 挂撤测速仅支持 Entropy 场所');
+  }
+  if (probeType === 'far_ioc' && obj.cancelDelayMs !== undefined) {
+    fail(400, 'invalid_body', '远价 IOC 模式不支持设置撤单前驻留时间');
+  }
+  const cancelDelayMs = probeType === 'far_alo_cancel'
+    ? readInt(obj.cancelDelayMs, '撤单前驻留（毫秒）', ORDER_BENCH_MIN_CANCEL_DELAY_MS, ORDER_BENCH_MAX_CANCEL_DELAY_MS, ORDER_BENCH_DEFAULT_CANCEL_DELAY_MS)
+    : undefined;
   const symbol = typeof obj.symbol === 'string' ? obj.symbol.trim() : '';
   if (!SYMBOL_RE.test(symbol)) fail(400, 'invalid_body', '标的代码无效');
   const count = readInt(obj.count, '测速次数', 1, ORDER_BENCH_MAX_COUNT, 5);
@@ -164,7 +203,17 @@ export function readOrderBenchRequest(raw: unknown): OrderBenchRequest {
     note = scrub(cleaned).slice(0, 60);
   }
   const requestId = obj.requestId === undefined ? undefined : readRequestId(obj.requestId);
-  return { venue, symbol, count, intervalMs, offsetBps, note, ...(requestId && { requestId }) };
+  return {
+    venue,
+    symbol,
+    probeType,
+    ...(cancelDelayMs !== undefined && { cancelDelayMs }),
+    count,
+    intervalMs,
+    offsetBps,
+    note,
+    ...(requestId && { requestId }),
+  };
 }
 
 /** 计算远价买单 IOC 探针的限价、数量与估算名义额，并在发送前执行 $30 硬上限保护。 */
@@ -252,7 +301,11 @@ function statsOf(values: readonly number[]): OrderBenchLatencyStatsView | null {
   };
 }
 
-export function summarizeBenchProbes(probes: readonly OrderBenchProbeView[]): OrderBenchSummaryView {
+function clampCalibrationMs(value: number): number {
+  return Math.round(Math.max(0, Math.min(5_000, value)));
+}
+
+export function summarizeBenchProbes(probes: readonly OrderBenchProbeView[], method: OrderBenchMethod = 'far_ioc'): OrderBenchSummaryView {
   const ok = probes.filter(p => p.classification === 'ok');
   const rejected = probes.filter(p => p.classification === 'rejected');
   const filled = probes.filter(p => p.classification === 'filled');
@@ -275,7 +328,7 @@ export function summarizeBenchProbes(probes: readonly OrderBenchProbeView[]): Or
     if (p.submitTransport === 'ws') submitTransports.ws++;
     else if (p.submitTransport === 'http') submitTransports.http++;
   }
-  return {
+  const base: OrderBenchSummaryView = {
     attempted: probes.length,
     okCount: ok.length,
     rejectedCount: rejected.length,
@@ -289,6 +342,71 @@ export function summarizeBenchProbes(probes: readonly OrderBenchProbeView[]): Or
     warmMedianHttpMs: warmHttpMed !== null ? Math.round(warmHttpMed * 10) / 10 : null,
     confirmSources,
     submitTransports,
+  };
+  const isAlo = method === 'far_alo_cancel' || probes.some(p => p.placeAckMs !== undefined || p.cancelAckMs !== undefined);
+  if (!isAlo) return base;
+
+  const numOf = (getter: (p: OrderBenchProbeView) => number | null | undefined): number[] =>
+    ok.map(getter).filter((v): v is number => typeof v === 'number' && Number.isFinite(v));
+  const placePrepMs = statsOf(numOf(p => p.placePrepMs));
+  const placeAckMs = statsOf(numOf(p => p.placeAckMs));
+  const cancelPrepMs = statsOf(numOf(p => p.cancelPrepMs));
+  const cancelAckMs = statsOf(numOf(p => p.cancelAckMs));
+  const placeSendToChainMs = statsOf(numOf(p => p.placeSendToChainMs));
+  const placeChainToAckMs = statsOf(numOf(p => p.placeChainToAckMs));
+  const cancelSendToChainMs = statsOf(numOf(p => p.cancelSendToChainMs));
+  const cancelChainToAckMs = statsOf(numOf(p => p.cancelChainToAckMs));
+  const covered = ok.filter(
+    p => typeof p.placeSendToChainMs === 'number' && Number.isFinite(p.placeSendToChainMs)
+      && typeof p.cancelSendToChainMs === 'number' && Number.isFinite(p.cancelSendToChainMs),
+  ).length;
+  const chainCoverage = { covered, total: ok.length };
+
+  let makerCalibration: OrderBenchMakerCalibrationView | null = null;
+  if (ok.length > 0) {
+    const chainP50s = [placeSendToChainMs?.p50, placeChainToAckMs?.p50, cancelSendToChainMs?.p50, cancelChainToAckMs?.p50]
+      .filter((v): v is number => typeof v === 'number' && Number.isFinite(v));
+    const clockSkewSuspected = chainP50s.some(v => v <= 0);
+    const hasReliableChain = covered > 0 && !clockSkewSuspected && placeSendToChainMs !== null && placeChainToAckMs !== null && cancelSendToChainMs !== null;
+    if (hasReliableChain) {
+      makerCalibration = {
+        sampleCount: ok.length,
+        chainSampleCount: covered,
+        clockSkewSuspected: false,
+        simPlaceLatencyMs: clampCalibrationMs(placeSendToChainMs.p50),
+        simCancelLatencyMs: clampCalibrationMs(cancelSendToChainMs.p50),
+        simFillNotifyMs: clampCalibrationMs(placeChainToAckMs.p50),
+        simHedgeLatencyMs: null,
+        note: '基于链上时间戳单向拆解 P50 估算；对冲腿 simHedgeLatencyMs 请参考 Lighter/RH 远价 IOC 实测确认 P50',
+      };
+    } else {
+      makerCalibration = {
+        sampleCount: ok.length,
+        chainSampleCount: covered,
+        clockSkewSuspected,
+        simPlaceLatencyMs: placeAckMs ? clampCalibrationMs(placeAckMs.p50 * 0.65) : null,
+        simCancelLatencyMs: cancelAckMs ? clampCalibrationMs(cancelAckMs.p50 * 0.65) : null,
+        simFillNotifyMs: placeAckMs ? clampCalibrationMs(placeAckMs.p50 * 0.35) : null,
+        simHedgeLatencyMs: null,
+        note: clockSkewSuspected
+          ? '检测到本机与交易所时钟存在偏移（单向中位数 <= 0 ms），已回退按往返受理 P50 比例（65% / 35%）估算；对冲腿请参考 Lighter/RH 远价 IOC 确认 P50'
+          : '未取得完整链上时间戳，已回退按往返受理 P50 比例（65% / 35%）估算；对冲腿请参考 Lighter/RH 远价 IOC 确认 P50',
+      };
+    }
+  }
+
+  return {
+    ...base,
+    placePrepMs,
+    placeAckMs,
+    cancelPrepMs,
+    cancelAckMs,
+    placeSendToChainMs,
+    placeChainToAckMs,
+    cancelSendToChainMs,
+    cancelChainToAckMs,
+    chainCoverage,
+    makerCalibration,
   };
 }
 
@@ -309,6 +427,11 @@ function pauseAbortable(ms: number, signal: AbortSignal): Promise<boolean> {
   });
 }
 
+function cloneStats(stats: OrderBenchLatencyStatsView | null | undefined): OrderBenchLatencyStatsView | null | undefined {
+  if (stats === undefined) return undefined;
+  return stats ? { ...stats } : null;
+}
+
 function cloneRun(run: OrderBenchRunView): OrderBenchRunView {
   return {
     ...run,
@@ -319,6 +442,16 @@ function cloneRun(run: OrderBenchRunView): OrderBenchRunView {
       totalMs: run.summary.totalMs ? { ...run.summary.totalMs } : null,
       confirmSources: { ...run.summary.confirmSources },
       submitTransports: run.summary.submitTransports ? { ...run.summary.submitTransports } : { ws: 0, http: 0 },
+      ...(run.summary.placePrepMs !== undefined ? { placePrepMs: cloneStats(run.summary.placePrepMs) } : {}),
+      ...(run.summary.placeAckMs !== undefined ? { placeAckMs: cloneStats(run.summary.placeAckMs) } : {}),
+      ...(run.summary.cancelPrepMs !== undefined ? { cancelPrepMs: cloneStats(run.summary.cancelPrepMs) } : {}),
+      ...(run.summary.cancelAckMs !== undefined ? { cancelAckMs: cloneStats(run.summary.cancelAckMs) } : {}),
+      ...(run.summary.placeSendToChainMs !== undefined ? { placeSendToChainMs: cloneStats(run.summary.placeSendToChainMs) } : {}),
+      ...(run.summary.placeChainToAckMs !== undefined ? { placeChainToAckMs: cloneStats(run.summary.placeChainToAckMs) } : {}),
+      ...(run.summary.cancelSendToChainMs !== undefined ? { cancelSendToChainMs: cloneStats(run.summary.cancelSendToChainMs) } : {}),
+      ...(run.summary.cancelChainToAckMs !== undefined ? { cancelChainToAckMs: cloneStats(run.summary.cancelChainToAckMs) } : {}),
+      ...(run.summary.chainCoverage !== undefined ? { chainCoverage: run.summary.chainCoverage ? { ...run.summary.chainCoverage } : null } : {}),
+      ...(run.summary.makerCalibration !== undefined ? { makerCalibration: run.summary.makerCalibration ? { ...run.summary.makerCalibration } : null } : {}),
     },
     probes: run.probes.map(p => ({ ...p })),
   };
@@ -336,6 +469,7 @@ function readBenchRuns(raw: unknown): OrderBenchRunView[] {
     const probes = item.probes.filter((p): p is OrderBenchProbeView =>
       isRecord(p) && typeof p.seq === 'number' && typeof p.clientId === 'number' && Number.isFinite(p.totalMs),
     );
+    const method: OrderBenchMethod = item.method === 'far_alo_cancel' ? 'far_alo_cancel' : 'far_ioc';
     const rawCs = isRecord(item.summary.confirmSources) ? item.summary.confirmSources : {};
     const rawSt = isRecord(item.summary.submitTransports) ? item.summary.submitTransports : {};
     const summary: OrderBenchSummaryView = {
@@ -350,7 +484,7 @@ function readBenchRuns(raw: unknown): OrderBenchRunView[] {
         http: typeof rawSt.http === 'number' && Number.isFinite(rawSt.http) ? rawSt.http : 0,
       },
     };
-    list.push({ ...(item as unknown as OrderBenchRunView), summary, probes });
+    list.push({ ...(item as unknown as OrderBenchRunView), method, summary, probes });
     if (list.length >= ORDER_BENCH_HISTORY_LIMIT) break;
   }
   return list;
@@ -387,6 +521,7 @@ function readBenchSettlements(file: string | undefined): { settled: Set<number>;
 
 export function createOrderBencher(deps: OrderBenchDeps) {
   const { store, now, monoNow, log, fetchImpl, stopSignal } = deps;
+  const sleep = deps.pause ?? pauseAbortable;
   let history: OrderBenchRunView[] = loadHistory(store);
   const durable = store.saveLiveState ?? store.setState;
   let pending: OrderBenchPendingView[] = [];
@@ -579,6 +714,442 @@ export function createOrderBencher(deps: OrderBenchDeps) {
     }
   }
 
+  function validateChainTs(chainAt: number | null, sendAt: number | null): number | null {
+    if (chainAt === null || sendAt === null || !Number.isFinite(chainAt) || !Number.isFinite(sendAt)) return null;
+    if (chainAt < sendAt - CHAIN_TS_BACK_SKEW_MS || chainAt > sendAt + CHAIN_TS_FORWARD_MAX_MS) return null;
+    return chainAt;
+  }
+
+  async function executeAloCancelProbe(args: {
+    seq: number;
+    req: OrderBenchRequest;
+    curMarket: MarketSpec;
+    curKeys: LiveKeys;
+    orderSpec: { bid: number; ask: number; limit: number; qty: number; notionalUsd: number };
+    order: VenueOrder;
+    clientId: number;
+    sentAt: number;
+    tProbeStart: number;
+    runStop: AbortController;
+    shutdownStop: AbortController;
+    accountHash: string;
+  }): Promise<{
+    probe: OrderBenchProbeView;
+    classification: OrderBenchClassification;
+    filledQty: number | null;
+    errorDetail: string;
+  }> {
+    const { seq, req, curMarket, curKeys, orderSpec, order, clientId, sentAt, tProbeStart, runStop, shutdownStop, accountHash } = args;
+    const trader = deps.trader(req.venue, curKeys);
+    const cancelSignal = () => anySignal([stopSignal, shutdownStop.signal], PROBE_TIMEOUT_MS);
+    const cancelOrder: Pick<VenueOrder, 'market' | 'clientId' | 'beforeSend'> = {
+      market: curMarket,
+      clientId,
+      beforeSend() {
+        const current = deps.keys?.read().keys;
+        if (!current || accountHashOf(req.venue, current) !== accountHash || current[req.venue]?.privateKey !== curKeys[req.venue]?.privateKey) {
+          throw new Error('撤单前交易凭据已变化');
+        }
+        if (stopSignal.aborted || shutdownStop.signal.aborted) {
+          throw new Error('服务正在停止');
+        }
+      },
+    };
+
+    const tPlaceStart = monoNow();
+    const prePlaceMs = Math.max(0, Math.round(tPlaceStart - tProbeStart));
+    let placeRes: AloPlaceOutcome;
+    try {
+      if (!trader.placeAlo || !trader.cancelByCloid || !trader.queryOrderStatus) {
+        throw new Error('当前场所连接器不支持远价 ALO 挂撤测速');
+      }
+      placeRes = await trader.placeAlo(order, cancelSignal);
+    } catch (error) {
+      placeRes = { kind: 'unknown', reason: scrub(error instanceof Error ? error.message : String(error)) };
+    }
+    const tPlaceEnd = monoNow();
+    const placeTotalMs = placeRes.totalMs !== undefined
+      ? prePlaceMs + placeRes.totalMs
+      : Math.max(0, Math.round(tPlaceEnd - tProbeStart));
+    const placePrepMs = placeRes.prepMs !== undefined ? prePlaceMs + placeRes.prepMs : null;
+    const placeAckMs = placeRes.kind !== 'unknown'
+      ? (placeRes.httpMs ?? (placeRes.ackAt !== undefined && placeRes.sendAt !== undefined ? Math.max(0, placeRes.ackAt - placeRes.sendAt) : null))
+      : null;
+    const placeSendAt = placeRes.sendAt ?? sentAt;
+    const placeAckAt = placeRes.kind !== 'unknown' ? (placeRes.ackAt ?? null) : null;
+    const submitTransport: OrderSubmitTransport | null = placeRes.submitTransport ?? null;
+    const cloid = cloidOf(clientId);
+
+    const buildProbe = (patch: Partial<OrderBenchProbeView> & { classification: OrderBenchClassification; status: string }): OrderBenchProbeView => ({
+      seq,
+      sentAt,
+      clientId,
+      cloid,
+      bid: orderSpec.bid,
+      ask: orderSpec.ask,
+      limit: orderSpec.limit,
+      qty: orderSpec.qty,
+      notionalUsd: Math.round(orderSpec.notionalUsd * 100) / 100,
+      prepMs: placePrepMs,
+      httpMs: placeAckMs,
+      totalMs: placeTotalMs,
+      confirmSource: patch.classification === 'unknown' ? null : 'sync',
+      submitTransport,
+      oid: placeRes.kind === 'resting' || placeRes.kind === 'filled' ? placeRes.oid : null,
+      placeSendAt,
+      placeAckAt,
+      placePrepMs,
+      placeAckMs,
+      cancelSendAt: null,
+      cancelAckAt: null,
+      cancelPrepMs: null,
+      cancelAckMs: null,
+      cancelAttempts: 0,
+      placeChainAt: null,
+      cancelChainAt: null,
+      placeSendToChainMs: null,
+      placeChainToAckMs: null,
+      cancelSendToChainMs: null,
+      cancelChainToAckMs: null,
+      chainStatus: null,
+      ...patch,
+    });
+
+    if (placeRes.kind === 'rejected') {
+      return {
+        probe: buildProbe({ classification: 'rejected', status: placeRes.note }),
+        classification: 'rejected',
+        filledQty: null,
+        errorDetail: placeRes.note,
+      };
+    }
+
+    if (placeRes.kind === 'filled') {
+      return {
+        probe: buildProbe({ classification: 'filled', status: `${placeRes.note}（成交 ${placeRes.filledQty}）` }),
+        classification: 'filled',
+        filledQty: placeRes.filledQty,
+        errorDetail: String(placeRes.filledQty),
+      };
+    }
+
+    if (placeRes.kind === 'unknown') {
+      let inspect: OrderStatusInspect | null = null;
+      if (trader.queryOrderStatus && !stopSignal.aborted && !shutdownStop.signal.aborted) {
+        for (const delay of ALO_UNKNOWN_POLL_DELAYS_MS) {
+          if (delay > 0 && !(await sleep(delay, shutdownStop.signal))) break;
+          if (stopSignal.aborted || shutdownStop.signal.aborted) break;
+          try { inspect = await trader.queryOrderStatus(order, cancelSignal); }
+          catch (error) { inspect = { kind: 'unknown', reason: scrub(error instanceof Error ? error.message : String(error)) }; }
+          if (inspect.kind === 'order') break;
+        }
+      }
+      if (inspect?.kind === 'order' && inspect.filledQty > 0) {
+        return {
+          probe: buildProbe({
+            classification: 'filled',
+            oid: inspect.oid,
+            chainStatus: inspect.status,
+            status: `挂单结果未知但查单确认已成交 ${inspect.filledQty}（${inspect.status}）`,
+          }),
+          classification: 'filled',
+          filledQty: inspect.filledQty,
+          errorDetail: String(inspect.filledQty),
+        };
+      }
+      let extraNote = '';
+      let cancelAttempts = 0;
+      let cancelAckMs: number | null = null;
+      if (inspect?.kind === 'order' && inspect.working && trader.cancelByCloid && !stopSignal.aborted && !shutdownStop.signal.aborted) {
+        // 挂单返回未知但查单显示仍在挂单中：立即尝试补撤，防止遗留幽灵挂单，同时仍标 unknown 由人工核对。
+        const tEmergCancelStart = monoNow();
+        for (let attempt = 0; attempt < ALO_CANCEL_MAX_ATTEMPTS; attempt++) {
+          if (attempt > 0 && !(await sleep(ALO_CANCEL_RETRY_DELAYS_MS[attempt - 1]!, shutdownStop.signal))) break;
+          if (stopSignal.aborted || shutdownStop.signal.aborted) break;
+          cancelAttempts++;
+          let cRes: CancelOutcome;
+          try { cRes = await trader.cancelByCloid(cancelOrder, cancelSignal); }
+          catch (error) { cRes = { kind: 'unknown', reason: scrub(error instanceof Error ? error.message : String(error)) }; }
+          if (cRes.kind === 'canceled') {
+            cancelAckMs = Math.max(0, Math.round(monoNow() - tEmergCancelStart));
+            extraNote = '；查单发现挂单在簿，已立即补撤成功';
+            break;
+          }
+          if (cRes.kind === 'rejected' && cRes.rateLimited) {
+            extraNote = `；查单发现挂单在簿，补撤限流（${cRes.note}）`;
+            continue;
+          }
+          extraNote = `；查单发现挂单在簿，补撤未确认（${cRes.kind === 'rejected' ? cRes.note : cRes.reason}）`;
+          if (trader.queryOrderStatus) {
+            try {
+              const post = await trader.queryOrderStatus(order, cancelSignal);
+              if (post.kind === 'order' && post.filledQty > 0) {
+                return {
+                  probe: buildProbe({
+                    classification: 'filled',
+                    oid: post.oid,
+                    cancelAttempts,
+                    chainStatus: post.status,
+                    status: `挂单未知后补撤期间确认成交 ${post.filledQty}（${post.status}）`,
+                  }),
+                  classification: 'filled',
+                  filledQty: post.filledQty,
+                  errorDetail: String(post.filledQty),
+                };
+              }
+              if (post.kind === 'order' && post.terminalCanceled && post.filledQty === 0) {
+                cancelAckMs = Math.max(0, Math.round(monoNow() - tEmergCancelStart));
+                extraNote = `；查单发现挂单在簿，补撤后已确认撤销（${post.status}）`;
+                break;
+              }
+            } catch { /* 保持 unknown */ }
+          }
+        }
+      }
+      const statusText = `挂单结果未知：${placeRes.reason}${extraNote}`;
+      return {
+        probe: buildProbe({
+          classification: 'unknown',
+          oid: inspect?.kind === 'order' ? inspect.oid : null,
+          cancelAttempts,
+          cancelAckMs,
+          chainStatus: inspect?.kind === 'order' ? inspect.status : null,
+          status: statusText,
+        }),
+        classification: 'unknown',
+        filledQty: null,
+        errorDetail: `${placeRes.reason}${extraNote}`,
+      };
+    }
+
+    // 挂单已确认 resting：驻留 cancelDelayMs；用户点击停止（runStop）仅缩短驻留等待，绝不跳过撤单。
+    const dwellMs = req.cancelDelayMs ?? ORDER_BENCH_DEFAULT_CANCEL_DELAY_MS;
+    await sleep(dwellMs, runStop.signal);
+
+    if (stopSignal.aborted || shutdownStop.signal.aborted) {
+      return {
+        probe: buildProbe({
+          classification: 'unknown',
+          status: '服务停机中断，已挂入簿的 ALO 订单尚未确认撤单，请核对交易所',
+        }),
+        classification: 'unknown',
+        filledQty: null,
+        errorDetail: '服务停机中断，撤单未确认',
+      };
+    }
+
+    // L203：撤单单调计时从首次发起撤单前启动且跨重试/429 绝不重置。
+    const tCancelMonoStart = monoNow();
+    let cancelSendAt: number | null = null;
+    let cancelAckAt: number | null = null;
+    let cancelPrepMs: number | null = null;
+    let cancelAckMs: number | null = null;
+    let cancelAttempts = 0;
+    let cancelConfirmed = false;
+    let cancelConfirmedByExplicitSuccess = false;
+    let cancelStatusNote = '';
+    let finalInspect: OrderStatusInspect | null = null;
+    let filledQtyFound: number | null = null;
+
+    for (let attempt = 0; attempt < ALO_CANCEL_MAX_ATTEMPTS; attempt++) {
+      if (attempt > 0 && !(await sleep(ALO_CANCEL_RETRY_DELAYS_MS[attempt - 1]!, shutdownStop.signal))) break;
+      if (stopSignal.aborted || shutdownStop.signal.aborted) break;
+      cancelAttempts++;
+      let cRes: CancelOutcome;
+      try { cRes = await trader.cancelByCloid!(cancelOrder, cancelSignal); }
+      catch (error) { cRes = { kind: 'unknown', reason: scrub(error instanceof Error ? error.message : String(error)) }; }
+      if (cRes.sendAt !== undefined) cancelSendAt = cRes.sendAt;
+      if (cRes.kind === 'canceled') {
+        cancelConfirmed = true;
+        cancelConfirmedByExplicitSuccess = true;
+        cancelAckAt = cRes.ackAt ?? now();
+        cancelPrepMs = cRes.prepMs ?? null;
+        cancelAckMs = Math.max(0, Math.round(monoNow() - tCancelMonoStart));
+        cancelStatusNote = cRes.note;
+        break;
+      }
+      if (cRes.kind === 'rejected' && cRes.rateLimited) {
+        cancelStatusNote = cRes.note;
+        continue;
+      }
+      cancelStatusNote = cRes.kind === 'rejected' ? cRes.note : cRes.reason;
+      let ins: OrderStatusInspect;
+      try { ins = await trader.queryOrderStatus!(order, cancelSignal); }
+      catch (error) { ins = { kind: 'unknown', reason: scrub(error instanceof Error ? error.message : String(error)) }; }
+      if (ins.kind === 'order') {
+        finalInspect = ins;
+        if (ins.filledQty > 0) {
+          filledQtyFound = ins.filledQty;
+          break;
+        }
+        if (ins.terminalCanceled && ins.filledQty === 0) {
+          cancelConfirmed = true;
+          cancelAckAt = now();
+          cancelPrepMs = cRes.prepMs ?? null;
+          cancelAckMs = Math.max(0, Math.round(monoNow() - tCancelMonoStart));
+          cancelStatusNote = `撤单已由查单确认（${ins.status}）`;
+          break;
+        }
+        if (ins.working) {
+          cancelStatusNote = `撤单后查单仍挂单中（${ins.status}）`;
+          continue;
+        }
+      }
+    }
+
+    if (filledQtyFound !== null) {
+      return {
+        probe: buildProbe({
+          classification: 'filled',
+          cancelSendAt,
+          cancelAckAt,
+          cancelPrepMs,
+          cancelAckMs,
+          cancelAttempts,
+          chainStatus: finalInspect?.kind === 'order' ? finalInspect.status : null,
+          status: `撤单核对期间发现意外成交 ${filledQtyFound}`,
+        }),
+        classification: 'filled',
+        filledQty: filledQtyFound,
+        errorDetail: String(filledQtyFound),
+      };
+    }
+
+    if (!cancelConfirmed) {
+      const reason = cancelStatusNote || '撤单未收到明确成功回执';
+      return {
+        probe: buildProbe({
+          classification: 'unknown',
+          cancelSendAt,
+          cancelAckAt,
+          cancelPrepMs,
+          cancelAckMs,
+          cancelAttempts,
+          chainStatus: finalInspect?.kind === 'order' ? finalInspect.status : null,
+          status: `撤单未确认：${reason}`,
+        }),
+        classification: 'unknown',
+        filledQty: null,
+        errorDetail: `撤单未确认：${reason}`,
+      };
+    }
+
+    // 撤单已确认：再查 orderStatus 读取链上时间戳并做终态/零成交二次核验。
+    const hasCompleteChain = finalInspect?.kind === 'order' && finalInspect.terminalCanceled && finalInspect.statusChainAt !== null;
+    if (!hasCompleteChain && !stopSignal.aborted && !shutdownStop.signal.aborted) {
+      for (const delay of ALO_STATUS_POLL_DELAYS_MS) {
+        if (delay > 0 && !(await sleep(delay, shutdownStop.signal))) break;
+        if (stopSignal.aborted || shutdownStop.signal.aborted) break;
+        let ins: OrderStatusInspect;
+        try { ins = await trader.queryOrderStatus!(order, cancelSignal); }
+        catch (error) { ins = { kind: 'unknown', reason: scrub(error instanceof Error ? error.message : String(error)) }; }
+        if (ins.kind === 'order') {
+          finalInspect = ins;
+          if (ins.filledQty > 0) {
+            filledQtyFound = ins.filledQty;
+            break;
+          }
+          if (ins.terminalCanceled && ins.statusChainAt !== null) break;
+        }
+      }
+    }
+
+    if (filledQtyFound !== null) {
+      return {
+        probe: buildProbe({
+          classification: 'filled',
+          cancelSendAt,
+          cancelAckAt,
+          cancelPrepMs,
+          cancelAckMs,
+          cancelAttempts,
+          chainStatus: finalInspect?.kind === 'order' ? finalInspect.status : null,
+          status: `撤单后查单确认意外成交 ${filledQtyFound}`,
+        }),
+        classification: 'filled',
+        filledQty: filledQtyFound,
+        errorDetail: String(filledQtyFound),
+      };
+    }
+
+    if (finalInspect?.kind === 'order' && finalInspect.working) {
+      return {
+        probe: buildProbe({
+          classification: 'unknown',
+          cancelSendAt,
+          cancelAckAt,
+          cancelPrepMs,
+          cancelAckMs,
+          cancelAttempts,
+          chainStatus: finalInspect.status,
+          status: `撤单后查单仍显示挂单中（${finalInspect.status}）`,
+        }),
+        classification: 'unknown',
+        filledQty: null,
+        errorDetail: `撤单后查单仍显示挂单中（${finalInspect.status}）`,
+      };
+    }
+
+    if (finalInspect?.kind === 'order' && !finalInspect.terminalCanceled && !cancelConfirmedByExplicitSuccess) {
+      return {
+        probe: buildProbe({
+          classification: 'unknown',
+          cancelSendAt,
+          cancelAckAt,
+          cancelPrepMs,
+          cancelAckMs,
+          cancelAttempts,
+          chainStatus: finalInspect.status,
+          status: `查单未确认撤单终态（${finalInspect.status}）`,
+        }),
+        classification: 'unknown',
+        filledQty: null,
+        errorDetail: `查单未确认撤单终态（${finalInspect.status}）`,
+      };
+    }
+
+    let placeChainAt: number | null = null;
+    let cancelChainAt: number | null = null;
+    if (finalInspect?.kind === 'order' && finalInspect.terminalCanceled && finalInspect.filledQty === 0) {
+      placeChainAt = validateChainTs(finalInspect.placeChainAt, placeSendAt);
+      const rawCancelChainAt = validateChainTs(finalInspect.statusChainAt, cancelSendAt);
+      if (rawCancelChainAt !== null && (placeChainAt === null || rawCancelChainAt >= placeChainAt)) {
+        cancelChainAt = rawCancelChainAt;
+      }
+    }
+    const placeSendToChainMs = placeChainAt !== null && placeSendAt !== null ? Math.round(placeChainAt - placeSendAt) : null;
+    const placeChainToAckMs = placeChainAt !== null && placeAckAt !== null ? Math.round(placeAckAt - placeChainAt) : null;
+    const cancelSendToChainMs = cancelChainAt !== null && cancelSendAt !== null ? Math.round(cancelChainAt - cancelSendAt) : null;
+    const cancelChainToAckMs = cancelChainAt !== null && cancelAckAt !== null ? Math.round(cancelAckAt - cancelChainAt) : null;
+    const confirmSource: OrderConfirmSource = cancelConfirmedByExplicitSuccess ? 'sync' : 'rest';
+    const chainStatus = finalInspect?.kind === 'order' ? finalInspect.status : null;
+    const statusText = `已挂入簿并撤单${cancelAttempts > 1 ? `（撤单重试 ${cancelAttempts} 次）` : ''}`;
+
+    return {
+      probe: buildProbe({
+        classification: 'ok',
+        oid: placeRes.oid ?? (finalInspect?.kind === 'order' ? finalInspect.oid : null),
+        confirmSource,
+        cancelSendAt,
+        cancelAckAt,
+        cancelPrepMs,
+        cancelAckMs,
+        cancelAttempts,
+        placeChainAt,
+        cancelChainAt,
+        placeSendToChainMs,
+        placeChainToAckMs,
+        cancelSendToChainMs,
+        cancelChainToAckMs,
+        chainStatus,
+        status: statusText,
+      }),
+      classification: 'ok',
+      filledQty: 0,
+      errorDetail: '',
+    };
+  }
+
   async function executeRun(
     run: OrderBenchRunView,
     req: OrderBenchRequest,
@@ -622,7 +1193,7 @@ export function createOrderBencher(deps: OrderBenchDeps) {
 
       for (let seq = 1; seq <= req.count; seq++) {
         if (seq > 1) {
-          const ok = await pauseAbortable(req.intervalMs, runStop.signal);
+          const ok = await sleep(req.intervalMs, runStop.signal);
           if (!ok || stopSignal.aborted || deps.stopped()) break;
         }
         if (runStop.signal.aborted || stopSignal.aborted || deps.stopped()) break;
@@ -698,31 +1269,78 @@ export function createOrderBencher(deps: OrderBenchDeps) {
           pending = next;
         }
         catch { run.status = 'aborted'; run.error = '保存测速下单意图失败，未发单'; break; }
-        const tPlaceStart = monoNow();
-        let outcome: OrderOutcome;
-        try {
-          const trader = deps.trader(req.venue, curKeys.keys);
-          outcome = await trader.place(order, () => anySignal([stopSignal, shutdownStop.signal], PROBE_TIMEOUT_MS));
-        } catch (error) {
-          outcome = { kind: 'unknown', reason: scrub(error instanceof Error ? error.message : String(error)) };
-        }
-        const tEnd = monoNow();
+        let probeView: OrderBenchProbeView;
+        let classification: OrderBenchClassification;
+        let filledQtyForPending: number | null = null;
+        let errorDetail = '';
 
-        const prePlaceMs = Math.max(0, Math.round(tPlaceStart - tProbeStart));
-        const totalMs = outcome.totalMs !== undefined
-          ? prePlaceMs + outcome.totalMs
-          : Math.max(0, Math.round(tEnd - tProbeStart));
-        const prepMs = outcome.prepMs !== undefined ? prePlaceMs + outcome.prepMs : null;
-        const httpMs = outcome.kind === 'done'
-          ? (outcome.httpMs ?? (outcome.ackAt !== undefined ? Math.max(0, outcome.ackAt - sentAt) : null))
-          : null;
-        const confirmSource: OrderConfirmSource | null = outcome.kind === 'done' ? (outcome.confirmSource ?? 'sync') : null;
-        const submitTransport: OrderSubmitTransport | null = outcome.submitTransport ?? null;
-        const classification = classifyBenchOutcome(req.venue, outcome);
-        const statusText = outcome.kind === 'done' ? outcome.note : `结果未知：${outcome.reason}`;
+        if (req.probeType === 'far_alo_cancel') {
+          const alo = await executeAloCancelProbe({
+            seq,
+            req,
+            curMarket,
+            curKeys: curKeys.keys,
+            orderSpec,
+            order,
+            clientId,
+            sentAt,
+            tProbeStart,
+            runStop,
+            shutdownStop,
+            accountHash,
+          });
+          probeView = alo.probe;
+          classification = alo.classification;
+          filledQtyForPending = alo.filledQty;
+          errorDetail = alo.errorDetail;
+        } else {
+          const tPlaceStart = monoNow();
+          let outcome: OrderOutcome;
+          try {
+            const trader = deps.trader(req.venue, curKeys.keys);
+            outcome = await trader.place(order, () => anySignal([stopSignal, shutdownStop.signal], PROBE_TIMEOUT_MS));
+          } catch (error) {
+            outcome = { kind: 'unknown', reason: scrub(error instanceof Error ? error.message : String(error)) };
+          }
+          const tEnd = monoNow();
+
+          const prePlaceMs = Math.max(0, Math.round(tPlaceStart - tProbeStart));
+          const totalMs = outcome.totalMs !== undefined
+            ? prePlaceMs + outcome.totalMs
+            : Math.max(0, Math.round(tEnd - tProbeStart));
+          const prepMs = outcome.prepMs !== undefined ? prePlaceMs + outcome.prepMs : null;
+          const httpMs = outcome.kind === 'done'
+            ? (outcome.httpMs ?? (outcome.ackAt !== undefined ? Math.max(0, outcome.ackAt - sentAt) : null))
+            : null;
+          const confirmSource: OrderConfirmSource | null = outcome.kind === 'done' ? (outcome.confirmSource ?? 'sync') : null;
+          const submitTransport: OrderSubmitTransport | null = outcome.submitTransport ?? null;
+          classification = classifyBenchOutcome(req.venue, outcome);
+          filledQtyForPending = outcome.kind === 'done' ? outcome.filledQty : null;
+          errorDetail = outcome.kind === 'done' ? String(outcome.filledQty) : outcome.reason;
+          const statusText = outcome.kind === 'done' ? outcome.note : `结果未知：${outcome.reason}`;
+          probeView = {
+            seq,
+            sentAt,
+            clientId,
+            cloid: req.venue === 'entropy' ? cloidOf(clientId) : null,
+            bid: orderSpec.bid,
+            ask: orderSpec.ask,
+            limit: orderSpec.limit,
+            qty: orderSpec.qty,
+            notionalUsd: Math.round(orderSpec.notionalUsd * 100) / 100,
+            prepMs,
+            httpMs,
+            totalMs,
+            confirmSource,
+            submitTransport,
+            classification,
+            status: statusText,
+          };
+        }
+
         try {
           const next = pending.filter(p => p.clientId !== clientId);
-          if (classification === 'unknown' || classification === 'filled') next.push({ ...intent, status: classification, filledQty: outcome.kind === 'done' ? outcome.filledQty : null });
+          if (classification === 'unknown' || classification === 'filled') next.push({ ...intent, status: classification, filledQty: filledQtyForPending });
           savePending(next);
         } catch {
           run.status = 'aborted'; run.error = '测速结果未能落盘，请逐笔核对原账户';
@@ -730,25 +1348,8 @@ export function createOrderBencher(deps: OrderBenchDeps) {
           break;
         }
 
-        run.probes.push({
-          seq,
-          sentAt,
-          clientId,
-          cloid: req.venue === 'entropy' ? cloidOf(clientId) : null,
-          bid: orderSpec.bid,
-          ask: orderSpec.ask,
-          limit: orderSpec.limit,
-          qty: orderSpec.qty,
-          notionalUsd: Math.round(orderSpec.notionalUsd * 100) / 100,
-          prepMs,
-          httpMs,
-          totalMs,
-          confirmSource,
-          submitTransport,
-          classification,
-          status: statusText,
-        });
-        run.summary = summarizeBenchProbes(run.probes);
+        run.probes.push(probeView);
+        run.summary = summarizeBenchProbes(run.probes, run.method);
         if (req.venue === 'lighter' || req.venue === 'rh') {
           run.privateWsSubscribed = Boolean(run.privateWsSubscribed) || deps.privateWsSubscribed(req.venue) || run.summary.confirmSources.ws > 0;
         }
@@ -759,7 +1360,7 @@ export function createOrderBencher(deps: OrderBenchDeps) {
         if (classification === 'filled') {
           run.unexpectedFill = true;
           run.status = 'aborted';
-          run.error = `第 ${seq} 笔远价买单意外成交（${outcome.kind === 'done' ? outcome.filledQty : ''}），已立即中止；请立即核对 ${VENUE_NAMES[req.venue]} 账户持仓`;
+          run.error = `第 ${seq} 笔远价买单意外成交（${errorDetail}），已立即中止；请立即核对 ${VENUE_NAMES[req.venue]} 账户持仓`;
           pushAlert(`orderbench:fill:${run.id}:${seq}`, `【DEX 下单测速意外成交】${VENUE_NAMES[req.venue]} ${curMarket.symbol} 第 ${seq} 笔远价买单成交，已立即中止（自编号 ${clientId}）；请核对账户持仓`);
           log(`varlighter: 下单测速意外成交 ${VENUE_NAMES[req.venue]} ${curMarket.symbol} seq=${seq} clientId=${clientId}`);
           break;
@@ -767,7 +1368,7 @@ export function createOrderBencher(deps: OrderBenchDeps) {
         if (classification === 'unknown') {
           run.unknownOutcome = true;
           run.status = 'aborted';
-          run.error = `第 ${seq} 笔测速单结果未知（${outcome.kind === 'unknown' ? outcome.reason : ''}），已立即中止；请按自编号 ${clientId} 核对交易所`;
+          run.error = `第 ${seq} 笔测速单结果未知（${errorDetail}），已立即中止；请按自编号 ${clientId} 核对交易所`;
           pushAlert(`orderbench:unknown:${run.id}:${seq}`, `【DEX 下单测速结果未知】${VENUE_NAMES[req.venue]} ${curMarket.symbol} 第 ${seq} 笔探针结果未知，已立即中止（自编号 ${clientId}）；请核对交易所订单`);
           log(`varlighter: 下单测速结果未知 ${VENUE_NAMES[req.venue]} ${curMarket.symbol} seq=${seq} clientId=${clientId}`);
           break;
@@ -788,7 +1389,7 @@ export function createOrderBencher(deps: OrderBenchDeps) {
         run.status = activeStopRequested || runStop.signal.aborted || stopSignal.aborted ? 'stopped' : 'completed';
       }
       run.finishedAt = now();
-      run.summary = summarizeBenchProbes(run.probes);
+      run.summary = summarizeBenchProbes(run.probes, run.method);
       if (req.venue === 'lighter' || req.venue === 'rh') {
         run.privateWsSubscribed = Boolean(run.privateWsSubscribed) || deps.privateWsSubscribed(req.venue) || run.summary.confirmSources.ws > 0;
       }
@@ -799,7 +1400,10 @@ export function createOrderBencher(deps: OrderBenchDeps) {
       history = [saved, ...history].slice(0, ORDER_BENCH_HISTORY_LIMIT);
       saveHistory(run.finishedAt, tracked);
       try {
-        store.event?.(run.finishedAt, 'order-bench', curLabel(run), `下单测速${run.status === 'completed' ? '完成' : run.status === 'stopped' ? '已停止' : '中止'}：成功 ${run.summary.okCount}/${run.probes.length}${run.summary.totalMs ? `，确认 P50 ${run.summary.totalMs.p50} ms` : ''}`);
+        const latencyBrief = run.method === 'far_alo_cancel'
+          ? (run.summary.placeAckMs && run.summary.cancelAckMs ? `，挂单 P50 ${run.summary.placeAckMs.p50} ms / 撤单 P50 ${run.summary.cancelAckMs.p50} ms` : '')
+          : (run.summary.totalMs ? `，确认 P50 ${run.summary.totalMs.p50} ms` : '');
+        store.event?.(run.finishedAt, 'order-bench', curLabel(run), `下单测速${run.status === 'completed' ? '完成' : run.status === 'stopped' ? '已停止' : '中止'}：成功 ${run.summary.okCount}/${run.probes.length}${latencyBrief}`);
       } catch { /* 关闭过程中忽略 */ }
     } finally {
       if (activeRun === run) {
@@ -911,7 +1515,10 @@ export function createOrderBencher(deps: OrderBenchDeps) {
     const req = readOrderBenchRequest(raw);
     const { requestId } = req;
     if (command && requestId) fail(400, 'invalid_body', '下单测速参数不能再包含一个请求编号');
-    const fingerprint = requestId ? createHash('sha256').update(JSON.stringify([req.venue, req.symbol, req.count, req.intervalMs, req.offsetBps, req.note])).digest('hex') : null;
+    const fingerprintPayload = req.probeType === 'far_alo_cancel'
+      ? [req.venue, req.symbol, req.count, req.intervalMs, req.offsetBps, req.note, req.probeType, req.cancelDelayMs]
+      : [req.venue, req.symbol, req.count, req.intervalMs, req.offsetBps, req.note];
+    const fingerprint = requestId ? createHash('sha256').update(JSON.stringify(fingerprintPayload)).digest('hex') : null;
     if (requestId) {
       const prior = readAcceptance(requestId);
       if (prior) {
@@ -927,6 +1534,12 @@ export function createOrderBencher(deps: OrderBenchDeps) {
     if (!keysRead.keys[req.venue]) fail(400, 'missing_key', `${VENUE_NAMES[req.venue]} 未录入实盘下单凭据，请先到实盘准备页录入`);
     const vProblem = deps.venueProblem(req.venue);
     if (vProblem) fail(400, 'venue_problem', vProblem);
+    if (req.probeType === 'far_alo_cancel') {
+      const tCheck = deps.trader(req.venue, keysRead.keys);
+      if (!tCheck.placeAlo || !tCheck.cancelByCloid || !tCheck.queryOrderStatus) {
+        fail(400, 'unsupported_method', `${VENUE_NAMES[req.venue]} 连接器不支持远价 ALO 挂撤测速`);
+      }
+    }
 
     const market = findMarket(req.venue, req.symbol);
     if (!market) fail(400, 'unknown_market', `${VENUE_NAMES[req.venue]} 市场目录中找不到标的 ${req.symbol}`);
@@ -946,7 +1559,8 @@ export function createOrderBencher(deps: OrderBenchDeps) {
       venue: req.venue,
       venueName: VENUE_NAMES[req.venue],
       symbol: market.symbol,
-      method: 'far_ioc',
+      method: req.probeType,
+      ...(req.probeType === 'far_alo_cancel' ? { cancelDelayMs: req.cancelDelayMs ?? ORDER_BENCH_DEFAULT_CANCEL_DELAY_MS } : {}),
       count: req.count,
       intervalMs: req.intervalMs,
       offsetBps: req.offsetBps,
@@ -963,7 +1577,7 @@ export function createOrderBencher(deps: OrderBenchDeps) {
       unexpectedFill: false,
       unknownOutcome: false,
       error: null,
-      summary: summarizeBenchProbes([]),
+      summary: summarizeBenchProbes([], req.probeType),
       probes: [],
     };
     const acceptance = requestId && fingerprint ? { runId, acceptedAt: t, fingerprint } : null;

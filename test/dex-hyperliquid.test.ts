@@ -69,3 +69,16 @@ test('代子账户下单的签名与官方 SDK 的金库向量一致，不带子
   assert.deepEqual(signL1Action(action, 0, KEY, true, VAULT.toUpperCase().replace('0X', '0x')), main, '地址大小写不影响签名');
   assert.throws(() => signL1Action(action, 0, KEY, true, '0x1234'), /子账户地址无效/);
 });
+
+test('ALO 限价动作保持严格键序（a b p s r t c）并与 IOC 签名区分', () => {
+  const cloid = '0x' + 'cd'.repeat(16);
+  const alo = iocOrderAction([{ asset: hip3Asset(2, 3), isBuy: true, price: 176.64, size: 0.07, reduceOnly: false, cloid }], 'Alo');
+  const ioc = iocOrderAction([{ asset: hip3Asset(2, 3), isBuy: true, price: 176.64, size: 0.07, reduceOnly: false, cloid }], 'Ioc');
+  assert.equal(
+    JSON.stringify(alo),
+    JSON.stringify({ type: 'order', orders: [{ a: 120003, b: true, p: '176.64', s: '0.07', r: false, t: { limit: { tif: 'Alo' } }, c: cloid }], grouping: 'na' }),
+  );
+  const sigAlo = signL1Action(alo, 12345, KEY, true);
+  const sigIoc = signL1Action(ioc, 12345, KEY, true);
+  assert.notDeepEqual(sigAlo, sigIoc, 'tif=Alo 必须产生与 tif=Ioc 不同的签名');
+});

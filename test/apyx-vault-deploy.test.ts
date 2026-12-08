@@ -1,0 +1,288 @@
+// 页面一键部署金库（docs/apyx.md §14）：产物校验、构造参数编码、地址预测、在途记录与创建交易发送。
+// 只用合成的假产物，不含任何真实合约字节码。
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import test from 'node:test';
+import { AbiCoder, Interface } from 'ethers/abi';
+import { getCreateAddress } from 'ethers/address';
+import { keccak256 } from 'ethers/crypto';
+import { toUtf8Bytes } from 'ethers/utils';
+import {
+  APYX_CONTRACTS, COW_CONTRACTS, COW_MAINNET_DOMAIN_SEPARATOR_HEX, KYBER_DSLO_CONTRACTS, KYBER_DSLO_DOMAIN_SEPARATOR_HEX,
+} from '../src/apyx/contracts.ts';
+import { FLASH_LOOP_CONTRACTS, FLASH_LOOP_MARKETS } from '../src/apyx/flash-loop-types.ts';
+import { DEFAULT_VAULT_V3_GUARD_DRAFT, parseVaultProfileJson, validateVaultGuardDraft } from '../web/src/apyx-exec-form.ts';
+import { DEFAULT_FLASH_LOOP_GUARD_DRAFT, parseFlashLoopProfileJson, validateFlashLoopGuardDraft } from '../web/src/apyx-flash-loop-form.ts';
+import {
+  VAULT_DEPLOY_CONSTRUCTOR_TYPES, buildCowDeployPlan, buildDeployedProfile, buildLoopDeployPlan, checkDeployedCode,
+  clearPendingVaultDeploy, parseVaultArtifact, predictDeployAddress, readPendingVaultDeploy, savePendingVaultDeploy,
+  stripPlanData, type VaultArtifact,
+} from '../web/src/apyx-vault-deploy.ts';
+import { sendBrowserDeployTx, type Eip1193Provider } from '../web/src/eth-browser-wallet.ts';
+
+const RUNTIME = '0x600160005260206000f3';
+const OWNER = '0x1111111111111111111111111111111111111111';
+const OPERATOR = '0x2222222222222222222222222222222222222222';
+const ZERO = '0x0000000000000000000000000000000000000000';
+
+function fakeArtifact(kind: 'cow' | 'loop', patch: Record<string, unknown> = {}): string {
+  const types = VAULT_DEPLOY_CONSTRUCTOR_TYPES[kind];
+  const iface = new Interface([`constructor(${types})`, 'function ping() view returns (uint256)']);
+  return JSON.stringify({
+    name: kind === 'cow' ? 'CowSignerVault' : 'MorphoLoopVault',
+    abi: JSON.parse(iface.formatJson()),
+    creation: `0x60aa60bb${RUNTIME.slice(2)}`,
+    runtime: RUNTIME,
+    runtimeCodeHash: keccak256(RUNTIME),
+    immutables: [],
+    ...patch,
+  });
+}
+
+function loaded(kind: 'cow' | 'loop'): VaultArtifact {
+  const parsed = parseVaultArtifact(fakeArtifact(kind), kind);
+  assert.ok(parsed.ok, parsed.ok ? '' : parsed.error);
+  return parsed.artifact;
+}
+
+function cowGuard() {
+  const checked = validateVaultGuardDraft({ ...DEFAULT_VAULT_V3_GUARD_DRAFT });
+  assert.ok(checked.ok);
+  return checked.guardConfig;
+}
+
+function loopGuard() {
+  const spec = FLASH_LOOP_MARKETS['apyusd-usdc'];
+  const checked = validateFlashLoopGuardDraft({ ...DEFAULT_FLASH_LOOP_GUARD_DRAFT }, spec.lltv18, spec.loanDecimals);
+  assert.ok(checked.ok);
+  return checked.guardConfig;
+}
+
+test('编译产物校验：合法产物通过，名称、指纹、immutable、创建码与构造参数任一不符即拒绝', () => {
+  const cow = loaded('cow');
+  assert.equal(cow.runtimeCodeHash, keccak256(RUNTIME));
+  assert.equal(cow.runtimeBytes, 10);
+  assert.ok(loaded('loop'));
+
+  const reject = (raw: string, kind: 'cow' | 'loop', re: RegExp) => {
+    const r = parseVaultArtifact(raw, kind);
+    assert.equal(r.ok, false);
+    if (!r.ok) assert.match(r.error, re);
+  };
+  reject(fakeArtifact('loop'), 'cow', /选错了产物文件/);
+  reject(fakeArtifact('cow', { runtimeCodeHash: keccak256('0x00') }), 'cow', /runtimeCodeHash/);
+  reject(fakeArtifact('cow', { immutables: [{ id: 1 }] }), 'cow', /immutable/);
+  reject(fakeArtifact('cow', { creation: '0x60aa60bb' }), 'cow', /不包含完整 runtime/);
+  reject(fakeArtifact('cow', { runtime: '0xzz' }), 'cow', /十六进制/);
+  reject(fakeArtifact('cow', { abi: JSON.parse(new Interface(['constructor(address,address)']).formatJson()) }), 'cow', /构造函数参数/);
+  reject(fakeArtifact('loop', { abi: JSON.parse(new Interface([`constructor(${VAULT_DEPLOY_CONSTRUCTOR_TYPES.cow})`]).formatJson()) }), 'loop', /构造函数参数/);
+  reject('x'.repeat(600 * 1024), 'cow', /过大/);
+  reject('not json', 'cow', /JSON/);
+});
+
+test('CoW 金库构造参数：协议与币对取平台常量，Kyber 与 apyUSD 开关正确落入编码', () => {
+  const artifact = loaded('cow');
+  const plan = buildCowDeployPlan(artifact, {
+    owner: OWNER, operator: OPERATOR, domainName: ' Vault ', domainVersion: '1', enableKyber: true, enableApyUsd: true, guard: cowGuard(),
+  });
+  assert.ok(plan.ok, plan.ok ? '' : plan.error);
+  assert.ok(plan.value.data.startsWith(artifact.creation));
+  const args = AbiCoder.defaultAbiCoder().decode(
+    ['address', 'address', 'address', 'address', 'bytes32', 'address', 'bytes32', 'address', 'address', 'address', 'address', 'bytes32', 'bytes32', 'tuple(uint256,uint256,uint16,bool,uint256,uint256,bool,uint32)'],
+    `0x${plan.value.data.slice(artifact.creation.length)}`,
+  );
+  const lc = (v: unknown) => String(v).toLowerCase();
+  assert.equal(lc(args[0]), OWNER);
+  assert.equal(lc(args[1]), OPERATOR);
+  assert.equal(lc(args[2]), COW_CONTRACTS.settlement.toLowerCase());
+  assert.equal(lc(args[3]), COW_CONTRACTS.vaultRelayer.toLowerCase());
+  assert.equal(lc(args[4]), COW_MAINNET_DOMAIN_SEPARATOR_HEX.toLowerCase());
+  assert.equal(lc(args[5]), KYBER_DSLO_CONTRACTS.protocol.toLowerCase());
+  assert.equal(lc(args[6]), KYBER_DSLO_DOMAIN_SEPARATOR_HEX.toLowerCase());
+  assert.equal(lc(args[7]), KYBER_DSLO_CONTRACTS.feeRecipient.toLowerCase());
+  assert.equal(lc(args[8]), APYX_CONTRACTS.usdc.toLowerCase());
+  assert.equal(lc(args[9]), APYX_CONTRACTS.apxUsd.toLowerCase());
+  assert.equal(lc(args[10]), APYX_CONTRACTS.apyUsd.toLowerCase());
+  assert.equal(args[11], keccak256(toUtf8Bytes('Vault')));
+  assert.equal(args[12], keccak256(toUtf8Bytes('1')));
+  const g = args[13];
+  assert.equal(g[0], 92_000_000n);
+  assert.equal(g[1], 94_000_000n);
+  assert.equal(g[2], 600n);
+  assert.equal(g[3], false);
+  assert.equal(g[4], 120_000_000n);
+  assert.equal(g[5], 122_000_000n);
+  assert.equal(g[7], 100n);
+
+  // 关闭 Kyber 与 apyUSD：对应地址、域分隔符、副标的护栏与费率全部归零
+  const off = buildCowDeployPlan(artifact, {
+    owner: OWNER, operator: OPERATOR, domainName: 'Vault', domainVersion: '1', enableKyber: false, enableApyUsd: false, guard: cowGuard(),
+  });
+  assert.ok(off.ok);
+  const offArgs = AbiCoder.defaultAbiCoder().decode(
+    ['address', 'address', 'address', 'address', 'bytes32', 'address', 'bytes32', 'address', 'address', 'address', 'address', 'bytes32', 'bytes32', 'tuple(uint256,uint256,uint16,bool,uint256,uint256,bool,uint32)'],
+    `0x${off.value.data.slice(artifact.creation.length)}`,
+  );
+  assert.equal(lc(offArgs[5]), ZERO);
+  assert.equal(offArgs[6], `0x${'0'.repeat(64)}`);
+  assert.equal(lc(offArgs[7]), ZERO);
+  assert.equal(lc(offArgs[10]), ZERO);
+  assert.equal(offArgs[13][4], 0n);
+  assert.equal(offArgs[13][5], 0n);
+  assert.equal(offArgs[13][7], 0n);
+
+  const bad = (patch: Partial<Parameters<typeof buildCowDeployPlan>[1]>, re: RegExp) => {
+    const r = buildCowDeployPlan(artifact, {
+      owner: OWNER, operator: OPERATOR, domainName: 'Vault', domainVersion: '1', enableKyber: true, enableApyUsd: true, guard: cowGuard(), ...patch,
+    });
+    assert.equal(r.ok, false);
+    if (!r.ok) assert.match(r.error, re);
+  };
+  bad({ operator: OWNER }, /冷热分权/);
+  bad({ operator: ZERO }, /Operator/);
+  bad({ owner: APYX_CONTRACTS.usdc }, /USDC 不能与 Owner/);
+  bad({ domainName: '' }, /domainName/);
+  bad({ guard: { ...cowGuard(), maxProtocolFeeUnits: 50 } }, /100–500/);
+  bad({ guard: { ...cowGuard(), secondaryMaxBuyPrice: '0' } }, /apyUSD/);
+  bad({ guard: { ...cowGuard(), allowSellOrders: true, minSellPrice: '92000000' } }, /卖单/);
+  bad({ guard: { ...cowGuard(), maxOrderDuration: 30 } }, /60–600/);
+  assert.equal(buildCowDeployPlan(loaded('loop'), {
+    owner: OWNER, operator: OPERATOR, domainName: 'Vault', domainVersion: '1', enableKyber: true, enableApyUsd: true, guard: cowGuard(),
+  }).ok, false);
+});
+
+test('循环贷金库构造参数：市场与路由取白名单，LTV 与紧急护栏规则对齐私有仓', () => {
+  const artifact = loaded('loop');
+  const spec = FLASH_LOOP_MARKETS['apyusd-usdc'];
+  const plan = buildLoopDeployPlan(artifact, { owner: OWNER, operator: OPERATOR, market: 'apyusd-usdc', routers: ['paraswap', 'pendle'], guard: loopGuard() });
+  assert.ok(plan.ok, plan.ok ? '' : plan.error);
+  assert.equal(plan.value.marketId, spec.marketId);
+  const args = AbiCoder.defaultAbiCoder().decode(
+    ['address', 'address', 'address', 'tuple(address,address,address,address,uint256)', 'address[]', 'tuple(uint256,uint256,uint256,uint16,uint16,uint256,uint256,uint256,uint256,uint256,bool)'],
+    `0x${plan.value.data.slice(artifact.creation.length)}`,
+  );
+  const lc = (v: unknown) => String(v).toLowerCase();
+  assert.equal(lc(args[2]), APYX_CONTRACTS.morphoBlue.toLowerCase());
+  assert.equal(lc(args[3][0]), spec.loanToken);
+  assert.equal(args[3][4], spec.lltv18);
+  assert.deepEqual([...args[4]].map(lc), [FLASH_LOOP_CONTRACTS.paraswapV62.toLowerCase(), FLASH_LOOP_CONTRACTS.pendleV4.toLowerCase()]);
+  assert.equal(args[5][3], 6800n);
+  assert.equal(args[5][5], 50_000_000_000n);
+  assert.equal(args[5][10], true);
+
+  const apx = buildLoopDeployPlan(artifact, { owner: OWNER, operator: OPERATOR, market: 'apyusd-apxusd', routers: ['curve'], guard: loopGuard() });
+  assert.ok(apx.ok);
+  assert.equal(apx.value.marketId, FLASH_LOOP_MARKETS['apyusd-apxusd'].marketId);
+
+  const bad = (patch: Partial<Parameters<typeof buildLoopDeployPlan>[1]>, re: RegExp) => {
+    const r = buildLoopDeployPlan(artifact, { owner: OWNER, operator: OPERATOR, market: 'apyusd-usdc', routers: ['paraswap'], guard: loopGuard(), ...patch });
+    assert.equal(r.ok, false);
+    if (!r.ok) assert.match(r.error, re);
+  };
+  bad({ routers: [] }, /路由/);
+  bad({ operator: OWNER }, /冷热分权/);
+  bad({ owner: FLASH_LOOP_CONTRACTS.paraswapV62 }, /换币路由/);
+  bad({ guard: { ...loopGuard(), maxLtvBps: 8600 } }, /LLTV/);
+  bad({ guard: { ...loopGuard(), emergencyLtvBps: 6900 } }, /\+ 200/);
+  bad({ guard: { ...loopGuard(), emergencyMinSellPrice: '200000000' } }, /紧急最低卖价/);
+  bad({ guard: { ...loopGuard(), minSellPrice: '100000000' } }, /热钱包平仓/);
+});
+
+test('部署后 profile.json 与私有仓同构，可被页面导入解析；地址预测与代码指纹核对', () => {
+  const vault = predictDeployAddress(OWNER, 7);
+  assert.equal(vault, getCreateAddress({ from: OWNER, nonce: 7 }).toLowerCase());
+  const codeHash = keccak256(RUNTIME);
+
+  const cow = buildCowDeployPlan(loaded('cow'), {
+    owner: OWNER, operator: OPERATOR, domainName: 'Vault', domainVersion: '1', enableKyber: true, enableApyUsd: true, guard: cowGuard(),
+  });
+  assert.ok(cow.ok);
+  const cowProfile = buildDeployedProfile(stripPlanData(cow.value), vault, codeHash);
+  const parsedCow = parseVaultProfileJson(JSON.stringify(cowProfile));
+  assert.ok(parsedCow.ok, parsedCow.ok ? '' : parsedCow.error);
+  assert.equal(parsedCow.profile.vaultAddress, vault);
+  assert.equal(parsedCow.profile.expectedCodeHash, codeHash);
+  assert.equal(cowProfile.secondaryBaseToken, APYX_CONTRACTS.apyUsd.toLowerCase());
+  assert.equal(cowProfile.vaultVersion, 3);
+
+  const loop = buildLoopDeployPlan(loaded('loop'), { owner: OWNER, operator: OPERATOR, market: 'apyusd-apxusd', routers: ['pendle'], guard: loopGuard() });
+  assert.ok(loop.ok);
+  const loopProfile = buildDeployedProfile(loop.value, vault, codeHash);
+  const parsedLoop = parseFlashLoopProfileJson(JSON.stringify(loopProfile));
+  assert.ok(parsedLoop.ok, parsedLoop.ok ? '' : parsedLoop.error);
+  assert.equal(parsedLoop.profile.marketId, FLASH_LOOP_MARKETS['apyusd-apxusd'].marketId);
+  assert.equal(JSON.stringify(loopProfile).includes('"data"'), false);
+
+  assert.equal(checkDeployedCode(RUNTIME, codeHash), 'match');
+  assert.equal(checkDeployedCode('0x', codeHash), 'empty');
+  assert.equal(checkDeployedCode('0x6000', codeHash), 'mismatch');
+});
+
+test('在途部署记录：按金库类型分开保存、零字节码、损坏或过期即清除', () => {
+  const mem = new Map<string, string>();
+  const g = globalThis as unknown as { localStorage?: unknown };
+  const prev = g.localStorage;
+  g.localStorage = { getItem: (k: string) => mem.get(k) ?? null, setItem: (k: string, v: string) => { mem.set(k, v); }, removeItem: (k: string) => { mem.delete(k); } };
+  try {
+    const plan = buildCowDeployPlan(loaded('cow'), {
+      owner: OWNER, operator: OPERATOR, domainName: 'Vault', domainVersion: '1', enableKyber: true, enableApyUsd: true, guard: cowGuard(),
+    });
+    assert.ok(plan.ok);
+    const now = 1_800_000_000_000;
+    savePendingVaultDeploy({
+      kind: 'cow', txHash: `0x${'ab'.repeat(32)}`, from: OWNER, nonce: 3, predictedAddress: '0xdead', expectedCodeHash: keccak256(RUNTIME),
+      startedAt: now, plan: stripPlanData(plan.value),
+    });
+    assert.equal([...mem.values()].some(v => v.includes(RUNTIME.slice(2))), false, '在途记录不得保存字节码');
+    const back = readPendingVaultDeploy('cow', now + 1000);
+    assert.ok(back);
+    assert.equal(back.predictedAddress, predictDeployAddress(OWNER, 3), '预测地址按 (from, nonce) 重算，不信任存储值');
+    assert.equal(readPendingVaultDeploy('loop', now), null);
+    assert.equal(readPendingVaultDeploy('cow', now + 25 * 3600_000), null);
+    assert.equal(mem.size, 0);
+    mem.set('tp:apyx:vault-deploy:v1:loop', '{"kind":"loop","txHash":"bad"}');
+    assert.equal(readPendingVaultDeploy('loop', now), null);
+    assert.equal(mem.size, 0);
+    clearPendingVaultDeploy('cow');
+  } finally {
+    g.localStorage = prev;
+  }
+});
+
+test('创建交易：不带 to、value 为 0，校验主网、账号与冷热分权', async () => {
+  const sent: Record<string, unknown>[] = [];
+  const provider = (chain: string, account: string): Eip1193Provider => ({
+    async request({ method, params }) {
+      if (method === 'eth_chainId') return chain;
+      if (method === 'eth_accounts') return [account];
+      if (method === 'eth_sendTransaction') { sent.push((params as Record<string, unknown>[])[0]); return `0x${'cd'.repeat(32)}`; }
+      throw new Error(method);
+    },
+  });
+  const res = await sendBrowserDeployTx(provider('0x1', OWNER), { expectedFrom: OWNER, rejectFrom: [OPERATOR], data: '0x6000' });
+  assert.equal(res.from, OWNER);
+  assert.equal(sent.length, 1);
+  assert.equal('to' in sent[0], false);
+  assert.equal(sent[0].value, '0x0');
+  assert.equal(sent[0].chainId, '0x1');
+  await assert.rejects(sendBrowserDeployTx(provider('0x5', OWNER), { expectedFrom: OWNER, data: '0x6000' }), /以太坊主网/);
+  await assert.rejects(sendBrowserDeployTx(provider('0x1', OPERATOR), { expectedFrom: OPERATOR, rejectFrom: [OPERATOR], data: '0x6000' }), /冷热分权/);
+  await assert.rejects(sendBrowserDeployTx(provider('0x1', OPERATOR), { expectedFrom: OWNER, data: '0x6000' }), /不一致/);
+  await assert.rejects(sendBrowserDeployTx(provider('0x1', OWNER), { expectedFrom: OWNER, data: '0x600' }), /calldata/);
+  assert.equal(sent.length, 1);
+});
+
+test('部署面板静态门禁：严守 CSP、零字节码、零旧合约名，私钥只用于本机推导地址', () => {
+  for (const rel of ['web/src/ApyxVaultDeployPanel.tsx', 'web/src/apyx-vault-deploy.ts']) {
+    const raw = readFileSync(join(process.cwd(), rel), 'utf8');
+    const code = raw.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
+    assert.equal(/\bstyle\s*=/.test(code), false, `${rel} 禁止内联 style=`);
+    assert.equal(/<img\b/i.test(code), false, `${rel} 禁止 <img>`);
+    assert.equal(/0x6080604052/i.test(raw), false, `${rel} 不得内嵌合约字节码`);
+    assert.equal(raw.includes('ApyxCowVault') || raw.includes('ApyxFlashLoopVault'), false, `${rel} 严禁残留旧合约名`);
+  }
+  const panel = readFileSync(join(process.cwd(), 'web/src/ApyxVaultDeployPanel.tsx'), 'utf8');
+  assert.equal(/api\(|fetch\(/.test(panel), false, '部署面板不得请求服务端');
+  assert.equal(/operatorPrivateKey[^\n]*(setItem|save|JSON\.stringify)/.test(panel), false, '部署面板不得保存 Operator 私钥');
+});

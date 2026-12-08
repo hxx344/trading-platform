@@ -1734,6 +1734,8 @@ test('Phase 0 冷钱包安全升级（P1-4 / P2-7 / P2-8 / P3-5 / P3-6）：只�
     'web/src/apyx-vault-binding.ts',
     'web/src/apyx-exec-form.ts',
     'web/src/eth-browser-wallet.ts',
+    'web/src/ApyxVaultDeployPanel.tsx',
+    'web/src/apyx-vault-deploy.ts',
   ]) {
     const raw = readFileSync(join(process.cwd(), rel), 'utf8');
     const code = raw.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');

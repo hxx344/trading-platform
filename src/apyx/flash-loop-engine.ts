@@ -11026,7 +11026,7 @@ export class ApyxFlashLoopEngine {
     const marketMeta = this.activeMarketMeta();
     const loanDec = marketMeta.loanDecimals;
     if (!this.bootRecovered) blockers.push(this.bootRecoveryError ?? '冷启动恢复尚未完成');
-    if (!this.wallet) blockers.push('尚未绑定通用循环贷金库（请通过私有仓导出的 profile.json 绑定）');
+    if (!this.wallet) blockers.push('尚未绑定通用循环贷金库（可在下方一键部署，或导入 profile.json 绑定）');
     if (this.walletError) blockers.push(this.walletError);
 
     if (this.hedgeActiveForCurrentConfig()) {

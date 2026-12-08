@@ -21,7 +21,7 @@ import {
   Trash2,
   Unlock,
 } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import { APYX_CONTRACTS, APYX_DECIMALS } from '../../src/apyx/contracts.ts';
 import { api, ApiError } from './api.ts';
 import { useDialogGuard } from './AppDialog.tsx';
@@ -298,6 +298,9 @@ function GuardFieldsGrid({ guard, onChange, disabled }: {
 
 // ---- 未配置态：绑定私有仓离线部署的 MorphoLoopVault 通用循环贷金库 ----
 
+const ApyxVaultDeployPanel = lazy(() => import('./ApyxVaultDeployPanel.tsx'));
+const ApyxVaultDeployGuide = lazy(() => import('./ApyxVaultDeployPanel.tsx').then(m => ({ default: m.ApyxVaultDeployGuide })));
+
 function FlashLoopBindSection({
   state,
   binding,
@@ -502,8 +505,24 @@ function FlashLoopBindSection({
         <Callout tone="warning">当前是明文 HTTP 访问（非本机、非 Tailscale），录入私钥请改用 HTTPS、Tailscale 或本机隧道。</Callout>
       ) : null}
       <Callout tone="info">
-        先在私有合约仓部署 <code>MorphoLoopVault</code> 并导出 <code>profile.json</code>，在此导入后填入 Operator 热私钥即可绑定。
+        还没有循环贷金库时，用下方「一键部署」以冷钱包直接部署，完成后会自动填好绑定表单；已有金库就导入 <code>profile.json</code>，再填入 Operator 热私钥即可绑定。Operator 须与 CoW 金库的不同。
       </Callout>
+      <Suspense fallback={null}>
+        <ApyxVaultDeployPanel
+          kind="loop"
+          operatorPrivateKey={operatorPrivateKey}
+          disabled={busy}
+          onDeployed={result => {
+            setVaultAddress(result.vaultAddress);
+            setExpectedCodeHash(result.expectedCodeHash);
+            setExpectedOwner(result.owner);
+            if (result.marketId) setMarketId(result.marketId);
+            setAdapterAddress('');
+            setAdapterCodeHash('');
+          }}
+        />
+        <ApyxVaultDeployGuide kind="loop" />
+      </Suspense>
 
       <div className="apyx-subcard" aria-label="导入循环贷 profile.json">
         <div className="apyx-subcard-head">

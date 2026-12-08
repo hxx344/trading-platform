@@ -697,3 +697,53 @@ EOA 以热钱包、Vault 以金库作为订单所有者和收款人。单笔查�
 - **待生产实测**：真实以太坊主网 Vault v3 部署、真实 KyberSwap DSLO API（`/write/api/v1/orders/sign-message`、`/write/api/v1/orders`、`/read-ks/api/v1/orders`）在生产 Linux 服务器上的连通性与实盘挂单成交。
 - **R3 审查记录**：[2026-12-08-apyx-kyber-dslo.md](reviews/2026-12-08-apyx-kyber-dslo.md)（私仓 `5df714c` + 主仓变基合入提交 `2acf1893`，由原审查基线 `5e056f20` / `2a483738` 变基至 `v0.212.1`；两轮独立只读 R3 审查通过，P0/P1/P2 清零）。
 
+
+## 14 页面一键部署金库与接入指南（R3，回滚版本 v0.217.0）
+
+### 14.1 背景与结论
+
+- 自 `v0.199.0`（§8.12、§9.5）起公开仓不再携带任何金库字节码，部署只能在私有合约仓 `hxx344/vault-contracts` 用命令行离线拼 calldata、再自行找工具广播，最后导出 `profile.json` 回到页面绑定，步骤多且易错。
+- **两个金库保持独立部署，不合并**：两份合约运行码合计约 36 KB，超出 EIP-170 单合约 24,576 B 上限，合并只能走 `delegatecall` / 代理，违背金库禁用委托调用的安全设计；CoW 金库常驻协议授权、循环贷金库持有 Morpho 杠杆仓位，合并后任一路径缺陷或 Operator 泄露会同时波及两池资金；两引擎各自发链上交易，共用 Operator 会争抢 nonce（L207、L213、L222），平台已强制两者使用不同 Operator（`flash-loop-wallet.ts` `wallet_shared`）。
+- 本节只合并**部署代码与指南**：同一个浏览器部署模块服务「热钱包与授权」页签（`CowSignerVault`）和「循环贷」页签的绑定区（`MorphoLoopVault`）。
+
+### 14.2 用户可见行为
+
+1. 两处「绑定金库」卡片新增可折叠的「一键部署新金库」面板与「部署与绑定指南」：
+   - **选择编译产物**：用户在页面选择私有仓 `artifacts/<合约>.json`。文件只在浏览器内存解析，不上传服务器、不写本地存储、不进公开仓。
+   - **产物校验（fail-closed）**：`name` 与当前页签一致；`creation`、`runtime` 为合法十六进制；`immutables` 为空；`keccak256(runtime) === runtimeCodeHash`；`creation` 内含完整 `runtime`（无 immutable 时运行码逐字节嵌在创建码里）；构造函数参数类型与平台期望一致（CoW v3 为 14 参、循环贷为 6 参，含内层元组类型）；文件上限 512 KB。
+   - **连接冷钱包**：Owner 默认取当前连接的冷钱包地址，可改为 Safe 等其他地址；Operator 填地址，或在下方绑定表单已填 Operator 私钥时自动推导；Owner 与 Operator 不得相同，Operator 不得为零地址，冷钱包不得等于 Operator。
+   - **参数**：
+     - CoW 金库：报价币 USDC、主标的 apxUSD、协议地址（CoW Settlement、Relayer、域分隔符）全部取平台常量，不可编辑；「启用 Kyber DSLO 通道」与「启用 apyUSD 副标的」默认开启（平台 v3 核验要求的取值）；EIP-712 `domainName` 与 `domainVersion` 可编辑，默认 `Vault` 与 `1`；静态护栏复用 `validateVaultGuardDraft` 的 v3 规则，默认值同 `DEFAULT_VAULT_V3_GUARD_DRAFT`。
+     - 循环贷金库：Morpho 市场从平台白名单 `FLASH_LOOP_MARKETS` 二选一（apyUSD/USDC 或 apyUSD/apxUSD）；初始路由默认勾选 ParaSwap V6.2 与 Pendle V4，CurveRouterNg 可选；11 项护栏复用 `validateFlashLoopGuardDraft`，默认值同 `DEFAULT_FLASH_LOOP_GUARD_DRAFT`。
+     - 此外沿用私有仓 `deploy-tool.ts` 的地址互斥规则：协议地址、代币、Owner 与 Operator 互不重合。
+   - **发送创建交易**：用产物 ABI `encodeDeploy` 拼参数后，经浏览器钱包发 `eth_sendTransaction`，交易不带 `to` 字段、`value = 0`。发送前实时重读 `eth_chainId === 0x1` 与当前账号；冷钱包付 Gas。服务端全程不参与，也不接触冷钱包。
+   - **在途记录与恢复**：发送前先读 `eth_getTransactionCount(from, 'pending')` 得到 nonce，预测地址 `getCreateAddress(from, nonce)`。拿到哈希后，把 `{kind, txHash, from, nonce, predictedAddress, expectedCodeHash, 公开部署参数}` 存入 `localStorage`（不含私钥，24 小时过期）。刷新页面或钱包加速替换交易后，按预测地址查 `eth_getCode` 也能找回结果。
+   - **上链核验**：回执 `status = 1` 且 `contractAddress` 等于预测地址；再经钱包节点读 `eth_getCode`，核对 `keccak256(code) === runtimeCodeHash`。任一不符都不填表，并给出明确提示。
+   - **完成**：自动把金库地址、Owner、代码指纹（CoW 另含域名与版本、循环贷另含 marketId）填入下方原有绑定表单，并提供 `profile.json` 下载。该文件与私有仓 `buildCowProfile` / `buildMorphoProfile` 输出同构，可被 `parseVaultProfileJson` / `parseFlashLoopProfileJson` 解析。用户随后填 Operator 私钥，点原有「核验链上状态并绑定金库」完成绑定，服务端照旧做全部链上核验。
+2. **指南**写成同一份内容：一个冷钱包当 Owner，两把独立的 Operator 热钱包；先部署 CoW 金库再部署循环贷金库（顺序无关）；各自绑定；绑定后在 Owner 操作台授权或入金；最后为 Operator 准备 Gas。
+
+### 14.3 影响面与待改文件
+
+- **新增**：
+  - `web/src/apyx-vault-deploy.ts`：纯逻辑，不含 DOM，负责产物校验、参数校验与编码、预测地址、在途记录、`profile` 构造、上链核验。
+  - `web/src/ApyxVaultDeployPanel.tsx`：两处共用的部署面板与指南组件，经 `React.lazy` 动态加载，不进首屏包。
+  - `test/apyx-vault-deploy.test.ts`：用合成的假产物测试，不含任何真实合约字节码。
+- **修改**：
+  - `web/src/eth-browser-wallet.ts`：新增 `sendBrowserDeployTx`（不带 `to`），复用链号、账号与冷热分权校验。
+  - `web/src/ApyxWalletTab.tsx`：在「绑定金库」卡片的态 A 插入部署面板与指南，并替换原先「先在私有合约仓离线部署」的提示文字。
+  - `web/src/ApyxLoopVaultPanel.tsx`（`FlashLoopBindSection`）：插入部署面板与指南。
+  - `docs/apyx.md`：本节。
+- **不改**：服务端、HTTP 接口、SQLite、钱包文件格式、绑定校验逻辑、私有合约仓。
+
+### 14.4 失败边界与回滚
+
+- 产物被篡改或版本不符时，在发送前拒绝。即使绕过前端，上链后的代码指纹核对与服务端绑定核验（`protocolMatches`、`pairMatches`、`kyberProtocolMatches`、`secondaryBaseMatches`、市场参数）仍会拒绝绑定。部署失败最坏只损失一笔冷钱包 Gas，不影响已绑定的金库与引擎。
+- 钱包拒签、断网、超时：在途记录保留，页面重开后可「继续核对」，也可手动清除。交易被替换或取消时，按预测地址查不到代码，提示用户到 Etherscan 核对后清除。
+- 公开仓零字节码边界不变：页面与发布包不嵌入任何创建码或运行码，产物由用户在本机选取，只在内存中使用。
+- 回滚：纯前端改动，没有任何数据或格式迁移，直接 `sudo bash install.sh --version v0.217.0` 即可。已部署的金库照常可用 `profile.json` 或手填方式绑定。
+
+### 14.5 明确不做
+
+- 不在一个面板里连续部署两个金库：绑定都在各自页签完成，分开更不容易混用 Operator。
+- 不部署 `PoolSwapAdapter`：循环贷绑定时它是可选项，仍按原方式在 `profile.json` 中补填。
+- 不经服务端或服务器热钱包代发：部署交易只由冷钱包签名。

@@ -71,6 +71,10 @@ function collectKnownOperators(extra: readonly (string | null | undefined)[]): {
   return { cow, loop, all };
 }
 
+function isSameRecord(a: PendingVaultDeploy | null, b: PendingVaultDeploy): boolean {
+  return a !== null && a.startedAt === b.startedAt && a.from === b.from && a.nonce === b.nonce && a.kind === b.kind;
+}
+
 function resultFromPlan(plan: PendingVaultDeploy['plan'], vaultAddress: string, expectedCodeHash: string): DeployedVaultResult {
   return {
     kind: plan.kind,
@@ -242,9 +246,12 @@ export default function ApyxVaultDeployPanel({ kind, operatorPrivateKey, disable
       }
       if (probe.kind === 'nonce-consumed') {
         if (nonceConsumedOnce) {
-          setNotice({
+          setNotice(probe.verified ? {
             tone: 'error',
-            text: `冷钱包 nonce ${record.nonce} 已被其他交易占用，预测地址上没有合约：部署没有发生（可能在钱包里被取消，或钱包改用了别的 nonce）。请到 Etherscan 查看冷钱包 ${record.from} 的交易，确认没有新合约后再清除记录、重新部署。`,
+            text: `冷钱包 nonce ${record.nonce} 已被其他交易占用，预测地址上没有合约：这笔部署没有上链（可能在钱包里被取消）。请到 Etherscan 查看冷钱包 ${record.from} 的交易，确认没有新合约后再清除记录、重新部署。`,
+          } : {
+            tone: 'warning',
+            text: `无法确认部署结果：按发送前预估的 nonce ${record.nonce} 推算的地址上没有合约，但该 nonce 已被使用，钱包可能改用了别的 nonce。请到 Etherscan 查看冷钱包 ${record.from} 的交易：若有新合约，按其地址手动绑定；确认没有后再清除记录。`,
           });
           return;
         }
@@ -255,7 +262,9 @@ export default function ApyxVaultDeployPanel({ kind, operatorPrivateKey, disable
         if (Date.now() >= deadline) {
           setNotice({
             tone: 'warning',
-            text: record.txHash
+            text: probe.kind === 'waiting' && probe.receiptConfirmed
+              ? '部署交易已成功上链，但钱包节点暂时读不到合约代码。稍后点「核对部署结果」，请勿重复部署。'
+              : record.txHash
               ? '部署交易尚未确认，可能仍在打包。稍后点「核对部署结果」，或到 Etherscan 查看。'
               : '钱包没有返回交易哈希，部署结果未知。请勿重复部署：先在钱包里查看是否已发出，稍后点「核对部署结果」。',
           });
@@ -312,8 +321,12 @@ export default function ApyxVaultDeployPanel({ kind, operatorPrivateKey, disable
             kind, txHash: null, from: sender, nonce: nonceGuess, predictedAddress: predictDeployAddress(sender, nonceGuess),
             expectedCodeHash: artifact!.runtimeCodeHash, startedAt: Date.now(), plan: stripPlanData(plan),
           };
+          if (readPendingVaultDeploy(kind)) throw new Error('已有一笔部署待核对（可能在另一个标签页发出），已停止发送');
+          savePendingVaultDeploy(record);
+          // 读回确认确实是本标签页写入的记录；存储不可用或被并发覆盖时，在发送前中止
+          if (!isSameRecord(readPendingVaultDeploy(kind), record)) throw new Error('无法在本机保存部署记录（存储不可用或另一标签页同时部署），已停止发送');
           intentBox.record = record;
-          persistRecord(record);
+          setPending(record);
         },
       });
       const base = intentBox.record;
@@ -330,8 +343,9 @@ export default function ApyxVaultDeployPanel({ kind, operatorPrivateKey, disable
       await checkPending(record, provider, 180_000);
     } catch (error) {
       if (intentBox.record && isUserRejection(error)) {
-        clearPendingVaultDeploy(kind);
-        setPending(null);
+        // 只删本标签页写入的那条，避免误删另一标签页的在途记录
+        if (isSameRecord(readPendingVaultDeploy(kind), intentBox.record)) clearPendingVaultDeploy(kind);
+        setPending(readPendingVaultDeploy(kind));
         setNotice({ tone: 'error', text: formatBrowserWalletError(error, '部署失败') });
       } else if (intentBox.record) {
         setNotice({ tone: 'warning', text: `${formatBrowserWalletError(error, '钱包没有返回结果')}。部署交易可能已经发出，请勿重复部署：稍后点「核对部署结果」，或到 Etherscan 查看冷钱包的交易。` });

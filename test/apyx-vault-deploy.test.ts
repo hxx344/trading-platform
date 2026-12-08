@@ -314,8 +314,19 @@ test('在途核对：确定结果才进终态，读不到一律等待，替换�
   // 回执地址与链上 nonce 推算不符 → 终态拒绝；读不到交易 → 继续等待
   assert.equal((await probeVaultDeploy(rec(), io({ receipt: { status: 'confirmed', contractAddress: OWNER }, tx: { from: COLD, nonce: 8 } }))).kind, 'address-mismatch');
   assert.equal((await probeVaultDeploy(rec(), io({ receipt: { status: 'confirmed', contractAddress: at8 }, tx: null }))).kind, 'waiting');
-  // nonce 已被占用且预测地址无代码 → nonce-consumed；尚未越过 → waiting
-  assert.equal((await probeVaultDeploy(rec(), io({ latest: 8 }))).kind, 'nonce-consumed');
+  // 回执已成功、地址相符但节点读不到代码：只等待，绝不判 nonce-consumed
+  const lag = await probeVaultDeploy(rec(), io({ receipt: { status: 'confirmed', contractAddress: at7 }, latest: 99 }));
+  assert.ok(lag.kind === 'waiting' && lag.receiptConfirmed === true);
+  // 无回执时按链上交易 nonce 修正：实际 nonce 8 已部署 → deployed
+  const moved = await probeVaultDeploy(rec(), io({ tx: { from: COLD, nonce: 8 }, code: { [at8]: RUNTIME }, latest: 99 }));
+  assert.ok(moved.kind === 'deployed' && moved.record.nonce === 8);
+  // nonce 已被占用且预测地址无代码 → nonce-consumed；只有链上交易核实过 nonce 才算 verified
+  const consumed = await probeVaultDeploy(rec(), io({ latest: 8 }));
+  assert.ok(consumed.kind === 'nonce-consumed' && consumed.verified === false);
+  const consumedVerified = await probeVaultDeploy(rec(), io({ tx: { from: COLD, nonce: 7 }, latest: 8 }));
+  assert.ok(consumedVerified.kind === 'nonce-consumed' && consumedVerified.verified === true);
+  const intentOnly = await probeVaultDeploy(rec({ txHash: null }), io({ latest: 8 }));
+  assert.ok(intentOnly.kind === 'nonce-consumed' && intentOnly.verified === false);
   assert.equal((await probeVaultDeploy(rec(), io({ latest: 7 }))).kind, 'waiting');
   // 读取失败不当成「没有」
   assert.equal((await probeVaultDeploy(rec(), io({ fail: true, latest: 99 }))).kind, 'waiting');

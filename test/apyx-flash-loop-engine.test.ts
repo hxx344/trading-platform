@@ -4578,6 +4578,32 @@ test('Phase 0 [P0-4 + Red Line #4]: emergency operatorRepay priority, binary-spl
     const splitCtx = JSON.parse(splitDeloopTx.contextJson ?? '{}') as { withdrawApyRaw?: string };
     assert.equal(splitCtx.withdrawApyRaw, (2_500n * 10n ** 18n).toString(), 'must land cleanly on the 25% binary-split slice');
 
+    // ---- 6b) 截止块未过的在途减险交易阻塞 Keeper 时须告警；截止块过后 Keeper 以同 Nonce 接手减险 ----
+    assert.notEqual(splitDeloopTx.deadlineBlock, null, 'emergency deloop must carry an on-chain deadline block');
+    builderCalls.length = 0;
+    alerts.length = 0;
+    nowMs += 360_000;
+    chain.blockTimestampSec = Math.floor(nowMs / 1000);
+    await engine.maintenanceTick();
+    assert.equal(builderCalls.length, 0, 'unexpired in-flight deloop must still block keeper signing');
+    assert.ok(alerts.some(a => a.text.includes('在途交易阻塞自动减险')), 'keeper blocked by in-flight tx must alert instead of returning silently');
+    assert.equal(engine.stateView().recentTxs.filter(t => t.kind === 'deloop' && t.status === 'inflight').length, 1);
+
+    chain.blockNumber = splitDeloopTx.deadlineBlock! + 3;
+    nowMs += 360_000;
+    chain.blockTimestampSec = Math.floor(nowMs / 1000);
+    await engine.maintenanceTick();
+    const takeoverTx = engine.stateView().recentTxs.find(t => t.kind === 'deloop' && t.status === 'inflight' && t.id !== splitDeloopTx.id);
+    assert.ok(takeoverTx, 'keeper must take over once the in-flight deloop is past its deadline block');
+    assert.equal(takeoverTx.nonce, splitDeloopTx.nonce, 'takeover must reuse the same nonce so only one of the two can land');
+    assert.equal(engine.store.getTx(splitDeloopTx.id)?.status, 'inflight', 'expired tx keeps its record until reconciliation converges it');
+    assert.equal(engine.store.getPosition('pos-p04-1')?.status, 'unwinding');
+    // 旧交易随后被判丢弃时，新交易仍在平的仓位不得被改回 hedged
+    (engine as unknown as { revertUnwindingTargets(tx: FlashLoopTxRecord, nowMs: number): void })
+      .revertUnwindingTargets(engine.store.getTx(splitDeloopTx.id)!, nowMs);
+    assert.equal(engine.store.getPosition('pos-p04-1')?.status, 'unwinding', 'dropping the expired tx must not revert positions the takeover tx is unwinding');
+    engine.store.updateTx({ ...engine.store.getTx(takeoverTx.id)!, status: 'dropped', updatedAt: nowMs });
+
     // ---- 7) RED LINE #4: security halt (e.g. vaultEmergencyPause) -> Keeper MUST NOT sign! ----
     engine.store.updateTx({ ...splitDeloopTx, status: 'dropped', updatedAt: nowMs });
     builderCalls.length = 0;
@@ -15591,5 +15617,37 @@ test('R3 动态折价阶梯入场：渐进负债解锁、休市双口径防震�
       await engine.drain();
       rmSync(dir, { recursive: true, force: true });
     }
+  }
+});
+
+test('开仓后利率上限：高息退出线 × 0.9 以上不再开仓，避免开仓后下一块即被高息退出', async () => {
+  const dir = tempDir('apyx-fl-post-open-apy-');
+  const nowMs = 1_800_000_000_000;
+  const chain = defaultMockChain();
+  let snap = makeSnapshot({ now: nowMs, cappedCr: 0.99, apxBuy: 0.88, morphoBorrowApy: 0.28 });
+  const engine = new ApyxFlashLoopEngine({
+    dataDir: dir,
+    getMonitorSnapshot: () => snap,
+    createRpcClient: () => makeFakeRpc(chain),
+    now: () => nowMs,
+    sleep: async () => undefined,
+    log: () => undefined,
+  });
+  try {
+    await engine.saveConfig({
+      requestId: 'f0a00000-0000-4000-8000-000000000001',
+      expectedRevision: 1,
+      config: { ...DEFAULT_FLASH_LOOP_CONFIG, maxMorphoBorrowApyPct: 30, exitMaxBorrowApyPct: 30 },
+    }, 'sess-post-open');
+    // 28% 低于开仓前上限 30%，但已高于开仓后上限 30% × 0.9 = 27%
+    const blocked = engine.stateView().blockers;
+    assert.ok(!blocked.some(b => b.includes('超过上限 30%')), '28% 不应触发开仓前利率门禁');
+    assert.ok(blocked.some(b => b.includes('开仓后利率上限') && b.includes('27.00%')), `开仓后利率上限必须进入阻塞项：${blocked.join(' | ')}`);
+
+    snap = makeSnapshot({ now: nowMs, cappedCr: 0.99, apxBuy: 0.88, morphoBorrowApy: 0.20 });
+    assert.ok(!engine.stateView().blockers.some(b => b.includes('开仓后利率上限')), '利率低于上限时不得误报');
+  } finally {
+    await engine.drain();
+    rmSync(dir, { recursive: true, force: true });
   }
 });

@@ -84,6 +84,10 @@ import {
   computeProjectedLtvPct,
   computeSafeRepaySharesFromMinOut,
   estimateAccruedMorphoDebt,
+  estimatePostTradeBorrowApyPct,
+  FLASH_LOOP_POST_OPEN_APY_EXIT_BUFFER_RATIO,
+  flashLoopPostOpenBorrowApyCapPct,
+  maxPostUtilizationBpsForBorrowApyCap,
   planDeLeverageToTargetLtv,
   solveOptimalFlashLoopSize,
   verifyDeLoopPostLtvInvariant,
@@ -101,6 +105,7 @@ import {
 import {
   computeApyUsdHedgeQty,
   computeRealAnchorLtvCapBps,
+  DEFAULT_MAX_POST_UTILIZATION_BPS,
   findFlashLoopMarketById,
   FLASH_LOOP_CONFIG_BOUNDS,
   FLASH_LOOP_CONTRACTS,
@@ -169,6 +174,27 @@ const DEFAULT_MAX_DISCOUNT_PCT = 25;
 const DEFAULT_OFF_HOURS_MAX_SAFE_LTV_PCT = 72;
 const DEFAULT_EXIT_MAX_BORROW_APY_PCT = 60;
 const DEFAULT_CR_DROP_STEP_PCT = 2.0;
+/** 截止块过后再多等的块数，之后该笔在途减险交易不再阻塞新的减险交易（与短重组孤立保护的 deadlineBlock + 2 口径一致）。 */
+const EXPIRED_DEADLINE_BYPASS_MARGIN_BLOCKS = 2;
+
+/**
+ * 开仓后借款利率不得逼近高息退出线：把 exitMaxBorrowApyPct × 0.9 换算成交易后利用率上限，与默认 92% 取小。
+ * 缺少利率或池子总额时不额外收紧，沿用默认利用率上限（开仓前利率门禁仍生效）。
+ */
+function resolvePostOpenUtilizationCap(
+  cfg: Pick<FlashLoopConfig, 'exitMaxBorrowApyPct'>,
+  ctx: { borrowApy: number | null; totalSupplyRaw: bigint | null; totalBorrowRaw: bigint | null },
+): { maxPostUtilizationBps: number; postOpenApyCapPct: number; apyBound: boolean } {
+  const postOpenApyCapPct = flashLoopPostOpenBorrowApyCapPct(cfg.exitMaxBorrowApyPct ?? DEFAULT_EXIT_MAX_BORROW_APY_PCT);
+  if (ctx.borrowApy === null || ctx.totalSupplyRaw === null || ctx.totalBorrowRaw === null || ctx.totalSupplyRaw <= 0n) {
+    return { maxPostUtilizationBps: DEFAULT_MAX_POST_UTILIZATION_BPS, postOpenApyCapPct, apyBound: false };
+  }
+  const apyCapBps = maxPostUtilizationBpsForBorrowApyCap(ctx.borrowApy * 100, ctx.totalSupplyRaw, ctx.totalBorrowRaw, postOpenApyCapPct);
+  if (apyCapBps === null || apyCapBps >= DEFAULT_MAX_POST_UTILIZATION_BPS) {
+    return { maxPostUtilizationBps: DEFAULT_MAX_POST_UTILIZATION_BPS, postOpenApyCapPct, apyBound: false };
+  }
+  return { maxPostUtilizationBps: Math.max(1, apyCapBps), postOpenApyCapPct, apyBound: true };
+}
 const CAPPED_CR_MAX_STALE_MS = 7 * 86_400_000;
 const ORACLE_ASYNC_SKEW_MS = 5 * 60_000;
 const APY_VAULT_RATE_MAX_DRAWDOWN_BPS = 1;
@@ -5441,6 +5467,16 @@ export class ApyxFlashLoopEngine {
         message: `Morpho 借款 APY（${(ctx.borrowApy * 100).toFixed(2)}%）高于上限 ${cfg.maxMorphoBorrowApyPct}%`,
       };
     }
+    if (ctx.borrowApy !== null) {
+      const postOpenApyCapPct = flashLoopPostOpenBorrowApyCapPct(cfg.exitMaxBorrowApyPct ?? DEFAULT_EXIT_MAX_BORROW_APY_PCT);
+      if (ctx.borrowApy * 100 >= postOpenApyCapPct) {
+        return {
+          ok: false,
+          code: 'post_open_borrow_apy_exceeded',
+          message: `Morpho 借款 APY（${(ctx.borrowApy * 100).toFixed(2)}%）已达开仓后利率上限 ${postOpenApyCapPct.toFixed(2)}%（高息退出线 ${cfg.exitMaxBorrowApyPct}% × ${FLASH_LOOP_POST_OPEN_APY_EXIT_BUFFER_RATIO}）`,
+        };
+      }
+    }
     if (this.mode === 'live' && ctx.borrowApy === null) {
       return { ok: false, code: 'morpho_apy_missing', message: '实盘缺少 Morpho 实时借款 APY 数据（fail-closed）' };
     }
@@ -5573,7 +5609,7 @@ export class ApyxFlashLoopEngine {
     expectedSessionId: string | null,
   ): Promise<void> {
     if (this.emergencyDeLoopInFlight) return;
-    if (this.store.listPendingExecTxs(this.mode, this.vaultAddress(), this.operatorAddress()).length > 0) return;
+    if (this.reduceRiskBlockingTxs(this.mode, this.vaultAddress(), this.operatorAddress()).length > 0) return;
     const cfg = this.configState.config;
     const cfgRevAtStart = this.configState.revision;
     const hedgedPositions = this.store.listActivePositions(this.mode).filter(p => p.status === 'hedged');
@@ -6206,7 +6242,13 @@ export class ApyxFlashLoopEngine {
       );
       return;
     }
-    if (this.store.listPendingExecTxs('live', flashLoopVaultAddress(guard.wallet), flashLoopOperatorAddress(guard.wallet)).length > 0) {
+    const keeperBlockers = this.reduceRiskBlockingTxs('live', flashLoopVaultAddress(guard.wallet), flashLoopOperatorAddress(guard.wallet));
+    if (keeperBlockers.length > 0) {
+      const first = keeperBlockers[0]!;
+      sendThrottledAlert(
+        'Apyx 循环贷健康因子告警（在途交易阻塞自动减险）',
+        `${metricSummary}；在途 ${first.kind} 交易 ${first.txHash.slice(0, 12)}（Nonce #${first.nonce}${first.deadlineBlock !== null ? `，截止块 #${first.deadlineBlock}` : ''}）尚未结清，截止块过后自动减险会以同 Nonce 接手；如需立即降险请使用冷钱包执行 ownerRepay/ownerDeLoop。`,
+      );
       return;
     }
 
@@ -6295,6 +6337,8 @@ export class ApyxFlashLoopEngine {
       const maxBribeWeiCap = vs
         ? (vs.maxBribeWei < maxBribeCapFromConfig ? vs.maxBribeWei : maxBribeCapFromConfig)
         : 0n;
+      // 开仓后借款利率须低于高息退出线留出缓冲，否则下一块即被高息退出平仓，形成开平循环。
+      const postOpenUtilCap = resolvePostOpenUtilizationCap(cfg, ctx);
 
       // Phase 1 S3：若具备同块 Curve 池数学参数与 Morpho 供给/借款总额且为自动开仓，优先调用 <1ms Net EV 全局最优 (E*, F*) 求解器
       // P0 #2：美股休市期间将开仓安全 LTV 上限同步收紧至 offHoursOpenMaxSafeLtvPct，防止降杠杆后立即重开回高 LTV
@@ -6432,6 +6476,7 @@ export class ApyxFlashLoopEngine {
             morphoLiquidityBufferPct: cfg.morphoLiquidityBufferPct,
             morphoTotalSupplyLoanRaw: ctx.totalSupplyRaw,
             morphoTotalBorrowLoanRaw: ctx.totalBorrowRaw,
+            maxPostUtilizationBps: postOpenUtilCap.maxPostUtilizationBps,
             currentBorrowApyPct: ctx.borrowApy * 100,
             // P1-13：MEV-Share Backrun 模式下 pending 目标交易尚未上链，预规划折价门槛放宽至 max(0.5, activeMinDiscountPct - 2)，链上仍由抬高的 effectiveMinColOut 守底线
             minDiscountPct: mevShareHint ? Math.max(0.5, attemptPolicy.activeMinDiscountPct - 2) : attemptPolicy.activeMinDiscountPct,
@@ -6497,6 +6542,7 @@ export class ApyxFlashLoopEngine {
             lltvBps: marketMeta.lltvBps,
             maxDiscountPct: manual ? undefined : (cfg.maxDiscountPct ?? DEFAULT_MAX_DISCOUNT_PCT),
             loanDecimals: loanDec,
+            maxPostUtilizationBps: postOpenUtilCap.maxPostUtilizationBps,
             ...(ctx.totalSupplyRaw !== null && ctx.totalBorrowRaw !== null && ctx.totalSupplyRaw > 0n
               ? { morphoTotalSupplyUsdc6: ctx.totalSupplyRaw, morphoTotalBorrowUsdc6: ctx.totalBorrowRaw }
               : {}),
@@ -6693,6 +6739,14 @@ export class ApyxFlashLoopEngine {
           if (!postCheck.discountOk && !mevShareHint) {
             this.lastError = postCheck.reason ?? '报价后实际成交折价偏离安全区间';
             throw new ContractError(409, 'post_quote_discount_rejected', this.lastError);
+          }
+        }
+
+        if (ctx.borrowApy !== null && ctx.totalSupplyRaw !== null && ctx.totalBorrowRaw !== null && ctx.totalSupplyRaw > 0n) {
+          const postOpenApyPct = estimatePostTradeBorrowApyPct(ctx.borrowApy * 100, ctx.totalSupplyRaw, ctx.totalBorrowRaw, candFlashRaw);
+          if (postOpenApyPct > postOpenUtilCap.postOpenApyCapPct) {
+            this.lastError = `开仓后估算借款年化 ${postOpenApyPct.toFixed(2)}% 超过上限 ${postOpenUtilCap.postOpenApyCapPct.toFixed(2)}%（高息退出线 ${cfg.exitMaxBorrowApyPct}% × ${FLASH_LOOP_POST_OPEN_APY_EXIT_BUFFER_RATIO}），拒绝开仓以免下一块被高息退出`;
+            throw new ContractError(409, 'post_open_borrow_apy_exceeded', this.lastError);
           }
         }
 
@@ -7200,7 +7254,7 @@ export class ApyxFlashLoopEngine {
           throw new ContractError(409, 'wallet_mismatch', '检测到实盘仓位或链上抵押，拒绝以观察模式执行平仓，请刷新页面按实盘二次确认');
         }
         const livePs = effectiveMode === 'live' ? ps : null;
-        if (this.store.listPendingExecTxs(effectiveMode, this.vaultAddress(), this.operatorAddress()).length > 0) {
+        if (this.reduceRiskBlockingTxs(effectiveMode, this.vaultAddress(), this.operatorAddress()).length > 0) {
           throw new ContractError(409, 'tx_pending', '已有在途循环贷链上交易尚未结清');
         }
 
@@ -7753,7 +7807,7 @@ export class ApyxFlashLoopEngine {
         if (!liveWallet) return null;
         const vaultAddr = flashLoopVaultAddress(liveWallet);
         const opAddr = flashLoopOperatorAddress(liveWallet);
-        if (this.store.listPendingExecTxs('live', vaultAddr, opAddr).length > 0) return null;
+        if (this.reduceRiskBlockingTxs('live', vaultAddr, opAddr).length > 0) return null;
 
         const oc = this.onchainStatus;
         const vs = oc?.vaultState ?? null;
@@ -7994,12 +8048,31 @@ export class ApyxFlashLoopEngine {
         // ignore
       }
     }
+    // 截止块过期后可能已有同 nonce 的新减险交易接手同一仓位：仍在途或已在链尖确认的其他 deloop 指向的仓位保持 unwinding。
+    const otherDeloops = [...this.store.listPendingExecTxs(), ...this.store.listTipConfirmedTxs()]
+      .filter(other => other.id !== tx.id && other.kind === 'deloop');
     for (const pid of ids) {
       const pos = this.store.getPosition(pid);
-      if (pos && pos.status === 'unwinding') {
+      if (pos && pos.status === 'unwinding' && !otherDeloops.some(other => this.deloopTxTargetsPosition(other, pid))) {
         this.store.updatePosition({ ...pos, status: 'hedged', updatedAt: nowMs });
       }
     }
+  }
+
+  /**
+   * 减险路径的在途阻塞集合：链上截止块已过的非开仓交易（合约 DeadlineExpired 必然回滚）不再阻塞新的减险交易。
+   * 新交易按链上 latest nonce 签名，旧交易未上链时两者同 nonce 互斥，只会有一笔上链；旧记录由既有对账收敛为 dropped/replaced。
+   * 高度只认已核实的 HTTP 区块，并多留 EXPIRED_DEADLINE_BYPASS_MARGIN_BLOCKS 块余量。开仓路径不使用本集合。
+   */
+  private reduceRiskBlockingTxs(mode: FlashLoopMode, vaultAddress: string | null, operatorAddress: string | null): FlashLoopTxRecord[] {
+    const pending = this.store.listPendingExecTxs(mode, vaultAddress, operatorAddress);
+    const verifiedHead = this.lastVerifiedHttpBlock?.blockNumber ?? null;
+    if (verifiedHead === null) return pending;
+    return pending.filter(tx => !(
+      tx.kind !== 'open'
+      && tx.deadlineBlock !== null
+      && verifiedHead > tx.deadlineBlock + EXPIRED_DEADLINE_BYPASS_MARGIN_BLOCKS
+    ));
   }
 
   private clearBundleNullCounter(txId: string): void {
@@ -11822,6 +11895,10 @@ export class ApyxFlashLoopEngine {
             vaultCurrentCollateralApy18: ps ? ps.collateral : this.sumObserveCol18(),
             lltvBps: marketMeta.lltvBps,
             loanDecimals: loanDec,
+            maxPostUtilizationBps: resolvePostOpenUtilizationCap(cfg, ctx).maxPostUtilizationBps,
+            ...(ctx.totalSupplyRaw !== null && ctx.totalBorrowRaw !== null && ctx.totalSupplyRaw > 0n
+              ? { morphoTotalSupplyUsdc6: ctx.totalSupplyRaw, morphoTotalBorrowUsdc6: ctx.totalBorrowRaw }
+              : {}),
             ...(ctx.morphoSingletonLoanBalanceRaw !== null ? { morphoSingletonLoanBalanceRaw: ctx.morphoSingletonLoanBalanceRaw } : {}),
           });
         }
@@ -12496,6 +12573,11 @@ export class ApyxFlashLoopEngine {
 
     if (ctx.borrowApy !== null && ctx.borrowApy * 100 > cfg.maxMorphoBorrowApyPct) {
       blockers.push(`Morpho 借款年化（${(ctx.borrowApy * 100).toFixed(2)}%）超过上限 ${cfg.maxMorphoBorrowApyPct}%`);
+    } else if (ctx.borrowApy !== null) {
+      const postOpenApyCapPct = flashLoopPostOpenBorrowApyCapPct(cfg.exitMaxBorrowApyPct ?? DEFAULT_EXIT_MAX_BORROW_APY_PCT);
+      if (ctx.borrowApy * 100 >= postOpenApyCapPct) {
+        blockers.push(`Morpho 借款年化（${(ctx.borrowApy * 100).toFixed(2)}%）已达开仓后利率上限 ${postOpenApyCapPct.toFixed(2)}%（高息退出线 × ${FLASH_LOOP_POST_OPEN_APY_EXIT_BUFFER_RATIO}）`);
+      }
     }
 
     return blockers;

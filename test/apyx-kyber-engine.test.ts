@@ -1993,3 +1993,126 @@ test('审计 P2：Kyber 硬撤单预检失败与明确拒收统一回退原状�
     try { rmSync(dir, { recursive: true, force: true, maxRetries: 6, retryDelay: 40 }); } catch { /* Windows SQLite lock release */ }
   }
 });
+
+test('P1 回归：2 确认入桶的碎单晋升终局后整桶合仓并对冲，未全部终局时不合仓', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'apyx-kyber-dust-merge-'));
+  try {
+    const store = new ApyxExecStore(join(dir, APYX_EXEC_DB_FILE));
+    const baseOrder = (orderHash: string, salt: string): ApyxKyberOrderRecord => ({
+      orderHash,
+      binanceAccountKey: 'acc-1',
+      mode: 'live',
+      walletMode: 'vault',
+      vaultAddress: VAULT_ADDR,
+      operatorAddress: OP_ADDR,
+      baseAsset: 'apxUSD',
+      side: 'buy',
+      tierIndex: 0,
+      positionId: null,
+      owner: VAULT_ADDR,
+      makerAsset: APYX_CONTRACTS.usdc.toLowerCase(),
+      takerAsset: APYX_CONTRACTS.apxUsd.toLowerCase(),
+      makingAmountRaw: '1000000000',
+      takingAmountRaw: '1100000000000000000000',
+      filledMakingRaw: '0',
+      filledTakingRaw: '0',
+      accountedTakingRaw: '0',
+      feeBps: 10,
+      feeConfig: '0',
+      salt,
+      predicateHex: '0x',
+      orderJson: '{}',
+      limitPriceUsd: 0.9,
+      anchorCrAtCreate: 0.99,
+      entryVaultRate: null,
+      discountPct: 9,
+      expiredAt: 1_900_000_000,
+      protocolNonce: '0',
+      status: 'open',
+      createdAt: 1_800_000_000_000,
+      updatedAt: 1_800_000_000_000,
+      cancelRequestedAt: null,
+      error: null,
+    });
+    const orderA = '0x' + 'a1'.repeat(32);
+    const orderB = '0x' + 'b2'.repeat(32);
+    store.insertKyberOrder(baseOrder(orderA, '11'));
+    store.insertKyberOrder(baseOrder(orderB, '12'));
+    const txA = '0x' + 'a3'.repeat(32);
+    const txB = '0x' + 'b4'.repeat(32);
+    // 两笔碎单都在 2 确认时入桶（预对冲开启时的常态），单笔都低于对冲门槛
+    for (const [orderHash, txHash, block] of [[orderA, txA, 21_600_010], [orderB, txB, 21_600_012]] as const) {
+      const res = store.accumulateKyberDustAndMaybeOpenPosition({
+        orderHash,
+        txHash,
+        logIndex: 1,
+        makingAmountRaw: '4000000',
+        takingAmountRaw: '4400000000000000000',
+        feeAmountRaw: '4000',
+        blockNumber: block,
+        blockHash: '0x' + block.toString(16).padStart(64, '0'),
+        confirmations: 2,
+        updatedAt: 1_800_000_010_000,
+      });
+      assert.equal(res?.position, null);
+    }
+    assert.equal(store.getKyberDust('apxUSD', VAULT_ADDR)?.accumulatedUsdcRaw, '8000000');
+
+    const hedged: string[] = [];
+    const host = {
+      store,
+      hedger: {
+        checkTierHedgeable: (p: { amountUsdc: number }) => ({ ok: p.amountUsdc >= 5 }),
+        hedgePosition: async (positionId: string) => { hedged.push(positionId); return { ok: true }; },
+      },
+      now: () => 1_800_000_020_000,
+      log: () => undefined,
+      getVaultAddress: () => VAULT_ADDR,
+      getBinanceAccountKey: () => 'acc-1',
+    } as unknown as KyberEngineHost;
+    const merge = (new ApyxKyberChannel() as unknown as {
+      mergeFinalizedDustBuckets(h: KyberEngineHost, p: {
+        cfg: ApyxExecConfig; effectiveHedgeRatio: number; strcLivePrice: number | null; strcRules: ApyxStrcRulesView | null; signal: AbortSignal;
+      }): Promise<number>;
+    });
+    const params = {
+      cfg: DEFAULT_APYX_EXEC_CONFIG,
+      effectiveHedgeRatio: 0.75,
+      strcLivePrice: 100,
+      strcRules: STRC_RULES,
+      signal: new AbortController().signal,
+    };
+
+    // 1) 只有一笔终局时不合仓
+    assert.equal(store.promoteKyberProvisionalFill(txA, 1, 1_800_000_015_000), true);
+    assert.equal(await merge.mergeFinalizedDustBuckets(host, params), 0);
+    assert.equal(store.getKyberDust('apxUSD', VAULT_ADDR)?.accumulatedUsdcRaw, '8000000');
+    assert.equal(hedged.length, 0);
+
+    // 2) 缺少 STRC 现价时跳过，桶保持原状
+    assert.equal(store.promoteKyberProvisionalFill(txB, 1, 1_800_000_016_000), true);
+    assert.equal(await merge.mergeFinalizedDustBuckets(host, { ...params, strcLivePrice: null }), 0);
+    assert.equal(store.getKyberDust('apxUSD', VAULT_ADDR)?.accumulatedUsdcRaw, '8000000');
+
+    // 3) 全部终局后整桶合仓、清桶、按终局对冲
+    assert.equal(await merge.mergeFinalizedDustBuckets(host, params), 1);
+    assert.equal(hedged.length, 1);
+    const pos = store.getPosition(hedged[0]!)!;
+    assert.equal(pos.apxQtyRaw, '8800000000000000000');
+    assert.equal(pos.entryUsdcRaw, '8000000');
+    assert.equal(pos.status, 'hedged');
+    assert.equal(store.positionFillState(pos), 'verified', '整仓两种资产须与关联成交一致');
+    assert.equal(store.getKyberFillEvent(txA, 1)?.positionId, pos.id);
+    assert.equal(store.getKyberFillEvent(txB, 1)?.positionId, pos.id);
+    const dust = store.getKyberDust('apxUSD', VAULT_ADDR)!;
+    assert.equal(dust.accumulatedUsdcRaw, '0');
+    assert.equal(dust.accumulatedQtyRaw, '0');
+    assert.equal(dust.accumulatedFeeRaw, '0');
+
+    // 4) 已清桶后重复调用不再开仓
+    assert.equal(await merge.mergeFinalizedDustBuckets(host, params), 0);
+    store.close();
+  } finally {
+    try { rmSync(dir, { recursive: true, force: true, maxRetries: 6, retryDelay: 40 }); } catch { /* Windows SQLite lock release */ }
+  }
+});

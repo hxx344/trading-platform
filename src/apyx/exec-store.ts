@@ -3114,6 +3114,116 @@ export class ApyxExecStore {
     return null;
   }
 
+  private buildKyberDustPosition(order: ApyxKyberOrderRecord, p: {
+    positionId: string;
+    hedgeRatio: number;
+    totalQty: bigint;
+    totalUsdc: bigint;
+    sourceTxHash: string;
+    sourceLogIndex: number;
+    status: 'provisional_hedging' | 'hedging';
+    updatedAt: number;
+  }): ApyxPositionRecord {
+    const baseDecimals = order.baseAsset === 'apyUSD' ? APYX_DECIMALS.apyUsd : APYX_DECIMALS.apxUsd;
+    const baseNum = scaleBigInt(p.totalQty, baseDecimals, 6);
+    const usdcNum = scaleBigInt(p.totalUsdc, APYX_DECIMALS.usdc, 6);
+    const avgPrice = baseNum > 0 ? Math.round((usdcNum / baseNum) * 1e6) / 1e6 : order.limitPriceUsd;
+    return {
+      id: p.positionId,
+      mode: order.mode,
+      walletMode: order.walletMode,
+      vaultAddress: order.vaultAddress,
+      tradingAddress: order.owner,
+      binanceAccountKey: order.binanceAccountKey,
+      venue: 'kyber',
+      baseAsset: order.baseAsset,
+      entryVaultRate: order.entryVaultRate,
+      kyberOrderHash: order.orderHash.toLowerCase(),
+      sourceFillTxHash: p.sourceTxHash,
+      sourceFillLogIndex: p.sourceLogIndex,
+      status: p.status,
+      apxQtyRaw: p.totalQty.toString(),
+      apxSoldRaw: '0',
+      entryUsdcRaw: p.totalUsdc.toString(),
+      exitUsdcRaw: '0',
+      entryAvgPriceUsd: avgPrice,
+      exitAvgPriceUsd: null,
+      anchorCrAtEntry: order.anchorCrAtCreate,
+      hedgeRatio: p.hedgeRatio,
+      targetStrcQty: '0',
+      hedgedStrcQty: '0',
+      unwoundStrcQty: '0',
+      hedgeAvgPrice: null,
+      unwindAvgPrice: null,
+      hedgeFeeUsd: 0,
+      realizedPnlUsd: null,
+      openedAt: p.updatedAt,
+      closedAt: null,
+      updatedAt: p.updatedAt,
+      attentionReason: null,
+    };
+  }
+
+  /** 碎单桶的当前汇总与最新一笔成员所属订单；桶为空或成员无法定位时返回 null。 */
+  kyberDustBucketAnchor(baseAsset: ApyxBaseAsset, owner: string): { dust: ApyxKyberDustRecord; order: ApyxKyberOrderRecord } | null {
+    const dust = this.getKyberDust(baseAsset, owner);
+    if (!dust || BigInt(dust.accumulatedQtyRaw) <= 0n || BigInt(dust.accumulatedUsdcRaw) <= 0n) return null;
+    const row = this.db.prepare(`SELECT f.order_hash FROM apyx_kyber_fill_events f JOIN apyx_kyber_orders o ON o.order_hash = f.order_hash
+      WHERE o.owner = ? AND f.base_asset = ? AND f.position_id IS NULL AND f.state IN ('dust_accumulated', 'finalized')
+      ORDER BY f.rowid DESC LIMIT 1`).get(owner.toLowerCase(), baseAsset) as { order_hash?: unknown } | undefined;
+    const order = row?.order_hash ? this.getKyberOrder(String(row.order_hash)) : null;
+    return order ? { dust, order } : null;
+  }
+
+  /**
+   * 碎单在 2 确认时入桶、之后晋升终局时不会再走入桶合仓判断。本方法在桶内成员全部终局、来源一致且汇总与桶余额一致时，
+   * 按整桶开仓、关联全部成员并清桶；任一条件不满足时不改任何记录。调用方先按桶汇总确认可对冲。
+   */
+  openFinalizedKyberDustBucket(params: {
+    baseAsset: ApyxBaseAsset;
+    owner: string;
+    positionId: string;
+    hedgeRatio: number;
+    updatedAt: number;
+  }): ApyxPositionRecord | null {
+    return this.tx(() => {
+      const anchor = this.kyberDustBucketAnchor(params.baseAsset, params.owner);
+      if (!anchor) return null;
+      const { dust, order } = anchor;
+      const totalQty = BigInt(dust.accumulatedQtyRaw);
+      const totalUsdc = BigInt(dust.accumulatedUsdcRaw);
+      const totalFee = BigInt(dust.accumulatedFeeRaw);
+      const members = this.kyberDustMembers(order, totalQty, totalUsdc, totalFee);
+      if (!members || members.length === 0) return null;
+      if (!members.every(fill => fill.sameSource && fill.state === 'finalized')) return null;
+      const source = members[0]!;
+      const pos = this.buildKyberDustPosition(order, {
+        positionId: params.positionId,
+        hedgeRatio: params.hedgeRatio,
+        totalQty,
+        totalUsdc,
+        sourceTxHash: source.txHash,
+        sourceLogIndex: source.logIndex,
+        status: 'hedging',
+        updatedAt: params.updatedAt,
+      });
+      this.insertPosition(pos);
+      const link = this.db.prepare(`UPDATE apyx_kyber_fill_events SET position_id = ?, updated_at = ?
+        WHERE tx_hash = ? AND log_index = ? AND position_id IS NULL AND state = 'finalized'`);
+      for (const fill of members) {
+        if (link.run(pos.id, params.updatedAt, fill.txHash, fill.logIndex).changes !== 1) {
+          throw new Error('Kyber 碎单桶成员关联失败，放弃合仓');
+        }
+      }
+      this.db.prepare(`
+        UPDATE apyx_kyber_dust_buffer
+        SET accumulated_qty_raw = '0', accumulated_usdc_raw = '0', accumulated_fee_raw = '0', updated_at = ?
+        WHERE base_asset = ? AND wallet_address = ?
+      `).run(params.updatedAt, dust.baseAsset, dust.walletAddress);
+      return pos;
+    });
+  }
+
   /** 同一事务登记碎单。达到门槛且能核实桶内所有来源时，关联这些成交，开仓并清桶。 */
   accumulateKyberDustAndMaybeOpenPosition(params: {
     orderHash: string;
@@ -3162,44 +3272,16 @@ export class ApyxExecStore {
       let openedPos: ApyxPositionRecord | null = null;
       const members = params.openPosition ? this.kyberDustMembers(order, totalQty, totalUsdc, totalFee) : null;
       if (params.openPosition && members && members.every(fill => fill.sameSource)) {
-        const baseDecimals = order.baseAsset === 'apyUSD' ? APYX_DECIMALS.apyUsd : APYX_DECIMALS.apxUsd;
-        const baseNum = scaleBigInt(totalQty, baseDecimals, 6);
-        const usdcNum = scaleBigInt(totalUsdc, APYX_DECIMALS.usdc, 6);
-        const avgPrice = baseNum > 0 ? Math.round((usdcNum / baseNum) * 1e6) / 1e6 : order.limitPriceUsd;
-        openedPos = {
-          id: params.openPosition.positionId,
-          mode: order.mode,
-          walletMode: order.walletMode,
-          vaultAddress: order.vaultAddress,
-          tradingAddress: order.owner,
-          binanceAccountKey: order.binanceAccountKey,
-          venue: 'kyber',
-          baseAsset: order.baseAsset,
-          entryVaultRate: order.entryVaultRate,
-          kyberOrderHash: orderHashNorm,
-          sourceFillTxHash: txHashNorm,
-          sourceFillLogIndex: params.logIndex,
-          status: members.some(fill => fill.state !== 'finalized') ? 'provisional_hedging' : 'hedging',
-          apxQtyRaw: totalQty.toString(),
-          apxSoldRaw: '0',
-          entryUsdcRaw: totalUsdc.toString(),
-          exitUsdcRaw: '0',
-          entryAvgPriceUsd: avgPrice,
-          exitAvgPriceUsd: null,
-          anchorCrAtEntry: order.anchorCrAtCreate,
+        openedPos = this.buildKyberDustPosition(order, {
+          positionId: params.openPosition.positionId,
           hedgeRatio: params.openPosition.hedgeRatio,
-          targetStrcQty: '0',
-          hedgedStrcQty: '0',
-          unwoundStrcQty: '0',
-          hedgeAvgPrice: null,
-          unwindAvgPrice: null,
-          hedgeFeeUsd: 0,
-          realizedPnlUsd: null,
-          openedAt: params.updatedAt,
-          closedAt: null,
+          totalQty,
+          totalUsdc,
+          sourceTxHash: txHashNorm,
+          sourceLogIndex: params.logIndex,
+          status: members.some(fill => fill.state !== 'finalized') ? 'provisional_hedging' : 'hedging',
           updatedAt: params.updatedAt,
-          attentionReason: null,
-        };
+        });
         this.insertPosition(openedPos);
         const link = this.db.prepare(`UPDATE apyx_kyber_fill_events SET position_id = ?, state = ?, updated_at = ?
           WHERE tx_hash = ? AND log_index = ? AND position_id IS NULL`);

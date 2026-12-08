@@ -818,6 +818,10 @@ export class ApyxKyberChannel {
         host.store.updateKyberOrder({ ...order, status: 'expired', updatedAt: nowMs, error: null });
       }
     }
+    // 碎单在 2 确认时入桶，晋升终局后不会再经过入桶时的合仓判断：每拍对成员已全部终局的碎单桶重新判断合仓并对冲。
+    await this.mergeFinalizedDustBuckets(host, { cfg, effectiveHedgeRatio, strcLivePrice, strcRules, signal });
+    if (signal.aborted) return { filledCount: 0, dustCancelTriggered: false };
+
     const activeOrders = host.store.listActiveKyberOrders('live');
     const provisionalFills = host.store.listProvisionalKyberFillEvents();
     if (activeOrders.length === 0 && provisionalFills.length === 0) {
@@ -1267,6 +1271,58 @@ export class ApyxKyberChannel {
     if (expiredOrders.length > expiryBatchSize) saveCursor();
 
     return { filledCount, dustCancelTriggered };
+  }
+
+  /**
+   * 成员全部终局、来源一致且汇总达到 Binance 对冲门槛的碎单桶整桶开仓并按终局对冲。
+   * 缺少 STRC 规则或现价时跳过，桶保持原状等待下一拍；开仓与清桶在同一事务内完成。
+   */
+  private async mergeFinalizedDustBuckets(
+    host: KyberEngineHost,
+    params: {
+      cfg: ApyxExecConfig;
+      effectiveHedgeRatio: number;
+      strcLivePrice: number | null;
+      strcRules: ApyxStrcRulesView | null;
+      signal: AbortSignal;
+    },
+  ): Promise<number> {
+    const { cfg, effectiveHedgeRatio, strcLivePrice, strcRules, signal } = params;
+    if (!strcRules || strcLivePrice === null || !(strcLivePrice > 0)) return 0;
+    let opened = 0;
+    for (const dust of host.store.listKyberDust()) {
+      if (signal.aborted) break;
+      const anchor = host.store.kyberDustBucketAnchor(dust.baseAsset, dust.walletAddress);
+      if (!anchor) continue;
+      const qtyRaw = BigInt(anchor.dust.accumulatedQtyRaw);
+      const usdcRaw = BigInt(anchor.dust.accumulatedUsdcRaw);
+      const combinedUsdc = scaleBigInt(usdcRaw, APYX_DECIMALS.usdc, 4);
+      const combinedBase = scaleBigInt(qtyRaw, baseTokenDecimalsFor(anchor.order.baseAsset), 6);
+      const avgPrice = combinedBase > 0 ? scaleBigInt(usdcRaw, APYX_DECIMALS.usdc, 6) / combinedBase : anchor.order.limitPriceUsd;
+      const chk = host.hedger.checkTierHedgeable({
+        baseAsset: anchor.order.baseAsset,
+        apyVaultRate: anchor.order.entryVaultRate,
+        amountUsdc: combinedUsdc,
+        limitPriceUsd: avgPrice,
+        anchorCr: anchor.order.anchorCrAtCreate,
+        hedgeRatio: effectiveHedgeRatio,
+        strcRefPrice: strcLivePrice.toFixed(4),
+        rules: strcRules,
+      });
+      if (!chk.ok) continue;
+      const position = host.store.openFinalizedKyberDustBucket({
+        baseAsset: dust.baseAsset,
+        owner: dust.walletAddress,
+        positionId: `kyb-dust-${randomUUID().slice(0, 12)}`,
+        hedgeRatio: effectiveHedgeRatio,
+        updatedAt: host.now(),
+      });
+      if (!position) continue;
+      opened += 1;
+      host.log(`Kyber 碎单桶成员已全部终局，合仓 ${position.id}（${combinedUsdc.toFixed(2)} USDC）并发起 STRC 对冲`);
+      await this.hedgeFill(host, cfg, signal, position.id, { txHash: position.sourceFillTxHash ?? '', logIndex: position.sourceFillLogIndex ?? 0 }, false);
+    }
+    return opened;
   }
 
   private async hedgeFill(host: KyberEngineHost, cfg: ApyxExecConfig, signal: AbortSignal, positionId: string,

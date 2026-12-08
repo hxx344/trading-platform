@@ -1235,6 +1235,47 @@ export function estimatePostTradeBorrowApyPct(
   return currentBorrowApyPct * (cPost / c0);
 }
 
+/**
+ * 开仓后借款利率相对高息退出线保留的比例缓冲：开仓后的估算利率须不高于 exitMaxBorrowApyPct × 0.9，
+ * 避免本笔借款把利用率推过 IRM 拐点后，下一块即被高息退出平仓、冷却后再开的循环。
+ */
+export const FLASH_LOOP_POST_OPEN_APY_EXIT_BUFFER_RATIO = 0.9;
+
+export function flashLoopPostOpenBorrowApyCapPct(exitMaxBorrowApyPct: number): number {
+  return exitMaxBorrowApyPct * FLASH_LOOP_POST_OPEN_APY_EXIT_BUFFER_RATIO;
+}
+
+/**
+ * 反解 Morpho AdaptiveCurveIRM 曲线：返回使 estimatePostTradeBorrowApyPct 不超过 capPct 的最高交易后利用率（bps，向下取整）。
+ * 当前利率已不低于上限时返回当前利用率（向下取整），即不允许再新增借款。曲线参数缺失时返回 null（调用方不额外收紧）。
+ */
+export function maxPostUtilizationBpsForBorrowApyCap(
+  currentBorrowApyPct: number,
+  totalSupplyRaw: bigint,
+  totalBorrowRaw: bigint,
+  capPct: number,
+): number | null {
+  if (!Number.isFinite(currentBorrowApyPct) || currentBorrowApyPct <= 0) return null;
+  if (!Number.isFinite(capPct) || capPct <= 0) return 0;
+  if (totalSupplyRaw <= 0n || totalBorrowRaw < 0n) return 0;
+  const u0 = Math.max(0, Math.min(1, Number((totalBorrowRaw * 1_000_000n) / totalSupplyRaw) / 1_000_000));
+  const u0FloorBps = Math.floor(u0 * 10_000);
+  if (currentBorrowApyPct >= capPct) return u0FloorBps;
+  const c0 = morphoIrmCurveMultiplier(u0);
+  if (c0 <= 0) return u0FloorBps;
+  const targetMult = c0 * (capPct / currentBorrowApyPct);
+  let uMax: number;
+  if (targetMult <= 1) {
+    const err = (targetMult - 1) / (1 - 1 / MORPHO_IRM_CURVE_STEEPNESS);
+    uMax = MORPHO_IRM_TARGET_UTILIZATION * (1 + err);
+  } else {
+    const err = (targetMult - 1) / (MORPHO_IRM_CURVE_STEEPNESS - 1);
+    uMax = MORPHO_IRM_TARGET_UTILIZATION + err * (1 - MORPHO_IRM_TARGET_UTILIZATION);
+  }
+  const capBps = Math.floor(Math.max(0, Math.min(1, uMax)) * 10_000);
+  return Math.max(u0FloorBps, Math.min(10_000, capBps));
+}
+
 // ============================================================================
 // 3. 报价后 LTV 与折价二次校核（S3：防大单 MarginalLtvExceeded 模拟回滚）
 // ============================================================================

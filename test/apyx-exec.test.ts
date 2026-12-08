@@ -2360,7 +2360,7 @@ test('CoW 普通归档等待原卖单的最终证据，迟到收款按原仓认�
 });
 
 test('异常原卖单仅凭覆盖到期的最终零成交解除归档阻断，保留独立风险和已记资金', async t => {
-  for (const scenario of ['原仓结清', '独立异常', '残留预平证据', 'EOA 作废'] as const) await t.test(scenario, async () => {
+  for (const scenario of ['原仓结清', '独立异常', '残留预平证据', 'EOA 作废', '撤单中证实零成交', '撤单中残留预平证据'] as const) await t.test(scenario, async () => {
     const dir = mkdtempSync(join(tmpdir(), 'apyx-attention-zero-sale-'));
     let now = 1_800_000_000_000, finalizedSec = now / 1000;
     const validTo = finalizedSec + 60, pos = heldApxPosition('zero-sale', now);
@@ -2376,33 +2376,36 @@ test('异常原卖单仅凭覆盖到期的最终零成交解除归档阻断，�
       recordProvenBuy(engine, pos.id, now);
       recordClaimedOrder(engine, pos.id, now, true, sold, 200_000_000n);
       const disputed = historicalCowOrder(TEST_ADDR, validTo, sold, 210_000_000n, true);
+      const tracking = scenario.startsWith('撤单中');
+      const residual = scenario.endsWith('残留预平证据');
       engine.store.insertCowOrder({ orderUid: disputed.uid, owner: TEST_ADDR, mode: 'live', side: 'sell_apx', tierIndex: null, positionId: pos.id,
         binanceAccountKey: TEST_BINANCE_KEY, sellToken: disputed.sellToken, buyToken: disputed.buyToken, sellAmountRaw: disputed.sellAmount,
         buyAmountRaw: disputed.buyAmount, executedSellRaw: '0', executedBuyRaw: '0', accountedApxRaw: '0', limitPriceUsd: 0.84, anchorCrAtCreate: 0.99,
-        discountPct: null, validTo, status: 'attention', createdAt: now, updatedAt: now, cancelRequestedAt: null, error: '旧订单簿曾报告成交' });
-      if (scenario === '残留预平证据') engine.store.db.prepare("UPDATE apyx_cow_orders SET provisional_sell_raw = '1' WHERE order_uid = ?").run(disputed.uid);
+        discountPct: null, validTo, status: tracking ? 'canceling' : 'attention', createdAt: now, updatedAt: now, cancelRequestedAt: null, error: '旧订单簿曾报告成交' });
+      if (residual) engine.store.db.prepare("UPDATE apyx_cow_orders SET provisional_sell_raw = '1' WHERE order_uid = ?").run(disputed.uid);
       if (scenario === 'EOA 作废') rpc.filledAmounts.set(disputed.uid, (1n << 256n) - 1n);
       fillCowReport(disputed);
-      cow.orders.set(disputed.uid, disputed);
+      if (!tracking) cow.orders.set(disputed.uid, disputed);
       await engine.unwindPosition({ requestId: 'close', positionId: pos.id, forceCloseShortOnly: true }, 's1');
       if (scenario === '独立异常') engine.store.updatePosition({ ...engine.store.getPosition(pos.id)!, attentionReason: '另有链上转账待核' });
       await engine.tick();
-      assert.equal(engine.store.getCowOrder(disputed.uid)?.status, 'attention');
+      assert.equal(engine.store.getCowOrder(disputed.uid)?.status, tracking ? 'canceling' : 'attention');
       now += 180_000;
       await engine.tick();
-      assert.equal(engine.store.getCowOrder(disputed.uid)?.status, 'attention', '本地宽限已过，最终链尚未覆盖有效期');
+      assert.equal(engine.store.getCowOrder(disputed.uid)?.status, tracking ? 'canceling' : 'attention', '本地宽限已过，最终链尚未覆盖有效期');
       assert.equal(engine.store.getPosition(pos.id)?.realizedPnlUsd, null);
       now += 31_000;
       finalizedSec = now / 1000;
       await engine.tick();
       const after = engine.store.getPosition(pos.id)!;
-      if (scenario === '残留预平证据' || scenario === 'EOA 作废') {
-        assert.equal(engine.store.getCowOrder(disputed.uid)?.status, 'attention');
+      if (residual || scenario === 'EOA 作废') {
+        assert.equal(engine.store.getCowOrder(disputed.uid)?.status, tracking ? 'canceling' : 'attention');
+        assert.equal(engine.store.hasUnsettledExitOrder(after), true);
         assert.equal(after.realizedPnlUsd, null);
       } else {
         assert.equal(engine.store.getCowOrder(disputed.uid)?.status, 'expired');
         assert.equal(engine.store.hasUnsettledExitOrder(after), false);
-        assert.equal(after.status, scenario === '原仓结清' ? 'closed' : 'attention');
+        assert.equal(after.status, scenario === '独立异常' ? 'attention' : 'closed');
         if (scenario === '独立异常') assert.equal(after.attentionReason, '另有链上转账待核');
         assert.equal(after.realizedPnlUsd, -25);
         assert.equal(engine.store.sumTodayRealizedPnl(now, 'live'), -25);

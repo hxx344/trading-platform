@@ -1954,7 +1954,9 @@ export class ApyxExecStore {
 
   archiveUnfilledExitForAttention(uid: string, proof: CowFinalizedFill, now: number): string | null {
     return this.tx(() => {
-      const row = this.db.prepare("SELECT * FROM apyx_cow_orders WHERE order_uid = ? AND status = 'attention' AND finalized_proof_version IS NOT 1").get(uid);
+      const row = this.db.prepare(`SELECT * FROM apyx_cow_orders WHERE order_uid = ?
+        AND (status IN ('prepared','open','canceling','unknown','attention','expired','canceled')
+          OR (status = 'rejected' AND archive_origin IS NOT NULL)) AND finalized_proof_version IS NOT 1`).get(uid);
       if (!row || proof.orderUid !== uid) return null;
       const order = this.mapCowOrder(row);
       const expired = proof.amount === 0n && proof.coversExpiry && now >= (order.validTo + COW_EXPIRE_CHAIN_GRACE_SEC) * 1000;

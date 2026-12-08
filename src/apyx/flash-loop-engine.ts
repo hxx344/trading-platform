@@ -965,6 +965,10 @@ function cumulativeUnwindForCollateral(pos: FlashLoopPositionRecord, closed: big
   return fromUnits(opened - opened * (collateral - closed) / collateral);
 }
 
+function saleUnwindTarget(pos: FlashLoopPositionRecord): string {
+  return `${pos.id}:${pos.closedCollateralApyRaw}/${pos.collateralApyRaw}`;
+}
+
 function unverifiedTip(tx: FlashLoopTxRecord): boolean {
   if (!needsLoopSettlement(tx)) return false;
   let ctx: { receiptEvidenceVersion?: number; collateralSpentRaw?: string | null; pendingReceipt?: unknown } | null;
@@ -1429,8 +1433,9 @@ export class FlashLoopStrcHedger {
     reason: string,
     error: unknown,
     fallbackRemaining: string,
+    pendingSale = false,
   ): FlashLoopHedgeOutcome {
-    if (error instanceof ApyxPeerOrderPendingError) {
+    if (error instanceof ApyxPeerOrderPendingError || pendingSale && isTransientBinanceReadError(error)) {
       return { ok: false, retryable: true, filledQty: '0', avgPrice: null, remainingQty: fallbackRemaining, attentionReason: null };
     }
     // P2：链上开仓确认后的单次瞬时 Binance 只读失败，保留 hedging 状态待下一拍自动恢复，仅超有界次数后才升格人工 + 熔断
@@ -1601,7 +1606,7 @@ export class FlashLoopStrcHedger {
   /** 同一减仓目标可由回执和恢复同时排队。先核对原单，再只消费尚未成交的差额。 */
   unwindTo(
     positionId: string, cumulativeQty: string, config: FlashLoopConfig, signal: AbortSignal,
-    fallbackStrcPrice?: number | null, urgent = true, manual = false, verifiedSale?: () => boolean,
+    fallbackStrcPrice?: number | null, urgent = true, manual = false, sale?: { attemptsKey: string; verified: () => boolean },
   ): Promise<FlashLoopHedgeOutcome> {
     return this.enqueue(async () => {
       const prior = this.store.getPosition(positionId);
@@ -1620,7 +1625,7 @@ export class FlashLoopStrcHedger {
       const pos = this.store.getPosition(positionId);
       const remaining = pos ? sub(min(cumulativeQty, pos.hedgeQty), pos.unwoundHedgeQty) : '0';
       if (pos && cmp(remaining, '0') <= 0) return { ok: true, filledQty: '0', avgPrice: null, remainingQty: '0', attentionReason: null };
-      return this.runLeg({ positionId, role: 'unwind', targetQtyOverride: remaining, config, signal, fallbackStrcPrice, urgent, manual, verifiedSale });
+      return this.runLeg({ positionId, role: 'unwind', targetQtyOverride: remaining, config, signal, fallbackStrcPrice, urgent, manual, sale });
     });
   }
 
@@ -1731,7 +1736,7 @@ export class FlashLoopStrcHedger {
     fallbackStrcPrice?: number | null;
     urgent: boolean;
     manual?: boolean;
-    verifiedSale?: () => boolean;
+    sale?: { attemptsKey: string; verified: () => boolean };
   }): Promise<FlashLoopHedgeOutcome> {
     const { positionId, role, targetQtyOverride, config, signal, fallbackStrcPrice, urgent } = params;
     const pos = this.store.getPosition(positionId);
@@ -1820,7 +1825,7 @@ export class FlashLoopStrcHedger {
         return { ok: false, filledQty: '0', avgPrice: null, remainingQty: targetQtyOverride ?? '0', attentionReason: null };
       }
       const reason = `Binance 发单前账户与仓位核验未通过：${sanitizeFlashLoopError(error)}`;
-      return this.handlePreflightFailure(positionId, pos, role, reason, error, targetQtyOverride ?? '0');
+      return this.handlePreflightFailure(positionId, pos, role, reason, error, targetQtyOverride ?? '0', !!params.sale);
     }
     if (signal.aborted) {
       return { ok: false, filledQty: '0', avgPrice: null, remainingQty: targetQtyOverride ?? '0', attentionReason: null };
@@ -1834,7 +1839,7 @@ export class FlashLoopStrcHedger {
         return { ok: false, filledQty: '0', avgPrice: null, remainingQty: targetQtyOverride ?? '0', attentionReason: null };
       }
       const reason = `读取 Binance STRCUSDT 规则失败：${sanitizeFlashLoopError(error)}`;
-      return this.handlePreflightFailure(positionId, pos, role, reason, error, targetQtyOverride ?? '0');
+      return this.handlePreflightFailure(positionId, pos, role, reason, error, targetQtyOverride ?? '0', !!params.sale);
     }
     if (signal.aborted) {
       return { ok: false, filledQty: '0', avgPrice: null, remainingQty: targetQtyOverride ?? '0', attentionReason: null };
@@ -1848,7 +1853,7 @@ export class FlashLoopStrcHedger {
         return { ok: false, filledQty: '0', avgPrice: null, remainingQty: targetQtyOverride ?? '0', attentionReason: null };
       }
       const reason = `读取新鲜 Binance STRCUSDT 盘口失败：${sanitizeFlashLoopError(error)}`;
-      return this.handlePreflightFailure(positionId, pos, role, reason, error, targetQtyOverride ?? '0');
+      return this.handlePreflightFailure(positionId, pos, role, reason, error, targetQtyOverride ?? '0', !!params.sale);
     }
     if (signal.aborted) {
       return { ok: false, filledQty: '0', avgPrice: null, remainingQty: targetQtyOverride ?? '0', attentionReason: null };
@@ -1939,7 +1944,11 @@ export class FlashLoopStrcHedger {
       : null;
 
     const baseMaxAttempts = role === 'unwind' ? MAX_UNWIND_ATTEMPTS : MAX_HEDGE_ATTEMPTS;
-    const maxAttempts = baseMaxAttempts + (sliceCount > 1 ? sliceCount - 1 : 0);
+    const savedAttempt = params.sale ? this.store.getMeta(params.sale.attemptsKey) : null;
+    const budget = savedAttempt?.match(/^(\d+)\/(\d+)$/);
+    const maxAttempts = budget ? Math.min(Number(budget[2]), baseMaxAttempts + HEDGE_MAX_SLICES - 1)
+      : baseMaxAttempts + (sliceCount > 1 ? sliceCount - 1 : 0);
+    const firstAttempt = savedAttempt === null ? 1 : budget ? Number(budget[1]) + 1 : maxAttempts + 1;
     let remaining = desiredQty;
     let totalFilled = '0';
     let totalAvg: string | null = null;
@@ -1948,7 +1957,7 @@ export class FlashLoopStrcHedger {
     let adlReason: string | null = preCheck.adlReason;
     let adlClamped = false;
 
-    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    for (let attempt = firstAttempt; attempt <= maxAttempts; attempt++) {
       if (signal.aborted) {
         return { ok: false, filledQty: totalFilled, avgPrice: totalAvg, remainingQty: remaining, attentionReason: null };
       }
@@ -1962,6 +1971,9 @@ export class FlashLoopStrcHedger {
             return { ok: false, filledQty: totalFilled, avgPrice: totalAvg, remainingQty: remaining, attentionReason: null };
           }
           lastError = `重读 Binance STRCUSDT 盘口失败：${sanitizeFlashLoopError(error)}`;
+          if (params.sale && isTransientBinanceReadError(error)) {
+            return { ok: false, retryable: true, filledQty: totalFilled, avgPrice: totalAvg, remainingQty: remaining, attentionReason: null };
+          }
           failedAttempts++;
           if (attempt < maxAttempts) await this.sleep(500, signal);
           if (signal.aborted) {
@@ -1982,7 +1994,7 @@ export class FlashLoopStrcHedger {
               return { ok: false, filledQty: totalFilled, avgPrice: totalAvg, remainingQty: remaining, attentionReason: null };
             }
             const reason = `Binance 减险平空第 ${attempt} 轮复验未通过：${sanitizeFlashLoopError(error)}`;
-            if (error instanceof ApyxPeerOrderPendingError) {
+            if (error instanceof ApyxPeerOrderPendingError || params.sale && isTransientBinanceReadError(error)) {
               return { ok: false, retryable: true, filledQty: totalFilled, avgPrice: totalAvg, remainingQty: remaining, attentionReason: null };
             }
             this.escalateAttention(positionId, reason);
@@ -2133,11 +2145,12 @@ export class FlashLoopStrcHedger {
           beforeSend: () => {
             const current = this.store.getPosition(positionId);
             holdAtSend = current ? this.automaticLegHold(current, role, params.manual) : '循环贷持仓记录不存在';
-            if (params.verifiedSale && !params.verifiedSale()) holdAtSend = '原仓减仓回执或抵押分摊已变，等待核对';
+            if (params.sale && !params.sale.verified()) holdAtSend = '原仓减仓回执或抵押分摊已变，等待核对';
             if (holdAtSend) throw new Error(holdAtSend);
             rec.sentAt = this.now();
             this.store.tx(() => {
               this.store.upsertHedgeInflight(rec);
+              if (params.sale) this.store.setMeta(params.sale.attemptsKey, `${attempt}/${maxAttempts}`);
             });
             persisted = true;
           },
@@ -4065,7 +4078,7 @@ export class ApyxFlashLoopEngine {
   }
 
   private async resumePositionUnwind(pos: FlashLoopPositionRecord, signal: AbortSignal): Promise<void> {
-    if (this.store.getMeta(`late_open_sale:${pos.id}`) !== null) return;
+    if (this.store.getMeta(`late_open_sale:${pos.id}`) !== null || this.store.getMeta(`manual_sale_unwind:${saleUnwindTarget(pos)}`)) return;
     const posCol = BigInt(pos.collateralApyRaw);
     const closedCol = BigInt(pos.closedCollateralApyRaw);
     const remCol = posCol > closedCol ? posCol - closedCol : 0n;
@@ -4161,7 +4174,9 @@ export class ApyxFlashLoopEngine {
       if (!pos.closeTxHash || this.store.getMeta(key) !== null || !rawAmount(pos.closedCollateralApyRaw) || !rawAmount(pos.collateralApyRaw)) continue;
       if (!pendingOpens.has(pos.id) && cmp(cumulativeUnwindForCollateral(pos, BigInt(pos.closedCollateralApyRaw)), pos.unwoundHedgeQty) <= 0) continue;
       const sale = this.provedSale(pos);
-      if (sale) this.store.setMeta(key, sale.key);
+      if (sale) {
+        if (!this.store.getMeta(`manual_sale_unwind:${saleUnwindTarget(pos)}`)) this.store.setMeta(key, sale.key);
+      }
       else if (pos.status === 'unwinding' && this.wallet && this.positionBelongsToMarket(pos, this.vaultAddress()!, this.activeMarketMeta().marketIdLower)) {
         const tx = this.store.getTxByHash(pos.closeTxHash);
         if (tx?.kind === 'deloop' && tx.status === 'confirmed' && tx.finalityState === 'finalized' && !unverifiedTip(tx)) {
@@ -4177,6 +4192,11 @@ export class ApyxFlashLoopEngine {
       const pos = this.store.getPosition(id);
       if (!pos || pos.status === 'closed') continue;
       const key = `late_open_sale:${pos.id}`, saved = this.store.getMeta(key);
+      const targetKey = saleUnwindTarget(pos), manualKey = `manual_sale_unwind:${targetKey}`, attemptsKey = `sale_unwind_attempts:${targetKey}`;
+      if (this.store.getMeta(manualKey)) {
+        if (saved) this.store.setMeta(key, null);
+        continue;
+      }
       if (!saved) {
         if (positionIds && pos.status === 'unwinding') this.finishSaleUnwind(pos);
         continue;
@@ -4184,19 +4204,31 @@ export class ApyxFlashLoopEngine {
       if (this.provedSale(pos)?.key !== saved || this.store.listUnsettledHedges().some(h => h.positionId === pos.id)) continue;
       const verified = () => {
         const fresh = this.store.getPosition(pos.id);
-        return !!fresh && this.store.getMeta(key) === saved && this.provedSale(fresh)?.key === saved;
+        return !!fresh && !this.store.getMeta(manualKey) && this.store.getMeta(key) === saved && this.provedSale(fresh)?.key === saved;
       };
       const target = cumulativeUnwindForCollateral(pos, BigInt(pos.closedCollateralApyRaw));
+      const keepForManual = (reason: string) => this.store.tx(() => {
+        if (!verified()) return;
+        const fresh = this.store.getPosition(id)!;
+        const prior = pos.status === 'attention' ? pos.attentionReason : null;
+        this.store.setMeta(manualKey, JSON.stringify({ txHash: fresh.closeTxHash, target, unwound: fresh.unwoundHedgeQty, reason, at: this.now() }));
+        this.store.setMeta(key, null);
+        this.store.updatePosition({ ...fresh, status: 'attention', attentionReason: prior && !prior.includes(reason) ? `${prior}；${reason}` : prior ?? reason, updatedAt: this.now() });
+      });
       if (cmp(target, pos.unwoundHedgeQty) > 0) {
         const bindingIssue = this.hedger.accountIssue(pos);
         if (bindingIssue) {
           const reason = `平仓后平空账户校验失败：${bindingIssue}`;
-          if (pos.status !== 'attention' || !pos.attentionReason) this.store.updatePosition({ ...pos, status: 'attention', attentionReason: reason, updatedAt: this.now() });
+          keepForManual(reason);
           this.scheduleHalt(reason, 'security');
           continue;
         }
-        const outcome = await this.hedger.unwindTo(pos.id, target, this.configState.config, signal, undefined, urgent, false, verified);
+        const outcome = await this.hedger.unwindTo(pos.id, target, this.configState.config, signal, undefined, urgent, false, { attemptsKey, verified });
         if (!outcome.ok) {
+          if (!signal.aborted && !outcome.retryable && !this.store.listUnsettledHedges().some(h => h.positionId === pos.id)) {
+            keepForManual(outcome.attentionReason ?? '该笔规范撤押的 STRC 平空未完成，须人工核对');
+            continue;
+          }
           const after = this.store.getPosition(pos.id);
           if (pos.status === 'attention' && pos.attentionReason && after?.attentionReason === outcome.attentionReason
             && after.attentionReason && !pos.attentionReason.includes(after.attentionReason)) {
@@ -4207,10 +4239,16 @@ export class ApyxFlashLoopEngine {
       }
       if (!verified()) continue;
       const fresh = this.store.getPosition(pos.id)!;
-      const gap = sub(cumulativeUnwindForCollateral(fresh, BigInt(fresh.closedCollateralApyRaw)), fresh.unwoundHedgeQty);
-      if (cmp(gap, '0') > 0 && cmp(gap, this.hedger.lastRules()?.minQty ?? '0') >= 0
-        || this.store.listUnsettledHedges().some(h => h.positionId === pos.id)) continue;
+      if (this.store.listUnsettledHedges().some(h => h.positionId === pos.id)) continue;
+      const currentTarget = cumulativeUnwindForCollateral(fresh, BigInt(fresh.closedCollateralApyRaw));
+      if (cmp(currentTarget, target) > 0) continue;
+      const gap = sub(currentTarget, fresh.unwoundHedgeQty);
+      if (cmp(gap, '0') > 0) {
+        keepForManual(`规范撤押仍应平 ${gap} STRC，受原账户可平量或 Binance 数量规则限制，须人工核对`);
+        continue;
+      }
       this.store.setMeta(key, null);
+      this.store.setMeta(attemptsKey, null);
       if (fresh.status === 'unwinding') this.finishSaleUnwind(fresh);
     }
   }
@@ -10523,7 +10561,7 @@ export class ApyxFlashLoopEngine {
     if (shortClosed && onchainClosed) {
       const finalPnl = forceShortOnly && pos.mode === 'observe'
         ? Math.round((this.computeHedgePnlUsdc(pos) - pos.hedgeFeeUsdc) * 100) / 100
-        : this.settledPnl(pos, pos.mode === 'observe' ? pos.realizedPnlUsdc ?? 0 : pos.closeTxHash ? this.provedSaleCash(pos) : pos.realizedPnlUsdc);
+        : this.settledPnl(pos, pos.mode === 'observe' ? pos.realizedPnlUsdc ?? 0 : this.provedSaleCash(pos) ?? pos.realizedPnlUsdc);
       const at = this.now();
       this.store.updatePosition({
         ...pos,

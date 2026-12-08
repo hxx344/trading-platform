@@ -2761,17 +2761,16 @@ test('R3 Round-2 [P0-2 / P1-2 / P1-3 / P2-1]: hedge-disabled unwind, attention a
       ...req, remoteId: 'bn-audit-77', status: 'canceled', terminal: true,
       filledQuantity: '3.00', averagePrice: '99.60', updatedAt: nowMs,
     });
+    const sentBeforeRecovery = binanceState.placed.length;
     await engine.recoverOnBoot(new AbortController().signal);
     const settledHedge = engine.store.getHedge('fl-h1-r2-unknown')!;
     assert.equal(settledHedge.status, 'partial');
     assert.equal(settledHedge.filledQty, '3.00');
     assert.equal(settledHedge.avgPrice, '99.60', 'audit avgPrice must be preserved');
     assert.equal(settledHedge.remoteId, 'bn-audit-77', 'audit remoteId must be preserved');
-    await assert.rejects(() => engine.dismissPosition({
-      requestId: 'r2-still-short', positionId: 'pos-r2-attention',
-    }, 'sess-r2-p02'), { code: 'hedge_remaining' });
-    await engine.manualDeLoop({ requestId: 'r2-flatten', positionId: 'pos-r2-attention', confirmWallet: VAULT_ADDR, forceCloseShortOnly: true }, 'sess-r2-p02');
-    assert.equal(Number(binanceState.placed.at(-1)?.quantity), 3);
+    assert.deepEqual(binanceState.placed.slice(sentBeforeRecovery).map(o => [o.side, Number(o.quantity)]), [['buy', 3]]);
+    assert.equal(Number(binanceState.shortQty), 0);
+    assert.equal(engine.store.getPosition('pos-r2-attention')?.attentionReason, '历史对冲待核对');
     await engine.dismissPosition({ requestId: 'r2-archive', positionId: 'pos-r2-attention' }, 'sess-r2-p02');
     assert.equal(engine.store.getPosition('pos-r2-attention')?.status, 'closed');
     assert.equal(engine.store.listUnsettledHedges().length, 0);
@@ -14225,6 +14224,47 @@ test('共享 STRC 的循环贷累计平空、人工归属和旧委托恢复', as
     chain.receipts.set(txHash, { transactionHash: txHash, from: OP_ADDR, to: VAULT_ADDR, blockNumber: '0x' + block.toString(16), blockHash,
       status: '0x1', logs: deloopLogs(withdrawn * 10n ** 18n, assets * 1_000_000n, assets * 1_000_000n, proceeds * 1_000_000n) });
   };
+
+  await t.test('规范退仓的五次终态零成交跨断电共用额度，转人工后两次巡检和重启均不重发', async () => {
+    const dir = tempDir(), state = account('4'), block = 26_572_946, interrupted = new AbortController();
+    let at = now;
+    const chain = defaultMockChain({ blockNumber: block, finalizedBlockNumber: block - 10, blockTimestampSec: now / 1000, collateralApy: 0n, debtUsdc: 0n, borrowShares: 0n });
+    state.now = () => at;
+    state.placeHook = (req, n) => {
+      if (n === 2) interrupted.abort();
+      return report(req, '0', true);
+    };
+    const create = () => new ApyxFlashLoopEngine({ dataDir: dir, getMonitorSnapshot: () => makeSnapshot({ now: at, blockNumber: block }),
+      binance: makeFakeBinance(state), binanceBinding: BINANCE_BINDING, createRpcClient: () => makeFakeRpc(chain),
+      now: () => at, sleep: async () => {}, log: () => {} });
+    let engine = create();
+    try {
+      await engine.setupWallet(BASE_WALLET);
+      engine.store.insertPosition(position('held', '4'));
+      recordSale(engine, chain, ['held'], 100n, 40n, 125n);
+      await engine.recoverOnBoot(interrupted.signal);
+      assert.equal(state.placed.length, 2);
+      await engine.drain();
+      engine = create();
+      await engine.recoverOnBoot(signal);
+      assert.equal(state.placed.length, 5);
+      assert.equal(engine.store.getPosition('held')?.status, 'attention');
+      assert.equal(engine.store.getPosition('held')?.unwoundHedgeQty, '0');
+      for (let i = 0; i < 2; i++) {
+        at += 31_000;
+        await engine.maintenanceTick(signal);
+        assert.equal(state.placed.length, 5);
+      }
+      await engine.drain();
+      engine = create();
+      await engine.recoverOnBoot(signal);
+      assert.equal(state.placed.length, 5);
+      assert.deepEqual(engine.store.listHedgesByPosition('held').map(h => h.attempt), [1, 2, 3, 4, 5]);
+      state.placeHook = undefined;
+      await engine.manualDeLoop({ requestId: 'operator-retry', positionId: 'held', confirmWallet: VAULT_ADDR, forceCloseShortOnly: true }, 'operator');
+      assert.deepEqual(state.placed.slice(5).map(o => [o.side, Number(o.quantity)]), [['buy', 4]]);
+    } finally { await engine.drain(); rmSync(dir, { recursive: true, force: true }); }
+  });
 
   for (const blocker of ['同库', '兄弟'] as const) await t.test(`closeAll 在${blocker}原单终局后按各仓规范售出量恢复`, async () => {
     const dir = tempDir(), state = account(blocker === '兄弟' ? '7' : '4'), block = 26_572_949;

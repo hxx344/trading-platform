@@ -6743,9 +6743,12 @@ export class ApyxExecEngine {
     const invalidated = fill.amount === COW_INVALIDATED_FILLED_AMOUNT;
     // 同一 FOK 可在重组后以不同盈余结算。最终收付由规范 Trade 决定，预确认数量仅用于核对原仓与已有对冲。
     const provisional = isActiveProvisionalFill(current) && current.provisionalSellRaw != null && current.provisionalBuyRaw != null;
-    if (current.status === 'attention') {
+    const zeroOrInvalidated = invalidated || fill.amount === 0n;
+    const exitFromAttention = current.side === 'sell_apx' && current.positionId !== null && current.provisionalState === null
+      && this.store.getPosition(current.positionId)?.status === 'attention';
+    if (current.status === 'attention' || (zeroOrInvalidated && exitFromAttention)) {
       if (!this.isExitForAttention(current) || fill.orderUid !== current.orderUid) return NO_COW_FILL;
-      if (invalidated || fill.amount === 0n) {
+      if (zeroOrInvalidated) {
         const id = this.store.archiveUnfilledExitForAttention(current.orderUid, fill, this.now());
         if (id) this.tryFinalizePosition(id, true);
         return NO_COW_FILL;

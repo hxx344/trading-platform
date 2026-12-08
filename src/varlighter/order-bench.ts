@@ -60,7 +60,7 @@ const MAX_CONSECUTIVE_REJECTED = 3;
 const MAX_ALERTS = 20;
 const ALO_CANCEL_MAX_ATTEMPTS = 3;
 const ALO_CANCEL_RETRY_DELAYS_MS = [200, 500] as const;
-const ALO_STATUS_POLL_DELAYS_MS = [0, 250, 250] as const;
+const ALO_STATUS_POLL_DELAYS_MS = [0, 250, 500] as const;
 const ALO_UNKNOWN_POLL_DELAYS_MS = [0, 250] as const;
 const CHAIN_TS_BACK_SKEW_MS = 5_000;
 const CHAIN_TS_FORWARD_MAX_MS = 60_000;
@@ -860,8 +860,11 @@ export function createOrderBencher(deps: OrderBenchDeps) {
       let extraNote = '';
       let cancelAttempts = 0;
       let cancelAckMs: number | null = null;
-      if (inspect?.kind === 'order' && inspect.working && trader.cancelByCloid && !stopSignal.aborted && !shutdownStop.signal.aborted) {
-        // 挂单返回未知但查单显示仍在挂单中：立即尝试补撤，防止遗留幽灵挂单，同时仍标 unknown 由人工核对。
+      const confirmedNonWorking = inspect?.kind === 'order' && !inspect.working;
+      const wasConfirmedWorking = inspect?.kind === 'order' && inspect.working;
+      if (!confirmedNonWorking && trader.cancelByCloid && !stopSignal.aborted && !shutdownStop.signal.aborted) {
+        // 挂单返回未知且查单未证实已终结（仍在挂单中、索引滞后查无或查单同样失败）：立即发一次幂等减险补撤，防止遗留幽灵挂单，同时仍标 unknown 保留 pending。
+        const prefix = wasConfirmedWorking ? '查单发现挂单在簿' : '查单未确认终态，已发防御性补撤';
         const tEmergCancelStart = monoNow();
         for (let attempt = 0; attempt < ALO_CANCEL_MAX_ATTEMPTS; attempt++) {
           if (attempt > 0 && !(await sleep(ALO_CANCEL_RETRY_DELAYS_MS[attempt - 1]!, shutdownStop.signal))) break;
@@ -872,35 +875,61 @@ export function createOrderBencher(deps: OrderBenchDeps) {
           catch (error) { cRes = { kind: 'unknown', reason: scrub(error instanceof Error ? error.message : String(error)) }; }
           if (cRes.kind === 'canceled') {
             cancelAckMs = Math.max(0, Math.round(monoNow() - tEmergCancelStart));
-            extraNote = '；查单发现挂单在簿，已立即补撤成功';
+            extraNote = `；${prefix}，已立即补撤成功`;
+            if (trader.queryOrderStatus && !stopSignal.aborted && !shutdownStop.signal.aborted) {
+              try {
+                const post = await trader.queryOrderStatus(order, cancelSignal);
+                if (post.kind === 'order') {
+                  inspect = post;
+                  if (post.filledQty > 0) {
+                    return {
+                      probe: buildProbe({
+                        classification: 'filled',
+                        oid: post.oid,
+                        cancelAttempts,
+                        cancelAckMs,
+                        chainStatus: post.status,
+                        status: `挂单未知后补撤核对确认成交 ${post.filledQty}（${post.status}）`,
+                      }),
+                      classification: 'filled',
+                      filledQty: post.filledQty,
+                      errorDetail: String(post.filledQty),
+                    };
+                  }
+                }
+              } catch { /* 保持 unknown */ }
+            }
             break;
           }
           if (cRes.kind === 'rejected' && cRes.rateLimited) {
-            extraNote = `；查单发现挂单在簿，补撤限流（${cRes.note}）`;
+            extraNote = `；${prefix}，补撤限流（${cRes.note}）`;
             continue;
           }
-          extraNote = `；查单发现挂单在簿，补撤未确认（${cRes.kind === 'rejected' ? cRes.note : cRes.reason}）`;
+          extraNote = `；${prefix}，补撤未确认（${cRes.kind === 'rejected' ? cRes.note : cRes.reason}）`;
           if (trader.queryOrderStatus) {
             try {
               const post = await trader.queryOrderStatus(order, cancelSignal);
-              if (post.kind === 'order' && post.filledQty > 0) {
-                return {
-                  probe: buildProbe({
+              if (post.kind === 'order') {
+                inspect = post;
+                if (post.filledQty > 0) {
+                  return {
+                    probe: buildProbe({
+                      classification: 'filled',
+                      oid: post.oid,
+                      cancelAttempts,
+                      chainStatus: post.status,
+                      status: `挂单未知后补撤期间确认成交 ${post.filledQty}（${post.status}）`,
+                    }),
                     classification: 'filled',
-                    oid: post.oid,
-                    cancelAttempts,
-                    chainStatus: post.status,
-                    status: `挂单未知后补撤期间确认成交 ${post.filledQty}（${post.status}）`,
-                  }),
-                  classification: 'filled',
-                  filledQty: post.filledQty,
-                  errorDetail: String(post.filledQty),
-                };
-              }
-              if (post.kind === 'order' && post.terminalCanceled && post.filledQty === 0) {
-                cancelAckMs = Math.max(0, Math.round(monoNow() - tEmergCancelStart));
-                extraNote = `；查单发现挂单在簿，补撤后已确认撤销（${post.status}）`;
-                break;
+                    filledQty: post.filledQty,
+                    errorDetail: String(post.filledQty),
+                  };
+                }
+                if (post.terminalCanceled && post.filledQty === 0) {
+                  cancelAckMs = Math.max(0, Math.round(monoNow() - tEmergCancelStart));
+                  extraNote = `；${prefix}，补撤后已确认撤销（${post.status}）`;
+                  break;
+                }
               }
             } catch { /* 保持 unknown */ }
           }
@@ -1034,8 +1063,9 @@ export function createOrderBencher(deps: OrderBenchDeps) {
       };
     }
 
-    // 撤单已确认：再查 orderStatus 读取链上时间戳并做终态/零成交二次核验。
-    const hasCompleteChain = finalInspect?.kind === 'order' && finalInspect.terminalCanceled && finalInspect.statusChainAt !== null;
+    // 撤单已确认：必须再经 orderStatus 证实终态已撤销且零成交（部分成交后 cancelByCloid 对余量仍会返回 success），同时采集链上时间戳。
+    let lastInspectError: string | null = null;
+    const hasCompleteChain = finalInspect?.kind === 'order' && finalInspect.terminalCanceled && finalInspect.filledQty === 0 && finalInspect.statusChainAt !== null;
     if (!hasCompleteChain && !stopSignal.aborted && !shutdownStop.signal.aborted) {
       for (const delay of ALO_STATUS_POLL_DELAYS_MS) {
         if (delay > 0 && !(await sleep(delay, shutdownStop.signal))) break;
@@ -1050,25 +1080,29 @@ export function createOrderBencher(deps: OrderBenchDeps) {
             break;
           }
           if (ins.terminalCanceled && ins.statusChainAt !== null) break;
+        } else {
+          lastInspectError = ins.reason;
         }
       }
     }
 
-    if (filledQtyFound !== null) {
+    if (filledQtyFound !== null || (finalInspect?.kind === 'order' && finalInspect.filledQty > 0)) {
+      const filledQty = filledQtyFound ?? (finalInspect?.kind === 'order' ? finalInspect.filledQty : 0);
       return {
         probe: buildProbe({
           classification: 'filled',
+          oid: placeRes.oid ?? (finalInspect?.kind === 'order' ? finalInspect.oid : null),
           cancelSendAt,
           cancelAckAt,
           cancelPrepMs,
           cancelAckMs,
           cancelAttempts,
           chainStatus: finalInspect?.kind === 'order' ? finalInspect.status : null,
-          status: `撤单后查单确认意外成交 ${filledQtyFound}`,
+          status: `撤单后查单确认意外成交 ${filledQty}`,
         }),
         classification: 'filled',
-        filledQty: filledQtyFound,
-        errorDetail: String(filledQtyFound),
+        filledQty,
+        errorDetail: String(filledQty),
       };
     }
 
@@ -1076,6 +1110,7 @@ export function createOrderBencher(deps: OrderBenchDeps) {
       return {
         probe: buildProbe({
           classification: 'unknown',
+          oid: placeRes.oid ?? finalInspect.oid,
           cancelSendAt,
           cancelAckAt,
           cancelPrepMs,
@@ -1090,33 +1125,37 @@ export function createOrderBencher(deps: OrderBenchDeps) {
       };
     }
 
-    if (finalInspect?.kind === 'order' && !finalInspect.terminalCanceled && !cancelConfirmedByExplicitSuccess) {
+    // 失败默认拒绝（L054/L093/L212）：必须取得 orderStatus 确凿证明 terminalCanceled && filledQty === 0 才允许判 ok 并从 pending 销账。
+    if (!(finalInspect?.kind === 'order' && finalInspect.terminalCanceled && finalInspect.filledQty === 0)) {
+      const detail = stopSignal.aborted || shutdownStop.signal.aborted
+        ? '撤单回执已收但服务停机跳过终态零成交核验，请核对交易所'
+        : finalInspect?.kind === 'order'
+          ? `查单未确认零成交撤单终态（${finalInspect.status}）`
+          : `撤单回执已收但查单未能证实零成交取消（${lastInspectError ?? '未返回有效订单记录'}）`;
       return {
         probe: buildProbe({
           classification: 'unknown',
+          oid: placeRes.oid ?? (finalInspect?.kind === 'order' ? finalInspect.oid : null),
           cancelSendAt,
           cancelAckAt,
           cancelPrepMs,
           cancelAckMs,
           cancelAttempts,
-          chainStatus: finalInspect.status,
-          status: `查单未确认撤单终态（${finalInspect.status}）`,
+          chainStatus: finalInspect?.kind === 'order' ? finalInspect.status : null,
+          status: detail,
         }),
         classification: 'unknown',
         filledQty: null,
-        errorDetail: `查单未确认撤单终态（${finalInspect.status}）`,
+        errorDetail: detail,
       };
     }
 
-    let placeChainAt: number | null = null;
-    let cancelChainAt: number | null = null;
-    if (finalInspect?.kind === 'order' && finalInspect.terminalCanceled && finalInspect.filledQty === 0) {
-      placeChainAt = validateChainTs(finalInspect.placeChainAt, placeSendAt);
-      const rawCancelChainAt = validateChainTs(finalInspect.statusChainAt, cancelSendAt);
-      if (rawCancelChainAt !== null && (placeChainAt === null || rawCancelChainAt >= placeChainAt)) {
-        cancelChainAt = rawCancelChainAt;
-      }
-    }
+    // 终态零成交已确凿证实；若链上时间戳缺失或越界，仍按 ok 落盘并由 makerCalibration 自动回退 RTT 估算。
+    const placeChainAt = validateChainTs(finalInspect.placeChainAt, placeSendAt);
+    const rawCancelChainAt = validateChainTs(finalInspect.statusChainAt, cancelSendAt);
+    const cancelChainAt = rawCancelChainAt !== null && (placeChainAt === null || rawCancelChainAt >= placeChainAt)
+      ? rawCancelChainAt
+      : null;
     const placeSendToChainMs = placeChainAt !== null && placeSendAt !== null ? Math.round(placeChainAt - placeSendAt) : null;
     const placeChainToAckMs = placeChainAt !== null && placeAckAt !== null ? Math.round(placeAckAt - placeChainAt) : null;
     const cancelSendToChainMs = cancelChainAt !== null && cancelSendAt !== null ? Math.round(cancelChainAt - cancelSendAt) : null;

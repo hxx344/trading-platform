@@ -108,9 +108,9 @@ test('Entropy 双账户的实际成交、资金费、预期返佣和失败状态
     const pending = { clientId, venue: 'entropy', symbol: 'NVDA', accountHash: fingerprint, coin: 'io:NVDA', marketId: 1, qty: 1, limit: 100, sentAt: now, status: 'unknown', filledQty: null };
     persisted.setState(ORDER_BENCH_RUNTIME_KEY, { lastClientId: clientId }, now);
     persisted.setState(ORDER_BENCH_PENDING_KEY, [pending], now);
-    persisted.setState(ORDER_BENCH_HISTORY_KEY, [{ id: 'fixture-run', venue: 'entropy', symbol: 'NVDA', status: 'aborted', summary: {},
+    persisted.setState(ORDER_BENCH_HISTORY_KEY, [{ id: 'fixture-run', venue: 'entropy', symbol: 'NVDA', method: 'far_alo_cancel', status: 'aborted', summary: {},
       error: '第 1 笔测速单结果未知，请按自编号 ' + clientId + ' 核对交易所',
-      probes: [{ seq: 1, clientId, cloid, totalMs: 17, qty: 1, limit: 100, sentAt: now, classification: 'unknown' }] }], now);
+      probes: [{ seq: 1, clientId, cloid, oid, totalMs: 17, qty: 1, limit: 100, sentAt: now, classification: 'unknown' }] }], now);
   } finally { persisted.close(); }
   const account = { entropy: { address: addr }, entropy_scalp: { address: other } };
   const r = await dexReader(t, dir, {
@@ -157,18 +157,20 @@ test('Entropy 双账户的实际成交、资金费、预期返佣和失败状态
   assertMasked(cost, httpCost, [host, cloid, scalpCloid, ...tradeIds, String(oid), String(oid + 1), String(oid + 2)]);
   assert.deepEqual(all, httpCost);
   const benchPath = '/api/varlighter/order-bench';
-  type TokenBench = { history: { error: string; probes: { seq: number; totalMs: number; clientId: string; cloid: string }[] }[];
+  type TokenBench = { history: { error: string; probes: { seq: number; totalMs: number; clientId: string; cloid: string; oid: string }[] }[];
     pending: { status: string; clientId: string; accountHash: string }[]; legacy: { firstClientId: string; lastClientId: string; knownHighWater: string } };
   const sessionBench = await (await r.page(benchPath)).json();
   const httpBench = await (await r.read(benchPath)).json() as TokenBench;
   const bench = await r.tool<TokenBench>('varlighter', { view: 'order_bench' });
-  const markers = [String(clientId), String(clientId - 2), String(clientId - 1), cloid, fingerprint];
+  const markers = [String(clientId), String(clientId - 2), String(clientId - 1), cloid, String(oid), fingerprint];
   assertMasked(sessionBench, httpBench, markers);
   assert.deepEqual(bench, httpBench);
   const probe = bench.history[0]!.probes[0]!, orderAlias = probe.clientId;
   assert.match(orderAlias, /^acct-[a-f0-9]{8}$/);
   assert.deepEqual([probe.seq, probe.totalMs], [1, 17]);
   assert.equal(probe.cloid, orderAlias);
+  assert.match(probe.oid, /^acct-[a-f0-9]{8}$/);
+  assert.notEqual(probe.oid, orderAlias);
   assert.equal(bench.pending[0]!.clientId, orderAlias);
   assert.equal(bench.pending[0]!.status, 'unknown');
   assert.match(bench.pending[0]!.accountHash, /^acct-[a-f0-9]{8}$/);
@@ -177,6 +179,7 @@ test('Entropy 双账户的实际成交、资金费、预期返佣和失败状态
   assert.ok(bench.history[0]!.error.includes(orderAlias));
   const primary = all.fills.find(fill => fill.account === 'entropy' && fill.cloid === orderAlias);
   assert.ok(primary);
+  assert.equal(probe.oid, primary.oid, 'order-bench 探针 oid 与 entropy-cost 成交 oid 应映射为同一别名');
   await t.test('同一场所单的两笔成交只有一笔带客户号，仍能按场所号归单', () => {
     const otherFill = all.fills.find(fill => fill.account === 'entropy' && fill.cloid === null);
     assert.ok(otherFill);

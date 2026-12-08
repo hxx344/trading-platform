@@ -2005,6 +2005,16 @@ test('Entropy ALO 挂单、cancelByCloid 撤单与 queryOrderStatus 链上时间
   assert.equal(r429.kind, 'rejected');
   if (r429.kind === 'rejected') assert.equal(r429.rateLimited, true);
 
+  h.exchange = () => json({ status: 'err', response: 'Too many cumulative requests sent (12000 > 10000)' }, 429);
+  const r429Json = await h.trader.placeAlo!(target, signalFor);
+  assert.equal(r429Json.kind, 'rejected');
+  if (r429Json.kind === 'rejected') assert.equal(r429Json.rateLimited, true);
+
+  h.exchange = () => json({ status: 'err', response: 'Too many cumulative requests sent (12000 > 10000)' }, 200);
+  const r200Limit = await h.trader.placeAlo!(target, signalFor);
+  assert.equal(r200Limit.kind, 'rejected');
+  if (r200Limit.kind === 'rejected') assert.equal(r200Limit.rateLimited, true);
+
   // 3. ALO 意外成交
   h.exchange = () => filled('0.5', '100.2');
   const rFill = await h.trader.placeAlo!(target, signalFor);
@@ -2030,6 +2040,16 @@ test('Entropy ALO 挂单、cancelByCloid 撤单与 queryOrderStatus 链上时间
   const c429 = await h.trader.cancelByCloid!({ market: IO, clientId: 8001 }, signalFor);
   assert.equal(c429.kind, 'rejected');
   if (c429.kind === 'rejected') assert.equal(c429.rateLimited, true);
+
+  h.exchange = () => json({ status: 'err', response: 'Too many cumulative requests sent' }, 429);
+  const c429Json = await h.trader.cancelByCloid!({ market: IO, clientId: 8001 }, signalFor);
+  assert.equal(c429Json.kind, 'rejected');
+  if (c429Json.kind === 'rejected') assert.equal(c429Json.rateLimited, true);
+
+  h.exchange = () => json({ status: 'err', response: 'Rate limit exceeded' }, 200);
+  const c200Limit = await h.trader.cancelByCloid!({ market: IO, clientId: 8001 }, signalFor);
+  assert.equal(c200Limit.kind, 'rejected');
+  if (c200Limit.kind === 'rejected') assert.equal(c200Limit.rateLimited, true);
 
   // 5. queryOrderStatus：返回链上挂单/终态时间戳，识别 open 与身份篡改
   const baseRow = { oid: 901234, coin: 'io:NVDA', cloid: cloidOf(8001), side: 'B', origSz: '0.5', sz: '0.5', timestamp: T0 + 210 };

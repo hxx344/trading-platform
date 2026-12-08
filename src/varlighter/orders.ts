@@ -108,6 +108,8 @@ const RESPONSE_LIMIT = 256 * 1024;
 export const IOC_MISS_TEXT = /could not immediately match/i;
 /** Hyperliquid 系交易所对 Post-Only（ALO）触价即成被拒的回报文字。 */
 export const ALO_REJECT_TEXT = /post\s*only.*would have immediately matched/i;
+/** Hyperliquid 系交易所对请求频率或配额限流的回报文字。 */
+const RATE_LIMIT_TEXT = /too many.*requests|rate\s*limit/i;
 /** 一笔单发出后过这么久就不可能再被执行：Lighter 的交易 10 分钟后过期，在那之前都可能被打包；Entropy 的请求是同步受理的，留一分钟。
  * 上层在这之后读账户、持仓上没有痕迹，才认定没有成交。 */
 export const ORDER_EXPIRY_MS = { entropy: 60_000, xyz: 60_000, lighter: 11 * 60_000, rh: 11 * 60_000 } as const;
@@ -513,8 +515,10 @@ export function createEntropyTrader({ key, dex = 'io', nextNonce, fetchImpl, now
     const body = sent.body;
     if (isRecord(body)) {
       if (body.status === 'err') {
-        const note = `交易所拒绝：${scrub(typeof body.response === 'string' ? body.response : '未说明原因')}`;
-        return { kind: 'rejected', note, ...commonMeta };
+        const rawResp = typeof body.response === 'string' ? body.response : '未说明原因';
+        const rateLimited = sent.httpStatus === 429 || RATE_LIMIT_TEXT.test(rawResp);
+        const note = `交易所拒绝：${scrub(rawResp)}`;
+        return { kind: 'rejected', note, ...(rateLimited ? { rateLimited: true } : {}), ...commonMeta };
       }
       const response = isRecord(body.response) ? body.response : null;
       const data = response && isRecord(response.data) ? response.data : null;
@@ -522,10 +526,12 @@ export function createEntropyTrader({ key, dex = 'io', nextNonce, fetchImpl, now
       if (statuses && statuses.length === 1 && isRecord(statuses[0])) {
         const item = statuses[0];
         if (typeof item.error === 'string') {
+          const rateLimited = sent.httpStatus === 429 || RATE_LIMIT_TEXT.test(item.error);
           return {
             kind: 'rejected',
             note: `未挂入簿：${scrub(item.error)}`,
             aloRejected: ALO_REJECT_TEXT.test(item.error),
+            ...(rateLimited ? { rateLimited: true } : {}),
             ...commonMeta,
           };
         }
@@ -610,8 +616,10 @@ export function createEntropyTrader({ key, dex = 'io', nextNonce, fetchImpl, now
     const body = sent.body;
     if (isRecord(body)) {
       if (body.status === 'err') {
-        const note = `撤单被拒绝：${scrub(typeof body.response === 'string' ? body.response : '未说明原因')}`;
-        return { kind: 'rejected', note, ...commonMeta };
+        const rawResp = typeof body.response === 'string' ? body.response : '未说明原因';
+        const rateLimited = sent.httpStatus === 429 || RATE_LIMIT_TEXT.test(rawResp);
+        const note = `撤单被拒绝：${scrub(rawResp)}`;
+        return { kind: 'rejected', note, ...(rateLimited ? { rateLimited: true } : {}), ...commonMeta };
       }
       const response = isRecord(body.response) ? body.response : null;
       const data = response && isRecord(response.data) ? response.data : null;
@@ -622,7 +630,8 @@ export function createEntropyTrader({ key, dex = 'io', nextNonce, fetchImpl, now
           return { kind: 'canceled', note: '已撤单', ...commonMeta };
         }
         if (isRecord(item) && typeof item.error === 'string') {
-          return { kind: 'rejected', note: `撤单失败：${scrub(item.error)}`, ...commonMeta };
+          const rateLimited = sent.httpStatus === 429 || RATE_LIMIT_TEXT.test(item.error);
+          return { kind: 'rejected', note: `撤单失败：${scrub(item.error)}`, ...(rateLimited ? { rateLimited: true } : {}), ...commonMeta };
         }
       }
     }

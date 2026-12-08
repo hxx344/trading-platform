@@ -176,7 +176,7 @@ describe('varlighter-order-bench', () => {
       remove: () => {},
     };
 
-    const chainBaseByCloid = new Map();
+    const chainBaseByClientId = new Map();
     const engine = createVarLighterEngine({
       store,
       accounts: () => ({ accounts: { entropy: { address }, lighter: { accountIndex: 1001 } }, problem: null }),
@@ -210,20 +210,21 @@ describe('varlighter-order-bench', () => {
       },
       traders: venue => ({
         async place() {
-          return { kind: 'zero', reason: '远价 IOC 未成交', timing: { prepMs: 5, httpMs: 180, totalMs: 185, confirmSource: 'http_response', submitTransport: 'ws' } };
+          return { kind: 'done', filledQty: 0, avgPrice: null, note: '远价 IOC 未成交', prepMs: 5, httpMs: 180, totalMs: 185, confirmSource: 'sync', submitTransport: 'ws' };
+        },
+        async resolve() {
+          return { kind: 'absent', reason: '无未决订单' };
         },
         ...(venue === 'entropy'
           ? {
               async placeAlo(order) {
                 const sendAt = Date.now();
                 const ackAt = sendAt + 260;
-                const cloid = '0x' + order.clientId.toString(16).padStart(32, '0');
-                chainBaseByCloid.set(cloid, { placeSendAt: sendAt, cancelSendAt: null });
+                chainBaseByClientId.set(order.clientId, { placeSendAt: sendAt, cancelSendAt: null });
                 return {
                   kind: 'resting',
                   oid: 900_001,
-                  cloid,
-                  reason: 'ALO 挂单已入簿',
+                  note: '已挂入簿',
                   sendAt,
                   ackAt,
                   prepMs: 6,
@@ -232,14 +233,14 @@ describe('varlighter-order-bench', () => {
                   submitTransport: 'ws',
                 };
               },
-              async cancelByCloid(_order, cloid) {
+              async cancelByCloid(order) {
                 const sendAt = Date.now();
                 const ackAt = sendAt + 210;
-                const rec = chainBaseByCloid.get(cloid);
+                const rec = chainBaseByClientId.get(order.clientId);
                 if (rec) rec.cancelSendAt = sendAt;
                 return {
                   kind: 'canceled',
-                  reason: '已按 cloid 撤单',
+                  note: '已撤单',
                   sendAt,
                   ackAt,
                   prepMs: 5,
@@ -248,18 +249,20 @@ describe('varlighter-order-bench', () => {
                   submitTransport: 'ws',
                 };
               },
-              async queryOrderStatus(_user, cloid) {
-                const rec = chainBaseByCloid.get(cloid);
-                const placeChainAt = rec ? rec.placeSendAt + 170 : Date.now() - 300;
-                const statusChainAt = rec?.cancelSendAt ? rec.cancelSendAt + 140 : Date.now();
+              async queryOrderStatus(order) {
+                const rec = chainBaseByClientId.get(order.clientId);
+                assert.ok(rec && rec.cancelSendAt !== null, `queryOrderStatus 必须收到匹配 clientId=${order.clientId} 的挂撤时间戳`);
                 return {
-                  kind: 'found',
+                  kind: 'order',
                   status: 'canceled',
                   working: false,
                   terminalCanceled: true,
-                  placeChainAt,
-                  statusChainAt,
-                  verifyIdentity: true,
+                  filledQty: 0,
+                  origQty: order.qty,
+                  oid: 900_001,
+                  placeChainAt: rec.placeSendAt + 170,
+                  statusChainAt: rec.cancelSendAt + 140,
+                  note: '查单结果：canceled',
                 };
               },
             }
@@ -319,13 +322,19 @@ describe('varlighter-order-bench', () => {
       await page.getByText(/Buy ALO（Post-Only）挂单.*驻留 100 ms 后按自编号撤单/).first().waitFor();
       await page.getByRole('button', { name: '确认发送探针' }).click();
 
-      // 等待 ALO 测速完成并验证 ALO KPI、4 项模拟盘校准卡片与逐笔列
-      await page.getByText('预测挂单模拟盘延时参数建议').first().waitFor({ timeout: 8_000 });
-      await page.getByText('simPlaceLatencyMs').first().waitFor();
-      await page.getByText('simCancelLatencyMs').first().waitFor();
-      await page.getByText('simFillNotifyMs').first().waitFor();
+      // 等待 ALO 测速完成并验证 ALO KPI、真实链上时间戳校准数值与逐笔拆解列（不走时钟偏移回退）
+      const calCard = page.getByLabel('预测挂单模拟盘延时校准建议');
+      await calCard.waitFor({ timeout: 8_000 });
+      await calCard.getByText('链上时间戳 1 笔').first().waitFor();
+      assert.equal(await calCard.getByText(/检测到时钟偏移/).count(), 0, '真实链上时间戳路径不应触发时钟偏移回退');
+      const calText = await calCard.textContent();
+      assert.match(calText ?? '', /simPlaceLatencyMs\s*170 ms/);
+      assert.match(calText ?? '', /simCancelLatencyMs\s*140 ms/);
+      assert.match(calText ?? '', /simFillNotifyMs\s*90 ms/);
       await page.getByRole('columnheader', { name: '链上挂单（发→链 / 链→回）' }).waitFor();
       await page.getByRole('columnheader', { name: '链上撤单（发→链 / 链→回）' }).waitFor();
+      await page.getByText('170 ms / 90 ms').first().waitFor();
+      await page.getByText('140 ms / 70 ms').first().waitFor();
       await checkBenchLayout(page, 'desktop-1280:alo-completed');
 
       // 点击历史中的旧版 far_ioc 记录，验证无回归恢复 IOC 明细视图

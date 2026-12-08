@@ -115,7 +115,8 @@ export function createRedactor(key: Buffer, seen: (alias: string, original: stri
           ? field.map(item => typeof item === 'string' ? cleanDiagnostic(item) : item)
           : field;
       if ((dex && DEX_CLIENT_NUMBERS.has(fieldKey(name)))
-        || (path === '/api/varlighter/entropy-cost' && container === 'fills' && (name === 'tid' || name === 'oid'))) {
+        || (path === '/api/varlighter/entropy-cost' && container === 'fills' && (name === 'tid' || name === 'oid'))
+        || (path === '/api/varlighter/order-bench' && container === 'probes' && name === 'oid')) {
         out[key] = whole(field, name, path, true);
       } else if (path === '/api/varlighter/accounts' && (container === 'trades' || container === 'funding') && name === 'id' && typeof field === 'string') {
         // accounts.ts uses venue:<exchange id> or venue-f:<exchange id> when an upstream ID exists.

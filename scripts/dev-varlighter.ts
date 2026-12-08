@@ -1469,6 +1469,7 @@ const previewLiveKeys: LiveKeysStore = {
 };
 const createPreviewTraders = (): ((venue: LiveVenue) => VenueTrader) => {
   let seq = 0;
+  const aloTrack = new Map<number, { oid: number; placeSendAt: number; cancelSendAt: number | null }>();
   return venue => ({
     async place(_order, signalFor) {
       const sig = signalFor();
@@ -1497,7 +1498,7 @@ const createPreviewTraders = (): ((venue: LiveVenue) => VenueTrader) => {
       };
     },
     ...(venue === 'entropy' ? {
-      async placeAlo(_order, signalFor) {
+      async placeAlo(order, signalFor) {
         const sig = signalFor();
         if (sig.aborted) return { kind: 'unknown', reason: '测速已停止' };
         const sendAt = Date.now();
@@ -1509,9 +1510,11 @@ const createPreviewTraders = (): ((venue: LiveVenue) => VenueTrader) => {
         });
         if (sig.aborted) return { kind: 'unknown', reason: '测速已停止', sendAt };
         const ackAt = Date.now();
-        return { kind: 'resting', oid: 800000 + seq, note: '已挂入簿', sendAt, ackAt, prepMs, httpMs, totalMs: prepMs + httpMs, submitTransport: 'ws' };
+        const oid = 800000 + seq;
+        aloTrack.set(order.clientId, { oid, placeSendAt: sendAt, cancelSendAt: null });
+        return { kind: 'resting', oid, note: '已挂入簿', sendAt, ackAt, prepMs, httpMs, totalMs: prepMs + httpMs, submitTransport: 'ws' };
       },
-      async cancelByCloid(_order, signalFor) {
+      async cancelByCloid(order, signalFor) {
         const sig = signalFor();
         if (sig.aborted) return { kind: 'unknown', reason: '测速已停止' };
         const sendAt = Date.now();
@@ -1523,10 +1526,15 @@ const createPreviewTraders = (): ((venue: LiveVenue) => VenueTrader) => {
         });
         if (sig.aborted) return { kind: 'unknown', reason: '测速已停止', sendAt };
         const ackAt = Date.now();
+        const tracked = aloTrack.get(order.clientId);
+        if (tracked) tracked.cancelSendAt = sendAt;
         return { kind: 'canceled', note: '已撤单', sendAt, ackAt, prepMs, httpMs, totalMs: prepMs + httpMs, submitTransport: 'ws' };
       },
       async queryOrderStatus(ord) {
         const nowMs = Date.now();
+        const tracked = aloTrack.get(ord.clientId);
+        const placeChainAt = tracked ? tracked.placeSendAt + 135 : nowMs - 560;
+        const statusChainAt = tracked?.cancelSendAt ? tracked.cancelSendAt + 115 : nowMs - 90;
         return {
           kind: 'order',
           status: 'canceled',
@@ -1534,9 +1542,9 @@ const createPreviewTraders = (): ((venue: LiveVenue) => VenueTrader) => {
           terminalCanceled: true,
           filledQty: 0,
           origQty: ord.qty,
-          oid: 800000 + seq,
-          placeChainAt: nowMs - 560,
-          statusChainAt: nowMs - 90,
+          oid: tracked?.oid ?? (800000 + seq),
+          placeChainAt,
+          statusChainAt,
           note: '查单结果：canceled',
         };
       },

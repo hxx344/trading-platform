@@ -1480,9 +1480,23 @@ test('Entropy 远价 ALO 挂撤测速全路径：正常链上拆解与校准、�
     const keys = setupKeys(dir);
     let wall = T0;
     let mono = 10_000;
-    let scenario: 'normal' | 'skew' | 'retry429' | 'stopDuringDwell' | 'placeUnknownOpen' | 'cancelStillOpen' | 'cancelFilled' = 'normal';
+    let scenario:
+      | 'normal'
+      | 'skew'
+      | 'retry429'
+      | 'stopDuringDwell'
+      | 'placeUnknownOpen'
+      | 'placeUnknownAbsent'
+      | 'cancelStillOpen'
+      | 'cancelFilled'
+      | 'cancelSuccessStatusUnknown'
+      | 'cancelSuccessStatusAbsent'
+      | 'cancelSuccessNonTerminal'
+      | 'cancelErrRestConfirmed'
+      | 'cancelErrAllFailed' = 'normal';
     let cancelCalls = 0;
     let placeCalls = 0;
+    let statusCalls = 0;
     let dwellEntered = () => {};
     let dwellGate = new Promise<void>(resolve => { dwellEntered = resolve; });
     let holdDwell = false;
@@ -1520,7 +1534,7 @@ test('Entropy 远价 ALO 挂撤测速全路径：正常链上拆解与校准、�
           const sendAt = wall;
           mono += 350;
           wall += 350;
-          if (scenario === 'placeUnknownOpen') {
+          if (scenario === 'placeUnknownOpen' || scenario === 'placeUnknownAbsent') {
             return { kind: 'unknown', reason: 'HTTP 504', sendAt, prepMs: 5, totalMs: 350, submitTransport: 'ws' };
           }
           return { kind: 'resting', oid: 5000 + placeCalls, note: '已挂入簿', sendAt, ackAt: wall, prepMs: 5, httpMs: 345, totalMs: 350, submitTransport: 'ws' };
@@ -1533,19 +1547,43 @@ test('Entropy 远价 ALO 挂撤测速全路径：正常链上拆解与校准、�
             wall += 80;
             return { kind: 'rejected', note: '撤单未受理（HTTP 429）', rateLimited: true, sendAt, ackAt: wall, prepMs: 4, httpMs: 76, totalMs: 80, submitTransport: 'ws' };
           }
+          if (scenario === 'cancelErrRestConfirmed' || scenario === 'cancelErrAllFailed') {
+            mono += 120;
+            wall += 120;
+            return { kind: 'unknown', reason: 'HTTP 502', sendAt, prepMs: 4, totalMs: 120, submitTransport: 'ws' };
+          }
           mono += 300;
           wall += 300;
           return { kind: 'canceled', note: '已撤单', sendAt, ackAt: wall, prepMs: 4, httpMs: 296, totalMs: 300, submitTransport: 'ws' };
         },
         async queryOrderStatus(ord) {
+          statusCalls++;
           if (scenario === 'placeUnknownOpen') {
+            if (cancelCalls > 0) {
+              return { kind: 'order', status: 'canceled', working: false, terminalCanceled: true, filledQty: 0, origQty: ord.qty, oid: 7777, placeChainAt: wall - 400, statusChainAt: wall - 80, note: '查单结果：canceled' };
+            }
             return { kind: 'order', status: 'open', working: true, terminalCanceled: false, filledQty: 0, origQty: ord.qty, oid: 7777, placeChainAt: wall - 100, statusChainAt: wall - 100, note: '查单结果：open' };
+          }
+          if (scenario === 'placeUnknownAbsent') {
+            return { kind: 'absent', reason: '交易所查无此单' };
           }
           if (scenario === 'cancelStillOpen') {
             return { kind: 'order', status: 'open', working: true, terminalCanceled: false, filledQty: 0, origQty: ord.qty, oid: 8888, placeChainAt: wall - 600, statusChainAt: wall - 600, note: '查单结果：open' };
           }
           if (scenario === 'cancelFilled') {
             return { kind: 'order', status: 'filled', working: false, terminalCanceled: false, filledQty: ord.qty, origQty: ord.qty, oid: 9999, placeChainAt: wall - 600, statusChainAt: wall - 100, note: '查单结果：filled' };
+          }
+          if (scenario === 'cancelSuccessStatusUnknown' || scenario === 'cancelErrAllFailed') {
+            return { kind: 'unknown', reason: '查单应答与原订单标的、自编号或委托不符' };
+          }
+          if (scenario === 'cancelSuccessStatusAbsent') {
+            return { kind: 'absent', reason: '交易所查无此单' };
+          }
+          if (scenario === 'cancelSuccessNonTerminal') {
+            return { kind: 'order', status: 'rejected', working: false, terminalCanceled: false, filledQty: 0, origQty: ord.qty, oid: 9001, placeChainAt: wall - 500, statusChainAt: wall - 100, note: '查单结果：rejected' };
+          }
+          if (scenario === 'cancelErrRestConfirmed') {
+            return { kind: 'order', status: 'canceled', working: false, terminalCanceled: true, filledQty: 0, origQty: ord.qty, oid: 5000 + placeCalls, placeChainAt: wall - 500, statusChainAt: wall - 60, note: '查单结果：canceled' };
           }
           if (scenario === 'skew') {
             // 模拟本机时钟领先交易所：placeChainAt 比 placeSendAt 早 40ms，触发 clockSkewSuspected 回退 RTT 比例估算
@@ -1652,7 +1690,7 @@ test('Entropy 远价 ALO 挂撤测速全路径：正常链上拆解与校准、�
     assert.equal(cancelCalls, 1, '点击停止必须先撤清当前已挂 ALO 单');
     assert.equal(vStopped.pending.length, 0);
 
-    // 5. placeAlo 返回 unknown 且查单发现仍在簿：立即补发 cancelByCloid 防幽灵挂单，同时仍按 unknown 保留 pending 并中止告警
+    // 5. placeAlo 返回 unknown 且查单发现仍在簿：立即补发 cancelByCloid 防幽灵挂单并刷新 chainStatus，同时仍按 unknown 保留 pending 并中止告警
     scenario = 'placeUnknownOpen';
     cancelCalls = 0;
     bencher.start({ confirmed: true, venue: 'entropy', symbol: 'NVDA', probeType: 'far_alo_cancel', cancelDelayMs: 300, count: 2, intervalMs: 500, offsetBps: 300 });
@@ -1660,8 +1698,21 @@ test('Entropy 远价 ALO 挂撤测速全路径：正常链上拆解与校准、�
     assert.equal(vUnk.history[0]!.status, 'aborted');
     assert.equal(vUnk.history[0]!.unknownOutcome, true);
     assert.equal(cancelCalls, 1, '挂单未知但查单为 open 时必须立即补撤');
+    assert.equal(vUnk.history[0]!.probes[0]!.chainStatus, 'canceled', '补撤复查成功后应更新 chainStatus 不残留旧 open');
     assert.equal(vUnk.pending.length, 1);
+    assert.ok(bencher.liveBlock('entropy', 'NVDA'), 'pending 未清时必须阻断实盘');
     await bencher.settle({ ...vUnk.pending[0]!, confirm: String(vUnk.pending[0]!.clientId) });
+
+    // 5b. placeAlo 返回 unknown 且查单因索引滞后返回 absent：仍须发一次防御性补撤并保持 unknown + pending
+    scenario = 'placeUnknownAbsent';
+    cancelCalls = 0;
+    bencher.start({ confirmed: true, venue: 'entropy', symbol: 'NVDA', probeType: 'far_alo_cancel', cancelDelayMs: 300, count: 1, intervalMs: 500, offsetBps: 300 });
+    const vUnkAbs = await waitDone(() => bencher.view());
+    assert.equal(vUnkAbs.history[0]!.status, 'aborted');
+    assert.equal(vUnkAbs.history[0]!.unknownOutcome, true);
+    assert.equal(cancelCalls, 1, '挂单未知且查单未证实非活动终态时仍须发防御性补撤');
+    assert.equal(vUnkAbs.pending.length, 1);
+    await bencher.settle({ ...vUnkAbs.pending[0]!, confirm: String(vUnkAbs.pending[0]!.clientId) });
 
     // 6. 撤单成功回执后 orderStatus 仍显示 open：严禁丢弃，必须升级 unknown 保留 pending 并中止
     scenario = 'cancelStillOpen';
@@ -1681,6 +1732,70 @@ test('Entropy 远价 ALO 挂撤测速全路径：正常链上拆解与校准、�
     assert.equal(vFilled.pending.length, 1);
     assert.equal(vFilled.pending[0]!.status, 'filled');
     await bencher.settle({ ...vFilled.pending[0]!, confirm: String(vFilled.pending[0]!.clientId) });
+
+    // 8. P0 失败默认拒绝：cancelByCloid 返回成功但查单返回 unknown（含身份不符）/ absent / 非撤单终态 -> 严禁判 ok 销账，必须升级 unknown 保留 pending 并阻断实盘
+    for (const sc of ['cancelSuccessStatusUnknown', 'cancelSuccessStatusAbsent', 'cancelSuccessNonTerminal'] as const) {
+      scenario = sc;
+      statusCalls = 0;
+      bencher.start({ confirmed: true, venue: 'entropy', symbol: 'NVDA', probeType: 'far_alo_cancel', cancelDelayMs: 300, count: 1, intervalMs: 500, offsetBps: 300 });
+      const vFail = await waitDone(() => bencher.view());
+      assert.equal(vFail.history[0]!.status, 'aborted', `${sc} 必须中止`);
+      assert.equal(vFail.history[0]!.unknownOutcome, true, `${sc} 必须标记 unknownOutcome`);
+      assert.equal(vFail.history[0]!.probes[0]!.classification, 'unknown', `${sc} 严禁判 ok`);
+      assert.equal(vFail.pending.length, 1, `${sc} 必须保留 pending 账本`);
+      assert.ok(bencher.liveBlock('entropy', 'NVDA'), `${sc} 必须触发 liveBlock 阻断实盘`);
+      assert.ok(statusCalls >= 1, `${sc} 必须执行了 orderStatus 核验`);
+      await bencher.settle({ ...vFail.pending[0]!, confirm: String(vFail.pending[0]!.clientId) });
+    }
+
+    // 9. cancelByCloid 非 429 未知错误后：查单证实 terminalCanceled && filledQty===0 -> ok (confirmSource='rest')；3 次均失败 -> unknown + pending + liveBlock
+    scenario = 'cancelErrRestConfirmed';
+    cancelCalls = 0;
+    bencher.start({ confirmed: true, venue: 'entropy', symbol: 'NVDA', probeType: 'far_alo_cancel', cancelDelayMs: 300, count: 1, intervalMs: 500, offsetBps: 300 });
+    const vRestOk = await waitDone(() => bencher.view());
+    assert.equal(vRestOk.history[0]!.status, 'completed');
+    assert.equal(vRestOk.history[0]!.probes[0]!.classification, 'ok');
+    assert.equal(vRestOk.history[0]!.probes[0]!.confirmSource, 'rest');
+    assert.equal(vRestOk.pending.length, 0);
+
+    scenario = 'cancelErrAllFailed';
+    cancelCalls = 0;
+    bencher.start({ confirmed: true, venue: 'entropy', symbol: 'NVDA', probeType: 'far_alo_cancel', cancelDelayMs: 300, count: 1, intervalMs: 500, offsetBps: 300 });
+    const vCancelFail = await waitDone(() => bencher.view());
+    assert.equal(vCancelFail.history[0]!.status, 'aborted');
+    assert.equal(vCancelFail.history[0]!.unknownOutcome, true);
+    assert.equal(cancelCalls, 3, '撤单失败应最多重试 3 次后有界退出');
+    assert.equal(vCancelFail.pending.length, 1);
+    assert.ok(bencher.liveBlock('entropy', 'NVDA'));
+    await bencher.settle({ ...vCancelFail.pending[0]!, confirm: String(vCancelFail.pending[0]!.clientId) });
+
+    // 10. 幂等指纹校验：同 requestId 下 far_alo_cancel 与 far_ioc 或不同 cancelDelayMs 必须抛 409 冲突
+    scenario = 'normal';
+    const reqId = '11111111-1111-4111-8111-111111111111';
+    bencher.start({ confirmed: true, requestId: reqId, venue: 'entropy', symbol: 'NVDA', probeType: 'far_alo_cancel', cancelDelayMs: 300, count: 1, intervalMs: 500, offsetBps: 300 });
+    await waitDone(() => bencher.view());
+    assert.throws(
+      () => bencher.start({ confirmed: true, requestId: reqId, venue: 'entropy', symbol: 'NVDA', probeType: 'far_ioc', count: 1, intervalMs: 500, offsetBps: 300 }),
+      (err: unknown) => err instanceof OrderBenchError && err.status === 409,
+    );
+    assert.throws(
+      () => bencher.start({ confirmed: true, requestId: reqId, venue: 'entropy', symbol: 'NVDA', probeType: 'far_alo_cancel', cancelDelayMs: 500, count: 1, intervalMs: 500, offsetBps: 300 }),
+      (err: unknown) => err instanceof OrderBenchError && err.status === 409,
+    );
+
+    // 11. 驻留期间进程停机（stopSignal 中止）：必须升级为 unknown 并保留 pending 账本
+    scenario = 'normal';
+    holdDwell = true;
+    dwellGate = new Promise<void>(resolve => { dwellEntered = resolve; });
+    bencher.start({ confirmed: true, venue: 'entropy', symbol: 'NVDA', probeType: 'far_alo_cancel', cancelDelayMs: 300, count: 1, intervalMs: 500, offsetBps: 300 });
+    await dwellGate;
+    ac.abort();
+    holdDwell = false;
+    await bencher.idle();
+    const vShutdown = bencher.view();
+    assert.equal(vShutdown.history[0]!.probes[0]!.classification, 'unknown');
+    assert.equal(vShutdown.pending.length, 1);
+    assert.ok(bencher.liveBlock('entropy', 'NVDA'));
   } finally {
     ac.abort();
     store.close();

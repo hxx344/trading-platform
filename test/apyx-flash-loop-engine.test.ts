@@ -13606,13 +13606,13 @@ test('审计 P2 & P3：Morpho Repay 解析器真实日志字节、WS 链 ID 拒�
 });
 
 test('Morpho 同库两仓分别保留残债，规范块增加售出量时保留已执行的对冲', async t => {
-  for (const scenario of ['repay', 'reinclusion'] as const) await t.test(scenario, async () => {
+  for (const scenario of ['repay', 'reinclusion', 'reopened'] as const) await t.test(scenario, async () => {
     const dir = tempDir('apyx-loop-close-debt-');
     const now = 1_810_000_000_000, block = 26_572_950;
     const usd = 10n ** 6n, apy = 10n ** 18n;
     const chain = defaultMockChain({ blockNumber: block, blockTimestampSec: now / 1000, finalizedBlockNumber: block - 10,
       collateralApy: 200n * apy, debtUsdc: 50n * usd, borrowShares: 50n * usd, operatorNonce: 2 });
-    const binance: FakeBinanceState = { bid: '99.90', ask: '100.10', now: () => now, shortQty: scenario === 'repay' ? '0' : '1',
+    const binance: FakeBinanceState = { bid: '99.90', ask: '100.10', now: () => now, shortQty: scenario === 'reinclusion' ? '1' : '0',
       longQty: '0', openOrders: [], placed: [] };
     const create = () => new ApyxFlashLoopEngine({ dataDir: dir, getMonitorSnapshot: () => makeSnapshot({ now, blockNumber: chain.blockNumber }),
       binance: makeFakeBinance(binance), binanceBinding: BINANCE_BINDING, createRpcClient: () => makeFakeRpc(chain),
@@ -13643,12 +13643,14 @@ test('Morpho 同库两仓分别保留残债，规范块增加售出量时保留�
         error: null, createdAt: now, updatedAt: now };
       engine.store.insertTx({ ...common, id: 'sale', txHash: closeHash, nonce: 1, kind: 'deloop', positionId: 'first',
         contextJson: JSON.stringify({ closeAll: false, targetPositionIds: ['first'], marketId: MOCK_MARKET_ID, routerAddress: FLASH_LOOP_CONTRACTS.pendleV4 }) });
-      const sold = scenario === 'repay' ? 100n : 40n;
+      const sold = scenario === 'reinclusion' ? 40n : 100n;
+      const repaid = scenario === 'reopened' ? 40n * usd : 0n;
+      chain.borrowShares = chain.debtUsdc = 50n * usd - repaid;
       chain.collateralApy = (200n - sold) * apy;
-      receipt(closeHash, block, deloopLogs(sold * apy, 0n, 0n, sold * usd));
+      receipt(closeHash, block, deloopLogs(sold * apy, repaid, repaid, sold * usd));
       await engine.recoverOnBoot(new AbortController().signal);
       const first = engine.store.getPosition('first')!;
-      assert.equal(first.borrowSharesRaw, String(40n * usd));
+      assert.equal(first.borrowSharesRaw, String(40n * usd - repaid));
       assert.equal(first.closedCollateralApyRaw, String(sold * apy));
       assert.equal(engine.store.getPosition('second')?.closedCollateralApyRaw, '0');
       if (scenario === 'repay') {
@@ -13677,14 +13679,21 @@ test('Morpho 同库两仓分别保留残债，规范块增加售出量时保留�
         assert.equal(reopened.realizedPnlUsdc, 80);
         assert.equal(reopened.status, 'attention');
         assert.equal(reopened.closedAt, null);
-      } else {
+      } else if (scenario === 'reinclusion') {
         assert.equal(first.status, 'hedged');
         assert.ok(Number(first.unwoundHedgeQty) > 0 && Number(first.unwoundHedgeQty) < 1);
         const placed = binance.placed.length;
         await engine.drain();
         engine = create();
         chain.collateralApy = 100n * apy;
-        receipt(closeHash, block + 1, deloopLogs(100n * apy, 0n, 0n, 100n * usd));
+        const canonical = deloopLogs(100n * apy, 0n, 0n, 100n * usd);
+        receipt(closeHash, block + 1, canonical.filter(log => Array.isArray(log.topics) && log.topics[0] !== eventTopic('CollateralSaleSettled(uint256,uint256)')));
+        await engine.maintenanceTick();
+        assert.equal(engine.store.getPosition('first')?.closedCollateralApyRaw, first.closedCollateralApyRaw);
+        assert.equal(engine.store.getPosition('second')?.closedCollateralApyRaw, '0');
+        assert.equal(engine.store.getPosition('second')?.status, 'hedged');
+        assert.equal(binance.placed.length, placed);
+        receipt(closeHash, block + 1, canonical);
         await engine.recoverOnBoot(new AbortController().signal);
         const changed = engine.store.getPosition('first')!;
         assert.equal(changed.closedCollateralApyRaw, String(100n * apy));
@@ -13693,6 +13702,17 @@ test('Morpho 同库两仓分别保留残债，规范块增加售出量时保留�
         assert.match(engine.store.getMeta('collateral_sale_hold:first') ?? '', /撤押量增加/);
         await engine.maintenanceTick();
         assert.equal(binance.placed.length, placed);
+      } else {
+        assert.equal(first.status, 'closed');
+        assert.equal(first.realizedPnlUsdc, 0);
+        chain.borrowShares = chain.debtUsdc = 30n * usd;
+        receipt(closeHash, block + 1, deloopLogs(100n * apy, 20n * usd, 20n * usd, 100n * usd));
+        await engine.recoverOnBoot(new AbortController().signal);
+        const reopened = engine.store.getPosition('first')!;
+        assert.equal(reopened.status, 'attention');
+        assert.equal(reopened.borrowSharesRaw, String(20n * usd));
+        assert.equal(reopened.realizedPnlUsdc, 80);
+        assert.equal(reopened.closedAt, null);
       }
     } finally {
       await engine.drain();

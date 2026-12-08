@@ -8479,14 +8479,7 @@ export class ApyxFlashLoopEngine {
       currentTx.nonce,
       currentTx.operatorAddress,
     );
-    const marketOf = (tx: FlashLoopTxRecord) => {
-      try {
-        const context = tx.contextJson ? JSON.parse(tx.contextJson) as { marketId?: string } : null;
-        const pos = !context?.marketId && tx.positionId ? this.store.getPosition(tx.positionId) : null;
-        return (context?.marketId ?? pos?.marketId)?.toLowerCase();
-      } catch { return undefined; }
-    };
-    const market = marketOf(currentTx);
+    const market = this.recordedTxMarket(currentTx);
     const conflicts: FlashLoopTxRecord[] = [];
     for (const other of higherConfirmed) {
       if (other.id === currentTx.id) continue;
@@ -8494,7 +8487,7 @@ export class ApyxFlashLoopEngine {
       const otherVault = other.walletAddress ? lower(other.walletAddress) : null;
       if (!otherVault || otherVault !== txVault) continue;
       if (other.kind === 'emergency_pause' || other.kind === 'deploy') continue;
-      const otherMarket = marketOf(other);
+      const otherMarket = this.recordedTxMarket(other);
       if (market && otherMarket && market !== otherMarket) continue;
 
       if (other.kind === 'operator_repay') {
@@ -8834,6 +8827,10 @@ export class ApyxFlashLoopEngine {
           const newRepaidNum = scaleBigInt(allocRepaid, loanDec, 2);
           const newNetNum = newSwapNum - newRepaidNum;
           const baseRecomputedPnl = Math.round(((s.prevRealizedPnlUsdc ?? 0) + newNetNum) * 100) / 100;
+          const previousClosed = BigInt(pos.closedCollateralApyRaw);
+          const reorgHold = saleReason ?? (previousClosed !== nextClosed
+            ? `良性重组后撤押量${nextClosed > previousClosed ? '增加' : '减少'}，须核对已平 STRC 数量`
+            : pos.status === 'closed' && nextBorrowShares > 0n ? '良性重组后已结仓位仍有债务份额，须核对还款' : null);
           const fullFormulaPnl = pos.status === 'closed'
             ? Math.round((baseRecomputedPnl - pos.equityUsdc + this.computeHedgePnlUsdc(pos) - pos.hedgeFeeUsdc) * 100) / 100
             : baseRecomputedPnl;
@@ -8841,7 +8838,9 @@ export class ApyxFlashLoopEngine {
           let nextRealizedPnlUsdc: number;
           const hasAppliedRaw = typeof s.appliedSwapUsdcRaw === 'string' && /^\d+$/.test(s.appliedSwapUsdcRaw)
             && typeof s.appliedRepaidUsdcRaw === 'string' && /^\d+$/.test(s.appliedRepaidUsdcRaw);
-          if (hasAppliedRaw && pos.realizedPnlUsdc !== null) {
+          if (pos.status === 'closed' && reorgHold) {
+            nextRealizedPnlUsdc = baseRecomputedPnl;
+          } else if (hasAppliedRaw && pos.realizedPnlUsdc !== null) {
             const oldSwapNum = scaleBigInt(BigInt(s.appliedSwapUsdcRaw!), loanDec, 2);
             const oldRepaidNum = scaleBigInt(BigInt(s.appliedRepaidUsdcRaw!), loanDec, 2);
             const deltaNet = newNetNum - (oldSwapNum - oldRepaidNum);
@@ -8857,10 +8856,6 @@ export class ApyxFlashLoopEngine {
             appliedRepaidUsdcRaw: allocRepaid.toString(),
           });
 
-          const previousClosed = BigInt(pos.closedCollateralApyRaw);
-          const reorgHold = saleReason ?? (previousClosed !== nextClosed
-            ? `良性重组后撤押量${nextClosed > previousClosed ? '增加' : '减少'}，须核对已平 STRC 数量`
-            : pos.status === 'closed' && nextBorrowShares > 0n ? '良性重组后已结仓位仍有债务份额，须核对还款' : null);
           const holdKey = `collateral_sale_hold:${pos.id}`;
           const currentHold = this.store.getMeta(holdKey);
           const oldEvidence = ctx as { withdrawnCollateralRaw?: string; collateralSpentRaw?: string | null } | null;
@@ -9402,6 +9397,13 @@ export class ApyxFlashLoopEngine {
     // 1) L054：链上读节点滞后于 open 交易确认块号（tx.blockNumber > oc.blockNumber，覆盖 tip_confirmed 与刚晋升 finalized），绝不能用旧块 B-1 的零抵押误判块 B 新仓被强平；
     // 2) 处于链尖重组孤立或探测失败的 tip_confirmed open 交易，其抵押消失由 runReconcileTipConfirmedFinality 专项处置。
     const tipTxs = this.store.listTipConfirmedTxs('live', vaultAddr, opAddr);
+    const activeMarket = this.activeMarketMeta().marketIdLower;
+    // 同一市场只提供聚合抵押量。变更中的撤押回执到齐前，余额下降不能归为外部强平。
+    if (tipTxs.some(tx => {
+      if (tx.kind !== 'deloop' || !(unverifiedTip(tx) || this.tipProbeFailedTxIds.has(tx.id) || this.tipOrphanedTxIds.has(tx.id))) return false;
+      const market = this.recordedTxMarket(tx);
+      return !market || market === activeMarket;
+    })) return;
     const newerConfirmedOpens = this.store.listConfirmedOpenTxsAfterBlock('live', vaultAddr, opAddr, oc.blockNumber);
     const excludedTipOpenHashes = new Set<string>();
     const excludedTipOpenPosIds = new Set<string>();
@@ -9422,7 +9424,7 @@ export class ApyxFlashLoopEngine {
     // 开仓重组孤立的 attention 仓位已由 handleReorgedTx 置齐 closedCollateralApyRaw=collateralApyRaw，不会触发假阳性
     const active = this.store.listActivePositions('live').filter(
       p => p.vaultAddress
-        && this.positionBelongsToMarket(p, vaultAddr, this.activeMarketMeta().marketIdLower)
+        && this.positionBelongsToMarket(p, vaultAddr, activeMarket)
         && (p.status === 'hedging' || p.status === 'hedged' || p.status === 'unwinding' || p.status === 'attention')
         && BigInt(p.collateralApyRaw) > BigInt(p.closedCollateralApyRaw)
         && !excludedTipOpenPosIds.has(p.id)
@@ -9599,6 +9601,14 @@ export class ApyxFlashLoopEngine {
       }
       await this.hedger.unwindShort(pos.id, item.unwindQty, this.configState.config, signal, undefined, true);
     }
+  }
+
+  private recordedTxMarket(tx: FlashLoopTxRecord): string | undefined {
+    try {
+      const ctx = tx.contextJson ? JSON.parse(tx.contextJson) as { marketId?: string } : null;
+      const pos = !ctx?.marketId && tx.positionId ? this.store.getPosition(tx.positionId) : null;
+      return (ctx?.marketId ?? pos?.marketId)?.toLowerCase();
+    } catch { return undefined; }
   }
 
   private positionBelongsToMarket(pos: FlashLoopPositionRecord, vault: string, marketId: string): boolean {

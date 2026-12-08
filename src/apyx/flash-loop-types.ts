@@ -137,7 +137,7 @@ export interface FlashLoopConfig {
   maxDiscountPct: number;
   /** 链上 Capped CR 单次骤降熔断步长（%）。 */
   crDropStepPct: number;
-  /** 允许自动开仓的链上 Capped CR 最低下限（默认 0.80，拒绝极低 CR 盲目接飞刀）。 */
+  /** 允许自动开仓的链上 Capped CR 最低下限（默认 0.20）。 */
   minCappedCr: number;
   /** 回归触发自动 executeDeLoop 退出的目标 CR 比率（%）。 */
   targetExitCrRatioPct: number;

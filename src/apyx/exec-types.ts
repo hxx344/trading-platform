@@ -558,9 +558,14 @@ export interface StrcFundingGateResult {
   reason: string | null;
 }
 
-function isFreshFundingTs(ts: number | null | undefined, nowMs: number | undefined, maxStaleMs: number): boolean {
+function isFreshFundingTs(
+  ts: number | null | undefined,
+  nowMs: number | undefined,
+  maxStaleMs: number,
+  requireTs = false,
+): boolean {
   if (nowMs === undefined || !Number.isFinite(nowMs)) return true;
-  if (ts === null || ts === undefined || !Number.isFinite(ts)) return true;
+  if (ts === null || ts === undefined || !Number.isFinite(ts)) return !requireTs;
   return nowMs - ts <= maxStaleMs && ts <= nowMs + APYX_FUNDING_MAX_FUTURE_MS;
 }
 
@@ -592,7 +597,7 @@ export function evaluateStrcFundingGate(input: {
       const funding = v.fundingAnnualized;
       if (funding === null || !Number.isFinite(funding)) continue;
       const ts = v.fundingUpdatedAt ?? v.updatedAt ?? input.fundingAtMs ?? null;
-      if (!isFreshFundingTs(ts, input.nowMs, maxStaleMs)) {
+      if (!isFreshFundingTs(ts, input.nowMs, maxStaleMs, true)) {
         staleSeen.push(name === 'binance' ? 'Binance' : 'Hyperliquid');
         continue;
       }

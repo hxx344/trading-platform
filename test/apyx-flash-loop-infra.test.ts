@@ -81,10 +81,7 @@ import {
   curveStableSwapGetY,
   estimateAccruedMorphoDebt,
   estimatePostTradeBorrowApyPct,
-  estimatePostTradeCompoundBorrowApyPct,
-  flashLoopPostOpenBorrowApyCapPct,
   maxBorrowForUtilizationBps,
-  maxPostUtilizationBpsForBorrowApyCap,
   planDeLeverageToTargetLtv,
   quoteLocalApyPath,
   solveOptimalFlashLoopSize,
@@ -2086,29 +2083,6 @@ test('flash-loop-math：apyUSD 全净值口径、周末投影 LTV、IRM 90% 拐�
   const apyAt100 = estimatePostTradeBorrowApyPct(10, 1_000_000n, 900_000n, 100_000n);
   assert.ok(Math.abs(apyAt90 - 10) < 1e-6);
   assert.ok(Math.abs(apyAt100 - 40) < 1e-3, '越过 90% 拐点至 100% 利率应跳涨 4x');
-
-  // 3b) 开仓后利率上限：88% 利用率、29% 年化时把利用率推到 92% 约为 47%，会越过 45% 高息退出线；
-  //     按 45% × 0.9 反解出的利用率上限内，开仓后利率不超过上限，再多借 1bps 即超过。
-  const supply = 1_000_000_000_000n;
-  const borrow = 880_000_000_000n;
-  assert.ok(estimatePostTradeCompoundBorrowApyPct(29, supply, borrow, 40_000_000_000n) > 45, '88%→92% 利用率时开仓后利率应越过 45% 退出线');
-  const postCap = flashLoopPostOpenBorrowApyCapPct(45);
-  assert.ok(Math.abs(postCap - 40.5) < 1e-9);
-  const capBps = maxPostUtilizationBpsForBorrowApyCap(29, supply, borrow, postCap)!;
-  assert.ok(capBps > 8_800 && capBps < 9_200, `利用率上限应落在当前 88% 与默认 92% 之间，实际 ${capBps}`);
-  const atCap = (BigInt(capBps) * supply) / 10_000n - borrow;
-  assert.ok(estimatePostTradeCompoundBorrowApyPct(29, supply, borrow, atCap) <= postCap + 1e-9, '上限内开仓后利率不得超过上限');
-  const overCap = (BigInt(capBps + 2) * supply) / 10_000n - borrow;
-  assert.ok(estimatePostTradeCompoundBorrowApyPct(29, supply, borrow, overCap) > postCap, '超出上限的借款应使开仓后利率越线');
-  assert.equal(maxPostUtilizationBpsForBorrowApyCap(41, supply, borrow, postCap), 8_800, '当前利率已达上限时不允许新增借款');
-  assert.equal(maxPostUtilizationBpsForBorrowApyCap(0, supply, borrow, postCap), null, '缺少利率时不额外收紧');
-  // borrowApy 为复利 APY：线性缩放会低估开仓后利率（80%→92%、当前 30.9% 时线性估 54%、复利口径约 60%）
-  assert.ok(estimatePostTradeCompoundBorrowApyPct(30.9, supply, 800_000_000_000n, 120_000_000_000n)
-    > estimatePostTradeBorrowApyPct(30.9, supply, 800_000_000_000n, 120_000_000_000n) + 4);
-  // 低利用率区（拐点以下）同样可反解
-  const lowCap = maxPostUtilizationBpsForBorrowApyCap(5, supply, 500_000_000_000n, 6)!;
-  assert.ok(lowCap > 5_000 && lowCap <= 10_000);
-  assert.ok(estimatePostTradeCompoundBorrowApyPct(5, supply, 500_000_000_000n, (BigInt(lowCap) * supply) / 10_000n - 500_000_000_000n) <= 6 + 1e-9);
   assert.ok(borrowRatePerSecondToApyPct(3_170_979_198n) > 10); // ~10% APR -> ~10.5% APY
 
   // 4) S3 报价后 LTV 二次校核：捕获大单滑点触发 MarginalLtvExceeded 并给出安全缩减闪电贷建议

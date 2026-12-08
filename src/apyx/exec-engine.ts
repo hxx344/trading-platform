@@ -7448,6 +7448,9 @@ export class ApyxExecEngine {
         }
       }
 
+      // 保持与 VAULT_MIN_PRICE_BOUND ($0.10) 对齐，避免 CR=$0.10 边界叠加 exitDiscountBps / 0.985 跌破 $0.10 护栏
+      finalSellLimitPrice = Math.max(0.1, finalSellLimitPrice);
+
       let recomputed = computeSellOrderAmounts(actualSell, finalSellLimitPrice);
       if (recomputed.sellAmountRaw <= 0n || recomputed.buyAmountRaw <= 0n) {
         throw new ContractError(409, 'apx_dust_too_small', `待卖出 ${assetLabel} 金额过小无法构成有效 CoW 卖单，请改用「仅平清 STRC 空单」`);

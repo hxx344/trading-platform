@@ -273,7 +273,7 @@ export interface ApyxFlashLoopEngineDeps {
   autoResumeMaxCrashesInWindow?: number;
   autoResumeCrashWindowMs?: number;
   bundleNullMinIntervalMs?: number;
-  /** 减险平空终轮点差应急保护上限（bps，默认 500，硬顶 1000，与 CoW hedger 对齐）。 */
+  /** 减险平空终轮点差应急保护覆盖上限（bps，未指定时按 min(1000, max(normal*2, 500)) 计算，硬顶 1000）。 */
   finalUnwindMaxSpreadBps?: number;
 }
 
@@ -2099,8 +2099,8 @@ export class FlashLoopStrcHedger {
         break;
       }
 
-      // L084 / P1-13 / P2 #5（对齐 CoW hedger.ts）：减险 reduceOnly 终轮放宽常规点差限制，
-      // 但严格受有界应急上限保护（默认 500 bps，硬顶 1000 bps），超限拒单并发 apyx-fault 告警转 attention！
+      // L084 / P1-13 / P2 #5（对齐 CoW hedger.ts）：减险 reduceOnly 常规上限 max(hedgeMaxSpreadBps*2, 250) 默认 500 bps；
+      // 终轮宽限价 IOC 应急上限按 min(1000, max(normal*2, 500)) 默认达硬顶 1000 bps（注入 finalUnwindMaxSpreadBps 可覆盖收紧），超限拒单并发 apyx-fault 告警转 attention！
       let forceWideLimitIoc = false;
       const normalUnwindSpreadLimit = Math.max(config.hedgeMaxSpreadBps * 2, 250);
       const finalUnwindSpreadLimit = this.finalUnwindMaxSpreadBps !== undefined
@@ -6451,7 +6451,20 @@ export class ApyxFlashLoopEngine {
             loanTokenPriceUsd,
             hedgeEnabled: this.hedgeActiveForCurrentConfig(),
             hedgeRatio: cfg.hedgeRatio,
-            strcFundingAnnualizedPct: params.snap.strc.fundingAnnualized !== null ? params.snap.strc.fundingAnnualized * 100 : 0,
+            strcFundingAnnualizedPct: (() => {
+              const primaryFunding = params.snap.strc.fundingAnnualized;
+              if (primaryFunding !== null && Number.isFinite(primaryFunding)) {
+                return primaryFunding * 100;
+              }
+              const gateFunding = evaluateStrcFundingGate({
+                venues: params.snap.strc.venues,
+                fundingAnnualized: primaryFunding,
+                primaryVenue: params.snap.strc.primaryVenue,
+                fundingAtMs: params.snap.sources.strc.at,
+                nowMs: this.now(),
+              }).fundingAnnualized;
+              return gateFunding !== null && Number.isFinite(gateFunding) ? gateFunding * 100 : 0;
+            })(),
             maxBribeUsd,
           });
           if (!evPlan.ok) {

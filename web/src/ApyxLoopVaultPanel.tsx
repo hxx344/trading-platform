@@ -281,8 +281,8 @@ function DeLoopSimulationNotice({
 }
 
 const GUARD_TEXT_FIELDS: readonly [Exclude<keyof FlashLoopGuardDraft, 'allowOperatorDeLoop'>, string, string][] = [
-  ['maxBuyPrice', '静态最高买价（loan/apyUSD 小数单价，0.20–5.00，非 1e8 整数）', '例如 1.02'],
-  ['minSellPrice', '静态最低卖价（loan/apyUSD 小数单价，0.20–5.00，非 1e8 整数）', '例如 1.05'],
+  ['maxBuyPrice', '静态最高买价（loan/apyUSD 小数单价，0.10–5.00，非 1e8 整数）', '例如 1.02'],
+  ['minSellPrice', '静态最低卖价（loan/apyUSD 小数单价，0.10–5.00，非 1e8 整数）', '例如 1.05'],
   ['emergencyMinSellPrice', '紧急降杠杆最低卖价（loan/apyUSD，0.10–5.00，须 ≤ 最低卖价）', '例如 0.80'],
   ['maxLtvBps', 'LTV 上限（bps，1000–8599，须低于 LLTV）', '6800'],
   ['emergencyLtvBps', '紧急降杠杆触发 LTV（bps，降价时须 ≥ maxLtvBps+200 且 < LLTV）', '7500'],

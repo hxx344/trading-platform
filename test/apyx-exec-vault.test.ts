@@ -5472,4 +5472,96 @@ test('方案 B（模拟 Vault 结算重叠期成交 + R1 P0 #1 L054 滞后/失�
     await engine.drain();
     rmSync(dir, { recursive: true, force: true });
   }
+
+  // ---- 8) P2 #2：$0.10 低 CR 边界紧急退出叠加 exitDiscountBps/0.985 折扣后须夹回 $0.10，不触发 vault_min_sell_blocked ----
+  {
+    const dLow = mkdtempSync(join(tmpdir(), 'apyx-vault-exit-010-'));
+    let nowLowSec = 1_802_000_000;
+    let nowLow = nowLowSec * 1000;
+    const OP_PK_LOW = '0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d';
+    const OP_ADDR_LOW = new Wallet(OP_PK_LOW).address.toLowerCase();
+    const OWNER_LOW = new Wallet('0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80').address.toLowerCase();
+    const lowWorld = await createVmVaultWorld({
+      ownerAddr: OWNER_LOW,
+      operatorAddr: OP_ADDR_LOW,
+      cr1e8: 10_000_000n, // $0.10
+      nowSec: nowLowSec,
+      apxAllowRaw: 1_000n * 10n ** 18n,
+      guardConfig: {
+        ...DEFAULT_VAULT_GUARD_CONFIG,
+        maxBuyPrice: 10_000_000n,
+        minSellPrice: 10_000_000n, // $0.10 金库最低卖价护栏
+        allowSellOrders: true,
+      },
+    });
+    const lowCow = makeFakeCow();
+    lowCow.client.getQuote = async req => {
+      const sellAmt = BigInt(req.sellAmountBeforeFee);
+      // CoW 报回恰好 $0.10（未钳制前叠加 15 bps exitDiscountBps 会算出 $0.09985 < $0.10）
+      return {
+        sellToken: req.sellToken,
+        buyToken: req.buyToken,
+        sellAmount: sellAmt.toString(),
+        buyAmount: ((sellAmt * 100_000n) / 10n ** 18n).toString(),
+        feeAmount: '0',
+        validTo: nowLowSec + 120,
+        verified: true,
+      };
+    };
+    const lowBn = makeFakeBinance({ now: () => nowLow, bid: '100.00', ask: '100.10', shortQty: '0.8' });
+    const lowSnap = makeSnapshot({
+      now: nowLow, cappedCr: 0.10, strcMark: 100, strcOracleUsd: 100, curveSell: 0.10, curveBuy: 0.102,
+    });
+    const lowEng = new ApyxExecEngine({
+      dataDir: dLow,
+      getMonitorSnapshot: () => lowSnap,
+      binance: lowBn.connector,
+      binanceBinding: BINANCE_BINDING,
+      cowClient: lowCow.client,
+      createRpcClient: () => lowWorld.rpc,
+      now: () => nowLow,
+      sleep: async () => {},
+      log: () => {},
+    });
+    try {
+      await lowWorld.mintApxToVault(1_000n * 10n ** 18n);
+      await lowEng.setupWallet({ ...lowWorld.binding, operatorPrivateKey: OP_PK_LOW });
+      await lowEng.saveConfig({
+        requestId: 'cfg-low-010',
+        expectedRevision: 1,
+        config: {
+          ...DEFAULT_APYX_EXEC_CONFIG,
+          minCappedCr: 0.10,
+          maxHoldHours: 1,
+          exitDiscountBps: 15,
+          tiers: DEFAULT_APYX_EXEC_CONFIG.tiers.map((t, i) => ({ ...t, enabled: i === 0 })),
+        },
+      }, 's1');
+      const posLowId = 'pos-low-cr-010';
+      lowEng.store.insertPosition({
+        binanceAccountKey: TEST_BINANCE_KEY,
+        id: posLowId, mode: 'live', walletMode: 'vault', vaultAddress: lowWorld.vaultAddress, tradingAddress: lowWorld.vaultAddress,
+        status: 'hedged', apxQtyRaw: (1_000n * 10n ** 18n).toString(), apxSoldRaw: '0', entryUsdcRaw: '100000000', exitUsdcRaw: '0',
+        entryAvgPriceUsd: 0.10, exitAvgPriceUsd: null, anchorCrAtEntry: 0.10, hedgeRatio: 0.8, targetStrcQty: '0.8',
+        hedgedStrcQty: '0.8', unwoundStrcQty: '0', hedgeAvgPrice: '100', unwindAvgPrice: null, hedgeFeeUsd: 0.1, realizedPnlUsd: null,
+        openedAt: nowLow - 2 * 3_600_000, closedAt: null, updatedAt: nowLow, attentionReason: null,
+      });
+      recordProvenBuy(lowEng, posLowId, nowLow - 2 * 3_600_000);
+      await lowEng.recoverOnBoot(new AbortController().signal);
+      await lowEng.start({
+        requestId: 'start-low-010',
+        mode: 'live',
+        expectedRevision: 2,
+        confirmWallet: lowWorld.vaultAddress,
+        confirmBinanceAccount: BINANCE_BINDING.accountId,
+      }, 's1');
+      await lowEng.tick();
+      const sellLow = lowEng.store.listTrackingCowOrders('live').find(o => o.side === 'sell_apx' && o.positionId === posLowId);
+      assert.ok(sellLow, 'CR=$0.10 边界叠加 exitDiscountBps 时必须夹回 $0.10 并成功提交 CoW 退出卖单');
+      assert.ok(sellLow!.limitPriceUsd >= 0.10 - 1e-9, `退出卖价不得低于 $0.10 护栏，实际 ${sellLow!.limitPriceUsd}`);
+    } finally {
+      await lowEng.drain();
+      rmSync(dLow, { recursive: true, force: true });
+    }
+  }
 });

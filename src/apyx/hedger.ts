@@ -1614,7 +1614,8 @@ export class ApyxStrcHedger {
             lastError = '两轮 IOC 对冲未全成，且已关闭市价兜底';
             break;
           }
-          // P1-13 / R3 (L084 / L100)：减险 reduceOnly 终轮放宽常规点差限制，但严格受有界应急上限保护（默认 500 bps，硬顶 1000 bps），绝不静默接受极端点差扫单
+          // P1-13 / R3 (L084 / L100)：减险 reduceOnly 终轮放宽常规点差限制（normal=max(hedgeMaxSpreadBps*2,250)，默认 500 bps），
+          // 终轮受有界应急上限保护（min(1000, max(normal*2, 500))，hedgeMaxSpreadBps=250 时默认到达硬顶 1000 bps，且终轮维持市价单）
           const isFinalUnwindRound = role === 'unwind' && sliceAttempt === MAX_UNWIND_ATTEMPTS;
           const normalUnwindSpreadLimit = Math.max(config.hedgeMaxSpreadBps * 2, 250);
           const finalUnwindSpreadLimit = this.finalUnwindMaxSpreadBps !== undefined

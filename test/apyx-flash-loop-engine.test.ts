@@ -4217,7 +4217,7 @@ test('Phase 0 [P0-2]: two-stage finality (tip_confirmed -> finalized), short reo
   }
 });
 
-test('Phase 0/1 [P0-3 / P1-12 / S3]: weekend projected LTV pre-Monday reduction, exitMaxBorrowApyPct high-rate exit, and full apyUSD NAV exit guard', async () => {
+test('Phase 0/1 [P0-3 / S3]: weekend projected LTV pre-Monday reduction, high borrow APY ignored on exits, and full apyUSD NAV exit guard', async () => {
   const dir = tempDir('apyx-fl-p03-exits-');
   FakeWebSocket.instances = [];
   let nowMs = 1_800_000_000_000;
@@ -4351,7 +4351,7 @@ test('Phase 0/1 [P0-3 / P1-12 / S3]: weekend projected LTV pre-Monday reduction,
     assert.equal(weekendCtx.closeAll, false, 'P0-3 off-hours reduction should batch-reduce to safe LTV');
     assert.ok(BigInt(weekendCtx.withdrawApyRaw ?? '0') > 0n && BigInt(weekendCtx.withdrawApyRaw ?? '0') < 10_000n * 10n ** 18n);
 
-    // Clear weekend tx & reset STRC to test P1-12 high borrow APY orderly exit!
+    // Clear weekend tx & reset STRC to verify high borrow APY neither forces exit nor blocks normal reversion exit!
     engine.store.updateTx({ ...weekendTx, status: 'dropped', updatedAt: nowMs });
     const posReset = engine.store.getPosition('pos-p03-1')!;
     engine.store.updatePosition({ ...posReset, status: 'hedged', updatedAt: nowMs });
@@ -15765,6 +15765,123 @@ test('Flash-Loop manualDeLoop 无视借款利息并在高 Gas (200 gwei > 80 gwe
     assert.ok(builderCalls.length > 0, '人工平仓在 200 gwei 高 Gas 与 250% 借款年化下仍须正常提交');
     const deloop = engine.stateView().recentTxs.find(t => t.kind === 'deloop' && t.status === 'inflight');
     assert.ok(deloop);
+  } finally {
+    await engine.drain();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('P2 #1 executeOpenLoop Net EV 求解器在主资费为 null 时须继承 venues 有效负资金费率而非静默填 0', async () => {
+  const dir = tempDir('apyx-fl-ev-hl-funding-');
+  const nowMs = 1_800_000_000_000;
+  const blk = 26_860_000;
+  const builderCalls: Array<{ url: string; method: string; sig: string | null; body: Record<string, unknown> }> = [];
+  const chain = defaultMockChain({
+    blockNumber: blk,
+    finalizedBlockNumber: blk - 10,
+    blockTimestampSec: Math.floor(nowMs / 1000),
+    operatorNonce: 5,
+    usdcBalance: 50_000n * 1_000_000n,
+    remainingEquityBudget: 100_000n * 1_000_000n,
+    guardConfig: {
+      ...DEFAULT_FLASH_LOOP_GUARD_CONFIG,
+      maxEquityPerTx: 50_000n * 1_000_000n,
+      maxTotalDebt: 200_000n * 1_000_000n,
+      maxDebtIncreasePerTx: 200_000n * 1_000_000n,
+    },
+  });
+  const makeEvSnap = (hlFunding: number) => {
+    const s = makeSnapshot({ now: nowMs, blockNumber: blk, cappedCr: 0.99, apxBuy: 0.905, apyInApx: 1.44, fundingAnnualized: null });
+    s.curves.apxUsdc.math = {
+      amp: '5', feeRaw: '4000000', offpegFeeMultiplierRaw: '20000000000',
+      baseBalanceRaw: (3_550_000n * 10n ** 18n).toString(), quoteBalanceRaw: (2_000_000n * 1_000_000n).toString(),
+      baseDecimals: 18, quoteDecimals: 6,
+    };
+    s.curves.apyApx.math = {
+      amp: '500', feeRaw: '4000000', offpegFeeMultiplierRaw: '20000000000',
+      baseBalanceRaw: (4_000_000n * 10n ** 18n).toString(), quoteBalanceRaw: (6_000_000n * 10n ** 18n).toString(),
+      baseDecimals: 18, quoteDecimals: 18,
+    };
+    s.strc.fundingAnnualized = null;
+    s.strc.primaryVenue = 'binance';
+    s.strc.venues = [
+      { venue: 'binance', symbol: 'STRCUSDT', markPrice: 100, bid: 99.9, ask: 100.1, spreadBps: 20, fundingAnnualized: null, fundingIntervalHours: null, fundingUpdatedAt: nowMs, updatedAt: nowMs },
+      { venue: 'hyperliquid', symbol: 'xyz:STRC', markPrice: 100, bid: null, ask: null, spreadBps: null, fundingAnnualized: hlFunding, fundingIntervalHours: 1, fundingUpdatedAt: nowMs, updatedAt: nowMs },
+    ];
+    return s;
+  };
+  let curSnap = makeEvSnap(0);
+  const engine = new ApyxFlashLoopEngine({
+    dataDir: dir,
+    getMonitorSnapshot: () => curSnap,
+    binance: makeFakeBinance({ bid: '99.90', ask: '100.10', now: () => nowMs, shortQty: '0', longQty: '0', openOrders: [], placed: [] }),
+    binanceBinding: BINANCE_BINDING,
+    createRpcClient: () => makeFakeRpc(chain),
+    fetchImpl: (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.startsWith('https://api.paraswap.io/prices')) {
+        const parsed = new URL(url);
+        if (parsed.searchParams.get('srcToken')?.toLowerCase() === APYX_CONTRACTS.usdc.toLowerCase()) {
+          const amtIn = BigInt(parsed.searchParams.get('amount') ?? '0');
+          const out18 = (amtIn * 10n ** 18n) / 1_305_000n;
+          return new Response(JSON.stringify({
+            priceRoute: {
+              destAmount: out18.toString(),
+              contractAddress: FLASH_LOOP_CONTRACTS.paraswapV62,
+              tokenTransferProxy: FLASH_LOOP_CONTRACTS.paraswapV62,
+              gasCost: '700000',
+              bestRoute: [{ swaps: [{ swapExchanges: [{ exchange: 'CurveV1StableNG' }] }] }],
+            },
+          }), { status: 200, headers: { 'content-type': 'application/json' } });
+        }
+      }
+      return makeRouterAndBuilderFetch({
+        paraswapOpenOut: 5_000n * 10n ** 18n,
+        pendleOpenOut: 1n,
+        paraswapCloseOut: 12_000n * 1_000_000n,
+        pendleCloseOut: 12_000n * 1_000_000n,
+        builderCalls,
+      })(input, init);
+    }) as typeof fetch,
+    now: () => nowMs,
+    sleep: async () => undefined,
+    log: () => undefined,
+  });
+  try {
+    await engine.setupWallet(BASE_WALLET);
+    await engine.saveConfig({
+      requestId: 'ev-hl-cfg',
+      expectedRevision: 1,
+      config: { ...DEFAULT_FLASH_LOOP_CONFIG, minDiscountPct: 8, targetExitCrRatioPct: 92.2 },
+    }, 'sess-ev-hl');
+    const st = await engine.start({
+      requestId: 'ev-hl-start', mode: 'live', expectedRevision: 2,
+      confirmWallet: VAULT_ADDR, confirmBinanceAccount: BINANCE_BINDING.accountId,
+    }, 'sess-ev-hl');
+    const execOpen = (engine as unknown as {
+      deriveMarketContext(snap: ApyxSnapshotView, p: number | null): unknown;
+      executeOpenLoop(p: Record<string, unknown>): Promise<{ tx: { id: string } }>;
+    });
+    // 1) Hyperliquid 资费=0% 且 Binance 缺资费周期 -> 净 EV 为正，正常开仓
+    const okRes = await execOpen.executeOpenLoop({
+      blockNumber: blk, snap: curSnap, ctx: execOpen.deriveMarketContext(curSnap, 100),
+      routerPreference: 'auto', equityUsdc: 2_000, expectedEpoch: 1, expectedSessionId: st.sessionId,
+      signal: new AbortController().signal, manual: false,
+    });
+    assert.ok(okRes.tx.id);
+    engine.store.updateTx({ ...engine.store.getTx(okRes.tx.id)!, status: 'dropped', updatedAt: nowMs });
+
+    // 2) Hyperliquid 为 -195% 年化（<= 200% 放行门禁，但叠加持有期高额负 Carry 使净 EV 转负），Binance 仍缺资费（snap.strc.fundingAnnualized=null）：
+    //    EV 求解器必须看到 -195% 并以 sizing_rejected 拒绝，绝不得因主资费 null 静默当成 0% 开出负预期单
+    curSnap = makeEvSnap(-1.95);
+    await assert.rejects(
+      () => execOpen.executeOpenLoop({
+        blockNumber: blk, snap: curSnap, ctx: execOpen.deriveMarketContext(curSnap, 100),
+        routerPreference: 'auto', equityUsdc: 2_000, expectedEpoch: 1, expectedSessionId: st.sessionId,
+        signal: new AbortController().signal, manual: false,
+      }),
+      /净期望收益/,
+    );
   } finally {
     await engine.drain();
     rmSync(dir, { recursive: true, force: true });

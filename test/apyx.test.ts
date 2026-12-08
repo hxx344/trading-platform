@@ -6,12 +6,13 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { AbiCoder } from 'ethers';
-import { rollbackApyxConfigToV0205, writeJsonAtomic0600 } from '../scripts/apyx-rollback-config.ts';
+import { rollbackApyxConfigForTarget, rollbackApyxConfigToV0205, writeJsonAtomic0600 } from '../scripts/apyx-rollback-config.ts';
 import {
   APYX_ALERT_V0206_ONLY_KEYS,
   DEFAULT_APYX_ALERT_CONFIG,
 } from '../src/apyx/alerts.ts';
-import { APYX_CONTRACTS, APYX_WALLET_FILE, MORPHO_CORE_MARKETS, resolveEthRpcUrls } from '../src/apyx/contracts.ts';
+import { APYX_CONTRACTS, APYX_EXEC_DB_FILE, APYX_WALLET_FILE, MORPHO_CORE_MARKETS, resolveEthRpcUrls } from '../src/apyx/contracts.ts';
+import { evaluateStrcFundingGate } from '../src/apyx/exec-types.ts';
 import { buildPreviousOracleRoundIds, createApyxFeed } from '../src/apyx/feed.ts';
 import { apyxHttp } from '../src/apyx/http.ts';
 import {
@@ -2720,4 +2721,114 @@ test('STRC 双所并行采集与单所退化：Binance + Hyperliquid xyz:STRC �
   assert.equal(res3.ok, true);
   assert.equal(res3.comparison.venues[0]?.bid, 99.8);
   assert.ok(Math.abs((res3.comparison.fundingAnnualized ?? 0) - (-0.219)) < 1e-4);
+});
+
+test('P2 #3 evaluateStrcFundingGate venues 分支在提供 nowMs 且缺时间戳时必须 fail-closed', () => {
+  const nowMs = 1_800_000_000_000;
+  // 1) venues 条目同时缺 fundingUpdatedAt 与 updatedAt（且 fundingAtMs 为空），有 nowMs 时必须按缺失时间戳拒收
+  const missingBothTs = evaluateStrcFundingGate({
+    venues: [
+      { venue: 'binance', fundingAnnualized: -0.20, fundingUpdatedAt: null, updatedAt: null },
+      { venue: 'hyperliquid', fundingAnnualized: -0.15, fundingUpdatedAt: null, updatedAt: null },
+    ],
+    nowMs,
+  });
+  assert.equal(missingBothTs.ok, false);
+  assert.equal(missingBothTs.fundingAnnualized, null);
+
+  // 2) 单所缺时间戳、另一所有有效新鲜时间戳时，自动退化仅认有效时间戳所在交易所
+  const oneWithTs = evaluateStrcFundingGate({
+    venues: [
+      { venue: 'binance', fundingAnnualized: -0.10, fundingUpdatedAt: null, updatedAt: null },
+      { venue: 'hyperliquid', fundingAnnualized: -1.50, fundingUpdatedAt: nowMs - 5_000, updatedAt: nowMs - 5_000 },
+    ],
+    nowMs,
+  });
+  assert.equal(oneWithTs.ok, true);
+  assert.equal(oneWithTs.selectedVenue, 'hyperliquid');
+  assert.equal(oneWithTs.fundingAnnualized, -1.50);
+
+  // 3) 兼容旧版纯标量无 fundingAtMs 单测调用（无 venues）
+  const scalarCompat = evaluateStrcFundingGate({ fundingAnnualized: -0.25, nowMs });
+  assert.equal(scalarCompat.ok, true);
+  assert.equal(scalarCompat.fundingAnnualized, -0.25);
+});
+
+test('P0 #2 scripts/apyx-rollback-config.ts --target v0.231.0 离线夹回越界 CR/点差并保留 Kyber 与 apyusd-apxusd 状态', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'apyx-rollback-v0231-'));
+  const backupDir = join(dir, 'backups');
+  try {
+    const execDbPath = join(dir, APYX_EXEC_DB_FILE);
+    const execDb = new DatabaseSync(execDbPath);
+    execDb.exec(
+      'PRAGMA journal_mode=WAL;'
+      + 'CREATE TABLE apyx_exec_config (id INTEGER PRIMARY KEY CHECK (id = 1), config_json TEXT NOT NULL, revision INTEGER NOT NULL, updated_at INTEGER NOT NULL);'
+      + "CREATE TABLE apyx_positions (id TEXT PRIMARY KEY, status TEXT NOT NULL, venue TEXT, base_asset TEXT);"
+      + "CREATE TABLE apyx_exec_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);"
+      + "INSERT INTO apyx_positions VALUES ('pos-kyb-1', 'hedged', 'kyber', 'apyUSD');"
+      + "INSERT INTO apyx_exec_meta VALUES ('kyber_fill_scan_cursor', '26000000');",
+    );
+    execDb.prepare('INSERT INTO apyx_exec_config (id, config_json, revision, updated_at) VALUES (1, ?, 5, ?)').run(
+      JSON.stringify({ minCappedCr: 0.2, kyberEnabled: true, apyUsdEnabled: true, hedgeMaxSpreadBps: 250 }),
+      1_800_000_000_000,
+    );
+    execDb.close();
+
+    const flDbPath = join(dir, 'apyx-flash-loop.sqlite');
+    const flDb = new DatabaseSync(flDbPath);
+    flDb.exec('PRAGMA journal_mode=WAL; CREATE TABLE fl_config (id INTEGER PRIMARY KEY CHECK (id = 1), config_json TEXT NOT NULL, revision INTEGER NOT NULL, updated_at INTEGER NOT NULL);');
+    flDb.prepare('INSERT INTO fl_config (id, config_json, revision, updated_at) VALUES (1, ?, 4, ?)').run(
+      JSON.stringify({ ...DEFAULT_FLASH_LOOP_CONFIG, minCappedCr: 0.2, hedgeMaxSpreadBps: 450, marketKey: 'apyusd-apxusd' }),
+      1_800_000_000_000,
+    );
+    flDb.close();
+
+    // 存在 apyusd-apxusd 钱包也必须被 --target v0.231.0 放行并原样保留
+    writeFileSync(join(dir, FLASH_LOOP_WALLET_FILE), JSON.stringify({ marketId: 'apyusd-apxusd', adapterAddress: '0x1111111111111111111111111111111111111111' }));
+
+    // 1) dry-run 零写盘、零备份
+    const dry = rollbackApyxConfigForTarget({ dataDir: dir, target: 'v0.231.0', backupDir, dryRun: true, now: () => 1_800_000_001_000 });
+    assert.equal(dry.target, 'v0.231.0');
+    assert.equal(dry.backupDir, null);
+    assert.deepEqual(dry.exec?.normalizedFields, ['minCappedCr:0.2->0.5']);
+    assert.deepEqual(dry.flashLoop.normalizedFields, ['minCappedCr:0.2->0.5', 'hedgeMaxSpreadBps:450->300']);
+    assert.equal(existsSync(backupDir), false);
+
+    // 2) CLI 执行收敛并备份
+    const stdout = execFileSync(
+      process.execPath,
+      ['scripts/apyx-rollback-config.ts', '--data-dir', dir, '--target', 'v0.231.0', '--backup-dir', backupDir],
+      { encoding: 'utf8' },
+    );
+    assert.match(stdout, /minCappedCr:0\.2->0\.5/);
+    assert.match(stdout, /hedgeMaxSpreadBps:450->300/);
+    assert.equal(existsSync(backupDir), true);
+
+    const execVerify = new DatabaseSync(execDbPath);
+    const execCfg = JSON.parse((execVerify.prepare('SELECT config_json FROM apyx_exec_config WHERE id = 1').get() as { config_json: string }).config_json) as Record<string, unknown>;
+    const metaCursor = execVerify.prepare("SELECT value FROM apyx_exec_meta WHERE key = 'kyber_fill_scan_cursor'").get() as { value: string } | undefined;
+    execVerify.close();
+    assert.equal(execCfg.minCappedCr, 0.5);
+    assert.equal(execCfg.kyberEnabled, true);
+    assert.equal(metaCursor?.value, '26000000', '--target v0.231.0 必须保留 Kyber 游标');
+
+    const flVerify = new DatabaseSync(flDbPath);
+    const flCfg = JSON.parse((flVerify.prepare('SELECT config_json FROM fl_config WHERE id = 1').get() as { config_json: string }).config_json) as Record<string, unknown>;
+    flVerify.close();
+    assert.equal(flCfg.minCappedCr, 0.5);
+    assert.equal(flCfg.hedgeMaxSpreadBps, 300);
+    assert.equal(flCfg.marketKey, 'apyusd-apxusd');
+    assert.equal(flCfg.crDropStepPct, 10);
+
+    // 3) 幂等重跑不再改动或备份
+    const again = rollbackApyxConfigForTarget({ dataDir: dir, target: 'v0.231.0', backupDir, now: () => 1_800_000_002_000 });
+    assert.equal(again.exec?.changed, false);
+    assert.equal(again.flashLoop.changed, false);
+    assert.equal(again.backupDir, null);
+
+    // 4) 非法 target 必须报错退出
+    assert.throws(() => execFileSync(process.execPath, ['scripts/apyx-rollback-config.ts', '--data-dir', dir, '--target', 'v0.199.0'], { stdio: 'pipe' }));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

@@ -633,7 +633,7 @@ export function recommendCowVaultGuardDraft(input: {
   const vr = input.apyVaultRate;
   if (crValid && typeof vr === 'number' && Number.isFinite(vr) && vr >= 0.5 && vr <= 20) {
     const fullNav = cr * vr;
-    if (Number.isFinite(fullNav) && fullNav >= 0.20) {
+    if (Number.isFinite(fullNav) && fullNav >= 0.11) {
       const secBuy = clamp2(fullNav * 0.94, 0.10, 2.99);
       const secSell = clamp2(Math.max(secBuy + 0.02, fullNav * 0.955), Math.round((secBuy + 0.01) * 100) / 100, 3.50);
       secondaryMaxBuyPrice = fmt2(secBuy);

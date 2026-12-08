@@ -350,9 +350,9 @@ test('循环贷策略配置前端校验与后端 FLASH_LOOP_CONFIG_BOUNDS / vali
 
 test('金库静态 GuardConfig 护栏常数收窄至合理单价区间且跨边隔离一致', () => {
   // P2：前端护栏单价边界必须严格收窄于合约 1..1e18 极端值，杜绝错单位输入通过校验
-  assert.equal(FLASH_LOOP_GUARD_UI_BOUNDS.maxBuyPriceMinRaw, 20_000_000n);
+  assert.equal(FLASH_LOOP_GUARD_UI_BOUNDS.maxBuyPriceMinRaw, 10_000_000n);
   assert.equal(FLASH_LOOP_GUARD_UI_BOUNDS.maxBuyPriceMaxRaw, 500_000_000n);
-  assert.equal(FLASH_LOOP_GUARD_UI_BOUNDS.minSellPriceMinRaw, 20_000_000n);
+  assert.equal(FLASH_LOOP_GUARD_UI_BOUNDS.minSellPriceMinRaw, 10_000_000n);
   assert.equal(FLASH_LOOP_GUARD_UI_BOUNDS.minSellPriceMaxRaw, 500_000_000n);
   assert.equal(FLASH_LOOP_GUARD_UI_BOUNDS.emergencyMinSellPriceMinRaw, 10_000_000n);
   assert.ok(FLASH_LOOP_GUARD_UI_BOUNDS.maxBuyPriceMaxRaw < MORPHO_LOOP_MAX_PRICE_BOUND);
@@ -446,6 +446,30 @@ test('金库静态 GuardConfig 护栏常数收窄至合理单价区间且跨边�
   const recDisabledEmgFallback = recommendFlashLoopGuardDraft(null, 'apyusd-usdc', disabledEmgBase);
   assert.equal(recDisabledEmgFallback.emergencyMinSellPrice, recDisabledEmgFallback.minSellPrice);
   assert.equal(validateFlashLoopGuardDraft(recDisabledEmgFallback, MORPHO_APY_USDC_LLTV_18, 6).ok, true);
+
+  // 低 CR (< 0.20) 放宽校验下限至 $0.10：手动填写 $0.10–$0.19 与实时净值推荐均不得被 $0.20 误卡或向上夹高
+  assert.equal(
+    validateFlashLoopGuardDraft(
+      { ...DEFAULT_FLASH_LOOP_GUARD_DRAFT, maxBuyPrice: '0.12', minSellPrice: '0.15', emergencyMinSellPrice: '0.10' },
+      MORPHO_APY_USDC_LLTV_18,
+      6,
+      { referencePrice: 0.174 },
+    ).ok,
+    true,
+  );
+  assert.equal(
+    validateFlashLoopGuardDraft(
+      { ...DEFAULT_FLASH_LOOP_GUARD_DRAFT, maxBuyPrice: '0.09', minSellPrice: '0.15', emergencyMinSellPrice: '0.10' },
+      MORPHO_APY_USDC_LLTV_18,
+      6,
+    ).ok,
+    false,
+  );
+  const recLowCr = recommendFlashLoopGuardDraft(0.174, 'apyusd-usdc');
+  assert.equal(recLowCr.maxBuyPrice, '0.16');
+  assert.equal(recLowCr.minSellPrice, '0.18');
+  assert.equal(recLowCr.emergencyMinSellPrice, '0.13');
+  assert.equal(validateFlashLoopGuardDraft(recLowCr, MORPHO_APY_USDC_LLTV_18, 6, { referencePrice: 0.174 }).ok, true);
 
   // R3 静态防线：ApyxFlashLoopTab 的市场切换与「应用当前市场推荐」均走 mutateDraft（遵守 L089 editSeqRef 乐观锁）
   const flTabSrc = readFileSync(join(process.cwd(), 'web/src/ApyxFlashLoopTab.tsx'), 'utf8');
@@ -2117,15 +2141,20 @@ test('v0.206.0 R3 审查修复：ownerDeLoop 独立预言机底线、白名单�
   mockOraclePrice = 1_300_000_000_000_000_000_000_000n;
 
   // ---- 3) P2：护栏单价表单拒绝错单位输入（1e8 整数、百分比、bps、10x 放大/缩小、偏离预言机），放行合法单价 ----
-  for (const badBuy of ['102000000', '102', '9500', '10.2', '5.01', '0.19', '0.102', '0.01', '0.00000001']) {
+  for (const badBuy of ['102000000', '102', '9500', '10.2', '5.01', '0.09', '0.01', '0.00000001']) {
     const res = validateFlashLoopGuardDraft({ ...DEFAULT_FLASH_LOOP_GUARD_DRAFT, maxBuyPrice: badBuy, allowOperatorDeLoop: false });
     assert.equal(res.ok, false, `maxBuyPrice=${badBuy} 须因单位/范围非法被拦截`);
     if (!res.ok) assert.match(res.error, /合理单价|小数单价/);
   }
-  for (const badSell of ['105000000', '105', '10.5', '0.15', '0.0001']) {
+  for (const badSell of ['105000000', '105', '10.5', '0.09', '0.0001']) {
     const res = validateFlashLoopGuardDraft({ ...DEFAULT_FLASH_LOOP_GUARD_DRAFT, minSellPrice: badSell, allowOperatorDeLoop: false });
     assert.equal(res.ok, false, `minSellPrice=${badSell} 须因单位/范围非法被拦截`);
   }
+  assert.equal(
+    validateFlashLoopGuardDraft({ ...DEFAULT_FLASH_LOOP_GUARD_DRAFT, maxBuyPrice: '0.19', minSellPrice: '0.20', emergencyMinSellPrice: '0.15', allowOperatorDeLoop: false }).ok,
+    true,
+    '$0.19 常规买价下限已放宽至 $0.10，应放行',
+  );
   for (const badEmg of ['80000000', '80', '8.0', '0.09', '0.08', '0.00000001']) {
     const res = validateFlashLoopGuardDraft({ ...DEFAULT_FLASH_LOOP_GUARD_DRAFT, emergencyMinSellPrice: badEmg });
     assert.equal(res.ok, false, `emergencyMinSellPrice=${badEmg} 须被拦截`);

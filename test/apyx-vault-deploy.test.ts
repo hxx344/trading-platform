@@ -176,6 +176,14 @@ test('CoW 金库构造参数：协议与币对取平台常量，Kyber 与 apyUSD
   assert.equal(recAbnormalCr.secondaryMinSellPrice, '1.28');
   assert.equal(validateVaultGuardDraft(recAbnormalCr).ok, true);
 
+  // 低 CR（例如 anchorCr=0.12、apyVaultRate=1.45 => fullNav=0.174 >= 0.11）：apxUSD 与 apyUSD 双双按低净值推荐，不再静默回落默认值 1.26/1.28
+  const recVeryLowCr = recommendCowVaultGuardDraft({ vaultVersion: 3, anchorCr: 0.12, apyVaultRate: 1.45 });
+  assert.equal(recVeryLowCr.maxBuyPrice, '0.11');
+  assert.equal(recVeryLowCr.minSellPrice, '0.13');
+  assert.equal(recVeryLowCr.secondaryMaxBuyPrice, '0.16');
+  assert.equal(recVeryLowCr.secondaryMinSellPrice, '0.18');
+  assert.equal(validateVaultGuardDraft({ ...recVeryLowCr, allowSellOrders: true, allowSecondarySellOrders: true }).ok, true);
+
   // 关闭 Kyber 与 apyUSD：对应地址、域分隔符、副标的护栏与费率全部归零
   const off = buildCowDeployPlan(artifact, {
     owner: OWNER, operator: OPERATOR, domainName: 'Vault', domainVersion: '1', enableKyber: false, enableApyUsd: false, guard: cowGuard(),

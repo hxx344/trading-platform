@@ -170,9 +170,9 @@ export function isValidBytes32Hex(value: unknown): value is string {
 
 // 前端护栏合理单位边界（P2：收窄至 apyUSD 现实单价区间，绝不照搬合约 1..1e18 极端值，拦截 10x/1000x/百分比/bps/1e8 原始整数等错单位输入）
 export const FLASH_LOOP_GUARD_UI_BOUNDS = {
-  maxBuyPriceMinRaw: 20_000_000n, // $0.20 (loan/apyUSD, 1e8 标度)
+  maxBuyPriceMinRaw: 10_000_000n, // $0.10 (loan/apyUSD, 1e8 标度)
   maxBuyPriceMaxRaw: 500_000_000n, // $5.00 (loan/apyUSD, 1e8 标度)
-  minSellPriceMinRaw: 20_000_000n, // $0.20
+  minSellPriceMinRaw: 10_000_000n, // $0.10
   minSellPriceMaxRaw: 500_000_000n, // $5.00
   emergencyMinSellPriceMinRaw: 10_000_000n, // $0.10（允许深度脱锚紧急降杠杆，仍拦截 10x 填小/最小单位错位）
   emergencyMinSellPriceMaxRaw: 500_000_000n, // $5.00

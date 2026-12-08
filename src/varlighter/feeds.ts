@@ -47,6 +47,8 @@ export interface DepthSnapshot {
   at: number; bid: number; ask: number; bid1k: number | null; ask1k: number | null; bid100k: number | null; ask100k: number | null;
   bids?: readonly (readonly [number, number])[];
   asks?: readonly (readonly [number, number])[];
+  /** 交易所推送携带的区块/撮合毫秒时间戳（可选，Hyperliquid l2Book 有）。 */
+  src?: number | null;
 }
 /** 当前盘口最多可沉默这么久；用于样本时，其确认时刻与样本时刻也须在这个窗口内。 */
 export const DEPTH_MAX_GAP_MS = 120_000;
@@ -56,7 +58,7 @@ export const MAX_DEPTH_MARKETS = 10;
 /** 盘口快照附带的每侧最多档位数（供实时可用深度裁剪计算）。 */
 export const DEPTH_BOOK_LEVELS = 20;
 
-export function depthSnapshot(book: { bids: [number, number][]; asks: [number, number][] }, at: number): DepthSnapshot {
+export function depthSnapshot(book: { bids: [number, number][]; asks: [number, number][] }, at: number, src?: number | null): DepthSnapshot {
   if (!book.bids.length || !book.asks.length) throw new Error('盘口为空');
   if (book.bids[0][0] >= book.asks[0][0]) throw new Error('盘口倒挂');
   return {
@@ -65,6 +67,7 @@ export function depthSnapshot(book: { bids: [number, number][]; asks: [number, n
     bid100k: vwap(book.bids, 100_000), ask100k: vwap(book.asks, 100_000),
     bids: book.bids.slice(0, DEPTH_BOOK_LEVELS).map(([price, size]) => [price, size] as const),
     asks: book.asks.slice(0, DEPTH_BOOK_LEVELS).map(([price, size]) => [price, size] as const),
+    ...(src !== undefined ? { src } : {}),
   };
 }
 /** Hyperliquid l2Book 的 levels（[买, 卖]，每档 {px, sz, n}，已从最优排好，各 20 档）。 */
@@ -278,6 +281,9 @@ function prune<T extends { at: number } | number>(points: T[], cutoff: number): 
 /** 某个市场的一档买卖价变了（已记入历史之后调用）。监听方自己处理异常。 */
 export type TopListener = (marketId: number) => void;
 
+/** 某个市场的 L2 盘口更新回调（已生成快照之后调用）。 */
+export type DepthListener = (marketId: number, snapshot: DepthSnapshot) => void;
+
 /** 行情流的共同接口（Lighter 两个场所与 Entropy）：按市场编号回看某一时刻的一档，以及订阅了完整盘口的市场的当前冲击。 */
 export interface LiveStream {
   readonly venueName: string;
@@ -291,6 +297,8 @@ export interface LiveStream {
   topChangedAt?(marketId: number, t: number): number | null;
   /** 接收时刻为 at 的那个一档点所依据的推送自带的交易所毫秒时间（docs/dexspread.md 第 63 节）；不是最近一个点、或推送没带时间为 null。只供逐笔录制。 */
   topSource?(marketId: number, at: number): number | null;
+  /** 交易所推送相对本机接收时间的滚动中位滞后（毫秒），缺少字段或超出 600 秒异常时为 null。 */
+  medianLagMs?(): number | null;
   /** t 时刻所在连续连接区间的存活证明时刻（同连接段内最新收包或段结束时刻，不晚于 t）；用于区分静默但健康的 bbo 与真断线。 */
   segmentAliveAt?(t: number): number | null;
   /** 要订阅完整盘口的市场：编号 → 订阅用的代码（Lighter 不用，Entropy 是 io: 代码）；新加的立即订阅，去掉的退订。 */
@@ -391,8 +399,8 @@ export class LighterStream implements LiveStream {
   /** 当前最新一档挂单量：仅用于实时查数，不影响历史事件数组长度。 */
   private readonly liveTopSizes = new Map<number, LiveTopSize>();
 
-  private readonly options: { url?: string; venue?: Venue; connect: Connect; now?: () => number; log?: (line: string) => void; onTop?: TopListener };
-  constructor(options: { url?: string; venue?: Venue; connect: Connect; now?: () => number; log?: (line: string) => void; onTop?: TopListener }) { this.options = options; }
+  private readonly options: { url?: string; venue?: Venue; connect: Connect; now?: () => number; log?: (line: string) => void; onTop?: TopListener; onDepth?: DepthListener };
+  constructor(options: { url?: string; venue?: Venue; connect: Connect; now?: () => number; log?: (line: string) => void; onTop?: TopListener; onDepth?: DepthListener }) { this.options = options; }
   private now(): number { return (this.options.now ?? Date.now)(); }
   get venueName(): string { return VENUE_NAMES[this.options.venue ?? 'rh']; }
   get running(): boolean { return !this.closed && (this.socket !== null || this.retry !== null); }
@@ -672,6 +680,12 @@ export class LighterStream implements LiveStream {
       book.error = book.bestBid === null || book.bestAsk === null ? '盘口为空' : '盘口倒挂，重新订阅';
     }
     this.syncBookTop(id, book, now);
+    if (this.options.onDepth && book.synced && book.bestBid !== null && book.bestAsk !== null && book.bestBid < book.bestAsk) {
+      const snap = this.depth(id);
+      if (snap) {
+        try { this.options.onDepth(id, snap); } catch { /* 订阅方自行防御 */ }
+      }
+    }
   }
 
   /** ticker 的一条：无效（缺价、倒挂、缺撮合时间）就丢掉已有的、回到只用盘口；撮合时间倒退的旧消息不收。 */
@@ -909,6 +923,7 @@ export class HyperliquidStream implements LiveStream {
   private readonly liveTopSizes = new Map<number, LiveTopSize>();
   /** 每个市场最近一个一档点的接收时刻与它所依据的推送的区块时间（第 63 节）。 */
   private readonly topSources = new Map<number, { at: number; src: number }>();
+  private readonly lagSamples: number[] = [];
   private readonly segments: Segment[] = [];
   private readonly marketHealth = new MarketDataHealth();
   private state: Omit<StreamStatus, 'markets'> = { connected: false, connectedAt: null, lastMessageAt: null, reconnects: 0, lastError: null, bytes: 0, bytesSince: null };
@@ -927,8 +942,8 @@ export class HyperliquidStream implements LiveStream {
   private confirms: number[] = [];
   private postId = 0;
   private readonly posts = new Map<number, BookConfirmation>();
-  private readonly options: { url?: string; venue?: HyperliquidVenue; connect: Connect; now?: () => number; log?: (line: string) => void; onTop?: TopListener };
-  constructor(options: { url?: string; venue?: HyperliquidVenue; connect: Connect; now?: () => number; log?: (line: string) => void; onTop?: TopListener }) { this.options = options; }
+  private readonly options: { url?: string; venue?: HyperliquidVenue; connect: Connect; now?: () => number; log?: (line: string) => void; onTop?: TopListener; onDepth?: DepthListener };
+  constructor(options: { url?: string; venue?: HyperliquidVenue; connect: Connect; now?: () => number; log?: (line: string) => void; onTop?: TopListener; onDepth?: DepthListener }) { this.options = options; }
   private now(): number { return (this.options.now ?? Date.now)(); }
   get venueName(): string { return VENUE_NAMES[this.options.venue ?? 'entropy']; }
   get running(): boolean { return !this.closed && (this.socket !== null || this.retry !== null); }
@@ -1023,6 +1038,20 @@ export class HyperliquidStream implements LiveStream {
   topSource(marketId: number, at: number): number | null {
     const source = this.topSources.get(marketId);
     return source && source.at === at ? source.src : null;
+  }
+  medianLagMs(): number | null {
+    if (!this.lagSamples.length) return null;
+    const sorted = [...this.lagSamples].sort((a, b) => a - b);
+    return sorted[Math.floor(sorted.length / 2)]!;
+  }
+  private noteSourceLag(now: number, time: unknown): number | null {
+    if (typeof time !== 'number' || !Number.isSafeInteger(time) || time <= 0) return null;
+    const lag = now - time;
+    if (Math.abs(lag) <= 600_000) {
+      this.lagSamples.push(lag);
+      if (this.lagSamples.length > 128) this.lagSamples.shift();
+    }
+    return time;
   }
   /** t 时刻所在连续连接区间的存活证明时刻（未断线且已收包时的 lastMessageAt，历史分段为 segment.end，不晚于 t）；不在连续区间返回 null。 */
   segmentAliveAt(t: number): number | null {
@@ -1135,10 +1164,14 @@ export class HyperliquidStream implements LiveStream {
     if (channel === 'l2Book' && payload) {
       const coin = typeof payload.coin === 'string' ? payload.coin : '';
       const book = this.books.get(coin), topId = this.byCoin.get(coin);
+      const src = this.noteSourceLag(now, payload.time);
       let levels: ReturnType<typeof parseL2Levels> | undefined;
       try {
         levels = parseL2Levels(payload);
-        if (book) { book.snapshot = depthSnapshot(levels, now); book.error = null; }
+        if (book) {
+          book.snapshot = depthSnapshot(levels, now, src);
+          book.error = null;
+        }
       } catch (error) {
         if (book) { book.snapshot = null; book.error = errorText(error); }
         // 单边仍可更新在途确认；先让读取深度的调用方看到快照已失效。
@@ -1147,6 +1180,9 @@ export class HyperliquidStream implements LiveStream {
       if (topId !== undefined) {
         const bid = levels.bids[0], ask = levels.asks[0];
         this.pushedTop(topId, now, bid?.[0] ?? null, ask?.[0] ?? null, bid?.[1] ?? null, ask?.[1] ?? null, payload.time, true);
+        if (this.options.onDepth && book?.snapshot) {
+          try { this.options.onDepth(topId, { ...book.snapshot }); } catch { /* 订阅方自行防御 */ }
+        }
       }
       return;
     }
@@ -1180,6 +1216,8 @@ export class HyperliquidStream implements LiveStream {
       const previous = this.top.get(id)?.at(-1);
       if (previous?.bid === bid && previous.ask === ask && previous.at >= this.segments.at(-1)!.start && now - previous.at < ENTROPY_BOOK_TOP_MS) {
         this.liveTopSizes.set(id, { bid, ask, bidSz, askSz, at: now });
+        const src = this.noteSourceLag(now, time);
+        if (src !== null) this.topSources.set(id, { at: now, src });
         return;
       }
     }
@@ -1190,7 +1228,8 @@ export class HyperliquidStream implements LiveStream {
     if (bid === null || ask === null || !(bid > 0 && ask >= bid)) return;
     this.marketHealth.received(now, this.segments.at(-1));
     this.liveTopSizes.set(id, { bid, ask, bidSz, askSz, at: now });
-    if (typeof time === 'number' && Number.isSafeInteger(time) && time > 0) this.topSources.set(id, { at: now, src: time }); else this.topSources.delete(id);
+    const src = this.noteSourceLag(now, time);
+    if (src !== null) this.topSources.set(id, { at: now, src }); else this.topSources.delete(id);
     const points = this.top.get(id) ?? [], previous = points.at(-1);
     points.push({ at: now, bid, ask, mark: null, index: null, funding: null });
     this.top.set(id, points);
@@ -1214,7 +1253,7 @@ export class HyperliquidStream implements LiveStream {
     }
     this.state.connected = false;
     this.marketHealth.disconnect();
-    this.subscribed.clear(); this.posts.clear(); this.confirmations.clear(); this.books.clear(); this.liveTopSizes.clear(); this.topSources.clear();
+    this.subscribed.clear(); this.posts.clear(); this.confirmations.clear(); this.books.clear(); this.liveTopSizes.clear(); this.topSources.clear(); this.lagSamples.length = 0;
     if (socket) { socket.onopen = socket.onmessage = socket.onclose = socket.onerror = null; try { socket.close(); } catch { /* 已关闭 */ } }
     if (reason) { this.state.lastError = reason; this.state.reconnects++; }
     if (!this.closed && reason !== null) this.schedule();

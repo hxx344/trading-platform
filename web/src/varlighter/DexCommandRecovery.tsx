@@ -8,7 +8,9 @@ import { dexCommandStatusUrl, dexPendingCommands, type PendingDexCommand } from 
 const labels: Record<DexOperation, string> = {
   settings: '策略参数', 'pair-mode': '配对策略', 'live-settings': '实盘设置', 'live-close': '实盘平仓',
   'live-dismiss': '实盘人工结清', 'live-resume': '恢复实盘', 'scalp-config': '剥头皮配置',
-  'scalp-close': '剥头皮平仓', 'scalp-dismiss': '剥头皮人工结清', 'scalp-resume': '恢复剥头皮', 'arb-config': '自适应套利配置',
+  'scalp-close': '剥头皮平仓', 'scalp-dismiss': '剥头皮人工结清', 'scalp-resume': '恢复剥头皮',
+  'maker-config': '预测挂单配置', 'maker-stop': '预测挂单停机', 'maker-reset-paper': '清空预测挂单模拟盘',
+  'arb-config': '自适应套利配置',
   'order-bench-start': '启动下单测速', 'order-bench-stop': '停止下单测速', 'order-bench-reconcile': '核对测速单', 'order-bench-settle': '人工结清测速单',
 };
 

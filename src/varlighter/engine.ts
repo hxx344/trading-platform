@@ -13,6 +13,8 @@ import type { ReplayJob } from './replay-worker.ts';
 import { SCALP_PRESETS, defaultScalpPairParams, parseScalpLiveConfig, parseScalpPairKey, recommendedScalpPreset, scalpRequest, type ScalpLiveConfig } from './scalp.ts';
 import type { ScalpJob, ScalpRejected } from './scalp-worker.ts';
 import { createBinanceScalpFeed, SCALP_LEAD_RACE_CONNECTIONS, SCALP_LEAD_TOP_MAX_AGE_MS } from './binance-scalp-feed.ts';
+import { createMakerEngine } from './maker-engine.ts';
+import type { MakerConfig } from './maker-types.ts';
 import { createLowLatencyWs, resolveHostIps } from './low-latency-ws.ts';
 import { ACCOUNT_VENUE_NAMES, isSeparateHlMode } from './accounts.ts';
 import { IDENTITY_MAX_GAP_BPS } from './model.ts';
@@ -98,7 +100,7 @@ import { ATTENTION_BLOCKS, DEFAULT_GLOBAL, DEFAULT_SYMBOL, DIRECTIONS, ParamsErr
   deviationToClose, markToMarket, openBlocker, openPosition, positionSpread, readGlobalParams, readSymbolParams, recommendParams, upgradeDirection, upgradeGlobal,
   CLOSE_REASON_NAMES, DIRECTION_NAMES, type DecideOverrides, type Direction, type GlobalParams, type LegFees, type Position, type SymbolParams } from './strategy.ts';
 import { COOLDOWN_KEY, SAMPLE_RETENTION_DAYS, SETTINGS_KEY, type LegacyUpgrade, type VarLighterStore } from './store.ts';
-import type { AccountsRefreshResult, AccountsView, ArbCandidateView, ArbConfigBounds, ArbHistoryView, ArbSparkPoint, ArbSummaryView, ArbView, AutoView, BacktestView, CatalogEntry, ScalpCandidateView, ScalpFeeModelView, ScalpLiveView, ScalpView, DepthStatus, GateView, LegRef, LivePositionMark, LiveStats, LiveTradeView, OrphanRow, PairModeResult, PairStrategyMode, PushStats, PollStats, PositionMark, ReadinessItem, ReadinessView, SamplesView, Settings, SignalsView, TicksView, SourceState, StateRow, StateView,
+import type { AccountsRefreshResult, AccountsView, ArbCandidateView, ArbConfigBounds, ArbHistoryView, ArbSparkPoint, ArbSummaryView, ArbView, AutoView, BacktestView, CatalogEntry, ScalpCandidateView, ScalpFeeModelView, ScalpLiveView, ScalpView, DepthStatus, GateView, LegRef, LivePositionMark, LiveStats, LiveTradeView, MakerTelemetryView, MakerView, OrphanRow, PairModeResult, PairStrategyMode, PushStats, PollStats, PositionMark, ReadinessItem, ReadinessView, SamplesView, Settings, SignalsView, TicksView, SourceState, StateRow, StateView,
   ScalpAccountSummaryView, ScalpLeadLegRef, ScalpProfitView, ScalpTelemetryView, SymbolPoint, SymbolView, VenueAccountView, VenuePositionView, VenueStatus, LiveView } from './views.ts';
 
 export const VAR_POLL_MS = 60_000;
@@ -606,13 +608,19 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       const cand = scalpCandidateOf(pairKey);
       if (cand) scalpTrader?.onLeadTick(cand, nowMs);
     },
+    onSymbolTick: (binanceSymbol, top, nowMs) => {
+      if (!running) return;
+      makerEngine?.onBinanceTick(binanceSymbol, top, nowMs);
+    },
     onHeartbeat: (pairKey, _binanceSymbol, _top, nowMs) => {
       if (!running) return;
       scalpTrader?.onLeadHeartbeat(pairKey, nowMs);
     },
     onTargetsChanged: () => {
+      makerEngine?.rebuildCandidates();
+      syncMakerFeedTargets();
       syncHyperliquidMarkets('entropy');
-      recording.syncLegs();
+      updateDepth();
     },
     onLagSample: ({ at, rawMs, queueMs, wireRawMs, clockOffsetMs }) => {
       if (rawMs !== null) {
@@ -1260,6 +1268,47 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       logProfitError,
     );
   }
+  const nonRecordingDepthCount = new Map<LiveVenue, number>();
+  let makerEngine: ReturnType<typeof createMakerEngine>;
+  function syncMakerFeedTargets(): void {
+    if (makerEngine) binanceScalpFeed.setMakerSymbols(makerEngine.activeBinanceSymbols());
+  }
+  makerEngine = createMakerEngine({
+    store,
+    now,
+    monoNow,
+    log,
+    getVenueMarkets: venue => live.get(venue)!.markets,
+    getVenueMarket: (venue, symbol) => live.get(venue)!.bySymbol.get(symbol),
+    getStream: venue => live.get(venue)!.stream,
+    isDepthSubscribed: (venue, marketId) => live.get(venue)!.tickIds.has(marketId),
+    isDepthSlotFull: venue => (nonRecordingDepthCount.get(venue) ?? 0) >= MAX_DEPTH_MARKETS,
+    streamsRunning: () => running && !liveStop.signal.aborted,
+    pairsSnapshot: () => pairs,
+    feeSnapshot: () => {
+      const mainAddr = liveKeys?.read().keys.entropy?.address ?? accountSource().accounts.entropy?.address ?? null;
+      if (mainAddr) {
+        try {
+          const snap = store.latestEntropyFeeSnapshot(entropyAccountHashOf(mainAddr));
+          if (snap) return snap;
+        } catch { /* 忽略无效地址 */ }
+      }
+      return latestScalpFeeSnapshot();
+    },
+    fallbackEntropyFeeBps: market => legFeeBps(settings.global, 'entropy', market.takerFeeBps),
+    hedgeVenueFeeBps: (venue, market) => legFeeBps(settings.global, venue, market.takerFeeBps) ?? market.takerFeeBps ?? 0,
+    binanceFeed: binanceScalpFeed,
+    onConfigOrStateChanged: () => {
+      if (liveStop.signal.aborted) return;
+      syncMakerFeedTargets();
+      if (running) {
+        syncStreams();
+        syncHyperliquidMarkets('entropy');
+        updateDepth();
+      }
+    },
+  });
+  syncMakerFeedTargets();
   const scalpOf = (): ScalpTrader => scalpTrader ?? reject('unavailable', '这个服务没有开启实盘', 503);
   const liveOf = (): LiveTrader => liveTrader ?? reject('unavailable', '这个服务没有开启实盘', 503);
   const liveFailure = (error: unknown): never => {
@@ -2126,6 +2175,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
         used.add('entropy');
       }
     }
+    for (const venue of makerEngine?.usedVenues() ?? []) used.add(venue);
     return used;
   }
   /** 两腿手续费：手动值优先，其次目录；任一腿取不到为 null。 */
@@ -2181,6 +2231,8 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       for (const leg of [pair.a, pair.b]) { const key = `${leg.venue}:${leg.market.id}`; pushPairs.set(key, [...pushPairs.get(key) ?? [], pair]); }
     }
     // 重启后参数与持仓先于配对就有了：配对一建好就补上要订阅盘口的腿与 Hyperliquid 要订阅的市场。
+    makerEngine?.rebuildCandidates();
+    syncMakerFeedTargets();
     updateDepth();
     syncHyperliquidMarkets();
     queueActiveBaselines();
@@ -2244,10 +2296,11 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     if (lastBlockedByPair.size > LAST_BLOCKED_MAX) lastBlockedByPair.delete(lastBlockedByPair.keys().next().value!);
   }
 
-  /** 订阅完整盘口的腿：启用的与有持仓的配对的行情流腿，名额有余时再加上逐笔录制名单里的币种，每个场所最多 MAX_DEPTH_MARKETS 条；同步给各场所的行情流。 */
+  /** 订阅完整盘口的腿：先保障双腿持仓/启用（1–2级），再分配预测挂单持仓/启用（3–4级），余量给逐笔录制，每场所至多 MAX_DEPTH_MARKETS 条。 */
   function updateDepth(): void {
     // 有持仓的配对排在前面：腿数到上限时先保住持仓腿的 l2Book 盘口；剥头皮只读一档行情，不挤占 l2Book 槽位。
     const open = held(), depthActive = [...twoLegActiveKeys()].sort((x, y) => Number(open.has(y)) - Number(open.has(x)) || (x < y ? -1 : x > y ? 1 : 0));
+    const makerTargets = makerEngine?.activeDepthTargets() ?? [];
     for (const runtime of live.values()) {
       const wanted = new Map<string, LegInfo>();
       for (const key of depthActive) {
@@ -2257,6 +2310,18 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       for (const [key, entry] of runtime.depth) if (wanted.get(key)?.market.id !== entry.leg.market.id) runtime.depth.delete(key);
       for (const [key, leg] of wanted) if (!runtime.depth.has(key)) runtime.depth.set(key, { leg, at: null, error: null });
       const subscribed = new Map([...runtime.depth.values()].map(({ leg }) => [leg.market.id, leg.market.coin ?? (isHyperliquidVenue(leg.venue) ? hyperliquidCoinOf(leg.venue, leg.symbol) : leg.symbol)]));
+      // 预测挂单持仓与启用配对（3–4 级）：只在尚有空槽时接入对应腿，优先保住持仓配对。
+      for (const mt of makerTargets) {
+        if (subscribed.size >= MAX_DEPTH_MARKETS) break;
+        if (runtime.venue === mt.hedgeVenue) {
+          const market = runtime.bySymbol.get(mt.hedgeSymbol);
+          if (market && !subscribed.has(market.id)) subscribed.set(market.id, market.coin ?? market.symbol);
+        } else if (runtime.venue === 'entropy') {
+          const market = runtime.bySymbol.get(mt.entropySymbol);
+          if (market && !subscribed.has(market.id)) subscribed.set(market.id, market.coin ?? hyperliquidCoinOf('entropy', market.symbol));
+        }
+      }
+      nonRecordingDepthCount.set(runtime.venue, subscribed.size);
       // 逐笔录制（第 50 节）：Lighter 场所的一档要订完整盘口与 ticker 才有逐笔精度。实盘的腿先占名额，
       // 录制名单里的币种按名单顺序用剩下的；排不上的仍按全市场行情（约每秒一批）录。Hyperliquid 的一档来自 bbo，不占盘口。
       if (!isHyperliquidVenue(runtime.venue)) {
@@ -2297,6 +2362,10 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
         for (const pos of scalpTrader?.active() ?? []) {
           if (pos.leadVenue === 'binance') coins.set(pos.entropyMarketId, pos.entropySymbol);
         }
+        for (const sym of makerEngine?.activeEntropySymbols() ?? []) {
+          const market = runtime.bySymbol.get(sym);
+          if (market) coins.set(market.id, market.coin ?? hyperliquidCoinOf('entropy', market.symbol));
+        }
       }
       stream.setMarkets(coins);
     }
@@ -2304,6 +2373,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
 
   function scalpFeedWanted(): boolean {
     if (!running || liveStop.signal.aborted) return false;
+    if (makerEngine?.feedWanted()) return true;
     if (scalpBrowsed) return true;
     if (scalpTrader?.ordersExpected()) return true;
     if ((scalpTrader?.active().length ?? 0) > 0) return true;
@@ -2313,23 +2383,32 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     return false;
   }
 
-  /** 启停各场所的行情流：有组合、手动配对或剥头皮用到的场所才连。 */
+  /** 启停各场所的行情流：有组合、手动配对、剥头皮或预测挂单用到的场所才连。 */
   function syncStreams(): void {
     const used = usedVenues();
     for (const runtime of live.values()) {
       const want = running && used.has(runtime.venue);
       if (want && !runtime.stream) {
+        const onDepth = (id: number, snapshot: DepthSnapshot) => {
+          if (!running) return;
+          const lag = runtime.venue === 'entropy' && runtime.stream instanceof HyperliquidStream
+            ? runtime.stream.medianLagMs()
+            : null;
+          makerEngine?.onVenueDepth(runtime.venue, id, snapshot, lag);
+        };
         runtime.stream = isHyperliquidVenue(runtime.venue)
-          ? new HyperliquidStream({ venue: runtime.venue, connect: open, now, log, onTop: id => onTop(runtime.venue, id) })
-          : new LighterStream({ venue: runtime.venue, connect: open, now, log, onTop: id => onTop(runtime.venue, id) });
+          ? new HyperliquidStream({ venue: runtime.venue, connect: open, now, log, onTop: id => onTop(runtime.venue, id), onDepth })
+          : new LighterStream({ venue: runtime.venue, connect: open, now, log, onTop: id => onTop(runtime.venue, id), onDepth });
         runtime.stream.start();
         if (isHyperliquidVenue(runtime.venue)) syncHyperliquidMarkets(runtime.venue);
         updateDepth();
       }
-      if (!want && runtime.stream) { runtime.stream.close(); runtime.stream = null; runtime.depth.clear(); runtime.tickIds = new Set(); }
+      if (!want && runtime.stream) { runtime.stream.close(); runtime.stream = null; runtime.depth.clear(); runtime.tickIds = new Set(); nonRecordingDepthCount.set(runtime.venue, 0); }
     }
     syncScalpFeedTargets();
+    syncMakerFeedTargets();
     if (scalpFeedWanted()) binanceScalpFeed.start();
+    if (running && !liveStop.signal.aborted) makerEngine?.start();
     syncPrivateStreams();
   }
 
@@ -2978,6 +3057,8 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     prunedScalp += await pruneBatches(() => store.pruneScalpLinkHist(time, PRUNE_BATCH));
     if (prunedScalp > 0) scalpTelemetryCache.bump();
     if (await pruneBatches(() => store.pruneScalpTrades(time, PRUNE_BATCH)) > 0) scalpProfitCache.bump();
+    await pruneBatches(() => store.pruneMakerOrders(time, PRUNE_BATCH));
+    await pruneBatches(() => store.pruneMakerTrades(time, PRUNE_BATCH));
     firsts.clear(); firstSample = undefined;
   }
   function firstOf(key: string): number | null {
@@ -4677,6 +4758,11 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
           return state ? { id, state } : undefined;
         }
         case 'settings-revision': return { revision: Number(id) };
+        case 'maker-config': return { config: makerEngine.config() };
+        case 'maker-runtime': {
+          const rt = makerEngine.runtime();
+          return { on: makerEngine.config().on, mode: makerEngine.config().mode, sessionId: rt.sessionId };
+        }
         default: return undefined;
       }
     },
@@ -4684,6 +4770,11 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       accounts: accountsView, accountsRefresh: refreshAccountsNow,
       live: liveView, liveKeys: setLiveKeys, liveKeysRemove: removeLiveKeys, liveSettings, liveClose, liveDismiss, liveResume,
       scalp: scalpView, scalpTelemetry: scalpTelemetryView, scalpProfit: scalpProfitView, scalpConfig, scalpClose, scalpDismiss, scalpResume,
+      maker: (options?: { touch?: boolean }) => makerEngine.view(options),
+      makerTelemetry: (hours?: string | null, limit?: string | null, symbol?: string | null) => makerEngine.telemetryView({ hours, limit, symbol }),
+      makerConfig: (body: unknown, command?: DexCommandWrite): MakerConfig => makerEngine.updateConfig(body, command),
+      makerStop: (body: unknown, command?: DexCommandWrite): MakerConfig => makerEngine.stop(body, command),
+      makerResetPaper: (command?: DexCommandWrite) => makerEngine.resetPaper(command),
       arb: arbView, arbHistory: arbHistoryViewAsync, arbConfig: updateArbConfig, arbBacktest,
       entropyCost: (from?: unknown, to?: unknown, limit?: unknown, account?: unknown) => entropyCost.view(from, to, limit, account),
       entropyCostSync: () => entropyCost.sync(true),
@@ -4796,6 +4887,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
           retryAgent();
           liveTrader?.tick();
           scalpTrader?.tick();
+          makerEngine.tick(time);
           if (warmQueue.size && !busy.has('warm')) background('warm', () => warmTrackers(() => context.stopped()));
           if (time >= nextLive) { nextLive = time + LIVE_TICK_MS; try { sampleLive(); } catch (error) { log(`varlighter: 行情流配对采样失败：${message(error)}`); } }
           if (time >= nextPrune && !busy.has('prune')) { nextPrune = time + PRUNE_MS; background('prune', () => pruneSamples(time, () => context.stopped())); }
@@ -4830,6 +4922,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
         ]);
         historyWorkers.clear();
         await watcher; await Promise.allSettled([...jobs, ...(activeRefresh ? [activeRefresh] : []), entropyCost.idle()]);
+        makerEngine.close();
         flushScalpTelemetry(true);
       }
     },
@@ -4851,6 +4944,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       void orderBencher.idle();
       void recording.close();
       if (tickReader) { try { tickReader.close(); } catch { /* 正在关闭 */ } tickReader = null; }
+      makerEngine.close();
       flushScalpTelemetry(true);
       syncStreams(); store.close();
     },

@@ -2666,11 +2666,13 @@ DEX 页面发送策略设置、配对策略切换、双腿实盘与单边剥头�
 - **影响面与待改/新增文件清单**：
   - **M1 新增**：`src/varlighter/maker-types.ts`、`src/varlighter/maker-signal.ts`、`src/varlighter/maker-paper.ts`、`src/varlighter/maker-engine.ts`、`web/src/varlighter/VarLighterMaker.tsx`、`web/src/varlighter/varlighter-maker-form.ts`、`test/dex-maker-signal.test.ts`、`test/dex-maker-paper.test.ts`、`web/test/varlighter-maker-form.test.mjs`。
   - **M1 修改**：
-    - `src/varlighter/binance-scalp-feed.ts`（`TimedTopQuote` 增可选 `src`；支持合并 `scalp` 与 `maker` 目标列表，不因 `scalp.on = false` 停订）；
+    - `src/varlighter/binance-scalp-feed.ts`（`TimedTopQuote` 增可选 `src`、支持 `onSymbolTick` 与 `matchBinanceMakerEntry`；支持合并 `scalp` 与 `maker` 目标列表，不因 `scalp.on = false` 停订）；
+    - `src/varlighter/feeds.ts`（`DepthSnapshot` 增可选 `src`、`HyperliquidStream`/`LighterStream` 暴露 `onDepth` 回调并记录 `medianLagMs`）；
+    - `src/varlighter/entropy-cost.ts`（增 `entropyMakerExchangeFeeBps` 与 `entropyTier3MakerFee` 按 HL `userAddRate` / 目录折算拆账，负毛费率与零费率不倒乘返佣比例）；
     - `src/varlighter/engine.ts`（接入 `makerEngine`、在 `updateDepth()` 槽位上限 `MAX_DEPTH_MARKETS = 10` 内按优先级为 `maker` 启用标的分配 Entropy `l2Book` 与 Lighter `order_book`+`ticker` 槽位，槽位不足时显式报阻塞原因不静默降级）；
-    - `src/varlighter/store.ts`（`state` 表新增 `maker_*` KV 键 + 新增只加不改的遥测明细表 `maker_orders` / `maker_trades`，遵守保留期清理）；
-    - `src/varlighter/views.ts`、`src/dex/http.ts`、`src/dex/host.ts`、`src/dex/trade-commands.ts`、`tools/mcp/readonly.ts`；
-    - `web/src/route-parse.ts`、`web/src/varlighter/varlighter-form.ts`、`web/src/varlighter/VarLighterPage.tsx`、`web/src/styles.css`（仅在文末《本服务》新增一节，不改旧样式）、`scripts/dev-varlighter.ts`、`scripts/test.ts`。
+    - `src/varlighter/store.ts`（`state` 表新增 `maker_*` KV 键 + 新增只加不改的遥测明细表 `maker_orders` / `maker_trades`，遵守保留期清理并支持可重入事务）；
+    - `src/varlighter/views.ts`、`src/dex/http.ts`、`src/dex/host.ts`、`src/dex/trade-commands.ts`、`src/read-token.ts`、`src/read-view.ts`、`tools/mcp/readonly.ts`；
+    - `web/src/route-parse.ts`（同时支持 `#/varlighter/maker` 与 `#/varlighter?tab=maker`）、`web/src/varlighter/varlighter-form.ts`、`web/src/varlighter/VarLighterPage.tsx`、`web/src/varlighter/dex-trade-requests.ts`、`web/src/varlighter/DexCommandRecovery.tsx`、`web/src/varlighter/varlighter.css`（文末追加 `.vl-maker-*` 设计令牌规则，零首页样式负担）、`scripts/dev-varlighter.ts`、`web/test/varlighter-form.test.mjs`。
   - **M2 新增/修改**（在 M1 基础上增量叠加）：新增 `src/varlighter/entropy-private.ts`、`src/varlighter/maker-live.ts`、`test/dex-maker-live.test.ts`；修改 `src/live/hyperliquid-signing.ts`、`src/varlighter/orders.ts`、`src/varlighter/engine.ts`、`src/varlighter/live.ts`。
   - **不改动范围**：`arb`（`live.ts`）现有开平仓策略逻辑、`scalp-live.ts` 现有逻辑、`ticks.sqlite` 表结构与录制线程、`install.sh` 与 systemd 单元。
 - **失败时的表现**：

@@ -17,7 +17,7 @@ const displayGets = [
   /^\/api\/apyx(?:\/history)?$/,
   // Pure read-only historical/catalog/paper views (never live positions, balances, pending orders, wallets, previews, or credential status).
   // Note: arb/history and active fundingbook/state advance timestamps and gain bandwidth savings via READ_BASE delta patches.
-  /^\/api\/varlighter\/(?:arb\/history|scalp\/(?:telemetry|profit))$/,
+  /^\/api\/varlighter\/(?:arb\/history|scalp\/(?:telemetry|profit)|maker\/telemetry)$/,
   /^\/api\/fundingbook\/(?:state|round)$/,
   /^\/api\/aster-wick\/(?:telemetry|history)$/,
   /^\/api\/native-spread\/symbols$/,

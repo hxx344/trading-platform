@@ -74,7 +74,52 @@ export function entropyTier3Fee(
   const ex = entropyExchangeFeeBps(catalogFeeBps, snap);
   if (!ex) return null;
   const clampedRebate = Number.isFinite(rebateRate) ? Math.min(ENTROPY_MAX_REBATE_RATE, Math.max(0, rebateRate)) : ENTROPY_T3_REBATE_RATE;
-  const rebateBps = ex.feeBps * clampedRebate;
+  const rebateBps = ex.feeBps > 0 ? ex.feeBps * clampedRebate : 0;
+  return {
+    grossFeeBps: ex.feeBps,
+    rebateRate: clampedRebate,
+    rebateBps,
+    netFeeBps: ex.feeBps - rebateBps,
+    source: ex.source,
+  };
+}
+
+/**
+ * Entropy Maker（ALO 挂单）单边实扣费率（bps）：
+ * - 有 `userAddRate` 快照时按 HL 挂单费率 × 部署方缩放换算（正费率才扣减推荐/质押折扣，负费率即交易所原生 Maker 返佣保持原值）；
+ * - 无快照时按目录 Taker 费率 × (1.5 / 4.5) 估算标准 Tier 0 Maker 费率（1.5 bps）。
+ */
+export function entropyMakerExchangeFeeBps(
+  catalogTakerFeeBps: number | null,
+  snap: Pick<StoredEntropyFeeSnapshot, 'userAddRate' | 'referralDiscount' | 'stakingDiscount'> | null,
+  options?: { defaultRefMult?: number },
+): { feeBps: number; source: 'snapshot' | 'catalog' } | null {
+  const validCatalog = typeof catalogTakerFeeBps === 'number' && Number.isFinite(catalogTakerFeeBps) && catalogTakerFeeBps >= 0 ? catalogTakerFeeBps : null;
+  if (snap && typeof snap.userAddRate === 'number' && Number.isFinite(snap.userAddRate)) {
+    const refMult = validCatalog !== null ? validCatalog / 4.5 : options?.defaultRefMult;
+    if (refMult === undefined) return null;
+    const refDisc = typeof snap.referralDiscount === 'number' && Number.isFinite(snap.referralDiscount) ? Math.min(1, Math.max(0, snap.referralDiscount)) : 0;
+    const stakeDisc = typeof snap.stakingDiscount === 'number' && Number.isFinite(snap.stakingDiscount) ? Math.min(1, Math.max(0, snap.stakingDiscount)) : 0;
+    const rawBps = snap.userAddRate * 10_000 * refMult;
+    return {
+      feeBps: rawBps > 0 ? rawBps * (1 - refDisc) * (1 - stakeDisc) : rawBps,
+      source: 'snapshot',
+    };
+  }
+  if (validCatalog !== null) return { feeBps: validCatalog * (1.5 / 4.5), source: 'catalog' };
+  return null;
+}
+
+/** Entropy Maker + T3 返佣拆账：仅当交易所实扣 > 0 时乘返佣比例，原生负 Maker 费率不倒乘 1.3。 */
+export function entropyTier3MakerFee(
+  catalogTakerFeeBps: number | null,
+  snap: Pick<StoredEntropyFeeSnapshot, 'userAddRate' | 'referralDiscount' | 'stakingDiscount'> | null,
+  rebateRate = ENTROPY_T3_REBATE_RATE,
+): EntropyFeeBreakdownBps | null {
+  const ex = entropyMakerExchangeFeeBps(catalogTakerFeeBps, snap);
+  if (!ex) return null;
+  const clampedRebate = Number.isFinite(rebateRate) ? Math.min(ENTROPY_MAX_REBATE_RATE, Math.max(0, rebateRate)) : ENTROPY_T3_REBATE_RATE;
+  const rebateBps = ex.feeBps > 0 ? ex.feeBps * clampedRebate : 0;
   return {
     grossFeeBps: ex.feeBps,
     rebateRate: clampedRebate,

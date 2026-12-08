@@ -8,7 +8,7 @@ import { BENCH_CLIENT_ID_BASE, ORDER_BENCH_HISTORY_KEY, ORDER_BENCH_PENDING_KEY,
 import { cloidOf } from '../src/varlighter/orders.ts';
 import { openVarLighterStore, VARLIGHTER_FILE } from '../src/varlighter/store.ts';
 import { openTickStore, TICK_SEQ, type TickRow } from '../src/varlighter/tick-store.ts';
-import type { AccountsView, EntropyCostView, SignalsView, TicksView } from '../src/varlighter/views.ts';
+import type { AccountsView, EntropyCostView, MakerTelemetryView, MakerView, SignalsView, TicksView } from '../src/varlighter/views.ts';
 import { assertMasked, moduleReader } from './module-read-fixture.ts';
 
 const now = Date.UTC(2026, 10, 28), pair = 'lighter:NVDA|entropy:NVDA';
@@ -204,4 +204,38 @@ test('Entropy 双账户的实际成交、资金费、预期返佣和失败状态
   assert.deepEqual(one.fills, all.fills.filter(fill => fill.account === 'entropy_scalp'));
   assert.deepEqual(one.fills.map(fill => fill.feeUsd), [0.01, 0.01]);
   assert.deepEqual(r.calls, before);
+});
+
+test('预测挂单视图与遥测经只读令牌读取、无外网请求且执行权限与脱敏校验', async t => {
+  const dir = fixtureDir();
+  const s = openVarLighterStore(join(dir, VARLIGHTER_FILE));
+  try {
+    s.upsertMakerOrder({
+      id: 'mo-read-1', sessionId: 'mk-read', mode: 'observe', pairKey: pair, symbol: 'NVDA', side: 'buy', role: 'open',
+      strictness: 'strict', qty: 1.5, quotePrice: 181.9, predFairE: 182.0, refMicroB: 182.05, refLighterMid: 182.2, queueAheadSz: 2,
+      status: 'canceled', cancelReason: `故障 ${addr} https://${host}/x ${ip}`, touched: true,
+      simPlaceMs: 550, simCancelMs: 500, simNotifyMs: 250, simHedgeMs: 320,
+      createdAt: now - 5_000, restingAt: now - 4_000, cancelReqAt: now - 3_000, doneAt: now - 2_500,
+      fillPrice: null, hedgeExpectedPx: 182.2, hedgePrice: null, hedgeAt: null, hedgeSlipBps: null, cancelTotalMs: 500,
+      markout1sBps: null, markout3sBps: null, markout10sBps: null, markoutL1sBps: null, markoutL3sBps: null, markoutL10sBps: null,
+      note: '测试挂单',
+    });
+  } finally { s.close(); }
+
+  const r = await dexReader(t, dir, {});
+  const pub = r.issue(['public']);
+  assert.equal((await r.read('/api/varlighter/maker', pub)).status, 403);
+  assert.equal((await r.read('/api/varlighter/maker/telemetry', pub)).status, 403);
+
+  const pageMaker = await (await r.page('/api/varlighter/maker')).json() as MakerView;
+  const tokMaker = await (await r.read('/api/varlighter/maker')).json() as MakerView;
+  assert.equal(tokMaker.mode, 'observe');
+  assertMasked(pageMaker, tokMaker, [addr, host, ip]);
+
+  const pageTel = await (await r.page('/api/varlighter/maker/telemetry?hours=24&limit=10')).json() as MakerTelemetryView;
+  const tokTel = await (await r.read('/api/varlighter/maker/telemetry?hours=24&limit=10')).json() as MakerTelemetryView;
+  assert.equal(tokTel.ordersTotal, 1);
+  assert.equal(tokTel.funnel.touchWithoutFill, 1);
+  assertMasked(pageTel, tokTel, [addr, host, ip]);
+  assert.deepEqual(r.calls, [], '只读读取不允许触发任何外部行情/交易所请求');
 });

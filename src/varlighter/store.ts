@@ -33,6 +33,14 @@ import {
   SCALP_PROFIT_RETENTION_DAYS,
   type StoredScalpTrade,
 } from './scalp-profit.ts';
+import {
+  MAKER_ACTIVE_KEY,
+  MAKER_ORDERS_RETENTION_DAYS,
+  MAKER_RUNTIME_KEY,
+  MAKER_TRADES_RETENTION_DAYS,
+  type MakerOrderRecord,
+  type MakerTradeRecord,
+} from './maker-types.ts';
 
 export const VARLIGHTER_FILE = 'varlighter.sqlite';
 /** 样本保留天数：约 300 个配对每分钟各一条（两腿都是行情流的配对每 20 秒一条、启用的每 5 秒一条，条数随这类配对的个数变），容量估算见 docs/varlighter.md 第 7 节。 */
@@ -294,6 +302,77 @@ export function openVarLighterStore(file: string) {
     );
     CREATE INDEX IF NOT EXISTS scalp_trades_closed ON scalp_trades(closed_at ASC, id ASC);
     CREATE INDEX IF NOT EXISTS scalp_trades_pair_closed ON scalp_trades(pair_key, closed_at ASC, id ASC);
+    CREATE TABLE IF NOT EXISTS maker_orders (
+      id TEXT PRIMARY KEY,
+      session_id TEXT NOT NULL,
+      mode TEXT NOT NULL,
+      pair_key TEXT NOT NULL,
+      symbol TEXT NOT NULL,
+      side TEXT NOT NULL,
+      role TEXT NOT NULL,
+      strictness TEXT NOT NULL,
+      qty REAL NOT NULL,
+      quote_price REAL NOT NULL,
+      pred_fair_e REAL NOT NULL,
+      ref_micro_b REAL NOT NULL,
+      ref_lighter_mid REAL NOT NULL,
+      queue_ahead_sz REAL NOT NULL,
+      status TEXT NOT NULL,
+      cancel_reason TEXT,
+      touched INTEGER NOT NULL DEFAULT 0,
+      sim_place_ms INTEGER NOT NULL,
+      sim_cancel_ms INTEGER NOT NULL,
+      sim_notify_ms INTEGER NOT NULL,
+      sim_hedge_ms INTEGER NOT NULL,
+      created_at INTEGER NOT NULL,
+      resting_at INTEGER,
+      cancel_req_at INTEGER,
+      done_at INTEGER,
+      fill_price REAL,
+      hedge_expected_px REAL,
+      hedge_price REAL,
+      hedge_at INTEGER,
+      hedge_slip_bps REAL,
+      cancel_total_ms INTEGER,
+      markout_1s_bps REAL,
+      markout_3s_bps REAL,
+      markout_10s_bps REAL,
+      markout_l1s_bps REAL,
+      markout_l3s_bps REAL,
+      markout_l10s_bps REAL,
+      note TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS maker_orders_created ON maker_orders(created_at DESC, id DESC);
+    CREATE INDEX IF NOT EXISTS maker_orders_pair_created ON maker_orders(pair_key, created_at DESC, id DESC);
+    CREATE TABLE IF NOT EXISTS maker_trades (
+      id TEXT PRIMARY KEY,
+      session_id TEXT NOT NULL,
+      mode TEXT NOT NULL,
+      pair_key TEXT NOT NULL,
+      symbol TEXT NOT NULL,
+      side TEXT NOT NULL,
+      strictness TEXT NOT NULL,
+      qty REAL NOT NULL,
+      notional_usd REAL NOT NULL,
+      opened_at INTEGER NOT NULL,
+      closed_at INTEGER NOT NULL,
+      entry_price_e REAL NOT NULL,
+      entry_price_l REAL NOT NULL,
+      exit_price_e REAL NOT NULL,
+      exit_price_l REAL NOT NULL,
+      gross_usd REAL NOT NULL,
+      fees_usd REAL NOT NULL,
+      gross_fees_usd REAL NOT NULL,
+      rebate_usd REAL NOT NULL,
+      net_before_rebate_usd REAL NOT NULL,
+      net_usd REAL NOT NULL,
+      reason TEXT NOT NULL,
+      markout_1s_bps REAL,
+      markout_3s_bps REAL,
+      markout_10s_bps REAL
+    );
+    CREATE INDEX IF NOT EXISTS maker_trades_closed ON maker_trades(closed_at DESC, id DESC);
+    CREATE INDEX IF NOT EXISTS maker_trades_pair_closed ON maker_trades(pair_key, closed_at DESC, id DESC);
     CREATE INDEX IF NOT EXISTS events_at ON events(at);
     CREATE INDEX IF NOT EXISTS events_kind_id ON events(kind, id);`);
     // v0.81.0、v0.82.0 给旧表加的可空列；新版本不再写旧表，但旧库可能还没有这些列（读旧样本时按列名读）。
@@ -633,7 +712,139 @@ export function openVarLighterStore(file: string) {
     hypePriceUsd: nullable(row.hype_price_usd),
     recordedAt: row.recorded_at as number,
   });
+  // 预测挂单观察模式与 M1 遥测/平仓流水（docs/dexspread.md 第 66 节）：新表，旧版本不读不写。
+  const makerOrderColumns = `id, session_id, mode, pair_key, symbol, side, role, strictness, qty, quote_price, pred_fair_e,
+    ref_micro_b, ref_lighter_mid, queue_ahead_sz, status, cancel_reason, touched, sim_place_ms, sim_cancel_ms, sim_notify_ms, sim_hedge_ms,
+    created_at, resting_at, cancel_req_at, done_at, fill_price, hedge_expected_px, hedge_price, hedge_at, hedge_slip_bps, cancel_total_ms,
+    markout_1s_bps, markout_3s_bps, markout_10s_bps, markout_l1s_bps, markout_l3s_bps, markout_l10s_bps, note`;
+  const upsertMakerOrderStmt = db.prepare(`INSERT INTO maker_orders(${makerOrderColumns})
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      session_id = excluded.session_id, mode = excluded.mode, pair_key = excluded.pair_key, symbol = excluded.symbol,
+      side = excluded.side, role = excluded.role, strictness = excluded.strictness, qty = excluded.qty,
+      quote_price = excluded.quote_price, pred_fair_e = excluded.pred_fair_e, ref_micro_b = excluded.ref_micro_b,
+      ref_lighter_mid = excluded.ref_lighter_mid, queue_ahead_sz = excluded.queue_ahead_sz, status = excluded.status,
+      cancel_reason = excluded.cancel_reason, touched = excluded.touched, sim_place_ms = excluded.sim_place_ms,
+      sim_cancel_ms = excluded.sim_cancel_ms, sim_notify_ms = excluded.sim_notify_ms, sim_hedge_ms = excluded.sim_hedge_ms,
+      created_at = excluded.created_at, resting_at = excluded.resting_at, cancel_req_at = excluded.cancel_req_at, done_at = excluded.done_at,
+      fill_price = excluded.fill_price, hedge_expected_px = excluded.hedge_expected_px, hedge_price = excluded.hedge_price,
+      hedge_at = excluded.hedge_at, hedge_slip_bps = excluded.hedge_slip_bps, cancel_total_ms = excluded.cancel_total_ms,
+      markout_1s_bps = excluded.markout_1s_bps, markout_3s_bps = excluded.markout_3s_bps, markout_10s_bps = excluded.markout_10s_bps,
+      markout_l1s_bps = excluded.markout_l1s_bps, markout_l3s_bps = excluded.markout_l3s_bps, markout_l10s_bps = excluded.markout_l10s_bps,
+      note = excluded.note`);
+  const selectMakerOrdersAll = db.prepare(`SELECT ${makerOrderColumns} FROM maker_orders WHERE created_at >= ? AND created_at <= ? ORDER BY created_at DESC, id DESC LIMIT ?`);
+  const selectMakerOrdersPair = db.prepare(`SELECT ${makerOrderColumns} FROM maker_orders WHERE pair_key = ? AND created_at >= ? AND created_at <= ? ORDER BY created_at DESC, id DESC LIMIT ?`);
+  const countMakerOrdersAll = db.prepare('SELECT COUNT(*) AS n FROM maker_orders WHERE created_at >= ? AND created_at <= ?');
+  const countMakerOrdersPair = db.prepare('SELECT COUNT(*) AS n FROM maker_orders WHERE pair_key = ? AND created_at >= ? AND created_at <= ?');
+  const earliestMakerOrderAll = db.prepare('SELECT MIN(created_at) AS first FROM maker_orders');
+  const earliestMakerOrderPair = db.prepare('SELECT MIN(created_at) AS first FROM maker_orders WHERE pair_key = ?');
+  const pruneMakerOrdersStmt = db.prepare('DELETE FROM maker_orders WHERE id IN (SELECT id FROM maker_orders WHERE created_at < ? ORDER BY created_at ASC, id ASC LIMIT ?)');
+  const makerTradeColumns = `id, session_id, mode, pair_key, symbol, side, strictness, qty, notional_usd, opened_at, closed_at,
+    entry_price_e, entry_price_l, exit_price_e, exit_price_l, gross_usd, fees_usd, gross_fees_usd, rebate_usd,
+    net_before_rebate_usd, net_usd, reason, markout_1s_bps, markout_3s_bps, markout_10s_bps`;
+  const upsertMakerTradeStmt = db.prepare(`INSERT INTO maker_trades(${makerTradeColumns})
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      session_id = excluded.session_id, mode = excluded.mode, pair_key = excluded.pair_key, symbol = excluded.symbol,
+      side = excluded.side, strictness = excluded.strictness, qty = excluded.qty, notional_usd = excluded.notional_usd,
+      opened_at = excluded.opened_at, closed_at = excluded.closed_at, entry_price_e = excluded.entry_price_e,
+      entry_price_l = excluded.entry_price_l, exit_price_e = excluded.exit_price_e, exit_price_l = excluded.exit_price_l,
+      gross_usd = excluded.gross_usd, fees_usd = excluded.fees_usd, gross_fees_usd = excluded.gross_fees_usd,
+      rebate_usd = excluded.rebate_usd, net_before_rebate_usd = excluded.net_before_rebate_usd, net_usd = excluded.net_usd,
+      reason = excluded.reason, markout_1s_bps = excluded.markout_1s_bps, markout_3s_bps = excluded.markout_3s_bps,
+      markout_10s_bps = excluded.markout_10s_bps`);
+  const backfillMakerTradeMarkoutStmt = db.prepare('UPDATE maker_trades SET markout_1s_bps = ?, markout_3s_bps = ?, markout_10s_bps = ? WHERE id = ?');
+  const selectMakerTradesAll = db.prepare(`SELECT ${makerTradeColumns} FROM maker_trades WHERE closed_at >= ? AND closed_at <= ? ORDER BY closed_at DESC, id DESC LIMIT ?`);
+  const selectMakerTradesPair = db.prepare(`SELECT ${makerTradeColumns} FROM maker_trades WHERE pair_key = ? AND closed_at >= ? AND closed_at <= ? ORDER BY closed_at DESC, id DESC LIMIT ?`);
+  const countMakerTradesAll = db.prepare('SELECT COUNT(*) AS n FROM maker_trades WHERE closed_at >= ? AND closed_at <= ?');
+  const countMakerTradesPair = db.prepare('SELECT COUNT(*) AS n FROM maker_trades WHERE pair_key = ? AND closed_at >= ? AND closed_at <= ?');
+  const earliestMakerTradeAll = db.prepare('SELECT MIN(closed_at) AS first FROM maker_trades');
+  const earliestMakerTradePair = db.prepare('SELECT MIN(closed_at) AS first FROM maker_trades WHERE pair_key = ?');
+  const selectMakerTradePairs = db.prepare('SELECT pair_key FROM maker_trades GROUP BY pair_key ORDER BY COUNT(*) DESC, pair_key ASC');
+  const pruneMakerTradesStmt = db.prepare('DELETE FROM maker_trades WHERE id IN (SELECT id FROM maker_trades WHERE closed_at < ? ORDER BY closed_at ASC, id ASC LIMIT ?)');
+  const clearObserveMakerOrdersStmt = db.prepare("DELETE FROM maker_orders WHERE mode = 'observe'");
+  const clearObserveMakerTradesStmt = db.prepare("DELETE FROM maker_trades WHERE mode = 'observe'");
+  const makerOrderParams = (o: MakerOrderRecord) => [
+    o.id, o.sessionId, o.mode, o.pairKey, o.symbol, o.side, o.role, o.strictness, o.qty, o.quotePrice, o.predFairE,
+    o.refMicroB, o.refLighterMid, o.queueAheadSz, o.status, o.cancelReason, o.touched ? 1 : 0,
+    o.simPlaceMs, o.simCancelMs, o.simNotifyMs, o.simHedgeMs, o.createdAt, o.restingAt, o.cancelReqAt, o.doneAt,
+    o.fillPrice, o.hedgeExpectedPx, o.hedgePrice, o.hedgeAt, o.hedgeSlipBps, o.cancelTotalMs,
+    o.markout1sBps, o.markout3sBps, o.markout10sBps, o.markoutL1sBps, o.markoutL3sBps, o.markoutL10sBps, o.note,
+  ] as const;
+  const mapMakerOrder = (row: Record<string, unknown>): MakerOrderRecord => ({
+    id: row.id as string,
+    sessionId: row.session_id as string,
+    mode: row.mode === 'live' ? 'live' : 'observe',
+    pairKey: row.pair_key as string,
+    symbol: row.symbol as string,
+    side: row.side === 'sell' ? 'sell' : 'buy',
+    role: row.role === 'close' ? 'close' : 'open',
+    strictness: row.strictness === 'optimistic' ? 'optimistic' : 'strict',
+    qty: row.qty as number,
+    quotePrice: row.quote_price as number,
+    predFairE: row.pred_fair_e as number,
+    refMicroB: row.ref_micro_b as number,
+    refLighterMid: row.ref_lighter_mid as number,
+    queueAheadSz: row.queue_ahead_sz as number,
+    status: row.status as MakerOrderRecord['status'],
+    cancelReason: (row.cancel_reason as string | null) ?? null,
+    touched: row.touched === 1,
+    simPlaceMs: row.sim_place_ms as number,
+    simCancelMs: row.sim_cancel_ms as number,
+    simNotifyMs: row.sim_notify_ms as number,
+    simHedgeMs: row.sim_hedge_ms as number,
+    createdAt: row.created_at as number,
+    restingAt: nullable(row.resting_at),
+    cancelReqAt: nullable(row.cancel_req_at),
+    doneAt: nullable(row.done_at),
+    fillPrice: nullable(row.fill_price),
+    hedgeExpectedPx: nullable(row.hedge_expected_px),
+    hedgePrice: nullable(row.hedge_price),
+    hedgeAt: nullable(row.hedge_at),
+    hedgeSlipBps: nullable(row.hedge_slip_bps),
+    cancelTotalMs: nullable(row.cancel_total_ms),
+    markout1sBps: nullable(row.markout_1s_bps),
+    markout3sBps: nullable(row.markout_3s_bps),
+    markout10sBps: nullable(row.markout_10s_bps),
+    markoutL1sBps: nullable(row.markout_l1s_bps),
+    markoutL3sBps: nullable(row.markout_l3s_bps),
+    markoutL10sBps: nullable(row.markout_l10s_bps),
+    note: row.note as string,
+  });
+  const makerTradeParams = (t: MakerTradeRecord) => [
+    t.id, t.sessionId, t.mode, t.pairKey, t.symbol, t.side, t.strictness, t.qty, t.notionalUsd, t.openedAt, t.closedAt,
+    t.entryPriceE, t.entryPriceL, t.exitPriceE, t.exitPriceL, t.grossUsd, t.feesUsd, t.grossFeesUsd, t.rebateUsd,
+    t.netBeforeRebateUsd, t.netUsd, t.reason, t.markout1sBps, t.markout3sBps, t.markout10sBps,
+  ] as const;
+  const mapMakerTrade = (row: Record<string, unknown>): MakerTradeRecord => ({
+    id: row.id as string,
+    sessionId: row.session_id as string,
+    mode: row.mode === 'live' ? 'live' : 'observe',
+    pairKey: row.pair_key as string,
+    symbol: row.symbol as string,
+    side: row.side === 'sell' ? 'sell' : 'buy',
+    strictness: row.strictness === 'optimistic' ? 'optimistic' : 'strict',
+    qty: row.qty as number,
+    notionalUsd: row.notional_usd as number,
+    openedAt: row.opened_at as number,
+    closedAt: row.closed_at as number,
+    entryPriceE: row.entry_price_e as number,
+    entryPriceL: row.entry_price_l as number,
+    exitPriceE: row.exit_price_e as number,
+    exitPriceL: row.exit_price_l as number,
+    grossUsd: row.gross_usd as number,
+    feesUsd: row.fees_usd as number,
+    grossFeesUsd: row.gross_fees_usd as number,
+    rebateUsd: row.rebate_usd as number,
+    netBeforeRebateUsd: row.net_before_rebate_usd as number,
+    netUsd: row.net_usd as number,
+    reason: row.reason as string,
+    markout1sBps: nullable(row.markout_1s_bps),
+    markout3sBps: nullable(row.markout_3s_bps),
+    markout10sBps: nullable(row.markout_10s_bps),
+  });
   const transaction = <T>(work: () => T): T => {
+    if (db.isTransaction) return work();
     db.exec('BEGIN IMMEDIATE');
     try { const result = work(); db.exec('COMMIT'); return result; } catch (error) { if (db.isTransaction) db.exec('ROLLBACK'); throw error; }
   };
@@ -1064,6 +1275,69 @@ export function openVarLighterStore(file: string) {
     },
     pruneScalpTrades(now: number, limit: number): number {
       return Number(pruneScalpTradesStmt.run(now - SCALP_PROFIT_RETENTION_DAYS * 86_400_000, limit).changes);
+    },
+    upsertMakerOrder(order: MakerOrderRecord): void {
+      upsertMakerOrderStmt.run(...makerOrderParams(order));
+    },
+    upsertMakerOrdersBatch(orders: readonly MakerOrderRecord[]): void {
+      if (!orders.length) return;
+      transaction(() => {
+        for (const order of orders) upsertMakerOrderStmt.run(...makerOrderParams(order));
+      });
+    },
+    makerOrdersRecent(from: number, to: number, pairKey: string | null, limit: number): MakerOrderRecord[] {
+      if (limit <= 0) return [];
+      const rows = pairKey
+        ? selectMakerOrdersPair.all(pairKey, from, to, limit)
+        : selectMakerOrdersAll.all(from, to, limit);
+      return (rows as Record<string, unknown>[]).map(mapMakerOrder);
+    },
+    makerOrdersCount(from: number, to: number, pairKey: string | null): number {
+      const row = (pairKey ? countMakerOrdersPair.get(pairKey, from, to) : countMakerOrdersAll.get(from, to)) as { n: number };
+      return row.n;
+    },
+    earliestMakerOrderAt(pairKey?: string | null): number | null {
+      const row = (pairKey ? earliestMakerOrderPair.get(pairKey) : earliestMakerOrderAll.get()) as { first: number | null } | undefined;
+      return typeof row?.first === 'number' ? row.first : null;
+    },
+    pruneMakerOrders(now: number, limit: number): number {
+      return Number(pruneMakerOrdersStmt.run(now - MAKER_ORDERS_RETENTION_DAYS * 86_400_000, limit).changes);
+    },
+    upsertMakerTrade(trade: MakerTradeRecord): void {
+      upsertMakerTradeStmt.run(...makerTradeParams(trade));
+    },
+    backfillMakerTradeMarkout(tradeId: string, markout1sBps: number | null, markout3sBps: number | null, markout10sBps: number | null): void {
+      backfillMakerTradeMarkoutStmt.run(markout1sBps, markout3sBps, markout10sBps, tradeId);
+    },
+    makerTradesRecent(from: number, to: number, pairKey: string | null, limit: number): MakerTradeRecord[] {
+      if (limit <= 0) return [];
+      const rows = pairKey
+        ? selectMakerTradesPair.all(pairKey, from, to, limit)
+        : selectMakerTradesAll.all(from, to, limit);
+      return (rows as Record<string, unknown>[]).map(mapMakerTrade);
+    },
+    makerTradesCount(from: number, to: number, pairKey: string | null): number {
+      const row = (pairKey ? countMakerTradesPair.get(pairKey, from, to) : countMakerTradesAll.get(from, to)) as { n: number };
+      return row.n;
+    },
+    earliestMakerTradeAt(pairKey?: string | null): number | null {
+      const row = (pairKey ? earliestMakerTradePair.get(pairKey) : earliestMakerTradeAll.get()) as { first: number | null } | undefined;
+      return typeof row?.first === 'number' ? row.first : null;
+    },
+    makerTradePairs(): string[] {
+      return (selectMakerTradePairs.all() as { pair_key: string }[]).map(row => row.pair_key);
+    },
+    pruneMakerTrades(now: number, limit: number): number {
+      return Number(pruneMakerTradesStmt.run(now - MAKER_TRADES_RETENTION_DAYS * 86_400_000, limit).changes);
+    },
+    resetMakerPaper(at: number, nextRuntime: unknown): void {
+      transaction(() => {
+        clearObserveMakerOrdersStmt.run();
+        clearObserveMakerTradesStmt.run();
+        writeState.run(MAKER_ACTIVE_KEY, '[]', at);
+        writeState.run(MAKER_RUNTIME_KEY, JSON.stringify(nextRuntime), at);
+        insertEvent.run(at, 'maker', null, '预测挂单观察盘模拟仓位与累计统计已重置');
+      });
     },
     /**
      * 首次启动的一次性迁移（已有完成标记时什么都不做，返回 false）：旧持仓与成交换成两腿口径复制到新表，旧参数（settings）

@@ -53,6 +53,11 @@ export interface VarLighterViews {
   scalpClose(body: unknown, command?: DexCommandWrite): unknown;
   scalpDismiss(body: unknown, command?: DexCommandWrite): unknown;
   scalpResume(command?: DexCommandWrite): unknown;
+  maker(options?: { touch?: boolean }): unknown;
+  makerTelemetry(hours: string | null, limit: string | null, symbol: string | null): unknown;
+  makerConfig(body: unknown, command?: DexCommandWrite): unknown;
+  makerStop(body: unknown, command?: DexCommandWrite): unknown;
+  makerResetPaper(command?: DexCommandWrite): unknown;
   arb(): unknown;
   arbHistory(symbol: string | null, hours: string | null, points?: string | null): Promise<unknown> | unknown;
   arbConfig(body: unknown, command?: DexCommandWrite): Promise<unknown> | unknown;
@@ -132,6 +137,11 @@ export function varLighterViews(holder: VarLighterHolder): VarLighterViews {
     scalpClose: (body, command) => engine().views.scalpClose(body, command),
     scalpDismiss: (body, command) => engine().views.scalpDismiss(body, command),
     scalpResume: command => engine().views.scalpResume(command),
+    maker: options => engine().views.maker(options),
+    makerTelemetry: (hours, limit, symbol) => engine().views.makerTelemetry(hours, limit, symbol),
+    makerConfig: (body, command) => engine().views.makerConfig(body, command),
+    makerStop: (body, command) => engine().views.makerStop(body, command),
+    makerResetPaper: command => engine().views.makerResetPaper(command),
     arb: () => engine().views.arb(),
     arbHistory: (symbol, hours, points) => engine().views.arbHistory(symbol, hours === null ? undefined : hours, points === null || points === undefined ? undefined : points),
     arbConfig: (body, command) => engine().views.arbConfig(body, command),
@@ -210,6 +220,14 @@ function parseScalpTelemetryQuery(query: URLSearchParams): { hours: string | nul
   const allowed = new Set(['hours', 'limit', 'symbol']);
   for (const key of query.keys()) {
     if (!allowed.has(key)) throw new VarLighterError(400, 'invalid_params', `剥头皮遥测查询包含未知参数 ${key.slice(0, 40)}`);
+  }
+  return { hours: query.get('hours'), limit: query.get('limit'), symbol: query.get('symbol') };
+}
+
+function parseMakerTelemetryQuery(query: URLSearchParams): { hours: string | null; limit: string | null; symbol: string | null } {
+  const allowed = new Set(['hours', 'limit', 'symbol']);
+  for (const key of query.keys()) {
+    if (!allowed.has(key)) throw new VarLighterError(400, 'invalid_params', `预测挂单遥测查询包含未知参数 ${key.slice(0, 40)}`);
   }
   return { hours: query.get('hours'), limit: query.get('limit'), symbol: query.get('symbol') };
 }
@@ -304,6 +322,14 @@ export async function routePage(views: VarLighterViews, request: DexPageRequest,
     if (method === 'POST' && path === 'scalp/close') return { status: 200, body: views.scalpClose(body, command) };
     if (method === 'POST' && path === 'scalp/dismiss') return { status: 200, body: views.scalpDismiss(body, command) };
     if (method === 'POST' && path === 'scalp/resume') return { status: 200, body: views.scalpResume(command) };
+    if (method === 'GET' && path === 'maker') return { status: 200, body: views.maker({ touch: request.noFetch !== true }) };
+    if (method === 'GET' && path === 'maker/telemetry') {
+      const q = parseMakerTelemetryQuery(query);
+      return { status: 200, body: views.makerTelemetry(q.hours, q.limit, q.symbol) };
+    }
+    if (method === 'POST' && path === 'maker/config') return { status: 200, body: views.makerConfig(body, command) };
+    if (method === 'POST' && path === 'maker/stop') return { status: 200, body: views.makerStop(body, command) };
+    if (method === 'POST' && path === 'maker/reset-paper') return { status: 200, body: views.makerResetPaper(command) };
     if (method === 'GET' && path === 'arb') return { status: 200, body: views.arb() };
     if (method === 'GET' && path === 'arb/history') {
       const q = parseArbHistoryQuery(query);

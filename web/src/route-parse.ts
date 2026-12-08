@@ -11,7 +11,7 @@ export type FundingBookTab = 'overview' | 'plan' | 'paper' | 'settings';
 const FUNDINGBOOK_TABS: readonly FundingBookTab[] = ['plan', 'paper', 'settings'];
 export type MevTab = 'overview' | 'opportunities' | 'transactions' | 'pools' | 'settings' | 'deploy';
 const MEV_TABS: readonly MevTab[] = ['opportunities', 'transactions', 'pools', 'settings', 'deploy'];
-export type VarLighterTab = 'overview' | 'arb' | 'scalp' | 'detail' | 'accounts' | 'ready' | 'lead' | 'order-bench';
+export type VarLighterTab = 'overview' | 'arb' | 'scalp' | 'maker' | 'detail' | 'accounts' | 'ready' | 'lead' | 'order-bench';
 const PAIR_ID = /^[0-9A-Za-z_-]{1,64}$/;
 
 export function parseRoute(hash: string): Route {
@@ -36,10 +36,19 @@ export function parseRoute(hash: string): Route {
   if (hash === '#/news') return { page: 'news' };
   if (hash === '#/var-screener') return { page: 'var-screener' };
   if (hash === '#/varlighter') return { page: 'varlighter', tab: 'overview', symbol: null };
+  if (hash.startsWith('#/varlighter?')) {
+    const tab = new URLSearchParams(hash.slice('#/varlighter?'.length)).get('tab');
+    if (tab === 'maker') return { page: 'varlighter', tab: 'maker', symbol: null };
+    if (tab === 'scalp' || tab === 'arb' || tab === 'accounts' || tab === 'ready' || tab === 'lead' || tab === 'order-bench' || tab === 'detail') {
+      return { page: 'varlighter', tab, symbol: null };
+    }
+    return { page: 'varlighter', tab: 'overview', symbol: null };
+  }
   // v0.112.0 去掉了模拟盘页签，旧链接回到总览。
   if (hash === '#/varlighter/paper') return { page: 'varlighter', tab: 'overview', symbol: null };
   if (hash === '#/varlighter/arb') return { page: 'varlighter', tab: 'arb', symbol: null };
   if (hash === '#/varlighter/scalp') return { page: 'varlighter', tab: 'scalp', symbol: null };
+  if (hash === '#/varlighter/maker') return { page: 'varlighter', tab: 'maker', symbol: null };
   if (hash === '#/varlighter/accounts') return { page: 'varlighter', tab: 'accounts', symbol: null };
   if (hash === '#/varlighter/ready') return { page: 'varlighter', tab: 'ready', symbol: null };
   if (hash === '#/varlighter/lead') return { page: 'varlighter', tab: 'lead', symbol: null };

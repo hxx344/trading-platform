@@ -4,7 +4,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import { withTempDir } from './helpers/temp-dir.ts';
-import { ENTROPY_MAX_REBATE_RATE, ENTROPY_REFERRER_REBATE_RATE, ENTROPY_T3_REBATE_RATE, ENTROPY_T3_SELF_REBATE_RATE, accountHashOf, createEntropyCostCollector, entropyTier3Fee, parseEntropyFills, parseHypeHourlyCandles, parseHypeMid, parseHyperliquidUserFees } from '../src/varlighter/entropy-cost.ts';
+import { ENTROPY_MAX_REBATE_RATE, ENTROPY_REFERRER_REBATE_RATE, ENTROPY_T3_REBATE_RATE, ENTROPY_T3_SELF_REBATE_RATE, accountHashOf, createEntropyCostCollector, entropyMakerExchangeFeeBps, entropyTier3Fee, entropyTier3MakerFee, parseEntropyFills, parseHypeHourlyCandles, parseHypeMid, parseHyperliquidUserFees } from '../src/varlighter/entropy-cost.ts';
 import { openVarLighterStore } from '../src/varlighter/store.ts';
 import { localDexForward, openVarLighter, varLighterViews } from '../src/dex/host.ts';
 import type { MarketSpec } from '../src/varlighter/model.ts';
@@ -728,3 +728,26 @@ test('entropy-cost view() 缓存：按 (hash, from, to, fillVersion) 复用、�
     assert.equal(fillsSpy.mock.callCount(), 6, '跨连接写入后 PRAGMA data_version 变化须立即失效缓存');
     assert.equal(vExt.summary.fills, 3);
 }));
+
+test('Entropy Maker 挂单费率与负实扣/zero-fee T3 返佣边界', () => {
+  // 1. Growth Mode 目录taker=0.9 bps 时，无 snapshot 回退按 1.5/4.5 折算到 0.3 bps，T3 返佣 130% -> 净 -0.09 bps
+  const catalogMaker = entropyTier3MakerFee(0.9, null)!;
+  assert.equal(catalogMaker.source, 'catalog');
+  assert.ok(Math.abs(catalogMaker.grossFeeBps - 0.3) < 1e-9);
+  assert.ok(Math.abs(catalogMaker.netFeeBps - (-0.09)) < 1e-9);
+
+  // 2. HL userAddRate=0（Maker 免手续费）时不得把负挂单/零实扣乘以返佣率倒算虚高返佣
+  const snapZero = entropyMakerExchangeFeeBps(0.9, { userAddRate: 0, referralDiscount: 0, stakingDiscount: 0 });
+  assert.ok(snapZero);
+  assert.equal(snapZero.feeBps, 0);
+  const zeroMaker = entropyTier3MakerFee(0.9, { userAddRate: 0, referralDiscount: 0, stakingDiscount: 0 })!;
+  assert.equal(zeroMaker.rebateBps, 0);
+  assert.equal(zeroMaker.netFeeBps, 0);
+
+  // 3. HL userAddRate < 0（官方挂单返佣）时不叠乘 T3 返佣比例，保留负毛费率为净费率
+  const negSnap = { userAddRate: -0.00003, referralDiscount: 0, stakingDiscount: 0 };
+  const negMaker = entropyTier3MakerFee(0.9, negSnap)!;
+  assert.ok(negMaker.grossFeeBps < 0);
+  assert.equal(negMaker.rebateBps, 0);
+  assert.equal(negMaker.netFeeBps, negMaker.grossFeeBps);
+});

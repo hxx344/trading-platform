@@ -25,6 +25,17 @@ import type { OrderSubmitTransport } from './orders.ts';
 import type { LiveKeysView } from './livekeys.ts';
 import type { RegimeStats } from './stats.ts';
 import type { AutoParams, ClosedTrade, Direction, GlobalParams, Position, SymbolParams } from './strategy.ts';
+import type {
+  MakerConfig,
+  MakerFunnelStats,
+  MakerHedgeSlipDist,
+  MakerMarkoutStats,
+  MakerMode,
+  MakerOrderRecord,
+  MakerPairParams,
+  MakerPosition,
+  MakerTradeRecord,
+} from './maker-types.ts';
 
 /**
  * symbols 与 confirmed 都按配对键「A场所:A代码|B场所:B代码」（乘数不是 1 时带「@乘数」）；combos 是自动配对的场所组合，
@@ -1126,4 +1137,118 @@ export interface ScalpProfitView {
   availablePairs: string[];
   summary: ScalpProfitSummary;
   points: ScalpProfitPoint[];
+}
+
+export interface MakerEventView {
+  id: number;
+  at: number;
+  kind: string;
+  symbol: string | null;
+  message: string;
+}
+
+export interface MakerCandidateView {
+  pairKey: string;
+  symbol: string;
+  hedgeVenue: 'lighter' | 'rh';
+  hedgeSymbol: string;
+  entropySymbol: string;
+  binanceSymbol: string | null;
+  eligible: boolean;
+  growthMode: string | null;
+  makerGrossFeeBps: number | null;
+  makerRebateBps: number | null;
+  makerNetFeeBps: number | null;
+  lighterTakerFeeBps: number | null;
+  roundTripNetFeeBps: number | null;
+  feeSource: 'snapshot' | 'catalog' | null;
+  entropyBid: number | null;
+  entropyAsk: number | null;
+  lighterBid: number | null;
+  lighterAsk: number | null;
+  binanceBid: number | null;
+  binanceAsk: number | null;
+  binanceMicro: number | null;
+  entropyLagMs: number | null;
+  basisEbBps: number;
+  basisLbBps: number;
+  ofi: number | null;
+  predFairE: number | null;
+  quoteBuyPx: number | null;
+  quoteSellPx: number | null;
+  buyEdgeBps: number | null;
+  sellEdgeBps: number | null;
+  config: MakerPairParams;
+  blocker: string | null;
+}
+
+export interface MakerFeeModelView {
+  tier: 'T3';
+  label: string;
+  rebateRate: number;
+  source: 'snapshot' | 'catalog';
+  snapshotAt: number | null;
+  userAddRate: number | null;
+  grossFeeBps: number;
+  rebateBps: number;
+  netFeeBps: number;
+  lighterTakerFeeBps: number;
+}
+
+export interface MakerView {
+  now: number;
+  sessionId: string;
+  mode: MakerMode;
+  config: MakerConfig;
+  halt: string | null;
+  dbPaused: boolean;
+  dbError: string | null;
+  retentionDays: { orders: number; trades: number };
+  todayNetUsd: number;
+  todayGrossFeesUsd: number;
+  todayRebateUsd: number;
+  todayNetBeforeRebateUsd: number;
+  totals: {
+    trades: number;
+    wins: number;
+    winRate: number | null;
+    grossUsd: number;
+    feesUsd: number;
+    grossFeesUsd: number;
+    rebateUsd: number;
+    netBeforeRebateUsd: number;
+    netUsd: number;
+  };
+  funnel: MakerFunnelStats;
+  markoutSummary: MakerMarkoutStats;
+  hedgeSlipDist: MakerHedgeSlipDist;
+  feeModel: MakerFeeModelView;
+  leadFeed: ScalpLiveView['leadFeed'];
+  entropyMedianLagMs: number | null;
+  positions: MakerPosition[];
+  activeOrders: MakerOrderRecord[];
+  recentOrders: MakerOrderRecord[];
+  trades: MakerTradeRecord[];
+  candidates: MakerCandidateView[];
+  cooldownUntil: Record<string, number>;
+  events: MakerEventView[];
+  venueNames: Record<VenueId | 'binance', string>;
+}
+
+export interface MakerTelemetryView {
+  now: number;
+  hours: number;
+  from: number;
+  to: number;
+  retentionDays: number;
+  symbol: string | null;
+  earliestOrderAt: number | null;
+  ordersShown: number;
+  ordersTotal: number;
+  availablePairs: string[];
+  funnel: MakerFunnelStats;
+  markoutSummary: MakerMarkoutStats;
+  hedgeSlipDist: MakerHedgeSlipDist;
+  orders: MakerOrderRecord[];
+  trades: MakerTradeRecord[];
 }

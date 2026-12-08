@@ -21,6 +21,7 @@ import { openSessionStore } from '../src/sessions.ts';
 import type { TradeRequestStatus } from '../src/trade-request.ts';
 import { DEFAULT_LIVE_SETTINGS, LIVE_SETTINGS_KEY, type LiveSettings } from '../src/varlighter/live.ts';
 import { openVarLighterStore, SETTINGS_KEY, VARLIGHTER_FILE } from '../src/varlighter/store.ts';
+import { DEX_COMMANDS, isPureDexReduction } from '../src/dex/trade-commands.ts';
 import { DEFAULT_GLOBAL, DEFAULT_SYMBOL } from '../src/varlighter/strategy.ts';
 import type { Settings } from '../src/varlighter/views.ts';
 import { dexCommandFixtureId as commandId } from './dex-command-fixture.ts';
@@ -524,4 +525,46 @@ test('纯停发两处失写并重启后，原编号仍只绑定同一配对及�
   const accepted = await write(next, commandId(operation, next));
   assert.equal((accepted.body as TradeRequestStatus).state, 'accepted');
   assert.deepEqual(await state(), { first: false, next: false, revision: retained.revision + 1 });
+});
+
+test('预测挂单命令 maker-config / maker-stop（L202 冲突）/ maker-reset-paper 与纯停发校验', async t => {
+  const dir = makeTempDir('tp-dex-maker-cmd-');
+  const dex = createVarLighterModule('dex', dir, offline, () => {}, Date.now);
+  t.after(async () => { await dex.run({ stopped: () => true, pause: async () => {} }); removeTempDir(dir); });
+  const tradeSubject = 's'.repeat(43);
+
+  assert.equal(DEX_COMMANDS['maker-stop'].path, 'maker/stop');
+  assert.equal(isPureDexReduction('maker-config', { on: false }), true);
+  assert.equal(isPureDexReduction('maker-config', { on: true }), false);
+  assert.equal(isPureDexReduction('maker-stop', { sessionId: 'mk-1', mode: 'observe' }), true);
+
+  const postCmd = (op: 'maker-config' | 'maker-stop' | 'maker-reset-paper', input: Record<string, unknown>) => dex.handlers.trade({
+    method: 'POST', path: DEX_COMMAND_PATH + op, query: [], tradeSubject, body: { requestId: commandId(op, input), input },
+  });
+
+  // 启用观察模式总开关
+  const enableRes = await postCmd('maker-config', { on: true });
+  assert.equal(enableRes.status, 200);
+  const view1 = (await dex.handlers.page({ method: 'GET', path: 'maker', query: [] })).body as { config: { on: boolean }; sessionId: string };
+  assert.equal(view1.config.on, true);
+
+  // L202 sessionId 冲突 -> 返回 409 session_conflict + rejectedRequestId
+  const badStop = { sessionId: 'mk-stale', mode: 'observe' };
+  const badRes = await postCmd('maker-stop', badStop);
+  assert.equal(badRes.status, 409);
+  assert.equal((badRes.body as { code: string; rejectedRequestId?: string }).code, 'session_conflict');
+  assert.ok((badRes.body as { rejectedRequestId?: string }).rejectedRequestId);
+
+  // 精确 sessionId + mode -> 停机成功
+  const okRes = await postCmd('maker-stop', { sessionId: view1.sessionId, mode: 'observe' });
+  assert.equal(okRes.status, 200);
+  assert.equal((okRes.body as TradeRequestStatus).state, 'accepted');
+  const view2 = (await dex.handlers.page({ method: 'GET', path: 'maker', query: [] })).body as { config: { on: boolean }; sessionId: string };
+  assert.equal(view2.config.on, false);
+  assert.notEqual(view2.sessionId, view1.sessionId);
+
+  // 清空模拟盘状态
+  const resetRes = await postCmd('maker-reset-paper', {});
+  assert.equal(resetRes.status, 200);
+  assert.equal((resetRes.body as TradeRequestStatus).state, 'accepted');
 });

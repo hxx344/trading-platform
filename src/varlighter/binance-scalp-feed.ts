@@ -51,6 +51,8 @@ export interface ScalpTarget {
 
 export interface TimedTopQuote extends TopQuote {
   at: number;
+  /** 交易所撮合时间（`T`，缺失时用事件时间 `E`，仅在合法窗口内保留）。 */
+  src?: number;
 }
 
 export type ScalpFeedConnect = (url: string, meta?: { slotIndex: number; ip?: string }) => LowLatencySocket;
@@ -109,6 +111,8 @@ export interface BinanceScalpFeedOptions {
   onTick?: (pairKey: string, binanceSymbol: string, top: TimedTopQuote, nowMs: number) => void;
   /** 仅挂单量变化、最优买卖价未变时的轻量心跳回调（用于到期平仓唤醒，不触发信号判断）。 */
   onHeartbeat?: (pairKey: string, binanceSymbol: string, top: TimedTopQuote, nowMs: number) => void;
+  /** 任意已订阅标的一档价或挂单量更新时的原始回调（供预测挂单计算微价格/OFI）。 */
+  onSymbolTick?: (binanceSymbol: string, top: TimedTopQuote, nowMs: number, priceChanged: boolean) => void;
   onTargetsChanged?: (targets: readonly ScalpTarget[]) => void;
   onLagSample?: (sample: ScalpLeadLagSample) => void;
   log?: (line: string) => void;
@@ -254,8 +258,32 @@ export function matchBinanceUsEquityCatalog(
   return matched.sort((a, b) => a.pairKey < b.pairKey ? -1 : a.pairKey > b.pairKey ? 1 : 0);
 }
 
+/** 从 Binance 目录中按标的代码匹配唯一领先合约（美股/ETF 走 TRADIFI_PERPETUAL + EQUITY，加密走 PERPETUAL）。 */
+export function matchBinanceMakerEntry(
+  catalog: readonly LeadRefCatalogEntry[],
+  entropySymbol: string,
+): LeadRefCatalogEntry | null {
+  if (!catalog.length || !entropySymbol) return null;
+  const upperSym = entropySymbol.trim().toUpperCase();
+  const kind = KNOWN_KINDS[entropySymbol] ?? KNOWN_KINDS[upperSym];
+  if (kind === 'metal' || kind === 'commodity') return null;
+  const allowCrypto = kind === 'crypto';
+  const eligible = catalog
+    .filter(entry => allowCrypto
+      ? entry.contractType === 'PERPETUAL' && !EXCLUDED_SUBTYPE_RE.test(entry.underlyingSubType?.join(' ') ?? '')
+      : isBinanceUsEquityPerp(entry) && !isExcludedKind(entry.baseAsset))
+    .sort((a, b) => QUOTE_PRIORITY(a.quoteAsset) - QUOTE_PRIORITY(b.quoteAsset) || a.symbol.localeCompare(b.symbol));
+  if (!eligible.length) return null;
+  const exact = eligible.find(entry => entry.baseAsset.toUpperCase() === upperSym);
+  if (exact) return exact;
+  const cleanedTarget = cleanTickerKey(upperSym);
+  const byClean = eligible.filter(entry => cleanTickerKey(entry.baseAsset) === cleanedTarget);
+  const uniqueBases = new Set(byClean.map(entry => entry.baseAsset.toUpperCase()));
+  return uniqueBases.size === 1 ? byClean[0]! : null;
+}
+
 export function createBinanceScalpFeed(options: BinanceScalpFeedOptions) {
-  const { fetchImpl, connect, now, stopSignal, onTick, onHeartbeat, onTargetsChanged, onLagSample, log = () => {} } = options;
+  const { fetchImpl, connect, now, stopSignal, onTick, onHeartbeat, onSymbolTick, onTargetsChanged, onLagSample, log = () => {} } = options;
   const monoNow = options.monoNow ?? now;
   const exchangeInfoUrl = options.exchangeInfoUrl ?? BINANCE_FAPI_EXCHANGE_INFO;
   const wsUrl = options.wsUrl ?? BINANCE_FSTREAM_WS;
@@ -278,6 +306,7 @@ export function createBinanceScalpFeed(options: BinanceScalpFeedOptions) {
   let pairsByBinance = new Map<string, ScalpTarget[]>();
   let activePairFilter: Set<string> | null = null;
   let heldFallbackSymbols = new Set<string>();
+  let makerExtraSymbols = new Set<string>();
 
   const slots = Array.from({ length: connectionCount }, (_, index) => createSlot(index));
   let gapRecovery: { original: FeedSlot; candidate: FeedSlot; symbol: string; deadlineMono: number; books: Map<string, RecoveryBook> } | null = null;
@@ -331,13 +360,22 @@ export function createBinanceScalpFeed(options: BinanceScalpFeedOptions) {
 
   function wantedSymbols(): string[] {
     if (activePairFilter === null) {
-      return [...new Set(currentTargets.map(t => t.binanceSymbol))].sort();
+      const syms = new Set(currentTargets.map(t => t.binanceSymbol));
+      for (const extra of makerExtraSymbols) {
+        const normalized = extra.trim().toUpperCase();
+        if (normalized) syms.add(normalized);
+      }
+      return [...syms].sort();
     }
     const syms = new Set<string>();
     for (const target of currentTargets) {
       if (activePairFilter.has(target.pairKey)) syms.add(target.binanceSymbol);
     }
     for (const extra of heldFallbackSymbols) {
+      const normalized = extra.trim().toUpperCase();
+      if (normalized) syms.add(normalized);
+    }
+    for (const extra of makerExtraSymbols) {
       const normalized = extra.trim().toUpperCase();
       if (normalized) syms.add(normalized);
     }
@@ -735,11 +773,13 @@ export function createBinanceScalpFeed(options: BinanceScalpFeedOptions) {
       if (gap) gap.blockedAtMono = undefined;
       unresolvedQuoteGaps.delete(sym);
 
+      const validExchangeAt = exchangeAt !== null && Math.abs(at - exchangeAt) <= LAG_MAX_ABS_MS ? exchangeAt : null;
       const bidQty = nonNeg(data.B), askQty = nonNeg(data.A);
       const top: TimedTopQuote = {
         bid,
         ask,
         at,
+        ...(validExchangeAt !== null ? { src: validExchangeAt } : {}),
         ...(bidQty !== null ? { bidQty } : {}),
         ...(askQty !== null ? { askQty } : {}),
       };
@@ -791,6 +831,15 @@ export function createBinanceScalpFeed(options: BinanceScalpFeedOptions) {
             lastError = `回调失败：${msg}`;
             log(`varlighter: 剥头皮 Binance ${sym} 回调异常：${msg}`);
           }
+        }
+      }
+      if (onSymbolTick && !replayed) {
+        try {
+          onSymbolTick(sym, top, at, priceChanged);
+        } catch (error) {
+          const msg = cleanText(error);
+          lastError = `回调失败：${msg}`;
+          log(`varlighter: 预测挂单 Binance ${sym} 回调异常：${msg}`);
         }
       }
     }
@@ -1025,6 +1074,7 @@ export function createBinanceScalpFeed(options: BinanceScalpFeedOptions) {
         bid: point.bid,
         ask: point.ask,
         at: point.at,
+        ...(point.src !== undefined ? { src: point.src } : {}),
         ...(point.bidQty !== undefined ? { bidQty: point.bidQty } : {}),
         ...(point.askQty !== undefined ? { askQty: point.askQty } : {}),
       };
@@ -1053,6 +1103,14 @@ export function createBinanceScalpFeed(options: BinanceScalpFeedOptions) {
       activePairFilter = pairKeys === null ? null : new Set(pairKeys);
       heldFallbackSymbols = new Set(extraBinanceSymbols.map(s => s.trim().toUpperCase()).filter(Boolean));
       syncSockets();
+    },
+    setMakerSymbols(binanceSymbols: readonly string[]): void {
+      makerExtraSymbols = new Set(binanceSymbols.map(s => s.trim().toUpperCase()).filter(Boolean));
+      syncSockets();
+    },
+    catalog: (): readonly LeadRefCatalogEntry[] => catalog,
+    matchMakerSymbol(entropySymbol: string): LeadRefCatalogEntry | null {
+      return matchBinanceMakerEntry(catalog, entropySymbol);
     },
     isWanted(binanceSymbol: string): boolean {
       const upper = binanceSymbol.trim().toUpperCase();

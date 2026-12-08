@@ -25,7 +25,7 @@ import { createAssetStore } from '../src/asset/store.ts';
 import { importLedger } from '../src/asset/import.ts';
 import { position as makeAssetPosition } from '../src/asset/positions-values.ts';
 import { OWNER, writeWorkbenchLedger } from './asset-fixture.ts';
-import { OUTPUT_MAX_BYTES, PlatformError, TOOLS, handle, loadSettings, platformGet, projectArbView, projectAssetPositionsView, projectLiveView, projectScalpProfitView, projectScalpTelemetryView, projectScalpView, serve, snapshotFor, tokenScopes, toolText, type Get } from '../tools/mcp/readonly.ts';
+import { OUTPUT_MAX_BYTES, PlatformError, TOOLS, handle, loadSettings, platformGet, projectArbView, projectAssetPositionsView, projectLiveView, projectMakerTelemetryView, projectMakerView, projectScalpProfitView, projectScalpTelemetryView, projectScalpView, serve, snapshotFor, tokenScopes, toolText, type Get } from '../tools/mcp/readonly.ts';
 import { SNAPSHOT_CACHE_MS, VAR_SCREENER_SNAPSHOT_PATH, createSnapshot, type Snapshot } from '../tools/mcp/snapshot.ts';
 import { bindAccounts, createHarness } from './harness.ts';
 
@@ -257,6 +257,10 @@ test('MCP：DEX 价差、服务器状态、监控报价与快讯工具经令牌�
     await call(recGet, 'varlighter', { view: 'arb', symbol: 'xyz:SKHX|entropy:SKHX' });
     await call(recGet, 'varlighter', { view: 'arb_history', symbol: 'xyz:SKHX|entropy:SKHX' });
     await call(recGet, 'varlighter', { view: 'arb_history', symbol: 'xyz:SKHX|entropy:SKHX', hours: 72, points: 120 });
+    await call(recGet, 'varlighter', { view: 'maker' });
+    await call(recGet, 'varlighter', { view: 'maker', trades: 12, symbol: 'lighter:NVDA|entropy:NVDA' });
+    await call(recGet, 'varlighter', { view: 'maker_telemetry' });
+    await call(recGet, 'varlighter', { view: 'maker_telemetry', hours: 72, limit: 25, symbol: 'rh:AAPL|entropy:AAPL' });
     assert.deepEqual(paths, [
       '/api/varlighter/accounts?trades=50&funding=50&points=0&live=0',
       '/api/varlighter/accounts?trades=12&funding=0&points=30&live=1',
@@ -285,6 +289,10 @@ test('MCP：DEX 价差、服务器状态、监控报价与快讯工具经令牌�
       '/api/varlighter/arb',
       '/api/varlighter/arb/history?symbol=xyz%3ASKHX%7Centropy%3ASKHX&hours=24&points=0',
       '/api/varlighter/arb/history?symbol=xyz%3ASKHX%7Centropy%3ASKHX&hours=72&points=120',
+      '/api/varlighter/maker',
+      '/api/varlighter/maker',
+      '/api/varlighter/maker/telemetry?hours=24&limit=40',
+      '/api/varlighter/maker/telemetry?hours=72&limit=25&symbol=rh%3AAAPL%7Centropy%3AAAPL',
     ]);
   } finally { await p.close(); }
 });
@@ -300,7 +308,7 @@ test('MCP：参数逐项校验；多余参数、未知工具、错误令牌都�
       ['varlighter', { view: 'symbol' }, /需要 symbol/], ['varlighter', { view: 'samples' }, /需要 symbol/],
       ['varlighter', { symbol: 'rh:AAPL' }, /只适用于 view=symbol/], ['varlighter', { view: 'live', points: 10 }, /只适用于 view=symbol/], ['varlighter', { view: 'symbol', symbol: 'AAPL' }, /需要 symbol/],
       ['varlighter', { view: 'live', trades: 101 }, /trades 须为 0–100/], ['varlighter', { view: 'live', trades: -1 }, /trades 须为 0–100/],
-      ['varlighter', { view: 'live', funding: 1 }, /只适用于 view=accounts/], ['varlighter', { view: 'state', trades: 1 }, /只适用于 view=accounts、view=live 或 view=scalp/],
+      ['varlighter', { view: 'live', funding: 1 }, /只适用于 view=accounts/], ['varlighter', { view: 'state', trades: 1 }, /只适用于 view=accounts、view=live、view=scalp 或 view=maker/],
       ['varlighter', { view: 'arb', symbol: 'NVDA' }, /view=arb 的 symbol 须为配对键/],
       ['varlighter', { view: 'arb', symbol: 'xyz:SKHX|xyz:SKHX' }, /view=arb 的 symbol 须为配对键/],
       ['varlighter', { view: 'arb', symbol: 'xyz:SKHX|entropy:SKHX@1' }, /view=arb 的 symbol 须为配对键/],
@@ -348,6 +356,10 @@ test('MCP：参数逐项校验；多余参数、未知工具、错误令牌都�
       ['varlighter', { view: 'scalp_profit', leg: 'a' }, /leg 只适用于/],
       ['varlighter', { view: 'scalp_profit', account: 'all' }, /account 只适用于/],
       ['varlighter', { view: 'scalp_profit', includeCatalog: true }, /includeCatalog 只适用于/],
+      ['varlighter', { view: 'maker', symbol: 'binance:NVDAUSDT|entropy:NVDA' }, /预测挂单配对键/],
+      ['varlighter', { view: 'maker_telemetry', symbol: 'var:AAPL|rh:AAPL' }, /预测挂单配对键/],
+      ['varlighter', { view: 'maker_telemetry', hours: 337 }, /hours 须为/],
+      ['varlighter', { view: 'maker_telemetry', limit: 201 }, /limit 须为 0–200/],
       ['varlighter', { view: 'symbol', symbol: 'var:AAPL|rh:AAPL', hours: 0 }, /hours 须为 1–336/],
       ['varlighter', { view: 'symbol', symbol: 'var:AAPL|rh:AAPL', hours: 337 }, /hours 须为 1–336/],
       ['varlighter', { view: 'arb_history', symbol: 'xyz:SKHX|entropy:SKHX', hours: 0 }, /hours 须为 1–168/],
@@ -1303,6 +1315,28 @@ test('MCP：真实 openVarLighter 引擎下读取 view=arb、arb_history、live 
     assert.equal(profit.tradesTotal, 1);
     assert.equal(profit.pointsShown, 1);
     assert.equal(profit.summary.netUsd, 1.02);
+
+    // 真实引擎下核验 view=maker & view=maker_telemetry 经令牌、投影与 90 KiB 预算裁剪
+    const makerRes = await call(get, 'varlighter', { view: 'maker' });
+    assert.equal(makerRes.result?.isError, undefined, makerRes.result?.content[0]?.text);
+    const makerTelRes = await call(get, 'varlighter', { view: 'maker_telemetry', hours: 24, limit: 10 });
+    assert.equal(makerTelRes.result?.isError, undefined, makerTelRes.result?.content[0]?.text);
+    const bigMaker = projectMakerView({
+      config: { on: true, pairs: {} },
+      candidates: [],
+      positions: [],
+      activeOrders: [],
+      recentOrders: [],
+      trades: Array.from({ length: 120 }, (_, i) => ({ id: `t-${i}`, pairKey: 'lighter:NVDA|entropy:NVDA', pad: 'x'.repeat(1200) })),
+    }, { trades: 120 }) as { tradesShown: number; trades: unknown[] };
+    assert.ok(Buffer.byteLength(JSON.stringify(bigMaker)) < OUTPUT_MAX_BYTES);
+    assert.ok(bigMaker.tradesShown < 120);
+    const bigMakerTel = projectMakerTelemetryView({
+      orders: Array.from({ length: 150 }, (_, i) => ({ id: `o-${i}`, pad: 'y'.repeat(1200) })),
+      trades: [],
+    }) as { ordersShown: number; ordersTrimmedForSize?: number };
+    assert.ok(Buffer.byteLength(JSON.stringify(bigMakerTel)) < OUTPUT_MAX_BYTES);
+    assert.ok((bigMakerTel.ordersTrimmedForSize ?? 0) === 150);
 
     const varRejected = await call(get, 'varlighter', { view: 'arb_history', symbol: 'var:NVDA|rh:NVDA' });
     assert.equal(varRejected.result?.isError, true);

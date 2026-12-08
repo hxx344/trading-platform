@@ -27,6 +27,15 @@ import { runBacktest } from '../src/varlighter/backtest.ts';
 import { KNOWN_KINDS, REVIEW_KINDS, pairKey, regimeOf, varHourly, type Leg, type LiveVenue, type Sample } from '../src/varlighter/model.ts';
 import { ARB_CONFIG_KEY, DEFAULT_ARB_CONFIG } from '../src/varlighter/arb-adaptive.ts';
 import { DEFAULT_SCALP_LIVE_LIMITS, SCALP_PRESET_MAP } from '../src/varlighter/scalp.ts';
+import {
+  DEFAULT_MAKER_LIMITS,
+  DEFAULT_MAKER_PAIR,
+  DEFAULT_MAKER_PAPER,
+  MAKER_CONFIG_KEY,
+  MAKER_RUNTIME_KEY,
+  type MakerOrderRecord,
+  type MakerTradeRecord,
+} from '../src/varlighter/maker-types.ts';
 import { SCALP_LIVE_CONFIG_KEY, SCALP_LIVE_HISTORY_KEY, SCALP_LIVE_SUMMARY_KEY, type ScalpClosedTrade } from '../src/varlighter/scalp-live.ts';
 import { addLinkSample, createLinkBucket, floorMinute, type ScalpLinkBucket, type ScalpLinkMetric, type StoredScalpOrder } from '../src/varlighter/scalp-telemetry.ts';
 import type { StoredScalpTrade } from '../src/varlighter/scalp-profit.ts';
@@ -408,6 +417,103 @@ const now = Date.now();
     { clientId: 2 ** 45 + 15, pairKey: 'binance:NVDAUSDT|entropy:NVDA', role: 'open', side: 'buy', qty: 1.5, filledQty: 1.5, expectedPrice: 141.20, limitPrice: 141.24, avgPrice: 141.23, slippageBps: 2.12, leadMoveBps: 10.5, signalAt: now - 216 * 3_600_000 - 1020, sentAt: now - 216 * 3_600_000 - 1010, ackAt: now - 216 * 3_600_000 - 20, confirmAt: now - 216 * 3_600_000, confirmSource: 'sync', status: '已成交', prepMs: 8, httpMs: 990, totalMs: 1010, submitTransport: 'http', iocMiss: false },
   ];
   store.backfillScalpOrders(seedTelemetryOrders);
+  // 预写入预测型 Entropy ALO 挂单观察模式配置、运行统计与订单/平仓流水（#tab=maker 本地预览即见真实诊断数据）。
+  store.setState(MAKER_CONFIG_KEY, {
+    on: true,
+    mode: 'observe',
+    limits: DEFAULT_MAKER_LIMITS,
+    paper: DEFAULT_MAKER_PAPER,
+    pairs: {
+      'lighter:NVDA|entropy:NVDA': { ...DEFAULT_MAKER_PAIR, enabled: true, notionalUsd: 300, minEdgeBps: 1.0 },
+      'rh:AAPL|entropy:AAPL': { ...DEFAULT_MAKER_PAIR, enabled: true, notionalUsd: 250, minEdgeBps: 1.2 },
+    },
+  }, now);
+  store.setState(MAKER_RUNTIME_KEY, {
+    sessionId: 'mk-preview01',
+    halt: null,
+    day: Math.floor(now / 86_400_000) * 86_400_000,
+    dayNetUsd: 0.614,
+    dayGrossFeesUsd: 0.048,
+    dayRebateUsd: 0.0624,
+    dayNetBeforeRebateUsd: 0.5516,
+    totalTrades: 2,
+    totalWins: 2,
+    totalGrossUsd: 0.6,
+    totalFeesUsd: -0.0144,
+    totalGrossFeesUsd: 0.048,
+    totalRebateUsd: 0.0624,
+    totalNetBeforeRebateUsd: 0.5516,
+    totalNetUsd: 0.614,
+    funnel: {
+      submitted: 8,
+      aloRejected: 1,
+      placed: 7,
+      canceled: 4,
+      filledNormal: 2,
+      filledDuringCancel: 1,
+      touchWithoutFill: 1,
+      cancelEscapeRate: 0.8,
+    },
+    cooldownUntil: {},
+    events: [
+      { id: 2, at: now - 120_000, kind: 'maker', symbol: 'lighter:NVDA|entropy:NVDA', message: 'ALO 挂单成交 开仓 买 1.6 @ 181.94（排 570ms Lighter 对冲）' },
+      { id: 1, at: now - 300_000, kind: 'maker', symbol: null, message: '预测挂单观察盘已开启（会话 mk-preview01，严格度 strict）' },
+    ],
+  }, now);
+  const seedMakerOrders: MakerOrderRecord[] = [
+    {
+      id: 'mo-prev-1', sessionId: 'mk-preview01', mode: 'observe', pairKey: 'lighter:NVDA|entropy:NVDA', symbol: 'NVDA',
+      side: 'buy', role: 'open', strictness: 'strict', qty: 1.6, quotePrice: 181.94, predFairE: 182.06, refMicroB: 182.05,
+      refLighterMid: 182.18, queueAheadSz: 2.5, status: 'filled', cancelReason: null, touched: true,
+      simPlaceMs: 550, simCancelMs: 500, simNotifyMs: 250, simHedgeMs: 320,
+      createdAt: now - 180_000, restingAt: now - 179_450, cancelReqAt: null, doneAt: now - 175_000,
+      fillPrice: 181.94, hedgeExpectedPx: 182.16, hedgePrice: 182.15, hedgeAt: now - 174_430, hedgeSlipBps: -0.55,
+      cancelTotalMs: null, markout1sBps: 0.42, markout3sBps: 0.85, markout10sBps: 1.15,
+      markoutL1sBps: 0.31, markoutL3sBps: 0.72, markoutL10sBps: 0.94, note: '预期净边际 2.85 bps',
+    },
+    {
+      id: 'mo-prev-2', sessionId: 'mk-preview01', mode: 'observe', pairKey: 'lighter:NVDA|entropy:NVDA', symbol: 'NVDA',
+      side: 'sell', role: 'close', strictness: 'strict', qty: 1.6, quotePrice: 182.34, predFairE: 182.22, refMicroB: 182.2,
+      refLighterMid: 182.12, queueAheadSz: 1.8, status: 'filled_during_cancel', cancelReason: 'Binance 买压 OFI +0.72 触发毒流撤卖', touched: true,
+      simPlaceMs: 550, simCancelMs: 500, simNotifyMs: 250, simHedgeMs: 320,
+      createdAt: now - 160_000, restingAt: now - 159_450, cancelReqAt: now - 140_200, doneAt: now - 140_000,
+      fillPrice: 182.34, hedgeExpectedPx: 182.14, hedgePrice: 182.17, hedgeAt: now - 139_430, hedgeSlipBps: 1.65,
+      cancelTotalMs: 200, markout1sBps: -0.35, markout3sBps: -0.62, markout10sBps: -0.88,
+      markoutL1sBps: -0.25, markoutL3sBps: -0.5, markoutL10sBps: -0.75, note: '预期净边际 1.45 bps',
+    },
+    {
+      id: 'mo-prev-3', sessionId: 'mk-preview01', mode: 'observe', pairKey: 'rh:AAPL|entropy:AAPL', symbol: 'AAPL',
+      side: 'buy', role: 'open', strictness: 'strict', qty: 1.1, quotePrice: 227.95, predFairE: 228.08, refMicroB: 228.06,
+      refLighterMid: 228.18, queueAheadSz: 4.0, status: 'canceled', cancelReason: 'Binance 急跌 -3.4 bps 触发毒流撤买', touched: true,
+      simPlaceMs: 550, simCancelMs: 500, simNotifyMs: 250, simHedgeMs: 320,
+      createdAt: now - 95_000, restingAt: now - 94_450, cancelReqAt: now - 90_500, doneAt: now - 90_000,
+      fillPrice: null, hedgeExpectedPx: 228.17, hedgePrice: null, hedgeAt: null, hedgeSlipBps: null,
+      cancelTotalMs: 500, markout1sBps: null, markout3sBps: null, markout10sBps: null,
+      markoutL1sBps: null, markoutL3sBps: null, markoutL10sBps: null, note: '预期净边际 2.20 bps',
+    },
+    {
+      id: 'mo-prev-4', sessionId: 'mk-preview01', mode: 'observe', pairKey: 'rh:AAPL|entropy:AAPL', symbol: 'AAPL',
+      side: 'buy', role: 'open', strictness: 'strict', qty: 1.1, quotePrice: 228.02, predFairE: 228.12, refMicroB: 228.1,
+      refLighterMid: 228.22, queueAheadSz: 0, status: 'alo_rejected', cancelReason: null, touched: false,
+      simPlaceMs: 550, simCancelMs: 500, simNotifyMs: 250, simHedgeMs: 320,
+      createdAt: now - 45_000, restingAt: null, cancelReqAt: null, doneAt: now - 44_450,
+      fillPrice: null, hedgeExpectedPx: 228.21, hedgePrice: null, hedgeAt: null, hedgeSlipBps: null,
+      cancelTotalMs: null, markout1sBps: null, markout3sBps: null, markout10sBps: null,
+      markoutL1sBps: null, markoutL3sBps: null, markoutL10sBps: null, note: '预期净边际 2.65 bps',
+    },
+  ];
+  for (const o of seedMakerOrders) store.upsertMakerOrder(o);
+  const seedMakerTrades: MakerTradeRecord[] = [
+    {
+      id: 'mp-prev-1', sessionId: 'mk-preview01', mode: 'observe', pairKey: 'lighter:NVDA|entropy:NVDA', symbol: 'NVDA',
+      side: 'buy', strictness: 'strict', qty: 1.6, notionalUsd: 291.1, openedAt: now - 175_000, closedAt: now - 139_430,
+      entryPriceE: 181.94, entryPriceL: 182.15, exitPriceE: 182.34, exitPriceL: 182.17,
+      grossUsd: 0.608, feesUsd: -0.0052, grossFeesUsd: 0.0175, rebateUsd: 0.0227,
+      netBeforeRebateUsd: 0.5905, netUsd: 0.6132, reason: 'reduce_alo',
+      markout1sBps: 0.42, markout3sBps: 0.85, markout10sBps: 1.15,
+    },
+  ];
+  for (const tr of seedMakerTrades) store.upsertMakerTrade(tr);
   const seedLinkItems: { minuteAt: number; metric: ScalpLinkMetric; bucket: ScalpLinkBucket }[] = [];
   const pushSeedMinute = (offsetMin: number, baseAdj: number, baseQueue: number, basePing: number, samples: number) => {
     const minuteAt = floorMinute(now - offsetMin * 60_000);
@@ -914,6 +1020,7 @@ function lighterLevels(market: Market, venue: LiveVenue): { bids: { price: strin
 class FakeLighter extends FakeSocket {
   private readonly venue: LiveVenue;
   private readonly books = new Map<number, { levels: ReturnType<typeof lighterLevels>; nonce: number }>();
+  private readonly tickers = new Set<number>();
   private lastStatsAt = 0;
   constructor(venue: LiveVenue) { super(100); this.venue = venue; }
   private stats() {
@@ -925,13 +1032,19 @@ class FakeLighter extends FakeSocket {
       this.lastStatsAt = now;
       this.push({ type: 'update/market_stats', channel: 'market_stats:all', market_stats: this.stats() });
     }
+    for (const id of this.tickers) {
+      const found = onVenue(this.venue).find(item => item.id === id);
+      if (!found) continue;
+      const top = topOf(found.market, this.venue);
+      this.push({ type: 'update/ticker', channel: `ticker:${id}`, ticker: { best_bid: { price: top.bid.toFixed(4), size: '25.0' }, best_ask: { price: top.ask.toFixed(4), size: '25.0' } }, timestamp: now * 1000 });
+    }
     for (const [id, book] of this.books) {
       const found = onVenue(this.venue).find(item => item.id === id);
       if (!found) continue;
       const next = lighterLevels(found.market, this.venue);
       if (next.bids[0]?.price === book.levels.bids[0]?.price && next.asks[0]?.price === book.levels.asks[0]?.price) continue;
       const diff = (old: { price: string }[], fresh: { price: string; size: string }[]) => [...old.filter(level => !fresh.some(item => item.price === level.price)).map(level => ({ price: level.price, size: '0.0000' })), ...fresh];
-      this.push({ type: 'update/order_book', channel: `order_book:${id}`, order_book: { code: 0, bids: diff(book.levels.bids, next.bids), asks: diff(book.levels.asks, next.asks), begin_nonce: book.nonce, nonce: book.nonce + 1 } });
+      this.push({ type: 'update/order_book', channel: `order_book:${id}`, order_book: { code: 0, bids: diff(book.levels.bids, next.bids), asks: diff(book.levels.asks, next.asks), begin_nonce: book.nonce, nonce: book.nonce + 1, last_updated_at: now * 1000 } });
       this.books.set(id, { levels: next, nonce: book.nonce + 1 });
     }
   }
@@ -943,6 +1056,18 @@ class FakeLighter extends FakeSocket {
       this.push({ type: 'subscribed/account_all_orders', channel: message.channel.replace('/', ':'), orders: {} });
       return;
     }
+    const tickerMatch = /^ticker\/(\d+)$/.exec(message.channel ?? '');
+    if (tickerMatch) {
+      const id = Number(tickerMatch[1]);
+      if (message.type === 'unsubscribe') { this.tickers.delete(id); return; }
+      const found = onVenue(this.venue).find(item => item.id === id);
+      if (message.type === 'subscribe' && found) {
+        this.tickers.add(id);
+        const top = topOf(found.market, this.venue);
+        this.push({ type: 'subscribed/ticker', channel: `ticker:${id}`, ticker: { best_bid: { price: top.bid.toFixed(4), size: '25.0' }, best_ask: { price: top.ask.toFixed(4), size: '25.0' } }, timestamp: Date.now() * 1000 });
+      }
+      return;
+    }
     const book = /^order_book\/(\d+)$/.exec(message.channel ?? '');
     if (!book) return;
     const id = Number(book[1]);
@@ -951,7 +1076,7 @@ class FakeLighter extends FakeSocket {
     if (message.type !== 'subscribe' || !found) return;
     const levels = lighterLevels(found.market, this.venue);
     this.books.set(id, { levels, nonce: 1 });
-    this.push({ type: 'subscribed/order_book', channel: `order_book:${id}`, order_book: { code: 0, ...levels, nonce: 1 } });
+    this.push({ type: 'subscribed/order_book', channel: `order_book:${id}`, order_book: { code: 0, ...levels, nonce: 1, last_updated_at: Date.now() * 1000 } });
   }
 }
 // 替身 Entropy（Hyperliquid）行情流：按订阅每秒推 bbo、activeAssetCtx 与 l2Book，l2Book 的 post 立即回应，ping 回 pong。

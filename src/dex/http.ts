@@ -15,7 +15,7 @@ export function dexHttp(forward: DexForward | undefined): ModuleHttp {
     const operation = method === 'POST' ? dexCommandOperation(path) : undefined;
     if (operation && access !== 'session') return { status: 403, body: { code: 'read_only', message: '交易请求须通过原页面会话提交' } };
     const inputPath = operation ? DEX_COMMANDS[operation].path : path;
-    const body = method === 'POST' ? await request.readJson(inputPath === 'settings' || inputPath === 'scalp/config' ? { maxBytes: 64 * 1024 } : undefined) : undefined;
+    const body = method === 'POST' ? await request.readJson(inputPath === 'settings' || inputPath === 'scalp/config' || inputPath === 'maker/config' ? { maxBytes: 64 * 1024 } : undefined) : undefined;
     try {
       return await forward.page({ method, path, query: [...url.searchParams],
         ...(method === 'POST' ? { body } : {}), ...(access === 'read-token' ? { noFetch: true } : {}),

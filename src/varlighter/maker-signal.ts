@@ -1,0 +1,530 @@
+// 预测型 Entropy ALO 挂单核心信号与报价模型（docs/dexspread.md 第 66.3 节，纯函数，无 I/O）：
+// - Binance 微价格、一档失衡、短窗/长窗动量与 Cont-Kukanov-Stoikov 一档 OFI；
+// - Entropy / Lighter 前 3 档 L2 深度倾斜与时间衰减 EWMA 真假基差拆分；
+// - 固定手数（L208/L210）沿 Lighter L2 深度核算买卖 VWAP；
+// - Hyperliquid 5 位有效数字 + priceDecimals 方向性取整与严格 Post-Only（ALO）不穿盘定挂；
+// - 毒流保护撤单（立即触发，不受 minQuoteLifeMs 防抖节流）与常规改价防抖。
+import type { TimedTopQuote } from './binance-scalp-feed.ts';
+import type { DepthSnapshot } from './feeds.ts';
+import type { MakerPairParams, MakerSide } from './maker-types.ts';
+import type { MarketSpec } from './model.ts';
+import { floorTo, roundHyperliquidPrice } from './plan.ts';
+
+export interface BinanceTickSample {
+  at: number;
+  bid: number;
+  ask: number;
+  bidQty: number;
+  askQty: number;
+  micro: number;
+  imb: number;
+  ofiDelta: number;
+  depthVol: number;
+}
+
+export interface BinanceFeatureSnapshot {
+  at: number;
+  src: number | null;
+  bid: number;
+  ask: number;
+  microB: number;
+  imbB: number;
+  velShortBps: number;
+  velLongBps: number;
+  ofiScore: number;
+}
+
+const BINANCE_RING_LIMIT = 2048;
+const BINANCE_RING_MAX_AGE_MS = 20_000;
+
+/** 单个 Binance 标的的领先特征窗口（支持仅挂单量变化也推进 OFI 与 microB）。 */
+export class BinanceLeadTracker {
+  private readonly samples: BinanceTickSample[] = [];
+  private latestSrc: number | null = null;
+
+  push(quote: TimedTopQuote): BinanceFeatureSnapshot | null {
+    if (!(quote.bid > 0 && quote.ask >= quote.bid && Number.isFinite(quote.at))) return null;
+    const bidQty = typeof quote.bidQty === 'number' && Number.isFinite(quote.bidQty) && quote.bidQty >= 0 ? quote.bidQty : 1;
+    const askQty = typeof quote.askQty === 'number' && Number.isFinite(quote.askQty) && quote.askQty >= 0 ? quote.askQty : 1;
+    const micro = computeMicroprice(quote.bid, quote.ask, bidQty, askQty);
+    const totalQty = bidQty + askQty;
+    const imb = totalQty > 0 ? (bidQty - askQty) / totalQty : 0;
+
+    let ofiDelta = 0;
+    const prev = this.samples.at(-1);
+    if (prev) {
+      const eBid = quote.bid > prev.bid ? bidQty : quote.bid === prev.bid ? bidQty - prev.bidQty : -prev.bidQty;
+      const eAsk = quote.ask < prev.ask ? askQty : quote.ask === prev.ask ? askQty - prev.askQty : -prev.askQty;
+      ofiDelta = eBid - eAsk;
+    }
+
+    if (typeof quote.src === 'number' && Number.isFinite(quote.src)) {
+      this.latestSrc = quote.src;
+    }
+
+    this.samples.push({
+      at: quote.at,
+      bid: quote.bid,
+      ask: quote.ask,
+      bidQty,
+      askQty,
+      micro,
+      imb,
+      ofiDelta,
+      depthVol: totalQty,
+    });
+
+    const cutoff = quote.at - BINANCE_RING_MAX_AGE_MS;
+    while (this.samples.length > BINANCE_RING_LIMIT || (this.samples.length > 1 && this.samples[0]!.at < cutoff)) {
+      this.samples.shift();
+    }
+    return this.snapshot(quote.at);
+  }
+
+  snapshot(nowMs: number, shortWindowMs = 300, longWindowMs = 1_000): BinanceFeatureSnapshot | null {
+    const latest = this.samples.at(-1);
+    if (!latest) return null;
+    return computeBinanceFeatures(this.samples, nowMs, this.latestSrc, shortWindowMs, longWindowMs);
+  }
+
+  clear(): void {
+    this.samples.length = 0;
+    this.latestSrc = null;
+  }
+}
+
+export function computeMicroprice(bid: number, ask: number, bidQty: number, askQty: number): number {
+  const denom = bidQty + askQty;
+  if (!(denom > 0) || !Number.isFinite(denom)) return (bid + ask) / 2;
+  return (bid * askQty + ask * bidQty) / denom;
+}
+
+export function computeBinanceFeatures(
+  samples: readonly BinanceTickSample[],
+  nowMs: number,
+  src: number | null,
+  shortWindowMs: number,
+  longWindowMs: number,
+): BinanceFeatureSnapshot | null {
+  const latest = samples.at(-1);
+  if (!latest) return null;
+
+  const shortStart = nowMs - shortWindowMs;
+  const longStart = nowMs - longWindowMs;
+  let shortRef = latest;
+  let longRef = latest;
+  let sumOfi = 0;
+  let sumDepth = 0;
+
+  for (let i = samples.length - 1; i >= 0; i--) {
+    const item = samples[i]!;
+    if (item.at >= shortStart) {
+      shortRef = item;
+      sumOfi += item.ofiDelta;
+      sumDepth += item.depthVol;
+    }
+    if (item.at >= longStart) {
+      longRef = item;
+    } else {
+      break;
+    }
+  }
+
+  const velShortBps = shortRef.micro > 0 ? ((latest.micro - shortRef.micro) / shortRef.micro) * 10_000 : 0;
+  const velLongBps = longRef.micro > 0 ? ((latest.micro - longRef.micro) / longRef.micro) * 10_000 : 0;
+  const ofiScore = sumDepth > 0 ? Math.max(-1, Math.min(1, sumOfi / sumDepth)) : 0;
+
+  return {
+    at: latest.at,
+    src,
+    bid: latest.bid,
+    ask: latest.ask,
+    microB: latest.micro,
+    imbB: latest.imb,
+    velShortBps,
+    velLongBps,
+    ofiScore,
+  };
+}
+
+/** 计算 L2 前 N 档深度倾斜 (bidVol - askVol) / (bidVol + askVol)。 */
+export function computeDepthImbalance(snapshot: Pick<DepthSnapshot, 'bids' | 'asks'> | null | undefined, levels = 3): number {
+  if (!snapshot?.bids?.length || !snapshot.asks?.length) return 0;
+  let bidVol = 0;
+  let askVol = 0;
+  for (const [, size] of snapshot.bids.slice(0, levels)) bidVol += size;
+  for (const [, size] of snapshot.asks.slice(0, levels)) askVol += size;
+  const total = bidVol + askVol;
+  return total > 0 ? (bidVol - askVol) / total : 0;
+}
+
+/** 滚动时间衰减 EWMA 基差拆解（basis_EB / basis_LB，单位 bps）。 */
+export class BasisDecompositionTracker {
+  basisEbBps = 0;
+  basisLbBps = 0;
+  private lastEbAt: number | null = null;
+  private lastLbAt: number | null = null;
+  private readonly halfLifeMs: number;
+
+  constructor(halfLifeMs = 60_000) {
+    this.halfLifeMs = Math.max(1_000, halfLifeMs);
+  }
+
+  updateEntropy(at: number, midE: number, microB: number): number {
+    if (!(midE > 0 && microB > 0)) return this.basisEbBps;
+    const rawBps = ((midE - microB) / microB) * 10_000;
+    if (this.lastEbAt === null || at <= this.lastEbAt) {
+      if (this.lastEbAt === null) this.basisEbBps = rawBps;
+      this.lastEbAt = Math.max(this.lastEbAt ?? at, at);
+      return this.basisEbBps;
+    }
+    const alpha = 1 - Math.exp(-(at - this.lastEbAt) / this.halfLifeMs);
+    this.basisEbBps += alpha * (rawBps - this.basisEbBps);
+    this.lastEbAt = at;
+    return this.basisEbBps;
+  }
+
+  updateLighter(at: number, midL: number, microB: number): number {
+    if (!(midL > 0 && microB > 0)) return this.basisLbBps;
+    const rawBps = ((midL - microB) / microB) * 10_000;
+    if (this.lastLbAt === null || at <= this.lastLbAt) {
+      if (this.lastLbAt === null) this.basisLbBps = rawBps;
+      this.lastLbAt = Math.max(this.lastLbAt ?? at, at);
+      return this.basisLbBps;
+    }
+    const alpha = 1 - Math.exp(-(at - this.lastLbAt) / this.halfLifeMs);
+    this.basisLbBps += alpha * (rawBps - this.basisLbBps);
+    this.lastLbAt = at;
+    return this.basisLbBps;
+  }
+}
+
+export function predictEntropyFairPrice(
+  microB: number,
+  basisEbBps: number,
+  ofiScore: number,
+  velBps: number,
+  kOfiBps: number,
+  kVel: number,
+): number {
+  const basisFactor = 1 + basisEbBps / 10_000;
+  const predFactor = 1 + (kOfiBps * ofiScore + kVel * velBps) / 10_000;
+  return microB * basisFactor * predFactor;
+}
+
+/**
+ * 沿给定深度档位按固定基础数量 qty（L208/L210）计算可执行 VWAP。深度不足返回 null。
+ */
+export function vwapByQty(levels: readonly (readonly [number, number])[] | undefined, targetQty: number): number | null {
+  if (!levels?.length || !(targetQty > 0) || !Number.isFinite(targetQty)) return null;
+  let filled = 0;
+  let quote = 0;
+  for (const [px, sz] of levels) {
+    if (!(px > 0 && sz > 0)) continue;
+    const take = Math.min(sz, targetQty - filled);
+    quote += take * px;
+    filled += take;
+    if (filled + 1e-12 >= targetQty) return quote / filled;
+  }
+  return null;
+}
+
+/**
+ * 按 L208 将名义金额换算为 Entropy 与 Lighter 共同合法的整手数量（取两腿最小步长向下对齐，并核对最小数量与最小金额）。
+ */
+export function alignMakerQty(
+  notionalUsd: number,
+  refMid: number,
+  entropy: Pick<MarketSpec, 'sizeDecimals' | 'minBase' | 'minQuote'>,
+  lighter: Pick<MarketSpec, 'sizeDecimals' | 'minBase' | 'minQuote'>,
+): { ok: true; qty: number } | { ok: false; reason: string } {
+  if (!(notionalUsd > 0 && refMid > 0)) return { ok: false, reason: '名义金额或参考价无效' };
+  const decE = entropy.sizeDecimals ?? 2;
+  const decL = lighter.sizeDecimals ?? 2;
+  const sharedDec = Math.min(decE, decL);
+  const qty = floorTo(notionalUsd / refMid, sharedDec);
+  if (!(qty > 0)) return { ok: false, reason: '按共享数量精度取整后为 0' };
+  if (qty < entropy.minBase) return { ok: false, reason: `低于 Entropy 最小手数 ${entropy.minBase}` };
+  if (qty < lighter.minBase) return { ok: false, reason: `低于 Lighter 最小手数 ${lighter.minBase}` };
+  const notional = qty * refMid;
+  if (entropy.minQuote > 0 && notional < entropy.minQuote) {
+    return { ok: false, reason: `低于 Entropy 最小下单额 $${entropy.minQuote}` };
+  }
+  if (lighter.minQuote > 0 && notional < lighter.minQuote) {
+    return { ok: false, reason: `低于 Lighter 最小下单额 $${lighter.minQuote}` };
+  }
+  return { ok: true, qty };
+}
+
+/** Hyperliquid 在价格 price 处的最小合法跳动步长（同时满足 priceDecimals 与 5 位有效数字）。 */
+export function hyperliquidTickAt(price: number, priceDecimals: number): number {
+  if (!(price > 0) || !Number.isFinite(price)) return 10 ** -Math.max(0, priceDecimals);
+  const exp = Math.floor(Math.log10(price));
+  const effDec = Math.max(0, Math.min(priceDecimals, 4 - exp));
+  return 10 ** -effDec;
+}
+
+/**
+ * 按 Hyperliquid 5 位有效数字 + priceDecimals 方向性取整，并强制严格不穿过 Entropy 对手盘一档（ALO 安全）。
+ */
+export function roundEntropyPostOnlyPrice(
+  targetPrice: number,
+  side: MakerSide,
+  bidE: number,
+  askE: number,
+  priceDecimals: number,
+): number | null {
+  if (!(targetPrice > 0 && bidE > 0 && askE > bidE)) return null;
+  let px = roundHyperliquidPrice(targetPrice, priceDecimals, side === 'sell');
+  if (side === 'buy' && px >= askE) {
+    const step = hyperliquidTickAt(askE, priceDecimals);
+    px = roundHyperliquidPrice(askE - step, priceDecimals, false);
+    if (px >= askE) px = roundHyperliquidPrice(askE - step * 2, priceDecimals, false);
+  } else if (side === 'sell' && px <= bidE) {
+    const step = hyperliquidTickAt(bidE, priceDecimals);
+    px = roundHyperliquidPrice(bidE + step, priceDecimals, true);
+    if (px <= bidE) px = roundHyperliquidPrice(bidE + step * 2, priceDecimals, true);
+  }
+  if (!(px > 0) || (side === 'buy' && px >= askE) || (side === 'sell' && px <= bidE)) return null;
+  return px;
+}
+
+export interface MakerSignalInput {
+  now: number;
+  params: MakerPairParams;
+  maxQuoteAgeMs: number;
+  maxEntropyLagMs: number;
+  binance: BinanceFeatureSnapshot | null;
+  entropyDepth: DepthSnapshot | null;
+  entropySrcMs: number | null;
+  lighterDepth: DepthSnapshot | null;
+  basisEbBps: number;
+  entropySpec: MarketSpec;
+  lighterSpec: MarketSpec;
+  /** Entropy Maker 净费率（bps，含 130% 返佣时可为负值）。 */
+  entropyMakerNetFeeBps: number;
+  /** Lighter 对冲 IOC Taker 费率（bps）。 */
+  lighterTakerFeeBps: number;
+  /** 当前持仓方向与锁定数量；空仓时传 null。 */
+  openPosition: { side: MakerSide; qty: number } | null;
+}
+
+export interface MakerQuoteCandidate {
+  side: MakerSide;
+  role: 'open' | 'close';
+  qty: number;
+  quotePrice: number;
+  hedgeExpectedPx: number;
+  expectedEdgeBps: number;
+  offsetFromOppositeBps: number;
+  offsetFromSameBps: number;
+}
+
+export interface MakerToxicCheck {
+  toxic: boolean;
+  reason: string | null;
+}
+
+export interface MakerSignalEvaluation {
+  ready: boolean;
+  blockReason: string | null;
+  predFairE: number | null;
+  depthImbE: number;
+  depthImbL: number;
+  vwapBuyL: number | null;
+  vwapSellL: number | null;
+  buyQuote: MakerQuoteCandidate | null;
+  sellQuote: MakerQuoteCandidate | null;
+  buyRejectReason: string | null;
+  sellRejectReason: string | null;
+  globalCancelReason: string | null;
+}
+
+export function checkToxicCancelForOrder(
+  side: MakerSide,
+  quotePrice: number,
+  predFairE: number,
+  binance: BinanceFeatureSnapshot,
+  params: MakerPairParams,
+): MakerToxicCheck {
+  if (side === 'buy') {
+    if (binance.velShortBps <= -params.toxicMoveBps) {
+      return { toxic: true, reason: `Binance 急跌 ${binance.velShortBps.toFixed(1)} bps 触发毒流撤买` };
+    }
+    if (binance.ofiScore <= -params.toxicOfiThreshold) {
+      return { toxic: true, reason: `Binance 卖压 OFI ${binance.ofiScore.toFixed(2)} 触发毒流撤买` };
+    }
+    if (predFairE < quotePrice) {
+      return { toxic: true, reason: `预测公允价 ${predFairE.toPrecision(6)} 跌破买挂 ${quotePrice}` };
+    }
+  } else {
+    if (binance.velShortBps >= params.toxicMoveBps) {
+      return { toxic: true, reason: `Binance 急涨 +${binance.velShortBps.toFixed(1)} bps 触发毒流撤卖` };
+    }
+    if (binance.ofiScore >= params.toxicOfiThreshold) {
+      return { toxic: true, reason: `Binance 买压 OFI +${binance.ofiScore.toFixed(2)} 触发毒流撤卖` };
+    }
+    if (predFairE > quotePrice) {
+      return { toxic: true, reason: `预测公允价 ${predFairE.toPrecision(6)} 突破卖挂 ${quotePrice}` };
+    }
+  }
+  return { toxic: false, reason: null };
+}
+
+export function shouldRequote(
+  activePrice: number,
+  targetPrice: number,
+  restingAt: number,
+  now: number,
+  params: MakerPairParams,
+  priceDecimals: number,
+): boolean {
+  if (now - restingAt < params.minQuoteLifeMs) return false;
+  const tick = hyperliquidTickAt(activePrice, priceDecimals);
+  if (Math.abs(targetPrice - activePrice) < tick * 0.9) return false;
+  const driftBps = Math.abs(targetPrice - activePrice) / activePrice * 10_000;
+  return driftBps >= params.requoteDriftBps;
+}
+
+export function evaluateMakerSignal(input: MakerSignalInput): MakerSignalEvaluation {
+  const { now, params, binance, entropyDepth, lighterDepth, entropySpec, lighterSpec } = input;
+  const depthImbE = computeDepthImbalance(entropyDepth, 3);
+  const depthImbL = computeDepthImbalance(lighterDepth, 3);
+
+  const empty = (reason: string, globalCancelReason: string | null = reason): MakerSignalEvaluation => ({
+    ready: false,
+    blockReason: reason,
+    predFairE: null,
+    depthImbE,
+    depthImbL,
+    vwapBuyL: null,
+    vwapSellL: null,
+    buyQuote: null,
+    sellQuote: null,
+    buyRejectReason: reason,
+    sellRejectReason: reason,
+    globalCancelReason,
+  });
+
+  if (!binance || now - binance.at > input.maxQuoteAgeMs) return empty('Binance 领先流未就绪或过期');
+  if (!entropyDepth || now - entropyDepth.at > input.maxQuoteAgeMs) return empty('Entropy L2 盘口未就绪或过期');
+  if (!lighterDepth || now - lighterDepth.at > input.maxQuoteAgeMs) return empty('Lighter L2 盘口未就绪或过期');
+
+  const entropyLagMs = input.entropySrcMs !== null ? now - input.entropySrcMs : null;
+  if (entropyLagMs !== null && entropyLagMs > input.maxEntropyLagMs) {
+    return empty(`Entropy 行情滞后 ${Math.round(entropyLagMs)} ms > ${input.maxEntropyLagMs} ms`);
+  }
+
+  const bidE = entropyDepth.bid;
+  const askE = entropyDepth.ask;
+  const midE = (bidE + askE) / 2;
+  const predFairE = predictEntropyFairPrice(
+    binance.microB,
+    input.basisEbBps,
+    binance.ofiScore,
+    binance.velShortBps,
+    params.kOfiBps,
+    params.kVel,
+  );
+
+  // 开仓按设定名义锁定统一整手，减仓严格用已有持仓锁定数量（L210）。
+  let qty: number;
+  if (input.openPosition) {
+    qty = input.openPosition.qty;
+  } else {
+    const sized = alignMakerQty(params.notionalUsd, midE, entropySpec, lighterSpec);
+    if (!sized.ok) return empty(sized.reason);
+    qty = sized.qty;
+  }
+
+  const vwapBuyL = vwapByQty(lighterDepth.asks, qty);
+  const vwapSellL = vwapByQty(lighterDepth.bids, qty);
+  const edgeBps = input.openPosition ? params.exitEdgeBps : params.minEdgeBps;
+  const priceDecimalsE = entropySpec.priceDecimals ?? 4;
+  const tickE = hyperliquidTickAt(midE, priceDecimalsE);
+  const netCostBps = input.entropyMakerNetFeeBps + input.lighterTakerFeeBps;
+
+  const evalSide = (side: MakerSide): { quote: MakerQuoteCandidate | null; reject: string | null } => {
+    if (input.openPosition) {
+      const exitSide: MakerSide = input.openPosition.side === 'buy' ? 'sell' : 'buy';
+      if (side !== exitSide) return { quote: null, reject: '持仓期间只允许减仓方向挂单' };
+    }
+    const role: 'open' | 'close' = input.openPosition ? 'close' : 'open';
+
+    if (side === 'buy') {
+      // 在 Entropy 买一侧挂买单，成后将在 Lighter 卖出对冲（吃 Lighter 买盘 vwapSellL）
+      if (vwapSellL === null) return { quote: null, reject: 'Lighter 买盘深度不足以对冲' };
+      const hedgeFloor = vwapSellL * (1 - (edgeBps + netCostBps) / 10_000);
+      const fairFloor = predFairE * (1 - params.safetySkewBps / 10_000);
+      const bookCeiling = askE - tickE;
+      const rawTarget = Math.min(bookCeiling, hedgeFloor, fairFloor);
+      const quotePrice = roundEntropyPostOnlyPrice(rawTarget, 'buy', bidE, askE, priceDecimalsE);
+      if (quotePrice === null) return { quote: null, reject: '无法在 Post-Only 边界内算出合法买价' };
+
+      const offsetFromOppositeBps = ((askE - quotePrice) / askE) * 10_000;
+      const offsetFromSameBps = ((bidE - quotePrice) / bidE) * 10_000;
+      if (offsetFromOppositeBps < params.minQuoteOffsetBps) {
+        return { quote: null, reject: `买挂距卖一 ${offsetFromOppositeBps.toFixed(2)} bps < 最小偏移 ${params.minQuoteOffsetBps}` };
+      }
+      if (offsetFromSameBps > params.maxQuoteOffsetBps) {
+        return { quote: null, reject: `买挂距买一 ${offsetFromSameBps.toFixed(2)} bps > 最大偏移 ${params.maxQuoteOffsetBps}` };
+      }
+      const toxic = checkToxicCancelForOrder('buy', quotePrice, predFairE, binance, params);
+      if (toxic.toxic) return { quote: null, reject: toxic.reason };
+
+      const expectedEdgeBps = ((vwapSellL - quotePrice) / vwapSellL) * 10_000 - netCostBps;
+      return {
+        quote: { side, role, qty, quotePrice, hedgeExpectedPx: vwapSellL, expectedEdgeBps, offsetFromOppositeBps, offsetFromSameBps },
+        reject: null,
+      };
+    }
+
+    // 在 Entropy 卖一侧挂卖单，成后将在 Lighter 买入对冲（吃 Lighter 卖盘 vwapBuyL）
+    if (vwapBuyL === null) return { quote: null, reject: 'Lighter 卖盘深度不足以对冲' };
+    const hedgeCeil = vwapBuyL * (1 + (edgeBps + netCostBps) / 10_000);
+    const fairCeil = predFairE * (1 + params.safetySkewBps / 10_000);
+    const bookFloor = bidE + tickE;
+    const rawTarget = Math.max(bookFloor, hedgeCeil, fairCeil);
+    const quotePrice = roundEntropyPostOnlyPrice(rawTarget, 'sell', bidE, askE, priceDecimalsE);
+    if (quotePrice === null) return { quote: null, reject: '无法在 Post-Only 边界内算出合法卖价' };
+
+    const offsetFromOppositeBps = ((quotePrice - bidE) / bidE) * 10_000;
+    const offsetFromSameBps = ((quotePrice - askE) / askE) * 10_000;
+    if (offsetFromOppositeBps < params.minQuoteOffsetBps) {
+      return { quote: null, reject: `卖挂距买一 ${offsetFromOppositeBps.toFixed(2)} bps < 最小偏移 ${params.minQuoteOffsetBps}` };
+    }
+    if (offsetFromSameBps > params.maxQuoteOffsetBps) {
+      return { quote: null, reject: `卖挂距卖一 ${offsetFromSameBps.toFixed(2)} bps > 最大偏移 ${params.maxQuoteOffsetBps}` };
+    }
+    const toxic = checkToxicCancelForOrder('sell', quotePrice, predFairE, binance, params);
+    if (toxic.toxic) return { quote: null, reject: toxic.reason };
+
+    const expectedEdgeBps = ((quotePrice - vwapBuyL) / vwapBuyL) * 10_000 - netCostBps;
+    return {
+      quote: { side, role, qty, quotePrice, hedgeExpectedPx: vwapBuyL, expectedEdgeBps, offsetFromOppositeBps, offsetFromSameBps },
+      reject: null,
+    };
+  };
+
+  const buyEval = evalSide('buy');
+  const sellEval = evalSide('sell');
+
+  const noLighterBookForPair = input.openPosition
+    ? (input.openPosition.side === 'buy' ? vwapBuyL === null : vwapSellL === null)
+    : (vwapBuyL === null && vwapSellL === null);
+
+  return {
+    ready: true,
+    blockReason: null,
+    predFairE,
+    depthImbE,
+    depthImbL,
+    vwapBuyL,
+    vwapSellL,
+    buyQuote: buyEval.quote,
+    sellQuote: sellEval.quote,
+    buyRejectReason: buyEval.reject,
+    sellRejectReason: sellEval.reject,
+    globalCancelReason: noLighterBookForPair ? 'Lighter 深度不足覆盖当前挂单数量' : null,
+  };
+}

@@ -12,6 +12,7 @@ import { createInterface } from 'node:readline';
 import { POSITIONS_EXCHANGE_IDS } from '../../src/asset/positions-catalog.ts';
 import { VENUE_IDS, upgradeKey } from '../../src/varlighter/model.ts';
 import { parseScalpPairKey } from '../../src/varlighter/scalp.ts';
+import { MAKER_TELEMETRY_MAX_HOURS, parseMakerPairKey } from '../../src/varlighter/maker-types.ts';
 import {
   SCALP_PROFIT_DEFAULT_HOURS,
   SCALP_PROFIT_MAX_HOURS,
@@ -49,7 +50,7 @@ const SCALP_PAIR_KEY_BODY = 'binance:[A-Za-z0-9._-]{1,24}\\|entropy:[A-Za-z0-9._
 const PAIR_KEY = new RegExp(`^${PAIR_KEY_BODY}$`);
 const VARLIGHTER_SYMBOL_PATTERN = `^(?:${PAIR_KEY_BODY}|${SCALP_PAIR_KEY_BODY}|[A-Za-z0-9._-]{1,24})$`;
 const isValidPairKey = (value: unknown): value is string => typeof value === 'string' && PAIR_KEY.test(value) && upgradeKey(value) !== null;
-const VARLIGHTER_VIEWS = ['state', 'symbol', 'samples', 'ticks', 'signals', 'live', 'scalp', 'scalp_telemetry', 'scalp_profit', 'arb', 'arb_history', 'accounts', 'entropy_cost', 'readiness', 'lead', 'lead_analyze', 'order_bench'] as const;
+const VARLIGHTER_VIEWS = ['state', 'symbol', 'samples', 'ticks', 'signals', 'live', 'scalp', 'scalp_telemetry', 'scalp_profit', 'maker', 'maker_telemetry', 'arb', 'arb_history', 'accounts', 'entropy_cost', 'readiness', 'lead', 'lead_analyze', 'order_bench'] as const;
 const LIVE_TRADES_DEFAULT = 15;
 const LIVE_TRADES_MAX = 100;
 const SCALP_TRADES_DEFAULT = 15;
@@ -380,6 +381,77 @@ const isProfitPointLike = (item: unknown): item is ScalpProfitPoint => (
 );
 
 /** 裁剪 view=scalp_profit：points 放在最后并受 90 KiB 预算约束，超预算时优先保峰谷降采样，保证输出完整合法 JSON。 */
+export function projectMakerView(raw: unknown, opts: { trades: number; symbol?: string }): unknown {
+  if (!isPlainObject(raw) || !Array.isArray(raw.trades)) return raw;
+  const { trades: rawTrades, recentOrders: rawRecentOrders, activeOrders: rawActiveOrders, candidates: rawCandidates, config: rawConfig, positions: rawPositions, events: rawEvents, ...rest } = raw;
+  const only = opts.symbol;
+  const pairs = isPlainObject(rawConfig) && isPlainObject(rawConfig.pairs) ? rawConfig.pairs : {};
+  const keep = new Set<string>();
+  if (only !== undefined) keep.add(only);
+  else {
+    for (const [key, params] of Object.entries(pairs)) if (isPlainObject(params) && params.enabled === true) keep.add(key);
+    for (const list of [Array.isArray(rawPositions) ? rawPositions : [], Array.isArray(rawActiveOrders) ? rawActiveOrders : [], rawTrades]) {
+      for (const item of list) { const k = pairKeyOf(item); if (k) keep.add(k); }
+    }
+  }
+  const kept = (item: unknown): boolean => { const k = pairKeyOf(item); return k !== null && keep.has(k); };
+  const filterMap = (map: Record<string, unknown>): Record<string, unknown> => Object.fromEntries(Object.entries(map).filter(([k]) => keep.has(k)));
+  const out: Record<string, unknown> = { ...rest };
+  if (only !== undefined) {
+    out.filteredSymbol = only;
+    if (isPlainObject(rest.cooldownUntil)) out.cooldownUntil = filterMap(rest.cooldownUntil);
+  }
+  if (isPlainObject(rawConfig)) {
+    const shown = filterMap(pairs);
+    out.config = { ...rawConfig, pairs: shown };
+    out.configPairsTotal = Object.keys(pairs).length;
+    out.configPairsOmitted = Object.keys(pairs).length - Object.keys(shown).length;
+  } else if (rawConfig !== undefined) out.config = rawConfig;
+  if (Array.isArray(rawCandidates)) {
+    const shown = rawCandidates.filter(kept);
+    out.candidatesTotal = rawCandidates.length;
+    out.candidatesOmitted = rawCandidates.length - shown.length;
+    out.candidates = shown;
+  } else if (rawCandidates !== undefined) out.candidates = rawCandidates;
+  if (rawPositions !== undefined) out.positions = only !== undefined && Array.isArray(rawPositions) ? rawPositions.filter(kept) : rawPositions;
+  if (rawActiveOrders !== undefined) out.activeOrders = only !== undefined && Array.isArray(rawActiveOrders) ? rawActiveOrders.filter(kept) : rawActiveOrders;
+  if (rawEvents !== undefined) {
+    out.events = only !== undefined && Array.isArray(rawEvents)
+      ? rawEvents.filter(item => isPlainObject(item) && (item.symbol === only || item.symbol === null || item.symbol === undefined))
+      : rawEvents;
+  }
+  const matchedOrders = only !== undefined && Array.isArray(rawRecentOrders) ? rawRecentOrders.filter(kept) : (Array.isArray(rawRecentOrders) ? rawRecentOrders : []);
+  const matchedTrades = only !== undefined ? rawTrades.filter(kept) : rawTrades;
+  let ordersSlice = matchedOrders.slice(0, Math.max(opts.trades, 20));
+  let tradesSlice = matchedTrades.slice(0, opts.trades);
+  out.tradesTotal = matchedTrades.length;
+  out.tradesShown = tradesSlice.length;
+  out.recentOrders = ordersSlice;
+  out.trades = tradesSlice;
+  while (Buffer.byteLength(JSON.stringify(out)) > SCALP_OUTPUT_BUDGET_BYTES && (tradesSlice.length > 0 || ordersSlice.length > 0)) {
+    if (tradesSlice.length > 0) tradesSlice = tradesSlice.slice(0, Math.floor(tradesSlice.length / 2));
+    else ordersSlice = ordersSlice.slice(0, Math.floor(ordersSlice.length / 2));
+    out.tradesShown = tradesSlice.length;
+    out.tradesTrimmedForSize = matchedTrades.length;
+    out.recentOrders = ordersSlice;
+    out.trades = tradesSlice;
+  }
+  return out;
+}
+
+export function projectMakerTelemetryView(raw: unknown): unknown {
+  if (!isPlainObject(raw) || !Array.isArray(raw.orders)) return raw;
+  const { orders: rawOrders, trades: rawTrades, ...rest } = raw;
+  let orders = rawOrders;
+  let trades = Array.isArray(rawTrades) ? rawTrades : [];
+  const make = () => ({ ...rest, ordersShown: orders.length, ...(orders.length < rawOrders.length ? { ordersTrimmedForSize: rawOrders.length } : {}), orders, trades });
+  while (Buffer.byteLength(JSON.stringify(make())) > SCALP_OUTPUT_BUDGET_BYTES && (orders.length > 0 || trades.length > 0)) {
+    if (trades.length > 0) trades = trades.slice(0, Math.floor(trades.length / 2));
+    else orders = orders.slice(0, Math.floor(orders.length / 2));
+  }
+  return make();
+}
+
 export function projectScalpProfitView(raw: unknown): unknown {
   if (!isPlainObject(raw) || !Array.isArray(raw.points)) return raw;
   const { points: rawPoints, ...rest } = raw;
@@ -1049,13 +1121,13 @@ export const TOOLS: readonly Tool[] = [
     name: 'varlighter', scope: 'portfolio',
     annotations: READONLY_ANNOTATIONS,
     outputHint: '请缩小 points、limit、trades、funding、events、series，开启 activeOnly，或关闭 includeCatalog / includeLive',
-    description: `DEX 价差与剥头皮（var/rh/lighter/entropy/xyz，配对键如 var:AAPL|rh:AAPL，剥头皮 binance:NVDAUSDT|entropy:NVDA）：state(activeOnly)、symbol、samples、ticks(leg=a|b|binance|arcus)、signals、live(trades)、scalp(symbol/trades)、scalp_telemetry、scalp_profit、arb(symbol/includeCatalog)、arb_history、accounts、entropy_cost、readiness、lead、lead_analyze、order_bench。回测用 varlighter_backtest。${SHORT_NOTE}`,
+    description: `DEX 价差与剥头皮（var/rh/lighter/entropy/xyz，配对键如 var:AAPL|rh:AAPL，剥头皮 binance:NVDAUSDT|entropy:NVDA）：state(activeOnly)、symbol、samples、ticks(leg=a|b|binance|arcus)、signals、live(trades)、scalp(symbol/trades)、scalp_telemetry、scalp_profit、maker(symbol/trades)、maker_telemetry(hours/limit/symbol)、arb(symbol/includeCatalog)、arb_history、accounts、entropy_cost、readiness、lead、lead_analyze、order_bench。回测用 varlighter_backtest。${SHORT_NOTE}`,
     inputSchema: schema({
       view: { type: 'string', enum: [...VARLIGHTER_VIEWS] },
       leg: { type: 'string', enum: ['a', 'b', 'binance', 'arcus'] },
       symbol: { type: 'string', pattern: VARLIGHTER_SYMBOL_PATTERN },
       activeOnly: { type: 'boolean' },
-      hours: { type: 'integer', minimum: 0, maximum: SCALP_PROFIT_MAX_HOURS },
+      hours: { type: 'integer', minimum: 0, maximum: Math.max(SCALP_PROFIT_MAX_HOURS, MAKER_TELEMETRY_MAX_HOURS) },
       points: { type: 'integer', minimum: 0, maximum: 1500 },
       after: { type: 'integer', minimum: 0 },
       limit: { type: 'integer', minimum: 0, maximum: 1000 },
@@ -1075,14 +1147,14 @@ export const TOOLS: readonly Tool[] = [
       if (args.activeOnly !== undefined && view !== 'state') {
         throw new ToolInputError('activeOnly 只适用于 view=state');
       }
-      if (args.symbol !== undefined && view !== 'symbol' && view !== 'lead_analyze' && view !== 'samples' && view !== 'ticks' && view !== 'signals' && view !== 'scalp' && view !== 'scalp_telemetry' && view !== 'scalp_profit' && view !== 'arb' && view !== 'arb_history') {
-        throw new ToolInputError('symbol 只适用于 view=symbol、lead_analyze、samples、ticks、signals、scalp、scalp_telemetry、scalp_profit、arb 或 arb_history');
+      if (args.symbol !== undefined && view !== 'symbol' && view !== 'lead_analyze' && view !== 'samples' && view !== 'ticks' && view !== 'signals' && view !== 'scalp' && view !== 'scalp_telemetry' && view !== 'scalp_profit' && view !== 'maker' && view !== 'maker_telemetry' && view !== 'arb' && view !== 'arb_history') {
+        throw new ToolInputError('symbol 只适用于 view=symbol、lead_analyze、samples、ticks、signals、scalp、scalp_telemetry、scalp_profit、maker、maker_telemetry、arb 或 arb_history');
       }
       if (args.leg !== undefined && view !== 'ticks') {
         throw new ToolInputError('leg 只适用于 view=ticks');
       }
-      if (args.hours !== undefined && view !== 'symbol' && view !== 'lead_analyze' && view !== 'arb_history' && view !== 'scalp_telemetry' && view !== 'scalp_profit') {
-        throw new ToolInputError('hours 只适用于 view=symbol、lead_analyze、arb_history、scalp_telemetry 或 scalp_profit');
+      if (args.hours !== undefined && view !== 'symbol' && view !== 'lead_analyze' && view !== 'arb_history' && view !== 'scalp_telemetry' && view !== 'scalp_profit' && view !== 'maker_telemetry') {
+        throw new ToolInputError('hours 只适用于 view=symbol、lead_analyze、arb_history、scalp_telemetry、scalp_profit 或 maker_telemetry');
       }
       if (args.points !== undefined && view !== 'symbol' && view !== 'accounts' && view !== 'arb_history' && view !== 'scalp_profit') {
         throw new ToolInputError('points 只适用于 view=symbol、accounts、arb_history 或 scalp_profit');
@@ -1090,11 +1162,11 @@ export const TOOLS: readonly Tool[] = [
       if (args.after !== undefined && view !== 'samples' && view !== 'ticks' && view !== 'signals') {
         throw new ToolInputError('after 只适用于 view=samples、ticks 或 signals');
       }
-      if (args.limit !== undefined && view !== 'samples' && view !== 'ticks' && view !== 'signals' && view !== 'entropy_cost' && view !== 'scalp_telemetry') {
-        throw new ToolInputError('limit 只适用于 view=samples、ticks、signals、entropy_cost 或 scalp_telemetry');
+      if (args.limit !== undefined && view !== 'samples' && view !== 'ticks' && view !== 'signals' && view !== 'entropy_cost' && view !== 'scalp_telemetry' && view !== 'maker_telemetry') {
+        throw new ToolInputError('limit 只适用于 view=samples、ticks、signals、entropy_cost、scalp_telemetry 或 maker_telemetry');
       }
-      if (args.trades !== undefined && view !== 'accounts' && view !== 'live' && view !== 'scalp') {
-        throw new ToolInputError('trades 只适用于 view=accounts、view=live 或 view=scalp');
+      if (args.trades !== undefined && view !== 'accounts' && view !== 'live' && view !== 'scalp' && view !== 'maker') {
+        throw new ToolInputError('trades 只适用于 view=accounts、view=live、view=scalp 或 view=maker');
       }
       if ((args.funding !== undefined || args.includeLive !== undefined) && view !== 'accounts') {
         throw new ToolInputError('funding 与 includeLive 只适用于 view=accounts');
@@ -1178,6 +1250,23 @@ export const TOOLS: readonly Tool[] = [
         const qs = new URLSearchParams({ hours: String(hours), points: String(points) });
         if (args.symbol !== undefined) qs.set('symbol', args.symbol as string);
         return projectScalpProfitView(await optional(get, `/api/varlighter/scalp/profit?${qs.toString()}`));
+      }
+      if (view === 'maker') {
+        if (args.symbol !== undefined && (typeof args.symbol !== 'string' || parseMakerPairKey(args.symbol) === null)) {
+          throw new ToolInputError('view=maker 的 symbol 须为预测挂单配对键（如 lighter:NVDA|entropy:NVDA 或 rh:NVDA|entropy:NVDA）');
+        }
+        const trades = int(args, 'trades', 0, SCALP_TRADES_MAX, SCALP_TRADES_DEFAULT);
+        return projectMakerView(await optional(get, '/api/varlighter/maker'), { trades, symbol: args.symbol as string | undefined });
+      }
+      if (view === 'maker_telemetry') {
+        if (args.symbol !== undefined && (typeof args.symbol !== 'string' || parseMakerPairKey(args.symbol) === null)) {
+          throw new ToolInputError('view=maker_telemetry 的 symbol 须为预测挂单配对键（如 lighter:NVDA|entropy:NVDA 或 rh:NVDA|entropy:NVDA）');
+        }
+        const hours = int(args, 'hours', 0, MAKER_TELEMETRY_MAX_HOURS, 24);
+        const limit = int(args, 'limit', 0, 200, 40);
+        const qs = new URLSearchParams({ hours: String(hours), limit: String(limit) });
+        if (args.symbol !== undefined) qs.set('symbol', args.symbol as string);
+        return projectMakerTelemetryView(await optional(get, `/api/varlighter/maker/telemetry?${qs.toString()}`));
       }
       if (view === 'arb') {
         if (args.symbol !== undefined && args.includeCatalog !== undefined) {

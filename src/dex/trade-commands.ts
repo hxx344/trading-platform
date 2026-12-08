@@ -15,6 +15,9 @@ export const DEX_COMMANDS = {
   'scalp-close': { path: 'scalp/close', reference: 'scalp-position' },
   'scalp-dismiss': { path: 'scalp/dismiss', reference: 'scalp-position' },
   'scalp-resume': { path: 'scalp/resume', reference: 'scalp-runtime' },
+  'maker-config': { path: 'maker/config', reference: 'maker-config' },
+  'maker-stop': { path: 'maker/stop', reference: 'maker-runtime' },
+  'maker-reset-paper': { path: 'maker/reset-paper', reference: 'maker-runtime' },
   'arb-config': { path: 'arb/config', reference: 'arb-config' },
   'order-bench-start': { path: 'order-bench/start', reference: 'bench-run' },
   'order-bench-stop': { path: 'order-bench/stop', reference: 'bench-run' },
@@ -84,7 +87,12 @@ export function dexReductionInput(operation: DexOperation, input: Record<string,
   switch (operation) {
     case 'live-settings':
     case 'scalp-config':
+    case 'maker-config':
       return input.on === false ? { on: false } : undefined;
+    case 'maker-stop':
+      return typeof input.sessionId === 'string' && typeof input.mode === 'string'
+        ? { sessionId: input.sessionId, mode: input.mode }
+        : undefined;
     case 'settings': {
       const global = input.global as { paused?: unknown } | null | undefined;
       return global?.paused === true ? { revision: input.revision, global: { paused: true } } : undefined;

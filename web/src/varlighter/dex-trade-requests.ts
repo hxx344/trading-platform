@@ -36,6 +36,9 @@ function targetOf(operation: DexOperation, input: Input): string {
   if (operation === 'pair-mode') return `${input.mode === 'off' ? '停用 ' : ''}${String(input.symbol ?? '')}`;
   if (operation === 'settings' && (input.global as { paused?: unknown } | undefined)?.paused === true) return '暂停自动开仓';
   if ((operation === 'live-settings' || operation === 'scalp-config') && input.on === false) return '关闭实盘';
+  if (operation === 'maker-config' && input.on === false) return '关闭预测挂单';
+  if (operation === 'maker-stop') return `停机撤单 ${String(input.sessionId ?? '')}`;
+  if (operation === 'maker-reset-paper') return '清空观察盘';
   if (operation === 'arb-config' && input.enabled === false) return '关闭策略';
   return String(input.id ?? input.runId ?? input.clientId ?? input.firstClientId ?? '');
 }

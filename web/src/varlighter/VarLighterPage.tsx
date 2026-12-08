@@ -21,6 +21,7 @@ import {
 
 const loadArb = () => import('./VarLighterArb.tsx');
 const loadScalp = () => import('./VarLighterScalp.tsx');
+const loadMaker = () => import('./VarLighterMaker.tsx');
 const loadDetail = () => import('./VarLighterDetail.tsx');
 const loadAccounts = () => import('./VarLighterAccounts.tsx');
 const loadLead = () => import('./VarLighterLead.tsx');
@@ -29,6 +30,7 @@ const loadReady = () => import('./VarLighterReady.tsx');
 
 const VarLighterArb = lazy(() => loadArb().then(m => ({ default: m.VarLighterArb })));
 const VarLighterScalp = lazy(() => loadScalp().then(m => ({ default: m.VarLighterScalp })));
+const VarLighterMaker = lazy(() => loadMaker().then(m => ({ default: m.VarLighterMaker })));
 const VarLighterDetail = lazy(() => loadDetail().then(m => ({ default: m.VarLighterDetail })));
 const VarLighterAccounts = lazy(() => loadAccounts().then(m => ({ default: m.VarLighterAccounts })));
 const VarLighterLead = lazy(() => loadLead().then(m => ({ default: m.VarLighterLead })));
@@ -40,7 +42,7 @@ export const STATE_PATH = `${VARLIGHTER_BASE}/state`;
 export const STATE_REFRESH_MS = 5_000;
 export const STATE_BACKGROUND_REFRESH_MS = 30_000;
 const READ_TIMEOUT_MS = 15_000;
-const INDEPENDENT_TABS = new Set<VarLighterTab>(['scalp', 'accounts', 'lead', 'order-bench']);
+const INDEPENDENT_TABS = new Set<VarLighterTab>(['scalp', 'maker', 'accounts', 'lead', 'order-bench']);
 const TAB_LABELS: Record<VarLighterTab, string> = Object.fromEntries(VARLIGHTER_TABS.map(item => [item.id, item.label])) as Record<VarLighterTab, string>;
 
 /** 同一路径的订阅共用一次读取，各页签用同样的选项。 */
@@ -85,7 +87,8 @@ export function VarLighterPage({ tab, symbol, onExpired }: { tab: VarLighterTab;
         ? <p className="vl-note err" role="status">来源状态读取失败：{failure ?? '网络离线'}</p>
         : null}
     {tab === 'scalp' ? lazyTab(<VarLighterScalp onStateChanged={live.refresh} onExpired={onExpired} />)
-      : tab === 'accounts' ? lazyTab(<VarLighterAccounts onExpired={onExpired} />)
+      : tab === 'maker' ? lazyTab(<VarLighterMaker onStateChanged={live.refresh} onExpired={onExpired} />)
+        : tab === 'accounts' ? lazyTab(<VarLighterAccounts onExpired={onExpired} />)
         : tab === 'lead' ? lazyTab(<VarLighterLead onExpired={onExpired} />)
           : tab === 'order-bench' ? lazyTab(<VarLighterOrderBench onExpired={onExpired} />)
             : !data

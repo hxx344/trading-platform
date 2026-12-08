@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { withTempDir } from './helpers/temp-dir.ts';
 import { createMakerPaperSimulator, type MakerPairMarketContext } from '../src/varlighter/maker-paper.ts';
-import { DEFAULT_MAKER_CONFIG, DEFAULT_MAKER_PAIR, MAKER_ACTIVE_KEY, MAKER_CONFIG_KEY, parseMakerConfig, type MakerOrderRecord, type MakerTradeRecord } from '../src/varlighter/maker-types.ts';
+import { DEFAULT_MAKER_CONFIG, DEFAULT_MAKER_PAIR, MAKER_ACTIVE_KEY, MAKER_CONFIG_KEY, MAKER_SINCE_KEY, parseMakerConfig, type MakerOrderRecord, type MakerTradeRecord } from '../src/varlighter/maker-types.ts';
 import { createMakerEngine } from '../src/varlighter/maker-engine.ts';
 import { openVarLighterStore, VARLIGHTER_FILE } from '../src/varlighter/store.ts';
 import { VarLighterError } from '../src/varlighter/errors.ts';
@@ -720,11 +720,19 @@ test('SQLite 状态写失败原子回滚 updateConfig/stop/resetPaper、启动�
     assert.equal(maker.view({ touch: false }).dbPaused, false);
     const sidBefore = maker.runtime().sessionId;
 
-    fault.exec(`CREATE TRIGGER fail_maker_stop BEFORE UPDATE ON state WHEN NEW.key = '${MAKER_CONFIG_KEY}' BEGIN SELECT RAISE(ABORT, 'disk full stop'); END`);
-    assert.throws(() => maker.stop({ sessionId: sidBefore, mode: 'observe' }), /disk full stop/);
+    // 在无 command 路径下（如纯停机降级）若后半步写入 MAKER_ACTIVE_KEY 失败，前一步已写的 MAKER_CONFIG_KEY 也必须整事务回滚
+    fault.exec(`CREATE TRIGGER fail_maker_stop BEFORE UPDATE ON state WHEN NEW.key = '${MAKER_ACTIVE_KEY}' BEGIN SELECT RAISE(ABORT, 'disk full stop active'); END`);
+    assert.throws(() => maker.stop({ sessionId: sidBefore, mode: 'observe' }), /disk full stop active/);
     assert.equal(maker.config().on, true, 'stop 写库失败后内存 config.on 须回滚');
     assert.equal(maker.runtime().sessionId, sidBefore, 'stop 写库失败后 sessionId 不得轮转');
+    assert.equal((store.state<{ on: boolean }>(MAKER_CONFIG_KEY))?.on, true, '无 command 路径下前半步已写的 SQLite config 须同事务回滚');
     fault.exec('DROP TRIGGER fail_maker_stop');
+
+    // resetPaper 后半步写入 MAKER_SINCE_KEY 失败时，前半步清空 maker_orders 也必须整事务回滚
+    fault.exec(`CREATE TRIGGER fail_maker_since BEFORE UPDATE ON state WHEN NEW.key = '${MAKER_SINCE_KEY}' BEGIN SELECT RAISE(ABORT, 'disk full since'); END`);
+    assert.throws(() => maker.resetPaper(), /disk full since/);
+    assert.ok(store.makerOrdersCount(0, clock + 1000, PAIR) >= 2, 'resetPaper 后半步失败时清空订单表须整体回滚');
+    fault.exec('DROP TRIGGER fail_maker_since');
     maker.close();
   } finally {
     fault.close();

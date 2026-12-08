@@ -840,11 +840,11 @@ export function createMakerEngine(options: MakerEngineOptions) {
     withDbAtomicity(() => writeDexChange(
       command,
       String(t),
-      () => {
+      () => store.writeLiveTransaction(() => {
         nextCfg = sim.updateConfig(body);
         store.setState(MAKER_CONFIG_KEY, nextCfg, t);
         persistRuntimeAndPositions(t);
-      },
+      }),
     ));
     cachedViewStats = null;
     rebuildCandidates();
@@ -862,11 +862,11 @@ export function createMakerEngine(options: MakerEngineOptions) {
     withDbAtomicity(() => writeDexChange(
       command,
       prevSessionId,
-      () => {
+      () => store.writeLiveTransaction(() => {
         nextCfg = sim.stopWithSession(body);
         store.setState(MAKER_CONFIG_KEY, nextCfg, t);
         persistRuntimeAndPositions(t);
-      },
+      }),
     ));
     cachedViewStats = null;
     options.onConfigOrStateChanged();
@@ -879,11 +879,11 @@ export function createMakerEngine(options: MakerEngineOptions) {
     withDbAtomicity(() => writeDexChange(
       command,
       'reset',
-      () => {
+      () => store.writeLiveTransaction(() => {
         result = sim.resetPaper();
         store.resetMakerPaper(t, sim.runtime());
         store.setState(MAKER_SINCE_KEY, t, t);
-      },
+      }),
     ));
     cachedViewStats = null;
     options.onConfigOrStateChanged();

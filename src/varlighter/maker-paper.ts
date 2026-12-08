@@ -676,6 +676,7 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
     closeOrderId?: string,
   ) => {
     positions.delete(pos.pairKey);
+    emergencyLastRetryAt.delete(pos.id);
     const dirE = pos.side === 'buy' ? 1 : -1;
     const dirL = -dirE;
     const grossE = dirE * (exitPriceE - pos.entryPriceE) * pos.qty;

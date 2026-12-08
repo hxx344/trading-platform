@@ -944,8 +944,37 @@ function needsLoopSettlement(tx: FlashLoopTxRecord): boolean {
   return tx.kind === 'operator_repay' && !(tx.contextJson && (JSON.parse(tx.contextJson) as OperatorRepayTxContext).isSelfCancel);
 }
 
+const pendingLoopEvidence = '规范回执的金库或 Morpho 日志不完整，等待原交易补证';
+
 function unverifiedTip(tx: FlashLoopTxRecord): boolean {
-  return needsLoopSettlement(tx) && (!tx.contextJson || (JSON.parse(tx.contextJson) as { receiptEvidenceVersion?: number }).receiptEvidenceVersion !== 1);
+  if (!needsLoopSettlement(tx)) return false;
+  const ctx = tx.contextJson ? JSON.parse(tx.contextJson) as { receiptEvidenceVersion?: number; collateralSpentRaw?: string | null; pendingReceipt?: unknown } : null;
+  return tx.error === pendingLoopEvidence || tx.error === '交易良性重组后规范金库或 Morpho 日志不完整，保留原账等待补证'
+    || Boolean(ctx?.pendingReceipt) || ctx?.receiptEvidenceVersion !== 1 || (tx.kind === 'deloop' && ctx.collateralSpentRaw === null);
+}
+
+function verifiedReceiptContext(ctx: object | null, proof: LoopSettlement): string {
+  const complete: Record<string, unknown> = { ...ctx, receiptEvidenceVersion: 1 };
+  if (proof.kind === 'open') {
+    complete.actualEquityRaw = proof.equity.toString();
+    complete.borrowedAssetsRaw = proof.debt.toString();
+    complete.borrowedSharesRaw = proof.shares.toString();
+    complete.suppliedCollateralRaw = proof.collateral.toString();
+  } else {
+    complete.repaidAssetsRaw = proof.assets.toString();
+    complete.repaidSharesRaw = proof.shares.toString();
+    if (proof.kind === 'deloop') {
+      complete.withdrawnCollateralRaw = proof.withdrawn.toString();
+      complete.collateralSpentRaw = proof.spent?.toString() ?? null;
+      complete.swapProceedsRaw = proof.proceeds.toString();
+    }
+  }
+  delete complete.pendingReceipt;
+  return JSON.stringify(complete);
+}
+
+function completeSettlement(proof: LoopSettlement | null): boolean {
+  return proof !== null && (proof.kind !== 'deloop' || proof.spent !== null);
 }
 
 function collateralSaleIssue(sale: Extract<LoopSettlement, { kind: 'deloop' }>): string | null {
@@ -1458,6 +1487,21 @@ export class FlashLoopStrcHedger {
     return { ok: true, qty: computed.qty, notionalUsd: computed.targetNotionalUsd, reason: null };
   }
 
+  pendingOpenEvidence(pos: FlashLoopPositionRecord): boolean {
+    if (pos.mode !== 'live') return false;
+    const origin = pos.openTxHash ? this.store.getTxByHash(pos.openTxHash) : null;
+    if (origin) return origin.finalityState === 'reorged' || (origin.finalityState === 'tip_confirmed' && unverifiedTip(origin));
+    return this.store.listTipConfirmedTxs('live', pos.vaultAddress).some(tx => tx.kind === 'open' && tx.positionId === pos.id && unverifiedTip(tx));
+  }
+
+  private automaticLegHold(pos: FlashLoopPositionRecord, role: FlashLoopHedgeRole, manual?: boolean): string | null {
+    if (pos.mode !== 'live' || manual) return null;
+    const ledgerHold = this.store.getMeta(`reorg_ledger_hold:${pos.id}`);
+    if (ledgerHold) return ledgerHold;
+    if (role === 'hedge') return this.pendingOpenEvidence(pos) ? pendingLoopEvidence : null;
+    return this.store.getMeta(`collateral_sale_hold:${pos.id}`);
+  }
+
   hedgePosition(positionId: string, config: FlashLoopConfig, signal: AbortSignal, fallbackStrcPrice?: number | null): Promise<FlashLoopHedgeOutcome> {
     return this.enqueue(() => this.runLeg({ positionId, role: 'hedge', targetQtyOverride: null, config, signal, fallbackStrcPrice, urgent: true }));
   }
@@ -1471,11 +1515,7 @@ export class FlashLoopStrcHedger {
     urgent = true,
     manual = false,
   ): Promise<FlashLoopHedgeOutcome> {
-    return this.enqueue(async () => {
-      const hold = !manual && this.store.getMeta(`collateral_sale_hold:${positionId}`);
-      if (hold) return { ok: false, filledQty: '0', avgPrice: null, remainingQty: targetCloseQty, attentionReason: hold };
-      return this.runLeg({ positionId, role: 'unwind', targetQtyOverride: targetCloseQty, config, signal, fallbackStrcPrice, urgent });
-    });
+    return this.enqueue(() => this.runLeg({ positionId, role: 'unwind', targetQtyOverride: targetCloseQty, config, signal, fallbackStrcPrice, urgent, manual }));
   }
 
   recoverUnsettledHedges(signal: AbortSignal, positionId?: string): Promise<{ checked: number; settled: number; attentionIds: string[] }> {
@@ -1557,12 +1597,16 @@ export class FlashLoopStrcHedger {
     signal: AbortSignal;
     fallbackStrcPrice?: number | null;
     urgent: boolean;
+    manual?: boolean;
   }): Promise<FlashLoopHedgeOutcome> {
     const { positionId, role, targetQtyOverride, config, signal, fallbackStrcPrice, urgent } = params;
     const pos = this.store.getPosition(positionId);
     if (!pos) {
       return { ok: false, filledQty: '0', avgPrice: null, remainingQty: '0', attentionReason: '循环贷持仓记录不存在' };
     }
+
+    const hold = this.automaticLegHold(pos, role, params.manual);
+    if (hold) return { ok: false, retryable: true, filledQty: '0', avgPrice: null, remainingQty: targetQtyOverride ?? '0', attentionReason: hold };
 
     const side: 'buy' | 'sell' = role === 'hedge' ? 'sell' : 'buy';
     const reduceOnly = role === 'unwind';
@@ -1689,7 +1733,10 @@ export class FlashLoopStrcHedger {
       const updatedTarget = cmp(computed.qty, pos.targetHedgeQty) > 0 ? computed.qty : pos.targetHedgeQty;
       if (updatedTarget !== pos.targetHedgeQty) {
         try {
-          this.store.updatePosition({ ...pos, targetHedgeQty: updatedTarget, updatedAt: this.now() });
+          const current = this.store.getPosition(pos.id);
+          const hold = current && this.automaticLegHold(current, role, params.manual);
+          if (!current || hold) return { ok: false, retryable: true, filledQty: '0', avgPrice: null, remainingQty: '0', attentionReason: hold };
+          this.store.updatePosition({ ...current, targetHedgeQty: updatedTarget, updatedAt: this.now() });
         } catch (dbErr) {
           const reason = `更新循环贷持仓 ${positionId.slice(0, 8)} 目标对冲量（${updatedTarget}）落库失败，立即停机防裸仓：${sanitizeFlashLoopError(dbErr)}`;
           this.log(reason);
@@ -1938,6 +1985,7 @@ export class FlashLoopStrcHedger {
       };
 
       let persisted = false;
+      let holdAtSend: string | null = null;
       let report: OrderReport | null = null;
       let placeError: unknown = null;
 
@@ -1946,6 +1994,8 @@ export class FlashLoopStrcHedger {
           signal,
           expectedAssetClass: 'equity',
           beforeSend: () => {
+            holdAtSend = this.automaticLegHold(pos, role, params.manual);
+            if (holdAtSend) throw new Error(holdAtSend);
             rec.sentAt = this.now();
             this.store.tx(() => {
               this.store.upsertHedgeInflight(rec);
@@ -1957,6 +2007,7 @@ export class FlashLoopStrcHedger {
         placeError = error;
       }
 
+      if (holdAtSend && !persisted) return { ok: false, retryable: true, filledQty: totalFilled, avgPrice: totalAvg, remainingQty: remaining, attentionReason: holdAtSend };
       if (report !== null) {
         // S5 / P2（docs/apyx.md:571）：非紧急 BBO GTX Maker 若挂在盘口未立刻终结，先落盘静置单并等待 2s；
         // 即使等待期 signal 已中止，仍须以独立 3s AbortController 尽责撤单，严禁留滞留挂单在盘口！
@@ -2581,6 +2632,7 @@ export class ApyxFlashLoopEngine {
   private apxSupplyBaseline: number | null = null;
   private readonly receiptSearches: ApyxReceiptSearches = new Map();
   private readonly tipOrphanedTxIds = new Set<string>();
+  private readonly restoredSaleUnwinds = new Set<string>();
   private readonly tipProbeFailedTxIds = new Set<string>();
   private cachedFailoverRpc: { urlsKey: string; rpc: FailoverFlashLoopRpc } | null = null;
   private emergencyDeLoopInFlight = false;
@@ -3846,6 +3898,36 @@ export class ApyxFlashLoopEngine {
     return p;
   }
 
+  private async resumePositionUnwind(pos: FlashLoopPositionRecord, signal: AbortSignal): Promise<void> {
+    const posCol = BigInt(pos.collateralApyRaw);
+    const closedCol = BigInt(pos.closedCollateralApyRaw);
+    const remCol = posCol > closedCol ? posCol - closedCol : 0n;
+    const netShort = sub(pos.hedgeQty, pos.unwoundHedgeQty);
+    const targetRemShort = (remCol === 0n || posCol <= 0n)
+      ? '0'
+      : fromUnits((units(pos.hedgeQty) * remCol) / posCol);
+    const excessShort = cmp(netShort, targetRemShort) > 0 ? sub(netShort, targetRemShort) : '0';
+    let unwindOk = true;
+    if (cmp(excessShort, '0') > 0) {
+      const issue = this.hedger.accountIssue(pos);
+      if (issue) {
+        this.store.updatePosition({ ...pos, status: 'attention', attentionReason: issue, updatedAt: this.now() });
+        this.scheduleHalt(`恢复平空账户校验失败：${issue}`, 'security');
+        unwindOk = false;
+      } else {
+        const unwindRes = await this.hedger.unwindShort(pos.id, excessShort, this.configState.config, signal);
+        unwindOk = unwindRes.ok;
+      }
+    }
+    if (unwindOk && !signal.aborted) {
+      this.tryFinalizePosition(pos.id, false);
+      const after = this.store.getPosition(pos.id);
+      if (after && after.status === 'unwinding' && remCol > 0n) {
+        this.store.updatePosition({ ...after, status: 'hedged', updatedAt: this.now() });
+      }
+    }
+  }
+
   private async runBootRecovery(signal: AbortSignal): Promise<void> {
     const epoch = this.walletEpoch;
     try {
@@ -3899,33 +3981,7 @@ export class ApyxFlashLoopEngine {
         } else if (pos.status === 'unwinding') {
           const hasPendingDeloop = pendingDeloops.some(tx => this.deloopTxTargetsPosition(tx, pos.id));
           if (!hasPendingDeloop) {
-            const posCol = BigInt(pos.collateralApyRaw);
-            const closedCol = BigInt(pos.closedCollateralApyRaw);
-            const remCol = posCol > closedCol ? posCol - closedCol : 0n;
-            const netShort = sub(pos.hedgeQty, pos.unwoundHedgeQty);
-            const targetRemShort = (remCol === 0n || posCol <= 0n)
-              ? '0'
-              : fromUnits((units(pos.hedgeQty) * remCol) / posCol);
-            const excessShort = cmp(netShort, targetRemShort) > 0 ? sub(netShort, targetRemShort) : '0';
-            let unwindOk = true;
-            if (cmp(excessShort, '0') > 0) {
-              const issue = this.hedger.accountIssue(pos);
-              if (issue) {
-                this.store.updatePosition({ ...pos, status: 'attention', attentionReason: issue, updatedAt: this.now() });
-                this.scheduleHalt(`冷启动恢复平空账户校验失败：${issue}`, 'security');
-                unwindOk = false;
-              } else {
-                const unwindRes = await this.hedger.unwindShort(pos.id, excessShort, this.configState.config, signal);
-                unwindOk = unwindRes.ok;
-              }
-            }
-            if (unwindOk && !signal.aborted) {
-              this.tryFinalizePosition(pos.id, false);
-              const after = this.store.getPosition(pos.id);
-              if (after && after.status === 'unwinding' && remCol > 0n) {
-                this.store.updatePosition({ ...after, status: 'hedged', updatedAt: this.now() });
-              }
-            }
+            await this.resumePositionUnwind(pos, signal);
           }
         }
       }
@@ -7583,11 +7639,13 @@ export class ApyxFlashLoopEngine {
           continue;
         }
 
+        const pendingReceipt = curTx.contextJson && (JSON.parse(curTx.contextJson) as { pendingReceipt?: { blockNumber: number; blockHash: string } }).pendingReceipt;
         // Receipt is null：P0-2 (L213) 绝不凭 'latest' nonce 提前判 replaced，统一经 checkApproveReceipt finalized 规范块验证
         const finalCheck = await checkApproveReceipt(rpc, sender, tx.txHash, tx.nonce, {
           submittedAt: tx.createdAt,
           now: this.now,
           searches: this.receiptSearches,
+          knownBlock: pendingReceipt ? { number: pendingReceipt.blockNumber, hash: pendingReceipt.blockHash } : undefined,
         });
         if (finalCheck.state === 'replaced') {
           const repHash = (finalCheck.replacementTxHash ? finalCheck.replacementTxHash.toLowerCase() : null)
@@ -7654,6 +7712,20 @@ export class ApyxFlashLoopEngine {
             canonical.blockHash,
           );
           continue;
+        }
+
+        // Missing log indices alone cannot erase observed execution. Once its block is provably orphaned,
+        // the normal expiry/RBF policy can act again.
+        if (curTx.error === pendingLoopEvidence && pendingReceipt) {
+          const [recorded, finalized] = await rpc.batch([
+            { method: 'eth_getBlockByNumber', params: [toQuantity(pendingReceipt.blockNumber), false] },
+            { method: 'eth_getBlockByNumber', params: ['finalized', false] },
+          ]);
+          const hash = recorded?.ok ? (recorded.result as { hash?: unknown } | null)?.hash : null;
+          const height = finalized?.ok ? parseHexBigInt((finalized.result as { number?: unknown } | null)?.number) : null;
+          const lastPossibleBlock = Math.max(pendingReceipt.blockNumber, curTx.deadlineBlock ?? 0);
+          if (typeof hash !== 'string' || !/^0x[\da-f]{64}$/i.test(hash) || lower(hash) === lower(pendingReceipt.blockHash)
+            || height === null || height <= BigInt(lastPossibleBlock)) continue;
         }
 
         // Still pending on finalized chain: alert if an inflight tx carries an abnormally far deadlineBlock
@@ -7767,6 +7839,16 @@ export class ApyxFlashLoopEngine {
 
     // 紧接在同一 reconcileQueue 串行槽内推进 Stage 2：将已到达 finalized 的 tip_confirmed 交易升级终局（P0-1：绝不绕过串行队列）
     await this.runReconcileTipConfirmedFinality(signal);
+    for (const id of this.restoredSaleUnwinds) {
+      if (signal.aborted || this.closed) break;
+      const pos = this.store.getPosition(id);
+      if (pos?.status === 'unwinding') {
+        if (this.store.listUnsettledHedges().some(h => h.positionId === id)
+          || this.store.listPendingExecTxs('live').some(tx => tx.kind === 'deloop' && this.deloopTxTargetsPosition(tx, id))) continue;
+        await this.resumePositionUnwind(pos, signal);
+      }
+      this.restoredSaleUnwinds.delete(id);
+    }
     this.pruneReceiptSearches();
   }
 
@@ -8203,7 +8285,7 @@ export class ApyxFlashLoopEngine {
                 gasUsed: finalRes.gasUsed,
                 effectiveGasPrice: finalRes.effectiveGasPrice,
               },
-              needsLoopSettlement(fresh) ? r => this.settlementFor(fresh, r) !== null : undefined,
+              needsLoopSettlement(fresh) ? r => completeSettlement(this.settlementFor(fresh, r)) : undefined,
             );
             if (signal.aborted || this.closed) break;
             const recBlkNum = parseHexBigInt(canonical.receipt.blockNumber);
@@ -8218,6 +8300,7 @@ export class ApyxFlashLoopEngine {
               || recBlkHash !== finalBlkHash
             ) {
               this.tipProbeFailedTxIds.add(fresh.id);
+              if (needsLoopSettlement(fresh)) this.deferLoopEvidence(fresh, null, finalBlkNum, finalBlkHash);
               this.log(
                 `交易 ${fresh.txHash.slice(0, 12)} 良性重组直达 finalized 块 #${finalBlkNum}，但拉取规范完整回执失败或块信息不一致，保留 tip_confirmed 下拍重试`,
               );
@@ -8244,8 +8327,15 @@ export class ApyxFlashLoopEngine {
               blockHash: resolvedBlockHash,
               updatedAt: this.now(),
             });
-            this.store.setMeta(`deloop_applied:${latest.id}`, null);
-            this.store.setMeta(`repay_applied:${latest.id}`, null);
+            // A lower nonce may only resolve on a later provider pass. Keep this write's allocation
+            // snapshot across restart until its predecessor can be reconciled.
+            const pendingPredecessor = tipTxs.some(lowerTx => lowerTx.nonce < latest.nonce
+              && (lowerTx.kind === 'operator_repay' || lowerTx.kind === 'deloop')
+              && this.store.getTx(lowerTx.id)?.finalityState === 'tip_confirmed');
+            if (!pendingPredecessor && !this.store.getMeta(`reorg_conflict:${latest.id}`) && !this.store.getMeta(`reorg_followup:${latest.id}`)) {
+              this.store.setMeta(`deloop_applied:${latest.id}`, null);
+              this.store.setMeta(`repay_applied:${latest.id}`, null);
+            }
             this.store.setMeta(`early_reorg_guard:${latest.id}`, null);
             this.store.setMeta(`stuck_rbf:${vaultAddr}:${opAddr}:${latest.nonce}`, null);
             this.convergeSiblingNonceInflight(latest, resolvedBlockHash, this.now());
@@ -8389,6 +8479,14 @@ export class ApyxFlashLoopEngine {
       currentTx.nonce,
       currentTx.operatorAddress,
     );
+    const marketOf = (tx: FlashLoopTxRecord) => {
+      try {
+        const context = tx.contextJson ? JSON.parse(tx.contextJson) as { marketId?: string } : null;
+        const pos = !context?.marketId && tx.positionId ? this.store.getPosition(tx.positionId) : null;
+        return (context?.marketId ?? pos?.marketId)?.toLowerCase();
+      } catch { return undefined; }
+    };
+    const market = marketOf(currentTx);
     const conflicts: FlashLoopTxRecord[] = [];
     for (const other of higherConfirmed) {
       if (other.id === currentTx.id) continue;
@@ -8396,6 +8494,8 @@ export class ApyxFlashLoopEngine {
       const otherVault = other.walletAddress ? lower(other.walletAddress) : null;
       if (!otherVault || otherVault !== txVault) continue;
       if (other.kind === 'emergency_pause' || other.kind === 'deploy') continue;
+      const otherMarket = marketOf(other);
+      if (market && otherMarket && market !== otherMarket) continue;
 
       if (other.kind === 'operator_repay') {
         let otherIsSelfCancel = false;
@@ -8465,6 +8565,34 @@ export class ApyxFlashLoopEngine {
     return conflicts;
   }
 
+  private hasReorgLedgerHold(targetIds: ReadonlySet<string>, vault: string, market: string): boolean {
+    for (const pid of targetIds) {
+      if (!this.store.getMeta(`reorg_ledger_hold:${pid}`)) continue;
+      const pos = this.store.getPosition(pid);
+      if (pos && this.positionBelongsToMarket(pos, vault, market)) return true;
+    }
+    return false;
+  }
+
+  /** Preserve the original snapshots and later transaction identities for manual position reconciliation. */
+  private retainReorgConflict(
+    tx: FlashLoopTxRecord, vault: string, marketId: string, targetIds: ReadonlySet<string>, conflicts: FlashLoopTxRecord[], reason: string,
+  ): void {
+    if (conflicts.length || !this.store.getMeta(`reorg_conflict:${tx.id}`)) {
+      this.store.setMeta(`reorg_conflict:${tx.id}`, JSON.stringify({ reason, laterTransactions: conflicts.map(other => other.txHash) }));
+    }
+    for (const other of conflicts) {
+      this.store.setMeta(`reorg_followup:${other.id}`, tx.txHash);
+    }
+    for (const pid of targetIds) {
+      const pos = this.store.getPosition(pid);
+      if (!pos || !this.positionBelongsToMarket(pos, vault, marketId)) continue;
+      const hold = this.store.getMeta(`reorg_ledger_hold:${pid}`) ?? reason;
+      this.store.setMeta(`reorg_ledger_hold:${pid}`, hold);
+      this.store.updatePosition({ ...pos, status: 'attention', closedAt: null, attentionReason: hold, updatedAt: this.now() });
+    }
+  }
+
   /**
    * P1-10：良性重组重入新规范块（status=0x1）时重解 rec.logs（PositionAdjusted / Morpho Borrow/Repay/WithdrawCollateral），
    * 对比旧记录在单事务内原子修正 fl_txs 与 fl_positions；若 open 抵押变动超对冲误差阈值（>100 bps）、存在更高 Nonce 并发未终局交易或无法解析新日志，标记 attention + 告警。
@@ -8479,19 +8607,8 @@ export class ApyxFlashLoopEngine {
     const sender = fresh.operatorAddress ?? this.operatorAddress() ?? '';
     if (!matchesLoopReceipt(rec, fresh.txHash, sender)) return false;
     const settlement = this.settlementFor(fresh, rec);
-    if (needsLoopSettlement(fresh) && !settlement) {
-      const error = '交易良性重组后规范金库或 Morpho 日志不完整，保留原账等待补证';
-      const latest = this.store.getTx(fresh.id);
-      if (latest && latest.error !== error) {
-        this.store.tx(() => {
-          this.store.updateTx({ ...latest, error, updatedAt: this.now() });
-          if (latest.positionId) {
-            const pos = this.store.getPosition(latest.positionId);
-            if (pos) this.store.updatePosition({ ...pos, status: 'attention', attentionReason: error, updatedAt: this.now() });
-          }
-        });
-        this.onAlert?.('apyx-fault', error);
-      }
+    if (needsLoopSettlement(fresh) && !completeSettlement(settlement)) {
+      this.deferLoopEvidence(fresh, settlement, newBlockNumber, newBlockHash);
       return false;
     }
     const nowMs = this.now();
@@ -8514,7 +8631,7 @@ export class ApyxFlashLoopEngine {
         gasUsed: gasUsedBig?.toString() ?? latestTx.gasUsed,
         effectiveGasPriceWei: effGasBig?.toString() ?? latestTx.effectiveGasPriceWei,
         feeEth,
-        contextJson: settlement ? JSON.stringify({ ...(latestTx.contextJson ? JSON.parse(latestTx.contextJson) : {}), receiptEvidenceVersion: 1 }) : latestTx.contextJson,
+        contextJson: settlement ? verifiedReceiptContext(latestTx.contextJson ? JSON.parse(latestTx.contextJson) : null, settlement) : latestTx.contextJson,
         error: null,
         updatedAt: nowMs,
       };
@@ -8595,7 +8712,6 @@ export class ApyxFlashLoopEngine {
         if (settlement?.kind !== 'deloop') return;
         const { withdrawn: newWithdrawn, assets: newRepaid, shares: newRepaidShares, proceeds: newLoanFromSwap } = settlement;
         const saleReason = collateralSaleIssue(settlement);
-        baseTxUpdate.contextJson = JSON.stringify({ ...ctx, receiptEvidenceVersion: 1, withdrawnCollateralRaw: newWithdrawn.toString(), collateralSpentRaw: settlement.spent?.toString() ?? null });
         const rawSnap = this.store.getMeta(`deloop_applied:${latestTx.id}`);
         let snapshots: ReorgPositionSnapshot[] | null = null;
         if (rawSnap) {
@@ -8630,7 +8746,7 @@ export class ApyxFlashLoopEngine {
           targetPosIds,
           Boolean(ctx?.closeAll) || targetPosIds.size === 0,
         );
-        if (higherConflicts.length > 0) {
+        if (higherConflicts.length > 0 || this.hasReorgLedgerHold(targetPosIds, txVault, marketIdLower)) {
           this.store.updateTx({ ...baseTxUpdate, debtDeltaUsdc: -scaleBigInt(newRepaid, loanDec, 2),
             apyDelta: -scaleBigInt(newWithdrawn, APYX_DECIMALS.apyUsd, 6) });
           if (targetPosIds.size === 0) {
@@ -8640,12 +8756,7 @@ export class ApyxFlashLoopEngine {
           }
           const conflictSummary = higherConflicts.map(c => `${c.kind}#${c.nonce}(${c.txHash.slice(0, 12)})`).join('、');
           const conflictMsg = `平仓交易 ${latestTx.txHash.slice(0, 12)}（Nonce #${latestTx.nonce}）良性重组重入块 #${newBlockNumber}，但库中已存在更高 Nonce 已确认交易（${conflictSummary}），已禁止用低 Nonce 前置快照覆盖仓位账本，仅同步交易回执并标记 attention 请人工核对`;
-          for (const pid of targetPosIds) {
-            const pos = this.store.getPosition(pid);
-            if (pos) {
-              this.store.updatePosition({ ...pos, status: 'attention', attentionReason: conflictMsg, updatedAt: nowMs });
-            }
-          }
+          this.retainReorgConflict(latestTx, txVault, marketIdLower, targetPosIds, higherConflicts, conflictMsg);
           alertText = `【Apyx 循环贷良性重组并发冲突告警】${conflictMsg}`;
           return;
         }
@@ -8750,13 +8861,26 @@ export class ApyxFlashLoopEngine {
           const reorgHold = saleReason ?? (previousClosed !== nextClosed
             ? `良性重组后撤押量${nextClosed > previousClosed ? '增加' : '减少'}，须核对已平 STRC 数量`
             : pos.status === 'closed' && nextBorrowShares > 0n ? '良性重组后已结仓位仍有债务份额，须核对还款' : null);
+          const holdKey = `collateral_sale_hold:${pos.id}`;
+          const currentHold = this.store.getMeta(holdKey);
+          const oldEvidence = ctx as { withdrawnCollateralRaw?: string; collateralSpentRaw?: string | null } | null;
+          const ownPendingReason = oldEvidence?.collateralSpentRaw === null && oldEvidence.withdrawnCollateralRaw === newWithdrawn.toString()
+            ? collateralSaleIssue({ ...settlement, spent: null }) : null;
+          const canRestore = !!ownPendingReason && currentHold === ownPendingReason && pos.attentionReason === ownPendingReason
+            && pos.closeTxHash === latestTx.txHash && s.prevStatus !== 'attention' && !s.prevCollateralSaleHold;
           if (reorgHold) {
-            this.store.setMeta(`collateral_sale_hold:${pos.id}`, reorgHold);
+            if (!currentHold || canRestore) this.store.setMeta(holdKey, reorgHold);
             alertText = reorgHold;
+          } else if (canRestore) {
+            this.store.setMeta(holdKey, null);
+            this.restoredSaleUnwinds.add(pos.id);
           }
           this.store.updatePosition({
             ...pos,
-            ...(reorgHold ? { status: 'attention' as const, attentionReason: reorgHold, closedAt: null } : {}),
+            ...(reorgHold ? { status: 'attention' as const,
+              attentionReason: !canRestore && pos.status === 'attention' && pos.attentionReason ? pos.attentionReason : currentHold && !canRestore ? currentHold : reorgHold,
+              closedAt: null }
+              : canRestore ? { status: 'unwinding' as const, attentionReason: s.prevAttentionReason, closedAt: null } : {}),
             borrowSharesRaw: nextBorrowShares.toString(),
             closedCollateralApyRaw: nextClosed.toString(),
             repaidDebtUsdcRaw: nextRepaid.toString(),
@@ -8813,16 +8937,11 @@ export class ApyxFlashLoopEngine {
           targetPosIds,
           snapshots === null,
         );
-        if (higherConflicts.length > 0) {
+        if (higherConflicts.length > 0 || this.hasReorgLedgerHold(targetPosIds, txVault, marketIdLower)) {
           this.store.updateTx({ ...baseTxUpdate, debtDeltaUsdc: -scaleBigInt(newRepaidAssets, loanDec, 2) });
           const conflictSummary = higherConflicts.map(c => `${c.kind}#${c.nonce}(${c.txHash.slice(0, 12)})`).join('、');
           const conflictMsg = `operatorRepay 交易 ${latestTx.txHash.slice(0, 12)}（Nonce #${latestTx.nonce}）良性重组重入块 #${newBlockNumber}，但库中已存在更高 Nonce 已确认交易（${conflictSummary}），已禁止用低 Nonce 前置快照覆盖仓位账本，仅同步交易回执并标记 attention 请人工核对`;
-          for (const pid of targetPosIds) {
-            const pos = this.store.getPosition(pid);
-            if (pos) {
-              this.store.updatePosition({ ...pos, status: 'attention', attentionReason: conflictMsg, updatedAt: nowMs });
-            }
-          }
+          this.retainReorgConflict(latestTx, txVault, marketIdLower, targetPosIds, higherConflicts, conflictMsg);
           alertText = `【Apyx 循环贷良性重组并发冲突告警】${conflictMsg}`;
           return;
         }
@@ -9073,6 +9192,35 @@ export class ApyxFlashLoopEngine {
       this.store.setMeta('halt_mode', this.mode === 'live' || prevHaltMode === 'live' ? 'live' : 'observe');
       this.store.clearRuntimeIntent();
 
+      if (latest.kind === 'deloop' || latest.kind === 'operator_repay') {
+        const vault = latest.walletAddress ?? this.vaultAddress() ?? '';
+        const ctx = latest.contextJson ? JSON.parse(latest.contextJson) as Partial<DeLoopTxContext> : null;
+        const market = ctx?.marketId ?? this.activeMarketMeta().marketIdLower;
+        const targetIds = new Set(ctx?.targetPositionIds ?? []);
+        if (latest.positionId) targetIds.add(latest.positionId);
+        const snapshot = this.store.getMeta(`${latest.kind === 'deloop' ? 'deloop' : 'repay'}_applied:${latest.id}`);
+        if (snapshot) {
+          try {
+            const rows: unknown = JSON.parse(snapshot);
+            if (Array.isArray(rows)) for (const row of rows) if (typeof row?.positionId === 'string') targetIds.add(row.positionId);
+          } catch { /* Legacy or malformed snapshots cannot establish a narrower scope. */ }
+        }
+        const wholeVault = targetIds.size === 0;
+        if (wholeVault) {
+          for (const pos of this.store.listActivePositions(latest.mode)) {
+            if (this.positionBelongsToMarket(pos, vault, market)) targetIds.add(pos.id);
+          }
+        }
+        const conflicts = this.findHigherNonceTipConflicts(latest, lower(vault), targetIds, wholeVault);
+        const alreadyHeld = this.hasReorgLedgerHold(targetIds, vault, market);
+        if (conflicts.length || alreadyHeld) {
+          const reason = `交易 ${latest.txHash.slice(0, 12)} 重组孤立，同仓另有已确认写入或未核清的重组账目；保留还款、份额、盈亏及执行快照供人工核对`;
+          this.retainReorgConflict(latest, vault, market, targetIds, conflicts, reason);
+          applied = true;
+          return;
+        }
+      }
+
       if (latest.kind === 'open' && latest.positionId) {
         const pos = this.store.getPosition(latest.positionId);
         if (pos && pos.status !== 'closed') {
@@ -9163,6 +9311,7 @@ export class ApyxFlashLoopEngine {
               borrowSharesRaw: snap.prevBorrowSharesRaw,
               repaidDebtUsdcRaw: snap.prevRepaidDebtUsdcRaw,
               realizedPnlUsdc: snap.prevRealizedPnlUsdc,
+              closedAt: snap.prevClosedAt ?? null,
               attentionReason: `operatorRepay 交易遭遇链上重组孤立，已回滚本地还债账本，请人工核对：${reason}`,
               updatedAt: nowMs,
             });
@@ -9459,6 +9608,27 @@ export class ApyxFlashLoopEngine {
     return !!address && lower(address) === lower(vault) && lower(market) === lower(marketId);
   }
 
+  private deferLoopEvidence(tx: FlashLoopTxRecord, proof: LoopSettlement | null, blockNumber: number, blockHash: string): void {
+    const current = this.store.getTx(tx.id);
+    if (!current || current.finalityState === 'finalized' || current.finalityState === 'reorged') return;
+    const ctx = current.contextJson ? JSON.parse(current.contextJson) : {};
+    const partial = proof?.kind === 'deloop' ? {
+      withdrawnCollateralRaw: proof.withdrawn.toString(), repaidAssetsRaw: proof.assets.toString(),
+      repaidSharesRaw: proof.shares.toString(), proceedsRaw: proof.proceeds.toString(),
+    } : {};
+    const candidate = ctx.pendingReceipt?.blockHash === blockHash ? ctx.pendingReceipt : {};
+    const contextJson = JSON.stringify({ ...ctx, pendingReceipt: { ...candidate, blockNumber, blockHash, ...partial } });
+    if (current.error === pendingLoopEvidence && current.contextJson === contextJson) return;
+    this.store.tx(() => {
+      this.store.updateTx({ ...current, contextJson, error: pendingLoopEvidence, updatedAt: this.now() });
+      if (current.kind === 'open' && current.finalityState === 'tip_confirmed' && current.positionId) {
+        const pos = this.store.getPosition(current.positionId);
+        if (pos?.status === 'hedged') this.store.updatePosition({ ...pos, status: 'attention', attentionReason: pendingLoopEvidence, updatedAt: this.now() });
+      }
+    });
+    if (current.error !== pendingLoopEvidence) this.onAlert?.('apyx-fault', pendingLoopEvidence);
+  }
+
   private settlementFor(tx: FlashLoopTxRecord, receipt: RpcTxReceipt): LoopSettlement | null {
     if (tx.kind !== 'open' && tx.kind !== 'operator_repay' && tx.kind !== 'deloop') return null;
     const ctx = tx.contextJson ? JSON.parse(tx.contextJson) as Partial<OpenTxContext> : null;
@@ -9484,19 +9654,13 @@ export class ApyxFlashLoopEngine {
     if (!matchesLoopReceipt(receipt, tx.txHash, sender)) return;
     const isPositionTx = needsLoopSettlement(tx);
     let settlement = this.settlementFor(tx, receipt);
-    if (isPositionTx && (!settlement || (settlement.kind === 'deloop' && settlement.spent === null))) {
+    if (isPositionTx && !completeSettlement(settlement)) {
       // Some providers index the transaction receipt and the block's full receipts at different times.
-      const canonical = await this.fetchCanonicalConfirmedReceipt(rpc, tx.txHash, sender, { blockNumber, blockHash }, r => {
-        const proof = this.settlementFor(tx, r);
-        return proof !== null && (proof.kind !== 'deloop' || proof.spent !== null);
-      });
+      const canonical = await this.fetchCanonicalConfirmedReceipt(rpc, tx.txHash, sender, { blockNumber, blockHash },
+        r => completeSettlement(this.settlementFor(tx, r)));
       if (canonical.fromRpc) settlement = this.settlementFor(tx, canonical.receipt);
-      if (!settlement) {
-        const current = this.store.getTx(tx.id);
-        const error = '规范回执的金库或 Morpho 日志不完整，等待原交易补证';
-        if (current && (current.status === 'inflight' || current.status === 'prepared') && current.error !== error) {
-          this.store.updateTx({ ...current, error, updatedAt: nowMs });
-        }
+      if (!completeSettlement(settlement)) {
+        this.deferLoopEvidence(tx, settlement, blockNumber, blockHash);
         return;
       }
     }
@@ -9589,7 +9753,7 @@ export class ApyxFlashLoopEngine {
           effectiveGasPriceWei: effectiveGasPrice?.toString() ?? null,
           feeEth,
           equityUsdc: equityNum,
-          contextJson: JSON.stringify({ ...ctx, receiptEvidenceVersion: 1 }),
+          contextJson: verifiedReceiptContext(ctx, settlement),
           debtDeltaUsdc: debtNum,
           apyDelta: colNum,
           error: null,
@@ -9666,7 +9830,7 @@ export class ApyxFlashLoopEngine {
           effectiveGasPriceWei: effectiveGasPrice?.toString() ?? null,
           feeEth,
           debtDeltaUsdc: -scaleBigInt(repaidAssets, loanDec, 2),
-          contextJson: JSON.stringify({ ...ctx, receiptEvidenceVersion: 1 }),
+          contextJson: verifiedReceiptContext(ctx, settlement),
           error: null,
           updatedAt: nowMs,
         });
@@ -9727,7 +9891,7 @@ export class ApyxFlashLoopEngine {
       const marketIdLower = ctx?.marketId ?? marketMeta.marketIdLower;
       const loanDec = ctx?.loanDecimals ?? marketMeta.loanDecimals;
       if (settlement?.kind !== 'deloop') return;
-      const { withdrawn: withdrawnApy, spent, assets: repaidUsdc, shares: repaidShares, proceeds: usdcFromSwap } = settlement;
+      const { withdrawn: withdrawnApy, assets: repaidUsdc, shares: repaidShares, proceeds: usdcFromSwap } = settlement;
       const saleIssue = collateralSaleIssue(settlement);
       const plannedUnwinds: Array<{ positionId: string; unwindQty: string; fullOnchainClosed: boolean }> = [];
       let settledNow = false;
@@ -9750,7 +9914,7 @@ export class ApyxFlashLoopEngine {
           feeEth,
           debtDeltaUsdc: -scaleBigInt(repaidUsdc, loanDec, 2),
           apyDelta: -scaleBigInt(withdrawnApy, APYX_DECIMALS.apyUsd, 6),
-          contextJson: JSON.stringify({ ...ctx, receiptEvidenceVersion: 1, withdrawnCollateralRaw: withdrawnApy.toString(), collateralSpentRaw: spent?.toString() ?? null }),
+          contextJson: verifiedReceiptContext(ctx, settlement),
           error: saleIssue,
           updatedAt: nowMs,
         });
@@ -9856,13 +10020,14 @@ export class ApyxFlashLoopEngine {
           const repaidNum = scaleBigInt(allocRepaid, loanDec, 2);
 
           // P1-2：绝不覆写 attention 仓位状态，确保人工核实归档前不可被 deloop 洗白
-          const hold = saleIssue ?? this.store.getMeta(`collateral_sale_hold:${pos.id}`);
-          if (saleIssue) this.store.setMeta(`collateral_sale_hold:${pos.id}`, saleIssue);
+          const existingHold = this.store.getMeta(`collateral_sale_hold:${pos.id}`);
+          const hold = existingHold ?? saleIssue;
+          if (saleIssue && !existingHold) this.store.setMeta(`collateral_sale_hold:${pos.id}`, saleIssue);
           const nextStatus = hold || pos.status === 'attention' ? 'attention' : 'unwinding';
           this.store.updatePosition({
             ...pos,
             status: nextStatus,
-            attentionReason: hold ?? pos.attentionReason,
+            attentionReason: pos.status === 'attention' && pos.attentionReason ? pos.attentionReason : hold ?? pos.attentionReason,
             borrowSharesRaw: nextBorrowShares.toString(),
             closedCollateralApyRaw: nextClosed.toString(),
             repaidDebtUsdcRaw: nextRepaid.toString(),
@@ -11690,7 +11855,7 @@ export class ApyxFlashLoopEngine {
     const unsettled = this.store.listUnsettledHedges().filter(h => h.mode === 'live');
     for (const pos of activeLive) {
       if (this.closed || this.draining || signal.aborted) break;
-      if (unsettled.some(h => h.positionId === pos.id)) continue;
+      if (unsettled.some(h => h.positionId === pos.id) || this.hedger.pendingOpenEvidence(pos)) continue;
       const marketSpec = (pos.marketId ? findFlashLoopMarketById(pos.marketId) : null)
         ?? getFlashLoopMarket(pos.marketKey === 'apyusd-apxusd' ? 'apyusd-apxusd' : 'apyusd-usdc');
       if (!marketSpec.requiresStrcHedge || pos.hedgeRatio <= 0) {

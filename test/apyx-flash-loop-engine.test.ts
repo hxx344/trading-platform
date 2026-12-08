@@ -1663,7 +1663,7 @@ test('R3 [P0-2 / P0-3]: multi-position closeAll BigInt pro-rata conservation, co
     equityUsdcRaw: (4_000n * 1_000_000n).toString(),
     debtUsdcRaw: (8_000n * 1_000_000n).toString(),
     collateralApyRaw: (10_000n * 10n ** 18n).toString(),
-    borrowSharesRaw: (7_200n * 1_000_000n * 1_000_000n).toString(),
+    borrowSharesRaw: '0',
     closedCollateralApyRaw: (10_000n * 10n ** 18n).toString(), // onchain already closed before crash
     repaidDebtUsdcRaw: (8_000n * 1_000_000n).toString(),
     entryPriceUsdc: 1.2,
@@ -7839,7 +7839,7 @@ test('v0.206.0 [P2 Batch 1]: page equityPerTradeUsdc cap, conservation reconcili
     assert.equal(engine.store.getPosition('pos-p2-cons-1')?.closedCollateralApyRaw, (3_000n * 10n ** 18n).toString(),
       'a legacy marker without a complete position snapshot cannot establish the previous collateral');
     assert.equal(engine.store.getPosition('pos-p2-cons-1')?.status, 'attention');
-    assert.ok(engine.store.getMeta('collateral_sale_hold:pos-p2-cons-1'));
+    assert.ok(engine.store.getMeta('reorg_ledger_hold:pos-p2-cons-1'));
 
     // 4) P2 :4311 — When cold wallet disables allowOperatorDeLoop=false, Keeper MUST still allow pure debt repay (operatorRepay) while refusing executeDeLoop!
     // Clear prior security halt from reorg test by restarting cleanly, then triggering an ops halt (security halts intentionally never downgrade to ops).
@@ -12370,7 +12370,7 @@ test('R3 Round-2 回归 [P1-1]：良性重组直达 finalized 须先校验并重
     assert.equal(tx60After.blockNumber, newBlk60);
     assert.equal(tx60After.blockHash, newBh60);
     assert.equal(tx60After.debtDeltaUsdc, -3_080);
-    assert.equal(eng.store.getMeta('deloop_applied:tx-r2-p11-deloop-60-tip'), null);
+    assert.ok(eng.store.getMeta('deloop_applied:tx-r2-p11-deloop-60-tip'), 'the conflicting finalized receipt retains its original allocation snapshot');
     const pos60After = eng.store.getPosition('pos-r2-p11-finalized-higher')!;
     assert.equal(pos60After.status, 'attention', '命中已 finalized 更高 Nonce #61 时须标 attention');
     assert.equal(pos60After.borrowSharesRaw, '0', '严禁用低 Nonce #60 前置快照覆写已 finalized 高 Nonce #61 的 borrowSharesRaw');
@@ -13668,6 +13668,15 @@ test('Morpho 同库两仓分别保留残债，规范块增加售出量时保留�
         assert.equal(settled.realizedPnlUsdc, 0);
         assert.equal(engine.store.getPosition('second')?.repaidDebtUsdcRaw, String(10n * usd));
         assert.equal(engine.store.getPosition('second')?.status, 'hedged');
+        chain.debtUsdc = chain.borrowShares = 25n * usd;
+        receipt(repayHash, block + 2, operatorRepayLogs(25n * usd, 25n * usd));
+        await engine.recoverOnBoot(new AbortController().signal);
+        const reopened = engine.store.getPosition('first')!;
+        assert.equal(reopened.borrowSharesRaw, String(20n * usd));
+        assert.equal(reopened.repaidDebtUsdcRaw, String(20n * usd));
+        assert.equal(reopened.realizedPnlUsdc, 80);
+        assert.equal(reopened.status, 'attention');
+        assert.equal(reopened.closedAt, null);
       } else {
         assert.equal(first.status, 'hedged');
         assert.ok(Number(first.unwoundHedgeQty) > 0 && Number(first.unwoundHedgeQty) < 1);
@@ -13745,11 +13754,11 @@ test('vault receipt evidence uses the actual equity, market, operator and legacy
 
 test('partial receipts survive restart, canonical equity replaces the original amount, and a collateral refund retains the STRC hedge', async () => {
   const dir = tempDir('apyx-loop-receipt-restart-');
-  const now = 1_810_000_000_000;
+  let now = 1_810_000_000_000;
   const block = 26_572_901;
   const usd = 10n ** 6n;
   const apy = 10n ** 18n;
-  const chain = defaultMockChain({ blockNumber: block, blockTimestampSec: now / 1000, finalizedBlockNumber: block - 10,
+  const chain = defaultMockChain({ blockNumber: block, blockTimestampSec: now / 1000, finalizedBlockNumber: block - 10, nonceAtBlock: n => n < block ? 1 : n < block + 4 ? 2 : n < block + 5 ? 3 : 4,
     collateralApy: 105n * apy, debtUsdc: 45n * usd, borrowShares: 45n * usd, operatorNonce: 2 });
   const binance: FakeBinanceState = { bid: '99.90', ask: '100.10', now: () => now, shortQty: '0', longQty: '0', openOrders: [], placed: [] };
   const newEngine = () => new ApyxFlashLoopEngine({ dataDir: dir, getMonitorSnapshot: () => makeSnapshot({ now, blockNumber: chain.blockNumber }),
@@ -13773,7 +13782,7 @@ test('partial receipts survive restart, canonical equity replaces the original a
       equityUsdc: 100, debtDeltaUsdc: 45, apyDelta: 105, walletAddress: VAULT_ADDR, operatorAddress: OP_ADDR, deadlineBlock: block + 15,
       error: null, createdAt: now, updatedAt: now };
     engine.store.insertTx({ ...common, id: 'open', nonce: 1, txHash: openHash, kind: 'open', contextJson: JSON.stringify({ equityUsdcRaw: String(100n * usd),
-      marketId: MOCK_MARKET_ID, loanDecimals: 6, marketKey: 'apyusd-usdc', hedgeRatio: 0, enableBinanceHedge: false }) });
+      marketId: MOCK_MARKET_ID, loanDecimals: 6, marketKey: 'apyusd-usdc', hedgeRatio: 1, enableBinanceHedge: false, binanceAccountKey: BINANCE_ACCOUNT_KEY }) });
     putReceipt(openHash, block, makeOpen(7n * usd), { transactionHash: '0x' + 'e4'.repeat(32) });
     await engine.recoverOnBoot(signal);
     assert.equal(engine.store.getPositionByOpenTxHash(openHash), null);
@@ -13788,11 +13797,26 @@ test('partial receipts survive restart, canonical equity replaces the original a
     const pos = engine.store.getPositionByOpenTxHash(openHash)!;
     assert.equal(pos.equityUsdcRaw, String(7n * usd));
     const oldTx = engine.store.getTx('open')!;
+    const hedgeRunner = (engine as unknown as { hedger: FlashLoopStrcHedger }).hedger;
+    engine.store.updateTx({ ...oldTx, error: '交易良性重组后规范金库或 Morpho 日志不完整，保留原账等待补证' });
+    assert.equal((await hedgeRunner.hedgePosition(pos.id, DEFAULT_FLASH_LOOP_CONFIG, signal)).ok, false);
     const oldContext = JSON.parse(oldTx.contextJson!);
     delete oldContext.receiptEvidenceVersion;
     engine.store.updateTx({ ...oldTx, contextJson: JSON.stringify(oldContext) });
-    engine.store.updatePosition({ ...pos, equityUsdc: 100, equityUsdcRaw: String(100n * usd) });
+    engine.store.updatePosition({ ...pos, status: 'hedging', equityUsdc: 100, equityUsdcRaw: String(100n * usd) });
+    putReceipt(openHash, block, makeOpen(7n * usd).slice(1));
     await engine.recoverOnBoot(signal);
+    await engine.maintenanceTick(signal);
+    const held = await hedgeRunner.hedgePosition(pos.id, DEFAULT_FLASH_LOOP_CONFIG, signal);
+    assert.equal(held.ok, false);
+    assert.equal(engine.store.getPosition(pos.id)?.status, 'hedging', 'temporary evidence gaps may be retried after proof arrives');
+    assert.equal(binance.placed.length, 0, 'boot, maintenance and the shared hedge entry must all defer an old unverified receipt');
+    putReceipt(openHash, block, makeOpen(7n * usd));
+    await engine.recoverOnBoot(signal);
+    assert.equal(binance.placed.filter(order => order.side === 'sell').length, 1);
+    await engine.maintenanceTick(signal);
+    assert.equal(binance.placed.length, 1, 'the recovered open has one hedge');
+    binance.placed.length = 0;
     assert.equal(engine.store.getPosition(pos.id)?.equityUsdcRaw, String(7n * usd), 'old, still unfinalized estimates must be rechecked in their original block');
     putReceipt(openHash, block + 1, makeOpen(0n));
     await engine.recoverOnBoot(signal);
@@ -13821,11 +13845,21 @@ test('partial receipts survive restart, canonical equity replaces the original a
     const closeHash = '0x' + 'd5'.repeat(32);
     const foreign = { ...engine.store.getPosition(pos.id)!, id: 'other-market', openTxHash: '0x' + 'd6'.repeat(32), marketId: FLASH_LOOP_CONTRACTS.morphoApyApxMarketId };
     engine.store.insertPosition(foreign);
+    engine.store.setMeta(`reorg_ledger_hold:${foreign.id}`, 'unrelated market');
     engine.store.insertTx({ ...common, id: 'close', nonce: 3, txHash: closeHash, kind: 'deloop', contextJson: JSON.stringify({
       targetPositionIds: [pos.id, foreign.id], closeAll: true, marketId: MOCK_MARKET_ID }) });
     chain.operatorNonce = 4;
     chain.collateralApy = chain.debtUsdc = chain.borrowShares = 0n;
-    putReceipt(closeHash, block + 5, deloopLogs(105n * apy, 45n * usd, 45n * usd, 105n * usd, FLASH_LOOP_CONTRACTS.pendleV4, 100n * apy));
+    const saleLogs = deloopLogs(105n * apy, 45n * usd, 45n * usd, 105n * usd, FLASH_LOOP_CONTRACTS.pendleV4, 100n * apy);
+    putReceipt(closeHash, block + 5, saleLogs.filter((_, index) => index !== 2));
+    await engine.recoverOnBoot(signal);
+    assert.equal(engine.store.getTx('close')?.status, 'inflight');
+    assert.equal(engine.store.getPosition(pos.id)?.closedCollateralApyRaw, '0');
+    assert.equal(engine.store.getMeta(`collateral_sale_hold:${pos.id}`), null);
+    assert.equal(JSON.parse(engine.store.getTx('close')!.contextJson!).pendingReceipt.withdrawnCollateralRaw, String(105n * apy));
+    await engine.drain();
+    engine = newEngine();
+    putReceipt(closeHash, block + 5, saleLogs);
     await engine.recoverOnBoot(signal);
     assert.equal(engine.store.getPosition(pos.id)?.status, 'attention');
     assert.equal(engine.store.getPosition(pos.id)?.closedCollateralApyRaw, String(105n * apy));
@@ -13837,6 +13871,51 @@ test('partial receipts survive restart, canonical equity replaces the original a
     assert.equal(engine.store.getPosition(pos.id)?.unwoundHedgeQty, '0');
     assert.equal(binance.placed.length, 0);
     assert.equal(binance.shortQty, '1.00');
+
+    // Old v1 tips already charged the withdrawal before discovering that the sale proof was incomplete.
+    // A partial repeat may not release unrelated manual holds, even when the receipt block becomes final.
+    const previousClose = engine.store.getTx('close')!;
+    engine.store.updateTx({ ...previousClose, contextJson: JSON.stringify({ ...JSON.parse(previousClose.contextJson!), collateralSpentRaw: null }) });
+    const manualHold = '账户归属另有待核事项';
+    engine.store.setMeta(`collateral_sale_hold:${pos.id}`, manualHold);
+    engine.store.updatePosition({ ...engine.store.getPosition(pos.id)!, status: 'attention', attentionReason: manualHold });
+    putReceipt(closeHash, block + 5, saleLogs.filter((_, index) => index !== 2));
+    await engine.recoverOnBoot(signal);
+    assert.equal(engine.store.getTx('close')?.finalityState, 'tip_confirmed');
+    assert.ok(engine.store.getMeta('deloop_applied:close'));
+    putReceipt(closeHash, block + 5, saleLogs);
+    await engine.recoverOnBoot(signal);
+    assert.equal(JSON.parse(engine.store.getTx('close')!.contextJson!).collateralSpentRaw, String(100n * apy));
+    assert.equal(engine.store.getPosition(pos.id)?.attentionReason, manualHold);
+    assert.equal(engine.store.getMeta(`collateral_sale_hold:${pos.id}`), manualHold);
+
+    // The lower repayment disappears, while the higher full withdrawal survives the new canonical block.
+    const replacementHash = '0x' + 'e7'.repeat(32);
+    chain.receipts.delete(noDebt);
+    putReceipt(replacementHash, block + 4, [], { nonce: '0x2', blockHash: '0x' + '54'.repeat(32) });
+    chain.blockHashes.set(block + 4, '0x' + '54'.repeat(32));
+    putReceipt(closeHash, block + 5, saleLogs, { nonce: '0x3', blockHash: '0x' + '55'.repeat(32) });
+    chain.blockHashes.set(block + 5, '0x' + '55'.repeat(32));
+    chain.finalizedBlockNumber = chain.blockNumber = block + 6;
+    for (let round = 0; round < 3 && engine.store.getTx('repay')?.finalityState !== 'reorged'; round++) {
+      now += 120_000;
+      chain.blockTimestampSec = Math.floor(now / 1000);
+      await engine.recoverOnBoot(signal);
+    }
+    assert.equal(engine.store.getTx('repay')?.replacementTxHash, replacementHash);
+    assert.equal(engine.store.getTx('close')?.finalityState, 'finalized');
+    const conflict = engine.store.getPosition(pos.id)!;
+    assert.equal(conflict.borrowSharesRaw, '0');
+    assert.equal(conflict.repaidDebtUsdcRaw, String(45n * usd));
+    assert.equal(conflict.status, 'attention');
+    assert.equal(conflict.closedAt, null);
+    assert.ok(engine.store.getMeta('repay_applied:repay'));
+    assert.ok(engine.store.getMeta('deloop_applied:close'));
+    assert.equal(JSON.parse(engine.store.getTx('close')!.contextJson!).repaidAssetsRaw, String(45n * usd));
+    assert.equal(engine.store.getMeta('reorg_followup:close'), noDebt);
+    assert.ok(engine.store.getMeta('reorg_conflict:repay')?.includes(closeHash));
+    assert.ok(engine.store.getMeta(`reorg_ledger_hold:${pos.id}`));
+    assert.equal(binance.placed.length, 0);
   } finally {
     await engine.drain();
     rmSync(dir, { recursive: true, force: true });

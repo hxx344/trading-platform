@@ -1384,7 +1384,29 @@ test('审计 P2：Kyber 硬撤单预检失败与明确拒收统一回退原状�
       updatedAt: nowRef.ms,
     });
     const alertCountBefore = alerts.length;
-    txOutcome = { tx: null, broadcastOutcome: 'rejected', errorCode: 'rpc_rejected', error: 'execution reverted' };
+    txOutcome = {
+      tx: {
+        txHash: '0x' + 'fa'.repeat(32),
+        vaultAddress: VAULT_ADDR,
+        operatorAddress: OP_ADDR,
+        kind: 'cancel_kyber_orders',
+        orderUids: [openOrder.orderHash],
+        nonce: 5,
+        gasLimit: '120000',
+        maxFeePerGas: '2000000000',
+        maxPriorityFeePerGas: '1000000000',
+        worstFeeWei: '240000000000000',
+        status: 'rejected',
+        blockNumber: null,
+        blockHash: null,
+        createdAt: nowRef.ms,
+        updatedAt: nowRef.ms,
+        error: 'execution reverted',
+      },
+      broadcastOutcome: 'rejected',
+      errorCode: 'rpc_rejected',
+      error: 'execution reverted',
+    };
     await channel.cancelOrderBatch(host, [store.getKyberOrder(openOrder.orderHash)!], '明确拒收撤单测试', ac.signal);
     const afterRejected = store.getKyberOrder(openOrder.orderHash)!;
     assert.equal(afterRejected.status, 'partial', '部分成交单明确拒收后应回退 partial');
@@ -1453,6 +1475,38 @@ test('审计 P2：Kyber 硬撤单预检失败与明确拒收统一回退原状�
     assert.equal(rolledBack, true);
     await syncWith(cfgTwoTiers);
     assert.equal(fakeKyber.posted.length, postedBeforeBlock + 1, '撤单失败回退后频道应恢复正常补挂新档位');
+
+    // 7) R3 回归 [A-P2-2]：存在在途 advance_kyber_nonce 交易（如 unknown 广播）时，即便原 canceling 目标单随后成交结清，syncBuyLadder 仍须阻塞新买单
+    store.insertVaultTx({
+      txHash: '0x' + 'ab'.repeat(32),
+      vaultAddress: VAULT_ADDR,
+      operatorAddress: OP_ADDR,
+      kind: 'advance_kyber_nonce',
+      orderUids: [],
+      nonce: 6,
+      gasLimit: '90000',
+      maxFeePerGas: '2000000000',
+      maxPriorityFeePerGas: '1000000000',
+      worstFeeWei: '180000000000000',
+      status: 'sent',
+      blockNumber: null,
+      blockHash: null,
+      createdAt: nowRef.ms,
+      updatedAt: nowRef.ms,
+      error: '广播结果待核对：rpc timeout',
+    });
+    for (const active of store.listActiveKyberOrders('live')) {
+      store.updateKyberOrder({
+        orderHash: active.orderHash,
+        status: 'filled',
+        cancelRequestedAt: active.cancelRequestedAt,
+        updatedAt: nowRef.ms,
+        error: null,
+      });
+    }
+    const postedBeforeAdvBlock = fakeKyber.posted.length;
+    await syncWith(cfgTwoTiers);
+    assert.equal(fakeKyber.posted.length, postedBeforeAdvBlock, '存在在途 advance_kyber_nonce 时即便无 active canceling 单也绝不可用旧 protocolNonce 挂新买单');
 
     store.close();
   } finally {

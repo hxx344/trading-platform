@@ -1495,6 +1495,112 @@ test('审计 P3：对冲核查路径（reconcileUnknownHedge）、GTX 挂单与 
       });
       assert.ok(halts.length > haltsBeforeEsc, 'escalateAttention 写库失败仍须通知停机');
       assert.ok(alerts.slice(alertsBeforeEsc).some(a => a.text.includes('【Apyx 数据库写失败】')), 'escalateAttention 写库失败须告警数据库写失败');
+
+      // 3) R3 回归 [A-P2-1]：reconcileUnknownHedge 查到非终态 LIMIT_GTX 挂单且写库失败 -> 尽责撤单 + 立即停机告警；runLeg 更新 targetStrcQty 写库失败同样停机告警不裸抛
+      let reconcileGtxCancelCalled = false;
+      const gtxUnknownHedgeId = 'apx-gtx-reconcile-dbfail';
+      const origSaveRec = store.saveHedgeAndAccruePosition;
+      const origUpdatePos = store.updatePosition.bind(store);
+      const origStoreTx = store.tx;
+      store.tx = origTx;
+      const posRec: ApyxPositionRecord = {
+        ...pos,
+        id: 'pos-gtx-reconcile-dbfail',
+        status: 'unwinding',
+      };
+      store.insertPosition(posRec);
+      store.insertHedge({
+        clientOrderId: gtxUnknownHedgeId,
+        binanceAccountKey: TEST_BINANCE_KEY,
+        positionId: posRec.id,
+        mode: 'live',
+        role: 'unwind',
+        attempt: 1,
+        symbol: 'STRCUSDT',
+        side: 'buy',
+        positionSide: 'short',
+        reduceOnly: true,
+        orderType: 'LIMIT_GTX',
+        limitPrice: '100.00',
+        qty: '5',
+        filledQty: '0',
+        avgPrice: null,
+        feeUsd: 0,
+        status: 'unknown',
+        remoteId: null,
+        sentAt: now - 15_000,
+        ackAt: null,
+        error: 'gtx timeout',
+      });
+      store.saveHedgeAndAccruePosition = origSaveRec;
+      store.tx = origStoreTx;
+      const gtxReconcileConn: VenueConnector = {
+        ...base.connector,
+        async query(_binding, req) {
+          return {
+            clientOrderId: req.clientOrderId,
+            remoteId: 'gtx-rec-rem-1',
+            symbol: req.symbol,
+            side: req.side,
+            quantity: req.quantity,
+            status: 'new',
+            terminal: false,
+            filledQuantity: '0',
+            averagePrice: null,
+            updatedAt: now,
+          };
+        },
+        async cancel(_binding, req, opts) {
+          if (opts?.remoteId === 'gtx-rec-rem-1') reconcileGtxCancelCalled = true;
+          return {
+            clientOrderId: req.clientOrderId,
+            remoteId: 'gtx-rec-rem-1',
+            symbol: req.symbol,
+            side: req.side,
+            quantity: req.quantity,
+            status: 'canceled',
+            terminal: true,
+            filledQuantity: '0',
+            averagePrice: null,
+            updatedAt: now,
+          };
+        },
+      };
+      const hedgerRec = new ApyxStrcHedger({
+        store,
+        binance: gtxReconcileConn,
+        binanceBinding: BINANCE_BINDING,
+        now: () => now,
+        sleep: async ms => { now += ms; },
+        onHaltNeeded: reason => { halts.push(reason); },
+        onAlert: (topic, text) => { alerts.push({ topic, text }); },
+      });
+      const haltsBeforeRec = halts.length;
+      const alertsBeforeRec = alerts.length;
+      const recRes = await hedgerRec.recoverUnsettledHedges(new AbortController().signal, posRec.id);
+      assert.equal(recRes.settled, 0);
+      assert.equal(reconcileGtxCancelCalled, true, 'reconcileUnknownHedge 查到非终态 LIMIT_GTX 写库失败须尽责撤单防盘口裸挂');
+      assert.ok(halts.length > haltsBeforeRec, 'reconcileUnknownHedge 落库失败须触发停机');
+      assert.ok(alerts.slice(alertsBeforeRec).some(a => a.text.includes('【Apyx 数据库写失败】')));
+
+      // runLeg updatePosition(targetStrcQty) 写库失败 -> 停机告警且返回 ok=false，不裸抛异常
+      store.tx = origTx;
+      const openPos: ApyxPositionRecord = {
+        ...pos,
+        id: 'pos-target-upd-dbfail',
+        status: 'hedging',
+        targetStrcQty: '0',
+        hedgedStrcQty: '0',
+      };
+      store.insertPosition(openPos);
+      store.updatePosition = () => { throw new Error('SQLITE_FULL: updatePosition targetStrcQty failed'); };
+      const haltsBeforeUpd = halts.length;
+      const alertsBeforeUpd = alerts.length;
+      const updRes = await hedgerRec.hedgePosition(openPos.id, DEFAULT_APYX_EXEC_CONFIG, new AbortController().signal);
+      store.updatePosition = origUpdatePos;
+      assert.equal(updRes.ok, false, 'updatePosition 写库失败须返回 ok=false 而不是向外抛未捕获异常');
+      assert.ok(halts.length > haltsBeforeUpd, 'updatePosition 写库失败须触发停机');
+      assert.ok(alerts.slice(alertsBeforeUpd).some(a => a.text.includes('【Apyx 数据库写失败】')));
     } finally {
       store.close();
       rmSync(dir, { recursive: true, force: true });

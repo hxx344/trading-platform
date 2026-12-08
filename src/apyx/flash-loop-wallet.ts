@@ -499,6 +499,7 @@ export interface FailoverFlashLoopRpcOptions {
   initialHighWatermark?: number;
   maxHeadJumpBlocks?: number;
   poisonResetStaleMs?: number;
+  onWatermarkHealed?: (newHeight: number, observedAtMs: number) => void;
 }
 
 const BLOCK_STATE_NOT_FOUND_RE = /header\s+not\s+found|unknown\s+block|missing\s+trie\s+node|block\s+not\s+found/i;
@@ -613,8 +614,15 @@ export function createFailoverFlashLoopRpc(options: FailoverFlashLoopRpcOptions)
     }
     if (blockNumber > highWatermark) {
       const delta = blockNumber - highWatermark;
-      if (sourceUrl) {
-        if (delta <= maxHeadJumpBlocks && highWatermarkSourceUrl && highWatermarkSourceUrl !== sourceUrl) {
+      const maxAllowed = currentMaxHeight(observedAt);
+      if (!sourceUrl && maxAllowed !== undefined && blockNumber > maxAllowed) {
+        return;
+      }
+      if (delta > 2) {
+        corroboratedUrls.clear();
+        if (sourceUrl) corroboratedUrls.add(sourceUrl);
+      } else if (sourceUrl) {
+        if (highWatermarkSourceUrl && highWatermarkSourceUrl !== sourceUrl) {
           corroboratedUrls.add(highWatermarkSourceUrl);
         }
         corroboratedUrls.add(sourceUrl);
@@ -662,6 +670,7 @@ export function createFailoverFlashLoopRpc(options: FailoverFlashLoopRpcOptions)
             clients[item.idx]!.cooldownUntil = 0;
           }
           singleNodeCandidate = null;
+          try { options.onWatermarkHealed?.(best.num, t); } catch { /* ignore */ }
           return { idx: best.idx, value: best.value };
         }
       }
@@ -684,6 +693,7 @@ export function createFailoverFlashLoopRpc(options: FailoverFlashLoopRpcOptions)
         corroboratedUrls.add(obs.url);
         clients[obs.idx]!.cooldownUntil = 0;
         singleNodeCandidate = null;
+        try { options.onWatermarkHealed?.(obs.num, t); } catch { /* ignore */ }
         return { idx: obs.idx, value: obs.value };
       }
       singleNodeCandidate = { url: obs.url, num: obs.num, tsMs: obs.tsMs, observedAt: t };
@@ -2229,13 +2239,6 @@ export async function planFlashLoopOperatorTx(
   if (computeRuntimeCodeHash(r4Code.result) !== expectedHashNorm) {
     throw new ContractError(409, 'vault_code_mismatch', '签名前核验失败：金库链上合约代码指纹与 expectedCodeHash 不一致，已拒签');
   }
-  if (!r5Est.ok) {
-    if (isDeterministicCallRevert(r5Est.error)) {
-      throw new ContractError(409, 'simulation_reverted', `链上预模拟回滚：${sanitizeFlashLoopError(r5Est.error.message)}`);
-    }
-    throw new ContractError(409, 'estimate_gas_failed', `Gas 估算失败：${sanitizeFlashLoopError(r5Est.error.message)}`);
-  }
-
   const chainId = parseHexQuantity(r0.result, 'eth_chainId');
   if (chainId !== ETH_MAINNET_CHAIN_ID) {
     throw new ContractError(409, 'wrong_chain', `节点链编号为 ${chainId.toString()}，并非以太坊主网（1），已拒签`);
@@ -2261,6 +2264,12 @@ export async function planFlashLoopOperatorTx(
         `交易截止块 #${deadlineBig.toString()} 超出链上最新块 #${blockNumber} 达 ${(deadlineBig - latestBig).toString()} 块（允许上限 ${maxOffset} 块），疑似区块高度源异常，已拒签`,
       );
     }
+  }
+  if (!r5Est.ok) {
+    if (isDeterministicCallRevert(r5Est.error)) {
+      throw new ContractError(409, 'simulation_reverted', `链上预模拟回滚：${sanitizeFlashLoopError(r5Est.error.message)}`);
+    }
+    throw new ContractError(409, 'estimate_gas_failed', `Gas 估算失败：${sanitizeFlashLoopError(r5Est.error.message)}`);
   }
   const baseFee = parseHexQuantity(block.baseFeePerGas, 'baseFeePerGas');
   const chainNonce = Number(parseHexQuantity(r2.result, 'nonce'));

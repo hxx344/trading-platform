@@ -14500,18 +14500,36 @@ test('审计 P1/P2/P3：v3 金库 apyUSD 实盘 CoW 买卖与单档签名异常�
         const res = await world.rpc.request(method, params);
         if (spoofBlockOffset !== 0 && method === 'eth_getBlockByNumber' && params[0] === 'latest' && res && typeof res === 'object') {
           const obj = res as { number: string; timestamp: string };
-          const nextNum = Number(BigInt(obj.number)) + spoofBlockOffset;
+          const nextNum = Math.max(1, Number(BigInt(obj.number)) + spoofBlockOffset);
           return { ...obj, number: toQuantity(nextNum), timestamp: toQuantity(nowSec) };
         }
         return res;
       },
       async batch(calls) {
-        const out: RpcOutcome[] = [];
-        for (const c of calls) {
-          try { out.push({ ok: true, result: await this.request(c.method, c.params) }); }
-          catch (err) { out.push({ ok: false, error: err instanceof RpcError ? err : new RpcError(-32000, String(err), undefined) }); }
-        }
-        return out;
+        const result = await world.rpc.batch(calls);
+        if (spoofBlockOffset === 0) return result;
+        return result.map((entry, i) => {
+          const call = calls[i]!;
+          const input = call.params[0] as { to?: string; data?: string } | undefined;
+          if (!entry.ok || call.method !== 'eth_call' || input?.to?.toLowerCase() !== APYX_CONTRACTS.multicall3.toLowerCase()) {
+            return entry;
+          }
+          const [reads] = MULTICALL3_IFACE.decodeFunctionData('aggregate3', input.data!) as unknown as [Array<{ callData: string }>];
+          const [answers] = MULTICALL3_IFACE.decodeFunctionResult('aggregate3', String(entry.result)) as unknown as [Array<{ success: boolean; returnData: string }>];
+          const patched = answers.map((answer, j) => {
+            const selector = reads[j]!.callData;
+            if (selector === ABI_SELECTORS.getBlockNumber && answer.success) {
+              const [origNum] = AbiCoder.defaultAbiCoder().decode(['uint256'], answer.returnData) as unknown as [bigint];
+              const nextNum = origNum + BigInt(spoofBlockOffset);
+              return { success: true, returnData: AbiCoder.defaultAbiCoder().encode(['uint256'], [nextNum > 0n ? nextNum : 1n]) };
+            }
+            if (selector === ABI_SELECTORS.getCurrentBlockTimestamp && answer.success) {
+              return { success: true, returnData: AbiCoder.defaultAbiCoder().encode(['uint256'], [BigInt(nowSec)]) };
+            }
+            return answer;
+          });
+          return { ok: true as const, result: MULTICALL3_IFACE.encodeFunctionResult('aggregate3', [patched]) };
+        });
       },
     };
     const cow = makeFakeCow();
@@ -14636,17 +14654,25 @@ test('审计 P1/P2/P3：v3 金库 apyUSD 实盘 CoW 买卖与单档签名异常�
       assert.equal(sellOrders.length, 1, 'v3 金库 apyUSD 退出卖单应成功签名并提交 CoW');
       assert.equal(sellOrders[0]!.sellToken.toLowerCase(), APYX_CONTRACTS.apyUsd.toLowerCase());
 
-      // 验证 vaultReadHistory 拦截 +1000 虚高跳变且不毒化历史水位，同时保留 #14 P2-6 真实滞后（-10 块）拦截
+      // 验证 vaultReadHistory 经 Multicall3 真实注入 +1000 虚高跳变时拒收且不毒化水位，同时保留 #14 P2-6 真实滞后（-10 块）拦截
       const goodHeight = eng.stateView().wallet.onchain!.blockNumber;
       const refreshOnchain = (s: AbortSignal, force?: boolean) =>
         (eng as unknown as { refreshWalletOnchainState(sig: AbortSignal, f?: boolean): Promise<unknown> }).refreshWalletOnchainState(s, force);
       spoofBlockOffset = 1000;
-      await refreshOnchain(new AbortController().signal, true);
-      assert.equal(eng.stateView().wallet.onchain!.blockNumber, goodHeight, '+1000 虚高块号必须被 vaultReadHistory 上界拦截，不得毒化水位');
+      const highRes = await refreshOnchain(new AbortController().signal, true);
+      assert.equal(highRes, null, '+1000 虚高块号必须被 refreshWalletOnchainState 拒收');
+      assert.equal(eng.stateView().wallet.onchain, null, '拒收虚高块号后不得把 +1000 写入 onchainWallet');
+      assert.match(eng.stateView().wallet.onchainError ?? '', /跳变|滞后|超前|低于已核实/, '+1000 拒收须记录 onchainError');
       spoofBlockOffset = -10;
-      await refreshOnchain(new AbortController().signal, true);
-      assert.equal(eng.stateView().wallet.onchain!.blockNumber, goodHeight, '真实滞后 -10 块仍须被 #14 P2-6 拦截');
+      const lagRes = await refreshOnchain(new AbortController().signal, true);
+      assert.equal(lagRes, null, '真实滞后 -10 块仍须被 #14 P2-6 拦截');
+      assert.equal(eng.stateView().wallet.onchain, null);
+      assert.match(eng.stateView().wallet.onchainError ?? '', /低于已核实/, '滞后 -10 块须报错低于已核实');
       spoofBlockOffset = 0;
+      const recoveredState = await refreshOnchain(new AbortController().signal, true);
+      assert.ok(recoveredState !== null, '恢复正常块号后须立刻重新核验通过（证明 vaultReadHistory 未被 +1000 毒化）');
+      assert.equal(eng.stateView().wallet.onchain?.blockNumber, goodHeight);
+      assert.equal(eng.stateView().wallet.onchainError, null);
 
       // 验证 reconcilePendingVaultTxs：emergency_pause reverted 时把 Kyber canceling 单恢复到 open
       const kyberOrders = eng.store.listActiveKyberOrders('live');
@@ -14702,6 +14728,180 @@ test('审计 P1/P2/P3：v3 金库 apyUSD 实盘 CoW 买卖与单档签名异常�
       const restoredKo = eng.store.getKyberOrder(ko.orderHash)!;
       assert.equal(restoredKo.status, 'open', 'emergency_pause 回滚后 Kyber canceling 挂单必须经 rollbackKyberCancelingOrder 恢复 open');
       assert.equal(restoredKo.cancelRequestedAt, null);
+
+      // R3 回归 [A-P1-3 / A-P2-4]：reconcilePendingVaultTxs 的 replaced 分支（ownConfirmed 替代 emergency_pause + 外部替代 + hasPendingVaultKyberCancelFor 护栏）
+      assert.ok(kyberOrders.length >= 2, '需要至少 2 笔 Kyber 挂单验证覆盖/未覆盖与在途保护');
+      const koUncovered = kyberOrders[0]!;
+      const koProtected = kyberOrders[1]!;
+      const cowTarget = apxBuys[0]!;
+      eng.store.updateCowOrder({
+        ...eng.store.getCowOrder(cowTarget.orderUid)!,
+        status: 'canceling',
+        cancelRequestedAt: now,
+        updatedAt: now,
+      });
+      eng.store.updateKyberOrder({
+        orderHash: koUncovered.orderHash,
+        status: 'canceling',
+        cancelRequestedAt: now,
+        updatedAt: now,
+        error: 'pause cancel 1',
+      });
+      eng.store.updateKyberOrder({
+        orderHash: koProtected.orderHash,
+        status: 'canceling',
+        cancelRequestedAt: now,
+        updatedAt: now,
+        error: 'pause cancel 2',
+      });
+      const ownConfirmedHash = '0x' + 'c1'.repeat(32);
+      const replacedPauseHash = '0x' + 'c2'.repeat(32);
+      const guardingPendingHash = '0x' + 'c3'.repeat(32);
+      const extReplacedHash = '0x' + 'ee'.repeat(32);
+      const h1 = goodHeight + 1;
+      const h2 = goodHeight + 2;
+      eng.store.insertVaultTx({
+        txHash: ownConfirmedHash,
+        vaultAddress: world.vaultAddress,
+        operatorAddress: OP_ADDR,
+        kind: 'cancel_kyber_orders',
+        orderUids: ['0x' + '99'.repeat(32)], // 未覆盖 koUncovered / koProtected / cowTarget
+        nonce: 1,
+        gasLimit: '120000',
+        maxFeePerGas: '2000000000',
+        maxPriorityFeePerGas: '1000000000',
+        worstFeeWei: '240000000000000',
+        status: 'confirmed',
+        blockNumber: h1,
+        blockHash: fakeBlockHash(h1),
+        createdAt: now,
+        updatedAt: now,
+        error: null,
+      });
+      eng.store.insertVaultTx({
+        txHash: replacedPauseHash,
+        vaultAddress: world.vaultAddress,
+        operatorAddress: OP_ADDR,
+        kind: 'emergency_pause',
+        orderUids: [],
+        nonce: 1,
+        gasLimit: '120000',
+        maxFeePerGas: '2000000000',
+        maxPriorityFeePerGas: '1000000000',
+        worstFeeWei: '240000000000000',
+        status: 'sent',
+        blockNumber: null,
+        blockHash: null,
+        createdAt: now,
+        updatedAt: now,
+        error: null,
+      });
+      // 另一笔不同 nonce 的在途 cancel_kyber_orders 仍覆盖 koProtected，验证 hasPendingVaultKyberCancelFor 禁止提前回退
+      eng.store.insertVaultTx({
+        txHash: guardingPendingHash,
+        vaultAddress: world.vaultAddress,
+        operatorAddress: OP_ADDR,
+        kind: 'cancel_kyber_orders',
+        orderUids: [koProtected.orderHash],
+        nonce: 2,
+        gasLimit: '120000',
+        maxFeePerGas: '2000000000',
+        maxPriorityFeePerGas: '1000000000',
+        worstFeeWei: '240000000000000',
+        status: 'sent',
+        blockNumber: null,
+        blockHash: null,
+        createdAt: now,
+        updatedAt: now,
+        error: null,
+      });
+      const makeReplacedFinalityRpc = (nonce2Replaced: boolean): RpcClient => {
+        const finalizedH = nonce2Replaced ? goodHeight + 4 : goodHeight + 3;
+        return {
+          async request(method, params) {
+            if (method === 'eth_chainId') return '0x1';
+            if (method === 'eth_getBlockByNumber') {
+              const tag = params[0];
+              const includeTxs = Boolean(params[1]);
+              const h = tag === 'finalized' || tag === 'latest' ? finalizedH : Number(BigInt(String(tag)));
+              const base = { number: toQuantity(h), hash: fakeBlockHash(h), parentHash: fakeBlockHash(h - 1), timestamp: toQuantity(nowSec) };
+              if (!includeTxs) return base;
+              if (h === h1) return { ...base, transactions: [{ hash: ownConfirmedHash, from: OP_ADDR, nonce: toQuantity(1) }] };
+              if (nonce2Replaced && h === h2) return { ...base, transactions: [{ hash: extReplacedHash, from: OP_ADDR, nonce: toQuantity(2) }] };
+              return { ...base, transactions: [] };
+            }
+            if (method === 'eth_getTransactionReceipt') {
+              const reqHash = String(params[0]).toLowerCase();
+              if (reqHash === ownConfirmedHash) {
+                return {
+                  transactionHash: ownConfirmedHash, from: OP_ADDR, status: '0x1',
+                  blockNumber: toQuantity(h1), blockHash: fakeBlockHash(h1), gasUsed: '0xc350', effectiveGasPrice: '0xb2d05e00',
+                };
+              }
+              if (nonce2Replaced && reqHash === extReplacedHash) {
+                return {
+                  transactionHash: extReplacedHash, from: OP_ADDR, status: '0x1',
+                  blockNumber: toQuantity(h2), blockHash: fakeBlockHash(h2), gasUsed: '0xc350', effectiveGasPrice: '0xb2d05e00',
+                };
+              }
+              return null;
+            }
+            if (method === 'eth_getBlockReceipts') {
+              const h = Number(BigInt(String(params[0])));
+              if (h === h1) {
+                return [{
+                  transactionHash: ownConfirmedHash, from: OP_ADDR, status: '0x1',
+                  blockNumber: toQuantity(h1), blockHash: fakeBlockHash(h1), gasUsed: '0xc350', effectiveGasPrice: '0xb2d05e00',
+                }];
+              }
+              if (nonce2Replaced && h === h2) {
+                return [{
+                  transactionHash: extReplacedHash, from: OP_ADDR, status: '0x1',
+                  blockNumber: toQuantity(h2), blockHash: fakeBlockHash(h2), gasUsed: '0xc350', effectiveGasPrice: '0xb2d05e00',
+                }];
+              }
+              return [];
+            }
+            if (method === 'eth_getTransactionCount') {
+              const tag = params[1];
+              const h = tag === 'latest' || tag === 'finalized' ? finalizedH : Number(BigInt(String(tag)));
+              if (nonce2Replaced && h >= h2) return toQuantity(3);
+              if (h >= h1) return toQuantity(2);
+              return toQuantity(1);
+            }
+            if (method === 'eth_call') {
+              const to = String((params[0] as { to?: string }).to ?? '').toLowerCase();
+              if (to === '0x0000f90827f1c53a10cb7a02335b175320002935') {
+                const data = String((params[0] as { data?: string }).data ?? '');
+                return fakeBlockHash(Number(BigInt(data)));
+              }
+            }
+            return world.rpc.request(method, params);
+          },
+          async batch(calls) {
+            const out: RpcOutcome[] = [];
+            for (const c of calls) {
+              try { out.push({ ok: true, result: await this.request(c.method, c.params) }); }
+              catch (err) { out.push({ ok: false, error: err instanceof RpcError ? err : new RpcError(-32000, String(err), undefined) }); }
+            }
+            return out;
+          },
+        };
+      };
+      (eng as unknown as { customCreateRpcClient?: (u: string, s: AbortSignal) => RpcClient }).customCreateRpcClient = () => makeReplacedFinalityRpc(false);
+      await (eng as unknown as { reconcilePendingVaultTxs: (s: AbortSignal) => Promise<Set<number>> }).reconcilePendingVaultTxs(new AbortController().signal);
+      (eng as unknown as { customCreateRpcClient?: (u: string, s: AbortSignal) => RpcClient }).customCreateRpcClient = origCreateRpc;
+      assert.equal(eng.store.listRecentVaultTxs(50).find(t => t.txHash === replacedPauseHash)?.status, 'replaced');
+      assert.equal(eng.store.getCowOrder(cowTarget.orderUid)?.cancelRequestedAt, null, '[A-P1-3] ownConfirmed 非全局交易替换 emergency_pause 时，未覆盖 CoW canceling 单须重置 cancelRequestedAt');
+      assert.equal(eng.store.getKyberOrder(koUncovered.orderHash)?.status, 'open', '[A-P2-4] 未覆盖且无其他在途撤单的 Kyber 单须回退 open');
+      assert.equal(eng.store.getKyberOrder(koProtected.orderHash)?.status, 'canceling', '[A-P2-4] 仍有其他在途 cancel_kyber_orders 覆盖时，hasPendingVaultKyberCancelFor 必须阻止提前回退');
+
+      // 再测外部交易替换 guardingPendingHash（nonce 2 被外部消费）-> koProtected 回退 open
+      (eng as unknown as { customCreateRpcClient?: (u: string, s: AbortSignal) => RpcClient }).customCreateRpcClient = () => makeReplacedFinalityRpc(true);
+      await (eng as unknown as { reconcilePendingVaultTxs: (s: AbortSignal) => Promise<Set<number>> }).reconcilePendingVaultTxs(new AbortController().signal);
+      (eng as unknown as { customCreateRpcClient?: (u: string, s: AbortSignal) => RpcClient }).customCreateRpcClient = origCreateRpc;
+      assert.equal(eng.store.listRecentVaultTxs(50).find(t => t.txHash === guardingPendingHash)?.status, 'replaced');
+      assert.equal(eng.store.getKyberOrder(koProtected.orderHash)?.status, 'open', '外部替换且无其余在途撤单后 Kyber 单须回退 open');
     } finally {
       await eng.drain();
       rmSync(dir, { recursive: true, force: true });

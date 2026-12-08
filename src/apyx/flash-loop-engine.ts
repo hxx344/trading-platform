@@ -880,6 +880,7 @@ export function parseReceiptMorphoRepayEvent(
 ): { assets: bigint; shares: bigint } | null {
   if (!Array.isArray(logs)) return null;
   const vaultLower = lower(vaultAddress);
+  const marketNorm = marketIdLower.toLowerCase();
   let matched = false;
   let totalAssets = 0n;
   let totalShares = 0n;
@@ -889,7 +890,7 @@ export function parseReceiptMorphoRepayEvent(
     if (typeof log.address !== 'string' || lower(log.address) !== MORPHO_BLUE_LOWER) continue;
     if (!Array.isArray(log.topics) || log.topics.length < 4) continue;
     if (typeof log.topics[0] !== 'string' || log.topics[0].toLowerCase() !== MORPHO_REPAY_TOPIC) continue;
-    if (typeof log.topics[1] !== 'string' || log.topics[1].toLowerCase() !== marketIdLower) continue;
+    if (typeof log.topics[1] !== 'string' || log.topics[1].toLowerCase() !== marketNorm) continue;
     if (typeof log.topics[3] !== 'string' || !/^0x[0-9a-fA-F]{64}$/.test(log.topics[3])) continue;
     let onBehalf: string;
     try { onBehalf = decodeAddress(log.topics[3], 0); } catch { continue; }
@@ -920,6 +921,7 @@ export function parseReceiptMorphoWithdrawCollateralEvent(
 ): bigint | null {
   if (!Array.isArray(logs)) return null;
   const vaultLower = lower(vaultAddress);
+  const marketNorm = marketIdLower.toLowerCase();
   let matched = false;
   let totalAssets = 0n;
   for (const item of logs) {
@@ -928,7 +930,7 @@ export function parseReceiptMorphoWithdrawCollateralEvent(
     if (typeof log.address !== 'string' || lower(log.address) !== MORPHO_BLUE_LOWER) continue;
     if (!Array.isArray(log.topics) || log.topics.length < 4) continue;
     if (typeof log.topics[0] !== 'string' || log.topics[0].toLowerCase() !== MORPHO_WITHDRAW_COL_TOPIC) continue;
-    if (typeof log.topics[1] !== 'string' || log.topics[1].toLowerCase() !== marketIdLower) continue;
+    if (typeof log.topics[1] !== 'string' || log.topics[1].toLowerCase() !== marketNorm) continue;
     if (typeof log.topics[2] !== 'string' || !/^0x[0-9a-fA-F]{64}$/.test(log.topics[2])) continue;
     let onBehalf: string;
     try { onBehalf = decodeAddress(log.topics[2], 0); } catch { continue; }
@@ -957,6 +959,7 @@ export function parseReceiptMorphoBorrowEvent(
 ): { assets: bigint; shares: bigint } | null {
   if (!Array.isArray(logs)) return null;
   const vaultLower = lower(vaultAddress);
+  const marketNorm = marketIdLower.toLowerCase();
   let matched = false;
   let totalAssets = 0n;
   let totalShares = 0n;
@@ -966,7 +969,7 @@ export function parseReceiptMorphoBorrowEvent(
     if (typeof log.address !== 'string' || lower(log.address) !== MORPHO_BLUE_LOWER) continue;
     if (!Array.isArray(log.topics) || log.topics.length < 4) continue;
     if (typeof log.topics[0] !== 'string' || log.topics[0].toLowerCase() !== MORPHO_BORROW_TOPIC) continue;
-    if (typeof log.topics[1] !== 'string' || log.topics[1].toLowerCase() !== marketIdLower) continue;
+    if (typeof log.topics[1] !== 'string' || log.topics[1].toLowerCase() !== marketNorm) continue;
     if (typeof log.topics[2] !== 'string' || !/^0x[0-9a-fA-F]{64}$/.test(log.topics[2])) continue;
     let onBehalf: string;
     try { onBehalf = decodeAddress(log.topics[2], 0); } catch { continue; }
@@ -1513,13 +1516,28 @@ export class FlashLoopStrcHedger {
       for (const hedge of unsettled) {
         if (signal.aborted) break;
         if (hedge.mode === 'observe') {
-          this.store.updateHedge({ ...hedge, status: 'canceled', ackAt: this.now(), error: '重启清理未结观察对冲' });
-          settled++;
+          try {
+            this.store.updateHedge({ ...hedge, status: 'canceled', ackAt: this.now(), error: '重启清理未结观察对冲' });
+            settled++;
+          } catch (dbErr) {
+            const reason = `重启清理观察对冲单 ${hedge.clientOrderId} 落库失败：${sanitizeFlashLoopError(dbErr)}`;
+            this.log(reason);
+            this.onHaltNeeded?.(reason, 'security');
+            this.onAlert?.('apyx-fault', `【Apyx 循环贷数据库写失败】${reason}`);
+            attentionIds.push(hedge.positionId);
+          }
           continue;
         }
         const pos = this.store.getPosition(hedge.positionId);
         if (!pos) {
-          this.store.updateHedge({ ...hedge, error: '关联循环贷仓位缺失，保留在途 Binance 委托待人工核对' });
+          try {
+            this.store.updateHedge({ ...hedge, error: '关联循环贷仓位缺失，保留在途 Binance 委托待人工核对' });
+          } catch (dbErr) {
+            const reason = `重启标记缺仓对冲单 ${hedge.clientOrderId} 落库失败：${sanitizeFlashLoopError(dbErr)}`;
+            this.log(reason);
+            this.onHaltNeeded?.(reason, 'security');
+            this.onAlert?.('apyx-fault', `【Apyx 循环贷数据库写失败】${reason}`);
+          }
           attentionIds.push(hedge.positionId);
           continue;
         }
@@ -1699,7 +1717,15 @@ export class FlashLoopStrcHedger {
       });
       const updatedTarget = cmp(computed.qty, pos.targetHedgeQty) > 0 ? computed.qty : pos.targetHedgeQty;
       if (updatedTarget !== pos.targetHedgeQty) {
-        this.store.updatePosition({ ...pos, targetHedgeQty: updatedTarget, updatedAt: this.now() });
+        try {
+          this.store.updatePosition({ ...pos, targetHedgeQty: updatedTarget, updatedAt: this.now() });
+        } catch (dbErr) {
+          const reason = `更新循环贷持仓 ${positionId.slice(0, 8)} 目标对冲量（${updatedTarget}）落库失败，立即停机防裸仓：${sanitizeFlashLoopError(dbErr)}`;
+          this.log(reason);
+          this.onHaltNeeded?.(reason, 'security');
+          this.onAlert?.('apyx-fault', `【Apyx 循环贷数据库写失败】${reason}`);
+          return { ok: false, filledQty: '0', avgPrice: null, remainingQty: targetQtyOverride ?? '0', attentionReason: reason };
+        }
       }
       const gap = sub(updatedTarget, pos.hedgeQty);
       desiredQty = cmp(gap, '0') > 0 ? floorToStep(gap, rules.qtyStep) : '0';
@@ -1991,6 +2017,22 @@ export class FlashLoopStrcHedger {
             this.log(reason);
             this.onHaltNeeded?.(reason, 'security');
             this.onAlert?.('apyx-fault', `【Apyx 循环贷数据库写失败】${reason}`);
+            const cancelCtrl = new AbortController();
+            const cancelTimer = setTimeout(
+              () => cancelCtrl.abort(new DOMException('GTX 落库失败尽责撤单超时', 'TimeoutError')),
+              GTX_CANCEL_TIMEOUT_MS,
+            );
+            cancelTimer.unref?.();
+            try {
+              await this.binance.cancel(this.binding, orderReq, {
+                beforeSend: () => {},
+                signal: cancelCtrl.signal,
+                remoteId: report.remoteId,
+                expectedAssetClass: 'equity',
+              });
+            } catch { /* 尽责撤单失败已停机告警 */ } finally {
+              clearTimeout(cancelTimer);
+            }
             return { ok: false, filledQty: totalFilled, avgPrice: totalAvg, remainingQty: remaining, attentionReason: reason };
           }
           await this.sleep(GTX_MAKER_WAIT_MS, signal);
@@ -2273,6 +2315,24 @@ export class FlashLoopStrcHedger {
             this.log(reason);
             this.onHaltNeeded?.(reason, 'security');
             this.onAlert?.('apyx-fault', `【Apyx 循环贷数据库写失败】${reason}`);
+            if (orderReq.timeInForce === 'gtx' && typeof this.binance.cancel === 'function') {
+              const cancelCtrl = new AbortController();
+              const cancelTimer = setTimeout(
+                () => cancelCtrl.abort(new DOMException('GTX 核查落库失败尽责撤单超时', 'TimeoutError')),
+                GTX_CANCEL_TIMEOUT_MS,
+              );
+              cancelTimer.unref?.();
+              try {
+                await this.binance.cancel(this.binding, orderReq, {
+                  beforeSend: () => {},
+                  signal: cancelCtrl.signal,
+                  remoteId: report.remoteId ?? current.remoteId,
+                  expectedAssetClass: 'equity',
+                });
+              } catch { /* 尽责撤单失败已停机告警 */ } finally {
+                clearTimeout(cancelTimer);
+              }
+            }
             return { settled: false, filledQty: current.filledQty, deltaQty: totalDelta, avgPrice: lastAvg, feeUsd: current.feeUsd ?? 0, reason };
           }
           current = partialSaved.hedge;
@@ -3250,15 +3310,46 @@ export class ApyxFlashLoopEngine {
     this.lastVerifiedHttpBlock = { blockNumber, observedAtMs };
   }
 
-  private resetBlockHeightState(): void {
+  private resetBlockHeightState(clearOnchain = false): void {
     this.lastBlockNumber = null;
     this.lastVerifiedHttpBlock = null;
     this.lastBlockHead = null;
     this.lastConsumedBlockHeadHash = null;
+    this.pendingBlockNumber = null;
     this.cachedFailoverRpc?.rpc.resetHighWatermark();
     this.cachedFailoverRpc = null;
     this.vaultSeenHeight.clear();
     this.lastFarDeadlineAlertAt.clear();
+    if (clearOnchain) {
+      this.onchainStatus = null;
+      this.onchainError = null;
+    }
+  }
+
+  private syncHealedWatermark(newHeight: number, observedAtMs: number): void {
+    if (!Number.isSafeInteger(newHeight) || newHeight <= 0) return;
+    const prevHttp = this.lastVerifiedHttpBlock?.blockNumber ?? 0;
+    if (prevHttp === 0 || prevHttp - newHeight > MAX_RPC_HEAD_JUMP_BLOCKS || newHeight >= prevHttp) {
+      this.lastVerifiedHttpBlock = { blockNumber: newHeight, observedAtMs };
+    }
+    if (this.wallet) {
+      const key = this.vaultHeightKey(this.wallet);
+      const prevSeen = this.vaultSeenHeight.get(key);
+      if (prevSeen && prevSeen.height - newHeight > MAX_RPC_HEAD_JUMP_BLOCKS) {
+        this.vaultSeenHeight.set(key, { height: newHeight, observedAtMs });
+      }
+    }
+    if (this.lastBlockNumber !== null && this.lastBlockNumber - newHeight > MAX_RPC_HEAD_JUMP_BLOCKS) {
+      this.lastBlockNumber = newHeight;
+      this.lastBlockHead = null;
+      this.lastConsumedBlockHeadHash = null;
+      this.pendingBlockNumber = null;
+    }
+    if (this.onchainStatus && this.onchainStatus.blockNumber - newHeight > MAX_RPC_HEAD_JUMP_BLOCKS) {
+      this.onchainStatus = null;
+      this.onchainError = null;
+    }
+    this.log(`循环贷多 RPC 高水位自愈至 #${newHeight}，已同步下调引擎已核实高度基线（原 HTTP 基线 #${prevHttp}）`);
   }
 
   private async verifyWsMainnetChainId(wsUrl: string, signal: AbortSignal): Promise<void> {
@@ -3585,7 +3676,19 @@ export class ApyxFlashLoopEngine {
       maxWsAheadBlocks: 16,
       readLatestBlock: async signal => {
         const snap = this.getMonitorSnapshot();
-        if (!this.wallet) return snap.blockNumber;
+        const fallbackFromSnapshot = (): BlockHeadInfo | null => {
+          if (snap.stale || !snap.blockNumber || !snap.blockTimestamp) return null;
+          const nowMs = this.now();
+          if (!vaultHeadIsCurrent(snap.blockNumber, snap.blockTimestamp, nowMs, 0)) return null;
+          return {
+            number: snap.blockNumber,
+            hash: null,
+            parentHash: null,
+            timestamp: snap.blockTimestamp,
+            baseFeePerGasWei: null,
+          };
+        };
+        if (!this.wallet) return fallbackFromSnapshot();
         try {
           const rpc = this.createExecutionRpc(this.wallet, signal ?? this.ioStopCtrl.signal);
           const blockReplies = await rpc.batch([{ method: 'eth_getBlockByNumber', params: ['latest', false] }]);
@@ -3599,10 +3702,20 @@ export class ApyxFlashLoopEngine {
                 ? Number(tsSec) * 1000
                 : null;
               const nowMs = this.now();
-              if (tsMs === null || vaultHeadIsCurrent(blockNumber, tsMs, nowMs, 0)) {
-                this.recordVerifiedHttpBlock(blockNumber, nowMs);
-                return blockNumber;
+              if (tsMs !== null && !vaultHeadIsCurrent(blockNumber, tsMs, nowMs, 0)) {
+                this.log(`HTTP 兜底轮询区块 #${blockNumber} 时间戳滞后或超前，已拒绝（禁止回退无时间戳 eth_blockNumber）`);
+                return null;
               }
+              this.recordVerifiedHttpBlock(blockNumber, nowMs);
+              // R10 + P2-2：HTTP 兜底轮询仅传递区块时间戳供 watcher 核验并更新 lastHttpAnchor，保持 hash/baseFee 为 null，
+              // 避免阻塞同高度真实 WS newHeads 补全 lastHead，也不将 HTTP 轮询伪装为 WS 区块头跳过链上块头读取
+              return {
+                number: blockNumber,
+                hash: null,
+                parentHash: null,
+                timestamp: tsMs,
+                baseFeePerGasWei: null,
+              };
             }
           }
           const replies = await rpc.batch([{ method: 'eth_blockNumber', params: [] }]);
@@ -3615,9 +3728,9 @@ export class ApyxFlashLoopEngine {
             }
           }
         } catch {
-          // fallback to monitor snapshot block
+          // fallback to fresh monitor snapshot block
         }
-        return snap.blockNumber;
+        return fallbackFromSnapshot();
       },
       onNewBlock: (blockNumber, _receivedAt, _source, head) => {
         this.onBlockHead(blockNumber, head);
@@ -3897,6 +4010,9 @@ export class ApyxFlashLoopEngine {
       const urlsKey = urls.join('\0');
       const verifiedHttpHeight = this.lastVerifiedHttpBlock?.blockNumber ?? 0;
       if (!this.cachedFailoverRpc || this.cachedFailoverRpc.urlsKey !== urlsKey) {
+        const onWatermarkHealed = (newHeight: number, observedAtMs: number) => {
+          this.syncHealedWatermark(newHeight, observedAtMs);
+        };
         const rpc = this.customRpcFactory
           ? createFailoverFlashLoopRpc({
             urls,
@@ -3904,6 +4020,7 @@ export class ApyxFlashLoopEngine {
             signal: this.ioStopCtrl.signal,
             now: this.now,
             initialHighWatermark: verifiedHttpHeight,
+            onWatermarkHealed,
           })
           : createFailoverFlashLoopRpc({
             urls,
@@ -3911,10 +4028,9 @@ export class ApyxFlashLoopEngine {
             signal: this.ioStopCtrl.signal,
             now: this.now,
             initialHighWatermark: verifiedHttpHeight,
+            onWatermarkHealed,
           });
         this.cachedFailoverRpc = { urlsKey, rpc };
-      } else if (verifiedHttpHeight > 0) {
-        this.cachedFailoverRpc.rpc.recordHighWatermark(verifiedHttpHeight);
       }
       const persistent = this.cachedFailoverRpc.rpc;
       return signal === this.ioStopCtrl.signal ? persistent : wrapRpcWithAbortSignal(persistent, signal);
@@ -3965,10 +4081,13 @@ export class ApyxFlashLoopEngine {
       },
     );
     const nowAfterRead = this.now();
-    const maxHeightAfterRead = seen
-      ? seen.height + Math.ceil(Math.max(0, nowAfterRead - seen.observedAtMs) / 12_000) + MAX_RPC_HEAD_JUMP_BLOCKS
+    // 须在 await 之后重读 vaultSeenHeight，确保读取期间 failover RPC 自愈同步下调后的基线立即生效
+    const seenAfter = this.vaultSeenHeight.get(key);
+    const seenHeightAfter = seenAfter?.height ?? 0;
+    const maxHeightAfterRead = seenAfter
+      ? seenAfter.height + Math.ceil(Math.max(0, nowAfterRead - seenAfter.observedAtMs) / 12_000) + MAX_RPC_HEAD_JUMP_BLOCKS
       : undefined;
-    const currentHead = vaultHeadIsCurrent(live.blockNumber, live.blockTimestamp, nowAfterRead, seenHeight, maxHeightAfterRead);
+    const currentHead = vaultHeadIsCurrent(live.blockNumber, live.blockTimestamp, nowAfterRead, seenHeightAfter, maxHeightAfterRead);
     if (live.codeVerified && !live.error && !currentHead) {
       live.error = '节点最新区块滞后、超前或低于已核实的金库区块';
     }
@@ -4694,14 +4813,16 @@ export class ApyxFlashLoopEngine {
           const tsMs = tsSec !== null && tsSec > 0n && tsSec <= BigInt(Number.MAX_SAFE_INTEGER) / 1000n
             ? Number(tsSec) * 1000
             : null;
-          const nowMs = this.now();
-          if (tsMs === null || vaultHeadIsCurrent(num, tsMs, nowMs, 0)) {
-            this.recordVerifiedHttpBlock(num, nowMs);
-            if (this.lastBlockNumber === null || num > this.lastBlockNumber) {
-              this.lastBlockNumber = num;
-            }
-            return num;
-          }
+              const nowMs = this.now();
+              if (tsMs !== null && !vaultHeadIsCurrent(num, tsMs, nowMs, 0)) {
+                this.log(`实时区块读取返回过期或超前时间戳（#${num}），已拒绝（禁止回退无时间戳 eth_blockNumber）`);
+                return fallback;
+              }
+              this.recordVerifiedHttpBlock(num, nowMs);
+              if (this.lastBlockNumber === null || num > this.lastBlockNumber) {
+                this.lastBlockNumber = num;
+              }
+              return num;
         }
       }
       const replies = await rpc.batch([{ method: 'eth_blockNumber', params: [] }]);
@@ -6162,7 +6283,11 @@ export class ApyxFlashLoopEngine {
           }
         } else {
           if (error instanceof ContractError && error.code === 'deadline_block_too_far') {
-            this.onAlert?.('apyx-fault', `【Apyx 循环贷截止块异常】开仓规划已拦截：${error.message}`);
+            this.lastBlockNumber = null;
+            this.lastBlockHead = null;
+            this.lastConsumedBlockHeadHash = null;
+            this.pendingBlockNumber = null;
+            this.onAlert?.('apyx-fault', `【Apyx 循环贷截止块异常】开仓规划已拦截并清理异常块高缓存：${error.message}`);
           } else if (error instanceof ContractError && error.code === 'simulation_reverted' && !mevShareHint) {
             this.simConsecutiveReverts++;
             if (this.simConsecutiveReverts >= cfg.maxConsecutiveReverts) {
@@ -6780,14 +6905,20 @@ export class ApyxFlashLoopEngine {
         } catch (err) {
           if (err instanceof ContractError && err.code === 'deadline_block_too_far') {
             this.onAlert?.('apyx-fault', `【Apyx 循环贷截止块异常】平仓规划已拦截：${err.message}`);
-            if (isEmergency) {
-              // L084：紧急降杠杆绝不能被疑似污染的缓存块高阻塞；立即清空缓存块高、按 HTTP 实时块号重算截止块重试一次
-              this.log(`紧急降杠杆遭遇截止块过远，重置缓存块高并按 HTTP 最新块重试：${err.message}`);
-              this.lastBlockNumber = null;
-              this.lastBlockHead = null;
-              this.lastConsumedBlockHeadHash = null;
+            this.lastBlockNumber = null;
+            this.lastBlockHead = null;
+            this.lastConsumedBlockHeadHash = null;
+            this.pendingBlockNumber = null;
+            if (isEmergency || isUrgent || params.manual === true) {
+              // L084 / L219：紧急降杠杆、休市降杠杆与人工平仓绝不能被污染的缓存块高阻塞；立即清空缓存按 HTTP 实时块重算并重试一次
+              this.log(`平仓（${isEmergency ? '紧急降杠杆' : isUrgent ? '休市/急迫降杠杆' : '人工平仓'}）遭遇截止块过远，重置缓存块高并按 HTTP 最新块重试：${err.message}`);
               const healedLatest = await this.readFreshLatestBlockNumber(liveRpc, 0);
               if (healedLatest > 0) {
+                if (this.lastVerifiedHttpBlock && this.lastVerifiedHttpBlock.blockNumber - healedLatest > MAX_RPC_HEAD_JUMP_BLOCKS) {
+                  this.syncHealedWatermark(healedLatest, this.now());
+                } else if (this.onchainStatus && this.onchainStatus.blockNumber - healedLatest > MAX_RPC_HEAD_JUMP_BLOCKS) {
+                  this.syncHealedWatermark(healedLatest, this.now());
+                }
                 initialTargetBlock = healedLatest + 1;
                 deadlineBlock = BigInt(initialTargetBlock + deadlineOffset - 1);
                 plan = await buildDeLoopPlan(deadlineBlock);
@@ -7224,6 +7355,7 @@ export class ApyxFlashLoopEngine {
   }
 
   private clearBundleNullCounter(txId: string): void {
+    this.lastFarDeadlineAlertAt.delete(txId);
     try {
       this.store.setMeta(`bundle_null:${txId}`, null);
     } catch {
@@ -9957,7 +10089,12 @@ export class ApyxFlashLoopEngine {
           throw error;
         }
         if (validated.rpcUrls.join('\0') !== prevRpcUrlsKey) {
-          this.cachedFailoverRpc = null;
+          const wasRunning = this.status === 'running';
+          this.stopBlockWatcher();
+          this.resetBlockHeightState(true);
+          if (wasRunning) {
+            this.startBlockWatcher();
+          }
         }
         if (this.status === 'running' || this.status === 'paused') {
           if (this.mode === 'live' && !validated.enableBinanceHedge) {
@@ -11046,8 +11183,9 @@ export class ApyxFlashLoopEngine {
       writeFlashLoopWallet(this.dataDir, nextWallet);
       this.wallet = nextWallet;
       this.walletEpoch++;
-      // P2-1：切换 RPC / WS 节点时清空旧块高、故障转移冷却态与高水位，防止旧端点或异常块号滞留
-      this.resetBlockHeightState();
+      // P2-1 / L089：先停旧 WS watcher 再清空块高/高水位/旧链上状态，防止刷新 await 期间旧 WS 帧把污染块高写回
+      this.stopBlockWatcher();
+      this.resetBlockHeightState(true);
       await this.refreshWalletOnchainState(this.ioStopCtrl.signal, true);
       if (this.status === 'running') {
         this.startBlockWatcher();

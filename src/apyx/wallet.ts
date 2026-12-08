@@ -987,6 +987,7 @@ export function createFailoverEthMainnetRpc(
     poisonResetStaleMs?: number;
     headCompareIntervalMs?: number;
     probePeerHeads?: boolean;
+    onWatermarkHealed?: (newHeight: number, observedAtMs: number) => void;
     now?: () => number;
     createClient?: (url: string) => RpcClient;
   } = {},
@@ -1048,8 +1049,16 @@ export function createFailoverEthMainnetRpc(
     }
     if (blockNumber > headState.highestBlock) {
       const delta = blockNumber - headState.highestBlock;
-      if (sourceUrl) {
-        if (delta <= maxHeadJumpBlocks && headState.highestSourceUrl && headState.highestSourceUrl !== sourceUrl) {
+      if (delta > maxBlockLag) {
+        corroborated.clear();
+        for (const [url, rec] of headState.endpointHeights.entries()) {
+          if (observedAt - rec.observedAt <= 30_000 && Math.abs(blockNumber - rec.blockNumber) <= maxBlockLag) {
+            corroborated.add(url);
+          }
+        }
+        if (sourceUrl) corroborated.add(sourceUrl);
+      } else if (sourceUrl) {
+        if (headState.highestSourceUrl && headState.highestSourceUrl !== sourceUrl) {
           corroborated.add(headState.highestSourceUrl);
         }
         corroborated.add(sourceUrl);
@@ -1163,6 +1172,7 @@ export function createFailoverEthMainnetRpc(
       headState.highestSourceUrl = ep.url;
       headState.corroboratedUrls = new Set(agreeing.map(a => a.url));
       headState.singleNodeRecoveryCandidate = null;
+      try { options.onWatermarkHealed?.(healedHeight, nowMs); } catch { /* ignore */ }
       return true;
     }
 
@@ -1182,6 +1192,7 @@ export function createFailoverEthMainnetRpc(
         headState.highestSourceUrl = ep.url;
         headState.corroboratedUrls = new Set([ep.url]);
         headState.singleNodeRecoveryCandidate = null;
+        try { options.onWatermarkHealed?.(head.blockNumber, nowMs); } catch { /* ignore */ }
         return true;
       }
       headState.singleNodeRecoveryCandidate = {
@@ -1214,15 +1225,23 @@ export function createFailoverEthMainnetRpc(
       hasFreshTs: head.blockTimestampMs !== null,
     });
     await maybeProbePeerHeads(ep.url, head.blockNumber, head.blockTimestampMs !== null);
+    const postProbeNow = nowFn();
+    const postProbeCeiling = maxAllowedBlockAt(postProbeNow);
+    if (postProbeCeiling !== null && head.blockNumber > postProbeCeiling) {
+      headState.endpointHeights.delete(ep.url);
+      return new RpcTransportError(
+        `节点 ${ep.label} 区块高度相对同伴节点共识异常偏高（#${head.blockNumber} > 允许上限 #${postProbeCeiling}，基准 #${headState.highestBlock}）`,
+      );
+    }
     if (headState.highestBlock > 0 && head.blockNumber + maxBlockLag < headState.highestBlock) {
-      if (tryHealSingleSourcePoisonedWatermark(ep, head, nowFn())) {
+      if (tryHealSingleSourcePoisonedWatermark(ep, head, postProbeNow)) {
         return null;
       }
       return new RpcTransportError(
         `节点 ${ep.label} 区块高度滞后（#${head.blockNumber} < 最高观测 #${headState.highestBlock}，落后 ${headState.highestBlock - head.blockNumber} 块）`,
       );
     }
-    recordHighWatermark(head.blockNumber, ep.url, nowFn());
+    recordHighWatermark(head.blockNumber, ep.url, postProbeNow);
     return null;
   }
 

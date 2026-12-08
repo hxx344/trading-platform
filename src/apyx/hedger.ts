@@ -1059,7 +1059,12 @@ export class ApyxStrcHedger {
       });
       const updatedTarget = cmp(computed.qty, pos.targetStrcQty) > 0 ? computed.qty : pos.targetStrcQty;
       if (updatedTarget !== pos.targetStrcQty) {
-        this.store.updatePosition({ ...pos, targetStrcQty: updatedTarget, updatedAt: this.now() });
+        try {
+          this.store.updatePosition({ ...pos, targetStrcQty: updatedTarget, updatedAt: this.now() });
+        } catch (dbErr) {
+          const reason = this.handleDbWriteFailure(`pos:${positionId}`, `更新目标对冲量(${updatedTarget})`, dbErr);
+          return { ok: false, filledQty: '0', avgPrice: null, remainingQty: '0', attentionReason: reason };
+        }
       }
       const hedgeGap = sub(updatedTarget, pos.hedgedStrcQty);
       desiredQty = cmp(hedgeGap, '0') > 0 ? floorToStep(hedgeGap, rules.qtyStep) : '0';
@@ -1660,10 +1665,7 @@ export class ApyxStrcHedger {
                 error: '交易所返回非终态回执，进入查证',
               }, ackAt);
             } catch (dbErr) {
-              const reason = `Binance 非终态回执（${clientOrderId}）落库失败，立即停机防重复发单：${sanitizeExecError(dbErr)}`;
-              this.log(reason);
-              this.onHaltNeeded?.(reason);
-              this.onAlert?.('apyx-fault', `【Apyx 数据库写失败】${reason}`);
+              const reason = this.handleDbWriteFailure(clientOrderId, '非终态回执', dbErr);
               return { ok: false, filledQty: totalFilled, avgPrice: totalAvg, remainingQty: remaining, attentionReason: reason };
             }
             const recov = await this.reconcileUnknownHedge(saved.hedge, orderReq, positionId, signal, false, true);
@@ -1703,10 +1705,7 @@ export class ApyxStrcHedger {
               error: null,
             }, ackAt);
           } catch (dbErr) {
-            const reason = `Binance 成交回执（${clientOrderId}，filled=${filled}）落库失败，立即停机防重复对冲：${sanitizeExecError(dbErr)}`;
-            this.log(reason);
-            this.onHaltNeeded?.(reason);
-            this.onAlert?.('apyx-fault', `【Apyx 数据库写失败】${reason}`);
+            const reason = this.handleDbWriteFailure(clientOrderId, `成交回执(filled=${filled})`, dbErr);
             return { ok: false, filledQty: totalFilled, avgPrice: totalAvg, remainingQty: remaining, attentionReason: reason };
           }
 
@@ -1927,6 +1926,21 @@ export class ApyxStrcHedger {
             }, t);
           } catch (dbErr) {
             const reason = this.handleDbWriteFailure(current.clientOrderId, `核查非终态回报(filled=${filled})`, dbErr);
+            if (current.orderType === 'LIMIT_GTX' && typeof this.binance.cancel === 'function') {
+              const cancelCtrl = new AbortController();
+              const cancelTimer = setTimeout(() => cancelCtrl.abort(new DOMException('GTX 核查落库失败尽责撤单超时', 'TimeoutError')), 3_000);
+              cancelTimer.unref?.();
+              try {
+                await this.binance.cancel(this.binding, orderReq, {
+                  signal: cancelCtrl.signal,
+                  remoteId: report.remoteId ?? current.remoteId,
+                  expectedAssetClass: 'equity',
+                  beforeSend: () => {},
+                });
+              } catch { /* 尽责撤单失败已停机告警 */ } finally {
+                clearTimeout(cancelTimer);
+              }
+            }
             return { settled: false, hedge: current, reason };
           }
           current = partialSaved.hedge;

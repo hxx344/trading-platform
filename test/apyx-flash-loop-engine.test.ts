@@ -12818,44 +12818,113 @@ test('审计 P2 & P3：Morpho Repay 解析器真实日志字节、WS 链 ID 拒�
         (10_000_000_000_000_000n - exactRepaidShares).toString(),
         'deloop 确认在链上仓位读数不新鲜时须采用 Morpho Repay 日志精确 shares 扣减',
       );
-
-      // 4b) 紧急降杠杆遇 deadline_block_too_far 自动清高水位重算重试，普通平仓遇此异常直接拒绝并告警
-      (eng as unknown as { lastBlockNumber: number | null }).lastBlockNumber = 26_572_800;
-      const runDeLoop = (emergencyFee: boolean) => (eng as unknown as {
-        executeDeLoopInternal(p: {
-          blockNumber: number;
-          positionId: string | null;
-          closeAll: boolean;
-          routerPreference: 'auto';
-          signal: AbortSignal;
-          reason: string;
-          throwOnError: boolean;
-          manual?: boolean;
-          urgent?: boolean;
-          emergencyFee?: boolean;
-        }): Promise<FlashLoopTxRecord | null>;
-      }).executeDeLoopInternal({
-        blockNumber: 26_572_500,
-        positionId: deloopPosId,
-        closeAll: false,
-        routerPreference: 'auto',
-        signal: new AbortController().signal,
-        reason: emergencyFee ? 'audit-emergency-deloop-heal' : 'audit-normal-deloop-reject',
-        throwOnError: true,
-        manual: true,
-        urgent: true,
-        emergencyFee,
-      });
-      await assert.rejects(
-        () => runDeLoop(false),
-        (err: unknown) => (err as { code?: string }).code === 'deadline_block_too_far',
-        '普通平仓在缓存块高被污染虚高时须拒绝 deadline_block_too_far',
+      // [B-P3-1] 大写 marketId 入参同样精确解析
+      assert.deepEqual(
+        parseReceiptMorphoRepayEvent(fakeReceipt.logs, VAULT_ADDR, MOCK_MARKET_ID.toUpperCase()),
+        { assets: exactRepaidAssets, shares: exactRepaidShares },
       );
-      assert.ok(alerts.some(a => a.text.includes('【Apyx 循环贷截止块异常】')), '普通平仓命中 deadline_block_too_far 须告警');
-      const healedTx = await runDeLoop(true);
-      assert.ok(healedTx && healedTx.deadlineBlock !== null, '紧急降杠杆遇 deadline_block_too_far 必须自动清空污染高水位并按实时 HTTP 块重算成功投递');
-      assert.ok(healedTx!.deadlineBlock! <= 26_572_510, `自愈后的截止块须回归实时块附近，实得 ${healedTx!.deadlineBlock}`);
-      assert.equal(eng.stateView().lastBlockNumber, 26_572_500, '紧急自愈路径须清除被污染的 26572800 并回归真实 HTTP 块高');
+      // [B-P2-2] lastBlockHead 携带真实 BigInt baseFeePerGasWei 时 JSON.stringify(stateView()) 不抛异常
+      (eng as unknown as {
+        lastBlockHead: { number: number; hash: string; parentHash: string; timestamp: number; baseFeePerGasWei: bigint } | null;
+      }).lastBlockHead = {
+        number: 26_572_505,
+        hash: '0x' + '55'.repeat(32),
+        parentHash: '0x' + '54'.repeat(32),
+        timestamp: nowMs,
+        baseFeePerGasWei: 15_000_000_000n,
+      };
+      assert.doesNotThrow(() => JSON.stringify(eng.stateView()), 'stateView() 序列化 BigInt baseFeePerGasWei 不得抛错');
+
+      // [B-P1-2] readFreshLatestBlockNumber 遇到过期时间戳区块头须拒绝并返回 fallback，禁止回退无时间戳 eth_blockNumber
+      const staleHeadRpc: RpcClient = {
+        async request() { throw new Error('unused'); },
+        async batch(calls) {
+          return calls.map(c => {
+            if (c.method === 'eth_getBlockByNumber') {
+              return { ok: true as const, result: { number: '0x' + (26_572_600).toString(16), timestamp: '0x' + (Math.floor(nowMs / 1000) - 600).toString(16) } };
+            }
+            if (c.method === 'eth_blockNumber') {
+              return { ok: true as const, result: '0x' + (26_572_600).toString(16) };
+            }
+            return { ok: false as const, error: new RpcError(-32601, 'unused', null) };
+          });
+        },
+      };
+      const staleReadRes = await (eng as unknown as {
+        readFreshLatestBlockNumber(rpc: RpcClient, fallback: number): Promise<number>;
+      }).readFreshLatestBlockNumber(staleHeadRpc, 0);
+      assert.equal(staleReadRes, 0, '[B-P1-2] eth_getBlockByNumber 时间戳过期时禁止 fallthrough 到 eth_blockNumber');
+
+      // 4b) [B-P1-4] 常规自动平仓遇 deadline_block_too_far 拒绝、告警并清理脏缓存；休市/急迫/人工与紧急降杠杆自动清缓存并按 HTTP 实时块重试成功
+      const engInternals = eng as unknown as {
+        status: string;
+        mode: string;
+        controlEpoch: number;
+        sessionId: string | null;
+        lastBlockNumber: number | null;
+      };
+      const prevEngStatus = engInternals.status;
+      const prevEngMode = engInternals.mode;
+      engInternals.status = 'running';
+      engInternals.mode = 'live';
+      try {
+        engInternals.lastBlockNumber = 26_572_800;
+        const runDeLoop = (opts: { manual: boolean; urgent: boolean; emergencyFee: boolean }) => (eng as unknown as {
+          executeDeLoopInternal(p: {
+            blockNumber: number;
+            positionId: string | null;
+            closeAll: boolean;
+            routerPreference: 'auto';
+            signal: AbortSignal;
+            reason: string;
+            throwOnError: boolean;
+            manual?: boolean;
+            urgent?: boolean;
+            emergencyFee?: boolean;
+            expectedEpoch?: number;
+            expectedSessionId?: string | null;
+          }): Promise<FlashLoopTxRecord | null>;
+        }).executeDeLoopInternal({
+          blockNumber: 26_572_500,
+          positionId: deloopPosId,
+          closeAll: false,
+          routerPreference: 'auto',
+          signal: new AbortController().signal,
+          reason: opts.emergencyFee ? 'audit-emergency-deloop-heal' : opts.urgent ? 'audit-urgent-deloop-heal' : 'audit-normal-deloop-reject',
+          throwOnError: true,
+          manual: opts.manual,
+          urgent: opts.urgent,
+          emergencyFee: opts.emergencyFee,
+          expectedEpoch: engInternals.controlEpoch,
+          expectedSessionId: engInternals.sessionId,
+        });
+        await assert.rejects(
+          () => runDeLoop({ manual: false, urgent: false, emergencyFee: false }),
+          (err: unknown) => (err as { code?: string }).code === 'deadline_block_too_far',
+          '常规自动平仓在缓存块高被污染虚高时须拒绝 deadline_block_too_far',
+        );
+        assert.ok(alerts.some(a => a.text.includes('【Apyx 循环贷截止块异常】')), '命中 deadline_block_too_far 须告警');
+        assert.equal(engInternals.lastBlockNumber, null, '[B-P1-4] 常规平仓遇 deadline_block_too_far 后也须清理污染的内部 lastBlockNumber 缓存');
+        assert.equal(eng.stateView().lastBlockNumber, 26_572_500, '[B-P1-4] 清理污染缓存后 stateView().lastBlockNumber 须回落到健康快照高度');
+
+        // 休市前急迫降杠杆（urgent=true, emergencyFee=false）同样自动清缓存自愈并成功投递
+        engInternals.lastBlockNumber = 26_572_800;
+        const urgentHealedTx = await runDeLoop({ manual: false, urgent: true, emergencyFee: false });
+        assert.ok(urgentHealedTx && urgentHealedTx.deadlineBlock !== null, '[B-P1-4] 休市/急迫降杠杆遇 deadline_block_too_far 须自动自愈成功投递');
+        assert.ok(urgentHealedTx!.deadlineBlock! <= 26_572_510, `休市自愈截止块须回归实时块附近，实得 ${urgentHealedTx!.deadlineBlock}`);
+        assert.equal(eng.stateView().lastBlockNumber, 26_572_500);
+        eng.store.updateTx({ ...eng.store.getTx(urgentHealedTx!.id)!, status: 'dropped', updatedAt: nowMs });
+
+        // 紧急降杠杆（emergencyFee=true）同样自愈成功
+        engInternals.lastBlockNumber = 26_572_800;
+        const healedTx = await runDeLoop({ manual: true, urgent: true, emergencyFee: true });
+        assert.ok(healedTx && healedTx.deadlineBlock !== null, '紧急降杠杆遇 deadline_block_too_far 必须自动清空污染高水位并按实时 HTTP 块重算成功投递');
+        assert.ok(healedTx!.deadlineBlock! <= 26_572_510, `自愈后的截止块须回归实时块附近，实得 ${healedTx!.deadlineBlock}`);
+        assert.equal(eng.stateView().lastBlockNumber, 26_572_500, '紧急自愈路径须清除被污染的 26572800 并回归真实 HTTP 块高');
+      } finally {
+        engInternals.status = prevEngStatus;
+        engInternals.mode = prevEngMode;
+      }
     } finally {
       FakeWebSocket.chainIdReply = '0x1';
       await eng.drain();
@@ -12978,8 +13047,252 @@ test('审计 P2 & P3：Morpho Repay 解析器真实日志字节、WS 链 ID 拒�
       });
       assert.ok(halts.length > haltsBeforeEsc);
       assert.ok(alerts.slice(alertsBeforeEsc).some(a => a.text.includes('【Apyx 循环贷数据库写失败】')));
+
+      // 5b) R3 回归 [B-P0-1 / B-P0-2]：静置 LIMIT_GTX 挂单写库失败尽责撤单（runLeg 与 reconcileUnknownHedge）+ updatePosition(targetHedgeQty) 与 observe/缺仓恢复写库失败停机告警
+      const origUpdatePos = store.updatePosition.bind(store);
+      const origUpdateHedge = store.updateHedge.bind(store);
+      store.tx = <T>(fn: () => T): T => fn();
+      // 先结清前序测试遗留的 unknown 委托，避免 verifyBeforeSend 拦截新单发送
+      const prevUnk = store.getHedge('fl-unk-dbfail-1');
+      if (prevUnk) store.updateHedge({ ...prevUnk, status: 'canceled', ackAt: nowMs });
+      let gtxRunLegCancelCalled = false;
+      let gtxReconcileCancelCalled = false;
+      const gtxFailConn: VenueConnector = {
+        ...baseConn,
+        capabilities: { ...baseConn.capabilities, postOnly: true, cancelable: true },
+        async place(_binding, req, opts) {
+          opts?.beforeSend?.();
+          return {
+            clientOrderId: req.clientOrderId,
+            remoteId: 'fl-gtx-rem-1',
+            symbol: req.symbol,
+            side: req.side,
+            quantity: req.quantity,
+            status: 'new',
+            terminal: false,
+            filledQuantity: '0',
+            averagePrice: null,
+            updatedAt: nowMs,
+          };
+        },
+        async query(_binding, req) {
+          return {
+            clientOrderId: req.clientOrderId,
+            remoteId: 'fl-gtx-rec-rem-1',
+            symbol: req.symbol,
+            side: req.side,
+            quantity: req.quantity,
+            status: 'new',
+            terminal: false,
+            filledQuantity: '0',
+            averagePrice: null,
+            updatedAt: nowMs,
+          };
+        },
+        async cancel(_binding, req, opts) {
+          if (opts?.remoteId === 'fl-gtx-rem-1') gtxRunLegCancelCalled = true;
+          if (opts?.remoteId === 'fl-gtx-rec-rem-1') gtxReconcileCancelCalled = true;
+          return {
+            clientOrderId: req.clientOrderId,
+            remoteId: opts?.remoteId ?? 'fl-gtx-canceled',
+            symbol: req.symbol,
+            side: req.side,
+            quantity: req.quantity,
+            status: 'canceled',
+            terminal: true,
+            filledQuantity: '0',
+            averagePrice: null,
+            updatedAt: nowMs,
+          };
+        },
+      };
+      const hedgerGtx = new FlashLoopStrcHedger({
+        store,
+        binance: gtxFailConn,
+        binanceBinding: BINANCE_BINDING,
+        now: () => nowMs,
+        sleep: async ms => { nowMs += ms; },
+        onHaltNeeded: reason => halts.push(reason),
+        onAlert: (category, text) => alerts.push({ category, text }),
+        log: () => undefined,
+      });
+      // (a) runLeg 静置 LIMIT_GTX 写库失败 -> 必须尽责撤单 + 停机告警
+      binState.shortQty = '10';
+      store.updatePosition({ ...store.getPosition('pos-fl-dbfail')!, status: 'unwinding', hedgeQty: '10', updatedAt: nowMs });
+      const gtxUnwindRes = await hedgerGtx.unwindShort('pos-fl-dbfail', '10', DEFAULT_FLASH_LOOP_CONFIG, new AbortController().signal, 100, false);
+      assert.equal(gtxUnwindRes.ok, false);
+      assert.equal(gtxRunLegCancelCalled, true, '[B-P0-1] FlashLoop runLeg 静置 LIMIT_GTX 落库失败必须尽责撤单防盘口裸挂');
+
+      // (b) reconcileUnknownHedge 查到非终态 LIMIT_GTX 写库失败 -> 必须尽责撤单 + 停机告警
+      for (const h of store.listUnsettledHedges().filter(x => x.positionId === 'pos-fl-dbfail')) {
+        store.updateHedge({ ...h, status: 'canceled', ackAt: nowMs });
+      }
+      store.insertHedge({
+        clientOrderId: 'fl-gtx-unk-rec-1',
+        binanceAccountKey: BINANCE_ACCOUNT_KEY,
+        positionId: 'pos-fl-dbfail',
+        mode: 'live',
+        role: 'unwind',
+        attempt: 1,
+        symbol: 'STRCUSDT',
+        side: 'buy',
+        positionSide: 'short',
+        reduceOnly: true,
+        orderType: 'LIMIT_GTX',
+        limitPrice: '100',
+        qty: '10',
+        filledQty: '0',
+        avgPrice: null,
+        feeUsd: null,
+        status: 'unknown',
+        remoteId: null,
+        sentAt: nowMs - 10_000,
+        ackAt: null,
+        error: 'gtx timeout',
+      });
+      await hedgerGtx.recoverUnsettledHedges(new AbortController().signal, 'pos-fl-dbfail');
+      assert.equal(gtxReconcileCancelCalled, true, '[B-P0-1] FlashLoop reconcileUnknownHedge 非终态 LIMIT_GTX 落库失败必须尽责撤单');
+
+      // (c) [B-P0-2] 开仓对冲前 updatePosition(targetHedgeQty) 写库失败 -> 立即停机告警并返回 ok=false，绝不裸抛
+      binState.shortQty = '0';
+      store.updatePosition({ ...store.getPosition('pos-fl-dbfail')!, status: 'hedging', targetHedgeQty: '0', hedgeQty: '0', updatedAt: nowMs });
+      store.updatePosition = () => { throw new Error('SQLITE_FULL: targetHedgeQty write failed'); };
+      const haltsBeforeUpd = halts.length;
+      const alertsBeforeUpd = alerts.length;
+      const updFailRes = await hedgerGtx.hedgePosition('pos-fl-dbfail', DEFAULT_FLASH_LOOP_CONFIG, new AbortController().signal, 100);
+      store.updatePosition = origUpdatePos;
+      assert.equal(updFailRes.ok, false, '[B-P0-2] updatePosition 写库失败须返回 ok=false 不得裸抛导致裸仓');
+      assert.ok(halts.length > haltsBeforeUpd, '[B-P0-2] updatePosition 写库失败须触发 security 停机');
+      assert.ok(alerts.slice(alertsBeforeUpd).some(a => a.text.includes('【Apyx 循环贷数据库写失败】')));
+
+      // (d) [B-P0-2] recoverUnsettledHedges 中 observe/缺仓 updateHedge 写库失败不中断后续恢复，且触发停机告警
+      store.insertHedge({
+        clientOrderId: 'fl-obs-dbfail-1',
+        binanceAccountKey: null,
+        positionId: 'pos-obs-missing',
+        mode: 'observe',
+        role: 'hedge',
+        attempt: 1,
+        symbol: 'STRCUSDT',
+        side: 'sell',
+        positionSide: 'short',
+        reduceOnly: false,
+        orderType: 'LIMIT_IOC',
+        limitPrice: '100',
+        qty: '1',
+        filledQty: '0',
+        avgPrice: null,
+        feeUsd: null,
+        status: 'unknown',
+        remoteId: null,
+        sentAt: nowMs - 5_000,
+        ackAt: null,
+        error: null,
+      });
+      store.updateHedge = () => { throw new Error('SQLITE_FULL: observe updateHedge failed'); };
+      const haltsBeforeRecUpd = halts.length;
+      const obsRecRes = await hedgerGtx.recoverUnsettledHedges(new AbortController().signal, 'pos-obs-missing');
+      store.updateHedge = origUpdateHedge;
+      assert.ok(obsRecRes.attentionIds.includes('pos-obs-missing'));
+      assert.ok(halts.length > haltsBeforeRecUpd, '[B-P0-2] observe updateHedge 写库失败须停机告警');
     } finally {
       store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // 6) R3 回归 [B-P0-3]：引擎集成态下单源冷启动毒化 -> 多节点共识自愈同步下调 vaultSeenHeight / lastVerifiedHttpBlock / lastBlockNumber，后续读取与 createExecutionRpc 均零报错
+  {
+    const dir = tempDir('apyx-fl-engine-heal-');
+    let nowMs = 1_809_000_000_000;
+    const chainA = defaultMockChain({
+      blockNumber: 26_580_000,
+      blockTimestampSec: Math.floor(nowMs / 1000) - 2,
+    });
+    const chainB = defaultMockChain({
+      blockNumber: 26_572_500,
+      blockTimestampSec: Math.floor(nowMs / 1000) - 2,
+    });
+    const chainC = defaultMockChain({
+      blockNumber: 26_572_501,
+      blockTimestampSec: Math.floor(nowMs / 1000) - 2,
+    });
+    let rogueAFails = false;
+    const rpcByUrl = (url: string): RpcClient => {
+      if (url.includes('rogue-a')) {
+        const base = makeFakeRpc(chainA);
+        return {
+          async request(m, p) {
+            if (rogueAFails) throw new Error('rogue-a down');
+            return base.request(m, p);
+          },
+          async batch(c) {
+            if (rogueAFails) throw new Error('rogue-a down');
+            return base.batch(c);
+          },
+        };
+      }
+      return makeFakeRpc(url.includes('good-b') ? chainB : chainC);
+    };
+    const snapHeal = makeSnapshot({
+      now: nowMs,
+      blockNumber: 26_572_500,
+      cappedCr: 0.99,
+      apxBuy: 0.98,
+      apxSell: 0.975,
+      morphoLiquidityUsdc: 200_000,
+      morphoUtilization: 0.3,
+      morphoBorrowApy: 0.1,
+    });
+    const engHeal = new ApyxFlashLoopEngine({
+      dataDir: dir,
+      getMonitorSnapshot: () => snapHeal,
+      createRpcClient: url => rpcByUrl(url),
+      now: () => nowMs,
+      sleep: async () => undefined,
+      log: () => undefined,
+    });
+    try {
+      await engHeal.setupWallet({
+        ...BASE_WALLET,
+        rpcUrl: 'https://rogue-a.rpc.test',
+        rpcUrls: ['https://rogue-a.rpc.test', 'https://good-b.rpc.test', 'https://good-c.rpc.test'],
+      });
+      // 冷启动首拍命中 rogueA（26_580_000）写入 vaultSeenHeight / lastVerifiedHttpBlock / lastBlockNumber
+      const firstOk = await (engHeal as unknown as {
+        refreshWalletOnchainState(s: AbortSignal, force?: boolean): Promise<boolean>;
+      }).refreshWalletOnchainState(new AbortController().signal, true);
+      assert.equal(firstOk, true);
+      assert.equal(engHeal.stateView().wallet.onchain?.blockNumber, 26_580_000);
+
+      // rogueA 故障，切到健康节点 goodB(26_572_500) + goodC(26_572_501) -> 2 节点共识自愈并同步下调引擎全部水位，当拍即恢复健康无错误
+      rogueAFails = true;
+      nowMs += 5_000;
+      chainB.blockTimestampSec = Math.floor(nowMs / 1000) - 2;
+      chainC.blockTimestampSec = Math.floor(nowMs / 1000) - 2;
+      const healedOk = await (engHeal as unknown as {
+        refreshWalletOnchainState(s: AbortSignal, force?: boolean): Promise<boolean>;
+      }).refreshWalletOnchainState(new AbortController().signal, true);
+      assert.equal(healedOk, true, '[B-P0-3] 引擎集成态下 2 节点共识自愈必须当拍生效，不得被 vaultSeenHeight 反杀');
+      assert.equal(engHeal.stateView().wallet.lastError, null);
+      assert.equal(engHeal.stateView().wallet.onchain?.error, null);
+      assert.equal(engHeal.stateView().wallet.onchain?.blockNumber, 26_572_501);
+      assert.equal(engHeal.stateView().lastBlockNumber, 26_572_501);
+
+      // 下一拍再次调用 createExecutionRpc + refreshWalletOnchainState，绝不被旧 lastVerifiedHttpBlock 复毒锁死
+      nowMs += 12_000;
+      chainB.blockNumber = 26_572_502;
+      chainB.blockTimestampSec = Math.floor(nowMs / 1000) - 2;
+      chainC.blockNumber = 26_572_502;
+      chainC.blockTimestampSec = Math.floor(nowMs / 1000) - 2;
+      const nextOk = await (engHeal as unknown as {
+        refreshWalletOnchainState(s: AbortSignal, force?: boolean): Promise<boolean>;
+      }).refreshWalletOnchainState(new AbortController().signal, true);
+      assert.equal(nextOk, true, '[B-P0-3] 自愈后下一拍不得被 createExecutionRpc 复毒永久锁死');
+      assert.equal(engHeal.stateView().wallet.onchain?.blockNumber, 26_572_502);
+      assert.equal(engHeal.stateView().wallet.lastError, null);
+    } finally {
+      await engHeal.drain();
       rmSync(dir, { recursive: true, force: true });
     }
   }

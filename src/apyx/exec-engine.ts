@@ -967,6 +967,14 @@ export class ApyxExecEngine {
 
   private rpcForWallet(wallet: ApyxWalletFile | null, signal: AbortSignal): RpcClient {
     const urls = resolveWalletRpcUrls(wallet);
+    const onWatermarkHealed = (newHeight: number, observedAtMs: number): void => {
+      if (wallet?.mode !== 'vault') return;
+      const prev = this.getVaultReadHistory(wallet);
+      if (prev && prev.height - newHeight > MAX_RPC_HEAD_JUMP_BLOCKS) {
+        this.setVaultReadHistory(wallet, { height: newHeight, observedAtMs, budget: null });
+        this.log(`主网多 RPC 高水位自愈至 #${newHeight}，已同步下调金库已核实高度基线（原 #${prev.height}）`);
+      }
+    };
     if (this.customCreateRpcClient) {
       if (urls.length <= 1 || !wallet?.rpcUrls?.length) {
         return this.customCreateRpcClient(urls[0]!, signal);
@@ -975,6 +983,7 @@ export class ApyxExecEngine {
       return createFailoverEthMainnetRpc(urls, {
         signal,
         cooldowns: this.rpcCooldowns,
+        onWatermarkHealed,
         now: this.now,
         createClient: url => createClient(url, signal),
       });
@@ -983,6 +992,7 @@ export class ApyxExecEngine {
       fetchImpl: this.fetchImpl,
       signal,
       cooldowns: this.rpcCooldowns,
+      onWatermarkHealed,
       now: this.now,
     });
   }
@@ -2099,14 +2109,17 @@ export class ApyxExecEngine {
       const rpc = this.rpcForWallet(parsed.wallet, this.ioStopCtrl.signal);
       let preOnchainWallet: ApyxOnchainWalletState | null = null;
       let preOnchainVault: ApyxOnchainVaultState | null = null;
+      let preHeadCurrent = false;
       let preOnchainError: string | null = null;
       try {
         if (parsed.wallet.mode === 'vault') {
-          const res = await this.readBoundVault(rpc, parsed.wallet);
+          const res = await this.readBoundVault(rpc, parsed.wallet, false);
           preOnchainWallet = res.onchain;
           preOnchainVault = res.vault;
+          preHeadCurrent = res.headCurrent;
         } else {
           preOnchainWallet = await readOnchainWalletState(rpc, parsed.operatorAddress, this.now);
+          preHeadCurrent = true;
         }
       } catch (error) {
         preOnchainError = sanitizeExecError(error);
@@ -2127,6 +2140,16 @@ export class ApyxExecEngine {
       }
 
       writeApyxWallet(this.dataDir, parsed.wallet);
+      if (parsed.wallet.mode === 'vault' && preOnchainWallet && preOnchainVault && preHeadCurrent) {
+        const usable = !preOnchainVault.error
+          && preOnchainVault.paused === false
+          && !vaultIdentityError(preOnchainVault, walletExpectedOwner(parsed.wallet));
+        this.setVaultReadHistory(parsed.wallet, {
+          height: preOnchainWallet.blockNumber,
+          observedAtMs: this.now(),
+          budget: usable ? preOnchainWallet : null,
+        });
+      }
       this.walletEpoch++;
       this.wallet = parsed.wallet;
       this.clearLiveAutoResumeIfAny();
@@ -2423,7 +2446,7 @@ export class ApyxExecEngine {
     });
   }
 
-  private async readBoundVault(rpc: RpcClient, wallet: ApyxVaultWalletFile) {
+  private async readBoundVault(rpc: RpcClient, wallet: ApyxVaultWalletFile, recordHistory = true) {
     const state = await readOnchainVaultWalletState(
       rpc,
       wallet.vaultAddress,
@@ -2439,16 +2462,20 @@ export class ApyxExecEngine {
       ? prevHistory.height + Math.ceil(Math.max(0, nowMs - prevHistory.observedAtMs) / 12_000) + MAX_RPC_HEAD_JUMP_BLOCKS
       : undefined;
     const currentHead = vaultHeadIsCurrent(state.onchain.blockNumber, state.onchain.blockTimestamp, nowMs, seenHeight, maxHeight);
+    const headBoundsValid = Number.isSafeInteger(state.onchain.blockNumber)
+      && state.onchain.blockNumber >= seenHeight
+      && (maxHeight === undefined || state.onchain.blockNumber <= maxHeight)
+      && state.onchain.blockTimestamp <= nowMs + 30_000;
     if (state.vault.codeVerified && !state.vault.error && !currentHead) {
       state.vault.error = '节点最新区块滞后、超前、异常跳变或低于已核实的金库区块';
     }
-    if (currentHead) {
+    if (recordHistory && currentHead) {
       const usable = !state.vault.error
         && state.vault.paused === false
         && !vaultIdentityError(state.vault, walletExpectedOwner(wallet));
       this.setVaultReadHistory(wallet, { height: state.onchain.blockNumber, observedAtMs: nowMs, budget: usable ? state.onchain : null });
     }
-    return state;
+    return { ...state, headCurrent: currentHead, headBoundsValid };
   }
 
   async ownerCalldata(body: unknown): Promise<VaultOwnerCalldataReply> {
@@ -4874,7 +4901,7 @@ export class ApyxExecEngine {
           if (tx.kind !== 'cancel_kyber_orders' && tx.kind !== 'advance_kyber_nonce') {
             for (const order of this.store.listTrackingCowOrders('live')) {
               if (order.status === 'canceling' && order.walletMode === 'vault' && lower(order.owner) === lower(tx.vaultAddress)) {
-                if (tx.kind !== 'invalidate_orders' || resetUids.has(order.orderUid.toLowerCase())) {
+                if ((tx.kind !== 'invalidate_orders' || resetUids.has(order.orderUid.toLowerCase())) && !this.hasPendingVaultCancelFor(order)) {
                   this.store.updateCowOrder({
                     ...order,
                     cancelRequestedAt: null,
@@ -4940,7 +4967,11 @@ export class ApyxExecEngine {
             for (const order of this.store.listTrackingCowOrders('live')) {
               if (order.status === 'canceling' && order.walletMode === 'vault' && lower(order.owner) === lower(tx.vaultAddress)) {
                 const uidLower = order.orderUid.toLowerCase();
-                if ((tx.kind === 'bump_epoch' || (tx.kind === 'invalidate_orders' && resetUids.has(uidLower))) && !coveredUids.has(uidLower)) {
+                if (
+                  (tx.kind === 'bump_epoch' || tx.kind === 'emergency_pause' || (tx.kind === 'invalidate_orders' && resetUids.has(uidLower)))
+                  && !coveredUids.has(uidLower)
+                  && !this.hasPendingVaultCancelFor(order)
+                ) {
                   this.store.updateCowOrder({
                     ...order,
                     cancelRequestedAt: null,
@@ -4976,7 +5007,10 @@ export class ApyxExecEngine {
 
         for (const order of this.store.listTrackingCowOrders('live')) {
           if (order.status === 'canceling' && order.walletMode === 'vault' && lower(order.owner) === lower(tx.vaultAddress)) {
-            if (tx.kind === 'bump_epoch' || tx.kind === 'emergency_pause' || (tx.kind === 'invalidate_orders' && resetUids.has(order.orderUid.toLowerCase()))) {
+            if (
+              (tx.kind === 'bump_epoch' || tx.kind === 'emergency_pause' || (tx.kind === 'invalidate_orders' && resetUids.has(order.orderUid.toLowerCase())))
+              && !this.hasPendingVaultCancelFor(order)
+            ) {
               this.store.updateCowOrder({
                 ...order,
                 cancelRequestedAt: null,
@@ -5031,12 +5065,12 @@ export class ApyxExecEngine {
     try {
       const state = walletSnap.mode === 'vault'
         ? await this.readBoundVault(rpc, walletSnap)
-        : { onchain: await readOnchainWalletState(rpc, opAddr, this.now), vault: null };
+        : { onchain: await readOnchainWalletState(rpc, opAddr, this.now), vault: null, headCurrent: true, headBoundsValid: true };
       if (epoch !== this.walletEpoch || seq <= this.walletPollAppliedSeq || this.closed || this.ioStopCtrl.signal.aborted || signal.aborted) {
         return null;
       }
-      if (walletSnap.mode === 'vault' && state.onchain.blockNumber < (this.getVaultReadHistory(walletSnap)?.height ?? 0)) {
-        throw new ContractError(502, 'rpc_stale', '本次金库状态低于已核实的区块高度');
+      if (walletSnap.mode === 'vault' && !state.headBoundsValid) {
+        throw new ContractError(502, 'rpc_stale', state.vault?.error ?? '本次金库状态区块超前、异常跳变或低于已核实的区块高度');
       }
       this.walletPollAppliedSeq = seq;
       this.onchainWallet = state.onchain;
@@ -7830,10 +7864,11 @@ export class ApyxExecEngine {
           }, opKey, stepNowSec);
       } catch (err) {
         const msg = sanitizeExecError(err);
-        this.log(`CoW ${baseAsset} 第 ${idx + 1} 档签名失败（已跳过本档，不影响其他档位与 Kyber 通道）：${msg}`);
+        const displayTier = baseAsset === 'apyUSD' ? idx - APY_COW_TIER_INDEX_OFFSET + 1 : idx + 1;
+        this.log(`CoW ${baseAsset} 第 ${displayTier} 档签名失败（已跳过本档，不影响其他档位与 Kyber 通道）：${msg}`);
         if (stepNowMs - this.lastCowSignAlertAt >= 60_000) {
           this.lastCowSignAlertAt = stepNowMs;
-          this.onAlert?.('apyx-fault', `【Apyx CoW 买单签名失败】${baseAsset} 第 ${idx + 1} 档签名被拒（其余档位与 Kyber 照常）：${msg}`);
+          this.onAlert?.('apyx-fault', `【Apyx CoW 买单签名失败】${baseAsset} 第 ${displayTier} 档签名被拒（其余档位与 Kyber 照常）：${msg}`);
         }
         continue;
       }

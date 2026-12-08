@@ -2456,7 +2456,7 @@ function FlashLoopOwnerConsole({
         <div className="apyx-ready-title">
           <CheckCircle2 size={16} aria-hidden="true" />
           <span><strong>金库已就绪：</strong>核验、{effectiveLoanSymbol} 本金、Gas 与路由均已到位（{shortHex(displayVaultAddr, 8, 6)}）</span>
-          {vaultAddrMismatch ? <span className="apyx-pill err">服务端不匹配</span> : !hasPinnedBinding ? <span className="apyx-pill warn">未核对</span> : null}
+          {anyPinnedFieldMismatch ? <span className="apyx-pill err">服务端不匹配</span> : !hasPinnedBinding ? <span className="apyx-pill warn">未核对</span> : null}
         </div>
         <div className="apyx-pill-row">
           <span className={`apyx-pill ${psAllowed ? 'ok' : 'muted'}`}>ParaSwap {psAllowed ? '开' : '关'}</span>

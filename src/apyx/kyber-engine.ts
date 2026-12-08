@@ -391,12 +391,20 @@ export class ApyxKyberChannel {
       if (mode === 'live' || !host.isQuoteContextValid() || signal.aborted) return;
     }
     const latestActiveOrders = host.store.listActiveKyberOrders(mode);
+    const hasPendingGlobalKyberCancel = mode === 'live'
+      && vaultAddr !== null
+      && host.store.listPendingVaultTxs(vaultAddr).some(
+        tx => tx.kind === 'advance_kyber_nonce' || tx.kind === 'emergency_pause',
+      );
     if (
       mode === 'live'
-      && latestActiveOrders.some(
-        o => o.side === 'buy'
-          && o.status === 'canceling'
-          && (nowSec < o.expiredAt || this.hasPendingCancel(host, o)),
+      && (
+        hasPendingGlobalKyberCancel
+        || latestActiveOrders.some(
+          o => o.side === 'buy'
+            && o.status === 'canceling'
+            && (nowSec < o.expiredAt || this.hasPendingCancel(host, o)),
+        )
       )
     ) {
       return;
@@ -1280,6 +1288,26 @@ export class ApyxKyberChannel {
           cancelRequestedAt: cur.cancelRequestedAt,
           error: unkErr,
         });
+      }
+      if (actualAdvanceNonce) {
+        const ownerLower = lower(res.tx?.vaultAddress ?? host.getVaultAddress() ?? '');
+        if (ownerLower) {
+          const targetHashes = new Set(targetOrders.map(o => o.orderHash.toLowerCase()));
+          for (const active of host.store.listActiveKyberOrders('live')) {
+            if (targetHashes.has(active.orderHash.toLowerCase())) continue;
+            if (active.side !== 'buy' || active.walletMode !== 'vault') continue;
+            if (lower(active.vaultAddress ?? active.owner) !== ownerLower) continue;
+            if (active.status === 'open' || active.status === 'partial' || active.status === 'canceling') {
+              host.store.updateKyberOrder({
+                orderHash: active.orderHash,
+                status: 'canceling',
+                updatedAt: unkMs,
+                cancelRequestedAt: active.cancelRequestedAt,
+                error: `${unkErr}（同金库 advanceProtocolNonce 覆盖）`,
+              });
+            }
+          }
+        }
       }
       host.log(`Kyber 链上硬撤单广播结果未知（共 ${targetOrders.length} 笔，保持 canceling 待对账）：${unkDetail}`);
       if (unkMs - this.lastCancelFailAlertAt >= 60_000) {

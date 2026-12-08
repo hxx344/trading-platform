@@ -447,16 +447,18 @@ export function createBlockHeadWatcher(options: BlockHeadWatcherOptions): BlockH
         const receivedAt = now();
         if (typeof res === 'number') {
           if (Number.isSafeInteger(res) && res > 0) {
-            lastHttpAnchor = { blockNumber: res, observedAtMs: receivedAt };
+            // 裸块号不含区块时间戳，不得用当前本地时间覆写已验证 HTTP 锚点（防陈旧快照持续续期误杀主网 WS）
             emitBlock(res, 'http', undefined, receivedAt);
           }
         } else {
-          const tsOk = res.timestamp === null || res.timestamp === undefined
-            || vaultHeadIsCurrent(res.number, res.timestamp, receivedAt, 0);
+          const hasTimestamp = res.timestamp !== null && res.timestamp !== undefined;
+          const tsOk = !hasTimestamp || vaultHeadIsCurrent(res.number, res.timestamp!, receivedAt, 0);
           if (!tsOk) {
             log('warn', `HTTP 兜底轮询区块 #${res.number} 时间戳异常（滞后或超前），已忽略`);
           } else {
-            lastHttpAnchor = { blockNumber: res.number, observedAtMs: receivedAt };
+            if (hasTimestamp) {
+              lastHttpAnchor = { blockNumber: res.number, observedAtMs: receivedAt };
+            }
             emitBlock(res.number, 'http', res, receivedAt);
           }
         }

@@ -1328,7 +1328,16 @@ export function makeDummyWsClass(): { Ctor: WebSocketConstructor; created: numbe
       tracker.created++;
       queueMicrotask(() => this.emit('open', {}));
     }
-    override send(_data: string): void { /* ignore */ }
+    override send(data: string): void {
+      try {
+        const parsed = JSON.parse(data) as { id?: number; method?: string };
+        if (parsed.method === 'eth_chainId' && parsed.id !== undefined) {
+          queueMicrotask(() => this.emit('message', {
+            data: JSON.stringify({ jsonrpc: '2.0', id: parsed.id, result: '0x1' }),
+          }));
+        }
+      } catch { /* ignore */ }
+    }
   }
   return { Ctor: DummyWs as unknown as WebSocketConstructor, get created() { return tracker.created; } };
 }

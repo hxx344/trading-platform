@@ -4498,5 +4498,171 @@ test('审计 P2 & P3：WS 首帧链 ID 校验、块高上限拦截（newHeads/�
       { maxDeadlineOffset: 16 },
     );
     assert.equal(ok.blockNumber, curBlock);
+
+    // R3 回归 [B-P2-1]：eth_estimateGas 因区块推进而 EVM revert(code 3) 时，须优先归类为 409 block_advanced 而非 simulation_reverted
+    const revertAfterDeadlineRpc: RpcClient = {
+      async request() { throw new Error('unused'); },
+      async batch(calls: readonly RpcCall[]): Promise<RpcOutcome[]> {
+        return calls.map(c => {
+          if (c.method === 'eth_chainId') return { ok: true, result: '0x1' };
+          if (c.method === 'eth_getBlockByNumber') return { ok: true, result: { number: '0x' + curBlock.toString(16), baseFeePerGas: '0x2540be400' } };
+          if (c.method === 'eth_getTransactionCount') return { ok: true, result: '0x7' };
+          if (c.method === 'eth_getBalance') return { ok: true, result: '0x2b5e3af16b1880000' };
+          if (c.method === 'eth_maxPriorityFeePerGas') return { ok: true, result: '0x77359400' };
+          if (c.method === 'eth_getCode') return { ok: true, result: TEST_MOCK_RUNTIME_CODE };
+          if (c.method === 'eth_estimateGas') return { ok: false, error: new RpcError(3, 'execution reverted: DeadlineExpired', null) };
+          return { ok: false, error: new RpcError(-32601, 'unknown', null) };
+        });
+      },
+    };
+    await assert.rejects(
+      () => planFlashLoopOperatorTx(
+        revertAfterDeadlineRpc,
+        TEST_VAULT,
+        TEST_OP_ADDR,
+        TEST_EXPECTED_CODE_HASH,
+        { kind: 'execute_flash_loop', params: { ...baseLoop, deadlineBlock: BigInt(curBlock) } },
+        { maxDeadlineOffset: 16 },
+      ),
+      (err: unknown) => err instanceof ContractError && err.status === 409 && err.code === 'block_advanced',
+      '[B-P2-1] 过期 deadline 导致的 estimateGas revert 须优先判 block_advanced 而非 simulation_reverted',
+    );
+  }
+
+  // 5) R3 回归 [B-P1-1 / B-P2-2]：WS 链 ID 校验前抢跑消息丢弃、链 ID RPC 报错断开、WS 时间戳过期拦截、裸块号 HTTP 轮询不覆写锚点
+  {
+    FakeWebSocket.instances = [];
+    let nowMs = 1_800_000_000_000;
+    const nowSec = () => Math.floor(nowMs / 1000);
+    const preBlocks: number[] = [];
+    const preSwaps: CurveSwapLogEvent[] = [];
+    const wPre = createBlockHeadWatcher({
+      wsUrl: 'wss://pre-chain.example.com/ws',
+      httpPollFallbackMs: 60_000,
+      reconnectBackoffMs: [60_000],
+      now: () => nowMs,
+      WebSocketImpl: FakeWebSocket,
+      readLatestBlock: async () => null,
+      onNewBlock: n => { preBlocks.push(n); },
+      onSwapLog: ev => { preSwaps.push(ev); },
+    });
+    try {
+      wPre.start();
+      const ws = FakeWebSocket.instances[0]!;
+      ws.emitOpen();
+      const cidReq = JSON.parse(ws.sent[0]!) as { id: number };
+      // 在回复 eth_chainId 之前抢先推送 newHeads 与 logs -> 必须全部丢弃
+      ws.emitMessage({
+        jsonrpc: '2.0',
+        method: 'eth_subscription',
+        params: { subscription: '0xfake', result: { number: '0x' + (20_000_001).toString(16), timestamp: '0x' + nowSec().toString(16) } },
+      });
+      assert.equal(preBlocks.length, 0, 'eth_chainId 未校验通过前不得接收任何 newHeads');
+      assert.equal(preSwaps.length, 0);
+      // eth_chainId 返回 JSON-RPC 错误 -> 立即关闭并降级 HTTP
+      ws.emitMessage({ jsonrpc: '2.0', id: cidReq.id, error: { code: -32000, message: 'unauthorized' } });
+      assert.equal(ws.closed, true, 'eth_chainId 返回错误须立即断开 WS');
+      assert.equal(wPre.getStatus().fallbackPolling, true);
+    } finally {
+      wPre.stop();
+    }
+
+    // WS 推送过期时间戳（滞后 300s > 120s）-> 拒收并断开；同时验证裸数字 readLatestBlock 不会用陈旧值覆写 lastHttpAnchor 误杀健康 WS
+    FakeWebSocket.instances = [];
+    const staleBlocks: number[] = [];
+    const wStale = createBlockHeadWatcher({
+      wsUrl: 'wss://stale-ts.example.com/ws',
+      httpPollFallbackMs: 25,
+      reconnectBackoffMs: [60_000],
+      maxWsAheadBlocks: 16,
+      now: () => nowMs,
+      WebSocketImpl: FakeWebSocket,
+      readLatestBlock: async () => 19_999_000, // 模拟无时间戳的陈旧裸数字快照
+      onNewBlock: n => { staleBlocks.push(n); },
+    });
+    try {
+      wStale.start();
+      const ws = FakeWebSocket.instances[0]!;
+      await sleep(50); // 让兜底 HTTP 先轮询拿到裸数字 19_999_000
+      ws.emitOpen();
+      const cidReq = JSON.parse(ws.sent[0]!) as { id: number };
+      ws.emitMessage({ jsonrpc: '2.0', id: cidReq.id, result: '0x1' });
+      const subReq = JSON.parse(ws.sent[1]!) as { id: number };
+      ws.emitMessage({ jsonrpc: '2.0', id: subReq.id, result: '0xsubS' });
+      // 健康主网新块（20_000_000，新鲜时间戳）不得被前面裸数字 19_999_000 误杀
+      ws.emitMessage({
+        jsonrpc: '2.0',
+        method: 'eth_subscription',
+        params: { subscription: '0xsubS', result: { number: '0x' + (20_000_000).toString(16), timestamp: '0x' + (nowSec() - 2).toString(16) } },
+      });
+      assert.equal(ws.closed, false, '[B-P1-1] 无时间戳裸数字不得覆写 lastHttpAnchor 误杀主网 WS');
+      assert.equal(wStale.getStatus().lastBlockNumber, 20_000_000);
+      // 随后推送过期时间戳（滞后 300s）-> 拒收并断开 WS
+      ws.emitMessage({
+        jsonrpc: '2.0',
+        method: 'eth_subscription',
+        params: { subscription: '0xsubS', result: { number: '0x' + (20_000_001).toString(16), timestamp: '0x' + (nowSec() - 300).toString(16) } },
+      });
+      assert.equal(ws.closed, true, 'WS 区块时间戳过期须拒收并断开连接');
+      assert.equal(wStale.getStatus().lastBlockNumber, 20_000_000);
+    } finally {
+      wStale.stop();
+    }
+  }
+
+  // 6) R3 回归 [B-P0-3 / B-P2-2]：createFailoverFlashLoopRpc batch() 跳变拦截与共识自愈、单节点 2 拍自愈及外部 recordHighWatermark 防复毒
+  {
+    let nowMs = 1_800_000_000_000;
+    const nowSec = () => Math.floor(nowMs / 1000);
+    const healedHeights: number[] = [];
+    let rogueBatchH = 20_000_000;
+    const batchRpc = createFailoverFlashLoopRpc({
+      urls: ['https://fl-batch-a.example.com', 'https://fl-batch-b.example.com', 'https://fl-batch-c.example.com'],
+      now: () => nowMs,
+      initialHighWatermark: 20_005_000,
+      maxHeadJumpBlocks: 64,
+      onWatermarkHealed: h => { healedHeights.push(h); },
+      createClient: url => ({
+        async request() { throw new Error('unused'); },
+        async batch(calls) {
+          const h = url.includes('batch-a') ? rogueBatchH : url.includes('batch-b') ? 20_000_010 : 20_000_011;
+          return calls.map(() => ({ ok: true as const, result: { number: '0x' + h.toString(16), timestamp: '0x' + (nowSec() - 2).toString(16) } }));
+        },
+      }),
+    });
+    rogueBatchH = 20_006_000; // 超出初始高水位上限 -> batch 拒绝并切至 b/c 共识自愈
+    const batchRes = await batchRpc.batch([{ method: 'eth_getBlockByNumber', params: ['latest', false] }]);
+    assert.equal(batchRes[0]?.ok, true);
+    assert.equal(batchRpc.getHighWatermark(), 20_000_011, 'batch() 路径须完成 2 节点共识自愈');
+    assert.deepEqual(healedHeights, [20_000_011], '自愈须触发 onWatermarkHealed 回调');
+    // 外部调用 recordHighWatermark(20_005_000) 超出上界，不得复毒高水位
+    batchRpc.recordHighWatermark(20_005_000);
+    assert.equal(batchRpc.getHighWatermark(), 20_000_011, '[B-P0-3] 外部超上界 recordHighWatermark 不得复毒已自愈高水位');
+
+    // 单节点 poisonResetStaleMs 连续两拍严格递增新鲜块自愈
+    let soleH = 20_000_020;
+    const soleHealed: number[] = [];
+    const soleRpc = createFailoverFlashLoopRpc({
+      urls: ['https://fl-sole.example.com'],
+      now: () => nowMs,
+      initialHighWatermark: 20_005_000,
+      maxHeadJumpBlocks: 64,
+      poisonResetStaleMs: 120_000,
+      onWatermarkHealed: h => { soleHealed.push(h); },
+      createClient: () => ({
+        async request() {
+          return { number: '0x' + soleH.toString(16), timestamp: '0x' + (nowSec() - 2).toString(16) };
+        },
+        async batch() { return []; },
+      }),
+    });
+    await assert.rejects(() => soleRpc.request('eth_getBlockByNumber', ['latest', false]));
+    nowMs += 125_000;
+    await assert.rejects(() => soleRpc.request('eth_getBlockByNumber', ['latest', false]));
+    nowMs += 12_000;
+    soleH = 20_000_021;
+    const soleRecovered = await soleRpc.request('eth_getBlockByNumber', ['latest', false]) as { number: string };
+    assert.equal(Number(BigInt(soleRecovered.number)), 20_000_021);
+    assert.deepEqual(soleHealed, [20_000_021], '单节点 2 拍自愈须触发 onWatermarkHealed');
   }
 });

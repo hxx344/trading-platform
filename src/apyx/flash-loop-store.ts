@@ -4,7 +4,7 @@
 import { join } from 'node:path';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import type { PageCursor } from '../contracts.ts';
-import { cmp, fromUnits, units, sub } from '../decimal.ts';
+import { cmp, fromUnits, isZero, units, sub } from '../decimal.ts';
 import type { TradeRequestRejectionCode } from '../trade-request.ts';
 import {
   DEFAULT_FLASH_LOOP_CONFIG,
@@ -236,6 +236,7 @@ interface PreparedStatements {
   insertHedge: StatementSync;
   upsertHedgeInflight: StatementSync;
   updateHedge: StatementSync;
+  rememberHedgeRemoteId: StatementSync;
   getHedge: StatementSync;
   listUnsettledHedges: StatementSync;
   listHedgesByPosition: StatementSync;
@@ -433,9 +434,40 @@ export class ApyxFlashLoopStore {
     this.ensureColumn('fl_txs', 'finality_state', 'TEXT');
     this.ensureColumn('fl_txs', 'finalized_block_hash', 'TEXT');
     this.ensureColumn('fl_txs', 'replacement_tx_hash', 'TEXT');
+    if (!this.db.prepare("SELECT 1 FROM fl_meta WHERE key = 'reviewed_strc_archives_v1'").get()) {
+      this.tx(() => this.restoreUnsettledStrcArchives());
+    }
     if (version < FLASH_LOOP_SCHEMA_VERSION) {
       this.db.exec(`PRAGMA user_version = ${FLASH_LOOP_SCHEMA_VERSION}`);
     }
+  }
+
+  private restoreUnsettledStrcArchives(): void {
+    // 旧版人工归档曾给真实在途单写入本地 canceled。只恢复带该操作专用标记的记录。
+    const archivedOrders = this.db.prepare(`
+      SELECT h.client_order_id, p.id FROM fl_hedges h JOIN fl_positions p ON p.id = h.position_id
+      WHERE h.mode = 'live' AND h.status = 'canceled'
+        AND (h.error = '随持仓人工核实归档' OR h.error LIKE '%（随持仓人工核实归档）')
+        AND p.mode = 'live' AND p.status = 'closed'
+        AND (p.attention_reason = '人工核实归档' OR p.attention_reason LIKE '人工核实归档：%')
+    `);
+    const reopenOrder = this.db.prepare("UPDATE fl_hedges SET status = 'unknown' WHERE client_order_id = ?");
+    const reopenPosition = this.db.prepare(`UPDATE fl_positions SET status = 'attention', closed_at = NULL,
+      attention_reason = attention_reason || '。旧版归档未取得 STRC 委托终态，请核对原单' WHERE id = ? AND status = 'closed'`);
+    for (const order of archivedOrders.all() as Array<{ client_order_id: string; id: string }>) {
+      reopenOrder.run(order.client_order_id);
+      reopenPosition.run(order.id);
+    }
+    // 旧版自动归档把小于交易步长的空仓视为已平。用原十进制精度核对，保留真正的零和已明确人工核实的归档。
+    const autoClosed = this.db.prepare(`SELECT id, hedge_qty, unwound_hedge_qty FROM fl_positions
+      WHERE mode = 'live' AND status = 'closed' AND closed_at IS NOT NULL AND realized_pnl_usdc IS NOT NULL
+        AND hedge_qty != unwound_hedge_qty AND COALESCE(attention_reason, '') NOT LIKE '人工核实归档%'`);
+    const preserveNet = this.db.prepare("UPDATE fl_positions SET status = 'attention', closed_at = NULL, attention_reason = ? WHERE id = ?");
+    for (const row of autoClosed.all() as Array<{ id: string; hedge_qty: string; unwound_hedge_qty: string }>) {
+      const net = sub(row.hedge_qty, row.unwound_hedge_qty);
+      if (!isZero(net)) preserveNet.run(`旧版自动归档仍有账面净空 ${net} STRC，请核对原仓`, row.id);
+    }
+    this.db.prepare("INSERT OR IGNORE INTO fl_meta(key, value) VALUES ('reviewed_strc_archives_v1', '1')").run();
   }
 
   private ensureColumn(table: string, column: string, definition: string): void {
@@ -562,9 +594,12 @@ export class ApyxFlashLoopStore {
       `),
       updateHedge: this.db.prepare(`
         UPDATE fl_hedges
-        SET filled_qty = ?, avg_price = ?, fee_usd = ?, status = ?, remote_id = ?, ack_at = ?, error = ?
+        SET filled_qty = ?, avg_price = ?, fee_usd = ?, status = ?, remote_id = COALESCE(?, remote_id), ack_at = ?, error = ?
         WHERE client_order_id = ?
       `),
+      rememberHedgeRemoteId: this.db.prepare(`UPDATE fl_hedges SET remote_id = ?
+        WHERE client_order_id = ? AND binance_account_key = ? AND mode = 'live'
+          AND status IN ('inflight', 'unknown') AND remote_id IS NULL`),
       getHedge: this.db.prepare('SELECT * FROM fl_hedges WHERE client_order_id = ?'),
       listUnsettledHedges: this.db.prepare("SELECT * FROM fl_hedges WHERE status IN ('inflight', 'unknown') ORDER BY sent_at ASC"),
       listHedgesByPosition: this.db.prepare('SELECT * FROM fl_hedges WHERE position_id = ? ORDER BY sent_at ASC'),
@@ -1129,6 +1164,10 @@ export class ApyxFlashLoopStore {
     return row ? this.mapHedge(row) : null;
   }
 
+  rememberHedgeRemoteId(accountKey: string, clientOrderId: string, remoteId: string): void {
+    if (remoteId) this.stmts.rememberHedgeRemoteId.run(remoteId, clientOrderId, accountKey);
+  }
+
   /** 单事务原子落盘对冲单结果并按精确 BigInt orderValueDelta 单调累加至所属循环贷仓位（L095 / L212 / P2-7）。 */
   saveHedgeAndAccruePosition(rec: FlashLoopHedgeInsert, now = Date.now()): { hedge: FlashLoopHedgeRecord; deltaQty: string } {
     return this.tx(() => {
@@ -1149,7 +1188,13 @@ export class ApyxFlashLoopStore {
         filledQty: nextFilled,
         avgPrice: nextAvg,
         feeUsd: nextFee,
+        remoteId: rec.remoteId ?? existing?.remoteId ?? null,
       };
+      if (existing && (existing.status === 'unknown' || existing.status === 'inflight')
+        && rec.status !== 'unknown' && rec.status !== 'inflight' && cmp(rec.filledQty, prevFilled) < 0) {
+        saved.status = 'unknown';
+        saved.error = `交易所终态累计成交 ${rec.filledQty} 小于原单已确认的 ${prevFilled} STRC，继续核对原单`;
+      }
       if (existing) {
         this.updateHedge(saved);
       } else {

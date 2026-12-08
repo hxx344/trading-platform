@@ -652,6 +652,7 @@ export class ApyxExecStore {
     this.ensureColumn('apyx_unlocated_deploys', 'lookup_round', 'INTEGER NOT NULL DEFAULT 0');
     this.db.exec('CREATE INDEX IF NOT EXISTS idx_apyx_unlocated_round ON apyx_unlocated_deploys(lookup_round, accepted_at, tx_hash)');
     this.importLegacyDeployCommands();
+    this.recoverArchivedStrcBalances();
 
     if (version < APYX_EXEC_SCHEMA_VERSION) {
       this.db.exec(`PRAGMA user_version = ${APYX_EXEC_SCHEMA_VERSION};`);
@@ -663,6 +664,24 @@ export class ApyxExecStore {
     if (!cols.some(c => c.name === column)) {
       this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition};`);
     }
+  }
+
+  private recoverArchivedStrcBalances(): void {
+    // 自动结仓写入结算时刻与损益；显式人工归档始终写入核对原因。保留原结算日与损益，供日亏限额及人工核账沿用。
+    const rows = this.db.prepare(`SELECT id, hedged_strc_qty, unwound_strc_qty FROM apyx_positions
+      WHERE mode = 'live' AND status = 'closed' AND attention_reason IS NULL AND closed_at IS NOT NULL
+        AND realized_pnl_usd IS NOT NULL AND hedged_strc_qty <> unwound_strc_qty`).all();
+    if (!rows.length) return;
+    this.tx(() => {
+      const reopen = this.db.prepare(`UPDATE apyx_positions SET status = 'attention', attention_reason = ?, updated_at = MAX(updated_at, ?)
+        WHERE id = ? AND status = 'closed' AND attention_reason IS NULL AND hedged_strc_qty = ? AND unwound_strc_qty = ?`);
+      const now = Date.now();
+      for (const row of rows) {
+        const net = sub(String(row.hedged_strc_qty), String(row.unwound_strc_qty));
+        if (net !== '0') reopen.run(`旧版自动结仓时 STRC 净空差额为 ${net}，已保留原结算记录，请核对原账户及委托`,
+          now, row.id, row.hedged_strc_qty, row.unwound_strc_qty);
+      }
+    });
   }
 
   private importLegacyDeployCommands(): void {
@@ -1448,6 +1467,14 @@ export class ApyxExecStore {
        AND state IN ('provisional_hedging', 'provisional_hedged', 'dust_accumulated') LIMIT 1`,
     ).get(positionId);
     return Boolean(kyberRow);
+  }
+
+  hasUnsettledExitOrder(pos: ApyxPositionRecord): boolean {
+    return Boolean(this.db.prepare(`SELECT 1 FROM apyx_cow_orders WHERE position_id = ? AND mode = ? AND side = 'sell_apx'
+      AND (status IN ('prepared', 'open', 'canceling', 'unknown', 'attention')
+        OR (mode = 'live' AND finalized_proof_version IS NOT 1
+          AND (status IN ('canceled', 'expired', 'filled') OR (status = 'rejected' AND archive_origin IS NOT NULL)))) LIMIT 1`)
+      .get(pos.id, pos.mode));
   }
 
   /** P0-3 / P1-2：核验该实盘仓位的原买单已 finalized 且存在活跃 2 确认预平空卖单（仅放行卖单预平空减险，不放行结仓或新卖单）。 */
@@ -2313,7 +2340,7 @@ export class ApyxExecStore {
 
   sumTodayRealizedPnl(utcDayStartMs: number, mode: ApyxExecMode): number {
     const row = this.db.prepare(
-      `SELECT COALESCE(SUM(realized_pnl_usd), 0) AS total FROM apyx_positions WHERE mode = ? AND status = 'closed' AND closed_at >= ?`,
+      `SELECT COALESCE(SUM(realized_pnl_usd), 0) AS total FROM apyx_positions WHERE mode = ? AND status IN ('closed', 'attention') AND closed_at >= ?`,
     ).get(mode, utcDayStartMs) as { total?: number } | undefined;
     return typeof row?.total === 'number' && Number.isFinite(row.total) ? row.total : 0;
   }
@@ -2368,7 +2395,7 @@ export class ApyxExecStore {
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(client_order_id) DO UPDATE SET
         sent_at = excluded.sent_at
-      WHERE apyx_hedges.status = 'inflight'
+        WHERE apyx_hedges.status = 'inflight' AND apyx_hedges.remote_id IS NULL AND apyx_hedges.filled_qty = '0'
         AND apyx_hedges.position_id = excluded.position_id AND apyx_hedges.binance_account_key IS excluded.binance_account_key
     `).run(
       rec.clientOrderId, rec.positionId, rec.mode, rec.role, rec.attempt, rec.symbol, rec.side,
@@ -2383,10 +2410,16 @@ export class ApyxExecStore {
     return row ? this.mapHedge(row) : null;
   }
 
+  rememberHedgeRemoteId(clientOrderId: string, accountKey: string, remoteId: string): void {
+    this.db.prepare(`UPDATE apyx_hedges SET remote_id = ?
+      WHERE client_order_id = ? AND binance_account_key = ? AND mode = 'live'
+        AND status IN ('inflight', 'unknown') AND remote_id IS NULL`).run(remoteId, clientOrderId, accountKey);
+  }
+
   updateHedge(rec: ApyxHedgeRecord): void {
     this.db.prepare(`
       UPDATE apyx_hedges
-      SET filled_qty = ?, avg_price = ?, fee_usd = ?, status = ?, remote_id = ?, ack_at = ?, error = ?
+      SET filled_qty = ?, avg_price = ?, fee_usd = ?, status = ?, remote_id = COALESCE(?, remote_id), ack_at = ?, error = ?
       WHERE client_order_id = ?
     `).run(rec.filledQty, rec.avgPrice, rec.feeUsd, rec.status, rec.remoteId, rec.ackAt, rec.error, rec.clientOrderId);
   }
@@ -2395,9 +2428,19 @@ export class ApyxExecStore {
    * 单事务原子写入对冲单结果并按单调增量累加至所属持仓，杜绝 updateHedge 与 position 累加分裂或重复记账（L095 / L212）。
    */
   saveHedgeAndAccruePosition(rec: ApyxHedgeRecord, now: number): { hedge: ApyxHedgeRecord; deltaQty: string } {
+    // 即使后续累计成交与仓位账冲突，也要保留原账户已受理的证据，供断电后按交易所原号查询。
+    if (rec.mode === 'live' && rec.binanceAccountKey && rec.remoteId) this.rememberHedgeRemoteId(rec.clientOrderId, rec.binanceAccountKey, rec.remoteId);
     return this.tx(() => {
       const existing = this.getHedge(rec.clientOrderId);
+      if (existing && (existing.positionId !== rec.positionId || existing.mode !== rec.mode || existing.role !== rec.role
+        || existing.binanceAccountKey !== (rec.binanceAccountKey ?? null) || cmp(existing.qty, rec.qty) !== 0)) {
+        throw new Error('STRC 委托回报与原仓位、账户或委托数量不符，须人工核对');
+      }
       const prevFilled = existing ? existing.filledQty : '0';
+      if (cmp(rec.filledQty, '0') < 0 || cmp(rec.filledQty, rec.qty) > 0
+        || (rec.status !== 'inflight' && rec.status !== 'unknown' && cmp(rec.filledQty, prevFilled) < 0)) {
+        throw new Error('STRC 终态累计成交与已见成交或原委托量冲突，须核对原单');
+      }
       const prevFee = existing?.feeUsd ?? 0;
       const nextFilled = cmp(rec.filledQty, prevFilled) > 0 ? rec.filledQty : prevFilled;
       const nextFee = rec.feeUsd !== null && rec.feeUsd > prevFee ? rec.feeUsd : (existing?.feeUsd ?? rec.feeUsd);
@@ -2424,7 +2467,9 @@ export class ApyxExecStore {
           throw new Error('STRC 新增成交缺少有效成交均价，拒绝跳过仓位记账');
         }
         const pos = this.getPosition(saved.positionId);
-        if (pos) {
+        if (!pos || pos.mode !== rec.mode || (pos.binanceAccountKey && rec.binanceAccountKey && pos.binanceAccountKey !== rec.binanceAccountKey)) {
+          throw new Error('STRC 成交缺少对应原账户与仓位，保留原单待核');
+        } else {
           const unwind = saved.role === 'unwind';
           const prior = units(unwind ? pos.unwoundStrcQty : pos.hedgedStrcQty);
           const priorAvg = unwind ? pos.unwindAvgPrice : pos.hedgeAvgPrice;
@@ -2432,6 +2477,7 @@ export class ApyxExecStore {
             throw new Error('STRC 累计回报缺少先前成交账，须人工核对');
           }
           const total = prior + units(deltaQty);
+          if (unwind && total > units(pos.hedgedStrcQty)) throw new Error('STRC 平空累计将超过原仓位开空量，须人工核对');
           const prevAvgStr = existing?.avgPrice ?? null;
           const orderValueDelta = units(nextFilled) * savedAvgUnits - units(prevFilled) * units(prevAvgStr ?? '0');
           if (orderValueDelta <= 0n) {

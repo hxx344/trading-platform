@@ -11,7 +11,7 @@ import { anySignal } from '../any-signal.mjs';
 import { untilAborted } from '../until-aborted.ts';
 import { ContractError, type AccountBinding, type PageCursor } from '../contracts.ts';
 import type { VenueConnector } from '../connector.ts';
-import { add, cmp, isZero, sub } from '../decimal.ts';
+import { add, cmp, isZero, sub, units } from '../decimal.ts';
 import { lower, quantity, type Hex } from '../mev/codec.ts';
 import type { FetchLike, RpcClient } from '../mev/rpc.ts';
 import { scaleBigInt } from './abi.ts';
@@ -229,6 +229,7 @@ const PROVISIONAL_MIN_CONFIRMATIONS = 2;
 const DRAIN_WAIT_MS = 4_000;
 const DRAIN_CANCEL_TIMEOUT_MS = 3_000;
 const URGENT_STRC_BOOK_TIMEOUT_MS = 2_000;
+const MANUAL_SHORT_CLOSE_REASON = '已请求仅平清 STRC 空单，须核清原委托和关联卖单；剩余空仓可再次人工平清';
 const STRC_HISTORY_WINDOW_MS = 6 * 60_000;
 const WALLET_POLL_FAST_MS = 15_000;
 const WALLET_POLL_RUNNING_MS = 20_000;
@@ -944,6 +945,7 @@ export class ApyxExecEngine {
       this.unregisterL205Participant = this.l205Coordinator.registerParticipant({
         engineId: 'cow',
         accountKey: () => (this.binanceBinding ? hedgeAccountKey(this.binanceBinding) : null),
+        rememberHedgeRemoteId: (key, clientId, remoteId) => this.store.rememberHedgeRemoteId(clientId, key, remoteId),
         readLedger: accountKey => {
           const base = this.hedger.readLocalSubLedger(accountKey);
           const curKey = this.binanceBinding ? hedgeAccountKey(this.binanceBinding) : null;
@@ -1941,10 +1943,14 @@ export class ApyxExecEngine {
           const isReorgUnwind = this.store.hasProvisionalReorgUnwind(latestPos);
           if (!await this.checkPositionForExecution(latestPos, true, { allowReorgUnwind: isReorgUnwind })) return;
           const netShort = sub(latestPos.hedgedStrcQty, latestPos.unwoundStrcQty);
+          if (cmp(netShort, '0') > 0 && latestPos.mode === 'live' && !this.hedger.configured()) {
+            throw new ContractError(409, 'binance_missing', '未配置 Binance 执行账户，无法平清 STRC 空单');
+          }
+          // 在首次 Binance 写入前记录人工决定。断电后的原单仍查证，余额留给人工续平，原有异常原因保留。
+          if (latestPos.status === 'hedged' || latestPos.status === 'unwinding') {
+            this.store.updatePosition({ ...latestPos, status: 'attention', attentionReason: MANUAL_SHORT_CLOSE_REASON, updatedAt: this.now() });
+          }
           if (cmp(netShort, '0') > 0) {
-            if (latestPos.mode === 'live' && !this.hedger.configured()) {
-              throw new ContractError(409, 'binance_missing', '未配置 Binance 执行账户，无法平清 STRC 空单');
-            }
             // 一旦进入交易所下单阶段即标为已受理，即使减仓部分完成或转 attention 也绝不落盘 rejected（L204）
             markDispatched();
             await this.hedger.unwindShort(latestPos.id, this.configState.config, this.ioStopCtrl.signal, {
@@ -2066,8 +2072,7 @@ export class ApyxExecEngine {
         if (pos.status !== 'attention') throw new ContractError(409, 'not_attention', '仅处于「待人工核对」状态的持仓可执行核实归档');
 
         const netShort = sub(pos.hedgedStrcQty, pos.unwoundStrcQty);
-        const minStep = this.hedger.lastRules()?.minQty ?? '0.01';
-        const hasResidualShort = !isZero(netShort) && cmp(netShort, minStep) >= 0;
+        const hasResidualShort = !isZero(netShort);
         const openOrders = this.store.listTrackingCowOrders(pos.mode).filter(o => o.positionId === pos.id);
         const unsettledHedges = this.store.listUnsettledHedges().filter(h => h.positionId === pos.id);
         const hasPendingRisk = hasResidualShort || openOrders.length > 0 || unsettledHedges.length > 0;
@@ -2104,7 +2109,7 @@ export class ApyxExecEngine {
         this.store.updatePosition({
           ...pos,
           status: 'closed',
-          closedAt: at,
+          closedAt: pos.closedAt ?? at,
           updatedAt: at,
           attentionReason,
         });
@@ -4558,8 +4563,19 @@ export class ApyxExecEngine {
     for (const snapshot of activeLive) {
       if (signal.aborted) break;
       const pos = this.store.positionForExecution(snapshot.id);
+      if (pos?.status === 'attention' && pos.attentionReason === MANUAL_SHORT_CLOSE_REASON) this.tryFinalizePosition(pos.id, true);
       if (!pos || pos.status === 'attention' || pos.status === 'closed') continue;
       if (pos.venue === 'kyber' && !kyberHedgeBindingMatches(pos, this.vaultAddress(), hedgeAccountKey(this.binanceBinding))) continue;
+      // 旧版人工仅平空没有写下意图。实平已超出终局卖出比例且没有预平空时，剩余现货和空仓须交由人工核实。
+      if ((pos.status === 'hedged' || pos.status === 'unwinding') && !isPositionApxCleared(pos)
+        && units(pos.unwoundStrcQty) * BigInt(pos.apxQtyRaw) > units(pos.hedgedStrcQty) * BigInt(pos.apxSoldRaw)
+        && !this.store.hasActiveProvisionalOrderForPosition(pos.id) && this.store.positionFillState(pos) === 'verified'
+        && this.store.hasConfirmedSellTotal(pos)) {
+        const reason = '已平 STRC 超过原仓位终局卖出比例，请核对是否有旧版人工平空中断及两侧剩余数量';
+        this.store.updatePosition({ ...pos, status: 'attention', attentionReason: reason, updatedAt: this.now() });
+        this.onAlert?.('apyx-fault', reason);
+        continue;
+      }
       if (pos.status === 'provisional_hedging' || pos.status === 'provisional_hedged') {
         const provIssue = this.hedger.positionExecutionIssue(pos, { allowProvisionalHedge: true });
         if (provIssue) {
@@ -6359,6 +6375,8 @@ export class ApyxExecEngine {
     const targetPosId = local.positionId!;
     // P0-3 + P2-5：卖单 2-conf 预平空纳入 positionId 串行互斥，并在检测到 ADL 漂移时立即告警熔断
     const sellOutcome = await this.enqueuePositionWork(targetPosId, async (): Promise<{ claimed: boolean; adlHaltReason: string | null }> => {
+      // 人工平空/异常仓仍可在 finalized 时认领真实卖出，等待期间不触发新的预平空。
+      if (this.store.getPosition(targetPosId)?.status === 'attention') return { claimed: false, adlHaltReason: null };
       const claim = this.store.claimProvisionalSellFill({
         orderUid: local.orderUid,
         executedSellRaw: prov.sold,
@@ -6776,6 +6794,7 @@ export class ApyxExecEngine {
   ): Promise<void> {
     const adlHaltReason = await this.enqueuePositionWork(pos.id, async (): Promise<string | null> => {
       const latest = this.store.getPosition(pos.id);
+      if (latest?.status === 'attention' && latest.attentionReason === MANUAL_SHORT_CLOSE_REASON) this.tryFinalizePosition(pos.id, true);
       if (!latest || latest.status === 'closed' || latest.status === 'attention') return null;
       let adlDetected = false;
       let adlDeficit = '0';
@@ -6811,16 +6830,24 @@ export class ApyxExecEngine {
 
   private tryFinalizePosition(positionId: string, forceClose: boolean): void {
     const pos = this.store.getPosition(positionId);
-    if (!pos || pos.status === 'closed' || pos.status === 'attention') return;
+    if (!pos || pos.status === 'closed' || (pos.status === 'attention' && (!forceClose || pos.attentionReason !== MANUAL_SHORT_CLOSE_REASON))) return;
     if (this.store.listUnsettledHedges().some(h => h.positionId === positionId)) return;
+    if (this.store.hasUnsettledExitOrder(pos)) return;
     // P0-3：无论是否 forceClose，只要该仓仍存在未终局 provisional_hedging/provisional_hedged 买单或卖单，禁止提前标为 closed
     if (this.store.hasActiveProvisionalOrderForPosition(positionId)) return;
     const soldApx = BigInt(pos.apxSoldRaw);
     const netShort = sub(pos.hedgedStrcQty, pos.unwoundStrcQty);
     const minStep = this.hedger.lastRules()?.minQty ?? '0.01';
-    const shortCleared = isZero(netShort) || cmp(netShort, minStep) < 0;
     const apxCleared = forceClose || isPositionApxCleared(pos);
-    if (!shortCleared || !apxCleared) return;
+    if (!apxCleared || cmp(netShort, minStep) >= 0) return;
+    if (pos.mode === 'live' && !isZero(netShort)) {
+      if (pos.status !== 'attention') {
+        const reason = `Binance 原仓位仍有 ${netShort} STRC 的账本差额，低于可下单量，须人工核对后归档`;
+        this.store.updatePosition({ ...pos, status: 'attention', attentionReason: reason, updatedAt: this.now() });
+        this.onAlert?.('apyx-fault', reason);
+      }
+      return;
+    }
     if (this.store.positionFillState(pos) !== 'verified') return;
     if (!forceClose && pos.mode === 'live' && !this.store.hasConfirmedSellTotal(pos)) {
       const reason = '累计已卖 apxUSD 与原钱包的已认领卖单不一致，须人工核对';
@@ -6841,6 +6868,7 @@ export class ApyxExecEngine {
     this.store.updatePosition({
       ...pos,
       status: 'closed',
+      attentionReason: null,
       realizedPnlUsd: realizedPnl,
       closedAt: at,
       updatedAt: at,

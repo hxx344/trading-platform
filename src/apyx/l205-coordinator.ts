@@ -250,7 +250,9 @@ export class ApyxL205Coordinator {
       const clearAccounts = new Set<string>();
       const keys = new Set([...this.participants.values()].map(p => p.accountKey()));
       const bound = participant.accountKey();
-      let busy = false;
+      // 对其他平台模块的占用还包括已切换或解绑的历史账户。
+      let busy: boolean;
+      try { busy = participant.isExternallyBusy(); } catch { busy = true; }
       for (const key of keys) {
         if (!key) continue;
         try {

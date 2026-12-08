@@ -614,6 +614,21 @@ test('共享账户仅在另一引擎快照出现过的 STRC 原号也能保留�
   assert.deepEqual(seen, [[TEST_BINANCE_KEY, 'cow-open', 'remote-45']]);
 });
 
+test('解绑后的历史 STRC 仓位在账本下线期间仍对外保留合约占用', () => {
+  const coord = createApyxL205Coordinator();
+  const unregister = coord.registerParticipant({
+    engineId: 'cow', accountKey: () => null, isExternallyBusy: () => true,
+    readLedger: key => makeLedger(key === TEST_BINANCE_KEY ? '2' : '0'),
+  });
+  assert.ok(coord.busySymbols().has(APYX_HEDGE_SYMBOL));
+  unregister();
+  assert.ok(coord.busySymbols().has(APYX_HEDGE_SYMBOL));
+  coord.registerParticipant({
+    engineId: 'cow', accountKey: () => null, isExternallyBusy: () => false, readLedger: () => makeLedger('0'),
+  });
+  assert.equal(coord.busySymbols().size, 0);
+});
+
 test('[P2 #3] 减险第 5 轮市价平空点差保护收紧：超应急上限拒发市价单并告警升级 attention，硬顶不可突破 1000 bps', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'apyx-r5-spread-'));
   const store = ApyxExecStore.openInDir(dir);

@@ -2509,7 +2509,7 @@ test('R3 Round-2 [P0-1 L089]: post-submit writeback NEVER downgrades tx already 
   }
 });
 
-test('R3 Round-2 [P0-2 / P1-2 / P1-3 / P2-1]: unconditional short unwind when hedge disabled, deloop preserves attention status, dismissPosition clears unsettled hedges, partial deloop deducts borrowSharesRaw', async () => {
+test('R3 Round-2 [P0-2 / P1-2 / P1-3 / P2-1]: hedge-disabled unwind, attention and borrow shares survive deloop, archive requires terminal orders and zero net short', async () => {
   const dir = tempDir('apyx-fl-r2-p02-');
   const nowMs = 1_800_000_000_000;
   const snap = makeSnapshot({ now: nowMs, blockNumber: 26_574_100, cappedCr: 0.99, apxBuy: 0.96 });
@@ -2721,8 +2721,8 @@ test('R3 Round-2 [P0-2 / P1-2 / P1-3 / P2-1]: unconditional short unwind when he
     assert.equal(engine.store.getPosition('pos-r2-attention')?.borrowSharesRaw, '0');
     assert.equal(binanceState.shortQty, '0.00');
 
-    // 3) P1-3: dismissPosition atomically closes attention position AND settles associated unknown hedge, unblocking resetWallet!
-    engine.store.upsertHedgeInflight({
+    // A late opening fill still belongs to its original position, even after all collateral was sold.
+    engine.store.saveHedgeAndAccruePosition({
       clientOrderId: 'fl-h1-r2-unknown',
       positionId: 'pos-r2-attention',
       mode: 'live',
@@ -2749,19 +2749,31 @@ test('R3 Round-2 [P0-2 / P1-2 / P1-3 / P2-1]: unconditional short unwind when he
     assert.equal(engine.busySymbols().has('STRCUSDT'), true);
     await assert.rejects(() => engine.resetWallet({ confirm: VAULT_ADDR }), /禁止移除钱包配置/);
 
-    await engine.dismissPosition({
+    await assert.rejects(() => engine.dismissPosition({
       requestId: 'f0200000-0000-4000-8000-000000000003',
       positionId: 'pos-r2-attention',
       note: '已在交易所核对无残留',
-    }, 'sess-r2-p02');
-
-    assert.equal(engine.store.getPosition('pos-r2-attention')?.status, 'closed');
+    }, 'sess-r2-p02'), { code: 'unsettled_hedges' });
+    assert.equal(engine.store.getPosition('pos-r2-attention')?.status, 'attention');
+    assert.equal(engine.store.getHedge('fl-h1-r2-unknown')?.status, 'unknown');
+    binanceState.shortQty = '3.00';
+    binanceState.queryHook = req => ({
+      ...req, remoteId: 'bn-audit-77', status: 'canceled', terminal: true,
+      filledQuantity: '3.00', averagePrice: '99.60', updatedAt: nowMs,
+    });
+    await engine.recoverOnBoot(new AbortController().signal);
     const settledHedge = engine.store.getHedge('fl-h1-r2-unknown')!;
-    assert.equal(settledHedge.status, 'canceled');
-    assert.equal(settledHedge.filledQty, '2.50', 'audit filledQty must be preserved');
+    assert.equal(settledHedge.status, 'partial');
+    assert.equal(settledHedge.filledQty, '3.00');
     assert.equal(settledHedge.avgPrice, '99.60', 'audit avgPrice must be preserved');
     assert.equal(settledHedge.remoteId, 'bn-audit-77', 'audit remoteId must be preserved');
-    assert.ok(settledHedge.error?.includes('随持仓人工核实归档'));
+    await assert.rejects(() => engine.dismissPosition({
+      requestId: 'r2-still-short', positionId: 'pos-r2-attention',
+    }, 'sess-r2-p02'), { code: 'hedge_remaining' });
+    await engine.manualDeLoop({ requestId: 'r2-flatten', positionId: 'pos-r2-attention', confirmWallet: VAULT_ADDR, forceCloseShortOnly: true }, 'sess-r2-p02');
+    assert.equal(Number(binanceState.placed.at(-1)?.quantity), 3);
+    await engine.dismissPosition({ requestId: 'r2-archive', positionId: 'pos-r2-attention' }, 'sess-r2-p02');
+    assert.equal(engine.store.getPosition('pos-r2-attention')?.status, 'closed');
     assert.equal(engine.store.listUnsettledHedges().length, 0);
     assert.equal(engine.busy().length, 0);
     assert.equal(engine.busySymbols().size, 0);
@@ -3063,13 +3075,12 @@ test('R3 Round-3 [P0 L091/D4 / P2 / P3]: manualDeLoop confirmWallet=observe reje
       releasePlace2();
       await bootPromise;
 
-      // Once hedger finishes, dismissPosition succeeds cleanly!
-      await eng2b.dismissPosition({
+      await assert.rejects(() => eng2b.dismissPosition({
         requestId: 'd3000000-0000-4000-8000-000000000012',
         positionId: 'pos-r3-attn-2',
         note: '对冲落地后归档',
-      }, 'sess-r3');
-      assert.equal(eng2b.store.getPosition('pos-r3-attn-2')?.status, 'closed');
+      }, 'sess-r3'), { code: 'hedge_remaining' });
+      assert.equal(eng2b.store.getPosition('pos-r3-attn-2')?.status, 'attention');
     } finally {
       await eng2b.drain();
       rmSync(dir2b, { recursive: true, force: true });
@@ -8001,6 +8012,7 @@ test('v0.206.0 [P2 Batch 2 + Emergency Gas + Peer Helpers]: margin pre-check & G
     engine.store.updatePosition({
       ...engine.store.getPosition('pos-p2b-margin-base')!,
       closedCollateralApyRaw: (5_000n * 10n ** 18n).toString(),
+      borrowSharesRaw: '0',
     });
     await engine.manualDeLoop({
       requestId: 'p2b-unwind-stressed',
@@ -14171,4 +14183,258 @@ test('partial receipts survive restart, canonical equity replaces the original a
     await engine.drain();
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('共享 STRC 的循环贷累计平空、人工归属和旧委托恢复', async t => {
+  const now = 1_810_000_000_000;
+  const signal = new AbortController().signal;
+  const position = (id: string, quantity: string) => ({
+    id, mode: 'live' as const, status: 'hedged' as const, vaultAddress: VAULT_ADDR, equityUsdc: 60, debtUsdc: 40,
+    collateralApy: 100, equityUsdcRaw: '60000000', debtUsdcRaw: '40000000', collateralApyRaw: String(100n * 10n ** 18n),
+    borrowSharesRaw: '40000000', closedCollateralApyRaw: '0', repaidDebtUsdcRaw: '0', entryPriceUsdc: 1, entryAnchorCr: 1,
+    entryVaultRate: 1, routerUsed: 'pendle' as const, closeTxHash: null, openTxHash: null, hedgeSymbol: 'STRCUSDT',
+    hedgeRatio: 1, targetHedgeQty: quantity, hedgeQty: quantity, unwoundHedgeQty: '0', hedgeAvgPrice: '100', unwindAvgPrice: null,
+    hedgeFeeUsdc: 0, realizedPnlUsdc: null, attentionReason: null, binanceAccountKey: BINANCE_ACCOUNT_KEY,
+    marketKey: 'apyusd-usdc', marketId: MOCK_MARKET_ID, createdAt: now, updatedAt: now, closedAt: null,
+  });
+  const order = (id: string, pos: string) => ({
+    clientOrderId: id, positionId: pos, mode: 'live' as const, role: 'unwind' as const, attempt: 1, symbol: 'STRCUSDT',
+    side: 'buy' as const, positionSide: 'short' as const, reduceOnly: true, orderType: 'LIMIT_IOC' as const, limitPrice: '101',
+    qty: '6', filledQty: '0', avgPrice: null, feeUsd: null, status: 'unknown' as const, remoteId: null,
+    sentAt: now - 60_000, ackAt: null, error: '请求超时', binanceAccountKey: BINANCE_ACCOUNT_KEY,
+  });
+  const report = (req: OrderRequest, filledQuantity: string, terminal: boolean): OrderReport => ({
+    clientOrderId: req.clientOrderId, remoteId: 'remote-' + req.clientOrderId, symbol: req.symbol, side: req.side, quantity: req.quantity,
+    status: terminal ? 'canceled' : 'new', terminal, filledQuantity, averagePrice: filledQuantity === '0' ? null : '100', updatedAt: now,
+  });
+  const account = (shortQty: string): FakeBinanceState => ({
+    now: () => now, bid: '100', ask: '100.01', shortQty, longQty: '0', openOrders: [], placed: [],
+  });
+  const runner = (store: ApyxFlashLoopStore, state: FakeBinanceState) => new FlashLoopStrcHedger({
+    store, binance: makeFakeBinance(state), binanceBinding: BINANCE_BINDING, now: () => now, sleep: async () => {}, log: () => {},
+  });
+
+  await t.test('旧单累计 2 后查无，恢复至 4 后两次六枚目标只发 2，ADL 仍保留他仓 4', async () => {
+    const dir = tempDir(), store = ApyxFlashLoopStore.openInDir(dir);
+    const state = account('12'), hedger = runner(store, state);
+    try {
+      store.insertPosition(position('self', '10'));
+      store.insertPosition(position('peer', '4'));
+      store.saveHedgeAndAccruePosition({ ...order('prior', 'self'), filledQty: '2', avgPrice: '100' }, now);
+      const target = () => hedger.unwindTo('self', '6', DEFAULT_FLASH_LOOP_CONFIG, signal);
+      assert.equal((await target()).ok, false);
+      assert.equal(store.getHedge('prior')?.status, 'unknown');
+      assert.equal(state.placed.length, 0);
+      state.queryHook = req => report(req, '1', true);
+      assert.equal((await target()).ok, false);
+      assert.equal(store.getHedge('prior')?.status, 'unknown');
+      assert.equal(store.getPosition('self')?.unwoundHedgeQty, '2');
+      assert.equal(state.placed.length, 0);
+      state.queryHook = req => { assert.equal(req.clientOrderId, 'prior'); return report(req, '4', true); };
+      state.shortQty = '7';
+      await Promise.all([target(), target()]);
+      assert.deepEqual(state.placed.map(o => Number(o.quantity)), [2]);
+      assert.equal(store.getPosition('self')?.unwoundHedgeQty, '6');
+      state.openOrders = [{ symbol: 'STRCUSDT' }];
+      assert.equal((await hedger.unwindTo('self', '10', DEFAULT_FLASH_LOOP_CONFIG, signal)).ok, false);
+      assert.equal(state.placed.length, 1);
+      state.openOrders = [];
+      await hedger.unwindTo('self', '10', DEFAULT_FLASH_LOOP_CONFIG, signal);
+      assert.deepEqual(state.placed.map(o => Number(o.quantity)), [2, 1]);
+      assert.equal(Number(state.shortQty), 4);
+      assert.equal(store.getPosition('peer')?.unwoundHedgeQty, '0');
+    } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  await t.test('零成交且无远端号的活动回执跨两次重连仍须等原单终态', async () => {
+    const dir = tempDir(), state = account('10');
+    let store = ApyxFlashLoopStore.openInDir(dir);
+    try {
+      store.insertPosition(position('self', '10'));
+      store.insertHedge({ ...order('working', 'self'), ackAt: now, error: '交易所返回非终态回执，进入查证' });
+      await runner(store, state).recoverUnsettledHedges(signal);
+      for (let boot = 0; boot < 2; boot++) {
+        store.close();
+        store = ApyxFlashLoopStore.openInDir(dir);
+        await runner(store, state).recoverUnsettledHedges(signal);
+        assert.equal(store.getHedge('working')?.status, 'unknown');
+        assert.equal(state.placed.length, 0);
+      }
+      state.queryHook = req => report(req, '1', true);
+      await runner(store, state).recoverUnsettledHedges(signal);
+      assert.equal(store.getHedge('working')?.status, 'partial');
+      assert.equal(store.getPosition('self')?.unwoundHedgeQty, '1');
+    } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  await t.test('首次账户快照看见客户单号，其后空快照和查无跨重启不能抹去该订单', async () => {
+    const dir = tempDir(), state = account('10');
+    let store = ApyxFlashLoopStore.openInDir(dir);
+    try {
+      store.insertPosition(position('self', '10'));
+      store.insertHedge(order('seen', 'self'));
+      const binance = makeFakeBinance(state);
+      const read = binance.account.bind(binance);
+      let visible = true;
+      binance.account = async (...args) => {
+        const snapshot = await read(...args);
+        const openOrders = visible ? [{ symbol: 'STRCUSDT', clientOrderId: 'seen', remoteId: 'venue-22' }] : [];
+        visible = false;
+        return { ...snapshot, openOrders };
+      };
+      for (let boot = 0; boot < 2; boot++) {
+        store.close();
+        store = ApyxFlashLoopStore.openInDir(dir);
+        const hedger = new FlashLoopStrcHedger({ store, binance, binanceBinding: BINANCE_BINDING, now: () => now, sleep: async () => {}, log: () => {} });
+        await hedger.recoverUnsettledHedges(signal);
+        assert.equal(store.getHedge('seen')?.remoteId, 'venue-22');
+        assert.equal(store.getHedge('seen')?.status, 'unknown');
+        assert.equal(state.placed.length, 0);
+      }
+    } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  await t.test('旧人工归档保留原单归属，晚到的累计成交跨两次启动只入账一次', async () => {
+    const dir = tempDir(), state = account('8');
+    let store = ApyxFlashLoopStore.openInDir(dir);
+    try {
+      for (const id of ['legacy', 'normal']) {
+        store.insertPosition({ ...position(id, '10'), status: 'closed', unwoundHedgeQty: '2', unwindAvgPrice: '100',
+          attentionReason: '人工核实归档：已核对', closedAt: now });
+        store.insertHedge({ ...order(id + '-order', id), status: 'canceled', filledQty: '2', avgPrice: '100',
+          error: id === 'legacy' ? '请求超时（随持仓人工核实归档）' : '交易所已撤销' });
+      }
+      for (const [id, qty, mode] of [
+        ['dust', '0.010000000000000001', 'live'], ['zero', '0.010000000000000000', 'live'], ['paper', '0.010000000000000001', 'observe'],
+      ] as const) {
+        store.insertPosition({ ...position(id, qty), mode, status: 'closed', unwoundHedgeQty: '0.01', realizedPnlUsdc: 1, closedAt: now });
+      }
+      store.setMeta('reviewed_strc_archives_v1', null); // 模拟升级前尚未核过历史归档的 SQLite 库。
+      for (let boot = 0; boot < 3; boot++) {
+        store.close();
+        store = ApyxFlashLoopStore.openInDir(dir);
+        assert.equal(store.getPosition('legacy')?.status, 'attention');
+        assert.equal(store.getPosition('normal')?.status, 'closed');
+        assert.match(store.getPosition('dust')?.attentionReason ?? '', /净空 0\.000000000000000001 STRC/);
+        assert.equal(store.getPosition('zero')?.status, 'closed');
+        assert.equal(store.getPosition('paper')?.status, 'closed');
+        if (boot > 0) state.queryHook = req => { assert.equal(req.clientOrderId, 'legacy-order'); return report(req, '4', true); };
+        await runner(store, state).recoverUnsettledHedges(signal);
+        assert.equal(store.getHedge('legacy-order')?.status, boot === 0 ? 'unknown' : 'partial');
+        assert.equal(store.getPosition('legacy')?.unwoundHedgeQty, boot === 0 ? '2' : '4');
+        assert.equal(store.getHedge('normal-order')?.status, 'canceled');
+        assert.equal(state.placed.length, 0);
+      }
+    } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  await t.test('开空回报恢复联网后由下一轮巡检核清，重叠巡检只入账一次', async () => {
+    const dir = tempDir(), state = account('0');
+    let at = now, queries = 0;
+    const binance = makeFakeBinance(state);
+    const engine = new ApyxFlashLoopEngine({ dataDir: dir, getMonitorSnapshot: () => makeSnapshot({ now: at }),
+      binance, binanceBinding: BINANCE_BINDING, now: () => at, sleep: async () => {}, log: () => {} });
+    try {
+      engine.store.insertPosition({ ...position('offline', '0'), status: 'hedging' });
+      engine.store.insertHedge({ ...order('opening', 'offline'), role: 'hedge', side: 'sell', reduceOnly: false, remoteId: 'remote-opening' });
+      state.accountError = () => new Error('暂时掉线');
+      await engine.recoverOnBoot(signal);
+      assert.equal(engine.store.getHedge('opening')?.status, 'unknown');
+      delete state.accountError;
+      state.shortQty = '2';
+      state.queryHook = req => { queries++; return report(req, '2', true); };
+      at += 31_000;
+      await Promise.all([engine.maintenanceTick(signal), engine.maintenanceTick(signal)]);
+      assert.equal(engine.store.getPosition('offline')?.hedgeQty, '2');
+      assert.equal(engine.store.getPosition('offline')?.status, 'attention');
+      assert.equal(engine.store.getHedge('opening')?.status, 'partial');
+      assert.equal(queries, 1);
+      assert.equal(state.placed.length, 0);
+    } finally { await engine.drain(); rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  await t.test('人工仅平空在首笔成交 3 后重启，原无 ID 请求只补本仓 7，第二仓及观察仓保留', async () => {
+    const dir = tempDir(), state = account('10');
+    const chain = defaultMockChain({ blockTimestampSec: now / 1000, collateralApy: 300n * 10n ** 18n });
+    const create = () => new ApyxFlashLoopEngine({ dataDir: dir, getMonitorSnapshot: () => makeSnapshot({ now }),
+      binance: makeFakeBinance(state), binanceBinding: BINANCE_BINDING, createRpcClient: () => makeFakeRpc(chain),
+      now: () => now, sleep: async () => {}, log: () => {} });
+    let engine = create();
+    const input = { requestId: 'implicit-manual', confirmWallet: VAULT_ADDR, forceCloseShortOnly: true };
+    try {
+      await engine.setupWallet(BASE_WALLET);
+      engine.store.insertPosition(position('first', '10'));
+      engine.store.insertPosition({ ...position('simulation', '8'), mode: 'observe', binanceAccountKey: null });
+      engine.store.insertPosition({ ...position('other-account', '8'), binanceAccountKey: 'other-account' });
+      state.placeHook = req => {
+        state.shortQty = '7';
+        (engine as unknown as { ioStopCtrl: AbortController }).ioStopCtrl.abort();
+        return report(req, '3', true);
+      };
+      engine.store.saveCommand = () => { throw new Error('连接关闭，命令响应未保存'); };
+      await assert.rejects(() => engine.manualDeLoop(input, 'operator'), /命令响应未保存/);
+      assert.equal(engine.store.getPosition('first')?.unwoundHedgeQty, '3');
+      await engine.drain();
+      engine = create();
+      delete state.placeHook;
+      engine.store.insertPosition(position('second', '4'));
+      state.shortQty = '11';
+      await engine.recoverOnBoot(signal);
+      const held = engine.store.getPosition('first')!;
+      assert.equal(held.status, 'attention');
+      assert.match(held.attentionReason!, /净空 7 STRC/);
+      assert.equal(state.placed.length, 1);
+      await assert.rejects(() => engine.manualDeLoop({ ...input, requestId: 'ambiguous' }, 'operator'), { code: 'position_required' });
+      await assert.rejects(() => engine.manualDeLoop({ ...input, requestId: 'wrong-mode', confirmWallet: 'observe', positionId: 'first' }, 'operator'), { code: 'wallet_mismatch' });
+      await engine.manualDeLoop(input, 'operator');
+      await engine.manualDeLoop(input, 'operator');
+      await engine.recoverOnBoot(signal);
+      const attemptOpen = await (engine as unknown as { hedger: FlashLoopStrcHedger }).hedger.hedgePosition('first', DEFAULT_FLASH_LOOP_CONFIG, signal);
+      assert.equal(attemptOpen.ok, false);
+      assert.deepEqual(state.placed.map(o => [o.side, Number(o.quantity)]), [['buy', 10], ['buy', 7]]);
+      assert.equal(Number(state.shortQty), 4);
+      assert.equal(engine.store.getPosition('first')?.unwoundHedgeQty, '10');
+      for (const id of ['second', 'simulation', 'other-account']) assert.equal(engine.store.getPosition(id)?.unwoundHedgeQty, '0');
+    } finally { await engine.drain(); rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  await t.test('旧实例退出保留新代次占用，排队和即将发送的开空都要核对当前持仓', async () => {
+    const firstDir = tempDir(), secondDir = tempDir(), state = account('0');
+    const binance = makeFakeBinance(state), coordinator = createApyxL205Coordinator();
+    const create = (dir: string) => new ApyxFlashLoopEngine({ dataDir: dir, getMonitorSnapshot: () => makeSnapshot({ now }),
+      binance, binanceBinding: BINANCE_BINDING, l205Coordinator: coordinator, now: () => now, sleep: async () => {}, log: () => {} });
+    const old = create(firstDir), current = create(secondDir);
+    try {
+      const claim = coordinator.beginActivation('flash_loop', BINANCE_ACCOUNT_KEY);
+      assert.ok(claim.ok);
+      assert.equal(coordinator.commitActivation('flash_loop', BINANCE_ACCOUNT_KEY, claim.token).ok, true);
+      old.close();
+      assert.equal(coordinator.busySymbols().has('STRCUSDT'), true);
+      const hedger = (current as unknown as { hedger: FlashLoopStrcHedger }).hedger;
+      current.store.insertPosition({ ...position('queued', '0'), status: 'hedging' });
+      let release!: () => void;
+      const gate = new Promise<void>(resolve => { release = resolve; });
+      const peer = coordinator.enqueueHedge(BINANCE_ACCOUNT_KEY, 'cow', () => gate);
+      const queued = hedger.hedgePosition('queued', DEFAULT_FLASH_LOOP_CONFIG, signal);
+      current.store.updatePosition({ ...current.store.getPosition('queued')!, status: 'attention' });
+      try {
+        await assert.rejects(() => current.dismissPosition({ requestId: 'while-queued', positionId: 'queued' }, 'operator'), { code: 'hedge_inflight' });
+      } finally { release(); }
+      await peer;
+      assert.equal((await queued).ok, false);
+      assert.equal(state.placed.length, 0);
+      current.store.updatePosition({ ...current.store.getPosition('queued')!, status: 'hedging' });
+      const place = binance.place.bind(binance);
+      binance.place = (...args) => {
+        current.store.updatePosition({ ...current.store.getPosition('queued')!, status: 'closed', closedAt: now });
+        return place(...args);
+      };
+      assert.equal((await hedger.hedgePosition('queued', DEFAULT_FLASH_LOOP_CONFIG, signal)).ok, false);
+      assert.equal(current.store.getPosition('queued')?.status, 'closed');
+      assert.equal(state.placed.length, 0);
+    } finally {
+      old.close(); current.close();
+      rmSync(firstDir, { recursive: true, force: true }); rmSync(secondDir, { recursive: true, force: true });
+    }
+  });
 });

@@ -2722,4 +2722,94 @@ DEX 页面发送策略设置、配对策略切换、双腿实盘与单边剥头�
    - `checkFillOnBook` 引入 `seenSameSideAtPx` 追踪（仅当实盘同侧曾到达/优于挂价后再被扫穿才判 `levelEatenThrough` 成交，防止点差内侧虚拟挂单首 tick 误成），并将队列消耗边界由严格 `>` 修正为 `>=`（`queueAheadSz === 0` 需先触价 `touched`）。
 - **回滚说明**：降级回 `v0.220.0` 时，旧版 `loadMakerConfig` 严格校验未知键，若某配对在 `v0.221.0` 开启并保存了 `adaptive` 字段，旧版会安全将该配对重置为 `DEFAULT_MAKER_PAIR`（`enabled: false`，停发新单，不损坏数据库）；本版已同步补齐 `readMakerPairParamsSafe` 过滤已知键，保障后续升级/回滚平滑兼容。
 
+## 67. 薄边际连续净库存滚动套利、XYZ 独立子账户与跨所保证金守卫（R3，定案，回滚版本 v0.219.6）
+
+基于对 Atoma RWA 实盘（5 个月 3,382 小时链上净值 + Hyperliquid 主/子账户全量成交与 Lighter 对照分析）的复盘，将「低成本跨所 RWA 薄边际均值回归（阶段 1）」与「连续净库存滚动、`xyz` 独立 Hyperliquid 子账户隔离、跨所保证金率自动减仓 Guardian（阶段 2）」整体纳入 `dexspread` 自适应套利体系。
+
+### 67.1 阶段 1：用户可见行为与设计（`rh|xyz` + 薄边际均值回归 + 高频微单切片）
+
+1. **新增 `rh|xyz` 自动配对与 RWA 时段归类（[model.ts](../src/varlighter/model.ts) / [engine.ts](../src/varlighter/engine.ts)）**：
+   - `COMBOS` 新增 `'rh|xyz'`（`DEFAULT_COMBOS` 保持不变，避免存量用户升级后静默多开组合）。`engine.ts` 的 `xyzComboEnabled` 与自动排序权重同步覆盖 `'rh|xyz'`。
+   - `KNOWN_KINDS` / `REVIEW_KINDS` 补全 RWA 高频标的的时段归类（`SPY`、`US500`、`US100`、`SP500`、`XYZ100` 归 `'etf'`；`SKHYNIXUSD`、`SKHYNIX` 归 `'equity'`；`CL`、`WTI` 归 `'commodity'`；`SILVER`、`GOLD` 归 `'metal'`），使指数/美股/商品/贵金属在自适应分时段统计中命中正确 `regime`。
+   - 保持现有自定义配对键 `pairKey(a, b, ratio)` 完全支持 `xyz:XYZ100|rh:QQQ@<ratio>`、`xyz:SP500|rh:SPY@<ratio>`、`xyz:SKHX|lighter:SKHYNIXUSD`、`xyz:CL|lighter:WTI` 等跨代码/跨倍率配对。
+2. **高频微单切片与薄边际自适应档位（[arb-adaptive.ts](../src/varlighter/arb-adaptive.ts) / [backtest.ts](../src/varlighter/backtest.ts)）**：
+   - `ARB_CONFIG_RANGES.maxClipsPerPair` 上限由 `[1, 5]` 放宽至 `[1, 30]`（默认值仍为 `3`）。
+   - `ArbConfig` 新增两个可选向后兼容字段（旧配置缺失时分别回退 `'standard'` 与 `'discrete'`，不改变任何存量用户行为）：
+     - `profile?: 'standard' | 'thin_edge'`（默认 `'standard'`）：
+       - `'standard'`：完全保留第 37 节既有公式（`0.6 * dev95 + 0.4 * dev90`、`maxHold <= 720m`）。
+       - `'thin_edge'`：针对往返费用低（如 HL `growthMode` ~1 bps + Lighter/RH 0 bps）的 RWA 配对，统计目标改取温和分位与标准差混合 `max(0.5 * dev90 + 0.5 * sigma - cost / 2, 1.2 * sigma)`（仍严格受 `Math.max(config.minEntryBps, costFloor)` 成本底线与 `requireGrowthMode` 保护），最长持仓上限放宽为 `clamp(ceil(8 * halfLifeMin), 60, 2880)`（48 小时，避免 12–40 小时级回归波段被短超时误杀）。
+     - `inventoryMode?: 'discrete' | 'rolling'`（默认 `'discrete'`，详见 67.2）。
+   - `AdaptiveBreakdown`、`formatAdaptiveReasons` 与前端说明同步展示当前档位与库存模式，保持前后端单源文案一致；因果回测 `backtest.ts` 同步支持 `profile: 'thin_edge'` 与最高 30 切片。
+
+### 67.2 阶段 2：用户可见行为与设计（连续净库存滚动 + XYZ 独立子账户 + 跨所保证金 Guardian）
+
+1. **连续净库存滚动模式 `inventoryMode: 'rolling'`（[live.ts](../src/varlighter/live.ts) / [engine.ts](../src/varlighter/engine.ts) / [backtest.ts](../src/varlighter/backtest.ts)）**：
+   - 不新增或修改 SQLite 表结构，沿用既有 `LivePosition` 持久化与重启恢复链路，在 `inventoryMode === 'rolling'` 时调整开平仓协同语义：
+     - **同向滚动加仓**：按当前净库存（同配对全部 `open` 切片名义额之和）`< maxPairNotionalUsd`、切片数 `< maxClipsPerPair`、`clipCooldownSec` 冷却与分层偏离 `clipStepBps` 持续切入微单（继续受 80% 实时深度缩量、50 bps 抗漂移滑点、瘸腿硬上限与 `liveSettings.limits.maxOpen` 约束）。
+     - **反向信号触发逐片滚动减仓与无缝跨零翻边**：当配对已有方向 `D` 的活跃 `open` 切片、且盘口偏离达到**反向入场/滚动减仓条件**时，不再直接拦截 `已有反向持仓`，而是按 `clipCooldownSec` 节拍对旧方向切片（优先减浮盈最好或最早入场的单笔切片）发起 `reduceOnly` 平仓（`closeReason: 'rolling_unwind'`）；当旧方向全部减清归零后，下一信号周期自然按新方向开仓，实现连续双向跨零翻边。
+     - **回归分拍平仓（Staggered Unwind）**：`rolling` 模式下常规 `revert` 回归平仓同配对每次最多 1 片进入 `closing` 并遵守 `clipCooldownSec` 节拍，避免 10–30 片同时砸穿盘口；**紧急止损 `stop`、超时 `timeout` 与保证金 Guardian `margin_guardian` 减险不受此节拍限制、优先放行（L084）**。
+     - 因果回测 `backtest.ts` 严格对齐上述 `rolling` 逻辑（反向信号逐片减仓 + 回归分拍 + 跨零翻边）。
+2. **`dexspread` 支持 `xyz` 独立 Hyperliquid 账户 / 子账户（[dex/keys.ts](../src/dex/keys.ts) / [livekeys.ts](../src/varlighter/livekeys.ts) / [orders.ts](../src/varlighter/orders.ts) / [accounts.ts](../src/varlighter/accounts.ts) / [engine.ts](../src/varlighter/engine.ts) / [live.ts](../src/varlighter/live.ts)）**：
+   - 复用第 51 节 `entropy_scalp` 已验证的 Hyperliquid 子账户签名（`vaultAddress` + `actionHash` 金库标记）、`verifyEntropyAgent` 子账户归属核验与按 API 钱包私钥共享 nonce 计数器。
+   - `KeyVenue` 与 `KEY_VENUES` 新增可选 `'xyz'`；`DexAccounts` 与 `LiveKeys` 新增可选 `xyz` 凭据槽（支持可选 `master` 字段填写所属主账户地址，交易账户地址不可与主 `entropy` 相同；也不可把主钱包私钥当 API 钱包私钥录入）。
+   - **零破坏向后兼容回退**：
+     - 未单独配置 `xyz` 凭据时：`xyz` 自动回退复用 `entropy` 凭据与地址（`sharedMarginWith: 'entropy'`），与第 37 节完全一致。
+     - 单独配置 `xyz` 凭据后：`xyz` 使用自身 `address` / `master` / `privateKey` 独立建 trader、独立核验代理授权、独立读余额/持仓/成交/资金费与权益曲线（不再标记 `sharedMarginWith: 'entropy'`、不再对 `xyz|entropy` 误做同池对半缩量、不再将不同地址的 `xyz` 与 `entropy` 误合并进同一 `placeBatch`），从而允许同一标的在 `xyz` 子账户与主账户间或跨 Lighter 主网 / Lighter RH 隔离运行不互相冲销。
+   - `removeLiveKeys('xyz')` / `setLiveKeys('xyz')` 同步校验 `xyz` 活跃持仓与在途订单，防止带仓换号/删钥；只读账户（`--set-dex-keys`）与资产账本同步支持可选 `xyz` 地址。
+3. **跨所保证金率自动减仓 Guardian（新增 [margin-guardian.ts](../src/varlighter/margin-guardian.ts)，接入 [engine.ts](../src/varlighter/engine.ts) / [live.ts](../src/varlighter/live.ts) / [views.ts](../src/varlighter/views.ts)）**：
+   - `ArbConfig` 新增可选向后兼容配置（默认 `guardianEnabled: false`，不意外平掉存量用户持仓）：
+     - `guardianEnabled?: boolean`（默认 `false`）
+     - `guardianTriggerPct?: number`（范围 `[40, 95]`，默认 `75`）
+     - `guardianRecoverPct?: number`（范围 `[20, 90]`，默认 `65`，严格要求 `< guardianTriggerPct`）
+     - `guardianIntervalSec?: number`（范围 `[10, 300]`，默认 `30`）
+   - **纯函数决策与滞回状态机（`margin-guardian.ts`）**：
+     - 依据各实盘场所（`lighter`、`rh`、`entropy`、`xyz`）最新账户快照计算保证金使用率 `usagePct = equity > 0 ? clamp((marginUsed ?? (equity - available)) / equity * 100, 0, 100) : null`；当 `xyz` 与 `entropy` 共享同一账户地址时按同一保证金池合并判定不重复计算。
+     - **触发与恢复**：任一活跃场所 `usagePct >= guardianTriggerPct` 时置该场所为 `triggered`：
+       1. 立即通过 `externalBlock` 拦截涉及该场所的新开仓（fail-closed）；
+       2. 从当前涉及该场所且处于 `open` 状态的持仓切片中，按名义额从大到小选出最大 1 笔，触发 `reduceOnly` 双腿减仓（`closeReason: 'margin_guardian'`，跳过 `revert` 保利限价约束、走宽滑点保护平仓，独立于开仓门槛并受既有 `MAX_CLOSE_TRIES = 10` 有界上限约束，遵守 L084）。
+     - **L091 现场重读约束**：每轮巡检发起减仓前必须先强制刷新并核对最新账户快照（若快照过期或拉取失败，记告警与 `stale` 状态、拦截该场所新开仓，但**不凭陈旧快照盲平仓**）；仅当重读后仍高于 `guardianRecoverPct` 时才继续下一片减仓；当 `usagePct <= guardianRecoverPct` 时解除 `triggered` 并记录恢复审计事件。
+     - 定时器使用 `anySignal`（L206）与服务停服联动清理，无定时器泄漏。
+4. **前端界面与只读接口（[views.ts](../src/varlighter/views.ts) / [host.ts](../src/dex/host.ts) / `web/src/varlighter/`）**：
+   - `GET /api/varlighter/arb`（保留只读令牌 `portfolio` 作用域兼容，控制响应体在上限内）返回 `guardian` 状态（开关、各场所当前保证金使用率/快照时刻/触发状态、最近减仓事件）。
+   - `VarLighterArb.tsx` & `varlighter-arb-form.ts`：新增策略档位（标准 / 薄边际 `thin_edge`）、库存模式（离散切片 / 连续净库存滚动 `rolling`）、切片上限（1–30）与跨所保证金 Guardian 配置（开关、触发%、恢复%、巡检秒数）及顶部实时保证金使用率指示条；补充 `rh|xyz` 快捷开启支持。
+   - `VarLighterReady.tsx` / `VarLighterLive.tsx` / `VarLighterAccounts.tsx`：自动组合列表覆盖 `rh|xyz`；实盘准备页凭据表单新增可选 **XYZ（独立账户 / Hyperliquid 子账户）** 凭据卡片（含可选所属主账户地址，与 `entropy_scalp` 同构）；账户页正确区分 `xyz` 独立账户与复用 `entropy` 共享保证金两种态。
+
+### 67.3 影响面、待改/新增文件清单、失败时的表现与回滚
+
+- **待新增文件**：
+  - `src/varlighter/margin-guardian.ts`
+  - `test/dex-margin-guardian.test.ts`
+  - `test/dex-rolling-inventory.test.ts`
+- **待修改文件**：
+  - 后端：`src/varlighter/model.ts`、`src/varlighter/arb-adaptive.ts`、`src/varlighter/live.ts`、`src/varlighter/backtest.ts`、`src/dex/keys.ts`、`src/varlighter/livekeys.ts`、`src/varlighter/accounts.ts`、`src/varlighter/orders.ts`、`src/varlighter/engine.ts`、`src/varlighter/views.ts`、`src/dex/host.ts`、`src/varlighter/arb-history.ts`（如需透传 `profile`）、`scripts/dev-varlighter.ts`、`scripts/test.ts`（注册新增测试文件）。
+  - 前端：`web/src/varlighter/varlighter-arb-form.ts`、`web/src/varlighter/VarLighterArb.tsx`、`web/src/varlighter/ArbAdaptivePanel.tsx`、`web/src/varlighter/VarLighterLive.tsx`、`web/src/varlighter/VarLighterAccounts.tsx`、`web/src/varlighter/VarLighterReady.tsx`、`web/src/varlighter/varlighter-form.ts`、`web/src/varlighter/varlighter.css`（如有最小必要样式）。
+  - 测试：`test/dex-arb-adaptive.test.ts`、`test/dex-live.test.ts`、`test/dex-livekeys.test.ts`、`test/dex-keys.test.ts`、`test/dex-orders.test.ts`、`test/dex-accounts.test.ts`、`web/test/varlighter-arb-form.test.mjs`、`web/test/varlighter-form.test.mjs`（以及新增的两个测试文件）。
+- **失败时的表现**：
+  - `arbConfig` 新字段校验非法（如 `guardianRecoverPct >= guardianTriggerPct`、`maxClipsPerPair > 30`、未知 `profile`/`inventoryMode`）返回 400 且不落盘不污染内存。
+  - `xyz` 子账户归属核验不符或与主 `entropy` 同址：录入凭据与下单前均 fail-closed 拒发，绝不误发到错误账户。
+  - Guardian 账户快照过期/查询失败：fail-closed 暂停该场所新开仓并报警，但绝不凭陈旧快照盲平仓；单笔减仓失败受 `MAX_CLOSE_TRIES` 有界约束并转告警，不陷入死循环。
+  - `rolling` 模式下某片处于 `closing`/未决态时，同配对禁止新开仓；进程重启后所有活跃切片按原有 `LivePosition` 持久化记录正常恢复对账。
+- **回滚（回滚版本 `v0.219.6`，`6253e5a0`）**：
+  - 不改 SQLite 表结构、`config.json` 与已有状态键兼容格式（`arbConfig` 新增字段均可选且有默认值）。
+  - **带 `xyz` 独立凭据时的回滚前置（同第 51 节）**：回滚到 `v0.219.6` 前须先平清全部 `xyz` 实盘持仓并在实盘准备页移除 `xyz` 独立凭据（旧版 `parseLiveKeys` 严格拒绝未知键 `xyz`；若未配置 `xyz` 独立凭据或已移除，可直接无损回滚）。
+
+### 67.4 本次不做（登记）
+
+- 不在平台内代建 Hyperliquid 子账户或做跨所/主子账户 USDC 自动划转（仍在交易所端操作）。
+- 不绕过 `liveSettings.limits.maxOpen` 与 `dailyLossUsd` 全局实盘硬限额（多切片滚动时由用户按需在实盘设置里调大 `maxOpen`）。
+- 不改变 `maker`（第 66 节）与 `entropy_scalp`（第 49–61 节）既有逻辑。
+- 不修改 `install.sh` 与 systemd 单元（除非 `--set-dex-keys` 需支持可选 `xyz` 只读地址时仅作向后兼容补充并同步单测）。
+
+### 67.5 预期验证计划（供新会话编码期执行，并由主会话独立验收）
+
+- **静态与构建**：`pnpm check`、`pnpm build:web`。
+- **后端定向单测**：
+  - `test/dex-arb-adaptive.test.ts`：覆盖 `profile: 'thin_edge'` vs `'standard'` 阈值与 48h 持仓上限差异、`maxClipsPerPair` 1..30 校验、`guardianTriggerPct`/`guardianRecoverPct` 边界校验、`rh|xyz` 组合与 RWA 品种归类。
+  - `test/dex-rolling-inventory.test.ts`：覆盖 `inventoryMode: 'rolling'` 下同向微单叠仓、反向信号触发逐片 `reduceOnly` 滚动减仓与跨零翻边、回归分拍冷却（`revert` 节拍 vs `stop`/`margin_guardian` 紧急免冷却）、以及 `backtest.ts` 因果回测一致性。
+  - `test/dex-margin-guardian.test.ts`：覆盖保证金率计算（含 `xyz` 共享与独立两种账户态）、≥75% 触发新开仓拦截 + 按最大名义额逐片 `reduceOnly` 减仓、L091 每次减仓前强制重读现场、快照过期/失败不盲平仓、≤65% 滞回恢复、以及停服清理定时器。
+  - `test/dex-livekeys.test.ts`、`test/dex-keys.test.ts`、`test/dex-orders.test.ts`、`test/dex-accounts.test.ts`、`test/dex-live.test.ts`：覆盖 `xyz` 独立凭据与子账户 `master` 校验、未配 `xyz` 时回退 `entropy` 零破坏、配了 `xyz` 后独立 `vaultAddress` 签名/代理核验/共用签名者 nonce/独立余额去重、带仓拒删与拒换号。
+- **前端与浏览器验收**：
+  - `web/test/varlighter-arb-form.test.mjs`、`web/test/varlighter-form.test.mjs` 覆盖所有新表单字段与校验边界。
+  - 在 `scripts/dev-varlighter.ts` 替身后端（`127.0.0.1`）上分别按 `1280×800` 与 `390×844` 宽度浏览器走查自适应套利页、实盘准备页（XYZ 独立凭据卡片）与账户页，0 Console/Page/CSP 错误、无横向溢出。
+
 

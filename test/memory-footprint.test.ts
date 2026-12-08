@@ -16,6 +16,7 @@ import { createDexCommandStore } from '../src/dex/command-store.ts';
 import { canonicalJson, formatDexCommandId } from '../src/dex/trade-commands.ts';
 import { sendWebAsset } from '../src/http-public.ts';
 import { createMarketServer } from '../src/market/server.ts';
+import { createPerpetualFeed } from '../src/monitor/perpetual-feed.ts';
 import { TRADE_REQUEST_CONFLICT_CODE } from '../src/trade-request.ts';
 import {
   FUNDING_HISTORY_STEP_MS,
@@ -26,6 +27,7 @@ import { HISTORY_STEP_MS, MAX_HISTORY_SAMPLES, VarScreenerHistory } from '../src
 import type { VarStatsListing } from '../src/var-screener/model.ts';
 import { checkpointFile, closeCheckpointWorker } from '../src/varlighter/checkpoint-worker.ts';
 import { hasEnabledLeadWatcher } from '../src/varlighter/lead-runtime-worker.ts';
+import { createConcurrencyGate } from '../src/varlighter/query-worker.ts';
 import { loadWebApp } from '../src/web-assets.ts';
 
 test('checkpointFile 复用单 Worker，缺文件报错不拖垮后续检查点，closeCheckpointWorker 正常收尾', async () => {
@@ -295,5 +297,134 @@ test('openVarFundingStore 紧凑 Float64Array 序列与 computeFundingStability 
   } finally {
     store.close();
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('checkpointFile 在 closeCheckpointWorker 后立刻重入不会被旧 Worker exit 误杀', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tp-mem-ckpt-race-'));
+  const file = join(dir, 'sample.sqlite');
+  const db = new DatabaseSync(file);
+  try {
+    db.exec('PRAGMA journal_mode=WAL; CREATE TABLE t (id INTEGER PRIMARY KEY); INSERT INTO t VALUES (1);');
+    await checkpointFile(file);
+    // 立刻关闭旧 Worker 并紧接发起新检查点：旧 Worker 的异步 exit 事件不得清空新 Worker 的 inflight。
+    closeCheckpointWorker();
+    db.exec('INSERT INTO t VALUES (2);');
+    const next = await checkpointFile(file);
+    assert.equal(next.busy, 0);
+    assert.ok(Number.isFinite(next.sqliteMs) && next.sqliteMs >= 0);
+  } finally {
+    closeCheckpointWorker();
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('hasEnabledLeadWatcher 缺表返回 false，但遇损坏或不可读文件 fail-open 返回 true', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tp-mem-lead-err-'));
+  const emptyDbFile = join(dir, 'empty.sqlite');
+  const corruptFile = join(dir, 'corrupt.sqlite');
+  try {
+    const emptyDb = new DatabaseSync(emptyDbFile);
+    emptyDb.close();
+    assert.equal(hasEnabledLeadWatcher(emptyDbFile), false, '缺少 lead_watchers 表应返回 false');
+
+    writeFileSync(corruptFile, 'not a valid sqlite file header');
+    assert.equal(hasEnabledLeadWatcher(corruptFile), true, '非缺表打开/读取错误应 fail-open 返回 true');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('createConcurrencyGate 槽位接力交接在微任务抢占下严格不超限', async () => {
+  const gate = createConcurrencyGate(2);
+  let active = 0;
+  let peak = 0;
+  const releases: Array<() => void> = [];
+  const runTask = () => gate(async () => {
+    active++;
+    peak = Math.max(peak, active);
+    await new Promise<void>(resolve => releases.push(resolve));
+    active--;
+    return true;
+  });
+
+  const p1 = runTask();
+  const p2 = runTask();
+  const p3 = runTask(); // 进入 waiters
+  await pause(0);
+  assert.equal(active, 2);
+
+  // 释放任务 1：在任务 3 尚未经微任务恢复前，同步发起任务 4，必须排队不得突破 2。
+  releases.shift()!();
+  const p4 = runTask();
+  await pause(0);
+  assert.equal(peak, 2, '任何时刻并发数不得超过 limit=2');
+
+  while (releases.length > 0) {
+    releases.shift()!();
+    await pause(0);
+  }
+  const results = await Promise.all([p1, p2, p3, p4]);
+  assert.deepEqual(results, [true, true, true, true]);
+  assert.equal(active, 0);
+  assert.equal(peak, 2);
+});
+
+test('perpetual-feed 待提交报价保留目录元数据与 historyIdentity', async () => {
+  const now = 1_700_000_000_000;
+  let onMessage: ((event: { data: unknown }) => void) | undefined;
+  let onOpen: (() => void) | undefined;
+  class FakeSocket {
+    readyState = 1;
+    send() {}
+    close() { this.readyState = 3; }
+    addEventListener(type: string, listener: (event: { data: unknown }) => void) {
+      if (type === 'open') onOpen = () => listener({ data: null });
+      if (type === 'message') onMessage = listener;
+    }
+  }
+  const market = {
+    id: 'bybit:BTCUSDT',
+    exchange: 'bybit' as const,
+    symbol: 'BTCUSDT',
+    base: 'BTC',
+    quoteCurrency: 'USDT',
+    fundingIntervalHours: 4,
+    contractId: 'BTCUSDT-v1',
+  };
+  const feed = createPerpetualFeed({
+    exchanges: [{ id: 'bybit', name: 'Bybit', kind: 'cex' }],
+    discover: async () => [market],
+    subscriptions: (_exchange, markets) => [{ url: 'wss://example.invalid', subscribe: [], markets }],
+    parse: () => [{
+      exchange: 'bybit',
+      symbol: 'BTCUSDT',
+      base: 'BTC',
+      quoteCurrency: 'USDT',
+      bid: 100_000,
+      ask: 100_001,
+      fundingRate: 0.0002,
+      fundingAt: now + 3_600_000,
+      sourceAt: now,
+    }],
+    WebSocketImpl: FakeSocket as never,
+    now: () => now,
+    observationIntervalMs: 60_000,
+  });
+  const unsub = feed.subscribe(() => {});
+  try {
+    await pause(20);
+    onOpen?.();
+    onMessage?.({ data: '{}' });
+    const contracts = feed.fundingView()[0]?.contracts ?? [];
+    assert.equal(contracts.length, 1);
+    const pendingQuote = contracts[0]!.quote;
+    assert.ok(pendingQuote, '待提交报价应在 fundingView 中立即可见');
+    assert.equal(pendingQuote.fundingIntervalHours, 4);
+    assert.ok(pendingQuote.historyIdentity, '待提交报价应已合并 historyIdentity');
+  } finally {
+    unsub();
+    feed.close();
   }
 });

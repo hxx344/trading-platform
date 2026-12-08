@@ -210,9 +210,10 @@ export function createVarScreenerFeed({
     if (batch.length > 0) {
       const written = fundingStore.record(batch, at);
       if (!fromFallback) {
+        const alreadyPolled = lastPollBucketAt === bucketAt;
         lastPollBucketAt = bucketAt;
         lastPollAttemptAt = at;
-        if (written === 0) settledPollBucketAt = bucketAt;
+        if (alreadyPolled && written === 0) settledPollBucketAt = bucketAt;
       }
     }
   }

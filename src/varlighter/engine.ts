@@ -3808,16 +3808,19 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
         file: store.file, symbol: pair.key, kind: pair.kind, from, to: time, windowMs,
         minSamples: settings.global.minSamples, gapMs, livePair, bucket, entryBps, gapBeforeMs,
       };
-      return historyGate(() => runManagedWorker<HistoryWorkerResult>(
-        new Worker(new URL('./history-worker.ts', import.meta.url), isolatedWorkerOptions(job)),
-        {
-          timeoutMs: HISTORY_WORKER_TIMEOUT_MS,
-          unref: true,
-          track: historyWorkers,
-          onTimeout: () => new VarLighterError(504, 'history_timeout', '历史走势加载超时，请缩短窗口重试'),
-          onIncomplete: () => new Error('历史走势加载未完成'),
-        },
-      )).then(result => {
+      return historyGate(() => {
+        if (!running || !looping) return Promise.reject(new Error('历史走势加载未完成'));
+        return runManagedWorker<HistoryWorkerResult>(
+          new Worker(new URL('./history-worker.ts', import.meta.url), isolatedWorkerOptions(job)),
+          {
+            timeoutMs: HISTORY_WORKER_TIMEOUT_MS,
+            unref: true,
+            track: historyWorkers,
+            onTimeout: () => new VarLighterError(504, 'history_timeout', '历史走势加载超时，请缩短窗口重试'),
+            onIncomplete: () => new Error('历史走势加载未完成'),
+          },
+        );
+      }).then(result => {
         const value: History = { points: result.points, samples: result.samples, stats: result.stats };
         const fresh = startAllEpoch === historyEpochAll
           && startPairEpoch === (historyEpochByPair.get(pair.key) ?? 0)
@@ -4004,16 +4007,19 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
         closedPositions: closed,
       };
       const telemetryTrades24h = summarizeArbTelemetry(closed, pair.key, time - 86_400_000, time).trades;
-      return historyGate(() => runManagedWorker<ArbHistoryWorkerResult>(
-        new Worker(new URL('./arb-history-worker.ts', import.meta.url), isolatedWorkerOptions(job)),
-        {
-          timeoutMs: HISTORY_WORKER_TIMEOUT_MS,
-          unref: true,
-          track: historyWorkers,
-          onTimeout: () => new VarLighterError(504, 'history_timeout', '自适应参数演化加载超时，请缩短窗口重试'),
-          onIncomplete: () => new Error('自适应参数演化加载未完成'),
-        },
-      )).then(result => {
+      return historyGate(() => {
+        if (!running || !looping) return Promise.reject(new Error('自适应参数演化加载未完成'));
+        return runManagedWorker<ArbHistoryWorkerResult>(
+          new Worker(new URL('./arb-history-worker.ts', import.meta.url), isolatedWorkerOptions(job)),
+          {
+            timeoutMs: HISTORY_WORKER_TIMEOUT_MS,
+            unref: true,
+            track: historyWorkers,
+            onTimeout: () => new VarLighterError(504, 'history_timeout', '自适应参数演化加载超时，请缩短窗口重试'),
+            onIncomplete: () => new Error('自适应参数演化加载未完成'),
+          },
+        );
+      }).then(result => {
         const value: ArbHistoryCached = {
           points: result.points,
           summary: result.summary,

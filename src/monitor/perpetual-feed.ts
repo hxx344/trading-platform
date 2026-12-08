@@ -195,7 +195,7 @@ export function createPerpetualFeed({
             else owner.ask = { connection, at: stamped, source };
           }
           if (!owner.bid && !owner.ask) sides.delete(key);
-          pendingQuotes.set(key, next);
+          pendingQuotes.set(key, withMarketMetadata(next, market));
           if (transport === 'ws') connection.lastQuoteAt = now;
           state.lastMessageAt = now; state.error = null; attempt = 0;
           if (observationIntervalMs <= 0) observe();

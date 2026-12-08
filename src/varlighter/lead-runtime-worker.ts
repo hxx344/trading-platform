@@ -92,8 +92,11 @@ export function hasEnabledLeadWatcher(file: string): boolean {
     db.exec('PRAGMA busy_timeout=500; PRAGMA query_only=ON; PRAGMA cache_size=-128');
     const row = db.prepare('SELECT 1 AS hit FROM lead_watchers WHERE enabled = 1 LIMIT 1').get() as { hit?: number } | undefined;
     return row?.hit === 1;
-  } catch {
-    return false;
+  } catch (error) {
+    // 明确缺表时可视为无启用监视项；WAL 需恢复、锁冲突或只读打开异常均 fail-open，交由读写 Worker 启动恢复或显式上报错误。
+    const message = error instanceof Error ? error.message : String(error);
+    if (/no such table/i.test(message)) return false;
+    return true;
   } finally {
     try { db?.close(); } catch { /* 忽略关闭错误 */ }
   }

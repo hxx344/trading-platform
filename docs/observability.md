@@ -70,9 +70,9 @@ CI 从 `deploy/install.sh` 读取固定 Node，由 `scripts/ci-signal-plan.mjs` 
 
 ## 6 内存治理与运行护栏（v0.228.0 起）
 
-改动定级 R3（涉及 `deploy/*.service` 单元环境变量与多进程 Worker/SQLite 运行时边界，不改交易语义、接口协议与数据库结构版本号）。回滚版本 `v0.227.0`：不新增迁移或配置项，直接回退即可。
+改动定级 R3（涉及 `deploy/*.service` 单元环境变量与多进程 Worker/SQLite 运行时边界，不改交易语义、接口协议与数据库结构版本号）。回滚版本 `v0.227.2`：不新增迁移或配置项，直接回退即可。
 
-- **进程内存硬护栏（`deploy/trading-platform*.service`）**：全部服务单元在 `EnvironmentFile=` 之前默认设置 `MALLOC_ARENA_MAX=2`（抑制 glibc 多 arena 原生堆膨胀）与按进程分级的 `NODE_OPTIONS=--max-old-space-size=...`（执行器 384 MB、DEX 512 MB、行情 384 MB、控制面 128 MB、MEV Worker 384 MB），仍允许通过环境文件覆盖。
+- **进程内存硬护栏（`deploy/trading-platform*.service`）**：全部服务单元在 `EnvironmentFile=` 之前默认设置 `MALLOC_ARENA_MAX=2`（抑制 glibc 多 arena 原生堆膨胀）与按进程分级的 `NODE_OPTIONS=--max-old-space-size=...`（执行器 384 MB、DEX 512 MB、行情 384 MB、控制面 128 MB、MEV Worker 384 MB）；其中执行器与 MEV Worker 可在 `/etc/trading-platform/environment` 中覆盖，其余 3 个按白名单投影环境文件的服务（控制面、DEX、行情）需通过 systemd drop-in 覆盖。
 - **行情进程遥测**：`GET /market/v1/status` 返回 `process: { rss, heapUsed, loopDelayMs }`（20 ms 分辨率、60 秒 p99 窗口），`src/service/health-watch.ts` 读取后随 `GET /api/host` 展示行情服务 RSS 与事件循环 p99 延迟。
 - **DEX 进程（`src/varlighter/*`、`src/dex/command-store.ts`）**：WAL 检查点改为懒启动单复用的低堆限制 Worker（`maxOldGenerationSizeMb: 64`，空闲 5 分钟自动退出）；`lead-runtime-worker` 启动前只读检查 `lead_watchers` 是否有 `enabled = 1`，全暂停时不拉起常驻 Worker；查询/录制/领先测速 Worker 均设置 `resourceLimits` 且后台历史查询并发限流 2；`RollingWindow` 压缩阈值降至 256，深度截断上限降至 1000 档，非 Variational 场景流历史窗口缩至 3 分钟；空闲 `tickReader` 5 分钟关闭；Lighter Go WASM 签名器提供 `close()` 并在替换、清理缓存和退出时释放；`trackers`（非活跃上限 48）与 `retainedClaims`（上限 2000，永不驱逐 `rowKey === null` 的纯停发兜底记录）改为有界 LRU。
 - **行情进程（`src/var-screener/*`、`src/monitor/perpetual-feed.ts`、`src/vendor/perpetual-metrics-reader.mjs`）**：`var-screener` 24 小时滚动历史改用按需倍增的环形 `Float64Array`，7 天资金费索引改用 stride-4 `Float64Array` 紧凑序列；15 分钟资金费桶落盘后跳过同桶多余的 30 秒全市场扫描（留一次 2 分钟补录，降级路径照常写入）；目录快照带版本号与 `unsupportedUntil` 失效边界避免空转重建；永续外部指标缓存拉取即投影裁剪未用字段；WS 盘口热路径原地更新对象。

@@ -13,7 +13,7 @@ import {
 } from './entropy-cost.ts';
 import type { DepthSnapshot, HyperliquidStream, LiveStream } from './feeds.ts';
 import { createMakerPaperSimulator, type MakerPairMarketContext } from './maker-paper.ts';
-import { evaluateMakerSignal, vwapByQty } from './maker-signal.ts';
+import { computeEntropyLagMs, evaluateMakerSignal, vwapByQty } from './maker-signal.ts';
 import {
   DEFAULT_MAKER_PAIR,
   MAKER_ACTIVE_KEY,
@@ -459,19 +459,26 @@ export function createMakerEngine(options: MakerEngineOptions) {
 
     const entropyDepth = entStream?.depth(entry.entropySpec.id) ?? null;
     const lighterDepth = hedgeStream?.depth(entry.hedgeSpec.id, 0) ?? null;
+    const entropyStreamAliveAt = entropyDepth ? (entStream?.segmentAliveAt?.(nowMs) ?? null) : null;
+    const lighterStreamAliveAt = lighterDepth ? (hedgeStream?.segmentAliveAt?.(nowMs) ?? null) : null;
     const entropyMedianLagMs = entStream && 'medianLagMs' in entStream && typeof entStream.medianLagMs === 'function'
       ? entStream.medianLagMs()
       : null;
     const entropySrcMs = entropyDepth?.src ?? null;
 
     let binanceFeature = null;
+    let binanceStreamAliveAt: number | null = null;
     const bSym = entry.binanceMatch?.symbol ?? null;
     if (bSym) {
-      binanceFeature = sim.binanceSnapshot(bSym, nowMs, shortMs, longMs);
-      if (!binanceFeature) {
-        const top = options.binanceFeed.top(bSym, nowMs);
-        if (top && top.bid > 0 && top.ask >= top.bid) {
-          binanceFeature = sim.onBinanceQuote(bSym, top);
+      const liveTop = options.binanceFeed.top(bSym, nowMs);
+      if (liveTop && liveTop.bid > 0 && liveTop.ask >= liveTop.bid) {
+        binanceFeature = sim.binanceSnapshot(bSym, nowMs, shortMs, longMs);
+        if (!binanceFeature || binanceFeature.at < liveTop.at) {
+          binanceFeature = sim.onBinanceQuote(bSym, liveTop);
+        }
+        const feedStatus = options.binanceFeed.status();
+        if (feedStatus.connected && feedStatus.lastMessageAt !== null) {
+          binanceStreamAliveAt = Math.min(nowMs, Math.max(liveTop.at, feedStatus.lastMessageAt));
         }
       }
     }
@@ -496,10 +503,13 @@ export function createMakerEngine(options: MakerEngineOptions) {
         : { grossFeeBps: fallbackFee, rebateRate: 0, netFeeBps: fallbackFee },
       lighterTakerFeeBps: options.hedgeVenueFeeBps(entry.hedgeVenue, entry.hedgeSpec),
       binanceFeature,
+      binanceStreamAliveAt,
       entropyDepth,
       entropySrcMs,
       entropyMedianLagMs,
+      entropyStreamAliveAt,
       lighterDepth,
+      lighterStreamAliveAt,
     };
   }
 
@@ -611,9 +621,13 @@ export function createMakerEngine(options: MakerEngineOptions) {
             maxQuoteAgeMs: cfg.limits.maxQuoteAgeSec * 1_000,
             maxEntropyLagMs: cfg.limits.maxEntropyLagMs,
             binance: ctx.binanceFeature,
+            binanceStreamAliveAt: ctx.binanceStreamAliveAt,
             entropyDepth: ctx.entropyDepth,
             entropySrcMs: ctx.entropySrcMs,
+            entropyMedianLagMs: ctx.entropyMedianLagMs,
+            entropyStreamAliveAt: ctx.entropyStreamAliveAt,
             lighterDepth: ctx.lighterDepth,
+            lighterStreamAliveAt: ctx.lighterStreamAliveAt,
             basisEbBps: basis.basisEbBps,
             entropySpec: ctx.entropySpec,
             lighterSpec: ctx.lighterSpec,
@@ -629,8 +643,8 @@ export function createMakerEngine(options: MakerEngineOptions) {
       else if (identityMismatch) blocker = '行情价格偏差过大';
       else if (options.streamsRunning() && slotBlocked) blocker = '深度订阅槽位已满';
       else if (evalRes?.globalCancelReason) blocker = evalRes.globalCancelReason;
-      else if ((pCfg.enabled || Boolean(heldPos)) && options.streamsRunning() && (!ctx.entropyDepth || !ctx.lighterDepth)) {
-        blocker = !ctx.entropyDepth ? 'Entropy 深度未就绪' : 'Lighter 深度未就绪';
+      else if ((pCfg.enabled || Boolean(heldPos)) && options.streamsRunning() && (!ctx.binanceFeature || !ctx.entropyDepth || !ctx.lighterDepth)) {
+        blocker = !ctx.binanceFeature ? 'Binance 领先流未就绪或过期' : !ctx.entropyDepth ? 'Entropy 深度未就绪' : 'Lighter 深度未就绪';
       }
 
       const hedgeQtyL = hedgeMid && hedgeMid > 0 ? pCfg.notionalUsd / hedgeMid : 0;
@@ -643,7 +657,10 @@ export function createMakerEngine(options: MakerEngineOptions) {
         : true;
       if (!blocker && !lighterImpactOk) blocker = 'Lighter 深度不足';
 
-      const entLagMs = ctx.entropySrcMs !== null ? Math.max(0, t - ctx.entropySrcMs) : ctx.entropyMedianLagMs;
+      const rawEntLagMs = ctx.entropyDepth
+        ? computeEntropyLagMs(t, ctx.entropyDepth.at, ctx.entropySrcMs, ctx.entropyMedianLagMs, cfg.limits.maxQuoteAgeSec * 1_000)
+        : ctx.entropyMedianLagMs;
+      const entLagMs = rawEntLagMs !== null ? Math.max(0, rawEntLagMs) : null;
       const oneWayNet = (makerFee?.netFeeBps ?? ctx.entropyMakerFee.netFeeBps) + ctx.lighterTakerFeeBps;
 
       candidates.push({

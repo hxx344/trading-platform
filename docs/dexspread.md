@@ -2631,7 +2631,7 @@ DEX 页面发送策略设置、配对策略切换、双腿实盘与单边剥头�
      - Binance 短窗朝打穿我方挂单方向急动 ≥ `toxicMoveBps`（默认 3 bps）；
      - Binance `ofiScore` 反向超阈值；
      - `predFairE` 穿越我方挂单保护边界；
-     - Entropy 行情滞后 `now - srcE > maxEntropyLagMs`（默认 800 ms）或任一腿报价过期/断流；
+     - Entropy 实时传输滞后超限（近期快照按 `max(entropyDepth.at - srcE, medianLagMs)`、静默盘口按 `medianLagMs` 判断，默认 `maxEntropyLagMs = 800 ms`，不把盘口未变动的空闲时长误算为滞后）或任一腿报价过期/断流（新鲜度结合 `segmentAliveAt` 连接段存活证明，静默盘口不误报过期、断线与假死仍 fail-closed）；
      - Lighter 实时深度不足覆盖当前挂单名义金额。
 
 ### 66.4 观察模式模拟盘的高保真撮合口径（拟新增 `src/varlighter/maker-paper.ts`）

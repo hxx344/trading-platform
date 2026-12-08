@@ -295,9 +295,17 @@ export interface MakerSignalInput {
   maxQuoteAgeMs: number;
   maxEntropyLagMs: number;
   binance: BinanceFeatureSnapshot | null;
+  /** Binance 领先流当前连接段存活证明时刻（可选；未传时退回 binance.at）。 */
+  binanceStreamAliveAt?: number | null;
   entropyDepth: DepthSnapshot | null;
   entropySrcMs: number | null;
+  /** Entropy WS 滚动中位滞后（毫秒，可选）；静默盘口超过 maxQuoteAgeMs 后用于持续监控全流拥堵。 */
+  entropyMedianLagMs?: number | null;
+  /** Entropy 行情流当前连接段存活证明时刻（可选；避免 l2Book 盘口不变时被误判过期，断流仍 fail-closed）。 */
+  entropyStreamAliveAt?: number | null;
   lighterDepth: DepthSnapshot | null;
+  /** Lighter 行情流当前连接段存活证明时刻（可选；避免 order_book 盘口不变时被误判过期，断流仍 fail-closed）。 */
+  lighterStreamAliveAt?: number | null;
   basisEbBps: number;
   entropySpec: MarketSpec;
   lighterSpec: MarketSpec;
@@ -307,6 +315,42 @@ export interface MakerSignalInput {
   lighterTakerFeeBps: number;
   /** 当前持仓方向与锁定数量；空仓时传 null。 */
   openPosition: { side: MakerSide; qty: number } | null;
+}
+
+/**
+ * 计算行情有效新鲜时刻：连接段存活证明时刻（不晚于 now 且不早于盘口自身接收时刻）可证明“盘口未变化而非断流”，
+ * 连接断开或静默假死时 streamAliveAt 为 null 或停滞，仍严格按 maxQuoteAgeMs fail-closed。
+ */
+export function effectiveFreshAt(quoteAt: number, streamAliveAt: number | null | undefined, now: number): number {
+  if (typeof streamAliveAt === 'number' && Number.isFinite(streamAliveAt) && streamAliveAt >= quoteAt) {
+    return Math.min(now, streamAliveAt);
+  }
+  return quoteAt;
+}
+
+/**
+ * 计算 Entropy 实时行情传输滞后（毫秒）：
+ * - 单条 l2Book 快照的真实网络/撮合滞后是 `entropyDepth.at - entropySrcMs`，而非 `now - entropySrcMs`
+ *   （后者会把 Hyperliquid 盘口静默未变动的空闲时长误算成滞后）；
+ * - 快照处于近期窗口（`now - entropyDepth.at <= maxQuoteAgeMs`）内时，取单快照滞后与全流中位滞后的较大值，
+ *   既拦截单标的突发滞后，也拦截整条 WS 拥堵；
+ * - 盘口已静默超过 `maxQuoteAgeMs`（由存活证明确认连接健康）时，单快照的历史到达抖动不再代表当前状态，
+ *   改以全流中位滞后为准（缺失时回退单快照滞后）。
+ */
+export function computeEntropyLagMs(
+  now: number,
+  entropyDepthAt: number,
+  entropySrcMs: number | null,
+  entropyMedianLagMs: number | null | undefined,
+  maxQuoteAgeMs: number,
+): number | null {
+  const snapLag = entropySrcMs !== null && Number.isFinite(entropySrcMs) ? entropyDepthAt - entropySrcMs : null;
+  const medLag = typeof entropyMedianLagMs === 'number' && Number.isFinite(entropyMedianLagMs) ? entropyMedianLagMs : null;
+  if (now - entropyDepthAt <= maxQuoteAgeMs) {
+    if (snapLag !== null && medLag !== null) return Math.max(snapLag, medLag);
+    return snapLag ?? medLag;
+  }
+  return medLag ?? snapLag;
 }
 
 export interface MakerQuoteCandidate {
@@ -406,11 +450,17 @@ export function evaluateMakerSignal(input: MakerSignalInput): MakerSignalEvaluat
     globalCancelReason,
   });
 
-  if (!binance || now - binance.at > input.maxQuoteAgeMs) return empty('Binance 领先流未就绪或过期');
-  if (!entropyDepth || now - entropyDepth.at > input.maxQuoteAgeMs) return empty('Entropy L2 盘口未就绪或过期');
-  if (!lighterDepth || now - lighterDepth.at > input.maxQuoteAgeMs) return empty('Lighter L2 盘口未就绪或过期');
+  if (!binance || now - effectiveFreshAt(binance.at, input.binanceStreamAliveAt, now) > input.maxQuoteAgeMs) {
+    return empty('Binance 领先流未就绪或过期');
+  }
+  if (!entropyDepth || now - effectiveFreshAt(entropyDepth.at, input.entropyStreamAliveAt, now) > input.maxQuoteAgeMs) {
+    return empty('Entropy L2 盘口未就绪或过期');
+  }
+  if (!lighterDepth || now - effectiveFreshAt(lighterDepth.at, input.lighterStreamAliveAt, now) > input.maxQuoteAgeMs) {
+    return empty('Lighter L2 盘口未就绪或过期');
+  }
 
-  const entropyLagMs = input.entropySrcMs !== null ? now - input.entropySrcMs : null;
+  const entropyLagMs = computeEntropyLagMs(now, entropyDepth.at, input.entropySrcMs, input.entropyMedianLagMs, input.maxQuoteAgeMs);
   if (entropyLagMs !== null && entropyLagMs > input.maxEntropyLagMs) {
     return empty(`Entropy 行情滞后 ${Math.round(entropyLagMs)} ms > ${input.maxEntropyLagMs} ms`);
   }

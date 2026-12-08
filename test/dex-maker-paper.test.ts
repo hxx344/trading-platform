@@ -739,3 +739,193 @@ test('SQLite 状态写失败原子回滚 updateConfig/stop/resetPaper、启动�
     store.close();
   }
 }));
+
+test('createMakerEngine 静默健康盘口不触发误过期/误滞后阻塞，view 显示真实传输滞后且断流仍撤单', () => withTempDir('tp-maker-quiet-', dir => {
+  let clock = 500_000;
+  const dbPath = join(dir, VARLIGHTER_FILE);
+  const store = openVarLighterStore(dbPath);
+  const eBook = makeBook(clock, 181.90, 182.05, 5, 5, clock - 260);
+  const lBook = makeBook(clock, 182.20, 182.30, 20, 20, clock);
+  let entAliveAt: number | null = clock;
+  let lighterAliveAt: number | null = clock;
+  let entMedianLag: number | null = 260;
+  let binanceConnected = true;
+  let binanceLastMsg: number | null = clock;
+  const bQuote = { bid: 182.05, ask: 182.10, bidQty: 5, askQty: 5, at: clock };
+  try {
+    const maker = createMakerEngine({
+      store,
+      now: () => clock,
+      monoNow: () => clock,
+      log: () => {},
+      getVenueMarkets: v => v === 'entropy' ? [ENT_SPEC] : v === 'lighter' ? [LIGHTER_SPEC] : [],
+      getVenueMarket: (v, s) => v === 'entropy' && s === 'NVDA' ? ENT_SPEC : v === 'lighter' && s === 'NVDA' ? LIGHTER_SPEC : undefined,
+      getStream: v => ({
+        depth: () => (v === 'entropy' ? eBook : lBook),
+        topAt: () => null,
+        segmentAliveAt: () => (v === 'entropy' ? entAliveAt : lighterAliveAt),
+        medianLagMs: () => (v === 'entropy' ? entMedianLag : null),
+      }) as unknown as ReturnType<Parameters<typeof createMakerEngine>[0]['getStream']>,
+      isDepthSubscribed: () => true,
+      isDepthSlotFull: () => false,
+      streamsRunning: () => true,
+      pairsSnapshot: () => [],
+      feeSnapshot: () => null,
+      fallbackEntropyFeeBps: () => 0.2,
+      hedgeVenueFeeBps: () => 0,
+      binanceFeed: {
+        top: () => (binanceConnected ? bQuote : null),
+        isSubscribed: () => binanceConnected,
+        matchMakerSymbol: () => ({ symbol: 'NVDAUSDT', baseAsset: 'NVDA', quoteAsset: 'USDT' }),
+        status: () => ({
+          catalogAt: clock, catalogOkAt: clock, catalogError: null,
+          connected: binanceConnected, lastMessageAt: binanceLastMsg,
+          reconnects: 0, lastError: null, targetCount: 1, subscribedCount: binanceConnected ? 1 : 0,
+          lag: {
+            windowMs: 300_000,
+            rawMs: { n: 1, min: 10, p50: 10, p90: 10, max: 10 },
+            clock: { offsetMs: 0, rttMs: 20, at: clock },
+            clockError: null,
+            adjustedMs: { p50: 10, p90: 10 },
+            exchangeQueueMs: { n: 1, min: 5, p50: 5, p90: 5, max: 5 },
+            wireRawMs: { n: 1, min: 12, p50: 12, p90: 12, max: 12 },
+            wireAdjustedMs: { p50: 12, p90: 12 },
+          },
+        }),
+      },
+      onConfigOrStateChanged: () => {},
+    });
+    maker.rebuildCandidates();
+    maker.updateConfig({ on: true, pairs: { [PAIR]: { ...DEFAULT_MAKER_PAIR, enabled: true, minEdgeBps: 1.0 } } });
+    maker.onBinanceTick('NVDAUSDT', bQuote, clock);
+    maker.onVenueDepth('entropy', ENT_SPEC.id, eBook, entMedianLag);
+    maker.onVenueDepth('lighter', LIGHTER_SPEC.id, lBook, null);
+
+    // 静默 2.55 秒（此时 now - src = 2810 ms）与静默 8 秒（> maxQuoteAgeSec=5s），只要连接存活，候选无滞后/过期阻塞
+    clock += 2_550;
+    entAliveAt = clock - 100;
+    lighterAliveAt = clock - 100;
+    binanceLastMsg = clock - 100;
+    maker.tick(clock);
+    const v1 = maker.view({ touch: false }).candidates.find(c => c.pairKey === PAIR)!;
+    assert.equal(v1.blocker, null, `静默 2.55s 不应误报滞后：${v1.blocker}`);
+    assert.equal(v1.entropyLagMs, 260);
+    assert.ok(maker.view({ touch: false }).activeOrders.length > 0, '静默健康期应保持活跃挂单而非被误撤');
+
+    clock += 5_500; // 共静默 8.05 秒 > 5 秒
+    entAliveAt = clock - 200;
+    lighterAliveAt = clock - 150;
+    binanceLastMsg = clock - 150;
+    maker.tick(clock);
+    const v2 = maker.view({ touch: false }).candidates.find(c => c.pairKey === PAIR)!;
+    assert.equal(v2.blocker, null, `静默 8s 但 WS 存活不应误报过期：${v2.blocker}`);
+    assert.equal(v2.entropyLagMs, 260);
+    assert.ok(maker.view({ touch: false }).activeOrders.some(o => o.status === 'resting'), '挂单应继续 resting 不被误撤');
+
+    // 模拟 Entropy WS 假死（segmentAliveAt 变为 null）：立即阻塞并进入 pending_cancel
+    entAliveAt = null;
+    maker.tick(clock);
+    const vDead = maker.view({ touch: false }).candidates.find(c => c.pairKey === PAIR)!;
+    assert.equal(vDead.blocker, 'Entropy L2 盘口未就绪或过期');
+    assert.ok(maker.view({ touch: false }).activeOrders.every(o => o.status === 'pending_cancel'));
+
+    // 恢复 Entropy WS 并重新挂单，验证 Binance 断流后 100ms 内（仍在 maxQuoteAgeSec 内）即刻 fail-closed 撤单且 view 显式报阻塞
+    clock += 1_000;
+    entAliveAt = clock - 50;
+    lighterAliveAt = clock - 50;
+    binanceLastMsg = clock - 50;
+    maker.tick(clock); // 旧单撤单生效
+    clock += 100;
+    entAliveAt = clock - 20;
+    lighterAliveAt = clock - 20;
+    binanceLastMsg = clock - 20;
+    const freshBQuote = { bid: 182.05, ask: 182.10, bidQty: 5, askQty: 5, at: clock };
+    bQuote.at = clock;
+    maker.onBinanceTick('NVDAUSDT', freshBQuote, clock);
+    maker.tick(clock);
+    assert.ok(maker.view({ touch: false }).activeOrders.length > 0, '恢复后应重新发出挂单');
+
+    clock += 100; // 仅过 100ms（远小于 maxQuoteAgeSec=5s），Binance 断流（top 返回 null）
+    binanceConnected = false;
+    entAliveAt = clock;
+    lighterAliveAt = clock;
+    maker.tick(clock);
+    const vBinDead = maker.view({ touch: false }).candidates.find(c => c.pairKey === PAIR)!;
+    assert.equal(vBinDead.blocker, 'Binance 领先流未就绪或过期', 'Binance 断流须立即 fail-closed，不得回退旧缓存');
+    assert.ok(maker.view({ touch: false }).activeOrders.every(o => o.status === 'pending_cancel'), 'Binance 断流须立刻触发全撤');
+    maker.close();
+  } finally {
+    store.close();
+  }
+}));
+
+test('静默健康盘口下 Markout 采样与 L084 紧急减险正常放行，断流时 fail-closed', () => {
+  let clock = 800_000;
+  const orders: MakerOrderRecord[] = [];
+  const trades: MakerTradeRecord[] = [];
+  const sim = createMakerPaperSimulator({
+    now: () => clock,
+    onOrderUpdate: o => orders.push({ ...o }),
+    onTradeClosed: tr => trades.push({ ...tr }),
+  });
+  sim.updateConfig({
+    on: true,
+    limits: { maxQuoteAgeSec: 2 },
+    paper: { strictness: 'optimistic', simPlaceLatencyMs: 0, simCancelLatencyMs: 0, simFillNotifyMs: 100, simHedgeLatencyMs: 100 },
+    pairs: { [PAIR]: { ...DEFAULT_MAKER_PAIR, enabled: true, minEdgeBps: 0, exitEdgeBps: 0, maxHoldSec: 10, stopLossBps: 500, toxicMoveBps: 100 } },
+  });
+
+  // 1) 开仓并完成对冲（记录 entryMicroB = 182.10，entryLighterMid = 182.30）
+  sim.stepPair(makeCtx(clock, { bidE: 182.00, askE: 182.10, bidL: 182.25, askL: 182.35, microB: 182.10 }), clock);
+  const buyOrd = sim.activeOrders().find(o => o.side === 'buy')!;
+  clock += 100;
+  sim.stepPair(makeCtx(clock, { bidE: 182.00, askE: 182.10, bidL: 182.25, askL: 182.35, microB: 182.10 }), clock);
+  clock += 50;
+  sim.stepPair(makeCtx(clock, { bidE: buyOrd.quotePrice - 0.1, askE: buyOrd.quotePrice, bidL: 182.25, askL: 182.35, microB: 182.10 }), clock);
+  clock += 250;
+  sim.tickTimers(clock, () => makeCtx(clock, { bidE: 182.00, askE: 182.10, bidL: 182.25, askL: 182.35, microB: 182.10 }));
+  assert.equal(sim.activePositions().length, 1);
+
+  // 2) +1.2s：盘口已静默 5s（> maxQuoteAgeSec=2s）但 streamAliveAt 新鲜 -> 1s Markout 正常写入
+  const quietBaseAt = clock - 3_800;
+  clock += 1_200;
+  sim.tickTimers(clock, () => ({
+    ...makeCtx(quietBaseAt, { bidE: 182.00, askE: 182.10, bidL: 182.45, askL: 182.55, microB: 182.30 }),
+    binanceStreamAliveAt: clock - 100,
+    lighterStreamAliveAt: clock - 100,
+  }));
+  const after1s = orders.filter(o => o.id === buyOrd.id).at(-1)!;
+  assert.ok(after1s.markout1sBps !== null && after1s.markout1sBps > 0, '连接存活时静默盘口应正常采集 +1s Markout');
+  assert.ok(after1s.markoutL1sBps !== null && after1s.markoutL1sBps > 0);
+
+  // 3) +3.2s：盘口静默且 streamAliveAt=null（断流）-> +3s Markout 保持 null（fail-closed）
+  clock += 2_000;
+  sim.tickTimers(clock, () => ({
+    ...makeCtx(quietBaseAt, { bidE: 182.00, askE: 182.10, bidL: 182.65, askL: 182.75, microB: 182.50 }),
+    binanceStreamAliveAt: null,
+    lighterStreamAliveAt: null,
+  }));
+  const after3s = orders.filter(o => o.id === buyOrd.id).at(-1)!;
+  assert.equal(after3s.markout3sBps, null, '断流时不得写入 +3s Markout');
+  assert.equal(after3s.markoutL3sBps, null);
+
+  // 4) 超出 maxHoldSec=10s 且盘口静默 65s（> EMERGENCY_CLOSE_MAX_QUOTE_AGE_MS=60s）：
+  //    先验断流（streamAliveAt=null）不强平并记 closeRetries=1；再验连接存活（streamAliveAt 新鲜）立即完成减险平仓。
+  clock += 70_000;
+  const staleAt = clock - 65_000;
+  sim.stepPair({
+    ...makeCtx(staleAt, { bidE: 182.00, askE: 182.10, bidL: 182.25, askL: 182.35, microB: 182.10 }),
+    entropyStreamAliveAt: null,
+    lighterStreamAliveAt: null,
+  }, clock);
+  assert.equal(sim.activePositions().length, 1, '盘口超 60s 且无存活证明时不得强平');
+  assert.equal(sim.activePositions()[0]!.closeRetries, 1);
+
+  sim.stepPair({
+    ...makeCtx(staleAt, { bidE: 182.00, askE: 182.10, bidL: 182.25, askL: 182.35, microB: 182.10 }),
+    entropyStreamAliveAt: clock - 100,
+    lighterStreamAliveAt: clock - 100,
+  }, clock);
+  assert.equal(sim.activePositions().length, 0, '连接存活时静默超过 60s 的盘口应能完成 L084 紧急减险平仓');
+  assert.equal(trades.length, 1);
+});

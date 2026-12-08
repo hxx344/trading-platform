@@ -4125,3 +4125,43 @@ test('HyperliquidStream.segmentAliveAt 与静默提前 ping：静默健康流由
     stream.close();
   }
 });
+
+test('LighterStream.segmentAliveAt：连接存活期间按 lastMessageAt 续期，假死超时或断线后 fail-closed', () => {
+  let clock = T0;
+  let sock!: SocketLike;
+  const stream = new LighterStream({
+    venue: 'lighter',
+    now: () => clock,
+    connect: () => {
+      sock = {
+        readyState: 1,
+        onopen: null, onmessage: null, onclose: null, onerror: null,
+        send: () => {},
+        close: () => { sock.readyState = 3; },
+      };
+      return sock;
+    },
+  });
+  try {
+    stream.start();
+    sock.onopen?.({});
+    assert.equal(stream.segmentAliveAt(clock), null, '未收到 market_stats 快照前未开段');
+    sock.onmessage?.({ data: JSON.stringify({ type: 'subscribed/market_stats', channel: 'market_stats:all', market_stats: { '1': { market_id: 1, best_bid_price: '100', best_ask_price: '101' } } }) });
+    assert.equal(stream.segmentAliveAt(clock), T0);
+
+    clock = T0 + 2_000;
+    sock.onmessage?.({ data: JSON.stringify({ type: 'pong' }) });
+    assert.equal(stream.segmentAliveAt(clock + 300), T0 + 2_000);
+
+    // 超过 LIVE_SLACK_MS（5s）未收到任何消息：fail-closed 返回 null
+    assert.equal(stream.segmentAliveAt(T0 + 2_000 + 5_001), null);
+
+    // 断线后仅历史段内返回受 segment.end 限制的存活时刻
+    clock = T0 + 2_500;
+    sock.onclose?.({});
+    assert.equal(stream.segmentAliveAt(T0 + 1_500), T0 + 1_500);
+    assert.equal(stream.segmentAliveAt(T0 + 2_100), null);
+  } finally {
+    stream.close();
+  }
+});

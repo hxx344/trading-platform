@@ -472,6 +472,14 @@ export class LighterStream implements LiveStream {
     return Math.max(segment.start, fallbackAt, lastAtOrBefore(this.topChanges.get(marketId) ?? [], t) ?? segment.start);
   }
 
+  /** t 时刻所在连续连接区间的存活证明时刻（未断线且已收包时的 lastMessageAt，历史分段为 segment.end，不晚于 t）；不在连续区间返回 null。 */
+  segmentAliveAt(t: number): number | null {
+    const segment = this.segmentAt(this.topSegments, t);
+    if (!segment) return null;
+    const alive = segment.end ?? (this.state.lastMessageAt ?? segment.start);
+    return Math.min(t, Math.max(segment.start, alive));
+  }
+
   setDepthMarkets(markets: ReadonlyMap<number, string>): void {
     const next = new Set(markets.keys());
     for (const id of this.depthIds) if (!next.has(id)) {

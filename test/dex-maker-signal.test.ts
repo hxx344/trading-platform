@@ -5,7 +5,9 @@ import {
   BinanceLeadTracker,
   alignMakerQty,
   checkToxicCancelForOrder,
+  computeEntropyLagMs,
   computeMicroprice,
+  effectiveFreshAt,
   evaluateMakerSignal,
   hyperliquidTickAt,
   roundEntropyPostOnlyPrice,
@@ -195,4 +197,138 @@ test('evaluateMakerSignal 门禁、毒流立即撤单绕过 minQuoteLifeMs 与�
   // 毒流检测不受 minQuoteLifeMs 节流，急跌直接触发撤买
   const toxic = checkToxicCancelForOrder('buy', 181.98, 181.90, { ...binance, velShortBps: -4.0 }, params);
   assert.equal(toxic.toxic, true);
+});
+
+test('静默但健康的盘口不误报 Entropy 滞后或过期，真实高滞后与断流仍严格拦截', () => {
+  const t = 1_700_000_050_000;
+  const binance = {
+    at: t - 50,
+    src: t - 70,
+    bid: 182.05,
+    ask: 182.10,
+    microB: 182.08,
+    imbB: 0.2,
+    velShortBps: 0.4,
+    velLongBps: 0.8,
+    ofiScore: 0.2,
+  };
+  const params = { ...DEFAULT_MAKER_PAIR, notionalUsd: 300, minEdgeBps: 1.0 };
+
+  // 场景 1：Entropy 盘口静默 2550 ms（at = t - 2550），但该条推送真实传输滞后仅 260 ms（at - src = 260 ms），
+  // 旧逻辑算 now - src = 2810 ms 会误报 > 800 ms；新逻辑应正常放行。
+  const quietUnderAge = evaluateMakerSignal({
+    now: t,
+    params,
+    maxQuoteAgeMs: 5_000,
+    maxEntropyLagMs: 800,
+    binance,
+    binanceStreamAliveAt: t - 50,
+    entropyDepth: makeBook(t - 2_550, 181.90, 182.05, 5, t - 2_810),
+    entropySrcMs: t - 2_810,
+    entropyMedianLagMs: 266,
+    entropyStreamAliveAt: t - 120,
+    lighterDepth: makeBook(t - 100, 182.20, 182.25, 10),
+    lighterStreamAliveAt: t - 100,
+    basisEbBps: 0,
+    entropySpec: ENT_SPEC,
+    lighterSpec: LIGHTER_SPEC,
+    entropyMakerNetFeeBps: -0.09,
+    lighterTakerFeeBps: 0,
+    openPosition: null,
+  });
+  assert.equal(quietUnderAge.ready, true, `静默 2.55s 但传输滞后 260ms 不应被误拦：${quietUnderAge.blockReason}`);
+  assert.equal(quietUnderAge.globalCancelReason, null);
+
+  // 场景 2：三腿盘口均静默超过 maxQuoteAgeMs（12s > 5s），但三条 WS 连接存活证明均新鲜（< 5s），应正常放行
+  const quietOverAge = evaluateMakerSignal({
+    now: t,
+    params,
+    maxQuoteAgeMs: 5_000,
+    maxEntropyLagMs: 800,
+    binance: { ...binance, at: t - 12_000 },
+    binanceStreamAliveAt: t - 200,
+    entropyDepth: makeBook(t - 12_000, 181.90, 182.05, 5, t - 12_950),
+    entropySrcMs: t - 12_950, // 12s 前的一次瞬间 950ms 抖动，在全流中位已恢复 260ms 时不应永久卡死
+    entropyMedianLagMs: 260,
+    entropyStreamAliveAt: t - 300,
+    lighterDepth: makeBook(t - 12_000, 182.20, 182.25, 10),
+    lighterStreamAliveAt: t - 150,
+    basisEbBps: 0,
+    entropySpec: ENT_SPEC,
+    lighterSpec: LIGHTER_SPEC,
+    entropyMakerNetFeeBps: -0.09,
+    lighterTakerFeeBps: 0,
+    openPosition: null,
+  });
+  assert.equal(quietOverAge.ready, true, `连接存活时静默盘口不应误判过期：${quietOverAge.blockReason}`);
+
+  // 场景 3：Entropy 连接假死/断流（streamAliveAt 为 null 或停滞超 5s），仍严格 fail-closed 拦截
+  const deadStream = evaluateMakerSignal({
+    now: t,
+    params,
+    maxQuoteAgeMs: 5_000,
+    maxEntropyLagMs: 800,
+    binance,
+    entropyDepth: makeBook(t - 6_000, 181.90, 182.05, 5, t - 6_250),
+    entropySrcMs: t - 6_250,
+    entropyMedianLagMs: 250,
+    entropyStreamAliveAt: null,
+    lighterDepth: makeBook(t - 100, 182.20, 182.25, 10),
+    basisEbBps: 0,
+    entropySpec: ENT_SPEC,
+    lighterSpec: LIGHTER_SPEC,
+    entropyMakerNetFeeBps: -0.09,
+    lighterTakerFeeBps: 0,
+    openPosition: null,
+  });
+  assert.equal(deadStream.ready, false);
+  assert.equal(deadStream.globalCancelReason, 'Entropy L2 盘口未就绪或过期');
+
+  // 场景 4：盘口静默但 Entropy 全流中位滞后飙升至 1150 ms > 800 ms，必须立即撤单拦截
+  const congestedStream = evaluateMakerSignal({
+    now: t,
+    params,
+    maxQuoteAgeMs: 5_000,
+    maxEntropyLagMs: 800,
+    binance,
+    entropyDepth: makeBook(t - 12_000, 181.90, 182.05, 5, t - 12_250),
+    entropySrcMs: t - 12_250,
+    entropyMedianLagMs: 1_150,
+    entropyStreamAliveAt: t - 200,
+    lighterDepth: makeBook(t - 100, 182.20, 182.25, 10),
+    basisEbBps: 0,
+    entropySpec: ENT_SPEC,
+    lighterSpec: LIGHTER_SPEC,
+    entropyMakerNetFeeBps: -0.09,
+    lighterTakerFeeBps: 0,
+    openPosition: null,
+  });
+  assert.equal(congestedStream.ready, false);
+  assert.ok(congestedStream.globalCancelReason?.includes('1150 ms'));
+
+  // 工具函数边界校验：streamAliveAt 不得超过 now，且不得早于 quoteAt；静默缺中位回退 snapLag；负滞后时钟偏差不误拦
+  assert.equal(effectiveFreshAt(1_000, 5_000, 3_000), 3_000);
+  assert.equal(effectiveFreshAt(2_000, 1_000, 3_000), 2_000);
+  assert.equal(computeEntropyLagMs(t, t - 2_550, t - 2_810, 250, 5_000), 260);
+  assert.equal(computeEntropyLagMs(t, t - 100, t - 1_050, 250, 5_000), 950);
+  assert.equal(computeEntropyLagMs(t, t - 12_000, t - 12_950, null, 5_000), 950, '静默超窗且无全流中位时保守回退单快照滞后');
+  assert.equal(computeEntropyLagMs(t, t - 100, t - 50, null, 5_000), -50, '轻微时钟超前产生负滞后不应被误拦');
+  const clockSkewOk = evaluateMakerSignal({
+    now: t,
+    params,
+    maxQuoteAgeMs: 5_000,
+    maxEntropyLagMs: 800,
+    binance,
+    entropyDepth: makeBook(t - 100, 181.90, 182.05, 5, t - 50),
+    entropySrcMs: t - 50,
+    entropyMedianLagMs: null,
+    lighterDepth: makeBook(t - 100, 182.20, 182.25, 10),
+    basisEbBps: 0,
+    entropySpec: ENT_SPEC,
+    lighterSpec: LIGHTER_SPEC,
+    entropyMakerNetFeeBps: -0.09,
+    lighterTakerFeeBps: 0,
+    openPosition: null,
+  });
+  assert.equal(clockSkewOk.ready, true, '轻微负滞后时钟偏差不应触发滞后拦截');
 });

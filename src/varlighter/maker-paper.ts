@@ -13,6 +13,7 @@ import {
   BasisDecompositionTracker,
   BinanceLeadTracker,
   checkToxicCancelForOrder,
+  effectiveFreshAt,
   evaluateMakerSignal,
   hyperliquidTickAt,
   shouldRequote,
@@ -125,14 +126,17 @@ export interface MakerPairMarketContext {
   /** Entropy Taker 费用拆分（仅紧急减险市价平仓时用）。 */
   entropyTakerFee: { grossFeeBps: number; rebateRate: number; netFeeBps: number };
   lighterTakerFeeBps: number;
-  /** 领先流实时快照。 */
+  /** 领先流实时快照与连接存活证明时刻。 */
   binanceFeature: BinanceFeatureSnapshot | null;
-  /** 最新 Entropy L2 盘口与交易所来源时间戳。 */
+  binanceStreamAliveAt?: number | null;
+  /** 最新 Entropy L2 盘口、交易所来源时间戳与连接存活证明时刻。 */
   entropyDepth: DepthSnapshot | null;
   entropySrcMs: number | null;
   entropyMedianLagMs: number | null;
-  /** 最新 Lighter L2 盘口。 */
+  entropyStreamAliveAt?: number | null;
+  /** 最新 Lighter L2 盘口与连接存活证明时刻。 */
   lighterDepth: DepthSnapshot | null;
+  lighterStreamAliveAt?: number | null;
 }
 
 export interface MakerPaperRuntimeState {
@@ -896,10 +900,11 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
       if (elapsed < 1_000) continue;
       const ctx = lookupContext(mo.pairKey);
       const maxAgeMs = config.limits.maxQuoteAgeSec * 1_000;
-      const microNow = ctx?.binanceFeature && nowMs - ctx.binanceFeature.at <= maxAgeMs
+      const microNow = ctx?.binanceFeature && nowMs - effectiveFreshAt(ctx.binanceFeature.at, ctx.binanceStreamAliveAt, nowMs) <= maxAgeMs
         ? ctx.binanceFeature.microB
         : null;
-      const lighterNow = ctx?.lighterDepth && ctx.lighterDepth.bid > 0 && ctx.lighterDepth.ask >= ctx.lighterDepth.bid && nowMs - ctx.lighterDepth.at <= maxAgeMs
+      const lighterNow = ctx?.lighterDepth && ctx.lighterDepth.bid > 0 && ctx.lighterDepth.ask >= ctx.lighterDepth.bid
+        && nowMs - effectiveFreshAt(ctx.lighterDepth.at, ctx.lighterStreamAliveAt, nowMs) <= maxAgeMs
         ? (ctx.lighterDepth.bid + ctx.lighterDepth.ask) / 2
         : null;
       const dir = mo.side === 'buy' ? 1 : -1;
@@ -1174,8 +1179,8 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
             hasBooks
             && ctx.entropyDepth!.at > 0
             && ctx.lighterDepth!.at > 0
-            && nowMs - ctx.entropyDepth!.at <= emergencyMaxAgeMs
-            && nowMs - ctx.lighterDepth!.at <= emergencyMaxAgeMs,
+            && nowMs - effectiveFreshAt(ctx.entropyDepth!.at, ctx.entropyStreamAliveAt, nowMs) <= emergencyMaxAgeMs
+            && nowMs - effectiveFreshAt(ctx.lighterDepth!.at, ctx.lighterStreamAliveAt, nowMs) <= emergencyMaxAgeMs,
           );
           if (booksReadyForUnwind && ctx.entropyDepth && ctx.lighterDepth) {
             pos.closeRetries = 0;
@@ -1211,9 +1216,13 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
         maxQuoteAgeMs: config.limits.maxQuoteAgeSec * 1_000,
         maxEntropyLagMs: config.limits.maxEntropyLagMs,
         binance: ctx.binanceFeature,
+        binanceStreamAliveAt: ctx.binanceStreamAliveAt,
         entropyDepth: ctx.entropyDepth,
         entropySrcMs: ctx.entropySrcMs,
+        entropyMedianLagMs: ctx.entropyMedianLagMs,
+        entropyStreamAliveAt: ctx.entropyStreamAliveAt,
         lighterDepth: ctx.lighterDepth,
+        lighterStreamAliveAt: ctx.lighterStreamAliveAt,
         basisEbBps: getBasisTracker(ctx.pairKey).basisEbBps,
         entropySpec: ctx.entropySpec,
         lighterSpec: ctx.lighterSpec,

@@ -1308,18 +1308,24 @@ function heldApxPosition(id: string, now: number) {
 }
 
 test('CoW 金库同一 FOK 重入后按最终到账恢复，原预对冲与未发对冲分别处理', async t => {
-  for (const preHedged of [true, false]) await t.test(preHedged ? '保留已发空单并停机' : '按实际数量首次对冲', async () => {
+  for (const { name, preHedged, crashAfterFinalize } of [
+    { name: '保留已发空单并仅撤同账户 CoW 买单', preHedged: true, crashAfterFinalize: false },
+    { name: '终局事务提交后断电，重启按相同 UID 撤单', preHedged: true, crashAfterFinalize: true },
+    { name: '按实际数量首次对冲', preHedged: false, crashAfterFinalize: false },
+  ]) await t.test(name, async () => {
     const dir = mkdtempSync(join(tmpdir(), 'apyx-cow-final-surplus-'));
     const now = 1_800_000_000_000;
-    const world = await createVmVaultWorld({ ownerAddr: OTHER_ADDR, operatorAddr: TEST_ADDR, nowSec: now / 1000 });
-    const cow = makeFakeCow();
+    const world = await createVmVaultWorld({ ownerAddr: OTHER_ADDR, operatorAddr: TEST_ADDR, nowSec: now / 1000, vaultVersion: 3 });
+    let historyUnavailable = false;
+    const cow = makeFakeCow({ failList: () => historyUnavailable });
     const bn = makeFakeBinance({ now: () => now, bid: '100', ask: '100.1', shortQty: '0' });
     const open = () => new ApyxExecEngine({ dataDir: dir, getMonitorSnapshot: () => makeSnapshot({ now }),
       binance: bn.connector, binanceBinding: BINANCE_BINDING, cowClient: cow.client, createRpcClient: () => world.rpc,
-      now: () => now, sleep: async () => {}, log: () => {} });
+      now: () => now, sleep: async () => {}, log: () => {}, fetchImpl: async () => { throw new Error('离线测试'); } });
     let engine = open();
     try {
       await engine.setupWallet({ ...world.binding, operatorPrivateKey: TEST_PK });
+      if (preHedged && !crashAfterFinalize) await engine.recoverOnBoot(new AbortController().signal);
       const minimum = 500n * 10n ** 18n;
       const oldReceived = (minimum + 20n * 10n ** 18n).toString();
       const received = (minimum + (preHedged ? 5n : 40n) * 10n ** 18n).toString();
@@ -1330,6 +1336,23 @@ test('CoW 金库同一 FOK 重入后按最终到账恢复，原预对冲与未�
         sellAmountRaw: remote.sellAmount, buyAmountRaw: remote.buyAmount, executedSellRaw: '0', executedBuyRaw: '0', accountedApxRaw: '0',
         limitPriceUsd: 0.8, anchorCrAtCreate: 1, discountPct: 20, validTo: remote.validTo, status: 'open',
         createdAt: now, updatedAt: now, cancelRequestedAt: null, error: null });
+      const oldBook = { ...remote };
+      fillCowReport(oldBook, oldReceived);
+      cow.orders.set(remote.uid, oldBook);
+      const peerUids: string[] = [];
+      const kyberHashes: string[] = [];
+      if (preHedged) {
+        const original = engine.store.getCowOrder(remote.uid)!;
+        // 同库九笔活单超过普通 bumpOrderEpoch 门槛。两个账户的 Kyber 买单仍使用该金库的同一协议 nonce。
+        for (let i = 1; i <= 9; i++) {
+          const peer = historicalCowOrder(world.vaultAddress, remote.validTo + i, BigInt(remote.sellAmount), minimum, false, TEST_PK);
+          cow.orders.set(peer.uid, peer);
+          engine.store.insertCowOrder({ ...original, orderUid: peer.uid, validTo: peer.validTo });
+          peerUids.push(peer.uid);
+        }
+        kyberHashes.push(seedExecKyberOrder(engine.store, world.vaultAddress, 54001, now),
+          seedExecKyberOrder(engine.store, world.vaultAddress, 54002, now, { binanceAccountKey: 'another-account' }));
+      }
       const positionId = 'original-buy';
       assert.ok(engine.store.claimProvisionalBuyFill({ orderUid: remote.uid, positionId, hedgeRatio: 1,
         executedSellRaw: remote.sellAmount, executedBuyRaw: oldReceived, blockNumber: 26_599_998,
@@ -1339,13 +1362,23 @@ test('CoW 金库同一 FOK 重入后按最终到账恢复，原预对冲与未�
         assert.equal(result.ok, true);
         engine.store.markProvisionalHedged(remote.uid, positionId, now);
       }
-      engine.close();
-      const oldBook = { ...remote };
-      fillCowReport(oldBook, oldReceived);
-      cow.orders.set(remote.uid, oldBook);
       await world.settle(remote, received);
-      engine = open();
-      await engine.recoverOnBoot(new AbortController().signal);
+      if (crashAfterFinalize) {
+        const proof = await readOnchainCowFilledAmount(world.rpc, remote.uid, {});
+        assert.ok(engine.store.finalizeProvisionalBuyFill({ orderUid: remote.uid, executedSellRaw: proof.amount.toString(),
+          executedBuyRaw: received, updatedAt: now, finalized: proof })?.haltReason);
+        assert.deepEqual(engine.store.listUidOnlyCowCancels().map(o => o.orderUid).sort(), peerUids.toSorted());
+        assert.equal(world.broadcastVaultCalls.length, 0);
+        historyUnavailable = true;
+      }
+      if (preHedged && !crashAfterFinalize) {
+        await engine.tick();
+      } else {
+        engine.close();
+        engine = open();
+        await engine.recoverOnBoot(new AbortController().signal);
+      }
+      historyUnavailable = false;
       const order = engine.store.getCowOrder(remote.uid)!;
       assert.equal(order.status, 'filled');
       assert.equal(order.provisionalState, 'finalized');
@@ -1360,13 +1393,27 @@ test('CoW 金库同一 FOK 重入后按最终到账恢复，原预对冲与未�
       assert.equal(pos.hedgedStrcQty, preHedged ? '5.2' : '5.4');
       assert.equal(engine.store.positionFillState(pos), 'verified');
       assert.equal(bn.placed.length, 1);
-      if (preHedged) assert.match(engine.store.getMeta('halt_reason') ?? '', /最终到账/);
+      if (preHedged) {
+        assert.match(engine.store.getMeta('halt_reason') ?? '', /最终到账/);
+        const [tx] = engine.store.listRecentVaultTxs(2, world.vaultAddress);
+        assert.deepEqual(tx?.orderUids.toSorted(), peerUids.toSorted());
+        assert.deepEqual(world.broadcastVaultCalls.map(call => call.fn), ['invalidateOrders']);
+      }
       engine.close();
       engine = open();
       await engine.recoverOnBoot(new AbortController().signal);
       assert.equal(bn.placed.length, 1);
       assert.equal(engine.store.getPosition(positionId)?.status, pos.status);
       assert.equal(engine.stateView().bootRecovered, true);
+      if (preHedged) {
+        for (const uid of peerUids) assert.equal(engine.store.getCowOrder(uid)?.status, 'canceled');
+        for (const hash of kyberHashes) assert.equal(engine.store.getKyberOrder(hash)?.status, 'open');
+        const vault = await world.getVaultStateView();
+        assert.equal(vault.orderEpoch, 1n);
+        assert.equal(vault.protocolNonce, 0n);
+        assert.equal(vault.paused, false);
+        assert.deepEqual(world.broadcastVaultCalls.map(call => call.fn), ['invalidateOrders']);
+      }
     } finally {
       engine.close();
       rmSync(dir, { recursive: true, force: true });

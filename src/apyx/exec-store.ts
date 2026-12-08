@@ -601,6 +601,7 @@ export class ApyxExecStore {
     this.ensureColumn('apyx_cow_orders', 'base_asset', "TEXT DEFAULT 'apxUSD'");
     this.ensureColumn('apyx_cow_orders', 'entry_vault_rate', 'REAL');
     this.ensureColumn('apyx_cow_orders', 'rollover_state', 'TEXT');
+    this.ensureColumn('apyx_cow_orders', 'cancel_uid_only', 'INTEGER NOT NULL DEFAULT 0');
     this.ensureColumn('apyx_cow_orders', 'provisional_state', 'TEXT');
     this.ensureColumn('apyx_cow_orders', 'provisional_block_number', 'INTEGER');
     this.ensureColumn('apyx_cow_orders', 'provisional_block_hash', 'TEXT');
@@ -1666,6 +1667,11 @@ export class ApyxExecStore {
     return rows.map(r => this.mapCowOrder(r));
   }
 
+  listUidOnlyCowCancels(): ApyxCowOrderRecord[] {
+    return this.db.prepare(`SELECT * FROM apyx_cow_orders WHERE mode = 'live' AND side = 'buy_apx'
+      AND status = 'canceling' AND cancel_uid_only = 1 ORDER BY created_at, order_uid`).all().map(row => this.mapCowOrder(row));
+  }
+
   listRecentCowOrders(limit = 50, mode?: ApyxExecMode): ApyxCowOrderRecord[] {
     const sql = mode
       ? 'SELECT * FROM apyx_cow_orders WHERE mode = ? ORDER BY created_at DESC LIMIT ?'
@@ -1951,10 +1957,11 @@ export class ApyxExecStore {
           this.setMeta('halt_reason', haltReason);
           this.clearRuntimeIntent();
           // 与停机一同提交。恢复仅需按原 UID 补撤，已送达的撤单和仍在确认的成交保留原状态。
-          this.db.prepare(`UPDATE apyx_cow_orders SET status = 'canceling', updated_at = ?, error = ?
+          this.db.prepare(`UPDATE apyx_cow_orders SET cancel_uid_only = 1, status = 'canceling', updated_at = ?,
+              error = CASE WHEN status = 'canceling' THEN error ELSE ? END
             WHERE mode = 'live' AND side = 'buy_apx' AND wallet_mode = ? AND lower(owner) = ?
               AND lower(vault_address) IS ? AND binance_account_key IS ? AND valid_to > ?
-              AND status IN ('prepared','open','unknown') AND (provisional_state IS NULL OR provisional_state = 'reorg_reverted')`)
+              AND status IN ('prepared','open','unknown','canceling') AND (provisional_state IS NULL OR provisional_state = 'reorg_reverted')`)
             .run(params.updatedAt, haltReason, order.walletMode, lower(order.owner), order.vaultAddress?.toLowerCase() ?? null,
               order.binanceAccountKey ?? pos.binanceAccountKey ?? null, Math.floor(params.updatedAt / 1000));
         }

@@ -9,6 +9,7 @@ import { APYX_CONTRACTS, COW_CONTRACTS } from '../../src/apyx/contracts.ts';
 import { DEFAULT_APYX_EXEC_CONFIG } from '../../src/apyx/exec-types.ts';
 import { DEFAULT_FLASH_LOOP_CONFIG, FLASH_LOOP_CONTRACTS, MORPHO_APY_USDC_LLTV_18 } from '../../src/apyx/flash-loop-types.ts';
 import { registerModuleHttp } from '../../src/module-routes.ts';
+import { makeAlertsSnapshot } from '../../test/helpers/apyx-fixtures.ts';
 import { FLASH_LOOP_BINDING_STORAGE_KEY } from '../src/apyx-flash-loop-binding.ts';
 import { VAULT_BINDING_STORAGE_KEY } from '../src/apyx-vault-binding.ts';
 import { VAULT_DEPLOY_CONSTRUCTOR_TYPES } from '../src/apyx-vault-deploy.ts';
@@ -32,19 +33,7 @@ function makeArtifactJson(kind) {
 }
 
 function makeSnapshot(now) {
-  return {
-    generatedAt: now,
-    protocol: { cappedCr: 0.99, cappedCrAt: now, apyVaultRate: 1.4696, apxSupply: 25_000_000, apySupply: 15_000_000 },
-    ratios: { apxToCr: 0.985, apyToVault: 0.98, apyToNav: 0.965, zone: 'normal' },
-    curves: {
-      apxUsdc: { pool: APYX_CONTRACTS.curveApxUsdc, buyPrice: 0.98, sellPrice: 0.975, usdcBalance: 2_000_000, apxBalance: 2_000_000 },
-      apyApx: { pool: APYX_CONTRACTS.curveApyApx, buyPrice: 1.46, sellPrice: 1.45, apxBalance: 1_500_000, apyBalance: 1_000_000 },
-    },
-    morpho: { markets: [] },
-    strc: { markPrice: 100, oracleUsd: 100, liveEstimatedCr: 0.99, offHours: false, updatedAt: now },
-    sources: { rpc: { ok: true, at: now, error: null }, morpho: { ok: true, at: now, error: null }, strc: { ok: true, at: now, error: null } },
-    storage: { persisted: true, degraded: false, error: null, oracleRounds: 1, sampleCount: 1, backfillState: 'done', oldestOracleAt: now, latestOracleAt: now, oldestSampleAt: now, latestSampleAt: now },
-  };
+  return makeAlertsSnapshot({ at: now });
 }
 
 function makeExecState(bound, now) {
@@ -289,10 +278,30 @@ function makeStubModule(handlers) {
     key: 'apyx',
     enabled: () => true,
     routes: [
-      { method: 'GET', path: '/api/apyx', handle: () => ({ status: 200, body: makeSnapshot(now) }) },
-      { method: 'GET', path: '/api/apyx/exec/state', handle: () => ({ status: 200, body: makeExecState(handlers.getCowBound(), now) }) },
+      { method: 'GET', path: '/api/apyx', handle: async () => (handlers.onSnapshot ? handlers.onSnapshot(now) : { status: 200, body: makeSnapshot(now) }) },
+      {
+        method: 'GET',
+        path: '/api/apyx/history',
+        handle: () => {
+          const snap = makeSnapshot(now);
+          return {
+            status: 200,
+            body: {
+              range: '7d',
+              from: now - 7 * 86_400_000,
+              to: now,
+              generatedAt: now,
+              storage: snap.storage,
+              reference: snap.reference,
+              samples: [],
+              oracleRounds: [],
+            },
+          };
+        },
+      },
+      { method: 'GET', path: '/api/apyx/exec/state', handle: () => (handlers.onCowState ? handlers.onCowState(now) : { status: 200, body: makeExecState(handlers.getCowBound(), now) }) },
       { method: 'GET', path: '/api/apyx/exec/events', handle: () => ({ status: 200, body: { events: [] } }) },
-      { method: 'GET', path: '/api/apyx/flash-loop/state', handle: () => ({ status: 200, body: makeFlashState(handlers.getLoopBound(), now) }) },
+      { method: 'GET', path: '/api/apyx/flash-loop/state', handle: () => (handlers.onFlashState ? handlers.onFlashState(now) : { status: 200, body: makeFlashState(handlers.getLoopBound(), now) }) },
       { method: 'GET', path: '/api/apyx/flash-loop/events', handle: () => ({ status: 200, body: { events: [] } }) },
       { method: 'POST', path: '/api/apyx/exec/wallet/setup', handle: async ctx => handlers.onCowSetup(await ctx.readJson()) },
       { method: 'POST', path: '/api/apyx/flash-loop/wallet/setup', handle: async ctx => handlers.onLoopSetup(await ctx.readJson()) },
@@ -687,5 +696,127 @@ describe('Apyx 一键部署与自动生成热钱包浏览器验收', () => {
     await page.getByText(/新部署的循环贷金库.*已自动绑定/).waitFor({ timeout: 8_000 });
     assert.equal(loopCalls.length, 2);
     assert.equal(computeAddress(loopCalls[1].operatorPrivateKey).toLowerCase(), freshOp);
+  });
+
+  test('R3 二轮回归：监控页 loading→ready 无 Hooks 崩溃、绑定退避切页不卡死、外部绑完后清零内存会话', async t => {
+    let snapshotFirst = true;
+    let cowBound = null;
+    let cowStateStatus = 200;
+    let loopBound = null;
+    let loopTransientOnce = true;
+    const loopCalls = [];
+    const nonce = 21;
+    const predictedLoopVault = getCreateAddress({ from: COLD_OWNER, nonce }).toLowerCase();
+
+    const stub = makeStubModule({
+      getCowBound: () => cowBound,
+      getLoopBound: () => loopBound,
+      onSnapshot: async now => {
+        if (snapshotFirst) {
+          snapshotFirst = false;
+          await new Promise(resolve => setTimeout(resolve, 120));
+        }
+        return { status: 200, body: makeSnapshot(now) };
+      },
+      onCowState: now => {
+        if (cowStateStatus === 401) return { status: 401, body: { code: 'unauthorized', error: '会话已失效' } };
+        return { status: 200, body: makeExecState(cowBound, now) };
+      },
+      onCowSetup: () => ({ status: 409, body: { code: 'vault_code_missing', error: '节点尚未同步' } }),
+      onLoopSetup: body => {
+        loopCalls.push(body);
+        if (loopTransientOnce) {
+          loopTransientOnce = false;
+          return { status: 409, body: { code: 'vault_code_missing', error: '节点尚未同步到部署区块' } };
+        }
+        const operator = computeAddress(body.operatorPrivateKey).toLowerCase();
+        loopBound = {
+          vaultAddress: body.vaultAddress.toLowerCase(),
+          expectedOwner: body.expectedOwner.toLowerCase(),
+          expectedCodeHash: body.expectedCodeHash.toLowerCase(),
+          marketId: body.marketId.toLowerCase(),
+          operator,
+        };
+        return { status: 200, body: makeFlashState(loopBound, Date.now()) };
+      },
+    });
+    const site = await serve(t, () => ({
+      moduleHttp: registerModuleHttp([stub]),
+      shell: () => ({ modules: { apyx: true }, monitor: null }),
+    }));
+
+    // 1) P0-1 回归：默认进入 #/apyx 命中 loading 早返回再过渡到 ready 视图，不得触发 React Hooks 顺序崩溃
+    const page = await openPage(t, browser, site, viewport);
+    await injectMockColdWallet(page, { account: COLD_OWNER, nonce, txHash: `0x${'77'.repeat(32)}`, deployedAddress: predictedLoopVault, runtimeCode: RUNTIME });
+    await page.goto(`${site.origin}/#/apyx`);
+    await page.getByText('正在读取 Apyx 链上与 Morpho 状态…').waitFor({ timeout: 3_000 }).catch(() => {});
+    await page.getByRole('heading', { name: 'Curve 池深与滑点' }).waitFor({ timeout: 8_000 });
+    await checkApyxLayout(page, 'monitor-ready-1280');
+
+    // 2) P1-1 回归：切到循环贷部署并上链，首轮 409 进入 2.5s 重试退避期间切回监控页卸载 FlashLoopBindSection 再切回，不得永久卡死在 binding 态
+    await page.goto(`${site.origin}/#/apyx/flash-loop`);
+    await page.getByRole('tab', { name: '一键部署新金库' }).waitFor();
+    const generatedOp = (await page.locator('.apyx-pill.apyx-mono[title^="0x"]').first().getAttribute('title'))?.trim().toLowerCase() ?? '';
+    await page.locator('input[type="file"]').first().setInputFiles({
+      name: 'MorphoLoopVault.json',
+      mimeType: 'application/json',
+      buffer: Buffer.from(makeArtifactJson('loop'), 'utf8'),
+    });
+    await page.getByRole('button', { name: /连接 MockColdWallet/ }).click();
+    await page.getByRole('button', { name: '用冷钱包部署并自动绑定' }).click();
+    await page.getByRole('button', { name: '部署并自动绑定', exact: true }).click();
+    await page.getByText(/服务端节点尚未同步到新部署的区块/).waitFor({ timeout: 8_000 });
+
+    // 退避睡眠期间真正切去监控页（确认监控页独有标题渲染、循环贷子面板已卸载），再切回循环贷
+    await page.goto(`${site.origin}/#/apyx`);
+    await page.getByRole('heading', { name: 'Curve 池深与滑点' }).waitFor({ timeout: 5_000 });
+    await page.goto(`${site.origin}/#/apyx/flash-loop`);
+    await page.getByRole('button', { name: '重试绑定' }).waitFor({ timeout: 8_000 });
+    assert.equal(loopCalls.length, 1, '卸载期间应已取消退避重试定时器，不重复发请求');
+
+    // 点击「重试绑定」直接成功进入就绪态
+    await page.getByRole('button', { name: '重试绑定' }).click();
+    await page.getByText(/新部署的循环贷金库.*已自动绑定/).waitFor({ timeout: 8_000 });
+    assert.equal(loopCalls.length, 2);
+    assert.equal(computeAddress(loopCalls[1].operatorPrivateKey).toLowerCase(), generatedOp);
+
+    // 3) P2-1 回归：CoW 部署上链后退避期间切去监控页，期间模拟外部/另一标签页在服务端完成绑定；随后即便发生 401，ApyxPage 托管内存会话已被清零，绝不误弹本页内存备份恢复卡
+    const cowVault = getCreateAddress({ from: COLD_OWNER, nonce }).toLowerCase();
+    await page.goto(`${site.origin}/#/apyx/wallet`);
+    await page.getByRole('tab', { name: '一键部署新金库' }).waitFor();
+    const cowAutoOp = (await page.locator('.apyx-pill.apyx-mono[title^="0x"]').first().getAttribute('title'))?.trim().toLowerCase() ?? '';
+    await page.locator('input[type="file"]').first().setInputFiles({
+      name: 'CowSignerVault.json',
+      mimeType: 'application/json',
+      buffer: Buffer.from(makeArtifactJson('cow'), 'utf8'),
+    });
+    const connectCowBtn = page.getByRole('button', { name: /连接 MockColdWallet/ });
+    if (await connectCowBtn.isVisible().catch(() => false)) {
+      await connectCowBtn.click();
+    }
+    await page.getByRole('button', { name: '用冷钱包部署并自动绑定' }).click();
+    await page.getByRole('button', { name: '部署并自动绑定', exact: true }).click();
+    await page.getByText(/服务端节点尚未同步到新部署的区块/).waitFor({ timeout: 8_000 });
+
+    // 切去监控页，并模拟服务端已由另一标签页绑定完成
+    await page.goto(`${site.origin}/#/apyx`);
+    await page.getByRole('heading', { name: 'Curve 池深与滑点' }).waitFor({ timeout: 5_000 });
+    cowBound = {
+      vaultAddress: cowVault,
+      expectedOwner: COLD_OWNER,
+      expectedCodeHash: RUNTIME_HASH,
+      domainName: 'Vault',
+      domainVersion: '1',
+      operator: cowAutoOp,
+    };
+    await page.goto(`${site.origin}/#/apyx/wallet`);
+    await page.getByText('金库状态与 Owner 操作台').first().waitFor({ timeout: 10_000 }).catch(async () => {
+      await page.getByText(/已配置|已绑定|金库地址/).first().waitFor({ timeout: 10_000 });
+    });
+
+    // 紧接着触发 /api/apyx/exec/state 401，确认绝不误弹本页内存备份恢复卡
+    cowStateStatus = 401;
+    await page.getByText('无法读取 Apyx 热钱包状态').waitFor({ timeout: 10_000 });
+    assert.equal(await page.getByText(/本页内存备份与续期恢复/).count(), 0, '外部完成绑定后发生 401 不得误弹未绑定恢复卡');
   });
 });

@@ -410,23 +410,26 @@ export function ApyxPage({ tab, onExpired }: { tab: ApyxTab; onExpired: () => vo
     }
   }, [refreshing, live, histLive, onExpired]);
 
-  if (tab === 'monitor' && !live.data) {
-    if (live.status === 'error' || live.status === 'offline') {
-      return <StatePanel kind="error" title="无法读取 Apyx 监控数据" detail={live.error?.message ?? '网络离线'}>
-        <button type="button" className="button secondary" onClick={() => void live.refresh()}>重试</button>
-      </StatePanel>;
-    }
-    return <StatePanel kind="loading" title="正在读取 Apyx 链上与 Morpho 状态…" />;
-  }
-
-  const snap = live.data;
   const execState = execLive.data;
   const flashState = flashLive.data;
-  const localStale = snap !== null && live.receivedAt !== null && now - live.receivedAt > apyxStaleAfterMs(snap);
-  const isSnapshotStale = Boolean(snap?.stale || localStale);
-  const syncingCached = live.cached === true && live.status === 'loading' && !live.error;
-  const showCachedSyncBanner = syncingCached && (live.receivedAt === null || now - live.receivedAt > APYX_POLL_MS);
-  const zone = zoneMeta(snap?.ratios.zone ?? 'unknown');
+  const cowConfigured = Boolean(execState?.wallet.configured);
+  const flashConfigured = Boolean(flashState?.wallet.configured);
+  useEffect(() => {
+    if (!cowConfigured) return;
+    setCowDeploySession(prev => (
+      prev.operatorPrivateKey || prev.lastDeployed || prev.autoBind.status !== 'idle' || prev.customKeyMode || prev.rpcUrl
+        ? { ...EMPTY_DEPLOY_SESSION }
+        : prev
+    ));
+  }, [cowConfigured]);
+  useEffect(() => {
+    if (!flashConfigured) return;
+    setLoopDeploySession(prev => (
+      prev.operatorPrivateKey || prev.lastDeployed || prev.autoBind.status !== 'idle' || prev.customKeyMode || prev.rpcUrl || prev.wsRpcUrl
+        ? { ...EMPTY_DEPLOY_SESSION }
+        : prev
+    ));
+  }, [flashConfigured]);
   const flashOtherModuleOperators = useMemo(
     () => [
       execState?.wallet.operatorAddress,
@@ -439,6 +442,22 @@ export function ApyxPage({ tab, onExpired }: { tab: ApyxTab; onExpired: () => vo
     () => [flashState?.wallet.operatorAddress, flashState?.wallet.vaultAddress],
     [flashState?.wallet.operatorAddress, flashState?.wallet.vaultAddress],
   );
+
+  if (tab === 'monitor' && !live.data) {
+    if (live.status === 'error' || live.status === 'offline') {
+      return <StatePanel kind="error" title="无法读取 Apyx 监控数据" detail={live.error?.message ?? '网络离线'}>
+        <button type="button" className="button secondary" onClick={() => void live.refresh()}>重试</button>
+      </StatePanel>;
+    }
+    return <StatePanel kind="loading" title="正在读取 Apyx 链上与 Morpho 状态…" />;
+  }
+
+  const snap = live.data;
+  const localStale = snap !== null && live.receivedAt !== null && now - live.receivedAt > apyxStaleAfterMs(snap);
+  const isSnapshotStale = Boolean(snap?.stale || localStale);
+  const syncingCached = live.cached === true && live.status === 'loading' && !live.error;
+  const showCachedSyncBanner = syncingCached && (live.receivedAt === null || now - live.receivedAt > APYX_POLL_MS);
+  const zone = zoneMeta(snap?.ratios.zone ?? 'unknown');
 
   const maxMorphoUtil = snap
     ? snap.morpho.markets.reduce<number | null>(

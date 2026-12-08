@@ -371,7 +371,18 @@ function FlashLoopBindSection({
   const [deployWsRpcUrl, setDeployWsRpcUrl] = useState(() => deploySession?.wsRpcUrl ?? '');
   const deployWsRpcUrlRef = useRef(deployWsRpcUrl);
   deployWsRpcUrlRef.current = deployWsRpcUrl;
-  const [autoBind, setAutoBind] = useState<AutoBindViewState>(() => deploySession?.autoBind ?? { status: 'idle', message: null });
+  const [autoBind, setAutoBind] = useState<AutoBindViewState>(() => {
+    const saved = deploySession?.autoBind;
+    if (saved?.status === 'binding') {
+      return {
+        status: 'failed',
+        message: '自动绑定在切换页面或会话中断时已暂停，请点击「重试绑定」继续，或先备份私钥与下载 profile.json。',
+        canRetry: true,
+        profileFile: saved.profileFile ?? deploySession?.lastDeployed?.profileFile,
+      };
+    }
+    return saved ?? { status: 'idle', message: null };
+  });
   const lastDeployedRef = useRef<{ result: DeployedVaultResult; profileFile: DeployedProfileFile } | null>(deploySession?.lastDeployed ?? null);
   const autoBoundVaultRef = useRef<string | null>(null);
   const bindAbortRef = useRef<AbortController | null>(null);
@@ -468,7 +479,14 @@ function FlashLoopBindSection({
           },
         },
       );
-      if (!dialog.isAlive()) return;
+      if (!dialog.isAlive()) {
+        autoBoundVaultRef.current = result.vaultAddress;
+        onDeployedProfile?.(profileFile);
+        onRememberBinding(pin, { offlineEmergency: false });
+        onCommit?.(next);
+        onDeploySessionChange?.({ ...EMPTY_DEPLOY_SESSION });
+        return;
+      }
       autoBoundVaultRef.current = result.vaultAddress;
       onDeployedProfile?.(profileFile);
       onRememberBinding(pin, { offlineEmergency: false });
@@ -510,7 +528,27 @@ function FlashLoopBindSection({
         onExpired();
         return;
       }
-      if (!dialog.isAlive()) return;
+      if (!dialog.isAlive()) {
+        onDeploySessionChange?.(prev => (
+          prev.autoBind.status === 'binding'
+          && prev.lastDeployed?.result.vaultAddress.toLowerCase() === result.vaultAddress.toLowerCase()
+            ? {
+                ...prev,
+                operatorPrivateKey: key,
+                rpcUrl: deployRpcUrlRef.current,
+                wsRpcUrl: deployWsRpcUrlRef.current,
+                lastDeployed: { result, profileFile },
+                autoBind: {
+                  status: 'failed',
+                  message: '自动绑定在切换页面或会话中断时已暂停，请点击「重试绑定」继续，或先备份私钥与下载 profile.json。',
+                  canRetry: true,
+                  profileFile,
+                },
+              }
+            : prev
+        ));
+        return;
+      }
       const errText = error instanceof Error ? error.message : '绑定循环贷金库失败';
       setAutoBind({
         status: 'failed',

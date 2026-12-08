@@ -108,7 +108,18 @@ export function ApyxWalletTab({
   const [deployRpcUrl, setDeployRpcUrl] = useState(() => deploySession?.rpcUrl ?? '');
   const deployRpcUrlRef = useRef(deployRpcUrl);
   deployRpcUrlRef.current = deployRpcUrl;
-  const [autoBind, setAutoBind] = useState<AutoBindViewState>(() => deploySession?.autoBind ?? { status: 'idle', message: null });
+  const [autoBind, setAutoBind] = useState<AutoBindViewState>(() => {
+    const saved = deploySession?.autoBind;
+    if (saved?.status === 'binding') {
+      return {
+        status: 'failed',
+        message: '自动绑定在切换页面或会话中断时已暂停，请点击「重试绑定」继续，或先备份私钥与下载 profile.json。',
+        canRetry: true,
+        profileFile: saved.profileFile ?? deploySession?.lastDeployed?.profileFile,
+      };
+    }
+    return saved ?? { status: 'idle', message: null };
+  });
   const lastDeployedRef = useRef<{ result: DeployedVaultResult; profileFile: DeployedProfileFile } | null>(deploySession?.lastDeployed ?? null);
   const autoBoundVaultRef = useRef<string | null>(null);
   const bindAbortRef = useRef<AbortController | null>(null);
@@ -116,6 +127,7 @@ export function ApyxWalletTab({
   const [deployedProfile, setDeployedProfile] = useState<DeployedProfileFile | null>(null);
   const [expectedOwnerInput, setExpectedOwnerInput] = useState(() => deploySession?.lastDeployed?.result.owner ?? '');
   useEffect(() => {
+    if (state.wallet.configured) return;
     onDeploySessionChange?.({
       operatorPrivateKey: deployOperatorKey,
       customKeyMode: deployCustomKeyMode,
@@ -124,7 +136,7 @@ export function ApyxWalletTab({
       lastDeployed: lastDeployedRef.current,
       autoBind,
     });
-  }, [deployOperatorKey, deployCustomKeyMode, deployRpcUrl, autoBind, onDeploySessionChange]);
+  }, [state.wallet.configured, deployOperatorKey, deployCustomKeyMode, deployRpcUrl, autoBind, onDeploySessionChange]);
   const [pinOperator, setPinOperator] = useState('');
   const [binding, setBinding] = useState(readVaultBinding);
   useEffect(() => subscribeVaultBinding(setBinding), []);
@@ -152,6 +164,14 @@ export function ApyxWalletTab({
   useEffect(() => {
     const wasConfigured = prevConfiguredRef.current;
     prevConfiguredRef.current = state.wallet.configured;
+    if (!wasConfigured && state.wallet.configured) {
+      lastDeployedRef.current = null;
+      setDeployOperatorKey('');
+      setDeployCustomKeyMode(false);
+      setDeployRpcUrl('');
+      setAutoBind({ status: 'idle', message: null });
+      return;
+    }
     if (wasConfigured && !state.wallet.configured) {
       setDeployedProfile(null);
       autoBoundVaultRef.current = null;
@@ -276,7 +296,15 @@ export function ApyxWalletTab({
           },
         },
       );
-      if (!dialog.isAlive()) return;
+      if (!dialog.isAlive()) {
+        autoBoundVaultRef.current = result.vaultAddress;
+        saveVaultBinding(pin);
+        if (next && typeof next === 'object' && 'wallet' in next && next.wallet) {
+          onCommit?.(next);
+        }
+        onDeploySessionChange?.({ ...EMPTY_DEPLOY_SESSION });
+        return;
+      }
       autoBoundVaultRef.current = result.vaultAddress;
       rememberBinding(pin);
       if (next && typeof next === 'object' && 'wallet' in next && next.wallet) {
@@ -323,7 +351,25 @@ export function ApyxWalletTab({
         onExpired();
         return;
       }
-      if (!dialog.isAlive()) return;
+      if (!dialog.isAlive()) {
+        onDeploySessionChange?.(prev => (
+          prev.autoBind.status === 'binding' && sameAddress(prev.lastDeployed?.result.vaultAddress, result.vaultAddress)
+            ? {
+                ...prev,
+                operatorPrivateKey: key,
+                rpcUrl: deployRpcUrlRef.current,
+                lastDeployed: { result, profileFile },
+                autoBind: {
+                  status: 'failed',
+                  message: '自动绑定在切换页面或会话中断时已暂停，请点击「重试绑定」继续，或先备份私钥与下载 profile.json。',
+                  canRetry: true,
+                  profileFile,
+                },
+              }
+            : prev
+        ));
+        return;
+      }
       const errText = error instanceof Error ? error.message : '绑定金库失败';
       setAutoBind({
         status: 'failed',

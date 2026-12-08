@@ -278,3 +278,12 @@ WAL 模式、`schema_version = 1`，不改动 `executor-live.sqlite`：
 - **本期明确不做与未实测项**：
   - 明确不做：不在前端表单新增 `symbolBookFreshnessMs` 输入框；不修改默认挂单偏离档位（A 档 ±80 bps / B 档 ±120 bps）与动量撤单阈值；不将 `AsterPublicFeed` 纳入实盘强制断流停机门禁。
   - 尚未在线上实测：`data.st !== 1` 与真实 Aster 生产环境 WS `@aggTrade` 的 `m`/`a` 字段及生产环境长期运行表现，须在线上影子模式升级后观察首轮日志与成交记录核验。
+
+### 13.2 实际落地与审查结论
+
+- **实际做法**：
+  - `src/aster-wick/aster-feed.ts` 实现直连 `wss://fstream.asterdex.com/stream?streams=<sym>@bookTicker/<sym>@aggTrade` 的 `AsterPublicFeed`（每连接 ≤ 80 标的 / 160 流），具备 L100 单调乱序过滤、combined stream 前缀一致性核验、正数成交量校验、30s `LIST_SUBSCRIPTIONS` 保活与独立业务静音 95s 看门狗、空订阅/协议错/发送失败 L206 `anySignal` 指数退避重连、23h50m 例行轮换与热订阅/缩容防复活保护。
+  - `src/aster-wick/quoter.ts` 新增 `handleAsterBookTicker`（10s 节流 EMA 基差 + 影子穿盘成交）、`handleAsterAggTrade`（纯影子方向性成交判定，不更新 EMA、绝不触碰实盘）、共享竞态保护 `tryFillShadowSlot` 及不消耗 REST 配额的影子 GTX `-5022` 保护；`pollShadowAndBasis` 在 Aster WS 盘口新鲜时跳过 REST `depth` 轮询以节省权重。
+  - `src/aster-wick/binance-feed.ts` 新增 `getFreshBook(symbol, streamMaxAgeMs, symbolMaxAgeMs)`，多分片下为每片注入 `BTCUSDT` 心跳金丝雀并独立核验所属分片与全局流的单调+墙钟双期限，断连立即清空受影响分片缓存；`quoter.ts`、`hedger.ts`（第 1 轮用 WS 缓存，第 2/3 轮重试强制实时 REST `binance.quote()`）与 `unwinder.ts` 均切至该接口。
+  - `src/aster-wick/engine.ts` 将 `asterFeed` 生命周期接入启动、扫描热更新、冷却恢复以及 `pause`/`stop`/`emergencyCancel`/`enterHalted`/连亏暂停/`drain` 全路径，同时保持实盘模式下零虚拟成交、零断流停机干扰的硬隔离。
+- **验证与独立审查**：两轮独立 R3 审查已通过（基线 `00d54e51`，修复 `e79d3674`），详见 [reviews/2026-12-09-aster-wick-shadow-freshness.md](reviews/2026-12-09-aster-wick-shadow-freshness.md)。

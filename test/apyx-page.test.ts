@@ -11,6 +11,7 @@ import { TypedDataEncoder } from 'ethers/hash';
 import { APYX_ALERT_KINDS, DEFAULT_APYX_ALERT_CONFIG, parseApyxAlertConfig } from '../src/apyx/alerts.ts';
 import { APYX_CONTRACTS, APYX_REFERENCE, COW_CONTRACTS, COW_MAINNET_DOMAIN_SEPARATOR_HEX } from '../src/apyx/contracts.ts';
 import { createApyxFeed } from '../src/apyx/feed.ts';
+import { createApyxMorphoClient } from '../src/apyx/morpho.ts';
 import { apyxHttp } from '../src/apyx/http.ts';
 import { APYX_MAX_HISTORY_POINTS, APYX_SAMPLE_STEP_MS, createApyxStore } from '../src/apyx/store.ts';
 import type { ApyxHistoryView, ApyxSnapshotView } from '../src/apyx/model.ts';
@@ -1009,6 +1010,47 @@ test('apyxRetention 与 apyxHistoryRetention：时钟保护、过期判定与切
   assert.equal(hSnap!.data, null);
   leaveS4();
   leaveH4();
+});
+
+test('Apyx 快照分别报告 Morpho 市场可用与发现完整，采集恢复或失败后清除旧状态', async t => {
+  const market = {
+    marketId: `0x${'a'.repeat(64)}`,
+    collateralAsset: { address: APYX_CONTRACTS.apyUsd, symbol: 'apyUSD', decimals: 18 },
+    loanAsset: { address: APYX_CONTRACTS.usdc, symbol: 'USDC', decimals: 6 },
+  };
+  let includeLoan = false;
+  let fail = false;
+  const client = createApyxMorphoClient({ fetchImpl: async () => Response.json({
+    data: { byCollateral: { items: [market] }, ...(includeLoan ? { byLoan: { items: [] } } : {}) },
+  }) });
+  const feed = createApyxFeed({
+    enableBackfill: false, log() {},
+    fetchImpl: async () => { throw new Error('离线测试'); },
+    morpho: { async fetchMarkets(...args) {
+      if (fail) throw new Error('Morpho 采集中断');
+      return client.fetchMarkets(...args);
+    } },
+  });
+  t.after(() => feed.close());
+
+  const partial = await feed.pollOnce();
+  assert.equal(partial.sources.morpho.ok, true);
+  assert.equal(partial.sources.morpho.discoveryComplete, false);
+  assert.match(partial.sources.morpho.detail!, /缺少市场列表/);
+  assert.deepEqual(partial.morpho.markets.map(m => m.marketId), [market.marketId]);
+
+  includeLoan = true;
+  const complete = await feed.pollOnce();
+  assert.equal(complete.sources.morpho.ok, true);
+  assert.equal(complete.sources.morpho.discoveryComplete, true);
+  assert.equal(complete.sources.morpho.error, null);
+
+  fail = true;
+  const failed = await feed.pollOnce();
+  assert.equal(failed.sources.morpho.ok, false);
+  assert.equal(failed.sources.morpho.discoveryComplete, false);
+  assert.equal(failed.sources.morpho.error, 'Morpho 采集中断');
+  assert.equal(failed.sources.morpho.at, complete.sources.morpho.at);
 });
 
 test('真实 HTTP 集成 ApyxFeed：GET /api/apyx/history 在轮询间隙稳定命中 204，新轮询后返回 200', async t => {

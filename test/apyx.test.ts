@@ -299,6 +299,76 @@ test('Morpho GraphQL 解析与故障时自动切回链上核心市场兜底', as
   assert.ok(fbRes.error?.includes('链上核心市场'));
 });
 
+function graphqlMarket(index: number) {
+  return {
+    marketId: '0x' + index.toString(16).padStart(64, '0'),
+    collateralAsset: { address: APYX_CONTRACTS.apyUsd, symbol: 'apyUSD', decimals: 18 },
+    loanAsset: { address: APYX_CONTRACTS.apxUsd, symbol: 'apxUSD', decimals: 18 },
+  };
+}
+
+test('Morpho 市场发现只把两个有效空列表视作完整空结果，保留异常响应中的有效市场', async () => {
+  const spots = { apxSpotMid: null, apyInApxMid: null, apyImpliedUsd: null };
+  const empty = { items: [] };
+  const valid = { items: [graphqlMarket(1)] };
+  for (const [payload, complete, count] of [
+    [{ data: { byCollateral: empty, byLoan: empty } }, true, 0],
+    [{}, false, 0],
+    [{ data: null }, false, 0],
+    [{ data: { byLoan: empty } }, false, 0],
+    [{ data: { byCollateral: valid, byLoan: { items: null } } }, false, 1],
+    [{ data: { byCollateral: empty, byLoan: valid }, errors: [{ message: 'partial data' }] }, false, 1],
+  ] as const) {
+    const client = createApyxMorphoClient({ fetchImpl: async () => jsonResponse(payload) });
+    const result = await client.fetchMarkets(new Map(), spots);
+    assert.equal(result.graphqlOk, complete);
+    assert.equal(result.graphqlError === null, complete);
+    assert.equal(result.ok, complete || count > 0);
+    assert.deepEqual(result.markets.map(m => m.marketId), count ? [valid.items[0]!.marketId] : []);
+    if (!complete) assert.match(result.detail, /市场发现不完整/);
+  }
+});
+
+test('Morpho 双向分页合并重复市场；后页中断和达到上限时保留已读市场并标明覆盖不完整', async () => {
+  const spots = { apxSpotMid: null, apyInApxMid: null, apyImpliedUsd: null };
+  const markets = Array.from({ length: 205 }, (_, index) => graphqlMarket(index + 1));
+  async function discover(total: number, failAfterFirst = false) {
+    const offsets: number[] = [];
+    const signals = new Set<AbortSignal | null | undefined>();
+    const client = createApyxMorphoClient({
+      fetchImpl: async (_url, init) => {
+        const { variables: { first, skip } } = JSON.parse(String(init.body));
+        offsets.push(skip);
+        signals.add(init.signal);
+        if (skip > 0 && failAfterFirst) return new Response(null, { status: 503 });
+        return jsonResponse({ data: {
+          byCollateral: { items: markets.slice(skip, Math.min(skip + first, 2)) },
+          byLoan: { items: markets.slice(skip, Math.min(skip + first, total)) },
+        } });
+      },
+    });
+    const result = await client.fetchMarkets(new Map(), spots);
+    assert.equal(signals.size, 1, '全部页面共享本轮超时信号');
+    return { result, offsets };
+  }
+  const complete = await discover(52);
+  assert.deepEqual(complete.offsets, [0, 50]);
+  assert.equal(complete.result.graphqlOk, true);
+  assert.deepEqual(complete.result.markets.map(m => m.marketId), markets.slice(0, 52).map(m => m.marketId));
+
+  const interrupted = await discover(52, true);
+  assert.equal(interrupted.result.ok, true);
+  assert.equal(interrupted.result.graphqlOk, false);
+  assert.match(interrupted.result.detail, /市场发现不完整.*503/);
+  assert.equal(interrupted.result.markets.length, 50);
+
+  const limited = await discover(markets.length);
+  assert.deepEqual(limited.offsets, [0, 50, 100, 150]);
+  assert.equal(limited.result.graphqlOk, false);
+  assert.match(limited.result.detail, /市场发现不完整.*200.*上限/);
+  assert.equal(limited.result.markets.length, 200);
+});
+
 test('STRC 行情优先复用监控、降级 Binance 公开接口、拒绝臆测周期并处理 451', async () => {
   const t = 1_775_376_000_000;
   const live: PerpetualQuote[] = [
@@ -1315,6 +1385,16 @@ test('P1-12：Morpho GraphQL 宕机/超时/下线时无缝以链上 Multicall3+I
   assert.equal(resUp.markets[2]!.marketId, extraId);
   assert.equal(resUp.markets[2]!.source, 'graphql');
   assert.equal(resUp.markets[2]!.borrowApySource, 'graphql');
+
+  const partialClient = createApyxMorphoClient({
+    fetchImpl: async () => jsonResponse({ data: { byLoan: { items: [graphqlMarket(1)] } } }),
+  });
+  const partial = await partialClient.fetchMarkets(onchainCore, spots, undefined, onchainDetails);
+  assert.equal(partial.ok, true);
+  assert.equal(partial.error, null);
+  assert.equal(partial.graphqlOk, false);
+  assert.match(partial.detail, /市场发现不完整/);
+  assert.deepEqual(partial.markets.map(m => m.source), ['onchain_irm', 'onchain_irm', 'graphql']);
 });
 
 test('P0-5：feed 快照暴露 apyVaultRate 历史峰值/回撤（跨重启恢复）、apxTotalSupply 增发变化率与预言机时差', async () => {
@@ -2360,7 +2440,8 @@ test('P2-1 morpho.ts：decimals 越界返回 null 且单条解析异常被 try/c
   });
   const outcome = await client.fetchMarkets(new Map(), { apxSpotMid: 0.95, apyInApxMid: 1.48, apyImpliedUsd: 1.4 });
   assert.equal(outcome.ok, true);
-  assert.equal(outcome.graphqlOk, true);
+  assert.equal(outcome.graphqlOk, false);
+  assert.match(outcome.detail, /无效市场记录/);
   assert.equal(outcome.markets.length, 1);
   assert.equal(outcome.markets[0]!.marketId, '0x' + '33'.repeat(32));
   assert.equal(logs.length, 0);

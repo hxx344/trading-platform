@@ -288,7 +288,7 @@ export function createApyxFeed(options: ApyxFeedOptions = {}): ApyxFeed {
   }
 
   let rpcHealth: ApyxSourceHealth = { ok: false, at: null, error: '尚未采集', detail: null };
-  let morphoHealth: ApyxSourceHealth = { ok: false, at: null, error: '尚未采集', detail: null };
+  let morphoHealth: ApyxSnapshotView['sources']['morpho'] = { ok: false, at: null, error: '尚未采集', detail: null };
   let strcHealth: ApyxSourceHealth = { ok: false, at: null, error: '尚未采集', detail: null };
 
   let backfillState: ApyxStorageStatus['backfillState'] = 'idle';
@@ -637,6 +637,7 @@ export function createApyxFeed(options: ApyxFeedOptions = {}): ApyxFeed {
         }
         morphoHealth = {
           ok: mOutcome.ok,
+          discoveryComplete: mOutcome.ok && mOutcome.graphqlOk,
           at: mOutcome.ok ? now() : morphoHealth.at,
           error: mOutcome.error,
           detail: mOutcome.detail,
@@ -651,12 +652,13 @@ export function createApyxFeed(options: ApyxFeedOptions = {}): ApyxFeed {
             morphoSucceeded = true;
             morphoHealth = {
               ok: true,
+              discoveryComplete: false,
               at: now(),
               error: hasOnchainIrm ? null : `${msg}，已降级为链上核心市场`,
-              detail: hasOnchainIrm ? `链上 IRM 直读 ${fallbackMarkets.length} 池（GraphQL 异常）` : '链上核心池兜底',
+              detail: `${hasOnchainIrm ? '链上 IRM 直读' : '链上核心池兜底'} ${fallbackMarkets.length} 池，市场发现不完整（${msg}）`,
             };
           } else {
-            morphoHealth = { ok: false, at: morphoHealth.at, error: msg, detail: morphoHealth.detail };
+            morphoHealth = { ok: false, discoveryComplete: false, at: morphoHealth.at, error: msg, detail: null };
           }
         }
       }

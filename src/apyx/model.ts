@@ -250,7 +250,10 @@ export interface ApyxSnapshotView {
   activeViewer: boolean;
   sources: {
     rpc: ApyxSourceHealth;
-    morpho: ApyxSourceHealth;
+    morpho: ApyxSourceHealth & {
+      /** GraphQL 是否读完市场列表，旧快照可能缺省。 */
+      discoveryComplete?: boolean;
+    };
     strc: ApyxSourceHealth;
   };
   storage: ApyxStorageStatus;

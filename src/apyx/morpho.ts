@@ -11,12 +11,14 @@ import type { FetchImpl, OnchainMorphoCoreState } from './rpc.ts';
 
 const MAX_MORPHO_BYTES = 2 * 1024 * 1024;
 const MORPHO_TIMEOUT_MS = 8_000;
+const MORPHO_PAGE_SIZE = 50;
+const MAX_MORPHO_PAGES = 4;
 const RATE_LIMIT_COOLDOWN_MS = 45_000;
 const ERROR_COOLDOWN_MS = 30_000;
 
 const MORPHO_QUERY = `
-query ApyxMorphoMarkets($addrs: [String!]!) {
-  byCollateral: markets(first: 50, where: { chainId_in: [1], collateralAssetAddress_in: $addrs }) {
+query ApyxMorphoMarkets($addrs: [String!]!, $first: Int!, $skip: Int!) {
+  byCollateral: markets(first: $first, skip: $skip, orderBy: UniqueKey, orderDirection: Asc, where: { chainId_in: [1], collateralAssetAddress_in: $addrs }) {
     items {
       marketId
       listed
@@ -37,7 +39,7 @@ query ApyxMorphoMarkets($addrs: [String!]!) {
       }
     }
   }
-  byLoan: markets(first: 50, where: { chainId_in: [1], loanAssetAddress_in: $addrs }) {
+  byLoan: markets(first: $first, skip: $skip, orderBy: UniqueKey, orderDirection: Asc, where: { chainId_in: [1], loanAssetAddress_in: $addrs }) {
     items {
       marketId
       listed
@@ -71,7 +73,7 @@ export interface MorphoFetchOutcome {
   markets: MorphoMarketMetrics[];
   error: string | null;
   detail: string;
-  /** 可选增强 GraphQL 本轮是否成功（失败时核心池仍由链上 IRM 无缝供数且 ok=true）。 */
+  /** GraphQL 本轮是否读完两个方向的有效市场。部分结果仍可与链上核心池合并。 */
   graphqlOk?: boolean;
   graphqlError?: string | null;
 }
@@ -338,6 +340,61 @@ function formatMorphoError(error: unknown): string {
   return 'Morpho GraphQL 暂不可用';
 }
 
+interface RawGraphqlPage {
+  data?: { byCollateral?: { items?: RawGraphqlMarket[] }; byLoan?: { items?: RawGraphqlMarket[] } };
+  errors?: unknown;
+}
+
+function appendGraphqlPage(
+  payload: RawGraphqlPage | null,
+  parsed: MorphoMarketMetrics[],
+  spots: MorphoSpotPrices,
+  log: (line: string) => void,
+): { hasMore: boolean; error: string | null } {
+  let error: string | null = null;
+  if (payload?.errors !== undefined && (!Array.isArray(payload.errors) || payload.errors.length > 0)) {
+    error = 'Morpho GraphQL 查询异常';
+  }
+  let hasMore = false;
+  for (const items of [payload?.data?.byCollateral?.items, payload?.data?.byLoan?.items]) {
+    if (!Array.isArray(items)) {
+      error ??= 'Morpho GraphQL 缺少市场列表';
+      continue;
+    }
+    hasMore ||= items.length >= MORPHO_PAGE_SIZE;
+    if (items.length > MORPHO_PAGE_SIZE) error ??= 'Morpho GraphQL 返回条数超过分页大小';
+    for (const item of items.slice(0, MORPHO_PAGE_SIZE)) {
+      try {
+        const market = parseGraphqlMarket(item, spots);
+        if (market) {
+          parsed.push(market);
+          continue;
+        }
+      } catch (itemError) {
+        const idLabel = typeof item?.marketId === 'string' ? item.marketId.slice(0, 18) : 'unknown';
+        log(`apyx-morpho: 跳过单条异常 GraphQL 市场（${idLabel}）：${itemError instanceof Error ? itemError.message.slice(0, 120) : String(itemError)}`);
+      }
+      error ??= 'Morpho GraphQL 含无效市场记录';
+    }
+  }
+  return { hasMore, error };
+}
+
+function morphoOutcome(markets: MorphoMarketMetrics[], graphqlError: string | null): MorphoFetchOutcome {
+  const hasIrm = markets.some(m => m.source === 'onchain_irm');
+  const onchainOnly = graphqlError !== null && markets.length > 0 && markets.every(m => m.source !== 'graphql');
+  const source = hasIrm
+    ? (onchainOnly ? '链上 IRM 直读' : '链上 IRM + GraphQL')
+    : (onchainOnly ? '链上核心池兜底' : 'GraphQL');
+  let detail = `${source} ${markets.length} 池`;
+  let error = hasIrm ? null : graphqlError;
+  if (graphqlError !== null) {
+    detail = `${markets.length ? detail + '，' : ''}市场发现不完整（${graphqlError}）`;
+    if (error && onchainOnly) error += '，已降级为链上核心市场';
+  }
+  return { ok: graphqlError === null || markets.length > 0, markets, detail, error, graphqlOk: graphqlError === null, graphqlError };
+}
+
 export function createApyxMorphoClient(options: ApyxMorphoOptions = {}): ApyxMorphoClient {
   const url = options.url ?? MORPHO_GRAPHQL_URL;
   const fetchImpl = createKeepAliveFetch(options.fetchImpl);
@@ -346,33 +403,6 @@ export function createApyxMorphoClient(options: ApyxMorphoOptions = {}): ApyxMor
   const log = options.log ?? (line => process.stderr.write(`${line}\n`));
   let cooldownUntil = 0;
 
-  function onchainOnlyOutcome(
-    fallback: MorphoMarketMetrics[],
-    graphqlReason: string,
-    detailPrefix: string,
-  ): MorphoFetchOutcome {
-    const hasOnchainIrm = fallback.some(m => m.source === 'onchain_irm');
-    if (hasOnchainIrm) {
-      // 链上 Multicall3 + AdaptiveCurveIrm 完整供数：GraphQL 仅作可选增强，故障/下线不标记异常也不阻断实盘
-      return {
-        ok: true,
-        markets: fallback,
-        error: null,
-        detail: `链上 IRM 直读 ${fallback.length} 池（GraphQL ${detailPrefix}）`,
-        graphqlOk: false,
-        graphqlError: graphqlReason,
-      };
-    }
-    return {
-      ok: fallback.length > 0,
-      markets: fallback,
-      error: fallback.length > 0 ? `${graphqlReason}，已降级为链上核心市场` : graphqlReason,
-      detail: fallback.length > 0 ? `链上核心池兜底（GraphQL ${detailPrefix}）` : graphqlReason,
-      graphqlOk: false,
-      graphqlError: graphqlReason,
-    };
-  }
-
   return {
     async fetchMarkets(
       onchainCore: ReadonlyMap<string, MorphoOnchainMarket>,
@@ -380,74 +410,51 @@ export function createApyxMorphoClient(options: ApyxMorphoOptions = {}): ApyxMor
       signal?: AbortSignal,
       onchainDetails?: ReadonlyMap<string, OnchainMorphoCoreState>,
     ): Promise<MorphoFetchOutcome> {
-      const fallback = buildOnchainMorphoFallback(onchainCore, spots, onchainDetails);
       if (now() < cooldownUntil) {
-        return onchainOnlyOutcome(fallback, 'Morpho GraphQL 冷却中', '冷却');
+        return morphoOutcome(buildOnchainMorphoFallback(onchainCore, spots, onchainDetails), 'Morpho GraphQL 冷却中');
       }
       const reqSignal = anySignal([signal], timeoutMs);
+      const parsed: MorphoMarketMetrics[] = [];
+      let graphqlError: string | null = null;
+      let errorCooldownMs = ERROR_COOLDOWN_MS;
       try {
-        const response = await fetchImpl(url, {
-          method: 'POST',
-          headers: { 'content-type': 'application/json', accept: 'application/json' },
-          body: JSON.stringify({
-            query: MORPHO_QUERY,
-            variables: { addrs: [APYX_CONTRACTS.apxUsd, APYX_CONTRACTS.apyUsd] },
-          }),
-          redirect: 'error',
-          signal: reqSignal,
-        });
-        if (!response.ok) {
-          try { await response.body?.cancel(); } catch { /* ignore */ }
-          const retryRaw = Number(response.headers.get('retry-after') ?? '');
-          const cd = response.status === 429
-            ? (Number.isFinite(retryRaw) && retryRaw > 0 ? Math.min(120_000, Math.max(5_000, retryRaw * 1_000)) : RATE_LIMIT_COOLDOWN_MS)
-            : ERROR_COOLDOWN_MS;
-          cooldownUntil = now() + cd;
-          const msg = response.status === 429 ? 'Morpho GraphQL 限流（HTTP 429）' : `Morpho GraphQL HTTP ${response.status}`;
-          return onchainOnlyOutcome(fallback, msg, `HTTP ${response.status}`);
-        }
-        const payload = await readJsonResponse(response, { maxBytes: MAX_MORPHO_BYTES, signal: reqSignal }) as {
-          data?: {
-            byCollateral?: { items?: RawGraphqlMarket[] };
-            byLoan?: { items?: RawGraphqlMarket[] };
-          };
-          errors?: { message?: string }[];
-        };
-        const rawItems = [
-          ...(Array.isArray(payload?.data?.byCollateral?.items) ? payload.data.byCollateral.items : []),
-          ...(Array.isArray(payload?.data?.byLoan?.items) ? payload.data.byLoan.items : []),
-        ];
-        if (rawItems.length === 0 && Array.isArray(payload?.errors) && payload.errors.length > 0) {
-          cooldownUntil = now() + ERROR_COOLDOWN_MS;
-          return onchainOnlyOutcome(fallback, 'Morpho GraphQL 查询异常', '异常');
-        }
-        const parsed: MorphoMarketMetrics[] = [];
-        for (const item of rawItems) {
-          try {
-            const m = parseGraphqlMarket(item, spots);
-            if (m) parsed.push(m);
-          } catch (itemError) {
-            const idLabel = typeof item?.marketId === 'string' ? item.marketId.slice(0, 18) : 'unknown';
-            log(`apyx-morpho: 跳过单条异常 GraphQL 市场（${idLabel}）：${itemError instanceof Error ? itemError.message.slice(0, 120) : String(itemError)}`);
+        for (let page = 0; page < MAX_MORPHO_PAGES; page++) {
+          const response = await fetchImpl(url, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', accept: 'application/json' },
+            body: JSON.stringify({
+              query: MORPHO_QUERY,
+              variables: { addrs: [APYX_CONTRACTS.apxUsd, APYX_CONTRACTS.apyUsd], first: MORPHO_PAGE_SIZE, skip: page * MORPHO_PAGE_SIZE },
+            }),
+            redirect: 'error',
+            signal: reqSignal,
+          });
+          if (!response.ok) {
+            try { await response.body?.cancel(); } catch { /* ignore */ }
+            if (response.status === 429) {
+              const retry = Number(response.headers.get('retry-after'));
+              errorCooldownMs = Number.isFinite(retry) && retry > 0
+                ? Math.min(120_000, Math.max(5_000, retry * 1_000)) : RATE_LIMIT_COOLDOWN_MS;
+              throw new Error('Morpho GraphQL 限流（HTTP 429）');
+            }
+            throw new Error(`Morpho GraphQL 请求失败（HTTP ${response.status}）`);
+          }
+          const payload = await readJsonResponse(response, { maxBytes: MAX_MORPHO_BYTES, signal: reqSignal }) as RawGraphqlPage | null;
+          const pageResult = appendGraphqlPage(payload, parsed, spots, log);
+          graphqlError ??= pageResult.error;
+          if (!pageResult.hasMore) break;
+          if (page + 1 === MAX_MORPHO_PAGES) {
+            const limit = `Morpho GraphQL 达到每个方向 ${MAX_MORPHO_PAGES * MORPHO_PAGE_SIZE} 条的分页上限`;
+            graphqlError = graphqlError ? `${graphqlError}，${limit}` : limit;
           }
         }
-        const merged = mergeMorphoMarkets(parsed, onchainCore, spots, onchainDetails);
-        const hasOnchainIrm = merged.some(m => m.source === 'onchain_irm');
-        cooldownUntil = 0;
-        return {
-          ok: true,
-          markets: merged,
-          error: null,
-          detail: hasOnchainIrm ? `链上 IRM + GraphQL ${merged.length} 池` : `GraphQL ${merged.length} 池`,
-          graphqlOk: true,
-          graphqlError: null,
-        };
+        if (graphqlError && parsed.length === 0) cooldownUntil = now() + errorCooldownMs;
       } catch (error) {
         if (signal?.aborted) throw error;
-        cooldownUntil = now() + ERROR_COOLDOWN_MS;
-        const msg = formatMorphoError(error);
-        return onchainOnlyOutcome(fallback, msg, '暂不可用');
+        cooldownUntil = now() + errorCooldownMs;
+        graphqlError = formatMorphoError(error);
       }
+      return morphoOutcome(mergeMorphoMarkets(parsed, onchainCore, spots, onchainDetails), graphqlError);
     },
   };
 }

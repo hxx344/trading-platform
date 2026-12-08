@@ -62,7 +62,7 @@ node src/apyx/inspect-wallet-tx.ts --data-dir <数据目录> --hash <原交易�
 | Multicall3 | `0xcA11bde05977b3631167028862bE2a173976CA11` | `aggregate3` 同区块原子聚合读取（遵循 L100，避免跨块口径错位） |
 
 - **公开 RPC 故障转移**：内置公开以太坊 RPC 列表（`ethereum-rpc.publicnode.com`、`eth.llamarpc.com`、`1rpc.io/eth`、`eth.drpc.org`），支持通过环境变量 `APYX_ETH_RPC_URL`（仅允许 `https://`）指定首选节点；错误文案脱敏不暴露自定义 URL。单节点超时 8 秒，429/5xx 进入冷却并顺延切换。
-- **Morpho Blue 公开 GraphQL（`https://blue-api.morpho.org/graphql`）**：拉取以太坊主网抵押品或借贷资产命中 `apxUSD`/`apyUSD` 的全部市场，按 `marketId` 去重，提供 `borrowApy`/`supplyApy`、预言机价与新市场发现；请求失败时降级使用同区块直读的链上 `Morpho.market(bytes32)` 数据，不阻断主视图。
+- **Morpho Blue 公开 GraphQL（`https://blue-api.morpho.org/graphql`）**：按抵押品和借贷资产两个方向分页发现主网 `apxUSD`/`apyUSD` 市场，按 `marketId` 去重。每页每方向 50 条，每轮最多 4 页，共享 8 秒请求期限。缺页、坏记录或达到上限时保留已读市场，页面提示“市场不全”。链上核心池的余额和利率仍可独立更新。[Morpho 分页说明](https://docs.morpho.org/developers/api/migrate-from-graphql/)
 - **STRC 永续合约对照**：优先复用本服务已运行的 `monitor.perpetual` 中 `STRC` 实时报价（核对盘口 60 秒、资金费 5 分钟新鲜度）；未配置行情监控时先公开读取 Binance `STRCUSDT`（`premiumIndex` + 10 分钟缓存 `fundingInfo`，缺失时拒绝猜测 8h 周期；418/429 冷却、451 地域受限优雅降级），Binance 不可用或 451 时只读回落至 Hyperliquid 公开 `POST https://api.hyperliquid.xyz/info`（`{"type":"metaAndAssetCtxs","dex":"xyz"}`）读取 `xyz:STRC` `markPx`/`midPx` 与 1h `funding`。**实盘自动对冲严格只采信 `oil` Binance 执行连接器自身新鲜盘口**，绝不用 Hyperliquid 公开回落替代实盘对冲盘口。
 
 ### 2.2 核心比率与口径说明

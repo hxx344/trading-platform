@@ -429,6 +429,8 @@ export function ApyxPage({ tab, onExpired }: { tab: ApyxTab; onExpired: () => vo
     )
     : null;
   const morphoHasFallback = Boolean(snap?.morpho.markets.some(m => m.source === 'onchain_fallback'));
+  const morphoDiscoveryPartial = snap?.sources.morpho.ok && snap.sources.morpho.discoveryComplete === false;
+  const morphoNote = morphoDiscoveryPartial ? snap.sources.morpho.detail ?? snap.sources.morpho.error : snap?.sources.morpho.error;
   // 页头只列出不正常的数据源，全部正常时合并成一枚胶囊。
   const sourceIssues = (snap ? [
     {
@@ -439,7 +441,7 @@ export function ApyxPage({ tab, onExpired }: { tab: ApyxTab; onExpired: () => vo
       tone: snap.protocol.cappedCr === null ? 'muted' : snap.protocol.cappedCrOffHours ? 'warn' : 'ok',
       label: `官方 CR ${snap.protocol.cappedCr === null ? '无数据' : snap.protocol.cappedCrOffHours ? '休市暂停' : '活跃'}`,
     },
-    {
+    morphoDiscoveryPartial ? { tone: 'warn', label: 'Morpho 市场不全' } : {
       tone: snap.sources.morpho.ok ? (morphoHasFallback ? 'warn' : 'ok') : 'err',
       label: `Morpho ${snap.sources.morpho.ok ? (morphoHasFallback ? '链上兜底' : '正常') : '异常'}`,
     },
@@ -599,7 +601,7 @@ export function ApyxPage({ tab, onExpired }: { tab: ApyxTab; onExpired: () => vo
     {refreshNote ? <p className="panel-note">{refreshNote}</p> : null}
     {isSnapshotStale ? <p className="panel-note err">链上快照已过期（最近成功：{fmtAge(snap.sources.rpc.at, now)}），请核查 RPC 状态或稍后重试。</p> : null}
     {snap.sources.rpc.error ? <p className="panel-note err">ETH RPC 异常：{snap.sources.rpc.error}</p> : null}
-    {snap.sources.morpho.error ? <p className="panel-note">Morpho 提示：{snap.sources.morpho.error}</p> : null}
+    {morphoNote ? <p className="panel-note">Morpho 提示：{morphoNote}</p> : null}
     {snap.sources.strc.error ? <p className="panel-note">STRC 对照提示：{snap.sources.strc.error}</p> : null}
     {snap.storage.degraded && snap.storage.error ? <p className="panel-note err">{snap.storage.error}</p> : null}
     {snap.protocol.cappedCrOffHours ? (

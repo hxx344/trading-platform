@@ -1480,6 +1480,127 @@ test('CoW 金库同一 FOK 重入后按最终到账恢复，原预对冲与未�
   });
 });
 
+test('CoW 订单簿长时间不返回，持久化撤单按真实时间唤醒并跟踪原回执', { concurrency: true }, async t => {
+  await Promise.all(['单查悬挂时分批补撤', '启动历史悬挂时恢复已回滚的全库作废', '已知 UID 哈希回滚后补撤', '广播应答丢失后确认原哈希', '停机取消唤醒'].map(name => t.test(name, async () => {
+    const many = name === '单查悬挂时分批补撤', wholeVault = name.startsWith('启动'), stop = name.startsWith('停机');
+    const lostReply = name.startsWith('广播');
+    const dir = mkdtempSync(join(tmpdir(), 'apyx-cow-independent-'));
+    const now = Date.now(), sec = Math.floor(now / 1000);
+    const world = await createVmVaultWorld({ ownerAddr: OTHER_ADDR, operatorAddr: TEST_ADDR, nowSec: sec, vaultVersion: 3 });
+    const cow = makeFakeCow(), bn = makeFakeBinance({ now: Date.now, bid: '100', ask: '100.1', shortQty: '0' });
+    let expensive = many || stop, estimates = 0, blocked = false, finished = false, holdHistory = false;
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    const peerUids = new Set<string>();
+    const get = cow.client.getOrder, list = cow.client.listAccountOrders;
+    cow.client.getOrder = async (uid, signal) => {
+      if (peerUids.has(uid)) { blocked = true; await held; }
+      return get(uid, signal);
+    };
+    cow.client.listAccountOrders = async (...args) => {
+      if (holdHistory) { blocked = true; await held; }
+      return list(...args);
+    };
+    const rpc: RpcClient = { async request(method, params) {
+      const value = await world.rpc.request(method, params);
+      if (method === 'eth_sendRawTransaction') {
+        world.advanceBlock();
+        if (lostReply && world.broadcastVaultCalls.length === 1) throw new Error('广播响应超时');
+      }
+      return value;
+    }, async batch(calls) {
+      return (await world.rpc.batch(calls)).map((r, i) => {
+        if (calls[i]!.method === 'eth_estimateGas') { estimates++; if (expensive) return { ok: true, result: toQuantity(8_000_000n) }; }
+        return r;
+      });
+    } };
+    const open = () => new ApyxExecEngine({ dataDir: dir, getMonitorSnapshot: () => makeSnapshot({ now: Date.now() }),
+      binance: bn.connector, binanceBinding: BINANCE_BINDING, cowClient: cow.client, createRpcClient: () => rpc,
+      fetchImpl: async () => { throw new Error('离线测试'); }, log: () => {} });
+    let engine = open(), foreground: Promise<void> | undefined;
+    const ctrl = new AbortController();
+    const waitFor = async (done: () => boolean) => {
+      const end = Date.now() + 32_000;
+      while (!done()) { assert.ok(Date.now() < end, name); await new Promise(resolve => setTimeout(resolve, 30)); }
+    };
+    try {
+      await engine.setupWallet({ ...world.binding, operatorPrivateKey: TEST_PK });
+      await engine.recoverOnBoot(ctrl.signal);
+      const sold = 400_000_000n, minimum = 500n * 10n ** 18n, bought = minimum + 10n ** 18n;
+      const insert = (delta: number, validTo: number) => {
+        const r = historicalCowOrder(world.vaultAddress, validTo, sold + BigInt(delta), minimum, false, TEST_PK);
+        cow.orders.set(r.uid, r);
+        engine.store.insertCowOrder({ orderUid: r.uid, mode: 'live', walletMode: 'vault', vaultAddress: world.vaultAddress,
+          owner: world.vaultAddress, operatorAddress: TEST_ADDR, vaultEpoch: '1', signingScheme: 'eip1271', binanceAccountKey: TEST_BINANCE_KEY,
+          side: 'buy_apx', tierIndex: 0, positionId: null, sellToken: r.sellToken, buyToken: r.buyToken, sellAmountRaw: r.sellAmount,
+          buyAmountRaw: r.buyAmount, executedSellRaw: '0', executedBuyRaw: '0', accountedApxRaw: '0', limitPriceUsd: 0.8, anchorCrAtCreate: 1,
+          discountPct: 20, validTo, status: 'open', createdAt: now, updatedAt: now, cancelRequestedAt: null, error: null });
+        return r;
+      };
+      const original = insert(0, sec + 180), validTo = Math.floor(Date.now() / 1000) + (stop ? 8 : 45);
+      for (let i = 1; i <= (many ? 51 : 1); i++) peerUids.add(insert(i, validTo).uid);
+      assert.ok(engine.store.claimProvisionalBuyFill({ orderUid: original.uid, positionId: 'wake-hedge', hedgeRatio: 1,
+        executedSellRaw: original.sellAmount, executedBuyRaw: (bought + 1n).toString(), blockNumber: 26_599_998,
+        blockHash: numericBlockHash(123), updatedAt: now }));
+      assert.equal((await engine.hedger.hedgePosition('wake-hedge', DEFAULT_APYX_EXEC_CONFIG, ctrl.signal, { provisional: true })).ok, true);
+      engine.store.markProvisionalHedged(original.uid, 'wake-hedge', now);
+      await world.settle(original, bought.toString());
+      const proof = await readOnchainCowFilledAmount(rpc, original.uid, {});
+      assert.ok(engine.store.finalizeProvisionalBuyFill({ orderUid: original.uid, executedSellRaw: sold.toString(),
+        executedBuyRaw: bought.toString(), finalized: proof, updatedAt: now })?.haltReason);
+      if (wholeVault) {
+        world.setDeferReceipts(true);
+        world.revertNextExecution('bumpOrderEpoch');
+        await engine.vaultInvalidateOrders({ requestId: 'prior-epoch', confirmWallet: world.vaultAddress, mode: 'bump_epoch' }, 'test');
+        engine.close();
+        engine = open();
+        holdHistory = true;
+        foreground = engine.recoverOnBoot(ctrl.signal);
+      } else {
+        if (!many && !stop) {
+          world.setDeferReceipts(true);
+          if (!lostReply) world.revertNextExecution('invalidateOrders');
+        }
+        foreground = engine.tick(ctrl.signal);
+      }
+      void foreground.then(() => { finished = true; }, () => { finished = true; });
+      await waitFor(() => blocked && (!many || estimates >= 2));
+      expensive = false;
+      if (stop) {
+        engine.shutdown();
+        await new Promise(resolve => setTimeout(resolve, 4_500));
+        assert.equal(world.broadcastVaultCalls.length, 0);
+        assert.equal(estimates, 1);
+      } else {
+        if (!many) {
+          if (lostReply) assert.equal(engine.store.getCowOrder([...peerUids][0]!)?.cancelRequestedAt, null);
+          await world.minePending();
+          world.setDeferReceipts(false);
+        }
+        await waitFor(() => [...peerUids].every(uid => engine.store.getCowOrder(uid)?.cancelRequestedAt != null)
+          && (many || lostReply || (engine.store.listRecentVaultTxs().some(tx => tx.status === 'reverted') && new Set(world.broadcastVaultCalls.map(tx => tx.txHash)).size === 2)));
+        if (lostReply) {
+          await new Promise(resolve => setTimeout(resolve, 5_500));
+          assert.equal(new Set(world.broadcastVaultCalls.map(tx => tx.txHash)).size, 1);
+        }
+        const txs = engine.store.listRecentVaultTxs().filter(tx => tx.kind === 'invalidate_orders' && tx.status !== 'reverted');
+        assert.deepEqual(txs.flatMap(tx => tx.orderUids).sort(), [...peerUids].sort());
+        assert.deepEqual(txs.map(tx => tx.orderUids.length).sort((a, b) => a - b), many ? [1, 50] : [1]);
+        assert.ok(Date.now() < validTo * 1000);
+        assert.ok(world.broadcastVaultCalls.every(tx => tx.fn === 'invalidateOrders' || (wholeVault && tx.fn === 'bumpOrderEpoch')));
+        assert.equal(bn.placed.length, 1);
+      }
+      assert.equal(finished, false, '订单簿仍阻塞前台，所有撤单和回执进展均来自独立唤醒');
+    } finally {
+      ctrl.abort();
+      engine.close();
+      release();
+      await foreground;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  })));
+});
+
 test('CoW 退出报价期间金库暂停或链头过期时保留持仓，恢复后按当前 epoch 签单', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'apyx-cow-exit-epoch-'));
   let now = 1_800_000_000_000;
@@ -3378,9 +3499,11 @@ async function createVmVaultWorld(options: {
     }
   };
 
+  let revertExecution: string | null = null;
   const runVaultMutation = (from: string, data: string, commit: boolean): { ok: boolean; fn: string; gasUsed: bigint } => {
     const parsed = MOCK_VAULT_IFACE.parseTransaction({ data });
     if (!parsed) return { ok: false, fn: data.slice(0, 10), gasUsed: 30_000n };
+    if (commit && revertExecution === parsed.name) { revertExecution = null; return { ok: false, fn: parsed.name, gasUsed: 30_000n }; }
     const sender = from.toLowerCase();
     const isAuth = sender === owner || (operator !== ZERO_ADDR && sender === operator);
     if (parsed.name === 'invalidateOrders') {
@@ -3790,6 +3913,7 @@ async function createVmVaultWorld(options: {
     domainName,
     domainVersion,
     broadcastVaultCalls,
+    revertNextExecution(name: 'bumpOrderEpoch' | 'invalidateOrders') { revertExecution = name; },
     setDeferReceipts(v: boolean) { deferReceipts = v; },
     holdFinality(hold: boolean) { heldFinalizedHeight = hold ? blockNumber : null; },
     setMockCodeHex(hex: string) { runtimeCodeHex = hex.toLowerCase(); },

@@ -832,6 +832,11 @@ export class ApyxExecEngine {
   private lastVaultCancelFailAt = 0;
   private lastVaultCancelFailEthWei: string | null = null;
   private uidCancelDispatch: Promise<void> | null = null;
+  private clearUidCancelWake: (() => void) | null = null;
+  private uidCancelReceiptWork: Promise<Set<number>> | null = null;
+  private nextUidReceiptPollAt = 0;
+  private readonly confirmedUidCancelHashes = new Set<string>();
+  private readonly vaultReceiptChecks = new Map<string, ReturnType<typeof checkApproveReceipt>>();
   private lastVaultRejectRefreshAt = 0;
   private lastCowSignAlertAt = 0;
   private unverifiedLiveBuyFills: { walletEpoch: number; fills: UnverifiedLiveBuyFill[] } | null = null;
@@ -3585,6 +3590,7 @@ export class ApyxExecEngine {
     const recovering = !this.bootRecovered;
     if (recovering) {
       await this.recoverOnBoot(signal);
+      if (signal.aborted || this.closed) return;
     }
 
     // 2. 刷新热钱包/Vault 主网状态与在途链上交易回执
@@ -3610,6 +3616,7 @@ export class ApyxExecEngine {
 
     // 4. 始终跟踪所有未终态 CoW 与 KyberSwap DSLO 订单（即使处于 paused / stopped / halted 也防漏晚成交与重组回滚！）
     const trackingRes = await this.reconcileTrackingCowOrders(snap, signal);
+    if (signal.aborted || this.closed) return;
     const tickAnchorForPoll = this.computeAnchorForSnapshot(
       snap,
       strcLive.price,
@@ -4115,6 +4122,7 @@ export class ApyxExecEngine {
   private async runRecoverOnBoot(signal: AbortSignal, entryEpoch: number = this.walletEpoch): Promise<void> {
     const epoch = entryEpoch;
     try {
+      this.scheduleUidOnlyCowCancelWake(signal);
       await this.reconcilePendingApproves(signal);
       if (epoch !== this.walletEpoch) return;
       await this.reconcilePendingVaultTxs(signal);
@@ -4893,11 +4901,12 @@ export class ApyxExecEngine {
     return changed && !waiting;
   }
 
-  private async reconcilePendingVaultTxs(signal: AbortSignal): Promise<Set<number>> {
+  private async reconcilePendingVaultTxs(signal: AbortSignal, cancelWakeHashes?: ReadonlySet<string>): Promise<Set<number>> {
     const filledBuyTiers = new Set<number>();
     if (!this.wallet || !this.vaultAddress()) return filledBuyTiers;
     const epoch = this.walletEpoch, sender = walletOperatorAddress(this.wallet);
-    const pending = this.store.listPendingVaultTxs(this.vaultAddress()!).filter(tx => tx.operatorAddress.toLowerCase() === sender);
+    const pending = this.store.listPendingVaultTxs(this.vaultAddress()!).filter(tx => tx.operatorAddress.toLowerCase() === sender
+      && (!cancelWakeHashes || cancelWakeHashes.has(tx.txHash)));
     if (pending.length === 0) return filledBuyTiers;
     const rpc = this.rpcForWallet(this.wallet, signal);
     const deferredReplaced: { tx: ApyxVaultTxRecord; res: Awaited<ReturnType<typeof checkApproveReceipt>> }[] = [];
@@ -4906,13 +4915,23 @@ export class ApyxExecEngine {
       if (this.store.closeNeverBroadcast('vault', tx.txHash, this.now())) continue;
       try {
         if (!this.receiptSearches.has(tx.txHash)) this.receiptSearches.set(tx.txHash, this.store.loadPendingReceiptSearch('vault', tx.txHash));
-        const res = await checkApproveReceipt(rpc, tx.operatorAddress, tx.txHash, tx.nonce, {
-          submittedAt: tx.createdAt,
-          searches: this.receiptSearches,
-          now: this.now,
-          knownBlock: tx.blockNumber !== null && tx.blockHash ? { number: tx.blockNumber, hash: tx.blockHash } : undefined,
-        });
+        const checkKey = `${epoch}:${tx.txHash}`;
+        let check = this.vaultReceiptChecks.get(checkKey);
+        if (!check) {
+          check = checkApproveReceipt(rpc, tx.operatorAddress, tx.txHash, tx.nonce, {
+            submittedAt: tx.createdAt, searches: this.receiptSearches, now: this.now,
+            knownBlock: tx.blockNumber !== null && tx.blockHash ? { number: tx.blockNumber, hash: tx.blockHash } : undefined,
+          }).finally(() => this.vaultReceiptChecks.delete(checkKey));
+          this.vaultReceiptChecks.set(checkKey, check);
+        }
+        const res = await check;
         if (signal.aborted || this.closed || epoch !== this.walletEpoch) return filledBuyTiers;
+        if (cancelWakeHashes && res.state === 'confirmed') {
+          // 只确认撤单已上链，保留完整回执给正常巡检结算可能的成交。后台唤醒不等待订单簿。
+          this.store.recordScopedCowCancelReceipt({ ...tx, status: 'confirmed', updatedAt: this.now() });
+          this.confirmedUidCancelHashes.add(tx.txHash);
+          continue;
+        }
         if (res.state === 'pending') {
           this.store.savePendingReceiptSearch('vault', tx.txHash, this.receiptSearches.get(tx.txHash));
           if (res.detail && res.detail !== tx.error) this.store.notePendingTx('vault', tx.txHash, res.detail, this.now());
@@ -5027,7 +5046,8 @@ export class ApyxExecEngine {
           if (tx.kind !== 'cancel_kyber_orders' && tx.kind !== 'advance_kyber_nonce') {
             for (const order of this.store.listTrackingCowOrders('live')) {
               if (order.status === 'canceling' && order.walletMode === 'vault' && lower(order.owner) === lower(tx.vaultAddress)) {
-                if ((tx.kind !== 'invalidate_orders' || resetUids.has(order.orderUid.toLowerCase())) && !this.hasPendingVaultCancelFor(order)) {
+                if ((tx.kind !== 'invalidate_orders' || resetUids.has(order.orderUid.toLowerCase())) && !this.hasPendingVaultCancelFor(order)
+                    && !this.store.isUidOnlyCowCancel(order.orderUid)) {
                   this.store.updateCowOrder({
                     ...order,
                     cancelRequestedAt: null,
@@ -8264,24 +8284,77 @@ export class ApyxExecEngine {
     return pending === null || pending.has(order.orderUid.toLowerCase());
   }
 
-  private async retryUidOnlyCowCancels(signal: AbortSignal, scope?: ApyxCowOrderRecord): Promise<void> {
-    if (this.uidCancelDispatch) return this.uidCancelDispatch;
+  private uidOnlyCowCancelScope(scope?: ApyxCowOrderRecord) {
     const owner = this.tradingAddress(), walletMode = this.walletMode(), vaultAddress = this.vaultAddress();
-    if (!owner || !walletMode || this.closed || signal.aborted) return;
-    if (scope && (scope.walletMode !== walletMode || lower(scope.owner) !== owner || (scope.vaultAddress?.toLowerCase() ?? null) !== vaultAddress)) return;
+    if (!owner || !walletMode || this.closed || this.draining || this.rotatingOperator) return null;
+    if (scope && (scope.walletMode !== walletMode || lower(scope.owner) !== owner || (scope.vaultAddress?.toLowerCase() ?? null) !== vaultAddress)) return null;
     const pending = walletMode === 'vault' ? this.pendingVaultCancelUids(owner) : new Set<string>();
-    if (pending === null) return;
+    if (pending === null) return null;
+    return { owner, walletMode, vaultAddress, accountKey: scope ? scope.binanceAccountKey ?? null : undefined, pendingUids: [...pending], now: this.now() };
+  }
+
+  private scheduleUidOnlyCowCancelWake(signal: AbortSignal): void {
+    this.clearUidCancelWake?.();
+    if (signal.aborted || this.closed || this.draining || this.rotatingOperator || this.uidCancelDispatch) return;
+    const owner = this.tradingAddress();
+    if (!owner) return;
+    const now = this.now();
+    const scope = this.uidOnlyCowCancelScope();
+    const due = scope && this.store.nextUidOnlyCowCancelAt(scope);
+    const pending = this.walletMode() === 'vault' ? this.store.pendingUidOnlyCowCancelReceipts(owner, now) : [];
+    const pendingHashes = new Set(pending.map(tx => tx.hash));
+    for (const hash of this.confirmedUidCancelHashes) if (!pendingHashes.has(hash)) this.confirmedUidCancelHashes.delete(hash);
+    const receipts = pending.filter(tx => !this.confirmedUidCancelHashes.has(tx.hash));
+    const interval = receipts.reduce((ms, tx) => Math.min(ms, Math.max(1000, Math.floor((tx.expiresAt - now) / 2))), ACTIVE_TICK_MS);
+    this.nextUidReceiptPollAt = receipts.length ? Math.min(this.nextUidReceiptPollAt || Infinity, now + interval) : 0;
+    const receiptAt = receipts.length && !this.uidCancelReceiptWork ? this.nextUidReceiptPollAt : Infinity;
+    const next = Math.min(due ?? Infinity, receiptAt);
+    if (!Number.isFinite(next)) return;
+    const clear = () => {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', clear);
+      this.clearUidCancelWake = null;
+    };
+    const timer = setTimeout(() => {
+      clear();
+      if (this.closed || this.draining || signal.aborted) return;
+      if (receiptAt <= this.now() && !this.uidCancelReceiptWork) {
+        this.nextUidReceiptPollAt = this.now() + interval;
+        const receiptSignal = AbortSignal.any([signal, this.loopStopCtrl.signal]);
+        this.uidCancelReceiptWork = this.reconcilePendingVaultTxs(receiptSignal, new Set(receipts.map(tx => tx.hash)));
+        void this.uidCancelReceiptWork.finally(() => {
+          this.uidCancelReceiptWork = null;
+          this.scheduleUidOnlyCowCancelWake(signal);
+        }).catch(error => this.log(`核对 CoW 作废回执失败：${sanitizeExecError(error)}`));
+      }
+      void this.retryUidOnlyCowCancels(signal).catch(error => {
+        if (!this.closed && !this.draining && !signal.aborted) this.log(`补撤已登记的 CoW UID 失败：${sanitizeExecError(error)}`);
+      });
+    }, Math.max(1, next - now));
+    timer.unref?.();
+    this.clearUidCancelWake = clear;
+    signal.addEventListener('abort', clear, { once: true });
+  }
+
+  private async retryUidOnlyCowCancels(signal: AbortSignal, orderScope?: ApyxCowOrderRecord): Promise<void> {
+    if (signal.aborted) return;
+    if (this.uidCancelDispatch) return this.uidCancelDispatch;
+    const scope = this.uidOnlyCowCancelScope(orderScope);
+    if (!scope) { this.scheduleUidOnlyCowCancelWake(signal); return; }
     const orders = this.store.claimUidOnlyCowCancelBatch({
-      owner, walletMode, vaultAddress, accountKey: scope ? scope.binanceAccountKey ?? null : undefined,
-      pendingUids: [...pending], limit: walletMode === 'vault' ? VAULT_MAX_INVALIDATE_BATCH : COW_MAX_BATCH_CANCEL,
-      now: this.now(), retryMs: COW_UID_CANCEL_RETRY_MS,
+      ...scope, limit: scope.walletMode === 'vault' ? VAULT_MAX_INVALIDATE_BATCH : COW_MAX_BATCH_CANCEL, retryMs: COW_UID_CANCEL_RETRY_MS,
     });
-    if (!orders.length) return;
-    this.uidCancelDispatch = this.cancelOrderBatch(orders, '终局到账与预对冲不同，按已登记的 CoW UID 撤单', signal, {
-      cancelScope: 'uids', urgentGas: true, allowAfterTipReceipt: true,
-    });
-    try { await this.uidCancelDispatch; }
-    finally { this.uidCancelDispatch = null; }
+    try {
+      if (!orders.length) return;
+      const dispatchSignal = AbortSignal.any([signal, this.loopStopCtrl.signal]);
+      this.uidCancelDispatch = this.cancelOrderBatch(orders, '终局到账与预对冲不同，按已登记的 CoW UID 撤单', dispatchSignal, {
+        cancelScope: 'uids', urgentGas: true, allowAfterTipReceipt: true,
+      });
+      await this.uidCancelDispatch;
+    } finally {
+      this.uidCancelDispatch = null;
+      this.scheduleUidOnlyCowCancelWake(signal);
+    }
   }
 
   private computeValidToSec(
@@ -9112,6 +9185,7 @@ export class ApyxExecEngine {
 
   shutdown(): void {
     this.draining = true;
+    this.clearUidCancelWake?.();
     this.controlEpoch++;
     if (!this.loopStopCtrl.signal.aborted) {
       this.loopStopCtrl.abort(new DOMException('Apyx 执行循环正在停止', 'AbortError'));
@@ -9131,6 +9205,8 @@ export class ApyxExecEngine {
           Promise.allSettled([
             this.tickInflight ?? Promise.resolve(),
             this.legacyReceiptWork ?? Promise.resolve(),
+            this.uidCancelDispatch ?? Promise.resolve(),
+            this.uidCancelReceiptWork ?? Promise.resolve(),
             this.lifecycleQueue,
             this.vaultTxQueue,
             ...this.positionLocks.values(),

@@ -12,9 +12,9 @@ import { add, cmp, floorToStep, fromUnits, isZero, min, mul, sub, units } from '
 import { APYX_HEDGE_SYMBOL } from './contracts.ts';
 import type { ApyxExecStore } from './exec-store.ts';
 import {
-  APYX_MAX_NEGATIVE_FUNDING_ANNUALIZED,
   computeStrcHedgeQtyForAsset,
   estimatedStrcFeeUsd,
+  evaluateStrcFundingGate,
   hedgeAccountKey,
   isPositionApxCleared,
   priceAtOffsetBps,
@@ -25,6 +25,7 @@ import {
   type ApyxHedgeRole,
   type ApyxPositionRecord,
 } from './exec-types.ts';
+import type { StrcVenueQuote } from './model.ts';
 import {
   ApyxPeerOrderPendingError,
   computeSafeCloseShortCap,
@@ -81,7 +82,10 @@ export interface ApyxOrderBookDepth {
 }
 
 export interface ApyxOpenGateContext {
+  venues?: readonly Pick<StrcVenueQuote, 'venue' | 'fundingAnnualized' | 'fundingUpdatedAt' | 'updatedAt'>[] | null;
   fundingAnnualized?: number | null;
+  primaryVenue?: string | null;
+  fundingAtMs?: number | null;
   strcSampleFresh?: boolean;
   strcSamplePrice?: number | null;
   liveAnchorCr?: number | null;
@@ -92,7 +96,10 @@ export interface ApyxHedgerDeps {
   binance?: VenueConnector;
   binanceBinding?: AccountBinding;
   l205Coordinator?: ApyxL205Coordinator;
+  getStrcVenues?: () => readonly StrcVenueQuote[] | null | undefined;
   getFundingAnnualized?: () => number | null;
+  getPrimaryFundingVenue?: () => string | null;
+  getFundingUpdatedAtMs?: () => number | null;
   /** 可选：读取 STRC 永续行情样本新鲜度与参考价（开仓门禁缺失/陈旧一律 fail-closed）。 */
   getStrcSample?: () => { fresh: boolean; price: number | null } | null;
   /** 可选：读取实时保守定价锚（开仓门禁缺失/无效一律 fail-closed）。 */
@@ -167,7 +174,10 @@ export class ApyxStrcHedger {
   private readonly binance?: VenueConnector;
   private readonly binding?: AccountBinding;
   private readonly l205Coordinator?: ApyxL205Coordinator;
+  private readonly getStrcVenues?: () => readonly StrcVenueQuote[] | null | undefined;
   private readonly getFundingAnnualized?: () => number | null;
+  private readonly getPrimaryFundingVenue?: () => string | null;
+  private readonly getFundingUpdatedAtMs?: () => number | null;
   private readonly getStrcSample?: () => { fresh: boolean; price: number | null } | null;
   private readonly getLiveAnchorCr?: () => number | null;
   private readonly finalUnwindMaxSpreadBps?: number;
@@ -190,7 +200,10 @@ export class ApyxStrcHedger {
     this.binance = deps.binance;
     this.binding = deps.binanceBinding;
     this.l205Coordinator = deps.l205Coordinator;
+    this.getStrcVenues = deps.getStrcVenues;
     this.getFundingAnnualized = deps.getFundingAnnualized;
+    this.getPrimaryFundingVenue = deps.getPrimaryFundingVenue;
+    this.getFundingUpdatedAtMs = deps.getFundingUpdatedAtMs;
     this.getStrcSample = deps.getStrcSample;
     this.getLiveAnchorCr = deps.getLiveAnchorCr;
     this.finalUnwindMaxSpreadBps = deps.finalUnwindMaxSpreadBps !== undefined
@@ -333,25 +346,35 @@ export class ApyxStrcHedger {
     return unknown;
   }
 
-  /** P1-13 / R3：检查开仓/扩仓前的极端负资金费率、STRC 样本与实时锚门禁（缺失一律 fail-closed，绝不阻断减险平空）。 */
+  /** 检查开仓/扩仓前的资金费率、STRC 样本与实时锚门禁（取 min(|f_binance|, |f_hyperliquid|) <= 200% 放行，双所皆缺失 fail-closed，绝不阻断减险平空）。 */
   checkFundingGate(context?: ApyxOpenGateContext): { ok: boolean; fundingAnnualized: number | null; reason: string | null } {
-    const funding = context && 'fundingAnnualized' in context
+    const venues = context && 'venues' in context
+      ? (context.venues ?? null)
+      : (context && 'fundingAnnualized' in context ? null : (this.getStrcVenues?.() ?? null));
+    const fundingInput = context && 'fundingAnnualized' in context
       ? (context.fundingAnnualized ?? null)
       : (this.getFundingAnnualized?.() ?? null);
-    if (funding === null || !Number.isFinite(funding)) {
+    const primaryVenue = context && 'primaryVenue' in context
+      ? (context.primaryVenue ?? null)
+      : (this.getPrimaryFundingVenue?.() ?? null);
+    const fundingAtMs = context && 'fundingAtMs' in context
+      ? (context.fundingAtMs ?? null)
+      : (context && 'fundingAnnualized' in context ? null : (this.getFundingUpdatedAtMs?.() ?? null));
+    const gate = evaluateStrcFundingGate({
+      venues,
+      fundingAnnualized: fundingInput,
+      primaryVenue,
+      fundingAtMs,
+      nowMs: this.now(),
+    });
+    if (!gate.ok) {
       return {
         ok: false,
-        fundingAnnualized: null,
-        reason: '缺少有效的 Binance STRCUSDT 年化资金费率数据（fail-closed），暂停新开空仓',
+        fundingAnnualized: gate.fundingAnnualized,
+        reason: gate.reason,
       };
     }
-    if (funding < APYX_MAX_NEGATIVE_FUNDING_ANNUALIZED) {
-      return {
-        ok: false,
-        fundingAnnualized: funding,
-        reason: `Binance STRCUSDT 年化资金费率极端为负（${(funding * 100).toFixed(1)}% < ${(APYX_MAX_NEGATIVE_FUNDING_ANNUALIZED * 100).toFixed(0)}%），暂停新开空仓`,
-      };
-    }
+    const funding = gate.fundingAnnualized!;
 
     const hasStrcContext = context !== undefined && ('strcSampleFresh' in context || 'strcSamplePrice' in context);
     if (hasStrcContext || this.getStrcSample) {

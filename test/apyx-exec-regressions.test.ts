@@ -1066,7 +1066,7 @@ test('R3 集成修复回归：升级库 apyx_unlocated_deploys 解封、insertVa
   );
 });
 
-test('红线 #1 & P1-10：Vault 35–80bps 温和下移走短 validTo=120s 零 Gas 接力，>=80bps 才链上作废，高 Gas 自动回退 O(1) bumpOrderEpoch', async () => {
+test('红线 #1 & P1-10：Vault 35–150bps 温和下移走短 validTo=120s 零 Gas 接力，>=150bps 才链上作废，高 Gas 自动回退 O(1) bumpOrderEpoch', async () => {
   const OP_PK = '0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc';
   const OP_ADDR = new Wallet(OP_PK).address.toLowerCase();
   const OWNER_ADDR = new Wallet('0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa').address.toLowerCase();
@@ -1127,13 +1127,13 @@ test('红线 #1 & P1-10：Vault 35–80bps 温和下移走短 validTo=120s 零 G
     const gen1 = engine.stateView().activeOrders;
     assert.equal(gen1[0]!.validTo - nowSec, 240);
 
-    // 2) 锚价温和下移 50 bps（0.99 -> 0.98505，落在 35–80 bps 区间）：红线 #1 严禁发链上 invalidateOrders！
+    // 2) 锚价温和下移 50 bps（0.99 -> 0.98505，落在 35–150 bps 区间）：红线 #1 严禁发链上 invalidateOrders！
     now += 30_000;
     nowSec = Math.floor(now / 1000);
     await world.updateOracleCr(98_505_000n, nowSec);
     snap = makeSnapshot({ now, cappedCr: 0.98505, cappedCrRoundId: '101', strcMark: 100, strcOracleUsd: 100 });
     await engine.tick();
-    assert.equal(world.broadcastVaultCalls.length, 0, '35–80 bps 温和下移绝不发链上 invalidateOrders');
+    assert.equal(world.broadcastVaultCalls.length, 0, '35–150 bps 温和下移绝不发链上 invalidateOrders');
 
     // 3) 进入临期接力窗（validTo - 20s）：0 Gas 挂出的接力新单自动缩短为短 validTo=120s！
     now = (gen1[0]!.validTo - 20) * 1000;
@@ -1146,13 +1146,13 @@ test('红线 #1 & P1-10：Vault 35–80bps 温和下移走短 validTo=120s 零 G
     assert.equal(gen2.length, 3);
     assert.equal(gen2[0]!.validTo - nowSec, 120, '温和下移接力新单必须采用短 validTo=120s 自然到期接力');
 
-    // 4) 锚价急跌 >= 80 bps（0.985 -> 0.974，跌 112 bps）且主网高 Gas 导致 invalidateOrders 超 0.05 ETH 上限 -> 自动回退 O(1) bumpOrderEpoch()！
+    // 4) 锚价急跌 >= 150 bps（0.98505 -> 0.969，跌 163 bps）且主网高 Gas 导致 invalidateOrders 超 0.05 ETH 上限 -> 自动回退 O(1) bumpOrderEpoch()！
     highGasInvalidate = true;
     await world.setOperatorEthWei(2n * 10n ** 18n);
     now += 10_000;
     nowSec = Math.floor(now / 1000);
-    await world.updateOracleCr(97_400_000n, nowSec);
-    snap = makeSnapshot({ now, cappedCr: 0.974, cappedCrRoundId: '102', strcMark: 100, strcOracleUsd: 100 });
+    await world.updateOracleCr(96_900_000n, nowSec);
+    snap = makeSnapshot({ now, cappedCr: 0.969, cappedCrRoundId: '102', strcMark: 100, strcOracleUsd: 100 });
     await engine.tick();
     assert.equal(
       world.broadcastVaultCalls.length,
@@ -1594,7 +1594,7 @@ test('P1-8/P1-13/S5/P2 回归：中止信号、负费率/保证金门禁、宽�
   // ---- 2) P1-13 负资金费率/保证金门禁 + S5 CoW Quote 退出定价 + CoW 5xx 仅冻结买单不阻退出 + L207 损毁清零与换 RPC 保水位 ----
   const dirE = mkdtempSync(join(tmpdir(), 'apyx-s5-engine-'));
   let nowE = 1_800_000_000_000;
-  let fundingAnn = -0.55; // 极端负资金费率 < -40%
+  let fundingAnn = -2.20; // 年化资金费率绝对值 > 200%
   let availableMargin = '50000';
   let curveSell = 0.95;
   const cowE = makeFakeCow();
@@ -1647,7 +1647,7 @@ test('P1-8/P1-13/S5/P2 回归：中止信号、负费率/保证金门禁、宽�
       confirmWallet: TEST_ADDR, confirmBinanceAccount: BINANCE_BINDING.accountId,
     }, 's1');
 
-    // (a) 极端负资金费率 < -40% 拦截新买单（不 halt）
+    // (a) 年化资金费率 |f| > 200% 拦截新买单（不 halt）
     await engineE.tick();
     assert.equal(cowE.postCalls, 0);
     assert.equal(engineE.stateView().status, 'running');
@@ -2554,7 +2554,7 @@ test('#48 R3 独立审查回归：P0-1 大额切片单片重试、P0-2 sell_apx 
 
       // 触发风控急跌全撤（cancelAllActiveBuyOrders）与 syncBuyLadder Step 1：已 2 确认预对冲的 t0 绝不可进入撤单批次，而其余 2 档活跃买单必须被撤！
       const cancelsBefore = cow2.canceledBatches.length;
-      cappedCr2 = 0.80; // 跌破 minCappedCr -> triggerHalt -> cancelAllActiveBuyOrders
+      cappedCr2 = 0.15; // 跌破新默认 minCappedCr=0.20 -> triggerHalt -> cancelAllActiveBuyOrders
       now += 5_000;
       await eng2.tick();
       assert.equal(eng2.stateView().status, 'halted', '#68：跌破 minCappedCr 必须触发 halted');
@@ -3139,21 +3139,21 @@ test('v0.206.0 复审修复 [P1 #3]：过期 CoW 查单失败有界重试、预�
   }
 });
 
-test('v0.206.0 复审修复 [P1 #6]：供应量基线过期刷新防停机死锁、10% 阈值对齐与 resetSupplyBaseline / resetVaultRatePeak', async () => {
-  // 1) 阈值对齐 10%（与 docs/apyx.md:567、alerts.ts、flash-loop-engine.ts 一致）
-  assert.equal(APYX_MAX_SUPPLY_SPIKE_PCT, 10.0);
-  const spike11 = evaluateProtocolFundamentals({
-    apyVaultRate: 1.45, peakApyVaultRate: 1.45, apxTotalSupply: 77_700_000, baselineApxTotalSupply: 70_000_000, apyToVault: 0.99,
+test('v0.206.0 复审修复 [P1 #6]：供应量基线过期刷新防停机死锁、25% 阈值对齐与 resetSupplyBaseline / resetVaultRatePeak', async () => {
+  // 1) 阈值对齐 25%（APYX_MAX_SUPPLY_SPIKE_PCT 与 flash-loop-engine 一致）
+  assert.equal(APYX_MAX_SUPPLY_SPIKE_PCT, 25.0);
+  const spike26 = evaluateProtocolFundamentals({
+    apyVaultRate: 1.45, peakApyVaultRate: 1.45, apxTotalSupply: 88_200_000, baselineApxTotalSupply: 70_000_000, apyToVault: 0.99,
   });
-  assert.ok(spike11.haltReason && spike11.haltReason.includes('10%'), '+11% 增发必须按 10% 阈值触发熔断');
-  const growth9 = evaluateProtocolFundamentals({
-    apyVaultRate: 1.45, peakApyVaultRate: 1.45, apxTotalSupply: 76_300_000, baselineApxTotalSupply: 70_000_000, apyToVault: 0.99,
+  assert.ok(spike26.haltReason && spike26.haltReason.includes('25%'), '+26% 增发必须按 25% 阈值触发熔断');
+  const growth20 = evaluateProtocolFundamentals({
+    apyVaultRate: 1.45, peakApyVaultRate: 1.45, apxTotalSupply: 84_000_000, baselineApxTotalSupply: 70_000_000, apyToVault: 0.99,
   });
-  assert.equal(growth9.haltReason, null, '+9% 正常增长不应误熔断');
+  assert.equal(growth20.haltReason, null, '+20% 正常增长不应误熔断');
 
   const dir = mkdtempSync(join(tmpdir(), 'apyx-p1-6-supply-base-'));
   let now = 1_800_000_000_000;
-  let curSupply = 84_000_000; // 相对旧基线 70M 增长 +20%
+  let curSupply = 90_000_000; // 相对旧基线 70M 增长 +28.57% (>= 25%)
   let curVaultRate = 1.45;
   let snapBase: number | null = null;
   let snapBaseAt: number | null = null;
@@ -3179,7 +3179,7 @@ test('v0.206.0 复审修复 [P1 #6]：供应量基线过期刷新防停机死锁
     log: () => {},
   });
 
-  // 2) 长停机 >24h 自然增长 +20%：重启后不得在首拍死锁熔断，须先刷新过期基线再检查
+  // 2) 长停机 >24h 自然增长 +28.57%：重启后不得在首拍死锁熔断，须先刷新过期基线再检查
   let eng = openEng();
   try {
     eng.store.setMeta('baseline_apx_supply', '70000000');
@@ -3190,9 +3190,9 @@ test('v0.206.0 复审修复 [P1 #6]：供应量基线过期刷新防停机死锁
     await eng.start({ requestId: 'p1-6-downtime', mode: 'observe', expectedRevision: 1 }, 's1');
     await eng.tick();
     assert.equal(eng.stateView().status, 'running', '长停机 >24h 后的过期基线必须先刷新，不得死锁启动');
-    assert.equal(eng.store.getMeta('baseline_apx_supply'), '84000000');
+    assert.equal(eng.store.getMeta('baseline_apx_supply'), '90000000');
 
-    // 3) 若停机期间 feed 一直运行并提供未超期滚动基线（2h 前 70M -> 当前 84M，短窗真增发 +20%），仍须精准熔断
+    // 3) 若停机期间 feed 一直运行并提供未超期滚动基线（2h 前 70M -> 当前 90M，短窗真增发 +28.57%），仍须精准熔断
     eng.store.setMeta('baseline_apx_supply', '60000000');
     eng.store.setMeta('baseline_apx_supply_at', String(now - 30 * 3_600_000));
     eng.close();
@@ -3201,18 +3201,18 @@ test('v0.206.0 复审修复 [P1 #6]：供应量基线过期刷新防停机死锁
     eng = openEng();
     await eng.start({ requestId: 'p1-6-real-spike', mode: 'observe', expectedRevision: 1 }, 's1');
     await eng.tick();
-    assert.equal(eng.stateView().status, 'halted', '未超期滚动快照显示 2h 内增发 +20% 必须触发熔断');
+    assert.equal(eng.stateView().status, 'halted', '未超期滚动快照显示 2h 内增发 >=25% 必须触发熔断');
     assert.match(eng.stateView().haltReason ?? '', /异常增发/);
 
-    // 4) 人工确认合法铸币后调用 resetSupplyBaseline()：重置基线至当前 84M（不自动解停），再次手动 start 后可正常运行
+    // 4) 人工确认合法铸币后调用 resetSupplyBaseline()：重置基线至当前 90M（不自动解停），再次手动 start 后可正常运行
     snapBase = null;
     snapBaseAt = null;
     const resetRes = await eng.resetSupplyBaseline();
     assert.equal(resetRes.previousSupply, 70_000_000);
-    assert.equal(resetRes.baselineSupply, 84_000_000);
+    assert.equal(resetRes.baselineSupply, 90_000_000);
     assert.equal(resetRes.baselineAt, now);
     assert.equal(resetRes.state.status, 'halted', 'resetSupplyBaseline 仅重置基线，不得静默自恢复运行');
-    assert.equal(eng.store.getMeta('baseline_apx_supply'), '84000000');
+    assert.equal(eng.store.getMeta('baseline_apx_supply'), '90000000');
 
     await eng.start({ requestId: 'p1-6-resume', mode: 'observe', expectedRevision: 1 }, 's1');
     await eng.tick();

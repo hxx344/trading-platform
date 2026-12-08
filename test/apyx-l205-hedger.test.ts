@@ -9,6 +9,7 @@ import { packCowOrderUid } from '../src/apyx/cow-eip712.ts';
 import { ApyxExecStore } from '../src/apyx/exec-store.ts';
 import {
   DEFAULT_APYX_EXEC_CONFIG,
+  evaluateStrcFundingGate,
   hedgeAccountKey,
   type ApyxPositionRecord,
 } from '../src/apyx/exec-types.ts';
@@ -634,7 +635,7 @@ test('[P2 #3] 减险第 5 轮市价平空点差保护收紧：超应急上限拒
   const store = ApyxExecStore.openInDir(dir);
   const now = 1_800_000_000_000;
   try {
-    // 1) 600 bps 点差（默认配置 hedgeMaxSpreadBps=120 -> 第 5 轮应急上限 500 bps）必须拒绝市价单并转 attention + halt + alert
+    // 1) 600 bps 点差在显式收紧 hedgeMaxSpreadBps=120（对应第 5 轮应急上限 500 bps）时必须拒绝市价单并转 attention + halt + alert
     const alerts1: string[] = [];
     const halts1: string[] = [];
     const bnState1: FakeBinanceState = {
@@ -663,8 +664,13 @@ test('[P2 #3] 减险第 5 轮市价平空点差保护收紧：超应急上限拒
       targetStrcQty: '3.90',
       hedgedStrcQty: '3.90',
     });
-    const res1 = await hedger1.unwindShort(pos1.id, DEFAULT_APYX_EXEC_CONFIG, new AbortController().signal, { manualClose: true });
-    assert.equal(res1.ok, false, '600 bps 点差超过默认 500 bps 第 5 轮应急上限时必须拒绝市价平空');
+    const res1 = await hedger1.unwindShort(
+      pos1.id,
+      { ...DEFAULT_APYX_EXEC_CONFIG, hedgeMaxSpreadBps: 120 },
+      new AbortController().signal,
+      { manualClose: true },
+    );
+    assert.equal(res1.ok, false, '600 bps 点差超过显式配置生成的 500 bps 第 5 轮应急上限时必须拒绝市价平空');
     assert.equal(res1.filledQty, '0');
     assert.equal(bn1.placed.filter(o => o.type === 'market').length, 0, '严禁发出任何市价单');
     assert.equal(bn1.placed.length, 3, '仅允许前 3 轮受限价保护的 LIMIT_IOC 尝试');
@@ -707,13 +713,13 @@ test('[P2 #3] 减险第 5 轮市价平空点差保护收紧：超应急上限拒
     assert.equal(bn2.placed.filter(o => o.type === 'market').length, 0);
     assert.match(res2.attentionReason ?? '', /应急上限 1000 bps/);
 
-    // 3) 300 bps 点差落在 [250, 500) 保护带内 -> 第 4 轮跳过、第 5 轮放行市价平清并显式发出宽点差应急告警
+    // 3) 默认配置 hedgeMaxSpreadBps=250 -> 600 bps 点差落在 [500, 1000) 保护带内 -> 第 4 轮跳过、第 5 轮放行市价平清并发出宽点差应急告警
     store.updatePosition({ ...store.getPosition(pos2.id)!, status: 'closed', closedAt: now });
     const alerts3: string[] = [];
     const bnState3: FakeBinanceState = {
       now: () => now,
-      bid: '98.50',
-      ask: '101.50', // 300 bps
+      bid: '97.00',
+      ask: '103.00', // 600 bps，位于新默认常规上限 500 bps 与硬上限 1000 bps 之间
       shortQty: '3.90',
       rejectLimitOrders: true,
     };
@@ -728,7 +734,7 @@ test('[P2 #3] 减险第 5 轮市价平空点差保护收紧：超应急上限拒
       log: () => {},
     });
     const pos3 = seedVerifiedLivePosition(store, {
-      id: 'pos-spread-300',
+      id: 'pos-spread-600-default',
       seedByte: 'c3',
       now,
       status: 'hedged',
@@ -758,7 +764,7 @@ test('[P2 #4] 缺失资金费率、STRC 样本或实时定价锚时开仓门禁�
     assert.equal(rNoCb.fundingAnnualized, null);
     assert.match(rNoCb.reason ?? '', /fail-closed/);
 
-    // 2) getFundingAnnualized 返回 null / NaN / 极端负费率 -> 全部 fail-closed
+    // 2) getFundingAnnualized 返回 null / NaN / |f|>200% -> 全部 fail-closed；-45% 落在 200% 对称阈值内正常放行
     let fundingVal: number | null = null;
     let strcSample: { fresh: boolean; price: number | null } | null = { fresh: true, price: 99.5 };
     let liveAnchor: number | null = 0.99;
@@ -781,9 +787,61 @@ test('[P2 #4] 缺失资金费率、STRC 样本或实时定价锚时开仓门禁�
     fundingVal = Number.NaN;
     assert.equal(hedger.checkFundingGate().ok, false, 'funding=NaN 必须 fail-closed');
     fundingVal = -0.45;
+    assert.equal(hedger.checkFundingGate().ok, true, '-45% 在 <= 200% 新阈值内应正常放行');
+    fundingVal = -2.15;
     const negRes = hedger.checkFundingGate();
-    assert.equal(negRes.ok, false, '极端负费率 < -40% 必须阻断');
-    assert.match(negRes.reason ?? '', /极端为负/);
+    assert.equal(negRes.ok, false, '负费率 < -200%（绝对值 > 200%）必须阻断');
+    assert.match(negRes.reason ?? '', /绝对值过大/);
+    fundingVal = 2.15;
+    assert.equal(hedger.checkFundingGate().ok, false, '正费率 > +200%（绝对值 > 200%）同样必须对称阻断');
+
+    // 2b) 双所较小绝对值门禁 min(|f_binance|, |f_hyperliquid|) <= 2.0，单所退化与陈旧 fail-closed
+    const passByHl = hedger.checkFundingGate({
+      venues: [
+        { venue: 'binance', fundingAnnualized: -2.6, fundingUpdatedAt: now - 5_000, updatedAt: now - 5_000 },
+        { venue: 'hyperliquid', fundingAnnualized: -0.28, fundingUpdatedAt: now - 5_000, updatedAt: now - 5_000 },
+      ],
+    });
+    assert.equal(passByHl.ok, true, 'Binance -260% 但 Hyperliquid -28% 时 min <= 200% 应放行');
+    assert.equal(passByHl.fundingAnnualized, -0.28);
+
+    const passByBinance = hedger.checkFundingGate({
+      venues: [
+        { venue: 'binance', fundingAnnualized: 0.12, fundingUpdatedAt: now - 5_000, updatedAt: now - 5_000 },
+        { venue: 'hyperliquid', fundingAnnualized: -2.9, fundingUpdatedAt: now - 5_000, updatedAt: now - 5_000 },
+      ],
+    });
+    assert.equal(passByBinance.ok, true, 'Hyperliquid -290% 但 Binance +12% 时 min <= 200% 应放行');
+    assert.equal(passByBinance.fundingAnnualized, 0.12);
+
+    const bothExtreme = evaluateStrcFundingGate({
+      venues: [
+        { venue: 'binance', fundingAnnualized: -2.4, fundingUpdatedAt: now, updatedAt: now },
+        { venue: 'hyperliquid', fundingAnnualized: 2.2, fundingUpdatedAt: now, updatedAt: now },
+      ],
+      nowMs: now,
+    });
+    assert.equal(bothExtreme.ok, false, '双所绝对值均 > 200% 必须阻断');
+    assert.equal(bothExtreme.absFundingAnnualized, 2.2);
+
+    // Hyperliquid 缺失或陈旧时退化为仅检验 Binance
+    const singleDegradedBlock = evaluateStrcFundingGate({
+      venues: [
+        { venue: 'binance', fundingAnnualized: -2.3, fundingUpdatedAt: now - 1_000, updatedAt: now - 1_000 },
+        { venue: 'hyperliquid', fundingAnnualized: -0.1, fundingUpdatedAt: now - 400_000, updatedAt: now - 400_000 },
+      ],
+      nowMs: now,
+    });
+    assert.equal(singleDegradedBlock.ok, false, 'Hyperliquid 陈旧且 Binance 超 200% 时单所退化必须阻断');
+    assert.deepEqual(singleDegradedBlock.usedVenues, ['binance']);
+
+    const bothMissing = evaluateStrcFundingGate({
+      venues: [
+        { venue: 'lighter', fundingAnnualized: -0.05, fundingUpdatedAt: now, updatedAt: now },
+      ],
+      nowMs: now,
+    });
+    assert.equal(bothMissing.ok, false, 'Binance 与 Hyperliquid 双所皆缺失时必须 fail-closed');
 
     // 3) funding 正常，但 STRC 样本缺失/陈旧/价格无效 -> fail-closed
     fundingVal = 0.05;

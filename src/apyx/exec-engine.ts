@@ -932,7 +932,10 @@ export class ApyxExecEngine {
       binance: this.binance,
       binanceBinding: this.binanceBinding,
       l205Coordinator: this.l205Coordinator,
+      getStrcVenues: () => this.getMonitorSnapshot().strc.venues,
       getFundingAnnualized: () => this.getMonitorSnapshot().strc.fundingAnnualized,
+      getPrimaryFundingVenue: () => this.getMonitorSnapshot().strc.primaryVenue,
+      getFundingUpdatedAtMs: () => this.getMonitorSnapshot().sources.strc.at,
       now: this.now,
       sleep: this.sleep,
       onAlert: this.onAlert,
@@ -5606,11 +5609,11 @@ export class ApyxExecEngine {
       this.consecutiveCowErrors = 0;
     }
 
-    // 3.6) P1-13：极端负资金费率门禁（仅阻断新买单，不影响平仓与减险）
+    // 3.6) P1-13：STRC 资金费率门禁（min(|f_binance|, |f_hyperliquid|) <= 200%，仅阻断新买单，不影响平仓与减险）
     if (this.mode === 'live') {
       const fundingGate = this.hedger.checkFundingGate();
       if (!fundingGate.ok) {
-        this.blockReason = fundingGate.reason ?? 'Binance STRCUSDT 年化资金费率极端为负，暂停新挂买单';
+        this.blockReason = fundingGate.reason ?? 'STRC 永续年化资金费率门禁未通过，暂停新挂买单';
         return true;
       }
     }
@@ -7419,12 +7422,12 @@ export class ApyxExecEngine {
       const quoteMaxBound = isApyPos ? 3.5 : 1.05;
       const saneCowQuotePrice = cowQuotePrice !== null
         && Number.isFinite(cowQuotePrice)
-        && cowQuotePrice >= 0.5
+        && cowQuotePrice >= 0.1
         && cowQuotePrice <= quoteMaxBound
         ? cowQuotePrice
         : null;
       if (cowQuotePrice !== null && saneCowQuotePrice === null) {
-        this.log(`忽略越界 CoW 退出报价（$${cowQuotePrice} 超出安全区间 [0.5, ${quoteMaxBound}]），回退本地定价 $${pricing.sellLimitPrice.toFixed(6)}`);
+        this.log(`忽略越界 CoW 退出报价（$${cowQuotePrice} 超出安全区间 [0.1, ${quoteMaxBound}]），回退本地定价 $${pricing.sellLimitPrice.toFixed(6)}`);
       }
       if (saneCowQuotePrice !== null) {
         const quoteNetLimit = saneCowQuotePrice * (1 - latestCfg.exitDiscountBps / 10_000);
@@ -7620,7 +7623,7 @@ export class ApyxExecEngine {
     const trackingBuys = this.store.listTrackingCowOrders(this.mode).filter(o => o.side === 'buy_apx');
 
     // 1) 判断哪些现有买单因锚价偏移或改档需要撤销
-    // 红线 #1（Vault 模式）：35–80 bps 温和下移走短 validTo=120s 自然到期 0 Gas 接力，严禁提前释放槽位；>= 80 bps 急跌或改档才链上作废
+    // 红线 #1（Vault 模式）：80–150 bps 温和下移走短 validTo=120s 自然到期 0 Gas 接力，严禁提前释放槽位；>= 150 bps 急跌或改档才链上作废
     const signingWallet = this.wallet;
     const curMode = this.walletMode();
     const tradeAddr = this.tradingAddress();
@@ -7658,7 +7661,7 @@ export class ApyxExecEngine {
         if (downwardDriftBps >= vaultUrgentRepriceBps || tierChanged) {
           toCancel.push(order);
         } else if (downwardDriftBps >= cfg.repriceThresholdBps) {
-          // 温和下移区间（35–80 bps）：不发链上作废，开启短 validTo=120s 0 Gas 自然到期接力窗口
+          // 温和下移区间（80–150 bps）：不发链上作废，开启短 validTo=120s 0 Gas 自然到期接力窗口
           this.vaultShortTtlUntil = Math.max(this.vaultShortTtlUntil, nowMs + VAULT_SHORT_TTL_WINDOW_MS);
         }
       } else {

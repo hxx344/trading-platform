@@ -1517,7 +1517,7 @@ export function ApyxFlashLoopTab({
         {draftField('minDiscountPct', `开仓最低折价（%，${getFlashLoopMinDiscountMin(draftState.draft.marketKey)}–40）`)}
         {draftField('maxDiscountPct', '防接飞刀最高折价上限（%，8–60，须高于触发线）')}
         {draftField('crDropStepPct', 'CR 单次骤降熔断步长（%，0.5–20）')}
-        {draftField('minCappedCr', '最低允许官方 Capped CR（0.50–0.99）')}
+        {draftField('minCappedCr', '最低允许官方 Capped CR（0.10–0.99）')}
         {draftField('targetExitCrRatioPct', '平仓目标比率（%，85–105）')}
         {draftField('equityPerTradeUsdc', '单笔本金（USDC，100–1M）')}
         {draftField('maxTotalDebtUsdc', '总负债上限（USDC，0–10M）')}
@@ -1527,7 +1527,6 @@ export function ApyxFlashLoopTab({
         {draftField('minMorphoAvailableUsdc', 'Morpho 最低可用流动（1k–50M）')}
         {draftField('morphoLiquidityBufferPct', 'Morpho 流动性缓冲（%，50–95）')}
         {draftField('maxMorphoBorrowApyPct', 'Morpho 开仓借款 APY 上限（%，5–100）')}
-        {draftField('exitMaxBorrowApyPct', '存量高息减仓 APY 阈值（%，10–300，须 ≥ 开仓上限）')}
         <div className="apyx-field">
           <label>路由偏好</label>
           <select value={draftState.draft.routerPreference} onChange={e => mutateDraft({ routerPreference: e.target.value as FlashLoopRouterPreference })}>
@@ -1728,7 +1727,7 @@ export function ApyxFlashLoopTab({
           <span>用 Binance STRCUSDT 空单对冲</span>
         </label>
         {draftField('hedgeRatio', 'STRC 对冲比率（0.5–1.0）')}
-        {draftField('hedgeMaxSpreadBps', '对冲点差上限（bps，10–300）')}
+        {draftField('hedgeMaxSpreadBps', '对冲点差上限（bps，10–500）')}
         {draftField('maxStrcDropPct', 'STRC 急跌熔断（%，1–30）')}
       </div>
     </section>

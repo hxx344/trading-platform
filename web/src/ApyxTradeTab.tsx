@@ -1449,7 +1449,7 @@ export function ApyxTradeTab({ state, liveError, onRefresh, onCommit, onExpired 
         <summary><ChevronDown size={14} aria-hidden="true" /> <span>基本面守卫基线重置（仅确认正常扩张或异常单点读数后使用）</span></summary>
         <div className="apyx-details-body">
           <p className="apyx-ref-foot">
-            当协议正常增发 <code>apxUSD</code>（&gt;10%）或单次异常高读数拉高 <code>apyUSD</code> 净值峰值导致熔断时，经人工核实后可在此重置对应基线；重置不会自动启动实盘。
+            当协议正常增发 <code>apxUSD</code>（&ge;25%）或单次异常高读数拉高 <code>apyUSD</code> 净值峰值导致熔断时，经人工核实后可在此重置对应基线；重置不会自动启动实盘。
           </p>
           <div className="apyx-btn-row">
             <button

@@ -340,8 +340,8 @@ test('前端表单 configToDraft / validateConfigDraft 支持 Kyber 与 apyUSD �
   assert.equal(draft.kyberEnabled, false);
   assert.equal(draft.kyberSharePct, '50');
   assert.equal(draft.apyUsdEnabled, false);
-  assert.equal(draft.crDropStepPct, '5');
-  assert.equal(draft.minCappedCr, '0.8');
+  assert.equal(draft.crDropStepPct, '10');
+  assert.equal(draft.minCappedCr, '0.2');
 
   const ok = validateConfigDraft({
     ...draft,

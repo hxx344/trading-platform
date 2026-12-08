@@ -448,9 +448,9 @@ test('实盘全链路：热钱包互斥、有界授权、CoW 买单盈余成交 
     const openOrders = engine.stateView().activeOrders;
     assert.equal(openOrders.length, 3);
 
-    // 4) 模拟锚价下跌触发撤单重挂：检查 30s 保护窗内绝不立刻重挂
+    // 4) 模拟锚价下跌（>=80 bps）触发撤单重挂：检查 30s 保护窗内绝不立刻重挂
     now += 15_000;
-    snap = makeSnapshot({ now, cappedCr: 0.985, curveSell: 0.95, curveBuy: 0.952 });
+    snap = makeSnapshot({ now, cappedCr: 0.981, curveSell: 0.95, curveBuy: 0.952 });
     await engine.tick();
     assert.equal(fakeCow.canceledBatches.length, 1);
     assert.equal(fakeCow.postCalls, 3, '撤销 30 秒保护窗内禁止立刻重挂');

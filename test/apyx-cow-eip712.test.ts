@@ -1031,18 +1031,28 @@ test('方案 A 无特征 appData 隐私红线、v1/v2 Vault 证书双兼容、ge
   const supplySpike = evaluateProtocolFundamentals({
     apyVaultRate: 1.45,
     peakApyVaultRate: 1.45,
-    apxTotalSupply: 82_000_000,
+    apxTotalSupply: 90_000_000,
     baselineApxTotalSupply: 70_000_000,
     apyToVault: 0.99,
   });
   assert.ok(supplySpike.haltReason && /增发/.test(supplySpike.haltReason));
+
+  const apyNormalDepeg = evaluateProtocolFundamentals({
+    apyVaultRate: 1.45,
+    peakApyVaultRate: 1.45,
+    apxTotalSupply: 70_000_000,
+    baselineApxTotalSupply: 70_000_000,
+    apyToVault: 0.90,
+  });
+  assert.equal(apyNormalDepeg.haltReason, null);
+  assert.equal(apyNormalDepeg.blockReason, null, 'apyToVault=0.90 高于 0.75 新阈值不应误拦 -8%/-10% 挂单');
 
   const apyDepeg = evaluateProtocolFundamentals({
     apyVaultRate: 1.45,
     peakApyVaultRate: 1.45,
     apxTotalSupply: 70_000_000,
     baselineApxTotalSupply: 70_000_000,
-    apyToVault: 0.90,
+    apyToVault: 0.70,
   });
   assert.equal(apyDepeg.haltReason, null);
   assert.ok(apyDepeg.blockReason && /apyUSD/.test(apyDepeg.blockReason));

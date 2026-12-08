@@ -892,11 +892,11 @@ test('Vault 冷热分权实盘全生命周期（本地模拟 Vault ABI 替身）
     assert.equal(engine.stateView().summary.activeBuyNotionalUsdc, 3000);
     assert.equal(engine.stateView().summary.grossBuyNotionalUsdc, 6000);
 
-    // 锚价继续下移至 0.975（相对旧锚 0.985 跌 101bps、相对新锚 0.988 跌 131bps >= 35bps）：单笔链上 invalidateOrders 全撤 6 张重叠买单
+    // 锚价继续下移至 0.970（相对旧锚 0.985 跌 152bps、相对新锚 0.988 跌 182bps >= 150bps）：单笔链上 invalidateOrders 全撤 6 张重叠买单
     now += 15_000;
     nowSec = Math.floor(now / 1000);
-    await world.updateOracleCr(97_500_000n, nowSec);
-    snap = makeSnapshot({ now, cappedCr: 0.975, cappedCrRoundId: '103', strcMark: 100, strcOracleUsd: 100 });
+    await world.updateOracleCr(97_000_000n, nowSec);
+    snap = makeSnapshot({ now, cappedCr: 0.97, cappedCrRoundId: '103', strcMark: 100, strcOracleUsd: 100 });
     await engine.tick();
     assert.equal(
       world.broadcastVaultCalls.length,
@@ -911,8 +911,8 @@ test('Vault 冷热分权实盘全生命周期（本地模拟 Vault ABI 替身）
     // 确认 pending 期间 CoW 仍返回 open -> 绝不重发第二笔链上 tx
     now += 10_000;
     nowSec = Math.floor(now / 1000);
-    await world.updateOracleCr(97_500_000n, nowSec);
-    snap = makeSnapshot({ now, cappedCr: 0.975, cappedCrRoundId: '103', strcMark: 100, strcOracleUsd: 100 });
+    await world.updateOracleCr(97_000_000n, nowSec);
+    snap = makeSnapshot({ now, cappedCr: 0.97, cappedCrRoundId: '103', strcMark: 100, strcOracleUsd: 100 });
     await engine.tick();
     assert.equal(world.broadcastVaultCalls.length, 1, 'pending/sent 期内绝不重复发链上作废');
 
@@ -1093,12 +1093,12 @@ test('Vault minEthGas=0 缺 Gas fail-closed 冻结开仓不崩溃、recoverOnBoo
     snap = makeSnapshot({ now, cappedCr: 0.99, strcMark: 100, strcOracleUsd: 100, curveSell: 0.99, curveBuy: 0.992 });
     await engine.tick(); // 过期核验清零并按 epoch=2 重挂 3 档
 
-    // 掏空 Operator ETH，随后 CR 下跌 1.21%（< 1.5% 不停机，但触发下行重挂撤单）-> 不得抛出异常，必须冻结并告警
+    // 掏空 Operator ETH，随后 CR 下跌 1.62%（>=150 bps 触发下行硬撤单，< 10% 不停机）-> 不得抛出异常，必须冻结并告警
     await world.setOperatorEthWei(0n);
     now += 10_000;
     nowSec = Math.floor(now / 1000);
-    await world.updateOracleCr(97_800_000n, nowSec);
-    snap = makeSnapshot({ now, cappedCr: 0.978, cappedCrRoundId: '202', strcMark: 100, strcOracleUsd: 100, curveSell: 0.99, curveBuy: 0.992 });
+    await world.updateOracleCr(97_400_000n, nowSec);
+    snap = makeSnapshot({ now, cappedCr: 0.974, cappedCrRoundId: '202', strcMark: 100, strcOracleUsd: 100, curveSell: 0.99, curveBuy: 0.992 });
     await engine.tick();
     assert.ok(alerts.some(a => a.includes('Vault 链上风控撤单失败')));
     const viewLowGas = engine.stateView();
@@ -1109,8 +1109,8 @@ test('Vault minEthGas=0 缺 Gas fail-closed 冻结开仓不崩溃、recoverOnBoo
     const maxV = Math.max(...viewLowGas.activeOrders.map(o => o.validTo)) + 65;
     now = maxV * 1000;
     nowSec = maxV;
-    await world.updateOracleCr(97_800_000n, nowSec);
-    snap = makeSnapshot({ now, cappedCr: 0.978, cappedCrRoundId: '202', strcMark: 100, strcOracleUsd: 100, curveSell: 0.99, curveBuy: 0.992 });
+    await world.updateOracleCr(97_400_000n, nowSec);
+    snap = makeSnapshot({ now, cappedCr: 0.974, cappedCrRoundId: '202', strcMark: 100, strcOracleUsd: 100, curveSell: 0.99, curveBuy: 0.992 });
     await engine.tick();
     assert.equal(engine.stateView().activeOrders.length, 0);
 
@@ -1422,8 +1422,8 @@ test('Red Team R1 回归 A：Vault 伪造 cancelled 禁 30s 误放行、0<ethWei
     await world.setOperatorEthWei(1_000_000_000_000n); // 0.000001 ETH（>0 但不足 worstFeeWei）
     now += 20_000;
     nowSec = Math.floor(now / 1000);
-    await world.updateOracleCr(97_800_000n, nowSec);
-    snap = makeSnapshot({ now, cappedCr: 0.978, cappedCrRoundId: '101', strcMark: 100, strcOracleUsd: 100 });
+    await world.updateOracleCr(97_400_000n, nowSec);
+    snap = makeSnapshot({ now, cappedCr: 0.974, cappedCrRoundId: '101', strcMark: 100, strcOracleUsd: 100 });
     await engine.tick();
     assert.equal(engine.stateView().liveReady, false);
     assert.ok(alerts.some(a => a.includes('Vault 链上风控撤单失败')));
@@ -1431,8 +1431,8 @@ test('Red Team R1 回归 A：Vault 伪造 cancelled 禁 30s 误放行、0<ethWei
     // 下一拍（仍在 60s 内，ETH 未增加）不重复告警、且阻断重挂
     now += 10_000;
     nowSec = Math.floor(now / 1000);
-    await world.updateOracleCr(97_800_000n, nowSec);
-    snap = makeSnapshot({ now, cappedCr: 0.978, cappedCrRoundId: '101', strcMark: 100, strcOracleUsd: 100 });
+    await world.updateOracleCr(97_400_000n, nowSec);
+    snap = makeSnapshot({ now, cappedCr: 0.974, cappedCrRoundId: '101', strcMark: 100, strcOracleUsd: 100 });
     await engine.tick();
     assert.equal(alerts.length, alertCountAfterFirstFail);
 
@@ -1440,8 +1440,8 @@ test('Red Team R1 回归 A：Vault 伪造 cancelled 禁 30s 误放行、0<ethWei
     const expSec = Math.max(...engine.stateView().activeOrders.map(o => o.validTo)) + 65;
     now = expSec * 1000;
     nowSec = expSec;
-    await world.updateOracleCr(97_800_000n, nowSec);
-    snap = makeSnapshot({ now, cappedCr: 0.978, cappedCrRoundId: '101', strcMark: 100, strcOracleUsd: 100 });
+    await world.updateOracleCr(97_400_000n, nowSec);
+    snap = makeSnapshot({ now, cappedCr: 0.974, cappedCrRoundId: '101', strcMark: 100, strcOracleUsd: 100 });
     await engine.tick();
     assert.equal(engine.stateView().activeOrders.length, 0);
     assert.equal(cow.postCalls, 3, '0<ethWei<worstFeeWei 撤单失败后即使旧单到期，未补 Gas 前绝不开新买单');
@@ -2926,6 +2926,28 @@ test('退出卖单保守锚定价原语（computeExitSellPricing）：覆盖正�
   if (pUrgentNullCr.ok) {
     assert.equal(pUrgentNullCr.anchorCrAtCreate, 0.96);
   }
+
+  // 低 CR 场景（CR=0.30）：下限已放宽至 $0.10，正常退出与紧急退出均可按真实低价挂单不被 $0.50 钳死
+  const anchorLowCr = computeConservativeAnchor({
+    cappedCr: 0.30, cappedCrOffHours: false, strcRefUsd: 100, strcLiveUsd: 100, minCappedCr: 0.20,
+  });
+  assert.equal(anchorLowCr.ok, true);
+  const pLowCr = computeExitSellPricing({
+    curveSellPrice: 0.295, urgent: false, exitTargetRatio: 0.975, exitDiscountBps: 15,
+    anchor: anchorLowCr, fallbackAnchorCr: 0.30,
+  });
+  assert.equal(pLowCr.ok, true);
+  if (pLowCr.ok) {
+    assert.ok(pLowCr.sellLimitPrice < 0.5 && pLowCr.sellLimitPrice >= 0.1, `低 CR 卖价应落在 [0.1, 0.5)，实际 ${pLowCr.sellLimitPrice}`);
+  }
+  const pUrgentLowCr = computeExitSellPricing({
+    curveSellPrice: 0.25, urgent: true, exitTargetRatio: 0.975, exitDiscountBps: 15,
+    anchor: anchorLowCr, fallbackAnchorCr: 0.30,
+  });
+  assert.equal(pUrgentLowCr.ok, true);
+  if (pUrgentLowCr.ok) {
+    assert.equal(pUrgentLowCr.sellLimitPrice, 0.2485);
+  }
 });
 
 test('自动退出卖单保守定价锚（观察与实盘 EOA）：休市/滞后 STRC 下跌可成交、盘外上涨封顶、缺 STRC fail-closed、在途竞态与紧急强平', async () => {
@@ -3076,8 +3098,13 @@ test('自动退出卖单保守定价锚（观察与实盘 EOA）：休市/滞后
       hedgeFeeUsd: 0.2, realizedPnlUsd: null, openedAt: now - 60_000, closedAt: null, updatedAt: now, attentionReason: null,
     });
     recordProvenBuy(liveEngine, posA, now - 60_000);
+    await liveEngine.saveConfig({
+      requestId: 'live-anchor-cfg',
+      expectedRevision: 1,
+      config: { ...DEFAULT_APYX_EXEC_CONFIG, minCappedCr: 0.80 },
+    }, 's1');
     await liveEngine.start({
-      requestId: 'live-anchor-start', mode: 'live', expectedRevision: 1,
+      requestId: 'live-anchor-start', mode: 'live', expectedRevision: 2,
       confirmWallet: TEST_ADDR, confirmBinanceAccount: BINANCE_BINDING.accountId,
     }, 's1');
 
@@ -3115,7 +3142,7 @@ test('自动退出卖单保守定价锚（观察与实盘 EOA）：休市/滞后
       '实盘休市 Binance 盘口不可用时严禁回落监控公开报价，unwinding 非紧急卖单必须 fail-closed',
     );
 
-    // 边界 B（liveEstimatedCr 跌破默认 minCappedCr=0.80）：STRC=70 -> liveEstimatedCr=0.7524 < 0.80 -> fail-closed
+    // 边界 B（liveEstimatedCr 跌破配置 minCappedCr=0.80）：STRC=70 -> liveEstimatedCr=0.7524 < 0.80 -> fail-closed
     quoteMode = 'normal';
     bnState.bid = '69.95';
     bnState.ask = '70.05';
@@ -3204,9 +3231,9 @@ test('自动退出卖单保守定价锚（观察与实盘 EOA）：休市/滞后
       entryUsdcRaw: '430000000', exitUsdcRaw: '0', entryAvgPriceUsd: 0.86, exitAvgPriceUsd: null,
       anchorCrAtEntry: 0.99, hedgeRatio: 0.8, targetStrcQty: '4.0',
       hedgedStrcQty: '4.0', unwoundStrcQty: '0', hedgeAvgPrice: '100.00', unwindAvgPrice: null,
-      hedgeFeeUsd: 0.2, realizedPnlUsd: null, openedAt: now - 73 * 3_600_000, closedAt: null, updatedAt: now, attentionReason: null,
+      hedgeFeeUsd: 0.2, realizedPnlUsd: null, openedAt: now - 169 * 3_600_000, closedAt: null, updatedAt: now, attentionReason: null,
     });
-    recordProvenBuy(liveEngine, posTimeout, now - 73 * 3_600_000);
+    recordProvenBuy(liveEngine, posTimeout, now - 169 * 3_600_000);
     quoteMode = 'throw';
     now += 5_000;
     snap = makeSnapshot({
@@ -3696,8 +3723,8 @@ test('R3 复核回归（P1 & P2）：盘中 cappedCrOffHours=false 实盘 Binanc
 
     // ---- P1-D：盘中（cappedCrOffHours=false）+ Binance 故障下，超时强平（urgent=true）不受非紧急门禁阻断（L084） ----
     const posTimeout = 'live-p1-timeout';
-    engine.store.insertPosition({ ...basePos, id: posTimeout, status: 'hedged', openedAt: now - 73 * 3_600_000 });
-    recordProvenBuy(engine, posTimeout, now - 73 * 3_600_000);
+    engine.store.insertPosition({ ...basePos, id: posTimeout, status: 'hedged', openedAt: now - 169 * 3_600_000 });
+    recordProvenBuy(engine, posTimeout, now - 169 * 3_600_000);
     quoteMode = 'throw';
     now += 5_000;
     snap = makeSnapshot({

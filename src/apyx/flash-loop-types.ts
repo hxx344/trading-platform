@@ -157,8 +157,6 @@ export interface FlashLoopConfig {
   morphoLiquidityBufferPct: number;
   /** Morpho 借款年化利率上限（%，超限暂停新开循环贷）。 */
   maxMorphoBorrowApyPct: number;
-  /** 存量仓位高借款利率自动有序减仓阈值（%，须 >= maxMorphoBorrowApyPct）。 */
-  exitMaxBorrowApyPct: number;
   /** 目标 Morpho Blue 市场键：apyusd-usdc（需 STRC 对冲）或 apyusd-apxusd（零 STRC 风险池）。 */
   marketKey: FlashLoopMarketKey;
   /** 路由偏好：auto 并行竞速全部已启用白名单路由器（Curve Router NG / Adapter / ParaSwap / Pendle）。 */
@@ -208,7 +206,7 @@ export const FLASH_LOOP_CONFIG_BOUNDS = {
   } as Readonly<Record<FlashLoopMarketKey, number>>,
   maxDiscountPct: { min: 8, max: 60 },
   crDropStepPct: { min: 0.5, max: 20 },
-  minCappedCr: { min: 0.5, max: 0.99 },
+  minCappedCr: { min: 0.1, max: 0.99 },
   targetExitCrRatioPct: { min: 85, max: 105 },
   equityPerTradeUsdc: { min: 100, max: 1_000_000 },
   maxTotalDebtUsdc: { min: 0, max: 10_000_000 },
@@ -220,7 +218,6 @@ export const FLASH_LOOP_CONFIG_BOUNDS = {
   minMorphoAvailableUsdc: { min: 1_000, max: 50_000_000 },
   morphoLiquidityBufferPct: { min: 50, max: 95 },
   maxMorphoBorrowApyPct: { min: 5, max: 100 },
-  exitMaxBorrowApyPct: { min: 10, max: 300 },
   maxSlippageBps: { min: 10, max: 500 },
   maxGasGwei: { min: 5, max: 500 },
   priorityFeeGwei: { min: 0.1, max: 100 },
@@ -230,7 +227,7 @@ export const FLASH_LOOP_CONFIG_BOUNDS = {
   builderEndpointsMaxCount: 12,
   rpcUrlsMaxCount: 6,
   hedgeRatio: { min: 0.5, max: 1.0 },
-  hedgeMaxSpreadBps: { min: 10, max: 300 },
+  hedgeMaxSpreadBps: { min: 10, max: 500 },
   maxStrcDropPct: { min: 1, max: 30 },
   cooldownSec: { min: 12, max: 3_600 },
   maxConsecutiveReverts: { min: 1, max: 10 },
@@ -291,8 +288,8 @@ export const DEFAULT_FLASH_LOOP_CONFIG: FlashLoopConfig = {
   discountLadderEnabled: false,
   discountLadder: [],
   maxDiscountPct: 22.0,
-  crDropStepPct: 5.0,
-  minCappedCr: 0.8,
+  crDropStepPct: 10.0,
+  minCappedCr: 0.2,
   targetExitCrRatioPct: 97.5,
   equityPerTradeUsdc: 2_000,
   maxTotalDebtUsdc: 50_000,
@@ -302,7 +299,6 @@ export const DEFAULT_FLASH_LOOP_CONFIG: FlashLoopConfig = {
   minMorphoAvailableUsdc: 100_000,
   morphoLiquidityBufferPct: 85,
   maxMorphoBorrowApyPct: 30,
-  exitMaxBorrowApyPct: 45,
   marketKey: 'apyusd-usdc',
   routerPreference: 'auto',
   maxSlippageBps: 80,
@@ -318,8 +314,8 @@ export const DEFAULT_FLASH_LOOP_CONFIG: FlashLoopConfig = {
   rpcUrls: [],
   enableBinanceHedge: true,
   hedgeRatio: 0.8,
-  hedgeMaxSpreadBps: 120,
-  maxStrcDropPct: 5,
+  hedgeMaxSpreadBps: 250,
+  maxStrcDropPct: 12,
   cooldownSec: 60,
   maxConsecutiveReverts: 3,
 };
@@ -442,6 +438,7 @@ export function validateFlashLoopConfig(raw: unknown, options?: ValidateFlashLoo
   const unknownKeys: string[] = [];
   for (const key of Object.keys(obj)) {
     if (!allowed.has(key)) {
+      if (key === 'exitMaxBorrowApyPct' && options?.allowUnknown) continue;
       if (options?.allowUnknown) unknownKeys.push(key);
       else throw new ContractError(400, 'invalid_config', `未知配置字段：${key}`);
     }
@@ -591,16 +588,6 @@ export function validateFlashLoopConfig(raw: unknown, options?: ValidateFlashLoo
   const minMorphoAvailableUsdc = roundTo(finiteInRange(obj.minMorphoAvailableUsdc, B.minMorphoAvailableUsdc.min, B.minMorphoAvailableUsdc.max, 'Morpho 最低可用流动性(USDC)'), 100);
   const morphoLiquidityBufferPct = roundTo(finiteInRange(obj.morphoLiquidityBufferPct, B.morphoLiquidityBufferPct.min, B.morphoLiquidityBufferPct.max, 'Morpho 流动性安全缓冲比例(%)'), 100);
   const maxMorphoBorrowApyPct = roundTo(finiteInRange(obj.maxMorphoBorrowApyPct, B.maxMorphoBorrowApyPct.min, B.maxMorphoBorrowApyPct.max, 'Morpho 最高借款 APY(%)'), 100);
-  const rawExitMaxBorrowApy = obj.exitMaxBorrowApyPct === undefined
-    ? Math.max(D.exitMaxBorrowApyPct, maxMorphoBorrowApyPct)
-    : obj.exitMaxBorrowApyPct;
-  const exitMaxBorrowApyPct = roundTo(
-    finiteInRange(rawExitMaxBorrowApy, B.exitMaxBorrowApyPct.min, B.exitMaxBorrowApyPct.max, '高利率自动减仓触发 APY(%)'),
-    100,
-  );
-  if (exitMaxBorrowApyPct < maxMorphoBorrowApyPct) {
-    throw new ContractError(400, 'invalid_config', `高利率退出阈值 exitMaxBorrowApyPct（${exitMaxBorrowApyPct}%）不能低于新开仓利率上限 maxMorphoBorrowApyPct（${maxMorphoBorrowApyPct}%）`);
-  }
 
   if (typeof obj.routerPreference !== 'string' || !VALID_ROUTER_PREFERENCES.has(obj.routerPreference as FlashLoopRouterPreference)) {
     throw new ContractError(400, 'invalid_config', 'routerPreference 须为 auto / paraswap / pendle / curve_ng / adapter（通用无特征金库仅执行白名单路由器，Direct 仅作链上只读参考）');
@@ -706,7 +693,6 @@ export function validateFlashLoopConfig(raw: unknown, options?: ValidateFlashLoo
     minMorphoAvailableUsdc,
     morphoLiquidityBufferPct,
     maxMorphoBorrowApyPct,
-    exitMaxBorrowApyPct,
     marketKey,
     routerPreference,
     maxSlippageBps,

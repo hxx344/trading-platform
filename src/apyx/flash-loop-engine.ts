@@ -17,7 +17,16 @@ import { RpcError, type FetchLike, type RpcClient } from '../mev/rpc.ts';
 import type { TradeRequestRejectionCode } from '../trade-request.ts';
 import { ABI_SELECTORS, decodeAddress, decodeUint256, encodeCall, encodeUint256, scaleBigInt } from './abi.ts';
 import { APYX_CONTRACTS, APYX_DECIMALS, APYX_HEDGE_SYMBOL, APYX_REFERENCE, ETH_MAINNET_CHAIN_ID, MAX_RPC_HEAD_JUMP_BLOCKS, MORPHO_CORE_MARKETS, isFlashLoopRecoveryAction, vaultHeadIsCurrent } from './contracts.ts';
-import { anchorStrcRef, computeConservativeAnchor, hedgeAccountKey, idleAutoResumeView, priceAtOffsetBps } from './exec-types.ts';
+import {
+  anchorStrcRef,
+  APYX_MAX_SUPPLY_SPIKE_PCT,
+  APYX_MIN_APY_TO_VAULT_RATIO,
+  computeConservativeAnchor,
+  evaluateStrcFundingGate,
+  hedgeAccountKey,
+  idleAutoResumeView,
+  priceAtOffsetBps,
+} from './exec-types.ts';
 import { ApyxPeerOrderPendingError, computeSafeCloseShortCap, unattributedCloseOrderIssue, type ApyxL205Coordinator, type ApyxL205ParticipantLedger } from './l205-coordinator.ts';
 import { submitFlashLoopTransaction, type BuilderEndpointResult, type SubmitFlashLoopTxResult } from './flash-loop-builder.ts';
 import { encodeExecuteFlashLoopCall, MORPHO_LOOP_UINT256_MAX } from './flash-loop-codec.ts';
@@ -84,10 +93,6 @@ import {
   computeProjectedLtvPct,
   computeSafeRepaySharesFromMinOut,
   estimateAccruedMorphoDebt,
-  estimatePostTradeCompoundBorrowApyPct,
-  FLASH_LOOP_POST_OPEN_APY_EXIT_BUFFER_RATIO,
-  flashLoopPostOpenBorrowApyCapPct,
-  maxPostUtilizationBpsForBorrowApyCap,
   planDeLeverageToTargetLtv,
   solveOptimalFlashLoopSize,
   verifyDeLoopPostLtvInvariant,
@@ -105,7 +110,7 @@ import {
 import {
   computeApyUsdHedgeQty,
   computeRealAnchorLtvCapBps,
-  DEFAULT_MAX_POST_UTILIZATION_BPS,
+  DEFAULT_FLASH_LOOP_CONFIG,
   findFlashLoopMarketById,
   FLASH_LOOP_CONFIG_BOUNDS,
   FLASH_LOOP_CONTRACTS,
@@ -169,41 +174,16 @@ const AUTO_RESUME_ATTEMPT_TIMEOUT_MS = 15_000;
 const AUTO_RESUME_MAX_DOWNTIME_MS = 30 * 60_000;
 const AUTO_RESUME_CRASH_WINDOW_MS = 30 * 60_000;
 const AUTO_RESUME_MAX_CRASHES_IN_WINDOW = 5;
-const DEFAULT_MIN_CAPPED_CR = 0.88;
 const DEFAULT_MAX_DISCOUNT_PCT = 25;
 const DEFAULT_OFF_HOURS_MAX_SAFE_LTV_PCT = 72;
-const DEFAULT_EXIT_MAX_BORROW_APY_PCT = 60;
-const DEFAULT_CR_DROP_STEP_PCT = 2.0;
 /** 截止块过后再多等的块数，之后该笔在途减险交易不再阻塞新的减险交易（与短重组孤立保护的 deadlineBlock + 2 口径一致）。 */
 const EXPIRED_DEADLINE_BYPASS_MARGIN_BLOCKS = 2;
-
-/**
- * 开仓后借款利率不得逼近高息退出线：把 exitMaxBorrowApyPct × 0.9 换算成交易后利用率上限，与默认 92% 取小。
- * 缺少利率或池子总额时不额外收紧，沿用默认利用率上限（开仓前利率门禁仍生效）。
- */
-function resolvePostOpenUtilizationCap(
-  cfg: Pick<FlashLoopConfig, 'exitMaxBorrowApyPct'>,
-  ctx: { borrowApy: number | null; totalSupplyRaw: bigint | null; totalBorrowRaw: bigint | null },
-): { maxPostUtilizationBps: number; postOpenApyCapPct: number; apyBound: boolean } {
-  const postOpenApyCapPct = flashLoopPostOpenBorrowApyCapPct(cfg.exitMaxBorrowApyPct ?? DEFAULT_EXIT_MAX_BORROW_APY_PCT);
-  if (ctx.borrowApy === null || ctx.totalSupplyRaw === null || ctx.totalBorrowRaw === null || ctx.totalSupplyRaw <= 0n) {
-    return { maxPostUtilizationBps: DEFAULT_MAX_POST_UTILIZATION_BPS, postOpenApyCapPct, apyBound: false };
-  }
-  const apyCapBps = maxPostUtilizationBpsForBorrowApyCap(ctx.borrowApy * 100, ctx.totalSupplyRaw, ctx.totalBorrowRaw, postOpenApyCapPct);
-  if (apyCapBps === null || apyCapBps >= DEFAULT_MAX_POST_UTILIZATION_BPS) {
-    return { maxPostUtilizationBps: DEFAULT_MAX_POST_UTILIZATION_BPS, postOpenApyCapPct, apyBound: false };
-  }
-  return { maxPostUtilizationBps: Math.max(1, apyCapBps), postOpenApyCapPct, apyBound: true };
-}
 const CAPPED_CR_MAX_STALE_MS = 7 * 86_400_000;
 const ORACLE_ASYNC_SKEW_MS = 5 * 60_000;
 const APY_VAULT_RATE_MAX_DRAWDOWN_BPS = 1;
 const MAX_SANE_VAULT_RATE = 100;
-const APX_SUPPLY_SPIKE_PCT = 10;
 export const FLASH_LOOP_FINAL_UNWIND_DEFAULT_MAX_SPREAD_BPS = 500;
 export const FLASH_LOOP_FINAL_UNWIND_HARD_MAX_SPREAD_BPS = 1_000;
-const APY_TO_VAULT_MIN_RATIO = 0.92;
-const BINANCE_MAX_NEG_FUNDING_ANNUALIZED = -0.4;
 const BUNDLE_NULL_MIN_INTERVAL_MS = 4_000;
 const KEEPER_ALERT_COOLDOWN_MS = 60_000;
 const COLLATERAL_RECONCILE_DUST_RAW = 10n ** 14n;
@@ -2157,7 +2137,7 @@ export class FlashLoopStrcHedger {
       const effectiveMarket = useMarket && !forceWideLimitIoc;
       const slipBps = forceWideLimitIoc
         ? Math.min(finalUnwindSpreadLimit, Math.max(250, Math.ceil(book.spreadBps) + 50))
-        : failedAttempts === 0 ? 25 : failedAttempts === 1 ? 60 : 120;
+        : failedAttempts === 0 ? 50 : failedAttempts === 1 ? 120 : 250;
       const limitPrice = effectiveMarket
         ? null
         : tryGtxMaker
@@ -4918,7 +4898,7 @@ export class ApyxFlashLoopEngine {
           : (this.mode === 'live' && (this.status === 'running' || this.status === 'paused')
             ? null
             : (snap.sources.strc.ok ? snap.strc.markPrice : null)));
-      const minCappedCr = cfg.minCappedCr ?? DEFAULT_MIN_CAPPED_CR;
+      const minCappedCr = cfg.minCappedCr ?? DEFAULT_FLASH_LOOP_CONFIG.minCappedCr;
       // v0.203.1：基准价属于快照那一轮 CR；钱包自读的 CR 已换轮次时不能再配旧基准。
       // 按喂价更新时间比较：两边对 CR 的小数位处理不同，数值不能直接比。
       const sameCrRound = !walletCrUsed
@@ -5151,7 +5131,7 @@ export class ApyxFlashLoopEngine {
       };
     }
 
-    // 2) apxTotalSupply 异常增发 > 10% -> 安全级熔断
+    // 2) apxTotalSupply 异常增发 >= 25% -> 安全级熔断
     let supplyChangePct = snap.protocol.apxSupplyChangePct ?? null;
     if (snap.protocol.apxTotalSupply !== null && snap.protocol.apxTotalSupply > 0) {
       if (this.apxSupplyBaseline === null) {
@@ -5160,11 +5140,11 @@ export class ApyxFlashLoopEngine {
         supplyChangePct = ((snap.protocol.apxTotalSupply - this.apxSupplyBaseline) / this.apxSupplyBaseline) * 100;
       }
     }
-    if (supplyChangePct !== null && Number.isFinite(supplyChangePct) && supplyChangePct > APX_SUPPLY_SPIKE_PCT) {
+    if (supplyChangePct !== null && Number.isFinite(supplyChangePct) && supplyChangePct >= APYX_MAX_SUPPLY_SPIKE_PCT) {
       return {
         ok: false,
         code: 'apx_supply_spike',
-        message: `apxUSD 总供应量短时异常增发 +${supplyChangePct.toFixed(2)}%（> ${APX_SUPPLY_SPIKE_PCT}%），疑似铸币异常，已触发安全熔断`,
+        message: `apxUSD 总供应量短时异常增发 +${supplyChangePct.toFixed(2)}%（>= ${APYX_MAX_SUPPLY_SPIKE_PCT}%），疑似铸币异常，已触发安全熔断`,
         halt: true,
         haltKind: 'security',
       };
@@ -5173,7 +5153,7 @@ export class ApyxFlashLoopEngine {
     // 3) 链上 Capped CR 单轮骤降 >= crDropStepPct -> 运维级熔断（立即停开新仓，但允许红线 #4 健康因子 Keeper 减险）
     if (ctx.marketMeta.requiresStrcHedge && ctx.cappedCr !== null && ctx.cappedCr > 0) {
       const prevCr = this.lastKnownCappedCr;
-      const stepPct = cfg.crDropStepPct ?? DEFAULT_CR_DROP_STEP_PCT;
+      const stepPct = cfg.crDropStepPct ?? DEFAULT_FLASH_LOOP_CONFIG.crDropStepPct;
       if (prevCr !== null && prevCr > 0 && ctx.cappedCr < prevCr) {
         const dropPct = ((prevCr - ctx.cappedCr) / prevCr) * 100;
         if (dropPct >= stepPct) {
@@ -5242,7 +5222,7 @@ export class ApyxFlashLoopEngine {
       return;
     }
 
-    // 5) 检查已对冲持仓的自动回归退出、高利率退出、周末投影 LTV 降杠杆与紧急 LTV 减仓（不受开仓冷却或 100% 利用率阻塞！）
+    // 5) 检查已对冲持仓的自动回归退出、周末投影 LTV 降杠杆与紧急 LTV 减仓（不受开仓冷却、借款利息或 100% 利用率阻塞！）
     await this.evaluateActivePositionExits(blockNumber, ctx, signal, tickEpoch, tickSessionId);
     if (this.controlEpoch !== tickEpoch || this.status !== 'running' || signal.aborted) return;
 
@@ -5436,15 +5416,15 @@ export class ApyxFlashLoopEngine {
       };
     }
 
-    // P0-5 + P1-2：仅 apyUSD/USDC 市场检查 apyUSD/apxUSD 二级折价偏离金库汇率（< 0.92）；
+    // P0-5 + P1-2：仅 apyUSD/USDC 市场检查 apyUSD/apxUSD 二级折价偏离金库汇率（< 0.75，避免与 -8% 折价档位冲突）；
     // apyUSD/apxUSD 市场本身以相对 vaultRate 折价开仓，已有 maxDiscountPct 作为防接飞刀上限
     if (ctx.marketMeta.requiresStrcHedge && ctx.apyInApxBuy !== null && ctx.vaultRate !== null && ctx.vaultRate > 0) {
       const apyToVaultRatio = ctx.apyInApxBuy / ctx.vaultRate;
-      if (apyToVaultRatio < APY_TO_VAULT_MIN_RATIO) {
+      if (apyToVaultRatio < APYX_MIN_APY_TO_VAULT_RATIO) {
         return {
           ok: false,
           code: 'apy_rate_depeg',
-          message: `apyUSD/apxUSD 相对金库汇率比率 ${(apyToVaultRatio * 100).toFixed(2)}% 低于安全线 ${(APY_TO_VAULT_MIN_RATIO * 100).toFixed(0)}%，暂停新开仓`,
+          message: `apyUSD/apxUSD 相对金库汇率比率 ${(apyToVaultRatio * 100).toFixed(2)}% 低于安全线 ${(APYX_MIN_APY_TO_VAULT_RATIO * 100).toFixed(0)}%，暂停新开仓`,
         };
       }
     }
@@ -5467,34 +5447,24 @@ export class ApyxFlashLoopEngine {
         message: `Morpho 借款 APY（${(ctx.borrowApy * 100).toFixed(2)}%）高于上限 ${cfg.maxMorphoBorrowApyPct}%`,
       };
     }
-    if (ctx.borrowApy !== null) {
-      const postOpenApyCapPct = flashLoopPostOpenBorrowApyCapPct(cfg.exitMaxBorrowApyPct ?? DEFAULT_EXIT_MAX_BORROW_APY_PCT);
-      if (ctx.borrowApy * 100 >= postOpenApyCapPct) {
-        return {
-          ok: false,
-          code: 'post_open_borrow_apy_exceeded',
-          message: `Morpho 借款 APY（${(ctx.borrowApy * 100).toFixed(2)}%）已达开仓后利率上限 ${postOpenApyCapPct.toFixed(2)}%（高息退出线 ${cfg.exitMaxBorrowApyPct}% × ${FLASH_LOOP_POST_OPEN_APY_EXIT_BUFFER_RATIO}）`,
-        };
-      }
-    }
     if (this.mode === 'live' && ctx.borrowApy === null) {
       return { ok: false, code: 'morpho_apy_missing', message: '实盘缺少 Morpho 实时借款 APY 数据（fail-closed）' };
     }
 
-    // P2：资金费率缺失或极端为负均 fail-closed 拦截新开仓（仅启用 STRC 对冲的 USDC 池，绝不影响紧急减险）
+    // P2：STRC 资金费率门禁（min(|f_binance|, |f_hyperliquid|) <= 200% 放行，双所皆缺失 fail-closed，绝不影响平仓与紧急减险）
     if (this.hedgeActiveForCurrentConfig()) {
-      if (snap.strc.fundingAnnualized === null || !Number.isFinite(snap.strc.fundingAnnualized)) {
+      const fundingGate = evaluateStrcFundingGate({
+        venues: snap.strc.venues,
+        fundingAnnualized: snap.strc.fundingAnnualized,
+        primaryVenue: snap.strc.primaryVenue,
+        fundingAtMs: snap.sources.strc.at,
+        nowMs,
+      });
+      if (!fundingGate.ok) {
         return {
           ok: false,
-          code: 'strc_funding_missing',
-          message: '缺少 Binance STRCUSDT 实时资金费率数据（fail-closed），暂停新开仓',
-        };
-      }
-      if (snap.strc.fundingAnnualized < BINANCE_MAX_NEG_FUNDING_ANNUALIZED) {
-        return {
-          ok: false,
-          code: 'strc_funding_extreme',
-          message: `Binance STRCUSDT 年化资金费率 ${(snap.strc.fundingAnnualized * 100).toFixed(1)}% 极端为负（< ${(BINANCE_MAX_NEG_FUNDING_ANNUALIZED * 100).toFixed(0)}%），暂停新开仓`,
+          code: fundingGate.fundingAnnualized === null ? 'strc_funding_missing' : 'strc_funding_extreme',
+          message: fundingGate.reason ?? 'STRC 永续实时资金费率门禁未通过（fail-closed），暂停新开仓',
         };
       }
     }
@@ -5547,7 +5517,7 @@ export class ApyxFlashLoopEngine {
       if (cfg.routerPreference === 'adapter' && oc.adapterAllowed !== true) {
         return { ok: false, code: 'router_not_allowed', message: '策略路由偏好为 PoolSwapAdapter，但金库链上未将其加入白名单' };
       }
-      const minCappedCr = cfg.minCappedCr ?? DEFAULT_MIN_CAPPED_CR;
+      const minCappedCr = cfg.minCappedCr ?? DEFAULT_FLASH_LOOP_CONFIG.minCappedCr;
       if (ctx.marketMeta.requiresStrcHedge && (ctx.cappedCr === null || ctx.cappedCr < minCappedCr || ctx.cappedCr > 1.05)) {
         return { ok: false, code: 'cr_invalid', message: `Chainlink Capped CR 当前无效或低于下限 ${minCappedCr}` };
       }
@@ -5623,19 +5593,16 @@ export class ApyxFlashLoopEngine {
       { requiresStrcHedge: ctx.marketMeta.requiresStrcHedge, offHours: ctx.offHours },
     );
     const offHoursSafeLtvPct = holdPolicy.offHoursHoldMaxSafeLtvPct;
-    const exitMaxBorrowApyPct = cfg.exitMaxBorrowApyPct ?? DEFAULT_EXIT_MAX_BORROW_APY_PCT;
 
     const emergencyByLtv = currentLtvPct !== null && currentLtvPct >= cfg.emergencyDeLoopLtvPct;
     // P0-3：周末/休市实时锚投影 LTV 触发提前降杠杆（避免周一开盘 Chainlink CR 补跌瞬间击穿 86% 清算线）
     const emergencyByProjectedLtv = projectedLtvPct !== null && projectedLtvPct >= cfg.emergencyDeLoopLtvPct;
     const offHoursPreDeLeverage = ctx.offHours && projectedLtvPct !== null && projectedLtvPct > offHoursSafeLtvPct;
-    // P1-12：高借款利率有序退出
-    const exitByHighBorrowApy = ctx.borrowApy !== null && ctx.borrowApy * 100 >= exitMaxBorrowApyPct;
-    // S3：统一 apyUSD 全净值回归退出（防 apyUSD/apxUSD 二级折价时错误贱卖）
+    // S3：统一 apyUSD 全净值回归退出（防 apyUSD/apxUSD 二级折价时错误贱卖；不管借款利息高低）
     const crRatioPct = ctx.apyNavExitCrRatioPct;
     const exitByReversion = crRatioPct !== null && crRatioPct >= cfg.targetExitCrRatioPct;
 
-    if (!emergencyByLtv && !emergencyByProjectedLtv && !offHoursPreDeLeverage && !exitByHighBorrowApy && !exitByReversion) {
+    if (!emergencyByLtv && !emergencyByProjectedLtv && !offHoursPreDeLeverage && !exitByReversion) {
       return;
     }
 
@@ -5884,9 +5851,7 @@ export class ApyxFlashLoopEngine {
       return;
     }
 
-    const reason = exitByHighBorrowApy
-      ? `Morpho 借款年化（${(ctx.borrowApy! * 100).toFixed(2)}%）超过高息自动减仓阈值 ${exitMaxBorrowApyPct}%`
-      : `apyUSD 真实全净值比率（${crRatioPct!.toFixed(2)}%）触及回归退出目标 ${cfg.targetExitCrRatioPct}%`;
+    const reason = `apyUSD 真实全净值比率（${crRatioPct!.toFixed(2)}%）触及回归退出目标 ${cfg.targetExitCrRatioPct}%`;
 
     this.log(`自动触发单块平仓 executeDeLoop（持仓 ${targetPos.id.slice(0, 8)}）：${reason}`);
     await this.executeDeLoopInternal({
@@ -5898,7 +5863,7 @@ export class ApyxFlashLoopEngine {
       reason,
       throwOnError: false,
       manual: false,
-      urgent: false, // 常态回归/高息退出启用低小费 + 非紧急 GTX Maker 降本
+      urgent: false, // 常态回归退出启用低小费 + 非紧急 GTX Maker 降本
       expectedEpoch,
       expectedSessionId,
     });
@@ -6337,8 +6302,6 @@ export class ApyxFlashLoopEngine {
       const maxBribeWeiCap = vs
         ? (vs.maxBribeWei < maxBribeCapFromConfig ? vs.maxBribeWei : maxBribeCapFromConfig)
         : 0n;
-      // 开仓后借款利率须低于高息退出线留出缓冲，否则下一块即被高息退出平仓，形成开平循环。
-      const postOpenUtilCap = resolvePostOpenUtilizationCap(cfg, ctx);
 
       // Phase 1 S3：若具备同块 Curve 池数学参数与 Morpho 供给/借款总额且为自动开仓，优先调用 <1ms Net EV 全局最优 (E*, F*) 求解器
       // P0 #2：美股休市期间将开仓安全 LTV 上限同步收紧至 offHoursOpenMaxSafeLtvPct，防止降杠杆后立即重开回高 LTV
@@ -6476,7 +6439,6 @@ export class ApyxFlashLoopEngine {
             morphoLiquidityBufferPct: cfg.morphoLiquidityBufferPct,
             morphoTotalSupplyLoanRaw: ctx.totalSupplyRaw,
             morphoTotalBorrowLoanRaw: ctx.totalBorrowRaw,
-            maxPostUtilizationBps: postOpenUtilCap.maxPostUtilizationBps,
             currentBorrowApyPct: ctx.borrowApy * 100,
             // P1-13：MEV-Share Backrun 模式下 pending 目标交易尚未上链，预规划折价门槛放宽至 max(0.5, activeMinDiscountPct - 2)，链上仍由抬高的 effectiveMinColOut 守底线
             minDiscountPct: mevShareHint ? Math.max(0.5, attemptPolicy.activeMinDiscountPct - 2) : attemptPolicy.activeMinDiscountPct,
@@ -6542,7 +6504,6 @@ export class ApyxFlashLoopEngine {
             lltvBps: marketMeta.lltvBps,
             maxDiscountPct: manual ? undefined : (cfg.maxDiscountPct ?? DEFAULT_MAX_DISCOUNT_PCT),
             loanDecimals: loanDec,
-            maxPostUtilizationBps: postOpenUtilCap.maxPostUtilizationBps,
             ...(ctx.totalSupplyRaw !== null && ctx.totalBorrowRaw !== null && ctx.totalSupplyRaw > 0n
               ? { morphoTotalSupplyUsdc6: ctx.totalSupplyRaw, morphoTotalBorrowUsdc6: ctx.totalBorrowRaw }
               : {}),
@@ -6739,14 +6700,6 @@ export class ApyxFlashLoopEngine {
           if (!postCheck.discountOk && !mevShareHint) {
             this.lastError = postCheck.reason ?? '报价后实际成交折价偏离安全区间';
             throw new ContractError(409, 'post_quote_discount_rejected', this.lastError);
-          }
-        }
-
-        if (ctx.borrowApy !== null && ctx.totalSupplyRaw !== null && ctx.totalBorrowRaw !== null && ctx.totalSupplyRaw > 0n) {
-          const postOpenApyPct = estimatePostTradeCompoundBorrowApyPct(ctx.borrowApy * 100, ctx.totalSupplyRaw, ctx.totalBorrowRaw, candFlashRaw);
-          if (postOpenApyPct > postOpenUtilCap.postOpenApyCapPct) {
-            this.lastError = `开仓后估算借款年化 ${postOpenApyPct.toFixed(2)}% 超过上限 ${postOpenUtilCap.postOpenApyCapPct.toFixed(2)}%（高息退出线 ${cfg.exitMaxBorrowApyPct}% × ${FLASH_LOOP_POST_OPEN_APY_EXIT_BUFFER_RATIO}），拒绝开仓以免下一块被高息退出`;
-            throw new ContractError(409, 'post_open_borrow_apy_exceeded', this.lastError);
           }
         }
 
@@ -7221,6 +7174,8 @@ export class ApyxFlashLoopEngine {
         const loanDec = marketMeta.loanDecimals;
         const isUrgent = params.urgent !== false;
         const isEmergency = params.emergencyFee === true;
+        const isManual = params.manual === true;
+        const allowUrgentGas = isEmergency || isManual;
 
         if (params.keeperMode) {
           const guard = this.checkKeeperSigningAllowed(deLoopWalletEpoch);
@@ -7314,7 +7269,7 @@ export class ApyxFlashLoopEngine {
         const rpc = this.createExecutionRpc(this.wallet, params.signal);
         const baseFeeWei = oc ? BigInt(oc.baseFeePerGasWei) : (this.lastBlockHead?.baseFeePerGasWei ?? 0n);
         const staticTipWei = BigInt(Math.round(cfg.priorityFeeGwei * 1e9));
-        const maxGasWeiCap = BigInt(Math.round((isEmergency ? Math.max(cfg.maxGasGwei, DEFAULT_EMERGENCY_MAX_GAS_GWEI) : cfg.maxGasGwei) * 1e9));
+        const maxGasWeiCap = BigInt(Math.round((allowUrgentGas ? Math.max(cfg.maxGasGwei, DEFAULT_EMERGENCY_MAX_GAS_GWEI) : cfg.maxGasGwei) * 1e9));
         const ethPriceUsd = this.resolveEthPriceUsd();
         const feePlan = computeDynamicFeePlan({
           urgency: isEmergency ? 'emergency' : (isUrgent ? 'open_competitive' : 'close_calm'),
@@ -7542,11 +7497,11 @@ export class ApyxFlashLoopEngine {
         const knownLatest = Math.max(params.blockNumber, this.lastBlockNumber ?? 0, oc?.blockNumber ?? 0);
         const freshLatest = knownLatest > 0 ? knownLatest : await this.readFreshLatestBlockNumber(liveRpc, params.blockNumber);
         let initialTargetBlock = freshLatest + 1;
-        const deadlineOffset = isEmergency ? Math.max(cfg.blockDeadlineOffset, 4) : cfg.blockDeadlineOffset;
+        const deadlineOffset = allowUrgentGas ? Math.max(cfg.blockDeadlineOffset, 4) : cfg.blockDeadlineOffset;
         let deadlineBlock = BigInt(initialTargetBlock + deadlineOffset - 1);
         const deLoopPlanOptions = {
-          maxGasGwei: cfg.maxGasGwei,
-          ...(isEmergency ? { urgentGas: true } : {}),
+          maxGasGwei: allowUrgentGas ? Math.max(cfg.maxGasGwei, DEFAULT_EMERGENCY_MAX_GAS_GWEI) : cfg.maxGasGwei,
+          ...(allowUrgentGas ? { urgentGas: true } : {}),
           priorityFeeGwei: cfg.priorityFeeGwei,
           maxDeadlineOffset: Math.max(deadlineOffset + 2, 12),
           // P0-5：透传 options.dynamicFee 走 planFlashLoopOperatorTx 实时 eth_maxPriorityFeePerGas（紧急路径恒启用 emergency 动态费）
@@ -11475,6 +11430,7 @@ export class ApyxFlashLoopEngine {
         signal: this.ioStopCtrl.signal,
         reason: '人工触发单块 executeDeLoop 平仓',
         throwOnError: true,
+        manual: true,
         allowedMode,
         markDispatched,
       });
@@ -12573,7 +12529,7 @@ export class ApyxFlashLoopEngine {
             blockers.push('金库静态买价上限 maxBuyPrice 为 0');
           }
         }
-        const minCappedCr = cfg.minCappedCr ?? DEFAULT_MIN_CAPPED_CR;
+        const minCappedCr = cfg.minCappedCr ?? DEFAULT_FLASH_LOOP_CONFIG.minCappedCr;
         if (marketMeta.requiresStrcHedge && (ctx.cappedCr === null || ctx.cappedCr < minCappedCr || ctx.cappedCr > 1.05)) {
           blockers.push(`Chainlink Capped CR 当前无效或低于下限 ${minCappedCr}`);
         }
@@ -12594,11 +12550,6 @@ export class ApyxFlashLoopEngine {
 
     if (ctx.borrowApy !== null && ctx.borrowApy * 100 > cfg.maxMorphoBorrowApyPct) {
       blockers.push(`Morpho 借款年化（${(ctx.borrowApy * 100).toFixed(2)}%）超过上限 ${cfg.maxMorphoBorrowApyPct}%`);
-    } else if (ctx.borrowApy !== null) {
-      const postOpenApyCapPct = flashLoopPostOpenBorrowApyCapPct(cfg.exitMaxBorrowApyPct ?? DEFAULT_EXIT_MAX_BORROW_APY_PCT);
-      if (ctx.borrowApy * 100 >= postOpenApyCapPct) {
-        blockers.push(`Morpho 借款年化（${(ctx.borrowApy * 100).toFixed(2)}%）已达开仓后利率上限 ${postOpenApyCapPct.toFixed(2)}%（高息退出线 × ${FLASH_LOOP_POST_OPEN_APY_EXIT_BUFFER_RATIO}）`);
-      }
     }
 
     return blockers;
@@ -13056,7 +13007,7 @@ export class ApyxFlashLoopEngine {
               }
               const snap = this.getMonitorSnapshot();
               const ctx = this.deriveMarketContext(snap);
-              const minCappedCr = cfg.minCappedCr ?? DEFAULT_MIN_CAPPED_CR;
+              const minCappedCr = cfg.minCappedCr ?? DEFAULT_FLASH_LOOP_CONFIG.minCappedCr;
               if (marketMeta.requiresStrcHedge && (ctx.cappedCr === null || ctx.cappedCr < minCappedCr || ctx.cappedCr > 1.05)) {
                 deferTransient('Chainlink Capped CR 当前无效或超界，稍后重试恢复');
                 return;

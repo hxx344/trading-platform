@@ -44,6 +44,7 @@ import { ApyxFlashLoopStore, type FlashLoopTxRecord } from '../src/apyx/flash-lo
 import {
   DEFAULT_FLASH_LOOP_CONFIG,
   FLASH_LOOP_DISCOUNT_LADDER_PRESETS,
+  parsePersistedFlashLoopConfig,
   resolveFlashLoopEntryPolicy,
   type FlashLoopConfig,
 } from '../src/apyx/flash-loop-types.ts';
@@ -582,9 +583,6 @@ test('live mode: WS newHeads N+1 open + Morpho liquidity dynamic shrinking + Par
         maxTotalDebtUsdc: 300_000,
         minMorphoAvailableUsdc: 100_000,
         morphoLiquidityBufferPct: 85,
-        // 夹具在 15% 利用率下给 16% 借款利率，按 Morpho 曲线反推开仓后利率上限会先于流动性缓冲收缩规模；
-        // 本用例专测流动性缓冲，把高息退出线调高使开仓后利率上限不约束（该上限另有专门用例）。
-        exitMaxBorrowApyPct: 150,
       },
     }, 'sess-live');
     assert.equal(cfgSave.revision, 2);
@@ -4359,7 +4357,7 @@ test('Phase 0/1 [P0-3 / P1-12 / S3]: weekend projected LTV pre-Monday reduction,
     engine.store.updatePosition({ ...posReset, status: 'hedged', updatedAt: nowMs });
     builderCalls.length = 0;
 
-    // 3) P1-12: Morpho borrowApy spikes to 52% > exitMaxBorrowApyPct (45%) -> orderly high-rate exit!
+    // 3) Borrow APY spike (even 150%) MUST NOT trigger auto exit or block normal reversion exit!
     chain.crUpdatedAtSec = 1_799_999_900n;
     binanceState.bid = '99.90';
     binanceState.ask = '100.10';
@@ -4374,13 +4372,33 @@ test('Phase 0/1 [P0-3 / P1-12 / S3]: weekend projected LTV pre-Monday reduction,
       apxBuy: 0.92,
       apxSell: 0.91,
       apyInApx: 1.43,
-      morphoBorrowApy: 0.52, // 52% > 45% exitMaxBorrowApyPct
+      morphoBorrowApy: 1.50, // 150% APY, but reversion < 97.5% -> MUST NOT force-close
     });
     chain.blockNumber = 26_610_003;
     ws.pushBlock(26_610_003);
+    await new Promise(r => setTimeout(r, 40));
+    assert.equal(builderCalls.length, 0, 'High borrow APY must NOT trigger forced exit');
+    assert.equal(engine.store.getPosition('pos-p03-1')?.status, 'hedged');
+
+    // Once price reverts >= 97.5% target, normal exit proceeds regardless of 150% borrow APY!
+    snap = makeSnapshot({
+      now: nowMs,
+      blockNumber: 26_610_004,
+      cappedCr: 0.99,
+      cappedCrOffHours: false,
+      cappedCrUpdatedAt: 1_799_999_900_000,
+      strcOracleUsd: 100,
+      strcMark: 100,
+      apxBuy: 0.985,
+      apxSell: 0.98,
+      apyInApx: 1.44, // 0.98*1.44 / (0.99*1.45) = 98.3% >= 97.5%
+      morphoBorrowApy: 1.50,
+    });
+    chain.blockNumber = 26_610_004;
+    ws.pushBlock(26_610_004);
     await waitFor(() => builderCalls.length > 0);
-    const highRateTx = engine.stateView().recentTxs.find(t => t.kind === 'deloop' && t.status === 'inflight')!;
-    assert.ok(highRateTx, 'P1-12: high borrow APY (> exitMaxBorrowApyPct) must trigger orderly de-leverage');
+    const revTx = engine.stateView().recentTxs.find(t => t.kind === 'deloop' && t.status === 'inflight')!;
+    assert.ok(revTx, 'Orderly reversion exit must still execute at 150% borrow APY');
   } finally {
     await engine.drain();
     rmSync(dir, { recursive: true, force: true });
@@ -4717,9 +4735,9 @@ test('Phase 0 [P0-5 / P1-5]: anti-knife-catching (maxDiscountPct, apyVaultRate d
     assert.equal(engine.stateView().anchor.effectiveAnchorCr, null, '7d stale cappedCr MUST fail-closed');
     chain.crValid = true;
 
-    // 4) crDropStepPct (>= 3% drop: 0.99 -> 0.94) -> ops halt!
-    chain.cr = 94_000_000n; // 0.94
-    snap = makeSnapshot({ now: nowMs, blockNumber: 26_630_004, cappedCr: 0.94, apxBuy: 0.84 });
+    // 4) crDropStepPct (>= 10% drop: 0.99 -> 0.88) -> ops halt!
+    chain.cr = 88_000_000n; // 0.88 (11.1% drop >= 10% default)
+    snap = makeSnapshot({ now: nowMs, blockNumber: 26_630_004, cappedCr: 0.88, apxBuy: 0.78 });
     chain.blockNumber = 26_630_004;
     ws.pushBlock(26_630_004);
     await waitFor(() => engine.stateView().status === 'halted');
@@ -4746,9 +4764,9 @@ test('Phase 0 [P0-5 / P1-5]: anti-knife-catching (maxDiscountPct, apyVaultRate d
     assert.equal(engine.stateView().haltKind, 'security', 'apyVaultRate drawdown MUST trigger security halt');
     assert.match(engine.stateView().haltReason ?? '', /apyVaultRate/);
 
-    // 6) apxTotalSupply spike > 10% (70M -> 80M) -> security halt!
+    // 6) apxTotalSupply spike >= 25% (70M -> 90M) -> security halt!
     chain.vaultRate = 1_450_000_000_000_000_000n;
-    snap = makeSnapshot({ now: nowMs, blockNumber: 26_630_006, cappedCr: 0.99, vaultRate: 1.45, apxTotalSupply: 80_000_000, apxBuy: 0.88 });
+    snap = makeSnapshot({ now: nowMs, blockNumber: 26_630_006, cappedCr: 0.99, vaultRate: 1.45, apxTotalSupply: 90_000_000, apxBuy: 0.88 });
     await engine.start({
       requestId: 'p05-start-3',
       mode: 'live',
@@ -8301,6 +8319,31 @@ test('v0.206.0 [P2 Batch 2 + Emergency Gas + Peer Helpers]: margin pre-check & G
     const ctxNoFund = (engine as unknown as { deriveMarketContext(s: ApyxSnapshotView, p: number | null): unknown }).deriveMarketContext(noFundSnap, 100);
     (engine as unknown as { strcSamples: Array<{ at: number; price: number }> }).strcSamples = [{ at: nowMs, price: 100 }];
     assert.equal(checkGates(noFundSnap, true, ctxNoFund).code, 'strc_funding_missing', 'P2 :3930: missing fundingAnnualized must fail-closed');
+    // 4a-2) Dual-venue funding gate: min(|f_binance|, |f_hyperliquid|) <= 200% passes; both > 200% fails with strc_funding_extreme
+    const baseFundSnap = makeSnapshot({ now: nowMs, blockNumber: blk, cappedCr: 0.99, cappedCrUpdatedAt: 1_799_999_900_000, apxBuy: 0.88, fundingAnnualized: -2.6 });
+    const dualPassSnap: ApyxSnapshotView = {
+      ...baseFundSnap,
+      strc: {
+        ...baseFundSnap.strc,
+        venues: [
+          { venue: 'binance', symbol: 'STRCUSDT', markPrice: 100, bid: 99.9, ask: 100.1, spreadBps: 20, fundingAnnualized: -2.6, fundingIntervalHours: 4, fundingUpdatedAt: nowMs, updatedAt: nowMs },
+          { venue: 'hyperliquid', symbol: 'xyz:STRC', markPrice: 100, bid: null, ask: null, spreadBps: null, fundingAnnualized: -0.25, fundingIntervalHours: 1, fundingUpdatedAt: nowMs, updatedAt: nowMs },
+        ],
+      },
+    };
+    const ctxDualPass = (engine as unknown as { deriveMarketContext(s: ApyxSnapshotView, p: number | null): unknown }).deriveMarketContext(dualPassSnap, 100);
+    assert.equal(checkGates(dualPassSnap, true, ctxDualPass).ok, true, 'min(|-260%|, |-25%|) <= 200% must allow open');
+    const dualFailSnap: ApyxSnapshotView = {
+      ...baseFundSnap,
+      strc: {
+        ...baseFundSnap.strc,
+        venues: [
+          { venue: 'binance', symbol: 'STRCUSDT', markPrice: 100, bid: 99.9, ask: 100.1, spreadBps: 20, fundingAnnualized: -2.6, fundingIntervalHours: 4, fundingUpdatedAt: nowMs, updatedAt: nowMs },
+          { venue: 'hyperliquid', symbol: 'xyz:STRC', markPrice: 100, bid: null, ask: null, spreadBps: null, fundingAnnualized: 2.3, fundingIntervalHours: 1, fundingUpdatedAt: nowMs, updatedAt: nowMs },
+        ],
+      },
+    };
+    assert.equal(checkGates(dualFailSnap, true, ctxDualPass).code, 'strc_funding_extreme', 'both venues |funding| > 200% must block with strc_funding_extreme');
     // 4b) Missing STRC samples
     (engine as unknown as { strcSamples: Array<{ at: number; price: number }> }).strcSamples = [];
     const okSnap = makeSnapshot({ now: nowMs, blockNumber: blk, cappedCr: 0.99, cappedCrUpdatedAt: 1_799_999_900_000, apxBuy: 0.88, fundingAnnualized: 0.05 });
@@ -9195,8 +9238,8 @@ test('v0.206.0 R3 #32 [P2 #5]: final-attempt unwind spread cap (500 bps default 
       placed: [],
       rejectLimitOrders: true,
       onBeforePlace: (req) => {
-        // Allow ONLY the final wide-IOC order (> 250 bps over ask) to fill in Case C!
-        if (opts.allowWideIocFill && req.type === 'limit' && req.limitPrice && Number(req.limitPrice) > Number(opts.ask) * 1.02) {
+        // Allow ONLY the final wide-IOC order (> 400 bps over ask, avoiding attempt 3's 250 bps IOC) to fill in Case C!
+        if (opts.allowWideIocFill && req.type === 'limit' && req.limitPrice && Number(req.limitPrice) > Number(opts.ask) * 1.04) {
           binanceState.rejectLimitOrders = false;
         }
       },
@@ -9282,23 +9325,23 @@ test('v0.206.0 R3 #32 [P2 #5]: final-attempt unwind spread cap (500 bps default 
   assert.equal(caseB.posStatus, 'attention');
   assert.ok(caseB.alerts.some(a => a.category === 'apyx-fault' && a.text.includes('应急上限 1000 bps')), 'Case B: alert must reflect 1000 bps hard ceiling');
 
-  // Case C: 300 bps spread (bid=98.50, ask=101.50, inside [250, 500) emergency band) -> relaxes with wide LIMIT_IOC & emits apyx-fault warning!
-  const caseC = await runSpreadCase({ bid: '98.50', ask: '101.50', allowWideIocFill: true });
-  assert.equal(caseC.res.ok, true, 'P2 #5 Case C: 300 bps spread within [250, 500) emergency band must succeed via wide LIMIT_IOC');
+  // Case C: 600 bps spread (bid=97.00, ask=103.00, inside [500, 1000) emergency band for default hedgeMaxSpreadBps=250) -> wide LIMIT_IOC & warning!
+  const caseC = await runSpreadCase({ bid: '97.00', ask: '103.00', allowWideIocFill: true });
+  assert.equal(caseC.res.ok, true, 'P2 #5 Case C: 600 bps spread within [500, 1000) emergency band must succeed via wide LIMIT_IOC');
   assert.equal(caseC.placed.length, 4, 'Case C: attempts 1-3 rejected, attempt 4 skipped market, attempt 5 placed wide LIMIT_IOC');
   assert.equal(caseC.placed[3]!.type, 'limit', 'Case C: final emergency band unwind MUST use bounded wide LIMIT_IOC, never unpriced market');
   assert.equal(caseC.placed[3]!.timeInForce, 'ioc');
   assert.equal(caseC.shortQty, '0.00');
   assert.ok(caseC.alerts.some(a => a.category === 'apyx-fault' && a.text.includes('宽点差应急平空')), 'Case C: must emit apyx-fault wide-spread warning');
 
-  // Case D (R3 #54 P3): NaN / negative finalUnwindMaxSpreadBps MUST sanitize to default 500 bps cap (never bypass spread check via >= NaN!)
+  // Case D (R3 #54 P3): NaN / negative finalUnwindMaxSpreadBps MUST sanitize to default ceiling (1000 bps for default hedgeMaxSpreadBps=250) and reject 5000 bps
   const caseDNaN = await runSpreadCase({ bid: '90.00', ask: '150.00', finalUnwindMaxSpreadBps: Number.NaN });
-  assert.equal(caseDNaN.res.ok, false, 'P3: NaN finalUnwindMaxSpreadBps MUST fall back to default 500 bps and reject 5000 bps spread');
+  assert.equal(caseDNaN.res.ok, false, 'P3: NaN finalUnwindMaxSpreadBps MUST sanitize to default ceiling and reject 5000 bps spread');
   assert.equal(caseDNaN.placed.length, 3);
   assert.equal(caseDNaN.posStatus, 'attention');
-  assert.ok(caseDNaN.alerts.some(a => a.category === 'apyx-fault' && a.text.includes('应急上限 500 bps')));
+  assert.ok(caseDNaN.alerts.some(a => a.category === 'apyx-fault' && a.text.includes('应急上限 1000 bps')));
   const caseDNeg = await runSpreadCase({ bid: '90.00', ask: '150.00', finalUnwindMaxSpreadBps: -100 });
-  assert.equal(caseDNeg.res.ok, false, 'P3: negative finalUnwindMaxSpreadBps MUST fall back to default 500 bps and reject 5000 bps spread');
+  assert.equal(caseDNeg.res.ok, false, 'P3: negative finalUnwindMaxSpreadBps MUST sanitize to default ceiling and reject 5000 bps spread');
   assert.equal(caseDNeg.placed.length, 3);
 });
 
@@ -15636,32 +15679,92 @@ test('R3 动态折价阶梯入场：渐进负债解锁、休市双口径防震�
   }
 });
 
-test('开仓后利率上限：高息退出线 × 0.9 以上不再开仓，避免开仓后下一块即被高息退出', async () => {
-  const dir = tempDir('apyx-fl-post-open-apy-');
-  const nowMs = 1_800_000_000_000;
-  const chain = defaultMockChain();
-  let snap = makeSnapshot({ now: nowMs, cappedCr: 0.99, apxBuy: 0.88, morphoBorrowApy: 0.28 });
+test('Flash-Loop manualDeLoop 无视借款利息并在高 Gas (200 gwei > 80 gwei) 放行平仓，同时旧配置 exitMaxBorrowApyPct 静默兼容加载', async () => {
+  const dir = tempDir('apyx-fl-manual-close-free-');
+  let nowMs = 1_800_000_000_000;
+  const chain = defaultMockChain({
+    blockNumber: 26_800_000,
+    operatorNonce: 12,
+    collateralApy: 5_000n * 10n ** 18n,
+    debtUsdc: 4_000n * 1_000_000n,
+    borrowShares: 4_000n * 1_000_000n * 1_000_000n,
+    ltvBps: 5500n,
+  });
+  chain.baseFeePerGas = 200_000_000_000n; // 200 gwei > 默认 maxGasGwei=80 gwei
+  const snap = makeSnapshot({ now: nowMs, blockNumber: 26_800_000, cappedCr: 0.99, morphoBorrowApy: 2.5 }); // 250% APY
+  const binanceState: FakeBinanceState = { bid: '99.90', ask: '100.10', now: () => nowMs, shortQty: '5.00', longQty: '0', openOrders: [], placed: [] };
+  const builderCalls: Array<{ url: string; method: string; sig: string | null; body: Record<string, unknown> }> = [];
   const engine = new ApyxFlashLoopEngine({
     dataDir: dir,
     getMonitorSnapshot: () => snap,
+    binance: makeFakeBinance(binanceState),
+    binanceBinding: BINANCE_BINDING,
     createRpcClient: () => makeFakeRpc(chain),
+    fetchImpl: makeRouterAndBuilderFetch({
+      paraswapOpenOut: 5_000n * 10n ** 18n,
+      pendleOpenOut: 5_000n * 10n ** 18n,
+      paraswapCloseOut: 7_200n * 1_000_000n,
+      pendleCloseOut: 7_300n * 1_000_000n,
+      builderCalls,
+    }),
     now: () => nowMs,
     sleep: async () => undefined,
     log: () => undefined,
   });
-  try {
-    await engine.saveConfig({
-      requestId: 'f0a00000-0000-4000-8000-000000000001',
-      expectedRevision: 1,
-      config: { ...DEFAULT_FLASH_LOOP_CONFIG, maxMorphoBorrowApyPct: 30, exitMaxBorrowApyPct: 30 },
-    }, 'sess-post-open');
-    // 28% 低于开仓前上限 30%，但已高于开仓后上限 30% × 0.9 = 27%
-    const blocked = engine.stateView().blockers;
-    assert.ok(!blocked.some(b => b.includes('超过上限 30%')), '28% 不应触发开仓前利率门禁');
-    assert.ok(blocked.some(b => b.includes('开仓后利率上限') && b.includes('27.00%')), `开仓后利率上限必须进入阻塞项：${blocked.join(' | ')}`);
 
-    snap = makeSnapshot({ now: nowMs, cappedCr: 0.99, apxBuy: 0.88, morphoBorrowApy: 0.20 });
-    assert.ok(!engine.stateView().blockers.some(b => b.includes('开仓后利率上限')), '利率低于上限时不得误报');
+  try {
+    await engine.setupWallet({ ...BASE_WALLET });
+    const unknown: string[] = [];
+    const migrated = parsePersistedFlashLoopConfig({ ...DEFAULT_FLASH_LOOP_CONFIG, exitMaxBorrowApyPct: 45 }, keys => unknown.push(...keys));
+    assert.deepEqual(unknown, [], '旧库 exitMaxBorrowApyPct 字段应静默兼容忽略');
+    assert.equal('exitMaxBorrowApyPct' in migrated, false);
+
+    engine.store.insertPosition({
+      id: 'pos-manual-free-1',
+      mode: 'live',
+      status: 'hedged',
+      vaultAddress: VAULT_ADDR,
+      marketKey: 'apyusd-usdc',
+      marketId: FLASH_LOOP_CONTRACTS.morphoApyUsdcMarketId.toLowerCase(),
+      equityUsdc: 2_000,
+      debtUsdc: 4_000,
+      collateralApy: 5_000,
+      equityUsdcRaw: '2000000000',
+      debtUsdcRaw: '4000000000',
+      collateralApyRaw: (5_000n * 10n ** 18n).toString(),
+      borrowSharesRaw: (4_000n * 1_000_000n * 1_000_000n).toString(),
+      closedCollateralApyRaw: '0',
+      repaidDebtUsdcRaw: '0',
+      entryPriceUsdc: 1.2,
+      entryAnchorCr: 0.99,
+      entryVaultRate: 1.45,
+      entryVaultRate18: '1450000000000000000',
+      routerUsed: 'pendle',
+      openTxHash: '0x' + 'aa'.repeat(32),
+      closeTxHash: null,
+      hedgeSymbol: 'STRCUSDT',
+      hedgeRatio: 0.8,
+      targetHedgeQty: '5.00',
+      hedgeQty: '5.00',
+      unwoundHedgeQty: '0',
+      hedgeAvgPrice: '100',
+      unwindAvgPrice: null,
+      hedgeFeeUsdc: 0,
+      realizedPnlUsdc: null,
+      attentionReason: null,
+      createdAt: nowMs - 60_000,
+      updatedAt: nowMs - 60_000,
+      closedAt: null,
+    });
+
+    await engine.manualDeLoop({
+      requestId: 'manual-free-gas-200',
+      confirmWallet: VAULT_ADDR,
+      positionId: 'pos-manual-free-1',
+    }, 'sess-manual');
+    assert.ok(builderCalls.length > 0, '人工平仓在 200 gwei 高 Gas 与 250% 借款年化下仍须正常提交');
+    const deloop = engine.stateView().recentTxs.find(t => t.kind === 'deloop' && t.status === 'inflight');
+    assert.ok(deloop);
   } finally {
     await engine.drain();
     rmSync(dir, { recursive: true, force: true });

@@ -3,7 +3,7 @@
 import { accountKey, ContractError, type AccountBinding } from '../contracts.ts';
 import { decimal, floorToStep, fromUnits, units } from '../decimal.ts';
 import { APYX_DECIMALS, APYX_REFERENCE } from './contracts.ts';
-import type { StrcRefSource } from './model.ts';
+import type { StrcRefSource, StrcVenueQuote } from './model.ts';
 
 export type ApyxExecMode = 'observe' | 'live';
 export type ApyxExecStatus = 'stopped' | 'running' | 'paused' | 'halted';
@@ -93,20 +93,22 @@ export const APYX_MAX_TIERS = 5;
 export const APYX_MAX_CAPPED_CR_STALE_MS = 7 * 24 * 3_600_000;
 /** P0-5：Chainlink STRC/USD 晚于 Capped CR 更新超过 5 分钟视为异步错位，防 β 保护归零。 */
 export const APYX_ORACLE_SKEW_THRESHOLD_MS = 5 * 60_000;
-/** 红线 #1：Vault 模式分级改价急跌作废阈值（35–80 bps 走短 validTo=120s 0 Gas 自然接力，>=80 bps 才链上作废）。 */
-export const APYX_VAULT_URGENT_REPRICE_BPS = 80;
+/** 红线 #1：Vault 模式分级改价急跌作废阈值（80–150 bps 走短 validTo=120s 0 Gas 自然接力，>=150 bps 才链上作废）。 */
+export const APYX_VAULT_URGENT_REPRICE_BPS = 150;
 export const APYX_SHORT_TTL_SEC = 120;
 /** P2-3：runtime_intent 最大允许停机自恢复窗口（30 分钟）与滑动窗口崩溃自启次数上限。 */
 export const APYX_RUNTIME_INTENT_MAX_DOWNTIME_MS = 30 * 60_000;
 export const APYX_CRASH_RESUME_WINDOW_MS = 30 * 60_000;
 export const APYX_CRASH_RESUME_MAX_COUNT = 5;
-/** P1-13：STRC 永续极端负资金费率开仓门禁（年化 < -40% 禁开新空）。 */
-export const APYX_MAX_NEGATIVE_FUNDING_ANNUALIZED = -0.40;
-/** P0-5：协议基本面熔断默认阈值（apyVaultRate 回撤 > 1 bps 停机、apxTotalSupply 单窗增发 >= 10% 停机、apyToVault < 0.92 冻买）。 */
+/** STRC 永续年化资金费率开仓门禁：取 Hyperliquid 与 Binance 绝对值较小值，<= 200% 即放行（单所缺失退化至余所，双所皆缺失 fail-closed）。 */
+export const APYX_MAX_ABS_FUNDING_ANNUALIZED = 2.0;
+export const APYX_FUNDING_STALE_MS = 300_000;
+export const APYX_FUNDING_MAX_FUTURE_MS = 30_000;
+/** P0-5：协议基本面熔断默认阈值（apyVaultRate 回撤 > 1 bps 停机、apxTotalSupply 单窗增发 >= 25% 停机、apyToVault < 0.75 冻买）。 */
 export const APYX_MAX_VAULT_RATE_DRAWDOWN_BPS = 1.0;
-export const APYX_MAX_SUPPLY_SPIKE_PCT = 10.0;
+export const APYX_MAX_SUPPLY_SPIKE_PCT = 25.0;
 export const APYX_SUPPLY_BASELINE_TTL_MS = 24 * 3_600_000;
-export const APYX_MIN_APY_TO_VAULT_RATIO = 0.92;
+export const APYX_MIN_APY_TO_VAULT_RATIO = 0.75;
 
 export const DEFAULT_APYX_EXEC_CONFIG: ApyxExecConfig = {
   tiers: [
@@ -117,20 +119,20 @@ export const DEFAULT_APYX_EXEC_CONFIG: ApyxExecConfig = {
   maxTotalUsdc: 3000,
   orderTtlSec: 180,
   refreshLeadSec: 30,
-  repriceThresholdBps: 35,
+  repriceThresholdBps: 80,
   hedgeRatio: 0.8,
-  hedgeSlip1Bps: 25,
-  hedgeSlip2Bps: 60,
+  hedgeSlip1Bps: 50,
+  hedgeSlip2Bps: 120,
   hedgeMarketFallback: true,
-  hedgeMaxSpreadBps: 120,
+  hedgeMaxSpreadBps: 250,
   exitTargetRatio: 0.975,
   exitDiscountBps: 15,
-  maxHoldHours: 72,
-  strcDrop1mPct: 2.5,
-  strcDrop5mPct: 5.0,
-  strcCooldownSec: 180,
-  crDropStepPct: 5.0,
-  minCappedCr: 0.8,
+  maxHoldHours: 168,
+  strcDrop1mPct: 6.0,
+  strcDrop5mPct: 12.0,
+  strcCooldownSec: 60,
+  crDropStepPct: 10.0,
+  minCappedCr: 0.2,
   maxRpcStaleSec: 45,
   maxStrcStaleSec: 20,
   maxDailyLossUsd: 500,
@@ -245,7 +247,7 @@ export function validateApyxExecConfig(raw: unknown): ApyxExecConfig {
   }
   const strcCooldownSec = intInRange(obj.strcCooldownSec, 30, 3600, '急跌熔断冷却(秒)');
   const crDropStepPct = Math.round(finiteInRange(obj.crDropStepPct, 0.2, 20, 'CR 单轮下移熔断(%)') * 100) / 100;
-  const minCappedCr = Math.round(finiteInRange(obj.minCappedCr, 0.5, 0.99, 'CR 绝对下限') * 10000) / 10000;
+  const minCappedCr = Math.round(finiteInRange(obj.minCappedCr, 0.1, 0.99, 'CR 绝对下限') * 10000) / 10000;
   const maxRpcStaleSec = intInRange(obj.maxRpcStaleSec, 15, 180, '主网 RPC 陈旧上限(秒)');
   const maxStrcStaleSec = intInRange(obj.maxStrcStaleSec, 5, 120, 'STRC 报价陈旧上限(秒)');
   const maxDailyLossUsd = Math.round(finiteInRange(obj.maxDailyLossUsd, 20, 100_000, '单日亏损硬熔断(USD)') * 100) / 100;
@@ -547,6 +549,162 @@ export interface ProtocolFundamentalCheck {
   supplySpikePct: number | null;
 }
 
+export interface StrcFundingGateResult {
+  ok: boolean;
+  fundingAnnualized: number | null;
+  absFundingAnnualized: number | null;
+  selectedVenue: 'binance' | 'hyperliquid' | null;
+  usedVenues: ('binance' | 'hyperliquid')[];
+  reason: string | null;
+}
+
+function isFreshFundingTs(ts: number | null | undefined, nowMs: number | undefined, maxStaleMs: number): boolean {
+  if (nowMs === undefined || !Number.isFinite(nowMs)) return true;
+  if (ts === null || ts === undefined || !Number.isFinite(ts)) return true;
+  return nowMs - ts <= maxStaleMs && ts <= nowMs + APYX_FUNDING_MAX_FUTURE_MS;
+}
+
+/**
+ * STRC 开仓资金费率门禁（CoW/Kyber 与 Flash-Loop 共用）：
+ * - 取 Hyperliquid 与 Binance STRC 年化资金费率绝对值的较小值，<= 200%（2.0）即放行；
+ * - 单所缺失、无效或陈旧时自动退化为仅检验剩余有效所；双所皆缺失/无效/陈旧时严格 fail-closed。
+ */
+export function evaluateStrcFundingGate(input: {
+  venues?: readonly Pick<StrcVenueQuote, 'venue' | 'fundingAnnualized' | 'fundingUpdatedAt' | 'updatedAt'>[] | null;
+  fundingAnnualized?: number | null;
+  primaryVenue?: string | null;
+  fundingAtMs?: number | null;
+  nowMs?: number;
+  maxFundingStaleMs?: number;
+  maxAbsFundingAnnualized?: number;
+}): StrcFundingGateResult {
+  const maxAbs = input.maxAbsFundingAnnualized ?? APYX_MAX_ABS_FUNDING_ANNUALIZED;
+  const maxStaleMs = input.maxFundingStaleMs ?? APYX_FUNDING_STALE_MS;
+  const maxPctLabel = (maxAbs * 100).toFixed(0);
+  const venues = input.venues;
+
+  if (Array.isArray(venues) && venues.length > 0) {
+    const picked = new Map<'binance' | 'hyperliquid', { funding: number; ts: number }>();
+    const staleSeen: string[] = [];
+    for (const v of venues) {
+      const name = String(v.venue || '').toLowerCase();
+      if (name !== 'binance' && name !== 'hyperliquid') continue;
+      const funding = v.fundingAnnualized;
+      if (funding === null || !Number.isFinite(funding)) continue;
+      const ts = v.fundingUpdatedAt ?? v.updatedAt ?? input.fundingAtMs ?? null;
+      if (!isFreshFundingTs(ts, input.nowMs, maxStaleMs)) {
+        staleSeen.push(name === 'binance' ? 'Binance' : 'Hyperliquid');
+        continue;
+      }
+      const rankTs = typeof ts === 'number' && Number.isFinite(ts) ? ts : 0;
+      const prev = picked.get(name);
+      if (!prev || rankTs >= prev.ts) {
+        picked.set(name, { funding, ts: rankTs });
+      }
+    }
+
+    const candidates: Array<{ venue: 'binance' | 'hyperliquid'; funding: number }> = [];
+    const binance = picked.get('binance');
+    if (binance) candidates.push({ venue: 'binance', funding: binance.funding });
+    const hl = picked.get('hyperliquid');
+    if (hl) candidates.push({ venue: 'hyperliquid', funding: hl.funding });
+
+    if (candidates.length === 0) {
+      const staleNote = staleSeen.length > 0 ? `（${[...new Set(staleSeen)].join(' / ')} 资金费率已陈旧）` : '';
+      return {
+        ok: false,
+        fundingAnnualized: null,
+        absFundingAnnualized: null,
+        selectedVenue: null,
+        usedVenues: [],
+        reason: `缺少有效的 Binance / Hyperliquid STRC 实时年化资金费率数据${staleNote}（fail-closed），暂停新开仓`,
+      };
+    }
+
+    const best = candidates.reduce((a, b) => (Math.abs(b.funding) < Math.abs(a.funding) ? b : a));
+    const minAbs = Math.abs(best.funding);
+    const usedVenues = candidates.map(c => c.venue);
+    if (minAbs > maxAbs) {
+      const summary = candidates
+        .map(c => `${c.venue === 'binance' ? 'Binance' : 'Hyperliquid'} ${(c.funding * 100).toFixed(1)}%`)
+        .join('、');
+      return {
+        ok: false,
+        fundingAnnualized: best.funding,
+        absFundingAnnualized: minAbs,
+        selectedVenue: best.venue,
+        usedVenues,
+        reason: `STRC 年化资金费率绝对值过大（${summary}，较小绝对值 ${(minAbs * 100).toFixed(1)}% > ${maxPctLabel}%），暂停新开仓`,
+      };
+    }
+
+    return {
+      ok: true,
+      fundingAnnualized: best.funding,
+      absFundingAnnualized: minAbs,
+      selectedVenue: best.venue,
+      usedVenues,
+      reason: null,
+    };
+  }
+
+  const primaryNorm = input.primaryVenue ? input.primaryVenue.toLowerCase() : null;
+  if (primaryNorm !== null && primaryNorm !== 'binance' && primaryNorm !== 'hyperliquid') {
+    return {
+      ok: false,
+      fundingAnnualized: null,
+      absFundingAnnualized: null,
+      selectedVenue: null,
+      usedVenues: [],
+      reason: `缺少 Binance / Hyperliquid STRC 年化资金费率数据（仅 ${input.primaryVenue}，fail-closed），暂停新开仓`,
+    };
+  }
+  const scalar = input.fundingAnnualized ?? null;
+  if (scalar === null || !Number.isFinite(scalar)) {
+    return {
+      ok: false,
+      fundingAnnualized: null,
+      absFundingAnnualized: null,
+      selectedVenue: null,
+      usedVenues: [],
+      reason: '缺少有效的 Binance / Hyperliquid STRC 年化资金费率数据（fail-closed），暂停新开仓',
+    };
+  }
+  if (!isFreshFundingTs(input.fundingAtMs, input.nowMs, maxStaleMs)) {
+    return {
+      ok: false,
+      fundingAnnualized: null,
+      absFundingAnnualized: null,
+      selectedVenue: null,
+      usedVenues: [],
+      reason: 'Binance / Hyperliquid STRC 年化资金费率数据已陈旧（fail-closed），暂停新开仓',
+    };
+  }
+
+  const absScalar = Math.abs(scalar);
+  const resolvedVenue: 'binance' | 'hyperliquid' = primaryNorm === 'hyperliquid' ? 'hyperliquid' : 'binance';
+  if (absScalar > maxAbs) {
+    const label = resolvedVenue === 'hyperliquid' ? 'Hyperliquid xyz:STRC' : 'Binance STRCUSDT';
+    return {
+      ok: false,
+      fundingAnnualized: scalar,
+      absFundingAnnualized: absScalar,
+      selectedVenue: resolvedVenue,
+      usedVenues: [resolvedVenue],
+      reason: `${label} 年化资金费率绝对值过大（${(scalar * 100).toFixed(1)}%，绝对值 ${(absScalar * 100).toFixed(1)}% > ${maxPctLabel}%），暂停新开仓`,
+    };
+  }
+
+  return {
+    ok: true,
+    fundingAnnualized: scalar,
+    absFundingAnnualized: absScalar,
+    selectedVenue: resolvedVenue,
+    usedVenues: [resolvedVenue],
+    reason: null,
+  };
+}
+
 /** P0-5：协议基本面防接飞刀检查（apyVaultRate 回撤、apxTotalSupply 异常增发、apyToVault 深度折价）。 */
 export function evaluateProtocolFundamentals(input: {
   apyVaultRate: number | null;
@@ -719,7 +877,7 @@ export function computeExitSellPricing(input: ExitSellPricingInput): ExitSellPri
   if (urgent) {
     const discountBps = Math.max(exitDiscountBps, 60);
     const rawLimit = curveSellPrice * (1 - discountBps / 10_000);
-    const sellLimitPrice = Math.round(Math.max(0.5, Math.min(maxSellClamp, rawLimit)) * 1e6) / 1e6;
+    const sellLimitPrice = Math.round(Math.max(0.1, Math.min(maxSellClamp, rawLimit)) * 1e6) / 1e6;
     let anchorCrAtCreate: number;
     if (anchor.ok && positiveFinite(anchor.anchorCr)) {
       anchorCrAtCreate = anchor.anchorCr;
@@ -767,7 +925,7 @@ export function computeExitSellPricing(input: ExitSellPricingInput): ExitSellPri
   const effectiveAnchorUsd = isApy ? anchor.anchorCr * (apyVaultRate as number) : anchor.anchorCr;
   const floorTarget = effectiveAnchorUsd * exitTargetRatio * (1 - exitDiscountBps / 10_000);
   const rawLimit = Math.max(curveSellPrice * (1 - exitDiscountBps / 10_000), floorTarget);
-  const sellLimitPrice = Math.round(Math.max(0.5, Math.min(maxSellClamp, rawLimit)) * 1e6) / 1e6;
+  const sellLimitPrice = Math.round(Math.max(0.1, Math.min(maxSellClamp, rawLimit)) * 1e6) / 1e6;
   return {
     ok: true,
     sellLimitPrice,

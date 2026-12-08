@@ -136,7 +136,7 @@ test('CoW 自动退出在报价返回后重验策略目标、到期条件和资�
     now: () => now, sleep: async () => {}, log: () => {} });
     try {
       await engine.setupWallet({ ...world.binding, operatorPrivateKey: TEST_PK });
-      const pos = { ...heldApxPosition(`quote-${change}`, now - (change === 'timeout' ? 80 : 48) * 3_600_000),
+      const pos = { ...heldApxPosition(`quote-${change}`, now - (change === 'timeout' ? 169 : 48) * 3_600_000),
         walletMode: 'vault' as const, tradingAddress: world.vaultAddress, vaultAddress: world.vaultAddress };
       engine.store.insertPosition(pos);
       recordProvenBuy(engine, pos.id, pos.openedAt);
@@ -149,7 +149,7 @@ test('CoW 自动退出在报价返回后重验策略目标、到期条件和资�
         sellQuotes++;
         if (change === 'funding') fundingAnnualized = 0.365;
         else await engine.saveConfig({ requestId: 'adjust-exit', expectedRevision: 1, config: { ...DEFAULT_APYX_EXEC_CONFIG,
-          ...(change === 'target' ? { exitTargetRatio: 1 } : { maxHoldHours: 120 }) } }, 's1');
+          ...(change === 'target' ? { exitTargetRatio: 1 } : { maxHoldHours: 200 }) } }, 's1');
         return null;
       };
       await engine.tick();
@@ -1415,11 +1415,11 @@ test('风控熔断（STRC 急跌、CR 单轮骤降、休市缺 STRC）、Binance
     await engine.tick();
     assert.equal(engine.stateView().activeOrders.length, 3);
 
-    // 1) STRC 1 分钟急跌 3%（>= 2.5%）-> 立刻撤清买单进冷却
+    // 1) STRC 1 分钟急跌 6.2%（>= 新默认 6.0%）-> 立刻撤清买单进冷却
     now += 15_000;
-    bnState.bid = '96.90';
-    bnState.ask = '97.00';
-    snap = makeSnapshot({ now, cappedCr: 0.99, cappedCrRoundId: '10', strcMark: 96.95 });
+    bnState.bid = '93.75';
+    bnState.ask = '93.85';
+    snap = makeSnapshot({ now, cappedCr: 0.99, cappedCrRoundId: '10', strcMark: 93.8 });
     await engine.tick();
     assert.ok(engine.stateView().cooldownUntil !== null);
     assert.match(engine.stateView().cooldownReason ?? '', /1分钟急跌/);
@@ -1427,17 +1427,17 @@ test('风控熔断（STRC 急跌、CR 单轮骤降、休市缺 STRC）、Binance
 
     // 2) 冷却期满恢复，但 L205 出现本地锁定 -> 拒绝挂新单
     now += 200_000;
-    bnState.bid = '97.00';
-    bnState.ask = '97.10';
+    bnState.bid = '93.80';
+    bnState.ask = '93.90';
     localL205 = new Map([['STRCUSDT', '原生跨所规则占用 STRCUSDT']]);
-    snap = makeSnapshot({ now, cappedCr: 0.99, cappedCrRoundId: '10', strcMark: 97.05 });
+    snap = makeSnapshot({ now, cappedCr: 0.99, cappedCrRoundId: '10', strcMark: 93.85 });
     await engine.tick();
     assert.match(engine.stateView().blockReason ?? '', /L205/);
     localL205 = new Map();
 
-    // 3) 链上 CR 单轮骤降 6%（>= 默认 5.0%）-> 立刻 halted
+    // 3) 链上 CR 单轮骤降 11.1%（>= 新默认 10.0%）-> 立刻 halted
     now += 10_000;
-    snap = makeSnapshot({ now, cappedCr: 0.925, cappedCrRoundId: '11', strcMark: 97.05 });
+    snap = makeSnapshot({ now, cappedCr: 0.88, cappedCrRoundId: '11', strcMark: 93.85 });
     await engine.tick();
     assert.equal(engine.stateView().status, 'halted');
     assert.match(engine.stateView().haltReason ?? '', /Capped CR 单轮骤降/);

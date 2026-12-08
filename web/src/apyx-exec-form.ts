@@ -304,7 +304,7 @@ export function validateConfigDraft(draft: ApyxExecConfigDraft): { ok: true; con
   if (!strcCooldownSec.ok) return strcCooldownSec;
   const crDropStepPct = parseFinite(draft.crDropStepPct, 0.2, 20, 'CR 单轮下移熔断(%)');
   if (!crDropStepPct.ok) return crDropStepPct;
-  const minCappedCr = parseFinite(draft.minCappedCr, 0.5, 0.99, 'CR 绝对下限');
+  const minCappedCr = parseFinite(draft.minCappedCr, 0.1, 0.99, 'CR 绝对下限');
   if (!minCappedCr.ok) return minCappedCr;
   const maxRpcStaleSec = parseFinite(draft.maxRpcStaleSec, 15, 180, '主网 RPC 陈旧上限(秒)', true);
   if (!maxRpcStaleSec.ok) return maxRpcStaleSec;
@@ -588,7 +588,7 @@ export function recommendCowVaultGuardDraft(input: {
   let maxBuyPrice = fallback.maxBuyPrice;
   let minSellPrice = fallback.minSellPrice;
   const cr = input.anchorCr;
-  const crValid = typeof cr === 'number' && Number.isFinite(cr) && cr >= 0.15 && cr <= 1.2;
+  const crValid = typeof cr === 'number' && Number.isFinite(cr) && cr >= 0.10 && cr <= 1.2;
   if (crValid) {
     const buy = clamp2(cr * 0.945, 0.10, 1.04);
     const sell = clamp2(Math.max(buy + 0.02, cr * 0.965), Math.round((buy + 0.01) * 100) / 100, 1.20);

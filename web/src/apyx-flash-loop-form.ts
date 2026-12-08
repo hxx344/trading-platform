@@ -709,7 +709,6 @@ export interface FlashLoopConfigDraft {
   minMorphoAvailableUsdc: string;
   morphoLiquidityBufferPct: string;
   maxMorphoBorrowApyPct: string;
-  exitMaxBorrowApyPct: string;
   marketKey: FlashLoopMarketKey;
   routerPreference: FlashLoopRouterPreference;
   maxSlippageBps: string;
@@ -762,7 +761,6 @@ export function flashLoopConfigToDraft(cfg: FlashLoopConfig): FlashLoopConfigDra
     minMorphoAvailableUsdc: String(cfg.minMorphoAvailableUsdc),
     morphoLiquidityBufferPct: String(cfg.morphoLiquidityBufferPct),
     maxMorphoBorrowApyPct: String(cfg.maxMorphoBorrowApyPct),
-    exitMaxBorrowApyPct: String(cfg.exitMaxBorrowApyPct ?? DEFAULT_FLASH_LOOP_CONFIG.exitMaxBorrowApyPct),
     marketKey,
     routerPreference: routerPref,
     maxSlippageBps: String(cfg.maxSlippageBps),
@@ -1084,21 +1082,6 @@ export function validateFlashLoopConfigDraft(
   if (!maxBorrowApy.ok) return maxBorrowApy;
   const maxMorphoBorrowApyPct = roundScale(maxBorrowApy.value, 100);
 
-  const exitBorrowApy = parseFiniteNum(
-    draft.exitMaxBorrowApyPct,
-    B.exitMaxBorrowApyPct.min,
-    B.exitMaxBorrowApyPct.max,
-    '存量仓位高息减仓 APY 阈值(%)',
-  );
-  if (!exitBorrowApy.ok) return exitBorrowApy;
-  const exitMaxBorrowApyPct = roundScale(exitBorrowApy.value, 100);
-  if (exitMaxBorrowApyPct < maxMorphoBorrowApyPct) {
-    return {
-      ok: false,
-      error: `存量仓位高息减仓 APY 阈值（${exitMaxBorrowApyPct}%）不能低于新开仓最高借款 APY（${maxMorphoBorrowApyPct}%）`,
-    };
-  }
-
   if (draft.marketKey !== 'apyusd-usdc' && draft.marketKey !== 'apyusd-apxusd') {
     return { ok: false, error: '目标 Morpho 市场须为 apyusd-usdc 或 apyusd-apxusd' };
   }
@@ -1238,7 +1221,6 @@ export function validateFlashLoopConfigDraft(
       minMorphoAvailableUsdc: roundScale(minMorphoAvail.value, 100),
       morphoLiquidityBufferPct: roundScale(morphoBuf.value, 100),
       maxMorphoBorrowApyPct,
-      exitMaxBorrowApyPct,
       marketKey: draft.marketKey,
       routerPreference: draft.routerPreference,
       maxSlippageBps: maxSlip.value,

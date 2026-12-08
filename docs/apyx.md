@@ -958,3 +958,34 @@ Morpho 开仓以实际预算变化计本金，减仓分别记录撤押量与实�
 ### 20.5 回滚
 
 回滚到 `v0.230.0`（`511fa7a5`，`sudo bash install.sh --version v0.230.0`）不需要迁移数据库或改配置。回滚前若碎单桶已合仓，仓位和对冲按普通 Kyber 仓位继续由旧版管理；若有同 nonce 的两笔在途减险交易，先等对账收敛后再回滚。回滚后三项 P1 恢复原状。
+
+## 21 执行默认参数放宽、双所资金费率门禁与循环贷平仓精简（R3，回滚版本 v0.231.0）
+
+### 21.1 背景、范围与定级
+
+- **风险定级**：**R3（高风险）** — 修改 CoW/Kyber 与 Flash-Loop 策略默认风控参数、资金费率开仓门禁、退出定价下限、`STRC` 双所采集合并及 Flash-Loop 自动/人工平仓与对冲约束，涉及实盘开平仓触发条件与链上/对冲保护边界。注：第 20.1 节「开仓后利率不得逼近高息退出线（`exitMaxBorrowApyPct × 0.9`）」因本版彻底取消高息退出 `exitMaxBorrowApyPct` 而随同退场；第 20.2 节（截止块已过在途让位减险）与第 20.3 节（Kyber 碎单桶终局合仓）完整保留。
+- **核心变更**：
+  1. **CoW / Kyber 与 Flash-Loop 执行默认值及硬编码门禁统一放宽与去重（`src/apyx/exec-types.ts`、`src/apyx/exec-engine.ts`、`src/apyx/flash-loop-types.ts`、`src/apyx/flash-loop-engine.ts`）**：
+     - `minCappedCr`：CoW 与 Flash-Loop 默认值由 `0.80`（及引擎硬编码 `0.88`）统一调至 **`0.20`**，后端与前端表单校验下限同步放宽至 **`0.10`**（`[0.10, 0.99]`）；同步将 CoW 退出卖单限价夹逼下限与报价校验下限（`computeExitSellPricing`、`submitExitSellOrderForPosition`，含 `exitDiscountBps` 折后夹逼）由 `$0.50` 降至 **`$0.10`**（对齐金库 `VAULT_MIN_PRICE_BOUND = 0.10`），避免 CR 跌破 `0.50` 后无法挂单退出；冷钱包护栏（`FLASH_LOOP_GUARD_UI_BOUNDS` 与 CoW v3 `recommendCowVaultGuardDraft`）同步放宽至 **`$0.10`** / `fullNav >= 0.11`；
+     - `crDropStepPct`：CoW 与 Flash-Loop 默认值统一由 `5.0%`（及引擎内 `2.0%` 残留常数值）放宽至 **`10.0%`**；
+     - STRC 急跌与重挂/滑点默认参数：CoW `strcDrop1mPct / strcDrop5mPct / strcCooldownSec` 调整为 **`6.0% / 12.0% / 60s`**（原 `2.5% / 5.0% / 180s`），Flash-Loop `maxStrcDropPct` 同步由 `5%` 调至 **`12%`**（`cooldownSec` 维持 `60s`）；`repriceThresholdBps` / `APYX_VAULT_URGENT_REPRICE_BPS` 由 `35 / 80 bps` 调至 **`80 / 150 bps`**；CoW `hedgeSlip1Bps / hedgeSlip2Bps / hedgeMaxSpreadBps` 由 `25 / 60 / 120 bps` 调至 **`50 / 120 / 250 bps`**，Flash-Loop `hedgeMaxSpreadBps` 默认值同步升至 **`250`** bps（校验上限由 `300` 扩至 **`500`**），且 `FlashLoopStrcHedger.runLeg` 取消硬编码 `25/60/120` 并对齐 **`50/120/250`** bps 滑点阶梯；对应双引擎自动平空 `normalUnwindSpreadLimit = max(hedgeMaxSpreadBps * 2, 250)` 默认放宽至 **`500 bps`**、终轮应急点差上限 `finalUnwindSpreadLimit = min(1000, max(normal * 2, 500))` 默认到达硬顶 **`1000 bps`**（10%，CoW 终轮维持无限价市价单受 1000 bps 硬顶保护）；`maxHoldHours` 由 `72h` 放宽至 **`168h`**（覆盖周末休市）；
+     - 协议基本面守卫：`APYX_MAX_SUPPLY_SPIKE_PCT` 由 `10.0%` 放宽至 **`25.0%`**，Flash-Loop `checkFundamentalAnomalies` 复用该常量并统一使用 `>= 25.0%` 比较（`alerts.ts` `apxSupplySpikePct = 10` 仅作预警，保持不变）；`APYX_MIN_APY_TO_VAULT_RATIO`（及 Flash-Loop 复用常量）由 `0.92` 下调至 **`0.75`**，消除 `-8%` 挂单档误拦。
+  2. **双所 STRC 资金费率采集与开仓门禁（`src/apyx/strc.ts`、`src/apyx/exec-types.ts`、`src/apyx/hedger.ts`、`src/apyx/exec-engine.ts`、`src/apyx/flash-loop-engine.ts`）**：
+     - `createApyxStrcClient.fetchComparison` 改为在监控报价缺少 `binance` 或 `hyperliquid`（含 `xyz:STRC`）或缺失有效年化资费周期时，并发补采缺失交易所公开接口并按 `binance > hyperliquid > ...` 优先级合并写入 `comparison.venues`（保持 Carry 核算以 Binance 为主）；
+     - 新增共享纯函数 `evaluateStrcFundingGate`（CoW `ApyxStrcHedger.checkFundingGate` 与 Flash-Loop `checkOpenSafetyGates` 共同调用）：取 Hyperliquid 与 Binance STRC 年化资金费率绝对值较小值，`min(|f_binance|, |f_hyperliquid|) <= 200%`（`2.0`）即放行；单所缺失/无效/陈旧（`> 300s`，`venues` 分支缺少有限时间戳亦按陈旧 fail-closed）时退化为仅检验剩余有效所；双所皆缺失/无效/陈旧时保持严格 fail-closed（永不阻塞减险/平仓）；循环贷 Net EV 求解器在主资费为 `null` 时同步读取 `evaluateStrcFundingGate` 放行所的有效资金费率，禁止静默回退 `0`。
+  3. **Flash-Loop 平仓限制精简（`src/apyx/flash-loop-types.ts`、`src/apyx/flash-loop-engine.ts`、`web/src/apyx-flash-loop-form.ts`、`web/src/ApyxFlashLoopTab.tsx`）**：
+     - 移除 `exitMaxBorrowApyPct`、`exitByHighBorrowApy`、依赖它的 `post_open_borrow_apy_exceeded` 及前端对应输入框与交叉校验：借款利率（`borrowApy` / `maxMorphoBorrowApyPct`）仅约束新开仓，不再触发或干扰存量仓位平仓（`evaluateActivePositionExits` 与 `manualDeLoop` 均忽略借款利息高低）；保留 `FLASH_LOOP_V0206_ONLY_KEYS` 既有 10 项回滚清单并在 `validateFlashLoopConfig(..., { allowUnknown: true })` 读取历史 SQLite `fl_config` 时静默兼容忽略遗留 `exitMaxBorrowApyPct` 字段；
+     - 为 `manualDeLoop` 显式透传 `manual: true`，使人工单块平仓复用紧急高 Gas 预算上限（`Math.max(cfg.maxGasGwei, DEFAULT_EMERGENCY_MAX_GAS_GWEI)`）与 4 块最低截止偏移，避免常规 `80 gwei` 阻塞人工退出；同时完整保留链上 `verifyDeLoopPostLtvInvariant`、休市投影 LTV 降杠杆、健康因子 Keeper、`allowOperatorDeLoop`/`paused`/L207/L216/L091 与 L205 共享账本安全底线。
+- **前提条件说明**：当开启低 CR（`< 0.50`）或高 `hedgeMaxSpreadBps`（`301–500`）策略前，需通过金库 Owner 操作台确认冷钱包护栏与最小下单参数与之匹配。
+
+### 21.2 受影响文件清单
+
+- **后端与脚本**：`src/apyx/strc.ts`、`src/apyx/exec-types.ts`、`src/apyx/hedger.ts`、`src/apyx/exec-engine.ts`、`src/apyx/flash-loop-types.ts`、`src/apyx/flash-loop-math.ts`、`src/apyx/flash-loop-engine.ts`、`scripts/apyx-rollback-config.ts`
+- **前端**：`web/src/apyx-exec-form.ts`、`web/src/ApyxTradeTab.tsx`、`web/src/apyx-flash-loop-form.ts`、`web/src/ApyxFlashLoopTab.tsx`、`web/src/ApyxLoopVaultPanel.tsx`
+- **测试**：`test/apyx.test.ts`、`test/apyx-exec.test.ts`、`test/apyx-exec-vault.test.ts`、`test/apyx-exec-regressions.test.ts`、`test/apyx-exec-cow-positions.test.ts`、`test/apyx-l205-hedger.test.ts`、`test/apyx-kyber-eip712.test.ts`、`test/apyx-kyber-engine.test.ts`、`test/apyx-cow-eip712.test.ts`、`test/apyx-auto-resume.test.ts`、`test/apyx-vault-deploy.test.ts`、`test/apyx-flash-loop-infra.test.ts`、`test/apyx-flash-loop-page.test.ts`、`test/apyx-flash-loop-engine.test.ts`
+- **文档与审查**：`docs/apyx.md`、`docs/reviews/2026-12-09-apyx-defaults-funding-deloop.md`
+
+### 21.3 失败模式与回滚方案
+
+- **回滚基线**：`v0.231.0`（`588b7665`，`sudo bash install.sh --version v0.231.0`）。
+- **兼容性与强制离线清理**：零合约改动、零 SQLite schema 版本变更（`APYX_EXEC_SCHEMA_VERSION = 2`、`FLASH_LOOP_SCHEMA_VERSION = 1`）。旧库若已保存历史 `exitMaxBorrowApyPct` 可被新版静默加载、被旧版直接识别；但本版默认 `minCappedCr = 0.20`（校验下限 `0.10`）与循环贷允许 `hedgeMaxSpreadBps` 最高 `500` 超出 `v0.231.0` 严格启动校验（`minCappedCr ∈ [0.50, 0.99]`、`hedgeMaxSpreadBps ∈ [10, 300]`），若库中已写入 `< 0.50` 的 `minCappedCr` 或 `> 300` 的 `hedgeMaxSpreadBps` 而直接回退代码，旧版启动会 `invalid_config` 拒启 Execution/Flash-Loop。因此**回退至 `v0.231.0` 前必须**：(1) 先停盘核清在途单并停止 `trading-platform` 服务；(2) 执行 `node scripts/apyx-rollback-config.ts --data-dir /var/lib/trading-platform --target v0.231.0 --dry-run` 预检，再去掉 `--dry-run` 正式收敛（`0600` 冷备后将 `apyx-exec.sqlite` / `apyx-flash-loop.sqlite` 中越界 `minCappedCr < 0.50` 夹回 `0.50`、`hedgeMaxSpreadBps > 300` 夹回 `300`，保留全部 Kyber/v2/v0.206+ 配置与钱包文件）；(3) 再运行 `sudo bash install.sh --version v0.231.0` 完成回退。

@@ -321,10 +321,11 @@ test('循环贷策略配置前端校验与后端 FLASH_LOOP_CONFIG_BOUNDS / vali
   // 确认策略配置不包含 wsRpcUrl（仅存于 0o600 钱包/暂存文件）
   assert.equal('wsRpcUrl' in defaultDraft, false);
 
-  // Phase 1/2 新增 10 项策略配置边界与跨字段校验
+  // Phase 1/2 策略配置边界与跨字段校验（含 minCappedCr/hedgeMaxSpreadBps 放宽边界，已移除 exitMaxBorrowApyPct 干扰）
   assert.equal(validateFlashLoopConfigDraft({ ...defaultDraft, minDiscountPct: '15', maxDiscountPct: '15' }).ok, false);
   assert.equal(validateFlashLoopConfigDraft({ ...defaultDraft, targetSafeLtvPct: '60', offHoursMaxSafeLtvPct: '61' }).ok, false);
-  assert.equal(validateFlashLoopConfigDraft({ ...defaultDraft, maxMorphoBorrowApyPct: '40', exitMaxBorrowApyPct: '39' }).ok, false);
+  assert.equal(validateFlashLoopConfigDraft({ ...defaultDraft, minCappedCr: '0.09' }).ok, false);
+  assert.equal(validateFlashLoopConfigDraft({ ...defaultDraft, hedgeMaxSpreadBps: '501' }).ok, false);
   assert.equal(validateFlashLoopConfigDraft({ ...defaultDraft, maxBribeEth: '1.1' }).ok, false);
   assert.equal(validateFlashLoopConfigDraft({ ...defaultDraft, rpcUrlsText: 'http://public.rpc.example.com' }).ok, false);
   const v2CfgOk = validateFlashLoopConfigDraft({
@@ -332,10 +333,10 @@ test('循环贷策略配置前端校验与后端 FLASH_LOOP_CONFIG_BOUNDS / vali
     marketKey: 'apyusd-apxusd',
     routerPreference: 'curve_ng',
     maxDiscountPct: '28',
-    crDropStepPct: '2.5',
-    minCappedCr: '0.85',
+    crDropStepPct: '10',
+    minCappedCr: '0.15',
     offHoursMaxSafeLtvPct: '55',
-    exitMaxBorrowApyPct: '60',
+    hedgeMaxSpreadBps: '450',
     mevShareEnabled: true,
     dynamicPriorityFee: false,
     maxBribeEth: '0.05',

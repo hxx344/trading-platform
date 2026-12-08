@@ -2062,7 +2062,7 @@ test('#14 P2-3 / P3-3 回归：runtime_intent drainedAt 30m TTL 超期拒恢复�
     assert.equal(engine.stateView().autoResume?.state, 'pending', '主网监控暂不可用时应走瞬态退避重试');
 
     rpcOk = true;
-    cappedCr = 0.75; // 低于默认 minCappedCr=0.80
+    cappedCr = 0.15; // 低于新默认 minCappedCr=0.20
     now += 10_000;
     await engine.tick();
     assert.equal(engine.stateView().status, 'stopped');
@@ -2178,13 +2178,13 @@ test('v0.206.0 复审回归 [P1 #6]：长停机重启后 CoW 过期供应量基�
     assert.equal(engine.stateView().status, 'running');
     assert.equal(engine.store.getMeta('baseline_apx_supply'), '85000000');
 
-    // 同一 24h 窗口内突然暴增 +12%（>=10%）-> 必须立即熔断，随后 resetSupplyBaseline 重置可恢复
-    supply = 95_200_000;
+    // 同一 24h 窗口内突然暴增 +27.1%（>=25%）-> 必须立即熔断，随后 resetSupplyBaseline 重置可恢复
+    supply = 108_000_000;
     now += 5_000;
     await engine.tick();
     assert.equal(engine.stateView().status, 'halted');
     const reset = await engine.resetSupplyBaseline();
-    assert.equal(reset.baselineSupply, 95_200_000);
+    assert.equal(reset.baselineSupply, 108_000_000);
     await engine.start({ requestId: 'ar-p1-6-restart', mode: 'observe', expectedRevision: 1 }, 's1');
     now += 5_000;
     await engine.tick();

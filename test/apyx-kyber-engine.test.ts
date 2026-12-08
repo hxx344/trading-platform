@@ -1435,7 +1435,7 @@ test('Kyber 深重组自动 reduceOnly 回滚空单并停机 + Dust Accumulator 
   }
 });
 
-test('锚价急跌 >=80 bps 触发链上硬撤单（>8 笔切换 O(1) advance_kyber_nonce）与 v2 金库静默兼容', async () => {
+test('锚价急跌 >=150 bps 触发链上硬撤单（>8 笔切换 O(1) advance_kyber_nonce）与 v2 金库静默兼容', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'apyx-kyber-crash-v2-'));
   try {
     const store = new ApyxExecStore(join(dir, APYX_EXEC_DB_FILE));
@@ -1517,9 +1517,9 @@ test('锚价急跌 >=80 bps 触发链上硬撤单（>8 笔切换 O(1) advance_ky
     });
     assert.equal(fakeKyber.posted.length, 9);
 
-    // 3) 锚价瞬间下跌 120 bps（0.99 -> 0.978）-> 超过 8 笔批量上限，自动改走 O(1) advance_kyber_nonce
+    // 3) 锚价瞬间下跌 162 bps（0.99 -> 0.974）-> 超过 8 笔批量上限，自动改走 O(1) advance_kyber_nonce
     await channel.syncBuyLadder(host, {
-      anchor: { ok: true, anchorCr: 0.978, cappedCr: 0.978, liveEstimatedCr: 0.978, strcAdjusted: false, reason: null },
+      anchor: { ok: true, anchorCr: 0.974, cappedCr: 0.974, liveEstimatedCr: 0.974, strcAdjusted: false, reason: null },
       snap: makeMockSnap(1.08),
       strcLivePrice: 98,
       cfg,
@@ -1537,10 +1537,20 @@ test('锚价急跌 >=80 bps 触发链上硬撤单（>8 笔切换 O(1) advance_ky
 
 test('放宽后的经验默认阈值 + rollbackApyxConfigToV0205 干净剥离 v0.210.0 字段与游标', () => {
   // 校验默认阈值放宽落位
-  assert.equal(DEFAULT_APYX_EXEC_CONFIG.crDropStepPct, 5);
-  assert.equal(DEFAULT_APYX_EXEC_CONFIG.minCappedCr, 0.8);
-  assert.equal(DEFAULT_FLASH_LOOP_CONFIG.crDropStepPct, 5);
-  assert.equal(DEFAULT_FLASH_LOOP_CONFIG.minCappedCr, 0.8);
+  assert.equal(DEFAULT_APYX_EXEC_CONFIG.crDropStepPct, 10);
+  assert.equal(DEFAULT_APYX_EXEC_CONFIG.minCappedCr, 0.2);
+  assert.equal(DEFAULT_APYX_EXEC_CONFIG.strcDrop1mPct, 6.0);
+  assert.equal(DEFAULT_APYX_EXEC_CONFIG.strcDrop5mPct, 12.0);
+  assert.equal(DEFAULT_APYX_EXEC_CONFIG.strcCooldownSec, 60);
+  assert.equal(DEFAULT_APYX_EXEC_CONFIG.repriceThresholdBps, 80);
+  assert.equal(DEFAULT_APYX_EXEC_CONFIG.hedgeSlip1Bps, 50);
+  assert.equal(DEFAULT_APYX_EXEC_CONFIG.hedgeSlip2Bps, 120);
+  assert.equal(DEFAULT_APYX_EXEC_CONFIG.hedgeMaxSpreadBps, 250);
+  assert.equal(DEFAULT_APYX_EXEC_CONFIG.maxHoldHours, 168);
+  assert.equal(DEFAULT_FLASH_LOOP_CONFIG.crDropStepPct, 10);
+  assert.equal(DEFAULT_FLASH_LOOP_CONFIG.minCappedCr, 0.2);
+  assert.equal(DEFAULT_FLASH_LOOP_CONFIG.hedgeMaxSpreadBps, 250);
+  assert.equal(DEFAULT_FLASH_LOOP_CONFIG.maxStrcDropPct, 12);
   assert.equal(DEFAULT_APYX_ALERT_CONFIG.curveUsdcShareMinPct, 8.5);
 
   const dir = mkdtempSync(join(tmpdir(), 'apyx-kyber-rollback-'));

@@ -1099,6 +1099,7 @@ test('RPC 响应超 2 MiB 限制与总预算耗尽保护，以及 STRC 缺 mark 
   const t = 1_775_386_000_000;
   const strcClient = createApyxStrcClient({
     now: () => t,
+    fetchImpl: async () => new Response('offline', { status: 503 }),
     perpetualQuotes: () => [{
       exchange: 'lighter', symbol: 'STRC-USD', base: 'STRC',
       bid: 86.9, ask: 87.1, mark: null, last: null,
@@ -1996,6 +1997,7 @@ test('P1 #5：持久化配置忽略未知键、API 严格拒收未知键，且 s
     flDb.exec('PRAGMA journal_mode=WAL; CREATE TABLE fl_config (id INTEGER PRIMARY KEY CHECK (id = 1), config_json TEXT NOT NULL, revision INTEGER NOT NULL, updated_at INTEGER NOT NULL);');
     const v206FlConfig: Record<string, unknown> = {
       ...DEFAULT_FLASH_LOOP_CONFIG,
+      exitMaxBorrowApyPct: 45,
       enabled: true,
       minDiscountPct: 11.5,
       routerPreference: 'curve_ng',
@@ -2633,4 +2635,89 @@ test('R3 P2 scripts/apyx-rollback-config.ts：writeJsonAtomic0600 在 chmod/rena
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('STRC 双所并行采集与单所退化：Binance + Hyperliquid xyz:STRC 合并报价与 1h 费率传递', async () => {
+  const t = 1_800_000_000_000;
+  // 1) 行情监控仅有 Binance 时，并发补采 Hyperliquid xyz:STRC，保留 Binance 主报价并合并双所 venues
+  const monitorBinanceOnly: PerpetualQuote[] = [{
+    exchange: 'binance', symbol: 'STRCUSDT', base: 'STRC', quoteCurrency: 'USDT',
+    bid: 99.9, ask: 100.1, mark: 100.0, last: 100.0,
+    fundingRate: -0.0028, fundingIntervalHours: 4, nextFundingAt: t + 3600_000,
+    sourceTime: t, receivedAt: t - 2_000, transport: 'ws', markAt: t - 2_000, fundingAt: t - 2_000,
+  }];
+  const dualClient = createApyxStrcClient({
+    now: () => t,
+    perpetualQuotes: () => monitorBinanceOnly,
+    fetchImpl: async url => {
+      if (url.includes('api.hyperliquid.xyz/info')) {
+        return jsonResponse([
+          { universe: [{ name: 'xyz:STRC' }] },
+          [{ markPx: '100.20', funding: '-0.00003' }],
+        ]);
+      }
+      throw new Error(`unexpected ${url}`);
+    },
+  });
+  const res1 = await dualClient.fetchComparison(100);
+  assert.equal(res1.ok, true);
+  assert.equal(res1.comparison.source, 'monitor');
+  assert.equal(res1.comparison.primaryVenue, 'binance');
+  assert.equal(res1.comparison.venues.length, 2);
+  const hl1 = res1.comparison.venues.find(v => v.venue === 'hyperliquid');
+  assert.ok(hl1 && Math.abs((hl1.fundingAnnualized ?? 0) - (-0.2628)) < 1e-4);
+
+  // 2) 无监控报价时，并发采集 Binance public + Hyperliquid public，Carry 仍以 Binance 为 primaryVenue
+  const pubDual = createApyxStrcClient({
+    now: () => t,
+    fetchImpl: async url => {
+      if (url.includes('premiumIndex')) {
+        return jsonResponse({ symbol: 'STRCUSDT', markPrice: '98.5', lastFundingRate: '-0.0012', time: t });
+      }
+      if (url.includes('fundingInfo')) {
+        return jsonResponse([{ symbol: 'STRCUSDT', fundingIntervalHours: 4 }]);
+      }
+      if (url.includes('api.hyperliquid.xyz/info')) {
+        return jsonResponse([
+          { universe: [{ name: 'xyz:STRC' }] },
+          [{ markPx: '98.7', funding: '-0.00002' }],
+        ]);
+      }
+      throw new Error(`unexpected ${url}`);
+    },
+  });
+  const res2 = await pubDual.fetchComparison(99);
+  assert.equal(res2.ok, true);
+  assert.equal(res2.comparison.source, 'binance_public');
+  assert.equal(res2.comparison.primaryVenue, 'binance');
+  assert.equal(res2.comparison.venues.length, 2);
+  assert.equal(res2.comparison.venues[0]?.venue, 'binance');
+  assert.equal(res2.comparison.venues[1]?.venue, 'hyperliquid');
+  assert.ok((res2.comparison.venues[0]?.fundingAnnualized ?? 0) < -2.0);
+  assert.ok(Math.abs((res2.comparison.venues[1]?.fundingAnnualized ?? 0) - (-0.1752)) < 1e-4);
+
+  // 3) 监控 Binance 缺资费周期时，公共 fundingInfo 补全 fundingAnnualized 同时保留监控 BBO
+  const monitorNoFund: PerpetualQuote[] = [{
+    exchange: 'binance', symbol: 'STRCUSDT', base: 'STRC', quoteCurrency: 'USDT',
+    bid: 99.8, ask: 100.2, mark: 100.0, last: 100.0,
+    fundingRate: -0.0001, fundingIntervalHours: null, nextFundingAt: t + 3600_000,
+    sourceTime: t, receivedAt: t - 1_000, transport: 'ws', markAt: t - 1_000, fundingAt: t - 1_000,
+  }];
+  const patchClient = createApyxStrcClient({
+    now: () => t,
+    perpetualQuotes: () => monitorNoFund,
+    fetchImpl: async url => {
+      if (url.includes('premiumIndex')) {
+        return jsonResponse({ symbol: 'STRCUSDT', markPrice: '99.9', lastFundingRate: '-0.0001', time: t });
+      }
+      if (url.includes('fundingInfo')) {
+        return jsonResponse([{ symbol: 'STRCUSDT', fundingIntervalHours: 4 }]);
+      }
+      return new Response('unavailable', { status: 503 });
+    },
+  });
+  const res3 = await patchClient.fetchComparison(100);
+  assert.equal(res3.ok, true);
+  assert.equal(res3.comparison.venues[0]?.bid, 99.8);
+  assert.ok(Math.abs((res3.comparison.fundingAnnualized ?? 0) - (-0.219)) < 1e-4);
 });

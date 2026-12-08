@@ -59,6 +59,7 @@ import {
   FLASH_LOOP_DISCOUNT_LADDER_PRESETS,
   getDefaultFlashLoopConfigForMarket,
   getFlashLoopMarket,
+  parsePersistedFlashLoopConfig,
   planFlashLoopSizing,
   resolveFlashLoopEntryPolicy,
   sanitizeFlashLoopError,
@@ -236,12 +237,13 @@ test('validateFlashLoopConfig：默认配置合法，且严守全部硬边界与
   });
   assert.deepEqual(pubCfg.builderEndpoints, []);
 
-  // Phase 0/1 新增 10 项配置字段严格校验 + 向后兼容旧库省略字段自动填充默认值
+  // 配置默认值与放宽区间（含遗留 exitMaxBorrowApyPct 持久化兼容）
   assert.equal(valid.maxDiscountPct, 22);
-  assert.equal(valid.crDropStepPct, 5);
-  assert.equal(valid.minCappedCr, 0.8);
+  assert.equal(valid.crDropStepPct, 10);
+  assert.equal(valid.minCappedCr, 0.2);
   assert.equal(valid.offHoursMaxSafeLtvPct, 58);
-  assert.equal(valid.exitMaxBorrowApyPct, 45);
+  assert.equal(valid.hedgeMaxSpreadBps, 250);
+  assert.equal(valid.maxStrcDropPct, 12);
   assert.equal(valid.marketKey, 'apyusd-usdc');
   assert.equal(valid.mevShareEnabled, false);
   assert.equal(valid.dynamicPriorityFee, true);
@@ -257,23 +259,30 @@ test('validateFlashLoopConfig：默认配置合法，且严守全部硬边界与
   assert.equal(getFlashLoopMarket('apyusd-apxusd').requiresStrcHedge, false);
   assert.equal(findFlashLoopMarketById(FLASH_LOOP_CONTRACTS.morphoApyApxMarketId)?.key, 'apyusd-apxusd');
 
-  // 跨字段安全边界拦截
+  // 跨字段安全边界与放宽区间检验
   assert.throws(() => validateFlashLoopConfig({ ...DEFAULT_FLASH_LOOP_CONFIG, minDiscountPct: 12, maxDiscountPct: 12 }), /严格高于最低折价/);
   assert.throws(() => validateFlashLoopConfig({ ...DEFAULT_FLASH_LOOP_CONFIG, targetSafeLtvPct: 60, offHoursMaxSafeLtvPct: 62 }), /休市期最大安全 LTV/);
-  assert.throws(() => validateFlashLoopConfig({ ...DEFAULT_FLASH_LOOP_CONFIG, maxMorphoBorrowApyPct: 50, exitMaxBorrowApyPct: 40 }), /高利率退出阈值/);
-  assert.throws(() => validateFlashLoopConfig({ ...DEFAULT_FLASH_LOOP_CONFIG, minCappedCr: 0.4 }), /最低允许链上 Capped CR/);
+  assert.throws(() => validateFlashLoopConfig({ ...DEFAULT_FLASH_LOOP_CONFIG, minCappedCr: 0.05 }), /最低允许链上 Capped CR/);
+  assert.equal(validateFlashLoopConfig({ ...DEFAULT_FLASH_LOOP_CONFIG, minCappedCr: 0.1 }).minCappedCr, 0.1);
+  assert.equal(validateFlashLoopConfig({ ...DEFAULT_FLASH_LOOP_CONFIG, hedgeMaxSpreadBps: 500 }).hedgeMaxSpreadBps, 500);
   assert.throws(() => validateFlashLoopConfig({ ...DEFAULT_FLASH_LOOP_CONFIG, maxBribeEth: 1.5 }), /条件贿赂/);
   assert.throws(() => validateFlashLoopConfig({ ...DEFAULT_FLASH_LOOP_CONFIG, marketKey: 'unknown' as never }), /marketKey/);
   assert.throws(() => validateFlashLoopConfig({ ...DEFAULT_FLASH_LOOP_CONFIG, rpcUrls: ['http://public.rpc.example.com'] }), /备选 RPC/);
 
-  // 兼容旧 v0.202.0 配置对象（不含新字段）无损升级
+  // 兼容旧配置（含遗留 exitMaxBorrowApyPct 与缺省字段）无损加载且不误报未知键
+  const unknownSeen: string[] = [];
+  const legacyWithExitApy = { ...DEFAULT_FLASH_LOOP_CONFIG, exitMaxBorrowApyPct: 45 };
+  const loadedLegacy = parsePersistedFlashLoopConfig(legacyWithExitApy, keys => unknownSeen.push(...keys));
+  assert.equal('exitMaxBorrowApyPct' in loadedLegacy, false);
+  assert.deepEqual(unknownSeen, []);
+
   const legacyRaw: Record<string, unknown> = { ...DEFAULT_FLASH_LOOP_CONFIG };
-  for (const k of ['maxDiscountPct', 'crDropStepPct', 'minCappedCr', 'offHoursMaxSafeLtvPct', 'exitMaxBorrowApyPct', 'marketKey', 'mevShareEnabled', 'dynamicPriorityFee', 'maxBribeEth', 'rpcUrls']) {
+  for (const k of ['maxDiscountPct', 'crDropStepPct', 'minCappedCr', 'offHoursMaxSafeLtvPct', 'marketKey', 'mevShareEnabled', 'dynamicPriorityFee', 'maxBribeEth', 'rpcUrls']) {
     delete legacyRaw[k];
   }
   const upgraded = validateFlashLoopConfig(legacyRaw);
   assert.equal(upgraded.maxDiscountPct, 22);
-  assert.equal(upgraded.minCappedCr, 0.8);
+  assert.equal(upgraded.minCappedCr, 0.2);
   assert.equal(upgraded.marketKey, 'apyusd-usdc');
 });
 

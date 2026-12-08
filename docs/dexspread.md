@@ -2930,4 +2930,23 @@ DEX 页面发送策略设置、配对策略切换、双腿实盘与单边剥头�
   - 在 `scripts/dev-varlighter.ts`（`127.0.0.1:4749`）上使用 Chromium 对 `#/varlighter/arb` 完成 `1280×800` 与 `390×844` 双视口验收（宽哥保守起步 `$300 / $2,000` 预设、`l2_band` 7 项参数、库存模式锁定为 `rolling`、HTTP 200 保存后地板更新为 `底 12`、回测运行、零 JS/CSP 错误与零横向溢出）。
 - **未在本机实测项**：真实账户 Hyperliquid `io ⇄ xyz` 实盘委托撮合与完整全仓 Linux CI（交由分支与主线 GitHub Actions 运行验证）。
 
+## 69. 自适应套利页面参数极简化与宽哥 L2 主入口（R2，已实施，回滚版本 v0.227.0）
+
+针对「自适应套利」页签（`#/varlighter/arb`）同时堆叠新旧档位共 28 个控件、明显复杂于宽哥 `entropy-arb` 实际配置的问题，在保持后端 `ArbConfig`、持久化白名单（`persistableArbConfig`）与存量旧档位配置 100% 向后兼容的前提下，对前端页面做整页大瘦身：
+
+- **主区极简化（21 控件 → 6 控件）**：
+  - 宽哥 L2 穿档模式（`l2_band`）作为主流视图，主区仅保留 **4 个核心输入框**（`单笔上限`、`单币总上限`、`上轨偏离`、`下轨偏离`，上下轨留空按统计自动算）+ **2 个紧凑平台安全开关**（`10× 费率合约拦截` 与 `跨所保证金守卫`，守卫旁附只读触发/恢复阈值摘要）+ 宽哥起步值快捷按钮（`$300 / $2,000`）。
+  - 零主区下拉选择器，零内联 `style=`，完全符合 strict CSP。
+- **单一折叠「高级参数」区与条件隐藏**：
+  - 穿档与库存微调（4 项：`l2TakeFraction`、`l2MinOrderUsd`、`l2InvFloorFrac`、`l2InvScaleBps`）与执行与档位（`策略档位`、`开仓执行方式`、切片上限、冷却、IOC 滑点区间）统一收进默认折叠的 `<details>`。
+  - `顺序开仓对冲策略`（`l2HedgeMode`）仅在 `l2_band` 且选 `sequential` 时出现；`跨所保证金守卫阈值`（3 项）仅在勾选启用守卫或存在校验错误时渲染；`l2_band` 下隐藏旧版 `inventoryMode` 与 8 项旧版统计边界（`clipStepBps`、`min/maxEntryBps`、`min/maxExitBps`、`fundingWeight`、`maxFundingTiltBps`、`refreshSec`），同时保留全部字段的隐藏报错兜底显露与折叠区错误/限额截断计数提示，避免保存死锁。
+  - 折叠区常驻「策略档位」选择器，确保进入 `l2_band` 后仍可随时切回旧档位或满足跨版本回滚前置条件。
+- **存量旧档位（`standard` / `thin_edge`）平滑兼容**：
+  - 后端 `DEFAULT_ARB_CONFIG` 保持零改动；存量处于 `standard`/`thin_edge` 的用户打开页面时原配置不被静默覆盖（主区仅显露单笔与总上限，旧版兼容参数收于折叠区末尾），顶部显示一键切换引导条，点击「一键切换为宽哥 L2 模式（$300 / $2,000）」并将隐藏旧字段同步重置为安全默认值后，由用户确认保存落盘。
+- **改动文件、审查与验证**：
+  - 修改 `web/src/varlighter/varlighter-arb-form.ts`、`web/src/varlighter/VarLighterArb.tsx`、`web/src/varlighter/varlighter.css`、`scripts/dev-varlighter.ts`（默认预览切至宽哥 `l2_band` 起步值）与 `web/test/varlighter-arb-form.test.mjs`。
+  - R2 独立只读审查（首审 `fbdbfa98` 发现 1 P1 / 1 P2 / 1 P3 全部在 `d1e76eae` 修复 → 二轮增量复审 P0/P1/P2/P3 均为 0）登记在 [2026-12-09-dexspread-arb-simplify.md](reviews/2026-12-09-dexspread-arb-simplify.md)。
+  - **回滚（回滚版本 `v0.227.0`，`bfc8fdc0`）**：纯前端页面与预览脚本改动，不涉及后端接口、配置键或 SQLite 结构变更，可直接无损回滚。
+
+
 

@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  BASIS_FAST_HALF_LIFE_MS,
+  BASIS_STRUCTURAL_HALF_LIFE_MS,
+  BASIS_STRUCTURAL_WARMUP_MS,
   BasisDecompositionTracker,
   BinanceLeadTracker,
   alignMakerQty,
@@ -594,4 +597,214 @@ test('MakerAdaptiveTracker 预热回退、5s 缓存平滑、安全上下限与 l
   assert.equal(loaded.config.pairs['lighter:NVDA|entropy:NVDA']?.enabled, true);
   assert.equal(loaded.config.pairs['lighter:NVDA|entropy:NVDA']?.adaptive, false);
   assert.equal(loaded.config.pairs['lighter:NVDA|entropy:NVDA']?.notionalUsd, 555);
+});
+
+test('双时间尺度 BasisDecompositionTracker：60s 短窗偏离仅推快基差，30min 慢结构基差稳定且支持冷启动预热', () => {
+  const basis = new BasisDecompositionTracker(BASIS_FAST_HALF_LIFE_MS, BASIS_STRUCTURAL_HALF_LIFE_MS);
+  // 模拟冷启动线性预热（warmupMs = 300s）：恒定 +10 bps 基差在 150s 时缩放 0.5，满 300s 满幅
+  for (let s = 0; s <= 150; s += 30) {
+    const at = 10_000 + s * 1_000;
+    basis.updateEntropy(at, 100.10, 100.0);
+    basis.updateLighter(at, 100.00, 100.0);
+  }
+  const midWarm = basis.effectiveBasisElBps(5, 30, BASIS_STRUCTURAL_WARMUP_MS);
+  assert.ok(Math.abs(midWarm - 5.0) < 0.3, `150s/300s 线性预热应接近 +5 bps，实得 ${midWarm}`);
+
+  // 稳定运行 30 分钟至 0 bps 稳态
+  const steady = new BasisDecompositionTracker(BASIS_FAST_HALF_LIFE_MS, BASIS_STRUCTURAL_HALF_LIFE_MS);
+  for (let m = 0; m <= 30; m++) {
+    const at = 1_000 + m * 60_000;
+    steady.updateEntropy(at, 100.0, 100.0);
+    steady.updateLighter(at, 100.0, 100.0);
+  }
+  assert.ok(Math.abs(steady.effectiveBasisElBps(5, 30, BASIS_STRUCTURAL_WARMUP_MS)) < 0.05);
+
+  // 突然注入 60s 的 -6 bps 短期价差波动：快窗 basisEbBps 迅速响应，慢窗 basisEL 仅微动
+  const shockAt = 1_000 + 31 * 60_000;
+  steady.updateEntropy(shockAt, 99.94, 100.0);
+  steady.updateLighter(shockAt, 100.0, 100.0);
+  assert.ok(steady.basisEbBps < -3.0, `60s 快窗应快速跟随 -6 bps 波动，实得 ${steady.basisEbBps}`);
+  const slowAfterShock = steady.effectiveBasisElBps(5, 30, BASIS_STRUCTURAL_WARMUP_MS);
+  assert.ok(Math.abs(slowAfterShock) < 0.5, `30min 慢窗不得把 60s 短期偏离当结构基差，实得 ${slowAfterShock}`);
+});
+
+test('开仓非对称基差补贴下界：高基差抖动时取消逆向补贴防负价差开仓，惩罚侧仍全额去幽灵边际', () => {
+  const t = 50_000;
+  const binance = { at: t, src: t - 10, bid: 99.99, ask: 100.01, microB: 100.0, imbB: 0, velShortBps: 0, velLongBps: 0, ofiScore: 0 };
+  const params = { ...DEFAULT_MAKER_PAIR, notionalUsd: 300, minEdgeBps: 2.0, safetySkewBps: 0.5, minQuoteOffsetBps: 0.2 };
+  // 场景 1：basisEL = -5 bps（E 低于 L）但基差抖动 basisElVolBps = 4 bps（1.5*4 = 6 > 5）
+  // 卖单（补贴侧）不得拿 -5 bps 补贴把卖价压到 vwapBuyL=100.01 下方逆向做空，必须 >= 100.01 + minEdgeBps
+  const sellNoSubsidy = evaluateMakerSignal({
+    now: t,
+    params,
+    maxQuoteAgeMs: 5_000,
+    maxEntropyLagMs: 800,
+    binance,
+    entropyDepth: makeBook(t, 99.94, 99.96, 10, t - 40),
+    entropySrcMs: t - 40,
+    lighterDepth: makeBook(t, 99.99, 100.01, 20),
+    basisEbBps: -5,
+    basisElBps: -5,
+    basisElVolBps: 4.0,
+    entropySpec: ENT_SPEC,
+    lighterSpec: LIGHTER_SPEC,
+    entropyMakerNetFeeBps: -0.09,
+    lighterTakerFeeBps: 0,
+    openPosition: null,
+  });
+  assert.ok(sellNoSubsidy.sellQuote, '应仍能生成保守卖单');
+  assert.ok(sellNoSubsidy.sellQuote.quotePrice >= 100.025, `高抖动下卖单补贴归零，卖价应高于 Lighter 卖一 100.01 + 边际，实得 ${sellNoSubsidy.sellQuote.quotePrice}`);
+
+  // 场景 2：basisEL = +7 bps 且 basisElVolBps = 4 bps -> 卖单处于惩罚侧，仍全额计入 +7 bps 去除幽灵边际；买单补贴收缩为 max(0, 7 - 6) = +1 bps
+  const asym = evaluateMakerSignal({
+    now: t,
+    params,
+    maxQuoteAgeMs: 5_000,
+    maxEntropyLagMs: 800,
+    binance,
+    entropyDepth: makeBook(t, 100.06, 100.08, 10, t - 40),
+    entropySrcMs: t - 40,
+    lighterDepth: makeBook(t, 99.99, 100.01, 20),
+    basisEbBps: 7,
+    basisElBps: 7,
+    basisElVolBps: 4.0,
+    entropySpec: ENT_SPEC,
+    lighterSpec: LIGHTER_SPEC,
+    entropyMakerNetFeeBps: -0.09,
+    lighterTakerFeeBps: 0,
+    openPosition: null,
+  });
+  assert.ok(asym.buyQuote && asym.sellQuote);
+  assert.ok(asym.sellQuote.quotePrice >= 100.095, `卖单惩罚侧须全额计入 +7 bps，实得 ${asym.sellQuote.quotePrice}`);
+  assert.ok(asym.buyQuote.quotePrice <= 99.99, `买单补贴收缩至 +1 bps 后不得高价逆向买进，实得 ${asym.buyQuote.quotePrice}`);
+});
+
+test('持仓成本锚定平仓、hedgePending 拦截、三阶段时间衰减与减仓防自撤松绑', () => {
+  const openedAt = 100_000;
+  const params = {
+    ...DEFAULT_MAKER_PAIR,
+    notionalUsd: 300,
+    minEdgeBps: 2.5,
+    exitEdgeBps: 1.0,
+    safetySkewBps: 1.0,
+    minQuoteOffsetBps: 0.9, // 故意高于 1-tick (0.76 bps)，验证减仓豁免偏移拦截
+    maxQuoteOffsetBps: 25,
+    maxHoldSec: 120,
+    toxicMoveBps: 3.0,
+  };
+  const makeCloseInput = (now: number, overrides?: Partial<Parameters<typeof evaluateMakerSignal>[0]>) => ({
+    now,
+    params,
+    maxQuoteAgeMs: 5_000,
+    maxEntropyLagMs: 800,
+    binance: { at: now, src: now - 10, bid: 130.99, ask: 131.01, microB: 131.0, imbB: 0, velShortBps: 0, velLongBps: 0, ofiScore: 0 },
+    entropyDepth: makeBook(now, 130.99, 131.00, 10, now - 40), // 1-tick 盘口（0.76 bps）
+    entropySrcMs: now - 40,
+    lighterDepth: makeBook(now, 130.99, 131.00, 20),
+    basisEbBps: 0,
+    basisElBps: -8, // 故意注入大幅不利漂移基差，验证成本锚不被基差带着平亏
+    basisElVolBps: 2,
+    entropySpec: ENT_SPEC,
+    lighterSpec: LIGHTER_SPEC,
+    entropyMakerNetFeeBps: -0.09,
+    lighterTakerFeeBps: 0,
+    openPosition: {
+      side: 'buy' as const,
+      qty: 2.2,
+      entryPriceE: 131.00,
+      entryPriceL: 131.00,
+      openedAt,
+      hedgePending: false,
+    },
+    ...overrides,
+  });
+
+  // 1. hedgePending=true 必须拒绝生成减仓报价
+  const pending = evaluateMakerSignal(makeCloseInput(openedAt + 1_000, {
+    openPosition: { side: 'buy', qty: 2.2, entryPriceE: 131.00, entryPriceL: 131.00, openedAt, hedgePending: true },
+  }));
+  assert.equal(pending.sellQuote, null);
+  assert.match(pending.sellRejectReason ?? '', /对冲尚未结算/);
+
+  // 2. 阶段 1（holdRatio = 0）：平仓卖价严格守在成本锚（breakeven=131.00 + target=1.0 bps => >=131.02），不会被 -8 bps basisEL 拉到 130.90 主动平亏
+  const stage1 = evaluateMakerSignal(makeCloseInput(openedAt + 1_000));
+  assert.ok(stage1.sellQuote, '阶段 1 应挂出保盈利减仓卖单');
+  assert.ok(stage1.sellQuote.quotePrice >= 131.02, `阶段 1 减仓价不得低于成本+目标盈利，实得 ${stage1.sellQuote.quotePrice}`);
+
+  // 3. 阶段 2（holdRatio = 0.6）：目标降为精确毛保本，且 1-tick 盘口（0.76 bps < minQuoteOffsetBps 0.9）豁免偏移限制，可合法挂在卖一 131.00
+  const stage2 = evaluateMakerSignal(makeCloseInput(openedAt + 72_000, {
+    binance: { at: openedAt + 72_000, src: openedAt + 71_990, bid: 130.98, ask: 130.99, microB: 130.985, imbB: 0, velShortBps: 0, velLongBps: 0, ofiScore: 0 },
+  }));
+  assert.ok(stage2.sellQuote, '阶段 2 1-tick 盘口减仓应豁免 minQuoteOffsetBps 拦截');
+  assert.equal(stage2.sellQuote.quotePrice, 131.00, '阶段 2 应贴至保本价 131.00 挂一档追平');
+
+  // 4. 阶段 3（holdRatio = 1.9 / 5.0）：允许有限让利（<= maxConcession 1.0 bps，折合 130.99）压至贴盘口追平，且极端超时仍严守让利上限不无底线砸亏
+  const stage3 = evaluateMakerSignal(makeCloseInput(openedAt + 228_000, {
+    entropyDepth: makeBook(openedAt + 228_000, 130.97, 130.98, 10, openedAt + 227_960),
+    binance: { at: openedAt + 228_000, src: openedAt + 227_990, bid: 130.97, ask: 130.98, microB: 130.975, imbB: 0, velShortBps: 0, velLongBps: 0, ofiScore: 0 },
+  }));
+  assert.ok(stage3.sellQuote, '阶段 3 应允许有限让利挂出减仓单');
+  assert.ok(stage3.sellQuote.quotePrice < 131.00 && stage3.sellQuote.quotePrice >= 130.98, `阶段 3 让利应在有界范围内贴盘，实得 ${stage3.sellQuote.quotePrice}`);
+  const stage3Capped = evaluateMakerSignal(makeCloseInput(openedAt + 600_000, {
+    entropyDepth: makeBook(openedAt + 600_000, 130.90, 130.91, 10, openedAt + 599_960),
+    binance: { at: openedAt + 600_000, src: openedAt + 599_990, bid: 130.90, ask: 130.91, microB: 130.905, imbB: 0, velShortBps: 0, velLongBps: 0, ofiScore: 0 },
+  }));
+  assert.ok(stage3Capped.sellQuote && stage3Capped.sellQuote.quotePrice >= 130.98, `阶段 3 极端超时让利须封顶，实得 ${stage3Capped.sellQuote?.quotePrice}`);
+
+  // 5. 减仓毒流放宽与非对称改价防抖
+  const mildMove = { at: 5_000, src: 4_990, bid: 130.99, ask: 131.01, microB: 131.00, imbB: 0, velShortBps: 3.5, velLongBps: 0, ofiScore: 0 };
+  assert.equal(checkToxicCancelForOrder('sell', 131.00, 131.015, mildMove, params, 0.5, { role: 'open', tickBps: 0.76 }).toxic, true);
+  assert.equal(checkToxicCancelForOrder('sell', 131.00, 131.015, mildMove, params, 0.5, { role: 'close', holdRatio: 0.6, tickBps: 0.76 }).toxic, false, '减仓单应对温和急动与微幅公允价抖动放宽容忍');
+  // 减仓卖单：从 131.00 改到 131.03（更被动，2.29 bps < 1.5*2 = 3 bps）不撤；改到 130.97（更激进贴盘，2.29 bps >= 2 bps）立刻改挂
+  const rqParams = { ...params, requoteDriftBps: 2.0, minQuoteLifeMs: 800 };
+  assert.equal(shouldRequote(131.00, 131.03, 1_000, 3_000, rqParams, 3, { bidE: 130.96, askE: 131.00 }, { role: 'close', side: 'sell' }), false);
+  assert.equal(shouldRequote(131.00, 130.97, 1_000, 3_000, rqParams, 3, { bidE: 130.96, askE: 131.00 }, { role: 'close', side: 'sell' }), true);
+});
+
+test('自适应新公式：1-tick 盘口合法贴一档、exitEdgeBps 恒正且高基差波动自动抬升 minEdgeBps', () => {
+  // 1. NVDA 典型 1-tick 盘口（tick=0.763, spreadE=0.839）：minQuoteOffsetBps 必须严格低于 tickBps，避免挂一档自撤
+  const nvda = computeMakerAdaptiveTargets({
+    tickBps: 0.763,
+    spreadEBps: 0.839,
+    spreadLBps: 0.59,
+    binanceVolBps: 0.52,
+    basisElBps: -5.77,
+    basisElVolBps: 2.82,
+    entropyLagMs: 281,
+    netCostBps: -0.086,
+    cycleMs: 1_050,
+  });
+  assert.ok(nvda.minQuoteOffsetBps < 0.763, `NVDA minQuoteOffsetBps 须 < 1 tick (0.763)，实得 ${nvda.minQuoteOffsetBps}`);
+  assert.ok(nvda.exitEdgeBps >= 0.2, `exitEdgeBps 须恒为正，实得 ${nvda.exitEdgeBps}`);
+  assert.ok(nvda.minEdgeBps >= 2.5, `NVDA 高基差抖动下 minEdgeBps 应抬升覆盖风险，实得 ${nvda.minEdgeBps}`);
+
+  // 2. SNDK 极高基差抖动（basisElVolBps=6.11, spreadE=2.9, spreadL=2.03）：minEdgeBps 显著抬升且 exitEdgeBps 不为负
+  const sndk = computeMakerAdaptiveTargets({
+    tickBps: 1.125,
+    spreadEBps: 2.9,
+    spreadLBps: 2.03,
+    binanceVolBps: 1.94,
+    basisElBps: -3.36,
+    basisElVolBps: 6.11,
+    entropyLagMs: 282,
+    netCostBps: -0.086,
+    cycleMs: 1_050,
+  });
+  assert.ok(sndk.minQuoteOffsetBps < 1.125, `SNDK minQuoteOffsetBps 须 < 1 tick (1.125)，实得 ${sndk.minQuoteOffsetBps}`);
+  assert.ok(sndk.minEdgeBps >= 8.0, `SNDK 6.1 bps 基差抖动下 minEdgeBps 应 >= 8 bps 过滤噪声，实得 ${sndk.minEdgeBps}`);
+  assert.ok(sndk.exitEdgeBps >= 0.2, `SNDK 高波动下 exitEdgeBps 不得为负，实得 ${sndk.exitEdgeBps}`);
+
+  // 3. 极高波动下 exitEdgeBps 依然 >= 0.2 且 <= minEdgeBps - 0.5
+  const hiVol = computeMakerAdaptiveTargets({
+    tickBps: 0.5,
+    spreadEBps: 2.0,
+    spreadLBps: 1.0,
+    binanceVolBps: 20,
+    basisElBps: 0,
+    basisElVolBps: 1.0,
+    entropyLagMs: 300,
+    netCostBps: 0,
+    cycleMs: 1_050,
+  });
+  assert.ok(hiVol.exitEdgeBps >= 0.2 && hiVol.exitEdgeBps <= hiVol.minEdgeBps - 0.5);
 });

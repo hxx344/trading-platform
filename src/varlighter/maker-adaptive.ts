@@ -16,7 +16,7 @@ export const MAKER_ADAPTIVE_MIN_SAMPLES = 5;
 
 const SPREAD_HALF_LIFE_MS = 15_000;
 const VOL_HALF_LIFE_MS = 20_000;
-const BASIS_VOL_HALF_LIFE_MS = 60_000;
+const BASIS_VOL_HALF_LIFE_MS = 180_000;
 const LAG_HALF_LIFE_MS = 10_000;
 const DEFAULT_SMOOTH_ALPHA = 0.30;
 
@@ -82,18 +82,25 @@ export function computeMakerAdaptiveTargets(inputs: MakerAdaptiveInputs): MakerA
     : 260;
   const lagFactor = clamp(lagMs / 300, 0.5, 3.0);
   const netCost = Number.isFinite(inputs.netCostBps) ? inputs.netCostBps : 0;
-  const costFloor = Math.max(0, netCost) + 0.4 * sprL;
+  const costFloor = Math.max(0, netCost) + 0.75 * sprL;
+  const highBasisPenalty = elVol > 3.0 ? 0.5 * (elVol - 3.0) : 0;
   const cycleMs = clamp(Number.isFinite(inputs.cycleMs) ? inputs.cycleMs : 1_050, 0, 10_000);
 
-  const minQuoteOffsetBps = clamp(Math.max(1.1 * tick, 0.25 * sprE), 0.3, 8.0);
+  // 允许 1-tick 盘口合法贴一档挂单，避免点差收窄至 1 tick 时被 minQuoteOffsetBps 反复自撤。
+  const minQuoteOffsetBps = clamp(Math.min(0.85 * tick, 0.25 * sprE), 0, 8.0);
   const maxQuoteOffsetBps = clamp(
     Math.max(12, 3.0 * sprE + 2.0 * elVol + 2.0 * vol),
     Math.max(12, minQuoteOffsetBps + 5),
     60,
   );
   const safetySkewBps = clamp(0.45 * vol * Math.sqrt(lagFactor) + 0.35 * elVol + 0.5 * tick, 0.8, 12.0);
-  const minEdgeBps = clamp(costFloor + 0.35 * vol + 0.25 * elVol + 0.3 * tick, 0.5, 15.0);
-  const exitEdgeBps = clamp(Math.min(minEdgeBps - 0.5, 0.2 * costFloor - 0.3 * vol), -5.0, minEdgeBps - 0.5);
+  const minEdgeBps = clamp(costFloor + 0.45 * vol + 0.75 * elVol + highBasisPenalty + 0.5 * tick, 1.5, 25.0);
+  // 减仓初始目标边际恒为正；若持仓久未成交则由持仓时间衰减平滑过渡至保本/有限让利，不再静态输出负值。
+  const exitEdgeBps = clamp(
+    Math.min(minEdgeBps - 0.5, Math.max(0.2, 0.35 * costFloor + 0.15 * tick)),
+    0.2,
+    Math.max(0.2, minEdgeBps - 0.5),
+  );
   const requoteDriftBps = clamp(Math.max(1.5 * tick, 0.45 * sprE, 0.8 * vol, 1.5), 1.5, 12.0);
   const lifeScale = clamp(2.0 / Math.max(0.8, vol), 0.7, 1.8);
   const minQuoteLifeMs = clamp(roundStep(Math.max(cycleMs * 2.0, 2_000) * lifeScale, 50), 1_800, 8_000);
@@ -118,11 +125,11 @@ export function computeMakerAdaptiveTargets(inputs: MakerAdaptiveInputs): MakerA
 }
 
 function enforceAdaptiveInvariants(raw: MakerAdaptiveManagedParams): MakerAdaptiveManagedParams {
-  const minQuoteOffsetBps = clampToRange('minQuoteOffsetBps', clamp(raw.minQuoteOffsetBps, 0.3, 8.0));
+  const minQuoteOffsetBps = clampToRange('minQuoteOffsetBps', clamp(raw.minQuoteOffsetBps, 0, 8.0));
   const maxQuoteOffsetBps = clampToRange('maxQuoteOffsetBps', clamp(raw.maxQuoteOffsetBps, Math.max(12, minQuoteOffsetBps + 5), 60));
   const safetySkewBps = clampToRange('safetySkewBps', clamp(raw.safetySkewBps, 0.8, 12.0));
-  const minEdgeBps = clampToRange('minEdgeBps', clamp(raw.minEdgeBps, 0.5, 15.0));
-  const exitEdgeBps = clampToRange('exitEdgeBps', clamp(raw.exitEdgeBps, -5.0, minEdgeBps - 0.5));
+  const minEdgeBps = clampToRange('minEdgeBps', clamp(raw.minEdgeBps, 1.5, 25.0));
+  const exitEdgeBps = clampToRange('exitEdgeBps', clamp(raw.exitEdgeBps, 0.2, Math.max(0.2, minEdgeBps - 0.5)));
   const requoteDriftBps = clampToRange('requoteDriftBps', clamp(raw.requoteDriftBps, 1.5, 12.0));
   const minQuoteLifeMs = clampToRange('minQuoteLifeMs', clamp(roundStep(raw.minQuoteLifeMs, 50), 1_800, 8_000));
   const toxicMoveBps = clampToRange('toxicMoveBps', clamp(raw.toxicMoveBps, 2.5, 25.0));
@@ -200,7 +207,7 @@ export class MakerAdaptiveTracker {
   private spreadLBps = 1.5;
   private velSqEwma = 1.0;
   private basisElBps = 0;
-  private basisElVolBps = 0.5;
+  private basisElVolBps = 1.0;
   private entropyLagMs: number | null = null;
   private netCostBps = 0;
   private cycleMs = 1_050;

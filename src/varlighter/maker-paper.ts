@@ -10,6 +10,9 @@ import { VarLighterError } from './errors.ts';
 import type { DepthSnapshot } from './feeds.ts';
 import type { TimedTopQuote } from './binance-scalp-feed.ts';
 import {
+  BASIS_FAST_HALF_LIFE_MS,
+  BASIS_STRUCTURAL_HALF_LIFE_MS,
+  BASIS_STRUCTURAL_WARMUP_MS,
   BasisDecompositionTracker,
   BinanceLeadTracker,
   checkToxicCancelForOrder,
@@ -52,6 +55,9 @@ const MAX_PLACE_CONFIRM_WAIT_MS = 800;
 const EMERGENCY_CLOSE_MAX_RETRIES = 5;
 const EMERGENCY_CLOSE_MAX_QUOTE_AGE_MS = 60_000;
 const EMERGENCY_CLOSE_RETRY_COOLDOWN_MS = 1_000;
+const SYMBOL_MUTEX_MIN_DWELL_MS = 5_000;
+const SYMBOL_MUTEX_SWITCH_EDGE_BPS = 1.0;
+const SYMBOL_MUTEX_SCORE_TTL_MS = 2_000;
 
 const dayStart = (time: number): number => Math.floor(time / 86_400_000) * 86_400_000;
 
@@ -342,6 +348,7 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
   const binanceTrackers = new Map<string, BinanceLeadTracker>();
   const entropyBookHistory = new Map<string, MakerBookSample[]>();
   const emergencyLastRetryAt = new Map<string, number>();
+  const openQuoteScoreByPair = new Map<string, { at: number; entropySymbol: string; bestEdgeBps: number }>();
 
   let dbPaused = false;
   let dbError: string | null = null;
@@ -384,10 +391,35 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
   const getBasisTracker = (pairKey: string): BasisDecompositionTracker => {
     let tracker = basisTrackers.get(pairKey);
     if (!tracker) {
-      tracker = new BasisDecompositionTracker(60_000);
+      tracker = new BasisDecompositionTracker(BASIS_FAST_HALF_LIFE_MS, BASIS_STRUCTURAL_HALF_LIFE_MS);
       basisTrackers.set(pairKey, tracker);
     }
     return tracker;
+  };
+
+  const otherPositionForSymbol = (entropySymbol: string, selfPairKey: string): MakerPosition | null => {
+    for (const p of positions.values()) {
+      if (p.entropySymbol === entropySymbol && p.pairKey !== selfPairKey) return p;
+    }
+    return null;
+  };
+
+  const otherOpenOrdersForSymbol = (entropySymbol: string, selfPairKey: string): MakerPaperOrder[] => {
+    const list: MakerPaperOrder[] = [];
+    for (const o of activeOrders.values()) {
+      if (o.role === 'open' && o.entropySymbol === entropySymbol && o.pairKey !== selfPairKey) list.push(o);
+    }
+    return list;
+  };
+
+  const openOwnerForSymbol = (entropySymbol: string): { kind: 'position' | 'order'; pairKey: string } | null => {
+    for (const p of positions.values()) {
+      if (p.entropySymbol === entropySymbol) return { kind: 'position', pairKey: p.pairKey };
+    }
+    for (const o of activeOrders.values()) {
+      if (o.role === 'open' && o.entropySymbol === entropySymbol) return { kind: 'order', pairKey: o.pairKey };
+    }
+    return null;
   };
 
   const getAdaptiveTracker = (pairKey: string): MakerAdaptiveTracker => {
@@ -413,7 +445,7 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
       const spreadEBps = midE > 0 ? ((ctx.entropyDepth.ask - ctx.entropyDepth.bid) / midE) * 10_000 : 0;
       const spreadLBps = midL > 0 ? ((ctx.lighterDepth.ask - ctx.lighterDepth.bid) / midL) * 10_000 : 0;
       const basis = getBasisTracker(ctx.pairKey);
-      const basisElBps = basis.effectiveBasisElBps();
+      const basisElBps = basis.effectiveBasisElBps(5, 30, 0);
       const microB = bFresh ? (ctx.binanceFeature?.microB ?? null) : null;
       const rawBasisElBps = microB && microB > 0 ? ((midE - midL) / microB) * 10_000 : null;
       const lagMs = computeEntropyLagMs(nowMs, ctx.entropyDepth.at, ctx.entropySrcMs, ctx.entropyMedianLagMs, maxAgeMs);
@@ -538,6 +570,14 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
     const oppOrder = activeOrders.get(oppKey);
     if (oppOrder && oppOrder.status !== 'pending_cancel') {
       requestCancel(oppOrder, fillAt, '同标的另一侧已成交，撤单收敛');
+    }
+    // 同 Entropy 标的开仓互斥：任一配对开仓成交瞬间，立即撤销同标的其他场所配对的全部活跃开仓挂单。
+    if (order.role === 'open') {
+      for (const peerOrd of otherOpenOrdersForSymbol(order.entropySymbol, order.pairKey)) {
+        if (peerOrd.status !== 'pending_cancel') {
+          requestCancel(peerOrd, fillAt, '同标的另一配对已成交持仓，撤单去重');
+        }
+      }
     }
 
     const existingPos = positions.get(order.pairKey);
@@ -1071,6 +1111,41 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
     dbError,
   });
 
+  const updateBasisLocal = (
+    pairKey: string,
+    nowMs: number,
+    midE: number | null,
+    midL: number | null,
+    microB: number | null,
+  ): { basisEbBps: number; basisLbBps: number } => {
+    const tracker = getBasisTracker(pairKey);
+    if (microB !== null && microB > 0) {
+      if (midE !== null && midE > 0) tracker.updateEntropy(nowMs, midE, microB);
+      if (midL !== null && midL > 0) tracker.updateLighter(nowMs, midL, microB);
+    }
+    return { basisEbBps: tracker.basisEbBps, basisLbBps: tracker.basisLbBps };
+  };
+
+  let batchPreAdvanced: Set<string> | null = null;
+
+  const preAdvancePair = (ctx: MakerPairMarketContext, nowMs: number): void => {
+    if (ctx.entropyDepth) recordEntropyBook(ctx.entropySymbol, ctx.entropyDepth, ctx.entropyMedianLagMs);
+    const maxAgeMs = config.limits.maxQuoteAgeSec * 1_000;
+    if (ctx.binanceFeature && nowMs - effectiveFreshAt(ctx.binanceFeature.at, ctx.binanceStreamAliveAt, nowMs) <= maxAgeMs) {
+      const midE = ctx.entropyDepth && nowMs - effectiveFreshAt(ctx.entropyDepth.at, ctx.entropyStreamAliveAt, nowMs) <= maxAgeMs
+        ? (ctx.entropyDepth.bid + ctx.entropyDepth.ask) / 2
+        : null;
+      const midL = ctx.lighterDepth && nowMs - effectiveFreshAt(ctx.lighterDepth.at, ctx.lighterStreamAliveAt, nowMs) <= maxAgeMs
+        ? (ctx.lighterDepth.bid + ctx.lighterDepth.ask) / 2
+        : null;
+      updateBasisLocal(ctx.pairKey, nowMs, midE, midL, ctx.binanceFeature.microB);
+    }
+    for (const side of ['buy', 'sell'] as const) {
+      const active = activeOrders.get(orderSlotKey(ctx.pairKey, side));
+      if (active) advanceOrder(active, ctx, nowMs);
+    }
+  };
+
   return {
     config: (): MakerConfig => config,
     runtime: (): MakerPaperRuntimeState => runtime,
@@ -1109,6 +1184,7 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
       for (const [k, m] of snap.pendingMarkouts) pendingMarkouts.set(k, { ...m });
       emergencyLastRetryAt.clear();
       for (const [k, at] of snap.emergencyLastRetryAt) emergencyLastRetryAt.set(k, at);
+      openQuoteScoreByPair.clear();
       orderSeq = snap.orderSeq;
       tradeSeq = snap.tradeSeq;
       eventSeq = snap.eventSeq;
@@ -1131,19 +1207,18 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
     },
 
     updateBasis(pairKey: string, nowMs: number, midE: number | null, midL: number | null, microB: number | null): { basisEbBps: number; basisLbBps: number } {
-      const tracker = getBasisTracker(pairKey);
-      if (microB !== null && microB > 0) {
-        if (midE !== null && midE > 0) tracker.updateEntropy(nowMs, midE, microB);
-        if (midL !== null && midL > 0) tracker.updateLighter(nowMs, midL, microB);
-      }
-      return { basisEbBps: tracker.basisEbBps, basisLbBps: tracker.basisLbBps };
+      return updateBasisLocal(pairKey, nowMs, midE, midL, microB);
     },
 
     basisOf(pairKey: string): { basisEbBps: number; basisLbBps: number; basisElBps: number } {
       const tracker = basisTrackers.get(pairKey);
       return tracker
-        ? { basisEbBps: tracker.basisEbBps, basisLbBps: tracker.basisLbBps, basisElBps: tracker.effectiveBasisElBps() }
+        ? { basisEbBps: tracker.basisEbBps, basisLbBps: tracker.basisLbBps, basisElBps: tracker.effectiveBasisElBps(5, 30, BASIS_STRUCTURAL_WARMUP_MS) }
         : { basisEbBps: 0, basisLbBps: 0, basisElBps: 0 };
+    },
+
+    openOwnerForSymbol(entropySymbol: string): { kind: 'position' | 'order'; pairKey: string } | null {
+      return openOwnerForSymbol(entropySymbol);
     },
 
     adaptiveOf(pairKey: string, nowMs = now(), ctx?: MakerPairMarketContext, forceRefresh = false): MakerAdaptiveSnapshot {
@@ -1157,6 +1232,7 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
       const wasOn = config.on;
       config = next;
       for (const tracker of adaptiveTrackers.values()) tracker.invalidateCache();
+      openQuoteScoreByPair.clear();
       const t = now();
       if (!config.on) {
         cancelAllActive(t, '策略总开关已关闭');
@@ -1211,6 +1287,7 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
       pendingMarkouts.clear();
       ordersById.clear();
       emergencyLastRetryAt.clear();
+      openQuoteScoreByPair.clear();
       runtime = normalizeRuntime(null, t);
       pushEvent(null, `观察模式模拟盘已重置（新会话 ${runtime.sessionId}）`, t);
       stateDirty = true;
@@ -1220,23 +1297,10 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
 
     /** 单步评估与推进单个配对及全部在途延迟任务。 */
     stepPair(ctx: MakerPairMarketContext, nowMs = now()): ReturnType<typeof evaluateMakerSignal> | null {
-      rollDay(nowMs);
-      if (ctx.entropyDepth) recordEntropyBook(ctx.entropySymbol, ctx.entropyDepth, ctx.entropyMedianLagMs);
       const maxAgeMs = config.limits.maxQuoteAgeSec * 1_000;
-      if (ctx.binanceFeature && nowMs - effectiveFreshAt(ctx.binanceFeature.at, ctx.binanceStreamAliveAt, nowMs) <= maxAgeMs) {
-        const midE = ctx.entropyDepth && nowMs - effectiveFreshAt(ctx.entropyDepth.at, ctx.entropyStreamAliveAt, nowMs) <= maxAgeMs
-          ? (ctx.entropyDepth.bid + ctx.entropyDepth.ask) / 2
-          : null;
-        const midL = ctx.lighterDepth && nowMs - effectiveFreshAt(ctx.lighterDepth.at, ctx.lighterStreamAliveAt, nowMs) <= maxAgeMs
-          ? (ctx.lighterDepth.bid + ctx.lighterDepth.ask) / 2
-          : null;
-        this.updateBasis(ctx.pairKey, nowMs, midE, midL, ctx.binanceFeature.microB);
-      }
-
-      // 先推进当前标的上活跃的挂单生命周期（550ms 生效、500ms 撤单、打穿判定）。
-      for (const side of ['buy', 'sell'] as const) {
-        const active = activeOrders.get(orderSlotKey(ctx.pairKey, side));
-        if (active) advanceOrder(active, ctx, nowMs);
+      if (!batchPreAdvanced?.has(ctx.pairKey)) {
+        rollDay(nowMs);
+        preAdvancePair(ctx, nowMs);
       }
 
       const rawPairCfg = config.pairs[ctx.pairKey] ?? DEFAULT_MAKER_PAIR;
@@ -1262,16 +1326,11 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
         }
         const holdSec = (nowMs - pos.openedAt) / 1_000;
         const stopLossHit = hasBooks && pnlBps <= -pairCfg.stopLossBps;
-        const maxHoldHit = holdSec >= pairCfg.maxHoldSec;
-        if (stopLossHit || maxHoldHit) {
-          const reason = stopLossHit ? 'stop_loss' : 'max_hold';
+        const softHoldHit = holdSec >= pairCfg.maxHoldSec;
+        const hardHoldHit = holdSec >= pairCfg.maxHoldSec * 2;
+        if (stopLossHit || softHoldHit) {
           const exitSide: MakerSide = pos.side === 'buy' ? 'sell' : 'buy';
           const activeClose = activeOrders.get(orderSlotKey(ctx.pairKey, exitSide));
-          if (activeClose) {
-            // 等待在途减仓挂单撤单结束（若期间被穿则走正常平仓路径），不与强平并发删仓。
-            requestCancel(activeClose, nowMs, `触发减险平仓（${reason}）`);
-            return null;
-          }
           const emergencyMaxAgeMs = Math.max(EMERGENCY_CLOSE_MAX_QUOTE_AGE_MS, config.limits.maxQuoteAgeSec * 1_000);
           const booksReadyForUnwind = Boolean(
             hasBooks
@@ -1280,28 +1339,60 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
             && nowMs - effectiveFreshAt(ctx.entropyDepth!.at, ctx.entropyStreamAliveAt, nowMs) <= emergencyMaxAgeMs
             && nowMs - effectiveFreshAt(ctx.lighterDepth!.at, ctx.lighterStreamAliveAt, nowMs) <= emergencyMaxAgeMs,
           );
-          if (booksReadyForUnwind && ctx.entropyDepth && ctx.lighterDepth) {
-            pos.closeRetries = 0;
-            emergencyLastRetryAt.delete(pos.id);
-            const exitL2 = exitSide === 'buy' ? ctx.entropyDepth.asks : ctx.entropyDepth.bids;
-            const hedgeL2 = pos.side === 'buy' ? ctx.lighterDepth.asks : ctx.lighterDepth.bids;
-            const exitPxE = vwapByQty(exitL2, pos.qty) ?? (exitSide === 'buy' ? ctx.entropyDepth.ask : ctx.entropyDepth.bid);
-            const exitPxL = vwapByQty(hedgeL2, pos.qty) ?? (pos.side === 'buy' ? ctx.lighterDepth.ask : ctx.lighterDepth.bid);
-            closePositionWithLegs(pos, exitPxE, exitPxL, ctx.entropyTakerFee.grossFeeBps, ctx.entropyTakerFee.netFeeBps, ctx.lighterTakerFeeBps, nowMs, reason);
-            return null;
-          }
-          if (pos.closeRetries < EMERGENCY_CLOSE_MAX_RETRIES) {
-            const lastRetry = emergencyLastRetryAt.get(pos.id);
-            if (lastRetry === undefined || nowMs - lastRetry >= EMERGENCY_CLOSE_RETRY_COOLDOWN_MS) {
-              pos.closeRetries++;
-              emergencyLastRetryAt.set(pos.id, nowMs);
-              stateDirty = true;
-              if (pos.closeRetries >= EMERGENCY_CLOSE_MAX_RETRIES) {
-                const msg = `紧急减险平仓 ${pos.pairKey} 连续 ${EMERGENCY_CLOSE_MAX_RETRIES} 次失败（盘口缺失或超过 ${Math.round(emergencyMaxAgeMs / 1_000)}s），已熔断停发新单待人工核查`;
-                runtime.halt = msg;
-                config = { ...config, on: false };
-                cancelAllActive(nowMs, msg);
-                pushEvent(pos.pairKey, msg, nowMs);
+          const mustForceUnwind = stopLossHit || hardHoldHit;
+          if (!mustForceUnwind) {
+            // 软超时阶段（1x–2x maxHoldSec）：仅当双腿实时吃盘可保本/浮盈时提前落袋；小幅浮亏则继续走让利 ALO 追平，不提前双边吃盘硬砍，也不计入 L084 重试。
+            if (booksReadyForUnwind && ctx.entropyDepth && ctx.lighterDepth) {
+              const exitL2 = exitSide === 'buy' ? ctx.entropyDepth.asks : ctx.entropyDepth.bids;
+              const hedgeL2 = pos.side === 'buy' ? ctx.lighterDepth.asks : ctx.lighterDepth.bids;
+              const exitPxE = vwapByQty(exitL2, pos.qty) ?? (exitSide === 'buy' ? ctx.entropyDepth.ask : ctx.entropyDepth.bid);
+              const exitPxL = vwapByQty(hedgeL2, pos.qty) ?? (pos.side === 'buy' ? ctx.lighterDepth.ask : ctx.lighterDepth.bid);
+              const dirE = pos.side === 'buy' ? 1 : -1;
+              const execGrossUsd = dirE * (exitPxE - pos.entryPriceE) * pos.qty - dirE * (exitPxL - pos.entryPriceL) * pos.qty;
+              const exitNetE = pos.qty * exitPxE * (ctx.entropyTakerFee.netFeeBps / 10_000);
+              const exitFeeL = pos.qty * exitPxL * (ctx.lighterTakerFeeBps / 10_000);
+              const execNetUsd = execGrossUsd - (pos.entryNetFeeUsd + exitNetE + exitFeeL);
+              if (execGrossUsd >= 0 && execNetUsd >= 0) {
+                if (activeClose) {
+                  requestCancel(activeClose, nowMs, '触发减险平仓（max_hold）');
+                  return null;
+                }
+                pos.closeRetries = 0;
+                emergencyLastRetryAt.delete(pos.id);
+                closePositionWithLegs(pos, exitPxE, exitPxL, ctx.entropyTakerFee.grossFeeBps, ctx.entropyTakerFee.netFeeBps, ctx.lighterTakerFeeBps, nowMs, 'max_hold');
+                return null;
+              }
+            }
+          } else {
+            const reason = stopLossHit ? 'stop_loss' : 'max_hold';
+            if (activeClose) {
+              // 等待在途减仓挂单撤单结束（若期间被穿则走正常平仓路径），不与强平并发删仓。
+              requestCancel(activeClose, nowMs, `触发减险平仓（${reason}）`);
+              return null;
+            }
+            if (booksReadyForUnwind && ctx.entropyDepth && ctx.lighterDepth) {
+              pos.closeRetries = 0;
+              emergencyLastRetryAt.delete(pos.id);
+              const exitL2 = exitSide === 'buy' ? ctx.entropyDepth.asks : ctx.entropyDepth.bids;
+              const hedgeL2 = pos.side === 'buy' ? ctx.lighterDepth.asks : ctx.lighterDepth.bids;
+              const exitPxE = vwapByQty(exitL2, pos.qty) ?? (exitSide === 'buy' ? ctx.entropyDepth.ask : ctx.entropyDepth.bid);
+              const exitPxL = vwapByQty(hedgeL2, pos.qty) ?? (pos.side === 'buy' ? ctx.lighterDepth.ask : ctx.lighterDepth.bid);
+              closePositionWithLegs(pos, exitPxE, exitPxL, ctx.entropyTakerFee.grossFeeBps, ctx.entropyTakerFee.netFeeBps, ctx.lighterTakerFeeBps, nowMs, reason);
+              return null;
+            }
+            if (pos.closeRetries < EMERGENCY_CLOSE_MAX_RETRIES) {
+              const lastRetry = emergencyLastRetryAt.get(pos.id);
+              if (lastRetry === undefined || nowMs - lastRetry >= EMERGENCY_CLOSE_RETRY_COOLDOWN_MS) {
+                pos.closeRetries++;
+                emergencyLastRetryAt.set(pos.id, nowMs);
+                stateDirty = true;
+                if (pos.closeRetries >= EMERGENCY_CLOSE_MAX_RETRIES) {
+                  const msg = `紧急减险平仓 ${pos.pairKey} 连续 ${EMERGENCY_CLOSE_MAX_RETRIES} 次失败（盘口缺失或超过 ${Math.round(emergencyMaxAgeMs / 1_000)}s），已熔断停发新单待人工核查`;
+                  runtime.halt = msg;
+                  config = { ...config, on: false };
+                  cancelAllActive(nowMs, msg);
+                  pushEvent(pos.pairKey, msg, nowMs);
+                }
               }
             }
           }
@@ -1309,7 +1400,8 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
       }
 
       const basisTracker = getBasisTracker(ctx.pairKey);
-      const basisElBps = basisTracker.effectiveBasisElBps();
+      const basisElBps = basisTracker.effectiveBasisElBps(5, 30, BASIS_STRUCTURAL_WARMUP_MS);
+      const basisElVolBps = adaptiveSnap.inputs?.basisElVolBps ?? 0;
       const signal = evaluateMakerSignal({
         now: nowMs,
         params: pairCfg,
@@ -1325,15 +1417,26 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
         lighterStreamAliveAt: ctx.lighterStreamAliveAt,
         basisEbBps: basisTracker.basisEbBps,
         basisElBps,
+        basisElVolBps,
         entropySpec: ctx.entropySpec,
         lighterSpec: ctx.lighterSpec,
         entropyMakerNetFeeBps: ctx.entropyMakerFee.netFeeBps,
         lighterTakerFeeBps: ctx.lighterTakerFeeBps,
-        openPosition: pos ? { side: pos.side, qty: pos.qty } : null,
+        openPosition: pos
+          ? {
+              side: pos.side,
+              qty: pos.qty,
+              entryPriceE: pos.entryPriceE,
+              entryPriceL: pos.entryPriceL,
+              openedAt: pos.openedAt,
+              hedgePending: pos.hedgePending,
+            }
+          : null,
       });
 
       // 全球/盘口断流/滞后撤单
       if (signal.globalCancelReason) {
+        openQuoteScoreByPair.delete(ctx.pairKey);
         for (const side of ['buy', 'sell'] as const) {
           const ord = activeOrders.get(orderSlotKey(ctx.pairKey, side));
           if (ord) requestCancel(ord, nowMs, signal.globalCancelReason);
@@ -1341,11 +1444,29 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
         return signal;
       }
 
-      // 毒流撤单（立即触发，不受 minQuoteLifeMs 节流，仅冷却受影响单侧）+ 改价防抖 + 新挂单
+      // 毒流撤单（立即触发，不受 minQuoteLifeMs 节流，仅冷却受影响单侧）+ 改价防抖 + 同标的互斥择优 + 新挂单
       const growthBlocked = config.limits.requireGrowthMode && ctx.entropySpec.growthMode === 'disabled';
       const openNotional = [...positions.values()].reduce((s, p) => s + p.notionalUsd, 0);
       const canOpenBase = config.on && !runtime.halt && !dbPaused && pairCfg.enabled && !growthBlocked
         && positions.size < config.limits.maxOpen && openNotional + pairCfg.notionalUsd <= config.limits.maxNotionalUsd;
+      const otherSymbolPos = otherPositionForSymbol(ctx.entropySymbol, ctx.pairKey);
+      const bestOpenEdgeBps = (() => {
+        if (pos || !canOpenBase) return null;
+        const edges: number[] = [];
+        if (signal.buyQuote && signal.buyQuote.role === 'open' && !sideInCooldown(ctx.pairKey, 'buy', nowMs)) {
+          edges.push(signal.buyQuote.expectedEdgeBps);
+        }
+        if (signal.sellQuote && signal.sellQuote.role === 'open' && !sideInCooldown(ctx.pairKey, 'sell', nowMs)) {
+          edges.push(signal.sellQuote.expectedEdgeBps);
+        }
+        return edges.length ? Math.max(...edges) : null;
+      })();
+      if (bestOpenEdgeBps !== null) {
+        openQuoteScoreByPair.set(ctx.pairKey, { at: nowMs, entropySymbol: ctx.entropySymbol, bestEdgeBps: bestOpenEdgeBps });
+      } else {
+        openQuoteScoreByPair.delete(ctx.pairKey);
+      }
+
       const priceDecimalsE = ctx.entropySpec.priceDecimals ?? 4;
       const midE = ctx.entropyDepth && ctx.entropyDepth.bid > 0 && ctx.entropyDepth.ask >= ctx.entropyDepth.bid
         ? (ctx.entropyDepth.bid + ctx.entropyDepth.ask) / 2
@@ -1353,17 +1474,28 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
       const tickBpsE = midE > 0 ? (hyperliquidTickAt(midE, priceDecimalsE) / midE) * 10_000 : 0;
       const fairBufferBps = computeToxicFairBufferBps(pairCfg, tickBpsE);
       const bookRange = ctx.entropyDepth ? { bidE: ctx.entropyDepth.bid, askE: ctx.entropyDepth.ask } : null;
+      const posHoldRatio = pos && pairCfg.maxHoldSec > 0 ? Math.max(0, (nowMs - pos.openedAt) / (pairCfg.maxHoldSec * 1_000)) : 0;
 
       for (const side of ['buy', 'sell'] as const) {
         const ord = activeOrders.get(orderSlotKey(ctx.pairKey, side));
         const cand = side === 'buy' ? signal.buyQuote : signal.sellQuote;
 
         if (ord) {
+          if (ord.role === 'open' && otherSymbolPos) {
+            requestCancel(ord, nowMs, '同标的已有其他配对持仓，撤单去重');
+            continue;
+          }
           if (signal.predFairE !== null && ctx.binanceFeature) {
-            const toxic = checkToxicCancelForOrder(ord.side, ord.quotePrice, signal.predFairE, ctx.binanceFeature, pairCfg, fairBufferBps);
+            const toxic = checkToxicCancelForOrder(ord.side, ord.quotePrice, signal.predFairE, ctx.binanceFeature, pairCfg, fairBufferBps, {
+              role: ord.role,
+              holdRatio: ord.role === 'close' ? posHoldRatio : 0,
+              tickBps: tickBpsE,
+            });
             if (toxic.toxic) {
               requestCancel(ord, nowMs, toxic.reason ?? '毒流撤单');
-              setSideCooldown(ctx.pairKey, side, nowMs + pairCfg.toxicCooldownMs, nowMs);
+              if (ord.role === 'open') {
+                setSideCooldown(ctx.pairKey, side, nowMs + pairCfg.toxicCooldownMs, nowMs);
+              }
               stateDirty = true;
               continue;
             }
@@ -1379,24 +1511,141 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
             }
             continue;
           }
-          if (ord.status === 'resting' && ord.restingAt !== null && shouldRequote(ord.quotePrice, cand.quotePrice, ord.restingAt, nowMs, pairCfg, priceDecimalsE, bookRange)) {
+          if (ord.status === 'resting' && ord.restingAt !== null && shouldRequote(ord.quotePrice, cand.quotePrice, ord.restingAt, nowMs, pairCfg, priceDecimalsE, bookRange, { role: ord.role, side: ord.side })) {
             requestCancel(ord, nowMs, `目标价偏离触发改挂 (${ord.quotePrice} → ${cand.quotePrice})`);
           }
           continue;
         }
 
-        // 无该方向挂单：减仓挂单不受开仓名额与毒流冷却限制；开仓挂单须满足全部启用、单侧未冷却与风控条件。
+        // 无该方向挂单：减仓挂单不受开仓名额、同标的开仓互斥与毒流冷却限制；开仓挂单须满足全部启用、单侧未冷却与风控条件。
         if (!cand || !signal.predFairE) continue;
         if (cand.role === 'close') {
           if (config.on && !dbPaused && !pos?.hedgePending && !pos?.closingPending) {
             submitOrder(cand, ctx, signal.predFairE, nowMs);
           }
-        } else if (canOpenBase && !pos && !sideInCooldown(ctx.pairKey, side, nowMs)) {
-          submitOrder(cand, ctx, signal.predFairE, nowMs);
+        } else if (canOpenBase && !pos && !otherSymbolPos && !sideInCooldown(ctx.pairKey, side, nowMs)) {
+          const otherOpens = otherOpenOrdersForSymbol(ctx.entropySymbol, ctx.pairKey);
+          if (otherOpens.length > 0) {
+            // 同标的其他配对存在在途开仓单时严禁并发下单；仅当全部已留存满最小驻留期且本配对边际显著更优时发起礼貌让权，待撤清后再挂。
+            const ownerPairKey = otherOpens[0]!.pairKey;
+            const ownerCfg = config.pairs[ownerPairKey] ?? DEFAULT_MAKER_PAIR;
+            const minDwellMs = Math.max(ownerCfg.minQuoteLifeMs, pairCfg.minQuoteLifeMs, SYMBOL_MUTEX_MIN_DWELL_MS);
+            const allRestingDwelt = otherOpens.every(
+              o => o.status === 'resting' && o.restingAt !== null && nowMs - o.restingAt >= minDwellMs,
+            );
+            const ownerScore = openQuoteScoreByPair.get(ownerPairKey);
+            const ownerEdge = ownerScore && nowMs - ownerScore.at <= SYMBOL_MUTEX_SCORE_TTL_MS ? ownerScore.bestEdgeBps : null;
+            if (allRestingDwelt && bestOpenEdgeBps !== null && ownerEdge !== null && bestOpenEdgeBps >= ownerEdge + SYMBOL_MUTEX_SWITCH_EDGE_BPS) {
+              for (const peerOrd of otherOpens) {
+                requestCancel(peerOrd, nowMs, '同标的另一配对边际显著更优，让出开仓权');
+              }
+            }
+            continue;
+          }
+          // 无同标的活跃开仓单时，若近 2s 内同标的另一竞对边际更优则礼让，避免顺序偏置。
+          let yieldToPeer = false;
+          if (bestOpenEdgeBps !== null) {
+            for (const [peerKey, score] of openQuoteScoreByPair) {
+              if (peerKey === ctx.pairKey || score.entropySymbol !== ctx.entropySymbol) continue;
+              if (!config.pairs[peerKey]?.enabled || positions.has(peerKey)) continue;
+              if (nowMs - score.at > SYMBOL_MUTEX_SCORE_TTL_MS) continue;
+              if (score.bestEdgeBps > bestOpenEdgeBps + 0.05 || (Math.abs(score.bestEdgeBps - bestOpenEdgeBps) <= 0.05 && peerKey < ctx.pairKey)) {
+                yieldToPeer = true;
+                break;
+              }
+            }
+          }
+          if (!yieldToPeer) {
+            submitOrder(cand, ctx, signal.predFairE, nowMs);
+          }
         }
       }
 
       return signal;
+    },
+
+    /** 批量推进多个配对：先统一推进全部配对的盘口、基差与在途订单（确保已到期撤单或同拍成交即时收敛），再按预期开仓边际择优排序并推进。 */
+    stepPairs(ctxs: readonly MakerPairMarketContext[], nowMs = now()): void {
+      if (ctxs.length === 0) return;
+      if (ctxs.length === 1) {
+        this.stepPair(ctxs[0]!, nowMs);
+        return;
+      }
+      rollDay(nowMs);
+      const advanced = new Set<string>();
+      for (const ctx of ctxs) {
+        preAdvancePair(ctx, nowMs);
+        advanced.add(ctx.pairKey);
+      }
+      const countsBySym = new Map<string, number>();
+      for (const ctx of ctxs) {
+        countsBySym.set(ctx.entropySymbol, (countsBySym.get(ctx.entropySymbol) ?? 0) + 1);
+      }
+      const scoreByPair = new Map<string, number>();
+      const maxAgeMs = config.limits.maxQuoteAgeSec * 1_000;
+      const openNotional = [...positions.values()].reduce((s, p) => s + p.notionalUsd, 0);
+      for (const ctx of ctxs) {
+        if ((countsBySym.get(ctx.entropySymbol) ?? 0) < 2) continue;
+        const rawPairCfg = config.pairs[ctx.pairKey] ?? DEFAULT_MAKER_PAIR;
+        const growthBlocked = config.limits.requireGrowthMode && ctx.entropySpec.growthMode === 'disabled';
+        if (
+          positions.has(ctx.pairKey)
+          || !config.on || runtime.halt || dbPaused || !rawPairCfg.enabled
+          || growthBlocked || positions.size >= config.limits.maxOpen || openNotional + rawPairCfg.notionalUsd > config.limits.maxNotionalUsd
+        ) {
+          openQuoteScoreByPair.delete(ctx.pairKey);
+          continue;
+        }
+        const adaptiveSnap = getAdaptiveTracker(ctx.pairKey).resolve(rawPairCfg, nowMs);
+        const basisTracker = getBasisTracker(ctx.pairKey);
+        const preview = evaluateMakerSignal({
+          now: nowMs,
+          params: adaptiveSnap.effective,
+          maxQuoteAgeMs: maxAgeMs,
+          maxEntropyLagMs: config.limits.maxEntropyLagMs,
+          binance: ctx.binanceFeature,
+          binanceStreamAliveAt: ctx.binanceStreamAliveAt,
+          entropyDepth: ctx.entropyDepth,
+          entropySrcMs: ctx.entropySrcMs,
+          entropyMedianLagMs: ctx.entropyMedianLagMs,
+          entropyStreamAliveAt: ctx.entropyStreamAliveAt,
+          lighterDepth: ctx.lighterDepth,
+          lighterStreamAliveAt: ctx.lighterStreamAliveAt,
+          basisEbBps: basisTracker.basisEbBps,
+          basisElBps: basisTracker.effectiveBasisElBps(5, 30, BASIS_STRUCTURAL_WARMUP_MS),
+          basisElVolBps: adaptiveSnap.inputs?.basisElVolBps ?? 0,
+          entropySpec: ctx.entropySpec,
+          lighterSpec: ctx.lighterSpec,
+          entropyMakerNetFeeBps: ctx.entropyMakerFee.netFeeBps,
+          lighterTakerFeeBps: ctx.lighterTakerFeeBps,
+          openPosition: null,
+        });
+        const edges: number[] = [];
+        if (preview.buyQuote && !sideInCooldown(ctx.pairKey, 'buy', nowMs)) edges.push(preview.buyQuote.expectedEdgeBps);
+        if (preview.sellQuote && !sideInCooldown(ctx.pairKey, 'sell', nowMs)) edges.push(preview.sellQuote.expectedEdgeBps);
+        if (edges.length > 0) {
+          const best = Math.max(...edges);
+          scoreByPair.set(ctx.pairKey, best);
+          openQuoteScoreByPair.set(ctx.pairKey, { at: nowMs, entropySymbol: ctx.entropySymbol, bestEdgeBps: best });
+        } else {
+          openQuoteScoreByPair.delete(ctx.pairKey);
+        }
+      }
+      const ordered = [...ctxs].sort((a, b) => {
+        if (a.entropySymbol !== b.entropySymbol) return 0;
+        const sa = scoreByPair.get(a.pairKey) ?? -Infinity;
+        const sb = scoreByPair.get(b.pairKey) ?? -Infinity;
+        if (Math.abs(sb - sa) > 0.05) return sb - sa;
+        return a.pairKey < b.pairKey ? -1 : a.pairKey > b.pairKey ? 1 : 0;
+      });
+      batchPreAdvanced = advanced;
+      try {
+        for (const ctx of ordered) {
+          this.stepPair(ctx, nowMs);
+        }
+      } finally {
+        batchPreAdvanced = null;
+      }
     },
 
     /** 定时推进全部延迟中的挂单、对冲队列与 Markout 采样。 */

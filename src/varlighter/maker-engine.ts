@@ -570,17 +570,22 @@ export function createMakerEngine(options: MakerEngineOptions) {
     timerHandle.unref?.();
   }
 
-  function tick(nowMs = now()): void {
-    if (closed) return;
-    stepTimersNow(nowMs);
-    const snap = feeSnapshot();
-    for (const entry of candidateList) {
+  function stepActiveEntries(entries: readonly CandidateEntry[], nowMs: number, snap: StoredEntropyFeeSnapshot | null): void {
+    const ctxs: MakerPairMarketContext[] = [];
+    for (const entry of entries) {
       if (!isPairActiveForTick(entry.pairKey)) continue;
       if (!options.isDepthSubscribed(entry.hedgeVenue, entry.hedgeSpec.id) || !options.isDepthSubscribed('entropy', entry.entropySpec.id)) {
         continue;
       }
-      sim.stepPair(contextOf(entry, nowMs, snap), nowMs);
+      ctxs.push(contextOf(entry, nowMs, snap));
     }
+    if (ctxs.length > 0) sim.stepPairs(ctxs, nowMs);
+  }
+
+  function tick(nowMs = now()): void {
+    if (closed) return;
+    stepTimersNow(nowMs);
+    stepActiveEntries(candidateList, nowMs, feeSnapshot());
     flush(false);
   }
 
@@ -659,14 +664,25 @@ export function createMakerEngine(options: MakerEngineOptions) {
             lighterStreamAliveAt: ctx.lighterStreamAliveAt,
             basisEbBps: basis.basisEbBps,
             basisElBps: basis.basisElBps,
+            basisElVolBps: adaptive.inputs?.basisElVolBps ?? 0,
             entropySpec: ctx.entropySpec,
             lighterSpec: ctx.lighterSpec,
             entropyMakerNetFeeBps: ctx.entropyMakerFee.netFeeBps,
             lighterTakerFeeBps: ctx.lighterTakerFeeBps,
-            openPosition: heldPos ? { side: heldPos.side, qty: heldPos.qty } : null,
+            openPosition: heldPos
+              ? {
+                  side: heldPos.side,
+                  qty: heldPos.qty,
+                  entryPriceE: heldPos.entryPriceE,
+                  entryPriceL: heldPos.entryPriceL,
+                  openedAt: heldPos.openedAt,
+                  hedgePending: heldPos.hedgePending,
+                }
+              : null,
           })
         : null;
 
+      const symbolOwner = !heldPos && pCfg.enabled ? sim.openOwnerForSymbol(entry.entropySymbol) : null;
       let blocker: string | null = null;
       if (growthBlocked) blocker = 'Growth Mode 未开启';
       else if (!entry.binanceMatch) blocker = 'Binance 无对应参考合约';
@@ -675,6 +691,8 @@ export function createMakerEngine(options: MakerEngineOptions) {
       else if (evalRes?.globalCancelReason) blocker = evalRes.globalCancelReason;
       else if ((pCfg.enabled || Boolean(heldPos)) && options.streamsRunning() && (!ctx.binanceFeature || !ctx.entropyDepth || !ctx.lighterDepth)) {
         blocker = !ctx.binanceFeature ? 'Binance 领先流未就绪或过期' : !ctx.entropyDepth ? 'Entropy 深度未就绪' : 'Lighter 深度未就绪';
+      } else if (symbolOwner && symbolOwner.pairKey !== entry.pairKey) {
+        blocker = `同标的开仓已由 ${symbolOwner.pairKey} 占用`;
       }
 
       const hedgeQtyL = hedgeMid && hedgeMid > 0 ? pCfg.notionalUsd / hedgeMid : 0;
@@ -1035,14 +1053,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
       sim.onBinanceQuote(binanceSymbol, top);
       const entries = candidatesByBinance.get(binanceSymbol);
       if (!entries?.length) return;
-      const snap = feeSnapshot();
-      for (const entry of entries) {
-        if (!isPairActiveForTick(entry.pairKey)) continue;
-        if (!options.isDepthSubscribed(entry.hedgeVenue, entry.hedgeSpec.id) || !options.isDepthSubscribed('entropy', entry.entropySpec.id)) {
-          continue;
-        }
-        sim.stepPair(contextOf(entry, nowMs, snap), nowMs);
-      }
+      stepActiveEntries(entries, nowMs, feeSnapshot());
     },
     onVenueDepth(venue: LiveVenue, marketId: number, depth: DepthSnapshot, medianLagMs: number | null): void {
       if (closed || !options.streamsRunning()) return;
@@ -1052,15 +1063,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
       }
       const entries = candidatesByVenueMarket.get(`${venue}:${marketId}`);
       if (!entries?.length) return;
-      const t = now();
-      const snap = feeSnapshot();
-      for (const entry of entries) {
-        if (!isPairActiveForTick(entry.pairKey)) continue;
-        if (!options.isDepthSubscribed(entry.hedgeVenue, entry.hedgeSpec.id) || !options.isDepthSubscribed('entropy', entry.entropySpec.id)) {
-          continue;
-        }
-        sim.stepPair(contextOf(entry, t, snap), t);
-      }
+      stepActiveEntries(entries, now(), feeSnapshot());
     },
     tick,
     flush,

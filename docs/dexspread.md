@@ -2722,6 +2722,26 @@ DEX 页面发送策略设置、配对策略切换、双腿实盘与单边剥头�
    - `checkFillOnBook` 引入 `seenSameSideAtPx` 追踪（仅当实盘同侧曾到达/优于挂价后再被扫穿才判 `levelEatenThrough` 成交，防止点差内侧虚拟挂单首 tick 误成），并将队列消耗边界由严格 `>` 修正为 `>=`（`queueAheadSz === 0` 需先触价 `touched`）。
 - **回滚说明**：降级回 `v0.220.0` 时，旧版 `loadMakerConfig` 严格校验未知键，若某配对在 `v0.221.0` 开启并保存了 `adaptive` 字段，旧版会安全将该配对重置为 `DEFAULT_MAKER_PAIR`（`enabled: false`，停发新单，不损坏数据库）；本版已同步补齐 `readMakerPairParamsSafe` 过滤已知键，保障后续升级/回滚平滑兼容。
 
+### 66.10 预测挂单亏损根因修复：慢窗结构基差、持仓成本锚定平仓、自适应 1-tick 修正与同标的互斥（R2，回滚版本 `v0.224.1`）
+
+针对线上观察盘实测（会话 `mk-214bebc8-c62`，6 个美股自适应配对 134 笔已平仓、胜率 30.6%、毛损 `-$9.48` 约 `-2.36 bps`/笔，而 Markout 与 Lighter 对冲滑点均近零；根因集中在 60s 短窗 `basisEL` 把均值回归噪声当补贴放进 57% 负优势开仓、平仓不看持仓成本且自适应 `exitEdgeBps` 转负导致 59% 的 `reduce_alo` 主动平亏、1-tick 盘口 `minQuoteOffsetBps = max(1.1*tick, ...)` 误拦截导致 52% 持仓拖入 `max_hold` 双边吃盘，以及同标的 `lighter`/`rh` 并发双开），落地 4 项修复（不改 SQLite 结构、不改 `config.json` 与凭据鉴权、不改前端构建与部署脚本；风险等级 **R2**，回滚基线 **`v0.224.1`**，`fcc191bb`）：
+
+1. **双时间尺度结构基差 + 开仓非对称收缩（[maker-signal.ts](../src/varlighter/maker-signal.ts)、[maker-paper.ts](../src/varlighter/maker-paper.ts)）**：
+   - `BasisDecompositionTracker` 拆分两条半衰期通道：快窗 `BASIS_FAST_HALF_LIFE_MS = 60_000` 专供 `predFairE` 短期盘口对齐；慢窗 `BASIS_STRUCTURAL_HALF_LIFE_MS = 1_800_000`（冷启动有效半衰期随运行时间线性平滑展开 `max(5_000, min(elapsed, 1_800_000))`，`effectiveBasisElBps(5, 30, 300_000)` 预热满 5 分钟前随 `min(1, span / 300_000)` 渐进生效）专供跨所结构基差核算。
+   - 开仓报价非对称处理 `basisEL`：**惩罚侧（去除幽灵边际）100% 扣足**；**补贴侧先扣 `1.5 * basisElVolBps` 噪声折扣并封顶 `15 bps`**，避免把未确认的短期偏离当免费补贴去开亏损仓。
+2. **持仓成本锚定平仓 + 减仓通道防饥饿 + 软/硬双阶段超时（[maker-signal.ts](../src/varlighter/maker-signal.ts)、[maker-paper.ts](../src/varlighter/maker-paper.ts)）**：
+   - `evaluateMakerSignal` 的 `openPosition` 扩展可选 `entryPriceE`、`entryPriceL`、`openedAt`、`hedgePending`（旧调用方缺省时兼容退回原逻辑）；`hedgePending === true` 对冲未落账前拒绝生成减仓报价。
+   - 减仓改按精确数量中性保本锚 `breakevenExitE = vwapHedgeL + (entryPriceE - entryPriceL)` 与三阶段持仓衰减目标定价：`holdRatio < 0.5` 目标由 `max(exitEdgeBps, roundTripCostFloor)` 线性降至保本；`0.5–1.0` 守在毛保本贴盘；`>= 1.0` 允许线性让利至有界上限 `min(3.0, max(1.0, 0.5 * spreadEBps))`，绝不被短期 `basisEL` 带着平亏。
+   - 减仓挂单豁免 `minQuoteOffsetBps` 拦截、按持仓时长收窄 `safetySkewBps`（`0.7x / 0.35x / 0x`）、放宽毒流急动阈值（`1.5x`）且毒流撤单不写单边冷却、改挂防抖非对称（向被动方向挪远阈值放大 `1.5x`，向主动贴盘挪近照常灵敏响应）。
+   - `maxHoldSec` 改为软/硬双阶段：`1x–2x maxHoldSec` 仅在双边吃盘实时 `execGrossUsd >= 0 && execNetUsd >= 0` 时提前落袋（小幅浮亏继续留给让利 ALO 追平且不消耗 L084 `closeRetries`）；触及 `stopLossBps` 或 `>= 2x maxHoldSec` 硬上限仍走原 L084 无条件减险强平。
+3. **自适应 1-tick 修正、恒正 `exitEdgeBps` 与高基差波动门槛抬升（[maker-adaptive.ts](../src/varlighter/maker-adaptive.ts)）**：
+   - `minQuoteOffsetBps` 改为 `clamp(min(0.85 * tickBps, 0.25 * spreadEBps), 0, 8.0)`，彻底消除 1-tick 美股盘口贴一档自撤。
+   - `minEdgeBps` 纳入基差抖动与超高抖动惩罚 `clamp(costFloor + 0.45*vol + 0.75*elVol + (elVol > 3 ? 0.5*(elVol-3) : 0) + 0.5*tick, 1.5, 25.0)`（`BASIS_VOL_HALF_LIFE_MS = 180_000`、`costFloor = max(0, netCost) + 0.75 * spreadLBps`），将高噪标的门槛自然抬高过滤噪声单。
+   - `exitEdgeBps` 下限由 `-5.0` 抬正至 `0.2 bps`（强制满足 `0.2 <= exitEdgeBps <= minEdgeBps - 0.5`），杜绝自适应生成负平仓目标。
+4. **同 `entropySymbol` 跨对冲场所开仓互斥（[maker-paper.ts](../src/varlighter/maker-paper.ts)、[maker-engine.ts](../src/varlighter/maker-engine.ts)）**：
+   - 同一 Entropy 标的（如 `lighter:NVDA|entropy:NVDA` 与 `rh:NVDA|entropy:NVDA`）任意时刻只允许一个配对持仓或挂开仓单；`stepPairs()` 先统一推进全批盘口、基差与在途订单生命周期（确保到期撤单或同拍成交先收敛），再按预期开仓边际择优排序推进；已建仓立即撤销同标的竞对在途开仓单；在途切权需满足 `>= 5s` 驻留期且边际领先 `>= 1.0 bps`，并严禁在 `pending_cancel` 撤单在途期间并发补单；`maker-engine.ts` `view()` 在 `candidates[].blocker` 中透出占用配对提示。
+- **失败时的表现与回滚**：观察模式无真实下单与库迁移；异常配置仍由既有范围校验拦截；需回退时直接切回 **`v0.224.1`（`fcc191bb`）** 即可无损恢复原报价与自适应口径。
+
 ## 67. 薄边际连续净库存滚动套利、XYZ 独立子账户与跨所保证金守卫（R3，已验收，回滚版本 v0.221.0）
 
 基于对 Atoma RWA 实盘（5 个月 3,382 小时链上净值 + Hyperliquid 主/子账户全量成交与 Lighter 对照分析）的复盘，将「低成本跨所 RWA 薄边际均值回归（阶段 1）」与「连续净库存滚动、`xyz` 独立 Hyperliquid 子账户隔离、跨所保证金率自动减仓 Guardian（阶段 2）」整体纳入 `dexspread` 自适应套利体系。

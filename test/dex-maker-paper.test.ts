@@ -1241,3 +1241,161 @@ test('陈旧盘口（超过 maxQuoteAgeSec）在 view() 与 stepPair() 中均不
     store.close();
   }
 }));
+
+test('软/硬双阶段 maxHoldSec：1x 浮亏不硬砍留给让利 ALO，1x 浮盈止盈，2x 硬上限严格强平', () => {
+  for (const outcome of ['recover_profit', 'hard_timeout'] as const) {
+    let clock = 1_100_000;
+    const trades: MakerTradeRecord[] = [];
+    const sim = createMakerPaperSimulator({ now: () => clock, onTradeClosed: t => trades.push({ ...t }) });
+    sim.updateConfig({
+      on: true,
+      paper: { strictness: 'optimistic', simPlaceLatencyMs: 0, simCancelLatencyMs: 500, simFillNotifyMs: 100, simHedgeLatencyMs: 100 },
+      pairs: {
+        [PAIR]: {
+          ...DEFAULT_MAKER_PAIR,
+          enabled: true,
+          minEdgeBps: 0.5,
+          exitEdgeBps: 0.5,
+          maxHoldSec: 60,
+          stopLossBps: 30,
+          minQuoteLifeMs: 500,
+          toxicMoveBps: 100,
+        },
+      },
+    });
+
+    // 1. 开多仓并结算（entryE = 182.00, entryL = 182.06）
+    sim.stepPair(makeCtx(clock, { bidE: 182.00, askE: 182.10, bidL: 182.06, askL: 182.10, microB: 182.05 }), clock);
+    const buyOrd = sim.activeOrders().find(o => o.side === 'buy')!;
+    assert.ok(buyOrd);
+    clock += 100;
+    sim.stepPair(makeCtx(clock, { bidE: 182.00, askE: 182.10, bidL: 182.06, askL: 182.10, microB: 182.05 }), clock);
+    clock += 100;
+    sim.stepPair(makeCtx(clock, { bidE: buyOrd.quotePrice - 0.05, askE: buyOrd.quotePrice - 0.01, bidL: 182.06, askL: 182.10, microB: 182.05 }), clock);
+    clock += 250;
+    sim.tickTimers(clock, () => makeCtx(clock, { bidE: 182.00, askE: 182.10, bidL: 182.06, askL: 182.10, microB: 182.05 }));
+    const pos = sim.activePositions()[0]!;
+    assert.equal(pos.hedgePending, false);
+    const openedAt = pos.openedAt;
+
+    // 2. 推进至 1.1x maxHoldSec (66s)，当前双边吃盘小幅浮亏（bidE=181.94, askL=182.10 => 亏约 5 bps，未触 30 bps stop_loss）
+    // 软超时不得硬砍双边吃盘，不得累加 closeRetries，且应继续挂出让利 ALO 减仓卖单
+    clock = openedAt + 66_000;
+    const losingSoftCtx = makeCtx(clock, { bidE: 181.94, askE: 182.04, bidL: 182.05, askL: 182.10, microB: 182.00 });
+    sim.stepPair(losingSoftCtx, clock);
+    assert.equal(trades.length, 0, '软超时小幅浮亏不得提前双边吃盘硬砍');
+    assert.equal(sim.activePositions().length, 1);
+    assert.equal(sim.activePositions()[0]!.closeRetries, 0, '软超时跳过强平不得耗尽 L084 closeRetries');
+    const closeOrd = sim.activeOrders().find(o => o.role === 'close' && o.side === 'sell');
+    assert.ok(closeOrd, '软超时阶段应持续挂出让利减仓卖单');
+    // 推进 100ms 令减仓卖单确认落盘进入 resting（srcE >= placeEffectiveAt）
+    clock += 100;
+    sim.stepPair(makeCtx(clock, { bidE: 181.94, askE: 182.04, bidL: 182.05, askL: 182.10, microB: 182.00 }), clock);
+    assert.equal(closeOrd.status, 'resting');
+
+    if (outcome === 'recover_profit') {
+      // 3a. 推进至 1.3x maxHoldSec (78s)，Entropy 盘口仍在减仓卖单价下方（不触发 ALO 扫穿），但 Lighter 卖盘大幅回落使双边吃盘净浮盈：先撤在途减仓单，撤清后以盈利 max_hold 落袋
+      clock = openedAt + 78_000;
+      const bidE = Number((closeOrd.quotePrice - 0.08).toFixed(2));
+      const askE = Number((closeOrd.quotePrice - 0.02).toFixed(2));
+      const askL = Number((bidE - 0.04).toFixed(2));
+      const bidL = Number((askL - 0.04).toFixed(2));
+      const profitCtx = makeCtx(clock, { bidE, askE, bidL, askL, microB: (bidE + askE) / 2 });
+      sim.stepPair(profitCtx, clock);
+      assert.equal(closeOrd.status, 'pending_cancel');
+      assert.equal(trades.length, 0);
+      clock += 500;
+      sim.stepPair(makeCtx(clock, { bidE, askE, bidL, askL, microB: (bidE + askE) / 2 }), clock);
+      assert.equal(trades.length, 1);
+      assert.equal(trades[0]!.reason, 'max_hold');
+      assert.ok(trades[0]!.grossUsd >= 0 && trades[0]!.netUsd >= 0, '软超时提前落袋必须为盈利/保本');
+    } else {
+      // 3b. 持续浮亏推进至 2x maxHoldSec (120s) 硬上限：先撤在途减仓单，500ms 撤清后无条件触发 max_hold 强平
+      clock = openedAt + 120_500;
+      sim.stepPair(makeCtx(clock, { bidE: 181.94, askE: 182.04, bidL: 182.05, askL: 182.10, microB: 182.00 }), clock);
+      assert.equal(closeOrd.status, 'pending_cancel');
+      clock += 500;
+      sim.stepPair(makeCtx(clock, { bidE: 181.94, askE: 182.04, bidL: 182.05, askL: 182.10, microB: 182.00 }), clock);
+      assert.equal(trades.length, 1);
+      assert.equal(trades[0]!.reason, 'max_hold');
+      assert.equal(sim.activePositions().length, 0);
+    }
+  }
+});
+
+test('同 entropySymbol 跨场所开仓互斥：同批择优、滞回防互踢、撤清前禁并发与持仓硬锁', () => {
+  const PAIR_L = 'lighter:NVDA|entropy:NVDA';
+  const PAIR_R = 'rh:NVDA|entropy:NVDA';
+  let clock = 1_200_000;
+  const sim = createMakerPaperSimulator({ now: () => clock });
+  sim.updateConfig({
+    on: true,
+    limits: { maxOpen: 2 },
+    paper: { strictness: 'optimistic', simPlaceLatencyMs: 0, simCancelLatencyMs: 500, simFillNotifyMs: 100, simHedgeLatencyMs: 100 },
+    pairs: {
+      [PAIR_L]: { ...DEFAULT_MAKER_PAIR, enabled: true, minEdgeBps: 1.0, minQuoteLifeMs: 800, requoteDriftBps: 30, toxicMoveBps: 100 },
+      [PAIR_R]: { ...DEFAULT_MAKER_PAIR, enabled: true, minEdgeBps: 1.0, minQuoteLifeMs: 800, requoteDriftBps: 30, toxicMoveBps: 100 },
+    },
+  });
+
+  const makePairCtx = (pairKey: string, hedgeVenue: 'lighter' | 'rh', bidL: number, askL: number, bidE = 182.00, askE = 182.10, microB = 182.05): MakerPairMarketContext => ({
+    ...makeCtx(clock, { bidE, askE, bidL, askL, microB }),
+    pairKey,
+    hedgeVenue,
+    lighterSpec: { ...LIGHTER_SPEC, venue: hedgeVenue },
+  });
+
+  // 1. 同批推进：RH 买盘更高（182.22 vs Lighter 182.14，边际高出 ~4.4 bps），应仅由 RH 挂出开仓单，Lighter 不并发挂单
+  const rhBetter = () => [
+    makePairCtx(PAIR_L, 'lighter', 182.14, 182.18),
+    makePairCtx(PAIR_R, 'rh', 182.22, 182.26),
+  ];
+  sim.stepPairs(rhBetter(), clock);
+  assert.ok(sim.activeOrders().length > 0 && sim.activeOrders().every(o => o.pairKey === PAIR_R), '首拍同标的只允许边际更优的 RH 挂开仓单');
+  assert.equal(sim.openOwnerForSymbol('NVDA')?.pairKey, PAIR_R);
+
+  // 2. 留存不足 5s（仅过 2s），即便 Lighter 反超 3 bps 也不得互踢
+  clock += 2_000;
+  const lighterMuchBetter = () => [
+    makePairCtx(PAIR_L, 'lighter', 182.30, 182.34),
+    makePairCtx(PAIR_R, 'rh', 182.14, 182.18),
+  ];
+  sim.stepPairs(lighterMuchBetter(), clock);
+  assert.ok(sim.activeOrders().every(o => o.pairKey === PAIR_R && o.status === 'resting'), '未满 5s 驻留期不得踢掉原开仓配对');
+
+  // 3. 满 5s 驻留期但 Lighter 仅微弱领先 0.3 bps（< 1.0 bps 滞回门槛），仍不得互踢
+  clock += 4_000;
+  const lighterSlightlyBetter = () => [
+    makePairCtx(PAIR_L, 'lighter', 182.15, 182.19),
+    makePairCtx(PAIR_R, 'rh', 182.145, 182.185),
+  ];
+  sim.stepPairs(lighterSlightlyBetter(), clock);
+  assert.ok(sim.activeOrders().every(o => o.pairKey === PAIR_R && o.status === 'resting'), '边际领先不足 1 bps 不得互踢');
+
+  // 4. 满 5s 且 Lighter 边际领先 >= 1.0 bps：向 RH 发撤单，但在 500ms 撤单在途期间 Lighter 仍严禁并发下单！
+  clock += 500;
+  sim.stepPairs(lighterMuchBetter(), clock);
+  assert.ok(sim.activeOrders().every(o => o.pairKey === PAIR_R && o.status === 'pending_cancel'), '切权须先撤旧配对挂单且撤清前禁止新配对并发下单');
+
+  // 5. 500ms 撤单落地后，Lighter 正式接管开仓权
+  clock += 500;
+  sim.stepPairs(lighterMuchBetter(), clock);
+  assert.ok(sim.activeOrders().length > 0 && sim.activeOrders().every(o => o.pairKey === PAIR_L), '旧单撤清后 Lighter 应接管开仓权');
+  assert.equal(sim.openOwnerForSymbol('NVDA')?.pairKey, PAIR_L);
+
+  // 6. Lighter 买单先落盘进入 resting，再被打穿成交建仓：同标的进入持仓硬锁，RH 无论边际多高均不得挂开仓单
+  const lBuy = sim.activeOrders().find(o => o.pairKey === PAIR_L && o.side === 'buy')!;
+  assert.ok(lBuy);
+  clock += 100;
+  sim.stepPairs(lighterMuchBetter(), clock);
+  assert.equal(lBuy.status, 'resting');
+  clock += 100;
+  sim.stepPairs([
+    makePairCtx(PAIR_L, 'lighter', 182.30, 182.34, lBuy.quotePrice - 0.05, lBuy.quotePrice - 0.01),
+    makePairCtx(PAIR_R, 'rh', 182.50, 182.54, lBuy.quotePrice - 0.05, lBuy.quotePrice - 0.01),
+  ], clock);
+  assert.equal(sim.activePositions().length, 1);
+  assert.equal(sim.activePositions()[0]!.pairKey, PAIR_L);
+  assert.equal(sim.activeOrders().filter(o => o.pairKey === PAIR_R && o.role === 'open').length, 0, '同标的持仓期间另一配对严禁开仓');
+  assert.deepEqual(sim.openOwnerForSymbol('NVDA'), { kind: 'position', pairKey: PAIR_L });
+});

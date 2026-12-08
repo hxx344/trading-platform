@@ -14,12 +14,13 @@ import { add, cmp, floorToStep, fromUnits, isZero, min, mul, sub, units } from '
 import { hexOf, isAddress, lower, quantity, selector, toQuantity, type Hex } from '../mev/codec.ts';
 import { RpcError, type FetchLike, type RpcClient } from '../mev/rpc.ts';
 import type { TradeRequestRejectionCode } from '../trade-request.ts';
-import { ABI_SELECTORS, decodeAddress, decodeMorphoMarket, decodeUint256, encodeBytes32, encodeCall, encodeUint256, scaleBigInt } from './abi.ts';
+import { ABI_SELECTORS, decodeAddress, decodeUint256, encodeCall, encodeUint256, scaleBigInt } from './abi.ts';
 import { APYX_CONTRACTS, APYX_DECIMALS, APYX_HEDGE_SYMBOL, APYX_REFERENCE, ETH_MAINNET_CHAIN_ID, MAX_RPC_HEAD_JUMP_BLOCKS, MORPHO_CORE_MARKETS, isFlashLoopRecoveryAction, vaultHeadIsCurrent } from './contracts.ts';
 import { anchorStrcRef, computeConservativeAnchor, hedgeAccountKey, idleAutoResumeView, priceAtOffsetBps } from './exec-types.ts';
 import { computeSafeCloseShortCap, type ApyxL205Coordinator, type ApyxL205ParticipantLedger } from './l205-coordinator.ts';
 import { submitFlashLoopTransaction, type BuilderEndpointResult, type SubmitFlashLoopTxResult } from './flash-loop-builder.ts';
-import { decodePositionAdjustedLog, encodeExecuteFlashLoopCall, MORPHO_LOOP_UINT256_MAX } from './flash-loop-codec.ts';
+import { encodeExecuteFlashLoopCall, MORPHO_LOOP_UINT256_MAX } from './flash-loop-codec.ts';
+import { decodeLoopSettlement, matchesLoopReceipt, type FlashLoopReceipt as RpcTxReceipt, type LoopSettlement } from './flash-loop-receipt.ts';
 import {
   buildFlashLoopOwnerCalldata,
   cleanFlashLoopWalletTemps,
@@ -206,9 +207,6 @@ const MORPHO_REPAY_TOPIC = hexOf(
 const MORPHO_WITHDRAW_COL_TOPIC = hexOf(
   keccak256(utf8('WithdrawCollateral(bytes32,address,address,address,uint256)')),
 ).toLowerCase();
-const MORPHO_VIRTUAL_SHARES = 1_000_000n;
-const MORPHO_VIRTUAL_ASSETS = 1n;
-
 const UNLOCK_OWNER_OF_SEL = selector('ownerOf(uint256)'); // 0x6352211e
 const UNLOCK_GET_RECEIPT_SEL = selector('getReceipt(uint256)'); // 0xb63e6ac3
 const UNLOCK_PREVIEW_CLAIM_SEL = selector('previewClaim(uint256)'); // 0xae648e90
@@ -484,6 +482,7 @@ interface OpenTxContext {
   flashAmountUsdcRaw: string;
   minApyOutRaw: string;
   routerMode: FlashLoopRouterMode;
+  routerAddress?: string;
   entryAnchorCr: number;
   entryVaultRate: number;
   entryVaultRate18: string;
@@ -509,6 +508,7 @@ interface DeLoopTxContext {
   withdrawApyRaw: string;
   minUsdcOutRaw: string;
   routerMode: FlashLoopRouterMode;
+  routerAddress?: string;
   enableBinanceHedge: boolean;
   marketId?: string;
   loanDecimals?: number;
@@ -554,6 +554,7 @@ interface ReorgPositionSnapshot {
   prevRealizedPnlUsdc: number | null;
   prevClosedAt: number | null;
   prevAttentionReason: string | null;
+  prevCollateralSaleHold?: string | null;
   appliedSwapUsdcRaw?: string;
   appliedRepaidUsdcRaw?: string;
 }
@@ -561,7 +562,7 @@ interface ReorgPositionSnapshot {
 /** 区分安全完整性类异常（须触发 security 熔断并禁止 Keeper 自动签名）与普通运维类对冲失败（触发 ops 熔断，允许 Keeper 减险）。 */
 function isSecurityAttentionReason(reason: string | null): boolean {
   if (!reason) return true;
-  return /重组|强平|链上抵押异常减少|账户.*不一致|缺少原.*账户|账户校验失败|UID|归属|篡改|吊销|L207|codeHash|落库失败|operator|owner/i.test(reason);
+  return /重组|强平|链上抵押异常减少|实际出售抵押品|账户.*不一致|缺少原.*账户|账户校验失败|UID|归属|篡改|吊销|L207|codeHash|落库失败|operator|owner/i.test(reason);
 }
 
 interface RpcReceiptLog {
@@ -569,17 +570,6 @@ interface RpcReceiptLog {
   topics?: unknown;
   data?: unknown;
   removed?: unknown;
-}
-
-interface RpcTxReceipt {
-  transactionHash?: unknown;
-  from?: unknown;
-  blockNumber?: unknown;
-  blockHash?: unknown;
-  status?: unknown;
-  gasUsed?: unknown;
-  effectiveGasPrice?: unknown;
-  logs?: unknown;
 }
 
 function defaultSleep(ms: number, signal?: AbortSignal): Promise<void> {
@@ -784,48 +774,6 @@ function idleWatcherStatus(wsConfigured: boolean): BlockHeadWatcherStatus {
   };
 }
 
-function parseReceiptFlashLoopEvent(
-  logs: unknown,
-  vaultAddress: string,
-): { collateralAdded: bigint; debtAdded: bigint } | null {
-  if (!Array.isArray(logs)) return null;
-  for (const item of logs) {
-    const evt = decodePositionAdjustedLog(item as RpcReceiptLog, vaultAddress);
-    if (evt && evt.actionType === 1) {
-      return { collateralAdded: evt.amount0, debtAdded: evt.amount1 };
-    }
-  }
-  return null;
-}
-
-function parseReceiptDeLoopEvent(
-  logs: unknown,
-  vaultAddress: string,
-): { repayAssets: bigint; loanFromSwap: bigint } | null {
-  if (!Array.isArray(logs)) return null;
-  for (const item of logs) {
-    const evt = decodePositionAdjustedLog(item as RpcReceiptLog, vaultAddress);
-    if (evt && (evt.actionType === 2 || evt.actionType === 3)) {
-      return { repayAssets: evt.amount0, loanFromSwap: evt.amount1 };
-    }
-  }
-  return null;
-}
-
-function parseReceiptOperatorRepayEvent(
-  logs: unknown,
-  vaultAddress: string,
-): { assetsRepaid: bigint; sharesRepaid: bigint } | null {
-  if (!Array.isArray(logs)) return null;
-  for (const item of logs) {
-    const evt = decodePositionAdjustedLog(item as RpcReceiptLog, vaultAddress);
-    if (evt && (evt.actionType === 4 || evt.actionType === 5)) {
-      return { assetsRepaid: evt.amount0, sharesRepaid: evt.amount1 };
-    }
-  }
-  return null;
-}
-
 function toCurveNgPoolState(
   math: CurvePoolMathParams | null | undefined,
   rates: readonly [bigint, bigint],
@@ -986,6 +934,21 @@ export function parseReceiptMorphoBorrowEvent(
     }
   }
   return matched ? { assets: totalAssets, shares: totalShares } : null;
+}
+
+function needsLoopSettlement(tx: FlashLoopTxRecord): boolean {
+  if (tx.kind === 'open' || tx.kind === 'deloop') return true;
+  return tx.kind === 'operator_repay' && !(tx.contextJson && (JSON.parse(tx.contextJson) as OperatorRepayTxContext).isSelfCancel);
+}
+
+function unverifiedTip(tx: FlashLoopTxRecord): boolean {
+  return needsLoopSettlement(tx) && (!tx.contextJson || (JSON.parse(tx.contextJson) as { receiptEvidenceVersion?: number }).receiptEvidenceVersion !== 1);
+}
+
+function collateralSaleIssue(sale: Extract<LoopSettlement, { kind: 'deloop' }>): string | null {
+  if (sale.spent === sale.withdrawn) return null;
+  const spent = sale.spent === null ? '待核实' : `${sale.spent} 原始单位`;
+  return `Morpho 撤押 ${sale.withdrawn} 原始单位，金库实际出售抵押品 ${spent}。请核对剩余 apyUSD 和 STRC 对冲`;
 }
 
 function extractReplacementTxHash(detail?: string | null): string | null {
@@ -1503,8 +1466,13 @@ export class FlashLoopStrcHedger {
     signal: AbortSignal,
     fallbackStrcPrice?: number | null,
     urgent = true,
+    manual = false,
   ): Promise<FlashLoopHedgeOutcome> {
-    return this.enqueue(() => this.runLeg({ positionId, role: 'unwind', targetQtyOverride: targetCloseQty, config, signal, fallbackStrcPrice, urgent }));
+    return this.enqueue(async () => {
+      const hold = !manual && this.store.getMeta(`collateral_sale_hold:${positionId}`);
+      if (hold) return { ok: false, filledQty: '0', avgPrice: null, remainingQty: targetCloseQty, attentionReason: hold };
+      return this.runLeg({ positionId, role: 'unwind', targetQtyOverride: targetCloseQty, config, signal, fallbackStrcPrice, urgent });
+    });
   }
 
   recoverUnsettledHedges(signal: AbortSignal, positionId?: string): Promise<{ checked: number; settled: number; attentionIds: string[] }> {
@@ -3891,8 +3859,10 @@ export class ApyxFlashLoopEngine {
       // 恢复在途对冲/平仓持仓（实盘已确认开仓但崩溃前未完成对冲时立即补对冲；崩溃遗留 unwinding 且无在途 deloop 时补平剩余空单，P0-3 / P1-6 / P2-6）
       const activeLive = this.store.listActivePositions('live');
       const pendingDeloops = this.store.listPendingExecTxs('live').filter(tx => tx.kind === 'deloop');
+      const unverified = this.store.listTipConfirmedTxs('live').filter(unverifiedTip);
       for (const pos of activeLive) {
         if (signal.aborted || this.closed) break;
+        if (unverified.some(t => (t.kind === 'open' && t.txHash === pos.openTxHash) || (t.kind === 'deloop' && this.deloopTxTargetsPosition(t, pos.id)))) continue;
         if (pos.status === 'hedging') {
           if (this.configState.config.enableBinanceHedge) {
             const outcome = await this.hedger.hedgePosition(pos.id, this.configState.config, signal);
@@ -6351,6 +6321,7 @@ export class ApyxFlashLoopEngine {
         flashAmountUsdcRaw: finalFlashRaw.toString(),
         minApyOutRaw: effectiveMinColOut.toString(),
         routerMode: selected.routerMode,
+        routerAddress: selectedRouterAddress,
         entryAnchorCr: ctx.effectiveAnchorCr,
         entryVaultRate: ctx.vaultRate ?? 1,
         entryVaultRate18: ctx.vaultRate18.toString(),
@@ -6573,7 +6544,11 @@ export class ApyxFlashLoopEngine {
           throw new ContractError(409, 'tx_pending', '已有在途循环贷链上交易尚未结清');
         }
 
-        const activeInMode = this.store.listActivePositions(effectiveMode);
+        const activeInMode = this.store.listActivePositions(effectiveMode).filter(p => effectiveMode !== 'live'
+          || this.positionBelongsToMarket(p, this.vaultAddress() ?? '', marketMeta.marketIdLower));
+        if (pos && effectiveMode === 'live' && !activeInMode.some(p => p.id === pos.id)) {
+          throw new ContractError(409, 'wallet_mismatch', '指定持仓不属于当前金库与 Morpho 市场');
+        }
         const activeWithCollateral = activeInMode.filter(p => BigInt(p.collateralApyRaw) > BigInt(p.closedCollateralApyRaw));
         const multiTargets = activeWithCollateral.length > 0 ? activeWithCollateral : activeInMode;
         const effectiveCloseAll = params.closeAll || (!pos && params.repaySharesOverride === undefined && params.withdrawApyOverride === undefined);
@@ -6978,6 +6953,7 @@ export class ApyxFlashLoopEngine {
           withdrawApyRaw: withdrawApy.toString(),
           minUsdcOutRaw: selected.minOutRaw.toString(),
           routerMode: selected.routerMode,
+          routerAddress: selectedRouterAddress,
           enableBinanceHedge: this.hedgeActiveForCurrentConfig(),
           marketId: marketMeta.marketIdLower,
           loanDecimals: loanDec,
@@ -7365,28 +7341,6 @@ export class ApyxFlashLoopEngine {
     }
   }
 
-  private async readMorphoBorrowSharesForAssets(
-    rpc: RpcClient,
-    debtAssets: bigint,
-    marketIdLower: string = this.activeMarketMeta().marketIdLower,
-  ): Promise<bigint> {
-    if (debtAssets <= 0n) return 0n;
-    try {
-      const callData = encodeCall(ABI_SELECTORS.morphoMarket, [encodeBytes32(marketIdLower)]);
-      const replies = await rpc.batch([
-        { method: 'eth_call', params: [{ to: MORPHO_BLUE_LOWER, data: callData }, 'latest'] },
-      ]);
-      if (replies[0]?.ok && typeof replies[0].result === 'string' && replies[0].result.length >= 2 + 6 * 64) {
-        const market = decodeMorphoMarket(replies[0].result);
-        return (debtAssets * (market.totalBorrowShares + MORPHO_VIRTUAL_SHARES) + market.totalBorrowAssets)
-          / (market.totalBorrowAssets + MORPHO_VIRTUAL_ASSETS);
-      }
-    } catch {
-      // fall back to virtual offset scale
-    }
-    return debtAssets * MORPHO_VIRTUAL_SHARES;
-  }
-
   private parseBundleNullState(txId: string): { count: number; lastBlock: number; lastAt: number } | null {
     const raw = this.store.getMeta(`bundle_null:${txId}`);
     if (!raw) return null;
@@ -7507,8 +7461,8 @@ export class ApyxFlashLoopEngine {
 
         const receipt = rReceipt.result as RpcTxReceipt | null;
         if (receipt && typeof receipt === 'object') {
-          if (typeof receipt.from === 'string' && isAddress(receipt.from) && lower(receipt.from) !== sender) {
-            this.log(`交易 ${tx.txHash.slice(0, 12)} 回执发送者与 Operator 不匹配，忽略（L213）`);
+          if (!matchesLoopReceipt(receipt, tx.txHash, sender)) {
+            this.log(`交易 ${tx.txHash.slice(0, 12)} 回执交易哈希或发送者与原交易不匹配，等待复核（L213）`);
             continue;
           }
           const recBlockNumBig = parseHexBigInt(receipt.blockNumber);
@@ -7842,6 +7796,7 @@ export class ApyxFlashLoopEngine {
       gasUsed?: string | null;
       effectiveGasPrice?: string | null;
     },
+    acceptReceipt?: (receipt: RpcTxReceipt) => boolean,
   ): Promise<{
     receipt: RpcTxReceipt;
     blockNumber: number;
@@ -7859,10 +7814,8 @@ export class ApyxFlashLoopEngine {
       const statusOk = rec.status === '0x1' || rec.status === '0x01';
       const blkHashOk = typeof rec.blockHash === 'string' && rec.blockHash.toLowerCase() === expectedHashLower;
       const blkNumParsed = parseHexBigInt(rec.blockNumber);
-      const blkNumOk = rec.blockNumber === undefined || (blkNumParsed !== null && Number(blkNumParsed) === finalCheck.blockNumber);
-      const txOk = rec.transactionHash === undefined
-        || (typeof rec.transactionHash === 'string' && rec.transactionHash.toLowerCase() === txHashLower);
-      return statusOk && blkHashOk && blkNumOk && txOk;
+      const blkNumOk = blkNumParsed !== null && Number(blkNumParsed) === finalCheck.blockNumber;
+      return statusOk && blkHashOk && blkNumOk && matchesLoopReceipt(rec, txHashLower, sender) && (!acceptReceipt || acceptReceipt(rec));
     };
 
     let fullReceipt: RpcTxReceipt | null = null;
@@ -7897,7 +7850,6 @@ export class ApyxFlashLoopEngine {
         status: '0x1',
         gasUsed: finalCheck.gasUsed ? toQuantity(BigInt(finalCheck.gasUsed)) : undefined,
         effectiveGasPrice: finalCheck.effectiveGasPrice ? toQuantity(BigInt(finalCheck.effectiveGasPrice)) : undefined,
-        logs: [],
       };
     }
 
@@ -8230,7 +8182,7 @@ export class ApyxFlashLoopEngine {
             || (freshBlkHash !== null && finalBlkHash !== null && finalBlkHash !== freshBlkHash)
             || !freshBlkHash;
 
-          if (blockChanged) {
+          if (blockChanged || unverifiedTip(fresh)) {
             if (finalBlkNum === null || !finalBlkHash) {
               this.tipProbeFailedTxIds.add(fresh.id);
               continue;
@@ -8245,6 +8197,7 @@ export class ApyxFlashLoopEngine {
                 gasUsed: finalRes.gasUsed,
                 effectiveGasPrice: finalRes.effectiveGasPrice,
               },
+              needsLoopSettlement(fresh) ? r => this.settlementFor(fresh, r) !== null : undefined,
             );
             if (signal.aborted || this.closed) break;
             const recBlkNum = parseHexBigInt(canonical.receipt.blockNumber);
@@ -8264,7 +8217,10 @@ export class ApyxFlashLoopEngine {
               );
               continue;
             }
-            this.syncBenignReorgReceipt(fresh, canonical.receipt, canonical.blockNumber, canonical.blockHash, vaultAddr);
+            if (!this.syncBenignReorgReceipt(fresh, canonical.receipt, canonical.blockNumber, canonical.blockHash, vaultAddr)) {
+              this.tipProbeFailedTxIds.add(fresh.id);
+              continue;
+            }
           }
 
           this.tipOrphanedTxIds.delete(fresh.id);
@@ -8324,6 +8280,10 @@ export class ApyxFlashLoopEngine {
           const latestNum = Number(parseHexBigInt(latestBlk?.number) ?? 0n);
 
           if (rec && typeof rec === 'object') {
+            if (!matchesLoopReceipt(rec, fresh.txHash, sender)) {
+              this.tipProbeFailedTxIds.add(fresh.id);
+              continue;
+            }
             const newBlkBig = parseHexBigInt(rec.blockNumber);
             const newBlkHash = typeof rec.blockHash === 'string' ? rec.blockHash.toLowerCase() : null;
             const okStat = rec.status === '0x1' || rec.status === '0x01';
@@ -8333,7 +8293,9 @@ export class ApyxFlashLoopEngine {
               const newCanonObj = newCanon[0]?.ok ? newCanon[0].result as { hash?: unknown } | null : null;
               if (newCanonObj && typeof newCanonObj.hash === 'string' && newCanonObj.hash.toLowerCase() === newBlkHash) {
                 this.tipOrphanedTxIds.delete(fresh.id);
-                this.syncBenignReorgReceipt(fresh, rec, Number(newBlkBig), newBlkHash, vaultAddr);
+                if (!this.syncBenignReorgReceipt(fresh, rec, Number(newBlkBig), newBlkHash, vaultAddr)) {
+                  this.tipProbeFailedTxIds.add(fresh.id);
+                }
               } else {
                 this.tipOrphanedTxIds.add(fresh.id);
               }
@@ -8341,8 +8303,12 @@ export class ApyxFlashLoopEngine {
             }
             if (okStat && newBlkHash && newBlkHash === fresh.blockHash.toLowerCase()) {
               const canonMatch = Boolean(oldCanon && typeof oldCanon.hash === 'string' && oldCanon.hash.toLowerCase() === fresh.blockHash.toLowerCase());
-              if (canonMatch) this.tipOrphanedTxIds.delete(fresh.id);
-              else this.tipOrphanedTxIds.add(fresh.id);
+              if (canonMatch) {
+                this.tipOrphanedTxIds.delete(fresh.id);
+                if (unverifiedTip(fresh) && !this.syncBenignReorgReceipt(fresh, rec, fresh.blockNumber, fresh.blockHash, vaultAddr)) {
+                  this.tipProbeFailedTxIds.add(fresh.id);
+                }
+              } else this.tipOrphanedTxIds.add(fresh.id);
               continue;
             }
             if (!okStat && newBlkBig !== null && newBlkHash && newBlkHash !== fresh.blockHash) {
@@ -8503,7 +8469,25 @@ export class ApyxFlashLoopEngine {
     newBlockNumber: number,
     newBlockHash: string,
     vaultAddr: string,
-  ): void {
+  ): boolean {
+    const sender = fresh.operatorAddress ?? this.operatorAddress() ?? '';
+    if (!matchesLoopReceipt(rec, fresh.txHash, sender)) return false;
+    const settlement = this.settlementFor(fresh, rec);
+    if (needsLoopSettlement(fresh) && !settlement) {
+      const error = '交易良性重组后规范金库或 Morpho 日志不完整，保留原账等待补证';
+      const latest = this.store.getTx(fresh.id);
+      if (latest && latest.error !== error) {
+        this.store.tx(() => {
+          this.store.updateTx({ ...latest, error, updatedAt: this.now() });
+          if (latest.positionId) {
+            const pos = this.store.getPosition(latest.positionId);
+            if (pos) this.store.updatePosition({ ...pos, status: 'attention', attentionReason: error, updatedAt: this.now() });
+          }
+        });
+        this.onAlert?.('apyx-fault', error);
+      }
+      return false;
+    }
     const nowMs = this.now();
     const gasUsedBig = parseHexBigInt(rec.gasUsed);
     const effGasBig = parseHexBigInt(rec.effectiveGasPrice);
@@ -8524,15 +8508,20 @@ export class ApyxFlashLoopEngine {
         gasUsed: gasUsedBig?.toString() ?? latestTx.gasUsed,
         effectiveGasPriceWei: effGasBig?.toString() ?? latestTx.effectiveGasPriceWei,
         feeEth,
+        contextJson: settlement ? JSON.stringify({ ...(latestTx.contextJson ? JSON.parse(latestTx.contextJson) : {}), receiptEvidenceVersion: 1 }) : latestTx.contextJson,
+        error: null,
         updatedAt: nowMs,
       };
 
       if (latestTx.kind === 'open') {
         const ctx = latestTx.contextJson ? JSON.parse(latestTx.contextJson) as Partial<OpenTxContext> : null;
-        const marketIdLower = ctx?.marketId ?? marketMeta.marketIdLower;
         const loanDec = ctx?.loanDecimals ?? marketMeta.loanDecimals;
-        const evt = txVault ? parseReceiptFlashLoopEvent(rec.logs, txVault) : null;
-        const borrowEvt = txVault ? parseReceiptMorphoBorrowEvent(rec.logs, txVault, marketIdLower) : null;
+        if (settlement?.kind !== 'open') return;
+        const { equity: newEquity, debt: newDebt, collateral: newCol, shares: newShares } = settlement;
+        const colNum = scaleBigInt(newCol, APYX_DECIMALS.apyUsd, 6);
+        const debtNum = scaleBigInt(newDebt, loanDec, 2);
+        const equityNum = scaleBigInt(newEquity, loanDec, 2);
+        this.store.updateTx({ ...baseTxUpdate, debtDeltaUsdc: debtNum, apyDelta: colNum, equityUsdc: equityNum });
         const pos = latestTx.positionId
           ? this.store.getPosition(latestTx.positionId)
           : this.store.getPositionByOpenTxHash(latestTx.txHash);
@@ -8542,18 +8531,6 @@ export class ApyxFlashLoopEngine {
         else if (latestTx.positionId) targetPosIds.add(latestTx.positionId);
         const higherConflicts = this.findHigherNonceTipConflicts(latestTx, txVault, targetPosIds, false);
         if (higherConflicts.length > 0) {
-          if (evt && evt.collateralAdded > 0n) {
-            const newDebt = evt.debtAdded > 0n
-              ? evt.debtAdded
-              : (borrowEvt && borrowEvt.assets > 0n ? borrowEvt.assets : null);
-            this.store.updateTx({
-              ...baseTxUpdate,
-              debtDeltaUsdc: newDebt !== null ? scaleBigInt(newDebt, loanDec, 2) : latestTx.debtDeltaUsdc,
-              apyDelta: scaleBigInt(evt.collateralAdded, APYX_DECIMALS.apyUsd, 6),
-            });
-          } else {
-            this.store.updateTx(baseTxUpdate);
-          }
           const conflictSummary = higherConflicts.map(c => `${c.kind}#${c.nonce}(${c.txHash.slice(0, 12)})`).join('、');
           const conflictMsg = `开仓交易 ${latestTx.txHash.slice(0, 12)}（Nonce #${latestTx.nonce}）良性重组重入块 #${newBlockNumber}，但库中已存在更高 Nonce 已确认交易（${conflictSummary}），为防覆盖后续账本已仅同步交易回执并标记 attention 请人工核对`;
           for (const pid of targetPosIds) {
@@ -8571,48 +8548,25 @@ export class ApyxFlashLoopEngine {
           return;
         }
 
-        if (!evt || evt.collateralAdded <= 0n || !pos) {
-          this.store.updateTx(baseTxUpdate);
-          const warnMsg = `交易 ${latestTx.txHash.slice(0, 12)} 良性重组重入块 #${newBlockNumber}，但无法从新回执 logs 解析开仓 PositionAdjusted 事件，已标记 attention 请人工核对`;
-          if (pos && pos.status !== 'closed') {
-            this.store.updatePosition({
-              ...pos,
-              status: 'attention',
-              attentionReason: warnMsg,
-              updatedAt: nowMs,
-            });
-          }
-          alertText = `【Apyx 循环贷良性重组核验告警】${warnMsg}`;
+        if (!pos) return;
+        if (BigInt(pos.closedCollateralApyRaw) > 0n || BigInt(pos.repaidDebtUsdcRaw) > 0n) {
+          const reason = '核对开仓回执时发现持仓已部分结清，保留后续仓位账本供人工核对';
+          this.store.updatePosition({ ...pos, status: 'attention', attentionReason: reason, updatedAt: nowMs });
+          alertText = reason;
           return;
         }
-
         const oldCol = BigInt(pos.collateralApyRaw);
-        const newCol = evt.collateralAdded;
-        const newDebt = evt.debtAdded > 0n
-          ? evt.debtAdded
-          : (borrowEvt && borrowEvt.assets > 0n ? borrowEvt.assets : BigInt(pos.debtUsdcRaw));
-        const newShares = borrowEvt && borrowEvt.shares > 0n
-          ? borrowEvt.shares
-          : BigInt(pos.borrowSharesRaw);
-
         const colDiff = newCol > oldCol ? newCol - oldCol : oldCol - newCol;
         const colDriftExceedsThreshold = oldCol > 0n && colDiff * 10_000n > oldCol * 100n;
-        const colNum = scaleBigInt(newCol, APYX_DECIMALS.apyUsd, 6);
-        const debtNum = scaleBigInt(newDebt, loanDec, 2);
-        const equityNum = scaleBigInt(BigInt(pos.equityUsdcRaw), loanDec, 2);
         const entryPriceUsdc = colNum > 0 ? Math.round(((equityNum + debtNum) / colNum) * 1e6) / 1e6 : pos.entryPriceUsdc;
-
-        this.store.updateTx({
-          ...baseTxUpdate,
-          debtDeltaUsdc: debtNum,
-          apyDelta: colNum,
-        });
         const driftMsg = colDriftExceedsThreshold
           ? `开仓交易 ${latestTx.txHash.slice(0, 12)} 良性重组重入块 #${newBlockNumber} 后抵押量由 ${scaleBigInt(oldCol, APYX_DECIMALS.apyUsd, 4)} 变为 ${scaleBigInt(newCol, APYX_DECIMALS.apyUsd, 4)} apyUSD（变动超 1% 对冲误差阈值），已更新本地账本并标记 attention 请核对 STRC 空单`
           : null;
         this.store.updatePosition({
           ...pos,
           status: colDriftExceedsThreshold ? 'attention' : pos.status,
+          equityUsdc: equityNum,
+          equityUsdcRaw: newEquity.toString(),
           debtUsdc: debtNum,
           debtUsdcRaw: newDebt.toString(),
           collateralApy: colNum,
@@ -8632,9 +8586,10 @@ export class ApyxFlashLoopEngine {
         const ctx = latestTx.contextJson ? JSON.parse(latestTx.contextJson) as Partial<DeLoopTxContext> : null;
         const marketIdLower = ctx?.marketId ?? marketMeta.marketIdLower;
         const loanDec = ctx?.loanDecimals ?? marketMeta.loanDecimals;
-        const evt = txVault ? parseReceiptDeLoopEvent(rec.logs, txVault) : null;
-        const repayEvt = txVault ? parseReceiptMorphoRepayEvent(rec.logs, txVault, marketIdLower) : null;
-        const withdrawColEvt = txVault ? parseReceiptMorphoWithdrawCollateralEvent(rec.logs, txVault, marketIdLower) : null;
+        if (settlement?.kind !== 'deloop') return;
+        const { withdrawn: newWithdrawn, assets: newRepaid, shares: newRepaidShares, proceeds: newLoanFromSwap } = settlement;
+        const saleReason = collateralSaleIssue(settlement);
+        baseTxUpdate.contextJson = JSON.stringify({ ...ctx, receiptEvidenceVersion: 1, withdrawnCollateralRaw: newWithdrawn.toString(), collateralSpentRaw: settlement.spent?.toString() ?? null });
         const rawSnap = this.store.getMeta(`deloop_applied:${latestTx.id}`);
         let snapshots: ReorgPositionSnapshot[] | null = null;
         if (rawSnap) {
@@ -8644,6 +8599,15 @@ export class ApyxFlashLoopEngine {
           } catch {
             snapshots = null;
           }
+        }
+
+        if (snapshots?.some(snapshot => {
+          const pos = this.store.getPosition(snapshot.positionId);
+          return !pos || !this.positionBelongsToMarket(pos, txVault, marketIdLower);
+        })) {
+          this.store.updateTx({ ...baseTxUpdate, error: '原持仓快照的金库或市场归属不明，需人工核对重组账本' });
+          alertText = '循环贷原持仓快照的金库或市场归属不明，已保留仓位供人工核对';
+          return;
         }
 
         const targetPosIds = new Set<string>();
@@ -8661,20 +8625,11 @@ export class ApyxFlashLoopEngine {
           Boolean(ctx?.closeAll) || targetPosIds.size === 0,
         );
         if (higherConflicts.length > 0) {
-          if (evt || repayEvt || withdrawColEvt !== null) {
-            const newWithdrawn = withdrawColEvt ?? (ctx?.withdrawApyRaw ? BigInt(ctx.withdrawApyRaw) : 0n);
-            const newRepaid = evt?.repayAssets ?? repayEvt?.assets ?? 0n;
-            this.store.updateTx({
-              ...baseTxUpdate,
-              debtDeltaUsdc: -scaleBigInt(newRepaid, loanDec, 2),
-              apyDelta: -scaleBigInt(newWithdrawn, APYX_DECIMALS.apyUsd, 6),
-            });
-          } else {
-            this.store.updateTx(baseTxUpdate);
-          }
+          this.store.updateTx({ ...baseTxUpdate, debtDeltaUsdc: -scaleBigInt(newRepaid, loanDec, 2),
+            apyDelta: -scaleBigInt(newWithdrawn, APYX_DECIMALS.apyUsd, 6) });
           if (targetPosIds.size === 0) {
             for (const p of this.store.listActivePositions(latestTx.mode)) {
-              if (!p.vaultAddress || lower(p.vaultAddress) === txVault) targetPosIds.add(p.id);
+              if (this.positionBelongsToMarket(p, txVault, marketIdLower)) targetPosIds.add(p.id);
             }
           }
           const conflictSummary = higherConflicts.map(c => `${c.kind}#${c.nonce}(${c.txHash.slice(0, 12)})`).join('、');
@@ -8689,7 +8644,7 @@ export class ApyxFlashLoopEngine {
           return;
         }
 
-        if ((!evt && !repayEvt && withdrawColEvt === null) || !snapshots) {
+        if (!snapshots) {
           this.store.updateTx(baseTxUpdate);
           const warnMsg = `平仓交易 ${latestTx.txHash.slice(0, 12)} 良性重组重入块 #${newBlockNumber}，无法从新回执 logs 或前置快照完整重算账本，已标记 attention 请人工核对`;
           for (const pid of targetPosIds) {
@@ -8701,11 +8656,6 @@ export class ApyxFlashLoopEngine {
           alertText = `【Apyx 循环贷良性重组核验告警】${warnMsg}`;
           return;
         }
-
-        const newWithdrawn = withdrawColEvt ?? (ctx?.withdrawApyRaw ? BigInt(ctx.withdrawApyRaw) : 0n);
-        const newRepaid = evt?.repayAssets ?? repayEvt?.assets ?? 0n;
-        const newRepaidShares = repayEvt?.shares ?? (ctx?.repaySharesRaw ? BigInt(ctx.repaySharesRaw) : 0n);
-        const newLoanFromSwap = evt?.loanFromSwap ?? (ctx?.minUsdcOutRaw ? BigInt(ctx.minUsdcOutRaw) : newRepaid);
 
         this.store.updateTx({
           ...baseTxUpdate,
@@ -8760,14 +8710,9 @@ export class ApyxFlashLoopEngine {
 
           const posCol = BigInt(pos.collateralApyRaw);
           const prevClosed = BigInt(s.prevClosedCollateralApyRaw);
-          const nextClosed = ctx?.closeAll
-            ? posCol
-            : (prevClosed + allocWithdrawn > posCol ? posCol : prevClosed + allocWithdrawn);
+          const nextClosed = prevClosed + allocWithdrawn > posCol ? posCol : prevClosed + allocWithdrawn;
           const nextRepaid = BigInt(s.prevRepaidDebtUsdcRaw) + allocRepaid;
-          const fullClosed = nextClosed >= posCol;
-          const nextBorrowShares = ctx?.closeAll || fullClosed
-            ? 0n
-            : (prevShares > allocShares ? prevShares - allocShares : 0n);
+          const nextBorrowShares = prevShares > allocShares ? prevShares - allocShares : 0n;
           const newSwapNum = scaleBigInt(allocSwap, loanDec, 2);
           const newRepaidNum = scaleBigInt(allocRepaid, loanDec, 2);
           const newNetNum = newSwapNum - newRepaidNum;
@@ -8795,8 +8740,15 @@ export class ApyxFlashLoopEngine {
             appliedRepaidUsdcRaw: allocRepaid.toString(),
           });
 
+          const reducedWithdrawal = BigInt(pos.closedCollateralApyRaw) > nextClosed;
+          const reorgHold = saleReason ?? (reducedWithdrawal ? '良性重组后撤押量减少，须核对已平 STRC 数量' : null);
+          if (reorgHold) {
+            this.store.setMeta(`collateral_sale_hold:${pos.id}`, reorgHold);
+            alertText = reorgHold;
+          }
           this.store.updatePosition({
             ...pos,
+            ...(reorgHold ? { status: 'attention' as const, attentionReason: reorgHold, closedAt: null } : {}),
             borrowSharesRaw: nextBorrowShares.toString(),
             closedCollateralApyRaw: nextClosed.toString(),
             repaidDebtUsdcRaw: nextRepaid.toString(),
@@ -8816,17 +8768,26 @@ export class ApyxFlashLoopEngine {
         }
         const marketIdLower = ctx?.marketId ?? marketMeta.marketIdLower;
         const loanDec = ctx?.loanDecimals ?? marketMeta.loanDecimals;
-        const evt = txVault ? parseReceiptOperatorRepayEvent(rec.logs, txVault) : null;
-        const repayEvt = txVault ? parseReceiptMorphoRepayEvent(rec.logs, txVault, marketIdLower) : null;
+        if (settlement?.kind !== 'operator_repay') return;
+        const { assets: newRepaidAssets, shares: newRepaidShares } = settlement;
         const rawSnap = this.store.getMeta(`repay_applied:${latestTx.id}`);
         let snapshots: ReorgPositionSnapshot[] | null = null;
         if (rawSnap) {
           try {
             const parsed = JSON.parse(rawSnap) as unknown;
-            if (Array.isArray(parsed) && parsed.length > 0) snapshots = parsed as ReorgPositionSnapshot[];
+            if (Array.isArray(parsed)) snapshots = parsed as ReorgPositionSnapshot[];
           } catch {
             snapshots = null;
           }
+        }
+
+        if (snapshots?.some(snapshot => {
+          const pos = this.store.getPosition(snapshot.positionId);
+          return !pos || !this.positionBelongsToMarket(pos, txVault, marketIdLower);
+        })) {
+          this.store.updateTx({ ...baseTxUpdate, error: '原持仓快照的金库或市场归属不明，需人工核对重组账本' });
+          alertText = '循环贷原持仓快照的金库或市场归属不明，已保留仓位供人工核对';
+          return;
         }
 
         const targetPosIds = new Set<string>();
@@ -8835,7 +8796,7 @@ export class ApyxFlashLoopEngine {
         }
         if (targetPosIds.size === 0) {
           for (const p of this.store.listActivePositions(latestTx.mode)) {
-            if (!p.vaultAddress || lower(p.vaultAddress) === txVault) targetPosIds.add(p.id);
+            if (this.positionBelongsToMarket(p, txVault, marketIdLower)) targetPosIds.add(p.id);
           }
         }
         const higherConflicts = this.findHigherNonceTipConflicts(
@@ -8845,15 +8806,7 @@ export class ApyxFlashLoopEngine {
           snapshots === null,
         );
         if (higherConflicts.length > 0) {
-          if (evt || repayEvt) {
-            const newRepaidAssets = evt?.assetsRepaid ?? repayEvt?.assets ?? 0n;
-            this.store.updateTx({
-              ...baseTxUpdate,
-              debtDeltaUsdc: -scaleBigInt(newRepaidAssets, loanDec, 2),
-            });
-          } else {
-            this.store.updateTx(baseTxUpdate);
-          }
+          this.store.updateTx({ ...baseTxUpdate, debtDeltaUsdc: -scaleBigInt(newRepaidAssets, loanDec, 2) });
           const conflictSummary = higherConflicts.map(c => `${c.kind}#${c.nonce}(${c.txHash.slice(0, 12)})`).join('、');
           const conflictMsg = `operatorRepay 交易 ${latestTx.txHash.slice(0, 12)}（Nonce #${latestTx.nonce}）良性重组重入块 #${newBlockNumber}，但库中已存在更高 Nonce 已确认交易（${conflictSummary}），已禁止用低 Nonce 前置快照覆盖仓位账本，仅同步交易回执并标记 attention 请人工核对`;
           for (const pid of targetPosIds) {
@@ -8866,22 +8819,19 @@ export class ApyxFlashLoopEngine {
           return;
         }
 
-        if ((!evt && !repayEvt) || !snapshots) {
-          this.store.updateTx(baseTxUpdate);
+        if (!snapshots) {
+          this.store.updateTx({ ...baseTxUpdate, debtDeltaUsdc: -scaleBigInt(newRepaidAssets, loanDec, 2) });
           const warnMsg = `operatorRepay 交易 ${latestTx.txHash.slice(0, 12)} 良性重组重入块 #${newBlockNumber}，无法从新回执 logs 或前置快照完整重算还债账本，已标记 attention`;
-          if (snapshots) {
-            for (const s of snapshots) {
-              const pos = this.store.getPosition(s.positionId);
-              if (pos && pos.status !== 'closed') {
-                this.store.updatePosition({ ...pos, status: 'attention', attentionReason: warnMsg, updatedAt: nowMs });
-              }
+          for (const pid of targetPosIds) {
+            const pos = this.store.getPosition(pid);
+            if (pos && pos.status !== 'closed') {
+              this.store.updatePosition({ ...pos, status: 'attention', attentionReason: warnMsg, updatedAt: nowMs });
             }
           }
           alertText = `【Apyx 循环贷良性重组核验告警】${warnMsg}`;
           return;
         }
-        const newRepaidAssets = evt?.assetsRepaid ?? repayEvt?.assets ?? 0n;
-        const newRepaidShares = evt?.sharesRepaid ?? repayEvt?.shares ?? 0n;
+
         this.store.updateTx({
           ...baseTxUpdate,
           debtDeltaUsdc: -scaleBigInt(newRepaidAssets, loanDec, 2),
@@ -8907,6 +8857,8 @@ export class ApyxFlashLoopEngine {
             ...pos,
             borrowSharesRaw: (prevShares > allocShares ? prevShares - allocShares : 0n).toString(),
             repaidDebtUsdcRaw: (BigInt(s.prevRepaidDebtUsdcRaw) + allocRepaid).toString(),
+            realizedPnlUsdc: allocRepaid === 0n ? s.prevRealizedPnlUsdc
+              : Math.round(((s.prevRealizedPnlUsdc ?? 0) - scaleBigInt(allocRepaid, loanDec, 2)) * 100) / 100,
             updatedAt: nowMs,
           });
         }
@@ -8920,6 +8872,7 @@ export class ApyxFlashLoopEngine {
       this.onAlert?.('apyx-fault', alertText);
     }
     this.log(`交易 ${fresh.txHash.slice(0, 12)} 经历良性重组重入规范块 #${newBlockNumber}，已重解日志同步账本并继续追踪 finalized`);
+    return true;
   }
 
   /**
@@ -9133,10 +9086,13 @@ export class ApyxFlashLoopEngine {
             snapshots = null;
           }
         }
+        const market = latest.contextJson ? (JSON.parse(latest.contextJson) as Partial<DeLoopTxContext>).marketId : null;
+        const txMarket = market ?? this.activeMarketMeta().marketIdLower;
         if (snapshots && snapshots.length > 0) {
           for (const snap of snapshots) {
             const pos = this.store.getPosition(snap.positionId);
-            if (!pos) continue;
+            if (!pos || !this.positionBelongsToMarket(pos, latest.walletAddress ?? this.vaultAddress() ?? '', txMarket)) continue;
+            this.store.setMeta(`collateral_sale_hold:${pos.id}`, snap.prevCollateralSaleHold ?? null);
             this.store.updatePosition({
               ...pos,
               status: 'attention',
@@ -9152,41 +9108,19 @@ export class ApyxFlashLoopEngine {
           }
           this.store.setMeta(snapKey, null);
         } else {
-          // Fallback：无快照时依据 DeLoopTxContext 回滚并标 attention（即使此前已归档 closed 也拉回 attention）
-          const targetIds = new Set<string>();
-          if (latest.positionId) targetIds.add(latest.positionId);
-          let ctx: Partial<DeLoopTxContext> | null = null;
-          if (latest.contextJson) {
-            try {
-              ctx = JSON.parse(latest.contextJson) as Partial<DeLoopTxContext>;
-              if (Array.isArray(ctx.targetPositionIds)) {
-                for (const pid of ctx.targetPositionIds) targetIds.add(pid);
-              }
-            } catch {
-              ctx = null;
-            }
-          }
-          const ids = [...targetIds];
-          const ctxWithdrawn = ctx?.withdrawApyRaw ? BigInt(ctx.withdrawApyRaw) : 0n;
-          const ctxRepayShares = ctx?.repaySharesRaw ? BigInt(ctx.repaySharesRaw) : 0n;
-          const count = BigInt(Math.max(1, ids.length));
-          for (let i = 0; i < ids.length; i++) {
-            const pos = this.store.getPosition(ids[i]!);
-            if (!pos) continue;
-            const subCol = i === ids.length - 1 ? ctxWithdrawn - (ctxWithdrawn / count) * BigInt(ids.length - 1) : ctxWithdrawn / count;
-            const addShares = i === ids.length - 1 ? ctxRepayShares - (ctxRepayShares / count) * BigInt(ids.length - 1) : ctxRepayShares / count;
-            const curClosed = BigInt(pos.closedCollateralApyRaw);
-            const nextClosed = curClosed > subCol ? curClosed - subCol : 0n;
-            const nextShares = BigInt(pos.borrowSharesRaw) + addShares;
-            this.store.updatePosition({
-              ...pos,
-              status: 'attention',
-              closedCollateralApyRaw: nextClosed.toString(),
-              borrowSharesRaw: nextShares.toString(),
-              closedAt: null,
-              attentionReason: `平仓交易遭遇链上重组孤立，已按上下文回滚本地平仓账本（可能已平空单但链上抵押未撤），请立即人工核对：${reason}`,
-              updatedAt: nowMs,
-            });
+          // A signed cap is not a prior position snapshot. Keep the last ledger and its hedge until the missing allocation is reconciled.
+          const ctx = latest.contextJson ? JSON.parse(latest.contextJson) as Partial<DeLoopTxContext> : null;
+          const market = ctx?.marketId ?? this.activeMarketMeta().marketIdLower;
+          const vault = latest.walletAddress ?? this.vaultAddress() ?? '';
+          const ids = new Set(ctx?.targetPositionIds ?? []);
+          if (latest.positionId) ids.add(latest.positionId);
+          if (ids.size === 0) for (const pos of this.store.listActivePositions('live')) ids.add(pos.id);
+          for (const pid of ids) {
+            const pos = this.store.getPosition(pid);
+            if (!pos || !this.positionBelongsToMarket(pos, vault, market)) continue;
+            const hold = `平仓交易遭遇链上重组孤立且缺少执行前快照，请核对抵押、债务和 STRC 对冲：${reason}`;
+            this.store.setMeta(`collateral_sale_hold:${pid}`, hold);
+            this.store.updatePosition({ ...pos, status: 'attention', closedAt: null, attentionReason: hold, updatedAt: nowMs });
           }
         }
       } else if (latest.kind === 'operator_repay') {
@@ -9201,15 +9135,18 @@ export class ApyxFlashLoopEngine {
             snapshots = null;
           }
         }
+        const market = latest.contextJson ? (JSON.parse(latest.contextJson) as Partial<OperatorRepayTxContext>).marketId : null;
+        const txMarket = market ?? this.activeMarketMeta().marketIdLower;
         if (snapshots && snapshots.length > 0) {
           for (const snap of snapshots) {
             const pos = this.store.getPosition(snap.positionId);
-            if (!pos) continue;
+            if (!pos || !this.positionBelongsToMarket(pos, latest.walletAddress ?? this.vaultAddress() ?? '', txMarket)) continue;
             this.store.updatePosition({
               ...pos,
               status: 'attention',
               borrowSharesRaw: snap.prevBorrowSharesRaw,
               repaidDebtUsdcRaw: snap.prevRepaidDebtUsdcRaw,
+              realizedPnlUsdc: snap.prevRealizedPnlUsdc,
               attentionReason: `operatorRepay 交易遭遇链上重组孤立，已回滚本地还债账本，请人工核对：${reason}`,
               updatedAt: nowMs,
             });
@@ -9218,7 +9155,7 @@ export class ApyxFlashLoopEngine {
         } else {
           const vaultAddr = latest.walletAddress ? lower(latest.walletAddress) : null;
           for (const pos of this.store.listActivePositions('live')) {
-            if (vaultAddr && pos.vaultAddress && lower(pos.vaultAddress) !== vaultAddr) continue;
+            if (!this.positionBelongsToMarket(pos, vaultAddr ?? '', txMarket)) continue;
             this.store.updatePosition({
               ...pos,
               status: 'attention',
@@ -9320,7 +9257,7 @@ export class ApyxFlashLoopEngine {
     // 开仓重组孤立的 attention 仓位已由 handleReorgedTx 置齐 closedCollateralApyRaw=collateralApyRaw，不会触发假阳性
     const active = this.store.listActivePositions('live').filter(
       p => p.vaultAddress
-        && lower(p.vaultAddress) === vaultAddr
+        && this.positionBelongsToMarket(p, vaultAddr, this.activeMarketMeta().marketIdLower)
         && (p.status === 'hedging' || p.status === 'hedged' || p.status === 'unwinding' || p.status === 'attention')
         && BigInt(p.collateralApyRaw) > BigInt(p.closedCollateralApyRaw)
         && !excludedTipOpenPosIds.has(p.id)
@@ -9499,6 +9436,20 @@ export class ApyxFlashLoopEngine {
     }
   }
 
+  private positionBelongsToMarket(pos: FlashLoopPositionRecord, vault: string, marketId: string): boolean {
+    const origin = !pos.vaultAddress && pos.openTxHash ? this.store.getTxByHash(pos.openTxHash) : null;
+    const address = pos.vaultAddress ?? origin?.walletAddress;
+    const market = pos.marketId ?? getFlashLoopMarket(pos.marketKey === 'apyusd-apxusd' ? 'apyusd-apxusd' : 'apyusd-usdc').marketId;
+    return !!address && lower(address) === lower(vault) && lower(market) === lower(marketId);
+  }
+
+  private settlementFor(tx: FlashLoopTxRecord, receipt: RpcTxReceipt): LoopSettlement | null {
+    if (tx.kind !== 'open' && tx.kind !== 'operator_repay' && tx.kind !== 'deloop') return null;
+    const ctx = tx.contextJson ? JSON.parse(tx.contextJson) as Partial<OpenTxContext> : null;
+    return decodeLoopSettlement(receipt, tx.kind, tx.walletAddress ?? this.vaultAddress() ?? '',
+      tx.operatorAddress ?? this.operatorAddress() ?? '', ctx?.marketId ?? this.activeMarketMeta().marketIdLower, ctx?.routerAddress, ctx?.flashAmountUsdcRaw);
+  }
+
   private async handleConfirmedTx(
     tx: FlashLoopTxRecord,
     receipt: RpcTxReceipt,
@@ -9513,10 +9464,27 @@ export class ApyxFlashLoopEngine {
     finalizedBlockHash: string | null = null,
   ): Promise<void> {
     const nowMs = this.now();
-    // L054 + P1-1：确认后强制重读链上真实仓位，若读节点落后于确认块号则短重试对齐
+    const sender = tx.operatorAddress ?? this.operatorAddress() ?? '';
+    if (!matchesLoopReceipt(receipt, tx.txHash, sender)) return;
+    const isPositionTx = needsLoopSettlement(tx);
+    let settlement = this.settlementFor(tx, receipt);
+    if (isPositionTx && (!settlement || (settlement.kind === 'deloop' && settlement.spent === null))) {
+      // Some providers index the transaction receipt and the block's full receipts at different times.
+      const canonical = await this.fetchCanonicalConfirmedReceipt(rpc, tx.txHash, sender, { blockNumber, blockHash }, r => {
+        const proof = this.settlementFor(tx, r);
+        return proof !== null && (proof.kind !== 'deloop' || proof.spent !== null);
+      });
+      if (canonical.fromRpc) settlement = this.settlementFor(tx, canonical.receipt);
+      if (!settlement) {
+        const current = this.store.getTx(tx.id);
+        const error = '规范回执的金库或 Morpho 日志不完整，等待原交易补证';
+        if (current && (current.status === 'inflight' || current.status === 'prepared') && current.error !== error) {
+          this.store.updateTx({ ...current, error, updatedAt: nowMs });
+        }
+        return;
+      }
+    }
     await this.refreshWalletOnchainState(signal, true, blockNumber);
-    const postPosFresh = Boolean(this.onchainStatus && this.onchainStatus.blockNumber >= blockNumber && this.onchainStatus.positionState);
-    const postPos = this.onchainStatus?.positionState ?? null;
     const vaultAddr = tx.walletAddress ?? this.vaultAddress() ?? '';
 
     if (tx.kind === 'open') {
@@ -9524,34 +9492,8 @@ export class ApyxFlashLoopEngine {
       const marketMeta = this.activeMarketMeta();
       const marketIdLower = ctx?.marketId ?? marketMeta.marketIdLower;
       const loanDec = ctx?.loanDecimals ?? marketMeta.loanDecimals;
-      const evt = vaultAddr ? parseReceiptFlashLoopEvent(receipt.logs, vaultAddr) : null;
-      const borrowEvt = vaultAddr ? parseReceiptMorphoBorrowEvent(receipt.logs, vaultAddr, marketIdLower) : null;
-      const preCol = ctx ? BigInt(ctx.preCollateralApyRaw) : 0n;
-      const preDebt = ctx ? BigInt(ctx.preDebtUsdcRaw) : 0n;
-      const preShares = ctx ? BigInt(ctx.preBorrowSharesRaw) : 0n;
-      const preLoanBal = ctx?.preLoanBalanceRaw ? BigInt(ctx.preLoanBalanceRaw) : null;
-
-      const equityRaw = (postPosFresh && postPos && preLoanBal !== null && preLoanBal > postPos.loanBalance)
-        ? (preLoanBal - postPos.loanBalance)
-        : (ctx ? BigInt(ctx.equityUsdcRaw) : 0n);
-      const colDelta = evt?.collateralAdded
-        ?? (postPosFresh && postPos && postPos.collateral > preCol ? postPos.collateral - preCol : (ctx ? BigInt(ctx.minApyOutRaw) : 0n));
-      const debtDelta = evt?.debtAdded
-        ?? (borrowEvt?.assets && borrowEvt.assets > 0n ? borrowEvt.assets : null)
-        ?? (postPosFresh && postPos && postPos.debt > preDebt ? postPos.debt - preDebt : (ctx ? BigInt(ctx.flashAmountUsdcRaw) : 0n));
-
-      // P1-1：优先从 Morpho Borrow 日志精确解析 borrowShares，其次对齐块后的链上差值，再次调用 market() 按 SharesMathLib 换算
-      let sharesDelta: bigint;
-      if (borrowEvt && borrowEvt.shares > 0n) {
-        sharesDelta = borrowEvt.shares;
-      } else if (postPosFresh && postPos && postPos.borrowShares > preShares) {
-        sharesDelta = postPos.borrowShares - preShares;
-      } else if (debtDelta > 0n) {
-        sharesDelta = await this.readMorphoBorrowSharesForAssets(rpc, debtDelta, marketIdLower);
-      } else {
-        sharesDelta = 0n;
-      }
-
+      if (settlement?.kind !== 'open') return;
+      const { equity: equityRaw, collateral: colDelta, debt: debtDelta, shares: sharesDelta } = settlement;
       const equityNum = scaleBigInt(equityRaw, loanDec, 2);
       const debtNum = scaleBigInt(debtDelta, loanDec, 2);
       const colNum = scaleBigInt(colDelta, APYX_DECIMALS.apyUsd, 6);
@@ -9631,6 +9573,7 @@ export class ApyxFlashLoopEngine {
           effectiveGasPriceWei: effectiveGasPrice?.toString() ?? null,
           feeEth,
           equityUsdc: equityNum,
+          contextJson: JSON.stringify({ ...ctx, receiptEvidenceVersion: 1 }),
           debtDeltaUsdc: debtNum,
           apyDelta: colNum,
           error: null,
@@ -9690,16 +9633,8 @@ export class ApyxFlashLoopEngine {
       const marketMeta = this.activeMarketMeta();
       const marketIdLower = ctx?.marketId ?? marketMeta.marketIdLower;
       const loanDec = ctx?.loanDecimals ?? marketMeta.loanDecimals;
-      const evt = vaultAddr ? parseReceiptOperatorRepayEvent(receipt.logs, vaultAddr) : null;
-      const repayEvt = vaultAddr ? parseReceiptMorphoRepayEvent(receipt.logs, vaultAddr, marketIdLower) : null;
-      const preDebt = ctx ? BigInt(ctx.preDebtUsdcRaw) : 0n;
-      const preShares = ctx ? BigInt(ctx.preBorrowSharesRaw) : 0n;
-      const repaidAssets = evt?.assetsRepaid
-        ?? repayEvt?.assets
-        ?? (postPosFresh && postPos && preDebt > postPos.debt ? preDebt - postPos.debt : (ctx ? BigInt(ctx.repayAssetsRaw) : 0n));
-      const repaidShares = evt?.sharesRepaid
-        ?? repayEvt?.shares
-        ?? (postPosFresh && postPos && preShares > postPos.borrowShares ? preShares - postPos.borrowShares : (ctx ? BigInt(ctx.repaySharesRaw) : 0n));
+      if (settlement?.kind !== 'operator_repay') return;
+      const { assets: repaidAssets, shares: repaidShares } = settlement;
 
       this.store.tx(() => {
         const freshTx = this.store.getTx(tx.id);
@@ -9715,10 +9650,11 @@ export class ApyxFlashLoopEngine {
           effectiveGasPriceWei: effectiveGasPrice?.toString() ?? null,
           feeEth,
           debtDeltaUsdc: -scaleBigInt(repaidAssets, loanDec, 2),
+          contextJson: JSON.stringify({ ...ctx, receiptEvidenceVersion: 1 }),
           error: null,
           updatedAt: nowMs,
         });
-        const targets = this.store.listActivePositions('live').filter(p => !p.vaultAddress || lower(p.vaultAddress) === lower(vaultAddr));
+        const targets = this.store.listActivePositions('live').filter(p => this.positionBelongsToMarket(p, vaultAddr, marketIdLower));
         const totalShares = targets.reduce((s, p) => s + BigInt(p.borrowSharesRaw), 0n);
         const repaySnapshots: ReorgPositionSnapshot[] = [];
         let usedRepaid = 0n;
@@ -9750,10 +9686,12 @@ export class ApyxFlashLoopEngine {
             ...pos,
             borrowSharesRaw: (prevShares > allocShares ? prevShares - allocShares : 0n).toString(),
             repaidDebtUsdcRaw: (BigInt(pos.repaidDebtUsdcRaw) + allocRepaid).toString(),
+            realizedPnlUsdc: allocRepaid === 0n ? pos.realizedPnlUsdc
+              : Math.round(((pos.realizedPnlUsdc ?? 0) - scaleBigInt(allocRepaid, loanDec, 2)) * 100) / 100,
             updatedAt: nowMs,
           });
         }
-        if (initialFinality === 'tip_confirmed' && repaySnapshots.length > 0) {
+        if (initialFinality === 'tip_confirmed') {
           this.store.setMeta(`repay_applied:${freshTx.id}`, JSON.stringify(repaySnapshots));
         }
         if (freshTx.walletAddress && freshTx.operatorAddress) {
@@ -9771,25 +9709,9 @@ export class ApyxFlashLoopEngine {
       const marketMeta = this.activeMarketMeta();
       const marketIdLower = ctx?.marketId ?? marketMeta.marketIdLower;
       const loanDec = ctx?.loanDecimals ?? marketMeta.loanDecimals;
-      const evt = vaultAddr ? parseReceiptDeLoopEvent(receipt.logs, vaultAddr) : null;
-      const repayEvt = vaultAddr ? parseReceiptMorphoRepayEvent(receipt.logs, vaultAddr, marketIdLower) : null;
-      const withdrawColEvt = vaultAddr ? parseReceiptMorphoWithdrawCollateralEvent(receipt.logs, vaultAddr, marketIdLower) : null;
-      const preCol = ctx ? BigInt(ctx.preCollateralApyRaw) : 0n;
-      const preDebt = ctx ? BigInt(ctx.preDebtUsdcRaw) : 0n;
-      const preShares = ctx ? BigInt(ctx.preBorrowSharesRaw) : 0n;
-
-      const withdrawnApy = withdrawColEvt
-        ?? (postPosFresh && postPos && preCol > postPos.collateral ? preCol - postPos.collateral : (ctx ? BigInt(ctx.withdrawApyRaw) : 0n));
-      const repaidUsdc = evt?.repayAssets
-        ?? repayEvt?.assets
-        ?? (postPosFresh && postPos && preDebt > postPos.debt ? preDebt - postPos.debt : 0n);
-      const repaidShares = repayEvt?.shares
-        ?? (postPosFresh && postPos && preShares > postPos.borrowShares
-          ? preShares - postPos.borrowShares
-          : (ctx ? BigInt(ctx.repaySharesRaw) : 0n));
-      const usdcFromSwap = evt?.loanFromSwap ?? (ctx ? BigInt(ctx.minUsdcOutRaw) : repaidUsdc);
-
-      const isVaultEmptied = Boolean(postPosFresh && postPos && postPos.collateral === 0n);
+      if (settlement?.kind !== 'deloop') return;
+      const { withdrawn: withdrawnApy, spent, assets: repaidUsdc, shares: repaidShares, proceeds: usdcFromSwap } = settlement;
+      const saleIssue = collateralSaleIssue(settlement);
       const plannedUnwinds: Array<{ positionId: string; unwindQty: string; fullOnchainClosed: boolean }> = [];
       let settledNow = false;
 
@@ -9811,18 +9733,14 @@ export class ApyxFlashLoopEngine {
           feeEth,
           debtDeltaUsdc: -scaleBigInt(repaidUsdc, loanDec, 2),
           apyDelta: -scaleBigInt(withdrawnApy, APYX_DECIMALS.apyUsd, 6),
-          error: null,
+          contextJson: JSON.stringify({ ...ctx, receiptEvidenceVersion: 1, withdrawnCollateralRaw: withdrawnApy.toString(), collateralSpentRaw: spent?.toString() ?? null }),
+          error: saleIssue,
           updatedAt: nowMs,
         });
         settledNow = true;
 
         const targetIdSet = new Set<string>();
-        if (ctx?.closeAll || isVaultEmptied) {
-          for (const p of this.store.listActivePositions('live')) targetIdSet.add(p.id);
-          if (Array.isArray(ctx?.targetPositionIds)) {
-            for (const pid of ctx.targetPositionIds) targetIdSet.add(pid);
-          }
-        } else if (freshTx.positionId) {
+        if (freshTx.positionId && !ctx?.closeAll) {
           targetIdSet.add(freshTx.positionId);
         } else if (Array.isArray(ctx?.targetPositionIds) && ctx.targetPositionIds.length > 0) {
           for (const pid of ctx.targetPositionIds) targetIdSet.add(pid);
@@ -9833,7 +9751,7 @@ export class ApyxFlashLoopEngine {
         const targets: FlashLoopPositionRecord[] = [];
         for (const pid of targetIdSet) {
           const p = this.store.getPosition(pid);
-          if (p && p.status !== 'closed') targets.push(p);
+          if (p && p.status !== 'closed' && this.positionBelongsToMarket(p, vaultAddr, marketIdLower)) targets.push(p);
         }
         if (targets.length === 0) return;
 
@@ -9890,20 +9808,17 @@ export class ApyxFlashLoopEngine {
             prevRealizedPnlUsdc: pos.realizedPnlUsdc,
             prevClosedAt: pos.closedAt,
             prevAttentionReason: pos.attentionReason,
+            prevCollateralSaleHold: this.store.getMeta(`collateral_sale_hold:${pos.id}`),
             appliedSwapUsdcRaw: allocSwap.toString(),
             appliedRepaidUsdcRaw: allocRepaid.toString(),
           });
 
           const posCol = BigInt(pos.collateralApyRaw);
           const prevClosed = BigInt(pos.closedCollateralApyRaw);
-          const nextClosed = (ctx?.closeAll || isVaultEmptied)
-            ? posCol
-            : (prevClosed + allocWithdrawn > posCol ? posCol : prevClosed + allocWithdrawn);
+          const nextClosed = prevClosed + allocWithdrawn > posCol ? posCol : prevClosed + allocWithdrawn;
           const nextRepaid = BigInt(pos.repaidDebtUsdcRaw) + allocRepaid;
           const fullOnchainClosed = nextClosed >= posCol;
-          const nextBorrowShares = (ctx?.closeAll || isVaultEmptied || fullOnchainClosed)
-            ? 0n
-            : (prevShares > allocShares ? prevShares - allocShares : 0n);
+          const nextBorrowShares = prevShares > allocShares ? prevShares - allocShares : 0n;
 
           const netShort = sub(pos.hedgeQty, pos.unwoundHedgeQty);
           let unwindQty = '0';
@@ -9924,10 +9839,13 @@ export class ApyxFlashLoopEngine {
           const repaidNum = scaleBigInt(allocRepaid, loanDec, 2);
 
           // P1-2：绝不覆写 attention 仓位状态，确保人工核实归档前不可被 deloop 洗白
-          const nextStatus = pos.status === 'attention' ? 'attention' : 'unwinding';
+          const hold = saleIssue ?? this.store.getMeta(`collateral_sale_hold:${pos.id}`);
+          if (saleIssue) this.store.setMeta(`collateral_sale_hold:${pos.id}`, saleIssue);
+          const nextStatus = hold || pos.status === 'attention' ? 'attention' : 'unwinding';
           this.store.updatePosition({
             ...pos,
             status: nextStatus,
+            attentionReason: hold ?? pos.attentionReason,
             borrowSharesRaw: nextBorrowShares.toString(),
             closedCollateralApyRaw: nextClosed.toString(),
             repaidDebtUsdcRaw: nextRepaid.toString(),
@@ -9935,7 +9853,7 @@ export class ApyxFlashLoopEngine {
             realizedPnlUsdc: Math.round(((pos.realizedPnlUsdc ?? 0) + (swapUsdcNum - repaidNum)) * 100) / 100,
             updatedAt: nowMs,
           });
-          plannedUnwinds.push({ positionId: pos.id, unwindQty, fullOnchainClosed });
+          if (!hold) plannedUnwinds.push({ positionId: pos.id, unwindQty, fullOnchainClosed });
         }
         if (initialFinality === 'tip_confirmed' && deloopSnapshots.length > 0) {
           this.store.setMeta(`deloop_applied:${freshTx.id}`, JSON.stringify(deloopSnapshots));
@@ -9943,6 +9861,10 @@ export class ApyxFlashLoopEngine {
       });
 
       if (!settledNow) return;
+      if (saleIssue) {
+        this.scheduleHalt(saleIssue, 'security');
+        this.onAlert?.('apyx-fault', saleIssue);
+      }
       // P0-2 + P1-6：只要该仓存在待平 STRC 既有空单且归属原 Binance 账户一致，即无条件执行平空（不受当前 enableBinanceHedge 开关门控；账户失配则转 attention 并熔断，严禁误平外部仓！）
       const urgentUnwind = ctx?.urgent !== false;
       for (const item of plannedUnwinds) {
@@ -10488,7 +10410,7 @@ export class ApyxFlashLoopEngine {
             }
           }
           markDispatched();
-          await this.hedger.unwindShort(pos.id, netShort, this.configState.config, this.ioStopCtrl.signal, this.getMonitorSnapshot().strc.markPrice, true);
+          await this.hedger.unwindShort(pos.id, netShort, this.configState.config, this.ioStopCtrl.signal, this.getMonitorSnapshot().strc.markPrice, true, true);
         }
         this.tryFinalizePosition(pos.id, true);
         return { referenceId: pos.id, value: this.stateView() };

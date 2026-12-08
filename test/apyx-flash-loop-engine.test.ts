@@ -39,6 +39,7 @@ import {
   planDeLeverageToTargetLtv,
   verifyDeLoopPostLtvInvariant,
 } from '../src/apyx/flash-loop-math.ts';
+import { decodeLoopSettlement } from '../src/apyx/flash-loop-receipt.ts';
 import { ApyxFlashLoopStore, type FlashLoopTxRecord } from '../src/apyx/flash-loop-store.ts';
 import { DEFAULT_FLASH_LOOP_CONFIG, type FlashLoopConfig } from '../src/apyx/flash-loop-types.ts';
 import { hedgeAccountKey } from '../src/apyx/exec-types.ts';
@@ -53,7 +54,7 @@ import { createExecutorServer } from '../src/http.ts';
 import { registerModuleHttp } from '../src/module-routes.ts';
 import { createReadTokens } from '../src/read-token.ts';
 import { addressOf, keccak256 } from '../src/aster/eip712.ts';
-import { hexOf, selector } from '../src/mev/codec.ts';
+import { bytesOf, eventTopic, hexOf, selector } from '../src/mev/codec.ts';
 import { RpcError, type RpcCall, type RpcClient, type RpcOutcome } from '../src/mev/rpc.ts';
 import { createHarness } from './harness.ts';
 import {
@@ -103,12 +104,11 @@ const MORPHO_BORROW_TOPIC = hexOf(
   keccak256(utf8('Borrow(bytes32,address,address,address,uint256,uint256)')),
 ).toLowerCase();
 const coder = AbiCoder.defaultAbiCoder();
-const MOCK_ABI_CODER = coder;
 
 function makePositionAdjustedLog(
   vaultAddress: string,
   caller: string,
-  actionType: 1 | 2 | 3 | 4,
+  actionType: 1 | 2 | 3 | 4 | 5,
   router: string,
   amount0: bigint,
   amount1: bigint,
@@ -123,6 +123,37 @@ function makePositionAdjustedLog(
     ],
     data: coder.encode(['uint256', 'uint256'], [amount0, amount1]),
   };
+}
+
+function openSupplyAndBudget(collateral: bigint, equity: bigint): Array<Record<string, unknown>> {
+  const vaultWord = padTopicAddr(VAULT_ADDR);
+  return [
+    { address: APYX_CONTRACTS.morphoBlue, topics: [eventTopic('SupplyCollateral(bytes32,address,address,uint256)'), MOCK_MARKET_ID, vaultWord, vaultWord],
+      data: coder.encode(['uint256'], [collateral]) },
+    { address: VAULT_ADDR, topics: [eventTopic('EquityBudgetUpdated(uint256,uint256)')], data: coder.encode(['uint256', 'uint256'], [equity + 10n, 10n]) },
+  ];
+}
+
+function repayLog(assets: bigint, shares: bigint) {
+  const vaultWord = padTopicAddr(VAULT_ADDR);
+  return { address: APYX_CONTRACTS.morphoBlue, topics: [eventTopic('Repay(bytes32,address,address,uint256,uint256)'), MOCK_MARKET_ID, vaultWord, vaultWord],
+    data: coder.encode(['uint256', 'uint256'], [assets, shares]) };
+}
+
+function operatorRepayLogs(assets: bigint, shares: bigint) {
+  return [...(assets > 0n ? [repayLog(assets, shares)] : []),
+    makePositionAdjustedLog(VAULT_ADDR, OP_ADDR, 5, APYX_CONTRACTS.morphoBlue, assets, shares)];
+}
+
+function deloopLogs(withdrawn: bigint, assets: bigint, shares: bigint, proceeds: bigint, router: string = FLASH_LOOP_CONTRACTS.pendleV4, sold = withdrawn) {
+  const vaultWord = padTopicAddr(VAULT_ADDR);
+  return [
+    ...(shares > 0n ? [repayLog(assets, shares)] : []),
+    { address: APYX_CONTRACTS.morphoBlue, topics: [eventTopic('WithdrawCollateral(bytes32,address,address,address,uint256)'), MOCK_MARKET_ID, vaultWord, vaultWord],
+      data: coder.encode(['address', 'uint256'], [VAULT_ADDR, withdrawn]) },
+    { address: VAULT_ADDR, topics: [eventTopic('CollateralSaleSettled(uint256,uint256)')], data: coder.encode(['uint256', 'uint256'], [withdrawn, sold]) },
+    makePositionAdjustedLog(VAULT_ADDR, OP_ADDR, 2, router, assets, proceeds),
+  ];
 }
 
 const tempDir = (prefix = 'apyx-fl-test-'): string => makeTempDir(prefix);
@@ -539,6 +570,7 @@ test('live mode: WS newHeads N+1 open + Morpho liquidity dynamic shrinking + Par
       effectiveGasPrice: '0x2cb417800', // 12 gwei
       logs: [
         makeMorphoBorrowLog(VAULT_ADDR, addedDebt, addedShares),
+        ...openSupplyAndBudget(addedCol, 2_000n * 10n ** 6n),
         makePositionAdjustedLog(VAULT_ADDR, OP_ADDR, 1, FLASH_LOOP_CONTRACTS.paraswapV62, addedCol, addedDebt),
       ],
     });
@@ -586,7 +618,7 @@ test('live mode: WS newHeads N+1 open + Morpho liquidity dynamic shrinking + Par
       status: '0x1',
       gasUsed: '0xbb800',
       effectiveGasPrice: '0x2cb417800',
-      logs: [makePositionAdjustedLog(VAULT_ADDR, OP_ADDR, 2, FLASH_LOOP_CONTRACTS.pendleV4, addedDebt, 158_000n * 1_000_000n)],
+      logs: deloopLogs(addedCol, addedDebt, addedShares, 158_000n * 1_000_000n, FLASH_LOOP_CONTRACTS.pendleV4),
     });
 
     nowMs += 12_000;
@@ -787,7 +819,7 @@ test('crash-restart recovery (L095/L212/L213): reorg blockHash guard, idempotent
     status: '0x1',
     gasUsed: '0xc3500',
     effectiveGasPrice: '0x2cb417800',
-    logs: [makePositionAdjustedLog(VAULT_ADDR, OP_ADDR, 1, FLASH_LOOP_CONTRACTS.paraswapV62, 4_500n * 10n ** 18n, 4_000n * 1_000_000n)],
+    logs: [...openSupplyAndBudget(4_500n * 10n ** 18n, 2_000n * 10n ** 6n), makeMorphoBorrowLog(VAULT_ADDR, 4_000n * 10n ** 6n, 4_000n * 10n ** 12n), makePositionAdjustedLog(VAULT_ADDR, OP_ADDR, 1, FLASH_LOOP_CONTRACTS.paraswapV62, 4_500n * 10n ** 18n, 4_000n * 1_000_000n)],
   });
 
   const eng2 = new ApyxFlashLoopEngine({
@@ -1339,6 +1371,7 @@ test('R3 [P0-1 / P1-4]: builder uncertain outcome (HTTP 503/504) keeps inflight/
       effectiveGasPrice: '0x2cb417800',
       logs: [
         makeMorphoBorrowLog(VAULT_ADDR, debt1, shares1),
+        ...openSupplyAndBudget(col1, 2_000n * 10n ** 6n),
         makePositionAdjustedLog(VAULT_ADDR, OP_ADDR, 1, FLASH_LOOP_CONTRACTS.paraswapV62, col1, debt1),
       ],
     });
@@ -1373,7 +1406,7 @@ test('R3 [P0-1 / P1-4]: builder uncertain outcome (HTTP 503/504) keeps inflight/
       status: '0x1',
       gasUsed: '0xbb800',
       effectiveGasPrice: '0x2cb417800',
-      logs: [makePositionAdjustedLog(VAULT_ADDR, OP_ADDR, 2, FLASH_LOOP_CONTRACTS.pendleV4, debt1, 6_500n * 1_000_000n)],
+      logs: deloopLogs(col1, debt1, shares1, 6_500n * 1_000_000n, FLASH_LOOP_CONTRACTS.pendleV4),
     });
     await engine.maintenanceTick();
     assert.equal(engine.stateView().activePositions.length, 0);
@@ -1514,7 +1547,7 @@ test('R3 [P0-2 / P0-3]: multi-position closeAll BigInt pro-rata conservation, co
       status: '0x1',
       gasUsed: '0xc0000',
       effectiveGasPrice: '0x2cb417800',
-      logs: [makePositionAdjustedLog(VAULT_ADDR, OP_ADDR, 2, FLASH_LOOP_CONTRACTS.pendleV4, totalRepaid, totalSwap)],
+      logs: deloopLogs(30_000n * 10n ** 18n, totalRepaid, 21_600n * 10n ** 12n, totalSwap, FLASH_LOOP_CONTRACTS.pendleV4),
     });
 
     // P0-3: fire 3 concurrent maintenanceTick() calls -> single-flight reconcile settles ONCE without double unwind!
@@ -1612,7 +1645,7 @@ test('R3 [P0-2 / P0-3]: multi-position closeAll BigInt pro-rata conservation, co
   }
 });
 
-test('R3 [P0-4 / P1-1 / P2-1 / P2-3]: legacy wsRpcUrl stripping, Morpho Borrow log / lagging RPC retry / market() fallback, ethPriceUsd routing, and 18d entryVaultRate18', async () => {
+test('R3 [P0-4 / P1-1 / P2-1 / P2-3]: legacy wsRpcUrl stripping, partial Borrow logs remain pending until the exact shares arrive, ethPriceUsd routing, and 18d entryVaultRate18', async () => {
   const dir = tempDir('apyx-fl-p11-');
   const nowMs = 1_800_000_000_000;
 
@@ -1690,7 +1723,7 @@ test('R3 [P0-4 / P1-1 / P2-1 / P2-3]: legacy wsRpcUrl stripping, Morpho Borrow l
       status: '0x1',
       gasUsed: '0xc3500',
       effectiveGasPrice: '0x2cb417800',
-      logs: [makePositionAdjustedLog(VAULT_ADDR, OP_ADDR, 1, FLASH_LOOP_CONTRACTS.paraswapV62, 5_000n * 10n ** 18n, 10_000n * 1_000_000n)],
+      logs: [...openSupplyAndBudget(5_000n * 10n ** 18n, 2_000n * 10n ** 6n), makePositionAdjustedLog(VAULT_ADDR, OP_ADDR, 1, FLASH_LOOP_CONTRACTS.paraswapV62, 5_000n * 10n ** 18n, 10_000n * 1_000_000n)],
     });
     engine.store.insertTx({
       id: 'tx-lag-1',
@@ -1735,11 +1768,15 @@ test('R3 [P0-4 / P1-1 / P2-1 / P2-3]: legacy wsRpcUrl stripping, Morpho Borrow l
       updatedAt: nowMs,
     });
     await engine.maintenanceTick();
+    assert.equal(engine.store.getPositionByOpenTxHash(txHashLag), null, 'newer snapshots do not prove the shares borrowed in this transaction');
+    const lagReceipt = chain.receipts.get(txHashLag)!;
+    (lagReceipt.logs as unknown[]).push(makeMorphoBorrowLog(VAULT_ADDR, 10_000n * 10n ** 6n, 9_123_456_789_012_345n));
+    await engine.maintenanceTick();
     const posLag = engine.store.getPositionByOpenTxHash(txHashLag)!;
-    assert.equal(posLag.borrowSharesRaw, '9123456789012345', 'lagging RPC retry must capture true post-block borrowShares');
+    assert.equal(posLag.borrowSharesRaw, '9123456789012345', 'late Borrow evidence supplies the exact shares');
     assert.equal(posLag.entryVaultRate18, preciseVaultRate18.toString(), 'full 18-decimal entryVaultRate18 must be persisted');
 
-    // P1-1 Case 3: Receipt WITHOUT Borrow log AND RPC stays stuck below confirm block -> falls back to Morpho.market() SharesMathLib conversion (1e6 scale, NOT raw 6d)
+    // P1-1 Case 3: Missing Borrow evidence stays pending even if current market totals are available
     const txHashMkt = '0x' + 'c2'.repeat(32);
     const blkMkt = 26_572_999; // chain.blockNumber stays at 26_572_901 (< 26_572_999)
     const bhMkt = '0x' + 'd2'.repeat(32);
@@ -1753,7 +1790,7 @@ test('R3 [P0-4 / P1-1 / P2-1 / P2-3]: legacy wsRpcUrl stripping, Morpho Borrow l
       status: '0x1',
       gasUsed: '0xc3500',
       effectiveGasPrice: '0x2cb417800',
-      logs: [makePositionAdjustedLog(VAULT_ADDR, OP_ADDR, 1, FLASH_LOOP_CONTRACTS.paraswapV62, 5_000n * 10n ** 18n, debtMkt)],
+      logs: [...openSupplyAndBudget(5_000n * 10n ** 18n, 2_000n * 10n ** 6n), makePositionAdjustedLog(VAULT_ADDR, OP_ADDR, 1, FLASH_LOOP_CONTRACTS.paraswapV62, 5_000n * 10n ** 18n, debtMkt)],
     });
     engine.store.insertTx({
       id: 'tx-mkt-1',
@@ -1798,12 +1835,8 @@ test('R3 [P0-4 / P1-1 / P2-1 / P2-3]: legacy wsRpcUrl stripping, Morpho Borrow l
       updatedAt: nowMs + 1,
     });
     await engine.maintenanceTick();
-    const posMkt = engine.store.getPositionByOpenTxHash(txHashMkt)!;
-    // market has 9M assets / 8.1M*1e6 shares => 10_000e6 * 0.9e6 = ~9_000_000_000_000_000n
-    const m = chain.morphoMarket!;
-    const expectedShares = (debtMkt * (m.totalBorrowShares + 1_000_000n) + m.totalBorrowAssets) / (m.totalBorrowAssets + 1n);
-    assert.equal(posMkt.borrowSharesRaw, expectedShares.toString());
-    assert.ok(BigInt(posMkt.borrowSharesRaw) > debtMkt * 100_000n, 'must NEVER fall back to unscaled 6d debtDelta');
+    assert.equal(engine.store.getPositionByOpenTxHash(txHashMkt), null, 'latest market totals cannot identify this historical borrow');
+
   } finally {
     await engine.drain();
     rmSync(dir, { recursive: true, force: true });
@@ -2323,6 +2356,7 @@ test('R3 Round-2 [P0-1 L089]: post-submit writeback NEVER downgrades tx already 
           effectiveGasPrice: '0x2cb417800',
           logs: [
             makeMorphoBorrowLog(VAULT_ADDR, addedDebt, addedShares),
+            ...openSupplyAndBudget(addedCol, 2_000n * 10n ** 6n),
             makePositionAdjustedLog(VAULT_ADDR, OP_ADDR, 1, FLASH_LOOP_CONTRACTS.paraswapV62, addedCol, addedDebt),
           ],
         });
@@ -2346,7 +2380,7 @@ test('R3 Round-2 [P0-1 L089]: post-submit writeback NEVER downgrades tx already 
           status: '0x1',
           gasUsed: '0xbb800',
           effectiveGasPrice: '0x2cb417800',
-          logs: [makePositionAdjustedLog(VAULT_ADDR, OP_ADDR, 2, FLASH_LOOP_CONTRACTS.pendleV4, 4_000n * 1_000_000n, 6_600n * 1_000_000n)],
+          logs: deloopLogs(5_000n * 10n ** 18n, 4_000n * 1_000_000n, 3_600n * 10n ** 12n, 6_600n * 1_000_000n, FLASH_LOOP_CONTRACTS.pendleV4),
         });
         await engineRef.maintenanceTick();
       }
@@ -2566,7 +2600,7 @@ test('R3 Round-2 [P0-2 / P1-2 / P1-3 / P2-1]: unconditional short unwind when he
       status: '0x1',
       gasUsed: '0xc0000',
       effectiveGasPrice: '0x2cb417800',
-      logs: [makePositionAdjustedLog(VAULT_ADDR, OP_ADDR, 2, FLASH_LOOP_CONTRACTS.pendleV4, 12_000n * 1_000_000n, 19_500n * 1_000_000n)],
+      logs: deloopLogs(15_000n * 10n ** 18n, 12_000n * 1_000_000n, 15_000_000_000_001n, 19_500n * 1_000_000n, FLASH_LOOP_CONTRACTS.pendleV4),
     });
     await engine.maintenanceTick();
 
@@ -2609,7 +2643,7 @@ test('R3 Round-2 [P0-2 / P1-2 / P1-3 / P2-1]: unconditional short unwind when he
       status: '0x1',
       gasUsed: '0xc0000',
       effectiveGasPrice: '0x2cb417800',
-      logs: [makePositionAdjustedLog(VAULT_ADDR, OP_ADDR, 2, FLASH_LOOP_CONTRACTS.pendleV4, 12_000n * 1_000_000n, 19_500n * 1_000_000n)],
+      logs: deloopLogs(15_000n * 10n ** 18n, 12_000n * 1_000_000n, 14_999_999_999_999n, 19_500n * 1_000_000n, FLASH_LOOP_CONTRACTS.pendleV4),
     });
     await engine.maintenanceTick();
 
@@ -3736,6 +3770,7 @@ test('Phase 0 [P0-2]: two-stage finality (tip_confirmed -> finalized), short reo
       effectiveGasPrice: '0x2cb417800',
       logs: [
         makeMorphoBorrowLog(VAULT_ADDR, addedDebt, addedShares),
+        ...openSupplyAndBudget(addedCol, 2_000n * 10n ** 6n),
         makePositionAdjustedLog(VAULT_ADDR, OP_ADDR, 1, FLASH_LOOP_CONTRACTS.paraswapV62, addedCol, addedDebt),
       ],
     });
@@ -3877,6 +3912,7 @@ test('Phase 0 [P0-2]: two-stage finality (tip_confirmed -> finalized), short reo
       effectiveGasPrice: '0x2cb417800',
       logs: [
         makeMorphoBorrowLog(VAULT_ADDR, debt, shares),
+        ...openSupplyAndBudget(col, 2_000n * 10n ** 6n),
         makePositionAdjustedLog(VAULT_ADDR, OP_ADDR, 1, FLASH_LOOP_CONTRACTS.paraswapV62, col, debt),
       ],
     });
@@ -5214,13 +5250,14 @@ test('R3 #44 [P0-1]: deloop & operator_repay reorg roll back local ledger accura
       blockNumber: `0x${blk.toString(16)}`,
       blockHash: repayOldBh,
       status: '0x1',
-      logs: [],
+      logs: operatorRepayLogs(2_000n * 10n ** 6n, 2_000n * 10n ** 6n),
     });
     await engine.maintenanceTick();
     assert.equal(engine.store.getTx('tx-r44-repay')?.finalityState, 'tip_confirmed');
     assert.equal(engine.store.getPosition('pos-r44-p01-deloop')?.borrowSharesRaw, (6_000n * 1_000_000n).toString());
     assert.equal(engine.store.getPosition('pos-r44-p01-deloop')?.repaidDebtUsdcRaw, (2_000n * 1_000_000n).toString());
 
+    assert.equal(engine.store.getPosition('pos-r44-p01-deloop')?.realizedPnlUsdc, -2_000);
     // Finalized reorg replaces nonce 20 with another tx -> MUST restore original borrowSharesRaw & repaidDebtUsdcRaw!
     const repRepayHash = '0x' + 'b2'.repeat(32);
     const repRepayBh = '0x' + 'c2'.repeat(32);
@@ -5249,6 +5286,8 @@ test('R3 #44 [P0-1]: deloop & operator_repay reorg roll back local ledger accura
     assert.equal(afterRepayReorg.status, 'attention');
     assert.equal(afterRepayReorg.borrowSharesRaw, posDebt.toString(), 'operator_repay reorg must roll back borrowSharesRaw');
     assert.equal(afterRepayReorg.repaidDebtUsdcRaw, '0', 'operator_repay reorg must roll back repaidDebtUsdcRaw');
+
+    assert.equal(engine.store.getPosition('pos-r44-p01-deloop')?.realizedPnlUsdc, null, 'orphaned cash repayment must restore the previous cash flow');
 
     // ---- 2) deloop tip_confirmed (closes position) -> finalized replaced rolls back closedCollateral/repaid/borrowShares/closedAt ----
     engine.store.updatePosition({ ...afterRepayReorg, status: 'hedged', attentionReason: null, updatedAt: nowMs });
@@ -5313,7 +5352,7 @@ test('R3 #44 [P0-1]: deloop & operator_repay reorg roll back local ledger accura
       blockNumber: `0x${blk2.toString(16)}`,
       blockHash: deloopOldBh,
       status: '0x1',
-      logs: [],
+      logs: deloopLogs(posCol, posDebt, posDebt, posDebt),
     });
     await engine.maintenanceTick();
     assert.equal(engine.store.getTx('tx-r44-deloop')?.finalityState, 'tip_confirmed');
@@ -5498,7 +5537,7 @@ test('R3 #44 [P0-2]: multi-position partial de-leverage (emergency binary-split 
       blockNumber: `0x${confirmBlk.toString(16)}`,
       blockHash: confirmBh,
       status: '0x1',
-      logs: [],
+      logs: deloopLogs(5_000n * 10n ** 18n, 5_000n * 10n ** 6n, 5_000n * 10n ** 6n, 5_500n * 10n ** 6n, JSON.parse(deloopTx.contextJson!).routerAddress),
     });
     await engine.maintenanceTick();
     // Next tick runs reconcileOnchainPositionConservation after finalized
@@ -6896,19 +6935,14 @@ test('v0.206.0 [P0 #2]: off-hours de-leveraging genuinely lowers LTV below cap (
     chain.finalizedBlockNumber = confirmBlk;
     chain.blockHashes.set(confirmBlk, confirmHash);
     chain.receipts.set(deloopTx.txHash!, {
+      transactionHash: deloopTx.txHash,
       status: '0x1',
       blockNumber: `0x${confirmBlk.toString(16)}`,
       blockHash: confirmHash,
       gasUsed: '0x90000',
       effectiveGasPrice: '0x3b9aca00',
-      logs: [{
-        address: VAULT_ADDR,
-        topics: [MORPHO_LOOP_POSITION_ADJUSTED_TOPIC, '0x0000000000000000000000000000000000000000000000000000000000000002'],
-        data: MOCK_ABI_CODER.encode(
-          ['uint256', 'uint256', 'uint256', 'uint256', 'uint256', 'uint256'],
-          [0n, 0n, wdCol, repaidUsdc, repShares, 0n],
-        ),
-      }],
+      logs: deloopLogs(wdCol, repaidUsdc, repShares, repaidUsdc, JSON.parse(deloopTx.contextJson!).routerAddress),
+
     });
     await engine.maintenanceTick();
     assert.equal(engine.store.getTx(deloopTx.id)?.status, 'confirmed');
@@ -7091,19 +7125,15 @@ test('v0.206.0 [P1 #1]: failover ambiguous send (Endpoint A timeout + Endpoint B
     chain.debtUsdc = flRaw;
     chain.borrowShares = flRaw;
     chain.receipts.set(inflightTx.txHash!, {
+      transactionHash: inflightTx.txHash,
       status: '0x1',
       blockNumber: `0x${mineBlk.toString(16)}`,
       blockHash: mineHash,
       gasUsed: '0x90000',
       effectiveGasPrice: '0x3b9aca00',
-      logs: [{
-        address: VAULT_ADDR,
-        topics: [MORPHO_LOOP_POSITION_ADJUSTED_TOPIC, '0x0000000000000000000000000000000000000000000000000000000000000001'],
-        data: MOCK_ABI_CODER.encode(
-          ['uint256', 'uint256', 'uint256', 'uint256', 'uint256', 'uint256'],
-          [eqRaw, flRaw, mintedCol, 0n, flRaw, 0n],
-        ),
-      }],
+      logs: [...openSupplyAndBudget(mintedCol, eqRaw), makeMorphoBorrowLog(VAULT_ADDR, flRaw, flRaw),
+        makePositionAdjustedLog(VAULT_ADDR, OP_ADDR, 1, JSON.parse(inflightTx.contextJson!).routerAddress, mintedCol, flRaw)],
+
     });
 
     await engine.maintenanceTick();
@@ -7499,7 +7529,9 @@ test('v0.206.0 [P2 Batch 1]: page equityPerTradeUsdc cap, conservation reconcili
       blockHash: tipHash,
       gasUsed: '0x7a120',
       effectiveGasPrice: '0x3b9aca00',
-      logs: [],
+      logs: [...openSupplyAndBudget(10_000n * 10n ** 18n, 4_000n * 10n ** 6n),
+        makeMorphoBorrowLog(VAULT_ADDR, 8_000n * 10n ** 6n, 8_000n * 10n ** 6n),
+        makePositionAdjustedLog(VAULT_ADDR, OP_ADDR, 1, FLASH_LOOP_CONTRACTS.paraswapV62, 10_000n * 10n ** 18n, 8_000n * 10n ** 6n)],
     });
     engine.store.insertTx({
       id: 'tx-p2-tip-open',
@@ -7736,7 +7768,10 @@ test('v0.206.0 [P2 Batch 1]: page equityPerTradeUsdc cap, conservation reconcili
     }).handleReorgedTx(engine.store.getTx('tx-p2-reorg-atomic'), 'reverted', newHash, null, 'finalized blockHash diverged', new AbortController().signal);
     assert.equal(engine.store.getTx('tx-p2-reorg-atomic')?.finalityState, 'reorged');
     assert.equal(engine.store.getTx('tx-p2-reorg-atomic')?.status, 'reverted');
-    assert.equal(engine.store.getPosition('pos-p2-cons-1')?.closedCollateralApyRaw, '0', 'P2 :6472: atomic rollback must restore closedCollateralApyRaw=0');
+    assert.equal(engine.store.getPosition('pos-p2-cons-1')?.closedCollateralApyRaw, (3_000n * 10n ** 18n).toString(),
+      'a legacy marker without a complete position snapshot cannot establish the previous collateral');
+    assert.equal(engine.store.getPosition('pos-p2-cons-1')?.status, 'attention');
+    assert.ok(engine.store.getMeta('collateral_sale_hold:pos-p2-cons-1'));
 
     // 4) P2 :4311 — When cold wallet disables allowOperatorDeLoop=false, Keeper MUST still allow pure debt repay (operatorRepay) while refusing executeDeLoop!
     // Clear prior security halt from reorg test by restarting cleanly, then triggering an ops halt (security halts intentionally never downgrade to ops).
@@ -9715,6 +9750,7 @@ test('安全审计 [P0-4 / P1-10 / P1-11]：多笔 tip_confirmed 倒序回滚、
     gasUsed: '0x7a120',
     effectiveGasPrice: '0x2540be400',
     logs: [
+      ...openSupplyAndBudget(10_020n * 10n ** 18n, 4_000n * 10n ** 6n),
       makePositionAdjustedLog(VAULT_ADDR, OP_ADDR, 1, FLASH_LOOP_CONTRACTS.paraswapV62, 10_020n * 10n ** 18n, 6_010n * 1_000_000n),
       {
         address: APYX_CONTRACTS.morphoBlue.toLowerCase(),
@@ -9733,6 +9769,8 @@ test('安全审计 [P0-4 / P1-10 / P1-11]：多笔 tip_confirmed 倒序回滚、
     gasUsed: '0x7a120',
     effectiveGasPrice: '0x2540be400',
     logs: [
+      ...openSupplyAndBudget(10_350n * 10n ** 18n, 4_000n * 10n ** 6n),
+      makeMorphoBorrowLog(VAULT_ADDR, 6_000n * 10n ** 6n, 6_000n * 10n ** 6n),
       makePositionAdjustedLog(VAULT_ADDR, OP_ADDR, 1, FLASH_LOOP_CONTRACTS.paraswapV62, 10_350n * 10n ** 18n, 6_000n * 1_000_000n),
     ],
   });
@@ -9878,6 +9916,7 @@ test('安全审计 [P0-4 / P1-10 / P1-11]：多笔 tip_confirmed 倒序回滚、
     gasUsed: '0x927c0', // 600,000
     effectiveGasPrice: '0x4a817c800', // 20 gwei
     logs: [
+      ...openSupplyAndBudget(9_876n * 10n ** 18n, 4_000n * 10n ** 6n),
       makePositionAdjustedLog(VAULT_ADDR, OP_ADDR, 1, FLASH_LOOP_CONTRACTS.paraswapV62, 9_876n * 10n ** 18n, 5_555n * 1_000_000n),
       {
         address: APYX_CONTRACTS.morphoBlue.toLowerCase(),
@@ -11096,7 +11135,7 @@ test('R3 审查回归 [P1-2]：syncBenignReorgReceipt 保护已闭仓 deloop 完
       gasUsed: '0x7a120',
       effectiveGasPrice: '0x2540be400',
       logs: [
-        makePositionAdjustedLog(VAULT_ADDR, OP_ADDR, 2, FLASH_LOOP_CONTRACTS.paraswapV62, 8_000n * 1_000_000n, 13_000n * 1_000_000n),
+        ...deloopLogs(col10k, 8_000n * 1_000_000n, debt8k, 13_000n * 1_000_000n, FLASH_LOOP_CONTRACTS.paraswapV62),
       ],
     });
     await (eng as unknown as { reconcilePendingTxs(s: AbortSignal): Promise<void> }).reconcilePendingTxs(new AbortController().signal);
@@ -11116,7 +11155,7 @@ test('R3 审查回归 [P1-2]：syncBenignReorgReceipt 保护已闭仓 deloop 完
       gasUsed: '0x7a120',
       effectiveGasPrice: '0x2540be400',
       logs: [
-        makePositionAdjustedLog(VAULT_ADDR, OP_ADDR, 2, FLASH_LOOP_CONTRACTS.paraswapV62, 8_005n * 1_000_000n, 12_940n * 1_000_000n),
+        ...deloopLogs(col10k, 8_005n * 1_000_000n, debt8k, 12_940n * 1_000_000n, FLASH_LOOP_CONTRACTS.paraswapV62),
       ],
     });
     await (eng as unknown as { reconcileTipConfirmedFinality(s: AbortSignal): Promise<void> }).reconcileTipConfirmedFinality(new AbortController().signal);
@@ -11137,7 +11176,7 @@ test('R3 审查回归 [P1-2]：syncBenignReorgReceipt 保护已闭仓 deloop 完
       gasUsed: '0x7a120',
       effectiveGasPrice: '0x2540be400',
       logs: [
-        makePositionAdjustedLog(VAULT_ADDR, OP_ADDR, 2, FLASH_LOOP_CONTRACTS.paraswapV62, 8_002n * 1_000_000n, 12_980n * 1_000_000n),
+        ...deloopLogs(col10k, 8_002n * 1_000_000n, debt8k, 12_980n * 1_000_000n, FLASH_LOOP_CONTRACTS.paraswapV62),
       ],
     });
     await (eng as unknown as { reconcileTipConfirmedFinality(s: AbortSignal): Promise<void> }).reconcileTipConfirmedFinality(new AbortController().signal);
@@ -11159,7 +11198,7 @@ test('R3 审查回归 [P1-2]：syncBenignReorgReceipt 保护已闭仓 deloop 完
       gasUsed: '0x7a120',
       effectiveGasPrice: '0x2540be400',
       logs: [
-        makePositionAdjustedLog(VAULT_ADDR, OP_ADDR, 2, FLASH_LOOP_CONTRACTS.paraswapV62, 8_000n * 1_000_000n, 12_950n * 1_000_000n),
+        ...deloopLogs(col10k, 8_000n * 1_000_000n, debt8k, 12_950n * 1_000_000n, FLASH_LOOP_CONTRACTS.paraswapV62),
       ],
     });
     await (eng as unknown as { reconcileTipConfirmedFinality(s: AbortSignal): Promise<void> }).reconcileTipConfirmedFinality(new AbortController().signal);
@@ -11308,7 +11347,7 @@ test('R3 审查回归 [P1-2]：syncBenignReorgReceipt 保护已闭仓 deloop 完
       gasUsed: '0x55730',
       effectiveGasPrice: '0x2540be400',
       logs: [
-        makePositionAdjustedLog(VAULT_ADDR, OP_ADDR, 2, FLASH_LOOP_CONTRACTS.paraswapV62, 3_050n * 1_000_000n, 5_020n * 1_000_000n),
+        ...deloopLogs(4_000n * 10n ** 18n, 3_050n * 1_000_000n, 3_000n * 10n ** 6n, 5_020n * 1_000_000n, FLASH_LOOP_CONTRACTS.paraswapV62),
       ],
     });
     chain.receipts.set(deloopHighHash, {
@@ -11451,7 +11490,7 @@ test('R3 审查回归 [P1-2]：syncBenignReorgReceipt 保护已闭仓 deloop 完
       blockHash: newBhMulti,
       status: '0x1',
       logs: [
-        makePositionAdjustedLog(VAULT_ADDR, OP_ADDR, 4, VAULT_ADDR, 2_010n * 1_000_000n, 2_010n * 1_000_000n),
+        ...operatorRepayLogs( 2_010n * 1_000_000n, 2_010n * 1_000_000n),
       ],
     });
     chain.receipts.set(repayHighHash, {
@@ -11579,6 +11618,7 @@ test('R3 审查回归 [P1-2]：syncBenignReorgReceipt 保护已闭仓 deloop 完
       blockHash: newBhMulti,
       status: '0x1',
       logs: [
+        ...openSupplyAndBudget(10_010n * 10n ** 18n, 4_000n * 10n ** 6n),
         makePositionAdjustedLog(VAULT_ADDR, OP_ADDR, 1, FLASH_LOOP_CONTRACTS.paraswapV62, 10_010n * 10n ** 18n, 6_005n * 1_000_000n),
         {
           address: APYX_CONTRACTS.morphoBlue.toLowerCase(),
@@ -11981,7 +12021,7 @@ test('R3 Round-2 回归 [P1-1]：良性重组直达 finalized 须先校验并重
       gasUsed: '0x7c830', // 510,000
       effectiveGasPrice: '0x2540be400', // 10 gwei
       logs: [
-        makePositionAdjustedLog(VAULT_ADDR, OP_ADDR, 2, FLASH_LOOP_CONTRACTS.paraswapV62, 8_010n * 1_000_000n, 12_920n * 1_000_000n),
+        ...deloopLogs(col10k, 8_010n * 1_000_000n, debt8k, 12_920n * 1_000_000n, FLASH_LOOP_CONTRACTS.paraswapV62),
       ],
     });
 
@@ -12087,6 +12127,7 @@ test('R3 Round-2 回归 [P1-1]：良性重组直达 finalized 须先校验并重
       gasUsed: '0x64190', // 410,000
       effectiveGasPrice: '0x2540be400',
       logs: [
+        ...openSupplyAndBudget(10_300n * 10n ** 18n, 4_000n * 10n ** 6n),
         makePositionAdjustedLog(VAULT_ADDR, OP_ADDR, 1, FLASH_LOOP_CONTRACTS.paraswapV62, 10_300n * 10n ** 18n, 6_050n * 1_000_000n),
         {
           address: APYX_CONTRACTS.morphoBlue.toLowerCase(),
@@ -12252,7 +12293,7 @@ test('R3 Round-2 回归 [P1-1]：良性重组直达 finalized 须先校验并重
       gasUsed: '0x55730',
       effectiveGasPrice: '0x2540be400',
       logs: [
-        makePositionAdjustedLog(VAULT_ADDR, OP_ADDR, 2, FLASH_LOOP_CONTRACTS.paraswapV62, 3_080n * 1_000_000n, 5_040n * 1_000_000n),
+        ...deloopLogs(4_000n * 10n ** 18n, 3_080n * 1_000_000n, 3_000n * 10n ** 6n, 5_040n * 1_000_000n, FLASH_LOOP_CONTRACTS.paraswapV62),
       ],
     });
     await (eng as unknown as { reconcileTipConfirmedFinality(s: AbortSignal): Promise<void> }).reconcileTipConfirmedFinality(new AbortController().signal);
@@ -12777,11 +12818,11 @@ test('审计 P2 & P3：Morpho Repay 解析器真实日志字节、WS 链 ID 拒�
         blockHash: '0x' + '55'.repeat(32),
         status: '0x1',
         logs: [
-          makePositionAdjustedLog(VAULT_ADDR, OP_ADDR, 2, FLASH_LOOP_CONTRACTS.pendleV4, 8_000n * 10n ** 18n, exactRepaidAssets),
+          ...deloopLogs(8_000n * 10n ** 18n, exactRepaidAssets, exactRepaidShares, 8_000n * 10n ** 6n),
           {
             address: APYX_CONTRACTS.morphoBlue,
             topics: [MORPHO_REPAY_TOPIC, MOCK_MARKET_ID, padTopicAddr(OTHER_CALLER), padTopicAddr(VAULT_ADDR)],
-            data: coder.encode(['uint256', 'uint256'], [exactRepaidAssets, exactRepaidShares]),
+            data: coder.encode(['uint256', 'uint256'], [10n, 1n]),
           },
         ],
       };
@@ -12821,7 +12862,7 @@ test('审计 P2 & P3：Morpho Repay 解析器真实日志字节、WS 链 ID 拒�
       // [B-P3-1] 大写 marketId 入参同样精确解析
       assert.deepEqual(
         parseReceiptMorphoRepayEvent(fakeReceipt.logs, VAULT_ADDR, MOCK_MARKET_ID.toUpperCase()),
-        { assets: exactRepaidAssets, shares: exactRepaidShares },
+        { assets: exactRepaidAssets + 10n, shares: exactRepaidShares + 1n },
       );
       // [B-P2-2] lastBlockHead 携带真实 BigInt baseFeePerGasWei 时 JSON.stringify(stateView()) 不抛异常
       (eng as unknown as {
@@ -13493,5 +13534,156 @@ test('审计 P2 & P3：Morpho Repay 解析器真实日志字节、WS 链 ID 拒�
       await engRun.drain();
       rmSync(dir, { recursive: true, force: true });
     }
+  }
+});
+
+test('vault receipt evidence uses the actual equity, market, operator and legacy collateral transfers', () => {
+  const col = 105n;
+  const debt = 45n;
+  const borrow = makeMorphoBorrowLog(VAULT_ADDR, debt, 46n);
+  const [supply, budget] = openSupplyAndBudget(col, 7n);
+  const open = makePositionAdjustedLog(VAULT_ADDR, OP_ADDR, 1, FLASH_LOOP_CONTRACTS.pendleV4, col, debt);
+  const read = (kind: 'open' | 'operator_repay' | 'deloop', logs: unknown[], logsBloom?: string) =>
+    decodeLoopSettlement({ logs, logsBloom }, kind, VAULT_ADDR, OP_ADDR, MOCK_MARKET_ID);
+  const openResult = { kind: 'open', collateral: col, debt, shares: 46n, equity: 7n };
+  assert.deepEqual(read('open', [supply, budget, borrow, open]), openResult);
+  assert.equal(read('open', [budget, borrow, open]), null);
+  assert.equal(read('open', [supply, budget, borrow, { ...open, topics: [MORPHO_LOOP_POSITION_ADJUSTED_TOPIC, padTopicAddr(OWNER_ADDR),
+    '0x' + '1'.padStart(64, '0'), padTopicAddr(FLASH_LOOP_CONTRACTS.pendleV4)] }]), null);
+  assert.equal(read('open', [supply, budget, { ...borrow, topics: [MORPHO_BORROW_TOPIC, FLASH_LOOP_CONTRACTS.morphoApyApxMarketId, padTopicAddr(VAULT_ADDR), padTopicAddr(VAULT_ADDR)] }, open]), null);
+  const legacy = [supply!, borrow, open];
+  const bloomBytes = Buffer.alloc(256);
+  for (const log of legacy) {
+    for (const value of [log.address as string, ...(log.topics as string[])]) {
+      const hash = keccak256(bytesOf(value));
+      for (const pair of [0, 2, 4]) {
+        const bit = ((hash[pair]! << 8) + hash[pair + 1]!) % 2048;
+        const byte = 255 - Math.floor(bit / 8);
+        bloomBytes[byte] = bloomBytes[byte]! | (1 << (bit % 8));
+      }
+    }
+  }
+  assert.equal(read('open', legacy), null, 'an omitted budget event needs proof that the legacy transaction emitted none');
+  assert.deepEqual(read('open', legacy, hexOf(bloomBytes)), { ...openResult, equity: 0n });
+  assert.deepEqual(read('operator_repay', [], '0x' + '0'.repeat(512)), { kind: 'operator_repay', assets: 0n, shares: 0n });
+  assert.equal(read('operator_repay', []), null);
+  assert.deepEqual(read('operator_repay', operatorRepayLogs(0n, 0n)), { kind: 'operator_repay', assets: 0n, shares: 0n });
+  assert.equal(read('operator_repay', [makePositionAdjustedLog(VAULT_ADDR, OWNER_ADDR, 4, APYX_CONTRACTS.morphoBlue, 30n, 31n), repayLog(30n, 31n)]), null);
+  assert.equal(read('operator_repay', [makePositionAdjustedLog(VAULT_ADDR, OP_ADDR, 5, APYX_CONTRACTS.morphoBlue, 30n, 32n), repayLog(30n, 31n)]), null);
+
+  const all = deloopLogs(col, debt, 46n, 100n);
+  const expected = { kind: 'deloop', withdrawn: col, spent: 100n, assets: debt, shares: 46n, proceeds: 100n };
+  assert.deepEqual(read('deloop', deloopLogs(col, debt, 46n, 100n, FLASH_LOOP_CONTRACTS.pendleV4, 100n)), expected);
+  const transfer = (from: string, to: string, amount: bigint, index: number) => ({ address: APYX_CONTRACTS.apyUsd,
+    topics: [eventTopic('Transfer(address,address,uint256)'), padTopicAddr(from), padTopicAddr(to)],
+    data: coder.encode(['uint256'], [amount]), logIndex: '0x' + index.toString(16) });
+  const indexed = [
+    { ...all[0], logIndex: '0x6' }, { ...all[1], logIndex: '0x7' },
+    transfer(APYX_CONTRACTS.morphoBlue, VAULT_ADDR, col, 8),
+    transfer(VAULT_ADDR, APYX_CONTRACTS.morphoBlue, col, 9),
+    transfer(FLASH_LOOP_CONTRACTS.pendleV4, VAULT_ADDR, 5n, 10),
+    { ...all[3], logIndex: '0xb' },
+  ];
+  assert.deepEqual(read('deloop', indexed), expected);
+  assert.deepEqual(read('deloop', indexed.filter((_, i) => i !== 4)), { ...expected, spent: null });
+});
+
+test('partial receipts survive restart, canonical equity replaces the original amount, and a collateral refund retains the STRC hedge', async () => {
+  const dir = tempDir('apyx-loop-receipt-restart-');
+  const now = 1_810_000_000_000;
+  const block = 26_572_901;
+  const usd = 10n ** 6n;
+  const apy = 10n ** 18n;
+  const chain = defaultMockChain({ blockNumber: block, blockTimestampSec: now / 1000, finalizedBlockNumber: block - 10,
+    collateralApy: 105n * apy, debtUsdc: 45n * usd, borrowShares: 45n * usd, operatorNonce: 2 });
+  const binance: FakeBinanceState = { bid: '99.90', ask: '100.10', now: () => now, shortQty: '0', longQty: '0', openOrders: [], placed: [] };
+  const newEngine = () => new ApyxFlashLoopEngine({ dataDir: dir, getMonitorSnapshot: () => makeSnapshot({ now, blockNumber: chain.blockNumber }),
+    binance: makeFakeBinance(binance), binanceBinding: BINANCE_BINDING, createRpcClient: () => makeFakeRpc(chain), now: () => now, sleep: async () => undefined, log: () => undefined });
+  const signal = new AbortController().signal;
+  let engine = newEngine();
+  const blockHash = (n: number) => '0x' + BigInt(n).toString(16).padStart(64, '0');
+  const openHash = '0x' + 'c2'.repeat(32);
+  const putReceipt = (hash: string, number: number, logs: unknown[], extra = {}) => {
+    chain.blockNumber = number;
+    chain.blockHashes.set(number, blockHash(number));
+    chain.receipts.set(hash, { transactionHash: hash, from: OP_ADDR, to: VAULT_ADDR, blockNumber: '0x' + number.toString(16),
+      blockHash: blockHash(number), status: '0x1', logs, ...extra });
+  };
+  const makeOpen = (equity: bigint) => [...openSupplyAndBudget(105n * apy, equity), makeMorphoBorrowLog(VAULT_ADDR, 45n * usd, 45n * usd),
+    makePositionAdjustedLog(VAULT_ADDR, OP_ADDR, 1, FLASH_LOOP_CONTRACTS.pendleV4, 105n * apy, 45n * usd)];
+  try {
+    await engine.setupWallet(BASE_WALLET);
+    const common = { mode: 'live' as const, positionId: null, status: 'inflight' as const, targetBlock: block, blockNumber: null, blockHash: null,
+      submitMode: 'bundle' as const, routerMode: 'pendle' as const, builderSummaryJson: null, gasUsed: null, effectiveGasPriceWei: null, feeEth: null,
+      equityUsdc: 100, debtDeltaUsdc: 45, apyDelta: 105, walletAddress: VAULT_ADDR, operatorAddress: OP_ADDR, deadlineBlock: block + 15,
+      error: null, createdAt: now, updatedAt: now };
+    engine.store.insertTx({ ...common, id: 'open', nonce: 1, txHash: openHash, kind: 'open', contextJson: JSON.stringify({ equityUsdcRaw: String(100n * usd),
+      marketId: MOCK_MARKET_ID, loanDecimals: 6, marketKey: 'apyusd-usdc', hedgeRatio: 0, enableBinanceHedge: false }) });
+    putReceipt(openHash, block, makeOpen(7n * usd), { transactionHash: '0x' + 'e4'.repeat(32) });
+    await engine.recoverOnBoot(signal);
+    assert.equal(engine.store.getPositionByOpenTxHash(openHash), null);
+    putReceipt(openHash, block, makeOpen(7n * usd).slice(1));
+    await engine.recoverOnBoot(signal);
+    assert.equal(engine.store.getTx('open')?.status, 'inflight');
+    assert.equal(binance.placed.length, 0);
+    await engine.drain();
+    engine = newEngine();
+    putReceipt(openHash, block, makeOpen(7n * usd));
+    await engine.recoverOnBoot(signal);
+    const pos = engine.store.getPositionByOpenTxHash(openHash)!;
+    assert.equal(pos.equityUsdcRaw, String(7n * usd));
+    const oldTx = engine.store.getTx('open')!;
+    const oldContext = JSON.parse(oldTx.contextJson!);
+    delete oldContext.receiptEvidenceVersion;
+    engine.store.updateTx({ ...oldTx, contextJson: JSON.stringify(oldContext) });
+    engine.store.updatePosition({ ...pos, equityUsdc: 100, equityUsdcRaw: String(100n * usd) });
+    await engine.recoverOnBoot(signal);
+    assert.equal(engine.store.getPosition(pos.id)?.equityUsdcRaw, String(7n * usd), 'old, still unfinalized estimates must be rechecked in their original block');
+    putReceipt(openHash, block + 1, makeOpen(0n));
+    await engine.recoverOnBoot(signal);
+    assert.equal(engine.store.getPosition(pos.id)?.equityUsdcRaw, '0');
+    assert.equal(engine.store.getTx('open')?.equityUsdc, 0);
+    chain.finalizedBlockNumber = block + 1;
+    await engine.recoverOnBoot(signal);
+    engine.store.updatePosition({ ...engine.store.getPosition(pos.id)!, hedgeQty: '1.00', hedgeAvgPrice: '100', binanceAccountKey: BINANCE_ACCOUNT_KEY });
+    binance.shortQty = '1.00';
+    const noDebt = '0x' + 'd4'.repeat(32);
+    engine.store.insertTx({ ...common, id: 'repay', nonce: 2, txHash: noDebt, kind: 'operator_repay', contextJson: JSON.stringify({
+      repayAssetsRaw: String(75n * usd), repaySharesRaw: '0', marketId: MOCK_MARKET_ID, preBorrowSharesRaw: String(45n * usd), preDebtUsdcRaw: String(45n * usd) }) });
+    chain.operatorNonce = 3;
+    putReceipt(noDebt, block + 2, [], { logsBloom: '0x' + '0'.repeat(512) });
+    await engine.recoverOnBoot(signal);
+    assert.equal(engine.store.getTx('repay')?.debtDeltaUsdc, 0);
+    assert.equal(engine.store.getPosition(pos.id)?.repaidDebtUsdcRaw, '0');
+    putReceipt(noDebt, block + 3, operatorRepayLogs(9n * usd, 9n * usd));
+    await engine.recoverOnBoot(signal);
+    assert.equal(engine.store.getPosition(pos.id)?.realizedPnlUsdc, -9);
+    putReceipt(noDebt, block + 4, [], { logsBloom: '0x' + '0'.repeat(512) });
+    await engine.recoverOnBoot(signal);
+    assert.equal(engine.store.getPosition(pos.id)?.realizedPnlUsdc, null);
+    assert.equal(engine.store.getPosition(pos.id)?.borrowSharesRaw, String(45n * usd));
+
+    const closeHash = '0x' + 'd5'.repeat(32);
+    const foreign = { ...engine.store.getPosition(pos.id)!, id: 'other-market', openTxHash: '0x' + 'd6'.repeat(32), marketId: FLASH_LOOP_CONTRACTS.morphoApyApxMarketId };
+    engine.store.insertPosition(foreign);
+    engine.store.insertTx({ ...common, id: 'close', nonce: 3, txHash: closeHash, kind: 'deloop', contextJson: JSON.stringify({
+      targetPositionIds: [pos.id, foreign.id], closeAll: true, marketId: MOCK_MARKET_ID }) });
+    chain.operatorNonce = 4;
+    chain.collateralApy = chain.debtUsdc = chain.borrowShares = 0n;
+    putReceipt(closeHash, block + 5, deloopLogs(105n * apy, 45n * usd, 45n * usd, 105n * usd, FLASH_LOOP_CONTRACTS.pendleV4, 100n * apy));
+    await engine.recoverOnBoot(signal);
+    assert.equal(engine.store.getPosition(pos.id)?.status, 'attention');
+    assert.equal(engine.store.getPosition(pos.id)?.closedCollateralApyRaw, String(105n * apy));
+    assert.equal(JSON.parse(engine.store.getTx('close')!.contextJson!).collateralSpentRaw, String(100n * apy));
+    assert.equal(engine.store.getPosition(foreign.id)?.closedCollateralApyRaw, '0');
+    await engine.drain();
+    engine = newEngine();
+    await engine.recoverOnBoot(signal);
+    assert.equal(engine.store.getPosition(pos.id)?.unwoundHedgeQty, '0');
+    assert.equal(binance.placed.length, 0);
+    assert.equal(binance.shortQty, '1.00');
+  } finally {
+    await engine.drain();
+    rmSync(dir, { recursive: true, force: true });
   }
 });

@@ -467,7 +467,7 @@ export class ApyxFlashLoopStore {
       updatePosition: this.db.prepare(`
         UPDATE fl_positions SET
           status = ?, equity_usdc = ?, debt_usdc = ?, collateral_apy = ?,
-          debt_usdc_raw = ?, collateral_apy_raw = ?, borrow_shares_raw = ?,
+          equity_usdc_raw = ?, debt_usdc_raw = ?, collateral_apy_raw = ?, borrow_shares_raw = ?, entry_price_usdc = ?,
           closed_collateral_apy_raw = ?, repaid_debt_usdc_raw = ?,
           close_tx_hash = ?, target_hedge_qty = ?, hedge_qty = ?, unwound_hedge_qty = ?,
           hedge_avg_price = ?, unwind_avg_price = ?, hedge_fee_usdc = ?,
@@ -783,7 +783,7 @@ export class ApyxFlashLoopStore {
   updatePosition(pos: FlashLoopPositionRecord): void {
     this.stmts.updatePosition.run(
       pos.status, pos.equityUsdc, pos.debtUsdc, pos.collateralApy,
-      pos.debtUsdcRaw, pos.collateralApyRaw, pos.borrowSharesRaw,
+      pos.equityUsdcRaw, pos.debtUsdcRaw, pos.collateralApyRaw, pos.borrowSharesRaw, pos.entryPriceUsdc,
       pos.closedCollateralApyRaw, pos.repaidDebtUsdcRaw,
       pos.closeTxHash, pos.targetHedgeQty, pos.hedgeQty, pos.unwoundHedgeQty,
       pos.hedgeAvgPrice, pos.unwindAvgPrice, pos.hedgeFeeUsdc,

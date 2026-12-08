@@ -23,7 +23,7 @@ import {
   type MorphoMarketMetrics,
   type StrcComparisonMetrics,
 } from './model.ts';
-import { buildOnchainMorphoFallback, createApyxMorphoClient, type ApyxMorphoClient } from './morpho.ts';
+import { buildOnchainMorphoFallback, describeMorphoOnchainSources, createApyxMorphoClient, type ApyxMorphoClient } from './morpho.ts';
 import { createApyxRpcClient, type ApyxRpcClient, type CurveSwapScanGapInfo, type CurveSwapScanResult, type FetchImpl, type OnchainSnapshotResult } from './rpc.ts';
 import { createApyxStore, type ApyxStorageErrorEvent, type ApyxStore } from './store.ts';
 import { createApyxStrcClient, type ApyxStrcClient, type StrcPerpetualQuoteInput, type StrcReferencePrice } from './strc.ts';
@@ -655,7 +655,7 @@ export function createApyxFeed(options: ApyxFeedOptions = {}): ApyxFeed {
               discoveryComplete: false,
               at: now(),
               error: hasOnchainIrm ? null : `${msg}，已降级为链上核心市场`,
-              detail: `${hasOnchainIrm ? '链上 IRM 直读' : '链上核心池兜底'} ${fallbackMarkets.length} 池，市场发现不完整（${msg}）`,
+              detail: `${describeMorphoOnchainSources(fallbackMarkets)} ${fallbackMarkets.length} 池，市场发现不完整（${msg}）`,
             };
           } else {
             morphoHealth = { ok: false, discoveryComplete: false, at: morphoHealth.at, error: msg, detail: null };

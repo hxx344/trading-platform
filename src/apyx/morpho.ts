@@ -347,6 +347,7 @@ interface RawGraphqlPage {
 
 function appendGraphqlPage(
   payload: RawGraphqlPage | null,
+  lastMarketIds: Partial<Record<'byCollateral' | 'byLoan', string>>,
   parsed: MorphoMarketMetrics[],
   spots: MorphoSpotPrices,
   log: (line: string) => void,
@@ -356,7 +357,8 @@ function appendGraphqlPage(
     error = 'Morpho GraphQL 查询异常';
   }
   let hasMore = false;
-  for (const items of [payload?.data?.byCollateral?.items, payload?.data?.byLoan?.items]) {
+  for (const direction of ['byCollateral', 'byLoan'] as const) {
+    const items = payload?.data?.[direction]?.items;
     if (!Array.isArray(items)) {
       error ??= 'Morpho GraphQL 缺少市场列表';
       continue;
@@ -367,6 +369,12 @@ function appendGraphqlPage(
       try {
         const market = parseGraphqlMarket(item, spots);
         if (market) {
+          const previous = lastMarketIds[direction];
+          if (previous && market.marketId <= previous) {
+            error ??= 'Morpho GraphQL 同方向市场分页重复或倒序';
+          } else {
+            lastMarketIds[direction] = market.marketId;
+          }
           parsed.push(market);
           continue;
         }
@@ -380,12 +388,15 @@ function appendGraphqlPage(
   return { hasMore, error };
 }
 
+export function describeMorphoOnchainSources(markets: readonly MorphoMarketMetrics[]): string {
+  if (markets.every(m => m.source === 'onchain_irm')) return '链上 IRM 直读';
+  return markets.some(m => m.source === 'onchain_irm') ? '链上核心池' : '链上核心池兜底';
+}
+
 function morphoOutcome(markets: MorphoMarketMetrics[], graphqlError: string | null): MorphoFetchOutcome {
   const hasIrm = markets.some(m => m.source === 'onchain_irm');
   const onchainOnly = graphqlError !== null && markets.length > 0 && markets.every(m => m.source !== 'graphql');
-  const source = hasIrm
-    ? (onchainOnly ? '链上 IRM 直读' : '链上 IRM + GraphQL')
-    : (onchainOnly ? '链上核心池兜底' : 'GraphQL');
+  const source = onchainOnly ? describeMorphoOnchainSources(markets) : (hasIrm ? '链上 IRM + GraphQL' : 'GraphQL');
   let detail = `${source} ${markets.length} 池`;
   let error = hasIrm ? null : graphqlError;
   if (graphqlError !== null) {
@@ -415,6 +426,7 @@ export function createApyxMorphoClient(options: ApyxMorphoOptions = {}): ApyxMor
       }
       const reqSignal = anySignal([signal], timeoutMs);
       const parsed: MorphoMarketMetrics[] = [];
+      const lastMarketIds: Partial<Record<'byCollateral' | 'byLoan', string>> = {};
       let graphqlError: string | null = null;
       let errorCooldownMs = ERROR_COOLDOWN_MS;
       try {
@@ -440,7 +452,7 @@ export function createApyxMorphoClient(options: ApyxMorphoOptions = {}): ApyxMor
             throw new Error(`Morpho GraphQL 请求失败（HTTP ${response.status}）`);
           }
           const payload = await readJsonResponse(response, { maxBytes: MAX_MORPHO_BYTES, signal: reqSignal }) as RawGraphqlPage | null;
-          const pageResult = appendGraphqlPage(payload, parsed, spots, log);
+          const pageResult = appendGraphqlPage(payload, lastMarketIds, parsed, spots, log);
           graphqlError ??= pageResult.error;
           if (!pageResult.hasMore) break;
           if (page + 1 === MAX_MORPHO_PAGES) {

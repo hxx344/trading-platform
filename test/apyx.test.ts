@@ -369,6 +369,25 @@ test('Morpho 双向分页合并重复市场；后页中断和达到上限时保�
   assert.equal(limited.result.markets.length, 200);
 });
 
+test('Morpho 同一方向跨页未向前推进时保留有效记录并标出缺口', async () => {
+  const spots = { apxSpotMid: null, apyInApxMid: null, apyImpliedUsd: null };
+  const first = Array.from({ length: 50 }, (_, i) => graphqlMarket(i + 1));
+  for (const lastId of [50, 47]) {
+    const client = createApyxMorphoClient({ fetchImpl: async (_url, init) => {
+      const { variables: { skip } } = JSON.parse(String(init.body));
+      return jsonResponse({ data: {
+        byCollateral: { items: skip === 0 ? [graphqlMarket(1)] : [] },
+        byLoan: { items: skip === 0 ? first : [graphqlMarket(lastId), graphqlMarket(51)] },
+      } });
+    } });
+    const result = await client.fetchMarkets(new Map(), spots);
+    assert.equal(result.ok, true);
+    assert.equal(result.graphqlOk, false);
+    assert.equal(result.markets.length, 51);
+    assert.match(result.detail, /市场发现不完整.*分页/);
+  }
+});
+
 test('STRC 行情优先复用监控、降级 Binance 公开接口、拒绝臆测周期并处理 451', async () => {
   const t = 1_775_376_000_000;
   const live: PerpetualQuote[] = [
@@ -1325,6 +1344,12 @@ test('P1-12：Morpho GraphQL 宕机/超时/下线时无缝以链上 Multicall3+I
   assert.equal(resDown.markets[1]!.source, 'onchain_irm');
   assert.equal(resDown.markets[1]!.borrowApy, 0.07451);
 
+  const oneIrm = new Map(onchainDetails);
+  oneIrm.delete(MORPHO_CORE_MARKETS[1].marketId);
+  const mixed = await downClient.fetchMarkets(onchainCore, spots, undefined, oneIrm);
+  assert.match(mixed.detail, /^链上核心池 2 池/);
+  assert.deepEqual(mixed.markets.map(m => m.source), ['onchain_irm', 'onchain_fallback']);
+
   // GraphQL 正常且返回旧 core borrowApy + 1 个新发现的高 TVL 池：核心池仍采信链上 IRM，同时保留新池
   const extraId = '0x' + '99'.repeat(32);
   const upClient = createApyxMorphoClient({
@@ -1370,7 +1395,7 @@ test('P1-12：Morpho GraphQL 宕机/超时/下线时无缝以链上 Multicall3+I
                 price: '990000000000000000000000',
               },
             },
-          ],
+          ].sort((a, b) => a.marketId.localeCompare(b.marketId)),
         },
         byLoan: { items: [] },
       },

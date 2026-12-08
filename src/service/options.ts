@@ -19,7 +19,7 @@ import { AI_TICK_MS, createOptionsAiService, type OptionsAiService } from '../op
 import { OPTIONS_AI_DATABASE, openOptionsAiStore } from '../options/ai-store.ts';
 import { createOptionsClient, type OptionsClient } from '../options/client.ts';
 import { HEDGE_MAX_PCT, HEDGE_MIN_PCT, validHedgeRatio } from '../options/hedge.ts';
-import { SCHEDULE_TICK_MS, createOptionsEngine, type OptionsEngine, type Task } from '../options/engine.ts';
+import { SCHEDULE_TICK_MS, createOptionsEngine, type EngineOptions, type OptionsEngine, type Task } from '../options/engine.ts';
 import { MARKET_REFRESH_MS, createOptionMarket, type OptionMarket } from '../options/market.ts';
 import { openOptionsStore, type OptionsStore } from '../options/store.ts';
 import { DEFAULT_ESTIMATES, STRATEGY_MODES, type StrategyMode, type TaskStrategyMode } from '../options/strategy.ts';
@@ -111,6 +111,27 @@ export async function prepareOptions(config: OptionsConfig, credentials: LiveCre
 
 /** failed and stopped are the engine's end states for a task none of whose orders filled (see finishTask). */
 export const endedUnfilled = (task: Pick<Task, 'status'>): boolean => task.status === 'failed' || task.status === 'stopped';
+
+/** The engine's hooks into the AI proposals. `ai` answers null until the AI service exists: it is built after the engine it needs. */
+export function optionsAiHooks(ai: () => OptionsAiService | null): Required<Pick<EngineOptions, 'onTaskAccepted' | 'onTaskFinished' | 'recheckCustomProposal'>> {
+  return {
+    onTaskAccepted: task => {
+      if (task.type === 'open' && task.aiProposalId) ai()?.markExecuted(task.aiProposalId, task.id);
+      else if (task.type === 'close') ai()?.markCloseExecuted(task.id);
+    },
+    onTaskFinished: task => { if (endedUnfilled(task)) ai()?.reopenUnfilled(task.id); },
+    recheckCustomProposal: proposalId => {
+      const service = ai();
+      if (!service) throw new ContractError(404, 'not_found', '未启用期权 AI 提案');
+      return service.resolveOpenProposal(proposalId);
+    },
+  };
+}
+
+/** A task that ended while the AI service was not up yet (a restart's reconciliation) is caught up here. */
+export function reopenUnfilledProposals(engine: Pick<OptionsEngine, 'state'>, ai: Pick<OptionsAiService, 'reopenUnfilled'>): void {
+  for (const task of Object.values(engine.state().tasks)) if (endedUnfilled(task)) ai.reopenUnfilled(task.id);
+}
 
 export function createEngineFor(runtime: OptionsRuntime, { notify, log, now = Date.now, sleep, onTaskAccepted, onTaskFinished, recheckCustomProposal }: { notify: (text: string) => void; log: (line: string) => void; now?: () => number; sleep?: (ms: number) => Promise<void>; onTaskAccepted?: (task: Task) => void; onTaskFinished?: (task: Task) => void; recheckCustomProposal?: (proposalId: string) => { customLimits?: { maxRiskUsd?: number; maxMarginUsd?: number; allowNakedShort?: boolean } } }): OptionsEngine {
   const { config } = runtime;
@@ -354,18 +375,7 @@ export function createOptionsSupervisor(config: OptionsConfig, credentials: Live
         try {
           if (aborter.signal.aborted) throw new OptionsStartError('unreachable', '服务正在停止');
           try {
-            engine = createEngineFor(runtime, {
-              notify, log, ...(now ? { now } : {}),
-              onTaskAccepted: task => {
-                if (task.type === 'open' && task.aiProposalId) aiRef?.markExecuted(task.aiProposalId, task.id);
-                else if (task.type === 'close') aiRef?.markCloseExecuted(task.id);
-              },
-              onTaskFinished: task => { if (endedUnfilled(task)) aiRef?.reopenUnfilled(task.id); },
-              recheckCustomProposal: proposalId => {
-                if (!aiRef) throw new ContractError(404, 'not_found', '未启用期权 AI 提案');
-                return aiRef.resolveOpenProposal(proposalId);
-              },
-            });
+            engine = createEngineFor(runtime, { notify, log, ...(now ? { now } : {}), ...optionsAiHooks(() => aiRef) });
           } catch (error) { throw new OptionsStartError('state', describe(error)); }
           aiStore = openOptionsAiStore(join(dir, OPTIONS_AI_DATABASE), { defaultQty: config.legQty, log });
           aiRef = createOptionsAiService({
@@ -383,8 +393,7 @@ export function createOptionsSupervisor(config: OptionsConfig, credentials: Live
             log,
             ...(now ? { now } : {}),
           });
-          // A task that ended while the AI service was not up yet (a restart's reconciliation) is caught up here.
-          for (const task of Object.values(engine.state().tasks)) if (endedUnfilled(task)) aiRef.reopenUnfilled(task.id);
+          reopenUnfilledProposals(engine, aiRef);
           views = optionsViews(engine, aiRef);
         } catch (error) {
           try { aiStore?.close(); } catch { /* best effort */ }

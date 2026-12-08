@@ -17,7 +17,7 @@ import { ACTIVE_STATUSES, createOptionsEngine, type TaskStatus } from '../src/op
 import { createOptionMarket } from '../src/options/market.ts';
 import { openOptionsStore } from '../src/options/store.ts';
 import { DEFAULT_ESTIMATES } from '../src/options/strategy.ts';
-import { endedUnfilled, optionsViews } from '../src/service/options.ts';
+import { optionsAiHooks, optionsViews, reopenUnfilledProposals } from '../src/service/options.ts';
 import { FRIDAY, FakeOptions, UID, symbolOf } from './options-fake.ts';
 
 const NEAR_CALL = symbolOf(102_000, 'C', '15NOV26');
@@ -97,19 +97,13 @@ function boot(w: World, { optionsFile = 'options.sqlite', aiFile = OPTIONS_AI_DA
     saveProposal: (record: AiProposalRecord, options?: { supersedeOthers?: boolean }) => { if (failSave?.(record)) throw new Error(STORE_FAULT); saveProposal(record, options); },
   });
   let aiRef: ReturnType<typeof createOptionsAiService> | null = null;
+  const hooks = optionsAiHooks(() => aiRef);
   const engine = createOptionsEngine({
     client, market, store: optStore, uid: UID, now: w.now, notify: () => undefined, log,
-    onTaskAccepted: task => {
-      if (task.type === 'open' && task.aiProposalId) aiRef?.markExecuted(task.aiProposalId, task.id);
-      else if (task.type === 'close') aiRef?.markCloseExecuted(task.id);
-    },
+    ...hooks,
     onTaskFinished: task => {
       if (finishedHookThrows) throw new Error('结束回调故障');
-      if (endedUnfilled(task)) aiRef?.reopenUnfilled(task.id);
-    },
-    recheckCustomProposal: proposalId => {
-      if (!aiRef) throw new ContractError(404, 'not_found', '未启用期权 AI 提案');
-      return aiRef.resolveOpenProposal(proposalId);
+      hooks.onTaskFinished(task);
     },
     sleep: () => new Promise(resolve => setTimeout(resolve, 2)),
     pollMs: 20,
@@ -122,8 +116,8 @@ function boot(w: World, { optionsFile = 'options.sqlite', aiFile = OPTIONS_AI_DA
     orderTimeoutMs: 600, dir: w.dir, runner, notify: () => undefined, log, now: w.now, newId: w.newId, manualCooldownMs: 0,
   });
   aiRef = ai;
-  // The same catch-up as createOptionsSupervisor's start, which cannot run here: its account lock needs Linux.
-  for (const task of Object.values(engine.state().tasks)) if (endedUnfilled(task)) ai.reopenUnfilled(task.id);
+  // createOptionsSupervisor's start cannot run here (its account lock needs Linux); this is the order it calls these in.
+  reopenUnfilledProposals(engine, ai);
   const views = optionsViews(engine, ai);
   const p = {
     engine, ai, views, market, aiStore, optStore,

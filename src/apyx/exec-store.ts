@@ -1,6 +1,7 @@
 // Apyx CoW Swap + Binance STRCUSDT 独立执行状态库 apyx-exec.sqlite（docs/apyx.md 第 6 节）。
 // 强制 WAL + synchronous=FULL + foreign_keys=ON + BEGIN IMMEDIATE；任何建库或写入异常直接抛出（fail-closed），
 // 绝不静默降级为内存缓冲，亦不触碰主库 executor-live.sqlite 或只读监控库 apyx.sqlite。
+import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { ContractError, type PageCursor } from '../contracts.ts';
@@ -2929,10 +2930,105 @@ export class ApyxExecStore {
     return rows.map(r => this.mapKyberOrder(r));
   }
 
-  /** 旧版待核买单可能只有 owner，或尚未关联成交仓位。 */
-  hasAttentionKyberOrder(vault: string): boolean {
-    return !!this.db.prepare(`SELECT 1 FROM apyx_kyber_orders WHERE status = 'attention' AND mode = 'live'
-      AND (owner = ? COLLATE NOCASE OR vault_address = ? COLLATE NOCASE) LIMIT 1`).get(vault, vault);
+  /** 旧版待核买单可能只有 owner，或尚未关联成交仓位；支持按模式与可选钱包地址检查。 */
+  hasAttentionKyberOrder(modeOrVault: ApyxExecMode | string = 'live', makerAddress?: string | null): boolean {
+    if (modeOrVault !== 'live' && modeOrVault !== 'observe') {
+      const vault = modeOrVault;
+      return Boolean(this.db.prepare(`SELECT 1 FROM apyx_kyber_orders WHERE status = 'attention' AND mode = 'live'
+        AND (owner = ? COLLATE NOCASE OR vault_address = ? COLLATE NOCASE) LIMIT 1`).get(vault, vault));
+    }
+    if (makerAddress) {
+      return Boolean(this.db.prepare(`SELECT 1 FROM apyx_kyber_orders WHERE status = 'attention' AND mode = ?
+        AND (owner = ? COLLATE NOCASE OR vault_address = ? COLLATE NOCASE) LIMIT 1`).get(modeOrVault, makerAddress, makerAddress));
+    }
+    return Boolean(this.db.prepare(`SELECT 1 FROM apyx_kyber_orders WHERE status = 'attention' AND mode = ? LIMIT 1`).get(modeOrVault));
+  }
+
+  /** 仅当异常 Kyber 订单已过到期时间或已获链上撤单证明且无未终局成交时，随最后关联异常仓归档同步结清。 */
+  archiveAttentionKyberOrder(orderHash: string, nextStatus: 'canceled' | 'expired', updatedAt: number = Date.now()): boolean {
+    const r = this.db.prepare(
+      `UPDATE apyx_kyber_orders SET status = ?, updated_at = ? WHERE order_hash = ? AND status = 'attention'`,
+    ).run(nextStatus, updatedAt, orderHash.toLowerCase());
+    return Number(r.changes ?? 0) > 0;
+  }
+
+  countOpenPositionsByKyberOrder(orderHash: string, excludePositionId?: string): number {
+    const hashLower = orderHash.toLowerCase();
+    const row = (excludePositionId
+      ? this.db.prepare(
+        `SELECT COUNT(*) AS cnt FROM apyx_positions WHERE kyber_order_hash = ? COLLATE NOCASE AND status != 'closed' AND id != ?`,
+      ).get(hashLower, excludePositionId)
+      : this.db.prepare(
+        `SELECT COUNT(*) AS cnt FROM apyx_positions WHERE kyber_order_hash = ? COLLATE NOCASE AND status != 'closed'`,
+      ).get(hashLower)) as { cnt?: number } | undefined;
+    return Number(row?.cnt ?? 0);
+  }
+
+  hasProvisionalKyberFillForOrder(orderHash: string): boolean {
+    return Boolean(this.db.prepare(
+      `SELECT 1 FROM apyx_kyber_fill_events WHERE order_hash = ? AND state IN ('provisional_hedging', 'provisional_hedged', 'dust_accumulated') LIMIT 1`,
+    ).get(orderHash.toLowerCase()));
+  }
+
+  private ensureKyberAttentionPlaceholder(order: ApyxKyberOrderRecord, reason: string, now: number): void {
+    const hashLower = order.orderHash.toLowerCase();
+    const existing = this.db.prepare(
+      `SELECT 1 FROM apyx_positions WHERE kyber_order_hash = ? COLLATE NOCASE AND status != 'closed' LIMIT 1`,
+    ).get(hashLower);
+    if (existing) return;
+    this.insertPosition({
+      id: `kyb-attn-${randomUUID().slice(0, 12)}`,
+      mode: order.mode,
+      walletMode: order.walletMode,
+      vaultAddress: order.vaultAddress,
+      tradingAddress: order.owner,
+      binanceAccountKey: order.binanceAccountKey ?? null,
+      venue: 'kyber',
+      baseAsset: order.baseAsset,
+      entryVaultRate: order.entryVaultRate,
+      kyberOrderHash: hashLower,
+      sourceFillTxHash: null,
+      sourceFillLogIndex: null,
+      status: 'attention',
+      apxQtyRaw: '0',
+      apxSoldRaw: '0',
+      entryUsdcRaw: '0',
+      exitUsdcRaw: '0',
+      entryAvgPriceUsd: 0,
+      exitAvgPriceUsd: null,
+      anchorCrAtEntry: order.anchorCrAtCreate,
+      hedgeRatio: 0,
+      targetStrcQty: '0',
+      hedgedStrcQty: '0',
+      unwoundStrcQty: '0',
+      hedgeAvgPrice: null,
+      unwindAvgPrice: null,
+      hedgeFeeUsd: 0,
+      realizedPnlUsd: null,
+      openedAt: now,
+      closedAt: null,
+      updatedAt: now,
+      attentionReason: reason,
+    });
+  }
+
+  /** 冷启动为旧库遗留的无关联活跃仓位 attention Kyber 单补齐可核实归档的零数量占位异常仓。 */
+  ensureOrphanAttentionKyberPositions(now: number): number {
+    return this.tx(() => {
+      const rows = this.db.prepare(
+        `SELECT * FROM apyx_kyber_orders o
+         WHERE o.status = 'attention'
+           AND NOT EXISTS (
+             SELECT 1 FROM apyx_positions p
+             WHERE p.kyber_order_hash = o.order_hash COLLATE NOCASE AND p.status != 'closed'
+           )`,
+      ).all() as Record<string, unknown>[];
+      for (const row of rows) {
+        const order = this.mapKyberOrder(row);
+        this.ensureKyberAttentionPlaceholder(order, order.error ?? 'Kyber 历史挂单异常待人工核对', now);
+      }
+      return rows.length;
+    });
   }
 
   listRecentKyberOrders(limit = 30, mode?: ApyxExecMode): ApyxKyberOrderRecord[] {
@@ -3421,16 +3517,16 @@ export class ApyxExecStore {
           params.updatedAt, dust.baseAsset, dust.walletAddress,
         );
       }
-      if (fill.positionId) {
-        const pos = this.getPosition(fill.positionId);
-        if (pos && pos.status !== 'closed') {
-          this.updatePosition({
-            ...pos,
-            status: 'attention',
-            attentionReason: params.reason,
-            updatedAt: params.updatedAt,
-          });
-        }
+      const pos = fill.positionId ? this.getPosition(fill.positionId) : null;
+      if (pos && pos.status !== 'closed') {
+        this.updatePosition({
+          ...pos,
+          status: 'attention',
+          attentionReason: params.reason,
+          updatedAt: params.updatedAt,
+        });
+      } else if (order) {
+        this.ensureKyberAttentionPlaceholder(order, params.reason, params.updatedAt);
       }
       this.setMeta('halt_reason', params.reason);
       this.clearRuntimeIntent();
@@ -3449,6 +3545,7 @@ export class ApyxExecStore {
   }): void {
     this.tx(() => {
       const orderHashNorm = params.orderHash.toLowerCase();
+      const order = this.getKyberOrder(orderHashNorm);
       this.db.prepare(`
         UPDATE apyx_kyber_orders
         SET status = 'attention', updated_at = ?, error = ?
@@ -3461,16 +3558,16 @@ export class ApyxExecStore {
           WHERE tx_hash = ? AND log_index = ?
         `).run(params.updatedAt, params.reason, params.txHash.toLowerCase(), params.logIndex);
       }
-      if (params.positionId) {
-        const pos = this.getPosition(params.positionId);
-        if (pos && pos.status !== 'closed') {
-          this.updatePosition({
-            ...pos,
-            status: 'attention',
-            attentionReason: params.reason,
-            updatedAt: params.updatedAt,
-          });
-        }
+      const pos = params.positionId ? this.getPosition(params.positionId) : null;
+      if (pos && pos.status !== 'closed') {
+        this.updatePosition({
+          ...pos,
+          status: 'attention',
+          attentionReason: params.reason,
+          updatedAt: params.updatedAt,
+        });
+      } else if (order) {
+        this.ensureKyberAttentionPlaceholder(order, params.reason, params.updatedAt);
       }
       this.setMeta('halt_reason', params.reason);
       this.clearRuntimeIntent();

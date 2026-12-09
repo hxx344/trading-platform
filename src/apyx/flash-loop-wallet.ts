@@ -117,6 +117,7 @@ import {
   type DynamicFeePlanInput,
   type LocalCurveApyPoolBundle,
 } from './flash-loop-math.ts';
+import { verifyFlashLoopRouterCalldata } from './flash-loop-router.ts';
 import {
   findFlashLoopMarketById,
   FLASH_LOOP_CONTRACTS,
@@ -126,6 +127,7 @@ import {
   sanitizeFlashLoopError,
   validWsRpcUrl,
   type FlashLoopMarketKey,
+  type FlashLoopRouterMode,
 } from './flash-loop-types.ts';
 import type { BlockHeadInfo } from './flash-loop-watcher.ts';
 import {
@@ -516,7 +518,7 @@ function isHeadValidForWatermark(
   nowMs: number,
   minHeight: number,
   maxHeight?: number,
-): { ok: true; num: number; tsMs: number | null } | { ok: false; reason: string; lagOnly?: boolean; num?: number; tsMs?: number | null } {
+): { ok: true; num: number; tsMs: number } | { ok: false; reason: string; lagOnly?: boolean; num?: number; tsMs?: number | null } {
   if (!block || typeof block !== 'object') return { ok: false, reason: '返回空区块' };
   const obj = block as { number?: unknown; timestamp?: unknown };
   if (typeof obj.number !== 'string' || !/^0x[0-9a-fA-F]+$/.test(obj.number)) {
@@ -526,15 +528,16 @@ function isHeadValidForWatermark(
   if (!Number.isSafeInteger(num) || num <= 0) {
     return { ok: false, reason: '区块号无效' };
   }
-  let tsMs: number | null = null;
-  if (typeof obj.timestamp === 'string' && /^0x[0-9a-fA-F]+$/.test(obj.timestamp)) {
-    const sec = Number(quantity(obj.timestamp));
-    if (Number.isSafeInteger(sec) && sec > 0 && Number.isSafeInteger(sec * 1000)) {
-      tsMs = sec * 1000;
-    }
-    if (tsMs === null || !vaultHeadIsCurrent(num, tsMs, nowMs, 0)) {
-      return { ok: false, reason: `节点区块时间过期或超前(#${num})` };
-    }
+  if (typeof obj.timestamp !== 'string' || !/^0x[0-9a-fA-F]+$/.test(obj.timestamp)) {
+    return { ok: false, reason: '区块时间戳缺失或无效' };
+  }
+  const sec = Number(quantity(obj.timestamp));
+  if (!Number.isSafeInteger(sec) || sec <= 0 || !Number.isSafeInteger(sec * 1000)) {
+    return { ok: false, reason: '区块时间戳缺失或无效' };
+  }
+  const tsMs = sec * 1000;
+  if (!vaultHeadIsCurrent(num, tsMs, nowMs, 0)) {
+    return { ok: false, reason: `节点区块时间过期或超前(#${num})` };
   }
   if (maxHeight !== undefined && num > maxHeight) {
     return { ok: false, reason: `节点块高(${num})异常跳变超出允许上限(${maxHeight})` };
@@ -810,6 +813,61 @@ export function createFailoverFlashLoopRpc(options: FailoverFlashLoopRpcOptions)
     };
   }
 
+  async function checkColdStartMedianPoison(
+    candidateIdx: number,
+    candidateNum: number,
+    t: number,
+    probeTimeout: number,
+    preferBatch: boolean,
+  ): Promise<string | null> {
+    if (highWatermark !== 0 || clients.length < 3) return null;
+    const peerIndices: number[] = [];
+    for (let i = 0; i < clients.length; i++) {
+      if (i !== candidateIdx && clients[i]!.cooldownUntil <= t) {
+        peerIndices.push(i);
+      }
+    }
+    if (peerIndices.length < 2) return null;
+    const probeOne = async (peerIdx: number): Promise<unknown> => {
+      const peer = clients[peerIdx]!.client;
+      if (preferBatch) {
+        try {
+          const outs = await peer.batch([{ method: 'eth_getBlockByNumber', params: ['latest', false] }], probeTimeout);
+          if (outs[0]?.ok) return outs[0].result;
+        } catch {
+          // fall back to request
+        }
+        return peer.request('eth_getBlockByNumber', ['latest', false], probeTimeout);
+      }
+      try {
+        return await peer.request('eth_getBlockByNumber', ['latest', false], probeTimeout);
+      } catch {
+        const outs = await peer.batch([{ method: 'eth_getBlockByNumber', params: ['latest', false] }], probeTimeout);
+        return outs[0]?.ok ? outs[0].result : null;
+      }
+    };
+    const settled = await Promise.allSettled(peerIndices.map(probeOne));
+    const probeNow = now();
+    const validHeights: number[] = [candidateNum];
+    for (const item of settled) {
+      if (item.status !== 'fulfilled') continue;
+      const peerCheck = isHeadValidForWatermark(item.value, probeNow, 0);
+      if (peerCheck.ok) {
+        validHeights.push(peerCheck.num);
+      }
+    }
+    if (validHeights.length < 3) return null;
+    validHeights.sort((a, b) => a - b);
+    const mid = Math.floor(validHeights.length / 2);
+    const medianH = validHeights.length % 2 === 1
+      ? validHeights[mid]!
+      : Math.floor((validHeights[mid - 1]! + validHeights[mid]!) / 2);
+    if (candidateNum > medianH + maxHeadJumpBlocks) {
+      return `冷启动首节点块高(${candidateNum})远超多节点中位数(${medianH}，允许上限 ${medianH + maxHeadJumpBlocks})`;
+    }
+    return null;
+  }
+
   async function request(method: string, params: readonly unknown[], timeout = timeoutMs): Promise<unknown> {
     if (method === 'eth_sendRawTransaction') {
       const rawTx = typeof params[0] === 'string' ? params[0] : '';
@@ -842,7 +900,13 @@ export function createFailoverFlashLoopRpc(options: FailoverFlashLoopRpcOptions)
             lastError = new RpcTransportError(`节点 ${target.label} 裂脑/滞后拒绝：${check.reason}`);
             continue;
           }
-          recordHighWatermark(check.num, target.url, t);
+          const coldPoisonReason = await checkColdStartMedianPoison(idx, check.num, t, timeout, false);
+          if (coldPoisonReason) {
+            target.cooldownUntil = now() + cooldownMs;
+            lastError = new RpcTransportError(`节点 ${target.label} 裂脑/虚高拒绝：${coldPoisonReason}`);
+            continue;
+          }
+          recordHighWatermark(check.num, target.url, now());
         } else if (method === 'eth_blockNumber' && typeof res === 'string' && /^0x[0-9a-fA-F]+$/.test(res)) {
           const num = Number(quantity(res));
           if (Number.isSafeInteger(num) && num > 0) {
@@ -851,12 +915,11 @@ export function createFailoverFlashLoopRpc(options: FailoverFlashLoopRpcOptions)
               lastError = new RpcTransportError(`节点 ${target.label} 异常跳变拒绝：节点块高(${num})超出允许上限(${maxH})`);
               continue;
             }
-            if (num < highWatermark) {
+            if (highWatermark > 0 && num < highWatermark) {
               target.cooldownUntil = t + cooldownMs;
               lastError = new RpcTransportError(`节点 ${target.label} 裂脑/滞后拒绝：节点块高(${num})低于高水位(${highWatermark})`);
               continue;
             }
-            recordHighWatermark(num, target.url, t);
           }
         }
         activeIdx = idx;
@@ -905,7 +968,13 @@ export function createFailoverFlashLoopRpc(options: FailoverFlashLoopRpcOptions)
               lastError = new RpcTransportError(`节点 ${target.label} 裂脑/滞后拒绝：${check.reason}`);
               continue;
             }
-            recordHighWatermark(check.num, target.url, t);
+            const coldPoisonReason = await checkColdStartMedianPoison(idx, check.num, t, timeout, true);
+            if (coldPoisonReason) {
+              target.cooldownUntil = now() + cooldownMs;
+              lastError = new RpcTransportError(`节点 ${target.label} 裂脑/虚高拒绝：${coldPoisonReason}`);
+              continue;
+            }
+            recordHighWatermark(check.num, target.url, now());
           }
         } else if (blockNumIdx >= 0) {
           const numOut = outcomes[blockNumIdx];
@@ -917,12 +986,11 @@ export function createFailoverFlashLoopRpc(options: FailoverFlashLoopRpcOptions)
                 lastError = new RpcTransportError(`节点 ${target.label} 异常跳变拒绝：节点块高(${num})超出允许上限(${maxH})`);
                 continue;
               }
-              if (num < highWatermark) {
+              if (highWatermark > 0 && num < highWatermark) {
                 target.cooldownUntil = t + cooldownMs;
                 lastError = new RpcTransportError(`节点 ${target.label} 裂脑/滞后拒绝：节点块高(${num})低于高水位(${highWatermark})`);
                 continue;
               }
-              recordHighWatermark(num, target.url, t);
             }
           }
         }
@@ -2726,7 +2794,11 @@ export interface BuildFlashLoopOwnerCalldataContext {
   marketLltv?: bigint;
   loanDecimals?: number;
   loanSymbol?: string;
+  loanToken?: string;
+  adapterAddress?: string | null;
 }
+
+export type FlashLoopOwnerCalldataContext = BuildFlashLoopOwnerCalldataContext;
 
 function resolveContextLoanMeta(context: BuildFlashLoopOwnerCalldataContext): { loanDecimals: number; loanSymbol: string } {
   const explicitSymbol = typeof context.loanSymbol === 'string' && context.loanSymbol.trim().length > 0
@@ -2957,7 +3029,19 @@ export function buildFlashLoopOwnerCalldata(
   if (action === 'ownerDeLoop') {
     const repayShares = parseRawUintInput(raw.repayShares, 'repayShares', true);
     // P2-12：严禁同时传入互斥同义金额字段
-    const withdrawCollateral = pickExclusiveRawField(raw, 'withdrawCollateral', 'withdrawCollateralApy', 'withdrawCollateral', false);
+    const hasPrimaryWithdraw = hasPresentField(raw, 'withdrawCollateral');
+    const hasAliasWithdraw = hasPresentField(raw, 'withdrawCollateralApy');
+    if (hasPrimaryWithdraw && hasAliasWithdraw) {
+      throw new ContractError(400, 'invalid_amount', 'withdrawCollateral 与 withdrawCollateralApy 为同义金额字段，不能同时传入（P2-12）');
+    }
+    const rawWithdrawVal = hasPrimaryWithdraw ? raw.withdrawCollateral : raw.withdrawCollateralApy;
+    if (typeof rawWithdrawVal === 'string' && rawWithdrawVal.trim().toLowerCase() === 'max') {
+      throw new ContractError(400, 'invalid_amount', "ownerDeLoop 不支持 withdrawCollateral='max'，必须与路由器卖出数量精确一致");
+    }
+    const withdrawCollateral = parseRawUintInput(rawWithdrawVal, 'withdrawCollateral', false);
+    if (withdrawCollateral === UINT256_MAX) {
+      throw new ContractError(400, 'invalid_amount', "ownerDeLoop 不支持 withdrawCollateral='max'，必须与路由器卖出数量精确一致");
+    }
     const minLoanOut = pickExclusiveRawField(raw, 'minLoanOut', 'minUsdcOut', 'minLoanOut', true);
     const deadlineBlock = parseRawUintInput(raw.deadlineBlock, 'deadlineBlock', false);
     const router = requireAddr(raw.router, 'router');
@@ -2966,10 +3050,39 @@ export function buildFlashLoopOwnerCalldata(
     if (!/^0x[0-9a-fA-F]{8,}$/.test(routerData) || routerData.length % 2 !== 0) {
       throw new ContractError(400, 'invalid_router_data', 'ownerDeLoop 须提供合法的十六进制白名单路由器 calldata（至少 4 字节）');
     }
+    const cleanAdapter = typeof context.adapterAddress === 'string' && isNonZeroAddress(context.adapterAddress.trim())
+      ? lower(context.adapterAddress.trim())
+      : null;
+    let routerMode: Exclude<FlashLoopRouterMode, 'direct'> | null = null;
+    if (router === PARASWAP_V62_LOWER) routerMode = 'paraswap';
+    else if (router === PENDLE_V4_LOWER) routerMode = 'pendle';
+    else if (router === CURVE_ROUTER_NG_LOWER) routerMode = 'curve_ng';
+    else if (cleanAdapter && router === cleanAdapter) routerMode = 'adapter';
+    if (!routerMode) {
+      throw new ContractError(400, 'invalid_router_data', `ownerDeLoop router（${router}）不属于受支持的白名单路由器`);
+    }
+    const expectedLoanToken = typeof context.loanToken === 'string' && isNonZeroAddress(context.loanToken.trim())
+      ? lower(context.loanToken.trim())
+      : (ctxLoan.loanDecimals === APYX_DECIMALS.apxUsd ? APX_LOWER : USDC_LOWER);
+    try {
+      verifyFlashLoopRouterCalldata({
+        routerMode,
+        routerData: routerData.toLowerCase() as Hex,
+        vaultAddress: vault,
+        tokenIn: APY_LOWER,
+        tokenOut: expectedLoanToken,
+        amountInRaw: withdrawCollateral,
+        minOutRaw: minLoanOut,
+      });
+    } catch (error) {
+      throw new ContractError(
+        400,
+        'invalid_router_data',
+        `ownerDeLoop routerData 校验失败：${error instanceof Error ? error.message : '路由器 calldata 非法'}`,
+      );
+    }
     warnings.push('ownerDeLoop 将绕过 paused 与最低卖价护栏，仅守 minLoanOut 与路由器白名单，请核对滑点、解码收款人与截止块高');
-    const colDesc = withdrawCollateral === UINT256_MAX
-      ? '全部实时抵押品(MAX)'
-      : `${formatRawUnits(withdrawCollateral, 18, 4)} apyUSD`;
+    const colDesc = `${formatRawUnits(withdrawCollateral, 18, 4)} apyUSD`;
     try {
       return {
         action,

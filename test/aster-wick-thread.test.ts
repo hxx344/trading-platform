@@ -768,7 +768,7 @@ function openOilManager(dir: string, spawn: SpawnWickWorker, aster: EngineAsterA
 /** src/service/main.ts checkExternalNativeConflict, the wick part, for a Binance leg. */
 function nativeCheck(manager: ReturnType<typeof openAsterWick>, symbol: string): void {
   if (!manager.usesOilBinance()) return;
-  if (manager.isStarting()) throw new ContractError(409, 'aster_wick_starting', 'starting');
+  if (manager.isStartingOrUnverified()) throw new ContractError(409, 'aster_wick_starting', 'starting');
   if (manager.busySymbols().has(symbol)) throw new ContractError(409, 'aster_wick_busy', `${symbol} busy`);
 }
 const rejectsWith = (code: string) => (error: unknown) => error instanceof ContractError && error.code === code;
@@ -1046,6 +1046,40 @@ test('管理器（原油身份）：工作线程运行失败按受控退出（�
     nativeCheck(manager, 'AAAUSDT');
     assert.throws(() => nativeCheck(manager, 'BBBUSDT'), rejectsWith('aster_wick_busy'));
   } finally {
+    stop();
+    await manager.drain();
+    await running;
+    cleanDir(dir);
+  }
+});
+
+test('F08 管理器（原油身份）：冷启动未达 ready 即崩溃且撤单复核失败时，isStartingOrUnverified 保持 fail-closed 拦截原生跨所下单', async () => {
+  const dir = tempDir();
+  let crashNow!: () => void;
+  const holdInit = new Promise<void>(resolve => { crashNow = resolve; });
+  const bridge = inThread(fakeBuild({
+    initialize: async () => {
+      await holdInit;
+    },
+  }));
+  const failingAster = {
+    async allOpenOrdersDetailed() { throw new Error('aster venue unreachable'); },
+    async cancelAllOpenOrders() { throw new Error('aster cancel failed'); },
+  } as unknown as EngineAsterApi;
+  const { manager } = openOilManager(dir, bridge.spawn, failingAster, oilExecutorDb());
+  const { ctx, stop } = runContext();
+  const running = manager.loop(ctx);
+  try {
+    await waitFor(() => bridge.spawned.length === 1, '工作线程已拉起但仍卡在 initialize');
+    assert.equal(setupStage(manager).stage, 'starting');
+    assert.throws(() => nativeCheck(manager, 'ANYUSDT'), rejectsWith('aster_wick_starting'));
+    bridge.spawned[0]!.crash();
+    await waitFor(() => setupStage(manager).stage === 'error', '冷启动崩溃且撤单失败进入 error');
+    assert.deepEqual([...manager.busySymbols()], [], '未达 ready 且未收缩账本时 busySymbols 尚无记录');
+    assert.equal(manager.isStartingOrUnverified(), true, '未核实占用的降级态必须保持 fail-closed');
+    assert.throws(() => nativeCheck(manager, 'ANYUSDT'), rejectsWith('aster_wick_starting'));
+  } finally {
+    crashNow();
     stop();
     await manager.drain();
     await running;

@@ -1063,3 +1063,33 @@ Morpho 开仓以实际预算变化计本金，减仓分别记录撤押量与实�
 - **不经过求解器的开仓路径**：自动开仓在外部报价重算规模（`forceExternalRateSizing`）或本地池数据缺失时走 `planFlashLoopSizing`，随后由 `estimateFlashLoopOpenNetEv` 按与求解器相同的口径复核净期望收益（首轮审查 P1-1 的修复）。本地池数据缺失时这次复核用现货价估算产出，不含大单冲击，询价后不再复核，净期望收益接近 5 美元门槛时结果偏乐观。手动开仓与 `quotePreview` 不复核净期望收益，取消借款利率上限后这两处没有利率方面的拦截；`quotePreview` 仍按配置本金预览，不按金库余额缩量，预览规模可能大于实际开仓。
 - **回滚兼容核对**：用 20,005 个随机配置核对，新版本校验后写出的配置没有一个被 v0.233.0 的校验拒绝。
 - **浏览器用例**：`web/browser/apyx-vault-deploy.test.mjs` 里定位部署面板折叠区的选择器收窄为「高级参数（自定义 Owner」，避免与策略参数区新增的「高级参数」重名。
+
+## 23 全栈与合约私库联合审计修复（R3，回滚版本 v0.249.0）
+
+### 23.1 行为变化
+
+本轮覆盖 Apyx 全栈与私有合约仓联合审计整改项（F01–F18）：
+
+1. **循环贷执行、多仓减险与市场隔离（F01–F03）**：外部报价重算规模或未经过本地求解器的自动开仓路径在取得真实路由报价后统一复核净期望收益（`estimateFlashLoopOpenNetEv`，扣除 3 天预计借贷利息后净 EV 低于 `$5` 即拒绝开仓）；多仓回归平仓按各仓实时 LTV 由高到低优先排序，且当部分减仓后剩余仓位投影越出安全 LTV 边界或跌破最小债务残值门槛时自动升级为整仓 `closeAll`；实盘与观察模式市场状态严格隔离，链上金库 `marketId` 与当前配置 `marketKey` 失配时直接阻断启动与自动/手动执行。
+2. **Kyber DSLO 异常单占位、接力预算去重与自动恢复（F04–F06）**：尚无对应本地持仓的 Kyber 异常成交或待核单立即建立受保护占位仓位以锁定对冲与异常账本，待订单确认到期且链上规范终局核清零残余成交后安全归档并释放槽位；Kyber 提前接力（rollover）挂新单时对同槽位在途旧单与新单做名义买单预算同槽去重，避免双倍扣减可用预算误拒接力；启动自动恢复（`tryAutoResume`）统一对齐 CoW VaultRelayer 与 Kyber DSLO Router 双通道链上余额及授权门禁（启用 Kyber 或 `apyUSD` 副标的时同步覆盖对应授权检查）。
+3. **多 RPC 核心合约校验、跳变上限与多节点共识自愈（F07–F09）**：多节点 RPC 池初始化与切主时核验核心协议合约非空字节码以拦截错链或残缺分叉节点；单次块高推进受 `MAX_RPC_HEAD_JUMP_BLOCKS` 跳变上限约束，高水位疑似被异常虚高节点毒化时经多独立节点共识自愈回落，且所有块高水位续期均强制携带经核验的区块时间戳（严禁无时间戳块号刷新新鲜度锚点，L223）。
+4. **冷钱包操作台、前端部署护栏与 RPC 校验收敛（F10, F15, F16）**：后端 `buildFlashLoopOwnerCalldata` 对冷钱包 `ownerDeLoop` 强制调用 `verifyFlashLoopRouterCalldata` 核验兑换方向、`receiver === vaultAddress`、精确输入量与最低滑点产出；`ApyxLoopVaultPanel` 预览与签名广播前复核对所有冷钱包操作无条件启用 `requireCurrentHead: true`；CoW 与循环贷一键部署面板、`validateWalletSetupDraft` 及 `ApyxWalletTab` 节点更新入口统一使用 `validEthRpcUrl` 拦截非法/SSRF RPC URL；循环贷一键部署默认护栏自动联动同市场实时 Morpho 预言机参考价并在提交时校验参考价偏离，`buildLoopDeployPlan` 补齐 `1..1e18` 单价上界与 `emgSell === minSell` 下非零 `emergencyLtvBps`（`maxLtvBps <= emergencyLtvBps < LLTV`）合约构造边界。
+5. **跨场所行情隔离、错误脱敏、Aster 降级态 L205 门禁与跨代回滚脚本（F11–F14, F17–F18）**：跨场所 STRC K 线与急跌基准按数据源场所独立隔离，防止 Binance 与 Hyperliquid 价差跳变伪造跌幅；对外 HTTP 错误响应与诊断字段统一脱敏剥离内联 URL 凭据、查询令牌与十六进制密钥片段；Aster 接针处于降级或未知持仓对账态时，共用 Binance `STRCUSDT` 账户按 L205 fail-closed 门禁阻断冲突下单与平空；`scripts/apyx-rollback-config.ts` 补齐 `--target v0.205.0`（含 `v0.231.0`）对 `discountLadder` / `discountLadderEnabled` 剥离与 `minDiscountPct >= 4` 归一化。
+
+### 23.2 影响面与涉及文件
+
+- **后端与脚本**：`src/apyx/*`、`src/service/main.ts`、`scripts/apyx-rollback-config.ts`。
+- **前端**：`web/src/*`（`ApyxVaultDeployPanel.tsx`、`apyx-vault-deploy.ts`、`apyx-exec-form.ts`、`ApyxWalletTab.tsx`、`ApyxLoopVaultPanel.tsx`）。
+- **测试与文档**：`test/apyx-*.test.ts`、`docs/apyx.md`。
+- **架构与协议边界**：**零 SQLite schema 版本号变更**（`APYX_EXEC_SCHEMA_VERSION = 2`、`FLASH_LOOP_SCHEMA_VERSION = 1`）、**零合约字节码变更**、**零新增 HTTP 路由**。
+
+### 23.3 失败恢复与回滚
+
+- **直接回滚基线**：**`v0.249.0`**（`sudo bash install.sh --version v0.249.0`）。数据表结构、持久化配置键与钱包文件完全兼容，停盘核清在途单后可直接回退，无需执行数据库迁移或配置转换。
+- **跨代回退（`v0.231.0` / `v0.205.0`）**：若需跨代回退至 `v0.231.0` 或 `v0.205.0`，须先停盘核清在途单并停止 `trading-platform` 服务，执行已补齐 `discountLadder*` 剥离与 `minDiscountPct >= 4` 归一化的回滚脚本：
+  `node scripts/apyx-rollback-config.ts --data-dir <DATA_DIR> --target <v0.231.0|v0.205.0> --apply`（可先用 `--dry-run` 预检），再按目标历史版本重装回退。
+
+### 23.4 私库联动（`vault-contracts` `v1.0.3`）
+
+- 私有合约仓 `vault-contracts` 同步发布 **`v1.0.3`**：`scripts/deploy-tool.ts` 改为按合约源码 SHA-256 命中编译缓存并补齐前置部署参数边界校验，同步更新 `CowSignerVault` v3 对接文档。
+- `CowSignerVault`、`MorphoLoopVault`、`PoolSwapAdapter` 三份合约字节码与链上 `runtimeCodeHash` 保持与 `v1.0.2` **完全一致**，已部署金库与本机已锁定的 `expectedCodeHash` 无需重部署或迁移。

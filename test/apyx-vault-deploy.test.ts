@@ -9,10 +9,10 @@ import { getCreateAddress } from 'ethers/address';
 import { keccak256 } from 'ethers/crypto';
 import { toUtf8Bytes } from 'ethers/utils';
 import {
-  APYX_CONTRACTS, COW_CONTRACTS, COW_MAINNET_DOMAIN_SEPARATOR_HEX, KYBER_DSLO_CONTRACTS, KYBER_DSLO_DOMAIN_SEPARATOR_HEX,
+  APYX_CONTRACTS, COW_CONTRACTS, COW_MAINNET_DOMAIN_SEPARATOR_HEX, KYBER_DSLO_CONTRACTS, KYBER_DSLO_DOMAIN_SEPARATOR_HEX, validEthRpcUrl,
 } from '../src/apyx/contracts.ts';
 import { FLASH_LOOP_CONTRACTS, FLASH_LOOP_MARKETS } from '../src/apyx/flash-loop-types.ts';
-import { DEFAULT_VAULT_V3_GUARD_DRAFT, parseVaultProfileJson, recommendCowVaultGuardDraft, validateVaultGuardDraft } from '../web/src/apyx-exec-form.ts';
+import { DEFAULT_VAULT_V3_GUARD_DRAFT, parseVaultProfileJson, recommendCowVaultGuardDraft, validateVaultGuardDraft, validateWalletSetupDraft } from '../web/src/apyx-exec-form.ts';
 import { DEFAULT_FLASH_LOOP_GUARD_DRAFT, parseFlashLoopProfileJson, validateFlashLoopGuardDraft } from '../web/src/apyx-flash-loop-form.ts';
 import {
   AUTO_BIND_RETRY_DELAYS_MS, VAULT_DEPLOY_CONSTRUCTOR_TYPES, buildCowDeployPlan, buildDeployedProfile, buildLoopDeployPlan, checkDeployedCode,
@@ -256,6 +256,56 @@ test('循环贷金库构造参数：市场与路由取白名单，LTV 与紧急�
   bad({ guard: { ...loopGuard(), emergencyLtvBps: 6900 } }, /\+ 200/);
   bad({ guard: { ...loopGuard(), emergencyMinSellPrice: '200000000' } }, /紧急最低卖价/);
   bad({ guard: { ...loopGuard(), minSellPrice: '100000000' } }, /热钱包平仓/);
+  bad({ guard: { ...loopGuard(), maxBuyPrice: '0' } }, /静态最高买价/);
+  bad({ guard: { ...loopGuard(), maxBuyPrice: (10n ** 18n + 1n).toString(), minSellPrice: (10n ** 18n + 2n).toString() } }, /1\.\.1e18/);
+  bad({ guard: { ...loopGuard(), allowOperatorDeLoop: false, minSellPrice: '0', emergencyMinSellPrice: '0' } }, /静态最低卖价/);
+  bad({ guard: { ...loopGuard(), allowOperatorDeLoop: false, minSellPrice: (10n ** 18n + 1n).toString() } }, /1\.\.1e18/);
+  // emgSell === minSell 时：emergencyLtvBps 为 0 或落在 [maxLtvBps, LLTV) 放行，低于 maxLtvBps 或 >= LLTV 拦截
+  assert.equal(buildLoopDeployPlan(artifact, {
+    owner: OWNER, operator: OPERATOR, market: 'apyusd-usdc', routers: ['paraswap'],
+    guard: { ...loopGuard(), emergencyMinSellPrice: loopGuard().minSellPrice, emergencyLtvBps: 0 },
+  }).ok, true);
+  assert.equal(buildLoopDeployPlan(artifact, {
+    owner: OWNER, operator: OPERATOR, market: 'apyusd-usdc', routers: ['paraswap'],
+    guard: { ...loopGuard(), emergencyMinSellPrice: loopGuard().minSellPrice, emergencyLtvBps: 6800 },
+  }).ok, true);
+  bad({ guard: { ...loopGuard(), emergencyMinSellPrice: loopGuard().minSellPrice, emergencyLtvBps: 6799 } }, /不得低于 LTV 硬顶/);
+  bad({ guard: { ...loopGuard(), emergencyMinSellPrice: loopGuard().minSellPrice, emergencyLtvBps: 8600 } }, /LLTV/);
+  bad({ guard: { ...loopGuard(), emergencyMinSellPrice: loopGuard().minSellPrice, emergencyLtvBps: -1 } }, /紧急 LTV/);
+});
+
+test('前端钱包绑定与部署 RPC URL 校验统一：拦截非法内网/回环/元数据/.internal/带凭据与 hash 地址', () => {
+  const baseDraft = {
+    vaultAddress: predictDeployAddress(OWNER, 1),
+    expectedCodeHash: keccak256(RUNTIME),
+    domainName: 'Vault',
+    domainVersion: '1',
+    operatorPrivateKey: `0x${'11'.repeat(32)}`,
+    expectedOwner: OWNER,
+    rpcUrl: '',
+  };
+  assert.equal(validateWalletSetupDraft(baseDraft).ok, true);
+  assert.equal(validateWalletSetupDraft({ ...baseDraft, rpcUrl: 'https://eth-mainnet.example.com/v2/key' }).ok, true);
+
+  for (const badRpc of [
+    'http://169.254.169.254/latest/meta-data/',
+    'http://172.16.0.1:8545',
+    'http://127.0.0.2:8545',
+    'http://0.0.0.0:8545',
+    'http://[::ffff:127.0.0.1]:8545',
+    'http://metadata.google.internal/computeMetadata/v1/',
+    'http://eth-node.internal:8545',
+    'http://eth-mainnet.example.com',
+    'https://user:pass@eth-mainnet.example.com',
+    'https://eth-mainnet.example.com#frag',
+    'ftp://eth-mainnet.example.com',
+  ]) {
+    const res = validateWalletSetupDraft({ ...baseDraft, rpcUrl: badRpc });
+    assert.equal(res.ok, false, `应拦截非法 RPC URL: ${badRpc}`);
+  }
+  for (const candidate of ['http://127.0.0.1:8545', 'http://localhost:8545', 'http://10.0.0.1:8545', 'http://192.168.1.1:8545']) {
+    assert.equal(validateWalletSetupDraft({ ...baseDraft, rpcUrl: candidate }).ok, validEthRpcUrl(candidate));
+  }
 });
 
 test('部署后 profile.json 与私有仓同构，可被页面导入解析；地址预测与代码指纹核对', () => {

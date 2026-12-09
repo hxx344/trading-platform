@@ -6824,3 +6824,238 @@ test('审计 P1/P2/P3：v3 金库 apyUSD 实盘 CoW 买卖与单档签名异常�
     }
   }
 });
+
+test('F04 + F13 回归：无仓位 Kyber 单异常自动补建 attention 占位仓阻断实盘、未到期拒归档(含 force)、到期结清为 expired、未终局 provisional fill 拒归档', async () => {
+  const OP_PK = '0x' + '93'.repeat(32);
+  const OP_ADDR = new Wallet(OP_PK).address.toLowerCase();
+  const OWNER_ADDR = new Wallet('0x' + '94'.repeat(32)).address.toLowerCase();
+  const dir = mkdtempSync(join(tmpdir(), 'apyx-exec-f04-f13-'));
+  let nowSec = 1_808_000_000;
+  let now = nowSec * 1000;
+  const world = await createVmVaultWorld({
+    ownerAddr: OWNER_ADDR,
+    operatorAddr: OP_ADDR,
+    nowSec,
+    vaultVersion: 3,
+  });
+  const cow = makeFakeCow();
+  const bn = makeFakeBinance({ now: () => now, shortQty: '0' });
+  const eng = new ApyxExecEngine({
+    dataDir: dir,
+    getMonitorSnapshot: () => makeSnapshot({ now, cappedCr: 0.99, strcMark: 100, strcOracleUsd: 100, curveSell: 0.985, curveBuy: 0.99 }),
+    binance: bn.connector,
+    binanceBinding: BINANCE_BINDING,
+    cowClient: cow.client,
+    createRpcClient: () => world.rpc,
+    now: () => now,
+    sleep: async () => {},
+    log: () => {},
+  });
+
+  try {
+    await eng.setupWallet({ ...world.binding, operatorPrivateKey: OP_PK });
+    await eng.recoverOnBoot(new AbortController().signal);
+
+    // 1) F04：无关联持仓 Kyber 单触发 markKyberConservationMismatch -> 同事务自动补建 0 数量 attention 占位仓并阻断实盘启动
+    const ord1 = seedExecKyberOrder(eng.store, world.vaultAddress, 9101, now, {
+      operatorAddress: OP_ADDR,
+      positionId: null,
+      expiredAt: nowSec + 300,
+    });
+    eng.store.markKyberConservationMismatch({
+      orderHash: ord1,
+      positionId: null,
+      reason: 'remainingRaw 与累计成交不守恒',
+      updatedAt: now,
+    });
+    assert.equal(eng.store.getKyberOrder(ord1)?.status, 'attention');
+    assert.equal(eng.store.hasAttentionKyberOrder('live'), true);
+
+    const activeAfterMismatch = eng.store.listActivePositions('live');
+    assert.equal(activeAfterMismatch.length, 1, '无仓位 Kyber 单转入 attention 须自动生成可见占位仓');
+    const placeholder1 = activeAfterMismatch[0]!;
+    assert.equal(placeholder1.venue, 'kyber');
+    assert.equal(placeholder1.status, 'attention');
+    assert.equal(placeholder1.kyberOrderHash, ord1);
+    assert.equal(placeholder1.apxQtyRaw, '0');
+    assert.equal(placeholder1.entryUsdcRaw, '0');
+    assert.equal(placeholder1.realizedPnlUsd, null);
+    assert.match(placeholder1.attentionReason ?? '', /不守恒/);
+
+    assert.ok(eng.stateView().liveBlockers.some(b => b.includes('待人工核对')), 'liveBlockers 须包含异常仓/异常 Kyber 单拦截');
+    await assert.rejects(
+      () => eng.start({
+        requestId: 'f04-start-blocked-1',
+        mode: 'live',
+        expectedRevision: 1,
+        confirmWallet: world.vaultAddress,
+        confirmBinanceAccount: BINANCE_BINDING.accountId,
+      }, 's1'),
+      (err: unknown) => err instanceof ContractError && err.status === 409 && err.code === 'attention_pending',
+    );
+
+    // 未到期且未完成链上撤单确认前，即使传 force=true 也必须抛 409 open_orders 拒绝归档
+    await assert.rejects(
+      () => eng.dismissPosition({
+        requestId: 'f04-dismiss-early-1',
+        positionId: placeholder1.id,
+        force: true,
+        note: '尝试在链上挂单未到期前强行归档',
+      }, 's1'),
+      (err: unknown) => err instanceof ContractError && err.status === 409 && err.code === 'open_orders',
+    );
+    assert.equal(eng.store.getPosition(placeholder1.id)?.status, 'attention');
+    assert.equal(eng.store.getKyberOrder(ord1)?.status, 'attention');
+
+    // 推进时间越过 expiredAt 后，dismissPosition 归档占位仓并同步将 attention Kyber 单结清为 expired，且 realizedPnlUsd 保持 null 不污染损益
+    nowSec += 360;
+    now = nowSec * 1000;
+    world.setTimestamp(nowSec);
+    await eng.dismissPosition({
+      requestId: 'f04-dismiss-expired-1',
+      positionId: placeholder1.id,
+      note: '订单链上自然到期后核清归档',
+    }, 's1');
+    const closed1 = eng.store.getPosition(placeholder1.id)!;
+    assert.equal(closed1.status, 'closed');
+    assert.equal(closed1.realizedPnlUsd, null);
+    assert.equal(eng.store.getKyberOrder(ord1)?.status, 'expired');
+    assert.equal(eng.store.hasAttentionKyberOrder('live'), false);
+
+    // 2) F04：无关联持仓碎单成交触发 revertKyberProvisionalReorg -> 同样自动生成 attention 占位仓阻断实盘，到期归档同步结清为 expired
+    const ord2 = seedExecKyberOrder(eng.store, world.vaultAddress, 9102, now, {
+      operatorAddress: OP_ADDR,
+      positionId: null,
+      makingAmountRaw: '100000000',
+      takingAmountRaw: '110000000000000000000',
+      expiredAt: nowSec + 300,
+    });
+    const dustTx = '0x' + 'b2'.repeat(32);
+    eng.store.accumulateKyberDustAndMaybeOpenPosition({
+      orderHash: ord2,
+      txHash: dustTx,
+      logIndex: 0,
+      makingAmountRaw: '4000000',
+      takingAmountRaw: '4400000000000000000',
+      feeAmountRaw: '4000',
+      blockNumber: 26_600_010,
+      blockHash: '0x' + 'c2'.repeat(32),
+      confirmations: 2,
+      updatedAt: now,
+    });
+    const reverted = eng.store.revertKyberProvisionalReorg({
+      txHash: dustTx,
+      logIndex: 0,
+      reason: '区块重组回退无仓位碎单成交',
+      updatedAt: now,
+    });
+    assert.equal(reverted, true);
+    assert.equal(eng.store.getKyberOrder(ord2)?.status, 'attention');
+    const activeAfterReorg = eng.store.listActivePositions('live');
+    assert.equal(activeAfterReorg.length, 1, '无仓位碎单重组回退须自动生成 attention 占位仓');
+    const placeholder2 = activeAfterReorg[0]!;
+    assert.equal(placeholder2.kyberOrderHash, ord2);
+    assert.equal(placeholder2.apxQtyRaw, '0');
+    assert.equal(placeholder2.realizedPnlUsd, null);
+
+    await assert.rejects(
+      () => eng.start({
+        requestId: 'f04-start-blocked-2',
+        mode: 'live',
+        expectedRevision: 1,
+        confirmWallet: world.vaultAddress,
+        confirmBinanceAccount: BINANCE_BINDING.accountId,
+      }, 's1'),
+      (err: unknown) => err instanceof ContractError && err.status === 409 && err.code === 'attention_pending',
+    );
+    await assert.rejects(
+      () => eng.dismissPosition({
+        requestId: 'f04-dismiss-early-2',
+        positionId: placeholder2.id,
+        force: true,
+        note: '未到期强归档',
+      }, 's1'),
+      (err: unknown) => err instanceof ContractError && err.status === 409 && err.code === 'open_orders',
+    );
+
+    nowSec += 360;
+    now = nowSec * 1000;
+    world.setTimestamp(nowSec);
+    await eng.dismissPosition({
+      requestId: 'f04-dismiss-expired-2',
+      positionId: placeholder2.id,
+      note: '重组碎单到期核清',
+    }, 's1');
+    assert.equal(eng.store.getKyberOrder(ord2)?.status, 'expired');
+    assert.equal(eng.store.hasAttentionKyberOrder('live'), false);
+
+    // 3) F13：存在未终局 provisional fill 时，dismissPosition（含 force=true）必须抛 409 provisional_fill_pending
+    const ord3 = seedExecKyberOrder(eng.store, world.vaultAddress, 9103, now, {
+      operatorAddress: OP_ADDR,
+      makingAmountRaw: '500000000',
+      takingAmountRaw: '550000000000000000000',
+      expiredAt: nowSec - 10,
+    });
+    const provTx = '0x' + 'd3'.repeat(32);
+    const opened = eng.store.accumulateKyberDustAndMaybeOpenPosition({
+      orderHash: ord3,
+      txHash: provTx,
+      logIndex: 0,
+      makingAmountRaw: '500000000',
+      takingAmountRaw: '550000000000000000000',
+      feeAmountRaw: '500000',
+      blockNumber: 26_600_020,
+      blockHash: '0x' + 'e3'.repeat(32),
+      confirmations: 2,
+      updatedAt: now,
+      openPosition: {
+        positionId: 'pos-f13-provisional',
+        hedgeRatio: 0.75,
+        provisional: true,
+      },
+    });
+    assert.ok(opened?.position);
+    const pos3 = opened!.position!;
+    eng.store.updatePosition({
+      ...pos3,
+      status: 'attention',
+      attentionReason: '模拟对冲异常转入人工核对（链上成交仍未终局）',
+      updatedAt: now,
+    });
+    assert.equal(eng.store.hasActiveProvisionalOrderForPosition(pos3.id), true);
+
+    await assert.rejects(
+      () => eng.dismissPosition({
+        requestId: 'f13-dismiss-provisional-blocked',
+        positionId: pos3.id,
+        force: true,
+        note: '尝试在 provisional fill 未终局时强制归档',
+      }, 's1'),
+      (err: unknown) => err instanceof ContractError && err.status === 409 && err.code === 'provisional_fill_pending',
+    );
+    assert.equal(eng.store.getPosition(pos3.id)?.status, 'attention');
+
+    // 晋升成交至 finalized 并结清挂单后，即可正常归档并解锁实盘启动
+    assert.equal(eng.store.promoteKyberProvisionalFill(provTx, 0, now), true);
+    eng.store.updateKyberOrder({ orderHash: ord3, status: 'filled', updatedAt: now, cancelRequestedAt: null, error: null });
+    await eng.dismissPosition({
+      requestId: 'f13-dismiss-after-finalized',
+      positionId: pos3.id,
+      note: '区块终局确认后核实归档',
+    }, 's1');
+    assert.equal(eng.store.getPosition(pos3.id)?.status, 'closed');
+
+    const started = await eng.start({
+      requestId: 'f04-f13-start-ok',
+      mode: 'live',
+      expectedRevision: 1,
+      confirmWallet: world.vaultAddress,
+      confirmBinanceAccount: BINANCE_BINDING.accountId,
+    }, 's1');
+    assert.equal(started.status, 'running');
+    await eng.stop({ requestId: 'f04-f13-stop', expectedSessionId: started.sessionId }, 's1');
+  } finally {
+    await eng.drain();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

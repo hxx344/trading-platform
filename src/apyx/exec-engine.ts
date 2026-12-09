@@ -15,7 +15,7 @@ import { add, cmp, isZero, sub, units } from '../decimal.ts';
 import { lower, quantity, type Hex } from '../mev/codec.ts';
 import type { FetchLike, RpcClient } from '../mev/rpc.ts';
 import { scaleBigInt } from './abi.ts';
-import { APYX_CONTRACTS, APYX_DECIMALS, APYX_HEDGE_SYMBOL, COW_CONTRACTS, ETH_MAINNET_CHAIN_ID, MAX_RPC_HEAD_JUMP_BLOCKS, isVaultRecoveryAction, vaultHeadIsCurrent } from './contracts.ts';
+import { APYX_CONTRACTS, APYX_DECIMALS, APYX_HEDGE_SYMBOL, COW_CONTRACTS, ETH_MAINNET_CHAIN_ID, KYBER_DSLO_CONTRACTS, KYBER_DSLO_DEFAULT_FEE_UNITS, MAX_RPC_HEAD_JUMP_BLOCKS, isVaultRecoveryAction, vaultHeadIsCurrent } from './contracts.ts';
 import { apyxCowApproval, createCowClient, CowApiError, verifyApyxCowExecution, verifyApyxCowOrder, type CowClient, type CowRemoteOrder } from './cow-client.ts';
 import {
   COW_DEFAULT_APP_DATA, COW_DEFAULT_APP_DATA_HASH, COW_INVALIDATED_FILLED_AMOUNT,
@@ -82,7 +82,7 @@ import {
   splitTierAmounts,
   type KyberEngineHost,
 } from './kyber-engine.ts';
-import { readKyberNonceAtBlock } from './kyber-finality.ts';
+import { kyberCancelBlockKey, readKyberNonceAtBlock } from './kyber-finality.ts';
 import type { ApyxL205Coordinator } from './l205-coordinator.ts';
 import type { ApyxSnapshotView } from './model.ts';
 import {
@@ -1692,6 +1692,9 @@ export class ApyxExecEngine {
           if (attention.length > 0) {
             throw new ContractError(409, 'attention_pending', `仍有 ${attention.length} 笔待人工核对的异常持仓，请核实归档后再启动实盘`);
           }
+          if (this.store.hasAttentionKyberOrder('live')) {
+            throw new ContractError(409, 'attention_pending', '仍有待人工核对的异常 KyberSwap 挂单，请核实归档后再启动实盘');
+          }
           // P1-7：异步预检前同步登记进程级 L205 占号锁，消除 CoW 与循环贷并发启动 TOCTOU 竞态
           const acctKey = hedgeAccountKey(this.binanceBinding);
           if (this.l205Coordinator && acctKey) {
@@ -2074,6 +2077,42 @@ export class ApyxExecEngine {
         if (!pos) throw new ContractError(404, 'not_found', '持仓记录不存在');
         if (pos.status !== 'attention') throw new ContractError(409, 'not_attention', '仅处于「待人工核对」状态的持仓可执行核实归档');
 
+        if (this.store.hasActiveProvisionalOrderForPosition(pos.id)) {
+          throw new ContractError(
+            409,
+            'provisional_fill_pending',
+            '该持仓仍有未达最终区块确认的 Kyber 链上成交事件，请等待区块终局确认或重组收敛后再归档',
+          );
+        }
+
+        const at = this.now();
+        const nowSec = Math.floor(at / 1000);
+        let archiveKyberOrder: { orderHash: string; nextStatus: 'canceled' | 'expired' } | null = null;
+        if (pos.kyberOrderHash && this.store.countOpenPositionsByKyberOrder(pos.kyberOrderHash, pos.id) === 0) {
+          const kyberOrd = this.store.getKyberOrder(pos.kyberOrderHash);
+          if (kyberOrd && kyberOrd.status === 'attention') {
+            const cancelConfirmed = this.isKyberCancelConfirmed(kyberOrd);
+            if (!cancelConfirmed && nowSec <= kyberOrd.expiredAt) {
+              throw new ContractError(
+                409,
+                'open_orders',
+                `关联异常 Kyber 挂单 ${kyberOrd.orderHash.slice(0, 12)}… 尚未到期（剩余 ${Math.max(1, kyberOrd.expiredAt - nowSec)}s）且未完成链上撤单确认，禁止归档唯一关联异常仓`,
+              );
+            }
+            if (this.store.hasProvisionalKyberFillForOrder(kyberOrd.orderHash)) {
+              throw new ContractError(
+                409,
+                'provisional_fill_pending',
+                `关联异常 Kyber 挂单 ${kyberOrd.orderHash.slice(0, 12)}… 仍有未达最终区块确认的链上成交事件，请等待终局确认或重组收敛后再归档`,
+              );
+            }
+            archiveKyberOrder = {
+              orderHash: kyberOrd.orderHash,
+              nextStatus: cancelConfirmed ? 'canceled' : 'expired',
+            };
+          }
+        }
+
         const netShort = sub(pos.hedgedStrcQty, pos.unwoundStrcQty);
         const hasResidualShort = !isZero(netShort);
         const openOrders = this.store.listTrackingCowOrders(pos.mode).filter(o => o.positionId === pos.id);
@@ -2106,18 +2145,22 @@ export class ApyxExecEngine {
           throw new ContractError(400, 'audit_note_required', '存在残余空单、未结挂单、卖单终局收付待核或未结对冲委托时，强制归档必须填写人工核对备注');
         }
 
-        const at = this.now();
         const attentionReason = hasPendingRisk
           ? `人工核实归档（强制覆盖：净空 ${netShort} STRC，关联挂单 ${openOrders.length}，退出卖单终局收付${unsettledExit ? '待核' : '已核'}，未结对冲 ${unsettledHedges.length}）：${note}`
           : (note ? `人工核实归档：${note}` : '人工核实归档');
-        this.store.updatePosition({
-          ...pos,
-          status: 'closed',
-          realizedPnlUsd: pos.realizedPnlUsd ?? (!hasPendingRisk && this.store.positionFillState(pos) === 'verified'
-            && (pos.mode !== 'live' || this.store.hasConfirmedSellTotal(pos)) ? cowRealizedPnlUsd(pos) : null),
-          closedAt: pos.closedAt ?? at,
-          updatedAt: at,
-          attentionReason,
+        this.store.tx(() => {
+          this.store.updatePosition({
+            ...pos,
+            status: 'closed',
+            realizedPnlUsd: pos.realizedPnlUsd ?? (BigInt(pos.apxQtyRaw) > 0n && !hasPendingRisk && this.store.positionFillState(pos) === 'verified'
+              && (pos.mode !== 'live' || this.store.hasConfirmedSellTotal(pos)) ? cowRealizedPnlUsd(pos) : null),
+            closedAt: pos.closedAt ?? at,
+            updatedAt: at,
+            attentionReason,
+          });
+          if (archiveKyberOrder) {
+            this.store.archiveAttentionKyberOrder(archiveKyberOrder.orderHash, archiveKyberOrder.nextStatus, at);
+          }
         });
         if (hasPendingRisk) {
           this.log(`持仓 ${pos.id.slice(0, 8)} 执行审计强制归档：${attentionReason}`);
@@ -2397,7 +2440,7 @@ export class ApyxExecEngine {
       if (this.store.listTrackingCowOrders('live').length > 0) {
         throw new ContractError(409, 'open_orders', '仍有未结清的实盘 CoW 挂单，请等其撤销或过期结清后再移除热钱包');
       }
-      if (this.store.listActiveKyberOrders('live').length > 0) {
+      if (this.store.listActiveKyberOrders('live').length > 0 || this.store.hasAttentionKyberOrder('live')) {
         throw new ContractError(409, 'open_kyber_orders', '仍有未结清的实盘 KyberSwap DSLO 挂单，请等其链上硬撤或过期结清后再移除热钱包');
       }
       if (this.store.listProvisionalKyberFillEvents().length > 0) {
@@ -3563,7 +3606,7 @@ export class ApyxExecEngine {
     nowMs: number,
     liveFromBinanceConnector: boolean,
   ): ConservativeAnchorResult {
-    const refUsd = anchorStrcRef(snap.protocol, liveFromBinanceConnector);
+    const refUsd = anchorStrcRef(snap.protocol, liveFromBinanceConnector, snap.strc.primaryVenue);
     const sameCrRound = Boolean(
       snap.protocol.cappedCrRoundId
       && this.lastSeenCrRoundId === snap.protocol.cappedCrRoundId,
@@ -3891,6 +3934,11 @@ export class ApyxExecEngine {
               failDeterministic(`存在 ${attention.length} 笔待人工核对的异常持仓，已拒绝自动恢复实盘`);
               return;
             }
+            if (this.store.hasAttentionKyberOrder('live')) {
+              failDeterministic('存在待人工核对的异常 KyberSwap 挂单，已拒绝自动恢复实盘');
+              return;
+            }
+            const activeLiveKyber = this.store.listActiveKyberOrders('live');
             const modeNow = this.walletMode();
             const tradeAddr = this.tradingAddress();
             if (modeNow && tradeAddr) {
@@ -3904,6 +3952,15 @@ export class ApyxExecEngine {
                 failDeterministic(`存在 ${foreignOrders.length} 笔属于其他交易钱包的未结实盘 CoW 挂单`);
                 return;
               }
+              const foreignKyberOrders = activeLiveKyber.filter(
+                o => o.walletMode !== modeNow
+                  || lower(o.owner) !== tradeAddr
+                  || (o.vaultAddress !== null && lower(o.vaultAddress) !== tradeAddr),
+              );
+              if (foreignKyberOrders.length > 0) {
+                failDeterministic(`存在 ${foreignKyberOrders.length} 笔属于其他交易钱包的未结实盘 Kyber 挂单`);
+                return;
+              }
             }
             const key = hedgeAccountKey(this.binanceBinding);
             if (activeLivePos.some(pos => !key || pos.binanceAccountKey !== key)) {
@@ -3912,6 +3969,10 @@ export class ApyxExecEngine {
             }
             if (this.store.listTrackingCowOrders('live').some(o => o.side === 'buy_apx' && (!key || o.binanceAccountKey !== key))) {
               failDeterministic('未结 CoW 买单的原 Binance 对冲账户缺失或与当前配置不符');
+              return;
+            }
+            if (activeLiveKyber.some(o => o.side === 'buy' && (!key || o.binanceAccountKey !== key))) {
+              failDeterministic('未结 KyberSwap 买单的原 Binance 对冲账户缺失或与当前配置不符');
               return;
             }
             if (this.store.listUnsettledHedges().some(h => h.mode === 'live')) {
@@ -3976,6 +4037,25 @@ export class ApyxExecEngine {
                 failDeterministic(`配置 orderTtlSec（${this.configState.config.orderTtlSec}s）超出金库 GuardConfig.maxOrderDuration（${v.maxOrderDuration}s）`);
                 return;
               }
+              if (this.configState.config.kyberEnabled && this.configState.config.kyberSharePct > 0) {
+                if (!this.isVaultKyberGuardValid(v)) {
+                  failDeterministic('已启用 KyberSwap DSLO 通道，但当前绑定的金库不是支持 DSLO 的 v3 金库或协议护栏不匹配');
+                  return;
+                }
+              }
+              if (this.configState.config.apyUsdEnabled) {
+                if (v.vaultVersion !== 3 || !v.secondaryBaseMatches || lower(v.secondaryBaseToken ?? '') !== lower(APYX_CONTRACTS.apyUsd)) {
+                  failDeterministic('已启用 apyUSD/USDC 接针，但当前金库未配置 apyUSD 次标的（需升级至 v3 金库）');
+                  return;
+                }
+                if (!v.secondaryMaxBuyPriceRaw || BigInt(v.secondaryMaxBuyPriceRaw) <= 0n) {
+                  failDeterministic('已启用 apyUSD/USDC 接针，但金库 secondaryMaxBuyPrice 为 0（需由冷钱包 Owner 配置）');
+                  return;
+                }
+              }
+            } else if (this.configState.config.kyberEnabled && this.configState.config.kyberSharePct > 0) {
+              failDeterministic('已启用 KyberSwap DSLO 通道，但当前未绑定支持 DSLO 的 v3 通用金库');
+              return;
             }
 
             try {
@@ -4036,17 +4116,31 @@ export class ApyxExecEngine {
                 failDeterministic(gasIssues[0]!);
                 return;
               }
-              const usdc = scaleBigInt(BigInt(this.onchainWallet.usdcBalanceRaw), APYX_DECIMALS.usdc, 2);
-              const allowUsdc = scaleBigInt(BigInt(this.onchainWallet.usdcAllowanceRaw), APYX_DECIMALS.usdc, 2);
-              const minTierUsdc = Math.min(...cfg.tiers.filter(t => t.enabled).map(t => t.amountUsdc));
+              const usdcRaw = BigInt(this.onchainWallet.usdcBalanceRaw);
+              const cowAllowRaw = BigInt(this.onchainWallet.usdcAllowanceRaw);
+              const kyberAllowRaw = BigInt(this.onchainWallet.kyberUsdcAllowanceRaw ?? '0');
+              const usdc = scaleBigInt(usdcRaw, APYX_DECIMALS.usdc, 2);
+              const allowUsdc = scaleBigInt(cowAllowRaw, APYX_DECIMALS.usdc, 2);
+              const kyberAllowUsdc = scaleBigInt(kyberAllowRaw, APYX_DECIMALS.usdc, 2);
+              const tierReq = this.computeMinBuyTierRequirements(cfg);
               const fundPrefix = modeNow === 'vault' ? 'Vault 金库' : '热钱包';
-              if (usdc < minTierUsdc) {
-                failDeterministic(`${fundPrefix} USDC 余额（$${usdc.toFixed(2)}）低于最小单档金额 $${minTierUsdc}`);
+              if (tierReq.hasEnabledTier && usdcRaw < tierReq.minCombinedRaw) {
+                failDeterministic(`${fundPrefix} USDC 余额（$${usdc.toFixed(2)}）低于最小单档金额 $${tierReq.minCombinedUsdc}`);
                 return;
               }
-              if (allowUsdc < minTierUsdc) {
-                failDeterministic(`${fundPrefix} USDC 对 CoW VaultRelayer 授权（$${allowUsdc.toFixed(2)}）低于最小单档金额 $${minTierUsdc}`);
+              if (tierReq.minCowUsdc > 0 && cowAllowRaw < tierReq.minCowRaw) {
+                failDeterministic(`${fundPrefix} USDC 对 CoW VaultRelayer 授权（$${allowUsdc.toFixed(2)}）低于最小单档金额 $${tierReq.minCowUsdc.toFixed(2)}`);
                 return;
+              }
+              if (tierReq.minKyberUsdc > 0) {
+                if (modeNow !== 'vault') {
+                  failDeterministic('已启用 KyberSwap DSLO 通道，但当前未绑定支持 DSLO 的 v3 通用金库');
+                  return;
+                }
+                if (kyberAllowRaw < tierReq.minKyberRaw) {
+                  failDeterministic(`Vault 金库 USDC 对 KyberSwap DSLO 授权（$${kyberAllowUsdc.toFixed(2)}）低于单档 Kyber 份额 $${tierReq.minKyberUsdc.toFixed(2)}`);
+                  return;
+                }
               }
             }
 
@@ -4166,6 +4260,14 @@ export class ApyxExecEngine {
       if (epoch !== this.walletEpoch) return;
       if (hedgeRec.attentionIds.length > 0) {
         await this.triggerHalt(`重启恢复发现 ${hedgeRec.attentionIds.length} 笔未结实盘 STRC 对冲异常，已转人工`);
+        if (epoch !== this.walletEpoch) return;
+      }
+
+      if (this.store.hasAttentionKyberOrder('live') || this.store.hasAttentionKyberOrder('observe')) {
+        this.store.ensureOrphanAttentionKyberPositions(this.now());
+      }
+      if (this.store.hasAttentionKyberOrder('live') && this.haltReason === null && this.pendingAutoResume?.intent.mode === 'live') {
+        await this.triggerHalt('冷启动恢复发现待人工核对的异常 KyberSwap 挂单');
         if (epoch !== this.walletEpoch) return;
       }
 
@@ -4860,9 +4962,16 @@ export class ApyxExecEngine {
   }
 
   private hasProvenKyberCancel(order: ApyxKyberOrderRecord): boolean {
-    const nonce = this.store.getMeta(verifiedKyberNonceKey(order.owner));
+    const maker = order.vaultAddress ?? order.owner;
+    const nonce = this.store.getMeta(verifiedKyberNonceKey(maker)) ?? this.store.getMeta(verifiedKyberNonceKey(order.owner));
     return (nonce !== null && BigInt(nonce) > BigInt(order.protocolNonce))
-      || this.store.hasConfirmedKyberOrderCancel(order.owner, order.orderHash);
+      || this.store.hasConfirmedKyberOrderCancel(maker, order.orderHash)
+      || (maker.toLowerCase() !== order.owner.toLowerCase() && this.store.hasConfirmedKyberOrderCancel(order.owner, order.orderHash));
+  }
+
+  private isKyberCancelConfirmed(order: ApyxKyberOrderRecord): boolean {
+    if (order.mode === 'observe') return order.cancelRequestedAt !== null;
+    return this.hasProvenKyberCancel(order) || this.store.getMeta(kyberCancelBlockKey(order.orderHash)) !== null;
   }
 
   private async recordVaultReceipt(receipt: ApyxVaultTxRecord, rpc: RpcClient, signal: AbortSignal, epoch: number): Promise<boolean> {
@@ -4874,7 +4983,9 @@ export class ApyxExecEngine {
     const hashes = new Set(receipt.orderUids.map(lower));
     const targets = this.store.listActiveKyberOrders('live').filter(order => isLiveKyberOrderInVault(order, vault)
       && (byNonce || hashes.has(lower(order.orderHash))));
-    if (targets.length === 0) return this.store.updateVaultTx(receipt, true);
+    if (targets.length === 0 && !(byNonce && this.store.hasAttentionKyberOrder('live', vault))) {
+      return this.store.updateVaultTx(receipt, true);
+    }
 
     let nonce: bigint | null = null;
     let waiting: string | null = null;
@@ -5581,6 +5692,10 @@ export class ApyxExecEngine {
       await this.triggerHalt(`存在 ${attention.length} 笔待人工核对的异常持仓`);
       return true;
     }
+    if (this.store.hasAttentionKyberOrder(this.mode)) {
+      await this.triggerHalt('存在待人工核对的异常 KyberSwap 挂单');
+      return true;
+    }
     if (this.mode === 'live') {
       if (this.wallet) {
         try {
@@ -5726,6 +5841,61 @@ export class ApyxExecEngine {
     return false;
   }
 
+  private kyberDustWalletAddress(): string | undefined {
+    if (this.mode === 'observe') {
+      return this.vaultAddress() ?? '0x0000000000000000000000000000000000000000';
+    }
+    return this.tradingAddress() ?? undefined;
+  }
+
+  private kyberBuyScope(): BuyLadderScope {
+    const addr = this.kyberDustWalletAddress() ?? null;
+    return {
+      mode: this.mode,
+      walletMode: this.mode === 'observe' ? 'vault' : this.walletMode(),
+      tradingAddress: addr,
+    };
+  }
+
+  private isVaultKyberGuardValid(v: ApyxOnchainVaultState): boolean {
+    return v.vaultVersion === 3
+      && Boolean(v.kyberProtocolMatches)
+      && lower(v.limitOrderProtocol ?? '') === lower(KYBER_DSLO_CONTRACTS.protocol)
+      && lower(v.protocolFeeRecipient ?? '') === lower(KYBER_DSLO_CONTRACTS.feeRecipient)
+      && typeof v.maxProtocolFeeUnits === 'number'
+      && v.maxProtocolFeeUnits >= Number(KYBER_DSLO_DEFAULT_FEE_UNITS);
+  }
+
+  private computeMinBuyTierRequirements(cfg: ApyxExecConfig): {
+    hasEnabledTier: boolean;
+    minCombinedUsdc: number;
+    minCowUsdc: number;
+    minKyberUsdc: number;
+    minCombinedRaw: bigint;
+    minCowRaw: bigint;
+    minKyberRaw: bigint;
+  } {
+    const enabledAllTiers = [
+      ...cfg.tiers.filter(t => t.enabled),
+      ...(cfg.apyUsdEnabled ? cfg.apyUsdTiers.filter(t => t.enabled) : []),
+    ];
+    const hasEnabledTier = enabledAllTiers.length > 0;
+    const minCombinedUsdc = hasEnabledTier ? Math.min(...enabledAllTiers.map(t => t.amountUsdc)) : 0;
+    const cowSlices = enabledAllTiers.map(t => splitTierAmounts(t.amountUsdc, cfg).cowUsdc).filter(v => v > 0);
+    const kyberSlices = enabledAllTiers.map(t => splitTierAmounts(t.amountUsdc, cfg).kyberUsdc).filter(v => v > 0);
+    const minCowUsdc = cowSlices.length > 0 ? Math.min(...cowSlices) : 0;
+    const minKyberUsdc = kyberSlices.length > 0 ? Math.min(...kyberSlices) : 0;
+    return {
+      hasEnabledTier,
+      minCombinedUsdc,
+      minCowUsdc,
+      minKyberUsdc,
+      minCombinedRaw: BigInt(Math.round(minCombinedUsdc * 1e6)),
+      minCowRaw: BigInt(Math.round(minCowUsdc * 1e6)),
+      minKyberRaw: BigInt(Math.round(minKyberUsdc * 1e6)),
+    };
+  }
+
   /** P0-2：计算当前实盘可同时在链上成交的最大毛买单敞口（有余额/授权物理封顶时按 min(毛敞口, min(余额, 授权)) 封顶）。 */
   private computeMaxConcurrentBuyExposureUsdc(
     cfg: ApyxExecConfig,
@@ -5744,33 +5914,71 @@ export class ApyxExecEngine {
       walletMode: this.walletMode(),
       tradingAddress: this.tradingAddress(),
     };
+    const kyberScope = this.kyberBuyScope();
     const trackingBuys = this.store.listTrackingCowOrders(this.mode).filter(o => o.side === 'buy_apx');
     const budget = computeBuyLadderBudget(trackingBuys, cfg, nowSec, scope);
+    const activeKyberOrders = this.store.listActiveKyberOrders(this.mode);
     const kyberCommitted = computeKyberCommittedUsdc(
-      this.store.listActiveKyberOrders(this.mode),
-      this.store.listKyberDust(),
+      activeKyberOrders,
+      this.store.listKyberDust(this.kyberDustWalletAddress()),
       nowSec,
+      { scope: kyberScope, refreshLeadSec: cfg.refreshLeadSec },
     );
 
     let imminentRelayUsdc = 0;
+    let kyberRelayPeakTarget = 0;
+    if (cfg.kyberEnabled && cfg.kyberSharePct > 0) {
+      const enabledKyberSum = cfg.tiers.filter(tier => tier.enabled).reduce((sum, tier) => sum + splitTierAmounts(tier.amountUsdc, cfg).kyberUsdc, 0)
+        + (cfg.apyUsdEnabled ? cfg.apyUsdTiers.filter(tier => tier.enabled).reduce((sum, tier) => sum + splitTierAmounts(tier.amountUsdc, cfg).kyberUsdc, 0) : 0);
+      // Kyber 短 TTL 0-Gas 自然到期接力窗口内新旧两代买单并存，峰值在途毛敞口可达该分片的 2 倍
+      kyberRelayPeakTarget = singleGenTarget + Math.min(enabledKyberSum, remainingBudget);
+    }
     if (extraTierUsdc === 0) {
       for (let idx = 0; idx < cfg.tiers.length; idx++) {
         const tier = cfg.tiers[idx]!;
         if (!tier.enabled) continue;
+        const split = splitTierAmounts(tier.amountUsdc, cfg);
         const bucket = budget.buckets.get(idx);
         const live = bucket?.live ?? [];
         if (live.length === 1 && live[0]!.validTo > nowSec && isNearExpiryOpenTail(live[0]!, cfg, nowSec)) {
-          imminentRelayUsdc += splitTierAmounts(tier.amountUsdc, cfg).cowUsdc;
+          imminentRelayUsdc += split.cowUsdc;
+        }
+        if (cfg.kyberEnabled && cfg.kyberSharePct > 0 && split.kyberUsdc >= 50) {
+          const kyberLive = activeKyberOrders.filter(
+            o => o.side === 'buy'
+              && o.baseAsset === 'apxUSD'
+              && o.tierIndex === idx
+              && nowSec < o.expiredAt
+              && isTrackingKyberStatus(o.status)
+              && (!kyberScope.tradingAddress || lower(o.vaultAddress ?? o.owner) === lower(kyberScope.tradingAddress)),
+          );
+          if (kyberLive.length === 1 && kyberLive[0]!.status === 'open' && kyberLive[0]!.expiredAt - nowSec <= cfg.refreshLeadSec) {
+            imminentRelayUsdc += split.kyberUsdc;
+          }
         }
       }
       if (cfg.apyUsdEnabled) {
         for (let idx = 0; idx < cfg.apyUsdTiers.length; idx++) {
           const tier = cfg.apyUsdTiers[idx]!;
           if (!tier.enabled) continue;
+          const split = splitTierAmounts(tier.amountUsdc, cfg);
           const bucket = budget.buckets.get(APY_COW_TIER_INDEX_OFFSET + idx);
           const live = bucket?.live ?? [];
           if (live.length === 1 && live[0]!.validTo > nowSec && isNearExpiryOpenTail(live[0]!, cfg, nowSec)) {
-            imminentRelayUsdc += splitTierAmounts(tier.amountUsdc, cfg).cowUsdc;
+            imminentRelayUsdc += split.cowUsdc;
+          }
+          if (cfg.kyberEnabled && cfg.kyberSharePct > 0 && split.kyberUsdc >= 50) {
+            const kyberLive = activeKyberOrders.filter(
+              o => o.side === 'buy'
+                && o.baseAsset === 'apyUSD'
+                && o.tierIndex === idx
+                && nowSec < o.expiredAt
+                && isTrackingKyberStatus(o.status)
+                && (!kyberScope.tradingAddress || lower(o.vaultAddress ?? o.owner) === lower(kyberScope.tradingAddress)),
+            );
+            if (kyberLive.length === 1 && kyberLive[0]!.status === 'open' && kyberLive[0]!.expiredAt - nowSec <= cfg.refreshLeadSec) {
+              imminentRelayUsdc += split.kyberUsdc;
+            }
           }
         }
       }
@@ -5778,6 +5986,7 @@ export class ApyxExecEngine {
 
     const rawGrossExposure = Math.max(
       singleGenTarget,
+      kyberRelayPeakTarget,
       budget.liveGrossUsdc + kyberCommitted.liveGrossUsdc + (extraTierUsdc > 0 ? extraTierUsdc : imminentRelayUsdc),
     );
     const hardGrossCap = Math.max(0, 2 * cfg.maxTotalUsdc - heldUsdc);
@@ -5786,7 +5995,7 @@ export class ApyxExecEngine {
     if (walletOverride) {
       const walletBal = scaleBigInt(BigInt(walletOverride.usdcBalanceRaw), APYX_DECIMALS.usdc, 4);
       const cowAllow = scaleBigInt(BigInt(walletOverride.usdcAllowanceRaw), APYX_DECIMALS.usdc, 4);
-      const kyberAllow = cfg.kyberEnabled && walletOverride.kyberUsdcAllowanceRaw
+      const kyberAllow = cfg.kyberEnabled && cfg.kyberSharePct > 0 && walletOverride.kyberUsdcAllowanceRaw
         ? scaleBigInt(BigInt(walletOverride.kyberUsdcAllowanceRaw), APYX_DECIMALS.usdc, 4)
         : 0;
       const totalAllow = cowAllow + kyberAllow;
@@ -7680,10 +7889,12 @@ export class ApyxExecEngine {
         && !isFinalizingRolloverTail(o, nowSec)
         && !isProvisionalAccountedBuy(o),
     );
+    const kyberScope = this.kyberBuyScope();
     const kyberCommittedNow = computeKyberCommittedUsdc(
       this.store.listActiveKyberOrders(this.mode),
-      this.store.listKyberDust(),
+      this.store.listKyberDust(this.kyberDustWalletAddress()),
       nowSec,
+      { scope: kyberScope, refreshLeadSec: cfg.refreshLeadSec },
     );
     const allowedOpenUsdc = Math.min(
       Math.max(0, cfg.maxTotalUsdc - heldUsdc - kyberCommittedNow.effectiveUsdc),
@@ -7808,8 +8019,9 @@ export class ApyxExecEngine {
     ) => {
       const kyberNow = computeKyberCommittedUsdc(
         this.store.listActiveKyberOrders(this.mode),
-        this.store.listKyberDust(),
+        this.store.listKyberDust(this.kyberDustWalletAddress()),
         Math.floor(this.now() / 1000),
+        { scope: kyberScope, refreshLeadSec: cfg.refreshLeadSec },
       );
       const kyberEffectiveRaw = BigInt(Math.round(kyberNow.effectiveUsdc * 1e6));
       const kyberLiveGrossRaw = BigInt(Math.round(kyberNow.liveGrossUsdc * 1e6));
@@ -8857,12 +9069,19 @@ export class ApyxExecEngine {
     if (bindingIssue && bindingIssue !== this.l205BlockedReason) blockers.push(bindingIssue);
     const attention = activeLivePos.filter(p => p.status === 'attention');
     if (attention.length > 0) blockers.push(`存在 ${attention.length} 笔待人工核对的异常持仓`);
+    if (this.store.hasAttentionKyberOrder('live')) {
+      blockers.push('存在待人工核对的异常 KyberSwap 挂单');
+    }
     if (mode && tradeAddr) {
       const foreignPos = activeLivePos.filter(p => p.walletMode !== mode || p.tradingAddress?.toLowerCase() !== tradeAddr);
       if (foreignPos.length > 0) blockers.push(`存在 ${foreignPos.length} 笔属于其他交易钱包的未平仓实盘持仓，请先结清或切回原钱包`);
       const foreignOrders = this.store.listTrackingCowOrders('live').filter(o => o.walletMode !== mode || lower(o.owner) !== tradeAddr);
       if (foreignOrders.length > 0) blockers.push(`存在 ${foreignOrders.length} 笔属于其他交易钱包的未结实盘 CoW 挂单，请等其到期结清后再启动`);
-      const foreignKyberOrders = this.store.listActiveKyberOrders('live').filter(o => o.walletMode !== mode || lower(o.owner) !== tradeAddr);
+      const foreignKyberOrders = this.store.listActiveKyberOrders('live').filter(
+        o => o.walletMode !== mode
+          || lower(o.owner) !== tradeAddr
+          || (o.vaultAddress !== null && lower(o.vaultAddress) !== tradeAddr),
+      );
       if (foreignKyberOrders.length > 0) blockers.push(`存在 ${foreignKyberOrders.length} 笔属于其他交易钱包的未结实盘 Kyber 挂单，请等其硬撤或到期结清后再启动`);
     }
 
@@ -8871,26 +9090,23 @@ export class ApyxExecEngine {
       blockers.push(`执行钱包主网 RPC 读取失败：${this.onchainWalletError}`);
     }
     if (this.onchainWallet) {
-      const usdc = scaleBigInt(BigInt(this.onchainWallet.usdcBalanceRaw), APYX_DECIMALS.usdc, 2);
-      const allowUsdc = scaleBigInt(BigInt(this.onchainWallet.usdcAllowanceRaw), APYX_DECIMALS.usdc, 2);
-      const enabledAllTiers = [
-        ...cfg.tiers.filter(t => t.enabled),
-        ...(cfg.apyUsdEnabled ? cfg.apyUsdTiers.filter(t => t.enabled) : []),
-      ];
-      const minTierUsdc = enabledAllTiers.length > 0
-        ? Math.min(...enabledAllTiers.map(t => t.amountUsdc))
-        : Infinity;
-      const minCowUsdc = Math.min(
-        ...enabledAllTiers.map(t => splitTierAmounts(t.amountUsdc, cfg).cowUsdc).filter(v => v > 0),
-        Infinity,
-      );
+      const usdcRaw = BigInt(this.onchainWallet.usdcBalanceRaw);
+      const cowAllowRaw = BigInt(this.onchainWallet.usdcAllowanceRaw);
+      const kyberAllowRaw = BigInt(this.onchainWallet.kyberUsdcAllowanceRaw ?? '0');
+      const usdc = scaleBigInt(usdcRaw, APYX_DECIMALS.usdc, 2);
+      const allowUsdc = scaleBigInt(cowAllowRaw, APYX_DECIMALS.usdc, 2);
+      const kyberAllowUsdc = scaleBigInt(kyberAllowRaw, APYX_DECIMALS.usdc, 2);
+      const tierReq = this.computeMinBuyTierRequirements(cfg);
       const fundPrefix = mode === 'vault' ? 'Vault 金库' : '热钱包';
       blockers.push(...this.buyGasBlockers(this.onchainWallet, mode, cfg.minEthGas));
-      if (Number.isFinite(minTierUsdc) && usdc < minTierUsdc) {
-        blockers.push(`${fundPrefix} USDC 余额（$${usdc.toFixed(2)}）低于最小单档金额 $${minTierUsdc}`);
+      if (tierReq.hasEnabledTier && usdcRaw < tierReq.minCombinedRaw) {
+        blockers.push(`${fundPrefix} USDC 余额（$${usdc.toFixed(2)}）低于最小单档金额 $${tierReq.minCombinedUsdc}`);
       }
-      if (Number.isFinite(minCowUsdc) && allowUsdc < minCowUsdc) {
-        blockers.push(`${fundPrefix} USDC 对 CoW VaultRelayer 授权（$${allowUsdc.toFixed(2)}）低于最小 CoW 单档份额 $${minCowUsdc.toFixed(2)}${mode === 'vault' ? '（请由冷钱包 Owner 在链上授权）' : ''}`);
+      if (tierReq.minCowUsdc > 0 && cowAllowRaw < tierReq.minCowRaw) {
+        blockers.push(`${fundPrefix} USDC 对 CoW VaultRelayer 授权（$${allowUsdc.toFixed(2)}）低于最小 CoW 单档份额 $${tierReq.minCowUsdc.toFixed(2)}${mode === 'vault' ? '（请由冷钱包 Owner 在链上授权）' : ''}`);
+      }
+      if ((tierReq.minKyberUsdc > 0 || (cfg.kyberEnabled && cfg.kyberSharePct > 0)) && mode !== 'vault') {
+        blockers.push('已启用 KyberSwap DSLO 通道，但当前绑定的不是支持 DSLO 的 v3 通用金库');
       }
       if (mode === 'vault') {
         const v = this.onchainVault;
@@ -8913,22 +9129,15 @@ export class ApyxExecEngine {
             if (v.maxOrderDuration !== null && cfg.orderTtlSec > v.maxOrderDuration) {
               blockers.push(`配置 orderTtlSec（${cfg.orderTtlSec}s）超出金库 GuardConfig.maxOrderDuration（${v.maxOrderDuration}s）`);
             }
-            if (cfg.kyberEnabled) {
-              if (v.vaultVersion !== 3 || !v.kyberProtocolMatches) {
+            if (cfg.kyberEnabled && cfg.kyberSharePct > 0) {
+              if (!this.isVaultKyberGuardValid(v)) {
                 blockers.push('已启用 KyberSwap DSLO 通道，但当前绑定的金库不是支持 DSLO 的 v3 金库（可关闭 Kyber 通道或升级金库）');
-              } else {
-                const kyberAllowUsdc = scaleBigInt(BigInt(this.onchainWallet.kyberUsdcAllowanceRaw ?? '0'), APYX_DECIMALS.usdc, 2);
-                const minKyberUsdc = Math.min(
-                  ...enabledAllTiers.map(t => splitTierAmounts(t.amountUsdc, cfg).kyberUsdc).filter(v => v > 0),
-                  Infinity,
-                );
-                if (Number.isFinite(minKyberUsdc) && kyberAllowUsdc < minKyberUsdc) {
-                  blockers.push(`Vault 金库 USDC 对 KyberSwap DSLO 授权（$${kyberAllowUsdc.toFixed(2)}）低于单档 Kyber 份额 $${minKyberUsdc.toFixed(2)}（请由冷钱包 Owner 通过 approveSpender 授权）`);
-                }
+              } else if (tierReq.minKyberUsdc > 0 && kyberAllowRaw < tierReq.minKyberRaw) {
+                blockers.push(`Vault 金库 USDC 对 KyberSwap DSLO 授权（$${kyberAllowUsdc.toFixed(2)}）低于单档 Kyber 份额 $${tierReq.minKyberUsdc.toFixed(2)}（请由冷钱包 Owner 通过 approveSpender 授权）`);
               }
             }
             if (cfg.apyUsdEnabled) {
-              if (v.vaultVersion !== 3 || !v.secondaryBaseMatches) {
+              if (v.vaultVersion !== 3 || !v.secondaryBaseMatches || lower(v.secondaryBaseToken ?? '') !== lower(APYX_CONTRACTS.apyUsd)) {
                 blockers.push('已启用 apyUSD/USDC 接针，但当前金库未配置 apyUSD 次标的（需升级至 v3 金库）');
               } else if (!v.secondaryMaxBuyPriceRaw || BigInt(v.secondaryMaxBuyPriceRaw) <= 0n) {
                 blockers.push('已启用 apyUSD/USDC 接针，但金库 secondaryMaxBuyPrice 为 0（需由冷钱包 Owner 配置）');
@@ -8963,7 +9172,7 @@ export class ApyxExecEngine {
     const drops = this.computeStrcDrops();
     const activeOrders = this.store.listTrackingCowOrders();
     const activeKyberOrders = this.store.listActiveKyberOrders();
-    const kyberDust = this.store.listKyberDust();
+    const kyberDust = this.store.listKyberDust(this.kyberDustWalletAddress());
     const activePositions = this.store.listActivePositions();
     const rules = this.hedger.lastRules();
 
@@ -9121,7 +9330,12 @@ export class ApyxExecEngine {
       nowSecForView,
       { mode: this.mode, walletMode, tradingAddress: tradeAddr },
     );
-    const kyberCommittedView = computeKyberCommittedUsdc(activeKyberOrders, kyberDust, nowSecForView);
+    const kyberCommittedView = computeKyberCommittedUsdc(
+      activeKyberOrders,
+      kyberDust,
+      nowSecForView,
+      { scope: this.kyberBuyScope(), refreshLeadSec: cfg.refreshLeadSec },
+    );
     const activeBuyNotionalUsdc = Math.round((buyBudget.effectiveUsdc + kyberCommittedView.effectiveUsdc) * 100) / 100;
     const grossBuyNotionalUsdc = Math.round((buyBudget.grossUsdc + kyberCommittedView.liveGrossUsdc) * 100) / 100;
     const rolloverOrderCount = buyBudget.rolloverOrderCount;

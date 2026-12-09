@@ -483,13 +483,25 @@ export function createApyxFeed(options: ApyxFeedOptions = {}): ApyxFeed {
     const visibleMorphoMarkets = morphoExpired ? [] : lastMorphoMarkets;
 
     const strcRef = currentStrcRef(onchain);
-    const strcVsRefPct = strcRef !== null && strcComparison.markPrice !== null
-      ? roundNum(((strcComparison.markPrice - strcRef.price) / strcRef.price) * 100, 2)
+    // F17：K 线来源（binance_kline / hyperliquid_kline）只与同一场所的新鲜现价配对，避免跨所基差按 β 进入估算 CR
+    const matchedStrcMarkPrice = (() => {
+      if (strcRef === null || strcRef.source === 'chainlink') return strcComparison.markPrice;
+      const expectedVenue = strcRef.source === 'binance_kline' ? 'binance' : 'hyperliquid';
+      if (strcComparison.primaryVenue === expectedVenue && strcComparison.markPrice !== null) {
+        return strcComparison.markPrice;
+      }
+      const sameVenueQuote = strcComparison.venues.find(
+        v => v.venue === expectedVenue && v.markPrice !== null && Number.isFinite(v.markPrice) && v.markPrice > 0,
+      );
+      return sameVenueQuote?.markPrice ?? null;
+    })();
+    const strcVsRefPct = strcRef !== null && matchedStrcMarkPrice !== null
+      ? roundNum(((matchedStrcMarkPrice - strcRef.price) / strcRef.price) * 100, 2)
       : null;
     const estimatedLiveCr = computeOffHoursAnchor(
       cappedCr,
-      strcRef?.price ?? null,
-      strcComparison.markPrice,
+      matchedStrcMarkPrice !== null ? (strcRef?.price ?? null) : null,
+      matchedStrcMarkPrice,
       true,
       APYX_REFERENCE.offHoursBeta,
     );

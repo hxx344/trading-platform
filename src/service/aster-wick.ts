@@ -171,6 +171,7 @@ export interface AsterWickManager {
   usesOilBinance(): boolean;
   isStarting(): boolean;
   isStartingOrDegraded(): boolean;
+  isStartingOrUnverified(): boolean;
   oilSwitchBlockers(): string[];
   asterWalletAddresses(): readonly string[];
 }
@@ -227,6 +228,8 @@ export function openAsterWick(
   let crashCleanup: string | null = null;
   /** After a crash the ledger, not an engine, says whether the module is still busy; cleared by the next generation. */
   let crashLedgerCheck = false;
+  /** True once the current oil-Binance identity either completed cold-start ready claims or shrank cleanly to the SQLite ledger. */
+  let oilClaimsVerified = false;
 
   let generation = 0;
   let genAbort: AbortController | null = null;
@@ -277,9 +280,11 @@ export function openAsterWick(
       const reader = openWickLedgerReader(dir);
       if (!reader) {
         arbiter.shrinkTo([]);
+        oilClaimsVerified = true;
         return true;
       }
       try { arbiter.shrinkTo(reader.unsettledLiveSymbols()); } finally { reader.close(); }
+      oilClaimsVerified = true;
       return true;
     } catch (cause) {
       hooks.log(`aster-wick: 读取本地账本失败，接针占用保持冻结：${sanitizeErrorText(cause, 140)}`);
@@ -631,6 +636,7 @@ export function openAsterWick(
       newLock = null;
       activeIdentity = nextIdentity;
       activeFingerprint = nextFingerprint;
+      oilClaimsVerified = false;
       storedFileOnDisk = true;
       error = null;
       stage = 'starting';
@@ -842,7 +848,10 @@ export function openAsterWick(
       const allowAutoResume = nextGenAllowAutoResume;
       nextGenAllowAutoResume = true;
       if (id.binanceSource === 'oil') oilArbiter?.beginGeneration();
-      else oilArbiter?.clear();
+      else {
+        oilArbiter?.clear();
+        oilClaimsVerified = false;
+      }
       if (!options.createAster && typeof source.asterClient.setSignerConcurrency === 'function') {
         source.asterClient.setSignerConcurrency(id.aster.signer, ASTER_WICK_SIGNER_CONCURRENCY);
         bumpedSignerConcurrency = true;
@@ -882,6 +891,7 @@ export function openAsterWick(
         binanceAccountId: id.binanceBinding.accountId,
       });
       arbiterFor(id)?.ready(created.adoptForcedClaims());
+      if (id.binanceSource === 'oil') oilClaimsVerified = true;
       engine = created;
       stage = 'ready';
       await created.runLoop({
@@ -952,7 +962,10 @@ export function openAsterWick(
       nextGenAllowAutoResume = true;
       const arbiter = arbiterFor(id);
       if (arbiter) arbiter.beginGeneration();
-      else oilArbiter?.clear();
+      else {
+        oilArbiter?.clear();
+        oilClaimsVerified = false;
+      }
       const spawned = (options.spawnEngineWorker ?? spawnWickWorker)({
         kind: WICK_WORKER_KIND,
         dataDir: dir,
@@ -988,6 +1001,7 @@ export function openAsterWick(
           } catch (cause) {
             hooks.log(`aster-wick: 记录最近使用的账户失败：${sanitizeErrorText(cause, 140)}`);
           }
+          if (id.binanceSource === 'oil') oilClaimsVerified = true;
           threadHandle = started;
           stage = 'ready';
         },
@@ -1297,6 +1311,7 @@ export function openAsterWick(
     usesOilBinance: () => activeIdentity?.binanceSource === 'oil' || pendingUsesOil,
     isStarting: () => stage === 'starting' || mutating,
     isStartingOrDegraded: () => stage === 'starting' || mutating || stage === 'error',
+    isStartingOrUnverified: () => stage === 'starting' || mutating || (stage === 'error' && !oilClaimsVerified),
     oilSwitchBlockers: () => {
       if (mutating && pendingUsesOil) {
         return ['Aster 接针正在配置复用 oil 的 Binance 账户，请稍候再试'];

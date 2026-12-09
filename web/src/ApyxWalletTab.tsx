@@ -4,7 +4,7 @@
 import { ChevronDown, ExternalLink, KeyRound, ShieldCheck, Trash2 } from 'lucide-react';
 import { lazy, Suspense, useEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from 'react';
 import type { ApyxExecStateView } from '../../src/apyx/exec-engine.ts';
-import { APYX_DECIMALS, COW_CONTRACTS } from '../../src/apyx/contracts.ts';
+import { APYX_DECIMALS, COW_CONTRACTS, validEthRpcUrl } from '../../src/apyx/contracts.ts';
 import { api, ApiError } from './api.ts';
 import { useDialogGuard } from './AppDialog.tsx';
 import { ApyxVaultOwnerPanel } from './ApyxVaultOwnerPanel.tsx';
@@ -472,10 +472,15 @@ export function ApyxWalletTab({
   };
   const handleUpdateRpc = async () => {
     if (busyRef.current) return;
+    const trimmedRpc = newRpcUrl.trim();
+    if (trimmedRpc && !validEthRpcUrl(trimmedRpc)) {
+      setNotice({ tone: 'error', text: '以太坊主网 HTTP RPC 须为 https://（本机/内网/Tailscale 节点允许 http://），且不能含账密或 hash' });
+      return;
+    }
     setBusySync(true);
     setNotice(null);
     try {
-      await api(`${APYX_EXEC_BASE}/wallet/rpc`, { body: { rpcUrl: newRpcUrl.trim() || null }, timeoutMs: 25_000 });
+      await api(`${APYX_EXEC_BASE}/wallet/rpc`, { body: { rpcUrl: trimmedRpc || null }, timeoutMs: 25_000 });
       setNewRpcUrl('');
       setNotice({ tone: 'info', text: '以太坊主网 RPC 已更新' });
       await onRefresh();

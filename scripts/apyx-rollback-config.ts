@@ -254,11 +254,16 @@ function planFlashLoopDb(dataDir: string, allowActiveShm: boolean, target: ApyxR
   }
 
   if (target === 'v0.205.0') {
-    for (const key of FLASH_LOOP_V0206_ONLY_KEYS) {
+    for (const key of [...FLASH_LOOP_V0206_ONLY_KEYS, 'discountLadderEnabled', 'discountLadder']) {
       if (Object.prototype.hasOwnProperty.call(parsedObj, key)) {
         delete parsedObj[key];
         outcome.strippedKeys.push(key);
       }
+    }
+    if (typeof parsedObj.minDiscountPct === 'number' && Number.isFinite(parsedObj.minDiscountPct) && parsedObj.minDiscountPct < 4) {
+      const prev = parsedObj.minDiscountPct;
+      parsedObj.minDiscountPct = 4;
+      outcome.normalizedFields.push(`minDiscountPct:${prev}->4`);
     }
     const v205Routers = new Set<string>(FLASH_LOOP_V0205_ROUTERS);
     if (typeof parsedObj.routerPreference === 'string' && !v205Routers.has(parsedObj.routerPreference)) {

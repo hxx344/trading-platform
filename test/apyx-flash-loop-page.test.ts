@@ -784,13 +784,26 @@ test('MorphoLoopVault profile.json 导入、5 元组绑定校验与全部 17 项
   assert.equal(qRt.ok, true);
   if (qRt.ok) assert.equal(buildFlashLoopOwnerCalldata(qRt.body).method, 'setRouter(address,bool)');
 
+  const validEscCloseData = encodeCurveRouterNgExchangeCall({
+    route: [
+      APYX_CONTRACTS.apyUsd, APYX_CONTRACTS.curveApyApx, APYX_CONTRACTS.apxUsd,
+      APYX_CONTRACTS.curveApxUsdc, APYX_CONTRACTS.usdc,
+    ],
+    swapParams: [
+      [0, 1, 1, 10, 2],
+      [0, 1, 1, 10, 2],
+    ],
+    amountIn: 100n * 10n ** 18n,
+    minDy: 110n * 10n ** 6n,
+    receiver: VAULT_ADDR,
+  });
   const qEsc = buildFlOwnerDeLoopRequest({
     vaultAddress: VAULT_ADDR,
     repayShares: '0',
     withdrawCollateralApy: '100',
     minUsdcOut: '110',
-    router: FLASH_LOOP_CONTRACTS.pendleV4,
-    routerData: '0xa373cf1a00112233',
+    router: CURVE_ROUTER_NG_ADDRESS,
+    routerData: validEscCloseData,
     deadlineBlock: '25000200',
     currentBorrowShares: '0',
   });
@@ -3429,9 +3442,17 @@ test('R3 Round-2 前端与冷钱包安全复审回归（循环贷金库）：own
   // P2：TimeoutError 恢复通道降级
   assert.match(loopPanelSrc, /name === 'TimeoutError'/);
   assert.match(loopPanelSrc, /isRecovery && \(err instanceof TypeError \|\| isTimeoutErr \|\| \(err instanceof ApiError && err\.status >= 500\)\)/);
-  // P3：fetchCalldata 预览与弹窗确认后 acceptOwnership 复核对称传入 requireCurrentHead: true
-  assert.match(loopPanelSrc, /\.\.\.\(body\.action === 'acceptOwnership' \? \{ requireCurrentHead: true \} : \{\}\)/);
-  assert.match(loopPanelSrc, /\.\.\.\(opts\.requirePendingOwner \? \{ requireCurrentHead: true \} : \{\}\)/);
+  // F16：fetchCalldata 预览与弹窗确认后复核对所有冷钱包操作无条件传入 requireCurrentHead: true
+  assert.match(
+    loopPanelSrc,
+    /verifyFlashLoopWalletVault\(readProvider,\s*pin,\s*body,\s*null,\s*\{\s*\.\.\.verifyOpts,\s*requireCurrentHead:\s*true,/,
+  );
+  assert.match(
+    loopPanelSrc,
+    /const verifiedPost = await verifyFlashLoopWalletVault\([\s\S]*?requireCurrentHead:\s*true,\s*adapterAddress:/,
+  );
+  assert.equal(loopPanelSrc.includes("body.action === 'acceptOwnership' ? { requireCurrentHead: true }"), false);
+  assert.equal(loopPanelSrc.includes('opts.requirePendingOwner ? { requireCurrentHead: true }'), false);
   // P1：fetchCalldata 中 setIndepPendingOwner 位于 provider 与 binding 校验之后
   const fetchStart = loopPanelSrc.indexOf('const fetchCalldata = async');
   const fetchEnd = loopPanelSrc.indexOf('const exportPreview = async', fetchStart);

@@ -366,13 +366,21 @@ export function validateApyxExecConfig(raw: unknown): ApyxExecConfig {
 
 /**
  * 定价锚可用的 STRC 基准价。现价取自 Binance 执行连接器盘口时，Hyperliquid K 线基准会把两个场所之间的价差
- * 乘以 β 带进锚，按缺基准处理（非休市退回 cappedCr，休市拒挂）。
+ * 乘以 β 带进锚；现价取自监控聚合快照时，K 线基准来源亦须与当前主场所一致，跨场所组合按缺基准处理（非休市退回 cappedCr，休市拒挂）。
  */
 export function anchorStrcRef(
   protocol: { strcRefUsd: number | null; strcRefSource: StrcRefSource | null },
   liveFromBinanceConnector: boolean,
+  livePrimaryVenue?: 'binance' | 'hyperliquid' | string | null,
 ): number | null {
-  if (liveFromBinanceConnector && protocol.strcRefSource === 'hyperliquid_kline') return null;
+  if (liveFromBinanceConnector) {
+    if (protocol.strcRefSource === 'hyperliquid_kline') return null;
+    return protocol.strcRefUsd;
+  }
+  if (livePrimaryVenue !== undefined) {
+    if (protocol.strcRefSource === 'binance_kline' && livePrimaryVenue !== 'binance') return null;
+    if (protocol.strcRefSource === 'hyperliquid_kline' && livePrimaryVenue !== 'hyperliquid') return null;
+  }
   return protocol.strcRefUsd;
 }
 

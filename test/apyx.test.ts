@@ -11,6 +11,7 @@ import {
   APYX_ALERT_V0206_ONLY_KEYS,
   DEFAULT_APYX_ALERT_CONFIG,
 } from '../src/apyx/alerts.ts';
+import { ContractError } from '../src/contracts.ts';
 import { APYX_CONTRACTS, APYX_EXEC_DB_FILE, APYX_WALLET_FILE, MORPHO_CORE_MARKETS, resolveEthRpcUrls } from '../src/apyx/contracts.ts';
 import { evaluateStrcFundingGate } from '../src/apyx/exec-types.ts';
 import { buildPreviousOracleRoundIds, createApyxFeed } from '../src/apyx/feed.ts';
@@ -2011,14 +2012,13 @@ test('P1 #5：持久化配置忽略未知键、API 严格拒收未知键，且 s
       ...DEFAULT_FLASH_LOOP_CONFIG,
       exitMaxBorrowApyPct: 45,
       enabled: true,
-      minDiscountPct: 11.5,
+      minDiscountPct: 3.5,
       routerPreference: 'curve_ng',
       marketKey: 'apyusd-apxusd',
       builderEndpoints: Array.from({ length: 10 }, (_, i) => `https://builder-${i + 1}.example.com`),
     };
-    delete v206FlConfig.discountLadderEnabled;
-    delete v206FlConfig.discountLadder;
     assert.equal(FLASH_LOOP_V0206_ONLY_KEYS.length, 10);
+    const expectedV0205Stripped = [...FLASH_LOOP_V0206_ONLY_KEYS, 'discountLadderEnabled', 'discountLadder'];
     flDb.prepare('INSERT INTO fl_config (id, config_json, revision, updated_at) VALUES (1, ?, 3, ?)').run(JSON.stringify(v206FlConfig), 1_775_700_000_000);
     flDb.close();
 
@@ -2036,7 +2036,8 @@ test('P1 #5：持久化配置忽略未知键、API 严格拒收未知键，且 s
     assert.equal(dry.dryRun, true);
     assert.equal(dry.backupDir, null);
     assert.equal(dry.flashLoop.changed, true);
-    assert.deepEqual([...dry.flashLoop.strippedKeys].sort(), [...FLASH_LOOP_V0206_ONLY_KEYS].sort());
+    assert.deepEqual([...dry.flashLoop.strippedKeys].sort(), [...expectedV0205Stripped].sort());
+    assert.ok(dry.flashLoop.normalizedFields.includes('minDiscountPct:3.5->4'));
     assert.ok(dry.flashLoop.normalizedFields.includes('routerPreference:curve_ng->auto'));
     assert.ok(dry.flashLoop.normalizedFields.includes(`builderEndpoints:10->${FLASH_LOOP_V0205_MAX_BUILDERS}`));
     assert.equal(dry.alerts.changed, true);
@@ -2049,7 +2050,7 @@ test('P1 #5：持久化配置忽略未知键、API 严格拒收未知键，且 s
       ['scripts/apyx-rollback-config.ts', '--data-dir', dir, '--backup-dir', backupDir],
       { encoding: 'utf8' },
     );
-    assert.match(stdout, /apyx-flash-loop\.sqlite: 剥离字段 10 项/);
+    assert.match(stdout, /apyx-flash-loop\.sqlite: 剥离字段 12 项/);
     assert.match(stdout, /apyx\.sqlite: 剥离字段 6 项/);
     assert.equal(existsSync(backupDir), true);
 
@@ -2058,10 +2059,10 @@ test('P1 #5：持久化配置忽略未知键、API 严格拒收未知键，且 s
     const flRow = flCheck.prepare('SELECT config_json FROM fl_config WHERE id = 1').get() as { config_json: string };
     flCheck.close();
     const flObj = JSON.parse(flRow.config_json) as Record<string, unknown>;
-    for (const k of FLASH_LOOP_V0206_ONLY_KEYS) assert.equal(k in flObj, false, `v0.206 键 ${k} 应已剥离`);
+    for (const k of expectedV0205Stripped) assert.equal(k in flObj, false, `v0.206+ 键 ${k} 应已剥离`);
     assert.equal(Object.keys(flObj).length, 24);
     assert.equal(flObj.enabled, true);
-    assert.equal(flObj.minDiscountPct, 11.5);
+    assert.equal(flObj.minDiscountPct, 4);
     assert.equal(flObj.routerPreference, 'auto');
     assert.equal((flObj.builderEndpoints as string[]).length, FLASH_LOOP_V0205_MAX_BUILDERS);
 
@@ -2842,4 +2843,194 @@ test('P0 #2 scripts/apyx-rollback-config.ts --target v0.231.0 离线夹回越界
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('F07 rpc.ts：拒绝错链空字节码响应、拦截异常块高暴跳，并在 >=2 独立主网节点一致时自动自愈高水位', async () => {
+  let t = 1_776_000_000_000;
+  const nowSec = () => BigInt(Math.floor(t / 1_000));
+  const wrongChainUrl = 'https://wrong-l2.example.invalid';
+  const jumpUrl = 'https://poison-jump.example.invalid';
+  const mainA = 'https://mainnet-a.example.invalid';
+  const mainB = 'https://mainnet-b.example.invalid';
+
+  // 构造错链响应：Multicall3 的 blockNumber/timestamp 正常返回高块号 42_000_000，其余以太坊主网合约地址均返回 0x
+  const buildWrongChainReturn = (): string => {
+    const emptyCells = Array.from({ length: 45 }, () => ({ success: true, returnData: '0x' }));
+    return mc3Iface.encodeFunctionResult('aggregate3', [[
+      { success: true, returnData: u256(42_000_000n) },
+      { success: true, returnData: u256(nowSec() - 2n) },
+      ...emptyCells,
+    ]]);
+  };
+
+  // 1) 冷启动遇到错链高块号节点：必须因核心主网合约校验失败被拒，故障转移到 mainA 且高水位不被毒化为 42_000_000
+  const rpcWrong = createApyxRpcClient({
+    urls: [wrongChainUrl, mainA],
+    now: () => t,
+    fetchImpl: async (url, init) => {
+      if (isIrmBorrowRateViewBatch(init)) {
+        return jsonResponse({ jsonrpc: '2.0', id: 2, result: buildMockIrmViewReturn([8_700_238_041n, 2_278_676_499n]) });
+      }
+      if (url === wrongChainUrl) {
+        return jsonResponse({ jsonrpc: '2.0', id: 1, result: buildWrongChainReturn() });
+      }
+      return jsonResponse({ jsonrpc: '2.0', id: 1, result: buildMockSnapshotReturn({ blockNumber: 24_820_000n, blockTimestampSec: nowSec() - 3n, crUpdatedSec: nowSec() - 30n }) });
+    },
+  });
+  const s1 = await rpcWrong.fetchOnchainSnapshot();
+  assert.equal(s1.blockNumber, 24_820_000);
+  assert.equal(s1.endpointLabel, 'mainnet-a.example.invalid');
+
+  // 2) 建立高水位后单节点在 12 秒内暴跳 +5000 块被跳变上限拦截，随后当高水位曾偏高时 >=2 独立主网节点一致回落自愈
+  let phase: 'init_normal' | 'jump_attempt' | 'init_high' | 'heal_consensus' = 'init_normal';
+  const rpcJump = createApyxRpcClient({
+    urls: [jumpUrl, mainA, mainB],
+    now: () => t,
+    fetchImpl: async (url, init) => {
+      if (isIrmBorrowRateViewBatch(init)) {
+        return jsonResponse({ jsonrpc: '2.0', id: 2, result: buildMockIrmViewReturn([8_700_238_041n, 2_278_676_499n]) });
+      }
+      if (phase === 'init_normal') {
+        return jsonResponse({ jsonrpc: '2.0', id: 1, result: buildMockSnapshotReturn({ blockNumber: 24_820_100n, blockTimestampSec: nowSec() - 2n, crUpdatedSec: nowSec() - 30n }) });
+      }
+      if (phase === 'jump_attempt') {
+        if (url === jumpUrl) {
+          return jsonResponse({ jsonrpc: '2.0', id: 1, result: buildMockSnapshotReturn({ blockNumber: 24_825_100n, blockTimestampSec: nowSec() - 2n, crUpdatedSec: nowSec() - 30n }) });
+        }
+        return jsonResponse({ jsonrpc: '2.0', id: 1, result: buildMockSnapshotReturn({ blockNumber: 24_820_101n, blockTimestampSec: nowSec() - 2n, crUpdatedSec: nowSec() - 30n }) });
+      }
+      throw new Error('unexpected phase');
+    },
+  });
+  await rpcJump.fetchOnchainSnapshot();
+  t += 12_000;
+  phase = 'jump_attempt';
+  const s2 = await rpcJump.fetchOnchainSnapshot();
+  assert.equal(s2.blockNumber, 24_820_101, '暴跳 +5000 块的节点应被跳变上限拒绝并切至正常主网节点');
+
+  // 3) 若冷启动首轮高水位偏高（24_900_000），下一轮 mainA(24_820_200) 与 mainB(24_820_201) 两独立节点达成共识即自动自愈回落
+  let round = 0;
+  const rpcHeal = createApyxRpcClient({
+    urls: [jumpUrl, mainA, mainB],
+    now: () => t,
+    fetchImpl: async (url, init) => {
+      if (isIrmBorrowRateViewBatch(init)) {
+        return jsonResponse({ jsonrpc: '2.0', id: 2, result: buildMockIrmViewReturn([8_700_238_041n, 2_278_676_499n]) });
+      }
+      if (round === 0) {
+        return jsonResponse({ jsonrpc: '2.0', id: 1, result: buildMockSnapshotReturn({ blockNumber: 24_900_000n, blockTimestampSec: nowSec() - 2n, crUpdatedSec: nowSec() - 30n }) });
+      }
+      if (url === jumpUrl) {
+        return new Response('offline', { status: 503 });
+      }
+      const bn = url === mainA ? 24_820_200n : 24_820_201n;
+      return jsonResponse({ jsonrpc: '2.0', id: 1, result: buildMockSnapshotReturn({ blockNumber: bn, blockTimestampSec: nowSec() - 2n, crUpdatedSec: nowSec() - 30n }) });
+    },
+  });
+  const highSnap = await rpcHeal.fetchOnchainSnapshot();
+  assert.equal(highSnap.blockNumber, 24_900_000);
+  round = 1;
+  t += 12_000;
+  const healedSnap = await rpcHeal.fetchOnchainSnapshot();
+  assert.equal(healedSnap.blockNumber, 24_820_201, '两独立主网节点高度一致时应在同一轮自动回落自愈高水位');
+});
+
+test('F17 & F18：监控视图隔离跨场所 STRC K 线基准混算，且峰值/供应基线重置 HTTP 错误严格脱敏', async () => {
+  let t = 1_776_100_000_000;
+  const crUpdatedAt = t - 600_000;
+  let includeBinanceVenueQuote = false;
+  const feed = createApyxFeed({
+    now: () => t,
+    log: () => {},
+    enableBackfill: false,
+    rpc: {
+      async fetchOnchainSnapshot() {
+        return refOnchain({ cappedCr: 0.95, roundAgg: 55n, cappedCrUpdatedAt: crUpdatedAt, strcOracleUsd: 90, strcOracleUpdatedAt: crUpdatedAt - 86_400_000, at: t });
+      },
+      async fetchOracleRoundsBatch() { return []; },
+    },
+    morpho: { async fetchMarkets() { return { ok: true, markets: [], error: null, detail: 'ok' }; } },
+    strc: {
+      async fetchComparison(oraclePrice) {
+        return {
+          ok: true,
+          comparison: {
+            source: 'monitor',
+            primaryVenue: 'hyperliquid',
+            markPrice: 88,
+            fundingAnnualized: 0,
+            oraclePrice,
+            perpVsOraclePct: -2.22,
+            venues: includeBinanceVenueQuote
+              ? [{ venue: 'binance', symbol: 'STRCUSDT', markPrice: 92, bid: 92, ask: 92, spreadBps: 0, fundingAnnualized: 0, fundingIntervalHours: 8, updatedAt: t }]
+              : [],
+          },
+          error: null,
+          detail: 'ok',
+        };
+      },
+      async fetchPriceAt(at) {
+        return { price: 92, at, source: 'binance_kline' as const };
+      },
+    },
+  });
+
+  const sMismatch = await feed.pollOnce();
+  assert.equal(sMismatch.protocol.strcRefSource, 'binance_kline');
+  assert.equal(sMismatch.protocol.strcRefUsd, 92);
+  assert.equal(sMismatch.protocol.strcVsRefPct, null, '主场所为 hyperliquid 且无新鲜 binance 现价时不得与 binance_kline 跨所混算');
+  assert.equal(sMismatch.protocol.estimatedLiveCr, null);
+
+  includeBinanceVenueQuote = true;
+  t += 30_000;
+  const sMatched = await feed.pollOnce();
+  assert.equal(sMatched.protocol.strcVsRefPct, 0);
+  assert.equal(sMatched.protocol.estimatedLiveCr, 0.95);
+
+  // HTTP 脱敏核验
+  const leakedRpcErr = 'RPC failure at https://eth-mainnet.g.alchemy.com/v2/SUPER_SECRET_API_KEY_99999 with key 0x' + 'ab'.repeat(32);
+  const http = apyxHttp({
+    view: opts => feed.view(opts),
+    history: r => feed.history(r),
+    refresh: s => feed.refreshNow(s),
+    resetVaultShareRatePeak: () => feed.resetVaultShareRatePeak(),
+    resetApxSupplyBaseline: () => ({ previousSupply: 70_000_000, previousAt: t - 30_000, baselineSupply: 70_000_000, baselineAt: t }),
+    exec: {
+      async resetVaultRatePeak() { throw new Error(leakedRpcErr); },
+      async resetSupplyBaseline() { throw new Error(leakedRpcErr); },
+    } as never,
+    flashLoop: {
+      async resetVaultRatePeak() { throw new Error(leakedRpcErr); },
+      async resetSupplyBaseline() { throw new Error(leakedRpcErr); },
+    } as never,
+  });
+
+  const peakRoute = http.routes.find(r => r.method === 'POST' && r.path === '/api/apyx/reset-vault-rate-peak')!;
+  const peakRes = await peakRoute.handle({
+    access: 'session',
+    sessionId: 'sess-sec',
+    url: new URL('http://127.0.0.1/api/apyx/reset-vault-rate-peak'),
+    signal: new AbortController().signal,
+    readJson: async () => ({}),
+  } as never) as { status: number; body: { execError?: string; flashLoopError?: string } };
+  assert.equal(peakRes.status, 200);
+  assert.doesNotMatch(peakRes.body.execError ?? '', /SUPER_SECRET_API_KEY_99999|abababab/i);
+  assert.doesNotMatch(peakRes.body.flashLoopError ?? '', /SUPER_SECRET_API_KEY_99999|abababab/i);
+
+  const supplyRoute = http.routes.find(r => r.method === 'POST' && r.path === '/api/apyx/exec/reset-supply-baseline')!;
+  await assert.rejects(
+    () => Promise.resolve(supplyRoute.handle({
+      access: 'session',
+      sessionId: 'sess-sec',
+      url: new URL('http://127.0.0.1/api/apyx/exec/reset-supply-baseline'),
+      signal: new AbortController().signal,
+      readJson: async () => ({}),
+    } as never)),
+    (err: unknown) => {
+      assert.ok(err instanceof ContractError);
+      assert.doesNotMatch(err.message, /SUPER_SECRET_API_KEY_99999|abababab/i);
+      return true;
+    },
+  );
+  feed.close();
 });

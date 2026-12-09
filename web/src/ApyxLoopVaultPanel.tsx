@@ -1689,7 +1689,7 @@ function FlashLoopOwnerConsole({
         const requiredMinBlock = Math.max(minConfirmedBlockRef.current, indepCtrl.getState().minBlockNumber);
         verifiedRes = await verifyFlashLoopWalletVault(readProvider, pin, body, null, {
           ...verifyOpts,
-          ...(body.action === 'acceptOwnership' ? { requireCurrentHead: true } : {}),
+          requireCurrentHead: true,
           ...(requiredMinBlock > 0 ? { minBlockNumber: requiredMinBlock } : {}),
           adapterAddress: activePinnedAdapter,
         });
@@ -1963,7 +1963,7 @@ function FlashLoopOwnerConsole({
           allowZeroRepay: opts.allowZeroRepay,
           allowLowOracleFloor: opts.allowLowOracleFloor,
           ...(requiredMinBlock > 0 ? { minBlockNumber: requiredMinBlock } : {}),
-          ...(opts.requirePendingOwner ? { requireCurrentHead: true } : {}),
+          requireCurrentHead: true,
           adapterAddress: hasPinnedPoolSwapAdapter(bindingRef.current) ? bindingRef.current.adapterAddress : null,
         },
       );

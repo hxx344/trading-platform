@@ -806,12 +806,18 @@ test('缺 STRC 基准价与跨场所基准：非休市退回官方 CR，休市�
   assert.equal(offNoRef.ok, false);
   assert.equal(offNoRef.anchorCr, null);
 
-  // 现价来自 Binance 连接器时不接受 Hyperliquid K 线基准，其余来源照用
+  // 现价来自 Binance 连接器时不接受 Hyperliquid K 线基准；现价来自聚合快照时 K 线基准来源须与主场所匹配
   const hl = { strcRefUsd: 92.1, strcRefSource: 'hyperliquid_kline' as const };
+  const bn = { strcRefUsd: 91.5, strcRefSource: 'binance_kline' as const };
   assert.equal(anchorStrcRef(hl, true), null);
   assert.equal(anchorStrcRef(hl, false), 92.1);
-  assert.equal(anchorStrcRef({ strcRefUsd: 91.5, strcRefSource: 'binance_kline' }, true), 91.5);
+  assert.equal(anchorStrcRef(hl, false, 'hyperliquid'), 92.1);
+  assert.equal(anchorStrcRef(hl, false, 'binance'), null);
+  assert.equal(anchorStrcRef(bn, true), 91.5);
+  assert.equal(anchorStrcRef(bn, false, 'binance'), 91.5);
+  assert.equal(anchorStrcRef(bn, false, 'hyperliquid'), null);
   assert.equal(anchorStrcRef({ strcRefUsd: 90, strcRefSource: 'chainlink' }, true), 90);
+  assert.equal(anchorStrcRef({ strcRefUsd: 90, strcRefSource: 'chainlink' }, false, 'hyperliquid'), 90);
   assert.equal(anchorStrcRef({ strcRefUsd: null, strcRefSource: null }, true), null);
   // 跨场所基准在休市时同样落到拒挂
   const offCross = computeConservativeAnchor({ cappedCr: 0.93, cappedCrOffHours: true, strcRefUsd: anchorStrcRef(hl, true), strcLiveUsd: 91.7, minCappedCr: 0.85 });

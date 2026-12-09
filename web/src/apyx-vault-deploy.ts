@@ -6,8 +6,9 @@ import { keccak256 } from 'ethers/crypto';
 import { computeAddress } from 'ethers/transaction';
 import { toUtf8Bytes } from 'ethers/utils';
 import {
-  APYX_CONTRACTS, COW_CONTRACTS, COW_MAINNET_DOMAIN_SEPARATOR_HEX, KYBER_DSLO_CONTRACTS, KYBER_DSLO_DOMAIN_SEPARATOR_HEX,
+  APYX_CONTRACTS, COW_CONTRACTS, COW_MAINNET_DOMAIN_SEPARATOR_HEX, KYBER_DSLO_CONTRACTS, KYBER_DSLO_DOMAIN_SEPARATOR_HEX, validEthRpcUrl,
 } from '../../src/apyx/contracts.ts';
+export { validEthRpcUrl };
 import { FLASH_LOOP_CONTRACTS, FLASH_LOOP_MARKETS, type FlashLoopMarketKey } from '../../src/apyx/flash-loop-types.ts';
 import type { SerializedVaultGuardConfig } from '../../src/apyx/wallet.ts';
 import type { SerializedFlashLoopGuardConfig } from '../../src/apyx/flash-loop-wallet.ts';
@@ -278,12 +279,33 @@ export function buildLoopDeployPlan(artifact: VaultArtifact, input: LoopDeployIn
   if (!Number.isInteger(maxLtvBps) || maxLtvBps < 1000 || BigInt(maxLtvBps) * 10n ** 14n >= lltv) {
     return { ok: false, error: 'LTV 硬顶须为 1000 bps 以上且严格低于市场 LLTV' };
   }
-  const minSell = BigInt(g.minSellPrice);
-  const maxBuy = BigInt(g.maxBuyPrice);
-  const emgSell = BigInt(g.emergencyMinSellPrice ?? g.minSellPrice);
-  if (emgSell <= 0n || emgSell > minSell) return { ok: false, error: '紧急最低卖价须大于 0 且不高于静态最低卖价' };
+  if (!Number.isInteger(emergencyLtvBps) || emergencyLtvBps < 0) {
+    return { ok: false, error: '紧急 LTV 须为非负整数 bps' };
+  }
+  const parseUint = (raw: string | number | undefined): bigint | null => {
+    if (typeof raw === 'number') return Number.isInteger(raw) && raw >= 0 ? BigInt(raw) : null;
+    if (typeof raw !== 'string') return null;
+    const trimmed = raw.trim();
+    return /^\d+$/.test(trimmed) ? BigInt(trimmed) : null;
+  };
+  const MAX_PRICE_BOUND = 10n ** 18n;
+  const maxBuy = parseUint(g.maxBuyPrice);
+  const minSell = parseUint(g.minSellPrice);
+  const emgSell = parseUint(g.emergencyMinSellPrice ?? g.minSellPrice);
+  if (maxBuy === null || maxBuy <= 0n || maxBuy > MAX_PRICE_BOUND) {
+    return { ok: false, error: '静态最高买价须在 1..1e18 范围内（1e8 标度）' };
+  }
+  if (minSell === null || minSell <= 0n || minSell > MAX_PRICE_BOUND) {
+    return { ok: false, error: '静态最低卖价须在 1..1e18 范围内（1e8 标度）' };
+  }
+  if (emgSell === null || emgSell <= 0n || emgSell > minSell) {
+    return { ok: false, error: '紧急最低卖价须大于 0 且不高于静态最低卖价' };
+  }
   if (emgSell < minSell && emergencyLtvBps < maxLtvBps + 200) {
     return { ok: false, error: '紧急最低卖价低于静态最低卖价时，紧急 LTV 须不低于 LTV 硬顶 + 200 bps' };
+  }
+  if (emgSell === minSell && emergencyLtvBps !== 0 && emergencyLtvBps < maxLtvBps) {
+    return { ok: false, error: '紧急 LTV 非零时不得低于 LTV 硬顶' };
   }
   if (emergencyLtvBps !== 0 && BigInt(emergencyLtvBps) * 10n ** 14n >= lltv) return { ok: false, error: '紧急 LTV 须严格低于市场 LLTV' };
   if (g.allowOperatorDeLoop && minSell <= maxBuy) return { ok: false, error: '开启热钱包平仓时，静态最低卖价须严格高于最高买价' };

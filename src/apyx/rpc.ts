@@ -385,6 +385,7 @@ export function createApyxRpcClient(options: ApyxRpcOptions = {}): ApyxRpcClient
   // eth_getLogs 独立冷却表，防止某些公开节点拒绝 getLogs 时连累主 eth_call 快照采集
   const logCooldownUntil = new Map<string, number>();
   let highestValidBlockNumber = 0;
+  let highestValidObservedAtMs = 0;
   let nextRpcId = 1;
 
   function orderedEndpoints(table: ReadonlyMap<string, number> = cooldownUntil): string[] {
@@ -404,7 +405,7 @@ export function createApyxRpcClient(options: ApyxRpcOptions = {}): ApyxRpcClient
     method: string;
     rpcParams: unknown[];
     table: Map<string, number>;
-    parse: (result: unknown, label: string) => { ok: true; value: T } | { ok: false; error: string };
+    parse: (result: unknown, label: string, url: string) => { ok: true; value: T } | { ok: false; error: string };
     signal?: AbortSignal;
     budgetMs?: number;
     endpoints?: readonly string[];
@@ -454,7 +455,7 @@ export function createApyxRpcClient(options: ApyxRpcOptions = {}): ApyxRpcClient
           errors.push(`${label} JSON-RPC 错误`);
           continue;
         }
-        const parsed = params.parse(payload?.result, label);
+        const parsed = params.parse(payload?.result, label, url);
         if (!parsed.ok) {
           if (!params.skipCooldown) params.table.set(url, now() + ERROR_COOLDOWN_MS);
           errors.push(parsed.error);
@@ -476,7 +477,7 @@ export function createApyxRpcClient(options: ApyxRpcOptions = {}): ApyxRpcClient
     signal?: AbortSignal,
     opts?: {
       blockTag?: string;
-      validate?: (results: Multicall3Result[], label: string) => { ok: true } | { ok: false; error: string };
+      validate?: (results: Multicall3Result[], label: string, url: string) => { ok: true } | { ok: false; error: string };
       endpoints?: readonly string[];
       skipCooldown?: boolean;
       budgetMs?: number;
@@ -491,7 +492,7 @@ export function createApyxRpcClient(options: ApyxRpcOptions = {}): ApyxRpcClient
       endpoints: opts?.endpoints,
       skipCooldown: opts?.skipCooldown,
       budgetMs: opts?.budgetMs,
-      parse(result, epLabel) {
+      parse(result, epLabel, epUrl) {
         if (typeof result !== 'string' || !/^0x[0-9a-fA-F]+$/.test(result)) {
           return { ok: false, error: `${epLabel} 返回结果格式无效` };
         }
@@ -500,7 +501,7 @@ export function createApyxRpcClient(options: ApyxRpcOptions = {}): ApyxRpcClient
           return { ok: false, error: `${epLabel} Multicall 返回条数不匹配` };
         }
         if (opts?.validate) {
-          const check = opts.validate(results, epLabel);
+          const check = opts.validate(results, epLabel, epUrl);
           if (!check.ok) return check;
         }
         return { ok: true, value: results };
@@ -558,11 +559,46 @@ export function createApyxRpcClient(options: ApyxRpcOptions = {}): ApyxRpcClient
         );
       }
 
+      // F07 / L223：单轮内记录已通过主网核心合约与时间戳新鲜度核验的节点高度，支持 >=2 独立节点共识回落自愈
+      const validPeerHeights = new Map<string, number>();
+      const hasValidMainnetCoreContracts = (res: readonly Multicall3Result[]): boolean => {
+        const s2 = safeDecodeUint(res[2]);
+        const s3 = safeDecodeUint(res[3]);
+        const s4 = safeDecodeUint(res[4]);
+        const s5 = safeDecodeUint(res[5]);
+        if (s2 === null || s2 <= 0n || s3 === null || s3 <= 0n || s4 === null || s4 <= 0n || s5 === null || s5 <= 0n) {
+          return false;
+        }
+        for (const oracleIdx of [6, 7] as const) {
+          const cell = res[oracleIdx];
+          if (!cell?.success || cell.returnData.length < 322) return false;
+          try {
+            const rd = decodeRoundData(cell.returnData);
+            if (rd.answer <= 0n || rd.updatedAt <= 0n) return false;
+          } catch {
+            return false;
+          }
+        }
+        let hasMorphoCore = false;
+        for (let idx = 0; idx < MORPHO_CORE_MARKETS.length; idx++) {
+          const marketRes = res[morphoStart + idx * 3];
+          if (!marketRes?.success || marketRes.returnData.length < 386) continue;
+          try {
+            const market = decodeMorphoMarket(marketRes.returnData);
+            if (market.lastUpdate > 0n) {
+              hasMorphoCore = true;
+              break;
+            }
+          } catch { /* ignore */ }
+        }
+        return hasMorphoCore;
+      };
+
       const { label, url: winningUrl, results } = await ethCallMulticall(
         [...baseCalls, ...curve1Calls, ...curve2Calls, ...morphoCalls],
         signal,
         {
-          validate(res, epLabel) {
+          validate(res, epLabel, epUrl) {
             const b = safeDecodeUint(res[0]);
             const ts = safeDecodeUint(res[1]);
             if (b === null || ts === null) {
@@ -573,15 +609,39 @@ export function createApyxRpcClient(options: ApyxRpcOptions = {}): ApyxRpcClient
             if (!Number.isSafeInteger(bn) || bn <= 0 || !Number.isSafeInteger(bts) || bts <= 0) {
               return { ok: false, error: `${epLabel} 区块头数值无效` };
             }
-            const ageMs = now() - bts;
+            const tNow = now();
+            const ageMs = tNow - bts;
             if (Number.isFinite(maxBlockAgeMs) && ageMs > maxBlockAgeMs) {
               return { ok: false, error: `${epLabel} 区块时间滞后（${Math.round(ageMs / 1_000)} 秒）` };
             }
             if (ageMs < -DEFAULT_MAX_FUTURE_BLOCK_MS) {
               return { ok: false, error: `${epLabel} 区块时间超前（${Math.round(-ageMs / 1_000)} 秒）` };
             }
-            if (highestValidBlockNumber > 0 && bn + maxBlockRegression < highestValidBlockNumber) {
-              return { ok: false, error: `${epLabel} 区块高度回退（#${bn} < #${highestValidBlockNumber}）` };
+            if (!hasValidMainnetCoreContracts(res)) {
+              return { ok: false, error: `${epLabel} 核心主网合约读取无效（疑似错链或非以太坊主网节点）` };
+            }
+            validPeerHeights.set(epUrl, bn);
+            if (highestValidBlockNumber > 0) {
+              if (bn + maxBlockRegression < highestValidBlockNumber) {
+                let consensusPeers = 0;
+                for (const [peerUrl, peerBn] of validPeerHeights) {
+                  if (peerUrl !== epUrl && Math.abs(peerBn - bn) <= maxBlockRegression) {
+                    consensusPeers += 1;
+                  }
+                }
+                if (consensusPeers >= 1) {
+                  highestValidBlockNumber = bn;
+                  highestValidObservedAtMs = tNow;
+                  cooldownUntil.clear();
+                  return { ok: true };
+                }
+                return { ok: false, error: `${epLabel} 区块高度回退（#${bn} < #${highestValidBlockNumber}）` };
+              }
+              const elapsedMs = Math.max(0, tNow - highestValidObservedAtMs);
+              const maxJumpBlocks = Math.ceil(elapsedMs / 12_000) + 64;
+              if (bn > highestValidBlockNumber + maxJumpBlocks) {
+                return { ok: false, error: `${epLabel} 区块高度异常跳变（#${bn} > #${highestValidBlockNumber} + ${maxJumpBlocks}）` };
+              }
             }
             return { ok: true };
           },
@@ -593,7 +653,10 @@ export function createApyxRpcClient(options: ApyxRpcOptions = {}): ApyxRpcClient
       if (rawBlock === null || rawTs === null) throw new Error('区块头 Multicall 解码失败');
       const blockNumber = Number(rawBlock);
       const blockTimestamp = Number(rawTs) * 1_000;
-      if (blockNumber > highestValidBlockNumber) highestValidBlockNumber = blockNumber;
+      if (blockNumber >= highestValidBlockNumber) {
+        highestValidBlockNumber = blockNumber;
+        highestValidObservedAtMs = now();
+      }
 
       const rawApxSupply = safeDecodeUint(results[2]);
       const rawApySupply = safeDecodeUint(results[3]);

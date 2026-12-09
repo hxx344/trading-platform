@@ -13,7 +13,17 @@ import {
   FLASH_LOOP_CONTRACTS,
   FLASH_LOOP_DB_FILE,
   FLASH_LOOP_WALLET_FILE,
+  KYBER_DSLO_CONTRACTS,
+  KYBER_DSLO_DEFAULT_FEE_UNITS,
 } from '../src/apyx/contracts.ts';
+import type { KyberClient } from '../src/apyx/kyber-client.ts';
+import {
+  computeKyberOrderDigest,
+  encodeKyberLinearGetters,
+  encodeKyberStandardPredicate,
+  packKyberFeeConfig,
+  type KyberDsloOrder,
+} from '../src/apyx/kyber-eip712.ts';
 import { packCowOrderUid } from '../src/apyx/cow-eip712.ts';
 import { ApyxExecEngine } from '../src/apyx/exec-engine.ts';
 import { APYX_EXEC_SCHEMA_VERSION } from '../src/apyx/exec-store.ts';
@@ -44,6 +54,7 @@ import {
   tempDir as makeTempDir,
   type ExecMockRpcState,
 } from './helpers/apyx-fixtures.ts';
+import { createVmVaultWorld, seedExecKyberOrder } from './helpers/apyx-exec-fixtures.ts';
 
 const EOA_PK = '0x1111111111111111111111111111111111111111111111111111111111111111';
 const EOA_ADDR = new Wallet(EOA_PK).address.toLowerCase();
@@ -2184,6 +2195,199 @@ test('v0.206.0 复审回归 [P1 #6]：长停机重启后 CoW 过期供应量基�
     assert.equal(engine.stateView().status, 'running');
   } finally {
     await engine.drain();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('F06 回归：纯 Kyber (kyberSharePct=100, CoW usdcAllowanceRaw=0n) 自动恢复成功，异钱包活跃 Kyber 单或缺少 v3 Kyber 授权/护栏转入确定性失败', async () => {
+  const dir = tempDir('apyx-ar-f06-kyber-');
+  const V3_OP_PK = '0x' + '61'.repeat(32);
+  const V3_OP_ADDR = new Wallet(V3_OP_PK).address.toLowerCase();
+  const V3_OWNER_ADDR = new Wallet('0x' + '62'.repeat(32)).address.toLowerCase();
+  let nowSec = 1_809_000_000;
+  let now = nowSec * 1000;
+
+  const makeMockKyber = (): KyberClient => {
+    let salt = 9000n;
+    return {
+      async requestSignMessage(req) {
+        const making = BigInt(req.makingAmount);
+        const taking = BigInt(req.takingAmount);
+        const getters = encodeKyberLinearGetters(making, taking);
+        const order: KyberDsloOrder = {
+          salt: salt++,
+          makerAsset: req.makerAsset.toLowerCase(),
+          takerAsset: req.takerAsset.toLowerCase(),
+          maker: req.maker.toLowerCase(),
+          receiver: req.maker.toLowerCase(),
+          allowedSender: ZERO_ADDR,
+          makingAmount: making,
+          takingAmount: taking,
+          feeConfig: packKyberFeeConfig(KYBER_DSLO_CONTRACTS.feeRecipient, KYBER_DSLO_DEFAULT_FEE_UNITS, false),
+          makerAssetData: '0x',
+          takerAssetData: '0x',
+          getMakerAmount: getters.getMakerAmount,
+          getTakerAmount: getters.getTakerAmount,
+          predicate: encodeKyberStandardPredicate(req.maker.toLowerCase(), 0n, req.expiredAt),
+          interaction: '0x',
+        };
+        return { order, orderHash: computeKyberOrderDigest(order), rawMessage: {} };
+      },
+      async postOrder(_req, expectedOrderHash) {
+        return { id: 'kyb-ar-1', orderHash: expectedOrderHash };
+      },
+      async listAccountOrders() { return []; },
+    };
+  };
+
+  // CoW usdcAllowRaw = 0n，Kyber kyberUsdcAllowRaw = 10,000 USDC 充足
+  const v3ReadyWorld = await createVmVaultWorld({
+    ownerAddr: V3_OWNER_ADDR,
+    operatorAddr: V3_OP_ADDR,
+    nowSec,
+    vaultVersion: 3,
+    vaultUsdcRaw: 10_000_000_000n,
+    usdcAllowRaw: 0n,
+    kyberUsdcAllowRaw: 10_000_000_000n,
+  });
+  // Kyber 授权不足（仅 100 USDC < 单档 1000 USDC）
+  const v3LowKyberAllowWorld = await createVmVaultWorld({
+    ownerAddr: V3_OWNER_ADDR,
+    operatorAddr: V3_OP_ADDR,
+    nowSec,
+    vaultVersion: 3,
+    vaultUsdcRaw: 10_000_000_000n,
+    usdcAllowRaw: 0n,
+    kyberUsdcAllowRaw: 100_000_000n,
+  });
+  // 同地址同 codeHash 的 v2 金库（缺少 v3 Kyber DSLO 与 apyUSD 次标的护栏）
+  const v2GuardMissingWorld = await createVmVaultWorld({
+    ownerAddr: V3_OWNER_ADDR,
+    operatorAddr: V3_OP_ADDR,
+    nowSec,
+    vaultVersion: 2,
+    vaultUsdcRaw: 10_000_000_000n,
+    usdcAllowRaw: 10_000_000_000n,
+  });
+
+  let activeRpc: RpcClient = v3ReadyWorld.rpc;
+  const setNowSec = (nextSec: number) => {
+    nowSec = nextSec;
+    now = nowSec * 1000;
+    v3ReadyWorld.setTimestamp(nowSec);
+    v3LowKyberAllowWorld.setTimestamp(nowSec);
+    v2GuardMissingWorld.setTimestamp(nowSec);
+  };
+
+  const bnState = { now: () => now, shortQty: '0', failBook: false, failNative: false };
+  const bn = makeFakeBinance(bnState);
+  const cow = makeFakeCow();
+  const kyberClient = makeMockKyber();
+
+  const mkEngine = () => new ApyxExecEngine({
+    dataDir: dir,
+    getMonitorSnapshot: () => makeSnapshot(now),
+    cowClient: cow.client,
+    kyberClient,
+    binance: bn.connector,
+    binanceBinding: BINANCE_A,
+    createRpcClient: () => activeRpc,
+    now: () => now,
+    sleep: async () => {},
+    log: () => {},
+  });
+
+  let eng = mkEngine();
+  try {
+    // 1) kyberSharePct=100 + CoW usdcAllowanceRaw=0n + Kyber 授权充足：computeLiveBlockers 零误拦且重启 tryAutoResume 成功恢复
+    await eng.setupWallet({ ...v3ReadyWorld.binding, operatorPrivateKey: V3_OP_PK });
+    await eng.recoverOnBoot(new AbortController().signal);
+    await eng.saveConfig({
+      requestId: 'f06-cfg-pure-kyber',
+      expectedRevision: 1,
+      config: {
+        ...DEFAULT_APYX_EXEC_CONFIG,
+        kyberEnabled: true,
+        kyberSharePct: 100,
+        tiers: [{ discountPct: 8, amountUsdc: 1000, enabled: true }],
+      },
+    }, 's1');
+    assert.deepEqual(eng.stateView().liveBlockers, [], '纯 Kyber 模式下 CoW 零授权绝不得误拦实盘');
+
+    await eng.start({
+      requestId: 'f06-start-live-1',
+      mode: 'live',
+      expectedRevision: 2,
+      confirmWallet: v3ReadyWorld.vaultAddress,
+      confirmBinanceAccount: BINANCE_A.accountId,
+    }, 's1');
+    await eng.drain();
+
+    setNowSec(nowSec + 2);
+    eng = mkEngine();
+    assert.equal(eng.stateView().autoResume?.state, 'pending');
+    await eng.tick();
+    assert.equal(eng.stateView().mode, 'live');
+    assert.equal(eng.stateView().status, 'running');
+    assert.equal(eng.stateView().autoResume?.state, 'resumed');
+
+    // 2) 存在异钱包活跃实盘 Kyber 单时，tryAutoResume 必须确定性阻断
+    const foreignVault = '0x9999999999999999999999999999999999999999';
+    const foreignHash = seedExecKyberOrder(eng.store, foreignVault, 9601, now, {
+      binanceAccountKey: hedgeAccountKey(BINANCE_A),
+      operatorAddress: V3_OP_ADDR,
+      expiredAt: nowSec + 600,
+    });
+    await eng.drain();
+
+    setNowSec(nowSec + 2);
+    eng = mkEngine();
+    await eng.tick();
+    assert.equal(eng.stateView().status, 'stopped');
+    assert.equal(eng.stateView().autoResume?.state, 'blocked');
+    assert.match(eng.stateView().autoResume?.lastError ?? '', /其他交易钱包.*Kyber/);
+
+    // 清理异钱包 Kyber 单并重新建立实盘意图
+    eng.store.updateKyberOrder({ orderHash: foreignHash, status: 'canceled', updatedAt: now, cancelRequestedAt: now, error: null });
+    await eng.start({
+      requestId: 'f06-start-live-2',
+      mode: 'live',
+      expectedRevision: 2,
+      confirmWallet: v3ReadyWorld.vaultAddress,
+      confirmBinanceAccount: BINANCE_A.accountId,
+    }, 's1');
+    await eng.drain();
+
+    // 3) 缺少足够 v3 Kyber DSLO 授权（kyberUsdcAllowanceRaw < minKyberRaw）时，tryAutoResume 确定性阻断
+    activeRpc = v3LowKyberAllowWorld.rpc;
+    setNowSec(nowSec + 2);
+    eng = mkEngine();
+    await eng.tick();
+    assert.equal(eng.stateView().status, 'stopped');
+    assert.equal(eng.stateView().autoResume?.state, 'blocked');
+    assert.match(eng.stateView().autoResume?.lastError ?? '', /KyberSwap DSLO 授权/);
+
+    // 恢复授权重立意图，随后切至缺少 v3 DSLO 护栏的 v2 金库状态
+    activeRpc = v3ReadyWorld.rpc;
+    await eng.start({
+      requestId: 'f06-start-live-3',
+      mode: 'live',
+      expectedRevision: 2,
+      confirmWallet: v3ReadyWorld.vaultAddress,
+      confirmBinanceAccount: BINANCE_A.accountId,
+    }, 's1');
+    await eng.drain();
+
+    // 4) 缺少 v3 金库 DSLO 协议护栏时，tryAutoResume 确定性阻断
+    activeRpc = v2GuardMissingWorld.rpc;
+    setNowSec(nowSec + 2);
+    eng = mkEngine();
+    await eng.tick();
+    assert.equal(eng.stateView().status, 'stopped');
+    assert.equal(eng.stateView().autoResume?.state, 'blocked');
+    assert.match(eng.stateView().autoResume?.lastError ?? '', /v3 金库|DSLO/);
+  } finally {
+    await eng.drain();
     rmSync(dir, { recursive: true, force: true });
   }
 });

@@ -1391,11 +1391,12 @@ test('createBlockHeadWatcher：WS newHeads 订阅去重、断线切 HTTP 兜底�
   assert.deepEqual(subReq.params, ['newHeads']);
 
   // 订阅确认 + 推送块 1000、重复块 1000、过期块 999、新块 1001
+  const wsTsHex = '0x' + Math.floor(Date.now() / 1000).toString(16);
   ws1.emitMessage({ jsonrpc: '2.0', id: subReq.id, result: '0xsub1' });
-  ws1.emitMessage({ jsonrpc: '2.0', method: 'eth_subscription', params: { subscription: '0xsub1', result: { number: '0x3e8' } } }); // 1000
-  ws1.emitMessage({ jsonrpc: '2.0', method: 'eth_subscription', params: { subscription: '0xsub1', result: { number: '0x3e8' } } }); // 重复
-  ws1.emitMessage({ jsonrpc: '2.0', method: 'eth_subscription', params: { subscription: '0xsub1', result: { number: '0x3e7' } } }); // 更旧
-  ws1.emitMessage({ jsonrpc: '2.0', method: 'eth_subscription', params: { subscription: '0xsub1', result: { number: '0x3e9' } } }); // 1001
+  ws1.emitMessage({ jsonrpc: '2.0', method: 'eth_subscription', params: { subscription: '0xsub1', result: { number: '0x3e8', timestamp: wsTsHex } } }); // 1000
+  ws1.emitMessage({ jsonrpc: '2.0', method: 'eth_subscription', params: { subscription: '0xsub1', result: { number: '0x3e8', timestamp: wsTsHex } } }); // 重复
+  ws1.emitMessage({ jsonrpc: '2.0', method: 'eth_subscription', params: { subscription: '0xsub1', result: { number: '0x3e7', timestamp: wsTsHex } } }); // 更旧
+  ws1.emitMessage({ jsonrpc: '2.0', method: 'eth_subscription', params: { subscription: '0xsub1', result: { number: '0x3e9', timestamp: wsTsHex } } }); // 1001
 
   assert.deepEqual(blocks, [
     { n: 1000, source: 'ws' },
@@ -1422,7 +1423,7 @@ test('createBlockHeadWatcher：WS newHeads 订阅去重、断线切 HTTP 兜底�
   ws2.emitMessage({ jsonrpc: '2.0', id: cidReq2.id, result: '0x1' });
   const subReq2 = JSON.parse(ws2.sent[1]!) as { id: number };
   ws2.emitMessage({ jsonrpc: '2.0', id: subReq2.id, result: '0xsub2' });
-  ws2.emitMessage({ jsonrpc: '2.0', method: 'eth_subscription', params: { subscription: '0xsub2', result: { number: '0x3eb' } } }); // 1003
+  ws2.emitMessage({ jsonrpc: '2.0', method: 'eth_subscription', params: { subscription: '0xsub2', result: { number: '0x3eb', timestamp: wsTsHex } } }); // 1003
 
   assert.equal(watcher.getStatus().state, 'ws_connected');
   assert.equal(watcher.getStatus().fallbackPolling, false);
@@ -1438,7 +1439,7 @@ test('createBlockHeadWatcher：WS newHeads 订阅去重、断线切 HTTP 兜底�
   assert.equal(watcher.getStatus().state, 'stopped');
   assert.equal(ws2.closed, true);
   assert.equal(ws2.totalListenerCount(), 0, 'stop() 后监听器归零无泄漏');
-  ws2.emitMessage({ jsonrpc: '2.0', method: 'eth_subscription', params: { subscription: '0xsub2', result: { number: '0x3ec' } } });
+  ws2.emitMessage({ jsonrpc: '2.0', method: 'eth_subscription', params: { subscription: '0xsub2', result: { number: '0x3ec', timestamp: wsTsHex } } });
   assert.equal(blocks.length, 4);
   assert.ok(statuses.length >= 4);
 });
@@ -1938,18 +1939,34 @@ test('buildFlashLoopOwnerCalldata：全部 MorphoLoopVault 冷钱包管理/逃�
   assert.equal(routerToggle.data, iface.encodeFunctionData('setRouter', [FLASH_LOOP_CONTRACTS.pendleV4, true]).toLowerCase());
 
   // ownerDeLoop
+  const validOwnerDeLoopData = encodeCurveRouterNgExchangeCall({
+    route: [
+      APYX_CONTRACTS.apyUsd,
+      APYX_CONTRACTS.curveApyApx,
+      APYX_CONTRACTS.apxUsd,
+      APYX_CONTRACTS.curveApxUsdc,
+      APYX_CONTRACTS.usdc,
+    ],
+    swapParams: [
+      [0, 1, 1, 10, 2],
+      [0, 1, 1, 10, 2],
+    ],
+    amountIn: 500n * 10n ** 18n,
+    minDy: 600_000_000n,
+    receiver: TEST_VAULT,
+  });
   const deLoop = buildFlashLoopOwnerCalldata({
     action: 'ownerDeLoop',
     repayShares: '123456',
     withdrawCollateral: '500000000000000000000',
     minLoanOut: '600000000',
-    router: FLASH_LOOP_CONTRACTS.pendleV4,
-    routerData: '0xa373cf1a00',
+    router: FLASH_LOOP_CONTRACTS.curveRouterNg,
+    routerData: validOwnerDeLoopData,
     deadlineBlock: '26572999',
-  }, ctx);
+  }, { ...ctx, loanToken: APYX_CONTRACTS.usdc });
   assert.equal(
     deLoop.data,
-    iface.encodeFunctionData('ownerDeLoop', [123456n, 500n * 10n ** 18n, 600_000_000n, FLASH_LOOP_CONTRACTS.pendleV4, '0xa373cf1a00', 26_572_999n]).toLowerCase(),
+    iface.encodeFunctionData('ownerDeLoop', [123456n, 500n * 10n ** 18n, 600_000_000n, FLASH_LOOP_CONTRACTS.curveRouterNg, validOwnerDeLoopData, 26_572_999n]).toLowerCase(),
   );
   assert.ok(deLoop.warnings.some(w => w.includes('绕过')));
 
@@ -3578,7 +3595,10 @@ test('P2 #5：WS newHeads 静默断流不被 eth_blockNumber 心跳掩盖，超�
     ws1.emitMessage({
       jsonrpc: '2.0',
       method: 'eth_subscription',
-      params: { subscription: '0xsub_live', result: { number: '0x7d0', hash: '0x' + '11'.repeat(32) } }, // 2000
+      params: {
+        subscription: '0xsub_live',
+        result: { number: '0x7d0', hash: '0x' + '11'.repeat(32), timestamp: '0x' + Math.floor(Date.now() / 1000).toString(16) },
+      }, // 2000
     });
     const firstHeadAt = watcher.getStatus().lastBlockReceivedAt;
     assert.ok(typeof firstHeadAt === 'number' && firstHeadAt > 0);
@@ -3609,7 +3629,10 @@ test('P2 #5：WS newHeads 静默断流不被 eth_blockNumber 心跳掩盖，超�
     ws2.emitMessage({
       jsonrpc: '2.0',
       method: 'eth_subscription',
-      params: { subscription: '0xsub_live_2', result: { number: '0x7d2', hash: '0x' + '22'.repeat(32) } }, // 2002
+      params: {
+        subscription: '0xsub_live_2',
+        result: { number: '0x7d2', hash: '0x' + '22'.repeat(32), timestamp: '0x' + Math.floor(Date.now() / 1000).toString(16) },
+      }, // 2002
     });
     assert.equal(watcher.getStatus().state, 'ws_connected');
     assert.equal(watcher.getStatus().fallbackPolling, false);
@@ -4531,7 +4554,7 @@ test('审计 P2 & P3：WS 首帧链 ID 校验、块高上限拦截（newHeads/�
     rogueHeight = 20_001_000;
     const ok2 = await rpc.request('eth_blockNumber', []) as string;
     assert.equal(Number(BigInt(ok2)), 20_000_002, 'eth_blockNumber 跳变 +1000 须被拒收并切到健康备节点');
-    assert.equal(rpc.getHighWatermark(), 20_000_002);
+    assert.equal(rpc.getHighWatermark(), 20_000_000, 'F11: 无时间戳 eth_blockNumber 不得抬高 highWatermark');
     rpc.resetHighWatermark();
     assert.equal(rpc.getHighWatermark(), 0, 'resetHighWatermark 须立刻清零高水位');
 
@@ -5090,4 +5113,205 @@ test('validateFlashLoopConfig 与 resolveFlashLoopEntryPolicy：动态折价阶�
   assert.equal(crTightSizing.targetOracleLtvCapBps, 6_818, 'CR 折算结果不得与滑点裕度叠加错位');
   assert.equal(crTightSizing.cappedBy, 'none');
   assert.ok(crTightSizing.effectiveOracleLtvBps >= 6_740 && crTightSizing.effectiveOracleLtvBps <= 6_765);
+});
+
+test('F10 & F11 回归：ownerDeLoop 拒收 max 与伪造 routerData，HTTP/WS 缺时间戳拒收、eth_blockNumber 不抬水位及 3 节点冷启动中位数防毒化', async () => {
+  // ---- 1) F10：ownerDeLoop 严格拒收 'max'/UINT256_MAX 并核验 routerData ----
+  const ownerCtx = {
+    vaultAddress: TEST_VAULT,
+    operatorAddress: TEST_OPERATOR,
+    loanToken: APYX_CONTRACTS.usdc,
+    adapterAddress: null,
+  };
+  const validCurveData = encodeCurveRouterNgExchangeCall({
+    route: [
+      APYX_CONTRACTS.apyUsd,
+      APYX_CONTRACTS.curveApyApx,
+      APYX_CONTRACTS.apxUsd,
+      APYX_CONTRACTS.curveApxUsdc,
+      APYX_CONTRACTS.usdc,
+    ],
+    swapParams: [
+      [0, 1, 1, 10, 2],
+      [0, 1, 1, 10, 2],
+    ],
+    amountIn: 500n * 10n ** 18n,
+    minDy: 600_000_000n,
+    receiver: TEST_VAULT,
+  });
+
+  for (const badWithdraw of ['max', 'MAX', MORPHO_LOOP_UINT256_MAX.toString()]) {
+    assert.throws(
+      () => buildFlashLoopOwnerCalldata({
+        action: 'ownerDeLoop',
+        repayShares: '123456',
+        withdrawCollateral: badWithdraw,
+        minLoanOut: '600000000',
+        router: FLASH_LOOP_CONTRACTS.curveRouterNg,
+        routerData: validCurveData,
+        deadlineBlock: '26572999',
+      }, ownerCtx),
+      (err: unknown) => err instanceof ContractError && err.status === 400 && err.code === 'invalid_amount',
+      `F10: withdrawCollateral=${badWithdraw} 必须以 400 invalid_amount 拒绝`,
+    );
+  }
+
+  // 伪造字节桩、错误收款人、卖出量不一致、loanToken 错配及非白名单 router 均以 400 invalid_router_data 拒绝
+  const wrongReceiverData = encodeCurveRouterNgExchangeCall({
+    route: [
+      APYX_CONTRACTS.apyUsd,
+      APYX_CONTRACTS.curveApyApx,
+      APYX_CONTRACTS.apxUsd,
+      APYX_CONTRACTS.curveApxUsdc,
+      APYX_CONTRACTS.usdc,
+    ],
+    swapParams: [
+      [0, 1, 1, 10, 2],
+      [0, 1, 1, 10, 2],
+    ],
+    amountIn: 500n * 10n ** 18n,
+    minDy: 600_000_000n,
+    receiver: TEST_OPERATOR,
+  });
+  const wrongAmountData = encodeCurveRouterNgExchangeCall({
+    route: [
+      APYX_CONTRACTS.apyUsd,
+      APYX_CONTRACTS.curveApyApx,
+      APYX_CONTRACTS.apxUsd,
+      APYX_CONTRACTS.curveApxUsdc,
+      APYX_CONTRACTS.usdc,
+    ],
+    swapParams: [
+      [0, 1, 1, 10, 2],
+      [0, 1, 1, 10, 2],
+    ],
+    amountIn: 499n * 10n ** 18n,
+    minDy: 600_000_000n,
+    receiver: TEST_VAULT,
+  });
+
+  for (const badCase of [
+    { label: 'forged stub', router: FLASH_LOOP_CONTRACTS.pendleV4, routerData: '0xa373cf1a00', ctx: ownerCtx },
+    { label: 'wrong receiver', router: FLASH_LOOP_CONTRACTS.curveRouterNg, routerData: wrongReceiverData, ctx: ownerCtx },
+    { label: 'wrong amountIn', router: FLASH_LOOP_CONTRACTS.curveRouterNg, routerData: wrongAmountData, ctx: ownerCtx },
+    { label: 'wrong loanToken (apxUSD market receiving USDC)', router: FLASH_LOOP_CONTRACTS.curveRouterNg, routerData: validCurveData, ctx: { ...ownerCtx, loanToken: APYX_CONTRACTS.apxUsd } },
+    { label: 'non-whitelisted router', router: APYX_CONTRACTS.usdc, routerData: validCurveData, ctx: ownerCtx },
+  ]) {
+    assert.throws(
+      () => buildFlashLoopOwnerCalldata({
+        action: 'ownerDeLoop',
+        repayShares: '123456',
+        withdrawCollateral: '500000000000000000000',
+        minLoanOut: '600000000',
+        router: badCase.router,
+        routerData: badCase.routerData,
+        deadlineBlock: '26572999',
+      }, badCase.ctx),
+      (err: unknown) => err instanceof ContractError && err.status === 400 && err.code === 'invalid_router_data',
+      `F10: ${badCase.label} 必须以 400 invalid_router_data 拒绝`,
+    );
+  }
+
+  // ---- 2) F11(a) & (b)：HTTP 区块头缺失 timestamp 被拒、eth_blockNumber(request & batch) 不推进 highWatermark ----
+  const nowMs = 1_815_000_000_000;
+  const freshTsHex = '0x' + (Math.floor(nowMs / 1000) - 2).toString(16);
+  const tsCheckRpc = createFailoverFlashLoopRpc({
+    urls: ['https://missing-ts.example.com', 'https://zero-ts.example.com', 'https://valid-ts.example.com'],
+    now: () => nowMs,
+    maxHeadJumpBlocks: 64,
+    createClient: url => ({
+      async request(method) {
+        if (method === 'eth_blockNumber') {
+          return '0x' + (20_000_015).toString(16);
+        }
+        if (url.includes('missing-ts')) return { number: '0x' + (20_000_005).toString(16) };
+        if (url.includes('zero-ts')) return { number: '0x' + (20_000_005).toString(16), timestamp: '0x0' };
+        return { number: '0x' + (20_000_005).toString(16), timestamp: freshTsHex };
+      },
+      async batch(calls) {
+        return calls.map(c => {
+          if (c.method === 'eth_blockNumber') return { ok: true as const, result: '0x' + (20_000_018).toString(16) };
+          if (url.includes('missing-ts')) return { ok: true as const, result: { number: '0x' + (20_000_005).toString(16) } };
+          if (url.includes('zero-ts')) return { ok: true as const, result: { number: '0x' + (20_000_005).toString(16), timestamp: '0x0' } };
+          return { ok: true as const, result: { number: '0x' + (20_000_005).toString(16), timestamp: freshTsHex } };
+        });
+      },
+    }),
+  });
+  const acceptedHead = await tsCheckRpc.request('eth_getBlockByNumber', ['latest', false]) as { number: string };
+  assert.equal(Number(BigInt(acceptedHead.number)), 20_000_005);
+  assert.equal(tsCheckRpc.activeEndpointLabel(), 'valid-ts.example.com', 'F11: 缺 timestamp 与 0x0 节点必须全部被拒并切到有效节点');
+  assert.equal(tsCheckRpc.getHighWatermark(), 20_000_005);
+
+  const bnReq = await tsCheckRpc.request('eth_blockNumber', []) as string;
+  assert.equal(Number(BigInt(bnReq)), 20_000_015);
+  assert.equal(tsCheckRpc.getHighWatermark(), 20_000_005, 'F11: request(eth_blockNumber) 不得抬高 highWatermark');
+
+  const bnBatch = await tsCheckRpc.batch([{ method: 'eth_blockNumber', params: [] }]);
+  assert.equal(bnBatch[0]?.ok, true);
+  assert.equal(tsCheckRpc.getHighWatermark(), 20_000_005, 'F11: batch(eth_blockNumber) 不得抬高 highWatermark');
+
+  // ---- 3) F11(c)：3 节点冷启动（highWatermark === 0）首节点携带新鲜时间戳但高度虚高时被中位数拦截 ----
+  for (const useBatch of [false, true]) {
+    const coldRpc = createFailoverFlashLoopRpc({
+      urls: ['https://rogue-cold.example.com', 'https://honest-b.example.com', 'https://honest-c.example.com'],
+      now: () => nowMs,
+      maxHeadJumpBlocks: 64,
+      createClient: url => {
+        const h = url.includes('rogue-cold') ? 20_005_000 : url.includes('honest-b') ? 20_000_000 : 20_000_001;
+        return {
+          async request() {
+            return { number: '0x' + h.toString(16), timestamp: freshTsHex };
+          },
+          async batch(calls) {
+            return calls.map(() => ({ ok: true as const, result: { number: '0x' + h.toString(16), timestamp: freshTsHex } }));
+          },
+        };
+      },
+    });
+    if (useBatch) {
+      const outs = await coldRpc.batch([{ method: 'eth_getBlockByNumber', params: ['latest', false] }]);
+      assert.equal(outs[0]?.ok, true);
+      const blkObj = (outs[0] && outs[0].ok ? outs[0].result : null) as { number: string };
+      assert.equal(Number(BigInt(blkObj.number)), 20_000_000);
+    } else {
+      const blkObj = await coldRpc.request('eth_getBlockByNumber', ['latest', false]) as { number: string };
+      assert.equal(Number(BigInt(blkObj.number)), 20_000_000);
+    }
+    assert.equal(coldRpc.activeEndpointLabel(), 'honest-b.example.com', `F11(${useBatch ? 'batch' : 'request'}): 3 节点冷启动虚高首节点必须被中位数拒绝`);
+    assert.equal(coldRpc.getHighWatermark(), 20_000_000, 'F11: 冷启动高水位不得被首节点虚高块毒化');
+  }
+
+  // ---- 4) F11(d)：WS newHeads 缺失 timestamp 直接拒收并断线启用 HTTP 兜底 ----
+  FakeWebSocket.instances = [];
+  const wsAccepted: number[] = [];
+  const wsNoTsWatcher = createBlockHeadWatcher({
+    wsUrl: 'wss://no-ts-ws.example.com/ws',
+    httpPollFallbackMs: 60_000,
+    reconnectBackoffMs: [60_000],
+    now: () => nowMs,
+    WebSocketImpl: FakeWebSocket,
+    readLatestBlock: async () => null,
+    onNewBlock: n => { wsAccepted.push(n); },
+  });
+  try {
+    wsNoTsWatcher.start();
+    const ws = FakeWebSocket.instances[0]!;
+    ws.emitOpen();
+    const cidReq = JSON.parse(ws.sent[0]!) as { id: number };
+    ws.emitMessage({ jsonrpc: '2.0', id: cidReq.id, result: '0x1' });
+    const subReq = JSON.parse(ws.sent[1]!) as { id: number };
+    ws.emitMessage({ jsonrpc: '2.0', id: subReq.id, result: '0xsub_nots' });
+    ws.emitMessage({
+      jsonrpc: '2.0',
+      method: 'eth_subscription',
+      params: { subscription: '0xsub_nots', result: { number: '0x' + (20_000_001).toString(16), hash: '0x' + 'ab'.repeat(32) } },
+    });
+    assert.equal(wsAccepted.length, 0, 'F11: 缺失 timestamp 的 WS newHeads 必须拒收');
+    assert.equal(wsNoTsWatcher.getStatus().lastBlockNumber, null);
+    assert.equal(ws.closed, true, 'F11: 缺失 timestamp 的 WS 连接必须断开降级');
+    assert.equal(wsNoTsWatcher.getStatus().fallbackPolling, true);
+  } finally {
+    wsNoTsWatcher.stop();
+  }
 });

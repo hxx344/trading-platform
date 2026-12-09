@@ -55,7 +55,7 @@ import type { WebSocketConstructor, WebSocketLike } from '../src/apyx/flash-loop
 import { apyxHttp, apyxTradeRequests } from '../src/apyx/http.ts';
 import type { ApyxSnapshotView } from '../src/apyx/model.ts';
 import { openApyx, resolveLiveEthPriceUsd } from '../src/service/apyx.ts';
-import type { AccountBinding, AccountSnapshot, Instrument, Quote } from '../src/contracts.ts';
+import { ContractError, type AccountBinding, type AccountSnapshot, type Instrument, type Quote } from '../src/contracts.ts';
 import type { OrderReport, OrderRequest, VenueConnector } from '../src/connector.ts';
 import { createExecutorServer } from '../src/http.ts';
 import { registerModuleHttp } from '../src/module-routes.ts';
@@ -503,7 +503,7 @@ test('observe mode: full 3-way route quote & simulated open/exit without real tx
     const ws = FakeWebSocket.instances[FakeWebSocket.instances.length - 1]!;
     ws.openNow();
     await new Promise(r => setTimeout(r, 10));
-    ws.pushBlock(26_572_501);
+    ws.pushBlock(26_572_501, { timestamp: Math.floor(nowMs / 1000) });
 
     await waitFor(() => engine.stateView().activePositions.length === 1);
     const afterOpen = engine.stateView();
@@ -517,7 +517,7 @@ test('observe mode: full 3-way route quote & simulated open/exit without real tx
     // Now simulate reversion -> auto deloop via Pendle V4 (apyUSD/apxUSD near fair vaultRate 1.45)
     nowMs += 120_000;
     snap = makeSnapshot({ now: nowMs, cappedCr: 0.99, apxBuy: 0.975, apxSell: 0.972, apyInApx: 1.448 }); // 97.2*1.448/(0.99*1.45) = 98.05% >= 97.5%
-    ws.pushBlock(26_572_502);
+    ws.pushBlock(26_572_502, { timestamp: Math.floor(nowMs / 1000) });
 
     await waitFor(() => engine.stateView().activePositions.length === 0);
     const hist = engine.historyView({ before: null, limit: 10, mode: 'observe' });
@@ -577,7 +577,7 @@ test('自动开仓不经求解器定规模时仍按持有期借款利息复核�
     const ws = FakeWebSocket.instances[FakeWebSocket.instances.length - 1]!;
     ws.openNow();
     await new Promise(r => setTimeout(r, 10));
-    ws.pushBlock(26_572_501);
+    ws.pushBlock(26_572_501, { timestamp: Math.floor(nowMs / 1000) });
 
     await waitFor(() => /按交易后借款利率/.test(engine.stateView().lastError ?? ''));
     assert.equal(engine.stateView().activePositions.length, 0);
@@ -671,7 +671,7 @@ test('live mode: WS newHeads N+1 open + Morpho liquidity dynamic shrinking + Par
     const ws = FakeWebSocket.instances[FakeWebSocket.instances.length - 1]!;
     ws.openNow();
     await new Promise(r => setTimeout(r, 10));
-    ws.pushBlock(26_572_500);
+    ws.pushBlock(26_572_500, { timestamp: Math.floor(nowMs / 1000) });
 
     // Wait for inflight open tx submitted via multi-builder bundle fanout
     await waitFor(() => engine.stateView().recentTxs.some(t => t.kind === 'open' && t.status === 'inflight'));
@@ -714,7 +714,7 @@ test('live mode: WS newHeads N+1 open + Morpho liquidity dynamic shrinking + Par
     });
 
     nowMs += 12_000;
-    ws.pushBlock(confirmBlock);
+    ws.pushBlock(confirmBlock, { timestamp: Math.floor(nowMs / 1000) });
 
     // Wait for confirmed tx + position created + Binance STRCUSDT short hedge executed!
     await waitFor(() => engine.stateView().activePositions.some(p => p.status === 'hedged'));
@@ -760,7 +760,7 @@ test('live mode: WS newHeads N+1 open + Morpho liquidity dynamic shrinking + Par
     });
 
     nowMs += 12_000;
-    ws.pushBlock(closeBlock);
+    ws.pushBlock(closeBlock, { timestamp: Math.floor(nowMs / 1000) });
     await waitFor(() => engine.stateView().activePositions.length === 0);
 
     const unwindOrders = binanceState.placed.slice(hedgeOrderCount);
@@ -3458,7 +3458,7 @@ test('R3 Round-1 回归 [P0-1 / P1-2 / P1-3 / P1-4 / P1-6]：签名前竞态拦�
       cfgHookDone = true;
     };
     chain.blockNumber = 26_580_001;
-    ws.pushBlock(26_580_001);
+    ws.pushBlock(26_580_001, { timestamp: Math.floor(nowMs / 1000) });
     await waitFor(() => cfgHookDone && engine.stateView().lastError !== null);
     assert.match(engine.stateView().lastError ?? '', /风控参数已修订/);
     assert.equal(builderCalls.length, 0);
@@ -3471,7 +3471,7 @@ test('R3 Round-1 回归 [P0-1 / P1-2 / P1-3 / P1-4 / P1-6]：签名前竞态拦�
       stopHookDone = true;
     };
     chain.blockNumber = 26_580_002;
-    ws.pushBlock(26_580_002);
+    ws.pushBlock(26_580_002, { timestamp: Math.floor(nowMs / 1000) });
     await waitFor(() => stopHookDone && engine.stateView().status === 'stopped');
     await new Promise(r => setTimeout(r, 20));
     assert.equal(builderCalls.length, 0);
@@ -3734,7 +3734,7 @@ test('R3 Round-2 复审回归 [P1-A / P1-B / P1-C / P2-1]：refreshWalletOnchain
       }, 'sess-r2');
       cfgDone = true;
     };
-    ws.pushBlock(26_580_013);
+    ws.pushBlock(26_580_013, { timestamp: Math.floor(nowMs / 1000) });
     await waitFor(() => cfgDone);
     await new Promise(r => setTimeout(r, 25));
     assert.equal(builderCalls.length, 0, 'P1-B: 自动平仓规划期间改参必须取消签名广播');
@@ -3748,7 +3748,7 @@ test('R3 Round-2 复审回归 [P1-A / P1-B / P1-C / P2-1]：refreshWalletOnchain
     };
     chain.blockNumber = 26_580_014;
     snap = makeSnapshot({ now: nowMs, blockNumber: 26_580_014, cappedCr: 0.99, apxBuy: 0.975, apxSell: 0.972, apyInApx: 1.448 });
-    ws.pushBlock(26_580_014);
+    ws.pushBlock(26_580_014, { timestamp: Math.floor(nowMs / 1000) });
     await waitFor(() => stopDone && engine.stateView().status === 'stopped');
     await new Promise(r => setTimeout(r, 25));
     assert.equal(builderCalls.length, 0, 'P1-B: 自动平仓规划期间 stop() 必须取消签名广播');
@@ -4377,7 +4377,7 @@ test('Phase 0/1 [P0-3 / S3]: weekend projected LTV pre-Monday reduction, high bo
 
     // 1) S3: apx/CR = 98% >= 96.5%, BUT apyUSD/apxUSD discount keeps full NAV ratio at 91.2% < 96.5% -> NO premature deloop!
     chain.blockNumber = 26_610_001;
-    ws.pushBlock(26_610_001);
+    ws.pushBlock(26_610_001, { timestamp: Math.floor(nowMs / 1000) });
     await new Promise(r => setTimeout(r, 60));
     assert.equal(builderCalls.length, 0, 'S3: must NOT dump apyUSD when apyUSD/apxUSD trades at deep discount');
 
@@ -4401,7 +4401,7 @@ test('Phase 0/1 [P0-3 / S3]: weekend projected LTV pre-Monday reduction, high bo
       apyInApx: 1.43,
     });
     chain.blockNumber = 26_610_002;
-    ws.pushBlock(26_610_002);
+    ws.pushBlock(26_610_002, { timestamp: Math.floor(nowMs / 1000) });
     await waitFor(() => engine.stateView().recentTxs.some(t => t.kind === 'deloop' && t.status === 'inflight'));
     assert.ok((engine.stateView().anchor.projectedLtvPct ?? 0) > 73, 'projectedLtvPct (~73.81%) must track crash liveEstimatedCr even below minCappedCr');
     const weekendTx = engine.stateView().recentTxs.find(t => t.kind === 'deloop')!;
@@ -4435,7 +4435,7 @@ test('Phase 0/1 [P0-3 / S3]: weekend projected LTV pre-Monday reduction, high bo
       morphoBorrowApy: 1.50, // 150% APY, but reversion < 97.5% -> MUST NOT force-close
     });
     chain.blockNumber = 26_610_003;
-    ws.pushBlock(26_610_003);
+    ws.pushBlock(26_610_003, { timestamp: Math.floor(nowMs / 1000) });
     await new Promise(r => setTimeout(r, 40));
     assert.equal(builderCalls.length, 0, 'High borrow APY must NOT trigger forced exit');
     assert.equal(engine.store.getPosition('pos-p03-1')?.status, 'hedged');
@@ -4455,7 +4455,7 @@ test('Phase 0/1 [P0-3 / S3]: weekend projected LTV pre-Monday reduction, high bo
       morphoBorrowApy: 1.50,
     });
     chain.blockNumber = 26_610_004;
-    ws.pushBlock(26_610_004);
+    ws.pushBlock(26_610_004, { timestamp: Math.floor(nowMs / 1000) });
     await waitFor(() => builderCalls.length > 0);
     const revTx = engine.stateView().recentTxs.find(t => t.kind === 'deloop' && t.status === 'inflight')!;
     assert.ok(revTx, 'Orderly reversion exit must still execute at 150% borrow APY');
@@ -4763,7 +4763,7 @@ test('Phase 0 [P0-5 / P1-5]: anti-knife-catching (maxDiscountPct, apyVaultRate d
 
     // 1) maxDiscountPct (34% > 22%) freezes auto-open (anti-knife-catching)
     chain.blockNumber = 26_630_001;
-    ws.pushBlock(26_630_001);
+    ws.pushBlock(26_630_001, { timestamp: Math.floor(nowMs / 1000) });
     await waitFor(() => (engine.stateView().lastError ?? '').includes('防接飞刀'));
     assert.equal(builderCalls.length, 0);
 
@@ -4799,7 +4799,7 @@ test('Phase 0 [P0-5 / P1-5]: anti-knife-catching (maxDiscountPct, apyVaultRate d
     chain.cr = 88_000_000n; // 0.88 (11.1% drop >= 10% default)
     snap = makeSnapshot({ now: nowMs, blockNumber: 26_630_004, cappedCr: 0.88, apxBuy: 0.78 });
     chain.blockNumber = 26_630_004;
-    ws.pushBlock(26_630_004);
+    ws.pushBlock(26_630_004, { timestamp: Math.floor(nowMs / 1000) });
     await waitFor(() => engine.stateView().status === 'halted');
     assert.equal(engine.stateView().haltKind, 'ops', 'CR single-step drop must trigger ops halt');
     assert.match(engine.stateView().haltReason ?? '', /骤降/);
@@ -4819,7 +4819,7 @@ test('Phase 0 [P0-5 / P1-5]: anti-knife-catching (maxDiscountPct, apyVaultRate d
     ws2.openNow();
     await new Promise(r => setTimeout(r, 10));
     chain.blockNumber = 26_630_005;
-    ws2.pushBlock(26_630_005);
+    ws2.pushBlock(26_630_005, { timestamp: Math.floor(nowMs / 1000) });
     await waitFor(() => engine.stateView().status === 'halted');
     assert.equal(engine.stateView().haltKind, 'security', 'apyVaultRate drawdown MUST trigger security halt');
     assert.match(engine.stateView().haltReason ?? '', /apyVaultRate/);
@@ -4838,7 +4838,7 @@ test('Phase 0 [P0-5 / P1-5]: anti-knife-catching (maxDiscountPct, apyVaultRate d
     ws3.openNow();
     await new Promise(r => setTimeout(r, 10));
     chain.blockNumber = 26_630_006;
-    ws3.pushBlock(26_630_006);
+    ws3.pushBlock(26_630_006, { timestamp: Math.floor(nowMs / 1000) });
     await waitFor(() => engine.stateView().status === 'halted');
     assert.equal(engine.stateView().haltKind, 'security', 'apxTotalSupply spike MUST trigger security halt');
     assert.match(engine.stateView().haltReason ?? '', /异常增发/);
@@ -5312,7 +5312,7 @@ test('Phase 0/1 [P1-6 / P1-7 / P1-8 / P1-9 / P2 / P3-9 / S4 / S5 / A2]: hedger U
     const ws = FakeWebSocket.instances[FakeWebSocket.instances.length - 1]!;
     ws.openNow();
     await new Promise(r => setTimeout(r, 10));
-    ws.pushBlock(26_650_001);
+    ws.pushBlock(26_650_001, { timestamp: Math.floor(nowMs / 1000) });
     await waitFor(() => apxEngine.stateView().activePositions.length === 1);
     const a2Pos = apxEngine.stateView().activePositions[0]!;
     assert.equal(a2Pos.marketKey, 'apyusd-apxusd');
@@ -6097,7 +6097,7 @@ test('R3 #44 [P1-1 / P1-2 / P1-3 / P1-4]: ops attention keeps Keeper active, apy
     const ws = FakeWebSocket.instances[FakeWebSocket.instances.length - 1]!;
     ws.openNow();
     await new Promise(r => setTimeout(r, 10));
-    ws.pushBlock(26_740_001);
+    ws.pushBlock(26_740_001, { timestamp: Math.floor(nowMs / 1000) });
     await waitFor(
       () => apxEngine.stateView().activePositions.length === 1,
       2000,
@@ -7114,7 +7114,7 @@ test('v0.206.0 [P0 #2]: off-hours de-leveraging genuinely lowers LTV below cap (
     await new Promise(r => setTimeout(r, 10));
 
     chain.blockNumber = 26_810_001;
-    ws.pushBlock(26_810_001);
+    ws.pushBlock(26_810_001, { timestamp: Math.floor(nowMs / 1000) });
     await waitFor(() => engine.stateView().recentTxs.some(t => t.kind === 'deloop' && t.status === 'inflight'));
     const deloopTx = engine.stateView().recentTxs.find(t => t.kind === 'deloop' && t.status === 'inflight')!;
     const deloopCtx = JSON.parse(deloopTx.contextJson ?? '{}') as { closeAll: boolean; withdrawApyRaw: string; repaySharesRaw: string };
@@ -7177,7 +7177,7 @@ test('v0.206.0 [P0 #2]: off-hours de-leveraging genuinely lowers LTV below cap (
       apxSell: 0.81,
       apyInApx: 1.43,
     });
-    ws.pushBlock(26_810_003);
+    ws.pushBlock(26_810_003, { timestamp: Math.floor(nowMs / 1000) });
     await new Promise(r => setTimeout(r, 80));
     assert.equal(builderCalls.length, 0, 'P0 #2(d): 2nd block MUST NOT re-trigger de-leveraging once LTV dropped below cap');
     assert.equal(engine.stateView().recentTxs.length, txCountBeforeBlk2);
@@ -7202,7 +7202,7 @@ test('v0.206.0 [P0 #2]: off-hours de-leveraging genuinely lowers LTV below cap (
     snap = makeSnapshot({ now: nowMs, blockNumber: chain.blockNumber, cappedCr: 0.99, cappedCrOffHours: true,
       cappedCrUpdatedAt: weekendCrAtMs, cappedCrSampleFresh: true, cappedCrState: 'off_hours',
       strcOracleUsd: 100, strcMark: 60, apxBuy: 0.82, apxSell: 0.81, apyInApx: 1.43 });
-    ws.pushBlock(26_810_004);
+    ws.pushBlock(26_810_004, { timestamp: Math.floor(nowMs / 1000) });
     await waitFor(() => engine.stateView().recentTxs.some(t => t.kind === 'operator_repay' && t.status === 'inflight'));
     const idleRepayTx = engine.stateView().recentTxs.find(t => t.kind === 'operator_repay' && t.status === 'inflight')!;
     const idleRepayCtx = JSON.parse(idleRepayTx.contextJson!);
@@ -13556,6 +13556,7 @@ test('审计 P2 & P3：Morpho Repay 解析器真实日志字节、WS 链 ID 拒�
       blockTimestampSec: Math.floor(nowMs / 1000) - 2,
     });
     let rogueAFails = false;
+    let peersDownOnColdStart = true;
     const rpcByUrl = (url: string): RpcClient => {
       if (url.includes('rogue-a')) {
         const base = makeFakeRpc(chainA);
@@ -13570,7 +13571,17 @@ test('审计 P2 & P3：Morpho Repay 解析器真实日志字节、WS 链 ID 拒�
           },
         };
       }
-      return makeFakeRpc(url.includes('good-b') ? chainB : chainC);
+      const peerBase = makeFakeRpc(url.includes('good-b') ? chainB : chainC);
+      return {
+        async request(m, p) {
+          if (peersDownOnColdStart) throw new Error('peer booting');
+          return peerBase.request(m, p);
+        },
+        async batch(c) {
+          if (peersDownOnColdStart) throw new Error('peer booting');
+          return peerBase.batch(c);
+        },
+      };
     };
     const snapHeal = makeSnapshot({
       now: nowMs,
@@ -13604,6 +13615,7 @@ test('审计 P2 & P3：Morpho Repay 解析器真实日志字节、WS 链 ID 拒�
       assert.equal(engHeal.stateView().wallet.onchain?.blockNumber, 26_580_000);
 
       // rogueA 故障，切到健康节点 goodB(26_572_500) + goodC(26_572_501) -> 2 节点共识自愈并同步下调引擎全部水位，当拍即恢复健康无错误
+      peersDownOnColdStart = false;
       rogueAFails = true;
       nowMs += 5_000;
       chainB.blockTimestampSec = Math.floor(nowMs / 1000) - 2;
@@ -13647,11 +13659,16 @@ test('审计 P2 & P3：Morpho Repay 解析器真实日志字节、WS 链 ID 拒�
     const chainB = defaultMockChain({ blockNumber: baseBlk, blockTimestampSec: Math.floor(nowMs / 1000) - 2 });
     const chainC = defaultMockChain({ blockNumber: baseBlk + 1, blockTimestampSec: Math.floor(nowMs / 1000) - 2 });
     let rogueAFails = false;
+    let peersDownOnColdStart = true;
     let forceHttpMode: 'normal' | 'zero_ts' | 'blocknum_only' = 'normal';
     let laggingBlockNumOnly = baseBlk + 5;
     const wrapNode = (base: RpcClient): RpcClient => ({
-      async request(m, p) { return base.request(m, p); },
+      async request(m, p) {
+        if (peersDownOnColdStart) throw new Error('peer booting');
+        return base.request(m, p);
+      },
       async batch(calls) {
+        if (peersDownOnColdStart) throw new Error('peer booting');
         if (forceHttpMode !== 'normal') {
           if (calls.length === 1 && calls[0]!.method === 'eth_getBlockByNumber') {
             if (forceHttpMode === 'zero_ts') {
@@ -13725,6 +13742,7 @@ test('审计 P2 & P3：Morpho Repay 解析器真实日志字节、WS 链 ID 拒�
       assert.equal(engRun.stateView().watcher.lastBlockNumber, baseBlk + 8_000);
 
       // rogueA 下线 -> 多节点共识自愈至 baseBlk+1，必须联动重置运行中 watcher 的单调高水位
+      peersDownOnColdStart = false;
       rogueAFails = true;
       nowMs += 5_000;
       chainB.blockTimestampSec = Math.floor(nowMs / 1000) - 2;
@@ -16222,6 +16240,660 @@ test('入场门禁放开：开仓冷却固定 12 秒、STRC 急跌暂停按 cool
       chain.usdcBalance = 100n * E - 1n;
       await h.refreshWalletOnchainState(new AbortController().signal, true);
       await assert.rejects(openManual, (err: unknown) => (err as { code?: string }).code === 'insufficient_vault_usdc');
+    } finally {
+      await engine.drain();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+test('F01 / F02 / F03 / F12 回归：实盘报价后复核净 EV、多仓按最高 LTV 优先退出及升级 closeAll、实盘市场失配阻断与观察模式按市场过滤、finishSaleUnwind 防并发复活', async () => {
+  type EngineHarness = {
+    deriveMarketContext(snap: ApyxSnapshotView, p?: number | null): unknown;
+    executeOpenLoop(p: Record<string, unknown>): Promise<{ tx: { id: string } }>;
+    evaluateActivePositionExits(
+      b: number,
+      c: unknown,
+      sig: AbortSignal,
+      ep: number,
+      sid: string | null,
+    ): Promise<void>;
+    finishSaleUnwind(p: unknown): void;
+    refreshWalletOnchainState(s: AbortSignal, f: boolean): Promise<boolean>;
+    stopBlockWatcher(): void;
+  };
+
+  // ---- 1) F01：前置预估净 EV 达标，但外部路由器实盘报价滑点落地后净 EV < $5 -> 409 sizing_rejected 且零广播 ----
+  {
+    const dir = tempDir('apyx-fl-f01-');
+    const nowMs = 1_800_000_000_000;
+    const blk = 26_900_000;
+    const U = 1_000_000n;
+    const builderCalls: Array<{ url: string; method: string; sig: string | null; body: Record<string, unknown> }> = [];
+    let routerQuoteHits = 0;
+    const chain = defaultMockChain({
+      blockNumber: blk,
+      finalizedBlockNumber: blk - 10,
+      blockTimestampSec: Math.floor(nowMs / 1000),
+      operatorNonce: 10,
+      usdcBalance: 10_000n * U,
+      remainingEquityBudget: 100_000n * U,
+      oraclePrice: 1_435_500_000_000_000_000_000_000n, // $1.4355
+    });
+    // 前置现货 apxBuy=0.80 (~19.2% 折价) 在 $100 自有本金 + 50% LTV (~$200 总借款) 下毛利 ~$30 >> $5，顺利放行进入路由器询价；
+    // 但外部路由器报出 $1.3135 (~8.50% 折价 >= 8% minDiscountPct)，在 targetExitCrRatioPct=93% ($1.3350) + 180% 借款年化下毛利仅 ~$3.27 < $5！
+    const snap = makeSnapshot({
+      now: nowMs,
+      blockNumber: blk,
+      cappedCr: 0.99,
+      vaultRate: 1.45,
+      apxBuy: 0.80,
+      apxSell: 0.795,
+      morphoBorrowApy: 1.80,
+    });
+    const binState: FakeBinanceState = { bid: '99.90', ask: '100.10', now: () => nowMs, shortQty: '0', longQty: '0', openOrders: [], placed: [] };
+    const engine = new ApyxFlashLoopEngine({
+      dataDir: dir,
+      getMonitorSnapshot: () => snap,
+      binance: makeFakeBinance(binState),
+      binanceBinding: BINANCE_BINDING,
+      createRpcClient: () => makeFakeRpc(chain),
+      fetchImpl: (async (input: string | URL | Request, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.startsWith('https://api.paraswap.io/prices')) {
+          routerQuoteHits++;
+          const parsed = new URL(url);
+          const amtIn = BigInt(parsed.searchParams.get('amount') ?? '0');
+          const out18 = (amtIn * 10n ** 18n) / 1_313_500n; // $1.3135 -> 8.50% 折价，满足 >=8% 折价门槛与 LTV 约束，但净 EV < $5
+          return new Response(JSON.stringify({
+            priceRoute: {
+              destAmount: out18.toString(),
+              contractAddress: FLASH_LOOP_CONTRACTS.paraswapV62,
+              tokenTransferProxy: FLASH_LOOP_CONTRACTS.paraswapV62,
+              gasCost: '650000',
+              bestRoute: [{ swaps: [{ swapExchanges: [{ exchange: 'CurveV1StableNG' }] }] }],
+            },
+          }), { status: 200, headers: { 'content-type': 'application/json' } });
+        }
+        if (url.startsWith('https://api.paraswap.io/transactions/1')) {
+          const txReq = JSON.parse(String(init?.body ?? '{}')) as {
+            srcToken?: string; destToken?: string; srcAmount?: string; receiver?: string; userAddress?: string; priceRoute?: { destAmount?: string };
+          };
+          return new Response(JSON.stringify({
+            to: FLASH_LOOP_CONTRACTS.paraswapV62,
+            value: '0',
+            data: encodeMockParaswapExactIn({
+              srcToken: txReq.srcToken ?? APYX_CONTRACTS.usdc,
+              destToken: txReq.destToken ?? APYX_CONTRACTS.apyUsd,
+              fromAmount: BigInt(txReq.srcAmount ?? '1'),
+              toAmount: BigInt(txReq.priceRoute?.destAmount ?? '1'),
+              beneficiary: txReq.receiver ?? txReq.userAddress ?? VAULT_ADDR,
+            }),
+            gas: '650000',
+          }), { status: 200, headers: { 'content-type': 'application/json' } });
+        }
+        return makeRouterAndBuilderFetch({
+          paraswapOpenOut: 1n,
+          pendleOpenOut: 1n,
+          paraswapCloseOut: 10_000n * U,
+          pendleCloseOut: 10_000n * U,
+          builderCalls,
+        })(input, init);
+      }) as typeof fetch,
+      now: () => nowMs,
+      sleep: async () => undefined,
+      log: () => undefined,
+    });
+    const h = engine as unknown as EngineHarness;
+    try {
+      await engine.setupWallet(BASE_WALLET);
+      await engine.saveConfig({
+        requestId: 'f01-cfg',
+        expectedRevision: 1,
+        config: {
+          ...singleRung(DEFAULT_FLASH_LOOP_CONFIG, { minDiscountPct: 8, targetSafeLtvPct: 70, offHoursMaxSafeLtvPct: 60 }),
+          equityPerTradeUsdc: 1_000,
+          maxTotalDebtUsdc: 500,
+          targetExitCrRatioPct: 93,
+        },
+      }, 'sess-f01');
+      const st = await engine.start({
+        requestId: 'f01-start',
+        mode: 'live',
+        expectedRevision: 2,
+        confirmWallet: VAULT_ADDR,
+        confirmBinanceAccount: BINANCE_BINDING.accountId,
+      }, 'sess-f01');
+      h.stopBlockWatcher();
+      await h.refreshWalletOnchainState(new AbortController().signal, true);
+
+      await assert.rejects(
+        () => h.executeOpenLoop({
+          blockNumber: blk,
+          snap,
+          ctx: h.deriveMarketContext(snap, 100),
+          routerPreference: 'paraswap',
+          equityUsdc: 1_000,
+          expectedEpoch: 1,
+          expectedSessionId: st.sessionId,
+          signal: new AbortController().signal,
+          manual: false,
+        }),
+        (err: unknown) => err instanceof ContractError
+          && err.status === 409
+          && err.code === 'sizing_rejected'
+          && /实盘路由报价与缩量落地后复核净期望收益/.test(err.message),
+        'F01: 外部路由器实盘报价滑点吃穿 $5 净 EV 时必须以 409 sizing_rejected 拒单',
+      );
+      assert.ok(routerQuoteHits >= 1, 'F01: 前置估算已通过并实际请求外部路由器报价');
+      assert.equal(builderCalls.length, 0, 'F01: 拒单后绝不向 Builder 广播任何交易');
+    } finally {
+      await engine.drain();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // ---- 2) F02：多仓常态回归退出按最高 LTV(shares/remCol) 优先选仓，且同 LTV / 剩余越界时自动升级 closeAll（有非 hedged 活跃仓则不升级） ----
+  {
+    const dir = tempDir('apyx-fl-f02-');
+    const nowMs = 1_800_000_000_000;
+    const blk = 26_910_000;
+    const U = 1_000_000n;
+    const E = 10n ** 18n;
+    const S = 10n ** 12n;
+    const builderCalls: Array<{ url: string; method: string; sig: string | null; body: Record<string, unknown> }> = [];
+    const chain = defaultMockChain({
+      blockNumber: blk,
+      finalizedBlockNumber: blk - 10,
+      blockTimestampSec: Math.floor(nowMs / 1000),
+      operatorNonce: 20,
+      oraclePrice: 1_435_500_000_000_000_000_000_000n, // $1.4355
+      collateralApy: 2_000n * E,
+      debtUsdc: 1_600n * U,
+      borrowShares: 1_600n * S,
+      ltvBps: 5_573n,
+      usdcBalance: 10_000n * U,
+      guardConfig: {
+        ...DEFAULT_FLASH_LOOP_GUARD_CONFIG,
+        maxLtvBps: 7_600,
+        emergencyLtvBps: 8_000,
+      },
+    });
+    // 常态净值回归达标：0.98 * 1.44 / (0.99 * 1.45) = 98.31% >= 97.5%
+    const snap = makeSnapshot({
+      now: nowMs,
+      blockNumber: blk,
+      cappedCr: 0.99,
+      cappedCrOffHours: false,
+      vaultRate: 1.45,
+      apxBuy: 0.985,
+      apxSell: 0.98,
+      apyInApx: 1.44,
+    });
+    const binState: FakeBinanceState = { bid: '99.90', ask: '100.10', now: () => nowMs, shortQty: '20', longQty: '0', openOrders: [], placed: [] };
+    const engine = new ApyxFlashLoopEngine({
+      dataDir: dir,
+      getMonitorSnapshot: () => snap,
+      binance: makeFakeBinance(binState),
+      binanceBinding: BINANCE_BINDING,
+      createRpcClient: () => makeFakeRpc(chain),
+      fetchImpl: makeRouterAndBuilderFetch({
+        paraswapOpenOut: 1_000n * E,
+        pendleOpenOut: 1_000n * E,
+        paraswapCloseOut: 2_750n * U,
+        pendleCloseOut: 2_820n * U,
+        builderCalls,
+      }) as typeof fetch,
+      now: () => nowMs,
+      sleep: async () => undefined,
+      log: () => undefined,
+    });
+    const h = engine as unknown as EngineHarness;
+    try {
+      await engine.setupWallet(BASE_WALLET);
+      const basePos = {
+        mode: 'live' as const,
+        status: 'hedged' as const,
+        vaultAddress: VAULT_ADDR,
+        binanceAccountKey: BINANCE_ACCOUNT_KEY,
+        marketKey: 'apyusd-usdc' as const,
+        marketId: MOCK_MARKET_ID,
+        equityUsdc: 400,
+        collateralApy: 1_000,
+        equityUsdcRaw: (400n * U).toString(),
+        collateralApyRaw: (1_000n * E).toString(),
+        closedCollateralApyRaw: '0',
+        repaidDebtUsdcRaw: '0',
+        entryPriceUsdc: 1.30,
+        entryAnchorCr: 0.99,
+        entryVaultRate: 1.45,
+        entryVaultRate18: (1_450_000_000_000_000_000n).toString(),
+        routerUsed: 'paraswap' as const,
+        closeTxHash: null,
+        hedgeSymbol: 'STRCUSDT',
+        hedgeRatio: 0.8,
+        targetHedgeQty: '10',
+        hedgeQty: '10',
+        unwoundHedgeQty: '0',
+        hedgeAvgPrice: '100',
+        unwindAvgPrice: null,
+        hedgeFeeUsdc: 0,
+        realizedPnlUsdc: null,
+        attentionReason: null,
+        closedAt: null,
+      };
+      // 旧仓 LTV 低（600 / 1435.5 = 41.8%），新仓 LTV 高（1000 / 1435.5 = 69.7%）
+      engine.store.insertPosition({
+        ...basePos,
+        id: 'pos-older-low-ltv',
+        debtUsdc: 600,
+        debtUsdcRaw: (600n * U).toString(),
+        borrowSharesRaw: (600n * S).toString(),
+        openTxHash: '0x' + 'a1'.repeat(32),
+        createdAt: nowMs - 60_000,
+        updatedAt: nowMs - 60_000,
+      });
+      engine.store.insertPosition({
+        ...basePos,
+        id: 'pos-newer-high-ltv',
+        debtUsdc: 1_000,
+        debtUsdcRaw: (1_000n * U).toString(),
+        borrowSharesRaw: (1_000n * S).toString(),
+        openTxHash: '0x' + 'a2'.repeat(32),
+        createdAt: nowMs - 10_000,
+        updatedAt: nowMs - 10_000,
+      });
+
+      const st = await engine.start({
+        requestId: 'f02-start',
+        mode: 'live',
+        expectedRevision: 1,
+        confirmWallet: VAULT_ADDR,
+        confirmBinanceAccount: BINANCE_BINDING.accountId,
+      }, 'sess-f02');
+      h.stopBlockWatcher();
+      await h.refreshWalletOnchainState(new AbortController().signal, true);
+
+      // Part A：必须挑更高 LTV 的新仓 pos-newer-high-ltv 单仓退出（剩余旧仓严格降杠杆且未越 maxLtvBps，closeAll=false）
+      await h.evaluateActivePositionExits(
+        blk,
+        h.deriveMarketContext(snap, 100),
+        new AbortController().signal,
+        1,
+        st.sessionId,
+      );
+      const txA = engine.stateView().recentTxs.find(t => t.kind === 'deloop' && t.status === 'inflight')!;
+      assert.ok(txA, 'F02(A): 回归退出应提交 deloop 交易');
+      const ctxA = JSON.parse(txA.contextJson ?? '{}') as { closeAll?: boolean; positionId?: string | null; repaySharesRaw?: string };
+      assert.equal(ctxA.closeAll, false, 'F02(A): 剩余仓满足严格降杠杆与 maxLtvBps 时保持单仓平仓');
+      assert.equal(txA.positionId, 'pos-newer-high-ltv', 'F02(A): 必须优先挑选 shares/remCol 最高的新仓而非 FIFO 旧仓');
+      assert.equal(ctxA.repaySharesRaw, (1_000n * S).toString());
+
+      // 清理 Part A 在途交易，切换为两笔同 LTV 活跃仓（单平任一笔均不满足严格降杠杆不等式）
+      engine.store.updateTx({ ...txA, status: 'dropped', finalityState: 'finalized', updatedAt: nowMs });
+      engine.store.updatePosition({ ...engine.store.getPosition('pos-older-low-ltv')!, status: 'hedged', debtUsdc: 900, debtUsdcRaw: (900n * U).toString(), borrowSharesRaw: (900n * S).toString() });
+      engine.store.updatePosition({ ...engine.store.getPosition('pos-newer-high-ltv')!, status: 'hedged', debtUsdc: 900, debtUsdcRaw: (900n * U).toString(), borrowSharesRaw: (900n * S).toString() });
+      chain.collateralApy = 2_000n * E;
+      chain.debtUsdc = 1_800n * U;
+      chain.borrowShares = 1_800n * S;
+      chain.ltvBps = 6_270n;
+      await h.refreshWalletOnchainState(new AbortController().signal, true);
+
+      // Part B1：当同市场存在 status='attention' 仓位时，绝不升级 closeAll
+      engine.store.insertPosition({
+        ...basePos,
+        id: 'pos-attention-guard',
+        status: 'attention',
+        attentionReason: '人工待核',
+        debtUsdc: 100,
+        debtUsdcRaw: (100n * U).toString(),
+        borrowSharesRaw: (100n * S).toString(),
+        collateralApy: 200,
+        collateralApyRaw: (200n * E).toString(),
+        openTxHash: '0x' + 'a3'.repeat(32),
+        createdAt: nowMs - 5_000,
+        updatedAt: nowMs - 5_000,
+      });
+      builderCalls.length = 0;
+      await h.evaluateActivePositionExits(
+        blk + 1,
+        h.deriveMarketContext(snap, 100),
+        new AbortController().signal,
+        1,
+        st.sessionId,
+      );
+      assert.equal(
+        engine.stateView().recentTxs.some(t => t.status === 'inflight' && (JSON.parse(t.contextJson ?? '{}') as { closeAll?: boolean }).closeAll === true),
+        false,
+        'F02(B1): 存在非 hedged 活跃仓（如 attention/unwinding）时绝不可升级为 closeAll',
+      );
+      for (const tx of engine.store.listPendingExecTxs('live')) {
+        engine.store.updateTx({ ...tx, status: 'dropped', finalityState: 'finalized', updatedAt: nowMs });
+      }
+      engine.store.updatePosition({ ...engine.store.getPosition('pos-older-low-ltv')!, status: 'hedged', updatedAt: nowMs });
+      engine.store.updatePosition({ ...engine.store.getPosition('pos-newer-high-ltv')!, status: 'hedged', updatedAt: nowMs });
+
+      // Part B2：移除非 hedged 仓后（全部活跃仓均为 hedged），同 LTV 双仓自动升级 closeAll=true 一次性清仓
+      engine.store.updatePosition({
+        ...engine.store.getPosition('pos-attention-guard')!,
+        status: 'closed',
+        closedCollateralApyRaw: (200n * E).toString(),
+        borrowSharesRaw: '0',
+        closedAt: nowMs,
+      });
+      builderCalls.length = 0;
+      await h.evaluateActivePositionExits(
+        blk + 2,
+        h.deriveMarketContext(snap, 100),
+        new AbortController().signal,
+        1,
+        st.sessionId,
+      );
+      const txB = engine.stateView().recentTxs.find(t => t.kind === 'deloop' && t.status === 'inflight')!;
+      assert.ok(txB, 'F02(B2): 同 LTV 双仓回归退出应自动升级提交合并清仓');
+      const ctxB = JSON.parse(txB.contextJson ?? '{}') as { closeAll?: boolean; withdrawApyRaw?: string; repaySharesRaw?: string };
+      assert.equal(ctxB.closeAll, true, 'F02(B2): 单平首仓违反严格降杠杆/maxLtvBps 时必须自动升级 closeAll=true');
+      assert.equal(txB.positionId, null);
+      assert.equal(ctxB.withdrawApyRaw, (2_000n * E).toString());
+      assert.equal(ctxB.repaySharesRaw, (1_800n * S).toString());
+    } finally {
+      await engine.drain();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // ---- 3) F03：已绑 apyusd-usdc 金库配置 marketKey='apyusd-apxusd' 时强阻断实盘启动，观察模式遵循 cfg.marketKey 并按市场隔离持仓 ----
+  {
+    const dir = tempDir('apyx-fl-f03-');
+    const nowMs = 1_800_000_000_000;
+    const blk = 26_920_000;
+    const U = 1_000_000n;
+    const E = 10n ** 18n;
+    const chain = defaultMockChain({
+      blockNumber: blk,
+      finalizedBlockNumber: blk - 10,
+      blockTimestampSec: Math.floor(nowMs / 1000),
+      usdcBalance: 50_000n * U,
+    });
+    const snap = makeSnapshot({
+      now: nowMs,
+      blockNumber: blk,
+      cappedCr: 0.99,
+      vaultRate: 1.45,
+      apyInApx: 1.33, // apyUSD/apxUSD ~8.28% 折价
+      includeApyApxMarket: true,
+    });
+    const binState: FakeBinanceState = { bid: '99.90', ask: '100.10', now: () => nowMs, shortQty: '0', longQty: '0', openOrders: [], placed: [] };
+    const engine = new ApyxFlashLoopEngine({
+      dataDir: dir,
+      getMonitorSnapshot: () => snap,
+      binance: makeFakeBinance(binState),
+      binanceBinding: BINANCE_BINDING,
+      createRpcClient: () => makeFakeRpc(chain),
+      fetchImpl: (async (input: string | URL | Request, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.startsWith('https://api.paraswap.io/prices')) {
+          const parsed = new URL(url);
+          const isOpen = parsed.searchParams.get('srcToken')?.toLowerCase() === APYX_CONTRACTS.apxUsd.toLowerCase();
+          const amtIn = BigInt(parsed.searchParams.get('amount') ?? '0');
+          const destAmount = isOpen ? (amtIn * 100n) / 133n : (amtIn * 144n) / 100n;
+          return new Response(JSON.stringify({
+            priceRoute: {
+              destAmount: destAmount.toString(),
+              contractAddress: FLASH_LOOP_CONTRACTS.paraswapV62,
+              tokenTransferProxy: FLASH_LOOP_CONTRACTS.paraswapV62,
+              gasCost: '500000',
+              bestRoute: [{ swaps: [{ swapExchanges: [{ exchange: 'CurveV1StableNG' }] }] }],
+            },
+          }), { status: 200, headers: { 'content-type': 'application/json' } });
+        }
+        if (url.startsWith('https://api.paraswap.io/transactions/1')) {
+          const txReq = JSON.parse(String(init?.body ?? '{}')) as {
+            srcToken?: string; destToken?: string; srcAmount?: string; receiver?: string; userAddress?: string; priceRoute?: { destAmount?: string };
+          };
+          return new Response(JSON.stringify({
+            to: FLASH_LOOP_CONTRACTS.paraswapV62,
+            value: '0',
+            data: encodeMockParaswapExactIn({
+              srcToken: txReq.srcToken ?? APYX_CONTRACTS.apxUsd,
+              destToken: txReq.destToken ?? APYX_CONTRACTS.apyUsd,
+              fromAmount: BigInt(txReq.srcAmount ?? '1'),
+              toAmount: BigInt(txReq.priceRoute?.destAmount ?? '1'),
+              beneficiary: txReq.receiver ?? txReq.userAddress ?? VAULT_ADDR,
+            }),
+            gas: '500000',
+          }), { status: 200, headers: { 'content-type': 'application/json' } });
+        }
+        return makeRouterAndBuilderFetch({ paraswapOpenOut: 1n, pendleOpenOut: 1n, paraswapCloseOut: 1n, pendleCloseOut: 1n })(input, init);
+      }) as typeof fetch,
+      WebSocketImpl: FakeWebSocket as unknown as WebSocketConstructor,
+      now: () => nowMs,
+      sleep: async () => undefined,
+      log: () => undefined,
+    });
+    try {
+      // 绑定 apyusd-usdc 实盘金库，但配置为 apyusd-apxusd 免对冲参数
+      await engine.setupWallet({ ...BASE_WALLET, wsRpcUrl: 'ws://127.0.0.1:8546' });
+      await engine.saveConfig({
+        requestId: 'f03-cfg',
+        expectedRevision: 1,
+        config: {
+          ...singleRung(getDefaultFlashLoopConfigForMarket('apyusd-apxusd'), { minDiscountPct: 5 }),
+          enableBinanceHedge: false,
+          maxTotalDebtUsdc: 100_000,
+        },
+      }, 'sess-f03');
+
+      // 即使当前处于 observe 模式，stateView().blockers 也必须暴露实盘跨市场失配阻塞，且 start('live') 必须强拦截
+      const preView = engine.stateView();
+      assert.equal(preView.morpho.marketKey, 'apyusd-apxusd', 'F03: 观察态下 stateView 应反映 cfg.marketKey');
+      assert.equal(preView.morpho.loanSymbol, 'apxUSD');
+      assert.ok(
+        preView.blockers.some(b => b.includes('apyusd-apxusd') && b.includes('apyusd-usdc') && b.includes('不一致')),
+        `F03: blockers 须提示跨市场失配，实际：${preView.blockers.join(' | ')}`,
+      );
+      await assert.rejects(
+        () => engine.start({
+          requestId: 'f03-live-reject',
+          mode: 'live',
+          expectedRevision: 2,
+          confirmWallet: VAULT_ADDR,
+        }, 'sess-f03'),
+        (err: unknown) => err instanceof ContractError && err.status === 409 && err.code === 'live_not_ready' && /不一致/.test(err.message),
+        'F03: 禁止以 apyusd-apxusd 免对冲配置启动已绑定的 apyusd-usdc 实盘金库',
+      );
+
+      // 插入一笔历史空 marketId 的 apyusd-usdc 观察仓（负债 500,000 USDC > maxTotalDebtUsdc 100,000）
+      engine.store.insertPosition({
+        id: 'obs-legacy-usdc',
+        mode: 'observe',
+        status: 'hedged',
+        vaultAddress: VAULT_ADDR,
+        binanceAccountKey: null,
+        marketKey: 'apyusd-usdc',
+        marketId: '',
+        equityUsdc: 150_000,
+        debtUsdc: 500_000,
+        collateralApy: 500_000,
+        equityUsdcRaw: (150_000n * U).toString(),
+        debtUsdcRaw: (500_000n * U).toString(),
+        collateralApyRaw: (500_000n * E).toString(),
+        borrowSharesRaw: (500_000n * U).toString(),
+        closedCollateralApyRaw: '0',
+        repaidDebtUsdcRaw: '0',
+        entryPriceUsdc: 1.30,
+        entryAnchorCr: 0.99,
+        entryVaultRate: 1.45,
+        entryVaultRate18: (1_450_000_000_000_000_000n).toString(),
+        routerUsed: 'paraswap',
+        openTxHash: '0x' + 'b1'.repeat(32),
+        closeTxHash: null,
+        hedgeSymbol: 'STRCUSDT',
+        hedgeRatio: 0,
+        targetHedgeQty: '0',
+        hedgeQty: '0',
+        unwoundHedgeQty: '0',
+        hedgeAvgPrice: null,
+        unwindAvgPrice: null,
+        hedgeFeeUsdc: 0,
+        realizedPnlUsdc: null,
+        attentionReason: null,
+        createdAt: nowMs - 30_000,
+        updatedAt: nowMs - 30_000,
+        closedAt: null,
+      });
+
+      // 启动观察模式：历史 apyusd-usdc 观察仓不得阻塞 apyusd-apxusd 开仓，且新仓按 18 位 apxUSD 落库
+      await engine.start({ requestId: 'f03-obs-start', mode: 'observe', expectedRevision: 2 }, 'sess-f03');
+      const ws = FakeWebSocket.instances[FakeWebSocket.instances.length - 1]!;
+      ws.openNow();
+      await new Promise(r => setTimeout(r, 10));
+      ws.pushBlock(blk + 1, { timestamp: Math.floor(nowMs / 1000) });
+      await waitFor(
+        () => engine.store.listActivePositions('observe').some(p => p.marketKey === 'apyusd-apxusd'),
+        2000,
+        () => JSON.stringify({ lastError: engine.stateView().lastError }),
+      );
+      const apxObsPos = engine.store.listActivePositions('observe').find(p => p.marketKey === 'apyusd-apxusd')!;
+      assert.ok(BigInt(apxObsPos.equityUsdcRaw) >= 100n * E, 'F03: apyusd-apxusd 观察仓须按 18 位 apxUSD 计价');
+
+      // 在 apyusd-apxusd 配置下尝试观察平仓 apyusd-usdc 历史观察仓必须被拒，平本市场观察仓正常通过且不误伤异市场观察仓
+      await assert.rejects(
+        () => engine.manualDeLoop({
+          requestId: 'f03-obs-close-wrong-mkt',
+          positionId: 'obs-legacy-usdc',
+          confirmWallet: 'observe',
+        }, 'sess-f03'),
+        (err: unknown) => err instanceof ContractError && err.status === 409 && err.code === 'wallet_mismatch',
+        'F03: 观察平仓必须按当前市场过滤，禁止跨市场误平',
+      );
+      await engine.manualDeLoop({
+        requestId: 'f03-obs-close-right-mkt',
+        positionId: apxObsPos.id,
+        confirmWallet: 'observe',
+      }, 'sess-f03');
+      assert.equal(engine.store.getPosition(apxObsPos.id)?.status, 'closed');
+      assert.equal(engine.store.getPosition('obs-legacy-usdc')?.status, 'hedged', 'F03: 异市场历史观察仓保持原状不受影响');
+    } finally {
+      await engine.drain();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // ---- 4) F12：finishSaleUnwind 落库前重读最新状态与并发在途 deloop，绝不把已 closed 或有在途 deloop 的仓位复活为 hedged ----
+  {
+    const dir = tempDir('apyx-fl-f12-');
+    const nowMs = 1_800_000_000_000;
+    const U = 1_000_000n;
+    const E = 10n ** 18n;
+    const chain = defaultMockChain({ blockNumber: 26_930_000, blockTimestampSec: Math.floor(nowMs / 1000) });
+    const snap = makeSnapshot({ now: nowMs, blockNumber: 26_930_000, cappedCr: 0.99, apxBuy: 0.90 });
+    const engine = new ApyxFlashLoopEngine({
+      dataDir: dir,
+      getMonitorSnapshot: () => snap,
+      createRpcClient: () => makeFakeRpc(chain),
+      now: () => nowMs,
+      sleep: async () => undefined,
+      log: () => undefined,
+    });
+    const h = engine as unknown as EngineHarness;
+    try {
+      await engine.setupWallet(BASE_WALLET);
+      engine.store.insertPosition({
+        id: 'pos-f12-1',
+        mode: 'live',
+        status: 'unwinding',
+        vaultAddress: VAULT_ADDR,
+        binanceAccountKey: BINANCE_ACCOUNT_KEY,
+        marketKey: 'apyusd-usdc',
+        marketId: MOCK_MARKET_ID,
+        equityUsdc: 500,
+        debtUsdc: 1_000,
+        collateralApy: 1_000,
+        equityUsdcRaw: (500n * U).toString(),
+        debtUsdcRaw: (1_000n * U).toString(),
+        collateralApyRaw: (1_000n * E).toString(),
+        borrowSharesRaw: (600n * U).toString(),
+        closedCollateralApyRaw: (400n * E).toString(),
+        repaidDebtUsdcRaw: (400n * U).toString(),
+        entryPriceUsdc: 1.30,
+        entryAnchorCr: 0.99,
+        entryVaultRate: 1.45,
+        entryVaultRate18: (1_450_000_000_000_000_000n).toString(),
+        routerUsed: 'paraswap',
+        openTxHash: '0x' + 'c1'.repeat(32),
+        closeTxHash: null,
+        hedgeSymbol: 'STRCUSDT',
+        hedgeRatio: 0.8,
+        targetHedgeQty: '10',
+        hedgeQty: '10',
+        unwoundHedgeQty: '4',
+        hedgeAvgPrice: '100',
+        unwindAvgPrice: '100',
+        hedgeFeeUsdc: 0,
+        realizedPnlUsdc: null,
+        attentionReason: null,
+        createdAt: nowMs - 20_000,
+        updatedAt: nowMs - 5_000,
+        closedAt: null,
+      });
+      const staleUnwindingSnap = engine.store.getPosition('pos-f12-1')!;
+
+      // (a) 并发 ownerDeLoop / 紧急平仓已将该仓落库为 closed -> 用旧快照调用 finishSaleUnwind 绝不得将其复活为 hedged
+      engine.store.updatePosition({
+        ...staleUnwindingSnap,
+        status: 'closed',
+        closedCollateralApyRaw: (1_000n * E).toString(),
+        borrowSharesRaw: '0',
+        unwoundHedgeQty: '10',
+        realizedPnlUsdc: 12.5,
+        closedAt: nowMs,
+        updatedAt: nowMs,
+      });
+      h.finishSaleUnwind(staleUnwindingSnap);
+      assert.equal(engine.store.getPosition('pos-f12-1')?.status, 'closed', 'F12(a): 已 closed 持仓绝不可被旧快照复活回 hedged');
+
+      // (b) 持仓仍为部分平仓后的 unwinding，但存在并发在途 deloop（针对该仓或 closeAll）-> 保持 unwinding 不回写 hedged
+      engine.store.updatePosition({ ...staleUnwindingSnap, status: 'unwinding', updatedAt: nowMs });
+      const pendingDeloop: FlashLoopTxRecord = {
+        id: 'tx-f12-concurrent-deloop',
+        kind: 'deloop',
+        mode: 'live',
+        positionId: null,
+        status: 'inflight',
+        finalityState: 'pending',
+        finalizedBlockHash: null,
+        replacementTxHash: null,
+        txHash: '0x' + 'd1'.repeat(32),
+        nonce: 99,
+        targetBlock: 26_930_001,
+        blockNumber: null,
+        blockHash: null,
+        submitMode: 'bundle',
+        routerMode: 'pendle',
+        builderSummaryJson: null,
+        gasUsed: null,
+        effectiveGasPriceWei: null,
+        feeEth: null,
+        equityUsdc: null,
+        debtDeltaUsdc: -600,
+        apyDelta: -600,
+        walletAddress: VAULT_ADDR,
+        operatorAddress: OP_ADDR,
+        deadlineBlock: 26_930_005,
+        contextJson: JSON.stringify({ kind: 'deloop', closeAll: true, targetPositionIds: ['pos-f12-1'] }),
+        error: null,
+        createdAt: nowMs,
+        updatedAt: nowMs,
+      };
+      engine.store.insertTx(pendingDeloop);
+      h.finishSaleUnwind(engine.store.getPosition('pos-f12-1')!);
+      assert.equal(engine.store.getPosition('pos-f12-1')?.status, 'unwinding', 'F12(b): 存在并发在途 deloop 时不得将 unwinding 提前回写为 hedged');
+
+      // (c) 并发在途 deloop 终结为 dropped 后，无在途 deloop 的部分平仓位正常恢复为 hedged
+      engine.store.updateTx({ ...pendingDeloop, status: 'dropped', finalityState: 'finalized', updatedAt: nowMs });
+      h.finishSaleUnwind(engine.store.getPosition('pos-f12-1')!);
+      assert.equal(engine.store.getPosition('pos-f12-1')?.status, 'hedged', 'F12(c): 无并发 deloop 且仍有剩余抵押时正常恢复 hedged');
     } finally {
       await engine.drain();
       rmSync(dir, { recursive: true, force: true });

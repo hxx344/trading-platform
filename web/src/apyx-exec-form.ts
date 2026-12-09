@@ -1,7 +1,8 @@
 // Apyx CoW Swap 执行与对冲前端无 DOM 表单校验、确认文案、Vault Calldata 校验与格式化（供页面与单元测试共用）。
 import type { ApyxExecStateView } from '../../src/apyx/exec-engine.ts';
 import type { ApyxOnchainVaultState, SerializedVaultGuardConfig, VaultOwnerCalldataReply } from '../../src/apyx/wallet.ts';
-import { APYX_CONTRACTS, APYX_DECIMALS, COW_CONTRACTS, KYBER_DSLO_CONTRACTS } from '../../src/apyx/contracts.ts';
+import { APYX_CONTRACTS, APYX_DECIMALS, COW_CONTRACTS, KYBER_DSLO_CONTRACTS, validEthRpcUrl } from '../../src/apyx/contracts.ts';
+export { validEthRpcUrl };
 import {
   buildCommonVaultOwnerActionRequest,
   buildVaultQuickDepositRequest,
@@ -517,10 +518,8 @@ export function validateWalletSetupDraft(
   draft: WalletSetupDraft,
 ): { ok: true; payload: WalletSetupPayload } | { ok: false; error: string } {
   const rpc = draft.rpcUrl.trim();
-  if (rpc) {
-    if (!/^https?:\/\/[^\s@]+$/i.test(rpc)) {
-      return { ok: false, error: '以太坊主网 RPC 须为 http(s):// 地址，且不能含内联账号密码' };
-    }
+  if (rpc && !validEthRpcUrl(rpc)) {
+    return { ok: false, error: '以太坊主网 HTTP RPC 须为 https://（本机/内网/Tailscale 节点允许 http://），且不能含账密或 hash' };
   }
   const vaultAddress = draft.vaultAddress.trim();
   if (!isNonZeroEthAddress(vaultAddress)) {

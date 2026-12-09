@@ -3018,8 +3018,10 @@ export class ApyxFlashLoopEngine {
     this.initAutoResumeFromDisk();
   }
 
-  private activeMarketMeta(): ActiveFlashLoopMarketMeta {
-    const walletDesc = this.wallet ? findFlashLoopMarketById(flashLoopMarketId(this.wallet)) : null;
+  private activeMarketMeta(forMode: FlashLoopMode = this.mode): ActiveFlashLoopMarketMeta {
+    const walletDesc = forMode === 'live' && this.wallet
+      ? findFlashLoopMarketById(flashLoopMarketId(this.wallet))
+      : null;
     const desc = walletDesc ?? getFlashLoopMarket(this.configState.config.marketKey ?? 'apyusd-usdc');
     return {
       marketKey: desc.key,
@@ -3033,8 +3035,23 @@ export class ApyxFlashLoopEngine {
     };
   }
 
-  private hedgeActiveForCurrentConfig(): boolean {
-    return this.activeMarketMeta().requiresStrcHedge && this.configState.config.enableBinanceHedge;
+  private hedgeActiveForCurrentConfig(forMode: FlashLoopMode = this.mode): boolean {
+    return this.activeMarketMeta(forMode).requiresStrcHedge && this.configState.config.enableBinanceHedge;
+  }
+
+  private checkLiveMarketConfigMismatch(): string | null {
+    if (!this.wallet) return null;
+    const liveMarketMeta = this.activeMarketMeta('live');
+    const cfgMarketKey = this.configState.config.marketKey ?? 'apyusd-usdc';
+    if (cfgMarketKey !== liveMarketMeta.marketKey) {
+      return `当前策略配置市场（${cfgMarketKey}）与已绑定实盘金库链上市场（${liveMarketMeta.marketKey}）不一致，禁止以跨市场参数启动实盘`;
+    }
+    return null;
+  }
+
+  private resolvePositionMarketIdLower(pos: FlashLoopPositionRecord): string {
+    const trimmed = pos.marketId?.trim();
+    return trimmed ? trimmed.toLowerCase() : getFlashLoopMarket('apyusd-usdc').marketId.toLowerCase();
   }
 
   private releaseL205Activation(): void {
@@ -3298,7 +3315,12 @@ export class ApyxFlashLoopEngine {
         this.blockAutoResume(intent, '循环贷金库或 Operator 身份已变更，已拒绝自动恢复实盘');
         return;
       }
-      const needHedgeBindingCheck = this.hedgeActiveForCurrentConfig()
+      const marketMismatch = this.checkLiveMarketConfigMismatch();
+      if (marketMismatch) {
+        this.blockAutoResume(intent, marketMismatch);
+        return;
+      }
+      const needHedgeBindingCheck = this.hedgeActiveForCurrentConfig('live')
         || this.store.listActivePositions('live').some(p => !isZero(sub(p.hedgeQty, p.unwoundHedgeQty)) || p.status === 'hedging')
         || this.store.listUnsettledHedges().some(h => h.mode === 'live');
       if (needHedgeBindingCheck) {
@@ -3306,7 +3328,7 @@ export class ApyxFlashLoopEngine {
           ?? this.store.listActivePositions('live').find(p => p.binanceAccountKey)?.binanceAccountKey
           ?? this.store.listUnsettledHedges().find(h => h.mode === 'live' && h.binanceAccountKey)?.binanceAccountKey
           ?? null;
-        if (this.hedgeActiveForCurrentConfig() && (!intent.enableBinanceHedge || !intent.binanceAccountKey)) {
+        if (this.hedgeActiveForCurrentConfig('live') && (!intent.enableBinanceHedge || !intent.binanceAccountKey)) {
           this.blockAutoResume(intent, '当前已开启 Binance 对冲但重启前未完成对冲账户二次确认，已拒绝自动恢复实盘');
           return;
         }
@@ -3519,7 +3541,7 @@ export class ApyxFlashLoopEngine {
 
   /** 供 CoW ApyxExecEngine、native-spread 与 aster-wick L205 双向防撞使用（P1-7 加固）。 */
   busySymbols(): ReadonlySet<string> {
-    if (this.busy().length > 0 && this.hedgeActiveForCurrentConfig()) {
+    if (this.busy().length > 0 && this.hedgeActiveForCurrentConfig('live')) {
       return new Set([APYX_HEDGE_SYMBOL]);
     }
     const activeLive = this.store.listActivePositions('live');
@@ -4160,11 +4182,7 @@ export class ApyxFlashLoopEngine {
       }
     }
     if (unwindOk && !signal.aborted) {
-      this.tryFinalizePosition(pos.id, false);
-      const after = this.store.getPosition(pos.id);
-      if (after && after.status === 'unwinding' && remCol > 0n) {
-        this.store.updatePosition({ ...after, status: 'hedged', updatedAt: this.now() });
-      }
+      this.finishSaleUnwind(pos);
     }
   }
 
@@ -4178,7 +4196,7 @@ export class ApyxFlashLoopEngine {
     const ctx = JSON.parse(tx.contextJson!) as Partial<DeLoopTxContext> & {
       withdrawnCollateralRaw?: string; collateralSpentRaw?: string; swapProceedsRaw?: string; repaidAssetsRaw?: string; allocations?: SaleAllocation[]; saleAllocationBlock?: string;
     };
-    const vault = this.vaultAddress(), market = this.activeMarketMeta().marketIdLower;
+    const vault = this.vaultAddress(), market = this.activeMarketMeta('live').marketIdLower;
     if (!vault || tx.walletAddress?.toLowerCase() !== vault || !this.positionBelongsToMarket(pos, vault, market)
       || typeof ctx.marketId !== 'string' || ctx.marketId.toLowerCase() !== market || !rawAmount(ctx.withdrawnCollateralRaw)
       || ctx.collateralSpentRaw !== ctx.withdrawnCollateralRaw || BigInt(ctx.withdrawnCollateralRaw) <= 0n
@@ -4238,7 +4256,7 @@ export class ApyxFlashLoopEngine {
       if (sale) {
         if (!this.store.getMeta(`manual_sale_unwind:${saleUnwindTarget(pos)}`)) this.store.setMeta(key, sale.key);
       }
-      else if (pos.status === 'unwinding' && this.wallet && this.positionBelongsToMarket(pos, this.vaultAddress()!, this.activeMarketMeta().marketIdLower)) {
+      else if (pos.status === 'unwinding' && this.wallet && this.positionBelongsToMarket(pos, this.vaultAddress()!, this.activeMarketMeta('live').marketIdLower)) {
         const tx = this.store.getTxByHash(pos.closeTxHash);
         if (tx?.kind === 'deloop' && tx.status === 'confirmed' && tx.finalityState === 'finalized' && !unverifiedTip(tx)) {
           this.store.updatePosition({ ...pos, status: 'attention', attentionReason: '规范售出回执缺少本仓可核对的抵押分摊，请人工核对', updatedAt: this.now() });
@@ -4316,7 +4334,20 @@ export class ApyxFlashLoopEngine {
 
   private finishSaleUnwind(pos: FlashLoopPositionRecord): void {
     this.tryFinalizePosition(pos.id, false);
-    if (BigInt(pos.closedCollateralApyRaw) < BigInt(pos.collateralApyRaw)) this.store.updatePosition({ ...pos, status: 'hedged', updatedAt: this.now() });
+    const latest = this.store.getPosition(pos.id);
+    if (!latest || latest.status !== 'unwinding') return;
+    if (BigInt(latest.closedCollateralApyRaw) !== BigInt(pos.closedCollateralApyRaw)) return;
+    if (this.store.listUnsettledHedges().some(h => h.positionId === pos.id)) return;
+    const concurrentDeloop = [
+      ...this.store.listPendingExecTxs(latest.mode),
+      ...this.store.listTipConfirmedTxs(latest.mode).filter(tx => (
+        unverifiedTip(tx) || this.tipProbeFailedTxIds.has(tx.id) || this.tipOrphanedTxIds.has(tx.id)
+      )),
+    ].some(tx => tx.kind === 'deloop' && this.deloopTxTargetsPosition(tx, pos.id));
+    if (concurrentDeloop) return;
+    if (BigInt(latest.closedCollateralApyRaw) < BigInt(latest.collateralApyRaw)) {
+      this.store.updatePosition({ ...latest, status: 'hedged', updatedAt: this.now() });
+    }
   }
 
   private async runBootRecovery(signal: AbortSignal): Promise<void> {
@@ -4771,7 +4802,7 @@ export class ApyxFlashLoopEngine {
 
   // ---- Market & Anchor Derivation ----
 
-  private deriveMarketContext(snap: ApyxSnapshotView, strcOverride?: number | null): {
+  private deriveMarketContext(snap: ApyxSnapshotView, strcOverride?: number | null, forMode: FlashLoopMode = this.mode): {
     marketMeta: ActiveFlashLoopMarketMeta;
     morphoMarket: ApyxSnapshotView['morpho']['markets'][number] | null;
     availableUsdc6: bigint | null;
@@ -4813,11 +4844,12 @@ export class ApyxFlashLoopEngine {
     morphoSingletonLoanBalanceRaw: bigint | null;
   } {
     const cfg = this.configState.config;
-    const marketMeta = this.activeMarketMeta();
+    const marketMeta = this.activeMarketMeta(forMode);
     const market = snap.morpho.markets.find(m => lower(m.marketId) === marketMeta.marketIdLower) ?? null;
     const oc = this.onchainStatus;
-    const ps = oc?.positionState ?? null;
-    const vs = oc?.vaultState ?? null;
+    const marketOc = oc && this.wallet && lower(flashLoopMarketId(this.wallet)) === marketMeta.marketIdLower ? oc : null;
+    const ps = marketOc?.positionState ?? null;
+    const vs = marketOc?.vaultState ?? null;
     const loanDec = marketMeta.loanDecimals;
     const oracleDecimals = 36 + loanDec - marketMeta.collateralDecimals; // USDC=24, apxUSD=36
 
@@ -4900,7 +4932,7 @@ export class ApyxFlashLoopEngine {
         ? strcOverride
         : (bookFresh
           ? (Number(bookFresh.bid) + Number(bookFresh.ask)) / 2
-          : (this.mode === 'live' && (this.status === 'running' || this.status === 'paused')
+          : (forMode === 'live' && (this.status === 'running' || this.status === 'paused')
             ? null
             : (snap.sources.strc.ok ? snap.strc.markPrice : null)));
       const minCappedCr = cfg.minCappedCr ?? DEFAULT_FLASH_LOOP_CONFIG.minCappedCr;
@@ -4909,7 +4941,7 @@ export class ApyxFlashLoopEngine {
       const sameCrRound = !walletCrUsed
         || (oc!.cappedCrUpdatedAtMs !== null && oc!.cappedCrUpdatedAtMs === snap.protocol.cappedCrUpdatedAt);
       const strcRefUsd = sameCrRound
-        ? anchorStrcRef(snap.protocol, strcOverride !== undefined || Boolean(bookFresh))
+        ? anchorStrcRef(snap.protocol, strcOverride !== undefined || Boolean(bookFresh), snap.strc.primaryVenue)
         : null;
       const strcRefSource = strcRefUsd !== null ? snap.protocol.strcRefSource : null;
       const effectiveCrUpdatedAt = walletCrUsed
@@ -4989,19 +5021,19 @@ export class ApyxFlashLoopEngine {
         ? computeRealAnchorLtvCapBps(entryPolicy.effectiveTargetSafeLtvBps, cappedCr, effectiveAnchorCr, vaultMaxLtvBps)
         : null);
 
-    const inlineBorrowApy = oc?.inlineBorrowApyPct !== null && oc?.inlineBorrowApyPct !== undefined && Number.isFinite(oc.inlineBorrowApyPct)
-      ? oc.inlineBorrowApyPct / 100
+    const inlineBorrowApy = marketOc?.inlineBorrowApyPct !== null && marketOc?.inlineBorrowApyPct !== undefined && Number.isFinite(marketOc.inlineBorrowApyPct)
+      ? marketOc.inlineBorrowApyPct / 100
       : null;
     const effectiveBorrowApy = inlineBorrowApy ?? market?.borrowApy ?? null;
-    const effectiveTotalSupplyRaw = oc?.inlineMorphoMarket?.totalSupplyAssets ?? totalSupplyRaw;
-    const effectiveTotalBorrowRaw = oc?.inlineMorphoMarket?.totalBorrowAssets ?? totalBorrowRaw;
-    const effectiveUtil = oc?.inlineMorphoMarket && oc.inlineMorphoMarket.totalSupplyAssets > 0n
-      ? Number((oc.inlineMorphoMarket.totalBorrowAssets * 10_000n) / oc.inlineMorphoMarket.totalSupplyAssets) / 10_000
+    const effectiveTotalSupplyRaw = marketOc?.inlineMorphoMarket?.totalSupplyAssets ?? totalSupplyRaw;
+    const effectiveTotalBorrowRaw = marketOc?.inlineMorphoMarket?.totalBorrowAssets ?? totalBorrowRaw;
+    const effectiveUtil = marketOc?.inlineMorphoMarket && marketOc.inlineMorphoMarket.totalSupplyAssets > 0n
+      ? Number((marketOc.inlineMorphoMarket.totalBorrowAssets * 10_000n) / marketOc.inlineMorphoMarket.totalSupplyAssets) / 10_000
       : (market?.utilization ?? null);
 
     // P2-C1：按 Morpho market().lastUpdate 与链上借款利率向上估算未结应计利息后的真实债务，仅用于 LTV 评估与还款（不改事件对账原值）
-    const lastUpdateSec: bigint | number | null = oc?.inlineMorphoMarket?.lastUpdate !== undefined && oc.inlineMorphoMarket.lastUpdate > 0n
-      ? oc.inlineMorphoMarket.lastUpdate
+    const lastUpdateSec: bigint | number | null = marketOc?.inlineMorphoMarket?.lastUpdate !== undefined && marketOc.inlineMorphoMarket.lastUpdate > 0n
+      ? marketOc.inlineMorphoMarket.lastUpdate
       : (market?.lastUpdate !== null && market?.lastUpdate !== undefined && Number.isFinite(market.lastUpdate) && market.lastUpdate > 0
         ? Math.floor(market.lastUpdate / 1000)
         : null);
@@ -5009,7 +5041,7 @@ export class ApyxFlashLoopEngine {
       Math.floor(this.now() / 1000),
       oc?.blockTimestamp ? Math.floor(oc.blockTimestamp / 1000) : 0,
     );
-    const rateWadStr = oc?.inlineBorrowRatePerSecondWad ?? market?.borrowRatePerSecondRaw ?? null;
+    const rateWadStr = marketOc?.inlineBorrowRatePerSecondWad ?? market?.borrowRatePerSecondRaw ?? null;
     const borrowRatePerSecondWad = rateWadStr && /^\d+$/.test(rateWadStr) ? BigInt(rateWadStr) : null;
     const accruedDebtRaw = ps && ps.debt > 0n
       ? estimateAccruedMorphoDebt({
@@ -5043,8 +5075,8 @@ export class ApyxFlashLoopEngine {
 
     // P1-C1：Morpho 单例合约 loanToken 余额（优先同块 Multicall3 读取，缺失则回退 snap.morpho.flashLoanCaps）
     let morphoSingletonLoanBalanceRaw: bigint | null = null;
-    if (oc?.morphoSingletonLoanBalance && /^\d+$/.test(oc.morphoSingletonLoanBalance)) {
-      morphoSingletonLoanBalanceRaw = BigInt(oc.morphoSingletonLoanBalance);
+    if (marketOc?.morphoSingletonLoanBalance && /^\d+$/.test(marketOc.morphoSingletonLoanBalance)) {
+      morphoSingletonLoanBalanceRaw = BigInt(marketOc.morphoSingletonLoanBalance);
     } else if (snap.morpho?.flashLoanCaps) {
       const capHuman = marketMeta.marketKey === 'apyusd-apxusd'
         ? snap.morpho.flashLoanCaps.apxUsd
@@ -5564,8 +5596,40 @@ export class ApyxFlashLoopEngine {
     if (this.reduceRiskBlockingTxs(this.mode, this.vaultAddress(), this.operatorAddress()).length > 0) return;
     const cfg = this.configState.config;
     const cfgRevAtStart = this.configState.revision;
-    const hedgedPositions = this.store.listActivePositions(this.mode).filter(p => p.status === 'hedged');
+    const targetMarketId = this.activeMarketMeta().marketIdLower;
+    const activeVaultAddr = this.vaultAddress();
+    const activeMarketPositions = this.store.listActivePositions(this.mode).filter(
+      p => this.resolvePositionMarketIdLower(p) === targetMarketId
+        && (this.mode !== 'live' || !p.vaultAddress || !activeVaultAddr || lower(p.vaultAddress) === activeVaultAddr),
+    );
+    const hedgedPositions = activeMarketPositions.filter(p => p.status === 'hedged');
     if (hedgedPositions.length === 0) return;
+
+    const remColOf = (p: FlashLoopPositionRecord): bigint => {
+      const diff = BigInt(p.collateralApyRaw) - BigInt(p.closedCollateralApyRaw);
+      return diff > 0n ? diff : 0n;
+    };
+    const sharesOf = (p: FlashLoopPositionRecord): bigint => BigInt(p.borrowSharesRaw);
+    hedgedPositions.sort((a, b) => {
+      const remColA = remColOf(a);
+      const remColB = remColOf(b);
+      const sharesA = sharesOf(a);
+      const sharesB = sharesOf(b);
+      const aZeroColWithDebt = remColA === 0n && sharesA > 0n;
+      const bZeroColWithDebt = remColB === 0n && sharesB > 0n;
+      if (aZeroColWithDebt !== bZeroColWithDebt) {
+        return aZeroColWithDebt ? -1 : 1;
+      }
+      if ((remColA === 0n) !== (remColB === 0n)) {
+        return remColA === 0n ? 1 : -1;
+      }
+      const lhs = sharesB * remColA;
+      const rhs = sharesA * remColB;
+      if (lhs !== rhs) {
+        return lhs > rhs ? 1 : -1;
+      }
+      return a.createdAt - b.createdAt;
+    });
 
     const currentLtvPct = ctx.currentLtvPct;
     const projectedLtvPct = ctx.projectedLtvPct;
@@ -5834,12 +5898,56 @@ export class ApyxFlashLoopEngine {
     }
 
     const reason = `apyUSD 真实全净值比率（${crRatioPct!.toFixed(2)}%）触及回归退出目标 ${cfg.targetExitCrRatioPct}%`;
+    const ocForExit = this.onchainStatus && this.wallet && lower(flashLoopMarketId(this.wallet)) === targetMarketId
+      ? this.onchainStatus
+      : null;
+    const psForExit = ocForExit?.positionState ?? null;
+    const vsForExit = ocForExit?.vaultState ?? null;
+    let upgradeCloseAll = false;
+    if (
+      this.mode === 'live'
+      && psForExit
+      && vsForExit
+      && ctx.oraclePrice24 !== null
+      && ctx.oraclePrice24 > 0n
+      && hedgedPositions.length > 1
+      && activeMarketPositions.every(p => p.status === 'hedged')
+    ) {
+      const beforeCol = psForExit.collateral;
+      const beforeShares = psForExit.borrowShares;
+      const beforeDebt = ctx.accruedDebtRaw !== null && ctx.accruedDebtRaw > psForExit.debt
+        ? ctx.accruedDebtRaw
+        : psForExit.debt;
+      const targetRemCol = remColOf(targetPos);
+      const targetShares = sharesOf(targetPos);
+      const withdrawCol = targetRemCol < beforeCol ? targetRemCol : beforeCol;
+      const repayShares = targetShares < beforeShares ? targetShares : beforeShares;
+      if (repayShares < beforeShares) {
+        const afterCol = beforeCol > withdrawCol ? beforeCol - withdrawCol : 0n;
+        const afterDebtUpper = beforeDebt - (beforeDebt * repayShares) / beforeShares;
+        const afterColValLoan = (afterCol * ctx.oraclePrice24) / (10n ** 36n);
+        const maxBorrowAfter = (afterColValLoan * BigInt(vsForExit.maxLtvBps)) / 10_000n;
+        const exceedsMaxLtv = afterCol === 0n || afterDebtUpper > maxBorrowAfter;
+        const strictlyReduced = repayShares > 0n
+          && afterCol > 0n
+          && afterDebtUpper < beforeDebt
+          && repayShares * beforeCol > beforeShares * withdrawCol
+          && afterDebtUpper * beforeCol < beforeDebt * afterCol;
+        if (exceedsMaxLtv || !strictlyReduced) {
+          upgradeCloseAll = true;
+        }
+      }
+    }
 
-    this.log(`自动触发单块平仓 executeDeLoop（持仓 ${targetPos.id.slice(0, 8)}）：${reason}`);
+    if (upgradeCloseAll) {
+      this.log(`自动触发单块合并清仓 executeDeLoop（closeAll=true，活跃对冲仓 ${hedgedPositions.length} 笔，单平首仓 ${targetPos.id.slice(0, 8)} 后剩余仓位将触碰链上 LTV/降杠杆约束）：${reason}`);
+    } else {
+      this.log(`自动触发单块平仓 executeDeLoop（持仓 ${targetPos.id.slice(0, 8)}）：${reason}`);
+    }
     await this.executeDeLoopInternal({
       blockNumber,
-      positionId: targetPos.id,
-      closeAll: false,
+      positionId: upgradeCloseAll ? null : targetPos.id,
+      closeAll: upgradeCloseAll,
       routerPreference: 'auto',
       signal,
       reason,
@@ -6092,10 +6200,10 @@ export class ApyxFlashLoopEngine {
 
     const cfg = this.configState.config;
     const snap = this.getMonitorSnapshot();
-    const strc = this.activeMarketMeta().requiresStrcHedge
+    const strc = this.activeMarketMeta('live').requiresStrcHedge
       ? await this.sampleStrcPrice(snap, signal)
       : { price: null, fresh: true };
-    const ctx = this.deriveMarketContext(snap, strc.price);
+    const ctx = this.deriveMarketContext(snap, strc.price, 'live');
     const ltvPct = ctx.currentLtvPct ?? (Number(ps0.ltvBps) / 100);
     let hf = Number(ps0.healthFactor1e4) / 10_000;
     const accruedDebt0 = ctx.accruedDebtRaw ?? ps0.debt;
@@ -6181,7 +6289,7 @@ export class ApyxFlashLoopEngine {
     }
 
     if (freshPs.debt <= 0n) return;
-    const minUsefulIdle = 100n * (10n ** BigInt(this.activeMarketMeta().loanDecimals));
+    const minUsefulIdle = 100n * (10n ** BigInt(this.activeMarketMeta('live').loanDecimals));
     if (!guard.allowDeLoop && freshPs.loanBalance < minUsefulIdle) {
       sendThrottledAlert(
         'Apyx 循环贷健康因子紧急告警（安全校验未通过，严禁自动签名）',
@@ -6199,7 +6307,7 @@ export class ApyxFlashLoopEngine {
       return;
     }
 
-    const freshCtx = this.deriveMarketContext(snap, strc.price);
+    const freshCtx = this.deriveMarketContext(snap, strc.price, 'live');
     const reason = `独立健康因子 Keeper 触发纯减险（${metricSummary}）`;
     this.log(reason);
     await this.executeEmergencyDeLeverage({
@@ -6249,8 +6357,9 @@ export class ApyxFlashLoopEngine {
       }
 
       const oc = this.onchainStatus;
-      const ps = oc?.positionState ?? null;
-      const vs = oc?.vaultState ?? null;
+      const marketOc = oc && this.wallet && lower(flashLoopMarketId(this.wallet)) === marketMeta.marketIdLower ? oc : null;
+      const ps = marketOc?.positionState ?? null;
+      const vs = marketOc?.vaultState ?? null;
       const vaultCurrentDebt6 = this.mode === 'live' && ps ? ps.debt : this.sumObserveDebt6();
       const vaultCurrentCol18 = this.mode === 'live' && ps ? ps.collateral : this.sumObserveCol18();
       const cfgMaxDebt6 = toLoanRaw(cfg.maxTotalDebtUsdc);
@@ -6285,7 +6394,7 @@ export class ApyxFlashLoopEngine {
         }
       }
 
-      const localPools = oc?.inlineLocalPools ?? buildLocalCurvePoolBundle(params.snap, ctx.vaultRate18, marketMeta.marketKey);
+      const localPools = marketOc?.inlineLocalPools ?? buildLocalCurvePoolBundle(params.snap, ctx.vaultRate18, marketMeta.marketKey);
       const baseFeeWei = oc ? BigInt(oc.baseFeePerGasWei) : (this.lastBlockHead?.baseFeePerGasWei ?? 0n);
       const staticTipWei = BigInt(Math.round(cfg.priorityFeeGwei * 1e9));
       const maxGasWeiCap = BigInt(Math.round(cfg.maxGasGwei * 1e9));
@@ -6533,7 +6642,7 @@ export class ApyxFlashLoopEngine {
 
         let candEquityRaw = attemptSizing.equityUsdc6;
         let candFlashRaw = attemptSizing.flashAmountUsdc6;
-        const candTotalLoanRaw = candEquityRaw + candFlashRaw;
+        let candTotalLoanRaw = candEquityRaw + candFlashRaw;
 
         const feePreview = computeDynamicFeePlan({
           urgency: 'open_competitive',
@@ -6558,10 +6667,10 @@ export class ApyxFlashLoopEngine {
           operatorAddress: opAddr,
           maxSlippageBps: cfg.maxSlippageBps,
           routerPreference,
-          allowParaswap: this.mode === 'live' ? oc?.paraswapAllowed === true : (oc?.paraswapAllowed ?? true),
-          allowPendle: this.mode === 'live' ? oc?.pendleAllowed === true : (oc?.pendleAllowed ?? true),
-          allowCurveNg: this.mode === 'live' ? oc?.curveNgAllowed === true : (oc?.curveNgAllowed ?? false),
-          allowAdapter: this.mode === 'live' ? oc?.adapterAllowed === true : (oc?.adapterAllowed ?? false),
+          allowParaswap: this.mode === 'live' ? marketOc?.paraswapAllowed === true : (marketOc?.paraswapAllowed ?? true),
+          allowPendle: this.mode === 'live' ? marketOc?.pendleAllowed === true : (marketOc?.pendleAllowed ?? true),
+          allowCurveNg: this.mode === 'live' ? marketOc?.curveNgAllowed === true : (marketOc?.curveNgAllowed ?? false),
+          allowAdapter: this.mode === 'live' ? marketOc?.adapterAllowed === true : (marketOc?.adapterAllowed ?? false),
           adapterAddress: this.wallet?.adapterAddress ?? null,
           localPools: localPools ?? undefined,
           directQuote: this.directQuote,
@@ -6684,6 +6793,7 @@ export class ApyxFlashLoopEngine {
             if (canCoverEquity) {
               candFlashRaw = postCheck.recommendedFlashLoanRaw;
               candEquityRaw = adjEquity;
+              candTotalLoanRaw = candEquityRaw + candFlashRaw;
             } else if (!mevShareHint && !sameRungSlippageRetried && hasWorseQuotedPrice) {
               observedSpotApyPriceUsdc = quotedExecPriceUsdc;
               sameRungSlippageRetried = true;
@@ -6707,6 +6817,33 @@ export class ApyxFlashLoopEngine {
           if (!postCheck.discountOk && !mevShareHint) {
             this.lastError = postCheck.reason ?? '报价后实际成交折价偏离安全区间';
             throw new ContractError(409, 'post_quote_discount_rejected', this.lastError);
+          }
+          if (ctx.borrowApy !== null) {
+            const postQuoteEstColOut18 = mevShareHint && candMinColOut > candSelected.expectedOutRaw
+              ? candMinColOut
+              : candSelected.expectedOutRaw;
+            const postQuoteEv = estimateFlashLoopOpenNetEv({
+              marketKey: marketMeta.marketKey,
+              totalLoanRaw: candTotalLoanRaw,
+              flashAmountLoanRaw: candFlashRaw,
+              estimatedColOut18: postQuoteEstColOut18,
+              vaultRate18: ctx.vaultRate18,
+              effectiveAnchorCr: ctx.effectiveAnchorCr,
+              targetExitCrRatioPct: cfg.targetExitCrRatioPct,
+              currentBorrowApyPct: ctx.borrowApy * 100,
+              morphoTotalSupplyLoanRaw: ctx.totalSupplyRaw !== null && ctx.totalSupplyRaw > 0n ? ctx.totalSupplyRaw : null,
+              morphoTotalBorrowLoanRaw: ctx.totalBorrowRaw,
+              gasCostUsd: estGasUsd,
+              loanTokenPriceUsd,
+              hedgeEnabled: this.hedgeActiveForCurrentConfig(),
+              hedgeRatio: cfg.hedgeRatio,
+              strcFundingAnnualizedPct: resolveStrcFundingAnnualizedPct(),
+              maxBribeUsd,
+            });
+            if (postQuoteEv.netEvUsd < postQuoteEv.minNetEvUsd) {
+              this.lastError = `实盘路由报价与缩量落地后复核净期望收益 $${postQuoteEv.netEvUsd.toFixed(2)} 低于门槛 $${postQuoteEv.minNetEvUsd.toFixed(2)}（交易后借款利率 ${postQuoteEv.postBorrowApyPct.toFixed(2)}%）`;
+              throw new ContractError(409, 'sizing_rejected', this.lastError);
+            }
           }
         }
 
@@ -7177,8 +7314,6 @@ export class ApyxFlashLoopEngine {
         const cfg = this.configState.config;
         const configRevAtStart = params.expectedConfigRevision ?? this.configState.revision;
         const deLoopWalletEpoch = this.walletEpoch;
-        const marketMeta = this.activeMarketMeta();
-        const loanDec = marketMeta.loanDecimals;
         const isUrgent = params.urgent !== false;
         const isEmergency = params.emergencyFee === true;
         const isManual = params.manual === true;
@@ -7202,7 +7337,6 @@ export class ApyxFlashLoopEngine {
         if (pos && pos.status === 'closed') throw new ContractError(409, 'already_closed', '该持仓已平仓结清');
         const oc = this.onchainStatus;
         const ps = oc?.positionState ?? null;
-        const vs = oc?.vaultState ?? null;
         if (!pos && this.wallet && !ps && params.allowedMode === 'observe') {
           throw new ContractError(409, 'onchain_state_unknown', '尚未读到金库链上仓位，无法确认无链上抵押，拒绝以观察模式执行平仓');
         }
@@ -7215,15 +7349,28 @@ export class ApyxFlashLoopEngine {
         if (effectiveMode === 'live' && params.allowedMode === 'observe') {
           throw new ContractError(409, 'wallet_mismatch', '检测到实盘仓位或链上抵押，拒绝以观察模式执行平仓，请刷新页面按实盘二次确认');
         }
-        const livePs = effectiveMode === 'live' ? ps : null;
+        const marketMeta = this.activeMarketMeta(effectiveMode);
+        const loanDec = marketMeta.loanDecimals;
+        const marketOc = oc && this.wallet && lower(flashLoopMarketId(this.wallet)) === marketMeta.marketIdLower ? oc : null;
+        const vs = marketOc?.vaultState ?? null;
+        const livePs = effectiveMode === 'live' ? (marketOc?.positionState ?? null) : null;
         if (this.reduceRiskBlockingTxs(effectiveMode, this.vaultAddress(), this.operatorAddress()).length > 0) {
           throw new ContractError(409, 'tx_pending', '已有在途循环贷链上交易尚未结清');
         }
 
-        const activeInMode = this.store.listActivePositions(effectiveMode).filter(p => effectiveMode !== 'live'
-          || this.positionBelongsToMarket(p, this.vaultAddress() ?? '', marketMeta.marketIdLower));
-        if (pos && effectiveMode === 'live' && !activeInMode.some(p => p.id === pos.id)) {
-          throw new ContractError(409, 'wallet_mismatch', '指定持仓不属于当前金库与 Morpho 市场');
+        const activeInMode = this.store.listActivePositions(effectiveMode).filter(p => (
+          effectiveMode === 'live'
+            ? this.positionBelongsToMarket(p, this.vaultAddress() ?? '', marketMeta.marketIdLower)
+            : this.resolvePositionMarketIdLower(p) === marketMeta.marketIdLower
+        ));
+        if (pos && !activeInMode.some(p => p.id === pos.id)) {
+          throw new ContractError(
+            409,
+            'wallet_mismatch',
+            effectiveMode === 'live'
+              ? '指定持仓不属于当前金库与 Morpho 市场'
+              : `指定观察持仓不属于当前配置市场（${marketMeta.marketKey}）`,
+          );
         }
         const activeWithCollateral = activeInMode.filter(p => BigInt(p.collateralApyRaw) > BigInt(p.closedCollateralApyRaw));
         const multiTargets = activeWithCollateral.length > 0 ? activeWithCollateral : activeInMode;
@@ -7293,7 +7440,7 @@ export class ApyxFlashLoopEngine {
         const vr18 = oc?.vaultRate18 && BigInt(oc.vaultRate18) > 0n
           ? BigInt(oc.vaultRate18)
           : (snapForPools.protocol.apyVaultRate ? BigInt(Math.round(snapForPools.protocol.apyVaultRate * 1e8)) * 10n ** 10n : 0n);
-        const localPools = oc?.inlineLocalPools ?? (vr18 > 0n ? buildLocalCurvePoolBundle(snapForPools, vr18, marketMeta.marketKey) : null);
+        const localPools = marketOc?.inlineLocalPools ?? (vr18 > 0n ? buildLocalCurvePoolBundle(snapForPools, vr18, marketMeta.marketKey) : null);
 
         const route = await quoteBestFlashLoopRoute({
           direction: 'close',
@@ -7303,10 +7450,10 @@ export class ApyxFlashLoopEngine {
           operatorAddress: opAddr,
           maxSlippageBps: effectiveSlippageBps,
           routerPreference: params.routerPreference,
-          allowParaswap: effectiveMode === 'live' ? oc?.paraswapAllowed === true : (oc?.paraswapAllowed ?? true),
-          allowPendle: effectiveMode === 'live' ? oc?.pendleAllowed === true : (oc?.pendleAllowed ?? true),
-          allowCurveNg: effectiveMode === 'live' ? oc?.curveNgAllowed === true : (oc?.curveNgAllowed ?? false),
-          allowAdapter: effectiveMode === 'live' ? oc?.adapterAllowed === true : (oc?.adapterAllowed ?? false),
+          allowParaswap: effectiveMode === 'live' ? marketOc?.paraswapAllowed === true : (marketOc?.paraswapAllowed ?? true),
+          allowPendle: effectiveMode === 'live' ? marketOc?.pendleAllowed === true : (marketOc?.pendleAllowed ?? true),
+          allowCurveNg: effectiveMode === 'live' ? marketOc?.curveNgAllowed === true : (marketOc?.curveNgAllowed ?? false),
+          allowAdapter: effectiveMode === 'live' ? marketOc?.adapterAllowed === true : (marketOc?.adapterAllowed ?? false),
           adapterAddress: this.wallet?.adapterAddress ?? null,
           localPools: localPools ?? undefined,
           directQuote: this.directQuote,
@@ -7630,7 +7777,7 @@ export class ApyxFlashLoopEngine {
           minUsdcOutRaw: selected.minOutRaw.toString(),
           routerMode: selected.routerMode,
           routerAddress: selectedRouterAddress,
-          enableBinanceHedge: this.hedgeActiveForCurrentConfig(),
+          enableBinanceHedge: this.hedgeActiveForCurrentConfig(effectiveMode),
           marketId: marketMeta.marketIdLower,
           loanDecimals: loanDec,
           ...(cfg.submitMode === 'bundle' ? { bundleEndBlock: targetBlock + bundleSpan - 1 } : {}),
@@ -7777,7 +7924,7 @@ export class ApyxFlashLoopEngine {
         if (!vs || !ps || vs.paused || ps.debt <= 0n || ps.loanBalance <= 0n) return null;
 
         const cfg = this.configState.config;
-        const marketMeta = this.activeMarketMeta();
+        const marketMeta = this.activeMarketMeta('live');
         const liveRpc = this.createExecutionRpc(liveWallet, params.signal);
         const staticTipWei = BigInt(Math.round(cfg.priorityFeeGwei * 1e9));
 
@@ -9271,7 +9418,7 @@ export class ApyxFlashLoopEngine {
     const feeEth = gasUsedBig !== null && effGasBig !== null
       ? scaleBigInt(gasUsedBig * effGasBig, 18, 6)
       : fresh.feeEth;
-    const marketMeta = this.activeMarketMeta();
+    const marketMeta = this.activeMarketMeta('live');
     const txVault = fresh.walletAddress ? lower(fresh.walletAddress) : lower(vaultAddr);
     let alertText: string | null = null;
 
@@ -9879,7 +10026,7 @@ export class ApyxFlashLoopEngine {
       if (latest.kind === 'deloop' || latest.kind === 'operator_repay') {
         const vault = latest.walletAddress ?? this.vaultAddress() ?? '';
         const ctx = latest.contextJson ? JSON.parse(latest.contextJson) as Partial<DeLoopTxContext> : null;
-        const market = ctx?.marketId ?? this.activeMarketMeta().marketIdLower;
+        const market = ctx?.marketId ?? this.activeMarketMeta('live').marketIdLower;
         const targetIds = new Set(ctx?.targetPositionIds ?? []);
         if (latest.positionId) targetIds.add(latest.positionId);
         const snapshot = this.store.getMeta(`${latest.kind === 'deloop' ? 'deloop' : 'repay'}_applied:${latest.id}`);
@@ -9935,7 +10082,7 @@ export class ApyxFlashLoopEngine {
           }
         }
         const market = latest.contextJson ? (JSON.parse(latest.contextJson) as Partial<DeLoopTxContext>).marketId : null;
-        const txMarket = market ?? this.activeMarketMeta().marketIdLower;
+        const txMarket = market ?? this.activeMarketMeta('live').marketIdLower;
         if (snapshots && snapshots.length > 0) {
           for (const snap of snapshots) {
             const pos = this.store.getPosition(snap.positionId);
@@ -9958,7 +10105,7 @@ export class ApyxFlashLoopEngine {
         } else {
           // A signed cap is not a prior position snapshot. Keep the last ledger and its hedge until the missing allocation is reconciled.
           const ctx = latest.contextJson ? JSON.parse(latest.contextJson) as Partial<DeLoopTxContext> : null;
-          const market = ctx?.marketId ?? this.activeMarketMeta().marketIdLower;
+          const market = ctx?.marketId ?? this.activeMarketMeta('live').marketIdLower;
           const vault = latest.walletAddress ?? this.vaultAddress() ?? '';
           const ids = new Set(ctx?.targetPositionIds ?? []);
           if (latest.positionId) ids.add(latest.positionId);
@@ -9984,7 +10131,7 @@ export class ApyxFlashLoopEngine {
           }
         }
         const market = latest.contextJson ? (JSON.parse(latest.contextJson) as Partial<OperatorRepayTxContext>).marketId : null;
-        const txMarket = market ?? this.activeMarketMeta().marketIdLower;
+        const txMarket = market ?? this.activeMarketMeta('live').marketIdLower;
         if (snapshots && snapshots.length > 0) {
           for (const snap of snapshots) {
             const pos = this.store.getPosition(snap.positionId);
@@ -10089,7 +10236,7 @@ export class ApyxFlashLoopEngine {
     // 1) L054：链上读节点滞后于 open 交易确认块号（tx.blockNumber > oc.blockNumber，覆盖 tip_confirmed 与刚晋升 finalized），绝不能用旧块 B-1 的零抵押误判块 B 新仓被强平；
     // 2) 处于链尖重组孤立或探测失败的 tip_confirmed open 交易，其抵押消失由 runReconcileTipConfirmedFinality 专项处置。
     const tipTxs = this.store.listTipConfirmedTxs('live', vaultAddr, opAddr);
-    const activeMarket = this.activeMarketMeta().marketIdLower;
+    const activeMarket = this.activeMarketMeta('live').marketIdLower;
     // 同一市场只提供聚合抵押量。变更中的撤押回执到齐前，余额下降不能归为外部强平。
     if (tipTxs.some(tx => {
       if (tx.kind !== 'deloop' || !(unverifiedTip(tx) || this.tipProbeFailedTxIds.has(tx.id) || this.tipOrphanedTxIds.has(tx.id))) return false;
@@ -10374,7 +10521,7 @@ export class ApyxFlashLoopEngine {
     if (tx.kind !== 'open' && tx.kind !== 'operator_repay' && tx.kind !== 'deloop') return null;
     const ctx = tx.contextJson ? JSON.parse(tx.contextJson) as Partial<OpenTxContext> : null;
     return decodeLoopSettlement(receipt, tx.kind, tx.walletAddress ?? this.vaultAddress() ?? '',
-      tx.operatorAddress ?? this.operatorAddress() ?? '', ctx?.marketId ?? this.activeMarketMeta().marketIdLower, ctx?.routerAddress, ctx?.flashAmountUsdcRaw);
+      tx.operatorAddress ?? this.operatorAddress() ?? '', ctx?.marketId ?? this.activeMarketMeta('live').marketIdLower, ctx?.routerAddress, ctx?.flashAmountUsdcRaw);
   }
 
   private async handleConfirmedTx(
@@ -10410,7 +10557,7 @@ export class ApyxFlashLoopEngine {
 
     if (tx.kind === 'open') {
       const ctx = tx.contextJson ? JSON.parse(tx.contextJson) as OpenTxContext : null;
-      const marketMeta = this.activeMarketMeta();
+      const marketMeta = this.activeMarketMeta('live');
       const marketIdLower = ctx?.marketId ?? marketMeta.marketIdLower;
       const loanDec = ctx?.loanDecimals ?? marketMeta.loanDecimals;
       if (settlement?.kind !== 'open') return;
@@ -10419,7 +10566,7 @@ export class ApyxFlashLoopEngine {
       const debtNum = scaleBigInt(debtDelta, loanDec, 2);
       const colNum = scaleBigInt(colDelta, APYX_DECIMALS.apyUsd, 6);
       const entryPriceUsdc = colNum > 0 ? Math.round(((equityNum + debtNum) / colNum) * 1e6) / 1e6 : 0;
-      const enableHedge = ctx ? ctx.enableBinanceHedge : this.hedgeActiveForCurrentConfig();
+      const enableHedge = ctx ? ctx.enableBinanceHedge : this.hedgeActiveForCurrentConfig('live');
       const posBinanceAccountKey = ctx?.binanceAccountKey ?? (enableHedge ? hedgeAccountKey(this.binanceBinding) : null);
       const onchainVaultRate18 = this.onchainStatus?.vaultRate18 && BigInt(this.onchainStatus.vaultRate18) > 0n
         ? this.onchainStatus.vaultRate18
@@ -10551,7 +10698,7 @@ export class ApyxFlashLoopEngine {
         });
         return;
       }
-      const marketMeta = this.activeMarketMeta();
+      const marketMeta = this.activeMarketMeta('live');
       const marketIdLower = ctx?.marketId ?? marketMeta.marketIdLower;
       const loanDec = ctx?.loanDecimals ?? marketMeta.loanDecimals;
       if (settlement?.kind !== 'operator_repay') return;
@@ -10626,7 +10773,7 @@ export class ApyxFlashLoopEngine {
 
     if (tx.kind === 'deloop') {
       const ctx = tx.contextJson ? JSON.parse(tx.contextJson) as DeLoopTxContext : null;
-      const marketMeta = this.activeMarketMeta();
+      const marketMeta = this.activeMarketMeta('live');
       const marketIdLower = ctx?.marketId ?? marketMeta.marketIdLower;
       const loanDec = ctx?.loanDecimals ?? marketMeta.loanDecimals;
       if (settlement?.kind !== 'deloop') return;
@@ -10842,7 +10989,7 @@ export class ApyxFlashLoopEngine {
       closed = allocation.previousClosed;
     }
     const repaid = BigInt(pos.repaidDebtUsdcRaw);
-    return repaidBySales > repaid ? null : scaleBigInt(proceeds - repaid, this.activeMarketMeta().loanDecimals, 8);
+    return repaidBySales > repaid ? null : scaleBigInt(proceeds - repaid, this.activeMarketMeta(pos.mode).loanDecimals, 8);
   }
 
   private hasCompleteHedgeFills(pos: FlashLoopPositionRecord): boolean {
@@ -10895,8 +11042,10 @@ export class ApyxFlashLoopEngine {
   }
 
   private sumObserveDebt6(): bigint {
+    const targetMarketId = this.activeMarketMeta('observe').marketIdLower;
     let total = 0n;
     for (const p of this.store.listActivePositions('observe')) {
+      if (this.resolvePositionMarketIdLower(p) !== targetMarketId) continue;
       const rem = BigInt(p.debtUsdcRaw) - BigInt(p.repaidDebtUsdcRaw);
       if (rem > 0n) total += rem;
     }
@@ -10904,8 +11053,10 @@ export class ApyxFlashLoopEngine {
   }
 
   private sumObserveCol18(): bigint {
+    const targetMarketId = this.activeMarketMeta('observe').marketIdLower;
     let total = 0n;
     for (const p of this.store.listActivePositions('observe')) {
+      if (this.resolvePositionMarketIdLower(p) !== targetMarketId) continue;
       const rem = BigInt(p.collateralApyRaw) - BigInt(p.closedCollateralApyRaw);
       if (rem > 0n) total += rem;
     }
@@ -10994,7 +11145,7 @@ export class ApyxFlashLoopEngine {
         throw new ContractError(409, 'mode_conflict', '请先停止当前循环贷会话再切换观察/实盘模式');
       }
 
-      const useHedge = this.hedgeActiveForCurrentConfig();
+      const useHedge = this.hedgeActiveForCurrentConfig(input.mode);
       const l205AccKey = input.mode === 'live' && useHedge && this.binanceBinding
         ? hedgeAccountKey(this.binanceBinding)
         : null;
@@ -11029,6 +11180,10 @@ export class ApyxFlashLoopEngine {
           const vaultAddr = flashLoopVaultAddress(liveWallet);
           if (!input.confirmWallet || lower(input.confirmWallet.trim()) !== vaultAddr) {
             throw new ContractError(409, 'wallet_mismatch', '二次确认的循环贷金库地址与当前服务端地址不一致');
+          }
+          const marketMismatch = this.checkLiveMarketConfigMismatch();
+          if (marketMismatch) {
+            throw new ContractError(409, 'live_not_ready', marketMismatch);
           }
           if (useHedge) {
             if (!this.hedger.configured() || !this.binanceBinding) {
@@ -11106,9 +11261,10 @@ export class ApyxFlashLoopEngine {
         this.onWakeFeed?.();
         const startedCfg = this.configState.config;
         const startedLadderLabel = `折价阶梯 ${startedCfg.discountLadder.length} 档（>=${startedCfg.discountLadder[0]!.minDiscountPct}%，最高 LTV ${Math.max(...startedCfg.discountLadder.map(r => r.targetSafeLtvPct))}%）`;
+        const startedMarketMeta = this.activeMarketMeta(input.mode);
         this.onAlert?.(
           'apyx-progress',
-          `【Apyx 循环贷已启动】模式：${input.mode === 'live' ? '实盘' : '观察'}，市场 ${this.activeMarketMeta().marketKey}，${startedLadderLabel}，单笔自有 ${startedCfg.equityPerTradeUsdc} ${this.activeMarketMeta().loanSymbol}，提交通道 ${startedCfg.submitMode}`,
+          `【Apyx 循环贷已启动】模式：${input.mode === 'live' ? '实盘' : '观察'}，市场 ${startedMarketMeta.marketKey}，${startedLadderLabel}，单笔自有 ${startedCfg.equityPerTradeUsdc} ${startedMarketMeta.loanSymbol}，提交通道 ${startedCfg.submitMode}`,
         );
         return { referenceId: this.sessionId, value: this.stateView() };
       } finally {
@@ -11315,8 +11471,12 @@ export class ApyxFlashLoopEngine {
         if (confirmedMode === 'live' && (!vaultAddr || confirmNorm !== vaultAddr)) {
           throw new ContractError(409, 'wallet_mismatch', '确认的金库地址与当前循环贷金库不一致');
         }
-        const matches = (p: FlashLoopPositionRecord): boolean => p.mode === confirmedMode && (p.mode === 'observe'
-          || (!!vaultAddr && this.positionBelongsToMarket(p, vaultAddr, this.activeMarketMeta().marketIdLower)));
+        const targetMarketId = this.activeMarketMeta(confirmedMode).marketIdLower;
+        const matches = (p: FlashLoopPositionRecord): boolean => p.mode === confirmedMode && (
+          p.mode === 'observe'
+            ? this.resolvePositionMarketIdLower(p) === targetMarketId
+            : (!!vaultAddr && this.positionBelongsToMarket(p, vaultAddr, targetMarketId))
+        );
         if (selected && !matches(selected)) throw new ContractError(409, 'wallet_mismatch', '指定持仓与已确认的模式、金库或市场不一致');
         const candidates = selected ? [selected] : this.store.listActivePositions(confirmedMode).filter(p => matches(p)
           && p.status !== 'hedging' && cmp(p.hedgeQty, p.unwoundHedgeQty) > 0
@@ -11468,7 +11628,7 @@ export class ApyxFlashLoopEngine {
             throw new ContractError(409, 'hedge_remaining', '该仓仍有链上抵押或借款份额，请先处理链上仓位再归档');
           }
           if (!isZero(net)) {
-            if (!snapshot || !note || !this.wallet || !this.positionBelongsToMarket(pos, this.vaultAddress()!, this.activeMarketMeta().marketIdLower)
+            if (!snapshot || !note || !this.wallet || !this.positionBelongsToMarket(pos, this.vaultAddress()!, this.activeMarketMeta('live').marketIdLower)
               || cmp(net, '0') < 0 || pos.hedgeQty !== before?.hedgeQty || pos.unwoundHedgeQty !== before.unwoundHedgeQty
               || pos.binanceAccountKey !== before.binanceAccountKey || this.hedger.accountIssue(pos)) {
               throw new ContractError(409, 'hedge_remaining', `账面净空 ${net} STRC，须填写核对备注并核实原账户已全平`);
@@ -11827,8 +11987,9 @@ export class ApyxFlashLoopEngine {
     const marketMeta = ctx.marketMeta;
     const loanDec = marketMeta.loanDecimals;
     const oc = this.onchainStatus;
-    const ps = oc?.positionState ?? null;
-    const vs = oc?.vaultState ?? null;
+    const marketOc = oc && this.wallet && lower(flashLoopMarketId(this.wallet)) === marketMeta.marketIdLower ? oc : null;
+    const ps = marketOc?.positionState ?? null;
+    const vs = marketOc?.vaultState ?? null;
 
     const toLoanRaw = (amount: number): bigint => {
       const u6 = BigInt(Math.max(0, Math.round(amount * 1e6)));
@@ -11873,11 +12034,11 @@ export class ApyxFlashLoopEngine {
             spotApyPriceUsdc: ctx.apySpotBuyPrice,
             targetSafeLtvBps: previewPolicy.effectiveTargetSafeLtvBps,
             vaultMaxLtvBps,
-            vaultCurrentDebtUsdc6: ps ? ps.debt : this.sumObserveDebt6(),
+            vaultCurrentDebtUsdc6: this.mode === 'live' && ps ? ps.debt : this.sumObserveDebt6(),
             vaultMaxTotalDebtUsdc6: previewPolicy.rungMaxTotalDebtRaw ?? vaultMaxDebt6,
             morphoAvailableUsdc6: ctx.availableUsdc6,
             morphoLiquidityBufferPct: cfg.morphoLiquidityBufferPct,
-            vaultCurrentCollateralApy18: ps ? ps.collateral : this.sumObserveCol18(),
+            vaultCurrentCollateralApy18: this.mode === 'live' && ps ? ps.collateral : this.sumObserveCol18(),
             lltvBps: marketMeta.lltvBps,
             loanDecimals: loanDec,
             ...(ctx.morphoSingletonLoanBalanceRaw !== null ? { morphoSingletonLoanBalanceRaw: ctx.morphoSingletonLoanBalanceRaw } : {}),
@@ -11912,7 +12073,7 @@ export class ApyxFlashLoopEngine {
     const rpc = this.createExecutionRpc(this.wallet, reqSignal);
     const baseFeeWei = oc ? BigInt(oc.baseFeePerGasWei) : (this.lastBlockHead?.baseFeePerGasWei ?? 0n);
     const priorityFeeWei = BigInt(Math.round(cfg.priorityFeeGwei * 1e9));
-    const localPools = oc?.inlineLocalPools ?? (ctx.vaultRate18 ? buildLocalCurvePoolBundle(snap, ctx.vaultRate18, marketMeta.marketKey) : null);
+    const localPools = marketOc?.inlineLocalPools ?? (ctx.vaultRate18 ? buildLocalCurvePoolBundle(snap, ctx.vaultRate18, marketMeta.marketKey) : null);
 
     const route = await quoteBestFlashLoopRoute({
       direction,
@@ -11922,10 +12083,10 @@ export class ApyxFlashLoopEngine {
       operatorAddress: this.operatorAddress() ?? PREVIEW_DUMMY_OPERATOR,
       maxSlippageBps: cfg.maxSlippageBps,
       routerPreference,
-      allowParaswap: oc?.paraswapAllowed ?? true,
-      allowPendle: oc?.pendleAllowed ?? true,
-      allowCurveNg: oc?.curveNgAllowed ?? false,
-      allowAdapter: oc?.adapterAllowed ?? false,
+      allowParaswap: marketOc?.paraswapAllowed ?? true,
+      allowPendle: marketOc?.pendleAllowed ?? true,
+      allowCurveNg: marketOc?.curveNgAllowed ?? false,
+      allowAdapter: marketOc?.adapterAllowed ?? false,
       adapterAddress: this.wallet?.adapterAddress ?? null,
       localPools: localPools ?? undefined,
       includeDirectBenchmark: true,
@@ -12232,6 +12393,8 @@ export class ApyxFlashLoopEngine {
       marketLltv: live.vaultState?.lltv ?? BigInt(boundMarket.lltvBps) * 10n ** 14n,
       loanDecimals: boundMarket.loanDecimals,
       loanSymbol: boundMarket.loanSymbol,
+      loanToken: boundMarket.loanToken,
+      adapterAddress: wallet.adapterAddress ?? null,
     });
     const recovery = isFlashLoopRecoveryAction({
       action: reply.action,
@@ -12460,13 +12623,15 @@ export class ApyxFlashLoopEngine {
   private computeLiveBlockers(): string[] {
     const blockers: string[] = [];
     const cfg = this.configState.config;
-    const marketMeta = this.activeMarketMeta();
+    const marketMeta = this.activeMarketMeta('live');
     const loanDec = marketMeta.loanDecimals;
     if (!this.bootRecovered) blockers.push(this.bootRecoveryError ?? '冷启动恢复尚未完成');
     if (!this.wallet) blockers.push('尚未绑定通用循环贷金库（可在下方一键部署，或导入 profile.json 绑定）');
     if (this.walletError) blockers.push(this.walletError);
+    const marketMismatch = this.checkLiveMarketConfigMismatch();
+    if (marketMismatch) blockers.push(marketMismatch);
 
-    if (this.hedgeActiveForCurrentConfig()) {
+    if (this.hedgeActiveForCurrentConfig('live')) {
       if (!this.hedger.configured()) blockers.push('已启用 Binance 对冲，但未配置 oil 的 Binance 执行账户');
       if (this.l205BlockedReason) blockers.push(this.l205BlockedReason);
       else if (!this.l205Coordinator && this.peerBusySymbols?.().has(APYX_HEDGE_SYMBOL)) {
@@ -12492,7 +12657,7 @@ export class ApyxFlashLoopEngine {
     }
 
     const snap = this.getMonitorSnapshot();
-    const ctx = this.deriveMarketContext(snap);
+    const ctx = this.deriveMarketContext(snap, undefined, 'live');
 
     if (this.wallet) {
       const oc = this.onchainStatus;
@@ -12717,7 +12882,7 @@ export class ApyxFlashLoopEngine {
       await this.reconcileOnchainPositionConservation(signal);
       await this.runHealthFactorKeeper(signal);
     }
-    if (this.hedgeActiveForCurrentConfig()) {
+    if (this.hedgeActiveForCurrentConfig('live')) {
       await this.refreshL205Status(signal, false);
     }
     if (this.pendingAutoResume && !this.draining && !this.closed && !signal.aborted) {
@@ -12794,7 +12959,7 @@ export class ApyxFlashLoopEngine {
       }
 
       const cfg = this.configState.config;
-      const useHedge = this.hedgeActiveForCurrentConfig();
+      const useHedge = this.hedgeActiveForCurrentConfig(intent.mode);
       const l205AccKey = intent.mode === 'live' && useHedge && this.binanceBinding
         ? hedgeAccountKey(this.binanceBinding)
         : null;
@@ -12843,6 +13008,11 @@ export class ApyxFlashLoopEngine {
             }
             if (!this.walletFingerprintMatches(intent.walletFingerprint)) {
               failDeterministic('循环贷金库或 Operator 身份已变更，已拒绝自动恢复实盘');
+              return;
+            }
+            const liveMarketMismatch = this.checkLiveMarketConfigMismatch();
+            if (liveMarketMismatch) {
+              failDeterministic(liveMarketMismatch);
               return;
             }
 
@@ -12922,7 +13092,7 @@ export class ApyxFlashLoopEngine {
             }
             if (oc.vaultState) {
               if (!oc.marketMatches) {
-                failDeterministic(`循环贷金库链上 Morpho 市场参数与 ${this.activeMarketMeta().marketKey} 预期不一致`);
+                failDeterministic(`循环贷金库链上 Morpho 市场参数与 ${this.activeMarketMeta('live').marketKey} 预期不一致`);
                 return;
               }
               if (!oc.operatorMatches) {
@@ -12977,7 +13147,7 @@ export class ApyxFlashLoopEngine {
               return;
             }
 
-            const marketMeta = this.activeMarketMeta();
+            const marketMeta = this.activeMarketMeta('live');
             const loanDec = marketMeta.loanDecimals;
             if (intent.desiredStatus === 'running' && !hasActiveLivePos) {
               const eth = scaleBigInt(BigInt(oc.operatorEthWei), 18, 6);
@@ -12991,7 +13161,7 @@ export class ApyxFlashLoopEngine {
                 return;
               }
               const snap = this.getMonitorSnapshot();
-              const ctx = this.deriveMarketContext(snap);
+              const ctx = this.deriveMarketContext(snap, undefined, 'live');
               const minCappedCr = cfg.minCappedCr ?? DEFAULT_FLASH_LOOP_CONFIG.minCappedCr;
               if (marketMeta.requiresStrcHedge && (ctx.cappedCr === null || ctx.cappedCr < minCappedCr || ctx.cappedCr > 1.05)) {
                 deferTransient('Chainlink Capped CR 当前无效或超界，稍后重试恢复');

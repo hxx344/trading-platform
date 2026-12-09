@@ -2150,3 +2150,223 @@ test('P1 回归：2 确认入桶的碎单晋升终局后整桶合仓并对冲，
     try { rmSync(dir, { recursive: true, force: true, maxRetries: 6, retryDelay: 40 }); } catch { /* Windows SQLite lock release */ }
   }
 });
+
+test('F05 + F14 回归：临期接力与到期尾巴同槽位不虚扣 1.0x maxTotalUsdc，且挂单途中 Operator 私钥变 null 立即中止签名/发单', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'apyx-kyber-f05-f14-'));
+  try {
+    const store = new ApyxExecStore(join(dir, APYX_EXEC_DB_FILE));
+    const nowRef = { ms: 1_800_000_000_000 };
+    const nowSec = Math.floor(nowRef.ms / 1000);
+    const fakeBin = makeFakeBinance(() => nowRef.ms);
+    const hedger = new ApyxStrcHedger({
+      store,
+      binance: fakeBin.connector,
+      binanceBinding: BINANCE_BINDING,
+      now: () => nowRef.ms,
+      sleep: async () => {},
+      log: () => {},
+    });
+    const FOREIGN_VAULT = '0x7777777777777777777777777777777777777777';
+
+    const mkOrder = (orderHash: string, expiredAt: number, overrides: Partial<ApyxKyberOrderRecord> = {}): ApyxKyberOrderRecord => ({
+      orderHash,
+      binanceAccountKey: hedgeAccountKey(BINANCE_BINDING),
+      mode: 'live',
+      walletMode: 'vault',
+      vaultAddress: VAULT_ADDR,
+      operatorAddress: OP_ADDR,
+      baseAsset: 'apxUSD',
+      side: 'buy',
+      tierIndex: 0,
+      positionId: null,
+      owner: VAULT_ADDR,
+      makerAsset: APYX_CONTRACTS.usdc,
+      takerAsset: APYX_CONTRACTS.apxUsd,
+      makingAmountRaw: '1000000000',
+      takingAmountRaw: '1100000000000000000000',
+      filledMakingRaw: '0',
+      filledTakingRaw: '0',
+      accountedTakingRaw: '0',
+      feeBps: 10,
+      feeConfig: '0',
+      salt: orderHash.slice(2, 10),
+      predicateHex: '0x',
+      orderJson: '{}',
+      limitPriceUsd: 0.91,
+      anchorCrAtCreate: 0.99,
+      entryVaultRate: null,
+      discountPct: 8,
+      expiredAt,
+      protocolNonce: '0',
+      status: 'open',
+      createdAt: nowRef.ms - 60_000,
+      updatedAt: nowRef.ms - 60_000,
+      cancelRequestedAt: null,
+      error: null,
+      ...overrides,
+    });
+
+    // 1) computeKyberCommittedUsdc：同槽位 (apxUSD, 0) 内「自然到期尾巴 + 临期旧单 + 新接力单」共享 1.0x 档位预算，并过滤异钱包碎单与挂单
+    const tailOrd = mkOrder('0x' + 'a1'.repeat(32), nowSec - 25);
+    const nearExpOrd = mkOrder('0x' + 'a2'.repeat(32), nowSec + 45);
+    const relayOrd = mkOrder('0x' + 'a3'.repeat(32), nowSec + 280);
+    const foreignOrd = mkOrder('0x' + 'f1'.repeat(32), nowSec + 280, { vaultAddress: FOREIGN_VAULT, owner: FOREIGN_VAULT });
+    const committedNormal = computeKyberCommittedUsdc(
+      [tailOrd, nearExpOrd, relayOrd, foreignOrd],
+      [
+        { baseAsset: 'apxUSD', walletAddress: FOREIGN_VAULT, accumulatedQtyRaw: '0', accumulatedUsdcRaw: '500000000', accumulatedFeeRaw: '0', updatedAt: nowRef.ms },
+        { baseAsset: 'apxUSD', walletAddress: VAULT_ADDR, accumulatedQtyRaw: '0', accumulatedUsdcRaw: '0', accumulatedFeeRaw: '0', updatedAt: nowRef.ms },
+      ],
+      nowSec,
+      { scope: { mode: 'live', walletMode: 'vault', tradingAddress: VAULT_ADDR }, refreshLeadSec: 90 },
+    );
+    assert.equal(committedNormal.effectiveUsdc, 1000, '同槽位自然到期尾巴+临期旧单+新接力单须共享 1000 USDC 有效预算，且过滤异钱包订单与碎单');
+    assert.equal(committedNormal.liveGrossUsdc, 2000, '毛敞口须汇总当前钱包未到期的临期单与新接力单');
+    assert.equal(committedNormal.slotEffectiveUsdc.get('apxUSD:0'), 1000);
+
+    // 若同槽位异常出现 >1 笔均未进入 refreshLeadSec 且非 canceling 的存活单，保守累加不掩盖重单
+    const dupFreshOrd = mkOrder('0x' + 'a4'.repeat(32), nowSec + 260);
+    const committedDup = computeKyberCommittedUsdc(
+      [tailOrd, nearExpOrd, relayOrd, dupFreshOrd],
+      [],
+      nowSec,
+      { scope: { mode: 'live', walletMode: 'vault', tradingAddress: VAULT_ADDR }, refreshLeadSec: 90 },
+    );
+    assert.equal(committedDup.effectiveUsdc, 2000, '同槽位出现异常双非临期活单时须保守累加');
+
+    // 2) syncBuyLadder：maxTotalUsdc 恰好等于单档 1000 USDC 时，存在同槽位自然到期尾巴 + 临期 open 单仍可正常挂出接力单
+    store.insertKyberOrder(tailOrd);
+    store.insertKyberOrder(nearExpOrd);
+    store.insertKyberOrder(foreignOrd);
+    // 写入异钱包大额碎单桶（600 USDC > maxUnhedgedDustUsd=150），验证当前金库挂单不受异钱包碎单桶误伤
+    store.accumulateKyberDustAndMaybeOpenPosition({
+      orderHash: foreignOrd.orderHash,
+      txHash: '0x' + 'f2'.repeat(32),
+      logIndex: 0,
+      makingAmountRaw: '600000000',
+      takingAmountRaw: '660000000000000000000',
+      feeAmountRaw: '600000',
+      blockNumber: 20_000_050,
+      blockHash: blockHashFor(20_000_050),
+      confirmations: 2,
+      updatedAt: nowRef.ms,
+    });
+
+    const fakeKyber = makeFakeKyberClient(0n);
+    const vaultState = makeVaultState(3, '0');
+    const walletState = makeWalletState();
+    let keyGetterHook: (() => string | null) = () => OP_PK;
+
+    const host: KyberEngineHost = {
+      store,
+      hedger,
+      kyber: fakeKyber.client,
+      now: () => nowRef.ms,
+      provisionalConfirmations: 2,
+      log: () => {},
+      getMode: () => 'live',
+      getVaultAddress: () => VAULT_ADDR,
+      getOperatorAddress: () => OP_ADDR,
+      getOperatorPrivateKey: () => keyGetterHook(),
+      getVaultDomain: () => ({ domainName: 'VaultCore', domainVersion: '1' }),
+      getBinanceAccountKey: () => hedgeAccountKey(BINANCE_BINDING),
+      getOnchainWallet: () => walletState,
+      getOnchainVault: () => vaultState,
+      createRpc: () => null,
+      executeVaultOperatorTx: async () => ({ tx: null, broadcastOutcome: 'sent' }),
+      triggerHalt: async () => {},
+      getCowActiveBuyUsdc: () => 0,
+      isQuoteContextValid: () => true,
+    };
+
+    const cfg: ApyxExecConfig = {
+      ...DEFAULT_APYX_EXEC_CONFIG,
+      kyberEnabled: true,
+      kyberSharePct: 100,
+      maxTotalUsdc: 1000,
+      refreshLeadSec: 90,
+      orderTtlSec: 300,
+      tiers: [{ discountPct: 8, amountUsdc: 1000, enabled: true }],
+    };
+    const anchor: ConservativeAnchorResult = {
+      ok: true,
+      anchorCr: 0.99,
+      cappedCr: 0.99,
+      liveEstimatedCr: 0.99,
+      strcAdjusted: false,
+      reason: null,
+    };
+    const channel = new ApyxKyberChannel();
+    await channel.syncBuyLadder(host, {
+      anchor,
+      snap: makeMockSnap(1.08),
+      strcLivePrice: 100,
+      cfg,
+      effectiveHedgeRatio: 0.75,
+      strcRules: STRC_RULES,
+      signal: new AbortController().signal,
+    });
+    assert.equal(fakeKyber.posted.length, 1, '同槽位临期单+自然到期尾巴不得虚扣 1.0x maxTotalUsdc 阻断接力新单');
+
+    // 3) F14：挂单 await 途中 Operator 私钥变 null 时立即中止签名或广播，不留幽灵 prepared 单、不调 postOrder
+    const storeF14 = new ApyxExecStore(join(dir, 'f14-sub.sqlite'));
+    let dropPhase: 'during_sign_req' | 'after_sign_before_post' = 'during_sign_req';
+    let keyReadsInSlot = 0;
+    const baseFakeKyber = makeFakeKyberClient(0n);
+    const interceptKyber: KyberClient = {
+      async requestSignMessage(req, sig) {
+        const resp = await baseFakeKyber.client.requestSignMessage(req, sig);
+        if (dropPhase === 'during_sign_req') {
+          keyGetterHook = () => null;
+        } else {
+          keyReadsInSlot = 0;
+          keyGetterHook = () => {
+            keyReadsInSlot++;
+            // 第 1 次为 signVaultKyberOrder 前读取（返回私钥完成本地签名），第 2 次为 postOrder 前二次复核（返回 null）
+            return keyReadsInSlot === 1 ? OP_PK : null;
+          };
+        }
+        return resp;
+      },
+      postOrder: baseFakeKyber.client.postOrder,
+      listAccountOrders: baseFakeKyber.client.listAccountOrders,
+    };
+    const hostF14: KyberEngineHost = {
+      ...host,
+      store: storeF14,
+      kyber: interceptKyber,
+    };
+
+    keyGetterHook = () => OP_PK;
+    await channel.syncBuyLadder(hostF14, {
+      anchor,
+      snap: makeMockSnap(1.08),
+      strcLivePrice: 100,
+      cfg,
+      effectiveHedgeRatio: 0.75,
+      strcRules: STRC_RULES,
+      signal: new AbortController().signal,
+    });
+    assert.equal(baseFakeKyber.posted.length, 0, 'requestSignMessage await 后私钥置空须中止签名');
+    assert.equal(storeF14.listActiveKyberOrders('live').length, 0);
+
+    dropPhase = 'after_sign_before_post';
+    keyGetterHook = () => OP_PK;
+    await channel.syncBuyLadder(hostF14, {
+      anchor,
+      snap: makeMockSnap(1.08),
+      strcLivePrice: 100,
+      cfg,
+      effectiveHedgeRatio: 0.75,
+      strcRules: STRC_RULES,
+      signal: new AbortController().signal,
+    });
+    assert.equal(baseFakeKyber.posted.length, 0, 'signVaultKyberOrder 后 postOrder 前私钥置空须立即中止落盘与发单');
+    assert.equal(storeF14.listActiveKyberOrders('live').length, 0);
+
+    storeF14.close();
+    store.close();
+  } finally {
+    try { rmSync(dir, { recursive: true, force: true, maxRetries: 6, retryDelay: 40 }); } catch { /* Windows SQLite lock release */ }
+  }
+});

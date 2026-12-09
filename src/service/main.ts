@@ -558,8 +558,8 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
         const sym = symbol.trim().toUpperCase();
         const normalized = sym.endsWith('USDT') ? sym : `${sym}USDT`;
         if (asterWick?.usesOilBinance()) {
-          if (asterWick.isStarting()) {
-            throw new ContractError(409, 'aster_wick_starting', 'Aster 接针正在初始化核对同账户实盘状态（L205 隔离），请几秒后重试');
+          if (asterWick.isStartingOrUnverified()) {
+            throw new ContractError(409, 'aster_wick_starting', 'Aster 接针正在初始化或异常降级后尚未核实同账户实盘占用（L205 隔离），请检查 Aster 接针状态后重试');
           }
           const busy = asterWick.busySymbols();
           if (busy.has(sym) || busy.has(normalized)) {

@@ -258,6 +258,12 @@ export default function ApyxVaultDeployPanel({
   const [routers, setRouters] = useState<LoopDeployRouterId[]>(LOOP_DEPLOY_ROUTERS.filter(r => r.defaultOn).map(r => r.id));
   const [loopGuard, setLoopGuard] = useState<FlashLoopGuardDraft>({ ...DEFAULT_FLASH_LOOP_GUARD_DRAFT });
   const [loopGuardTouched, setLoopGuardTouched] = useState(false);
+  const loopRefPrice = morphoOracleMarketKey === market
+    && typeof morphoOraclePrice === 'number'
+    && Number.isFinite(morphoOraclePrice)
+    && morphoOraclePrice > 0
+    ? morphoOraclePrice
+    : null;
 
   const [pending, setPending] = useState<PendingVaultDeploy | null>(() => readPendingVaultDeploy(kind));
   const [deployed, setDeployed] = useState<{ result: DeployedVaultResult; profileFile: DeployedProfileFile } | null>(null);
@@ -265,6 +271,21 @@ export default function ApyxVaultDeployPanel({
   useEffect(() => {
     if (!ownerTouched && walletConn?.address) setOwnerInput(walletConn.address);
   }, [walletConn?.address, ownerTouched]);
+
+  useEffect(() => {
+    if (kind === 'loop' && !loopGuardTouched && !pending && !deployed && loopRefPrice !== null) {
+      setLoopGuard(prev => {
+        const next = recommendFlashLoopGuardDraft(loopRefPrice, market, prev);
+        return next.maxBuyPrice === prev.maxBuyPrice
+          && next.minSellPrice === prev.minSellPrice
+          && next.emergencyMinSellPrice === prev.emergencyMinSellPrice
+          && next.maxLtvBps === prev.maxLtvBps
+          && next.emergencyLtvBps === prev.emergencyLtvBps
+          ? prev
+          : next;
+      });
+    }
+  }, [kind, loopGuardTouched, pending, deployed, loopRefPrice, market]);
 
   // 自动生成的热钱包若与刚连接/切换的冷钱包或异步到达的已知 Operator 撞址，自动重新生成（仅在空闲、无在途部署、未等待补绑、非手动私钥模式下）。
   useEffect(() => {
@@ -296,15 +317,11 @@ export default function ApyxVaultDeployPanel({
     if (!artifact) return { ok: false, error: '请先选择编译产物' };
     if (willAutoBind) {
       const cleanRpc = rpcUrl.trim();
-      if (cleanRpc) {
-        if (kind === 'cow' ? !/^https?:\/\/[^\s@]+$/i.test(cleanRpc) : !validEthRpcUrl(cleanRpc)) {
-          return {
-            ok: false,
-            error: kind === 'cow'
-              ? '高级参数中的自定义主网 RPC 须为 http(s):// 地址，且不能含内联账号密码'
-              : '高级参数中的以太坊主网 HTTP RPC 须为 https://（本机/内网/Tailscale 节点允许 http://），且不能含账密或 hash',
-          };
-        }
+      if (cleanRpc && !validEthRpcUrl(cleanRpc)) {
+        return {
+          ok: false,
+          error: '高级参数中的以太坊主网 HTTP RPC 须为 https://（本机/内网/Tailscale 节点允许 http://），且不能含账密或 hash',
+        };
       }
       if (kind === 'loop') {
         const cleanWs = wsRpcUrl.trim();
@@ -335,7 +352,7 @@ export default function ApyxVaultDeployPanel({
       };
     }
     const spec = FLASH_LOOP_MARKETS[market];
-    const checked = validateFlashLoopGuardDraft(loopGuard, spec.lltv18, spec.loanDecimals);
+    const checked = validateFlashLoopGuardDraft(loopGuard, spec.lltv18, spec.loanDecimals, { referencePrice: loopRefPrice ?? undefined });
     if (!checked.ok) return checked;
     const plan = buildLoopDeployPlan(artifact, { owner: ownerInput, operator: operatorAddr, market, routers, guard: checked.guardConfig });
     if (!plan.ok) return plan;
@@ -865,8 +882,7 @@ export default function ApyxVaultDeployPanel({
                   }));
                 } else {
                   setLoopGuardTouched(false);
-                  const ref = morphoOracleMarketKey && market === morphoOracleMarketKey ? morphoOraclePrice : null;
-                  setLoopGuard(prev => recommendFlashLoopGuardDraft(ref, market, prev));
+                  setLoopGuard(prev => recommendFlashLoopGuardDraft(loopRefPrice, market, prev));
                 }
               }}
             >

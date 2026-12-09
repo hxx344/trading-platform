@@ -346,7 +346,10 @@ export function createBlockHeadWatcher(options: BlockHeadWatcherOptions): BlockH
     if (!Number.isSafeInteger(blockNumber) || blockNumber <= 0) {
       return `WebSocket(${wsLabel}) 推送非法区块号 ${String(blockNumber)}`;
     }
-    if (head?.timestamp !== null && head?.timestamp !== undefined) {
+    if (head !== undefined) {
+      if (head.timestamp === null || head.timestamp === undefined) {
+        return `WebSocket(${wsLabel}) 区块 #${blockNumber} 缺失或无效时间戳`;
+      }
       if (!vaultHeadIsCurrent(blockNumber, head.timestamp, receivedAt, 0)) {
         return `WebSocket(${wsLabel}) 区块 #${blockNumber} 时间戳异常（滞后或超前于当前时间）`;
       }

@@ -6,9 +6,10 @@ import type { ModuleHttp, ModuleJsonReply, ModuleRequest, ModuleRoute } from '..
 import { validTradeRequestId, type TradeRequestStatusReader } from '../trade-request.ts';
 import type { ApyxAlertsView } from './alerts.ts';
 import type { ApyxExecEngine } from './exec-engine.ts';
-import type { ApyxExecMode } from './exec-types.ts';
+import { sanitizeExecError, type ApyxExecMode } from './exec-types.ts';
 import type { ApyxRefreshResult, ApyxResetSupplyBaselineResult, ApyxResetVaultPeakResult } from './feed.ts';
 import type { ApyxFlashLoopEngine } from './flash-loop-engine.ts';
+import { sanitizeFlashLoopError } from './flash-loop-types.ts';
 import { validHistoryRange, type ApyxHistoryRange, type ApyxHistoryView, type ApyxSnapshotView } from './model.ts';
 
 export interface ApyxViews {
@@ -263,11 +264,11 @@ export function apyxHttp(apyx: ApyxViews | undefined): ModuleHttp {
           ]);
           const execRes = execSettled.status === 'fulfilled' ? execSettled.value : undefined;
           const execError = execSettled.status === 'rejected'
-            ? (execSettled.reason instanceof Error ? execSettled.reason.message : String(execSettled.reason))
+            ? sanitizeExecError(execSettled.reason)
             : undefined;
           const flashLoopRes = flSettled.status === 'fulfilled' ? flSettled.value : undefined;
           const flashLoopError = flSettled.status === 'rejected'
-            ? (flSettled.reason instanceof Error ? flSettled.reason.message : String(flSettled.reason))
+            ? sanitizeFlashLoopError(flSettled.reason)
             : undefined;
           return ok({
             ...feedRes,
@@ -382,12 +383,12 @@ export function apyxHttp(apyx: ApyxViews | undefined): ModuleHttp {
         if (execSettled.status === 'rejected') {
           const reason = execSettled.reason;
           if (reason instanceof ContractError) throw reason;
-          throw new ContractError(500, 'exec_reset_failed', `重置 CoW 供应量基线失败：${reason instanceof Error ? reason.message : String(reason)}`);
+          throw new ContractError(500, 'exec_reset_failed', `重置 CoW 供应量基线失败：${sanitizeExecError(reason)}`);
         }
         const execRes = execSettled.value;
         const flashLoopRes = flSettled.status === 'fulfilled' ? flSettled.value : undefined;
         const flashLoopError = flSettled.status === 'rejected'
-          ? (flSettled.reason instanceof Error ? flSettled.reason.message : String(flSettled.reason))
+          ? sanitizeFlashLoopError(flSettled.reason)
           : undefined;
         return ok({
           previousSupply: execRes.previousSupply ?? feedRes?.previousSupply ?? null,

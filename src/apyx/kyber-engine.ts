@@ -20,6 +20,7 @@ import {
 import {
   APYX_SHORT_TTL_SEC,
   APYX_VAULT_URGENT_REPRICE_BPS,
+  DEFAULT_APYX_EXEC_CONFIG,
   computeApyFullNavUsd,
   computeBuyOrderAmounts,
   isTrackingKyberStatus,
@@ -34,6 +35,7 @@ import {
   type ApyxVaultTxRecord,
   type ConservativeAnchorResult,
 } from './exec-types.ts';
+import type { BuyLadderScope } from './exec-engine.ts';
 import type { ApyxExecStore } from './exec-store.ts';
 import type { ApyxStrcHedger, ApyxStrcRulesView } from './hedger.ts';
 import { KyberApiError, type KyberClient } from './kyber-client.ts';
@@ -95,6 +97,13 @@ export const KYBER_SCAN_MAX_SPAN_BLOCKS = 2_000;
 export const KYBER_SCAN_CHUNK_BLOCKS = 100;
 export const KYBER_MAX_CONSECUTIVE_API_ERRORS = 3;
 export const KYBER_API_FREEZE_MS = 60_000;
+export const KYBER_MAX_EXPIRED_TAIL_ORDERS = 24;
+export const KYBER_MAX_EXPIRED_TAIL_AGE_SEC = 30 * 60;
+
+function walletEqual(a: string | null | undefined, b: string | null | undefined): boolean {
+  if (!a || !b) return false;
+  return a.trim().toLowerCase() === b.trim().toLowerCase();
+}
 
 export function serializeKyberOrder(ord: KyberDsloOrder): string {
   return JSON.stringify({
@@ -166,40 +175,126 @@ export function splitTierAmounts(
   return { cowUsdc: Math.max(0, cowUsdc), kyberUsdc: Math.max(0, kyberUsdc) };
 }
 
-/** 计算当前未终态 Kyber 买单剩余占用 + 碎单桶 USDC（与 CoW 共享 1.0x maxTotalUsdc 预算）。 */
+/** 计算当前未终态 Kyber 买单剩余占用 + 碎单桶 USDC（与 CoW 共享 1.0x maxTotalUsdc 预算，同槽位临期接力与自然到期尾巴共享档位 max）。 */
 export function computeKyberCommittedUsdc(
   activeKyberOrders: readonly ApyxKyberOrderRecord[],
   dustRecords: readonly ApyxKyberDustRecord[],
   nowSec: number,
+  options?: { scope?: BuyLadderScope; refreshLeadSec?: number },
 ): {
   effectiveUsdc: number;
   liveGrossUsdc: number;
   dustUsdc: number;
   activeCount: number;
+  expiredTailCount: number;
+  staleExpiredTailCount: number;
+  tailCapTripped: boolean;
+  slotEffectiveUsdc: ReadonlyMap<string, number>;
 } {
-  let effectiveRaw = 0n;
+  const scope = options?.scope;
+  const refreshLeadSec = Math.max(0, options?.refreshLeadSec ?? DEFAULT_APYX_EXEC_CONFIG.refreshLeadSec);
+  let unslottedEffectiveRaw = 0n;
   let liveGrossRaw = 0n;
   let activeCount = 0;
+  let expiredTailCount = 0;
+  let staleExpiredTailCount = 0;
+
+  interface KyberSlotBucket {
+    normalTailMaxRaw: bigint;
+    overflowTailRaw: bigint;
+    relayOldRems: bigint[];
+    freshLiveRems: bigint[];
+  }
+  const slotBuckets = new Map<string, KyberSlotBucket>();
+
   for (const order of activeKyberOrders) {
     if (order.side !== 'buy' || !isTrackingKyberStatus(order.status)) continue;
+    if (scope) {
+      if (order.mode !== scope.mode) continue;
+      if (scope.tradingAddress) {
+        const makerWallet = order.vaultAddress ?? order.owner;
+        if (!walletEqual(makerWallet, scope.tradingAddress) && !walletEqual(order.owner, scope.tradingAddress)) {
+          continue;
+        }
+      }
+    }
     activeCount++;
     const making = BigInt(order.makingAmountRaw);
     const filled = BigInt(order.filledMakingRaw);
     const rem = making > filled ? making - filled : 0n;
-    effectiveRaw += rem;
     if (nowSec < order.expiredAt) {
       liveGrossRaw += rem;
     }
+    if (order.tierIndex === null) {
+      unslottedEffectiveRaw += rem;
+      if (nowSec >= order.expiredAt) {
+        expiredTailCount++;
+        if (nowSec - order.expiredAt > KYBER_MAX_EXPIRED_TAIL_AGE_SEC) {
+          staleExpiredTailCount++;
+        }
+      }
+      continue;
+    }
+    const slotKey = `${order.baseAsset}:${order.tierIndex}`;
+    let bucket = slotBuckets.get(slotKey);
+    if (!bucket) {
+      bucket = { normalTailMaxRaw: 0n, overflowTailRaw: 0n, relayOldRems: [], freshLiveRems: [] };
+      slotBuckets.set(slotKey, bucket);
+    }
+    if (nowSec >= order.expiredAt) {
+      expiredTailCount++;
+      const isStale = nowSec - order.expiredAt > KYBER_MAX_EXPIRED_TAIL_AGE_SEC;
+      if (isStale) staleExpiredTailCount++;
+      if (isStale || expiredTailCount > KYBER_MAX_EXPIRED_TAIL_ORDERS) {
+        bucket.overflowTailRaw += rem;
+      } else if (rem > bucket.normalTailMaxRaw) {
+        bucket.normalTailMaxRaw = rem;
+      }
+    } else if (order.expiredAt - nowSec <= refreshLeadSec || order.status === 'canceling') {
+      bucket.relayOldRems.push(rem);
+    } else {
+      bucket.freshLiveRems.push(rem);
+    }
   }
+
+  let slottedEffectiveRaw = 0n;
+  const slotEffectiveUsdc = new Map<string, number>();
+  for (const [slotKey, bucket] of slotBuckets) {
+    const freshDesc = [...bucket.freshLiveRems].sort((a, b) => (b > a ? 1 : (b < a ? -1 : 0)));
+    const oldDesc = [...bucket.relayOldRems].sort((a, b) => (b > a ? 1 : (b < a ? -1 : 0)));
+    let sharedMaxRaw = bucket.normalTailMaxRaw;
+    let extraLiveRaw = 0n;
+    if (freshDesc.length >= 1) {
+      if (freshDesc[0]! > sharedMaxRaw) sharedMaxRaw = freshDesc[0]!;
+      for (let i = 1; i < freshDesc.length; i++) extraLiveRaw += freshDesc[i]!;
+      if (oldDesc.length >= 1 && oldDesc[0]! > sharedMaxRaw) sharedMaxRaw = oldDesc[0]!;
+      for (let i = 1; i < oldDesc.length; i++) extraLiveRaw += oldDesc[i]!;
+    } else {
+      if (oldDesc.length >= 1 && oldDesc[0]! > sharedMaxRaw) sharedMaxRaw = oldDesc[0]!;
+      if (oldDesc.length >= 2 && oldDesc[1]! > sharedMaxRaw) sharedMaxRaw = oldDesc[1]!;
+      for (let i = 2; i < oldDesc.length; i++) extraLiveRaw += oldDesc[i]!;
+    }
+    const slotTotalRaw = sharedMaxRaw + extraLiveRaw + bucket.overflowTailRaw;
+    slottedEffectiveRaw += slotTotalRaw;
+    slotEffectiveUsdc.set(slotKey, scaleBigInt(slotTotalRaw, APYX_DECIMALS.usdc, 4));
+  }
+
   let dustRaw = 0n;
   for (const d of dustRecords) {
+    if (scope?.tradingAddress && !walletEqual(d.walletAddress, scope.tradingAddress)) continue;
     dustRaw += BigInt(d.accumulatedUsdcRaw);
   }
+  const effectiveRaw = unslottedEffectiveRaw + slottedEffectiveRaw;
+  const tailCapTripped = expiredTailCount > KYBER_MAX_EXPIRED_TAIL_ORDERS || staleExpiredTailCount > 0;
   return {
     effectiveUsdc: scaleBigInt(effectiveRaw + dustRaw, APYX_DECIMALS.usdc, 4),
     liveGrossUsdc: scaleBigInt(liveGrossRaw, APYX_DECIMALS.usdc, 4),
     dustUsdc: scaleBigInt(dustRaw, APYX_DECIMALS.usdc, 4),
     activeCount,
+    expiredTailCount,
+    staleExpiredTailCount,
+    tailCapTripped,
+    slotEffectiveUsdc,
   };
 }
 
@@ -364,6 +459,9 @@ export class ApyxKyberChannel {
     const mode = host.getMode();
     const nowMs = host.now();
     const nowSec = Math.floor(nowMs / 1000);
+    const ownerAddr = (host.getVaultAddress() ?? '0x0000000000000000000000000000000000000000').toLowerCase();
+    const belongsToCurrentWallet = (o: ApyxKyberOrderRecord): boolean =>
+      walletEqual(o.vaultAddress ?? o.owner, ownerAddr) || walletEqual(o.owner, ownerAddr);
     const activeOrders = host.store.listActiveKyberOrders(mode);
     const isOrphanUndeliveredCancel = (o: ApyxKyberOrderRecord): boolean =>
       o.status === 'canceling' && o.cancelRequestedAt === null && !this.hasPendingCancel(host, o);
@@ -372,6 +470,7 @@ export class ApyxKyberChannel {
     if (!cfg.kyberEnabled || cfg.kyberSharePct <= 0) {
       const toDrop = activeOrders.filter(
         o => o.side === 'buy'
+          && belongsToCurrentWallet(o)
           && nowSec < o.expiredAt
           && (o.status === 'open' || o.status === 'partial' || isOrphanUndeliveredCancel(o)),
       );
@@ -385,11 +484,10 @@ export class ApyxKyberChannel {
     const wallet = host.getOnchainWallet();
     const vaultAddr = host.getVaultAddress();
     const opAddr = host.getOperatorAddress();
-    const opKey = host.getOperatorPrivateKey();
     const vaultDomain = host.getVaultDomain();
 
     if (mode === 'live') {
-      if (!vault || !wallet || !vaultAddr || !opAddr || !opKey || !vaultDomain) return;
+      if (!vault || !wallet || !vaultAddr || !opAddr || !host.getOperatorPrivateKey() || !vaultDomain) return;
       if (vault.vaultVersion !== 3 || !vault.kyberProtocolMatches || vault.paused !== false) {
         return;
       }
@@ -407,7 +505,7 @@ export class ApyxKyberChannel {
     const urgentRepriceBps = Math.max(cfg.repriceThresholdBps, APYX_VAULT_URGENT_REPRICE_BPS);
     const toCancel: ApyxKyberOrderRecord[] = [];
     for (const order of activeOrders) {
-      if (order.side !== 'buy' || nowSec >= order.expiredAt) continue;
+      if (order.side !== 'buy' || !belongsToCurrentWallet(order) || nowSec >= order.expiredAt) continue;
       if (isOrphanUndeliveredCancel(order)) {
         toCancel.push(order);
         continue;
@@ -467,6 +565,7 @@ export class ApyxKyberChannel {
         hasPendingGlobalKyberCancel
         || latestActiveOrders.some(
           o => o.side === 'buy'
+            && belongsToCurrentWallet(o)
             && o.status === 'canceling'
             && (nowSec < o.expiredAt || this.hasPendingCancel(host, o)),
         )
@@ -477,7 +576,6 @@ export class ApyxKyberChannel {
 
     // 2) 检查 Kyber API 冻结或碎单熔断上限
     if (this.isApiFrozen(nowMs)) return;
-    const ownerAddr = (vaultAddr ?? '0x0000000000000000000000000000000000000000').toLowerCase();
     const dustRecords = host.store.listKyberDust(ownerAddr);
     const dustUsdc = dustRecords.reduce((s, d) => s + scaleBigInt(BigInt(d.accumulatedUsdcRaw), APYX_DECIMALS.usdc, 4), 0);
     if (dustUsdc >= cfg.maxUnhedgedDustUsd) {
@@ -510,11 +608,21 @@ export class ApyxKyberChannel {
       });
     }
 
+    const ladderScope: BuyLadderScope = {
+      mode,
+      walletMode: 'vault',
+      tradingAddress: ownerAddr,
+    };
+    const commitOpts = { scope: ladderScope, refreshLeadSec: cfg.refreshLeadSec };
     const activePositions = host.store.listActivePositions(mode);
     const heldUsdc = activePositions.reduce((s, p) => s + scaleBigInt(BigInt(p.entryUsdcRaw), APYX_DECIMALS.usdc, 4), 0);
     const cowBuyUsdc = host.getCowActiveBuyUsdc(cfg, nowSec);
     let currentKyberOrders = host.store.listActiveKyberOrders(mode);
-    let kyberCommitted = computeKyberCommittedUsdc(currentKyberOrders, dustRecords, nowSec);
+    let kyberCommitted = computeKyberCommittedUsdc(currentKyberOrders, dustRecords, nowSec, commitOpts);
+    if (kyberCommitted.tailCapTripped) {
+      host.log(`Kyber 待终局核验过期尾巴已达上限（count=${kyberCommitted.expiredTailCount}, stale=${kyberCommitted.staleExpiredTailCount}），暂缓新挂买单`);
+      return;
+    }
 
     const ttlSec = nowMs < this.shortTtlUntil
       ? Math.min(cfg.orderTtlSec, Math.max(APYX_SHORT_TTL_SEC, KYBER_MIN_TTL_SEC))
@@ -537,7 +645,8 @@ export class ApyxKyberChannel {
             && o.baseAsset === group.baseAsset
             && o.tierIndex === idx
             && nowSec < o.expiredAt
-            && isTrackingKyberStatus(o.status),
+            && isTrackingKyberStatus(o.status)
+            && (walletEqual(o.vaultAddress ?? o.owner, ownerAddr) || walletEqual(o.owner, ownerAddr)),
         );
         if (sameSlot.length >= 2) continue;
         if (sameSlot.length === 1) {
@@ -545,9 +654,13 @@ export class ApyxKyberChannel {
           if (cur.status !== 'open' || cur.expiredAt - nowSec > cfg.refreshLeadSec) continue;
         }
 
-        // 严格共享 1.0x maxTotalUsdc 硬顶
-        const projectedTotal = heldUsdc + cowBuyUsdc + kyberCommitted.effectiveUsdc + kyberUsdc;
+        // 同槽位临期接力与到期尾巴共享 1.0x maxTotalUsdc 预算，同时严守 2.0x maxTotalUsdc 毛敞口硬顶
+        const slotKey = `${group.baseAsset}:${idx}`;
+        const prevSlotUsdc = kyberCommitted.slotEffectiveUsdc.get(slotKey) ?? 0;
+        const nextKyberEffective = Math.max(0, kyberCommitted.effectiveUsdc - prevSlotUsdc) + Math.max(prevSlotUsdc, kyberUsdc);
+        const projectedTotal = heldUsdc + cowBuyUsdc + nextKyberEffective;
         if (projectedTotal > cfg.maxTotalUsdc + 1e-6) continue;
+        if (heldUsdc + cowBuyUsdc + kyberCommitted.liveGrossUsdc + kyberUsdc > cfg.maxTotalUsdc * 2 + 1e-6) continue;
 
         const rawLimit = group.refUsd * (1 - tier.discountPct / 100);
         const limitPriceUsd = mode === 'live' ? Math.floor(rawLimit * 1e8) / 1e8 : Math.round(rawLimit * 1e6) / 1e6;
@@ -559,7 +672,7 @@ export class ApyxKyberChannel {
         let effectiveLimitPrice = amounts.effectiveLimitPrice;
 
         if (mode === 'live') {
-          if (!vault || !wallet || !vaultAddr || !opAddr || !opKey || !vaultDomain) break;
+          if (!vault || !wallet || !vaultAddr || !opAddr || !host.getOperatorPrivateKey() || !vaultDomain) break;
           if (group.maxBuyPrice1e8 === null || group.maxBuyPrice1e8 <= 0n) continue;
           if (!vaultBuyOrderSatisfiesGuard(makingAmountRaw, takingAmountRaw, group.maxBuyPrice1e8)) {
             const minTake = (makingAmountRaw * 10n ** 20n + group.maxBuyPrice1e8 - 1n) / group.maxBuyPrice1e8;
@@ -650,7 +763,7 @@ export class ApyxKyberChannel {
           };
           host.store.insertKyberOrder(obsOrder);
           currentKyberOrders = [...currentKyberOrders, obsOrder];
-          kyberCommitted = computeKyberCommittedUsdc(currentKyberOrders, dustRecords, stepNowSec);
+          kyberCommitted = computeKyberCommittedUsdc(currentKyberOrders, dustRecords, stepNowSec, commitOpts);
           continue;
         }
 
@@ -690,14 +803,34 @@ export class ApyxKyberChannel {
             throw new Error('Kyber 订单数量或价格超出本地与金库静态护栏上限');
           }
 
+          // L207：每次 await 后签名与广播前实时读取磁盘 Operator 私钥，严禁跨 await 缓存私钥引用
+          const signingKey = host.getOperatorPrivateKey();
+          const currentVaultAddr = host.getVaultAddress();
+          const currentOpAddr = host.getOperatorAddress();
+          const currentVaultDomain = host.getVaultDomain();
+          if (
+            !host.isQuoteContextValid()
+            || signal.aborted
+            || !signingKey
+            || !currentVaultAddr
+            || !currentOpAddr
+            || !currentVaultDomain
+            || !walletEqual(currentVaultAddr, vaultAddr)
+            || !walletEqual(currentOpAddr, opAddr)
+          ) {
+            return;
+          }
           const vaultEpoch = BigInt(vault!.orderEpoch!);
           const { orderHash, signature } = signVaultKyberOrder(signResp.order, {
-            vaultAddress: vaultAddr!,
+            vaultAddress: currentVaultAddr,
             vaultEpoch,
-            operatorPrivateKey: opKey!,
-            vaultDomain: vaultDomain!,
+            operatorPrivateKey: signingKey,
+            vaultDomain: currentVaultDomain,
             validFrom,
           });
+          if (!host.getOperatorPrivateKey() || !host.isQuoteContextValid() || signal.aborted) {
+            return;
+          }
           const feeInfo = unpackKyberFeeConfig(signResp.order.feeConfig);
           const feeBps = Math.round(feeInfo.feeUnits / 10);
 
@@ -769,7 +902,7 @@ export class ApyxKyberChannel {
             error: null,
           });
           currentKyberOrders = host.store.listActiveKyberOrders(mode);
-          kyberCommitted = computeKyberCommittedUsdc(currentKyberOrders, dustRecords, Math.floor(ackMs / 1000));
+          kyberCommitted = computeKyberCommittedUsdc(currentKyberOrders, dustRecords, Math.floor(ackMs / 1000), commitOpts);
         } catch (err) {
           if (insertedOrderHash) {
             const failMs = host.now();
@@ -781,7 +914,7 @@ export class ApyxKyberChannel {
               error: sanitizeExecError(err),
             });
             currentKyberOrders = host.store.listActiveKyberOrders(mode);
-            kyberCommitted = computeKyberCommittedUsdc(currentKyberOrders, dustRecords, Math.floor(failMs / 1000));
+            kyberCommitted = computeKyberCommittedUsdc(currentKyberOrders, dustRecords, Math.floor(failMs / 1000), commitOpts);
           }
           this.recordApiFailure(host, err);
           host.log(`挂出 Kyber ${group.baseAsset} 第 ${idx} 档买单失败：${sanitizeExecError(err)}`);

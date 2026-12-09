@@ -502,3 +502,11 @@
 - **模拟盘 4 项延迟参数校准**：对比实测给出的 `makerCalibration`（`simPlaceLatencyMs`、`simCancelLatencyMs`、`simFillNotifyMs`）与 Lighter / RH 实测 IOC P50（对应 `simHedgeLatencyMs`），核实当前预测挂单模拟盘配置的延时参数是否偏低或偏高，再按实测值人工校准。
 - **只读 MCP 与 `oid` 脱敏**：在真实只读令牌下核对 `varlighter(view="order_bench")` 返回的 `far_alo_cancel` 记录包含挂撤统计与 `makerCalibration`，且 `probes[].oid` 均已匿名映射为 `acct-*`、与 `entropy-cost` 映射一致且无明文订单号泄露。
 - **预测挂单对冲腿边际失效即时撤单与挂单期漂移观察**：升级后观察预测挂单模拟盘 `varlighter(view="maker")` 的 `cancelReason`（对冲腿边际失效触发频次）、订单 `note` 中的「挂单期漂移 ±Y.YY bps」分布，以及已平仓胜率与毛盈亏较升级前（`28.7%` / `-$13.07`）的改善幅度。
+
+## 待实测：Aster 接针实盘提速与原生改单（[aster-wick.md](aster-wick.md) 第 16 节，v0.239.0）
+
+只在替身 Aster Futures v3 接口与单元测试上验证过，尚未连过真实 Aster 账户实盘下单。上线后先以小额单档实盘核对，结果回填本节与 [aster-wick.md](aster-wick.md) 第 16 节：
+
+- **v3 原地改单与批量发改单真实回执**：核实 `PUT /fapi/v3/order`、`POST /fapi/v3/batchOrders`、`PUT /fapi/v3/batchOrders` 在 `GTX` 穿盘时的真实错误码（`-5022` vs 立即 `EXPIRED`）、改价成功后 WS `ORDER_TRADE_UPDATE` 是否带最新 `p`/`T` 且不触发价位回退，以及 `DELETE /fapi/v3/allOpenOrders` 后 WS 终态到达延时与 `settleAllOpenCanceledSlots` 收敛速度。
+- **单 `signer` 4 并发网关窗口稳定性**：在 60 币多档铺网与行情急撤高峰下观察日志中是否出现 `-1022`（签名/nonce 乱序拒单）或 `429` 限流；如遇 `-1022` 可先将接针 `signer` 并发度回调至 `2` 或 `1`（保留三车道优先级、原生改单与 `batchOrders` 收益）。
+- **改单与平仓追价真实延时**：对比升级前后 `aster-wick` 遥测中的 L203 撤单全链路耗时、60 币铺网首轮完成耗时及方案 A Maker 追价改单成交表现。

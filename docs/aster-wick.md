@@ -363,7 +363,7 @@ WAL 模式、`schema_version = 1`，不改动 `executor-live.sqlite`：
 
 ---
 
-## 16. 实盘提速与原生改单（有界并发、优先级调度、批量发改单与整币全撤，R3，回滚基线 `v0.237.0`）
+## 16. 实盘提速与原生改单（有界并发、优先级调度、批量发改单与整币全撤，R3，回滚基线 `v0.238.0`）
 
 ### 16.1 R3 变更前对齐
 
@@ -386,8 +386,8 @@ WAL 模式、`schema_version = 1`，不改动 `executor-live.sqlite`：
   - 测试与文档：`test/aster.test.ts`、`test/live-aster.test.ts`、`test/aster-wick.test.ts`、`docs/aster-wick.md`、`docs/live-results.md`
   - 明确不改：`src/live/binance.ts`、`src/chain-arb/binance-streams.ts`（Portfolio Margin `/papi/v1/um/order` 不支持 Binance `ws-fapi`）、`src/aster/transfer.ts`、`src/aster/unwind.ts`、`executor-live.sqlite`、`web/` 页面、`deploy/install.sh` 与 systemd 单元。
 - **失败表现与回滚方案**：
-  - **回滚基线**：`v0.237.0`（`sudo bash install.sh --version v0.237.0`）。
-  - **库迁移与兼容性**：仅向 `wick_orders` 增量补列 `price_at INTEGER`（`PRAGMA user_version = 1` 不变），旧版 `v0.237.0` 读取现有库零报错；回滚前若在实盘运行，先急停撤单并结清在途实盘持仓。
+  - **回滚基线**：`v0.238.0`（`sudo bash install.sh --version v0.238.0`）。
+  - **库迁移与兼容性**：仅向 `wick_orders` 增量补列 `price_at INTEGER`（`PRAGMA user_version = 1` 不变），旧版 `v0.238.0` 读取现有库零报错；回滚前若在实盘运行，先急停撤单并结清在途实盘持仓。
   - **典型失败降级**：
     - `PUT` 改单遇到 `-5022` 拒单或 `uncertain`：`too_close` 与平仓追价自动降级真撤单或查单核验，`too_far` 保留旧安全单并交兜底对账核验；
     - `batchOrders` 部分失败或返回数组长度不匹配：按子项独立分类落账，未知/不匹配项锁槽转 `awaitingCancelTerminal` 由 `reconcileStuckSlots` 有界收敛；
@@ -399,9 +399,9 @@ WAL 模式、`schema_version = 1`，不改动 `executor-live.sqlite`：
 ### 16.2 实际落地与审查结论
 
 - **实际做法**：
-  - `src/live/aster-client.ts`、`src/aster/client.ts` 将原 `signerQueues` 串行 Promise 链替换为按 `signer` 独立的 `SignerScheduler`（`adl > urgent > normal` 三车道，支持入队前 `AbortSignal` 摘除且不消耗 `RequestBudget`），新增 `maxConcurrentPerSigner`（默认 `1`）与 `setSignerConcurrency(signer, limit)`；`src/aster/trading.ts` 新增 `modifyLimit`、`placeBatchLimit`（1–5 笔）、`modifyBatchLimit`（1–5 笔）、`cancelAllOpenOrders`（`urgent` 车道），以及 `cancelOrder` 的 `urgent` 选项，批量回报按子项独立分类并逐项核验 `clientOrderId`/`symbol` 身份。
-  - `src/aster-wick/types.ts`、`src/aster-wick/store.ts` 为 `wick_orders` 增量补列 `price_at INTEGER`（`PRAGMA user_version = 1` 不变），修复 `stmtUpsertOrder` 的 `ON CONFLICT DO UPDATE` 补齐 `price`/`anchor_price`/`target_bps`/`price_at` 持久化；`src/aster-wick/quoter.ts` 的 `mergeOrderMonotonic` 与 `recordWickOpenSnapshot` 实现价格时间戳单调合并（支持 `authoritativePrice` 保护同毫秒改单价，旧帧/无时间戳快照不回退已改价格且成交量继续单调累加）。
-  - `src/aster-wick/quoter.ts` 将 `reconcileAll` 改造为分阶段收集 + 有界并发（4）+ 5 单批量（`placeBatchLimit` / `modifyBatchLimit`），`placeBatchLimit` 的 `beforeSend` 在单 SQLite 事务内校验槽位与盘口新鲜度并原子落库；`too_far` 及非 `btcCrash`/非裸盘口越界的 `too_close` 满足只改价条件（`filledQty === '0'`、名义漂移 `<= ±25%`、守住单侧上限与最小名义额）时原地改单，`too_close` 改单失败立即降级 `urgent` 真撤单；动量/`btcCrash`/断流/L205/停机严守真撤；整币撤单仅在 `canCancelAllOnSymbol` 放行且活动接针单 `>= 2` 时调用 `cancelAllOpenOrders`；补齐 L203 跨限流重试全链路撤单耗时与 `onSlotReleased` 回调。
-  - `src/aster-wick/unwinder.ts` 优先消费 `AsterPublicFeed` 新鲜盘口（缺失或过期回退 REST `aster.depth`），方案 A 追价在零成交且数量不变时走 `modifyLimit`（`-5022` 降级 `urgent` 撤单、`-2011`/`uncertain` 转 `unknown` 原单核验）。
-  - `src/aster-wick/engine.ts`、`src/service/aster-wick.ts` 接入 `canCancelAllOnSymbol`（校验无实盘活动持仓且无非 `catch` 实盘活动单）、`onSlotReleased` 触发 50ms 防抖可中断 `runLoop` 提前唤醒、`getAsterBook` 注入 `WickUnwinder`，并在拿到独立 `signer` 主机锁期间将该 `signer` 并发度设为 `4`（停用/换账户时自动恢复为 `1`）。
-- **验证与独立审查**：待基线提交后完成两轮独立 R3 审查并回填审查记录链接。
+  - `src/live/aster-client.ts`、`src/aster/client.ts` 将原 `signerQueues` 串行 Promise 链替换为按 `signer` 独立的 `SignerScheduler`（`adl > urgent > normal` 三车道，支持入队前 `AbortSignal` 摘除且不消耗 `RequestBudget`），新增 `maxConcurrentPerSigner`（默认 `1`）、`setSignerConcurrency(signer, limit)` 与 `resetSignerConcurrency(signer)`；`src/aster/trading.ts` 新增 `modifyLimit`、`placeBatchLimit`（1–5 笔）、`modifyBatchLimit`（1–5 笔）、`cancelAllOpenOrders`（`urgent` 车道），以及 `cancelOrder` 的 `urgent` 选项，批量回报按子项独立分类并逐项核验 `clientOrderId`/`symbol` 身份。
+  - `src/aster-wick/types.ts`、`src/aster-wick/store.ts` 为 `wick_orders` 增量补列 `price_at INTEGER`（`PRAGMA user_version = 1` 不变），修复 `stmtUpsertOrder` 的 `ON CONFLICT DO UPDATE` 补齐 `price`/`anchor_price`/`target_bps`/`price_at` 持久化；`src/aster-wick/quoter.ts` 的 `mergeOrderMonotonic` 与 `recordWickOpenSnapshot` 实现无偏移的价格时间戳单调合并（`authoritativePrice` 用 `>=` 保护同毫秒改单价、禁止同时间戳合成 `unknown` 降级已确认终态，旧帧/无时间戳快照不回退已改价格且成交量继续单调累加）。
+  - `src/aster-wick/quoter.ts` 将 `reconcileAll` 改造为分阶段收集 + 有界并发（4）+ 5 单批量（`placeBatchLimit` / `modifyBatchLimit`），在 `placeSlotInner`/`placeBatchSlots`/`modifySlotInner`/`modifyBatchSlots` 的预过滤与 `beforeSend` 中复核实时盘口、同侧动量冷却、规划后新触发的 `btcCrash` 及安全距离，`placeBatchSlots` 在单 SQLite 事务内原子落库，预过滤跳过的危险改单立即并行发起 `urgent` 真撤；`too_far` 及非 `btcCrash`/非裸盘口越界的 `too_close` 满足只改价条件（`filledQty === '0'`、名义漂移 `<= ±25%`、按 `Math.max` 守住单侧上限与最小名义额）时原地改单，`too_close` 改单失败或 `too_far` `uncertain` 查单仍为旧价时主动降级真撤，`VenueError('not-sent')` 不污染惰性安全单；整币撤单仅在 `canCancelAllOnSymbol` 放行且活动接针单 `>= 2` 时调用 `cancelAllOpenOrders`，`cancelAll` 随后短等 WS 并有界 `queryOrder` 收敛终态且支持 `repeatCooldownMs` 防刷；在 `observeCatchReport` 中统一记录在途 WS 撤单的 L203 全链路耗时并触发 `onSlotReleased`。
+  - `src/aster-wick/unwinder.ts` 优先消费 `AsterPublicFeed` 新鲜盘口（缺失或过期回退 ≤1Hz 节流缓存的 REST `aster.depth`），方案 A 追价在零成交且数量不变时走 `modifyLimit`，成功与 `missing` 查单回报统一经 `handleAsterUnwindUpdate` 入 `reportQueues` 串行落库，并发 WS 终态与 `VenueError('not-sent')` 均不降级终态。
+  - `src/aster-wick/engine.ts`、`src/service/aster-wick.ts` 接入 `canCancelAllOnSymbol`、`onSlotReleased` 触发 50ms 防抖可中断 `runLoop` 提前唤醒、`stepOnce` paused/halted 带 5s 冷却巡检、`getAsterBook` 注入 `WickUnwinder`，并在拿到独立 `signer` 主机锁期间将该 `signer` 并发度设为 `4`（停用/换账户时经 `resetSignerConcurrency` 自动恢复默认值）。
+- **验证与独立审查**：三轮独立 R3 审查已全部通过（基线 `f4cd656e`、首轮修复 `6bb65e52`、二轮收口 `3a91e8a3`，终审 0 P0 / 0 P1 / 0 P2 / 0 P3），详见 [reviews/2026-12-09-aster-wick-live-speed.md](reviews/2026-12-09-aster-wick-live-speed.md)。

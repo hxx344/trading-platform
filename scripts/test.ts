@@ -19,8 +19,11 @@ const discovered = UNIT_PATTERNS.flatMap(pattern => globSync(pattern, { cwd: roo
 const files = [...new Set(discovered.map(file => file.split(sep).join('/')))].sort();
 const executorModulesTest = 'test/executor-modules.test.ts';
 
+const stdoutGuardUrl = pathToFileURL(fileURLToPath(new URL('test-stdout-guard.mjs', import.meta.url))).href;
+
 function testArgs(testFiles: readonly string[], extra: readonly string[] = [], timingsOut?: string, concurrency?: number): string[] {
-  const args = ['--test', '--test-reporter=dot'];
+  // Keeps plain text off each test file's result pipe (test-stdout-guard.mjs, nodejs/node#64061).
+  const args = [`--import=${stdoutGuardUrl}`, '--test', '--test-reporter=dot'];
   if (concurrency && !extra.some(arg => arg.startsWith('--test-concurrency'))) {
     args.push(`--test-concurrency=${concurrency}`);
   }

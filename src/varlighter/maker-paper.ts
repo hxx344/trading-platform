@@ -18,6 +18,7 @@ import {
   checkHedgeEdgeCancelForOrder,
   checkToxicCancelForOrder,
   computeEntropyLagMs,
+  computeOpenVenueScoreBps,
   computeToxicFairBufferBps,
   effectiveFreshAt,
   evaluateMakerSignal,
@@ -349,7 +350,7 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
   const binanceTrackers = new Map<string, BinanceLeadTracker>();
   const entropyBookHistory = new Map<string, MakerBookSample[]>();
   const emergencyLastRetryAt = new Map<string, number>();
-  const openQuoteScoreByPair = new Map<string, { at: number; entropySymbol: string; bestEdgeBps: number }>();
+  const openQuoteScoreByPair = new Map<string, { at: number; entropySymbol: string; bestScoreBps: number }>();
 
   let dbPaused = false;
   let dbError: string | null = null;
@@ -471,6 +472,42 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
     const sideUntil = runtime.cooldownUntil[orderSlotKey(pairKey, side)] ?? 0;
     const legacyUntil = runtime.cooldownUntil[pairKey] ?? 0;
     return sideUntil > nowMs || legacyUntil > nowMs;
+  };
+
+  const scoreOpenSignal = (
+    sig: ReturnType<typeof evaluateMakerSignal>,
+    ctx: MakerPairMarketContext,
+    adaptiveSnap: MakerAdaptiveSnapshot,
+    nowMs: number,
+  ): number | null => {
+    const instantSpreadLBps = ctx.lighterDepth && ctx.lighterDepth.bid > 0 && ctx.lighterDepth.ask >= ctx.lighterDepth.bid
+      ? ((ctx.lighterDepth.ask - ctx.lighterDepth.bid) / ((ctx.lighterDepth.bid + ctx.lighterDepth.ask) / 2)) * 10_000
+      : 0;
+    const ewmaSpreadLBps = adaptiveSnap.inputs?.spreadLBps;
+    const spreadLBps = typeof ewmaSpreadLBps === 'number' && Number.isFinite(ewmaSpreadLBps)
+      ? 0.5 * instantSpreadLBps + 0.5 * ewmaSpreadLBps
+      : instantSpreadLBps;
+    const basisElVolBps = adaptiveSnap.inputs?.basisElVolBps ?? 0;
+    const scores: number[] = [];
+    if (sig.buyQuote && sig.buyQuote.role === 'open' && !sideInCooldown(ctx.pairKey, 'buy', nowMs)) {
+      scores.push(computeOpenVenueScoreBps({
+        expectedEdgeBps: sig.buyQuote.expectedEdgeBps,
+        offsetFromSameBps: sig.buyQuote.offsetFromSameBps,
+        spreadLBps,
+        basisElVolBps,
+        lighterTakerFeeBps: ctx.lighterTakerFeeBps,
+      }));
+    }
+    if (sig.sellQuote && sig.sellQuote.role === 'open' && !sideInCooldown(ctx.pairKey, 'sell', nowMs)) {
+      scores.push(computeOpenVenueScoreBps({
+        expectedEdgeBps: sig.sellQuote.expectedEdgeBps,
+        offsetFromSameBps: sig.sellQuote.offsetFromSameBps,
+        spreadLBps,
+        basisElVolBps,
+        lighterTakerFeeBps: ctx.lighterTakerFeeBps,
+      }));
+    }
+    return scores.length ? Math.max(...scores) : null;
   };
 
   const setSideCooldown = (pairKey: string, side: MakerSide, untilMs: number, nowMs: number): void => {
@@ -1464,19 +1501,9 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
       const canOpenBase = config.on && !runtime.halt && !dbPaused && pairCfg.enabled && !growthBlocked
         && positions.size < config.limits.maxOpen && openNotional + pairCfg.notionalUsd <= config.limits.maxNotionalUsd;
       const otherSymbolPos = otherPositionForSymbol(ctx.entropySymbol, ctx.pairKey);
-      const bestOpenEdgeBps = (() => {
-        if (pos || !canOpenBase) return null;
-        const edges: number[] = [];
-        if (signal.buyQuote && signal.buyQuote.role === 'open' && !sideInCooldown(ctx.pairKey, 'buy', nowMs)) {
-          edges.push(signal.buyQuote.expectedEdgeBps);
-        }
-        if (signal.sellQuote && signal.sellQuote.role === 'open' && !sideInCooldown(ctx.pairKey, 'sell', nowMs)) {
-          edges.push(signal.sellQuote.expectedEdgeBps);
-        }
-        return edges.length ? Math.max(...edges) : null;
-      })();
-      if (bestOpenEdgeBps !== null) {
-        openQuoteScoreByPair.set(ctx.pairKey, { at: nowMs, entropySymbol: ctx.entropySymbol, bestEdgeBps: bestOpenEdgeBps });
+      const bestOpenScoreBps = !pos && canOpenBase ? scoreOpenSignal(signal, ctx, adaptiveSnap, nowMs) : null;
+      if (bestOpenScoreBps !== null) {
+        openQuoteScoreByPair.set(ctx.pairKey, { at: nowMs, entropySymbol: ctx.entropySymbol, bestScoreBps: bestOpenScoreBps });
       } else {
         openQuoteScoreByPair.delete(ctx.pairKey);
       }
@@ -1546,7 +1573,7 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
             if (hedgeEdge.cancel) {
               requestCancel(ord, nowMs, hedgeEdge.reason ?? '对冲腿边际失效撤单');
               if (ord.role === 'open') {
-                setSideCooldown(ctx.pairKey, side, nowMs + Math.min(500, pairCfg.toxicCooldownMs), nowMs);
+                setSideCooldown(ctx.pairKey, side, nowMs + Math.min(1_000, pairCfg.toxicCooldownMs), nowMs);
               }
               stateDirty = true;
               continue;
@@ -1587,22 +1614,22 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
               o => o.status === 'resting' && o.restingAt !== null && nowMs - o.restingAt >= minDwellMs,
             );
             const ownerScore = openQuoteScoreByPair.get(ownerPairKey);
-            const ownerEdge = ownerScore && nowMs - ownerScore.at <= SYMBOL_MUTEX_SCORE_TTL_MS ? ownerScore.bestEdgeBps : null;
-            if (allRestingDwelt && bestOpenEdgeBps !== null && ownerEdge !== null && bestOpenEdgeBps >= ownerEdge + SYMBOL_MUTEX_SWITCH_EDGE_BPS) {
+            const ownerVal = ownerScore && nowMs - ownerScore.at <= SYMBOL_MUTEX_SCORE_TTL_MS ? ownerScore.bestScoreBps : null;
+            if (allRestingDwelt && bestOpenScoreBps !== null && ownerVal !== null && bestOpenScoreBps >= ownerVal + SYMBOL_MUTEX_SWITCH_EDGE_BPS) {
               for (const peerOrd of otherOpens) {
-                requestCancel(peerOrd, nowMs, '同标的另一配对边际显著更优，让出开仓权');
+                requestCancel(peerOrd, nowMs, '同标的另一配对综合评分显著更优，让出开仓权');
               }
             }
             continue;
           }
-          // 无同标的活跃开仓单时，若近 2s 内同标的另一竞对边际更优则礼让，避免顺序偏置。
+          // 无同标的活跃开仓单时，若近 2s 内同标的另一竞对综合评分更优则礼让，避免顺序偏置。
           let yieldToPeer = false;
-          if (bestOpenEdgeBps !== null) {
+          if (bestOpenScoreBps !== null) {
             for (const [peerKey, score] of openQuoteScoreByPair) {
               if (peerKey === ctx.pairKey || score.entropySymbol !== ctx.entropySymbol) continue;
               if (!config.pairs[peerKey]?.enabled || positions.has(peerKey)) continue;
               if (nowMs - score.at > SYMBOL_MUTEX_SCORE_TTL_MS) continue;
-              if (score.bestEdgeBps > bestOpenEdgeBps + 0.05 || (Math.abs(score.bestEdgeBps - bestOpenEdgeBps) <= 0.05 && peerKey < ctx.pairKey)) {
+              if (score.bestScoreBps > bestOpenScoreBps + 0.05 || (Math.abs(score.bestScoreBps - bestOpenScoreBps) <= 0.05 && peerKey < ctx.pairKey)) {
                 yieldToPeer = true;
                 break;
               }
@@ -1649,7 +1676,7 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
           openQuoteScoreByPair.delete(ctx.pairKey);
           continue;
         }
-        const adaptiveSnap = getAdaptiveTracker(ctx.pairKey).resolve(rawPairCfg, nowMs);
+        const adaptiveSnap = observeAdaptive(ctx, nowMs).resolve(rawPairCfg, nowMs);
         const basisTracker = getBasisTracker(ctx.pairKey);
         const preview = evaluateMakerSignal({
           now: nowMs,
@@ -1673,13 +1700,10 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
           lighterTakerFeeBps: ctx.lighterTakerFeeBps,
           openPosition: null,
         });
-        const edges: number[] = [];
-        if (preview.buyQuote && !sideInCooldown(ctx.pairKey, 'buy', nowMs)) edges.push(preview.buyQuote.expectedEdgeBps);
-        if (preview.sellQuote && !sideInCooldown(ctx.pairKey, 'sell', nowMs)) edges.push(preview.sellQuote.expectedEdgeBps);
-        if (edges.length > 0) {
-          const best = Math.max(...edges);
-          scoreByPair.set(ctx.pairKey, best);
-          openQuoteScoreByPair.set(ctx.pairKey, { at: nowMs, entropySymbol: ctx.entropySymbol, bestEdgeBps: best });
+        const bestScore = scoreOpenSignal(preview, ctx, adaptiveSnap, nowMs);
+        if (bestScore !== null) {
+          scoreByPair.set(ctx.pairKey, bestScore);
+          openQuoteScoreByPair.set(ctx.pairKey, { at: nowMs, entropySymbol: ctx.entropySymbol, bestScoreBps: bestScore });
         } else {
           openQuoteScoreByPair.delete(ctx.pairKey);
         }

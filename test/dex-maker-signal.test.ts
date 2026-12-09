@@ -13,6 +13,7 @@ import {
   computeEntropyLagMs,
   computeHedgeEdgeBufferBps,
   computeMicroprice,
+  computeOpenVenueScoreBps,
   computeToxicFairBufferBps,
   effectiveFreshAt,
   effectiveOpenBasisBps,
@@ -735,12 +736,19 @@ test('持仓成本锚定平仓、hedgePending 拦截、三阶段时间衰减与�
   assert.ok(stage1.sellQuote, '阶段 1 应挂出保盈利减仓卖单');
   assert.ok(stage1.sellQuote.quotePrice >= 131.02, `阶段 1 减仓价不得低于成本+目标盈利，实得 ${stage1.sellQuote.quotePrice}`);
 
-  // 3. 阶段 2（holdRatio = 0.6）：目标降为精确毛保本，且 1-tick 盘口（0.76 bps < minQuoteOffsetBps 0.9）豁免偏移限制，可合法挂在卖一 131.00
-  const stage2 = evaluateMakerSignal(makeCloseInput(openedAt + 72_000, {
+  // 3. 阶段 2a（holdRatio = 0.6，线性衰减中段）：仍保留正盈利目标（0.30 bps），不会提前归零交出全部利润
+  const stage2Mid = evaluateMakerSignal(makeCloseInput(openedAt + 72_000, {
     binance: { at: openedAt + 72_000, src: openedAt + 71_990, bid: 130.98, ask: 130.99, microB: 130.985, imbB: 0, velShortBps: 0, velLongBps: 0, ofiScore: 0 },
   }));
-  assert.ok(stage2.sellQuote, '阶段 2 1-tick 盘口减仓应豁免 minQuoteOffsetBps 拦截');
-  assert.equal(stage2.sellQuote.quotePrice, 131.00, '阶段 2 应贴至保本价 131.00 挂一档追平');
+  assert.ok(stage2Mid.sellQuote, '阶段 2a（holdRatio=0.6）应挂出保盈利减仓卖单');
+  assert.ok(stage2Mid.sellQuote.quotePrice >= 131.01, `阶段 2a 仍应留正盈利目标，实得 ${stage2Mid.sellQuote.quotePrice}`);
+
+  // 3b. 阶段 2b（holdRatio = 0.8，>= 0.75 保本窗）：目标降为精确毛保本，且 1-tick 盘口（0.76 bps < minQuoteOffsetBps 0.9）豁免偏移限制，可合法挂在卖一 131.00
+  const stage2 = evaluateMakerSignal(makeCloseInput(openedAt + 96_000, {
+    binance: { at: openedAt + 96_000, src: openedAt + 95_990, bid: 130.98, ask: 130.99, microB: 130.985, imbB: 0, velShortBps: 0, velLongBps: 0, ofiScore: 0 },
+  }));
+  assert.ok(stage2.sellQuote, '阶段 2b 1-tick 盘口减仓应豁免 minQuoteOffsetBps 拦截');
+  assert.equal(stage2.sellQuote.quotePrice, 131.00, '阶段 2b 应贴至保本价 131.00 挂一档追平');
 
   // 4. 阶段 3（holdRatio = 1.9 / 5.0）：允许有限让利（<= maxConcession 1.0 bps，折合 130.99）压至贴盘口追平，且极端超时仍严守让利上限不无底线砸亏
   const stage3 = evaluateMakerSignal(makeCloseInput(openedAt + 228_000, {
@@ -794,10 +802,12 @@ test('自适应新公式：1-tick 盘口合法贴一档、exitEdgeBps 恒正且�
     cycleMs: 1_050,
   });
   assert.ok(nvda.minQuoteOffsetBps < 0.763, `NVDA minQuoteOffsetBps 须 < 1 tick (0.763)，实得 ${nvda.minQuoteOffsetBps}`);
-  assert.ok(nvda.exitEdgeBps >= 0.2, `exitEdgeBps 须恒为正，实得 ${nvda.exitEdgeBps}`);
+  assert.ok(nvda.exitEdgeBps >= 1.2, `NVDA exitEdgeBps 应随开仓门槛抬升留利（>= 1.2 bps），实得 ${nvda.exitEdgeBps}`);
   assert.ok(nvda.minEdgeBps >= 2.5, `NVDA 高基差抖动下 minEdgeBps 应抬升覆盖风险，实得 ${nvda.minEdgeBps}`);
+  assert.ok(nvda.requoteDriftBps >= 2.0, `requoteDriftBps 下限应为 2.0 bps，实得 ${nvda.requoteDriftBps}`);
+  assert.ok(nvda.minQuoteLifeMs >= 2_200, `minQuoteLifeMs 下限应为 2200 ms，实得 ${nvda.minQuoteLifeMs}`);
 
-  // 2. SNDK 极高基差抖动（basisElVolBps=6.11, spreadE=2.9, spreadL=2.03）：minEdgeBps 显著抬升且 exitEdgeBps 不为负
+  // 2. SNDK 极高基差抖动（basisElVolBps=6.11, spreadE=2.9, spreadL=2.03）：minEdgeBps 显著抬升且 exitEdgeBps 正向留利并封顶 6 bps
   const sndk = computeMakerAdaptiveTargets({
     tickBps: 1.125,
     spreadEBps: 2.9,
@@ -811,9 +821,9 @@ test('自适应新公式：1-tick 盘口合法贴一档、exitEdgeBps 恒正且�
   });
   assert.ok(sndk.minQuoteOffsetBps < 1.125, `SNDK minQuoteOffsetBps 须 < 1 tick (1.125)，实得 ${sndk.minQuoteOffsetBps}`);
   assert.ok(sndk.minEdgeBps >= 8.0, `SNDK 6.1 bps 基差抖动下 minEdgeBps 应 >= 8 bps 过滤噪声，实得 ${sndk.minEdgeBps}`);
-  assert.ok(sndk.exitEdgeBps >= 0.2, `SNDK 高波动下 exitEdgeBps 不得为负，实得 ${sndk.exitEdgeBps}`);
+  assert.ok(sndk.exitEdgeBps >= 3.0 && sndk.exitEdgeBps <= 6.0, `SNDK exitEdgeBps 应抬升并封顶 6 bps，实得 ${sndk.exitEdgeBps}`);
 
-  // 3. 极高波动下 exitEdgeBps 依然 >= 0.2 且 <= minEdgeBps - 0.5
+  // 3. 极高波动下 exitEdgeBps 依然落在 [0.5, min(6.0, minEdgeBps - 0.5)]
   const hiVol = computeMakerAdaptiveTargets({
     tickBps: 0.5,
     spreadEBps: 2.0,
@@ -825,7 +835,7 @@ test('自适应新公式：1-tick 盘口合法贴一档、exitEdgeBps 恒正且�
     netCostBps: 0,
     cycleMs: 1_050,
   });
-  assert.ok(hiVol.exitEdgeBps >= 0.2 && hiVol.exitEdgeBps <= hiVol.minEdgeBps - 0.5);
+  assert.ok(hiVol.exitEdgeBps >= 0.5 && hiVol.exitEdgeBps <= Math.min(6.0, hiVol.minEdgeBps - 0.5));
 });
 
 test('对冲腿实时边际失效即时撤单：开仓/平仓成本锚同源口径、缓冲边界与深度缺失必撤', () => {
@@ -835,8 +845,12 @@ test('对冲腿实时边际失效即时撤单：开仓/平仓成本锚同源口�
   assert.equal(effectiveOpenBasisBps('buy', -4, 1), -4);
   assert.equal(effectiveOpenBasisBps('buy', 4, 2), 1);
   assert.equal(closeTargetPnlBps(0, 1.0, 2.0), 1.0);
-  assert.equal(closeTargetPnlBps(0.7, 1.0, 2.0), 0);
+  assert.equal(closeTargetPnlBps(0.25, 1.0, 2.0), 1.0);
+  assert.ok(Math.abs(closeTargetPnlBps(0.5, 1.0, 2.0) - 0.5) < 1e-9);
+  assert.equal(closeTargetPnlBps(0.75, 1.0, 2.0), 0);
+  assert.equal(closeTargetPnlBps(0.9, 1.0, 2.0), 0);
   assert.equal(closeTargetPnlBps(1.5, 1.0, 2.0), -0.5);
+  assert.equal(closeTargetPnlBps(5.0, 1.0, 2.0), -1.0);
 
   // 1. 深度缺失直接触发撤单
   const noDepth = checkHedgeEdgeCancelForOrder({
@@ -927,4 +941,110 @@ test('对冲腿实时边际失效即时撤单：开仓/平仓成本锚同源口�
     openPosition: { entryPriceE: 100, entryPriceL: 100, holdRatio: 2.0, hedgePending: false },
   });
   assert.equal(closeConcessionAllowed.cancel, false);
+
+  // 5. 高目标盈利守成期（exitEdgeBps=2.0, holdRatio=0.1 => targetPnl=2.0 => closeFloorBps=1.2，tickBps=1.0 => buffer=0.35，触发阈值=+0.85 bps）
+  // 即使实时净利仍为正（+0.50 bps），击穿正收益护栏后必须立即撤单重挂；轻微抖动（+1.10 bps）不误撤
+  const closeProfitSafe = checkHedgeEdgeCancelForOrder({
+    side: 'sell',
+    role: 'close',
+    quotePrice: 100.03,
+    vwapL: 100.009, // liveNet = (100.03 - 100.009)/100*10000 - 1.0 = +1.10 bps >= +0.85
+    netCostBps: 0.5,
+    basisElBps: 0,
+    basisElVolBps: 0,
+    params: { minEdgeBps: 3.0, exitEdgeBps: 2.0 },
+    tickBps: 1.0,
+    spreadEBps: 2.0,
+    openPosition: { entryPriceE: 100, entryPriceL: 100, holdRatio: 0.1, hedgePending: false },
+  });
+  assert.equal(closeProfitSafe.cancel, false);
+  assert.equal(closeProfitSafe.floorBps, 1.2);
+
+  const closeProfitEroded = checkHedgeEdgeCancelForOrder({
+    side: 'sell',
+    role: 'close',
+    quotePrice: 100.03,
+    vwapL: 100.015, // liveNet = (100.03 - 100.015)/100*10000 - 1.0 = +0.50 bps < +0.85
+    netCostBps: 0.5,
+    basisElBps: 0,
+    basisElVolBps: 0,
+    params: { minEdgeBps: 3.0, exitEdgeBps: 2.0 },
+    tickBps: 1.0,
+    spreadEBps: 2.0,
+    openPosition: { entryPriceE: 100, entryPriceL: 100, holdRatio: 0.1, hedgePending: false },
+  });
+  assert.equal(closeProfitEroded.cancel, true);
+  assert.equal(closeProfitEroded.floorBps, 1.2);
+  assert.match(closeProfitEroded.reason ?? '', /平仓实时净利/);
+
+  // 无成本锚回退分支同构保护正收益底线
+  const fallbackEroded = checkHedgeEdgeCancelForOrder({
+    side: 'sell',
+    role: 'close',
+    quotePrice: 100.01,
+    vwapL: 100.0, // liveEdge = 1.0 - 0.5 = 0.5 bps < 1.2 - 0.35 = 0.85
+    netCostBps: 0.5,
+    basisElBps: 0,
+    basisElVolBps: 0,
+    params: { minEdgeBps: 3.0, exitEdgeBps: 2.0 },
+    tickBps: 1.0,
+  });
+  assert.equal(fallbackEroded.cancel, true);
+  assert.equal(fallbackEroded.floorBps, 1.2);
+});
+
+test('computeOpenVenueScoreBps：剥离退远虚高边际、扣除平仓摩擦与基差抖动，修复宽点差场所反向占坑', () => {
+  // 1. 复现线上 NVDA 倒挂场景：RH 因点差更宽算出更高 minEdgeBps 导致挂单更远、expectedEdgeBps 虚高，但综合评分必须严格低于窄点差 Lighter
+  const lighterScore = computeOpenVenueScoreBps({
+    expectedEdgeBps: 3.60,
+    offsetFromSameBps: 2.20,
+    spreadLBps: 1.32,
+    basisElVolBps: 1.50,
+    lighterTakerFeeBps: 0,
+  });
+  const rhScore = computeOpenVenueScoreBps({
+    expectedEdgeBps: 4.46,
+    offsetFromSameBps: 3.64,
+    spreadLBps: 2.48,
+    basisElVolBps: 1.50,
+    lighterTakerFeeBps: 0,
+  });
+  assert.ok(lighterScore - rhScore > 1.0, `窄点差 Lighter 评分 (${lighterScore.toFixed(2)}) 须显著高于宽点差 RH (${rhScore.toFixed(2)})`);
+
+  // 2. 点差内侧积极挂单（offset < 0）不得截断 offset，还原至一档真实边际后与一档挂单同口径可比
+  const insideScore = computeOpenVenueScoreBps({
+    expectedEdgeBps: 1.5,
+    offsetFromSameBps: -0.5,
+    spreadLBps: 1.0,
+    basisElVolBps: 1.0,
+    lighterTakerFeeBps: 0,
+  });
+  const touchScore = computeOpenVenueScoreBps({
+    expectedEdgeBps: 2.0,
+    offsetFromSameBps: 0,
+    spreadLBps: 1.0,
+    basisElVolBps: 1.0,
+    lighterTakerFeeBps: 0,
+  });
+  assert.ok(Math.abs(insideScore - touchScore) < 1e-9, `点差内侧还原后应与一档一致：inside=${insideScore}, touch=${touchScore}`);
+
+  // 3. 退远挂单（offset > 0）不仅剥离虚高边际，还叠加 0.25x 后排成交率惩罚
+  const passiveScore = computeOpenVenueScoreBps({
+    expectedEdgeBps: 4.0,
+    offsetFromSameBps: 2.0,
+    spreadLBps: 1.0,
+    basisElVolBps: 1.0,
+    lighterTakerFeeBps: 0,
+  });
+  assert.ok(Math.abs(touchScore - passiveScore - 0.5) < 1e-9, `退远 2 bps 应额外扣除 0.5 bps 成交率惩罚`);
+
+  // 4. 非有限与极端异常输入安全清洗，永不返回 NaN
+  const bad = computeOpenVenueScoreBps({
+    expectedEdgeBps: Number.NaN,
+    offsetFromSameBps: Number.POSITIVE_INFINITY,
+    spreadLBps: 999,
+    basisElVolBps: -5,
+    lighterTakerFeeBps: 500,
+  });
+  assert.ok(Number.isFinite(bad), `异常输入须返回有限数值，实得 ${bad}`);
 });

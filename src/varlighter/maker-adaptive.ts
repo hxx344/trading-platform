@@ -95,15 +95,13 @@ export function computeMakerAdaptiveTargets(inputs: MakerAdaptiveInputs): MakerA
   );
   const safetySkewBps = clamp(0.45 * vol * Math.sqrt(lagFactor) + 0.35 * elVol + 0.5 * tick, 0.8, 12.0);
   const minEdgeBps = clamp(costFloor + 0.45 * vol + 0.75 * elVol + highBasisPenalty + 0.5 * tick, 1.5, 25.0);
-  // 减仓初始目标边际恒为正；若持仓久未成交则由持仓时间衰减平滑过渡至保本/有限让利，不再静态输出负值。
-  const exitEdgeBps = clamp(
-    Math.min(minEdgeBps - 0.5, Math.max(0.2, 0.35 * costFloor + 0.15 * tick)),
-    0.2,
-    Math.max(0.2, minEdgeBps - 0.5),
-  );
-  const requoteDriftBps = clamp(Math.max(1.5 * tick, 0.45 * sprE, 0.8 * vol, 1.5), 1.5, 12.0);
-  const lifeScale = clamp(2.0 / Math.max(0.8, vol), 0.7, 1.8);
-  const minQuoteLifeMs = clamp(roundStep(Math.max(cycleMs * 2.0, 2_000) * lifeScale, 50), 1_800, 8_000);
+  // 减仓初始目标边际恒为正并按开仓门槛与点差留利；若持仓久未成交则在前 25% 平台期后平滑衰减至保本/有限让利，不再静态输出负值。
+  const exitEdgeCap = Math.max(0.5, Math.min(6.0, minEdgeBps - 0.5));
+  const exitEdgeRaw = Math.max(0.8, 0.5 * minEdgeBps, 0.75 * costFloor + 0.35 * sprE + 0.25 * tick);
+  const exitEdgeBps = clamp(exitEdgeRaw, 0.5, exitEdgeCap);
+  const requoteDriftBps = clamp(Math.max(2.0 * tick, 0.60 * sprE, 1.0 * vol, 2.0), 2.0, 12.0);
+  const lifeScale = clamp(2.0 / Math.max(0.8, vol), 0.85, 1.8);
+  const minQuoteLifeMs = clamp(roundStep(Math.max(cycleMs * 2.5, 2_500) * lifeScale, 50), 2_200, 8_000);
   const toxicMoveBps = clamp(Math.max(2.5 * vol, 2.5 * tick, 3.0), 2.5, 25.0);
   const toxicOfiThreshold = clamp(0.65 + (vol < 1.5 ? 0.10 : 0) + (sprE > 4 ? 0.05 : 0), 0.55, 0.90);
   const toxicCooldownMs = clamp(roundStep(1_000 + lagMs * 1.5 + vol * 200, 100), 1_000, 6_000);
@@ -129,9 +127,9 @@ function enforceAdaptiveInvariants(raw: MakerAdaptiveManagedParams): MakerAdapti
   const maxQuoteOffsetBps = clampToRange('maxQuoteOffsetBps', clamp(raw.maxQuoteOffsetBps, Math.max(12, minQuoteOffsetBps + 5), 60));
   const safetySkewBps = clampToRange('safetySkewBps', clamp(raw.safetySkewBps, 0.8, 12.0));
   const minEdgeBps = clampToRange('minEdgeBps', clamp(raw.minEdgeBps, 1.5, 25.0));
-  const exitEdgeBps = clampToRange('exitEdgeBps', clamp(raw.exitEdgeBps, 0.2, Math.max(0.2, minEdgeBps - 0.5)));
-  const requoteDriftBps = clampToRange('requoteDriftBps', clamp(raw.requoteDriftBps, 1.5, 12.0));
-  const minQuoteLifeMs = clampToRange('minQuoteLifeMs', clamp(roundStep(raw.minQuoteLifeMs, 50), 1_800, 8_000));
+  const exitEdgeBps = clampToRange('exitEdgeBps', clamp(raw.exitEdgeBps, 0.5, Math.max(0.5, Math.min(6.0, minEdgeBps - 0.5))));
+  const requoteDriftBps = clampToRange('requoteDriftBps', clamp(raw.requoteDriftBps, 2.0, 12.0));
+  const minQuoteLifeMs = clampToRange('minQuoteLifeMs', clamp(roundStep(raw.minQuoteLifeMs, 50), 2_200, 8_000));
   const toxicMoveBps = clampToRange('toxicMoveBps', clamp(raw.toxicMoveBps, 2.5, 25.0));
   const toxicOfiThreshold = clampToRange('toxicOfiThreshold', clamp(raw.toxicOfiThreshold, 0.55, 0.90));
   const toxicCooldownMs = clampToRange('toxicCooldownMs', clamp(roundStep(raw.toxicCooldownMs, 100), 1_000, 6_000));

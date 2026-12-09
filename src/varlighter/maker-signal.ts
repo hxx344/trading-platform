@@ -464,12 +464,40 @@ export function effectiveOpenBasisBps(side: MakerSide, basisElBps: number, basis
   return -Math.min(MAX_OPEN_BASIS_SUBSIDY_BPS, Math.max(0, -clampedBasis - 1.5 * safeVol));
 }
 
-/** 平仓阶段目标毛利：前期盈利目标线性回落至 0 保本，中段精确毛保本，软超时后在 1x–2x maxHoldSec 内有限让利（严格低于双边吃盘强平成本）。 */
+export interface MakerOpenVenueScoreInput {
+  expectedEdgeBps: number;
+  offsetFromSameBps: number;
+  spreadLBps: number;
+  basisElVolBps: number;
+  lighterTakerFeeBps: number;
+}
+
+/**
+ * 同标的跨对冲场所开仓综合评分（bps）：
+ * - 先以 `expectedEdgeBps - offsetFromSameBps` 剥离高 `minEdgeBps` 退远挂单制造的虚高边际（还原至 Entropy 同侧一档真实可执行边际）；
+ * - 再扣除后排挂单成交率衰减（`0.25 * max(0, offset)`）、平仓必付对冲腿半点差与手续费（`0.5 * spreadL + lighterTakerFeeBps`）及跨所基差抖动惩罚（`0.25 * basisElVolBps`）；
+ * - 非有限输入统一安全清洗并限幅，确保排序比较器恒满足严格弱序。
+ */
+export function computeOpenVenueScoreBps(input: MakerOpenVenueScoreInput): number {
+  const edge = Number.isFinite(input.expectedEdgeBps) ? input.expectedEdgeBps : -1_000;
+  const offset = Number.isFinite(input.offsetFromSameBps) ? input.offsetFromSameBps : 0;
+  const sprL = Number.isFinite(input.spreadLBps) && input.spreadLBps > 0 ? Math.min(40, input.spreadLBps) : 0;
+  const elVol = Number.isFinite(input.basisElVolBps) && input.basisElVolBps > 0 ? Math.min(20, input.basisElVolBps) : 0;
+  const exitFeeL = Number.isFinite(input.lighterTakerFeeBps) && input.lighterTakerFeeBps > 0 ? Math.min(50, input.lighterTakerFeeBps) : 0;
+  const touchEdgeBps = edge - offset;
+  const passivePenaltyBps = 0.25 * Math.max(0, offset);
+  const closeFrictionBps = 0.5 * sprL + exitFeeL;
+  const basisRiskBps = 0.25 * elVol;
+  return touchEdgeBps - passivePenaltyBps - closeFrictionBps - basisRiskBps;
+}
+
+/** 平仓阶段目标毛利：前 25% 持仓满额守成平台期，25%–75% 线性回落至 0 保本，75%–100% 精确毛保本，软超时后在 1x–2x maxHoldSec 内有限让利（严格低于双边吃盘强平成本）。 */
 export function closeTargetPnlBps(holdRatio: number, exitEdgeBps: number, spreadEBps: number): number {
   const safeHold = Number.isFinite(holdRatio) && holdRatio > 0 ? holdRatio : 0;
   const safeSpread = Number.isFinite(spreadEBps) && spreadEBps > 0 ? spreadEBps : 0;
   const profitTarget = Math.max(0.2, Number.isFinite(exitEdgeBps) ? exitEdgeBps : 0);
-  if (safeHold < 0.5) return profitTarget * (1 - safeHold / 0.5);
+  if (safeHold <= 0.25) return profitTarget;
+  if (safeHold < 0.75) return profitTarget * (1 - (safeHold - 0.25) / 0.5);
   if (safeHold < 1.0) return 0;
   const maxConcession = Math.min(3.0, Math.max(1.0, 0.5 * safeSpread));
   return -maxConcession * Math.min(1, safeHold - 1.0);
@@ -546,7 +574,10 @@ export function checkHedgeEdgeCancelForOrder(input: MakerHedgeEdgeCheckInput): M
     const roundTripCostFloorBps = Math.max(0, 2 * netCostBps);
     const costAnchorBreakeven = vwapL + (pos.entryPriceE - pos.entryPriceL);
     const liveNetBps = ((side === 'buy' ? costAnchorBreakeven - quotePrice : quotePrice - costAnchorBreakeven) / pos.entryPriceE) * 10_000 - roundTripCostFloorBps;
-    const closeFloorBps = Math.min(0, closeTargetPnlBps(pos.holdRatio, params.exitEdgeBps, input.spreadEBps ?? 0));
+    const targetPnl = closeTargetPnlBps(pos.holdRatio, params.exitEdgeBps, input.spreadEBps ?? 0);
+    const closeFloorBps = targetPnl <= 0
+      ? targetPnl
+      : Math.max(0, targetPnl - Math.max(0.5, 0.4 * targetPnl));
     if (liveNetBps < closeFloorBps - edgeBufferBps) {
       return {
         cancel: true,
@@ -561,7 +592,9 @@ export function checkHedgeEdgeCancelForOrder(input: MakerHedgeEdgeCheckInput): M
   const clampedBasis = Number.isFinite(basisElBps) ? Math.max(-30, Math.min(30, basisElBps)) : 0;
   const adjVwapL = vwapL * (1 + clampedBasis / 10_000);
   const liveEdgeBps = ((side === 'buy' ? adjVwapL - quotePrice : quotePrice - adjVwapL) / adjVwapL) * 10_000 - netCostBps;
-  const closeFloorBps = Math.min(0, params.exitEdgeBps);
+  const closeFloorBps = params.exitEdgeBps <= 0
+    ? params.exitEdgeBps
+    : Math.max(0, params.exitEdgeBps - Math.max(0.5, 0.4 * params.exitEdgeBps));
   if (liveEdgeBps < closeFloorBps - edgeBufferBps) {
     return {
       cancel: true,
@@ -587,7 +620,7 @@ export function checkToxicCancelForOrder(
   const holdRatio = isClose && typeof opts?.holdRatio === 'number' && Number.isFinite(opts.holdRatio) ? Math.max(0, opts.holdRatio) : 0;
   const tickBps = typeof opts?.tickBps === 'number' && Number.isFinite(opts.tickBps) && opts.tickBps > 0 ? opts.tickBps : 0;
   const buf = isClose
-    ? Math.min(10.0, holdRatio >= 0.5 ? Math.max(baseBuf * 2, 2.0) : Math.max(baseBuf, params.safetySkewBps + 0.5 * tickBps))
+    ? Math.min(10.0, holdRatio >= 0.75 ? Math.max(baseBuf * 2, 2.0) : Math.max(baseBuf, params.safetySkewBps + 0.5 * tickBps))
     : baseBuf;
   const moveThreshold = isClose ? params.toxicMoveBps * 1.5 : params.toxicMoveBps;
   if (side === 'buy') {
@@ -735,7 +768,7 @@ export function evaluateMakerSignal(input: MakerSignalInput): MakerSignalEvaluat
     }
     const role: 'open' | 'close' = input.openPosition ? 'close' : 'open';
     const effectiveSkewBps = role === 'close'
-      ? params.safetySkewBps * (holdRatio >= 1.0 ? 0 : holdRatio >= 0.5 ? 0.35 : 0.7)
+      ? params.safetySkewBps * (holdRatio >= 1.0 ? 0 : holdRatio >= 0.75 ? 0.35 : 0.7)
       : params.safetySkewBps;
     const effectiveMinOffsetBps = role === 'close' ? 0 : params.minQuoteOffsetBps;
 

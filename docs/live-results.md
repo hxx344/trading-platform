@@ -558,4 +558,12 @@ ASTER 配对已在 v0.244.0 整体下线（[pair-removal.md](pair-removal.md)）
 
 - **配额与高级请求上限**：核对 `RateLimit-Org-Day-Limit`、`RateLimit-Org-Day-Remaining` 等响应头及 Dashboard 用量，确认免费档每日 2000 次与 `filter[positions]=no_filter` 仅可使用月配额 25% 的实际口径；10 个地址按 30 分钟周期运行时是否始终避开 429。
 - **Key 验证行为**：确认 `GET /v1/chains/` 对无效、过期或撤销 Key 返回 401，有效 Key 的应答保持 `data` 数组结构；若行为不同，调整保存前的验证与固定报错。
+
+## 待实测：预测挂单利润放大优化（[dexspread.md](dexspread.md) §66.12，v0.250.0）
+
+只在本地单元测试（`dex-maker-signal`、`dex-maker-paper` 等）上验证过，尚未在生产服务器真实实时流上连续观察。升级后通过 `varlighter(view="maker")` 与 `varlighter(view="maker_telemetry")` 观察 2–4 小时并回填本节：
+
+- **同标的开仓锁归属**：确认 AAPL / NVDA / SNDK 在 `lighter` 点差更窄时，开仓锁稳定归属 `lighter:*|entropy:*` 而不再被宽点差 `rh` 反向锁死。
+- **平仓留利与超时占比**：对比优化前基线（开仓平均 `+3.00 bps`、平仓吐回 `-2.35 bps`、毛利 `+0.65 bps`），核实平仓回吐是否明显收窄，且 `max_hold` 强平占比与平均持仓时长未失控抬升。
+- **改挂打穿占比与小时净利**：核实 `filled_during_cancel` 占比是否较优化前（`29%`）下降，以及返佣前/后每小时净盈亏是否同步放大。
 - **估值抽样**：选取同时有钱包代币、DeFi 存款与借款的地址，核对净值、借款负值、无价代币及四条链明细与 Zerion 页面一致；只记录结论，不把完整地址或 Key 写入本文件。

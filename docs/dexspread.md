@@ -2779,6 +2779,21 @@ DEX 页面发送策略设置、配对策略切换、双腿实盘与单边剥头�
    - `scheduleHedgeAndMarkout` 不再覆写 `order.hedgeExpectedPx`（仅当其为 `null` 时兜底填入），同时用局部 `fillHedgeExpectedPx` 传给 `pendingHedges.expectedHedgePx` 与 `positions` 初始化，保持 `hedgeSlipBps` 仍准确刻画「成交瞬间到对冲执行」滑点；并在 `order.note` 附加 `｜成交预期对冲 X（挂单期漂移 ±Y.YY bps）`，便于通过只读遥测直接审计挂单驻留期对冲腿漂移。
 - **失败时的表现与回滚**：仅影响模拟盘报价/撤单判定与订单备注，无真实下单与库迁移；回退 **`v0.229.1`**（`78cfe08f`）即可无损恢复。
 
+### 66.12 预测挂单利润放大优化：同标的场所综合择优、平仓留利守成与改挂防抖（R2，回滚版本 `v0.249.0`）
+
+针对线上观察盘实测（6 个美股自适应配对近 2 小时返佣前转正至 `+$0.31`、含返佣 `+$1.75`，但近 100 笔拆解暴露两大结构性漏口：一是宽点差 `rh` 因自适应 `minEdgeBps` 含 `0.75 * spreadLBps` 导致挂单更远、`expectedEdgeBps` 虚高，反而反向挤占窄点差 `lighter` 的同标的开仓锁；二是开仓平均吃进 `+3.00 bps` 而平仓平均吐回 `-2.35 bps`，源于自适应 `exitEdgeBps` 偏低（`0.45–0.69 bps`）、`closeTargetPnlBps` 在 `holdRatio = 0.5` 即归零至保本且平仓对冲漂移撤单底线卡死在 `min(0, targetPnl)`；同时常规改挂频繁推高 `filled_during_cancel` 至 29%），落地三项优化（零 SQLite 表结构变更、零配置键与前端变更；风险等级 **R2**，回滚版本 **`v0.249.0`**，`4c7bfe12`）：
+
+1. **同标的跨对冲场所开仓综合评分（[maker-signal.ts](../src/varlighter/maker-signal.ts)、[maker-paper.ts](../src/varlighter/maker-paper.ts)）**：
+   - 新增纯函数 `computeOpenVenueScoreBps`：`touchEdgeBps = expectedEdgeBps - offsetFromSameBps` 先精确剥离退远挂单制造的虚高边际（不截断负 `offset`，点差内侧挂单与一档挂单同口径可比），再扣后排挂单成交率惩罚 `0.25 * max(0, offsetFromSameBps)`、平仓对冲半点差与 Taker 费 `0.5 * spreadLBps + lighterTakerFeeBps` 及跨所基差抖动惩罚 `0.25 * basisElVolBps`；非有限输入统一安全清洗并限幅，确保排序比较器恒满足严格弱序。
+   - `maker-paper.ts` 抽离 `scoreOpenSignal` 供 `stepPairs` 与 `stepPair` 严格同源调用（对冲腿点差采用即时与 EWMA 对半融合），`stepPairs` 预评阶段补齐幂等 `observeAdaptive` 调用，彻底消除「宽点差场所反向锁死窄点差场所」的倒挂；原有 5s 驻留期、`1.0 bps` 滞回与撤清前零并发约束保持不变。
+2. **平仓利润留存与正收益对冲漂移护栏（[maker-adaptive.ts](../src/varlighter/maker-adaptive.ts)、[maker-signal.ts](../src/varlighter/maker-signal.ts)）**：
+   - 自适应 `exitEdgeBps` 由 `0.35 * costFloor + 0.15 * tick` 抬升至 `clamp(max(0.8, 0.5 * minEdgeBps, 0.75 * costFloor + 0.35 * spreadE + 0.25 * tick), 0.5, min(6.0, minEdgeBps - 0.5))`，保留 `0.5 <= exitEdgeBps <= min(6.0, minEdgeBps - 0.5)` 不变量。
+   - `closeTargetPnlBps` 增设前 `25%` 持仓满额守成平台期（`<= 0.25` 守住 `100%` `profitTarget`、`0.25–0.75` 线性衰减至 0、`0.75–1.0` 精确保本、`>= 1.0` 保持有界让利上限），同步将平仓 `effectiveSkewBps` 与毒流容忍中段节点由 `0.5` 延后至 `0.75`。
+   - `checkHedgeEdgeCancelForOrder` 平仓成本锚（及无锚回退）撤单底线由 `min(0, targetPnl)` 升级为与开仓同构的 `targetPnl <= 0 ? targetPnl : max(0, targetPnl - max(0.5, 0.4 * targetPnl))`，在盈利被对冲腿逆向漂移吞光前即时撤单并以 0ms 冷却重挂。
+3. **温和改挂防抖（[maker-adaptive.ts](../src/varlighter/maker-adaptive.ts)、[maker-paper.ts](../src/varlighter/maker-paper.ts)）**：
+   - 自适应 `requoteDriftBps` 抬升至 `clamp(max(2.0 * tick, 0.60 * spreadE, 1.0 * vol, 2.0), 2.0, 12.0)`，`minQuoteLifeMs` 抬升至 `clamp(roundStep(max(cycleMs * 2.5, 2_500) * lifeScale, 50), 2_200, 8_000)`（`lifeScale ∈ [0.85, 1.8]`），开仓对冲失效撤单单侧冷却由 `min(500, toxicCooldownMs)` 调整为 `min(1_000, toxicCooldownMs)`；毒流与对冲失效即时撤单通道及平仓 0ms 冷却完全保留。
+- **失败时的表现与回滚**：仅涉及观察模式模拟盘内存评分与报价/撤单计算，无真实下单、无配置键与数据库结构改动；需回退时直接切回 **`v0.249.0`**（`4c7bfe12`）即可无损恢复。
+
 ## 67. 薄边际连续净库存滚动套利、XYZ 独立子账户与跨所保证金守卫（R3，已验收，回滚版本 v0.221.0）
 
 基于对 Atoma RWA 实盘（5 个月 3,382 小时链上净值 + Hyperliquid 主/子账户全量成交与 Lighter 对照分析）的复盘，将「低成本跨所 RWA 薄边际均值回归（阶段 1）」与「连续净库存滚动、`xyz` 独立 Hyperliquid 子账户隔离、跨所保证金率自动减仓 Guardian（阶段 2）」整体纳入 `dexspread` 自适应套利体系。

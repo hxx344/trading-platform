@@ -1478,3 +1478,122 @@ test('对冲腿边际失效即时撤单绕过 minQuoteLifeMs 与平仓 1.5x 防�
   const newClose = sim.activeOrders().find(o => o.side === 'sell' && o.role === 'close');
   assert.ok(newClose && newClose.id !== closeSell.id, '平仓撤单 0ms 冷却后应立即重挂');
 });
+
+test('同标的自适应开仓择优防倒挂：窄点差 Lighter 胜出宽点差 RH，满 5s 切权且撤清前零并发', () => {
+  const PAIR_L = 'lighter:NVDA|entropy:NVDA';
+  const PAIR_R = 'rh:NVDA|entropy:NVDA';
+  let clock = 2_500_000;
+  const sim = createMakerPaperSimulator({ now: () => clock });
+  sim.updateConfig({
+    on: true,
+    limits: { maxOpen: 2 },
+    paper: { strictness: 'optimistic', simPlaceLatencyMs: 0, simCancelLatencyMs: 500, simFillNotifyMs: 100, simHedgeLatencyMs: 100 },
+    pairs: {
+      [PAIR_L]: { ...DEFAULT_MAKER_PAIR, enabled: true, adaptive: true, toxicMoveBps: 100 },
+      [PAIR_R]: { ...DEFAULT_MAKER_PAIR, enabled: true, adaptive: true, toxicMoveBps: 100 },
+    },
+  });
+
+  const makePairCtx = (pairKey: string, hedgeVenue: 'lighter' | 'rh', bidL: number, askL: number): MakerPairMarketContext => ({
+    ...makeCtx(clock, { bidE: 182.00, askE: 182.03, bidL, askL, microB: 182.015 }),
+    pairKey,
+    hedgeVenue,
+    lighterSpec: { ...LIGHTER_SPEC, venue: hedgeVenue },
+  });
+
+  // 1. 预热 6 拍：Lighter 窄点差（182.005/182.025，约 1.10 bps），RH 同中价但宽点差（181.985/182.045，约 3.30 bps）
+  // 故意把 RH 排在数组前面，验证自适应启用后不会因 RH minEdgeBps 更高/挂更远而反压 Lighter
+  for (let i = 0; i < 6; i++) {
+    clock += 1_000;
+    const ctxR = makePairCtx(PAIR_R, 'rh', 181.985, 182.045);
+    const ctxL = makePairCtx(PAIR_L, 'lighter', 182.005, 182.025);
+    sim.stepPairs([ctxR, ctxL], clock);
+  }
+  const adapL = sim.adaptiveOf(PAIR_L, clock);
+  const adapR = sim.adaptiveOf(PAIR_R, clock);
+  assert.ok(adapL.ready && adapR.ready, '双配对自适应均应完成预热');
+  assert.ok(adapR.effective.minEdgeBps > adapL.effective.minEdgeBps, `宽点差 RH minEdgeBps(${adapR.effective.minEdgeBps}) 应高于 Lighter(${adapL.effective.minEdgeBps})`);
+  assert.ok(sim.activeOrders().length > 0 && sim.activeOrders().every(o => o.pairKey === PAIR_L), '即使 RH 排在前面且 minEdgeBps 更高，开仓权仍须归窄点差 Lighter');
+  assert.equal(sim.openOwnerForSymbol('NVDA')?.pairKey, PAIR_L);
+
+  // 2. 反转盘口质量：RH 变为极窄点差且买盘更优，Lighter 变为宽点差；持续推进满 6s（超 5s 驻留与 5s 自适应刷新）触发礼貌让权
+  let sawPendingCancel = false;
+  for (let i = 0; i < 8; i++) {
+    clock += 1_000;
+    const ctxR = makePairCtx(PAIR_R, 'rh', 182.03, 182.04);
+    const ctxL = makePairCtx(PAIR_L, 'lighter', 181.97, 182.05);
+    sim.stepPairs([ctxL, ctxR], clock);
+    const active = sim.activeOrders();
+    const openOwners = new Set(active.filter(o => o.role === 'open').map(o => o.pairKey));
+    assert.ok(openOwners.size <= 1, '同标的任意时刻严禁双场所并发存在开仓挂单');
+    if (active.some(o => o.pairKey === PAIR_L && o.status === 'pending_cancel')) sawPendingCancel = true;
+  }
+  assert.ok(sawPendingCancel || sim.openOwnerForSymbol('NVDA')?.pairKey === PAIR_R);
+  // 再推进 600ms 确保任何在途撤单落地且 RH 正式接管
+  clock += 600;
+  sim.stepPairs([
+    makePairCtx(PAIR_L, 'lighter', 181.97, 182.05),
+    makePairCtx(PAIR_R, 'rh', 182.03, 182.04),
+  ], clock);
+  assert.equal(sim.openOwnerForSymbol('NVDA')?.pairKey, PAIR_R, 'Lighter 劣化且满驻留期撤清后，RH 应顺利接管开仓权');
+});
+
+test('平仓守成期对冲腿小幅漂移触发正收益保护撤单并 0ms 冷却立即重挂', () => {
+  let clock = 2_800_000;
+  const sim = createMakerPaperSimulator({ now: () => clock });
+  sim.updateConfig({
+    on: true,
+    paper: { strictness: 'optimistic', simPlaceLatencyMs: 0, simCancelLatencyMs: 200, simFillNotifyMs: 100, simHedgeLatencyMs: 100 },
+    pairs: {
+      [PAIR]: {
+        ...DEFAULT_MAKER_PAIR,
+        enabled: true,
+        minEdgeBps: 3.0,
+        exitEdgeBps: 2.5,
+        safetySkewBps: 0.5,
+        maxHoldSec: 120,
+        minQuoteLifeMs: 4_000,
+        requoteDriftBps: 30,
+        toxicMoveBps: 100,
+        toxicCooldownMs: 2_000,
+      },
+    },
+  });
+
+  // 1. 开多仓并完成对冲（entryE = 182.00, entryL = 182.08，买盘开仓锁定约 +4.4 bps）
+  sim.stepPair(makeCtx(clock, { bidE: 182.00, askE: 182.10, bidL: 182.08, askL: 182.12, microB: 182.04 }), clock);
+  const openBuy = sim.activeOrders().find(o => o.side === 'buy' && o.role === 'open')!;
+  assert.ok(openBuy);
+  clock += 100;
+  sim.stepPair(makeCtx(clock, { bidE: 182.00, askE: 182.10, bidL: 182.08, askL: 182.12, microB: 182.04 }), clock);
+  clock += 100;
+  sim.stepPair(makeCtx(clock, { bidE: openBuy.quotePrice - 0.05, askE: openBuy.quotePrice - 0.01, bidL: 182.08, askL: 182.12, microB: 182.04 }), clock);
+  clock += 250;
+  const postHedgeCtx = makeCtx(clock, { bidE: 182.00, askE: 182.10, bidL: 182.08, askL: 182.12, microB: 182.04 });
+  sim.tickTimers(clock, () => postHedgeCtx);
+  sim.stepPair(postHedgeCtx, clock);
+
+  const pos = sim.activePositions()[0]!;
+  assert.ok(pos && !pos.hedgePending);
+  const closeSell = sim.activeOrders().find(o => o.side === 'sell' && o.role === 'close')!;
+  assert.ok(closeSell, '开仓对冲后应立即挂出高目标止盈平仓卖单');
+  clock += 100;
+  sim.stepPair(makeCtx(clock, { bidE: 182.00, askE: 182.10, bidL: 182.08, askL: 182.12, microB: 182.04 }), clock);
+  assert.equal(sim.activeOrders().find(o => o.id === closeSell.id)?.status, 'resting');
+
+  // 2. 仍在守成平台期（holdRatio < 0.25）且仅过 100ms（<< 4000ms minQuoteLifeMs）：
+  // Lighter 卖一向上漂移 +0.03（约 1.65 bps），使当前挂单实时净利从 ~+2.5 bps 降至 ~+0.85 bps（仍为正，未跌破 0 保本，但已击穿 closeFloorBps=1.5 - buffer=0.25 = 1.25 bps）
+  clock += 100;
+  const driftedAskL = Number((182.12 + 0.03).toFixed(2));
+  sim.stepPair(makeCtx(clock, { bidE: 182.00, askE: 182.10, bidL: driftedAskL - 0.04, askL: driftedAskL, microB: 182.04 }), clock);
+  const afterDrift = sim.activeOrders().find(o => o.id === closeSell.id)!;
+  assert.equal(afterDrift.status, 'pending_cancel', '守成期实时净利虽仍为正，但跌破正收益护栏须绕过 minQuoteLifeMs 即时撤单');
+  assert.match(afterDrift.cancelReason ?? '', /对冲腿漂移致平仓实时净利/);
+
+  // 3. 200ms 撤单落地后（保持 askE 不越过原卖挂价避免撤单在途被扫穿成交），平仓 0ms 冷却立即以更高卖价重挂守住利润
+  clock += 250;
+  sim.stepPair(makeCtx(clock, { bidE: 182.00, askE: 182.10, bidL: driftedAskL - 0.04, askL: driftedAskL, microB: 182.04 }), clock);
+  const reQuoted = sim.activeOrders().find(o => o.side === 'sell' && o.role === 'close');
+  assert.ok(reQuoted && reQuoted.id !== closeSell.id, '撤清后平仓单应 0ms 冷却立即重挂');
+  assert.ok(reQuoted.quotePrice > closeSell.quotePrice, `重挂卖价 (${reQuoted.quotePrice}) 须高于原卖价 (${closeSell.quotePrice}) 以守住盈利`);
+});

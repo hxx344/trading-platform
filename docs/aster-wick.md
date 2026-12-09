@@ -444,7 +444,7 @@ WAL 模式、`schema_version = 1`，不改动 `executor-live.sqlite`：
 | 身份 | 引擎所在 | 理由 |
 | --- | --- | --- |
 | `binanceSource = 'dedicated'`（专用 Binance 账户） | **工作线程** | 不与原油、原生跨所、Apyx 共账户，没有 L205 跨模块同步判定 |
-| `binanceSource = 'oil'`（复用原油 Binance） | **主线程，与现在完全相同**（v0.246.0 起也在工作线程，L205 由主线程统一裁决，见第 22 节） | 原生跨所 `checkExternalNativeConflict`、Apyx `peerBusySymbols` 需要与接针 `busySymbols()` 同步互判（L205）；跨线程镜像存在检查与下单之间的空窗，本期不做 |
+| `binanceSource = 'oil'`（复用原油 Binance） | **工作线程**（v0.241.0–v0.245.0 留在主线程） | v0.246.0 起 L205 由主线程裁决方统一判定：工作线程先申请、获准后才挂单，原生跨所与 Apyx 照旧同步查主线程持有的占用，见第 22 节。v0.245.0 及以前留在主线程，是因为跨线程镜像在检查与下单之间有空窗 |
 
 页面换绑在两种身份间切换时，沿用现有「代」机制：旧代完整 `drain` 并退出（工作线程等 `exit` 事件）后才起新代，同一时刻只有一个引擎、一个库写者。
 
@@ -726,13 +726,13 @@ WAL 模式、`schema_version = 1`，不改动 `executor-live.sqlite`：
 ### 22.6 影响面（待改文件清单）
 
 - `src/aster-wick/engine.ts`：新增依赖 `l205Claims`（`claim(symbols, reason, signal)`、`release(symbols)`、`localBlocked()`；最后一个返回最近一次收到的集合，或「过期／出错」），替换 `readLocalL205Blocked`。在 22.2 第 2 条列出的四个时刻加申请；`tick` 末尾计算「仍需持有」并释放；冷却恢复改为先申请、下一拍再切换。`busySymbols()` 语义不变。
-- `src/aster-wick/quoter.ts`：新增「槽有任何活动」的标的列表（含 `inFlight`、`awaitingCancelTerminal`、`pendingCancel`）。
+- `src/aster-wick/quoter.ts`：新增「槽有任何活动」的标的列表（含 `inFlight`、`awaitingCancelTerminal`；`pendingCancel` 不计入，见 22.11）。
 - `src/aster-wick/worker-protocol.ts`：22.3 的消息与校验；`WickWorkerData.binanceSource`；`ready` 附带 `forcedClaims`。
 - `src/aster-wick/worker-main.ts`：原油身份建引擎时，接上经消息实现的 `l205Claims`；`l205Check` 使用 `readVenueBinanceL205` 与最近一次 `l205Local` 的并集。
 - `src/service/aster-wick-thread.ts`：处理 `claim`/`release`；按 22.2 第 5 条定时推送 `l205Local`；转交 `forcedClaims`。
 - `src/service/aster-wick.ts`：`usesWorker` 对原油身份放行；`claims` 的保存、裁决、崩溃冻结与收缩；工作线程原油身份下 `busySymbols`/`oilSwitchBlockers` 的取值；主线程引擎改用同步版 `l205Claims`。
 - `src/aster-wick/store.ts`：只读账本读取增加「未结清的实盘标的」（如果现有 `crashLedgerBlockers` 用的读取给不出标的）。
-- 测试：`test/aster-wick-thread.test.ts`、`test/aster-wick.test.ts`、`test/aster-wick-setup.test.ts`（见 22.7）；按需更新 `scripts/test-durations.json`。
+- 测试：`test/aster-wick-claims.test.ts`（新增）、`test/aster-wick-thread.test.ts`、`test/aster-wick.test.ts`、`test/fixtures/wick-fake-engine.ts`（见 22.7、22.11）。`test/aster-wick-setup.test.ts` 实际不需要改。
 - 文档：本节回填、`docs/live-results.md` 待实测项、`docs/reviews/` 审查记录。
 - **明确不改**：`src/service/main.ts`（`checkExternalNativeConflict`、Apyx `peerBusySymbols`、`openAsterWick` 入参都沿用；编码时若发现必须改，就在配对下线发布后的 `main.ts` 上改）、`src/native-spread/*`、`src/apyx/*`、`src/service/oil.ts`、`aster-wick.sqlite` 与执行器库结构（零迁移）、`deploy/`、`web/`，以及对冲、平仓、撤改挂状态机。
 
@@ -781,8 +781,9 @@ WAL 模式、`schema_version = 1`，不改动 `executor-live.sqlite`：
     - 连亏冷却到期：`cooldownResumeClaimed`。首拍只发申请并保持 `paused`，答复后，同一生命周期代的下一拍才置 `running`。
   - 被拒的标的移出 `universe.active`，记入 `excluded`，类别 `l205`，原因用主线程文案。
   - **挂单门槛**（比方案多加的一层）：实盘每拍把选币池里未获准的标的并入 `blockedSymbols`，因此报价器只会在已获准的标的上挂单。这些标的在运行中每 5 秒最多补申请一次。即使释放与使用之间出现交错，也不会在未获准的标的上挂单。
-  - **释放**：每拍结束时调用 `releaseUnneededClaims`。仍需持有的标的为：实盘运行中的选币池、等待冷却恢复的选币池、`quoter.activeSlotSymbols()` 中任何槽有活动的标的（有挂单、`inFlight`、等待撤单终态或待撤），以及账本里的实盘持仓、待人工核对仓位、未记账委托、未终结实盘委托和 `inflight`/`unknown` 实盘对冲。申请在途、生命周期命令执行中、存储已关闭时都不释放。
+  - **释放**：每拍结束时调用 `releaseUnneededClaims`。仍需持有的标的为：实盘运行中的选币池、等待冷却恢复的选币池、`quoter.activeSlotSymbols()` 中任何槽有活动的标的（有挂单、`inFlight`、等待撤单终态），以及账本里的实盘持仓、待人工核对仓位、未记账委托、未终结实盘委托和 `inflight`/`unknown` 实盘对冲。申请在途、生命周期命令执行中、存储已关闭时都不释放。
   - `busySymbols()` 在实盘模式下改用 `activeSlotSymbols()`，补上 `pausing` 期间下单仍在途的空窗。
+  - `activeSlotSymbols()` 不计 `pendingCancel`（首轮审查 P1）：这个标记只会和 `inFlight` 或 `order` 一起置上，单独计入没有增量；而 `cancelAll` 置上后，撤单终态时并不复位它，计入会让暂停、停止、急停、断流或推送过期撤单后的标的永远不释放。`hasUnsettledLiveSlots()` 计入它是 v0.245.0 以前就有的口径（只影响保证金校准跳过本轮），本期不动，另行登记。
   - 每拍的本地 L205 改读 `localBlocked()`。读数过期或出错时撤掉全部挂单、本拍不挂单，日志只在状态切换时记一次。
   - `adoptForcedClaims()` 在冷启动结束、通知主线程 `ready` 之前调用，返回账本未结清标的与有活动的槽所在的标的，并记为已获准。
 - **主线程裁决**（`src/service/aster-wick-claims.ts` 的 `WickClaimArbiter`，每个管理器一个，只服务原油身份）：
@@ -808,6 +809,8 @@ WAL 模式、`schema_version = 1`，不改动 `executor-live.sqlite`：
   - 启动专用身份那一代时清空裁决方；页面移除凭据成功后也清空。
 - **原油凭据会不会运行中更换**（22.2 第 9 条的核实）：原油凭据从 `secrets.json` 的 `exchanges.binance` 在服务启动时读入。「从工作台导入」写入密钥会改配置并重启服务（`docs/module-import.md` 第 4 条），所以运行中不会更换，不需要额外换代。
 - **测试**：
-  - `test/aster-wick-claims.test.ts`：裁决方与 22.4 交错，即 R1、R2、R4、R6/R7、读库失败、R12 强制占用与告警、崩溃收缩；工作线程客户端的串行、超时补释放并按序回放、停止、过期与乱序；新消息的格式校验。
-  - `test/aster-wick-thread.test.ts` 新增 4 项：原油身份走工作线程且凭据只在 `workerData`、就绪前 409、强制占用、申请拒绝释放与推送；读库失败整批拒绝并随推送送达；崩溃冻结后按复核结果收缩或保持；独立与原油互相换绑。
-  - `test/aster-wick.test.ts` 新增 4 项引擎用例：释放条件与 `pausing` 空窗、强制占用与运行选币池保持、只在获准标的挂单与补申请、推送过期撤单停挂、冷却恢复先申请后切换。
+  - `test/aster-wick-claims.test.ts`：裁决方与 22.4 交错，即 R1、R2、R4、R6/R7、读库失败、R12 强制占用（下一代 `ready` 整体替换冻结的旧占用）与告警、崩溃收缩；工作线程客户端的串行、超时补释放并按序回放、停止、过期与乱序；新消息的格式校验。
+  - `test/aster-wick-thread.test.ts` 新增 6 项，用的是同线程替身（`runWickWorker` 在本线程运行，消息经结构化克隆），不是真实 `worker_threads`：原油身份走工作线程且凭据只在 `workerData`、就绪前 409、强制占用、申请拒绝释放与推送；读库失败整批拒绝并随推送送达；崩溃冻结后按复核结果收缩或保持；运行失败（退出码 3）后收缩；独立与原油互相换绑；线程桥的变化即推、心跳重发、答复后补推与退出停推。
+  - `test/aster-wick.test.ts` 新增 8 项：释放条件与 `pausing` 空窗、账本各类未结项（实盘持仓、待人工核对、待记账成交、在途对冲）挡住释放、强制占用与运行选币池保持、只在获准标的挂单与补申请、推送过期撤单停挂、冷却恢复先申请后切换、实盘启动按 `start` 申请且重启自动恢复后按 `scan` 申请、扫描申请期间读代际变化不采用该轮结果；以及报价器 `cancelAll` 撤单终态后不再计入占用（P1 回归）。
+  - 测试里的同步判定（`nativeCheck`）照抄 `src/service/main.ts` 的 `checkExternalNativeConflict` 接针部分，两处改动时要一起改。
+  - **未覆盖、留待实测**：真实 `worker_threads` 下的原油身份（生产 `buildWickWorkerEngine` 依赖真实交易所）、推送心跳停 3 秒的真实时序、主线程 250 ms 读库的耗时。

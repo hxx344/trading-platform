@@ -14,6 +14,8 @@ export interface FakeEngineOptions {
   crashOnUniverse?: boolean;
   /** What adoptForcedClaims reports at ready (oil identity). */
   forcedClaims?: string[];
+  /** The run loop throws once this settles: the worker reports `failed` and exits 3 (a controlled exit). */
+  failRunLoop?: Promise<void>;
 }
 
 export interface FakeEngineHandle {
@@ -44,7 +46,10 @@ export function fakeEngine(options: FakeEngineOptions = {}): FakeEngineHandle {
   const engine = {
     initialize: options.initialize ?? (async () => undefined),
     async runLoop(ctx: { stopped(): boolean; pause(ms: number): Promise<void> }) {
-      while (!ctx.stopped() && !stopping) await ctx.pause(20);
+      let failed = false;
+      void options.failRunLoop?.then(() => { failed = true; });
+      while (!ctx.stopped() && !stopping && !failed) await ctx.pause(20);
+      if (failed) throw new Error('fixture run failure');
     },
     beginStop() { stopping = true; status = 'draining'; },
     drain() {

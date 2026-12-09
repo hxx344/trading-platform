@@ -1451,13 +1451,15 @@ export class WickQuoter {
   }
 
   /**
-   * Symbols with any slot activity: an order, a place, modify or cancel still being sent, a cancel awaiting its end, or
-   * a cancel queued behind an in-flight call. Unlike listSlotSummaries it includes slots whose order is not known yet.
+   * Symbols with any slot activity: an order, a place, modify or cancel still being sent, or a cancel awaiting its end.
+   * Unlike listSlotSummaries it includes slots whose order is not known yet. `pendingCancel` is left out on purpose: it is
+   * only ever set together with `inFlight` or `order`, and cancelAll leaves it set after the cancel ends, so counting it
+   * would hold the L205 claim forever after a pause, stop or outage (22.2 item 4).
    */
   activeSlotSymbols(): Set<string> {
     const set = new Set<string>();
     for (const slot of this.slots.values()) {
-      if (slot.order || slot.inFlight || slot.awaitingCancelTerminal || slot.pendingCancel) set.add(slot.symbol);
+      if (slot.order || slot.inFlight || slot.awaitingCancelTerminal) set.add(slot.symbol);
     }
     return set;
   }

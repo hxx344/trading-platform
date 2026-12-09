@@ -7270,3 +7270,182 @@ test('接针 L205 裁决（引擎）：连亏冷却到期先申请、本拍保�
     cleanDir(dir);
   }
 });
+
+test('接针 L205 裁决（报价器）：cancelAll 撤单终态后槽位不再计入占用（pendingCancel 残留不得锁住占用）', async () => {
+  const dir = tempDir();
+  try {
+    let clock = 1_700_000_000_000;
+    const store = openWickStore(dir, () => clock);
+    const feed = new BinanceBookFeed({ now: () => clock });
+    feed.ingestPayload({ s: 'ALGOUSDT', b: '0.1999', B: '10000', a: '0.2001', A: '10000', T: clock });
+    let placed = 0;
+    const aster = makeFakeAsterApi({
+      placeLimit: async (_acc, req, opts) => {
+        opts.beforeSend();
+        placed++;
+        return {
+          clientOrderId: req.clientOrderId, orderId: `c-${placed}`, symbol: req.symbol, side: req.side, positionSide: req.positionSide,
+          price: req.price, quantity: req.quantity, filledQuantity: '0', averagePrice: null, status: 'new', updateTime: clock,
+        };
+      },
+      cancelOrder: async (_acc, _symbol, clientOrderId, opts) => {
+        opts.beforeSend();
+        const row = store.getOrder(clientOrderId)!;
+        return {
+          clientOrderId, orderId: row.exchangeOrderId ?? 'c-x', symbol: row.symbol, side: row.side, positionSide: 'BOTH',
+          price: row.price, quantity: row.qty, filledQuantity: '0', averagePrice: null, status: 'canceled', updateTime: clock,
+        };
+      },
+    });
+    const quoter = new WickQuoter({
+      asterAccountId: '0x0000000000000000000000000000000000000014',
+      aster, feed, store, onFill: () => undefined, now: () => clock,
+    });
+    const sig = new AbortController().signal;
+    await quoter.reconcileAll({
+      universe: [SAMPLE_UNIVERSE_ENTRY], config: DEFAULT_WICK_CONFIG, mode: 'live',
+      canOpenNew: true, blockedSymbols: new Set(), signal: sig,
+    });
+    assert.equal(placed, 2);
+    assert.deepEqual([...quoter.activeSlotSymbols()], ['ALGOUSDT'], '有挂单时计入占用');
+    clock += 100;
+    await quoter.cancelAll('live', sig);
+    assert.equal(quoter.activeOrderCount(), 0, '撤单回报终态后槽位清空');
+    assert.equal(store.listActiveOrders('live').length, 0);
+    assert.deepEqual([...quoter.activeSlotSymbols()], [], '撤单终态后不再计入占用，暂停或停止后占用可释放');
+    store.close();
+  } finally { cleanDir(dir); }
+});
+
+test('接针 L205 裁决（引擎）：释放条件——实盘持仓、待人工处理、待记账成交、在途对冲期间不释放', async () => {
+  const dir = tempDir();
+  const fake = fakeClaims();
+  const engine = makeStubEngine(dir, { l205Claims: fake.claims });
+  try {
+    await engine.initialize(new AbortController().signal);
+    const e = internals(engine);
+    e.mode = 'live';
+    e.status = 'paused';
+    const open = { POSUSDT: false, ATTUSDT: false, UNAUSDT: false, HEDUSDT: false };
+    // The ledger rows themselves are covered by the store tests; here only which ledger list keeps which claim matters.
+    const store = engine.store as unknown as Record<string, unknown>;
+    const saved = Object.fromEntries(['listActivePositions', 'listAttentionPositions', 'listUnaccountedOrders', 'listUnsettledHedges'].map(key => [key, store[key]]));
+    store.listActivePositions = (mode?: string) => open.POSUSDT && mode === 'live' ? [{ symbol: 'POSUSDT', mode: 'live' }] : [];
+    store.listAttentionPositions = () => open.ATTUSDT ? [{ symbol: 'ATTUSDT' }] : [];
+    store.listUnaccountedOrders = () => open.UNAUSDT ? [{ symbol: 'UNAUSDT' }] : [];
+    store.listUnsettledHedges = () => open.HEDUSDT
+      ? [{ symbol: 'HEDUSDT', mode: 'live', status: 'inflight' }, { symbol: 'SHDUSDT', mode: 'shadow', status: 'inflight' }]
+      : [];
+    try {
+      const symbols = Object.keys(open) as (keyof typeof open)[];
+      for (const symbol of [...symbols, 'SHDUSDT']) e.grantedClaims.add(symbol);
+      for (const symbol of symbols) open[symbol] = true;
+      e.releaseUnneededClaims();
+      assert.deepEqual(fake.released, [['SHDUSDT']], '账本仍有未结项时不释放，影子对冲不占实盘标的');
+      for (const symbol of symbols) {
+        open[symbol] = false;
+        e.releaseUnneededClaims();
+        assert.deepEqual(fake.released.at(-1), [symbol], `${symbol} 结清后才释放`);
+      }
+      assert.deepEqual(engine.grantedClaimSymbols(), []);
+    } finally {
+      Object.assign(store, saved);
+    }
+  } finally {
+    await engine.drain();
+    cleanDir(dir);
+  }
+});
+
+test('接针 L205 裁决（引擎）：实盘启动按 start 申请、被拒标的不上线；重启自动恢复后扫描按 scan 申请', async () => {
+  const dir = tempDir();
+  const clock = Date.UTC(2026, 11, 9, 4, 0, 0);
+  const calls: [string[], string][] = [];
+  const deny = new Map([['BBBUSDT', '原生跨所套利规则占用（同 Binance 账户 L205 隔离）']]);
+  const autoClaims: WickL205Claims = {
+    claim: async (symbols, reason) => {
+      calls.push([[...symbols].sort(), reason]);
+      return {
+        granted: symbols.filter(symbol => !deny.has(symbol)),
+        denied: symbols.filter(symbol => deny.has(symbol)).map(symbol => ({ symbol, reason: deny.get(symbol)! })),
+      };
+    },
+    release: () => undefined,
+    localBlocked: () => new Map(),
+  };
+  const entry = (symbol: string): UniverseSymbolEntry => ({
+    ...SAMPLE_UNIVERSE_ENTRY, symbol, baseAsset: symbol.replace(/USDT$/, ''),
+    rules: { ...SAMPLE_RULES, symbol, baseAsset: symbol.replace(/USDT$/, '') },
+  });
+  const scripted = (engine: WickEngine) => {
+    (engine.scanner as unknown as { scan: () => Promise<unknown> }).scan = async () => ({
+      scannedAt: clock, active: [entry('AAAUSDT'), entry('BBBUSDT')], excluded: [], l205BlockedSymbols: [], error: null,
+    });
+  };
+  const viewOf = (engine: WickEngine) =>
+    (engine as unknown as { universe: { active: { symbol: string }[]; excluded: { symbol: string; category: string }[] } }).universe;
+  const e1 = makeStubEngine(dir, { now: () => clock, l205Claims: autoClaims });
+  scripted(e1);
+  let e2: WickEngine | null = null;
+  try {
+    await e1.initialize(new AbortController().signal);
+    const started = await e1.start({ requestId: '10000000-0000-4000-8000-0000000002a1', mode: 'live', confirmLive: true }, 'sess-claims');
+    assert.equal(started.status, 'running');
+    assert.deepEqual(calls[0], [['AAAUSDT', 'BBBUSDT'], 'start'], '实盘启动先按 start 申请再生效');
+    assert.deepEqual(viewOf(e1).active.map(u => u.symbol), ['AAAUSDT'], '被拒标的不上线');
+    assert.deepEqual(viewOf(e1).excluded.filter(x => x.symbol === 'BBBUSDT').map(x => x.category), ['l205']);
+    assert.deepEqual(e1.grantedClaimSymbols(), ['AAAUSDT']);
+    await e1.drain();
+
+    calls.length = 0;
+    e2 = makeStubEngine(dir, { now: () => clock + 5_000, l205Claims: autoClaims });
+    scripted(e2);
+    await e2.initialize(new AbortController().signal);
+    assert.equal(e2.stateView().status, 'running', '实盘核验干净后自动恢复');
+    assert.ok(calls.every(([, reason]) => reason === 'autoResume' || reason === 'scan'), `自动恢复只按 autoResume / scan 申请：${JSON.stringify(calls)}`);
+    await (e2 as unknown as { refreshUniverse(signal: AbortSignal): Promise<void> }).refreshUniverse(new AbortController().signal);
+    assert.equal(calls.at(-1)?.[1], 'scan', '运行中扫描按 scan 申请');
+    assert.ok(calls.at(-1)?.[0].includes('BBBUSDT'), '曾被拒的标的每轮重新申请');
+    assert.deepEqual(viewOf(e2).active.map(u => u.symbol), ['AAAUSDT']);
+    assert.deepEqual(e2.grantedClaimSymbols(), ['AAAUSDT']);
+  } finally {
+    await e1.drain();
+    if (e2) await e2.drain();
+    cleanDir(dir);
+  }
+});
+
+test('接针 L205 裁决（引擎）：扫描申请未答复时读代际变化则不采用该轮选币池，迟到获准的标的在不再需要时交还', async () => {
+  const dir = tempDir();
+  const fake = fakeClaims();
+  const engine = makeStubEngine(dir, { l205Claims: fake.claims, allowAutoResume: false });
+  try {
+    await engine.initialize(new AbortController().signal);
+    const e = internals(engine) as EngineInternals & {
+      readGeneration: number;
+      refreshUniverse(signal: AbortSignal, reason?: string | null): Promise<void>;
+    };
+    (engine.scanner as unknown as { scan: () => Promise<unknown> }).scan = async () => universeOf(['AAAUSDT', 'BBBUSDT'], Date.now());
+    e.mode = 'live';
+    e.status = 'running';
+    e.setUniverse(universeOf(['OLDUSDT'], Date.now()));
+    e.grantedClaims.add('OLDUSDT');
+    const scan = e.refreshUniverse(new AbortController().signal);
+    await flush();
+    assert.deepEqual(fake.calls.map(call => [call.symbols.sort(), call.reason]), [[['AAAUSDT', 'BBBUSDT'], 'scan']]);
+    await e.refreshUniverse(new AbortController().signal);
+    assert.equal(fake.calls.length, 1, '扫描在途时不重复扫描、不重复申请');
+    e.readGeneration++;
+    e.status = 'paused';
+    fake.calls[0]!.settle({ granted: ['AAAUSDT', 'BBBUSDT'], denied: [] });
+    await scan;
+    const view = (engine as unknown as { universe: { active: { symbol: string }[] } }).universe;
+    assert.deepEqual(view.active.map(u => u.symbol), ['OLDUSDT'], '代际变化后不采用该轮结果');
+    assert.deepEqual(engine.grantedClaimSymbols(), ['AAAUSDT', 'BBBUSDT', 'OLDUSDT'], '迟到获准仍记入，交由释放条件统一交还');
+    e.releaseUnneededClaims();
+    assert.deepEqual([...(fake.released.at(-1) ?? [])].sort(), ['AAAUSDT', 'BBBUSDT', 'OLDUSDT'], '暂停且无活动后一并交还');
+  } finally {
+    await engine.drain();
+    cleanDir(dir);
+  }
+});

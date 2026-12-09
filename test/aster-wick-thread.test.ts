@@ -967,3 +967,88 @@ test('管理器：独立与原油身份互相换绑，新一代就绪前原生 4
     cleanDir(dir);
   }
 });
+
+test('线程桥（原油身份）：本地 L205 读数变化即推，不变时按心跳重发；申请答复后立即推一次；线程退出后停推', async () => {
+  const toMain = new EventEmitter();
+  const posted: { type: string; seq?: number; blocked?: [string, string][]; error?: string | null; id?: number }[] = [];
+  const worker: WickWorkerLike = {
+    postMessage: message => { posted.push(message as never); },
+    on: ((event: string, listener: (...args: unknown[]) => void) => { toMain.on(event, listener); return worker; }) as WickWorkerLike['on'],
+    terminate: async () => 0,
+  };
+  let snapshot: { blocked: [string, string][]; error: string | null } = { blocked: [], error: null };
+  const decided: string[][] = [];
+  const thread = new WickEngineThread(worker, { log: () => undefined, notify: () => undefined }, {
+    claims: {
+      decide: symbols => { decided.push([...symbols]); return { granted: [...symbols], denied: [] }; },
+      release: () => undefined,
+      ready: () => undefined,
+      localSnapshot: () => snapshot,
+    },
+    l205PushMs: 10,
+    l205HeartbeatMs: 150,
+  });
+  const pushes = () => posted.filter(message => message.type === 'l205Local');
+  try {
+    assert.equal(pushes().length, 1, '建桥即推一次');
+    await sleep(60);
+    assert.equal(pushes().length, 1, '读数不变且未到心跳间隔时不重复推');
+    snapshot = { blocked: [['LOCKUSDT', '执行器合约锁占用（含在途或待人工处理任务）']], error: null };
+    await waitFor(() => pushes().length === 2, '读数变化即推', 1_000);
+    assert.deepEqual(pushes()[1]!.blocked, snapshot.blocked);
+    await waitFor(() => pushes().length === 3, '读数不变时按心跳重发', 1_000);
+    assert.deepEqual(pushes()[2]!.blocked, snapshot.blocked);
+    assert.ok(pushes()[2]!.seq! > pushes()[1]!.seq!, '序号递增');
+
+    const before = pushes().length;
+    toMain.emit('message', { type: 'claim', id: 7, symbols: ['AAAUSDT'], reason: 'scan' });
+    assert.deepEqual(decided, [['AAAUSDT']]);
+    const replyAt = posted.findIndex(message => message.type === 'claimReply' && message.id === 7);
+    assert.ok(replyAt >= 0, '同步答复');
+    assert.equal(pushes().length, before + 1, '答复后立即补推一次');
+    assert.equal(posted[replyAt + 1]?.type, 'l205Local', '推送紧跟答复');
+
+    snapshot = { blocked: [], error: null };
+    toMain.emit('exit', 0);
+    const afterExit = pushes().length;
+    await sleep(60);
+    assert.equal(pushes().length, afterExit, '线程退出后停推');
+  } finally {
+    thread.stop();
+  }
+});
+
+test('管理器（原油身份）：工作线程运行失败按受控退出（退出码 3）后占用收缩为账本未结清标的', async () => {
+  const dir = tempDir();
+  const ledger = openWickStore(dir, Date.now, OIL_ACCOUNT);
+  ledger.upsertOrder({
+    clientOrderId: 'wk-c-3', exchangeOrderId: null, mode: 'live', symbol: 'BBBUSDT', role: 'catch', tier: 1, side: 'buy',
+    price: '1', qty: '10', filledQty: '0', accountedQty: '0', avgPrice: null, anchorPrice: '1', targetBps: 100, status: 'new',
+    positionId: null, createdAt: 1, updatedAt: 1, closedAt: null,
+  });
+  ledger.close();
+  let fail!: () => void;
+  const failed = new Promise<void>(resolve => { fail = resolve; });
+  let built = null as FakeEngineHandle | null;
+  const bridge = inThread(fakeBuild({ mode: 'live', forcedClaims: ['BBBUSDT'], failRunLoop: failed }, handle => { built = handle; }));
+  const { manager, alerts } = openOilManager(dir, bridge.spawn, stubAster(() => [], []), oilExecutorDb());
+  const { ctx, stop } = runContext();
+  const running = manager.loop(ctx);
+  try {
+    await waitFor(() => setupStage(manager).stage === 'ready', '工作线程就绪');
+    await built!.hooks!.claims.claim(['AAAUSDT'], 'scan', new AbortController().signal);
+    assert.deepEqual([...manager.busySymbols()].sort(), ['AAAUSDT', 'BBBUSDT']);
+    fail();
+    await waitFor(() => setupStage(manager).stage === 'error', '运行失败降级');
+    assert.match(setupStage(manager).error ?? '', /fixture run failure/);
+    assert.ok(alerts.some(alert => alert.category === 'aster-wick-fault'), '运行失败告警');
+    assert.deepEqual([...manager.busySymbols()], ['BBBUSDT'], '受控退出后收缩为账本未结清标的');
+    nativeCheck(manager, 'AAAUSDT');
+    assert.throws(() => nativeCheck(manager, 'BBBUSDT'), rejectsWith('aster_wick_busy'));
+  } finally {
+    stop();
+    await manager.drain();
+    await running;
+    cleanDir(dir);
+  }
+});

@@ -77,7 +77,7 @@ export function unsettledWickSymbols(db: DatabaseSync): string[] {
     add("SELECT DISTINCT symbol FROM wick_orders WHERE mode = 'live' AND closed_at IS NULL");
     const pending = new Set(pendingClosedOrderIds(db));
     if (pending.size) {
-      for (const row of db.prepare("SELECT client_order_id, symbol FROM wick_orders WHERE mode = 'live' AND closed_at IS NOT NULL AND filled_qty != '0'").all() as { client_order_id: unknown; symbol: unknown }[]) {
+      for (const row of db.prepare("SELECT client_order_id, symbol FROM wick_orders WHERE mode = 'live' AND closed_at IS NOT NULL").all() as { client_order_id: unknown; symbol: unknown }[]) {
         if (pending.has(String(row.client_order_id)) && typeof row.symbol === 'string' && row.symbol.trim()) symbols.add(row.symbol.trim().toUpperCase());
       }
     }

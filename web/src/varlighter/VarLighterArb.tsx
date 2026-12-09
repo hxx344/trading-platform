@@ -410,16 +410,16 @@ export function VarLighterArb({
     ) : null}
 
     {data.liveHalt ? (
-      <Callout tone="error">实盘已停止，不会开新仓：{data.liveHalt}。请前往 <a href={varLighterHref('ready')}>实盘准备</a> 核对后恢复。</Callout>
+      <Callout tone="error">实盘已停止，不会开新仓：{data.liveHalt}。请前往 <a href={varLighterHref('ready')}>实盘</a> 核对后恢复。</Callout>
     ) : null}
 
     {data.config.enabled && !data.liveOn ? (
-      <Callout tone="warning">已有 {activeSelectedCount} 个自适应配对处于运行中，但全局「实盘总开关」关闭，目前仅计算参数与观察信号。请前往 <a href={varLighterHref('ready')}>实盘准备</a> 打开实盘总开关。</Callout>
+      <Callout tone="warning">已有 {activeSelectedCount} 个自适应配对处于运行中，但全局「实盘总开关」关闭，目前仅计算参数与观察信号。请前往 <a href={varLighterHref('ready')}>实盘</a> 打开实盘总开关。</Callout>
     ) : null}
 
     {savedUnlinked.length ? (
       <Callout tone="warning">
-        检测到旧版遗留配置：有 {savedUnlinked.length} 个自适应配对尚未加入实盘白名单（{savedUnlinked.map(item => item.symbol).join('、')}）。请在下方点击「纳入实盘」或在 <a href={varLighterHref('overview')}>价差总览</a> 重新切换。
+        检测到旧版遗留配置：有 {savedUnlinked.length} 个自适应配对尚未加入实盘白名单（{savedUnlinked.map(item => item.symbol).join('、')}）。请在下方点击「纳入实盘」或在 <a href={varLighterHref('overview')}>总览</a> 重新切换。
       </Callout>
     ) : null}
 
@@ -537,7 +537,7 @@ export function VarLighterArb({
       <div className="vl-arb-toggles">
         <span className="vl-arb-mode">
           <Badge tone={activeSelectedCount > 0 ? 'info' : ''}>{activeSelectedCount > 0 ? `已启用 ${activeSelectedCount} 对` : '暂无启用配对'}</Badge>
-          <small>在 <a href={varLighterHref('overview')}>价差总览</a> 将双行情流配对设为「自适应」即可启停，实盘白名单自动同步</small>
+          <small>在 <a href={varLighterHref('overview')}>总览</a> 将双行情流配对设为「自适应」即可启停，实盘白名单自动同步</small>
         </span>
       </div>
 
@@ -707,7 +707,7 @@ export function VarLighterArb({
     <section className="panel" aria-label="自适应配对面板">
       <div className="panel-heading">
         <h2>自适应配对</h2>
-        <span className="muted">默认仅看已启用自适应套利的配对；可切「全部候选」预览参数或回测，主选币入口在 <a href={varLighterHref('overview')}>价差总览</a></span>
+        <span className="muted">默认仅看已启用自适应套利的配对；可切「全部候选」预览参数或回测，主选币入口在 <a href={varLighterHref('overview')}>总览</a></span>
       </div>
       <div className="vl-toolbar">
         <div className="vl-seg" role="group" aria-label="配对筛选">
@@ -756,7 +756,7 @@ export function VarLighterArb({
                   <Fragment key={row.key}>
                     <tr className={activeArb ? 'vl-hit' : undefined}>
                       <td>
-                        <a className="vl-symbol" href={varLighterHref('detail', row.key)}>{row.symbol}</a>
+                        <span className="vl-symbol">{row.symbol}</span>
                         <Badge>{venueShort(row.a.venue)}↔{venueShort(row.b.venue)}</Badge>
                         {activeArb ? <Badge tone="info">运行中</Badge> : row.strategyEnabled ? <Badge>普通策略</Badge> : null}
                         {aGrowth.tone === 'bad' || bGrowth.tone === 'bad'
@@ -866,7 +866,7 @@ export function VarLighterArb({
       ) : (
         <TableEmpty>
           {filter === 'selected' && !query.trim()
-            ? <>还没有启用自适应套利的配对。请在 <a href={varLighterHref('overview')}>价差总览</a> 将双行情流配对切换为「自适应」，或{' '}
+            ? <>还没有启用自适应套利的配对。请在 <a href={varLighterHref('overview')}>总览</a> 将双行情流配对切换为「自适应」，或{' '}
                 <button type="button" className="vl-inline-link" onClick={() => setFilter('all')}>查看全部候选</button> 预览参数与回测。</>
             : '当前筛选下没有双实时行情流配对；如尚未开启 XYZ ↔ Entropy，请先在顶部开启。'}
         </TableEmpty>

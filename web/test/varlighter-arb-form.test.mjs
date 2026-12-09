@@ -104,8 +104,7 @@ test('adaptive arb L089 dirty draft guard and candidate helpers', () => {
   assert.deepEqual(growthModeLabel('disabled'), { text: '10× 费率拦截', tone: 'bad' });
   assert.deepEqual(growthModeLabel('enabled'), { text: 'growth', tone: 'ok' });
 
-  assert.deepEqual(parseRoute('#/varlighter/arb'), { page: 'varlighter', tab: 'arb', symbol: null });
-  assert.deepEqual(parseRoute('#/varlighter/detail/xyz:NVDA|entropy:NVDA'), { page: 'varlighter', tab: 'detail', symbol: 'xyz:NVDA|entropy:NVDA' });
+  assert.deepEqual(parseRoute('#/varlighter/arb'), { page: 'varlighter', tab: 'arb' });
   assert.equal(pairLabel('xyz:NVDA|entropy:NVDA').short, 'XYZ↔Entropy');
 
   const rows = [

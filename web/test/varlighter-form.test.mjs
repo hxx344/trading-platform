@@ -1,43 +1,21 @@
-// DEX 价差页（原 Var/Lighter 价差页）不依赖 DOM 的部分（web/src/varlighter/varlighter-form.ts）：表单到请求、组合与手动配对、总览排序与信号、走势图行。
+// DEX 价差页（原 Var/Lighter 价差页）不依赖 DOM 的部分（web/src/varlighter/varlighter-form.ts）：表单到请求、组合与手动配对、总览排序与信号、实盘表单。
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readSymbolParams, readGlobalParams, DEFAULT_SYMBOL, DEFAULT_GLOBAL } from '../../src/varlighter/strategy.ts';
-import { backtestRequest } from '../../src/varlighter/backtest.ts';
 import { readRecordSettings } from '../../src/varlighter/recorder.ts';
-import { scalpRequest } from '../../src/varlighter/scalp.ts';
 import { pairKey, parsePairKey } from '../../src/varlighter/model.ts';
 import { readCustomPair } from '../../src/varlighter/engine.ts';
 import { DEFAULT_LIVE_EXEC, DEFAULT_LIVE_SETTINGS, LIVE_EXEC_RANGES as SERVER_EXEC_RANGES, LIVE_LIMIT_RANGES as SERVER_LIMIT_RANGES, readLiveExecSettings, readLiveSettings } from '../../src/varlighter/live.ts';
-import { readLeadWatcherConfig } from '../../src/varlighter/lead.ts';
-import { computeProbeOrder, readOrderBenchRequest } from '../../src/varlighter/order-bench.ts';
 import {
-  DEFAULT_ORDER_BENCH_FORM, benchClassificationBadge, benchStatusBadge, defaultBenchSymbol, entropyAccountModeBadge, entropyAccountModeShort,
-  formatBenchMs, formatBenchStats, orderBenchConfirmText, orderBenchRunConfirmed, parseOrderBenchView, previewProbeOrder, validateOrderBenchForm,
-} from '../src/varlighter/varlighter-order-bench-form.ts';
-import {
-  DEFAULT_LEAD_FORM, applyCandidate, buildAnalyzeSeriesRows, buildAnalyzeXcorrRows, buildBucketRows, catalogSummaryText, createLeadCatalogCache,
-  formFromConfig, formatDbBytes, formatEventVenue, formatLagMs, lagTone, lagVerdict, leadCatalogNeedsRefresh, leadWatcherRequest, mergeCompactLeadView,
-} from '../src/varlighter/varlighter-lead-form.ts';
-import {
-  EMPTY_PAIR_FORM, backtestBody, bps, bytesPerDay, chartRange, chartRows, COMBO_OPTIONS, comboLabel, comboShort, customPairKey, customPairRequest, directionLabel, directionShort, fundingAnnual, globalBaseFields, globalFields, globalForm, globalRequest, parseState,
-  SIMPLE_SORT_KEYS, directionSides, entryProgress, isLegacyUnlinked, isVarPair, matchesCombo, overviewRowMatchesEnabled, pairLabel, pairModeBody, pairModeConfirmOptions, pairStrategyMode, partitionLivePairs, readOverviewMode, rebateAudit, settingsBody, signal, sortRows, costBreakdown, symbolForm, symbolRequest, toggleConfirmed, usd, varLighterHref, AUTO_FIELDS, autoBody, autoFormPatch,
-  VARLIGHTER_TABS, reasonLabel, ACCOUNT_VENUE_FILTERS, accountActivityFoot, filterAccountPositions, filterAccountTrades, filterAccountFunding, selectedEquitySeries, selectedVenuePnlCurve, formatCurrencyAmount, signedCurrencyAmount, formatRatePct, marginModeLabel, tradeDirLabel, accountHealthBadge,
-  liveExecFields, liveExecForm, parseLiveExec, tradeTelemetrySummary, RECORD_VENUE_OPTIONS, RECORD_SYMBOLS_MAX, recordCandidates, recordSymbolInput, recordSymbolLegs, recordingStatus, recordingToggleBody, binanceRecordingConnection,
-  SCALP_FIELDS, SCALP_HOURS, SCALP_HOW_LABELS, formatScalpFeeInput, holdText, scalpBody, scalpForm,
-  baselineMissing, blockedAtEntry, breakdownRows, canManualClosePosition, firstLegMissRate, firstLegMissed, firstLegSent, followServerForm, gateNote, hasLiveKeyForVenue, liveCandidateStatus, liveLimitsForm, liveOutcomes, liveSwitchForm, msText, orderTelemetryStats, outcomeCounts, outcomeText, parseLiveLimits, positionMarkCells, quantile, rangeFieldErrors, sameLiveForm,
-  tradedPositions, untradedPositions, BRAKE_EXEC_KEYS, CORE_EXEC_KEYS, LIVE_EXEC_FIELDS, LIVE_EXEC_RANGES, LIVE_LIMIT_FIELDS, LIVE_LIMIT_RANGES,
+  EMPTY_PAIR_FORM, bps, bytesPerDay, chartRange, COMBO_OPTIONS, comboLabel, customPairKey, customPairRequest, directionLabel, directionShort, globalBaseFields, globalFields, globalForm, globalRequest,
+  parseState, directionSides, entryProgress, isLegacyUnlinked, isVarPair, overviewRowMatchesEnabled, pairLabel, pairModeBody, pairModeConfirmOptions, pairStrategyMode, partitionLivePairs, rebateAudit,
+  settingsBody, signal, sortRows, toggleConfirmed, usd, varLighterHref, VARLIGHTER_TABS, reasonLabel, formatCurrencyAmount, signedCurrencyAmount, formatRatePct, liveExecFields, liveExecForm,
+  parseLiveExec, tradeTelemetrySummary, RECORD_VENUE_OPTIONS, RECORD_SYMBOLS_MAX, recordCandidates, recordSymbolInput, recordSymbolLegs, recordingStatus, recordingToggleBody, baselineMissing,
+  breakdownRows, canManualClosePosition, firstLegMissRate, firstLegMissed, firstLegSent, followServerForm, gateNote, hasLiveKeyForVenue, liveCandidateStatus, liveLimitsForm, liveOutcomes,
+  liveSwitchForm, msText, orderTelemetryStats, outcomeCounts, outcomeText, parseLiveLimits, positionMarkCells, quantile, rangeFieldErrors, sameLiveForm, tradedPositions, untradedPositions,
+  BRAKE_EXEC_KEYS, CORE_EXEC_KEYS, LIVE_EXEC_FIELDS, LIVE_EXEC_RANGES, LIVE_LIMIT_FIELDS, LIVE_LIMIT_RANGES,
 } from '../src/varlighter/varlighter-form.ts';
 import { parseRoute } from '../src/route-parse.ts';
-
-test('下单测速只有同号回执和状态视图中的同号运行才能一起确认', () => {
-  const receipt = { runId: 'ob-original', status: 'running' };
-  const other = { id: 'ob-other' }, original = { id: receipt.runId };
-  assert.equal(orderBenchRunConfirmed({ active: null, history: [] }, receipt), false);
-  assert.equal(orderBenchRunConfirmed({ active: other, history: [other] }, receipt), false);
-  assert.equal(orderBenchRunConfirmed({ active: original, history: [] }, { ...receipt, status: null }), false);
-  assert.equal(orderBenchRunConfirmed({ active: original, history: [] }, receipt), true);
-  assert.equal(orderBenchRunConfirmed({ active: other, history: [original] }, receipt), true);
-});
 
 test('录制启用、等待首批、丢弃后的恢复、存储保护与上次快照分别显示', () => {
   const now = 130_000, storage = { checkedAt: now, full: false, error: null };
@@ -81,62 +59,6 @@ test('录制启用、等待首批、丢弃后的恢复、存储保护与上次�
   assert.deepEqual(recordSymbolLegs({ symbol: 'BTC', legs: [{ venue: 'var', mode: 'poll' }, { venue: 'rh', mode: 'tick' }, { venue: 'lighter', mode: 'stats' }, { venue: 'xyz', mode: 'idle' }, { venue: 'entropy', mode: 'off' }] }), [
     { text: 'Var 60 秒轮询', tone: 'info' }, { text: 'RH 逐笔', tone: 'info' }, { text: '主网 全市场行情（滞后数秒）', tone: 'warn' }, { text: 'XYZ 行情未连接', tone: '' }, { text: 'Entropy 场所已关', tone: '' }]);
   assert.deepEqual(recordSymbolLegs({ symbol: 'DOGE', legs: [] }), [{ text: '没有场所上架或目录未取到', tone: 'warn' }]);
-});
-
-test('Binance 的连接仅取本次工作线程的报告，未知、掉线、待匹配和恢复可区分', () => {
-  const ref = { pairs: 1, matched: 1, symbols: 1, connected: true, error: null, written: 19, dropped: 0, reportedAt: 130_000 };
-  const connection = (view, fresh = true, enabled = true) => binanceRecordingConnection(view, fresh, 130_000, 60_000, enabled).text;
-  assert.equal(connection(ref, true, false), '已关闭');
-  assert.equal(connection(undefined, true, false), '已关闭');
-  assert.equal(connection(undefined), '未收到工作线程报告');
-  assert.equal(connection({ ...ref, pairs: 0, connected: false }), '等待配对');
-  assert.equal(connection({ ...ref, connected: false, error: '目录取不到' }), '行情未连接');
-  assert.equal(connection(ref, false), '连接待更新');
-  assert.equal(connection({ ...ref, connected: undefined }), '连接状态未上报');
-  assert.equal(connection({ ...ref, written: 0, matched: 0 }), '行情已连接');
-  assert.equal(connection({ ...ref, reportedAt: 10_000 }), '参考腿报告已过期');
-  assert.equal(connection({ ...ref, reportedAt: undefined }), '上次报告已连接');
-  assert.equal(formatDbBytes(undefined, 'iec'), '—');
-  assert.equal(formatDbBytes(0, 'iec'), '0 B');
-  assert.equal(formatDbBytes(384 * 1024, 'iec'), '384 KiB');
-  assert.equal(formatDbBytes(2.5 * 1024 ** 2, 'iec'), '2.5 MiB');
-  assert.equal(formatDbBytes(20 * 1024 ** 3, 'iec'), '20 GiB');
-});
-
-test('symbol form round-trips the saved params and the server accepts what it sends', () => {
-  const form = symbolForm(DEFAULT_SYMBOL);
-  assert.equal(form.entryBps, '15');
-  const parsed = symbolRequest(form);
-  assert.ok(parsed.ok);
-  assert.deepEqual(parsed.value, DEFAULT_SYMBOL);
-  assert.deepEqual(readSymbolParams(parsed.value), DEFAULT_SYMBOL, '服务端校验接受页面生成的参数');
-  // 详情页的“与已保存参数一致”：服务端参数的字段顺序与表单不同，两边都经 symbolRequest(symbolForm()) 规整后才比较。
-  const reordered = { regimes: DEFAULT_SYMBOL.regimes, directions: DEFAULT_SYMBOL.directions, ...DEFAULT_SYMBOL };
-  assert.equal(JSON.stringify(symbolRequest(symbolForm(reordered)).value), JSON.stringify(parsed.value));
-});
-
-test('symbol form rejects what the server would reject, with the field named', () => {
-  const base = symbolForm(DEFAULT_SYMBOL);
-  const cases = [
-    [{ entryBps: '' }, '入场偏离须填数字'],
-    [{ entryBps: 'abc' }, '入场偏离须填数字'],
-    [{ notionalUsd: '5' }, '每笔名义金额须在 10 到 100000 之间'],
-    [{ maxHoldMinutes: '1.5' }, '最长持有须为整数'],
-    [{ entryBps: '10', exitBps: '10' }, '出场偏离须小于入场偏离'],
-    [{ regimes: [] }, '至少选择一个时段'],
-    [{ directions: [] }, '至少选择一个方向'],
-  ];
-  for (const [patch, error] of cases) {
-    const parsed = symbolRequest({ ...base, ...patch });
-    assert.equal(parsed.ok, false, JSON.stringify(patch));
-    assert.equal(parsed.error, error);
-  }
-  // 负的出场偏离（要求越过基线）是允许的；时段与方向按固定顺序、去掉未知值。
-  const parsed = symbolRequest({ ...base, exitBps: ' -3 ', regimes: ['weekend', 'rth', 'bogus'], directions: ['a_cheap', 'var_rich'] });
-  assert.ok(parsed.ok);
-  assert.equal(parsed.value.exitBps, -3);
-  assert.deepEqual(parsed.value.regimes, ['rth', 'weekend']);
-  assert.deepEqual(parsed.value.directions, ['a_cheap'], '旧方向名不认');
 });
 
 test('global form keeps paused, the four optional fees, and validates the integer fields', () => {
@@ -186,60 +108,6 @@ test('settings and backtest bodies carry exactly what the server reads', () => {
   const liveSwitchConfirm = pairModeConfirmOptions({ label: 'NVDA', targetMode: 'normal', currentMode: 'adaptive', varPair: false, identity: 'verified', eligible: true, liveOn: true, wasInLive: true });
   assert.equal(liveSwitchConfirm?.confirmSpec, false);
   assert.equal(liveSwitchConfirm?.tone, 'danger');
-  // 详情页开关：打开时带一份空的改动（自动配置只认有保存参数的配对，页面上可能过期的参数不写回），关闭只改列表。
-  assert.deepEqual(autoBody(saved, NVDA, true), { revision: 5, symbols: { [NVDA]: {} }, auto: [NVDA, 'var:ANT|rh:ANT'] });
-  assert.deepEqual(autoBody({ revision: 5, auto: [NVDA] }, NVDA, false), { revision: 5, auto: [] });
-  assert.deepEqual(AUTO_FIELDS, ['entryBps', 'exitBps', 'stopBps', 'maxHoldMinutes']);
-  const filled = { ...symbolForm(DEFAULT_SYMBOL), ...autoFormPatch({ entryBps: 26, exitBps: 0, stopBps: 86, maxHoldMinutes: 72 }) };
-  assert.deepEqual([filled.entryBps, filled.exitBps, filled.stopBps, filled.maxHoldMinutes, filled.notionalUsd], ['26', '0', '86', '72', String(DEFAULT_SYMBOL.notionalUsd)]);
-  assert.ok(symbolRequest(filled).ok, '填入推荐值的表单可以保存与回测');
-  const body = backtestBody(key, 168, symbolForm({ ...DEFAULT_SYMBOL, entryBps: 20 }), DEFAULT_GLOBAL);
-  assert.ok(body.ok);
-  assert.equal('enabled' in body.value.params, false, '回测请求不带启用开关');
-  const request = backtestRequest(body.value, {}, DEFAULT_GLOBAL);
-  assert.equal(request.params.entryBps, 20);
-  assert.equal(request.hours, 168);
-  assert.equal(backtestBody(key, 400, symbolForm(DEFAULT_SYMBOL), DEFAULT_GLOBAL).ok, false);
-});
-
-test('scalp backtest form: defaults match the server, field ranges agree, only Entropy-vs-stream pairs', () => {
-  const key = 'binance:SNDKUSDT|entropy:SNDK';
-  const body = scalpBody(key, 24, scalpForm(0.25));
-  assert.ok(body.ok);
-  const request = scalpRequest(body.value, () => null);
-  assert.deepEqual(request, scalpRequest({ mode: 'scalp', symbol: key, hours: 24, params: { feeBps: 0.25 } }, () => null), '默认表单与服务端默认值一致');
-  for (const field of SCALP_FIELDS) {
-    const base = field.key === 'trailBps' ? { ...scalpForm(0.25), exit: 'trail' } : scalpForm(0.25);
-    for (const value of [field.min, field.max]) assert.ok(scalpRequest(scalpBody(key, 24, { ...base, [field.key]: String(value) }).value, () => null), `${field.key}=${value} 服务端也收`);
-    const below = scalpBody(key, 24, { ...base, [field.key]: String(field.min - 1) });
-    assert.equal(below.ok, false, `${field.key} 低于下限`);
-    assert.throws(() => scalpRequest({ mode: 'scalp', symbol: key, hours: 24, params: { feeBps: 0.25, [field.key]: field.min - 1 } }, () => null), new RegExp('须在'), `${field.key} 服务端同样拒绝`);
-  }
-  for (const hours of SCALP_HOURS) assert.equal(scalpRequest(scalpBody(key, hours, scalpForm(0)).value, () => null).hours, hours);
-  assert.equal(scalpBody(key, 168, scalpForm(0)).ok, false);
-  assert.equal(scalpBody(key, 24, scalpForm(null)).ok, false, '手续费未知要填');
-  assert.equal(scalpBody(key, 24, { ...scalpForm(0), exit: 'mirror' }).value.params.exit, 'mirror');
-  assert.equal(body.value.params.fillClock, 'exchange', '默认按交易所时间取撮合价');
-  assert.equal(scalpRequest(scalpBody(key, 24, { ...scalpForm(0.25), fillClock: 'local' }).value, () => null).params.fillClock, 'local');
-  const trailBody = scalpBody(key, 24, { ...scalpForm(0.25), exit: 'trail', trailBps: '5.5', exitBps: '0.1' });
-  assert.equal(trailBody.ok, true, 'trail 模式下隐藏的 exitBps 不阻塞提交');
-  assert.deepEqual([trailBody.value.params.exit, trailBody.value.params.trailBps], ['trail', 5.5]);
-  assert.equal(scalpRequest(trailBody.value, () => null).params.trailBps, 5.5);
-  assert.equal(scalpBody(key, 24, { ...scalpForm(0.25), exit: 'hold', exitBps: '' }).ok, true, 'hold 模式下隐藏的 exitBps 不阻塞提交');
-  assert.equal(scalpBody(key, 24, { ...scalpForm(0.25), exit: 'reverse', trailBps: '0.2' }).ok, true, '非 trail 模式下隐藏的 trailBps 不阻塞提交');
-  assert.equal('trailBps' in body.value.params, false, '非 trail 退出不带 trailBps');
-  assert.equal(SCALP_HOW_LABELS.trail, '峰值回撤');
-  assert.equal(scalpBody('lighter:NVDA|entropy:NVDA', 24, scalpForm(0.25)).ok, false);
-  assert.equal(scalpBody('binance:NVDAUSDT|entropy:NVDA', 24, scalpForm(0.25)).ok, true);
-  // 负净费率（如 130% 返佣 -0.2592）自动去掉浮点尾零并通过前后端校验
-  assert.equal(formatScalpFeeInput(0.864 - 0.864 * 1.3), '-0.2592');
-  assert.equal(formatScalpFeeInput(-0), '0');
-  const negForm = scalpForm(0.864 - 0.864 * 1.3);
-  assert.equal(negForm.feeBps, '-0.2592');
-  const negBody = scalpBody(key, 24, negForm);
-  assert.equal(negBody.ok, true);
-  assert.equal(scalpRequest(negBody.value, () => null).params.feeBps, -0.2592);
-  assert.deepEqual([holdText(700), holdText(12_400), holdText(86_000), holdText(null)], ['0.7 秒', '12 秒', '1 分钟', '—']);
 });
 
 test('custom pair form: same key as the server, rejects what the server rejects', () => {
@@ -315,23 +183,6 @@ test('signal picks the side nearer to entry; sorting keeps rows without data las
     row('A', { key: 'rh:A|lighter:A', a: { venue: 'rh' }, b: { venue: 'lighter' }, custom: true }),
   ];
   assert.deepEqual(sortRows(many, 'symbol', false).map(item => item.key), ['rh:A|lighter:A', 'var:A|lighter:A', 'var:A|rh:A']);
-  assert.deepEqual(many.filter(item => matchesCombo(item, 'var|lighter')).map(item => item.key), ['var:A|lighter:A']);
-  assert.deepEqual(many.filter(item => matchesCombo(item, 'rh|lighter')).map(item => item.key), [], '手动配对不算进同场所的组合');
-  assert.deepEqual(many.filter(item => matchesCombo(item, 'custom')).map(item => item.key), ['rh:A|lighter:A']);
-  assert.equal(many.filter(item => matchesCombo(item, 'all')).length, 3);
-});
-
-test('chart rows draw the entry band around the baseline and the axis ignores a lone spike', () => {
-  const points = Array.from({ length: 100 }, (_, index) => ({ t: index, mid: index === 50 ? 900 : 1, sellA: 0, buyA: 2, median: index < 10 ? null : 1, sigma: 1, regime: 'rth', estimated: false }));
-  const rows = chartRows(points, 15);
-  assert.deepEqual(rows[20], { time: 20, mid: 1, sellA: 0, buyA: 2, median: 1, upper: 16, lower: -14 });
-  assert.equal(rows[0].upper, null, '没有基线时不画入场带');
-  const [low, high] = chartRange(rows);
-  assert.ok(high < 900 && low <= -14 && high >= 16, `${low} ${high}`);
-  assert.equal(chartRange([]), null);
-  const broken = chartRows([points[10], { ...points[20], gapBefore: true }], 15);
-  assert.deepEqual(broken[1], { time: 15, mid: null, sellA: null, buyA: null, median: null, upper: null, lower: null });
-  assert.equal(broken[2].time, 20);
 });
 
 test('readouts, labels and addresses', () => {
@@ -339,32 +190,24 @@ test('readouts, labels and addresses', () => {
   assert.equal(bps(-2), '-2.0');
   assert.equal(bps(null), '—');
   assert.equal(usd(-1234.5), '−$1,234.50');
-  assert.deepEqual(fundingAnnual(0.0000125, null), { a: '11.0%', b: '—' });
   assert.equal(comboLabel('lighter|entropy'), 'Lighter ↔ Entropy');
-  assert.equal(comboShort('var|rh'), 'Var↔RH');
   assert.equal(directionLabel('a_rich', 'var', 'entropy'), '卖 Var · 买 Entropy');
   assert.equal(directionLabel('a_cheap', null, null), '买 A · 卖 B');
   assert.equal(directionShort('a_cheap', 'rh'), '买 RH');
   assert.equal(varLighterHref('overview'), '#/varlighter');
-  assert.equal(varLighterHref('detail', 'var:AAPL|rh:AAPL'), '#/varlighter/detail/var:AAPL|rh:AAPL', '冒号、竖线与 @ 不转义，地址可读');
   assert.deepEqual(pairLabel('var:1000PEPE|lighter:1000PEPE'), { symbol: '1000PEPE', a: 'var', b: 'lighter', short: 'Var↔主网', ratio: 1 });
   assert.deepEqual(pairLabel('lighter:SOL|rh:ETH@0.05'), { symbol: 'SOL / ETH ×0.05', a: 'lighter', b: 'rh', short: '主网↔RH', ratio: 0.05 });
   assert.deepEqual(pairLabel('AAPL'), { symbol: 'AAPL', a: null, b: null, short: '', ratio: 1 });
   assert.equal(bytesPerDay(1e6, 0, 3_600_000), '24 MB/天');
   assert.equal(bytesPerDay(1e8, 0, 3_600_000), '2.40 GB/天');
   assert.equal(bytesPerDay(1e6, null, 3_600_000), '—');
-  for (const tab of ['overview', 'detail', 'accounts', 'ready']) assert.equal(parseRoute(varLighterHref(tab)).tab, tab);
-  assert.deepEqual(parseRoute('#/varlighter/paper'), { page: 'varlighter', tab: 'overview', symbol: null }, 'v0.112.0 去掉模拟盘页签，旧地址回到总览');
+  for (const tab of ['overview', 'ready', 'settings', 'arb']) assert.equal(parseRoute(varLighterHref(tab)).tab, tab);
+  assert.deepEqual(parseRoute('#/varlighter/paper'), { page: 'varlighter', tab: 'overview' }, 'v0.112.0 去掉模拟盘页签，旧地址回到总览');
   assert.deepEqual([reasonLabel('stop'), reasonLabel('not_filled'), reasonLabel('rolling_unwind'), reasonLabel('margin_guardian'), reasonLabel('nope'), reasonLabel(null)], ['止损', '未开成', '反向滚动减仓', '保证金减仓', 'nope', '—']);
   assert.equal(COMBO_OPTIONS.includes('rh|xyz'), true);
-  assert.equal(comboShort('rh|xyz'), 'RH↔XYZ');
   assert.match(comboLabel('rh|xyz'), /Lighter RH.*XYZ/);
-  for (const key of ['var:AAPL|rh:AAPL', 'lighter:NVDA|entropy:NVDA', 'lighter:SOL|rh:ETH@0.05']) assert.deepEqual(parseRoute(varLighterHref('detail', key)), { page: 'varlighter', tab: 'detail', symbol: key }, key);
-  assert.deepEqual(parseRoute('#/varlighter/detail/rh:AAPL'), { page: 'varlighter', tab: 'detail', symbol: 'var:AAPL|rh:AAPL' }, 'v0.88.0 以前的链接升级为 Var 对该场所');
-  assert.deepEqual(parseRoute('#/varlighter/detail/lighter%3ABTC'), { page: 'varlighter', tab: 'detail', symbol: 'var:BTC|lighter:BTC' }, '转义过的冒号也认');
-  assert.deepEqual(parseRoute('#/varlighter/detail/AAPL'), { page: 'varlighter', tab: 'detail', symbol: null }, '只有代码的旧地址回到默认配对');
-  assert.deepEqual(parseRoute('#/varlighter/detail/%E0'), { page: 'varlighter', tab: 'detail', symbol: null });
-  assert.deepEqual(parseRoute('#/varlighter/detail/<x>'), { page: 'varlighter', tab: 'detail', symbol: null });
+  for (const old of ['#/varlighter/detail/var:AAPL|rh:AAPL', '#/varlighter/detail', '#/varlighter/accounts', '#/varlighter/scalp', '#/varlighter/maker', '#/varlighter/lead', '#/varlighter/order-bench', '#/varlighter?tab=maker', '#/varlighter/<x>']) assert.deepEqual(parseRoute(old), { page: 'varlighter', tab: 'overview' }, `v0.237.0 去掉的子页回到总览：${old}`);
+  assert.deepEqual(parseRoute('#/varlighter?tab=arb'), { page: 'varlighter', tab: 'arb' });
 });
 
 test('overview simple view: entry progress, sell and buy venues, stored mode', () => {
@@ -376,93 +219,8 @@ test('overview simple view: entry progress, sell and buy venues, stored mode', (
   assert.equal(reverse.short, 13);
   assert.deepEqual(directionSides('a_rich', 'var', 'rh'), { sell: 'var', buy: 'rh' });
   assert.deepEqual(directionSides('a_cheap', 'lighter', 'entropy'), { sell: 'entropy', buy: 'lighter' });
-  assert.equal(readOverviewMode(null), 'simple');
-  assert.equal(readOverviewMode('full'), 'full');
-  assert.equal(readOverviewMode('{"x":1}'), 'simple');
-  assert.ok(SIMPLE_SORT_KEYS.includes('gap') && !SIMPLE_SORT_KEYS.includes('z'));
 });
 
-test('accounts tab helpers: route, filters, series selection and formatting', () => {
-  assert.deepEqual(VARLIGHTER_TABS.map(item => item.id), ['overview', 'arb', 'scalp', 'maker', 'detail', 'accounts', 'ready', 'lead', 'order-bench']);
-  assert.equal(varLighterHref('maker'), '#/varlighter/maker');
-  assert.deepEqual(parseRoute('#/varlighter/maker'), { page: 'varlighter', tab: 'maker', symbol: null });
-  assert.deepEqual(parseRoute('#/varlighter?tab=maker'), { page: 'varlighter', tab: 'maker', symbol: null });
-  assert.deepEqual(ACCOUNT_VENUE_FILTERS.map(item => item.id), ['all', 'lighter', 'rh', 'entropy', 'entropy_scalp', 'xyz']);
-  assert.equal(varLighterHref('accounts'), '#/varlighter/accounts');
-  assert.deepEqual(parseRoute('#/varlighter/accounts'), { page: 'varlighter', tab: 'accounts', symbol: null });
-  assert.deepEqual(parseRoute('#/varlighter/arb'), { page: 'varlighter', tab: 'arb', symbol: null });
-  assert.deepEqual(parseRoute('#/varlighter/detail/xyz:NVDA|entropy:NVDA'), { page: 'varlighter', tab: 'detail', symbol: 'xyz:NVDA|entropy:NVDA' });
-
-  const positions = [{ venue: 'lighter', symbol: 'ETH' }, { venue: 'entropy', symbol: 'io:NVDA' }];
-  const trades = [{ venue: 'lighter', id: '1' }, { venue: 'rh', id: '2' }];
-  const funding = [{ venue: 'rh', id: 'f1' }, { venue: 'entropy', id: 'f2' }];
-  assert.equal(filterAccountPositions(positions, 'all').length, 2);
-  const broken = selectedEquitySeries({ equityComplete: true, venues: [], equityCurve: [{ t: 10, equity: 0 }, { t: 30, equity: 3, gapBefore: 20 }] }, 'all');
-  assert.deepEqual(broken.points, [{ t: 10, value: 0 }, { t: 20, value: null }, { t: 30, value: 3 }]);
-  assert.deepEqual(filterAccountPositions(positions, 'entropy').map(x => x.symbol), ['io:NVDA']);
-  assert.deepEqual(filterAccountTrades(trades, 'lighter').map(x => x.id), ['1']);
-  assert.deepEqual(filterAccountFunding(funding, 'rh').map(x => x.id), ['f1']);
-
-  const view = {
-    equityCurve: [{ t: 1000, equity: 400 }, { t: 2000, equity: 405 }],
-    equityComplete: true,
-    venues: [
-      { venue: 'lighter', name: 'Lighter', collateralAsset: 'USDC', equityCurve: [{ t: 1000, equity: 300 }], pnlCurve: [{ at: 1000, pnlUsd: 2.5, equityUsd: null }], pnlError: null },
-      { venue: 'rh', name: 'Lighter RH', collateralAsset: 'USDG', equityCurve: [{ t: 1000, equity: 100 }, { t: 2000, equity: 105 }], pnlCurve: [], pnlError: '未授权' },
-    ],
-  };
-  assert.deepEqual(selectedEquitySeries(view, 'all'), { points: [{ t: 1000, value: 400 }, { t: 2000, value: 405 }], complete: true, currency: 'USD' });
-  assert.deepEqual(selectedEquitySeries(view, 'rh'), { points: [{ t: 1000, value: 100 }, { t: 2000, value: 105 }], complete: true, currency: 'USDG' });
-  assert.equal(selectedEquitySeries(view, 'lighter').complete, false);
-  assert.equal(selectedVenuePnlCurve(view, 'all'), null);
-  assert.equal(selectedVenuePnlCurve(view, 'lighter').currency, 'USDC');
-  assert.equal(selectedVenuePnlCurve(view, 'rh').error, '未授权');
-
-  assert.equal(formatCurrencyAmount(-1234.5, 'USDG'), '−1,234.50 USDG');
-  assert.equal(signedCurrencyAmount(12.3, 'USDC'), '+12.30 USDC');
-  assert.equal(signedCurrencyAmount(null, 'USDC'), '—');
-  assert.equal(formatRatePct(0.000125), '+0.0125%');
-  assert.equal(marginModeLabel('isolated'), '逐仓');
-  assert.equal(marginModeLabel('cross'), '全仓');
-  assert.equal(tradeDirLabel({ side: 'buy', dir: 'Close Short' }), '平空');
-  assert.equal(tradeDirLabel({ side: 'sell', dir: null }), '卖出');
-  assert.deepEqual(accountHealthBadge({ configured: false, at: null, stale: false, error: null }), { tone: '', label: '未配置' });
-  assert.deepEqual(accountHealthBadge({ configured: true, at: null, stale: true, error: 'HTTP 500' }), { tone: 'bad', label: '读取失败' });
-  assert.deepEqual(accountHealthBadge({ configured: true, at: 1000, stale: true, error: null }), { tone: 'warn', label: '读数过期' });
-  assert.deepEqual(accountHealthBadge({ configured: true, at: 1000, stale: false, error: 'HTTP 502' }), { tone: 'warn', label: '上次刷新失败' });
-  assert.deepEqual(accountHealthBadge({ configured: true, at: 1000, stale: false, error: null }), { tone: 'ok', label: '正常' });
-
-  const summaryBase = { tradeCount: 2, volumeUsd: 200, feeUsd: 0.1, realizedPnlUsd: 1.45, fundingUsd: 0.02 };
-  const sampleView = {
-    totals: { configured: 3, tradeCount30d: 4, fundingUsd30d: 0.01, fundingVenues: ['lighter', 'entropy'], realizedPnlUsd30d: 1.45, realizedVenues: ['entropy'], liveNetUsd: 0.03 },
-    venues: [
-      { venue: 'lighter', configured: true, collateralAsset: 'USDC', historyAt: 1000, tradesError: null, authRequired: false, summary: { tradeCount: 2, volumeUsd: 100, feeUsd: 0, realizedPnlUsd: null, fundingUsd: -0.01 } },
-      { venue: 'rh', configured: true, collateralAsset: 'USDG', historyAt: 1000, tradesError: '需要密钥', authRequired: true, summary: { tradeCount: 0, volumeUsd: 0, feeUsd: null, realizedPnlUsd: null, fundingUsd: null } },
-      { venue: 'entropy', configured: true, collateralAsset: 'USDC', historyAt: 1000, tradesError: null, authRequired: false, summary: summaryBase },
-    ],
-  };
-  assert.equal(accountActivityFoot(sampleView, 'rh'), '成交未授权');
-  assert.equal(accountActivityFoot({
-    totals: sampleView.totals,
-    venues: [{ ...sampleView.venues[0], historyAt: null, summary: { tradeCount: 0, volumeUsd: 0, feeUsd: null, realizedPnlUsd: null, fundingUsd: null } }],
-  }, 'lighter'), '成交未拉取');
-  assert.equal(accountActivityFoot({
-    totals: sampleView.totals,
-    venues: [{ ...sampleView.venues[0], tradesError: 'HTTP 500', authRequired: false }],
-  }, 'lighter'), '成交读取失败');
-  assert.equal(accountActivityFoot(sampleView, 'entropy'), '成交 2 笔 · 成交额 $200 · 已实现 +1.45 USDC');
-  assert.equal(accountActivityFoot(sampleView, 'all'), '已读成交 4 笔（主网、Entropy） · 资金费含 主网、Entropy · 已实现 +1.45 USD（Entropy） · 策略实盘累计 +$0.03');
-  assert.equal(accountActivityFoot({ totals: { configured: 0, tradeCount30d: 0, fundingUsd30d: null, fundingVenues: [], realizedPnlUsd30d: null, realizedVenues: [], liveNetUsd: 0 }, venues: [] }, 'all'), '还没有配置实盘场所账户');
-});
-
-test('cost column separates the bid-ask spread from the round-trip fees', () => {
-  assert.deepEqual(costBreakdown({ cost: 6, feeCost: 0.4, totalCost: 6.4, estimated: false }), { total: 6.4, parts: '买卖价差 6.0 + 手续费 0.4', warn: false });
-  assert.deepEqual(costBreakdown({ cost: 6, feeCost: 0, totalCost: 6, estimated: true }), { total: 6, parts: '买卖价差 6.0（估算） + 手续费 0.0', warn: false }, '手续费为 0 也写出来');
-  assert.deepEqual(costBreakdown({ cost: 6, feeCost: null, totalCost: null, estimated: false }), { total: 6, parts: '买卖价差 6.0 · 手续费未知', warn: true });
-  assert.deepEqual(costBreakdown({ cost: null, feeCost: 0.4, totalCost: null, estimated: null }), { total: null, parts: '缺盘口 · 手续费 0.4', warn: false });
-  assert.deepEqual(costBreakdown({ cost: null, feeCost: null, totalCost: null, estimated: null }), { total: null, parts: '缺盘口与手续费', warn: true });
-  assert.deepEqual(costBreakdown({ cost: 6, estimated: false }), { total: 6, parts: '买卖价差 6.0 · 未计手续费', warn: false }, '旧服务没有手续费字段');
-});
 test('cost sorting prefers totalCost and rebateAudit calculates real fee rates', () => {
   const items = [
     row('A', { cost: 8, totalCost: 8.4 }),
@@ -571,16 +329,11 @@ test('overview gate note: why an enabled pair without a position has not opened'
   const last = { at: now - 180_000, reason: '实时价差已缩窄' };
   assert.deepEqual(gateNote({ gate: { ...gate, last } }, now), { tone: 'dim', text: '最近一次没开成：3 分钟前，实时价差已缩窄', title: '最近一次没开成：3 分钟前，实时价差已缩窄' }, '只有最近一次时单独显示');
   assert.deepEqual(gateNote({ gate: { ...gate, blocker: '冷却中', last: { at: now - 30_000, reason: '单腿' } } }, now), { tone: 'warn', text: '未开仓：冷却中', title: '未开仓：冷却中\n最近一次没开成：30 秒前，单腿' }, '有挡住原因时最近一次放进悬停提示');
-  assert.equal(blockedAtEntry([{ sampleAt: now }, { sampleAt: now }], now), null, '旧服务不显示到线被挡');
-  const fresh = { sampleAt: now - 1_000 };
-  assert.equal(blockedAtEntry([{ ...fresh, gate: null }, { ...fresh, gate: { ...gate, reached: true, blocker: 'x' } }, { ...fresh, gate: { ...gate, blocker: 'y' } }, { ...fresh, gate: { ...gate, reached: true } }], now), 1);
-  assert.equal(blockedAtEntry([{ sampleAt: now - 6 * 60_000, gate: { ...gate, reached: true, blocker: 'x' } }, { sampleAt: null, gate: { ...gate, reached: true, blocker: 'x' } }], now), 0, '样本过期的行不高亮，也不计入到线被挡');
   // 策略本来就会等的、用户自己的设置（attention 为 false）：不用警示色，也不计入到线被挡。
   assert.deepEqual(gateNote({ gate: { ...gate, blocker: '冷却中', attention: false, reached: true } }, now), { tone: 'dim', text: '未开仓：冷却中', title: '已到入场线，未开仓：冷却中' });
   assert.equal(gateNote({ gate: { ...gate, blocker: '实盘总开关未开', attention: false } }, now).tone, 'dim');
   assert.equal(gateNote({ gate: { ...gate, blocker: 'Lighter 账户读数不够新', attention: true, reached: true } }, now).tone, 'bad');
   assert.equal(gateNote({ gate: { ...gate, blocker: 'Lighter 账户读数不够新', attention: true } }, now).tone, 'warn');
-  assert.equal(blockedAtEntry([{ ...fresh, gate: { ...gate, reached: true, blocker: '冷却中', attention: false } }, { ...fresh, gate: { ...gate, reached: true, blocker: '余额不足', attention: true } }], now), 1);
   assert.equal(baselineMissing({ baselineWarming: true }, true), '基线预热中');
   assert.equal(baselineMissing({}, true), '平时水平统计中');
   assert.equal(baselineMissing({ baselineWarming: false }, false), '样本不足');
@@ -772,346 +525,4 @@ test('live position mark cells and breakdown rows degrade to dashes', () => {
   assert.equal(breakdownRows([{ key: 'not_a_reason', trades: 0, wins: 0, netUsd: 0 }], 'reason')[0].winRate, null);
   assert.equal(breakdownRows([{ key: 'stop', trades: 1, wins: 0, netUsd: -1 }], 'reason')[0].label, '止损');
   assert.equal(breakdownRows([{ key: '2026-01-02', trades: 1, wins: 1, netUsd: 1 }], 'day')[0].label, '2026-01-02');
-});
-
-test('lead tab route, form validation matches server, candidate fill and chart rows', () => {
-  assert.deepEqual(parseRoute('#/varlighter/lead'), { page: 'varlighter', tab: 'lead', symbol: null });
-  assert.equal(varLighterHref('lead'), '#/varlighter/lead');
-
-  const candidate = {
-    symbol: 'NVDA',
-    kind: 'us_equity',
-    leads: { binance_perp: 'NVDAUSDT', binance_equity: 'NVDA', hl_xyz: 'xyz:NVDA' },
-    targets: { lighter: 'NVDA', rh: 'NVDA', entropy: 'NVDA' },
-    leadCount: 3,
-    targetCount: 3,
-  };
-  const filled = applyCandidate(DEFAULT_LEAD_FORM, candidate);
-  assert.equal(filled.symbol, 'NVDA');
-  assert.equal(filled.binance_perp, 'NVDAUSDT');
-  assert.equal(filled.binance_equity, 'NVDA');
-  assert.equal(filled.hl_xyz, 'xyz:NVDA');
-  assert.equal(filled.rh, 'NVDA');
-
-  const req = leadWatcherRequest({ ...filled, symbol: ' nvda ', binance_perp: ' nvdauSdt ', hl_xyz: ' xyz:NVDA ' });
-  assert.ok(req.ok);
-  assert.equal(req.value.leads.hl_xyz, 'xyz:NVDA');
-  assert.deepEqual(readLeadWatcherConfig(req.value), req.value, '服务端校验接受前端生成的参数');
-
-  const invalid = [
-    [{ symbol: '' }, '基础标的代码无效（应为 1–24 位大写字母或数字，如 NVDA、BTC）'],
-    [{ binance_perp: '', binance_spot: '', binance_equity: '', hl_xyz: '', coinbase_spot: '', okx_perp: '', bybit_perp: '' }, '至少选择一个参考领先源并填写标的代码'],
-    [{ lighter: '', rh: '', entropy: '' }, '至少选择一个目标 DEX 场所并填写标的代码'],
-    [{ binance_perp: 'bad!' }, 'Binance 合约 代码格式无效'],
-    [{ thresholdBps: 'abc' }, '触发阈值（基点）须填数字'],
-    [{ impulseWindowMs: '50' }, '变化窗口（毫秒）须在 100 到 10000 之间'],
-    [{ impulseWindowMs: '500.5' }, '变化窗口（毫秒）须为整数'],
-    [{ followRatio: '1.2' }, '跟进判定比例须在 0.2 到 1 之间'],
-  ];
-  for (const [patch, err] of invalid) {
-    assert.deepEqual(leadWatcherRequest({ ...filled, ...patch }), { ok: false, error: err });
-  }
-
-  assert.equal(formatLagMs(null), '—');
-  assert.equal(formatLagMs(240), '+240 ms');
-  assert.equal(formatLagMs(-150), '−150 ms');
-  assert.equal(formatLagMs(1250), '+1.25 s');
-  assert.equal(formatDbBytes(null), '—');
-  assert.equal(formatDbBytes(2048), '2.0 KB');
-  assert.equal(catalogSummaryText({
-    loading: false,
-    at: 1000,
-    sources: {
-      binance_perp: { ok: 1000, count: 10, error: null },
-      binance_spot: { ok: 1000, count: 10, error: null },
-      binance_equity: { ok: null, count: 0, error: null },
-      hl_xyz: { ok: null, count: 0, error: 'timeout' },
-      coinbase_spot: { ok: 1000, count: 5, error: null },
-      okx_perp: { ok: 1000, count: 8, error: null },
-      bybit_perp: { ok: 1000, count: 8, error: null },
-    },
-    contracts: { binance_perp: [], binance_spot: [], binance_equity: [], hl_xyz: [], coinbase_spot: [], okx_perp: [], bybit_perp: [] },
-  }), '已连目录 5/6 · 异常 1');
-
-  const analyze = {
-    symbol: 'NVDA',
-    activeLead: 'binance_equity',
-    availableLeads: ['binance_equity', 'binance_perp'],
-    from: 1000,
-    to: 7000,
-    xcorrFrom: 1000,
-    xcorrTo: 7000,
-    xcorrTruncated: false,
-    gridTruncated: false,
-    bucketMs: 300_000,
-    computedMs: 12,
-    eventCount: 4,
-    dataRange: { firstAt: 1000, lastAt: 7000 },
-    leaderboard: [],
-    buckets: [
-      { at: 1000, events: 4, venues: { lighter: { followed: 4, unfollowed: 0, followRate: 1, medianMs: 220 } } },
-    ],
-    venues: [
-      { venue: 'lighter', name: 'Lighter 主网', symbol: 'NVDA', followed: 4, unfollowed: 0, disconnected: 0, noData: 0, cancelled: 0, pending: 0, followRate: 1, bnLeadCount: 4, dexLeadCount: 0, tieCount: 0, bnLeadRate: 1, medianMs: 220, meanMs: 220, p25Ms: 210, p75Ms: 230, p90Ms: 240, p95Ms: 240, minMs: 200, maxMs: 240, xcorr: { peakLagMs: 200, peakCorr: 0.9, zeroCorr: 0.5, samples: 100, points: [{ lagMs: 0, corr: 0.5, samples: 100 }, { lagMs: 200, corr: 0.9, samples: 100 }] }, xcorrReason: null },
-    ],
-    events: [],
-    series: [{ t: 1000, values: { binance_equity: 0, binance_perp: 0, lighter: 0 } }, { t: 1250, values: { binance_equity: 4.2, binance_perp: 3.1, lighter: 1.2 } }],
-  };
-  assert.deepEqual(buildBucketRows(analyze), [{ time: 1000, lighter: 220, rh: null, entropy: null, events: 4 }]);
-  assert.deepEqual(buildAnalyzeXcorrRows(analyze), [{ time: 0, lighter: 0.5, rh: null, entropy: null }, { time: 200, lighter: 0.9, rh: null, entropy: null }]);
-  assert.deepEqual(buildAnalyzeSeriesRows(analyze), [
-    { time: 1000, binance_perp: 0, binance_spot: null, binance_equity: 0, hl_xyz: null, coinbase_spot: null, okx_perp: null, bybit_perp: null, lighter: 0, rh: null, entropy: null },
-    { time: 1250, binance_perp: 3.1, binance_spot: null, binance_equity: 4.2, hl_xyz: null, coinbase_spot: null, okx_perp: null, bybit_perp: null, lighter: 1.2, rh: null, entropy: null },
-  ]);
-
-  assert.deepEqual(formFromConfig({ ...req.value, targets: { lighter: 'NVDA' } }), {
-    symbol: 'NVDA',
-    binance_perp: 'NVDAUSDT',
-    binance_spot: '',
-    binance_equity: 'NVDA',
-    hl_xyz: 'xyz:NVDA',
-    coinbase_spot: '',
-    okx_perp: '',
-    bybit_perp: '',
-    lighter: 'NVDA',
-    rh: '',
-    entropy: '',
-    thresholdBps: '3',
-    impulseWindowMs: '1000',
-    followRatio: '0.5',
-    maxWaitMs: '10000',
-    cooldownMs: '2000',
-  });
-  assert.deepEqual([lagTone(50), lagTone(-50), lagTone(0), lagTone(null)], ['up', 'down', '', '']);
-  assert.equal(lagVerdict({ name: 'Lighter 主网', followed: 2, medianMs: 120, xcorr: null }, 'Binance 股票'), 'Binance 股票领先约 +120 ms');
-  assert.equal(lagVerdict({ name: 'Entropy', followed: 2, medianMs: -80, xcorr: null }), 'Entropy反超约 +80 ms');
-  assert.equal(lagVerdict({ name: 'Lighter RH', followed: 2, medianMs: 10, xcorr: null }), '两边基本同步（±20 ms）');
-  assert.equal(lagVerdict({ name: 'Entropy', followed: 0, medianMs: null, xcorr: { peakLagMs: 200, peakCorr: 0.9, zeroCorr: 0.5, samples: 80, points: [] } }, 'HL xyz'), '互相关显示HL xyz领先 200 ms');
-  assert.equal(lagVerdict({ name: 'Entropy', followed: 0, medianMs: null, xcorr: null }), '等待足够波动样本');
-  assert.deepEqual(formatEventVenue({ status: 'followed', lagMs: 180, maxMoveBps: 3 }), { text: '+180 ms', tone: 'ok' });
-  assert.deepEqual(formatEventVenue({ status: 'followed', lagMs: -150, maxMoveBps: 3 }), { text: '−150 ms', tone: 'warn' });
-  assert.deepEqual(formatEventVenue({ status: 'unfollowed', lagMs: null, maxMoveBps: 0.5 }), { text: '未跟进', tone: 'bad' });
-  assert.deepEqual(formatEventVenue({ status: 'disconnected', lagMs: null, maxMoveBps: null }), { text: '中途断线', tone: 'warn' });
-  assert.deepEqual(formatEventVenue(undefined), { text: '—', tone: '' });
-});
-
-test('order-bench tab helpers: route, preview matches server, validation, mode badges and formatting', () => {
-  assert.deepEqual(parseRoute('#/varlighter/order-bench'), { page: 'varlighter', tab: 'order-bench', symbol: null });
-  assert.equal(varLighterHref('order-bench'), '#/varlighter/order-bench');
-
-  const entropyVenue = {
-    venue: 'entropy',
-    name: 'Entropy',
-    hasKey: true,
-    venueProblem: null,
-    accountMode: 'unifiedAccount',
-    accountModeLabel: '统一账户（unifiedAccount）',
-    privateWsSubscribed: null,
-    markets: [
-      { symbol: 'AAPL', id: 0, sizeDecimals: 2, priceDecimals: 2, minBase: 0.01, minQuote: 10, bid: 228.1, ask: 228.2, quoteAgeMs: 2_000 },
-      { symbol: 'NVDA', id: 2, sizeDecimals: 2, priceDecimals: 2, minBase: 0.01, minQuote: 10, bid: 182.1, ask: 182.2, quoteAgeMs: 1_500 },
-      { symbol: 'BTC', id: 9, sizeDecimals: 3, priceDecimals: 1, minBase: 0.001, minQuote: 10, bid: 98_500, ask: 98_510, quoteAgeMs: 1_000 },
-      { symbol: 'STALE', id: 5, sizeDecimals: 2, priceDecimals: 2, minBase: 0.01, minQuote: 10, bid: 50, ask: 50.1, quoteAgeMs: 20_000 },
-    ],
-  };
-  assert.equal(defaultBenchSymbol(entropyVenue), 'NVDA');
-
-  const nvda = entropyVenue.markets[1];
-  const fePreview = previewProbeOrder('entropy', nvda, '300');
-  const beSpec = computeProbeOrder(
-    'entropy',
-    { venue: 'entropy', symbol: 'NVDA', name: 'NVDA', id: 2, coin: 'io:NVDA', mark: 182.15, index: null, fundingHourly: null, sizeDecimals: 2, priceDecimals: 2, minBase: 0.01, minQuote: 10, takerFeeBps: 0 },
-    { bid: nvda.bid, ask: nvda.ask, at: 10_000 - nvda.quoteAgeMs },
-    300,
-    10_000,
-  );
-  assert.ok(fePreview.ok);
-  assert.equal(fePreview.limit, beSpec.limit);
-  assert.equal(fePreview.qty, beSpec.qty);
-  assert.ok(Math.abs(fePreview.notionalUsd - beSpec.notionalUsd) < 1e-9);
-
-  assert.match(previewProbeOrder('entropy', entropyVenue.markets[2], '300').reason, /30 安全上限/);
-  assert.match(previewProbeOrder('entropy', entropyVenue.markets[3], '300').reason, /已过期/);
-
-  const valid = validateOrderBenchForm({ ...DEFAULT_ORDER_BENCH_FORM, symbol: 'NVDA', note: '切手动分账对照' }, entropyVenue, null, false);
-  assert.ok(valid.ok);
-  assert.equal(valid.body.confirmed, true);
-  assert.deepEqual(readOrderBenchRequest(valid.body), {
-    venue: 'entropy',
-    symbol: 'NVDA',
-    probeType: 'far_ioc',
-    count: 5,
-    intervalMs: 1500,
-    offsetBps: 300,
-    note: '切手动分账对照',
-  });
-  const confirm = orderBenchConfirmText('Entropy', nvda, valid.body, valid.preview);
-  assert.match(confirm, /Entropy（NVDA）.*5 笔.*上限 \$30/);
-
-  assert.equal(validateOrderBenchForm({ ...DEFAULT_ORDER_BENCH_FORM, symbol: 'NVDA', count: '11' }, entropyVenue, null, false).ok, false);
-  assert.equal(validateOrderBenchForm({ ...DEFAULT_ORDER_BENCH_FORM, symbol: 'NVDA' }, entropyVenue, null, true).ok, false);
-  assert.equal(validateOrderBenchForm({ ...DEFAULT_ORDER_BENCH_FORM, symbol: 'NVDA' }, { ...entropyVenue, hasKey: false }, null, false).ok, false);
-
-  assert.deepEqual(entropyAccountModeBadge('unifiedAccount'), { tone: 'warn', label: '统一账户（unifiedAccount）' });
-  assert.deepEqual(entropyAccountModeBadge('disabled'), { tone: 'ok', label: '手动分账（disabled）' });
-  assert.deepEqual(entropyAccountModeBadge('default'), { tone: 'ok', label: '手动分账（default）' });
-  assert.equal(entropyAccountModeShort('unifiedAccount'), '统一账户');
-  assert.equal(entropyAccountModeShort('disabled'), '手动分账');
-  assert.equal(entropyAccountModeShort(null), '待探测');
-  assert.equal(benchClassificationBadge('ok').tone, 'ok');
-  assert.equal(benchStatusBadge('aborted').tone, 'bad');
-  assert.equal(formatBenchMs(125.6), '126 ms');
-  assert.equal(formatBenchMs(null), '—');
-  assert.equal(formatBenchStats({ n: 3, min: 100, p50: 120, p90: 150, max: 160, mean: 126 }), 'P50 120 / P90 150 ms（100–160）');
-
-  const lighterEth = { symbol: 'ETH', id: 0, sizeDecimals: 4, priceDecimals: 3, minBase: 0.002, minQuote: 5, bid: 3123.456, ask: 3124.0, quoteAgeMs: 1_000 };
-  const feLt = previewProbeOrder('lighter', lighterEth, '250');
-  const beLt = computeProbeOrder(
-    'lighter',
-    { venue: 'lighter', symbol: 'ETH', name: 'ETH', id: 0, mark: 3123.7, index: null, fundingHourly: null, sizeDecimals: 4, priceDecimals: 3, minBase: 0.002, minQuote: 5, takerFeeBps: 0 },
-    { bid: lighterEth.bid, ask: lighterEth.ask, at: 10_000 - lighterEth.quoteAgeMs },
-    250,
-    10_000,
-  );
-  assert.ok(feLt.ok);
-  assert.equal(feLt.limit, beLt.limit);
-  assert.equal(feLt.qty, beLt.qty);
-
-  const rhVenue = { ...entropyVenue, venue: 'rh', name: 'Lighter RH', markets: [lighterEth] };
-  assert.ok(validateOrderBenchForm({ ...DEFAULT_ORDER_BENCH_FORM, venue: 'rh', symbol: 'eth' }, rhVenue, null, false).ok, '标的大小写不敏感匹配');
-
-  const tooSmall8Dec = { symbol: 'TINY', id: 7, sizeDecimals: 2, priceDecimals: 9, minBase: 1, minQuote: 0.0001, bid: 0.000012345, ask: 0.00002, quoteAgeMs: 100 };
-  assert.match(previewProbeOrder('entropy', tooSmall8Dec, '300').reason, /8 位小数/);
-  const minQuoteFail = { symbol: 'MQ', id: 8, sizeDecimals: 0, priceDecimals: 2, minBase: 0, minQuote: 10, bid: 10, ask: 10.1, quoteAgeMs: 100 };
-  const mqPreview = previewProbeOrder('entropy', minQuoteFail, '300');
-  assert.ok(mqPreview.ok && mqPreview.qty >= 2 && mqPreview.notionalUsd >= 10);
-  const crossed = { symbol: 'BAD', id: 10, sizeDecimals: 2, priceDecimals: 2, minBase: 0.01, minQuote: 10, bid: 100, ask: 99, quoteAgeMs: 100 };
-  assert.match(previewProbeOrder('lighter', crossed, '300').reason, /有效买卖一档/);
-  const tightTick = { symbol: 'TICK', id: 11, sizeDecimals: 2, priceDecimals: 0, minBase: 0.01, minQuote: 10, bid: 1, ask: 2, quoteAgeMs: 100 };
-  assert.match(previewProbeOrder('lighter', tightTick, '300').reason, /无法严格低于/);
-  const hugeMinBase = { symbol: 'HUGE', id: 12, sizeDecimals: 1, priceDecimals: 2, minBase: 2, minQuote: 1, bid: 100, ask: 101, quoteAgeMs: 100 };
-  assert.match(previewProbeOrder('rh', hugeMinBase, '300').reason, /30 安全上限/);
-
-  assert.match(validateOrderBenchForm({ ...DEFAULT_ORDER_BENCH_FORM, symbol: 'NVDA', intervalMs: '499' }, entropyVenue, null, false).error, /500 到 10000/);
-  assert.match(validateOrderBenchForm({ ...DEFAULT_ORDER_BENCH_FORM, symbol: 'NVDA', offsetBps: '99' }, entropyVenue, null, false).error, /100 到 500/);
-  assert.match(validateOrderBenchForm({ ...DEFAULT_ORDER_BENCH_FORM, symbol: 'NVDA', note: 'x'.repeat(61) }, entropyVenue, null, false).error, /60/);
-  assert.throws(() => parseOrderBenchView({}), /格式不对/);
-
-  // 旧版 v0.134.1 后端缺少 xyzFeeBps 时不渲染也不提交，且 xyz 盈亏曲线标题口径与 entropy 一致
-  const { xyzFeeBps: _dropped, ...legacyGlobal } = DEFAULT_GLOBAL;
-  void _dropped;
-  const legacyFields = globalFields(legacyGlobal);
-  assert.equal(legacyFields.some(f => f.key === 'xyzFeeBps'), false);
-  const legacyParsed = globalRequest(globalForm({ ...legacyGlobal, paused: false }), legacyFields);
-  assert.equal(legacyParsed.ok, true);
-  if (legacyParsed.ok) {
-    assert.equal('xyzFeeBps' in legacyParsed.value, false);
-    assert.deepEqual(readGlobalParams(legacyParsed.value), DEFAULT_GLOBAL);
-  }
-  assert.equal(globalFields(DEFAULT_GLOBAL).some(f => f.key === 'xyzFeeBps'), true);
-
-  const xyzCurve = selectedVenuePnlCurve({
-    venues: [{ venue: 'xyz', name: 'XYZ', collateralAsset: 'USDC', equityCurve: [], pnlCurve: [{ at: 1000, pnlUsd: 3.2, equityUsd: null }], pnlError: null }],
-  }, 'xyz');
-  assert.equal(xyzCurve?.title, 'XYZ 累计交易净盈亏（含资金费与手续费）');
-
-  // 基线与成本字段剔除重复的 3 个旧风控字段并透传原有值；资金与杠杆主区仅保留 maxLeverage
-  const baseFields = globalBaseFields(DEFAULT_GLOBAL);
-  assert.equal(baseFields.some(f => ['maxOpenPositions', 'maxTotalNotionalUsd', 'dailyLossLimitUsd'].includes(f.key)), false);
-  assert.equal(baseFields.some(f => f.key === 'xyzFeeBps'), true);
-  assert.equal(globalBaseFields(legacyGlobal).some(f => f.key === 'xyzFeeBps'), false);
-  const customOld = { ...DEFAULT_GLOBAL, maxOpenPositions: 12, maxTotalNotionalUsd: 50_000, dailyLossLimitUsd: 777, paused: true };
-  const baseEdited = globalRequest({ ...globalForm(customOld), windowHours: '48' }, baseFields, customOld);
-  assert.equal(baseEdited.ok, true);
-  if (baseEdited.ok) {
-    assert.deepEqual(
-      [baseEdited.value.windowHours, baseEdited.value.maxOpenPositions, baseEdited.value.maxTotalNotionalUsd, baseEdited.value.dailyLossLimitUsd, baseEdited.value.paused],
-      [48, 12, 50_000, 777, true],
-    );
-  }
-  assert.deepEqual(CORE_EXEC_KEYS, ['maxLeverage']);
-  assert.equal(liveCandidateStatus({ enabled: true, arb: true }), '自适应套利运行中');
-  assert.equal(canManualClosePosition({ state: 'open', closeReason: null }), true);
-  assert.equal(canManualClosePosition({ state: 'closing', closeReason: 'revert' }), true);
-  assert.equal(canManualClosePosition({ state: 'closing', closeReason: 'rolling_unwind' }), true);
-  assert.equal(hasLiveKeyForVenue({ rh: true, xyz: true, entropy: false }, 'xyz'), true, '仅配独立 xyz 无主 entropy 不应报缺凭据');
-  assert.equal(hasLiveKeyForVenue({ rh: true, xyz: false, entropy: true }, 'xyz'), true, '未配独立 xyz 时可回退主 entropy');
-  assert.equal(hasLiveKeyForVenue({ rh: true, xyz: false, entropy: false }, 'xyz'), false, '两者均未配置时才报缺凭据');
-  for (const blocked of [
-    { state: 'closing', closeReason: 'stop' },
-    { state: 'closing', closeReason: 'timeout' },
-    { state: 'closing', closeReason: 'manual' },
-    { state: 'closing', closeReason: null },
-    { state: 'opening', closeReason: null },
-    { state: 'stuck', closeReason: null },
-    { state: 'closed', closeReason: 'revert' },
-    { state: 'open', closeReason: null, closingBy: 'coord-1' },
-    { state: 'closing', closeReason: 'rolling_unwind', closingBy: 'coord-1' },
-    { state: 'opening', closeReason: null, l2NetExec: { mode: 'cross_zero_flip' } },
-  ]) {
-    assert.equal(canManualClosePosition(blocked), false, `${blocked.state}:${blocked.closeReason}`);
-  }
-});
-
-test('VarLighterLead compact 缓存与 catalogVersion 变更协同：复用引用、版本变更或旧端降级触发全量刷新', () => {
-  const emptyContracts = {
-    binance_perp: [],
-    binance_spot: [],
-    binance_equity: [],
-    hl_xyz: [],
-    coinbase_spot: [],
-    okx_perp: [],
-    bybit_perp: [],
-  };
-  const emptySources = {
-    binance_perp: { ok: 1000, count: 1, error: null },
-    binance_spot: { ok: 1000, count: 0, error: null },
-    binance_equity: { ok: null, count: 0, error: null },
-    hl_xyz: { ok: 1000, count: 0, error: null },
-    coinbase_spot: { ok: 1000, count: 0, error: null },
-    okx_perp: { ok: 1000, count: 0, error: null },
-    bybit_perp: { ok: 1000, count: 0, error: null },
-  };
-  const fullView = {
-    now: 1000,
-    maxWatchers: 3,
-    retentionDays: 7,
-    catalogVersion: 2,
-    catalog: {
-      loading: false,
-      at: 1000,
-      sources: emptySources,
-      contracts: { ...emptyContracts, binance_perp: [{ symbol: 'BTCUSDT', baseAsset: 'BTC', quoteAsset: 'USDT' }] },
-    },
-    dexCatalogs: { lighter: [{ symbol: 'BTC', mark: 100 }], rh: [], entropy: [] },
-    candidates: [{ symbol: 'BTC', kind: 'crypto', leads: { binance_perp: 'BTCUSDT' }, targets: { lighter: 'BTC' }, leadCount: 1, targetCount: 1 }],
-    storage: { file: 'lead.sqlite', retentionDays: 7, error: null, dbBytes: 1024, totalEvents: 0, totalGridPoints: 0, symbols: [] },
-    watchers: [],
-  };
-  const cache = createLeadCatalogCache(fullView);
-  const compactSame = {
-    ...fullView,
-    now: 3000,
-    catalog: { loading: false, at: 1000, sources: emptySources, contracts: emptyContracts },
-    dexCatalogs: { lighter: [], rh: [], entropy: [] },
-    candidates: [],
-    storage: { ...fullView.storage, totalEvents: 5 },
-  };
-  assert.equal(leadCatalogNeedsRefresh(compactSame, cache), false);
-  const merged = mergeCompactLeadView(compactSame, cache);
-  assert.equal(merged.now, 3000);
-  assert.equal(merged.storage.totalEvents, 5);
-  assert.equal(merged.catalog.contracts, fullView.catalog.contracts, '保留原有 contracts 引用以避免 datalist 重渲染');
-  assert.equal(merged.dexCatalogs, fullView.dexCatalogs);
-  assert.equal(merged.candidates, fullView.candidates);
-
-  assert.equal(leadCatalogNeedsRefresh({ ...compactSame, catalogVersion: 3 }, cache), true, 'catalogVersion 递增时须回源拉全量');
-
-  // 旧服务端未返回 catalogVersion 时：loading 由 true -> false 或源数量变化时刷新
-  const legacyFull = { ...fullView, catalogVersion: undefined, catalog: { ...fullView.catalog, loading: true } };
-  const legacyCache = createLeadCatalogCache(legacyFull);
-  const legacyStillLoading = { ...compactSame, catalogVersion: undefined, catalog: { loading: true, at: 1000, sources: emptySources, contracts: emptyContracts } };
-  assert.equal(leadCatalogNeedsRefresh(legacyStillLoading, legacyCache), false);
-  const legacyDone = { ...compactSame, catalogVersion: undefined, catalog: { loading: false, at: 1000, sources: emptySources, contracts: emptyContracts } };
-  assert.equal(leadCatalogNeedsRefresh(legacyDone, legacyCache), true);
 });

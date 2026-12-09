@@ -48,7 +48,7 @@
 | 交易中心 | 原油 | `#/oil` | 服务已接入原油执行 | 《原油页样式》《原油自动规则区块》《原油盈亏与资金费》，页面内容见 [oil.md](oil.md) 第 3 节 |
 | 交易中心 | 海力士 | `#/hynix` | 同原油，两者共用执行账户 | 《海力士页》，页面内容见 [hynix.md](hynix.md) 第 3 节 |
 | 交易中心 | 金油 | `#/goldoil` | 同原油，三者共用执行账户 | 《金油页（G1，v0.74.0）》，页面内容见 [goldoil.md](goldoil.md) 第 3 节 |
-| 交易中心 | DEX 价差（原 Var/Lighter 价差） | `#/varlighter`，子页 `#/varlighter/detail/<场所:代码|场所:代码[@乘数]>`、`#/varlighter/scalp`、`#/varlighter/accounts`、`#/varlighter/ready`、`#/varlighter/lead`、`#/varlighter/order-bench`、`#/varlighter/arb` | 服务开启了该模块（默认开启，`"varLighter": false` 关闭） | 《DEX 价差页》、《DEX 价差：Binance 领先测速（v0.115.0）》、《DEX 价差：下单测速（v0.122.0）》、《DEX 价差：XYZ 接入与自适应套利（v0.141.0）》、《DEX 价差：Entropy 单边剥头皮实盘页签（v0.157.0，R3，回滚版本 v0.156.0）》、《DEX 价差：独立剥头皮账户、Binance 美股永续领先源与多账户成本面板（v0.162.0，R3，回滚版本 v0.161.4）》，内容见 [varlighter.md](varlighter.md) 第 10 节、[dexspread.md](dexspread.md) 第 10–49 节 |
+| 交易中心 | DEX 价差（原 Var/Lighter 价差） | `#/varlighter`，子页 `#/varlighter/ready`（实盘）、`#/varlighter/settings`（设置）、`#/varlighter/arb`（自适应套利）；v0.237.0 起其余旧子页地址回到总览 | 服务开启了该模块（默认开启，`"varLighter": false` 关闭） | 《DEX 价差页》（以最上面的「v0.237.0 精简」为准，下面各条是历史做法），内容见 [varlighter.md](varlighter.md) 第 10 节、[dexspread.md](dexspread.md) 第 10–49 节 |
 | 策略与风险 | 配对组 | `#/`、`#/pair/<配对>` | 总是 | F1–F3、《ASTER 页面按工作台重排（F4）》 |
 | 策略与风险 | 资金费组合 | `#/fundingbook`，子页 `#/fundingbook/plan`、`#/fundingbook/paper`、`#/fundingbook/settings` | 总是显示（默认未启用，在本页设置里打开） | 《资金费组合页》，内容见 [fundingbook.md](fundingbook.md) |
 | 期权 | 期权 | `#/options`，子页 `#/options/positions`、`#/options/orders`、`#/options/performance`、`#/options/rfq`、`#/options/ai`、`#/options/iv` | 已配置期权（后台重试期间也显示）或启用 Deribit IV 监控 | 《期权页》 |
@@ -695,6 +695,16 @@
 **回滚**：见 README 回退表 v0.74.0 一行（先确认没有未结束的金油任务）。
 
 ## DEX 价差页
+
+**v0.237.0 精简（R2，回滚版本 `v0.236.1`）**：用户认为页面过于复杂，按用户选择只保留自适应套利，其余子功能只删页面、后端与数据不动。本条以下各条里与此冲突的内容都只适用于 v0.236.1 及以前。
+
+- 页签 9 个减为 4 个：总览（`#/varlighter`）、实盘（`#/varlighter/ready`）、设置（`#/varlighter/settings`）、自适应套利（`#/varlighter/arb`）。删掉单边剥头皮、预测挂单、标的详情、账户资产、领先测速与下单测速六个页签及其前端文件、表单模块、单测与浏览器测试（`varlighter-maker`、`varlighter-order-bench`、`dex-accounts`）。旧地址（含 `#/varlighter/detail/<配对键>`、`?tab=maker`）一律回到总览。删除时线上剥头皮总开关关着、没有持仓；预测挂单的观察盘（只模拟、不下真单）仍按原配置在后台运行，页面上不再有它的开关，要停需回滚到 `v0.236.1` 关闭后再升级。
+- 页头只有一枚数据状态：全部正常写「数据正常」，否则写「N 项异常」，悬停列出各项（Var 报价、各场所行情流、目录、盘口、策略暂停），明细在设置页「采集状态」。去掉页头说明段落。
+- 总览：四张读数卡换成一行小标签（实盘开关、今日净盈亏、持仓笔数、开仓机会）；失联标的面板保留；去掉逐笔录制面板（移到设置页）、场所组合筛选、简洁 / 完整视图切换与「这些数字怎么看」。表格只剩 4 列：标的（下面小字写两腿场所，规格不同或待确认才有标记）、策略（关 / 自适应 / 普通，含 Var 腿的是关 / 仅采集，下面一行写持仓、尚未纳入实盘、自适应未就绪或样本不足）、价差（小字写平时水平或数据过期）、距开仓（进度条，到线后写卖哪边买哪边，为什么没开仓的一行保留）。模式切换的确认与提交逻辑原样保留。
+- 实盘：原「实盘准备」的实盘开关面板逻辑不变（打开实盘仍按表单里的限额与执行参数提交、二次核对），只把限额、资金与杠杆、高级执行参数和保存按钮收进折叠区「限额与执行参数（单笔、同时、日亏上限）」，有格式错误时自动展开，有未保存修改时在标题上注明；保存与开关结果提示移到折叠区外。持仓、成交、事件照旧；执行质量、盈亏分组、Entropy 成本核对与返佣对账收进「更多统计」，展开后才挂载、才请求 `entropy-cost` 与 `rebate-ledger`。
+- 设置：下单凭据（`VarLighterLive part="keys"`，30 秒读一次；剥头皮独立账户只在仍已录入时显示，以便移除）、基线与成本参数、自动配对、手动配对、规格核对、逐笔录制、采集状态、上线前核对清单。
+- 代码：`VarLighterPage.tsx` 重写；`varlighter-form.ts`、`parts.tsx`、`form-shared.ts` 里只被已删页签用到的 58 个导出一并删除，单测同步删去对应用例，路由用例改为四个页签与旧地址回总览。
+- 验证：`pnpm check`、`web/test` 全部单测本机通过；`pnpm build:web` 后用 `node scripts/dev-varlighter.ts --port 4746` 替身在 1280 宽度走查四个页签：总览把 RH↔主网 ETH 切到「普通」回 200 并显示结果提示；实盘页展开两个折叠区，统计接口只在展开后请求；旧地址 `#/varlighter/scalp` 落到总览。390 宽度四个页签 `documentElement.scrollWidth === 390`，表格在面板内滚动。控制台只有预览替身未挂载的 `/api/update`、`/api/host`、`/api/read-token` 404。总览正文字数由约 4800 降到约 1800，实盘页面板由 21 个降到 5 个、正文由约 10500 字降到约 1700 字。
 
 总览在失联标的提示与配对表之间显示「逐笔录制」（v0.158.0 新增总开关与分场所开关、各 DEX 场所跟踪腿数及 Var 按分钟轮询写入说明，见 [dexspread.md](dexspread.md) 第 46 节，回滚版本 `v0.157.0`；v0.161.0 新增 `Arcus 参考腿` 开关与独立状态行，见第 48 节，回滚版本 `v0.160.2`；更早仅含基础状态的面板回滚至 `v0.139.1`）。控制区包含 `逐笔录制总开关` 与 `Var` / `Lighter 主网` / `Lighter RH` / `Entropy` / `XYZ` / `Binance 参考腿` / `Arcus 参考腿` 七枚勾选框，提交走 `POST /api/varlighter/recording`（通过 `useWrite` 串行锁定并在快照未更新或 `available === false` 时禁用）。状态徽章按开关与工作线程状态细分「已关闭 / 正在停写 / 已启用 · 仅录参考腿 / 已启用 · 全部场所已关」，Binance 与 Arcus 参考腿在总开关或各自场所开关关闭时显示「已关闭」，「这些数字怎么看」同步说明 Var 仅采集配对与总开关停写行为。配对双腿与信号列出当前积压、服务本次启动后的丢弃和确认写入、最近成功写入确认时的主循环采样时刻。共享库一行显示最近成功维护的时刻、在用容量、可用磁盘空间、保留期和停写阈值。Binance 参考腿与 Arcus 参考腿各自按工作线程统计连接、核价、写入与丢弃，显示自己的报告与一档时刻。页面复用五秒一次的 `state`，维护与两路参考腿各自按来源时刻判断过期。刷新失败时显示上次快照，旧版批次读数注明来源，缺少的字段显示未提供。沿用总览面板与账户页指标样式（全页面无内联样式，符合 strict CSP）。见 [dexspread.md](dexspread.md) 第 30、36、46、48 节。
 

@@ -66,20 +66,6 @@ export const parseRequiredNumber = (
   options?: ParseNumberOptions,
 ): Parsed<number> => parseNumericField(spec, raw, options) as Parsed<number>;
 
-export function parseRangeTuple(
-  raw: string,
-  [min, max, integer, label]: readonly [number, number, boolean, string],
-  prefix = '',
-): Parsed<number> {
-  const trimmed = raw.trim();
-  if (!trimmed) return { ok: false, error: `${prefix}${label}不能为空` };
-  const value = Number(trimmed);
-  if (!Number.isFinite(value) || (integer && !Number.isInteger(value)) || value < min || value > max) {
-    return { ok: false, error: `${prefix}${label}须在 ${min} 到 ${max} 之间${integer ? '（整数）' : ''}` };
-  }
-  return { ok: true, value };
-}
-
 /** 分位数：linear 为线性插值（默认），nearest 为最近邻取整；空数组返回 null。 */
 export function quantile(values: readonly number[], q: number, mode: 'linear' | 'nearest' = 'linear'): number | null {
   if (!values.length) return null;

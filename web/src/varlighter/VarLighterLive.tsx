@@ -39,25 +39,34 @@ const STATE_TONE: Record<LiveState, 'ok' | 'warn' | 'bad' | 'info' | ''> = { ope
 const legQty = (position: LivePosition, leg: 'a' | 'b') => { const item = position[leg]; return Math.max(0, item.qty - item.exitQty); };
 const avg = (quote: number, qty: number) => qty > 0 ? quote / qty : null;
 
-export function VarLighterLive({ stateView, onStateChanged, onExpired }: { stateView?: StateView; onStateChanged?: () => Promise<void>; onExpired: () => void }) {
-  const live = useLiveResource<LiveView>(LIVE_PATH, { intervalMs: 5_000, timeoutMs: 15_000, onExpired });
+/** part="live"：实盘页签（开关、持仓、成交与事件，统计收在折叠区）；part="keys"：设置页签里的下单凭据。 */
+export function VarLighterLive({ part, stateView, onStateChanged, onExpired }: { part: 'live' | 'keys'; stateView?: StateView; onStateChanged?: () => Promise<void>; onExpired: () => void }) {
+  const live = useLiveResource<LiveView>(LIVE_PATH, { intervalMs: part === 'live' ? 5_000 : 30_000, timeoutMs: 15_000, onExpired });
+  const [statsOpen, setStatsOpen] = useState(false);
   const data = live.data;
-  if (!data) return <section className="panel" aria-label="实盘">
-    <div className="panel-heading"><h2>实盘</h2></div>
+  if (!data) return <section className="panel" aria-label={part === 'live' ? '实盘' : '下单凭据'}>
+    <div className="panel-heading"><h2>{part === 'live' ? '实盘' : '下单凭据'}</h2></div>
     {live.error ? <StatePanel kind="error" title="读取实盘状态失败" detail={live.error.message} /> : <StatePanel kind="loading" title="加载中…" />}
   </section>;
   const refresh = async () => { await Promise.all([live.refresh(), onStateChanged?.() ?? Promise.resolve()]); };
+  if (part === 'keys') return <KeysPanel view={data} onChanged={refresh} />;
   const traded = tradedPositions(data);
   return <>
     {data.halt ? <ResumeBar view={data} onChanged={refresh} /> : null}
     <SwitchPanel stateView={stateView} view={data} onChanged={refresh} />
-    <KeysPanel view={data} onChanged={refresh} />
     <PositionsPanel view={data} onChanged={refresh} />
     <TradesPanel view={data} traded={traded} />
-    <ExecQualityPanel view={data} traded={traded} />
-    {data.breakdown ? <BreakdownPanel breakdown={data.breakdown} /> : null}
-    <EntropyCostPanel onExpired={onExpired} />
-    <RebateLedgerPanel onExpired={onExpired} />
+    <section className="panel" aria-label="更多统计">
+      <details className="vl-help" open={statsOpen} onToggle={event => setStatsOpen(event.currentTarget.open)}>
+        <summary>更多统计：执行质量、盈亏分组、Entropy 成本与返佣对账</summary>
+      </details>
+    </section>
+    {statsOpen ? <>
+      <ExecQualityPanel view={data} traded={traded} />
+      {data.breakdown ? <BreakdownPanel breakdown={data.breakdown} /> : null}
+      <EntropyCostPanel onExpired={onExpired} />
+      <RebateLedgerPanel onExpired={onExpired} />
+    </> : null}
   </>;
 }
 
@@ -91,6 +100,7 @@ function SwitchPanel({ stateView, view, onChanged }: { stateView?: StateView; vi
   const [synced, setSynced] = useState(() => ({ text: savedText, form: liveSwitchForm(saved, savedExec) }));
   const [diverged, setDiverged] = useState(false);
   const [advOpen, setAdvOpen] = useState(false);
+  const [paramsOpen, setParamsOpen] = useState(false);
   // 服务端的设置变了（别处保存、或本次保存成功）：没改过或已与新值一致时用新值重填，有未保存的修改时保留编辑（LESSONS.md L089）。
   useEffect(() => {
     if (savedText === synced.text) return;
@@ -226,7 +236,7 @@ function SwitchPanel({ stateView, view, onChanged }: { stateView?: StateView; vi
     </label>
   );
   return <section className="panel" aria-label="实盘开关">
-    <div className="panel-heading"><h2>实盘</h2><span className="muted">配对在「价差总览」选择自适应或普通模式时会自动同步到实盘白名单；本页集中控制总开关、凭据、限额与执行参数 · <a href={varLighterHref('accounts')}>查看各场所账户资产与成交 →</a></span></div>
+    <div className="panel-heading"><h2>实盘</h2><span className="muted">在「总览」给配对选自适应或普通即加入实盘；凭据在「设置」</span></div>
     <div className="vl-actions vl-pause">
       {saved.on ? view.halt ? <Badge tone="bad">已停止</Badge> : <Badge tone="ok">实盘运行中</Badge> : <Badge tone="warn">实盘关闭</Badge>}
       {saved.on
@@ -257,13 +267,13 @@ function SwitchPanel({ stateView, view, onChanged }: { stateView?: StateView; vi
     </div> : null}
     <div className="vl-live-active-head">
       <h3 className="vl-live-sub">当前实盘配对（{active.length} 个）</h3>
-      <a className="vl-inline-link" href={varLighterHref('overview')}>去价差总览调整 →</a>
+      <a className="vl-inline-link" href={varLighterHref('overview')}>去总览调整 →</a>
     </div>
     {active.length ? <ul className="vl-combos">{active.map(item => { const lack = missing(item.key), paused = view.paused[item.key], brake = view.brakes?.[item.key]; return <li key={item.key}>
-      <span className="vl-live-pairname"><a className="vl-symbol" href={varLighterHref('detail', item.key)}>{item.symbol}</a> {venueShort(item.a.venue)}↔{venueShort(item.b.venue)} <Badge tone={item.mode === 'adaptive' ? 'info' : 'ok'}>{item.mode === 'adaptive' ? '自适应' : '普通'}</Badge></span>
+      <span className="vl-live-pairname"><span className="vl-symbol">{item.symbol}</span> {venueShort(item.a.venue)}↔{venueShort(item.b.venue)} <Badge tone={item.mode === 'adaptive' ? 'info' : 'ok'}>{item.mode === 'adaptive' ? '自适应' : '普通'}</Badge></span>
       <span className="muted">{liveCandidateStatus({ paused, brake: brake ? `自动暂停至 ${stampText(brake.until)}：${brake.reason}` : undefined, missing: lack.length ? `缺凭据：${lack.map(venue => view.venueNames[venue]).join('、')}` : undefined, enabled: item.enabled, arb: item.arb })}</span>
       <button type="button" className="button secondary" disabled={write.busy !== null} onClick={() => void changePairMode(item.key, 'off', `${item.symbol}（${venueShort(item.a.venue)}↔${venueShort(item.b.venue)}）已停用并移出实盘`)}>停用</button>
-    </li>; })}</ul> : <TableEmpty>当前还没有已启用的实盘配对。请前往 <a href={varLighterHref('overview')}>价差总览</a> 将双行情流配对切换为「自适应」或「普通」，实盘清单会自动同步。</TableEmpty>}
+    </li>; })}</ul> : <TableEmpty>当前还没有已启用的实盘配对。请前往 <a href={varLighterHref('overview')}>总览</a> 将双行情流配对切换为「自适应」或「普通」，实盘清单会自动同步。</TableEmpty>}
     {legacyUnlinked.length ? <div className="vl-actions vl-pause"><Callout tone="warning">
       检测到旧版配置中有 {legacyUnlinked.length} 个已启用策略的双行情流配对尚未纳入实盘白名单（不会开实盘单）：
       <div className="vl-live-inline">
@@ -278,6 +288,8 @@ function SwitchPanel({ stateView, view, onChanged }: { stateView?: StateView; vi
         <button type="button" className="button secondary" disabled={write.busy !== null} onClick={() => void clearOrphans()}>清理无效白名单</button>
       </div>
     </Callout></div> : null}
+    <details className="vl-help" open={paramsOpen || !parsed.ok || !parsedExec.ok} onToggle={event => setParamsOpen(event.currentTarget.open)}>
+    <summary>限额与执行参数（单笔 ≤ {usd(saved.limits.perTradeUsd, 0)}、同时 ≤ {saved.limits.maxOpen} 笔、日亏 ≤ {usd(saved.limits.dailyLossUsd, 0)}）{dirty ? <span className="vl-warn"> · 有未保存的修改</span> : null}</summary>
     <h3 className="vl-live-sub">限额</h3>
     <div className="vl-fields">
       {LIVE_LIMIT_FIELDS.map(field => renderField(field, limits[field.key], limitErrors[field.key], text => setForm(value => ({ ...value, limits: { ...value.limits, [field.key]: text } }))))}
@@ -310,9 +322,10 @@ function SwitchPanel({ stateView, view, onChanged }: { stateView?: StateView; vi
       {diverged && dirty ? <Callout tone="warning" role="status" action={{ label: '放弃修改，载入服务器设置', onClick: loadServer }}>服务器上的实盘设置已更新，这里的修改还没保存；保存会以这里为准。</Callout> : null}
       <button type="button" className="button primary" disabled={!parsed.ok || !parsedExec.ok || !dirty || write.busy !== null} onClick={() => save('实盘限额与执行参数已保存')}>{write.busy === 'settings' ? <LoaderCircle size={14} className="spin" aria-hidden="true" /> : <Save size={14} aria-hidden="true" />}保存限额与执行参数</button>
       {!parsed.ok ? <Callout tone="warning" role="status">{parsed.error}</Callout> : !parsedExec.ok ? <Callout tone="warning" role="status">{parsedExec.error}</Callout> : null}
-      {write.message ? <Callout tone={write.message.tone}>{write.message.text}</Callout> : null}
     </div>
     <p className="vl-note">实盘只用专门的账户：这些账户上不要手动开仓，也不要让别的程序交易，否则持仓对不上会自动停止。第二腿在等待时限内重试后仍没补齐时，第一腿多出的部分会反向平掉（记一次单腿）；同一配对连续两次单腿会暂停该配对。</p>
+    </details>
+    {write.message ? <div className="vl-actions"><Callout tone={write.message.tone}>{write.message.text}</Callout></div> : null}
   </section>;
 }
 /** 各场所的下单凭据：只写不读，提交后清空输入框。 */
@@ -322,7 +335,7 @@ function KeysPanel({ view, onChanged }: { view: LiveView; onChanged: () => Promi
     <div className="vl-actions vl-pause"><Callout tone="warning">只填交易所的 API 密钥私钥或 API 钱包私钥（只能交易、不能提币）。不要填主钱包私钥或助记词。请通过 HTTPS 或可信网络打开本页再录入。</Callout>
       {view.keysProblem ? <Callout tone="error">{view.keysProblem}</Callout> : null}
       {view.signerProblem ? <Callout tone="warning">Lighter 签名器不可用：{view.signerProblem}。两条 Lighter 链暂时下不了单，Entropy / XYZ 不受影响。</Callout> : null}</div>
-    <div className="vl-live-keys">{KEY_VENUES.map(venue => <KeyForm key={venue} venue={venue} configured={Boolean(view.keys[venue])} onChanged={onChanged} />)}</div>
+    <div className="vl-live-keys">{KEY_VENUES.filter(venue => venue !== 'entropy_scalp' || view.keys[venue]).map(venue => <KeyForm key={venue} venue={venue} configured={Boolean(view.keys[venue])} onChanged={onChanged} />)}</div>
   </section>;
 }
 function KeyForm({ venue, configured, onChanged }: { venue: KeyVenue; configured: boolean; onChanged: () => Promise<void> }) {
@@ -392,7 +405,7 @@ function PositionsPanel({ view, onChanged }: { view: LiveView; onChanged: () => 
         <th className="num" title="浮亏到止损线还差多少基点">距止损</th>
         <th className="num" title="已持有 / 最长持有">持有</th><th className="num">A 腿 数量 @ 均价</th><th className="num">B 腿 数量 @ 均价</th><th className="vl-stick" /></tr></thead>
       <tbody>{view.positions.map(position => { const label = pairLabel(position.symbol), cells = positionMarkCells(view.marks?.[position.id], view.now - position.openedAt, position); return <tr key={position.id}>
-        <td><a className="vl-symbol" href={varLighterHref('detail', position.symbol)}>{label.symbol}</a><small>{label.short} · {directionLabel(position.direction, label.a, label.b)}</small></td>
+        <td><span className="vl-symbol">{label.symbol}</span><small>{label.short} · {directionLabel(position.direction, label.a, label.b)}</small></td>
         <td><Badge tone={STATE_TONE[position.state]}>{STATE_TEXT[position.state]}</Badge>
           {position.openMode === 'parallel_ioc' ? <Badge tone="info">并发 IOC</Badge> : null}
           {position.strategy?.arb ? <Badge>自适应</Badge> : null}

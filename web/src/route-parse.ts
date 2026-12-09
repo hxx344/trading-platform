@@ -1,17 +1,17 @@
-// The page's views live in the address hash (#/pair/<pair>, #/status, #/logs, #/feishu-alerts, #/settings, #/daily-report, #/oil, #/hynix, #/goldoil, #/options[/positions|/orders|/performance|/rfq|/iv|/ai], #/monitor, #/asset, #/positions, #/news, #/varlighter[/arb|/detail[/<场所:代码|场所:代码[@乘数]>]|/accounts|/ready|/lead|/order-bench], #/mev[/opportunities|/transactions|/pools|/settings|/deploy], #/fundingbook[/plan|/paper|/settings]), so a reload or a shared
+// The page's views live in the address hash (#/pair/<pair>, #/status, #/logs, #/feishu-alerts, #/settings, #/daily-report, #/oil, #/hynix, #/goldoil, #/options[/positions|/orders|/performance|/rfq|/iv|/ai], #/monitor, #/asset, #/positions, #/news, #/varlighter[/ready|/settings|/arb], #/mev[/opportunities|/transactions|/pools|/settings|/deploy], #/fundingbook[/plan|/paper|/settings]), so a reload or a shared
 // link opens the same view. Kept free of the DOM so the server-side tests can import it.
 import type { NativePair } from '../../src/native-contracts.ts';
 import type { AsterWickTab } from './aster-wick-form.ts';
 import type { ApyxTab } from './apyx-exec-form.ts';
 import { nativePair } from './native-spread-form.ts';
-export type Route = { page: 'native-spread'; pair: NativePair | null } | { page: 'overview' } | { page: 'pair'; pairId: string | null } | { page: 'status' } | { page: 'logs' } | { page: 'feishu-alerts' } | { page: 'settings' } | { page: 'daily-report' } | { page: 'oil' } | { page: 'hynix' } | { page: 'goldoil' } | { page: 'options'; tab: 'desk' | 'positions' | 'orders' | 'performance' | 'rfq' | 'iv' | 'ai' } | { page: 'monitor' } | { page: 'asset' } | { page: 'positions' } | { page: 'news' } | { page: 'var-screener' } | { page: 'varlighter'; tab: VarLighterTab; symbol: string | null } | { page: 'mev'; tab: MevTab } | { page: 'chain-arb' } | { page: 'apyx'; tab: ApyxTab } | { page: 'fundingbook'; tab: FundingBookTab } | { page: 'aster-wick'; tab: AsterWickTab };
+export type Route = { page: 'native-spread'; pair: NativePair | null } | { page: 'overview' } | { page: 'pair'; pairId: string | null } | { page: 'status' } | { page: 'logs' } | { page: 'feishu-alerts' } | { page: 'settings' } | { page: 'daily-report' } | { page: 'oil' } | { page: 'hynix' } | { page: 'goldoil' } | { page: 'options'; tab: 'desk' | 'positions' | 'orders' | 'performance' | 'rfq' | 'iv' | 'ai' } | { page: 'monitor' } | { page: 'asset' } | { page: 'positions' } | { page: 'news' } | { page: 'var-screener' } | { page: 'varlighter'; tab: VarLighterTab } | { page: 'mev'; tab: MevTab } | { page: 'chain-arb' } | { page: 'apyx'; tab: ApyxTab } | { page: 'fundingbook'; tab: FundingBookTab } | { page: 'aster-wick'; tab: AsterWickTab };
 const ASTER_WICK_ROUTE_TABS: readonly AsterWickTab[] = ['universe', 'settings', 'history'];
 const APYX_ROUTE_TABS: readonly ApyxTab[] = ['trade', 'wallet', 'history', 'flash-loop'];
 export type FundingBookTab = 'overview' | 'plan' | 'paper' | 'settings';
 const FUNDINGBOOK_TABS: readonly FundingBookTab[] = ['plan', 'paper', 'settings'];
 export type MevTab = 'overview' | 'opportunities' | 'transactions' | 'pools' | 'settings' | 'deploy';
 const MEV_TABS: readonly MevTab[] = ['opportunities', 'transactions', 'pools', 'settings', 'deploy'];
-export type VarLighterTab = 'overview' | 'arb' | 'scalp' | 'maker' | 'detail' | 'accounts' | 'ready' | 'lead' | 'order-bench';
+export type VarLighterTab = 'overview' | 'ready' | 'settings' | 'arb';
 const PAIR_ID = /^[0-9A-Za-z_-]{1,64}$/;
 
 export function parseRoute(hash: string): Route {
@@ -35,32 +35,10 @@ export function parseRoute(hash: string): Route {
   if (hash === '#/options/ai') return { page: 'options', tab: 'ai' };
   if (hash === '#/news') return { page: 'news' };
   if (hash === '#/var-screener') return { page: 'var-screener' };
-  if (hash === '#/varlighter') return { page: 'varlighter', tab: 'overview', symbol: null };
-  if (hash.startsWith('#/varlighter?')) {
-    const tab = new URLSearchParams(hash.slice('#/varlighter?'.length)).get('tab');
-    if (tab === 'maker') return { page: 'varlighter', tab: 'maker', symbol: null };
-    if (tab === 'scalp' || tab === 'arb' || tab === 'accounts' || tab === 'ready' || tab === 'lead' || tab === 'order-bench' || tab === 'detail') {
-      return { page: 'varlighter', tab, symbol: null };
-    }
-    return { page: 'varlighter', tab: 'overview', symbol: null };
-  }
-  // v0.112.0 去掉了模拟盘页签，旧链接回到总览。
-  if (hash === '#/varlighter/paper') return { page: 'varlighter', tab: 'overview', symbol: null };
-  if (hash === '#/varlighter/arb') return { page: 'varlighter', tab: 'arb', symbol: null };
-  if (hash === '#/varlighter/scalp') return { page: 'varlighter', tab: 'scalp', symbol: null };
-  if (hash === '#/varlighter/maker') return { page: 'varlighter', tab: 'maker', symbol: null };
-  if (hash === '#/varlighter/accounts') return { page: 'varlighter', tab: 'accounts', symbol: null };
-  if (hash === '#/varlighter/ready') return { page: 'varlighter', tab: 'ready', symbol: null };
-  if (hash === '#/varlighter/lead') return { page: 'varlighter', tab: 'lead', symbol: null };
-  if (hash === '#/varlighter/order-bench') return { page: 'varlighter', tab: 'order-bench', symbol: null };
-  if (hash === '#/varlighter/detail') return { page: 'varlighter', tab: 'detail', symbol: null };
-  if (hash.startsWith('#/varlighter/detail/')) {
-    let symbol = hash.slice('#/varlighter/detail/'.length);
-    try { symbol = decodeURIComponent(symbol); } catch { symbol = ''; }
-    // v0.88.0 以前的链接是「rh:AAPL」，即 Var 对该场所的配对。
-    const legacy = /^(rh|lighter):([A-Z0-9]{1,20})$/.exec(symbol);
-    if (legacy) symbol = `var:${legacy[2]}|${legacy[1]}:${legacy[2]}`;
-    return { page: 'varlighter', tab: 'detail', symbol: /^(var|rh|lighter|entropy|xyz):[A-Za-z0-9._-]{1,24}\|(var|rh|lighter|entropy|xyz):[A-Za-z0-9._-]{1,24}(@\d{1,7}(\.\d{1,10})?)?$/.test(symbol) ? symbol : null };
+  // DEX 价差只剩总览、实盘、设置与自适应套利四个页签（v0.237.0 精简）；已去掉的子页（剥头皮、预测挂单、账户资产、标的详情、测速、模拟盘）与 ?tab= 旧链接都回到总览。
+  if (hash === '#/varlighter' || hash.startsWith('#/varlighter/') || hash.startsWith('#/varlighter?')) {
+    const tab = hash.startsWith('#/varlighter?') ? new URLSearchParams(hash.slice('#/varlighter?'.length)).get('tab') : hash.slice('#/varlighter/'.length);
+    return { page: 'varlighter', tab: tab === 'arb' || tab === 'ready' || tab === 'settings' ? tab : 'overview' };
   }
   if (hash === '#/mev') return { page: 'mev', tab: 'overview' };
   if (hash === '#/native-spread') return { page: 'native-spread', pair: null };

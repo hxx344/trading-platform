@@ -1,4 +1,4 @@
-// 实盘准备页签：上线前核对清单、全局参数与风控、自动配对的组合开关与手动配对、待确认规格的配对、各场所的采集状态。
+// 设置页签（v0.237.0 起由原「实盘准备」拆出）：下单凭据、全局参数与风控、自动配对的组合开关与手动配对、待确认规格的配对、逐笔录制、各场所的采集状态。
 import { useMemo, useRef, useState } from 'react';
 import { CircleAlert, CircleCheck, CircleDashed, LoaderCircle, Plus, Save, Trash2 } from 'lucide-react';
 import { dexCommand } from './dex-trade-requests.ts';
@@ -9,28 +9,31 @@ import type { Combo, CustomPair, VenueId } from '../../../src/varlighter/model.t
 import type { CatalogEntry, ReadinessView, StateView, VenueStatus } from '../../../src/varlighter/views.ts';
 import { Badge, useWrite } from './parts.tsx';
 import { VarLighterLive } from './VarLighterLive.tsx';
+import { RecordingPanel } from './RecordingPanel.tsx';
 import {
   COMBO_OPTIONS, EMPTY_PAIR_FORM, IDENTITY_LABELS, KIND_OPTIONS, VARLIGHTER_BASE, VENUE_OPTIONS, age, bytesPerDay, comboLabel, customPairKey, customPairRequest, globalBaseFields, globalForm, globalRequest,
-  plain, price, settingsBody, toggleConfirmed, varLighterHref, venueShort, type CustomPairForm, type GlobalForm,
+  plain, price, settingsBody, toggleConfirmed, venueShort, type CustomPairForm, type GlobalForm,
 } from './varlighter-form.ts';
 
 const STATUS_ICON = { ok: CircleCheck, warn: CircleAlert, todo: CircleDashed } as const;
 const STATUS_TEXT = { ok: '已就绪', warn: '待完成', todo: '待接入' } as const;
 
-export function VarLighterReady({ view, onChanged, onExpired }: { view: StateView; onChanged: () => Promise<void>; onExpired: () => void }) {
+/** 设置页签：凭据、全局参数、自动与手动配对、规格核对、逐笔录制、采集状态与上线前核对清单。 */
+export function VarLighterReady({ view, fresh, onChanged, onExpired }: { view: StateView; fresh: boolean; onChanged: () => Promise<void>; onExpired: () => void }) {
   const live = useLiveResource<ReadinessView>(`${VARLIGHTER_BASE}/readiness`, { intervalMs: 30_000, timeoutMs: 15_000, onExpired });
   const refresh = async () => { await Promise.all([live.refresh(), onChanged()]); };
   const data = live.data;
   const counts = { ok: 0, warn: 0, todo: 0 };
   for (const item of data?.items ?? []) counts[item.status]++;
   return <>
-    <VarLighterLive stateView={view} onStateChanged={refresh} onExpired={onExpired} />
+    <VarLighterLive part="keys" stateView={view} onStateChanged={refresh} onExpired={onExpired} />
     <div className="vl-columns">
       <GlobalPanel view={view} onChanged={refresh} />
       <CombosPanel view={view} onChanged={refresh} />
     </div>
     <PairsPanel view={view} markets={data?.markets ?? null} onChanged={refresh} />
     <IdentityPanel view={view} onChanged={refresh} />
+    <RecordingPanel record={view.sources.record} now={view.now} fresh={fresh} rows={view.rows} onChanged={refresh} />
     <SourcesPanel view={view} />
     <section className="panel" aria-label="上线前核对清单">
       <details className="vl-help vl-ready-check">
@@ -191,7 +194,7 @@ function PairsPanel({ view, markets, onChanged }: { view: StateView; markets: Re
     {pairs.length ? <div className="vl-table"><table>
       <thead><tr><th>配对</th><th className="num">乘数</th><th>类别</th><th>状态</th><th className="num">两边价格差</th><th>备注</th><th /></tr></thead>
       <tbody>{pairs.map(pair => { const row = rowOf(pair), key = customPairKey(pair); return <tr key={key}>
-        <td>{row ? <a className="vl-symbol" href={varLighterHref('detail', key)}>{row.symbol}</a> : <span className="vl-symbol">{pair.a.symbol}{pair.a.symbol === pair.b.symbol ? '' : ` / ${pair.b.symbol}`}</span>}<small>{venueShort(pair.a.venue)} {pair.a.symbol} ↔ {venueShort(pair.b.venue)} {pair.b.symbol}</small></td>
+        <td>{row ? <span className="vl-symbol">{row.symbol}</span> : <span className="vl-symbol">{pair.a.symbol}{pair.a.symbol === pair.b.symbol ? '' : ` / ${pair.b.symbol}`}</span>}<small>{venueShort(pair.a.venue)} {pair.a.symbol} ↔ {venueShort(pair.b.venue)} {pair.b.symbol}</small></td>
         <td className="num">{pair.ratio}</td>
         <td>{KIND_OPTIONS.find(item => item.id === pair.kind)?.label ?? pair.kind}</td>
         <td>{row ? <Badge tone={row.identity === 'mismatch' ? 'bad' : row.eligible ? 'ok' : 'warn'}>{row.identity === 'review' && row.eligible ? '已确认' : IDENTITY_LABELS[row.identity]}</Badge> : <Badge>目录里缺一腿</Badge>}{row?.arb ? <Badge tone="info">自适应</Badge> : row?.enabled ? <Badge tone="ok">已启用</Badge> : null}</td>
@@ -253,12 +256,12 @@ function IdentityPanel({ view, onChanged }: { view: StateView; onChanged: () => 
     }, () => (on ? `${label} 已确认两边规格相同` : `${label} 已撤销确认`));
   };
   return <section className="panel" aria-label="规格核对">
-    <div className="panel-heading"><h2>规格核对</h2><span className="muted">已核对的配对不列出；可在「价差总览」启用策略时弹窗确认，或在此提前核对</span></div>
+    <div className="panel-heading"><h2>规格核对</h2><span className="muted">已核对的配对不列出；可在「总览」启用策略时弹窗确认，或在此提前核对</span></div>
     {write.message ? <div className="vl-actions"><Callout tone={write.message.tone}>{write.message.text}</Callout></div> : null}
     {rows.length ? <div className="vl-table"><table>
       <thead><tr><th>标的</th><th>两腿</th><th>类别</th><th>状态</th><th className="num">两边价格差</th><th>说明</th><th /></tr></thead>
       <tbody>{rows.map(row => { const on = confirmed.includes(row.key); return <tr key={row.key}>
-        <td><a className="vl-symbol" href={varLighterHref('detail', row.key)}>{row.symbol}</a><small>{row.name}</small></td>
+        <td><span className="vl-symbol">{row.symbol}</span><small>{row.name}</small></td>
         <td>{venueShort(row.a.venue)} ↔ {venueShort(row.b.venue)}{row.custom ? <small>手动配对</small> : null}</td>
         <td>{row.kindName}</td>
         <td><Badge tone={row.identity === 'mismatch' ? 'bad' : on ? 'ok' : 'warn'}>{row.identity === 'review' && on ? '已确认' : IDENTITY_LABELS[row.identity]}</Badge></td>

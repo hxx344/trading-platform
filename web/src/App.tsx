@@ -211,7 +211,7 @@ export function App() {
       case 'options': return <OptionsPage tab={route.tab} hasDesk={state ? state.modules.options : null} hasIv={state ? Boolean(state.modules.optionsIv) : null} onExpired={onExpired} />;
       case 'asset': return <AssetPage onExpired={onExpired} />;
       case 'positions': return <AssetPositions onExpired={onExpired} />;
-      case 'varlighter': return <VarLighterPage tab={route.tab} symbol={route.symbol} onExpired={onExpired} />;
+      case 'varlighter': return <VarLighterPage tab={route.tab} onExpired={onExpired} />;
       case 'aster-wick': return <AsterWickPage tab={route.tab} onExpired={onExpired} />;
       case 'mev': return <MevPage tab={route.tab} onExpired={onExpired} />;
       case 'fundingbook': return <FundingBookPage tab={route.tab} onExpired={onExpired} />;

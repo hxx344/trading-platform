@@ -1,12 +1,9 @@
 // DEX 价差页（docs/varlighter.md 第 10 节、docs/dexspread.md 第 7 节）不依赖 DOM 的部分：读数格式、总览排序、参数表单到请求的转换、
 // 配对键与场所名、手动配对的表单、走势图的行数据。由 web/test/varlighter-form.test.mjs 覆盖。
-import type { KeyVenue } from '../../../src/dex/keys.ts';
-import type { AccountFunding, AccountTrade, AccountVenue } from '../../../src/varlighter/accounts.ts';
 import type { LiveExecSettings, LiveLimits, LiveOrderRole, LivePosition, LiveSettings } from '../../../src/varlighter/live.ts';
-import type { AssetKind, Combo, CustomPair, Regime, VarPriceSource, VenueId } from '../../../src/varlighter/model.ts';
-import type { AutoParams, Direction, GlobalParams, SymbolParams } from '../../../src/varlighter/strategy.ts';
-import type { ScalpExit, ScalpFillClock, ScalpHow, ScalpParams, ScalpPreset, ScalpPresetId } from '../../../src/varlighter/scalp.ts';
-import type { AccountsView, LiveBreakdownRow, LiveCandidate, LiveOutcomeCounts, LivePositionMark, LiveView, PairModeResult, PairStrategyMode, RecordLegMode, RecordRetentionPreview, RecordSettings, RecordSymbolView, RecordVenue, RecordingView, Settings, StateRow, StateView, SymbolPoint, VenueAccountView, VenuePositionView } from '../../../src/varlighter/views.ts';
+import type { AssetKind, Combo, CustomPair, Regime, VenueId } from '../../../src/varlighter/model.ts';
+import type { Direction, GlobalParams, SymbolParams } from '../../../src/varlighter/strategy.ts';
+import type { LiveBreakdownRow, LiveCandidate, LiveOutcomeCounts, LivePositionMark, LiveView, PairModeResult, PairStrategyMode, RecordLegMode, RecordRetentionPreview, RecordSettings, RecordSymbolView, RecordVenue, RecordingView, Settings, StateRow, StateView } from '../../../src/varlighter/views.ts';
 import type { VarLighterTab } from '../route-parse.ts';
 import {
   isFiniteNumber as finite,
@@ -25,14 +22,11 @@ export { quantile };
 export const VARLIGHTER_BASE = '/api/varlighter';
 /** 触发 Hyperliquid 代理核验的写接口前端请求超时（高于后端 20s 与 IPC 25s）。 */
 export const VARLIGHTER_AGENT_CHECK_TIMEOUT_MS = 30_000;
-export const VAR_QUOTE_LABELS: Record<VarPriceSource, string> = { token: '按量询价', '0': '公开一档', '1k': '公开 1 千美元档', '100k': '公开 10 万美元档', interpolated: '公开深度插值', mixed: '公开买卖盘分别取价' };
 export type { VarLighterTab };
 export const VARLIGHTER_TABS: readonly { id: VarLighterTab; label: string }[] = [
-  { id: 'overview', label: '价差总览' }, { id: 'arb', label: '自适应套利' }, { id: 'scalp', label: '单边剥头皮' }, { id: 'maker', label: '预测挂单' }, { id: 'detail', label: '标的详情' }, { id: 'accounts', label: '账户资产' }, { id: 'ready', label: '实盘准备' }, { id: 'lead', label: '领先测速' }, { id: 'order-bench', label: '下单测速' },
+  { id: 'overview', label: '总览' }, { id: 'ready', label: '实盘' }, { id: 'settings', label: '设置' }, { id: 'arb', label: '自适应套利' },
 ];
-/** 详情页地址里的是配对键「场所:代码|场所:代码[@乘数]」：冒号、竖线与 @ 在地址片段里合法，保留原样便于阅读。 */
-export const varLighterHref = (tab: VarLighterTab, key?: string | null): string =>
-  tab === 'overview' ? '#/varlighter' : tab === 'detail' ? `#/varlighter/detail${key ? `/${encodeURIComponent(key).replace(/%3A/g, ':').replace(/%7C/g, '|').replace(/%40/g, '@')}` : ''}` : `#/varlighter/${tab}`;
+export const varLighterHref = (tab: VarLighterTab): string => tab === 'overview' ? '#/varlighter' : `#/varlighter/${tab}`;
 /** 场所（与 src/varlighter/model.ts 的 VENUE_IDS、VENUE_NAMES、VENUE_SHORT 一致；页面不引入后端模块的值）。 */
 export const VENUE_OPTIONS: readonly { id: VenueId; label: string; short: string }[] = [
   { id: 'var', label: 'Var', short: 'Var' }, { id: 'rh', label: 'Lighter RH', short: 'RH' }, { id: 'lighter', label: 'Lighter', short: '主网' }, { id: 'entropy', label: 'Entropy', short: 'Entropy' }, { id: 'xyz', label: 'XYZ', short: 'XYZ' },
@@ -47,7 +41,6 @@ export const venueLabel = (venue: VenueId): string => VENUE_OPTIONS.find(item =>
 /** 自动配对的场所组合（与 model.ts 的 COMBOS 同序）。 */
 export const COMBO_OPTIONS: readonly Combo[] = ['var|rh', 'var|lighter', 'var|entropy', 'rh|lighter', 'rh|entropy', 'lighter|entropy', 'xyz|entropy', 'lighter|xyz', 'rh|xyz'];
 export const comboLabel = (combo: Combo): string => { const [a, b] = combo.split('|') as [VenueId, VenueId]; return `${venueLabel(a)} ↔ ${venueLabel(b)}`; };
-export const comboShort = (combo: Combo): string => { const [a, b] = combo.split('|') as [VenueId, VenueId]; return `${venueShort(a)}↔${venueShort(b)}`; };
 const LEG = /^(var|rh|lighter|entropy|xyz):([A-Za-z0-9._-]{1,24})$/;
 /** 配对键拆成两腿：用于成交、持仓等只带配对键的记录；认不出时 a、b 为 null。 */
 export function pairLabel(key: string): { symbol: string; a: VenueId | null; b: VenueId | null; short: string; ratio: number } {
@@ -67,7 +60,6 @@ export function bytesPerDay(bytes: number, since: number | null, now: number): s
 }
 
 export const REGIME_LABELS: Record<Regime, string> = { rth: '美股盘中', ext: '盘前盘后', overnight: '美股夜盘', weekend: '周末', weekday: '工作日', all: '全天' };
-export const ALL_REGIMES: readonly Regime[] = ['rth', 'ext', 'overnight', 'weekend', 'weekday', 'all'];
 export const DIRECTION_LABELS: Record<Direction, string> = { a_rich: '卖 A · 买 B', a_cheap: '买 A · 卖 B' };
 export const ALL_DIRECTIONS: readonly Direction[] = ['a_rich', 'a_cheap'];
 /** 带场所名的方向：卖 Var · 买 RH。 */
@@ -114,11 +106,6 @@ export function age(at: number | null | undefined, now: number): string {
   if (seconds < 5400) return `${Math.round(seconds / 60)} 分钟前`;
   if (seconds < 172_800) return `${Math.round(seconds / 3600)} 小时前`;
   return `${Math.round(seconds / 86_400)} 天前`;
-}
-/** 两腿资金费（都已是每小时小数，Var 的年化在后端折过）折成年化百分比。 */
-export function fundingAnnual(aHourly: number | null, bHourly: number | null): { a: string; b: string } {
-  const annual = (value: number | null) => finite(value) ? `${(value * 24 * 365 * 100).toFixed(1)}%` : '—';
-  return { a: annual(aHourly), b: annual(bHourly) };
 }
 export const tone = (value: number | null | undefined): 'up' | 'down' | '' => !finite(value) || value === 0 ? '' : value > 0 ? 'up' : 'down';
 
@@ -257,7 +244,6 @@ export function refRecordingConnection(ref: RecordingView['binance'], fresh: boo
   if (ref.reportedAt === undefined) return { text: '上次报告未连接', tone: '' };
   return ref.pairs === 0 && !ref.error ? { text: '等待配对', tone: '' } : { text: '行情未连接', tone: 'warn' };
 }
-export const binanceRecordingConnection = refRecordingConnection;
 
 type SignalRow = Pick<StateRow, 'rich' | 'cheap' | 'entryBps' | 'entryBpsRich' | 'entryBpsCheap' | 'arb' | 'arbReady' | 'directions'>;
 /** 只比较允许开仓的方向。若两侧同时过线，与策略 decide 一样优先卖 A；自适应套利未就绪时不计入机会。 */
@@ -278,17 +264,6 @@ export function signal(row: SignalRow): { direction: Direction; deviation: numbe
 }
 
 export type SortKey = 'symbol' | 'mid' | 'z' | 'gap' | 'cost' | 'samples' | 'kind';
-
-// ---- 总览的简洁视图 ----
-export type OverviewMode = 'simple' | 'full';
-export const OVERVIEW_MODE_KEY = 'trading-platform:varlighter:overview-mode';
-export const OVERVIEW_MODES: readonly { id: OverviewMode; label: string; hint: string }[] = [
-  { id: 'simple', label: '简洁', hint: '只看价差、距开仓、方向与成本' }, { id: 'full', label: '完整', hint: '加上基线、偏离 σ、可成交价差、资金费与样本数' },
-];
-/** 浏览器里存的视图；没存过或认不出时用简洁视图。 */
-export const readOverviewMode = (raw: string | null): OverviewMode => raw === 'full' ? 'full' : 'simple';
-/** 简洁视图表头上有的排序列。 */
-export const SIMPLE_SORT_KEYS: readonly SortKey[] = ['symbol', 'mid', 'gap', 'cost'];
 /** 离开仓线的进度：ratio 是偏离占开仓线的比例（0 到 1，反向偏离记 0），short 是还差的基点数。 */
 export function entryProgress(row: SignalRow): { direction: Direction; deviation: number; entry: number; ratio: number; short: number; reached: boolean } | null {
   const hit = signal(row);
@@ -322,24 +297,9 @@ export function gateNote(row: Pick<StateRow, 'gate' | 'sampleAt'>, now: number |
 /** 样本超过这么久的行不算机会、不高亮，也不计入「到线被挡」：最后一个样本到过线不代表现在还在线上。 */
 export const STALE_SAMPLE_MS = 5 * 60_000;
 export const sampleStale = (row: Pick<StateRow, 'sampleAt'>, now: number | null): boolean => now === null || row.sampleAt === null || now - row.sampleAt > STALE_SAMPLE_MS;
-/** 到了入场线却被要处理的原因挡住的配对数（样本过期的、不用处理的拦截不计）；没有一行带 gate（旧服务）时为 null，页面不显示。 */
-export const blockedAtEntry = (rows: readonly Pick<StateRow, 'gate' | 'sampleAt'>[], now: number | null): number | null =>
-  now !== null && rows.some(row => row.gate !== undefined) ? rows.filter(row => row.gate?.reached && row.gate.blocker && row.gate.attention !== false && !sampleStale(row, now)).length : null;
 /** 基线为 null 时的说明：后台还在预热，或同时段样本不足。 */
 export const baselineMissing = (row: Pick<StateRow, 'baselineWarming'>, simple: boolean): string =>
-  row.baselineWarming ? '基线预热中' : simple ? '平时水平统计中' : '样本不足';
-/**
- * 总览成本列：total 是显示的数（买卖价差 + 往返手续费；手续费未知或旧服务没给时只有买卖价差），
- * parts 把两项分开写。买卖价差是两腿盘口的往返成本（买 A 价差 − 卖 A 价差），按一档估算时标「估算」。
- */
-export function costBreakdown(row: Pick<StateRow, 'cost' | 'feeCost' | 'totalCost' | 'estimated'>): { total: number | null; parts: string; warn: boolean } {
-  const spread = finite(row.cost) ? `买卖价差 ${plain(row.cost)}${row.estimated ? '（估算）' : ''}` : null;
-  const fee = finite(row.feeCost) ? `手续费 ${plain(row.feeCost)}` : null;
-  const total = row.totalCost ?? row.cost;
-  if (row.feeCost === undefined) return { total, parts: spread ? `${spread} · 未计手续费` : '缺盘口', warn: false };
-  if (!fee) return { total, parts: spread ? `${spread} · 手续费未知` : '缺盘口与手续费', warn: true };
-  return { total, parts: spread ? `${spread} + ${fee}` : `缺盘口 · ${fee}`, warn: false };
-}/** 排序：缺数的行总在最后；同值按标的代码。 */
+  row.baselineWarming ? '基线预热中' : simple ? '平时水平统计中' : '样本不足';/** 排序：缺数的行总在最后；同值按标的代码。 */
 export function sortRows(rows: readonly StateRow[], key: SortKey, descending: boolean, now: number | null): StateRow[] {
   const value = (row: StateRow): number | string | null => {
     switch (key) {
@@ -365,22 +325,9 @@ export function matchesQuery(row: Pick<StateRow, 'symbol' | 'name'>, query: stri
   const text = query.trim().toUpperCase();
   return !text || row.symbol.toUpperCase().includes(text) || row.name.toUpperCase().includes(text);
 }
-/** 总览的组合筛选：全部、某个自动组合（只含该组合的自动配对），或手动配对。 */
-export type ComboFilter = Combo | 'custom' | 'all';
-export const rowCombo = (row: Pick<StateRow, 'a' | 'b'>): string => `${row.a.venue}|${row.b.venue}`;
-export const matchesCombo = (row: Pick<StateRow, 'a' | 'b' | 'custom'>, filter: ComboFilter): boolean =>
-  filter === 'all' || (filter === 'custom' ? row.custom : !row.custom && rowCombo(row) === filter);
 
 // ---- 参数表单 ----
 type NumberField<K extends string> = NumericFieldSpec<K> & { unit: string; hint?: string };
-export const SYMBOL_FIELDS: readonly NumberField<Exclude<keyof SymbolParams, 'enabled' | 'regimes' | 'directions'>>[] = [
-  { key: 'notionalUsd', label: '每笔名义金额', min: 10, max: 100_000, unit: '美元', hint: '≤ 1000 用 1k 档报价，以上用 100k 档（需要 Lighter 完整盘口）' },
-  { key: 'entryBps', label: '入场偏离', min: 0.5, max: 2000, unit: '基点', hint: '可成交价差偏离基线中位数至少这么多才开仓' },
-  { key: 'exitBps', label: '出场偏离', min: -500, max: 500, unit: '基点', hint: '中间价基差回到基线 ± 这么多以内平仓；须小于入场偏离' },
-  { key: 'stopBps', label: '止损', min: 1, max: 5000, unit: '基点', hint: '按可成交价算的浮亏' },
-  { key: 'maxHoldMinutes', label: '最长持有', min: 1, max: 43_200, integer: true, unit: '分钟' },
-  { key: 'cooldownMinutes', label: '平仓后冷却', min: 0, max: 1440, integer: true, unit: '分钟' },
-];
 export const GLOBAL_FIELDS: readonly NumberField<Exclude<keyof GlobalParams, 'paused'>>[] = [
   { key: 'windowHours', label: '基线窗口', min: 1, max: 720, integer: true, unit: '小时', hint: '修改后各标的基线按新窗口重建' },
   { key: 'minSamples', label: '基线最少样本', min: 10, max: 50_000, integer: true, unit: '个', hint: '同时段样本不足时改用全天基线，只展示、不开仓' },
@@ -396,16 +343,9 @@ export const GLOBAL_FIELDS: readonly NumberField<Exclude<keyof GlobalParams, 'pa
   { key: 'maxTotalNotionalUsd', label: '名义合计上限', min: 10, max: 10_000_000, unit: '美元' },
   { key: 'dailyLossLimitUsd', label: '当日亏损上限', min: 1, max: 10_000_000, unit: '美元', hint: '按 UTC 日计实盘已平仓净盈亏' },
 ];
-
-export type SymbolForm = { enabled: boolean; regimes: Regime[]; directions: Direction[] } & Record<(typeof SYMBOL_FIELDS)[number]['key'], string>;
 export type GlobalForm = { paused: boolean } & Record<(typeof GLOBAL_FIELDS)[number]['key'], string>;
 
 const text = (value: number | null) => value === null ? '' : String(value);
-export function symbolForm(params: SymbolParams): SymbolForm {
-  const form = { enabled: params.enabled, regimes: [...params.regimes], directions: [...params.directions] } as SymbolForm;
-  for (const field of SYMBOL_FIELDS) form[field.key] = text(params[field.key]);
-  return form;
-}
 export const LEGACY_GLOBAL_RISK_KEYS: readonly (keyof GlobalParams)[] = ['maxOpenPositions', 'maxTotalNotionalUsd', 'dailyLossLimitUsd'];
 /** 服务端当前认识的全局参数字段（旧服务端不含 xyzFeeBps 时不渲染也不提交，防止 unknown-key 拒绝）。 */
 export const globalFields = (params: Partial<GlobalParams>): readonly NumberField<Exclude<keyof GlobalParams, 'paused'>>[] =>
@@ -421,19 +361,6 @@ export function globalForm(params: Partial<GlobalParams> & Pick<GlobalParams, 'p
 
 const readNumber = <K extends string>(field: NumberField<K>, raw: string): Parsed<number | null> =>
   parseNumericField(field, raw, { checkOrder: 'range-first' });
-/** 表单 → 标的参数（与服务端 readSymbolParams 同样的范围；服务端仍会再校验）。 */
-export function symbolRequest(form: SymbolForm): Parsed<SymbolParams> {
-  const out = { enabled: form.enabled, regimes: ALL_REGIMES.filter(item => form.regimes.includes(item)), directions: ALL_DIRECTIONS.filter(item => form.directions.includes(item)) } as SymbolParams;
-  for (const field of SYMBOL_FIELDS) {
-    const parsed = readNumber(field, form[field.key]);
-    if (!parsed.ok) return parsed;
-    out[field.key] = parsed.value!;
-  }
-  if (out.exitBps >= out.entryBps) return { ok: false, error: '出场偏离须小于入场偏离' };
-  if (!out.regimes.length) return { ok: false, error: '至少选择一个时段' };
-  if (!out.directions.length) return { ok: false, error: '至少选择一个方向' };
-  return { ok: true, value: out };
-}
 export function globalRequest(
   form: GlobalForm,
   fields: readonly NumberField<Exclude<keyof GlobalParams, 'paused'>>[] = GLOBAL_FIELDS,
@@ -466,10 +393,6 @@ export function settingsBody(settings: Pick<Settings, 'revision'>, change: { sym
 }
 export const toggleConfirmed = (confirmed: readonly string[], symbol: string, on: boolean): string[] =>
   on ? [...new Set([...confirmed, symbol])].sort() : confirmed.filter(item => item !== symbol);
-
-// ---- 自动配置与统一策略模式切换 ----
-/** 自动配置接管的四项（其余参数总用保存的值）。 */
-export const AUTO_FIELDS: readonly (keyof AutoParams)[] = ['entryBps', 'exitBps', 'stopBps', 'maxHoldMinutes'];
 export const isVarPair = (pair: { a: { venue: VenueId }; b: { venue: VenueId } }): boolean =>
   pair.a.venue === 'var' || pair.b.venue === 'var';
 export const pairStrategyMode = (row: Pick<StateRow, 'enabled' | 'arb'>): PairStrategyMode =>
@@ -532,95 +455,9 @@ export function pairModeConfirmOptions(input: {
     confirmSpec: true,
   };
 }
-/** 详情页的自动配置开关：自动配置只认有保存参数的配对，打开时带一份空的改动，服务端沿用已保存的（没有则默认）参数，不覆盖任何字段。 */
-export const autoBody = (settings: Pick<Settings, 'revision' | 'auto'>, key: string, on: boolean): Record<string, unknown> =>
-  ({ revision: settings.revision, ...(on ? { symbols: { [key]: {} } } : {}), auto: toggleConfirmed(settings.auto, key, on) });
-/** 推荐值填进表单：只改自动配置接管的四项。 */
-export const autoFormPatch = (params: AutoParams): Partial<SymbolForm> => Object.fromEntries(AUTO_FIELDS.map(key => [key, String(params[key])]));
-
-export const BACKTEST_HOURS: readonly number[] = [24, 72, 168, 336];
-/** 回测请求：表单参数与当前全局参数一起发，服务端按这份参数重放，不改已保存的参数。 */
-export function backtestBody(symbol: string, hours: number, form: SymbolForm, global: GlobalParams): Parsed<Record<string, unknown>> {
-  if (!Number.isInteger(hours) || hours < 1 || hours > 336) return { ok: false, error: '回测时长须为 1 到 336 小时' };
-  const params = symbolRequest({ ...form, enabled: true });
-  if (!params.ok) return params;
-  const { enabled: _enabled, ...rest } = params.value;
-  return { ok: true, value: { symbol, hours, params: rest, global } };
-}
-
-// ---- 单边剥头皮回测（docs/dexspread.md 第 35 节）----
-export const SCALP_HOURS: readonly number[] = [6, 24, 48, 72];
-export const SCALP_EXIT_OPTIONS: readonly { id: ScalpExit; label: string }[] = [
-  { id: 'flip', label: '反向且 Entropy 没跟上时反手' },
-  { id: 'trail', label: '领先峰值回撤止盈/止损（trail）' },
-  { id: 'mirror', label: '反向且 Entropy 没跟上才平' },
-  { id: 'reverse', label: '领先腿反向就平' },
-  { id: 'hold', label: '只按最长持有平（对照）' },
-];
-export const SCALP_HOW_LABELS: Record<ScalpHow, string> = { reverse: '反向平仓', flip: '反手', trail: '峰值回撤', timeout: '到最长持有', end: '期末' };
-type ScalpNumber = Exclude<keyof ScalpParams, 'exit' | 'fillClock'>;
-/** 撮合取价的时间轴（docs/dexspread.md 第 64 节）。 */
-export const SCALP_FILL_CLOCK_OPTIONS: readonly { id: ScalpFillClock; label: string }[] = [
-  { id: 'exchange', label: '交易所时间（区块时间）' },
-  { id: 'local', label: '本机接收时间（旧口径）' },
-];
-/** 与服务端 scalpRequest 同样的范围（服务端仍会再校验）。 */
-export const SCALP_FIELDS: readonly NumberField<ScalpNumber>[] = [
-  { key: 'triggerBps', label: '开仓阈值', min: 0.5, max: 200, unit: '基点', hint: '领先腿在判断窗口内走了至少这么多' },
-  { key: 'exitBps', label: '平仓阈值', min: 0.5, max: 200, unit: '基点', hint: '领先腿反向走了至少这么多' },
-  { key: 'trailBps', label: '回撤止盈阈值', min: 0.5, max: 200, unit: '基点', hint: '持仓期间领先腿自极值逆向回撤至少这么多时平仓（仅 trail 使用）' },
-  { key: 'windowMs', label: '判断窗口', min: 100, max: 10_000, integer: true, unit: '毫秒' },
-  { key: 'followShare', label: '已跟上比例', min: 0, max: 1, unit: '', hint: 'Entropy 同窗口已走了阈值的这个比例就算跟上' },
-  { key: 'latencyMs', label: '下单延迟', min: 0, max: 5000, integer: true, unit: '毫秒', hint: '发单到撮合，开平仓都按它；按交易所时间取价时不含应答回程' },
-  { key: 'limitBps', label: '限价余量', min: 0, max: 100, unit: '基点', hint: 'IOC 限价比信号时的对价再让这么多' },
-  { key: 'maxHoldSec', label: '最长持有', min: 1, max: 86_400, integer: true, unit: '秒' },
-  { key: 'notionalUsd', label: '每笔名义金额', min: 1, max: 1_000_000, unit: '美元' },
-  { key: 'feeBps', label: '每边手续费', min: -50, max: 50, unit: '基点', hint: '负值表示返佣超过实扣（净返佣）' },
-];
-export type ScalpForm = Record<ScalpNumber, string> & { exit: ScalpExit; fillClock: ScalpFillClock };
-/** 格式化剥头皮回测默认费率输入，去掉 IEEE-754 浮点尾零并把 -0 归零。 */
-export function formatScalpFeeInput(feeBps: number | null | undefined): string {
-  if (!finite(feeBps)) return '';
-  const text = feeBps.toFixed(6).replace(/\.?0+$/, '');
-  return text === '-0' ? '0' : text;
-}
-/** 默认表单：同服务端默认值；手续费取 Entropy 腿的净费率，未知时留空要填。 */
-export function scalpForm(feeBps: number | null): ScalpForm {
-  return { triggerBps: '8', exitBps: '8', trailBps: '6', windowMs: '1000', followShare: '0.5', latencyMs: '700', limitBps: '2', maxHoldSec: '300', notionalUsd: '1000', feeBps: formatScalpFeeInput(feeBps), exit: 'flip', fillClock: 'exchange' };
-}
-/** 剥头皮的持有时间：一分钟以内按秒（多为几秒），否则同 duration。 */
-export function holdText(ms: number | null | undefined): string {
-  if (!finite(ms) || ms < 0) return '—';
-  return ms < 60_000 ? `${ms < 10_000 ? (ms / 1000).toFixed(1) : Math.round(ms / 1000)} 秒` : duration(ms);
-}
-const SCALP_BACKTEST_PAIR_RE = /^binance:[A-Za-z0-9._-]{1,24}\|entropy:[A-Za-z0-9._-]{1,24}$/;
-export function scalpBody(symbol: string, hours: number, form: ScalpForm): Parsed<Record<string, unknown>> {
-  if (!SCALP_BACKTEST_PAIR_RE.test(symbol)) return { ok: false, error: '配对键无效（仅支持 Binance 美股永续领先 + Entropy 交易，如 binance:NVDAUSDT|entropy:NVDA）' };
-  if (!SCALP_HOURS.includes(hours)) return { ok: false, error: '回测时长须为 6、24、48 或 72 小时' };
-  const params: Record<string, unknown> = { exit: form.exit, fillClock: form.fillClock };
-  for (const field of SCALP_FIELDS) {
-    if (field.key === 'trailBps' && form.exit !== 'trail') continue;
-    if (field.key === 'exitBps' && (form.exit === 'hold' || form.exit === 'trail')) continue;
-    const parsed = readNumber(field, form[field.key]);
-    if (!parsed.ok) return parsed;
-    params[field.key] = parsed.value;
-  }
-  return { ok: true, value: { mode: 'scalp', symbol, hours, params } };
-}
 
 // ---- 走势图 ----
 export interface ChartRow { time: number; mid: number | null; sellA: number | null; buyA: number | null; median: number | null; upper: number | null; lower: number | null }
-/** 走势图的行：入场线是基线中位数 ± 入场偏离，卖 A 价差越过上线或买 A 价差跌破下线即达到开仓条件。 */
-export function chartRows(points: readonly SymbolPoint[], entryBps: number): ChartRow[] {
-  const rows: ChartRow[] = [];
-  for (const point of points) {
-    const previous = rows.at(-1);
-    if (point.gapBefore && previous) rows.push({ time: (previous.time + point.t) / 2, mid: null, sellA: null, buyA: null, median: null, upper: null, lower: null });
-    rows.push({ time: point.t, mid: point.mid, sellA: point.sellA, buyA: point.buyA, median: point.median,
-      upper: point.median === null ? null : point.median + entryBps, lower: point.median === null ? null : point.median - entryBps });
-  }
-  return rows;
-}
 /** 纵轴范围取所有可见序列的 1–99 分位，避免单个跳点把曲线压扁。 */
 export function chartRange(rows: readonly ChartRow[]): [number, number] | null {
   const values: number[] = [];
@@ -657,63 +494,6 @@ export function customPairRequest(form: CustomPairForm, existing: readonly strin
   if (existing.includes(customPairKey(pair))) return { ok: false, error: `${customPairKey(pair)} 已在配对里` };
   return { ok: true, value: pair };
 }
-
-// ---- 账户资产 ----
-export type AccountVenueFilter = AccountVenue | 'all';
-export const ACCOUNT_VENUE_FILTERS: readonly { id: AccountVenueFilter; label: string }[] = [
-  { id: 'all', label: '全部场所' },
-  { id: 'lighter', label: 'Lighter 主网' },
-  { id: 'rh', label: 'Lighter RH' },
-  { id: 'entropy', label: 'Entropy' },
-  { id: 'entropy_scalp', label: 'Entropy 剥头皮' },
-  { id: 'xyz', label: 'XYZ' },
-];
-
-export const filterAccountPositions = (positions: readonly VenuePositionView[], filter: AccountVenueFilter): VenuePositionView[] =>
-  filter === 'all' ? [...positions] : positions.filter(item => item.venue === filter);
-
-export const filterAccountTrades = (trades: readonly AccountTrade[], filter: AccountVenueFilter): AccountTrade[] =>
-  filter === 'all' ? [...trades] : trades.filter(item => item.venue === filter);
-
-export const filterAccountFunding = (funding: readonly AccountFunding[], filter: AccountVenueFilter): AccountFunding[] =>
-  filter === 'all' ? [...funding] : funding.filter(item => item.venue === filter);
-
-export function selectedEquitySeries(
-  view: Pick<AccountsView, 'venues' | 'equityCurve' | 'equityComplete'>,
-  filter: AccountVenueFilter,
-): { points: { t: number; value: number | null }[]; complete: boolean; currency: string } {
-  const venue = view.venues.find(item => item.venue === filter);
-  const curve = filter === 'all' ? view.equityCurve : venue?.equityCurve ?? [];
-  const points: { t: number; value: number | null }[] = [];
-  for (const item of curve) {
-    if (item.gapBefore !== undefined) points.push({ t: item.gapBefore, value: null });
-    points.push({ t: item.t, value: item.equity });
-  }
-  return {
-    points,
-    complete: filter === 'all' ? view.equityComplete : (venue?.equityCoverage?.samples ?? curve.length) >= 2,
-    currency: filter === 'all' ? 'USD' : venue?.collateralAsset ?? 'USDC',
-  };
-}
-
-export function selectedVenuePnlCurve(
-  view: Pick<AccountsView, 'venues'>,
-  filter: AccountVenueFilter,
-): { points: { t: number; value: number }[]; title: string; error: string | null; currency: string } | null {
-  if (filter === 'all') return null;
-  const venue = view.venues.find(item => item.venue === filter);
-  if (!venue) return null;
-  return {
-    points: venue.pnlCurve.map(item => ({ t: item.at, value: item.pnlUsd })),
-    title: venue.venue === 'entropy' || venue.venue === 'xyz' || venue.venue === 'entropy_scalp'
-      ? `${venue.name} 累计交易净盈亏（含资金费与手续费）`
-      : `${venue.name} 每日交易盈亏`,
-    error: venue.pnlError,
-    currency: venue.collateralAsset,
-  };
-}
-
-export const accountPnlTone = (value: number | null | undefined): 'up' | 'down' | '' => tone(value);
 
 // ---- 实盘执行优化与订单遥测 ----
 /** 与 src/varlighter/live.ts 的 LIVE_LIMIT_RANGES、LIVE_EXEC_RANGES 一致（页面不引入后端模块的值，web/test/varlighter-form.test.mjs 断言两边相同）。 */
@@ -1013,62 +793,6 @@ export function signedCurrencyAmount(value: number | null | undefined, currency:
 export const formatRatePct = (rate: number | null | undefined): string =>
   finite(rate) ? `${rate > 0 ? '+' : ''}${(rate * 100).toFixed(4)}%` : '—';
 
-export const marginModeLabel = (mode: 'cross' | 'isolated' | null | undefined): string =>
-  mode === 'cross' ? '全仓' : mode === 'isolated' ? '逐仓' : '—';
-
-const TRADE_DIR_LABELS: Record<string, string> = {
-  'Open Long': '开多',
-  'Add Long': '加多',
-  'Close Long': '平多',
-  'Open Short': '开空',
-  'Add Short': '加空',
-  'Close Short': '平空',
-  Buy: '买入',
-  Sell: '卖出',
-};
-export function tradeDirLabel(trade: Pick<AccountTrade, 'side' | 'dir'>): string {
-  if (trade.dir) return TRADE_DIR_LABELS[trade.dir] ?? trade.dir;
-  return trade.side === 'buy' ? '买入' : '卖出';
-}
-
-export function accountHealthBadge(venue: Pick<VenueAccountView, 'configured' | 'at' | 'stale' | 'error'>): { tone: 'ok' | 'warn' | 'bad' | ''; label: string } {
-  if (!venue.configured) return { tone: '', label: '未配置' };
-  if (venue.error && venue.at === null) return { tone: 'bad', label: '读取失败' };
-  if (venue.stale) return { tone: 'warn', label: venue.error ? '读取失败（已过期）' : '读数过期' };
-  if (venue.error) return { tone: 'warn', label: '上次刷新失败' };
-  return { tone: 'ok', label: '正常' };
-}
-
-export function accountActivityFoot(
-  data: Pick<AccountsView, 'venues' | 'totals'>,
-  filter: AccountVenueFilter,
-): string {
-  if (filter !== 'all') {
-    const venue = data.venues.find(item => item.venue === filter);
-    if (!venue || !venue.configured) return '还没有配置该场所账户';
-    if (venue.tradesError) return venue.authRequired ? '成交未授权' : '成交读取失败';
-    if (venue.historyAt === null) return '成交未拉取';
-    const realized = venue.summary.realizedPnlUsd !== null
-      ? ` · 已实现 ${signedCurrencyAmount(venue.summary.realizedPnlUsd, venue.collateralAsset)}`
-      : '';
-    return `${venue.tradesTruncated ? '已读成交' : '成交'} ${venue.summary.tradeCount} 笔 · 成交额 ${usd(venue.summary.volumeUsd, 0)}${realized}`;
-  }
-  const configured = data.venues.filter(item => item.configured);
-  if (!configured.length) return '还没有配置实盘场所账户';
-  const tradeOk = configured.filter(item => item.historyAt !== null && !item.tradesError);
-  const tradePart = tradeOk.length === 0
-    ? '成交未拉取'
-    : tradeOk.length < configured.length || tradeOk.some(item => item.tradesTruncated)
-      ? `已读成交 ${data.totals.tradeCount30d} 笔（${tradeOk.map(item => venueShort(item.venue)).join('、')}）`
-      : `成交 ${data.totals.tradeCount30d} 笔`;
-  const fundingPartial = data.totals.fundingVenues.length > 0 && data.totals.fundingVenues.length < configured.length
-    ? `资金费含 ${data.totals.fundingVenues.map(venueShort).join('、')}`
-    : '';
-  const realizedPart = data.totals.realizedPnlUsd30d !== null
-    ? `已实现 ${signedCurrencyAmount(data.totals.realizedPnlUsd30d, 'USD')}${data.totals.realizedVenues.length < configured.length ? `（${data.totals.realizedVenues.map(venueShort).join('、')}）` : ''}`
-    : '';
-  return [tradePart, fundingPartial, realizedPart, `策略实盘累计 ${signedUsd(data.totals.liveNetUsd)}`].filter(Boolean).join(' · ');
-}
 
 // ---- Entropy 返佣核对 ----
 export interface RebateAuditInput {
@@ -1107,17 +831,6 @@ export function rebateAudit(input: RebateAuditInput): RebateAuditResult | null {
   return { rebateUsdAtPayout, rebateUsdAtTrade, rebatePctOfTotalFee, rebatePctOfEntropyHalf, realOneWayBps, realRoundTripBps, deltaOneWayBps };
 }
 
-export type BenchBadgeTone = 'ok' | 'warn' | 'bad' | 'info' | '';
-
-export function entropyAccountModeBadge(mode: string | null): { tone: BenchBadgeTone; label: string } | null {
-  if (!mode) return null;
-  if (mode === 'unifiedAccount') return { tone: 'warn', label: '统一账户（unifiedAccount）' };
-  if (mode === 'default' || mode === 'disabled') return { tone: 'ok', label: `手动分账（${mode}）` };
-  if (mode === 'portfolioMargin') return { tone: 'warn', label: '组合保证金（portfolioMargin）' };
-  if (mode === 'dexAbstraction') return { tone: 'warn', label: '旧版 DEX 抽象（dexAbstraction）' };
-  return { tone: 'info', label: mode };
-}
-
 export function formatDbBytes(bytes: number | null, units: 'short' | 'iec' = 'short'): string {
   if (!finite(bytes) || bytes < 0) return '—';
   if (bytes < 1024) return `${bytes} B`;
@@ -1127,80 +840,3 @@ export function formatDbBytes(bytes: number | null, units: 'short' | 'iec' = 'sh
   return units === 'iec' ? `${Number(size)} ${prefix}iB` : `${size} ${prefix}B`;
 }
 
-/** 格式化剥头皮费率基点（最多保留 4 位有效小数并去掉尾零，如 -0.2592 / 0.864 / 0.9）。 */
-export function formatScalpFeeBps(value: number | null | undefined, maxDecimals = 4): string {
-  if (typeof value !== 'number' || !Number.isFinite(value)) return '—';
-  const fixed = value.toFixed(maxDecimals).replace(/\.?0+$/, '');
-  return fixed === '-0' ? '0' : fixed;
-}
-
-export const SCALP_PRESETS: readonly ScalpPreset[] = [
-  {
-    id: 'sndk_balanced',
-    name: '高波稳健反手',
-    tagline: '高波美股 · 1000ms / 8bp / 反手 / 限价2bp',
-    recommendedFor: ['binance:SNDKUSDT|entropy:SNDK'],
-    note: '72h 实测 700ms 延迟下 188 笔 +$240.9（均笔 +12.8±3.2 bps，去 Top5 +$161.8），实盘名义 $500 控制穿档。',
-    params: { triggerBps: 8, exitBps: 8, windowMs: 1000, limitBps: 2, followShare: 0.5, exit: 'flip', maxHoldSec: 300, notionalUsd: 500, closeSlippageBps: 30, cooldownSec: 5 },
-  },
-  {
-    id: 'sndk_impulse',
-    name: '短窗强脉冲',
-    tagline: '高波短窗强脉冲 · 500ms / 10bp / 反手 / 限价1.5bp',
-    recommendedFor: ['binance:SNDKUSDT|entropy:SNDK'],
-    note: '500ms 短窗过滤慢跟随噪音，700ms 实测均笔 18–23 bps，在 650–800ms 延迟区间均稳健盈利。',
-    params: { triggerBps: 10, exitBps: 10, windowMs: 500, limitBps: 1.5, followShare: 0.5, exit: 'flip', maxHoldSec: 300, notionalUsd: 500, closeSlippageBps: 30, cooldownSec: 5 },
-  },
-  {
-    id: 'rh_strict',
-    name: '严跟价过滤',
-    tagline: '严过滤假信号 · 1000ms / 8bp / 反手 / 跟价比例0.2',
-    recommendedFor: [],
-    note: '将 followShare 收紧至 0.2 过滤领先腿假信号，降低 Entropy 已提前跟随时的追单滑点。',
-    params: { triggerBps: 8, exitBps: 8, windowMs: 1000, limitBps: 1.5, followShare: 0.2, exit: 'flip', maxHoldSec: 300, notionalUsd: 500, closeSlippageBps: 30, cooldownSec: 5 },
-  },
-  {
-    id: 'nvda_short_flip',
-    name: '低点差急动',
-    tagline: '低点差急动 · 500ms / 8bp / 反手 / 限价1.5bp',
-    recommendedFor: [],
-    note: '适配低点差龙头美股与短时急动，700ms 实测均笔 +16.7 bps（t=2.5，最大回撤 $8）。',
-    params: { triggerBps: 8, exitBps: 8, windowMs: 500, limitBps: 1.5, followShare: 0.5, exit: 'flip', maxHoldSec: 300, notionalUsd: 500, closeSlippageBps: 30, cooldownSec: 5 },
-  },
-  {
-    id: 'nvda_conservative_rev',
-    name: '保守反向试跑',
-    tagline: '推荐 Binance 美股 · 500ms / 6bp / 只平不反手',
-    recommendedFor: ['binance:NVDAUSDT|entropy:NVDA'],
-    note: '采用 reverse 反向平仓与 $300 小名义起步，避免 flip 双倍下单穿档，适合 Binance 美股永续领先新标的小额试跑。',
-    params: { triggerBps: 6, exitBps: 6, windowMs: 500, limitBps: 1.5, followShare: 0.5, exit: 'reverse', maxHoldSec: 180, notionalUsd: 300, closeSlippageBps: 30, cooldownSec: 10 },
-  },
-  {
-    id: 'nvda_trail',
-    name: '领先峰值追踪',
-    tagline: 'Binance 美股 · 500ms / 6bp / 峰值回撤6bp / 限价2bp',
-    recommendedFor: [],
-    note: '持仓期间单向追踪 Binance 领先价最有利极值，自极值逆向回撤 ≥ 6bp 时平仓并配 30s 超时兜底。',
-    params: { triggerBps: 6, exitBps: 6, trailBps: 6, windowMs: 500, limitBps: 2, followShare: 0.5, exit: 'trail', maxHoldSec: 30, notionalUsd: 300, closeSlippageBps: 30, cooldownSec: 5 },
-  },
-];
-
-export const SCALP_PRESET_MAP: ReadonlyMap<ScalpPresetId, ScalpPreset> = new Map(SCALP_PRESETS.map(p => [p.id, p]));
-
-const SCALP_PAIR_LEG_RE = /^binance:([A-Za-z0-9._-]{1,24})\|entropy:([A-Za-z0-9._-]{1,24})$/;
-export function parseScalpClientPair(key: string): { leadVenue: 'binance'; leadSymbol: string; entropySymbol: string } | null {
-  const match = SCALP_PAIR_LEG_RE.exec(key);
-  if (!match) return null;
-  return { leadVenue: 'binance', leadSymbol: match[1]!, entropySymbol: match[2]! };
-}
-
-export function recommendedScalpPresetId(key: string): ScalpPresetId {
-  const exact = SCALP_PRESETS.find(p => p.recommendedFor.includes(key));
-  if (exact) return exact.id;
-  const parsed = parseScalpClientPair(key);
-  if (parsed) {
-    if (parsed.entropySymbol === 'SNDK') return 'sndk_balanced';
-    if (parsed.entropySymbol === 'NVDA') return 'nvda_conservative_rev';
-  }
-  return 'nvda_conservative_rev';
-}

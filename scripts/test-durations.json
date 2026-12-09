@@ -340,7 +340,6 @@
   "web/browser/apyx-vault-binding.test.mjs": 18405,
   "web/browser/apyx-vault-deploy.test.mjs": 32548,
   "web/browser/asset.test.mjs": 10329,
-  "web/browser/dex-accounts.test.mjs": 1743,
   "web/browser/hynix.test.mjs": 7219,
   "web/browser/loading.test.mjs": 13001,
   "web/browser/m50.test.mjs": 5957,
@@ -350,7 +349,6 @@
   "web/browser/options-taker.test.mjs": 6000,
   "web/browser/resource.test.mjs": 2332,
   "web/browser/session.test.mjs": 2950,
-  "web/browser/varlighter-maker.test.mjs": 3694,
   "web/test/api.test.mjs": 131,
   "web/test/app-dialog.test.mjs": 12,
   "web/test/asset-connection-form.test.mjs": 8,
@@ -392,7 +390,5 @@
   "web/test/varlighter-arb-form.test.mjs": 17,
   "web/test/varlighter-arb-viz.test.mjs": 12,
   "web/test/varlighter-form.test.mjs": 49,
-  "web/test/varlighter-maker-form.test.mjs": 10,
-  "web/test/varlighter-rebate-form.test.mjs": 12,
-  "web/test/varlighter-scalp-form.test.mjs": 19
+  "web/test/varlighter-rebate-form.test.mjs": 12
 }

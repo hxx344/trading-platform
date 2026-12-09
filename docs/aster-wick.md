@@ -417,8 +417,8 @@ WAL 模式、`schema_version = 1`，不改动 `executor-live.sqlite`：
 - **单分片 3 路多 IP / 多入口并行竞速与热订阅同步**：
   - 生产环境每个订阅分片默认建立 `3` 条并行连接（自定义单测 `wsFactory` 未显式指定 `connections` 时默认 `1` 路保持确定性兼容），5 分钟缓存 `resolveHostIps('fstream.binance.com')` 的多边缘 IPv4 并在 `WickEngine.initialize()` 期间后台预热；并行副本轮转 `wss://fstream.binance.com/stream?streams=` 与 `wss://fstream.binance.com/market/stream?streams=`（备用入口建连或首帧前失败自动回退主 `/stream` 入口）。
   - 单分片 `<= 180` 币种动态增删时对所有已打开副本同步下发 `SUBSCRIBE` / `UNSUBSCRIBE`；处于 `CONNECTING` 握手途中的副本记录初始 URL 订阅快照并在 `open` 时自动补齐增量差集，退避重连中的副本直接读取分片最新 `symbols`，已退订币种的在途残留帧按 `shard.symbolSet` 立即丢弃。
-- **按订单簿 `u` 单调去重与慢副本保活**：
-  - 任一已订阅合法 `@bookTicker` 帧到达时**先刷新**该副本 `lastBookMono` / `lastBookAt` 与全局新鲜度时间戳，再按 `data.u`（订单簿 `updateId`）执行严格单调递增去重（`u <= lastUpdateId` 计入 `dedupDropped` 并丢弃；无 `u` 载荷回退按 `eventTime` 防倒退），既保证同毫秒乱序旧帧绝不污染最优盘口（L100），又避免较慢的健康备份连接因被去重而在 15 秒看门狗下误判超时重连。
+- **按订单簿 `u` 单调去重与受限慢副本保活**：
+  - 按 `data.u`（订单簿 `updateId`）执行严格单调递增去重（`u <= lastUpdateId` 计入 `dedupDropped` 并丢弃；无 `u` 载荷回退按 `eventTime` 防倒退）。全局流新鲜度（`lastMessageMono` / `lastMessageAt` / `stableSince`）**仅在通过去重并推进盘口状态的有效帧上更新**，防止慢连接吐出缓冲历史旧帧伪装全局流鲜活（L100）；被去重丢弃的帧仅在紧跟领跑帧 `1.5s` 实时窗口内（`monoAt - prevTick.monoAt <= 1500ms` 且 `prevTick.eventTime - eventTime <= 1500ms`）才将该副本看门狗时间戳更新至 `prevTick.monoAt` 上界，既保护健康备份连接不被 15 秒看门狗误杀，又确保严重滞后的僵尸连接按期被踢除重连。
 - **单路故障隔离（避免单连接抖动触发全撤保护）**：
   - 单个副本发生 `error`、`close`、协议错误帧或 15 秒看门狗静默超时时，只要同分片仍有至少 1 条健康活跃副本，仅单独关闭并指数退避重连该故障副本，**不清空** `books` / `lastUpdateId` / `samples` 缓存，也**不触发** `onOutage` 与 `wsOutageGuarded` 急撤全部在挂接针单；仅当某分片的最后一条健康副本也失联或超时时才立即清空该分片盘口并触发断流保护。
 - **纯量变快路径与 OHLC 平台动量桶**：

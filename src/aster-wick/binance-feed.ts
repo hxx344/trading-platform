@@ -22,6 +22,7 @@ const MAX_STREAMS_PER_CONN = 180;
 const STALE_RECONNECT_MS = 15_000;
 const MAX_BACKOFF_MS = 15_000;
 const CONNECT_TIMEOUT_MS = 8_000;
+const MAX_DEDUP_KEEPALIVE_LAG_MS = 1_500;
 const IP_CACHE_TTL_MS = 5 * 60_000;
 const LATENCY_WINDOW_MS = 5 * 60_000;
 const LATENCY_CAPACITY = 4_096;
@@ -390,8 +391,45 @@ export class BinanceBookFeed {
 
     const receivedAt = this.now();
     const monoAt = this.monoNow();
+    const txTime = typeof data.T === 'number' && Number.isFinite(data.T) && data.T > 0 ? data.T : null;
+    const evTime = typeof data.E === 'number' && Number.isFinite(data.E) && data.E > 0 ? data.E : null;
+    const srcTime = txTime ?? evTime;
+    const eventTime = srcTime ?? receivedAt;
+    const updateId = parseUpdateId(data.u);
+    const prevTick = this.books.get(symbol);
 
-    // Refresh replica & global liveness BEFORE `u` dedup so slower healthy backup replicas never hit 15s watchdog
+    // Refresh slow-backup replica watchdog timestamp ONLY when its duplicate frame is genuinely caught up to live head
+    // (capped at `prevTick.monoAt` and never touching global `lastMessageMono`, so stale replays cannot spoof freshness or escape watchdog, L100).
+    const maybeKeepAliveBackupReplica = () => {
+      if (sourceRep === null || prevTick === undefined) return;
+      const monoLag = monoAt - prevTick.monoAt;
+      const eventLag = prevTick.eventTime - eventTime;
+      const wallSrcOk = srcTime === null || (receivedAt - srcTime <= MAX_DEDUP_KEEPALIVE_LAG_MS + 2_000);
+      if (monoLag >= 0 && monoLag <= MAX_DEDUP_KEEPALIVE_LAG_MS && eventLag <= MAX_DEDUP_KEEPALIVE_LAG_MS && wallSrcOk) {
+        sourceRep.hadBook = true;
+        if (sourceRep.lastBookMono === null || prevTick.monoAt > sourceRep.lastBookMono) {
+          sourceRep.lastBookMono = prevTick.monoAt;
+          sourceRep.lastBookAt = prevTick.receivedAt;
+        }
+      }
+    };
+
+    // L100: monotonic order-book `u` deduplication across racing replicas (fallback to `eventTime` when `u` is absent)
+    if (updateId !== null) {
+      const prevU = this.lastUpdateId.get(symbol);
+      if (prevU !== undefined && updateId <= prevU) {
+        this.dedupDropped++;
+        maybeKeepAliveBackupReplica();
+        return false;
+      }
+      this.lastUpdateId.set(symbol, updateId);
+    } else if (prevTick && eventTime < prevTick.eventTime) {
+      this.dedupDropped++;
+      maybeKeepAliveBackupReplica();
+      return false;
+    }
+
+    // Global & winning-replica freshness ONLY advances on frames that strictly advance book state
     this.lastMessageAt = receivedAt;
     this.lastMessageMono = monoAt;
     if (sourceRep !== null) {
@@ -413,31 +451,11 @@ export class BinanceBookFeed {
     }
     if (this.stableSince === null) this.stableSince = receivedAt;
 
-    const txTime = typeof data.T === 'number' && Number.isFinite(data.T) && data.T > 0 ? data.T : null;
-    const evTime = typeof data.E === 'number' && Number.isFinite(data.E) && data.E > 0 ? data.E : null;
-    const eventTime = txTime ?? evTime ?? receivedAt;
-    const updateId = parseUpdateId(data.u);
-    const prevTick = this.books.get(symbol);
-
-    // L100: monotonic order-book `u` deduplication across racing replicas (fallback to `eventTime` when `u` is absent)
-    if (updateId !== null) {
-      const prevU = this.lastUpdateId.get(symbol);
-      if (prevU !== undefined && updateId <= prevU) {
-        this.dedupDropped++;
-        return false;
-      }
-      this.lastUpdateId.set(symbol, updateId);
-    } else if (prevTick && eventTime < prevTick.eventTime) {
-      this.dedupDropped++;
-      return false;
-    }
-
     // Record winning-frame exchange queue (E - T) and arrival lag (receivedAt - (T ?? E))
     if (txTime !== null && evTime !== null) {
       const queueMs = evTime - txTime;
       if (queueMs >= -1_000 && queueMs <= 600_000) this.exchangeQueueWindow.add(monoAt, queueMs);
     }
-    const srcTime = txTime ?? evTime;
     if (srcTime !== null) {
       const lagMs = receivedAt - srcTime;
       if (lagMs >= -600_000 && lagMs <= 600_000) this.rawLagWindow.add(monoAt, lagMs);
@@ -729,7 +747,8 @@ export class BinanceBookFeed {
     return this.wsBases[replicaIdx % this.wsBases.length]!;
   }
 
-  private pickIp(shardIdx: number, replicaIdx: number, attempt: number): string | undefined {
+  private pickIp(base: string, shardIdx: number, replicaIdx: number, attempt: number): string | undefined {
+    if (!this.primaryHost || extractHost(base) !== this.primaryHost) return undefined;
     const mNow = this.monoNow();
     if (this.resolveIps && mNow - this.ipsResolvedAtMono >= IP_CACHE_TTL_MS) {
       void this.warmIps();
@@ -794,7 +813,7 @@ export class BinanceBookFeed {
     const streamPath = urlSnapshot.map(s => `${s.toLowerCase()}@bookTicker`).join('/');
     const base = this.pickEndpointBase(shard, replicaIdx, attempt);
     const url = `${base}${streamPath}`;
-    const ip = this.pickIp(shard.shardIdx, replicaIdx, attempt);
+    const ip = this.pickIp(base, shard.shardIdx, replicaIdx, attempt);
     const sockOpts: LowLatencyWsOptions = {
       ...(ip !== undefined ? { ip } : {}),
       connectTimeoutMs: CONNECT_TIMEOUT_MS,
@@ -926,6 +945,7 @@ export class BinanceBookFeed {
       }
       const protoErr = extractProtocolError(parsed);
       if (protoErr !== null) {
+        if (base !== this.wsBases[0]) shard.fallbackReplicas.add(replicaIdx);
         cleanup();
         this.handleReplicaLoss(shard, replicaIdx, protoErr);
         this.scheduleRetry(shard, replicaIdx, gen, signal, attempt + 1);

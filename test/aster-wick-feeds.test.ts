@@ -1185,40 +1185,39 @@ test('BinanceBookFeed 多路多 IP 竞速、备用入口回退、CONNECTING 热�
     sockets[0]!.message({ stream: 'btcusdt@bookTicker', data: { s: 'BTCUSDT', u: 900, b: '95000', B: '10', a: '95001', A: '10', T: wall - 8, E: wall - 6 } });
     assert.equal(ticks.length, 2);
 
-    // 8s later, slower Replicas 2 & 3 deliver duplicate u=500 and same-ms older u=499 -> deduped, YET refresh replica keepalive!
+    // 8s later: Replica 0 advances DOGEUSDT to u=501; 20ms later healthy backup Replica 2 delivers duplicate u=501 (caught up -> kept alive),
+    // while congested Zombie Replica 3 delivers 8s-stale u=499 (rejected from keepalive -> kicked out by 15s watchdog!)
     wall += 8_000; mono += 8_000;
-    sockets[2]!.message({ stream: 'dogeusdt@bookTicker', data: { s: 'DOGEUSDT', u: 500, b: '0.1000', B: '100', a: '0.1002', A: '100', T: wall - 8_010, E: wall - 8_007 } });
-    sockets[3]!.message({ stream: 'dogeusdt@bookTicker', data: { s: 'DOGEUSDT', u: 499, b: '0.0990', B: '100', a: '0.0992', A: '100', T: wall, E: wall } });
-    assert.equal(ticks.length, 2);
-    assert.equal(feed.getBook('DOGEUSDT')?.bid, '0.1');
+    sockets[0]!.message({ stream: 'dogeusdt@bookTicker', data: { s: 'DOGEUSDT', u: 501, b: '0.1010', B: '100', a: '0.1012', A: '100', T: wall - 8, E: wall - 6 } });
+    wall += 20; mono += 20;
+    sockets[2]!.message({ stream: 'dogeusdt@bookTicker', data: { s: 'DOGEUSDT', u: 501, b: '0.1010', B: '100', a: '0.1012', A: '100', T: wall - 28, E: wall - 26 } });
+    sockets[3]!.message({ stream: 'dogeusdt@bookTicker', data: { s: 'DOGEUSDT', u: 499, b: '0.0990', B: '100', a: '0.0992', A: '100', T: wall - 8_030, E: wall - 8_027 } });
+    assert.equal(ticks.length, 3);
+    assert.equal(feed.getBook('DOGEUSDT')?.bid, '0.101');
 
-    // Another 8s later (16s > 15s since open, but only 8s since deduped frames on Replicas 2 & 3!), watchdog must NOT kill Replicas 2 & 3
+    // Another 8s later (16.02s > 15s since open): Replica 2 (8s age) survives watchdog, Zombie Replica 3 (16.02s age) is kicked out with 0 outages!
     wall += 8_000; mono += 8_000;
     sockets[0]!.message({ stream: 'btcusdt@bookTicker', data: { s: 'BTCUSDT', u: 901, b: '95002', B: '10', a: '95003', A: '10', T: wall - 6, E: wall - 4 } });
     (feed as unknown as { checkWatchdog: () => void }).checkWatchdog();
     assert.equal(sockets[2]!.closed, false);
-    assert.equal(sockets[3]!.closed, false);
+    assert.equal(sockets[3]!.closed, true);
+    assert.equal(outages.length, 0);
 
     const h1 = feed.health();
     assert.equal(h1.dedupDropped, 2);
-    assert.equal(h1.exchangeQueueMs?.n, 3);
+    assert.equal(h1.exchangeQueueMs?.n, 4);
     assert.equal(h1.exchangeQueueMs?.p50, 2);
     assert.equal(h1.rawLagMs?.p50, 8);
 
-    // Single-replica close + protocol error on 2nd replica -> books stay warm & 0 outages while 3rd replica stays open
+    // Single-replica close on Replica 0 -> books stay warm & 0 outages while healthy Replica 2 stays open
     sockets[0]!.closeFromPeer();
-    assert.equal(outages.length, 0);
-    assert.ok(feed.getFreshBook('DOGEUSDT', 1_500, 60_000));
-
-    sockets[2]!.message({ code: 3, msg: 'Invalid request' });
-    assert.equal(sockets[2]!.closed, true);
     assert.equal(outages.length, 0);
     assert.equal(feed.health().activeConnections, 1);
     assert.ok(feed.getFreshBook('DOGEUSDT', 1_500, 60_000));
 
-    // Losing the LAST healthy replica immediately clears books and fires onOutage once
-    sockets[3]!.error('connection reset');
-    sockets[3]!.closeFromPeer();
+    // Protocol error on the LAST healthy replica (Replica 2) immediately clears books and fires onOutage once
+    sockets[2]!.message({ code: 3, msg: 'Invalid request' });
+    assert.equal(sockets[2]!.closed, true);
     assert.equal(outages.length, 1);
     assert.equal(feed.health().outageCount, 1);
     assert.equal(feed.getFreshBook('DOGEUSDT', 1_500, 60_000), null);
@@ -1357,5 +1356,144 @@ test('纯量变快路径：跳过报价扫描但保活盘口与录制，横盘�
   } finally {
     await engine.drain();
     cleanDir(dir);
+  }
+});
+
+// ---- 11. Stale duplicate freshness guard (P1), watchdog all-stale outage, emptyCloseStreaks & send failures (P2) ----
+
+test('防滞后旧帧伪装新鲜度、看门狗全静默断流、连续空断连指数退避、热订阅单路 send 异常隔离与跨域名 IP 隔离', async () => {
+  let wall = 1_700_000_000_000;
+  let mono = 400_000;
+  const { factory, sockets } = makeMockDirectWsFactory();
+  const outages: string[] = [];
+
+  const feed = new BinanceBookFeed({
+    wsFactory: factory,
+    connections: 2,
+    wsBases: ['wss://fstream.binance.com/stream?streams=', 'wss://alt.example.com/stream?streams='],
+    resolveIps: async () => ['10.20.0.1'],
+    now: () => wall,
+    monoNow: () => mono,
+    onOutage: r => outages.push(r),
+  });
+
+  try {
+    await feed.warmIps();
+    feed.setSymbols(['ALGOUSDT']);
+    feed.start();
+    assert.equal(sockets.length, 2);
+    // P3-1: primary host receives resolved IP, cross-host alternate base does NOT bind primary host IP
+    assert.equal(sockets[0]!.options?.ip, '10.20.0.1');
+    assert.equal(sockets[1]!.options?.ip, undefined);
+
+    sockets[0]!.open();
+    sockets[1]!.open();
+    sockets[0]!.message({ data: { s: 'ALGOUSDT', u: 10, b: '0.2000', B: '100', a: '0.2002', A: '100', T: wall - 5, E: wall - 3 } });
+    assert.equal(feed.isFresh(1_500), true);
+    assert.ok(feed.getFreshBook('ALGOUSDT', 1_500, 60_000));
+
+    // P1: Upstream stalls for 3s (> 1.5s bookFreshnessMs); zombie Replica 1 dribbles duplicate u=10 and older u=9
+    wall += 3_000; mono += 3_000;
+    sockets[1]!.message({ data: { s: 'ALGOUSDT', u: 10, b: '0.2000', B: '100', a: '0.2002', A: '100', T: wall - 3_005, E: wall - 3_003 } });
+    sockets[1]!.message({ data: { s: 'ALGOUSDT', u: 9, b: '0.1995', B: '100', a: '0.1997', A: '100', T: wall - 3_020, E: wall - 3_018 } });
+    assert.equal(feed.isFresh(1_500), false, '去重丢弃的滞后旧帧绝不能延长全局新鲜度');
+    assert.equal(feed.getFreshBook('ALGOUSDT', 1_500, 60_000), null);
+
+    // P2-1: Advance past 15s with only stale duplicate frames -> watchdog retires BOTH stale replicas, clears book, fires onOutage once
+    wall += 13_000; mono += 13_000;
+    sockets[1]!.message({ data: { s: 'ALGOUSDT', u: 10, b: '0.2000', B: '100', a: '0.2002', A: '100', T: wall - 16_005 } });
+    (feed as unknown as { checkWatchdog: () => void }).checkWatchdog();
+    assert.equal(sockets[0]!.closed, true);
+    assert.equal(sockets[1]!.closed, true);
+    assert.equal(outages.length, 1);
+    assert.equal(feed.getBook('ALGOUSDT'), null);
+  } finally {
+    feed.stop();
+  }
+
+  // P2-2: emptyCloseStreaks exponential backoff (1st empty close after open = 500ms, 2nd consecutive empty close = 1000ms)
+  const emptyMock = makeMockDirectWsFactory();
+  const feed2 = new BinanceBookFeed({ wsFactory: emptyMock.factory, connections: 1, now: () => wall, monoNow: () => mono });
+  try {
+    feed2.setSymbols(['BTCUSDT']);
+    feed2.start();
+    assert.equal(emptyMock.sockets.length, 1);
+    emptyMock.sockets[0]!.open();
+    emptyMock.sockets[0]!.closeFromPeer(); // 1st empty close -> 500ms retry
+    await new Promise(resolve => setTimeout(resolve, 620));
+    assert.equal(emptyMock.sockets.length, 2);
+
+    emptyMock.sockets[1]!.open();
+    emptyMock.sockets[1]!.closeFromPeer(); // 2nd empty close -> escalates to 1000ms retry
+    await new Promise(resolve => setTimeout(resolve, 650));
+    assert.equal(emptyMock.sockets.length, 2, '第 2 次连续空断连退避应升级为 1000ms，650ms 时不应重连');
+    await new Promise(resolve => setTimeout(resolve, 500));
+    assert.equal(emptyMock.sockets.length, 3);
+  } finally {
+    feed2.stop();
+  }
+
+  // P2-3: Partial ws.send throw in setSymbols isolates broken replica + CONNECTING socket without send() reopens cleanly
+  let sockIdx = 0;
+  const customSockets: Array<{ url: string; closed: boolean; open: () => void }> = [];
+  const outages3: string[] = [];
+  const feed3 = new BinanceBookFeed({
+    connections: 2,
+    onOutage: r => outages3.push(r),
+    wsFactory: url => {
+      const idx = sockIdx++;
+      const listeners = new Map<string, Set<(ev: unknown) => void>>();
+      const rec = {
+        url,
+        closed: false,
+        open() {
+          wsObj.readyState = 1;
+          for (const fn of [...(listeners.get('open') ?? [])]) fn({});
+        },
+      };
+      const wsObj: WsLike = {
+        readyState: 0,
+        addEventListener(type, fn) {
+          let s = listeners.get(type);
+          if (!s) { s = new Set(); listeners.set(type, s); }
+          s.add(fn);
+        },
+        removeEventListener(type, fn) { listeners.get(type)?.delete(fn); },
+        ...(idx === 0
+          ? { send() { throw new Error('broken write'); } }
+          : idx === 1
+            ? { send() {} }
+            : {}), // idx >= 2 omits send() to test CONNECTING no-send reopen fallback
+        close() {
+          rec.closed = true;
+          wsObj.readyState = 3;
+        },
+      };
+      customSockets.push(rec);
+      return wsObj;
+    },
+  });
+  try {
+    feed3.setSymbols(['ALGOUSDT']);
+    feed3.start();
+    customSockets[0]!.open();
+    customSockets[1]!.open();
+    // Replica 0 send throws, Replica 1 send succeeds -> Replica 0 retired without outage, Replica 1 stays open
+    feed3.setSymbols(['ALGOUSDT', 'DOGEUSDT']);
+    assert.equal(customSockets[0]!.closed, true);
+    assert.equal(customSockets[1]!.closed, false);
+    assert.equal(outages3.length, 0);
+
+    // Wait for Replica 0 replacement (customSockets[2], which has no send()), mutate symbols while it is CONNECTING, then open it
+    await new Promise(resolve => setTimeout(resolve, 620));
+    assert.equal(customSockets.length, 3);
+    feed3.setSymbols(['DOGEUSDT']);
+    customSockets[2]!.open(); // lacks send() -> immediately closes and schedules retry with updated URL
+    assert.equal(customSockets[2]!.closed, true);
+    await new Promise(resolve => setTimeout(resolve, 620));
+    assert.equal(customSockets.length, 4);
+    assert.ok(customSockets[3]!.url.includes('dogeusdt@bookTicker') && !customSockets[3]!.url.includes('algousdt@bookTicker'));
+  } finally {
+    feed3.stop();
   }
 });

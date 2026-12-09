@@ -8,12 +8,14 @@ import { cmp, decimal, isZero } from '../decimal.ts';
 import { isRecord } from '../live/http.ts';
 import { ShapeError, describe, identifier, list, record } from '../live/values.ts';
 import {
-  CANCEL_UNKNOWN_ORDER_CODE, classify, ORDER_REJECTIONS, TRANSFER_REJECTIONS, UNWIND_ORDER_REJECTIONS,
+  CANCEL_UNKNOWN_ORDER_CODE, NOT_FOUND_CODE, classify, ORDER_REJECTIONS, TRANSFER_REJECTIONS, UNWIND_ORDER_REJECTIONS,
   type AsterClient, type AsterCredentials, type Failure, type Priority,
 } from './client.ts';
 
 /** forceOrders answers at most this many rows per page (weight 50). */
 export const FORCE_ORDER_PAGE = 100;
+/** Standard Aster v3 batchOrders limit (1..5 orders per batch). */
+export const MAX_BATCH_ORDERS = 5;
 const RULE_TTL_MS = 30_000;
 /** More symbols than this read every open order at once (weight 40) instead of one request per symbol (weight 1 each). */
 const PER_SYMBOL_ORDER_READS = 10;
@@ -63,6 +65,23 @@ export interface LimitOrderRequest {
   reduceOnly?: boolean;
   price: string;
   quantity: string;
+}
+
+export interface ModifyLimitOrderRequest {
+  clientOrderId: string;
+  symbol: string;
+  side: 'buy' | 'sell';
+  price: string;
+  quantity: string;
+}
+
+export type BatchOrderItemResult<T = LimitOrderReport> =
+  | { ok: true; report: T }
+  | { ok: false; missing?: boolean; error: AsterOrderError };
+
+export interface AsterOrderSendOptions extends SendOptions {
+  /** Routes this signed write through the local `urgent` signer lane (never spends `adlReserve`). */
+  urgent?: boolean;
 }
 
 export interface MarketOrderRequest {
@@ -769,12 +788,130 @@ export class AsterTradingConnector implements AdlConnector, AsterPositionsConnec
   }
 
   /** Cancel one limit order by clientOrderId (normal priority); -2011 means already finished on venue. */
-  async cancelOrder(accountId: string, symbol: string, clientOrderId: string, { signal, beforeSend }: SendOptions): Promise<{ missing: true } | LimitOrderReport> {
-    const reply = await this.client.signed(this.creds(accountId, true), { method: 'DELETE', path: '/fapi/v3/order', params: { symbol, origClientOrderId: clientOrderId }, weight: 1, priority: 'normal', withUser: true }, { signal, beforeSend });
+  async cancelOrder(accountId: string, symbol: string, clientOrderId: string, { signal, beforeSend, urgent }: AsterOrderSendOptions): Promise<{ missing: true } | LimitOrderReport> {
+    const reply = await this.client.signed(
+      this.creds(accountId, true),
+      { method: 'DELETE', path: '/fapi/v3/order', params: { symbol, origClientOrderId: clientOrderId }, weight: 1, priority: 'normal', lane: urgent ? 'urgent' : 'normal', withUser: true },
+      { signal, beforeSend },
+    );
     const failure = classify(reply, UNWIND_ORDER_REJECTIONS, this.client.requestBudget, '限价撤单');
     if (failure?.code === CANCEL_UNKNOWN_ORDER_CODE) return { missing: true };
     if (failure) throw failOrder(failure.kind === 'not-found' ? { ...failure, kind: 'unknown' } : failure);
     return this.shaped(() => limitOrderReport(reply.data), true);
+  }
+
+  /** Modify an active limit order in-place via PUT /fapi/v3/order (weight 1); -2011/-2013 returns { missing: true }. */
+  async modifyLimit(accountId: string, request: ModifyLimitOrderRequest, { signal, beforeSend, urgent }: AsterOrderSendOptions): Promise<{ missing: true } | LimitOrderReport> {
+    const params: Record<string, string> = {
+      symbol: request.symbol,
+      origClientOrderId: request.clientOrderId,
+      side: request.side === 'buy' ? 'BUY' : 'SELL',
+      price: request.price,
+      quantity: request.quantity,
+    };
+    const reply = await this.client.signed(
+      this.creds(accountId, true),
+      { method: 'PUT', path: '/fapi/v3/order', params, weight: 1, priority: 'normal', lane: urgent ? 'urgent' : 'normal', withUser: true },
+      { signal, beforeSend },
+    );
+    const failure = classify(reply, UNWIND_ORDER_REJECTIONS, this.client.requestBudget, '限价改单');
+    if (failure?.code === CANCEL_UNKNOWN_ORDER_CODE || failure?.code === NOT_FOUND_CODE) return { missing: true };
+    if (failure) throw failOrder(failure.kind === 'not-found' ? { ...failure, kind: 'unknown' } : failure);
+    return this.shaped(() => limitOrderReport(reply.data), true);
+  }
+
+  /** Place 1..5 limit orders via POST /fapi/v3/batchOrders (weight 5), classifying each item independently. */
+  async placeBatchLimit(accountId: string, requests: readonly LimitOrderRequest[], { signal, beforeSend }: SendOptions): Promise<BatchOrderItemResult[]> {
+    if (requests.length < 1 || requests.length > MAX_BATCH_ORDERS) {
+      throw new AsterOrderError('not-sent', `批量下单数量须为 1–${MAX_BATCH_ORDERS} 笔`, null);
+    }
+    const batch = requests.map(request => {
+      const timeInForce = request.timeInForce ?? 'GTX';
+      const reduceOnly = request.positionSide === 'BOTH' ? (request.reduceOnly ?? true) : false;
+      return {
+        symbol: request.symbol,
+        side: request.side === 'buy' ? 'BUY' : 'SELL',
+        positionSide: request.positionSide,
+        type: 'LIMIT',
+        timeInForce,
+        price: request.price,
+        quantity: request.quantity,
+        newClientOrderId: request.clientOrderId,
+        newOrderRespType: 'RESULT',
+        ...(reduceOnly ? { reduceOnly: 'true' } : {}),
+      };
+    });
+    const reply = await this.client.signed(
+      this.creds(accountId, true),
+      { method: 'POST', path: '/fapi/v3/batchOrders', params: { batchOrders: JSON.stringify(batch) }, weight: 5, priority: 'normal', lane: 'normal', withUser: true },
+      { signal, beforeSend },
+    );
+    return this.parseBatchOrderReply(reply, requests, '批量限价下单', false);
+  }
+
+  /** Modify 1..5 limit orders via PUT /fapi/v3/batchOrders (weight 5), classifying each item independently. */
+  async modifyBatchLimit(accountId: string, requests: readonly ModifyLimitOrderRequest[], { signal, beforeSend, urgent }: AsterOrderSendOptions): Promise<BatchOrderItemResult[]> {
+    if (requests.length < 1 || requests.length > MAX_BATCH_ORDERS) {
+      throw new AsterOrderError('not-sent', `批量改单数量须为 1–${MAX_BATCH_ORDERS} 笔`, null);
+    }
+    const batch = requests.map(request => ({
+      symbol: request.symbol,
+      origClientOrderId: request.clientOrderId,
+      side: request.side === 'buy' ? 'BUY' : 'SELL',
+      price: request.price,
+      quantity: request.quantity,
+    }));
+    const reply = await this.client.signed(
+      this.creds(accountId, true),
+      { method: 'PUT', path: '/fapi/v3/batchOrders', params: { batchOrders: JSON.stringify(batch) }, weight: 5, priority: 'normal', lane: urgent ? 'urgent' : 'normal', withUser: true },
+      { signal, beforeSend },
+    );
+    return this.parseBatchOrderReply(reply, requests, '批量限价改单', true);
+  }
+
+  /** Cancel all open orders of one symbol via DELETE /fapi/v3/allOpenOrders (weight 1, urgent lane). */
+  async cancelAllOpenOrders(accountId: string, symbol: string, { signal, beforeSend }: SendOptions): Promise<void> {
+    const reply = await this.client.signed(
+      this.creds(accountId, true),
+      { method: 'DELETE', path: '/fapi/v3/allOpenOrders', params: { symbol }, weight: 1, priority: 'normal', lane: 'urgent', withUser: true },
+      { signal, beforeSend },
+    );
+    const failure = classify(reply, UNWIND_ORDER_REJECTIONS, this.client.requestBudget, '整币全撤');
+    if (failure) throw failOrder(failure.kind === 'not-found' ? { ...failure, kind: 'unknown' } : failure);
+  }
+
+  private parseBatchOrderReply(
+    reply: { status: number; data: unknown; retryAfter: string | null },
+    requests: readonly { clientOrderId: string; symbol: string }[],
+    label: string,
+    allowMissing: boolean,
+  ): BatchOrderItemResult[] {
+    const topFailure = classify(reply, UNWIND_ORDER_REJECTIONS, this.client.requestBudget, label);
+    if (topFailure) throw failOrder(topFailure.kind === 'not-found' ? { ...topFailure, kind: 'unknown' } : topFailure);
+    if (!Array.isArray(reply.data) || reply.data.length !== requests.length) {
+      throw new AsterOrderError('uncertain', `${label}返回条数与请求不符`, null);
+    }
+    return reply.data.map((item, idx) => {
+      const expected = requests[idx]!;
+      if (isRecord(item) && typeof item.code === 'number' && Number.isSafeInteger(item.code) && item.code < 0) {
+        const itemFailure = classify({ status: 400, data: item, retryAfter: reply.retryAfter }, UNWIND_ORDER_REJECTIONS, this.client.requestBudget, label);
+        const err = itemFailure
+          ? failOrder(itemFailure.kind === 'not-found' ? { ...itemFailure, kind: 'unknown' } : itemFailure)
+          : new AsterOrderError('uncertain', `${label}单条应答异常`, item.code);
+        const missing = allowMissing && (item.code === CANCEL_UNKNOWN_ORDER_CODE || item.code === NOT_FOUND_CODE);
+        return { ok: false, ...(missing ? { missing: true } : {}), error: err };
+      }
+      try {
+        const report = limitOrderReport(item);
+        if (report.clientOrderId !== expected.clientOrderId || report.symbol !== expected.symbol) {
+          return { ok: false, error: new AsterOrderError('uncertain', `${label}单条回报身份与原委托不符`, null) };
+        }
+        return { ok: true, report };
+      } catch (error) {
+        const message = error instanceof ShapeError ? `${label}单条应答异常：${error.message}` : `${label}单条回报解析失败`;
+        return { ok: false, error: new AsterOrderError('uncertain', message, null) };
+      }
+    });
   }
 
   /** Hedge mode reduces through positionSide alone (ASTER refuses reduceOnly there); one-way mode sends reduceOnly. */

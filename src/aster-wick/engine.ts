@@ -3,7 +3,7 @@
 import { readLastAccount } from './setup.ts';
 import { createHash } from 'node:crypto';
 import { anySignal } from '../any-signal.mjs';
-import type { AsterAccountBalance, AsterContractSummary, AsterDepth, AsterPremiumIndex, AsterTicker24h, LimitMarketRule, LimitOrderReport, LimitOrderRequest, MarketOrderRequest, OpenOrderSummary } from '../aster/trading.ts';
+import type { AsterAccountBalance, AsterContractSummary, AsterDepth, AsterPremiumIndex, AsterTicker24h, BatchOrderItemResult, LimitMarketRule, LimitOrderReport, LimitOrderRequest, MarketOrderRequest, ModifyLimitOrderRequest, OpenOrderSummary } from '../aster/trading.ts';
 import { VenueError, type VenueConnector } from '../connector.ts';
 import { ContractError, pageCursor, type AccountBinding, type PageCursor } from '../contracts.ts';
 import { cmp, isZero, mul, sub } from '../decimal.ts';
@@ -59,6 +59,7 @@ const BASIS_POLL_MS = 15_000;
 const BALANCE_INTERVAL_MS = 30_000;
 const PRUNE_INTERVAL_MS = 3_600_000;
 const DRAIN_MAX_WAIT_MS = 5_000;
+const FAST_WAKE_DEBOUNCE_MS = 50;
 
 function sleepWithSignal(ms: number, signal: AbortSignal): Promise<void> {
   if (ms <= 0 || signal.aborted) return Promise.resolve();
@@ -97,7 +98,11 @@ export interface EngineAsterApi {
   depth(symbol: string, limit: number, options: { signal: AbortSignal }): Promise<AsterDepth>;
   placeLimit(accountId: string, request: LimitOrderRequest, options: { signal: AbortSignal; beforeSend: () => void }): Promise<LimitOrderReport>;
   placeMarket(accountId: string, request: MarketOrderRequest, options: { signal: AbortSignal; beforeSend: () => void }): Promise<LimitOrderReport>;
-  cancelOrder(accountId: string, symbol: string, clientOrderId: string, options: { signal: AbortSignal; beforeSend: () => void }): Promise<{ missing: true } | LimitOrderReport>;
+  cancelOrder(accountId: string, symbol: string, clientOrderId: string, options: { signal: AbortSignal; beforeSend: () => void; urgent?: boolean }): Promise<{ missing: true } | LimitOrderReport>;
+  modifyLimit?(accountId: string, request: ModifyLimitOrderRequest, options: { signal: AbortSignal; beforeSend: () => void; urgent?: boolean }): Promise<{ missing: true } | LimitOrderReport>;
+  placeBatchLimit?(accountId: string, requests: readonly LimitOrderRequest[], options: { signal: AbortSignal; beforeSend: () => void }): Promise<BatchOrderItemResult[]>;
+  modifyBatchLimit?(accountId: string, requests: readonly ModifyLimitOrderRequest[], options: { signal: AbortSignal; beforeSend: () => void; urgent?: boolean }): Promise<BatchOrderItemResult[]>;
+  cancelAllOpenOrders?(accountId: string, symbol: string, options: { signal: AbortSignal; beforeSend: () => void }): Promise<void>;
   queryOrder(accountId: string, symbol: string, clientOrderId: string, options: { signal: AbortSignal }): Promise<LimitOrderReport | null>;
   allOpenOrdersDetailed(accountId: string, options: { signal: AbortSignal }): Promise<OpenOrderSummary[]>;
   positions(accountId: string, options: { signal: AbortSignal }): Promise<unknown>;
@@ -289,6 +294,9 @@ export class WickEngine {
   private lastBasisPollAt = 0;
   private lastPruneAt = 0;
   private lastAsterFeedConnected = false;
+  private fastWakeRequested = false;
+  private loopWakeResolve: (() => void) | null = null;
+  private fastWakeTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(deps: WickEngineDeps) {
     this.asterAccountName = deps.asterAccountName;
@@ -411,6 +419,11 @@ export class WickEngine {
       store: this.store,
       onRecordEvent: recordShadowEvent,
       onHaltRequired: reason => this.enterHalted(reason),
+      canCancelAllOnSymbol: symbol =>
+        !this.dbClosed
+        && !this.store.listActivePositions('live').some(p => p.symbol === symbol)
+        && !this.store.listActiveOrders('live').some(o => o.symbol === symbol && o.role !== 'catch'),
+      onSlotReleased: () => this.requestFastWake(),
       onFill: fill => {
         void this.hedger.handleAsterFill(fill, this.config, this.stopCtrl.signal).catch(err => {
           if (!this.dbClosed) this.enterHalted(`接针单 ${fill.clientOrderId} 待核对：${sanitizeErrorText(err)}`);
@@ -425,6 +438,7 @@ export class WickEngine {
       binance: deps.binance,
       hedger: this.hedger,
       feed: this.feed,
+      getAsterBook: (symbol, maxAgeMs) => this.asterFeed.getBook(symbol, maxAgeMs),
       store: this.store,
       getUniverseEntry: symbol => this.universeBySymbol.get(symbol),
       onPositionClosed: pos => {
@@ -1370,10 +1384,59 @@ export class WickEngine {
     this.store.upsertOrder(mergeOrderMonotonic(cur, { ...cur, status, updatedAt: at, closedAt: at }));
   }
 
+  private requestFastWake(): void {
+    if (this.stopping || this.dbClosed) return;
+    if (this.status !== 'running' && this.status !== 'shadow') return;
+    this.fastWakeRequested = true;
+    if (!this.loopWakeResolve || this.fastWakeTimer) return;
+    this.fastWakeTimer = setTimeout(() => {
+      this.fastWakeTimer = null;
+      const wake = this.loopWakeResolve;
+      this.loopWakeResolve = null;
+      wake?.();
+    }, FAST_WAKE_DEBOUNCE_MS);
+    this.fastWakeTimer.unref?.();
+  }
+
+  private cancelLoopWake(): void {
+    if (this.fastWakeTimer) {
+      clearTimeout(this.fastWakeTimer);
+      this.fastWakeTimer = null;
+    }
+    const wake = this.loopWakeResolve;
+    this.loopWakeResolve = null;
+    wake?.();
+  }
+
+  private async waitLoopTick(ctx: RunContext, waitMs: number): Promise<void> {
+    if (ctx.stopped() || this.stopping) return;
+    let wake!: () => void;
+    const wakePromise = new Promise<void>(resolve => { wake = resolve; });
+    this.loopWakeResolve = wake;
+    if (this.fastWakeRequested && !this.fastWakeTimer) {
+      this.fastWakeTimer = setTimeout(() => {
+        this.fastWakeTimer = null;
+        if (this.loopWakeResolve === wake) this.loopWakeResolve = null;
+        wake();
+      }, Math.min(waitMs, FAST_WAKE_DEBOUNCE_MS));
+      this.fastWakeTimer.unref?.();
+    }
+    try {
+      await Promise.race([ctx.pause(waitMs), wakePromise]);
+    } finally {
+      if (this.loopWakeResolve === wake) this.loopWakeResolve = null;
+      if (this.fastWakeTimer) {
+        clearTimeout(this.fastWakeTimer);
+        this.fastWakeTimer = null;
+      }
+    }
+  }
+
   /** Background loop managed by ExecutorModule. */
   async runLoop(ctx: RunContext): Promise<void> {
     await this.initialize(this.stopCtrl.signal);
     while (!ctx.stopped() && !this.stopping) {
+      this.fastWakeRequested = false;
       const started = this.now();
       try {
         await this.stepOnce(this.stopCtrl.signal);
@@ -1381,8 +1444,8 @@ export class WickEngine {
         if (!this.stopping) this.log(`运行节拍异常：${sanitizeErrorText(error)}`);
       }
       const elapsed = this.now() - started;
-      const waitMs = Math.max(150, 1_000 - elapsed);
-      await ctx.pause(waitMs);
+      const waitMs = this.fastWakeRequested ? FAST_WAKE_DEBOUNCE_MS : Math.max(150, 1_000 - elapsed);
+      await this.waitLoopTick(ctx, waitMs);
     }
     await this.drain();
   }
@@ -1392,6 +1455,7 @@ export class WickEngine {
     this.stopping = true;
     this.lifecycleGeneration++;
     this.status = 'draining';
+    this.cancelLoopWake();
   }
 
   /** Idempotent single-flight drain (P1-4): concurrent callers await the same promise before DB closes. */
@@ -1401,6 +1465,7 @@ export class WickEngine {
       this.stopping = true;
       this.lifecycleGeneration++;
       this.status = 'draining';
+      this.cancelLoopWake();
       const drainCtrl = new AbortController();
       const timer = setTimeout(() => drainCtrl.abort(), DRAIN_MAX_WAIT_MS);
       timer.unref?.();
@@ -1492,6 +1557,7 @@ export class WickEngine {
     this.stopping = true;
     this.lifecycleGeneration++;
     this.status = 'draining';
+    this.cancelLoopWake();
     return { ok: true };
   }
 

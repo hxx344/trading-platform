@@ -33,6 +33,8 @@ export function parseAsterCredentials(value: unknown, name: string): AsterCreden
 
 // ---- request budget -------------------------------------------------------------------------------
 export type Priority = 'adl' | 'normal';
+/** Local per-signer send scheduling lane; `urgent` jumps ahead of `normal` without spending `adlReserve`. */
+export type Lane = 'adl' | 'urgent' | 'normal';
 export interface BudgetOptions {
   /** Request weight per rolling minute this process may use on the shared exit IP. */
   limitPerMinute: number;
@@ -157,32 +159,14 @@ export function classify(reply: HttpReply & { retryAfter?: string | null }, reje
   return { kind: rejections.has(code) ? 'rejected' : 'unknown', code, message };
 }
 
-function waitAbortable(promise: Promise<void>, signal: AbortSignal, mutation: boolean): Promise<void> {
-  if (signal.aborted) return Promise.reject(new VenueError(mutation ? 'not-sent' : 'read-failed', '请求已取消，未发送'));
-  return new Promise<void>((resolve, reject) => {
-    let settled = false;
-    const onAbort = () => {
-      if (settled) return;
-      settled = true;
-      reject(new VenueError(mutation ? 'not-sent' : 'read-failed', '请求已取消，未发送'));
-    };
-    signal.addEventListener('abort', onAbort, { once: true });
-    promise.then(
-      () => {
-        if (settled) return;
-        settled = true;
-        signal.removeEventListener('abort', onAbort);
-        resolve();
-      },
-      () => {
-        if (settled) return;
-        settled = true;
-        signal.removeEventListener('abort', onAbort);
-        resolve();
-      },
-    );
-  });
+interface QueuedTurn {
+  grant: () => void;
 }
+interface SignerScheduler {
+  active: number;
+  queues: Record<Lane, QueuedTurn[]>;
+}
+const LANE_ORDER: readonly Lane[] = ['adl', 'urgent', 'normal'];
 
 // ---- client ---------------------------------------------------------------------------------------
 export interface AsterClientOptions {
@@ -193,6 +177,8 @@ export interface AsterClientOptions {
   /** Wall clock in microseconds for the nonce; tests pin it. */
   microseconds?: () => bigint;
   base?: string;
+  /** Default max concurrent signed HTTP calls per API signer (1 preserves strict serialization). */
+  maxConcurrentPerSigner?: number;
 }
 export interface SignedRequest {
   method: 'GET' | 'POST' | 'PUT' | 'DELETE';
@@ -200,6 +186,8 @@ export interface SignedRequest {
   params: Record<string, string>;
   weight: number;
   priority: Priority;
+  /** Local per-signer dispatch lane; defaults to `adl` when `priority === 'adl'`, otherwise `normal`. */
+  lane?: Lane;
   /** Transfers are signed without `user` (Python margin_balance.signed_parameters). */
   withUser: boolean;
 }
@@ -214,14 +202,121 @@ export class AsterClient {
   private readonly timeoutMs: number;
   private readonly microseconds: () => bigint;
   private readonly base: string;
+  private readonly defaultMaxConcurrentPerSigner: number;
   /** One nonce sequence for every signer of the process: strictly increasing, microseconds like the Python client. */
   private lastNonce = 0n;
-  /** Serializes signed HTTP calls per API wallet (`signer`) so nonces cannot arrive out of order over the network. */
-  private readonly signerQueues = new Map<string, Promise<void>>();
-  constructor({ budget, fetchImpl, timeoutMs = 8_000, microseconds = () => BigInt(Date.now()) * 1000n + BigInt(Math.floor((performance.now() % 1) * 1000)), base = ASTER_REST }: AsterClientOptions) {
-    this.budget = budget; this.fetchImpl = fetchImpl ?? ((url, init) => fetch(url, init)); this.timeoutMs = timeoutMs; this.microseconds = microseconds; this.base = base;
+  /** Per-signer bounded concurrency and priority queue (`adl > urgent > normal`). */
+  private readonly signerSchedulers = new Map<string, SignerScheduler>();
+  private readonly signerLimits = new Map<string, number>();
+  constructor({
+    budget, fetchImpl, timeoutMs = 8_000,
+    microseconds = () => BigInt(Date.now()) * 1000n + BigInt(Math.floor((performance.now() % 1) * 1000)),
+    base = ASTER_REST,
+    maxConcurrentPerSigner = 1,
+  }: AsterClientOptions) {
+    if (!Number.isSafeInteger(maxConcurrentPerSigner) || maxConcurrentPerSigner < 1 || maxConcurrentPerSigner > 16) {
+      throw new Error('ASTER 单 signer 并发上限须为 1–16');
+    }
+    this.budget = budget;
+    this.fetchImpl = fetchImpl ?? ((url, init) => fetch(url, init));
+    this.timeoutMs = timeoutMs;
+    this.microseconds = microseconds;
+    this.base = base;
+    this.defaultMaxConcurrentPerSigner = maxConcurrentPerSigner;
   }
   get requestBudget(): RequestBudget { return this.budget; }
+
+  /** Configures bounded in-flight concurrency for one dedicated API signer (1–16; default 1). */
+  setSignerConcurrency(signer: string, limit: number): void {
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 16) {
+      throw new Error('ASTER 单 signer 并发上限须为 1–16');
+    }
+    const key = signer.trim().toLowerCase();
+    if (!key) return;
+    if (limit === this.defaultMaxConcurrentPerSigner) this.signerLimits.delete(key);
+    else this.signerLimits.set(key, limit);
+    this.pumpSigner(key);
+  }
+
+  private limitFor(key: string): number {
+    return this.signerLimits.get(key) ?? this.defaultMaxConcurrentPerSigner;
+  }
+
+  private cleanupSigner(key: string, scheduler: SignerScheduler): void {
+    if (
+      scheduler.active === 0
+      && scheduler.queues.adl.length === 0
+      && scheduler.queues.urgent.length === 0
+      && scheduler.queues.normal.length === 0
+      && this.signerSchedulers.get(key) === scheduler
+    ) {
+      this.signerSchedulers.delete(key);
+    }
+  }
+
+  private pumpSigner(key: string): void {
+    const scheduler = this.signerSchedulers.get(key);
+    if (!scheduler) return;
+    const limit = this.limitFor(key);
+    while (scheduler.active < limit) {
+      let next: QueuedTurn | undefined;
+      for (const lane of LANE_ORDER) {
+        if (scheduler.queues[lane].length > 0) {
+          next = scheduler.queues[lane].shift();
+          break;
+        }
+      }
+      if (!next) break;
+      scheduler.active++;
+      next.grant();
+    }
+    this.cleanupSigner(key, scheduler);
+  }
+
+  private acquireSlot(key: string, lane: Lane, signal: AbortSignal, mutation: boolean): Promise<void> {
+    if (signal.aborted) return Promise.reject(new VenueError(mutation ? 'not-sent' : 'read-failed', '请求已取消，未发送'));
+    let scheduler = this.signerSchedulers.get(key);
+    if (!scheduler) {
+      scheduler = { active: 0, queues: { adl: [], urgent: [], normal: [] } };
+      this.signerSchedulers.set(key, scheduler);
+    }
+    const limit = this.limitFor(key);
+    const hasQueued = scheduler.queues.adl.length > 0 || scheduler.queues.urgent.length > 0 || scheduler.queues.normal.length > 0;
+    if (scheduler.active < limit && !hasQueued) {
+      scheduler.active++;
+      return Promise.resolve();
+    }
+    const currentScheduler = scheduler;
+    return new Promise<void>((resolve, reject) => {
+      let settled = false;
+      const turn: QueuedTurn = {
+        grant: () => {
+          if (settled) return;
+          settled = true;
+          signal.removeEventListener('abort', onAbort);
+          resolve();
+        },
+      };
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        const list = currentScheduler.queues[lane];
+        const idx = list.indexOf(turn);
+        if (idx >= 0) list.splice(idx, 1);
+        this.cleanupSigner(key, currentScheduler);
+        reject(new VenueError(mutation ? 'not-sent' : 'read-failed', '请求已取消，未发送'));
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+      currentScheduler.queues[lane].push(turn);
+    });
+  }
+
+  private releaseSlot(key: string): void {
+    const scheduler = this.signerSchedulers.get(key);
+    if (!scheduler) return;
+    if (scheduler.active > 0) scheduler.active--;
+    this.pumpSigner(key);
+  }
 
   private nonce(): string {
     const now = this.microseconds();
@@ -240,13 +335,9 @@ export class AsterClient {
     const mutation = beforeSend !== undefined;
     if (signal.aborted) throw new VenueError(mutation ? 'not-sent' : 'read-failed', '请求已取消，未发送');
     const key = credentials.signer.toLowerCase();
-    const prev = this.signerQueues.get(key) ?? Promise.resolve();
-    let release!: () => void;
-    const gate = new Promise<void>(resolve => { release = resolve; });
-    const tail = prev.then(() => gate, () => gate);
-    this.signerQueues.set(key, tail);
+    const lane: Lane = request.lane ?? (request.priority === 'adl' ? 'adl' : 'normal');
+    await this.acquireSlot(key, lane, signal, mutation);
     try {
-      await waitAbortable(prev, signal, mutation);
       if (signal.aborted) throw new VenueError(mutation ? 'not-sent' : 'read-failed', '请求已取消，未发送');
       const refused = this.budget.take(request.weight, request.priority);
       if (refused) throw new VenueError(mutation ? 'not-sent' : 'read-failed', refused);
@@ -260,10 +351,7 @@ export class AsterClient {
         headers: get ? {} : { 'Content-Type': 'application/x-www-form-urlencoded' }, ...(get ? {} : { body: encoded }),
       }, { signal, beforeSend });
     } finally {
-      release();
-      void tail.then(() => {
-        if (this.signerQueues.get(key) === tail) this.signerQueues.delete(key);
-      });
+      this.releaseSlot(key);
     }
   }
 

@@ -6,7 +6,7 @@ import { randomUUID } from 'node:crypto';
 import { AsterClient, RequestBudget, classify, parseAsterCredentials, ORDER_REJECTIONS, TRANSFER_REJECTIONS } from '../src/aster/client.ts';
 import { pythonUrlencode, signAsterMessage } from '../src/aster/eip712.ts';
 import { AsterTransferConnector, INCOME_PAGE_ROWS } from '../src/aster/transfer.ts';
-import { AsterTradingConnector, marketRule, streamEvidence } from '../src/aster/trading.ts';
+import { AsterOrderError, AsterTradingConnector, marketRule, streamEvidence } from '../src/aster/trading.ts';
 import { VenueError } from '../src/connector.ts';
 import { parseSubAccountList, parseTransferBalance, parseTransferHistory, ContractError } from '../src/contracts.ts';
 import { parseAdlAccount, parseAdlEvidence, parseAdlOrderReport, parseAdlRule, type AdlOrderRequest } from '../src/adl-contracts.ts';
@@ -436,3 +436,196 @@ for (const change of ['保持启用', '停用', '停用后重新启用', '更换
     } finally { release(); await Promise.allSettled([blocker, tick]); h.dispose(); }
   });
 }
+
+test('ASTER 传输并发与三车道调度：setSignerConcurrency 允许有界并发且 nonce 递增，urgent 优先于 normal 且不挪用 ADL 保留额', async () => {
+  const { fake, client, budget, trading } = setup({ limit: 100, reserve: 40 });
+  // 1. Bounded concurrency (3) on LONG signer while SHORT remains serialized (default 1)
+  client.setSignerConcurrency(LONG.signer, 3);
+  let activeLong = 0;
+  let maxActiveLong = 0;
+  const releases: (() => void)[] = [];
+  const threeEntered = new Promise<void>(resolve => {
+    const handler = async () => {
+      activeLong++;
+      maxActiveLong = Math.max(maxActiveLong, activeLong);
+      if (activeLong === 3) resolve();
+      await new Promise<void>(r => releases.push(r));
+      activeLong--;
+      return json({
+        clientOrderId: 'wk-c-1', orderId: 101, symbol: 'BTCUSDT', side: 'BUY', positionSide: 'BOTH',
+        price: '100', origQty: '1', executedQty: '0', avgPrice: '0', status: 'CANCELED', updateTime: NOW,
+      });
+    };
+    fake.script('DELETE /fapi/v3/order', handler, handler, handler, handler);
+  });
+  const c1 = trading.cancelOrder(LONG.user, 'BTCUSDT', 'wk-c-1', send());
+  const c2 = trading.cancelOrder(LONG.user, 'BTCUSDT', 'wk-c-2', send());
+  const c3 = trading.cancelOrder(LONG.user, 'BTCUSDT', 'wk-c-3', send());
+  // 4th call must wait while 3 are in flight
+  let c4Started = false;
+  const c4 = trading.cancelOrder(LONG.user, 'BTCUSDT', 'wk-c-4', { signal: signal(), beforeSend: () => { c4Started = true; } });
+  await threeEntered;
+  assert.equal(maxActiveLong, 3, 'LONG signer 并发上限设为 3 后应同时在途 3 个请求');
+  assert.equal(c4Started, false, '第 4 个请求在并发槽满时必须排队等待');
+  // Release all 3, then release 4th
+  while (releases.length > 0) releases.shift()!();
+  await Promise.all([c1, c2, c3]);
+  // Wait for c4 to enter and release it
+  for (let i = 0; i < 10 && releases.length === 0; i++) await new Promise(r => setTimeout(r, 5));
+  while (releases.length > 0) releases.shift()!();
+  await c4;
+  assert.equal(c4Started, true);
+  assert.deepEqual(fake.refused, [], '并发签名请求的 nonce 与 EIP-712 签名必须全部通过校验');
+
+  // 2. Three-lane ordering (adl > urgent > normal) when concurrency = 1
+  client.setSignerConcurrency(LONG.signer, 1);
+  const orderTrace: string[] = [];
+  let releaseHead!: () => void;
+  const headEntered = new Promise<void>(resolve => {
+    fake.script('GET /fapi/v3/positionRisk', async () => {
+      orderTrace.push('head');
+      resolve();
+      await new Promise<void>(r => { releaseHead = r; });
+      return json([]);
+    });
+  });
+  fake.script('DELETE /fapi/v3/order', () => {
+    orderTrace.push('urgent');
+    return json({
+      clientOrderId: 'u1', orderId: 201, symbol: 'BTCUSDT', side: 'BUY', positionSide: 'BOTH',
+      price: '100', origQty: '1', executedQty: '0', avgPrice: '0', status: 'CANCELED', updateTime: NOW,
+    });
+  });
+  fake.script('GET /fapi/v3/order', () => {
+    orderTrace.push('normal');
+    return json({ code: -2013, msg: 'Order does not exist.' }, 400);
+  });
+  fake.script('GET /fapi/v3/openOrders', () => {
+    orderTrace.push('adl');
+    return json([]);
+  });
+
+  const pHead = trading.positions(LONG.user, { signal: signal() });
+  await headEntered;
+  const pNorm = trading.queryOrder(LONG.user, 'BTCUSDT', 'n1', { signal: signal() });
+  const pUrg = trading.cancelOrder(LONG.user, 'BTCUSDT', 'u1', { signal: signal(), beforeSend: () => undefined, urgent: true });
+  const pAdl = client.signed(LONG, { method: 'GET', path: '/fapi/v3/openOrders', params: { symbol: 'BTCUSDT' }, weight: 1, priority: 'adl', withUser: true }, { signal: signal() });
+  // Abort a queued urgent request to confirm zero budget leak
+  const acAbort = new AbortController();
+  const pAborted = trading.cancelOrder(LONG.user, 'BTCUSDT', 'aborted', { signal: acAbort.signal, beforeSend: () => undefined, urgent: true });
+  acAbort.abort();
+  await assert.rejects(pAborted);
+
+  releaseHead();
+  await Promise.all([pHead, pNorm, pUrg, pAdl]);
+  assert.deepEqual(orderTrace, ['head', 'adl', 'urgent', 'normal'], '出队顺序必须严格满足 adl > urgent > normal');
+
+  // 3. Urgent lane MUST NOT consume ADL reserve when normal ceiling (60) is exhausted
+  while (budget.state().usedLastMinute < 60) {
+    budget.take(1, 'normal');
+  }
+  await assert.rejects(
+    trading.cancelOrder(LONG.user, 'BTCUSDT', 'u-blocked', { signal: signal(), beforeSend: () => undefined, urgent: true }),
+    (err: unknown) => err instanceof VenueError && err.kind === 'not-sent' && /额度已用完/.test(err.message),
+    'urgent 车道额度耗尽时不得挪用 ADL 保留额',
+  );
+  // ADL priority still succeeds using reserve
+  fake.script('GET /fapi/v3/openOrders', () => json([]));
+  await client.signed(LONG, { method: 'GET', path: '/fapi/v3/openOrders', params: { symbol: 'BTCUSDT' }, weight: 1, priority: 'adl', withUser: true }, { signal: signal() });
+});
+
+test('ASTER v3 改单、批量下单/改单与整币全撤：按条分类、缺失与身份核验语义正确', async () => {
+  const { fake, trading } = setup();
+  const row = (id: string, orderId: number, price = '100.5', symbol = 'BTCUSDT') => ({
+    clientOrderId: id, orderId, symbol, side: 'BUY', positionSide: 'BOTH',
+    price, origQty: '0.1', executedQty: '0', avgPrice: '0', status: 'NEW', updateTime: NOW,
+  });
+
+  // 1. modifyLimit: 200 ok / -2011 missing / -2013 missing / -5022 rejected / 503 uncertain
+  fake.script(
+    'PUT /fapi/v3/order',
+    () => json(row('wk-c-m1', 1001, '99.5')),
+    () => json({ code: -2011, msg: 'Unknown order sent.' }, 400),
+    () => json({ code: -2013, msg: 'Order does not exist.' }, 400),
+    () => json({ code: -5022, msg: 'Due to the order could not be executed as maker, the Post Only order will be rejected.' }, 400),
+    () => json({ code: -1000, msg: 'busy' }, 503),
+  );
+  const modOk = await trading.modifyLimit(LONG.user, { clientOrderId: 'wk-c-m1', symbol: 'BTCUSDT', side: 'buy', price: '99.5', quantity: '0.1' }, send());
+  assert.ok(!('missing' in modOk) && modOk.orderId === '1001' && modOk.price === '99.5');
+  assert.deepEqual(
+    await trading.modifyLimit(LONG.user, { clientOrderId: 'wk-c-m2', symbol: 'BTCUSDT', side: 'buy', price: '99.5', quantity: '0.1' }, send()),
+    { missing: true },
+  );
+  assert.deepEqual(
+    await trading.modifyLimit(LONG.user, { clientOrderId: 'wk-c-m3', symbol: 'BTCUSDT', side: 'buy', price: '99.5', quantity: '0.1' }, send()),
+    { missing: true },
+  );
+  await assert.rejects(
+    trading.modifyLimit(LONG.user, { clientOrderId: 'wk-c-m4', symbol: 'BTCUSDT', side: 'buy', price: '99.5', quantity: '0.1' }, send()),
+    (err: unknown) => err instanceof AsterOrderError && err.kind === 'rejected' && err.venueCode === -5022,
+  );
+  await assert.rejects(
+    trading.modifyLimit(LONG.user, { clientOrderId: 'wk-c-m5', symbol: 'BTCUSDT', side: 'buy', price: '99.5', quantity: '0.1' }, send()),
+    (err: unknown) => err instanceof AsterOrderError && err.kind === 'uncertain',
+  );
+
+  // 2. placeBatchLimit: range validation + mixed per-item outcomes + identity mismatch + length mismatch
+  await assert.rejects(trading.placeBatchLimit(LONG.user, [], send()), (err: unknown) => err instanceof AsterOrderError && err.kind === 'not-sent');
+  const req = (id: string) => ({
+    clientOrderId: id, symbol: 'BTCUSDT', side: 'buy' as const, positionSide: 'BOTH' as const,
+    price: '99.0', quantity: '0.1', timeInForce: 'GTX' as const, reduceOnly: false,
+  });
+  await assert.rejects(
+    trading.placeBatchLimit(LONG.user, [req('1'), req('2'), req('3'), req('4'), req('5'), req('6')], send()),
+    (err: unknown) => err instanceof AsterOrderError && err.kind === 'not-sent',
+  );
+  fake.script(
+    'POST /fapi/v3/batchOrders',
+    () => json([
+      row('wk-b-1', 2001, '99.0'),
+      { code: -5022, msg: 'Post Only rejected' },
+      { code: -1007, msg: 'Timeout' },
+      row('wk-wrong-id', 2004, '99.0'),
+    ]),
+    () => json([row('wk-b-len', 2005, '99.0')]),
+  );
+  const batchRes = await trading.placeBatchLimit(LONG.user, [req('wk-b-1'), req('wk-b-2'), req('wk-b-3'), req('wk-b-4')], send());
+  assert.equal(batchRes.length, 4);
+  assert.equal(batchRes[0]!.ok, true);
+  assert.equal(batchRes[1]!.ok, false);
+  assert.equal(!batchRes[1]!.ok && batchRes[1]!.error.kind, 'rejected');
+  assert.equal(!batchRes[2]!.ok && batchRes[2]!.error.kind, 'uncertain');
+  assert.equal(!batchRes[3]!.ok && batchRes[3]!.error.kind, 'uncertain');
+  await assert.rejects(
+    trading.placeBatchLimit(LONG.user, [req('wk-b-len'), req('wk-b-len2')], send()),
+    (err: unknown) => err instanceof AsterOrderError && err.kind === 'uncertain',
+  );
+
+  // 3. modifyBatchLimit: mixed ok / missing (-2011) / rejected (-5022)
+  fake.script('PUT /fapi/v3/batchOrders', () => json([
+    row('wk-mb-1', 3001, '98.5'),
+    { code: -2011, msg: 'Unknown order sent.' },
+    { code: -5022, msg: 'Post Only rejected' },
+  ]));
+  const mbRes = await trading.modifyBatchLimit(LONG.user, [
+    { clientOrderId: 'wk-mb-1', symbol: 'BTCUSDT', side: 'buy', price: '98.5', quantity: '0.1' },
+    { clientOrderId: 'wk-mb-2', symbol: 'BTCUSDT', side: 'buy', price: '98.5', quantity: '0.1' },
+    { clientOrderId: 'wk-mb-3', symbol: 'BTCUSDT', side: 'buy', price: '98.5', quantity: '0.1' },
+  ], { ...send(), urgent: true });
+  assert.equal(mbRes[0]!.ok, true);
+  assert.equal(!mbRes[1]!.ok && mbRes[1]!.missing, true);
+  assert.equal(!mbRes[2]!.ok && mbRes[2]!.error.kind, 'rejected');
+
+  // 4. cancelAllOpenOrders: 200 ok + 503 uncertain
+  fake.script(
+    'DELETE /fapi/v3/allOpenOrders',
+    () => json({ code: 200, msg: 'The operation of cancel all open order is done.' }),
+    () => json({ code: -1000, msg: 'busy' }, 503),
+  );
+  await trading.cancelAllOpenOrders(LONG.user, 'BTCUSDT', send());
+  await assert.rejects(
+    trading.cancelAllOpenOrders(LONG.user, 'BTCUSDT', send()),
+    (err: unknown) => err instanceof AsterOrderError && err.kind === 'uncertain',
+  );
+  assert.deepEqual(fake.refused, [], '全部 v3 新接口签名均须通过校验');
+});

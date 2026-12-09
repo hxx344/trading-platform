@@ -2,7 +2,16 @@
 // strict Phase A->B cancel discipline, hysteresis re-quoting, momentum circuit breaker, and shadow book matching.
 import { randomBytes } from 'node:crypto';
 import { POST_ONLY_REJECT_CODE } from '../aster/client.ts';
-import { AsterOrderError, type AsterDepth, type LimitOrderReport, type LimitOrderRequest, type OpenOrderSummary } from '../aster/trading.ts';
+import {
+  AsterOrderError,
+  MAX_BATCH_ORDERS,
+  type AsterDepth,
+  type BatchOrderItemResult,
+  type LimitOrderReport,
+  type LimitOrderRequest,
+  type ModifyLimitOrderRequest,
+  type OpenOrderSummary,
+} from '../aster/trading.ts';
 import { cmp, isZero, mul } from '../decimal.ts';
 import type { AsterAggTrade, AsterBookTick } from './aster-feed.ts';
 import type { BinanceBookFeed, MomentumMetrics } from './binance-feed.ts';
@@ -32,8 +41,28 @@ const SHADOW_GTX_REJECT_LOG_INTERVAL_MS = 30_000;
 const ASTER_WS_BOOK_FRESHNESS_MS = 30_000;
 const BASIS_DYNAMIC_SAMPLE_TTL_MS = 120_000;
 const BASIS_UNPAUSE_RATIO = 0.8;
+const MODIFY_MAX_NOTIONAL_DRIFT_RATIO = 0.25;
+const QUOTER_CONCURRENCY = 4;
 
 const TERMINAL_ORDER_STATES = new Set<WickOrderRecord['status']>(['filled', 'canceled', 'expired', 'rejected']);
+
+async function runBounded<T>(items: readonly T[], concurrency: number, fn: (item: T) => Promise<void>): Promise<void> {
+  if (items.length === 0) return;
+  let nextIdx = 0;
+  const workerCount = Math.min(Math.max(1, concurrency), items.length);
+  await Promise.allSettled(Array.from({ length: workerCount }, async () => {
+    while (nextIdx < items.length) {
+      const item = items[nextIdx++]!;
+      await fn(item);
+    }
+  }));
+}
+
+function chunkArray<T>(items: readonly T[], size: number): T[][] {
+  const out: T[][] = [];
+  for (let i = 0; i < items.length; i += size) out.push(items.slice(i, i + size));
+  return out;
+}
 
 export function isTerminalOrderStatus(status: WickOrderRecord['status']): boolean {
   return TERMINAL_ORDER_STATES.has(status);
@@ -56,9 +85,18 @@ export function assertWickReport(report: OpenOrderSummary | LimitOrderReport, or
 export function mergeOrderMonotonic(
   existing: WickOrderRecord | null,
   incoming: Omit<WickOrderRecord, 'accountedQty'> & { accountedQty?: string },
+  options?: { authoritativePrice?: boolean },
 ): WickOrderRecord {
   const eventAt = incoming.statusAt === undefined ? incoming.reportAt ?? null : incoming.statusAt;
-  if (!existing) return { ...incoming, accountedQty: incoming.accountedQty ?? '0', statusAt: eventAt };
+  const incomingPriceAt = incoming.priceAt === undefined ? eventAt : incoming.priceAt;
+  if (!existing) {
+    return {
+      ...incoming,
+      accountedQty: incoming.accountedQty ?? '0',
+      statusAt: eventAt,
+      priceAt: incomingPriceAt,
+    };
+  }
   const growth = cmp(incoming.filledQty, existing.filledQty);
   const lastStatusAt = existing.statusAt === undefined ? existing.reportAt ?? null : existing.statusAt;
   const priorTerminal = isTerminalOrderStatus(existing.status);
@@ -85,9 +123,37 @@ export function mergeOrderMonotonic(
     && growth >= 0 && incoming.exchangeOrderId && incoming.status === status);
   const usePrice = growth > 0 || (growth === 0 && priced &&
     (existing.avgPrice === null || (incoming.reportAt ?? 0) >= (existing.reportAt ?? 0)));
+
+  // Monotonic resting limit price merge for in-place modify:
+  // - Authoritative modify receipts always advance price and bump priceAt strictly above any same-ms prior frame.
+  // - Regular WS/query/open-order observations only update price when strictly newer than existing priceAt (undated never overwrites).
+  const existingPriceAt = existing.priceAt === undefined ? lastStatusAt : existing.priceAt;
+  const validLimitPrice = typeof incoming.price === 'string' && incoming.price.length > 0 && cmp(incoming.price, '0') > 0;
+  let limitPrice = existing.price;
+  let anchorPrice = existing.anchorPrice;
+  let targetBps = existing.targetBps;
+  let priceAt = existingPriceAt;
+  if (options?.authoritativePrice && validLimitPrice) {
+    limitPrice = incoming.price;
+    anchorPrice = incoming.anchorPrice;
+    targetBps = incoming.targetBps;
+    priceAt = existingPriceAt === null
+      ? incomingPriceAt
+      : Math.max(incomingPriceAt ?? existingPriceAt + 1, existingPriceAt + 1);
+  } else if (validLimitPrice && incomingPriceAt !== null && (existingPriceAt === null || incomingPriceAt > existingPriceAt)) {
+    limitPrice = incoming.price;
+    if (incoming.anchorPrice && cmp(incoming.anchorPrice, '0') > 0) anchorPrice = incoming.anchorPrice;
+    if (Number.isFinite(incoming.targetBps) && incoming.targetBps > 0) targetBps = incoming.targetBps;
+    priceAt = incomingPriceAt;
+  }
+
   return {
     ...existing,
     exchangeOrderId: incoming.exchangeOrderId || existing.exchangeOrderId,
+    price: limitPrice,
+    anchorPrice,
+    targetBps,
+    priceAt,
     filledQty: growth > 0 ? incoming.filledQty : existing.filledQty,
     avgPrice: usePrice ? incoming.avgPrice : existing.avgPrice,
     reportAt: usePrice ? (priced ? incoming.reportAt ?? null : null) : existing.reportAt,
@@ -105,20 +171,28 @@ export function recordWickOpenSnapshot(store: WickStore, open: OpenOrderSummary,
   const current = store.getOrder(original.clientOrderId) ?? original;
   assertWickReport(open, current, original.role, 'live');
   const merged = mergeOrderMonotonic(current, {
-    ...current, exchangeOrderId: open.orderId, filledQty: open.filledQuantity, avgPrice: null, reportAt: null,
+    ...current, exchangeOrderId: open.orderId,
+    price: open.price ?? current.price,
+    priceAt: open.price !== null ? (open.updateTime ?? null) : (current.priceAt ?? null),
+    filledQty: open.filledQuantity, avgPrice: null, reportAt: null,
     statusAt: open.updateTime ?? null, status: open.status, updatedAt: at, closedAt: null,
   });
   if (current.status !== merged.status || current.statusAt !== merged.statusAt || current.closedAt !== merged.closedAt ||
       current.needsStatusCheck !== merged.needsStatusCheck || current.exchangeOrderId !== merged.exchangeOrderId ||
+      current.price !== merged.price || current.priceAt !== merged.priceAt ||
       cmp(current.filledQty, merged.filledQty) !== 0) store.upsertOrder(merged);
   return merged;
 }
 
 export interface QuoterAsterApi {
   placeLimit(accountId: string, request: LimitOrderRequest, options: { signal: AbortSignal; beforeSend: () => void }): Promise<LimitOrderReport>;
-  cancelOrder(accountId: string, symbol: string, clientOrderId: string, options: { signal: AbortSignal; beforeSend: () => void }): Promise<{ missing: true } | LimitOrderReport>;
+  cancelOrder(accountId: string, symbol: string, clientOrderId: string, options: { signal: AbortSignal; beforeSend: () => void; urgent?: boolean }): Promise<{ missing: true } | LimitOrderReport>;
   queryOrder(accountId: string, symbol: string, clientOrderId: string, options: { signal: AbortSignal }): Promise<LimitOrderReport | null>;
   depth(symbol: string, limit: number, options: { signal: AbortSignal }): Promise<AsterDepth>;
+  modifyLimit?(accountId: string, request: ModifyLimitOrderRequest, options: { signal: AbortSignal; beforeSend: () => void; urgent?: boolean }): Promise<{ missing: true } | LimitOrderReport>;
+  placeBatchLimit?(accountId: string, requests: readonly LimitOrderRequest[], options: { signal: AbortSignal; beforeSend: () => void }): Promise<BatchOrderItemResult[]>;
+  modifyBatchLimit?(accountId: string, requests: readonly ModifyLimitOrderRequest[], options: { signal: AbortSignal; beforeSend: () => void; urgent?: boolean }): Promise<BatchOrderItemResult[]>;
+  cancelAllOpenOrders?(accountId: string, symbol: string, options: { signal: AbortSignal; beforeSend: () => void }): Promise<void>;
 }
 
 export interface QuoterFillEvent {
@@ -146,6 +220,10 @@ export interface QuoterDeps {
   onFill: (fill: QuoterFillEvent) => void;
   onRecordEvent?: (ev: WickRecordingEventInput) => void;
   onHaltRequired?: (reason: string) => void;
+  /** Returns true only when it is safe to call DELETE /fapi/v3/allOpenOrders on `symbol` (no live unwind orders or active live positions). */
+  canCancelAllOnSymbol?: (symbol: string) => boolean;
+  /** Invoked when a catch slot reaches terminal state so the engine can wake up early for Phase B re-quoting. */
+  onSlotReleased?: (symbol: string) => void;
   now?: () => number;
 }
 
@@ -155,17 +233,49 @@ interface QuoteSlot {
   side: 'buy' | 'sell';
   tier: 1 | 2 | 3;
   order: WickOrderRecord | null;
-  /** True while Phase A cancel or Phase B place HTTP call is in flight (never cleared by WS callback). */
+  /** True while Phase A cancel, in-place modify, or Phase B place HTTP call is in flight (never cleared by WS callback). */
   inFlight: boolean;
   /** True once a cancel or unknown place awaits confirmed terminal state before Phase B replacement. */
   awaitingCancelTerminal: boolean;
-  /** True if a cancel was requested while a place HTTP call was still in flight (Round-2 P0-1). */
+  /** True if a cancel was requested while a place/modify HTTP call was still in flight (Round-2 P0-1). */
   pendingCancel: boolean;
   /** Monotonic token incremented per order creation to prevent stale HTTP replies resurrecting closed slots. */
   opToken: number;
   /** Failed attempts to prove the outstanding cancel reached a terminal state. */
   cancelChecks: number;
+  /** L203: first timestamp when cancellation was initiated for `cancelOrderId` (preserved across rate-limit retries). */
+  cancelStartedAt: number | null;
+  cancelOrderId: string | null;
+  cancelUrgent: boolean;
   lastActionAt: number;
+}
+
+interface PendingPlaceTask {
+  slot: QuoteSlot;
+  price: string;
+  qty: string;
+  anchorPrice: string;
+  targetBps: number;
+  bookFreshnessMs: number;
+  symbolBookFreshnessMs: number;
+}
+
+interface PendingModifyTask {
+  slot: QuoteSlot;
+  order: WickOrderRecord;
+  price: string;
+  anchorPrice: string;
+  targetBps: number;
+  urgent: boolean;
+  reason: string;
+  bookFreshnessMs: number;
+  symbolBookFreshnessMs: number;
+}
+
+interface PendingCancelTask {
+  slot: QuoteSlot;
+  urgent: boolean;
+  reason: string;
 }
 
 export interface QuoteSlotSummary {
@@ -193,6 +303,8 @@ export class WickQuoter {
   private readonly onFill: (fill: QuoterFillEvent) => void;
   private readonly onRecordEvent?: (ev: WickRecordingEventInput) => void;
   private readonly onHaltRequired?: (reason: string) => void;
+  private readonly canCancelAllOnSymbol: (symbol: string) => boolean;
+  private readonly onSlotReleased?: (symbol: string) => void;
   private readonly now: () => number;
 
   private readonly slots = new Map<string, QuoteSlot>();
@@ -219,6 +331,8 @@ export class WickQuoter {
     this.onFill = deps.onFill;
     this.onRecordEvent = deps.onRecordEvent;
     this.onHaltRequired = deps.onHaltRequired;
+    this.canCancelAllOnSymbol = deps.canCancelAllOnSymbol ?? (() => false);
+    this.onSlotReleased = deps.onSlotReleased;
     this.now = deps.now ?? Date.now;
   }
 
@@ -474,24 +588,40 @@ export class WickQuoter {
     const btcMom = this.feed.getMomentum('BTCUSDT');
     const btcCrash = btcMom.range60sBps >= config.btc1mCrashBps;
 
-    // 1. Cancel slots whose symbol left universe, is blocked, or quoting paused
+    // 1. Collect slots whose symbol left universe, is blocked, or quoting paused
+    const inactiveCancels: PendingCancelTask[] = [];
     for (const slot of this.slots.values()) {
       if (!slot.order || slot.inFlight || slot.awaitingCancelTerminal) continue;
       const entry = activeBySymbol.get(slot.symbol);
       const basisPaused = entry ? this.isBasisPaused(entry, config, universeScannedAt) : false;
       if (!canOpenNew || !entry || blockedSymbols.has(slot.symbol) || basisPaused || entry.fundingPaused) {
-        await this.cancelSlot(slot.key, mode, signal, true, 'inactive_or_blocked');
+        inactiveCancels.push({ slot, urgent: true, reason: 'inactive_or_blocked' });
       }
+    }
+    if (inactiveCancels.length > 0) {
+      await this.executeCancelTasks(inactiveCancels, mode, signal);
     }
     if (!canOpenNew || signal.aborted || this.cancelAllEpoch !== startCancelEpoch) return;
 
-    // 2. Reconcile each active universe symbol
+    // 2. Plan per-symbol desired actions (cancels, in-place modifies, new placements)
+    const urgentCancels: PendingCancelTask[] = [];
+    const urgentModifies: PendingModifyTask[] = [];
+    const lazyCancels: PendingCancelTask[] = [];
+    const lazyModifies: PendingModifyTask[] = [];
+    const places: PendingPlaceTask[] = [];
+
     for (const entry of universe) {
       if (signal.aborted || this.cancelAllEpoch !== startCancelEpoch) return;
       if (blockedSymbols.has(entry.symbol) || this.isBasisPaused(entry, config, universeScannedAt) || entry.fundingPaused) continue;
       const binTick = this.feed.getFreshBook(entry.symbol, config.bookFreshnessMs, config.symbolBookFreshnessMs);
       if (!binTick) {
-        await this.cancelSymbol(entry.symbol, mode, signal);
+        for (const slot of this.slots.values()) {
+          if (slot.symbol !== entry.symbol) continue;
+          if (slot.inFlight) { slot.pendingCancel = true; continue; }
+          if (slot.order && !slot.awaitingCancelTerminal) {
+            urgentCancels.push({ slot, urgent: true, reason: 'stale_book' });
+          }
+        }
         continue;
       }
 
@@ -511,7 +641,8 @@ export class WickQuoter {
           const tier1Cooling = tier === 1 && cool !== undefined && (side === 'buy' ? cool.buyUntil > at : cool.sellUntil > at);
           if (tier1Cooling) {
             if ((slot.order || slot.inFlight) && !slot.awaitingCancelTerminal) {
-              await this.cancelSlot(key, mode, signal, true, 'momentum_cooling');
+              if (slot.inFlight) slot.pendingCancel = true;
+              else urgentCancels.push({ slot, urgent: true, reason: 'momentum_cooling' });
             }
             sideNotionalAccum += existingOrderNotional();
             continue;
@@ -521,7 +652,8 @@ export class WickQuoter {
           const levelUsd = Math.min(level.notionalUsd, remainingCap);
           if (levelUsd <= 0) {
             if ((slot.order || slot.inFlight) && !slot.awaitingCancelTerminal) {
-              await this.cancelSlot(key, mode, signal, true, level.notionalUsd <= 0 ? 'tier_disabled' : 'cap_exceeded');
+              if (slot.inFlight) slot.pendingCancel = true;
+              else urgentCancels.push({ slot, urgent: true, reason: level.notionalUsd <= 0 ? 'tier_disabled' : 'cap_exceeded' });
             }
             sideNotionalAccum += existingOrderNotional();
             continue;
@@ -548,7 +680,8 @@ export class WickQuoter {
           const bareDistBps = this.orderDistanceBps(desiredPrice, binTick.mid, side);
           if (anchorDistBps < targetBps - config.shrinkTriggerBps || bareDistBps < MIN_BARE_BOOK_SAFE_BPS) {
             if ((slot.order || slot.inFlight) && !slot.awaitingCancelTerminal) {
-              await this.cancelSlot(key, mode, signal, true, 'safety_margin');
+              if (slot.inFlight) slot.pendingCancel = true;
+              else urgentCancels.push({ slot, urgent: true, reason: 'safety_margin' });
             }
             sideNotionalAccum += existingOrderNotional();
             continue;
@@ -579,18 +712,44 @@ export class WickQuoter {
           if (slot.order) {
             const curDistBps = this.orderDistanceBps(slot.order.price, anchor, side);
             const curBareDist = this.orderDistanceBps(slot.order.price, binTick.mid, side);
+            const restBase = Math.max(slot.order.createdAt, slot.lastActionAt);
             const tooClose = curDistBps < targetBps - config.shrinkTriggerBps || curBareDist < MIN_BARE_BOOK_SAFE_BPS;
-            const tooFar = curDistBps > targetBps + config.expandTriggerBps && (at - slot.order.createdAt >= config.minRestMs);
+            const tooFar = curDistBps > targetBps + config.expandTriggerBps && (at - restBase >= config.minRestMs);
             if (tooClose) {
-              await this.cancelSlot(key, mode, signal, true, 'too_close');
+              const allowCloseModify = mode === 'live'
+                && !(tier === 1 && btcCrash)
+                && curBareDist >= MIN_BARE_BOOK_SAFE_BPS
+                && this.canModifyOrderPriceOnly(slot.order, desiredPrice, levelUsd, sideNotionalAccum, profile.maxSymbolSideUsd, entry.rules);
+              if (allowCloseModify) {
+                urgentModifies.push({
+                  slot, order: slot.order, price: desiredPrice, anchorPrice: anchor, targetBps,
+                  urgent: true, reason: 'too_close', bookFreshnessMs: config.bookFreshnessMs, symbolBookFreshnessMs: config.symbolBookFreshnessMs,
+                });
+                sideNotionalAccum += Number(mul(slot.order.qty, desiredPrice));
+              } else {
+                urgentCancels.push({ slot, urgent: true, reason: 'too_close' });
+                sideNotionalAccum += existingOrderNotional();
+              }
             } else if (tooFar && this.canSpendRefresh(config.maxRestRefreshPerMin, at)) {
-              await this.cancelSlot(key, mode, signal, false, 'too_far');
+              const allowFarModify = mode === 'live'
+                && this.canModifyOrderPriceOnly(slot.order, desiredPrice, levelUsd, sideNotionalAccum, profile.maxSymbolSideUsd, entry.rules);
+              if (allowFarModify) {
+                lazyModifies.push({
+                  slot, order: slot.order, price: desiredPrice, anchorPrice: anchor, targetBps,
+                  urgent: false, reason: 'too_far', bookFreshnessMs: config.bookFreshnessMs, symbolBookFreshnessMs: config.symbolBookFreshnessMs,
+                });
+                sideNotionalAccum += Number(mul(slot.order.qty, desiredPrice));
+              } else {
+                lazyCancels.push({ slot, urgent: false, reason: 'too_far' });
+                sideNotionalAccum += existingOrderNotional();
+              }
+            } else {
+              sideNotionalAccum += existingOrderNotional();
             }
-            sideNotionalAccum += existingOrderNotional();
             continue;
           }
 
-          // Phase B: slot is completely empty and confirmed free -> place new GTX order (abort immediately if cancelAll ran mid-loop, Round-2 P0-1)
+          // Phase B: slot is completely empty and confirmed free -> queue new GTX order
           if (signal.aborted || this.cancelAllEpoch !== startCancelEpoch) return;
           if (mode === 'shadow' && this.rejectShadowCrossedGtx(slot, desiredPrice, at)) continue;
           if (!this.canSpendRefresh(config.maxRestRefreshPerMin, at)) {
@@ -613,9 +772,40 @@ export class WickQuoter {
             continue;
           }
           sideNotionalAccum += Number(notional);
-          await this.placeSlot(slot, desiredPrice, desiredQty, anchor, targetBps, mode, signal, config.bookFreshnessMs, config.symbolBookFreshnessMs);
+          places.push({
+            slot,
+            price: desiredPrice,
+            qty: desiredQty,
+            anchorPrice: anchor,
+            targetBps,
+            bookFreshnessMs: config.bookFreshnessMs,
+            symbolBookFreshnessMs: config.symbolBookFreshnessMs,
+          });
         }
       }
+    }
+
+    // 3. Execute urgent risk reductions first (bounded concurrency + symbol allOpenOrders / batch modify)
+    if (urgentCancels.length > 0) {
+      await this.executeCancelTasks(urgentCancels, mode, signal);
+    }
+    if (urgentModifies.length > 0 && !signal.aborted && this.cancelAllEpoch === startCancelEpoch) {
+      await this.executeModifyTasks(urgentModifies, signal);
+    }
+    if (signal.aborted || this.cancelAllEpoch !== startCancelEpoch) return;
+
+    // 4. Execute lazy cancels, lazy modifies, and new placements with bounded concurrency & 5-order batching
+    if (lazyCancels.length > 0) {
+      await runBounded(lazyCancels, QUOTER_CONCURRENCY, async task => {
+        if (signal.aborted || this.cancelAllEpoch !== startCancelEpoch) return;
+        await this.cancelSlot(task.slot.key, mode, signal, false, task.reason);
+      });
+    }
+    if (lazyModifies.length > 0 && !signal.aborted && this.cancelAllEpoch === startCancelEpoch) {
+      await this.executeModifyTasks(lazyModifies, signal);
+    }
+    if (places.length > 0 && !signal.aborted && this.cancelAllEpoch === startCancelEpoch) {
+      await this.executePlaceTasks(places, mode, signal, startCancelEpoch);
     }
   }
 
@@ -682,7 +872,12 @@ export class WickQuoter {
   }
 
   /** Persist the exchange evidence and reserve or release its original quote slot. */
-  observeCatchReport(report: LimitOrderReport, mode: WickMode, receivedAt: number): boolean {
+  observeCatchReport(
+    report: LimitOrderReport,
+    mode: WickMode,
+    receivedAt: number,
+    modifyMeta?: { authoritativePrice?: boolean; anchorPrice?: string; targetBps?: number },
+  ): boolean {
     const slotKey = this.orderToSlot.get(report.clientOrderId);
     const existing = this.store.getOrder(report.clientOrderId);
     if (!this.matchesCatch(report, existing, mode)) return false;
@@ -695,27 +890,53 @@ export class WickQuoter {
       positionId: null, createdAt: receivedAt, updatedAt: receivedAt, closedAt: null,
     };
     const terminal = isTerminalOrderStatus(report.status);
-    const merged = mergeOrderMonotonic(existing, {
-      ...original,
-      exchangeOrderId: report.orderId,
-      filledQty: report.filledQuantity,
-      avgPrice: report.averagePrice,
-      reportAt: report.updateTime, statusAt: report.updateTime,
-      status: report.status,
-      updatedAt: receivedAt,
-      closedAt: terminal ? receivedAt : null,
-    });
+    const merged = mergeOrderMonotonic(
+      existing,
+      {
+        ...original,
+        exchangeOrderId: report.orderId,
+        price: report.price ?? original.price,
+        anchorPrice: modifyMeta?.anchorPrice ?? original.anchorPrice,
+        targetBps: modifyMeta?.targetBps ?? original.targetBps,
+        priceAt: report.updateTime,
+        filledQty: report.filledQuantity,
+        avgPrice: report.averagePrice,
+        reportAt: report.updateTime, statusAt: report.updateTime,
+        status: report.status,
+        updatedAt: receivedAt,
+        closedAt: terminal ? receivedAt : null,
+      },
+      modifyMeta?.authoritativePrice ? { authoritativePrice: true } : undefined,
+    );
     this.store.upsertOrder(merged);
     this.restoreCatchSlot(existing, merged);
     if (slotKey) {
       const slot = this.slots.get(slotKey);
       if (slot && slot.order?.clientOrderId === report.clientOrderId) {
         if (isTerminalOrderStatus(merged.status)) {
+          // L203: if cancel succeeded asynchronously (WS / delayed reconcile) after an earlier failed/deferred DELETE,
+          // record full elapsed cancel latency from the first cancel initiation.
+          if (!slot.inFlight && slot.cancelOrderId === report.clientOrderId && slot.cancelStartedAt !== null) {
+            if (merged.status === 'canceled' || merged.status === 'expired') {
+              this.store.insertTelemetry({
+                at: receivedAt, mode, kind: 'cancel', symbol: report.symbol,
+                wsDelayMs: null, prepMs: null, roundTripMs: Math.max(0, receivedAt - slot.cancelStartedAt),
+                expectedSlipBps: null, actualSlipBps: null,
+                note: slot.cancelUrgent ? '紧急撤单' : '惰性改挂撤单',
+              });
+            }
+            slot.cancelStartedAt = null;
+            slot.cancelOrderId = null;
+            slot.cancelUrgent = false;
+          }
           slot.order = null;
           slot.awaitingCancelTerminal = false;
           slot.cancelChecks = 0;
-          // NOTE: Never reset slot.inFlight here — only placeSlot/cancelSlot's own finally block owns inFlight (P0-5)
+          // NOTE: Never reset slot.inFlight here — only placeSlot/modifySlot/cancelSlot's own finally block owns inFlight (P0-5)
           this.orderToSlot.delete(report.clientOrderId);
+          if (merged.status !== 'filled') {
+            try { this.onSlotReleased?.(report.symbol); } catch { /* ignore */ }
+          }
         } else {
           slot.order = merged;
         }
@@ -725,8 +946,13 @@ export class WickQuoter {
     return true;
   }
 
-  handleOrderUpdate(report: LimitOrderReport, mode: WickMode, receivedAt = this.now()): void {
-    if (this.observeCatchReport(report, mode, receivedAt) && !isZero(report.filledQuantity)) {
+  handleOrderUpdate(
+    report: LimitOrderReport,
+    mode: WickMode,
+    receivedAt = this.now(),
+    modifyMeta?: { authoritativePrice?: boolean; anchorPrice?: string; targetBps?: number },
+  ): void {
+    if (this.observeCatchReport(report, mode, receivedAt, modifyMeta) && !isZero(report.filledQuantity)) {
       this.onFill({
         clientOrderId: report.clientOrderId,
         exchangeOrderId: report.orderId || null,
@@ -821,14 +1047,23 @@ export class WickQuoter {
 
   /** Cancel all catch orders on one symbol (e.g. after a fill or book staleness). */
   async cancelSymbol(symbol: string, mode: WickMode, signal: AbortSignal, onlySide?: 'buy' | 'sell'): Promise<void> {
-    const tasks: Promise<boolean>[] = [];
+    const ready: PendingCancelTask[] = [];
+    const deferred: Promise<boolean>[] = [];
     for (const slot of this.slots.values()) {
       if (slot.symbol !== symbol) continue;
       if (onlySide && slot.side !== onlySide) continue;
       if (!slot.order && !slot.inFlight) continue;
-      tasks.push(this.cancelSlot(slot.key, mode, signal, true));
+      if (slot.inFlight) deferred.push(this.cancelSlot(slot.key, mode, signal, true));
+      else if (slot.order) ready.push({ slot, urgent: true, reason: onlySide ? 'side_cancel' : 'symbol_cancel' });
     }
-    await Promise.allSettled(tasks);
+    if (!onlySide && ready.length > 0) {
+      await this.executeCancelTasks(ready, mode, signal);
+    } else if (ready.length > 0) {
+      await runBounded(ready, QUOTER_CONCURRENCY, async task => {
+        await this.cancelSlot(task.slot.key, mode, signal, true, task.reason);
+      });
+    }
+    if (deferred.length > 0) await Promise.allSettled(deferred);
   }
 
   /** Cancel every active catch order (including in-flight placements) across all symbols (Round-2 P0-1). */
@@ -837,20 +1072,22 @@ export class WickQuoter {
     for (const s of this.slots.values()) {
       if (s.inFlight || s.order !== null) s.pendingCancel = true;
     }
-    // Wait for all in-flight placeSlot/cancelSlot ops (bounded loop handles dual concurrent cancelAll cleanly)
+    // Wait for all in-flight placeSlot/modifySlot/cancelSlot ops (bounded loop handles dual concurrent cancelAll cleanly)
     for (let pass = 0; pass < 3 && this.inFlightOps.size > 0; pass++) {
       await Promise.allSettled([...this.inFlightOps]);
     }
     const activeSlots = [...this.slots.values()].filter(s => s.order !== null);
-    let failed = 0;
-    await Promise.all(activeSlots.map(async slot => {
-      const ok = await this.cancelSlot(slot.key, mode, signal, true);
-      if (!ok) failed++;
-    }));
-    if (failed > 0 && this.inFlightOps.size > 0) {
-      await Promise.allSettled([...this.inFlightOps]);
-      failed = [...this.slots.values()].filter(s => s.order !== null).length;
+    if (activeSlots.length > 0) {
+      await this.executeCancelTasks(
+        activeSlots.map(slot => ({ slot, urgent: true, reason: 'cancel_all' })),
+        mode,
+        signal,
+      );
     }
+    if (this.inFlightOps.size > 0) {
+      await Promise.allSettled([...this.inFlightOps]);
+    }
+    const failed = [...this.slots.values()].filter(s => s.order !== null).length;
     return { attempted: activeSlots.length, failed };
   }
 
@@ -898,10 +1135,579 @@ export class WickQuoter {
   private ensureSlot(key: string, symbol: string, side: 'buy' | 'sell', tier: 1 | 2 | 3): QuoteSlot {
     let slot = this.slots.get(key);
     if (!slot) {
-      slot = { key, symbol, side, tier, order: null, inFlight: false, awaitingCancelTerminal: false, pendingCancel: false, opToken: 0, cancelChecks: 0, lastActionAt: 0 };
+      slot = {
+        key, symbol, side, tier, order: null, inFlight: false, awaitingCancelTerminal: false, pendingCancel: false,
+        opToken: 0, cancelChecks: 0, cancelStartedAt: null, cancelOrderId: null, cancelUrgent: false, lastActionAt: 0,
+      };
       this.slots.set(key, slot);
     }
     return slot;
+  }
+
+  private canModifyOrderPriceOnly(
+    order: WickOrderRecord,
+    desiredPrice: string,
+    levelUsd: number,
+    sideNotionalAccum: number,
+    maxSymbolSideUsd: number,
+    rules: UniverseSymbolEntry['rules'],
+  ): boolean {
+    if (!this.aster.modifyLimit && !this.aster.modifyBatchLimit) return false;
+    if (order.mode !== 'live' || order.status !== 'new' || !isZero(order.filledQty)) return false;
+    if (cmp(desiredPrice, order.price) === 0) return false;
+    const newNotionalStr = mul(order.qty, desiredPrice);
+    if (cmp(newNotionalStr, rules.asterMinNotional) < 0 || cmp(newNotionalStr, rules.binanceMinNotional) < 0) return false;
+    const newNotional = Number(newNotionalStr);
+    if (!Number.isFinite(newNotional) || newNotional <= 0 || levelUsd <= 0) return false;
+    if (Math.abs(newNotional - levelUsd) / levelUsd > MODIFY_MAX_NOTIONAL_DRIFT_RATIO) return false;
+    if (sideNotionalAccum + newNotional > maxSymbolSideUsd + 1e-6) return false;
+    return true;
+  }
+
+  private async executeCancelTasks(tasks: readonly PendingCancelTask[], mode: WickMode, signal: AbortSignal): Promise<void> {
+    const bySymbol = new Map<string, PendingCancelTask[]>();
+    for (const task of tasks) {
+      const list = bySymbol.get(task.slot.symbol) ?? [];
+      list.push(task);
+      bySymbol.set(task.slot.symbol, list);
+    }
+    const singleTasks: PendingCancelTask[] = [];
+    const symbolAllTasks: { symbol: string; items: PendingCancelTask[] }[] = [];
+
+    for (const [symbol, list] of bySymbol.entries()) {
+      const activeLiveSlotsForSymbol = [...this.slots.values()].filter(s => s.symbol === symbol && (s.order?.mode === 'live' || s.inFlight));
+      const requestedKeys = new Set(list.map(t => t.slot.key));
+      const coversAllLive = activeLiveSlotsForSymbol.length >= 2
+        && activeLiveSlotsForSymbol.every(s => !s.inFlight && s.order?.mode === 'live' && requestedKeys.has(s.key));
+      if (mode === 'live' && coversAllLive && this.aster.cancelAllOpenOrders && this.canCancelAllOnSymbol(symbol)) {
+        symbolAllTasks.push({ symbol, items: list });
+      } else {
+        singleTasks.push(...list);
+      }
+    }
+
+    await Promise.allSettled([
+      runBounded(symbolAllTasks, QUOTER_CONCURRENCY, async ({ symbol, items }) => {
+        const sent = await this.cancelSymbolAllOrders(symbol, items.map(t => t.slot), signal);
+        if (!sent) {
+          await runBounded(items, QUOTER_CONCURRENCY, async task => {
+            await this.cancelSlot(task.slot.key, mode, signal, task.urgent, task.reason);
+          });
+        }
+      }),
+      runBounded(singleTasks, QUOTER_CONCURRENCY, async task => {
+        await this.cancelSlot(task.slot.key, mode, signal, task.urgent, task.reason);
+      }),
+    ]);
+  }
+
+  private cancelSymbolAllOrders(symbol: string, slots: readonly QuoteSlot[], signal: AbortSignal): Promise<boolean> {
+    const ready = slots.filter(s => s.order && s.order.mode === 'live' && !s.inFlight);
+    if (ready.length < 2 || !this.aster.cancelAllOpenOrders) return Promise.resolve(false);
+    const startedAt = this.now();
+    const pairs = ready.map(slot => {
+      const order = slot.order!;
+      slot.inFlight = true;
+      slot.awaitingCancelTerminal = true;
+      if (slot.cancelOrderId !== order.clientOrderId || slot.cancelStartedAt === null) {
+        slot.cancelOrderId = order.clientOrderId;
+        slot.cancelStartedAt = startedAt;
+        slot.cancelUrgent = true;
+      }
+      return { slot, order };
+    });
+    return this.trackOp((async (): Promise<boolean> => {
+      try {
+        await this.aster.cancelAllOpenOrders!(this.asterAccountId, symbol, {
+          signal,
+          beforeSend: () => {
+            if (!this.canCancelAllOnSymbol(symbol)) throw new Error(`标的 ${symbol} 存在在途实盘持仓或平仓单，拒绝整币全撤`);
+            this.store.tx(() => {
+              const at = this.now();
+              for (const { order } of pairs) {
+                const cur = this.store.getOrder(order.clientOrderId) ?? order;
+                if (cur.statusAt == null && !isTerminalOrderStatus(cur.status) && cur.status !== 'unknown') {
+                  this.store.upsertOrder({ ...cur, status: 'canceling', statusAt: null, updatedAt: at });
+                }
+              }
+            });
+          },
+        });
+        return true;
+      } catch {
+        return false;
+      } finally {
+        for (const { slot } of pairs) slot.inFlight = false;
+      }
+    })());
+  }
+
+  private async executePlaceTasks(tasks: readonly PendingPlaceTask[], mode: WickMode, signal: AbortSignal, startCancelEpoch: number): Promise<void> {
+    if (mode !== 'live' || !this.aster.placeBatchLimit || tasks.length < 2) {
+      await runBounded(tasks, mode === 'live' ? QUOTER_CONCURRENCY : 1, async task => {
+        if (signal.aborted || this.cancelAllEpoch !== startCancelEpoch) return;
+        await this.placeSlot(
+          task.slot, task.price, task.qty, task.anchorPrice, task.targetBps, mode, signal,
+          task.bookFreshnessMs, task.symbolBookFreshnessMs,
+        );
+      });
+      return;
+    }
+    const batches = chunkArray(tasks, MAX_BATCH_ORDERS);
+    await runBounded(batches, QUOTER_CONCURRENCY, async batch => {
+      if (signal.aborted || this.cancelAllEpoch !== startCancelEpoch) return;
+      if (batch.length === 1) {
+        const task = batch[0]!;
+        await this.placeSlot(
+          task.slot, task.price, task.qty, task.anchorPrice, task.targetBps, 'live', signal,
+          task.bookFreshnessMs, task.symbolBookFreshnessMs,
+        );
+      } else {
+        await this.placeBatchSlots(batch, signal, startCancelEpoch);
+      }
+    });
+  }
+
+  private async executeModifyTasks(tasks: readonly PendingModifyTask[], signal: AbortSignal): Promise<void> {
+    const startCancelEpoch = this.cancelAllEpoch;
+    if (!this.aster.modifyBatchLimit || tasks.length < 2) {
+      await runBounded(tasks, QUOTER_CONCURRENCY, async task => {
+        if (signal.aborted || this.cancelAllEpoch !== startCancelEpoch) return;
+        await this.modifySlot(task, signal, startCancelEpoch);
+      });
+      return;
+    }
+    const batches = chunkArray(tasks, MAX_BATCH_ORDERS);
+    await runBounded(batches, QUOTER_CONCURRENCY, async batch => {
+      if (signal.aborted || this.cancelAllEpoch !== startCancelEpoch) return;
+      if (batch.length === 1 && this.aster.modifyLimit) {
+        await this.modifySlot(batch[0]!, signal, startCancelEpoch);
+      } else {
+        await this.modifyBatchSlots(batch, signal, startCancelEpoch);
+      }
+    });
+  }
+
+  private placeBatchSlots(batch: readonly PendingPlaceTask[], signal: AbortSignal, startCancelEpoch: number): Promise<void> {
+    const claimed: { task: PendingPlaceTask; token: number; record: WickOrderRecord; request: LimitOrderRequest }[] = [];
+    const at = this.now();
+    for (const task of batch) {
+      const slot = task.slot;
+      if (slot.inFlight || slot.order || slot.awaitingCancelTerminal) continue;
+      slot.inFlight = true;
+      slot.pendingCancel = false;
+      slot.cancelChecks = 0;
+      const token = ++slot.opToken;
+      const clientOrderId = makeOrderId('c', slot.tier);
+      const record: WickOrderRecord = {
+        clientOrderId,
+        exchangeOrderId: null,
+        mode: 'live',
+        symbol: slot.symbol,
+        role: 'catch',
+        orderType: 'GTX',
+        tier: slot.tier,
+        side: slot.side,
+        price: task.price,
+        qty: task.qty,
+        filledQty: '0',
+        accountedQty: '0',
+        avgPrice: null,
+        anchorPrice: task.anchorPrice,
+        targetBps: task.targetBps,
+        status: 'new',
+        positionId: null,
+        createdAt: at,
+        updatedAt: at,
+        closedAt: null,
+      };
+      claimed.push({
+        task,
+        token,
+        record,
+        request: {
+          clientOrderId,
+          symbol: slot.symbol,
+          side: slot.side,
+          positionSide: 'BOTH',
+          timeInForce: 'GTX',
+          reduceOnly: false,
+          price: task.price,
+          quantity: task.qty,
+        },
+      });
+    }
+    if (claimed.length === 0) return Promise.resolve();
+
+    return this.trackOp((async () => {
+      let persisted = false;
+      try {
+        const results = await this.aster.placeBatchLimit!(
+          this.asterAccountId,
+          claimed.map(c => c.request),
+          {
+            signal,
+            beforeSend: () => {
+              if (signal.aborted || this.cancelAllEpoch !== startCancelEpoch) {
+                throw new Error('批量接针挂单发送前已停止或触发全撤');
+              }
+              // L095 / L212: validate every slot & persist all batch intents atomically in a single SQLite tx before fetch.
+              this.store.tx(() => {
+                for (const { task, record } of claimed) {
+                  const slot = task.slot;
+                  if (slot.order || slot.awaitingCancelTerminal || slot.pendingCancel) {
+                    throw new Error(`批量接针挂单发送前槽位 ${slot.key} 状态已变化`);
+                  }
+                  if (!this.feed.getFreshBook(slot.symbol, task.bookFreshnessMs, task.symbolBookFreshnessMs)) {
+                    throw new Error(`发送前 ${slot.symbol} Binance 盘口已过期`);
+                  }
+                  this.store.upsertOrder(record);
+                }
+              });
+              for (const { task, record } of claimed) {
+                this.orderToSlot.set(record.clientOrderId, task.slot.key);
+                task.slot.order = record;
+              }
+              persisted = true;
+            },
+          },
+        );
+        const doneAt = this.now();
+        for (let i = 0; i < claimed.length; i++) {
+          const { task, token, record } = claimed[i]!;
+          const slot = task.slot;
+          const res = results[i];
+          if (res?.ok) {
+            const currentDb = this.store.getOrder(record.clientOrderId);
+            if (!this.matchesCatch(res.report, currentDb ?? record, 'live')) {
+              this.markPlacedOrderUnknown(slot, token, record, doneAt);
+            } else {
+              this.handleOrderUpdate(res.report, 'live', doneAt);
+              slot.lastActionAt = doneAt;
+            }
+          } else {
+            this.handlePlacedOrderError(slot, token, record, res?.error ?? new AsterOrderError('uncertain', '批量下单单条缺失', null), persisted, at, doneAt);
+          }
+        }
+      } catch (error) {
+        const errAt = this.now();
+        for (const { task, token, record } of claimed) {
+          this.handlePlacedOrderError(task.slot, token, record, error, persisted, at, errAt);
+        }
+      } finally {
+        const immediateCancels: QuoteSlot[] = [];
+        for (const { task, token } of claimed) {
+          const slot = task.slot;
+          const needsImmediateCancel = (slot.pendingCancel || this.cancelAllEpoch !== startCancelEpoch)
+            && slot.opToken === token
+            && slot.order !== null;
+          slot.pendingCancel = false;
+          if (needsImmediateCancel) {
+            slot.awaitingCancelTerminal = true;
+            slot.inFlight = false;
+            immediateCancels.push(slot);
+          } else {
+            slot.inFlight = false;
+          }
+        }
+        if (immediateCancels.length > 0) {
+          await Promise.allSettled(immediateCancels.map(slot => this.cancelSlot(slot.key, 'live', signal, true)));
+        }
+      }
+    })());
+  }
+
+  private markPlacedOrderUnknown(slot: QuoteSlot, token: number, record: WickOrderRecord, errAt: number): void {
+    const currentDb = this.store.getOrder(record.clientOrderId);
+    const merged = mergeOrderMonotonic(currentDb, { ...record, status: 'unknown', updatedAt: errAt });
+    this.store.upsertOrder(merged);
+    if (slot.opToken === token) {
+      if (isTerminalOrderStatus(merged.status)) {
+        slot.order = null;
+        slot.awaitingCancelTerminal = false;
+        this.orderToSlot.delete(record.clientOrderId);
+      } else {
+        slot.order = merged;
+        slot.awaitingCancelTerminal = true;
+        slot.cancelChecks = 0;
+      }
+    }
+  }
+
+  private handlePlacedOrderError(
+    slot: QuoteSlot,
+    token: number,
+    record: WickOrderRecord,
+    error: unknown,
+    persisted: boolean,
+    startedAt: number,
+    errAt: number,
+  ): void {
+    const observed = persisted ? this.store.getOrder(record.clientOrderId) : null;
+    if (error instanceof AsterOrderError && error.kind === 'rejected' && !observed?.exchangeOrderId) {
+      if (persisted) {
+        const merged = mergeOrderMonotonic(observed, { ...record, status: 'rejected', updatedAt: errAt, closedAt: errAt });
+        this.store.upsertOrder(merged);
+      }
+      if (slot.opToken === token) {
+        slot.order = null;
+        slot.awaitingCancelTerminal = false;
+        this.orderToSlot.delete(record.clientOrderId);
+      }
+      if (error.venueCode === POST_ONLY_REJECT_CODE) {
+        this.store.insertTelemetry({
+          at: errAt, mode: 'live', kind: 'gtx_reject', symbol: slot.symbol,
+          wsDelayMs: null, prepMs: null, roundTripMs: errAt - startedAt, expectedSlipBps: null, actualSlipBps: null,
+          note: `GTX -5022 拒单 (${slot.side} T${slot.tier})`,
+        });
+      }
+    } else if (persisted) {
+      this.markPlacedOrderUnknown(slot, token, record, errAt);
+    }
+  }
+
+  private modifySlot(task: PendingModifyTask, signal: AbortSignal, startCancelEpoch: number): Promise<void> {
+    const slot = task.slot;
+    if (slot.inFlight || slot.awaitingCancelTerminal || !slot.order || slot.order.clientOrderId !== task.order.clientOrderId) {
+      return Promise.resolve();
+    }
+    if (!this.aster.modifyLimit) {
+      return task.urgent
+        ? this.cancelSlot(slot.key, 'live', signal, true, 'too_close_no_modify').then(() => undefined)
+        : Promise.resolve();
+    }
+    const order = slot.order;
+    const token = slot.opToken;
+    slot.inFlight = true;
+    slot.pendingCancel = false;
+    return this.trackOp(this.modifySlotInner(task, order, token, signal, startCancelEpoch));
+  }
+
+  private async modifySlotInner(
+    task: PendingModifyTask,
+    order: WickOrderRecord,
+    token: number,
+    signal: AbortSignal,
+    startCancelEpoch: number,
+  ): Promise<void> {
+    const { slot } = task;
+    const startedAt = this.now();
+    let fallbackCancel = false;
+    try {
+      const res = await this.aster.modifyLimit!(
+        this.asterAccountId,
+        {
+          clientOrderId: order.clientOrderId,
+          symbol: order.symbol,
+          side: order.side,
+          price: task.price,
+          quantity: order.qty,
+        },
+        {
+          signal,
+          urgent: task.urgent,
+          beforeSend: () => {
+            if (
+              signal.aborted
+              || this.cancelAllEpoch !== startCancelEpoch
+              || slot.pendingCancel
+              || slot.awaitingCancelTerminal
+              || slot.order?.clientOrderId !== order.clientOrderId
+              || !isZero(slot.order.filledQty)
+            ) {
+              throw new Error('改单发送前原单状态已变化');
+            }
+            if (!this.feed.getFreshBook(slot.symbol, task.bookFreshnessMs, task.symbolBookFreshnessMs)) {
+              throw new Error('改单发送前 Binance 盘口已过期');
+            }
+          },
+        },
+      );
+      const doneAt = this.now();
+      if ('missing' in res) {
+        const queried = await this.aster.queryOrder(this.asterAccountId, order.symbol, order.clientOrderId, { signal }).catch(() => null);
+        if (queried && this.matchesCatch(queried, this.store.getOrder(order.clientOrderId) ?? order, 'live')) {
+          this.handleOrderUpdate(queried, 'live', doneAt);
+        }
+        if (slot.order?.clientOrderId === order.clientOrderId) {
+          if (task.urgent) fallbackCancel = true;
+          else slot.awaitingCancelTerminal = true;
+        }
+      } else {
+        const currentDb = this.store.getOrder(order.clientOrderId);
+        if (!this.matchesCatch(res, currentDb ?? order, 'live')) {
+          if (task.urgent) fallbackCancel = true;
+          else slot.awaitingCancelTerminal = true;
+        } else {
+          this.handleOrderUpdate(res, 'live', doneAt, {
+            authoritativePrice: true,
+            anchorPrice: task.anchorPrice,
+            targetBps: task.targetBps,
+          });
+          slot.lastActionAt = doneAt;
+        }
+      }
+    } catch (error) {
+      const errAt = this.now();
+      fallbackCancel = await this.handleModifyFailure(task, order, error, startedAt, errAt, signal);
+    } finally {
+      const needsCancel = fallbackCancel
+        || ((slot.pendingCancel || this.cancelAllEpoch !== startCancelEpoch) && slot.opToken === token && slot.order?.clientOrderId === order.clientOrderId);
+      slot.pendingCancel = false;
+      slot.inFlight = false;
+      if (needsCancel && slot.order?.clientOrderId === order.clientOrderId) {
+        slot.awaitingCancelTerminal = true;
+        await this.cancelSlot(slot.key, 'live', signal, true, task.urgent ? 'too_close_fallback' : 'modify_pending_cancel');
+      }
+    }
+  }
+
+  private modifyBatchSlots(batch: readonly PendingModifyTask[], signal: AbortSignal, startCancelEpoch: number): Promise<void> {
+    const claimed: { task: PendingModifyTask; order: WickOrderRecord; token: number; request: ModifyLimitOrderRequest }[] = [];
+    for (const task of batch) {
+      const slot = task.slot;
+      if (slot.inFlight || slot.awaitingCancelTerminal || !slot.order || slot.order.clientOrderId !== task.order.clientOrderId) continue;
+      const order = slot.order;
+      slot.inFlight = true;
+      slot.pendingCancel = false;
+      claimed.push({
+        task,
+        order,
+        token: slot.opToken,
+        request: {
+          clientOrderId: order.clientOrderId,
+          symbol: order.symbol,
+          side: order.side,
+          price: task.price,
+          quantity: order.qty,
+        },
+      });
+    }
+    if (claimed.length === 0) return Promise.resolve();
+    const urgent = claimed.some(c => c.task.urgent);
+    const startedAt = this.now();
+
+    return this.trackOp((async () => {
+      const fallbackCancels = new Set<string>();
+      try {
+        const results = await this.aster.modifyBatchLimit!(
+          this.asterAccountId,
+          claimed.map(c => c.request),
+          {
+            signal,
+            urgent,
+            beforeSend: () => {
+              if (signal.aborted || this.cancelAllEpoch !== startCancelEpoch) {
+                throw new Error('批量改单发送前已停止或触发全撤');
+              }
+              for (const { task, order } of claimed) {
+                const slot = task.slot;
+                if (slot.pendingCancel || slot.awaitingCancelTerminal || slot.order?.clientOrderId !== order.clientOrderId || !isZero(slot.order.filledQty)) {
+                  throw new Error(`批量改单发送前槽位 ${slot.key} 状态已变化`);
+                }
+                if (!this.feed.getFreshBook(slot.symbol, task.bookFreshnessMs, task.symbolBookFreshnessMs)) {
+                  throw new Error(`批量改单发送前 ${slot.symbol} Binance 盘口已过期`);
+                }
+              }
+            },
+          },
+        );
+        const doneAt = this.now();
+        for (let i = 0; i < claimed.length; i++) {
+          const { task, order } = claimed[i]!;
+          const slot = task.slot;
+          const res = results[i];
+          if (res?.ok) {
+            const currentDb = this.store.getOrder(order.clientOrderId);
+            if (!this.matchesCatch(res.report, currentDb ?? order, 'live')) {
+              if (task.urgent) fallbackCancels.add(slot.key);
+              else slot.awaitingCancelTerminal = true;
+            } else {
+              this.handleOrderUpdate(res.report, 'live', doneAt, {
+                authoritativePrice: true,
+                anchorPrice: task.anchorPrice,
+                targetBps: task.targetBps,
+              });
+              slot.lastActionAt = doneAt;
+            }
+          } else if (res?.missing) {
+            const queried = await this.aster.queryOrder(this.asterAccountId, order.symbol, order.clientOrderId, { signal }).catch(() => null);
+            if (queried && this.matchesCatch(queried, this.store.getOrder(order.clientOrderId) ?? order, 'live')) {
+              this.handleOrderUpdate(queried, 'live', doneAt);
+            }
+            if (slot.order?.clientOrderId === order.clientOrderId) {
+              if (task.urgent) fallbackCancels.add(slot.key);
+              else slot.awaitingCancelTerminal = true;
+            }
+          } else {
+            const needCancel = await this.handleModifyFailure(
+              task, order, res?.error ?? new AsterOrderError('uncertain', '批量改单单条缺失', null), startedAt, doneAt, signal,
+            );
+            if (needCancel) fallbackCancels.add(slot.key);
+          }
+        }
+      } catch (error) {
+        const errAt = this.now();
+        for (const { task, order } of claimed) {
+          const needCancel = await this.handleModifyFailure(task, order, error, startedAt, errAt, signal);
+          if (needCancel) fallbackCancels.add(task.slot.key);
+        }
+      } finally {
+        const toCancel: { slot: QuoteSlot; reason: string }[] = [];
+        for (const { task, order, token } of claimed) {
+          const slot = task.slot;
+          const needsCancel = fallbackCancels.has(slot.key)
+            || ((slot.pendingCancel || this.cancelAllEpoch !== startCancelEpoch) && slot.opToken === token && slot.order?.clientOrderId === order.clientOrderId);
+          slot.pendingCancel = false;
+          slot.inFlight = false;
+          if (needsCancel && slot.order?.clientOrderId === order.clientOrderId) {
+            slot.awaitingCancelTerminal = true;
+            toCancel.push({ slot, reason: task.urgent ? 'too_close_fallback' : 'modify_pending_cancel' });
+          }
+        }
+        if (toCancel.length > 0) {
+          await runBounded(toCancel, QUOTER_CONCURRENCY, async ({ slot, reason }) => {
+            await this.cancelSlot(slot.key, 'live', signal, true, reason);
+          });
+        }
+      }
+    })());
+  }
+
+  private async handleModifyFailure(
+    task: PendingModifyTask,
+    order: WickOrderRecord,
+    error: unknown,
+    startedAt: number,
+    errAt: number,
+    signal: AbortSignal,
+  ): Promise<boolean> {
+    const { slot } = task;
+    if (error instanceof AsterOrderError && error.venueCode === POST_ONLY_REJECT_CODE) {
+      this.store.insertTelemetry({
+        at: errAt, mode: 'live', kind: 'gtx_reject', symbol: slot.symbol,
+        wsDelayMs: null, prepMs: null, roundTripMs: errAt - startedAt, expectedSlipBps: null, actualSlipBps: null,
+        note: `改单 GTX -5022 拒单 (${slot.side} T${slot.tier})`,
+      });
+    }
+    if (task.urgent) {
+      // Dangerous near-book order: any modify failure/rejection/timeout MUST immediately fall back to urgent DELETE.
+      return slot.order?.clientOrderId === order.clientOrderId;
+    }
+    if (error instanceof AsterOrderError && (error.kind === 'rejected' || error.kind === 'not-sent')) {
+      // Lazy too_far modify refused before modifying: old far resting order remains safely on book.
+      slot.lastActionAt = errAt;
+      return false;
+    }
+    // Uncertain modify outcome: query once to synchronize actual resting price/status; if still uncertain, mark for stuck-slot reconcile.
+    const queried = await this.aster.queryOrder(this.asterAccountId, order.symbol, order.clientOrderId, { signal }).catch(() => null);
+    if (queried && this.matchesCatch(queried, this.store.getOrder(order.clientOrderId) ?? order, 'live')) {
+      this.handleOrderUpdate(queried, 'live', this.now());
+      slot.lastActionAt = this.now();
+    } else if (slot.order?.clientOrderId === order.clientOrderId) {
+      slot.awaitingCancelTerminal = true;
+    }
+    return false;
   }
 
   private trackOp<T>(promise: Promise<T>): Promise<T> {
@@ -1239,6 +2045,13 @@ export class WickQuoter {
     const token = slot.opToken;
     slot.inFlight = true;
     slot.awaitingCancelTerminal = true;
+    if (slot.cancelOrderId !== order.clientOrderId || slot.cancelStartedAt === null) {
+      slot.cancelOrderId = order.clientOrderId;
+      slot.cancelStartedAt = this.now();
+      slot.cancelUrgent = urgent;
+    } else if (urgent) {
+      slot.cancelUrgent = true;
+    }
     // Track in-flight cancelSlot inside inFlightOps so cancelAll/drain waits for completion instead of aborting mid-flight (Round-3 P0-1)
     return this.trackOp(this.cancelSlotInner(slot, order, token, mode, signal, urgent, reason));
   }
@@ -1264,6 +2077,9 @@ export class WickQuoter {
         if (slot.opToken === token) {
           slot.order = null;
           slot.awaitingCancelTerminal = false;
+          slot.cancelStartedAt = null;
+          slot.cancelOrderId = null;
+          slot.cancelUrgent = false;
           this.orderToSlot.delete(order.clientOrderId);
         }
         this.emitRecord({
@@ -1293,6 +2109,7 @@ export class WickQuoter {
         order.clientOrderId,
         {
           signal,
+          urgent,
           beforeSend: () => {
             const cur = this.store.getOrder(order.clientOrderId) ?? order;
             // Preserve `unknown` status in DB so 10s request validity protection is NEVER bypassed (Round-3 P1-1)
@@ -1309,14 +2126,27 @@ export class WickQuoter {
       if (report && this.matchesCatch(report, this.store.getOrder(order.clientOrderId) ?? order, 'live')) this.handleOrderUpdate(report, 'live', doneAt);
       // A terminal WS event may have arrived during DELETE/query. Absence is never a receipt.
       if (slot.order?.clientOrderId === order.clientOrderId) return this.unconfirmedCancel(slot, order);
-      this.store.insertTelemetry({
-        at: doneAt, mode: orderMode, kind: 'cancel', symbol: order.symbol,
-        wsDelayMs: null, prepMs: null, roundTripMs: this.now() - startedAt, expectedSlipBps: null, actualSlipBps: null,
-        note: urgent ? '紧急撤单' : '惰性改挂撤单',
-      });
+      const finalRow = this.store.getOrder(order.clientOrderId);
+      const totalCancelMs = Math.max(0, this.now() - (slot.cancelStartedAt ?? startedAt));
+      const wasUrgent = slot.cancelUrgent || urgent;
+      slot.cancelStartedAt = null;
+      slot.cancelOrderId = null;
+      slot.cancelUrgent = false;
+      if (!finalRow || finalRow.status === 'canceled' || finalRow.status === 'expired') {
+        this.store.insertTelemetry({
+          at: doneAt, mode: orderMode, kind: 'cancel', symbol: order.symbol,
+          wsDelayMs: null, prepMs: null, roundTripMs: totalCancelMs, expectedSlipBps: null, actualSlipBps: null,
+          note: wasUrgent ? '紧急撤单' : '惰性改挂撤单',
+        });
+      }
       return true;
     } catch {
-      if (slot.order?.clientOrderId !== order.clientOrderId) return true;
+      if (slot.order?.clientOrderId !== order.clientOrderId) {
+        slot.cancelStartedAt = null;
+        slot.cancelOrderId = null;
+        slot.cancelUrgent = false;
+        return true;
+      }
       return this.unconfirmedCancel(slot, order);
     } finally {
       slot.inFlight = false;

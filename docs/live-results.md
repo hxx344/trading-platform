@@ -452,6 +452,7 @@
 - **影子观测阶段**：确认直连 Binance `wss://fstream.binance.com/stream` `@bookTicker` 热订阅/退订在 35 币规模下的到达延迟与 24h 重连连续性；确认 Aster `/fapi/v1/exchangeInfo`、`24hr`、`premiumIndex` 与 50 档深度扫描耗时及真实权重消耗（预期常规 200–250/分钟，不挤占划转/ADL 配额）。
 - **L205 隔离实测**：复用 `oil` 的 Binance 账户时，确认外部已有持仓、普通/条件委托、执行器 `locks` 及活跃原生跨所规则标的均准确进入「被自动隔离 / 剔除的标的」清单，且原生跨所预览/启动/确认在同一标的被 `aster-wick` 占用时稳定返回 409。
 - **小额实盘端到端**：先将每档金额调低至 50–100 美元、总名义上限 500 美元启动实盘，核对 Aster 单向持仓预检、`GTX` `-5022` 拒单频次、真实接针成交后 `ORDER_TRADE_UPDATE` 推送延时与 Binance 同步对冲（PM `/papi/v1/um` 或标准 `/fapi/v1`）往返 P50/P90 及滑点，以及方案 A Aster `GTX reduceOnly` 回归平仓与超时降级双边 IOC 的真实成交表现。
+- **实盘提速与原生改单（[aster-wick.md](aster-wick.md) 第 16 节）**：在小额实盘核实真实 Aster Futures v3 对 `PUT /fapi/v3/order`、`POST /fapi/v3/batchOrders`、`PUT /fapi/v3/batchOrders` 与 `DELETE /fapi/v3/allOpenOrders` 的回执与 `GTX` 穿盘错误码、WS `ORDER_TRADE_UPDATE` 改价推送行为，以及接针专用 `signer` 在 `maxConcurrentPerSigner = 4` 并发发包下是否触发网关 `-1022` 乱序拒单。
 
 ## 待实测：Apyx CoW Swap 实盘执行与 Binance STRCUSDT 自动对冲（apyx.md 第 6 节，v0.185.0）
 

@@ -214,6 +214,8 @@ export interface WickOrderRecord {
   reportAt?: number | null;
   /** Exchange time of the latest credible order state, including reports without a fill price. */
   statusAt?: number | null;
+  /** Monotonic exchange/receipt timestamp for the latest accepted resting limit price (in-place modify guard). */
+  priceAt?: number | null;
   /** A legacy terminal for an open position still needs a matching venue receipt. */
   needsStatusCheck?: boolean;
   orderType?: 'GTX' | 'IOC' | 'MARKET' | null;

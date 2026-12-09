@@ -8,7 +8,15 @@
 import { ContractError } from '../contracts.ts';
 import { randomBytes } from 'node:crypto';
 import { anySignal } from '../any-signal.mjs';
-import { AsterOrderError, type AsterDepth, type LimitMarketRule, type LimitOrderReport, type LimitOrderRequest, type MarketOrderRequest } from '../aster/trading.ts';
+import {
+  AsterOrderError,
+  type AsterDepth,
+  type LimitMarketRule,
+  type LimitOrderReport,
+  type LimitOrderRequest,
+  type MarketOrderRequest,
+  type ModifyLimitOrderRequest,
+} from '../aster/trading.ts';
 import type { VenueConnector } from '../connector.ts';
 import { add, cmp, floorToStep, isZero, mul, sub } from '../decimal.ts';
 import type { BinanceBookFeed } from './binance-feed.ts';
@@ -39,7 +47,8 @@ const BINANCE_TAKER_FEE_RATE = 0.0004;
 export interface UnwinderAsterApi {
   placeLimit(accountId: string, request: LimitOrderRequest, options: { signal: AbortSignal; beforeSend: () => void }): Promise<LimitOrderReport>;
   placeMarket(accountId: string, request: MarketOrderRequest, options: { signal: AbortSignal; beforeSend: () => void }): Promise<LimitOrderReport>;
-  cancelOrder(accountId: string, symbol: string, clientOrderId: string, options: { signal: AbortSignal; beforeSend: () => void }): Promise<{ missing: true } | LimitOrderReport>;
+  cancelOrder(accountId: string, symbol: string, clientOrderId: string, options: { signal: AbortSignal; beforeSend: () => void; urgent?: boolean }): Promise<{ missing: true } | LimitOrderReport>;
+  modifyLimit?(accountId: string, request: ModifyLimitOrderRequest, options: { signal: AbortSignal; beforeSend: () => void; urgent?: boolean }): Promise<{ missing: true } | LimitOrderReport>;
   queryOrder(accountId: string, symbol: string, clientOrderId: string, options: { signal: AbortSignal }): Promise<LimitOrderReport | null>;
   limitRule(symbol: string, options: { signal: AbortSignal }): Promise<LimitMarketRule>;
   depth(symbol: string, limit: number, options: { signal: AbortSignal }): Promise<AsterDepth>;
@@ -51,6 +60,7 @@ export interface UnwinderDeps {
   binance: Pick<VenueConnector, 'instrument'>;
   hedger: WickHedger;
   feed: BinanceBookFeed;
+  getAsterBook?: (symbol: string, maxAgeMs?: number) => { bid: string; ask: string; mid: string } | null;
   store: WickStore;
   getUniverseEntry: (symbol: string) => UniverseSymbolEntry | undefined;
   onPositionClosed?: (pos: WickPositionRecord) => void;
@@ -87,6 +97,7 @@ export class WickUnwinder {
   private readonly binance: Pick<VenueConnector, 'instrument'>;
   private readonly hedger: WickHedger;
   private readonly feed: BinanceBookFeed;
+  private readonly getAsterBook?: (symbol: string, maxAgeMs?: number) => { bid: string; ask: string; mid: string } | null;
   private readonly store: WickStore;
   private readonly getUniverseEntry: (symbol: string) => UniverseSymbolEntry | undefined;
   private readonly onPositionClosed?: (pos: WickPositionRecord) => void;
@@ -110,6 +121,7 @@ export class WickUnwinder {
     this.binance = deps.binance;
     this.hedger = deps.hedger;
     this.feed = deps.feed;
+    this.getAsterBook = deps.getAsterBook;
     this.store = deps.store;
     this.getUniverseEntry = deps.getUniverseEntry;
     this.onPositionClosed = deps.onPositionClosed;
@@ -224,7 +236,7 @@ export class WickUnwinder {
   private async cancelMakerOrder(order: WickOrderRecord, config: WickConfig, signal: AbortSignal): Promise<boolean> {
     try {
       const result = await this.aster.cancelOrder(this.asterAccountId, order.symbol, order.clientOrderId, {
-        signal, beforeSend: () => {
+        signal, urgent: true, beforeSend: () => {
           const current = this.store.getOrder(order.clientOrderId)!;
           if (current.statusAt == null && !isTerminalOrderStatus(current.status) && current.status !== 'unknown') {
             this.store.upsertOrder({ ...current, status: 'canceling', statusAt: null, updatedAt: this.now() });
@@ -277,7 +289,9 @@ export class WickUnwinder {
     }
     // Replaying a price/quantity checkpoint supplies no new venue status or clock.
     const merged = storedFill ? { ...existing, closedAt: isTerminalOrderStatus(existing.status) ? existing.closedAt ?? at : null } : mergeOrderMonotonic(existing, {
-      ...existing, exchangeOrderId: report.orderId || existing.exchangeOrderId, filledQty: report.filledQuantity,
+      ...existing, exchangeOrderId: report.orderId || existing.exchangeOrderId,
+      price: report.price ?? existing.price, priceAt: report.updateTime,
+      filledQty: report.filledQuantity,
       avgPrice: report.averagePrice, reportAt: report.updateTime, statusAt: report.updateTime, status: report.status,
       updatedAt: at, closedAt: isTerminalOrderStatus(report.status) ? at : null,
     });
@@ -397,16 +411,18 @@ export class WickUnwinder {
         if (this.checkAndFinalizeClosed(pos.id)) return;
       }
 
-      // Freshness-enforced Binance book on non-forced path (P1-5 / L100)
+      // Freshness-enforced Binance book on non-forced path (P1-5 / L100).
+      // Prefer fresh Aster public WS BBO to avoid 1Hz REST depth polling; fall back to REST depth when absent/stale.
       const binTick = forced
         ? this.feed.getBook(freshPos.symbol)
         : this.feed.getFreshBook(freshPos.symbol, config.bookFreshnessMs, config.symbolBookFreshnessMs);
-      const astDepth = await this.aster.depth(freshPos.symbol, 5, { signal }).catch(() => null);
-      const hasAstDepth = Boolean(astDepth && astDepth.bids.length && astDepth.asks.length);
+      const wsAstBook = this.getAsterBook?.(freshPos.symbol, Math.max(3_000, config.bookFreshnessMs)) ?? null;
+      const astDepth = wsAstBook ? null : await this.aster.depth(freshPos.symbol, 5, { signal }).catch(() => null);
+      const hasAstDepth = Boolean(wsAstBook || (astDepth && astDepth.bids.length && astDepth.asks.length));
       if (!forced && (!binTick || !hasAstDepth)) return;
 
-      const astBid = hasAstDepth ? astDepth!.bids[0]![0] : null;
-      const astAsk = hasAstDepth ? astDepth!.asks[0]![0] : null;
+      const astBid = wsAstBook ? wsAstBook.bid : (astDepth && astDepth.bids.length ? astDepth.bids[0]![0] : null);
+      const astAsk = wsAstBook ? wsAstBook.ask : (astDepth && astDepth.asks.length ? astDepth.asks[0]![0] : null);
       const binBid = binTick?.bid ?? freshPos.binanceAvgPrice ?? freshPos.asterAvgPrice;
       const binAsk = binTick?.ask ?? freshPos.binanceAvgPrice ?? freshPos.asterAvgPrice;
 
@@ -723,6 +739,7 @@ export class WickUnwinder {
     }
 
     const targetPrice = closeSide === 'sell' ? astAsk : astBid;
+    const desiredPrice = priceAtOffsetBps(targetPrice, 0, rules.tickSize, closeSide === 'sell' ? 'ceil' : 'floor');
 
     // If a previous maker order is `unknown`, reconcile it before doing anything else (P0-2)
     if (state.makerOrder && state.makerOrder.status === 'unknown') {
@@ -733,9 +750,82 @@ export class WickUnwinder {
       }
     }
 
-    // Reprice every 2s if resting order moved away from top of book
+    // Reprice every 2s if resting order moved away from top of book: prefer in-place price-only modify when unfilled & qty unchanged.
     if (state.makerOrder) {
-      if (cmp(state.makerOrder.price, targetPrice) === 0 || at - state.lastRepriceAt < MAKER_REPRICE_MS) return;
+      if (cmp(state.makerOrder.price, desiredPrice) === 0 || at - state.lastRepriceAt < MAKER_REPRICE_MS) return;
+      const maker = state.makerOrder;
+      const canModify = this.aster.modifyLimit !== undefined
+        && maker.mode === 'live'
+        && maker.status === 'new'
+        && isZero(maker.filledQty)
+        && cmp(maker.qty, qty) === 0;
+      if (canModify) {
+        try {
+          const rep = await this.aster.modifyLimit!(
+            this.asterAccountId,
+            {
+              clientOrderId: maker.clientOrderId,
+              symbol: curPos.symbol,
+              side: closeSide,
+              price: desiredPrice,
+              quantity: maker.qty,
+            },
+            {
+              signal,
+              beforeSend: () => {
+                const latest = this.store.getOrder(maker.clientOrderId);
+                if (!latest || isTerminalOrderStatus(latest.status) || !isZero(latest.filledQty) || latest.status === 'unknown') {
+                  throw new Error('平仓挂单在改单发送前状态已变化');
+                }
+              },
+            },
+          );
+          if ('missing' in rep) {
+            const unk = mergeOrderMonotonic(this.store.getOrder(maker.clientOrderId) ?? maker, { ...maker, status: 'unknown', updatedAt: this.now() });
+            this.store.upsertOrder(unk);
+            state.makerOrder = isTerminalOrderStatus(unk.status) ? null : unk;
+            return;
+          }
+          const latest = this.store.getOrder(maker.clientOrderId) ?? maker;
+          assertWickReport(rep, latest, 'unwind', 'live');
+          const doneAt = this.now();
+          const merged = mergeOrderMonotonic(
+            latest,
+            {
+              ...latest,
+              exchangeOrderId: rep.orderId || latest.exchangeOrderId,
+              price: rep.price ?? desiredPrice,
+              anchorPrice: targetPrice,
+              priceAt: rep.updateTime,
+              filledQty: rep.filledQuantity,
+              avgPrice: rep.averagePrice,
+              reportAt: rep.updateTime,
+              statusAt: rep.updateTime,
+              status: rep.status,
+              updatedAt: doneAt,
+              closedAt: isTerminalOrderStatus(rep.status) ? doneAt : null,
+            },
+            { authoritativePrice: true },
+          );
+          this.store.upsertOrder(merged);
+          state.makerOrder = isTerminalOrderStatus(merged.status) ? null : merged;
+          state.lastRepriceAt = doneAt;
+          if (!isZero(rep.filledQuantity) || isTerminalOrderStatus(rep.status)) {
+            await this.handleAsterUnwindUpdate(rep, config, signal);
+          }
+          return;
+        } catch (error) {
+          if (error instanceof AsterOrderError && error.kind === 'rejected') {
+            await this.cancelMakerOrder(maker, config, signal);
+            return;
+          }
+          const latest = this.store.getOrder(maker.clientOrderId) ?? maker;
+          const unk = mergeOrderMonotonic(latest, { ...latest, status: 'unknown', updatedAt: this.now() });
+          this.store.upsertOrder(unk);
+          state.makerOrder = isTerminalOrderStatus(unk.status) ? null : unk;
+          return;
+        }
+      }
       await this.cancelMakerOrder(state.makerOrder, config, signal);
       return; // Phase A -> Phase B
     }
@@ -750,7 +840,7 @@ export class WickUnwinder {
       orderType: 'GTX',
       tier: 0,
       side: closeSide,
-      price: priceAtOffsetBps(targetPrice, 0, rules.tickSize, closeSide === 'sell' ? 'ceil' : 'floor'),
+      price: desiredPrice,
       qty,
       filledQty: '0',
       accountedQty: '0',

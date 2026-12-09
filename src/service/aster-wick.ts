@@ -64,6 +64,8 @@ export interface AsterWickSource {
   executorDb: DatabaseSync;
 }
 
+const ASTER_WICK_SIGNER_CONCURRENCY = 4;
+
 export interface AsterWickOptions {
   fetchImpl?: (url: string, init: RequestInit) => Promise<Response>;
   connect?: (url: string) => SocketLike;
@@ -672,6 +674,7 @@ export function openAsterWick(
     pendingLock = null;
     let created: WickEngine | null = null;
     let streamTask: Promise<void> | null = null;
+    let bumpedSignerConcurrency = false;
     const genStopped = () => ctx.stopped() || shut || generation !== myGen || abort.signal.aborted;
 
     try {
@@ -684,6 +687,10 @@ export function openAsterWick(
 
       const allowAutoResume = nextGenAllowAutoResume;
       nextGenAllowAutoResume = true;
+      if (!options.createAster && typeof source.asterClient.setSignerConcurrency === 'function') {
+        source.asterClient.setSignerConcurrency(id.aster.signer, ASTER_WICK_SIGNER_CONCURRENCY);
+        bumpedSignerConcurrency = true;
+      }
       const built = buildEngineFor(id, allowAutoResume);
       created = built.engine;
 
@@ -745,6 +752,9 @@ export function openAsterWick(
       }
       if (streamTask) {
         await streamTask.catch(() => undefined);
+      }
+      if (bumpedSignerConcurrency && typeof source.asterClient.setSignerConcurrency === 'function') {
+        source.asterClient.setSignerConcurrency(id.aster.signer, 1);
       }
       if (lock) {
         try { lock.release(); } catch { /* ignore */ }

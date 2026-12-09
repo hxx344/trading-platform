@@ -156,7 +156,7 @@ const send = (beforeSend: () => void = () => undefined) => ({ signal: signal(), 
 const kind = (expected: string, pattern?: RegExp) => (error: unknown) => error instanceof VenueError && error.kind === expected && (!pattern || pattern.test(error.message));
 function setup(current: () => AsterKey | null = () => key(), timeoutMs = 1_000) {
   const venue = new FakeAsterVenue();
-  const client = new AsterClient({ budget: new RequestBudget({ limitPerMinute: 2_400, adlReserve: 0, now: () => venue.clock }), fetchImpl: venue.fetch, timeoutMs });
+  const client = new AsterClient({ budget: new RequestBudget({ limitPerMinute: 2_400, now: () => venue.clock }), fetchImpl: venue.fetch, timeoutMs });
   const market = createAsterMarket({ client, now: () => venue.clock });
   return { venue, client, market, connector: createAsterConnector({ credentials: current, market, now: () => venue.clock }) };
 }
@@ -553,13 +553,13 @@ test('Aster 账户文件：只接受 user、signer、privateKey，私钥须推�
   } finally { ctx.cleanup(); }
 });
 
-test('Aster 账户文件：与 ASTER 配对、接针、拆单的账户或 API 钱包相同即拒绝，已载入的冲突账户停用', async () => {
+test('Aster 账户文件：与 Aster 接针或已下线配对保留的账户、API 钱包相同即拒绝，已载入的冲突账户停用', async () => {
   let reserved: { user: string; signer: string }[] = [{ user: OTHER_USER, signer: SIGNER }];
   const ctx = accountSetup({ reserved: () => reserved });
   try {
     for (const entry of [{ user: OTHER_USER, signer: SIGNER }, { user: USER, signer: OTHER_SIGNER }, { user: SIGNER, signer: OTHER_SIGNER }, { user: OTHER_SIGNER, signer: USER.toUpperCase().replace('0X', '0x') }]) {
       reserved = [entry];
-      await assert.rejects(ctx.account.update(body()), (error: unknown) => error instanceof ContractError && error.status === 409 && /须与 ASTER 配对、接针、拆单账户及其 API 钱包分开/.test(error.message), JSON.stringify(entry));
+      await assert.rejects(ctx.account.update(body()), (error: unknown) => error instanceof ContractError && error.status === 409 && /须与 Aster 接针账户、已下线配对保留的账户及其 API 钱包分开/.test(error.message), JSON.stringify(entry));
     }
     assert.equal(existsSync(ctx.file), false);
     assert.deepEqual(ctx.verified, []);

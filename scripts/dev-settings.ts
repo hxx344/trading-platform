@@ -24,8 +24,8 @@ if (!Number.isInteger(port) || port < 1 || port > 65_535) throw new Error('--por
 const app = loadWebApp();
 const dir = mkdtempSync(join(tmpdir(), 'tp-dev-settings-'));
 const store = openStore(join(dir, 'executor.sqlite'));
-const { binance, bybit, aster, asterTrading } = createSimulatedVenues(Date.now);
-const executor = createExecutor({ store, connectors: [binance, bybit], transfers: aster, adl: asterTrading, positions: asterTrading });
+const { binance, bybit } = createSimulatedVenues(Date.now);
+const executor = createExecutor({ store, connectors: [binance, bybit] });
 if (!executor.acquire()) throw new Error('写入租约被占用');
 
 // Oil, monitor and asset set up (asset switched off), options never imported.

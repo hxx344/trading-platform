@@ -249,7 +249,7 @@ test('机器人：有 feishuMonitor 时入行情告警自己的队列，没有�
 test('队列：机器人删掉后残留的消息照样按 7 天保留期清除', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'tp-monitor-outbox-'));
   let at = NOW;
-  const base = { file: join(dir, 'notify-monitor.sqlite'), events: () => [], latestSeq: () => 0, pairs: () => [], incidentPair: () => null, now: () => at, log: () => undefined };
+  const base = { file: join(dir, 'notify-monitor.sqlite'), events: () => [], latestSeq: () => 0, now: () => at, log: () => undefined };
   try {
     const before = createNotifier({ ...base, feishu: { webhook: HOOK, secret: null }, fetchImpl: async () => new Response('{}', { status: 500 }) });
     const id = before.notify('告警')!;
@@ -266,15 +266,14 @@ test('队列：机器人删掉后残留的消息照样按 7 天保留期清除',
 });
 
 test('planImport：告警跟在行情监控之后；只换档位时配置不变；机器人变化时 secrets 改动', () => {
-  const source = { pairs: [], accounts: [], env: {} };
-  const fresh = planImport(source, null, { secretsFile: '/x/secrets.json', only: [], monitor: { workbench: true }, monitorAlerts: sourceOf() });
+  const fresh = planImport(null, { secretsFile: '/x/secrets.json', monitor: { workbench: true }, monitorAlerts: sourceOf() });
   assert.deepEqual([fresh.monitor?.status, fresh.monitorAlerts?.status, Object.keys(fresh.alertWrite ?? {})], ['added', 'added', ['oil', 'hynix']]);
   assert.deepEqual(fresh.secrets.feishuMonitor, { webhook: HOOK, secret: SIGN });
   const existing = { config: { secretsFile: '/x/secrets.json', pairs: [], monitor: { anthropic: {}, oil: {}, goldoil: {}, hynix: {}, perpetual: {} } }, secrets: { accounts: {}, feishuMonitor: { webhook: HOOK, secret: SIGN } } };
-  const again = planImport(source, existing, { secretsFile: '/x/secrets.json', only: [], monitor: { workbench: true }, monitorAlerts: sourceOf() });
+  const again = planImport(existing, { secretsFile: '/x/secrets.json', monitor: { workbench: true }, monitorAlerts: sourceOf() });
   assert.deepEqual([again.monitor?.status, again.monitorAlerts?.status, again.monitorAlerts?.robot.changes], ['skipped', 'added', false]);
   assert.ok(filesUnchanged(again, existing), '只换档位');
-  const off = planImport(source, { ...existing, config: { secretsFile: '/x/secrets.json', pairs: [] } }, { secretsFile: '/x/secrets.json', only: [], monitorAlerts: sourceOf() });
+  const off = planImport({ ...existing, config: { secretsFile: '/x/secrets.json', pairs: [] } }, { secretsFile: '/x/secrets.json', monitorAlerts: sourceOf() });
   assert.equal(off.monitorAlerts?.status, 'skipped');
 });
 

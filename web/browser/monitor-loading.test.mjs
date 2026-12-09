@@ -10,7 +10,7 @@ import { fakePerpetualVenues } from '../../test/perpetual-fake.ts';
 import { chainArbFixture, testGateLedger } from '../../test/chain-arb-fake.ts';
 import { fakeNews } from '../../test/news-fake.ts';
 import { hash, launchBrowser, openPage, serve } from './fixture.mjs';
-import { buildInfo, instrument, network } from './loading-fixture.mjs';
+import { buildInfo, homeViews, instrument, network } from './loading-fixture.mjs';
 
 const labels = { anthropic: 'Anthropic', oil: '原油', goldoil: '金油比', hynix: '海力士', perpetual: '合约价差', moves: '异动行情' };
 let browser;
@@ -73,7 +73,7 @@ test('#68 六个行情页签分别测首次和再次进入；异动 200/204 都�
         views.push({ name, at: Date.now(), ms: performance.now() - start });
         return view;
       };
-      return { views: { monitor: { ...read, state: timed('state', read.state), quote: timed('quote', read.quote), candles: timed('candles', read.candles) } },
+      return { views: { ...homeViews(dataset), monitor: { ...read, state: timed('state', read.state), quote: timed('quote', read.quote), candles: timed('candles', read.candles) } },
         moduleHttp: registerModuleHttp([newsHttp(() => ({ flash: news.flash, moves: timed('moves', news.moves) }))]) };
     });
     const page = await openPage(t, browser, site);
@@ -83,7 +83,7 @@ test('#68 六个行情页签分别测首次和再次进入；异动 200/204 都�
     const requests = [];
     page.on('request', req => requests.push(new URL(req.url()).pathname));
     await page.goto(site.origin);
-    await page.waitForFunction(() => performance.getEntriesByName('pairs-content').length);
+    await page.waitForFunction(() => performance.getEntriesByName('home-content').length);
     const monitorStart = requests.length;
     for (const pass of ['first', 'again']) {
       for (const [key, name] of Object.entries(labels)) {

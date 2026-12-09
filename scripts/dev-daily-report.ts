@@ -59,7 +59,6 @@ const fakeRunner: AiRunner = {
           },
           strategySections: [
             { module: 'DEX 价差', status: 'warning', summary: '剥头皮主策略 24h 净赚 +210 USD，但有 1 笔 IOC 越价偏高触发提醒。', keyMetrics: ['在途仓位 1', '近 24h 成交 14 笔'] },
-            { module: 'ASTER 配对与拆单', status: 'healthy', summary: '2 个启用配对保证金均衡，无 ADL 与受阻划转。', keyMetrics: ['配对 2', 'ADL 0'] },
             { module: 'Bybit 期权与 IV', status: 'healthy', summary: '当前持有 1 组跨期看涨对角，Greeks 在预算内，Deribit DVOL 位于 42% 中性分位。', keyMetrics: ['Delta +0.08', 'DVOL 42.1%'] },
             { module: '原油 / 海力士 / 原生跨所', status: 'healthy', summary: '无未结束或待人工核对任务，自动规则正常待命。', keyMetrics: ['待核对 0'] },
           ],
@@ -163,7 +162,6 @@ const service = createDailyReportService({
       }),
       problemLogs: () => ({ items: [{ at: baseNow - 600_000, text: 'DEX 价差：单笔 IOC 越价偏高' }] }),
     },
-    aster: () => ({ pairs: [{ id: 'pair-a', enabled: true, blocked: null }] }),
     options: () => ({ bybit: { positionCount: 2 }, deribitIv: { btc: { current: { dvol: 42.1 } } } }),
     dex: async () => ({ live: { enabled: true, positionCount: 1 }, scalp: { enabled: true, positionCount: 1 } }),
     news: async () => ({ items: [{ time: baseNow - 300_000, source: 'EQN', zh: '美股期指盘前小幅走高' }] }),
@@ -171,8 +169,8 @@ const service = createDailyReportService({
 });
 
 const store = openStore(join(dir, 'executor.sqlite'));
-const { binance, bybit, aster, asterTrading } = createSimulatedVenues(Date.now);
-const executor = createExecutor({ store, connectors: [binance, bybit], transfers: aster, adl: asterTrading, positions: asterTrading });
+const { binance, bybit } = createSimulatedVenues(Date.now);
+const executor = createExecutor({ store, connectors: [binance, bybit] });
 if (!executor.acquire()) throw new Error('写入租约被占用');
 const app = loadWebApp();
 

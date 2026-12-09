@@ -14,7 +14,7 @@ import { breadcrumbOf, navEntries } from '../src/workspace-nav.ts';
 test('页签地址与路由互相对应，不认识的子地址不落在本页', () => {
   for (const tab of FUNDINGBOOK_TABS) assert.deepEqual(parseRoute(fundingBookHref(tab.id)), { page: 'fundingbook', tab: tab.id });
   assert.equal(fundingBookHref('overview'), '#/fundingbook');
-  assert.deepEqual(parseRoute('#/fundingbook/nope'), { page: 'overview' });
+  assert.deepEqual(parseRoute('#/fundingbook/nope'), { page: 'status' });
   assert.equal(navEntries.fundingbook.href, '#/fundingbook');
   assert.deepEqual(breadcrumbOf({ page: 'fundingbook', tab: 'plan' }), { workspace: '策略与风险', page: '资金费组合' });
 });

@@ -1,6 +1,6 @@
-// Feishu alerts for the ASTER service. The notifier reads the executor's event log by sequence number and turns the
+// Feishu alerts for the service. The notifier reads the executor's event log by sequence number and turns the
 // events that need a person into messages; the messages wait in an outbox of their own database (notify.sqlite), so a
-// slow or failing robot never touches the executor's database or holds up a transfer or an ADL pass. Delivery is at
+// slow or failing robot never touches the executor's database or holds up a job. Delivery is at
 // least once: the cursor and the queued messages move in one transaction, and a send whose answer is lost is retried.
 import { redactDiagnostic } from '../redact-diagnostic.ts';
 import { createHmac } from 'node:crypto';
@@ -16,8 +16,7 @@ import {
   utf8ByteLength,
   type FeishuCard,
 } from './feishu-card.ts';
-import { HEDGE_TOLERANCE_BPS } from '../adl-contracts.ts';
-import { cmp, sub } from '../decimal.ts';
+import { sub } from '../decimal.ts';
 
 const SEND_TIMEOUT_MS = 10_000;
 const MAX_RESPONSE_BYTES = 64 * 1024;
@@ -77,11 +76,6 @@ export const MONITOR_OUTBOX_FILE = 'notify-monitor.sqlite';
 const STATUS_RECENT = 20;
 /** Repeats of one ongoing problem are posted at most this often. */
 const REPEAT_MS = 30 * 60_000;
-/** A switched-on pair whose margin stays out of balance (or whose transfers stay stuck) this long is reported, as the workbench did. */
-export const FAULT_AFTER_MS = 60_000;
-/** While it lasts, the report is repeated this often; its end is reported once. */
-export const FAULT_REPEAT_MS = 120_000;
-
 /** jobId: the event's job (two-leg job events only); older callers leave it out. */
 export interface EventRow { seq: number; type: string; at: number; json: string; jobId?: string | null }
 /** What an oil job message needs, in the shape of the executor's job view. */
@@ -100,48 +94,12 @@ export interface JobSummary {
   group?: { id: string; index: 0 | 1; peer: string } | null;
   legs: { venue: string; symbol: string; side: 'long' | 'short'; orderSide: 'buy' | 'sell'; plannedBarrels: string; filledBarrels: string; plannedQuantity?: string; filledQuantity?: string; averagePrice: string | null; previewQuote: { bid: string; ask: string } }[];
 }
-export interface PairState {
-  id: string; enabled: boolean; blocked: string | null; note: string | null;
-  /** The note only explains why the last check had nothing to send; the gap below decides whether that is a problem. */
-  noteIdle: boolean;
-  balances: { long: { available: string; receivedAt: number }; short: { available: string; receivedAt: number } } | null;
-  /** The balances were read after the last settled transfer on these accounts; older ones say nothing about the margin now. */
-  balancesFresh: boolean;
-  threshold: string;
-}
-
-/**
- * Why the pair's margin is not in order: stuck transfers, a failed check, a gap above the threshold (strictly, as the
- * transfer rule). null: in order. 'unknown': no current balances to judge the gap by (right after a transfer settled,
- * before the next read), which neither starts nor ends a report, as the workbench did.
- */
-export function marginProblem(pair: PairState): string | null | 'unknown' {
-  if (pair.blocked) return pair.blocked;
-  if (pair.note && !pair.noteIdle) return pair.note;
-  const gap = pair.balancesFresh ? marginGap(pair) : null;
-  if (gap === null) return 'unknown';
-  return cmp(gap, pair.threshold) > 0 ? `两侧可用余额差 ${gap} USD1 超过划转门槛 ${pair.threshold} USD1${pair.note ? `；${pair.note}` : ''}` : null;
-}
-function marginGap(pair: PairState): string | null {
-  if (!pair.balances) return null;
-  try { const delta = sub(pair.balances.long.available, pair.balances.short.available); return cmp(delta, '0') < 0 ? sub('0', delta) : delta; }
-  catch { return null; }
-}
-const balanceLine = (pair: PairState): string => {
-  const gap = marginGap(pair);
-  if (!pair.balances || gap === null) return '两侧可用余额尚未读取';
-  const readAt = new Date(Math.min(pair.balances.long.receivedAt, pair.balances.short.receivedAt) + 8 * 3600_000).toISOString().slice(11, 19);
-  return `两侧可用余额 多 ${clip(pair.balances.long.available, 40)} / 空 ${clip(pair.balances.short.available, 40)} USD1，差额 ${gap} USD1，划转门槛 ${clip(pair.threshold, 40)} USD1（${readAt} 读取${pair.balancesFresh ? '' : '，早于最近一笔划转结算'}）`;
-};
 export const lasted = (ms: number): string => ms < 120_000 ? `${Math.round(ms / 1000)} 秒` : `${Math.round(ms / 60_000)} 分钟`;
 export interface NotifierOptions {
   file: string;
   /** Reads events after a sequence number, oldest first. */
   events(after: number, limit: number): EventRow[];
   latestSeq(): number;
-  pairs(): PairState[];
-  /** The pair an ADL incident belongs to, or null when it cannot be read. */
-  incidentPair(id: string): string | null;
   /** An oil job's view for its messages, or null when it cannot be read; absent where the service runs no jobs. */
   job?(id: string): JobSummary | null;
   feishu: FeishuSecret | null;
@@ -156,36 +114,6 @@ export interface NotifierOptions {
 
 const short = (value: unknown): string => typeof value === 'string' ? value.slice(0, 8) : '?';
 const clip = (value: unknown, length = 300): string => redactDiagnostic(typeof value === 'string' ? value : JSON.stringify(value ?? '')).slice(0, length);
-/** Residuals left by a completed ADL incident (inside the 0.5 % tolerance or below one lot): they are not hedged, so they are listed. */
-const residualNote = (value: unknown): string => {
-  if (!Array.isArray(value) || value.length === 0) return '';
-  const items = value.slice(0, 5).map(item => {
-    const row = (item ?? {}) as Record<string, unknown>;
-    return `${clip(row.symbol, 64)} 多出${row.direction === 'long' ? '多' : row.direction === 'short' ? '空' : '?'}仓 ${clip(row.quantity, 32)}`;
-  });
-  return `剩余残差（偏差在 ${HEDGE_TOLERANCE_BPS / 100}% 容差内或不足一手，记为完成）：${items.join('、')}${value.length > 5 ? ` 等 ${value.length} 个合约` : ''}`;
-};
-const SETTLE_TEXT: Record<string, string> = {
-  late_receipt_confirmed: '核对流水后确认已执行', nonce_expired_no_receipt: '请求过期且两侧流水都没有，确认未执行',
-  nonce_expired_partial_receipt: '只在一侧流水找到记录，结果存疑', nonce_expired_ambiguous_receipt: '流水中有多条可能对应的记录，结果存疑',
-  nonce_expired_unreadable: '流水无法完整读取，结果存疑', identity_changed: '配对账户已更换，按存疑处理',
-};
-
-/** The transfer settings as the settings page names them; the two times are shown in seconds. */
-const CONFIG_FIELDS: readonly { key: string; label: string; unit: string; seconds?: true }[] = [
-  { key: 'threshold', label: '差额门槛', unit: ' USD1' }, { key: 'minTransfer', label: '最小划转额', unit: ' USD1' }, { key: 'maxTransfer', label: '单次划转上限', unit: ' USD1' },
-  { key: 'bufferRatio', label: '现金保留比例', unit: '' }, { key: 'longReserve', label: '多侧固定保留额', unit: ' USD1' }, { key: 'shortReserve', label: '空侧固定保留额', unit: ' USD1' },
-  { key: 'cooldownMs', label: '划转冷却', unit: ' 秒', seconds: true }, { key: 'checkIntervalMs', label: '检查间隔', unit: ' 秒', seconds: true },
-];
-/** "label before → after unit" for each changed setting; the event carries no account. */
-function configChanges(before: unknown, after: unknown): string {
-  const old = (before ?? {}) as Record<string, unknown>, next = (after ?? {}) as Record<string, unknown>;
-  const shown = (value: unknown, seconds?: true): string => seconds ? (typeof value === 'number' ? String(value / 1000) : '?') : clip(value, 40);
-  const lines = CONFIG_FIELDS.filter(field => JSON.stringify(old[field.key]) !== JSON.stringify(next[field.key]))
-    .map(field => `${field.label} ${shown(old[field.key], field.seconds)} → ${shown(next[field.key], field.seconds)}${field.unit}`);
-  return lines.length ? lines.join('；') : '没有字段变化';
-}
-
 const VENUE_TEXT: Record<string, string> = { binance: 'Binance', bybit: 'Bybit' };
 const JOB_TITLES: Record<string, string> = { accepted: '原油任务已确认', completed: '原油任务完成', attention: '原油任务转人工', failed: '原油任务失败', stopped: '原油任务已停止' };
 /** Prices to at most 4 decimals, truncated: messages are read, not reconciled. */
@@ -331,13 +259,11 @@ function describeRebalanceJob(summary: JobSummary, jobId: string, status: string
   return `【${title}】${where}，${numbers}（任务 ${short(jobId)}）${tail}`;
 }
 
-/** The alert category of each event type that makes a message; job events and a completed ADL choose theirs below. */
+/**
+ * The alert category of each event type that makes a message; job events choose theirs below. The ASTER pair events
+ * (transfer-*, adl-*) left with the pairs (docs/pair-removal.md): an old log row of theirs makes no message.
+ */
 export const EVENT_CATEGORIES: Readonly<Record<string, AlertCategory>> = {
-  'transfer-sent': 'transfer-fault', 'transfer-recovered': 'transfer-fault', 'transfer-settled': 'transfer-fault', 'transfer-settle-failed': 'transfer-fault', 'transfer-tick-failed': 'transfer-fault',
-  'transfer-pair-config': 'transfer-audit', 'transfer-pair-switched': 'transfer-audit',
-  'adl-incident-opened': 'adl-fault', 'adl-incident-blocked': 'adl-fault', 'adl-incident-halted': 'adl-fault', 'adl-batch-stuck': 'adl-fault', 'adl-batch-verified-unknown': 'adl-fault',
-  'adl-pair-failed': 'adl-fault', 'adl-tick-failed': 'adl-fault', 'adl-push-dropped': 'adl-fault',
-  'adl-incident-completed': 'adl-done', 'adl-incident-restarted': 'adl-done',
   'job-accepted': 'job-fault', 'job-finished': 'job-fault',
   'four-leg-unbalanced': 'job-fault', 'operation-mismatch': 'job-fault', 'strategy-identity-mismatch': 'job-fault', 'four-leg-deviation': 'job-fault', 'four-leg-halted': 'job-fault',
 };
@@ -352,48 +278,15 @@ function jobCategory(summary: JobSummary | null, status: string): AlertCategory 
  * A message for the event, with a key that suppresses repeats of an ongoing problem (repeatKey), or one that lets a message
  * out only once ever (onceKey: one per job and state), or null for routine events. Each carries its alert category.
  */
-export function describeEvent(row: EventRow, incidentPair: (id: string) => string | null, job?: (id: string) => JobSummary | null): { text: string; category: AlertCategory; repeatKey?: string; onceKey?: string } | null {
-  const message = eventMessage(row, incidentPair, job);
+export function describeEvent(row: EventRow, job?: (id: string) => JobSummary | null): { text: string; category: AlertCategory; repeatKey?: string; onceKey?: string } | null {
+  const message = eventMessage(row, job);
   // An event type added without a category is treated as a service fault rather than left to a progress switch.
   return message && { ...message, category: message.category ?? EVENT_CATEGORIES[row.type] ?? 'service-fault' };
 }
-function eventMessage(row: EventRow, incidentPair: (id: string) => string | null, job?: (id: string) => JobSummary | null): { text: string; category?: AlertCategory; repeatKey?: string; onceKey?: string } | null {
+function eventMessage(row: EventRow, job?: (id: string) => JobSummary | null): { text: string; category?: AlertCategory; repeatKey?: string; onceKey?: string } | null {
   let detail: Record<string, unknown>;
   try { detail = JSON.parse(row.json) as Record<string, unknown>; } catch { detail = {}; }
-  const pair = typeof detail.pair === 'string' ? detail.pair : typeof detail.incident === 'string' ? incidentPair(detail.incident) ?? '?' : '?';
   switch (row.type) {
-    case 'transfer-sent':
-      if (detail.state === 'unknown') return { text: `【划转结果未知】配对 ${pair} 划转 ${short(detail.transfer)} 结果未知，不会重发；原请求过期后核对两侧流水自动结算，期间该配对暂停划转` };
-      if (detail.state === 'rejected') return { text: `【划转被拒】配对 ${pair} 划转 ${short(detail.transfer)} 被交易所拒绝`, repeatKey: `rejected:${pair}` };
-      return null;
-    case 'transfer-recovered':
-      return detail.state === 'unknown' ? { text: `【划转结果未知】配对 ${pair} 划转 ${short(detail.transfer)} 在上次停止时正在发送，结果未知，不会重发；原请求过期后核对两侧流水自动结算` } : null;
-    case 'transfer-settled':
-      if (detail.basis === 'acknowledged' || typeof detail.basis !== 'string') return null;
-      return { text: `【未知划转已结算】配对 ${pair} 划转 ${short(detail.transfer)}：${SETTLE_TEXT[detail.basis] ?? detail.basis}${detail.basis.includes('partial') || detail.basis.includes('ambiguous') || detail.basis.includes('unreadable') ? '，请人工核对两侧余额' : ''}` };
-    case 'transfer-settle-failed':
-      return { text: `【划转结算失败】配对 ${pair} 划转 ${short(detail.transfer)} 已连续 ${clip(detail.failures, 8)} 次无法结算：${clip(detail.reason)}`, repeatKey: `settle:${clip(detail.transfer, 64)}` };
-    case 'transfer-tick-failed':
-      return { text: `【划转循环出错】${clip(detail.reason)}`, repeatKey: `transfer-tick:${clip(detail.reason, 80)}` };
-    case 'transfer-pair-config':
-      return { text: `【划转参数已修改】配对 ${pair}：${configChanges(detail.before, detail.after)}` };
-    case 'transfer-pair-switched':
-      return { text: `【配对${detail.enabled ? '已启用' : '已停用'}】配对 ${pair}${detail.enabled ? '：本平台开始负责保证金平衡与 ADL 应急处理' : '：划转与新的 ADL 检测都已停止（未结束的 ADL 事件仍会处理完）；停用期间发生的 ADL 不会被处理'}` };
-    case 'adl-incident-opened':
-      return { text: `【ADL】配对 ${pair} 检测到两侧不一致：${Array.isArray(detail.symbols) ? detail.symbols.map(String).join('、') : '?'}，开始处理（事件 ${short(detail.incident)}）` };
-    case 'adl-incident-blocked':
-      return { text: `【ADL 受阻】配对 ${pair}：${clip(detail.reason)}`, repeatKey: `adl-blocked:${clip(detail.incident, 64)}` };
-    case 'adl-incident-halted':
-      return { text: `【ADL 已暂停，需人工处理】配对 ${pair}：${clip(detail.reason)}；处理后在页面重新开始` };
-    case 'adl-incident-completed':
-      return { text: `【ADL 已平衡】配对 ${pair} 事件 ${short(detail.incident)} ${residualNote(detail.residuals) || '两侧已一致'}${Number(detail.unknown) > 0 ? `；有 ${clip(detail.unknown, 8)} 笔减仓单结果未知，进入观察期` : ''}`, ...(Number(detail.unknown) > 0 ? { category: 'adl-fault' as const } : {}) };
-    case 'adl-incident-restarted':
-      return { text: `【ADL 重新开始】配对 ${pair} 事件 ${short(detail.incident)} 已由人工重新开始` };
-    case 'adl-batch-stuck':
-    case 'adl-batch-verified-unknown':
-      return { text: `【ADL 减仓单结果未知】配对 ${pair} 批次 ${short(detail.batch)}，不会重发；按新现场继续核对`, repeatKey: `batch:${clip(detail.batch, 64)}` };
-    case 'adl-pair-failed':
-      return { text: `【ADL 读取失败】配对 ${pair}：${clip(detail.reason)}`, repeatKey: `adl-pair:${pair}:${clip(detail.reason, 80)}` };
     case 'job-accepted':
     case 'job-finished': {
       if (!job || typeof row.jobId !== 'string') return null;
@@ -414,10 +307,6 @@ function eventMessage(row: EventRow, incidentPair: (id: string) => string | null
       return { text: `【四腿首腿偏离计划】任务 ${short(row.jobId)}：${clip(detail.reason)}；另一交易所的任务随之暂停新首腿`, onceKey: `four-leg-deviation:${clip(row.jobId, 64)}` };
     case 'four-leg-halted':
       return { text: `【四腿另一任务已暂停】任务 ${short(row.jobId)}（因任务 ${short(detail.by)}：${clip(detail.reason)}）：不再发送新的首腿，撤销首腿挂单，已成交部分照常对冲`, onceKey: `four-leg-halted:${clip(row.jobId, 64)}` };
-    case 'adl-tick-failed':
-      return { text: `【ADL 循环出错】${clip(detail.reason)}`, repeatKey: `adl-tick:${clip(detail.reason, 80)}` };
-    case 'adl-push-dropped':
-      return { text: `【ADL 推送丢弃】${Number(detail.overflow) > 0 ? `用户推送积压，丢弃 ${clip(detail.overflow, 8)} 条` : ''}${Number(detail.overflow) > 0 && Number(detail.invalid) > 0 ? '；' : ''}${Number(detail.invalid) > 0 ? `${clip(detail.invalid, 8)} 条 ADL 成交推送格式无效` : ''}；改由历史扫描补齐`, repeatKey: 'push-dropped' };
     default:
       return null;
   }
@@ -460,7 +349,7 @@ export async function sendFeishu(feishu: FeishuSecret, message: Record<string, u
   if (!response.ok || code !== 0) throw new Error(`飞书返回 HTTP ${response.status}${Number.isInteger(code) ? ` code ${code}` : ''}${typeof answer?.msg === 'string' ? ` ${redactDiagnostic(answer.msg).slice(0, 80)}` : ''}`);
 }
 
-export function createNotifier({ file, events, latestSeq, pairs, incidentPair, job, feishu, alertEnabled, now = Date.now, fetchImpl = (url, init) => fetch(url, init), log = line => process.stderr.write(`${line}\n`), chainArbNotificationExpiry }: NotifierOptions) {
+export function createNotifier({ file, events, latestSeq, job, feishu, alertEnabled, now = Date.now, fetchImpl = (url, init) => fetch(url, init), log = line => process.stderr.write(`${line}\n`), chainArbNotificationExpiry }: NotifierOptions) {
   const db = new DatabaseSync(file);
   db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=2000; PRAGMA cache_size=-256; PRAGMA temp_store=FILE;
     CREATE TABLE IF NOT EXISTS cursor (id INTEGER PRIMARY KEY CHECK (id = 1), seq INTEGER NOT NULL);
@@ -529,36 +418,14 @@ export function createNotifier({ file, events, latestSeq, pairs, incidentPair, j
   };
   /** False when a message with this key was already queued (kept for the outbox retention period). */
   const first = (key: string, at: number): boolean => Number(stmt('INSERT OR IGNORE INTO once(key, at) VALUES (?, ?)').run(key, at).changes) > 0;
-  /**
-   * In memory, per switched-on pair out of order: since when it waits (restarted by a confirmed transfer), when the trouble
-   * first began, when it was last reported, and the reason for a first report that could not be queued.
-   */
-  const stuck = new Map<string, { since: number; began: number; sentAt: number | null; missed: string | null }>();
-  // Keep the observed recovery until handoff, even if the next reading is unknown or another incident starts.
-  const recoveries = new Map<string, { text: string; additional: number }>();
-  let progressSeq = latestSeq();
-
-  function observeProgress(rows: readonly EventRow[], at: number): void {
-    for (const row of rows) {
-      if (row.seq <= progressSeq) continue;
-      progressSeq = row.seq;
-      if (row.type !== 'transfer-settled') continue;
-      let detail: { pair?: unknown; state?: unknown } = {};
-      try { detail = JSON.parse(row.json) as typeof detail; } catch { continue; }
-      const entry = detail?.state === 'confirmed' && typeof detail.pair === 'string' ? stuck.get(detail.pair) : undefined;
-      if (entry) entry.since = Math.max(entry.since, Math.min(at, row.at));
-    }
-  }
-
   function pollEvents(at: number): void {
     for (;;) {
       const after = (stmt('SELECT seq FROM cursor WHERE id = 1').get() as { seq: number }).seq;
       const rows = events(after, EVENTS_PER_POLL);
       if (!rows.length) break;
-      observeProgress(rows, at);
       tx(() => {
         for (const row of rows) {
-          const message = describeEvent(row, incidentPair, job);
+          const message = describeEvent(row, job);
           if (message && (!message.repeatKey || fresh(message.repeatKey, at)) && (!message.onceKey || first(message.onceKey, at))) insert(message.text, at, null, message.category);
         }
         stmt('UPDATE cursor SET seq = ? WHERE id = 1').run(rows.at(-1)!.seq);
@@ -567,74 +434,7 @@ export function createNotifier({ file, events, latestSeq, pairs, incidentPair, j
     }
   }
 
-  function pollMargins(at: number, progressKnown: boolean): void {
-    const seen = new Set<string>();
-    for (const pair of pairs()) {
-      if (!pair.enabled) continue;
-      seen.add(pair.id);
-      const problem = marginProblem(pair);
-      const entry = stuck.get(pair.id);
-      // Each post counts once its row is queued: a failed insert leaves the entry as it was for the next poll, and the
-      // other pairs are still checked this round.
-      const queued = (text: string): boolean => {
-        try { tx(() => insert(text, at, null, 'margin')); return true; }
-        catch (error) { log(`保证金平衡告警未能入队，下一轮重试：${error instanceof Error ? redactDiagnostic(error.message).slice(0, 160) : redactDiagnostic(String(error))}`); return false; }
-      };
-      const pending = recoveries.get(pair.id);
-      if (pending && queued(pending.additional ? `${pending.text}。等待入队期间另有 ${pending.additional} 次异常已恢复` : pending.text)) recoveries.delete(pair.id);
-      if (problem === 'unknown') continue;
-      if (!problem) {
-        if (entry && (entry.sentAt !== null || entry.missed !== null)) {
-          const text = entry.sentAt !== null
-            ? `【保证金平衡恢复】配对 ${pair.id}，异常共约 ${lasted(at - entry.began)}：${balanceLine(pair)}`
-            : `【保证金平衡异常（已恢复）】配对 ${pair.id}，此前${entry.missed}。首报未能入队，现已恢复：${balanceLine(pair)}`;
-          const previous = recoveries.get(pair.id);
-          if (previous) previous.additional++;
-          else if (!queued(text)) recoveries.set(pair.id, { text, additional: 0 });
-        }
-        stuck.delete(pair.id);
-        continue;
-      }
-      if (!entry) { stuck.set(pair.id, { since: at, began: at, sentAt: null, missed: null }); continue; }
-      if (!progressKnown || at - entry.since < FAULT_AFTER_MS) continue;
-      if (entry.sentAt === null) {
-        if (!recoveries.has(pair.id) && queued(`【保证金平衡异常】配对 ${pair.id} 已持续 ${lasted(at - entry.began)}：${clip(problem)}。${balanceLine(pair)}。持续 ${FAULT_AFTER_MS / 1000} 秒告警，未恢复每 ${FAULT_REPEAT_MS / 1000} 秒重复提醒，恢复后通知一次`)) {
-          entry.sentAt = at;
-          entry.missed = null;
-        } else {
-          entry.missed ??= clip(problem);
-        }
-      } else if (at - entry.sentAt >= FAULT_REPEAT_MS) {
-        if (queued(`【保证金平衡仍异常】配对 ${pair.id} 已持续 ${lasted(at - entry.began)}：${clip(problem)}。${balanceLine(pair)}`)) entry.sentAt = at;
-      }
-    }
-    for (const id of [...stuck.keys()]) if (!seen.has(id)) stuck.delete(id);
-    for (const id of recoveries.keys()) if (!seen.has(id)) recoveries.delete(id);
-  }
-
-  function catchUpProgress(at: number): boolean {
-    // The outbox cursor may be stuck several pages behind a confirmed transfer. The normal path shares its reads.
-    const end = latestSeq();
-    if (!stuck.size) progressSeq = end;
-    while (progressSeq < end) {
-      const rows = events(progressSeq, EVENTS_PER_POLL);
-      if (!rows.length) return false;
-      observeProgress(rows, at);
-    }
-    return true;
-  }
-
-  function poll(): void {
-    const at = now();
-    try { pollEvents(at); }
-    catch (error) {
-      let progressKnown = false;
-      try { progressKnown = catchUpProgress(at); } catch { /* report the event error after observing balances */ }
-      pollMargins(at, progressKnown);
-      throw error;
-    }
-    pollMargins(at, true);
-  }
+  function poll(): void { pollEvents(now()); }
 
   /**
    * Queues a message that does not come from the event log (start, stop, lost lease, market alerts); its outbox id, null

@@ -131,7 +131,7 @@ test('路由解析和表单构建支持动态 USDT 永续合约并拒绝保留�
     pair: { symbol: 'ARBUSDT', longVenue: 'binance', shortVenue: 'bybit' },
   });
   for (const badHash of ['#/native-spread/CLUSDT/binance/bybit', '#/native-spread/XAUUSDT/binance/bybit', '#/native-spread/BTCUSDC/binance/bybit', '#/native-spread/USDT/binance/bybit']) {
-    assert.deepEqual(parseRoute(badHash), { page: 'overview' }, badHash);
+    assert.deepEqual(parseRoute(badHash), { page: 'status' }, badHash);
   }
   const form = { symbol: ' arbusdt ', longVenue: 'binance', shortVenue: 'bybit', quantity: '15.0', mode: 'close', slippage: '10', open: '0.7', close: '-0.05', budget: '200', rounds: '2' };
   const ticket = makeNativeTicket(form);

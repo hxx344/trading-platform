@@ -103,7 +103,7 @@ export const ReadTokenSettings = memo(function ReadTokenSettings({ resource }: {
         <pre className="read-token-commands">{setupCommands(window.location.origin)}</pre>
         <div className="form-actions"><button type="button" className="button secondary" data-slot="button" onClick={() => void copy()}>{copied ? '已复制' : '复制令牌'}</button></div>
       </div> : null}
-      <form className="pair-settings-form" onSubmit={event => { event.preventDefault(); void generate(); }} data-read-token-form>
+      <form className="settings-form" onSubmit={event => { event.preventDefault(); void generate(); }} data-read-token-form>
         <fieldset className="settings-form-grid">
           <legend>生成令牌</legend>
           <label htmlFor="read-token-name">名称 <span>1–40 个字，用来区分客户端</span>
@@ -120,7 +120,7 @@ export const ReadTokenSettings = memo(function ReadTokenSettings({ resource }: {
           {message?.tone === 'ok' ? <span className="mint" role="status">{message.text}</span> : null}
         </div>
       </form>
-      <form className="pair-settings-form" onSubmit={event => { event.preventDefault(); void lookup(); }}>
+      <form className="settings-form" onSubmit={event => { event.preventDefault(); void lookup(); }}>
         <fieldset className="settings-form-grid">
           <legend>别名查询</legend>
           <label htmlFor="read-token-alias">别名 <span>查回原账户或地址，只在登录后的页面可用</span>

@@ -1,45 +1,37 @@
-// Brings the workbench's ASTER margin-balance pairs over into this service's two operator files, so a switch does not
-// start from hand-copied settings. It only reads: the workbench's trading.sqlite3 (opened read-only, as its owner) and the
-// environment it runs with (/etc/project-aggregation.env, then <data>/modules/aster/.env, which wins as it does in the
-// workbench). Imported pairs are registered switched off like any configured pair; taking one over still needs the
-// workbench pair deleted and the takeover checks passed in the page. Nothing is sent to ASTER or to the workbench.
+// Brings the workbench's modules over into this service's two operator files, so a switch does not start from
+// hand-copied settings. It only reads the workbench's data directory (located through /etc/project-aggregation.env
+// DATA_DIR, or --workbench-data) and the files of the modules asked for. Nothing is sent to the workbench. The ASTER
+// margin-balance pairs no longer come over (docs/pair-removal.md); a `pairs` block already in config.json is kept as it is.
 //
-// With --oil it also brings the workbench's Binance/Bybit/OKX execution accounts over for the oil module: <data>/hub.sqlite
-// execution_accounts, decrypted with <data>/credentials.key (read the same way, as the workbench data directory's owner). Only then: --oil
-// alone imports the oil accounts only, --oil --pairs id,id both.
+// With --oil it brings the workbench's Binance/Bybit/OKX execution accounts over for the oil module: <data>/hub.sqlite
+// execution_accounts, decrypted with <data>/credentials.key (read as the workbench data directory's owner).
 //
-// With --options it also brings the workbench Greeks module's Bybit key and risk settings over (import-options.ts); it
-// reads the module's .env and engine_state.json and asks Bybit once for the key's account UID. Like --oil, alone it
-// imports no pair.
+// With --options it brings the workbench Greeks module's Bybit key and risk settings over (import-options.ts); it
+// reads the module's .env and engine_state.json and asks Bybit once for the key's account UID.
 //
 // With --monitor it turns the read-only market monitor on (config.json `monitor`, default share counts), and with --asset
 // it brings one user's asset ledger over from <data>/modules/asset/ledger.sqlite into <--data-dir>/asset.sqlite
-// (import-modules.ts); the ledger is written first, as the data directory's owner, then the config. Alone they import
-// no pair either.
+// (import-modules.ts); the ledger is written first, as the data directory's owner, then the config.
 //
 //   node import-workbench.ts --config /etc/trading-platform/config.json [--workbench-env FILE] [--workbench-data DIR]
-//                            [--pairs id,id] [--oil] [--options] [--monitor] [--asset [--asset-owner USER]]
-//                            [--data-dir DIR] [--dry-run]
+//                            [--oil] [--options] [--monitor] [--asset [--asset-owner USER]] [--data-dir DIR] [--dry-run]
 //
-// An existing config.json is extended: its pairs, accounts and robot stay as they are, and only pairs it does not have
-// yet are added; an oil venue it already names keeps its settings. Output names pairs, account names and masked account
-// ids only; keys, ciphertext and webhooks never appear in it.
-import { operatorEnv, optionalSourceText, sourceEntry, sourceWorkerImport, workbenchIdentity } from './workbench-source.ts';
+// An existing config.json is extended: what it has stays as it is, and an oil venue it already names keeps its settings.
+// Output names account names and masked account ids only; keys, ciphertext and webhooks never appear in it.
+import { operatorEnv, sourceEntry, sourceWorkerImport, workbenchIdentity } from './workbench-source.ts';
 import { inspectPerpetualImport, stagePerpetualImport } from './import-perpetual-settings.ts';
 import { spawnSync } from 'node:child_process';
 import { closeSync, fchownSync, fsyncSync, linkSync, lstatSync, openSync, renameSync, rmSync, statSync, writeSync } from 'node:fs';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
 import { parseArgs, parseEnv } from 'node:util';
-import { parseAsterCredentials, type AsterCredentials } from '../aster/client.ts';
-import { ACCOUNT_MODES, CEX_VENUES, VENUE_NAMES, parseTransferConfig, type CexVenue, type Venue } from '../contracts.ts';
-import { parseAdlConfig } from '../adl-contracts.ts';
+import type { AsterCredentials } from '../aster/client.ts';
+import { ACCOUNT_MODES, CEX_VENUES, VENUE_NAMES, type CexVenue, type Venue } from '../contracts.ts';
 import { parsePrivateJson } from '../live/setup.ts';
 import { readBounded } from './handoff-file.ts';
 import { decryptCredential, readerIdentity } from './import-shared.ts';
 export { decryptCredential, readerIdentity };
 import { validCredentials, validPassphrase, type LiveCredentials } from '../live/values.ts';
-import { MODULE_KEYS, assertDistinctSigners, parseServiceConfig, parseServiceSecrets } from './config.ts';
+import { assertDistinctSigners, parseServiceConfig, parseServiceSecrets } from './config.ts';
 import { parseOilSecrets } from './oil-config.ts';
 import { planOptions, readWorkbenchOptions, resolveOptionsAccount, type OptionsItem, type OptionsSource } from './import-options.ts';
 import { ASSET_OWNER } from './import-handoff.ts';
@@ -54,24 +46,11 @@ import { connectionLines, planAsset, planMonitor, readWorkbenchAsset, readWorkbe
 
 export const WORKBENCH_ENV = '/etc/project-aggregation.env';
 export const WORKBENCH_DATA = '/var/lib/project-aggregation';
-const PREFIX = /^[A-Z][A-Z0-9_]{1,40}$/;
-/** The workbench's own defaults (margin_balance.DEFAULT_MARGIN, adl_config.DEFAULT_ADL) for fields a record left out. */
-const MARGIN_DEFAULTS = { enabled: false, master_env_prefix: '', check_interval_seconds: 5, threshold: '10', min_transfer: '1', max_transfer: '1000',
-  buffer_ratio: '0.05', absolute_reserve_enabled: false, long_reserve: '0', short_reserve: '0', cooldown_seconds: 30 };
-const ADL_DEFAULTS = { enabled: true, batch_notional: '1000' };
 
 type Json = Record<string, unknown>;
 
 /** Workbench names go to a root terminal: control and format characters are dropped. */
 const printable = (text: string): string => text.replace(/[\p{Cc}\p{Cf}]/gu, '');
-
-export interface WorkbenchSource {
-  pairs: Json[];
-  accounts: Json[];
-  env: Record<string, string | undefined>;
-  /** Pair rows whose JSON did not parse; they cannot be imported. */
-  unreadablePairs?: number;
-}
 
 /** One workbench execution account of a venue this service trades oil on; `problem` says why it cannot come over. */
 export interface OilCandidate {
@@ -93,15 +72,9 @@ export interface WorkbenchJob { id: string; status: string; venues: string[] }
 export interface OilSource { hub: string; accounts: OilCandidate[]; rules: OilRule[]; unreadableRules: number; jobs: WorkbenchJob[]; unreadableJobs: number }
 /** What the plan did with one oil account; only the masked account id leaves this file. */
 export interface OilItem { venue: Venue; accountMode: string | null; accountId: string | null; blockedBy: string[]; status: 'added' | 'skipped'; detail: string }
-/** One workbench pair the plan looked at; `detail` is the reason it was skipped or the accounts it brings. */
-export interface ImportItem { id: string; status: 'added' | 'skipped'; detail: string }
 export interface ImportPlan {
   config: Json;
   secrets: Json;
-  /** "label：detail" lines for a terminal. */
-  added: string[];
-  skipped: string[];
-  items: ImportItem[];
   /** The oil accounts looked at (empty without options.oil). */
   oil: OilItem[];
   /** The options account looked at (null without options.options). */
@@ -128,155 +101,34 @@ export interface ImportPlan {
 }
 /** The workbench's Var token and this service's (or why that could not be looked at), for planImport. */
 export interface VariationalInput { source: MonitorVariationalSource; current: ServiceVariational | null; currentError: string | null }
-/** What the page shows for each workbench pair before anything is written: whether it could come over on its own. */
-export interface PreviewItem { id: string; name: string | null; marginEnabled: boolean; importable: boolean; detail: string }
+/** The workbench parts an import may bring over; each is absent when not asked for. */
+export interface ImportSources { oil?: OilSource; options?: OptionsSource; monitor?: MonitorSource; monitorAlerts?: MonitorAlertsSource; monitorVariational?: VariationalInput; monitorPaper?: PaperInput; asset?: AssetSource }
 
 const isRecord = (value: unknown): value is Json => value !== null && typeof value === 'object' && !Array.isArray(value);
-const tail = (address: string): string => `***${address.slice(-4)}`;
-
-/** The workbench's credentials for one environment prefix, or why there are none (never the values). */
-function credentialsFor(env: WorkbenchSource['env'], prefix: string): AsterCredentials | string {
-  const user = env[`${prefix}_USER`], signer = env[`${prefix}_SIGNER`], privateKey = env[`${prefix}_PRIVATE_KEY`];
-  if (!user || !signer || !privateKey) return `服务器环境里没有 ${prefix} 的完整凭据（${prefix}_USER / _SIGNER / _PRIVATE_KEY）`;
-  try { return parseAsterCredentials({ user, signer, privateKey }, prefix); } catch (error) { return error instanceof Error ? error.message : `${prefix} 凭据无效`; }
-}
-
-/**
- * The robot the workbench's ASTER module sends with: events go to the split event channel when configured, else the
- * legacy one; the scheduled summary has its own robot only in split mode (in legacy mode it shares the one robot, which
- * is what this service does without `feishuScheduled`).
- */
-function feishuOf(env: WorkbenchSource['env'], channel: 'EVENT' | 'SCHEDULED' = 'EVENT'): Json | null {
-  const split = ['EVENT', 'SCHEDULED'].some(name => env[`FEISHU_${name}_WEBHOOK_URL`] !== undefined || env[`FEISHU_${name}_SIGN_SECRET`] !== undefined);
-  if (!split && channel === 'SCHEDULED') return null;
-  const [hook, sign] = split ? [`FEISHU_${channel}_WEBHOOK_URL`, `FEISHU_${channel}_SIGN_SECRET`] : ['FEISHU_WEBHOOK_URL', 'FEISHU_SIGN_SECRET'];
-  const webhook = env[hook]?.trim(), secret = env[sign]?.trim();
-  return webhook ? { webhook, ...(secret ? { secret } : {}) } : null;
-}
 
 /**
  * Works out the files after the import. `existing` is the current config.json and secrets.json (raw JSON), or null on a
- * first setup. Throws when the result would not load: the caller then writes nothing.
+ * first setup. Throws when the existing files fail this service's checks: the caller then writes nothing. What the
+ * existing config.json has besides the parts brought over (a retired `pairs` block, budget.adlReserve) stays as it is.
  */
-export function planImport(source: WorkbenchSource, existing: { config: Json; secrets: Json } | null, options: { secretsFile: string; only?: readonly string[]; known?: ReadonlyMap<string, AsterCredentials>; requireMargin?: boolean; oil?: OilSource; options?: OptionsSource; monitor?: MonitorSource; monitorAlerts?: MonitorAlertsSource; monitorVariational?: VariationalInput; monitorPaper?: PaperInput; asset?: AssetSource; assetOwner?: string }): ImportPlan {
-  const config: Json = existing ? structuredClone(existing.config) : { secretsFile: options.secretsFile, pairs: [] };
+export function planImport(existing: { config: Json; secrets: Json } | null, options: ImportSources & { secretsFile: string; assetOwner?: string }): ImportPlan {
+  const config: Json = existing ? structuredClone(existing.config) : { secretsFile: options.secretsFile };
   const secrets: Json = existing ? structuredClone(existing.secrets) : { accounts: {} };
-  // A config of other modules only (oil, options, monitor, asset, or legacy removed ondo) has no pairs yet; those blocks and their keys are carried over untouched.
-  if (existing && config.pairs === undefined && (MODULE_KEYS.some(key => config[key] !== undefined) || config.ondo !== undefined)) config.pairs = [];
-  if (!Array.isArray(config.pairs)) throw new Error('现有 config.json 的 pairs 不是列表');
   if (!isRecord(secrets.accounts)) throw new Error('现有密钥文件的 accounts 不是对象');
-  const pairs = config.pairs as Json[], accounts = secrets.accounts as Record<string, Json>;
-  const added: string[] = [], skipped: string[] = [], items: ImportItem[] = [], notes: string[] = [];
+  const notes: string[] = [];
 
-  const byId = new Map(source.accounts.filter(isRecord).map(account => [account.id, account]));
-  const usedSubs = new Set(pairs.flatMap(pair => [pair.long, pair.short]));
-  const wanted = options.only ? new Set(options.only) : null;
-  const unreadable = source.unreadablePairs ?? 0;
-  if (wanted) for (const id of wanted) {
-    if (!source.pairs.some(pair => pair.id === id)) throw new Error(`工作台里没有配对 ${printable(id)}${unreadable ? `（另有 ${unreadable} 条配对记录无法解析，可能就是它）` : ''}`);
-  }
-  if (unreadable) notes.push(`工作台有 ${unreadable} 条配对记录无法解析，未导入`);
-
-  // The existing keys are checked once (every signer derived, about 20 ms a key); the per-candidate checks below and
-  // the wallet matching use these normalised entries.
-  // A caller planning many times (the page's preview, one pair at a time) passes them in, already checked.
+  // The existing keys are checked once (every signer derived, about 20 ms a key). The oil venues' keys are allowed in the
+  // key file only when config.json names oil accounts (an invalid oil block is the existing-config check's to report below).
   let known: Map<string, AsterCredentials>;
-  // The oil venues' keys are allowed in the key file only when config.json names oil accounts (an invalid oil block is the
-  // existing-config check's to report below).
   let oilVenues: Venue[] = [], hasOptions = false;
   try { const parsed = parseServiceConfig(config); oilVenues = parsed.oil?.accounts.map(account => account.venue) ?? []; hasOptions = parsed.options !== undefined; } catch { oilVenues = []; }
-  try { known = new Map(options.known ?? parseServiceSecrets(secrets, [], oilVenues, hasOptions).accounts); }
+  try { known = new Map(parseServiceSecrets(secrets, [], oilVenues, hasOptions).accounts); }
   catch (error) { throw new Error(`现有密钥文件未通过检查，先修好再导入：${error instanceof Error ? error.message : String(error)}`); }
   /** Throws when this service would not start on these files: its config checks, with the signers already in hand. */
-  const fits = (candidate: Json): void => {
-    const parsed = parseServiceConfig(candidate);
-    for (const name of parsed.pairs.flatMap(pair => [pair.main, pair.long, pair.short])) if (!known.has(name)) throw new Error(`缺少账户 ${name} 的密钥`);
-    assertDistinctSigners(parsed, { accounts: known, feishu: null });
-  };
-  // Every pair is checked against what is there already; a config the service rejects now is not extended.
+  const fits = (candidate: Json): void => { assertDistinctSigners(parseServiceConfig(candidate), { accounts: known }); };
+  // A config the service rejects now is not extended.
   if (existing) {
     try { fits(config); } catch (error) { throw new Error(`现有配置未通过检查，先修好再导入：${error instanceof Error ? error.message : String(error)}`); }
-  }
-
-  /** The account name for a wallet: the existing entry with that address, else the workbench prefix. */
-  const nameFor = (prefix: string, credentials: AsterCredentials): string | null => {
-    for (const [name, entry] of known) if (entry.user === credentials.user) return name;
-    return known.has(prefix) || accounts[prefix] !== undefined ? null : prefix;
-  };
-
-  for (const pair of source.pairs) {
-    const id = String(pair.id), label = printable(typeof pair.name === 'string' ? `${id}（${pair.name}）` : id);
-    const skip = (reason: string): void => { skipped.push(`${label}：${reason}`); items.push({ id, status: 'skipped', detail: reason }); };
-    const margin = { ...MARGIN_DEFAULTS, ...(isRecord(pair.margin) ? pair.margin : {}) };
-    if (wanted ? !wanted.has(id) : margin.enabled !== true) {
-      if (!wanted) skip('工作台未开启保证金平衡');
-      continue;
-    }
-    // The page imports only pairs the workbench balances: the service account asks for them, so it gets no other keys.
-    if (options.requireMargin && margin.enabled !== true) { skip('工作台未开启保证金平衡，页面只导入已开启的配对'); continue; }
-    if (pairs.some(item => item.id === id)) { skip(`已在本项目配置中，保留现有设置`); continue; }
-    const long = byId.get(pair.long_account_id), short = byId.get(pair.short_account_id);
-    if (!long || !short) { skip(`工作台里找不到它的子账户`); continue; }
-    if (long.mode !== 'live' || short.mode !== 'live') { skip(`子账户不是实盘模式`); continue; }
-    const master = margin.master_env_prefix, prefixes = [master, long.env_prefix, short.env_prefix];
-    if (typeof master !== 'string' || !PREFIX.test(master)) { skip(`没有配置主账户凭据前缀`); continue; }
-    if (!prefixes.every(prefix => typeof prefix === 'string' && PREFIX.test(prefix)) || new Set(prefixes).size !== 3) { skip(`主账户与两个子账户的凭据前缀须各不相同`); continue; }
-    const creds = prefixes.map(prefix => credentialsFor(source.env, prefix as string));
-    const missing = creds.find(item => typeof item === 'string');
-    if (missing !== undefined) { skip(`${missing}`); continue; }
-    const [mainCreds, longCreds, shortCreds] = creds as AsterCredentials[];
-    if (new Set([mainCreds!.user, longCreds!.user, shortCreds!.user]).size !== 3) { skip(`主账户与两个子账户的钱包地址须各不相同`); continue; }
-    if (mainCreds!.signer === longCreds!.signer || mainCreds!.signer === shortCreds!.signer) { skip(`主账户与子账户使用同一个 API 钱包，划转须为主账户单独配置`); continue; }
-    const names = prefixes.map((prefix, index) => nameFor(prefix as string, [mainCreds, longCreds, shortCreds][index]!));
-    if (names.some(name => name === null)) { skip(`现有密钥文件里已有同名账户但钱包地址不同`); continue; }
-    const [mainName, longName, shortName] = names as string[];
-    if (usedSubs.has(longName) || usedSubs.has(shortName)) { skip(`子账户已属于本项目的另一个配对`); continue; }
-
-    const reserves = margin.absolute_reserve_enabled === true;
-    const adlRaw = { ...ADL_DEFAULTS, ...(isRecord(pair.adl) ? pair.adl : {}) };
-    const transfer = {
-      threshold: String(margin.threshold), minTransfer: String(margin.min_transfer), maxTransfer: String(margin.max_transfer),
-      bufferRatio: String(margin.buffer_ratio), longReserve: reserves ? String(margin.long_reserve) : '0', shortReserve: reserves ? String(margin.short_reserve) : '0',
-      cooldownMs: Math.round(Number(margin.cooldown_seconds) * 1000), checkIntervalMs: Math.round(Number(margin.check_interval_seconds) * 1000),
-    };
-    const adl = { autoReduce: adlRaw.enabled === true, batchNotional: String(adlRaw.batch_notional) };
-    // One pair this service would not accept is skipped with its reason rather than failing the whole import.
-    try { parseTransferConfig(transfer); parseAdlConfig(adl); } catch (error) { skip(`设置无法沿用（${error instanceof Error ? error.message : '格式错误'}）`); continue; }
-
-    const entry = { id, main: mainName, long: longName, short: shortName, transfer, adl };
-    const fresh = ([[mainName, mainCreds], [longName, longCreds], [shortName, shortCreds]] as const).filter(([name]) => !known.has(name));
-    for (const [name, credentials] of fresh) known.set(name, credentials!);
-    // Limits over the whole file (the request budget, MAX_PAIRS, a main wallet that signs for another pair's
-    // sub-account) skip the pair that crosses them, so the rest still come over.
-    try { fits({ ...config, pairs: [...pairs, entry] }); }
-    catch (error) {
-      for (const [name] of fresh) known.delete(name);
-      const message = error instanceof Error ? error.message : '格式错误';
-      // Only a budget overrun is helped by bringing pairs over in batches (the existing file passed its checks above).
-      const hint = /请求权重/.test(message) ? '；可分批导入' : '';
-      skip(`加入后本服务不接受（${message}）${hint}`); continue;
-    }
-    for (const [name, credentials] of fresh) accounts[name] = { user: credentials!.user, signer: credentials!.signer, privateKey: credentials!.privateKey };
-    pairs.push(entry);
-    usedSubs.add(longName); usedSubs.add(shortName);
-    const detail = `主账户 ${mainName}（${tail(mainCreds!.user)}），多侧 ${longName}（${tail(longCreds!.user)}），空侧 ${shortName}（${tail(shortCreds!.user)}）`;
-    added.push(`${label}：${detail}`); items.push({ id, status: 'added', detail });
-  }
-
-  // The robot only comes along with a pair: with nothing imported the files are not written at all.
-  if (added.length > 0 && (secrets.feishu === undefined || secrets.feishu === null)) {
-    const feishu = feishuOf(source.env);
-    if (feishu) {
-      try { parseServiceSecrets({ accounts: {}, feishu }, []); secrets.feishu = feishu; notes.push('飞书机器人沿用工作台 ASTER 事件通知的机器人'); }
-      catch { notes.push('工作台的飞书机器人地址不是自定义机器人的 https 地址，未导入；需要告警时请在密钥文件里自行填写 feishu'); }
-    } else notes.push('工作台没有配置飞书机器人，告警只写日志');
-  }
-  if (added.length > 0 && (secrets.feishuScheduled === undefined || secrets.feishuScheduled === null)) {
-    const scheduled = feishuOf(source.env, 'SCHEDULED');
-    if (scheduled) {
-      try { parseServiceSecrets({ accounts: {}, feishuScheduled: scheduled }, []); secrets.feishuScheduled = scheduled; notes.push('定时运行摘要沿用工作台 ASTER 定时通知的机器人'); }
-      catch { notes.push('工作台的定时通知机器人地址不是自定义机器人的 https 地址，未导入；定时摘要改发告警机器人'); }
-    }
   }
 
   const oil = options.oil ? planOil(options.oil, config, secrets, fits, notes) : [];
@@ -288,20 +140,19 @@ export function planImport(source: WorkbenchSource, existing: { config: Json; se
   // Likewise the paper records: only to a config whose monitor runs the perpetual collector (planMonitor may have added it).
   const paper = options.monitorPaper ? planMonitorPaper(options.monitorPaper, config) : null;
   const asset = options.asset ? planAsset(options.asset, config, fits, options.assetOwner, notes) : null;
-  // Each added pair passed the checks with everything before it, and every key was derived once, so the result passes.
-  return { config, secrets, added, skipped, items, oil, options: optionsItem, monitor: monitorItem, asset: asset?.item ?? null, ledger: asset?.write ?? null, monitorAlerts: alerts?.item ?? null, alertWrite: alerts?.write ?? null, monitorVariational: variational?.item ?? null, variationalWrite: variational?.write ?? null,
+  // Each part passed the checks with everything before it, and every key was derived once, so the result passes.
+  return { config, secrets, oil, options: optionsItem, monitor: monitorItem, asset: asset?.item ?? null, ledger: asset?.write ?? null, monitorAlerts: alerts?.item ?? null, alertWrite: alerts?.write ?? null, monitorVariational: variational?.item ?? null, variationalWrite: variational?.write ?? null,
     monitorPaper: paper?.item ?? null, paperWrite: paper?.write ?? null,
     notes };
 }
 
 /**
  * Whether the plan leaves both files as they are (a ledger imported again with nothing else new): then they are not
- * rewritten and the service not restarted. The empty pairs list the plan adds to a modules-only config is no change.
+ * rewritten and the service not restarted.
  */
 export function filesUnchanged(plan: Pick<ImportPlan, 'config' | 'secrets'>, existing: { config: Json; secrets: Json } | null): boolean {
   if (!existing) return false;
-  const config = existing.config.pairs === undefined && Array.isArray(plan.config.pairs) && plan.config.pairs.length === 0 ? { ...existing.config, pairs: [] } : existing.config;
-  return JSON.stringify(plan.config) === JSON.stringify(config) && JSON.stringify(plan.secrets) === JSON.stringify(existing.secrets);
+  return JSON.stringify(plan.config) === JSON.stringify(existing.config) && JSON.stringify(plan.secrets) === JSON.stringify(existing.secrets);
 }
 
 const mask = (id: string | null): string | null => id === null ? null : `***${id.slice(-4)}`;
@@ -357,71 +208,27 @@ function planOil(source: OilSource, config: Json, secrets: Json, fits: (candidat
 }
 
 /**
- * Each workbench pair planned on its own against the existing files, so the page can show which pairs could come over
- * and why the others cannot. Pairs that only fit one at a time (the request budget) show up when the selection is
- * imported. Throws when the existing files fail their checks: nothing could be imported then.
+ * What the page shows before anything is written: the oil and options accounts, the monitor and the ledger, planned
+ * once against the existing files. Throws when the existing files fail their checks: nothing could be imported then.
  */
-export function previewImport(source: WorkbenchSource, existing: { config: Json; secrets: Json } | null, options: { secretsFile: string; oil?: OilSource; options?: OptionsSource; monitor?: MonitorSource; monitorAlerts?: MonitorAlertsSource; monitorVariational?: VariationalInput; monitorPaper?: PaperInput; asset?: AssetSource }): { items: PreviewItem[]; oil: OilItem[]; options: OptionsItem | null; monitor?: MonitorItem; monitorAlerts?: MonitorAlertsItem; monitorVariational?: MonitorVariationalItem; monitorPaper?: MonitorPaperItem; asset?: AssetItem; notes: string[] } {
-  // The oil and options accounts, the monitor and the ledger are planned once, with no pair: the page imports them
-  // together or on their own.
-  const base = planImport(source, existing, { secretsFile: options.secretsFile, only: [], requireMargin: true, ...(options.oil ? { oil: options.oil } : {}), ...(options.options ? { options: options.options } : {}),
-    ...(options.monitor ? { monitor: options.monitor } : {}), ...(options.monitorAlerts ? { monitorAlerts: options.monitorAlerts } : {}), ...(options.monitorVariational ? { monitorVariational: options.monitorVariational } : {}), ...(options.monitorPaper ? { monitorPaper: options.monitorPaper } : {}), ...(options.asset ? { asset: options.asset } : {}) });
-  const parsedBase = parseServiceConfig(base.config);
-  const known = new Map(parseServiceSecrets(base.secrets, [], parsedBase.oil?.accounts.map(account => account.venue) ?? [], parsedBase.options !== undefined).accounts);
-  const items = source.pairs.map((pair): PreviewItem => {
-    const id = String(pair.id);
-    const name = typeof pair.name === 'string' ? printable(pair.name).slice(0, 80) : null;
-    const marginEnabled = isRecord(pair.margin) && pair.margin.enabled === true;
-    let item: ImportItem | undefined;
-    try { item = planImport(source, existing, { secretsFile: options.secretsFile, only: [id], known, requireMargin: true }).items[0]; }
-    catch (error) { item = { id, status: 'skipped', detail: error instanceof Error ? error.message : String(error) }; }
-    return { id: printable(id).slice(0, 64), name, marginEnabled, importable: item?.status === 'added', detail: printable(item?.detail ?? '未能判断').slice(0, 300) };
-  });
-  return { items, oil: base.oil, options: base.options, ...(base.monitor ? { monitor: base.monitor } : {}), ...(base.monitorAlerts ? { monitorAlerts: base.monitorAlerts } : {}), ...(base.monitorVariational ? { monitorVariational: base.monitorVariational } : {}), ...(base.monitorPaper ? { monitorPaper: base.monitorPaper } : {}), ...(base.asset ? { asset: base.asset } : {}),
+export function previewImport(existing: { config: Json; secrets: Json } | null, options: ImportSources & { secretsFile: string }): { oil: OilItem[]; options: OptionsItem | null; monitor?: MonitorItem; monitorAlerts?: MonitorAlertsItem; monitorVariational?: MonitorVariationalItem; monitorPaper?: MonitorPaperItem; asset?: AssetItem; notes: string[] } {
+  const base = planImport(existing, options);
+  return { oil: base.oil, options: base.options, ...(base.monitor ? { monitor: base.monitor } : {}), ...(base.monitorAlerts ? { monitorAlerts: base.monitorAlerts } : {}), ...(base.monitorVariational ? { monitorVariational: base.monitorVariational } : {}), ...(base.monitorPaper ? { monitorPaper: base.monitorPaper } : {}), ...(base.asset ? { asset: base.asset } : {}),
     notes: base.notes };
 }
 
-/** Prints the raw data column of both tables; run with no environment, as the workbench data directory's owner when that matters. */
-const DUMP_ROWS = sourceWorkerImport + `import { DatabaseSync } from 'node:sqlite';
-try {
-  withDatabasePath(process.argv[2], process.argv[1], path => {
-    const db = new DatabaseSync(path, { readOnly: true });
-    try {
-      db.exec('PRAGMA busy_timeout = 5000');
-      const rows = table => db.prepare('SELECT data FROM ' + table + ' ORDER BY id').all().map(row => String(row.data));
-      process.stdout.write(JSON.stringify({ pairs: rows('pairs'), accounts: rows('accounts') }));
-    } finally { db.close(); }
-  });
-} catch (error) { process.stderr.write(String(error && error.message || error).split('\\n')[0]); process.exitCode = 1; }`;
-
-/** Reads the workbench's ASTER pairs and accounts without writing to its database. */
-export function readWorkbench(envFile: string, dataDir: string | undefined, options: { asterOptional?: boolean } = {}): WorkbenchSource & { database: string; data: string } {
+/** The workbench data directory as the workbench finds it: --workbench-data, else DATA_DIR of its environment file. */
+export function readWorkbench(envFile: string, dataDir: string | undefined): { data: string } {
   const shared = operatorEnv(envFile);
   const base = parseEnv(shared.text ?? '');
   const data = dataDir ?? base.DATA_DIR ?? WORKBENCH_DATA;
   if (!isAbsolute(data)) throw new Error(`工作台数据目录须为绝对路径：${data}`);
   if (dataDir === undefined && base.DATA_DIR !== undefined && shared.owner !== undefined && workbenchIdentity(data).uid !== shared.owner) throw new Error('工作台环境文件不能指定其他账户的数据目录');
-  const moduleEnv = join(data, 'modules', 'aster', '.env');
-  const env = { ...base, ...parseEnv(optionalSourceText(data, moduleEnv, 1024 * 1024) ?? '') };
-  const database = join(data, 'modules', 'aster', 'trading.sqlite3');
-  if (!sourceEntry(data, database)) {
-    // An oil, options, monitor or asset import does not need the ASTER module: a workbench that never ran it has no pairs to bring.
-    if (options.asterOptional && (sourceEntry(data, join(data, 'hub.sqlite')) || ['greeks', 'monitor', 'asset'].some(name => sourceEntry(data, join(data, 'modules', name))))) return { pairs: [], accounts: [], env, database, data };
-    throw new Error(`没有找到工作台的 ASTER 数据库 ${database}；工作台数据目录不在默认位置时用 --workbench-data 指定`);
+  // A directory with none of the workbench's files is most likely the wrong one.
+  if (!sourceEntry(data, join(data, 'hub.sqlite')) && !['greeks', 'monitor', 'asset', 'aster'].some(name => sourceEntry(data, join(data, 'modules', name)))) {
+    throw new Error(`没有在 ${data} 找到工作台数据（hub.sqlite 或 modules 下的模块目录）；工作台数据目录不在默认位置时用 --workbench-data 指定`);
   }
-  const identity = workbenchIdentity(data, dirname(database));
-  const read = spawnSync(process.execPath, ['--input-type=module', '-e', DUMP_ROWS, '--', database, data], {
-    cwd: '/', env: {}, encoding: 'utf8', timeout: 30_000, maxBuffer: 64 * 1024 * 1024, ...identity,
-  });
-  if (read.error || read.status !== 0) {
-    const reason = printable(read.error?.message ?? (read.stderr.trim() || `退出码 ${read.status ?? read.signal}`)).slice(0, 200);
-    const as = 'uid' in identity ? `（以工作台账户 uid ${identity.uid} 读取，不带附加组）` : '';
-    throw new Error(`读取工作台数据库 ${database} 失败${as}：${reason}`);
-  }
-  const dumped = JSON.parse(read.stdout) as { pairs: string[]; accounts: string[] };
-  const parse = (rows: string[]): unknown[] => rows.map(row => { try { return JSON.parse(row) as unknown; } catch { return null; } });
-  const pairs = parse(dumped.pairs);
-  return { pairs: pairs.filter(isRecord), accounts: parse(dumped.accounts).filter(isRecord), env, database, data, unreadablePairs: pairs.filter(item => !isRecord(item)).length };
+  return { data };
 }
 
 /**
@@ -689,7 +496,7 @@ export function variationalInput(source: MonitorVariationalSource, dataDir: stri
 
 async function main(): Promise<void> {
   const { values } = parseArgs({ options: {
-    config: { type: 'string' }, 'workbench-env': { type: 'string' }, 'workbench-data': { type: 'string' }, pairs: { type: 'string' }, oil: { type: 'boolean' }, options: { type: 'boolean' },
+    config: { type: 'string' }, 'workbench-env': { type: 'string' }, 'workbench-data': { type: 'string' }, oil: { type: 'boolean' }, options: { type: 'boolean' },
     monitor: { type: 'boolean' }, 'monitor-alerts': { type: 'boolean' }, 'monitor-variational': { type: 'boolean' }, 'monitor-settings': { type: 'boolean' }, 'monitor-paper': { type: 'boolean' }, asset: { type: 'boolean' }, 'asset-owner': { type: 'string' }, 'data-dir': { type: 'string' }, 'dry-run': { type: 'boolean' },
   } });
   // --monitor-alerts brings the monitor along: the tiers only run with it.
@@ -705,10 +512,10 @@ async function main(): Promise<void> {
   if (withVariational && (dataDir === undefined || !isAbsolute(dataDir))) throw new Error('--monitor-variational 需要 --data-dir <本服务数据目录的绝对路径>');
   if (withSettings && (!dataDir || !isAbsolute(dataDir))) throw new Error('--monitor-settings 需要 --data-dir 指定本服务数据目录');
   if (withPaper && (dataDir === undefined || !isAbsolute(dataDir))) throw new Error('--monitor-paper 需要 --data-dir <本服务数据目录的绝对路径>');
-  // --oil / --options / --monitor / --asset alone bring their part only; pairs come along when named.
-  const only = values.pairs ? values.pairs.split(',').map(item => item.trim()).filter(Boolean) : modules ? [] : undefined;
+  // The ASTER pairs no longer come over (docs/pair-removal.md): one of the modules has to be named.
+  if (!modules) throw new Error('请指定要导入的内容：--oil、--options、--monitor（或 --monitor-alerts、--monitor-variational、--monitor-paper、--monitor-settings）、--asset');
   const envFile = values['workbench-env'] ?? WORKBENCH_ENV;
-  const source = readWorkbench(envFile, values['workbench-data'], { asterOptional: modules && (only?.length ?? 0) === 0 });
+  const source = readWorkbench(envFile, values['workbench-data']);
   const oilSource = withOil ? readWorkbenchOil(source.data) : undefined;
   const optionsSource = withOptions ? await resolveOptionsAccount(readWorkbenchOptions(envFile, source.data)) : undefined;
   const monitorSource = withMonitor ? readWorkbenchMonitor(source.data) : undefined;
@@ -719,15 +526,12 @@ async function main(): Promise<void> {
   const assetSource = withAsset ? readWorkbenchAsset(source.data, dataDir!, assetOwner === undefined ? {} : { owner: assetOwner }) : undefined;
   const { configFile, secretsFile, existing } = readExisting(values.config ?? '');
 
-  const plan = planImport(source, existing, { secretsFile, ...(only ? { only } : {}), ...(oilSource ? { oil: oilSource } : {}), ...(optionsSource ? { options: optionsSource } : {}),
+  const plan = planImport(existing, { secretsFile, ...(oilSource ? { oil: oilSource } : {}), ...(optionsSource ? { options: optionsSource } : {}),
     ...(monitorSource ? { monitor: monitorSource } : {}), ...(alertsSource ? { monitorAlerts: alertsSource } : {}), ...(variationalSource ? { monitorVariational: variationalSource } : {}), ...(paperSource ? { monitorPaper: paperSource } : {}), ...(assetSource ? { asset: assetSource } : {}), ...(assetOwner === undefined ? {} : { assetOwner }) });
   const out = (line: string): void => { process.stdout.write(line + '\n'); };
-  if (!modules || (only?.length ?? 0) > 0) out(`工作台数据库：${source.database}（只读）`);
   if (oilSource) out(`工作台执行账户：${oilSource.hub}（只读）`);
   if (optionsSource) out(`工作台期权状态：${optionsSource.stateFile}（只读）`);
   if (assetSource) out(`工作台资产账本：${assetSource.ledger}（只读）`);
-  for (const line of plan.added) out(`导入配对 ${line}`);
-  for (const line of plan.skipped) out(`跳过 ${line}`);
   for (const item of plan.oil) out(item.status === 'added' ? `导入原油执行账户 ${item.detail}` : `跳过原油执行账户 ${VENUE_NAMES[item.venue]}${item.accountId ? ` ${item.accountId}` : ''}：${item.detail}`);
   if (plan.options) out(plan.options.status === 'added' ? `导入期权账户 ${plan.options.detail}` : `跳过期权账户${plan.options.accountId ? ` ${plan.options.accountId}` : ''}：${plan.options.detail}`);
   if (plan.monitor) out(plan.monitor.status === 'added' ? `启用行情监控 ${plan.monitor.detail}` : `跳过行情监控：${plan.monitor.detail}`);
@@ -748,9 +552,9 @@ async function main(): Promise<void> {
   const oilAdded = plan.oil.filter(item => item.status === 'added').length, optionsAdded = plan.options?.status === 'added';
   const monitorAdded = plan.monitor?.status === 'added', assetAdded = plan.asset?.status === 'added', alertsAdded = plan.monitorAlerts?.status === 'added', variationalAdded = plan.monitorVariational?.status === 'added';
   const paperAdded = plan.monitorPaper?.status === 'added';
-  if (plan.added.length === 0 && oilAdded === 0 && !optionsAdded && !monitorAdded && !assetAdded && !alertsAdded && !variationalAdded && !paperAdded && !settings?.preview.available) {
-    const what = only?.length || !modules ? '配对' : [withOil ? '原油执行账户' : '', withOptions ? '期权账户' : '', withMonitor ? `行情监控${[withAlerts ? '告警' : '', withVariational ? 'Var token' : '', withPaper ? '持仓记录' : ''].filter(Boolean).map(part => `与${part}`).join('')}` : '', withAsset ? '资产账本' : ''].filter(Boolean).join('或');
-    if (!existing) throw new Error(only?.length || !modules ? '工作台里没有可导入的配对（需开启保证金平衡、配好主账户凭据前缀且凭据齐全），未生成配置' : `工作台里没有可导入的${what}，未生成配置`);
+  if (oilAdded === 0 && !optionsAdded && !monitorAdded && !assetAdded && !alertsAdded && !variationalAdded && !paperAdded && !settings?.preview.available) {
+    const what = [withOil ? '原油执行账户' : '', withOptions ? '期权账户' : '', withMonitor ? `行情监控${[withAlerts ? '告警' : '', withVariational ? 'Var token' : '', withPaper ? '持仓记录' : ''].filter(Boolean).map(part => `与${part}`).join('')}` : '', withAsset ? '资产账本' : ''].filter(Boolean).join('或');
+    if (!existing) throw new Error(`工作台里没有可导入的${what}，未生成配置`);
     out(`没有新的${what}，配置未改动`);
     return;
   }
@@ -781,7 +585,7 @@ async function main(): Promise<void> {
   }
   // Keys first, so the config never names a key file that lacks its accounts.
   writeBoth(secretsFile, fileText(plan.secrets), configFile, fileText(plan.config));
-  const what = [plan.added.length ? '导入的配对登记为停用，在工作台删除该配对后到本项目页面启用' : '', oilAdded ? '原油执行账户已写入，服务启动后页面出现「原油」标签' : '', optionsAdded ? '期权账户已写入，服务启动后页面出现「期权」标签' : '',
+  const what = [oilAdded ? '原油执行账户已写入，服务启动后页面出现「原油」标签' : '', optionsAdded ? '期权账户已写入，服务启动后页面出现「期权」标签' : '',
     monitorAdded ? '行情监控已写入，服务启动后页面出现「行情监控」标签' : '', assetAdded && existing?.config.asset === undefined ? '资产账本已启用，服务启动后页面出现「资产」标签' : '',
     plan.monitorAlerts?.robot.changes ? '行情告警机器人已写入 secrets.json 的 feishuMonitor，服务重启后生效' : ''].filter(Boolean).join('；');
   out(`已写入 ${configFile} 与 ${secretsFile}；${what}`);

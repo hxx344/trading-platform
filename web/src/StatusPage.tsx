@@ -32,28 +32,14 @@ function Health({ health }: { health: ServiceStatus['health'] }) {
   </div>;
 }
 
-function Budget({ budget, idle, now }: { budget: NonNullable<ServiceStatus['budget']>; idle: ServiceStatus['idleWeight']; now: number }) {
+function Budget({ budget, now }: { budget: NonNullable<ServiceStatus['budget']>; now: number }) {
   const cooling = budget.coolingUntil !== null && budget.coolingUntil > now;
   return <div className="panel-body"><dl className="facts">
-    <dt>本服务用量</dt><dd>近一分钟 {budget.usedLastMinute} / {budget.limitPerMinute}（其中 {budget.adlReserve} 留给 ADL）</dd>
-    {idle ? <><dt>空闲用量估算</dt><dd className={idle.needed > idle.available ? 'err' : undefined}>每分钟约 {idle.needed} / 可用 {idle.available}{idle.needed > idle.available ? '（按设置页的检查间隔已超出，超出部分会被限速器拒绝）' : ''}</dd></> : null}
+    <dt>共享客户端用量</dt><dd>近一分钟 {budget.usedLastMinute} / {budget.limitPerMinute}</dd>
     <dt>出口 IP 本分钟</dt><dd>{budget.ipUsedThisMinute === null ? <span className="muted">本分钟尚无交易所报告</span> : <span className={budget.ipUsedThisMinute >= budget.ipCeiling ? 'err' : undefined}>{budget.ipUsedThisMinute}</span>}
-      <span className="muted">（交易所报告，含同一 IP 上其他程序；达到 {budget.ipCeiling} 时暂停普通请求，{budget.ipCeilingAdl} 时连 ADL 也暂停）</span></dd>
+      <span className="muted">（交易所报告，含同一 IP 上其他程序；达到 {budget.ipCeiling} 时暂停这个客户端的请求）</span></dd>
     <dt>冷却</dt><dd>{cooling ? <span className="err">冷却至 {stamp(budget.coolingUntil)}{budget.reason ? `：${budget.reason}` : ''}</span> : '无'}</dd>
   </dl></div>;
-}
-
-function Streams({ streams, now }: { streams: NonNullable<ServiceStatus['streams']>; now: number }) {
-  return streams.length ? <div className="table-wrap"><table className="data">
-    <thead><tr><th>账户</th><th>连接</th><th>最近消息</th><th>断开次数</th><th>最近错误</th></tr></thead>
-    <tbody>{streams.map((stream, index) => <tr key={index}>
-      <td className="mono">{stream.account}</td>
-      <td className={stream.connected ? 'ok' : 'err'}>{stream.connected ? '已连接' : '未连接'}{stream.since ? <span className="muted">（{ago(stream.since, now)}起）</span> : null}</td>
-      <td>{stream.lastMessageAt ? ago(stream.lastMessageAt, now) : <span className="muted">—</span>}</td>
-      <td className="num">{stream.disconnects}</td>
-      <td>{stream.lastError ? <>{stream.lastError}<br /><span className="muted">{stamp(stream.lastErrorAt)}</span></> : '—'}</td>
-    </tr>)}</tbody>
-  </table></div> : <TableEmpty>没有推送连接</TableEmpty>;
 }
 
 function Feishu({ feishu }: { feishu: NonNullable<ServiceStatus['feishu']> }) {
@@ -95,7 +81,7 @@ function Watch({ watch, now }: { watch: NonNullable<ServiceStatus['watch']>; now
   </dl></div>;
 }
 
-/** The service's own health: background loops, the database, the request budget, user streams and the alert outbox. */
+/** The service's own health: background loops, the database, the shared Aster request budget and the alert outbox. */
 export function StatusPage({ onExpired }: { onExpired: () => void }) {
   const { data, status, error } = useLiveResource<ServiceStatus>('/api/status', { intervalMs: REFRESH_MS, onExpired });
   const heading = <header className="wb-heading"><div><h1>运行状态</h1><p>服务健康、后台循环、请求权重与推送通知状态</p></div></header>;
@@ -104,18 +90,14 @@ export function StatusPage({ onExpired }: { onExpired: () => void }) {
   return <>
     {heading}
     {error ? <p className="status-line err">刷新失败：{error.message}（显示的是 {stamp(now)} 的结果）</p> : null}
-    <section className="panel">
+    <section className="panel" data-status-health>
       <div className="section-head"><h2>服务健康</h2></div>
       <Health health={data.health} />
     </section>
     {data.budget ? <section className="panel">
       <div className="section-head"><h2>ASTER 请求权重</h2></div>
-      <Budget budget={data.budget} idle={data.idleWeight} now={now} />
-    </section> : null}
-    {data.streams ? <section className="panel">
-      <div className="section-head"><h2>账户推送连接</h2></div>
-      <p className="panel-note">推送只用来更快拿到 ADL 证据；断开时 ADL 照常按定时读取的成交历史判断，只是慢一些。</p>
-      <Streams streams={data.streams} now={now} />
+      <p className="panel-note">主进程共享的 Aster 客户端（config.json 的 budget.limitPerMinute，默认每分钟 1200），现在只在 Aster 接针复用原油 Binance 身份时和接针崩溃后的清理中使用。接针工作线程（每分钟 1800）与原生跨所（每分钟 600）各用独立额度，不计在这里。</p>
+      <Budget budget={data.budget} now={now} />
     </section> : null}
     {data.feishu ? <section className="panel">
       <div className="section-head"><h2>飞书告警发件箱</h2></div>
@@ -123,15 +105,14 @@ export function StatusPage({ onExpired }: { onExpired: () => void }) {
     </section> : null}
     {data.summary ? <section className="panel">
       <div className="section-head"><h2>飞书定时运行摘要</h2></div>
-      <p className="panel-note">照工作台的「ASTER 运行摘要」卡片：合计浮盈亏、各配对两侧可用保证金与占用率、持仓、划转与 ADL 状态，需要处理的配对排在前面；配置了原油、期权时各加一段状态与任务数，没有配对时也照常发送。</p>
+      <p className="panel-note">「运行摘要」卡片只有模块段：配置了原油、期权时各一段，写模块状态、最近一次读取与未结束、待核对的任务数，不写金额；一个模块段也没有时不发送。</p>
       <Summary summary={data.summary} />
     </section> : null}
     {data.watch ? <section className="panel">
       <div className="section-head"><h2>副服务器巡检心跳</h2></div>
-      <p className="panel-note">每 30 秒向副服务器的 main-watch 推送一次签名心跳，带上本服务是否就绪；副服务器 90 秒收不到或收到“未就绪”时按它的阈值发飞书告警。推送失败不影响划转与 ADL。</p>
+      <p className="panel-note">每 30 秒向副服务器的 main-watch 推送一次签名心跳，带上本服务是否就绪；副服务器 90 秒收不到或收到“未就绪”时按它的阈值发飞书告警。推送失败不影响交易。</p>
       <Watch watch={data.watch} now={now} />
     </section> : null}
     <DependencyHistory onExpired={onExpired} />
-    {data.samples ? <p className={data.samples.available ? 'status-line' : 'status-line err'}>余额采样：{data.samples.available ? '正常（每分钟一次，保留 30 天）' : `不可用：${data.samples.error ?? '未知原因'}（不影响划转与 ADL）`}</p> : null}
   </>;
 }

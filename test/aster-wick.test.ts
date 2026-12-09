@@ -201,16 +201,16 @@ function makeFakeAsterApi(overrides: Partial<EngineAsterApi> = {}, now: () => nu
 
 // ---- 1. Config, Signer Isolation & L205 Reverse Guards ---------------------------------------------
 
-test('配置与账户隔离：拒绝复用划转账户与同 signer；支持 oil 复用与 dedicated 独立账户；block 模式不进入 disabledModules', () => {
+test('配置与账户隔离：拒绝复用已下线配对的账户与同 signer；支持 oil 复用与 dedicated 独立账户；block 模式不进入 disabledModules', () => {
   const base = {
     secretsFile: '/etc/tp/secrets.json',
     pairs: [{ id: 'xau', main: 'm1', long: 'l1', short: 's1' }],
     oil: { accounts: [{ venue: 'binance', accountId: '10008899', accountMode: 'portfolio-margin', credentialVersion: 1 }] },
   };
-  // Reject reusing transfer pair account
+  // Reject reusing an account of the retired pairs (config.json `pairs` kept for a rollback)
   assert.throws(
     () => parseServiceConfig({ ...base, asterWick: { asterAccount: 'l1' } }),
-    /不能与划转配对共用账户/,
+    /是已下线 ASTER 配对的账户/,
   );
   // Reject oil source without binance in oil.accounts
   assert.throws(
@@ -276,14 +276,11 @@ test('L205 双向隔离：oilSwitchBlockers 纳入 asterWick 忙碌；executor �
   const dir = tempDir();
   try {
     const store = openStore(join(dir, 'exec.sqlite'));
-    const { binance, bybit, aster, asterTrading } = createSimulatedVenues(Date.now);
+    const { binance, bybit } = createSimulatedVenues(Date.now);
     const busy = new Set<string>();
     const executor = createExecutor({
       store,
       connectors: [binance, bybit],
-      transfers: aster,
-      adl: asterTrading,
-      positions: asterTrading,
       nativeRules: createNativeRules,
       checkExternalNativeConflict(symbol, venues) {
         if (venues.includes('binance') && busy.has(symbol)) {
@@ -333,7 +330,7 @@ test('L205 双向隔离：oilSwitchBlockers 纳入 asterWick 忙碌；executor �
     e: 'ORDER_TRADE_UPDATE', T: 1700000001000,
     o: { s: 'ALGOUSDT', c: 'wk-c1-abcdef', S: 'BUY', ps: 'BOTH', p: '0.1980', q: '100', z: '50', l: '50', L: '0.1980', ap: '0.1980', X: 'PARTIALLY_FILLED', i: 999, T: 1700000000900 },
   };
-  assert.equal(orderStreamUpdate(rawWickEvent), null, '默认 unw- 监听器绝不接收 wk- 推送');
+  assert.equal(orderStreamUpdate(rawWickEvent, 'unw-'), null, '前缀不符的监听器绝不接收 wk- 推送');
   const parsed = orderStreamUpdate(rawWickEvent, 'wk-');
   assert.ok(parsed);
   assert.equal(parsed.clientOrderId, 'wk-c1-abcdef');

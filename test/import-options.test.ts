@@ -168,21 +168,21 @@ test('planOptions adds the account once and never overwrites', () => {
 
 test('planImport brings the options account into an empty or options-only config', () => {
   const options = ready(optionsCandidate(LIVE, state()));
-  const plan = planImport({ pairs: [], accounts: [], env: {} }, null, { secretsFile: '/x/secrets.json', only: [], options });
+  const plan = planImport(null, { secretsFile: '/x/secrets.json', options });
   assert.equal(plan.options?.status, 'added');
-  assert.deepEqual(plan.config.pairs, []);
+  assert.equal(plan.config.pairs, undefined);
   assert.equal((plan.config.options as { accountId: string }).accountId, UID);
   // An options-only config (no pairs key) reads as such, and its key is known, not stray.
   const existing = { config: { secretsFile: '/x/secrets.json', options: plan.config.options }, secrets: plan.secrets };
-  const again = planImport({ pairs: [], accounts: [], env: {} }, existing, { secretsFile: '/x/secrets.json', only: [], options });
+  const again = planImport(existing, { secretsFile: '/x/secrets.json', options });
   assert.equal(again.options?.detail, '已在本项目配置中，保留现有设置');
-  assert.deepEqual(again.config.pairs, []);
+  assert.equal(again.config.pairs, undefined);
 });
 
-test('the page request takes options alone or beside pairs and oil', () => {
-  assert.deepEqual(parseImportBody({ action: 'import', options: true }), { action: 'import', pairs: [], options: true });
+test('the page request takes options alone or beside oil', () => {
+  assert.deepEqual(parseImportBody({ action: 'import', options: true }), { action: 'import', options: true });
   assert.throws(() => parseImportBody({ action: 'import', options: false }), /options 只能是 true/);
-  assert.throws(() => parseImportBody({ action: 'preview', options: true }), /预览不选配对/);
+  assert.throws(() => parseImportBody({ action: 'preview', options: true }), /预览不选导入内容/);
   assert.equal(parseImportRequest({ id: '00000000-0000-4000-8000-000000000000', action: 'import', at: 1, options: true }).options, true);
 });
 

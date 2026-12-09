@@ -26,8 +26,7 @@ export interface AsterConnectorOptions {
 }
 
 /**
- * 执行器据此判断「未送达」：v3 的 nonce 只在交易所时钟前后 60 秒内受理，加上时钟偏差与排队的余量，与 ASTER 划转
- * （src/aster/transfer.ts 的 ASTER_REQUEST_VALIDITY_MS）一致。
+ * 执行器据此判断「未送达」：v3 的 nonce 只在交易所时钟前后 60 秒内受理，再加上时钟偏差与排队的余量。
  */
 export const ASTER_NATIVE_REQUEST_VALIDITY_MS = 120_000;
 /** 官方 v3 文档的 newClientOrderId 规则。 */
@@ -46,7 +45,7 @@ export function createAsterConnector(options: AsterConnectorOptions): VenueConne
   const now = options.now ?? Date.now, timeoutMs = options.timeoutMs ?? 8_000;
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 100 || timeoutMs > 15_000) throw new Error('Aster 连接器单次请求超时须在 100–15000 毫秒之间');
   const client = options.client ?? options.market?.client ?? new AsterClient({
-    budget: new RequestBudget({ limitPerMinute: ASTER_NATIVE_DEFAULT_LIMIT, adlReserve: 0, now }), ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}), timeoutMs,
+    budget: new RequestBudget({ limitPerMinute: ASTER_NATIVE_DEFAULT_LIMIT, now }), ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}), timeoutMs,
   });
   const market = options.market ?? createAsterMarket({ client, now });
 

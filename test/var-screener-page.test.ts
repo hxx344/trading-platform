@@ -216,7 +216,7 @@ test('关注名单提取上限 20 去重且跳过休市标的；筛选持久还�
 test('路由与侧栏：#/var-screener 在「市场与机会」快讯之后', () => {
   assert.deepEqual(parseRoute('#/var-screener'), { page: 'var-screener' });
   assert.deepEqual(breadcrumbOf({ page: 'var-screener' }), { workspace: '市场与机会', page: 'Var 标的筛选' });
-  const market = workspaceGroups(new Set(['monitor', 'news', 'var-screener', 'pairs'])).find(g => g.id === 'market');
+  const market = workspaceGroups(new Set(['monitor', 'news', 'var-screener', 'status'] as const)).find(g => g.id === 'market');
   assert.deepEqual(market?.entries, ['monitor', 'news', 'var-screener']);
 });
 

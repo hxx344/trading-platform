@@ -8,15 +8,13 @@ import { alertsAvailable, assetAvailable, confirmText, defaultAssetOwner, import
 // The workbench import: the page leaves a request, a root helper on the host answers it (and restarts this service
 // for an import); the wait for its answer is in import-request.ts.
 
-interface PreviewItem { id: string; name?: string; marginEnabled: boolean; importable: boolean; detail: string }
-interface ImportedItem { id: string; status: string; detail: string }
 /** A workbench Binance/Bybit/OKX execution account for the oil module; the id comes masked. */
 interface OilItem { venue: string; accountMode: string | null; accountId: string | null; blockedBy: string[]; status: 'added' | 'skipped'; detail: string }
 /** The workbench Greeks module's Bybit account for the options module; the UID comes masked. */
 interface OptionsItem { accountId: string | null; status: 'added' | 'skipped'; detail: string }
 interface ImportResult {
   id: string | null; action: 'preview' | 'import' | null; at: number; phase?: string; message: string;
-  preview?: PreviewItem[]; imported?: ImportedItem[]; oil?: OilItem[]; oilError?: string; options?: OptionsItem; optionsError?: string;
+  oil?: OilItem[]; oilError?: string; options?: OptionsItem; optionsError?: string;
   monitor?: MonitorItem; monitorAlerts?: MonitorAlertsItem; monitorAlertsError?: string; monitorVariational?: MonitorVariationalItem; monitorVariationalError?: string; monitorSettings?: { available: boolean; details: string[] }; monitorPaper?: MonitorPaperItem; monitorPaperError?: string; asset?: AssetItem; assetError?: string; notes?: string[]; database?: string;
 }
 const VENUE: Record<string, string> = { binance: 'Binance', bybit: 'Bybit', okx: 'OKX' };
@@ -120,7 +118,7 @@ type Message = { tone: 'ok' | 'err' | 'muted'; text: string } | null;
 /** The module choices of the preview (live accounts and modules are never ticked by default). */
 interface ModulePicks { oil: boolean; options: boolean; monitor: boolean; monitorAlerts: boolean; monitorVariational: boolean; monitorSettings: boolean; monitorPaper: boolean; asset: boolean; assetOwner: string | null }
 
-function Results({ result, picked, setPicked, picks, setPicks, onRun, busy }: { result: ImportResult; picked: Set<string>; setPicked: (value: Set<string>) => void; picks: ModulePicks; setPicks: (value: ModulePicks) => void; onRun: () => void; busy: boolean }) {
+function Results({ result, picks, setPicks, onRun, busy }: { result: ImportResult; picks: ModulePicks; setPicks: (value: ModulePicks) => void; onRun: () => void; busy: boolean }) {
   const notes = (result.notes || []).map((note, index) => <p key={index} className="muted">{note}</p>);
   const oilError = result.oilError ? <p className="err">原油执行账户无法读取：{result.oilError}</p> : null;
   const optionsError = result.optionsError ? <p className="err">期权账户无法读取：{result.optionsError}</p> : null;
@@ -129,7 +127,7 @@ function Results({ result, picked, setPicked, picks, setPicks, onRun, busy }: { 
   const variationalError = result.monitorVariationalError ? <p className="err">Var token 无法读取：{result.monitorVariationalError}</p> : null;
   const paperError = result.monitorPaperError ? <p className="err">持仓记录无法读取：{result.monitorPaperError}</p> : null;
   if (result.action === 'preview') {
-    const rows = result.preview || [], oil = result.oil || [], options = result.options ?? null, monitor = result.monitor ?? null, asset = result.asset ?? null;
+    const oil = result.oil || [], options = result.options ?? null, monitor = result.monitor ?? null, asset = result.asset ?? null;
     const oilImportable = oil.some(item => item.status === 'added'), optionsImportable = options?.status === 'added';
     const oilPicked = picks.oil, optionsPicked = picks.options;
     const setOilPicked = (value: boolean) => setPicks({ ...picks, oil: value }), setOptionsPicked = (value: boolean) => setPicks({ ...picks, options: value });
@@ -141,46 +139,31 @@ function Results({ result, picked, setPicked, picks, setPicks, onRun, busy }: { 
     const monitorRestart = Boolean(monitor && monitorAvailable(monitor));
     const monitorNeed = monitor ? (monitorAvailable(monitor) ? (monitor.enabled ? '须同时勾选补全行情监控' : '须同时勾选启用行情监控') : monitor.enabled ? '行情监控已启用' : '须先在本服务启用行情监控') : '';
     return <>
-      {rows.length ? <>
-        <div className="table-wrap"><table className="data">
-          <thead><tr><th></th><th>工作台配对</th><th>工作台保证金平衡</th><th>说明</th></tr></thead>
-          <tbody>{rows.map(item => <tr key={item.id}>
-            <td><input type="checkbox" data-import-pick={item.id} disabled={!item.importable} checked={picked.has(item.id)} onChange={event => {
-              const next = new Set(picked);
-              if (event.target.checked) next.add(item.id); else next.delete(item.id);
-              setPicked(next);
-            }} /></td>
-            <td>{item.id}{item.name ? <><br /><span className="muted">{item.name}</span></> : null}</td>
-            <td>{item.marginEnabled ? '已开启' : '未开启'}</td>
-            <td className={item.importable ? 'ok' : 'muted'}>{item.importable ? '可导入：' : '不能导入：'}{item.detail}</td>
-          </tr>)}</tbody>
-        </table></div>
-      </> : null}
       {oil.length ? <>
         <OilRows items={oil} preview />
-        <label className="pair-pick"><input type="checkbox" id="importOilPick" disabled={!oilImportable} checked={oilPicked && oilImportable} onChange={event => setOilPicked(event.target.checked)} />导入原油执行账户（可导入的交易所一起导入，本项目已配置的交易所保留现有设置）</label>
+        <label className="import-pick"><input type="checkbox" id="importOilPick" disabled={!oilImportable} checked={oilPicked && oilImportable} onChange={event => setOilPicked(event.target.checked)} />导入原油执行账户（可导入的交易所一起导入，本项目已配置的交易所保留现有设置）</label>
       </> : null}
       {oilError}
       {options ? <>
         <OptionsRow item={options} preview />
-        <label className="pair-pick"><input type="checkbox" id="importOptionsPick" disabled={!optionsImportable} checked={optionsPicked && optionsImportable} onChange={event => setOptionsPicked(event.target.checked)} />导入期权账户（工作台期权模块的 Bybit 密钥与风险上限；本项目已配置期权时保留现有设置）</label>
+        <label className="import-pick"><input type="checkbox" id="importOptionsPick" disabled={!optionsImportable} checked={optionsPicked && optionsImportable} onChange={event => setOptionsPicked(event.target.checked)} />导入期权账户（工作台期权模块的 Bybit 密钥与风险上限；本项目已配置期权时保留现有设置）</label>
       </> : null}
       {optionsError}
       {monitor ? <>
         <MonitorRow item={monitor} preview />
-        <label className="pair-pick"><input type="checkbox" id="importMonitorPick" disabled={!monitorImportable} checked={picks.monitor && monitorImportable} onChange={event => setPicks({ ...picks, monitor: event.target.checked, ...(event.target.checked ? {} : { monitorAlerts: false, monitorVariational: false, monitorSettings: false, monitorPaper: false }) })} />启用行情监控（合约价差、Anthropic、原油、金油比和海力士使用公开行情；已有设置保留）</label>
-        {result.monitorSettings && <label className="pair-pick"><input type="checkbox" id="importPerpetualSettings" disabled={!result.monitorSettings.available || (monitorImportable && !picks.monitor)} checked={picks.monitorSettings && result.monitorSettings.available && (!monitorImportable || picks.monitor)} onChange={event => setPicks({ ...picks, monitorSettings: event.target.checked })} />同时导入合约价差的机会提醒（{result.monitorSettings.details.join('；')}）</label>}
+        <label className="import-pick"><input type="checkbox" id="importMonitorPick" disabled={!monitorImportable} checked={picks.monitor && monitorImportable} onChange={event => setPicks({ ...picks, monitor: event.target.checked, ...(event.target.checked ? {} : { monitorAlerts: false, monitorVariational: false, monitorSettings: false, monitorPaper: false }) })} />启用行情监控（合约价差、Anthropic、原油、金油比和海力士使用公开行情；已有设置保留）</label>
+        {result.monitorSettings && <label className="import-pick"><input type="checkbox" id="importPerpetualSettings" disabled={!result.monitorSettings.available || (monitorImportable && !picks.monitor)} checked={picks.monitorSettings && result.monitorSettings.available && (!monitorImportable || picks.monitor)} onChange={event => setPicks({ ...picks, monitorSettings: event.target.checked })} />同时导入合约价差的机会提醒（{result.monitorSettings.details.join('；')}）</label>}
         {alerts ? <>
           <AlertsRows item={alerts} preview />
-          <label className="pair-pick"><input type="checkbox" id="importAlertsPick" disabled={!alertsImportable} checked={picks.monitorAlerts && alertsImportable} onChange={event => setPicks({ ...picks, monitorAlerts: event.target.checked })} />同时导入告警档位与机器人（替换本服务现有的原油 / 海力士档位；{monitorNeed}）</label>
+          <label className="import-pick"><input type="checkbox" id="importAlertsPick" disabled={!alertsImportable} checked={picks.monitorAlerts && alertsImportable} onChange={event => setPicks({ ...picks, monitorAlerts: event.target.checked })} />同时导入告警档位与机器人（替换本服务现有的原油 / 海力士档位；{monitorNeed}）</label>
         </> : null}
         {variational ? <>
           <VariationalRow item={variational} preview />
-          <label className="pair-pick"><input type="checkbox" id="importVariationalPick" disabled={!variationalImportable} checked={picks.monitorVariational && variationalImportable} onChange={event => setPicks({ ...picks, monitorVariational: event.target.checked })} />同时导入 Var token（原油对比表 Variational 行的认证行情；本服务的 token 到期不早于工作台的时保留本服务的，{monitorRestart ? '随行情监控一起重启后生效' : '不重启服务'}；{monitorNeed}）</label>
+          <label className="import-pick"><input type="checkbox" id="importVariationalPick" disabled={!variationalImportable} checked={picks.monitorVariational && variationalImportable} onChange={event => setPicks({ ...picks, monitorVariational: event.target.checked })} />同时导入 Var token（原油对比表 Variational 行的认证行情；本服务的 token 到期不早于工作台的时保留本服务的，{monitorRestart ? '随行情监控一起重启后生效' : '不重启服务'}；{monitorNeed}）</label>
         </> : null}
         {paper ? <>
           <PaperRow item={paper} preview />
-          <label className="pair-pick"><input type="checkbox" id="importPaperPick" disabled={!paperImportable} checked={picks.monitorPaper && paperImportable} onChange={event => setPicks({ ...picks, monitorPaper: event.target.checked })} />同时导入持仓记录（合约价差的模拟与手工持仓；本服务已有的记录保留，{monitorRestart ? '随行情监控一起重启后载入' : '行情监控下一次检查时载入，不重启服务'}；{monitorNeed}）</label>
+          <label className="import-pick"><input type="checkbox" id="importPaperPick" disabled={!paperImportable} checked={picks.monitorPaper && paperImportable} onChange={event => setPicks({ ...picks, monitorPaper: event.target.checked })} />同时导入持仓记录（合约价差的模拟与手工持仓；本服务已有的记录保留，{monitorRestart ? '随行情监控一起重启后载入' : '行情监控下一次检查时载入，不重启服务'}；{monitorNeed}）</label>
         </> : null}
       </> : null}
       {alertsError}
@@ -188,20 +171,15 @@ function Results({ result, picked, setPicked, picks, setPicks, onRun, busy }: { 
       {paperError}
       {asset ? <>
         <AssetRows item={asset} preview owner={picks.assetOwner} setOwner={owner => setPicks({ ...picks, assetOwner: owner, asset: true })} />
-        <label className="pair-pick"><input type="checkbox" id="importAssetPick" disabled={!assetImportable} checked={picks.asset && assetImportable} onChange={event => setPicks({ ...picks, asset: event.target.checked })} />导入资产账本（所选用户的账本整体替换本项目现有账本；本项目已启用资产账本时只重新导入、不重启服务）</label>
+        <label className="import-pick"><input type="checkbox" id="importAssetPick" disabled={!assetImportable} checked={picks.asset && assetImportable} onChange={event => setPicks({ ...picks, asset: event.target.checked })} />导入资产账本（所选用户的账本整体替换本项目现有账本；本项目已启用资产账本时只重新导入、不重启服务）</label>
       </> : null}
       {assetError}
-      {rows.length || oil.length || options || monitor || asset ? <p><button type="button" id="importRunBtn" className="button primary" disabled={busy} onClick={onRun}>{restarts(choicesOf(result, picked, picks), asset?.enabled ?? false) ? '导入所选并重启服务' : '导入所选'}</button></p> : null}
+      {oil.length || options || monitor || asset ? <p><button type="button" id="importRunBtn" className="button primary" disabled={busy} onClick={onRun}>{restarts(choicesOf(result, picks), asset?.enabled ?? false) ? '导入所选并重启服务' : '导入所选'}</button></p> : null}
       {notes}
       {result.database ? <p className="muted">读取自 {result.database}（只读）</p> : null}
     </>;
   }
-  const rows = result.imported || [];
   return <>
-    {rows.length ? <div className="table-wrap"><table className="data">
-      <thead><tr><th>配对</th><th>结果</th></tr></thead>
-      <tbody>{rows.map(item => <tr key={item.id}><td>{item.id}</td><td className={item.status === 'added' ? 'ok' : 'err'}>{item.status === 'added' ? '已导入：' : '未导入：'}{item.detail}</td></tr>)}</tbody>
-    </table></div> : null}
     {result.oil?.length ? <OilRows items={result.oil} preview={false} /> : null}
     {oilError}
     {result.options ? <OptionsRow item={result.options} preview={false} /> : null}
@@ -220,8 +198,7 @@ function Results({ result, picked, setPicked, picks, setPicks, onRun, busy }: { 
 }
 
 /** What would be sent: the ticked parts the preview said can come over. */
-function choicesOf(result: ImportResult | null, picked: Set<string>, picks: ModulePicks): ImportChoices {
-  const pairs = (result?.preview || []).filter(item => item.importable && picked.has(item.id)).map(item => item.id);
+function choicesOf(result: ImportResult | null, picks: ModulePicks): ImportChoices {
   const oil = picks.oil ? (result?.oil || []).filter(item => item.status === 'added').map(item => `${VENUE[item.venue] ?? item.venue} ${item.accountId ?? ''}`) : [];
   const options = picks.options && result?.options?.status === 'added' ? `Bybit ${result.options.accountId ?? ''}` : null;
   const owner = picks.asset && result?.asset?.owners.some(item => item.importable && item.owner === picks.assetOwner) ? picks.assetOwner : null;
@@ -232,7 +209,7 @@ function choicesOf(result: ImportResult | null, picked: Set<string>, picks: Modu
   const monitorVariational = picks.monitorVariational && variational && variationalAvailable(variational, result?.monitor, picks.monitor) ? { replaces: variational.replaces } : null;
   const paper = result?.monitorPaper;
   const monitorPaper = picks.monitorPaper && paper && paperAvailable(paper, result?.monitor, picks.monitor) ? { added: paper.added } : null;
-  return { pairs, oil, options, monitor: picks.monitor && monitorAvailable(result?.monitor), monitorAlerts, monitorVariational, monitorPaper, monitorSettings: picks.monitorSettings && result?.monitorSettings?.available === true && (!monitorAvailable(result.monitor) || picks.monitor), assetOwner: owner };
+  return { oil, options, monitor: picks.monitor && monitorAvailable(result?.monitor), monitorAlerts, monitorVariational, monitorPaper, monitorSettings: picks.monitorSettings && result?.monitorSettings?.available === true && (!monitorAvailable(result.monitor) || picks.monitor), assetOwner: owner };
 }
 const NO_PICKS: ModulePicks = { oil: false, options: false, monitor: false, monitorAlerts: false, monitorVariational: false, monitorSettings: false, monitorPaper: false, asset: false, assetOwner: null };
 
@@ -244,7 +221,6 @@ export function ImportPanel({ onImported }: { onImported: () => void }) {
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<Message>(null);
   const [result, setResult] = useState<ImportResult | null>(null);
-  const [picked, setPicked] = useState<Set<string>>(new Set());
   // Live trading accounts and the modules: never ticked by default.
   const [picks, setPicks] = useState<ModulePicks>(NO_PICKS);
   const waiting = useRef(false);
@@ -257,8 +233,7 @@ export function ImportPanel({ onImported }: { onImported: () => void }) {
 
   const show = (next: ImportResult) => {
     setResult(next);
-    // Like the earlier page: the pairs with margin balance on are picked by default.
-    if (next.action === 'preview') { setPicked(new Set((next.preview || []).filter(item => item.importable && item.marginEnabled).map(item => item.id))); setPicks({ ...NO_PICKS, assetOwner: defaultAssetOwner(next.asset) }); }
+    if (next.action === 'preview') setPicks({ ...NO_PICKS, assetOwner: defaultAssetOwner(next.asset) });
   };
 
   async function request(body: { action: 'preview' } | ImportBody, text: string): Promise<void> {
@@ -283,8 +258,8 @@ export function ImportPanel({ onImported }: { onImported: () => void }) {
   const run = async () => {
     if (waiting.current) return;
     if (picks.asset && assetAvailable(result?.asset) && picks.assetOwner === null) { void dialog.alert('请先在资产账本表里选择要导入的工作台用户', { tone: 'warning' }); return; }
-    const choices = choicesOf(result, picked, picks), body = importBody(choices);
-    if (!body) { void dialog.alert('请先勾选要导入的配对、原油执行账户、期权账户、行情监控或资产账本', { tone: 'warning' }); return; }
+    const choices = choicesOf(result, picks), body = importBody(choices);
+    if (!body) { void dialog.alert('请先勾选要导入的原油执行账户、期权账户、行情监控或资产账本', { tone: 'warning' }); return; }
     if (!await dialog.confirm(confirmText(choices, result?.asset?.enabled ?? false), { title: '确认从工作台导入', confirmLabel: '确认导入' })) return;
     if (!dialog.isAlive() || !mounted.current || waiting.current) return;
     void request(body, '正在导入');
@@ -294,12 +269,12 @@ export function ImportPanel({ onImported }: { onImported: () => void }) {
   return <section className="panel" id="importBox">
     <div className="section-head"><h2>从工作台导入</h2></div>
     <div className="panel-body">
-      <p className="muted">读取本机旧工作台的保证金平衡配对：划转设置、ADL 设置、主账户与子账户凭据、飞书机器人，写入本服务配置后自动重启本服务（约半分钟，期间已启用配对的划转与 ADL 暂停）。导入的配对登记为停用：先在旧工作台删除该配对，再到「配对组」点「启用配对」。也可勾选导入工作台的原油执行账户（Binance / Bybit）；工作台有实盘启用的原油自动规则时，先在工作台停用。期权账户（工作台期权模块的 Bybit 密钥与风险上限）须先在工作台关闭自动开仓、处理完订单 / 任务 / RFQ 并平掉跟踪中的策略。行情监控（Anthropic 价差，只读公开行情，不需要密钥）与资产账本（工作台某个用户的只读账本，整体替换本项目现有账本）也在这里启用，不用手改配置；只重新导入资产账本时不重启服务。</p>
+      <p className="muted">读取本机旧工作台，勾选要导入的部分，写入本服务配置后自动重启本服务（约半分钟）。原油执行账户（Binance / Bybit）：工作台有实盘启用的原油自动规则时，先在工作台停用。期权账户（工作台期权模块的 Bybit 密钥与风险上限）须先在工作台关闭自动开仓、处理完订单 / 任务 / RFQ 并平掉跟踪中的策略。行情监控（Anthropic 价差，只读公开行情，不需要密钥）与资产账本（工作台某个用户的只读账本，整体替换本项目现有账本）也在这里启用，不用手改配置；只重新导入资产账本时不重启服务。</p>
       <div className="toolbar">
         <button type="button" id="importPreviewBtn" className="button secondary" disabled={busy} onClick={() => void request({ action: 'preview' }, '正在读取工作台')}>读取工作台</button>
         {message ? <span className={message.tone} role="status">{message.text}</span> : null}
       </div>
-      {result ? <Results result={result} picked={picked} setPicked={setPicked} picks={picks} setPicks={setPicks} onRun={() => void run()} busy={busy} /> : null}
+      {result ? <Results result={result} picks={picks} setPicks={setPicks} onRun={() => void run()} busy={busy} /> : null}
     </div>
   </section>;
 }

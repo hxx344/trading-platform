@@ -38,7 +38,6 @@ export interface DailyReportWiringInput {
   status: () => unknown;
   problemLogs?: () => unknown;
   dependencyHistory?: () => unknown;
-  aster?: () => unknown;
   oilState?: () => unknown;
   oilPnl?: () => unknown;
   oilRules?: () => unknown;
@@ -81,90 +80,6 @@ export interface DailyReportWiringInput {
 function safeCall<T>(fn: (() => T) | undefined): T | null {
   if (!fn) return null;
   try { return fn(); } catch { return null; }
-}
-
-const TRANSFER_FAILED_STATES = new Set(['rejected', 'not-sent', 'expired-not-executed', 'expired-unverified']);
-
-function projectAster(raw: unknown): Record<string, unknown> | null {
-  if (!isObj(raw)) return null;
-  const pairsRaw = Array.isArray(raw.pairs) ? raw.pairs.filter(isObj) : [];
-  if (!pairsRaw.length) return null;
-  const pairs = pairsRaw.slice(0, 16).map(pair => {
-    // transferView (src/transfer.ts:696-703): state, sourceSide, destinationSide, asset, amount, basis, note, labelNote
-    const current = isObj(pair.current) ? pair.current : null;
-    // UnwindStateView (src/aster/unwind.ts:175-186): available, error, hasOpenAdl, activeTask, activeOrders, candidates
-    const unwind = isObj(pair.unwind) ? pair.unwind : null;
-    const activeTask = unwind && isObj(unwind.activeTask) ? unwind.activeTask : null;
-    return {
-      id: strOrNull(pair.id),
-      enabled: boolOrNull(pair.enabled),
-      blocked: cleanText(pair.blocked) ?? boolOrNull(pair.blocked),
-      current: current ? {
-        state: strOrNull(current.state),
-        sourceSide: strOrNull(current.sourceSide),
-        destinationSide: strOrNull(current.destinationSide),
-        asset: strOrNull(current.asset),
-        amount: numOrNull(current.amount),
-        basis: strOrNull(current.basis),
-        note: cleanText(current.labelNote) ?? cleanText(current.note),
-      } : null,
-      unwind: unwind ? {
-        available: boolOrNull(unwind.available),
-        error: cleanText(unwind.error),
-        hasOpenAdl: boolOrNull(unwind.hasOpenAdl),
-        activeOrderCount: Array.isArray(unwind.activeOrders) ? unwind.activeOrders.length : 0,
-        activeTask: activeTask ? {
-          symbol: strOrNull(activeTask.symbol),
-          status: strOrNull(activeTask.status),
-          netFilledGap: strOrNull(activeTask.netFilledGap),
-          realizedSpread: strOrNull(activeTask.realizedSpread),
-          reason: cleanText(activeTask.reason),
-          consecutiveGtxMisses: numOrNull(activeTask.consecutiveGtxMisses),
-        } : null,
-      } : null,
-    };
-  });
-  // executor.adlPairs() (src/adl.ts:1077-1082): { pairId, incident: open ? incidentView(open) : null, candidates }
-  const adlRaw = Array.isArray(raw.adl) ? raw.adl.filter(isObj) : [];
-  const adlActive = adlRaw.filter(item => isObj(item.incident));
-  // TransferState (src/transfer.ts:24): 'confirmed' is success; 'rejected'|'not-sent'|'expired-*' failed/unverified; others in-flight
-  const transfersRaw = Array.isArray(raw.recentTransfers) ? raw.recentTransfers.filter(isObj) : [];
-  let transferOk = 0;
-  let transferFailed = 0;
-  let transferPending = 0;
-  for (const t of transfersRaw) {
-    const st = String(t.state ?? '').toLowerCase();
-    if (st === 'confirmed') transferOk += 1;
-    else if (TRANSFER_FAILED_STATES.has(st)) transferFailed += 1;
-    else transferPending += 1;
-  }
-  return {
-    pairTotal: pairsRaw.length,
-    enabledCount: pairsRaw.filter(p => p.enabled === true).length,
-    blockedCount: pairsRaw.filter(p => Boolean(p.blocked)).length,
-    pairs,
-    adl: {
-      pairCount: adlRaw.length,
-      activeCount: adlActive.length,
-      active: adlActive.slice(0, 8).map(item => {
-        const inc = item.incident as Json;
-        return {
-          pairId: strOrNull(item.pairId),
-          status: strOrNull(inc.status),
-          reason: cleanText(inc.reason),
-          haltReason: cleanText(inc.haltReason),
-          symbols: Array.isArray(inc.symbols) ? inc.symbols.filter((s): s is string => typeof s === 'string').slice(0, 8) : [],
-          totalBatches: numOrNull(inc.totalBatches),
-        };
-      }),
-    },
-    recentTransfers: {
-      total: transfersRaw.length,
-      confirmed: transferOk,
-      failedOrExpired: transferFailed,
-      pending: transferPending,
-    },
-  };
 }
 
 function summarizeJobs(rawJobs: unknown): Record<string, unknown> {
@@ -709,11 +624,6 @@ export function buildDailyReportCollectors(input: DailyReportWiringInput): Daily
       dailyChanges: () => asset.dailyChanges(),
       positions: signal => asset.positions({ wait: true, waitMs: 4_500, signal }),
     };
-  }
-
-  if (input.aster) {
-    const readAster = input.aster;
-    collectors.aster = () => projectAster(safeCall(readAster));
   }
 
   if (input.oilState || input.hynixState || input.goldoilState || input.nativeState) {

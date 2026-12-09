@@ -8,7 +8,8 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { AddressInfo } from 'node:net';
 import { HISTORY_MAX_EVENTS, HISTORY_MAX_NOTICES, HISTORY_RETENTION_MS, historyOpenError, openDependencyHistory, type Delivery, type IncidentRecorder } from '../src/service/dependency-history.ts';
-import { PROCESS_DOWN_AFTER_MS, STARTUP_GRACE_MS, STREAM_DOWN_AFTER_MS, createHealthWatch, type StreamRow } from '../src/service/health-watch.ts';
+import { FEED_DOWN_AFTER_MS, PROCESS_DOWN_AFTER_MS, STARTUP_GRACE_MS, createHealthWatch } from '../src/service/health-watch.ts';
+import type { PerpetualStatusView } from '../src/monitor/perpetual.ts';
 import { createExecutorServer } from './executor-http-fixture.ts';
 import { createReadTokens, readTokenAllows, READ_SCOPES } from '../src/read-token.ts';
 import { LoginThrottle } from '../src/login-password.ts';
@@ -30,10 +31,10 @@ function setup() {
   return { dir, file, clock, outbox, lines, open, queue: (at: number) => { const id = nextId++; outbox.set(id, { sentAt: null, attempts: 0, lastError: null, nextAt: at }); return id; }, done: () => rmSync(dir, { recursive: true, force: true }) };
 }
 
-function watchWith(env: ReturnType<typeof setup>, history: IncidentRecorder | undefined, state = { market: true, queueFails: false, streams: [] as StreamRow[] }) {
+function watchWith(env: ReturnType<typeof setup>, history: IncidentRecorder | undefined, state = { market: true, queueFails: false, perpetual: null as PerpetualStatusView | null }) {
   const sent: string[] = [];
   const watch = createHealthWatch({
-    marketSocketPath: '/run/market.sock', now: () => env.clock.now, log: line => env.lines.push(line), streams: () => state.streams,
+    marketSocketPath: '/run/market.sock', now: () => env.clock.now, log: line => env.lines.push(line), perpetual: () => state.perpetual,
     notify: text => { if (state.queueFails) throw new Error('database is locked'); sent.push(text); return env.queue(env.clock.now); },
     probeMarket: async () => { if (!state.market) throw new Error('connect ECONNREFUSED /run/market.sock'); return { instance: 'm1' }; },
     ...(history ? { history } : {}),
@@ -126,9 +127,9 @@ test('依赖时间线：重启后上一进程未恢复的事件标为未知并�
   const first = env.open();
   const crashed = watchWith(env, first.recorder);
   crashed.state.market = false;
-  crashed.state.streams = [{ account: '***9a7b', connected: false, since: null, lastError: 'socket hang up' }];
+  crashed.state.perpetual = { running: true, venues: [{ id: 'binance', status: 'stale', lastMessageAt: START, error: 'socket hang up' }] } as unknown as PerpetualStatusView;
   await crashed.step(0);
-  await crashed.step(STREAM_DOWN_AFTER_MS);
+  await crashed.step(FEED_DOWN_AFTER_MS);
   const lastSample = env.clock.now;
   // The first process dies here without close(): no stop is recorded.
   env.clock.now += 5 * 60_000;
@@ -147,7 +148,7 @@ test('依赖时间线：重启后上一进程未恢复的事件标为未知并�
     assert.deepEqual(page.gaps, [{ from: lastSample, to: restartedAt, stoppedCleanly: false }]);
     const rerun = watchWith(env, second.recorder);
     rerun.state.market = false;
-    rerun.state.streams = [{ account: '***9a7b', connected: true, since: restartedAt, lastError: null }];
+    rerun.state.perpetual = { running: true, venues: [{ id: 'binance', status: 'live', lastMessageAt: restartedAt, error: null }] } as unknown as PerpetualStatusView;
     await rerun.step(10_000);
     const after = second.query({});
     const market = after.items.filter(event => event.key === 'market');
@@ -155,9 +156,9 @@ test('依赖时间线：重启后上一进程未恢复的事件标为未知并�
     const [current, old] = market as [typeof market[0], typeof market[0]];
     assert.deepEqual([current.state, current.priorId, current.detectedAt, current.runId === second.runId], ['open', old.id, restartedAt + 10_000, true], '新进程从自己第一次看到时算起');
     assert.equal(old.restart?.continuedBy, current.id);
-    const stream = after.items.find(event => event.key.startsWith('stream:'))!;
-    assert.deepEqual([stream.state, stream.recoveredAt, stream.restart?.healthySeenAt], ['unknown', null, restartedAt + 10_000], '只记下此后首次观察到正常');
-    assert.equal(stream.subject, '账户 ***9a7b');
+    const feed = after.items.find(event => event.key.startsWith('feed:'))!;
+    assert.deepEqual([feed.state, feed.recoveredAt, feed.restart?.healthySeenAt], ['unknown', null, restartedAt + 10_000], '只记下此后首次观察到正常');
+    assert.equal(feed.subject, 'binance');
     // Seen to recover by this process: only the current episode gets a recovery.
     rerun.state.market = true;
     await rerun.step(10_000);
@@ -310,41 +311,40 @@ test('依赖时间线：同一依赖同一毫秒先后两次故障各成一条�
   } finally { history.close(); env.done(); }
 });
 
-test('依赖时间线：启动宽限内 ASTER 推送“尚未连上”、永续行情“连接中”不接续上一进程事件、不新增短事件；宽限后仍未连上才接续', async () => {
+test('依赖时间线：启动宽限内永续行情“连接中”不接续上一进程事件、不新增短事件；宽限后仍未连上才接续', async () => {
   const env = setup();
   const first = env.open();
   const crashed = watchWith(env, first.recorder);
   crashed.state.market = true;
-  crashed.state.streams = ['***aaaa', '***bbbb'].map(account => ({ account, connected: false, since: START, lastError: 'socket hang up' }));
+  crashed.state.perpetual = { running: true, venues: ['binance', 'okx'].map(id => ({ id, status: 'stale', lastMessageAt: START, error: 'socket hang up' })) } as unknown as PerpetualStatusView;
   await crashed.step(0);
   await crashed.step(10_000);
   env.clock.now += 5 * 60_000;
   const second = env.open();
   try {
     const startedAt = env.clock.now;
-    const streams: StreamRow[] = ['***aaaa', '***bbbb'].map(account => ({ account, connected: false, since: null, lastError: null }));
-    let venue = { id: 'binance', status: 'connecting', lastMessageAt: null as number | null, error: null };
-    const watch = createHealthWatch({ now: () => env.clock.now, log: line => env.lines.push(line), streams: () => streams, history: second.recorder,
-      perpetual: () => ({ running: true, venues: [venue] }) as never, notify: () => env.queue(env.clock.now) });
+    // binance and okx were down in the last process; gate is new. All start out connecting.
+    const venues = ['binance', 'okx', 'gate'].map(id => ({ id, status: 'connecting', lastMessageAt: null as number | null, error: null }));
+    const watch = createHealthWatch({ now: () => env.clock.now, log: line => env.lines.push(line), history: second.recorder,
+      perpetual: () => ({ running: true, venues }) as never, notify: () => env.queue(env.clock.now) });
     await watch.tick();
     env.clock.now += 10_000;
     await watch.tick();
     let page = second.query({});
     assert.equal(page.items.length, 2, '宽限内不新增事件');
     assert.ok(page.items.every(event => event.state === 'unknown' && event.restart?.continuedBy === null && event.restart.healthySeenAt === null), '也不接续');
-    streams[0] = { account: '***aaaa', connected: true, since: env.clock.now + 10_000, lastError: null };
-    venue = { ...venue, status: 'live', lastMessageAt: env.clock.now + 10_000 };
+    for (const index of [0, 2]) venues[index] = { ...venues[index]!, status: 'live', lastMessageAt: env.clock.now + 10_000 };
     env.clock.now += 10_000;
     await watch.tick();
     env.clock.now = startedAt + STARTUP_GRACE_MS + 10_000;
     await watch.tick();
     page = second.query({});
-    const old = (account: string) => page.items.find(event => event.subject === `账户 ${account}` && event.runId === first.runId)!;
-    assert.equal(old('***aaaa').restart?.healthySeenAt, startedAt + 20_000, '宽限内连上：只记首次观察到正常');
+    const old = (id: string) => page.items.find(event => event.subject === id && event.runId === first.runId)!;
+    assert.equal(old('binance').restart?.healthySeenAt, startedAt + 20_000, '宽限内连上：只记首次观察到正常');
     const current = page.items.filter(event => event.runId === second.runId);
-    assert.deepEqual(current.map(event => [event.subject, event.state, event.detectedAt, event.priorId]), [['账户 ***bbbb', 'open', startedAt, old('***bbbb').id]], '宽限后仍未连上：从首次观察起接续');
-    assert.equal(old('***bbbb').restart?.continuedBy, current[0]!.id);
-    assert.ok(!page.items.some(event => event.key.startsWith('feed:')), '永续行情启动期的“连接中”不留短事件');
+    assert.deepEqual(current.map(event => [event.subject, event.state, event.detectedAt, event.priorId]), [['okx', 'open', startedAt, old('okx').id]], '宽限后仍未连上：从首次观察起接续');
+    assert.equal(old('okx').restart?.continuedBy, current[0]!.id);
+    assert.ok(!page.items.some(event => event.key === 'feed:gate'), '启动期的“连接中”随后连上，不留短事件');
   } finally { second.close(); first.close(); env.done(); }
 });
 

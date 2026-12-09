@@ -1,4 +1,3 @@
-import type { AsterLedgerHttpExecution } from '../aster/module-http.ts';
 import type { nativeSpreadModule } from '../native-spread/module.ts';
 
 type NativeExecution = Parameters<typeof nativeSpreadModule>[0];
@@ -6,11 +5,6 @@ type NativeExecution = Parameters<typeof nativeSpreadModule>[0];
 export function nativeSpreadExecution(executor: NativeExecution): NativeExecution {
   const { nativeConfigured, nativeRequestStatus, nativeState, refreshNativePortfolio, nativePreview, startNative, stopNative, nativeLoop } = executor;
   return { nativeConfigured, nativeRequestStatus, nativeState, refreshNativePortfolio, nativePreview, startNative, stopNative, nativeLoop };
-}
-
-export function asterLedgerExecution(executor: AsterLedgerHttpExecution): AsterLedgerHttpExecution {
-  const { transferHistory, setTransferEnabled, setTransferConfig, adlHistory, setAdlConfig, restartAdl } = executor;
-  return { transferHistory, setTransferEnabled, setTransferConfig, adlHistory, setAdlConfig, restartAdl };
 }
 
 /** Validate the actual capabilities crossing the factory boundary using the canonical projection. */
@@ -26,8 +20,4 @@ function verifyExecutionProjection<Execution extends object>(name: string, suppl
 
 export function verifyNativeSpreadExecution(execution: NativeExecution): NativeExecution {
   return verifyExecutionProjection('原生跨所执行', execution, nativeSpreadExecution(execution));
-}
-
-export function verifyAsterLedgerExecution(execution: AsterLedgerHttpExecution): AsterLedgerHttpExecution {
-  return verifyExecutionProjection('ASTER 主账本执行', execution, asterLedgerExecution(execution));
 }

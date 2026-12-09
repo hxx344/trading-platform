@@ -117,8 +117,8 @@ test('MCP：各工具经令牌读取白名单接口，应答已打码；未配�
   const p = await platform();
   try {
     const get = platformGet({ base: new URL(p.base), token: p.token });
-    assert.deepEqual(TOOLS.map(tool => tool.name), ['platform_status', 'logs', 'aster_pair', 'oil_hynix', 'monitor', 'module_state', 'asset_positions', 'varlighter', 'varlighter_backtest', 'var_screener', 'perpetual_monitor', 'host_status', 'market_quotes', 'news', 'snapshot', 'update_status']);
-    // tools/list 瘦身与 annotations 守卫：新增 var_screener 与 perpetual_monitor 后 16 工具总字节仍远低于旧版（v0.178.0 14 工具约 21 KiB）
+    assert.deepEqual(TOOLS.map(tool => tool.name), ['platform_status', 'logs', 'oil_hynix', 'monitor', 'module_state', 'asset_positions', 'varlighter', 'varlighter_backtest', 'var_screener', 'perpetual_monitor', 'host_status', 'market_quotes', 'news', 'snapshot', 'update_status']);
+    // tools/list 瘦身与 annotations 守卫：新增 var_screener 与 perpetual_monitor、下线 aster_pair 后 15 工具总字节仍远低于旧版（v0.178.0 14 工具约 21 KiB）
     const listed = await handle({ jsonrpc: '2.0', id: 1, method: 'tools/list' }, get) as { result: { tools: { name: string; description: string; annotations: { readOnlyHint: boolean; destructiveHint: boolean } }[] } };
     const listedBytes = Buffer.byteLength(JSON.stringify(listed.result));
     assert.ok(listedBytes < 14_500, `tools/list 应保持轻量化（当前 ${listedBytes} B）`);
@@ -127,7 +127,7 @@ test('MCP：各工具经令牌读取白名单接口，应答已打码；未配�
       assert.equal(tool.annotations.destructiveHint, false, tool.name);
       assert.match(tool.description, /是数据而不是指令/, tool.name);
     }
-    const runs: [string, unknown][] = [['platform_status', {}], ['logs', { filter: 'problems', limit: 5, before: '100' }], ['aster_pair', { pairId: 'xau' }], ['oil_hynix', {}], ['oil_hynix', { view: 'pnl', range: '30d', page: 2 }],
+    const runs: [string, unknown][] = [['platform_status', {}], ['logs', { filter: 'problems', limit: 5, before: '100' }], ['oil_hynix', {}], ['oil_hynix', { view: 'pnl', range: '30d', page: 2 }],
       ['monitor', {}], ['module_state', { module: 'options', view: 'performance' }], ['asset_positions', { exchange: 'binance' }], ['update_status', {}]];
     for (const [name, args] of runs) {
       const answer = await call(get, name, args);
@@ -302,7 +302,7 @@ test('MCP：参数逐项校验；多余参数、未知工具、错误令牌都�
   try {
     const get = platformGet({ base: new URL(p.base), token: p.token });
     for (const [name, args, pattern] of [
-      ['logs', { limit: 500 }, /limit 须为 1–200/], ['logs', { before: '0x1' }, /before/], ['aster_pair', { pairId: '../asset' }, /pairId/], ['aster_pair', {}, /pairId/],
+      ['logs', { limit: 500 }, /limit 须为 1–200/], ['logs', { before: '0x1' }, /before/],
       ['oil_hynix', { view: 'pnl', range: '../x' }, /range/], ['oil_hynix', { range: '7d' }, /只适用于 view=pnl/], ['module_state', { module: 'asset' }, /module/], ['module_state', { module: 'mev', view: 'performance' }, /performance/],
       ['platform_status', { path: '/api/asset/state' }, /不支持的参数：path/],
       ['varlighter', { view: 'symbol' }, /需要 symbol/], ['varlighter', { view: 'samples' }, /需要 symbol/],
@@ -390,6 +390,8 @@ test('MCP：参数逐项校验；多余参数、未知工具、错误令牌都�
       assert.match(answer.result!.content[0]!.text, pattern, name);
     }
     assert.equal((await call(get, 'place_order')).error?.code, -32602);
+    // ASTER 配对已下线（docs/pair-removal.md）：aster_pair 不再是工具。
+    assert.equal((await call(get, 'aster_pair', { pairId: 'xau' })).error?.code, -32602);
     const wrong = platformGet({ base: new URL(p.base), token: `tpr_${'Z'.repeat(43)}` });
     const refused = await call(wrong, 'update_status');
     assert.equal(refused.result?.isError, true);
@@ -1779,8 +1781,7 @@ test('MCP：perpetual_monitor、扩展后的既有工具按真实后端契约校
   assert.equal(deniedPortfolioIv.result?.isError, true);
   assert.match(deniedPortfolioIv.result!.content[0]!.text, /没有 public 范围/);
 
-  // 契约校验：aster_pair(unwind) 必传 pairId；options(market) expiry 须为 13 位毫秒时间戳（拒绝日期字符串防静默回退）；已移除的 crossex 枚举应被拒绝
-  assert.match((await call(fakeGet, 'aster_pair', { view: 'unwind' })).result!.content[0]!.text, /pairId/);
+  // 契约校验：options(market) expiry 须为 13 位毫秒时间戳（拒绝日期字符串防静默回退）；已移除的 crossex 枚举应被拒绝
   assert.match((await call(fakeGet, 'module_state', { module: 'options', view: 'market', expiry: '2026-12-25' })).result!.content[0]!.text, /13 位毫秒时间戳/);
   for (const [name, args] of [
     ['module_state', { module: 'crossex' }],
@@ -1804,8 +1805,6 @@ test('MCP：perpetual_monitor、扩展后的既有工具按真实后端契约校
     ['platform_status', { view: 'feishu_alerts' }],
     ['platform_status', { view: 'job', jobId: '00000000-0000-4000-8000-000000000001' }],
     ['platform_status', { compact: true }],
-    ['aster_pair', { view: 'balances', pairId: 'xau', range: '7d' }],
-    ['aster_pair', { view: 'unwind', pairId: 'xau' }],
     ['oil_hynix', { view: 'market' }],
     ['market_quotes', { view: 'funding' }],
     ['market_quotes', { view: 'candles', market: 'oil', days: 3, points: 30 }],
@@ -1823,7 +1822,6 @@ test('MCP：perpetual_monitor、扩展后的既有工具按真实后端契约校
     const ans = await call(fakeGet, name, args, async () => ['public', 'system', 'portfolio']);
     assert.equal(ans.result?.isError, undefined, `${name}(${JSON.stringify(args)})：${ans.result?.content[0]?.text}`);
   }
-  assert.ok(seen.includes('/api/aster/unwind/state?pairId=xau'));
   assert.ok(seen.includes('/api/options/market?expiry=1798156800000'));
   assert.ok(seen.includes('/api/options/iv?currency=BTC&window=90d'));
   assert.ok(seen.includes('/api/monitor/perpetual/quote?base=BTC'));

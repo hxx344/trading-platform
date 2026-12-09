@@ -275,8 +275,8 @@ test('登录链接：配置了监听地址时 access-url 先写该地址，再�
 test('运行循环：配置的地址绑不上时回环照常服务、服务不停，持续重试，地址可用后开始监听', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'tp-runtime-'));
   const executor = {
-    budgets: { leaseTtlMs: 60_000, positionsRefreshMs: 15_000 }, retired: false, acquire: () => true,
-    tickTransfers: async () => undefined, tickAdl: async () => undefined, maintain: () => undefined, refreshPositions: async () => undefined,
+    budgets: { leaseTtlMs: 60_000 }, retired: false, acquire: () => true,
+    tickJobs: async () => undefined, maintain: () => undefined,
     stopSending: () => undefined, close: () => undefined,
   } as unknown as Executor;
   const store = { maintainWal: () => ({ walBytes: 0 }), close: () => undefined } as unknown as Store;
@@ -289,7 +289,7 @@ test('运行循环：配置的地址绑不上时回环照常服务、服务不�
   const blocker = createNetServer();
   await new Promise<void>(resolve => blocker.listen(port, '127.0.0.2', resolve));
   const until = async (done: () => boolean, what: string) => { for (let i = 0; i < 200 && !done(); i++) await new Promise(resolve => setTimeout(resolve, 10)); assert.ok(done(), what); };
-  const run = runExecutor({ executor, store, dir, port, listen: { address: '127.0.0.2', urlHost: '127.0.0.2' }, listenRetry: { firstMs: 10, maxMs: 40 }, passes: ['transfers'], startedMessage: 'test', log: line => lines.push(line), onStopping: reason => reasons.push(reason) });
+  const run = runExecutor({ executor, store, dir, port, listen: { address: '127.0.0.2', urlHost: '127.0.0.2' }, listenRetry: { firstMs: 10, maxMs: 40 }, passes: ['jobs'], startedMessage: 'test', log: line => lines.push(line), onStopping: reason => reasons.push(reason) });
   try {
     await until(() => existsSync(join(dir, 'access-url')), '回环监听后应写出登录链接');
     assert.match(readFileSync(join(dir, 'access-url'), 'utf8'), new RegExp(`^http://127\\.0\\.0\\.2:${port}/login\\?token=.+\\nhttp://127\\.0\\.0\\.1:${port}/`));
@@ -322,8 +322,8 @@ test('运行循环：配置的地址绑不上时回环照常服务、服务不�
 test('运行循环：配置的地址在重试等待中时停止服务，干净退出', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'tp-runtime-'));
   const executor = {
-    budgets: { leaseTtlMs: 60_000, positionsRefreshMs: 15_000 }, retired: false, acquire: () => true,
-    tickTransfers: async () => undefined, tickAdl: async () => undefined, maintain: () => undefined, refreshPositions: async () => undefined,
+    budgets: { leaseTtlMs: 60_000 }, retired: false, acquire: () => true,
+    tickJobs: async () => undefined, maintain: () => undefined,
     stopSending: () => undefined, close: () => undefined,
   } as unknown as Executor;
   const store = { maintainWal: () => ({ walBytes: 0 }), close: () => undefined } as unknown as Store;
@@ -334,7 +334,7 @@ test('运行循环：配置的地址在重试等待中时停止服务，干净�
   await new Promise(resolve => probe.close(resolve));
   const blocker = createNetServer();
   await new Promise<void>(resolve => blocker.listen(port, '127.0.0.2', resolve));
-  const run = runExecutor({ executor, store, dir, port, listen: { address: '127.0.0.2', urlHost: '127.0.0.2' }, listenRetry: { firstMs: 60_000, maxMs: 60_000 }, passes: ['transfers'], startedMessage: 'test', log: line => lines.push(line), onStopping: () => undefined });
+  const run = runExecutor({ executor, store, dir, port, listen: { address: '127.0.0.2', urlHost: '127.0.0.2' }, listenRetry: { firstMs: 60_000, maxMs: 60_000 }, passes: ['jobs'], startedMessage: 'test', log: line => lines.push(line), onStopping: () => undefined });
   try {
     for (let i = 0; i < 200 && !lines.some(line => line.includes('EADDRINUSE')); i++) await new Promise(resolve => setTimeout(resolve, 10));
     assert.ok(lines.some(line => line.includes('EADDRINUSE')), '应先绑定失败');

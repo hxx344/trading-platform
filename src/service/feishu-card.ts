@@ -205,7 +205,7 @@ export interface ParsedAlertText {
   title: string;
   body: string;
   tone: FeishuCardTone;
-  kind: 'market_threshold' | 'chain_arb' | 'perpetual_opp' | 'options_iv' | 'margin' | 'generic';
+  kind: 'market_threshold' | 'chain_arb' | 'perpetual_opp' | 'options_iv' | 'generic';
   extractedStamp: string | null;
 }
 
@@ -282,8 +282,6 @@ export function parseAlertText(rawText: string): ParsedAlertText {
       title = '行情监控 · 连接测试';
     } else if (title.startsWith('期权 IV 监控')) {
       kind = 'options_iv';
-    } else if (title.startsWith('保证金平衡')) {
-      kind = 'margin';
     }
   } else if (cleaned.startsWith('合约机会告警')) {
     kind = 'perpetual_opp';
@@ -350,17 +348,6 @@ function renderParsedBody(parsed: ParsedAlertText): Record<string, unknown>[] {
       return segments.map((seg, idx) => cardText(seg, idx === 0 ? 'normal' : 'notation', idx === 0 ? 'default' : 'grey'));
     }
     return [cardText(body, 'normal', 'default')];
-  }
-
-  if (parsed.kind === 'margin') {
-    const sentences = body.split('。').map(s => s.trim()).filter(Boolean);
-    if (sentences.length > 1) {
-      return sentences.map((sentence, idx) => (
-        idx === 0
-          ? cardText(sentence, 'normal', 'default')
-          : cardText(sentence, 'notation', idx === 1 ? 'default' : 'grey')
-      ));
-    }
   }
 
   const lines = body.split('\n').map(l => l.trim()).filter(Boolean);

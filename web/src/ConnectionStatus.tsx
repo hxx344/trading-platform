@@ -1,5 +1,5 @@
 // 改编自 project-aggregation 工作台 src/ConnectionStatus.tsx（提交 52337a9）：往返耗时取自共用的 /api/host 读取（每 3 秒，
-// 页面隐藏时暂停），详情里加交易服务自己的连线（行情服务、控制面、ASTER 用户推送、永续行情、副服务器心跳）。
+// 页面隐藏时暂停），详情里加交易服务自己的连线（行情服务、控制面、永续行情、副服务器心跳）。
 import { useStatusDetails } from './use-status-details.ts';
 import { Activity } from 'lucide-react';
 import { useLiveResource } from './use-live-resource.ts';

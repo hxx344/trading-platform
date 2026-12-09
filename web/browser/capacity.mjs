@@ -12,7 +12,7 @@ import { registerModuleHttp } from '../../src/module-routes.ts';
 import { fakeVarScreener } from '../../test/var-screener-fake.ts';
 import { fakePublicFetch } from '../../test/native-public-market-fake.ts';
 import { hash, launchBrowser, openPage, serve } from './fixture.mjs';
-import { buildInfo, instrument, network } from './loading-fixture.mjs';
+import { buildInfo, homeViews, instrument, network } from './loading-fixture.mjs';
 
 let browser;
 before(async () => { browser = await launchBrowser(); });
@@ -27,7 +27,7 @@ async function navigation(t, site) {
   await session.send('Network.enable');
   await session.send('Network.emulateNetworkConditions', network);
   await page.goto(site.origin);
-  await page.waitForFunction(() => performance.getEntriesByName('pairs-content').length);
+  await page.waitForFunction(() => performance.getEntriesByName('home-content').length);
   assert.ok(!requests.some(path => /varlighter|varscreener|var-screener|nativespread|native-spread/i.test(path)));
   async function measure(action, visible) {
     const start = await page.evaluate(() => ({ time: performance.now(), commits: window.reactCommits }));
@@ -53,7 +53,7 @@ async function visits(t, site, enter) {
     runs.push({ cache: 'cold', round: i, ...await enter(visit) });
     if (i !== 3) { await visit.page.close(); continue; }
     await visit.page.goto(site.origin);
-    await visit.page.waitForFunction(() => performance.getEntriesByName('pairs-content').length);
+    await visit.page.waitForFunction(() => performance.getEntriesByName('home-content').length);
     runs.push({ cache: 'warm', round: 1, ...await enter(visit) });
     return { ...visit, runs };
   }
@@ -116,7 +116,7 @@ test('#68 Var/Lighter 空库与 210 配对 14 天；实际总览、后台历史�
     t.after(() => { if (engine) engine.close(); else store?.close(); });
     const site = await serve(t, h => {
       file = join(h.dir, 'varlighter.sqlite');
-      return { views: { varlighter: { page: async ({ path }) => {
+      return { views: { ...homeViews('empty'), varlighter: { page: async ({ path }) => {
         if (path !== 'state') return { status: 404, body: { message: '未提供该视图' } };
         const start = performance.now(), body = engine.views.state();
         viewMs.push(performance.now() - start);
@@ -194,7 +194,7 @@ test('#68 筛选 600 标的、原生详情往返与离页后 120 秒按需休眠
     } };
     const details = createNativeSpreadDetails({ fetchImpl: fakePublicFetch, variationalFetch: async () => Response.json({}, { status: 404 }),
       variationalSession: { tradingCredentials: () => null }, connectors: [h.binance, h.bybit], accounts: () => [], varScreenerDetail: screener.listingDetail });
-    return { views: { nativeSpread: { details: async (...args) => {
+    return { views: { ...homeViews('empty'), nativeSpread: { details: async (...args) => {
       const start = performance.now(), result = await details(...args);
       assert.ok([result.long, result.short].some(leg => leg.ask && leg.bid), 'synthetic depth reaches the real comparison');
       detailsMs.push(performance.now() - start); return result;

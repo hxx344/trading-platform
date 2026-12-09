@@ -4,10 +4,10 @@
 import { DatabaseSync } from 'node:sqlite';
 import { ContractError, exactKeys } from '../contracts.ts';
 
-export type AlertGroup = 'system' | 'aster' | 'aster-wick' | 'apyx' | 'trading' | 'options' | 'dex' | 'mev';
+export type AlertGroup = 'system' | 'aster-wick' | 'apyx' | 'trading' | 'options' | 'dex' | 'mev';
 
 export const ALERT_GROUPS: Record<AlertGroup, string> = {
-  system: '系统与服务', aster: 'ASTER 配对', 'aster-wick': 'Aster 接针', apyx: 'Apyx 脱锚执行', trading: '双腿交易（原油、海力士、金油、原生跨所）', options: '期权',
+  system: '系统与服务', 'aster-wick': 'Aster 接针', apyx: 'Apyx 脱锚执行', trading: '双腿交易（原油、海力士、金油、原生跨所）', options: '期权',
   dex: 'DEX 价差', mev: 'MEV 套利',
 };
 
@@ -22,16 +22,9 @@ interface CategoryDef {
 export const ALERT_CATEGORIES = [
   { id: 'service-fault', group: 'system', name: '服务异常', detail: '服务上次异常退出、服务异常停止、配置未生效、停止期间写入租约失效', critical: true },
   { id: 'service-lifecycle', group: 'system', name: '服务启动与停止', detail: '服务启动、收到停止信号后正常退出', critical: false },
-  { id: 'health-outage', group: 'system', name: '依赖不可用', detail: '行情服务、DEX 价差服务、页面控制面不可用，ASTER 用户推送断开，永续行情断流，以及“仍未恢复”的重复提醒', critical: true },
+  { id: 'health-outage', group: 'system', name: '依赖不可用', detail: '行情服务、DEX 价差服务、页面控制面不可用，永续行情断流，以及“仍未恢复”的重复提醒', critical: true },
   { id: 'health-recovery', group: 'system', name: '依赖恢复与重启', detail: '上述依赖恢复；行情服务、DEX 价差服务已重启', critical: false },
   { id: 'read-token', group: 'system', name: '只读令牌到期提醒', detail: '只读接口令牌到期前 7 天与 1 天的提醒', critical: false },
-  { id: 'transfer-fault', group: 'aster', name: '划转结果未知与失败', detail: '划转结果未知、划转被拒、未知划转已结算、划转结算失败、划转循环出错', critical: true },
-  { id: 'transfer-audit', group: 'aster', name: '划转参数修改与配对启停', detail: '划转参数已修改、配对已启用、配对已停用', critical: false },
-  { id: 'margin', group: 'aster', name: '保证金平衡异常', detail: '保证金平衡异常、仍异常的重复提醒与恢复通知', critical: true },
-  { id: 'adl-fault', group: 'aster', name: 'ADL 检测与异常', detail: '检测到 ADL、ADL 受阻、已暂停需人工处理、减仓单结果未知、读取失败、循环出错、推送丢弃', critical: true },
-  { id: 'adl-done', group: 'aster', name: 'ADL 处理结果', detail: 'ADL 已平衡、ADL 重新开始', critical: false },
-  { id: 'unwind-fault', group: 'aster', name: '双边拆单暂停', detail: '双边拆单暂停告警、因 ADL 自动暂停、停服撤单未结清', critical: true },
-  { id: 'unwind-progress', group: 'aster', name: '双边拆单进度', detail: '双边拆单启动、平仓完成', critical: false },
   { id: 'aster-wick-fault', group: 'aster-wick', name: 'Aster 接针异常与熔断', detail: '对冲失败、裸露敞口转人工、日亏熔断、连亏暂停、行情/用户流断连急撤、一键急停、重启自动恢复拦截', critical: true },
   { id: 'aster-wick-progress', group: 'aster-wick', name: 'Aster 接针启动与成交', detail: '账户录入与移除、启动与重启自动恢复、接针成交并完成对冲、回归平仓收益汇总', critical: false },
   { id: 'apyx-fault', group: 'apyx', name: 'Apyx 执行异常与熔断', detail: 'STRC 对冲失败、裸露敞口转人工、急跌撤单熔断、CR 骤降或下限熔断、基本面异常熔断、健康因子预警与紧急降杠杆、链上重组孤立、Morpho 外部强平、日亏熔断、CoW 连续异常与一键急停', critical: true },
@@ -59,7 +52,6 @@ export const alertCategoryName = (id: AlertCategory): string => { const item = B
 // that matches nothing falls into the module's fault category: a new message is never muted by a progress switch.
 /** health-watch.ts: recoveries and restarts apart from the outages ("仍未恢复" is a repeat of the outage). */
 export const healthCategory = (text: string): AlertCategory => /^【[^】]*(?:(?<!仍未)恢复|（已恢复）|已重启)】/.test(text) ? 'health-recovery' : 'health-outage';
-export const unwindCategory = (text: string): AlertCategory => /^【双边拆单(?:启动|平仓完成)】/.test(text) ? 'unwind-progress' : 'unwind-fault';
 export const mevCategory = (text: string): AlertCategory =>
   /^【(?:ETH MEV ?|MEV 套利)(?:开始实盘|日汇总(?:更新)?|远端节点已恢复)?】/.test(text) ? 'mev-info' : 'mev-fault';
 /** options/engine.ts texts (before the 【期权】 prefix) and the supervisor's own; `已完成` is STATUS_NAMES.completed. A
@@ -88,7 +80,8 @@ export interface AlertSettingsOptions {
 
 /**
  * Opens the switches. A file or table that cannot be opened is logged and shown: every category stays on and saves answer
- * 503, the alerts themselves are not affected. Rows naming a category this version does not know are kept and ignored.
+ * 503, the alerts themselves are not affected. Rows naming a category this version does not know are kept and ignored:
+ * the ASTER pair categories (transfer-fault … unwind-progress) left with the pairs (docs/pair-removal.md), their rows stay.
  */
 export function openAlertSettings(file: string, { robot, groups, onChange, now = Date.now, log = line => process.stderr.write(`${line}\n`) }: AlertSettingsOptions) {
   const off = new Set<string>(), changedAt = new Map<string, number>();

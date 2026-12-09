@@ -229,37 +229,33 @@ test('页面请求层：网络错误、超时与读响应体时中断都不带�
   } finally { globalThis.fetch = original; }
 });
 
-test('页面地址：#/pair/<配对>、#/status 与 #/settings 分别打开详情、运行状态与设置；配对编号不合规或无法解码时不选配对；其他都回到总览', async () => {
-  const { parseRoute, pairHref } = await import('../web/src/route-parse.ts');
-  assert.deepEqual(parseRoute(''), { page: 'overview' });
-  assert.deepEqual(parseRoute('#/'), { page: 'overview' });
+test('页面地址：#/status 与 #/settings 分别打开运行状态与设置；已下线的配对地址 #/pair/<配对> 与其他未知地址都回到运行状态', async () => {
+  const { parseRoute } = await import('../web/src/route-parse.ts');
+  assert.deepEqual(parseRoute(''), { page: 'status' });
+  assert.deepEqual(parseRoute('#/'), { page: 'status' });
   assert.deepEqual(parseRoute('#/status'), { page: 'status' });
   assert.deepEqual(parseRoute('#/logs'), { page: 'logs' });
   assert.deepEqual(parseRoute('#/settings'), { page: 'settings' });
-  assert.deepEqual(parseRoute('#/settings/x'), { page: 'overview' });
+  assert.deepEqual(parseRoute('#/settings/x'), { page: 'status' });
   assert.deepEqual(parseRoute('#/oil'), { page: 'oil' });
-  assert.deepEqual(parseRoute('#/oil/x'), { page: 'overview' });
+  assert.deepEqual(parseRoute('#/oil/x'), { page: 'status' });
   assert.deepEqual(parseRoute('#/hynix'), { page: 'hynix' });
   assert.deepEqual(parseRoute('#/monitor'), { page: 'monitor' });
-  assert.deepEqual(parseRoute('#/monitor/x'), { page: 'overview' });
+  assert.deepEqual(parseRoute('#/monitor/x'), { page: 'status' });
   assert.deepEqual(parseRoute('#/asset'), { page: 'asset' });
-  assert.deepEqual(parseRoute('#/asset/x'), { page: 'overview' });
+  assert.deepEqual(parseRoute('#/asset/x'), { page: 'status' });
   assert.deepEqual(parseRoute('#/positions'), { page: 'positions' });
-  assert.deepEqual(parseRoute('#/positions/x'), { page: 'overview' });
+  assert.deepEqual(parseRoute('#/positions/x'), { page: 'status' });
   assert.deepEqual(parseRoute('#/options'), { page: 'options', tab: 'desk' });
   assert.deepEqual(parseRoute('#/options/positions'), { page: 'options', tab: 'positions' });
   assert.deepEqual(parseRoute('#/options/orders'), { page: 'options', tab: 'orders' });
   assert.deepEqual(parseRoute('#/options/performance'), { page: 'options', tab: 'performance' });
   assert.deepEqual(parseRoute('#/options/rfq'), { page: 'options', tab: 'rfq' });
   assert.deepEqual(parseRoute('#/options/iv'), { page: 'options', tab: 'iv' });
-  assert.deepEqual(parseRoute('#/options/x'), { page: 'overview' });
-  for (const hash of ['#/crossex', '#/crossex/trade', '#/crossex/settings']) assert.deepEqual(parseRoute(hash), { page: 'overview' }, hash);
-  assert.deepEqual(parseRoute('#/pair'), { page: 'pair', pairId: null });
-  assert.deepEqual(parseRoute(pairHref('p_1-a')), { page: 'pair', pairId: 'p_1-a' });
-  assert.deepEqual(parseRoute('#/pair/%E0%A4%A'), { page: 'pair', pairId: null });
-  assert.deepEqual(parseRoute('#/pair/a%2Fb'), { page: 'pair', pairId: null });
-  assert.deepEqual(parseRoute(`#/pair/${'x'.repeat(65)}`), { page: 'pair', pairId: null });
-  assert.deepEqual(parseRoute('#/other'), { page: 'overview' });
+  assert.deepEqual(parseRoute('#/options/x'), { page: 'status' });
+  for (const hash of ['#/crossex', '#/crossex/trade', '#/crossex/settings']) assert.deepEqual(parseRoute(hash), { page: 'status' }, hash);
+  for (const hash of ['#/pair', '#/pair/', '#/pair/p_1-a', '#/pair/%E0%A4%A']) assert.deepEqual(parseRoute(hash), { page: 'status' }, hash);
+  assert.deepEqual(parseRoute('#/other'), { page: 'status' });
 });
 
 test('历史列表合并：滑出最新页的记录保留；加载过更早页后最新页与已显示的没有交集且后面还有记录时，从最新页重新开始', async () => {
@@ -282,25 +278,6 @@ test('历史列表合并：滑出最新页的记录保留；加载过更早页�
   const whole = mergeLive(view, { items: [{ id: 'k' }], next: null });
   assert.deepEqual(ids(whole), ['k']);
   assert.deepEqual(ids(mergeLive(whole, { items: [], next: null })), []);
-});
-
-test('设置页划转表单：秒与毫秒互换，非法或超出范围的秒数在本地拦下（按秒提示），其余原样交服务端校验；改动项列出改前改后；默认值与服务端一致', async () => {
-  const { TRANSFER_DEFAULTS, TRANSFER_FIELDS, defaultText, transferBody, transferChanges, transferDraft } = await import('../web/src/transfer-form.ts');
-  const { DEFAULT_TRANSFER_CONFIG, TRANSFER_CONFIG_KEYS } = await import('../src/contracts.ts');
-  assert.deepEqual(TRANSFER_DEFAULTS, DEFAULT_TRANSFER_CONFIG);
-  assert.deepEqual(TRANSFER_FIELDS.map(field => field.key), [...TRANSFER_CONFIG_KEYS]);
-  const config = { ...DEFAULT_TRANSFER_CONFIG, checkIntervalMs: 2_500 };
-  const draft = transferDraft(config);
-  assert.deepEqual([draft.cooldownMs, draft.checkIntervalMs, draft.threshold, defaultText('checkIntervalMs')], ['30', '2.5', '10', '5']);
-  assert.deepEqual(transferBody(draft), { config });
-  assert.deepEqual(transferBody({ ...draft, threshold: ' abc ', cooldownMs: '1.25' }), { config: { ...config, threshold: 'abc', cooldownMs: 1_250 } });
-  for (const bad of ['', '-1', '1e3', '0.0001', '五']) assert.match((transferBody({ ...draft, checkIntervalMs: bad }) as { error: string }).error, /检查间隔须为秒数/, bad);
-  // Out of range in seconds, a number too large to be exact in milliseconds included, is stopped here with second units.
-  for (const bad of ['0', '0.999', '3600.001', '9'.repeat(16), '9'.repeat(400)]) assert.equal((transferBody({ ...draft, checkIntervalMs: bad }) as { error: string }).error, '检查间隔须在 1 至 3600 秒之间', bad);
-  for (const bad of ['0.5', '86401']) assert.equal((transferBody({ ...draft, cooldownMs: bad }) as { error: string }).error, '划转冷却须在 1 至 86400 秒之间', bad);
-  assert.deepEqual(transferBody({ ...draft, cooldownMs: '86400', checkIntervalMs: '3600' }), { config: { ...config, cooldownMs: 86_400_000, checkIntervalMs: 3_600_000 } });
-  assert.deepEqual(transferChanges(config, { ...config, threshold: '20', checkIntervalMs: 10_000 }), ['差额门槛 10 → 20 USD1', '检查间隔 2.5 → 10 秒']);
-  assert.deepEqual(transferChanges(config, config), []);
 });
 
 const REPO_ROOT = join(import.meta.dirname, '..');

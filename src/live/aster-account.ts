@@ -22,7 +22,7 @@ export interface AsterAccountView {
   savedAt: string | null; credentialVersion: number; error: string;
   accountSync?: 'retrying' | 'failed';
 }
-/** 别的 ASTER 模块（配对、接针、拆单）在用的账户与 API 钱包：原生跨所的账户不能与它们共用。 */
+/** 别的 ASTER 模块（接针，及已下线配对保留供回退的账户）在用的账户与 API 钱包：原生跨所的账户不能与它们共用。 */
 export interface AsterReservedAccount { user: string; signer: string }
 
 /** 交易所明确答复凭据不能用于原生跨所（签名被拒、账户不可交易、持仓或保证金模式不符）；其余错误只表示暂时无法核实。 */
@@ -72,7 +72,7 @@ function parseSaved(content: string): Saved {
 }
 
 const serialized = (saved: Saved): string => `${JSON.stringify({ user: saved.user, signer: saved.signer, privateKey: saved.privateKey, credentialVersion: saved.credentialVersion, savedAt: saved.savedAt })}\n`;
-const RESERVED_MESSAGE = '原生跨所的 Aster 账户须与 ASTER 配对、接针、拆单账户及其 API 钱包分开';
+const RESERVED_MESSAGE = '原生跨所的 Aster 账户须与 Aster 接针账户、已下线配对保留的账户及其 API 钱包分开';
 
 export interface AsterAccountOptions extends VenueAccountBaseOptions<AsterAccountTarget> {
   /** 向 Aster 核对凭据；抛 AsterAccountDenied 表示明确不成立，其他错误表示暂时无法核实。 */

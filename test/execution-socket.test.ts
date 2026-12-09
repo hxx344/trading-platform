@@ -44,10 +44,11 @@ test('拆分执行器只监听本地套接字，沿用浏览器端口和会话�
   const imported: unknown[] = [];
   const logs: string[] = [];
   const password = parsePasswordHash(await hashPassword('test-local-login'));
-  let allowPositions!: () => void;
-  const firstRead = new Promise<void>(resolve => { allowPositions = resolve; });
-  const refresh = h.ex.refreshPositions;
-  h.ex.refreshPositions = async () => { await firstRead; return refresh(); };
+  // Readiness waits for the first round of the jobs pass; hold it back so the warming state is observable.
+  let allowFirstPass!: () => void;
+  const firstPass = new Promise<void>(resolve => { allowFirstPass = resolve; });
+  const tickJobs = h.ex.tickJobs;
+  h.ex.tickJobs = async () => { await firstPass; return tickJobs(); };
   const run = runExecutor({ executor: h.ex, store: h.store, dir: h.dir, port, socketPath, executionBuild: build, configBuild, sessions: openSessionStore({ file: join(h.dir, 'http-session'), epoch: 'e' }), startedMessage: 'test',
     password, log: line => logs.push(line), listen: { address: '100.101.102.103', urlHost: '100.101.102.103' },
     imports: { latest: () => null, submit: body => { imported.push(body); return { id: 'test', at: 1 }; }, legacyUpdate: () => legacyUpdateJob(h.dir) } });
@@ -77,7 +78,7 @@ test('拆分执行器只监听本地套接字，沿用浏览器端口和会话�
     assert.equal(warming.headers[EXECUTION_HEADER], build);
     assert.equal(warming.headers[CONFIG_MATCH_HEADER], '1');
     assert.equal(warming.headers[LISTEN_HEADER], JSON.stringify([port, '100.101.102.103']));
-    allowPositions();
+    allowFirstPass();
     const ready = await call(socketPath, '/api/ready', forwarded);
     assert.equal(ready.status, 200);
     assert.deepEqual(JSON.parse(ready.text), { ready: true });
@@ -154,7 +155,7 @@ test('拆分执行器只监听本地套接字，沿用浏览器端口和会话�
     assert.deepEqual(imported, [{ module: 'oil' }]);
     assert.equal((await call(socketPath, '/api/state', authorized)).status, 200);
   } finally {
-    allowPositions();
+    allowFirstPass();
     await run.shutdown();
     await new Promise(resolve => publicServer.close(resolve));
     h.dispose();

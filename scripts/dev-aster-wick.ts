@@ -190,8 +190,8 @@ const tickTimer = setInterval(emitLiveBatch, 800);
 tickTimer.unref?.();
 
 const store = openStore(join(dir, 'executor.sqlite'));
-const { binance, bybit, aster, asterTrading } = createSimulatedVenues(Date.now);
-const service = createExecutor({ store, connectors: [binance, bybit], transfers: aster, adl: asterTrading, positions: asterTrading });
+const { binance, bybit } = createSimulatedVenues(Date.now);
+const service = createExecutor({ store, connectors: [binance, bybit] });
 if (!service.acquire()) throw new Error('写入租约被占用');
 
 const binanceBinding: AccountBinding = {
@@ -204,7 +204,7 @@ const wickManager = setupMode
       oilBinanceCredentials: { apiKey: 'demo-oil-key', apiSecret: 'demo-oil-secret' },
       otherAddresses: () => ['0x9999999999999999999999999999999999999999'],
       describeAddress: () => ' ASTER 账户「main」的账户地址',
-      asterClient: new AsterClient({ budget: new RequestBudget({ limitPerMinute: 1200, adlReserve: 200 }) }),
+      asterClient: new AsterClient({ budget: new RequestBudget({ limitPerMinute: 1200 }) }),
       executorDb: store.db,
     }, dir, {
       fetchImpl: fakeFetch,

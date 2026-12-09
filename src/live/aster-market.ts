@@ -148,7 +148,7 @@ export type AsterMarket = ReturnType<typeof createAsterMarket>;
 export function createAsterMarket(options: AsterMarketOptions = {}) {
   const now = options.now ?? Date.now, metaTtlMs = options.metaTtlMs ?? META_TTL_MS;
   const client = options.client ?? new AsterClient({
-    budget: new RequestBudget({ limitPerMinute: ASTER_NATIVE_DEFAULT_LIMIT, adlReserve: 0, now }), ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}), timeoutMs: options.timeoutMs ?? 8_000,
+    budget: new RequestBudget({ limitPerMinute: ASTER_NATIVE_DEFAULT_LIMIT, now }), ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}), timeoutMs: options.timeoutMs ?? 8_000,
   });
   let catalog: Catalog | null = null, funding: FundingCatalog | null = null;
   let catalogLoading: Promise<Catalog> | null = null, fundingLoading: Promise<FundingCatalog> | null = null;

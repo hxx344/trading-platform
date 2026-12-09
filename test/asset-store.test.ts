@@ -218,16 +218,17 @@ test('资产读取：读取事务出错即释放，不挡另一连接的写入�
   } finally { w.done(); }
 });
 
-test('服务配置：asset 可选，只接受空对象；只配 asset 时可以不写 pairs', () => {
+test('服务配置：asset 可选，只接受空对象；只配 asset 即可启动', () => {
   const base = { secretsFile: '/etc/tp/secrets.json' };
   const only = parseServiceConfig({ ...base, asset: {} });
-  assert.deepEqual([only.asset, only.pairs, only.oil], [{}, [], undefined]);
-  assert.ok(!('asset' in parseServiceConfig({ ...base, pairs: [] })), '没有 asset 时配置与之前相同');
-  assert.deepEqual(parseServiceConfig({ ...base, pairs: [{ id: 'p1', main: 'main', long: 'a', short: 'b' }], asset: {} }).pairs.map(pair => pair.id), ['p1']);
+  assert.deepEqual([only.asset, only.retiredPairs, only.oil], [{}, undefined, undefined]);
+  assert.ok(!('asset' in parseServiceConfig(base)), '没有 asset 时配置里没有它');
+  // A retired `pairs` block next to asset is ignored (docs/pair-removal.md) and does not change the asset block.
+  const withRetired = parseServiceConfig({ ...base, pairs: [{ id: 'p1', main: 'main', long: 'a', short: 'b' }], asset: {} });
+  assert.deepEqual([withRetired.asset, withRetired.retiredPairs], [{}, { count: 1, accounts: ['main', 'a', 'b'] }]);
   assert.throws(() => parseServiceConfig({ ...base, asset: { dataDir: '/x' } }), /asset 无效（本版本只接受空对象 \{\}）/);
   assert.throws(() => parseServiceConfig({ ...base, asset: [] }), /asset 无效/);
   assert.throws(() => parseServiceConfig({ ...base, asset: null }), /asset 无效/);
-  assert.throws(() => parseServiceConfig(base), /pairs/, '一个模块都没有时仍须写 pairs');
   assert.equal(assetSummary(undefined), '');
   assert.match(assetSummary({}), /资产账本已启用/);
 });

@@ -9,7 +9,6 @@ import { basename, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as pause } from 'node:timers/promises';
 import test from 'node:test';
-import { UNWIND_DB_FILE, commandDigest, openUnwindStore } from '../src/aster/unwind-store.ts';
 import { createControl } from '../src/control/main.ts';
 import { DATABASE_FILES } from '../src/data-dir.ts';
 import { createVarLighterModule } from '../src/dex/modules.ts';
@@ -18,7 +17,6 @@ import { createDexServer } from '../src/dex/server.ts';
 import { tokenDigest, type DexTokenPush } from '../src/dex/protocol.ts';
 import type { DexPageRequest } from '../src/dex/ipc.ts';
 import { declareExecutorModule } from '../src/executor-module.ts';
-import { createExecutor } from '../src/executor.ts';
 import { FUNDINGBOOK_FILE } from '../src/fundingbook/store.ts';
 import { createExecutorServer } from '../src/http.ts';
 import { createMarketClient } from '../src/market/ipc.ts';
@@ -37,10 +35,8 @@ import { moduleStates } from '../src/service/module-switch.ts';
 import { optionsSwitchBlockers } from '../src/service/options.ts';
 import { varScreenerHttp } from '../src/service/var-screener.ts';
 import { ContractError } from '../src/contracts.ts';
-import { SIM_TRANSFER_PAIR } from '../src/simulation.ts';
 import { executorSessionId } from '../src/sessions.ts';
 import { TRADE_REQUEST_STATUS_PATH, tradeRequestWritePath, type TradeRequestStatus } from '../src/trade-request.ts';
-import { openStore } from '../src/store.ts';
 import type { ShellView } from '../src/shell-view.ts';
 import { dexCommandFixtureId } from './dex-command-fixture.ts';
 import { createHarness } from './harness.ts';
@@ -346,7 +342,7 @@ test('排行由已配置的合约价差监控挂载', { timeout: 25_000 }, async
   }
 });
 
-test('生产装配：DEX 原路径只读令牌脱敏，ASTER 会话原号重放沿用当前值', { timeout: 15_000 }, async t => {
+test('生产装配：DEX 原路径只读令牌脱敏，已下线的 ASTER 配对路由与状态字段不再提供', { timeout: 15_000 }, async t => {
   const dir = mkdtempSync(join(tmpdir(), 'tp-module-access-'));
   let dex: ReturnType<typeof createDexServer> | undefined;
   let run: ReturnType<typeof runExecutor> | undefined;
@@ -362,14 +358,6 @@ test('生产装配：DEX 原路径只读令牌脱敏，ASTER 会话原号重放�
     }
   });
   const options = serviceOptions(dir);
-  const store = openStore(join(dir, DATABASE_FILES.mainnet));
-  const seed = createExecutor({ store, connectors: [], environment: 'mainnet' });
-  const expected = (() => {
-    try {
-      assert.equal(seed.acquire(), true);
-      return seed.registerTransferPair(SIM_TRANSFER_PAIR).config;
-    } finally { seed.close(); store.close(); }
-  })();
   const dexSocketPath = process.platform === 'win32' ? '\\\\.\\pipe\\module-access-' + randomUUID() : join(dir, 'dex.sock');
   const accountId = 'fixture-dex-account';
   const dexCalls: DexPageRequest[] = [];
@@ -402,28 +390,15 @@ test('生产装配：DEX 原路径只读令牌脱敏，ASTER 会话原号重放�
   assert.equal(maskedBody.balance, '12.5');
   assert.deepEqual(dexCalls.map(({ path, noFetch }) => [path, noFetch]), [['state', undefined], ['state', true]]);
 
-  const path = '/api/transfer-pairs/' + SIM_TRANSFER_PAIR.id + '/config';
-  const { threshold: _threshold, ...unchanged } = expected;
-  const first = { ...unchanged, expected, threshold: '20', requestId: randomUUID() };
-  assert.equal((await post(path, first, { 'x-pa-executor': '1' })).status, 401);
-  assert.equal((await post(path, first, { cookie })).status, 403);
-  assert.equal((await post(path, first, { ...bearer, 'x-pa-executor': '1' })).status, 403);
-  const saved = await post(path, first);
-  assert.equal(saved.status, 200);
-  const current = (await saved.json() as { config: typeof expected }).config;
-  assert.equal(current.threshold, '20');
-  const later = await post(path, { ...first, expected: current, threshold: '30', requestId: randomUUID() });
-  assert.equal(later.status, 200);
-  const replay = await post(path, first);
-  assert.equal(replay.status, 200);
-  assert.equal((await replay.json() as { config: typeof expected }).config.threshold, '30');
-  const mismatch = await post(path, { ...first, threshold: '40' });
-  assert.equal(mismatch.status, 409);
-  assert.equal((await mismatch.json() as { code: string }).code, 'request_reused');
-  const state = await (await page('/api/state')).json() as { transfers: { pairs: { config: typeof expected }[] }; adl: unknown; positions: unknown };
-  assert.equal(state.transfers.pairs[0]!.config.threshold, '30');
-  assert.ok(state.adl);
-  assert.ok(state.positions);
+  // The retired ASTER pairs (docs/pair-removal.md): their routes are gone and the state view no longer carries them.
+  for (const path of ['/api/transfer-pairs/sim-pair/config', '/api/transfer-pairs/sim-pair/enable', '/api/adl/sim-pair/restart', '/api/aster/unwind/preview']) {
+    const retired = await post(path, { requestId: randomUUID() });
+    assert.equal(retired.status, 404, path);
+    assert.equal((await retired.json() as { code: string }).code, 'not_found', path);
+  }
+  for (const path of ['/api/transfer-pairs/sim-pair/history', '/api/adl/incidents', '/api/aster/unwind']) assert.equal((await page(path)).status, 404, path);
+  const state = await (await page('/api/state')).json() as Record<string, unknown>;
+  for (const field of ['transfers', 'adl', 'positions', 'unwind']) assert.equal(field in state, false, field);
 });
 
 test('生产装配：资产只取得页面与循环能力，原会话路由和停机可用', { timeout: 15_000 }, async t => {
@@ -482,14 +457,13 @@ test('真实执行装配拒绝无效清单、关库并允许同目录重启', { 
   const assertClosed = (expected: number) => {
     assert.equal(closed.get(DATABASE_FILES.mainnet), expected, '主库关闭次数');
     assert.equal(closed.get(FUNDINGBOOK_FILE), expected, '资金费组合库关闭次数');
-    assert.equal(closed.get(UNWIND_DB_FILE), expected, 'ASTER 拆单库关闭次数');
     assert.equal(closed.get(MEV_FILE), expected, 'MEV 库关闭次数');
   };
 
   let refused = 0;
   for (const expected of [
     /原生跨所执行 缺少可调用能力：nativeState/,
-    /缺少执行模块声明：asterUnwind/,
+    /缺少执行模块声明：dailyReport/,
     /模块 HTTP 绑定与声明不一致：hynix/,
     /执行模块 asset 绑定了未声明的能力：run/,
     /未知的执行模块声明：extra/,
@@ -578,7 +552,7 @@ function serviceOptions(dir: string, raw: Record<string, unknown> = {}, marketSo
   // Start with an initialized directory. Fresh directory fsync and account locks are Linux-only.
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, 'environment'), 'mainnet\n');
-  const config = activeConfig(parseServiceConfig({ secretsFile: join(dir, 'secrets.json'), pairs: [], ...raw }));
+  const config = activeConfig(parseServiceConfig({ secretsFile: join(dir, 'secrets.json'), ...raw }));
   const offline = async () => { throw new Error('测试仅使用本机行情替身'); };
   return {
     config, secrets: { accounts: new Map(), feishu: null }, dir, port: 0, marketSocketPath,
@@ -651,7 +625,7 @@ async function loadService(scenario?: 'registration-failure' | 'observer-binding
       export * from ${JSON.stringify(assembly)};
       let attempts = 0;
       export function assembleExecutorModules(manifest, expectedKeys) {
-        const { asterUnwind, ...withoutUnwind } = manifest;
+        const { dailyReport, ...withoutDailyReport } = manifest;
         const options = manifest.options;
         const http = options.bindings.http;
         const withRoutes = routes => assemble({ ...manifest,
@@ -665,7 +639,7 @@ async function loadService(scenario?: 'registration-failure' | 'observer-binding
           return withRoutes(http.routes.map(route => route === target ? replace(route) : route));
         };
         switch (attempts++) {
-          case 0: return assemble(withoutUnwind, expectedKeys);
+          case 0: return assemble(withoutDailyReport, expectedKeys);
           case 1: return assemble({
             ...manifest, hynix: { ...manifest.hynix, bindings: manifest.goldoil.bindings },
           }, expectedKeys);
@@ -906,19 +880,12 @@ test('生产回执：control 经执行器到 DEX，独立域按原登录会话�
   assert.notEqual(reads[1]?.tradeSubject, session);
   assert.equal(submitted, 1, '掉答后的查询不向 DEX 重发命令');
 
-  const unwindId = randomUUID(), taskId = randomUUID(), acceptedAt = Date.now();
-  const unwind = openUnwindStore(data);
-  try {
-    unwind.tx(() => unwind.saveCommand({ requestId: unwindId, kind: 'pause', digest: 'fixture-only',
-      sessionDigest: commandDigest(session), taskId, acceptedAt, responseJson: '{}' }));
-  } finally { unwind.close(); }
-  const unwindStatus = statusPath('aster-gtx', 'pause', unwindId);
-  assert.deepEqual(await (await get(unwindStatus)).json(), {
-    domain: 'aster-gtx', operation: 'pause', requestId: unwindId, version: 1, state: 'accepted',
-    receipt: { acceptedAt, reference: { kind: 'aster-unwind-task', id: taskId } }, result: { state: 'unavailable' },
-  });
-  for (const [path, identity] of [[unwindStatus, { cookie: other }], [statusPath('aster-gtx', 'resume', unwindId), { cookie }]] as const) {
-    assert.equal((await (await get(path, identity)).json() as TradeRequestStatus).state, 'unknown');
+  // The retired ASTER pairs' domains (docs/pair-removal.md) are refused as invalid, never read as an unknown outcome.
+  const unwindStatus = statusPath('aster-gtx', 'pause', randomUUID());
+  for (const path of [unwindStatus, statusPath('aster', 'transfer-config', 'exec-v1-' + randomUUID())]) {
+    const refused = await get(path);
+    assert.equal(refused.status, 400, path);
+    assert.equal((await refused.json() as { code: string }).code, 'trade_request_domain', path);
   }
   const token = await (await post('/api/read-token/generate', { name: 'trade-wiring-readonly', scopes: ['public', 'system', 'portfolio'] })).json() as { token: string };
   const calls = reads.length;

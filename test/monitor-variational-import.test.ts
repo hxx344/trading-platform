@@ -81,10 +81,10 @@ test('取舍与计划：没有或过期则导入，同一个或本服务到期�
 
   // planImport: the token follows the monitor's own plan, and leaves the files as they are.
   const existing = { config: { secretsFile: '/x/secrets.json', pairs: [], ...config }, secrets: { accounts: {} } };
-  const plan = planImport({ pairs: [], accounts: [], env: {} }, existing, { secretsFile: '/x/secrets.json', only: [], monitor: { workbench: true }, monitorVariational: { source, current: none, currentError: null } });
+  const plan = planImport(existing, { secretsFile: '/x/secrets.json', monitor: { workbench: true }, monitorVariational: { source, current: none, currentError: null } });
   assert.deepEqual([plan.monitor?.status, plan.monitorVariational?.status, plan.variationalWrite?.token === token], ['skipped', 'added', true]);
   assert.ok(filesUnchanged(plan, existing));
-  const fresh = planImport({ pairs: [], accounts: [], env: {} }, null, { secretsFile: '/x/secrets.json', only: [], monitor: { workbench: true }, monitorVariational: { source, current: none, currentError: null } });
+  const fresh = planImport(null, { secretsFile: '/x/secrets.json', monitor: { workbench: true }, monitorVariational: { source, current: none, currentError: null } });
   assert.equal(fresh.monitorVariational?.status, 'added', '同次启用的行情监控含原油');
   assert.deepEqual(variationalInput(source, '/svc', () => { throw new Error('读不出'); }), { source, current: null, currentError: '读不出' });
 });

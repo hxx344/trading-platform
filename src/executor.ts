@@ -1,4 +1,3 @@
-import { createAsterExecution, DEFAULT_ASTER_EXECUTION_BUDGETS, type AsterExecutionBudgets, type AsterExecutionOptions } from './aster/execution-runtime.ts';
 import type { ExecutionEntryBinding, ExecutionEntryHistory, ExecutionEntryModule } from './execution-entry-contracts.ts';
 import { createExecutionEntryModules, type ExecutionEntryOptions } from './execution-entry-modules.ts';
 import { createExecutorCore, DEFAULT_LEG_BUDGETS, type CoreExecutorOptions, type LegBudgets } from './legs/executor.ts';
@@ -11,13 +10,26 @@ export { WriterLostError } from './legs/executor.ts';
 export type * from './legs/executor.ts';
 export type { GoldOilHeld } from './execution-entry-modules.ts';
 
-export interface Budgets extends LegBudgets, AsterExecutionBudgets {}
-export const DEFAULT_BUDGETS: Readonly<Budgets> = Object.freeze({ ...DEFAULT_LEG_BUDGETS, ...DEFAULT_ASTER_EXECUTION_BUDGETS });
+export type Budgets = LegBudgets;
+export const DEFAULT_BUDGETS: Readonly<Budgets> = DEFAULT_LEG_BUDGETS;
 
 /** The passes the entry schedules apart. */
-export type LoopName = 'jobs' | 'transfers' | 'adl';
+export type LoopName = 'jobs';
 
-export interface ExecutorOptions extends Omit<CoreExecutorOptions, 'budgets'>, AsterExecutionOptions, ExecutionEntryOptions {
+/**
+ * What is left of the retired ASTER pair ledger (docs/pair-removal.md): its tables (migrations 3 and 4) stay as they are,
+ * neither read nor written, so a rollback opens them unchanged. Only its old commands still age out of the commands table
+ * with the history retention, as they did; they have no job, so nothing else would ever remove them.
+ */
+const retiredPairLedger = () => ({
+  api: {},
+  recover() { /* nothing in flight any more */ },
+  retainedCommandKinds: ['transfer-enable', 'transfer-config', 'adl-config', 'adl-restart'],
+  prune: () => ({}),
+  close() { /* nothing open */ },
+});
+
+export interface ExecutorOptions extends Omit<CoreExecutorOptions, 'budgets'>, ExecutionEntryOptions {
   budgets?: Partial<Budgets>;
 }
 
@@ -56,10 +68,7 @@ function bindExecutionHistory<Module extends ExecutionEntryModule>(modules: read
 
 /** Shared wiring for the service, the simulator and standalone executors. */
 export function createExecutor(options: ExecutorOptions) {
-  const {
-    environment = 'simulated', budgets: overrides = {},
-    transfers, adl, positions, enableGuard, transferConfigGuard, adlOnlyEnabledPairs,
-  } = options;
+  const { environment = 'simulated', budgets: overrides = {} } = options;
   // These options came from the enumerable remainder of the original input.
   const coreOptions = Object.fromEntries(CORE_OPTION_KEYS
     .filter(key => Object.prototype.propertyIsEnumerable.call(options, key))
@@ -74,23 +83,18 @@ export function createExecutor(options: ExecutorOptions) {
   const [{ policy, requireAuthority }] = rebalances;
   const lifecycles = declarations.flatMap(module => module.lifecycle ?? []);
   const pairs = Object.fromEntries(Object.entries(registry).map(([market, module]) => [market, module.pair])) as PairExecutionPolicies;
-  const { executor, pairExecution, history, extensionApi: aster } = createExecutorCore({ ...coreOptions, environment, budgets }, {
+  const { executor, pairExecution, history } = createExecutorCore({ ...coreOptions, environment, budgets }, {
     pairs, rebalance: policy, requireRebalanceAuthority: requireAuthority, records: legacyPairRecords,
   }, {
     accountChanged() { for (const lifecycle of lifecycles) lifecycle.accountChanged(); },
     jobFinalized(job) { for (const lifecycle of lifecycles) lifecycle.jobFinalized(job); },
     sendingStopped() { for (const lifecycle of lifecycles) lifecycle.sendingStopped(); },
     close() { for (const lifecycle of lifecycles) lifecycle.close(); },
-  }, authority => createAsterExecution(authority, { environment, budgets, transfers, adl, positions, enableGuard, transferConfigGuard, adlOnlyEnabledPairs }));
+  }, retiredPairLedger);
   const { api, tradeRequests } = bindExecutionEntryModules(modules, { executor, pairExecution });
   // Run one pass in order for simulator callers; the service also schedules each pass independently.
   const { tickJobs } = executor;
-  const { tickTransfers, tickAdl } = aster;
-  const tick = singleFlight(async () => {
-    await tickJobs();
-    await tickTransfers();
-    await tickAdl();
-  });
+  const tick = singleFlight(async () => { await tickJobs(); });
   const executionTradeRequests: TradeRequestStatusReader = {
     writePaths: [
       '/api/confirm', '/api/four-leg/confirm',
@@ -107,9 +111,9 @@ export function createExecutor(options: ExecutorOptions) {
     },
   };
   const historyApi = bindExecutionHistory(modules, history);
-  const execution = Object.assign(executor, api, aster, { tick, budgets });
+  const execution = Object.assign(executor, api, { tick, budgets });
   return Object.assign(execution, historyApi, {
-    tradeRequestReaders: { execution: executionTradeRequests, aster: aster.asterTradeRequests },
+    tradeRequestReaders: { execution: executionTradeRequests },
   });
 }
 

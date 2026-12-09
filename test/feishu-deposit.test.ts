@@ -31,7 +31,7 @@ function fixture(t: TestContext, reply?: () => Response) {
   const state = { at: 2_000_000_000_000, fail: false };
   const sent: string[] = [];
   const open = (check?: (key: string, text: string) => number | null) => createNotifier({
-    file, events: () => [], latestSeq: () => 0, pairs: () => [], incidentPair: () => null, log: () => {},
+    file, events: () => [], latestSeq: () => 0, log: () => {},
     feishu: { webhook: 'https://example.invalid', secret: null }, now: () => state.at, chainArbNotificationExpiry: check,
     fetchImpl: async (_url, init) => {
       sent.push(cardTexts(JSON.parse(String(init.body)) as Record<string, unknown>)); return reply?.() ?? Response.json({ code: state.fail ? 1 : 0 });

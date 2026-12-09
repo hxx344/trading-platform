@@ -208,7 +208,7 @@ test('数据目录环境标记：新目录记下首次环境；模拟用过的�
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-test('执行器实盘环境：拒绝模拟连接器与 ASTER 划转/ADL/持仓；页面与状态标明实盘', () => {
+test('执行器实盘环境：拒绝模拟连接器；页面与状态标明实盘', () => {
   const h = createHarness();
   try {
     const [binance, bybit] = createLiveConnectors({ accounts: ACCOUNTS }, new Map(Object.entries(KEYS)) as never);
@@ -216,13 +216,11 @@ test('执行器实盘环境：拒绝模拟连接器与 ASTER 划转/ADL/持仓�
     const ex = createExecutor(base);
     assert.equal(ex.environment, 'mainnet');
     assert.throws(() => createExecutor({ ...base, connectors: [binance, h.bybit] }), code('live_transport_refused'));
-    assert.throws(() => createExecutor({ ...base, transfers: h.aster }), code('live_transport_refused'));
-    assert.throws(() => createExecutor({ ...base, adl: h.asterTrading }), code('live_transport_refused'));
-    assert.throws(() => createExecutor({ ...base, positions: h.asterTrading }), code('live_transport_refused'));
     assert.equal(createExecutor({ ...base, notionalLimits: undefined }).notionalLimits(), null);
     assert.throws(() => ex.registerAccount({ ...binanceBinding(), environment: 'simulated' }), code('environment'));
   } finally { h.dispose(); }
-  assert.ok(LIVE_PAGE.includes('<title>执行器（实盘金丝雀）</title>') && LIVE_PAGE.includes('确认执行（实盘）') && LIVE_PAGE.includes('ASTER 保证金平衡（实盘未接入）'));
+  assert.ok(LIVE_PAGE.includes('<title>执行器（实盘金丝雀）</title>') && LIVE_PAGE.includes('确认执行（实盘）'));
+  assert.ok(!LIVE_PAGE.includes('ASTER 保证金平衡') && !PAGE.includes('ASTER 保证金平衡'), '后备页不再有配对划转段落');
   assert.ok(!LIVE_PAGE.includes('模拟') && PAGE.includes('确认执行（模拟）'));
 });
 

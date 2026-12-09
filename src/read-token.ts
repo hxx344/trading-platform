@@ -345,11 +345,6 @@ export const READ_TOKEN_ROUTES: readonly { path: string | RegExp; scope: ReadSco
   { path: '/api/feishu-alerts', scope: 'system', query: [] },
   { path: '/api/state', scope: 'portfolio', query: ['jobs'] },
   { path: /^\/api\/jobs\/[0-9a-f-]{36}$/i, scope: 'portfolio', query: [] },
-  { path: /^\/api\/transfer-pairs\/[0-9A-Za-z_-]{1,64}\/history$/, scope: 'portfolio', query: ['before', 'limit'] },
-  // Pure local samples.sqlite read (src/service/balance-samples.ts), no exchange call.
-  { path: /^\/api\/transfer-pairs\/[0-9A-Za-z_-]{1,64}\/balances$/, scope: 'portfolio', query: ['range'] },
-  { path: /^\/api\/adl\/pairs\/[0-9A-Za-z_-]{1,64}\/incidents$/, scope: 'portfolio', query: ['before', 'limit'] },
-  { path: '/api/aster/unwind/state', scope: 'portfolio', query: ['pairId'] },
   { path: '/api/logs', scope: 'portfolio', query: ['before', 'limit'] },
   { path: '/api/logs/problems', scope: 'portfolio', query: ['before', 'limit'] },
   { path: '/api/oil/state', scope: 'portfolio', query: [] },
@@ -444,8 +439,8 @@ export function readTokenNewsView<T extends { items: readonly { url: string | nu
 
 /**
  * What a token without the portfolio scope reads of /api/status (docs/mcp.md 8.4): only the listed fields. The full
- * answer carries the Feishu outbox's recent texts (fills, alerts, executions), the account streams, the transfer
- * settings and the monitors' summaries, which are account and strategy data; a top-level field added later stays out.
+ * answer carries the Feishu outbox's recent texts (fills, alerts, executions) and the monitors' summaries, which are
+ * account and strategy data; a top-level field added later stays out.
  * The execution loops keep their counts and times but not the last error's text, which is the same line the (portfolio)
  * log has.
  */
@@ -464,11 +459,10 @@ export function readTokenSystemStatus(view: Record<string, unknown>): Record<str
         ? ((view.health as { loops: unknown[] }).loops).map(row => row !== null && typeof row === 'object' ? (({ lastError: _, ...rest }) => rest)(row as Record<string, unknown>) : row) : undefined }
       : null,
     dependencies,
-    samples: view.samples ?? null,
     ...(view.watch !== undefined ? { watch: view.watch } : {}),
     feishu: pick(view.feishu, ['configured', 'pending', 'retrying', 'lastSentAt', 'lastError', 'nextRetryAt', 'retentionMs']),
     ...(view.monitor !== undefined ? { monitor: pick(view.monitor, ['available', 'error']) } : {}),
-    omitted: '令牌没有 portfolio 范围：飞书消息原文、账户行情流、划转设置与各监控摘要不提供',
+    omitted: '令牌没有 portfolio 范围：飞书消息原文与各监控摘要不提供',
   };
 }
 

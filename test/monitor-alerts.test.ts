@@ -300,7 +300,7 @@ test('读取已保存的值：格式不对时按默认启动并提示，后台�
 test('飞书队列：notify 返回消息编号，按编号读送达状态，没有机器人时为 null', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'tp-alerts-outbox-'));
   let fail = true, at = T0;
-  const base = { events: () => [], latestSeq: () => 0, pairs: () => [], incidentPair: () => null, now: () => at, log: () => undefined };
+  const base = { events: () => [], latestSeq: () => 0, now: () => at, log: () => undefined };
   const notifier = createNotifier({ ...base, file: join(dir, 'notify.sqlite'), feishu: { webhook: 'https://open.feishu.cn/open-apis/bot/v2/hook/abcdefgh', secret: null },
     fetchImpl: async () => fail ? new Response('{}', { status: 500 }) : new Response('{"code":0}', { status: 200 }) });
   const off = createNotifier({ ...base, file: join(dir, 'off.sqlite'), feishu: null });
@@ -321,7 +321,7 @@ test('飞书队列：notify 返回消息编号，按编号读送达状态，没�
 test('飞书队列：过期记录在启动后的第一次发送时清理，之后每小时清理一次', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'tp-alerts-prune-'));
   let at = T0;
-  const notifier = createNotifier({ events: () => [], latestSeq: () => 0, pairs: () => [], incidentPair: () => null, now: () => at, log: () => undefined, file: join(dir, 'notify.sqlite'), feishu: null });
+  const notifier = createNotifier({ events: () => [], latestSeq: () => 0, now: () => at, log: () => undefined, file: join(dir, 'notify.sqlite'), feishu: null });
   try {
     // A key written eight days ago (the clock is set back only to write it).
     const old = (key: string) => { const keep = at; at = T0 - 8 * 86_400_000; try { return notifier.notifyOnce(key, 'x'); } finally { at = keep; } };

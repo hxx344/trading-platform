@@ -1,14 +1,11 @@
-// The service's two operator files. config.json chooses the listen address and port, the request budget and the pairs by account name;
+// The service's two operator files. config.json chooses the listen address and port, the request budget and the modules;
 // secrets.json holds each account's wallet triple and the Feishu robot. Both are read through the same owner-and-mode
 // check as the live canary files, and no message built here carries a key or a webhook.
 import { parseListenConfig } from './listen-config.ts';
 export { DEFAULT_PORT, parseListenHost, urlHost } from './listen-config.ts';
 import { isAbsolute } from 'node:path';
-import { ContractError, PAIR_ID, VENUES, exactKeys, exactSecretKeys, integer, parseTransferConfig, reject, type TransferConfig } from '../contracts.ts';
+import { ContractError, VENUES, exactKeys, exactSecretKeys, integer } from '../contracts.ts';
 import { IP_CEILING, parseAsterCredentials, type AsterCredentials } from '../aster/client.ts';
-import { DEFAULT_ADL_BUDGETS } from '../adl.ts';
-import { parseAdlConfig, type AdlConfig } from '../adl-contracts.ts';
-import { DEFAULT_POSITIONS_BUDGETS } from '../positions.ts';
 import { parsePrivateJson, readPrivateFile } from '../live/setup.ts';
 import type { Venue } from '../contracts.ts';
 import type { LiveCredentials } from '../live/values.ts';
@@ -25,17 +22,26 @@ export { MODULE_KEYS, PARKABLE_MODULES, type ParkableModule } from './module-con
 
 const ACCOUNT_NAME = /^[0-9A-Za-z_-]{1,64}$/;
 export const FEISHU_HOOK = /^https:\/\/open\.(feishu\.cn|larksuite\.com)\/open-apis\/bot\/v2\/hook\/[0-9A-Za-z_-]{8,128}$/;
-export const FEISHU_SECRET_RE = /^[\x21-\x7e]{1,128}$/;
-export const MAX_PAIRS = 20;
-/** `adl` seeds the pair's ADL settings when it is first registered; afterwards the page owns them. */
-export interface ServicePair { id: string; main: string; long: string; short: string; transfer: TransferConfig; adl?: AdlConfig }
+export const FEISHU_SECRET_RE = /^[!-~]{1,128}$/;
+/** The main process's shared Aster client limit when config.json has no budget (docs/pair-removal.md 第 5 节第 3 步). */
+export const DEFAULT_ASTER_LIMIT_PER_MINUTE = 1_200;
+/**
+ * What is left in config.json of the retired ASTER pairs (docs/pair-removal.md): the `pairs` block and `budget.adlReserve`
+ * are accepted and ignored, kept for a rollback to a version before the removal. The account names the pairs named stay
+ * reserved: Aster 接针 may not take one of them (their keys stay in secrets.json for that rollback).
+ */
+export interface RetiredPairs { count: number; accounts: string[] }
 export interface ServiceConfig {
   port: number;
   /** One more address listened on besides 127.0.0.1 (say the server's Tailscale IP); null for loopback only. */
   host: string | null;
-  budget: { limitPerMinute: number; adlReserve: number };
+  /** The main process's shared Aster client (Aster 接针 on the oil Binance identity, and its crash cleanup); all normal priority. */
+  budget: { limitPerMinute: number };
   secretsFile: string;
-  pairs: ServicePair[];
+  /** Present when config.json still has a `pairs` block; nothing runs on it. */
+  retiredPairs?: RetiredPairs;
+  /** config.json still has `budget.adlReserve`, which no longer does anything. */
+  retiredAdlReserve?: true;
   /** The oil module's Binance/Bybit/OKX execution accounts and caps; absent means the service runs as before (oil-config.ts). */
   oil?: OilConfig;
   /** The read-only market monitors (monitor-config.ts); absent means no monitor page. */
@@ -48,7 +54,7 @@ export interface ServiceConfig {
   asterWick?: AsterWickServiceConfig;
   /** MEV 套利（以太坊主网同链 DEX 原子套利，支持本地托管与远端节点 Worker，docs/mev.md）；没有就不开。 */
   mev?: MevServiceConfig;
-  /** The scheduled ASTER summary card (summary.ts); absent: every 60 minutes. 0 turns it off. */
+  /** The scheduled summary card (summary.ts); absent: every 60 minutes. 0 turns it off. */
   summary?: { intervalMinutes: number };
   /** Where the heartbeat for the second server's main-watch goes (watch.ts); absent: none is pushed. */
   watch?: WatchConfig;
@@ -78,66 +84,24 @@ export interface ServiceSecrets {
   /** The heartbeat's shared token; needed with config.json `watch`. */ watch?: WatchSecret;
 }
 
-const perMinute = (ms: number): number => Math.ceil(60_000 / ms);
-/** The part of a pair's idle weight that does not depend on its check interval: both position displays, both ADL history scans. */
-const FIXED_PAIR_WEIGHT = 2 * 5 * perMinute(DEFAULT_POSITIONS_BUDGETS.positionsRefreshMs) + 2 * 50 * perMinute(DEFAULT_ADL_BUDGETS.adlScanIntervalMs);
-/** Both balances (weight 5 each) at every check. */
-const checkWeight = (checkIntervalMs: number): number => 2 * 5 * perMinute(checkIntervalMs);
-/** Weight one pair spends a minute when idle: both balances every check, both position displays, both ADL history scans. */
-export function pairWeightPerMinute(pair: ServicePair): number {
-  return checkWeight(pair.transfer.checkIntervalMs) + FIXED_PAIR_WEIGHT;
+/**
+ * The account names a retired `pairs` block names, read leniently: the block is not validated any more (a rollback target
+ * validates it), only well-formed names are kept as reserved.
+ */
+function retiredPairAccounts(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const names = raw.flatMap(item => item !== null && typeof item === 'object' && !Array.isArray(item)
+    ? (['main', 'long', 'short'] as const).map(key => (item as Record<string, unknown>)[key]).filter((name): name is string => typeof name === 'string' && ACCOUNT_NAME.test(name))
+    : []);
+  return [...new Set(names)];
 }
-/** Room above the idle use for takeover checks, transfers and catch-up history pages. */
-const BUDGET_HEADROOM = 100;
 
-/** A registered pair as far as the budget is concerned (a pair view or a stored record). */
-export interface BudgetedPair { id: string; enabled: boolean; config: { checkIntervalMs: number } }
-export interface IdleWeight { needed: number; available: number; limitPerMinute: number; adlReserve: number }
-/**
- * The idle weight of the pairs at their stored check intervals, against the limit less the ADL reserve. Counted are
- * the configured pairs (what the budget was sized for at start) and any other registered pair still switched on.
- * `change` puts one pair at another interval.
- */
-export function idleWeight(config: ServiceConfig, pairs: readonly BudgetedPair[], change?: { pairId: string; checkIntervalMs: number }): IdleWeight {
-  const stored = new Map(pairs.map(pair => [pair.id, pair]));
-  const intervals = new Map(config.pairs.map(pair => [pair.id, stored.get(pair.id)?.config.checkIntervalMs ?? pair.transfer.checkIntervalMs]));
-  for (const pair of pairs) if (pair.enabled && !intervals.has(pair.id)) intervals.set(pair.id, pair.config.checkIntervalMs);
-  if (change && intervals.has(change.pairId)) intervals.set(change.pairId, change.checkIntervalMs);
-  let needed = BUDGET_HEADROOM;
-  for (const ms of intervals.values()) needed += checkWeight(ms) + FIXED_PAIR_WEIGHT;
-  return { needed, available: config.budget.limitPerMinute - config.budget.adlReserve, limitPerMinute: config.budget.limitPerMinute, adlReserve: config.budget.adlReserve };
-}
-/**
- * Refuses a check interval that would push the idle weight over the limit less the ADL reserve, naming the shortest
- * interval that fits. A change that adds nothing (the same or a longer interval) always passes, so a database whose
- * intervals already overrun the budget at start still takes edits; the pair's current interval is therefore always
- * usable, and the shortest named is never longer than it.
- */
-export function checkIntervalBudget(config: ServiceConfig, pairs: readonly BudgetedPair[], pairId: string, checkIntervalMs: number): void {
-  const before = idleWeight(config, pairs), after = idleWeight(config, pairs, { pairId, checkIntervalMs });
-  if (after.needed <= after.available || after.needed <= before.needed) return;
-  const current = pairs.find(pair => pair.id === pairId)?.config.checkIntervalMs ?? checkIntervalMs;
-  // The others' use stays; what is left buys this many balance checks a minute.
-  const checks = Math.floor((after.available - (before.needed - checkWeight(current))) / 10);
-  const limit = `每分钟上限 ${after.limitPerMinute} 减去 ADL 预留 ${after.adlReserve} 后的 ${after.available}`;
-  const over = `检查间隔 ${checkIntervalMs} 毫秒会使空闲请求权重约为每分钟 ${after.needed}，超过${limit}`;
-  if (checks < 1) reject('budget_exceeded', `${over}；其余配对已用满，不得短于当前的 ${current} 毫秒（约 ${seconds(current)} 秒）；要更短请调大 config.json 的 budget.limitPerMinute`, 409);
-  const shortest = Math.min(current, Math.max(1_000, Math.ceil(60_000 / checks)));
-  reject('budget_exceeded', `${over}；当前最短可用 ${shortest} 毫秒（约 ${seconds(shortest)} 秒）`, 409);
-}
-const seconds = (ms: number): number => Math.ceil(ms / 100) / 10;
-
-/**
- * Refuses to switch on a pair that is not in config.json when its idle use would push the weight over the limit less
- * the ADL reserve: the budget was sized for the configured pairs only, and an enabled left-over pair is counted on top.
- * A pair already counted (configured, or already on) adds nothing and passes.
- */
-export function enableBudget(config: ServiceConfig, pairs: readonly BudgetedPair[], pairId: string): void {
-  const pair = pairs.find(item => item.id === pairId);
-  if (!pair) return;
-  const before = idleWeight(config, pairs), after = idleWeight(config, pairs.map(item => item.id === pairId ? { ...item, enabled: true } : item));
-  if (after.needed <= after.available || after.needed <= before.needed) return;
-  reject('budget_exceeded', `配对 ${pairId} 不在 config.json 中，启用后按它的检查间隔 ${pair.config.checkIntervalMs} 毫秒计入，配对空闲时每分钟约需请求权重 ${after.needed}，超过每分钟上限 ${after.limitPerMinute} 减去 ADL 预留 ${after.adlReserve} 后的 ${after.available}；请先在设置页调大它的检查间隔，或把它写进 config.json 并调大 budget.limitPerMinute`, 409);
+/** The `--check-config` notes for what config.json still carries of the retired pairs. */
+export function retiredNotes(config: Pick<ServiceConfig, 'retiredPairs' | 'retiredAdlReserve'>): string[] {
+  return [
+    ...(config.retiredPairs ? [`ASTER 配对已下线，config.json 的 pairs（${config.retiredPairs.count} 个）不再生效，保留供回退到旧版本`] : []),
+    ...(config.retiredAdlReserve ? ['ASTER 配对已下线，budget.adlReserve 已不起作用'] : []),
+  ];
 }
 
 const fail = (name: string, error: unknown): Error => new Error(`${name}无效：${error instanceof ContractError || error instanceof Error ? error.message : '格式错误'}`);
@@ -146,12 +110,10 @@ export function parseServiceConfig(raw: unknown): ServiceConfig {
   if (raw !== null && typeof raw === 'object' && !Array.isArray(raw) && Object.hasOwn(raw, 'crossex') && (raw as Record<string, unknown>).crossex !== undefined) {
     throw new Error('CrossEx 模块已移除，不支持 config.json 中的 crossex 字段，请先从 config.json 删除该字段后再启动');
   }
-  // pairs may be left out only when another module is there: at least one module must be configured.
-  // Legacy `ondo` blocks stay tolerated and ignored after module removal so existing servers upgrade without failing boot.
+  // The retired pairs (docs/pair-removal.md) and the legacy `ondo` block stay tolerated and ignored, so existing servers
+  // upgrade without failing boot; no module at all is a valid start too (the page is up, modules come in from the import).
   const modules = raw !== null && typeof raw === 'object' ? MODULE_KEYS.filter(key => Object.hasOwn(raw, key)) : [];
-  const hasLegacyOndo = raw !== null && typeof raw === 'object' && Object.hasOwn(raw, 'ondo');
-  const hasModule = modules.length > 0 || hasLegacyOndo;
-  const value = exactKeys(raw, hasModule ? ['secretsFile'] : ['secretsFile', 'pairs'], ['port', 'host', 'budget', 'summary', 'watch', ...MODULE_FLAGS.map(module => module.key), 'disabledModules', 'ondo', ...(hasModule ? ['pairs', ...modules] : [])]);
+  const value = exactKeys(raw, ['secretsFile'], ['port', 'host', 'budget', 'summary', 'watch', ...MODULE_FLAGS.map(module => module.key), 'disabledModules', 'ondo', 'pairs', ...modules]);
   const disabledModules = parseDisabledModules(value.disabledModules, modules);
   const oil = modules.includes('oil') ? parseOilConfig(value.oil) : undefined;
   const options = modules.includes('options') ? parseOptionsConfig(value.options) : undefined;
@@ -159,34 +121,13 @@ export function parseServiceConfig(raw: unknown): ServiceConfig {
   const asset = modules.includes('asset') ? parseAssetConfig(value.asset) : undefined;
   const asterWick = modules.includes('asterWick') ? parseAsterWickConfig(value.asterWick) : undefined;
   const mev = modules.includes('mev') ? parseMevConfig(value.mev) : undefined;
-  const pairsInput: unknown = hasModule && value.pairs === undefined ? [] : value.pairs;
   if (typeof value.secretsFile !== 'string' || !isAbsolute(value.secretsFile)) throw new Error('secretsFile 必须是绝对路径');
   const { port, host } = parseListenConfig(value);
   const budgetRaw = exactKeys(value.budget ?? {}, [], ['limitPerMinute', 'adlReserve']);
-  // No pair at all is a valid start: the page is up, and pairs come in from the workbench import there.
-  if (!Array.isArray(pairsInput) || pairsInput.length > MAX_PAIRS) throw new Error(`pairs 须为列表，最多 ${MAX_PAIRS} 个配对`);
-  const pairs = pairsInput.map((item, index) => {
-    const pair = exactKeys(item, ['id', 'main', 'long', 'short'], ['transfer', 'adl']);
-    const name = (key: 'main' | 'long' | 'short'): string => {
-      if (typeof pair[key] !== 'string' || !ACCOUNT_NAME.test(pair[key])) throw new Error(`第 ${index + 1} 个配对的 ${key} 须为账户名（字母、数字、_ 或 -）`);
-      return pair[key];
-    };
-    if (typeof pair.id !== 'string' || !PAIR_ID.test(pair.id)) throw new Error(`第 ${index + 1} 个配对的 id 无效`);
-    const result: ServicePair = { id: pair.id, main: name('main'), long: name('long'), short: name('short'), transfer: parseTransferConfig(pair.transfer) };
-    if (pair.adl !== undefined) {
-      try { result.adl = parseAdlConfig(pair.adl); } catch (error) { throw new Error(`配对 ${result.id} 的 adl 无效：${error instanceof Error ? error.message : '格式错误'}`); }
-    }
-    if (new Set([result.main, result.long, result.short]).size !== 3) throw new Error(`配对 ${result.id} 的主账户、多侧与空侧须是三个不同的账户`);
-    return result;
-  });
-  if (new Set(pairs.map(pair => pair.id)).size !== pairs.length) throw new Error('配对 id 重复');
-  // One sub-account in two pairs would have two balancers moving its money.
-  const subs = pairs.flatMap(pair => [pair.long, pair.short]);
-  if (new Set(subs).size !== subs.length) throw new Error('同一子账户不能出现在两个配对或同一配对两侧');
+  const retiredPairs: RetiredPairs | undefined = value.pairs === undefined ? undefined : { count: Array.isArray(value.pairs) ? value.pairs.length : 0, accounts: retiredPairAccounts(value.pairs) };
   if (asterWick) {
-    const pairAccounts = new Set(pairs.flatMap(pair => [pair.main, pair.long, pair.short]));
-    if (pairAccounts.has(asterWick.asterAccount)) {
-      throw new Error(`asterWick.asterAccount（${asterWick.asterAccount}）不能与划转配对共用账户，请为 Aster 接针配置独立专用账户`);
+    if (retiredPairs?.accounts.includes(asterWick.asterAccount)) {
+      throw new Error(`asterWick.asterAccount（${asterWick.asterAccount}）是已下线 ASTER 配对的账户（config.json 的 pairs 保留供回退），请为 Aster 接针配置独立专用账户`);
     }
     if (asterWick.binanceSource === 'oil') {
       if (!(oil && oil.accounts.some(a => a.venue === 'binance'))) {
@@ -199,12 +140,7 @@ export function parseServiceConfig(raw: unknown): ServiceConfig {
       throw new Error(`asterWick.binanceSource 为 dedicated 时，binanceAccount.accountId（${asterWick.binanceAccount.accountId}）不能与 oil.accounts 的 Binance 账户相同；如需共用请将 binanceSource 设为 oil`);
     }
   }
-  // The routine reads must fit under the limit less the ADL reserve, or balance reads and scans are refused all the time.
-  const needed = pairs.reduce((sum, pair) => sum + pairWeightPerMinute(pair), BUDGET_HEADROOM);
-  const limitPerMinute = budgetRaw.limitPerMinute === undefined ? Math.max(1200, Math.ceil(needed * 6 / 5)) : integer(budgetRaw.limitPerMinute, 100, IP_CEILING, '每分钟请求权重上限');
-  if (limitPerMinute > IP_CEILING) throw new Error(`${pairs.length} 个配对每分钟约需请求权重 ${needed}，加两成余量为 ${limitPerMinute}，超过本服务可用的 ${IP_CEILING}；请减少配对或调大 checkIntervalMs`);
-  const adlReserve = budgetRaw.adlReserve === undefined ? Math.floor(limitPerMinute / 6) : integer(budgetRaw.adlReserve, 0, limitPerMinute - 50, 'ADL 预留权重');
-  if (limitPerMinute - adlReserve < needed) throw new Error(`${pairs.length} 个配对每分钟约需请求权重 ${needed}，而每分钟上限 ${limitPerMinute} 减去 ADL 预留 ${adlReserve} 只剩 ${limitPerMinute - adlReserve}；请调大 budget.limitPerMinute 或去掉 budget 使用自动值`);
+  const limitPerMinute = budgetRaw.limitPerMinute === undefined ? DEFAULT_ASTER_LIMIT_PER_MINUTE : integer(budgetRaw.limitPerMinute, 100, IP_CEILING, '每分钟请求权重上限');
   const summary = value.summary === undefined ? undefined : { intervalMinutes: integer(exactKeys(value.summary, ['intervalMinutes'], []).intervalMinutes, 0, 1_440, '定时摘要间隔（分钟，0 为关闭）') };
   const watch = value.watch === undefined ? undefined : parseWatchConfig(value.watch);
   const flags: Partial<Record<typeof MODULE_FLAGS[number]['key'], false>> = {};
@@ -213,7 +149,7 @@ export function parseServiceConfig(raw: unknown): ServiceConfig {
     if (setting !== undefined && typeof setting !== 'boolean') throw new Error(`${key} 须为 true 或 false（${description}，不写为开启）`);
     if (setting === false) flags[key] = false;
   }
-  return { port, host, budget: { limitPerMinute, adlReserve }, secretsFile: value.secretsFile, pairs, ...(oil ? { oil } : {}), ...(options ? { options } : {}), ...(monitor ? { monitor } : {}), ...(asset ? { asset } : {}), ...(summary ? { summary } : {}), ...(asterWick ? { asterWick } : {}), ...(mev ? { mev } : {}), ...(watch ? { watch } : {}), ...flags, ...(disabledModules.length ? { disabledModules } : {}) };
+  return { port, host, budget: { limitPerMinute }, secretsFile: value.secretsFile, ...(retiredPairs ? { retiredPairs } : {}), ...(budgetRaw.adlReserve !== undefined ? { retiredAdlReserve: true as const } : {}), ...(oil ? { oil } : {}), ...(options ? { options } : {}), ...(monitor ? { monitor } : {}), ...(asset ? { asset } : {}), ...(summary ? { summary } : {}), ...(asterWick ? { asterWick } : {}), ...(mev ? { mev } : {}), ...(watch ? { watch } : {}), ...flags, ...(disabledModules.length ? { disabledModules } : {}) };
 }
 
 function parseDisabledModules(raw: unknown, configured: readonly string[]): ParkableModule[] {
@@ -277,24 +213,16 @@ export function loadServiceConfig(path: string, read = readPrivateFile): Service
 }
 
 /**
- * A transfer is signed by the main account's API wallet without a user, so the venue knows the account only by that
- * signer: it must not also sign for a sub-account (Python margin_balance refuses the same).
+ * Aster 接针's API wallet must not also sign for an account of the retired pairs: their keys stay in secrets.json for a
+ * rollback, and the old version would share that signer's nonce queue with the wick. Names without keys are skipped.
  */
-export function assertDistinctSigners(config: ServiceConfig, secrets: ServiceSecrets): void {
-  const signer = (name: string): string => secrets.accounts.get(name)!.signer.toLowerCase();
-  const subSigners = new Map(config.pairs.flatMap(pair => [pair.long, pair.short]).map(name => [signer(name), name]));
-  for (const pair of config.pairs) {
-    const shared = subSigners.get(signer(pair.main));
-    if (shared !== undefined) throw new Error(`主账户 ${pair.main} 与子账户 ${shared} 使用同一个 API 钱包；划转不带 user，必须为主账户单独配置 API 钱包`);
-  }
-  if (config.asterWick) {
-    const wickSigner = signer(config.asterWick.asterAccount);
-    for (const pair of config.pairs) {
-      for (const name of [pair.main, pair.long, pair.short]) {
-        if (signer(name) === wickSigner) {
-          throw new Error(`Aster 接针专用账户 ${config.asterWick.asterAccount} 与配对账户 ${name} 使用同一个 signer；为防队列争抢 ADL/划转，须使用独立 API 钱包`);
-        }
-      }
+export function assertDistinctSigners(config: Pick<ServiceConfig, 'asterWick' | 'retiredPairs'>, secrets: Pick<ServiceSecrets, 'accounts'>): void {
+  if (!config.asterWick || !config.retiredPairs) return;
+  const wick = secrets.accounts.get(config.asterWick.asterAccount);
+  if (!wick) return;
+  for (const name of config.retiredPairs.accounts) {
+    if (secrets.accounts.get(name)?.signer.toLowerCase() === wick.signer.toLowerCase()) {
+      throw new Error(`Aster 接针专用账户 ${config.asterWick.asterAccount} 与已下线配对的账户 ${name} 使用同一个 signer；回退到旧版本时两者会争抢同一 nonce 队列，须使用独立 API 钱包`);
     }
   }
 }
@@ -303,13 +231,9 @@ export function loadServiceSecrets(config: ServiceConfig, read = readPrivateFile
   const raw = parsePrivateJson(read(config.secretsFile, '密钥文件'), '密钥文件');
   // parseAsterCredentials never quotes a key; other messages name only account names and fields.
   try {
-    const neededAccounts = [
-      ...config.pairs.flatMap(pair => [pair.main, pair.long, pair.short]),
-      ...(config.asterWick ? [config.asterWick.asterAccount] : []),
-    ];
     const secrets = parseServiceSecrets(
       raw,
-      [...new Set(neededAccounts)],
+      config.asterWick ? [config.asterWick.asterAccount] : [],
       config.oil?.accounts.map(account => account.venue) ?? [],
       config.options !== undefined,
       config.asterWick?.binanceSource === 'dedicated',

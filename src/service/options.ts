@@ -455,7 +455,7 @@ export function createOptionsSupervisor(config: OptionsConfig, credentials: Live
           failed = true;
           // One message per reason per process start: a retry failing the same way every minute stays quiet.
           const reason = problem.reason;
-          tell(() => notifyOnce(`options:start:${reason}:${startedAt}`, `【期权未启动】${OPTIONS_START_REASONS[reason]}；ASTER 划转与 ADL 等其他模块照常运行，${every}`));
+          tell(() => notifyOnce(`options:start:${reason}:${startedAt}`, `【期权未启动】${OPTIONS_START_REASONS[reason]}；其他模块照常运行，${every}`));
         }
         await context.pause(retryMs);
         if (context.stopped()) break;

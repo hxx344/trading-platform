@@ -1,12 +1,10 @@
 import { apyxTradeRequests } from '../apyx/http.ts';
-import { asterUnwindTradeRequests } from '../aster/module-http.ts';
 import { asterWickTradeRequests } from '../aster-wick/http.ts';
 import { mevTradeRequests } from '../mev/http.ts';
 import { optionsTradeRequests } from '../options/module-http.ts';
 import type { TradeRequestStatusReaders } from '../trade-request.ts';
 
 interface IndependentTradeViews {
-  unwind?: Parameters<typeof asterUnwindTradeRequests>[0];
   asterWick?: Parameters<typeof asterWickTradeRequests>[0];
   apyx?: Parameters<typeof apyxTradeRequests>[0];
   apyxFlashLoop?: Parameters<typeof apyxTradeRequests>[1];
@@ -16,7 +14,6 @@ interface IndependentTradeViews {
 
 export function independentTradeRequestReaders(views: IndependentTradeViews): TradeRequestStatusReaders {
   return {
-    'aster-gtx': asterUnwindTradeRequests(views.unwind),
     'aster-wick': asterWickTradeRequests(views.asterWick),
     apyx: apyxTradeRequests(views.apyx, views.apyxFlashLoop),
     options: optionsTradeRequests(views.options),

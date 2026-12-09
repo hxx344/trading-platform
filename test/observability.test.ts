@@ -1,5 +1,5 @@
 // What makes trouble visible: the crash marker a dying process leaves, the health watch over the market and control
-// processes, the user streams and the perpetual venues, and the Feishu texts for the executor's attention events.
+// processes and the perpetual venues, and the Feishu texts for the executor's attention events.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { EventEmitter } from 'node:events';
 import { join } from 'node:path';
 import { CRASH_FILE, clearCrashRecord, crashReportKey, installCrashGuard, readCrashRecord } from '../src/crash-guard.ts';
-import { FEED_DOWN_AFTER_MS, HEALTH_REPEAT_MS, PROCESS_DOWN_AFTER_MS, STREAM_DOWN_AFTER_MS, createHealthWatch, type StreamRow } from '../src/service/health-watch.ts';
+import { FEED_DOWN_AFTER_MS, HEALTH_REPEAT_MS, PROCESS_DOWN_AFTER_MS, createHealthWatch } from '../src/service/health-watch.ts';
 import { describeEvent } from '../src/service/feishu.ts';
 import type { PerpetualStatusView } from '../src/monitor/perpetual.ts';
 import { LOOP_WINDOW_MS, createHostStatus } from '../src/host-status.ts';
@@ -51,10 +51,10 @@ test('崩溃兜底：Promise 拒绝的不是 Error 时也记下原值', () => {
 function watchHarness() {
   const clock = { now: 0 };
   const sent: string[] = [];
-  const state = { market: true, instance: 'm1', control: true, streams: [] as StreamRow[], perpetual: null as PerpetualStatusView | null };
+  const state = { market: true, instance: 'm1', control: true, perpetual: null as PerpetualStatusView | null };
   const watch = createHealthWatch({
     marketSocketPath: '/run/market.sock', controlPort: 4700, now: () => clock.now, notify: text => sent.push(text),
-    streams: () => state.streams, perpetual: () => state.perpetual,
+    perpetual: () => state.perpetual,
     probeMarket: async () => { if (!state.market) throw new Error('connect ECONNREFUSED'); return { instance: state.instance }; },
     probeControl: async () => { if (!state.control) throw new Error('fetch failed'); },
   });
@@ -90,31 +90,26 @@ test('依赖巡检：行情进程断开满 30 秒才告警，持续时每 30 分
   assert.equal(sent.length, 4);
 });
 
-test('依赖巡检：ASTER 用户推送断开满 1 分钟告警；永续行情某所断流满 2 分钟告警一次，停用的不算，采集器关掉时不报恢复', async () => {
+test('依赖巡检：永续行情某所断流满 2 分钟告警一次，停用的不算，采集器关掉时不报恢复', async () => {
   const { sent, state, step } = watchHarness();
-  state.streams = [{ account: 'main', connected: false, since: null, lastError: 'socket hang up' }];
   const venue = (id: string, status: string) => ({ id, status, lastMessageAt: 1, error: null });
   state.perpetual = { running: true, venues: [venue('binance', 'stale'), venue('okx', 'disabled')] } as unknown as PerpetualStatusView;
   await step(0);
-  await step(STREAM_DOWN_AFTER_MS);
+  await step(FEED_DOWN_AFTER_MS - 10_000);
+  assert.equal(sent.length, 0, '未满 2 分钟不告警');
+  await step(10_000);
   assert.equal(sent.length, 1);
-  assert.match(sent[0]!, /^【ASTER 用户推送断开】账户 main：socket hang up/);
-  await step(FEED_DOWN_AFTER_MS);
-  assert.equal(sent.filter(text => text.startsWith('【永续行情断流】')).length, 1);
-  assert.match(sent.find(text => text.startsWith('【永续行情断流】'))!, /binance：数据过期，最后一条消息在/);
-  const before = sent.length;
+  assert.match(sent[0]!, /^【永续行情断流】binance：数据过期，最后一条消息在/);
+  assert.ok(!sent.some(text => text.includes('okx')), '停用的交易所不算断流');
   await step(HEALTH_REPEAT_MS);
   assert.equal(sent.filter(text => text.startsWith('【永续行情断流')).length, 1, '断流不重复');
-  assert.ok(sent.slice(before).some(text => text.startsWith('【ASTER 用户推送断开仍未恢复】')));
   state.perpetual = null;
-  state.streams = [{ account: 'main', connected: true, since: 1, lastError: null }];
   await step(10_000);
-  assert.ok(sent.some(text => text.startsWith('【ASTER 用户推送断开恢复】')));
   assert.ok(!sent.some(text => text.startsWith('【永续行情断流恢复】')));
 });
 
 test('飞书：委托待核对、追价策略身份不一致、四腿偏离与暂停各发一次', () => {
-  const row = (type: string, detail: object, jobId = 'job-0000-1111') => describeEvent({ seq: 1, at: 0, type, json: JSON.stringify(detail), jobId }, () => null);
+  const row = (type: string, detail: object, jobId = 'job-0000-1111') => describeEvent({ seq: 1, at: 0, type, json: JSON.stringify(detail), jobId });
   const mismatch = row('operation-mismatch', { op: 'op-1' });
   assert.match(mismatch?.text ?? '', /^【委托待人工核对】/);
   assert.equal(mismatch?.onceKey, 'operation-mismatch:op-1');
@@ -166,21 +161,19 @@ test('Linux 内存显示可回收页缓存，并在缺失 MemAvailable 时回退
   assert.equal((await host.read()).memory.usedPercent, 90);
 });
 
-test('服务连线汇总：行情、控制面、用户推送、永续行情与心跳各一行，没配置的不列', async () => {
+test('服务连线汇总：行情、控制面、永续行情与心跳各一行，没配置的不列', async () => {
   const { state, watch, step, clock } = watchHarness();
   assert.deepEqual(watch.connections(null).map(item => [item.id, item.state]), [['market', 'unknown'], ['control', 'unknown']]);
   state.control = false;
-  state.streams = [{ account: 'main', connected: true, since: 1, lastError: null }, { account: 'hedge', connected: false, since: null, lastError: 'x' }];
   const venue = (id: string, status: string) => ({ id, status, lastMessageAt: 1, error: null });
   state.perpetual = { running: true, venues: [venue('binance', 'live'), venue('okx', 'stale'), venue('gate', 'disabled')] } as unknown as PerpetualStatusView;
   await step(0);
   const heartbeat = { url: 'https://watch.example', lastOkAt: clock.now - 10_000, lastReady: true, failures: 0, lastError: null, lastErrorAt: null };
   const lines = watch.connections(heartbeat);
-  assert.deepEqual(lines.map(item => [item.id, item.state]), [['market', 'ok'], ['control', 'down'], ['streams', 'down'], ['perpetual', 'warn'], ['heartbeat', 'ok']]);
-  assert.match(lines[2]!.detail, /1\/2 已连接；断开：hedge/);
-  assert.match(lines[3]!.detail, /1\/2 个交易所正常；okx 数据过期/);
-  assert.equal(watch.connections({ ...heartbeat, failures: 2, lastError: '超时' })[4]?.state, 'warn');
-  assert.equal(watch.connections({ ...heartbeat, lastOkAt: clock.now - 10 * 60_000, failures: 3, lastError: '超时' })[4]?.state, 'down');
+  assert.deepEqual(lines.map(item => [item.id, item.state]), [['market', 'ok'], ['control', 'down'], ['perpetual', 'warn'], ['heartbeat', 'ok']]);
+  assert.match(lines[2]!.detail, /1\/2 个交易所正常；okx 数据过期/);
+  assert.equal(watch.connections({ ...heartbeat, failures: 2, lastError: '超时' })[3]?.state, 'warn');
+  assert.equal(watch.connections({ ...heartbeat, lastOkAt: clock.now - 10 * 60_000, failures: 3, lastError: '超时' })[3]?.state, 'down');
 });
 
 test('顶栏：负载取 CPU、内存与最满的可读磁盘中最高的；往返耗时分级；服务连线有断开为红、有异常为黄', () => {
@@ -226,11 +219,11 @@ test('依赖巡检：告警入队失败时不记作已发，下一轮补发首�
   const clock = { now: 0 };
   const sent: string[] = [], logs: string[] = [];
   let failing = false;
-  const state = { market: true, instance: 'm1', streams: [] as StreamRow[], perpetual: null as PerpetualStatusView | null };
+  const state = { market: true, instance: 'm1', perpetual: null as PerpetualStatusView | null };
   const watch = createHealthWatch({
     marketSocketPath: '/run/market.sock', now: () => clock.now, log: line => logs.push(line),
     notify: text => { if (failing) throw new Error('database is locked'); sent.push(text); },
-    streams: () => state.streams, perpetual: () => state.perpetual,
+    perpetual: () => state.perpetual,
     probeMarket: async () => { if (!state.market) throw new Error('connect ECONNREFUSED'); return { instance: state.instance }; },
   });
   const step = async (ms: number) => { clock.now += ms; await watch.tick(); };
@@ -261,38 +254,31 @@ test('依赖巡检：告警入队失败时不记作已发，下一轮补发首�
   await step(1_000);
   assert.equal(sent.filter(text => text.startsWith('【永续行情断流恢复】')).length, 1);
 
-  // A user stream down: a failed first post is retried on the next tick, not after HEALTH_REPEAT_MS.
-  sent.length = 0;
-  state.streams = [{ account: 'a1', connected: false, since: null, lastError: null }];
-  await step(0);
-  failing = true;
-  await step(STREAM_DOWN_AFTER_MS);
-  failing = false;
-  await step(1_000);
-  assert.equal(sent.filter(text => text.startsWith('【ASTER 用户推送断开】')).length, 1);
   // A recovery with no queued alert posts nothing.
-  state.streams = [{ account: 'a2', connected: false, since: null, lastError: null }];
+  sent.length = 0;
+  const feed = (id: string, status: string) => ({ running: true, venues: [{ id, status, lastMessageAt: null, error: null }] } as unknown as PerpetualStatusView);
+  state.perpetual = feed('okx', 'stale');
   await step(1_000);
-  state.streams = [{ account: 'a2', connected: true, since: 1, lastError: null }];
+  state.perpetual = feed('okx', 'live');
   await step(1_000);
-  assert.ok(!sent.some(text => text.includes('账户 a2')), '未告警过的恢复不发');
+  assert.ok(!sent.some(text => text.includes('okx')), '未告警过的恢复不发');
   // An alert that came due but never got queued, for a problem that ended before the queue came back: posted once with
   // its recovery; repeated failures log once.
-  state.streams = [{ account: 'a3', connected: false, since: null, lastError: null }];
+  state.perpetual = feed('gate', 'stale');
   await step(0);
   failing = true;
   const logged = logs.length;
-  await step(STREAM_DOWN_AFTER_MS);
+  await step(FEED_DOWN_AFTER_MS);
   await step(1_000);
   assert.equal(logs.slice(logged).filter(line => /未能入队/.test(line)).length, 1, '连续失败只记一行');
-  state.streams = [{ account: 'a3', connected: true, since: 1, lastError: null }];
+  state.perpetual = feed('gate', 'live');
   await step(1_000);
-  assert.equal(watch.view().incidents.some(item => item.key === 'stream:a3'), true, '补报未入队前保留');
+  assert.equal(watch.view().incidents.some(item => item.key === 'feed:gate'), true, '补报未入队前保留');
   failing = false;
   await step(1_000);
-  assert.equal(sent.filter(text => text.startsWith('【ASTER 用户推送断开（已恢复）】账户 a3')).length, 1);
+  assert.equal(sent.filter(text => text.startsWith('【永续行情断流（已恢复）】gate：')).length, 1);
   await step(1_000);
-  assert.equal(sent.filter(text => text.includes('账户 a3')).length, 1);
+  assert.equal(sent.filter(text => text.includes('gate')).length, 1);
 
   // A market restart whose notice cannot be queued: the market still reads as up, the notice goes out next tick.
   sent.length = 0;
@@ -318,7 +304,6 @@ test('依赖巡检：DEX 与行情服务版本升级换新实例（build 变化�
     now: () => clock.now,
     log: line => logs.push(line),
     notify: text => sent.push(text),
-    streams: () => [],
     probeMarket: async () => ({ ...marketState }),
     probeDex: async () => ({ ...dexState }),
   });

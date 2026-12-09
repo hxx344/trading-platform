@@ -138,7 +138,7 @@ test('飞书：原油任务的确认、完成各发一次，同一任务同一�
   const file = join(h.dir, 'notify.sqlite');
   const events = (after: number, limit: number) => h.store.db.prepare('SELECT seq, type, at, json, job_id AS jobId FROM events WHERE seq > ? ORDER BY seq LIMIT ?').all(after, limit) as never;
   const latestSeq = () => (h.store.db.prepare('SELECT COALESCE(MAX(seq), 0) AS seq FROM events').get() as { seq: number }).seq;
-  const notifier = createNotifier({ file, events, latestSeq, pairs: () => [], incidentPair: () => null, job: id => h.ex.jobView(id), feishu: { webhook: 'https://open.feishu.cn/open-apis/bot/v2/hook/abcdefgh', secret: 'sec' }, fetchImpl: async () => { throw new Error('不发送'); }, now: () => h.clock.now, log: () => undefined });
+  const notifier = createNotifier({ file, events, latestSeq, job: id => h.ex.jobView(id), feishu: { webhook: 'https://open.feishu.cn/open-apis/bot/v2/hook/abcdefgh', secret: 'sec' }, fetchImpl: async () => { throw new Error('不发送'); }, now: () => h.clock.now, log: () => undefined });
   const texts = () => { const db = new DatabaseSync(file); try { return (db.prepare('SELECT text FROM outbox ORDER BY id').all() as { text: string }[]).map(row => row.text); } finally { db.close(); } };
   try {
     notifier.poll();
@@ -160,15 +160,14 @@ test('飞书：原油任务的确认、完成各发一次，同一任务同一�
   } finally { notifier.close(); }
 }));
 
-test('服务配置：oil 可选；有 oil 时 pairs 可省略、密钥须含对应交易所；没有 oil 时不接受交易所密钥；报错不回显密钥', () => {
+test('服务配置：oil 可选；没有任何模块也可启动、有 oil 时密钥须含对应交易所；没有 oil 时不接受交易所密钥；报错不回显密钥', () => {
   const oil = { notionalLimits: { perJob: '200', openPer24h: '1000' }, accounts: [{ venue: 'binance', accountId: '123456789', accountMode: 'standard', credentialVersion: 1 }] };
-  const plain = parseServiceConfig({ secretsFile: '/etc/tp/secrets.json', pairs: [] });
+  const plain = parseServiceConfig({ secretsFile: '/etc/tp/secrets.json' });
   assert.equal(plain.oil, undefined);
   assert.equal(oilSummary(plain.oil), '');
-  assert.throws(() => parseServiceConfig({ secretsFile: '/etc/tp/secrets.json' }), /pairs/);
-  assert.throws(() => parseServiceConfig({ secretsFile: '/etc/tp/secrets.json', pairs: [], oil: undefined, extra: 1 }), /不支持的字段/);
+  assert.throws(() => parseServiceConfig({ secretsFile: '/etc/tp/secrets.json', oil: undefined, extra: 1 }), /不支持的字段/);
   const config = parseServiceConfig({ secretsFile: '/etc/tp/secrets.json', oil });
-  assert.deepEqual(config.pairs, []);
+  assert.equal(config.retiredPairs, undefined);
   assert.equal(config.oil!.accounts[0]!.environment, 'mainnet');
   assert.match(oilSummary(config.oil), /原油执行账户 Binance \*\*\*6789（standard，凭据版本 1）（不设名义金额上限）$/);
   // notionalLimits is a leftover of v0.49.2 and earlier: accepted in any shape, never required, never applied.
@@ -315,17 +314,17 @@ test('服务进程：配置 oil 时启动检查失败则拒绝启动并释放账
   }
 });
 
-test('导入工作台：已有只含 oil 的配置时追加 ASTER 配对，oil 与交易所密钥原样保留', async () => {
+test('导入工作台：已有只含 oil 的配置时 oil 与交易所密钥原样保留，不写 pairs', async () => {
   const { planImport, previewImport } = await import('../src/service/import-workbench.ts');
   const oil = { notionalLimits: { perJob: '200', openPer24h: '1000' }, accounts: [{ venue: 'binance', accountId: '123456789', accountMode: 'standard', credentialVersion: 1 }] };
   const existing = { config: { secretsFile: '/x/secrets.json', oil }, secrets: { accounts: {}, binance: { apiKey: KEY, apiSecret: SECRET } } };
-  const plan = planImport({ pairs: [], accounts: [], env: {} }, existing, { secretsFile: '/x/secrets.json' });
+  const plan = planImport(existing, { secretsFile: '/x/secrets.json' });
   assert.deepEqual(plan.config.oil, oil);
-  assert.deepEqual(plan.config.pairs, []);
+  assert.equal(plan.config.pairs, undefined);
   assert.deepEqual(plan.secrets.binance, { apiKey: KEY, apiSecret: SECRET });
-  assert.deepEqual(previewImport({ pairs: [], accounts: [], env: {} }, existing, { secretsFile: '/x/secrets.json' }).items, []);
+  assert.deepEqual(previewImport(existing, { secretsFile: '/x/secrets.json' }).oil, []);
   // Exchange keys without oil accounts in config.json stay refused, as before.
-  assert.throws(() => planImport({ pairs: [], accounts: [], env: {} }, { config: { secretsFile: '/x/secrets.json', pairs: [] }, secrets: existing.secrets }, { secretsFile: '/x/secrets.json' }), /现有密钥文件未通过检查/);
+  assert.throws(() => planImport({ config: { secretsFile: '/x/secrets.json' }, secrets: existing.secrets }, { secretsFile: '/x/secrets.json' }), /现有密钥文件未通过检查/);
 });
 
 test('启动提示：未结束的原油任务所在交易所不在配置里（或整个 oil 已删）时逐条告警，配置齐全时不提示', () => {

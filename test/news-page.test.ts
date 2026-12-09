@@ -46,7 +46,7 @@ test('时间与连接文案：今天只显示时分秒；断开时说明关闭�
 test('路由与侧栏：#/news 在「市场与机会」行情监控之后', () => {
   assert.deepEqual(parseRoute('#/news'), { page: 'news' });
   assert.deepEqual(breadcrumbOf({ page: 'news' }), { workspace: '市场与机会', page: '快讯' });
-  const market = workspaceGroups(new Set(['monitor', 'news', 'pairs'])).find(group => group.id === 'market');
+  const market = workspaceGroups(new Set(['monitor', 'news', 'status'] as const)).find(group => group.id === 'market');
   assert.deepEqual(market?.entries, ['monitor', 'news']);
 });
 

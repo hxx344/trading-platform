@@ -17,7 +17,7 @@ import { guardModuleSwitch } from '../src/service/module-guard.ts';
 import { changesText, moduleStates, parseModuleSwitches, planModuleSwitch } from '../src/service/module-switch.ts';
 import { SWITCH_EFFECTS, switchBody, switchConfirm, type ModuleState } from '../web/src/module-switch-form.ts';
 
-const base = { secretsFile: '/etc/tp/secrets.json', pairs: [] };
+const base = { secretsFile: '/etc/tp/secrets.json' };
 const stateOf = (config: Record<string, unknown>) => Object.fromEntries(moduleStates(config).map(item => [item.key, item.state]));
 
 test('配置：disabledModules 里的模块照常校验，但服务启动用的配置不含它们', () => {
@@ -30,9 +30,10 @@ test('配置：disabledModules 里的模块照常校验，但服务启动用的�
   assert.equal(active.disabledModules, undefined);
   assert.ok(config.monitor, 'activeConfig 不改动原对象');
   assert.equal(parseServiceConfig({ ...base, asset: {} }).disabledModules, undefined);
-  // A switched-off block still has to be valid, and still lets `pairs` be left out.
+  // A switched-off block still has to be valid; switching off the only module leaves a config the service starts on.
   assert.throws(() => parseServiceConfig({ ...base, monitor: { nope: 1 }, disabledModules: ['monitor'] }));
-  assert.deepEqual(parseServiceConfig({ secretsFile: base.secretsFile, asset: {}, disabledModules: ['asset'] }).pairs, []);
+  const parked = parseServiceConfig({ secretsFile: base.secretsFile, asset: {}, disabledModules: ['asset'] });
+  assert.deepEqual([parked.disabledModules, activeConfig(parked).asset, parked.retiredPairs], [['asset'], undefined, undefined]);
   assert.throws(() => parseServiceConfig({ ...base, asset: {}, disabledModules: ['oil'] }), /oil 没有对应的配置块/);
   assert.throws(() => parseServiceConfig({ ...base, asset: {}, disabledModules: ['asset', 'asset'] }), /重复/);
   assert.throws(() => parseServiceConfig({ ...base, asset: {}, disabledModules: ['mev'] }), /disabledModules 须为列表/);
@@ -77,9 +78,9 @@ test('页面请求：modules 只接受已知模块的布尔值，不能和导入
   for (const modules of [undefined, {}, [], { news: 'off' }, { news: 1 }, { varLighter: false }, { mev: false }, { asterWick: false }, { crossex: false }, { nope: true }]) {
     assert.throws(() => parseImportBody({ action: 'modules', modules }), (error: unknown) => error instanceof ContractError && error.status === 400 && error.code === 'import_modules', JSON.stringify(modules));
   }
-  assert.throws(() => parseImportBody({ action: 'modules', modules: { news: false }, pairs: ['p1'] }), /不能和导入内容一起提交/);
+  assert.throws(() => parseImportBody({ action: 'modules', modules: { news: false }, oil: true }), /不能和导入内容一起提交/);
   assert.throws(() => parseImportBody({ action: 'modules', modules: { news: false }, monitor: true }), /不能和导入内容一起提交/);
-  assert.throws(() => parseImportBody({ action: 'import', pairs: ['p1'], modules: { news: false } }), /只能用于模块开关/);
+  assert.throws(() => parseImportBody({ action: 'import', oil: true, modules: { news: false } }), /只能用于模块开关/);
   assert.throws(() => parseImportBody({ action: 'preview', modules: { news: false } }), /只能用于模块开关/);
   assert.throws(() => parseModuleSwitches(null), /modules 须为对象/);
 });
@@ -89,7 +90,7 @@ test('导入助手：模块开关只改 config.json，检查后重启；检查�
   const conf = join(root, 'conf'), dir = join(root, 'import'), data = join(root, 'svc');
   for (const path of [conf, dir, data]) mkdirSync(path);
   const configFile = join(conf, 'config.json'), secretsFile = join(conf, 'secrets.json');
-  const original = { secretsFile, pairs: [], monitor: { anthropic: {} }, asset: {} };
+  const original = { secretsFile, monitor: { anthropic: {} }, asset: {} };
   writeFileSync(secretsFile, fileText({ accounts: {}, feishu: null }), { mode: 0o600 });
   writeFileSync(configFile, fileText(original), { mode: 0o600 });
   const secretsText = readFileSync(secretsFile, 'utf8');
@@ -191,7 +192,7 @@ test('服务受理前：关闭正忙的模块被拒绝并说明原因；开启�
   // Switching on, switching off what is already off, and modules without a probe pass.
   guardModuleSwitch({ action: 'modules', modules: { oil: true, options: false, asset: false, news: false } }, states, probes);
   guardModuleSwitch({ action: 'preview' }, states, probes);
-  guardModuleSwitch({ action: 'import', pairs: ['p1'] }, states, probes);
+  guardModuleSwitch({ action: 'import', oil: true }, states, probes);
   assert.deepEqual(calls, []);
   guardModuleSwitch({ action: 'modules', modules: { oil: false } }, states, { oil: () => [] });
   assert.throws(() => guardModuleSwitch({ action: 'modules', modules: { nope: false } }, states, probes), (error: unknown) => error instanceof ContractError && error.status === 400);

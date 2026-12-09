@@ -1,10 +1,9 @@
 import { createMarketClient, type MarketClient } from '../market/ipc.ts';
 import { readFundingRankingSnapshot } from '../market/funding-ranking-client.ts';
-// The ASTER service entry: margin-balance transfers and ADL emergency handling of the configured pairs on mainnet.
-// It owns a dedicated data directory, listens on loopback (and on the one address config.host names) and takes no pair over by itself: a configured pair is
-// registered switched off, and only switching it on in the page (after the takeover checks) hands its accounts to this
-// service. Pairs dropped from the config are switched off at start.
-import { randomUUID } from 'node:crypto';
+// The trading service entry on mainnet: the two-leg markets, native spreads and the other modules config.json and the
+// page switch on. It owns a dedicated data directory and listens on loopback (and on the one address config.host names).
+// The ASTER pairs (margin-balance transfers, ADL, bilateral unwind) are retired (docs/pair-removal.md): their config,
+// keys and tables are left as they are for a rollback, and nothing here reads or writes them.
 import { networkInterfaces } from 'node:os';
 import { existsSync, mkdirSync } from 'node:fs';
 import { dirname, isAbsolute, join } from 'node:path';
@@ -12,15 +11,9 @@ import { parseArgs } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { openStore } from '../store.ts';
 import { createExecutor, type Executor } from '../executor.ts';
-import type { PairRecord } from '../transfer.ts';
 import { DATABASE_FILES, assertDedicatedDataDir, claimDataDirEnvironment } from '../data-dir.ts';
 import { openSessionStore, sessionEpoch } from '../sessions.ts';
-import { holdAccountLocks } from '../live/setup.ts';
-import { AsterClient, RequestBudget, type AsterCredentials } from '../aster/client.ts';
-import { AsterTransferConnector } from '../aster/transfer.ts';
-import { AsterTradingConnector } from '../aster/trading.ts';
-import { createAsterDepthStream } from '../aster/depth-stream.ts';
-import { createAsterUnwind } from '../aster/unwind.ts';
+import { AsterClient, RequestBudget } from '../aster/client.ts';
 import type { WebApp } from '../web-assets.ts';
 import { readComponentBuild } from '../component-build.ts';
 import { checkSocketOptions, runExecutor } from '../runtime.ts';
@@ -29,11 +22,10 @@ import { guardModuleSwitch } from './module-guard.ts';
 import { declareExecutorModule } from '../executor-module.ts';
 import { assembleExecutorModules, SERVICE_MODULE_KEYS, type ServiceModuleManifest } from './executor-modules.ts';
 import { prepareObserverModules } from './observer-modules.ts';
-import { asterPageState } from './aster-page.ts';
-import { asterLedgerExecution, nativeSpreadExecution, verifyAsterLedgerExecution, verifyNativeSpreadExecution } from './executor-capabilities.ts';
-import { activeConfig, assertDistinctSigners, checkIntervalBudget, enableBudget, idleWeight, loadServiceConfig, loadServiceSecrets, urlHost, type FeishuSecret, type ServiceConfig, type ServiceSecrets } from './config.ts';
+import { nativeSpreadExecution, verifyNativeSpreadExecution } from './executor-capabilities.ts';
+import { activeConfig, assertDistinctSigners, loadServiceConfig, loadServiceSecrets, retiredNotes, urlHost, type FeishuSecret, type ServiceConfig, type ServiceSecrets } from './config.ts';
 import { configFingerprint, fingerprintReader } from './config-fingerprint.ts';
-import { accountKey, ContractError, TRANSFER_CONFIG_KEYS, VENUE_NAMES, parseTransferConfig, type AccountBinding, type TransferConfig, type Venue } from '../contracts.ts';
+import { accountKey, ContractError, VENUE_NAMES, type AccountBinding, type Venue } from '../contracts.ts';
 import type { VenueConnector } from '../connector.ts';
 import { createVariationalConnector } from '../live/variational.ts';
 import { createHyperliquidConnector } from '../live/hyperliquid.ts';
@@ -52,14 +44,12 @@ import { createNativeSpreadDetails, type NativeVenueMarket } from '../native-spr
 import { createNativeSpreadFunding } from '../native-spread/funding.ts';
 import { createNativeRules } from '../native-spread/rules.ts';
 import { PASSWORD_FILE, hashPassword, loadPasswordHash, type PasswordHash } from '../login-password.ts';
-import { createTakeoverGuard } from './takeover.ts';
 import { MONITOR_OUTBOX_FILE, createNotifier, sendFeishu, type EventRow, type Notifier } from './feishu.ts';
 import { buildDirectAlertPayload, buildTextAlertPayload, type FeishuCard } from './feishu-card.ts';
 import { redactDiagnostic } from '../redact-diagnostic.ts';
-import { healthCategory, mevCategory, openAlertSettings, optionsCategory, unwindCategory, type AlertGroup } from './feishu-alerts.ts';
+import { healthCategory, mevCategory, openAlertSettings, optionsCategory, type AlertGroup } from './feishu-alerts.ts';
 import type { AlertHooks, AlertRobot } from '../monitor/alerts.ts';
-import { createStreamStatus, runUserStream, type SocketLike } from './stream.ts';
-import { balanceWindow, createBalanceSamples, type BalanceSamples } from './balance-samples.ts';
+import type { SocketLike } from './stream.ts';
 import { submitImportRequest } from './import-channel.ts';
 import { readImportResult } from './import-handoff.ts';
 import { legacyUpdateJob } from './update-legacy.ts';
@@ -82,7 +72,6 @@ import { mevModule } from '../mev/module.ts';
 import { dexModule } from '../dex/executor-module.ts';
 import { dexTradeRequestReader } from '../dex/http.ts';
 import { independentTradeRequestReaders } from './independent-trade-requests.ts';
-import { asterLedgerModule, asterUnwindModule } from '../aster/module.ts';
 import { asterWickModule } from '../aster-wick/module.ts';
 import { readLocalBinanceL205 } from '../aster-wick/scanner.ts';
 import { openAsterWick, type AsterWickManager, type AsterWickOptions } from './aster-wick.ts';
@@ -123,12 +112,9 @@ import type { VarScreenerOptions } from '../var-screener/feed.ts';
 
 const NOTIFY_MS = 2_000;
 const SUMMARY_TICK_MS = 5_000;
-/** How often the stored balances are looked at for the trend chart; a pair gets at most one sample a minute. */
-const SAMPLE_MS = 30_000;
 /** How often the update loop looks whether a version check is due (update.ts decides). */
 const UPDATE_TICK_MS = 15_000;
 const FINAL_FLUSH_MS = 5_000;
-const CONFIG_SESSION = 'service-config';
 /** Under systemd's TimeoutStopSec (30 s), leaving time for the final alert flush. */
 const DRAIN_MS = 20_000;
 /** Longer than the lease a crashed instance leaves behind (60 s). */
@@ -136,14 +122,8 @@ const LEASE_WAIT_MS = 65_000;
 
 export interface ServiceWiring {
   executor: Executor;
-  trading: AsterTradingConnector;
+  /** The main process's shared Aster client: Aster 接针 on the oil Binance identity and its crash cleanup (config.budget). */
   client: AsterClient;
-  /** Address → credentials of every configured account. */
-  byAddress: Map<string, AsterCredentials>;
-  /** Sub-account addresses with a user stream. */
-  streamed: string[];
-  /** Accounts of the configured pairs and of left-over pairs that may still write (enabled or ADL open); all locked. */
-  writable: string[];
   /** Config changes that did not apply, for the operator. */
   warnings: string[];
 }
@@ -189,36 +169,16 @@ function nativeVenueMarket(market: VenueMarketSource): NativeVenueMarket {
   };
 }
 
-/** Builds the connectors and the executor on an open store and brings the registered pairs in line with the config. */
+/** Builds the connectors and the executor on an open store and takes the writer lease. */
 export async function wireService(config: ServiceConfig, secrets: ServiceSecrets, store: ReturnType<typeof openStore>, { fetchImpl, now = Date.now, log = (line: string) => process.stderr.write(`${line}\n`), leaseWaitMs = LEASE_WAIT_MS, oil, getOilRules, variationalConnector, hyperliquidConnector, venueConnectors = [], enableNativeSpreads, syncVariationalAccount, syncHyperliquidAccount, syncVenueAccounts, configuredExternalVenues, checkExternalNativeConflict }: { fetchImpl?: (url: string, init: RequestInit) => Promise<Response>; now?: () => number; log?: (line: string) => void; leaseWaitMs?: number; oil?: OilRuntime; getOilRules?: () => OilRulesRuntime | undefined; variationalConnector?: VenueConnector; hyperliquidConnector?: VenueConnector; venueConnectors?: readonly VenueConnector[]; enableNativeSpreads?: boolean; syncVariationalAccount?: (executor: Executor) => void; syncHyperliquidAccount?: (executor: Executor) => void; syncVenueAccounts?: (executor: Executor) => void; configuredExternalVenues?: () => readonly Venue[]; checkExternalNativeConflict?: (symbol: string, venues: readonly Venue[]) => void } = {}): Promise<ServiceWiring> {
   assertDistinctSigners(config, secrets);
-  const address = (name: string): string => secrets.accounts.get(name)!.user;
-  const byAddress = new Map([...secrets.accounts.values()].map(item => [item.user, item]));
-  const credentials = (accountId: string): AsterCredentials => {
-    const found = byAddress.get(accountId);
-    if (!found) throw new Error(`账户 ***${accountId.slice(-4)} 没有配置密钥`);
-    return found;
-  };
   const budget = new RequestBudget({ ...config.budget, now });
   const client = new AsterClient({ budget, ...(fetchImpl ? { fetchImpl } : {}) });
-  const subAccounts = [...new Set(config.pairs.flatMap(pair => [address(pair.long), address(pair.short)]))];
-  const transfers = new AsterTransferConnector({ client, credentials, knownAccounts: () => subAccounts, now });
-  const trading = new AsterTradingConnector({ client, credentials, now });
-  const takeoverGuard = createTakeoverGuard({ transfers, trading, now });
-  const configured = new Set(config.pairs.map(pair => pair.id));
-  // A pair left in the database but no longer in config.json can still be switched on from the page; the budget was
-  // sized without it, so it must fit on top before the takeover checks spend any weight.
-  const enableGuard = async (pair: Readonly<PairRecord>): Promise<void> => {
-    if (!configured.has(pair.id)) enableBudget(config, executor.transferPairSettings(), pair.id);
-    await takeoverGuard(pair);
-  };
-  // A new check interval from the page must fit the request budget, like the config's do at start.
-  const transferConfigGuard = (pairId: string, next: Readonly<TransferConfig>, pairs: readonly { id: string; enabled: boolean; config: TransferConfig }[]): void => checkIntervalBudget(config, pairs, pairId, next.checkIntervalMs);
   // With oil or Variational / screener, enable native spreads and register available connectors.
   const nativeSpreads = !!oil || !!enableNativeSpreads || !!store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='native_spread_rules'").get();
   const connectors = [...(oil?.connectors ?? []), ...(variationalConnector ? [variationalConnector] : []), ...(hyperliquidConnector ? [hyperliquidConnector] : []), ...venueConnectors];
   let readHynixPeers: ReturnType<typeof executorHynixPeers> | undefined;
-  const executor: Executor = createExecutor({ store, connectors, environment: 'mainnet', now, transfers, adl: trading, positions: trading, enableGuard, transferConfigGuard, adlOnlyEnabledPairs: true,
+  const executor: Executor = createExecutor({ store, connectors, environment: 'mainnet', now,
     ...(nativeSpreads ? { nativeRules: createNativeRules } : {}),
     ...(checkExternalNativeConflict ? { checkExternalNativeConflict } : {}),
     checkHynixRebalance(venue, key, held) {
@@ -249,70 +209,8 @@ export async function wireService(config: ServiceConfig, secrets: ServiceSecrets
       ...venueConnectors.map(connector => connector.venue).filter(venue => executor.accounts().some(account => account.venue === venue)),
     ];
     for (const text of strandedOilJobs(executor, oil?.config, extraVenues)) { log(text); warnings.push(text); }
-    for (const pair of executor.transferPairs()) {
-      if (configured.has(pair.id) || !pair.enabled) continue;
-      await executor.setTransferEnabled({ pairId: pair.id, enabled: false, requestId: randomUUID() }, CONFIG_SESSION);
-      log(`配对 ${pair.id} 已不在配置中，已停用`);
-    }
-    const known = new Map(executor.transferPairSettings().map(pair => [pair.id, pair.config]));
-    for (const pair of config.pairs) {
-      // A new pair starts switched off; changing its accounts switches it off.
-      // Its transfer and ADL settings from the config are only a starting value: after the first registration the page
-      // owns them, so a known pair is registered with what is stored (a pair dropped and added back keeps them too).
-      // Stored settings the current rules no longer accept would fail the registration and with it an account change;
-      // the config's take their place, and the operator is told.
-      const saved = ((stored: TransferConfig | undefined): TransferConfig | undefined => {
-        if (!stored) return undefined;
-        try { parseTransferConfig(stored, { strict: true }); return stored; }
-        catch (error) {
-          // Sent to Feishu at startup with the other warnings, so the operator sees what the page values were replaced with.
-          const changed = TRANSFER_CONFIG_KEYS.filter(key => String(stored[key]) !== String(pair.transfer[key])).map(key => `${key} ${String(stored[key]).slice(0, 40)} → ${pair.transfer[key]}`);
-          const text = `配对 ${pair.id} 库里的划转参数不符合当前规则（${error instanceof Error ? error.message : String(error)}），已改用 config.json 的 transfer${changed.length ? `（${changed.join('、')}）` : ''}；请在设置页核对`;
-          log(text); warnings.push(text);
-          return undefined;
-        }
-      })(known.get(pair.id));
-      try {
-        executor.registerTransferPair({ id: pair.id, mainAccountId: address(pair.main), long: address(pair.long), short: address(pair.short), config: saved ?? pair.transfer });
-      } catch (error) {
-        const text = `配对 ${pair.id} 登记失败，保持原记录：${error instanceof Error ? error.message : String(error)}`;
-        log(text); warnings.push(text);
-        continue;
-      }
-      // Logged only, like the ADL line below: it holds at every start until the config matches the page.
-      const differs = saved ? TRANSFER_CONFIG_KEYS.filter(key => saved[key] !== pair.transfer[key]) : [];
-      if (saved && differs.length) log(`配对 ${pair.id} 配置里的 transfer 只在首次登记时作为初始值，页面当前为 ${differs.map(key => `${key}=${saved[key]}`).join('、')}，以页面为准`);
-      // The workbench's settings may have turned automatic reduction off; a pair already known keeps the page's.
-      if (pair.adl && !known.has(pair.id)) {
-        try { executor.setAdlConfig({ pairId: pair.id, requestId: randomUUID(), ...pair.adl }, CONFIG_SESSION); }
-        catch (error) {
-          // Not retried at the next start (the pair is known by then), so the operator sets it in the page.
-          const text = `配对 ${pair.id} 已登记，但配置里的 ADL 初始值未写入（${error instanceof Error ? error.message : String(error)}），当前为自动减仓开、单批 1000；请在页面设置`;
-          log(text); warnings.push(text);
-        }
-      } else if (pair.adl) {
-        // Logged only (not an alert): it holds at every start until the config line is removed or matches the page.
-        // Only a hint: an unreadable record is the ADL pass's to report, never a reason not to start.
-        let saved: { autoReduce?: boolean; batchNotional?: string } | undefined;
-        try {
-          const row = store.db.prepare('SELECT json FROM adl_pairs WHERE pair_id = ?').get(pair.id) as { json: string } | undefined;
-          saved = row ? (JSON.parse(row.json) as { config?: typeof saved }).config : undefined;
-        } catch { saved = undefined; }
-        if (saved && (saved.autoReduce !== pair.adl.autoReduce || saved.batchNotional !== pair.adl.batchNotional)) {
-          log(`配对 ${pair.id} 配置里的 adl 只在首次登记时作为初始值，页面当前为自动减仓${saved.autoReduce ? '开' : '关'}、单批 ${saved.batchNotional}，以页面为准`);
-        }
-      }
-    }
-    // The stored intervals may need more than the config's did; the limiter still refuses the excess, so the service starts.
-    const weight = idleWeight(config, executor.transferPairSettings());
-    if (weight.needed > weight.available) log(`按页面上的检查间隔，配对空闲时每分钟约需请求权重 ${weight.needed}，超过每分钟上限 ${weight.limitPerMinute} 减去 ADL 预留 ${weight.adlReserve} 后的 ${weight.available}；超出部分的请求会被限速器拒绝，请在设置页调大检查间隔或调大 budget.limitPerMinute`);
   } catch (error) { executor.close(); throw error; }
-  // transferPairs() masks the accounts; the locks need the real addresses.
-  const writable = [...new Set([
-    ...config.pairs.flatMap(pair => [address(pair.main), address(pair.long), address(pair.short)]),
-    ...executor.writableAccounts(),
-  ])];
-  return { executor, trading, client, byAddress, streamed: subAccounts, writable, warnings };
+  return { executor, client, warnings };
 }
 
 /**
@@ -380,7 +278,7 @@ export interface StartOptions {
   configPath?: string;
   secrets: ServiceSecrets;
   dir: string;
-  /** Tests stand in for ASTER, the user streams and the robot; production uses the network. */
+  /** Tests stand in for ASTER, the Aster 接针 user stream and the robot; production uses the network. */
   fetchImpl?: (url: string, init: RequestInit) => Promise<Response>;
   connect?: (url: string) => SocketLike;
   notifyFetch?: (url: string, init: RequestInit) => Promise<Response>;
@@ -436,7 +334,7 @@ export interface StartOptions {
   asterWickOptions?: AsterWickOptions;
 }
 
-/** Opens the data directory, wires the executor and runs it with the alerts and the user streams until shutdown. */
+/** Opens the data directory, wires the executor and runs it with the alerts until shutdown. */
 export async function startService(options: StartOptions): Promise<ReturnType<typeof runExecutor>> {
   if (options.socketPath !== undefined) checkSocketOptions(options.socketPath, options.port ?? options.config.port);
   // Pin the private executor's component before taking any account locks.
@@ -603,7 +501,7 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
   const venueAccountChanged = (venue: NativeAccountVenue, target: NativeVenueAccountTarget): void => {
     if (executorRef) syncNativeVenueAccount(executorRef, venue, target, () => notifyJobFault(`【原生跨所】已移除 ${VENUE_NAMES[venue]} 账户，但该账户仍有未结束任务，相关任务将转为人工处理`));
   };
-  // 原生跨所的 Aster 请求用自己的权重预算，不占 ASTER 配对的预算；账户与 API 钱包须与配对、接针、拆单分开，nonce 互不相干。
+  // 原生跨所的 Aster 请求用自己的权重预算，不占主进程共享客户端的预算；账户与 API 钱包须与接针及已下线配对的账户分开，nonce 互不相干。
   const asterMarket = createAsterMarket(fetchImpl ? { fetchImpl } : {});
   const asterAccount = createAsterAccount({
     ...venueAccountHooks('aster'),
@@ -678,15 +576,8 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
     });
   }
   catch (error) { store.close(); releaseOil(); throw error; }
-  const { executor, trading, client, byAddress, streamed, writable, warnings } = wiring;
+  const { executor, client, warnings } = wiring;
   executorRef = executor;
-  // One process per account on this host, covering pairs left in the database as well as configured ones; the kernel
-  // drops the locks on exit.
-  let locks: { release(): void };
-  try {
-    locks = await holdAccountLocks(writable.map(accountId => ({ venue: 'aster' as const, accountId })));
-  }
-  catch (error) { executor.close(); store.close(); releaseOil(); throw error; }
 
   const chainArbNotificationExpiry = (key: string, text: string): number | null => {
     let deadline: number | null = null;
@@ -695,7 +586,7 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
   };
   // The page's switches of the alerts without a setting of their own (docs/feishu-alerts.md). The groups follow the
   // modules this service runs; they are read on each request, once the modules below exist.
-  const alertGroups = (): ReadonlySet<AlertGroup> => new Set<AlertGroup>(['system', 'aster', 'aster-wick', 'mev', ...(oil || executor.nativeConfigured() ? ['trading' as const] : []),
+  const alertGroups = (): ReadonlySet<AlertGroup> => new Set<AlertGroup>(['system', 'aster-wick', 'mev', ...(oil || executor.nativeConfigured() ? ['trading' as const] : []),
     ...(apyxRef ? ['apyx' as const] : []),
     ...(options ? ['options' as const] : []), ...(dex ? ['dex' as const] : [])]);
   const alertSettings = openAlertSettings(join(dir, 'notify.sqlite'), { robot: secrets.feishu !== null, groups: alertGroups,
@@ -707,14 +598,10 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
       chainArbNotificationExpiry: secrets.feishuMonitor ? undefined : chainArbNotificationExpiry,
       events: (after, limit) => store.db.prepare('SELECT seq, type, at, json, job_id AS jobId FROM events WHERE seq > ? ORDER BY seq LIMIT ?').all(after, limit) as unknown as EventRow[],
       latestSeq: () => (store.db.prepare('SELECT COALESCE(MAX(seq), 0) AS seq FROM events').get() as { seq: number }).seq,
-      pairs: () => executor.transferPairs().map(pair => ({ id: pair.id, enabled: pair.enabled, blocked: pair.blocked, note: pair.note, noteIdle: pair.noteIdle, balances: pair.balances, balancesFresh: pair.balancesFresh, threshold: pair.config.threshold })),
-      incidentPair: id => { try { return executor.adlIncident(id).pairId; } catch { return null; } },
       ...(oil ? { job: (id: string) => executor.jobView(id) } : {}),
     });
-  } catch (error) { alertSettings.close(); executor.close(); store.close(); locks.release(); releaseOil(); throw error; }
-  const streams = createStreamStatus(streamed);
+  } catch (error) { alertSettings.close(); executor.close(); store.close(); releaseOil(); throw error; }
   // The scheduled summary card: the workbench's 定时 robot when imported, else the alert robot.
-  const names = new Map(config.pairs.map(pair => [pair.id, { long: pair.long, short: pair.short }]));
   const intervalMinutes = config.summary?.intervalMinutes ?? 60;
   // A module switched off is not in this config (activeConfig), so it has no section.
   const summaryModules = (): SummaryModule[] => {
@@ -725,30 +612,13 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
     ];
   };
   // The card's interval is replaced by the one in effect (the page's, once set) when the card is made.
-  const collect = (): SummaryInput => {
-    const positions = new Map(executor.asterPositions().pairs.map(pair => [pair.pairId, pair]));
-    const adl = new Map(executor.adlPairs().map(pair => [pair.pairId, pair]));
-    const budget = client.requestBudget.state();
-    return {
-      intervalMinutes, streams: streams.view(), budget: { usedLastMinute: budget.usedLastMinute, limitPerMinute: budget.limitPerMinute, coolingUntil: budget.coolingUntil, reason: budget.reason },
-      pairs: executor.transferPairs().map(pair => ({
-        id: pair.id, enabled: pair.enabled, blocked: pair.blocked, note: pair.note, noteIdle: pair.noteIdle, cooldownUntil: pair.cooldownUntil, checkIntervalMs: pair.config.checkIntervalMs,
-        names: names.get(pair.id) ?? { long: pair.long, short: pair.short }, balances: pair.balances, balancesFresh: pair.balancesFresh, current: pair.current,
-        positions: positions.get(pair.id) ?? null, adl: adl.get(pair.id) ?? null,
-      })),
-      modules: summaryModules(),
-    };
-  };
+  const collect = (): SummaryInput => ({ intervalMinutes, modules: summaryModules() });
   let summary: Summary;
   try {
     const robot = secrets.feishuScheduled ? { secret: secrets.feishuScheduled, kind: 'scheduled' as const } : secrets.feishu ? { secret: secrets.feishu, kind: 'event' as const } : null;
     summary = createSummary({ file: join(dir, 'notify.sqlite'), intervalMinutes, robot, collect, ...(notifyFetch ? { fetchImpl: notifyFetch } : {}) });
-  } catch (error) { notifier.close(); alertSettings.close(); executor.close(); store.close(); locks.release(); releaseOil(); throw error; }
-  // Only the trend chart depends on it: a file that cannot be opened is reported on the status page, the service runs on.
-  let samples: BalanceSamples | null = null, samplesError: string | null = null;
-  try { samples = createBalanceSamples({ file: join(dir, 'samples.sqlite') }); }
-  catch (error) { samplesError = error instanceof Error ? error.message.slice(0, 200) : String(error); process.stderr.write(`余额采样库无法打开，走势图不可用：${samplesError}\n`); }
-  // The same for the monitor: without its file the monitor page is left out, nothing else.
+  } catch (error) { notifier.close(); alertSettings.close(); executor.close(); store.close(); releaseOil(); throw error; }
+  // Without its file the monitor page is left out, nothing else.
   // M-3b: with secrets.json `feishuMonitor` the market alerts have a robot and an outbox of their own (notify-monitor.sqlite,
   // no event log behind it); without it they queue with the ASTER messages in notify.sqlite (M-3a). The file is opened while
   // it exists even after the robot is removed, so the panel still reads the delivery of what was queued there.
@@ -763,7 +633,7 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
     try {
       monitorOutbox = createNotifier({ file: join(dir, MONITOR_OUTBOX_FILE), feishu: secrets.feishuMonitor ?? null, ...(notifyFetch ? { fetchImpl: notifyFetch } : {}),
         chainArbNotificationExpiry,
-        events: () => [], latestSeq: () => 0, pairs: () => [], incidentPair: () => null });
+        events: () => [], latestSeq: () => 0 });
     } catch (error) { monitorOutboxError = error instanceof Error ? error.message.slice(0, 200) : String(error); process.stderr.write(`行情告警的出站队列（${MONITOR_OUTBOX_FILE}）无法打开，行情告警暂停入队：${monitorOutboxError}\n`); }
   }
   // DEX 价差在自己的服务里（docs/dexspread.md 第 11 节）：这里只转发页面请求、推送 Var token 与只读场所账户标识。
@@ -799,7 +669,6 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
     catch (error) { monitorError = error instanceof Error ? error.message.slice(0, 200) : String(error); process.stderr.write(`行情监控库无法打开，行情监控页不可用：${monitorError}\n`); }
   }
   const closeMonitorStore = () => { if (monitor) closeMonitor(monitor); };
-  const enabled = executor.transferPairs().filter(pair => pair.enabled).length;
   // The options engine's task messages (and any it sent while starting) go out through the notifier from here on.
   optionsNotify = text => notifier.notify(`【期权】${text}`, optionsCategory(text));
   for (const text of optionsEarly.splice(0)) optionsNotify(text);
@@ -822,13 +691,11 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
       closeMonitorStore,
       () => monitorOutbox?.close(),
       () => asset?.close(),
-      () => samples?.close(),
       () => summary.close(),
       () => notifier.close(),
       () => alertSettings.close(),
       () => executor.close(),
       () => store.close(),
-      () => locks.release(),
     ]) {
       try { close(); } catch (error) { failures.push(error); }
     }
@@ -839,9 +706,9 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
     // A crash skips the stop alert (crash-guard.ts): its marker is reported here, before the start alert, and removed only
     // once the report is queued. Keyed, so a marker that could not be removed is not reported again next start.
     const crash = readCrashRecord(dir);
-    if (crash) notifier.notifyOnce(crashReportKey(crash), `【服务上次异常退出】北京时间 ${new Date(crash.at + 8 * 3600_000).toISOString().slice(0, 19).replace('T', ' ')}，${crash.kind === 'unhandledRejection' ? '未处理的 Promise 拒绝' : '未捕获的异常'}：${crash.message}${crash.stack ? `（${crash.stack.split('\n').slice(0, 3).join(' ← ')}）` : ''}。已由 systemd 重启，进行中的委托与划转按启动核对处理`, 'service-fault');
+    if (crash) notifier.notifyOnce(crashReportKey(crash), `【服务上次异常退出】北京时间 ${new Date(crash.at + 8 * 3600_000).toISOString().slice(0, 19).replace('T', ' ')}，${crash.kind === 'unhandledRejection' ? '未处理的 Promise 拒绝' : '未捕获的异常'}：${crash.message}${crash.stack ? `（${crash.stack.split('\n').slice(0, 3).join(' ← ')}）` : ''}。已由 systemd 重启，进行中的委托按启动核对处理`, 'service-fault');
     if (crash) clearCrashRecord(dir);
-    notifier.notify(`【服务启动】ASTER 保证金平衡与 ADL：配置 ${config.pairs.length} 个配对，已启用 ${enabled} 个${oilText}`, 'service-lifecycle');
+    notifier.notify(`【服务启动】交易服务已启动${oilText}`, 'service-lifecycle');
     for (const text of warnings) notifier.notify(`【配置未生效】${text}`, 'service-fault');
   } catch (error) { await closeBeforeRuntime(); throw error; }
   notifierRef = notifier;
@@ -850,7 +717,7 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
 
   // The heartbeat for the second server's main-watch; made once the run loop can say whether it is ready.
   let watch: Watch | null = null;
-  // The market and control processes, the user streams and the perpetual venues (health-watch.ts).
+  // The market and control processes and the perpetual venues (health-watch.ts).
   const host = createHostStatus({ dataDir: dir, loop: processLoopHistogram() });
   // The incidents' timeline across restarts (docs/observability.md 2.1): a file that cannot be opened leaves the watch as it was.
   let dependencyHistory: DependencyHistory | null = null, dependencyHistoryError: string | null = null;
@@ -859,12 +726,13 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
   catch (error) { dependencyHistoryError = historyOpenError(error, dependencyHistoryFile); process.stderr.write(`依赖故障历史库无法打开，时间线不可用（巡检与告警照常）：${dependencyHistoryError}\n`); }
   const health: HealthWatch = createHealthWatch({
     ...(marketSocketPath ? { marketSocketPath } : {}), ...(dexSocketPath ? { dexSocketPath } : {}), ...(socketPath !== undefined ? { controlPort: port } : {}),
-    streams: () => streams.view(), perpetual: () => monitor?.perpetual?.status() ?? null, notify: text => notifier.notify(text, healthCategory(text)),
+    perpetual: () => monitor?.perpetual?.status() ?? null, notify: text => notifier.notify(text, healthCategory(text)),
     ...(dependencyHistory ? { history: dependencyHistory.recorder } : {}),
   });
   // The read-only API token (docs/mcp.md); without read-token.json no token is accepted.
   const readTokens = createReadTokens({ dir });
-  // MEV 套利（docs/mev.md）：启动后只观察；实盘从页面开始。打不开库只停用本模块。热钱包与 ASTER / Aster 接针 / Apyx 三向动态互斥。
+  // MEV 套利（docs/mev.md）：启动后只观察；实盘从页面开始。打不开库只停用本模块。热钱包与 secrets.json 的 Aster 账户
+  // （含已下线配对保留的账户）/ Aster 接针 / Apyx 三向动态互斥。
   const asterWallets = [...secrets.accounts.values()].flatMap(account => [account.user, account.signer]);
   const mev = openMev({
     config: config.mev,
@@ -942,23 +810,6 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
       })
     : undefined;
   apyxRef = apyx;
-  // ASTER 配对双边错价挂单拆单平仓（docs/aster-unwind.md）：独立状态库 aster-unwind.sqlite + 按需盘口 WS。
-  const asterDepthStream = createAsterDepthStream({
-    ...(connect ? { connect } : {}),
-    log: line => process.stderr.write(`${line}\n`),
-  });
-  const asterUnwind = createAsterUnwind({
-    dir,
-    trading,
-    depthStream: asterDepthStream,
-    pairs: () => executor.transferPairAccounts(),
-    positionsView: () => executor.asterPositions(),
-    hasOpenAdl: pairId => executor.adlPairs().some(pair => pair.pairId === pairId && pair.incident !== null),
-    isWriterActive: () => !executor.retired,
-    assertWriter: executor.assertWriter,
-    notify: text => notifier.notify(text, unwindCategory(text)),
-    log: line => process.stderr.write(`${line}\n`),
-  });
   // Aster 接针 + Binance 同步对冲（docs/aster-wick.md）：常驻管理器，支持 config.json 托管与页面直接录入。
   const wickManagedAster = config.asterWick ? secrets.accounts.get(config.asterWick.asterAccount) : undefined;
   const oilBinanceCredentials = oilBinanceBinding ? secrets.exchanges?.get('binance') : undefined;
@@ -1022,16 +873,11 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
     perpetualQuotes: () => monitor?.perpetual?.liveQuotes() ?? [],
     varScreenerDetail: base => varDirectory?.listingDetail(base) ?? null,
   });
-  const balanceHistory = (pairId: string, range: string) => {
-    if (samples) return samples.history(pairId, range);
-    const window = balanceWindow(range, Date.now());
-    return window && { pairId, range, ...window, points: [], unavailable: `余额采样库无法打开，走势图不可用：${samplesError ?? '未知原因'}（不影响划转与 ADL）` };
-  };
   const moduleLog = (line: string) => { process.stderr.write(`${line}\n`); };
   const moduleNotifier = { notify: notifier.notify, notifyOnce: notifier.notifyOnce };
   const assetSession = asset?.variationalSession;
   const hostView = async () => ({ ...await host.read(), connections: health.connections(watch?.status() ?? null) });
-  const statusView = () => ({ dependencies: health.view(), budget: client.requestBudget.state(), idleWeight: idleWeight(config, executor.transferPairSettings()), streams: streams.view(), feishu: notifier.status(), summary: summary.status(), samples: { available: samples !== null, error: samplesError },
+  const statusView = () => ({ dependencies: health.view(), budget: client.requestBudget.state(), feishu: notifier.status(), summary: summary.status(),
     ...(watch ? { watch: watch.status() } : {}), ...(modules && importDir ? { modules } : {}),
     ...(config.monitor ? { monitor: { available: monitor !== null, error: monitorError, ...(monitor ? monitorStatus(monitor) : { anthropic: null, oil: null, goldoil: null, hynix: null, perpetual: null }) } } : {}) });
   const oilViewSet = oil ? oilViews(oil, executor, oilRules, oilPnl) : undefined;
@@ -1057,21 +903,6 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
       status: () => runtimeStatusReader(),
       ...(logs ? { problemLogs: () => logs.page({ filter: 'problems', before: null, limit: 60 }) } : {}),
       ...(dependencyHistory ? { dependencyHistory: () => dependencyHistory!.query({ range: '24h', limit: 20 }) } : {}),
-      aster: () => {
-        const pairs = executor.transferPairs();
-        if (!pairs.length) return null;
-        return {
-          pairs: pairs.map(pair => ({
-            id: pair.id,
-            enabled: pair.enabled,
-            blocked: pair.blocked,
-            current: pair.current,
-            unwind: (() => { try { return asterUnwind.views.state(pair.id); } catch { return null; } })(),
-          })),
-          adl: executor.adlPairs(),
-          recentTransfers: executor.recentTransfers(15),
-        };
-      },
       ...(oilViewSet ? {
         oilState: () => oilViewSet.state(),
         ...(oilViewSet.pnl ? { oilPnl: () => oilViewSet.pnl!('7d', 0) } : {}),
@@ -1203,9 +1034,6 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
         fundingBookModule({ views: fundingbook.views, loop: fundingbook.loop, shutdown: fundingbook.shutdown }, asset ? { positions: options => asset.positions(options) } : {})),
       apyx: declareExecutorModule('executor', { http: 'apyx', shell: 'apyx', run: apyxLifecycle, beginStop: apyxLifecycle },
         apyxModule(apyx && { views: apyx.views, loop: apyx.loop, shutdown: apyx.shutdown })),
-      asterLedger: declareExecutorModule('executor', { http: 'asterLedger' }, asterLedgerModule(verifyAsterLedgerExecution(asterLedgerExecution(executor)), balanceHistory)),
-      asterUnwind: declareExecutorModule('executor', { http: 'asterUnwind', run: 'required', beginStop: 'required' },
-        asterUnwindModule({ views: asterUnwind.views, loop: asterUnwind.loop, beginStop: asterUnwind.beginStop })),
       asterWick: declareExecutorModule('executor', {
         http: 'asterWick', configKey: 'asterWick', shell: 'asterWick', run: 'required', beginStop: 'required',
       }, asterWickModule(asterWick)),
@@ -1216,7 +1044,7 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
     boundModules = assembleExecutorModules(moduleManifest, SERVICE_MODULE_KEYS);
   }
   catch (error) {
-    for (const close of [() => dailyReport.close(), () => dependencyHistory?.close(), () => optionsIv?.close(), () => mev.shutdown(), () => fundingbook.close(), () => apyx?.drain(), () => asterUnwind.close(), () => asterWick?.drain(), closeBeforeRuntime]) {
+    for (const close of [() => dailyReport.close(), () => dependencyHistory?.close(), () => optionsIv?.close(), () => mev.shutdown(), () => fundingbook.close(), () => apyx?.drain(), () => asterWick?.drain(), closeBeforeRuntime]) {
       try { await close(); }
       catch (cause) { moduleLog(`执行模块装配失败后清理出错：${cause instanceof Error ? cause.message : String(cause)}`); }
     }
@@ -1227,16 +1055,15 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
     moduleHttp: boundModules.http,
     onStatusSource: read => { runtimeStatusReader = read; },
     tradeRequests: {
-      ...independentTradeRequestReaders({ unwind: asterUnwind.views, asterWick: asterWick.views, apyx: apyx?.views.exec, apyxFlashLoop: apyx?.views.flashLoop, options: options?.views, mev: mev.views }),
+      ...independentTradeRequestReaders({ asterWick: asterWick.views, apyx: apyx?.views.exec, apyxFlashLoop: apyx?.views.flashLoop, options: options?.views, mev: mev.views }),
       dex: dexTradeRequestReader(dex?.forward),
       'oil-rules': oilRules?.tradeRequests,
     },
     shell: boundModules.shell,
-    ...(config.host ? { listen: { address: config.host, urlHost: urlHost(config.host) } } : {}), ...(password ? { password } : {}), passes: oil || executor.nativeConfigured() ? ['jobs', 'transfers', 'adl'] : ['transfers', 'adl'], drainMs: DRAIN_MS,
+    ...(config.host ? { listen: { address: config.host, urlHost: urlHost(config.host) } } : {}), ...(password ? { password } : {}), passes: oil || executor.nativeConfigured() ? ['jobs'] : [], drainMs: DRAIN_MS,
     views: {
       host: hostView,
       status: statusView,
-      stateFields: asterPageState(executor),
       summary: { setInterval: (minutes: number) => summary.setInterval(minutes), sendNow: () => summary.sendNow() },
       feishuAlerts: { view: () => alertSettings.view(), save: (body: unknown) => alertSettings.save(body) },
       ...(logs ? { logs: (filter: 'all' | 'problems', before: number | null, limit: number) => logs.page({ filter, before, limit }) } : {}),
@@ -1252,7 +1079,7 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
     },
     ...(importDir ? { imports: { submit: (body: unknown) => { guardModuleSwitch(body, modules ?? [], boundModules.probes); return submitImportRequest(importDir, body); }, latest: () => readImportResult(importDir),
       ...(socketPath !== undefined ? { legacyUpdate: () => legacyUpdateJob(importDir) } : {}) } } : {}),
-    startedMessage: `ASTER 服务已启动（${config.pairs.length} 个配对，已启用 ${enabled} 个${oilText}）`,
+    startedMessage: `交易服务已启动${oilText ? `（${oilText.slice(1)}）` : ''}`,
     background: context => [
       (async () => {
         while (!context.stopped()) {
@@ -1288,17 +1115,6 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
           await context.pause(SUMMARY_TICK_MS);
         }
       })(),
-      (async () => {
-        while (!context.stopped() && samples) {
-          try { samples.record(executor.transferPairs()); samples.prune(); }
-          catch (error) { process.stderr.write(`余额采样失败：${error instanceof Error ? error.message : String(error)}\n`); }
-          await context.pause(SAMPLE_MS);
-        }
-      })(),
-      ...streamed.map(accountId => runUserStream({
-        client, credentials: byAddress.get(accountId)!, accountId, stopped: context.stopped, pause: context.pause, ...(connect ? { connect } : {}),
-        push: (id, event) => { streams.onMessage(id); trading.push(id, event); }, onState: (connected, reason) => streams.onState(accountId, connected, reason),
-      })),
       ...boundModules.run(context),
       ...(config.watch && secrets.watch ? [watchLoop(watch = createWatch({ config: config.watch, secret: secrets.watch, problem: context.notReady, ...(watchOptions?.fetchImpl ? { fetchImpl: watchOptions.fetchImpl } : {}), log: line => process.stderr.write(`${line}\n`) }), context, watchOptions)] : []),
     ],
@@ -1312,7 +1128,7 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
       boundModules.beginStop();
     },
     onStopped: async lateLeaseLoss => {
-      // Events from the drain (an unknown transfer, an ADL batch) go out now rather than at the next start.
+      // Events from the drain (an order left unknown, say) go out now rather than at the next start.
       try { notifier.poll(); } catch { /* best effort */ }
       if (lateLeaseLoss) {
         try { notifier.notify(`【停止期间写入租约失效】${lateLeaseLoss}`, 'service-fault'); } catch { /* best effort */ }
@@ -1335,7 +1151,6 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
         { label: 'alertSettings.close', run: () => alertSettings.close() },
         { label: 'monitorOutbox.close', run: () => monitorOutbox?.close() },
         { label: 'summary.close', run: () => summary.close() },
-        { label: 'samples.close', run: () => samples?.close() },
         { label: 'dependencyHistory.close', run: () => dependencyHistory?.close() },
         { label: 'closeMonitorStore', run: () => closeMonitorStore() },
         { label: 'asset.close', run: () => asset?.close() },
@@ -1343,9 +1158,7 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
         { label: 'oilPnl.close', run: () => oilPnl?.close() },
         { label: 'hynixBalance.close', run: () => hynixBalance?.close() },
         { label: 'optionsIv.close', run: () => optionsIv?.close() },
-        { label: 'asterUnwind.close', run: () => asterUnwind.close() },
         { label: 'asterWick.drain', run: () => asterWick?.drain() },
-        { label: 'locks.release', run: () => locks.release() },
         { label: 'stopOptions', run: () => stopOptions() },
         { label: 'releaseOil', run: () => releaseOil() },
         { label: 'closeLogs', run: () => closeLogs() },
@@ -1377,7 +1190,8 @@ async function main(): Promise<void> {
     // Read and validated offline (keys must derive their signers); nothing is sent anywhere.
     // Only noted, not refused: at boot or with Tailscale logged out the address is missing, and 127.0.0.1 still serves.
     const local = config.host === null || Object.values(networkInterfaces()).flat().some(item => item?.address === config.host);
-    process.stdout.write(`配置有效：${config.pairs.length} 个配对（${config.pairs.map(pair => pair.id).join('、') || '尚未导入'}），${secrets.accounts.size} 个账户，端口 ${config.port}，飞书${secrets.feishu ? '已配置' : '未配置'}，监听 127.0.0.1${config.host ? ` 与 ${urlHost(config.host)}` : ''}，登录密码${password ? '已设置' : '未设置'}，页面 ${app.assets.size} 个文件${oilSummary(config.oil)}${optionsSummary(config.options)}${monitorSummary(config.monitor)}${assetSummary(config.asset)}${asterWickSummary(config.asterWick)}${mevSummary(config.mev, secrets.mev)}${watchSummary(config.watch)}${config.disabledModules?.length ? `，已关闭的模块：${config.disabledModules.map(key => SWITCH_LABELS[key]).join('、')}（配置保留，不启动）` : ''}\n`);
+    process.stdout.write(`配置有效：${secrets.accounts.size} 个账户，端口 ${config.port}，飞书${secrets.feishu ? '已配置' : '未配置'}，监听 127.0.0.1${config.host ? ` 与 ${urlHost(config.host)}` : ''}，登录密码${password ? '已设置' : '未设置'}，页面 ${app.assets.size} 个文件${oilSummary(config.oil)}${optionsSummary(config.options)}${monitorSummary(config.monitor)}${assetSummary(config.asset)}${asterWickSummary(config.asterWick)}${mevSummary(config.mev, secrets.mev)}${watchSummary(config.watch)}${config.disabledModules?.length ? `，已关闭的模块：${config.disabledModules.map(key => SWITCH_LABELS[key]).join('、')}（配置保留，不启动）` : ''}\n`);
+    for (const note of retiredNotes(config)) process.stdout.write(`注意：${note}\n`);
     if (!local) process.stdout.write(`注意：${config.host} 现在不在本机网卡上（地址写错，或 Tailscale 尚未连接）；服务会持续重试，在此之前页面只能经 127.0.0.1 打开\n`);
     return;
   }

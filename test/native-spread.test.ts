@@ -12,7 +12,7 @@ import type { QuoteOptions, VenueConnector } from '../src/connector.ts';
 import { createVariationalConnector } from '../src/live/variational.ts';
 import { VARIATIONAL_SESSION_FILE, createVariationalSession } from '../src/monitor/variational-session.ts';
 import { SimulatedVenue } from '../src/sim-venue.ts';
-import { SIM_ACCOUNTS, createSimulatedVenues } from '../src/simulation.ts';
+import { SIM_ACCOUNTS } from '../src/simulation.ts';
 import { openStore } from '../src/store.ts';
 import { meetsThreshold, parseNativeTicket, spreadPercent, type NativeTicket } from '../src/native-contracts.ts';
 import { NATIVE_MANUAL_REFRESH_MIN_MS, createNativePortfolio, summarizeNativePortfolio, type NativeAccountPortfolioView } from '../src/dual-leg/native-portfolio.ts';
@@ -1657,13 +1657,10 @@ test('Variational 原生连接器：首腿与对冲开平、动态币种、未�
   fakeBn.clock = now;
   fakeBn.fillAll = true;
   fakeBn.info = [bn.symbolInfo({ symbol: 'KAITOUSDT', baseAsset: 'KAITO', contractType: 'PERPETUAL', underlyingType: 'COIN', underlyingSubType: ['PoS'], deliveryDate: 4_133_404_800_000 })];
-  const liveAster = <T extends { capabilities: { transport: string } }>(c: T): T => Object.assign(Object.create(Object.getPrototypeOf(c)), c, { capabilities: { ...c.capabilities, transport: 'live' as const } });
-  const { aster, asterTrading } = createSimulatedVenues(() => now);
-  const asterLive = liveAster(aster), asterTradingLive = liveAster(asterTrading);
   const bnConn = createBinanceConnector({ nativeSpreads: true, credentials: () => ({ apiKey: bn.KEY, apiSecret: bn.SECRET }), fetchImpl: fakeBn.fetch, now: () => now });
   const connect = () => createVariationalConnector({ session, fetcher: varFetch as never, statsFetch, now: () => now });
   let varConn = connect();
-  const start = () => createExecutor({ store, environment: 'mainnet', nativeRules: createNativeRules, connectors: [bnConn, varConn], transfers: asterLive, adl: asterTradingLive, positions: asterTradingLive, now: () => now, budgets: { callTimeoutMs: 500 } });
+  const start = () => createExecutor({ store, environment: 'mainnet', nativeRules: createNativeRules, connectors: [bnConn, varConn], now: () => now, budgets: { callTimeoutMs: 500 } });
   let ex = start();
   const advance = (ms: number) => { now += ms; fakeBn.clock = now; ex.acquire(); };
 
@@ -1998,11 +1995,9 @@ test('Variational 保护价下截断不越界，余量不足拒发置 price_move
   const bnFetch: typeof fetch = async (url, init) => new URL(String(url)).pathname === '/fapi/v1/ticker/bookTicker'
     ? bn.json({ lastUpdateId: 1027024, symbol: 'KAITOUSDT', bidPrice: '102.00', bidQty: '31.0', askPrice: '102.10', askQty: '12.5', time: now - 250 })
     : fakeBn.fetch(String(url), init ?? {});
-  const liveAster = <T extends { capabilities: { transport: string } }>(c: T): T => Object.assign(Object.create(Object.getPrototypeOf(c)), c, { capabilities: { ...c.capabilities, transport: 'live' as const } });
-  const { aster, asterTrading } = createSimulatedVenues(() => now);
   const bnConn = createBinanceConnector({ nativeSpreads: true, credentials: () => ({ apiKey: bn.KEY, apiSecret: bn.SECRET }), fetchImpl: bnFetch as never, now: () => now });
   const varConn = createVariationalConnector({ session, fetcher: varFetch as never, statsFetch, now: () => now });
-  const ex = createExecutor({ store, environment: 'mainnet', nativeRules: createNativeRules, connectors: [bnConn, varConn], transfers: liveAster(aster), adl: liveAster(asterTrading), positions: liveAster(asterTrading), now: () => now, budgets: { callTimeoutMs: 500, unresolvedGraceMs: 200 } });
+  const ex = createExecutor({ store, environment: 'mainnet', nativeRules: createNativeRules, connectors: [bnConn, varConn], now: () => now, budgets: { callTimeoutMs: 500, unresolvedGraceMs: 200 } });
 
   try {
     ex.acquire();
@@ -2235,9 +2230,7 @@ test('Variational 放开 28800s 与 14400s 加密永续且发送固定 funding_i
     : fakeBn.fetch(String(url), init ?? {});
   const bnConn = createBinanceConnector({ nativeSpreads: true, credentials: () => ({ apiKey: bn.KEY, apiSecret: bn.SECRET }), fetchImpl: bnFetch as never, now: () => now });
   const varConn = createVariationalConnector({ session, fetcher: varFetch as never, statsFetch, now: () => now });
-  const { aster, asterTrading } = createSimulatedVenues(() => now);
-  const liveAster = <T extends { capabilities: { transport: string } }>(c: T): T => Object.assign(Object.create(Object.getPrototypeOf(c)), c, { capabilities: { ...c.capabilities, transport: 'live' as const } });
-  const ex = createExecutor({ store, environment: 'mainnet', nativeRules: createNativeRules, connectors: [bnConn, varConn], transfers: liveAster(aster), adl: liveAster(asterTrading), positions: liveAster(asterTrading), now: () => now });
+  const ex = createExecutor({ store, environment: 'mainnet', nativeRules: createNativeRules, connectors: [bnConn, varConn], now: () => now });
 
   try {
     ex.acquire();
@@ -3248,9 +3241,7 @@ test('OKX 股票永续 (ctVal=0.1) 与 Binance 跨所执行器手动开平及自
     : a.fetch(String(url), init ?? {});
   const bnConn = createBinanceConnector({ nativeSpreads: true, credentials: () => ({ apiKey: bn.KEY, apiSecret: bn.SECRET }), fetchImpl: bnFetch as never, now: () => now });
   const okxConn = createOkxConnector({ nativeSpreads: true, credentials: () => ok.CREDENTIALS, fetchImpl: c.fetch, now: () => now, billSpacingMs: 0 });
-  const { aster, asterTrading } = createSimulatedVenues(() => now);
-  const liveAster = <T extends { capabilities: { transport: string } }>(x: T): T => Object.assign(Object.create(Object.getPrototypeOf(x)), x, { capabilities: { ...x.capabilities, transport: 'live' as const } });
-  const ex = createExecutor({ store, environment: 'mainnet', nativeRules: createNativeRules, connectors: [bnConn, okxConn], transfers: liveAster(aster), adl: liveAster(asterTrading), positions: liveAster(asterTrading), now: () => now });
+  const ex = createExecutor({ store, environment: 'mainnet', nativeRules: createNativeRules, connectors: [bnConn, okxConn], now: () => now });
   const advance = (ms: number) => { now += ms; a.clock = c.clock = now; ex.acquire(); };
   try {
     ex.acquire();

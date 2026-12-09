@@ -1,5 +1,5 @@
 // The dependency incidents of health-watch.ts, kept across restarts for the page's timeline (docs/observability.md
-// 2.1). The file is a database of its own (dependency-history.sqlite) like samples.sqlite: the executor's database keeps
+// 2.1). The file is a database of its own (dependency-history.sqlite): the executor's database keeps
 // its schema, an older release ignores the file, and losing it loses only this history. Nothing here posts, retries,
 // trades or ends an alert; it only records what the health watch saw and what it queued.
 //

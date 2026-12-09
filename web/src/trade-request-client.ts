@@ -30,29 +30,34 @@ export async function readTradeRequest(domain: TradeRequestDomain, operation: st
   return tradeRequestResolution(data);
 }
 
-export function pendingTradeRequests(raw: string | null): PendingTradeRequest[] {
-  if (raw === null) return [];
-  const records = JSON.parse(raw) as PendingTradeRequest[];
+const knownDomain = (domain: unknown): domain is TradeRequestDomain => (TRADE_REQUEST_DOMAINS as readonly unknown[]).includes(domain);
+/** A record of a domain this page no longer has: the retired ASTER pairs' `aster` and `aster-gtx` (docs/pair-removal.md). */
+const retiredDomain = (record: unknown): boolean => typeof record === 'object' && record !== null &&
+  typeof (record as { domain?: unknown }).domain === 'string' && !knownDomain((record as { domain: string }).domain);
+
+/**
+ * The stored originals, and how many records of a retired domain were dropped. Nothing can check those any more (the
+ * server no longer has their domain), so they are dropped without an error; kept, they would make the store unreadable
+ * and hold every new request. Any other malformed record still makes the whole store unreadable.
+ */
+export function storedTradeRequests(raw: string | null): { records: PendingTradeRequest[]; dropped: number } {
+  if (raw === null) return { records: [], dropped: 0 };
+  const parsed = JSON.parse(raw) as unknown;
+  const records = (Array.isArray(parsed) ? parsed.filter(record => !retiredDomain(record)) : parsed) as PendingTradeRequest[];
   if (!Array.isArray(records) || records.some(record => !record || typeof record.slot !== 'string' ||
-    !TRADE_REQUEST_DOMAINS.includes(record.domain) || typeof record.operation !== 'string' ||
+    !knownDomain(record.domain) || typeof record.operation !== 'string' ||
     typeof record.label !== 'string' || typeof record.requestId !== 'string' ||
     (!UUID.test(record.requestId) && !(usesExecutionRequestIds(record.domain) && isVersionedExecutionRequestId(record.requestId))) ||
     (record.target !== undefined && typeof record.target !== 'string') || (record.retained !== undefined && record.retained !== true))) {
     throw new Error('无法读取本地交易请求，请先核对原操作。');
   }
-  return records;
+  return { records, dropped: (parsed as unknown[]).length - records.length };
 }
 
-export function transferStillChecking(result: AcceptedRequest): boolean {
-  return result.result.state === 'available' && (result.result.value as { phase?: unknown } | null)?.phase === 'checking';
-}
+export const pendingTradeRequests = (raw: string | null): PendingTradeRequest[] => storedTradeRequests(raw).records;
 
 export function tradeAcceptanceText(acceptance: KnownAcceptance): string {
   if (acceptance.state === 'acknowledged') return '已收到原请求 ' + acceptance.requestId + ' 的受理应答。';
-  if (transferStillChecking(acceptance)) return '已受理，正在等待配对归属核对。';
-  if (acceptance.result.state === 'available' && (acceptance.result.value as { phase?: unknown } | null)?.phase === 'superseded') {
-    return '已核实原请求受理，配对开关已有更新操作。';
-  }
   const reference = acceptance.receipt.reference.id;
   return acceptance.result.state === 'unavailable' ? `已核实受理 ${reference}，当前业务结果暂不可读。`
     : `已核实受理 ${reference}。`;
@@ -116,9 +121,10 @@ export function createTradeRequestTracker({
   function records() {
     let raw: string | null = null;
     let durable: PendingTradeRequest[];
+    let dropped: number;
     try {
       raw = storage().getItem(STORAGE_KEY);
-      durable = pendingTradeRequests(raw);
+      ({ records: durable, dropped } = storedTradeRequests(raw));
     } catch {
       return { list: [...pending.values()], readable: false, invalidRaw: raw, stored: [] };
     }
@@ -131,7 +137,7 @@ export function createTradeRequestTracker({
       else if (item.retained && !known.retained) pending.set(item.requestId, { ...known, retained: true });
     }
     let cleaned = true;
-    if (stored.length !== durable.length) {
+    if (stored.length !== durable.length || dropped > 0) {
       try { save(stored); }
       catch { cleaned = false; }
     }
@@ -159,10 +165,6 @@ export function createTradeRequestTracker({
     return outcome;
   }
 
-  function keepChecking(record: PendingTradeRequest, answer: KnownAcceptance) {
-    return answer.state === 'accepted' && record.domain === 'aster' && record.operation === 'transfer-switch' && transferStillChecking(answer);
-  }
-
   async function recover(record: PendingTradeRequest, writeError?: unknown): Promise<KnownAcceptance> {
     const saved = finished.get(record.requestId);
     if (saved) {
@@ -179,7 +181,7 @@ export function createTradeRequestTracker({
       throw new TradeRequestRejected(answer.code, record);
     }
     if (answer.state !== 'accepted') throw new TradeRequestPending(record.requestId, answer.state, writeError);
-    if (!keepChecking(record, answer)) finish(record, answer);
+    finish(record, answer);
     return answer;
   }
 
@@ -195,8 +197,6 @@ export function createTradeRequestTracker({
     scope: RequestScope, send: (requestId: string) => Promise<T>, opts: {
       /** A user can explicitly authorize a different operation while this original number remains under review. */
       replacePending?: (original: TradeRequestForReplacement) => Promise<boolean>;
-      /** A clicked ASTER enable may continue the same already accepted ownership check. */
-      continueTransferCheck?: boolean;
       allowUnstoredStop?: boolean;
       /** Recovery opened without a new-request confirmation. A replacement still needs explicit approval. */
       recoverOnly?: boolean;
@@ -229,10 +229,7 @@ export function createTradeRequestTracker({
           throw new Error('原请求状态已变化，请核对当前操作。');
         }
       }
-      if (acceptance) {
-        if (opts.continueTransferCheck && keepChecking(prior, acceptance) && isVersionedExecutionRequestId(prior.requestId)) return dispatch(prior, send);
-        return { state: 'recovered', request: prior, acceptance };
-      }
+      if (acceptance) return { state: 'recovered', request: prior, acceptance };
     } else {
       if (opts.recoverOnly) throw new Error('原请求状态已变化，请核对当前操作。');
       if (!current.readable && !opts.allowUnstoredStop) throw unreadable();

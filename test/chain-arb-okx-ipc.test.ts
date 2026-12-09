@@ -82,7 +82,7 @@ test('后台独立通过账本和行情 IPC 排序两条 OKX 路线，只有超�
     new URL(url).hostname === 'www.okx.com' ? fixture.fetchImpl(url, init) : other(url, init) }) }, 'okx-test');
   const client = createMarketClient(socket);
   const notifier = createNotifier({ file: join(h.dir, 'notifications.sqlite'), events: () => [], latestSeq: () => 0,
-    pairs: () => [], incidentPair: () => null, now, log: () => {}, feishu: { webhook: 'https://example.invalid/robot', secret: null },
+    now, log: () => {}, feishu: { webhook: 'https://example.invalid/robot', secret: null },
     fetchImpl: async () => { throw new Error('本测试禁止联网'); } });
   const addressProof = { address: TEST_DEPOSIT, expiresAt: at + 60_000 };
   const ledger = { okxDepositRecipient: async () => addressProof,

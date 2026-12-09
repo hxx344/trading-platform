@@ -498,13 +498,11 @@ test('HTTP 原生 Var 会话管理：登录保护、钱包锁、保存和移除�
       }, target, () => { removalBlocked++; });
     },
   });
-  const { binance, aster, asterTrading } = createSimulatedVenues(() => now);
-  const liveAster = <T extends { capabilities: { transport: string } }>(c: T): T => Object.assign(Object.create(Object.getPrototypeOf(c)), c, { capabilities: { ...c.capabilities, transport: 'live' as const } });
-  const asterLive = liveAster(aster), asterTradingLive = liveAster(asterTrading);
+  const { binance } = createSimulatedVenues(() => now);
   const fakeBn = new bn.FakeBinance();
   const bnConn = createBinanceConnector({ nativeSpreads: true, credentials: () => ({ apiKey: bn.KEY, apiSecret: bn.SECRET }), fetchImpl: fakeBn.fetch, now: () => now });
   const varConn = createVariationalConnector({ session, fetcher: varFetch as never, statsFetch: publicFetch as never, now: () => now });
-  const ex = createExecutor({ store, environment: 'mainnet', nativeRules: createNativeRules, connectors: [bnConn, varConn], transfers: asterLive, adl: asterTradingLive, positions: asterTradingLive, now: () => now });
+  const ex = createExecutor({ store, environment: 'mainnet', nativeRules: createNativeRules, connectors: [bnConn, varConn], now: () => now });
   exRef = ex;
   ex.acquire();
   ex.registerAccount(bn.binding());

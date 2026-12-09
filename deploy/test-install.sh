@@ -4,8 +4,8 @@
 # first install without config, unchanged rerun, permission repair, a config the new program rejects, an upgrade,
 # the watchdog heartbeat's switches, and a deterministic package. The systemd start, health check and rollback run separately in test-platform-systemd.sh.
 # An optional part (1 to 8) runs only that group after the shared setup and first install, so CI can run the groups in
-# parallel: 1 packaging and arming the page helpers; 2 importing pairs and accounts from the workbench and its failure
-# paths; 3 the watchdog heartbeat; 4 directories, environment projection and DEX venue accounts; 5 upgrade, key file
+# parallel: 1 packaging and arming the page helpers; 2 importing the oil and options accounts from the workbench and its
+# failure paths; 3 the watchdog heartbeat; 4 directories, environment projection and DEX venue accounts; 5 upgrade, key file
 # takeover, repair and DEX account rollback; 6 login password, read-token revocation and listen address; 7 importing
 # the monitor and the asset ledger; 8 MEV. With no argument all of them run in file order.
 set -euo pipefail
@@ -97,8 +97,8 @@ fi
 
 run --package "$tmp/a" && status=0 || status=$?
 check '首次安装成功' '[[ $status -eq 0 ]]'
-check '首次安装生成空配置并通过检查' 'grep -q "\"pairs\": \[\]" "$TP_CONF_DIR/config.json" && [[ "$(stat -c %a "$TP_CONF_DIR/config.json")" == 600 && "$(stat -c %a "$TP_CONF_DIR/secrets.json")" == 600 ]] && grep -q "配置有效：0 个配对（尚未导入）" "$tmp/out"'
-check '首次安装提示在页面导入' 'grep -q "下一步：在页面「从工作台导入配对」" "$tmp/out"'
+check '首次安装生成不含 pairs 的空配置并通过检查' '! grep -q "\"pairs\"" "$TP_CONF_DIR/config.json" && [[ "$(stat -c %a "$TP_CONF_DIR/config.json")" == 600 && "$(stat -c %a "$TP_CONF_DIR/secrets.json")" == 600 ]] && grep -q "配置有效：0 个账户，端口 4720" "$tmp/out" && ! grep -q "ASTER 配对已下线" "$tmp/out"'
+check '首次安装提示在页面导入' 'grep -q "下一步：在页面「设置」的「从工作台导入」" "$tmp/out"'
 check '导入目录权限 770' '[[ "$(stat -c %a "$TP_IMPORT_DIR")" == 770 ]]'
 check '导入助手单元已填入路径' '! grep -q "@" "$tmp/trading-platform-import.service" "$tmp/trading-platform-import.path" && grep -q "PathExists=$TP_IMPORT_DIR/request.json" "$tmp/trading-platform-import.path" && grep -q "ExecStart=$(command -v flock) -w 100 $TP_APP_DIR/.install.lock $TP_NODE_BIN $TP_APP_DIR/current/src/service/import-helper.ts --dir $TP_IMPORT_DIR --config $TP_CONF_DIR/config.json --data-dir $TP_DATA_DIR" "$tmp/trading-platform-import.service" && grep -q "ExecStopPost=$(command -v flock) -w 60 $TP_APP_DIR/.install.lock $TP_NODE_BIN $TP_APP_DIR/current/src/service/import-helper.ts --recover --dir $TP_IMPORT_DIR" "$tmp/trading-platform-import.service"'
 check '在线更新助手单元已填入路径（docs/update.md）' '! grep -q "@" "$tmp/trading-platform-update.service" "$tmp/trading-platform-update.path" && grep -q "PathExists=$TP_UPDATE_DIR/update-request.json" "$tmp/trading-platform-update.path" && grep -q "ExecStart=$TP_NODE_BIN $TP_APP_DIR/current/src/service/update-helper.ts --dir $TP_UPDATE_DIR --app-dir $TP_APP_DIR --data-dir $TP_DATA_DIR --request-uid $(id -u) --request-gid $(id -g)$" "$tmp/trading-platform-update.service" && grep -q "ExecStopPost=$TP_NODE_BIN $TP_APP_DIR/current/src/service/update-helper.ts --recover --dir $TP_UPDATE_DIR --app-dir $TP_APP_DIR --data-dir $TP_DATA_DIR --request-uid $(id -u) --request-gid $(id -g)$" "$tmp/trading-platform-update.service"'
@@ -186,7 +186,7 @@ printf '\n\n\n-\n' | run --package "$tmp/a" --set-dex-keys --dex-keys-stdin && s
 check '第 4 行填 - 去掉 Entropy 剥头皮账户' '[[ $status -eq 0 ]] && grep -q "DEX 价差实盘账户：已配置 Lighter、Entropy$" "$tmp/out"'
 cp "$TP_APP_DIR/.deployment/dex-key" "$tmp/dex-key.set"; cp "$TP_DEX_CONF_DIR/keys.env" "$tmp/keys.set"; dex_keys_identity=$(stat -c '%i %z' "$TP_DEX_CONF_DIR/keys.env")
 cp -p "$TP_CONF_DIR/config.json" "$tmp/dex-config.valid"
-node -e 'const fs=require("fs"),file=process.argv[1],c=JSON.parse(fs.readFileSync(file)); c.pairs="invalid"; fs.writeFileSync(file,JSON.stringify(c));' "$TP_CONF_DIR/config.json"
+node -e 'const fs=require("fs"),file=process.argv[1],c=JSON.parse(fs.readFileSync(file)); c.budget={ limitPerMinute: 1 }; fs.writeFileSync(file,JSON.stringify(c));' "$TP_CONF_DIR/config.json"
 for option in --set-dex-keys --unset-dex-keys; do
   if [[ "$option" == --set-dex-keys ]]; then printf '1234567\n\n\n' | run "$option" --dex-keys-stdin && status=0 || status=$?
   else run "$option" </dev/null && status=0 || status=$?; fi
@@ -243,28 +243,31 @@ check '装没有在线更新助手的版本时删掉就绪标记、保留单元'
 run --package "$tmp/a" >/dev/null || true
 fi
 
-# Test-only keys from the ASTER stand-in.
+# What a server set up before the ASTER pairs were retired still has (docs/pair-removal.md): the pair, its three accounts
+# (test-only keys from the ASTER stand-in) and the ADL reserve. The new program accepts them, ignores them and says so.
 (cd "$root" && node --input-type=module -e '
   const { MAIN, LONG, SHORT } = await import("./test/aster-fake.ts");
   process.stdout.write(JSON.stringify({ accounts: { main: MAIN, "long-1": LONG, "short-1": SHORT } }));') >"$TP_CONF_DIR/secrets.json"
-# The example's ASTER part only: its oil block needs Binance/Bybit keys, which the ASTER-only checks below do not cover;
-# its monitor block would read the exchanges' public market data during the test.
-node -e 'const c = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); delete c.oil; delete c.monitor; c.secretsFile = process.argv[2]; process.stdout.write(JSON.stringify(c, null, 2));' "$root/deploy/config.example.json" "$TP_CONF_DIR/secrets.json" >"$TP_CONF_DIR/config.json"
+node -e 'const [secretsFile] = process.argv.slice(1);
+  const transfer = { threshold: "10", minTransfer: "1", maxTransfer: "1000", bufferRatio: "0.05", longReserve: "0", shortReserve: "0", cooldownMs: 30000, checkIntervalMs: 5000 };
+  process.stdout.write(JSON.stringify({ secretsFile, port: 4720, budget: { limitPerMinute: 1200, adlReserve: 200 }, pairs: [{ id: "pair-1", main: "main", long: "long-1", short: "short-1", transfer }] }, null, 2));' "$TP_CONF_DIR/secrets.json" >"$TP_CONF_DIR/config.json"
 chmod 644 "$TP_CONF_DIR/config.json" "$TP_CONF_DIR/secrets.json"
 run --package "$tmp/a" && status=0 || status=$?
 check '写好配置后执行成功' '[[ $status -eq 0 ]]'
-check '配置经新程序校验' 'grep -q "配置有效：1 个配对（pair-1），3 个账户，端口 4720，飞书未配置" "$tmp/out"'
+check '配置经新程序校验' 'grep -q "配置有效：3 个账户，端口 4720，飞书未配置" "$tmp/out"'
+check '已下线配对的 pairs 与 budget.adlReserve 被接受并提示不再生效' 'grep -q "注意：ASTER 配对已下线，config.json 的 pairs（1 个）不再生效，保留供回退到旧版本" "$tmp/out" && grep -q "注意：ASTER 配对已下线，budget.adlReserve 已不起作用" "$tmp/out" && grep -q "\"short\": \"short-1\"" "$TP_CONF_DIR/config.json"'
+check '没有模块时仍提示在页面导入' 'grep -q "下一步：在页面「设置」的「从工作台导入」" "$tmp/out"'
 check '配置检查同时载入页面' 'grep -Eq "页面 [1-9][0-9]* 个文件" "$tmp/out"'
 check '配置与密钥改为 600' '[[ "$(stat -c %a "$TP_CONF_DIR/config.json")" == 600 && "$(stat -c %a "$TP_CONF_DIR/secrets.json")" == 600 ]]'
 check '输出 SSH 隧道说明' 'grep -q "ssh -N -L 4720:127.0.0.1:4720" "$tmp/out"'
 
 if part_is 5; then
-sed -i 's/"short": "short-1"/"short": "long-1"/' "$TP_CONF_DIR/config.json"
+sed -i 's/"limitPerMinute": 1200/"limitPerMinute": 1/' "$TP_CONF_DIR/config.json"
 run --package "$tmp/b" && status=0 || status=$?
 check '配置无效时安装失败' '[[ $status -ne 0 ]] && grep -q "配置检查未通过，服务保持原版本" "$tmp/out"'
 check '配置无效时仍是原版本' '[[ "$(readlink -f "$TP_APP_DIR/current")" == "$first" ]]'
 
-sed -i 's/"short": "long-1"/"short": "short-1"/' "$TP_CONF_DIR/config.json"
+sed -i 's/"limitPerMinute": 1,/"limitPerMinute": 1200,/' "$TP_CONF_DIR/config.json"
 mkdir "$tmp/release-bin"
 cat >"$tmp/release-bin/curl" <<'SH'
 #!/usr/bin/env bash
@@ -282,7 +285,7 @@ check '页面核对实际程序包版本，包与目标不符时保留原版' '[
 run_release "$tmp/b" --version v9999.0.2 --upgrade-from "$original_tag" && status=0 || status=$?
 check '升级成功' '[[ $status -eq 0 ]] && grep -q "已更新：程序 v" "$tmp/out"'
 check '升级后指向新包且保留旧包' '[[ "$(readlink -f "$TP_APP_DIR/current")" != "$first" && -d "$first" ]] && grep -q "升级测试" "$TP_APP_DIR/current/README.md"'
-check '升级保留配置' 'grep -q "\"short\": \"short-1\"" "$TP_CONF_DIR/config.json"'
+check '升级保留配置（含已下线配对的 pairs）' 'grep -q "\"short\": \"short-1\"" "$TP_CONF_DIR/config.json" && grep -q "\"limitPerMinute\": 1200," "$TP_CONF_DIR/config.json"'
 
 second=$(readlink -f "$TP_APP_DIR/current")
 # The download completed against the previous release. Another maintenance process wins the installation lock.
@@ -326,32 +329,34 @@ check '合法的同目录自定义密钥文件可正常使用' '[[ $status -eq 0
 cp -p "$tmp/original-config" "$TP_CONF_DIR/config.json"; rm "$TP_CONF_DIR/venue-keys.json"
 fi
 
-# Parts 2 and 7 import from the same workbench on this machine, so both build its files.
+# Parts 2 and 7 import from the same workbench on this machine, so both build its files: the environment file naming
+# its data directory, and its oil execution accounts (hub.sqlite, encrypted with credentials.key).
 if part_is 2 || part_is 7; then
-mkdir -p "$tmp/wb/data/modules/aster"
+mkdir -p "$tmp/wb/data"
+printf 'DATA_DIR=%s\n' "$tmp/wb/data" >"$tmp/wb/workbench.env"
 (cd "$root" && node --input-type=module -e '
   const { DatabaseSync } = await import("node:sqlite");
-  const { addressOf } = await import("./src/aster/eip712.ts");
-  const { MAIN } = await import("./test/aster-fake.ts");
+  const { randomBytes, createCipheriv } = await import("node:crypto");
+  const { writeFileSync } = await import("node:fs");
   const [dir] = process.argv.slice(1);
-  const wallet = (user, byte) => { const privateKey = "0x" + byte.repeat(32); return { user, signer: addressOf(privateKey), privateKey }; };
-  const db = new DatabaseSync(dir + "/data/modules/aster/trading.sqlite3");
-  db.exec("CREATE TABLE accounts (id TEXT PRIMARY KEY, data TEXT NOT NULL); CREATE TABLE pairs (id TEXT PRIMARY KEY, data TEXT NOT NULL)");
-  for (const [id, prefix] of [["l9", "WB_L9"], ["s9", "WB_S9"]]) db.prepare("INSERT INTO accounts VALUES (?, ?)").run(id, JSON.stringify({ id, name: id, mode: "live", env_prefix: prefix, enabled: false }));
-  db.prepare("INSERT INTO pairs VALUES (?, ?)").run("wb-gold", JSON.stringify({ id: "wb-gold", name: "gold", long_account_id: "l9", short_account_id: "s9", margin: { enabled: true, master_env_prefix: "WB_MAIN" } }));
+  const key = randomBytes(32);
+  writeFileSync(dir + "/data/credentials.key", key, { mode: 0o600 });
+  const encrypt = value => { const iv = randomBytes(12); const cipher = createCipheriv("aes-256-gcm", key, iv); const data = Buffer.concat([cipher.update(JSON.stringify(value)), cipher.final()]); return Buffer.concat([iv, cipher.getAuthTag(), data]).toString("base64"); };
+  const db = new DatabaseSync(dir + "/data/hub.sqlite");
+  db.exec("CREATE TABLE execution_accounts (exchange TEXT PRIMARY KEY, revision INTEGER NOT NULL DEFAULT 0, credentials TEXT, account_mode TEXT NOT NULL, identity TEXT)");
+  db.prepare("INSERT INTO execution_accounts VALUES (?, ?, ?, ?, ?)").run("binance", 2, encrypt({ purpose: "execution", exchange: "binance", apiKey: "k".repeat(64), apiSecret: "s".repeat(64) }), "standard", "123456789");
+  db.prepare("INSERT INTO execution_accounts VALUES (?, ?, ?, ?, ?)").run("okx", 1, encrypt({ purpose: "execution", exchange: "okx", apiKey: "q".repeat(36), apiSecret: "w".repeat(32), passphrase: "Pp-" + "z".repeat(12) }), "cross", "5551234567");
   db.close();
-  const line = (prefix, w) => `${prefix}_USER=${w.user}\n${prefix}_SIGNER=${w.signer}\n${prefix}_PRIVATE_KEY=${w.privateKey}\n`;
-  process.stdout.write(`DATA_DIR=${dir}/data\n` + line("WB_MAIN", MAIN) + line("WB_L9", wallet("0x" + "4d".repeat(20), "24")) + line("WB_S9", wallet("0x" + "5e".repeat(20), "25")));
-' "$tmp/wb") >"$tmp/wb/workbench.env"
+' "$tmp/wb")
 fi
 
 if part_is 2; then
-# Importing from the workbench: its enabled pair is added beside pair-1, the main account is matched to the existing
-# entry by wallet, and the result passes the new program's config check.
+# Importing from the workbench: its oil execution accounts are added beside the retired pair (kept as it is), and the
+# result passes the new program's config check; when it does not, or the run is stopped, the files are put back.
 cp -p "$TP_CONF_DIR/config.json" "$tmp/config.before"; cp -p "$TP_CONF_DIR/secrets.json" "$tmp/secrets.before"
 current_before=$(readlink -f "$TP_APP_DIR/current")
-TP_WORKBENCH_ENV="$tmp/wb/workbench.env" run --package "$tmp/c" --import-workbench && status=0 || status=$?
-check '导入后检查失败时恢复导入前的配置' '[[ $status -ne 0 ]] && grep -q "导入配对 wb-gold" "$tmp/out" && grep -q "已恢复导入前的配置文件" "$tmp/out" && cmp -s "$tmp/config.before" "$TP_CONF_DIR/config.json" && cmp -s "$tmp/secrets.before" "$TP_CONF_DIR/secrets.json" && [[ "$(stat -c %a "$TP_CONF_DIR/secrets.json")" == 600 ]]'
+TP_WORKBENCH_ENV="$tmp/wb/workbench.env" run --package "$tmp/c" --import-workbench --oil && status=0 || status=$?
+check '导入后检查失败时恢复导入前的配置' '[[ $status -ne 0 ]] && grep -q "导入原油执行账户 Binance standard 账户 \*\*\*6789" "$tmp/out" && grep -q "已恢复导入前的配置文件" "$tmp/out" && cmp -s "$tmp/config.before" "$TP_CONF_DIR/config.json" && cmp -s "$tmp/secrets.before" "$TP_CONF_DIR/secrets.json" && [[ "$(stat -c %a "$TP_CONF_DIR/secrets.json")" == 600 ]]'
 check '导入后检查失败时仍是原版本' '[[ "$(readlink -f "$TP_APP_DIR/current")" == "$current_before" ]]'
 mkdir "$tmp/restore-fault"
 cat >"$tmp/restore-fault/mv" <<'SH'
@@ -360,7 +365,7 @@ if [[ ${!#} == "$TP_CONF_DIR/secrets.json" && "$*" == *"/.restore."* ]]; then ex
 exec /usr/bin/mv "$@"
 SH
 chmod +x "$tmp/restore-fault/mv"
-PATH="$tmp/restore-fault:$PATH" TP_WORKBENCH_ENV="$tmp/wb/workbench.env" run --package "$tmp/c" --import-workbench && status=0 || status=$?
+PATH="$tmp/restore-fault:$PATH" TP_WORKBENCH_ENV="$tmp/wb/workbench.env" run --package "$tmp/c" --import-workbench --oil && status=0 || status=$?
 saved=("$TP_APP_DIR"/.config-recovery.*)
 check '一项恢复失败时保留完整私有原件并标出位置' '[[ $status -ne 0 && ${#saved[@]} == 1 && $(stat -c %a "${saved[0]}") == 700 ]] && grep -Fq "${saved[0]}" "$tmp/out" && cmp -s "$tmp/config.before" "${saved[0]}/config.json" && cmp -s "$tmp/secrets.before" "${saved[0]}/secrets.json" && [[ $(stat -c "%u:%g:%a" "${saved[0]}/secrets.json") == "$(stat -c "%u:%g:%a" "$tmp/secrets.before")" ]]'
 check '失败的原子替换保留完整目标，已恢复项可正常读取' 'cmp -s "$TP_CONF_DIR/config.json" "$tmp/config.before" && node -e "JSON.parse(require(\"fs\").readFileSync(process.argv[1]))" "$TP_CONF_DIR/secrets.json" && [[ -z $(find "$TP_CONF_DIR" -name ".restore.*" -print -quit) ]]'
@@ -391,7 +396,7 @@ chmod +x "$tmp/manifest-fault/mv"
 for fault in missing unreadable invalid; do
   fault_package="$tmp/c"; if [[ $fault == invalid ]]; then fault_package="$tmp/a"; fi
   rm -f -- "$tmp/fault-record"
-  PATH="$tmp/manifest-fault:$PATH" TP_TEST_FAULT_RECORD="$tmp/fault-record" TP_TEST_MANIFEST="$fault" TP_WORKBENCH_ENV="$tmp/wb/workbench.env" run --package "$fault_package" --import-workbench && status=0 || status=$?
+  PATH="$tmp/manifest-fault:$PATH" TP_TEST_FAULT_RECORD="$tmp/fault-record" TP_TEST_MANIFEST="$fault" TP_WORKBENCH_ENV="$tmp/wb/workbench.env" run --package "$fault_package" --import-workbench --oil && status=0 || status=$?
   retained=$(cat "$tmp/fault-record")
   check "恢复清单 $fault 时报告私有目录、保留完整原件并停止" '[[ $status -ne 0 && $(stat -c %a "$retained") == 700 && "$(readlink -f "$TP_APP_DIR/current")" == "$current_before" ]] && grep -Fq "$retained" "$tmp/out" && grep -q "备份清单" "$tmp/out" && ! grep -q "已恢复导入前" "$tmp/out" && cmp -s "$tmp/config.before" "$retained/config.json" && cmp -s "$tmp/secrets.before" "$retained/secrets.json"'
   if [[ $fault == invalid ]]; then
@@ -405,49 +410,26 @@ sed -i "s|if (values\['check-config'\]) {|if (values['check-config']) { (await i
 fast_gzip "$tmp/src-d"
 bash "$tmp/src-d/deploy/package.sh" "$tmp/d" >/dev/null
 rm -f "$tmp/mark"
-TP_TEST_MARK="$tmp/mark" TP_WORKBENCH_ENV="$tmp/wb/workbench.env" bash "$install_sh" --package "$tmp/d" --import-workbench >"$tmp/out" 2>&1 &
+TP_TEST_MARK="$tmp/mark" TP_WORKBENCH_ENV="$tmp/wb/workbench.env" bash "$install_sh" --package "$tmp/d" --import-workbench --oil >"$tmp/out" 2>&1 &
 pid=$!
 for _ in $(seq 100); do [[ -e "$tmp/mark" ]] && break; sleep 0.1; done
 kill -TERM "$pid"; wait "$pid" && status=0 || status=$?
-check '导入后收到停止信号时恢复导入前的配置' '[[ -e "$tmp/mark" && $status -eq 130 ]] && grep -q "导入配对 wb-gold" "$tmp/out" && grep -q "已恢复导入前的配置文件" "$tmp/out" && cmp -s "$tmp/config.before" "$TP_CONF_DIR/config.json" && cmp -s "$tmp/secrets.before" "$TP_CONF_DIR/secrets.json"'
+check '导入后收到停止信号时恢复导入前的配置' '[[ -e "$tmp/mark" && $status -eq 130 ]] && grep -q "导入原油执行账户 Binance standard 账户 \*\*\*6789" "$tmp/out" && grep -q "已恢复导入前的配置文件" "$tmp/out" && cmp -s "$tmp/config.before" "$TP_CONF_DIR/config.json" && cmp -s "$tmp/secrets.before" "$TP_CONF_DIR/secrets.json"'
 check '收到停止信号时仍是原版本' '[[ "$(readlink -f "$TP_APP_DIR/current")" == "$current_before" ]]'
 
-TP_WORKBENCH_ENV="$tmp/wb/workbench.env" run --package "$tmp/a" --import-workbench && status=0 || status=$?
-check '从工作台导入并通过配置检查' '[[ $status -eq 0 ]] && grep -q "导入配对 wb-gold（gold）" "$tmp/out" && grep -q "配置有效：2 个配对（pair-1、wb-gold），5 个账户" "$tmp/out"'
-check '导入后配置与密钥仍为 600' '[[ "$(stat -c %a "$TP_CONF_DIR/config.json")" == 600 && "$(stat -c %a "$TP_CONF_DIR/secrets.json")" == 600 ]] && grep -q "\"main\": \"main\"" "$TP_CONF_DIR/config.json"'
-TP_WORKBENCH_ENV="$tmp/wb/workbench.env" run --package "$tmp/a" --import-workbench && status=0 || status=$?
-check '重复导入不改动配置' '[[ $status -eq 0 ]] && grep -q "没有新的配对，配置未改动" "$tmp/out" && grep -q "无变化" "$tmp/out"'
-run --package "$tmp/a" --pairs wb-gold && status=0 || status=$?
-check '--pairs 须和 --import-workbench 一起用' '[[ $status -ne 0 ]] && grep -q "须和 --import-workbench 一起使用" "$tmp/out"'
-run --package "$tmp/a" --oil && status=0 || status=$?
-check '--oil 须和 --import-workbench 一起用' '[[ $status -ne 0 ]] && grep -q -- "--oil 须和 --import-workbench 一起使用" "$tmp/out"'
-fi
-
-if part_is 2 || part_is 7; then
-# The workbench's oil execution account (hub.sqlite, encrypted with credentials.key) comes over beside the pairs.
-(cd "$root" && node --input-type=module -e '
-  const { DatabaseSync } = await import("node:sqlite");
-  const { randomBytes, createCipheriv } = await import("node:crypto");
-  const { writeFileSync } = await import("node:fs");
-  const [dir] = process.argv.slice(1);
-  const key = randomBytes(32);
-  writeFileSync(dir + "/data/credentials.key", key, { mode: 0o600 });
-  const encrypt = value => { const iv = randomBytes(12); const cipher = createCipheriv("aes-256-gcm", key, iv); const data = Buffer.concat([cipher.update(JSON.stringify(value)), cipher.final()]); return Buffer.concat([iv, cipher.getAuthTag(), data]).toString("base64"); };
-  const db = new DatabaseSync(dir + "/data/hub.sqlite");
-  db.exec("CREATE TABLE execution_accounts (exchange TEXT PRIMARY KEY, revision INTEGER NOT NULL DEFAULT 0, credentials TEXT, account_mode TEXT NOT NULL, identity TEXT)");
-  db.prepare("INSERT INTO execution_accounts VALUES (?, ?, ?, ?, ?)").run("binance", 2, encrypt({ purpose: "execution", exchange: "binance", apiKey: "k".repeat(64), apiSecret: "s".repeat(64) }), "standard", "123456789");
-  db.prepare("INSERT INTO execution_accounts VALUES (?, ?, ?, ?, ?)").run("okx", 1, encrypt({ purpose: "execution", exchange: "okx", apiKey: "q".repeat(36), apiSecret: "w".repeat(32), passphrase: "Pp-" + "z".repeat(12) }), "cross", "5551234567");
-  db.close();
-' "$tmp/wb")
-fi
-
-if part_is 2; then
 TP_WORKBENCH_ENV="$tmp/wb/workbench.env" run --package "$tmp/a" --import-workbench --oil && status=0 || status=$?
-check '--oil 导入原油执行账户并通过配置检查' '[[ $status -eq 0 ]] && grep -q "导入原油执行账户 Binance standard 账户 \*\*\*6789" "$tmp/out" && grep -q "原油执行账户 Binance \*\*\*6789（standard，凭据版本 2）" "$tmp/out" && grep -q "不设名义金额上限" "$tmp/out" && ! grep -q "notionalLimits" "$TP_CONF_DIR/config.json"'
+check '--oil 导入原油执行账户并通过配置检查' '[[ $status -eq 0 ]] && grep -q "导入原油执行账户 Binance standard 账户 \*\*\*6789" "$tmp/out" && grep -q "配置有效：3 个账户" "$tmp/out" && grep -q "原油执行账户 Binance \*\*\*6789（standard，凭据版本 2）" "$tmp/out" && grep -q "不设名义金额上限" "$tmp/out" && ! grep -q "notionalLimits" "$TP_CONF_DIR/config.json"'
 check '--oil 一并导入 OKX 执行账户（带 Passphrase）' 'grep -q "导入原油执行账户 OKX cross 账户 \*\*\*4567，凭据版本 1" "$tmp/out" && grep -q "OKX \*\*\*4567（cross，凭据版本 1）" "$tmp/out" && grep -q "\"passphrase\": \"Pp-zzzzzzzzzzzz\"" "$TP_CONF_DIR/secrets.json"'
 check '导入原油账户的输出不含密钥' '! grep -q "kkkkkkkk\|ssssssss\|qqqqqqqq\|wwwwwwww\|zzzzzzzz" "$tmp/out"'
 TP_WORKBENCH_ENV="$tmp/wb/workbench.env" run --package "$tmp/a" --import-workbench --oil && status=0 || status=$?
-check '重复导入原油账户保留现有设置' '[[ $status -eq 0 ]] && grep -q "已在本项目配置中，保留现有设置" "$tmp/out" && grep -q "没有新的原油执行账户，配置未改动" "$tmp/out"'
+check '导入后配置与密钥仍为 600，已下线配对的 pairs 与账户原样保留' '[[ "$(stat -c %a "$TP_CONF_DIR/config.json")" == 600 && "$(stat -c %a "$TP_CONF_DIR/secrets.json")" == 600 ]] && grep -q "\"short\": \"short-1\"" "$TP_CONF_DIR/config.json" && grep -q "\"short-1\"" "$TP_CONF_DIR/secrets.json"'
+check '重复导入原油账户保留现有设置、不改动配置' '[[ $status -eq 0 ]] && grep -q "已在本项目配置中，保留现有设置" "$tmp/out" && grep -q "没有新的原油执行账户，配置未改动" "$tmp/out" && grep -q "无变化" "$tmp/out"'
+run --package "$tmp/a" --import-workbench --pairs wb-gold && status=0 || status=$?
+check '不再接受 --pairs' '[[ $status -ne 0 ]] && grep -q "未知参数：--pairs" "$tmp/out"'
+run --package "$tmp/a" --import-workbench && status=0 || status=$?
+check '--import-workbench 须指定要导入的模块' '[[ $status -ne 0 ]] && grep -q -- "--import-workbench 须指定要导入的模块" "$tmp/out"'
+run --package "$tmp/a" --oil && status=0 || status=$?
+check '--oil 须和 --import-workbench 一起用' '[[ $status -ne 0 ]] && grep -q -- "--oil 须和 --import-workbench 一起使用" "$tmp/out"'
 run --package "$tmp/a" --options && status=0 || status=$?
 check '--options 须和 --import-workbench 一起用' '[[ $status -ne 0 ]] && grep -q -- "--options 须和 --import-workbench 一起使用" "$tmp/out"'
 # The workbench here has no options key: the account is skipped with the reason and nothing else changes.
@@ -457,12 +439,11 @@ check '--options 在工作台没有期权密钥时跳过且不改配置' '[[ $st
 fi
 
 if part_is 7; then
-# Run alone, this part first reaches the configuration part 2 leaves behind: the pair, then the oil accounts.
+# Run alone, this part first reaches the configuration part 2 leaves behind: the oil accounts beside the retired pair.
 if [[ $part == 7 ]]; then
-  TP_WORKBENCH_ENV="$tmp/wb/workbench.env" prepare --package "$tmp/a" --import-workbench
   TP_WORKBENCH_ENV="$tmp/wb/workbench.env" prepare --package "$tmp/a" --import-workbench --oil
-  if ! { grep -q "\"wb-gold\"" "$TP_CONF_DIR/config.json" && grep -q "\"passphrase\": \"Pp-zzzzzzzzzzzz\"" "$TP_CONF_DIR/secrets.json"; }; then
-    printf '前置步骤没有导入配对与原油账户\n'; exit 1
+  if ! grep -q "\"passphrase\": \"Pp-zzzzzzzzzzzz\"" "$TP_CONF_DIR/secrets.json"; then
+    printf '前置步骤没有导入原油账户\n'; exit 1
   fi
   cp "$TP_CONF_DIR/config.json" "$tmp/config.before"
 fi

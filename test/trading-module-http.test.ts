@@ -2,7 +2,6 @@ import assert from 'node:assert/strict';
 import { request } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { test } from 'node:test';
-import { asterLedgerHttp, asterUnwindHttp } from '../src/aster/module-http.ts';
 import { goldoilHttp } from '../src/goldoil/module-http.ts';
 import { createExecutorServer, sessionCookieName } from '../src/http.ts';
 import { hynixHttp } from '../src/hynix/module-http.ts';
@@ -148,7 +147,7 @@ test('原生资金费接口转发配对查询、拒绝重复参数，未接线�
 test('静态交易路由保留未配置的前缀回退与请求体大小限制', async () => {
   const empty = () => ({});
   await withTradingHttp(executor => [
-    asterLedgerHttp(executor, undefined), asterUnwindHttp(undefined), oilHttp(undefined),
+    oilHttp(undefined),
     goldoilHttp({ market: () => ({ available: true }), state: empty }),
     hynixHttp({ market: empty, state: () => ({ balance: 'original' }), saveBalanceSettings: body => body }),
   ], async (base, cookie) => {
@@ -156,10 +155,11 @@ test('静态交易路由保留未配置的前缀回退与请求体大小限制',
     const paths = [
       ['/api/oil/rules/none', '本服务没有配置原油执行'],
       ['/api/oil/none', '不存在'],
-      ['/api/aster/unwind', '本服务未启用双边拆单平仓'],
-      ['/api/ASTER/unwind', '不存在'],
-      ['/api/transfer-pairs/a%20b/history', '不存在'],
-      ['/api/transfer-pairs/Pair_1/balances', '本服务没有余额走势'],
+      // The retired ASTER pair routes (docs/pair-removal.md) are gone, not left behind a module switch.
+      ['/api/aster/unwind', '不存在'],
+      ['/api/transfer-pairs/Pair_1/history', '不存在'],
+      ['/api/transfer-pairs/Pair_1/balances', '不存在'],
+      ['/api/adl/incidents', '不存在'],
     ] as const;
     for (const [path, message] of paths) {
       const response = await get(path);

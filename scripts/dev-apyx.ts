@@ -78,8 +78,8 @@ if (!Number.isInteger(port) || port < 1 || port > 65_535) throw new Error('--por
 const app = loadWebApp();
 const dir = mkdtempSync(join(tmpdir(), 'tp-dev-apyx-'));
 const store = openStore(join(dir, 'executor.sqlite'));
-const { binance, bybit, aster, asterTrading } = createSimulatedVenues(Date.now);
-const executor = createExecutor({ store, connectors: [binance, bybit], transfers: aster, adl: asterTrading, positions: asterTrading });
+const { binance, bybit } = createSimulatedVenues(Date.now);
+const executor = createExecutor({ store, connectors: [binance, bybit] });
 if (!executor.acquire()) throw new Error('写入租约被占用');
 for (const binding of SIM_BINDINGS) executor.registerAccount(binding);
 
@@ -1592,7 +1592,7 @@ const run = runExecutor({
   dir,
   port,
   app,
-  passes: ['jobs', 'transfers'],
+  passes: ['jobs'],
   ...demoHttp(executor, {
     modules: [apyxHttp({
       view: opts => feed.view(opts),

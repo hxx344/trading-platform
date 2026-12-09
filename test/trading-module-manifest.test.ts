@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { asterLedgerModule, asterUnwindModule } from '../src/aster/module.ts';
 import { declareExecutorModule, type RunContext } from '../src/executor-module.ts';
 import { createGoldOilMarket } from '../src/goldoil/market.ts';
 import { goldoilModule } from '../src/goldoil/module.ts';
@@ -121,10 +120,7 @@ test('原生规则能力与 Variational 续期单独登记，断开会话后同�
   assert.deepEqual(events, ['refresh', 'native', 'refresh', 'remove', 'asset', 'stop-refresh']);
 });
 
-test('期权与 ASTER 按登记顺序停新动作', async t => {
-  const h = createHarness();
-  t.after(() => h.dispose());
-  const { transferHistory, setTransferEnabled, setTransferConfig, adlHistory, setAdlConfig, restartAdl } = h.ex;
+test('期权与 Variational 续期按登记顺序启动与停新动作', async () => {
   const events: string[] = [];
   let optionsInspections = 0;
   const optionsStatus = { running() { optionsInspections++; return undefined; } };
@@ -142,13 +138,10 @@ test('期权与 ASTER 按登记顺序停新动作', async t => {
       async loop(_context, { notify }) { notify('【期权已启动】'); },
       abort() { events.push('options-abort'); },
     }, notifier)),
-    ledger: declareExecutorModule('executor', { http: 'asterLedger' },
-      asterLedgerModule({ transferHistory, setTransferEnabled, setTransferConfig, adlHistory, setAdlConfig, restartAdl }, undefined)),
-    unwind: declareExecutorModule('executor', { http: 'asterUnwind', ...lifecycle }, asterUnwindModule({
-      views: { state: unexpected, taskOrders: unexpected, preview: unexpected, start: unexpected, pause: unexpected, resume: unexpected, cancel: unexpected, failure: unexpected },
-      async loop() { events.push('unwind-run'); },
-      beginStop() { events.push('unwind-stop'); },
-    })),
+    variational: declareExecutorModule('executor', lifecycle, variationalSessionModule({
+      async loop() { events.push('refresh-run'); },
+      stop() { events.push('refresh-stop'); },
+    }, unexpected)),
   });
   assert.deepEqual(modules.shell().modules, { options: true });
   for (let check = 1; check <= 2; check++) {
@@ -157,6 +150,6 @@ test('期权与 ASTER 按登记顺序停新动作', async t => {
   }
   const runs = modules.run(context);
   modules.beginStop();
-  assert.deepEqual(events, ['options-progress', 'unwind-run', 'options-abort', 'unwind-stop']);
+  assert.deepEqual(events, ['options-progress', 'refresh-run', 'options-abort', 'refresh-stop']);
   await Promise.all(runs);
 });

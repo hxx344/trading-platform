@@ -157,31 +157,13 @@ test('离开预览保留待核对状态且切换预览不会误清', async () =>
   assert.equal(cleared, 1);
 });
 
-test('ASTER 只在确认已受理且仍在核对归属时按原号继续，未知绝不发送', async () => {
-  const s = setup(), scope = { slot: 'pair-enabled', label: '启用配对', domain: 'aster', operation: 'transfer-switch' };
-  const sent = [];
-  await assert.rejects(s.first.submit(scope, async number => { sent.push(number); throw new Error('连接中断'); }), TradeRequestPending);
-  await assert.rejects(s.tracker().submit(scope, async number => { sent.push(number); }, { continueTransferCheck: true }), TradeRequestPending);
-  s.resolve(accepted({ phase: 'checking' }, 'transfer-pair'));
-  const record = pendingTradeRequests(s.first.snapshot())[0];
-  await s.first.recover(record);
-  assert.equal(pendingTradeRequests(s.first.snapshot()).length, 1);
-  const refreshed = s.tracker();
-  await refreshed.submit(scope, async number => { sent.push(number); return { enabled: true }; }, { continueTransferCheck: true });
-  assert.deepEqual(sent, [executionId(1), executionId(1)]);
-  assert.equal(refreshed.snapshot(), null);
-});
-
-test('主域新号有前缀，历史 ASTER 编号只查，独立域继续使用原格式', async () => {
+test('主域新号有前缀，独立域继续使用原格式；已下线的 ASTER 原号被丢弃，不查也不挡新请求', async () => {
   const s = setup(), writes = [];
   const scope = { slot: 'pair-enabled', label: '启用配对', domain: 'aster', operation: 'transfer-switch' };
   const old = { ...scope, requestId: id(7) };
   s.seed(old);
-  s.resolve(accepted({ phase: 'checking' }, 'transfer-pair'));
-  const answer = await s.tracker().submit(scope, async number => { writes.push(number); }, { continueTransferCheck: true });
-  assert.equal(answer.state, 'recovered');
-  assert.deepEqual(s.reads, [{ domain: 'aster', operation: 'transfer-switch', requestId: old.requestId }]);
-  assert.deepEqual(pendingTradeRequests(s.first.snapshot()), [old]);
+  assert.equal(s.tracker().snapshot(), null);
+  assert.deepEqual(s.persisted(), []);
 
   s.resolve({ state: 'unknown' });
   const submitNew = async (domain, operation, expected) => {
@@ -194,6 +176,7 @@ test('主域新号有前缀，历史 ASTER 编号只查，独立域继续使用�
   await submitNew('oil-rules', 'enable', executionId(1));
   await submitNew('options', 'rfq', id(2));
   assert.deepEqual(writes, [executionId(1), id(2)]);
+  assert.deepEqual(s.reads.map(read => read.domain), ['oil-rules', 'options']);
 });
 
 test('原号查到权威拒绝才把曾经掉答的记录清除，第二次点击不提交', async () => {
@@ -589,27 +572,27 @@ test('面板权威确认并正常清理后，同一预览只显示原终态，�
   }
 });
 
-test('原停发已受理且存储持续不可读，配对重新启用后可核对目标并再次停发', async () => {
+test('原停发已受理且存储持续不可读，规则重新启用后可核对目标并再次停发', async () => {
   const s = setup(), sends = [], checks = [];
-  const stop = { slot: 'transfer-switch:pair-one:disable', target: 'pair-one:accounts', domain: 'aster',
-    operation: 'transfer-switch', label: '停用 ASTER 配对' };
-  let pair = { enabled: true, target: stop.target };
+  const stop = { slot: 'native-stop:rule-one', target: 'rule-one:accounts', domain: 'execution',
+    operation: 'native-stop', label: '停止原生规则' };
+  let rule = { enabled: true, target: stop.target };
   const send = async requestId => {
-    assert.deepEqual(pair, { enabled: true, target: stop.target });
+    assert.deepEqual(rule, { enabled: true, target: stop.target });
     sends.push(requestId);
-    pair.enabled = false;
+    rule.enabled = false;
     if (requestId === executionId(1)) {
       s.storageFailure('getItem', 'setItem', 'removeItem');
-      s.resolve(accepted({ enabled: false }, 'transfer-pair'));
+      s.resolve(accepted({ enabled: false }, 'native-rule'));
       throw new Error('first stop reply lost');
     }
-    return { id: 'pair-one', enabled: false };
+    return { id: 'rule-one', enabled: false };
   };
   const opts = {
     allowUnstoredStop: true,
     replacePending: original => confirmPendingStop(s.dialog, original, async () => {
-      checks.push({ ...pair });
-      return pair.enabled && pair.target === stop.target;
+      checks.push({ ...rule });
+      return rule.enabled && rule.target === stop.target;
     }),
   };
 
@@ -620,11 +603,11 @@ test('原停发已受理且存储持续不可读，配对重新启用后可核�
   assert.equal(s.first.snapshot(), null);
   await assert.rejects(s.first.submit(stop, send, opts), /当前目标已变化或已停止/);
 
-  pair = { enabled: true, target: 'other-accounts' };
+  rule = { enabled: true, target: 'other-accounts' };
   await assert.rejects(s.first.submit(stop, send, opts), /当前目标已变化或已停止/);
   assert.deepEqual(sends, [executionId(1)]);
 
-  pair = { enabled: true, target: stop.target };
+  rule = { enabled: true, target: stop.target };
   assert.equal((await s.first.submit(stop, send, opts)).state, 'submitted');
   assert.deepEqual(sends, [executionId(1), executionId(2)]);
   assert.equal(checks.length, 3);

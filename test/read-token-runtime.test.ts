@@ -7,27 +7,28 @@ import { READ_SCOPES, createReadTokens } from '../src/read-token.ts';
 import { runExecutor } from '../src/runtime.ts';
 import { createNotifier } from '../src/service/feishu.ts';
 import { createServiceLog } from '../src/service/service-log.ts';
-import { createStreamStatus } from '../src/service/stream.ts';
 import { TRADE_REQUEST_DOMAINS, TRADE_REQUEST_STATUS_PATH } from '../src/trade-request.ts';
 import { createHarness } from './harness.ts';
 import { assertMasked, mcpRead } from './module-read-fixture.ts';
 
-test('运行器健康、飞书队列、账户流和日志库逐范围投影，非空日志校验增量和超限', async t => {
+test('运行器健康、飞书队列和日志库逐范围投影，非空日志校验增量和超限', async t => {
   const h = createHarness(), tokens = createReadTokens({ dir: h.dir, log() {} });
   const marker = '0x' + 'ad'.repeat(20), privateText = 'synthetic-outbox-text', host = 'runtime-fixture.example.invalid';
-  const streams = createStreamStatus([marker]);
-  streams.onState(marker, true); streams.onState(marker, false, '连接失败 https://' + host + '/stream');
   const logs = createServiceLog({ file: join(h.dir, 'logs.sqlite') });
   logs.append('普通记录'); logs.append('账户 ' + marker + ' 读取失败 192.0.2.38');
   let deliveries = 0;
   const notifier = createNotifier({ file: join(h.dir, 'notify.sqlite'), feishu: { webhook: 'https://notify.invalid/fixture', secret: 'fixture' },
-    events: () => [], latestSeq: () => 0, pairs: () => [], incidentPair: () => null,
+    events: () => [], latestSeq: () => 0,
     fetchImpl: async () => { deliveries++; throw new Error('offline'); }, log() {} });
   notifier.notify(privateText + ' ' + marker);
-  const loopError = 'fixture-loop-error';
-  t.mock.method(h.ex, 'refreshPositions', async () => { throw new Error(loopError); });
+  // The history upkeep loop (the only one without passes) fails its first round with a text naming a masked account and a
+  // host; the error stays as the loop's last error after later rounds succeed.
+  const loopError = 'fixture-loop-error 账户 ***adad 连接失败 https://' + host + '/stream';
+  const maintain = h.ex.maintain.bind(h.ex);
+  let failed = false;
+  t.mock.method(h.ex, 'maintain', () => { if (!failed) { failed = true; throw new Error(loopError); } return maintain(); });
   const run = runExecutor({ executor: h.ex, store: h.store, dir: h.dir, port: 0, readTokens: tokens, startedMessage: '离线状态测试', passes: [], log() {},
-    views: { status: () => ({ streams: streams.view(), feishu: notifier.status() }),
+    views: { status: () => ({ feishu: notifier.status() }),
       logs: (filter, before, limit) => logs.page({ filter, before, limit }) } });
   t.after(async () => { await run.shutdown(); notifier.close(); logs.close(); h.dispose(); });
   const accessFile = join(h.dir, 'access-url');
@@ -46,15 +47,15 @@ test('运行器健康、飞书队列、账户流和日志库逐范围投影，�
     const res = await read('/api/status', token);
     assert.equal(res.status, scopes.includes('system') ? 200 : 403, scopes.join(','));
     if (res.ok) {
-      const view = await res.json() as { feishu: { recent?: unknown; pending: number }; health: { loops: { failures: number }[] } };
+      const view = await res.json() as { feishu: { recent?: unknown; pending: number }; health: { loops: { lastErrorAt: number | null }[] } };
       assert.equal(view.feishu.pending, 1);
-      assert.ok(view.health.loops.some(loop => loop.failures === 1));
+      assert.ok(view.health.loops.some(loop => loop.lastErrorAt !== null), '历史清理首轮失败留下记录');
       if (scopes.includes('portfolio')) {
         assertMasked(status, view, [marker, '***adad', host]);
         assert.ok(JSON.stringify(view).includes(privateText));
       } else {
         assertMasked(status, view, [marker, privateText, loopError, '***adad', host]);
-        assert.equal(Object.hasOwn(view, 'streams'), false);
+        assert.ok(view.health.loops.every(loop => !Object.hasOwn(loop, 'lastError')), '没有 portfolio 范围时不给循环的错误原文');
       }
     }
     const logRes = await read('/api/logs/problems?limit=1', token);

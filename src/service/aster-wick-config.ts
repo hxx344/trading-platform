@@ -6,7 +6,7 @@ import { validCredentials, type LiveCredentials } from '../live/values.ts';
 const ACCOUNT_NAME = /^[0-9A-Za-z_-]{1,64}$/;
 
 export interface AsterWickServiceConfig {
-  /** Dedicated Aster account name in secrets.json `accounts` (isolated from transferPairs). */
+  /** Dedicated Aster account name in secrets.json `accounts` (isolated from the retired pair accounts). */
   asterAccount: string;
   /** 'oil' reuses oil.accounts Binance account with L205 guards; 'dedicated' uses its own binding + secrets.asterWickBinance. */
   binanceSource: 'oil' | 'dedicated';

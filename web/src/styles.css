@@ -83,8 +83,6 @@ small{font-size:.75rem}
 /* ========== 本服务 ========== */
 /* ASTER 页面外壳与内容样式在 aster.css；这里留本服务自己的规则。 */
 .aster-desk{min-height:0}
-.aster-desk .disclosure-body{padding:0 14px 14px}
-.aster-desk .disclosure-body>p{margin:0 0 10px}
 .aster-desk .feature-stack>.callout{margin:0}
 .panel-note{padding:10px 14px 0;color:var(--text-tertiary);font-size:.75rem;line-height:1.65}
 .panel-note.err{color:var(--error)}
@@ -107,15 +105,13 @@ table.data td.num{font-family:var(--font-mono);font-variant-numeric:tabular-nums
 .err{color:var(--error)}
 input[type=checkbox]{accent-color:var(--accent)}
 table.data td a,.panel-body a{color:var(--accent)}
-.pair-pick{display:flex;align-items:center;gap:8px;color:var(--text-secondary)}
-.pair-pick select{height:32px;min-width:180px;border:1px solid var(--surface-5);border-radius:var(--radius-sm);padding:4px 8px;color:var(--text-primary);background:var(--surface-1)}
+.import-pick{display:flex;align-items:center;gap:8px;color:var(--text-secondary)}
 .facts{display:grid;grid-template-columns:max-content 1fr;gap:6px 14px;margin:0;font-size:.75rem}
 .facts dt{color:var(--text-tertiary)}
 .facts dd{margin:0;min-width:0;overflow-wrap:anywhere}
 .facts.small{margin:6px 0 4px 14px}
 @media(max-width:720px){.facts{grid-template-columns:1fr;gap:2px}.facts dd{margin-bottom:6px}}
 details>summary{cursor:pointer}
-.balance-chart{height:240px}
 .chart-legend{display:flex;align-items:center;gap:14px;flex-wrap:wrap;font-size:.75rem;color:var(--text-secondary)}
 .swatch{display:inline-block;width:10px;height:3px;border-radius:2px;margin-right:6px;vertical-align:middle}
 .swatch.long{background:var(--accent)}
@@ -273,7 +269,7 @@ span.news-coin{cursor:default}
 .app-shell > .workspace > .topbar > .topbar-right .connection-links.warn{background:var(--warning)}
 .app-shell > .workspace > .topbar > .topbar-right .connection-links.alert{background:var(--error)}
 
-/* 链上折价套利沿用状态页的面板和事实列表、配对设置的输入框。 */
+/* 链上折价套利沿用状态页的面板和事实列表、设置表单的输入框。 */
 .chain-arb-page,.chain-arb-fields,.chain-arb-routes{display:grid;gap:var(--space-md);min-width:0}
 .chain-arb-fields{grid-template-columns:repeat(4,minmax(0,1fr))}
 .chain-arb-routes{grid-template-columns:repeat(2,minmax(0,1fr))}
@@ -304,28 +300,6 @@ span.news-coin{cursor:default}
   .chain-arb-routes{grid-template-columns:minmax(0,1fr)}
   .chain-arb-page .facts{grid-template-columns:max-content minmax(0,1fr);gap:var(--space-xs) var(--space-md)}
   .chain-arb-page .facts dd{margin:0}
-}
-
-/* 本服务：ASTER 双边挂单平仓（错价 GTX），沿用工作台 pair-adl-summary 与 pair-settings-form 令牌。 */
-.aster-desk .pair-unwind-panel .pair-settings-form{padding:12px 14px 14px}
-.aster-desk .pair-unwind-panel .execution-live-state{padding:10px 14px 10px;border-bottom:1px solid var(--border)}
-.aster-desk .pair-unwind-panel .unwind-summary{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:1px;border-bottom:1px solid var(--border);background:var(--border)}
-.aster-desk .pair-unwind-panel .unwind-summary>div{display:flex;flex-direction:column;gap:2px;min-width:0;padding:10px 14px;background:var(--card)}
-.aster-desk .pair-unwind-panel .unwind-summary span{font-size:11px;color:var(--subtle-foreground)}
-.aster-desk .pair-unwind-panel .unwind-summary strong{font-size:13px;overflow-wrap:anywhere}
-.aster-desk .pair-unwind-panel .unwind-summary small{font-size:11px}
-.aster-desk .pair-unwind-panel .unwind-orders-history,.aster-desk .pair-unwind-panel .unwind-recent-tasks{border:0;border-top:1px solid var(--border);border-radius:0}
-.aster-desk .pair-unwind-panel .unwind-orders-history>summary,.aster-desk .pair-unwind-panel .unwind-recent-tasks>summary{padding:10px 14px;font-size:12px;font-weight:600}
-.aster-desk .pair-unwind-panel .unwind-task-orders{border-top:1px solid var(--border)}
-.aster-desk .pair-unwind-panel .unwind-task-orders-head{display:flex;flex-wrap:wrap;align-items:baseline;justify-content:space-between;gap:4px 12px;padding:10px 14px;font-size:12px;border-bottom:1px solid var(--border)}
-.aster-desk .pair-unwind-panel .unwind-task-orders-head strong{overflow-wrap:anywhere}
-.aster-desk .pair-unwind-panel .unwind-task-orders-note,.aster-desk .pair-unwind-panel .unwind-task-orders>.message{margin:10px 14px}
-.aster-desk .pair-unwind-panel .unwind-task-orders-pager{padding:8px 14px 12px}
-.aster-desk .pair-unwind-panel .unwind-order-id{font-family:var(--font-mono);white-space:nowrap}
-.aster-desk .pair-unwind-panel .unwind-order-id small{display:block;font-family:inherit;font-size:11px}
-@media(max-width:760px){
-  .aster-desk .pair-unwind-panel .unwind-summary{grid-template-columns:repeat(2,minmax(0,1fr))}
-  .aster-desk .pair-unwind-panel .pair-settings-form .settings-form-grid{grid-template-columns:minmax(0,1fr)}
 }
 
 /* 本服务：DEX 总览的逐笔录制状态，沿用账户页指标的排版。 */

@@ -175,7 +175,9 @@ export async function readRollbackFacts({ configPath, dataDir, liveKeysFile, sca
   };
   const hyperliquidRegistered = registered(readHyperliquidRegistered), asterRegistered = registered(readAsterRegistered), bitgetRegistered = registered(readBitgetRegistered);
   return {
-    config, secretKeys: secrets ? Object.keys(secrets) : null, dataFiles,
+    config, secretKeys: secrets ? Object.keys(secrets) : null,
+    // Account names only, for the retired pairs' rule; the entries themselves go out of scope here.
+    secretAccounts: secrets && isRecord(secrets.accounts) ? Object.keys(secrets.accounts) : null, dataFiles,
     liveKeys: liveKeysFile === undefined ? null : readLiveKeysShape(liveKeysFile), scalp, nativeConfigured,
     ...(hyperliquidRegistered === undefined ? {} : { hyperliquidRegistered }),
     ...(asterRegistered === undefined ? {} : { asterRegistered }),

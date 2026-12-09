@@ -9,8 +9,6 @@ const displayGets = [
   /^\/api\/monitor\/perpetual\/(?:quote|summary|fx|paper)$/,
   /^\/api\/asset\/(?:positions|fills|state|ledger|period|history|daily-changes|withdrawals|cash-flows)$/,
   /^\/api\/(?:oil\/pnl|options\/(?:performance|iv)|logs(?:\/problems)?)$/,
-  /^\/api\/transfer-pairs\/[\w-]{1,64}\/(?:history|balances)$/,
-  /^\/api\/adl\/pairs\/[\w-]{1,64}\/incidents$/,
   // The page reads these every 2 and 5 seconds, and between two reads the lists mostly stay as they were.
   /^\/api\/news(?:\/moves)?$/,
   /^\/api\/var-screener(?:\/(?:screen|funding-stats|history))?$/,

@@ -1,10 +1,9 @@
 // Request and result files shared by the service and the root import helper.
 import { join } from 'node:path';
 import { readBounded } from './handoff-file.ts';
-import { ContractError, PAIR_ID, exactKeys } from '../contracts.ts';
-import { MAX_PAIRS } from './config.ts';
+import { ContractError, exactKeys } from '../contracts.ts';
 import { parseModuleSwitches, type ModuleState, type ModuleSwitches } from './module-switch.ts';
-import type { ImportItem, OilItem, PreviewItem } from './import-workbench.ts';
+import type { OilItem } from './import-workbench.ts';
 import type { OptionsItem } from './import-options.ts';
 import type { AssetItem, MonitorItem } from './import-modules.ts';
 import type { MonitorAlertsItem } from './import-monitor-alerts.ts';
@@ -25,7 +24,7 @@ export const ASSET_OWNER = /^[A-Za-z0-9][A-Za-z0-9._@-]{0,63}$/;
 
 /** modules: switch modules on or off (module-switch.ts); nothing of the workbench is read for it. */
 export type ImportAction = 'preview' | 'import' | 'modules';
-export interface ImportRequest { id: string; action: ImportAction; modules?: ModuleSwitches; pairs?: string[]; oil?: true; options?: true; monitor?: true; monitorAlerts?: true; monitorVariational?: true; monitorSettings?: true; monitorPaper?: true; asset?: true; assetOwner?: string; at: number }
+export interface ImportRequest { id: string; action: ImportAction; modules?: ModuleSwitches; oil?: true; options?: true; monitor?: true; monitorAlerts?: true; monitorVariational?: true; monitorSettings?: true; monitorPaper?: true; asset?: true; assetOwner?: string; at: number }
 export interface ImportResult {
   /** The request answered; null when the request file itself could not be read. */
   id: string | null;
@@ -34,12 +33,9 @@ export interface ImportResult {
   /** running: taken; restarting: files written, the service is being restarted; done / failed: final. */
   phase: 'running' | 'restarting' | 'done' | 'failed';
   message: string;
-  database?: string;
-  preview?: PreviewItem[];
-  imported?: ImportItem[];
   /** The workbench's oil execution accounts: previewed, or what the import did with them. */
   oil?: OilItem[];
-  /** Why the oil accounts could not be read (the pairs are still answered). */
+  /** Why the oil accounts could not be read (the other parts are still answered). */
   oilError?: string;
   /** The workbench's options account: previewed, or what the import did with it. */
   options?: OptionsItem;
@@ -69,19 +65,23 @@ export interface ImportResult {
   notes?: string[];
 }
 
-type ImportBody = { action: ImportAction; modules?: ModuleSwitches; pairs?: string[]; oil?: true; options?: true; monitor?: true; monitorAlerts?: true; monitorVariational?: true; monitorSettings?: true; monitorPaper?: true; asset?: true; assetOwner?: string };
+type ImportBody = { action: ImportAction; modules?: ModuleSwitches; oil?: true; options?: true; monitor?: true; monitorAlerts?: true; monitorVariational?: true; monitorSettings?: true; monitorPaper?: true; asset?: true; assetOwner?: string };
 const OPTIONAL_KEYS = ['pairs', 'oil', 'options', 'monitor', 'monitorAlerts', 'monitorVariational', 'monitorPaper', 'monitorSettings', 'asset', 'assetOwner'];
 
-/** What the page may ask for: a preview of everything the workbench has, or importing the chosen parts. */
+/**
+ * What the page may ask for: a preview of everything the workbench has, or importing the chosen parts. The ASTER pairs
+ * were retired (docs/pair-removal.md): a page from before that still sends `pairs`, which is accepted only empty.
+ */
 export function parseImportBody(raw: unknown): ImportBody {
   const value = exactKeys(raw, ['action'], [...OPTIONAL_KEYS, 'modules']);
+  if (value.pairs !== undefined && !(Array.isArray(value.pairs) && value.pairs.length === 0)) throw new ContractError(400, 'import_pairs', 'ASTER 配对已下线，不能再从工作台导入配对；请刷新页面');
   if (value.action === 'modules') {
     if (OPTIONAL_KEYS.some(key => value[key] !== undefined)) throw new ContractError(400, 'import_modules', '模块开关不能和导入内容一起提交');
     return { action: 'modules', modules: parseModuleSwitches(value.modules) };
   }
   if (value.modules !== undefined) throw new ContractError(400, 'import_modules', 'modules 只能用于模块开关');
   if (value.action === 'preview') {
-    if (OPTIONAL_KEYS.some(key => value[key] !== undefined)) throw new ContractError(400, 'import_pairs', '预览不选配对');
+    if (OPTIONAL_KEYS.some(key => key !== 'pairs' && value[key] !== undefined)) throw new ContractError(400, 'import_preview', '预览不选导入内容');
     return { action: 'preview' };
   }
   if (value.action !== 'import') throw new ContractError(400, 'import_action', '导入操作无效');
@@ -96,14 +96,10 @@ export function parseImportBody(raw: unknown): ImportBody {
   const asset = value.asset === true;
   if (!asset && value.assetOwner !== undefined) throw new ContractError(400, 'import_asset', 'assetOwner 须和 asset 一起使用');
   if (asset && (typeof value.assetOwner !== 'string' || !ASSET_OWNER.test(value.assetOwner))) throw new ContractError(400, 'import_asset', '导入资产账本须选择一个工作台用户（1–64 个字符，字母、数字或 . _ @ -，以字母或数字开头）');
-  const oil = value.oil === true, options = value.options === true, monitor = value.monitor === true, module = oil || options || monitor || asset;
-  // A module may come over on its own; then no pair is chosen.
-  const pairs = value.pairs ?? (module ? [] : undefined);
-  if (!Array.isArray(pairs) || pairs.length < (module ? 0 : 1) || pairs.length > MAX_PAIRS) throw new ContractError(400, 'import_pairs', module ? `配对至多 ${MAX_PAIRS} 个` : `请选择 1–${MAX_PAIRS} 个配对，或勾选导入原油执行账户 / 期权账户 / 行情监控 / 资产账本`);
-  if (!pairs.every(id => typeof id === 'string' && PAIR_ID.test(id))) throw new ContractError(400, 'import_pairs', '配对 id 无效');
-  if (new Set(pairs).size !== pairs.length) throw new ContractError(400, 'import_pairs', '配对重复');
+  const oil = value.oil === true, options = value.options === true, monitor = value.monitor === true;
+  if (!oil && !options && !monitor && !asset) throw new ContractError(400, 'import_empty', '请勾选导入原油执行账户 / 期权账户 / 行情监控 / 资产账本');
   return {
-    action: 'import', pairs: pairs as string[], ...(oil ? { oil: true as const } : {}), ...(options ? { options: true as const } : {}),
+    action: 'import', ...(oil ? { oil: true as const } : {}), ...(options ? { options: true as const } : {}),
     ...(monitor ? { monitor: true as const } : {}), ...(value.monitorAlerts === true ? { monitorAlerts: true as const } : {}), ...(value.monitorVariational === true ? { monitorVariational: true as const } : {}), ...(value.monitorSettings === true ? { monitorSettings: true as const } : {}), ...(value.monitorPaper === true ? { monitorPaper: true as const } : {}), ...(asset ? { asset: true as const, assetOwner: value.assetOwner as string } : {}),
   };
 }

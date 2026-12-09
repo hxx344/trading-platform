@@ -168,8 +168,8 @@ if (values['with-desk']) {
 }
 
 const store = openStore(join(dir, 'executor.sqlite'));
-const { binance, bybit, aster, asterTrading } = createSimulatedVenues(Date.now);
-const service = createExecutor({ store, connectors: [binance, bybit], transfers: aster, adl: asterTrading, positions: asterTrading });
+const { binance, bybit } = createSimulatedVenues(Date.now);
+const service = createExecutor({ store, connectors: [binance, bybit] });
 if (!service.acquire()) throw new Error('写入租约被占用');
 const run = runExecutor({
   executor: service, store, dir, port, app, passes: [],

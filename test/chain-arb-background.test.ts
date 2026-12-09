@@ -172,7 +172,7 @@ test('登录 HTTP 保存后，无页面读取时服务循环仍经行情 IPC 推
   const h = createHarness(), socket = process.platform === 'win32' ? '\\\\.\\pipe\\tp-bg-' + randomUUID() : join(h.dir, 'market.sock');
   let at = Date.now(), stopped = false;
   const now = () => at, outboxOptions = { file: join(h.dir, 'notify-monitor.sqlite'), events: () => [], latestSeq: () => 0,
-    pairs: () => [], incidentPair: () => null, now, log: () => {}, feishu: { webhook: 'https://example.invalid/robot', secret: null },
+    now, log: () => {}, feishu: { webhook: 'https://example.invalid/robot', secret: null },
     fetchImpl: async () => { throw new Error('本测试禁止联网'); } };
   let notifier = createNotifier(outboxOptions);
   const market = createMarketServer({ monitor: createMonitorData({ now, fetchImpl: chainArbFixture(now) }) }, 'test');

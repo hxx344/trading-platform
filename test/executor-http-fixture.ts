@@ -1,5 +1,4 @@
 import { assetHttp, type AssetHttpViews } from '../src/asset/http.ts';
-import { asterLedgerHttp, asterUnwindHttp } from '../src/aster/module-http.ts';
 import { dexHttp } from '../src/dex/http.ts';
 import type { Executor } from '../src/executor.ts';
 import { fundingBookHttp } from '../src/fundingbook/http.ts';
@@ -12,7 +11,6 @@ import { monitorHttp, type MonitorHttpViews } from '../src/monitor/http.ts';
 import { nativeSpreadHttp, type NativeSpreadHttpViews } from '../src/native-spread/module-http.ts';
 import { oilHttp, type OilHttpViews } from '../src/oil/module-http.ts';
 import { optionsHttp, type OptionsHttpViews } from '../src/options/module-http.ts';
-import { asterPageState } from '../src/service/aster-page.ts';
 import { monitorScopes } from '../src/shell-view.ts';
 
 export { sessionCookieName } from '../src/http.ts';
@@ -29,8 +27,6 @@ export interface ServiceViews extends ExecutorViews {
   varlighter?: Parameters<typeof dexHttp>[0];
   mev?: Parameters<typeof mevHttp>[0];
   fundingbook?: Parameters<typeof fundingBookHttp>[0];
-  asterUnwind?: Parameters<typeof asterUnwindHttp>[0];
-  balanceHistory?: Parameters<typeof asterLedgerHttp>[1];
   moduleHttp?: RegisteredModuleHttp;
 }
 
@@ -41,12 +37,11 @@ export function createExecutorServer({ executor, views, moduleHttp, shell, ...op
   const fixtures = registerModuleHttp([
     oilHttp(views?.oil), hynixHttp(views?.hynix), goldoilHttp(views?.goldoil), nativeSpreadHttp(executor, views?.nativeSpread),
     optionsHttp(views?.options),
-    asterLedgerHttp(executor, views?.balanceHistory), asterUnwindHttp(views?.asterUnwind),
     monitorHttp(views?.monitor), assetHttp(views?.asset), dexHttp(views?.varlighter),
     mevHttp(views?.mev), fundingBookHttp(views?.fundingbook),
   ]);
   return createHttp({
-    ...options, executor, views: { ...views, stateFields: views?.stateFields ?? asterPageState(executor) },
+    ...options, executor, views,
     moduleHttp: {
       match: (method, path) => additional?.match(method, path) ?? fixtures.match(method, path),
       enabled: key => additional?.enabled(key) || fixtures.enabled(key),

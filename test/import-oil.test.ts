@@ -74,7 +74,7 @@ test('原油导入：解密执行账户写成 oil 配置与 binance/bybit/okx �
   try {
     const oil = readWorkbenchOil(wb.data);
     assert.deepEqual(oil.accounts.map(item => [item.venue, item.accountMode, item.accountId, item.credentialVersion, item.problem]), [['binance', 'standard', '123456789', 3, null], ['bybit', 'unified', '55667788', 7, null], ['okx', 'cross', '5551234567', 2, null]], 'Gate 不是本服务的交易所');
-    const plan = planImport({ pairs: [], accounts: [], env: {} }, null, { secretsFile: '/etc/trading-platform/secrets.json', only: [], oil });
+    const plan = planImport(null, { secretsFile: '/etc/trading-platform/secrets.json', oil });
     assert.deepEqual(plan.config.oil, { accounts: [
       { venue: 'binance', accountId: '123456789', accountMode: 'standard', credentialVersion: 3 },
       { venue: 'bybit', accountId: '55667788', accountMode: 'unified', credentialVersion: 7 },
@@ -114,7 +114,7 @@ test('原油导入：用途、账户模式、缺身份、未连接、密钥不�
     const one = hub([row]);
     try {
       const oil = readWorkbenchOil(one.data);
-      const plan = planImport({ pairs: [], accounts: [], env: {} }, null, { secretsFile: '/x/secrets.json', only: [], oil });
+      const plan = planImport(null, { secretsFile: '/x/secrets.json', oil });
       assert.equal(plan.oil.length, 1);
       assert.equal(plan.oil[0]!.status, 'skipped', JSON.stringify(row));
       assert.match(plan.oil[0]!.detail, reason);
@@ -131,7 +131,7 @@ test('原油导入：用途、账户模式、缺身份、未连接、密钥不�
 test('原油导入：实盘启用的原油自动规则拒绝导入该交易所账户；观察模式、已停用、其他品种与其他交易所的规则不拦，无法解析的规则全部拦', () => {
   const plan = (rules: Rule[]) => {
     const wb = hub([{ exchange: 'binance' }, { exchange: 'bybit' }], rules);
-    try { return planImport({ pairs: [], accounts: [], env: {} }, null, { secretsFile: '/x/secrets.json', only: [], oil: readWorkbenchOil(wb.data) }); }
+    try { return planImport(null, { secretsFile: '/x/secrets.json', oil: readWorkbenchOil(wb.data) }); }
     finally { rmSync(wb.root, { recursive: true, force: true }); }
   };
   const blocked = plan([{ exchange: 'binance', name: '币安原油价差' }]);
@@ -151,7 +151,7 @@ test('原油导入：实盘启用的原油自动规则拒绝导入该交易所�
 test('原油导入：已停用但任务仍在执行或待核对的原油规则、工作台未结束的执行任务（任一品种）都拦对应交易所；已完成与已停止的任务不拦，无法解析的任务全部拦', () => {
   const plan = (rules: Rule[], jobs: Job[]) => {
     const wb = hub([{ exchange: 'binance' }, { exchange: 'bybit' }], rules, jobs);
-    try { return planImport({ pairs: [], accounts: [], env: {} }, null, { secretsFile: '/x/secrets.json', only: [], oil: readWorkbenchOil(wb.data) }); }
+    try { return planImport(null, { secretsFile: '/x/secrets.json', oil: readWorkbenchOil(wb.data) }); }
     finally { rmSync(wb.root, { recursive: true, force: true }); }
   };
   const statuses = (result: ReturnType<typeof plan>) => result.oil.map(item => item.status);
@@ -180,7 +180,7 @@ test('原油导入：已有 oil 配置的交易所保留现有设置（含已不
       config: { secretsFile: '/x/secrets.json', pairs: [], oil: { notionalLimits: { perJob: '50', openPer24h: '300' }, accounts: [{ venue: 'binance', accountId: '99990000', accountMode: 'portfolio-margin', credentialVersion: 1 }] } },
       secrets: { accounts: {}, binance: { apiKey: 'old-key-0001', apiSecret: 'old-secret-0001' } },
     };
-    const plan = planImport({ pairs: [], accounts: [], env: {} }, existing, { secretsFile: '/x/secrets.json', only: [], oil });
+    const plan = planImport(existing, { secretsFile: '/x/secrets.json', oil });
     assert.deepEqual(plan.oil.map(item => [item.venue, item.status]), [['binance', 'skipped'], ['bybit', 'added']]);
     assert.match(plan.oil[0]!.detail, /已在本项目配置中，保留现有设置/);
     const written = plan.config.oil as { notionalLimits: unknown; accounts: { venue: string; accountId: string }[] };
@@ -189,16 +189,16 @@ test('原油导入：已有 oil 配置的交易所保留现有设置（含已不
     assert.deepEqual(plan.secrets.binance, { apiKey: 'old-key-0001', apiSecret: 'old-secret-0001' });
 
     // A bybit key already in the file without its account: left alone, the account not added.
-    const stray = planImport({ pairs: [], accounts: [], env: {} }, { config: existing.config, secrets: { ...existing.secrets, bybit: { apiKey: 'stray-key-1', apiSecret: 'stray-secret-1' } } }, { secretsFile: '/x/secrets.json', only: [], oil });
+    const stray = planImport({ config: existing.config, secrets: { ...existing.secrets, bybit: { apiKey: 'stray-key-1', apiSecret: 'stray-secret-1' } } }, { secretsFile: '/x/secrets.json', oil });
     assert.match(stray.oil[1]!.detail, /已有 bybit 的密钥但 config.json 没有对应账户，不覆盖/);
     assert.deepEqual(stray.secrets.bybit, { apiKey: 'stray-key-1', apiSecret: 'stray-secret-1' });
   } finally { rmSync(wb.root, { recursive: true, force: true }); }
 });
 
 test('原油导入（OKX）：实盘启用的 OKX 原油规则、用该账户的未结束任务、密钥文件已有 okx 但配置里没有，都只拒绝 OKX', () => {
-  const plan = (rules: Rule[], jobs: Job[], existing: Parameters<typeof planImport>[1] = null) => {
+  const plan = (rules: Rule[], jobs: Job[], existing: Parameters<typeof planImport>[0] = null) => {
     const wb = hub([{ exchange: 'binance' }, { exchange: 'okx' }], rules, jobs);
-    try { return planImport({ pairs: [], accounts: [], env: {} }, existing, { secretsFile: '/x/secrets.json', only: [], oil: readWorkbenchOil(wb.data) }); }
+    try { return planImport(existing, { secretsFile: '/x/secrets.json', oil: readWorkbenchOil(wb.data) }); }
     finally { rmSync(wb.root, { recursive: true, force: true }); }
   };
   const statuses = (result: ReturnType<typeof plan>) => result.oil.map(item => [item.venue, item.status]);
@@ -269,8 +269,8 @@ test('原油导入：命令行 --oil 只导入原油执行账户（没有 ASTER 
   const run = (...extra: string[]) => spawnSync(process.execPath, [join(import.meta.dirname, '../src/service/import-workbench.ts'),
     '--config', join(conf, 'config.json'), '--workbench-env', join(wb.root, 'workbench.env'), ...extra], { encoding: 'utf8' });
   try {
-    // Without --oil the ASTER database is still required.
-    assert.match(run().stderr, /没有找到工作台的 ASTER 数据库/);
+    // Without a module named nothing is imported (the ASTER pairs no longer come over).
+    assert.match(run().stderr, /请指定要导入的内容/);
     const first = run('--oil');
     assert.equal(first.status, 0, first.stderr);
     assert.match(first.stdout, /导入原油执行账户 Binance standard 账户 \*\*\*6789，凭据版本 3/);
@@ -278,7 +278,7 @@ test('原油导入：命令行 --oil 只导入原油执行账户（没有 ASTER 
     noSecrets(first.stdout + first.stderr);
     for (const name of ['config.json', 'secrets.json']) assert.equal(statSync(join(conf, name)).mode & 0o777, 0o600);
     const config = JSON.parse(readFileSync(join(conf, 'config.json'), 'utf8')) as Record<string, unknown>;
-    assert.deepEqual(config.pairs, []);
+    assert.equal(config.pairs, undefined, '不再写 pairs');
     assert.equal(parseServiceConfig(config).oil!.accounts[0]!.accountId, '123456789');
     assert.deepEqual(Object.keys(config.oil as object), ['accounts'], '不写 notionalLimits');
 
@@ -292,11 +292,12 @@ test('原油导入：命令行 --oil 只导入原油执行账户（没有 ASTER 
 });
 
 test('页面导入原油：请求体校验；预览列出原油账户与规则拦截；勾选后单独导入并重启，结果不含密钥', async () => {
-  assert.deepEqual(parseImportBody({ action: 'import', oil: true }), { action: 'import', pairs: [], oil: true });
-  assert.deepEqual(parseImportBody({ action: 'import', pairs: ['gold'], oil: true }), { action: 'import', pairs: ['gold'], oil: true });
-  assert.throws(() => parseImportBody({ action: 'import', pairs: [] }), /或勾选导入原油执行账户/);
+  assert.deepEqual(parseImportBody({ action: 'import', oil: true }), { action: 'import', oil: true });
+  assert.deepEqual(parseImportBody({ action: 'import', pairs: [], oil: true }), { action: 'import', oil: true });
+  assert.throws(() => parseImportBody({ action: 'import', pairs: ['gold'], oil: true }), /ASTER 配对已下线/);
+  assert.throws(() => parseImportBody({ action: 'import', pairs: [] }), /请勾选导入原油执行账户/);
   assert.throws(() => parseImportBody({ action: 'import', oil: false }), /oil 只能是 true/);
-  assert.throws(() => parseImportBody({ action: 'preview', oil: true }), /预览不选配对/);
+  assert.throws(() => parseImportBody({ action: 'preview', oil: true }), /预览不选导入内容/);
   assert.equal(parseImportRequest({ id: '00000000-0000-4000-8000-000000000000', action: 'import', at: 1, oil: true }).oil, true);
 
   const wb = hub([{ exchange: 'binance' }, { exchange: 'bybit' }], [{ exchange: 'bybit', name: 'Bybit 做多' }]);
@@ -305,7 +306,7 @@ test('页面导入原油：请求体校验；预览列出原油账户与规则�
   writeFileSync(join(wb.root, 'workbench.env'), `DATA_DIR=${wb.data}\n`);
   const configFile = join(conf, 'config.json'), secretsFile = join(conf, 'secrets.json');
   writeFileSync(secretsFile, fileText({ accounts: {} }), { mode: 0o600 });
-  writeFileSync(configFile, fileText({ secretsFile, pairs: [] }), { mode: 0o600 });
+  writeFileSync(configFile, fileText({ secretsFile }), { mode: 0o600 });
   const restarts: string[] = [];
   const options = { dir, configFile, dataDir: data, workbenchEnv: join(wb.root, 'workbench.env'), log: () => undefined, checkConfig: () => 'ok',
     restart: async () => { restarts.push(readFileSync(configFile, 'utf8')); return true; } };
@@ -316,9 +317,8 @@ test('页面导入原油：请求体校验；预览列出原油账户与规则�
     assert.equal(shown.phase, 'done', shown.message);
     assert.match(shown.message, /原油执行账户 2 个，其中 1 个可以导入/);
     assert.deepEqual(shown.oil!.map(item => [item.venue, item.accountMode, item.accountId, item.status, item.blockedBy]), [['binance', 'standard', '***6789', 'added', []], ['bybit', 'unified', '***7788', 'skipped', ['Bybit 做多']]]);
-    assert.deepEqual(shown.preview, []);
     noSecrets(readFileSync(join(dir, 'result.json'), 'utf8'));
-    assert.equal(readFileSync(configFile, 'utf8'), fileText({ secretsFile, pairs: [] }), '预览不写文件');
+    assert.equal(readFileSync(configFile, 'utf8'), fileText({ secretsFile }), '预览不写文件');
 
     submitImportRequest(dir, { action: 'import', oil: true });
     await runImportHelper(options);
@@ -339,13 +339,10 @@ test('页面导入原油：请求体校验；预览列出原油账户与规则�
   } finally { rmSync(wb.root, { recursive: true, force: true }); }
 });
 
-test('页面导入原油：工作台没有 hub.sqlite 时预览仍列出配对，原油部分说明原因', async () => {
+test('页面导入原油：工作台没有 hub.sqlite 时预览照常完成，原油部分说明原因', async () => {
   const root = mkdtempSync(join(tmpdir(), 'tp-oil-none-'));
   try {
-    mkdirSync(join(root, 'data', 'modules', 'aster'), { recursive: true });
-    const db = new DatabaseSync(join(root, 'data', 'modules', 'aster', 'trading.sqlite3'));
-    db.exec('CREATE TABLE accounts (id TEXT PRIMARY KEY, data TEXT NOT NULL); CREATE TABLE pairs (id TEXT PRIMARY KEY, data TEXT NOT NULL);');
-    db.close();
+    mkdirSync(join(root, 'data', 'modules', 'monitor'), { recursive: true });
     writeFileSync(join(root, 'workbench.env'), `DATA_DIR=${join(root, 'data')}\n`);
     assert.equal(readWorkbench(join(root, 'workbench.env'), undefined).data, join(root, 'data'));
     const dir = join(root, 'import'), conf = join(root, 'conf'), data = join(root, 'svc');

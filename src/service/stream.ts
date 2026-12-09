@@ -1,7 +1,7 @@
-// One ASTER user-data stream per sub-account, after the workbench's PrivateAccountStream
-// (modules/aster/trading/user_stream.py): a signed listen key, a keepalive every 30 minutes, a planned reconnect before
-// the 24-hour limit and a doubling back-off. Messages only speed up ADL evidence; the REST history scan stays the
-// source of truth, so a stream that is down delays nothing but the push.
+// One ASTER user-data stream per account (Aster 接针 uses it for its order updates), after the workbench's
+// PrivateAccountStream (modules/aster/trading/user_stream.py): a signed listen key, a keepalive every 30 minutes, a
+// planned reconnect before the 24-hour limit and a doubling back-off. The ASTER pairs' sub-account streams went with
+// the pairs (docs/pair-removal.md).
 //
 // Keepalive traffic: the first live run saw both sub-accounts' streams drop every ~6 minutes (only "连接出错"). A local
 // reproduction (docs/live-results.md《用户推送断开的原因》) showed ASTER closing, with code 1006, any connection whose
@@ -152,22 +152,4 @@ export async function runUserStream({ client, credentials, accountId, push, stop
       });
     });
   }
-}
-
-/** What the status page shows of each user stream: connected or not, since when, its last message and its last failure. */
-export function createStreamStatus(accounts: readonly string[], now: () => number = Date.now) {
-  const rows = new Map(accounts.map(accountId => [accountId, { connected: false, since: null as number | null, lastMessageAt: null as number | null, disconnects: 0, lastError: null as string | null, lastErrorAt: null as number | null }]));
-  return {
-    onState(accountId: string, connected: boolean, reason?: string | null): void {
-      const row = rows.get(accountId);
-      if (!row) return;
-      if (connected) { row.connected = true; row.since = now(); return; }
-      if (row.connected) row.disconnects += 1;
-      row.connected = false; row.since = now();
-      if (reason) { row.lastError = reason; row.lastErrorAt = now(); }
-    },
-    onMessage(accountId: string): void { const row = rows.get(accountId); if (row) row.lastMessageAt = now(); },
-    isConnected(accountId: string): boolean { return rows.get(accountId)?.connected === true; },
-    view: () => [...rows].map(([accountId, row]) => ({ account: mask(accountId), ...row })),
-  };
 }

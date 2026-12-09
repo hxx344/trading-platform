@@ -10,7 +10,8 @@ import { buildInfo, instrument, loadingSite, network } from './loading-fixture.m
 let browser;
 before(async () => { browser = await launchBrowser(); });
 after(() => browser?.close());
-const homeApis = ['/api/host', '/api/read-token', '/api/shell', '/api/state?jobs=0', '/api/update'];
+// The default page is 运行状态 (#/status): its status and dependency timeline, besides the shell's reads.
+const homeApis = ['/api/dependencies/history?range=24h&limit=50', '/api/host', '/api/read-token', '/api/shell', '/api/status', '/api/update'];
 const entryAsset = /^(?:index|vendor-react|vendor-icons|rolldown-runtime|api|request-ids)-[\w-]+\.(?:js|css)$/;
 const pathname = url => new URL(url).pathname + new URL(url).search;
 const unique = list => [...new Set(list)].sort();
@@ -40,7 +41,7 @@ async function firstScreen(page, site, dataset, cache, encoding) {
   page.on('requestfinished', finished); page.on('requestfailed', finished);
   const start = site.views.length;
   await page.goto(site.origin, { waitUntil: 'load' });
-  await page.waitForFunction(() => performance.getEntriesByName('pairs-content').length && performance.getEntriesByName('first-contentful-paint').length);
+  await page.waitForFunction(() => performance.getEntriesByName('home-content').length && performance.getEntriesByName('first-contentful-paint').length);
   const windowEnd = started.promise.then(at => delay(Math.max(0, at + firstRoundMs - performance.now())));
   const settled = Promise.all([windowEnd, page.waitForLoadState('networkidle')]);
   const burst = await Promise.race([duplicate.promise, settled.then(() => null)]);
@@ -50,7 +51,7 @@ async function firstScreen(page, site, dataset, cache, encoding) {
       name: new URL(r.name).pathname.split('/').pop(), decodedBytes: r.decodedBodySize, encodedBytes: r.encodedBodySize, transferBytes: r.transferSize,
     }));
     return { chunks, fcpMs: performance.getEntriesByName('first-contentful-paint')[0].startTime,
-      contentMs: performance.getEntriesByName('pairs-content')[0].startTime, commits: window.reactCommits };
+      contentMs: performance.getEntriesByName('home-content')[0].startTime, commits: window.reactCommits };
   });
   page.off('request', request); page.off('response', response);
   page.off('requestfinished', finished); page.off('requestfailed', finished);
@@ -58,8 +59,7 @@ async function firstScreen(page, site, dataset, cache, encoding) {
   const sum = field => row.chunks.reduce((n, chunk) => n + chunk[field], 0);
   const record = { dataset, cache, encoding, ...row, firstRoundMs, api: unique(calls.map(call => call.path)), calls, decodedBytes: sum('decodedBytes'),
     encodedBytes: sum('encodedBytes'), transferBytes: sum('transferBytes'), views: site.views.slice(start) };
-  const expected = dataset === 'nonempty' ? [...homeApis, '/api/aster/unwind/state?pairId=sim-pair', '/api/transfer-pairs/sim-pair/balances?range=24h'].sort() : homeApis;
-  assert.deepEqual(record.api, expected);
+  assert.deepEqual(record.api, homeApis);
   assert.ok(row.commits > 0);
   assert.ok(row.chunks.length > 0 && row.chunks.every(c => entryAsset.test(c.name)), JSON.stringify(row.chunks));
   assert.ok(record.decodedBytes <= 600_000, 'entry decoded bytes: ' + record.decodedBytes);
@@ -96,11 +96,11 @@ test('#68 生产构建分空/非空数据，三次冷开、一次暖开与 ident
   const vaultChunks = jsAssets
     .filter(([, body]) => body.includes('revokeRelayerApprovals') && body.includes('approveRelayer'));
   assert.ok(vaultChunks.length > 0, '发布包须包含冷钱包本地核验使用的通用金库意图编码分块');
-  for (const [name] of vaultChunks) assert.ok(!requested.has(name), '配对首页不应下载金库本地核验分块 ' + name);
+  for (const [name] of vaultChunks) assert.ok(!requested.has(name), '默认首页不应下载金库本地核验分块 ' + name);
   const flVaultChunks = jsAssets
     .filter(([, body]) => body.includes('ownerWithdrawCollateral') && body.includes('isRouterAllowed'));
   assert.ok(flVaultChunks.length > 0, '发布包须包含循环贷冷钱包本地核验使用的意图编码分块');
-  for (const [name] of flVaultChunks) assert.ok(!requested.has(name), '配对首页不应下载循环贷金库本地核验分块 ' + name);
+  for (const [name] of flVaultChunks) assert.ok(!requested.has(name), '默认首页不应下载循环贷金库本地核验分块 ' + name);
   for (const [name, body] of jsAssets) {
     assert.ok(!body.includes('ApyxCowVault'), '发布包不应包含旧合约标识 ApyxCowVault：' + name);
     assert.ok(!body.includes('ApyxFlashLoopVault'), '发布包不应包含旧合约标识 ApyxFlashLoopVault：' + name);
@@ -115,7 +115,7 @@ function statusRates(statuses) {
   return { statuses, total, unchanged204, notModified304, unchanged204Rate: unchanged204 / total, notModified304Rate: notModified304 / total };
 }
 
-test('#68 匿名访问、快讯轮询 200/204、进入配对恢复精简读取、坏分块后重新载入', async t => {
+test('#68 匿名访问、快讯轮询 200/204、回到默认页（运行状态）不读 /api/state、坏分块后重新载入', async t => {
   const site = await loadingSite(t, 'nonempty');
   const page = await openPage(t, browser, site);
   await instrument(page);
@@ -174,9 +174,9 @@ test('#68 匿名访问、快讯轮询 200/204、进入配对恢复精简读取�
   assert.ok(!requests.some(path => path.startsWith('/api/state')));
   assert.deepEqual(unique(requests.filter(path => path.startsWith('/api/'))), ['/api/host', '/api/news', '/api/read-token', '/api/shell', '/api/update']);
   await hash(page, '/');
-  await page.locator('[data-pair-row]').waitFor();
-  assert.ok(requests.includes('/api/state?jobs=0'));
-  assert.ok(!requests.includes('/api/state'));
+  await page.locator('[data-status-health]').waitFor();
+  assert.ok(requests.includes('/api/status'));
+  assert.ok(!requests.some(path => path.startsWith('/api/state')));
 });
 
 test('#68 只读快讯的 ETag 实际 304 命中率', async t => {

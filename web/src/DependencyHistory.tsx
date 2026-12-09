@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { api } from './api.ts';
-import { More } from './PairHistory.tsx';
+import { More } from './HistoryMore.tsx';
 import { StatePanel, TableEmpty } from './StateViews.tsx';
 import { stamp } from './labels.ts';
 import { useLiveResource } from './use-live-resource.ts';

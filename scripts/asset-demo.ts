@@ -108,8 +108,8 @@ const asset = createAssetStore(join(dir, ASSET_DB_FILE), {
 });
 // The environment marker is left out: its directory fsync is refused on Windows, and this directory only ever holds the demo.
 const store = openStore(join(dir, DATABASE_FILES.simulated));
-const { binance, bybit, aster, asterTrading } = createSimulatedVenues(Date.now);
-const executor: Executor = createExecutor({ store, connectors: [binance, bybit], transfers: aster, adl: asterTrading, positions: asterTrading });
+const { binance, bybit } = createSimulatedVenues(Date.now);
+const executor: Executor = createExecutor({ store, connectors: [binance, bybit] });
 if (!executor.acquire()) throw new Error('另一个实例持有这个数据目录的写入租约；等它的租约过期后再启动，或换一个数据目录');
 for (const binding of SIM_BINDINGS) executor.registerAccount(binding);
 

@@ -553,9 +553,11 @@ test('useLiveResource 返回值在快照未变时经 useMemo 保持稳定引用�
 test('页面层 memo 与红线边界：只对非交易台包 memo，实盘/持仓/盘口严禁加 retain', () => {
   const srcDir = join(import.meta.dirname, '../src');
   const app = readFileSync(join(srcDir, 'App.tsx'), 'utf8');
-  for (const page of ['AssetPositions', 'ApyxPage', 'StatusPage', 'FeishuAlertsPage', 'SettingsPage', 'NewsPage', 'FundingBookPage']) {
+  for (const page of ['AssetPositions', 'ApyxPage', 'FeishuAlertsPage', 'SettingsPage', 'NewsPage', 'FundingBookPage']) {
     assert.match(app, new RegExp(`memo\\(m\\.${page}\\)`), `App.tsx 须用 memo 包裹 ${page}`);
   }
+  // The default page (运行状态) is in the entry bundle rather than lazy, still memoized.
+  assert.match(app, /const StatusPage = memo\(StatusPageView\);/, 'App.tsx 须用 memo 包裹 StatusPage');
   for (const desk of ['OilPage', 'HynixPage', 'GoldOilPage', 'NativeSpreadPage', 'OptionsPage', 'MonitorPage', 'AssetPage', 'ChainArbPage']) {
     assert.doesNotMatch(app, new RegExp(`memo\\([^)]*${desk}`), `交易台/实时页 ${desk} 严禁裸加 memo`);
   }

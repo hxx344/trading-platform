@@ -1,0 +1,53 @@
+// The page's numbered-request store (web/src/trade-request-client.ts): originals of a retired domain left in the browser
+// session (the ASTER pairs' `aster` and `aster-gtx`, docs/pair-removal.md) are dropped without an error.
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { createTradeRequestTracker, pendingTradeRequests, storedTradeRequests } from '../src/trade-request-client.ts';
+
+const KEY = 'trading-platform:trade-requests:v1';
+const retired = () => [
+  { slot: 'transfer:xau', domain: 'aster', operation: 'transfer-switch', requestId: 'exec-v1-' + crypto.randomUUID(), label: '配对开关' },
+  { slot: 'unwind:xau', domain: 'aster-gtx', operation: 'start', requestId: crypto.randomUUID(), label: '双边拆单' },
+];
+
+function store(raw) {
+  const values = new Map(raw === undefined ? [] : [[KEY, raw]]);
+  return { values, storage: () => ({ getItem: key => values.get(key) ?? null, setItem: (key, value) => values.set(key, value), removeItem: key => values.delete(key) }) };
+}
+
+test('会话存储里已下线域（aster、aster-gtx）的待核对原号被静默丢弃，其他域照常保留；格式错误仍按无法读取处理', () => {
+  const kept = { slot: 'job:1:stop', domain: 'execution', operation: 'stop', requestId: 'exec-v1-' + crypto.randomUUID(), label: '合约任务' };
+  assert.deepEqual(storedTradeRequests(JSON.stringify([...retired(), kept])), { records: [kept], dropped: 2 });
+  assert.deepEqual(pendingTradeRequests(JSON.stringify(retired())), []);
+  assert.deepEqual(storedTradeRequests(null), { records: [], dropped: 0 });
+  assert.throws(() => pendingTradeRequests(JSON.stringify([{ ...kept, requestId: 'not-a-number' }])), /无法读取本地交易请求/);
+  assert.throws(() => pendingTradeRequests(JSON.stringify([{ ...kept, domain: 7 }])), /无法读取本地交易请求/);
+  assert.throws(() => pendingTradeRequests(JSON.stringify([null])), /无法读取本地交易请求/);
+  assert.throws(() => pendingTradeRequests('{}'), /无法读取本地交易请求/);
+});
+
+test('只剩已下线域的原号时：不核对、不报错，存储被清掉，新请求照常编号发送', async () => {
+  const { values, storage } = store(JSON.stringify(retired()));
+  const reads = [];
+  const tracker = createTradeRequestTracker({ storage, makeId: () => crypto.randomUUID(), read: async (...args) => { reads.push(args); return { state: 'unknown' }; } });
+  assert.equal(tracker.has('job:1:stop'), false);
+  assert.equal(values.has(KEY), false);
+  assert.equal(tracker.snapshot(), null);
+  const sent = [];
+  const answer = await tracker.submit({ slot: 'job:1:stop', label: '合约任务', domain: 'execution', operation: 'stop' }, async requestId => { sent.push(requestId); return { ok: true }; });
+  assert.deepEqual(answer, { state: 'submitted', value: { ok: true } });
+  assert.equal(sent.length, 1);
+  assert.match(sent[0], /^exec-v1-/);
+  assert.deepEqual(reads, []);
+});
+
+test('已下线域的原号与其他域的原号混存时，只丢前者，后者仍按原号核对', async () => {
+  const kept = { slot: 'job:2:stop', domain: 'execution', operation: 'stop', requestId: 'exec-v1-' + crypto.randomUUID(), label: '合约任务' };
+  const { values, storage } = store(JSON.stringify([retired()[0], kept, retired()[1]]));
+  const reads = [];
+  const tracker = createTradeRequestTracker({ storage, read: async (domain, operation, requestId) => { reads.push({ domain, operation, requestId }); return { state: 'unknown' }; } });
+  assert.equal(tracker.has('job:2:stop'), true);
+  assert.deepEqual(JSON.parse(values.get(KEY)), [kept]);
+  await assert.rejects(tracker.submit({ slot: 'job:2:stop', label: '合约任务', domain: 'execution', operation: 'stop' }, async () => ({})), /已保留原请求编号/);
+  assert.deepEqual(reads, [{ domain: 'execution', operation: 'stop', requestId: kept.requestId }]);
+});

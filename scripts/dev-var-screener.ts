@@ -29,7 +29,7 @@ if (!Number.isInteger(port) || port < 1 || port > 65_535) throw new Error('--por
 const app = loadWebApp();
 const dir = mkdtempSync(join(tmpdir(), 'tp-dev-var-screener-'));
 const store = openStore(join(dir, 'executor.sqlite'));
-const { binance, bybit, aster, asterTrading } = createSimulatedVenues(Date.now);
+const { binance, bybit } = createSimulatedVenues(Date.now);
 const ethRules = { kind: 'linear-perpetual' as const, settleAsset: 'USDT' as const, contractSize: '1', tickSize: '0.01', quantityStep: '0.001', minQuantity: '0.001', maxQuantity: '10000', maxMarketQuantity: '1000', minNotional: '5', catalogVersion: 'sim-1' };
 const eqRules = { kind: 'linear-perpetual' as const, assetClass: 'equity' as const, settleAsset: 'USDT' as const, contractSize: '1', tickSize: '0.01', quantityStep: '0.1', minQuantity: '0.1', maxQuantity: '100000', maxMarketQuantity: '10000', minNotional: '5', catalogVersion: 'sim-eq-1' };
 binance.listInstrument({ ...ethRules, symbol: 'ETHUSDT' }, { bid: '2679.70', ask: '2679.90' });
@@ -203,7 +203,7 @@ const fakeVarFetch = async (url: string, init: RequestInit = {}) => {
 };
 
 
-const executor = createExecutor({ store, nativeRules: createNativeRules, connectors: [binance, bybit, variational, hyperliquid, asterSim.sim, bitgetSim.sim], transfers: aster, adl: asterTrading, positions: asterTrading });
+const executor = createExecutor({ store, nativeRules: createNativeRules, connectors: [binance, bybit, variational, hyperliquid, asterSim.sim, bitgetSim.sim] });
 if (!executor.acquire()) throw new Error('写入租约被占用');
 for (const binding of SIM_BINDINGS) executor.registerAccount(binding);
 
@@ -240,7 +240,7 @@ const run = runExecutor({
   dir,
   port,
   app,
-  passes: ['jobs', 'transfers'],
+  passes: ['jobs'],
   ...demoHttp(executor, {
     modules: [varScreenerHttp(() => screener.views), nativeSpreadModule(nativeSpreadExecution(executor), {
       variational: varSession, hyperliquid: hlAccount, venueAccounts: { aster: asterSim.account, bitget: bitgetSim.account }, nativeBases: () => screener.nativeBases(), details: nativeDetails,

@@ -816,8 +816,6 @@ test('P2/P3 回归：停用重开不发陈旧恢复、coinsVerified=false 抑制
     fetchImpl: async () => new Response(JSON.stringify({ code: 0 }), { status: 200 }),
     events: () => [],
     latestSeq: () => 0,
-    pairs: () => [],
-    incidentPair: () => null,
   });
   t.after(() => {
     outbox.close();

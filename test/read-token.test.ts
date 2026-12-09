@@ -109,7 +109,7 @@ test('只读令牌：白名单外的 GET、所有 POST、页面、静态资源�
     // Every /api path literal the routes know, and the dynamic ones by example: each is either on the list or refused.
     const sources = [
       '../src/http.ts', '../src/http-execution.ts', '../src/http-operations.ts', '../src/http-settings.ts',
-      ...['aster', 'goldoil', 'hynix', 'native-spread', 'oil', 'options'].map(module => `../src/${module}/module-http.ts`),
+      ...['goldoil', 'hynix', 'native-spread', 'oil', 'options'].map(module => `../src/${module}/module-http.ts`),
       '../src/options/iv-http.ts',
       ...['apyx', 'asset', 'aster-wick', 'dex', 'fundingbook', 'mev', 'monitor'].map(module => `../src/${module}/http.ts`),
       '../src/service/funding-ranking.ts', '../src/service/news.ts', '../src/service/var-screener.ts', '../src/service/observer-http.ts',
@@ -194,8 +194,10 @@ test('只读令牌：白名单外的 GET、所有 POST、页面、静态资源�
     assert.equal(readTokenScope(new URL('/api/native-spread/state', 'http://x')), 'portfolio');
     assert.equal(readTokenScope(new URL('/api/fundingbook/round?id=1', 'http://x')), 'portfolio');
     assert.equal(readTokenScope(new URL('/api/mev/state', 'http://x')), 'portfolio');
-    assert.equal(readTokenScope(new URL('/api/aster/unwind/state?pairId=xau', 'http://x')), 'portfolio');
-    assert.equal(readTokenScope(new URL('/api/transfer-pairs/xau/balances?range=24h', 'http://x')), 'portfolio');
+    // The retired ASTER pairs' reads (docs/pair-removal.md) are off the list.
+    for (const retired of ['/api/aster/unwind/state?pairId=xau', '/api/transfer-pairs/xau/balances?range=24h', '/api/transfer-pairs/xau/history?limit=5', '/api/adl/pairs/xau/incidents?limit=5']) {
+      assert.equal(readTokenAllows(new URL(retired, 'http://x')), false, retired);
+    }
     assert.equal(readTokenAllows(new URL('/api/native-spread/details', 'http://x')), false);
     assert.equal(readTokenAllows(new URL('/api/monitor/perpetual/stream', 'http://x')), false);
     assert.equal(readTokenAllows(new URL('/api/monitor/perpetual/fx', 'http://x')), false);
@@ -475,9 +477,9 @@ test('只读令牌：执行器状态、划转、ADL 用真实视图读取，应�
   const realFetch = globalThis.fetch;
   try {
     const token = await s.generate();
-    // The executor's own state (accounts, jobs, transfers, ADL) and the modules wired here, through the real views.
+    // The executor's own state (accounts, jobs) and the modules wired here, through the real views.
     const checked = new Set<string>();
-    for (const path of ['/api/state', '/api/status', '/api/logs', '/api/oil/state', '/api/transfer-pairs/xau/history', '/api/adl/pairs/xau/incidents']) {
+    for (const path of ['/api/state', '/api/status', '/api/logs', '/api/oil/state']) {
       const session = await realFetch(s.base + path, { headers: { cookie: s.cookie } });
       const masked = await s.read(token, path);
       assert.equal(masked.status, session.status, path);
@@ -708,7 +710,7 @@ test('只读令牌：没有 portfolio 的令牌读 /api/status 只得到运行�
     const text = JSON.stringify(narrow);
     assert.doesNotMatch(text, /已暂停|streams|wallet|nested|recent|LOOP-ERROR-TEXT|MONITOR-SUMMARY-TEXT|PERP-SUMMARY-TEXT/);
     for (const marker of ['LOOP-ERROR-TEXT', 'MONITOR-SUMMARY-TEXT', 'PERP-SUMMARY-TEXT']) assert.match(wide, new RegExp(marker));
-    assert.deepEqual(Object.keys(narrow).sort(), ['dependencies', 'feishu', 'health', 'monitor', 'omitted', 'samples']);
+    assert.deepEqual(Object.keys(narrow).sort(), ['dependencies', 'feishu', 'health', 'monitor', 'omitted']);
     assert.deepEqual(narrow.health, { startedAt: 1, loops: [{ name: 'jobs', lastOkAt: 2, failures: 1, lastErrorAt: 3 }] });
     assert.deepEqual(narrow.dependencies, { level: 'ok', incidents: [] });
     assert.deepEqual(narrow.monitor, { available: true, error: null });

@@ -1,5 +1,5 @@
-// Real ASTER futures v3 transport: request budget, EIP-712 signing and answer classification shared by the
-// transfer, ADL, positions and native-spread connectors. Endpoints, weights and the codes that prove a refusal mirror the
+// Real ASTER futures v3 transport: request budget, EIP-712 signing and answer classification shared by Aster 接针 and
+// the native-spread connectors. Endpoints, weights and the codes that prove a refusal mirror the
 // workbench's production Python client (modules/aster/trading/exchange.py, margin_balance.py), which runs live.
 import { VenueError } from '../connector.ts';
 import { ASTER_ADDRESS } from '../contracts.ts';
@@ -32,14 +32,16 @@ export function parseAsterCredentials(value: unknown, name: string): AsterCreden
 }
 
 // ---- request budget -------------------------------------------------------------------------------
-export type Priority = 'adl' | 'normal';
-/** Local per-signer send scheduling lane; `urgent` jumps ahead of `normal` without spending `adlReserve`. */
-export type Lane = 'adl' | 'urgent' | 'normal';
+/**
+ * Every request is normal priority since the ASTER pairs and their ADL reserve were retired (docs/pair-removal.md); the
+ * parameter stays so the call sites keep naming it.
+ */
+export type Priority = 'normal';
+/** Local per-signer send scheduling lane; `urgent` jumps ahead of `normal`. */
+export type Lane = 'urgent' | 'normal';
 export interface BudgetOptions {
   /** Request weight per rolling minute this process may use on the shared exit IP. */
   limitPerMinute: number;
-  /** Weight per minute only ADL reads and reductions may use. */
-  adlReserve: number;
   now?: () => number;
 }
 
@@ -50,10 +52,9 @@ export interface BudgetOptions {
  */
 /**
  * The venue's per-IP limit is 2400 a minute; the workbench stops at 1800 by its own count of the same header, so this
- * process yields once the shared IP nears the limit, keeping the last part for ADL.
+ * process yields once the shared IP nears the limit, keeping the last part as headroom for the other users of the IP.
  */
 export const IP_CEILING = 2_100;
-const IP_CEILING_ADL = 2_350;
 
 export class RequestBudget {
   private readonly spent: { at: number; weight: number }[] = [];
@@ -62,25 +63,23 @@ export class RequestBudget {
   private coolUntil = 0;
   private coolReason = '';
   readonly limitPerMinute: number;
-  readonly adlReserve: number;
   private readonly now: () => number;
-  constructor({ limitPerMinute, adlReserve, now = Date.now }: BudgetOptions) {
+  constructor({ limitPerMinute, now = Date.now }: BudgetOptions) {
     if (!Number.isSafeInteger(limitPerMinute) || limitPerMinute < 100 || limitPerMinute > 2400) throw new Error('ASTER 每分钟请求权重上限须为 100–2400');
-    if (!Number.isSafeInteger(adlReserve) || adlReserve < 0 || adlReserve >= limitPerMinute) throw new Error('ADL 保留权重须为非负整数且小于每分钟上限');
-    this.limitPerMinute = limitPerMinute; this.adlReserve = adlReserve; this.now = now;
+    this.limitPerMinute = limitPerMinute; this.now = now;
   }
   private used(at: number): number {
     while (this.spent.length && this.spent[0]!.at <= at - 60_000) this.spent.shift();
     return this.spent.reduce((sum, item) => sum + item.weight, 0);
   }
   /** Returns the refusal message, or null after recording the weight as spent. */
-  take(weight: number, priority: Priority): string | null {
+  take(weight: number, _priority: Priority): string | null {
     const at = this.now();
     if (at < this.coolUntil) return `ASTER 接口冷却中（${this.coolReason}），约 ${Math.ceil((this.coolUntil - at) / 1000)} 秒后恢复`;
-    const ceiling = priority === 'adl' ? this.limitPerMinute : this.limitPerMinute - this.adlReserve;
+    const ceiling = this.limitPerMinute;
     if (this.used(at) + weight > ceiling) return `本进程 ASTER 请求额度已用完（每分钟 ${ceiling}），稍后重试`;
     const shared = this.reported && this.reported.minute === Math.floor(at / 60_000) ? this.reported.weight : 0;
-    const ipCeiling = priority === 'adl' ? IP_CEILING_ADL : IP_CEILING;
+    const ipCeiling = IP_CEILING;
     if (shared + weight > ipCeiling) return `出口 IP 本分钟 ASTER 请求权重已用 ${shared}（含工作台），超过 ${ipCeiling}，稍后重试`;
     this.spent.push({ at, weight });
     return null;
@@ -97,11 +96,11 @@ export class RequestBudget {
     if (until > this.coolUntil) { this.coolUntil = until; this.coolReason = reason; }
   }
   /** ipUsedThisMinute: the venue's last report for the current minute (workbench use included), null without one. */
-  state(): { usedLastMinute: number; limitPerMinute: number; adlReserve: number; ipUsedThisMinute: number | null; ipCeiling: number; ipCeilingAdl: number; coolingUntil: number | null; reason: string | null } {
+  state(): { usedLastMinute: number; limitPerMinute: number; ipUsedThisMinute: number | null; ipCeiling: number; coolingUntil: number | null; reason: string | null } {
     const at = this.now();
     return {
-      usedLastMinute: this.used(at), limitPerMinute: this.limitPerMinute, adlReserve: this.adlReserve,
-      ipUsedThisMinute: this.reported && this.reported.minute === Math.floor(at / 60_000) ? this.reported.weight : null, ipCeiling: IP_CEILING, ipCeilingAdl: IP_CEILING_ADL,
+      usedLastMinute: this.used(at), limitPerMinute: this.limitPerMinute,
+      ipUsedThisMinute: this.reported && this.reported.minute === Math.floor(at / 60_000) ? this.reported.weight : null, ipCeiling: IP_CEILING,
       coolingUntil: at < this.coolUntil ? this.coolUntil : null, reason: at < this.coolUntil ? this.coolReason : null,
     };
   }
@@ -119,7 +118,7 @@ export const POST_ONLY_REJECT_CODE = -5022;
 export const CANCEL_UNKNOWN_ORDER_CODE = -2011;
 export const REDUCE_ONLY_REJECT_CODE = -2022;
 export const MIN_NOTIONAL_REJECT_CODE = -4164;
-/** Limit/GTX order refusals for bilateral unwind (adds post-only, reduce-only and min-notional codes without changing ADL). */
+/** Limit/GTX order refusals (adds post-only, reduce-only and min-notional codes to the market-order ones). */
 export const UNWIND_ORDER_REJECTIONS: ReadonlySet<number> = new Set([
   ...ORDER_REJECTIONS, POST_ONLY_REJECT_CODE, REDUCE_ONLY_REJECT_CODE, MIN_NOTIONAL_REJECT_CODE,
 ]);
@@ -152,7 +151,7 @@ export function classify(reply: HttpReply & { retryAfter?: string | null }, reje
   const detail = isRecord(data) && typeof data.msg === 'string' ? `：${venueText(data.msg)}` : '';
   const message = `ASTER HTTP ${reply.status}${code === null ? '' : ` 错误码 ${code}`}${detail}`;
   // A gateway refusal or rate limit, whatever body comes with it, is classed before the code as the Python client does
-  // for 429/418: a rate-limited write stays unknown and is checked rather than ending the ADL incident as rejected.
+  // for 429/418: a rate-limited write stays unknown and is checked rather than taken as rejected.
   if (gateway !== undefined || (code !== null && RATE_LIMIT_CODES.has(code))) return { kind: 'unknown', code, message };
   if (code === NOT_FOUND_CODE && (reply.status === 400 || reply.status === 404 || reply.status === 200)) return { kind: 'not-found', code, message };
   if (reply.status >= 500 || reply.status === 408 || code === null || !negative) return { kind: 'unknown', code, message };
@@ -166,7 +165,7 @@ interface SignerScheduler {
   active: number;
   queues: Record<Lane, QueuedTurn[]>;
 }
-const LANE_ORDER: readonly Lane[] = ['adl', 'urgent', 'normal'];
+const LANE_ORDER: readonly Lane[] = ['urgent', 'normal'];
 
 // ---- client ---------------------------------------------------------------------------------------
 export interface AsterClientOptions {
@@ -186,7 +185,7 @@ export interface SignedRequest {
   params: Record<string, string>;
   weight: number;
   priority: Priority;
-  /** Local per-signer dispatch lane; defaults to `adl` when `priority === 'adl'`, otherwise `normal`. */
+  /** Local per-signer dispatch lane; defaults to `normal`. */
   lane?: Lane;
   /** Transfers are signed without `user` (Python margin_balance.signed_parameters). */
   withUser: boolean;
@@ -205,7 +204,7 @@ export class AsterClient {
   private readonly defaultMaxConcurrentPerSigner: number;
   /** One nonce sequence for every signer of the process: strictly increasing, microseconds like the Python client. */
   private lastNonce = 0n;
-  /** Per-signer bounded concurrency and priority queue (`adl > urgent > normal`). */
+  /** Per-signer bounded concurrency and priority queue (`urgent > normal`). */
   private readonly signerSchedulers = new Map<string, SignerScheduler>();
   private readonly signerLimits = new Map<string, number>();
   constructor({
@@ -253,7 +252,6 @@ export class AsterClient {
   private cleanupSigner(key: string, scheduler: SignerScheduler): void {
     if (
       scheduler.active === 0
-      && scheduler.queues.adl.length === 0
       && scheduler.queues.urgent.length === 0
       && scheduler.queues.normal.length === 0
       && this.signerSchedulers.get(key) === scheduler
@@ -285,11 +283,11 @@ export class AsterClient {
     if (signal.aborted) return Promise.reject(new VenueError(mutation ? 'not-sent' : 'read-failed', '请求已取消，未发送'));
     let scheduler = this.signerSchedulers.get(key);
     if (!scheduler) {
-      scheduler = { active: 0, queues: { adl: [], urgent: [], normal: [] } };
+      scheduler = { active: 0, queues: { urgent: [], normal: [] } };
       this.signerSchedulers.set(key, scheduler);
     }
     const limit = this.limitFor(key);
-    const hasQueued = scheduler.queues.adl.length > 0 || scheduler.queues.urgent.length > 0 || scheduler.queues.normal.length > 0;
+    const hasQueued = scheduler.queues.urgent.length > 0 || scheduler.queues.normal.length > 0;
     if (scheduler.active < limit && !hasQueued) {
       scheduler.active++;
       return Promise.resolve();
@@ -343,7 +341,7 @@ export class AsterClient {
     const mutation = beforeSend !== undefined;
     if (signal.aborted) throw new VenueError(mutation ? 'not-sent' : 'read-failed', '请求已取消，未发送');
     const key = credentials.signer.toLowerCase();
-    const lane: Lane = request.lane ?? (request.priority === 'adl' ? 'adl' : 'normal');
+    const lane: Lane = request.lane ?? 'normal';
     await this.acquireSlot(key, lane, signal, mutation);
     try {
       if (signal.aborted) throw new VenueError(mutation ? 'not-sent' : 'read-failed', '请求已取消，未发送');

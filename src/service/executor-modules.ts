@@ -10,7 +10,7 @@ export type ExecutorModuleManifest = Readonly<Record<string, ExecutorModuleRegis
 
 export const SERVICE_MODULE_KEYS = [
   'oil', 'hynix', 'goldoil', 'native', 'variationalSession', 'monitor', 'fundingRanking', 'asset',
-  'options', 'optionsIv', 'news', 'varScreener', 'dex', 'mev', 'fundingbook', 'apyx', 'asterLedger', 'asterUnwind', 'asterWick', 'dailyReport',
+  'options', 'optionsIv', 'news', 'varScreener', 'dex', 'mev', 'fundingbook', 'apyx', 'asterWick', 'dailyReport',
 ] as const;
 export type ServiceModuleManifest = Readonly<Record<typeof SERVICE_MODULE_KEYS[number], ExecutorModuleRegistration>>;
 

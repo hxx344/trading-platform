@@ -6,7 +6,7 @@
 # with its config check (60 s) and two restarts (about 125 s each). If it is still cut short, ExecStopPost settles an
 # import it left unsettled and answers the page.
 [Unit]
-Description=统一交易平台：从工作台导入配对（页面请求）
+Description=统一交易平台：从工作台导入（页面请求）
 
 [Service]
 Type=oneshot

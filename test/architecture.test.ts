@@ -15,7 +15,7 @@ const foundation = new Set([
   'src/decimal.ts', 'src/any-signal.mjs', 'src/data-dir.ts', 'src/crash-guard.ts', 'src/redact-diagnostic.ts',
   'src/component-build.ts', 'src/candle-blocks.ts', 'src/candle-blocks-server.ts', 'src/service/handoff-file.ts', 'src/until-aborted.ts',
 ]);
-const contracts = new Set(['src/connector.ts', 'src/contracts.ts', 'src/adl-contracts.ts', 'src/market/protocol.ts', 'src/dex/protocol.ts', 'src/native-contracts.ts', 'src/trade-request.ts']);
+const contracts = new Set(['src/connector.ts', 'src/contracts.ts', 'src/market/protocol.ts', 'src/dex/protocol.ts', 'src/native-contracts.ts', 'src/trade-request.ts']);
 const execution = new Set(['src/legs/executor.ts', 'src/store.ts', 'src/barrels.ts', 'src/four-leg-fill.ts']);
 
 function layer(file: string): number {
@@ -82,10 +82,10 @@ test('执行器入口只加载通用能力和声明目录，业务选择归属�
   assert.equal(layer('src/legs/executor.ts'), 2);
   assert.equal(layer(facade), 3);
   checkBaseline(runtime.get(facade)!, [
-    registry, 'src/legs/executor.ts', 'src/legs/legacy-pair-records.ts', 'src/legs/single-flight.ts', 'src/aster/execution-runtime.ts',
+    registry, 'src/legs/executor.ts', 'src/legs/legacy-pair-records.ts', 'src/legs/single-flight.ts',
   ]);
   checkBaseline(source.get(facade)!.types, [
-    registry, entryContracts, 'src/legs/executor.ts', 'src/legs/pair-policy.ts', 'src/trade-request.ts', 'src/aster/execution-runtime.ts',
+    registry, entryContracts, 'src/legs/executor.ts', 'src/legs/pair-policy.ts', 'src/trade-request.ts',
   ]);
   checkBaseline(runtime.get(entryContracts)!, []);
 
@@ -150,7 +150,7 @@ test('发布入口：生产、模拟和 canary 都通过共用执行器加载全
 
 test('执行服务的 HTTP、运行循环和清单装配只加载公用能力', () => {
   const sharedModuleFiles = new Set(['src/service/module-config.ts', 'src/service/module-switch.ts']);
-  const domainExecution = new Set([facade, registry, 'src/transfer.ts', 'src/adl.ts', 'src/positions.ts']);
+  const domainExecution = new Set([facade, registry]);
   const boundaryEntries = ['src/http.ts', 'src/runtime.ts', 'src/service/executor-modules.ts', 'src/module-routes.ts'];
   for (const entry of boundaryEntries) {
     const reachable = new Set([entry]);
@@ -222,7 +222,7 @@ function runtimeEdges(from: string, to: string): string[] {
   return edges;
 }
 
-test('跨模块引用：资产账本查询、链上套利的资产端接口、期权行情回退和 ASTER 套接字类型', () => {
+test('跨模块引用：资产账本查询、链上套利的资产端接口、期权行情回退和 ASTER 不依赖服务层', () => {
   const reachable = (entry: string) => {
     const seen = new Set([entry]);
     for (const file of seen) for (const dependency of runtime.get(file) ?? []) seen.add(dependency);
@@ -240,8 +240,7 @@ test('跨模块引用：资产账本查询、链上套利的资产端接口、�
     'src/market/options-data.ts -> src/options/listing.ts', // Shared Bybit pagination; it does not load the signed client.
   ]);
   assert.ok(!reachable('src/market/options-data.ts').has('src/options/client.ts'));
-  // The account stream owns the listen key. The depth stream only shares the socket shape.
-  assert.ok(source.get('src/aster/depth-stream.ts')!.types.has('src/aster/socket.ts'));
+  // The ASTER connectors never reach into the service layer.
   const asterToService: string[] = [];
   for (const [file, deps] of source) {
     if (!file.startsWith('src/aster/')) continue;

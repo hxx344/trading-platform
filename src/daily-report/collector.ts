@@ -44,7 +44,6 @@ export interface DailyReportCollectors {
     problemLogs?: () => unknown;
     dependencyHistory?: () => unknown;
   };
-  aster?: () => unknown;
   dualLeg?: () => unknown;
   options?: () => unknown;
   asterWick?: () => unknown;
@@ -822,7 +821,6 @@ export async function collectDailyReportContext(
     assetResult,
     positionsResult,
     systemResult,
-    asterResult,
     dualLegResult,
     optionsResult,
     asterWickResult,
@@ -857,7 +855,6 @@ export async function collectDailyReportContext(
           return { host, status, problemLogs, dependencyHistory };
         }, totalSignal)
       : Promise.resolve(null),
-    collectors.aster ? runBounded(() => collectors.aster!(), totalSignal) : Promise.resolve(null),
     collectors.dualLeg ? runBounded(() => collectors.dualLeg!(), totalSignal) : Promise.resolve(null),
     collectors.options ? runBounded(() => collectors.options!(), totalSignal) : Promise.resolve(null),
     collectors.asterWick ? runBounded(() => collectors.asterWick!(), totalSignal) : Promise.resolve(null),
@@ -927,8 +924,7 @@ export async function collectDailyReportContext(
   }
 
   // 3. Strategy modules
-  const strategyEntries: readonly [string, string, typeof asterResult, string?][] = [
-    ['aster', 'ASTER 配对与拆单', asterResult],
+  const strategyEntries: readonly [string, string, typeof dualLegResult, string?][] = [
     ['dualLeg', '双腿与原生跨所（原油/海力士/金油）', dualLegResult],
     ['options', '期权与 IV 监控', optionsResult],
     ['asterWick', 'Aster 接针', asterWickResult],

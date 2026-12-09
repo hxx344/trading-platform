@@ -15,7 +15,6 @@ import { createVariationalSession } from '../src/monitor/variational-session.ts'
 import { createNativeSpreadDetails } from '../src/native-spread/details.ts';
 import { createNativeSpreadFunding } from '../src/native-spread/funding.ts';
 import { createNativeRules } from '../src/native-spread/rules.ts';
-import { createSimulatedVenues } from '../src/simulation.ts';
 import { openStore } from '../src/store.ts';
 import { createExecutorServer } from './executor-http-fixture.ts';
 import * as bn from './live-fake-binance.ts';
@@ -141,13 +140,10 @@ test('HTTP Hyperliquid 账户：登录保护、写请求须带会话头，保存
   const dir = mkdtempSync(join(tmpdir(), 'tp-ns-hl-http-'));
   const store = openStore(join(dir, 'executor.sqlite'));
   const now = Date.UTC(2026, 11, 7, 3, 20);
-  const { aster, asterTrading } = createSimulatedVenues(() => now);
-  const live = <T extends { capabilities: { transport: string } }>(c: T): T => Object.assign(Object.create(Object.getPrototypeOf(c)), c, { capabilities: { ...c.capabilities, transport: 'live' as const } });
-  const asterLive = live(aster), asterTradingLive = live(asterTrading);
   const fakeBn = new bn.FakeBinance();
   const bnConn = createBinanceConnector({ nativeSpreads: true, credentials: () => ({ apiKey: bn.KEY, apiSecret: bn.SECRET }), fetchImpl: fakeBn.fetch, now: () => now });
   const hlConn = createHyperliquidConnector({ credentials: () => null, fetchImpl: hyperliquid(() => now).fetchImpl, now: () => now });
-  const ex = createExecutor({ store, environment: 'mainnet', nativeRules: createNativeRules, connectors: [bnConn, hlConn], transfers: asterLive, adl: asterTradingLive, positions: asterTradingLive, now: () => now });
+  const ex = createExecutor({ store, environment: 'mainnet', nativeRules: createNativeRules, connectors: [bnConn, hlConn], now: () => now });
   ex.acquire();
   ex.registerAccount(bn.binding());
   const SECRET = `0x${'11'.repeat(32)}`;

@@ -8,7 +8,7 @@ import { createExecutorServer } from './executor-http-fixture.ts';
 import { bindAccounts, createHarness } from './harness.ts';
 import { createReadTokens } from '../src/read-token.ts';
 import { createRollbackPreviewView, evaluateRollback, readLiveKeysShape, readRollbackFacts, scalpTrailShape } from '../src/service/rollback-preview.ts';
-import { CONFIG_KEY_SINCE, ROLLBACK_DATA_FILES, ROLLBACK_KNOWN_RELEASES, ROLLBACK_KNOWN_RELEASES_THROUGH, ROLLBACK_RULES, ROLLBACK_RULES_REVIEWED_THROUGH, type RollbackFacts } from '../src/service/rollback-rules.ts';
+import { CONFIG_KEY_SINCE, PAIRS_RETIRED_IN, ROLLBACK_DATA_FILES, ROLLBACK_KNOWN_RELEASES, ROLLBACK_KNOWN_RELEASES_THROUGH, ROLLBACK_RULES, ROLLBACK_RULES_REVIEWED_THROUGH, type RollbackFacts } from '../src/service/rollback-rules.ts';
 import { operationsHttp } from '../src/http-operations.ts';
 import type { ModuleRequest } from '../src/module-routes.ts';
 import type { RollbackPreviewReport } from '../src/service/rollback-preview-types.ts';
@@ -250,7 +250,11 @@ test('回退规则表：README 行与规则双向对应，id 唯一、版本已�
   }
   assert.ok(ROLLBACK_KNOWN_RELEASES.includes(ROLLBACK_RULES_REVIEWED_THROUGH));
   assert.equal(ROLLBACK_KNOWN_RELEASES.at(-1), ROLLBACK_KNOWN_RELEASES_THROUGH);
-  assert.ok(ROLLBACK_RULES.every(rule => rule.before.localeCompare(ROLLBACK_RULES_REVIEWED_THROUGH, undefined, { numeric: true }) <= 0));
+  const newer = (a: string, b: string) => a.localeCompare(b, undefined, { numeric: true }) > 0;
+  assert.ok(ROLLBACK_RULES.every(rule => !newer(rule.before, ROLLBACK_KNOWN_RELEASES_THROUGH)));
+  // Rules past the review mark are only the ones registered ahead with their own change (the ASTER pairs' removal); the
+  // range between stays an unreviewed item until it is reviewed one by one.
+  assert.deepEqual(ROLLBACK_RULES.filter(rule => newer(rule.before, ROLLBACK_RULES_REVIEWED_THROUGH)).map(rule => rule.id), ['retired-pairs-accounts', 'retired-pairs-empty-config']);
 });
 
 test('回退预览：v0.205.0 回到 v0.204.0 时仍有 Hyperliquid 账户文件即阻断', () => {
@@ -416,9 +420,9 @@ test('回退规则表：每个顶层配置键都有引入版本，且该版本�
   const moduleConfig = readFileSync(new URL('../src/service/module-config.ts', import.meta.url), 'utf8');
   const configSource = readFileSync(new URL('../src/service/config.ts', import.meta.url), 'utf8');
   const moduleKeys = [...moduleConfig.matchAll(/\{ key: '([A-Za-z]+)'/g)].map(match => match[1]!);
-  const literal = configSource.match(/exactKeys\(raw, hasModule \? \[([^\]]*)\] : \[([^\]]*)\], \[([^\]]*)\]/);
+  const literal = configSource.match(/exactKeys\(raw, \[([^\]]*)\], \[([^\]]*)\]/);
   assert.ok(literal, 'config.ts 的顶层键检查写法变了，请同步 CONFIG_KEY_SINCE');
-  const literalKeys = [literal[1], literal[2], literal[3]].join(',').match(/'([A-Za-z]+)'/g)!.map(key => key.slice(1, -1));
+  const literalKeys = [literal[1], literal[2]].join(',').match(/'([A-Za-z]+)'/g)!.map(key => key.slice(1, -1));
   assert.deepEqual(new Set(Object.keys(CONFIG_KEY_SINCE)), new Set([...moduleKeys, ...literalKeys]));
   for (const [key, since] of Object.entries(CONFIG_KEY_SINCE)) {
     assert.ok(ROLLBACK_KNOWN_RELEASES.includes(since), key);
@@ -427,6 +431,72 @@ test('回退规则表：每个顶层配置键都有引入版本，且该版本�
       .some(rule => rule.when!(facts({ config: { [key]: {} } }), { target: 'v0.3.0' }).holds === true);
     assert.ok(blocking, `${key}（${since}）没有在该版本阻塞的规则`);
   }
+});
+
+test('回退预览：下线 ASTER 配对后回到之前的版本，pairs 引用的账户缺密钥或空配置没有 pairs 时阻断', () => {
+  assert.equal(PAIRS_RETIRED_IN, 'v0.242.0');
+  assert.ok(ROLLBACK_KNOWN_RELEASES.includes(PAIRS_RETIRED_IN));
+  const pairs = [{ id: 'xau', main: 'main', long: 'long-1', short: 'short-1' }];
+  const back = (state: RollbackFacts) => report(PAIRS_RETIRED_IN, 'v0.241.0', state);
+
+  // The upgrade kept everything: compatible.
+  const kept = back(facts({ config: { pairs }, secretAccounts: ['main', 'long-1', 'short-1', 'wick'] }));
+  assert.equal(item(kept, 'retired-pairs-accounts').verdict, 'compatible');
+  assert.equal(item(kept, 'retired-pairs-empty-config').verdict, 'compatible');
+  // Keys removed by hand while pairs stayed: blocking, naming only the missing accounts.
+  const removed = back(facts({ config: { pairs }, secretAccounts: ['main'] }));
+  const missing = item(removed, 'retired-pairs-accounts');
+  assert.equal(missing.verdict, 'blocking');
+  assert.deepEqual(missing.evidence, ['密钥文件缺少 pairs 引用的账户：long-1、short-1']);
+  assert.ok(missing.steps.some(step => step.includes('补回')) && missing.steps.some(step => step.includes('删掉 pairs')));
+  assert.equal(removed.overall, 'blocking');
+  // A secrets file whose accounts could not be read, or no config at all: not guessed compatible.
+  assert.equal(item(back(facts({ config: { pairs }, secretAccounts: null })), 'retired-pairs-accounts').verdict, 'unknown');
+  assert.equal(item(back(facts({ config: { pairs } })), 'retired-pairs-accounts').verdict, 'unknown');
+  assert.equal(item(back(facts({ config: null })), 'retired-pairs-accounts').verdict, 'unknown');
+  assert.equal(item(back(facts({ config: null })), 'retired-pairs-empty-config').verdict, 'unknown');
+  // An entry the old version would not take blocks; an empty list needs no accounts.
+  assert.equal(item(back(facts({ config: { pairs: [{ main: 'main' }] }, secretAccounts: ['main'] })), 'retired-pairs-accounts').verdict, 'blocking');
+  assert.equal(item(back(facts({ config: { pairs: 'x' } })), 'retired-pairs-accounts').verdict, 'blocking');
+  assert.equal(item(back(facts({ config: { pairs: [] }, secretAccounts: null })), 'retired-pairs-accounts').verdict, 'compatible');
+  // Names that are not plain identifiers are counted, never echoed.
+  const odd = back(facts({ config: { pairs: [{ main: PRIVATE_KEY, long: ADDRESS, short: 'short-1' }] }, secretAccounts: [] }));
+  assert.deepEqual(item(odd, 'retired-pairs-accounts').evidence, ['密钥文件缺少 pairs 引用的账户：short-1，另有 2 个非常规账户名']);
+  assertNoSecrets(odd);
+
+  // A server set up after the removal: an empty config needs "pairs": [] before going back; any module, or pairs, is enough.
+  const empty = item(back(facts({ config: { secretsFile: '/etc/trading-platform/secrets.json', port: 4720 } })), 'retired-pairs-empty-config');
+  assert.equal(empty.verdict, 'blocking');
+  assert.deepEqual(empty.steps, ['在 config.json 加 "pairs": []']);
+  assert.equal(item(back(facts({ config: { oil: {} } })), 'retired-pairs-empty-config').verdict, 'compatible');
+  assert.equal(item(back(facts({ config: { ondo: {} } })), 'retired-pairs-empty-config').verdict, 'compatible');
+  assert.equal(item(back(facts({ config: { pairs: [] } })), 'retired-pairs-empty-config').verdict, 'compatible');
+  assert.equal(item(back(facts({ config: {} })), 'retired-pairs-empty-config').verdict, 'blocking');
+
+  // Not crossed by a rollback between two releases before the removal.
+  const before = report('v0.241.0', 'v0.240.0', facts({ config: {}, secretAccounts: [] }));
+  assert.equal(before.items.some(row => row.id.startsWith('retired-pairs-')), false);
+});
+
+test('回退预览：读取密钥文件 accounts 时只取账户名，不带出账户内容', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tp-rollback-accounts-'));
+  try {
+    const configPath = join(dir, 'config.json'), secretsPath = join(dir, 'secrets.json');
+    writeJson(configPath, { secretsFile: secretsPath, pairs: [{ id: 'xau', main: 'main', long: 'long-1', short: 'short-1' }] });
+    writeJson(secretsPath, { accounts: { main: { user: ADDRESS, signer: ADDRESS, privateKey: PRIVATE_KEY }, 'long-1': { user: ADDRESS, privateKey: PRIVATE_KEY } } });
+    const before = bytes([configPath, secretsPath]);
+    const state = await readRollbackFacts({ configPath, dataDir: dir });
+    assert.deepEqual(state.secretAccounts, ['main', 'long-1']);
+    assert.deepEqual(state.secretKeys, ['accounts']);
+    assertNoSecrets(state.secretAccounts);
+    const answer = evaluateRollback({ current: PAIRS_RETIRED_IN, target: 'v0.241.0', facts: state, now: 1 }) as RollbackPreviewReport;
+    assert.deepEqual(item(answer, 'retired-pairs-accounts').evidence, ['密钥文件缺少 pairs 引用的账户：short-1']);
+    assertNoSecrets(answer);
+    assert.deepEqual(bytes([configPath, secretsPath]), before);
+    // No accounts object (or an unreadable secrets file): the names stay unknown.
+    writeJson(secretsPath, { accounts: [] });
+    assert.equal((await readRollbackFacts({ configPath, dataDir: dir })).secretAccounts, null);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
 test('回退预览 HTTP：路由超时中止读取并返回 504，不等不响应取消的视图', async () => {

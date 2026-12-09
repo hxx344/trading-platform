@@ -437,10 +437,10 @@ test('四腿一所完成但首腿成交实质性少于计划（IOC 只成交一�
   assert.equal(ordersOf(h.binance).filter(order => order.status === 'new').length, 0, 'Binance 首腿挂单已撤');
   const alerts = h.store.db.prepare("SELECT seq, at, job_id, json FROM events WHERE type = 'four-leg-unbalanced'").all() as { seq: number; at: number; job_id: string; json: string }[];
   assert.equal(alerts.length, 1);
-  const message = describeEvent({ seq: alerts[0]!.seq, at: alerts[0]!.at, type: 'four-leg-unbalanced', json: alerts[0]!.json, jobId: alerts[0]!.job_id }, () => null);
+  const message = describeEvent({ seq: alerts[0]!.seq, at: alerts[0]!.at, type: 'four-leg-unbalanced', json: alerts[0]!.json, jobId: alerts[0]!.job_id });
   assert.equal(message?.onceKey, `four-leg:${result.group}`);
   // With a job needing a person its orders are still being reconciled: the text says the fills are as of the end.
-  assert.match(describeEvent({ seq: 1, at: 0, type: 'four-leg-unbalanced', json: JSON.stringify({ ...JSON.parse(alerts[0]!.json), attention: true }), jobId: alerts[0]!.job_id }, () => null)?.text ?? '', /有任务需人工处理，委托仍在核对，成交以结束时为准/);
+  assert.match(describeEvent({ seq: 1, at: 0, type: 'four-leg-unbalanced', json: JSON.stringify({ ...JSON.parse(alerts[0]!.json), attention: true }), jobId: alerts[0]!.job_id })?.text ?? '', /有任务需人工处理，委托仍在核对，成交以结束时为准/);
   assert.match(message?.text ?? '', /^【四腿成交不等】.*BZ 两所成交不等：Binance 0 \/ 1 桶，Bybit 0\.5 \/ 1 桶.*（以两个任务结束时为准）；请到交易所核对两所敞口$/);
   const detail = JSON.parse(alerts[0]!.json) as { group: string; details: string[] };
   assert.equal(detail.group, result.group);

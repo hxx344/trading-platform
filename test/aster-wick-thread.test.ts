@@ -250,11 +250,12 @@ test('工作线程启动参数：环境变量只带代理键（L211），凭据�
   cleanDir(data.dataDir);
 });
 
-test('工作线程请求额度：独立额度每分钟 1800、无 ADL 预留，本线程限流冷却上报主线程，主线程转来的冷却不回传', () => {
+test('工作线程请求额度：独立额度每分钟 1800，本线程限流冷却上报主线程，主线程转来的冷却不回传', () => {
   let at = 1_000_000;
   const reports: { until: number; reason: string }[] = [];
   const budget = new WorkerRequestBudget((until, reason) => reports.push({ until, reason }), () => at);
-  assert.deepEqual({ limit: budget.limitPerMinute, adl: budget.adlReserve }, { limit: WICK_WORKER_BUDGET.limitPerMinute, adl: 0 });
+  assert.equal(budget.limitPerMinute, WICK_WORKER_BUDGET.limitPerMinute);
+  assert.deepEqual(WICK_WORKER_BUDGET, { limitPerMinute: 1_800 });
   assert.equal(WICK_WORKER_BUDGET.limitPerMinute, 1_800);
   budget.cooldown(5_000, '429');
   assert.deepEqual(reports, [{ until: 1_005_000, reason: '429' }]);
@@ -325,7 +326,7 @@ function openManager(dir: string, spawn: SpawnWickWorker, aster: EngineAsterApi,
   const logs: string[] = [];
   const alerts: { category: string; text: string }[] = [];
   const locks = new Set<string>();
-  const client = new AsterClient({ budget: new RequestBudget({ limitPerMinute: 1200, adlReserve: 200 }) });
+  const client = new AsterClient({ budget: new RequestBudget({ limitPerMinute: 1200 }) });
   const manager = openAsterWick({
     config: { asterAccount: 'wick-1', binanceSource: 'dedicated', binanceAccount: BINDING },
     asterCredentials: ASTER,
@@ -489,7 +490,7 @@ test('管理器：页面换绑时工作线程内原子判定停用，运行中�
   const dir = tempDir();
   const engines: FakeEngineHandle[] = [];
   const bridge = inThread(fakeBuild({}, handle => { engines.push(handle); }));
-  const client = new AsterClient({ budget: new RequestBudget({ limitPerMinute: 1200, adlReserve: 200 }) });
+  const client = new AsterClient({ budget: new RequestBudget({ limitPerMinute: 1200 }) });
   const manager = openAsterWick({
     otherAddresses: () => [],
     asterClient: client,
@@ -566,7 +567,7 @@ function pageManager(dir: string, spawn: SpawnWickWorker, aster: EngineAsterApi)
   const alerts: { category: string; text: string }[] = [];
   const manager = openAsterWick({
     otherAddresses: () => [],
-    asterClient: new AsterClient({ budget: new RequestBudget({ limitPerMinute: 1200, adlReserve: 200 }) }),
+    asterClient: new AsterClient({ budget: new RequestBudget({ limitPerMinute: 1200 }) }),
     executorDb: new DatabaseSync(':memory:'),
   }, dir, {
     spawnEngineWorker: spawn,

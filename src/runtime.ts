@@ -1,5 +1,5 @@
-// The run loop shared by the prototype entry and the ASTER service: lease heartbeat, WAL upkeep, the three passes on
-// their own schedules, the position reads, the loopback page and an orderly shutdown.
+// The run loop shared by the prototype entry and the service: lease heartbeat, WAL upkeep, the two-leg jobs pass (or the
+// history upkeep without it), the loopback page and an orderly shutdown.
 import { randomBytes } from 'node:crypto';
 import { chmodSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
@@ -66,8 +66,8 @@ export interface RunOptions {
   moduleHttp?: RegisteredModuleHttp;
   tradeRequests?: HttpOptions['tradeRequests'];
   shell?: ExecutorShell;
-  /** Which passes run; the service has no two-leg jobs. */
-  passes?: readonly ('jobs' | 'transfers' | 'adl')[];
+  /** Which passes run; a service without two-leg markets runs none and only prunes history. */
+  passes?: readonly 'jobs'[];
   startedMessage: string;
   /** Extra loops started after the server; each must end soon after `stopped()` turns true. */
   background?: (context: RunContext) => Promise<void>[];
@@ -92,7 +92,7 @@ export function checkSocketOptions(socketPath: string, port: number): void {
   if (!Number.isInteger(port) || port < 1 || port > 65_535) throw new Error('使用 --socket 时需要有效的页面端口');
 }
 
-export function runExecutor({ executor, store, dir, port, socketPath, executionBuild, configBuild, listen, password, listenRetry, page, app, sessions, imports, readTokens, views, moduleHttp, tradeRequests, shell, passes = ['jobs', 'transfers', 'adl'], startedMessage, background, onStatusSource, onStopping, onStopped, log = line => process.stderr.write(`${line}\n`), drainMs = 0 }: RunOptions): { shutdown(reason?: string, detail?: string): Promise<void>; done: Promise<void> } {
+export function runExecutor({ executor, store, dir, port, socketPath, executionBuild, configBuild, listen, password, listenRetry, page, app, sessions, imports, readTokens, views, moduleHttp, tradeRequests, shell, passes = ['jobs'], startedMessage, background, onStatusSource, onStopping, onStopped, log = line => process.stderr.write(`${line}\n`), drainMs = 0 }: RunOptions): { shutdown(reason?: string, detail?: string): Promise<void>; done: Promise<void> } {
   if (socketPath !== undefined) checkSocketOptions(socketPath, port);
   let stopping = false;
   let finished!: () => void;
@@ -198,21 +198,10 @@ export function runExecutor({ executor, store, dir, port, socketPath, executionB
   } else {
     closeListener = listenPublic(server, { port, listen, listenRetry, log, onListening: publishAccess, onError: listenFailed });
   }
-  const passFns = { jobs: ['两腿任务循环', executor.tickJobs], transfers: ['划转循环', executor.tickTransfers], adl: ['ADL 循环', executor.tickAdl] } as const;
+  const passFns = { jobs: ['两腿任务循环', executor.tickJobs] } as const;
   loops = passes.map(name => passLoop(passFns[name][0], passFns[name][1]));
   // The jobs pass prunes history; a process without it prunes on its own schedule.
   if (!passes.includes('jobs')) loops.push(passLoop('历史清理', async () => { executor.maintain(); }));
-  // The position display reads on its own schedule, so a slow read neither waits for the passes nor holds them up (L049).
-  loopTracked('持仓读取');
-  loops.push((async () => {
-    while (!context.stopped()) {
-      const started = Date.now();
-      try { await executor.refreshPositions(); loopOk('持仓读取'); }
-      catch (error) { log(`持仓读取轮失败：${message(error)}`); loopFailed('持仓读取', message(error)); }
-      if (context.stopped()) break;
-      await pause(Math.max(TICK_MS, executor.budgets.positionsRefreshMs - (Date.now() - started)));
-    }
-  })());
   if (background) loops.push(...background(context).map(loop => loop.catch(error => { log(`后台循环异常退出：${message(error)}`); })));
 
   async function shutdown(reason = 'signal', detail = ''): Promise<void> {

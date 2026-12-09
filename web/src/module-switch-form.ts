@@ -30,7 +30,7 @@ export function switchBody(item: ModuleState): SwitchBody | null {
 
 /** The question asked before the request is sent. */
 export function switchConfirm(item: ModuleState): { title: string; text: string; confirmLabel: string; danger: boolean } {
-  const restart = '本服务会重启，约半分钟，期间已启用配对的划转与 ADL 暂停。';
+  const restart = '本服务会重启，约半分钟，期间本服务暂时不可用。';
   if (item.state === 'off') return { title: `开启${item.label}`, confirmLabel: '开启并重启服务', danger: false, text: `开启${item.label}？沿用关闭前保留的配置与密钥。${restart}启动失败时自动恢复为关闭。` };
   return { title: `关闭${item.label}`, confirmLabel: '关闭并重启服务', danger: true, text: `关闭${item.label}？${SWITCH_EFFECTS[item.key]}配置与密钥保留，之后可在这里重新开启。${restart}` };
 }

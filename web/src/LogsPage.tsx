@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { More } from './PairHistory.tsx';
+import { More } from './HistoryMore.tsx';
 import { StatePanel, TableEmpty } from './StateViews.tsx';
 import { stamp } from './labels.ts';
 import { isUnreadable, usePagedHistory, type HistoryRow } from './paged-history.ts';

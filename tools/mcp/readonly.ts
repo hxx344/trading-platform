@@ -34,7 +34,6 @@ const REQUEST_TIMEOUT_MS = 20_000;
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 const PROTOCOL_VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05'];
 const TOKEN = /^tpr_[A-Za-z0-9_-]{43}$/;
-const PAIR_ID = /^[0-9A-Za-z_-]{1,64}$/;
 const JOB_UUID = /^[0-9a-f-]{36}$/i;
 const EXPIRY_PATTERN = /^\d{13}$/;
 const BASE_PATTERN = /^[A-Za-z0-9._:-]{1,32}$/;
@@ -942,36 +941,6 @@ export const TOOLS: readonly Tool[] = [
         return fitArrayBudget(rest, 'items', items, BUDGET_BYTES);
       }
       return raw;
-    },
-  },
-  {
-    name: 'aster_pair', scope: 'portfolio',
-    annotations: READONLY_ANNOTATIONS,
-    description: `ASTER 配对记录（必传 pairId）：view=history（默认，并行读划转与 ADL）、balances（本地余额走势，range 默认 24h）、unwind（双边拆单平仓状态）。${SHORT_NOTE}`,
-    inputSchema: schema({
-      view: { type: 'string', enum: ['history', 'balances', 'unwind'] },
-      pairId: { type: 'string', pattern: PAIR_ID.source },
-      transfers: { type: 'integer', minimum: 1, maximum: 50 },
-      incidents: { type: 'integer', minimum: 1, maximum: 20 },
-      range: { type: 'string', pattern: '^[0-9a-z]{1,8}$' },
-    }, ['pairId']),
-    run: async (args, get) => {
-      const view = pick(args, 'view', ['history', 'balances', 'unwind'] as const, 'history');
-      if (args.range !== undefined && view !== 'balances') throw new ToolInputError('range 只适用于 view=balances');
-      if ((args.transfers !== undefined || args.incidents !== undefined) && view !== 'history') throw new ToolInputError('transfers 与 incidents 只适用于 view=history');
-      const pairId = args.pairId;
-      if (typeof pairId !== 'string' || !PAIR_ID.test(pairId)) throw new ToolInputError('pairId 须为配对编号（字母、数字、- 或 _）');
-      if (view === 'unwind') return optional(get, `/api/aster/unwind/state?pairId=${encodeURIComponent(pairId)}`);
-      if (view === 'balances') {
-        const range = args.range ?? '24h';
-        if (typeof range !== 'string' || !/^[0-9a-z]{1,8}$/.test(range)) throw new ToolInputError('range 须为如 24h、7d、30d 的区间');
-        return optional(get, `/api/transfer-pairs/${pairId}/balances?range=${range}`);
-      }
-      const [transfers, adlIncidents] = await Promise.all([
-        get(`/api/transfer-pairs/${pairId}/history?limit=${int(args, 'transfers', 1, 50, 20)}`),
-        get(`/api/adl/pairs/${pairId}/incidents?limit=${int(args, 'incidents', 1, 20, 10)}`),
-      ]);
-      return { transfers, adlIncidents };
     },
   },
   {

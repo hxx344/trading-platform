@@ -13,7 +13,7 @@ export const workspaceLabels: Record<WorkspaceId, string> = {
   options: '期权', onchain: '链上', research: '研究室', system: '系统',
 };
 
-export type NavEntry = 'native-spread' | 'asset' | 'positions' | 'daily-report' | 'monitor' | 'news' | 'var-screener' | 'oil' | 'hynix' | 'goldoil' | 'varlighter' | 'aster-wick' | 'pairs' | 'fundingbook' | 'mev' | 'chain-arb' | 'apyx' | 'options' | 'status' | 'logs' | 'feishu-alerts' | 'settings';
+export type NavEntry = 'native-spread' | 'asset' | 'positions' | 'daily-report' | 'monitor' | 'news' | 'var-screener' | 'oil' | 'hynix' | 'goldoil' | 'varlighter' | 'aster-wick' | 'fundingbook' | 'mev' | 'chain-arb' | 'apyx' | 'options' | 'status' | 'logs' | 'feishu-alerts' | 'settings';
 
 /** Every entry of the side navigation, in its order inside the workspace. A new page is registered here. */
 export const navEntries: Record<NavEntry, { workspace: WorkspaceId; text: string; href: string }> = {
@@ -36,7 +36,6 @@ export const navEntries: Record<NavEntry, { workspace: WorkspaceId; text: string
   varlighter: { workspace: 'trading', text: 'DEX 价差', href: '#/varlighter' },
   // Aster 接针 + Binance 同步对冲（docs/aster-wick.md）：总是显示；还没配置账户时页面是账户配置向导。
   'aster-wick': { workspace: 'trading', text: 'Aster 接针', href: '#/aster-wick' },
-  pairs: { workspace: 'strategy', text: '配对组', href: '#/' },
   // 资金费组合（docs/fundingbook.md）：总是显示；默认不启用，在页面的设置里启用。
   fundingbook: { workspace: 'strategy', text: '资金费组合', href: '#/fundingbook' },
   options: { workspace: 'options', text: '期权', href: '#/options' },
@@ -52,12 +51,10 @@ export const navEntries: Record<NavEntry, { workspace: WorkspaceId; text: string
   settings: { workspace: 'system', text: '设置', href: '#/settings' },
 };
 
-/** The entry a route belongs to: the pair views sit under 配对组, every options tab under 期权. */
+/** The entry a route belongs to: every page is its own entry (every options tab sits under 期权). The default page for
+ * `#/` and unknown addresses is 运行状态 (route-parse.ts), since the ASTER pairs were retired (docs/pair-removal.md). */
 export function entryOf(route: Route): NavEntry {
-  switch (route.page) {
-    case 'overview': case 'pair': return 'pairs';
-    default: return route.page;
-  }
+  return route.page;
 }
 
 export type WorkspaceGroup = { id: WorkspaceId; label: string; entries: NavEntry[] };

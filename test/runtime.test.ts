@@ -13,19 +13,17 @@ function standIn(writeMs: number) {
   const events: string[] = [];
   let maintained = 0, writing: Promise<void> | null = null;
   const executor = {
-    budgets: { leaseTtlMs: 60_000, positionsRefreshMs: 15_000 },
+    budgets: { leaseTtlMs: 60_000 },
     retired: false,
     acquire: () => true,
-    // The first transfer pass is a write that takes writeMs; later passes return at once.
-    tickTransfers: () => {
+    // The first jobs pass is a write that takes writeMs; later passes return at once.
+    tickJobs: () => {
       if (writing) return Promise.resolve();
       events.push('write-start');
       writing = new Promise(resolve => setTimeout(() => { events.push('write-done'); resolve(); }, writeMs));
       return writing;
     },
-    tickAdl: async () => undefined,
     maintain: () => { maintained++; },
-    refreshPositions: async () => undefined,
     stopSending: () => { events.push('stop-sending'); },
     close: () => { events.push('close'); },
   } as unknown as Executor;
@@ -53,13 +51,13 @@ test('续租心跳先发现失效，运行日志和单次停止通知收到同�
 
 async function stopDuringWrite(drainMs: number) {
   const dir = mkdtempSync(join(tmpdir(), 'tp-runtime-'));
-  const { executor, store, events, maintained } = standIn(300);
+  const { executor, store, events } = standIn(300);
   const lines: string[] = [];
   try {
-    const run = runExecutor({ executor, store, dir, port: 0, passes: ['transfers', 'adl'], startedMessage: 'test', drainMs, log: line => lines.push(line) });
+    const run = runExecutor({ executor, store, dir, port: 0, passes: ['jobs'], startedMessage: 'test', drainMs, log: line => lines.push(line) });
     for (let i = 0; i < 50 && !events.includes('write-start'); i++) await new Promise(resolve => setTimeout(resolve, 5));
     await run.shutdown();
-    return { events, lines, maintained: maintained() };
+    return { events, lines };
   } finally {
     process.removeAllListeners('SIGINT'); process.removeAllListeners('SIGTERM');
     rmSync(dir, { recursive: true, force: true });
@@ -77,8 +75,8 @@ for (const when of ['停止前', '收尾中'] as const) {
     const stops: [string, string][] = [], lines: string[] = [];
     const exitCode = process.exitCode;
     const run = runExecutor({
-      executor: { ...executor, get retired() { return loss !== null; }, get leaseLossDetail() { return loss; }, tickTransfers: () => pass },
-      store, dir, port: 0, passes: ['transfers'], drainMs: 2_000, startedMessage: 'test', log: line => lines.push(line),
+      executor: { ...executor, get retired() { return loss !== null; }, get leaseLossDetail() { return loss; }, tickJobs: () => pass },
+      store, dir, port: 0, passes: ['jobs'], drainMs: 2_000, startedMessage: 'test', log: line => lines.push(line),
       onStopping: (reason, message) => stops.push([reason, message]), onStopped: info => { late = info; },
     });
     t.after(async () => { finishPass(); await run.shutdown(); process.exitCode = exitCode; rmSync(dir, { recursive: true, force: true }); });
@@ -96,7 +94,6 @@ for (const when of ['停止前', '收尾中'] as const) {
 test('运行循环：停止时先等进行中的写入完成再交还租约；没有两腿任务循环时也清理历史', async () => {
   const drained = await stopDuringWrite(5_000);
   assert.deepEqual(drained.events, ['write-start', 'stop-sending', 'write-done', 'close', 'store-close']);
-  assert.ok(drained.maintained >= 1, '服务进程应运行历史清理');
 
   // Without draining (the prototype entry), the lease goes first and the write ends after it.
   const immediate = await stopDuringWrite(0);
@@ -107,7 +104,7 @@ test('运行循环：停止时先等进行中的写入完成再交还租约；�
   const slow = standIn(400);
   const lines: string[] = [];
   try {
-    const run = runExecutor({ executor: slow.executor, store: slow.store, dir, port: 0, passes: ['transfers'], startedMessage: 'test', drainMs: 100, log: line => lines.push(line) });
+    const run = runExecutor({ executor: slow.executor, store: slow.store, dir, port: 0, passes: ['jobs'], startedMessage: 'test', drainMs: 100, log: line => lines.push(line) });
     for (let i = 0; i < 50 && !slow.events.includes('write-start'); i++) await new Promise(resolve => setTimeout(resolve, 5));
     await run.shutdown();
     assert.deepEqual(slow.events.slice(0, 3), ['write-start', 'stop-sending', 'close']);
@@ -115,5 +112,19 @@ test('运行循环：停止时先等进行中的写入完成再交还租约；�
   } finally {
     process.removeAllListeners('SIGINT'); process.removeAllListeners('SIGTERM');
     rmSync(dir, { recursive: true, force: true });
+  }
+
+  // A service without two-leg markets runs no pass at all and still prunes history on its own schedule.
+  const idleDir = mkdtempSync(join(tmpdir(), 'tp-runtime-'));
+  const idle = standIn(0);
+  try {
+    const run = runExecutor({ executor: idle.executor, store: idle.store, dir: idleDir, port: 0, passes: [], startedMessage: 'test', drainMs: 1_000, log: () => undefined });
+    for (let i = 0; i < 50 && idle.maintained() < 1; i++) await new Promise(resolve => setTimeout(resolve, 5));
+    await run.shutdown();
+    assert.ok(idle.maintained() >= 1, '服务进程应运行历史清理');
+    assert.ok(!idle.events.includes('write-start'), '没有两腿任务循环时不跑任务轮');
+  } finally {
+    process.removeAllListeners('SIGINT'); process.removeAllListeners('SIGTERM');
+    rmSync(idleDir, { recursive: true, force: true });
   }
 });

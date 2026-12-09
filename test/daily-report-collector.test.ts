@@ -154,7 +154,6 @@ test('脱敏泄露拦截与分级裁剪：拦截残留 webhook/token 并压低�
       ledger: async () => ({ imported: true, summary: { valuation: { total: 50_000, partial: false }, measures: { held: 50_000, withdrawn: 0, adjusted: 50_000 } } }),
       dailyChanges: async () => ({ imported: true, today: '2026-12-08', days: [{ date: '2026-12-08', previousDate: '2026-12-07', gapDays: 1, previousAdjusted: 49_000, adjusted: 50_000, change: 1_000, heldChange: 1_000, withdrawnChange: 0, partial: false, sources: [], attribution: { cashFlows: { knownNetUsd: 0 }, knownPositionChange: 1_000, unexplained: 0 } }] }),
     },
-    aster: () => ({ blob: 'X'.repeat(20_000) }),
     dualLeg: () => ({ blob: 'Y'.repeat(20_000) }),
     options: () => ({ blob: 'Z'.repeat(20_000) }),
     mev: () => ({ blob: 'M'.repeat(20_000) }),
@@ -260,21 +259,6 @@ test('采集器与真实模块接线：单日快照实时口径隔离、全部�
       items: [
         { dependency: 'market', state: 'unknown', recoveredAt: null },
         { dependency: 'dex', state: 'open', recoveredAt: null },
-      ],
-    }),
-    aster: () => ({
-      pairs: [{
-        id: 'p1',
-        enabled: true,
-        blocked: null,
-        current: { state: 'acknowledged', sourceSide: 'long', destinationSide: 'short', asset: 'USDT', amount: '500', basis: null, note: '自动划转', labelNote: null, tranId: 'PRIV-TRAN-999', receipt: 'PRIV-RCPT-888' },
-        unwind: { available: true, error: null, hasOpenAdl: true, activeOrders: [{ clientOrderId: 'PRIV-ORD-777' }], activeTask: { symbol: 'ETHUSDT', status: 'running', netFilledGap: '0.2', realizedSpread: '3.5', reason: null, consecutiveGtxMisses: 1 } },
-      }],
-      adl: [{ pairId: 'p1', incident: { id: 'inc-1', status: 'reducing', reason: 'ADL 触发', haltReason: null, symbols: ['ETHUSDT'], totalBatches: 2 } }],
-      recentTransfers: [
-        { state: 'confirmed', tranId: 'PRIV-TRAN-111', receipt: 'PRIV-RCPT-222' },
-        { state: 'expired-unverified', tranId: 'PRIV-TRAN-112' },
-        { state: 'sending', tranId: 'PRIV-TRAN-113' },
       ],
     }),
     oilState: () => ({
@@ -427,13 +411,9 @@ test('采集器与真实模块接线：单日快照实时口径隔离、全部�
   assert.equal(collected.facts.sources.find(s => s.id === 'mev')?.status, 'disabled');
 
   // Verify real module structures are faithfully projected
-  const asterProj = collected.payload.strategies.aster as { adl: { activeCount: number }; recentTransfers: { confirmed: number; failedOrExpired: number; pending: number }; pairs: { unwind: { hasOpenAdl: boolean; activeTask: { symbol: string } } }[] };
-  assert.equal(asterProj.adl.activeCount, 1);
-  assert.equal(asterProj.recentTransfers.confirmed, 1);
-  assert.equal(asterProj.recentTransfers.failedOrExpired, 1);
-  assert.equal(asterProj.recentTransfers.pending, 1);
-  assert.equal(asterProj.pairs[0]!.unwind.hasOpenAdl, true);
-  assert.equal(asterProj.pairs[0]!.unwind.activeTask.symbol, 'ETHUSDT');
+  // The ASTER pair section left with the pairs (docs/pair-removal.md): no strategy entry and no source row.
+  assert.equal(collected.payload.strategies.aster, undefined);
+  assert.equal(collected.facts.sources.some(s => s.id === 'aster'), false);
 
   const dualProj = collected.payload.strategies.dualLeg as {
     oil: { accounts: { venues: { venue: string; accountMode: string }[] }; positions: { heldCount: number }; jobs: { stopped: number; active: number } };
@@ -487,7 +467,6 @@ test('采集器与真实模块接线：单日快照实时口径隔离、全部�
   // Verify ZERO private IDs or transport URLs/IPs leaked into serialized payload
   const serialized = JSON.stringify(collected.payload);
   for (const forbidden of [
-    'PRIV-TRAN-999', 'PRIV-RCPT-888', 'PRIV-ORD-777', 'PRIV-TRAN-111', 'PRIV-RCPT-222',
     'PRIV-CLORD-1', 'PRIV-REM-2', 'PRIV-LEG-3', 'PRIV-LEDGER-ID-9', 'PRIV-EVT',
     'PRIV-SESS-1', 'PRIV-GRP-1', 'PRIV-FB-ACC',
     '0x11112222333344445555666677778888', '0xdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef',

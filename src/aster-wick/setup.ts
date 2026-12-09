@@ -75,7 +75,7 @@ export interface AsterWickSetupView {
 }
 
 export interface AsterWickSetupConflicts {
-  /** Wallet/signer addresses belonging to transferPairs, secrets.accounts, or MEV hot wallet. */
+  /** Wallet/signer addresses belonging to secrets.accounts (retired pair accounts included), or the MEV hot wallet. */
   otherAddresses: readonly string[];
   /** Names the owner of a lower-cased address in otherAddresses for the rejection text only; never decides a conflict. */
   describeAddress?: (address: string) => string | null;
@@ -432,7 +432,7 @@ export function checkStoredCredentialsConflicts(
   }
   const signer = creds.aster.signer.toLowerCase();
   if (others.has(signer)) {
-    throw new ContractError(400, 'shared_signer', `这把私钥对应的 API 钱包是本平台${owner(signer)}；为防队列争抢 ADL/划转，请给接针账户单独授权一个新的 API 钱包`);
+    throw new ContractError(400, 'shared_signer', `这把私钥对应的 API 钱包是本平台${owner(signer)}；为防 nonce 队列争抢，请给接针账户单独授权一个新的 API 钱包`);
   }
   if (creds.binanceSource === 'oil') {
     if (!conflicts.oilBinanceBinding) {

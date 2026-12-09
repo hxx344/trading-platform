@@ -97,7 +97,7 @@ export function createWatch({ config, secret, problem, fetchImpl = fetch, now = 
       } catch (error) {
         if (stop.signal.aborted) return;
         const text = describe(error).slice(0, 200);
-        if (state.failures === 0) log(`巡检心跳推送失败：${text}；每 ${WATCH_INTERVAL_MS / 1000} 秒重试，恢复时再记一条（不影响划转与 ADL）`);
+        if (state.failures === 0) log(`巡检心跳推送失败：${text}；每 ${WATCH_INTERVAL_MS / 1000} 秒重试，恢复时再记一条（不影响交易）`);
         state.failures += 1; state.lastError = text; state.lastErrorAt = now();
       }
     },

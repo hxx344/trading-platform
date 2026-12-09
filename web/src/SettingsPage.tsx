@@ -9,20 +9,18 @@ import { stamp } from './labels.ts';
 import { useLiveResource } from './use-live-resource.ts';
 import type { ServiceStatus, SummaryStatus } from './types.ts';
 
-// Service-wide settings. Each pair's transfer and ADL settings are in the pair workspace's「配对设置」.
+// Service-wide settings.
 
 // Shared with the status page, so the same read options.
 const STATUS_REFRESH_MS = 5_000;
 
-function Weight({ weight }: { weight: ServiceStatus['idleWeight'] | undefined }) {
+/** The main process's shared Aster client limit: config.json only, shown here so it is known where it is set. */
+function Weight({ budget }: { budget: ServiceStatus['budget'] | undefined }) {
   return <section className="panel" aria-label="请求权重">
     <div className="section-head"><h2>请求权重</h2><span className="small-note">ASTER 每分钟请求上限</span></div>
     <div className="execution-live-state">
-      {!weight ? <p className="muted">读取中…</p> : <p className={weight.needed > weight.available ? 'amber' : undefined} data-idle-weight>
-        按当前检查间隔，配对空闲时每分钟约需请求权重 {weight.needed}，可用 {weight.available}（每分钟上限 {weight.limitPerMinute} 减去 ADL 预留 {weight.adlReserve}）。
-        {weight.needed > weight.available ? '已超出：超出部分的请求会被限速器拒绝，请在配对设置里调大检查间隔。' : '改短检查间隔时，超出可用额度会被拒绝并给出能用的最短间隔。'}
-      </p>}
-      <p className="muted">每个配对的划转与 ADL 设置在「配对组」页下方的「配对设置」里修改。</p>
+      <p data-budget-limit>主进程共享的 Aster 客户端每分钟上限：{budget ? budget.limitPerMinute : '读取中…'}（config.json 的 budget.limitPerMinute，默认 1200，改后重启服务生效）。</p>
+      <p className="muted">这个客户端现在只在 Aster 接针复用原油 Binance 身份时和接针崩溃后的清理中使用；接针工作线程（每分钟 1800）与原生跨所（每分钟 600）各用独立额度。当前用量见「运行状态」。</p>
     </div>
   </section>;
 }
@@ -54,7 +52,7 @@ function SummarySettings({ summary, refresh }: { summary: SummaryStatus | undefi
   const robot = summary.robot === 'scheduled' ? '定时机器人' : summary.robot === 'event' ? '告警机器人' : null;
   return <section className="panel" aria-label="飞书定时运行摘要">
     <div className="section-head"><h2>飞书定时运行摘要</h2><span className="small-note">{robot ? `发往${robot}` : '未配置飞书机器人'}</span></div>
-    <div className="execution-live-state"><form className="pair-settings-form form-stack" data-summary-form onSubmit={event => { event.preventDefault(); if (!busy) save(); }}>
+    <div className="execution-live-state"><form className="settings-form form-stack" data-summary-form onSubmit={event => { event.preventDefault(); if (!busy) save(); }}>
       <fieldset className="settings-form-grid">
         <legend>发送间隔</legend>
         <label htmlFor="summary-interval">
@@ -63,7 +61,7 @@ function SummarySettings({ summary, refresh }: { summary: SummaryStatus | undefi
             onChange={event => { setDraft(event.target.value); setMessage(null); }} />
           <small>1–1440 分钟，0 关闭；{summary.fromPage ? '当前为页面设置' : `当前沿用 config.json（${summary.configIntervalMinutes} 分钟）`}，保存后以页面为准</small>
         </label>
-        <p className="muted">保存后下一张在一个间隔之后发出；「立即发送一张」在几秒内发出（服务刚启动约 2 分钟内会等持仓与余额读到再发），之后按间隔继续。</p>
+        <p className="muted">保存后下一张在一个间隔之后发出；「立即发送一张」在几秒内发出（服务刚启动约 2 分钟内会等各模块读到状态再发），之后按间隔继续；没有任何模块段时不发送。</p>
       </fieldset>
       {message?.tone === 'err' ? <p className="message message-error" role="alert" data-summary-message>{message.text}</p> : null}
       <div className="form-actions">
@@ -126,6 +124,6 @@ export function SettingsPage({ onChanged, onExpired }: { onChanged: () => void; 
     <SummarySettings summary={data?.summary} refresh={refresh} />
     <ReadTokenSettings resource={readToken} />
     <SessionSettings onExpired={onExpired} />
-    <Weight weight={data?.idleWeight} />
+    <Weight budget={data?.budget} />
   </div>;
 }

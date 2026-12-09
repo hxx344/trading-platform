@@ -4,16 +4,19 @@ import assert from 'node:assert/strict';
 import { alertsAvailable, assetAvailable, confirmText, defaultAssetOwner, importBody, monitorAvailable, restarts, variationalAvailable, type AssetItem, type ImportChoices, type MonitorAlertsItem, type MonitorItem } from '../web/src/import-form.ts';
 import { parseImportBody } from '../src/service/import-handoff.ts';
 
-const NONE: ImportChoices = { pairs: [], oil: [], options: null, monitor: false, monitorAlerts: null, monitorVariational: null, assetOwner: null };
+const NONE: ImportChoices = { oil: [], options: null, monitor: false, monitorAlerts: null, monitorVariational: null, assetOwner: null };
 const owner = (name: string, importable = true) => ({ owner: name, assets: 1, snapshots: 1, lastDaily: null, importable, detail: '' });
 const asset = (owners: ReturnType<typeof owner>[], enabled = false): AssetItem => ({ status: 'skipped', enabled, owner: null, ledger: '/wb/modules/asset/ledger.sqlite', owners, more: 0, last: null, lastProblem: null, detail: '' });
 
 test('导入面板：勾选项转成页面请求，服务端校验照单接受；什么都没勾时不发', () => {
   assert.equal(importBody(NONE), null);
-  const all: ImportChoices = { pairs: ['p1'], oil: ['Binance ***1234'], options: 'Bybit ***9999', monitor: true, monitorAlerts: { tiers: 2, robot: true, robotChanges: true }, monitorVariational: { replaces: false }, assetOwner: 'alice' };
+  const all: ImportChoices = { oil: ['Binance ***1234'], options: 'Bybit ***9999', monitor: true, monitorAlerts: { tiers: 2, robot: true, robotChanges: true }, monitorVariational: { replaces: false }, assetOwner: 'alice' };
   const body = importBody(all)!;
-  assert.deepEqual(body, { action: 'import', pairs: ['p1'], oil: true, options: true, monitor: true, monitorAlerts: true, monitorVariational: true, asset: true, assetOwner: 'alice' });
+  assert.deepEqual(body, { action: 'import', oil: true, options: true, monitor: true, monitorAlerts: true, monitorVariational: true, asset: true, assetOwner: 'alice' });
   assert.deepEqual(parseImportBody(body), body);
+  // ASTER 配对已下线（docs/pair-removal.md）：未刷新的旧页面带空 pairs 照收并丢掉，带配对的拒绝。
+  assert.deepEqual(parseImportBody({ ...body, pairs: [] }), body);
+  assert.throws(() => parseImportBody({ ...body, pairs: ['p1'] }), /ASTER 配对已下线/);
   for (const only of [{ monitor: true }, { assetOwner: 'bob' }, { monitorAlerts: { tiers: 1, robot: false, robotChanges: false } }, { monitorVariational: { replaces: true } }] as Partial<ImportChoices>[]) {
     const single = importBody({ ...NONE, ...only })!;
     assert.deepEqual(parseImportBody(single), single, JSON.stringify(only));
@@ -36,9 +39,10 @@ test('导入面板：只重新导入已启用的资产账本时不重启，确�
   assert.match(confirmText(ledgerOnly, true), /^重新导入资产账本（用户 alice）？整体替换.*不重启服务/);
   assert.equal(restarts(ledgerOnly, false), true);
   assert.match(confirmText(ledgerOnly, false), /^导入 资产账本（用户 alice） 并重启本服务？.*已写入的账本保留/);
-  const mixed = confirmText({ ...NONE, pairs: ['p1', 'p2'], oil: ['Binance ***1234'], monitor: true }, false);
-  assert.match(mixed, /^导入 p1、p2 与 原油执行账户（Binance \*\*\*1234） 与 行情监控 并重启本服务？/);
-  assert.match(mixed, /导入的配对登记为停用。.*名义金额上限.*公开行情（不需要密钥）/);
+  const mixed = confirmText({ ...NONE, oil: ['Binance ***1234'], monitor: true }, false);
+  assert.match(mixed, /^导入 原油执行账户（Binance \*\*\*1234） 与 行情监控 并重启本服务？重启约半分钟，期间本服务暂时不可用。/);
+  assert.match(mixed, /名义金额上限.*公开行情（不需要密钥）/);
+  assert.doesNotMatch(mixed, /配对|划转|ADL/);
 });
 
 const monitorItem = (status: 'added' | 'skipped', enabled: boolean): MonitorItem => ({ status, enabled, shares: { outstanding: 12.7, diluted: 16.7 }, workbench: true, detail: '' });
@@ -52,7 +56,7 @@ test('导入面板：告警只在行情监控已启用或同时勾选启用时�
   assert.equal(alertsAvailable(alertsItem('added'), monitorItem('added', true), true), true, '补上市场并同时勾选');
   assert.equal(alertsAvailable(alertsItem('skipped'), monitorItem('skipped', true), false), false, '没有可导入的');
   const body = importBody({ ...NONE, monitorAlerts: { tiers: 1, robot: true, robotChanges: false } })!;
-  assert.deepEqual(body, { action: 'import', pairs: [], monitor: true, monitorAlerts: true });
+  assert.deepEqual(body, { action: 'import', monitor: true, monitorAlerts: true });
   assert.throws(() => parseImportBody({ action: 'import', pairs: [], monitorAlerts: true }), /须和 monitor 一起使用/);
 });
 
@@ -72,14 +76,14 @@ test('导入面板：只导入档位（机器人不变）时不重启；机器�
 
 test('导入面板：Var token 须随行情监控一起发，只导入 token 时不重启服务', () => {
   const tokenOnly: ImportChoices = { ...NONE, monitorVariational: { replaces: true } };
-  assert.deepEqual(importBody(tokenOnly), { action: 'import', pairs: [], monitor: true, monitorVariational: true });
+  assert.deepEqual(importBody(tokenOnly), { action: 'import', monitor: true, monitorVariational: true });
   assert.equal(restarts(tokenOnly, false), false);
   assert.match(confirmText(tokenOnly, false), /^导入 Var token？工作台的 Var token 写入本服务，替换现有的，行情监控下一次读取即用它。配置不变，不重启服务。$/);
   assert.match(confirmText({ ...NONE, monitorVariational: { replaces: false } }, false), /^导入 Var token？工作台的 Var token 写入本服务，行情监控下一次读取即用它。配置不变，不重启服务。$/);
   assert.match(confirmText({ ...tokenOnly, assetOwner: 'alice' }, true), /^重新导入资产账本（用户 alice），并导入 Var token？整体替换/);
   // M-5e2: the records go with the monitor too and, alone or with the token, restart nothing.
   const recordsOnly: ImportChoices = { ...NONE, monitorPaper: { added: 3 } };
-  assert.deepEqual(importBody(recordsOnly), { action: 'import', pairs: [], monitor: true, monitorPaper: true });
+  assert.deepEqual(importBody(recordsOnly), { action: 'import', monitor: true, monitorPaper: true });
   assert.equal(restarts(recordsOnly, false), false);
   assert.equal(confirmText(recordsOnly, false), '导入 持仓记录？工作台的 3 条持仓记录写入待载入文件，行情监控下一次检查时载入（合约价差采集关闭时在下次开启时），本服务已有的记录保留。配置不变，不重启服务。');
   assert.match(confirmText({ ...recordsOnly, monitorVariational: { replaces: false } }, false), /^导入 Var token 与 持仓记录？工作台的 Var token 写入本服务[^]*工作台的 3 条持仓记录写入待载入文件/);

@@ -7,7 +7,7 @@ import { POSITIONS_READ_MS } from '../dual-leg/read-timing.ts';
 import { ACTIVE_STATUSES, type TaskStatus } from '../options/engine.ts';
 import { OPTIONS_RECONCILE_MS, OPTIONS_START_REASONS, type OptionsStartReason } from './options.ts';
 
-/** Three missed rounds of the module's account read, as the ASTER balances use three checks. */
+/** Three missed rounds of the module's account read. */
 export const OIL_STALE_MS = 3 * POSITIONS_READ_MS;
 export const OPTIONS_STALE_MS = 3 * OPTIONS_RECONCILE_MS;
 

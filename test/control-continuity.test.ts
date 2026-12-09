@@ -14,15 +14,12 @@ import { test } from 'node:test';
 import { setTimeout as pause } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import type { Executor } from '../src/executor.ts';
-import { SIM_TRANSFER_PAIR } from '../src/simulation.ts';
 import type { ExchangeSnapshot } from './fixtures/continuity-executor.ts';
 import { openIntent } from './harness.ts';
 
 interface State {
   generation: number;
   jobs: ReturnType<Executor['recentJobs']>;
-  transfers: { recent: ReturnType<Executor['recentTransfers']> };
-  adl: { recent: ReturnType<Executor['recentAdlIncidents']> };
 }
 interface Status { health: { startedAt: number; generation: number }; exchange: ExchangeSnapshot }
 
@@ -80,7 +77,7 @@ function release(dir: string, version: string, script: string): string {
   return root;
 }
 
-test('更换页面版本、杀掉并重启控制面期间，两腿交易、保证金划转和 ADL 按原记录继续', { timeout: 90_000 }, async t => {
+test('更换页面版本、杀掉并重启控制面期间，两腿交易按原记录继续', { timeout: 90_000 }, async t => {
   const dir = mkdtempSync(join(tmpdir(), 'tp-continuity-'));
   const children: ReturnType<typeof watch>[] = [];
   let db: DatabaseSync | undefined;
@@ -149,20 +146,15 @@ test('更换页面版本、杀掉并重启控制面期间，两腿交易、保�
   const body = JSON.stringify(confirm);
   pendingReply.write(['POST /api/confirm HTTP/1.1', `Host: 127.0.0.1:${port}`, `Cookie: ${cookie}`, 'X-PA-Executor: 1',
     'Content-Type: application/json', `Content-Length: ${Buffer.byteLength(body)}`, '', body].join('\r\n'));
-  const enablePath = `/api/transfer-pairs/${SIM_TRANSFER_PAIR.id}/enable`, enable = { requestId: randomUUID() };
-  await api(enablePath, enable);
-  execution.child.send('adl');
-  const active = await until('交易首腿挂单、划转发送中、ADL 第一批挂单', async () => {
+  const active = await until('交易首腿挂单', async () => {
     execution.check();
-    const state = await api<State>('/api/state');
-    const [job] = state.jobs, [transfer] = state.transfers.recent, [incident] = state.adl.recent;
-    return job?.legs[0].operation?.state === 'open' && transfer?.state === 'sending' && incident?.batches[0]?.state === 'open'
-      ? { job, transfer, incident } : null;
+    const [job] = (await api<State>('/api/state')).jobs;
+    return job?.legs[0].operation?.state === 'open' ? { job } : null;
   });
   const before = await api<Status>('/api/status');
   assert.equal(before.exchange.pid, execution.child.pid);
   assert.notEqual(before.exchange.pid, original.child.pid);
-  assert.deepEqual(before.exchange.arrivals, { lead: 1, hedge: 0, transfer: 0, reduction: 1 });
+  assert.deepEqual(before.exchange.arrivals, { lead: 1, hedge: 0 });
 
   // Linux replaces the active symlink atomically and reloads via systemd's signal. A Windows junction must first be
   // unlinked. The first request through the same live control process then observes the new physical release.
@@ -180,15 +172,14 @@ test('更换页面版本、杀掉并重启控制面期间，两腿交易、保�
   pendingReply.destroy();
   const downAt = performance.now();
   await assert.rejects(requestOnce(base + '/api/ready', { signal: AbortSignal.timeout(1_500) }));
-  execution.child.send('fill-and-deliver');
+  execution.child.send('fill');
   db = new DatabaseSync(join(dir, 'executor.sqlite'), { readOnly: true });
-  const rows = db.prepare(`SELECT j.status AS job, t.state AS transfer, a.status AS adl FROM jobs j, transfers t, adl_incidents a
-    WHERE j.id = ? AND t.id = ? AND a.id = ? AND j.final = 1 AND t.settled = 1 AND a.final = 1`);
-  const settled = await until('控制面离线时三条原记录全部持久化结清', () => {
+  const rows = db.prepare('SELECT status AS job FROM jobs WHERE id = ? AND final = 1');
+  const settled = await until('控制面离线时原任务持久化结清', () => {
     execution.check();
-    return rows.get(active.job.id, active.transfer.id, active.incident.id) ?? null;
+    return rows.get(active.job.id) ?? null;
   });
-  assert.deepEqual({ ...settled }, { job: 'completed', transfer: 'confirmed', adl: 'completed' });
+  assert.deepEqual({ ...settled }, { job: 'completed' });
   const offlineMs = Math.round(performance.now() - downAt);
 
   const replacement = await startControl();
@@ -200,24 +191,16 @@ test('更换页面版本、杀掉并重启控制面期间，两腿交易、保�
   assert.equal(healthy.status, 0, healthy.stderr);
   const replay = await api<{ duplicate: boolean; job: { id: string } }>('/api/confirm', confirm);
   assert.deepEqual([replay.duplicate, replay.job.id], [true, active.job.id]);
-  await api(enablePath, enable);
   const state = await api<State>('/api/state'), status = await api<Status>('/api/status');
   assert.deepEqual([status.exchange.pid, status.health.startedAt, state.generation], [before.exchange.pid, before.health.startedAt, before.health.generation]);
-  const [job] = state.jobs, [transfer] = state.transfers.recent, [incident] = state.adl.recent;
-  assert.deepEqual([state.jobs.length, state.transfers.recent.length, state.adl.recent.length], [1, 1, 1]);
-  assert.deepEqual([job.id, transfer.id, incident.id], [active.job.id, active.transfer.id, active.incident.id]);
+  const [job] = state.jobs;
+  assert.equal(state.jobs.length, 1);
+  assert.equal(job.id, active.job.id);
   assert.deepEqual(job.legs.map(leg => leg.filledQuantity), ['1', '1']);
   assert.deepEqual(job.legs.map(leg => leg.operation?.clientOrderId), status.exchange.orderIds);
   assert.equal(job.legs[0].operation?.clientOrderId, active.job.legs[0].operation?.clientOrderId);
-  assert.deepEqual([transfer.amount, transfer.asset, transfer.receipt], ['100', 'USD1', status.exchange.transfers[0].tranId]);
-  assert.deepEqual(status.exchange.balances, ['500', '500']);
-  assert.deepEqual(incident.batches.map(batch => [batch.state, batch.filledQuantity]).reverse(), [['done', '0.016'], ['done', '0.004']]);
-  assert.deepEqual(incident.batches.map(batch => batch.clientOrderId).reverse(), status.exchange.reductions.map(order => order.clientOrderId));
-  assert.equal(incident.batches.at(-1)?.clientOrderId, active.incident.batches[0].clientOrderId);
-  assert.equal(incident.evidence[0].handledQuantity, '0.02');
-  assert.deepEqual(status.exchange.positions, ['0.03', '-0.03']);
-  assert.deepEqual(status.exchange.arrivals, { lead: 1, hedge: 1, transfer: 1, reduction: 2 });
-  t.diagnostic(`控制 PID ${original.child.pid} → ${replacement.child.pid}，执行 PID ${status.exchange.pid}、租约代次 ${state.generation} 持续运行。控制面离线 ${offlineMs} ms 内完成两腿各 1、划转 100 USD1、ADL 两批共 0.02 BTC。`);
+  assert.deepEqual(status.exchange.arrivals, { lead: 1, hedge: 1 });
+  t.diagnostic(`控制 PID ${original.child.pid} → ${replacement.child.pid}，执行 PID ${status.exchange.pid}、租约代次 ${state.generation} 持续运行。控制面离线 ${offlineMs} ms 内完成两腿各 1。`);
 
   // Shutdown in the other direction: an otherwise live control must not serve a cached page or advertise readiness.
   await execution.kill();

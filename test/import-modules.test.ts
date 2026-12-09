@@ -256,38 +256,38 @@ test('资产账本写入：工作台连接由属主解密后直交写入进程�
 });
 
 test('页面请求：monitor、asset 只能是 true，asset 须带合规的用户名；只勾这两项也可以；预览不能带', () => {
-  assert.deepEqual(parseImportBody({ action: 'import', monitor: true }), { action: 'import', pairs: [], monitor: true });
-  assert.deepEqual(parseImportBody({ action: 'import', asset: true, assetOwner: 'alice.w@x-1' }), { action: 'import', pairs: [], asset: true, assetOwner: 'alice.w@x-1' });
-  assert.deepEqual(parseImportBody({ action: 'import', pairs: ['p1'], monitor: true, asset: true, assetOwner: 'a' }), { action: 'import', pairs: ['p1'], monitor: true, asset: true, assetOwner: 'a' });
+  assert.deepEqual(parseImportBody({ action: 'import', monitor: true }), { action: 'import', monitor: true });
+  assert.deepEqual(parseImportBody({ action: 'import', asset: true, assetOwner: 'alice.w@x-1' }), { action: 'import', asset: true, assetOwner: 'alice.w@x-1' });
+  assert.deepEqual(parseImportBody({ action: 'import', pairs: [], monitor: true, asset: true, assetOwner: 'a' }), { action: 'import', monitor: true, asset: true, assetOwner: 'a' });
   assert.throws(() => parseImportBody({ action: 'import', monitor: false }), /monitor 只能是 true/);
   assert.throws(() => parseImportBody({ action: 'import', asset: 'yes', assetOwner: 'a' }), /asset 只能是 true/);
   assert.throws(() => parseImportBody({ action: 'import', asset: true }), /须选择一个工作台用户/);
   for (const owner of ['', '.alice', 'a b', 'a/b', '../x', 'a'.repeat(65), 7, null]) assert.throws(() => parseImportBody({ action: 'import', asset: true, assetOwner: owner }), /须选择一个工作台用户/, String(owner));
   assert.ok(parseImportBody({ action: 'import', asset: true, assetOwner: 'a'.repeat(64) }).assetOwner);
   assert.throws(() => parseImportBody({ action: 'import', assetOwner: 'alice' }), /assetOwner 须和 asset 一起使用/);
-  for (const extra of [{ monitor: true }, { asset: true }, { assetOwner: 'alice' }]) assert.throws(() => parseImportBody({ action: 'preview', ...extra }), /预览不选配对/);
+  for (const extra of [{ monitor: true }, { asset: true }, { assetOwner: 'alice' }]) assert.throws(() => parseImportBody({ action: 'preview', ...extra }), /预览不选导入内容/);
   assert.throws(() => parseImportBody({ action: 'import', path: '/etc/shadow', asset: true, assetOwner: 'a' }), /path/);
   // The earlier messages stay as they were.
-  assert.throws(() => parseImportBody({ action: 'import' }), /请选择 1–20 个配对，或勾选导入原油执行账户/);
+  assert.throws(() => parseImportBody({ action: 'import' }), /请勾选导入原油执行账户/);
   const request = parseImportRequest({ id: '00000000-0000-4000-8000-000000000000', action: 'import', at: 1, monitor: true, asset: true, assetOwner: 'bob' });
   assert.deepEqual([request.monitor, request.asset, request.assetOwner], [true, true, 'bob']);
 });
 
-test('planImport：只启用行情监控与资产账本时不要配对；配置只有模块时重新导入账本不算改动', () => {
+test('planImport：只启用行情监控与资产账本；配置只有模块时重新导入账本不算改动', () => {
   const w = workspace();
   try {
     const asset = readWorkbenchAsset(w.wb, w.svc);
-    const plan = planImport({ pairs: [], accounts: [], env: {} }, null, { secretsFile: '/x/secrets.json', only: [], monitor: { workbench: false }, asset, assetOwner: OWNER });
+    const plan = planImport(null, { secretsFile: '/x/secrets.json', monitor: { workbench: false }, asset, assetOwner: OWNER });
     assert.deepEqual([plan.monitor?.status, plan.asset?.status, plan.ledger?.owner], ['added', 'added', OWNER]);
-    assert.deepEqual([plan.config.monitor, plan.config.asset, plan.config.pairs], [{ anthropic: {}, oil: {}, goldoil: {}, hynix: {}, perpetual: {} }, {}, []]);
+    assert.deepEqual([plan.config.monitor, plan.config.asset, plan.config.pairs], [{ anthropic: {}, oil: {}, goldoil: {}, hynix: {}, perpetual: {} }, {}, undefined]);
     assert.equal(filesUnchanged(plan, null), false);
     const existing = { config: { secretsFile: '/x/secrets.json', asset: {} }, secrets: { accounts: {} } };
-    const again = planImport({ pairs: [], accounts: [], env: {} }, existing, { secretsFile: '/x/secrets.json', only: [], asset, assetOwner: OTHER_OWNER });
+    const again = planImport(existing, { secretsFile: '/x/secrets.json', asset, assetOwner: OTHER_OWNER });
     assert.deepEqual([again.asset?.status, again.ledger?.owner], ['added', OTHER_OWNER]);
     assert.ok(filesUnchanged(again, existing), '只重新导入账本，配置不变');
-    const preview = previewImport({ pairs: [], accounts: [], env: {} }, existing, { secretsFile: '/x/secrets.json', monitor: { workbench: true }, asset });
+    const preview = previewImport(existing, { secretsFile: '/x/secrets.json', monitor: { workbench: true }, asset });
     assert.deepEqual([preview.monitor?.status, preview.asset?.enabled, preview.asset?.owners.length], ['added', true, 2]);
-    assert.equal(previewImport({ pairs: [], accounts: [], env: {} }, existing, { secretsFile: '/x/secrets.json' }).asset, undefined);
+    assert.equal(previewImport(existing, { secretsFile: '/x/secrets.json' }).asset, undefined);
   } finally { w.done(); }
 });
 

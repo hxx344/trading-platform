@@ -1,5 +1,5 @@
 // The parts the trading service depends on but does not run itself: the public market process, the control process in
-// front of the page, the ASTER user streams and the perpetual collector's venues. A problem that lasts is posted to
+// front of the page, the DEX process and the perpetual collector's venues. A problem that lasts is posted to
 // Feishu once (some repeat while they last) and its end is posted too. Nothing here decides readiness: /api/ready and
 // the second server's heartbeat still only speak for this process, so restarting the market or control process during
 // an upgrade never makes the executor look down.
@@ -15,16 +15,14 @@ export const HEALTH_TICK_MS = 10_000;
 export const PROCESS_DOWN_AFTER_MS = 30_000;
 /** The DEX process blocks its probe while a backtest runs (up to 120 s, docs/dexspread.md 11.7), so it gets longer. */
 export const DEX_DOWN_AFTER_MS = 180_000;
-/** A user stream down this long is posted (a planned reconnect takes a second or two). */
-export const STREAM_DOWN_AFTER_MS = 60_000;
 /** A venue of the perpetual collector not live this long is posted, once (its end too). */
 export const FEED_DOWN_AFTER_MS = 120_000;
-/** While the market or control process or a user stream stays down, the post is repeated this often. */
+/** While the market or control process stays down, the post is repeated this often. */
 export const HEALTH_REPEAT_MS = 30 * 60_000;
 const PROBE_TIMEOUT_MS = 3_000;
 /**
- * Right after this service starts, a user stream or venue it has not yet tried shows as down (stream.ts starts every
- * account unconnected, perpetual.ts every venue connecting). For this long such a state is not recorded in the history:
+ * Right after this service starts, a venue it has not yet tried shows as down (perpetual.ts starts every venue
+ * connecting). For this long such a state is not recorded in the history:
  * it would carry on the last process's open event and add a short event per account on every restart. Kept below every
  * afterMs, so no alert falls inside it; the alerts themselves are not affected.
  */
@@ -118,15 +116,12 @@ export interface ConnectionView { id: string; label: string; state: 'ok' | 'warn
 /** A heartbeat that last got through longer ago than this shows as late. */
 const HEARTBEAT_LATE_MS = 3 * 60_000;
 
-export interface StreamRow { account: string; connected: boolean; since: number | null; lastError: string | null }
-
 export interface HealthWatchOptions {
   marketSocketPath?: string;
   /** The DEX spread process (docs/dexspread.md 第 11 节); its restarts and outages are posted like the market's. */
   dexSocketPath?: string;
   /** The browser port, when a separate control process listens on it. */
   controlPort?: number;
-  streams: () => readonly StreamRow[];
   /** The perpetual collector's status while it runs; null when there is none or it is switched off. */
   perpetual?: () => PerpetualStatusView | null;
   /** Queues a message durably and returns its outbox id (null: only logged); throws when it could not (health-watch then tries again on a later tick). */
@@ -150,7 +145,7 @@ async function probeControlPort(port: number): Promise<void> {
   await response.body?.cancel();
 }
 
-export function createHealthWatch({ marketSocketPath, dexSocketPath, controlPort, streams, perpetual, notify, history, now = Date.now, log = line => process.stderr.write(`${line}\n`), probeMarket = marketHealth, probeDex = socket => dexStatus(socket), probeControl = probeControlPort }: HealthWatchOptions) {
+export function createHealthWatch({ marketSocketPath, dexSocketPath, controlPort, perpetual, notify, history, now = Date.now, log = line => process.stderr.write(`${line}\n`), probeMarket = marketHealth, probeDex = socket => dexStatus(socket), probeControl = probeControlPort }: HealthWatchOptions) {
   const incidents = createIncidents({ notify, now, log, ...(history ? { recorder: history } : {}) });
   /** A market restart seen but not yet queued (retried on the next tick). */
   let restartPending: boolean | 'failing' = false;
@@ -228,13 +223,6 @@ export function createHealthWatch({ marketSocketPath, dexSocketPath, controlPort
     incidents.observe('control', '页面控制面不可用', `控制面进程（trading-platform-control，端口 ${controlPort}）`, control.ok ? null : `无法连接：${control.error}；页面打不开，交易执行不受影响（探测经控制面转回本服务，本服务长时间繁忙时也会如此）`, { afterMs: PROCESS_DOWN_AFTER_MS, repeatMs: HEALTH_REPEAT_MS });
   }
 
-  function checkStreams(): void {
-    for (const row of streams()) {
-      incidents.observe(`stream:${row.account}`, 'ASTER 用户推送断开', `账户 ${row.account}`, row.connected ? null : `${row.lastError ? clip(row.lastError, 120) : '尚未连上'}；ADL 改由历史扫描发现，延迟变大`,
-        { afterMs: STREAM_DOWN_AFTER_MS, repeatMs: HEALTH_REPEAT_MS, starting: !row.connected && row.since === null && row.lastError === null });
-    }
-  }
-
   function checkFeeds(): void {
     const view = perpetual?.() ?? null;
     if (!view?.running) { incidents.forget('feed:'); return; }
@@ -250,7 +238,6 @@ export function createHealthWatch({ marketSocketPath, dexSocketPath, controlPort
   return {
     async tick(): Promise<void> {
       await Promise.all([checkMarket(), checkDex(), checkControl()]);
-      checkStreams();
       checkFeeds();
       incidents.flush();
     },
@@ -273,12 +260,6 @@ export function createHealthWatch({ marketSocketPath, dexSocketPath, controlPort
       processLine('dex', 'DEX 价差服务', dex);
       appendProcess(dex);
       processLine('control', '页面控制面', control);
-      const rows = streams();
-      if (rows.length) {
-        const down = rows.filter(row => !row.connected);
-        list.push({ id: 'streams', label: 'ASTER 用户推送', state: down.length ? 'down' : 'ok',
-          detail: down.length ? `${rows.length - down.length}/${rows.length} 已连接；断开：${down.map(row => row.account).join('、')}` : `${rows.length} 个账户均已连接` });
-      }
       const view = perpetual?.() ?? null;
       if (view?.running) {
         const active = view.venues.filter(venue => venue.status !== 'disabled'), live = active.filter(venue => venue.status === 'live');

@@ -446,11 +446,11 @@ test('采集循环：Binance 已返回、其余腿在途时停服，报价和 K 
   assert.equal(restored.quote()!.fetchedAt, iso(env.clock));
 });
 
-test('服务配置：monitor 段的默认股数与校验；只配 monitor 时 pairs 可以省略', async () => {
+test('服务配置：monitor 段的默认股数与校验；只配 monitor 即可启动', async () => {
   assert.deepEqual(MODULE_KEYS, ['oil', 'options', 'monitor', 'asset', 'asterWick', 'mev']);
   const secretsFile = '/etc/tp/secrets.json';
   const config = parseServiceConfig({ secretsFile, monitor: { anthropic: {} } });
-  assert.deepEqual(config.pairs, []);
+  assert.equal(config.retiredPairs, undefined);
   assert.equal(config.oil, undefined);
   assert.deepEqual(config.monitor, { anthropic: { shares: { outstanding: 13.116, diluted: 17.68 } } });
   assert.equal(monitorSummary(config.monitor), '，行情监控 Anthropic 价差（流通股 13.116 十亿、完全稀释 17.68 十亿股）');
@@ -459,7 +459,7 @@ test('服务配置：monitor 段的默认股数与校验；只配 monitor 时 pa
     assert.deepEqual(parseServiceConfig({ secretsFile, monitor: { anthropic: { shares } } }).monitor!.anthropic!.shares, shares);
   }
   const paired = parseServiceConfig({ secretsFile, pairs: [{ id: 'p1', main: 'main', long: 'a', short: 'b' }], monitor: { anthropic: {} } });
-  assert.deepEqual(paired.pairs.map(pair => pair.id), ['p1']);
+  assert.deepEqual([paired.monitor, paired.retiredPairs], [config.monitor, { count: 1, accounts: ['main', 'a', 'b'] }], '已下线的 pairs 被忽略，不影响 monitor');
   for (const shares of [{ outstanding: 0.9, diluted: 16.7 }, { outstanding: 14, diluted: 13 }, { outstanding: 12.7, diluted: 100.1 }, { outstanding: '12.7', diluted: 16.7 }, { outstanding: 12.7 }, { outstanding: 12.7, diluted: 16.7, total: 20 }, null]) {
     assert.throws(() => parseServiceConfig({ secretsFile, monitor: { anthropic: { shares } } }), /monitor\.anthropic\.shares/, JSON.stringify(shares));
   }
@@ -467,13 +467,13 @@ test('服务配置：monitor 段的默认股数与校验；只配 monitor 时 pa
   assert.throws(() => parseServiceConfig({ secretsFile, monitor: null }), /monitor 无效/);
   assert.throws(() => parseServiceConfig({ secretsFile, monitor: { anthropic: {}, aero: {} } }), /monitor 无效/);
   assert.throws(() => parseServiceConfig({ secretsFile, monitor: { anthropic: { refreshMs: 1000 } } }), /monitor\.anthropic 无效/);
-  assert.throws(() => parseServiceConfig({ secretsFile }), '没有任何模块时仍须写 pairs');
+  assert.equal(parseServiceConfig({ secretsFile }).monitor, undefined, '没有任何模块的配置也能启动');
 
   const { planImport } = await import('../src/service/import-workbench.ts');
   const existing = { config: { secretsFile: '/x/secrets.json', monitor: { anthropic: { shares: { outstanding: 13, diluted: 17 } } } }, secrets: { accounts: {} } };
-  const plan = planImport({ pairs: [], accounts: [], env: {} }, existing, { secretsFile: '/x/secrets.json' });
-  assert.deepEqual(plan.config.monitor, existing.config.monitor, '导入工作台配对时 monitor 段原样保留');
-  assert.deepEqual(plan.config.pairs, []);
+  const plan = planImport(existing, { secretsFile: '/x/secrets.json' });
+  assert.deepEqual(plan.config.monitor, existing.config.monitor, '导入工作台时 monitor 段原样保留');
+  assert.equal(plan.config.pairs, undefined, '导入不再写 pairs');
 });
 
 test('HTTP：行情监控三个接口未登录 401、未配置 404、尚无数据 503、days 不合法 400，取到数据后按窗口返回', async () => {
@@ -612,7 +612,7 @@ test('服务进程：monitor.sqlite 打不开时服务照常启动，行情监�
       assert.ok(status.monitor.error);
       assert.equal(status.monitor.anthropic, null);
     } finally { await run.shutdown(); await run.done; rmSync(join(data, 'access-url'), { force: true }); }
-    run = await start({ secretsFile: '/etc/tp/secrets.json', pairs: [] });
+    run = await start({ secretsFile: '/etc/tp/secrets.json' });
     try {
       const get = await login(data, port);
       assert.deepEqual([(await get('/api/monitor/state')).status, (await get('/api/monitor/anthropic/candles')).status], [404, 404]);

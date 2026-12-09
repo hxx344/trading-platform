@@ -25,8 +25,8 @@ writeFileSync(configPath, JSON.stringify({ secretsFile: secretsPath, pairs: [] }
 writeFileSync(secretsPath, JSON.stringify({ feishu: { webhook: 'fixture-not-a-real-webhook' } }));
 writeFileSync(liveKeysFile, JSON.stringify({ entropy_scalp: { address: 'fixture-address', privateKey: 'fixture-private-key', master: 'fixture-master' } }));
 const store = openStore(join(dir, 'executor.sqlite'));
-const { binance, bybit, aster, asterTrading } = createSimulatedVenues(Date.now);
-const executor = createExecutor({ store, connectors: [binance, bybit], transfers: aster, adl: asterTrading, positions: asterTrading });
+const { binance, bybit } = createSimulatedVenues(Date.now);
+const executor = createExecutor({ store, connectors: [binance, bybit] });
 if (!executor.acquire()) throw new Error('写入租约被占用');
 const update: UpdateView = {
   current: { version: 'v0.202.0', commit: null, packaged: false },

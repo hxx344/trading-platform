@@ -142,26 +142,15 @@ test('存储封锁时只允许有范围的减险操作，确认期间目标变�
   assert.equal(f.posts.length, 1);
 });
 
-test('GTX 未决编号保留，新预览必须不同、当前目标经重新核对并确认', async t => {
-  const f = fixture(t), confirmed = [];
-  const open = (id, current = true) => submitDomainTrade('aster-gtx', 'start', f.send, {
-    accepts: reply => reply?.task === 'started',
-    preview: { id, current: async () => current, confirm: async old => { confirmed.push(old); return true; } },
-  });
-  await assert.rejects(open('expired'), /仍在核对原请求/);
-  const old = f.posts[0].requestId;
-  await assert.rejects(open('expired'), /仍在核对原请求/);
-  f.setStatusCode(503);
-  await assert.rejects(open('fresh'), /仍在核对原请求/);
-  f.setStatusCode(200);
-  await assert.rejects(open('changed', false), /配对状态已变化/);
-  assert.deepEqual(confirmed, [undefined]);
-  f.setReply(() => Response.json({ task: 'started' }));
-  assert.deepEqual(await open('fresh'), { state: 'submitted', value: { task: 'started' } });
-  assert.deepEqual(confirmed, [undefined, old]);
-  assert.equal(f.posts.length, 2);
-  assert.notEqual(f.posts[1].requestId, old);
-  assert.equal(f.pending('aster-gtx')[0].requestId, old);
-  await assert.rejects(open('expired'), new RegExp(old));
-  assert.equal(f.posts.length, 2);
+test('已下线的 aster-gtx 域留在会话存储里的原号不读、不挡同页其他域的新请求', async t => {
+  const f = fixture(t);
+  const stale = crypto.randomUUID();
+  sessionStorage.setItem(`tp:pending-trade:v1:${location.pathname}:aster-gtx`, JSON.stringify([{ operation: 'start', requestId: stale, previewId: 'p' }]));
+  f.setReply(() => Response.json({ state: 'running' }));
+  assert.deepEqual(await submitDomainTrade('aster-wick', 'start', f.send, { accepts: reply => reply?.state === 'running' }),
+    { state: 'submitted', value: { state: 'running' } });
+  assert.equal(f.posts.length, 1);
+  assert.notEqual(f.posts[0].requestId, stale);
+  assert.deepEqual(f.reads, []);
+  assert.deepEqual(f.pending('aster-wick'), []);
 });

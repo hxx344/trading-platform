@@ -140,7 +140,7 @@ test('期权启动：Bybit 不通 → 只停期权，ASTER 照常；接口 503�
       await until(() => outbox(data).some(text => text.startsWith('【期权已启动】')), '恢复通知');
       const texts = outbox(data);
       assert.equal(texts.filter(text => text.startsWith('【期权未启动】')).length, 1, `同一原因只提醒一次：${JSON.stringify(texts)}`);
-      assert.match(texts.find(text => text.startsWith('【期权未启动】'))!, /ASTER 划转与 ADL 等其他模块照常运行/);
+      assert.match(texts.find(text => text.startsWith('【期权未启动】'))!, /；其他模块照常运行，/);
       assert.equal(await lockFree(uid), false, '启动后持有账户锁');
       assert.ok(!texts.join('\n').includes(OPTIONS_KEY.apiKey) && !texts.join('\n').includes(OPTIONS_KEY.apiSecret));
       await asterRuns(call);

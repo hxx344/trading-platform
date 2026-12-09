@@ -1,6 +1,7 @@
 // The workbench import panel's choices turned into the page's request (POST /api/import) and the question asked before
 // it is sent. Kept free of the DOM so the server-side tests import it. The item shapes are those of
-// src/service/import-modules.ts, restated here because the page does not build against node modules.
+// src/service/import-modules.ts, restated here because the page does not build against node modules. The workbench's
+// ASTER pairs are no longer imported (docs/pair-removal.md): the request carries no `pairs`.
 
 /** The market monitor in the helper's answer. */
 export interface MonitorItem { status: 'added' | 'skipped'; enabled: boolean; shares: { outstanding: number; diluted: number }; markets?: string[]; workbench: boolean; detail: string }
@@ -24,7 +25,6 @@ export interface AssetItem {
 
 /** What is ticked in the panel, already narrowed to what the preview said can come over. */
 export interface ImportChoices {
-  pairs: string[];
   /** The oil accounts that come over, as "Binance ***1234". */
   oil: string[];
   /** The options account, as "Bybit ***1234", or null. */
@@ -40,7 +40,7 @@ export interface ImportChoices {
   /** The workbench user whose ledger comes over, or null. */
   assetOwner: string | null;
 }
-export type ImportBody = { action: 'import'; pairs: string[]; oil?: true; options?: true; monitor?: true; monitorAlerts?: true; monitorVariational?: true; monitorSettings?: true; monitorPaper?: true; asset?: true; assetOwner?: string };
+export type ImportBody = { action: 'import'; oil?: true; options?: true; monitor?: true; monitorAlerts?: true; monitorVariational?: true; monitorSettings?: true; monitorPaper?: true; asset?: true; assetOwner?: string };
 
 export const monitorAvailable = (item: MonitorItem | null | undefined): boolean => item?.status === 'added';
 /**
@@ -64,11 +64,11 @@ export function defaultAssetOwner(item: AssetItem | null | undefined): string | 
 
 /** The request for what is ticked; null when nothing is. */
 export function importBody(choices: ImportChoices): ImportBody | null {
-  const { pairs, oil, options, monitor, monitorAlerts, monitorVariational, assetOwner } = choices, monitorPaper = choices.monitorPaper ?? null;
-  if (!pairs.length && !oil.length && options === null && !monitor && monitorAlerts === null && monitorVariational === null && monitorPaper === null && !choices.monitorSettings && assetOwner === null) return null;
+  const { oil, options, monitor, monitorAlerts, monitorVariational, assetOwner } = choices, monitorPaper = choices.monitorPaper ?? null;
+  if (!oil.length && options === null && !monitor && monitorAlerts === null && monitorVariational === null && monitorPaper === null && !choices.monitorSettings && assetOwner === null) return null;
   // The service takes the alerts, the token and the paper records only beside `monitor` (an enabled monitor is kept as it is).
   return {
-    action: 'import', pairs, ...(oil.length ? { oil: true as const } : {}), ...(options !== null ? { options: true as const } : {}),
+    action: 'import', ...(oil.length ? { oil: true as const } : {}), ...(options !== null ? { options: true as const } : {}),
     ...(monitor || monitorAlerts !== null || monitorVariational !== null || monitorPaper !== null || choices.monitorSettings ? { monitor: true as const } : {}), ...(monitorAlerts !== null ? { monitorAlerts: true as const } : {}),
     ...(choices.monitorSettings ? { monitorSettings: true as const } : {}), ...(monitorVariational !== null ? { monitorVariational: true as const } : {}), ...(monitorPaper !== null ? { monitorPaper: true as const } : {}), ...(assetOwner !== null ? { asset: true as const, assetOwner } : {}),
   };
@@ -80,13 +80,13 @@ export function importBody(choices: ImportChoices): ImportBody | null {
  * token (the running monitor takes it on its next read), nor for the paper records (merged on the monitor's next check).
  */
 export function restarts(choices: ImportChoices, assetEnabled: boolean): boolean {
-  return choices.pairs.length > 0 || choices.oil.length > 0 || choices.options !== null || choices.monitor || (choices.monitorAlerts?.robotChanges ?? false)
+  return choices.oil.length > 0 || choices.options !== null || choices.monitor || (choices.monitorAlerts?.robotChanges ?? false)
     || (choices.assetOwner !== null && !assetEnabled);
 }
 
 /** The question asked before the request is sent. */
 export function confirmText(choices: ImportChoices, assetEnabled: boolean): string {
-  const { pairs, oil, options, monitor, monitorAlerts, monitorVariational, assetOwner } = choices;
+  const { oil, options, monitor, monitorAlerts, monitorVariational, assetOwner } = choices;
   const token = monitorVariational !== null ? `工作台的 Var token 写入本服务${monitorVariational.replaces ? '，替换现有的' : ''}，行情监控下一次读取即用它。` : '';
   const monitorPaper = choices.monitorPaper ?? null;
   const records = monitorPaper !== null ? `工作台的 ${monitorPaper.added} 条持仓记录写入待载入文件，${restarts(choices, assetEnabled) ? '服务启动时载入' : '行情监控下一次检查时载入（合约价差采集关闭时在下次开启时）'}，本服务已有的记录保留。` : '';
@@ -99,13 +99,13 @@ export function confirmText(choices: ImportChoices, assetEnabled: boolean): stri
     const what = [again ? `重新导入${again}` : '', plain ? `${again ? '并' : ''}导入 ${plain}` : ''].filter(Boolean).join('，');
     return `${what}？${assetOwner !== null ? '整体替换本服务现有的资产账本；' : ''}${tiers}${token}${records}配置不变，不重启服务。`;
   }
-  const what = [pairs.length ? pairs.join('、') : '', oil.length ? `原油执行账户（${oil.join('、')}）` : '', options !== null ? `期权账户（${options}）` : '',
+  const what = [oil.length ? `原油执行账户（${oil.join('、')}）` : '', options !== null ? `期权账户（${options}）` : '',
     monitor ? '行情监控' : '', monitorAlerts !== null ? `行情告警${monitorAlerts.robot ? '与机器人' : ''}` : '', monitorVariational !== null ? 'Var token' : '', monitorPaper !== null ? '持仓记录' : '', choices.monitorSettings ? '合约价差机会提醒设置' : '',
     assetOwner !== null ? `资产账本（用户 ${assetOwner}）` : ''].filter(Boolean).join(' 与 ');
-  const after = [pairs.length ? '导入的配对登记为停用。' : '', oil.length ? '原油执行账户导入后即可在「原油」页面实盘下单，下单不设名义金额上限。' : '',
+  const after = [oil.length ? '原油执行账户导入后即可在「原油」页面实盘下单，下单不设名义金额上限。' : '',
     options !== null ? '期权账户导入后即可在「期权」页面实盘手动开平仓，工作台期权模块此后不能再用这个账户下期权单。' : '',
     monitor ? '行情监控启用后服务器读取 Binance、Hyperliquid、Lighter RH 的公开行情（不需要密钥），股数取默认值。' : '',
-    tiers, token, records, monitorAlerts?.robotChanges ? '行情告警改发工作台行情监控的机器人（secrets.json 的 feishuMonitor），ASTER 告警仍发 feishu。' : '',
+    tiers, token, records, monitorAlerts?.robotChanges ? '行情告警改发工作台行情监控的机器人（secrets.json 的 feishuMonitor），其他告警仍发 feishu。' : '',
     assetOwner !== null ? (assetEnabled ? '资产账本整体替换为该用户的最新账本。' : '资产账本先写入，再启用「资产」页面（只读）；配置检查或重启失败时配置恢复，已写入的账本保留。') : ''].join('');
-  return `导入 ${what} 并重启本服务？重启约半分钟，期间已启用配对的划转与 ADL 暂停。${after}`;
+  return `导入 ${what} 并重启本服务？重启约半分钟，期间本服务暂时不可用。${after}`;
 }

@@ -5,6 +5,7 @@
 // file, whether files exist in its data directory, the DEX credential file's field names when readable, and the DEX scalp
 // view. Business state that only a module's SQLite or the chain holds stays unknown, with the page or command that settles it.
 import type { RollbackSource, RollbackVerdict } from './rollback-preview-types.ts';
+import { MODULE_KEYS } from './module-config.ts';
 
 /** Only field names and existence: the preview never holds a credential value. */
 export interface RollbackFacts {
@@ -12,6 +13,8 @@ export interface RollbackFacts {
   config: Record<string, unknown> | null;
   /** Top-level key names of the secrets file; null when it could not be read. */
   secretKeys: readonly string[] | null;
+  /** Account names under the secrets file's `accounts` (names only); null or omitted when they could not be read. */
+  secretAccounts?: readonly string[] | null;
   /** Whether each file in ROLLBACK_DATA_FILES exists in the executor data directory; null when the directory could not be read. */
   dataFiles: Readonly<Record<string, boolean>> | null;
   /** The DEX live-keys.json: absent, or which fields its entropy_scalp entry has; null when not readable from here. */
@@ -56,11 +59,16 @@ export interface RollbackRule {
  */
 export const ROLLBACK_RULES_REVIEWED_THROUGH = 'v0.210.0';
 /** The newest tag in ROLLBACK_KNOWN_RELEASES; independent of the rule review above. */
-export const ROLLBACK_KNOWN_RELEASES_THROUGH = 'v0.210.0';
+export const ROLLBACK_KNOWN_RELEASES_THROUGH = 'v0.242.0';
+/**
+ * The first release without the ASTER pairs (docs/pair-removal.md). At release, check that this is the version the
+ * removal actually ships in (and that ROLLBACK_KNOWN_RELEASES ends with it); if main moved on first, update both.
+ */
+export const PAIRS_RETIRED_IN = 'v0.242.0';
 /** Rolling back before this goes by docs/plan.md 第 7 节, outside the table. */
 export const ROLLBACK_EARLIEST_TARGET = 'v0.3.0';
 /** Published release tags up to ROLLBACK_KNOWN_RELEASES_THROUGH; a target not in this list is not supported. */
-export const ROLLBACK_KNOWN_RELEASES: readonly string[] = ('v0.1.0,v0.2.0,v0.2.1,v0.3.0,v0.4.0,v0.4.1,v0.4.2,v0.4.3,v0.4.4,v0.5.0,v0.6.0,v0.7.0,v0.8.0,v0.8.1,v0.9.0,v0.10.0,v0.10.1,v0.11.0,v0.12.0,v0.13.0,v0.14.0,v0.15.0,v0.16.0,v0.17.0,v0.18.0,v0.19.0,v0.20.0,v0.21.0,v0.22.0,v0.23.0,v0.24.0,v0.25.0,v0.26.0,v0.27.0,v0.28.0,v0.29.0,v0.29.1,v0.29.2,v0.30.0,v0.31.0,v0.32.0,v0.33.0,v0.34.0,v0.35.0,v0.36.0,v0.37.0,v0.38.0,v0.39.0,v0.40.0,v0.41.0,v0.42.0,v0.43.0,v0.44.0,v0.45.0,v0.46.0,v0.47.0,v0.47.1,v0.48.0,v0.48.1,v0.49.0,v0.49.1,v0.49.2,v0.50.0,v0.51.0,v0.52.0,v0.52.1,v0.53.0,v0.54.0,v0.55.0,v0.56.0,v0.57.0,v0.58.0,v0.59.0,v0.60.0,v0.61.0,v0.62.0,v0.62.1,v0.63.0,v0.64.0,v0.64.1,v0.65.0,v0.66.0,v0.67.0,v0.67.1,v0.68.0,v0.68.1,v0.69.0,v0.69.1,v0.70.0,v0.70.1,v0.70.2,v0.71.0,v0.72.0,v0.72.1,v0.73.0,v0.74.0,v0.75.0,v0.76.0,v0.77.0,v0.78.0,v0.79.0,v0.79.1,v0.80.0,v0.80.1,v0.80.2,v0.80.3,v0.81.0,v0.82.0,v0.82.1,v0.82.2,v0.83.0,v0.84.0,v0.85.0,v0.86.0,v0.87.0,v0.88.0,v0.89.0,v0.90.0,v0.90.1,v0.91.0,v0.92.0,v0.92.1,v0.93.0,v0.94.0,v0.95.0,v0.96.0,v0.97.0,v0.98.0,v0.99.0,v0.100.0,v0.100.1,v0.101.0,v0.101.1,v0.101.2,v0.102.0,v0.103.0,v0.104.0,v0.105.0,v0.105.1,v0.106.0,v0.106.1,v0.106.2,v0.107.0,v0.108.0,v0.108.1,v0.109.0,v0.110.0,v0.110.1,v0.111.0,v0.111.1,v0.111.2,v0.112.0,v0.112.1,v0.112.2,v0.113.0,v0.114.0,v0.115.0,v0.116.0,v0.116.1,v0.117.0,v0.118.0,v0.119.0,v0.120.0,v0.121.0,v0.122.0,v0.123.0,v0.124.0,v0.125.0,v0.126.0,v0.126.1,v0.126.2,v0.127.0,v0.127.1,v0.128.0,v0.129.0,v0.130.0,v0.131.0,v0.132.0,v0.133.0,v0.134.0,v0.134.1,v0.135.0,v0.135.1,v0.136.0,v0.137.0,v0.137.1,v0.138.0,v0.139.0,v0.139.1,v0.140.0,v0.141.0,v0.142.0,v0.143.0,v0.144.0,v0.144.1,v0.145.0,v0.146.0,v0.147.0,v0.148.0,v0.149.0,v0.149.1,v0.150.0,v0.151.0,v0.151.1,v0.151.2,v0.152.0,v0.152.1,v0.153.0,v0.154.0,v0.154.1,v0.155.0,v0.156.0,v0.157.0,v0.158.0,v0.158.1,v0.158.2,v0.158.3,v0.159.0,v0.159.1,v0.159.2,v0.160.0,v0.160.1,v0.160.2,v0.161.0,v0.161.1,v0.161.2,v0.161.3,v0.161.4,v0.162.0,v0.162.1,v0.163.0,v0.163.1,v0.164.0,v0.165.0,v0.166.0,v0.166.1,v0.166.2,v0.167.0,v0.167.1,v0.168.0,v0.169.0,v0.169.1,v0.170.0,v0.171.0,v0.171.1,v0.172.0,v0.172.1,v0.173.0,v0.174.0,v0.175.0,v0.176.0,v0.177.0,v0.178.0,v0.179.0,v0.180.0,v0.181.0,v0.182.0,v0.183.0,v0.183.1,v0.184.0,v0.184.1,v0.185.0,v0.185.1,v0.186.0,v0.186.1,v0.186.2,v0.186.3,v0.187.0,v0.188.0,v0.189.0,v0.190.0,v0.191.0,v0.192.0,v0.192.1,v0.193.0,v0.194.0,v0.194.1,v0.195.0,v0.196.0,v0.196.1,v0.196.2,v0.196.3,v0.197.0,v0.197.1,v0.198.0,v0.198.1,v0.199.0,v0.199.1,v0.200.0,v0.201.0,v0.201.1,v0.202.0,v0.203.0,v0.203.1,v0.204.0,v0.205.0,v0.206.0,v0.206.1,v0.207.0,v0.208.0,v0.209.0,v0.209.1,v0.209.2,v0.210.0').split(',');
+export const ROLLBACK_KNOWN_RELEASES: readonly string[] = ('v0.1.0,v0.2.0,v0.2.1,v0.3.0,v0.4.0,v0.4.1,v0.4.2,v0.4.3,v0.4.4,v0.5.0,v0.6.0,v0.7.0,v0.8.0,v0.8.1,v0.9.0,v0.10.0,v0.10.1,v0.11.0,v0.12.0,v0.13.0,v0.14.0,v0.15.0,v0.16.0,v0.17.0,v0.18.0,v0.19.0,v0.20.0,v0.21.0,v0.22.0,v0.23.0,v0.24.0,v0.25.0,v0.26.0,v0.27.0,v0.28.0,v0.29.0,v0.29.1,v0.29.2,v0.30.0,v0.31.0,v0.32.0,v0.33.0,v0.34.0,v0.35.0,v0.36.0,v0.37.0,v0.38.0,v0.39.0,v0.40.0,v0.41.0,v0.42.0,v0.43.0,v0.44.0,v0.45.0,v0.46.0,v0.47.0,v0.47.1,v0.48.0,v0.48.1,v0.49.0,v0.49.1,v0.49.2,v0.50.0,v0.51.0,v0.52.0,v0.52.1,v0.53.0,v0.54.0,v0.55.0,v0.56.0,v0.57.0,v0.58.0,v0.59.0,v0.60.0,v0.61.0,v0.62.0,v0.62.1,v0.63.0,v0.64.0,v0.64.1,v0.65.0,v0.66.0,v0.67.0,v0.67.1,v0.68.0,v0.68.1,v0.69.0,v0.69.1,v0.70.0,v0.70.1,v0.70.2,v0.71.0,v0.72.0,v0.72.1,v0.73.0,v0.74.0,v0.75.0,v0.76.0,v0.77.0,v0.78.0,v0.79.0,v0.79.1,v0.80.0,v0.80.1,v0.80.2,v0.80.3,v0.81.0,v0.82.0,v0.82.1,v0.82.2,v0.83.0,v0.84.0,v0.85.0,v0.86.0,v0.87.0,v0.88.0,v0.89.0,v0.90.0,v0.90.1,v0.91.0,v0.92.0,v0.92.1,v0.93.0,v0.94.0,v0.95.0,v0.96.0,v0.97.0,v0.98.0,v0.99.0,v0.100.0,v0.100.1,v0.101.0,v0.101.1,v0.101.2,v0.102.0,v0.103.0,v0.104.0,v0.105.0,v0.105.1,v0.106.0,v0.106.1,v0.106.2,v0.107.0,v0.108.0,v0.108.1,v0.109.0,v0.110.0,v0.110.1,v0.111.0,v0.111.1,v0.111.2,v0.112.0,v0.112.1,v0.112.2,v0.113.0,v0.114.0,v0.115.0,v0.116.0,v0.116.1,v0.117.0,v0.118.0,v0.119.0,v0.120.0,v0.121.0,v0.122.0,v0.123.0,v0.124.0,v0.125.0,v0.126.0,v0.126.1,v0.126.2,v0.127.0,v0.127.1,v0.128.0,v0.129.0,v0.130.0,v0.131.0,v0.132.0,v0.133.0,v0.134.0,v0.134.1,v0.135.0,v0.135.1,v0.136.0,v0.137.0,v0.137.1,v0.138.0,v0.139.0,v0.139.1,v0.140.0,v0.141.0,v0.142.0,v0.143.0,v0.144.0,v0.144.1,v0.145.0,v0.146.0,v0.147.0,v0.148.0,v0.149.0,v0.149.1,v0.150.0,v0.151.0,v0.151.1,v0.151.2,v0.152.0,v0.152.1,v0.153.0,v0.154.0,v0.154.1,v0.155.0,v0.156.0,v0.157.0,v0.158.0,v0.158.1,v0.158.2,v0.158.3,v0.159.0,v0.159.1,v0.159.2,v0.160.0,v0.160.1,v0.160.2,v0.161.0,v0.161.1,v0.161.2,v0.161.3,v0.161.4,v0.162.0,v0.162.1,v0.163.0,v0.163.1,v0.164.0,v0.165.0,v0.166.0,v0.166.1,v0.166.2,v0.167.0,v0.167.1,v0.168.0,v0.169.0,v0.169.1,v0.170.0,v0.171.0,v0.171.1,v0.172.0,v0.172.1,v0.173.0,v0.174.0,v0.175.0,v0.176.0,v0.177.0,v0.178.0,v0.179.0,v0.180.0,v0.181.0,v0.182.0,v0.183.0,v0.183.1,v0.184.0,v0.184.1,v0.185.0,v0.185.1,v0.186.0,v0.186.1,v0.186.2,v0.186.3,v0.187.0,v0.188.0,v0.189.0,v0.190.0,v0.191.0,v0.192.0,v0.192.1,v0.193.0,v0.194.0,v0.194.1,v0.195.0,v0.196.0,v0.196.1,v0.196.2,v0.196.3,v0.197.0,v0.197.1,v0.198.0,v0.198.1,v0.199.0,v0.199.1,v0.200.0,v0.201.0,v0.201.1,v0.202.0,v0.203.0,v0.203.1,v0.204.0,v0.205.0,v0.206.0,v0.206.1,v0.207.0,v0.208.0,v0.209.0,v0.209.1,v0.209.2,v0.210.0,v0.211.0,v0.211.1,v0.212.0,v0.212.1,v0.213.0,v0.214.0,v0.215.0,v0.216.0,v0.217.0,v0.218.0,v0.219.0,v0.219.1,v0.219.2,v0.219.3,v0.219.4,v0.219.5,v0.219.6,v0.220.0,v0.221.0,v0.222.0,v0.223.0,v0.223.1,v0.224.0,v0.224.1,v0.224.2,v0.225.0,v0.225.1,v0.226.0,v0.227.0,v0.227.1,v0.227.2,v0.228.0,v0.229.0,v0.229.1,v0.230.0,v0.230.1,v0.231.0,v0.232.0,v0.233.0,v0.234.0,v0.234.1,v0.235.0,v0.236.0,v0.236.1,v0.237.0,v0.238.0,v0.239.0,v0.240.0,v0.241.0,v0.242.0').split(',');
 
 /**
  * The first release whose top-level config.json check (exactKeys in src/service/config.ts) accepts each key, from
@@ -206,7 +214,58 @@ function readTokenFile(facts: RollbackFacts): RollbackCheck {
   return has ? { holds: true, evidence: ['数据目录有 read-token.json'] } : { holds: false, evidence: ['数据目录没有 read-token.json'] };
 }
 
+/** Account names echoed into the evidence: anything else is only counted. */
+const PLAIN_ACCOUNT = /^[A-Za-z][A-Za-z0-9_-]{0,39}$/;
+
+/**
+ * The retired ASTER pairs (docs/pair-removal.md): the release before the removal starts every pair of config.json and
+ * refuses to start when one of its main / long / short accounts is missing from the secrets file. Names only.
+ */
+function retiredPairAccounts(facts: RollbackFacts): RollbackCheck {
+  if (!facts.config) return { holds: null, evidence: ['读不到 config.json'] };
+  if (!Object.hasOwn(facts.config, 'pairs')) return { holds: false, evidence: ['config.json 没有 pairs'] };
+  const pairs = facts.config.pairs;
+  if (!Array.isArray(pairs)) return { holds: true, evidence: ['config.json 的 pairs 不是列表，旧版本不接受'] };
+  const names = new Set<string>();
+  let malformed = 0;
+  for (const pair of pairs) {
+    const roles = isRecord(pair) ? [pair.main, pair.long, pair.short] : [];
+    if (roles.length === 0 || !roles.every(name => typeof name === 'string' && name.length > 0)) { malformed += 1; continue; }
+    for (const name of roles as string[]) names.add(name);
+  }
+  if (malformed) return { holds: true, evidence: [`config.json 的 pairs 有 ${malformed} 项缺少 main / long / short，旧版本不接受`] };
+  if (names.size === 0) return { holds: false, evidence: ['config.json 的 pairs 为空'] };
+  const known = facts.secretAccounts;
+  if (!known) return { holds: null, evidence: [`读不到密钥文件的 accounts，无法确认 pairs 引用的 ${names.size} 个账户是否都在`] };
+  const missing = [...names].filter(name => !known.includes(name));
+  if (missing.length === 0) return { holds: false, evidence: [`pairs 引用的 ${names.size} 个账户都在密钥文件里`] };
+  const shown = missing.filter(name => PLAIN_ACCOUNT.test(name)), other = missing.length - shown.length;
+  const listed = [shown.length ? shown.join('、') : '', other ? `${other} 个非常规账户名` : ''].filter(Boolean).join('，另有 ');
+  return { holds: true, evidence: [`密钥文件缺少 pairs 引用的账户：${listed}`] };
+}
+
 export const ROLLBACK_RULES: readonly RollbackRule[] = [
+  {
+    id: 'retired-pairs-accounts', before: PAIRS_RETIRED_IN, verdict: 'blocking', title: '已下线配对引用的账户密钥',
+    detail: '下线前的版本按 config.json 的 pairs 启动配对，密钥文件缺少其中任一账户时拒绝启动',
+    steps: ['把 pairs 引用的账户（main / long / short）补回密钥文件的 accounts', '或从 config.json 删掉 pairs（同时没有任何模块时改为 "pairs": []）'],
+    unknownHint: '对照 config.json 的 pairs 与密钥文件 accounts 里的账户名',
+    when: retiredPairAccounts,
+    sources: [src('docs/pair-removal.md', '如果只删了 `secrets.json` 的配对账户、`pairs` 还在，旧版本启动会报“缺少账户”')],
+  },
+  {
+    id: 'retired-pairs-empty-config', before: PAIRS_RETIRED_IN, verdict: 'blocking', title: '没有模块时的 pairs',
+    detail: '下线前的版本在 config.json 没有任何模块时要求写 pairs，下线后首次安装的空配置不带它',
+    steps: ['在 config.json 加 "pairs": []'],
+    when: facts => {
+      if (!facts.config) return { holds: null, evidence: ['读不到 config.json'] };
+      if (Object.hasOwn(facts.config, 'pairs')) return { holds: false, evidence: ['config.json 有 pairs'] };
+      const modules = [...MODULE_KEYS, 'ondo'].filter(key => Object.hasOwn(facts.config!, key));
+      if (modules.length) return { holds: false, evidence: [`config.json 有模块 ${modules.join('、')}`] };
+      return { holds: true, evidence: ['config.json 既没有 pairs 也没有任何模块'] };
+    },
+    sources: [src('docs/pair-removal.md', '回退到下线前的版本、又没有任何模块时，旧版本会要求 `pairs`')],
+  },
   {
     id: 'mev-eth-v2', before: 'v0.209.0', verdict: 'blocking', title: '以太坊主网 MEV V2 与远端节点模式',
     detail: 'v0.208.0 及更早版本按 Base 主网读 MEV 配置且不认 mode: remote / controlToken，主网 mev.sqlite（chainId = 1）也不兼容旧版 Base 引擎',
@@ -605,19 +664,6 @@ export const ROLLBACK_RULES: readonly RollbackRule[] = [
     unknownHint: '在「DEX 价差 → 实盘准备 / 下单测速」查看未决订单、待核对测速单与持仓',
     when: dexBusinessState('未决订单与自编号高水位'),
     sources: [src('docs/dexspread.md', '退回 v0.134.0 前先关闭实盘和测速')],
-  },
-  {
-    id: 'aster-auto-transfer', before: 'v0.134.1', verdict: 'manual', title: 'ASTER 自动划转签名队列',
-    detail: '划转按评估开始时的账户与开关规划；回退前须让在途开关操作结束、签名队列排空',
-    steps: ['停用自动划转', '等待在途开关操作结束、签名队列排空'],
-    unknownHint: '在「设置」与配对页查看自动划转开关与在途操作',
-    when: facts => {
-      if (!facts.config) return { holds: null, evidence: ['读不到 config.json'] };
-      const pairs = facts.config.pairs;
-      if (!Array.isArray(pairs) || pairs.length === 0) return { holds: false, evidence: ['config.json 没有 ASTER 配对'] };
-      return { holds: null, evidence: [`config.json 有 ${pairs.length} 个配对；自动划转开关与签名队列只在执行库里，预览不读`] };
-    },
-    sources: [src('docs/executor.md', '回退到 v0.134.0 前先停用自动划转')],
   },
   {
     id: 'options-schedule-stop', before: 'v0.134.1', verdict: 'manual', title: '期权定时开仓与询价',
@@ -1061,19 +1107,6 @@ export const ROLLBACK_RULES: readonly RollbackRule[] = [
     steps: ['在原油页确认没有未结束的原油任务', '从 config.json 删掉 oil、从密钥文件删掉 binance / bybit'],
     when: facts => anyKey(facts, [['oil']], ['binance', 'bybit']),
     sources: [readme('v0.8.0'), src('docs/oil.md', '4 切换与回退')],
-  },
-  {
-    id: 'transfer-settings', before: 'v0.7.0', verdict: 'manual', title: '页面改过的划转参数',
-    detail: '旧版本每次启动都用 config.json 的 transfer 覆盖页面改过的参数',
-    steps: ['把页面「设置」里改过的划转参数抄回 config.json 的 transfer'],
-    unknownHint: '在「设置」页对照 config.json 的 transfer',
-    when: facts => {
-      if (!facts.config) return { holds: null, evidence: ['读不到 config.json'] };
-      const pairs = facts.config.pairs;
-      if (!Array.isArray(pairs) || pairs.length === 0) return { holds: false, evidence: ['config.json 没有配对'] };
-      return { holds: null, evidence: [`config.json 有 ${pairs.length} 个配对；页面改过的参数在执行库里，预览不读`] };
-    },
-    sources: [readme('v0.7.0'), src('docs/frontend.md', '回退前把页面上的值抄回 `config.json`')],
   },
   {
     id: 'host', before: 'v0.4.0', verdict: 'blocking', title: '监听地址 host',

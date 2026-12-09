@@ -3,9 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { SIM_TRANSFER_PAIR } from '../../src/simulation.ts';
 import { createReadTokens } from '../../src/read-token.ts';
-import { asterPageState } from '../../src/service/aster-page.ts';
 import { newsHttp } from '../../src/service/news.ts';
 import { registerModuleHttp } from '../../src/module-routes.ts';
 import { loadWebApp } from '../../src/web-assets.ts';
@@ -25,6 +23,29 @@ export function buildInfo(browser) {
     bundleSha256: digest.digest('hex'), node: process.version, browser: browser.version(), network, viewport: '1280x800' };
 }
 
+/**
+ * The default page (运行状态, #/status, since the ASTER pairs were retired, docs/pair-removal.md) reads /api/status and the
+ * dependency timeline. A fixed answer for each, with rows (`nonempty`) or without, so the first screen always has
+ * content to time: the fixture server has no service status of its own.
+ */
+export function homeViews(dataset, now = Date.UTC(2026, 10, 13, 8, 15)) {
+  const rows = dataset === 'nonempty';
+  const loops = rows ? [{ name: '两腿任务', lastOkAt: now - 2_000, failures: 0, lastError: null, lastErrorAt: null }] : [];
+  const status = {
+    health: { startedAt: now - 3_600_000, now, generation: 1, retired: false, schemaVersion: 4, walBytes: 0, walLimitBytes: 64 * 2 ** 20,
+      writes: { transactions: rows ? 12 : 0, busy: 0, waitBucketsMs: [1, 10, 100], waitBuckets: [rows ? 12 : 0, 0, 0, 0], maxWaitMs: 0.4, maxHoldMs: 1.2 }, loops },
+    budget: { usedLastMinute: rows ? 40 : 0, limitPerMinute: 1200, ipUsedThisMinute: rows ? 40 : null, ipCeiling: 2100, coolingUntil: null, reason: null },
+    feishu: { configured: rows, pending: 0, retrying: 0, lastSentAt: rows ? now - 60_000 : null, lastError: null, nextRetryAt: null, retentionMs: 7 * 86_400_000,
+      recent: rows ? [{ id: 1, createdAt: now - 60_000, text: '固定告警样本', attempts: 0, nextAt: now - 60_000, sentAt: now - 59_000, lastError: null }] : [] },
+  };
+  const dependencies = {
+    available: true, error: null, now, from: now - 86_400_000, to: now, retentionMs: 7 * 86_400_000, items: [], next: null, keys: [], gaps: [],
+    run: { startedAt: now - 3_600_000, lastSeenAt: now }, writes: { failing: false, since: null, lastError: null, unwritten: 0, dropped: 0 },
+  };
+  return { status: () => status, dependencyHistory: () => dependencies };
+}
+
+/** Marks `home-content` once the default page shows the service's status (not its loading or error panel). */
 export function instrument(page) {
   return page.addInitScript(() => {
     window.reactCommits = 0;
@@ -33,8 +54,8 @@ export function instrument(page) {
       onCommitFiberRoot() { window.reactCommits++; }, onCommitFiberUnmount() {}, onPostCommitFiberRoot() {},
     };
     new MutationObserver((_, observer) => {
-      if (!document.querySelector('.pair-workspace-heading') || !(document.querySelector('[data-pair-row]') || document.body.textContent.includes('还没有配对'))) return;
-      performance.mark('pairs-content'); observer.disconnect();
+      if (!document.querySelector('[data-status-health]')) return;
+      performance.mark('home-content'); observer.disconnect();
     }).observe(document, { subtree: true, childList: true, characterData: true });
   });
 }
@@ -56,10 +77,10 @@ export async function loadingSite(t, dataset, { publicToken = false } = {}) {
     if (readTokens) token = readTokens.generate({ name: '本地快讯验收', scopes: ['public'] }).token;
     if (dataset === 'nonempty') {
       bindAccounts(h.ex);
-      h.ex.registerTransferPair(SIM_TRANSFER_PAIR);
       news.items.push({ no: 1, time: now, zh: '固定快讯样本', coins: ['BTC'], channels: [], points: [], pushed: false });
     }
-    return { readTokens, views: { stateFields: measure('pairs', asterPageState(h.ex)) },
+    const home = homeViews(dataset, now);
+    return { readTokens, views: { status: measure('status', home.status), dependencyHistory: measure('dependencies', home.dependencyHistory) },
       moduleHttp: registerModuleHttp([newsHttp(() => ({ flash: measure('news', () => news), moves: measure('moves', () => moves) }))]),
       shell: () => ({ modules: { news: true }, monitor: {} }),
     };

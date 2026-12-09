@@ -4,17 +4,17 @@
 #   curl -fsSLO https://github.com/hxx344/trading-platform/releases/latest/download/install.sh && sudo bash install.sh
 #   sudo bash install.sh --version v0.1.0     安装指定版本（也用于回退）
 #   sudo bash install.sh --package <目录>     从本地目录安装（含 trading-platform.tar.gz 与 SHA256SUMS）
-#   sudo bash install.sh --import-workbench   命令行方式从本机工作台导入已开启保证金平衡的配对与凭据并启动（可加 --pairs id,id
-#                                             只导入指定配对，--workbench-data <目录> 指定工作台数据目录）；页面上也能导入，见下
 #   sudo bash install.sh --import-workbench --oil
-#                                             只导入工作台的原油执行账户（Binance / Bybit / OKX，hub.sqlite 解密）；同时导入配对时
-#                                             再加 --pairs id,id。工作台有实盘启用的原油自动规则时拒绝导入该交易所账户
+#                                             命令行方式从本机工作台导入原油执行账户（Binance / Bybit / OKX，hub.sqlite 解密）并启动；
+#                                             --import-workbench 须带下面至少一个模块选项（ASTER 配对已下线，不再导入），可加
+#                                             --workbench-data <目录> 指定工作台数据目录；页面上也能导入，见下。
+#                                             工作台有实盘启用的原油自动规则时拒绝导入该交易所账户
 #   sudo bash install.sh --import-workbench --options
-#                                             导入工作台期权模块（Greeks）的 Bybit 密钥与风险上限（可与 --oil、--pairs 同用）；
+#                                             导入工作台期权模块（Greeks）的 Bybit 密钥与风险上限（可与 --oil 同用）；
 #                                             工作台开着自动开仓、不是实盘主网，或还有未结束的订单 / 任务 / RFQ / 跟踪策略时拒绝
 #   sudo bash install.sh --import-workbench --monitor --asset [--asset-owner <用户>]
 #                                             启用行情监控（股数取默认值），并把工作台资产账本导入本服务数据目录（账本有多个
-#                                             用户时用 --asset-owner 指定）；两项可分开用，也可与 --oil、--options、--pairs 同用
+#                                             用户时用 --asset-owner 指定）；两项可分开用，也可与 --oil、--options 同用
 #   sudo bash install.sh --import-workbench --monitor-alerts
 #                                             同时启用行情监控，并导入工作台行情监控的原油 / 海力士告警档位（替换本服务现有档位）
 #                                             与飞书机器人（写入 secrets.json 的 feishuMonitor）；回滚到 v0.29.x 前须先删掉 feishuMonitor
@@ -51,8 +51,8 @@
 # 页面总在 127.0.0.1 监听（用 SSH 隧道打开）；在 config.json 写 "host": "<本机 Tailscale IP>" 后也在该地址监听，直接打开。
 # 删除 /etc/trading-platform/login-password 再执行本脚本即取消密码，只能用数据目录 access-url 里的链接登录。
 #
-# 首次安装写入不含配对的空配置并启动服务；之后在本机页面「从工作台导入配对」里选择导入（由随本脚本安装的 root 导入助手
-# trading-platform-import.path/.service 执行，写好配置后自动重启服务）。已有配置只追加新配对，导入的配对登记为停用。
+# 首次安装写入不含任何模块的空配置并启动服务；之后在本机页面「设置」的「从工作台导入」里勾选模块导入（由随本脚本安装的 root
+# 导入助手 trading-platform-import.path/.service 执行，写好配置后自动重启服务）。已有配置只追加，旧版留下的 pairs 原样保留。
 # 之后每次执行：先只下载校验清单，程序包、Node.js、systemd 单元、配置都没变且服务在运行时直接结束；
 # 有变化时先用新程序校验配置，校验不过就保持原版本；重启后 90 秒内没有正常监听就自动回退到上一版本。
 set -euo pipefail
@@ -314,7 +314,6 @@ upgrade_from=''
 package_dir=''
 import_workbench=0
 workbench_data=''
-import_pairs=''
 import_oil=0
 import_options=0
 import_monitor=0
@@ -347,7 +346,6 @@ while (($#)); do
   case "$1" in
     --import-workbench) import_workbench=1; shift ;;
     --workbench-data) [[ $# -ge 2 ]] || usage 2; workbench_data=$2; shift 2 ;;
-    --pairs) [[ $# -ge 2 ]] || usage 2; import_pairs=$2; shift 2 ;;
     --oil) import_oil=1; shift ;;
     --options) import_options=1; shift ;;
     --monitor) import_monitor=1; shift ;;
@@ -386,7 +384,7 @@ done
 [[ -z "$version" || "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail '--version 须形如 v0.1.0'
 [[ -z "$version" || -z "$package_dir" ]] || fail '--version 与 --package 只能二选一'
 [[ -z "$upgrade_from" || ( -n "$version" && "$upgrade_from" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ) ]] || fail '页面升级须同时指定有效的起始版本与目标版本'
-((import_workbench)) || [[ -z "$workbench_data$import_pairs" ]] || fail '--workbench-data 与 --pairs 须和 --import-workbench 一起使用'
+((import_workbench)) || [[ -z "$workbench_data" ]] || fail '--workbench-data 须和 --import-workbench 一起使用'
 ((import_workbench || !import_oil)) || fail '--oil 须和 --import-workbench 一起使用'
 ((import_workbench || !import_options)) || fail '--options 须和 --import-workbench 一起使用'
 ((import_workbench || !import_monitor)) || fail '--monitor 须和 --import-workbench 一起使用'
@@ -396,6 +394,9 @@ done
 ((import_workbench || !import_monitor_settings)) || fail '--monitor-settings 须和 --import-workbench 一起使用'
 ((import_workbench || !import_asset)) || fail '--asset 须和 --import-workbench 一起使用'
 ((import_asset)) || [[ -z "$asset_owner" ]] || fail '--asset-owner 须和 --asset 一起使用'
+# The ASTER pairs are retired (docs/pair-removal.md): an import names at least one module.
+((!import_workbench || import_oil || import_options || import_monitor || import_monitor_alerts || import_monitor_variational || import_monitor_paper || import_monitor_settings || import_asset)) \
+  || fail '--import-workbench 须指定要导入的模块：--oil、--options、--monitor（或 --monitor-alerts、--monitor-variational、--monitor-paper、--monitor-settings）、--asset（ASTER 配对已下线，不再导入）'
 ((set_password || !password_stdin)) || fail '--password-stdin 须和 --set-password 一起使用'
 watch_change=0
 if [[ -n "$watch_url" ]] || ((watch_import || watch_off)); then watch_change=1; fi
@@ -1009,7 +1010,6 @@ if ((import_workbench)); then
   backup_conf_files 导入
   import_args=(--config "$CONF_DIR/config.json" --workbench-env "$WORKBENCH_ENV")
   [[ -z "$workbench_data" ]] || import_args+=(--workbench-data "$workbench_data")
-  [[ -z "$import_pairs" ]] || import_args+=(--pairs "$import_pairs")
   ((!import_oil)) || import_args+=(--oil)
   ((!import_options)) || import_args+=(--options)
   ((!import_monitor)) || import_args+=(--monitor)
@@ -1049,7 +1049,7 @@ if ((import_workbench)); then
     exec "$NODE_BIN" "$release_dir/src/service/import-workbench.ts" "${import_args[@]}" 9>&-
   ) || fail '从工作台导入配置失败'
 fi
-# A first setup without an import starts on a config with no pairs, so the page is up to import them from.
+# A first setup without an import starts on a config with no modules, so the page is up to import them from.
 keep_unconfigured=0
 if [[ ! -e "$CONF_DIR/config.json" && ! -L "$CONF_DIR/config.json" ]]; then
   if ((dex_keys_change)) && [[ -e "$APP_DIR/current" || -L "$APP_DIR/current" || -e "$APP_DIR/.deployment" || -L "$APP_DIR/.deployment" ]]; then
@@ -1058,16 +1058,16 @@ if [[ ! -e "$CONF_DIR/config.json" && ! -L "$CONF_DIR/config.json" ]]; then
   elif [[ -e "$CONF_DIR/secrets.json" || -L "$CONF_DIR/secrets.json" ]]; then
     log "$CONF_DIR/secrets.json 已存在但没有 config.json，未生成空配置；请先确认它的内容。"
   elif compgen -G "$DATA_DIR/executor*.sqlite" >/dev/null; then
-    # A service that ran before and lost its config would start with no pairs and disable every pair it knew.
+    # A service that ran before and lost its config would start with none of its modules and leave their records unwatched.
     log "$DATA_DIR 里已有运行记录但没有 config.json，未生成空配置；请恢复原配置，或在确认后手动写入空配置。"
   else
     # Both or neither: a key file left without a config would need a manual look on the next run.
     "$NODE_BIN" -e 'const fs = require("fs"), [config, secrets] = process.argv.slice(1);
       fs.writeFileSync(secrets, JSON.stringify({ accounts: {} }, null, 2) + "\n", { mode: 0o600, flag: "wx" });
-      try { fs.writeFileSync(config, JSON.stringify({ secretsFile: secrets, pairs: [] }, null, 2) + "\n", { mode: 0o600, flag: "wx" }); }
+      try { fs.writeFileSync(config, JSON.stringify({ secretsFile: secrets }, null, 2) + "\n", { mode: 0o600, flag: "wx" }); }
       catch (error) { fs.rmSync(secrets, { force: true }); throw error; }' \
       "$CONF_DIR/config.json" "$CONF_DIR/secrets.json" 9>&- || fail '无法生成空配置'
-    changes+=('空配置（在页面导入配对）')
+    changes+=('空配置（在页面导入模块）')
   fi
 fi
 # The heartbeat for the second server's main-watch (docs/watch.md): the address goes into config.json, the token into the
@@ -1993,13 +1993,16 @@ if ((${#skipped[@]})); then log "跳过：$(join "${skipped[@]}")"; fi
 if ((!configured)); then
   log "下一步：参照 $CONF_DIR/config.example.json 与 secrets.example.json 写好 $CONF_DIR/config.json 与 secrets.json，再执行一次本脚本。"
 else
-  read -r port host < <("$NODE_BIN" -e 'let c = {}; try { c = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); } catch {}
-    const h = typeof c.host === "string" ? c.host : ""; process.stdout.write(String(c.port ?? 4720) + " " + (h.includes(":") ? "[" + h + "]" : h) + "\n");' "$CONF_DIR/config.json")
+  # bare: 1 when config.json names no module yet (only the service's own settings, and any retired pairs block).
+  read -r bare port host < <("$NODE_BIN" -e 'let c = {}; try { c = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); } catch {}
+    const own = new Set(["secretsFile", "port", "host", "budget", "summary", "watch", "disabledModules", "pairs"]);
+    const bare = c && typeof c === "object" && !Array.isArray(c) && Object.keys(c).every(key => own.has(key)) ? 1 : 0;
+    const h = typeof c.host === "string" ? c.host : ""; process.stdout.write(bare + " " + String(c.port ?? 4720) + " " + (h.includes(":") ? "[" + h + "]" : h) + "\n");' "$CONF_DIR/config.json")
   if [[ -f "$CONF_DIR/login-password" ]]; then login_hint='用登录密码登录'; else login_hint="用 sudo cat $DATA_DIR/access-url 里的链接登录（设置登录密码：sudo bash install.sh --set-password）"; fi
   if [[ -n "$host" ]]; then
     log "页面：http://$host:$port/ ，$login_hint（Tailscale 不通时：ssh -N -L $port:127.0.0.1:$port <服务器> 后打开 http://127.0.0.1:$port/）。"
   else
     log "本机页面：在自己电脑上执行 ssh -N -L $port:127.0.0.1:$port <服务器>，再打开 http://127.0.0.1:$port/ ，$login_hint；在 config.json 写 \"host\": \"<Tailscale IP>\" 可免隧道。"
   fi
-  [[ "${check:-}" != 配置有效：0\ 个配对* ]] || log "下一步：在页面「从工作台导入配对」里点「读取工作台」，勾选配对后导入；导入后在旧工作台删除该配对，再在页面启用。"
+  [[ "$bare" != 1 ]] || log "下一步：在页面「设置」的「从工作台导入」里点「读取工作台」，勾选要导入的模块后导入。"
 fi

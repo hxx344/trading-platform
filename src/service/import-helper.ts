@@ -1,5 +1,5 @@
 // The root side of the page's workbench import, started by trading-platform-import.path when the service leaves a
-// request. It reads the workbench (as import-workbench.ts does from install.sh), answers a preview with what each pair
+// request. It reads the workbench (as import-workbench.ts does from install.sh), answers a preview with what each module
 // would bring, and for an import writes this service's two files, checks them as the service account, restarts the
 // service and waits until it runs on them; a start that fails puts the files back and restarts again.
 //
@@ -351,13 +351,12 @@ async function handle(request: ImportRequest, owner: FileOwner, options: HelperO
   const wantsAlerts = request.action === 'preview' || request.monitorAlerts === true;
   const wantsVariational = request.action === 'preview' || request.monitorVariational === true;
   const wantsPaper = request.action === 'preview' || request.monitorPaper === true;
-  const pairsWanted = request.action === 'preview' || (request.pairs?.length ?? 0) > 0;
   let source: ReturnType<typeof readWorkbench>, files: ReturnType<typeof readExisting>;
   try {
-    source = readWorkbench(options.workbenchEnv, options.workbenchData, { asterOptional: wantsOil || wantsOptions || wantsMonitor || wantsAsset });
+    source = readWorkbench(options.workbenchEnv, options.workbenchData);
     files = readExisting(options.configFile);
   } catch (error) { answer({ phase: 'failed', message: message(error) }); return; }
-  // The oil accounts' read failing does not hold the pairs back: the page shows why next to the oil choice.
+  // The oil accounts' read failing does not hold the other parts back: the page shows why next to the oil choice.
   let oil: OilSource | undefined, oilError: string | undefined;
   if (wantsOil) { try { oil = readWorkbenchOil(source.data); } catch (error) { oilError = message(error); } }
   // Likewise the options account (its files, then one Bybit read of the key's UID).
@@ -389,8 +388,7 @@ async function handle(request: ImportRequest, owner: FileOwner, options: HelperO
   const withOptions = { ...(optionsSource ? { options: optionsSource } : {}), ...(monitor ? { monitor } : {}), ...(alerts ? { monitorAlerts: alerts } : {}), ...(variational ? { monitorVariational: variational } : {}), ...(paper ? { monitorPaper: paper } : {}), ...(asset ? { asset } : {}) };
   if (request.action === 'preview') {
     try {
-      const { items, oil: oilItems, options: optionsItem, monitor: monitorItem, monitorAlerts: alertsItem, monitorVariational: variationalItem, monitorPaper: paperItem, asset: assetItem, notes } = previewImport(source, files.existing, { secretsFile: files.secretsFile, ...(oil ? { oil } : {}), ...withOptions });
-      const pairsLine = items.length ? `工作台有 ${items.length} 个配对，其中 ${items.filter(item => item.importable).length} 个可以导入` : '工作台里没有 ASTER 保证金平衡配对';
+      const { oil: oilItems, options: optionsItem, monitor: monitorItem, monitorAlerts: alertsItem, monitorVariational: variationalItem, monitorPaper: paperItem, asset: assetItem, notes } = previewImport(files.existing, { secretsFile: files.secretsFile, ...(oil ? { oil } : {}), ...withOptions });
       const oilLine = oil ? `；原油执行账户 ${oilItems.length} 个，其中 ${oilItems.filter(item => item.status === 'added').length} 个可以导入` : '';
       const optionsLine = optionsItem ? `；期权账户${optionsItem.status === 'added' ? '可以导入' : '不能导入'}` : '';
       const monitorLine = monitorItem ? `；行情监控${monitorItem.status === 'added' ? '可以启用' : monitorItem.enabled ? (files.existing?.config.disabledModules as unknown[] | undefined)?.includes('monitor') ? '已配置（在「模块开关」里关闭）' : '已启用' : '不能启用'}` : '';
@@ -399,34 +397,35 @@ async function handle(request: ImportRequest, owner: FileOwner, options: HelperO
       const paperLinePreview = paperItem ? `；持仓记录${paperItem.status === 'added' ? `可以导入 ${paperItem.added} 条` : '不导入'}` : '';
       const ready = assetItem?.owners.filter(item => item.importable).length ?? 0;
       const assetLine = assetItem ? `；资产账本${ready ? `可以导入（${ready} 个用户）` : '不能导入'}` : '';
-      answer({ phase: 'done', message: pairsLine + oilLine + optionsLine + monitorLine + alertsLinePreview + variationalLinePreview + paperLinePreview + assetLine, database: source.database, preview: items, ...(oil ? { oil: oilItems } : {}), ...(optionsItem ? { options: optionsItem } : {}),
+      const lines = oilLine + optionsLine + monitorLine + alertsLinePreview + variationalLinePreview + paperLinePreview + assetLine;
+      answer({ phase: 'done', message: lines ? `已读取工作台${lines}` : '已读取工作台，没有可导入的内容', ...(oil ? { oil: oilItems } : {}), ...(optionsItem ? { options: optionsItem } : {}),
         ...(monitorItem ? { monitor: monitorItem } : {}), ...(alertsItem ? { monitorAlerts: alertsItem } : {}), ...(variationalItem ? { monitorVariational: variationalItem } : {}), ...(paperItem ? { monitorPaper: paperItem } : {}), ...(assetItem ? { asset: assetItem } : {}), ...oilReport, notes });
     } catch (error) { answer({ phase: 'failed', message: message(error), ...oilReport }); }
     return;
   }
-  // Nothing to plan: no pair chosen and none of the ticked modules could be read.
-  if (!pairsWanted && !oil && !optionsSource && !monitor && !asset) {
+  // Nothing to plan: none of the ticked modules could be read.
+  if (!oil && !optionsSource && !monitor && !asset) {
     const unread = [oilError !== undefined ? `原油执行账户（${oilError}）` : '', optionsError !== undefined ? `期权账户（${optionsError}）` : '', assetError !== undefined ? `资产账本（${assetError}）` : ''].filter(Boolean).join('；');
     answer({ phase: 'failed', message: `无法读取工作台的${unread || '所选内容'}，配置未改动` }); return;
   }
   let plan: ReturnType<typeof planImport>;
-  try { plan = planImport(source, files.existing, { secretsFile: files.secretsFile, only: request.pairs ?? [], requireMargin: true, ...(oil ? { oil } : {}), ...withOptions, ...(request.assetOwner === undefined ? {} : { assetOwner: request.assetOwner }) }); }
+  try { plan = planImport(files.existing, { secretsFile: files.secretsFile, ...(oil ? { oil } : {}), ...withOptions, ...(request.assetOwner === undefined ? {} : { assetOwner: request.assetOwner }) }); }
   catch (error) { answer({ phase: 'failed', message: message(error), ...oilReport }); return; }
   const oilAdded = plan.oil.filter(item => item.status === 'added').map(item => VENUE_NAMES[item.venue]);
   const optionsAdded = plan.options?.status === 'added', monitorAdded = plan.monitor?.status === 'added', assetAdded = plan.asset?.status === 'added', alertsAdded = plan.monitorAlerts?.status === 'added', variationalAdded = plan.monitorVariational?.status === 'added';
   const paperAdded = plan.monitorPaper?.status === 'added';
   const assetBefore = files.existing?.config.asset !== undefined;
   const notes = [...plan.notes, ...(oilError !== undefined ? [`原油执行账户未导入：${oilError}`] : []), ...(optionsError !== undefined ? [`期权账户未导入：${optionsError}`] : []), ...(assetError !== undefined ? [`资产账本未导入：${assetError}`] : []), ...(monitorAlertsError !== undefined ? [`行情告警未导入：${monitorAlertsError}`] : []), ...(monitorVariationalError !== undefined ? [`Var token 未导入：${monitorVariationalError}`] : []), ...(monitorPaperError !== undefined ? [`持仓记录未导入：${monitorPaperError}`] : [])];
-  const report = { database: source.database, imported: plan.items, ...(request.oil ? { oil: plan.oil } : {}), ...(request.options && plan.options ? { options: plan.options } : {}),
+  const report = { ...(request.oil ? { oil: plan.oil } : {}), ...(request.options && plan.options ? { options: plan.options } : {}),
     ...(request.monitor && plan.monitor ? { monitor: plan.monitor } : {}), ...(request.monitorAlerts && plan.monitorAlerts ? { monitorAlerts: plan.monitorAlerts } : {}), ...(request.monitorVariational && plan.monitorVariational ? { monitorVariational: plan.monitorVariational } : {}), ...(request.monitorPaper && plan.monitorPaper ? { monitorPaper: plan.monitorPaper } : {}), ...(request.asset && plan.asset ? { asset: plan.asset } : {}),
     ...oilReport, notes };
-  if (plan.added.length === 0 && oilAdded.length === 0 && !optionsAdded && !monitorAdded && !alertsAdded && !variationalAdded && !paperAdded && !assetAdded && !settings?.preview.available) {
-    if (request.monitorSettings && settings && Object.keys(settings.states).length && plan.monitor?.enabled && !pairsWanted
+  if (oilAdded.length === 0 && !optionsAdded && !monitorAdded && !alertsAdded && !variationalAdded && !paperAdded && !assetAdded && !settings?.preview.available) {
+    if (request.monitorSettings && settings && Object.keys(settings.states).length && plan.monitor?.enabled
         && !request.oil && !request.options && !request.asset && !request.monitorAlerts && !request.monitorPaper && !request.monitorVariational) {
       answer({ phase: 'done', message: settings.preview.details.join('；'), ...report }); return;
     }
-    const chosen = [pairsWanted ? '所选配对' : '', request.oil ? '原油执行账户' : '', request.options ? '期权账户' : '', request.monitor ? '行情监控' : '', request.monitorAlerts ? '行情告警' : '', request.monitorVariational ? 'Var token' : '', request.monitorPaper ? '持仓记录' : '', request.monitorSettings ? '合约价差设置' : '', request.asset ? '资产账本' : ''].filter(Boolean);
-    answer({ phase: 'failed', message: `${chosen.join('与')}${chosen.length > 1 || pairsWanted ? '都' : ''}不能导入，配置未改动`, ...report });
+    const chosen = [request.oil ? '原油执行账户' : '', request.options ? '期权账户' : '', request.monitor ? '行情监控' : '', request.monitorAlerts ? '行情告警' : '', request.monitorVariational ? 'Var token' : '', request.monitorPaper ? '持仓记录' : '', request.monitorSettings ? '合约价差设置' : '', request.asset ? '资产账本' : ''].filter(Boolean);
+    answer({ phase: 'failed', message: `${chosen.join('与')}${chosen.length > 1 ? '都' : ''}不能导入，配置未改动`, ...report });
     return;
   }
   // The ledger first (docs/module-import.md §3): when it fails nothing has changed; once written it is whole, and stays
@@ -509,12 +508,12 @@ async function handle(request: ImportRequest, owner: FileOwner, options: HelperO
     }
   }
   const tokenWritten = tokenLine !== '';
-  const what = [settingsLine, plan.added.length ? `${plan.added.length} 个配对` : '', oilAdded.length ? `原油执行账户（${oilAdded.join('、')}）` : '', optionsAdded ? `期权账户（Bybit ${plan.options?.accountId ?? ''}）` : '',
+  const what = [settingsLine, oilAdded.length ? `原油执行账户（${oilAdded.join('、')}）` : '', optionsAdded ? `期权账户（Bybit ${plan.options?.accountId ?? ''}）` : '',
     monitorAdded ? '行情监控' : '', alertsAdded ? (plan.alertWrite ? (plan.monitorAlerts?.robot.changes ? '行情告警档位与机器人' : '行情告警档位') : plan.monitorAlerts?.robot.changes ? '行情告警机器人' : '') : '', tokenWritten ? 'Var token' : '', recordsLine ? recordsLine : '', assetAdded ? `资产账本（用户 ${plan.asset?.owner ?? ''}）` : ''].filter(Boolean).join('与');
   // A module switched off in the settings page stays off through an import (docs/module-switch.md): say so instead of "in effect".
   const off = new Set(moduleStates(plan.config).filter(item => item.state === 'off').map(item => item.key));
   const parked = (key: 'oil' | 'options' | 'monitor' | 'asset', name: string, live: string): string => off.has(key) ? `${name}已写入，但该模块在设置页「模块开关」里是关闭的，开启后生效` : live;
-  const after = [plan.added.length ? '配对登记为停用：先在旧工作台删除该配对，再在本页面启用' : '', oilAdded.length ? parked('oil', '原油执行账户', '原油执行账户已生效，页面出现「原油」标签') : '', optionsAdded ? parked('options', '期权账户', '期权账户已生效，页面出现「期权」标签') : '',
+  const after = [oilAdded.length ? parked('oil', '原油执行账户', '原油执行账户已生效，页面出现「原油」标签') : '', optionsAdded ? parked('options', '期权账户', '期权账户已生效，页面出现「期权」标签') : '',
     monitorAdded ? parked('monitor', '行情监控', '行情监控已生效，页面出现「行情监控」标签') : '', plan.alertWrite ? parked('monitor', '告警档位', '行情监控 10 秒内换上导入的告警档位') : '', tokenWritten ? parked('monitor', 'Var token ', '行情监控下一次读取即用导入的 Var token') : '', recordsLine ? '导入的持仓记录在服务启动时载入' : '', assetAdded && !assetBefore ? parked('asset', '资产账本', '资产账本已生效，页面出现「资产」标签') : ''].filter(Boolean).join('；');
   if (filesUnchanged(plan, files.existing)) {
     const doneWhat = [settingsLine, ledgerLine, tiersLine, tokenLine, recordsLine].filter(Boolean).join('与');

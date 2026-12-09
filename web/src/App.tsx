@@ -1,9 +1,9 @@
-import { Activity, ArrowLeftRight, BellRing, Cpu, ChevronRight, Crosshair, FileText, Landmark, Layers, Link2, Menu, Newspaper, PanelLeftClose, PanelLeftOpen, Percent, RefreshCw, Scale, ScrollText, Server, Settings2, ShieldCheck, Sigma, SlidersHorizontal, Wallet, Waves, Zap, type LucideIcon } from 'lucide-react';
+import { Activity, ArrowLeftRight, BellRing, Cpu, ChevronRight, Crosshair, FileText, Landmark, Layers, Link2, Menu, Newspaper, PanelLeftClose, PanelLeftOpen, Percent, RefreshCw, Scale, ScrollText, Server, Settings2, Sigma, SlidersHorizontal, Wallet, Waves, Zap, type LucideIcon } from 'lucide-react';
 import { lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { shellMarkets, type MarketScope, type MonitorScopes, type ShellView } from '../../src/shell-view.ts';
 import { AppDialogHost } from './AppDialog.tsx';
 import { LazyBoundary } from './LazyBoundary.tsx';
-import { PairsWorkspace } from './PairsWorkspace.tsx';
+import { StatusPage as StatusPageView } from './StatusPage.tsx';
 import { useRoute } from './route.ts';
 import { UpdateStatus } from './UpdateStatus.tsx';
 import { HostStatusBadge } from './HostStatusBadge.tsx';
@@ -18,14 +18,14 @@ import {
 import { readAccessDenied, type ResourceSnapshot } from './live-resource.ts';
 import { ApiError } from './api.ts';
 import { TradeRequestsPanel } from './TradeRequestsPanel.tsx';
-import type { ServiceState } from './types.ts';
 import { breadcrumbOf, entryOf, navEntries, workspaceGroups, type NavEntry } from './workspace-nav.ts';
 
 const REFRESH_MS = 2_000;
 const READ_TIMEOUT_MS = 10_000;
 const SIDEBAR_KEY = 'tp:sidebar-collapsed:v1';
 
-// Keep the default pair workspace ready while its first state request is in flight.
+// The default page (#/, an empty hash and unknown addresses) is 运行状态 (route-parse.ts); it is in the entry bundle so
+// its first status read is not held behind a chunk download, as the pair workspace was before the pairs were retired.
 // The shell read below refreshes App every two seconds, and un-memoized pages with it. Trading desks
 // rely on that 2s tick for live countdowns/previews; pure display/status/settings pages are memoized
 // (their props stay stable, and any local time-dependent text uses server timestamps or its own timer).
@@ -45,11 +45,11 @@ const NativeSpreadPage = lazy(() => import('./NativeSpreadPage.tsx'));
 const ChainArbPage = lazy(() => import('./ChainArbPage.tsx').then(m => ({ default: m.ChainArbPage })));
 const ApyxPage = lazy(() => import('./ApyxPage.tsx').then(m => ({ default: memo(m.ApyxPage) })));
 const OptionsPage = lazy(() => import('./OptionsPage.tsx').then(m => ({ default: m.OptionsPage })));
-const StatusPage = lazy(() => import('./StatusPage.tsx').then(m => ({ default: memo(m.StatusPage) })));
 const LogsPage = lazy(() => import('./LogsPage.tsx').then(m => ({ default: memo(m.LogsPage) })));
 const FeishuAlertsPage = lazy(() => import('./FeishuAlertsPage.tsx').then(m => ({ default: memo(m.FeishuAlertsPage) })));
 const SettingsPage = lazy(() => import('./SettingsPage.tsx').then(m => ({ default: memo(m.SettingsPage) })));
 const DailyReportPage = lazy(() => import('./DailyReportPage.tsx').then(m => ({ default: memo(m.DailyReportPage) })));
+const StatusPage = memo(StatusPageView);
 
 function isStale(read: ResourceSnapshot<unknown>) {
   const old = read.receivedAt !== null && Date.now() - read.receivedAt > 2 * REFRESH_MS + READ_TIMEOUT_MS;
@@ -69,8 +69,8 @@ const RETAINED_MODULES = [
   { key: 'fundingbook', disabledMessage: '本服务没有资金费组合模块', invalidate: invalidateFundingBookDisplay },
 ] as const;
 
-const ALWAYS: readonly NavEntry[] = ['daily-report', 'pairs', 'chain-arb', 'status', 'logs', 'feishu-alerts', 'settings'];
-const ICONS: Record<NavEntry, LucideIcon> = { 'native-spread': ArrowLeftRight, asset: Wallet, positions: Layers, 'daily-report': FileText, monitor: Activity, news: Newspaper, 'var-screener': SlidersHorizontal, oil: ArrowLeftRight, hynix: Cpu, goldoil: Scale, varlighter: Waves, 'aster-wick': Crosshair, pairs: ShieldCheck, fundingbook: Percent, options: Sigma, mev: Zap, 'chain-arb': Link2, apyx: Landmark, 'feishu-alerts': BellRing, status: Server, logs: ScrollText, settings: Settings2 };
+const ALWAYS: readonly NavEntry[] = ['daily-report', 'chain-arb', 'status', 'logs', 'feishu-alerts', 'settings'];
+const ICONS: Record<NavEntry, LucideIcon> = { 'native-spread': ArrowLeftRight, asset: Wallet, positions: Layers, 'daily-report': FileText, monitor: Activity, news: Newspaper, 'var-screener': SlidersHorizontal, oil: ArrowLeftRight, hynix: Cpu, goldoil: Scale, varlighter: Waves, 'aster-wick': Crosshair, fundingbook: Percent, options: Sigma, mev: Zap, 'chain-arb': Link2, apyx: Landmark, 'feishu-alerts': BellRing, status: Server, logs: ScrollText, settings: Settings2 };
 /** Below this width the side navigation is a drawer (the workbench's 760px breakpoint, shell.css). */
 const DRAWER_QUERY = '(max-width: 760px)';
 
@@ -83,8 +83,6 @@ export function App() {
   const onExpired = useCallback(() => setExpired(true), []);
   const shell = useLiveResource<ShellView>('/api/shell', { intervalMs: REFRESH_MS, timeoutMs: READ_TIMEOUT_MS, onExpired });
   const { data: state, status, error, receivedAt, refresh } = shell;
-  const pairPage = route.page === 'overview' || route.page === 'pair';
-  const pairs = useLiveResource<ServiceState>('/api/state?jobs=0', { intervalMs: REFRESH_MS, timeoutMs: READ_TIMEOUT_MS, enabled: pairPage, onExpired });
 
   const toggleSidebar = () => {
     setSidebarCollapsed(prev => {
@@ -187,14 +185,10 @@ export function App() {
   }, [menuOpen, closeMenu]);
 
   useEffect(() => { if (status === 'ready') setExpired(false); }, [status]);
-  const refreshPairs = pairs.refresh;
-  const changed = useCallback(() => {
-    void refresh();
-    if (pairPage) void refreshPairs();
-  }, [refresh, pairPage, refreshPairs]);
+  const changed = useCallback(() => { void refresh(); }, [refresh]);
   const stale = isStale(shell);
   const failed = status === 'error' || status === 'offline';
-  const aster = pairPage || ['daily-report', 'status', 'logs', 'feishu-alerts', 'settings', 'news', 'var-screener', 'apyx'].includes(route.page);
+  const aster = ['daily-report', 'status', 'logs', 'feishu-alerts', 'settings', 'news', 'var-screener', 'apyx'].includes(route.page);
   const serviceTone = failed || state?.retired ? 'danger' : stale ? 'amber' : state ? 'mint' : '';
   const serviceLabel = status === 'offline' ? '网络离线' : status === 'error' ? '连接异常' : state?.retired ? '已失去写入权' : stale ? (status === 'paused' ? '已暂停' : '数据陈旧') : state ? '服务正常' : '连接中';
 
@@ -202,7 +196,6 @@ export function App() {
     switch (route.page) {
       case 'settings': return <SettingsPage onChanged={changed} onExpired={onExpired} />;
       case 'daily-report': return <DailyReportPage onExpired={onExpired} />;
-      case 'status': return <StatusPage onExpired={onExpired} />;
       case 'logs': return <LogsPage onExpired={onExpired} />;
       case 'feishu-alerts': return <FeishuAlertsPage onExpired={onExpired} />;
       case 'news': return <NewsPage onExpired={onExpired} />;
@@ -221,10 +214,7 @@ export function App() {
       case 'hynix': return <HynixPage onExpired={onExpired} />;
       case 'goldoil': return <GoldOilPage onExpired={onExpired} />;
       case 'oil': return <OilPage onExpired={onExpired} />;
-      default:
-        if (pairs.data) return <PairsWorkspace state={pairs.data} pairId={route.page === 'pair' ? route.pairId : null} stale={isStale(pairs)} onChanged={changed} onExpired={onExpired} />;
-        if (pairs.status === 'error' || pairs.status === 'offline') return <StatePanel kind="error" title="读取服务状态失败" detail={pairs.error?.message ?? '网络离线'} />;
-        return <StatePanel kind="loading" title="加载中…" />;
+      case 'status': return <StatusPage onExpired={onExpired} />;
     }
   }
 

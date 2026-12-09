@@ -7,17 +7,19 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { ContractError } from '../src/contracts.ts';
-import { ALERT_CATEGORIES, ALERT_GROUPS, healthCategory, mevCategory, openAlertSettings, optionsCategory, unwindCategory, type AlertCategory, type AlertGroup } from '../src/service/feishu-alerts.ts';
+import { ALERT_CATEGORIES, ALERT_GROUPS, healthCategory, mevCategory, openAlertSettings, optionsCategory, type AlertCategory, type AlertGroup } from '../src/service/feishu-alerts.ts';
 import { EVENT_CATEGORIES, createNotifier, describeEvent, type EventRow, type JobSummary } from '../src/service/feishu.ts';
 import { STATUS_NAMES } from '../src/options/engine.ts';
 import { hedgeText, type Hedge } from '../src/options/hedge.ts';
 import { groupSummary, mutedCount, switchBody, switchConfirm, type AlertSettingsView as PageView } from '../web/src/feishu-alerts-form.ts';
 
 const ALL = new Set(Object.keys(ALERT_GROUPS) as AlertGroup[]);
+/** The ASTER pair categories before docs/pair-removal.md; notify.sqlite may still hold their switches. */
+const LEGACY_PAIR_CATEGORIES = ['transfer-fault', 'transfer-audit', 'margin', 'adl-fault', 'adl-done', 'unwind-fault', 'unwind-progress'] as const;
 const temp = () => mkdtempSync(join(tmpdir(), 'tp-feishu-alerts-'));
 const refused = (run: () => unknown, status: number, code: string) => assert.throws(run, (error: unknown) => error instanceof ContractError && error.status === status && error.code === code);
 
-test('类别表：编号不重复，每组都有类别，事件表只指向已登记的类别并覆盖全部会发消息的事件', () => {
+test('类别表：编号不重复，每组都有类别，事件表只指向已登记的类别并覆盖全部会发消息的事件；ASTER 配对的组、类别与事件已下线', () => {
   const ids = ALERT_CATEGORIES.map(item => item.id);
   assert.equal(new Set(ids).size, ids.length);
   for (const group of ALL) assert.ok(ALERT_CATEGORIES.some(item => item.group === group), group);
@@ -25,20 +27,21 @@ test('类别表：编号不重复，每组都有类别，事件表只指向已�
   const source = readFileSync(new URL('../src/service/feishu.ts', import.meta.url), 'utf8');
   const body = source.slice(source.indexOf('function eventMessage('), source.indexOf('export const feishuSign'));
   const cases = [...body.matchAll(/case '([a-z-]+)':/g)].map(match => match[1]!);
-  assert.ok(cases.length >= 20);
+  assert.ok(cases.length >= 7);
   for (const type of cases) assert.ok(type in EVENT_CATEGORIES, `事件 ${type} 没有登记告警类别`);
+  // docs/pair-removal.md: the pair group and its seven categories are gone, and so are the transfer and ADL events.
+  assert.ok(!('aster' in ALERT_GROUPS));
+  for (const legacy of LEGACY_PAIR_CATEGORIES) assert.ok(!(ids as readonly string[]).includes(legacy), legacy);
+  assert.deepEqual(Object.keys(EVENT_CATEGORIES).filter(type => /^(?:transfer|adl)-/.test(type)), []);
 });
 
 test('按标题归类：进度与恢复单列，其余（含没见过的标题）都归到异常', () => {
   assert.equal(healthCategory('【行情服务不可用】行情进程：连不上，已持续约 30 秒'), 'health-outage');
   assert.equal(healthCategory('【行情服务不可用仍未恢复】行情进程：连不上'), 'health-outage');
-  assert.equal(healthCategory('【ASTER 用户推送断开】***abcd：断开'), 'health-outage');
+  assert.equal(healthCategory('【永续行情断流】binance：断流'), 'health-outage');
   assert.equal(healthCategory('【行情服务不可用恢复】行情进程，异常共约 2 分钟'), 'health-recovery');
   assert.equal(healthCategory('【永续行情断流（已恢复）】binance：断流'), 'health-recovery');
   assert.equal(healthCategory('【DEX 价差服务已重启】DEX 价差进程换了新实例'), 'health-recovery');
-  assert.equal(unwindCategory('【双边拆单启动】配对 p'), 'unwind-progress');
-  assert.equal(unwindCategory('【双边拆单平仓完成】配对 p'), 'unwind-progress');
-  for (const title of ['暂停告警', '暂停', '停服告警']) assert.equal(unwindCategory(`【双边拆单${title}】x`), 'unwind-fault', title);
   for (const title of ['', '开始实盘', '日汇总', '日汇总更新']) assert.equal(mevCategory(`【MEV 套利${title}】x`), 'mev-info', title);
   assert.equal(mevCategory('【MEV 套利已停止实盘】连续回滚'), 'mev-fault');
   assert.equal(STATUS_NAMES.completed, '已完成', '期权归类按这个状态名匹配');
@@ -53,11 +56,11 @@ test('按标题归类：进度与恢复单列，其余（含没见过的标题�
     '期权 M50（2026-12-03）：08:15 后一小时仍没读到均线信号', '期权 AI 异常：agy 登录凭据已过期或未登录，定时分析已自动暂停', '【期权未启动】账户检查没有通过']) assert.equal(optionsCategory(text), 'options-fault', text);
 });
 
-test('事件归类：任务的确认与正常结束按品种，转人工、失败与读不到详情归异常；ADL 完成但有结果未知的减仓单归异常', () => {
+test('事件归类：任务的确认与正常结束按品种，转人工、失败与读不到详情归异常；旧日志里的划转与 ADL 事件不再出消息', () => {
   const row = (type: string, detail: object, jobId: string | null = 'job-1'): EventRow => ({ seq: 1, at: 0, type, json: JSON.stringify(detail), jobId });
   const leg = { venue: 'binance', symbol: 'SKHYUSDT', side: 'long' as const, orderSide: 'buy' as const, plannedBarrels: '1', filledBarrels: '1', averagePrice: '10', previewQuote: { bid: '9', ask: '10' } };
   const job = (market: JobSummary['market'], preset: JobSummary['preset']) => (): JobSummary => ({ id: 'job-1', preset, action: 'open', status: 'x', reason: null, ...(market ? { market } : {}), legs: preset === 'rebalance' ? [leg] : [leg, { ...leg, symbol: 'SKHYNIXUSDT', side: 'short', orderSide: 'sell' }] });
-  const category = (type: string, detail: object, read?: () => JobSummary | null) => describeEvent(row(type, detail), () => 'p', read)?.category;
+  const category = (type: string, detail: object, read?: () => JobSummary | null) => describeEvent(row(type, detail), read)?.category;
   assert.equal(category('job-accepted', {}, job('hynix', 'rebalance')), 'job-hynix-rebalance');
   assert.equal(category('job-finished', { status: 'completed' }, job('hynix', 'rebalance')), 'job-hynix-rebalance');
   assert.equal(category('job-finished', { status: 'stopped' }, job('hynix', 'same-exchange')), 'job-hynix');
@@ -68,10 +71,10 @@ test('事件归类：任务的确认与正常结束按品种，转人工、失�
   for (const status of ['failed', 'attention', 'whatever']) assert.equal(category('job-finished', { status }, job('hynix', 'rebalance')), 'job-fault', status);
   assert.equal(category('job-accepted', {}, () => null), 'job-fault', '读不到任务详情');
   assert.equal(category('job-accepted', {}, () => { throw new Error('x'); }), 'job-fault');
-  assert.equal(category('adl-incident-completed', { incident: 'i', unknown: 0 }), 'adl-done');
-  assert.equal(category('adl-incident-completed', { incident: 'i', unknown: 2 }), 'adl-fault');
-  assert.equal(category('transfer-pair-config', { pair: 'p', before: {}, after: {} }), 'transfer-audit');
-  assert.equal(category('transfer-sent', { pair: 'p', transfer: 't', state: 'unknown' }), 'transfer-fault');
+  for (const [type, detail] of [['adl-incident-completed', { incident: 'i', unknown: 2 }], ['adl-incident-opened', { pair: 'p', incident: 'i', symbols: ['XAUUSD1'] }], ['adl-tick-failed', { reason: 'x' }],
+    ['transfer-pair-config', { pair: 'p', before: {}, after: {} }], ['transfer-sent', { pair: 'p', transfer: 't', state: 'unknown' }], ['transfer-settle-failed', { pair: 'p', transfer: 't', failures: 3, reason: 'x' }]] as const) {
+    assert.equal(describeEvent(row(type, detail, null)), null, type);
+  }
   assert.equal(category('four-leg-halted', { by: 'j', reason: 'r' }), 'job-fault');
 });
 
@@ -95,20 +98,20 @@ test('设置库：默认全开；关闭后立即生效并在重开后保留；�
     settings.save({ category: 'hynix-balance', enabled: false });
     assert.match(told[1]!, /海力士两腿失衡.*属于资金与安全相关告警/);
     refused(() => settings.save({ category: 'nope', enabled: false }), 400, 'alert_category');
-    refused(() => settings.save({ category: 'margin', enabled: 'no' }), 400, 'alert_enabled');
-    assert.throws(() => settings.save({ category: 'margin' }), ContractError);
-    assert.throws(() => settings.save({ category: 'margin', enabled: false, extra: 1 }), ContractError);
+    refused(() => settings.save({ category: 'job-fault', enabled: 'no' }), 400, 'alert_enabled');
+    assert.throws(() => settings.save({ category: 'job-fault' }), ContractError);
+    assert.throws(() => settings.save({ category: 'job-fault', enabled: false, extra: 1 }), ContractError);
     assert.throws(() => settings.save(null), ContractError);
-    assert.equal(settings.enabled('margin'), true);
+    assert.equal(settings.enabled('job-fault'), true);
     settings.close();
     // Rows left by a newer or removed version (e.g. legacy 'ondo-risk') are kept and ignored.
     const raw = new DatabaseSync(file);
     raw.prepare('INSERT INTO alert_switches (category, enabled, updated_at) VALUES (?, 0, 1)').run('from-the-future');
     raw.prepare('INSERT INTO alert_switches (category, enabled, updated_at) VALUES (?, 0, 1)').run('ondo-risk');
     raw.close();
-    settings = open(new Set<AlertGroup>(['system', 'aster', 'mev']));
+    settings = open(new Set<AlertGroup>(['system', 'aster-wick', 'mev']));
     assert.deepEqual([settings.enabled('job-hynix-rebalance'), settings.enabled('hynix-balance'), settings.enabled('job-hynix')], [false, false, true]);
-    assert.deepEqual(settings.view().groups.map(group => group.id), ['system', 'aster', 'mev']);
+    assert.deepEqual(settings.view().groups.map(group => group.id), ['system', 'aster-wick', 'mev']);
     refused(() => settings.save({ category: 'ondo-risk', enabled: false }), 400, 'alert_category');
     settings.save({ category: 'job-hynix-rebalance', enabled: true });
     assert.equal(settings.enabled('job-hynix-rebalance'), true);
@@ -132,7 +135,7 @@ test('设置库打不开：所有类别照常发送，页面看到原因，保�
     assert.equal(view.available, false);
     assert.match(view.error!, /飞书告警设置无法打开，所有告警照常发送/);
     assert.equal(lines.length, 1);
-    refused(() => settings.save({ category: 'margin', enabled: false }), 503, 'settings_unavailable');
+    refused(() => settings.save({ category: 'job-fault', enabled: false }), 503, 'settings_unavailable');
     refused(() => settings.save({ category: 'nope', enabled: false }), 400, 'alert_category');
     settings.close();
   } finally { rmSync(dir, { recursive: true, force: true }); }
@@ -146,7 +149,7 @@ test('通知器：关闭的类别只写日志不入队，去重键与事件游�
     const leg = { venue: 'binance', symbol: 'SKHYUSDT', side: 'long' as const, orderSide: 'buy' as const, plannedBarrels: '1', filledBarrels: '1', plannedQuantity: '1', filledQuantity: '1', averagePrice: '10', previewQuote: { bid: '9', ask: '10' } };
     const notifier = createNotifier({
       file: join(dir, 'notify.sqlite'), feishu: { webhook: 'https://open.feishu.cn/open-apis/bot/v2/hook/test-hook', secret: null }, alertEnabled: category => !off.has(category),
-      events: after => rows.filter(row => row.seq > after), latestSeq: () => 0, pairs: () => [], incidentPair: () => null, log: line => { lines.push(line); },
+      events: after => rows.filter(row => row.seq > after), latestSeq: () => 0, log: line => { lines.push(line); },
       job: id => ({ id, preset: 'rebalance', rebalance: { method: 'reduce' }, action: 'close', status: 'x', reason: null, market: 'hynix', legs: [leg] }),
     });
     const texts = () => notifier.status().recent.map(row => row.text).reverse();
@@ -174,20 +177,41 @@ test('通知器：关闭的类别只写日志不入队，去重键与事件游�
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-test('通知器：保证金平衡关闭时不入队，异常与恢复的状态照常维护', () => {
+test('设置库：旧库里留有 ASTER 配对七类的开关行时照常打开、读取与保存，旧行原样保留不读', () => {
   const dir = temp();
   try {
-    let clock = 0, enabled = false, gap = '500';
-    const pair = () => ({ id: 'p1', enabled: true, blocked: null, note: null, noteIdle: false, balancesFresh: true, threshold: '100', balances: { long: { available: gap, receivedAt: clock }, short: { available: '0', receivedAt: clock } } });
-    const notifier = createNotifier({ file: join(dir, 'notify.sqlite'), feishu: { webhook: 'https://open.feishu.cn/open-apis/bot/v2/hook/test-hook', secret: null }, alertEnabled: () => enabled,
-      events: () => [], latestSeq: () => 0, pairs: () => [pair()], incidentPair: () => null, now: () => clock, log: () => {} });
-    notifier.poll(); clock = 61_000; notifier.poll();
-    assert.equal(notifier.pending(), 0, '关闭时异常不入队');
-    enabled = true; clock = 200_000; notifier.poll();
-    assert.match(notifier.status().recent[0]!.text, /^【保证金平衡仍异常】配对 p1/, '重新开启后按原有节奏继续提醒');
-    gap = '0'; clock = 210_000; notifier.poll();
-    assert.match(notifier.status().recent[0]!.text, /^【保证金平衡恢复】配对 p1/);
-    notifier.close();
+    const file = join(dir, 'notify.sqlite');
+    // A notify.sqlite written before the pairs were removed: every pair category switched off, beside one current switch.
+    const raw = new DatabaseSync(file);
+    raw.exec('CREATE TABLE alert_switches (category TEXT PRIMARY KEY, enabled INTEGER NOT NULL, updated_at INTEGER NOT NULL)');
+    const insert = raw.prepare('INSERT INTO alert_switches (category, enabled, updated_at) VALUES (?, ?, ?)');
+    for (const [index, legacy] of LEGACY_PAIR_CATEGORIES.entries()) insert.run(legacy, 0, 100 + index);
+    insert.run('job-oil', 0, 50);
+    raw.close();
+    const lines: string[] = [];
+    let settings = openAlertSettings(file, { robot: true, groups: () => ALL, now: () => 9_000, log: line => { lines.push(line); } });
+    const view = settings.view();
+    assert.deepEqual([view.available, view.error, lines], [true, null, []], '未知类别不算打开失败');
+    assert.ok(!view.groups.some(group => (group.id as string) === 'aster'));
+    const shown = view.groups.flatMap(group => group.categories);
+    assert.deepEqual(shown.map(item => item.id), ALERT_CATEGORIES.map(item => item.id), '页面只列当前类别');
+    assert.deepEqual(shown.filter(item => !item.enabled).map(item => [item.id, item.updatedAt]), [['job-oil', 50]], '当前类别的开关照常读取');
+    assert.ok(ALERT_CATEGORIES.filter(item => item.id !== 'job-oil').every(item => settings.enabled(item.id)));
+    for (const legacy of LEGACY_PAIR_CATEGORIES) refused(() => settings.save({ category: legacy, enabled: true }), 400, 'alert_category');
+    settings.save({ category: 'job-oil', enabled: true });
+    settings.save({ category: 'mev-info', enabled: false });
+    assert.deepEqual([settings.enabled('job-oil'), settings.enabled('mev-info')], [true, false]);
+    settings.close();
+    // Reopened: the saves stay, and the legacy rows are left exactly as they were (a rollback still finds its switches).
+    settings = openAlertSettings(file, { robot: true, groups: () => ALL, log: line => { lines.push(line); } });
+    assert.deepEqual([settings.enabled('job-oil'), settings.enabled('mev-info'), settings.view().available], [true, false, true]);
+    settings.close();
+    const check = new DatabaseSync(file);
+    const rows = check.prepare('SELECT category, enabled, updated_at AS at FROM alert_switches').all() as { category: string; enabled: number; at: number }[];
+    check.close();
+    const legacyRows = rows.filter(row => (LEGACY_PAIR_CATEGORIES as readonly string[]).includes(row.category)).map(row => `${row.category}:${row.enabled}:${row.at}`).sort();
+    assert.deepEqual(legacyRows, LEGACY_PAIR_CATEGORIES.map((legacy, index) => `${legacy}:0:${100 + index}`).sort());
+    assert.deepEqual(lines, []);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 

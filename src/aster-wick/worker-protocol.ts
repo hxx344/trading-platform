@@ -15,12 +15,13 @@ export const WICK_WORKER_EXIT_FAILED = 3;
 export const WICK_WORKER_EXIT_INVALID = 2;
 
 /**
- * The worker's own Aster request budget (docs/aster-wick.md 18.4). It is not shared with the main thread: the ASTER pair
- * module is retired, so no ADL reserve is kept here, and 1800 of the venue's 2400 per-IP weight leaves room for the
- * main thread's unwind and native-spread calls. Both budgets still back off on the venue-reported IP weight (IP_CEILING),
- * and a rate-limit cooldown (429/418) started on either thread is copied to the other (`cooldown` messages).
+ * The worker's own Aster request budget (docs/aster-wick.md 18.4). It is not shared with the main thread: 1800 of the
+ * venue's 2400 per-IP weight leaves room for the main thread's native-spread calls and the wick's own crash cleanup there
+ * (the ASTER pairs, their ADL reserve and the bilateral unwind are retired, docs/pair-removal.md). Both budgets still back
+ * off on the venue-reported IP weight (IP_CEILING), and a rate-limit cooldown (429/418) started on either thread is copied
+ * to the other (`cooldown` messages).
  */
-export const WICK_WORKER_BUDGET = { limitPerMinute: 1_800, adlReserve: 0 } as const;
+export const WICK_WORKER_BUDGET = { limitPerMinute: 1_800 } as const;
 
 export interface WickWorkerData {
   kind: typeof WICK_WORKER_KIND;

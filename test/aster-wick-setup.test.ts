@@ -349,7 +349,7 @@ test('常驻管理器完整热启停周期：未配置 -> 页面激活 -> 运行
     return { release: () => { for (const k of keys) activeLocks.delete(k); } };
   };
 
-  const client = new AsterClient({ budget: new RequestBudget({ limitPerMinute: 1200, adlReserve: 200 }) });
+  const client = new AsterClient({ budget: new RequestBudget({ limitPerMinute: 1200 }) });
   const mgr = openAsterWick({
     oilBinanceBinding: OIL_BINDING,
     oilBinanceCredentials: { apiKey: OIL_API_KEY, apiSecret: OIL_API_SECRET },
@@ -494,7 +494,7 @@ test('config.json 托管优先且页面只读；启动期磁盘凭据冲突降�
   const dir = tempDir();
   const store = openStore(join(dir, 'exec.sqlite'));
   const { binance } = createSimulatedVenues(Date.now);
-  const client = new AsterClient({ budget: new RequestBudget({ limitPerMinute: 1200, adlReserve: 200 }) });
+  const client = new AsterClient({ budget: new RequestBudget({ limitPerMinute: 1200 }) });
 
   try {
     // Write a page file on disk first
@@ -572,7 +572,7 @@ test('R3 边界：空仓 halted 允许移除防卡死、有 attention 拒绝移�
   const store = openStore(join(dir, 'exec.sqlite'));
   const { binance } = createSimulatedVenues(Date.now);
   binance.openAccount(OIL_BINDING.accountId, { BTCUSDT: 'one-way', ALGOUSDT: 'one-way' });
-  const client = new AsterClient({ budget: new RequestBudget({ limitPerMinute: 1200, adlReserve: 200 }) });
+  const client = new AsterClient({ budget: new RequestBudget({ limitPerMinute: 1200 }) });
 
   const makeMgr = () => openAsterWick({
     oilBinanceBinding: OIL_BINDING,
@@ -776,7 +776,7 @@ test('独立复核：页面换绑与托管重启都拒绝重放旧账户已终�
     anchorPrice: '100', targetBps: 50, status: 'filled', positionId: null, createdAt: 10, updatedAt: 20, closedAt: 20 });
   ledger.close();
   writeLastAccount(dir, { asterUser: USER_A, binanceAccountId: OIL_BINDING.accountId, binanceSource: 'oil' });
-  const source = { asterClient: new AsterClient({ budget: new RequestBudget({ limitPerMinute: 1200, adlReserve: 200 }) }),
+  const source = { asterClient: new AsterClient({ budget: new RequestBudget({ limitPerMinute: 1200 }) }),
     executorDb: db.db, oilBinanceBinding: OIL_BINDING, oilBinanceCredentials: { apiKey: OIL_API_KEY, apiSecret: OIL_API_SECRET }, otherAddresses: () => [] };
   const { binance } = createSimulatedVenues(Date.now);
   let lookups = 0, subscriptions = 0, sends = 0;
@@ -811,7 +811,7 @@ test('HTTP 路由鉴权、双向 MEV 钱包防撞与前端表单纯函数校验'
   const dir = tempDir();
   const store = openStore(join(dir, 'exec.sqlite'));
   const { binance } = createSimulatedVenues(Date.now);
-  const client = new AsterClient({ budget: new RequestBudget({ limitPerMinute: 1200, adlReserve: 200 }) });
+  const client = new AsterClient({ budget: new RequestBudget({ limitPerMinute: 1200 }) });
 
   let wickMgr!: ReturnType<typeof openAsterWick>;
   const mevMgr = openMev(
@@ -922,7 +922,7 @@ test('原生 Aster 与接针保存互斥：两个方向的核验/写盘交错都
       oilBinanceBinding: OIL_BINDING,
       oilBinanceCredentials: { apiKey: OIL_API_KEY, apiSecret: OIL_API_SECRET },
       otherAddresses: () => native.walletAddresses(),
-      asterClient: new AsterClient({ budget: new RequestBudget({ limitPerMinute: 1200, adlReserve: 200 }) }),
+      asterClient: new AsterClient({ budget: new RequestBudget({ limitPerMinute: 1200 }) }),
       executorDb: store.db,
     }, dir, {
       locks: async () => { if (first === 'wick') { lockStarted(); await lockGate; } return { release() {} }; },
@@ -968,8 +968,8 @@ test('原生 Aster 与接针保存互斥：两个方向的核验/写盘交错都
 test('P1-2/P2-6 并发与宿主 HTTP 边界：MEV 并发同密钥竞态、写盘失败释放锁、L207 失败不复活、真实 HTTP 401/403/413 与畸形 JSON 零泄密', async () => {
   const dir = tempDir();
   const store = openStore(join(dir, 'exec.sqlite'));
-  const { binance, aster, asterTrading } = createSimulatedVenues(Date.now);
-  const client = new AsterClient({ budget: new RequestBudget({ limitPerMinute: 1200, adlReserve: 200 }) });
+  const { binance } = createSimulatedVenues(Date.now);
+  const client = new AsterClient({ budget: new RequestBudget({ limitPerMinute: 1200 }) });
 
   let wickMgr!: ReturnType<typeof openAsterWick>;
   const mevMgr = openMev(
@@ -1015,7 +1015,7 @@ test('P1-2/P2-6 并发与宿主 HTTP 边界：MEV 并发同密钥竞态、写盘
   const { ctx, stop } = makeFakeRunContext();
   const loopPromise = wickMgr.loop(ctx);
 
-  const executor = createExecutor({ store, connectors: [binance], transfers: aster, adl: asterTrading, positions: asterTrading });
+  const executor = createExecutor({ store, connectors: [binance] });
   const server = createExecutorServer({
     executor,
     accessToken: 'wick-http-token-01',
@@ -1116,7 +1116,7 @@ test('R3 重启恢复与凭据管理集成：重启自动恢复影子、setup �
   const dir = tempDir();
   const store = openStore(join(dir, 'executor.sqlite'));
   const { binance } = createSimulatedVenues(Date.now);
-  const client = new AsterClient({ budget: new RequestBudget({ limitPerMinute: 1200, adlReserve: 200 }) });
+  const client = new AsterClient({ budget: new RequestBudget({ limitPerMinute: 1200 }) });
 
   const stubWsFactory = () => {
     const listeners = new Map<string, Set<(ev: unknown) => void>>();
@@ -1280,7 +1280,7 @@ test('R3 重启恢复与凭据管理集成：重启自动恢复影子、setup �
 test('P1-15 AsterWickManager.isStartingOrDegraded 覆盖 starting / mutating / error 降级态（L205 fail-closed）', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'wick-p1-15-'));
   const store = openStore(join(dir, 'service.sqlite'));
-  const client = new AsterClient({ budget: new RequestBudget({ limitPerMinute: 1200, adlReserve: 200 }) });
+  const client = new AsterClient({ budget: new RequestBudget({ limitPerMinute: 1200 }) });
   const { binance } = createSimulatedVenues(Date.now);
   const stubWsFactory = () => {
     const listeners = new Map<string, Set<(ev: unknown) => void>>();

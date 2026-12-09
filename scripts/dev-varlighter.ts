@@ -1577,8 +1577,8 @@ const client = createDexClient(socket);
 const forward = { page: client.page };
 await client.pushToken({ seq: Date.now(), token: '', problem: '' });
 const store = openStore(join(dir, 'executor.sqlite'));
-const { binance, bybit, aster, asterTrading } = createSimulatedVenues(Date.now);
-const executor = createExecutor({ store, connectors: [binance, bybit], transfers: aster, adl: asterTrading, positions: asterTrading });
+const { binance, bybit } = createSimulatedVenues(Date.now);
+const executor = createExecutor({ store, connectors: [binance, bybit] });
 if (!executor.acquire()) throw new Error('写入租约被占用');
 const run = runExecutor({
   executor, store, dir, port, app, passes: [],

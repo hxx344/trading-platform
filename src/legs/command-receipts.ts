@@ -15,9 +15,7 @@ interface CommandIdentity {
   refusal_message: string | null;
 }
 
-interface CommandReceipt extends CommandIdentity {
-  pair_identity: string | null;
-}
+type CommandReceipt = CommandIdentity;
 
 interface CommandInput {
   requestId: string; kind: string; digest: string; session: string; target: string; acceptedAt: number;
@@ -44,6 +42,7 @@ export function installCommandReceipts(db: DatabaseSync): void {
     CREATE TABLE IF NOT EXISTS trade_request_identities (
       request_id TEXT PRIMARY KEY, kind TEXT NOT NULL, digest TEXT NOT NULL, session TEXT NOT NULL,
       job_id TEXT NOT NULL, accepted_at INTEGER NOT NULL, refusal_code TEXT, refusal_message TEXT);
+    -- The retired ASTER pairs' identity projection (docs/pair-removal.md): kept for a rollback, no longer written or read.
     CREATE TABLE IF NOT EXISTS trade_request_receipts (
       request_id TEXT PRIMARY KEY, kind TEXT NOT NULL, digest TEXT NOT NULL, session TEXT NOT NULL,
       job_id TEXT NOT NULL, pair_identity TEXT NOT NULL);
@@ -116,15 +115,7 @@ export function readCommandReceipt(db: DatabaseSync, requestId: string, scope?: 
   const identity = readIdentity(db, requestId, { visibility: scope })
     ?? (!scope || scope.kind === 'native-start' ? readNativeStart(db, requestId) : undefined);
   if (!identity || (scope && (scope.kind !== identity.kind || scope.session !== identity.session))) return;
-  let pairIdentity: string | null = null;
-  if (['transfer-enable', 'transfer-config', 'adl-config'].includes(identity.kind)) {
-    try {
-      const projection = db.prepare('SELECT pair_identity FROM trade_request_receipts WHERE request_id=? AND kind=? AND session=? AND job_id=? AND digest=?')
-        .get(requestId, identity.kind, identity.session, identity.job_id, identity.digest)?.pair_identity;
-      if (typeof projection === 'string') pairIdentity = projection;
-    } catch { /* The committed identity remains authoritative. */ }
-  }
-  return { ...identity, pair_identity: pairIdentity };
+  return identity;
 }
 
 export function replayedCommand(db: DatabaseSync, requestId: string, kind: string, digest: string, session: string, { acceptedOnly = false, target }: { acceptedOnly?: boolean; target?: string } = {}): CommandIdentity | undefined {
@@ -190,19 +181,11 @@ export function recordCommandRefusal(db: DatabaseSync, command: CommandInput, er
   } catch (error) { rethrowCommandWrite(error); }
 }
 
-export function recordCommand(db: DatabaseSync, { requestId, kind, digest, session, target, acceptedAt, pairIdentity }: CommandInput & { pairIdentity?: string }): void {
+export function recordCommand(db: DatabaseSync, { requestId, kind, digest, session, target, acceptedAt }: CommandInput): void {
   try {
     db.prepare('INSERT INTO commands(request_id, kind, digest, session, job_id, accepted_at) VALUES (?, ?, ?, ?, ?, ?)')
       .run(requestId, kind, digest, session, target, acceptedAt);
   } catch (error) { rethrowCommandWrite(error); }
-  if (pairIdentity === undefined) return;
-  try {
-    db.prepare('INSERT INTO trade_request_receipts(request_id, kind, digest, session, job_id, pair_identity) VALUES (?, ?, ?, ?, ?, ?)')
-      .run(requestId, kind, digest, session, target, pairIdentity);
-  } catch (error) {
-    // A normal command can still proceed if the original transaction holds and the pair projection is unavailable.
-    if (!db.isTransaction) throw error;
-  }
 }
 
 /** A committed receipt still identifies the original command if its current result cannot be read. */

@@ -1483,7 +1483,7 @@ test('期权：启动检查要求期权交易权限、绑定 IP、UID 一致，�
   assert.match(String(bybitPermissionProblem({ readOnly: 0, permissions: { ContractTrade: ['Order'], Derivatives: [], Wallet: [], Spot: [], Options: ['OptionsTrade'] } })), /请关闭：期权/);
 });
 
-test('期权：配置缺省值与校验；只配 options 时 pairs 可省略，密钥须有 bybitOptions', () => {
+test('期权：配置缺省值与校验；只配 options 即可启动，密钥须有 bybitOptions', () => {
   const config = parseOptionsConfig({ accountId: UID, limits: { maxRiskUsd: 500, maxMarginUsd: 1_000 } });
   assert.deepEqual({ ...config, limits: undefined }, { accountId: UID, limits: undefined, legQty: '1', strategyMode: 'iron_condor', marginMode: 'REGULAR_MARGIN', orderTimeoutSeconds: 600, feeRate: 0.0003, marginBufferPct: 0.10, autoOpen: false, openHourUtc: 21, openMinuteUtc: 0, openWindowSeconds: 60, marketFallback: false });
   assert.match(optionsSummary(config), /期权账户 Bybit \*\*\*5678.*定时开仓配置关）$/);
@@ -1498,9 +1498,9 @@ test('期权：配置缺省值与校验；只配 options 时 pairs 可省略，�
   assert.throws(() => parseOptionsConfig({ accountId: UID, limits: { maxRiskUsd: 1, maxMarginUsd: 1 }, orderTimeoutSeconds: 10 }), /orderTimeoutSeconds/);
   assert.throws(() => parseOptionsConfig({ accountId: UID, limits: { maxRiskUsd: 1, maxMarginUsd: 1 }, extra: 1 }), /不支持的字段/);
   const service = parseServiceConfig({ secretsFile: '/etc/x/secrets.json', options: { accountId: UID, limits: { maxRiskUsd: 500, maxMarginUsd: 1_000 } } });
-  assert.deepEqual(service.pairs, []);
+  assert.equal(service.retiredPairs, undefined);
   assert.equal(service.options?.accountId, UID);
-  assert.throws(() => parseServiceConfig({ secretsFile: '/etc/x/secrets.json' }), /缺少字段：pairs/);
+  assert.equal(parseServiceConfig({ secretsFile: '/etc/x/secrets.json' }).options, undefined, '没有 options 时配置里没有它');
   assert.throws(() => parseServiceSecrets({ accounts: {} }, [], [], true), /bybitOptions/);
   assert.equal(parseServiceSecrets({ accounts: {}, bybitOptions: CREDENTIALS }, [], [], true).bybitOptions?.apiKey, CREDENTIALS.apiKey);
   assert.throws(() => parseServiceSecrets({ accounts: {}, bybitOptions: CREDENTIALS }, [], []), /不支持的字段/);

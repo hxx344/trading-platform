@@ -178,7 +178,7 @@ export function UpdateStatus({ onExpired, onOpen }: { onExpired: () => void; onO
         {view ? <RollbackPreviewPanel onExpired={onExpired} /> : null}
         {review ? <section ref={reviewElement} tabIndex={-1} className="update-review" aria-labelledby="update-review-title"><h3 id="update-review-title">确认本次更新</h3>
           <p>将从 {view?.current.version} 更新到 {review}。服务器会校验程序包和配置，按组件更新。更新结果和回退情况可在此查看。</p>
-          <p>只更新页面或控制面时，交易、划转和 ADL 会继续运行。执行面需要重启时，任务会短暂停顿，随后按已保存的进度恢复。</p>
+          <p>只更新页面或控制面时，交易会继续运行。执行面需要重启时，任务会短暂停顿，随后按已保存的进度恢复。</p>
           {reviewInvalid ? <p role="alert">最新版本已变化，请返回重新查看。</p> : null}
         </section> : view?.available && !running ? <p className="update-footnote">可在这里升级到最新正式版。</p> : null}
       </div>

@@ -35,8 +35,8 @@ test('成交有新增、删除、同时间修订，元数据更新后仅传差�
 
 test('展示资料的版本协商仅适用于列出的读取，执行盘口、在途单、预览与写入实时查询', () => {
   for (const path of ['/api/asset/positions', '/api/asset/fills', '/api/asset/cash-flows', '/api/oil/pnl', '/api/options/performance', '/api/options/iv',
-    '/api/monitor/hynix/quote', '/api/monitor/oil/exchanges/bybit/funding-history', '/api/transfer-pairs/oil/balances',
-    '/api/adl/pairs/gold/incidents', '/api/logs/problems', '/api/news', '/api/news/moves', '/api/apyx', '/api/apyx/history',
+    '/api/monitor/hynix/quote', '/api/monitor/oil/exchanges/bybit/funding-history',
+    '/api/logs/problems', '/api/news', '/api/news/moves', '/api/apyx', '/api/apyx/history',
     '/api/varlighter/arb/history', '/api/varlighter/scalp/telemetry', '/api/varlighter/scalp/profit',
     '/api/fundingbook/state', '/api/fundingbook/round',
     '/api/aster-wick/telemetry', '/api/aster-wick/history',
@@ -46,6 +46,8 @@ test('展示资料的版本协商仅适用于列出的读取，执行盘口、�
   }
   for (const path of ['/api/oil/state', '/api/oil/market', '/api/hynix/state', '/api/hynix/market', '/api/goldoil/state', '/api/goldoil/market',
     '/api/state', '/api/jobs/1',
+    // The retired ASTER pairs' reads (docs/pair-removal.md).
+    '/api/transfer-pairs/oil/balances', '/api/transfer-pairs/oil/history', '/api/adl/pairs/gold/incidents',
     '/api/options/state', '/api/options/market', '/api/options/preview', '/api/options/rfq',
     '/api/monitor/oil/exchanges/variational/session', '/api/read-token',
     '/api/varlighter/symbol', '/api/varlighter/readiness', '/api/varlighter/entropy-cost', '/api/feishu-alerts',

@@ -20,12 +20,13 @@ export const TRADE_REQUEST_CONFLICT_CODE = 'request_reused';
 export const TRADE_REQUEST_REJECTION_CODES = ['invalid_request', 'precondition_failed', 'not_permitted'] as const;
 export type TradeRequestRejectionCode = typeof TRADE_REQUEST_REJECTION_CODES[number];
 
-export const TRADE_REQUEST_DOMAINS = ['execution', 'oil-rules', 'aster', 'aster-gtx', 'aster-wick', 'apyx', 'dex', 'options', 'mev'] as const;
+// The retired ASTER pairs' `aster` and `aster-gtx` domains are gone (docs/pair-removal.md); a page that still holds one drops it.
+export const TRADE_REQUEST_DOMAINS = ['execution', 'oil-rules', 'aster-wick', 'apyx', 'dex', 'options', 'mev'] as const;
 export type TradeRequestDomain = typeof TRADE_REQUEST_DOMAINS[number];
 
 export const EXECUTION_REQUEST_ID_PREFIX = 'exec-v1-';
 export const usesExecutionRequestIds = (domain: TradeRequestDomain | undefined): boolean =>
-  domain === 'execution' || domain === 'aster' || domain === 'oil-rules';
+  domain === 'execution' || domain === 'oil-rules';
 
 export function tradeRequestIdForDomain(domain: TradeRequestDomain, uuid: string): string {
   return usesExecutionRequestIds(domain) ? EXECUTION_REQUEST_ID_PREFIX + uuid : uuid;

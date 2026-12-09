@@ -68,6 +68,7 @@ interface BookMetrics {
   minDepth50Usd: number;
   slip5kBps: number;
   slip2kBps: number;
+  slip500Bps: number;
 }
 
 /** Compute 50bps cumulative depth and weighted execution slippage (in bps) from L2 bids/asks. */
@@ -117,6 +118,7 @@ export function computeDepthMetrics(bids: readonly [string, string][], asks: rea
 
   const slip5kBps = Math.max(sideSlip(bids, 5_000, false), sideSlip(asks, 5_000, true));
   const slip2kBps = Math.max(sideSlip(bids, 2_000, false), sideSlip(asks, 2_000, true));
+  const slip500Bps = Math.max(sideSlip(bids, 500, false), sideSlip(asks, 500, true));
 
   return {
     mid,
@@ -125,6 +127,7 @@ export function computeDepthMetrics(bids: readonly [string, string][], asks: rea
     minDepth50Usd: Math.round(Math.min(bidDepth50Usd, askDepth50Usd)),
     slip5kBps: Number(slip5kBps.toFixed(2)),
     slip2kBps: Number(slip2kBps.toFixed(2)),
+    slip500Bps: Number(slip500Bps.toFixed(2)),
   };
 }
 
@@ -412,15 +415,15 @@ export class UniverseScanner {
       });
     }
 
-    // Prioritize allowlist + highest Binance/Aster activity candidates for depth probes (cap probes to preserve rate budget)
+    // Prioritize allowlist + balanced dual-venue log activity so thick-book caps don't starve active mid/small caps
     candidates.sort((a, b) => {
       const aAllow = allowSet.has(a.symbol) ? 1 : 0;
       const bAllow = allowSet.has(b.symbol) ? 1 : 0;
       if (aAllow !== bAllow) return bAllow - aAllow;
-      return (b.binanceVol24hUsd * Math.log10(Math.max(b.asterVol24hUsd, 10_000)))
-        - (a.binanceVol24hUsd * Math.log10(Math.max(a.asterVol24hUsd, 10_000)));
+      return (Math.log10(Math.max(b.binanceVol24hUsd, 100_000)) * Math.log10(Math.max(b.asterVol24hUsd, 10_000)))
+        - (Math.log10(Math.max(a.binanceVol24hUsd, 100_000)) * Math.log10(Math.max(a.asterVol24hUsd, 10_000)));
     });
-    const probeLimit = Math.min(candidates.length, Math.max(config.maxSymbols * 2, 60));
+    const probeLimit = Math.min(candidates.length, Math.max(config.maxSymbols * 2, 140));
     const toProbe = candidates.slice(0, probeLimit);
 
     const probed = await runPool(toProbe, DEPTH_CONCURRENCY, signal, async cand => {
@@ -454,7 +457,7 @@ export class UniverseScanner {
         continue;
       }
 
-      // Classify A / B tier
+      // Classify A / B / C tier
       let tier: WickTier | null = null;
       let slipBps = binMetrics.slip5kBps;
       if (binMetrics.minDepth50Usd >= config.tierAMinDepth50BpsUsd && binMetrics.slip5kBps <= config.tierAMaxSlip5kBps) {
@@ -463,11 +466,14 @@ export class UniverseScanner {
       } else if (binMetrics.minDepth50Usd >= config.tierBMinDepth50BpsUsd && binMetrics.slip2kBps <= config.tierBMaxSlip2kBps) {
         tier = 'B';
         slipBps = binMetrics.slip2kBps;
+      } else if (binMetrics.minDepth50Usd >= config.tierCMinDepth50BpsUsd && binMetrics.slip500Bps <= config.tierCMaxSlip500Bps) {
+        tier = 'C';
+        slipBps = binMetrics.slip500Bps;
       }
       if (!tier) {
         excluded.push({
           symbol: cand.symbol,
-          reason: `Binance 50bps 深度不足或滑点过大（深度 $${binMetrics.minDepth50Usd.toLocaleString()}，2k滑点 ${binMetrics.slip2kBps} bps）`,
+          reason: `Binance 50bps 深度不足或滑点过大（深度 $${binMetrics.minDepth50Usd.toLocaleString()}，2k滑点 ${binMetrics.slip2kBps} bps，500滑点 ${binMetrics.slip500Bps} bps）`,
           category: 'depth',
         });
         continue;
@@ -483,7 +489,7 @@ export class UniverseScanner {
 
       // Higher Binance/Aster depth ratio = easier for Aster to wick while Binance absorbs hedge cleanly
       const depthRatio = binMetrics.minDepth50Usd / Math.max(astMetrics.minDepth50Usd, 1_000);
-      const tierBonus = tier === 'A' ? 1.5 : 1.0;
+      const tierBonus = tier === 'A' ? 1.5 : tier === 'B' ? 1.0 : 0.7;
       const score = Number((tierBonus * Math.min(depthRatio, 30) * Math.log10(Math.max(cand.asterVol24hUsd, 10_000))).toFixed(2));
       const prevEma = prevEmaBasis.get(cand.symbol);
       const clampedEma = prevEma !== undefined ? prevEma : Math.max(-25, Math.min(25, liveBasisBps));

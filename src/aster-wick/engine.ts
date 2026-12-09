@@ -1646,12 +1646,16 @@ export class WickEngine {
   saveConfig(input: { requestId: string; expectedRevision: number; config: unknown }, sessionId: string): Promise<WickStateView> {
     return this.runIdempotent('config', input.requestId, sessionId, { expectedRevision: input.expectedRevision, config: input.config }, 'aster-wick-config', async () => {
       const normalized = normalizeWickConfig(input.config, this.config);
+      const prevConfig = this.config;
       const saved = this.store.saveConfig(normalized, input.expectedRevision, this.now());
       if (!saved) {
         throw new ContractError(409, 'revision_conflict', `配置版本已变更（当前版本 ${this.configRevision}），请刷新后再保存`);
       }
       this.config = saved.config;
       this.configRevision = saved.revision;
+      if (this.scannerConfigChanged(prevConfig, saved.config)) {
+        this.lastScanAt = 0;
+      }
       this.readGeneration++;
       await this.recorder.updateConfig({
         sessionId: this.sessionId,
@@ -2014,6 +2018,7 @@ export class WickEngine {
     const ema = this.quoter.getEmaBasisMap();
     const active = this.universe.active.map(u => ({
       ...u,
+      basisPaused: this.quoter.isBasisPaused(u, this.config, this.universe.scannedAt),
       emaBasisBps: ema.get(u.symbol) ?? u.emaBasisBps,
       momentumCoolingUntil: this.quoter.getMomentumCoolUntil(u.symbol),
     }));
@@ -2085,11 +2090,31 @@ export class WickEngine {
 
   // ---- Internal loop steps (non-blocking slow jobs to preserve budget & 1s risk cadence, P1-1) --------
 
+  private scannerConfigChanged(prev: WickConfig, next: WickConfig): boolean {
+    return prev.maxSymbols !== next.maxSymbols
+      || prev.excludeTopCaps !== next.excludeTopCaps
+      || prev.allowMultiplier !== next.allowMultiplier
+      || prev.minAsterVol24hUsd !== next.minAsterVol24hUsd
+      || prev.minBinanceVol24hUsd !== next.minBinanceVol24hUsd
+      || prev.tierAMinDepth50BpsUsd !== next.tierAMinDepth50BpsUsd
+      || prev.tierAMaxSlip5kBps !== next.tierAMaxSlip5kBps
+      || prev.tierBMinDepth50BpsUsd !== next.tierBMinDepth50BpsUsd
+      || prev.tierBMaxSlip2kBps !== next.tierBMaxSlip2kBps
+      || prev.tierCMinDepth50BpsUsd !== next.tierCMinDepth50BpsUsd
+      || prev.tierCMaxSlip500Bps !== next.tierCMaxSlip500Bps
+      || prev.maxPriceDivergencePct !== next.maxPriceDivergencePct
+      || prev.maxLiveBasisBps !== next.maxLiveBasisBps
+      || prev.maxAbsFundingRatePct !== next.maxAbsFundingRatePct
+      || prev.fundingFreezeMin !== next.fundingFreezeMin
+      || prev.allowlist.join(',') !== next.allowlist.join(',')
+      || prev.denylist.join(',') !== next.denylist.join(',');
+  }
+
   private shadowStateMeta(symbol: string): WickRecordingStateMeta {
     const entry = this.universeBySymbol.get(symbol);
     return {
       cooling: this.quoter.getMomentumCoolUntil(symbol) !== null,
-      basisPaused: entry?.basisPaused ?? false,
+      basisPaused: entry ? this.quoter.isBasisPaused(entry, this.config, this.universe.scannedAt) : false,
       fundingPaused: entry?.fundingPaused ?? false,
       hasPosition: this.shadowPositionSymbols.has(symbol),
     };
@@ -2528,6 +2553,7 @@ export class WickEngine {
 
       await this.quoter.reconcileAll({
         universe: this.universe.active,
+        universeScannedAt: this.universe.scannedAt,
         config: this.config,
         mode: this.mode,
         canOpenNew,

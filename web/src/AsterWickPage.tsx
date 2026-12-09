@@ -21,6 +21,7 @@ import { tradeRequestWritePath } from '../../src/trade-request.ts';
 import {
   ASTER_WICK_BASE,
   ASTER_WICK_TABS,
+  applyBalancedL1Preset,
   asterWickHref,
   configToDraft,
   DIRECTION_LABELS,
@@ -666,7 +667,7 @@ function OverviewTab({ state, telemetry, liveError, write, onChanged }: {
 
 function UniverseTab({ state, onExpired }: { state: WickStateView; onExpired: () => void }) {
   const res = useLiveResource<UniverseView>(UNIVERSE_PATH, { intervalMs: 5_000, timeoutMs: 10_000, onExpired });
-  const [tierFilter, setTierFilter] = useState<'ALL' | 'A' | 'B'>('ALL');
+  const [tierFilter, setTierFilter] = useState<'ALL' | 'A' | 'B' | 'C'>('ALL');
   const [search, setSearch] = useState('');
   const [excludedOpen, setExcludedOpen] = useState(false);
   const initOpenRef = useRef(false);
@@ -718,7 +719,7 @@ function UniverseTab({ state, onExpired }: { state: WickStateView; onExpired: ()
         <div className="wb-toolbar">
           <input className="aw-input aw-search" type="search" placeholder="筛选币种（如 ALGO）" value={search} onChange={e => setSearch(e.target.value)} aria-label="筛选币种" />
           <div className="vl-seg" role="group" aria-label="按档位筛选">
-            {(['ALL', 'A', 'B'] as const).map(k => (
+            {(['ALL', 'A', 'B', 'C'] as const).map(k => (
               <button key={k} type="button" aria-pressed={tierFilter === k} onClick={() => setTierFilter(k)}>
                 {k === 'ALL' ? '全部' : `${k} 档`}
               </button>
@@ -752,7 +753,7 @@ function UniverseTab({ state, onExpired }: { state: WickStateView; onExpired: ()
                 const cooling = u.momentumCoolingUntil !== null && u.momentumCoolingUntil > data.at;
                 return <tr key={u.symbol}>
                   <td><strong>{u.symbol}</strong></td>
-                  <td><Badge tone={u.tier === 'A' ? 'ok' : 'info'}>{u.tier} 档</Badge></td>
+                  <td><Badge tone={u.tier === 'A' ? 'ok' : u.tier === 'B' ? 'info' : 'warn'}>{u.tier} 档</Badge></td>
                   <td className="aw-mono">{formatCompactUsd(u.binanceDepth50BpsUsd)}</td>
                   <td className="aw-mono">{formatCompactUsd(u.asterDepth50BpsUsd)}</td>
                   <td className="aw-mono">{u.binanceSlipBps.toFixed(1)} bps</td>
@@ -843,6 +844,11 @@ function SettingsTab({ state, setup, liveError, write, onChanged, onCredentialsC
     setDirty(false);
   };
 
+  const applyPreset = () => {
+    setDirty(true);
+    setDraft(prev => applyBalancedL1Preset(prev));
+  };
+
   const save = () => {
     if (!validation.ok || write.busy !== null || hasConflict || liveError !== null) return;
     const expectedRev = base.rev;
@@ -879,6 +885,7 @@ function SettingsTab({ state, setup, liveError, write, onChanged, onCredentialsC
       <div className="panel-heading">
         <h2>参数与风控设置（当前修订 #{state.configRevision}{dirty ? ` · 编辑自 #${base.rev}` : ''}）</h2>
         <div className="wb-toolbar">
+          <button type="button" className="button secondary" disabled={write.busy !== null} onClick={applyPreset}>填入：均衡扩容 · 聚焦 L1</button>
           <button type="button" className="button secondary" disabled={!dirty || write.busy !== null} onClick={reset}>放弃修改</button>
           <button type="button" className="button primary" disabled={!dirty || !validation.ok || hasConflict || liveError !== null || write.busy !== null} onClick={save}>
             <Save size={14} aria-hidden="true" />保存配置
@@ -890,7 +897,7 @@ function SettingsTab({ state, setup, liveError, write, onChanged, onCredentialsC
         <fieldset className="aw-fieldset">
           <legend>1. 自动选币门槛</legend>
           <div className="aw-grid">
-            <label className="aw-field"><span>最大监控币数 (1–50)</span><input className="aw-input" value={draft.maxSymbols} onChange={e => setField('maxSymbols', e.target.value)} /></label>
+            <label className="aw-field"><span>最大监控币数 (1–80)</span><input className="aw-input" value={draft.maxSymbols} onChange={e => setField('maxSymbols', e.target.value)} /></label>
             <label className="aw-field"><span>选币刷新周期 (秒)</span><input className="aw-input" value={draft.scanIntervalSec} onChange={e => setField('scanIntervalSec', e.target.value)} /></label>
             <label className="aw-field"><span>Aster 24h 最低量 ($)</span><input className="aw-input" value={draft.minAsterVol24hUsd} onChange={e => setField('minAsterVol24hUsd', e.target.value)} /></label>
             <label className="aw-field"><span>Binance 24h 最低量 ($)</span><input className="aw-input" value={draft.minBinanceVol24hUsd} onChange={e => setField('minBinanceVol24hUsd', e.target.value)} /></label>
@@ -898,6 +905,8 @@ function SettingsTab({ state, setup, liveError, write, onChanged, onCredentialsC
             <label className="aw-field"><span>A 档 5k 最大滑点 (bps)</span><input className="aw-input" value={draft.tierAMaxSlip5kBps} onChange={e => setField('tierAMaxSlip5kBps', e.target.value)} /></label>
             <label className="aw-field"><span>B 档 50bps 最低深度 ($)</span><input className="aw-input" value={draft.tierBMinDepth50BpsUsd} onChange={e => setField('tierBMinDepth50BpsUsd', e.target.value)} /></label>
             <label className="aw-field"><span>B 档 2k 最大滑点 (bps)</span><input className="aw-input" value={draft.tierBMaxSlip2kBps} onChange={e => setField('tierBMaxSlip2kBps', e.target.value)} /></label>
+            <label className="aw-field"><span>C 档 50bps 最低深度 ($)</span><input className="aw-input" value={draft.tierCMinDepth50BpsUsd} onChange={e => setField('tierCMinDepth50BpsUsd', e.target.value)} /></label>
+            <label className="aw-field"><span>C 档 500 最大滑点 (bps)</span><input className="aw-input" value={draft.tierCMaxSlip500Bps} onChange={e => setField('tierCMaxSlip500Bps', e.target.value)} /></label>
             <label className="aw-field"><span>基差暂停阈值 (bps)</span><input className="aw-input" value={draft.maxLiveBasisBps} onChange={e => setField('maxLiveBasisBps', e.target.value)} /></label>
             <label className="aw-field"><span>资金费绝对值上限 (%)</span><input className="aw-input" value={draft.maxAbsFundingRatePct} onChange={e => setField('maxAbsFundingRatePct', e.target.value)} /></label>
             <label className="aw-check"><input type="checkbox" checked={draft.excludeTopCaps} onChange={e => setField('excludeTopCaps', e.target.checked)} />排除主流大币（BTC/ETH/SOL 等）</label>
@@ -906,29 +915,39 @@ function SettingsTab({ state, setup, liveError, write, onChanged, onCredentialsC
         </fieldset>
 
         <fieldset className="aw-fieldset">
-          <legend>2. A / B 档梯度挂单与动量保护</legend>
+          <legend>2. A / B / C 档梯度挂单与动量保护</legend>
+          <p className="vl-note">T2 / T3 金额填 0 表示禁用该档（聚焦 L1，可显著减少挂单数与保证金占用）；点击右上角「填入：均衡扩容 · 聚焦 L1」可一键预填推荐参数，确认后再保存生效。</p>
           <div className="aw-grid">
             <label className="aw-field"><span>A 档 T1 偏离 (bps)</span><input className="aw-input" value={draft.tierABps1} onChange={e => setField('tierABps1', e.target.value)} /></label>
             <label className="aw-field"><span>A 档 T1 金额 ($)</span><input className="aw-input" value={draft.tierAUsd1} onChange={e => setField('tierAUsd1', e.target.value)} /></label>
             <label className="aw-field"><span>A 档 T2 偏离 (bps)</span><input className="aw-input" value={draft.tierABps2} onChange={e => setField('tierABps2', e.target.value)} /></label>
-            <label className="aw-field"><span>A 档 T2 金额 ($)</span><input className="aw-input" value={draft.tierAUsd2} onChange={e => setField('tierAUsd2', e.target.value)} /></label>
+            <label className="aw-field"><span>A 档 T2 金额 ($, 0禁用)</span><input className="aw-input" value={draft.tierAUsd2} onChange={e => setField('tierAUsd2', e.target.value)} /></label>
             <label className="aw-field"><span>A 档 T3 偏离 (bps)</span><input className="aw-input" value={draft.tierABps3} onChange={e => setField('tierABps3', e.target.value)} /></label>
-            <label className="aw-field"><span>A 档 T3 金额 ($)</span><input className="aw-input" value={draft.tierAUsd3} onChange={e => setField('tierAUsd3', e.target.value)} /></label>
+            <label className="aw-field"><span>A 档 T3 金额 ($, 0禁用)</span><input className="aw-input" value={draft.tierAUsd3} onChange={e => setField('tierAUsd3', e.target.value)} /></label>
             <label className="aw-field"><span>A 档单币单侧上限 ($)</span><input className="aw-input" value={draft.tierAMaxSideUsd} onChange={e => setField('tierAMaxSideUsd', e.target.value)} /></label>
             <label className="aw-field"><span>目标杠杆倍数</span><input className="aw-input" value={draft.leverage} onChange={e => setField('leverage', e.target.value)} /></label>
 
             <label className="aw-field"><span>B 档 T1 偏离 (bps)</span><input className="aw-input" value={draft.tierBBps1} onChange={e => setField('tierBBps1', e.target.value)} /></label>
             <label className="aw-field"><span>B 档 T1 金额 ($)</span><input className="aw-input" value={draft.tierBUsd1} onChange={e => setField('tierBUsd1', e.target.value)} /></label>
             <label className="aw-field"><span>B 档 T2 偏离 (bps)</span><input className="aw-input" value={draft.tierBBps2} onChange={e => setField('tierBBps2', e.target.value)} /></label>
-            <label className="aw-field"><span>B 档 T2 金额 ($)</span><input className="aw-input" value={draft.tierBUsd2} onChange={e => setField('tierBUsd2', e.target.value)} /></label>
+            <label className="aw-field"><span>B 档 T2 金额 ($, 0禁用)</span><input className="aw-input" value={draft.tierBUsd2} onChange={e => setField('tierBUsd2', e.target.value)} /></label>
             <label className="aw-field"><span>B 档 T3 偏离 (bps)</span><input className="aw-input" value={draft.tierBBps3} onChange={e => setField('tierBBps3', e.target.value)} /></label>
-            <label className="aw-field"><span>B 档 T3 金额 ($)</span><input className="aw-input" value={draft.tierBUsd3} onChange={e => setField('tierBUsd3', e.target.value)} /></label>
+            <label className="aw-field"><span>B 档 T3 金额 ($, 0禁用)</span><input className="aw-input" value={draft.tierBUsd3} onChange={e => setField('tierBUsd3', e.target.value)} /></label>
             <label className="aw-field"><span>B 档单币单侧上限 ($)</span><input className="aw-input" value={draft.tierBMaxSideUsd} onChange={e => setField('tierBMaxSideUsd', e.target.value)} /></label>
             <label className="aw-field"><span>逆向逼近急撤 (bps)</span><input className="aw-input" value={draft.shrinkTriggerBps} onChange={e => setField('shrinkTriggerBps', e.target.value)} /></label>
 
+            <label className="aw-field"><span>C 档 T1 偏离 (bps)</span><input className="aw-input" value={draft.tierCBps1} onChange={e => setField('tierCBps1', e.target.value)} /></label>
+            <label className="aw-field"><span>C 档 T1 金额 ($)</span><input className="aw-input" value={draft.tierCUsd1} onChange={e => setField('tierCUsd1', e.target.value)} /></label>
+            <label className="aw-field"><span>C 档 T2 偏离 (bps)</span><input className="aw-input" value={draft.tierCBps2} onChange={e => setField('tierCBps2', e.target.value)} /></label>
+            <label className="aw-field"><span>C 档 T2 金额 ($, 0禁用)</span><input className="aw-input" value={draft.tierCUsd2} onChange={e => setField('tierCUsd2', e.target.value)} /></label>
+            <label className="aw-field"><span>C 档 T3 偏离 (bps)</span><input className="aw-input" value={draft.tierCBps3} onChange={e => setField('tierCBps3', e.target.value)} /></label>
+            <label className="aw-field"><span>C 档 T3 金额 ($, 0禁用)</span><input className="aw-input" value={draft.tierCUsd3} onChange={e => setField('tierCUsd3', e.target.value)} /></label>
+            <label className="aw-field"><span>C 档单币单侧上限 ($)</span><input className="aw-input" value={draft.tierCMaxSideUsd} onChange={e => setField('tierCMaxSideUsd', e.target.value)} /></label>
             <label className="aw-field"><span>远离惰性改挂 (bps)</span><input className="aw-input" value={draft.expandTriggerBps} onChange={e => setField('expandTriggerBps', e.target.value)} /></label>
+
             <label className="aw-field"><span>1 秒动量撤单 (bps)</span><input className="aw-input" value={draft.momentum1sBps} onChange={e => setField('momentum1sBps', e.target.value)} /></label>
             <label className="aw-field"><span>5 秒动量撤单 (bps)</span><input className="aw-input" value={draft.momentum5sBps} onChange={e => setField('momentum5sBps', e.target.value)} /></label>
+            <label className="aw-field"><span>动量撤单冷却 (秒)</span><input className="aw-input" value={draft.momentumCooldownSec} onChange={e => setField('momentumCooldownSec', e.target.value)} /></label>
             <label className="aw-field"><span>BTC 1 分钟熔断 (bps)</span><input className="aw-input" value={draft.btc1mCrashBps} onChange={e => setField('btc1mCrashBps', e.target.value)} /></label>
           </div>
         </fieldset>

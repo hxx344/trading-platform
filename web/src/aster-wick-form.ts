@@ -192,6 +192,8 @@ export interface WickConfigDraft {
   tierAMaxSlip5kBps: string;
   tierBMinDepth50BpsUsd: string;
   tierBMaxSlip2kBps: string;
+  tierCMinDepth50BpsUsd: string;
+  tierCMaxSlip500Bps: string;
   maxLiveBasisBps: string;
   maxAbsFundingRatePct: string;
   tierABps1: string;
@@ -208,10 +210,18 @@ export interface WickConfigDraft {
   tierBBps3: string;
   tierBUsd3: string;
   tierBMaxSideUsd: string;
+  tierCBps1: string;
+  tierCUsd1: string;
+  tierCBps2: string;
+  tierCUsd2: string;
+  tierCBps3: string;
+  tierCUsd3: string;
+  tierCMaxSideUsd: string;
   shrinkTriggerBps: string;
   expandTriggerBps: string;
   momentum1sBps: string;
   momentum5sBps: string;
+  momentumCooldownSec: string;
   btc1mCrashBps: string;
   leverage: string;
   hedgeSlip1Bps: string;
@@ -248,6 +258,8 @@ export function configToDraft(cfg: WickConfig): WickConfigDraft {
     tierAMaxSlip5kBps: String(cfg.tierAMaxSlip5kBps),
     tierBMinDepth50BpsUsd: String(cfg.tierBMinDepth50BpsUsd),
     tierBMaxSlip2kBps: String(cfg.tierBMaxSlip2kBps),
+    tierCMinDepth50BpsUsd: String(cfg.tierCMinDepth50BpsUsd),
+    tierCMaxSlip500Bps: String(cfg.tierCMaxSlip500Bps),
     maxLiveBasisBps: String(cfg.maxLiveBasisBps),
     maxAbsFundingRatePct: String(cfg.maxAbsFundingRatePct),
     tierABps1: String(cfg.tierA.levels[0].bps),
@@ -264,10 +276,18 @@ export function configToDraft(cfg: WickConfig): WickConfigDraft {
     tierBBps3: String(cfg.tierB.levels[2].bps),
     tierBUsd3: String(cfg.tierB.levels[2].notionalUsd),
     tierBMaxSideUsd: String(cfg.tierB.maxSymbolSideUsd),
+    tierCBps1: String(cfg.tierC.levels[0].bps),
+    tierCUsd1: String(cfg.tierC.levels[0].notionalUsd),
+    tierCBps2: String(cfg.tierC.levels[1].bps),
+    tierCUsd2: String(cfg.tierC.levels[1].notionalUsd),
+    tierCBps3: String(cfg.tierC.levels[2].bps),
+    tierCUsd3: String(cfg.tierC.levels[2].notionalUsd),
+    tierCMaxSideUsd: String(cfg.tierC.maxSymbolSideUsd),
     shrinkTriggerBps: String(cfg.shrinkTriggerBps),
     expandTriggerBps: String(cfg.expandTriggerBps),
     momentum1sBps: String(cfg.momentum1sBps),
     momentum5sBps: String(cfg.momentum5sBps),
+    momentumCooldownSec: String(cfg.momentumCooldownSec),
     btc1mCrashBps: String(cfg.btc1mCrashBps),
     leverage: String(cfg.leverage),
     hedgeSlip1Bps: String(cfg.hedgeSlip1Bps),
@@ -293,6 +313,45 @@ export function configToDraft(cfg: WickConfig): WickConfigDraft {
   };
 }
 
+export function applyBalancedL1Preset(draft: WickConfigDraft): WickConfigDraft {
+  return {
+    ...draft,
+    maxSymbols: '60',
+    minAsterVol24hUsd: '50000',
+    minBinanceVol24hUsd: '3000000',
+    tierAMinDepth50BpsUsd: '35000',
+    tierAMaxSlip5kBps: '10',
+    tierBMinDepth50BpsUsd: '8000',
+    tierBMaxSlip2kBps: '18',
+    tierCMinDepth50BpsUsd: '3000',
+    tierCMaxSlip500Bps: '15',
+    tierABps1: '60',
+    tierAUsd1: '1500',
+    tierABps2: '120',
+    tierAUsd2: '0',
+    tierABps3: '200',
+    tierAUsd3: '0',
+    tierAMaxSideUsd: '3000',
+    tierBBps1: '80',
+    tierBUsd1: '600',
+    tierBBps2: '160',
+    tierBUsd2: '0',
+    tierBBps3: '260',
+    tierBUsd3: '0',
+    tierBMaxSideUsd: '1500',
+    tierCBps1: '100',
+    tierCUsd1: '300',
+    tierCBps2: '180',
+    tierCUsd2: '0',
+    tierCBps3: '300',
+    tierCUsd3: '0',
+    tierCMaxSideUsd: '600',
+    leverage: '5',
+    momentum1sBps: '45',
+    momentumCooldownSec: '8',
+  };
+}
+
 function parseFieldNum(raw: string, label: string, min: number, max: number, errors: string[], integer = false): number {
   const n = Number(raw.trim());
   if (raw.trim() === '' || !Number.isFinite(n)) {
@@ -309,9 +368,22 @@ function parseFieldNum(raw: string, label: string, min: number, max: number, err
   return n;
 }
 
+function parseLevelNotional(raw: string, label: string, allowZero: boolean, errors: string[]): number {
+  const n = Number(raw.trim());
+  if (raw.trim() === '' || !Number.isFinite(n)) {
+    errors.push(`${label}必须是有效数字`);
+    return allowZero ? 0 : 20;
+  }
+  if (allowZero && n === 0) return 0;
+  if (n < 20 || n > 50_000) {
+    errors.push(allowZero ? `${label}须为 0（禁用）或在 20 到 50000 之间` : `${label}须在 20 到 50000 之间`);
+  }
+  return n;
+}
+
 export function validateDraft(draft: WickConfigDraft, base: WickConfig): { ok: true; config: WickConfig } | { ok: false; errors: string[] } {
   const errors: string[] = [];
-  const maxSymbols = parseFieldNum(draft.maxSymbols, '最大监控币数', 1, 50, errors, true);
+  const maxSymbols = parseFieldNum(draft.maxSymbols, '最大监控币数', 1, 80, errors, true);
   const scanIntervalSec = parseFieldNum(draft.scanIntervalSec, '选币刷新周期(秒)', 60, 1800, errors, true);
   const minAsterVol24hUsd = parseFieldNum(draft.minAsterVol24hUsd, 'Aster 24h 最低成交额', 10_000, 100_000_000, errors);
   const minBinanceVol24hUsd = parseFieldNum(draft.minBinanceVol24hUsd, 'Binance 24h 最低成交额', 100_000, 1_000_000_000, errors);
@@ -319,38 +391,52 @@ export function validateDraft(draft: WickConfigDraft, base: WickConfig): { ok: t
   const tierAMaxSlip5kBps = parseFieldNum(draft.tierAMaxSlip5kBps, 'A 档 5k 最大滑点', 1, 100, errors);
   const tierBMinDepth50BpsUsd = parseFieldNum(draft.tierBMinDepth50BpsUsd, 'B 档 50bps 最低深度', 2_000, 5_000_000, errors);
   const tierBMaxSlip2kBps = parseFieldNum(draft.tierBMaxSlip2kBps, 'B 档 2k 最大滑点', 1, 150, errors);
+  const tierCMinDepth50BpsUsd = parseFieldNum(draft.tierCMinDepth50BpsUsd, 'C 档 50bps 最低深度', 1_000, 5_000_000, errors);
+  const tierCMaxSlip500Bps = parseFieldNum(draft.tierCMaxSlip500Bps, 'C 档 500 最大滑点', 1, 150, errors);
   const maxLiveBasisBps = parseFieldNum(draft.maxLiveBasisBps, '暂停开仓基差阈值', 5, 150, errors);
   const maxAbsFundingRatePct = parseFieldNum(draft.maxAbsFundingRatePct, '资金费绝对值上限(%)', 0.02, 2.0, errors);
 
   const aBps1 = parseFieldNum(draft.tierABps1, 'A 档第 1 档偏离(bps)', 20, 900, errors);
-  const aUsd1 = parseFieldNum(draft.tierAUsd1, 'A 档第 1 档金额($)', 20, 50_000, errors);
+  const aUsd1 = parseLevelNotional(draft.tierAUsd1, 'A 档第 1 档金额($)', false, errors);
   const aBps2 = parseFieldNum(draft.tierABps2, 'A 档第 2 档偏离(bps)', 20, 900, errors);
-  const aUsd2 = parseFieldNum(draft.tierAUsd2, 'A 档第 2 档金额($)', 20, 50_000, errors);
+  const aUsd2 = parseLevelNotional(draft.tierAUsd2, 'A 档第 2 档金额($)', true, errors);
   const aBps3 = parseFieldNum(draft.tierABps3, 'A 档第 3 档偏离(bps)', 20, 900, errors);
-  const aUsd3 = parseFieldNum(draft.tierAUsd3, 'A 档第 3 档金额($)', 20, 50_000, errors);
+  const aUsd3 = parseLevelNotional(draft.tierAUsd3, 'A 档第 3 档金额($)', true, errors);
   const aMax = parseFieldNum(draft.tierAMaxSideUsd, 'A 档单币单侧上限($)', 50, 100_000, errors);
   if (!(aBps1 < aBps2 && aBps2 < aBps3)) errors.push('A 档三档偏离 bps 必须严格递增');
   if (aMax < aUsd1) errors.push('A 档单币单侧上限不能小于第 1 档金额');
   if (aUsd1 + aUsd2 + aUsd3 > aMax * 2) errors.push('A 档三档金额之和不能超过单币单侧上限的 2 倍');
 
   const bBps1 = parseFieldNum(draft.tierBBps1, 'B 档第 1 档偏离(bps)', 20, 900, errors);
-  const bUsd1 = parseFieldNum(draft.tierBUsd1, 'B 档第 1 档金额($)', 20, 50_000, errors);
+  const bUsd1 = parseLevelNotional(draft.tierBUsd1, 'B 档第 1 档金额($)', false, errors);
   const bBps2 = parseFieldNum(draft.tierBBps2, 'B 档第 2 档偏离(bps)', 20, 900, errors);
-  const bUsd2 = parseFieldNum(draft.tierBUsd2, 'B 档第 2 档金额($)', 20, 50_000, errors);
+  const bUsd2 = parseLevelNotional(draft.tierBUsd2, 'B 档第 2 档金额($)', true, errors);
   const bBps3 = parseFieldNum(draft.tierBBps3, 'B 档第 3 档偏离(bps)', 20, 900, errors);
-  const bUsd3 = parseFieldNum(draft.tierBUsd3, 'B 档第 3 档金额($)', 20, 50_000, errors);
+  const bUsd3 = parseLevelNotional(draft.tierBUsd3, 'B 档第 3 档金额($)', true, errors);
   const bMax = parseFieldNum(draft.tierBMaxSideUsd, 'B 档单币单侧上限($)', 50, 100_000, errors);
   if (!(bBps1 < bBps2 && bBps2 < bBps3)) errors.push('B 档三档偏离 bps 必须严格递增');
   if (bMax < bUsd1) errors.push('B 档单币单侧上限不能小于第 1 档金额');
   if (bUsd1 + bUsd2 + bUsd3 > bMax * 2) errors.push('B 档三档金额之和不能超过单币单侧上限的 2 倍');
 
+  const cBps1 = parseFieldNum(draft.tierCBps1, 'C 档第 1 档偏离(bps)', 20, 900, errors);
+  const cUsd1 = parseLevelNotional(draft.tierCUsd1, 'C 档第 1 档金额($)', false, errors);
+  const cBps2 = parseFieldNum(draft.tierCBps2, 'C 档第 2 档偏离(bps)', 20, 900, errors);
+  const cUsd2 = parseLevelNotional(draft.tierCUsd2, 'C 档第 2 档金额($)', true, errors);
+  const cBps3 = parseFieldNum(draft.tierCBps3, 'C 档第 3 档偏离(bps)', 20, 900, errors);
+  const cUsd3 = parseLevelNotional(draft.tierCUsd3, 'C 档第 3 档金额($)', true, errors);
+  const cMax = parseFieldNum(draft.tierCMaxSideUsd, 'C 档单币单侧上限($)', 50, 100_000, errors);
+  if (!(cBps1 < cBps2 && cBps2 < cBps3)) errors.push('C 档三档偏离 bps 必须严格递增');
+  if (cMax < cUsd1) errors.push('C 档单币单侧上限不能小于第 1 档金额');
+  if (cUsd1 + cUsd2 + cUsd3 > cMax * 2) errors.push('C 档三档金额之和不能超过单币单侧上限的 2 倍');
+
   const shrinkTriggerBps = parseFieldNum(draft.shrinkTriggerBps, '逆向逼近撤单阈值(bps)', 5, 100, errors);
-  if (shrinkTriggerBps >= aBps1 || shrinkTriggerBps >= bBps1) {
-    errors.push('逆向逼近撤单阈值必须小于 A 档与 B 档第 1 档偏离');
+  if (shrinkTriggerBps >= aBps1 || shrinkTriggerBps >= bBps1 || shrinkTriggerBps >= cBps1) {
+    errors.push('逆向逼近撤单阈值必须小于 A/B/C 档第 1 档偏离');
   }
   const expandTriggerBps = parseFieldNum(draft.expandTriggerBps, '远离惰性改挂阈值(bps)', 5, 200, errors);
   const momentum1sBps = parseFieldNum(draft.momentum1sBps, '1 秒动量撤单阈值(bps)', 5, 300, errors);
   const momentum5sBps = parseFieldNum(draft.momentum5sBps, '5 秒动量撤单阈值(bps)', 15, 500, errors);
+  const momentumCooldownSec = parseFieldNum(draft.momentumCooldownSec, '动量撤单冷却时长(秒)', 3, 180, errors, true);
   const btc1mCrashBps = parseFieldNum(draft.btc1mCrashBps, 'BTC 1 分钟熔断阈值(bps)', 30, 500, errors);
   const leverage = parseFieldNum(draft.leverage, '目标杠杆倍数', 1, 20, errors, true);
 
@@ -393,6 +479,8 @@ export function validateDraft(draft: WickConfigDraft, base: WickConfig): { ok: t
       tierAMaxSlip5kBps,
       tierBMinDepth50BpsUsd,
       tierBMaxSlip2kBps,
+      tierCMinDepth50BpsUsd,
+      tierCMaxSlip500Bps,
       maxLiveBasisBps,
       maxAbsFundingRatePct,
       tierA: {
@@ -411,10 +499,19 @@ export function validateDraft(draft: WickConfigDraft, base: WickConfig): { ok: t
         ],
         maxSymbolSideUsd: bMax,
       },
+      tierC: {
+        levels: [
+          { bps: cBps1, notionalUsd: cUsd1 },
+          { bps: cBps2, notionalUsd: cUsd2 },
+          { bps: cBps3, notionalUsd: cUsd3 },
+        ],
+        maxSymbolSideUsd: cMax,
+      },
       shrinkTriggerBps,
       expandTriggerBps,
       momentum1sBps,
       momentum5sBps,
+      momentumCooldownSec,
       btc1mCrashBps,
       leverage,
       hedgeSlip1Bps,

@@ -34,8 +34,9 @@ const MOCK_COINS = [
   { symbol: 'STRKUSDT', base: 'STRK', mid: 0.184, astVol: 3_600_000, binVol: 44_000_000, astDepth: 15_000, binDepth: 78_000, tick: '0.0001', step: '1' },
   { symbol: '1000PEPEUSDT', base: '1000PEPE', mid: 0.0094, astVol: 9_100_000, binVol: 210_000_000, astDepth: 32_000, binDepth: 260_000, tick: '0.000001', step: '10' },
   { symbol: 'EVAAUSDT', base: 'EVAA', mid: 0.62, astVol: 920_000, binVol: 14_500_000, astDepth: 4_200, binDepth: 26_000, tick: '0.0001', step: '1' },
+  { symbol: 'HEIUSDT', base: 'HEI', mid: 0.34, astVol: 165_000, binVol: 5_200_000, astDepth: 1_900, binDepth: 5_800, tick: '0.0001', step: '1' },
   { symbol: 'BTWUSDT', base: 'BTW', mid: 0.032, astVol: 1_500_000, binVol: 22_000_000, astDepth: 6_500, binDepth: 42_000, tick: '0.00001', step: '10' },
-  { symbol: 'BULLAUSDT', base: 'BULLA', mid: 0.085, astVol: 450_000, binVol: 12_000_000, astDepth: 1_200, binDepth: 4_800, tick: '0.0001', step: '1' },
+  { symbol: 'BULLAUSDT', base: 'BULLA', mid: 0.085, astVol: 450_000, binVol: 12_000_000, astDepth: 800, binDepth: 1_800, tick: '0.0001', step: '1' },
 ];
 
 function makeDepth(mid: number, depth50Usd: number): { bids: [string, string][]; asks: [string, string][] } {

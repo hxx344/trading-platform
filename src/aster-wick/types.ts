@@ -26,7 +26,7 @@ export interface WickRecoveryNotice {
   message: string;
   at: number;
 }
-export type WickTier = 'A' | 'B';
+export type WickTier = 'A' | 'B' | 'C';
 export type WickOrderRole = 'catch' | 'unwind';
 export type WickDirection = 'long_aster' | 'short_aster';
 export type WickPositionStatus = 'hedging' | 'hedged' | 'unwinding' | 'closed' | 'attention';
@@ -62,6 +62,8 @@ export interface WickConfig {
   tierAMaxSlip5kBps: number;
   tierBMinDepth50BpsUsd: number;
   tierBMaxSlip2kBps: number;
+  tierCMinDepth50BpsUsd: number;
+  tierCMaxSlip500Bps: number;
   maxPriceDivergencePct: number;
   maxLiveBasisBps: number;
   maxAbsFundingRatePct: number;
@@ -69,6 +71,7 @@ export interface WickConfig {
   /** Quoter & momentum protection */
   tierA: WickTierProfile;
   tierB: WickTierProfile;
+  tierC: WickTierProfile;
   shrinkTriggerBps: number;
   expandTriggerBps: number;
   minRestMs: number;
@@ -112,47 +115,57 @@ export interface WickConfig {
 
 export const DEFAULT_WICK_CONFIG: WickConfig = {
   scanIntervalSec: 300,
-  maxSymbols: 35,
+  maxSymbols: 60,
   excludeTopCaps: true,
   allowMultiplier: true,
-  minAsterVol24hUsd: 300_000,
-  minBinanceVol24hUsd: 10_000_000,
-  tierAMinDepth50BpsUsd: 50_000,
-  tierAMaxSlip5kBps: 6,
-  tierBMinDepth50BpsUsd: 15_000,
-  tierBMaxSlip2kBps: 12,
+  minAsterVol24hUsd: 50_000,
+  minBinanceVol24hUsd: 3_000_000,
+  tierAMinDepth50BpsUsd: 35_000,
+  tierAMaxSlip5kBps: 10,
+  tierBMinDepth50BpsUsd: 8_000,
+  tierBMaxSlip2kBps: 18,
+  tierCMinDepth50BpsUsd: 3_000,
+  tierCMaxSlip500Bps: 15,
   maxPriceDivergencePct: 2.0,
   maxLiveBasisBps: 30,
   maxAbsFundingRatePct: 0.15,
   fundingFreezeMin: 10,
   tierA: {
     levels: [
-      { bps: 80, notionalUsd: 2_000 },
-      { bps: 130, notionalUsd: 3_000 },
-      { bps: 220, notionalUsd: 3_000 },
+      { bps: 60, notionalUsd: 1_500 },
+      { bps: 120, notionalUsd: 0 },
+      { bps: 200, notionalUsd: 0 },
     ],
-    maxSymbolSideUsd: 8_000,
+    maxSymbolSideUsd: 3_000,
   },
   tierB: {
     levels: [
-      { bps: 120, notionalUsd: 800 },
-      { bps: 220, notionalUsd: 1_200 },
-      { bps: 350, notionalUsd: 1_500 },
+      { bps: 80, notionalUsd: 600 },
+      { bps: 160, notionalUsd: 0 },
+      { bps: 260, notionalUsd: 0 },
     ],
-    maxSymbolSideUsd: 3_500,
+    maxSymbolSideUsd: 1_500,
+  },
+  tierC: {
+    levels: [
+      { bps: 100, notionalUsd: 300 },
+      { bps: 180, notionalUsd: 0 },
+      { bps: 300, notionalUsd: 0 },
+    ],
+    maxSymbolSideUsd: 600,
   },
   shrinkTriggerBps: 25,
   expandTriggerBps: 30,
   minRestMs: 10_000,
   maxRestRefreshPerMin: 400,
-  momentum1sBps: 30,
+  momentum1sBps: 45,
   momentum5sBps: 80,
-  momentumCooldownSec: 15,
+  momentumCooldownSec: 8,
   btc1mCrashBps: 150,
   btcCrashExtraBps: 40,
   bookFreshnessMs: 1_500,
   symbolBookFreshnessMs: 60_000,
-  leverage: 3,
+  leverage: 5,
   hedgeSlip1Bps: 35,
   hedgeSlip2Bps: 80,
   hedgeMarketFallback: true,
@@ -630,6 +643,19 @@ function readSymbolList(raw: unknown, name: string): string[] {
   return [...out];
 }
 
+function readLevelNotional(obj: Record<string, unknown>, fallback: number, allowZero: boolean, label: string): number {
+  const raw = obj.notionalUsd;
+  if (raw === undefined) return fallback;
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) throw new ContractError(400, 'invalid_config', `${label} 必须是有效数字`);
+  if (allowZero && raw === 0) return 0;
+  if (raw < 20 || raw > 50_000) {
+    throw new ContractError(400, 'invalid_config', allowZero
+      ? `${label} 须为 0（禁用）或在 [20, 50000] 之间`
+      : `${label} 超出允许范围 [20, 50000]`);
+  }
+  return raw;
+}
+
 function readTierProfile(raw: unknown, fallback: WickTierProfile, label: string): WickTierProfile {
   if (raw === undefined) return { levels: [{ ...fallback.levels[0] }, { ...fallback.levels[1] }, { ...fallback.levels[2] }], maxSymbolSideUsd: fallback.maxSymbolSideUsd };
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new ContractError(400, 'invalid_config', `${label} 必须是对象`);
@@ -640,7 +666,7 @@ function readTierProfile(raw: unknown, fallback: WickTierProfile, label: string)
     if (!item || typeof item !== 'object' || Array.isArray(item)) throw new ContractError(400, 'invalid_config', `${label} 第 ${idx + 1} 档无效`);
     const rec = item as Record<string, unknown>;
     const bps = readNum(rec, 'bps', fallback.levels[idx]!.bps, 20, 900);
-    const notionalUsd = readNum(rec, 'notionalUsd', fallback.levels[idx]!.notionalUsd, 20, 50_000);
+    const notionalUsd = readLevelNotional(rec, fallback.levels[idx]!.notionalUsd, idx > 0, `${label} 第 ${idx + 1} 档 notionalUsd`);
     return { bps, notionalUsd };
   }) as [WickTierLevel, WickTierLevel, WickTierLevel];
   if (!(levels[0].bps < levels[1].bps && levels[1].bps < levels[2].bps)) {
@@ -670,6 +696,7 @@ export function normalizeWickConfig(input: unknown, base: WickConfig = DEFAULT_W
 
   const tierA = readTierProfile(obj.tierA, base.tierA, 'A 档配置');
   const tierB = readTierProfile(obj.tierB, base.tierB, 'B 档配置');
+  let tierC = readTierProfile(obj.tierC, base.tierC, 'C 档配置');
   const hedgeSlip1Bps = readNum(obj, 'hedgeSlip1Bps', base.hedgeSlip1Bps, 5, 300);
   const hedgeSlip2Bps = readNum(obj, 'hedgeSlip2Bps', base.hedgeSlip2Bps, 10, 500);
   if (hedgeSlip2Bps < hedgeSlip1Bps) {
@@ -677,12 +704,31 @@ export function normalizeWickConfig(input: unknown, base: WickConfig = DEFAULT_W
   }
   const shrinkTriggerBps = readNum(obj, 'shrinkTriggerBps', base.shrinkTriggerBps, 5, 100);
   if (shrinkTriggerBps >= tierA.levels[0].bps || shrinkTriggerBps >= tierB.levels[0].bps) {
-    throw new ContractError(400, 'invalid_config', '逆向逼近撤单阈值必须小于 A 档与 B 档第 1 档偏离');
+    throw new ContractError(400, 'invalid_config', '逆向逼近撤单阈值必须小于 A/B/C 档第 1 档偏离');
+  }
+  if (shrinkTriggerBps >= tierC.levels[0].bps) {
+    // Legacy DB rows saved before tierC existed may carry shrinkTriggerBps === 100 with A/B L1 > 100.
+    // Auto-lift omitted tierC default instead of crashing startup config load.
+    if (obj.tierC === undefined && obj.tierA !== undefined) {
+      const l1 = Math.min(900, shrinkTriggerBps + 10);
+      const l2 = Math.min(900, Math.max(tierC.levels[1].bps, l1 + 20));
+      const l3 = Math.min(900, Math.max(tierC.levels[2].bps, l2 + 20));
+      tierC = {
+        ...tierC,
+        levels: [
+          { ...tierC.levels[0], bps: l1 },
+          { ...tierC.levels[1], bps: l2 },
+          { ...tierC.levels[2], bps: l3 },
+        ],
+      };
+    } else {
+      throw new ContractError(400, 'invalid_config', '逆向逼近撤单阈值必须小于 A/B/C 档第 1 档偏离');
+    }
   }
 
   return {
     scanIntervalSec: readNum(obj, 'scanIntervalSec', base.scanIntervalSec, 60, 1_800, true),
-    maxSymbols: readNum(obj, 'maxSymbols', base.maxSymbols, 1, 50, true),
+    maxSymbols: readNum(obj, 'maxSymbols', base.maxSymbols, 1, 80, true),
     excludeTopCaps: readBool(obj, 'excludeTopCaps', base.excludeTopCaps),
     allowMultiplier: readBool(obj, 'allowMultiplier', base.allowMultiplier),
     minAsterVol24hUsd: readNum(obj, 'minAsterVol24hUsd', base.minAsterVol24hUsd, 10_000, 100_000_000),
@@ -691,12 +737,15 @@ export function normalizeWickConfig(input: unknown, base: WickConfig = DEFAULT_W
     tierAMaxSlip5kBps: readNum(obj, 'tierAMaxSlip5kBps', base.tierAMaxSlip5kBps, 1, 100),
     tierBMinDepth50BpsUsd: readNum(obj, 'tierBMinDepth50BpsUsd', base.tierBMinDepth50BpsUsd, 2_000, 5_000_000),
     tierBMaxSlip2kBps: readNum(obj, 'tierBMaxSlip2kBps', base.tierBMaxSlip2kBps, 1, 150),
+    tierCMinDepth50BpsUsd: readNum(obj, 'tierCMinDepth50BpsUsd', base.tierCMinDepth50BpsUsd, 1_000, 5_000_000),
+    tierCMaxSlip500Bps: readNum(obj, 'tierCMaxSlip500Bps', base.tierCMaxSlip500Bps, 1, 150),
     maxPriceDivergencePct: readNum(obj, 'maxPriceDivergencePct', base.maxPriceDivergencePct, 0.2, 5.0),
     maxLiveBasisBps: readNum(obj, 'maxLiveBasisBps', base.maxLiveBasisBps, 5, 150),
     maxAbsFundingRatePct: readNum(obj, 'maxAbsFundingRatePct', base.maxAbsFundingRatePct, 0.02, 2.0),
     fundingFreezeMin: readNum(obj, 'fundingFreezeMin', base.fundingFreezeMin, 1, 60, true),
     tierA,
     tierB,
+    tierC,
     shrinkTriggerBps,
     expandTriggerBps: readNum(obj, 'expandTriggerBps', base.expandTriggerBps, 5, 200),
     minRestMs: readNum(obj, 'minRestMs', base.minRestMs, 1_000, 120_000, true),

@@ -402,7 +402,17 @@ test('影子模式 WS 实时撮合：@aggTrade 买卖方向判定、@bookTicker 
       now: () => clock,
     });
 
-    const config: WickConfig = { ...DEFAULT_WICK_CONFIG };
+    const config: WickConfig = {
+      ...DEFAULT_WICK_CONFIG,
+      tierA: {
+        levels: [
+          { bps: 80, notionalUsd: 2_000 },
+          { bps: 130, notionalUsd: 3_000 },
+          { bps: 220, notionalUsd: 3_000 },
+        ],
+        maxSymbolSideUsd: 8_000,
+      },
+    };
     const universe = [makeUniverseEntry('ALGOUSDT', clock)];
     binFeed.ingestPayload({ s: 'BTCUSDT', b: '60000', a: '60001', T: clock });
     binFeed.ingestPayload({ s: 'ALGOUSDT', b: '0.1999', a: '0.2001', T: clock });
@@ -576,7 +586,7 @@ test('R3 隔离红线：实盘模式 (live) 下 AsterPublicFeed 成交/盘口/�
     engine.feed.ingestPayload({ s: 'BTCUSDT', b: '60000', a: '60001', T: clock });
     engine.feed.ingestPayload({ s: 'ALGOUSDT', b: '0.1999', a: '0.2001', T: clock });
 
-    // Place live quotes directly via quoter
+    // Place live quotes directly via quoter (L1 focus: 2 slots)
     await engine.quoter.reconcileAll({
       universe: [entry],
       config: engine.stateView().config,
@@ -585,7 +595,7 @@ test('R3 隔离红线：实盘模式 (live) 下 AsterPublicFeed 成交/盘口/�
       blockedSymbols: new Set(),
       signal: sig,
     });
-    assert.equal(engine.quoter.activeOrderCount(), 6);
+    assert.equal(engine.quoter.activeOrderCount(), 2);
 
     // Blast extreme Aster public WS @aggTrade & @bookTicker straight through all live buy & sell orders
     engine.asterFeed.ingestPayload({ e: 'aggTrade', s: 'ALGOUSDT', a: 1, p: '0.1000', q: '10000', T: clock, m: true });
@@ -593,10 +603,10 @@ test('R3 隔离红线：实盘模式 (live) 下 AsterPublicFeed 成交/盘口/�
     engine.asterFeed.ingestPayload({ e: 'bookTicker', u: 1, s: 'ALGOUSDT', b: '0.3000', B: '100', a: '0.3001', A: '100', T: clock + 2 });
     engine.asterFeed.ingestPayload({ e: 'bookTicker', u: 2, s: 'ALGOUSDT', b: '0.1000', B: '100', a: '0.1001', A: '100', T: clock + 3 });
 
-    // ZERO virtual fills, ZERO live positions opened, all 6 live orders intact
+    // ZERO virtual fills, ZERO live positions opened, all live orders intact
     assert.equal(engine.store.listActivePositions('live').length, 0);
     assert.equal(engine.store.listActivePositions('shadow').length, 0);
-    assert.equal(engine.quoter.activeOrderCount(), 6);
+    assert.equal(engine.quoter.activeOrderCount(), 2);
 
     // Aster public WS disconnect MUST NOT trigger wsOutageGuarded or halted
     astMock.sockets[0]!.emit('close');
@@ -658,17 +668,17 @@ test('Binance 分层新鲜度：全局流活跃时安静小币种 20s 不断挂�
     feed.ingestPayload({ s: 'DOGEUSDT', b: '0.1999', a: '0.2001', T: clock });
 
     await quoter.reconcileAll({ universe: [algo, doge], config, mode: 'live', canOpenNew: true, blockedSymbols: new Set(), signal: sig });
-    assert.equal(quoter.activeOrderCount(), 12);
+    assert.equal(quoter.activeOrderCount(), 4);
 
     // Advance 20 seconds: ONLY BTCUSDT & DOGEUSDT tick; ALGOUSDT is quiet for 20s (> 1.5s, < 60s)
     clock += 20_000; mono += 20_000;
     feed.ingestPayload({ s: 'BTCUSDT', b: '60000', a: '60001', T: clock });
     feed.ingestPayload({ s: 'DOGEUSDT', b: '0.1999', a: '0.2001', T: clock });
 
-    // 1) Quoter keeps all 6 ALGOUSDT orders (NO cancelSymbol storm!)
+    // 1) Quoter keeps all ALGOUSDT orders (NO cancelSymbol storm!)
     assert.ok(feed.getFreshBook('ALGOUSDT', config.bookFreshnessMs, config.symbolBookFreshnessMs));
     await quoter.reconcileAll({ universe: [algo, doge], config, mode: 'live', canOpenNew: true, blockedSymbols: new Set(), signal: sig });
-    assert.equal(quoter.activeOrderCount(), 12);
+    assert.equal(quoter.activeOrderCount(), 4);
 
     // 2) Hedger uses WS book directly for quiet ALGOUSDT (0 REST quote calls)
     await hedger.handleAsterFill({
@@ -692,9 +702,9 @@ test('Binance 分层新鲜度：全局流活跃时安静小币种 20s 不断挂�
     assert.ok(feed.getFreshBook('DOGEUSDT', config.bookFreshnessMs, config.symbolBookFreshnessMs));
 
     await quoter.reconcileAll({ universe: [algo, doge], config, mode: 'live', canOpenNew: true, blockedSymbols: new Set(), signal: sig });
-    // ALGOUSDT canceled (0), DOGEUSDT stays quoted (6)
+    // ALGOUSDT canceled (0), DOGEUSDT stays quoted (2)
     assert.equal(quoter.listSlotSummaries().filter(s => s.symbol === 'ALGOUSDT').length, 0);
-    assert.equal(quoter.listSlotSummaries().filter(s => s.symbol === 'DOGEUSDT').length, 6);
+    assert.equal(quoter.listSlotSummaries().filter(s => s.symbol === 'DOGEUSDT').length, 2);
 
     // 5) Global stream silence (> 1.5s, even BTCUSDT silent) cancels DOGEUSDT immediately
     clock += 2_000; mono += 2_000;
@@ -887,7 +897,18 @@ test('影子 GTX 拒单不耗刷新配额、实盘对冲重试强制 REST、引�
 
   try {
     // 1) Shadow GTX -5022 reject must NOT burn maxRestRefreshPerMin (P2-3)
-    const config: WickConfig = { ...DEFAULT_WICK_CONFIG, maxRestRefreshPerMin: 6 };
+    const config: WickConfig = {
+      ...DEFAULT_WICK_CONFIG,
+      maxRestRefreshPerMin: 6,
+      tierA: {
+        levels: [
+          { bps: 80, notionalUsd: 2_000 },
+          { bps: 130, notionalUsd: 3_000 },
+          { bps: 220, notionalUsd: 3_000 },
+        ],
+        maxSymbolSideUsd: 8_000,
+      },
+    };
     const algo = makeUniverseEntry('ALGOUSDT', clock);
     const doge = makeUniverseEntry('DOGEUSDT', clock);
     const quoter = new WickQuoter({

@@ -4,7 +4,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
-import { bindWickLedger, unsettledWickReasons, verifyWickAccount, type WickAccount, type WickAccountHint } from './account.ts';
+import { bindWickLedger, unsettledWickReasons, unsettledWickSymbols, verifyWickAccount, type WickAccount, type WickAccountHint } from './account.ts';
 import type { PageCursor } from '../contracts.ts';
 import { cmp, isZero, mul, sub } from '../decimal.ts';
 import {
@@ -1016,7 +1016,7 @@ export function clearWickRuntimeState(dir: string): void {
  * Read-only view of aster-wick.sqlite for the main thread while the worker thread owns the writer (docs/aster-wick.md
  * 18.3): never creates the file or a table and never writes (L063). Null when the ledger does not exist yet.
  */
-export function openWickLedgerReader(dir: string): { command(requestId: string): WickCommandRecord | null; liveOrderSymbols(): string[]; close(): void } | null {
+export function openWickLedgerReader(dir: string): { command(requestId: string): WickCommandRecord | null; liveOrderSymbols(): string[]; unsettledLiveSymbols(): string[]; close(): void } | null {
   const file = join(dir, WICK_DB_FILE);
   if (!existsSync(file)) return null;
   const db = new DatabaseSync(file, { readOnly: true });
@@ -1034,6 +1034,9 @@ export function openWickLedgerReader(dir: string): { command(requestId: string):
     liveOrderSymbols() {
       const rows = db.prepare("SELECT DISTINCT symbol FROM wick_orders WHERE mode = 'live' AND closed_at IS NULL").all() as { symbol: unknown }[];
       return rows.flatMap(row => typeof row.symbol === 'string' && row.symbol ? [row.symbol.toUpperCase()] : []);
+    },
+    unsettledLiveSymbols() {
+      return unsettledWickSymbols(db);
     },
     close() {
       try { db.close(); } catch { /* ignore */ }

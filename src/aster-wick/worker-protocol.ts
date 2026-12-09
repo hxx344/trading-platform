@@ -3,6 +3,7 @@
 import { ContractError, type AccountBinding } from '../contracts.ts';
 import type { AsterCredentials } from '../live/aster-client.ts';
 import type { LiveCredentials } from '../live/values.ts';
+import { WICK_CLAIM_REASONS, type WickClaimReason } from './claims.ts';
 import type { WickStateView } from './engine.ts';
 import type { CredentialsFileFingerprint } from './setup.ts';
 
@@ -28,6 +29,8 @@ export interface WickWorkerData {
   dataDir: string;
   asterAccountName: string;
   aster: AsterCredentials;
+  /** 'oil' shares the oil Binance account: the engine then quotes only on symbols the main thread granted (22.2). */
+  binanceSource: 'oil' | 'dedicated';
   binanceBinding: AccountBinding;
   binanceCredentials: LiveCredentials;
   managed: boolean;
@@ -49,7 +52,11 @@ export type WickWorkerRequest =
   /** Begin stopping: the engine drains (cancels its orders), then the worker exits with WICK_WORKER_EXIT_DRAINED. */
   | { type: 'stop' }
   /** The main thread's Aster budget is cooling down until `until` (epoch ms): the worker's budget holds off as well. */
-  | { type: 'cooldown'; until: number; reason: string };
+  | { type: 'cooldown'; until: number; reason: string }
+  /** The arbiter's answer to `claim` `id` (docs/aster-wick.md 22.3); granted symbols were held before it was sent. */
+  | { type: 'claimReply'; id: number; granted: string[]; denied: { symbol: string; reason: string }[] }
+  /** The main thread's local L205 reading of the oil Binance account, pushed on change and every second. */
+  | { type: 'l205Local'; seq: number; at: number; blocked: [string, string][]; error: string | null };
 
 export interface LoopDelayMs { mean: number; p99: number; max: number }
 
@@ -71,8 +78,15 @@ export interface WickWorkerError { status: number | null; code: string | null; m
 
 export type WickWorkerMessage =
   | { type: 'mirror'; mirror: WickWorkerMirror }
-  /** Cold-start reconciliation finished: write routes may now be forwarded. */
-  | { type: 'ready'; mirror: WickWorkerMirror }
+  /**
+   * Cold-start reconciliation finished: write routes may now be forwarded. `forcedClaims` are the symbols the ledger and
+   * quote slots already use; the arbiter holds them without a decision (oil identity only, 22.2 item 7).
+   */
+  | { type: 'ready'; mirror: WickWorkerMirror; forcedClaims: string[] }
+  /** Asks the arbiter for symbols on the oil Binance account; one in flight at a time. */
+  | { type: 'claim'; id: number; symbols: string[]; reason: WickClaimReason }
+  /** Gives symbols back to the arbiter; idempotent. */
+  | { type: 'release'; symbols: string[] }
   | { type: 'reply'; id: number; ok: true; value: unknown }
   | { type: 'reply'; id: number; ok: false; error: WickWorkerError }
   | { type: 'log'; line: string }
@@ -85,6 +99,7 @@ export function isWickWorkerData(value: unknown): value is WickWorkerData {
   if (value === null || typeof value !== 'object') return false;
   const data = value as Partial<WickWorkerData>;
   return data.kind === WICK_WORKER_KIND && typeof data.dataDir === 'string'
+    && (data.binanceSource === 'oil' || data.binanceSource === 'dedicated')
     && typeof data.aster?.user === 'string' && typeof data.binanceBinding?.accountId === 'string';
 }
 
@@ -93,11 +108,31 @@ function isCooldown(value: object): boolean {
   return typeof until === 'number' && Number.isFinite(until) && typeof reason === 'string';
 }
 
+const isStringList = (value: unknown): value is string[] => Array.isArray(value) && value.every(item => typeof item === 'string');
+
+function isDenials(value: unknown): boolean {
+  return Array.isArray(value) && value.every(item => item !== null && typeof item === 'object'
+    && typeof (item as { symbol?: unknown }).symbol === 'string' && typeof (item as { reason?: unknown }).reason === 'string');
+}
+
+function isBlockedEntries(value: unknown): boolean {
+  return Array.isArray(value) && value.every(item => Array.isArray(item) && item.length === 2
+    && typeof item[0] === 'string' && typeof item[1] === 'string');
+}
+
 export function isWickWorkerRequest(value: unknown): value is WickWorkerRequest {
   if (value === null || typeof value !== 'object') return false;
   const msg = value as { type?: unknown; id?: unknown; op?: unknown; args?: unknown };
   if (msg.type === 'stop') return true;
   if (msg.type === 'cooldown') return isCooldown(value);
+  if (msg.type === 'claimReply') {
+    const { granted, denied } = value as { granted?: unknown; denied?: unknown };
+    return Number.isSafeInteger(msg.id) && isStringList(granted) && isDenials(denied);
+  }
+  if (msg.type === 'l205Local') {
+    const { seq, at, blocked, error } = value as { seq?: unknown; at?: unknown; blocked?: unknown; error?: unknown };
+    return Number.isSafeInteger(seq) && typeof at === 'number' && isBlockedEntries(blocked) && (error === null || typeof error === 'string');
+  }
   return msg.type === 'call' && Number.isSafeInteger(msg.id) && Array.isArray(msg.args) && typeof msg.op === 'string'
     && (msg.op === 'tryBeginDeactivate' || (WICK_WORKER_READS as readonly string[]).includes(msg.op) || (WICK_WORKER_WRITES as readonly string[]).includes(msg.op));
 }
@@ -106,7 +141,14 @@ export function isWickWorkerMessage(value: unknown): value is WickWorkerMessage 
   if (value === null || typeof value !== 'object') return false;
   const msg = value as { type?: unknown };
   switch (msg.type) {
-    case 'mirror': case 'ready': return typeof (value as { mirror?: unknown }).mirror === 'object' && (value as { mirror?: unknown }).mirror !== null;
+    case 'mirror': return typeof (value as { mirror?: unknown }).mirror === 'object' && (value as { mirror?: unknown }).mirror !== null;
+    case 'ready': return typeof (value as { mirror?: unknown }).mirror === 'object' && (value as { mirror?: unknown }).mirror !== null
+      && isStringList((value as { forcedClaims?: unknown }).forcedClaims);
+    case 'claim': {
+      const { id, symbols, reason } = value as { id?: unknown; symbols?: unknown; reason?: unknown };
+      return Number.isSafeInteger(id) && isStringList(symbols) && (WICK_CLAIM_REASONS as readonly unknown[]).includes(reason);
+    }
+    case 'release': return isStringList((value as { symbols?: unknown }).symbols);
     case 'reply': return Number.isSafeInteger((value as { id?: unknown }).id) && typeof (value as { ok?: unknown }).ok === 'boolean';
     case 'log': return typeof (value as { line?: unknown }).line === 'string';
     case 'notify': {

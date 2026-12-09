@@ -2,6 +2,7 @@
 // reads and numbered writes as request/reply pairs, keeps the state mirror that the executor's synchronous interfaces
 // read, and reports how the worker ended so the manager can tell a drained exit from a crash.
 import { Worker, type WorkerOptions } from 'node:worker_threads';
+import type { WickClaimReason, WickClaimResult } from '../aster-wick/claims.ts';
 import { ContractError } from '../contracts.ts';
 import { proxyEnvOnly } from '../live/proxy-env.ts';
 import {
@@ -60,6 +61,16 @@ export interface WickEngineThreadHooks {
   notify(category: 'aster-wick-fault' | 'aster-wick-progress', text: string): void;
   /** The worker's Aster budget started a rate-limit cooldown until `until` (epoch ms). */
   cooldown?(until: number, reason: string): void;
+  /** Runs synchronously while the `ready` message is handled, right after `claims.ready` (docs/aster-wick.md 22.2 item 6). */
+  onReady?(): void;
+}
+
+/** The main thread's L205 arbiter as the bridge uses it (oil identity only, docs/aster-wick.md 22). */
+export interface WickThreadClaims {
+  decide(symbols: readonly string[], reason: WickClaimReason): WickClaimResult;
+  release(symbols: readonly string[]): void;
+  ready(forced: readonly string[]): void;
+  localSnapshot(): { blocked: [string, string][]; error: string | null };
 }
 
 export interface WickEngineThreadOptions {
@@ -69,6 +80,11 @@ export interface WickEngineThreadOptions {
   writeTimeoutMs?: number;
   /** tryBeginDeactivate without an answer after this counts as refused. */
   controlTimeoutMs?: number;
+  /** The arbiter, for an engine on the shared oil Binance account; its local L205 reading is pushed to the worker. */
+  claims?: WickThreadClaims;
+  /** Local L205 reading interval (default 250 ms); an unchanged reading still goes out every `l205HeartbeatMs` (1 s). */
+  l205PushMs?: number;
+  l205HeartbeatMs?: number;
 }
 
 interface PendingCall {
@@ -99,6 +115,11 @@ export class WickEngineThread {
   private terminated = false;
   private markReady!: (ok: boolean) => void;
   private markExited!: (exit: WickWorkerExit) => void;
+  private readonly claims: WickThreadClaims | null;
+  private readonly l205HeartbeatMs: number;
+  private l205Timer: ReturnType<typeof setInterval> | null = null;
+  private l205Seq = 0;
+  private l205Last: { key: string; sentAt: number } | null = null;
 
   constructor(worker: WickWorkerLike, hooks: WickEngineThreadHooks, options: WickEngineThreadOptions = {}) {
     this.worker = worker;
@@ -113,6 +134,34 @@ export class WickEngineThread {
       this.errorText = (error instanceof Error ? error.message : String(error)).replace(/[\u0000-\u001f\u007f]+/g, ' ').slice(0, 200);
     });
     worker.on('exit', code => this.onExit(code));
+    this.claims = options.claims ?? null;
+    this.l205HeartbeatMs = options.l205HeartbeatMs ?? 1_000;
+    if (this.claims) {
+      this.pushL205Local(true);
+      this.l205Timer = setInterval(() => this.pushL205Local(false), options.l205PushMs ?? 250);
+      this.l205Timer.unref?.();
+    }
+  }
+
+  /**
+   * Reads the local L205 state of the shared account and pushes it when it changed, or as a heartbeat (22.2 item 5).
+   * The worker stops quoting when no push arrives for 3 s.
+   */
+  private pushL205Local(force: boolean): void {
+    if (!this.claims || this.exitValue) return;
+    let snapshot: { blocked: [string, string][]; error: string | null };
+    try {
+      snapshot = this.claims.localSnapshot();
+    } catch (cause) {
+      snapshot = { blocked: [], error: cause instanceof Error ? cause.message.slice(0, 120) : '未知错误' };
+    }
+    const key = JSON.stringify(snapshot);
+    const now = Date.now();
+    if (!force && this.l205Last && this.l205Last.key === key && now - this.l205Last.sentAt < this.l205HeartbeatMs) return;
+    this.l205Last = { key, sentAt: now };
+    try {
+      this.worker.postMessage({ type: 'l205Local', seq: ++this.l205Seq, at: now, blocked: snapshot.blocked, error: snapshot.error } satisfies WickWorkerRequest);
+    } catch { /* the worker is gone; exit follows */ }
   }
 
   /** The latest state the worker pushed; null before its first push. */
@@ -127,7 +176,23 @@ export class WickEngineThread {
         return;
       case 'ready':
         this.mirrorValue = message.mirror;
+        // Claims and the manager's stage change in this one synchronous step (22.2 item 6).
+        try { this.claims?.ready(message.forcedClaims); } catch (cause) { this.hooks.log(`aster-wick: 接针占用初始化失败：${cause instanceof Error ? cause.message : cause}`); }
+        try { this.hooks.onReady?.(); } catch (cause) { this.hooks.log(`aster-wick: 工作线程就绪处理失败：${cause instanceof Error ? cause.message : cause}`); }
         this.markReady(true);
+        return;
+      case 'claim': {
+        const result: WickClaimResult = this.claims
+          ? this.claims.decide(message.symbols, message.reason)
+          : { granted: [], denied: message.symbols.map(symbol => ({ symbol, reason: '当前身份不使用同账户占用裁决' })) };
+        try {
+          this.worker.postMessage({ type: 'claimReply', id: message.id, granted: result.granted, denied: result.denied } satisfies WickWorkerRequest);
+        } catch { /* the worker is gone: what was granted stays held (frozen) until the crash handling shrinks it */ }
+        this.pushL205Local(true);
+        return;
+      }
+      case 'release':
+        this.claims?.release(message.symbols);
         return;
       case 'reply': {
         const call = this.pending.get(message.id);
@@ -155,6 +220,10 @@ export class WickEngineThread {
 
   private onExit(code: number): void {
     if (this.exitValue) return;
+    if (this.l205Timer) {
+      clearInterval(this.l205Timer);
+      this.l205Timer = null;
+    }
     const controlled = !this.terminated && (code === WICK_WORKER_EXIT_DRAINED || code === WICK_WORKER_EXIT_FAILED);
     this.exitValue = {
       code,

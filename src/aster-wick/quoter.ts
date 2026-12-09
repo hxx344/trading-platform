@@ -1450,6 +1450,18 @@ export class WickQuoter {
     });
   }
 
+  /**
+   * Symbols with any slot activity: an order, a place, modify or cancel still being sent, a cancel awaiting its end, or
+   * a cancel queued behind an in-flight call. Unlike listSlotSummaries it includes slots whose order is not known yet.
+   */
+  activeSlotSymbols(): Set<string> {
+    const set = new Set<string>();
+    for (const slot of this.slots.values()) {
+      if (slot.order || slot.inFlight || slot.awaitingCancelTerminal || slot.pendingCancel) set.add(slot.symbol);
+    }
+    return set;
+  }
+
   activeOrderCount(): number {
     let n = 0;
     for (const s of this.slots.values()) if (s.order) n++;

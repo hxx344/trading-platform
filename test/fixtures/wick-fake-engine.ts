@@ -12,6 +12,8 @@ export interface FakeEngineOptions {
   hangDrain?: boolean;
   /** Throws from a timer on the next universe read (an uncaught error on the worker's loop). */
   crashOnUniverse?: boolean;
+  /** What adoptForcedClaims reports at ready (oil identity). */
+  forcedClaims?: string[];
 }
 
 export interface FakeEngineHandle {
@@ -80,6 +82,7 @@ export function fakeEngine(options: FakeEngineOptions = {}): FakeEngineHandle {
     async emergencyCancel() { status = 'halted'; return state(); },
     async forceUnwindPosition() { throw new Error('未实现'); },
     async dismissPosition() { throw new Error('未实现'); },
+    adoptForcedClaims: () => [...(options.forcedClaims ?? [])],
   };
   return {
     engine: engine as unknown as WorkerEngine, calls, drains: () => drains, status: () => status, releaseDrain: () => releaseDrain(),

@@ -11,6 +11,7 @@ import type { RunContext } from '../executor-module.ts';
 import type { FetchLike } from '../live/http.ts';
 import { PreflightError } from '../live/permissions.ts';
 import { AsterPublicFeed } from './aster-feed.ts';
+import { claimKey, type WickClaimReason, type WickL205Claims } from './claims.ts';
 import { BinanceBookFeed, type BinanceFeedHealth, type WebSocketFactory } from './binance-feed.ts';
 import { WickHedger } from './hedger.ts';
 import { positionOrdersView, type WickOrderLeg, type WickPositionOrdersView } from './order-detail.ts';
@@ -62,6 +63,8 @@ const ASTER_STREAM_WARMUP_MS = 15_000;
 const PREFLIGHT_TIMEOUT_MS = 8_000;
 const PREFLIGHT_RETRY_DELAYS_MS = [1_000, 2_000] as const;
 const SCAN_ERROR_RETRY_MS = 15_000;
+/** Running live symbols not granted yet are claimed again at most this often (docs/aster-wick.md 22.2). */
+const CLAIM_TOP_UP_MS = 5_000;
 const RECONCILE_HEALTHY_MS = 15_000;
 const RECONCILE_DEGRADED_MS = 5_000;
 const BASIS_POLL_MS = 15_000;
@@ -165,8 +168,12 @@ export interface WickEngineDeps {
   aster: EngineAsterApi;
   binance: VenueConnector;
   l205Check: (signal: AbortSignal) => Promise<L205ExclusionResult>;
-  /** Fast synchronous local SQLite L205 check (locks + native_spread_rules) evaluated every quote tick (P0-6). */
-  readLocalL205Blocked?: () => Set<string>;
+  /**
+   * Same-account L205 arbiter when hedging on the oil Binance account (docs/aster-wick.md 22.2). With it, live quoting
+   * only uses symbols the main thread granted, and every tick reads its pushed local L205 set (executor locks, active
+   * native-spread rules, Apyx; fail closed when stale or failed). Absent for a dedicated Binance identity.
+   */
+  l205Claims?: WickL205Claims;
   isAsterStreamHealthy?: () => boolean;
   /** Optional L207 check invoked inside start() before starting a new session. */
   beforeStartCheck?: () => void;
@@ -263,7 +270,16 @@ export class WickEngine {
   private readonly binanceBinding: AccountBinding;
   private readonly aster: EngineAsterApi;
   private readonly binance: VenueConnector;
-  private readonly readLocalL205Blocked: () => Set<string>;
+  private readonly l205Claims: WickL205Claims | null;
+  /** Symbols the arbiter granted this engine (its view of the main thread's claims; l205Claims only). */
+  private readonly grantedClaims = new Set<string>();
+  /** Claims requested but not answered yet; releases wait while any is in flight. */
+  private claimInFlight = 0;
+  private claimChain: Promise<unknown> = Promise.resolve();
+  private lastClaimTopUpAt = 0;
+  /** A loss-cooldown resume waits for its claim; consumed on the next tick of the same lifecycle generation. */
+  private cooldownClaim: { gen: number; done: boolean } | null = null;
+  private l205LocalFailing = false;
   private readonly isAsterStreamHealthy: () => boolean;
   private readonly beforeStartCheck?: () => void;
   private readonly isCredentialsValid?: () => boolean;
@@ -376,7 +392,7 @@ export class WickEngine {
     this.binanceBinding = deps.binanceBinding;
     this.aster = deps.aster;
     this.binance = deps.binance;
-    this.readLocalL205Blocked = deps.readLocalL205Blocked ?? (() => new Set());
+    this.l205Claims = deps.l205Claims ?? null;
     this.isAsterStreamHealthy = deps.isAsterStreamHealthy ?? (() => true);
     this.beforeStartCheck = deps.beforeStartCheck;
     this.isCredentialsValid = deps.isCredentialsValid;
@@ -1018,6 +1034,12 @@ export class WickEngine {
       return;
     }
 
+    if (this.l205Claims) {
+      // The universe is normally empty here (the first scan claims it); claim whatever is already loaded (22.2 item 2).
+      const denied = await this.requestClaims(this.universe.active.map(u => u.symbol), 'autoResume', signal);
+      if (signal.aborted || this.stopping) return;
+      this.applyClaimDenials(denied);
+    }
     this.applyAsterBalance(preflight.balance);
     this.status = 'running';
     this.mode = 'live';
@@ -1530,6 +1552,11 @@ export class WickEngine {
       } catch (error) {
         if (!this.stopping) this.log(`运行节拍异常：${sanitizeErrorText(error)}`);
       }
+      try {
+        this.releaseUnneededClaims();
+      } catch (error) {
+        if (!this.stopping) this.log(`同账户占用释放异常：${sanitizeErrorText(error)}`);
+      }
       const elapsed = this.now() - started;
       const waitMs = this.fastWakeRequested ? FAST_WAKE_DEBOUNCE_MS : Math.max(150, 1_000 - elapsed);
       await this.waitLoopTick(ctx, waitMs);
@@ -1655,7 +1682,8 @@ export class WickEngine {
   busySymbols(): Set<string> {
     const set = new Set<string>();
     if (this.mode === 'live') {
-      for (const q of this.quoter.listSlotSummaries()) set.add(q.symbol);
+      // Any slot activity counts, also a place still being sent (no order yet) or a cancel awaiting its end (22.2 item 4).
+      for (const symbol of this.quoter.activeSlotSymbols()) set.add(symbol);
       if (this.status === 'running') {
         for (const u of this.universe.active) set.add(u.symbol);
       }
@@ -1666,6 +1694,147 @@ export class WickEngine {
       for (const order of this.store.listUnaccountedOrders()) set.add(order.symbol);
     }
     return set;
+  }
+
+  // ---- Same-account L205 claims on the oil Binance account (docs/aster-wick.md 22.2) -----------------------------
+
+  /** Symbols the ledger still has open (live positions, attention, unaccounted fills, open live orders, unsettled hedges). */
+  private ledgerHeldSymbols(): Set<string> {
+    const set = new Set<string>();
+    if (this.dbClosed) return set;
+    for (const pos of this.store.listActivePositions('live')) set.add(claimKey(pos.symbol));
+    for (const pos of this.store.listAttentionPositions()) set.add(claimKey(pos.symbol));
+    for (const order of this.store.listUnaccountedOrders()) set.add(claimKey(order.symbol));
+    for (const order of this.store.listActiveOrders('live')) set.add(claimKey(order.symbol));
+    for (const hedge of this.store.listUnsettledHedges()) if (hedge.mode === 'live') set.add(claimKey(hedge.symbol));
+    return set;
+  }
+
+  /**
+   * Called once the cold start is done, right before the main thread is told `ready`: the symbols this engine already
+   * uses are held without a decision, and the engine counts them as granted. [] without an arbiter.
+   */
+  adoptForcedClaims(): string[] {
+    if (!this.l205Claims) return [];
+    const forced = this.ledgerHeldSymbols();
+    for (const symbol of this.quoter.activeSlotSymbols()) forced.add(claimKey(symbol));
+    for (const symbol of forced) this.grantedClaims.add(symbol);
+    return [...forced].sort();
+  }
+
+  /** Symbols granted to this engine (for tests and the state mirror). */
+  grantedClaimSymbols(): string[] {
+    return [...this.grantedClaims].sort();
+  }
+
+  /**
+   * Asks the arbiter for the symbols not granted yet; one claim at a time. Resolves with the refused ones and their
+   * reasons; never rejects (an arbiter failure refuses everything).
+   */
+  private requestClaims(symbols: readonly string[], reason: WickClaimReason, signal: AbortSignal): Promise<Map<string, string>> {
+    const claims = this.l205Claims;
+    if (!claims) return Promise.resolve(new Map());
+    const run = async (): Promise<Map<string, string>> => {
+      const denied = new Map<string, string>();
+      const want = [...new Set(symbols.map(claimKey))].filter(symbol => symbol && !this.grantedClaims.has(symbol));
+      if (want.length === 0) return denied;
+      this.claimInFlight++;
+      try {
+        const result = await claims.claim(want, reason, signal);
+        for (const symbol of result.granted) this.grantedClaims.add(claimKey(symbol));
+        for (const item of result.denied) denied.set(claimKey(item.symbol), item.reason);
+      } catch (cause) {
+        const why = `同账户占用申请失败：${sanitizeErrorText(cause, 120)}`;
+        for (const symbol of want) if (!this.grantedClaims.has(symbol)) denied.set(symbol, why);
+      } finally {
+        this.claimInFlight--;
+      }
+      return denied;
+    };
+    const next = this.claimChain.then(run, run);
+    this.claimChain = next.catch(() => undefined);
+    return next;
+  }
+
+  /** The universe without the refused symbols, which move to the exclusions (category l205). */
+  private withClaimDenials(snap: UniverseSnapshot, denied: Map<string, string>): UniverseSnapshot {
+    if (denied.size === 0) return snap;
+    const refused = (symbol: string) => denied.has(claimKey(symbol));
+    const dropped = snap.active.filter(u => refused(u.symbol));
+    if (dropped.length === 0) return snap;
+    return {
+      ...snap,
+      active: snap.active.filter(u => !refused(u.symbol)),
+      excluded: [
+        ...snap.excluded.filter(e => !refused(e.symbol)),
+        ...dropped.map(u => ({ symbol: u.symbol, reason: denied.get(claimKey(u.symbol))!, category: 'l205' as const })),
+      ],
+      l205BlockedSymbols: [...new Set([...snap.l205BlockedSymbols, ...dropped.map(u => u.symbol)])],
+    };
+  }
+
+  private setUniverse(snap: UniverseSnapshot): void {
+    this.universe = snap;
+    this.universeBySymbol.clear();
+    for (const u of snap.active) this.universeBySymbol.set(u.symbol, u);
+  }
+
+  /** Drops refused symbols from the current universe (after an asynchronous claim). */
+  private applyClaimDenials(denied: Map<string, string>): void {
+    if (denied.size === 0 || this.dbClosed) return;
+    const next = this.withClaimDenials(this.universe, denied);
+    if (next !== this.universe) this.setUniverse(next);
+  }
+
+  /** Symbols this engine must keep: running live universe, any slot activity, and the ledger's open items. */
+  private claimsStillNeeded(): Set<string> {
+    const keep = this.ledgerHeldSymbols();
+    for (const symbol of this.quoter.activeSlotSymbols()) keep.add(claimKey(symbol));
+    const resumeWaiting = this.cooldownClaim !== null && this.cooldownClaim.gen === this.lifecycleGeneration;
+    if (this.mode === 'live' && (this.status === 'running' || resumeWaiting)) {
+      for (const u of this.universe.active) keep.add(claimKey(u.symbol));
+    }
+    return keep;
+  }
+
+  /**
+   * End of every tick: give back granted symbols nothing of this engine uses any more. Never while a claim or a
+   * lifecycle command (start, pause, stop) is in progress, nor once the store is closed (the main thread then shrinks
+   * the claims to the ledger itself).
+   */
+  private releaseUnneededClaims(): void {
+    if (!this.l205Claims || this.grantedClaims.size === 0) return;
+    if (this.claimInFlight > 0 || this.lifecycleActive > 0 || this.dbClosed) return;
+    const keep = this.claimsStillNeeded();
+    const release = [...this.grantedClaims].filter(symbol => !keep.has(symbol));
+    if (release.length === 0) return;
+    for (const symbol of release) this.grantedClaims.delete(symbol);
+    this.l205Claims.release(release);
+  }
+
+  /**
+   * A loss-cooldown resume on the shared account waits for its claim: the first tick sends it and stays paused, a
+   * later tick of the same lifecycle generation resumes once it was answered (22.2 item 2). True without an arbiter.
+   */
+  private cooldownResumeClaimed(signal: AbortSignal): boolean {
+    if (!this.l205Claims) return true;
+    const gen = this.lifecycleGeneration;
+    const current = this.cooldownClaim;
+    if (current && current.gen === gen) return current.done;
+    const state = { gen, done: false };
+    this.cooldownClaim = state;
+    void this.requestClaims(this.universe.active.map(u => u.symbol), 'cooldownResume', signal).then(denied => {
+      if (this.lifecycleGeneration !== gen || this.cooldownClaim !== state) return;
+      this.applyClaimDenials(denied);
+      state.done = true;
+    });
+    return false;
+  }
+
+  /** The local L205 set of the shared account for this tick; throws when the reading is stale or failed. */
+  private readLocalL205(): Set<string> {
+    if (!this.l205Claims) return new Set();
+    return new Set(this.l205Claims.localBlocked().keys());
   }
 
   // ---- Idempotent command & serialized lifecycle operations (P0-1 / P1-4) ----------------------------
@@ -1909,10 +2078,17 @@ export class WickEngine {
       }
 
       // Refresh universe & start direct Binance WS BEFORE marking status running/shadow so stepOnce never fires a spurious outage alert (Round-2 P1-6)
-      await this.refreshUniverse(this.stopCtrl.signal).catch(err => {
+      await this.refreshUniverse(this.stopCtrl.signal, input.mode === 'live' ? 'start' : null).catch(err => {
         this.log(`启动选币扫描失败：${sanitizeErrorText(err)}`);
       });
       this.assertStartStillValid(myGen);
+      if (input.mode === 'live' && this.l205Claims) {
+        // The scan may have been skipped (one already in flight) or failed and kept an older universe: claim what is
+        // actually going live (22.2 item 2).
+        const denied = await this.requestClaims(this.universe.active.map(u => u.symbol), 'start', this.stopCtrl.signal);
+        this.assertStartStillValid(myGen);
+        this.applyClaimDenials(denied);
+      }
       if (input.mode === 'shadow') {
         if (
           this.status === 'running'
@@ -2654,17 +2830,22 @@ export class WickEngine {
     }
   }
 
-  private async refreshUniverse(signal: AbortSignal): Promise<void> {
+  private async refreshUniverse(signal: AbortSignal, claimReason: WickClaimReason | null = null): Promise<void> {
     if (this.scanInFlight) return;
     this.scanInFlight = true;
     const genBefore = this.readGeneration;
     try {
-      const snap = await this.scanner.scan(this.config, this.quoter.getEmaBasisMap(), signal);
+      let snap = await this.scanner.scan(this.config, this.quoter.getEmaBasisMap(), signal);
       if (genBefore !== this.readGeneration || this.dbClosed) return; // L089
-      this.universe = snap;
+      // On the shared oil Binance account a live universe takes effect only after the arbiter answered (22.2 item 2).
+      const reason = claimReason ?? (this.mode === 'live' && this.status === 'running' ? 'scan' : null);
+      if (this.l205Claims && reason) {
+        const denied = await this.requestClaims(snap.active.map(u => u.symbol), reason, signal);
+        if (genBefore !== this.readGeneration || this.dbClosed) return;
+        snap = this.withClaimDenials(snap, denied);
+      }
+      this.setUniverse(snap);
       this.lastScanAt = snap.scannedAt;
-      this.universeBySymbol.clear();
-      for (const u of snap.active) this.universeBySymbol.set(u.symbol, u);
       if (this.status === 'running' || this.status === 'shadow') {
         const openPosSyms = this.store.listActivePositions().map(p => p.symbol);
         const allSyms = [...snap.active.map(u => u.symbol), ...openPosSyms];
@@ -2912,7 +3093,8 @@ export class WickEngine {
           this.pauseReason = `连亏冷却到期，但今日实盘累计净亏 $${Math.abs(today.netPnlUsd).toFixed(2)} 已达上限 $${this.config.dailyLossLimitUsd}，已取消自动恢复`;
           this.persistRuntimeState('paused');
           this.notifyAlert('aster-wick-fault', `【Aster 接针冷却恢复拦截】${this.pauseReason}`);
-        } else {
+        } else if (this.cooldownResumeClaimed(signal)) {
+          this.cooldownClaim = null;
           this.lifecycleGeneration++;
           this.readGeneration++;
           this.lossCooldownUntil = null;
@@ -3039,14 +3221,31 @@ export class WickEngine {
 
       let localL205: Set<string>;
       try {
-        localL205 = this.readLocalL205Blocked();
-      } catch {
-        // Fail closed on local L205 DB read error (P0-6 / D4)
+        localL205 = this.readLocalL205();
+        if (this.l205LocalFailing) {
+          this.l205LocalFailing = false;
+          this.log('同账户 L205 占用读取已恢复，继续挂单');
+        }
+      } catch (error) {
+        // Fail closed on a failed or stale local L205 reading (P0-6 / D4; 22.2 item 5)
+        if (!this.l205LocalFailing) {
+          this.l205LocalFailing = true;
+          this.log(`同账户 L205 占用读取失败，撤回全部接针挂单并暂停挂新单：${sanitizeErrorText(error)}`);
+        }
         await this.quoter.cancelAll(this.mode, signal);
         return;
       }
 
       const blocked = new Set<string>([...this.universe.l205BlockedSymbols, ...localL205, ...activePosSymbols]);
+      if (this.l205Claims && this.mode === 'live') {
+        // Live quotes only on symbols the arbiter granted; the rest are claimed again, at most every 5 s (22.2).
+        const missing = this.universe.active.filter(u => !this.grantedClaims.has(claimKey(u.symbol))).map(u => u.symbol);
+        for (const symbol of missing) blocked.add(symbol);
+        if (missing.length > 0 && this.status === 'running' && this.claimInFlight === 0 && at - this.lastClaimTopUpAt >= CLAIM_TOP_UP_MS) {
+          this.lastClaimTopUpAt = at;
+          void this.requestClaims(missing, 'scan', signal).then(denied => this.applyClaimDenials(denied));
+        }
+      }
       // In live mode, also block any symbol whose target/degraded leverage is not yet confirmed on Aster (P2-3)
       if (this.mode === 'live' && canOpenNew) {
         const lev = this.config.leverage;

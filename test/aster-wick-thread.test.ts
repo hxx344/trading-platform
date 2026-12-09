@@ -15,7 +15,7 @@ import { wickSessionHash } from '../src/aster-wick/engine.ts';
 import { openWickLedgerReader, openWickStore } from '../src/aster-wick/store.ts';
 import { WorkerRequestBudget, runWickWorker, type WickWorkerBuild } from '../src/aster-wick/worker-main.ts';
 import { WICK_WORKER_BUDGET, WICK_WORKER_EXIT_INVALID, WICK_WORKER_KIND, type WickWorkerData } from '../src/aster-wick/worker-protocol.ts';
-import { ContractError, type AccountBinding } from '../src/contracts.ts';
+import { accountKey, ContractError, type AccountBinding } from '../src/contracts.ts';
 import type { RunContext } from '../src/executor-module.ts';
 import { openAsterWick } from '../src/service/aster-wick.ts';
 import { WickEngineThread, wickWorkerOptions, type SpawnWickWorker, type WickWorkerLike } from '../src/service/aster-wick-thread.ts';
@@ -39,7 +39,7 @@ async function waitFor(check: () => boolean, label = '条件', timeoutMs = 5_000
 
 function workerData(dir: string): WickWorkerData {
   return {
-    kind: WICK_WORKER_KIND, dataDir: dir, asterAccountName: 'wick-1', aster: ASTER, binanceBinding: BINDING,
+    kind: WICK_WORKER_KIND, dataDir: dir, asterAccountName: 'wick-1', aster: ASTER, binanceSource: 'dedicated', binanceBinding: BINDING,
     binanceCredentials: { apiKey: 'k', apiSecret: 's' }, managed: true, credentialsFingerprint: null, allowAutoResume: true,
     signerConcurrency: 4,
   };
@@ -727,4 +727,243 @@ test('管理器：服务停止时退出等待与崩溃撤单按停止时刻截�
   // The first batch (concurrency 4) goes out; a timer firing a hair early may let one more through, never all six.
   assert.ok(sent.length >= 4 && sent.length < 6, `截止后不再发送（发出 ${sent.length} 个）`);
   assert.match(alerts.find(alert => alert.category === 'aster-wick-fault')?.text ?? '', /撤单失败或未发出.*服务停止时限已到，未复核挂单/);
+});
+
+// ---- oil Binance identity on the worker: the main thread arbitrates L205 claims (docs/aster-wick.md 22) ------------
+
+const OIL: AccountBinding = { venue: 'binance', environment: 'mainnet', accountId: '10008899', accountMode: 'portfolio-margin', credentialVersion: 1 };
+const OIL_ACCOUNT = { asterUser: ASTER.user, binanceSource: 'oil' as const, binanceAccountId: OIL.accountId };
+const OIL_CREDS = { apiKey: 'oilBinanceKeyValue', apiSecret: 'oilBinanceSecretValue' };
+
+function oilExecutorDb(): DatabaseSync {
+  const db = new DatabaseSync(':memory:');
+  db.exec(`CREATE TABLE locks (resource TEXT PRIMARY KEY, job_id TEXT NOT NULL);
+    CREATE TABLE native_spread_rules (id TEXT PRIMARY KEY, json TEXT NOT NULL, ended INTEGER NOT NULL DEFAULT 0);`);
+  return db;
+}
+const lockSymbol = (db: DatabaseSync, symbol: string) =>
+  db.prepare('INSERT INTO locks (resource, job_id) VALUES (?, ?)').run(`${accountKey(OIL)}:${symbol}`, `job-${symbol}`);
+
+function openOilManager(dir: string, spawn: SpawnWickWorker, aster: EngineAsterApi, executorDb: DatabaseSync) {
+  const alerts: { category: string; text: string }[] = [];
+  const client = new AsterClient({ budget: new RequestBudget({ limitPerMinute: 1200 }) });
+  const manager = openAsterWick({
+    config: { asterAccount: 'wick-1', binanceSource: 'oil' },
+    asterCredentials: ASTER,
+    oilBinanceBinding: OIL,
+    oilBinanceCredentials: OIL_CREDS,
+    otherAddresses: () => [],
+    asterClient: client,
+    executorDb,
+  }, dir, {
+    spawnEngineWorker: spawn,
+    createAster: () => aster,
+    crashCancelRetryDelaysMs: [5, 5],
+    l205PushMs: 20,
+    locks: (async () => ({ release() {} })) as never,
+  }, { log: () => undefined, notify: (category, text) => alerts.push({ category, text }) });
+  return { manager, alerts };
+}
+
+/** src/service/main.ts checkExternalNativeConflict, the wick part, for a Binance leg. */
+function nativeCheck(manager: ReturnType<typeof openAsterWick>, symbol: string): void {
+  if (!manager.usesOilBinance()) return;
+  if (manager.isStarting()) throw new ContractError(409, 'aster_wick_starting', 'starting');
+  if (manager.busySymbols().has(symbol)) throw new ContractError(409, 'aster_wick_busy', `${symbol} busy`);
+}
+const rejectsWith = (code: string) => (error: unknown) => error instanceof ContractError && error.code === code;
+
+test('管理器（原油身份）：跑在工作线程，原油凭据只在 workerData；就绪前原生 409，就绪时强制占用生效；申请、拒绝、释放与本地推送经主线程', async () => {
+  const dir = tempDir();
+  const executorDb = oilExecutorDb();
+  lockSymbol(executorDb, 'LOCKUSDT');
+  let openGate!: () => void;
+  const gate = new Promise<void>(resolve => { openGate = resolve; });
+  let built = null as FakeEngineHandle | null;
+  const bridge = inThread(fakeBuild({ forcedClaims: ['POSUSDT'], initialize: () => gate }, handle => { built = handle; }));
+  const { manager } = openOilManager(dir, bridge.spawn, stubAster(() => [], []), executorDb);
+  const { ctx, stop } = runContext();
+  const running = manager.loop(ctx);
+  try {
+    await waitFor(() => bridge.spawned.length === 1, '工作线程启动');
+    const data = bridge.spawned[0]!.data;
+    assert.equal(data.binanceSource, 'oil');
+    assert.deepEqual(data.binanceCredentials, OIL_CREDS);
+    assert.equal(data.binanceBinding.accountId, OIL.accountId);
+    assert.equal(manager.usesOilBinance(), true);
+    assert.throws(() => nativeCheck(manager, 'POSUSDT'), rejectsWith('aster_wick_starting'), '就绪前原生一律 409');
+    assert.match(manager.oilSwitchBlockers().join('|'), /正在复用 oil.*\|Aster 接针正在初始化核对/);
+
+    openGate();
+    await waitFor(() => setupStage(manager).stage === 'ready', '工作线程就绪');
+    assert.equal((manager.views.state() as { thread: string }).thread, 'worker');
+    assert.deepEqual([...manager.busySymbols()], ['POSUSDT'], '就绪即持有账本已有的标的');
+    assert.throws(() => nativeCheck(manager, 'POSUSDT'), rejectsWith('aster_wick_busy'));
+
+    const claims = built!.hooks!.claims;
+    const result = await claims.claim(['AAAUSDT', 'LOCKUSDT'], 'scan', new AbortController().signal);
+    assert.deepEqual(result.granted, ['AAAUSDT']);
+    assert.deepEqual(result.denied, [{ symbol: 'LOCKUSDT', reason: '执行器合约锁占用（含在途或待人工处理任务）' }]);
+    assert.ok(manager.busySymbols().has('AAAUSDT'), '获准的标的在答复送达前已记入占用');
+    assert.throws(() => nativeCheck(manager, 'AAAUSDT'), rejectsWith('aster_wick_busy'));
+    nativeCheck(manager, 'BBBUSDT');
+
+    await waitFor(() => { try { return claims.localBlocked().has('LOCKUSDT'); } catch { return false; } }, '本地 L205 推送到工作线程');
+    executorDb.exec('DELETE FROM locks');
+    await waitFor(() => claims.localBlocked().size === 0, '锁释放后推送更新');
+
+    claims.release(['AAAUSDT']);
+    await waitFor(() => !manager.busySymbols().has('AAAUSDT'), '释放送达');
+    nativeCheck(manager, 'AAAUSDT');
+
+    await manager.views.start({ requestId: 'req-1', mode: 'shadow' }, 'sess-1');
+    assert.deepEqual(manager.oilSwitchBlockers().slice(1), ['Aster 接针正在影子模式运行'], '关闭 oil 的明细来自镜像');
+  } finally {
+    stop();
+    await manager.drain();
+    await running;
+    cleanDir(dir);
+  }
+  assert.deepEqual([...manager.busySymbols()], [], '排空退出后按账本收缩（账本为空）');
+});
+
+test('管理器（原油身份）：主线程裁决读库失败时整批拒绝，读库错误随推送送达工作线程', async () => {
+  const dir = tempDir();
+  const executorDb = new DatabaseSync(':memory:'); // no locks table: every read fails
+  let built = null as FakeEngineHandle | null;
+  const bridge = inThread(fakeBuild({}, handle => { built = handle; }));
+  const { manager } = openOilManager(dir, bridge.spawn, stubAster(() => [], []), executorDb);
+  const { ctx, stop } = runContext();
+  const running = manager.loop(ctx);
+  try {
+    await waitFor(() => setupStage(manager).stage === 'ready', '工作线程就绪');
+    const claims = built!.hooks!.claims;
+    const result = await claims.claim(['AAAUSDT'], 'start', new AbortController().signal);
+    assert.deepEqual(result.granted, []);
+    assert.match(result.denied[0]!.reason, /读取同账户 L205 占用失败/);
+    assert.deepEqual([...manager.busySymbols()], []);
+    await waitFor(() => {
+      try { claims.localBlocked(); return false; } catch (error) { return /读取同账户 L205 占用失败/.test(String(error)); }
+    }, '读库失败随推送送达');
+  } finally {
+    stop();
+    await manager.drain();
+    await running;
+    cleanDir(dir);
+  }
+});
+
+test('管理器（原油身份）：工作线程崩溃后占用冻结，撤单复核为零才收缩为账本未结清标的；复核仍有挂单则保持冻结', async () => {
+  for (const scenario of ['clean', 'leftover'] as const) {
+    const dir = tempDir();
+    const ledger = openWickStore(dir, Date.now, OIL_ACCOUNT);
+    ledger.upsertOrder({
+      clientOrderId: 'wk-c-1', exchangeOrderId: null, mode: 'live', symbol: 'BBBUSDT', role: 'catch', tier: 1, side: 'buy',
+      price: '1', qty: '10', filledQty: '0', accountedQty: '0', avgPrice: null, anchorPrice: '1', targetBps: 100, status: 'new',
+      positionId: null, createdAt: 1, updatedAt: 1, closedAt: null,
+    });
+    ledger.close();
+    let built = null as FakeEngineHandle | null;
+    const bridge = inThread(fakeBuild({ mode: 'live', quoteSymbols: ['AAAUSDT'], forcedClaims: ['BBBUSDT'] }, handle => { built = handle; }));
+    let releaseCancels!: () => void;
+    const cancelsHeld = new Promise<void>(resolve => { releaseCancels = resolve; });
+    const venueOpen = scenario === 'clean' ? [] : ['DDDUSDT'];
+    const aster = {
+      async allOpenOrdersDetailed() {
+        return venueOpen.map(symbol => ({ symbol, clientOrderId: 'x', orderId: '1', side: 'buy', positionSide: 'BOTH', price: '1', quantity: '1', filledQuantity: '0' }));
+      },
+      async cancelAllOpenOrders() { await cancelsHeld; },
+    } as unknown as EngineAsterApi;
+    const { manager } = openOilManager(dir, bridge.spawn, aster, oilExecutorDb());
+    const { ctx, stop } = runContext();
+    const running = manager.loop(ctx);
+    try {
+      await waitFor(() => setupStage(manager).stage === 'ready', '工作线程就绪');
+      await built!.hooks!.claims.claim(['AAAUSDT', 'CCCUSDT'], 'scan', new AbortController().signal);
+      assert.deepEqual([...manager.busySymbols()].sort(), ['AAAUSDT', 'BBBUSDT', 'CCCUSDT']);
+      bridge.spawned[0]!.crash();
+      await waitFor(() => manager.busy().some(reason => reason.includes('正在撤销')), '崩溃撤单进行中');
+      assert.deepEqual([...manager.busySymbols()].sort(), ['AAAUSDT', 'BBBUSDT', 'CCCUSDT'], '崩溃后占用原样冻结');
+      assert.throws(() => nativeCheck(manager, 'CCCUSDT'), rejectsWith('aster_wick_busy'));
+      releaseCancels();
+      await waitFor(() => setupStage(manager).stage === 'error', '撤单处置结束');
+      if (scenario === 'clean') {
+        assert.deepEqual([...manager.busySymbols()], ['BBBUSDT'], '复核无挂单后收缩为账本未结清标的');
+        nativeCheck(manager, 'CCCUSDT');
+      } else {
+        assert.deepEqual([...manager.busySymbols()].sort(), ['AAAUSDT', 'BBBUSDT', 'CCCUSDT'], '复核仍有挂单时保持冻结');
+      }
+    } finally {
+      releaseCancels();
+      stop();
+      await manager.drain();
+      await running;
+      cleanDir(dir);
+    }
+  }
+});
+
+test('管理器：独立与原油身份互相换绑，新一代就绪前原生 409，切到独立身份后不带原油占用', async () => {
+  const dir = tempDir();
+  const engines: FakeEngineHandle[] = [];
+  const gates: (() => void)[] = [];
+  const build: WickWorkerBuild = (data, hooks) => fakeBuild({
+    initialize: () => new Promise<void>(resolve => { gates.push(resolve); }),
+  }, handle => { engines.push(handle); })(data, hooks);
+  const bridge = inThread(build);
+  const client = new AsterClient({ budget: new RequestBudget({ limitPerMinute: 1200 }) });
+  const manager = openAsterWick({
+    oilBinanceBinding: OIL,
+    oilBinanceCredentials: OIL_CREDS,
+    otherAddresses: () => [],
+    asterClient: client,
+    executorDb: oilExecutorDb(),
+  }, dir, {
+    spawnEngineWorker: bridge.spawn,
+    createAster: () => stubAster(() => [], []),
+    l205PushMs: 20,
+    locks: (async () => ({ release() {} })) as never,
+  }, { log: () => undefined, notify: () => undefined });
+  const { ctx, stop } = runContext();
+  const running = manager.loop(ctx);
+  const dedicated = (confirm?: string) => ({
+    ...(confirm ? { confirm } : {}),
+    asterAccountName: 'wick-page', asterUser: ASTER.user, asterPrivateKey: KEY, binanceSource: 'dedicated',
+    binanceAccountId: '20005555', binanceAccountMode: 'standard',
+    binanceApiKey: 'pageBinanceKeyValueABCDEF1234567890abcdef', binanceApiSecret: 'pageBinanceSecretValueFEDCBA0987654321abcd',
+  });
+  const oil = (confirm?: string) => ({ ...(confirm ? { confirm } : {}), asterAccountName: 'wick-page', asterUser: ASTER.user, asterPrivateKey: KEY, binanceSource: 'oil' });
+  try {
+    await manager.views.setup(dedicated());
+    await waitFor(() => gates.length === 1, '独立身份启动');
+    gates[0]!();
+    await waitFor(() => setupStage(manager).stage === 'ready', '独立身份就绪');
+    assert.equal(manager.usesOilBinance(), false);
+    nativeCheck(manager, 'AAAUSDT');
+
+    await manager.views.setup(oil(ASTER.user));
+    assert.equal(engines[0]!.drains(), 1, '旧代排空退出后才换绑');
+    assert.equal(manager.usesOilBinance(), true);
+    assert.throws(() => nativeCheck(manager, 'AAAUSDT'), rejectsWith('aster_wick_starting'), '原油身份新一代就绪前原生 409');
+    await waitFor(() => gates.length === 2, '原油身份启动');
+    assert.equal(bridge.spawned[1]!.data.binanceSource, 'oil');
+    assert.deepEqual(bridge.spawned[1]!.data.binanceCredentials, OIL_CREDS);
+    gates[1]!();
+    await waitFor(() => setupStage(manager).stage === 'ready', '原油身份就绪');
+    await engines[1]!.hooks!.claims.claim(['AAAUSDT'], 'scan', new AbortController().signal);
+    assert.throws(() => nativeCheck(manager, 'AAAUSDT'), rejectsWith('aster_wick_busy'));
+
+    await manager.views.setup(dedicated(ASTER.user));
+    assert.equal(manager.usesOilBinance(), false);
+    await waitFor(() => gates.length === 3, '再次切回独立身份');
+    gates[2]!();
+    await waitFor(() => setupStage(manager).stage === 'ready', '独立身份再次就绪');
+    assert.deepEqual([...manager.busySymbols()], [], '独立身份不带原油占用');
+  } finally {
+    for (const open of gates) open();
+    stop();
+    await manager.drain();
+    await running;
+    cleanDir(dir);
+  }
 });

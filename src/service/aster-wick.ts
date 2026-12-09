@@ -19,6 +19,8 @@ import type { WickRecordingExportQuery } from '../aster-wick/recording-store.ts'
 import { clearWickRuntimeState, openWickLedgerReader, openWickStore } from '../aster-wick/store.ts';
 import { WICK_WORKER_KIND, type LoopDelayMs, type WickWorkerRead, type WickWorkerWrite } from '../aster-wick/worker-protocol.ts';
 import { WickEngineThread, spawnWickWorker, type SpawnWickWorker, type WickWorkerExit } from './aster-wick-thread.ts';
+import { WickClaimArbiter } from './aster-wick-claims.ts';
+import type { WickL205Claims } from '../aster-wick/claims.ts';
 import type { WebSocketFactory } from '../aster-wick/binance-feed.ts';
 import { readLocalBinanceL205, readVenueBinanceL205 } from '../aster-wick/scanner.ts';
 import {
@@ -62,7 +64,7 @@ export interface AsterWickSource {
   peerBusySymbols?: () => ReadonlySet<string>;
   /** Shared AsterClient (shares global RequestBudget and IP_CEILING). */
   asterClient: AsterClient;
-  /** Executor SQLite DB for readLocalBinanceL205 (read only when binanceSource === 'oil'). */
+  /** Executor SQLite DB for readLocalBinanceL205 (read only when binanceSource === 'oil'; the claim arbiter reads it). */
   executorDb: DatabaseSync;
 }
 
@@ -93,12 +95,15 @@ export interface AsterWickOptions {
   createBinance?: (creds: LiveCredentials) => VenueConnector;
   recordingSinkFactory?: (retentionMs: number) => WickRecordingSinkFactory;
   /**
-   * Where a dedicated-Binance generation runs (docs/aster-wick.md 18.2). 'auto' (default) uses the worker thread unless
-   * a test injects connectors, fetch, sockets or a clock above, which cannot cross the thread boundary; 'main' never does.
+   * Where a generation runs (docs/aster-wick.md 18.2 and 22.2 item 12), for either Binance source. 'auto' (default) uses
+   * the worker thread unless a test injects connectors, fetch, sockets or a clock above, which cannot cross the thread
+   * boundary; 'main' never does. The main thread is for tests only; an oil identity there uses the same claim arbiter.
    */
   engineThread?: 'auto' | 'main';
-  /** Spawns the engine worker; a test supplying one forces the worker path for dedicated identities. */
+  /** Spawns the engine worker; a test supplying one forces the worker path. */
   spawnEngineWorker?: SpawnWickWorker;
+  /** Local L205 push interval to an oil-identity worker (default 250 ms); tests shorten it. */
+  l205PushMs?: number;
   /**
    * How long a stopping worker may take to drain and exit before it is terminated and handled as a crash (default 30 s;
    * while the service stops, never past `shutdownWorkerExitWaitMs` after the stop began).
@@ -241,6 +246,46 @@ export function openAsterWick(
   let mutating = false;
   let wakeLoop: (() => void) | null = null;
   let drainPromise: Promise<void> | null = null;
+
+  /**
+   * The only arbiter of what an oil-identity engine may use on the oil Binance account (docs/aster-wick.md 22.2); the
+   * native-spread and Apyx checks read its holdings through busySymbols(). Null when the service has no oil Binance.
+   */
+  const oilBinding = source.oilBinanceBinding;
+  const oilArbiter: WickClaimArbiter | null = oilBinding
+    ? (() => {
+        const oilKey = accountKey(oilBinding);
+        return new WickClaimArbiter({
+          readLocal: () => {
+            const blocked = readLocalBinanceL205(source.executorDb, oilKey);
+            for (const symbol of source.peerBusySymbols?.() ?? []) {
+              const key = symbol.trim().toUpperCase();
+              if (!blocked.has(key)) blocked.set(key, '同 Binance 账户的其他实盘模块（Apyx）正在对冲或挂单（L205 隔离）');
+            }
+            return blocked;
+          },
+          log: hooks.log,
+          alert: text => hooks.notify('aster-wick-fault', text),
+        });
+      })()
+    : null;
+  /** The arbiter for an identity on the oil Binance account; null for a dedicated one. */
+  const arbiterFor = (id: ResolvedIdentity): WickClaimArbiter | null => (id.binanceSource === 'oil' ? oilArbiter : null);
+  /** After a generation ended: hold only what its ledger still has open; keep everything when the ledger cannot be read. */
+  const shrinkClaimsToLedger = (arbiter: WickClaimArbiter): boolean => {
+    try {
+      const reader = openWickLedgerReader(dir);
+      if (!reader) {
+        arbiter.shrinkTo([]);
+        return true;
+      }
+      try { arbiter.shrinkTo(reader.unsettledLiveSymbols()); } finally { reader.close(); }
+      return true;
+    } catch (cause) {
+      hooks.log(`aster-wick: 读取本地账本失败，接针占用保持冻结：${sanitizeErrorText(cause, 140)}`);
+      return false;
+    }
+  };
 
   const isPageCredentialsIntact = (): boolean => {
     if (!activeIdentity) return false;
@@ -418,7 +463,15 @@ export function openAsterWick(
           credentials: () => id.binanceCredentials,
           ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
         });
-    const binanceAccKey = accountKey(id.binanceBinding);
+    // Same arbiter as the worker path, answered synchronously (docs/aster-wick.md 22.2 item 12).
+    const arbiter = arbiterFor(id);
+    const claims: WickL205Claims | null = arbiter
+      ? {
+          claim: async symbols => arbiter.decide(symbols),
+          release: symbols => arbiter.release(symbols),
+          localBlocked: () => arbiter.localBlocked(),
+        }
+      : null;
 
     let createdRef: WickEngine | null = null;
     const created = new WickEngine({
@@ -447,26 +500,13 @@ export function openAsterWick(
         try { hooks.notify(category, text); } catch { /* notification failure never blocks engine */ }
       },
       log: line => hooks.log(`[aster-wick] ${line}`),
-      ...(id.binanceSource === 'oil'
-        ? {
-            readLocalL205Blocked: () => new Set([
-              ...readLocalBinanceL205(source.executorDb, binanceAccKey).keys(),
-              ...(source.peerBusySymbols ? source.peerBusySymbols() : []),
-            ]),
-          }
-        : {}),
+      ...(claims ? { l205Claims: claims } : {}),
       l205Check: async signal => {
         const ownLiveSyms = new Set(createdRef?.store.listActivePositions('live').map(p => p.symbol) ?? []);
         const blocked = await readVenueBinanceL205(binanceConnector, id.binanceBinding, ownLiveSyms, signal);
-        if (id.binanceSource === 'oil') {
-          const localBlocked = readLocalBinanceL205(source.executorDb, binanceAccKey);
-          for (const [sym, reason] of localBlocked) {
+        if (claims) {
+          for (const [sym, reason] of claims.localBlocked()) {
             if (!blocked.has(sym)) blocked.set(sym, reason);
-          }
-          if (source.peerBusySymbols) {
-            for (const sym of source.peerBusySymbols()) {
-              if (!blocked.has(sym)) blocked.set(sym, '同 Binance 账户的其他实盘模块正在对冲或挂单（L205 隔离）');
-            }
           }
         }
         return { blocked };
@@ -682,6 +722,8 @@ export function openAsterWick(
       storedFileOnDisk = false;
       error = null;
       crashLedgerCheck = false;
+      // The ledger was proven settled above: nothing of the wick is left on the oil Binance account.
+      oilArbiter?.clear();
       stage = 'none';
       const oldAddr = prevIdentity ? shortWallet(prevIdentity.aster.user) : '已失效凭据';
       hooks.log(`aster-wick: 页面已移除账户凭据（${oldAddr}）`);
@@ -770,8 +812,9 @@ export function openAsterWick(
     },
   };
 
-  function usesWorker(id: ResolvedIdentity): boolean {
-    if (id.binanceSource !== 'dedicated' || options.engineThread === 'main') return false;
+  function usesWorker(_id: ResolvedIdentity): boolean {
+    // Both Binance sources run on the worker (docs/aster-wick.md 22); there is no switch back to the main thread.
+    if (options.engineThread === 'main') return false;
     if (options.spawnEngineWorker) return true;
     return !(options.createAster || options.createBinance || options.fetchImpl || options.connect || options.wsFactory
       || options.recordingSinkFactory || options.now);
@@ -798,6 +841,8 @@ export function openAsterWick(
 
       const allowAutoResume = nextGenAllowAutoResume;
       nextGenAllowAutoResume = true;
+      if (id.binanceSource === 'oil') oilArbiter?.beginGeneration();
+      else oilArbiter?.clear();
       if (!options.createAster && typeof source.asterClient.setSignerConcurrency === 'function') {
         source.asterClient.setSignerConcurrency(id.aster.signer, ASTER_WICK_SIGNER_CONCURRENCY);
         bumpedSignerConcurrency = true;
@@ -836,6 +881,7 @@ export function openAsterWick(
         binanceSource: id.binanceSource,
         binanceAccountId: id.binanceBinding.accountId,
       });
+      arbiterFor(id)?.ready(created.adoptForcedClaims());
       engine = created;
       stage = 'ready';
       await created.runLoop({
@@ -861,6 +907,8 @@ export function openAsterWick(
       if (created) {
         try { await created.drain(); } catch { /* ignore */ }
       }
+      const endedArbiter = arbiterFor(id);
+      if (endedArbiter) shrinkClaimsToLedger(endedArbiter);
       if (streamTask) {
         await streamTask.catch(() => undefined);
       }
@@ -902,11 +950,16 @@ export function openAsterWick(
 
       const allowAutoResume = nextGenAllowAutoResume;
       nextGenAllowAutoResume = true;
+      const arbiter = arbiterFor(id);
+      if (arbiter) arbiter.beginGeneration();
+      else oilArbiter?.clear();
       const spawned = (options.spawnEngineWorker ?? spawnWickWorker)({
         kind: WICK_WORKER_KIND,
         dataDir: dir,
         asterAccountName: id.asterAccountName,
         aster: id.aster,
+        // The oil credentials, like the dedicated ones, cross only in workerData (L207/L211, 22.2 item 9).
+        binanceSource: id.binanceSource,
         binanceBinding: id.binanceBinding,
         binanceCredentials: id.binanceCredentials,
         managed: id.managed,
@@ -917,10 +970,26 @@ export function openAsterWick(
       // Rate-limit cooldowns cross in both directions (docs/aster-wick.md 18.4): each thread has its own budget.
       const mainBudget = source.asterClient.requestBudget as Partial<Pick<RequestBudget, 'cooldown' | 'state'>> | undefined;
       let cooldownSeen = 0;
-      const started = new WickEngineThread(spawned, {
+      const started: WickEngineThread = new WickEngineThread(spawned, {
         log: hooks.log,
         notify: (category, text) => {
           try { hooks.notify(category, text); } catch { /* notification failure never blocks engine */ }
+        },
+        // Same synchronous step as the arbiter taking the generation's claims (22.2 item 6): no moment is `ready` with
+        // empty claims. Write routes open only now, after the worker's cold-start reconciliation.
+        onReady: () => {
+          if (genStopped() || currentThread !== started) return;
+          try {
+            writeLastAccount(dir, {
+              asterUser: id.aster.user,
+              binanceSource: id.binanceSource,
+              binanceAccountId: id.binanceBinding.accountId,
+            });
+          } catch (cause) {
+            hooks.log(`aster-wick: 记录最近使用的账户失败：${sanitizeErrorText(cause, 140)}`);
+          }
+          threadHandle = started;
+          stage = 'ready';
         },
         cooldown: (until, reason) => {
           if (typeof mainBudget?.cooldown !== 'function') return;
@@ -933,7 +1002,7 @@ export function openAsterWick(
           const after = mainBudget.state?.();
           cooldownSeen = Math.max(cooldownSeen, after && after.reason === tag && after.coolingUntil !== null ? after.coolingUntil : until);
         },
-      });
+      }, arbiter ? { claims: arbiter, ...(options.l205PushMs ? { l205PushMs: options.l205PushMs } : {}) } : {});
       const forwardCooldown = (): void => {
         if (typeof mainBudget?.state !== 'function') return;
         const { coolingUntil, reason } = mainBudget.state();
@@ -943,21 +1012,6 @@ export function openAsterWick(
       };
       thread = started;
       currentThread = started;
-      // Cold-start reconciliation runs on the worker; write routes open only after it reports ready.
-      void started.ready.then(ok => {
-        if (!ok || genStopped() || currentThread !== started) return;
-        try {
-          writeLastAccount(dir, {
-            asterUser: id.aster.user,
-            binanceSource: id.binanceSource,
-            binanceAccountId: id.binanceBinding.accountId,
-          });
-        } catch (cause) {
-          hooks.log(`aster-wick: 记录最近使用的账户失败：${sanitizeErrorText(cause, 140)}`);
-        }
-        threadHandle = started;
-        stage = 'ready';
-      });
       while (!started.hasExited && !genStopped()) {
         forwardCooldown();
         await Promise.race([started.exited, pauseWithSignal(1_000, abort.signal, ctx)]);
@@ -990,9 +1044,14 @@ export function openAsterWick(
         const exit = await thread.waitExit(0);
         if (threadHandle === thread) threadHandle = null;
         if (currentThread === thread) currentThread = null;
+        const endedArbiter = arbiterFor(id);
+        // A drained exit cancelled its orders: the claims shrink to what the ledger still has open. After a crash they
+        // stay frozen until the cleanup re-checked zero Aster orders (22.2 item 8).
+        if (exit.controlled && endedArbiter) shrinkClaimsToLedger(endedArbiter);
         if (!exit.controlled) {
           // Whatever stopped the generation, a worker that died without draining may have left live orders behind.
-          const summary = await cleanUpAfterCrash(id, thread, exit);
+          const { summary, clean } = await cleanUpAfterCrash(id, thread, exit);
+          if (clean && endedArbiter) shrinkClaimsToLedger(endedArbiter);
           if (generation === myGen && !shut) {
             error = summary;
             stage = 'error';
@@ -1017,7 +1076,7 @@ export function openAsterWick(
    * After a worker crash (docs/aster-wick.md 18.5): cancel every open order of the dedicated Aster account from the
    * main thread, alert, and leave the module stopped. Returns the outcome for the page's error line.
    */
-  async function cleanUpAfterCrash(id: ResolvedIdentity, thread: WickEngineThread, exit: WickWorkerExit): Promise<string> {
+  async function cleanUpAfterCrash(id: ResolvedIdentity, thread: WickEngineThread, exit: WickWorkerExit): Promise<{ summary: string; clean: boolean }> {
     const why = exit.terminated
       ? '停止时未在限时内退出，已强制结束'
       : exit.error ? sanitizeErrorText(exit.error, 120) : `退出码 ${exit.code}`;
@@ -1025,20 +1084,23 @@ export function openAsterWick(
     crashLedgerCheck = true;
     hooks.log(`aster-wick: ${crashCleanup}`);
     try {
-      const outcome = await cancelAccountOrders(id, thread.mirror?.orderSymbols ?? []);
+      const { text: outcome, clean } = await cancelAccountOrders(id, thread.mirror?.orderSymbols ?? []);
       const summary = `工作线程异常退出（${why}），${outcome}`;
       hooks.log(`aster-wick: ${summary}`);
       try {
         hooks.notify('aster-wick-fault', `【Aster 接针加急】${summary}。在途 Binance 对冲与两边持仓未自动处理，模块已停用，请立即核对持仓后在页面重新启用`);
       } catch { /* ignore */ }
-      return summary;
+      return { summary, clean };
     } finally {
       crashCleanup = null;
     }
   }
 
-  /** Cancels all open orders of the dedicated account symbol by symbol, bounded in attempts and total time (L206). */
-  async function cancelAccountOrders(id: ResolvedIdentity, known: readonly string[]): Promise<string> {
+  /**
+   * Cancels all open orders of the dedicated Aster account symbol by symbol, bounded in attempts and total time (L206).
+   * `clean` is true only when the re-check listed no open order at all.
+   */
+  async function cancelAccountOrders(id: ResolvedIdentity, known: readonly string[]): Promise<{ text: string; clean: boolean }> {
     const user = id.aster.user;
     // One deadline covers listing, cancelling and the re-check. A service stop (now or later) cuts it to a fixed time
     // after the stop; past that nothing more is sent, so the stop ends inside systemd's stop timeout.
@@ -1146,7 +1208,7 @@ export function openAsterWick(
     parts.push(remaining === null ? recheck : remaining.length ? `复核仍有挂单：${remaining.join('、')}` : '复核无剩余挂单');
     if (recancelled.length) parts.push(`已补撤 ${recancelled.sort().join('、')}，请到交易所确认`);
     if (recancelFailed.length) parts.push(`${recancelFailed.sort().join('、')} 补撤失败`);
-    return parts.join('，');
+    return { text: parts.join('，'), clean: remaining !== null && remaining.length === 0 };
   }
 
   async function loop(ctx: RunContext): Promise<void> {
@@ -1207,24 +1269,30 @@ export function openAsterWick(
     return drainPromise;
   }
 
+  function busyReasons(): string[] {
+    if (engine) return engine.busy();
+    if (crashCleanup) return [crashCleanup];
+    if (threadHandle) return threadHandle.mirror?.busy ?? ['Aster 接针工作线程状态未知'];
+    if (mutating) return ['Aster 接针正在变更账户配置'];
+    if (crashLedgerCheck) return crashLedgerBlockers();
+    return [];
+  }
+
   return {
     views,
     loop,
     beginStop,
     drain,
     engine: () => engine,
-    busy: () => {
-      if (engine) return engine.busy();
-      if (crashCleanup) return [crashCleanup];
-      if (threadHandle) return threadHandle.mirror?.busy ?? ['Aster 接针工作线程状态未知'];
-      if (mutating) return ['Aster 接针正在变更账户配置'];
-      if (crashLedgerCheck) return crashLedgerBlockers();
-      return [];
-    },
+    busy: busyReasons,
     busySymbols: () => {
-      if (engine) return engine.busySymbols();
-      if (threadHandle?.mirror) return new Set(threadHandle.mirror.busySymbols);
-      return new Set();
+      const set = engine ? engine.busySymbols() : threadHandle?.mirror ? new Set(threadHandle.mirror.busySymbols) : new Set<string>();
+      // On the oil Binance account the arbiter's holdings decide (docs/aster-wick.md 22.2 item 6); they stay frozen
+      // after a crash or failure until the ledger says what is still open.
+      if (oilArbiter && (activeIdentity?.binanceSource === 'oil' || pendingUsesOil)) {
+        for (const symbol of oilArbiter.heldSymbols()) set.add(symbol);
+      }
+      return set;
     },
     usesOilBinance: () => activeIdentity?.binanceSource === 'oil' || pendingUsesOil,
     isStarting: () => stage === 'starting' || mutating,
@@ -1237,10 +1305,8 @@ export function openAsterWick(
       const lead = activeIdentity.managed
         ? 'Aster 接针（config.json 托管）正在复用 oil 的 Binance 账户，请先从配置中移除 asterWick 或改为独立 Binance 账户后再关闭执行账户'
         : 'Aster 接针正在复用 oil 的 Binance 账户，请先在「Aster 接针」页停止并移除账户（或切换为独立 Binance 账户）后再关闭执行账户';
-      return [
-        lead,
-        ...(engine ? engine.busy() : stage === 'starting' ? ['Aster 接针正在初始化核对'] : []),
-      ];
+      const details = busyReasons();
+      return [lead, ...(details.length ? details : stage === 'starting' ? ['Aster 接针正在初始化核对'] : [])];
     },
     asterWalletAddresses: () => [...new Set([
       ...(activeIdentity ? [activeIdentity.aster.user, activeIdentity.aster.signer] : []),

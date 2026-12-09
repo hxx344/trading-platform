@@ -58,6 +58,36 @@ export function unsettledWickReasons(db: DatabaseSync): string[] {
   return reasons;
 }
 
+/**
+ * Symbols the ledger still has open on the live account: unclosed live positions, attention positions, unclosed live
+ * orders, closed live orders with fills not yet accounted, and inflight/unknown live hedges (docs/aster-wick.md 22.2
+ * item 8). Read only; throws when the ledger cannot be read.
+ */
+export function unsettledWickSymbols(db: DatabaseSync): string[] {
+  const symbols = new Set<string>();
+  const add = (sql: string): void => {
+    for (const row of db.prepare(sql).all() as { symbol: unknown }[]) {
+      if (typeof row.symbol === 'string' && row.symbol.trim()) symbols.add(row.symbol.trim().toUpperCase());
+    }
+  };
+  if (hasTable(db, 'wick_positions')) {
+    add("SELECT DISTINCT symbol FROM wick_positions WHERE (mode = 'live' AND status != 'closed') OR status = 'attention'");
+  }
+  if (hasTable(db, 'wick_orders')) {
+    add("SELECT DISTINCT symbol FROM wick_orders WHERE mode = 'live' AND closed_at IS NULL");
+    const pending = new Set(pendingClosedOrderIds(db));
+    if (pending.size) {
+      for (const row of db.prepare("SELECT client_order_id, symbol FROM wick_orders WHERE mode = 'live' AND closed_at IS NOT NULL AND filled_qty != '0'").all() as { client_order_id: unknown; symbol: unknown }[]) {
+        if (pending.has(String(row.client_order_id)) && typeof row.symbol === 'string' && row.symbol.trim()) symbols.add(row.symbol.trim().toUpperCase());
+      }
+    }
+  }
+  if (hasTable(db, 'wick_hedges')) {
+    add("SELECT DISTINCT symbol FROM wick_hedges WHERE mode = 'live' AND status IN ('inflight', 'unknown')");
+  }
+  return [...symbols].sort();
+}
+
 export function verifyWickAccount(db: DatabaseSync, next: WickAccount, last: WickAccountHint | null, reasons: string[]): void {
   if (reasons.length === 0) return;
   const ledger = hasTable(db, 'wick_ledger_account') && db.prepare('SELECT scope FROM wick_ledger_account WHERE id = 1').get();

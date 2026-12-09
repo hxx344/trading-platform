@@ -1,6 +1,7 @@
-// aster-wick engine worker thread (docs/aster-wick.md section 18): runs one engine generation for a dedicated Binance
-// identity on its own event loop: its own AsterClient on its own request budget, the Aster user stream, the
-// Binance hedge connector, both public feeds, and the only write connection to aster-wick.sqlite.
+// aster-wick engine worker thread (docs/aster-wick.md sections 18 and 22): runs one engine generation on its own event
+// loop: its own AsterClient on its own request budget, the Aster user stream, the Binance hedge connector, both public
+// feeds, and the only write connection to aster-wick.sqlite. On the shared oil Binance account the engine asks the main
+// thread's arbiter for every symbol before it uses it (WorkerClaimsClient).
 // Spawned by src/service/aster-wick-thread.ts with only the proxy variables in `env` and `execArgv: []` (L207/L211).
 import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { isMainThread, parentPort, workerData } from 'node:worker_threads';
@@ -10,6 +11,7 @@ import { ContractError } from '../contracts.ts';
 import type { RunContext } from '../executor-module.ts';
 import { createBinanceConnector } from '../live/binance.ts';
 import { runUserStream } from '../service/stream.ts';
+import { WorkerClaimsClient, type WickL205Claims } from './claims.ts';
 import { WickEngine } from './engine.ts';
 import { readVenueBinanceL205 } from './scanner.ts';
 import { WICK_WORKER_BUDGET } from './worker-protocol.ts';
@@ -36,7 +38,8 @@ export type WorkerEngine = Pick<WickEngine,
   | 'initialize' | 'runLoop' | 'beginStop' | 'drain' | 'stateView' | 'busy' | 'busySymbols' | 'isHalted'
   | 'deactivationBlockers' | 'tryBeginDeactivate' | 'universeView' | 'historyView' | 'telemetryView'
   | 'recordingSummaryView' | 'recordingSessionsView' | 'recordingExportView' | 'positionOrdersView'
-  | 'saveConfig' | 'start' | 'pause' | 'stop' | 'emergencyCancel' | 'forceUnwindPosition' | 'dismissPosition'>;
+  | 'saveConfig' | 'start' | 'pause' | 'stop' | 'emergencyCancel' | 'forceUnwindPosition' | 'dismissPosition'
+  | 'adoptForcedClaims'>;
 
 export interface WickWorkerHooks {
   log(line: string): void;
@@ -46,6 +49,8 @@ export interface WickWorkerHooks {
   pause(ms: number): Promise<void>;
   /** The worker's Aster budget started a rate-limit cooldown; the main thread copies it (docs/aster-wick.md 18.4). */
   cooldown(until: number, reason: string): void;
+  /** The main thread's L205 arbiter over the port; an oil-identity engine must use it (docs/aster-wick.md 22.2). */
+  claims: WickL205Claims;
 }
 
 export interface WickWorkerParts {
@@ -120,6 +125,7 @@ export async function runWickWorker(port: WickWorkerPort, data: WickWorkerData, 
 
   let parts: WickWorkerParts | null = null;
   let ready = false;
+  const claims = new WorkerClaimsClient(message => port.postMessage(message));
 
   const mirror = (): WickWorkerMirror | null => {
     if (!parts) return null;
@@ -176,6 +182,14 @@ export async function runWickWorker(port: WickWorkerPort, data: WickWorkerData, 
   let remoteCooldown = null as { until: number; reason: string } | null;
   port.on('message', raw => {
     if (!isWickWorkerRequest(raw)) return;
+    if (raw.type === 'claimReply') {
+      claims.onReply(raw.id, { granted: raw.granted, denied: raw.denied });
+      return;
+    }
+    if (raw.type === 'l205Local') {
+      claims.onLocal(raw.seq, raw.blocked, raw.error);
+      return;
+    }
     if (raw.type === 'cooldown') {
       if (parts?.applyCooldown) parts.applyCooldown(raw.until, raw.reason);
       else if (!remoteCooldown || raw.until > remoteCooldown.until) remoteCooldown = { until: raw.until, reason: raw.reason };
@@ -185,6 +199,7 @@ export async function runWickWorker(port: WickWorkerPort, data: WickWorkerData, 
       stopRequested = true;
       parts?.engine.beginStop();
       abort.abort();
+      claims.close();
       return;
     }
     void handleCall(raw);
@@ -199,14 +214,17 @@ export async function runWickWorker(port: WickWorkerPort, data: WickWorkerData, 
       stopped,
       pause,
       cooldown: (until, reason) => post({ type: 'cooldown', until, reason }),
+      claims,
     });
     if (remoteCooldown) parts.applyCooldown?.(remoteCooldown.until, remoteCooldown.reason);
     await parts.engine.initialize(abort.signal);
     if (!stopped()) {
       ready = true;
+      // Taken in the same synchronous step as the first mirror: the arbiter holds these before routes open.
+      const forcedClaims = parts.engine.adoptForcedClaims();
       const first = mirror();
       if (!first) throw new Error('工作线程首个状态镜像生成失败');
-      post({ type: 'ready', mirror: first });
+      post({ type: 'ready', mirror: first, forcedClaims });
       const ctx: RunContext = { stopped, pause, notReady: () => null };
       await parts.engine.runLoop(ctx);
     }
@@ -218,6 +236,7 @@ export async function runWickWorker(port: WickWorkerPort, data: WickWorkerData, 
   } finally {
     ready = false;
     abort.abort();
+    claims.close();
     if (parts) {
       try { await parts.engine.drain(); } catch { /* drain is best effort and bounded */ }
       await Promise.allSettled(parts.background);
@@ -252,7 +271,7 @@ export class WorkerRequestBudget extends RequestBudget {
   }
 }
 
-/** The production engine for a dedicated Binance identity. */
+/** The production engine, for a dedicated Binance identity or the shared oil Binance account (docs/aster-wick.md 22). */
 export const buildWickWorkerEngine: WickWorkerBuild = (data, hooks) => {
   const budget = new WorkerRequestBudget(hooks.cooldown);
   const client = new AsterClient({ budget });
@@ -274,8 +293,9 @@ export const buildWickWorkerEngine: WickWorkerBuild = (data, hooks) => {
     dataDir: data.dataDir,
     asterAccountName: data.asterAccountName,
     asterAccountId: data.aster.user,
-    binanceSource: 'dedicated',
+    binanceSource: data.binanceSource,
     binanceBinding: data.binanceBinding,
+    ...(data.binanceSource === 'oil' ? { l205Claims: hooks.claims } : {}),
     aster: asterTrading,
     binance,
     isAsterStreamHealthy: () => streamConnected,
@@ -293,7 +313,12 @@ export const buildWickWorkerEngine: WickWorkerBuild = (data, hooks) => {
     onStateChange: hooks.onStateChange,
     l205Check: async signal => {
       const ownLiveSyms = new Set(engineRef?.store.listActivePositions('live').map(p => p.symbol) ?? []);
-      return { blocked: await readVenueBinanceL205(binance, data.binanceBinding, ownLiveSyms, signal) };
+      const blocked = await readVenueBinanceL205(binance, data.binanceBinding, ownLiveSyms, signal);
+      if (data.binanceSource === 'oil') {
+        // The main thread's last local reading; stale or failed throws and fails the scan (22.2 item 5).
+        for (const [symbol, reason] of hooks.claims.localBlocked()) if (!blocked.has(symbol)) blocked.set(symbol, reason);
+      }
+      return { blocked };
     },
   });
   engineRef = engine;

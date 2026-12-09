@@ -12,6 +12,7 @@ import { AsterOrderError, orderStreamUpdate, type AsterAccountBalance, type Aste
 import { POST_ONLY_REJECT_CODE } from '../src/aster/client.ts';
 import { BinanceBookFeed, type WsLike } from '../src/aster-wick/binance-feed.ts';
 import { WickEngine, type EngineAsterApi } from '../src/aster-wick/engine.ts';
+import type { WickL205Claims } from '../src/aster-wick/claims.ts';
 import { inspectUnsettledWickDb, writeLastAccount } from '../src/aster-wick/setup.ts';
 import { WickHedger } from '../src/aster-wick/hedger.ts';
 import { asterWickHttp, asterWickTradeRequests } from '../src/aster-wick/http.ts';
@@ -7041,5 +7042,231 @@ test('R3 首轮审查回归：余额过期冻结/熔断、allOpenOrders 异步�
 
       await engine.drain();
     } finally { cleanDir(dir); }
+  }
+});
+
+// ---- same-account L205 claims on the oil Binance account (docs/aster-wick.md 22) --------------------------------
+
+interface ClaimCall { symbols: string[]; reason: string; settle(result: { granted: string[]; denied: { symbol: string; reason: string }[] }): void }
+
+function fakeClaims() {
+  const calls: ClaimCall[] = [];
+  const released: string[][] = [];
+  let local: Map<string, string> | Error = new Map();
+  const claims: WickL205Claims = {
+    claim: (symbols, reason) => new Promise(resolve => { calls.push({ symbols: [...symbols], reason, settle: resolve }); }),
+    release: symbols => { released.push([...symbols]); },
+    localBlocked: () => { if (local instanceof Error) throw local; return new Map(local); },
+  };
+  return { claims, calls, released, setLocal: (value: Map<string, string> | Error) => { local = value; } };
+}
+
+type EngineInternals = {
+  stepOnce(signal: AbortSignal): Promise<void>;
+  releaseUnneededClaims(): void;
+  setUniverse(snap: unknown): void;
+  grantedClaims: Set<string>;
+  status: string;
+  mode: string;
+  lastScanAt: number;
+  lifecycleActive: number;
+  claimInFlight: number;
+  quoter: {
+    ensureSlot(key: string, symbol: string, side: 'buy' | 'sell'): { inFlight: boolean; awaitingCancelTerminal: boolean };
+    reconcileAll(input: { blockedSymbols: Set<string> }): Promise<void>;
+    cancelAll(...args: unknown[]): Promise<void>;
+    pollShadowAndBasis(...args: unknown[]): Promise<void>;
+  };
+};
+const internals = (engine: WickEngine) => engine as unknown as EngineInternals;
+const universeOf = (symbols: string[], at: number) => ({
+  scannedAt: at,
+  active: symbols.map(symbol => ({ symbol, tier: 'A', score: 1 })),
+  excluded: [],
+  l205BlockedSymbols: [],
+  error: null,
+});
+const liveOrderRow = (clientOrderId: string, symbol: string) => ({
+  clientOrderId, exchangeOrderId: null, mode: 'live' as const, symbol, role: 'catch' as const, tier: 1, side: 'buy' as const,
+  price: '1', qty: '10', filledQty: '0', accountedQty: '0', avgPrice: null, anchorPrice: '1', targetBps: 100, status: 'new' as const,
+  positionId: null, createdAt: 1, updatedAt: 1, closedAt: null as number | null,
+});
+const flush = () => new Promise(resolve => setImmediate(resolve));
+
+test('接针 L205 裁决（引擎）：释放条件——槽在途、撤单等终态、未结束实盘委托期间不释放，申请或生命周期命令进行中不释放；暂停时在途下单仍计入占用', async () => {
+  const dir = tempDir();
+  const fake = fakeClaims();
+  const engine = makeStubEngine(dir, { l205Claims: fake.claims });
+  try {
+    await engine.initialize(new AbortController().signal);
+    const e = internals(engine);
+    e.mode = 'live';
+    e.status = 'paused';
+    for (const symbol of ['XUSDT', 'YUSDT', 'ZUSDT', 'WUSDT']) e.grantedClaims.add(symbol);
+    const sending = e.quoter.ensureSlot('XUSDT:buy', 'XUSDT', 'buy');
+    sending.inFlight = true; // a place still being sent: no order record yet
+    const cancelling = e.quoter.ensureSlot('YUSDT:sell', 'YUSDT', 'sell');
+    cancelling.awaitingCancelTerminal = true;
+    engine.store.upsertOrder(liveOrderRow('wk-z-1', 'ZUSDT'));
+
+    assert.ok(engine.busySymbols().has('XUSDT'), '暂停期间在途下单仍计入占用（补上 pausing 空窗）');
+    assert.ok(engine.busySymbols().has('YUSDT'));
+
+    e.claimInFlight = 1;
+    e.releaseUnneededClaims();
+    assert.deepEqual(fake.released, [], '申请在途时不释放');
+    e.claimInFlight = 0;
+    e.lifecycleActive = 1;
+    e.releaseUnneededClaims();
+    assert.deepEqual(fake.released, [], '生命周期命令进行中不释放');
+    e.lifecycleActive = 0;
+
+    e.releaseUnneededClaims();
+    assert.deepEqual(fake.released, [['WUSDT']], '只释放毫无活动的标的');
+    sending.inFlight = false;
+    cancelling.awaitingCancelTerminal = false;
+    engine.store.upsertOrder({ ...liveOrderRow('wk-z-1', 'ZUSDT'), status: 'canceled', closedAt: 2 });
+    e.releaseUnneededClaims();
+    assert.deepEqual([...((fake.released as string[][]).at(-1) ?? [])].sort(), ['XUSDT', 'YUSDT', 'ZUSDT']);
+    assert.deepEqual(engine.grantedClaimSymbols(), []);
+  } finally {
+    await engine.drain();
+    cleanDir(dir);
+  }
+});
+
+test('接针 L205 裁决（引擎）：就绪时把账本与报价槽已用的标的作为强制占用；运行中的实盘选币池不释放；无裁决方时不报', async () => {
+  const dir = tempDir();
+  const plainDir = tempDir();
+  const fake = fakeClaims();
+  const engine = makeStubEngine(dir, { l205Claims: fake.claims, allowAutoResume: false });
+  const plain = makeStubEngine(plainDir, { allowAutoResume: false });
+  try {
+    await engine.initialize(new AbortController().signal);
+    await plain.initialize(new AbortController().signal);
+    const e = internals(engine);
+    engine.store.upsertOrder(liveOrderRow('wk-p-1', 'POSUSDT'));
+    e.quoter.ensureSlot('SLOTUSDT:buy', 'SLOTUSDT', 'buy').inFlight = true;
+    assert.deepEqual(engine.adoptForcedClaims(), ['POSUSDT', 'SLOTUSDT'], '账本未结束委托与在途报价槽计入强制占用');
+    assert.deepEqual(engine.grantedClaimSymbols(), ['POSUSDT', 'SLOTUSDT']);
+    plain.store.upsertOrder(liveOrderRow('wk-p-2', 'POSUSDT'));
+    assert.deepEqual(plain.adoptForcedClaims(), [], '独立身份（无裁决方）不报强制占用');
+
+    e.quoter.ensureSlot('SLOTUSDT:buy', 'SLOTUSDT', 'buy').inFlight = false;
+    engine.store.upsertOrder({ ...liveOrderRow('wk-p-1', 'POSUSDT'), status: 'canceled', closedAt: 2 });
+    e.mode = 'live';
+    e.status = 'running';
+    e.setUniverse(universeOf(['AAAUSDT'], Date.now()));
+    e.grantedClaims.add('AAAUSDT');
+    e.releaseUnneededClaims();
+    assert.deepEqual(fake.released, [['POSUSDT', 'SLOTUSDT']]);
+    assert.ok(!fake.released.flat().includes('AAAUSDT'), '运行中的选币池保持占用');
+    e.status = 'paused';
+    e.releaseUnneededClaims();
+    assert.deepEqual(fake.released.at(-1), ['AAAUSDT'], '暂停且撤干净后一拍内释放');
+  } finally {
+    await engine.drain();
+    await plain.drain();
+    cleanDir(dir);
+    cleanDir(plainDir);
+  }
+});
+
+test('接针 L205 裁决（引擎）：实盘只在获准标的上挂单、未获准的补申请；本地 L205 推送过期或出错时撤单停挂', async () => {
+  const dir = tempDir();
+  let clock = Date.UTC(2026, 11, 9, 3, 0, 0);
+  const fake = fakeClaims();
+  const engine = makeStubEngine(dir, { l205Claims: fake.claims, now: () => clock });
+  try {
+    await engine.initialize(new AbortController().signal);
+    const e = internals(engine);
+    const reconciles: Set<string>[] = [];
+    let cancels = 0;
+    e.quoter.reconcileAll = async input => { reconciles.push(new Set(input.blockedSymbols)); };
+    e.quoter.cancelAll = async () => { cancels++; };
+    e.quoter.pollShadowAndBasis = async () => undefined;
+    e.mode = 'live';
+    e.status = 'running';
+    e.lastScanAt = clock;
+    e.setUniverse(universeOf(['AAAUSDT', 'CCCUSDT'], clock));
+    e.grantedClaims.add('AAAUSDT');
+    engine.feed.ingestPayload({ s: 'AAAUSDT', b: '1', B: '10', a: '1.001', A: '10', T: clock });
+
+    await e.stepOnce(new AbortController().signal);
+    assert.equal(reconciles.length, 1);
+    assert.ok(reconciles[0]!.has('CCCUSDT'), '未获准标的不挂单');
+    assert.deepEqual(fake.calls.map(call => [call.symbols, call.reason]), [[['CCCUSDT'], 'scan']], '未获准的运行标的补申请');
+    fake.calls[0]!.settle({ granted: [], denied: [{ symbol: 'CCCUSDT', reason: '原生跨所套利规则占用（同 Binance 账户 L205 隔离）' }] });
+    await flush();
+    const view = (engine as unknown as { universe: { active: { symbol: string }[]; excluded: { symbol: string; category: string; reason: string }[] } }).universe;
+    assert.deepEqual(view.active.map(u => u.symbol), ['AAAUSDT'], '被拒标的移出选币池');
+    assert.deepEqual(view.excluded.filter(x => x.symbol === 'CCCUSDT').map(x => x.category), ['l205']);
+
+    fake.setLocal(new Error('主线程同账户 L205 占用推送已中断 4 秒'));
+    const cancelsBefore = cancels;
+    clock += 1_000;
+    engine.feed.ingestPayload({ s: 'AAAUSDT', b: '1', B: '10', a: '1.001', A: '10', T: clock });
+    await e.stepOnce(new AbortController().signal);
+    assert.equal(reconciles.length, 1, '推送过期时本拍不挂单');
+    assert.ok(cancels > cancelsBefore, '推送过期时撤掉全部挂单');
+
+    fake.setLocal(new Map([['AAAUSDT', '执行器合约锁占用（含在途或待人工处理任务）']]));
+    clock += 1_000;
+    engine.feed.ingestPayload({ s: 'AAAUSDT', b: '1', B: '10', a: '1.001', A: '10', T: clock });
+    await e.stepOnce(new AbortController().signal);
+    assert.equal(reconciles.length, 2, '推送恢复后继续');
+    assert.ok(reconciles[1]!.has('AAAUSDT'), '本地 L205 占用的标的不挂单');
+  } finally {
+    await engine.drain();
+    cleanDir(dir);
+  }
+});
+
+test('接针 L205 裁决（引擎）：连亏冷却到期先申请、本拍保持暂停，答复后下一拍才恢复实盘，被拒标的记入 L205 排除', async () => {
+  const dir = tempDir();
+  let clock = Date.UTC(2026, 11, 9, 3, 0, 0);
+  const cooldownUntil = clock + 15 * 60_000;
+  const s = openWickStore(dir, () => clock);
+  s.saveRuntimeState({
+    desiredStatus: 'paused', desiredMode: 'live', asterAccountId: '0x111122223333444455556666777788889999abcd', binanceSource: 'oil',
+    binanceAccountId: BINDING.accountId, pauseReason: '连续 3 笔净亏，自动暂停 15 分钟', haltReason: null, lossCooldownUntil: cooldownUntil, updatedAt: clock,
+  });
+  s.close();
+  clock += 60_000;
+  const fake = fakeClaims();
+  const engine = makeStubEngine(dir, { now: () => clock, l205Claims: fake.claims });
+  try {
+    await engine.initialize(new AbortController().signal);
+    assert.equal(engine.stateView().status, 'paused');
+    const e = internals(engine);
+    e.quoter.reconcileAll = async () => undefined;
+    e.quoter.pollShadowAndBasis = async () => undefined;
+    e.lastScanAt = cooldownUntil + 10_000;
+    e.setUniverse(universeOf(['AAAUSDT', 'BBBUSDT'], clock));
+
+    clock = cooldownUntil + 1_000;
+    engine.feed.ingestPayload({ s: 'AAAUSDT', b: '1', B: '10', a: '1.001', A: '10', T: clock });
+    await e.stepOnce(new AbortController().signal);
+    assert.equal(engine.stateView().status, 'paused', '申请发出后本拍保持暂停');
+    assert.deepEqual(fake.calls.map(call => [call.symbols.sort(), call.reason]), [[['AAAUSDT', 'BBBUSDT'], 'cooldownResume']]);
+    e.releaseUnneededClaims();
+
+    await e.stepOnce(new AbortController().signal);
+    assert.equal(engine.stateView().status, 'paused', '答复前不恢复');
+    assert.equal(fake.calls.length, 1, '同一次恢复只申请一次');
+
+    fake.calls[0]!.settle({ granted: ['AAAUSDT'], denied: [{ symbol: 'BBBUSDT', reason: 'Apyx 占用' }] });
+    await flush();
+    e.releaseUnneededClaims();
+    assert.deepEqual(fake.released, [], '等待恢复期间已获准的标的不释放');
+    await e.stepOnce(new AbortController().signal);
+    assert.equal(engine.stateView().status, 'running');
+    assert.deepEqual(engine.grantedClaimSymbols(), ['AAAUSDT']);
+    const view = (engine as unknown as { universe: { active: { symbol: string }[]; excluded: { symbol: string; category: string; reason: string }[] } }).universe;
+    assert.deepEqual(view.active.map(u => u.symbol), ['AAAUSDT']);
+    assert.deepEqual(view.excluded.find(x => x.symbol === 'BBBUSDT'), { symbol: 'BBBUSDT', reason: 'Apyx 占用', category: 'l205' });
+  } finally {
+    await engine.drain();
+    cleanDir(dir);
   }
 });

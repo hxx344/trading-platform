@@ -439,7 +439,7 @@ export class WickUnwinder {
       let astAsk: string | null = wsAstBook?.ask ?? null;
       if (!wsAstBook) {
         const cached = this.restDepthCache.get(freshPos.symbol);
-        if (!forced && cached && at - cached.at < REST_DEPTH_MIN_INTERVAL_MS) {
+        if (!forced && cached && at >= cached.at && at - cached.at < REST_DEPTH_MIN_INTERVAL_MS) {
           astBid = cached.bid;
           astAsk = cached.ask;
         } else {

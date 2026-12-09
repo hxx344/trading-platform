@@ -1720,6 +1720,13 @@ export class WickQuoter {
     const startedAt = this.now();
 
     return this.trackOp((async () => {
+      // Launch urgent precheck-skipped cancels immediately in parallel (disjoint slots from `claimed`) so a slow/timing-out
+      // modifyBatchLimit never leaves dangerous near-book orders exposed until `finally`.
+      const skippedCancelPromise = skippedUrgent.length > 0
+        ? runBounded(skippedUrgent, QUOTER_CONCURRENCY, async task => {
+            await this.cancelSlot(task.slot.key, 'live', signal, true, 'too_close_precheck_fallback');
+          })
+        : null;
       const fallbackCancels = new Set<string>();
       try {
         const results = await this.aster.modifyBatchLimit!(
@@ -1798,15 +1805,12 @@ export class WickQuoter {
             toCancel.push({ slot, reason: task.urgent ? 'too_close_fallback' : 'modify_pending_cancel' });
           }
         }
-        if (toCancel.length > 0 || skippedUrgent.length > 0) {
-          const allCancels = [
-            ...toCancel,
-            ...skippedUrgent.map(t => ({ slot: t.slot, reason: 'too_close_precheck_fallback' })),
-          ];
-          await runBounded(allCancels, QUOTER_CONCURRENCY, async ({ slot, reason }) => {
+        if (toCancel.length > 0) {
+          await runBounded(toCancel, QUOTER_CONCURRENCY, async ({ slot, reason }) => {
             await this.cancelSlot(slot.key, 'live', signal, true, reason);
           });
         }
+        if (skippedCancelPromise) await skippedCancelPromise;
       }
     })());
   }
@@ -1840,9 +1844,17 @@ export class WickQuoter {
     // If order is still active at the OLD price, cancel it to eliminate delayed-PUT mutation within the 60s nonce window.
     const queried = await this.aster.queryOrder(this.asterAccountId, order.symbol, order.clientOrderId, { signal }).catch(() => null);
     if (queried && this.matchesCatch(queried, this.store.getOrder(order.clientOrderId) ?? order, 'live')) {
-      this.handleOrderUpdate(queried, 'live', this.now(), { authoritativePrice: true });
+      const priceMatchesTarget = queried.price !== null && cmp(queried.price, task.price) === 0;
+      this.handleOrderUpdate(
+        queried,
+        'live',
+        this.now(),
+        priceMatchesTarget
+          ? { authoritativePrice: true, anchorPrice: task.anchorPrice, targetBps: task.targetBps }
+          : { authoritativePrice: true },
+      );
       if (slot.order?.clientOrderId !== order.clientOrderId) return false;
-      if (queried.price !== null && cmp(queried.price, task.price) === 0) {
+      if (priceMatchesTarget) {
         slot.lastActionAt = this.now();
         return false;
       }

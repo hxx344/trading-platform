@@ -2214,6 +2214,115 @@ test('实盘提速 R3 失败路径：modifyBatchSlots 混合结果、VenueError(
     const summary5 = quoter.listSlotSummaries().find(s => s.clientOrderId === notSentId);
     assert.equal(summary5?.status, 'new', 'VenueError(not-sent) 不得把槽位标成 awaitingCancelTerminal');
 
+    // 3. Round-2 P2: when modifyBatchSlots pre-filters an unsafe urgent slot (`skippedUrgent`), its urgent cancel MUST fire
+    // immediately in parallel BEFORE the slow `modifyBatchLimit` request settles.
+    const dirP2 = tempDir();
+    try {
+      let p2Clock = Date.UTC(2026, 11, 9, 12, 5, 0);
+      const p2Store = openWickStore(dirP2, () => p2Clock);
+      const p2Feed = new BinanceBookFeed({ now: () => p2Clock, monoNow: () => p2Clock });
+      const p2Orders = new Map<string, LimitOrderReport>();
+      let releaseSlowModify!: () => void;
+      const slowModifyEntered = new Promise<void>(resolve => { releaseSlowModify = resolve; });
+      let finishSlowModify!: () => void;
+      const slowModifyGate = new Promise<void>(resolve => { finishSlowModify = resolve; });
+      const urgentCanceledBeforeModifyReturn: string[] = [];
+      let modifyFinished = false;
+
+      const p2Aster = makeFakeAsterApi({
+        placeBatchLimit: async (_acc, reqs, opts): Promise<BatchOrderItemResult[]> => {
+          opts.beforeSend();
+          return reqs.map((req, idx) => {
+            const rep: LimitOrderReport = {
+              clientOrderId: req.clientOrderId, orderId: `ast-p2-${idx + 1}`, symbol: req.symbol,
+              side: req.side, positionSide: req.positionSide, price: req.price, quantity: req.quantity,
+              filledQuantity: '0', averagePrice: null, status: 'new', updateTime: p2Clock,
+            };
+            p2Orders.set(req.clientOrderId, rep);
+            return { ok: true, report: rep };
+          });
+        },
+        modifyBatchLimit: async (_acc, reqs, opts): Promise<BatchOrderItemResult[]> => {
+          opts.beforeSend();
+          releaseSlowModify();
+          await slowModifyGate;
+          modifyFinished = true;
+          return reqs.map(req => {
+            const cur = p2Orders.get(req.clientOrderId)!;
+            const updated: LimitOrderReport = { ...cur, price: req.price, updateTime: p2Clock };
+            p2Orders.set(req.clientOrderId, updated);
+            return { ok: true, report: updated };
+          });
+        },
+        cancelOrder: async (_acc, symbol, clientOrderId, opts) => {
+          opts.beforeSend();
+          if (!modifyFinished && opts.urgent) urgentCanceledBeforeModifyReturn.push(clientOrderId);
+          const cur = p2Orders.get(clientOrderId);
+          return cur
+            ? { ...cur, status: 'canceled', updateTime: p2Clock }
+            : {
+                clientOrderId, orderId: 'ast-p2-c', symbol, side: 'buy', positionSide: 'BOTH',
+                price: '0.19', quantity: '100', filledQuantity: '0', averagePrice: null, status: 'canceled', updateTime: p2Clock,
+              };
+        },
+      }, () => p2Clock);
+
+      const p2Quoter = new WickQuoter({
+        asterAccountId: '0x111122223333444455556666777788889999abcd',
+        aster: p2Aster, feed: p2Feed, store: p2Store, onFill: () => undefined, now: () => p2Clock,
+      });
+      const p2Cfg = normalizeWickConfig({
+        ...DEFAULT_WICK_CONFIG,
+        maxSymbols: 2,
+        tierA: { ...DEFAULT_WICK_CONFIG.tierA, levels: [{ bps: 100, notionalUsd: 200 }, { bps: 180, notionalUsd: 0 }, { bps: 300, notionalUsd: 0 }] },
+        shrinkTriggerBps: 25,
+      });
+      p2Feed.ingestPayload({ s: 'ALGOUSDT', b: '0.1999', B: '1000', a: '0.2001', A: '1000', T: p2Clock });
+      p2Feed.ingestPayload({ s: 'DOGEUSDT', b: '0.1999', B: '1000', a: '0.2001', A: '1000', T: p2Clock });
+      await p2Quoter.reconcileAll({
+        universe: [SAMPLE_UNIVERSE_ENTRY, entry2], universeScannedAt: p2Clock, config: p2Cfg, mode: 'live',
+        canOpenNew: true, blockedSymbols: new Set(), signal: sig,
+      });
+      // Inject a 2-item urgent batch into private modifyBatchSlots where DOGEUSDT book is stale -> DOGEUSDT goes to skippedUrgent,
+      // while ALGOUSDT enters slow modifyBatchLimit. DOGEUSDT's urgent cancel MUST fire before slowModifyGate resolves!
+      // Advance > symbolBookFreshnessMs (60s) and refresh ONLY ALGOUSDT so DOGEUSDT is genuinely stale -> skippedUrgent!
+      p2Clock += 65_000;
+      p2Feed.ingestPayload({ s: 'ALGOUSDT', b: '0.1992', B: '1000', a: '0.1994', A: '1000', T: p2Clock });
+      // DOGEUSDT book is NOT refreshed -> stale (> 1500ms) -> assertSafeQuotePriceBeforeSend throws in pre-filter -> skippedUrgent!
+      const algoBuy = p2Store.listActiveOrders('live').find(o => o.symbol === 'ALGOUSDT' && o.side === 'buy')!;
+      const dogeBuy = p2Store.listActiveOrders('live').find(o => o.symbol === 'DOGEUSDT' && o.side === 'buy')!;
+      const priv = p2Quoter as unknown as {
+        slots: Map<string, unknown>;
+        modifyBatchSlots: (tasks: unknown[], signal: AbortSignal, epoch: number) => Promise<void>;
+        cancelAllEpoch: number;
+      };
+      const batchPromise = priv.modifyBatchSlots([
+        {
+          slot: priv.slots.get('ALGOUSDT:buy:1'), order: algoBuy, price: '0.1973', anchorPrice: '0.1993', targetBps: 100,
+          tickSize: '0.0001', urgent: true, reason: 'too_close', bookFreshnessMs: p2Cfg.bookFreshnessMs,
+          symbolBookFreshnessMs: p2Cfg.symbolBookFreshnessMs, shrinkTriggerBps: p2Cfg.shrinkTriggerBps,
+          btc1mCrashBps: p2Cfg.btc1mCrashBps, plannedBtcCrash: false,
+        },
+        {
+          slot: priv.slots.get('DOGEUSDT:buy:1'), order: dogeBuy, price: '0.1973', anchorPrice: '0.1993', targetBps: 100,
+          tickSize: '0.0001', urgent: true, reason: 'too_close', bookFreshnessMs: p2Cfg.bookFreshnessMs,
+          symbolBookFreshnessMs: p2Cfg.symbolBookFreshnessMs, shrinkTriggerBps: p2Cfg.shrinkTriggerBps,
+          btc1mCrashBps: p2Cfg.btc1mCrashBps, plannedBtcCrash: false,
+        },
+      ], sig, priv.cancelAllEpoch);
+      await slowModifyEntered;
+      await new Promise(r => setTimeout(r, 20));
+      assert.ok(
+        urgentCanceledBeforeModifyReturn.includes(dogeBuy.clientOrderId),
+        'modifyBatchSlots 预过滤跳过的危险单须与 modifyBatchLimit 并行立刻紧急撤单，不得等批量改单返回',
+      );
+      finishSlowModify();
+      await batchPromise;
+      p2Store.close();
+    } finally {
+      cleanDir(dirP2);
+    }
+
     store.close();
   } finally {
     cleanDir(dir);

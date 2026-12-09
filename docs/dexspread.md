@@ -3251,7 +3251,7 @@ v0.237.0 精简页面时去掉了第 14 节的「账户资产」页签（后端�
 
 - **后端**：`src/varlighter/live.ts`（`L2NetExecMeta.closeReason` 可选瞬态字段、`close()` 扩展 `{ symbol, direction, ids }`、手动 `cross_unwind` 在 `firstLegProblem()`/`advance()`/`settleL2NetExec()` 跳过 `perTradeUsd`/`INTENT_MAX_AGE_MS`/`signalLagProblem`/开仓盈利对冲门槛、使用 `legInfo()` 兼容孤儿标的、宽滑点实时报价发单与缺报价 `waitQuote()`、未满成交原子转 `closing (manual)`）。复用既有 `live-close` 命令路由、鉴权、只读隔离与 `DexCommandRecovery` 幂等核对，无新增 HTTP 路由或 DDL。
 - **前端**：`web/src/varlighter/varlighter-form.ts`（`groupLivePositions`、`summarizeLivePositionMetric`、`netCloseBody`）、`web/src/varlighter/dex-trade-requests.ts`（`targetOf('live-close')` 适配 `symbol`/`direction`）、`web/src/varlighter/VarLighterLive.tsx`、`web/src/varlighter/VarLighterPage.tsx`、`web/src/varlighter/varlighter.css`（strict CSP 零内联 `style=`）。
-- **预览与测试**：`scripts/dev-varlighter.ts`（新增可选 `--with-positions` 注入多切片与 `stuck` 样例，不改变默认启动行为）、新增 `test/dex-live-net-close.test.ts` 并登记 `scripts/test.ts`、`web/test/varlighter-form.test.mjs`、`web/test/dex-trade-requests.test.mjs`。
+- **预览与测试**：`scripts/dev-varlighter.ts`（新增可选 `--with-positions` 注入多切片与 `stuck` 样例，不改变默认启动行为）、新增 `test/dex-live-net-close.test.ts`（`scripts/test.ts` 自动发现）、`web/test/varlighter-form.test.mjs`、`web/test/dex-trade-requests.test.mjs`。
 - **本次不做**：不修改 SQLite 表结构，不物理合并底层切片记录；不改动「实盘成交」历史表逐笔口径；不修改 `StateView.trading.open` 后端字段语义；不在总览 `Orphans` 内联批量平仓。
 
 ### 76.3 失败表现与回滚方案

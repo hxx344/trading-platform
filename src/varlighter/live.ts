@@ -420,7 +420,7 @@ export function createLiveTrader(deps: LiveDeps) {
   for (const position of active.values()) {
     if (position.closingBy && !active.has(position.closingBy)) {
       delete position.closingBy;
-      if (position.state === 'closing' && !position.pending && !position.pendingB) {
+      if (position.state === 'closing' && !position.pending && !position.pendingB && position.closeReason !== 'manual') {
         position.state = 'open';
         position.closeReason = null;
         delete position.closeSignalAt;
@@ -1139,15 +1139,17 @@ export function createLiveTrader(deps: LiveDeps) {
 
     if (isZeroExec || !targetPositions.length) {
       const unlocked = targetPositions.map(item => (isManual && targetPositions.length > 0 ? fallbackToClosing(item.pos) : unlockCopy(item.pos)));
-      if (noOrdersEverSent && store.deleteLive) {
+      const skipOpenStats = isManual && !traded;
+      if ((noOrdersEverSent || skipOpenStats) && store.deleteLive) {
         try {
           store.writeLiveTransaction(() => {
             for (const copy of unlocked) store.saveLive(copy);
             store.deleteLive!(position.id);
             if (isManual && unlocked.length > 0) {
-              store.event(time, 'live', position.symbol, `一键平净仓汇总单未发出，已转入 ${unlocked.length} 笔切片宽滑点平仓${abortNote ? `：${abortNote}` : ''}`);
+              const reasonText = noOrdersEverSent ? '未发出' : '未成交';
+              store.event(time, 'live', position.symbol, `一键平净仓汇总单${reasonText}，已转入 ${unlocked.length} 笔切片宽滑点平仓${abortNote ? `：${abortNote}` : ''}`);
             } else if (abortNote) {
-              store.event(time, 'live', position.symbol, `实盘未开成：${abortNote}`);
+              store.event(time, 'live', position.symbol, isManual ? `一键平净仓汇总单未成交：${abortNote}` : `实盘未开成：${abortNote}`);
             }
           });
         } catch (error) {
@@ -1199,12 +1201,14 @@ export function createLiveTrader(deps: LiveDeps) {
           store.saveLive(closed);
           if (nextRuntime !== runtime) store.setState(LIVE_RUNTIME_KEY, nextRuntime, time);
           const previous = store.state<Record<string, number>>(COOLDOWN_KEY) ?? {};
-          cooldown = Object.fromEntries(Object.entries({ ...previous, [symbol]: cooldownUntil })
-            .filter(([key, end]) => parsePairKey(key) && Number.isFinite(end) && end > time));
-          store.setState(COOLDOWN_KEY, cooldown, time);
+          cooldown = skipOpenStats
+            ? Object.fromEntries(Object.entries(previous).filter(([key, end]) => parsePairKey(key) && Number.isFinite(end) && end > time))
+            : Object.fromEntries(Object.entries({ ...previous, [symbol]: cooldownUntil })
+              .filter(([key, end]) => parsePairKey(key) && Number.isFinite(end) && end > time));
+          if (!skipOpenStats) store.setState(COOLDOWN_KEY, cooldown, time);
           store.event(time, 'live', symbol, traded
             ? `实盘平仓（${closeReason}）：净 ${fmt(closed.netUsd!, 2)} 美元${closed.note ? `，${closed.note}` : ''}`
-            : `实盘未开成：${closed.note || closeReason}`);
+            : (skipOpenStats ? `一键平净仓汇总单未成交：${closed.note}` : `实盘未开成：${closed.note || closeReason}`));
           if (pause) store.event(time, 'live', symbol, '连续两次单腿，已暂停这个配对的实盘');
         });
       } catch (error) {
@@ -1218,11 +1222,13 @@ export function createLiveTrader(deps: LiveDeps) {
       active.delete(position.id);
       hedgeFailSince.delete(position.id);
       revertCooldownUntil.delete(position.id);
-      noteFirstLegMiss(closed);
+      if (!skipOpenStats) noteFirstLegMiss(closed);
       closedCache = null;
       todayNetCache = null;
-      const row = summaryRowOf(closed);
-      if (row) summary?.add(row);
+      if (!skipOpenStats) {
+        const row = summaryRowOf(closed);
+        if (row) summary?.add(row);
+      }
       if (pause) alert(`paused:${symbol}:${closed.id}`, `【DEX 价差实盘】${symbol} 连续两次单腿，已暂停这个配对的实盘；在实盘页恢复`);
       try { deps.onFinished?.(closed, cooldown); } catch (error) { log(`varlighter: 实盘结束后的状态刷新失败：${message(error)}`); }
       if (isManual && unlocked.length > 0) {
@@ -1871,6 +1877,7 @@ export function createLiveTrader(deps: LiveDeps) {
     try {
       for (let guard = 0; guard < 40; guard++) {
         if (deps.stopped?.()) return;
+        if (active.get(position.id) !== position) return;
         if (position.finishPending) { finish(position, position.finishPending.reason, position.finishPending.note); return; }
         if (position.state === 'closed' || position.state === 'stuck') return;
         if (position.closingBy) {
@@ -2581,7 +2588,7 @@ export function createLiveTrader(deps: LiveDeps) {
       }
     }
     } finally {
-      if (unsavedDrafts.has(position) && !position.finishPending && position.state !== 'closed') {
+      if (active.get(position.id) === position && unsavedDrafts.has(position) && !position.finishPending && position.state !== 'closed') {
         try { save(position); } catch { /* 留待下一轮保存 */ }
       }
     }
@@ -2928,9 +2935,14 @@ export function createLiveTrader(deps: LiveDeps) {
     try {
       for (let pass = 0; pass < 16; pass++) {
         dirty = false;
-        for (const position of [...active.values()]) {
+        for (const id of [...active.keys()]) {
           if (deps.stopped?.()) return;
-          try { await advance(position); } catch (error) { position.retryAt = now() + RETRY_MS; log(`varlighter: 实盘 ${position.symbol} 推进失败：${message(error)}`); }
+          const position = active.get(id);
+          if (!position) continue;
+          try { await advance(position); } catch (error) {
+            if (active.get(id) === position) position.retryAt = now() + RETRY_MS;
+            log(`varlighter: 实盘 ${position.symbol} 推进失败：${message(error)}`);
+          }
         }
         if (!dirty) break;
       }
@@ -3464,6 +3476,7 @@ export function createLiveTrader(deps: LiveDeps) {
       }
       const seen = new Set<string>();
       const targets: LivePosition[] = [];
+      const keysNow = deps.keys.read().keys;
       for (const rawId of rawIds) {
         if (typeof rawId !== 'string' || !rawId || seen.has(rawId)) {
           throw new LiveError('invalid', '平净仓切片编号无效或重复', 400);
@@ -3484,6 +3497,10 @@ export function createLiveTrader(deps: LiveDeps) {
         if (pos.pending || pos.pendingB) {
           throw new LiveError('busy', '所选持仓仍有在途订单，请稍候完成', 409);
         }
+        const bindErr = bindingProblem(pos, keysNow);
+        if (bindErr) {
+          throw new LiveError('busy', bindErr, 409);
+        }
         targets.push(pos);
       }
       for (const other of active.values()) {
@@ -3503,7 +3520,6 @@ export function createLiveTrader(deps: LiveDeps) {
         return { ok: true, count: 1 };
       }
 
-      const keysNow = deps.keys.read().keys;
       const firstTarget = targets[0]!;
       const aInfo = legInfo(firstTarget, 'a'), bInfo = legInfo(firstTarget, 'b');
       const uniformSpec = Boolean(aInfo && bInfo)
@@ -3618,7 +3634,7 @@ export function createLiveTrader(deps: LiveDeps) {
           feesUsd: 0,
           estimated: false,
           ...(aInfo.market && { market: aInfo.market }),
-          ...(firstTarget.a.code && { code: firstTarget.a.code }),
+          code: firstTarget.a.code ?? aInfo.symbol,
         },
         b: {
           venue: firstTarget.b.venue,
@@ -3632,7 +3648,7 @@ export function createLiveTrader(deps: LiveDeps) {
           feesUsd: 0,
           estimated: false,
           ...(bInfo.market && { market: bInfo.market }),
-          ...(firstTarget.b.code && { code: firstTarget.b.code }),
+          code: firstTarget.b.code ?? bInfo.symbol,
         },
         plan: { qty: qA, limit: limitA, bQty: qB, bLimit: limitB, expected: expectedA, bExpected: expectedB },
         pending: null,
@@ -3666,6 +3682,9 @@ export function createLiveTrader(deps: LiveDeps) {
         copy.closingBy = carrierId;
         copy.closeSignalAt = time;
         delete copy.partialClose;
+        copy.tries = 0;
+        copy.retryAt = 0;
+        copy.waitSince = null;
         copy.updatedAt = time;
         return copy;
       });

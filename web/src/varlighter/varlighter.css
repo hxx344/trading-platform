@@ -252,7 +252,8 @@ a.vl-symbol:hover{color:var(--accent)}
 .vl-table tbody tr.vl-pos-group.vl-pos-has-stuck td:first-child{box-shadow:inset 3px 0 0 var(--error)}
 .vl-table tbody tr.vl-pos-carrier{background:var(--info-soft)}
 .vl-table tbody tr.vl-pos-carrier td:first-child{box-shadow:inset 3px 0 0 var(--info)}
-.vl-table tbody tr.vl-pos-carrier td.vl-stick{background:var(--info-soft)}
+.vl-table tbody tr.vl-pos-carrier td.vl-stick{background:var(--surface-2)}
+.vl-table tbody tr.vl-pos-carrier:hover td.vl-stick{background:var(--surface-3)}
 .vl-table tbody tr.vl-pos-slice{background:var(--surface-1)}
 .vl-table tbody tr.vl-pos-slice td.vl-stick{background:var(--surface-1)}
 .vl-table tbody tr.vl-pos-slice:hover td.vl-stick{background:var(--surface-3)}

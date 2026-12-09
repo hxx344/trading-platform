@@ -13,6 +13,7 @@ import { createDexCommandStore } from '../src/dex/command-store.ts';
 import { dexCommandFixtureId } from './dex-command-fixture.ts';
 import {
   DEFAULT_LIVE_SETTINGS,
+  LIVE_EXEC_BRAKES_KEY,
   LIVE_SETTINGS_KEY,
   LiveError,
   createLiveTrader,
@@ -30,7 +31,7 @@ const AGENT_PK = '0x' + '22'.repeat(32);
 const KEYS: LiveKeys = { entropy: { address: MAIN_ADDR, privateKey: AGENT_PK } };
 const hashOf = (venue: LiveVenue) => accountHashOf(venue, KEYS)!;
 
-const legInfo = (venue: VenueId, symbol: string, id: number): LegInfo => ({
+const legInfo = (venue: VenueId, symbol: string, id: number, sizeDecimals = 2): LegInfo => ({
   venue,
   symbol,
   market: {
@@ -42,9 +43,9 @@ const legInfo = (venue: VenueId, symbol: string, id: number): LegInfo => ({
     mark: 100,
     index: 100,
     fundingHourly: 0,
-    sizeDecimals: 2,
+    sizeDecimals,
     priceDecimals: 2,
-    minBase: 0.01,
+    minBase: 10 ** -sizeDecimals,
     minQuote: 10,
     takerFeeBps: venue === 'xyz' ? 0.9 : 0.2,
     growthMode: 'enabled',
@@ -74,6 +75,16 @@ const AAPL: PairInfo = {
   b: legInfo('entropy', 'AAPL', 4),
 };
 
+const RATIO10: PairInfo = {
+  ...NVDA,
+  key: pairKey({ venue: 'xyz', symbol: 'R10' }, { venue: 'entropy', symbol: 'R10' }),
+  symbol: 'R10',
+  name: 'R10',
+  ratio: 10,
+  a: legInfo('xyz', 'R10', 5, 2),
+  b: legInfo('entropy', 'R10', 6, 0),
+};
+
 interface SentOrder {
   venue: LiveVenue;
   coin: string;
@@ -100,6 +111,8 @@ function makeSlice(id: string, opts: {
   singleLeg?: boolean;
   accountHashA?: string;
   accountHashB?: string;
+  partialClose?: { aTargetExit: number; bTargetExit: number };
+  l2Band?: boolean;
 } = {}): LivePosition {
   const pair = opts.pair ?? NVDA;
   const direction = opts.direction ?? 'a_cheap';
@@ -157,6 +170,7 @@ function makeSlice(id: string, opts: {
     tries: 0,
     retryAt: 0,
     closeReason: opts.closeReason ?? null,
+    ...(opts.partialClose && { partialClose: opts.partialClose }),
     singleLeg: opts.singleLeg ?? false,
     netUsd: null,
     note: '',
@@ -169,15 +183,19 @@ function makeSlice(id: string, opts: {
       bFeeBps: 0.2,
       estimated: false,
       arb: true,
-      l2Band: true,
-      clipPolicy: {
-        isArb: true,
-        profile: 'l2_band',
-        inventoryMode: 'rolling',
-        maxPairNotionalUsd: 2000,
-        maxClipsPerPair: 8,
-        clipCooldownMs: 1_000,
-      },
+      ...(opts.l2Band === false
+        ? {}
+        : {
+            l2Band: true,
+            clipPolicy: {
+              isArb: true,
+              profile: 'l2_band' as const,
+              inventoryMode: 'rolling' as const,
+              maxPairNotionalUsd: 2000,
+              maxClipsPerPair: 8,
+              clipCooldownMs: 1_000,
+            },
+          }),
     },
   };
 }
@@ -186,6 +204,7 @@ function createHarness(t: test.TestContext, opts: {
   perTradeUsd?: number;
   orphanPair?: boolean;
   verifyEntropyFail?: boolean;
+  missPauseCount?: number;
 } = {}) {
   const dir = makeTempDir('dex-net-close-');
   const dbPath = path.join(dir, 'varlighter.sqlite');
@@ -198,17 +217,23 @@ function createHarness(t: test.TestContext, opts: {
   store.setState(LIVE_SETTINGS_KEY, {
     ...DEFAULT_LIVE_SETTINGS,
     on: true,
-    pairs: [NVDA.key, AAPL.key],
+    pairs: [NVDA.key, AAPL.key, RATIO10.key],
     limits: { ...DEFAULT_LIVE_SETTINGS.limits, perTradeUsd: opts.perTradeUsd ?? 300, maxOpen: 2, slippageBps: 20 },
   }, T0);
+  if (opts.missPauseCount !== undefined) {
+    store.setState(LIVE_EXEC_BRAKES_KEY, { missPauseCount: opts.missPauseCount, missPauseSec: 600 }, T0);
+  }
 
   let clock = T0 + 10_000;
+  let currentKeys: LiveKeys = KEYS;
   const sent: SentOrder[] = [];
   const quotes = new Map<string, { bid: number; ask: number } | null>([
     ['xyz:NVDA', { bid: 100.1, ask: 100.12 }],
     ['entropy:NVDA', { bid: 100.05, ask: 100.07 }],
     ['xyz:AAPL', { bid: 200.1, ask: 200.12 }],
     ['entropy:AAPL', { bid: 200.0, ask: 200.02 }],
+    ['xyz:R10', { bid: 100.1, ask: 100.12 }],
+    ['entropy:R10', { bid: 10.0, ask: 10.01 }],
   ]);
   const positions: Record<string, number> = {};
   let placeScript: ((order: VenueOrder, venue: LiveVenue, batch: boolean) => OrderOutcome) | null = null;
@@ -241,9 +266,9 @@ function createHarness(t: test.TestContext, opts: {
   const makeLive = () => createLiveTrader({
     store,
     keys: {
-      read: () => ({ keys: KEYS, problem: null }),
-      view: () => ({ lighter: false, rh: false, entropy: true, xyz: false, entropy_scalp: false }),
-      accounts: () => ({ entropy: { address: MAIN_ADDR } }),
+      read: () => ({ keys: currentKeys, problem: null }),
+      view: () => ({ lighter: false, rh: false, entropy: Boolean(currentKeys.entropy), xyz: Boolean(currentKeys.xyz), entropy_scalp: false }),
+      accounts: () => (currentKeys.entropy ? { entropy: { address: currentKeys.entropy.address } } : {}),
       set() {},
       remove() {},
     },
@@ -265,6 +290,7 @@ function createHarness(t: test.TestContext, opts: {
       if (opts.orphanPair) return undefined;
       if (key === NVDA.key) return NVDA;
       if (key === AAPL.key) return AAPL;
+      if (key === RATIO10.key) return RATIO10;
       return undefined;
     },
     quote: info => {
@@ -305,6 +331,7 @@ function createHarness(t: test.TestContext, opts: {
     positions,
     setClock(next: number) { clock = next; },
     advanceClock(ms: number) { clock += ms; },
+    setKeys(next: LiveKeys) { currentKeys = next; },
     setPlaceScript(fn: typeof placeScript) { placeScript = fn; },
     setResolveScript(fn: typeof resolveScript) { resolveScript = fn; },
     makeLive,
@@ -426,7 +453,10 @@ test('汇总单 0 成交转 closing (manual)、缺报价 waitQuote 恢复后平�
   await live.idle();
 
   assert.equal(live.active().length, 0);
-  const closed = h.store.liveClosed(20).filter(item => item.id === 'z1' || item.id === 'z2');
+  const allClosed = h.store.liveClosed(20);
+  assert.equal(allClosed.some(item => item.id === res.carrierId), false, '0 成交汇总载体单应通过 deleteLive 删除，不留 not_filled 幻象行');
+  assert.equal(live.view().outcomes?.total.notFilled ?? 0, 0, '手动平净仓 0 成交不应污染 notFilled 统计');
+  const closed = allClosed.filter(item => item.id === 'z1' || item.id === 'z2');
   assert.equal(closed.length, 2);
   assert.equal(closed.every(item => item.closeReason === 'manual'), true);
   assert.equal(Math.abs(h.positions['xyz:NVDA']!), 0);
@@ -565,4 +595,179 @@ test('失败拒绝（404/400/409）、command-store 回执原子回滚与崩溃�
   const closedIds = h.store.liveClosed(20).filter(item => item.id === 'ok1' || item.id === 'ok2');
   assert.equal(closedIds.length, 2);
   assert.equal(closedIds.every(item => item.closeReason === 'manual'), true);
+});
+
+test('非 l2_band 多片 0 成交平净仓不写 not_filled 幻象、不污染 outcomes 且不触发 autoBrakes', async t => {
+  const h = createHarness(t, { missPauseCount: 1 });
+  h.store.saveLive(makeSlice('nb1', { openedAt: T0, qtyA: 2, qtyB: 2, l2Band: false }));
+  h.store.saveLive(makeSlice('nb2', { openedAt: T0 + 1_000, qtyA: 3, qtyB: 3, l2Band: false }));
+  h.positions['xyz:NVDA'] = 5;
+  h.positions['io:NVDA'] = -5;
+
+  let firstBatch = true;
+  h.setPlaceScript((order, _venue, batch) => {
+    const q = h.quotes.get(`${order.market.venue}:${order.market.symbol}`);
+    const px = q ? (order.side === 'buy' ? q.ask : q.bid) : order.limit;
+    if (batch && order.qty === 5 && firstBatch) {
+      return { kind: 'done', filledQty: 0, avgPrice: null, note: 'IOC 未成交' };
+    }
+    return { kind: 'done', filledQty: order.qty, avgPrice: px, note: '成交' };
+  });
+
+  const live = h.makeLive();
+  const res = live.close({ symbol: NVDA.key, direction: 'a_cheap', ids: ['nb1', 'nb2'] });
+  assert.ok(res.carrierId);
+  await live.idle();
+  firstBatch = false;
+  h.advanceClock(10_000);
+  live.tick();
+  await live.idle();
+
+  assert.equal(live.active().length, 0);
+  const closed = h.store.liveClosed(20);
+  assert.deepEqual(closed.map(item => item.id).sort(), ['nb1', 'nb2']);
+  assert.equal(closed.some(item => item.id === res.carrierId), false);
+  const view = live.view();
+  assert.equal(view.outcomes?.total.notFilled ?? 0, 0);
+  assert.equal(Object.keys(view.brakes).length, 0, '非 l2_band 手动平净仓 0 成交不应触发 missPauseCount 自动熔断');
+});
+
+test('凭据缺失或 accountHash 不匹配时平净仓 fail-closed 409，内存与 SQLite 零写入且不触发 halt', async t => {
+  const h = createHarness(t);
+  h.store.saveLive(makeSlice('m1', { openedAt: T0, qtyA: 2, qtyB: 2, accountHashA: 'deadbeef00000001' }));
+  h.store.saveLive(makeSlice('m2', { openedAt: T0 + 1_000, qtyA: 2, qtyB: 2 }));
+  h.store.saveLive(makeSlice('k1', { pair: AAPL, openedAt: T0, qtyA: 1, qtyB: 1 }));
+  h.store.saveLive(makeSlice('k2', { pair: AAPL, openedAt: T0 + 1_000, qtyA: 1, qtyB: 1 }));
+
+  const live = h.makeLive();
+  // accountHash 不匹配（多片与单片）均 409 拒绝
+  assert.throws(
+    () => live.close({ symbol: NVDA.key, direction: 'a_cheap', ids: ['m1', 'm2'] }),
+    (e: unknown) => e instanceof LiveError && e.status === 409,
+  );
+  assert.throws(
+    () => live.close({ symbol: NVDA.key, direction: 'a_cheap', ids: ['m1'] }),
+    (e: unknown) => e instanceof LiveError && e.status === 409,
+  );
+
+  // 凭据完全缺失时同样 409 拒绝
+  h.setKeys({});
+  assert.throws(
+    () => live.close({ symbol: AAPL.key, direction: 'a_cheap', ids: ['k1', 'k2'] }),
+    (e: unknown) => e instanceof LiveError && e.status === 409,
+  );
+  await live.idle();
+
+  assert.equal(h.sent.length, 0);
+  assert.equal(live.halt(), null, 'fail-closed 拒绝不应触发 halt');
+  assert.equal(live.active().every(item => item.state === 'open' && !item.closingBy && !item.l2NetExec), true);
+  assert.equal(h.store.liveActive().every(item => item.state === 'open' && !item.closingBy && !item.l2NetExec), true);
+});
+
+test('手动 cross_unwind 载体 waitQuote 超时转 stuck 后：dismiss(子切片) 409，dismiss(载体) 原子一键结清全部切片', async t => {
+  const h = createHarness(t);
+  h.store.saveLive(makeSlice('d1', { openedAt: T0, qtyA: 2, qtyB: 2 }));
+  h.store.saveLive(makeSlice('d2', { openedAt: T0 + 1_000, qtyA: 3, qtyB: 3 }));
+  h.quotes.set('xyz:NVDA', null);
+
+  const live = h.makeLive();
+  const res = live.close({ symbol: NVDA.key, direction: 'a_cheap', ids: ['d1', 'd2'] });
+  assert.ok(res.carrierId);
+  await live.idle();
+
+  // 推进超过 10 分钟使 waitQuote 转 stuck
+  h.advanceClock(11 * 60_000);
+  live.tick();
+  await live.idle();
+
+  const carrier = live.active().find(item => item.id === res.carrierId);
+  assert.equal(carrier?.state, 'stuck');
+  // 被锁子切片不允许单独 dismiss
+  assert.throws(
+    () => live.dismiss({ id: 'd1', confirm: 'DISMISS' }),
+    (e: unknown) => e instanceof LiveError && e.status === 409,
+  );
+  // dismiss 载体原子一键结清载体与全部被锁子切片
+  const dismissed = live.dismiss({ id: res.carrierId, confirm: 'DISMISS' });
+  assert.equal(dismissed.ok, true);
+  assert.equal(live.active().length, 0);
+  assert.equal(h.store.liveActive().length, 0);
+  const closedIds = h.store.liveClosed(20).map(item => item.id).sort();
+  assert.equal(closedIds.includes('d1'), true);
+  assert.equal(closedIds.includes('d2'), true);
+  assert.equal(closedIds.includes(res.carrierId), true);
+});
+
+test('closing(revert/rolling_unwind) 带 partialClose 升级一键平净仓（汇总单与回退批量均清 partialClose）+ 跨精度非 1 比率平净', async t => {
+  const h = createHarness(t, { perTradeUsd: 200 });
+  // 场景 A：跨精度 sizeDecimals (2 vs 0) + ratio=10，且两片均处于 closing(revert/rolling_unwind) 并带 partialClose
+  h.store.saveLive(makeSlice('r1', {
+    pair: RATIO10,
+    openedAt: T0,
+    qtyA: 1.5,
+    qtyB: 15,
+    priceA: 100,
+    priceB: 10.02,
+    state: 'closing',
+    closeReason: 'revert',
+    partialClose: { aTargetExit: 0.5, bTargetExit: 5 },
+  }));
+  h.store.saveLive(makeSlice('r2', {
+    pair: RATIO10,
+    openedAt: T0 + 1_000,
+    qtyA: 1.5,
+    qtyB: 15,
+    priceA: 100.1,
+    priceB: 10.03,
+    state: 'closing',
+    closeReason: 'rolling_unwind',
+    partialClose: { aTargetExit: 0.5, bTargetExit: 5 },
+  }));
+  // 场景 B：含 singleLeg 走 fallbackBatchClosing，同时带 partialClose
+  h.store.saveLive(makeSlice('fb1', {
+    pair: NVDA,
+    openedAt: T0,
+    qtyA: 3,
+    qtyB: 3,
+    state: 'closing',
+    closeReason: 'rolling_unwind',
+    partialClose: { aTargetExit: 1, bTargetExit: 1 },
+  }));
+  h.store.saveLive(makeSlice('fb2', {
+    pair: NVDA,
+    openedAt: T0 + 1_000,
+    qtyA: 2,
+    qtyB: 0,
+    singleLeg: true,
+  }));
+  h.positions['xyz:R10'] = 3;
+  h.positions['io:R10'] = -30;
+  h.positions['xyz:NVDA'] = 5;
+  h.positions['io:NVDA'] = -3;
+
+  const live = h.makeLive();
+  const resRatio = live.close({ symbol: RATIO10.key, direction: 'a_cheap', ids: ['r1', 'r2'] });
+  assert.ok(resRatio.carrierId);
+  // 锁定瞬间 partialClose 已被清除
+  assert.equal(live.active().find(item => item.id === 'r1')?.partialClose, undefined);
+  assert.equal(live.active().find(item => item.id === 'r2')?.partialClose, undefined);
+
+  const resFallback = live.close({ symbol: NVDA.key, direction: 'a_cheap', ids: ['fb1', 'fb2'] });
+  assert.equal(resFallback.carrierId, undefined);
+  assert.equal(live.active().find(item => item.id === 'fb1')?.partialClose, undefined);
+
+  await live.idle();
+
+  assert.equal(live.active().length, 0, `residual: ${JSON.stringify(live.active().map(p => ({ id: p.id, state: p.state, note: p.note, remA: p.a.qty - p.a.exitQty, remB: p.b.qty - p.b.exitQty, l2: Boolean(p.l2NetExec) })))}`);
+  const r10Orders = h.sent.filter(item => item.coin === 'xyz:R10' || item.coin === 'io:R10');
+  assert.equal(r10Orders.length, 2);
+  assert.equal(r10Orders.find(item => item.coin === 'xyz:R10')?.qty, 3);
+  assert.equal(r10Orders.find(item => item.coin === 'io:R10')?.qty, 30);
+  assert.equal(Math.abs(h.positions['xyz:R10']!), 0);
+  assert.equal(Math.abs(h.positions['io:R10']!), 0);
+  assert.equal(Math.abs(h.positions['xyz:NVDA']!), 0);
+  assert.equal(Math.abs(h.positions['io:NVDA']!), 0);
+  const closed = h.store.liveClosed(20);
+  assert.deepEqual(closed.map(item => item.id).sort(), ['fb1', 'fb2', 'r1', 'r2']);
+  assert.equal(closed.every(item => item.closeReason === 'manual'), true);
 });

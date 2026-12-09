@@ -990,7 +990,7 @@ Morpho 开仓以实际预算变化计本金，减仓分别记录撤押量与实�
 - **回滚基线**：`v0.231.0`（`588b7665`，`sudo bash install.sh --version v0.231.0`）。
 - **兼容性与强制离线清理**：零合约改动、零 SQLite schema 版本变更（`APYX_EXEC_SCHEMA_VERSION = 2`、`FLASH_LOOP_SCHEMA_VERSION = 1`）。旧库若已保存历史 `exitMaxBorrowApyPct` 可被新版静默加载、被旧版直接识别；但本版默认 `minCappedCr = 0.20`（校验下限 `0.10`）与循环贷允许 `hedgeMaxSpreadBps` 最高 `500` 超出 `v0.231.0` 严格启动校验（`minCappedCr ∈ [0.50, 0.99]`、`hedgeMaxSpreadBps ∈ [10, 300]`），若库中已写入 `< 0.50` 的 `minCappedCr` 或 `> 300` 的 `hedgeMaxSpreadBps` 而直接回退代码，旧版启动会 `invalid_config` 拒启 Execution/Flash-Loop。因此**回退至 `v0.231.0` 前必须**：(1) 先停盘核清在途单并停止 `trading-platform` 服务；(2) 执行 `node scripts/apyx-rollback-config.ts --data-dir /var/lib/trading-platform --target v0.231.0 --dry-run` 预检，再去掉 `--dry-run` 正式收敛（`0600` 冷备后将 `apyx-exec.sqlite` / `apyx-flash-loop.sqlite` 中越界 `minCappedCr < 0.50` 夹回 `0.50`、`hedgeMaxSpreadBps > 300` 夹回 `300`，保留全部 Kyber/v2/v0.206+ 配置与钱包文件）；(3) 再运行 `sudo bash install.sh --version v0.231.0` 完成回退。
 
-## 22 入场出场参数简化：只用折价阶梯、放开主要拦利润的门禁、机制参数收折（R3，回滚版本 v0.233.0）
+## 22 入场出场参数简化：只用折价阶梯、放开主要拦利润的门禁、机制参数收折（R3，回滚版本 v0.234.1）
 
 ### 22.1 背景、范围与定级
 
@@ -1046,7 +1046,7 @@ Morpho 开仓以实际预算变化计本金，减仓分别记录撤押量与实�
   - 循环贷可在高借款利率下开仓；高息平仓已在第 21 节移除，持仓期利息没有上限，只靠求解器的开仓前估算。
   - 循环贷可在小池子里开仓，规模由流动性缓冲与利用率上限限制。
   - 循环贷连续区块可重复开仓，累计规模由阶梯负债上限、总负债上限与链上护栏限制。
-- **回滚**：`sudo bash install.sh --version v0.233.0`，无需处理数据。新版本写入的配置包含旧版本需要的全部必填键；旧版本按 `discountLadderEnabled = true` 与同一阶梯运行，并恢复被放开的六项门禁（门槛取库里保存的值）。
+- **回滚**：`sudo bash install.sh --version v0.234.1`，无需处理数据（开发时的对照基线是 v0.233.0，v0.234.1 的 Apyx 代码与它相同）。新版本写入的配置包含旧版本需要的全部必填键；旧版本按 `discountLadderEnabled = true` 与同一阶梯运行，并恢复被放开的六项门禁（门槛取库里保存的值）。
 - **升级后需要留意**：此前在页面保存过「阶梯已配置但未开启」的实例，升级后那份未开启的阶梯被基础三项合成的一档取代，需要多档时在页面重新填写或点击推荐预设。
 - **升级后可能多一次休市降杠杆**：旧配置已开启阶梯、且基础 `offHoursMaxSafeLtvPct` 或 `targetSafeLtvPct` 高于所有档位时，旧版本的休市持仓线取基础值与各档的最大值，新版本只取各档最大值，持仓线因此下降。此前按基础值开出的仓位，升级后第一次进入休市时若投影 LTV 落在两条线之间，会被预降杠杆一次（降风险方向，有一次卖出滑点）。不想降就在升级前把最高档的休市上限调到不低于基础值。
 

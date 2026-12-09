@@ -1331,3 +1331,18 @@ Bitget 只有 BTC、ETH、SOL 三个合约走 WebSocket，其余合约靠每 5 �
 - **稳定性、点差回本与详情曲线**：支持 `24h`/`3d`/`7d` 稳定度窗口、`全部/样本充足/较稳+/仅高稳` 筛选、「仅看含 Var」开关与 `fundingStability` 表头排序（按当前行方向对齐 `orientedMeanDiffAnn`/`orientedMeanDiff8hPct`，识别「历史反向」「已反转」，非 Var 行与缺稳定度行升降序均置底）；正费差方向展示 Var 点差回本（吃单口径）；点击/展开 Var 行显示 Variational 统计卡、点差回本/稳定度拆解及复用的 15 分钟桶 `SvgPlot` 历史曲线，提供方向保留的「原生套利」跳转。
 - **后端 400 隔离**：`partitionMetricPairsForBackend` 彻底剥离 `variational:*` 防止污染 `/api/monitor/perpetual/{quality,funding-history,metrics,scanner-data}`，按需用未下架的 11 所真实报价水合辅助腿（单所外所标 `unsupported`）；`PerpetualChart` 直接拦截 `variational:` 链接。
 - **审查与回滚**：[审查记录](reviews/2026-12-09-perpetual-var-funding.md) · 纯前端变更无配置或数据库迁移，回滚至 `v0.226.0`（`sudo bash install.sh --version v0.226.0`）。
+
+## 永续公开行情低延迟无压缩 WS、写时复制合并与无损 `quotePatches` 进程间增量流（R2，回滚基线 `v0.242.0`）
+
+针对现网 4 核机器上 `trading-platform-market` 持续连接 11 所 35 条 WebSocket（约 `7,931 msg/s`、`5,330` 份报价）时单进程占用约 `73%` 单核 CPU（占整机平台总 CPU 过半）及 1Hz 全量 JSON 跨进程序列化引起的主进程事件循环 P99 毛刺，做以下零语义变更的 R2 热路径减负：
+
+- **默认启用无 `permessage-deflate` 低延迟客户端（[low-latency-ws.ts](../src/live/low-latency-ws.ts)、[perpetual-feed.ts](../src/monitor/perpetual-feed.ts)）**：
+  - 扩展 `src/live/low-latency-ws.ts` 支持握手自定义 `headers`（严格校验 RFC token 头名、拒绝 CRLF/`\0` 与保留 WS 握手头，命中 `NODE_USE_ENV_PROXY=1` 代理时原样透传给原生 `WebSocket`）、`0x2` 二进制单帧与分片帧独立 `Buffer` 拷贝、`binaryType` 及 `addEventListener`/`removeEventListener`（含 `{ once }` 与离线测试桩回退），导出兼容构造签名的 `LowLatencyWebSocket` 作为 `createPerpetualFeed` 默认 `WebSocketImpl`。
+  - 彻底省去 35 条公开行情连接逐帧 `zlib` 解压与滑动窗口内存开销；同时对裸 `'pong'` / `'ping'` 心跳帧走快路径免去异常驱动的 `JSON.parse` 抛错，对 `Buffer` 载荷直转 UTF-8 避免二次拷贝。
+- **报价解析与合并零冗余分配（[perpetual-exchanges.mjs](../src/vendor/perpetual-exchanges.mjs)、[perpetual-additional-exchanges.mjs](../src/vendor/perpetual-additional-exchanges.mjs)、[perpetual-stream.mjs](../src/vendor/perpetual-stream.mjs)）**：
+  - `quote()`、`bybitTickerQuote()` 与 `rh-lighter` `market_stats` 改用模块级静态字段表直写，消除逐帧 `Object.entries` / `flatMap` 中间数组分配。
+  - `mergePerpetualQuote` 改为写时复制（`ensureWritable()`）：无字段与时间戳推进时零对象分配直接返回原引用；同价但来源时间推进时仍以 0ms 误差更新 `bidAt` / `askAt` / `bidAskAt`（遵守 L049，绝不套用浏览器 SSE 的 5 秒节流）。`perpetual-feed.ts` 按场所 `catalogRev` 跳过目录未变周期内的重复 `withMarketMetadata` 扫描，目录排序改用 ASCII `<`/`>` 替代 `localeCompare`。
+- **1Hz 进程间无损增量流与滚动升级回退（[monitor-data.ts](../src/market/monitor-data.ts)、[remote-monitor.ts](../src/service/remote-monitor.ts)）**：
+  - `market` 新增 `monitor.perpetual.capabilities`（返回 `{ quotePatches: 1 }`）与 `monitor.perpetual.quotePatches` 流，同时完整保留 `monitor.perpetual.quotes` 全量流。每个 `quotePatches` 订阅者独立维护已发报价与 `bookTimes` 基线，经 `diffIpcPerpetualQuote` / `applyIpcPerpetualQuote` 仅传输变化字段、被移除的可选字段（`unset`）、下架键（`removed`）及单连接断线导致的 `bookTimes -> null` 失效，跨进程字节体积下降约 `74%`。
+  - `createRemoteMonitor` 在每个 IPC 连接 `epoch` 建流前探测一次 `capabilities`：连旧版 `v0.242.0` 及以前 `market`（返回未知操作错误）或热回滚重启后自动回退订阅 `monitor.perpetual.quotes`，实现新旧守护进程任意先后重启零中断。
+- **审查与回滚**：详见 [审查记录](reviews/2026-12-09-platform-cpu-optimization.md)。零配置、零 SQLite 结构与 systemd 变更，回滚直接执行 `sudo bash install.sh --version v0.242.0`。

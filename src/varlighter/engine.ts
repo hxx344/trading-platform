@@ -430,6 +430,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     }));
   }
   const open = connect ?? (url => new WebSocket(url) as unknown as ReturnType<Connect>);
+  const openPublic = connect ?? (url => createLowLatencyWs(url) as unknown as ReturnType<Connect>);
   const migrated = store.migrateLegacy(now(), LEGACY_UPGRADE);
   if (migrated && migrated.positions + migrated.trades + migrated.skipped > 0) log(`varlighter: 已升级为两腿口径（持仓 ${migrated.positions}、成交 ${migrated.trades}${migrated.skipped ? `、无法识别 ${migrated.skipped}` : ''}）`);
   const savedSettings = store.state<Settings>(SETTINGS_KEY);
@@ -551,7 +552,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     : createLeadTester({
         leadStoreFile: resolvedLeadStoreFile,
         fetchImpl,
-        connect: open,
+        connect: openPublic,
         now,
         monoNow,
         log,
@@ -691,7 +692,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
   }
   const recording = createDexRecording({
     store, now, log, varGapMs: 3 * VAR_POLL_MS,
-    sink: resolvedTickFile === null ? null : handlers => makeTickSink(resolvedTickFile, handlers, now, (tickBinance || tickArcus) ? { connect: open, fetchImpl, binance: tickBinance, arcus: tickArcus } : undefined),
+    sink: resolvedTickFile === null ? null : handlers => makeTickSink(resolvedTickFile, handlers, now, (tickBinance || tickArcus) ? { connect: openPublic, fetchImpl, binance: tickBinance, arcus: tickArcus } : undefined),
     activeKeys: () => activeKeys(), pairOf: key => pairsByKey.get(key),
     pairs: () => pairs,
     marketOf: (venue, symbol) => venue === 'var' ? varMarkets.get(symbol) : live.get(venue)!.bySymbol.get(symbol),
@@ -2074,10 +2075,15 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     }
     return { ...params, exitBps, stopBps: kept.stopBps, maxHoldMinutes: kept.maxHoldMinutes };
   };
+  const EMPTY_HELD_BY_PAIR = new Map<string, LivePosition[]>();
+  const EMPTY_HELD = new Map<string, LivePosition>();
   /** 未结束的实盘持仓，按配对键分组（自适应多切片按开仓先后排列，其余配对至多一笔）。 */
   function heldByPair(): Map<string, LivePosition[]> {
+    const active = liveTrader?.active();
+    if (!active || active.length === 0) return EMPTY_HELD_BY_PAIR;
     const map = new Map<string, LivePosition[]>();
-    for (const position of liveTrader?.active() ?? []) {
+    for (let i = 0; i < active.length; i++) {
+      const position = active[i]!;
       const list = map.get(position.symbol);
       if (list) list.push(position);
       else map.set(position.symbol, [position]);
@@ -2085,7 +2091,10 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     for (const list of map.values()) if (list.length > 1) list.sort((x, y) => x.openedAt - y.openedAt);
     return map;
   }
-  const held = (): Map<string, LivePosition> => new Map([...heldByPair()].map(([key, list]) => [key, list[0]!]));
+  const held = (): Map<string, LivePosition> => {
+    const byPair = heldByPair();
+    return byPair.size === 0 ? EMPTY_HELD : new Map([...byPair].map(([key, list]) => [key, list[0]!]));
+  };
   const isArbPair = (key: string): boolean => arbConfig.enabled && arbConfig.pairs.includes(key);
   const isL2BandPair = (key: string): boolean => isArbPair(key) && arbConfig.profile === 'l2_band';
   const isL2BandClip = (clip: LivePosition): boolean =>
@@ -2698,9 +2707,19 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
             }
           }
         };
+        const wantsLighterDepthPush = (id: number): boolean => {
+          if (!running) return false;
+          if (makerEngine?.hasVenueMarket(runtime.venue, id)) return true;
+          const list = pushPairs.get(`${runtime.venue}:${id}`);
+          if (!list?.length) return false;
+          if (arbConfig.enabled && arbConfig.profile === 'l2_band' && list.some(pair => isL2BandPair(pair.key))) return true;
+          const active = liveTrader?.active();
+          if (!active?.length) return false;
+          return active.some(clip => isL2BandClip(clip) && list.some(pair => pair.key === clip.symbol));
+        };
         runtime.stream = isHyperliquidVenue(runtime.venue)
-          ? new HyperliquidStream({ venue: runtime.venue, connect: open, now, log, onTop: id => onTop(runtime.venue, id), onDepth, fastDepth: wantsFastDepth(runtime.venue) })
-          : new LighterStream({ venue: runtime.venue, connect: open, now, log, onTop: id => onTop(runtime.venue, id), onDepth });
+          ? new HyperliquidStream({ venue: runtime.venue, connect: openPublic, now, log, onTop: id => onTop(runtime.venue, id), onDepth, fastDepth: wantsFastDepth(runtime.venue) })
+          : new LighterStream({ venue: runtime.venue, connect: openPublic, now, log, onTop: id => onTop(runtime.venue, id), onDepth, wantsDepthPush: wantsLighterDepthPush });
         runtime.stream.setHistoryMs?.(historyMs);
         runtime.stream.start();
         if (isHyperliquidVenue(runtime.venue)) syncHyperliquidMarkets(runtime.venue);
@@ -2801,8 +2820,23 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     };
   }
   function makeSample(pair: PairInfo, t: number, receivedAt: number, a: LegFields, b: LegFields): Sample {
-    const prefixed = (side: 'a' | 'b', fields: LegFields) => Object.fromEntries(Object.entries(fields).map(([key, value]) => [`${side}${key}`, value]));
-    return { symbol: pair.key, t, receivedAt, decisionAt: null, captureKind: 'decision', regime: regimeOf(pair.kind, t), ratio: pair.ratio, ...prefixed('a', a), ...prefixed('b', b) } as Sample;
+    return {
+      symbol: pair.key,
+      t,
+      receivedAt,
+      decisionAt: null,
+      captureKind: 'decision',
+      regime: regimeOf(pair.kind, t),
+      ratio: pair.ratio,
+      aAt: a.At, aMark: a.Mark, aIndex: a.Index, aFunding: a.Funding,
+      aBid0: a.Bid0, aAsk0: a.Ask0, aBid1k: a.Bid1k, aAsk1k: a.Ask1k, aBid100k: a.Bid100k, aAsk100k: a.Ask100k,
+      aBidRx: a.BidRx, aAskRx: a.AskRx, aRxAt: a.RxAt,
+      aTkQty: a.TkQty, aTkReceivedAt: a.TkReceivedAt, aBidTk: a.BidTk, aAskTk: a.AskTk, aTkAt: a.TkAt,
+      bAt: b.At, bMark: b.Mark, bIndex: b.Index, bFunding: b.Funding,
+      bBid0: b.Bid0, bAsk0: b.Ask0, bBid1k: b.Bid1k, bAsk1k: b.Ask1k, bBid100k: b.Bid100k, bAsk100k: b.Ask100k,
+      bBidRx: b.BidRx, bAskRx: b.AskRx, bRxAt: b.RxAt,
+      bTkQty: b.TkQty, bTkReceivedAt: b.TkReceivedAt, bBidTk: b.BidTk, bAskTk: b.AskTk, bTkAt: b.TkAt,
+    } satisfies Sample;
   }
 
   const pendingSignals = new Map<string, { direction: Direction; firstSeenAt: number }>();

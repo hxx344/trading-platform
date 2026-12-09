@@ -19,7 +19,7 @@ import { createPerpetualExecutionService } from '../vendor/perpetual-depth.mjs';
 import { createPerpetualFundingReader } from '../vendor/perpetual-funding-reader.mjs';
 import { createPerpetualMetricsReader } from '../vendor/perpetual-metrics-reader.mjs';
 import { perpetualMetricsIdentity } from '../vendor/perpetual-market-metrics-service.mjs';
-import { perpetualPriceIdentity } from '../vendor/perpetual-stream.mjs';
+import { diffIpcPerpetualQuote, perpetualPriceIdentity, type IpcPerpetualQuotePatchTuple, type PerpetualQuote } from '../vendor/perpetual-stream.mjs';
 import { confirmedListing, listingChanged } from '../vendor/perpetual-price-history.ts';
 import { createPerpetualPriceReader } from '../vendor/perpetual-price-reader.mjs';
 import { createFundamentalsClient } from '../vendor/perpetual-fundamentals.mjs';
@@ -153,6 +153,7 @@ export function createMonitorData({ fetchImpl, now = Date.now, log = (line: stri
         const quote = saved ? { ...validateHyperliquidHynixQuote(saved), status: saved.status === 'live' ? 'live' as const : 'snapshot' as const } : null;
         return exchanges.quote(p.market, exchange, quote);
       }
+      case 'monitor.perpetual.capabilities': none(input); return { quotePatches: 1 };
       case 'monitor.perpetual.fx':
       case 'monitor.perpetual.books': {
         if (!execution) throw Object.assign(new Error('合约价差采集未运行'), { status: 503 });
@@ -215,12 +216,54 @@ export function createMonitorData({ fetchImpl, now = Date.now, log = (line: stri
     },
     stream(op, input, emit, signal) {
       none(input);
-      if (op !== 'monitor.perpetual.quotes') throw new Error('未知公开行情订阅');
+      if (op !== 'monitor.perpetual.quotes' && op !== 'monitor.perpetual.quotePatches') throw new Error('未知公开行情订阅');
       signal.throwIfAborted(); stopped.signal.throwIfAborted();
       if (!execution) execution = createPerpetualExecutionService({ ...source(), getQuote: feed.quote, getMarket: feed.market, ...options.execution });
-      const release = feed.subscribe(event => { if (!signal.aborted && !stopped.signal.aborted) emit(event); });
+      const patchMode = op === 'monitor.perpetual.quotePatches';
+      const sentQuotes = patchMode ? new Map<string, PerpetualQuote>() : null;
+      const sentBookTimes = patchMode ? new Map<string, [number, number] | null>() : null;
+      const sameBookTime = (a: [number, number] | null | undefined, b: [number, number] | null): boolean =>
+        a === b || (a !== null && a !== undefined && b !== null && a[0] === b[0] && a[1] === b[1]);
+      const release = feed.subscribe(event => {
+        if (signal.aborted || stopped.signal.aborted) return;
+        if (!patchMode) {
+          emit(event);
+          return;
+        }
+        if (event.type === 'reset') {
+          sentQuotes!.clear();
+          sentBookTimes!.clear();
+          emit(event);
+          return;
+        }
+        if (event.type !== 'quotes') {
+          emit(event);
+          return;
+        }
+        const patches: IpcPerpetualQuotePatchTuple[] = [];
+        for (let i = 0; i < event.quotes.length; i++) {
+          const quote = event.quotes[i]!;
+          const bookTime = event.bookTimes[i] ?? null;
+          const key = `${quote.exchange}:${quote.symbol}`;
+          const prevQuote = sentQuotes!.get(key);
+          const prevBookTime = sentBookTimes!.get(key);
+          const diff = diffIpcPerpetualQuote(prevQuote, quote);
+          if (!diff.hasChanges && prevQuote !== undefined && sameBookTime(prevBookTime, bookTime)) continue;
+          sentQuotes!.set(key, quote);
+          sentBookTimes!.set(key, bookTime);
+          patches.push([key, diff.set, diff.unset, bookTime]);
+        }
+        for (const key of event.removed) {
+          sentQuotes!.delete(key);
+          sentBookTimes!.delete(key);
+        }
+        if (patches.length > 0 || event.removed.length > 0) {
+          emit({ type: 'quotePatches', patches, removed: event.removed });
+        }
+      });
       function end() {
         signal.removeEventListener('abort', end); subscriptions.delete(end); release();
+        sentQuotes?.clear(); sentBookTimes?.clear();
         if (!subscriptions.size) { execution?.stop(); execution = null; metric.stop(); }
       }
       subscriptions.add(end); signal.addEventListener('abort', end, { once: true });

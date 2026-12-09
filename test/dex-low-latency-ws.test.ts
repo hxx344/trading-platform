@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { createHash, generateKeyPairSync, sign } from 'node:crypto';
 import net from 'node:net';
 import tls from 'node:tls';
-import { createLowLatencyWs, envHasProxyFor, resolveHostIps } from '../src/varlighter/low-latency-ws.ts';
+import { LowLatencyWebSocket, createLowLatencyWs, envHasProxyFor, resolveHostIps } from '../src/varlighter/low-latency-ws.ts';
 
 function trackServer(t: TestContext, srv: net.Server | tls.Server): void {
   const sockets = new Set<net.Socket>();
@@ -473,4 +473,104 @@ test('低延迟 WS：connectTimeoutMs 超时断连、服务端主动 Close 帧�
 test('resolveHostIps：IP 字面量直返，无效域名返回空数组', { timeout: 10_000 }, async () => {
   assert.deepEqual(await resolveHostIps('127.0.0.1'), ['127.0.0.1']);
   assert.deepEqual(await resolveHostIps('nonexistent.invalid'), []);
+});
+
+test('headers 握手校验与透传、0x2 二进制单帧/分片独立拷贝、addEventListener/once 与 LowLatencyWebSocket 适配器', { timeout: 15_000 }, async t => {
+  const receivedHeaders: string[] = [];
+  const srv = net.createServer(conn => {
+    let buf: Buffer = Buffer.alloc(0);
+    conn.on('data', chunk => {
+      buf = Buffer.concat([buf, chunk]);
+      const end = buf.indexOf('\r\n\r\n');
+      if (end < 0) return;
+      const req = buf.subarray(0, end).toString('latin1');
+      receivedHeaders.push(req);
+      const keyMatch = /sec-websocket-key:\s*([^\r\n]+)/i.exec(req);
+      if (!keyMatch) return;
+      const accept = createHash('sha1').update(`${keyMatch[1]!.trim()}${WS_GUID}`).digest('base64');
+      buf = Buffer.alloc(0);
+      conn.write(Buffer.concat([
+        Buffer.from(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`, 'latin1'),
+        // 单帧 0x2 二进制
+        encodeServerFrame(0x2, Buffer.from('{"bin":1}', 'utf8')),
+        // 分片 0x2 + 0x0 二进制（中间穿插 ping）
+        encodeServerFrame(0x2, Buffer.from('{"frag":', 'utf8'), { fin: false }),
+        encodeServerFrame(0x9, Buffer.from('hb')),
+        encodeServerFrame(0x0, Buffer.from('true}', 'utf8'), { fin: true }),
+      ]));
+    });
+  });
+  await new Promise<void>(resolve => srv.listen(0, '127.0.0.1', resolve));
+  trackServer(t, srv);
+  const port = (srv.address() as net.AddressInfo).port;
+
+  // 1) LowLatencyWebSocket 构造器：自定义 headers 发送、binaryType 读写、once 监听与二进制 Buffer 独立拷贝隔离
+  const binPayloads: Buffer[] = [];
+  let openOnceCount = 0;
+  let removedFired = 0;
+  await new Promise<void>((resolve, reject) => {
+    const ws = new LowLatencyWebSocket(`ws://127.0.0.1:${port}/perp`, {
+      headers: { Origin: 'https://app.lighter.xyz', 'X-Custom-Token': 'abc-123' },
+    });
+    ws.binaryType = 'arraybuffer';
+    assert.equal(ws.binaryType, 'arraybuffer');
+    const removedHandler = () => { removedFired++; };
+    ws.addEventListener('open', removedHandler);
+    ws.removeEventListener('open', removedHandler);
+    ws.addEventListener('open', () => { openOnceCount++; }, { once: true });
+    ws.addEventListener('message', ev => {
+      assert.ok(Buffer.isBuffer(ev.data));
+      const copyRef = ev.data as Buffer;
+      binPayloads.push(Buffer.from(copyRef));
+      // 原地篡改收到的 Buffer，验证不会污染同连接后续帧解码缓冲区
+      copyRef.fill(0x78);
+      if (binPayloads.length === 2) ws.close();
+    });
+    ws.addEventListener('error', ev => reject(new Error(ev.message ?? 'unexpected ws error')));
+    ws.addEventListener('close', () => resolve());
+  });
+  assert.equal(openOnceCount, 1);
+  assert.equal(removedFired, 0);
+  assert.deepEqual(binPayloads.map(b => b.toString('utf8')), ['{"bin":1}', '{"frag":true}']);
+  assert.equal(receivedHeaders.length, 1);
+  assert.match(receivedHeaders[0]!, /Origin: https:\/\/app\.lighter\.xyz\r\n/);
+  assert.match(receivedHeaders[0]!, /X-Custom-Token: abc-123(?:\r\n|$)/);
+
+  // 2) 代理环境下自定义 headers 原样透传至 fallback
+  let fallbackUrl = '';
+  let fallbackHeaders: Readonly<Record<string, string>> | undefined;
+  createLowLatencyWs('wss://example.com/ws', {
+    env: { NODE_USE_ENV_PROXY: '1', HTTPS_PROXY: 'http://127.0.0.1:8080' },
+    headers: { Origin: 'https://app.lighter.xyz' },
+    fallback: (u, hdrs) => {
+      fallbackUrl = u;
+      fallbackHeaders = hdrs;
+      return { readyState: 1, onopen: null, onmessage: null, onclose: null, onerror: null, send() {}, close() {} };
+    },
+  });
+  assert.equal(fallbackUrl, 'wss://example.com/ws');
+  assert.deepEqual(fallbackHeaders, { Origin: 'https://app.lighter.xyz' });
+
+  // 3) CRLF / NUL / 非法头名 / 保留 WS 握手头必须在建连前通过微任务触发 error + close，不得向服务端发连接
+  const beforeCount = receivedHeaders.length;
+  const badHeadersList: Record<string, string>[] = [
+    { 'X-Inject': 'ok\r\nEvil: 1' },
+    { 'X-Null': 'bad\0val' },
+    { 'Bad Name': '1' },
+    { Host: 'evil.example.com' },
+    { 'Sec-WebSocket-Key': 'override' },
+    { 'Sec-WebSocket-Extensions': 'permessage-deflate' },
+  ];
+  for (const badHeaders of badHeadersList) {
+    let errMsg = '';
+    let closeCount = 0;
+    await new Promise<void>(resolve => {
+      const ws = createLowLatencyWs(`ws://127.0.0.1:${port}/reject`, { env: {}, headers: badHeaders });
+      ws.onerror = ev => { errMsg = String((ev as { message?: string })?.message ?? ''); };
+      ws.onclose = () => { closeCount++; resolve(); };
+    });
+    assert.ok(errMsg.length > 0, `expected error for ${JSON.stringify(badHeaders)}`);
+    assert.equal(closeCount, 1);
+  }
+  assert.equal(receivedHeaders.length, beforeCount, '非法或保留请求头不得触达服务端套接字');
 });

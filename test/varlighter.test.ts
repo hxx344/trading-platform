@@ -4165,3 +4165,91 @@ test('LighterStream.segmentAliveAt：连接存活期间按 lastMessageAt 续期�
     stream.close();
   }
 });
+
+test('LighterStream 按需深度推送：wantsDepthPush=false 时跳过逐帧 250 档排序，一档与按需 depth(id) 仍准确，开启后即时恢复 onDepth', () => {
+  let clock = T0;
+  let sock!: SocketLike;
+  let pushEnabled = false;
+  const pushedDepths: { id: number; bestBid: number; bestAsk: number }[] = [];
+  const stream = new LighterStream({
+    venue: 'lighter',
+    now: () => clock,
+    wantsDepthPush: id => pushEnabled && id === 1,
+    onDepth: (id, snap) => {
+      pushedDepths.push({ id, bestBid: snap.bid, bestAsk: snap.ask });
+    },
+    connect: () => {
+      sock = {
+        readyState: 1,
+        onopen: null, onmessage: null, onclose: null, onerror: null,
+        send: () => {},
+        close: () => { sock.readyState = 3; },
+      };
+      return sock;
+    },
+  });
+  try {
+    stream.setDepthMarkets(new Map([[1, 'BTC']]));
+    stream.start();
+    sock.onopen?.({});
+    sock.onmessage?.({
+      data: JSON.stringify({
+        type: 'subscribed/market_stats',
+        channel: 'market_stats:all',
+        market_stats: { '1': { market_id: 1, best_bid_price: '99.5', best_ask_price: '101.0' } },
+      }),
+    });
+    sock.onmessage?.({
+      data: JSON.stringify({
+        type: 'subscribed/order_book',
+        channel: 'order_book:1',
+        order_book: {
+          nonce: 10,
+          bids: [{ price: '99.5', size: '3' }, { price: '100.0', size: '2' }],
+          asks: [{ price: '101.0', size: '4' }, { price: '100.5', size: '1.5' }],
+        },
+      }),
+    });
+    clock += 50;
+    sock.onmessage?.({
+      data: JSON.stringify({
+        type: 'update/order_book',
+        channel: 'order_book:1',
+        order_book: {
+          begin_nonce: 10,
+          nonce: 11,
+          bids: [{ price: '100.2', size: '5' }],
+          asks: [{ price: '100.4', size: '2.5' }],
+        },
+      }),
+    });
+    // wantsDepthPush=false 期间零次主动排序回调，但一档 topAt 与按需 depth(1) 完全准确
+    assert.equal(pushedDepths.length, 0);
+    const top = stream.topAt(1, clock);
+    assert.deepEqual([top?.bid, top?.ask], [100.2, 100.4]);
+    const lazySnap = stream.depth(1);
+    assert.ok(lazySnap);
+    assert.deepEqual(lazySnap.bids?.map(l => l[0]), [100.2, 100, 99.5]);
+    assert.deepEqual(lazySnap.asks?.map(l => l[0]), [100.4, 100.5, 101]);
+
+    // 开启 wantsDepthPush 后下一帧增量立即恢复 onDepth 排序推送
+    pushEnabled = true;
+    clock += 50;
+    sock.onmessage?.({
+      data: JSON.stringify({
+        type: 'update/order_book',
+        channel: 'order_book:1',
+        order_book: {
+          begin_nonce: 11,
+          nonce: 12,
+          bids: [{ price: '100.3', size: '6' }],
+          asks: [],
+        },
+      }),
+    });
+    assert.equal(pushedDepths.length, 1);
+    assert.deepEqual(pushedDepths[0], { id: 1, bestBid: 100.3, bestAsk: 100.4 });
+  } finally {
+    stream.close();
+  }
+});

@@ -136,24 +136,30 @@ export function parseAdditionalMessage(exchangeId, payload, markets, receivedAt 
     }
     if (!/^market_stats:(?:all|\d+)$/.test(payload.channel ?? '') || !['subscribed/market_stats', 'update/market_stats'].includes(payload.type) || !payload.market_stats) return [];
     const stats = payload.channel === 'market_stats:all' ? Object.values(payload.market_stats) : [payload.market_stats];
-    return stats.flatMap(item => {
+    const parsedTime = timestamp(payload.timestamp);
+    const out = [];
+    for (let i = 0; i < stats.length; i++) {
+      const item = stats[i];
       const market = context.marketIdIndex.get(item?.market_id);
-      if (!market || market.symbol !== item?.symbol) return [];
+      if (!market || market.symbol !== item?.symbol) continue;
       const fields = {};
-      if (present(item.best_bid_price)) fields.bid = price(item.best_bid_price);
-      if (present(item.best_ask_price)) fields.ask = price(item.best_ask_price);
-      if (present(item.mark_price)) fields.mark = price(item.mark_price);
-      if (market.base.startsWith('EQUITY:') && present(item.index_price)) fields.equityIndex = price(item.index_price);
-      if (present(item.last_trade_price)) fields.last = price(item.last_trade_price);
+      let hasFields = false;
+      if (present(item.best_bid_price)) { fields.bid = price(item.best_bid_price); hasFields = true; }
+      if (present(item.best_ask_price)) { fields.ask = price(item.best_ask_price); hasFields = true; }
+      if (present(item.mark_price)) { fields.mark = price(item.mark_price); hasFields = true; }
+      if (market.base.startsWith('EQUITY:') && present(item.index_price)) { fields.equityIndex = price(item.index_price); hasFields = true; }
+      if (present(item.last_trade_price)) { fields.last = price(item.last_trade_price); hasFields = true; }
       if (present(item.current_funding_rate)) {
         const rate = finite(item.current_funding_rate);
         fields.fundingRate = rate === null ? null : rate / 100;
         fields.fundingIntervalHours = 1;
+        hasFields = true;
       }
       // Only present price fields confirm a book. Mark/funding-only frames
       // remain partial and cannot refresh a cached price.
-      return Object.keys(fields).length ? [quote(market, receivedAt, timestamp(payload.timestamp), fields, payload.timestamp)] : [];
-    });
+      if (hasFields) out.push(quote(market, receivedAt, parsedTime, fields, payload.timestamp));
+    }
+    return out;
   }
   if (exchangeId === 'entropy') {
     const bookResponse = payload.channel === 'post' && payload.data?.response?.type === 'info' && payload.data.response.payload?.type === 'l2Book';

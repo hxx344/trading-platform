@@ -702,4 +702,139 @@ test('Bitget 下一页在途时关闭行情服务，已确认的上一页留在�
     stopMonitor(runtime); await settleMonitor(runtime); closeMonitor(runtime); client.close(); daemon.close(); removeTempDir(dir);
   }
 });
+
+test('永续行情 quotePatches 无损增量与滚动升级兼容：裸 ping/pong、同价推进时间戳（L049）、可选字段清理、断线清空 bookTimes 及 v0.240.0 新旧守护进程热切换', async () => {
+  let time = Date.UTC(2026, 11, 9, 12, 0, 0);
+  const now = () => time;
+  const venue = controlledBooks(now);
+  venue.markets[0] = {
+    ...venue.markets[0]!,
+    listedAt: time - 30 * DAY,
+    delisting: true,
+    delistingAt: time + 7 * DAY,
+    takerFeeRate: 0.0004,
+    takerFeeAt: time - 1_000,
+    takerFeeSource: 'schedule',
+  };
+  const dir = makeTempDir('tp-market-quotepatches-'), path = socketPath(dir);
+  const newSettings = { now, log: quiet, perpetual: venue.options };
+
+  // 构造模拟 v0.240.0 旧版 market server（无 capabilities 接口、仅识别 monitor.perpetual.quotes，未知 stream 直接断开）
+  async function listenLegacyV240() {
+    const legacyData = createMonitorData(newSettings);
+    const worker = createMarketServer({
+      monitor: {
+        async call(op, input, signal) {
+          if (op === 'monitor.perpetual.capabilities') {
+            return { ok: false, error: { name: 'Error', message: '未知公开行情操作' } };
+          }
+          return legacyData.call(op, input, signal);
+        },
+        stream(op, input, send, signal) {
+          if (op !== 'monitor.perpetual.quotes') {
+            throw new Error('未知公开行情流');
+          }
+          return legacyData.stream(op, input, send, signal);
+        },
+        close() {
+          legacyData.close?.();
+        },
+      },
+    }, 'v0.240.0-fixture');
+    await new Promise<void>((resolve, reject) => { worker.server.once('error', reject); worker.server.listen(path, resolve); });
+    return worker;
+  }
+
+  // 阶段 1：新版客户端连接模拟 v0.240.0 旧行情进程 -> 自动回退 monitor.perpetual.quotes
+  let daemon = await listenLegacyV240();
+  const client = createMarketClient(path);
+  const streamOps: string[] = [];
+  const instrumented: MarketClient = {
+    ...client,
+    stream(op, input, handlers) {
+      streamOps.push(op);
+      return client.stream(op, input, handlers);
+    },
+  };
+  const config = parseServiceConfig({ secretsFile: '/secrets', monitor: { perpetual: {} } }).monitor!;
+  const runtime = openMonitor(config, dir, { marketClient: instrumented, now, log: quiet });
+  const collector = runtime.perpetual!;
+  const planner = perpetualSource(() => collector)()!;
+
+  // 同时让一个旧版直连订阅者订阅新版服务的 monitor.perpetual.quotes，验证向后兼容
+  const legacyEvents: unknown[] = [];
+  let stopLegacySub: (() => void) | null = null;
+
+  try {
+    collector.start();
+    await until(() => !!venue.active('book') && streamOps.includes('monitor.perpetual.quotes'));
+    venue.active('book')!.tick({ bid: 70, ask: 71, sourceTime: time });
+    await until(() => collector.snapshot().quotes[0]?.bid === 70 && planner.quotes()[0]?.bid === 70);
+
+    // 阶段 2：热重启切换为新版行情进程 -> 自动协商 capabilities 并升级到 monitor.perpetual.quotePatches
+    await daemon.close();
+    await until(() => !client.epoch());
+    time += 2_000;
+    daemon = await listen(path, newSettings);
+    stopLegacySub = client.stream('monitor.perpetual.quotes', null, {
+      data(ev) { legacyEvents.push(ev); },
+      down() {},
+    });
+    await until(() => !!client.epoch() && !!venue.active('book') && streamOps.includes('monitor.perpetual.quotePatches'));
+
+    const bookSock = venue.active('book')!;
+    // 裸文本 'pong' / 'ping' 与二进制 Buffer 'pong' 不得触发协议错误或断连
+    bookSock.emit('message', 'pong');
+    bookSock.emit('message', 'ping');
+    for (const fn of bookSock.listeners.get('message') ?? []) fn({ data: Buffer.from('pong', 'utf8') });
+    assert.equal(bookSock.readyState, 1);
+
+    // 首帧完整报价与元数据无损传输
+    bookSock.tick({ bid: 80, ask: 81, sourceTime: time });
+    await until(() => collector.snapshot().quotes[0]?.bid === 80);
+    const firstQuote = collector.snapshot().quotes[0]!;
+    assert.equal(firstQuote.bidAt, time);
+    assert.equal(firstQuote.delisting, true);
+    assert.equal(firstQuote.delistingAt, time - 2_000 + 7 * DAY);
+    assert.equal(planner.quotes()[0]?.bid, 80);
+    assert.ok(legacyEvents.some(ev => (ev as { type?: string })?.type === 'quotes'), '旧 monitor.perpetual.quotes 流并存工作正常');
+
+    // L049：同价但更新的 sourceTime 必须无损推进 bidAt / askAt / bidAskAt 与执行侧 bookTimes
+    time += 2_500;
+    bookSock.tick({ bid: 80, ask: 81, sourceTime: time });
+    await until(() => collector.snapshot().quotes[0]?.bidAt === time);
+    assert.equal(collector.snapshot().quotes[0]?.bidAskAt, time);
+    time += 1_000; // 若未推进则距首次已过 3.5s (> 3s staleAfterMs)，推进后仅差 1.0s 仍鲜活
+    assert.equal(planner.quotes()[0]?.bid, 80);
+
+    // 单连接断开时 bookTimes 置 null（即使价格未变也必须经 quotePatches 同步失效执行侧盘口）
+    bookSock.drop();
+    await until(() => planner.quotes()[0]?.bid === null);
+
+    // 目录元数据撤销（delisting -> false，delistingAt -> null）经 patch 准确同步
+    await until(() => !!venue.active('book'));
+    venue.markets[0] = { ...venue.markets[0]!, delisting: false, delistingAt: null };
+    time += 1_000;
+    venue.active('book')!.tick({ bid: 82, ask: 83, sourceTime: time });
+    await until(() => collector.snapshot().quotes[0]?.bid === 82);
+
+    // 阶段 3：从新版行情进程热回滚至模拟 v0.240.0 旧行情进程 -> 新 epoch 重新探测并无缝回退 quotes
+    const quotesCountBeforeRollback = streamOps.filter(op => op === 'monitor.perpetual.quotes').length;
+    await daemon.close();
+    await until(() => !client.epoch());
+    time += 2_000;
+    daemon = await listenLegacyV240();
+    await until(() => !!client.epoch() && !!venue.active('book') && streamOps.filter(op => op === 'monitor.perpetual.quotes').length > quotesCountBeforeRollback);
+    venue.active('book')!.tick({ bid: 88, ask: 89, sourceTime: time });
+    await until(() => collector.snapshot().quotes[0]?.bid === 88 && planner.quotes()[0]?.bid === 88);
+  } finally {
+    stopLegacySub?.();
+    stopMonitor(runtime);
+    await settleMonitor(runtime);
+    closeMonitor(runtime);
+    client.close();
+    daemon.close();
+    removeTempDir(dir);
+  }
+});
 });

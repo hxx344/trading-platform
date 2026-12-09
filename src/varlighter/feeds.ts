@@ -406,8 +406,8 @@ export class LighterStream implements LiveStream {
   private readonly liveTopSizes = new Map<number, LiveTopSize>();
   private historyMs = HISTORY_MS;
 
-  private readonly options: { url?: string; venue?: Venue; connect: Connect; now?: () => number; log?: (line: string) => void; onTop?: TopListener; onDepth?: DepthListener };
-  constructor(options: { url?: string; venue?: Venue; connect: Connect; now?: () => number; log?: (line: string) => void; onTop?: TopListener; onDepth?: DepthListener }) { this.options = options; }
+  private readonly options: { url?: string; venue?: Venue; connect: Connect; now?: () => number; log?: (line: string) => void; onTop?: TopListener; onDepth?: DepthListener; wantsDepthPush?: (marketId: number) => boolean };
+  constructor(options: { url?: string; venue?: Venue; connect: Connect; now?: () => number; log?: (line: string) => void; onTop?: TopListener; onDepth?: DepthListener; wantsDepthPush?: (marketId: number) => boolean }) { this.options = options; }
   setHistoryMs(ms: number): void {
     if (Number.isFinite(ms)) this.historyMs = Math.max(60_000, Math.min(HISTORY_MS, Math.trunc(ms)));
   }
@@ -703,7 +703,7 @@ export class LighterStream implements LiveStream {
       book.error = book.bestBid === null || book.bestAsk === null ? '盘口为空' : '盘口倒挂，重新订阅';
     }
     this.syncBookTop(id, book, now);
-    if (this.options.onDepth && book.synced && book.bestBid !== null && book.bestAsk !== null && book.bestBid < book.bestAsk) {
+    if (this.options.onDepth && (!this.options.wantsDepthPush || this.options.wantsDepthPush(id)) && book.synced && book.bestBid !== null && book.bestAsk !== null && book.bestBid < book.bestAsk) {
       const snap = this.depth(id);
       if (snap) {
         try { this.options.onDepth(id, snap); } catch { /* 订阅方自行防御 */ }

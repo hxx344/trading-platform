@@ -304,6 +304,15 @@ export interface QuoteSlotSummary {
   status: string;
 }
 
+type SymbolSlotTuple = [
+  QuoteSlot | undefined,
+  QuoteSlot | undefined,
+  QuoteSlot | undefined,
+  QuoteSlot | undefined,
+  QuoteSlot | undefined,
+  QuoteSlot | undefined,
+];
+
 function makeOrderId(role: 'c' | 'u', tier: number): string {
   return `${WICK_ORDER_PREFIX}${role}${tier}-${randomBytes(6).toString('hex')}`;
 }
@@ -322,6 +331,7 @@ export class WickQuoter {
   private readonly now: () => number;
 
   private readonly slots = new Map<string, QuoteSlot>();
+  private readonly slotsBySymbol = new Map<string, SymbolSlotTuple>();
   private readonly orderToSlot = new Map<string, string>();
   private readonly emaBasis = new Map<string, number>();
   private readonly lastEmaSampleAt = new Map<string, number>();
@@ -449,22 +459,22 @@ export class WickQuoter {
     }
 
     if (mode !== 'shadow' || !allowShadowFill) return;
-    for (const side of ['buy', 'sell'] as const) {
-      for (const tier of [1, 2, 3] as const) {
-        const slot = this.slots.get(this.slotKey(tick.symbol, side, tier));
-        if (!slot?.order || slot.order.mode !== 'shadow') continue;
-        const hit = side === 'buy'
-          ? cmp(tick.ask, slot.order.price) <= 0
-          : cmp(tick.bid, slot.order.price) >= 0;
-        if (!hit) continue;
-        this.tryFillShadowSlot(slot, slot.order.price, tick.eventTime || at, at, {
-          source: 'bookTicker',
-          asterBid: tick.bid,
-          asterAsk: tick.ask,
-          asterBidQty: tick.bidQty ?? null,
-          asterAskQty: tick.askQty ?? null,
-        });
-      }
+    const symSlots = this.slotsBySymbol.get(tick.symbol);
+    if (!symSlots) return;
+    for (let i = 0; i < 6; i++) {
+      const slot = symSlots[i];
+      if (!slot?.order || slot.order.mode !== 'shadow') continue;
+      const hit = slot.side === 'buy'
+        ? cmp(tick.ask, slot.order.price) <= 0
+        : cmp(tick.bid, slot.order.price) >= 0;
+      if (!hit) continue;
+      this.tryFillShadowSlot(slot, slot.order.price, tick.eventTime || at, at, {
+        source: 'bookTicker',
+        asterBid: tick.bid,
+        asterAsk: tick.ask,
+        asterBidQty: tick.bidQty ?? null,
+        asterAskQty: tick.askQty ?? null,
+      });
     }
   }
 
@@ -475,25 +485,25 @@ export class WickQuoter {
    */
   handleAsterAggTrade(trade: AsterAggTrade, mode: WickMode, allowShadowFill: boolean): void {
     if (mode !== 'shadow' || !allowShadowFill) return;
+    const symSlots = this.slotsBySymbol.get(trade.symbol);
+    if (!symSlots) return;
     const at = this.now();
-    for (const side of ['buy', 'sell'] as const) {
-      for (const tier of [1, 2, 3] as const) {
-        const slot = this.slots.get(this.slotKey(trade.symbol, side, tier));
-        if (!slot?.order || slot.order.mode !== 'shadow') continue;
-        const priceCmp = cmp(trade.price, slot.order.price);
-        const hit = side === 'buy'
-          ? priceCmp < 0 || (priceCmp === 0 && trade.isBuyerMaker !== false)
-          : priceCmp > 0 || (priceCmp === 0 && trade.isBuyerMaker !== true);
-        if (!hit) continue;
-        this.tryFillShadowSlot(slot, slot.order.price, trade.tradeTime || at, at, {
-          source: 'aggTrade',
-          aggTradeId: trade.aggTradeId,
-          tradePrice: trade.price,
-          tradeQty: trade.qty,
-          tradeNotionalUsd: Number(mul(trade.price, trade.qty)),
-          isBuyerMaker: trade.isBuyerMaker,
-        });
-      }
+    for (let i = 0; i < 6; i++) {
+      const slot = symSlots[i];
+      if (!slot?.order || slot.order.mode !== 'shadow') continue;
+      const priceCmp = cmp(trade.price, slot.order.price);
+      const hit = slot.side === 'buy'
+        ? priceCmp < 0 || (priceCmp === 0 && trade.isBuyerMaker !== false)
+        : priceCmp > 0 || (priceCmp === 0 && trade.isBuyerMaker !== true);
+      if (!hit) continue;
+      this.tryFillShadowSlot(slot, slot.order.price, trade.tradeTime || at, at, {
+        source: 'aggTrade',
+        aggTradeId: trade.aggTradeId,
+        tradePrice: trade.price,
+        tradeQty: trade.qty,
+        tradeNotionalUsd: Number(mul(trade.price, trade.qty)),
+        isBuyerMaker: trade.isBuyerMaker,
+      });
     }
   }
 
@@ -570,19 +580,21 @@ export class WickQuoter {
 
     // Consistent anchor basis metric (P1-3): prevent false-positive cancel storms on high-basis coins,
     // while still pulling immediately if bare book approaches within MIN_BARE_BOOK_SAFE_BPS.
+    const symSlots = this.slotsBySymbol.get(tick.symbol);
+    if (!symSlots) return;
+    const midNum = Number(tick.mid);
     const basis = this.emaBasis.get(tick.symbol) ?? 0;
-    const anchorNum = Number(tick.mid) * (1 + basis / 10_000);
-    const anchorRef = Number.isFinite(anchorNum) && anchorNum > 0 ? anchorNum.toFixed(10).replace(/\.?0+$/, '') : tick.mid;
+    const rawAnchorNum = midNum * (1 + basis / 10_000);
+    const anchorNum = Number.isFinite(rawAnchorNum) && rawAnchorNum > 0 ? rawAnchorNum : midNum;
 
-    for (const side of ['buy', 'sell'] as const) {
-      for (const tier of [1, 2, 3] as const) {
-        const slot = this.slots.get(this.slotKey(tick.symbol, side, tier));
-        if (!slot?.order || slot.inFlight || slot.awaitingCancelTerminal) continue;
-        const anchorDistBps = this.orderDistanceBps(slot.order.price, anchorRef, side);
-        const bareDistBps = this.orderDistanceBps(slot.order.price, tick.mid, side);
-        if (anchorDistBps < slot.order.targetBps - config.shrinkTriggerBps || bareDistBps < MIN_BARE_BOOK_SAFE_BPS) {
-          void this.cancelSlot(slot.key, mode, signal, true, 'shrink_guard').catch(() => undefined);
-        }
+    for (let i = 0; i < 6; i++) {
+      const slot = symSlots[i];
+      if (!slot?.order || slot.inFlight || slot.awaitingCancelTerminal) continue;
+      const ordPriceNum = Number(slot.order.price);
+      const anchorDistBps = this.orderDistanceBpsNum(ordPriceNum, anchorNum, slot.side);
+      const bareDistBps = this.orderDistanceBpsNum(ordPriceNum, midNum, slot.side);
+      if (anchorDistBps < slot.order.targetBps - config.shrinkTriggerBps || bareDistBps < MIN_BARE_BOOK_SAFE_BPS) {
+        void this.cancelSlot(slot.key, mode, signal, true, 'shrink_guard').catch(() => undefined);
       }
     }
   }
@@ -820,10 +832,14 @@ export class WickQuoter {
 
     // 4. Execute lazy cancels, lazy modifies, and new placements with bounded concurrency & 5-order batching
     if (lazyCancels.length > 0) {
-      await runBounded(lazyCancels, QUOTER_CONCURRENCY, async task => {
-        if (signal.aborted || this.cancelAllEpoch !== startCancelEpoch) return;
-        await this.cancelSlot(task.slot.key, mode, signal, false, task.reason);
-      });
+      if (mode === 'shadow' && lazyCancels.length >= 2) {
+        await this.cancelShadowBatchTasks(lazyCancels, mode, signal, startCancelEpoch);
+      } else {
+        await runBounded(lazyCancels, QUOTER_CONCURRENCY, async task => {
+          if (signal.aborted || this.cancelAllEpoch !== startCancelEpoch) return;
+          await this.cancelSlot(task.slot.key, mode, signal, false, task.reason);
+        });
+      }
     }
     if (lazyModifies.length > 0 && !signal.aborted && this.cancelAllEpoch === startCancelEpoch) {
       await this.executeModifyTasks(lazyModifies, signal);
@@ -1212,6 +1228,12 @@ export class WickQuoter {
         opToken: 0, cancelChecks: 0, cancelStartedAt: null, cancelOrderId: null, cancelUrgent: false, lastCancelAttemptAt: 0, lastActionAt: 0,
       };
       this.slots.set(key, slot);
+      let tuple = this.slotsBySymbol.get(symbol);
+      if (!tuple) {
+        tuple = [undefined, undefined, undefined, undefined, undefined, undefined];
+        this.slotsBySymbol.set(symbol, tuple);
+      }
+      tuple[(side === 'buy' ? 0 : 3) + (tier - 1)] = slot;
     }
     return slot;
   }
@@ -1267,6 +1289,10 @@ export class WickQuoter {
   }
 
   private async executeCancelTasks(tasks: readonly PendingCancelTask[], mode: WickMode, signal: AbortSignal): Promise<QuoteSlot[]> {
+    if (mode === 'shadow' && tasks.length >= 2) {
+      await this.cancelShadowBatchTasks(tasks, mode, signal);
+      return [];
+    }
     const bySymbol = new Map<string, PendingCancelTask[]>();
     for (const task of tasks) {
       const list = bySymbol.get(task.slot.symbol) ?? [];
@@ -1278,7 +1304,10 @@ export class WickQuoter {
     const nowAt = this.now();
 
     for (const [symbol, list] of bySymbol.entries()) {
-      const activeLiveSlotsForSymbol = [...this.slots.values()].filter(s => s.symbol === symbol && (s.order?.mode === 'live' || s.inFlight));
+      const symSlots = this.slotsBySymbol.get(symbol);
+      const activeLiveSlotsForSymbol = symSlots
+        ? symSlots.filter((s): s is QuoteSlot => Boolean(s && (s.order?.mode === 'live' || s.inFlight)))
+        : [];
       const requestedKeys = new Set(list.map(t => t.slot.key));
       const recentlyAllCanceled = nowAt - (this.lastAllOpenCancelAt.get(symbol) ?? 0) < ALL_OPEN_CANCEL_COOLDOWN_MS;
       const coversAllLive = activeLiveSlotsForSymbol.length >= 2
@@ -1353,7 +1382,153 @@ export class WickQuoter {
     })());
   }
 
+  private async cancelShadowBatchTasks(
+    tasks: readonly PendingCancelTask[],
+    mode: WickMode,
+    signal: AbortSignal,
+    startCancelEpoch?: number,
+  ): Promise<void> {
+    const shadowBatch: PendingCancelTask[] = [];
+    const fallbackLive: PendingCancelTask[] = [];
+    for (const task of tasks) {
+      if (startCancelEpoch !== undefined && (signal.aborted || this.cancelAllEpoch !== startCancelEpoch)) break;
+      const slot = task.slot;
+      if (slot.inFlight) {
+        slot.pendingCancel = true;
+        continue;
+      }
+      if (!slot.order) continue;
+      if (slot.order.mode === 'shadow') shadowBatch.push(task);
+      else fallbackLive.push(task);
+    }
+    if (shadowBatch.length >= 2) {
+      const startedAt = this.now();
+      const afterCommit: (() => void)[] = [];
+      const seenSlots = new Set<QuoteSlot>();
+      this.store.tx(() => {
+        for (const task of shadowBatch) {
+          if (startCancelEpoch !== undefined && (signal.aborted || this.cancelAllEpoch !== startCancelEpoch)) break;
+          const slot = task.slot;
+          if (seenSlots.has(slot) || slot.inFlight || !slot.order || slot.order.mode !== 'shadow') continue;
+          seenSlots.add(slot);
+          const order = slot.order;
+          const closed = mergeOrderMonotonic(this.store.getOrder(order.clientOrderId), {
+            ...order, status: 'canceled', updatedAt: startedAt, closedAt: startedAt,
+          });
+          this.store.upsertOrder(closed);
+          afterCommit.push(() => {
+            slot.lastCancelAttemptAt = startedAt;
+            slot.order = null;
+            slot.pendingCancel = false;
+            slot.awaitingCancelTerminal = false;
+            slot.cancelStartedAt = null;
+            slot.cancelOrderId = null;
+            slot.cancelUrgent = false;
+            this.orderToSlot.delete(order.clientOrderId);
+            this.emitRecord({
+              at: startedAt,
+              symbol: order.symbol,
+              kind: 'quote_cancel',
+              side: order.side,
+              tier: order.tier,
+              refId: order.clientOrderId,
+              price: order.price,
+              qty: order.qty,
+              anchorPrice: order.anchorPrice,
+              targetBps: order.targetBps,
+              basisBps: this.emaBasis.get(order.symbol) ?? null,
+              detail: {
+                urgent: task.urgent,
+                reason: task.reason ?? (task.urgent ? 'urgent' : 'reprice'),
+                orderAgeMs: Math.max(0, startedAt - order.createdAt),
+              },
+            });
+          });
+        }
+      });
+      for (const apply of afterCommit) apply();
+    } else if (shadowBatch.length === 1) {
+      const task = shadowBatch[0]!;
+      await this.cancelSlot(task.slot.key, mode, signal, task.urgent, task.reason);
+    }
+    if (fallbackLive.length > 0) {
+      await runBounded(fallbackLive, QUOTER_CONCURRENCY, async task => {
+        if (startCancelEpoch !== undefined && (signal.aborted || this.cancelAllEpoch !== startCancelEpoch)) return;
+        await this.cancelSlot(task.slot.key, mode, signal, task.urgent, task.reason);
+      });
+    }
+  }
+
+  private placeShadowBatchSync(tasks: readonly PendingPlaceTask[], signal: AbortSignal, startCancelEpoch: number): void {
+    const at = this.now();
+    const btc60sBps = this.feed.getMomentum('BTCUSDT').range60sBps;
+    const afterCommit: (() => void)[] = [];
+    const seenSlots = new Set<QuoteSlot>();
+    this.store.tx(() => {
+      for (const task of tasks) {
+        if (signal.aborted || this.cancelAllEpoch !== startCancelEpoch) break;
+        const { slot, price, qty, anchorPrice, targetBps } = task;
+        if (seenSlots.has(slot) || slot.inFlight || slot.order || slot.awaitingCancelTerminal) continue;
+        seenSlots.add(slot);
+        slot.pendingCancel = false;
+        slot.cancelChecks = 0;
+        if (this.rejectShadowCrossedGtx(slot, price, at)) continue;
+        const clientOrderId = makeOrderId('c', slot.tier);
+        const record: WickOrderRecord = {
+          clientOrderId,
+          exchangeOrderId: null,
+          mode: 'shadow',
+          symbol: slot.symbol,
+          role: 'catch',
+          orderType: 'GTX',
+          tier: slot.tier,
+          side: slot.side,
+          price,
+          qty,
+          filledQty: '0',
+          accountedQty: '0',
+          avgPrice: null,
+          anchorPrice,
+          targetBps,
+          status: 'new',
+          positionId: null,
+          createdAt: at,
+          updatedAt: at,
+          closedAt: null,
+        };
+        this.store.upsertOrder(record);
+        afterCommit.push(() => {
+          slot.pendingCancel = false;
+          slot.cancelChecks = 0;
+          ++slot.opToken;
+          slot.order = record;
+          this.orderToSlot.set(clientOrderId, slot.key);
+          slot.lastActionAt = at;
+          this.emitRecord({
+            at,
+            symbol: slot.symbol,
+            kind: 'quote_place',
+            side: slot.side,
+            tier: slot.tier,
+            refId: clientOrderId,
+            price,
+            qty,
+            anchorPrice,
+            targetBps,
+            basisBps: this.emaBasis.get(slot.symbol) ?? null,
+            btc60sBps,
+          });
+        });
+      }
+    });
+    for (const apply of afterCommit) apply();
+  }
+
   private async executePlaceTasks(tasks: readonly PendingPlaceTask[], mode: WickMode, signal: AbortSignal, startCancelEpoch: number): Promise<void> {
+    if (mode === 'shadow' && tasks.length >= 2) {
+      this.placeShadowBatchSync(tasks, signal, startCancelEpoch);
+      return;
+    }
     if (mode !== 'live' || !this.aster.placeBatchLimit || tasks.length < 2) {
       await runBounded(tasks, mode === 'live' ? QUOTER_CONCURRENCY : 1, async task => {
         if (signal.aborted || this.cancelAllEpoch !== startCancelEpoch) return;
@@ -1875,6 +2050,14 @@ export class WickQuoter {
 
   private orderDistanceBps(orderPrice: string, refPrice: string, side: 'buy' | 'sell'): number {
     return side === 'sell' ? diffBps(orderPrice, refPrice) : diffBps(refPrice, orderPrice);
+  }
+
+  private orderDistanceBpsNum(ordPriceNum: number, refPriceNum: number, side: 'buy' | 'sell'): number {
+    if (!Number.isFinite(ordPriceNum) || !Number.isFinite(refPriceNum)) return 0;
+    if (side === 'sell') {
+      return refPriceNum <= 0 ? 0 : ((ordPriceNum - refPriceNum) / refPriceNum) * 10_000;
+    }
+    return ordPriceNum <= 0 ? 0 : ((refPriceNum - ordPriceNum) / ordPriceNum) * 10_000;
   }
 
   private canSpendRefresh(limitPerMin: number, at: number): boolean {

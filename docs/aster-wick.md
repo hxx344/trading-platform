@@ -512,6 +512,8 @@ WAL 模式、`schema_version = 1`，不改动 `executor-live.sqlite`：
 - **与方案的差异**：崩溃撤单在镜像标的之外，还并入只读账本与交易所挂单列表，避免镜像滞后漏撤；请求额度由共享内存改为工作线程独立额度（18.4，配对已停用）；`views.state()` 的新字段只加在接针状态里，没有进「服务器状态」。
 - **独立审查**：三轮独立 R3 审查（首轮高深度、二轮按完整 R3 审独立额度方案、三轮轻量增量），终审 P0、P1、P2 为 0，P3 已收口，详见 [reviews/2026-12-09-aster-wick-worker-thread.md](reviews/2026-12-09-aster-wick-worker-thread.md)。
 
+---
+
 ## 19. 影子录制存储压缩：分块列式存储、常态 1Hz 采样与插针全量（R2，回滚基线 `v0.241.0`）
 
 ### 19.1 变更前对齐（行为、影响面、失败与回滚）
@@ -543,3 +545,18 @@ WAL 模式、`schema_version = 1`，不改动 `executor-live.sqlite`：
 - **独立审查**：一路独立 R2 只读审查，P0、P1、P2 为 0；P3 中队列满时的断档位置、退订前定稿、逐笔窗口向前扩展已修，导出单次解码预算由 4 MiB 降到 1 MiB（本机单腿解码一个封存分块 1.5–1.8 ms，单页约 15 ms），详见 [reviews/2026-12-09-aster-wick-recording-compression.md](reviews/2026-12-09-aster-wick-recording-compression.md)。
 - **已知近似**：`/recording/summary` 的盘口与成交行数按分块计，跨过统计起点的分块整块计入，每腿最多多计约 5 分钟的行。
 - **尚未在线上实测**：真实服务器上的日增量、事件与选币快照的占比、旧库过期回收的耗时，须升级后看「影子实盘录制」卡片核对。
+
+---
+
+## 20. Aster 公开流低延迟直连、三路防毒化前置去重与影子模式批量事务减负（R2，回滚基线 `v0.242.0`）
+
+在不触碰实盘下单/撤单/对冲/平仓状态机与 `PRAGMA synchronous=FULL` 持久性边界的前提下，消除接针模块在高频行情与影子模式运行下的工作线程（`dedicated`）或主进程（`oil`）CPU 与同步写盘抖动：
+
+- **`AsterPublicFeed` 默认接入无压缩低延迟 WS（[aster-feed.ts](../src/aster-wick/aster-feed.ts)）**：默认 `wsFactory` 切换为 `src/live/low-latency-ws.ts` 的 `createLowLatencyWs`（无 `permessage-deflate`、`TCP_NODELAY`，代理或离线测试桩环境自动回退原生 `WebSocket`）；分片连接元数据缓存 `chunkSet: Set<string>` 以 O(1) 判断动态订阅差集，`Buffer` 载荷直转 UTF-8。
+- **`BinanceBookFeed` 三路竞速防毒化前置去重（[binance-feed.ts](../src/aster-wick/binance-feed.ts)）**：先对 `b`/`a`/`B`/`A` 做轻量非负十进制正则与 `Number(b) <= Number(a)` 有限性校验，随即对另外 2 条备份连接的重复帧（`u <= prevU` 或无 `u` 时 `eventTime < prevTick.eventTime`）在调用 `4 × decimal()` BigInt 缩放之前直接完成看门狗续期与 `dedupDropped` 丢弃；同时严格保持 `lastUpdateId.set(symbol, updateId)` 仅在 `decimal()` 与 `bid <= ask` 完整通过后写入，杜绝畸形超大 `u` 帧毒化高水位锁死后续正常行情（L100 / L223）。
+- **槽位元组索引、数值热路径与 L205 查询缓存（[quoter.ts](../src/aster-wick/quoter.ts)、[recorder.ts](../src/aster-wick/recorder.ts)、[scanner.ts](../src/aster-wick/scanner.ts)）**：
+  - `WickQuoter` 维护按币种聚合的 6 槽位元组 `slotsBySymbol`，在高频 `handleBookTick`、`handleAsterBookTicker`、`handleAsterAggTrade` 与整币撤单检查中跳过字符串拼键哈希查找与十进制字符串往返转换；`WickRecorder` 尖峰检测改用纯数值基点计算并惰性构造 `shadowStateMeta`。
+  - `readLocalBinanceL205` 按 `DatabaseSync` 实例 `WeakMap` 缓存预编译语句并有界缓存（512 条）活动 `native_spread_rules` 的币种解析结果，遇到缺 `symbol` 或损坏 JSON 的活动 Binance 规则仍严格 fail-closed 抛错停机。
+- **影子模式批量 SQLite 事务与页缓存扩容（[quoter.ts](../src/aster-wick/quoter.ts)、[store.ts](../src/aster-wick/store.ts)）**：
+  - 纯 `mode === 'shadow'` 下 `>= 2` 笔挂单或撤单合并进单次 `this.store.tx(...)` 提交后再更新内存槽位（`mode === 'live'` 实盘路径一字不改），避免影子重挂 6 槽位触发 6 次独立 autocommit `fsync` 阻塞事件循环；`aster-wick.sqlite` 页缓存由 `-256`（256 KB）提升至 `-2048`（2 MB，L202），`PRAGMA synchronous=FULL` 保持不变。
+- **审查与回滚**：详见 [reviews/2026-12-09-platform-cpu-optimization.md](reviews/2026-12-09-platform-cpu-optimization.md)。零表结构与配置变更，回滚可直接执行 `sudo bash install.sh --version v0.242.0`。

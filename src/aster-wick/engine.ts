@@ -385,7 +385,7 @@ export class WickEngine {
             tick,
             this.feed.getBook(tick.symbol),
             this.quoter.getEmaBasisMap().get(tick.symbol) ?? 0,
-            this.shadowStateMeta(tick.symbol),
+            () => this.shadowStateMeta(tick.symbol),
           );
         }
         const allowShadowFill = this.status === 'shadow' && this.mode === 'shadow' && !this.wsOutageGuarded && !this.marginGuarded;
@@ -398,7 +398,7 @@ export class WickEngine {
           trade,
           this.feed.getBook(trade.symbol),
           this.quoter.getEmaBasisMap().get(trade.symbol) ?? 0,
-          this.shadowStateMeta(trade.symbol),
+          () => this.shadowStateMeta(trade.symbol),
         );
         const allowShadowFill = !this.wsOutageGuarded && !this.marginGuarded;
         this.quoter.handleAsterAggTrade(trade, 'shadow', allowShadowFill);

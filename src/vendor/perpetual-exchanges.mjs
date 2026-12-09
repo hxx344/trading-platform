@@ -428,32 +428,60 @@ function checkProtocolError(exchangeId, message) {
   }
 }
 
+const ROW_META_KEYS = ['displayBase', 'assetClass', 'comparable', 'contractUnit', 'identitySource'];
+const SCALED_PRICE_KEYS = ['bid', 'ask', 'mark', 'equityIndex', 'last'];
+const RAW_QUOTE_KEYS = ['fundingRate', 'fundingIntervalHours', 'nextFundingAt'];
+
 function quote(row, receivedAt, sourceTime, fields, venueTime = sourceTime, unit = 'ms') {
   if (!row) return null;
-  const result = { id: row.id || `${row.exchange}:${row.symbol}`, exchange: row.exchange, symbol: row.symbol, base: row.base, quoteCurrency: row.quoteCurrency, multiplier: row.multiplier || 1, receivedAt, sourceTime: timestamp(sourceTime), transport: 'ws' };
-  if (row.base.startsWith('EQUITY:')) {
-    result.equitySourceUs = equitySourceWindow(venueTime, unit);
-    if (result.equitySourceUs) result.sourceTime = Math.floor(result.equitySourceUs[0] / 1_000);
+  const isEquity = row.base.startsWith('EQUITY:');
+  const multiplier = row.multiplier || 1;
+  let parsedSourceTime = timestamp(sourceTime);
+  let equitySourceUs;
+  if (isEquity) {
+    equitySourceUs = equitySourceWindow(venueTime, unit);
+    if (equitySourceUs) parsedSourceTime = Math.floor(equitySourceUs[0] / 1_000);
   }
-  for (const key of ['displayBase', 'assetClass', 'comparable', 'contractUnit', 'identitySource']) if (row[key] !== undefined) result[key] = row[key];
+  const result = {
+    id: row.id || `${row.exchange}:${row.symbol}`,
+    exchange: row.exchange,
+    symbol: row.symbol,
+    base: row.base,
+    quoteCurrency: row.quoteCurrency,
+    multiplier,
+    receivedAt,
+    sourceTime: parsedSourceTime,
+    transport: 'ws',
+  };
+  if (isEquity) result.equitySourceUs = equitySourceUs;
+  for (let i = 0; i < ROW_META_KEYS.length; i++) {
+    const key = ROW_META_KEYS[i];
+    if (row[key] !== undefined) result[key] = row[key];
+  }
   let hasFields = false;
-  for (const [key, raw] of Object.entries(fields)) {
-    if (raw === undefined || (key === 'equityIndex' && !row.base.startsWith('EQUITY:'))) continue;
+  for (let i = 0; i < SCALED_PRICE_KEYS.length; i++) {
+    const key = SCALED_PRICE_KEYS[i];
+    const raw = fields[key];
+    if (raw === undefined || (key === 'equityIndex' && !isEquity)) continue;
     hasFields = true;
-    if (['bid', 'ask', 'mark', 'equityIndex', 'last'].includes(key)) {
-      const value = number(raw, true);
-      result[key] = value === null ? null : value / result.multiplier;
-    } else result[key] = raw === null ? null : number(raw);
+    const value = number(raw, true);
+    result[key] = value === null ? null : multiplier === 1 ? value : value / multiplier;
   }
-  if (!hasFields) return null;
-  return result;
+  for (let i = 0; i < RAW_QUOTE_KEYS.length; i++) {
+    const key = RAW_QUOTE_KEYS[i];
+    const raw = fields[key];
+    if (raw === undefined) continue;
+    hasFields = true;
+    result[key] = raw === null ? null : number(raw);
+  }
+  return hasFields ? result : null;
 }
 
 function bybitTickerQuote(market, receivedAt, sourceTime, row, fields) {
-  return quote(market, receivedAt, sourceTime, {
-    ...fields, fundingRate: row.fundingRate, nextFundingAt: row.nextFundingTime,
-    fundingIntervalHours: number(row.fundingIntervalHour, true) ?? undefined,
-  });
+  fields.fundingRate = row.fundingRate;
+  fields.nextFundingAt = row.nextFundingTime;
+  fields.fundingIntervalHours = number(row.fundingIntervalHour, true) ?? undefined;
+  return quote(market, receivedAt, sourceTime, fields);
 }
 
 function gateTickerTime(row, envelope) {

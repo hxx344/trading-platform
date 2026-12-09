@@ -5,6 +5,7 @@
 import { performance } from 'node:perf_hooks';
 import { anySignal } from '../any-signal.mjs';
 import { cmp, decimal, isZero } from '../decimal.ts';
+import { createLowLatencyWs } from '../live/low-latency-ws.ts';
 import type { WebSocketFactory, WsLike } from './binance-feed.ts';
 import { midDecimal } from './types.ts';
 
@@ -64,6 +65,7 @@ export interface AsterPublicFeedOptions {
 
 interface SocketMeta {
   chunk: string[];
+  chunkSet: Set<string>;
   attempt: number;
   createdAtMono: number;
   openedAtMono: number | null;
@@ -111,7 +113,7 @@ export class AsterPublicFeed {
   private subMsgId = 1;
 
   constructor(options: AsterPublicFeedOptions = {}) {
-    this.wsFactory = options.wsFactory ?? (url => new WebSocket(url) as unknown as WsLike);
+    this.wsFactory = options.wsFactory ?? (url => createLowLatencyWs(url) as unknown as WsLike);
     this.now = options.now ?? Date.now;
     this.monoNow = options.monoNow ?? (() => performance.now());
     this.onBookTick = options.onBookTick;
@@ -163,6 +165,7 @@ export class AsterPublicFeed {
               sock.send(JSON.stringify({ method: 'SUBSCRIBE', params: streamsFor(added), id: this.subMsgId++ }));
             }
             meta.chunk = [...sorted];
+            meta.chunkSet = new Set(sorted);
             return;
           } catch { /* fall through to reconnectAll */ }
         }
@@ -217,7 +220,7 @@ export class AsterPublicFeed {
       if (atIdx <= 0 || streamName.slice(0, atIdx).toUpperCase() !== symbol) return false;
     }
     // Drop post-UNSUBSCRIBE in-flight frames arriving on an active WS connection (P2-4)
-    if (sourceMeta !== null && !sourceMeta.chunk.includes(symbol)) return false;
+    if (sourceMeta !== null && !sourceMeta.chunkSet.has(symbol)) return false;
 
     const receivedAt = this.now();
     const monoAt = this.monoNow();
@@ -417,6 +420,7 @@ export class AsterPublicFeed {
 
     const meta: SocketMeta = {
       chunk: [...chunk],
+      chunkSet: new Set(chunk),
       attempt,
       createdAtMono: this.monoNow(),
       openedAtMono: null,
@@ -454,7 +458,13 @@ export class AsterPublicFeed {
       let parsed: unknown;
       try {
         const rawData = (event as { data?: unknown })?.data;
-        const text = typeof rawData === 'string' ? rawData : rawData instanceof Uint8Array ? Buffer.from(rawData).toString('utf8') : String(rawData ?? '');
+        const text = typeof rawData === 'string'
+          ? rawData
+          : Buffer.isBuffer(rawData)
+            ? rawData.toString('utf8')
+            : rawData instanceof Uint8Array
+              ? Buffer.from(rawData.buffer, rawData.byteOffset, rawData.byteLength).toString('utf8')
+              : String(rawData ?? '');
         parsed = JSON.parse(text);
       } catch {
         return;

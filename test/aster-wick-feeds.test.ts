@@ -13,7 +13,9 @@ import type { LowLatencySocket, LowLatencyWsOptions } from '../src/live/low-late
 import { WickEngine, type EngineAsterApi } from '../src/aster-wick/engine.ts';
 import { WickHedger } from '../src/aster-wick/hedger.ts';
 import { WickQuoter, type QuoterFillEvent } from '../src/aster-wick/quoter.ts';
+import { readLocalBinanceL205 } from '../src/aster-wick/scanner.ts';
 import { openWickStore } from '../src/aster-wick/store.ts';
+import { DatabaseSync } from 'node:sqlite';
 import {
   DEFAULT_WICK_CONFIG,
   normalizeWickConfig,
@@ -1495,5 +1497,76 @@ test('防滞后旧帧伪装新鲜度、看门狗全静默断流、连续空断�
     assert.ok(customSockets[3]!.url.includes('dogeusdt@bookTicker') && !customSockets[3]!.url.includes('algousdt@bookTicker'));
   } finally {
     feed3.stop();
+  }
+});
+
+test('BinanceBookFeed 防毒化前置去重（L100/L223）与 readLocalBinanceL205 语句/规则缓存 fail-closed 校验', () => {
+  let clock = 1_700_000_000_000;
+  let mono = 50_000;
+  const feed = new BinanceBookFeed({
+    connections: 1,
+    now: () => clock,
+    monoNow: () => mono,
+    wsFactory: () => ({ readyState: 1, addEventListener() {}, removeEventListener() {}, close() {} }),
+  });
+  try {
+    assert.equal(feed.ingestPayload({ s: 'ETHUSDT', u: 100, b: '3000.10', B: '5.0', a: '3000.20', A: '4.0', T: clock }), true);
+
+    // 携带超大 u 的畸形数值帧与倒挂盘口帧（bid > ask）必须被拒且绝不能污染 lastUpdateId 或伪增 dedupDropped
+    assert.equal(feed.ingestPayload({ s: 'ETHUSDT', u: 999_999_999, b: 'NaN', B: '5.0', a: '3000.20', A: '4.0', T: clock + 1 }), false);
+    assert.equal(feed.ingestPayload({ s: 'ETHUSDT', u: 999_999_999, b: '-10', B: '5.0', a: '3000.20', A: '4.0', T: clock + 1 }), false);
+    assert.equal(feed.ingestPayload({ s: 'ETHUSDT', u: 999_999_999, b: '3001.00', B: '5.0', a: '3000.20', A: '4.0', T: clock + 1 }), false);
+    assert.equal(feed.health().dedupDropped, 0);
+
+    // 后续正常递增 u=101 仍被正常接纳（证明 lastUpdateId 未被超大 u 毒化）
+    clock += 10; mono += 10;
+    assert.equal(feed.ingestPayload({ s: 'ETHUSDT', u: 101, b: '3000.30', B: '5.0', a: '3000.40', A: '4.0', T: clock }), true);
+    assert.equal(feed.getBook('ETHUSDT')?.bid, '3000.3');
+
+    // 合法字段的重复帧（u <= 101）前置快速去重并计入 dedupDropped；非法字段的旧 u 帧拒绝且不计入 dedupDropped
+    assert.equal(feed.ingestPayload({ s: 'ETHUSDT', u: 101, b: '3000.30', B: '5.0', a: '3000.40', A: '4.0', T: clock }), false);
+    assert.equal(feed.ingestPayload({ s: 'ETHUSDT', u: 100, b: 'bad_num', B: '5.0', a: '3000.40', A: '4.0', T: clock }), false);
+    assert.equal(feed.health().dedupDropped, 1);
+  } finally {
+    feed.stop();
+  }
+
+  // readLocalBinanceL205：缓存预编译语句与规则解析后仍保持新规则即时可见，且缺 symbol 或损坏 JSON 严格 fail-closed 抛错
+  const db = new DatabaseSync(':memory:');
+  try {
+    db.exec(`
+      CREATE TABLE locks (resource TEXT PRIMARY KEY);
+      CREATE TABLE native_spread_rules (id TEXT PRIMARY KEY, ended INTEGER NOT NULL, json TEXT NOT NULL);
+    `);
+    db.prepare('INSERT INTO locks VALUES (?)').run('binance:10008899:SOLUSDT');
+    db.prepare('INSERT INTO native_spread_rules VALUES (?, ?, ?)').run(
+      'r1',
+      0,
+      JSON.stringify({ ticket: { symbol: 'ADA', longVenue: 'binance', shortVenue: 'bybit' } }),
+    );
+    db.prepare('INSERT INTO native_spread_rules VALUES (?, ?, ?)').run(
+      'r2',
+      0,
+      JSON.stringify({ ticket: { symbol: 'XRPUSDT', longVenue: 'okx', shortVenue: 'bybit' } }),
+    );
+    const first = readLocalBinanceL205(db, 'binance:10008899');
+    const second = readLocalBinanceL205(db, 'binance:10008899');
+    assert.deepEqual([...first.keys()].sort(), ['ADAUSDT', 'SOLUSDT']);
+    assert.deepEqual([...second.keys()].sort(), ['ADAUSDT', 'SOLUSDT']);
+
+    // 插入缺 symbol 的活动 Binance 规则 -> 必须 fail-closed 抛出异常
+    db.prepare('INSERT INTO native_spread_rules VALUES (?, ?, ?)').run(
+      'r_bad_empty',
+      0,
+      JSON.stringify({ ticket: { symbol: '  ', longVenue: 'binance', shortVenue: 'okx' } }),
+    );
+    assert.throws(() => readLocalBinanceL205(db, 'binance:10008899'), /缺少 symbol/);
+
+    // 替换为损坏 JSON -> 同样 fail-closed 抛错
+    db.prepare('UPDATE native_spread_rules SET ended = 1 WHERE id = ?').run('r_bad_empty');
+    db.prepare('INSERT INTO native_spread_rules VALUES (?, ?, ?)').run('r_bad_json', 0, '{corrupt');
+    assert.throws(() => readLocalBinanceL205(db, 'binance:10008899'));
+  } finally {
+    db.close();
   }
 });

@@ -26,7 +26,6 @@ import type {
   WickRecordingWorkerRequest,
 } from './recording-worker.ts';
 import {
-  diffBps,
   sanitizeErrorText,
   type LiveBookTick,
   type UniverseSnapshot,
@@ -465,7 +464,7 @@ export class WickShadowRecorder {
     tick: AsterBookTick,
     binanceBook: LiveBookTick | null,
     emaBasisBps: number,
-    stateMeta: WickRecordingStateMeta = {},
+    stateMeta: WickRecordingStateMeta | (() => WickRecordingStateMeta) = {},
   ): void {
     if (!this.active) return;
     try {
@@ -481,7 +480,7 @@ export class WickShadowRecorder {
     trade: AsterAggTrade,
     binanceBook: LiveBookTick | null,
     emaBasisBps: number,
-    stateMeta: WickRecordingStateMeta = {},
+    stateMeta: WickRecordingStateMeta | (() => WickRecordingStateMeta) = {},
   ): void {
     if (!this.active) return;
     try {
@@ -888,21 +887,37 @@ export class WickShadowRecorder {
     return Number.isFinite(anchor) && anchor > 0 ? anchor.toFixed(10).replace(/\.?0+$/, '') : binanceMid;
   }
 
+  private anchorNumOf(binanceMid: string, emaBasisBps: number): number {
+    const midNum = Number(binanceMid);
+    if (!Number.isFinite(midNum) || midNum <= 0) return NaN;
+    const anchor = midNum * (1 + emaBasisBps / 10_000);
+    return Number.isFinite(anchor) && anchor > 0 ? anchor : midNum;
+  }
+
+  private diffBpsNum(a: number, b: number): number {
+    if (!Number.isFinite(a) || !Number.isFinite(b) || b <= 0) return 0;
+    return ((a - b) / b) * 10_000;
+  }
+
   private detectSpikeFromBook(
     tick: AsterBookTick,
     binBook: LiveBookTick,
     emaBasisBps: number,
-    stateMeta: WickRecordingStateMeta,
+    stateMeta: WickRecordingStateMeta | (() => WickRecordingStateMeta),
     at: number,
   ): void {
+    const anchorNum = this.anchorNumOf(binBook.mid, emaBasisBps);
+    if (!Number.isFinite(anchorNum)) return;
+    const downBps = this.diffBpsNum(anchorNum, Number(tick.ask)); // positive when Aster ask dropped below anchor
+    const upBps = this.diffBpsNum(Number(tick.bid), anchorNum); // positive when Aster bid spiked above anchor
+    if (downBps < WICK_REC_SPIKE_THRESHOLD_BPS && upBps < WICK_REC_SPIKE_THRESHOLD_BPS) return;
     const anchor = this.anchorString(binBook.mid, emaBasisBps);
-    const downBps = diffBps(anchor, tick.ask); // positive when Aster ask dropped below anchor
-    const upBps = diffBps(tick.bid, anchor); // positive when Aster bid spiked above anchor
+    const meta = typeof stateMeta === 'function' ? stateMeta() : stateMeta;
     if (downBps >= WICK_REC_SPIKE_THRESHOLD_BPS) {
-      this.accumulateSpike(tick.symbol, 'down', downBps, tick.ask, anchor, emaBasisBps, 0, false, stateMeta, at);
+      this.accumulateSpike(tick.symbol, 'down', downBps, tick.ask, anchor, emaBasisBps, 0, false, meta, at);
     }
     if (upBps >= WICK_REC_SPIKE_THRESHOLD_BPS) {
-      this.accumulateSpike(tick.symbol, 'up', upBps, tick.bid, anchor, emaBasisBps, 0, false, stateMeta, at);
+      this.accumulateSpike(tick.symbol, 'up', upBps, tick.bid, anchor, emaBasisBps, 0, false, meta, at);
     }
   }
 
@@ -910,15 +925,19 @@ export class WickShadowRecorder {
     trade: AsterAggTrade,
     binBook: LiveBookTick,
     emaBasisBps: number,
-    stateMeta: WickRecordingStateMeta,
+    stateMeta: WickRecordingStateMeta | (() => WickRecordingStateMeta),
     at: number,
   ): void {
-    const anchor = this.anchorString(binBook.mid, emaBasisBps);
-    const signedBps = diffBps(trade.price, anchor);
+    const anchorNum = this.anchorNumOf(binBook.mid, emaBasisBps);
+    if (!Number.isFinite(anchorNum)) return;
+    const tradePriceNum = Number(trade.price);
+    const signedBps = this.diffBpsNum(tradePriceNum, anchorNum);
     const absBps = Math.abs(signedBps);
     if (absBps < WICK_REC_SPIKE_THRESHOLD_BPS) return;
+    const anchor = this.anchorString(binBook.mid, emaBasisBps);
+    const meta = typeof stateMeta === 'function' ? stateMeta() : stateMeta;
     const dir: 'up' | 'down' = signedBps >= 0 ? 'up' : 'down';
-    const notional = Number(trade.price) * Number(trade.qty);
+    const notional = tradePriceNum * Number(trade.qty);
     this.accumulateSpike(
       trade.symbol,
       dir,
@@ -928,7 +947,7 @@ export class WickShadowRecorder {
       emaBasisBps,
       Number.isFinite(notional) && notional > 0 ? notional : 0,
       true,
-      stateMeta,
+      meta,
       at,
     );
   }

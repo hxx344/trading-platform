@@ -5,6 +5,7 @@ import { isMainThread, parentPort, workerData } from 'node:worker_threads';
 import type { ArcusTickFeed, ArcusTickStats } from './arcus-ticks.ts';
 import type { BinanceRefPair, BinanceTickFeed, BinanceTickStats } from './binance-ticks.ts';
 import type { Connect } from './feeds.ts';
+import { createLowLatencyWs } from './low-latency-ws.ts';
 import { hostArcusFeed, hostBinanceFeed } from './recorder.ts';
 import { TICK_MAINTENANCE_MS, createTickWriter, freeBytesOf, openTickStore, validRetentionMs, type TickAck, type TickBatch, type TickStorageStatus } from './tick-store.ts';
 
@@ -35,7 +36,7 @@ if (!isMainThread && parentPort && isJob(workerData)) {
   const timer = startTickMaintenance(writer.maintain, status => reply({ type: 'storage', status }));
   let feed: BinanceTickFeed | null = null, sentStats = '', reportedAt = -Infinity;
   let arcusFeed: ArcusTickFeed | null = null, sentArcusStats = '', arcusReportedAt = -Infinity;
-  const refDeps = () => ({ connect: (url: string) => new WebSocket(url) as unknown as ReturnType<Connect>, fetchImpl: fetch, now: Date.now, monoNow: () => performance.now(), log });
+  const refDeps = () => ({ connect: (url: string) => createLowLatencyWs(url) as unknown as ReturnType<Connect>, fetchImpl: fetch, now: Date.now, monoNow: () => performance.now(), log });
   const feedTimer = setInterval(() => {
     const now = Date.now();
     if (feed) {

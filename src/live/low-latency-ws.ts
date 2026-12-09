@@ -7,6 +7,8 @@ import { lookup } from 'node:dns/promises';
 import net from 'node:net';
 import tls from 'node:tls';
 
+export type LowLatencyWsEventType = 'open' | 'message' | 'error' | 'close';
+
 export interface SocketLike {
   readyState: number;
   onopen: ((event: unknown) => void) | null;
@@ -21,15 +23,72 @@ export interface LowLatencySocket extends SocketLike {
   readonly lowLatency?: boolean;
 }
 
+export interface LowLatencyEventSocket extends LowLatencySocket {
+  binaryType: string;
+  addEventListener(
+    type: 'open' | 'error' | 'close',
+    listener: (event: { message?: string }) => void,
+    options?: boolean | { once?: boolean },
+  ): void;
+  addEventListener(
+    type: 'message',
+    listener: (event: { data: unknown }) => void,
+    options?: boolean | { once?: boolean },
+  ): void;
+  addEventListener(
+    type: LowLatencyWsEventType,
+    listener: (event: { data?: unknown; message?: string }) => void,
+    options?: boolean | { once?: boolean },
+  ): void;
+  removeEventListener(
+    type: LowLatencyWsEventType,
+    listener:
+      | ((event: { data?: unknown; message?: string }) => void)
+      | ((event: { data: unknown }) => void)
+      | ((event: { message?: string }) => void)
+      | (() => void),
+  ): void;
+}
+
 export interface LowLatencyWsOptions {
   ip?: string;
+  headers?: Readonly<Record<string, string>>;
   noDelay?: boolean;
   keepAliveMs?: number;
   connectTimeoutMs?: number;
   env?: NodeJS.ProcessEnv;
-  fallback?: (url: string) => SocketLike;
+  fallback?: (url: string, headers?: Readonly<Record<string, string>>) => SocketLike;
   /** 仅用于测试自定义 CA 信任根（始终保持 rejectUnauthorized: true）。 */
   ca?: string | Buffer | readonly (string | Buffer)[];
+}
+
+const HTTP_HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+const RESERVED_WS_HEADERS = new Set([
+  'host',
+  'upgrade',
+  'connection',
+  'sec-websocket-key',
+  'sec-websocket-version',
+  'sec-websocket-extensions',
+]);
+
+function buildExtraHeaderLines(headers?: Readonly<Record<string, string>>): string[] {
+  if (!headers) return [];
+  const lines: string[] = [];
+  for (const [rawName, rawVal] of Object.entries(headers)) {
+    const name = rawName.trim();
+    if (!name || !HTTP_HEADER_NAME_RE.test(name)) {
+      throw new Error(`非法 WebSocket 握手请求头名称: ${rawName.slice(0, 40)}`);
+    }
+    if (RESERVED_WS_HEADERS.has(name.toLowerCase())) {
+      throw new Error(`禁止覆盖 WebSocket 保留握手头: ${name}`);
+    }
+    if (typeof rawVal !== 'string' || /[\r\n\0]/.test(rawVal)) {
+      throw new Error(`非法 WebSocket 握手请求头值: ${name}`);
+    }
+    lines.push(`${name}: ${rawVal}`);
+  }
+  return lines;
 }
 
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
@@ -149,10 +208,21 @@ function buildClientFrame(opcode: number, payload: Buffer): Buffer {
   return frame;
 }
 
+function isCustomGlobalWebSocket(): boolean {
+  const ws = globalThis.WebSocket;
+  return typeof ws === 'function' && (ws.name !== 'WebSocket' || Object.getPrototypeOf(ws) !== EventTarget);
+}
+
 export function createLowLatencyWs(url: string, options?: LowLatencyWsOptions): LowLatencySocket {
   const fallbackConnect = (targetUrl: string): LowLatencySocket => {
-    const fb = options?.fallback ?? (u => new WebSocket(u) as unknown as SocketLike);
-    return fb(targetUrl);
+    const fb = options?.fallback ?? ((u: string, hdrs?: Readonly<Record<string, string>>) => {
+      const WsCtor = WebSocket as unknown as new (
+        target: string,
+        init?: { headers?: Readonly<Record<string, string>> },
+      ) => LowLatencySocket;
+      return hdrs && Object.keys(hdrs).length > 0 ? new WsCtor(u, { headers: hdrs }) : new WsCtor(u);
+    });
+    return fb(targetUrl, options?.headers) as LowLatencySocket;
   };
 
   let parsed: URL;
@@ -163,7 +233,7 @@ export function createLowLatencyWs(url: string, options?: LowLatencyWsOptions): 
   }
 
   const proto = parsed.protocol.toLowerCase();
-  if ((proto !== 'wss:' && proto !== 'ws:') || envHasProxyFor(parsed, options?.env)) {
+  if ((proto !== 'wss:' && proto !== 'ws:') || envHasProxyFor(parsed, options?.env) || (!options?.fallback && isCustomGlobalWebSocket())) {
     return fallbackConnect(url);
   }
 
@@ -200,15 +270,88 @@ export function createLowLatencyWs(url: string, options?: LowLatencyWsOptions): 
     if (closeDrainTimer) { clearTimeout(closeDrainTimer); closeDrainTimer = null; }
   };
 
-  const wrapper: LowLatencySocket = {
+  type ListenerEntry = {
+    fn: (event: { data?: unknown; message?: string }) => void;
+    once: boolean;
+  };
+  const listeners: Record<LowLatencyWsEventType, ListenerEntry[]> = {
+    open: [],
+    message: [],
+    error: [],
+    close: [],
+  };
+
+  const dispatchListeners = (
+    type: LowLatencyWsEventType,
+    event: { data?: unknown; message?: string },
+    rethrowFirst = false,
+  ): void => {
+    const list = listeners[type];
+    if (list.length === 0) return;
+    const snapshot = list.slice();
+    for (const entry of snapshot) {
+      if (entry.once) {
+        const idx = list.indexOf(entry);
+        if (idx >= 0) list.splice(idx, 1);
+      }
+      if (rethrowFirst) {
+        entry.fn(event);
+      } else {
+        try { entry.fn(event); } catch { /* 隔离回调异常 */ }
+      }
+    }
+  };
+
+  let extraHeaderLines: string[] = [];
+  let headerValidationError: Error | null = null;
+  try {
+    extraHeaderLines = buildExtraHeaderLines(options?.headers);
+  } catch (err) {
+    headerValidationError = err instanceof Error ? err : new Error(String(err));
+  }
+
+  let binaryType = 'arraybuffer';
+  let stream: net.Socket | tls.TLSSocket | null = null;
+
+  const wrapper: LowLatencyEventSocket = {
     lowLatency: true,
     get readyState() { return state; },
+    get binaryType() { return binaryType; },
+    set binaryType(val: string) { binaryType = String(val); },
     onopen: null,
     onmessage: null,
     onclose: null,
     onerror: null,
+    addEventListener(
+      type: LowLatencyWsEventType,
+      listener:
+        | ((event: { data?: unknown; message?: string }) => void)
+        | ((event: { data: unknown }) => void)
+        | ((event: { message?: string }) => void),
+      listenerOptions?: boolean | { once?: boolean },
+    ) {
+      if (typeof listener !== 'function' || !(type in listeners)) return;
+      const once = typeof listenerOptions === 'object' && listenerOptions !== null ? Boolean(listenerOptions.once) : false;
+      const list = listeners[type];
+      const fn = listener as (event: { data?: unknown; message?: string }) => void;
+      if (!list.some(item => item.fn === fn)) list.push({ fn, once });
+    },
+    removeEventListener(
+      type: LowLatencyWsEventType,
+      listener:
+        | ((event: { data?: unknown; message?: string }) => void)
+        | ((event: { data: unknown }) => void)
+        | ((event: { message?: string }) => void)
+        | (() => void),
+    ) {
+      if (!(type in listeners)) return;
+      const list = listeners[type];
+      const fn = listener as (event: { data?: unknown; message?: string }) => void;
+      const idx = list.findIndex(item => item.fn === fn);
+      if (idx >= 0) list.splice(idx, 1);
+    },
     send(data: string) {
-      if (state !== 1 || closedByCaller || stream.destroyed || !stream.writable) {
+      if (state !== 1 || closedByCaller || !stream || stream.destroyed || !stream.writable) {
         throw new Error('WebSocket 未处于已连接状态');
       }
       const payload = Buffer.from(String(data), 'utf8');
@@ -221,15 +364,16 @@ export function createLowLatencyWs(url: string, options?: LowLatencyWsOptions): 
       if (state === 0) {
         state = 2;
         destroyAll();
+        if (!stream) emitCloseOnce();
         return;
       }
       if (state === 1) {
         state = 2;
         try {
-          if (!stream.destroyed && stream.writable) {
+          if (stream && !stream.destroyed && stream.writable) {
             stream.write(buildClientFrame(0x8, Buffer.alloc(0)));
+            stream.end();
           }
-          stream.end();
         } catch {
           destroyAll();
           return;
@@ -242,7 +386,54 @@ export function createLowLatencyWs(url: string, options?: LowLatencyWsOptions): 
     },
   };
 
-  const stream: net.Socket | tls.TLSSocket = isTls
+  function destroyAll(): void {
+    clearTimers();
+    if (stream && !stream.destroyed) stream.destroy();
+  }
+
+  function emitErrorOnce(err: unknown): void {
+    if (closedByCaller || errorEmitted || state >= 2) return;
+    errorEmitted = true;
+    const message = err instanceof Error ? err.message : String(err);
+    const ev = { message };
+    try { wrapper.onerror?.(ev); } catch { /* 隔离回调异常 */ }
+    dispatchListeners('error', ev);
+  }
+
+  function failAndClose(err: unknown): void {
+    emitErrorOnce(err);
+    if (state < 2) state = 2;
+    destroyAll();
+    if (!stream) emitCloseOnce();
+  }
+
+  function emitCloseOnce(): void {
+    if (closeEmitted) return;
+    closeEmitted = true;
+    clearTimers();
+    handshakeBuf = Buffer.alloc(0);
+    rxBuf = Buffer.alloc(0);
+    fragOpcode = null;
+    fragChunks = [];
+    fragBytes = 0;
+    state = 3;
+    const ev = {};
+    try { wrapper.onclose?.(ev); } catch { /* 隔离回调异常 */ }
+    dispatchListeners('close', ev);
+    listeners.open.length = 0;
+    listeners.message.length = 0;
+    listeners.error.length = 0;
+    listeners.close.length = 0;
+  }
+
+  if (headerValidationError) {
+    queueMicrotask(() => {
+      if (!closedByCaller && state === 0) failAndClose(headerValidationError);
+    });
+    return wrapper;
+  }
+
+  stream = isTls
     ? tls.connect({
         host: targetHost,
         port,
@@ -256,44 +447,13 @@ export function createLowLatencyWs(url: string, options?: LowLatencyWsOptions): 
     : net.connect({
         host: targetHost,
         port,
-        autoSelectFamily: false,
+        ...(net.isIP(targetHost) ? { autoSelectFamily: false } : {}),
       });
   stream.setNoDelay(noDelay);
   if (keepAliveMs > 0) stream.setKeepAlive(true, keepAliveMs);
 
-  function destroyAll(): void {
-    clearTimers();
-    if (!stream.destroyed) stream.destroy();
-  }
-
-  function emitErrorOnce(err: unknown): void {
-    if (closedByCaller || errorEmitted || state >= 2) return;
-    errorEmitted = true;
-    const message = err instanceof Error ? err.message : String(err);
-    try { wrapper.onerror?.({ message }); } catch { /* 隔离回调异常 */ }
-  }
-
-  function failAndClose(err: unknown): void {
-    emitErrorOnce(err);
-    if (state < 2) state = 2;
-    destroyAll();
-  }
-
-  function emitCloseOnce(): void {
-    if (closeEmitted) return;
-    closeEmitted = true;
-    clearTimers();
-    handshakeBuf = Buffer.alloc(0);
-    rxBuf = Buffer.alloc(0);
-    fragOpcode = null;
-    fragChunks = [];
-    fragBytes = 0;
-    state = 3;
-    try { wrapper.onclose?.({}); } catch { /* 隔离回调异常 */ }
-  }
-
   function sendUpgradeRequest(): void {
-    if (handshakeSent || closedByCaller || state !== 0) return;
+    if (handshakeSent || closedByCaller || state !== 0 || !stream) return;
     handshakeSent = true;
     const reqPath = `${parsed.pathname || '/'}${parsed.search}`;
     const req = [
@@ -303,6 +463,7 @@ export function createLowLatencyWs(url: string, options?: LowLatencyWsOptions): 
       'Connection: Upgrade',
       `Sec-WebSocket-Key: ${wsKey}`,
       'Sec-WebSocket-Version: 13',
+      ...extraHeaderLines,
       '',
       '',
     ].join('\r\n');
@@ -314,7 +475,7 @@ export function createLowLatencyWs(url: string, options?: LowLatencyWsOptions): 
   }
 
   function writeControlFrame(opcode: number, payload: Buffer): void {
-    if (stream.destroyed || !stream.writable) return;
+    if (!stream || stream.destroyed || !stream.writable) return;
     try {
       stream.write(buildClientFrame(opcode, payload));
     } catch {
@@ -383,7 +544,7 @@ export function createLowLatencyWs(url: string, options?: LowLatencyWsOptions): 
         state = 2;
         const closePayload = payload.length >= 2 ? Buffer.from(payload.subarray(0, 2)) : Buffer.alloc(0);
         writeControlFrame(0x8, closePayload);
-        try { stream.end(); } catch { /* ignore */ }
+        try { stream?.end(); } catch { /* ignore */ }
         if (!closeDrainTimer) {
           closeDrainTimer = setTimeout(() => { destroyAll(); }, CLOSE_DRAIN_MS);
           closeDrainTimer.unref?.();
@@ -397,8 +558,11 @@ export function createLowLatencyWs(url: string, options?: LowLatencyWsOptions): 
           return;
         }
         if (fin) {
-          if (opcode === 0x1 && !closedByCaller && state === 1) {
-            try { wrapper.onmessage?.({ data: payload.toString('utf8') }); } catch { /* 隔离回调异常 */ }
+          if (!closedByCaller && state === 1) {
+            const data: unknown = opcode === 0x1 ? payload.toString('utf8') : Buffer.from(payload);
+            const ev = { data };
+            try { wrapper.onmessage?.(ev); } catch { /* 隔离回调异常 */ }
+            dispatchListeners('message', ev);
           }
         } else {
           fragOpcode = opcode;
@@ -425,8 +589,11 @@ export function createLowLatencyWs(url: string, options?: LowLatencyWsOptions): 
           fragOpcode = null;
           fragChunks = [];
           fragBytes = 0;
-          if (kind === 0x1 && !closedByCaller && state === 1) {
-            try { wrapper.onmessage?.({ data: full.toString('utf8') }); } catch { /* 隔离回调异常 */ }
+          if (!closedByCaller && state === 1) {
+            const data: unknown = kind === 0x1 ? full.toString('utf8') : full;
+            const ev = { data };
+            try { wrapper.onmessage?.(ev); } catch { /* 隔离回调异常 */ }
+            dispatchListeners('message', ev);
           }
         }
         continue;
@@ -486,7 +653,9 @@ export function createLowLatencyWs(url: string, options?: LowLatencyWsOptions): 
       if (connectTimer) { clearTimeout(connectTimer); connectTimer = null; }
       state = 1;
       try {
-        wrapper.onopen?.({});
+        const ev = {};
+        wrapper.onopen?.(ev);
+        dispatchListeners('open', ev, true);
       } catch (err) {
         failAndClose(err);
         return;
@@ -534,3 +703,12 @@ export function createLowLatencyWs(url: string, options?: LowLatencyWsOptions): 
 
   return wrapper;
 }
+
+/** 兼容 `new WebSocket(url, { headers })` 构造签名的低延迟无压缩客户端适配器。 */
+export const LowLatencyWebSocket = function LowLatencyWebSocketCtor(
+  this: unknown,
+  url: string,
+  init?: { headers?: Readonly<Record<string, string>> },
+): LowLatencyEventSocket {
+  return createLowLatencyWs(url, init?.headers ? { headers: init.headers } : undefined) as LowLatencyEventSocket;
+} as unknown as new (url: string, options?: { headers?: Record<string, string> }) => LowLatencyEventSocket;

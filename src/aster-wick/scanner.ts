@@ -561,6 +561,37 @@ export interface LocalL205Db {
   };
 }
 
+interface CachedL205Stmts {
+  locks: ReturnType<LocalL205Db['prepare']>;
+  hasNative: ReturnType<LocalL205Db['prepare']>;
+  nativeTableKnownTrue?: boolean;
+  rules?: ReturnType<LocalL205Db['prepare']>;
+}
+
+const l205StmtCache = new WeakMap<LocalL205Db, CachedL205Stmts>();
+const L205_RULE_CACHE_MAX = 512;
+const l205RuleSymbolCache = new Map<string, string | null>();
+
+function getL205Stmts(db: LocalL205Db): CachedL205Stmts {
+  let stmts = l205StmtCache.get(db);
+  if (!stmts) {
+    stmts = {
+      locks: db.prepare('SELECT resource FROM locks'),
+      hasNative: db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='native_spread_rules'"),
+    };
+    l205StmtCache.set(db, stmts);
+  }
+  return stmts;
+}
+
+function cacheL205RuleSymbol(json: string, value: string | null): void {
+  if (!l205RuleSymbolCache.has(json) && l205RuleSymbolCache.size >= L205_RULE_CACHE_MAX) {
+    const oldest = l205RuleSymbolCache.keys().next().value;
+    if (oldest !== undefined) l205RuleSymbolCache.delete(oldest);
+  }
+  l205RuleSymbolCache.set(json, value);
+}
+
 /**
  * Synchronously reads local executor SQLite L205 exclusions (contract `locks` + active Binance `native_spread_rules`).
  * Intentionally fail-closed: any DB error or malformed rule row throws so callers halt quoting rather than running blind.
@@ -568,7 +599,8 @@ export interface LocalL205Db {
 export function readLocalBinanceL205(db: LocalL205Db, binanceAccountKey: string): Map<string, string> {
   const blocked = new Map<string, string>();
   const prefix = `${binanceAccountKey}:`;
-  const lockRows = db.prepare('SELECT resource FROM locks').all() as { resource: string }[];
+  const stmts = getL205Stmts(db);
+  const lockRows = stmts.locks.all() as { resource: string }[];
   for (const row of lockRows) {
     if (typeof row.resource !== 'string') continue;
     if (row.resource.startsWith(prefix) || row.resource.startsWith('binance:')) {
@@ -579,12 +611,19 @@ export function readLocalBinanceL205(db: LocalL205Db, binanceAccountKey: string)
       }
     }
   }
-  const hasNativeTable = Boolean(
-    db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='native_spread_rules'").get(),
-  );
+  const hasNativeTable = stmts.nativeTableKnownTrue || Boolean(stmts.hasNative.get());
   if (hasNativeTable) {
-    const ruleRows = db.prepare('SELECT json FROM native_spread_rules WHERE ended = 0').all() as { json: string }[];
+    stmts.nativeTableKnownTrue = true;
+    stmts.rules ??= db.prepare('SELECT json FROM native_spread_rules WHERE ended = 0');
+    const ruleRows = stmts.rules.all() as { json: string }[];
     for (const row of ruleRows) {
+      if (l205RuleSymbolCache.has(row.json)) {
+        const cachedSym = l205RuleSymbolCache.get(row.json)!;
+        if (cachedSym !== null) {
+          blocked.set(cachedSym, '原生跨所套利规则占用（同 Binance 账户 L205 隔离）');
+        }
+        continue;
+      }
       const parsed = JSON.parse(row.json) as {
         ticket?: { symbol?: string; longVenue?: string; shortVenue?: string };
         pair?: { symbol?: string; longVenue?: string; shortVenue?: string };
@@ -594,12 +633,16 @@ export function readLocalBinanceL205(db: LocalL205Db, binanceAccountKey: string)
       const involvesBinance = source
         ? (source.longVenue === 'binance' || source.shortVenue === 'binance')
         : true;
-      if (!involvesBinance) continue;
+      if (!involvesBinance) {
+        cacheL205RuleSymbol(row.json, null);
+        continue;
+      }
       const rawSym = (source?.symbol ?? parsed.symbol ?? '').trim().toUpperCase();
       if (!rawSym) {
         throw new Error('native_spread_rules 存在缺少 symbol 的活动规则，按 L205 fail-closed 拒绝放行');
       }
       const normalized = rawSym.endsWith('USDT') ? rawSym : `${rawSym}USDT`;
+      cacheL205RuleSymbol(row.json, normalized);
       blocked.set(normalized, '原生跨所套利规则占用（同 Binance 账户 L205 隔离）');
     }
   }

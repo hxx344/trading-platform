@@ -41,12 +41,24 @@ export function perpetualPriceIdentity(market) {
 
 export const PERPETUAL_STALE_MS = 30_000;
 export const MAX_FUTURE_MS = 5_000;
+const VALID_QUOTES = new Set(['USD', 'USDT', 'USDC', 'USD1', 'USDG']);
 const fields = ['bid', 'ask', 'mark', 'equityIndex', 'last', 'fundingRate', 'fundingIntervalHours', 'nextFundingAt'];
 const priceFields = new Set(['bid', 'ask', 'mark', 'equityIndex', 'last']);
 const feeFields = ['takerFeeRate', 'takerFeeAt', 'takerFeeSource'];
 const identityFields = ['assetClass', 'identitySource', 'identityVerified'];
 const catalogFields = new Set(['delisting', 'delistingAt', ...feeFields, ...identityFields]);
 const equityFields = new Set(['bid', 'ask', 'mark', 'equityIndex']);
+const FIELD_SPECS = fields.map(field => {
+  const isPrice = priceFields.has(field);
+  return {
+    field,
+    isPrice,
+    isEquityField: equityFields.has(field),
+    isBybitFunding: field === 'fundingRate' || field === 'fundingIntervalHours',
+    stamp: isPrice ? `${field}At` : field === 'fundingRate' ? 'fundingAt' : `${field}UpdatedAt`,
+  };
+});
+const OPTIONAL_STRING_META_FIELDS = ['displayBase', 'contractUnit', 'collateralCurrency'];
 const streamValueFields = [...fields, 'base', 'quoteCurrency', 'multiplier', 'displayBase', 'contractUnit', 'collateralCurrency', 'historyIdentity', 'comparable', 'transport', ...catalogFields];
 const streamTimeFields = ['bidAt', 'askAt', 'bidAskAt', 'markAt', 'equityIndexAt', 'lastAt', 'fundingAt', 'fundingIntervalHoursUpdatedAt', 'nextFundingAtUpdatedAt', 'receivedAt', 'sourceTime'];
 const equityUnitTimes = ['bidAt', 'askAt', 'bidAskAt', 'markAt', 'equityIndexAt'];
@@ -166,6 +178,51 @@ export function createPerpetualDelta(snapshot, previous, freshnessMs = 5_000) {
   return { ...metadata, type: 'delta', updates, removed };
 }
 
+/** Lossless IPC quote diff: preserves every defined field and timestamp change with 0ms drift (L049). */
+export function diffIpcPerpetualQuote(prev, next) {
+  if (!prev) {
+    const full = {};
+    for (const k in next) {
+      const v = next[k];
+      if (v !== undefined) full[k] = v;
+    }
+    return { set: full, unset: null, hasChanges: true };
+  }
+  if (prev === next) return { set: null, unset: null, hasChanges: false };
+  let set = null;
+  let unset = null;
+  for (const k in next) {
+    const nv = next[k];
+    if (nv === undefined) continue;
+    const pv = prev[k];
+    const same = k === 'equityEvidence' ? pv !== undefined && sameEquityEvidence(pv, nv) : Object.is(pv, nv);
+    if (!same) {
+      if (set === null) set = {};
+      set[k] = nv;
+    }
+  }
+  for (const k in prev) {
+    if (prev[k] !== undefined && next[k] === undefined) {
+      if (unset === null) unset = [];
+      unset.push(k);
+    }
+  }
+  return { set, unset, hasChanges: set !== null || unset !== null };
+}
+
+/** Reconstruct a full PerpetualQuote from the previous hydrated quote and a lossless IPC patch. */
+export function applyIpcPerpetualQuote(prev, set, unset) {
+  if (!prev) {
+    const out = set ? { ...set } : {};
+    if (unset) for (let i = 0; i < unset.length; i++) delete out[unset[i]];
+    return out;
+  }
+  if (!set && (!unset || unset.length === 0)) return prev;
+  const out = set ? { ...prev, ...set } : { ...prev };
+  if (unset) for (let i = 0; i < unset.length; i++) delete out[unset[i]];
+  return out;
+}
+
 function emptyQuote(update, multiplier, now, sourceTime) {
   return {
     exchange: update.exchange, symbol: update.symbol, base: update.base, quoteCurrency: update.quoteCurrency,
@@ -190,7 +247,7 @@ export function carryBybitFunding(published, pending) {
   };
 }
 
-function mergeBybitFunding(quote, update, catalogHours, source, time, stamp) {
+function mergeBybitFunding(quote, ensureWritable, update, catalogHours, source, time, stamp) {
   const previous = quote[fundingSources];
   const hours = update.fundingIntervalHours, rate = update.fundingRate;
   const tickerTime = previous?.bybitTickerIntervalAt;
@@ -209,29 +266,30 @@ function mergeBybitFunding(quote, update, catalogHours, source, time, stamp) {
   const restoresRate = confirmsRate && quote.fundingRate === null;
   if (!takesTicker && !takesRate && !restoresRate) return false;
 
-  const evidence = quote[fundingSources] = { ...previous };
+  const target = ensureWritable();
+  const evidence = target[fundingSources] = { ...previous };
   if (takesTicker) {
-    if (quote.fundingIntervalHours !== hours && !takesRate && !confirmsRate) quote.fundingRate = null;
-    quote.fundingIntervalHours = hours;
-    quote.fundingIntervalHoursUpdatedAt = stamp;
+    if (target.fundingIntervalHours !== hours && !takesRate && !confirmsRate) target.fundingRate = null;
+    target.fundingIntervalHours = hours;
+    target.fundingIntervalHoursUpdatedAt = stamp;
     evidence.bybitTickerIntervalAt = time;
   } else if (tickerTime === undefined && takesRate && rate !== null && Number.isFinite(catalogHours)
-    && catalogHours > 0 && quote.fundingIntervalHours !== catalogHours) {
-    quote.fundingIntervalHours = catalogHours;
-    quote.fundingIntervalHoursUpdatedAt = stamp;
+    && catalogHours > 0 && target.fundingIntervalHours !== catalogHours) {
+    target.fundingIntervalHours = catalogHours;
+    target.fundingIntervalHoursUpdatedAt = stamp;
   }
   if (takesRate) {
-    quote.fundingAt = stamp;
+    target.fundingAt = stamp;
     evidence.fundingRate = source;
     evidence.bybitRate = rate;
   }
-  if (takesRate || restoresRate) quote.fundingRate = rate;
+  if (takesRate || restoresRate) target.fundingRate = rate;
   return true;
 }
 
 /** Merge sparse ticker messages without letting funding updates refresh old prices. */
 export function mergePerpetualQuote(previous, update, now = Date.now(), catalogHours) {
-  if (!update || typeof update.exchange !== 'string' || typeof update.symbol !== 'string' || typeof update.base !== 'string' || !['USD', 'USDT', 'USDC', 'USD1', 'USDG'].includes(update.quoteCurrency)) return previous;
+  if (!update || typeof update.exchange !== 'string' || typeof update.symbol !== 'string' || typeof update.base !== 'string' || !VALID_QUOTES.has(update.quoteCurrency)) return previous;
   const sourceTime = Number.isFinite(update.sourceTime) ? update.sourceTime : null;
   if (sourceTime !== null && sourceTime > now + MAX_FUTURE_MS) return previous;
   const time = sourceTime === null ? now : Math.min(now, sourceTime);
@@ -240,25 +298,33 @@ export function mergePerpetualQuote(previous, update, now = Date.now(), catalogH
   const fundingStamp = Math.min(now, fundingTime);
   const multiplier = Number.isFinite(update.multiplier) && update.multiplier > 0 ? update.multiplier : 1;
   const identityChanged = previous && (previous.base !== update.base || previous.quoteCurrency !== update.quoteCurrency || (previous.multiplier ?? 1) !== multiplier || (typeof update.contractUnit === 'string' && previous.contractUnit !== update.contractUnit));
-  const next = previous && !identityChanged ? { ...previous } : emptyQuote(update, multiplier, now, sourceTime);
+  const baseQuote = previous && !identityChanged ? previous : null;
+  let next = baseQuote ?? emptyQuote(update, multiplier, now, sourceTime);
+  const ensureWritable = () => {
+    if (next === baseQuote) next = { ...baseQuote };
+    return next;
+  };
   const bybit = update.exchange === 'bybit', previousFunding = next[fundingSources];
-  let changed = bybit && mergeBybitFunding(next, update, catalogHours, fundingSource, fundingTime, fundingStamp), rateUpdated = false;
+  let changed = bybit && mergeBybitFunding(next, ensureWritable, update, catalogHours, fundingSource, fundingTime, fundingStamp), rateUpdated = false;
   const equity = ranksAsEquity(update);
   const raw = update.equitySourceUs;
   const range = equity && Array.isArray(raw) && raw.length === 2 && raw[0] > 0 && raw[1] >= raw[0] && raw.every(Number.isSafeInteger)
     && Math.floor(raw[0] / 1_000) === sourceTime ? raw : null;
   const previousEvidence = next.equityEvidence, row = (previousEvidence?.sequence ?? 0) + 1;
   function record(field, evidence) {
-    if (next.equityEvidence === previousEvidence) next.equityEvidence = { ...previousEvidence, sequence: row };
-    next.equityEvidence[field] = evidence;
+    const target = ensureWritable();
+    if (target.equityEvidence === previousEvidence) target.equityEvidence = { ...previousEvidence, sequence: row };
+    target.equityEvidence[field] = evidence;
     changed = true;
   }
-  for (const field of fields) {
+  for (let i = 0; i < FIELD_SPECS.length; i++) {
+    const spec = FIELD_SPECS[i];
+    const field = spec.field;
     if (!Object.hasOwn(update, field)) continue;
-    if (bybit && (field === 'fundingRate' || field === 'fundingIntervalHours')) continue;
-    const value = update[field], price = priceFields.has(field);
+    if (bybit && spec.isBybitFunding) continue;
+    const value = update[field], price = spec.isPrice;
     if (value !== null && (!Number.isFinite(value) || (price && value <= 0) || (field === 'fundingIntervalHours' && value <= 0))) continue;
-    const stamp = price ? `${field}At` : field === 'fundingRate' ? 'fundingAt' : `${field}UpdatedAt`;
+    const stamp = spec.stamp;
     if (!price) {
       if (fundingTime < (previousFunding?.[field] ?? next[stamp] ?? -Infinity)) continue;
       if (field === 'fundingRate') {
@@ -269,9 +335,10 @@ export function mergePerpetualQuote(previous, update, now = Date.now(), catalogH
           continue;
         }
       }
-      if (next[fundingSources] === previousFunding) next[fundingSources] = { ...previousFunding };
-      next[fundingSources][field] = fundingSource;
-    } else if (equity && equityFields.has(field)) {
+      const target = ensureWritable();
+      if (target[fundingSources] === previousFunding) target[fundingSources] = { ...previousFunding };
+      target[fundingSources][field] = fundingSource;
+    } else if (equity && spec.isEquityField) {
       const old = previousEvidence?.[field];
       if (range && old && range[1] < old.fromUs) continue;
       if (range && old && range[0] <= old.throughUs) {
@@ -289,18 +356,23 @@ export function mergePerpetualQuote(previous, update, now = Date.now(), catalogH
       record(field, { fromUs: range?.[0] ?? old?.fromUs ?? 0, throughUs: range?.[1] ?? old?.throughUs ?? 0, confirmedFromUs: range?.[0] ?? 0,
         row: range ? row : 0, ambiguous: !range && (old?.ambiguous ?? false) });
     } else if (Number.isFinite(next[stamp]) && time < next[stamp]) continue;
-    if (field === 'fundingIntervalHours' && next[field] !== null && value !== next[field] && !rateUpdated) next.fundingRate = null;
-    next[field] = value; next[stamp] = price ? time : fundingStamp; changed = true;
+    const target = ensureWritable();
+    if (field === 'fundingIntervalHours' && target[field] !== null && value !== target[field] && !rateUpdated) target.fundingRate = null;
+    target[field] = value; target[stamp] = price ? time : fundingStamp; changed = true;
     if (field === 'fundingRate') rateUpdated = true;
   }
   if (!changed) return previous;
-  for (const field of ['displayBase', 'contractUnit', 'collateralCurrency']) if (typeof update[field] === 'string') next[field] = update[field];
-  if (typeof update.comparable === 'boolean') next.comparable = update.comparable;
-  next.bidAskAt = Number.isFinite(next.bidAt) && Number.isFinite(next.askAt) ? Math.min(next.bidAt, next.askAt) : undefined;
-  next.receivedAt = now;
-  next.sourceTime = sourceTime;
-  next.transport = update.transport === 'rest' ? 'rest' : 'ws';
-  return next;
+  const out = ensureWritable();
+  for (let i = 0; i < OPTIONAL_STRING_META_FIELDS.length; i++) {
+    const field = OPTIONAL_STRING_META_FIELDS[i];
+    if (typeof update[field] === 'string') out[field] = update[field];
+  }
+  if (typeof update.comparable === 'boolean') out.comparable = update.comparable;
+  out.bidAskAt = Number.isFinite(out.bidAt) && Number.isFinite(out.askAt) ? Math.min(out.bidAt, out.askAt) : undefined;
+  out.receivedAt = now;
+  out.sourceTime = sourceTime;
+  out.transport = update.transport === 'rest' ? 'rest' : 'ws';
+  return out;
 }
 
 export function withMarketMetadata(quote, market) {

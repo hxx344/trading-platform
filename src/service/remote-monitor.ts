@@ -12,7 +12,7 @@ import type { Exchange, ExchangeQuote, SpreadMarket } from '../vendor/exchange-c
 import type { ReadFundingLeg } from '../monitor/funding-archive.ts';
 import { variationalRequestError, type VariationalPublicFunding } from '../vendor/variational-market.mjs';
 import { createPerpetualEstimates } from '../vendor/perpetual-estimates.mjs';
-import { perpetualPriceIdentity, type PerpetualQuote } from '../vendor/perpetual-stream.mjs';
+import { applyIpcPerpetualQuote, perpetualPriceIdentity, type IpcPerpetualQuotePatchTuple, type PerpetualQuote } from '../vendor/perpetual-stream.mjs';
 import { confirmedListing } from '../vendor/perpetual-price-history.ts';
 import type { PerpetualExecutionService } from '../vendor/perpetual-depth.mjs';
 import type { FundamentalsClient } from '../vendor/perpetual-fundamentals.mjs';
@@ -103,10 +103,117 @@ export function createRemoteMonitor(client: MarketClient, clock: () => number = 
   const assets = new Map<string, FundamentalRow>();
   const perpetual: RemotePerpetual = {
     epoch: () => client.epoch(),
-    subscribe: (receive, down) => client.stream('monitor.perpetual.quotes', null, {
-      data: value => receive(value as FeedEvent),
-      down() { cached.clear(); down(); },
-    }),
+    subscribe(receive, down) {
+      const life = new AbortController();
+      let stopInner: (() => void) | null = null;
+      let bootstrapWatch: ReturnType<typeof setInterval> | null = null;
+      let connecting = false;
+      const hydratedQuotes = new Map<string, PerpetualQuote>();
+
+      const clearWatch = () => {
+        if (bootstrapWatch) { clearInterval(bootstrapWatch); bootstrapWatch = null; }
+      };
+      const clearInner = () => {
+        clearWatch();
+        const prev = stopInner;
+        stopInner = null;
+        prev?.();
+      };
+
+      const waitRetry = (): Promise<void> => new Promise(resolve => {
+        if (life.signal.aborted) { resolve(); return; }
+        const timer = setTimeout(() => { life.signal.removeEventListener('abort', onAbort); resolve(); }, 200);
+        timer.unref?.();
+        const onAbort = () => { clearTimeout(timer); resolve(); };
+        life.signal.addEventListener('abort', onAbort, { once: true });
+      });
+
+      const connectOnce = async (): Promise<void> => {
+        if (connecting || life.signal.aborted) return;
+        connecting = true;
+        try {
+          while (!life.signal.aborted && !stopInner) {
+            let streamOp: 'monitor.perpetual.quotePatches' | 'monitor.perpetual.quotes';
+            try {
+              const reply = await client.call<MarketRead<{ quotePatches?: number }>>(
+                'monitor.perpetual.capabilities',
+                null,
+                life.signal,
+              );
+              if (life.signal.aborted) return;
+              if (!reply.ok && reply.error.message === '未知公开行情操作') {
+                streamOp = 'monitor.perpetual.quotes';
+              } else {
+                const caps = unwrapMarketRead(reply);
+                streamOp = caps?.quotePatches === 1 ? 'monitor.perpetual.quotePatches' : 'monitor.perpetual.quotes';
+              }
+            } catch {
+              if (life.signal.aborted) return;
+              await waitRetry();
+              continue;
+            }
+            const expectedEpoch = client.epoch();
+            hydratedQuotes.clear();
+            let gotFrame = false;
+            stopInner = client.stream(streamOp, null, {
+              data(raw) {
+                if (life.signal.aborted) return;
+                if (!gotFrame) { gotFrame = true; clearWatch(); }
+                const event = raw as FeedEvent | { type: 'quotePatches'; patches: IpcPerpetualQuotePatchTuple[]; removed: string[] };
+                if (event.type === 'reset') {
+                  hydratedQuotes.clear();
+                  receive(event);
+                  return;
+                }
+                if (event.type === 'quotePatches') {
+                  const quotes: PerpetualQuote[] = [];
+                  const bookTimes: ([number, number] | null)[] = [];
+                  for (let i = 0; i < event.patches.length; i++) {
+                    const [key, set, unset, bookTime] = event.patches[i]!;
+                    const next = applyIpcPerpetualQuote(hydratedQuotes.get(key), set, unset);
+                    hydratedQuotes.set(key, next);
+                    quotes.push(next);
+                    bookTimes.push(bookTime);
+                  }
+                  for (const key of event.removed) hydratedQuotes.delete(key);
+                  receive({ type: 'quotes', quotes, removed: event.removed, bookTimes });
+                  return;
+                }
+                receive(event);
+              },
+              down() {
+                hydratedQuotes.clear();
+                cached.clear();
+                clearInner();
+                down();
+                if (!life.signal.aborted) void connectOnce();
+              },
+            });
+            if (expectedEpoch !== null) {
+              bootstrapWatch = setInterval(() => {
+                if (life.signal.aborted || gotFrame) { clearWatch(); return; }
+                const curEpoch = client.epoch();
+                if (curEpoch !== null && curEpoch !== expectedEpoch) {
+                  hydratedQuotes.clear();
+                  clearInner();
+                  void connectOnce();
+                }
+              }, 300);
+              bootstrapWatch.unref?.();
+            }
+          }
+        } finally {
+          connecting = false;
+        }
+      };
+
+      void connectOnce();
+      return () => {
+        life.abort();
+        clearInner();
+        hydratedQuotes.clear();
+      };
+    },
     execution(getQuote) {
       const stop = new AbortController();
       return {

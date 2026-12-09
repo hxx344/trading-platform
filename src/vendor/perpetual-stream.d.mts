@@ -54,6 +54,14 @@ export function perpetualPriceIdentity(market: PerpetualMarket): string;
 export function createPerpetualPatch(snapshot: PerpetualSnapshot, previous: Map<string, PerpetualQuote>, freshnessMs?: number): PerpetualPatch;
 export function createPerpetualChangedPatch(metadata: Omit<PerpetualSnapshot, 'quotes'> | PerpetualSnapshot, quotes: Map<string, PerpetualQuote>, previous: Map<string, PerpetualQuote>, keys: Iterable<string>, freshnessMs?: number): PerpetualPatch;
 export function createPerpetualDelta(snapshot: PerpetualSnapshot, previous: Map<string, PerpetualQuote>, freshnessMs?: number): PerpetualDelta;
+export interface IpcPerpetualQuoteDiff {
+  set: Partial<PerpetualQuote> | null;
+  unset: string[] | null;
+  hasChanges: boolean;
+}
+export type IpcPerpetualQuotePatchTuple = [key: string, set: Partial<PerpetualQuote> | null, unset: string[] | null, bookTime: [number, number] | null];
+export function diffIpcPerpetualQuote(prev: PerpetualQuote | undefined, next: PerpetualQuote): IpcPerpetualQuoteDiff;
+export function applyIpcPerpetualQuote(prev: PerpetualQuote | undefined, set: Partial<PerpetualQuote> | null, unset: readonly string[] | null): PerpetualQuote;
 export function mergePerpetualQuote(previous: PerpetualQuote | undefined, update: PerpetualUpdate, now?: number, catalogHours?: number | null): PerpetualQuote | undefined;
 export function fundingRateSourceAt(quote: PerpetualQuote | undefined): number | null;
 export function carryBybitFunding(published: PerpetualQuote | undefined, pending: PerpetualQuote): PerpetualQuote | undefined;

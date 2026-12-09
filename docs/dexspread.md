@@ -3179,6 +3179,18 @@ DEX 页面发送策略设置、配对策略切换、双腿实盘与单边剥头�
 - **已运行验证（变基后）**：`pnpm check` 通过（0 TS 错误）；8 组 DEX 测试（`dex-l2-net-flip`、`dex-l2-arb`、`dex-live`、`dex-rolling-inventory`、`dex-margin-guardian`、`dex-orders`、`dex-fast-pipeline`、`dex-service`）共 `182` 项中 `178` 通过、`0` 失败、`4` 项 Windows 平台跳过。
 - **未运行（交由 CI 与线上实盘观察）**：真实账户 `Hyperliquid io ⇄ xyz` 实盘撮合，以及本机 Windows 跳过的 POSIX 测试、Linux systemd / 安装脚本与全仓 CI（由主线 GitHub Actions 运行）。
 
+## 74. 公开行情流全面接入低延迟无压缩 WS 与 `LighterStream` 按需深度排序（R2，回滚版本 `v0.242.0`）
+
+在不改动任何实盘交易状态机与私有账户执单流的前提下，降低 `trading-platform-dex` 在全市场（298 个 Lighter/RH 市场 + 33 个 HL/XYZ 市场）高频行情下的 CPU 占用与 GC 分配：
+
+1. **公开与私有 WebSocket 传输分层（[engine.ts](../src/varlighter/engine.ts)、[maker-engine.ts](../src/varlighter/maker-engine.ts)、[tick-worker.ts](../src/varlighter/tick-worker.ts)）**：
+   - 公开行情流（`HyperliquidStream`、`LighterStream`、`leadTester`、`recording`、`tick-worker`、`MakerEngine` 公开流）默认通过 `openPublic`（`createLowLatencyWs`）建连，禁用 `permessage-deflate` 协商并启用 `TCP_NODELAY`；离线测试预加载替换 `globalThis.WebSocket` 或配置代理环境变量时自动回退。
+   - 私有账户流（`LighterPrivateStream`、`EntropyExecStream`）继续保持原生 `WebSocket`（`open`），不改变实盘成交回执与鉴权握手链路。
+2. **`LighterStream` 按需深度排序与热路径结构固定（[feeds.ts](../src/varlighter/feeds.ts)、[engine.ts](../src/varlighter/engine.ts)）**：
+   - `LighterStream` 新增 `hasVenueMarket` 与 `wantsDepthPush` 钩子：收到高频 `order_book` 增量时始终以 O(N) 维护 `Map` 盘口与最优买一/卖一（`bestFromMap`），仅当做市引擎或启用了 `l2_band` 的配对确实消费推送深度时才在逐帧增量上执行 250 档 `sortedLevels` + `depthSnapshot` 排序；其余调用方读取 `stream.depth(id)` 时按需惰性生成完整排序快照。
+   - `makeSample` 改为显式构造全部 43 个固定属性对象（`satisfies Sample`）以保持 V8 单态隐藏类，`heldByPair()` / `held()` 在无在途实盘持仓时直接短路返回共享空 `Map`。
+3. **审查与回滚**：详见 [docs/reviews/2026-12-09-platform-cpu-optimization.md](reviews/2026-12-09-platform-cpu-optimization.md)。零配置与 SQLite 结构变更，可无损回滚至 `v0.242.0`（`sudo bash install.sh --version v0.242.0`）。
+
 
 
 

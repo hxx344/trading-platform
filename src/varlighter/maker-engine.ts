@@ -1044,6 +1044,11 @@ export function createMakerEngine(options: MakerEngineOptions) {
       if (sim.activePositions().length > 0) return true;
       return cfg.on && Object.values(cfg.pairs).some(p => p.enabled);
     },
+    hasVenueMarket(venue: LiveVenue, marketId: number): boolean {
+      if (closed || !options.streamsRunning()) return false;
+      if (venue === 'entropy') return true;
+      return Boolean(candidatesByVenueMarket.get(`${venue}:${marketId}`)?.length);
+    },
     rebuildCandidates,
     start(): void {
       ensureTimer();

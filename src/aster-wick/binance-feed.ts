@@ -156,6 +156,20 @@ function clampConnections(raw: number | undefined, hasCustomFactory: boolean): n
   return Math.min(MAX_CONNECTIONS, Math.max(MIN_CONNECTIONS, Math.trunc(raw)));
 }
 
+const NONNEG_DECIMAL_RE = /^\d{1,60}(?:\.\d{1,18})?$/;
+
+function isFastValidBookFields(data: Record<string, unknown>): boolean {
+  const b = data.b as string;
+  const a = data.a as string;
+  if (!NONNEG_DECIMAL_RE.test(b) || !NONNEG_DECIMAL_RE.test(a)) return false;
+  const bNum = Number(b);
+  const aNum = Number(a);
+  if (!(bNum > 0 && aNum >= bNum && Number.isFinite(aNum))) return false;
+  if (typeof data.B === 'string' && !NONNEG_DECIMAL_RE.test(data.B)) return false;
+  if (typeof data.A === 'string' && !NONNEG_DECIMAL_RE.test(data.A)) return false;
+  return true;
+}
+
 function parseUpdateId(raw: unknown): number | null {
   if (typeof raw === 'number') {
     return Number.isSafeInteger(raw) && raw > 0 ? raw : null;
@@ -378,17 +392,6 @@ export class BinanceBookFeed {
     // Drop post-UNSUBSCRIBE in-flight frames arriving on an active WS replica (P2-4)
     if (sourceRep !== null && !sourceRep.shard.symbolSet.has(symbol)) return false;
 
-    let bid: string, ask: string, bidQty: string, askQty: string;
-    try {
-      bid = decimal(data.b, 'positive');
-      ask = decimal(data.a, 'positive');
-      bidQty = decimal(typeof data.B === 'string' ? data.B : '0', 'nonnegative');
-      askQty = decimal(typeof data.A === 'string' ? data.A : '0', 'nonnegative');
-    } catch {
-      return false;
-    }
-    if (Number(bid) > Number(ask)) return false;
-
     const receivedAt = this.now();
     const monoAt = this.monoNow();
     const txTime = typeof data.T === 'number' && Number.isFinite(data.T) && data.T > 0 ? data.T : null;
@@ -414,19 +417,35 @@ export class BinanceBookFeed {
       }
     };
 
-    // L100: monotonic order-book `u` deduplication across racing replicas (fallback to `eventTime` when `u` is absent)
+    // L100 / L223: fast duplicate drop before 4x BigInt decimal() scaling on 3-way WS race,
+    // while strictly delaying `lastUpdateId.set(...)` until after decimal() + bid <= ask succeed so corrupt high-u frames cannot poison replicas.
     if (updateId !== null) {
       const prevU = this.lastUpdateId.get(symbol);
       if (prevU !== undefined && updateId <= prevU) {
+        if (!isFastValidBookFields(data)) return false;
         this.dedupDropped++;
         maybeKeepAliveBackupReplica();
         return false;
       }
-      this.lastUpdateId.set(symbol, updateId);
     } else if (prevTick && eventTime < prevTick.eventTime) {
+      if (!isFastValidBookFields(data)) return false;
       this.dedupDropped++;
       maybeKeepAliveBackupReplica();
       return false;
+    }
+
+    let bid: string, ask: string, bidQty: string, askQty: string;
+    try {
+      bid = decimal(data.b, 'positive');
+      ask = decimal(data.a, 'positive');
+      bidQty = decimal(typeof data.B === 'string' ? data.B : '0', 'nonnegative');
+      askQty = decimal(typeof data.A === 'string' ? data.A : '0', 'nonnegative');
+    } catch {
+      return false;
+    }
+    if (Number(bid) > Number(ask)) return false;
+    if (updateId !== null) {
+      this.lastUpdateId.set(symbol, updateId);
     }
 
     // Global & winning-replica freshness ONLY advances on frames that strictly advance book state
@@ -936,9 +955,11 @@ export class BinanceBookFeed {
         const rawData = (event as { data?: unknown })?.data;
         const text = typeof rawData === 'string'
           ? rawData
-          : rawData instanceof Uint8Array
-            ? Buffer.from(rawData).toString('utf8')
-            : String(rawData ?? '');
+          : Buffer.isBuffer(rawData)
+            ? rawData.toString('utf8')
+            : rawData instanceof Uint8Array
+              ? Buffer.from(rawData).toString('utf8')
+              : String(rawData ?? '');
         parsed = JSON.parse(text);
       } catch {
         return; // ignore malformed frame

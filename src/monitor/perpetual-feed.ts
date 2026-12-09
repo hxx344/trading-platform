@@ -4,6 +4,7 @@ import { EXCHANGES, createSubscriptions, discoverMarkets, getControlResponse, pa
 import { carryBybitFunding, fundingRateSourceAt, MAX_FUTURE_MS, mergePerpetualQuote, perpetualPriceIdentity, withMarketMetadata, type PerpetualExchange, type PerpetualMarket, type PerpetualQuote, type PerpetualUpdate } from '../vendor/perpetual-stream.mjs';
 import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { anySignal } from '../any-signal.mjs';
+import { LowLatencyWebSocket } from '../live/low-latency-ws.ts';
 import { confirmedListing, listingChanged } from '../vendor/perpetual-price-history.ts';
 
 export const PERPETUAL_DISCOVERY_MS = 300_000;
@@ -24,7 +25,7 @@ export type PerpetualSocketFactory = new (url: string, options?: { headers?: Rec
 interface VenueState {
   id: string; name: string; kind: PerpetualExchange['kind']; marketCount: number; lastMessageAt: number | null; error: string | null; snapshotError: string | null;
   sourceLagMs: number | null; sourceLagObservedAt: number | null; rejectedFuture: number;
-  discovering: boolean; retryPending: boolean; discoveryFailing: boolean; markets?: Map<string, PerpetualMarket>; signature?: string; generation: number; reconnects: number; lastProtocolError: string | null;
+  discovering: boolean; retryPending: boolean; discoveryFailing: boolean; markets?: Map<string, PerpetualMarket>; catalogRev: number; signature?: string; generation: number; reconnects: number; lastProtocolError: string | null;
   funding: Map<string, FundingObservation>;
 }
 interface BookSide { connection: Connection; at: number; source: number | null }
@@ -64,16 +65,16 @@ const reason = (error: unknown): string => (error instanceof Error ? error.messa
 
 export function createPerpetualFeed({
   exchanges = EXCHANGES, discover = discoverMarkets, subscriptions = createSubscriptions, parse = parseMessage, control = getControlResponse,
-  fetchImpl, WebSocketImpl = globalThis.WebSocket as unknown as PerpetualSocketFactory, now: clock = Date.now, log = line => process.stderr.write(`${line}\n`),
+  fetchImpl, WebSocketImpl = LowLatencyWebSocket as unknown as PerpetualSocketFactory, now: clock = Date.now, log = line => process.stderr.write(`${line}\n`),
   retryMs = 5_000, discoveryIntervalMs = PERPETUAL_DISCOVERY_MS, observationIntervalMs = PERPETUAL_OBSERVATION_MS,
   watchdogIntervalMs = 10_000, quoteTimeoutMs = 45_000,
 }: PerpetualFeedOptions = {}) {
-  const quotes = new Map<string, PerpetualQuote>(), pendingQuotes = new Map<string, PerpetualQuote>();
+  const quotes = new Map<string, PerpetualQuote>(), pendingQuotes = new Map<string, PerpetualQuote>(), pendingCatalogRevs = new Map<string, number>();
   const dirty = new Set<string>(), listeners = new Set<(event: FeedEvent) => void>();
   const sides = new Map<string, { bid?: BookSide; ask?: BookSide }>();
   const connections = new Set<Connection>(), timers = new Set<ReturnType<typeof setTimeout>>(), pollBudgets = new Map<string, PollBudget>();
   const discoveries = new Map<string, { controller: AbortController; promise: Promise<void> }>();
-  const fresh = (): Map<string, VenueState> => new Map(exchanges.map(exchange => [exchange.id, { id: exchange.id, name: exchange.name, kind: exchange.kind, marketCount: 0, lastMessageAt: null, error: null, snapshotError: null, sourceLagMs: null, sourceLagObservedAt: null, rejectedFuture: 0, discovering: false, retryPending: false, discoveryFailing: false, generation: 0, reconnects: 0, lastProtocolError: null, funding: new Map() }]));
+  const fresh = (): Map<string, VenueState> => new Map(exchanges.map(exchange => [exchange.id, { id: exchange.id, name: exchange.name, kind: exchange.kind, marketCount: 0, lastMessageAt: null, error: null, snapshotError: null, sourceLagMs: null, sourceLagObservedAt: null, rejectedFuture: 0, discovering: false, retryPending: false, discoveryFailing: false, catalogRev: 0, generation: 0, reconnects: 0, lastProtocolError: null, funding: new Map() }]));
   let states = fresh();
   let running = false;
   let connectionId = 0;
@@ -122,9 +123,15 @@ export function createPerpetualFeed({
   const venue = (exchange: string): VenueState => states.get(exchange)!;
   function changedQuote(key: string, quote: PerpetualQuote): void { quotes.set(key, quote); dirty.add(key); }
   function observe(): void {
-    // Directory metadata may change after receipt but before this commit.
-    for (const [key, quote] of pendingQuotes) changedQuote(key, withMarketMetadata(quote, states.get(quote.exchange)?.markets?.get(quote.symbol)));
-    pendingQuotes.clear();
+    // Directory metadata may change after receipt but before this commit; skip re-applying when catalogRev is unchanged.
+    for (const [key, quote] of pendingQuotes) {
+      const st = states.get(quote.exchange);
+      const committed = st && pendingCatalogRevs.get(key) === st.catalogRev
+        ? quote
+        : withMarketMetadata(quote, st?.markets?.get(quote.symbol));
+      changedQuote(key, committed);
+    }
+    pendingQuotes.clear(); pendingCatalogRevs.clear();
     publishQuotes(dirty, publish); dirty.clear();
     publishVenues();
   }
@@ -196,6 +203,7 @@ export function createPerpetualFeed({
           }
           if (!owner.bid && !owner.ask) sides.delete(key);
           pendingQuotes.set(key, withMarketMetadata(next, market));
+          pendingCatalogRevs.set(key, state.catalogRev);
           if (transport === 'ws') connection.lastQuoteAt = now;
           state.lastMessageAt = now; state.error = null; attempt = 0;
           if (observationIntervalMs <= 0) observe();
@@ -265,8 +273,24 @@ export function createPerpetualFeed({
         if (connection.closed || !running) return;
         const now = clock(); messages++; connection.lastMessageAt = now;
         let payload: unknown;
-        try { payload = JSON.parse(typeof event.data === 'string' ? event.data : Buffer.from(event.data as ArrayBuffer).toString()); }
-        catch { payload = event.data; }
+        const rawData = event.data;
+        if (typeof rawData === 'string') {
+          if (rawData === 'pong' || rawData === 'ping') payload = rawData;
+          else { try { payload = JSON.parse(rawData); } catch { payload = rawData; } }
+        } else if (Buffer.isBuffer(rawData)) {
+          const text = rawData.toString('utf8');
+          if (text === 'pong' || text === 'ping') payload = text;
+          else { try { payload = JSON.parse(text); } catch { payload = rawData; } }
+        } else if (rawData instanceof ArrayBuffer || ArrayBuffer.isView(rawData)) {
+          const buf = ArrayBuffer.isView(rawData)
+            ? Buffer.from(rawData.buffer, rawData.byteOffset, rawData.byteLength)
+            : Buffer.from(rawData);
+          const text = buf.toString('utf8');
+          if (text === 'pong' || text === 'ping') payload = text;
+          else { try { payload = JSON.parse(text); } catch { payload = rawData; } }
+        } else {
+          payload = rawData;
+        }
         try {
           // An auxiliary read's error (a 429) backs off only the shared-host poller, never the healthy book stream.
           const post = payload as { channel?: string; data?: { response?: { type?: string; payload?: unknown } } } | null;
@@ -314,9 +338,10 @@ export function createPerpetualFeed({
         });
         const identities = new Map(markets.map(market => [market.symbol, market]));
         const relisted = (market: PerpetualMarket) => listingChanged(confirmedListing(previous?.get(market.symbol)?.listedAt, clock()), confirmedListing(market.listedAt, clock()));
-        const signature = JSON.stringify([...markets].sort((left, right) => left.symbol.localeCompare(right.symbol)), (key, value) => CATALOG_FIELDS.has(key) ? undefined : value);
+        const signature = JSON.stringify([...markets].sort((left, right) => (left.symbol < right.symbol ? -1 : left.symbol > right.symbol ? 1 : 0)), (key, value) => CATALOG_FIELDS.has(key) ? undefined : value);
         const newGeneration = signature !== state.signature;
         state.markets = identities;
+        state.catalogRev++;
         publishMarkets(exchange, markets, publish);
         for (const [key, quote] of quotes) {
           if (quote.exchange !== exchange) continue;
@@ -337,6 +362,7 @@ export function createPerpetualFeed({
         for (const [key, quote] of pendingQuotes) {
           if (quote.exchange !== exchange) continue;
           pendingQuotes.delete(key);
+          pendingCatalogRevs.delete(key);
           const market = identities.get(quote.symbol);
           // A new Bybit subscription for the same contract retains the funding
           // observations accepted before this batch was published.
@@ -379,7 +405,7 @@ export function createPerpetualFeed({
     for (const item of discoveries.values()) item.controller.abort();
     discoveries.clear();
     for (const connection of [...connections]) connection.dispose();
-    quotes.clear(); pendingQuotes.clear(); dirty.clear(); sides.clear(); pollBudgets.clear();
+    quotes.clear(); pendingQuotes.clear(); pendingCatalogRevs.clear(); dirty.clear(); sides.clear(); pollBudgets.clear();
     states = fresh();
   }
   return {

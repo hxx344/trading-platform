@@ -63,6 +63,14 @@ const SYMBOL_MUTEX_SCORE_TTL_MS = 2_000;
 
 const dayStart = (time: number): number => Math.floor(time / 86_400_000) * 86_400_000;
 
+/** 严格弱序比较同标的开仓候选：有限综合评分高者优先（返回负数），同分按 pairKey 字典序破平局。 */
+function compareOpenVenueRank(scoreA: number, pairKeyA: string, scoreB: number, pairKeyB: string): number {
+  const fa = Number.isFinite(scoreA) ? scoreA : -Infinity;
+  const fb = Number.isFinite(scoreB) ? scoreB : -Infinity;
+  if (fa !== fb) return fb > fa ? 1 : -1;
+  return pairKeyA < pairKeyB ? -1 : pairKeyA > pairKeyB ? 1 : 0;
+}
+
 export interface MakerBookSample {
   at: number;
   src: number | null;
@@ -1629,7 +1637,7 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
               if (peerKey === ctx.pairKey || score.entropySymbol !== ctx.entropySymbol) continue;
               if (!config.pairs[peerKey]?.enabled || positions.has(peerKey)) continue;
               if (nowMs - score.at > SYMBOL_MUTEX_SCORE_TTL_MS) continue;
-              if (score.bestScoreBps > bestOpenScoreBps + 0.05 || (Math.abs(score.bestScoreBps - bestOpenScoreBps) <= 0.05 && peerKey < ctx.pairKey)) {
+              if (compareOpenVenueRank(score.bestScoreBps, peerKey, bestOpenScoreBps, ctx.pairKey) < 0) {
                 yieldToPeer = true;
                 break;
               }
@@ -1712,8 +1720,7 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
         if (a.entropySymbol !== b.entropySymbol) return a.entropySymbol < b.entropySymbol ? -1 : 1;
         const sa = scoreByPair.get(a.pairKey) ?? -Infinity;
         const sb = scoreByPair.get(b.pairKey) ?? -Infinity;
-        if (Math.abs(sb - sa) > 0.05) return sb - sa;
-        return a.pairKey < b.pairKey ? -1 : a.pairKey > b.pairKey ? 1 : 0;
+        return compareOpenVenueRank(sa, a.pairKey, sb, b.pairKey);
       });
       batchPreAdvanced = advanced;
       try {

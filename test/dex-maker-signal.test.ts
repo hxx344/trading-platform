@@ -894,7 +894,7 @@ test('对冲腿实时边际失效即时撤单：开仓/平仓成本锚同源口�
   assert.match(openBreached.reason ?? '', /开仓实时边际/);
 
   // 3. 平仓卖单（持仓成本锚）：entryE=100, entryL=100, netCost=0.5 => roundTrip=1.0 bps
-  // holdRatio=0.3 时 closeFloorBps=min(0, positive)=0，buffer=0.35 => 触发阈值 -0.35 bps
+  // holdRatio=0.3 时 targetPnl=0.45，closeFloorBps=max(0, 0.45 - max(0.5, 0.4*0.45))=0，buffer=0.35 => 触发阈值 -0.35 bps
   const closeOk = checkHedgeEdgeCancelForOrder({
     side: 'sell',
     role: 'close',
@@ -991,6 +991,12 @@ test('对冲腿实时边际失效即时撤单：开仓/平仓成本锚同源口�
   });
   assert.equal(fallbackEroded.cancel, true);
   assert.equal(fallbackEroded.floorBps, 1.2);
+
+  // closeTargetPnlBps 非正/非有限异常边界不产生 NaN，盈利目标保底 0.2 bps、超时让利下限 1.0 bps
+  assert.equal(closeTargetPnlBps(-1, -2, 2), 0.2);
+  assert.equal(closeTargetPnlBps(Number.NaN, 2, 2), 2);
+  assert.equal(closeTargetPnlBps(0.1, Number.NaN, Number.NaN), 0.2);
+  assert.equal(closeTargetPnlBps(1.5, 2, Number.NaN), -0.5);
 });
 
 test('computeOpenVenueScoreBps：剥离退远虚高边际、扣除平仓摩擦与基差抖动，修复宽点差场所反向占坑', () => {

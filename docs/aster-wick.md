@@ -583,7 +583,7 @@ WAL 模式、`schema_version = 1`，不改动 `executor-live.sqlite`：
 
 ---
 
-## 21. 单档精简、保证金预算铺网与杠杆自适应降档（R3，回滚基线 `v0.243.1`）
+## 21. 单档精简、保证金预算铺网与杠杆自适应降档（R3，回滚基线 `v0.244.0`）
 
 ### 21.1 R3 变更前对齐
 
@@ -609,12 +609,12 @@ WAL 模式、`schema_version = 1`，不改动 `executor-live.sqlite`：
   - 测试与文档：`test/aster-wick.test.ts`、`test/aster-wick-feeds.test.ts`、`test/aster-wick-orders.test.ts`、`docs/aster-wick.md`
   - 明确不改：`aster-wick.sqlite` 与 `aster-wick-recording.sqlite` 表结构（保持 `PRAGMA user_version = 1`）、对冲/平仓账本状态机（`hedger.ts`/`unwinder.ts`）、工作线程协议（`worker-protocol.ts`）、`deploy/install.sh`、systemd 单元及其他交易模块。
 - **失败表现与回滚方案**：
-  - **回滚基线**：`v0.243.1`（`sudo bash install.sh --version v0.243.1`）。
-  - **回滚兼容提醒**：`v0.243.1` 强制校验 `wick_config` 中的 `tierA/B/C.levels` 为 3 元素数组。若在新版中保存过配置（或新建库），回滚前须：
+  - **回滚基线**：`v0.244.0`（`sudo bash install.sh --version v0.244.0`）。
+  - **回滚兼容提醒**：`v0.244.0` 强制校验 `wick_config` 中的 `tierA/B/C.levels` 为 3 元素数组。若在新版中保存过配置（或新建库），回滚前须：
     1. 在页面点击「急停全撤」并结清全部在途实盘持仓，确认两所无遗留 `wk-*` 委托；
     2. 备份 `aster-wick.sqlite`；
-    3. 删除新版单档配置行：`sqlite3 <dataDir>/aster-wick.sqlite "DELETE FROM wick_config WHERE id = 1;"`（`v0.243.1` 启动会自动重建其默认配置，历史仓位/委托/对冲/遥测与账户绑定不受影响），或还原升级前备份；
-    4. 安装 `v0.243.1` 后在页面核对参数再启动。
+    3. 删除新版单档配置行：`sqlite3 <dataDir>/aster-wick.sqlite "DELETE FROM wick_config WHERE id = 1;"`（`v0.244.0` 启动会自动重建其默认配置，历史仓位/委托/对冲/遥测与账户绑定不受影响），或还原升级前备份；
+    4. 安装 `v0.244.0` 后在页面核对参数再启动。
   - **典型失败降级**：
     - 实盘余额缺失或净权益 `<= 0` → fail-closed 停挂并撤回接针挂单；余额连续 `> 120s` 未刷新 → 冻结新铺单保留既有单保护；超过 `> 300s` 失联 → fail-closed 收缩撤清接针挂单（平仓腿不受影响）；
     - 运行期若 `restoreCatchSlot` 意外复活旧版多档（`tier !== 1`）遗留实盘原单 → 立即 `onHaltRequired` fail-closed，不覆盖 L1 槽位；
@@ -622,3 +622,13 @@ WAL 模式、`schema_version = 1`，不改动 `executor-live.sqlite`：
 - **本期明确不做与未实测项**：
   - 明确不做：不新增 `/fapi/v3/leverageBracket` 等未实测接口；不改动实盘对冲/平仓账本与工作线程协议；不提供每币独立手工杠杆配置。
   - 尚未在线上实测：Aster 生产环境 `/fapi/v3/accountWithJoinMargin` 的 `totalOpenOrderInitialMargin` 真实冻结口径（单侧 vs 双边）、小币 `POST /fapi/v3/leverage` 超限返回的确切错误码，以及 10x 杠杆下多币预算铺网的实盘表现，须上线后观察状态卡片与日志核实并回填 [live-results.md](live-results.md)。
+
+### 21.2 实施回填与首轮审查加固（`v0.245.0`）
+
+- **单档模型与旧库兼容**：`WickTierProfile` 收拢为 `{ bps, notionalUsd, maxSymbolSideUsd }`，`normalizeWickConfig` 保留旧版三档 `levels[0]` 自动迁入及旧库缺省禁用 C 档，`restoreCatchSlot` 检测到旧版 `tier !== 1` 活动单复活时立即 `onHaltRequired` 停机，`order-detail.ts` 与历史页继续只读兼容历史 `tier = 1/2/3` 委托。
+- **保证金预算铺网与防震荡闭环**：
+  - 干净余额快照（无在途/未终结实盘挂单且 `lastQuoteMutationAt < reqStartedAt`）上同步计算 `otherMarginDragUsd`（吸收抵押品折价、非 `wk-*` 委托等未受控占用），从 `baseEnter` / `baseRetain` 中扣除；
+  - `quoteMarginFactor`（`1 | 2`）自校准要求干净快照且具备足够双边敞口（`2 -> 1` 需 `localTwoSided >= 1.6 * localSingleSided` 且差额 `>= $50`），防止单边撤单期误回退；
+  - 轻度越线触发的 `allOpenOrders` / `pendingCancel` 异步收缩经 `pendingTrimSlotKeys` 跟踪，仅在全部收缩槽位终结后通过 `onBudgetTrimSettled` 记下 `lastBudgetTrimAt` 并触发快速余额刷新，期间及 `reqStartedAt <= lastBudgetTrimAt` 的旧快照不二次压低 `snapRetainCapUsd`。
+- **杠杆自适应降档并发与生命周期安全**：`ensureLeverages` 按 `symbol` 单维去重，外层与候选阶梯每步及落缓存前检查中止/停机/模式/目标杠杆变更/凭据有效性，`refreshUniverse` 排除在途持仓标的，`start('live')` 清空旧缓存与退避记录。
+- **审查记录**：[docs/reviews/2026-12-09-aster-wick-single-tier-margin-budget.md](reviews/2026-12-09-aster-wick-single-tier-margin-budget.md)（首轮 11 项全部修复，二轮增量复审 `PASS`）。

@@ -885,7 +885,7 @@ function SettingsTab({ state, setup, liveError, write, onChanged, onCredentialsC
       <div className="panel-heading">
         <h2>参数与风控设置（当前修订 #{state.configRevision}{dirty ? ` · 编辑自 #${base.rev}` : ''}）</h2>
         <div className="wb-toolbar">
-          <button type="button" className="button secondary" disabled={write.busy !== null} onClick={applyPreset}>填入：均衡扩容 · 聚焦 L1</button>
+          <button type="button" className="button secondary" disabled={hasConflict || write.busy !== null} onClick={applyPreset}>填入：均衡扩容 · 聚焦 L1</button>
           <button type="button" className="button secondary" disabled={!dirty || write.busy !== null} onClick={reset}>放弃修改</button>
           <button type="button" className="button primary" disabled={!dirty || !validation.ok || hasConflict || liveError !== null || write.busy !== null} onClick={save}>
             <Save size={14} aria-hidden="true" />保存配置
@@ -916,7 +916,7 @@ function SettingsTab({ state, setup, liveError, write, onChanged, onCredentialsC
 
         <fieldset className="aw-fieldset">
           <legend>2. A / B / C 档梯度挂单与动量保护</legend>
-          <p className="vl-note">T2 / T3 金额填 0 表示禁用该档（聚焦 L1，可显著减少挂单数与保证金占用）；点击右上角「填入：均衡扩容 · 聚焦 L1」可一键预填推荐参数，确认后再保存生效。</p>
+          <p className="vl-note">T2 / T3 金额填 0 表示禁用该档（聚焦 L1，可显著减少挂单数与保证金占用），C 档 T1 填 0 可整档禁用 C 档；点击右上角「填入：均衡扩容 · 聚焦 L1」可一键预填推荐参数，确认后再保存生效。</p>
           <div className="aw-grid">
             <label className="aw-field"><span>A 档 T1 偏离 (bps)</span><input className="aw-input" value={draft.tierABps1} onChange={e => setField('tierABps1', e.target.value)} /></label>
             <label className="aw-field"><span>A 档 T1 金额 ($)</span><input className="aw-input" value={draft.tierAUsd1} onChange={e => setField('tierAUsd1', e.target.value)} /></label>
@@ -937,7 +937,7 @@ function SettingsTab({ state, setup, liveError, write, onChanged, onCredentialsC
             <label className="aw-field"><span>逆向逼近急撤 (bps)</span><input className="aw-input" value={draft.shrinkTriggerBps} onChange={e => setField('shrinkTriggerBps', e.target.value)} /></label>
 
             <label className="aw-field"><span>C 档 T1 偏离 (bps)</span><input className="aw-input" value={draft.tierCBps1} onChange={e => setField('tierCBps1', e.target.value)} /></label>
-            <label className="aw-field"><span>C 档 T1 金额 ($)</span><input className="aw-input" value={draft.tierCUsd1} onChange={e => setField('tierCUsd1', e.target.value)} /></label>
+            <label className="aw-field"><span>C 档 T1 金额 ($, 0禁用C档)</span><input className="aw-input" value={draft.tierCUsd1} onChange={e => setField('tierCUsd1', e.target.value)} /></label>
             <label className="aw-field"><span>C 档 T2 偏离 (bps)</span><input className="aw-input" value={draft.tierCBps2} onChange={e => setField('tierCBps2', e.target.value)} /></label>
             <label className="aw-field"><span>C 档 T2 金额 ($, 0禁用)</span><input className="aw-input" value={draft.tierCUsd2} onChange={e => setField('tierCUsd2', e.target.value)} /></label>
             <label className="aw-field"><span>C 档 T3 偏离 (bps)</span><input className="aw-input" value={draft.tierCBps3} onChange={e => setField('tierCBps3', e.target.value)} /></label>

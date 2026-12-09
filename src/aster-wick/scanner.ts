@@ -225,7 +225,7 @@ export class UniverseScanner {
   }
 
   async scan(config: WickConfig, prevEmaBasis: ReadonlyMap<string, number>, signal: AbortSignal): Promise<UniverseSnapshot> {
-    const scannedAt = this.now();
+    const scanStartedAt = this.now();
     const excluded: UniverseExcludedEntry[] = [];
     const allowSet = new Set(config.allowlist);
     const denySet = new Set(config.denylist);
@@ -381,8 +381,8 @@ export class UniverseScanner {
       const asterFundingRatePct = astPrem ? Number(astPrem.lastFundingRate) * 100 : 0;
       const binanceFundingRatePct = binPrem ? binPrem.fundingRatePct : 0;
       const nextFundingTime = Math.min(
-        astPrem?.nextFundingTime && astPrem.nextFundingTime > scannedAt ? astPrem.nextFundingTime : Number.MAX_SAFE_INTEGER,
-        binPrem?.nextFundingTime && binPrem.nextFundingTime > scannedAt ? binPrem.nextFundingTime : Number.MAX_SAFE_INTEGER,
+        astPrem?.nextFundingTime && astPrem.nextFundingTime > scanStartedAt ? astPrem.nextFundingTime : Number.MAX_SAFE_INTEGER,
+        binPrem?.nextFundingTime && binPrem.nextFundingTime > scanStartedAt ? binPrem.nextFundingTime : Number.MAX_SAFE_INTEGER,
       );
 
       candidates.push({
@@ -441,6 +441,9 @@ export class UniverseScanner {
       }
     });
 
+    // Capture scannedAt AFTER depth probes finish so pre-/mid-probe WS samples never override post-probe basisPaused
+    const scannedAt = this.now();
+    const tierCEnabled = config.tierC.levels[0].notionalUsd > 0;
     const scored: UniverseSymbolEntry[] = [];
     for (const item of probed) {
       if (!item) continue;
@@ -457,7 +460,7 @@ export class UniverseScanner {
         continue;
       }
 
-      // Classify A / B / C tier
+      // Classify A / B / C tier (Tier C disabled when tierC.L1 notionalUsd === 0)
       let tier: WickTier | null = null;
       let slipBps = binMetrics.slip5kBps;
       if (binMetrics.minDepth50Usd >= config.tierAMinDepth50BpsUsd && binMetrics.slip5kBps <= config.tierAMaxSlip5kBps) {
@@ -466,14 +469,16 @@ export class UniverseScanner {
       } else if (binMetrics.minDepth50Usd >= config.tierBMinDepth50BpsUsd && binMetrics.slip2kBps <= config.tierBMaxSlip2kBps) {
         tier = 'B';
         slipBps = binMetrics.slip2kBps;
-      } else if (binMetrics.minDepth50Usd >= config.tierCMinDepth50BpsUsd && binMetrics.slip500Bps <= config.tierCMaxSlip500Bps) {
+      } else if (tierCEnabled && binMetrics.minDepth50Usd >= config.tierCMinDepth50BpsUsd && binMetrics.slip500Bps <= config.tierCMaxSlip500Bps) {
         tier = 'C';
         slipBps = binMetrics.slip500Bps;
       }
       if (!tier) {
         excluded.push({
           symbol: cand.symbol,
-          reason: `Binance 50bps 深度不足或滑点过大（深度 $${binMetrics.minDepth50Usd.toLocaleString()}，2k滑点 ${binMetrics.slip2kBps} bps，500滑点 ${binMetrics.slip500Bps} bps）`,
+          reason: tierCEnabled
+            ? `Binance 50bps 深度不足或滑点过大（深度 $${binMetrics.minDepth50Usd.toLocaleString()}，2k滑点 ${binMetrics.slip2kBps} bps，500滑点 ${binMetrics.slip500Bps} bps）`
+            : `Binance 50bps 深度不足或滑点过大（深度 $${binMetrics.minDepth50Usd.toLocaleString()}，2k滑点 ${binMetrics.slip2kBps} bps，C 档已禁用）`,
           category: 'depth',
         });
         continue;
@@ -530,10 +535,17 @@ export class UniverseScanner {
       excluded.push({ symbol: overflow.symbol, reason: `超出最大池容量（${config.maxSymbols} 个）`, category: 'filter' });
     }
 
+    // Keep L205 safety exclusions first, then probed/filtered reasons, and low-volume noise last
+    const prioritizedExcluded = [
+      ...excluded.filter(e => e.category === 'l205'),
+      ...excluded.filter(e => e.category !== 'l205' && e.category !== 'volume'),
+      ...excluded.filter(e => e.category === 'volume'),
+    ];
+
     return {
       scannedAt,
       active,
-      excluded: excluded.slice(0, 120),
+      excluded: prioritizedExcluded.slice(0, 120),
       l205BlockedSymbols: [...l205.blocked.keys()].sort(),
       error: null,
     };

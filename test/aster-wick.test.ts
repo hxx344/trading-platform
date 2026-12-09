@@ -25,6 +25,7 @@ import {
   priceAtOffsetBps,
   qtyFromNotional,
   type SymbolContractRules,
+  type UniverseSnapshot,
   type UniverseSymbolEntry,
   type WickConfig,
   type WickPositionRecord,
@@ -4381,17 +4382,27 @@ test('#147 满规模扫描、动量全网撤单、断流与补查：确定性队
   }
 });
 
-test('均衡扩容与聚焦 L1：C 档滑点门禁、L2/L3 归零校验与热撤单、旧库兼容、动态基差恢复与预设对齐', async () => {
-  // 1. Validation bounds: L2/L3 === 0 allowed, L1 === 0 rejected, 0 < L2 < 20 rejected, maxSymbols 80 ok / 81 fail, shrink >= tierC.L1 fail
+test('均衡扩容与聚焦 L1：C 档门禁与禁用、L2/L3 归零与未终结敞口上限、旧库安全兼容、动态基差失联闭环、扫描时序与杠杆退避', async () => {
+  // 1. Validation bounds: L2/L3 === 0 allowed, A/B L1 === 0 rejected, C L1 === 0 allowed only when C L2/L3 === 0,
+  //    0 < L2 < 20 rejected, maxSymbols 80 ok / 81 fail, strict reject on saveConfig partial patch shrink >= tierC.L1
   const cfg80 = normalizeWickConfig({ ...DEFAULT_WICK_CONFIG, maxSymbols: 80 });
   assert.equal(cfg80.maxSymbols, 80);
   assert.equal(cfg80.tierA.levels[1].notionalUsd, 0);
   assert.equal(cfg80.tierC.levels[0].notionalUsd, 300);
+  const cfgNoTierC = normalizeWickConfig({
+    ...DEFAULT_WICK_CONFIG,
+    tierC: { ...DEFAULT_WICK_CONFIG.tierC, levels: [{ bps: 100, notionalUsd: 0 }, { bps: 180, notionalUsd: 0 }, { bps: 300, notionalUsd: 0 }] },
+  });
+  assert.equal(cfgNoTierC.tierC.levels[0].notionalUsd, 0);
   assert.throws(() => normalizeWickConfig({ ...DEFAULT_WICK_CONFIG, maxSymbols: 81 }), /maxSymbols/);
   assert.throws(() => normalizeWickConfig({
     ...DEFAULT_WICK_CONFIG,
-    tierC: { ...DEFAULT_WICK_CONFIG.tierC, levels: [{ bps: 100, notionalUsd: 0 }, { bps: 180, notionalUsd: 0 }, { bps: 300, notionalUsd: 0 }] },
+    tierA: { ...DEFAULT_WICK_CONFIG.tierA, levels: [{ bps: 60, notionalUsd: 0 }, { bps: 120, notionalUsd: 0 }, { bps: 200, notionalUsd: 0 }] },
   }), /第 1 档/);
+  assert.throws(() => normalizeWickConfig({
+    ...DEFAULT_WICK_CONFIG,
+    tierC: { ...DEFAULT_WICK_CONFIG.tierC, levels: [{ bps: 100, notionalUsd: 0 }, { bps: 180, notionalUsd: 100 }, { bps: 300, notionalUsd: 0 }] },
+  }), /禁用整档/);
   assert.throws(() => normalizeWickConfig({
     ...DEFAULT_WICK_CONFIG,
     tierB: { ...DEFAULT_WICK_CONFIG.tierB, levels: [{ bps: 80, notionalUsd: 600 }, { bps: 160, notionalUsd: 10 }, { bps: 260, notionalUsd: 0 }] },
@@ -4401,8 +4412,15 @@ test('均衡扩容与聚焦 L1：C 档滑点门禁、L2/L3 归零校验与热撤
     shrinkTriggerBps: 50,
     tierC: { ...DEFAULT_WICK_CONFIG.tierC, levels: [{ bps: 50, notionalUsd: 300 }, { bps: 120, notionalUsd: 0 }, { bps: 220, notionalUsd: 0 }] },
   }), /A\/B\/C 档/);
+  // Normal saveConfig partial patch omitting tierC MUST reject shrinkTriggerBps >= tierC.L1 (never silently auto-lift!)
+  assert.throws(() => normalizeWickConfig({
+    tierA: { levels: [{ bps: 110, notionalUsd: 1_500 }, { bps: 160, notionalUsd: 0 }, { bps: 240, notionalUsd: 0 }], maxSymbolSideUsd: 3_000 },
+    tierB: { levels: [{ bps: 120, notionalUsd: 600 }, { bps: 200, notionalUsd: 0 }, { bps: 300, notionalUsd: 0 }], maxSymbolSideUsd: 1_500 },
+    shrinkTriggerBps: 100,
+  }, DEFAULT_WICK_CONFIG), /A\/B\/C 档/);
 
-  // 2. Legacy DB row without tierC* fields loads cleanly, preserves user settings, and handles extreme shrinkTriggerBps=100 without crashing
+  // 2. Legacy DB row without tierC* fields loads cleanly, preserves user settings, keeps Tier C DISABLED (0/0/0),
+  //    and handles extreme shrinkTriggerBps=100 without crashing startup load
   const legacyDir = tempDir();
   try {
     const store = openWickStore(legacyDir);
@@ -4424,6 +4442,7 @@ test('均衡扩容与聚焦 L1：C 档滑点门禁、L2/L3 归零校验与热撤
     assert.equal(loaded.minAsterVol24hUsd, 300_000);
     assert.equal(loaded.leverage, 3);
     assert.equal(loaded.tierCMinDepth50BpsUsd, DEFAULT_WICK_CONFIG.tierCMinDepth50BpsUsd);
+    assert.deepEqual(loaded.tierC.levels.map(l => l.notionalUsd), [0, 0, 0], '旧库升级须默认禁用 C 档，避免存量实盘静默扩至薄深度小币');
     assert.equal(loaded.tierC.levels[0].bps, 110, '旧库极端 shrinkTriggerBps=100 缺 tierC 时须自动抬高默认 tierC.L1 避免冷启动崩溃');
     assert.ok(loaded.tierC.levels[0].bps < loaded.tierC.levels[1].bps && loaded.tierC.levels[1].bps < loaded.tierC.levels[2].bps);
     store.close();
@@ -4431,12 +4450,13 @@ test('均衡扩容与聚焦 L1：C 档滑点门禁、L2/L3 归零校验与热撤
     cleanDir(legacyDir);
   }
 
-  // 3. Frontend preset parity: applyBalancedL1Preset on legacy draft matches DEFAULT_WICK_CONFIG balanced L1 profile & preserves custom lists/risk caps
+  // 3. Frontend preset parity: applyBalancedL1Preset on legacy draft (even with shrinkTriggerBps=75) matches DEFAULT_WICK_CONFIG & preserves custom lists/risk caps
   const legacyCfg: WickConfig = {
     ...DEFAULT_WICK_CONFIG,
     maxSymbols: 35,
     minAsterVol24hUsd: 300_000,
     minBinanceVol24hUsd: 10_000_000,
+    shrinkTriggerBps: 75,
     leverage: 3,
     momentum1sBps: 30,
     momentumCooldownSec: 15,
@@ -4445,6 +4465,7 @@ test('均衡扩容与聚焦 L1：C 档滑点门禁、L2/L3 归零校验与热撤
     denylist: ['BULLAUSDT'],
     tierA: { levels: [{ bps: 80, notionalUsd: 2_000 }, { bps: 130, notionalUsd: 3_000 }, { bps: 220, notionalUsd: 3_000 }], maxSymbolSideUsd: 8_000 },
     tierB: { levels: [{ bps: 120, notionalUsd: 800 }, { bps: 220, notionalUsd: 1_200 }, { bps: 350, notionalUsd: 1_500 }], maxSymbolSideUsd: 3_500 },
+    tierC: { levels: [{ bps: 100, notionalUsd: 0 }, { bps: 180, notionalUsd: 0 }, { bps: 300, notionalUsd: 0 }], maxSymbolSideUsd: 600 },
   };
   const presetDraft = applyBalancedL1Preset(configToDraft(legacyCfg));
   const presetValidated = validateDraft(presetDraft, legacyCfg);
@@ -4453,6 +4474,7 @@ test('均衡扩容与聚焦 L1：C 档滑点门禁、L2/L3 归零校验与热撤
     assert.equal(presetValidated.config.maxSymbols, DEFAULT_WICK_CONFIG.maxSymbols);
     assert.equal(presetValidated.config.minAsterVol24hUsd, DEFAULT_WICK_CONFIG.minAsterVol24hUsd);
     assert.equal(presetValidated.config.minBinanceVol24hUsd, DEFAULT_WICK_CONFIG.minBinanceVol24hUsd);
+    assert.equal(presetValidated.config.shrinkTriggerBps, 25);
     assert.deepEqual(presetValidated.config.tierA, DEFAULT_WICK_CONFIG.tierA);
     assert.deepEqual(presetValidated.config.tierB, DEFAULT_WICK_CONFIG.tierB);
     assert.deepEqual(presetValidated.config.tierC, DEFAULT_WICK_CONFIG.tierC);
@@ -4464,12 +4486,14 @@ test('均衡扩容与聚焦 L1：C 档滑点门禁、L2/L3 归零校验与热撤
     assert.deepEqual(presetValidated.config.denylist, ['BULLAUSDT']);
     assert.doesNotThrow(() => normalizeWickConfig(presetValidated.config));
   }
-  assert.equal(validateDraft({ ...presetDraft, tierCUsd1: '0' }, legacyCfg).ok, false);
+  assert.equal(validateDraft({ ...presetDraft, tierAUsd1: '0' }, legacyCfg).ok, false);
+  assert.equal(validateDraft({ ...presetDraft, tierCUsd1: '0', tierCUsd2: '0', tierCUsd3: '0' }, legacyCfg).ok, true);
+  assert.equal(validateDraft({ ...presetDraft, tierCUsd1: '0', tierCUsd2: '100', tierCUsd3: '0' }, legacyCfg).ok, false);
   assert.equal(validateDraft({ ...presetDraft, tierAUsd2: '15' }, legacyCfg).ok, false);
   assert.equal(validateDraft({ ...presetDraft, maxSymbols: '80' }, legacyCfg).ok, true);
   assert.equal(validateDraft({ ...presetDraft, maxSymbols: '81' }, legacyCfg).ok, false);
 
-  // 4. Scanner Tier C slip500Bps gate: $4k depth with wide spread (>15 bps slip500) must be excluded
+  // 4. Scanner: Tier C slip500Bps gate, Tier C disabled skips C coins, post-probe scannedAt prevents pre-probe override, and L205 excluded entries are never truncated
   const thinTopMetrics = computeDepthMetrics(
     [['0.9960', '2000'], ['0.9955', '2500']],
     [['1.0040', '2000'], ['1.0045', '2500']],
@@ -4477,7 +4501,91 @@ test('均衡扩容与聚焦 L1：C 档滑点门禁、L2/L3 归零校验与热撤
   assert.ok(thinTopMetrics.minDepth50Usd >= 3_000);
   assert.ok(thinTopMetrics.slip500Bps > 15, '宽点差薄盘口 500U 滑点应大于 15bps');
 
-  // 5. Quoter: switching 3-tier -> L1-only auto-cancels T2/T3; Tier C uses tierC profile; dynamic basisPaused recovers & resists 1-tick wick
+  {
+    let scanClock = 1_700_000_000_000;
+    const extraSymbols = Array.from({ length: 125 }, (_, i) => `VOL${i}USDT`);
+    const allSyms = [...extraSymbols, 'HEIUSDT', 'L205ZUSDT'];
+    const asterScan = makeFakeAsterApi({
+      allLimitRules: async (): Promise<AsterContractSummary[]> => allSyms.map(symbol => ({
+        symbol, baseAsset: symbol.slice(0, -4), quoteAsset: 'USDT', status: 'TRADING',
+        contractType: 'PERPETUAL', underlyingType: 'COIN',
+        tickSize: '0.0001', minPrice: '0.0001', maxPrice: '100000',
+        quantityStep: '1', minQuantity: '1', maxQuantity: '1000000', minNotional: '5',
+        percentPriceUp: '1.15', percentPriceDown: '0.85', tradable: true, supportsGtx: true, supportsHidden: false,
+      })),
+      tickers24h: async (): Promise<AsterTicker24h[]> => allSyms.map(symbol => ({
+        symbol,
+        lastPrice: '1.0000',
+        quoteVolume: symbol === 'HEIUSDT' ? '200000' : '1000',
+        count: 100,
+      })),
+      premiumIndex: async (): Promise<AsterPremiumIndex[]> => allSyms.map(symbol => ({
+        symbol, markPrice: '1.0000', indexPrice: '1.0000', lastFundingRate: '0.0001', nextFundingTime: scanClock + 3_600_000,
+      })),
+      depth: async (symbol): Promise<AsterDepth> => {
+        // Simulate slow depth probe advancing clock by 15s (so mid-probe samples have t < scannedAt!)
+        scanClock += 15_000;
+        if (symbol === 'HEIUSDT') {
+          // Aster mid = 1.0040 vs Binance 1.0000 -> +40bps (>30bps basisPaused)
+          return { symbol, bids: [['1.0039', '4000']], asks: [['1.0041', '4000']], lastUpdateId: 1, venueTime: scanClock, receivedAt: scanClock };
+        }
+        return { symbol, bids: [['0.9999', '4000']], asks: [['1.0001', '4000']], lastUpdateId: 1, venueTime: scanClock, receivedAt: scanClock };
+      },
+    });
+    const binFetch: typeof fetch = async (input) => {
+      const url = String(input);
+      if (url.includes('exchangeInfo')) {
+        return new Response(JSON.stringify({
+          symbols: allSyms.map(symbol => ({
+            symbol, baseAsset: symbol.slice(0, -4), quoteAsset: 'USDT', marginAsset: 'USDT', status: 'TRADING',
+            contractType: 'PERPETUAL', underlyingType: 'COIN', underlyingSubType: [],
+            filters: [
+              { filterType: 'PRICE_FILTER', tickSize: '0.0001' },
+              { filterType: 'LOT_SIZE', stepSize: '1', minQty: '1', maxQty: '1000000' },
+              { filterType: 'MARKET_LOT_SIZE', stepSize: '1', minQty: '1', maxQty: '1000000' },
+              { filterType: 'MIN_NOTIONAL', notional: '5' },
+            ],
+          })),
+        }));
+      }
+      if (url.includes('ticker/24hr')) {
+        return new Response(JSON.stringify(allSyms.map(symbol => ({
+          symbol, lastPrice: '1.0000', quoteVolume: symbol === 'HEIUSDT' ? '6000000' : '1000',
+        }))));
+      }
+      if (url.includes('premiumIndex')) {
+        return new Response(JSON.stringify(allSyms.map(symbol => ({
+          symbol, markPrice: '1.0000', lastFundingRate: '0.0001', nextFundingTime: scanClock + 3_600_000,
+        }))));
+      }
+      // depth ($4,500 depth within 50bps -> Tier C only)
+      return new Response(JSON.stringify({ bids: [['0.9999', '4500']], asks: [['1.0001', '4500']] }));
+    };
+    const scanner = new UniverseScanner({
+      aster: asterScan,
+      fetchImpl: binFetch,
+      l205Check: async () => ({ blocked: new Map([['L205ZUSDT', '外部持仓占用']]) }),
+      now: () => scanClock,
+    });
+    const sig = new AbortController().signal;
+    const snapEnabled = await scanner.scan(DEFAULT_WICK_CONFIG, new Map(), sig);
+    assert.equal(snapEnabled.active.length, 1);
+    assert.equal(snapEnabled.active[0]!.symbol, 'HEIUSDT');
+    assert.equal(snapEnabled.active[0]!.tier, 'C');
+    assert.equal(snapEnabled.active[0]!.basisPaused, true);
+    assert.equal(snapEnabled.scannedAt, 1_700_000_015_000, 'scannedAt 须在深度探测完成后取值，防止探测前/中样本覆盖 basisPaused');
+    assert.equal(snapEnabled.excluded[0]!.symbol, 'L205ZUSDT', 'L205 隔离记录须优先保留在 excluded 顶部不被 120 条截断');
+    assert.equal(snapEnabled.excluded[0]!.category, 'l205');
+
+    // When Tier C is disabled (L1 = 0), HEIUSDT ($4,500 depth) must NOT enter active pool
+    const snapDisabled = await scanner.scan(cfgNoTierC, new Map(), sig);
+    assert.equal(snapDisabled.active.length, 0);
+    assert.ok(snapDisabled.excluded.some(e => e.symbol === 'HEIUSDT' && e.reason.includes('C 档已禁用')));
+  }
+
+  // 5. Quoter: switching 3-tier -> L1-only auto-cancels T2/T3; Tier C uses tierC profile;
+  //    dynamic basisPaused is FAIL-CLOSED with symmetric hysteresis, ignores pre-probe samples, exposes fresh liveBasisBps,
+  //    and live uncertain cancel preserves sideNotionalAccum & Phase A discipline
   const qDir = tempDir();
   try {
     let clock = 1_700_000_000_000;
@@ -4510,10 +4618,22 @@ test('均衡扩容与聚焦 L1：C 档滑点门禁、L2/L3 归零校验与热撤
       rules: { ...SAMPLE_RULES, symbol: 'HEIUSDT', baseAsset: 'HEI' },
     };
 
+    // Mid-probe calm samples collected at t+1s and t+11s before post-probe scanAt = t+15s MUST NOT unpause HEIUSDT
+    clock += 1_000; mono += 1_000;
+    quoter.observeAsterMid('HEIUSDT', '1.0002', '1.0000');
+    clock += 10_000; mono += 10_000;
+    quoter.observeAsterMid('HEIUSDT', '1.0002', '1.0000');
+    clock += 4_000; mono += 4_000;
+    const postProbeScanAt = clock;
+    assert.equal(quoter.isBasisPaused(tierCEntry, DEFAULT_WICK_CONFIG, postProbeScanAt), true, '探测前/中样本绝不可解除探测后 basisPaused');
+    assert.equal(quoter.getFreshLiveBasisBps('HEIUSDT', postProbeScanAt), null);
+
     // Place 6 slots on ALGOUSDT under 3-tier config; HEIUSDT is scan-paused so 0 slots
+    feed.ingestPayload({ s: 'ALGOUSDT', b: '0.1999', B: '1000', a: '0.2001', A: '1000', T: clock });
+    feed.ingestPayload({ s: 'HEIUSDT', b: '0.9999', B: '1000', a: '1.0001', A: '1000', T: clock });
     await quoter.reconcileAll({
       universe: [SAMPLE_UNIVERSE_ENTRY, tierCEntry],
-      universeScannedAt: clock,
+      universeScannedAt: postProbeScanAt,
       config: threeTierCfg,
       mode: 'shadow',
       canOpenNew: true,
@@ -4526,7 +4646,7 @@ test('均衡扩容与聚焦 L1：C 档滑点门禁、L2/L3 归零校验与热撤
     // Switch to L1-only DEFAULT_WICK_CONFIG -> T2 & T3 on ALGOUSDT must be auto-canceled, leaving only T1 (2 slots)
     await quoter.reconcileAll({
       universe: [SAMPLE_UNIVERSE_ENTRY, tierCEntry],
-      universeScannedAt: clock,
+      universeScannedAt: postProbeScanAt,
       config: DEFAULT_WICK_CONFIG,
       mode: 'shadow',
       canOpenNew: true,
@@ -4538,16 +4658,18 @@ test('均衡扩容与聚焦 L1：C 档滑点门禁、L2/L3 归零校验与热撤
     assert.ok(algoL1.every(s => s.tier === 1));
 
     // Dynamic basisPaused unpause for HEIUSDT: 1 calm sample at +10s stays paused; 2nd calm sample at +20s unpauses & quotes Tier C (100 bps, $300)!
-    const scanAt = clock;
+    const scanAt = postProbeScanAt;
     clock += 10_000; mono += 10_000;
     feed.ingestPayload({ s: 'HEIUSDT', b: '0.9999', B: '1000', a: '1.0001', A: '1000', T: clock });
-    quoter.observeAsterMid('HEIUSDT', '1.0005', '1.0000'); // 5 bps calm #1
+    quoter.observeAsterMid('HEIUSDT', '1.0005', '1.0000'); // +5 bps calm #1
     assert.equal(quoter.isBasisPaused(tierCEntry, DEFAULT_WICK_CONFIG, scanAt), true);
+    assert.equal(quoter.getFreshLiveBasisBps('HEIUSDT', scanAt), 5);
 
     clock += 10_000; mono += 10_000;
     feed.ingestPayload({ s: 'HEIUSDT', b: '0.9999', B: '1000', a: '1.0001', A: '1000', T: clock });
-    quoter.observeAsterMid('HEIUSDT', '1.0004', '1.0000'); // 4 bps calm #2 -> unpause!
+    quoter.observeAsterMid('HEIUSDT', '1.0004', '1.0000'); // +4 bps calm #2 -> unpause!
     assert.equal(quoter.isBasisPaused(tierCEntry, DEFAULT_WICK_CONFIG, scanAt), false);
+    assert.equal(quoter.getFreshLiveBasisBps('HEIUSDT', scanAt), 4);
     await quoter.reconcileAll({
       universe: [SAMPLE_UNIVERSE_ENTRY, tierCEntry],
       universeScannedAt: scanAt,
@@ -4561,7 +4683,7 @@ test('均衡扩容与聚焦 L1：C 档滑点门禁、L2/L3 归零校验与热撤
     assert.equal(heiSlots.length, 2);
     assert.ok(heiSlots.every(s => s.tier === 1 && s.targetBps === 100));
 
-    // Dynamic basisPaused protection on active ALGOUSDT: 2 wide samples (transient wick) do NOT pause; 3rd consecutive wide sample pauses & cancels!
+    // Dynamic basisPaused protection on active ALGOUSDT: 2 wide samples do NOT pause; 3rd consecutive wide sample latches dynamic pause!
     clock += 10_000; mono += 10_000;
     quoter.observeAsterMid('ALGOUSDT', '0.2010', '0.2000'); // +50 bps #1
     assert.equal(quoter.isBasisPaused(SAMPLE_UNIVERSE_ENTRY, DEFAULT_WICK_CONFIG, scanAt), false);
@@ -4570,7 +4692,7 @@ test('均衡扩容与聚焦 L1：C 档滑点门禁、L2/L3 归零校验与热撤
     assert.equal(quoter.isBasisPaused(SAMPLE_UNIVERSE_ENTRY, DEFAULT_WICK_CONFIG, scanAt), false);
     clock += 10_000; mono += 10_000;
     feed.ingestPayload({ s: 'ALGOUSDT', b: '0.1999', B: '1000', a: '0.2001', A: '1000', T: clock });
-    quoter.observeAsterMid('ALGOUSDT', '0.2010', '0.2000'); // +50 bps #3 (>=20s sustained) -> pause!
+    quoter.observeAsterMid('ALGOUSDT', '0.2010', '0.2000'); // +50 bps #3 (>=20s sustained) -> latch dynamic pause!
     assert.equal(quoter.isBasisPaused(SAMPLE_UNIVERSE_ENTRY, DEFAULT_WICK_CONFIG, scanAt), true);
     await quoter.reconcileAll({
       universe: [SAMPLE_UNIVERSE_ENTRY, tierCEntry],
@@ -4583,14 +4705,230 @@ test('均衡扩容与聚焦 L1：C 档滑点门禁、L2/L3 归零校验与热撤
     });
     assert.equal(quoter.listSlotSummaries().filter(s => s.symbol === 'ALGOUSDT').length, 0);
 
-    // Stale dynamic samples (>120s) fall back to scan snapshot
+    // Symmetry & fail-closed checks on dynamically latched ALGOUSDT:
+    // (a) Single sample at 29.9 bps (above 0.8 * 30 = 24 bps) must NOT unpause!
+    clock += 10_000; mono += 10_000;
+    quoter.observeAsterMid('ALGOUSDT', '0.200598', '0.2000'); // ~29.9 bps
+    assert.equal(quoter.isBasisPaused(SAMPLE_UNIVERSE_ENTRY, DEFAULT_WICK_CONFIG, scanAt), true, '高于 0.8x 恢复迟滞线的样本绝不可解除动态暂停');
+    // (b) TTL expiry (>120s silence) must remain FAIL-CLOSED (paused)!
     clock += 130_000; mono += 130_000;
-    assert.equal(quoter.isBasisPaused(SAMPLE_UNIVERSE_ENTRY, DEFAULT_WICK_CONFIG, scanAt), false);
+    assert.equal(quoter.isBasisPaused(SAMPLE_UNIVERSE_ENTRY, DEFAULT_WICK_CONFIG, scanAt), true, '动态暂停样本过期后须保持 fail-closed 暂停');
     assert.equal(quoter.isBasisPaused(tierCEntry, DEFAULT_WICK_CONFIG, scanAt), true);
+    assert.equal(quoter.getFreshLiveBasisBps('ALGOUSDT', scanAt), null);
+    // (c) 2 consecutive fresh calm samples (<= 24 bps) clear the dynamic pause latch!
+    clock += 10_000; mono += 10_000;
+    quoter.observeAsterMid('ALGOUSDT', '0.2002', '0.2000'); // +10 bps calm #1
+    assert.equal(quoter.isBasisPaused(SAMPLE_UNIVERSE_ENTRY, DEFAULT_WICK_CONFIG, scanAt), true);
+    clock += 10_000; mono += 10_000;
+    quoter.observeAsterMid('ALGOUSDT', '0.2002', '0.2000'); // +10 bps calm #2 -> resume!
+    assert.equal(quoter.isBasisPaused(SAMPLE_UNIVERSE_ENTRY, DEFAULT_WICK_CONFIG, scanAt), false);
+    // (d) New scan epoch supersedes any prior dynamic pause latch
+    clock += 10_000; mono += 10_000;
+    quoter.observeAsterMid('ALGOUSDT', '0.2010', '0.2000');
+    clock += 10_000; mono += 10_000;
+    quoter.observeAsterMid('ALGOUSDT', '0.2010', '0.2000');
+    clock += 10_000; mono += 10_000;
+    quoter.observeAsterMid('ALGOUSDT', '0.2010', '0.2000');
+    assert.equal(quoter.isBasisPaused(SAMPLE_UNIVERSE_ENTRY, DEFAULT_WICK_CONFIG, scanAt), true);
+    assert.equal(quoter.isBasisPaused(SAMPLE_UNIVERSE_ENTRY, DEFAULT_WICK_CONFIG, clock + 1), false);
+
+    // Live mode: hot-switching T2 to 0 with uncertain cancel (awaitingCancelTerminal) counts unclosed T2 notional against maxSymbolSideUsd
+    let failCancel = false;
+    let livePlaced = 0;
+    const liveAster = makeFakeAsterApi({
+      placeLimit: async (_acct, req, opts) => {
+        opts.beforeSend();
+        livePlaced++;
+        return {
+          clientOrderId: req.clientOrderId, orderId: `ex-${livePlaced}`, symbol: req.symbol,
+          side: req.side, positionSide: 'BOTH', price: req.price, quantity: req.quantity,
+          filledQuantity: '0', averagePrice: null, status: 'new', updateTime: clock,
+        };
+      },
+      cancelOrder: async () => {
+        if (failCancel) throw new Error('network timeout');
+        return { missing: true as const };
+      },
+      queryOrder: async () => null,
+    });
+    const liveQuoter = new WickQuoter({
+      asterAccountId: '0x0000000000000000000000000000000000000014',
+      aster: liveAster,
+      feed,
+      store,
+      onFill: () => undefined,
+      now: () => clock,
+    });
+    feed.ingestPayload({ s: 'ALGOUSDT', b: '0.1999', B: '1000', a: '0.2001', A: '1000', T: clock });
+    const liveTwoTierCfg: WickConfig = {
+      ...DEFAULT_WICK_CONFIG,
+      tierA: { levels: [{ bps: 60, notionalUsd: 400 }, { bps: 120, notionalUsd: 200 }, { bps: 200, notionalUsd: 0 }], maxSymbolSideUsd: 600 },
+    };
+    await liveQuoter.reconcileAll({
+      universe: [SAMPLE_UNIVERSE_ENTRY],
+      universeScannedAt: clock,
+      config: liveTwoTierCfg,
+      mode: 'live',
+      canOpenNew: true,
+      blockedSymbols: new Set(),
+      signal: sig,
+    });
+    assert.equal(liveQuoter.listSlotSummaries().filter(s => s.symbol === 'ALGOUSDT').length, 4); // T1 + T2 on both sides
+
+    // Hot-switch T2 -> 0 and T3 -> 200 while cancel fails (uncertain cancel -> awaitingCancelTerminal)
+    failCancel = true;
+    const liveHotSwitchCfg: WickConfig = {
+      ...DEFAULT_WICK_CONFIG,
+      tierA: { levels: [{ bps: 60, notionalUsd: 400 }, { bps: 120, notionalUsd: 0 }, { bps: 200, notionalUsd: 200 }], maxSymbolSideUsd: 600 },
+    };
+    await liveQuoter.reconcileAll({
+      universe: [SAMPLE_UNIVERSE_ENTRY],
+      universeScannedAt: clock,
+      config: liveHotSwitchCfg,
+      mode: 'live',
+      canOpenNew: true,
+      blockedSymbols: new Set(),
+      signal: sig,
+    });
+    const afterUncertain = liveQuoter.listSlotSummaries().filter(s => s.symbol === 'ALGOUSDT');
+    assert.equal(afterUncertain.filter(s => s.tier === 2 && s.status === 'canceling').length, 2, 'T2 撤单未终结须标记 canceling');
+    assert.equal(afterUncertain.filter(s => s.tier === 3).length, 0, 'T2 未终结金额须计入单侧上限，严禁同时下 T3 突破 maxSymbolSideUsd');
 
     feed.stop();
     store.close();
   } finally {
     cleanDir(qDir);
+  }
+
+  // 6. WickEngine: saveConfig scanner param / Tier C toggle resets lastScanAt immediately; ensureLeverages backs off failing coins without starving others
+  const engDir = tempDir();
+  try {
+    let clock = 1_700_000_000_000;
+    const syms = ['FAIL1USDT', 'FAIL2USDT', 'OK1USDT', 'OK2USDT', 'OK3USDT', 'OK4USDT'];
+    const setLevCalls: string[] = [];
+    let allRulesCount = 0;
+    const asterApi = makeFakeAsterApi({
+      allLimitRules: async (): Promise<AsterContractSummary[]> => {
+        allRulesCount++;
+        return syms.map(symbol => ({
+          symbol, baseAsset: symbol.slice(0, -4), quoteAsset: 'USDT', status: 'TRADING',
+          contractType: 'PERPETUAL', underlyingType: 'COIN',
+          tickSize: '0.0001', minPrice: '0.0001', maxPrice: '100000',
+          quantityStep: '1', minQuantity: '1', maxQuantity: '1000000', minNotional: '5',
+          percentPriceUp: '1.15', percentPriceDown: '0.85', tradable: true, supportsGtx: true, supportsHidden: false,
+        }));
+      },
+      tickers24h: async (): Promise<AsterTicker24h[]> => syms.map(symbol => ({ symbol, lastPrice: '1.0000', quoteVolume: '200000', count: 100 })),
+      premiumIndex: async (): Promise<AsterPremiumIndex[]> => syms.map(symbol => ({ symbol, markPrice: '1.0000', indexPrice: '1.0000', lastFundingRate: '0.0001', nextFundingTime: clock + 3_600_000 })),
+      depth: async (symbol): Promise<AsterDepth> => ({
+        symbol, bids: [['0.9999', '50000']], asks: [['1.0001', '50000']], lastUpdateId: 1, venueTime: clock, receivedAt: clock,
+      }),
+      setLeverage: async (_acct, symbol, lev) => {
+        setLevCalls.push(`${symbol}:${lev}`);
+        if (symbol.startsWith('FAIL')) throw new Error('max leverage 3x exceeded');
+        return { symbol, leverage: lev };
+      },
+    });
+    const dummyWs = (): WsLike => ({
+      readyState: 1,
+      addEventListener() {},
+      removeEventListener() {},
+      send() {},
+      close() {},
+    });
+    const engine = new WickEngine({
+      dataDir: engDir,
+      asterAccountName: 'aster-test',
+      asterAccountId: '0x0000000000000000000000000000000000000014',
+      binanceSource: 'dedicated',
+      binanceBinding: BINDING,
+      aster: asterApi,
+      binance: makeFakeBinanceConnector(),
+      l205Check: async () => ({ blocked: new Map() }),
+      wsFactory: dummyWs,
+      asterWsFactory: dummyWs,
+      now: () => clock,
+      log: () => undefined,
+      allowAutoResume: false,
+      fetchImpl: (async (input) => {
+        const url = String(input);
+        if (url.includes('exchangeInfo')) {
+          return new Response(JSON.stringify({
+            symbols: syms.map(symbol => ({
+              symbol, baseAsset: symbol.slice(0, -4), quoteAsset: 'USDT', marginAsset: 'USDT', status: 'TRADING',
+              contractType: 'PERPETUAL', underlyingType: 'COIN', underlyingSubType: [],
+              filters: [
+                { filterType: 'PRICE_FILTER', tickSize: '0.0001' },
+                { filterType: 'LOT_SIZE', stepSize: '1', minQty: '1', maxQty: '1000000' },
+                { filterType: 'MARKET_LOT_SIZE', stepSize: '1', minQty: '1', maxQty: '1000000' },
+                { filterType: 'MIN_NOTIONAL', notional: '5' },
+              ],
+            })),
+          }));
+        }
+        if (url.includes('ticker/24hr')) {
+          return new Response(JSON.stringify(syms.map(symbol => ({ symbol, lastPrice: '1.0000', quoteVolume: '10000000' }))));
+        }
+        if (url.includes('premiumIndex')) {
+          return new Response(JSON.stringify(syms.map(symbol => ({ symbol, markPrice: '1.0000', lastFundingRate: '0.0001', nextFundingTime: clock + 3_600_000 }))));
+        }
+        return new Response(JSON.stringify({ bids: [['0.9999', '50000']], asks: [['1.0001', '50000']] }));
+      }) as typeof fetch,
+    });
+    const sig = new AbortController().signal;
+    await engine.initialize(sig);
+    const internal = engine as unknown as {
+      status: string;
+      mode: string;
+      lastScanAt: number;
+      universe: UniverseSnapshot;
+      stepOnce: (signal: AbortSignal) => Promise<void>;
+      refreshUniverse: (signal: AbortSignal) => Promise<void>;
+    };
+    await internal.refreshUniverse(sig);
+    assert.equal(internal.universe.active.length, 6);
+    assert.equal(allRulesCount, 1);
+    assert.ok(internal.lastScanAt > 0);
+
+    // saveConfig toggling Tier C L1 -> 0 must reset lastScanAt = 0 and trigger immediate rescan on next stepOnce
+    const curState = engine.stateView();
+    await engine.saveConfig({
+      requestId: 'req-toggle-tierc',
+      expectedRevision: curState.configRevision,
+      config: {
+        ...curState.config,
+        tierC: { ...curState.config.tierC, levels: [{ bps: 100, notionalUsd: 0 }, { bps: 180, notionalUsd: 0 }, { bps: 300, notionalUsd: 0 }] },
+      },
+    }, 'sess-1');
+    assert.equal(internal.lastScanAt, 0, '切换 C 档开关后须立即归零 lastScanAt 触发重扫');
+
+    // ensureLeverages failure backoff: FAIL1/FAIL2 fail once, then stay backed off for 120s while OK1..OK4 all succeed!
+    internal.status = 'running';
+    internal.mode = 'live';
+    engine.feed.start();
+    const feedAll = () => {
+      for (const s of syms) engine.feed.ingestPayload({ s, b: '0.9999', B: '1000', a: '1.0001', A: '1000', T: clock });
+    };
+    feedAll();
+    await internal.stepOnce(sig);
+    await new Promise(r => setTimeout(r, 30));
+    assert.equal(allRulesCount, 2, 'saveConfig 重置 lastScanAt 后须在下一拍立即重扫');
+    clock += 1_000;
+    feedAll();
+    await internal.stepOnce(sig);
+    await new Promise(r => setTimeout(r, 20));
+    clock += 1_000;
+    feedAll();
+    await internal.stepOnce(sig);
+    await new Promise(r => setTimeout(r, 20));
+
+    assert.equal(setLevCalls.filter(c => c === 'FAIL1USDT:5').length, 1, '杠杆设置失败的标的须在 120s 退避期内不再重复冲击接口');
+    assert.equal(setLevCalls.filter(c => c === 'FAIL2USDT:5').length, 1);
+    for (const okSym of ['OK1USDT', 'OK2USDT', 'OK3USDT', 'OK4USDT']) {
+      assert.ok(setLevCalls.includes(`${okSym}:5`), `${okSym} 不得被前面失败标的饿死`);
+    }
+    await engine.drain();
+  } finally {
+    cleanDir(engDir);
   }
 });

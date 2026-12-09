@@ -590,7 +590,7 @@ export function openWickStore(dir: string, now: () => number = Date.now, account
     getConfig(): WickConfigRow {
       const row = stmtGetConfig.get() as { revision: number; updated_at: number; json: string };
       return {
-        config: normalizeWickConfig(JSON.parse(row.json), DEFAULT_WICK_CONFIG),
+        config: normalizeWickConfig(JSON.parse(row.json), DEFAULT_WICK_CONFIG, { allowLegacyDefaults: true }),
         revision: row.revision,
         updatedAt: row.updated_at,
       };

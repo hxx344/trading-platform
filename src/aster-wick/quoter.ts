@@ -26,7 +26,7 @@ const EMA_ALPHA = 0.08;
 const MAX_EMA_BASIS_BPS = 25;
 const MIN_BARE_BOOK_SAFE_BPS = 15;
 const MAX_CANCEL_CHECKS = 3;
-const BASIS_POLL_BATCH_SIZE = 5;
+const BASIS_POLL_BATCH_SIZE = 8;
 const EMA_SAMPLE_MIN_INTERVAL_MS = 10_000;
 const SHADOW_GTX_REJECT_LOG_INTERVAL_MS = 30_000;
 const ASTER_WS_BOOK_FRESHNESS_MS = 30_000;
@@ -199,13 +199,16 @@ export class WickQuoter {
   private readonly orderToSlot = new Map<string, string>();
   private readonly emaBasis = new Map<string, number>();
   private readonly lastEmaSampleAt = new Map<string, number>();
-  private readonly basisSamples = new Map<string, { at: number; absBps: number }[]>();
+  private readonly basisSamples = new Map<string, { at: number; rawBps: number; absBps: number }[]>();
+  /** Latches dynamic basis pause per scan epoch (`symbol -> scannedAt`) so expiry fails closed until calm hysteresis confirms. */
+  private readonly dynamicBasisPaused = new Map<string, number>();
   private readonly lastShadowRejectLogAt = new Map<string, number>();
   private readonly momentumCool = new Map<string, { buyUntil: number; sellUntil: number }>();
   private readonly refreshStamps: number[] = [];
   private readonly inFlightOps = new Set<Promise<unknown>>();
   private cancelAllEpoch = 0;
   private basisCursor = 0;
+  private pausedBasisCursor = 0;
 
   constructor(deps: QuoterDeps) {
     this.asterAccountId = deps.asterAccountId;
@@ -248,35 +251,55 @@ export class WickQuoter {
     this.lastEmaSampleAt.set(symbol, at);
     const prevSamples = this.basisSamples.get(symbol);
     const lastSample = prevSamples?.at(-1);
+    const sample = { at, rawBps, absBps: Math.abs(rawBps) };
     if (!lastSample || at < lastSample.at) {
-      this.basisSamples.set(symbol, [{ at, absBps: Math.abs(rawBps) }]);
+      this.basisSamples.set(symbol, [sample]);
     } else if (at - lastSample.at >= EMA_SAMPLE_MIN_INTERVAL_MS) {
       const nextSamples = prevSamples!.length >= 3
-        ? [...prevSamples!.slice(-2), { at, absBps: Math.abs(rawBps) }]
-        : [...prevSamples!, { at, absBps: Math.abs(rawBps) }];
+        ? [...prevSamples!.slice(-2), sample]
+        : [...prevSamples!, sample];
       this.basisSamples.set(symbol, nextSamples);
     }
     return rounded;
   }
 
+  /** Return the latest fresh post-scan signed basis (bps) for UI visibility, or null when absent/expired. */
+  getFreshLiveBasisBps(symbol: string, scannedAt = 0): number | null {
+    const samples = this.basisSamples.get(symbol);
+    if (!samples?.length) return null;
+    const at = this.now();
+    const last = samples.at(-1)!;
+    if (last.at <= scannedAt || last.at > at || at - last.at > BASIS_DYNAMIC_SAMPLE_TTL_MS) return null;
+    return Number(last.rawBps.toFixed(2));
+  }
+
   /**
    * Resolve effective basisPaused combining scan snapshot with fresh post-scan 10s-spaced basis samples:
-   * - Unpauses a scan-paused symbol after 2 consecutive calm samples (<= 0.8 * maxLiveBasisBps)
+   * - Fail-closed once paused (either by scan or dynamically latched): only unpauses after 2 consecutive fresh calm samples (<= 0.8 * maxLiveBasisBps)
    * - Pauses an active symbol only after 3 consecutive wide samples (> maxLiveBasisBps, >=20s) so 1-5s wicks never cancel quotes
+   * - A newer scan epoch (`scannedAt` changed) supersedes prior dynamic pause latches
    */
   isBasisPaused(entry: UniverseSymbolEntry, config: WickConfig, scannedAt = 0): boolean {
+    const dynScanAt = this.dynamicBasisPaused.get(entry.symbol);
+    if (dynScanAt !== undefined && dynScanAt !== scannedAt) {
+      this.dynamicBasisPaused.delete(entry.symbol);
+    }
+    const latched = this.dynamicBasisPaused.get(entry.symbol) === scannedAt;
     const samples = this.basisSamples.get(entry.symbol);
-    if (!samples?.length) return entry.basisPaused;
     const at = this.now();
-    const fresh = samples.filter(s => s.at > scannedAt && s.at <= at && at - s.at <= BASIS_DYNAMIC_SAMPLE_TTL_MS);
-    if (entry.basisPaused) {
-      if (fresh.length >= 2) {
-        const resumeCap = config.maxLiveBasisBps * BASIS_UNPAUSE_RATIO;
-        if (fresh.slice(-2).every(s => s.absBps <= resumeCap)) return false;
+    const fresh = samples
+      ? samples.filter(s => s.at > scannedAt && s.at <= at && at - s.at <= BASIS_DYNAMIC_SAMPLE_TTL_MS)
+      : [];
+    const resumeCap = config.maxLiveBasisBps * BASIS_UNPAUSE_RATIO;
+    if (entry.basisPaused || latched) {
+      if (fresh.length >= 2 && fresh.slice(-2).every(s => s.absBps <= resumeCap)) {
+        if (latched) this.dynamicBasisPaused.delete(entry.symbol);
+        return false;
       }
       return true;
     }
     if (fresh.length >= 3 && fresh.slice(-3).every(s => s.absBps > config.maxLiveBasisBps)) {
+      this.dynamicBasisPaused.set(entry.symbol, scannedAt);
       return true;
     }
     return false;
@@ -483,21 +506,24 @@ export class WickQuoter {
           const level = profile.levels[tierIdx]!;
           const key = this.slotKey(entry.symbol, side, tier);
           const slot = this.ensureSlot(key, entry.symbol, side, tier);
+          const existingOrderNotional = (): number => (slot.order ? Number(mul(slot.order.qty, slot.order.price)) : 0);
 
           const tier1Cooling = tier === 1 && cool !== undefined && (side === 'buy' ? cool.buyUntil > at : cool.sellUntil > at);
           if (tier1Cooling) {
-            if (slot.order && !slot.inFlight && !slot.awaitingCancelTerminal) {
+            if ((slot.order || slot.inFlight) && !slot.awaitingCancelTerminal) {
               await this.cancelSlot(key, mode, signal, true, 'momentum_cooling');
             }
+            sideNotionalAccum += existingOrderNotional();
             continue;
           }
 
           const remainingCap = profile.maxSymbolSideUsd - sideNotionalAccum;
           const levelUsd = Math.min(level.notionalUsd, remainingCap);
           if (levelUsd <= 0) {
-            if (slot.order && !slot.inFlight && !slot.awaitingCancelTerminal) {
+            if ((slot.order || slot.inFlight) && !slot.awaitingCancelTerminal) {
               await this.cancelSlot(key, mode, signal, true, level.notionalUsd <= 0 ? 'tier_disabled' : 'cap_exceeded');
             }
+            sideNotionalAccum += existingOrderNotional();
             continue;
           }
 
@@ -512,15 +538,19 @@ export class WickQuoter {
             entry.rules.asterTickSize,
             side,
           );
-          if (isZero(desiredPrice)) continue;
+          if (isZero(desiredPrice)) {
+            sideNotionalAccum += existingOrderNotional();
+            continue;
+          }
 
           // Ensure post-only safety margin vs both anchor and bare Binance book (P1-3)
           const anchorDistBps = this.orderDistanceBps(desiredPrice, anchor, side);
           const bareDistBps = this.orderDistanceBps(desiredPrice, binTick.mid, side);
           if (anchorDistBps < targetBps - config.shrinkTriggerBps || bareDistBps < MIN_BARE_BOOK_SAFE_BPS) {
-            if (slot.order && !slot.inFlight && !slot.awaitingCancelTerminal) {
+            if ((slot.order || slot.inFlight) && !slot.awaitingCancelTerminal) {
               await this.cancelSlot(key, mode, signal, true, 'safety_margin');
             }
+            sideNotionalAccum += existingOrderNotional();
             continue;
           }
 
@@ -532,15 +562,19 @@ export class WickQuoter {
             || cmp(desiredQty, entry.rules.asterMaxQty) > 0
             || cmp(desiredQty, entry.rules.binanceMaxQty) > 0
           ) {
+            sideNotionalAccum += existingOrderNotional();
             continue;
           }
           const notional = mul(desiredQty, desiredPrice);
           if (cmp(notional, entry.rules.asterMinNotional) < 0 || cmp(notional, entry.rules.binanceMinNotional) < 0) {
+            sideNotionalAccum += existingOrderNotional();
             continue;
           }
-          sideNotionalAccum += Number(notional);
 
-          if (slot.inFlight || slot.awaitingCancelTerminal) continue; // Phase A strict wait!
+          if (slot.inFlight || slot.awaitingCancelTerminal) {
+            sideNotionalAccum += Math.max(Number(notional), existingOrderNotional());
+            continue; // Phase A strict wait!
+          }
 
           if (slot.order) {
             const curDistBps = this.orderDistanceBps(slot.order.price, anchor, side);
@@ -552,6 +586,7 @@ export class WickQuoter {
             } else if (tooFar && this.canSpendRefresh(config.maxRestRefreshPerMin, at)) {
               await this.cancelSlot(key, mode, signal, false, 'too_far');
             }
+            sideNotionalAccum += existingOrderNotional();
             continue;
           }
 
@@ -577,6 +612,7 @@ export class WickQuoter {
             }
             continue;
           }
+          sideNotionalAccum += Number(notional);
           await this.placeSlot(slot, desiredPrice, desiredQty, anchor, targetBps, mode, signal, config.bookFreshnessMs, config.symbolBookFreshnessMs);
         }
       }
@@ -707,18 +743,35 @@ export class WickQuoter {
     }
   }
 
-  /** Round-robin basis refresh & shadow virtual book fallback (skips REST depth when Aster WS cache is fresh). */
+  /** Round-robin basis refresh & shadow virtual book fallback (prioritizes basis-paused symbols; skips REST depth when Aster WS cache is fresh). */
   async pollShadowAndBasis(
     universe: readonly UniverseSymbolEntry[],
     mode: WickMode,
     signal: AbortSignal,
     config?: WickConfig,
+    universeScannedAt = 0,
   ): Promise<void> {
     if (universe.length === 0) return;
     const count = Math.min(BASIS_POLL_BATCH_SIZE, universe.length);
-    for (let i = 0; i < count; i++) {
-      if (signal.aborted) return;
+    const batch: UniverseSymbolEntry[] = [];
+    const seen = new Set<string>();
+    const paused = universe.filter(u => (config ? this.isBasisPaused(u, config, universeScannedAt) : u.basisPaused));
+    const pausedQuota = paused.length > 0 ? Math.min(paused.length, Math.max(1, count - 2)) : 0;
+    for (let i = 0; i < pausedQuota; i++) {
+      const entry = paused[(this.pausedBasisCursor++) % paused.length]!;
+      if (!seen.has(entry.symbol)) {
+        seen.add(entry.symbol);
+        batch.push(entry);
+      }
+    }
+    for (let tried = 0; batch.length < count && tried < universe.length; tried++) {
       const entry = universe[(this.basisCursor++) % universe.length]!;
+      if (seen.has(entry.symbol)) continue;
+      seen.add(entry.symbol);
+      batch.push(entry);
+    }
+    for (const entry of batch) {
+      if (signal.aborted) return;
       const binTick = config
         ? this.feed.getFreshBook(entry.symbol, config.bookFreshnessMs, config.symbolBookFreshnessMs)
         : this.feed.getBook(entry.symbol);

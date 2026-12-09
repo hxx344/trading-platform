@@ -249,6 +249,8 @@ export class WickEngine {
   private readonly universeBySymbol = new Map<string, UniverseSymbolEntry>();
   /** Tracks `${symbol}:${leverage}` confirmed on Aster (P2-3). */
   private readonly leverageConfirmed = new Set<string>();
+  private readonly leverageInFlight = new Set<string>();
+  private readonly leverageBackoffUntil = new Map<string, number>();
   private readonly nakedSince = new Map<string, number>();
   private readonly shadowPositionSymbols = new Set<string>();
 
@@ -2018,6 +2020,7 @@ export class WickEngine {
     const ema = this.quoter.getEmaBasisMap();
     const active = this.universe.active.map(u => ({
       ...u,
+      liveBasisBps: this.quoter.getFreshLiveBasisBps(u.symbol, this.universe.scannedAt) ?? u.liveBasisBps,
       basisPaused: this.quoter.isBasisPaused(u, this.config, this.universe.scannedAt),
       emaBasisBps: ema.get(u.symbol) ?? u.emaBasisBps,
       momentumCoolingUntil: this.quoter.getMomentumCoolUntil(u.symbol),
@@ -2102,6 +2105,7 @@ export class WickEngine {
       || prev.tierBMaxSlip2kBps !== next.tierBMaxSlip2kBps
       || prev.tierCMinDepth50BpsUsd !== next.tierCMinDepth50BpsUsd
       || prev.tierCMaxSlip500Bps !== next.tierCMaxSlip500Bps
+      || (prev.tierC.levels[0].notionalUsd > 0) !== (next.tierC.levels[0].notionalUsd > 0)
       || prev.maxPriceDivergencePct !== next.maxPriceDivergencePct
       || prev.maxLiveBasisBps !== next.maxLiveBasisBps
       || prev.maxAbsFundingRatePct !== next.maxAbsFundingRatePct
@@ -2248,15 +2252,30 @@ export class WickEngine {
     }
   }
 
-  /** Ensure target leverage is confirmed on Aster before quoting each live symbol (P2-3). */
+  /** Ensure target leverage is confirmed on Aster before quoting each live symbol, with dedup & failure backoff (P2-3). */
   private async ensureLeverages(entries: readonly UniverseSymbolEntry[], signal: AbortSignal): Promise<void> {
     const targetLev = this.config.leverage;
     for (const u of entries) {
       const key = `${u.symbol}:${targetLev}`;
-      if (this.leverageConfirmed.has(key) || signal.aborted) continue;
-      await this.aster.setLeverage(this.asterAccountId, u.symbol, targetLev, { signal }).then(() => {
+      const at = this.now();
+      if (
+        signal.aborted
+        || this.leverageConfirmed.has(key)
+        || this.leverageInFlight.has(key)
+        || (this.leverageBackoffUntil.get(key) ?? 0) > at
+      ) {
+        continue;
+      }
+      this.leverageInFlight.add(key);
+      try {
+        await this.aster.setLeverage(this.asterAccountId, u.symbol, targetLev, { signal });
         this.leverageConfirmed.add(key);
-      }).catch(() => undefined);
+        this.leverageBackoffUntil.delete(key);
+      } catch {
+        this.leverageBackoffUntil.set(key, this.now() + 120_000);
+      } finally {
+        this.leverageInFlight.delete(key);
+      }
     }
   }
 
@@ -2507,11 +2526,13 @@ export class WickEngine {
       this.recorder.markOutage('aster', 'Aster 公开行情流断开', at);
     }
     this.lastAsterFeedConnected = asterFeedConnected;
-    const basisCadence = this.mode === 'shadow' && !asterFeedConnected ? 5_000 : BASIS_POLL_MS;
+    const basisCadence = !asterFeedConnected
+      ? (this.mode === 'shadow' ? 5_000 : 10_000)
+      : BASIS_POLL_MS;
     if ((this.status === 'running' || this.status === 'shadow') && at - this.lastBasisPollAt >= basisCadence && !this.basisPollInFlight) {
       this.basisPollInFlight = true;
       this.lastBasisPollAt = at;
-      void this.quoter.pollShadowAndBasis(this.universe.active, this.mode, signal, this.config)
+      void this.quoter.pollShadowAndBasis(this.universe.active, this.mode, signal, this.config, this.universe.scannedAt)
         .catch(error => { this.log(`基差与影子盘口轮询异常：${sanitizeErrorText(error)}`); })
         .finally(() => { this.basisPollInFlight = false; });
     }
@@ -2544,9 +2565,15 @@ export class WickEngine {
         const lev = this.config.leverage;
         const missingLev = this.universe.active.filter(u => !blocked.has(u.symbol) && !this.leverageConfirmed.has(`${u.symbol}:${lev}`));
         if (missingLev.length > 0) {
-          void this.ensureLeverages(missingLev.slice(0, 5), signal).catch(err => {
-            if (!this.dbClosed) this.log(`设置杠杆异常：${sanitizeErrorText(err)}`);
+          const retryable = missingLev.filter(u => {
+            const key = `${u.symbol}:${lev}`;
+            return !this.leverageInFlight.has(key) && (this.leverageBackoffUntil.get(key) ?? 0) <= at;
           });
+          if (retryable.length > 0) {
+            void this.ensureLeverages(retryable.slice(0, 5), signal).catch(err => {
+              if (!this.dbClosed) this.log(`设置杠杆异常：${sanitizeErrorText(err)}`);
+            });
+          }
           for (const m of missingLev) blocked.add(m.symbol);
         }
       }

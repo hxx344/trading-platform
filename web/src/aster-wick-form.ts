@@ -346,6 +346,7 @@ export function applyBalancedL1Preset(draft: WickConfigDraft): WickConfigDraft {
     tierCBps3: '300',
     tierCUsd3: '0',
     tierCMaxSideUsd: '600',
+    shrinkTriggerBps: '25',
     leverage: '5',
     momentum1sBps: '45',
     momentumCooldownSec: '8',
@@ -419,13 +420,14 @@ export function validateDraft(draft: WickConfigDraft, base: WickConfig): { ok: t
   if (bUsd1 + bUsd2 + bUsd3 > bMax * 2) errors.push('B 档三档金额之和不能超过单币单侧上限的 2 倍');
 
   const cBps1 = parseFieldNum(draft.tierCBps1, 'C 档第 1 档偏离(bps)', 20, 900, errors);
-  const cUsd1 = parseLevelNotional(draft.tierCUsd1, 'C 档第 1 档金额($)', false, errors);
+  const cUsd1 = parseLevelNotional(draft.tierCUsd1, 'C 档第 1 档金额($)', true, errors);
   const cBps2 = parseFieldNum(draft.tierCBps2, 'C 档第 2 档偏离(bps)', 20, 900, errors);
   const cUsd2 = parseLevelNotional(draft.tierCUsd2, 'C 档第 2 档金额($)', true, errors);
   const cBps3 = parseFieldNum(draft.tierCBps3, 'C 档第 3 档偏离(bps)', 20, 900, errors);
   const cUsd3 = parseLevelNotional(draft.tierCUsd3, 'C 档第 3 档金额($)', true, errors);
   const cMax = parseFieldNum(draft.tierCMaxSideUsd, 'C 档单币单侧上限($)', 50, 100_000, errors);
   if (!(cBps1 < cBps2 && cBps2 < cBps3)) errors.push('C 档三档偏离 bps 必须严格递增');
+  if (cUsd1 === 0 && (cUsd2 > 0 || cUsd3 > 0)) errors.push('C 档第 1 档为 0（禁用整档）时，第 2、3 档金额也必须为 0');
   if (cMax < cUsd1) errors.push('C 档单币单侧上限不能小于第 1 档金额');
   if (cUsd1 + cUsd2 + cUsd3 > cMax * 2) errors.push('C 档三档金额之和不能超过单币单侧上限的 2 倍');
 

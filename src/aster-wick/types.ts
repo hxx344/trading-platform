@@ -656,7 +656,12 @@ function readLevelNotional(obj: Record<string, unknown>, fallback: number, allow
   return raw;
 }
 
-function readTierProfile(raw: unknown, fallback: WickTierProfile, label: string): WickTierProfile {
+function readTierProfile(
+  raw: unknown,
+  fallback: WickTierProfile,
+  label: string,
+  allowDisableTier = false,
+): WickTierProfile {
   if (raw === undefined) return { levels: [{ ...fallback.levels[0] }, { ...fallback.levels[1] }, { ...fallback.levels[2] }], maxSymbolSideUsd: fallback.maxSymbolSideUsd };
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new ContractError(400, 'invalid_config', `${label} 必须是对象`);
   const obj = raw as Record<string, unknown>;
@@ -666,11 +671,14 @@ function readTierProfile(raw: unknown, fallback: WickTierProfile, label: string)
     if (!item || typeof item !== 'object' || Array.isArray(item)) throw new ContractError(400, 'invalid_config', `${label} 第 ${idx + 1} 档无效`);
     const rec = item as Record<string, unknown>;
     const bps = readNum(rec, 'bps', fallback.levels[idx]!.bps, 20, 900);
-    const notionalUsd = readLevelNotional(rec, fallback.levels[idx]!.notionalUsd, idx > 0, `${label} 第 ${idx + 1} 档 notionalUsd`);
+    const notionalUsd = readLevelNotional(rec, fallback.levels[idx]!.notionalUsd, idx > 0 || allowDisableTier, `${label} 第 ${idx + 1} 档 notionalUsd`);
     return { bps, notionalUsd };
   }) as [WickTierLevel, WickTierLevel, WickTierLevel];
   if (!(levels[0].bps < levels[1].bps && levels[1].bps < levels[2].bps)) {
     throw new ContractError(400, 'invalid_config', `${label} 三档偏离 bps 必须严格递增`);
+  }
+  if (allowDisableTier && levels[0].notionalUsd === 0 && (levels[1].notionalUsd > 0 || levels[2].notionalUsd > 0)) {
+    throw new ContractError(400, 'invalid_config', `${label} 第 1 档为 0（禁用整档）时，第 2、3 档金额也必须为 0`);
   }
   const sumUsd = levels[0].notionalUsd + levels[1].notionalUsd + levels[2].notionalUsd;
   const maxSymbolSideUsd = readNum(obj, 'maxSymbolSideUsd', fallback.maxSymbolSideUsd, 50, 100_000);
@@ -683,7 +691,11 @@ function readTierProfile(raw: unknown, fallback: WickTierProfile, label: string)
   return { levels, maxSymbolSideUsd };
 }
 
-export function normalizeWickConfig(input: unknown, base: WickConfig = DEFAULT_WICK_CONFIG): WickConfig {
+export function normalizeWickConfig(
+  input: unknown,
+  base: WickConfig = DEFAULT_WICK_CONFIG,
+  options?: { allowLegacyDefaults?: boolean },
+): WickConfig {
   if (!input || typeof input !== 'object' || Array.isArray(input)) {
     throw new ContractError(400, 'invalid_config', '策略配置必须为对象');
   }
@@ -696,7 +708,19 @@ export function normalizeWickConfig(input: unknown, base: WickConfig = DEFAULT_W
 
   const tierA = readTierProfile(obj.tierA, base.tierA, 'A 档配置');
   const tierB = readTierProfile(obj.tierB, base.tierB, 'B 档配置');
-  let tierC = readTierProfile(obj.tierC, base.tierC, 'C 档配置');
+  // Legacy DB rows written before tierC existed keep Tier C disabled (all levels = 0) until user opts in.
+  const legacyOmittedTierC = Boolean(options?.allowLegacyDefaults && obj.tierC === undefined);
+  const tierCFallback: WickTierProfile = legacyOmittedTierC
+    ? {
+        levels: [
+          { ...base.tierC.levels[0], notionalUsd: 0 },
+          { ...base.tierC.levels[1], notionalUsd: 0 },
+          { ...base.tierC.levels[2], notionalUsd: 0 },
+        ],
+        maxSymbolSideUsd: base.tierC.maxSymbolSideUsd,
+      }
+    : base.tierC;
+  let tierC = readTierProfile(obj.tierC, tierCFallback, 'C 档配置', true);
   const hedgeSlip1Bps = readNum(obj, 'hedgeSlip1Bps', base.hedgeSlip1Bps, 5, 300);
   const hedgeSlip2Bps = readNum(obj, 'hedgeSlip2Bps', base.hedgeSlip2Bps, 10, 500);
   if (hedgeSlip2Bps < hedgeSlip1Bps) {
@@ -707,9 +731,8 @@ export function normalizeWickConfig(input: unknown, base: WickConfig = DEFAULT_W
     throw new ContractError(400, 'invalid_config', '逆向逼近撤单阈值必须小于 A/B/C 档第 1 档偏离');
   }
   if (shrinkTriggerBps >= tierC.levels[0].bps) {
-    // Legacy DB rows saved before tierC existed may carry shrinkTriggerBps === 100 with A/B L1 > 100.
-    // Auto-lift omitted tierC default instead of crashing startup config load.
-    if (obj.tierC === undefined && obj.tierA !== undefined) {
+    // Only legacy DB loads (allowLegacyDefaults) may auto-lift omitted tierC.L1 for extreme shrinkTriggerBps === 100.
+    if (legacyOmittedTierC) {
       const l1 = Math.min(900, shrinkTriggerBps + 10);
       const l2 = Math.min(900, Math.max(tierC.levels[1].bps, l1 + 20));
       const l3 = Math.min(900, Math.max(tierC.levels[2].bps, l2 + 20));

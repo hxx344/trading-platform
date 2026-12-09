@@ -434,10 +434,10 @@ test('回退规则表：每个顶层配置键都有引入版本，且该版本�
 });
 
 test('回退预览：下线 ASTER 配对后回到之前的版本，pairs 引用的账户缺密钥或空配置没有 pairs 时阻断', () => {
-  assert.equal(PAIRS_RETIRED_IN, 'v0.243.0');
+  assert.equal(PAIRS_RETIRED_IN, 'v0.244.0');
   assert.ok(ROLLBACK_KNOWN_RELEASES.includes(PAIRS_RETIRED_IN));
   const pairs = [{ id: 'xau', main: 'main', long: 'long-1', short: 'short-1' }];
-  const back = (state: RollbackFacts) => report(PAIRS_RETIRED_IN, 'v0.242.0', state);
+  const back = (state: RollbackFacts) => report(PAIRS_RETIRED_IN, 'v0.243.0', state);
 
   // The upgrade kept everything: compatible.
   const kept = back(facts({ config: { pairs }, secretAccounts: ['main', 'long-1', 'short-1', 'wick'] }));
@@ -489,7 +489,7 @@ test('回退预览：读取密钥文件 accounts 时只取账户名，不带出�
     assert.deepEqual(state.secretAccounts, ['main', 'long-1']);
     assert.deepEqual(state.secretKeys, ['accounts']);
     assertNoSecrets(state.secretAccounts);
-    const answer = evaluateRollback({ current: PAIRS_RETIRED_IN, target: 'v0.242.0', facts: state, now: 1 }) as RollbackPreviewReport;
+    const answer = evaluateRollback({ current: PAIRS_RETIRED_IN, target: 'v0.243.0', facts: state, now: 1 }) as RollbackPreviewReport;
     assert.deepEqual(item(answer, 'retired-pairs-accounts').evidence, ['密钥文件缺少 pairs 引用的账户：short-1']);
     assertNoSecrets(answer);
     assert.deepEqual(bytes([configPath, secretsPath]), before);

@@ -238,6 +238,14 @@ export class AsterClient {
     this.pumpSigner(key);
   }
 
+  /** Restores a signer's in-flight concurrency back to this client's configured default. */
+  resetSignerConcurrency(signer: string): void {
+    const key = signer.trim().toLowerCase();
+    if (!key) return;
+    this.signerLimits.delete(key);
+    this.pumpSigner(key);
+  }
+
   private limitFor(key: string): number {
     return this.signerLimits.get(key) ?? this.defaultMaxConcurrentPerSigner;
   }

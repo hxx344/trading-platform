@@ -1413,12 +1413,12 @@ export class WickEngine {
     let wake!: () => void;
     const wakePromise = new Promise<void>(resolve => { wake = resolve; });
     this.loopWakeResolve = wake;
-    if (this.fastWakeRequested && !this.fastWakeTimer) {
+    if (this.fastWakeRequested && !this.fastWakeTimer && waitMs > FAST_WAKE_DEBOUNCE_MS) {
       this.fastWakeTimer = setTimeout(() => {
         this.fastWakeTimer = null;
         if (this.loopWakeResolve === wake) this.loopWakeResolve = null;
         wake();
-      }, Math.min(waitMs, FAST_WAKE_DEBOUNCE_MS));
+      }, FAST_WAKE_DEBOUNCE_MS);
       this.fastWakeTimer.unref?.();
     }
     try {
@@ -2519,9 +2519,9 @@ export class WickEngine {
       }
     }
 
-    // Sweep any lingering catch orders if paused/halted (belt-and-suspenders for Round-2 P0-1)
+    // Sweep any lingering catch orders if paused/halted (belt-and-suspenders for Round-2 P0-1, throttled to 5s per slot)
     if ((this.status === 'paused' || this.status === 'halted') && this.quoter.activeOrderCount() > 0) {
-      await this.quoter.cancelAll(this.mode, signal).catch(err => {
+      await this.quoter.cancelAll(this.mode, signal, { repeatCooldownMs: 5_000 }).catch(err => {
         if (!this.dbClosed) this.log(`停机残留挂单清理异常：${sanitizeErrorText(err)}`);
       });
     }

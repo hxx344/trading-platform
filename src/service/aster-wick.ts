@@ -753,8 +753,12 @@ export function openAsterWick(
       if (streamTask) {
         await streamTask.catch(() => undefined);
       }
-      if (bumpedSignerConcurrency && typeof source.asterClient.setSignerConcurrency === 'function') {
-        source.asterClient.setSignerConcurrency(id.aster.signer, 1);
+      if (bumpedSignerConcurrency) {
+        if (typeof source.asterClient.resetSignerConcurrency === 'function') {
+          source.asterClient.resetSignerConcurrency(id.aster.signer);
+        } else if (typeof source.asterClient.setSignerConcurrency === 'function') {
+          source.asterClient.setSignerConcurrency(id.aster.signer, 1);
+        }
       }
       if (lock) {
         try { lock.release(); } catch { /* ignore */ }

@@ -17,7 +17,7 @@ import {
   type MarketOrderRequest,
   type ModifyLimitOrderRequest,
 } from '../aster/trading.ts';
-import type { VenueConnector } from '../connector.ts';
+import { VenueError, type VenueConnector } from '../connector.ts';
 import { add, cmp, floorToStep, isZero, mul, sub } from '../decimal.ts';
 import type { BinanceBookFeed } from './binance-feed.ts';
 import type { WickHedger } from './hedger.ts';
@@ -41,6 +41,7 @@ import {
 
 export { computePositionPnl } from './pnl.ts';
 const MAKER_REPRICE_MS = 2_000;
+const REST_DEPTH_MIN_INTERVAL_MS = 1_000;
 const UNCERTAIN_ASTER_BACKOFF_MS = [300, 1_000, 2_000, 4_000, 5_000];
 const BINANCE_TAKER_FEE_RATE = 0.0004;
 
@@ -114,6 +115,8 @@ export class WickUnwinder {
   /** Per-position queue serializing concurrent WS & HTTP unwind report arrivals. */
   private readonly reportQueues = new Map<string, Promise<void>>();
   private readonly ruleCache = new Map<string, { tickSize: string; commonQtyStep: string }>();
+  /** Caps non-forced REST depth fallback to <= 1Hz per symbol even during fast-wake ticks. */
+  private readonly restDepthCache = new Map<string, { bid: string; ask: string; at: number }>();
 
   constructor(deps: UnwinderDeps) {
     this.asterAccountId = deps.asterAccountId;
@@ -182,7 +185,13 @@ export class WickUnwinder {
    * Single unified idempotent entry for ALL `wk-u*` reports (Aster WS push, Scheme A HTTP reply, Scheme B HTTP reply).
    * Atomically claims `accounted_qty` delta in SQLite and dispatches ONLY the remaining Binance gap (P0-1/P0-2).
    */
-  async handleAsterUnwindUpdate(report: LimitOrderReport, config: WickConfig, signal: AbortSignal, storedFill = false): Promise<string> {
+  async handleAsterUnwindUpdate(
+    report: LimitOrderReport,
+    config: WickConfig,
+    signal: AbortSignal,
+    storedFill = false,
+    modifyMeta?: { authoritativePrice?: boolean; anchorPrice?: string },
+  ): Promise<string> {
     const prior = this.store.getOrder(report.clientOrderId);
     const positionId = this.orderToPos.get(report.clientOrderId) ?? prior?.positionId;
     try { assertWickReport(report, prior, 'unwind', 'live'); }
@@ -204,7 +213,7 @@ export class WickUnwinder {
       if (!isZero(report.filledQuantity)) this.onHaltRequired(`Aster 平仓成交 ${report.clientOrderId} 找不到关联仓位`, report.clientOrderId);
       return Promise.resolve('0');
     }
-    return this.enqueueReport(positionId, () => this.applyUnwindReportInternal(positionId, report, config, signal, storedFill));
+    return this.enqueueReport(positionId, () => this.applyUnwindReportInternal(positionId, report, config, signal, storedFill, modifyMeta));
   }
 
   /** Cancel any resting `wk-u*` unwind maker orders (called on stop/drain). */
@@ -275,6 +284,7 @@ export class WickUnwinder {
     config: WickConfig,
     signal: AbortSignal,
     storedFill: boolean,
+    modifyMeta?: { authoritativePrice?: boolean; anchorPrice?: string },
   ): Promise<string> {
     const at = this.now();
     const existing = this.store.getOrder(report.clientOrderId);
@@ -288,13 +298,21 @@ export class WickUnwinder {
       return '0';
     }
     // Replaying a price/quantity checkpoint supplies no new venue status or clock.
-    const merged = storedFill ? { ...existing, closedAt: isTerminalOrderStatus(existing.status) ? existing.closedAt ?? at : null } : mergeOrderMonotonic(existing, {
-      ...existing, exchangeOrderId: report.orderId || existing.exchangeOrderId,
-      price: report.price ?? existing.price, priceAt: report.updateTime,
-      filledQty: report.filledQuantity,
-      avgPrice: report.averagePrice, reportAt: report.updateTime, statusAt: report.updateTime, status: report.status,
-      updatedAt: at, closedAt: isTerminalOrderStatus(report.status) ? at : null,
-    });
+    const merged = storedFill
+      ? { ...existing, closedAt: isTerminalOrderStatus(existing.status) ? existing.closedAt ?? at : null }
+      : mergeOrderMonotonic(
+          existing,
+          {
+            ...existing, exchangeOrderId: report.orderId || existing.exchangeOrderId,
+            price: report.price ?? existing.price,
+            anchorPrice: modifyMeta?.anchorPrice ?? existing.anchorPrice,
+            priceAt: report.updateTime,
+            filledQty: report.filledQuantity,
+            avgPrice: report.averagePrice, reportAt: report.updateTime, statusAt: report.updateTime, status: report.status,
+            updatedAt: at, closedAt: isTerminalOrderStatus(report.status) ? at : null,
+          },
+          modifyMeta?.authoritativePrice ? { authoritativePrice: true } : undefined,
+        );
     let delta;
     try {
       // Retain the maximum observed quantity if accounting fails or the process stops before COMMIT.
@@ -412,17 +430,29 @@ export class WickUnwinder {
       }
 
       // Freshness-enforced Binance book on non-forced path (P1-5 / L100).
-      // Prefer fresh Aster public WS BBO to avoid 1Hz REST depth polling; fall back to REST depth when absent/stale.
+      // Prefer fresh Aster public WS BBO to avoid 1Hz REST depth polling; fall back to throttled REST depth (<= 1Hz/symbol) when absent/stale.
       const binTick = forced
         ? this.feed.getBook(freshPos.symbol)
         : this.feed.getFreshBook(freshPos.symbol, config.bookFreshnessMs, config.symbolBookFreshnessMs);
       const wsAstBook = this.getAsterBook?.(freshPos.symbol, Math.max(3_000, config.bookFreshnessMs)) ?? null;
-      const astDepth = wsAstBook ? null : await this.aster.depth(freshPos.symbol, 5, { signal }).catch(() => null);
-      const hasAstDepth = Boolean(wsAstBook || (astDepth && astDepth.bids.length && astDepth.asks.length));
+      let astBid: string | null = wsAstBook?.bid ?? null;
+      let astAsk: string | null = wsAstBook?.ask ?? null;
+      if (!wsAstBook) {
+        const cached = this.restDepthCache.get(freshPos.symbol);
+        if (!forced && cached && at - cached.at < REST_DEPTH_MIN_INTERVAL_MS) {
+          astBid = cached.bid;
+          astAsk = cached.ask;
+        } else {
+          const astDepth = await this.aster.depth(freshPos.symbol, 5, { signal }).catch(() => null);
+          if (astDepth && astDepth.bids.length && astDepth.asks.length) {
+            astBid = astDepth.bids[0]![0];
+            astAsk = astDepth.asks[0]![0];
+            this.restDepthCache.set(freshPos.symbol, { bid: astBid, ask: astAsk, at: this.now() });
+          }
+        }
+      }
+      const hasAstDepth = Boolean(astBid && astAsk);
       if (!forced && (!binTick || !hasAstDepth)) return;
-
-      const astBid = wsAstBook ? wsAstBook.bid : (astDepth && astDepth.bids.length ? astDepth.bids[0]![0] : null);
-      const astAsk = wsAstBook ? wsAstBook.ask : (astDepth && astDepth.asks.length ? astDepth.asks[0]![0] : null);
       const binBid = binTick?.bid ?? freshPos.binanceAvgPrice ?? freshPos.asterAvgPrice;
       const binAsk = binTick?.ask ?? freshPos.binanceAvgPrice ?? freshPos.asterAvgPrice;
 
@@ -775,51 +805,56 @@ export class WickUnwinder {
               beforeSend: () => {
                 const latest = this.store.getOrder(maker.clientOrderId);
                 if (!latest || isTerminalOrderStatus(latest.status) || !isZero(latest.filledQty) || latest.status === 'unknown') {
-                  throw new Error('平仓挂单在改单发送前状态已变化');
+                  throw new AsterOrderError('not-sent', '平仓挂单在改单发送前状态已变化', null);
                 }
               },
             },
           );
           if ('missing' in rep) {
-            const unk = mergeOrderMonotonic(this.store.getOrder(maker.clientOrderId) ?? maker, { ...maker, status: 'unknown', updatedAt: this.now() });
+            const queried = await this.aster.queryOrder(this.asterAccountId, curPos.symbol, maker.clientOrderId, { signal }).catch(() => null);
+            if (queried) {
+              await this.handleAsterUnwindUpdate(queried, config, signal);
+              const refreshed = this.store.getOrder(maker.clientOrderId);
+              state.makerOrder = !refreshed || isTerminalOrderStatus(refreshed.status) ? null : refreshed;
+              return;
+            }
+            const latest = this.store.getOrder(maker.clientOrderId) ?? maker;
+            if (isTerminalOrderStatus(latest.status)) {
+              state.makerOrder = null;
+              return;
+            }
+            const unk = mergeOrderMonotonic(latest, { ...latest, status: 'unknown', updatedAt: this.now() });
             this.store.upsertOrder(unk);
             state.makerOrder = isTerminalOrderStatus(unk.status) ? null : unk;
             return;
           }
-          const latest = this.store.getOrder(maker.clientOrderId) ?? maker;
-          assertWickReport(rep, latest, 'unwind', 'live');
-          const doneAt = this.now();
-          const merged = mergeOrderMonotonic(
-            latest,
-            {
-              ...latest,
-              exchangeOrderId: rep.orderId || latest.exchangeOrderId,
-              price: rep.price ?? desiredPrice,
-              anchorPrice: targetPrice,
-              priceAt: rep.updateTime,
-              filledQty: rep.filledQuantity,
-              avgPrice: rep.averagePrice,
-              reportAt: rep.updateTime,
-              statusAt: rep.updateTime,
-              status: rep.status,
-              updatedAt: doneAt,
-              closedAt: isTerminalOrderStatus(rep.status) ? doneAt : null,
-            },
-            { authoritativePrice: true },
-          );
-          this.store.upsertOrder(merged);
-          state.makerOrder = isTerminalOrderStatus(merged.status) ? null : merged;
-          state.lastRepriceAt = doneAt;
-          if (!isZero(rep.filledQuantity) || isTerminalOrderStatus(rep.status)) {
-            await this.handleAsterUnwindUpdate(rep, config, signal);
-          }
+          // Route authoritative modify receipt through serialized reportQueues (never write closedAt before fill accounting).
+          await this.handleAsterUnwindUpdate(rep, config, signal, false, { authoritativePrice: true, anchorPrice: targetPrice });
+          const refreshed = this.store.getOrder(maker.clientOrderId);
+          state.makerOrder = !refreshed || isTerminalOrderStatus(refreshed.status) ? null : refreshed;
+          state.lastRepriceAt = this.now();
           return;
         } catch (error) {
+          if (error instanceof VenueError && error.kind === 'not-sent') {
+            // Request was never transmitted (e.g. concurrent WS fill/cancel aborted beforeSend or budget exhausted): never taint with `unknown`.
+            const latest = this.store.getOrder(maker.clientOrderId);
+            state.makerOrder = !latest || isTerminalOrderStatus(latest.status) ? null : latest;
+            return;
+          }
           if (error instanceof AsterOrderError && error.kind === 'rejected') {
-            await this.cancelMakerOrder(maker, config, signal);
+            const latest = this.store.getOrder(maker.clientOrderId);
+            if (!latest || isTerminalOrderStatus(latest.status)) {
+              state.makerOrder = null;
+              return;
+            }
+            await this.cancelMakerOrder(latest, config, signal);
             return;
           }
           const latest = this.store.getOrder(maker.clientOrderId) ?? maker;
+          if (isTerminalOrderStatus(latest.status)) {
+            state.makerOrder = null;
+            return;
+          }
           const unk = mergeOrderMonotonic(latest, { ...latest, status: 'unknown', updatedAt: this.now() });
           this.store.upsertOrder(unk);
           state.makerOrder = isTerminalOrderStatus(unk.status) ? null : unk;

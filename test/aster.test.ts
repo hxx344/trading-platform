@@ -532,6 +532,34 @@ test('ASTER 传输并发与三车道调度：setSignerConcurrency 允许有界�
   // ADL priority still succeeds using reserve
   fake.script('GET /fapi/v3/openOrders', () => json([]));
   await client.signed(LONG, { method: 'GET', path: '/fapi/v3/openOrders', params: { symbol: 'BTCUSDT' }, weight: 1, priority: 'adl', withUser: true }, { signal: signal() });
+
+  // 4. resetSignerConcurrency restores configured default concurrency (not hardcoded 1)
+  const { fake: fake2 } = setup();
+  const customClient = new AsterClient({ budget: new RequestBudget({ limitPerMinute: 100, adlReserve: 20, now: () => NOW }), fetchImpl: fake2.fetch, microseconds: () => BigInt(NOW) * 1000n, maxConcurrentPerSigner: 2 });
+  customClient.setSignerConcurrency(LONG.signer, 4);
+  customClient.resetSignerConcurrency(LONG.signer);
+  let customInFlight = 0;
+  let customMaxInFlight = 0;
+  const customGates: (() => void)[] = [];
+  fake2.script(
+    'GET /fapi/v3/openOrders',
+    () => new Promise<Response>(r => { customInFlight++; customMaxInFlight = Math.max(customMaxInFlight, customInFlight); customGates.push(() => { customInFlight--; r(json([])); }); }),
+    () => new Promise<Response>(r => { customInFlight++; customMaxInFlight = Math.max(customMaxInFlight, customInFlight); customGates.push(() => { customInFlight--; r(json([])); }); }),
+    () => new Promise<Response>(r => { customInFlight++; customMaxInFlight = Math.max(customMaxInFlight, customInFlight); customGates.push(() => { customInFlight--; r(json([])); }); }),
+  );
+  const cp1 = customClient.signed(LONG, { method: 'GET', path: '/fapi/v3/openOrders', params: { symbol: 'BTCUSDT' }, weight: 1, priority: 'normal', withUser: true }, { signal: signal() });
+  const cp2 = customClient.signed(LONG, { method: 'GET', path: '/fapi/v3/openOrders', params: { symbol: 'BTCUSDT' }, weight: 1, priority: 'normal', withUser: true }, { signal: signal() });
+  const cp3 = customClient.signed(LONG, { method: 'GET', path: '/fapi/v3/openOrders', params: { symbol: 'BTCUSDT' }, weight: 1, priority: 'normal', withUser: true }, { signal: signal() });
+  for (let i = 0; i < 40 && customGates.length < 2; i++) {
+    await new Promise(r => setTimeout(r, 15));
+  }
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(customMaxInFlight, 2, 'resetSignerConcurrency 应恢复为客户端默认并发上限 2，而非写死 1');
+  while (customGates.length > 0) {
+    customGates.shift()!();
+    await new Promise(r => setTimeout(r, 5));
+  }
+  await Promise.all([cp1, cp2, cp3]);
 });
 
 test('ASTER v3 改单、批量下单/改单与整币全撤：按条分类、缺失与身份核验语义正确', async () => {

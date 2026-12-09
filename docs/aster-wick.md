@@ -363,7 +363,7 @@ WAL 模式、`schema_version = 1`，不改动 `executor-live.sqlite`：
 
 ---
 
-## 16. 实盘提速与原生改单（有界并发、优先级调度、批量发改单与整币全撤，R3，回滚基线 `v0.236.1`）
+## 16. 实盘提速与原生改单（有界并发、优先级调度、批量发改单与整币全撤，R3，回滚基线 `v0.237.0`）
 
 ### 16.1 R3 变更前对齐
 
@@ -386,8 +386,8 @@ WAL 模式、`schema_version = 1`，不改动 `executor-live.sqlite`：
   - 测试与文档：`test/aster.test.ts`、`test/live-aster.test.ts`、`test/aster-wick.test.ts`、`docs/aster-wick.md`、`docs/live-results.md`
   - 明确不改：`src/live/binance.ts`、`src/chain-arb/binance-streams.ts`（Portfolio Margin `/papi/v1/um/order` 不支持 Binance `ws-fapi`）、`src/aster/transfer.ts`、`src/aster/unwind.ts`、`executor-live.sqlite`、`web/` 页面、`deploy/install.sh` 与 systemd 单元。
 - **失败表现与回滚方案**：
-  - **回滚基线**：`v0.236.1`（`sudo bash install.sh --version v0.236.1`）。
-  - **库迁移与兼容性**：仅向 `wick_orders` 增量补列 `price_at INTEGER`（`PRAGMA user_version = 1` 不变），旧版 `v0.236.1` 读取现有库零报错；回滚前若在实盘运行，先急停撤单并结清在途实盘持仓。
+  - **回滚基线**：`v0.237.0`（`sudo bash install.sh --version v0.237.0`）。
+  - **库迁移与兼容性**：仅向 `wick_orders` 增量补列 `price_at INTEGER`（`PRAGMA user_version = 1` 不变），旧版 `v0.237.0` 读取现有库零报错；回滚前若在实盘运行，先急停撤单并结清在途实盘持仓。
   - **典型失败降级**：
     - `PUT` 改单遇到 `-5022` 拒单或 `uncertain`：`too_close` 与平仓追价自动降级真撤单或查单核验，`too_far` 保留旧安全单并交兜底对账核验；
     - `batchOrders` 部分失败或返回数组长度不匹配：按子项独立分类落账，未知/不匹配项锁槽转 `awaitingCancelTerminal` 由 `reconcileStuckSlots` 有界收敛；

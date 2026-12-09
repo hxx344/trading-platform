@@ -43,6 +43,8 @@ export const WICK_RECORDING_WINDOW_MS = 300_000;
 // Rows reach the writer a few seconds after their receive time, so a window is merged only once it has settled.
 const COMPACT_SETTLE_MS = 10_000;
 const COMPACT_WINDOWS_PER_PASS = 4;
+// Upper bound on the rows decoded and re-encoded at once, which keeps the recording thread well inside its heap limit.
+const COMPACT_MAX_ROWS = 100_000;
 // Bounds how much compressed data one export request may decode on the caller's thread.
 const EXPORT_CHUNK_BYTES_BUDGET = 1024 * 1024;
 
@@ -155,6 +157,8 @@ export interface WickRecordingWriterOptions {
   bytesOf?: () => number;
   now?: () => number;
   log?: (line: string) => void;
+  /** Rows per sealed chunk; tests lower it to exercise windows that seal as several chunks. */
+  compactMaxRows?: number;
 }
 
 export function recordingDbPath(dataDir: string): string {
@@ -388,6 +392,7 @@ export function createWickRecordingWriter(
   const getFreeBytes = options.freeBytesOf ?? (() => diskFreeBytes(file));
   const now = options.now ?? Date.now;
   const log = options.log;
+  const compactMaxRows = options.compactMaxRows ?? COMPACT_MAX_ROWS;
 
   const pageCountStmt = db.prepare('PRAGMA page_count');
   const freelistCountStmt = db.prepare('PRAGMA freelist_count');
@@ -440,12 +445,9 @@ export function createWickRecordingWriter(
     expiredChunkRows: db.prepare('SELECT COALESCE(SUM(row_count), 0) AS n FROM rec_chunks WHERE win < ?'),
     pruneChunks: db.prepare('DELETE FROM rec_chunks WHERE win < ?'),
     pruneChunkLegs: db.prepare('DELETE FROM rec_chunk_legs WHERE k_max < ?'),
-    compactWins: db.prepare(`
-      SELECT win FROM rec_chunks WHERE win < ?
-      GROUP BY win HAVING COUNT(*) > 1 OR MIN(sealed) = 0
-      ORDER BY win LIMIT ?
-    `),
-    winChunks: db.prepare('SELECT id, data FROM rec_chunks WHERE win = ? ORDER BY id'),
+    compactWins: db.prepare('SELECT DISTINCT win FROM rec_chunks WHERE win < ? AND sealed = 0 ORDER BY win LIMIT ?'),
+    winChunks: db.prepare('SELECT id, row_count FROM rec_chunks WHERE win = ? AND sealed = 0 ORDER BY id'),
+    chunkData: db.prepare('SELECT data FROM rec_chunks WHERE id = ?'),
     insertSession: db.prepare(`
       INSERT INTO rec_sessions(session_id, started_at, ended_at, start_reason, end_reason, config_revision, config_json)
       VALUES (?, ?, NULL, ?, NULL, ?, ?)
@@ -575,12 +577,33 @@ export function createWickRecordingWriter(
     }
   }
 
-  /** Merge every chunk of a settled window into one sealed chunk compressed at the high level. */
+  /**
+   * Merge the per-batch segments of a settled window into sealed chunks compressed at the high level.
+   * Segments are taken in write order and a sealed chunk stops growing at COMPACT_MAX_ROWS, so memory stays bounded
+   * however busy the window was. Chunks sealed earlier are left alone; rows that arrive late get a chunk of their own.
+   */
   function compactWindow(win: number): void {
-    const chunks = stmts.winChunks.all(win) as { id: number; data: Uint8Array }[];
+    const pending = stmts.winChunks.all(win) as { id: number; row_count: number }[];
+    let group: number[] = [];
+    let rows = 0;
+    for (const c of pending) {
+      if (group.length > 0 && rows + c.row_count > compactMaxRows) {
+        sealSegments(win, group);
+        group = [];
+        rows = 0;
+      }
+      group.push(c.id);
+      rows += c.row_count;
+    }
+    if (group.length > 0) sealSegments(win, group);
+  }
+
+  function sealSegments(win: number, ids: readonly number[]): void {
     const merged = new Map<string, WickRecLeg>();
     const oldLegs: [number, number, number][] = [];
-    for (const c of chunks) {
+    for (const id of ids) {
+      const c = stmts.chunkData.get(id) as { data: Uint8Array } | undefined;
+      if (!c) continue;
       for (const leg of decodeWickRecChunk(c.data)) {
         if (leg.rows.length === 0) continue;
         oldLegs.push([leg.stream, leg.symId, leg.rows[leg.rows.length - 1]!.k]);
@@ -601,7 +624,7 @@ export function createWickRecordingWriter(
     db.exec('BEGIN IMMEDIATE');
     try {
       for (const [stream, symId, kMax] of oldLegs) stmts.deleteChunkLeg.run(stream, symId, kMax);
-      for (const c of chunks) stmts.deleteChunk.run(c.id);
+      for (const id of ids) stmts.deleteChunk.run(id);
       insertChunk(win, true, [...merged.values()]);
       db.exec('COMMIT');
     } catch (err) {

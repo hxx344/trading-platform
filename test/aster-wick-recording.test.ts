@@ -394,71 +394,6 @@ test('recording store enforces retention pruning and 10% disk/size hysteresis', 
   }
 });
 
-test('WickShadowRecorder samples one price-only row per flush and keeps every tick with sizes around a spike', async () => {
-  const dir = tempDir();
-  try {
-    const dbFile = recordingDbPath(dir);
-    const t0 = 1_700_000_200_000;
-    let nowMs = t0;
-    const rec = new WickShadowRecorder({
-      dbFile,
-      sinkFactory: retentionMs => createDirectRecordingSink(dbFile, { retentionMs, now: () => nowMs, freeBytesOf: () => 50 * 1024 ** 3 }),
-      now: () => nowMs,
-    });
-    await rec.startSession({ sessionId: 'wk-s-sample', reason: 'shadow_start', configRevision: 1, config: DEFAULT_WICK_CONFIG, at: nowMs });
-    const tick = (bid: string, at: number) => {
-      nowMs = at;
-      rec.recordBinanceBook({ symbol: 'ALGOUSDT', bid, ask: '0.3000', bidQty: '5', askQty: '7', mid: '0.25', spreadBps: 10, eventTime: at - 3, receivedAt: at, monoAt: at });
-    };
-    const flush = (at: number) => {
-      nowMs = at;
-      rec.flush(at);
-    };
-
-    // Three price changes inside one flush interval, no spike: only the newest survives, without sizes.
-    tick('0.2000', t0);
-    tick('0.2001', t0 + 100);
-    tick('0.2002', t0 + 200);
-    flush(t0 + 1_000);
-    assert.equal(rec.status().written.books, 0, 'ticks younger than the finalize lag stay queued');
-    tick('0.2003', t0 + 1_100);
-    tick('0.2004', t0 + 1_200);
-    flush(t0 + 2_300);
-    assert.equal(rec.status().written.books, 1);
-
-    // A 100 bps Aster trade through the anchor at t0+2500 opens a burst reaching back over the still-queued ticks.
-    nowMs = t0 + 2_500;
-    rec.recordAsterTrade(
-      { symbol: 'ALGOUSDT', aggTradeId: 1, price: '0.2475', qty: '10', tradeTime: nowMs, isBuyerMaker: true, receivedAt: nowMs, monoAt: nowMs },
-      { symbol: 'ALGOUSDT', bid: '0.2500', ask: '0.2500', bidQty: '1', askQty: '1', mid: '0.2500', spreadBps: 0, eventTime: nowMs, receivedAt: nowMs, monoAt: nowMs },
-      0,
-    );
-    tick('0.2005', t0 + 2_600);
-    tick('0.2006', t0 + 2_700);
-    flush(t0 + 4_800);
-
-    // After the burst window closes the leg is sampled again.
-    tick('0.2007', t0 + 9_000);
-    tick('0.2008', t0 + 9_100);
-    flush(t0 + 12_000);
-    // A symbol rotated out keeps the ticks it had queued instead of losing its last seconds.
-    tick('0.2009', t0 + 12_500);
-    rec.syncSymbols([]);
-    await rec.endSession('test_done', nowMs);
-
-    const books = queryWickRecordingExport(dbFile, { table: 'books', symbol: 'ALGOUSDT', venue: 'binance', limit: 20 }).items as {
-      bid: string; bidQty: string | null; askQty: string | null; recvMs: number; srcMs: number;
-    }[];
-    assert.deepEqual(books.map(b => b.bid), ['0.2002', '0.2003', '0.2004', '0.2005', '0.2006', '0.2008', '0.2009']);
-    assert.deepEqual(books.map(b => b.bidQty), [null, '5', '5', '5', '5', null, null]);
-    assert.deepEqual(books.map(b => b.askQty), [null, '7', '7', '7', '7', null, null]);
-    assert.deepEqual(books.map(b => b.recvMs - t0), [200, 1_100, 1_200, 2_600, 2_700, 9_100, 12_500]);
-    assert.ok(books.every(b => b.srcMs === b.recvMs - 3));
-  } finally {
-    cleanDir(dir);
-  }
-});
-
 test('recording chunk codec round-trips keys, nulls, gaps and awkward decimals exactly', () => {
   let seed = 12345;
   const rnd = (n: number) => {
@@ -528,7 +463,50 @@ test('recording chunk codec round-trips keys, nulls, gaps and awkward decimals e
   }
   assert.throws(() => decodeWickRecChunk(new Uint8Array([1, 2, 3])));
 });
-test('recording store merges per-batch segments into one sealed chunk per window and still reads rows written before chunk storage', () => {
+test('recording store caps sealed chunk size, so one leg can span several sealed chunks of a window and still exports in order', () => {
+  const dir = tempDir();
+  try {
+    const dbFile = recordingDbPath(dir);
+    const t0 = 1_700_000_100_000;
+    let nowMs = t0;
+    const store = openWickRecordingStore(dbFile);
+    const writer = createWickRecordingWriter(store, { now: () => nowMs, freeBytesOf: () => 50 * 1024 ** 3, compactMaxRows: 7 });
+    const expected: string[] = [];
+    for (let i = 0; i < 6; i++) {
+      nowMs = t0 + i * 1_000;
+      const books = [0, 1, 2].map(j => {
+        const bid = (0.2 + (i * 3 + j) / 10_000).toFixed(4);
+        expected.push(bid);
+        return { venue: 0 as const, symbol: 'ALGOUSDT', recvMs: nowMs + j, srcMs: nowMs, bid, ask: '0.3000', bidQty: '1', askQty: '2' };
+      });
+      assert.equal(writer.writeBatch({ batchId: i + 1, sessions: [], books, trades: [], scans: [], events: [] }).ok, true);
+    }
+    const readBids = () => {
+      const out: string[] = [];
+      let after: string | null = null;
+      for (;;) {
+        const page = queryWickRecordingExport(dbFile, { table: 'books', symbol: 'ALGOUSDT', venue: 'binance', after, limit: 4 });
+        out.push(...(page.items as { bid: string }[]).map(r => r.bid));
+        if (!page.hasMore) break;
+        after = page.nextAfter;
+      }
+      return out;
+    };
+    assert.deepEqual(readBids(), expected);
+
+    nowMs = t0 + 400_000;
+    writer.maintain(nowMs);
+    // Six 3-row segments with a 7-row cap seal as three chunks of two segments each.
+    const chunks = store.db.prepare('SELECT sealed, row_count FROM rec_chunks ORDER BY id').all() as { sealed: number; row_count: number }[];
+    assert.deepEqual(chunks.map(c => [c.sealed, c.row_count]), [[1, 6], [1, 6], [1, 6]]);
+    assert.equal((store.db.prepare('SELECT COUNT(*) AS c FROM rec_chunk_legs').get() as { c: number }).c, 3);
+    assert.deepEqual(readBids(), expected);
+    store.close();
+  } finally {
+    cleanDir(dir);
+  }
+});
+test('recording store seals per-batch segments of a settled window and still reads rows written before chunk storage', () => {
   const dir = tempDir();
   try {
     const dbFile = recordingDbPath(dir);
@@ -642,10 +620,10 @@ test('recording store merges per-batch segments into one sealed chunk per window
     assert.deepEqual(after.slice(before.length).map(r => r.bid), [null, '0.3000']);
     assert.ok(after[before.length]!.k > before[before.length - 1]!.k);
 
-    // Rows that reach an already sealed window are merged into it on the next pass.
+    // Rows that reach an already sealed window are sealed into a chunk of their own on the next pass.
     assert.deepEqual({ ...(store2.db.prepare('SELECT COUNT(*) AS c, SUM(sealed) AS s FROM rec_chunks').get() as { c: number; s: number }) }, { c: 2, s: 1 });
     writer2.maintain(nowMs);
-    assert.deepEqual({ ...(store2.db.prepare('SELECT COUNT(*) AS c, SUM(sealed) AS s FROM rec_chunks').get() as { c: number; s: number }) }, { c: 1, s: 1 });
+    assert.deepEqual({ ...(store2.db.prepare('SELECT COUNT(*) AS c, SUM(sealed) AS s FROM rec_chunks').get() as { c: number; s: number }) }, { c: 2, s: 2 });
     assert.deepEqual(readAll(), after);
 
     // Retention drops the whole window together with its leg index, and pre-chunk rows with it.
@@ -683,17 +661,19 @@ test('WickShadowRecorder throttles unchanged books, writes 60s keyframes, aggreg
       at: nowMs,
     });
 
-    // Tick 1: initial book. The spike below opens a burst that reaches back over it, so it is kept.
+    // Tick 1: initial book -> recorded
     const baseTick = { symbol: 'ALGOUSDT', bid: '0.2000', ask: '0.2002', bidQty: '100', askQty: '100', mid: '0.2001', spreadBps: 10, eventTime: nowMs, receivedAt: nowMs, monoAt: nowMs };
     recorder.recordBinanceBook(baseTick);
-    // Ticks 2-4: same price, only the size moves -> no row of their own; tick 1 keeps the newest size
+    // Tick 2 (+100ms, same price, +10% qty < 25%) -> skipped
     nowMs += 100;
     recorder.recordBinanceBook({ ...baseTick, bidQty: '110', eventTime: nowMs, receivedAt: nowMs, monoAt: nowMs });
+    // Tick 3 (+100ms, same price, +50% qty >= 25%, but only 200ms < 500ms) -> skipped
     nowMs += 100;
     recorder.recordBinanceBook({ ...baseTick, bidQty: '150', eventTime: nowMs, receivedAt: nowMs, monoAt: nowMs });
+    // Tick 4 (+400ms -> 600ms since last recorded, same price, +50% qty) -> recorded!
     nowMs += 400;
     recorder.recordBinanceBook({ ...baseTick, bidQty: '150', eventTime: nowMs, receivedAt: nowMs, monoAt: nowMs });
-    // Tick 5 (+50ms, price changed) -> its own row inside the burst
+    // Tick 5 (+50ms, price changed) -> ALWAYS recorded!
     nowMs += 50;
     recorder.recordBinanceBook({ ...baseTick, bid: '0.2001', mid: '0.20015', eventTime: nowMs, receivedAt: nowMs, monoAt: nowMs });
 
@@ -723,9 +703,9 @@ test('WickShadowRecorder throttles unchanged books, writes 60s keyframes, aggreg
     await recorder.endSession('test_done', nowMs);
 
     const bnBooks = queryWickRecordingExport(dbFile, { table: 'books', symbol: 'ALGOUSDT', venue: 'binance', limit: 20 });
-    // Initial + price-change (both full resolution inside the burst) + price-only 60s keyframe = 3 rows
+    // Initial + qty-after-500ms + price-change + 60s keyframe = 4 rows
     const bnRows = bnBooks.items as { bid: string; bidQty: string | null }[];
-    assert.deepEqual(bnRows.map(r => [r.bid, r.bidQty]), [['0.2000', '150'], ['0.2001', '100'], ['0.2001', null]]);
+    assert.deepEqual(bnRows.map(r => [r.bid, r.bidQty]), [['0.2000', '100'], ['0.2000', '150'], ['0.2001', '100'], ['0.2001', '100']]);
 
     const events = queryWickRecordingExport(dbFile, { table: 'events', limit: 20 });
     const gtxRejects = events.items.filter(e => (e as { kind: string }).kind === 'quote_gtx_reject');
@@ -1376,8 +1356,6 @@ test('in-flight batch failure retroactively tags already-buffered pending rows w
     // Batch 1 commits initial book + trade
     rec.recordAsterBook({ symbol: 'ALGOUSDT', bid: '0.200', ask: '0.201', mid: '0.2005', bidQty: '10', askQty: '10', updateId: 1, eventTime: nowMs, receivedAt: nowMs, monoAt: 1 }, null, 0);
     rec.recordAsterTrade({ symbol: 'ALGOUSDT', aggTradeId: 1, price: '0.2005', qty: '5', isBuyerMaker: false, tradeTime: nowMs, receivedAt: nowMs, monoAt: 1 }, null, 0);
-    // Books leave the sampling queue once they are older than the finalize lag
-    nowMs += 2_500;
     rec.flush(nowMs);
     assert.equal(rec.status().written.books, 1);
 
@@ -1386,16 +1364,12 @@ test('in-flight batch failure retroactively tags already-buffered pending rows w
     nowMs += 100;
     rec.recordAsterBook({ symbol: 'ALGOUSDT', bid: '0.202', ask: '0.203', mid: '0.2025', bidQty: '10', askQty: '10', updateId: 2, eventTime: nowMs, receivedAt: nowMs, monoAt: 2 }, null, 0);
     rec.recordAsterTrade({ symbol: 'ALGOUSDT', aggTradeId: 2, price: '0.2025', qty: '5', isBuyerMaker: false, tradeTime: nowMs, receivedAt: nowMs, monoAt: 2 }, null, 0);
-    nowMs += 2_500;
     rec.flush(nowMs);
 
     // While Batch 2 is STILL in-flight, Batch 3 ticks arrive into pendingBooks/pendingTrades without gapBefore
     nowMs += 100;
     rec.recordAsterBook({ symbol: 'ALGOUSDT', bid: '0.204', ask: '0.205', mid: '0.2045', bidQty: '10', askQty: '10', updateId: 3, eventTime: nowMs, receivedAt: nowMs, monoAt: 3 }, null, 0);
     rec.recordAsterTrade({ symbol: 'ALGOUSDT', aggTradeId: 3, price: '0.2045', qty: '5', isBuyerMaker: false, tradeTime: nowMs, receivedAt: nowMs, monoAt: 3 }, null, 0);
-    // Sampling moves the book into the pending batch, which cannot be posted while Batch 2 is in flight
-    nowMs += 2_500;
-    rec.flush(nowMs);
 
     // Now Batch 2 fails -> must retroactively mark pending Batch 3 first rows with gapBefore: true
     assert.equal(heldAcks.length, 1);

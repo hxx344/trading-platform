@@ -35,16 +35,8 @@ import {
 } from './types.ts';
 
 export const WICK_REC_KEYFRAME_MS = 60_000;
-/** Book ticks wait this long before sampling, which is also the full-resolution lead-in kept ahead of a burst trigger. */
-export const WICK_REC_FINALIZE_LAG_MS = 2_000;
-export const WICK_REC_BURST_POST_MS = 3_000;
-export const WICK_REC_BURST_MERGE_MS = 3_000;
-/**
- * Full-resolution rows are metered so a market that keeps tripping the spike detector cannot undo the storage saving:
- * the allowance covers a market-wide wick in one go and refills slowly; without allowance a burst degrades to sampling.
- */
-export const WICK_REC_BURST_BUDGET_ROWS = 10_000;
-export const WICK_REC_BURST_REFILL_PER_SEC = 10;
+export const WICK_REC_QTY_CHANGE_RATIO = 0.25;
+export const WICK_REC_QTY_THROTTLE_MS = 500;
 export const WICK_REC_SPIKE_THRESHOLD_BPS = 40;
 export const WICK_REC_SPIKE_WINDOW_MS = 5_000;
 export const WICK_REC_NOISY_EVENT_THROTTLE_MS = 10_000;
@@ -101,13 +93,14 @@ interface ActiveSpikeWindow {
   stateMeta: WickRecordingStateMeta;
 }
 
-const BURST_EVENT_KINDS: ReadonlySet<string> = new Set([
-  'momentum_cancel',
-  'shadow_fill',
-  'shadow_hedge',
-  'shadow_unwind_trigger',
-  'shadow_close',
-]);
+function qtyChangedEnough(prev: string | null, next: string | null): boolean {
+  if (prev === next) return false;
+  if (prev === null || next === null) return true;
+  const a = Number(prev);
+  const b = Number(next);
+  if (!Number.isFinite(a) || !Number.isFinite(b) || a <= 0) return true;
+  return Math.abs(b - a) / a >= WICK_REC_QTY_CHANGE_RATIO;
+}
 
 /** Synchronous in-process sink (ideal for deterministic unit tests and local dev previews). */
 export function createDirectRecordingSink(
@@ -298,12 +291,6 @@ export class WickShadowRecorder {
   private pendingEvents: RecordingEventBatchItem[] = [];
 
   private readonly lastBook = new Map<string, LastBookRecord>();
-  // Price changes per leg not yet sampled into the pending batch, oldest first.
-  private readonly bookQueues = new Map<string, LastBookRecord[]>();
-  private queuedBooks = 0;
-  private readonly bursts = new Map<string, { from: number; until: number }>();
-  private burstBudget = WICK_REC_BURST_BUDGET_ROWS;
-  private burstRefillAt: number | null = null;
   private readonly bookGapNeeded = new Set<string>();
   private readonly tradeGapNeeded = new Set<string>();
   private readonly spikeWindows = new Map<string, ActiveSpikeWindow>();
@@ -378,11 +365,6 @@ export class WickShadowRecorder {
       this.written = { books: 0, trades: 0, events: 0, scans: 0 };
       this.dropped = 0;
       this.lastBook.clear();
-      this.bookQueues.clear();
-      this.queuedBooks = 0;
-      this.bursts.clear();
-      this.burstBudget = WICK_REC_BURST_BUDGET_ROWS;
-      this.burstRefillAt = null;
       this.bookGapNeeded.clear();
       this.tradeGapNeeded.clear();
       this.spikeWindows.clear();
@@ -529,7 +511,6 @@ export class WickShadowRecorder {
         if (prev !== undefined && at >= prev && at - prev < WICK_REC_NOISY_EVENT_THROTTLE_MS) return;
         this.lastNoisyEventAt.set(key, at);
       }
-      if (input.symbol !== 'ALL' && BURST_EVENT_KINDS.has(input.kind)) this.noteBurst(input.symbol, at);
       this.pushEvent({
         at,
         sessionId: this.sessionId,
@@ -557,13 +538,6 @@ export class WickShadowRecorder {
     try {
       const keep = new Set<string>();
       for (const s of activeSymbols) keep.add(s);
-      for (const legKey of [...this.bookQueues.keys()]) {
-        const sep = legKey.indexOf(':');
-        if (keep.has(sep >= 0 ? legKey.slice(sep + 1) : legKey)) continue;
-        // Ticks received before the rotation are settled first, like an outage, so a wick just before it is kept.
-        this.finalizeBooks(this.now(), true, legKey);
-        this.bookQueues.delete(legKey);
-      }
       for (const legKey of [...this.lastBook.keys()]) {
         const sep = legKey.indexOf(':');
         const symbol = sep >= 0 ? legKey.slice(sep + 1) : legKey;
@@ -571,9 +545,6 @@ export class WickShadowRecorder {
           this.lastBook.delete(legKey);
           this.bookGapNeeded.add(legKey);
         }
-      }
-      for (const symbol of [...this.bursts.keys()]) {
-        if (!keep.has(symbol)) this.bursts.delete(symbol);
       }
       for (const sym of [...this.seenTradeSymbols]) {
         if (!keep.has(sym)) {
@@ -592,10 +563,8 @@ export class WickShadowRecorder {
   markOutage(venue: 'binance' | 'aster' | 'all', reason: string, at: number = this.now()): void {
     if (!this.active) return;
     try {
-      for (const legKey of new Set([...this.lastBook.keys(), ...this.bookQueues.keys()])) {
+      for (const legKey of this.lastBook.keys()) {
         if (venue === 'all' || (venue === 'binance' && legKey.startsWith('0:')) || (venue === 'aster' && legKey.startsWith('1:'))) {
-          // Ticks received before the outage are settled first so the gap marker lands after them.
-          this.finalizeBooks(at, true, legKey);
           this.bookGapNeeded.add(legKey);
         }
       }
@@ -611,12 +580,11 @@ export class WickShadowRecorder {
     } catch { /* never throw */ }
   }
 
-  /** Called on 1Hz engine cadence: closes aged spike windows, samples queued books, emits 60s keyframes, and posts next batch. */
+  /** Called on 1Hz engine cadence: closes aged spike windows, emits 60s keyframes, and posts next batch. */
   flush(at: number = this.now()): void {
     if (!this.active || !this.sink) return;
     try {
       this.flushSpikeWindows(at, false);
-      this.finalizeBooks(at, false);
       this.emitKeyframes(at);
       this.postPendingBatch();
     } catch { /* never throw */ }
@@ -630,7 +598,6 @@ export class WickShadowRecorder {
       retentionDays: this.retentionDays,
       written: { ...this.written },
       dropped: this.dropped,
-      // Queued book ticks are not counted: most are dropped by sampling, so they are not rows waiting to be written.
       pending: this.pendingCount() + (this.inFlight?.count ?? 0),
       bytes: this.bytes,
       freeBytes: this.freeBytes,
@@ -668,7 +635,6 @@ export class WickShadowRecorder {
     const sid = this.sessionId;
     this.active = false;
     this.flushSpikeWindows(at, true);
-    this.finalizeBooks(at, true);
     if (sid) {
       this.pendingSessions.push({ op: 'end', sessionId: sid, at, reason });
     }
@@ -700,9 +666,6 @@ export class WickShadowRecorder {
     this.pendingScans = [];
     this.pendingEvents = [];
     this.lastBook.clear();
-    this.bookQueues.clear();
-    this.queuedBooks = 0;
-    this.bursts.clear();
     this.bookGapNeeded.clear();
     this.tradeGapNeeded.clear();
     this.spikeWindows.clear();
@@ -747,116 +710,48 @@ export class WickShadowRecorder {
     askQty: string | null,
   ): void {
     const legKey = `${venue}:${symbol}`;
-    let queue = this.bookQueues.get(legKey);
-    const tail = queue && queue.length > 0 ? queue[queue.length - 1] : undefined;
-    const ref = tail ?? this.lastBook.get(legKey);
-    if (ref && ref.bid === bid && ref.ask === ask && (tail !== undefined || !this.bookGapNeeded.has(legKey))) {
-      // Same touch: only the resting size moved. A queued row keeps the newest size seen at its price.
-      if (tail) {
-        tail.bidQty = bidQty;
-        tail.askQty = askQty;
-      }
-      return;
+    const prev = this.lastBook.get(legKey);
+    const gapPending = this.bookGapNeeded.has(legKey);
+    let shouldRecord = false;
+    if (!prev || gapPending) {
+      shouldRecord = true;
+    } else if (prev.bid !== bid || prev.ask !== ask) {
+      shouldRecord = true;
+    } else if (
+      recvMs - prev.at >= WICK_REC_QTY_THROTTLE_MS
+      && (qtyChangedEnough(prev.bidQty, bidQty) || qtyChangedEnough(prev.askQty, askQty))
+    ) {
+      shouldRecord = true;
     }
-    if (this.queuedBooks >= WICK_REC_MAX_PENDING_BOOKS) {
-      // Settle what this leg already queued so the gap marker lands after those ticks, where the loss actually is.
-      this.finalizeBooks(recvMs, true, legKey);
+
+    if (!shouldRecord) return;
+
+    if (this.pendingBooks.length >= WICK_REC_MAX_PENDING_BOOKS) {
       this.dropped++;
       this.bookGapNeeded.add(legKey);
       return;
     }
-    if (!queue) {
-      queue = [];
-      this.bookQueues.set(legKey, queue);
-    }
-    queue.push({ bid, ask, bidQty, askQty, at: recvMs, srcMs });
-    this.queuedBooks++;
-  }
 
-  /** Full-resolution capture for a symbol from WICK_REC_FINALIZE_LAG_MS before `at` to WICK_REC_BURST_POST_MS after. */
-  private noteBurst(symbol: string, at: number): void {
-    const from = at - WICK_REC_FINALIZE_LAG_MS;
-    const until = at + WICK_REC_BURST_POST_MS;
-    const cur = this.bursts.get(symbol);
-    // An older window whose ticks may still be queued is extended instead of replaced so none of them lose coverage.
-    if (cur && from <= cur.until + WICK_REC_BURST_MERGE_MS) {
-      if (until > cur.until) cur.until = until;
-      if (from < cur.from) cur.from = from;
-    } else {
-      this.bursts.set(symbol, { from, until });
-    }
-  }
-
-  /**
-   * Move queued price changes older than the finalize lag into the pending batch: every one inside a burst window
-   * with its sizes, otherwise only the newest per leg (one price-only sample per flush).
-   * `force` drains everything regardless of age.
-   */
-  private finalizeBooks(at: number, force: boolean, onlyLeg?: string): void {
-    const cutoff = force ? Infinity : at - WICK_REC_FINALIZE_LAG_MS;
-    if (this.burstRefillAt !== null && at > this.burstRefillAt) {
-      this.burstBudget = Math.min(
-        WICK_REC_BURST_BUDGET_ROWS,
-        this.burstBudget + ((at - this.burstRefillAt) / 1_000) * WICK_REC_BURST_REFILL_PER_SEC,
-      );
-    }
-    if (this.burstRefillAt === null || at > this.burstRefillAt) this.burstRefillAt = at;
-    for (const [legKey, queue] of onlyLeg === undefined ? this.bookQueues : [[onlyLeg, this.bookQueues.get(onlyLeg) ?? []] as const]) {
-      let n = 0;
-      while (n < queue.length && queue[n]!.at <= cutoff) n++;
-      if (n === 0) continue;
-      const slice = queue.splice(0, n);
-      this.queuedBooks -= n;
-      const sep = legKey.indexOf(':');
-      const venue = Number(legKey.slice(0, sep)) as RecordingVenueCode;
-      const symbol = legKey.slice(sep + 1);
-      const burst = this.bursts.get(symbol);
-      let prev = this.lastBook.get(legKey);
-      for (let i = 0; i < n; i++) {
-        const tick = slice[i]!;
-        const inBurst = burst !== undefined && tick.at >= burst.from && tick.at <= burst.until && this.burstBudget >= 1;
-        if (inBurst) {
-          this.burstBudget--;
-        } else {
-          if (i < n - 1) continue;
-          const changed = !prev || prev.bid !== tick.bid || prev.ask !== tick.ask;
-          if (!changed && !this.bookGapNeeded.has(legKey) && tick.at - prev!.at < WICK_REC_KEYFRAME_MS) continue;
-        }
-        if (this.pendingBooks.length >= WICK_REC_MAX_PENDING_BOOKS) {
-          this.dropped++;
-          this.bookGapNeeded.add(legKey);
-          continue;
-        }
-        // First row after session start / restart / gap requests L214 gap insertion if prior rows exist in SQLite
-        const gapBefore = this.bookGapNeeded.delete(legKey) || prev === undefined;
-        prev = tick;
-        this.lastBook.set(legKey, tick);
-        this.pendingBooks.push({
-          venue,
-          symbol,
-          recvMs: tick.at,
-          srcMs: tick.srcMs,
-          bid: tick.bid,
-          ask: tick.ask,
-          bidQty: inBurst ? tick.bidQty : null,
-          askQty: inBurst ? tick.askQty : null,
-          ...(gapBefore ? { gapBefore: true } : {}),
-        });
-      }
-    }
-    if (!force) {
-      for (const [symbol, burst] of this.bursts) {
-        if (burst.until + WICK_REC_BURST_MERGE_MS < cutoff) this.bursts.delete(symbol);
-      }
-    }
+    // First row after session start / restart / gap requests L214 gap insertion if prior rows exist in SQLite
+    const gapBefore = this.bookGapNeeded.delete(legKey) || prev === undefined;
+    this.lastBook.set(legKey, { bid, ask, bidQty, askQty, at: recvMs, srcMs });
+    this.pendingBooks.push({
+      venue,
+      symbol,
+      recvMs,
+      srcMs,
+      bid,
+      ask,
+      bidQty,
+      askQty,
+      ...(gapBefore ? { gapBefore: true } : {}),
+    });
   }
 
   private emitKeyframes(at: number): void {
     for (const [legKey, prev] of this.lastBook) {
       // L100/L214: never synthesize stale keyframes while leg is awaiting a real recovery tick after outage/gap
       if (this.bookGapNeeded.has(legKey)) continue;
-      // Queued ticks are older than `at`; a keyframe stamped `at` must not land ahead of them.
-      if ((this.bookQueues.get(legKey)?.length ?? 0) > 0) continue;
       if (at - prev.at < WICK_REC_KEYFRAME_MS) continue;
       if (this.pendingBooks.length >= WICK_REC_MAX_PENDING_BOOKS) {
         this.dropped++;
@@ -874,8 +769,8 @@ export class WickShadowRecorder {
         srcMs: prev.srcMs,
         bid: prev.bid,
         ask: prev.ask,
-        bidQty: null,
-        askQty: null,
+        bidQty: prev.bidQty,
+        askQty: prev.askQty,
       });
     }
   }
@@ -951,7 +846,6 @@ export class WickShadowRecorder {
       at,
     );
   }
-
   private accumulateSpike(
     symbol: string,
     direction: 'up' | 'down',
@@ -964,7 +858,6 @@ export class WickShadowRecorder {
     stateMeta: WickRecordingStateMeta,
     at: number,
   ): void {
-    this.noteBurst(symbol, at);
     const key = `${symbol}:${direction}`;
     const existing = this.spikeWindows.get(key);
     if (existing && at - existing.firstAt < WICK_REC_SPIKE_WINDOW_MS) {

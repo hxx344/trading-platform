@@ -421,7 +421,7 @@ Binance、Bybit 和 OKX 的持仓页用实时账户快照确定当前方向和�
 
 - `GET /api/asset/positions` 新增可选查询参数 `exchange`（取值同 `POSITIONS_EXCHANGE_IDS`，只读取并刷新单个交易所，不驱逐其他已配置交易所缓存）与 `wait`（`0` 立即返回缓存、`1` 在冷缓存或过期时最多等待 12 秒待本轮刷新完成后返回二次只读快照，且响应客户端断连而不中止后台共享刷新）。网页会话默认 `wait=0` 保持原非阻塞行为；带 `portfolio` 范围的只读接口令牌默认 `wait=1`，经 `readTokenAssetPositionsView` 显式白名单投影剔除 `revision`、自定义账户名、`positions[].id` 与 `cycle.evidence` 后再统一打码。其余 `/api/asset/*` 接口仍对只读令牌返回 403。详见 [mcp.md](mcp.md) 第 9 节。
 
-## EVM 钱包地址资产扫描（Zerion，v0.246.0，R3，回滚版本 v0.244.0）
+## EVM 钱包地址资产扫描（Zerion，v0.246.0，R3，回滚版本 v0.245.0）
 
 2026-12-09 用户决定：资产账本增加 EVM 地址的资产扫描。数据源用 Zerion 免费档（Developer，需注册免费 API Key），链为 Ethereum、Base、Arbitrum、BNB Chain，支持多个地址。工作台没有对应功能。
 
@@ -466,7 +466,7 @@ Binance、Bybit 和 OKX 的持仓页用实时账户快照确定当前方向和�
 
 **从工作台导入**：重新「从工作台导入」会整体替换账本与连接，EVM 地址与 Key 需重新添加（工作台没有这项数据）。原表导入保留该行。
 
-**回滚**：`sudo bash install.sh --version v0.244.0`，不用改配置。旧版本忽略 `evm-wallets` 设置与新的连接行；汇总行的 `mode` 旧版本不认识，按非交易所行显示并保留最后一次估值，可在页面上手动编辑或忽略。升级回来后连接与地址照常可用。
+**回滚**：`sudo bash install.sh --version v0.245.0`，不用改配置。旧版本忽略 `evm-wallets` 设置与新的连接行；汇总行的 `mode` 旧版本不认识，按非交易所行显示并保留最后一次估值，可在页面上手动编辑或忽略。升级回来后连接与地址照常可用。
 
 **待实测**：Zerion 免费档的实际日配额与 25% 高级请求上限、`GET /v1/chains/` 对无效 Key 是否回 401，需用真实 Key 验证后回填到 [live-results.md](live-results.md)。
 

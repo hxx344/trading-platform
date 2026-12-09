@@ -3,8 +3,8 @@
 - **日期**：2026-12-09
 - **风险等级**：R2（公开行情传输、报价写时复制合并、IPC 无损增量流协商、DEX `LighterStream` 按需深度排序与接针影子批量事务/只读 L205 查询缓存，不改实盘下单状态机、SQLite 表结构、凭据鉴权及 systemd 部署单元）
 - **基线与回滚版本**：`v0.241.0`（`96ea3021`）
-- **提交范围**：首审基线 `52504422` + 修复提交（增量复审闭环）
-- **结论**：第 1 轮独立只读审查（`flash`）`需修复后复核`（P0: 0、P1: 1、P2: 3、P3: 0）→ 全部修复并补充失败路径单测后提交第 2 轮增量复审
+- **提交范围**：首审基线 `52504422` + 修复提交 `82ba2385`
+- **结论**：第 1 轮独立只读审查（`flash`）`需修复后复核`（P0: 0、P1: 1、P2: 3、P3: 0）→ 全部闭环后第 2 轮独立增量复审（`flash`，仅审 `52504422..82ba2385` 及直接调用方）**`PASS`**（P0: 0、P1: 0、P2: 0、P3: 0）
 
 ## 变更范围
 
@@ -26,7 +26,7 @@
    - **修复**：引入递增流令牌 `streamToken`（`clearInner()` 先自增失效旧令牌再中止旧流；`data()`、`down()` 与 `bootstrapWatch` 均校验 `myToken === streamToken && !life.signal.aborted`），并在 `capabilities` 返回后校验 `expectedEpoch !== null`（若与探测前非空 `epochBefore` 不一致则立即重试探测），同时无条件武装首帧前 `bootstrapWatch` 及处理同步 `downDuringOpen` 边界。
    - **失败路径测试**：在 `test/market-monitor.test.ts` 新增 `createRemoteMonitor.perpetual.subscribe` 专项竞态单测，覆盖 `capabilities` 返回瞬间 `epoch -> null` 自动重探、旧流已达 HTTP 200 未出首帧时跨 epoch 切换触发微任务异步 `down()` 不反杀新建流且不误报上游 `down()`、以及主动退订后静默忽略底层 `down()`。
 2. **`[P2]` `test/market-monitor.test.ts` 目录元数据撤销（`delisting -> false`、`delistingAt -> null`）未实际触发目录刷新且缺字段断言与 `unset` 覆盖**
-   - **修复**：为测试行情源配置 `discoveryIntervalMs: 40`，显式等待目录重发现后断言 `delisting === false`、`delistingAt === null`、`takerFeeRate === null`、`takerFeeSource === null`，并新增 `bid: null` 使 `bidAskAt` 由 `number -> undefined` 经 `unset` 彻底删除远端属性的断言。
+   - **修复**：为测试行情源配置 `discoveryIntervalMs: 40`，显式等待目录重发现后断言 `delisting === false`、`delistingAt === null`、`takerFeeRate === null`、`takerFeeSource === null`，并新增 `multiplier: 1000` 单边报价使 `askAt` / `bidAskAt` / `displayBase` 由已定义转为 `undefined` 经 `unset` 彻底删除远端属性的断言。
 3. **`[P2]` `test/aster-wick-feeds.test.ts` 与 `src/aster-wick/quoter.ts` 缺少影子模式批量事务 `store.tx` 写库抛错回滚单测**
    - **修复**：将 `placeShadowBatchSync` 中 `slot.pendingCancel = false` / `slot.cancelChecks = 0` 收敛进 `afterCommit`（确保 `store.tx` 抛错前零内存槽位变更），并在 `test/aster-wick-feeds.test.ts` 新增第 3 笔 `upsertOrder` 注入 `SQLITE_IOERR` / `SQLITE_BUSY` 的挂单与撤单事务回滚单测，验证 SQLite 与内存 6 槽位保持原子一致且故障恢复后正常挂撤。
 4. **`[P2]` `docs/dexspread.md:3190` 内部函数名写为 `bestFromMap` 且三份文档引用的审查记录尚未落盘**

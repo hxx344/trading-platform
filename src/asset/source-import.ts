@@ -103,7 +103,7 @@ export function importPlan(source: SourceLedger, current: Ledger, previous: Sour
   let nextId = Math.max(0, ...imported.assets.map(a => (/^row-(\d+)$/.test(a.id) ? Number(a.id.slice(4)) : 0))) + 1;
   for (const asset of current.assets) {
     const syncedWallet = (asset.mode === 'binance' || asset.mode === 'okx' || asset.mode === 'gate' || asset.mode === 'variational' || asset.mode === 'hyperliquid' || asset.mode === 'rh-lighter') && (current.connections[asset.mode].configured || current.connections[asset.mode].lastSync);
-    const syncedDex = asset.mode === 'dex-spread';
+    const syncedDex = asset.mode === 'dex-spread' || asset.mode === 'evm-wallet';
     if (!matched.has(asset.id) && (edited(asset) || syncedWallet || syncedDex)) {
       imported.assets.push({ ...asset, id: 'row-' + nextId++ });
       retained.push(asset.project + (syncedWallet || syncedDex ? ' 已同步余额（额外保留）' : ' 手动修改（额外保留）'));

@@ -8,6 +8,7 @@ import { assetDisplayRows, assetMeasures, assetTrend, embeddedWithdrawals, perio
 import { calculateAnnualizedReturns, calculateMonthlyPerformance, type AnnualizedMetrics, type MonthlyPerformance } from './performance-metrics.ts';
 import { cashFlowEvidence, type CashFlowEvidence, type CashFlowRecord } from './cash-flows.ts';
 import type { DailyChangeReport } from './daily-changes.ts';
+import type { EvmWalletsView } from './evm-wallets.ts';
 
 /** Kept in the `import-info` setting by import.ts. */
 /** `importId` is random per import, so two imports in the same millisecond still differ (sync-lock.ts compares the raw value). */
@@ -15,7 +16,7 @@ export type ImportInfo = { importedAt: string; importId?: string; file: string; 
 export type Imported = { imported: boolean; importedAt: string | null };
 export type Valuation = { total: number; missingValues: number; partial: boolean };
 
-export const EXCHANGE_NAMES = { bybit: 'Bybit', binance: 'Binance', okx: 'OKX', gate: 'Gate', aster: 'Aster', variational: 'Var · Variational', hyperliquid: 'Hyperliquid', 'rh-lighter': 'Lighter RH', 'dex-spread': 'DEX 价差' } as const;
+export const EXCHANGE_NAMES = { bybit: 'Bybit', binance: 'Binance', okx: 'OKX', gate: 'Gate', aster: 'Aster', variational: 'Var · Variational', hyperliquid: 'Hyperliquid', 'rh-lighter': 'Lighter RH', 'dex-spread': 'DEX 价差', 'evm-wallet': 'EVM 钱包' } as const;
 export type Exchange = keyof typeof EXCHANGE_NAMES;
 // Same test as dashboard.tsx isExchangeMode.
 export const isExchangeMode = (mode: Asset['mode']): mode is Exchange => Object.hasOwn(EXCHANGE_NAMES, mode);
@@ -34,7 +35,8 @@ export type LedgerSummary = {
   measures: ReturnType<typeof assetMeasures>;
   byExchange: ExchangeTotal[];
 };
-export type AssetLedgerView = Imported & { today: string; ledger: Omit<Ledger, 'history'> | null; rows: Asset[]; summary: LedgerSummary | null };
+/** `evmWallets` is null before the import; the wallets' full addresses and the key are never part of it. */
+export type AssetLedgerView = Imported & { today: string; ledger: Omit<Ledger, 'history' | 'evmWallets'> | null; rows: Asset[]; summary: LedgerSummary | null; evmWallets: EvmWalletsView | null };
 /** The workbook import's preview (A-6, POST /api/asset/import); the ImportReply below is its answer: a preview, or the ledger after an apply or a repeat. */
 export type ImportSummary = { source: string; rows: number; periods: number; baselineDate: string; baselineTotal: number; resultingRows: number; retained: string[] };
 export type ImportReply =
@@ -56,8 +58,10 @@ export type AssetPeriodView = Imported & { rows: Asset[] };
 
 const NONE: Valuation = { total: 0, missingValues: 0, partial: false };
 
-export function ledgerView(ledger: Ledger, today: string): Pick<AssetLedgerView, 'ledger' | 'rows' | 'summary'> {
-  const { history: _history, ...current } = ledger;
+const NO_EVM_WALLETS: EvmWalletsView = { key: { configured: false, label: null, error: null }, wallets: [], limit: 10, intervalMinutes: 30 };
+
+export function ledgerView(ledger: Ledger, today: string): Pick<AssetLedgerView, 'ledger' | 'rows' | 'summary' | 'evmWallets'> {
+  const { history: _history, evmWallets, ...current } = ledger;
   const exchangeRows = ledger.assets.filter(asset => isExchangeMode(asset.mode));
   const byExchange = (Object.keys(EXCHANGE_NAMES) as Exchange[]).flatMap(mode => {
     const rows = exchangeRows.filter(asset => asset.mode === mode);
@@ -78,6 +82,7 @@ export function ledgerView(ledger: Ledger, today: string): Pick<AssetLedgerView,
       measures: assetMeasures(valuation.total, embeddedWithdrawals(ledger.assets), ledger.withdrawals, today),
       byExchange,
     },
+    evmWallets: evmWallets ?? NO_EVM_WALLETS,
   };
 }
 
@@ -111,7 +116,7 @@ export function cashFlowsView(audit: CashFlowRecord[]): Omit<AssetCashFlowsView,
 /** The answers before anything was imported: empty, and saying so. */
 export const notImported = {
   state: (): AssetState => ({ imported: false, importedAt: null, source: null, dataKind: null, assets: 0, snapshots: { count: 0, first: null, last: null, archived: 0 } }),
-  ledger: (today: string): AssetLedgerView => ({ imported: false, importedAt: null, today, ledger: null, rows: [], summary: null }),
+  ledger: (today: string): AssetLedgerView => ({ imported: false, importedAt: null, today, ledger: null, rows: [], summary: null, evmWallets: null }),
   history: (today: string): AssetHistoryView => ({ imported: false, importedAt: null, today, baselineDate: null, startedAt: null, periods: [], trend: [], monthly: [], annualized: null }),
   withdrawals: (): AssetWithdrawalsView => ({ imported: false, importedAt: null, baselineDate: null, embedded: NONE, withdrawals: [] }),
   cashFlows: (): AssetCashFlowsView => ({ imported: false, importedAt: null, audit: [], evidence: [], voided: [] }),

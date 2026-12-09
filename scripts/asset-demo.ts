@@ -2,7 +2,8 @@
 // it with src/asset/import.ts and serves the built page beside simulated venues, the way src/main.ts runs them.
 //   pnpm build:web; node scripts/asset-demo.ts --data-dir <absolute empty directory> [--port 4730]
 // The login link is written to <data-dir>/access-url. Nothing here touches a real ledger or exchange: the sync and the
-// connection checks read the made-up sources below (a credential whose key or address contains "fail" is refused).
+// connection checks read the made-up sources below (a credential whose key or address contains "fail" is refused;
+// the made-up Zerion refuses a key containing "fail" with 401 and answers an address ending in 503 with "preparing").
 import { existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
@@ -19,6 +20,7 @@ import { importLedger } from '../src/asset/import.ts';
 import { createAssetStore, type AssetVariationalSession } from '../src/asset/store.ts';
 import type { AssetSources } from '../src/asset/sync.ts';
 import type { Balance } from '../src/asset/types.ts';
+import { parseZerionPositions, ZerionError } from '../src/asset/sources/zerion.ts';
 import { createVariationalSession } from '../src/monitor/variational-session.ts';
 import type { VariationalFetcher } from '../src/vendor/variational-market.mjs';
 import { OWNER, writeWorkbenchLedger } from '../test/asset-fixture.ts';
@@ -66,6 +68,20 @@ const demoSources: AssetSources = {
     return { accountIndex, l1Address: '0x' + 'bb'.repeat(20), total: 800, details: [balance('USDG', '账户总值（含未实现盈亏）', 800)], updatedAt: new Date().toISOString() };
   },
   rhLighterAccountIndices: async () => [202],
+  async verifyZerionKey(apiKey) { await pause(); if (apiKey.toLowerCase().includes('fail')) throw new ZerionError('unauthorized'); },
+  async readZerionPositions(apiKey, address) {
+    await pause();
+    if (apiKey.toLowerCase().includes('fail')) throw new ZerionError('unauthorized');
+    if (address.endsWith('503')) throw new ZerionError('preparing', 1_000);
+    const seed = parseInt(address.slice(-4), 16) || 1;
+    return parseZerionPositions({ data: [
+      { attributes: { position_type: 'wallet', quantity: { float: 1.5 }, price: 3_000, value: 4_500, fungible_info: { symbol: 'ETH' }, flags: { displayable: true } }, relationships: { chain: { data: { id: 'ethereum' } } } },
+      { attributes: { position_type: 'wallet', quantity: { float: seed }, price: 1, value: seed, fungible_info: { symbol: 'USDC' }, flags: { displayable: true } }, relationships: { chain: { data: { id: 'base' } } } },
+      { attributes: { position_type: 'deposit', protocol: 'Aave V3', quantity: { float: 2_000 }, price: 1, value: 2_000, fungible_info: { symbol: 'USDT' }, flags: { displayable: true } }, relationships: { chain: { data: { id: 'arbitrum' } } } },
+      { attributes: { position_type: 'loan', protocol: 'Aave V3', quantity: { float: 500 }, price: 1, value: 500, fungible_info: { symbol: 'USDC' }, flags: { displayable: true } }, relationships: { chain: { data: { id: 'arbitrum' } } } },
+      { attributes: { position_type: 'wallet', quantity: { float: 42 }, price: null, value: null, fungible_info: { symbol: 'NOPRICE' }, flags: { displayable: true } }, relationships: { chain: { data: { id: 'binance-smart-chain' } } } },
+    ] }, Date.now());
+  },
 };
 const demoJwt = (expSec: number, addr = '0x1111111111111111111111111111111111111111') => {
   const header = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url');

@@ -386,3 +386,5 @@
 .asset-desk .cultivation-progress progress::-moz-progress-bar { background: var(--primary); border-radius: 999px }
 .asset-desk .cultivation-progress .kpi-sub { margin-top: 6px; overflow-wrap: anywhere }
 @media (max-width: 600px) { .asset-desk .cultivation { flex-direction: column; align-items: stretch; gap: 8px } }
+.asset-desk .exchange-mark.evm-wallet { background: #1c1a2e; color: #a3a8f0 }
+.asset-desk .evm-wallets-panel > .aster-heading > .form-actions { margin: 0; flex-wrap: wrap }

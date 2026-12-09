@@ -1001,6 +1001,8 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
           editAsset: asset.editAsset, editFx: asset.editFx, saveWithdrawal: asset.saveWithdrawal, deleteWithdrawal: asset.deleteWithdrawal,
           saveCashFlow: asset.saveCashFlow, importSource: asset.importSource, sync: asset.sync, connect: asset.connect,
           disconnect: asset.disconnect, saveAsterAccount: asset.saveAsterAccount, deleteAsterAccount: asset.deleteAsterAccount,
+          saveEvmKey: asset.saveEvmKey, deleteEvmKey: asset.deleteEvmKey, addEvmWallet: asset.addEvmWallet,
+          editEvmWallet: asset.editEvmWallet, deleteEvmWallet: asset.deleteEvmWallet,
           variationalSession: assetSession && {
             view: assetSession.view, update: assetSession.update, refreshNow: assetSession.refreshNow, remove: assetSession.remove,
           },

@@ -306,6 +306,8 @@
 - 连接视图：新增“交易所连接”标签（未连接数显示为“N 待连接”），卡片、说明、按钮文案与工作台相同。连接弹窗改为视图顶部整行展开的面板（`.connect-panel`），字段按交易所区分：Var 填 vr-token，Hyperliquid、Lighter RH 填地址，其余 API Key + Secret，OKX 加 Passphrase，Bybit 加账户地区（原生 `select`）。Aster 新增 / 更新 / 移除确认改为账号卡片内的原位面板。差异：Var 的“测试访问”诊断未移植；面板多一个“取消”按钮；Aster 新账号 id 用 `newRequestId()`（页面走 http 时没有 `crypto.randomUUID`）。
 - 总览：侧栏由 A-1 的“分交易所合计”恢复为工作台的“数据连接”（每行点开对应连接，Aster 跳到连接视图），交易所资产 KPI 显示“N 个账户待连接 / 账户已连接”，汇率面板文案恢复工作台原文，页脚加各视图说明。
 - 样式：`.connections-grid`、`.connection-card*`、`.aster-*`、`.loading-spin`、`.section-note`、`.exchange-mark.virtual` 复制自工作台 `globals.css`（`0014655`，行号见 `asset.css` 注释），规则与先后次序不改，加 `.asset-desk ` 前缀；连接面板整行展开与 Aster 卡片内面板的规则写在 `asset.css` 末尾。
+- EVM 钱包（v0.246.0，工作台没有对应页面，行为见 [asset.md](asset.md)《EVM 钱包地址资产扫描》）：连接视图在交易所卡片之后加「EVM 钱包」一节（`AssetConnections.tsx` 的 `EvmWallets`），先是 Zerion Key 卡片（密码输入框、`autoComplete="off"`，只显示末 4 位），再是地址卡片（名称、末 4 位、估值、更新时间、下次读取时间与报错），新增、改名、删除用卡片内原位面板，做法同 Aster 账号；说明写明数据来自 Zerion、约 30 分钟更新一次、最多 10 个地址、四条链、借款记为负数、地址会发给 `api.zerion.io`。该行不进连接表单的交易所列表（`asset-connection-form.ts`）。写入超时 60 秒。样式 `.exchange-mark.evm-wallet` 与面板按钮写在 `asset.css` 末尾。
+- EVM 浏览器验收（2026-12-10）：`web/browser/asset.test.mjs` 用真实账本与替身 Zerion 在 1280×800、390×844 各跑一遍完整流程，覆盖无效 Key 拒绝、有效 Key 保存、地址添加与改名、总览展开借款负值和无价代币、删除 Key 保留估值、删除最后地址移除汇总行；两例均断言无横向溢出、密码框已清空、DOM 不含 Key 或完整地址，页面异常与 CSP 监听为空。运行 `node --test --test-name-pattern="EVM 钱包" web/browser/asset.test.mjs`，2/2 通过。
 
 ## 持仓页与成交标记（Asset A-5）
 

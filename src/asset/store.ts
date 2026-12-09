@@ -21,7 +21,10 @@ import { knownAssetValue } from './asset-values.ts';
 import { chinaDay } from './withdrawals.ts';
 import { CASH_FLOW_KEY, parseCashFlow, readCashFlowAudit, type CashFlowRecord } from './cash-flows.ts';
 import { acquireSyncLock, AssetConflict, LOCK_BUSY, NOT_IMPORTED, type SyncLease } from './sync-lock.ts';
-import { parseAsterAccount, parseAsterAccountDelete, parseConnection, parseDisconnect, parseEdit, parseFx, parseWithdrawal, parseWithdrawalId } from './validation.ts';
+import {
+  parseAsterAccount, parseAsterAccountDelete, parseConnection, parseDisconnect, parseEdit, parseEvmKey, parseEvmKeyDelete,
+  parseEvmWalletAdd, parseEvmWalletEdit, parseEvmWalletId, parseFx, parseWithdrawal, parseWithdrawalId,
+} from './validation.ts';
 import { CREDENTIAL_KEY_FILE, dataDirVault } from './credentials.ts';
 import { readLedger } from './ledger-read.ts';
 export { currentLedger, readLedger } from './ledger-read.ts';
@@ -41,7 +44,7 @@ import type { GateDepositSource } from '../chain-arb/gate-deposit-proof.ts';
 import { createFillsService, type FillsServiceOptions } from './fills-service.ts';
 import type { HubPositions } from './positions-types.ts';
 import type { FillMarket, HubFills } from './fills-types.ts';
-import { liveSources, type AssetSources, type SyncContext } from './sync.ts';
+import { liveSources, type AssetSources, type EvmPacing, type SyncContext } from './sync.ts';
 import { sharePublicReads } from './sources/shared-reads.ts';
 import type { Fetcher } from './sources/http.ts';
 import * as writes from './writes.ts';
@@ -122,6 +125,12 @@ export interface AssetStore extends OkxDirectorySource, GateDepositSource, Binan
   disconnect(body: unknown): Promise<AssetLedgerView>;
   saveAsterAccount(body: unknown, editing: boolean): Promise<AssetLedgerView>;
   deleteAsterAccount(body: unknown): Promise<AssetLedgerView>;
+  /** The EVM wallets (docs/asset.md《EVM 钱包地址资产扫描》): the Zerion key, then the addresses; same contract. */
+  saveEvmKey(body: unknown): Promise<AssetLedgerView>;
+  deleteEvmKey(body: unknown): Promise<AssetLedgerView>;
+  addEvmWallet(body: unknown): Promise<AssetLedgerView>;
+  editEvmWallet(body: unknown): Promise<AssetLedgerView>;
+  deleteEvmWallet(body: unknown): Promise<AssetLedgerView>;
   /**
    * The positions and fills of the saved connections (A-5), read-only and cached (the workbench's hub positions and
    * fills). Before the import every account is unconfigured. A failure throws (the HTTP layer answers 503).
@@ -157,15 +166,17 @@ export interface AssetStoreOptions {
   dexAccounts?: () => Promise<DexAccountsState>;
   /** Shared Variational session (monitor-variational-session.json) reused instead of asset.sqlite connections. */
   variationalSession?: AssetVariationalSession;
+  /** Shorter EVM wallet pacing (tests). */
+  evm?: Partial<EvmPacing>;
 }
-export function createAssetStore(file: string, { now = Date.now, fetch: fetcher = fetch, sources: replaced = {}, positions: positionsOptions = {}, fills: fillsOptions = {}, dexAccounts, variationalSession }: AssetStoreOptions = {}): AssetStore {
+export function createAssetStore(file: string, { now = Date.now, fetch: fetcher = fetch, sources: replaced = {}, positions: positionsOptions = {}, fills: fillsOptions = {}, dexAccounts, variationalSession, evm }: AssetStoreOptions = {}): AssetStore {
   const shared = sharePublicReads(fetcher, now);
   const sources: AssetSources = { ...liveSources(fetcher, shared), ...replaced };
   const vault = dataDirVault(dirname(file));
   const positionsService = createPositionsService({ now, fetcher: shared.fetcher, ...(variationalSession ? { variationalSession } : {}), ...positionsOptions });
   const fillsService = createFillsService({ now, fetcher, ...fillsOptions });
   // Other ledger writes only peek. An asset sync refreshes the same cache alongside balance reads.
-  const context = (database: AssetDb, lease: SyncLease): SyncContext => ({ database, lease, vault, sources, now, positions: positionsService.peek, ...(dexAccounts ? { dexAccounts } : {}), ...(variationalSession ? { variationalSession } : {}) });
+  const context = (database: AssetDb, lease: SyncLease): SyncContext => ({ database, lease, vault, sources, now, positions: positionsService.peek, ...(dexAccounts ? { dexAccounts } : {}), ...(variationalSession ? { variationalSession } : {}), ...(evm ? { evm } : {}) });
   const peek = positionsService.peek;
   // Why the open handle is read-only: the files are not the service's to write, or another writer held the file too long.
   let handle: AssetDb | null = null, opened = '', writable = false, busy = false;
@@ -424,6 +435,31 @@ export function createAssetStore(file: string, { now = Date.now, fetch: fetcher 
     async deleteAsterAccount(body) {
       const { id, action } = parseAsterAccountDelete(body);
       await locked((database, lease) => sync.deleteAsterAccount(context(database, lease), id, action));
+      return ledger();
+    },
+    async saveEvmKey(body) {
+      const apiKey = parseEvmKey(body);
+      await locked((database, lease) => sync.saveEvmKey(context(database, lease), apiKey));
+      return ledger();
+    },
+    async deleteEvmKey(body) {
+      parseEvmKeyDelete(body);
+      await locked((database, lease) => sync.deleteEvmKey(context(database, lease)));
+      return ledger();
+    },
+    async addEvmWallet(body) {
+      const input = parseEvmWalletAdd(body);
+      await locked((database, lease) => sync.addEvmWallet(context(database, lease), input));
+      return ledger();
+    },
+    async editEvmWallet(body) {
+      const input = parseEvmWalletEdit(body);
+      await locked((database, lease) => sync.editEvmWallet(context(database, lease), input));
+      return ledger();
+    },
+    async deleteEvmWallet(body) {
+      const id = parseEvmWalletId(body);
+      await locked((database, lease) => sync.deleteEvmWallet(context(database, lease), id));
       return ledger();
     },
     async saveWithdrawal(body, editing) {

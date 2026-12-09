@@ -540,3 +540,11 @@ ASTER 配对已在 v0.244.0 整体下线（[pair-removal.md](pair-removal.md)）
 - **挂单保证金真实冻结口径与系数自校准**：核实生产环境 `/fapi/v3/accountWithJoinMargin` 返回的 `totalOpenOrderInitialMargin` 与 `totalPositionInitialMargin` 字段数值，确认单向持仓下挂单是按单侧 `max(买, 卖)/lev`（`1x`）还是双边 `(买+卖)/lev`（`2x`）冻结，以及高并发铺网期 `quoteMarginFactor` 自校准与 `otherMarginDragUsd` 是否稳定、无 `-2019` 拒单与 30 秒周期震荡。
 - **小币自适应杠杆降档**：将目标杠杆设为 `10x`（或更高）观察小盘币 `POST /fapi/v3/leverage` 返回的实际错误码（`-4028` / `-2027` / `-1130` 或交易所直接截断回显），确认仅杠杆上限拒单自动降档、选币池「有效杠杆」列准确展示降档徽章，且瞬态限流/超时不误降档。
 - **预算铺网与轻度收缩表现**：核实运行总览与选币池中的「预算占用 / 上限」「预算已满」「预算收缩」与实盘可用保证金占比一致；模拟持仓占满部分保证金后仅收缩低分尾部币种、高分头部币种挂单与在途平仓腿不受影响。
+
+## 待实测：EVM 钱包 Zerion 免费档（[asset.md](asset.md)《EVM 钱包地址资产扫描》，v0.246.0）
+
+目前只用官方文档、替身 Zerion、单元测试与 1280/390 浏览器验收核对，未使用真实 Zerion API Key。服务器配置免费 Key 后回填：
+
+- **配额与高级请求上限**：核对 `RateLimit-Org-Day-Limit`、`RateLimit-Org-Day-Remaining` 等响应头及 Dashboard 用量，确认免费档每日 2000 次与 `filter[positions]=no_filter` 仅可使用月配额 25% 的实际口径；10 个地址按 30 分钟周期运行时是否始终避开 429。
+- **Key 验证行为**：确认 `GET /v1/chains/` 对无效、过期或撤销 Key 返回 401，有效 Key 的应答保持 `data` 数组结构；若行为不同，调整保存前的验证与固定报错。
+- **估值抽样**：选取同时有钱包代币、DeFi 存款与借款的地址，核对净值、借款负值、无价代币及四条链明细与 Zerion 页面一致；只记录结论，不把完整地址或 Key 写入本文件。

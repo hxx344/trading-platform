@@ -420,3 +420,63 @@ Binance、Bybit 和 OKX 的持仓页用实时账户快照确定当前方向和�
 ## 实时持仓查询参数与只读令牌开放（v0.178.0，R3，回滚版本 v0.177.0）
 
 - `GET /api/asset/positions` 新增可选查询参数 `exchange`（取值同 `POSITIONS_EXCHANGE_IDS`，只读取并刷新单个交易所，不驱逐其他已配置交易所缓存）与 `wait`（`0` 立即返回缓存、`1` 在冷缓存或过期时最多等待 12 秒待本轮刷新完成后返回二次只读快照，且响应客户端断连而不中止后台共享刷新）。网页会话默认 `wait=0` 保持原非阻塞行为；带 `portfolio` 范围的只读接口令牌默认 `wait=1`，经 `readTokenAssetPositionsView` 显式白名单投影剔除 `revision`、自定义账户名、`positions[].id` 与 `cycle.evidence` 后再统一打码。其余 `/api/asset/*` 接口仍对只读令牌返回 403。详见 [mcp.md](mcp.md) 第 9 节。
+
+## EVM 钱包地址资产扫描（Zerion，v0.246.0，R3，回滚版本 v0.244.0）
+
+2026-12-09 用户决定：资产账本增加 EVM 地址的资产扫描。数据源用 Zerion 免费档（Developer，需注册免费 API Key），链为 Ethereum、Base、Arbitrum、BNB Chain，支持多个地址。工作台没有对应功能。
+
+**行为**
+
+- 资产页「交易所连接」下新增「EVM 钱包」一节：先保存 Zerion API Key，再添加地址（最多 10 个，各自命名，可改名、删除）。全部地址汇总为资产明细里的一行（`mode: 'evm-wallet'`，项目名「EVM 钱包」），明细按「地址名 / 链 · 钱包或协议 · 类型」展开，计入资产总计、日快照、走势与每日波动。
+- 读取 `GET https://api.zerion.io/v1/wallets/<地址>/positions/?currency=usd&filter[positions]=no_filter&filter[chain_ids]=ethereum,base,arbitrum,binance-smart-chain&filter[trash]=only_non_trash&sort=value`，`Authorization: Basic base64(<key>:)`。该接口不分页，一次返回钱包代币与 DeFi 协议仓位（存款、质押、锁仓、待领奖励、投资、借款）。[接口文档](https://developers.zerion.io/api-reference/wallets/get-wallet-fungible-positions)
+- 估值口径：总额为各项 `value`（USD）之和，`position_type: 'loan'` 的借款按负数计入（Zerion 返回正值，文档要求自行扣减）。`value` 为 `null`（Zerion 没有可靠价格）的项只列数量、单价与估值记 0，不计入总额，也不把该地址标为估值缺失。`flags.displayable === false` 与四条链之外的项丢弃。垃圾代币由接口默认的 `only_non_trash` 过滤。每个地址的明细最多保留估值绝对值最大的 200 项，其余合并为一行「其余 N 项」。估值时间取收到应答的时间。
+- 刷新频率：`no_filter` 属于 Zerion 的高级请求，只能用套餐月配额的 25%。免费档 2000 次/天，折合约 500 次/天。每个地址成功读取后 30 分钟内不再读取，10 个地址每天最多 480 次。资产页每分钟的同步只读取已到期的地址，逐个串行，其余沿用旧值；「刷新资产」按钮不绕过这个间隔。下次可读时间存在库里，服务重启不会多耗配额。[限频文档](https://developers.zerion.io/rate-limits)
+- 与其他连接不去重：同一地址在 Hyperliquid、Lighter、Aster 里的资金存在各自的合约或 L1 账本里，不在这四条链的钱包余额和协议仓位里重复出现。若 Zerion 把某个已单独连接的场所识别为协议仓位，会重复计入，届时按协议名排除（登记，未实现）。
+
+**存放**
+
+- API Key 加密存 `connections(exchange='zerion')`，内容 `{apiKey}`；每个地址加密存 `connections(exchange='evm-wallet:<编号>')`，内容 `{walletAddress}`。密钥与算法同现有连接（`credentials.ts`）。
+- `settings['evm-wallets']` 存 `{wallets:[{id,name,label,value,details,updatedAt,lastSync,nextAttemptAt,error}], key:{label,error,lastSync}}`，`label` 是地址或 Key 的末 4 位，不存完整地址和 Key。接口、日志与报错不回显完整地址和 Key；报错只用本模块内的固定文案。
+- 库结构不变，不改 `config.json` 与安装脚本。
+
+**接口**（都要登录，POST 沿用页面请求标记与严格字段校验，成功返回账本视图）
+
+| 接口 | 输入 | 规则 |
+| --- | --- | --- |
+| `POST /api/asset/evm-wallets/key` | `{apiKey}`（8–256 位可见 ASCII） | 先用该 Key 请求一次 `GET /v1/chains/` 验证，401 时拒绝且不保存；保存后所有地址立即到期 |
+| `POST /api/asset/evm-wallets/key/delete` | `{}` | 删除 Key，地址与旧值保留，状态记「已断开，保留旧值」 |
+| `POST /api/asset/evm-wallets/add` | `{id:UUID,name:1–40,walletAddress}` | 须已有 Key；地址重复或已满 10 个时拒绝；保存前实读一次，成功则带回估值；Zerion 回 503（首次读取在准备数据）时按 `Retry-After` 最多再试两次，仍未就绪则保存为待估值并在 1 分钟后重读；401、400、429 时拒绝且不保存 |
+| `POST /api/asset/evm-wallets/edit` | `{id,name}` | 只改名 |
+| `POST /api/asset/evm-wallets/delete` | `{id}` | 删除地址及其估值；删完最后一个时删除汇总行 |
+
+账本视图 `/api/asset/ledger` 增加 `evmWallets: {key:{configured,label,error}, wallets:[{id,name,label,value,updatedAt,lastSync,nextAttemptAt,error}], limit:10, intervalMinutes:30}`。
+
+**影响面**
+
+- 新增 `src/asset/sources/zerion.ts`（读取与解析）、`src/asset/evm-wallets.ts`（状态读写、汇总、到期判断）；改 `types.ts`、`validation.ts`、`sync.ts`（接口处理与同步内的到期读取）、`store.ts`、`http.ts`、`views.ts`、`ledger-read.ts`，以及按 `'dex-spread'` 的做法补齐各处对 mode 的判断（`source-import.ts` 原表导入保留该行，`asset-format.ts` 文案）。
+- 页面：`web/src/AssetConnections.tsx` 及其表单、样式。
+- 汇总行不进 `Ledger['connections']`、`EXCHANGE_MODES`、持仓页与成交页，做法同 DEX 价差行。
+- 新增对 `api.zerion.io` 的出站请求，地址会发给 Zerion。划转、执行、行情、其他模块不变。
+
+**失败与并发**
+
+- 单个地址读取失败时保留该地址旧值并记原因，汇总行标「部分地址未更新 · 保留旧值」；地址从未读到过值时汇总行估值为空并标「部分地址估值缺失」。失败后的重读时间：503 按 `Retry-After`（10 秒至 5 分钟）；429 取 `Retry-After` 与 30 分钟中较大者，最长 24 小时；401 记到 Key 上并停止本轮其余读取，30 分钟后或换 Key 后重读；网络错误与其他 5xx 为 5 分钟。
+- 读取在同步锁之外的等待期间，Key 或地址可能被换掉或删除。写入时在租约事务里重新读当前的 `connections` 与 `evm-wallets`，只合并密文未变的地址，且 Key 密文须与读取时相同，否则丢弃结果（同 Aster 多账号的 `mergeAsterRefresh`）。
+- 请求 15 秒超时、不跟随重定向、应答上限 8 MB；一轮同步里 EVM 读取总预算 40 秒，超出的地址留到下一轮。
+
+**从工作台导入**：重新「从工作台导入」会整体替换账本与连接，EVM 地址与 Key 需重新添加（工作台没有这项数据）。原表导入保留该行。
+
+**回滚**：`sudo bash install.sh --version v0.244.0`，不用改配置。旧版本忽略 `evm-wallets` 设置与新的连接行；汇总行的 `mode` 旧版本不认识，按非交易所行显示并保留最后一次估值，可在页面上手动编辑或忽略。升级回来后连接与地址照常可用。
+
+**待实测**：Zerion 免费档的实际日配额与 25% 高级请求上限、`GET /v1/chains/` 对无效 Key 是否回 401，需用真实 Key 验证后回填到 [live-results.md](live-results.md)。
+
+**实际做法（回填）**：与上文一致，以下是实现时补充或细化的地方。
+
+- 添加地址先查名称、重复与 10 个上限，再实读；写入时在同一事务里重核 Key 密文、编号、名称、上限和当前 `connections` 里的重复地址，实读等待期间的竞争写入不会被迟到结果覆盖。503 时按 `Retry-After`（钳在 1–12 秒）最多再等两次。
+- 失败后的重读时间另有两条：400（Zerion 拒绝请求）30 分钟；401 时 Key 记错误，本轮停止，失败的地址也按 30 分钟后重读，换 Key 会让全部地址立即到期。Key 密文解不开时记固定错误并把全部地址退避 30 分钟；单个地址密文解不开时只给该地址记固定错误并退避 30 分钟。两者都不回显秘密材料，也不中断其他数据源。
+- 删除 Key 后 `evmWallets.key.label` 保留原尾号（`configured: false`），便于看出断开的是哪个 Key。
+- 账本视图未导入时 `evmWallets` 为 `null`；已导入但还没有 Key 和地址时是空视图（`configured: false`、`wallets: []`）。
+- 汇总行在资产明细里的过期提示阈值为 45 分钟（交易所行仍按原阈值），因为地址本身 30 分钟才读一次。后端日快照的完整性判断也从单一常量使用 45 分钟，每日波动因此不会把正常 30 分钟样本误判为部分数据。页面对 `/api/asset/evm-wallets/*` 的写入超时为 60 秒（添加时可能等 Zerion 准备数据）。
+- `SyncContext.evm` 可注入请求间隔、总预算与等待函数，测试用它缩短时间；生产取默认的 400 毫秒、40 秒。
+- 演示脚本 `scripts/asset-demo.ts` 带 Zerion 替身：Key 含 `fail` 时回 401；地址以 `503` 结尾时一直回 503（准备数据中）；其余地址返回一组固定仓位（含一笔借款与一个无价代币）。演示和测试都不访问 `api.zerion.io`。
+- 测试：`test/asset-sources-zerion.test.ts`（解析与报错文案）、`test/asset-evm-wallets.test.ts`（接口、到期与间隔、退避、原表导入保留、HTTP 登录与校验、不回显完整地址与 Key；用受控 Promise 暂停真实读取，覆盖同地址竞争添加、换 Key、删最后一个地址、删 Key、同编号密文替换，以及 Key 和地址解密失败），`test/asset-values.test.ts` 与 `test/asset-daily-changes.test.ts` 覆盖 45 分钟时效和日报完整性，`test/asset-format.test.ts` 补了该行的文案。

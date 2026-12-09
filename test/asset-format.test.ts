@@ -120,3 +120,16 @@ test('资产页文案：DEX 价差聚合行与明细口径', () => {
   assert.match(detailNote('dex-spread'), /DEX 价差/);
   assert.match(detailNote('dex-spread'), /去重/);
 });
+
+test('资产页文案：EVM 钱包汇总行按地址总值显示，45 分钟内不算过期', () => {
+  const row = asset({ project: 'EVM 钱包', kind: '资产', mode: 'evm-wallet', value: 800, status: '只读同步 · 2 个地址', updatedAt: new Date(NOW - 40 * 60_000).toISOString() });
+  assert.equal(badge(row, NOW), '只读同步 · 2 个地址');
+  assert.equal(badge({ ...row, updatedAt: new Date(NOW - 46 * 60_000).toISOString() }, NOW), '数据已过期 · 保留旧值');
+  assert.equal(quantityText(row, true), '地址总值');
+  assert.equal(priceText(row, true), '—');
+  assert.equal(detailTitle('evm-wallet'), '账户总值明细');
+  assert.match(detailSubtitle(row), /^估值时间 .* · 账户总值 \/ USD$/);
+  assert.deepEqual(detailLine('evm-wallet', { coin: 'NOPRICE', account: '主钱包 / BNB Chain · 钱包 · 余额', quantity: 50, value: 0, price: 0 }), { coin: 'NOPRICE', quantity: '50.000000', value: '未估值' });
+  assert.match(detailNote('evm-wallet'), /Zerion/);
+  assert.match(detailNote('evm-wallet'), /借款按负数/);
+});

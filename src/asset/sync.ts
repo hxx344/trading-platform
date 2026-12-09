@@ -44,7 +44,13 @@ import {
 } from './dex-spread.ts';
 // The ledger is read through ledger-read.ts, so this module does not load the store that calls it.
 import { currentLedger } from './ledger-read.ts';
-import { parseConnection, type AsterAccountInput, type ConnectionExchange, type Credentials } from './validation.ts';
+import { parseConnection, type AsterAccountInput, type ConnectionExchange, type Credentials, type EvmWalletInput } from './validation.ts';
+import {
+  aggregateEvmWallets, EVM_BUDGET_MS, EVM_INTERVAL_MS, EVM_PENDING_RETRY_MS, EVM_SPACING_MS, EVM_WALLET_LIMIT, EVM_WALLETS_KEY,
+  evmPreparingWaitMs, evmRetryMs, evmWalletConnection, evmWalletDue, readEvmWallets, ZERION_CONNECTION,
+  type EvmKeyState, type EvmWalletsState, type EvmWalletState,
+} from './evm-wallets.ts';
+import { readZerionPositions, verifyZerionKey, ZerionError, type ZerionRead } from './sources/zerion.ts';
 import { mapConcurrent, settleIndependent } from './sources/concurrency.ts';
 import type { Fetcher } from './sources/http.ts';
 import { sharePublicReads } from './sources/shared-reads.ts';
@@ -83,6 +89,8 @@ export interface AssetSources {
   syncLighterAccount?(accountIndex: number): Promise<LighterIndexRead>;
   syncRhLighterAccount?(accountIndex: number): Promise<LighterIndexRead>;
   rhLighterAccountIndices?(c: RhLighterCredential): Promise<number[]>;
+  verifyZerionKey(apiKey: string, signal?: AbortSignal): Promise<void>;
+  readZerionPositions(apiKey: string, address: string, signal?: AbortSignal): Promise<ZerionRead>;
 }
 /** The copied readers over `fetcher`; Variational reads its portfolio through python3 (sources/variational-python.ts). */
 export function liveSources(source: Fetcher = fetch, shared = sharePublicReads(source)): AssetSources {
@@ -104,6 +112,9 @@ export function liveSources(source: Fetcher = fetch, shared = sharePublicReads(s
     syncLighterAccount: accountIndex => syncLighterAccount(accountIndex, fetcher),
     syncRhLighterAccount: accountIndex => syncRhLighterAccount(accountIndex, fetcher),
     rhLighterAccountIndices: c => readRhLighterSnapshot(c.walletAddress, fetcher).then(snapshot => snapshot.accounts.map(account => account.index)),
+    // Zerion's requests carry the key, so they go through the plain fetcher, never the shared public reads.
+    verifyZerionKey: (apiKey, signal) => verifyZerionKey(apiKey, source, signal),
+    readZerionPositions: (apiKey, address, signal) => readZerionPositions(apiKey, address, source, signal),
   };
 }
 
@@ -119,6 +130,8 @@ export interface SyncContext {
   dexAccounts?: () => Promise<DexAccountsState>;
   /** Shared Variational session (monitor-variational-session.json) reused instead of asset.sqlite connections. */
   variationalSession?: AssetVariationalSession;
+  /** Overrides of the EVM wallet pacing (tests). */
+  evm?: Partial<EvmPacing>;
 }
 type Run = () => void;
 const iso = (at: number) => new Date(at).toISOString();
@@ -302,6 +315,198 @@ export async function deleteAsterAccount(ctx: SyncContext, id: string, action: '
   commit(ctx, asterStatements(database, accounts, asset, ctx.now(), { key: asterKey(id) }));
 }
 
+/** How the EVM wallet reads are paced (tests shorten them): the pause between two Zerion requests, the budget and the wait. */
+export type EvmPacing = { spacingMs: number; budgetMs: number; sleep: (ms: number) => Promise<void> };
+const pacing = (ctx: SyncContext): EvmPacing => ({
+  spacingMs: EVM_SPACING_MS, budgetMs: EVM_BUDGET_MS, sleep: ms => new Promise(resolve => setTimeout(resolve, ms)), ...ctx.evm,
+});
+const EVM_KEY_UNREADABLE = 'Zerion API Key 无法读取，请重新保存 Key';
+const EVM_WALLET_UNREADABLE = '地址无法读取，请删除后重新添加';
+const EVM_WALLET_MISSING = '未找到该 EVM 地址，请刷新页面';
+const EVM_PENDING = 'Zerion 正在准备该地址的数据，约 1 分钟后自动重读';
+const evmState = (database: Pick<AssetDb, 'prepare'>) => readEvmWallets(readStoredSetting(database, EVM_WALLETS_KEY));
+const evmWalletRows = (database: Pick<AssetDb, 'prepare'>) => database.prepare("SELECT exchange,encrypted FROM connections WHERE exchange LIKE 'evm-wallet:%'").rows<Stored>();
+const asZerion = (error: unknown) => error instanceof ZerionError ? error : new ZerionError('network');
+function openKey(vault: Vault, encrypted: string): string {
+  let apiKey: unknown;
+  try { apiKey = (vault.unseal(encrypted, ZERION_CONNECTION) as { apiKey?: unknown } | null)?.apiKey; } catch { throw new Error(EVM_KEY_UNREADABLE); }
+  if (typeof apiKey !== 'string' || !apiKey) throw new Error(EVM_KEY_UNREADABLE);
+  return apiKey;
+}
+/** Saves the state and rebuilds the summary row from it (or removes the row with the last wallet), in a transaction already open. */
+function writeEvmState(database: AssetDb, state: EvmWalletsState, at: number): void {
+  saveSetting(database, EVM_WALLETS_KEY, state);
+  const assets = database.prepare('SELECT data FROM assets').rows<{ data: string }>().map(row => JSON.parse(row.data) as Asset);
+  const existing = assets.find(asset => asset.mode === 'evm-wallet');
+  const next = aggregateEvmWallets(state, !!storedConnection(database, ZERION_CONNECTION), existing, () => nextRowAllocation(assets), iso(at));
+  if (next) upsertAsset(database, next)();
+  else if (existing) database.prepare('DELETE FROM assets WHERE id = ?').bind(existing.id).run();
+}
+function checkEvmAdd(state: EvmWalletsState, input: EvmWalletInput): void {
+  if (state.wallets.some(w => w.id === input.id)) throw new Error('该地址编号已存在，请刷新页面');
+  if (state.wallets.length >= EVM_WALLET_LIMIT) throw new Error(`最多添加 ${EVM_WALLET_LIMIT} 个 EVM 地址`);
+  if (state.wallets.some(w => w.name === input.name)) throw new Error('地址名称已存在');
+}
+function checkEvmAddress(database: Pick<AssetDb, 'prepare'>, vault: Vault, input: EvmWalletInput): void {
+  const address = input.walletAddress.toLowerCase();
+  for (const row of evmWalletRows(database)) {
+    let other: string | undefined;
+    try { other = walletOf(vault.unseal(row.encrypted, row.exchange)); } catch { throw new Error('已有 EVM 地址无法读取，请先删除异常地址'); }
+    if (other?.toLowerCase() === address) throw new Error('该地址已添加');
+  }
+}
+
+/** Verifies the key with Zerion, then saves it; every wallet is due at once. A refused key saves nothing. */
+export async function saveEvmKey(ctx: SyncContext, apiKey: string): Promise<void> {
+  const { database, sources, vault } = ctx;
+  try { await sources.verifyZerionKey(apiKey, AbortSignal.timeout(pacing(ctx).budgetMs)); }
+  catch (error) { throw new Error(asZerion(error).message); }
+  const encrypted = vault.seal({ apiKey }, ZERION_CONNECTION), at = ctx.now();
+  ctx.lease.write(() => {
+    const state = evmState(database);
+    saveConnection(database, ZERION_CONNECTION, encrypted, at)();
+    writeEvmState(database, {
+      wallets: state.wallets.map(wallet => ({ ...wallet, nextAttemptAt: null })),
+      key: { label: apiKey.slice(-4), error: null, lastSync: iso(at) },
+    }, at);
+    snapshotNow(ctx, at);
+  });
+}
+
+/** Removes the key; the wallets keep their last values and are not read until a key is saved again. */
+export async function deleteEvmKey(ctx: SyncContext): Promise<void> {
+  const { database } = ctx, at = ctx.now();
+  ctx.lease.write(() => {
+    if (!storedConnection(database, ZERION_CONNECTION)) throw new Error('尚未保存 Zerion API Key');
+    deleteConnection(database, ZERION_CONNECTION)();
+    const state = evmState(database);
+    writeEvmState(database, { ...state, key: { ...state.key, error: null } }, at);
+    snapshotNow(ctx, at);
+  });
+}
+
+/**
+ * Reads the new wallet once before saving it. While Zerion is preparing a new address (503) the read is repeated up to
+ * twice after its Retry-After (1–12 s), within the budget; still preparing, the wallet is saved without a value and read
+ * again a minute later. Any other refusal saves nothing.
+ */
+export async function addEvmWallet(ctx: SyncContext, input: EvmWalletInput): Promise<void> {
+  const { database, sources, vault } = ctx;
+  const keyRow = storedConnection(database, ZERION_CONNECTION);
+  if (!keyRow) throw new Error('请先保存 Zerion API Key');
+  checkEvmAdd(evmState(database), input);
+  checkEvmAddress(database, vault, input);
+  const apiKey = openKey(vault, keyRow.encrypted);
+  const { budgetMs, sleep } = pacing(ctx), started = ctx.now(), signal = AbortSignal.timeout(budgetMs);
+  let result: ZerionRead | null = null;
+  for (let attempt = 0; ; attempt++) {
+    try { result = await sources.readZerionPositions(apiKey, input.walletAddress, signal); break; }
+    catch (error) {
+      const failure = asZerion(error);
+      if (failure.kind !== 'preparing') throw new Error(failure.message);
+      const wait = evmPreparingWaitMs(failure.retryAfterMs);
+      if (attempt >= 2 || ctx.now() - started + wait >= budgetMs) break;
+      await sleep(wait);
+    }
+  }
+  const at = ctx.now(), now = iso(at), key = evmWalletConnection(input.id);
+  const wallet: EvmWalletState = result
+    ? { id: input.id, name: input.name, label: input.walletAddress.slice(-4), value: result.total, details: result.details, updatedAt: result.updatedAt, lastSync: now, nextAttemptAt: iso(at + EVM_INTERVAL_MS), error: null }
+    : { id: input.id, name: input.name, label: input.walletAddress.slice(-4), value: null, details: [], updatedAt: '', lastSync: null, nextAttemptAt: iso(at + EVM_PENDING_RETRY_MS), error: EVM_PENDING };
+  const encrypted = vault.seal({ walletAddress: input.walletAddress }, key);
+  ctx.lease.write(() => {
+    if (storedConnection(database, ZERION_CONNECTION)?.encrypted !== keyRow.encrypted) throw new Error('Zerion API Key 已更换，请重新添加地址');
+    const current = evmState(database);
+    checkEvmAdd(current, input);
+    checkEvmAddress(database, vault, input);
+    saveConnection(database, key, encrypted, at)();
+    writeEvmState(database, { wallets: [...current.wallets, wallet], key: { ...current.key, error: null, lastSync: now } }, at);
+    snapshotNow(ctx, at);
+  });
+}
+
+export async function editEvmWallet(ctx: SyncContext, input: { id: string; name: string }): Promise<void> {
+  const { database } = ctx, at = ctx.now();
+  ctx.lease.write(() => {
+    const state = evmState(database);
+    if (!state.wallets.some(w => w.id === input.id)) throw new Error(EVM_WALLET_MISSING);
+    if (state.wallets.some(w => w.id !== input.id && w.name === input.name)) throw new Error('地址名称已存在');
+    writeEvmState(database, { ...state, wallets: state.wallets.map(w => w.id === input.id ? { ...w, name: input.name } : w) }, at);
+    snapshotNow(ctx, at);
+  });
+}
+
+export async function deleteEvmWallet(ctx: SyncContext, id: string): Promise<void> {
+  const { database } = ctx, at = ctx.now();
+  ctx.lease.write(() => {
+    const state = evmState(database);
+    if (!state.wallets.some(w => w.id === id)) throw new Error(EVM_WALLET_MISSING);
+    deleteConnection(database, evmWalletConnection(id))();
+    writeEvmState(database, { ...state, wallets: state.wallets.filter(w => w.id !== id) }, at);
+    snapshotNow(ctx, at);
+  });
+}
+
+type EvmRefresh = { id: string; credential: string; patch: Partial<EvmWalletState> };
+/**
+ * The sync's EVM part: the due wallets one after another, `spacingMs` apart, within the budget (the rest wait for the
+ * next round). A refused key (401) stops the round and holds every wallet for the interval; a 429 stops the round. The
+ * result is merged into the state as it is at write time: nothing when the key changed meanwhile, and per wallet only
+ * while its sealed address is the one read.
+ */
+async function evmSync(ctx: SyncContext, stored: readonly Stored[]): Promise<void> {
+  const { database, lease, sources, vault } = ctx;
+  const keyRow = stored.find(row => row.exchange === ZERION_CONNECTION);
+  if (!keyRow) return;
+  const started = ctx.now();
+  const attemptOf = (wallet: EvmWalletState) => { const t = Date.parse(wallet.nextAttemptAt ?? ''); return Number.isFinite(t) ? t : 0; };
+  const due = evmState(database).wallets
+    .filter(wallet => evmWalletDue(wallet, started) && stored.some(row => row.exchange === evmWalletConnection(wallet.id)))
+    .sort((a, b) => attemptOf(a) - attemptOf(b));
+  if (!due.length) return;
+  const { spacingMs, budgetMs, sleep } = pacing(ctx);
+  const signal = AbortSignal.timeout(budgetMs);
+  const results: EvmRefresh[] = [];
+  let keyPatch: Partial<EvmKeyState> | null = null, refused = false, apiKey: string | null = null;
+  try { apiKey = openKey(vault, keyRow.encrypted); } catch { keyPatch = { error: EVM_KEY_UNREADABLE }; refused = true; }
+  for (const [index, wallet] of apiKey === null ? [] : due.entries()) {
+    if (index > 0 && spacingMs > 0) await sleep(spacingMs);
+    if (signal.aborted || ctx.now() - started >= budgetMs) break;
+    const row = stored.find(item => item.exchange === evmWalletConnection(wallet.id))!;
+    let address: string | undefined;
+    try { address = walletOf(vault.unseal(row.encrypted, row.exchange)); } catch { address = undefined; }
+    if (!address) {
+      results.push({ id: wallet.id, credential: row.encrypted, patch: { error: EVM_WALLET_UNREADABLE, nextAttemptAt: iso(ctx.now() + EVM_INTERVAL_MS) } });
+      continue;
+    }
+    try {
+      const read = await sources.readZerionPositions(apiKey!, address, signal);
+      const at = ctx.now(), now = iso(at);
+      results.push({ id: wallet.id, credential: row.encrypted, patch: { value: read.total, details: read.details, updatedAt: read.updatedAt, lastSync: now, nextAttemptAt: iso(at + EVM_INTERVAL_MS), error: null } });
+      keyPatch = { error: null, lastSync: now };
+    } catch (error) {
+      // A read cut off by the round's budget is not the wallet's failure: it stays due for the next round.
+      if (signal.aborted) break;
+      const failure = asZerion(error);
+      if (failure.kind === 'unauthorized') { keyPatch = { error: failure.message }; refused = true; break; }
+      results.push({ id: wallet.id, credential: row.encrypted, patch: { error: failure.message, nextAttemptAt: iso(ctx.now() + evmRetryMs(failure)) } });
+      if (failure.kind === 'rate-limited') break;
+    }
+  }
+  if (!results.length && !keyPatch) return;
+  const at = ctx.now();
+  lease.write(() => {
+    if (storedConnection(database, ZERION_CONNECTION)?.encrypted !== keyRow.encrypted) return;
+    const current = evmState(database);
+    const held = iso(at + EVM_INTERVAL_MS);
+    const wallets = current.wallets.map(wallet => {
+      const result = results.find(item => item.id === wallet.id);
+      const next = result && storedConnection(database, evmWalletConnection(wallet.id))?.encrypted === result.credential ? { ...wallet, ...result.patch } : wallet;
+      return refused && attemptOf(next) < at + EVM_INTERVAL_MS ? { ...next, nextAttemptAt: held } : next;
+    });
+    writeEvmState(database, { wallets, key: keyPatch ? { ...current.key, ...keyPatch } : current.key }, at);
+  });
+}
 /** A sync within this long of the last attempt answers the ledger as it is (the workbench's refresh). */
 export const SYNC_THROTTLE_MS = 30_000;
 type Stored = { exchange: string; encrypted: string };
@@ -782,6 +987,7 @@ export async function refresh(ctx: SyncContext, refreshPositions?: () => Promise
       }
     });
   },
+  () => evmSync(ctx, stored),
   async () => {
     // A failed position read must not keep successful balance updates from being snapshotted.
     try { await refreshPositions?.(); } catch { /* peek records whatever is still available */ }

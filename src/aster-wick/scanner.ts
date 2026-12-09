@@ -347,13 +347,17 @@ export class UniverseScanner {
       }
       const asterVol = Number(astTk.quoteVolume);
       const binVol = binTk.quoteVolume;
+      if (!Number.isFinite(asterVol) || asterVol < 0 || !Number.isFinite(binVol) || binVol < 0) {
+        excluded.push({ symbol, reason: '24h 成交额数据无效', category: 'volume' });
+        continue;
+      }
       const asterTrades24h = Number.isFinite(astTk.count) && astTk.count >= 0 ? Math.trunc(astTk.count) : 0;
       if (!allowSet.has(symbol)) {
-        if (!Number.isFinite(asterVol) || asterVol < config.minAsterVol24hUsd) {
+        if (asterVol < config.minAsterVol24hUsd) {
           excluded.push({ symbol, reason: `Aster 24h 成交额不足（${Math.round(asterVol / 1e4)} 万美元）`, category: 'volume' });
           continue;
         }
-        if (!Number.isFinite(binVol) || binVol < config.minBinanceVol24hUsd) {
+        if (binVol < config.minBinanceVol24hUsd) {
           excluded.push({ symbol, reason: `Binance 24h 成交额不足（${Math.round(binVol / 1e4)} 万美元）`, category: 'volume' });
           continue;
         }

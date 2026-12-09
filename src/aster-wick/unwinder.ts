@@ -85,10 +85,18 @@ interface ActiveUnwindState {
   shadowTriggerRecorded: boolean;
 }
 
+function dustCloseThresholdUsd(pos: WickPositionRecord): number {
+  if (pos.mode !== 'shadow') return 15;
+  const openUsd = Number(pos.asterQty) * Number(pos.asterAvgPrice);
+  return Number.isFinite(openUsd) && openUsd > 0 ? Math.min(15, openUsd * 0.1) : 15;
+}
+
 /**
  * Compute a guarded post-only GTX unwind price on Aster.
  * - Never prices worse than `allowedMakerSpreadBps` against Binance reference price.
  * - Never crosses opposite Aster BBO (`< astAsk` for buys, `> astBid` for sells when spread > 1 tick).
+ * - When `aggressive` is true and our own resting order already sits alone at BBO (or ahead of lagged BBO),
+ *   holds its price instead of self-front-running toward the spread cap.
  * - When Aster BBO is wide (> 25 bps) and lagging Binance by > 25 bps, steps toward Binance fair value
  *   while staying strictly inside both the spread ceiling/floor and post-only boundary.
  */
@@ -101,8 +109,15 @@ export function computeMakerUnwindPrice(params: {
   tickSize: string;
   allowedMakerSpreadBps: number;
   aggressive: boolean;
+  restingOrderPrice?: string | null;
+  restingOrderQty?: string | null;
+  astBidQty?: string | null;
+  astAskQty?: string | null;
 }): string {
-  const { closeSide, astBid, astAsk, binBid, binAsk, tickSize, allowedMakerSpreadBps, aggressive } = params;
+  const {
+    closeSide, astBid, astAsk, binBid, binAsk, tickSize, allowedMakerSpreadBps, aggressive,
+    restingOrderPrice, restingOrderQty, astBidQty, astAskQty,
+  } = params;
   const astBidSnap = priceAtOffsetBps(astBid, 0, tickSize, 'floor');
   const astAskSnap = priceAtOffsetBps(astAsk, 0, tickSize, 'ceil');
   const astBboSpreadBps = diffBps(astAskSnap, astBidSnap);
@@ -125,7 +140,18 @@ export function computeMakerUnwindPrice(params: {
       }
       return desired;
     }
-    let leadPx = hasSpreadGap ? add(astBidSnap, tickSize) : astBidSnap;
+    const restingSnap = restingOrderPrice ? priceAtOffsetBps(restingOrderPrice, 0, tickSize, 'floor') : null;
+    const alreadyAhead = Boolean(restingSnap && cmp(restingSnap, astBidSnap) > 0 && cmp(restingSnap, astAskSnap) < 0);
+    const atTopAlone = Boolean(
+      restingSnap
+      && cmp(restingSnap, astBidSnap) === 0
+      && (!astBidQty || !restingOrderQty || cmp(astBidQty, restingOrderQty) <= 0),
+    );
+    let leadPx = alreadyAhead
+      ? restingSnap!
+      : hasSpreadGap && !atTopAlone
+        ? add(astBidSnap, tickSize)
+        : astBidSnap;
     if (fairPx && cmp(fairPx, leadPx) > 0) leadPx = fairPx;
     return min(leadPx, maxAllowed);
   }
@@ -146,7 +172,18 @@ export function computeMakerUnwindPrice(params: {
     }
     return desired;
   }
-  let leadPx = hasSpreadGap && cmp(sub(astAskSnap, tickSize), '0') > 0 ? sub(astAskSnap, tickSize) : astAskSnap;
+  const restingSnap = restingOrderPrice ? priceAtOffsetBps(restingOrderPrice, 0, tickSize, 'ceil') : null;
+  const alreadyAhead = Boolean(restingSnap && cmp(restingSnap, astAskSnap) < 0 && cmp(restingSnap, astBidSnap) > 0);
+  const atTopAlone = Boolean(
+    restingSnap
+    && cmp(restingSnap, astAskSnap) === 0
+    && (!astAskQty || !restingOrderQty || cmp(astAskQty, restingOrderQty) <= 0),
+  );
+  let leadPx = alreadyAhead
+    ? restingSnap!
+    : hasSpreadGap && !atTopAlone && cmp(sub(astAskSnap, tickSize), '0') > 0
+      ? sub(astAskSnap, tickSize)
+      : astAskSnap;
   if (fairPx && cmp(fairPx, leadPx) < 0) leadPx = fairPx;
   return cmp(leadPx, minAllowed) >= 0 ? leadPx : minAllowed;
 }
@@ -598,14 +635,16 @@ export class WickUnwinder {
       if (!freshPos || freshPos.status === 'closed' || freshPos.status === 'attention' || freshPos.status === 'hedging') return;
 
       const at = this.now();
+      const dustUsd = dustCloseThresholdUsd(freshPos);
       const remainingAster = sub(freshPos.asterQty, freshPos.asterClosedQty);
       const remainingBin = sub(freshPos.binanceQty, freshPos.binanceClosedQty);
-      if (!isZero(freshPos.asterClosedQty) && Number(remainingAster) * Number(freshPos.asterAvgPrice) < 15 &&
-          Number(remainingBin) * Number(freshPos.binanceAvgPrice) < 15) {
+      if (!isZero(freshPos.asterClosedQty) && Number(remainingAster) * Number(freshPos.asterAvgPrice) < dustUsd &&
+          Number(remainingBin) * Number(freshPos.binanceAvgPrice) < dustUsd) {
         const maker = this.active.get(pos.id)?.makerOrder;
         if (maker && !await this.cancelMakerOrder(maker, config, signal)) return;
+        const dustReason = this.active.get(pos.id)?.lastTriggerReason ?? 'dust_close';
         if (this.checkAndFinalizeClosed(pos.id)) {
-          if (freshPos.mode === 'shadow') this.recordShadowCloseEvent(pos.id, this.active.get(pos.id)?.lastTriggerReason ?? 'dust_close', at);
+          if (freshPos.mode === 'shadow') this.recordShadowCloseEvent(pos.id, dustReason, at);
           return;
         }
       }
@@ -618,18 +657,24 @@ export class WickUnwinder {
       const wsAstBook = this.getAsterBook?.(freshPos.symbol, Math.max(3_000, config.bookFreshnessMs)) ?? null;
       let astBid: string | null = wsAstBook?.bid ?? null;
       let astAsk: string | null = wsAstBook?.ask ?? null;
+      let astBidQty: string | null = wsAstBook?.bidQty ?? null;
+      let astAskQty: string | null = wsAstBook?.askQty ?? null;
       let restDepth: { bids: [string, string][]; asks: [string, string][] } | null = null;
       if (!wsAstBook) {
         const cached = this.restDepthCache.get(freshPos.symbol);
         if (!forced && cached && at >= cached.at && at - cached.at < REST_DEPTH_MIN_INTERVAL_MS) {
           astBid = cached.bid;
           astAsk = cached.ask;
+          astBidQty = cached.bids[0]?.[1] ?? null;
+          astAskQty = cached.asks[0]?.[1] ?? null;
           restDepth = { bids: cached.bids, asks: cached.asks };
         } else {
           const astDepth = await this.aster.depth(freshPos.symbol, 5, { signal }).catch(() => null);
           if (astDepth && astDepth.bids.length && astDepth.asks.length) {
             astBid = astDepth.bids[0]![0];
             astAsk = astDepth.asks[0]![0];
+            astBidQty = astDepth.bids[0]![1];
+            astAskQty = astDepth.asks[0]![1];
             restDepth = { bids: astDepth.bids, asks: astDepth.asks };
             this.restDepthCache.set(freshPos.symbol, { bid: astBid, ask: astAsk, bids: astDepth.bids, asks: astDepth.asks, at: this.now() });
           }
@@ -787,11 +832,8 @@ export class WickUnwinder {
             : 'continuing';
       } else {
         const makerTimedOut = at - state.startedAt >= config.makerUnwindTimeoutSec * 1_000;
-        const maxMakerTimeoutIocSpreadBps = Math.max(
-          targetExitSpreadBps + 15,
-          entrySpread > 0 ? entrySpread - 8 : targetExitSpreadBps + 15,
-        );
-        if (makerTimedOut && iocBookHealthy && takerExitSpreadBps <= maxMakerTimeoutIocSpreadBps) {
+        const maxMakerTimeoutIocSpreadBps = targetExitSpreadBps + 10;
+        if (makerTimedOut && reverted && iocBookHealthy && takerExitSpreadBps <= maxMakerTimeoutIocSpreadBps) {
           useSchemeB = true;
           triggerReason = 'maker_timeout_ioc';
         } else {
@@ -819,7 +861,7 @@ export class WickUnwinder {
       if (latestPos.mode === 'shadow') {
         if (!useSchemeB && astBid && astAsk) {
           await this.stepShadowMaker(
-            latestPos, state, astBid, astAsk, binBid, binAsk,
+            latestPos, state, astBid, astAsk, astBidQty, astAskQty, binBid, binAsk,
             allowedMakerSpreadBps, aggressiveMaker, triggerReason,
             takerExitSpreadBps, makerExitSpreadBps, capturedRatio, holdMs,
             restDepth, config, signal,
@@ -835,7 +877,7 @@ export class WickUnwinder {
       }
 
       if (!useSchemeB && astBid && astAsk) {
-        await this.stepSchemeAMaker(latestPos, state, astBid, astAsk, binBid, binAsk, allowedMakerSpreadBps, aggressiveMaker, config, signal);
+        await this.stepSchemeAMaker(latestPos, state, astBid, astAsk, astBidQty, astAskQty, binBid, binAsk, allowedMakerSpreadBps, aggressiveMaker, config, signal);
       } else {
         await this.executeSchemeBIoc(latestPos, state, astBid, astAsk, config, signal);
       }
@@ -849,6 +891,8 @@ export class WickUnwinder {
     state: ActiveUnwindState,
     astBid: string,
     astAsk: string,
+    astBidQty: string | null,
+    astAskQty: string | null,
     binBid: string,
     binAsk: string,
     allowedMakerSpreadBps: number,
@@ -864,8 +908,9 @@ export class WickUnwinder {
   ): Promise<void> {
     const at = this.now();
     const curPos = this.store.getPosition(pos.id) ?? pos;
+    const dustUsd = dustCloseThresholdUsd(curPos);
     const remainingAster = sub(curPos.asterQty, curPos.asterClosedQty);
-    if (cmp(remainingAster, '0') <= 0 || (!isZero(curPos.asterClosedQty) && Number(remainingAster) * Number(curPos.asterAvgPrice) < 15)) {
+    if (cmp(remainingAster, '0') <= 0 || (!isZero(curPos.asterClosedQty) && Number(remainingAster) * Number(curPos.asterAvgPrice) < dustUsd)) {
       if (state.makerOrder) await this.cancelMakerOrder(state.makerOrder, config, signal);
       const remBin = sub(curPos.binanceQty, curPos.binanceClosedQty);
       if (cmp(remBin, '0') > 0) {
@@ -894,6 +939,8 @@ export class WickUnwinder {
       return;
     }
 
+    const restingMaker = state.makerOrder ? (this.store.getOrder(state.makerOrder.clientOrderId) ?? state.makerOrder) : null;
+    const restingActive = restingMaker && !isTerminalOrderStatus(restingMaker.status) ? restingMaker : null;
     const desiredPrice = computeMakerUnwindPrice({
       closeSide,
       astBid,
@@ -903,6 +950,10 @@ export class WickUnwinder {
       tickSize: rules.tickSize,
       allowedMakerSpreadBps,
       aggressive,
+      restingOrderPrice: restingActive?.price ?? null,
+      restingOrderQty: restingActive ? sub(restingActive.qty, restingActive.filledQty) : null,
+      astBidQty,
+      astAskQty,
     });
 
     if (state.makerOrder) {
@@ -1082,7 +1133,8 @@ export class WickUnwinder {
         const newRemOrd = sub(curOrd.qty, newFilled);
         const newRemPos = sub(curRemPos, effFill);
         const isOrderFull = cmp(newRemOrd, '0') <= 0;
-        const isDustComplete = !isOrderFull && Number(newRemPos) * Number(curPos.asterAvgPrice) < 15;
+        const dustUsd = dustCloseThresholdUsd(curPos);
+        const isDustComplete = !isOrderFull && Number(newRemPos) * Number(curPos.asterAvgPrice) < dustUsd;
         const nextStatus: WickOrderRecord['status'] = isOrderFull ? 'filled' : isDustComplete ? 'canceled' : 'partially-filled';
         const isTerminal = isOrderFull || isDustComplete;
         const nextOrd: WickOrderRecord = {
@@ -1132,8 +1184,9 @@ export class WickUnwinder {
         if (cmp(gap, '0') > 0) {
           await this.hedger.executeBinanceUnwind(positionId, gap, config, signal, triggerAt);
         }
+        const closeReason = state?.lastTriggerReason ?? 'maker_fill';
         if (this.checkAndFinalizeClosed(positionId)) {
-          this.recordShadowCloseEvent(positionId, state?.lastTriggerReason ?? 'maker_fill', at);
+          this.recordShadowCloseEvent(positionId, closeReason, at);
         }
       }
     });
@@ -1155,139 +1208,142 @@ export class WickUnwinder {
   ): Promise<void> {
     if (state.makerOrder && !await this.cancelMakerOrder(state.makerOrder, config, signal)) return;
 
-    const at = this.now();
-    const astClosePx = latestPos.direction === 'long_aster' ? (astBid ?? latestPos.asterAvgPrice) : (astAsk ?? latestPos.asterAvgPrice);
-    const binClosePx = latestPos.direction === 'long_aster' ? binAsk : binBid;
-    const updatedShadow = this.store.tx(() => {
-      const cur = this.store.getPosition(latestPos.id);
-      if (!cur || cur.status === 'closed' || cur.status === 'attention' || cur.status === 'hedging') return 'skip' as const;
-      const remAster = sub(cur.asterQty, cur.asterClosedQty);
-      const remBin = sub(cur.binanceQty, cur.binanceClosedQty);
-      const hasRemAster = cmp(remAster, '0') > 0;
-      const hasRemBin = cmp(remBin, '0') > 0;
-      if (!hasRemAster && !hasRemBin) return 'already_closed' as const;
+    // Serialize through reportQueues so any in-flight WS applyShadowMakerFill (including async Binance hedge) completes first.
+    await this.enqueueReport(latestPos.id, async () => {
+      const at = this.now();
+      const astClosePx = latestPos.direction === 'long_aster' ? (astBid ?? latestPos.asterAvgPrice) : (astAsk ?? latestPos.asterAvgPrice);
+      const binClosePx = latestPos.direction === 'long_aster' ? binAsk : binBid;
+      const updatedShadow = this.store.tx(() => {
+        const cur = this.store.getPosition(latestPos.id);
+        if (!cur || cur.status === 'closed' || cur.status === 'attention' || cur.status === 'hedging') return 'skip' as const;
+        const remAster = sub(cur.asterQty, cur.asterClosedQty);
+        const remBin = sub(cur.binanceQty, cur.binanceClosedQty);
+        const hasRemAster = cmp(remAster, '0') > 0;
+        const hasRemBin = cmp(remBin, '0') > 0;
+        if (!hasRemAster && !hasRemBin) return 'already_closed' as const;
 
-      let nextAsterClosed: { qty: string; notional: string | null | undefined; avg: string | null } = {
-        qty: cur.asterClosedQty,
-        notional: cur.asterCloseNotional,
-        avg: cur.asterCloseAvgPrice,
-      };
-      if (hasRemAster) {
-        const unwindOrderId = makeUnwindOrderId();
-        const astDeltaNotional = mul(remAster, astClosePx);
-        this.store.upsertOrder({
-          clientOrderId: unwindOrderId,
-          exchangeOrderId: `shadow-${unwindOrderId}`,
-          mode: 'shadow',
-          symbol: cur.symbol,
-          role: 'unwind',
-          orderType: 'IOC',
-          tier: 0,
-          side: cur.direction === 'long_aster' ? 'sell' : 'buy',
-          price: astClosePx,
-          qty: remAster,
-          filledQty: remAster,
-          accountedQty: remAster,
-          accountedNotional: astDeltaNotional,
-          avgPrice: astClosePx,
-          anchorPrice: astClosePx,
-          targetBps: 0,
-          status: 'filled',
-          statusAt: at,
-          reportAt: at,
-          accountedAt: at,
-          positionId: cur.id,
-          createdAt: at,
+        let nextAsterClosed: { qty: string; notional: string | null | undefined; avg: string | null } = {
+          qty: cur.asterClosedQty,
+          notional: cur.asterCloseNotional,
+          avg: cur.asterCloseAvgPrice,
+        };
+        if (hasRemAster) {
+          const unwindOrderId = makeUnwindOrderId();
+          const astDeltaNotional = mul(remAster, astClosePx);
+          this.store.upsertOrder({
+            clientOrderId: unwindOrderId,
+            exchangeOrderId: `shadow-${unwindOrderId}`,
+            mode: 'shadow',
+            symbol: cur.symbol,
+            role: 'unwind',
+            orderType: 'IOC',
+            tier: 0,
+            side: cur.direction === 'long_aster' ? 'sell' : 'buy',
+            price: astClosePx,
+            qty: remAster,
+            filledQty: remAster,
+            accountedQty: remAster,
+            accountedNotional: astDeltaNotional,
+            avgPrice: astClosePx,
+            anchorPrice: astClosePx,
+            targetBps: 0,
+            status: 'filled',
+            statusAt: at,
+            reportAt: at,
+            accountedAt: at,
+            positionId: cur.id,
+            createdAt: at,
+            updatedAt: at,
+            closedAt: at,
+          });
+          nextAsterClosed = accrueFill(cur.asterClosedQty, cur.asterCloseAvgPrice, cur.asterCloseNotional, remAster, astDeltaNotional);
+        }
+
+        let nextBinClosed: { qty: string; notional: string | null | undefined; avg: string | null } = {
+          qty: cur.binanceClosedQty,
+          notional: cur.binanceCloseNotional,
+          avg: cur.binanceCloseAvgPrice,
+        };
+        if (hasRemBin) {
+          const binUnwindId = `${WICK_HEDGE_PREFIX}u1-${randomBytes(5).toString('hex')}`;
+          const binDeltaNotional = mul(remBin, binClosePx);
+          const binFeeUsd = (Number(binDeltaNotional) * BINANCE_TAKER_FEE_RATE).toFixed(4);
+          this.store.insertHedge({
+            clientOrderId: binUnwindId,
+            positionId: cur.id,
+            mode: 'shadow',
+            role: 'unwind',
+            attempt: 1,
+            symbol: cur.symbol,
+            side: cur.direction === 'long_aster' ? 'buy' : 'sell',
+            orderType: 'LIMIT_IOC',
+            limitPrice: binClosePx,
+            qty: remBin,
+            filledQty: remBin,
+            accountedNotional: binDeltaNotional,
+            avgPrice: binClosePx,
+            feeUsd: binFeeUsd,
+            status: 'filled',
+            remoteId: `shadow-${binUnwindId}`,
+            sentAt: at,
+            ackAt: at,
+            fillTriggerAt: at,
+            error: null,
+          });
+          nextBinClosed = accrueFill(cur.binanceClosedQty, cur.binanceCloseAvgPrice, cur.binanceCloseNotional, remBin, binDeltaNotional);
+        }
+
+        this.store.upsertPosition({
+          ...cur,
+          status: 'unwinding',
+          unwindingAt: cur.unwindingAt ?? at,
+          asterClosedQty: nextAsterClosed.qty,
+          asterCloseAvgPrice: nextAsterClosed.avg,
+          asterCloseNotional: nextAsterClosed.notional,
+          binanceClosedQty: nextBinClosed.qty,
+          binanceCloseAvgPrice: nextBinClosed.avg,
+          binanceCloseNotional: nextBinClosed.notional,
           updatedAt: at,
-          closedAt: at,
         });
-        nextAsterClosed = accrueFill(cur.asterClosedQty, cur.asterCloseAvgPrice, cur.asterCloseNotional, remAster, astDeltaNotional);
-      }
-
-      let nextBinClosed: { qty: string; notional: string | null | undefined; avg: string | null } = {
-        qty: cur.binanceClosedQty,
-        notional: cur.binanceCloseNotional,
-        avg: cur.binanceCloseAvgPrice,
-      };
-      if (hasRemBin) {
-        const binUnwindId = `${WICK_HEDGE_PREFIX}u1-${randomBytes(5).toString('hex')}`;
-        const binDeltaNotional = mul(remBin, binClosePx);
-        const binFeeUsd = (Number(binDeltaNotional) * BINANCE_TAKER_FEE_RATE).toFixed(4);
-        this.store.insertHedge({
-          clientOrderId: binUnwindId,
-          positionId: cur.id,
-          mode: 'shadow',
-          role: 'unwind',
-          attempt: 1,
-          symbol: cur.symbol,
-          side: cur.direction === 'long_aster' ? 'buy' : 'sell',
-          orderType: 'LIMIT_IOC',
-          limitPrice: binClosePx,
-          qty: remBin,
-          filledQty: remBin,
-          accountedNotional: binDeltaNotional,
-          avgPrice: binClosePx,
-          feeUsd: binFeeUsd,
-          status: 'filled',
-          remoteId: `shadow-${binUnwindId}`,
-          sentAt: at,
-          ackAt: at,
-          fillTriggerAt: at,
-          error: null,
-        });
-        nextBinClosed = accrueFill(cur.binanceClosedQty, cur.binanceCloseAvgPrice, cur.binanceCloseNotional, remBin, binDeltaNotional);
-      }
-
-      this.store.upsertPosition({
-        ...cur,
-        status: 'unwinding',
-        unwindingAt: cur.unwindingAt ?? at,
-        asterClosedQty: nextAsterClosed.qty,
-        asterCloseAvgPrice: nextAsterClosed.avg,
-        asterCloseNotional: nextAsterClosed.notional,
-        binanceClosedQty: nextBinClosed.qty,
-        binanceCloseAvgPrice: nextBinClosed.avg,
-        binanceCloseNotional: nextBinClosed.notional,
-        updatedAt: at,
+        return 'closed_now' as const;
       });
-      return 'closed_now' as const;
-    });
-    if (updatedShadow === 'closed_now') {
-      const unwindSide: 'buy' | 'sell' = latestPos.direction === 'long_aster' ? 'sell' : 'buy';
-      const exitSpreadNum = Number.isFinite(takerExitSpreadBps) ? Number(takerExitSpreadBps.toFixed(2)) : null;
-      state.shadowTriggerRecorded = true;
-      try {
-        this.onRecordEvent?.({
-          at,
-          symbol: latestPos.symbol,
-          kind: 'shadow_unwind_trigger',
-          side: unwindSide,
-          refId: latestPos.id,
-          price: astClosePx,
-          qty: latestPos.asterQty,
-          spreadBps: exitSpreadNum,
-          detail: {
-            reason: triggerReason,
-            direction: latestPos.direction,
-            entrySpreadBps: latestPos.entrySpreadBps,
-            capturedRatio: Number.isFinite(capturedRatio) ? Number(capturedRatio.toFixed(4)) : null,
-            holdMs,
-            makerClose: false,
-            astBid,
-            astAsk,
-            binBid,
-            binAsk,
-            astClosePx,
-            binClosePx,
-          },
-        });
-      } catch { /* recording must never affect unwinding */ }
-    }
-    if (updatedShadow !== 'skip') {
-      if (this.checkAndFinalizeClosed(latestPos.id)) {
-        this.recordShadowCloseEvent(latestPos.id, triggerReason, at);
+      if (updatedShadow === 'closed_now') {
+        const unwindSide: 'buy' | 'sell' = latestPos.direction === 'long_aster' ? 'sell' : 'buy';
+        const exitSpreadNum = Number.isFinite(takerExitSpreadBps) ? Number(takerExitSpreadBps.toFixed(2)) : null;
+        state.shadowTriggerRecorded = true;
+        try {
+          this.onRecordEvent?.({
+            at,
+            symbol: latestPos.symbol,
+            kind: 'shadow_unwind_trigger',
+            side: unwindSide,
+            refId: latestPos.id,
+            price: astClosePx,
+            qty: latestPos.asterQty,
+            spreadBps: exitSpreadNum,
+            detail: {
+              reason: triggerReason,
+              direction: latestPos.direction,
+              entrySpreadBps: latestPos.entrySpreadBps,
+              capturedRatio: Number.isFinite(capturedRatio) ? Number(capturedRatio.toFixed(4)) : null,
+              holdMs,
+              makerClose: false,
+              astBid,
+              astAsk,
+              binBid,
+              binAsk,
+              astClosePx,
+              binClosePx,
+            },
+          });
+        } catch { /* recording must never affect unwinding */ }
       }
-    }
+      if (updatedShadow !== 'skip') {
+        if (this.checkAndFinalizeClosed(latestPos.id)) {
+          this.recordShadowCloseEvent(latestPos.id, triggerReason, at);
+        }
+      }
+    });
   }
 
   private recordShadowCloseEvent(positionId: string, triggerReason: string, at: number): void {
@@ -1367,6 +1423,8 @@ export class WickUnwinder {
     state: ActiveUnwindState,
     astBid: string,
     astAsk: string,
+    astBidQty: string | null,
+    astAskQty: string | null,
     binBid: string,
     binAsk: string,
     allowedMakerSpreadBps: number,
@@ -1402,6 +1460,8 @@ export class WickUnwinder {
       return;
     }
 
+    const restingMaker = state.makerOrder ? (this.store.getOrder(state.makerOrder.clientOrderId) ?? state.makerOrder) : null;
+    const restingActive = restingMaker && !isTerminalOrderStatus(restingMaker.status) ? restingMaker : null;
     const targetPrice = closeSide === 'sell' ? astAsk : astBid;
     const desiredPrice = computeMakerUnwindPrice({
       closeSide,
@@ -1412,6 +1472,10 @@ export class WickUnwinder {
       tickSize: rules.tickSize,
       allowedMakerSpreadBps,
       aggressive,
+      restingOrderPrice: restingActive?.price ?? null,
+      restingOrderQty: restingActive ? sub(restingActive.qty, restingActive.filledQty) : null,
+      astBidQty,
+      astAskQty,
     });
 
     // If a previous maker order is `unknown`, reconcile it before doing anything else (P0-2)
@@ -1712,9 +1776,10 @@ export class WickUnwinder {
       const cur = this.store.getPosition(positionId);
       if (!cur || cur.status === 'closed' || cur.status === 'attention' || cur.status === 'hedging') return null;
       if (isZero(cur.asterClosedQty)) return null;
+      const dustUsd = dustCloseThresholdUsd(cur);
       const remAstUsd = Math.max(0, Number(sub(cur.asterQty, cur.asterClosedQty))) * Number(cur.asterAvgPrice);
       const remBinUsd = Math.max(0, Number(sub(cur.binanceQty, cur.binanceClosedQty))) * Number(cur.binanceAvgPrice ?? cur.asterAvgPrice);
-      if (remAstUsd >= 15 || remBinUsd >= 15) return null;
+      if (remAstUsd >= dustUsd || remBinUsd >= dustUsd) return null;
       if (this.store.listOrdersForPosition(cur.id).some(o => o.role === 'unwind' && !this.hasAccountedTerminal(o.clientOrderId))) return null;
       if (this.store.listUnsettledHedges().some(h => h.positionId === cur.id)) return null;
       const pnl = pnlForPosition(this.store, cur);

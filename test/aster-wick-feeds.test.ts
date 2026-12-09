@@ -2240,3 +2240,429 @@ test('影子按量撮合：过滤 <$5 碎单、按真实成交量部分成交、
     cleanDir(dir);
   }
 });
+
+// ---- 16. R3 Round-1 review regressions (P0-1, P1-1..3, P2-1..4) ----
+
+test('R3 首轮审查回归：防自我竞价、影子并发防双平、资金费不绕过门禁、宽点差不虚占预算、缩额急撤与小额影子 Maker', async () => {
+  const sig = new AbortController().signal;
+
+  // 1) P0-1: Aggressive Maker must NOT self-front-run when our resting order becomes BBO
+  {
+    const dir = tempDir();
+    let clock = 1_700_000_000_000;
+    let mono = 10_000;
+    const store = openWickStore(dir, () => clock);
+    const feed = new BinanceBookFeed({ now: () => clock, monoNow: () => mono });
+    try {
+      let placeCount = 0;
+      let modifyCount = 0;
+      let curAstBook: { bid: string; ask: string; mid: string; bidQty: string; askQty: string } = {
+        bid: '0.2000', ask: '0.2025', mid: '0.20125', bidQty: '500', askQty: '500',
+      };
+      const aster = makeFakeAsterApi({
+        placeLimit: async (_acc, req, opts) => {
+          opts.beforeSend();
+          placeCount++;
+          // Simulate exchange book reflecting our own new bid as top-of-book
+          curAstBook = { ...curAstBook, bid: req.price, bidQty: req.quantity };
+          return {
+            clientOrderId: req.clientOrderId, orderId: `ast-p-${placeCount}`, symbol: req.symbol,
+            side: req.side, positionSide: 'BOTH', status: 'new', price: req.price, quantity: req.quantity,
+            filledQuantity: '0', averagePrice: null, updateTime: clock,
+          };
+        },
+        modifyLimit: async (_acc, req, opts) => {
+          opts.beforeSend();
+          modifyCount++;
+          curAstBook = { ...curAstBook, bid: req.price, bidQty: req.quantity };
+          return {
+            clientOrderId: req.clientOrderId, orderId: 'ast-p-1', symbol: req.symbol,
+            side: req.side, positionSide: 'BOTH', status: 'new', price: req.price, quantity: req.quantity,
+            filledQuantity: '0', averagePrice: null, updateTime: clock,
+          };
+        },
+      }, () => clock);
+      const binance = makeFakeBinanceConnector();
+      const hedger = new WickHedger({
+        binance, binanceBinding: BINDING, feed, store,
+        getRules: sym => makeRules(sym),
+        onPositionRepriced: () => {}, onFillOpened: () => {}, onHaltRequired: () => {}, onAlert: () => {},
+        now: () => clock,
+      });
+      const unwinder = new WickUnwinder({
+        asterAccountId: 'acc', aster, binance, hedger, feed,
+        getAsterBook: () => curAstBook, store,
+        getUniverseEntry: sym => makeUniverseEntry(sym, clock),
+        onPositionClosed: () => {}, onHaltRequired: () => {}, onAlert: () => {},
+        now: () => clock,
+      });
+      const posId = 'pos-self-front-run';
+      store.upsertPosition({
+        id: posId, mode: 'live', symbol: 'ZKUSDT', direction: 'short_aster', status: 'hedged',
+        asterQty: '1000', asterAvgPrice: '0.2015', asterNotional: '201.5', asterClosedQty: '0', asterCloseAvgPrice: null,
+        binanceQty: '1000', binanceAvgPrice: '0.2000', binanceNotional: '200.0', binanceClosedQty: '0', binanceCloseAvgPrice: null,
+        residualQty: '0', entrySpreadBps: 74.9, exitSpreadBps: null, realizedPnlUsd: null, feesUsd: null, netPnlUsd: null,
+        openedAt: clock - 20 * 60_000, hedgedAt: clock - 20 * 60_000, unwindingAt: null, closedAt: null, attentionReason: null, updatedAt: clock,
+      });
+      feed.ingestPayload({ s: 'BTCUSDT', b: '60000', a: '60001', T: clock });
+      feed.ingestPayload({ s: 'ZKUSDT', b: '0.2000', a: '0.2001', T: clock });
+
+      // T=0: aggressive Maker steps 1 tick ahead of 0.2000 -> 0.2001
+      await unwinder.tick(DEFAULT_WICK_CONFIG, sig);
+      assert.equal(placeCount, 1);
+      assert.equal(curAstBook.bid, '0.2001');
+
+      // T=3s & T=6s: our order IS top of book alone (bidQty=1000 <= our 1000) -> ZERO self-front-running modifies!
+      for (let i = 0; i < 3; i++) {
+        clock += 3_000; mono += 3_000;
+        feed.ingestPayload({ s: 'BTCUSDT', b: '60000', a: '60001', T: clock });
+        feed.ingestPayload({ s: 'ZKUSDT', b: '0.2000', a: '0.2001', T: clock });
+        await unwinder.tick(DEFAULT_WICK_CONFIG, sig);
+      }
+      assert.equal(modifyCount, 0, '本方独居买一时不得每 2s 自我竞价加价');
+      assert.equal(curAstBook.bid, '0.2001');
+
+      // Competitor joins at 0.2001 (bidQty=2500 > 1000) -> steps 1 tick to 0.2002, then stops when alone again
+      curAstBook = { ...curAstBook, bidQty: '2500' };
+      clock += 3_000; mono += 3_000;
+      feed.ingestPayload({ s: 'BTCUSDT', b: '60000', a: '60001', T: clock });
+      feed.ingestPayload({ s: 'ZKUSDT', b: '0.2000', a: '0.2001', T: clock });
+      await unwinder.tick(DEFAULT_WICK_CONFIG, sig);
+      assert.equal(modifyCount, 1);
+      assert.equal(curAstBook.bid, '0.2002');
+      clock += 3_000; mono += 3_000;
+      feed.ingestPayload({ s: 'BTCUSDT', b: '60000', a: '60001', T: clock });
+      feed.ingestPayload({ s: 'ZKUSDT', b: '0.2000', a: '0.2001', T: clock });
+      await unwinder.tick(DEFAULT_WICK_CONFIG, sig);
+      assert.equal(modifyCount, 1, '越过对手独居新买一后须立即停止加价');
+    } finally {
+      feed.stop();
+      store.close();
+      cleanDir(dir);
+    }
+  }
+
+  // 2) P1-1: Concurrent WS applyShadowMakerFill (mid-async Binance unwind) + forceUnwind/executeShadowIoc -> NO double close!
+  {
+    const dir = tempDir();
+    let clock = 1_700_000_000_000;
+    let mono = 10_000;
+    const store = openWickStore(dir, () => clock);
+    const feed = new BinanceBookFeed({ now: () => clock, monoNow: () => mono });
+    try {
+      let releaseQuote!: () => void;
+      const quoteGate = new Promise<void>(resolve => { releaseQuote = resolve; });
+      let quoteEntered!: () => void;
+      const quoteEnteredReady = new Promise<void>(resolve => { quoteEntered = resolve; });
+      const binance = makeFakeBinanceConnector({
+        quote: async symbol => {
+          quoteEntered();
+          await quoteGate;
+          return { venue: 'binance', symbol, bid: '0.1999', ask: '0.2001', receivedAt: clock, sourceTime: clock, connectionGeneration: 1, sequence: 1, complete: true };
+        },
+      });
+      const hedger = new WickHedger({
+        binance, binanceBinding: BINDING, feed, store,
+        getRules: sym => makeRules(sym),
+        onPositionRepriced: () => {}, onFillOpened: () => {}, onHaltRequired: r => assert.fail(r), onAlert: () => {},
+        now: () => clock,
+      });
+      const unwinder = new WickUnwinder({
+        asterAccountId: 'acc', aster: makeFakeAsterApi({}, () => clock), binance, hedger, feed,
+        getAsterBook: () => ({ bid: '0.1999', ask: '0.2001', mid: '0.2000' }), store,
+        getUniverseEntry: sym => makeUniverseEntry(sym, clock),
+        onPositionClosed: () => {}, onHaltRequired: r => assert.fail(r), onAlert: () => {},
+        now: () => clock,
+      });
+      const posId = 'pos-shadow-race';
+      store.upsertPosition({
+        id: posId, mode: 'shadow', symbol: 'ALGOUSDT', direction: 'short_aster', status: 'hedged',
+        asterQty: '1000', asterAvgPrice: '0.2016', asterNotional: '201.6', asterClosedQty: '0', asterCloseAvgPrice: null,
+        binanceQty: '1000', binanceAvgPrice: '0.2000', binanceNotional: '200.0', binanceClosedQty: '0', binanceCloseAvgPrice: null,
+        residualQty: '0', entrySpreadBps: 80, exitSpreadBps: null, realizedPnlUsd: null, feesUsd: null, netPnlUsd: null,
+        openedAt: clock - 60_000, hedgedAt: clock - 60_000, unwindingAt: null, closedAt: null, attentionReason: null, updatedAt: clock,
+      });
+      store.upsertOrder({
+        clientOrderId: 'wk-c1-srace', exchangeOrderId: 'shadow-wk-c1-srace', mode: 'shadow', symbol: 'ALGOUSDT',
+        role: 'catch', orderType: 'GTX', tier: 1, side: 'sell', price: '0.2016', qty: '1000',
+        filledQty: '1000', accountedQty: '1000', accountedNotional: '201.6', avgPrice: '0.2016',
+        anchorPrice: '0.2000', targetBps: 80, status: 'filled', statusAt: clock - 60_000, reportAt: clock - 60_000,
+        accountedAt: clock - 60_000, positionId: posId, createdAt: clock - 60_000, updatedAt: clock - 60_000, closedAt: clock - 60_000,
+      });
+      store.insertHedge({
+        clientOrderId: 'wh-h1-srace', positionId: posId, mode: 'shadow', role: 'hedge', attempt: 1,
+        symbol: 'ALGOUSDT', side: 'buy', orderType: 'LIMIT_IOC', limitPrice: '0.2000', qty: '1000',
+        filledQty: '1000', accountedNotional: '200.0', avgPrice: '0.2000', feeUsd: '0.0800', status: 'filled',
+        remoteId: 'shadow-wh-h1-srace', sentAt: clock - 60_000, ackAt: clock - 60_000, fillTriggerAt: clock - 60_000, error: null,
+      });
+      feed.ingestPayload({ s: 'BTCUSDT', b: '60000', a: '60001', T: clock });
+      feed.ingestPayload({ s: 'ALGOUSDT', b: '0.1999', a: '0.2001', T: clock });
+
+      await unwinder.tick(DEFAULT_WICK_CONFIG, sig);
+      const maker = store.listOrdersForPosition(posId).find(o => o.role === 'unwind' && o.status === 'new')!;
+      assert.ok(maker);
+
+      // Force binance.quote REST path by aging feed past bookFreshnessMs before WS fill hits
+      clock += 5_000; mono += 5_000;
+      unwinder.handleShadowAsterAggTrade(
+        { symbol: 'ALGOUSDT', aggTradeId: 1, price: maker.price, qty: '1000', isBuyerMaker: true, tradeTime: clock, receivedAt: clock, monoAt: mono },
+        DEFAULT_WICK_CONFIG, sig,
+      );
+      await quoteEnteredReady;
+
+      // While applyShadowMakerFill is suspended awaiting binance.quote (state.makerOrder is already null!),
+      // fire concurrent forceUnwind -> must wait on reportQueues and NOT double-close Binance!
+      const forcePromise = unwinder.forceUnwind(posId, DEFAULT_WICK_CONFIG, sig);
+      await new Promise(r => setTimeout(r, 15));
+      releaseQuote();
+      const res = await forcePromise;
+      assert.equal(res.status, 'closed');
+      assert.equal(res.binanceClosedQty, '1000', '并发 forceUnwind 绝不得双平 Binance 腿');
+      const unwindHedges = store.listHedgesForPosition(posId).filter(h => h.role === 'unwind');
+      assert.equal(unwindHedges.length, 1, 'wick_hedges 只能有 1 笔平仓对冲单');
+      const bnDet = positionOrdersView(store, posId, { leg: 'binance', after: null, limit: 20, mode: 'shadow' });
+      assert.equal(bnDet.gaps.length, 0);
+      assert.ok(bnDet.totals.every(t => t.matches));
+    } finally {
+      feed.stop();
+      store.close();
+      cleanDir(dir);
+    }
+  }
+
+  // 3) P1-2: fundingMakerExit must NOT bypass fundingIocExit cost-benefit & 60s gate via maker_timeout_ioc
+  {
+    const dir = tempDir();
+    let clock = 1_700_000_000_000;
+    let mono = 10_000;
+    const store = openWickStore(dir, () => clock);
+    const feed = new BinanceBookFeed({ now: () => clock, monoNow: () => mono });
+    try {
+      let iocCount = 0;
+      const aster = makeFakeAsterApi({
+        placeLimit: async (_acc, req, opts) => {
+          opts.beforeSend();
+          if (req.timeInForce === 'IOC') iocCount++;
+          return {
+            clientOrderId: req.clientOrderId, orderId: `ast-f-${clock}`, symbol: req.symbol,
+            side: req.side, positionSide: 'BOTH', status: 'new', price: req.price, quantity: req.quantity,
+            filledQuantity: '0', averagePrice: null, updateTime: clock,
+          };
+        },
+      }, () => clock);
+      const binance = makeFakeBinanceConnector();
+      const hedger = new WickHedger({
+        binance, binanceBinding: BINDING, feed, store,
+        getRules: sym => makeRules(sym),
+        onPositionRepriced: () => {}, onFillOpened: () => {}, onHaltRequired: () => {}, onAlert: () => {},
+        now: () => clock,
+      });
+      // entrySpread=80 (target=24); fundingCostBps=35 (35*0.8=28); makerExitSpreadBps=26 (>24 not reverted, <=28 fundingMakerExit!);
+      // takerExitSpreadBps=35 -> iocExtraCostBps=34, 35 <= 34*1.2 (fundingIocExit=false), msToFunding=4m (>60s)
+      const fundEntry: UniverseSymbolEntry = {
+        ...makeUniverseEntry('ALGOUSDT', clock),
+        asterFundingRatePct: -0.34,
+        binanceFundingRatePct: 0.01,
+        nextFundingTime: clock + 4 * 60_000,
+      };
+      const unwinder = new WickUnwinder({
+        asterAccountId: 'acc', aster, binance, hedger, feed,
+        getAsterBook: () => ({ bid: '0.20052', ask: '0.20070', mid: '0.20061' }), store,
+        getUniverseEntry: () => fundEntry,
+        onPositionClosed: () => {}, onHaltRequired: () => {}, onAlert: () => {},
+        now: () => clock,
+      });
+      const posId = 'pos-fund-no-bypass';
+      store.upsertPosition({
+        id: posId, mode: 'live', symbol: 'ALGOUSDT', direction: 'short_aster', status: 'hedged',
+        asterQty: '1000', asterAvgPrice: '0.2016', asterNotional: '201.6', asterClosedQty: '0', asterCloseAvgPrice: null,
+        binanceQty: '1000', binanceAvgPrice: '0.2000', binanceNotional: '200.0', binanceClosedQty: '0', binanceCloseAvgPrice: null,
+        residualQty: '0', entrySpreadBps: 80, exitSpreadBps: null, realizedPnlUsd: null, feesUsd: null, netPnlUsd: null,
+        openedAt: clock - 5 * 60_000, hedgedAt: clock - 5 * 60_000, unwindingAt: null, closedAt: null, attentionReason: null, updatedAt: clock,
+      });
+      feed.ingestPayload({ s: 'BTCUSDT', b: '60000', a: '60001', T: clock });
+      feed.ingestPayload({ s: 'ALGOUSDT', b: '0.2000', a: '0.2001', T: clock });
+
+      const cfg: WickConfig = { ...DEFAULT_WICK_CONFIG, makerUnwindTimeoutSec: 60 };
+      await unwinder.tick(cfg, sig);
+      assert.equal(store.getPosition(posId)?.status, 'unwinding');
+      assert.equal(iocCount, 0);
+
+      // Advance 70s (> makerUnwindTimeoutSec, msToFunding still 170s > 60s, reverted=false, fundingIocExit=false)
+      clock += 70_000; mono += 70_000;
+      feed.ingestPayload({ s: 'BTCUSDT', b: '60000', a: '60001', T: clock });
+      feed.ingestPayload({ s: 'ALGOUSDT', b: '0.2000', a: '0.2001', T: clock });
+      await unwinder.tick(cfg, sig);
+      assert.equal(iocCount, 0, 'fundingMakerExit 满 makerUnwindTimeoutSec 时不得绕过资金费成本收益比升级 IOC');
+    } finally {
+      feed.stop();
+      store.close();
+      cleanDir(dir);
+    }
+  }
+
+  // 4) P1-3 & P2-1: asterWidePauseNew must not reserve margin budget; depthCapUsd shrink below minNotional must cancel old order
+  {
+    const dir = tempDir();
+    let clock = 1_700_000_000_000;
+    let mono = 10_000;
+    const store = openWickStore(dir, () => clock);
+    const binFeed = new BinanceBookFeed({ now: () => clock, monoNow: () => mono });
+    const astFeed = new AsterPublicFeed({ now: () => clock, monoNow: () => mono });
+    try {
+      const wideSym = makeUniverseEntry('WIDEUSDT', clock);
+      const okSym = makeUniverseEntry('OKAYUSDT', clock);
+      const quoter = new WickQuoter({
+        asterAccountId: 'acc', aster: makeFakeAsterApi({}, () => clock), feed: binFeed,
+        getAsterBook: (symbol, maxAgeMs) => astFeed.getBook(symbol, maxAgeMs), store,
+        onFill: () => {}, now: () => clock,
+      });
+      const cfg: WickConfig = { ...DEFAULT_WICK_CONFIG, maxAsterSpreadBps: 35, tierA: { bps: 80, notionalUsd: 500, maxSymbolSideUsd: 2_000 } };
+      binFeed.ingestPayload({ s: 'BTCUSDT', b: '60000', a: '60001', T: clock });
+      binFeed.ingestPayload({ s: 'WIDEUSDT', b: '0.1999', a: '0.2001', T: clock });
+      binFeed.ingestPayload({ s: 'OKAYUSDT', b: '0.1999', a: '0.2001', T: clock });
+      // WIDEUSDT spread 42 bps (>35 pauseNew, <=52.5); OKAYUSDT spread 10 bps (healthy)
+      astFeed.ingestPayload({ e: 'bookTicker', u: 1, s: 'WIDEUSDT', b: '0.1996', B: '5000', a: '0.20044', A: '5000', T: clock });
+      astFeed.ingestPayload({ e: 'bookTicker', u: 1, s: 'OKAYUSDT', b: '0.1999', B: '5000', a: '0.2001', A: '5000', T: clock });
+
+      // Budget fits ONLY 1 symbol ($100 margin = $500 notional / 5x)
+      await quoter.reconcileAll({
+        universe: [wideSym, okSym], config: cfg, mode: 'shadow', canOpenNew: true, blockedSymbols: new Set(), signal: sig,
+        marginBudget: { enterBudgetUsd: 110, retainBudgetUsd: 120, quoteMarginFactor: 1, allowNewPlaces: true, effectiveLeverageOf: () => 5 },
+      });
+      assert.equal(quoter.listSlotSummaries().filter(s => s.symbol === 'WIDEUSDT').length, 0);
+      assert.equal(quoter.listSlotSummaries().filter(s => s.symbol === 'OKAYUSDT').length, 2, '前排宽点差空槽不得虚占预算挤出后排健康币种');
+
+      // P2-1: If OKAYUSDT asterDepth50BpsUsd shrinks so 0.4 * depth ($4) < minNotional ($5), existing orders must be canceled!
+      const shrunkOk: UniverseSymbolEntry = { ...okSym, asterDepth50BpsUsd: 10 };
+      await quoter.reconcileAll({
+        universe: [shrunkOk], config: cfg, mode: 'shadow', canOpenNew: true, blockedSymbols: new Set(), signal: sig,
+      });
+      assert.equal(quoter.activeOrderCount(), 0, '深度封顶跌破最小下单额时须撤销旧挂单');
+    } finally {
+      astFeed.stop();
+      binFeed.stop();
+      store.close();
+      cleanDir(dir);
+    }
+  }
+
+  // 5) P2-2 & P2-4: Small $12 shadow position keeps unwinding after $6 partial fill; scanner rejects NaN volume even for allowlist
+  {
+    const dir = tempDir();
+    let clock = 1_700_000_000_000;
+    let mono = 10_000;
+    const store = openWickStore(dir, () => clock);
+    const feed = new BinanceBookFeed({ now: () => clock, monoNow: () => mono });
+    try {
+      const binance = makeFakeBinanceConnector();
+      const hedger = new WickHedger({
+        binance, binanceBinding: BINDING, feed, store,
+        getRules: sym => makeRules(sym),
+        onPositionRepriced: () => {}, onFillOpened: () => {}, onHaltRequired: r => assert.fail(r), onAlert: () => {},
+        now: () => clock,
+      });
+      const unwinder = new WickUnwinder({
+        asterAccountId: 'acc', aster: makeFakeAsterApi({}, () => clock), binance, hedger, feed,
+        getAsterBook: () => ({ bid: '0.1999', ask: '0.2001', mid: '0.2000' }), store,
+        getUniverseEntry: sym => makeUniverseEntry(sym, clock),
+        onPositionClosed: () => {}, onHaltRequired: r => assert.fail(r), onAlert: () => {},
+        now: () => clock,
+      });
+      const posId = 'pos-small-shadow';
+      store.upsertPosition({
+        id: posId, mode: 'shadow', symbol: 'ALGOUSDT', direction: 'short_aster', status: 'hedged',
+        asterQty: '60', asterAvgPrice: '0.2016', asterNotional: '12.096', asterClosedQty: '0', asterCloseAvgPrice: null,
+        binanceQty: '60', binanceAvgPrice: '0.2000', binanceNotional: '12.0', binanceClosedQty: '0', binanceCloseAvgPrice: null,
+        residualQty: '0', entrySpreadBps: 80, exitSpreadBps: null, realizedPnlUsd: null, feesUsd: null, netPnlUsd: null,
+        openedAt: clock - 30_000, hedgedAt: clock - 30_000, unwindingAt: null, closedAt: null, attentionReason: null, updatedAt: clock,
+      });
+      store.upsertOrder({
+        clientOrderId: 'wk-c1-small', exchangeOrderId: 'shadow-wk-c1-small', mode: 'shadow', symbol: 'ALGOUSDT',
+        role: 'catch', orderType: 'GTX', tier: 1, side: 'sell', price: '0.2016', qty: '60',
+        filledQty: '60', accountedQty: '60', accountedNotional: '12.096', avgPrice: '0.2016',
+        anchorPrice: '0.2000', targetBps: 80, status: 'filled', statusAt: clock - 30_000, reportAt: clock - 30_000,
+        accountedAt: clock - 30_000, positionId: posId, createdAt: clock - 30_000, updatedAt: clock - 30_000, closedAt: clock - 30_000,
+      });
+      store.insertHedge({
+        clientOrderId: 'wh-h1-small', positionId: posId, mode: 'shadow', role: 'hedge', attempt: 1,
+        symbol: 'ALGOUSDT', side: 'buy', orderType: 'LIMIT_IOC', limitPrice: '0.2000', qty: '60',
+        filledQty: '60', accountedNotional: '12.0', avgPrice: '0.2000', feeUsd: '0.0048', status: 'filled',
+        remoteId: 'shadow-wh-h1-small', sentAt: clock - 30_000, ackAt: clock - 30_000, fillTriggerAt: clock - 30_000, error: null,
+      });
+      feed.ingestPayload({ s: 'BTCUSDT', b: '60000', a: '60001', T: clock });
+      feed.ingestPayload({ s: 'ALGOUSDT', b: '0.1999', a: '0.2001', T: clock });
+
+      await unwinder.tick(DEFAULT_WICK_CONFIG, sig);
+      const maker = store.listOrdersForPosition(posId).find(o => o.role === 'unwind' && o.status === 'new')!;
+      assert.ok(maker);
+
+      // First partial fill 30 ($6): remaining $6 >= $1.20 proportional dust threshold -> must stay unwinding (NOT drop 50%!)
+      unwinder.handleShadowAsterAggTrade(
+        { symbol: 'ALGOUSDT', aggTradeId: 10, price: maker.price, qty: '30', isBuyerMaker: true, tradeTime: clock, receivedAt: clock, monoAt: mono },
+        DEFAULT_WICK_CONFIG, sig,
+      );
+      for (let i = 0; i < 20 && store.getPosition(posId)?.asterClosedQty !== '30'; i++) await new Promise(r => setTimeout(r, 10));
+      assert.equal(store.getPosition(posId)?.status, 'unwinding', '$12 仓位平一半剩 $6 不得按 $15 灰尘门槛提前丢弃半仓');
+      assert.equal(store.getOrder(maker.clientOrderId)?.status, 'partially-filled');
+
+      // Second partial fill completes remaining 30 -> closes cleanly with zero gaps
+      unwinder.handleShadowAsterAggTrade(
+        { symbol: 'ALGOUSDT', aggTradeId: 11, price: maker.price, qty: '30', isBuyerMaker: true, tradeTime: clock, receivedAt: clock, monoAt: mono },
+        DEFAULT_WICK_CONFIG, sig,
+      );
+      for (let i = 0; i < 20 && store.getPosition(posId)?.status !== 'closed'; i++) await new Promise(r => setTimeout(r, 10));
+      assert.equal(store.getPosition(posId)?.status, 'closed');
+      assert.equal(store.getPosition(posId)?.asterClosedQty, '60');
+      assert.equal(store.getPosition(posId)?.binanceClosedQty, '60');
+      const astDet = positionOrdersView(store, posId, { leg: 'aster', after: null, limit: 20, mode: 'shadow' });
+      const bnDet = positionOrdersView(store, posId, { leg: 'binance', after: null, limit: 20, mode: 'shadow' });
+      assert.equal(astDet.gaps.length, 0);
+      assert.ok(astDet.totals.every(t => t.matches));
+      assert.equal(bnDet.gaps.length, 0);
+      assert.ok(bnDet.totals.every(t => t.matches));
+    } finally {
+      feed.stop();
+      store.close();
+      cleanDir(dir);
+    }
+
+    // P2-4: Scanner rejects allowlisted symbol with NaN quoteVolume
+    const scanClock = 1_700_000_000_000;
+    const asterScan = makeFakeAsterApi({
+      allLimitRules: async (): Promise<AsterContractSummary[]> => [{
+        symbol: 'NANUSDT', baseAsset: 'NAN', quoteAsset: 'USDT', status: 'TRADING',
+        contractType: 'PERPETUAL', underlyingType: 'COIN', tickSize: '0.0001', minPrice: '0.0001', maxPrice: '100000',
+        quantityStep: '1', minQuantity: '1', maxQuantity: '1000000', minNotional: '5',
+        percentPriceUp: '1.15', percentPriceDown: '0.85', tradable: true, supportsGtx: true, supportsHidden: false,
+      }],
+      tickers24h: async (): Promise<AsterTicker24h[]> => [{ symbol: 'NANUSDT', lastPrice: '1.0000', quoteVolume: 'NaN', count: 500 }],
+      premiumIndex: async (): Promise<AsterPremiumIndex[]> => [{ symbol: 'NANUSDT', markPrice: '1.0000', indexPrice: '1.0000', lastFundingRate: '0.0001', nextFundingTime: scanClock + 3_600_000 }],
+      depth: async (symbol): Promise<AsterDepth> => ({ symbol, bids: [['0.9999', '5000']], asks: [['1.0001', '5000']], lastUpdateId: 1, venueTime: scanClock, receivedAt: scanClock }),
+    }, () => scanClock);
+    const binFetch: typeof fetch = async (input) => {
+      const url = String(input);
+      if (url.includes('exchangeInfo')) {
+        return new Response(JSON.stringify({
+          symbols: [{
+            symbol: 'NANUSDT', baseAsset: 'NAN', quoteAsset: 'USDT', marginAsset: 'USDT', status: 'TRADING',
+            contractType: 'PERPETUAL', underlyingType: 'COIN', underlyingSubType: [],
+            filters: [
+              { filterType: 'PRICE_FILTER', tickSize: '0.0001' },
+              { filterType: 'LOT_SIZE', stepSize: '1', minQty: '1', maxQty: '1000000' },
+              { filterType: 'MARKET_LOT_SIZE', stepSize: '1', minQty: '1', maxQty: '1000000' },
+              { filterType: 'MIN_NOTIONAL', notional: '5' },
+            ],
+          }],
+        }));
+      }
+      if (url.includes('ticker/24hr')) return new Response(JSON.stringify([{ symbol: 'NANUSDT', lastPrice: '1.0000', quoteVolume: '50000000' }]));
+      if (url.includes('premiumIndex')) return new Response(JSON.stringify([{ symbol: 'NANUSDT', markPrice: '1.0000', lastFundingRate: '0.0001', nextFundingTime: scanClock + 3_600_000 }]));
+      return new Response(JSON.stringify({ bids: [['0.9999', '60000']], asks: [['1.0001', '60000']] }));
+    };
+    const scanner = new UniverseScanner({ aster: asterScan, fetchImpl: binFetch, l205Check: async () => ({ blocked: new Map() }), now: () => scanClock });
+    const snap = await scanner.scan({ ...DEFAULT_WICK_CONFIG, allowlist: ['NANUSDT'] }, new Map(), sig);
+    assert.equal(snap.active.length, 0);
+    assert.ok(snap.excluded.some(e => e.symbol === 'NANUSDT' && e.reason.includes('成交额数据无效')));
+  }
+});

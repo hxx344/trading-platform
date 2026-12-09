@@ -896,6 +896,11 @@ export class WickQuoter {
       let allowPlaceForSymbol = true;
       let existingMargin = 0;
       let symEffLev: number | null | undefined = null;
+      if (asterWidePauseNew && !hasExisting) {
+        this.lastBudgetStates.set(entry.symbol, 'quoting');
+        continue;
+      }
+
       if (marginBudget) {
         symEffLev = marginBudget.effectiveLeverageOf(entry.symbol);
         existingMargin = computeSymbolQuoteMarginUsd(
@@ -904,7 +909,9 @@ export class WickQuoter {
           symEffLev,
           marginBudget.quoteMarginFactor,
         );
-        const plannedMargin = computeSymbolQuoteMarginUsd(levelUsd, levelUsd, symEffLev, marginBudget.quoteMarginFactor);
+        const plannedMargin = asterWidePauseNew
+          ? existingMargin
+          : computeSymbolQuoteMarginUsd(levelUsd, levelUsd, symEffLev, marginBudget.quoteMarginFactor);
         const symReserveMargin = Math.max(plannedMargin, existingMargin);
 
         if (hasExisting) {
@@ -1005,19 +1012,21 @@ export class WickQuoter {
         }
 
         const desiredQty = qtyFromNotional(levelUsd, desiredPrice, entry.rules.commonQtyStep);
-        if (
-          isZero(desiredQty)
+        const invalidQtyOrNotional = isZero(desiredQty)
           || cmp(desiredQty, entry.rules.asterMinQty) < 0
           || cmp(desiredQty, entry.rules.binanceMinQty) < 0
           || cmp(desiredQty, entry.rules.asterMaxQty) > 0
           || cmp(desiredQty, entry.rules.binanceMaxQty) > 0
-        ) {
+          || cmp(mul(desiredQty, desiredPrice), entry.rules.asterMinNotional) < 0
+          || cmp(mul(desiredQty, desiredPrice), entry.rules.binanceMinNotional) < 0;
+        if (invalidQtyOrNotional) {
+          if ((slot.order || slot.inFlight) && !slot.awaitingCancelTerminal) {
+            if (slot.inFlight) slot.pendingCancel = true;
+            else urgentCancels.push({ slot, urgent: true, reason: 'below_min_notional' });
+          }
           continue;
         }
         const notional = mul(desiredQty, desiredPrice);
-        if (cmp(notional, entry.rules.asterMinNotional) < 0 || cmp(notional, entry.rules.binanceMinNotional) < 0) {
-          continue;
-        }
 
         if (slot.inFlight || slot.awaitingCancelTerminal) {
           continue; // Phase A strict wait!

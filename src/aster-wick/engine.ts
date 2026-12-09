@@ -327,6 +327,7 @@ export class WickEngine {
   private quoteMarginFactor: 1 | 2 = 1;
   private snapRetainCapUsd: number | null = null;
   private lastBudgetTrimAt = 0;
+  private otherMarginDragUsd = 0;
   private lastFastBalanceRequestAt = 0;
 
   private balances: WickStateView['balances'] = {
@@ -503,6 +504,10 @@ export class WickEngine {
         && !this.store.listActiveOrders('live').some(o => o.symbol === symbol && o.role !== 'catch'),
       onSlotReleased: () => this.requestFastWake(),
       onInsufficientMargin: symbol => this.handleInsufficientMarginReject(symbol),
+      onBudgetTrimSettled: () => {
+        this.lastBudgetTrimAt = this.now();
+        this.triggerFastBalanceRefresh(this.stopCtrl.signal);
+      },
       onFill: fill => {
         void this.hedger.handleAsterFill(fill, this.config, this.stopCtrl.signal).catch(err => {
           if (!this.dbClosed) this.enterHalted(`接针单 ${fill.clientOrderId} 待核对：${sanitizeErrorText(err)}`);
@@ -1815,7 +1820,12 @@ export class WickEngine {
         const avail = Number(this.balances.asterAvailableUsd);
         const margin = Number(this.balances.asterMarginUsd);
         const ratio = Number.isFinite(avail) && Number.isFinite(margin) && margin > 0 ? avail / margin : null;
-        this.reevaluateMarginGuard(avail, margin, ratio);
+        const skipRetainRatchet = (this.lastBudgetTrimAt > 0 && (this.asterBalanceUpdatedAt ?? 0) <= this.lastBudgetTrimAt)
+          || this.quoter.hasUnsettledLiveSlots();
+        this.reevaluateMarginGuard(avail, margin, ratio, skipRetainRatchet);
+        if (this.mode === 'live' && this.status === 'running') {
+          this.triggerFastBalanceRefresh(this.stopCtrl.signal);
+        }
       }
       if (this.scannerConfigChanged(prevConfig, saved.config)) {
         this.lastScanAt = 0;
@@ -1925,6 +1935,11 @@ export class WickEngine {
 
       if (input.mode === 'live') {
         await this.recorder.endSession('switch_to_live', this.now());
+        this.effectiveLeverageBySymbol.clear();
+        this.leverageBackoffUntil.clear();
+        this.lastBudgetTrimAt = 0;
+      } else {
+        this.otherMarginDragUsd = 0;
       }
       this.haltReason = null;
       this.mode = input.mode;
@@ -2451,8 +2466,8 @@ export class WickEngine {
     let allowNewPlaces = false;
 
     if (!failClosed) {
-      const baseEnter = Math.max(0, equity * Math.max(0, 1 - enterFloor) - posMarginUsd);
-      const baseRetain = Math.max(0, equity * Math.max(0, 1 - retainFloor) - posMarginUsd);
+      const baseEnter = Math.max(0, equity * Math.max(0, 1 - enterFloor) - posMarginUsd - this.otherMarginDragUsd);
+      const baseRetain = Math.max(0, equity * Math.max(0, 1 - retainFloor) - posMarginUsd - this.otherMarginDragUsd);
       if (this.marginGuarded) {
         allowNewPlaces = false;
         enterBudgetUsd = 0;
@@ -2579,26 +2594,53 @@ export class WickEngine {
       updatedAt: bal.receivedAt,
     };
 
-    if (this.mode === 'live' && !this.dbClosed && this.venueOpenOrderInitialMarginUsd !== null) {
+    const unsettledSlots = this.quoter.hasUnsettledLiveSlots();
+    const quoteMutatedAfterReq = this.quoter.getLastQuoteMutationAt() >= reqStartedAt;
+    const isCleanBalanceSnapshot = !unsettledSlots && !quoteMutatedAfterReq;
+
+    if (!this.dbClosed && isCleanBalanceSnapshot) {
       const activeOrders = this.store.listActiveOrders('live');
-      const localSingleSided = this.quoter.computeOccupiedMarginUsd(
-        1,
-        sym => this.effectiveLeverageFor(sym),
-        activeOrders,
-      );
-      if (localSingleSided >= 50) {
-        const ratioIm = this.venueOpenOrderInitialMarginUsd / localSingleSided;
-        if (this.quoteMarginFactor === 1 && ratioIm >= 1.5) {
-          this.quoteMarginFactor = 2;
-          this.log(`Aster 挂单保证金(${this.venueOpenOrderInitialMarginUsd.toFixed(1)}) / 单边估算(${localSingleSided.toFixed(1)}) = ${ratioIm.toFixed(2)}x，系数校准为 2x`);
-        } else if (this.quoteMarginFactor === 2 && ratioIm <= 1.2) {
-          this.quoteMarginFactor = 1;
-          this.log(`Aster 挂单保证金(${this.venueOpenOrderInitialMarginUsd.toFixed(1)}) / 单边估算(${localSingleSided.toFixed(1)}) = ${ratioIm.toFixed(2)}x，系数恢复为 1x`);
+      if (this.mode === 'live' && this.venueOpenOrderInitialMarginUsd !== null) {
+        const localSingleSided = this.quoter.computeOccupiedMarginUsd(
+          1,
+          sym => this.effectiveLeverageFor(sym),
+          activeOrders,
+        );
+        const localTwoSided = this.quoter.computeOccupiedMarginUsd(
+          2,
+          sym => this.effectiveLeverageFor(sym),
+          activeOrders,
+        );
+        if (localSingleSided >= 50) {
+          const ratioIm = this.venueOpenOrderInitialMarginUsd / localSingleSided;
+          if (this.quoteMarginFactor === 1 && localTwoSided >= localSingleSided * 1.4 && ratioIm >= 1.5) {
+            this.quoteMarginFactor = 2;
+            this.log(`Aster 挂单保证金(${this.venueOpenOrderInitialMarginUsd.toFixed(1)}) / 单边估算(${localSingleSided.toFixed(1)}) = ${ratioIm.toFixed(2)}x，系数校准为 2x`);
+          } else if (
+            this.quoteMarginFactor === 2
+            && localTwoSided >= localSingleSided * 1.6
+            && localTwoSided - localSingleSided >= 50
+            && ratioIm <= 1.2
+          ) {
+            this.quoteMarginFactor = 1;
+            this.log(`Aster 挂单保证金(${this.venueOpenOrderInitialMarginUsd.toFixed(1)}) / 单边估算(${localSingleSided.toFixed(1)}) = ${ratioIm.toFixed(2)}x，系数恢复为 1x`);
+          }
         }
+      }
+      if (Number.isFinite(margin) && margin > 0 && Number.isFinite(avail)) {
+        const activePositions = this.store.listActivePositions('live');
+        const posMarginAtSnap = this.computePositionMarginUsd(activePositions);
+        const occupiedAtSnap = this.quoter.computeOccupiedMarginUsd(
+          this.quoteMarginFactor,
+          sym => this.effectiveLeverageFor(sym),
+          activeOrders,
+        );
+        const totalUsedByVenue = Math.max(0, margin - avail);
+        this.otherMarginDragUsd = Math.max(0, totalUsedByVenue - posMarginAtSnap - occupiedAtSnap);
       }
     }
 
-    const skipRetainRatchet = this.lastBudgetTrimAt > 0 && reqStartedAt < this.lastBudgetTrimAt;
+    const skipRetainRatchet = (this.lastBudgetTrimAt > 0 && reqStartedAt <= this.lastBudgetTrimAt) || unsettledSlots;
     this.reevaluateMarginGuard(avail, margin, ratio, skipRetainRatchet);
   }
 
@@ -2634,7 +2676,9 @@ export class WickEngine {
         }
       }
       if (this.mode === 'live' && this.status === 'running') {
-        await this.ensureLeverages(snap.active, signal);
+        const activePosSymbols = new Set(this.store.listActivePositions('live').map(p => p.symbol));
+        const levTargets = snap.active.filter(u => !activePosSymbols.has(u.symbol));
+        await this.ensureLeverages(levTargets, signal);
       }
     } finally {
       this.scanInFlight = false;
@@ -2644,25 +2688,34 @@ export class WickEngine {
   /** Ensure target leverage (or highest supported degraded rung) is confirmed on Aster before quoting each live symbol. */
   private async ensureLeverages(entries: readonly UniverseSymbolEntry[], signal: AbortSignal): Promise<void> {
     const targetLev = this.config.leverage;
+    const shouldStop = (): boolean => (
+      signal.aborted
+      || this.dbClosed
+      || this.stopping
+      || this.status !== 'running'
+      || this.mode !== 'live'
+      || this.config.leverage !== targetLev
+      || (this.isCredentialsValid !== undefined && !this.isCredentialsValid())
+    );
     for (const u of entries) {
+      if (shouldStop()) return;
       const key = `${u.symbol}:${targetLev}`;
       const at = this.now();
       const existing = this.effectiveLeverageBySymbol.get(u.symbol);
       if (
-        signal.aborted
-        || (existing !== undefined && existing.targetLeverage === targetLev)
-        || this.leverageInFlight.has(key)
+        (existing !== undefined && existing.targetLeverage === targetLev)
+        || this.leverageInFlight.has(u.symbol)
         || (this.leverageBackoffUntil.get(key) ?? 0) > at
       ) {
         continue;
       }
-      this.leverageInFlight.add(key);
+      this.leverageInFlight.add(u.symbol);
       try {
         const candidates = leverageCandidates(targetLev);
         let confirmedLev: number | null = null;
         let stoppedEarly = false;
         for (const cand of candidates) {
-          if (signal.aborted) {
+          if (shouldStop()) {
             stoppedEarly = true;
             break;
           }
@@ -2674,6 +2727,10 @@ export class WickEngine {
             confirmedLev = actual;
             break;
           } catch (err) {
+            if (shouldStop()) {
+              stoppedEarly = true;
+              break;
+            }
             if (isLeverageLimitRejection(err)) {
               continue; // explicit leverage-limit rejection -> step down to next lower rung
             }
@@ -2685,7 +2742,7 @@ export class WickEngine {
           }
         }
         if (confirmedLev !== null) {
-          if (this.config.leverage === targetLev) {
+          if (!shouldStop()) {
             const degraded = confirmedLev < targetLev;
             this.effectiveLeverageBySymbol.set(u.symbol, {
               targetLeverage: targetLev,
@@ -2698,12 +2755,12 @@ export class WickEngine {
               this.log(`${u.symbol} 目标杠杆 ${targetLev}x 超出交易所上限，已自适应降档至 ${confirmedLev}x`);
             }
           }
-        } else if (!stoppedEarly) {
+        } else if (!stoppedEarly && !shouldStop()) {
           this.leverageBackoffUntil.set(key, this.now() + LEVERAGE_REJECT_BACKOFF_MS);
           this.log(`${u.symbol} 全部杠杆档位均被拒单（目标 ${targetLev}x），120s 后重试`);
         }
       } finally {
-        this.leverageInFlight.delete(key);
+        this.leverageInFlight.delete(u.symbol);
       }
     }
   }
@@ -3001,7 +3058,7 @@ export class WickEngine {
         if (missingLev.length > 0) {
           const retryable = missingLev.filter(u => {
             const key = `${u.symbol}:${lev}`;
-            return !this.leverageInFlight.has(key) && (this.leverageBackoffUntil.get(key) ?? 0) <= at;
+            return !this.leverageInFlight.has(u.symbol) && (this.leverageBackoffUntil.get(key) ?? 0) <= at;
           });
           if (retryable.length > 0) {
             void this.ensureLeverages(retryable.slice(0, 5), signal).catch(err => {
@@ -3015,15 +3072,7 @@ export class WickEngine {
       const marginBudgetSnapshot = this.mode === 'live'
         ? this.computeMarginBudgetSnapshot(activePositions, at)
         : null;
-      const marginBudget: QuoteMarginBudgetInput | null = marginBudgetSnapshot?.input
-        ? {
-          ...marginBudgetSnapshot.input,
-          onBudgetTrim: () => {
-            this.lastBudgetTrimAt = this.now();
-            this.triggerFastBalanceRefresh(signal);
-          },
-        }
-        : null;
+      const marginBudget: QuoteMarginBudgetInput | null = marginBudgetSnapshot?.input ?? null;
 
       await this.quoter.reconcileAll({
         universe: this.universe.active,

@@ -265,6 +265,8 @@ export interface QuoterDeps {
   onSlotReleased?: (symbol: string) => void;
   /** Invoked when Aster rejects a live catch order with -2019 (Margin is insufficient). */
   onInsufficientMargin?: (symbol: string) => void;
+  /** Invoked once all trimmed live catch slots have settled to terminal state (sync cancelOrder or async allOpenOrders/pendingCancel). */
+  onBudgetTrimSettled?: () => void;
   now?: () => number;
 }
 
@@ -363,12 +365,16 @@ export class WickQuoter {
   private readonly canCancelAllOnSymbol: (symbol: string) => boolean;
   private readonly onSlotReleased?: (symbol: string) => void;
   private readonly onInsufficientMargin?: (symbol: string) => void;
+  private readonly onBudgetTrimSettled?: () => void;
   private readonly now: () => number;
 
   private readonly slots = new Map<string, QuoteSlot>();
   private readonly slotsBySymbol = new Map<string, SymbolSlotTuple>();
   private readonly orderToSlot = new Map<string, string>();
   private readonly lastBudgetStates = new Map<string, WickSymbolBudgetState>();
+  private readonly pendingTrimSlotKeys = new Set<string>();
+  private trimBatchInProgress = false;
+  private lastQuoteMutationAt = 0;
   private readonly emaBasis = new Map<string, number>();
   private readonly lastEmaSampleAt = new Map<string, number>();
   private readonly basisSamples = new Map<string, { at: number; rawBps: number; absBps: number }[]>();
@@ -396,7 +402,30 @@ export class WickQuoter {
     this.canCancelAllOnSymbol = deps.canCancelAllOnSymbol ?? (() => false);
     this.onSlotReleased = deps.onSlotReleased;
     this.onInsufficientMargin = deps.onInsufficientMargin;
+    this.onBudgetTrimSettled = deps.onBudgetTrimSettled;
     this.now = deps.now ?? Date.now;
+  }
+
+  hasUnsettledLiveSlots(): boolean {
+    for (const slot of this.slots.values()) {
+      if (slot.inFlight || slot.awaitingCancelTerminal || slot.pendingCancel) return true;
+    }
+    return false;
+  }
+
+  getLastQuoteMutationAt(): number {
+    return this.lastQuoteMutationAt;
+  }
+
+  private markLiveQuoteMutation(): void {
+    const t = this.now();
+    if (t > this.lastQuoteMutationAt) this.lastQuoteMutationAt = t;
+  }
+
+  private settleTrimSlot(slotKey: string): void {
+    if (this.pendingTrimSlotKeys.delete(slotKey) && !this.trimBatchInProgress && this.pendingTrimSlotKeys.size === 0) {
+      try { this.onBudgetTrimSettled?.(); } catch { /* ignore */ }
+    }
   }
 
   getSymbolBudgetState(symbol: string): WickSymbolBudgetState | undefined {
@@ -814,6 +843,7 @@ export class WickQuoter {
     let enterExhausted = marginBudget ? !marginBudget.allowNewPlaces : false;
     let retainExhausted = false;
     let trimmedAny = false;
+    const trimmedSlotsThisSweep: QuoteSlot[] = [];
 
     for (const { entry, binTick, profile, levelUsd } of eligibleEntries) {
       if (signal.aborted || this.cancelAllEpoch !== startCancelEpoch) return;
@@ -852,7 +882,7 @@ export class WickQuoter {
               usedRetainMarginUsd += existingMargin;
               usedEnterMarginUsd += existingMargin;
               allowPlaceForSymbol = false;
-              if (usedEnterMarginUsd + additionalMargin > marginBudget.enterBudgetUsd + 1e-6) {
+              if (additionalMargin > 0) {
                 enterExhausted = true;
               }
             }
@@ -864,6 +894,10 @@ export class WickQuoter {
               if ((slot.order || slot.inFlight) && !slot.awaitingCancelTerminal) {
                 if (slot.inFlight) slot.pendingCancel = true;
                 else urgentCancels.push({ slot, urgent: true, reason: 'margin_budget_trim' });
+                if (mode === 'live') {
+                  this.pendingTrimSlotKeys.add(slot.key);
+                  trimmedSlotsThisSweep.push(slot);
+                }
                 trimmedAny = true;
               }
             }
@@ -1035,11 +1069,26 @@ export class WickQuoter {
     }
 
     // 3. Execute urgent risk reductions first (bounded concurrency + symbol allOpenOrders / batch modify)
-    if (urgentCancels.length > 0) {
-      await this.executeCancelTasks(urgentCancels, mode, signal);
+    if (trimmedAny && mode === 'live') this.trimBatchInProgress = true;
+    try {
+      if (urgentCancels.length > 0) {
+        await this.executeCancelTasks(urgentCancels, mode, signal);
+      }
+    } finally {
+      this.trimBatchInProgress = false;
     }
     if (trimmedAny) {
-      try { marginBudget?.onBudgetTrim?.(); } catch { /* ignore */ }
+      for (const slot of trimmedSlotsThisSweep) {
+        if (!slot.order && !slot.inFlight && !slot.awaitingCancelTerminal && !slot.pendingCancel) {
+          this.pendingTrimSlotKeys.delete(slot.key);
+        }
+      }
+      if (this.pendingTrimSlotKeys.size === 0) {
+        try { marginBudget?.onBudgetTrim?.(); } catch { /* ignore */ }
+        if (mode === 'live') {
+          try { this.onBudgetTrimSettled?.(); } catch { /* ignore */ }
+        }
+      }
     }
     if (urgentModifies.length > 0 && !signal.aborted && this.cancelAllEpoch === startCancelEpoch) {
       await this.executeModifyTasks(urgentModifies, signal);
@@ -1193,11 +1242,14 @@ export class WickQuoter {
           slot.cancelChecks = 0;
           // NOTE: Never reset slot.inFlight here — only placeSlot/modifySlot/cancelSlot's own finally block owns inFlight (P0-5)
           this.orderToSlot.delete(report.clientOrderId);
+          if (mode === 'live') this.markLiveQuoteMutation();
           for (const notify of this.terminalWaiters) notify();
+          if (mode === 'live') this.settleTrimSlot(slotKey);
           if (merged.status !== 'filled') {
             try { this.onSlotReleased?.(report.symbol); } catch { /* ignore */ }
           }
         } else {
+          if (mode === 'live') this.markLiveQuoteMutation();
           slot.order = merged;
         }
       }
@@ -1328,6 +1380,7 @@ export class WickQuoter {
   async cancelAll(mode: WickMode, signal: AbortSignal, options?: { repeatCooldownMs?: number }): Promise<{ attempted: number; failed: number }> {
     this.cancelAllEpoch++;
     this.lastBudgetStates.clear();
+    this.pendingTrimSlotKeys.clear();
     for (const s of this.slots.values()) {
       if (s.inFlight || s.order !== null) s.pendingCancel = true;
     }
@@ -1596,7 +1649,7 @@ export class WickQuoter {
       } finally {
         for (const { slot } of pairs) slot.inFlight = false;
       }
-    })());
+    })(), true);
   }
 
   private async cancelShadowBatchTasks(
@@ -1920,13 +1973,14 @@ export class WickQuoter {
             immediateCancels.push(slot);
           } else {
             slot.inFlight = false;
+            if (!slot.order && !slot.awaitingCancelTerminal) this.settleTrimSlot(slot.key);
           }
         }
         if (immediateCancels.length > 0) {
           await Promise.allSettled(immediateCancels.map(slot => this.cancelSlot(slot.key, 'live', signal, true)));
         }
       }
-    })());
+    })(), true);
   }
 
   private markPlacedOrderUnknown(slot: QuoteSlot, token: number, record: WickOrderRecord, errAt: number): void {
@@ -1994,7 +2048,7 @@ export class WickQuoter {
     const token = slot.opToken;
     slot.inFlight = true;
     slot.pendingCancel = false;
-    return this.trackOp(this.modifySlotInner(task, order, token, signal, startCancelEpoch));
+    return this.trackOp(this.modifySlotInner(task, order, token, signal, startCancelEpoch), true);
   }
 
   private async modifySlotInner(
@@ -2212,7 +2266,7 @@ export class WickQuoter {
         }
         if (skippedCancelPromise) await skippedCancelPromise;
       }
-    })());
+    })(), true);
   }
 
   private async handleModifyFailure(
@@ -2228,7 +2282,7 @@ export class WickQuoter {
       this.store.insertTelemetry({
         at: errAt, mode: 'live', kind: 'gtx_reject', symbol: slot.symbol,
         wsDelayMs: null, prepMs: null, roundTripMs: errAt - startedAt, expectedSlipBps: null, actualSlipBps: null,
-        note: `改单 GTX -5022 拒单 (${slot.side} T${slot.tier})`,
+        note: `改单 GTX -5022 拒单 (${slot.side})`,
       });
     }
     if (task.urgent) {
@@ -2266,9 +2320,13 @@ export class WickQuoter {
     return false;
   }
 
-  private trackOp<T>(promise: Promise<T>): Promise<T> {
+  private trackOp<T>(promise: Promise<T>, liveMutation = false): Promise<T> {
+    if (liveMutation) this.markLiveQuoteMutation();
     this.inFlightOps.add(promise);
-    const done = () => { this.inFlightOps.delete(promise); };
+    const done = () => {
+      if (liveMutation) this.markLiveQuoteMutation();
+      this.inFlightOps.delete(promise);
+    };
     promise.then(done, done);
     return promise;
   }
@@ -2312,7 +2370,7 @@ export class WickQuoter {
         roundTripMs: 0,
         expectedSlipBps: null,
         actualSlipBps: null,
-        note: `影子 GTX -5022 保护拒单 (${slot.side} T${slot.tier} @ ${price}, Aster ${astBook.bid}/${astBook.ask})`,
+        note: `影子 GTX -5022 保护拒单 (${slot.side} @ ${price}, Aster ${astBook.bid}/${astBook.ask})`,
       });
     }
     this.emitRecord({
@@ -2439,7 +2497,7 @@ export class WickQuoter {
     slot.cancelChecks = 0;
     const token = ++slot.opToken;
     const startCancelEpoch = this.cancelAllEpoch;
-    return this.trackOp(this.placeSlotInner(task, token, startCancelEpoch, mode, signal));
+    return this.trackOp(this.placeSlotInner(task, token, startCancelEpoch, mode, signal), mode === 'live');
   }
 
   private async placeSlotInner(
@@ -2584,6 +2642,7 @@ export class WickQuoter {
         await this.cancelSlot(slot.key, mode, signal, true);
       } else {
         slot.inFlight = false;
+        if (mode === 'live' && !slot.order && !slot.awaitingCancelTerminal) this.settleTrimSlot(slot.key);
       }
     }
   }
@@ -2611,7 +2670,7 @@ export class WickQuoter {
       slot.cancelUrgent = true;
     }
     // Track in-flight cancelSlot inside inFlightOps so cancelAll/drain waits for completion instead of aborting mid-flight (Round-3 P0-1)
-    return this.trackOp(this.cancelSlotInner(slot, order, token, mode, signal, urgent, reason));
+    return this.trackOp(this.cancelSlotInner(slot, order, token, mode, signal, urgent, reason), mode === 'live');
   }
 
   private async cancelSlotInner(

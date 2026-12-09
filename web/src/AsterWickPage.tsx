@@ -476,7 +476,7 @@ function OverviewTab({ state, telemetry, liveError, write, onChanged }: {
     {state.status === 'paused' && state.pauseReason ? (
       <Callout tone="warning"><strong>已暂停开新单</strong>：{state.pauseReason}{state.lossCooldownUntil ? `（预计 ${stamp(state.lossCooldownUntil)} 自动恢复）` : ''}</Callout>
     ) : null}
-    {state.marginGuarded ? (
+    {state.mode === 'live' && state.marginGuarded ? (
       <Callout tone="warning">
         Aster 可用保证金比例低于风控下限（{Math.round(state.config.minAsterFreeMarginRatio * 100)}%），已暂停新开挂单并按评分从低到高收缩挂单；高分币种挂单与在途持仓平仓不受影响。
       </Callout>
@@ -537,7 +537,7 @@ function OverviewTab({ state, telemetry, liveError, write, onChanged }: {
         value={formatUsd(state.balances.asterAvailableUsd, 0)}
         foot={
           state.marginBudget.active
-            ? `可用 ${state.balances.asterFreeRatio === null ? '—' : `${Math.round(state.balances.asterFreeRatio * 100)}%`}（底线 ${Math.round(state.config.minAsterFreeMarginRatio * 100)}%）· 预算 ${formatUsd(state.marginBudget.occupiedQuoteMarginUsd, 0)}/${formatUsd(state.marginBudget.enterBudgetUsd, 0)}${state.marginBudget.quoteMarginFactor === 2 ? ' · 2x系数' : ''}${state.marginBudget.degradedLeverageSymbols > 0 ? ` · 降档 ${state.marginBudget.degradedLeverageSymbols} 币` : ''} · BN ${formatUsd(state.balances.binanceAvailableUsd, 0)}`
+            ? `可用 ${state.balances.asterFreeRatio === null ? '—' : `${Math.round(state.balances.asterFreeRatio * 100)}%`}（底线 ${Math.round(state.config.minAsterFreeMarginRatio * 100)}%）· ${state.marginGuarded || state.marginBudget.balanceStale ? `留存上限 ${formatUsd(state.marginBudget.occupiedQuoteMarginUsd, 0)}/${formatUsd(state.marginBudget.retainBudgetUsd, 0)}${state.marginBudget.balanceStale ? ' · 余额过期' : ''}` : `预算 ${formatUsd(state.marginBudget.occupiedQuoteMarginUsd, 0)}/${formatUsd(state.marginBudget.enterBudgetUsd, 0)}`}${state.marginBudget.quoteMarginFactor === 2 ? ' · 2x系数' : ''}${state.marginBudget.degradedLeverageSymbols > 0 ? ` · 降档 ${state.marginBudget.degradedLeverageSymbols} 币` : ''} · BN ${formatUsd(state.balances.binanceAvailableUsd, 0)}`
             : `Aster 可用占比 ${state.balances.asterFreeRatio === null ? '—' : `${Math.round(state.balances.asterFreeRatio * 100)}%`} · 最低保留 ${Math.round(state.config.minAsterFreeMarginRatio * 100)}% · BN 可用 ${formatUsd(state.balances.binanceAvailableUsd, 0)}`
         }
         tone={state.marginGuarded || state.marginBudget.balanceStale ? 'down' : ''}
@@ -761,7 +761,7 @@ function UniverseTab({ state, onExpired }: { state: WickStateView; onExpired: ()
       <p className="panel-note">
         最近扫描：{stamp(data.scannedAt)} · 活动挂单共 {data.activeQuotes.length} 张 · 已自动避让 L205 冲突标的 {data.l205BlockedSymbols.length} 个
         {state.marginBudget.active
-          ? ` · 预算占用 ${formatUsd(state.marginBudget.occupiedQuoteMarginUsd, 0)} / ${formatUsd(state.marginBudget.enterBudgetUsd, 0)}${state.marginBudget.skippedSymbols > 0 ? ` · 预算已满 ${state.marginBudget.skippedSymbols} 币` : ''}${state.marginBudget.trimmedSymbols > 0 ? ` · 预算收缩 ${state.marginBudget.trimmedSymbols} 币` : ''}${state.marginBudget.degradedLeverageSymbols > 0 ? ` · 杠杆降档 ${state.marginBudget.degradedLeverageSymbols} 币` : ''}`
+          ? ` · ${state.marginGuarded || state.marginBudget.balanceStale ? `留存占用 ${formatUsd(state.marginBudget.occupiedQuoteMarginUsd, 0)} / ${formatUsd(state.marginBudget.retainBudgetUsd, 0)}${state.marginBudget.balanceStale ? '（余额过期）' : ''}` : `预算占用 ${formatUsd(state.marginBudget.occupiedQuoteMarginUsd, 0)} / ${formatUsd(state.marginBudget.enterBudgetUsd, 0)}`}${state.marginBudget.skippedSymbols > 0 ? ` · 预算已满 ${state.marginBudget.skippedSymbols} 币` : ''}${state.marginBudget.trimmedSymbols > 0 ? ` · 预算收缩 ${state.marginBudget.trimmedSymbols} 币` : ''}${state.marginBudget.degradedLeverageSymbols > 0 ? ` · 杠杆降档 ${state.marginBudget.degradedLeverageSymbols} 币` : ''}`
           : ''}
       </p>
       {filtered.length === 0 ? (
@@ -791,7 +791,7 @@ function UniverseTab({ state, onExpired }: { state: WickStateView; onExpired: ()
                   <td><strong>{u.symbol}</strong></td>
                   <td><Badge tone={u.tier === 'A' ? 'ok' : u.tier === 'B' ? 'info' : 'warn'}>{u.tier} 档</Badge></td>
                   <td className="aw-mono">
-                    {u.effectiveLeverage !== undefined ? (
+                    {u.effectiveLeverage != null ? (
                       <>
                         {u.effectiveLeverage}x
                         {u.leverageDegraded ? <> <Badge tone="warn">降档</Badge></> : null}

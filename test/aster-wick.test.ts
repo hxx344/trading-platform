@@ -6653,23 +6653,30 @@ test('保证金预算铺网、迟滞防抖动收缩、单/双边系数自校准�
     assert.ok(cancelCount > cancelsBeforeMom, 'marginGuarded 期间已保留的高分挂单仍须触发实时动量急撤');
 
     // Balance recovery at 31% (still < 32% hysteresis clear line) keeps marginGuarded=true; 33% clears it!
+    clock += 100;
     bal = { ...bal, availableBalance: '310', totalMarginBalance: '1000', receivedAt: clock };
     internal.applyAsterBalance(bal);
     assert.equal(engine.stateView().marginGuarded, true);
+    clock += 100;
     bal = { ...bal, availableBalance: '330', totalMarginBalance: '1000', receivedAt: clock };
     internal.applyAsterBalance(bal);
     assert.equal(engine.stateView().marginGuarded, false);
 
     // Auto-calibration: venue totalOpenOrderInitialMargin = 2x local single-sided -> factor switches 1 -> 2; then <= 1.2x -> 2 -> 1
     clock += 10_000;
+    bal = { ...bal, availableBalance: '950', totalMarginBalance: '1000', receivedAt: clock };
+    internal.applyAsterBalance(bal);
     feedAll();
-    await internal.stepOnce(sig); // re-quotes TOP1 ($150) + DEG2 ($300) = $450 single-sided
-    internal.applyAsterBalance({ ...bal, availableBalance: '800', totalOpenOrderInitialMargin: '900', receivedAt: clock });
+    await internal.stepOnce(sig); // re-quotes TOP1 ($150) + DEG2 ($300) = $450 single-sided (two-sided $900)
+    clock += 100;
+    internal.applyAsterBalance({ ...bal, availableBalance: '550', totalOpenOrderInitialMargin: '900', receivedAt: clock });
     assert.equal(engine.stateView().marginBudget.quoteMarginFactor, 2);
-    internal.applyAsterBalance({ ...bal, availableBalance: '800', totalOpenOrderInitialMargin: '450', receivedAt: clock });
+    clock += 100;
+    internal.applyAsterBalance({ ...bal, availableBalance: '550', totalOpenOrderInitialMargin: '450', receivedAt: clock });
     assert.equal(engine.stateView().marginBudget.quoteMarginFactor, 1);
 
     // Severe breach (< 0.5 * 0.30 = 15%) fails closed (retainBudget=0 -> cancels all)
+    clock += 100;
     internal.applyAsterBalance({ ...bal, availableBalance: '100', totalMarginBalance: '1000', receivedAt: clock });
     assert.equal(engine.stateView().marginBudget.retainBudgetUsd, 0);
     clock += 1_000;
@@ -6698,5 +6705,341 @@ test('保证金预算铺网、迟滞防抖动收缩、单/双边系数自校准�
     await engine.drain();
   } finally {
     cleanDir(engDir);
+  }
+});
+
+test('R3 首轮审查回归：余额过期冻结/熔断、allOpenOrders 异步收缩竞态、杠杆错误细分/停机中断、单边防误回退、未受控占用与不抢跑', async () => {
+  // A. Quoter P2-5: low-score small coin MUST NOT jump ahead when higher-score existing one-sided symbol fails totalLiveOccupiedMarginUsd
+  {
+    const dir = tempDir();
+    try {
+      let clock = 1_700_100_000_000;
+      let seq = 0;
+      const store = openWickStore(dir, () => clock);
+      const feed = new BinanceBookFeed({ now: () => clock, monoNow: () => clock });
+      const aster = makeFakeAsterApi({
+        placeLimit: async (_acct, req, opts) => {
+          opts.beforeSend();
+          seq++;
+          return {
+            clientOrderId: req.clientOrderId, orderId: `p25-${seq}`, symbol: req.symbol,
+            side: req.side, positionSide: 'BOTH', price: req.price, quantity: req.quantity,
+            filledQuantity: '0', averagePrice: null, status: 'new', updateTime: clock,
+          };
+        },
+        placeBatchLimit: undefined,
+      });
+      const quoter = new WickQuoter({
+        asterAccountId: '0x0000000000000000000000000000000000000015',
+        aster, feed, store, onFill: () => undefined, now: () => clock,
+      });
+      const mk = (symbol: string, tier: 'A' | 'C', score: number): UniverseSymbolEntry => ({
+        ...SAMPLE_UNIVERSE_ENTRY, symbol, baseAsset: symbol.slice(0, -4), tier, score,
+        rules: { ...SAMPLE_RULES, symbol, baseAsset: symbol.slice(0, -4) },
+      });
+      // Seed H1USDT with one existing smaller live order ($100 margin at 10x -> notional $1000), while tierA target is $1500 ($150 margin -> +$50 delta).
+      // Also seed an extra live symbol M2USDT ($100 margin) later in universe so totalLiveOccupied=200.
+      // enterBudget = 240: usedEnter for H1 is 150 <= 240, BUT totalLiveOccupied (200) + additional (50) = 250 > 240 -> H1 enterFits=false!
+      // Low-score C-tier L3USDT ($30 margin -> 200+30=230 <= 240) MUST NOT jump ahead of H1USDT!
+      const h1 = mk('H1USDT', 'A', 100);
+      const m2 = mk('M2USDT', 'A', 80);
+      const l3 = mk('L3USDT', 'C', 10);
+      for (const e of [h1, m2, l3]) feed.ingestPayload({ s: e.symbol, b: '0.9999', B: '1000', a: '1.0001', A: '1000', T: clock });
+      // Place initial $1000/side quotes on H1 and M2
+      const initCfg = normalizeWickConfig({ ...DEFAULT_WICK_CONFIG, tierA: { bps: 100, notionalUsd: 1000, maxSymbolSideUsd: 2000 } });
+      await quoter.reconcileAll({
+        universe: [h1, m2], universeScannedAt: clock, config: initCfg, mode: 'live',
+        canOpenNew: true, blockedSymbols: new Set(), signal: new AbortController().signal,
+      });
+      // Now raise tierA notional to $1500 ($150/coin) with enterBudget=$240 -> H1 needs +$50 (200+50=250>240) -> L3 ($30) MUST stay budget_skipped!
+      clock += 100;
+      await quoter.reconcileAll({
+        universe: [h1, m2, l3], universeScannedAt: clock, config: DEFAULT_WICK_CONFIG, mode: 'live',
+        canOpenNew: true, blockedSymbols: new Set(),
+        marginBudget: { enterBudgetUsd: 240, retainBudgetUsd: 300, allowNewPlaces: true, quoteMarginFactor: 1, effectiveLeverageOf: () => 10 },
+        signal: new AbortController().signal,
+      });
+      assert.equal(quoter.getSymbolBudgetState('L3USDT'), 'budget_skipped', '高分币总占用超预算未能补齐时，低分小币不得抢跑');
+      assert.ok(!quoter.listSlotSummaries().some(s => s.symbol === 'L3USDT'));
+      feed.stop();
+      store.close();
+    } finally { cleanDir(dir); }
+  }
+
+  // B. Engine: -2027, -1130 (lev vs non-lev), clamped reply.leverage, ensureLeverages stop/config-change safety,
+  //    allOpenOrders async trim race, one-sided quoteMarginFactor protection, otherMarginDragUsd, balance stale freeze/fail-closed
+  {
+    const dir = tempDir();
+    try {
+      let clock = 1_700_200_000_000;
+      const syms = ['TOP1USDT', 'CLMPUSDT', 'L2027USDT', 'L1130OKUSDT', 'L1130BADUSDT'];
+      const levCalls: string[] = [];
+      let allOpenCalls: string[] = [];
+      let balanceFetches = 0;
+      let balanceOutage = false;
+      let pauseAfterFirstLev = false;
+      const placed = new Map<string, LimitOrderReport>();
+      let seq = 0;
+      let bal: AsterAccountBalance = {
+        accountId: '0x0000000000000000000000000000000000000016',
+        canTrade: true,
+        availableBalance: '1000',
+        totalWalletBalance: '1000',
+        totalMarginBalance: '1000',
+        totalPositionInitialMargin: '0',
+        totalOpenOrderInitialMargin: '0',
+        receivedAt: clock,
+      };
+      let engineRef: WickEngine | null = null;
+      const asterApi = makeFakeAsterApi({
+        allLimitRules: async (): Promise<AsterContractSummary[]> => syms.map(symbol => ({
+          symbol, baseAsset: symbol.slice(0, -4), quoteAsset: 'USDT', status: 'TRADING',
+          contractType: 'PERPETUAL', underlyingType: 'COIN',
+          tickSize: '0.0001', minPrice: '0.0001', maxPrice: '100000',
+          quantityStep: '1', minQuantity: '1', maxQuantity: '1000000', minNotional: '5',
+          percentPriceUp: '1.15', percentPriceDown: '0.85', tradable: true, supportsGtx: true, supportsHidden: false,
+        })),
+        tickers24h: async (): Promise<AsterTicker24h[]> => syms.map((symbol, idx) => ({
+          symbol, lastPrice: '1.0000', quoteVolume: String(10_000_000 - idx * 500_000), count: 1000,
+        })),
+        premiumIndex: async (): Promise<AsterPremiumIndex[]> => syms.map(symbol => ({
+          symbol, markPrice: '1.0000', indexPrice: '1.0000', lastFundingRate: '0.0001', nextFundingTime: clock + 3_600_000,
+        })),
+        depth: async (symbol): Promise<AsterDepth> => ({
+          symbol, bids: [['0.9999', '50000']], asks: [['1.0001', '50000']], lastUpdateId: 1, venueTime: clock, receivedAt: clock,
+        }),
+        accountBalance: async () => {
+          balanceFetches++;
+          if (balanceOutage) throw new Error('simulated Aster balance outage');
+          return { ...bal, receivedAt: clock };
+        },
+        placeLimit: async (_acct, req, opts) => {
+          opts.beforeSend();
+          seq++;
+          const rep: LimitOrderReport = {
+            clientOrderId: req.clientOrderId, orderId: `r3b-${seq}`, symbol: req.symbol,
+            side: req.side, positionSide: 'BOTH', price: req.price, quantity: req.quantity,
+            filledQuantity: '0', averagePrice: null, status: 'new', updateTime: clock,
+          };
+          placed.set(req.clientOrderId, rep);
+          return rep;
+        },
+        placeBatchLimit: undefined,
+        cancelOrder: async (_acct, _sym, cid) => {
+          const cur = placed.get(cid);
+          return cur ? { ...cur, status: 'canceled', updateTime: clock } : { missing: true as const };
+        },
+        cancelAllOpenOrders: async (_acct, sym, opts) => {
+          opts.beforeSend();
+          allOpenCalls.push(sym);
+        },
+        setLeverage: async (_acct, symbol, lev) => {
+          levCalls.push(`${symbol}:${lev}`);
+          if (pauseAfterFirstLev && engineRef) {
+            (engineRef as unknown as { status: string }).status = 'paused';
+            return { symbol, leverage: lev };
+          }
+          if (symbol === 'CLMPUSDT') return { symbol, leverage: 4 }; // venue clamped below requested
+          if (symbol === 'L2027USDT' && lev > 5) {
+            throw new AsterOrderError('rejected', 'ASTER HTTP 400 错误码 -2027：Exceeded maximum allowable position at current leverage', -2027);
+          }
+          if (symbol === 'L1130OKUSDT' && lev > 8) {
+            throw new AsterOrderError('rejected', 'ASTER HTTP 400 错误码 -1130：Invalid leverage parameter', -1130);
+          }
+          if (symbol === 'L1130BADUSDT') {
+            throw new AsterOrderError('rejected', 'ASTER HTTP 400 错误码 -1130：Invalid parameter symbol', -1130);
+          }
+          return { symbol, leverage: lev };
+        },
+      });
+      const dummyWs = (): WsLike => ({ readyState: 1, addEventListener() {}, removeEventListener() {}, send() {}, close() {} });
+      const engine = new WickEngine({
+        dataDir: dir,
+        asterAccountName: 'aster-test',
+        asterAccountId: '0x0000000000000000000000000000000000000016',
+        binanceSource: 'dedicated',
+        binanceBinding: BINDING,
+        aster: asterApi,
+        binance: makeFakeBinanceConnector(),
+        l205Check: async () => ({ blocked: new Map() }),
+        wsFactory: dummyWs,
+        asterWsFactory: dummyWs,
+        now: () => clock,
+        log: () => undefined,
+        allowAutoResume: false,
+        fetchImpl: (async (input) => {
+          const url = String(input);
+          if (url.includes('exchangeInfo')) {
+            return new Response(JSON.stringify({
+              symbols: syms.map(symbol => ({
+                symbol, baseAsset: symbol.slice(0, -4), quoteAsset: 'USDT', marginAsset: 'USDT', status: 'TRADING',
+                contractType: 'PERPETUAL', underlyingType: 'COIN', underlyingSubType: [],
+                filters: [
+                  { filterType: 'PRICE_FILTER', tickSize: '0.0001' },
+                  { filterType: 'LOT_SIZE', stepSize: '1', minQty: '1', maxQty: '1000000' },
+                  { filterType: 'MARKET_LOT_SIZE', stepSize: '1', minQty: '1', maxQty: '1000000' },
+                  { filterType: 'MIN_NOTIONAL', notional: '5' },
+                ],
+              })),
+            }));
+          }
+          if (url.includes('ticker/24hr')) {
+            return new Response(JSON.stringify(syms.map((symbol, idx) => ({
+              symbol, lastPrice: '1.0000', quoteVolume: String(50_000_000 - idx * 5_000_000),
+            }))));
+          }
+          if (url.includes('premiumIndex')) {
+            return new Response(JSON.stringify(syms.map(symbol => ({
+              symbol, markPrice: '1.0000', lastFundingRate: '0.0001', nextFundingTime: clock + 3_600_000,
+            }))));
+          }
+          return new Response(JSON.stringify({ bids: [['0.9999', '50000']], asks: [['1.0001', '50000']] }));
+        }) as typeof fetch,
+      });
+      engineRef = engine;
+      const sig = new AbortController().signal;
+      await engine.initialize(sig);
+      const s0 = engine.stateView();
+      await engine.saveConfig({
+        requestId: 'req-r3b-cfg',
+        expectedRevision: s0.configRevision,
+        config: {
+          ...s0.config,
+          leverage: 10,
+          minAsterFreeMarginRatio: 0.30,
+          tierA: { bps: 60, notionalUsd: 1_500, maxSymbolSideUsd: 3_000 },
+        },
+      }, 'sess-r3b');
+      const internal = engine as unknown as {
+        status: string;
+        mode: string;
+        applyAsterBalance: (b: AsterAccountBalance, reqStartedAt?: number) => void;
+        refreshUniverse: (s: AbortSignal) => Promise<void>;
+        stepOnce: (s: AbortSignal) => Promise<void>;
+        ensureLeverages: (e: readonly UniverseSymbolEntry[], s: AbortSignal) => Promise<void>;
+      };
+      internal.status = 'running';
+      internal.mode = 'live';
+      engine.feed.start();
+      const feedAll = () => {
+        engine.feed.ingestPayload({ s: 'BTCUSDT', b: '60000', B: '10', a: '60001', A: '10', T: clock });
+        for (const s of syms) engine.feed.ingestPayload({ s, b: '0.9999', B: '1000', a: '1.0001', A: '1000', T: clock });
+      };
+      await internal.refreshUniverse(sig);
+
+      // 1. Verify -2027, -1130(lev vs non-lev), and venue-clamped reply.leverage
+      const uv = engine.universeView().active;
+      assert.equal(uv.find(u => u.symbol === 'TOP1USDT')?.effectiveLeverage, 10);
+      assert.equal(uv.find(u => u.symbol === 'CLMPUSDT')?.effectiveLeverage, 4);
+      assert.equal(uv.find(u => u.symbol === 'CLMPUSDT')?.leverageDegraded, true);
+      assert.equal(uv.find(u => u.symbol === 'L2027USDT')?.effectiveLeverage, 5);
+      assert.equal(uv.find(u => u.symbol === 'L1130OKUSDT')?.effectiveLeverage, 8);
+      assert.equal(uv.find(u => u.symbol === 'L1130BADUSDT')?.effectiveLeverage, undefined, '非杠杆语义的 -1130 不得触发降档');
+      assert.deepEqual(levCalls.filter(c => c.startsWith('L1130BADUSDT:')), ['L1130BADUSDT:10']);
+
+      // 2. Verify ensureLeverages stops immediately when status leaves 'running' mid-loop
+      const sBeforePauseLev = engine.stateView();
+      await engine.saveConfig({
+        requestId: 'req-r3b-lev2',
+        expectedRevision: sBeforePauseLev.configRevision,
+        config: { ...sBeforePauseLev.config, leverage: 12 },
+      }, 'sess-r3b');
+      levCalls.length = 0;
+      pauseAfterFirstLev = true;
+      await internal.ensureLeverages(uv, sig);
+      pauseAfterFirstLev = false;
+      assert.equal(levCalls.length, 1, '停机/暂停后 ensureLeverages 须立刻终止，不得继续对后续币种发 setLeverage');
+      assert.equal(engine.universeView().active.find(u => u.symbol === 'TOP1USDT')?.effectiveLeverage, undefined, '停机后不得写入过期杠杆缓存');
+
+      // Restore running at leverage=10 and confirm leverages
+      internal.status = 'running';
+      const sRestore = engine.stateView();
+      await engine.saveConfig({
+        requestId: 'req-r3b-lev10',
+        expectedRevision: sRestore.configRevision,
+        config: { ...sRestore.config, leverage: 10 },
+      }, 'sess-r3b');
+      await internal.ensureLeverages(uv.slice(0, 2), sig); // TOP1 (10x -> $150), CLMP (4x -> $375)
+
+      // 3. otherMarginDragUsd: equity=$1000, avail=$850 with 0 local orders -> $150 unaccounted drag -> enterBudget = 660 - 150 = $510
+      // TOP1 ($150) fits, CLMP ($375 -> 150+375=525 > 510) skipped!
+      clock += 100;
+      bal = { ...bal, availableBalance: '850', totalMarginBalance: '1000', receivedAt: clock };
+      internal.applyAsterBalance(bal, clock);
+      assert.equal(engine.stateView().marginBudget.enterBudgetUsd, 510);
+      feedAll();
+      await internal.stepOnce(sig);
+      assert.deepEqual([...new Set(engine.quoter.listSlotSummaries().map(s => s.symbol))], ['TOP1USDT']);
+
+      // 4. Clean balance with avail=$1000 (0 drag) -> both TOP1 ($150) and CLMP ($375) = $525 <= $660 fit!
+      clock += 100;
+      bal = { ...bal, availableBalance: '850', totalMarginBalance: '1000', receivedAt: clock }; // 1000 - 150(TOP1) = 850 -> drag=0!
+      internal.applyAsterBalance(bal, clock);
+      assert.ok((engine.stateView().marginBudget.enterBudgetUsd ?? 0) >= 659.5);
+      feedAll();
+      await internal.stepOnce(sig);
+      assert.deepEqual([...new Set(engine.quoter.listSlotSummaries().map(s => s.symbol))].sort(), ['CLMPUSDT', 'TOP1USDT']);
+
+      // 5. allOpenOrders async trim + pre-terminal balance race:
+      // avail drops to $280 (<30%, deficit=$40) -> occupied=$525 -> snapRetainCap=$485 -> CLMP ($375) trimmed via allOpenOrders!
+      clock += 100;
+      const fetchesBeforeTrim = balanceFetches;
+      bal = { ...bal, availableBalance: '280', totalMarginBalance: '1000', receivedAt: clock };
+      internal.applyAsterBalance(bal, clock);
+      clock += 1_000;
+      feedAll();
+      await internal.stepOnce(sig);
+      assert.ok(allOpenCalls.includes('CLMPUSDT'), '双边无持仓标的应走 allOpenOrders 异步收缩');
+      assert.equal(balanceFetches, fetchesBeforeTrim, 'allOpenOrders 未收到终态前不得提前触发快速余额刷新');
+      // A balance response arriving while CLMP slots are still awaitingCancelTerminal MUST NOT double-ratchet snapRetainCapUsd!
+      clock += 500;
+      internal.applyAsterBalance({ ...bal, availableBalance: '280', totalMarginBalance: '1000', receivedAt: clock }, clock);
+      clock += 500;
+      feedAll();
+      await internal.stepOnce(sig);
+      assert.equal(allOpenCalls.includes('TOP1USDT'), false, 'allOpenOrders 异步未终结期间旧余额到达不得连锁误撤 TOP1USDT');
+      // Deliver WS CANCELED for both CLMP orders -> settles trim and triggers fast balance refresh!
+      clock += 500;
+      const clmpOrders = [...placed.values()].filter(o => o.symbol === 'CLMPUSDT');
+      for (const ord of clmpOrders) {
+        engine.quoter.handleOrderUpdate({ ...ord, status: 'canceled', updateTime: clock }, 'live', clock);
+      }
+      await new Promise(r => setTimeout(r, 20));
+      assert.ok(balanceFetches > fetchesBeforeTrim, '异步收缩挂单全部终结后应触发快速余额刷新');
+
+      // 6. One-sided quoteMarginFactor protection:
+      // Clear marginGuarded & switch factor to 2x with two-sided TOP1 ($150 single / $300 two-sided)
+      clock += 500;
+      bal = { ...bal, availableBalance: '850', totalMarginBalance: '1000', totalOpenOrderInitialMargin: '300', receivedAt: clock };
+      internal.applyAsterBalance(bal, clock);
+      assert.equal(engine.stateView().marginBudget.quoteMarginFactor, 2);
+      // Cancel TOP1 sell side so only buy side remains (one-sided: single=$150, two=$150)
+      clock += 500;
+      const top1Sell = [...placed.values()].find(o => o.symbol === 'TOP1USDT' && o.side === 'sell')!;
+      engine.quoter.handleOrderUpdate({ ...top1Sell, status: 'canceled', updateTime: clock }, 'live', clock);
+      clock += 500;
+      // Venue openOrderIM=$150 -> ratioIm=1.0 <= 1.2, BUT book is one-sided -> MUST NOT falsely revert 2 -> 1!
+      internal.applyAsterBalance({ ...bal, availableBalance: '850', totalOpenOrderInitialMargin: '150', receivedAt: clock }, clock);
+      assert.equal(engine.stateView().marginBudget.quoteMarginFactor, 2, '单边挂单期间不得把 2x 系数误回退为 1x');
+
+      // 7. BALANCE_STALE_FREEZE_MS (120s freeze new places while retaining) & BALANCE_STALE_FAILCLOSED_MS (300s cancel all)
+      balanceOutage = true;
+      clock += 130_000; // > 120s stale freeze, < 300s fail-closed
+      feedAll();
+      assert.equal(engine.stateView().marginBudget.balanceStale, true);
+      assert.equal(engine.stateView().marginBudget.enterBudgetUsd, 0);
+      assert.ok((engine.stateView().marginBudget.retainBudgetUsd ?? 0) > 0);
+      await internal.stepOnce(sig);
+      assert.ok(engine.quoter.listSlotSummaries().some(s => s.symbol === 'TOP1USDT'), '120s 余额过期冻结期应保留已有挂单、不新开');
+      assert.ok(!engine.quoter.listSlotSummaries().some(s => s.symbol === 'CLMPUSDT'), '120s 余额过期冻结期不得新开挂单');
+
+      clock += 180_000; // total 310s > 300s fail-closed
+      feedAll();
+      assert.equal(engine.stateView().marginBudget.retainBudgetUsd, 0);
+      await internal.stepOnce(sig);
+      assert.equal(engine.quoter.listSlotSummaries().filter(s => s.status !== 'canceling').length, 0, '300s 余额失联须 fail-closed 撤回全部挂单');
+
+      await engine.drain();
+    } finally { cleanDir(dir); }
   }
 });

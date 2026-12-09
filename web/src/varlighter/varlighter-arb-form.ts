@@ -67,8 +67,8 @@ export const ARB_NUMBER_FIELDS: readonly ArbNumberField[] = [
 ];
 
 export const ARB_OPEN_MODE_OPTIONS: readonly { value: ArbOpenMode; label: string }[] = [
-  { value: 'parallel_ioc', label: '双腿并发保护 IOC（单钱包 placeBatch）' },
-  { value: 'sequential', label: '顺序先发薄盘后对冲（宽哥 io→xyz 实盘）' },
+  { value: 'parallel_ioc', label: '双腿并发保护 IOC（单钱包 placeBatch，宽哥实盘）' },
+  { value: 'sequential', label: '顺序先发薄盘后对冲（io→xyz 顺序兜底）' },
 ];
 
 export const ARB_PROFILE_OPTIONS: readonly { value: ArbProfile; label: string }[] = [
@@ -248,7 +248,7 @@ export const KUANGE_LIVE_LIMIT_FLOOR = {
   slippageBps: 50,
 } as const;
 
-export const KUANGE_IO_XYZ_PRESET_NOTE = '1:1 对齐宽哥实盘：顺序开仓（io 先发 2 bps → xyz 宽滑点 IOC）、L2 穿档滚动、对冲静默 0 ms；不动总开关、配对、日亏上限与杠杆';
+export const KUANGE_IO_XYZ_PRESET_NOTE = '1:1 对齐宽哥实盘：双腿并发保护 IOC（同钱包 placeBatch，滑点 10–25 bps）、L2 穿档滚动、确认/静默 0 ms；不动总开关、配对、日亏上限与杠杆';
 
 export interface KuangeLiveLimitsTarget {
   perTradeUsd: number;
@@ -285,7 +285,7 @@ export interface KuangeAlignment {
 }
 
 export const KUANGE_ARB_BAND_BOUNDS = {
-  minEntryBps: 2,
+  minEntryBps: 5.5,
   maxEntryBps: 50,
   minExitBps: DEFAULT_ARB_CONFIG.minExitBps,
   maxExitBps: DEFAULT_ARB_CONFIG.maxExitBps,
@@ -318,7 +318,7 @@ export function applyKuangeIoXyzPreset(form: ArbConfigForm, tier: KuangeScaleTie
     ...form,
     profile: 'l2_band',
     inventoryMode: 'rolling',
-    openMode: 'sequential',
+    openMode: 'parallel_ioc',
     l2HedgeMode: 'wide_ioc',
     l2PreSendGuard: true,
     requireGrowthMode: true,
@@ -327,8 +327,8 @@ export function applyKuangeIoXyzPreset(form: ArbConfigForm, tier: KuangeScaleTie
     maxClipsPerPair: '8',
     clipCooldownSec: '1',
     clipStepBps: '0',
-    minIocSlippageBps: '25',
-    maxIocSlippageBps: '50',
+    minIocSlippageBps: '10',
+    maxIocSlippageBps: '25',
     minEntryBps: String(KUANGE_ARB_BAND_BOUNDS.minEntryBps),
     maxEntryBps: String(KUANGE_ARB_BAND_BOUNDS.maxEntryBps),
     minExitBps: String(KUANGE_ARB_BAND_BOUNDS.minExitBps),
@@ -365,16 +365,16 @@ export function inspectKuangeAlignment(
 
   if (profile !== 'l2_band') diffs.push({ scope: 'arb', label: '策略档位', current: profile, target: 'l2_band' });
   if (invMode !== 'rolling') diffs.push({ scope: 'arb', label: '库存模式', current: invMode, target: 'rolling' });
-  if (config.openMode !== 'sequential') diffs.push({ scope: 'arb', label: '开仓方式', current: '并发 IOC', target: '顺序对冲' });
-  if (hedgeMode !== 'wide_ioc') diffs.push({ scope: 'arb', label: '顺序对冲', current: hedgeMode, target: 'wide_ioc' });
+  if (config.openMode !== 'parallel_ioc') diffs.push({ scope: 'arb', label: '开仓方式', current: '顺序对冲', target: '并发 IOC' });
+  if (config.openMode === 'sequential' && hedgeMode !== 'wide_ioc') diffs.push({ scope: 'arb', label: '顺序对冲', current: hedgeMode, target: 'wide_ioc' });
   if (config.requireGrowthMode !== true) diffs.push({ scope: 'arb', label: '10× 费率拦截', current: '关', target: '开' });
   if (config.clipUsd !== spec.clipUsd) diffs.push({ scope: 'arb', label: '单笔上限', current: `$${config.clipUsd}`, target: `$${spec.clipUsd}` });
   if (config.maxPairNotionalUsd !== spec.maxPairNotionalUsd) diffs.push({ scope: 'arb', label: '单币总上限', current: `$${config.maxPairNotionalUsd}`, target: `$${spec.maxPairNotionalUsd}` });
   if (config.maxClipsPerPair !== 8) diffs.push({ scope: 'arb', label: '最大切片数', current: `${config.maxClipsPerPair} 笔`, target: '8 笔' });
   if (config.clipCooldownSec !== 1) diffs.push({ scope: 'arb', label: '下单冷却', current: `${config.clipCooldownSec} s`, target: '1 s' });
   if (config.clipStepBps !== 0) diffs.push({ scope: 'arb', label: '阶梯递进', current: `${config.clipStepBps} bps`, target: '0 bps' });
-  if (config.minIocSlippageBps !== 25 || config.maxIocSlippageBps !== 50) {
-    diffs.push({ scope: 'arb', label: '第二腿滑点区间', current: `${config.minIocSlippageBps}–${config.maxIocSlippageBps} bps`, target: '25–50 bps' });
+  if (config.minIocSlippageBps !== 10 || config.maxIocSlippageBps !== 25) {
+    diffs.push({ scope: 'arb', label: 'IOC 滑点区间', current: `${config.minIocSlippageBps}–${config.maxIocSlippageBps} bps`, target: '10–25 bps' });
   }
   const takeFrac = config.l2TakeFraction ?? DEFAULT_ARB_CONFIG.l2TakeFraction!;
   const minOrd = config.l2MinOrderUsd ?? DEFAULT_ARB_CONFIG.l2MinOrderUsd!;

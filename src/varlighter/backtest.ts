@@ -5,7 +5,7 @@ import { adaptivePointFromSnapshot, capArbHistory, type ArbHistoryPoint } from '
 import { computeInvAddBps } from './l2-arb.ts';
 import { REGIMES, bothLive, parsePairKey, spreadOf, upgradeKey, type AssetKind, type MarketSpec, type PairInfo, type Regime, type Sample, type VarPriceSource, type VenueId } from './model.ts';
 const ALL_REGIMES: Regime[] = [...REGIMES];
-import { BaselineTracker, LIVE_BASELINE_GAP_MS, targetRegimeStats } from './stats.ts';
+import { BaselineTracker, L2_BASELINE_WINDOW_HOURS, LIVE_BASELINE_GAP_MS, targetRegimeStats } from './stats.ts';
 import { DEFAULT_SYMBOL, ParamsError, closePosition, closeSpread, confirmOpen, decide, fundingEstimate, markToMarket, openEconomics, openBlocker, openPosition, readGlobalParams, readSymbolParams, type ClosedTrade, type Direction, type GlobalParams, type LegFees, type Position, type SymbolParams } from './strategy.ts';
 
 export interface BacktestSummary {
@@ -99,7 +99,7 @@ export function runBacktest(symbol: string, kind: AssetKind, samples: Iterable<S
   const historyWindow: Sample[] = [];
   let historyHead = 0;
   let historyDenseGaps = 0;
-  const statsWindowMs = Math.min(global.windowHours, 72) * 3_600_000;
+  const statsWindowMs = (adaptive?.profile === 'l2_band' ? L2_BASELINE_WINDOW_HOURS : Math.min(global.windowHours, 72)) * 3_600_000;
   const openClips: { pos: Position; exitBps: number; stopBps: number; maxHoldMinutes: number }[] = [];
   const telemetryRecords: ArbTelemetryPosition[] = [];
   let telemetryHead = 0;
@@ -129,7 +129,9 @@ export function runBacktest(symbol: string, kind: AssetKind, samples: Iterable<S
       else if (sample.decisionAt == null) unknownDecisionSamples++;
       const today = Math.floor(sample.t / 86_400_000);
       if (today !== day) { day = today; dayNet = 0; }
-      const baseline = tracker.value(sample.regime, sample.t);
+      const baseline = adaptive?.profile === 'l2_band'
+        ? tracker.valueForL2(sample.t)
+        : tracker.value(sample.regime, sample.t);
       if (baseline) evaluated++;
 
       if (adaptive && pair) {

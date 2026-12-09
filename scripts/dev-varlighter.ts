@@ -195,12 +195,16 @@ const now = Date.now();
     pairs: ['xyz:NVDA|entropy:NVDA'],
     profile: 'l2_band',
     inventoryMode: 'rolling',
+    openMode: 'parallel_ioc',
     l2HedgeMode: 'wide_ioc',
     clipUsd: 300,
     maxPairNotionalUsd: 2000,
     maxClipsPerPair: 8,
     clipCooldownSec: 1,
     clipStepBps: 0,
+    minIocSlippageBps: 10,
+    maxIocSlippageBps: 25,
+    minEntryBps: 5.5,
   }, now);
   store.setState(LIVE_SETTINGS_KEY, { ...DEFAULT_LIVE_SETTINGS, on: false, pairs: ['lighter:NVDA|entropy:NVDA', 'xyz:NVDA|entropy:NVDA'] }, now);
   // 详情页的实盘成交（第 18 节）：没有 Var 腿的配对按回测结果写成已结束的实盘持仓，带策略读数。

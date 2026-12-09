@@ -18,7 +18,7 @@ import { accountHashOf, effectiveEntropyKey, keyVenueOf, type EntropyKey, type L
 import { VENUE_NAMES, hyperliquidCoinOf, isHyperliquidVenue, parsePairKey, type LegInfo, type LiveVenue, type MarketSpec, type PairInfo, type Regime, type Sample } from './model.ts';
 import { cloidOf, scrub, type OrderConfirmSource, type OrderOutcome, type OrderSubmitTransport, type ResolveOutcome, type VenueTrader } from './orders.ts';
 import { floorTo, hedgeBound, limitPrice, orderPlan, type OrderPlan } from './plan.ts';
-import { quantizeBoundedPairQty, quantizePairQty } from './l2-arb.ts';
+import { inspectL2SourceLag, quantizeBoundedPairQty, quantizePairQty } from './l2-arb.ts';
 import { FIRST_LEG_MISSED_NOTE, createLiveSummary, summaryRowOf } from './live-summary.ts';
 import { pendingVenueOrder, recoverFromAccount, stepOf, validateOrderOutcome } from './live-recovery.ts';
 import { startCommittedOrders } from './live-send.ts';
@@ -135,7 +135,7 @@ export interface LiveStrategy {
   /** 开仓时执行的保证金倍率上限（仅 > 1 时写入，保持 1× 下策略字段与旧版一致）。 */ maxLeverage?: number;
   /** 自动配置的配对：开仓时的出场、止损与最长持有，之后推荐值变了也不动这笔仓。 */ rules?: { exitBps: number; stopBps: number; maxHoldMinutes: number };
   /** 自适应套利切片标记与上限策略（回滚时旧版本忽略）。 */ arb?: boolean; clipPolicy?: ArbClipPolicy;
-  /** L2 穿档轨道模式标记与顺序第二腿宽滑点（回滚时旧版本忽略）。 */ l2Band?: boolean; l2HedgeSlippageBps?: number;
+  /** L2 穿档轨道模式标记、保护 IOC 滑点与顺序第二腿宽滑点（回滚时旧版本忽略）。 */ l2Band?: boolean; l2IocSlippageBps?: number; l2HedgeSlippageBps?: number;
 }
 /** 第二腿的等待窗口（第 23 节）：第一次要发第二腿时建立，之后的重试都在它定下的限价与时限里。 */
 export interface HedgeWindow {
@@ -255,7 +255,7 @@ export interface LiveDeps {
   pairOf(key: string): PairInfo | undefined;
   strategyProblem?(pair: PairInfo, position: LivePosition, time: number, dailyNetUsd: number): string | null;
   /** 一条腿此刻的一档：at 是最近确认、changedAt 是最近变价的本机接收时刻（太旧时为 null）。 */
-  quote(leg: LegInfo): { bid: number; ask: number; at: number; changedAt: number; bidSz?: number | null; askSz?: number | null } | null;
+  quote(leg: LegInfo): { bid: number; ask: number; at: number; changedAt: number; bidSz?: number | null; askSz?: number | null; src?: number | null; deliveryLagMs?: number | null; streamLagMs?: number | null } | null;
   /** 可选：读取一条腿此刻的 L2 盘口深度快照（用于并发 IOC 动态缩量）。 */
   depth?(leg: LegInfo): DepthSnapshot | { pending: string } | null;
   takerFeeBps(leg: LegInfo): number;
@@ -749,6 +749,28 @@ export function createLiveTrader(deps: LiveDeps) {
     if (!(Number.isFinite(limit) && limit > 0) || (side === 'buy' ? price > limit : price < limit)) return `${VENUE_NAMES[info.venue]} 此刻的${side === 'buy' ? '卖一' : '买一'} ${+price.toFixed(6)} 已越过限价 ${+limit.toFixed(6)}`;
     return null;
   }
+  /** L2 穿档开仓与反向机会减仓/翻仓发包前源延迟与双腿偏斜门控：按帧到达延迟与短窗实时积压判定，绝不拦截平仓/强平救险路径（L084）。 */
+  function l2QuoteLagProblem(a: LegInfo, b: LegInfo): string | null {
+    const qA = deps.quote(a), qB = deps.quote(b);
+    if (!qA || !qB) return null;
+    const depthA = deps.depth?.(a), depthB = deps.depth?.(b);
+    const snapA = depthA && !('pending' in depthA) ? depthA : null;
+    const snapB = depthB && !('pending' in depthB) ? depthB : null;
+    return inspectL2SourceLag(
+      {
+        at: snapA?.at ?? qA.at,
+        src: snapA?.src ?? qA.src ?? null,
+        deliveryLagMs: snapA?.deliveryLagMs ?? qA.deliveryLagMs ?? null,
+        streamLagMs: qA.streamLagMs ?? null,
+      },
+      {
+        at: snapB?.at ?? qB.at,
+        src: snapB?.src ?? qB.src ?? null,
+        deliveryLagMs: snapB?.deliveryLagMs ?? qB.deliveryLagMs ?? null,
+        streamLagMs: qB.streamLagMs ?? null,
+      },
+    );
+  }
   type ParallelDepthCheck =
     | { kind: 'blocked'; reason: string }
     | { kind: 'sized'; verifiedBoth: boolean; notionalUsd: number; aAvailUsd: number | null; bAvailUsd: number | null; aBaseCap: number | null; bBaseCap: number | null; shrunk: boolean }
@@ -949,6 +971,28 @@ export function createLiveTrader(deps: LiveDeps) {
       position.waitSince = null;
     }, () => {
       revertCooldownUntil.set(position.id, now() + cooldownMs);
+      log(`varlighter: 实盘 ${position.symbol} ${why}，退回持有状态`);
+    });
+  }
+  const hasBalancedRemainingLegs = (position: LivePosition, a: LegInfo, b: LegInfo): boolean => {
+    const remA = remainingOf(position.a), remB = remainingOf(position.b);
+    const sA = stepOf(a), sB = stepOf(b);
+    if (remA < sA - 1e-12 || remB < sB - 1e-12) return false;
+    const coarseB = Math.max(sB, sA * position.ratio);
+    return Math.abs(remA * position.ratio - remB) <= coarseB * 1.05;
+  };
+  function abortL2RollingUnwindToOpen(position: LivePosition, why: string): void {
+    if (position.pending || position.pendingB) return;
+    saveCloseTransition(position, () => {
+      position.state = 'open';
+      position.closeReason = null;
+      delete position.closeSignalAt;
+      delete position.partialClose;
+      position.tries = 0;
+      position.retryAt = 0;
+      position.waitSince = null;
+    }, () => {
+      pairStaggerCloseAt.set(position.symbol, now());
       log(`varlighter: 实盘 ${position.symbol} ${why}，退回持有状态`);
     });
   }
@@ -1830,9 +1874,11 @@ export function createLiveTrader(deps: LiveDeps) {
     const usd = position.strategy?.notionalUsd ?? position.plan.qty * position.plan.limit;
     if (usd > settings.limits.perTradeUsd) return '单笔名义金额已超过当前限额';
     const { a, b } = pair, first = position.first ?? 'a';
+    const l2Band = isL2BandPosition(position);
     if (meta?.mode === 'cross_unwind') {
       return quoteProblem(a, position.a.side, position.plan.limit)
-        ?? quoteProblem(b, position.b.side, position.plan.bLimit);
+        ?? quoteProblem(b, position.b.side, position.plan.bLimit)
+        ?? (l2Band ? l2QuoteLagProblem(a, b) : null);
     }
     if (!settings.on || !settings.pairs.includes(position.symbol) || runtime.halt) return '开仓意图已过期，没有下单';
     const checkUsd = meta?.mode === 'cross_zero_flip'
@@ -1863,9 +1909,9 @@ export function createLiveTrader(deps: LiveDeps) {
       );
       if (depthProblem) return depthProblem;
     }
-    const l2Band = isL2BandPosition(position);
     return quoteProblem(a, position.a.side, position.plan.limit)
       ?? quoteProblem(b, position.b.side, position.plan.bLimit)
+      ?? (l2Band ? l2QuoteLagProblem(a, b) : null)
       ?? marketBrakeProblem(position.symbol, a, b, pair[first], first === 'a' ? b : a, position[first].side)
       ?? (position.strategy?.check && shouldCheckLiveSpread(l2Band, position.strategy.clipPolicy)
         ? liveSpreadProblem(a, b, position.ratio, position.direction, position.strategy)
@@ -2516,6 +2562,15 @@ export function createLiveTrader(deps: LiveDeps) {
         abortRevertToOpen(position, '保利限价连续未成交', REVERT_ABORT_COOLDOWN_MS);
         return;
       }
+      const l2RollingGuarded = isL2BandPosition(position)
+        && position.closeReason === 'rolling_unwind'
+        && !position.singleLeg
+        && remLegs.length === 2
+        && hasBalancedRemainingLegs(position, a, b);
+      if (l2RollingGuarded && position.tries >= 1) {
+        abortL2RollingUnwindToOpen(position, '滚动减仓保护限价未全部成交且双腿仍平衡，等待下次达轨');
+        return;
+      }
       const quotes = new Map<LegName, { bid: number; ask: number }>();
       for (const [name, info] of remLegs) {
         const quote = deps.quote(info);
@@ -2525,7 +2580,8 @@ export function createLiveTrader(deps: LiveDeps) {
       position.waitSince = null;
       const wide = Math.min(300, Math.max(50, settings.limits.slippageBps) * (1 + Math.floor(position.tries / 2)));
       // 顺序且未单腿的回归平仓在两腿都还没有平仓成交时仅按保利限价下单，净利不足或连试 2 次未成退回持有，不再用宽滑点强平；
-      // 并发 IOC、已发生单腿（v0.147.0）、止损、超时、手动、关闭保利或已有部分平仓成交的立即按 wide 滑点收尾。
+      // l2_band 单切片 rolling_unwind 首拍且双腿平衡时仅用策略保护 IOC 滑点，未成或等量部分成交退回持有，单边先成后立即切回 wide 收平另一腿；
+      // 并发 IOC 非 L2、已发生单腿（v0.147.0）、止损、超时、手动、Guardian 强平或失衡残腿立即按 wide 滑点收尾。
       const tight = revertGuarded;
       let slippage = wide;
       if (tight) {
@@ -2535,6 +2591,12 @@ export function createLiveTrader(deps: LiveDeps) {
           return;
         }
         slippage = Math.min(wide, room);
+      } else if (l2RollingGuarded) {
+        const l2ProtectiveSlip = Math.min(
+          settings.limits.slippageBps,
+          position.strategy?.l2IocSlippageBps ?? position.strategy?.l2HedgeSlippageBps ?? 25,
+        );
+        slippage = Math.min(wide, Math.max(REVERT_MIN_SLIPPAGE_BPS, l2ProtectiveSlip));
       } else if (position.closeReason === 'revert' && !position.singleLeg && !hasCloseFill(position) && isRevertGuardOn() && remLegs.length === 2) {
         const room = revertRoomBps(position, remLegs, quotes);
         if (!Number.isFinite(room) || room < 0) {
@@ -2578,6 +2640,16 @@ export function createLiveTrader(deps: LiveDeps) {
       if (escalated) {
         position.retryAt = 0;
         save(position);
+      } else if (stalledLeg && l2RollingGuarded && position.closeReason === 'rolling_unwind') {
+        if (hasBalancedRemainingLegs(position, a, b)) {
+          abortL2RollingUnwindToOpen(
+            position,
+            moved ? '滚动减仓部分成交且双腿平衡，剩余仓位等待下次达轨' : '滚动减仓保护限价未成交，等待下次达轨',
+          );
+        } else {
+          position.retryAt = 0;
+          save(position);
+        }
       } else if (stalledLeg && !(tight && moved)) {
         if (tight && position.closeReason === 'revert' && position.tries >= REVERT_TIGHT_TRIES && !hasCloseFill(position)) {
           abortRevertToOpen(position, '保利限价连续未成交', REVERT_ABORT_COOLDOWN_MS);
@@ -3273,7 +3345,8 @@ export function createLiveTrader(deps: LiveDeps) {
       // 样本可能有一腿是旧的：两腿此刻的可成交价都不能比预演的限价差，且实时双腿价差仍满足开仓门槛（L100）。
       if (plan && !reason) {
         reason = quoteProblem(pair.a, plan.legs[0].side, Number(plan.legs[0].limit))
-          ?? quoteProblem(pair.b, plan.legs[1].side, Number(plan.legs[1].limit));
+          ?? quoteProblem(pair.b, plan.legs[1].side, Number(plan.legs[1].limit))
+          ?? (l2Band ? l2QuoteLagProblem(pair.a, pair.b) : null);
       }
       if (plan && !reason && !isCrossUnwindMode()) {
         const checkLiveSpread = shouldCheckLiveSpread(l2Band, signal.clipPolicy);
@@ -3292,7 +3365,8 @@ export function createLiveTrader(deps: LiveDeps) {
               plan = rebuilt.plan;
               effectiveNotionalUsd = rebuilt.notionalUsd;
               reason = quoteProblem(pair.a, plan.legs[0].side, Number(plan.legs[0].limit))
-                ?? quoteProblem(pair.b, plan.legs[1].side, Number(plan.legs[1].limit));
+                ?? quoteProblem(pair.b, plan.legs[1].side, Number(plan.legs[1].limit))
+                ?? (l2Band ? l2QuoteLagProblem(pair.a, pair.b) : null);
             }
           } else {
             reason = openGuardErr;
@@ -3312,7 +3386,8 @@ export function createLiveTrader(deps: LiveDeps) {
           const rebuilt = buildPlanFromExact(signal.exactPlan, settings.limits.perTradeUsd, true);
           if ('error' in rebuilt) { skip(pair.key, rebuilt.error); return false; }
           const qErr = quoteProblem(pair.a, rebuilt.plan.legs[0].side, Number(rebuilt.plan.legs[0].limit))
-            ?? quoteProblem(pair.b, rebuilt.plan.legs[1].side, Number(rebuilt.plan.legs[1].limit));
+            ?? quoteProblem(pair.b, rebuilt.plan.legs[1].side, Number(rebuilt.plan.legs[1].limit))
+            ?? (l2Band ? l2QuoteLagProblem(pair.a, pair.b) : null);
           if (qErr) { skip(pair.key, qErr); return false; }
           activePlan = rebuilt.plan;
           activeNotionalUsd = rebuilt.notionalUsd;
@@ -3342,7 +3417,8 @@ export function createLiveTrader(deps: LiveDeps) {
         }
         let [legA, legB] = activePlan.legs;
         const lateQuote = quoteProblem(pair.a, legA.side, Number(legA.limit))
-          ?? quoteProblem(pair.b, legB.side, Number(legB.limit));
+          ?? quoteProblem(pair.b, legB.side, Number(legB.limit))
+          ?? (l2Band ? l2QuoteLagProblem(pair.a, pair.b) : null);
         if (lateQuote) { skip(pair.key, lateQuote); return; }
         if (!isCrossUnwindMode()) {
           const checkLateSpread = shouldCheckLiveSpread(l2Band, signal.clipPolicy);
@@ -3374,7 +3450,7 @@ export function createLiveTrader(deps: LiveDeps) {
             ...(signal.check && { check: signal.check }),
             ...(signal.clipPolicy?.isArb && { arb: true }),
             ...(signal.clipPolicy && { clipPolicy: signal.clipPolicy }),
-            ...(l2Band && { l2Band: true, ...(wideSeqIoc && { l2HedgeSlippageBps: wideSeqSlip }) }),
+            ...(l2Band && { l2Band: true, l2IocSlippageBps: iocSlip, ...(wideSeqIoc && { l2HedgeSlippageBps: wideSeqSlip }) }),
           },
         };
         if (parallel && !l2Band) parallelDepthTier.set(position, depthTier);

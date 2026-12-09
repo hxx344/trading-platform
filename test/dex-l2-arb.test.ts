@@ -14,11 +14,19 @@ import {
 } from '../src/varlighter/arb-adaptive.ts';
 import { adaptivePointFromSnapshot, minOrderFloorUsd } from '../src/varlighter/arb-history.ts';
 import { runBacktest } from '../src/varlighter/backtest.ts';
-import type { RegimeStats } from '../src/varlighter/stats.ts';
+import {
+  BaselineTracker, L2_BASELINE_WINDOW_HOURS, LIVE_BASELINE_GAP_MS, type RegimeStats,
+} from '../src/varlighter/stats.ts';
 import { createVarLighterEngine, SETTINGS_KEY } from '../src/varlighter/engine.ts';
 import { accountHashOf as entropyAccountHashOf } from '../src/varlighter/entropy-cost.ts';
-import { DEPTH_MAX_GAP_MS, HyperliquidStream, type SocketLike } from '../src/varlighter/feeds.ts';
-import { computeInvAddBps, directionInventorySign, isAddingInventoryDirection, planL2BandArb } from '../src/varlighter/l2-arb.ts';
+import {
+  DEPTH_MAX_GAP_MS, HL_LAG_GRACE_MS, HL_LAG_RECONNECT_COOLDOWN_MS, HL_LAG_SUSTAIN_MS,
+  HyperliquidHub, HyperliquidStream, type SocketLike,
+} from '../src/varlighter/feeds.ts';
+import {
+  MAX_L2_LAG_SKEW_MS, MAX_L2_SRC_LAG_MS, computeInvAddBps, directionInventorySign,
+  inspectL2SourceLag, isAddingInventoryDirection, planL2BandArb,
+} from '../src/varlighter/l2-arb.ts';
 import {
   DEFAULT_LIVE_EXEC,
   DEFAULT_LIVE_SETTINGS,
@@ -579,12 +587,21 @@ function setupL2EngineHarness(t: test.TestContext, opts: L2HarnessOptions = {}) 
   });
 
   let engine = boot();
-  const pushL2 = (xyzBids: [number, number][], xyzAsks: [number, number][], ioBids: [number, number][], ioAsks: [number, number][]) => {
+  const pushL2 = (
+    xyzBids: [number, number][],
+    xyzAsks: [number, number][],
+    ioBids: [number, number][],
+    ioAsks: [number, number][],
+    srcTimes?: { xyz?: number; io?: number },
+  ) => {
     curXyzPx = { bid: xyzBids[0]![0], ask: xyzAsks[0]![0] };
     curIoPx = { bid: ioBids[0]![0], ask: ioAsks[0]![0] };
     const mapLevels = (lvls: [number, number][]) => lvls.map(([px, sz]) => ({ px: String(px), sz: String(sz) }));
-    for (const [coin, bids, asks] of [['xyz:NVDA', xyzBids, xyzAsks], ['io:NVDA', ioBids, ioAsks]] as const) {
-      const payload = JSON.stringify({ channel: 'l2Book', data: { coin, time: clock, levels: [mapLevels(bids), mapLevels(asks)] } });
+    for (const [coin, bids, asks, src] of [
+      ['xyz:NVDA', xyzBids, xyzAsks, srcTimes?.xyz ?? clock],
+      ['io:NVDA', ioBids, ioAsks, srcTimes?.io ?? clock],
+    ] as const) {
+      const payload = JSON.stringify({ channel: 'l2Book', data: { coin, time: src, levels: [mapLevels(bids), mapLevels(asks)] } });
       for (const s of sockets) s.onmessage?.({ data: payload });
     }
   };
@@ -603,6 +620,8 @@ function setupL2EngineHarness(t: test.TestContext, opts: L2HarnessOptions = {}) 
     get clock() { return clock; },
     set clock(v: number) { clock = v; },
     set fillScript(fn: typeof fillScript) { fillScript = fn; },
+    keys,
+    sockets,
     orderLog,
     sentWs,
     pushL2,
@@ -1524,4 +1543,404 @@ test('§72：l2_band 纯双轨三类解冻护栏（live.on=false、兄弟 stuck�
     assert.equal(typeof prep, 'function', `liveSpreadProblem 在 a_cheap 非零大基线边界必须与 planL2BandArb 严格等价（实际返回：${typeof prep === 'string' ? prep : 'ok'}）`);
     store.close();
   }
+});
+
+test('第 76 节支柱 1：HyperliquidHub 单连接复用 io/xyz、postId 隔离、单侧 close 不断兄弟流、时钟偏置校准、静默 10s 零误杀与慢流重连', () => {
+  let clock = T0;
+  class HubFakeSocket implements SocketLike {
+    readyState = 0;
+    sent: Record<string, unknown>[] = [];
+    onopen: ((event: unknown) => void) | null = null;
+    onmessage: ((event: { data: unknown }) => void) | null = null;
+    onclose: ((event: unknown) => void) | null = null;
+    onerror: ((event: unknown) => void) | null = null;
+    send(data: string) { this.sent.push(JSON.parse(data) as Record<string, unknown>); }
+    close() { this.readyState = 3; }
+    open() { this.readyState = 1; this.onopen?.(undefined); }
+    push(msg: unknown) { this.onmessage?.({ data: JSON.stringify(msg) }); }
+  }
+  const sockets: HubFakeSocket[] = [];
+  const logs: string[] = [];
+  const hub = new HyperliquidHub({
+    connect: () => { const s = new HubFakeSocket(); sockets.push(s); return s; },
+    now: () => clock,
+    log: line => logs.push(line),
+  });
+  const ioStream = new HyperliquidStream({ venue: 'entropy', hub, connect: () => { throw new Error('must use hub'); }, now: () => clock, fastDepth: true });
+  const xyzStream = new HyperliquidStream({ venue: 'xyz', hub, connect: () => { throw new Error('must use hub'); }, now: () => clock, fastDepth: true });
+  try {
+    ioStream.setMarkets(new Map([[0, 'io:NVDA']]));
+    ioStream.setDepthMarkets(new Map([[0, 'io:NVDA']]));
+    xyzStream.setMarkets(new Map([[0, 'xyz:NVDA']]));
+    xyzStream.setDepthMarkets(new Map([[0, 'xyz:NVDA']]));
+    ioStream.start();
+    xyzStream.start();
+    assert.equal(sockets.length, 1, 'entropy 与 xyz 必须共享同一条物理 WebSocket');
+    sockets[0]!.open();
+    const subCoins = sockets[0]!.sent
+      .filter(m => m.method === 'subscribe')
+      .map(m => `${(m.subscription as { type: string; coin: string }).type}:${(m.subscription as { coin: string }).coin}`);
+    assert.ok(subCoins.includes('l2Book:io:NVDA') && subCoins.includes('l2Book:xyz:NVDA'));
+
+    // postId 映射隔离：两个流各自发 l2Book post 确认，wireId 1 / 2 准确路由回对应流
+    sockets[0]!.sent.length = 0;
+    ioStream.tick();
+    xyzStream.tick();
+    const posts = sockets[0]!.sent.filter(m => m.method === 'post');
+    assert.equal(posts.length, 2);
+    assert.notEqual(posts[0]!.id, posts[1]!.id);
+    const ioPost = posts.find(p => ((p.request as { payload: { coin: string } }).payload.coin) === 'io:NVDA')!;
+    const xyzPost = posts.find(p => ((p.request as { payload: { coin: string } }).payload.coin) === 'xyz:NVDA')!;
+    sockets[0]!.push({ channel: 'post', data: { id: xyzPost.id, response: { type: 'info', payload: { type: 'l2Book', data: { coin: 'xyz:NVDA', time: clock - 4_015, levels: [[{ px: '180.1', sz: '2' }], [{ px: '180.2', sz: '2' }]] } } } } });
+    assert.equal(xyzStream.topAt(0, clock)?.bid, 180.1);
+    assert.equal(ioStream.topAt(0, clock), null, 'xyz post 应答不得串入 io 流');
+    sockets[0]!.push({ channel: 'post', data: { id: ioPost.id, response: { type: 'info', payload: { type: 'l2Book', data: { coin: 'io:NVDA', time: clock - 4_015, levels: [[{ px: '179.9', sz: '2' }], [{ px: '180.0', sz: '2' }]] } } } } });
+    assert.equal(ioStream.topAt(0, clock)?.bid, 179.9);
+
+    // 本机时钟快 +4,000 ms：低 RTT subscriptionResponse 校准后，正常新鲜帧 deliveryLagMs 不被误判为 4s 滞后
+    clock += 20;
+    sockets[0]!.push({ channel: 'subscriptionResponse', data: {} });
+    clock += 10;
+    const fastHostServerTime = clock - 4_020; // 真实网络延迟仅 ~20ms，本机快 4,000ms
+    sockets[0]!.push({
+      channel: 'l2Book',
+      data: { coin: 'io:NVDA', time: fastHostServerTime, levels: [[{ px: '179.95', sz: '5' }], [{ px: '180.00', sz: '5' }]] },
+    });
+    sockets[0]!.push({
+      channel: 'l2Book',
+      data: { coin: 'xyz:NVDA', time: fastHostServerTime, levels: [[{ px: '180.18', sz: '5' }], [{ px: '180.22', sz: '5' }]] },
+    });
+    const ioSnap = ioStream.depth(0)!;
+    const xyzSnap = xyzStream.depth(0)!;
+    assert.ok((ioSnap.deliveryLagMs ?? 9999) <= 100, `快钟校准后 deliveryLagMs 应 <= 100ms，got ${ioSnap.deliveryLagMs}`);
+
+    // 静默但健康的盘口 10s 未变价：now - src 虽已 14s，但收帧时刻 deliveryLagMs 低且当前流无积压，0 误杀
+    const pair = makePair(1, 2, 2);
+    const quietNow = clock + 10_000;
+    const quietXyzBook = { ...xyzSnap, bids: xyzSnap.bids!, asks: xyzSnap.asks!, streamLagMs: xyzStream.recentSourceLagMs(quietNow) };
+    const quietIoBook = { ...ioSnap, bids: ioSnap.bids!, asks: ioSnap.asks!, streamLagMs: ioStream.recentSourceLagMs(quietNow) };
+    assert.equal(
+      inspectL2SourceLag(quietXyzBook, quietIoBook),
+      null,
+      '10 秒无变价的静默健康盘口绝不能按 now - src 误杀',
+    );
+    const quietPlan = planL2BandArb({
+      pair, direction: 'a_rich',
+      aBook: quietXyzBook,
+      bBook: quietIoBook,
+      aFeeBps: 0.9, bFeeBps: 0.2, midlineBps: 0, bandBps: 3, invAddBps: 0,
+      takeFraction: 0.5, minOrderUsd: 10, maxOrderUsd: 300, now: quietNow, maxBookAgeMs: 30_000,
+    });
+    assert.equal(quietPlan.ok, true);
+
+    // 单腿到达滞后 > 1,500ms 或双腿到达偏斜 > 800ms：fail-closed 拦截
+    const lagFail = planL2BandArb({
+      pair, direction: 'a_rich',
+      aBook: { bids: [[180.18, 5]], asks: [[180.22, 5]], at: quietNow, deliveryLagMs: MAX_L2_SRC_LAG_MS + 120 },
+      bBook: { bids: [[179.95, 5]], asks: [[180.00, 5]], at: quietNow, deliveryLagMs: 40 },
+      aFeeBps: 0.9, bFeeBps: 0.2, midlineBps: 0, bandBps: 3, invAddBps: 0,
+      takeFraction: 0.5, minOrderUsd: 10, maxOrderUsd: 300, now: quietNow, maxBookAgeMs: 30_000,
+    });
+    assert.equal(lagFail.ok, false);
+    if (!lagFail.ok) assert.match(lagFail.reason, /到达延迟过高/);
+
+    const skewFail = planL2BandArb({
+      pair, direction: 'a_rich',
+      aBook: { bids: [[180.18, 5]], asks: [[180.22, 5]], at: quietNow, deliveryLagMs: 1_100 },
+      bBook: { bids: [[179.95, 5]], asks: [[180.00, 5]], at: quietNow, deliveryLagMs: 1_100 - MAX_L2_LAG_SKEW_MS - 100 },
+      aFeeBps: 0.9, bFeeBps: 0.2, midlineBps: 0, bandBps: 3, invAddBps: 0,
+      takeFraction: 0.5, minOrderUsd: 10, maxOrderUsd: 300, now: quietNow, maxBookAgeMs: 30_000,
+    });
+    assert.equal(skewFail.ok, false);
+    if (!skewFail.ok) assert.match(skewFail.reason, /到达偏斜过大/);
+
+    // 单侧 close() 只退订 xyz:*，不断开共享物理连接，ioStream 持续可用
+    sockets[0]!.sent.length = 0;
+    xyzStream.close();
+    assert.equal(sockets[0]!.readyState, 1, '关闭单侧流不得断开仍在使用的共享 WS');
+    assert.ok(sockets[0]!.sent.some(m => m.method === 'unsubscribe' && (m.subscription as { coin: string }).coin === 'xyz:NVDA'));
+
+    // 越过建连宽限期后，持续 >= 3 帧且跨度 >= 3s 的高延迟（>= 2,500ms）主动断开慢流并在冷却期内防抖
+    clock = T0 + HL_LAG_GRACE_MS + 2_000;
+    for (const stepMs of [0, 1_600, HL_LAG_SUSTAIN_MS + 200]) {
+      clock = T0 + HL_LAG_GRACE_MS + 2_000 + stepMs;
+      sockets[0]!.push({
+        channel: 'bbo',
+        data: { coin: 'io:NVDA', time: clock - 4_000 - 3_200, bbo: [{ px: '179.94', sz: '5' }, { px: '180.01', sz: '5' }] },
+      });
+    }
+    assert.equal(sockets[0]!.readyState, 3, '持续高延迟慢流应主动断开重连');
+    assert.ok(logs.some(line => line.includes('延迟持续过高')));
+
+    // 手动触发重连并验证 30s 冷却期内不重复重连
+    ioStream.start();
+    assert.equal(sockets.length, 2);
+    sockets[1]!.open();
+    const base2 = clock + HL_LAG_GRACE_MS + 1_000;
+    assert.ok(base2 - (T0 + HL_LAG_GRACE_MS + 2_000 + HL_LAG_SUSTAIN_MS + 200) < HL_LAG_RECONNECT_COOLDOWN_MS);
+    for (const stepMs of [0, 1_600, HL_LAG_SUSTAIN_MS + 200]) {
+      clock = base2 + stepMs;
+      sockets[1]!.push({
+        channel: 'bbo',
+        data: { coin: 'io:NVDA', time: clock - 3_500, bbo: [{ px: '179.93', sz: '5' }, { px: '180.02', sz: '5' }] },
+      });
+    }
+    assert.equal(sockets[1]!.readyState, 1, '30s 重连冷却期内不重复断开');
+  } finally {
+    xyzStream.close();
+    ioStream.close();
+    hub.close();
+  }
+});
+
+test('第 76 节支柱 2：显式重复 keys.xyz 仍归一 placeBatch、发包前 src 延迟硬拦截（紧急平仓豁免）与单切片 rolling_unwind 保护回退', async t => {
+  const h = setupL2EngineHarness(t, { openMode: 'parallel_ioc', clipCooldownSec: 5 });
+  t.after(() => h.close());
+  // 显式写入与 entropy 同一钱包/Agent 的 keys.xyz，验证 startCommittedOrders 按有效签名身份归一为单次 placeBatch
+  h.keys.set('xyz', { address: MAIN_ADDR, privateKey: AGENT_PK });
+
+  await h.engine.refreshCatalog(new AbortController().signal, 'xyz');
+  await h.engine.refreshCatalog(new AbortController().signal, 'entropy');
+  h.engine.startStreams();
+  await new Promise(resolve => setImmediate(resolve));
+  await h.engine.refreshAccounts(() => new AbortController().signal);
+  assert.equal(h.sockets.length, 1, '引擎中 entropy 与 xyz 共用 1 条物理公共行情连接');
+
+  // 即使关闭 l2PreSendGuard，超过 1,500ms 的交易所 src 滞后仍必须硬拦截新开仓
+  await h.engine.views.arbConfig({
+    ...h.engine.views.arb().config,
+    l2PreSendGuard: false,
+    minIocSlippageBps: 10,
+    maxIocSlippageBps: 12,
+  });
+  h.clock += 2_000;
+  // 先送一帧低延迟建立 0 偏置基准，再送一帧滞后 2,000ms 的盘口
+  h.pushL2([[180.00, 5]], [[180.05, 5]], [[179.98, 5]], [[180.02, 5]]);
+  h.clock += 2_200;
+  h.pushL2(
+    [[180.22, 2.0]],
+    [[180.30, 5.0]],
+    [[179.90, 5.0]],
+    [[180.00, 2.0]],
+    { xyz: h.clock - 2_000, io: h.clock - 40 },
+  );
+  await h.engine.live()!.idle();
+  assert.equal(h.engine.live()!.active().length, 0, '单腿 src 延迟 > 1500ms 时严禁开仓');
+  assert.equal(h.orderLog.length, 0);
+
+  // 恢复新鲜同步盘口：显式重复 keys.xyz 下双腿开仓仍走单次 placeBatch
+  h.clock += 500;
+  h.pushL2(
+    [[180.20, 2.0], [180.00, 5.0]],
+    [[180.30, 5.0]],
+    [[179.90, 5.0]],
+    [[180.00, 2.0], [180.10, 5.0]],
+  );
+  await h.engine.live()!.idle();
+  assert.equal(h.engine.live()!.active().length, 1);
+  assert.equal(h.orderLog.length, 2);
+  assert.ok(h.orderLog.every(o => o.batch), '显式配置同一钱包 keys.xyz 时仍必须走 placeBatch');
+
+  // 1) 单切片 rolling_unwind 首拍使用保护 l2IocSlippageBps（<=12 bps，而非 60 bps 强平上限）；双腿均未成交时退回 open 不强平
+  h.fillScript = ({ reduceOnly }) => (reduceOnly ? { filledQty: 0, note: 'missed' } : { filledQty: 1, avgPrice: 180, note: 'ok' });
+  h.clock += 6_000;
+  h.pushL2(
+    [[179.50, 5.0]],
+    [[179.80, 0.8], [180.05, 5.0]],
+    [[180.00, 0.8], [179.85, 5.0]],
+    [[180.10, 5.0]],
+  );
+  await h.engine.live()!.idle();
+  const attemptedUnwind = h.orderLog.slice(-2);
+  assert.equal(attemptedUnwind.length, 2);
+  assert.ok(attemptedUnwind.every(o => o.batch && o.reduceOnly), '单切片 rolling_unwind 同样合并为 placeBatch');
+  // 买回 xyz (ask 179.80)：12 bps 保护限价约 <= 180.05，绝不会放大到 60 bps (~180.88)
+  const buyBackXyz = attemptedUnwind.find(o => o.venue === 'xyz')!;
+  assert.ok(buyBackXyz.limit < 180.20, `rolling_unwind 首拍限价须受 l2IocSlippageBps 保护，实际 limit=${buyBackXyz.limit}`);
+  assert.equal(h.engine.live()!.active()[0]?.state, 'open', '双腿 0 成交后立即退回 open 等待下一轮反向盘口，禁止升级 50-300 bps 强平');
+  assert.equal(h.engine.live()!.active()[0]?.closeReason, null);
+
+  // 2) 先正常部分减仓 0.4（exitQty=0.4，残余 0.6/0.6 平衡），下一轮再遇双腿 0 成交时仍受保护并安全退回 open（修复 hasCloseFill 盲区）
+  h.fillScript = null;
+  h.clock += 6_000;
+  h.pushL2(
+    [[179.50, 5.0]],
+    [[179.80, 0.8], [180.05, 5.0]],
+    [[180.00, 0.8], [179.85, 5.0]],
+    [[180.10, 5.0]],
+  );
+  await h.engine.live()!.idle();
+  assert.equal(h.engine.live()!.active()[0]?.a.exitQty, 0.4);
+  assert.equal(h.engine.live()!.active()[0]?.state, 'open');
+
+  h.fillScript = ({ reduceOnly }) => (reduceOnly ? { filledQty: 0, note: 'missed_round2' } : { filledQty: 1, avgPrice: 180, note: 'ok' });
+  h.clock += 6_000;
+  h.pushL2(
+    [[179.50, 5.0]],
+    [[179.79, 0.8], [180.05, 5.0]],
+    [[180.00, 0.8], [179.85, 5.0]],
+    [[180.10, 5.0]],
+  );
+  await h.engine.live()!.idle();
+  assert.equal(h.engine.live()!.active()[0]?.state, 'open', '已有历史 exitQty 的平衡残仓在 0 成交后同样必须退回 open');
+  assert.equal(h.engine.live()!.active()[0]?.a.exitQty, 0.4);
+
+  // 3) 若单边成交另一腿未成（失衡），不退回 open，立即宽滑点补齐剩余单腿；且即使补单期间盘口带高 src 滞后也不拦截平仓（L084）
+  let firstUnwindLeg = true;
+  h.fillScript = ({ venue, qty, reduceOnly }) => {
+    if (!reduceOnly) return { filledQty: qty, avgPrice: 180, note: 'ok' };
+    if (firstUnwindLeg && venue === 'entropy') {
+      firstUnwindLeg = false;
+      // 模拟单腿失衡后盘口推送出现 >1500ms 源延迟：紧急补平剩余单腿绝不能被 src 延迟门禁阻断
+      h.pushL2(
+        [[179.50, 5.0]],
+        [[179.78, 1.2], [180.05, 5.0]],
+        [[180.00, 1.2], [179.85, 5.0]],
+        [[180.10, 5.0]],
+        { xyz: h.clock - 2_200, io: h.clock - 2_200 },
+      );
+      return { filledQty: 0, note: 'one_side_miss' };
+    }
+    return { filledQty: qty, avgPrice: 179.9, note: 'filled' };
+  };
+  h.clock += 6_000;
+  h.pushL2([[179.98, 1.2]], [[180.02, 1.2]], [[179.98, 1.2]], [[180.02, 1.2]]);
+  h.pushL2(
+    [[179.50, 5.0]],
+    [[179.78, 1.2], [180.05, 5.0]],
+    [[180.00, 1.2], [179.85, 5.0]],
+    [[180.10, 5.0]],
+  );
+  await h.engine.live()!.idle();
+  assert.equal(h.engine.live()!.active().length, 0, '单腿成交失衡后立即补平剩余腿，不留裸露敞口');
+});
+
+test('第 76 节支柱 3：72h/12h 半衰期 valueForL2 抗短时脉冲与跨美股时段跳变、滑点缓冲收敛及纯减仓免 telemetryAdjBps 惩罚', async t => {
+  // 1) BaselineTracker.valueForL2：满 minSamples 即平滑输出；72h 0bps 历史 + 跨美股开盘 90m +12bps 偏离不跟漂、不跳变
+  const tracker = new BaselineTracker('equity', 24 * 3_600_000, 120, LIVE_BASELINE_GAP_MS);
+  const rthOpen = Date.parse('2026-12-07T14:30:00Z'); // 周一 09:30 NY（overnight -> rth 切换边界）
+  const start72h = rthOpen - L2_BASELINE_WINDOW_HOURS * 3_600_000;
+  let warmCount = 0;
+  for (let ts = start72h; ts < rthOpen - 60 * 60_000; ts += 60_000) {
+    const reg: Sample['regime'] = (ts % 86_400_000) >= 14.5 * 3_600_000 && (ts % 86_400_000) < 21 * 3_600_000 ? 'rth' : 'overnight';
+    tracker.push(sampleAt(ts, 180.00, 180.00, reg));
+    warmCount++;
+    if (warmCount === 125) {
+      assert.notEqual(tracker.valueForL2(ts), null, '满 minSamples 即可平滑输出 valueForL2，无需空等 72h');
+    }
+  }
+  // RTH 开盘前 60m + 开盘后 30m 持续 +12 bps 单边偏离（180.216 vs 180.00）
+  for (let ts = rthOpen - 60 * 60_000; ts <= rthOpen + 30 * 60_000; ts += 60_000) {
+    const reg: Sample['regime'] = ts >= rthOpen ? 'rth' : 'overnight';
+    tracker.push(sampleAt(ts, 180.216, 180.00, reg));
+  }
+  const beforeSwitchL2 = tracker.valueForL2(rthOpen - 60_000)!;
+  const afterSwitchL2 = tracker.valueForL2(rthOpen + 30 * 60_000)!;
+  assert.equal(afterSwitchL2.regime, 'all');
+  assert.equal(afterSwitchL2.fallback, false);
+  assert.ok(Math.abs(afterSwitchL2.median) < 1.5, `72h/12h 半衰期中轴在 90 分钟 +12bps 偏离下漂移须 < 1.5 bps，实际 ${afterSwitchL2.median}`);
+  assert.ok(Math.abs(afterSwitchL2.median - beforeSwitchL2.median) < 0.8, '跨 overnight -> rth 时段边界不得发生中轴跳变');
+
+  // 2) computeAdaptiveParams：l2_band + parallel_ioc 滑点缓冲收敛、双手动轨 telemetryAdjBps=0、自动轨纯减仓免惩罚且不跌破成本底线
+  const pair = makePair(1, 2, 2);
+  const statsRow: RegimeStats = {
+    regime: 'all', samples: 600, median: 0, mean: 0, sigma: 2.0, std: 2.0,
+    p05: -5, p25: -1.5, p75: 1.5, p95: 5.5,
+    costMedian: 1.0, halfLifeMin: 20, crossingsPerDay: 12,
+    opportunityShare: 0.2, deviation75: 2.5, deviation90: 4.5, deviation95: 5.5,
+  };
+  const lossTelemetry = {
+    ...EMPTY_ARB_TELEMETRY,
+    trades: 6,
+    sentCount: 6,
+    filledCount: 6,
+    fillRate: 1,
+    singleLegCount: 0,
+    singleLegRate: 0,
+    ewmaNetBps: -3.0, // 触发 +3.0 bps 净利惩罚
+    ewmaSlippageBps: 1.0,
+  };
+  const snapAuto = computeAdaptiveParams({
+    config: { ...DEFAULT_ARB_CONFIG, profile: 'l2_band', inventoryMode: 'rolling', openMode: 'parallel_ioc', minIocSlippageBps: 10, maxIocSlippageBps: 25, minEntryBps: 5.5 },
+    pair, regime: 'rth', stats: statsRow, allStats: statsRow, minSamples: 120,
+    fees: { aFeeBps: 0.9, bFeeBps: 0.9 }, globalCosts: { slippageBps: 1, minNetBps: 1 },
+    liveLimitsSlippageBps: 50, livePerTradeUsd: 300, funding: { aHourly: 0, bHourly: 0 },
+    latestSample: sampleAt(T0, 180, 180), telemetry: lossTelemetry, previous: null, now: T0,
+  });
+  const snapStd = computeAdaptiveParams({
+    config: { ...DEFAULT_ARB_CONFIG, profile: 'standard', inventoryMode: 'discrete', openMode: 'parallel_ioc', minIocSlippageBps: 10, maxIocSlippageBps: 45, minEntryBps: 5.5 },
+    pair, regime: 'rth', stats: statsRow, allStats: statsRow, minSamples: 120,
+    fees: { aFeeBps: 0.9, bFeeBps: 0.9 }, globalCosts: { slippageBps: 1, minNetBps: 1 },
+    liveLimitsSlippageBps: 50, livePerTradeUsd: 300, funding: { aHourly: 0, bHourly: 0 },
+    latestSample: sampleAt(T0, 180, 180), telemetry: EMPTY_ARB_TELEMETRY, previous: null, now: T0,
+  });
+  assert.ok(snapAuto.iocSlippageBps <= 14, `l2_band + parallel_ioc 保护滑点应收敛在 ~10-14 bps，实际 ${snapAuto.iocSlippageBps}`);
+  assert.ok(snapAuto.iocSlippageBps < snapStd.iocSlippageBps - 10, 'l2_band 滑点缓冲显著紧于旧版 standard');
+  assert.equal(snapAuto.breakdown?.telemetryAdjBps, 3);
+  assert.ok((snapAuto.breakdown?.l2BandCheapBps ?? 0) > (snapAuto.breakdown?.l2UnwindBandCheapBps ?? 99), '自动轨开仓线含亏损惩罚，纯减仓轨豁免该惩罚');
+  assert.ok((snapAuto.breakdown?.l2UnwindBandCheapBps ?? 0) >= 3.7 - 1e-6, '纯减仓轨豁免惩罚后仍不得跌破 minEntryBps - feeOneWay 底线');
+
+  const snapManual = computeAdaptiveParams({
+    config: { ...DEFAULT_ARB_CONFIG, profile: 'l2_band', inventoryMode: 'rolling', openMode: 'parallel_ioc', l2UpperBps: 4, l2LowerBps: 4 },
+    pair, regime: 'rth', stats: statsRow, allStats: statsRow, minSamples: 120,
+    fees: { aFeeBps: 0.9, bFeeBps: 0.9 }, globalCosts: { slippageBps: 20, minNetBps: 1 },
+    liveLimitsSlippageBps: 50, livePerTradeUsd: 300, funding: { aHourly: 0, bHourly: 0 },
+    latestSample: sampleAt(T0, 180, 180), telemetry: lossTelemetry, previous: null, now: T0,
+  });
+  assert.equal(snapManual.breakdown?.telemetryAdjBps, 0, '双手动上下轨不叠加也不虚报 telemetryAdjBps');
+
+  // 3) 引擎端到端：近期亏损抬高自动轨后，反向价差回到常规未惩罚轨时允许纯减仓（不锁死），但严禁越界跨零翻开反向新仓
+  const h = setupL2EngineHarness(t, { openMode: 'parallel_ioc', maxOrderUsd: 300, maxPairNotionalUsd: 2000 });
+  t.after(() => h.close());
+  await h.engine.refreshCatalog(new AbortController().signal, 'xyz');
+  await h.engine.refreshCatalog(new AbortController().signal, 'entropy');
+  h.engine.startStreams();
+  await new Promise(resolve => setImmediate(resolve));
+  await h.engine.refreshAccounts(() => new AbortController().signal);
+
+  // 先在手动 3 bps 轨开一笔 a_rich 仓位（qty = 1.0），并注入一笔历史亏损触发自动轨 +3.0 bps 惩罚
+  h.clock += 2_000;
+  h.pushL2([[180.18, 2.0]], [[180.25, 5.0]], [[179.95, 5.0]], [[180.00, 2.0]]);
+  await h.engine.live()!.idle();
+  assert.equal(h.engine.live()!.active().length, 1);
+  const heldQty = h.engine.live()!.active()[0]!.a.qty;
+  assert.equal(heldQty, 1.0);
+
+  for (let idx = 1; idx <= 5; idx++) {
+    h.store.saveLive({
+      id: `loss-hist-${idx}`, paperId: `loss-hist-${idx}`, symbol: 'xyz:NVDA|entropy:NVDA', direction: 'a_rich', ratio: 1,
+      state: 'closed', step: 'settle', openMode: 'parallel_ioc',
+      openedAt: h.clock - (180_000 - idx * 10_000), updatedAt: h.clock - (120_000 - idx * 10_000), closedAt: h.clock - (120_000 - idx * 10_000),
+      a: { venue: 'xyz', symbol: 'NVDA', side: 'sell', qty: 1, entryQuote: 180, exitQty: 1, exitQuote: 181.5, feesUsd: 0.2, estimated: false },
+      b: { venue: 'entropy', symbol: 'io:NVDA', side: 'buy', qty: 1, entryQuote: 180, exitQty: 1, exitQuote: 178.5, feesUsd: 0.1, estimated: false },
+      plan: { qty: 1, limit: 180 }, pending: null, tries: 1, retryAt: 0, closeReason: 'stop', singleLeg: false, netUsd: -3.5, note: 'loss',
+      strategy: { notionalUsd: 180, entrySpread: 5, entryBaseline: 0, entryRegime: 'rth', aFeeBps: 0.9, bFeeBps: 0.2, estimated: false, arb: true, l2Band: true },
+    });
+  }
+  await h.engine.views.arbConfig({
+    ...h.engine.views.arb().config,
+    l2UpperBps: null,
+    l2LowerBps: null,
+    minEntryBps: 2.5,
+  });
+  const liveSnap = h.engine.views.arb().candidates.find(c => c.key === 'xyz:NVDA|entropy:NVDA')!.adaptive!;
+  const openCheapBand = liveSnap.breakdown!.l2BandCheapBps!;
+  const unwindCheapBand = liveSnap.breakdown!.l2UnwindBandCheapBps!;
+  assert.ok(openCheapBand >= unwindCheapBand + 2.0, `自动开仓轨(${openCheapBand}) 应显著高于纯减仓轨(${unwindCheapBand})`);
+
+  // 推送处于 [unwindCheapBand + 0.6, openCheapBand - 0.8] 之间、且深度极大（10.0 > 1.0）的反向 a_cheap 盘口：
+  // 必须执行纯减仓平掉现有 1.0 仓位（不锁死），且绝不跨零反手开出 a_cheap 新仓！
+  const midTargetNetBps = unwindCheapBand + (openCheapBand - unwindCheapBand) * 0.5;
+  const grossBps = midTargetNetBps + 1.1; // feeOneWay = 0.9 + 0.2 = 1.1 bps
+  const xyzAsk = 180.00;
+  const ioBid = Number((xyzAsk * (1 + grossBps / 1e4)).toFixed(3));
+  h.clock += 5_000;
+  h.pushL2(
+    [[xyzAsk - 0.10, 10.0]],
+    [[xyzAsk, 10.0]],
+    [[ioBid, 10.0]],
+    [[ioBid + 0.10, 10.0]],
+  );
+  await h.engine.live()!.idle();
+  assert.equal(h.engine.live()!.active().length, 0, '处于未惩罚纯减仓轨与惩罚开仓轨之间时：应纯减仓清零旧仓且不反手新开仓');
 });

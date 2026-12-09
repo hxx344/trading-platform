@@ -1,5 +1,5 @@
 import type { PendingOrder } from './live.ts';
-import { accountHashOf, keyVenueOf, type LiveKeys } from './livekeys.ts';
+import { accountHashOf, effectiveEntropyKey, type LiveKeys } from './livekeys.ts';
 import { hyperliquidDexOf, isHyperliquidVenue, type HyperliquidVenue, type LegInfo, type LiveVenue } from './model.ts';
 import type { BatchVenueOrder, OrderOutcome, VenueTrader } from './orders.ts';
 import { pendingVenueOrder, validateOrderOutcome } from './live-recovery.ts';
@@ -9,6 +9,13 @@ interface CommittedOrder { venue: LiveVenue; pend: PendingOrder; info: LegInfo }
 type OrderDispatch =
   | { mode: 'batch'; response: Promise<OrderOutcome[]> }
   | { mode: 'individual'; responses: Promise<OrderOutcome>[] };
+
+function normalizedHlSignerKey(venue: LiveVenue, keys: LiveKeys): string | null {
+  if (!isHyperliquidVenue(venue)) return null;
+  const key = effectiveEntropyKey(venue, keys);
+  if (!key) return null;
+  return `${key.privateKey.toLowerCase()}|${key.address.toLowerCase()}|${(key.master ?? '').toLowerCase()}`;
+}
 
 /** Starts venue calls for orders already recorded in SQLite. The state machine owns the slots and their settlement. */
 export function startCommittedOrders<T extends CommittedOrder>(
@@ -21,10 +28,10 @@ export function startCommittedOrders<T extends CommittedOrder>(
     beforeSend: (entry: T) => void;
   },
 ): OrderDispatch {
+  const signerKeys = orders.map(entry => normalizedHlSignerKey(entry.venue, options.keys));
   const canBatch = orders.length > 1
-    && orders.every(entry => isHyperliquidVenue(entry.venue) && entry.pend.accountHash === accountHashOf(entry.venue, options.keys))
-    && new Set(orders.map(entry => keyVenueOf(entry.venue, options.keys))).size === 1
-    && new Set(orders.map(entry => (entry.venue === 'xyz' ? (options.keys.xyz ?? options.keys.entropy) : options.keys.entropy)?.address.toLowerCase())).size === 1;
+    && orders.every((entry, index) => signerKeys[index] !== null && entry.pend.accountHash === accountHashOf(entry.venue, options.keys))
+    && new Set(signerKeys).size === 1;
   const trader = canBatch ? options.traderFor(orders[0]!.venue) : undefined;
   if (trader?.placeBatch) {
     const batch: BatchVenueOrder[] = orders.map(entry => ({

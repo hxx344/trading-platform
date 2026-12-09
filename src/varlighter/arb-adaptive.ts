@@ -429,6 +429,8 @@ export interface AdaptiveBreakdown {
   l2HedgeMode?: ArbL2HedgeMode;
   l2BandRichBps?: number;
   l2BandCheapBps?: number;
+  l2UnwindBandRichBps?: number;
+  l2UnwindBandCheapBps?: number;
   l2ManualBand?: boolean;
 }
 
@@ -742,7 +744,9 @@ export function computeAdaptiveParams(input: AdaptiveInput): AdaptiveSnapshot {
   const rawExitRich = exitOf('a_rich', rawEntryRich);
   const rawExitCheap = exitOf('a_cheap', rawEntryCheap);
 
-  const driftBuffer = config.openMode === 'parallel_ioc' ? 22 + 2.5 * sigma : 8;
+  const driftBuffer = config.openMode === 'parallel_ioc'
+    ? (l2Band ? 6 + 1.0 * sigma : 22 + 2.5 * sigma)
+    : 8;
   let rawSlip = cost * 1.5 + 2 * effSlip + driftBuffer;
   if (fillRate !== null && fillRate < 0.85) rawSlip += 5;
   if (fillRate !== null && fillRate < 0.6) rawSlip += 10;
@@ -778,6 +782,25 @@ export function computeAdaptiveParams(input: AdaptiveInput): AdaptiveSnapshot {
 
   const l2BandRichBps = l2Band ? round1(manualUpper ?? Math.max(0.5, entryBpsRich - feeOneWay)) : undefined;
   const l2BandCheapBps = l2Band ? round1(manualLower ?? Math.max(0.5, entryBpsCheap - feeOneWay)) : undefined;
+  const unpenBaseThreshold = Math.max(entryFloor, statTarget);
+  const unpenRawEntryRich = manualUpper !== null
+    ? rawEntryRich
+    : clamp(unpenBaseThreshold + tiltRich, entryFloor, effectiveEntryHigh);
+  const unpenRawEntryCheap = manualLower !== null
+    ? rawEntryCheap
+    : clamp(unpenBaseThreshold + tiltCheap, entryFloor, effectiveEntryHigh);
+  const penaltyLiftRich = Math.max(0, rawEntryRich - unpenRawEntryRich);
+  const penaltyLiftCheap = Math.max(0, rawEntryCheap - unpenRawEntryCheap);
+  const l2UnwindBandRichBps = l2Band && l2BandRichBps !== undefined
+    ? (manualUpper !== null || penaltyLiftRich <= 0
+      ? l2BandRichBps
+      : round1(Math.max(0.5, Math.max(unpenRawEntryRich - feeOneWay, l2BandRichBps - penaltyLiftRich))))
+    : undefined;
+  const l2UnwindBandCheapBps = l2Band && l2BandCheapBps !== undefined
+    ? (manualLower !== null || penaltyLiftCheap <= 0
+      ? l2BandCheapBps
+      : round1(Math.max(0.5, Math.max(unpenRawEntryCheap - feeOneWay, l2BandCheapBps - penaltyLiftCheap))))
+    : undefined;
 
   const baseEntry = Math.min(entryBpsRich, entryBpsCheap);
   const stopBps = round1(clamp(cost + Math.max(3 * baseEntry, 4.5 * sigma), 25, 250));
@@ -797,12 +820,13 @@ export function computeAdaptiveParams(input: AdaptiveInput): AdaptiveSnapshot {
   const clipUsd = Math.floor(rawClip);
   const minFloor = Math.max(l2Band ? (config.l2MinOrderUsd ?? 10) : 15, Math.ceil(pair.a.market.minQuote * 1.2), Math.ceil(pair.b.market.minQuote * 1.2));
 
+  const effectiveTelemetryAdj = l2Band && manualUpper !== null && manualLower !== null ? 0 : telemetryAdj;
   const breakdown: AdaptiveBreakdown = {
     costFloorBps: round1(costFloor),
     bookCostBps: round1(cost),
     feeRoundTripBps: round1(feeRt),
     statTargetBps: round1(statTarget),
-    telemetryAdjBps: round1(telemetryAdj),
+    telemetryAdjBps: round1(effectiveTelemetryAdj),
     effSlippageBps: round1(effSlip),
     hourlyCarryRichBps: round1(hourlyCarryRich),
     fundingTiltRichBps: round1(tiltRich),
@@ -813,7 +837,7 @@ export function computeAdaptiveParams(input: AdaptiveInput): AdaptiveSnapshot {
     sigmaBps: round1(sigma),
     ...(halfLifeMin !== null ? { halfLifeMin: round1(halfLifeMin) } : {}),
     fastReversion,
-    ...(round1(telemetryAdj) > 0 ? { singleLegPenaltyBps: singleLegPenalty } : {}),
+    ...(round1(effectiveTelemetryAdj) > 0 ? { singleLegPenaltyBps: singleLegPenalty } : {}),
     ...(fillRate !== null && fillRate < 0.85 ? { fillRatePct: Math.round(fillRate * 100) } : {}),
     profile,
     inventoryMode,
@@ -821,6 +845,8 @@ export function computeAdaptiveParams(input: AdaptiveInput): AdaptiveSnapshot {
       l2HedgeMode,
       l2BandRichBps,
       l2BandCheapBps,
+      l2UnwindBandRichBps,
+      l2UnwindBandCheapBps,
       l2ManualBand: manualUpper !== null || manualLower !== null,
     } : {}),
   };

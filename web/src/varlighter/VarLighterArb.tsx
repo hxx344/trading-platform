@@ -255,7 +255,7 @@ export function VarLighterArb({
           return { serverText: nextText, base: nextBase, form: prev.form, diverged: !sameArbForm(prev.form, nextBase) };
         });
         setHydratedSparks({});
-        return `已一键同步宽哥实盘参数（${kuangeTierInfo.label}）：顺序开仓 io→xyz、L2 穿档滚动及实盘限额 / 执行已原子落盘`;
+        return `已一键同步宽哥实盘参数（${kuangeTierInfo.label}）：双腿并发保护 IOC、L2 穿档滚动及实盘限额 / 执行已原子落盘`;
       },
     });
   };
@@ -529,7 +529,7 @@ export function VarLighterArb({
       {!isL2Band ? (
         <div className="vl-arb-banner">
           <Callout tone="info">
-            当前使用旧版<strong>{form.profile === 'thin_edge' ? '薄边际' : '标准'}</strong>档位，原配置已完整保留不会静默改动。点击上方「一键同步宽哥实盘参数」即可原子切换至宽哥实盘 L2 顺序模式并同步实盘限额与执行参数。
+            当前使用旧版<strong>{form.profile === 'thin_edge' ? '薄边际' : '标准'}</strong>档位，原配置已完整保留不会静默改动。点击上方「一键同步宽哥实盘参数」即可原子切换至宽哥实盘 L2 并发 IOC 模式并同步实盘限额与执行参数。
           </Callout>
         </div>
       ) : null}

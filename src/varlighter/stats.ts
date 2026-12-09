@@ -24,6 +24,12 @@ interface SortedBlock {
 export const baselineHalfLifeSamples = (windowMs: number): number =>
   Math.min(180, Math.max(15, Math.round(windowMs / 3_600_000 * 2.5)));
 
+/** l2_band 24/7 连续长周期中轴最短滚动窗口（72 小时）与指数衰减半衰期（72h 对应 720 活跃分钟 = 12 小时半衰期，上限 2880 = 48h）。 */
+export const L2_BASELINE_WINDOW_HOURS = 72;
+export const L2_BASELINE_WINDOW_MS = L2_BASELINE_WINDOW_HOURS * 3_600_000;
+export const l2BaselineHalfLifeSamples = (windowMs: number): number =>
+  Math.min(2_880, Math.max(360, Math.round(windowMs / 3_600_000 * 10)));
+
 export function quantileOf(sorted: readonly number[], q: number): number | null {
   if (!sorted.length) return null;
   const position = (sorted.length - 1) * q, lower = Math.floor(position), upper = Math.ceil(position);
@@ -451,6 +457,7 @@ export const LIVE_BASELINE_GAP_MS = 55_000;
 export class BaselineTracker {
   private readonly windows = new Map<Regime, RollingWindow>();
   private readonly all: RollingWindow;
+  private readonly l2All: RollingWindow;
   readonly kind: AssetKind;
   private readonly minSamples: number;
   private readonly minGapMs: number;
@@ -459,6 +466,8 @@ export class BaselineTracker {
   constructor(kind: AssetKind, windowMs: number, minSamples: number, minGapMs = 0, halfLifeSamples = baselineHalfLifeSamples(windowMs)) {
     this.kind = kind; this.minSamples = minSamples; this.minGapMs = minGapMs;
     this.all = new RollingWindow(windowMs, halfLifeSamples);
+    const l2WindowMs = Math.max(windowMs, L2_BASELINE_WINDOW_MS);
+    this.l2All = new RollingWindow(l2WindowMs, l2BaselineHalfLifeSamples(l2WindowMs));
     for (const regime of regimesOf(kind)) if (regime !== 'all') this.windows.set(regime, new RollingWindow(windowMs, halfLifeSamples));
   }
   /** 返回这条有没有计入：基差算不出，或离上一条计入的不足 minGapMs 时不计。 */
@@ -467,6 +476,7 @@ export class BaselineTracker {
     if (!Number.isFinite(value) || sample.t - this.last < this.minGapMs) return false;
     this.last = sample.t;
     this.all.push(sample.t, value);
+    this.l2All.push(sample.t, value);
     this.windows.get(sample.regime)?.push(sample.t, value);
     return true;
   }
@@ -477,6 +487,19 @@ export class BaselineTracker {
       if (window.size >= this.minSamples) return { regime: window === this.all ? 'all' : regime, median: window.median()!, sigma: window.sigma()!, samples: window.size, since: window.oldest, fallback: window === this.all && own !== undefined };
     }
     return null;
+  }
+  /** l2_band 专用 24/7 连续长周期中轴：不分美股时段避免跨盘跳变，采满 minSamples 起平滑过渡至 72h+ / 12h+ 半衰期稳态。 */
+  valueForL2(now: number): Baseline | null {
+    this.l2All.evict(now);
+    if (this.l2All.size < this.minSamples) return null;
+    return {
+      regime: 'all',
+      median: this.l2All.median()!,
+      sigma: this.l2All.sigma()!,
+      samples: this.l2All.size,
+      since: this.l2All.oldest,
+      fallback: false,
+    };
   }
 }
 

@@ -19,6 +19,7 @@ export interface HistoryJob {
   bucket: SizeBucket;
   entryBps: number;
   gapBeforeMs: number;
+  l2Baseline?: boolean;
 }
 
 export interface HistoryWorkerResult {
@@ -41,7 +42,7 @@ if (parentPort && workerData) {
     for (const sample of prepareSampleRange(db)(job.symbol, job.from - job.windowMs, job.to)) {
       if (firstSampleAt === null) firstSampleAt = sample.t;
       if (sample.t >= job.from) {
-        const baseline = local.value(sample.regime, sample.t);
+        const baseline = job.l2Baseline ? local.valueForL2(sample.t) : local.value(sample.regime, sample.t);
         const spread = spreadOf(sample, job.bucket);
         const previous = points.at(-1);
         points.push({

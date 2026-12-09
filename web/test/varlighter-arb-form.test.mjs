@@ -226,7 +226,7 @@ test('adaptive arb L089 dirty draft guard and candidate helpers', () => {
   assert.equal(parseArbConfigForm(kuangeBadGuard).ok, false);
 
   // l2_band 可选空轨 + 宽哥实盘 1:1 预设（保守起步 & 原版大仓两档，含从脏旧字段一键切回有效状态）
-  assert.ok(KUANGE_IO_XYZ_PRESET_NOTE.includes('顺序开仓'));
+  assert.ok(KUANGE_IO_XYZ_PRESET_NOTE.includes('双腿并发保护 IOC'));
   assert.deepEqual(KUANGE_IO_XYZ_TIERS.map(t => [t.id, t.clipUsd, t.maxPairNotionalUsd]), [
     ['conservative', 300, 2000],
     ['original', 1500, 10000],
@@ -237,15 +237,16 @@ test('adaptive arb L089 dirty draft guard and candidate helpers', () => {
   if (kuangeParsed.ok) {
     assert.equal(kuangeParsed.value.profile, 'l2_band');
     assert.equal(kuangeParsed.value.inventoryMode, 'rolling');
-    assert.equal(kuangeParsed.value.openMode, 'sequential');
+    assert.equal(kuangeParsed.value.openMode, 'parallel_ioc');
     assert.equal(kuangeParsed.value.l2HedgeMode, 'wide_ioc');
     assert.equal(kuangeParsed.value.clipUsd, 300);
     assert.equal(kuangeParsed.value.maxPairNotionalUsd, 2000);
     assert.equal(kuangeParsed.value.maxClipsPerPair, 8);
     assert.equal(kuangeParsed.value.clipCooldownSec, 1);
     assert.equal(kuangeParsed.value.clipStepBps, 0);
-    assert.equal(kuangeParsed.value.minIocSlippageBps, 25);
-    assert.equal(kuangeParsed.value.maxIocSlippageBps, 50);
+    assert.equal(kuangeParsed.value.minIocSlippageBps, 10);
+    assert.equal(kuangeParsed.value.maxIocSlippageBps, 25);
+    assert.equal(kuangeParsed.value.minEntryBps, 5.5);
     assert.equal(kuangeParsed.value.l2UpperBps, null);
     assert.equal(kuangeParsed.value.l2LowerBps, null);
     assert.equal(kuangeParsed.value.requireGrowthMode, true);
@@ -258,7 +259,7 @@ test('adaptive arb L089 dirty draft guard and candidate helpers', () => {
   const kuangeOriginal = parseArbConfigForm(applyKuangeIoXyzPreset(base, 'original'));
   assert.equal(kuangeOriginal.ok, true);
   if (kuangeOriginal.ok) {
-    assert.equal(kuangeOriginal.value.openMode, 'sequential');
+    assert.equal(kuangeOriginal.value.openMode, 'parallel_ioc');
     assert.equal(kuangeOriginal.value.clipUsd, 1500);
     assert.equal(kuangeOriginal.value.maxPairNotionalUsd, 10000);
   }
@@ -302,7 +303,7 @@ test('adaptive arb L089 dirty draft guard and candidate helpers', () => {
   assert.ok(driftedBounds.diffs.some(d => d.label === '参数刷新间隔'));
 
   const drifted = inspectKuangeAlignment(
-    { ...alignedCfg, openMode: 'parallel_ioc' },
+    { ...alignedCfg, openMode: 'sequential', minIocSlippageBps: 25, maxIocSlippageBps: 50 },
     {
       livePerTradeUsd: 100, liveMaxOpen: 3, liveSlippageBps: 30, liveOpenLegASlippageBps: 5,
       liveExec: { firstLeg: 'a', openLegASlippageBps: 5, confirmMs: 200, hedgeQuietMs: 300, autoSizeByBalance: false },
@@ -310,7 +311,8 @@ test('adaptive arb L089 dirty draft guard and candidate helpers', () => {
     'conservative',
   );
   assert.equal(drifted.aligned, false);
-  assert.ok(drifted.diffs.some(d => d.label === '开仓方式'));
+  assert.ok(drifted.diffs.some(d => d.label === '开仓方式' && d.target === '并发 IOC'));
+  assert.ok(drifted.diffs.some(d => d.label === 'IOC 滑点区间' && d.target === '10–25 bps'));
   assert.ok(drifted.diffs.some(d => d.label === '实盘单笔上限' && d.target === '$300'));
   assert.ok(drifted.diffs.some(d => d.label === '实盘同时上限' && d.target === '8 笔'));
   assert.ok(drifted.diffs.some(d => d.label === '实盘保护滑点' && d.target === '50 bps'));

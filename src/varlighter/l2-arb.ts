@@ -9,6 +9,12 @@ export interface L2BookLevels {
   readonly bids: L2BookSide;
   readonly asks: L2BookSide;
   readonly at?: number;
+  /** 交易所原始区块/撮合毫秒时间戳（可选，Hyperliquid l2Book 携带）。 */
+  readonly src?: number | null;
+  /** 扣除连接段已验证本机时钟偏置后的单帧到达延迟（毫秒，可选；未提供时由 at - src 计算）。 */
+  readonly deliveryLagMs?: number | null;
+  /** 该行情连接近 5 秒短窗实时源推送滞后（毫秒，可选）。 */
+  readonly streamLagMs?: number | null;
 }
 
 export interface L2LegSpec {
@@ -82,6 +88,41 @@ export type L2BandPlanResult =
 
 const QTY_EPS = 1e-12;
 const CLOCK_SKEW_MS = 5_000;
+/** 单腿推送到达延迟与实时流滞后硬上限（毫秒）：按帧到达时刻减源区块时刻判定，不误杀安静未变价盘口。 */
+export const MAX_L2_SRC_LAG_MS = 1_500;
+/** 双腿推送到达延迟最大允许偏斜（毫秒）：抵消本机恒定 NTP 时钟偏差后拦截单边连接积压拼出的假价差。 */
+export const MAX_L2_LAG_SKEW_MS = 800;
+
+function resolveBookDeliveryLagMs(book: Pick<L2BookLevels, 'at' | 'src' | 'deliveryLagMs'>): number | null {
+  if (typeof book.deliveryLagMs === 'number' && Number.isFinite(book.deliveryLagMs)) return book.deliveryLagMs;
+  if (typeof book.at === 'number' && Number.isFinite(book.at) && typeof book.src === 'number' && Number.isFinite(book.src) && book.src > 0) {
+    return book.at - book.src;
+  }
+  return null;
+}
+
+/** 校验双边盘口帧到达延迟、实时流滞后与双腿到达偏斜；无 src 场所自动跳过。 */
+export function inspectL2SourceLag(
+  aBook: Pick<L2BookLevels, 'at' | 'src' | 'deliveryLagMs' | 'streamLagMs'>,
+  bBook: Pick<L2BookLevels, 'at' | 'src' | 'deliveryLagMs' | 'streamLagMs'>,
+  maxLagMs = MAX_L2_SRC_LAG_MS,
+  maxSkewMs = MAX_L2_LAG_SKEW_MS,
+): string | null {
+  const lagA = resolveBookDeliveryLagMs(aBook);
+  const lagB = resolveBookDeliveryLagMs(bBook);
+  if (lagA !== null && lagA > maxLagMs) return `A 腿行情到达延迟过高（${Math.round(lagA)} ms > ${maxLagMs} ms）`;
+  if (lagB !== null && lagB > maxLagMs) return `B 腿行情到达延迟过高（${Math.round(lagB)} ms > ${maxLagMs} ms）`;
+  if (typeof aBook.streamLagMs === 'number' && Number.isFinite(aBook.streamLagMs) && aBook.streamLagMs > maxLagMs) {
+    return `A 腿行情流实时积压（${Math.round(aBook.streamLagMs)} ms > ${maxLagMs} ms）`;
+  }
+  if (typeof bBook.streamLagMs === 'number' && Number.isFinite(bBook.streamLagMs) && bBook.streamLagMs > maxLagMs) {
+    return `B 腿行情流实时积压（${Math.round(bBook.streamLagMs)} ms > ${maxLagMs} ms）`;
+  }
+  if (lagA !== null && lagB !== null && Math.abs(lagA - lagB) > maxSkewMs) {
+    return `双腿行情到达偏斜过大（${Math.round(Math.abs(lagA - lagB))} ms > ${maxSkewMs} ms）`;
+  }
+  return null;
+}
 
 /** 与 direction 对齐的符号：买 A 卖 B（a_cheap）为 +1，卖 A 买 B（a_rich）为 -1。 */
 export const directionInventorySign = (direction: Direction): 1 | -1 => direction === 'a_cheap' ? 1 : -1;
@@ -219,6 +260,8 @@ export function planL2BandArb(input: L2BandPlanInput): L2BandPlanResult {
       return { ok: false, reason: 'L2 盘口已过期' };
     }
   }
+  const sourceLagReason = inspectL2SourceLag(aBook, bBook);
+  if (sourceLagReason) return { ok: false, reason: sourceLagReason };
   if (!Number.isFinite(aFeeBps) || aFeeBps < 0 || aFeeBps >= 5000 || !Number.isFinite(bFeeBps) || bFeeBps < 0 || bFeeBps >= 5000) {
     return { ok: false, reason: '双边手续费参数无效' };
   }

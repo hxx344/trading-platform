@@ -544,7 +544,9 @@ export function replayArbHistory(input: ReplayArbHistoryInput): ReplayArbHistory
             ? (prevSnap.breakdown?.profile ?? 'standard') === 'l2_band'
             : prevSnap.regime === sample.regime && prevSnap.fallback === snap.fallback),
         );
-        const baseline = tracker.value(sample.regime, sample.t);
+        const baseline = config.profile === 'l2_band'
+          ? tracker.valueForL2(sample.t)
+          : tracker.value(sample.regime, sample.t);
         const spread = spreadOf(sample, bucket);
         rawPoints.push(adaptivePointFromSnapshot({
           snap,

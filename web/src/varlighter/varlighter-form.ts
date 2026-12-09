@@ -1,6 +1,6 @@
 // DEX 价差页（docs/varlighter.md 第 10 节、docs/dexspread.md 第 7 节）不依赖 DOM 的部分：读数格式、总览排序、参数表单到请求的转换、
 // 配对键与场所名、手动配对的表单、走势图的行数据。由 web/test/varlighter-form.test.mjs 覆盖。
-import type { LiveExecSettings, LiveLimits, LiveOrderRole, LivePosition, LiveSettings } from '../../../src/varlighter/live.ts';
+import type { LiveExecSettings, LiveLimits, LiveOrderRole, LivePosition, LiveSettings, LiveState } from '../../../src/varlighter/live.ts';
 import type { AssetKind, Combo, CustomPair, Regime, VenueId } from '../../../src/varlighter/model.ts';
 import type { Direction, GlobalParams, SymbolParams } from '../../../src/varlighter/strategy.ts';
 import type { AccountsView, LiveBreakdownRow, LiveCandidate, LiveOutcomeCounts, LivePositionMark, LiveView, PairModeResult, PairStrategyMode, RecordLegMode, RecordRetentionPreview, RecordSettings, RecordSymbolView, RecordVenue, RecordingView, Settings, StateRow, StateView, VenueAccountView } from '../../../src/varlighter/views.ts';
@@ -678,6 +678,339 @@ export const hasLiveKeyForVenue = (keys: Partial<Record<'lighter' | 'rh' | 'entr
 export const canManualClosePosition = (position: Pick<LivePosition, 'state' | 'closeReason' | 'closingBy' | 'l2NetExec'>): boolean =>
   !position.closingBy && !position.l2NetExec
   && (position.state === 'open' || (position.state === 'closing' && (position.closeReason === 'revert' || position.closeReason === 'rolling_unwind')));
+
+/** 构造一键平净仓请求体：ids 去重并排序以保证 canonicalJson 指纹稳定。 */
+export function netCloseBody(symbol: string, direction: Direction, ids: readonly string[]): { symbol: string; direction: Direction; ids: string[] } {
+  return { symbol, direction, ids: [...new Set(ids)].sort() };
+}
+
+export interface LivePositionMetricSummary {
+  value: string;
+  foot: string;
+  pairCount: number;
+  sliceCount: number;
+  carrierCount: number;
+}
+/** 顶部「实盘持仓」指标卡：剔除 l2NetExec 载体单，多切片时按去重标的数对照 maxOpen 上限并在副文注明总切片数。 */
+export function summarizeLivePositionMetric(
+  positions: readonly Pick<LivePosition, 'symbol' | 'l2NetExec'>[],
+  maxOpen: number,
+  perTradeUsdText: string,
+): LivePositionMetricSummary {
+  const nonCarrier = positions.filter(item => !item.l2NetExec);
+  const carrierCount = positions.length - nonCarrier.length;
+  const pairCount = new Set(nonCarrier.map(item => item.symbol)).size;
+  const sliceCount = nonCarrier.length;
+  const carrierNote = carrierCount > 0 ? `${carrierCount} 笔协调执行中` : '';
+  if (sliceCount > pairCount) {
+    const foot = [`共 ${sliceCount} 笔切片`, carrierNote, `单笔 ≤ ${perTradeUsdText}`].filter(Boolean).join(' · ');
+    return { value: `${pairCount} / ${maxOpen} 标的`, foot, pairCount, sliceCount, carrierCount };
+  }
+  const foot = [carrierNote, `单笔 ≤ ${perTradeUsdText}`].filter(Boolean).join(' · ');
+  return { value: `${sliceCount} / ${maxOpen} 笔`, foot, pairCount, sliceCount, carrierCount };
+}
+
+export interface MergedLegSummary {
+  venue: LivePosition['a']['venue'];
+  side: LivePosition['a']['side'];
+  remQty: number;
+  avgPrice: number | null;
+  estimated: boolean;
+}
+export interface LivePositionCarrierItem {
+  kind: 'carrier';
+  key: string;
+  position: LivePosition;
+  cells: MarkCells;
+}
+export interface LivePositionGroup {
+  kind: 'group';
+  key: string;
+  symbol: string;
+  direction: Direction;
+  slices: LivePosition[];
+  cells: MarkCells;
+  aLeg: MergedLegSummary;
+  bLeg: MergedLegSummary;
+  stateCounts: { state: LiveState; count: number }[];
+  lockedCount: number;
+  hasStuck: boolean;
+  hasArb: boolean;
+  hasParallel: boolean;
+  closeableIds: string[];
+  closeableQtyA: number;
+  closeableQtyB: number;
+  closeBlockedByCarrierOrPending: boolean;
+  estNetUsd: number | null;
+  earliestOpenedAt: number;
+}
+export type LivePositionRowItem = LivePositionCarrierItem | LivePositionGroup;
+
+const legRemQty = (leg: LivePosition['a']): number => Math.max(0, leg.qty - leg.exitQty);
+
+function mergeLegSummary(slices: readonly LivePosition[], legName: 'a' | 'b'): MergedLegSummary {
+  const first = slices[0]![legName];
+  let remQty = 0, weightedQuote = 0, weightedRem = 0, totalQuote = 0, totalQty = 0;
+  let estOpen = false, estAny = false;
+  for (const slice of slices) {
+    const leg = slice[legName];
+    const rem = legRemQty(leg);
+    remQty += rem;
+    totalQuote += leg.entryQuote;
+    totalQty += leg.qty;
+    if (leg.estimated) estAny = true;
+    if (rem > 0) {
+      if (leg.estimated) estOpen = true;
+      if (leg.qty > 0) {
+        weightedQuote += rem * (leg.entryQuote / leg.qty);
+        weightedRem += rem;
+      }
+    }
+  }
+  const avgPrice = weightedRem > 0 ? weightedQuote / weightedRem : (totalQty > 0 ? totalQuote / totalQty : null);
+  return { venue: first.venue, side: first.side, remQty, avgPrice, estimated: remQty > 0 ? estOpen : estAny };
+}
+
+function sliceNotionalWeight(slice: LivePosition): number {
+  const remA = legRemQty(slice.a), remB = legRemQty(slice.b);
+  const pxA = slice.a.qty > 0 ? slice.a.entryQuote / slice.a.qty : 0;
+  const pxB = slice.b.qty > 0 ? slice.b.entryQuote / slice.b.qty : 0;
+  const byRem = Math.max(remA * pxA, remB * pxB);
+  if (Number.isFinite(byRem) && byRem > 0) return byRem;
+  const strat = slice.strategy?.notionalUsd;
+  return Number.isFinite(strat) && (strat ?? 0) > 0 ? strat! : 1;
+}
+
+function mergeGroupMarkCells(
+  slices: readonly LivePosition[],
+  marks: Record<string, LivePositionMark> | undefined,
+  now: number,
+  direction: Direction,
+): { cells: MarkCells; estNetUsd: number | null; earliestOpenedAt: number } {
+  if (slices.length === 1) {
+    const only = slices[0]!;
+    const mark = marks?.[only.id];
+    const estNetUsd = mark && finite(mark.netUsd) ? mark.netUsd : null;
+    return { cells: positionMarkCells(mark, now - only.openedAt, only), estNetUsd, earliestOpenedAt: only.openedAt };
+  }
+  const earliestOpenedAt = Math.min(...slices.map(item => item.openedAt));
+  const heldMs = Math.max(0, now - earliestOpenedAt);
+  const minutes = Math.floor(heldMs / 60_000);
+  const openSlices = slices.filter(item => item.state === 'open');
+  const markedSlices = slices
+    .map(slice => ({ slice, mark: marks?.[slice.id], weight: sliceNotionalWeight(slice) }))
+    .filter((item): item is { slice: LivePosition; mark: LivePositionMark; weight: number } => Boolean(item.mark));
+
+  // 合并浮盈（仅统计 open 且有效估值切片，避免把已锁定/开仓中未估值切片静默混算）
+  let pnlWeighted = 0, pnlWeightSum = 0, netUsdSum = 0, netUsdCount = 0, pnlCount = 0, pnlEstimated = false;
+  for (const item of markedSlices) {
+    if (item.slice.state !== 'open') continue;
+    const hasBps = finite(item.mark.pnlBps), hasNet = finite(item.mark.netUsd);
+    if (!hasBps && !hasNet) continue;
+    pnlCount++;
+    if (item.mark.estimated) pnlEstimated = true;
+    if (hasBps) { pnlWeighted += item.mark.pnlBps! * item.weight; pnlWeightSum += item.weight; }
+    if (hasNet) { netUsdSum += item.mark.netUsd!; netUsdCount++; }
+  }
+  const aggPnlBps = pnlWeightSum > 0 ? pnlWeighted / pnlWeightSum : null;
+  const estNetUsd = netUsdCount > 0 ? netUsdSum : null;
+  const partialPnlNote = openSlices.length > 0 && pnlCount > 0 && pnlCount < openSlices.length ? `覆盖 ${pnlCount}/${openSlices.length} 片` : '';
+  const pnlFoot = [
+    estNetUsd !== null ? `净 ${signedUsd(estNetUsd)}` : '',
+    (aggPnlBps !== null || estNetUsd !== null) && pnlEstimated ? '估' : '',
+    partialPnlNote,
+  ].filter(Boolean).join(' · ');
+
+  // 剩余名义加权入场价差与信号价差
+  let entryWeighted = 0, entryWeightSum = 0, sigWeighted = 0, sigWeightSum = 0;
+  for (const item of markedSlices) {
+    if (finite(item.mark.entrySpread)) { entryWeighted += item.mark.entrySpread! * item.weight; entryWeightSum += item.weight; }
+    if (finite(item.mark.signalSpread)) { sigWeighted += item.mark.signalSpread! * item.weight; sigWeightSum += item.weight; }
+  }
+  const aggEntry = entryWeightSum > 0 ? entryWeighted / entryWeightSum : null;
+  const aggSig = sigWeightSum > 0 ? sigWeighted / sigWeightSum : null;
+  const edge = aggSig !== null && aggEntry !== null ? (aggEntry - aggSig) * (direction === 'a_cheap' ? -1 : 1) : null;
+  const edgeText = edge === null ? '' : Math.abs(edge) < 0.05 ? ' · 与信号一致' : ` · 比信号${edge > 0 ? '好' : '差'} ${plain(Math.abs(edge))}`;
+  const entryFoot = aggSig !== null ? `加权信号 ${plain(aggSig)}${edgeText}` : '';
+
+  const allDualRail = markedSlices.length > 0 && markedSlices.every(item => item.mark.dualRail === true);
+  if (allDualRail) {
+    return {
+      estNetUsd,
+      earliestOpenedAt,
+      cells: {
+        pnl: aggPnlBps !== null ? bps(aggPnlBps) : '—',
+        pnlFoot,
+        pnlTone: tone(aggPnlBps ?? estNetUsd),
+        entry: plain(aggEntry),
+        entryFoot,
+        exit: '—',
+        exitFoot: '纯双轨（对侧平仓）',
+        exitTitle: 'l2_band 纯双轨常规持仓：不按中轴回归/止损/超时平仓，仅由对侧轨道减仓或翻仓',
+        stop: '—',
+        stopFoot: '无止损',
+        stopWarn: false,
+        hold: `${minutes} 分钟`,
+        holdFoot: `跨 ${slices.length} 片 · 无超时限制`,
+      },
+    };
+  }
+
+  const nonDual = markedSlices.filter(item => item.mark.dualRail !== true);
+  if (!nonDual.length) {
+    return {
+      estNetUsd,
+      earliestOpenedAt,
+      cells: {
+        pnl: aggPnlBps !== null ? bps(aggPnlBps) : '—',
+        pnlFoot,
+        pnlTone: tone(aggPnlBps ?? estNetUsd),
+        entry: plain(aggEntry),
+        entryFoot,
+        exit: '—',
+        exitFoot: '',
+        exitTitle: '',
+        stop: '—',
+        stopFoot: '',
+        stopWarn: false,
+        hold: duration(heldMs),
+        holdFoot: `跨 ${slices.length} 片`,
+      },
+    };
+  }
+
+  // 出场线：取最接近触发回归（deviation - exitBps 最小）的一片作为摘要，不掩盖临近出场切片
+  const withDev = nonDual.filter(item => finite(item.mark.deviation));
+  const closestExit = withDev.sort((x, y) => (x.mark.deviation! - x.mark.exitBps) - (y.mark.deviation! - y.mark.exitBps))[0] ?? nonDual[0]!;
+  const exitMark = closestExit.mark;
+  const exitFoot = !finite(exitMark.deviation)
+    ? (openSlices.length ? '缺样本或基线' : '不在持有中，不估值')
+    : exitMark.deviation! <= exitMark.exitBps ? '已到出场线' : `还差 ${plain(exitMark.deviation! - exitMark.exitBps)}`;
+  const exitTitle = `按最接近出场线切片展示 · 开仓基线 ${bps(exitMark.entryBaseline)} · 现在基线 ${bps(exitMark.baseline)} 基点`;
+
+  // 距止损：取组内最小安全余量（最坏风险，不被平均掩盖）
+  let tightestRoom: { room: number; stopBps: number } | null = null;
+  let stopWarn = false;
+  for (const item of nonDual) {
+    if (!finite(item.mark.pnlBps)) continue;
+    const room = item.mark.pnlBps! + item.mark.stopBps;
+    if (room <= item.mark.stopBps * 0.25) stopWarn = true;
+    if (!tightestRoom || room < tightestRoom.room) tightestRoom = { room, stopBps: item.mark.stopBps };
+  }
+  const minMaxHold = Math.min(...nonDual.map(item => item.mark.maxHoldMinutes));
+
+  return {
+    estNetUsd,
+    earliestOpenedAt,
+    cells: {
+      pnl: aggPnlBps !== null ? bps(aggPnlBps) : '—',
+      pnlFoot,
+      pnlTone: tone(aggPnlBps ?? estNetUsd),
+      entry: plain(aggEntry),
+      entryFoot,
+      exit: `${plain(exitMark.deviation)} / ${plain(exitMark.exitBps)}`,
+      exitFoot,
+      exitTitle,
+      stop: tightestRoom ? `还差 ${plain(tightestRoom.room)}` : '—',
+      stopFoot: tightestRoom ? `最紧止损线 ${bps(-tightestRoom.stopBps)}` : `止损线 ${bps(-nonDual[0]!.mark.stopBps)}`,
+      stopWarn,
+      hold: `${minutes} / ${minMaxHold} 分钟`,
+      holdFoot: minutes >= minMaxHold ? `跨 ${slices.length} 片 · 已到最长持有` : `跨 ${slices.length} 片 · 还剩 ${minMaxHold - minutes} 分钟`,
+    },
+  };
+}
+
+const STATE_ORDER: readonly LiveState[] = ['stuck', 'opening', 'closing', 'open', 'closed'];
+
+/**
+ * 将实盘持仓按 (symbol, direction) 合并展示，同时隔离 l2NetExec 载体单防止双倍计数：
+ * - l2NetExec 载体单作为独立瞬态行紧邻同标的组渲染；
+ * - 单切片组保持 1 条切片供平铺展示；
+ * - 多切片组聚合净剩余量、剩余量加权均价、合并浮盈与可平切片集合。
+ */
+export function groupLivePositions(
+  positions: readonly LivePosition[],
+  marks: Record<string, LivePositionMark> | undefined,
+  now: number,
+): LivePositionRowItem[] {
+  const symbolHasCarrierOrPending = new Set<string>();
+  const carriersBySymbol = new Map<string, LivePosition[]>();
+  const groupsByKey = new Map<string, { symbol: string; direction: Direction; slices: LivePosition[] }>();
+  const symbolOrder: string[] = [];
+  const seenSymbol = new Set<string>();
+
+  for (const pos of positions) {
+    if (!seenSymbol.has(pos.symbol)) {
+      seenSymbol.add(pos.symbol);
+      symbolOrder.push(pos.symbol);
+    }
+    if (pos.l2NetExec) {
+      symbolHasCarrierOrPending.add(pos.symbol);
+      const list = carriersBySymbol.get(pos.symbol) ?? [];
+      list.push(pos);
+      carriersBySymbol.set(pos.symbol, list);
+      continue;
+    }
+    if (pos.state !== 'stuck' && pos.state !== 'closed' && (pos.pending || pos.pendingB)) {
+      symbolHasCarrierOrPending.add(pos.symbol);
+    }
+    const key = `${pos.symbol}|${pos.direction}`;
+    const existing = groupsByKey.get(key);
+    if (existing) existing.slices.push(pos);
+    else groupsByKey.set(key, { symbol: pos.symbol, direction: pos.direction, slices: [pos] });
+  }
+
+  const rows: LivePositionRowItem[] = [];
+  for (const symbol of symbolOrder) {
+    const carriers = carriersBySymbol.get(symbol) ?? [];
+    for (const carrier of carriers) {
+      rows.push({
+        kind: 'carrier',
+        key: `carrier:${carrier.id}`,
+        position: carrier,
+        cells: positionMarkCells(marks?.[carrier.id], now - carrier.openedAt, carrier),
+      });
+    }
+    for (const group of groupsByKey.values()) {
+      if (group.symbol !== symbol) continue;
+      const slices = [...group.slices].sort((x, y) => x.openedAt - y.openedAt || x.id.localeCompare(y.id));
+      const { cells, estNetUsd, earliestOpenedAt } = mergeGroupMarkCells(slices, marks, now, group.direction);
+      const stateMap = new Map<LiveState, number>();
+      let lockedCount = 0;
+      const closeableSlices: LivePosition[] = [];
+      for (const slice of slices) {
+        stateMap.set(slice.state, (stateMap.get(slice.state) ?? 0) + 1);
+        if (slice.closingBy) lockedCount++;
+        if (canManualClosePosition(slice) && !slice.pending && !slice.pendingB) closeableSlices.push(slice);
+      }
+      const stateCounts = STATE_ORDER
+        .filter(state => (stateMap.get(state) ?? 0) > 0)
+        .map(state => ({ state, count: stateMap.get(state)! }));
+      rows.push({
+        kind: 'group',
+        key: `${group.symbol}|${group.direction}`,
+        symbol: group.symbol,
+        direction: group.direction,
+        slices,
+        cells,
+        aLeg: mergeLegSummary(slices, 'a'),
+        bLeg: mergeLegSummary(slices, 'b'),
+        stateCounts,
+        lockedCount,
+        hasStuck: (stateMap.get('stuck') ?? 0) > 0,
+        hasArb: slices.some(item => Boolean(item.strategy?.arb)),
+        hasParallel: slices.some(item => item.openMode === 'parallel_ioc'),
+        closeableIds: closeableSlices.map(item => item.id),
+        closeableQtyA: closeableSlices.reduce((sum, item) => sum + legRemQty(item.a), 0),
+        closeableQtyB: closeableSlices.reduce((sum, item) => sum + legRemQty(item.b), 0),
+        closeBlockedByCarrierOrPending: symbolHasCarrierOrPending.has(group.symbol),
+        estNetUsd,
+        earliestOpenedAt,
+      });
+    }
+  }
+  return rows;
+}
 /** 至少一条腿有开仓成交。 */
 export const hasFill = (position: Pick<LivePosition, 'a' | 'b'>): boolean => position.a.qty > 0 || position.b.qty > 0;
 const closedTime = (position: Pick<LivePosition, 'closedAt' | 'updatedAt'>) => position.closedAt ?? position.updatedAt;

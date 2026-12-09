@@ -103,6 +103,21 @@ test('无法读取浏览器存储时，停止测速和关闭实盘仍用原带�
   }
 });
 
+test('一键平净仓按 symbol+direction 隔离 target，与单笔平仓互不冲突', () => {
+  const entries = new Map();
+  const storage = () => ({ getItem: key => entries.get(key) ?? null, setItem: (key, value) => entries.set(key, value), removeItem: key => entries.delete(key) });
+  let seq = 0;
+  const nonce = () => `44111111-eeee-4333-9444-55555555550${++seq}`;
+  const tab = createPendingDexCommands(storage, nonce);
+  const nvda = tab.begin('live-close', { symbol: 'xyz:NVDA|entropy:NVDA', direction: 'a_cheap', ids: ['s1', 's2'] });
+  const aapl = tab.begin('live-close', { symbol: 'xyz:AAPL|entropy:AAPL', direction: 'a_rich', ids: ['a1', 'a2'] });
+  const single = tab.begin('live-close', { id: 's3' });
+  assert.equal(nvda.target, 'xyz:NVDA|entropy:NVDA:a_cheap');
+  assert.equal(aapl.target, 'xyz:AAPL|entropy:AAPL:a_rich');
+  assert.equal(single.target, 's3');
+  assert.throws(() => tab.begin('live-close', { symbol: 'xyz:NVDA|entropy:NVDA', direction: 'a_cheap', ids: ['s1', 's2'] }), new RegExp(nvda.requestId));
+});
+
 test('请求指纹使用将发送的 JSON 快照，保留数组顺序和 Unicode', () => {
   let saved;
   const storage = () => ({ getItem: () => null, setItem: (_key, value) => { saved = value; } });

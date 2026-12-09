@@ -1,7 +1,7 @@
 // 实盘（docs/dexspread.md 第 13 节）：按场所录入下单凭据、实盘总开关与配对、限额、实盘持仓与成交。
 // 凭据只往服务器写、不回读：页面只知道每个场所「已录入」与否，输入框提交后立即清空。
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { Download, KeyRound, LoaderCircle, Play, RefreshCw, Save, Trash2, X } from 'lucide-react';
+import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
+import { ChevronDown, ChevronRight, Download, KeyRound, LoaderCircle, Play, RefreshCw, Save, Trash2, X } from 'lucide-react';
 import { ApiError, api } from '../api.ts';
 import { dexCommand } from './dex-trade-requests.ts';
 import { Callout, StatePanel, TableEmpty } from '../StateViews.tsx';
@@ -11,8 +11,8 @@ import type { EntropyCostAccountFilter, EntropyCostView, LiveView, StateView } f
 import { Badge, Metric, stampText, useGuardedWrite, useWrite } from './parts.tsx';
 import { RebateLedgerPanel } from './VarLighterRebateLedger.tsx';
 import {
-  BRAKE_EXEC_KEYS, CORE_EXEC_KEYS, LIVE_FIRST_LEG_OPTIONS, LIVE_LIMIT_FIELDS, VARLIGHTER_AGENT_CHECK_TIMEOUT_MS, VARLIGHTER_BASE, age, bps, breakdownRows, canManualClosePosition, directionLabel, duration, firstLegMissRate, firstLegMissed, followServerForm, hasLiveKeyForVenue, liveCandidateStatus, liveExecFields, liveOutcomes, liveSwitchForm, msText, orderTelemetryStats, outcomeText, pairLabel, pairModeBody, pairModeConfirmOptions, parseLiveExec, sameLiveForm, parseLiveLimits, partitionLivePairs, percent, plain,
-  positionMarkCells, price, rangeFieldErrors, reasonLabel, rebateAudit, signedUsd, tone, tradeTelemetrySummary, tradedPositions, untradedPositions, usd, varLighterHref, venueShort, type BreakdownKind, type LiveSwitchForm,
+  BRAKE_EXEC_KEYS, CORE_EXEC_KEYS, LIVE_FIRST_LEG_OPTIONS, LIVE_LIMIT_FIELDS, VARLIGHTER_AGENT_CHECK_TIMEOUT_MS, VARLIGHTER_BASE, age, bps, breakdownRows, canManualClosePosition, directionLabel, duration, firstLegMissRate, firstLegMissed, followServerForm, groupLivePositions, hasLiveKeyForVenue, liveCandidateStatus, liveExecFields, liveOutcomes, liveSwitchForm, msText, netCloseBody, orderTelemetryStats, outcomeText, pairLabel, pairModeBody, pairModeConfirmOptions, parseLiveExec, sameLiveForm, parseLiveLimits, partitionLivePairs, percent, plain,
+  positionMarkCells, price, rangeFieldErrors, reasonLabel, rebateAudit, signedUsd, summarizeLivePositionMetric, tone, tradeTelemetrySummary, tradedPositions, untradedPositions, usd, varLighterHref, venueShort, type BreakdownKind, type LivePositionGroup, type LiveSwitchForm,
 } from './varlighter-form.ts';
 
 const LIVE_PATH = `${VARLIGHTER_BASE}/live`;
@@ -237,7 +237,8 @@ function SwitchPanel({ stateView, view, onChanged }: { stateView?: StateView; vi
       <small className={error ? 'vl-warn' : undefined}>{error ?? field.hint}</small>
     </label>
   );
-  return <section className="panel" aria-label="实盘开关">
+    const posMetric = summarizeLivePositionMetric(view.positions, saved.limits.maxOpen, usd(saved.limits.perTradeUsd, 0));
+    return <section className="panel" aria-label="实盘开关">
     <div className="panel-heading"><h2>实盘</h2><span className="muted">在「总览」给配对选自适应或普通即加入实盘；凭据在「设置」</span></div>
     <div className="vl-actions vl-pause">
       {saved.on ? view.halt ? <Badge tone="bad">已停止</Badge> : <Badge tone="ok">实盘运行中</Badge> : <Badge tone="warn">实盘关闭</Badge>}
@@ -249,7 +250,7 @@ function SwitchPanel({ stateView, view, onChanged }: { stateView?: StateView; vi
     <section className="vl-metrics" aria-label="实盘汇总">
       <Metric label="实盘累计净盈亏" value={signedUsd(view.totals.netUsd)} tone={tone(view.totals.netUsd)} foot={`${view.totals.trades} 笔，胜率 ${view.totals.trades ? percent(view.totals.wins / view.totals.trades) : '—'}`} />
       <Metric label="今日（UTC）" value={signedUsd(view.todayNetUsd)} tone={tone(view.todayNetUsd)} foot={`亏损上限 ${usd(saved.limits.dailyLossUsd, 0)}`} />
-      <Metric label="实盘持仓" value={`${view.positions.length} / ${saved.limits.maxOpen} 笔`} foot={`单笔 ≤ ${usd(saved.limits.perTradeUsd, 0)}`} />
+      <Metric label="实盘持仓" value={posMetric.value} foot={posMetric.foot} />
     </section>
     {view.lastSkip ? <p className="vl-note">最近一次没有开仓：{stampText(view.lastSkip.at)} {pairLabel(view.lastSkip.symbol).symbol}（{pairLabel(view.lastSkip.symbol).short}），{view.lastSkip.reason}</p> : null}
     {(view.privateStreams.lighter || view.privateStreams.rh || view.entropyExec || view.skipStats.total > 0) ? <div className="vl-live-status">
@@ -379,7 +380,16 @@ function KeyForm({ venue, configured, onChanged }: { venue: KeyVenue; configured
 function PositionsPanel({ view, onChanged }: { view: LiveView; onChanged: () => Promise<void> }) {
   const positionsRef = useRef(view.positions);
   positionsRef.current = view.positions;
+  const marksRef = useRef(view.marks);
+  marksRef.current = view.marks;
+  const nowRef = useRef(view.now);
+  nowRef.current = view.now;
+  const [expandedKeys, setExpandedKeys] = useState<Record<string, boolean>>({});
   const write = useGuardedWrite();
+  const rows = useMemo(() => groupLivePositions(view.positions, view.marks, view.now), [view.positions, view.marks, view.now]);
+  const toggleGroup = (key: string, defaultExpanded: boolean) => {
+    setExpandedKeys(prev => ({ ...prev, [key]: !(prev[key] ?? defaultExpanded) }));
+  };
   const close = (position: LivePosition) => write.confirmAndRun({
     key: `close:${position.id}`,
     canRun: () => canManualClosePosition(position),
@@ -388,6 +398,41 @@ function PositionsPanel({ view, onChanged }: { view: LiveView; onChanged: () => 
     send: () => dexCommand('live-close', { id: position.id }),
     done: () => { void onChanged(); return '已开始平仓，结果见下方'; },
   });
+  const closeNet = (group: LivePositionGroup) => {
+    const confirmedIds = [...group.closeableIds].sort();
+    const label = pairLabel(group.symbol);
+    const dirText = directionLabel(group.direction, label.a, label.b);
+    const partialNote = confirmedIds.length < group.slices.length
+      ? `（组内共 ${group.slices.length} 片，本次仅平可平的 ${confirmedIds.length} 片）`
+      : '';
+    const pnlText = group.estNetUsd !== null ? `，估算净浮盈 ${signedUsd(group.estNetUsd)}` : '';
+    return write.confirmAndRun({
+      key: `close-net:${group.key}`,
+      canRun: () => confirmedIds.length > 0 && !group.closeBlockedByCarrierOrPending,
+      confirm: {
+        message: `一键平掉 ${label.symbol}（${label.short} · ${dirText}）的净仓位共 ${confirmedIds.length} 片${partialNote}？A 腿合计 ${price(group.closeableQtyA)} ${view.venueNames[group.aLeg.venue]}，B 腿合计 ${price(group.closeableQtyB)} ${view.venueNames[group.bLeg.venue]}${pnlText}。优先发 1 笔并发只减仓汇总单，未成尾量自动宽滑点平净。`,
+        title: '一键平净仓',
+        confirmLabel: confirmedIds.length < group.slices.length ? `确认平可平（${confirmedIds.length}/${group.slices.length}）` : `确认平净仓（${confirmedIds.length} 片）`,
+        tone: 'danger',
+      },
+      afterConfirm: () => {
+        const latest = groupLivePositions(positionsRef.current, marksRef.current, nowRef.current)
+          .find((item): item is LivePositionGroup => item.kind === 'group' && item.key === group.key);
+        if (!latest || latest.closeBlockedByCarrierOrPending) {
+          void write.dialog.alert('确认期间该标的持仓已变化或已有协调/在途订单执行，已取消本次平净仓，请核对后再试', { title: '持仓已变更', tone: 'warning' });
+          return false;
+        }
+        const latestIds = [...latest.closeableIds].sort();
+        if (latestIds.length !== confirmedIds.length || latestIds.some((id, idx) => id !== confirmedIds[idx])) {
+          void write.dialog.alert('确认期间该标的可平切片集合已变化，已取消本次平净仓，请核对后再试', { title: '持仓已变更', tone: 'warning' });
+          return false;
+        }
+        return true;
+      },
+      send: () => dexCommand('live-close', netCloseBody(group.symbol, group.direction, confirmedIds)),
+      done: () => { void onChanged(); return `已发出 ${label.symbol} 一键平净仓（${confirmedIds.length} 片），进展见下方`; },
+    });
+  };
   const dismiss = (position: LivePosition) => write.confirmAndRun({
     key: `dismiss:${position.id}`,
     canRun: () => position.state === 'stuck',
@@ -396,36 +441,126 @@ function PositionsPanel({ view, onChanged }: { view: LiveView; onChanged: () => 
     send: () => dexCommand('live-dismiss', { id: position.id, confirm: 'DISMISS' }),
     done: () => { void onChanged(); return '已标记为结束'; },
   });
+  const carrierBadgeText = (position: LivePosition): string => {
+    if (position.l2NetExec?.mode === 'cross_zero_flip') return '一枪跨零翻仓中';
+    if (position.l2NetExec?.closeReason === 'manual') return '一键平净仓中';
+    return '跨片平仓中';
+  };
+  const renderPositionRow = (
+    position: LivePosition,
+    cells: ReturnType<typeof positionMarkCells>,
+    options?: { rowClass?: string; sliceIndex?: number },
+  ) => {
+    const label = pairLabel(position.symbol);
+    const isSlice = options?.sliceIndex !== undefined;
+    return <tr key={position.id} className={options?.rowClass}>
+      <td>
+        {isSlice ? <div className="vl-pos-slice-id"><span>片 {options.sliceIndex! + 1}</span><small>{stampText(position.openedAt)}</small></div>
+          : <><span className="vl-symbol">{label.symbol}</span><small>{label.short} · {directionLabel(position.direction, label.a, label.b)}</small></>}
+      </td>
+      <td><Badge tone={STATE_TONE[position.state]}>{STATE_TEXT[position.state]}</Badge>
+        {position.openMode === 'parallel_ioc' ? <Badge tone="info">并发 IOC</Badge> : null}
+        {position.strategy?.arb ? <Badge>自适应</Badge> : null}
+        {position.l2NetExec ? <Badge tone="info">{carrierBadgeText(position)}</Badge> : null}
+        {position.closingBy ? <Badge tone="warn">协调锁定中</Badge> : null}
+        {[position.pending, position.pendingB].map(order => order && <small key={order.clientId}>{position[order.leg].venue} · {position[order.leg].symbol} · 订单 {order.clientId}</small>)}
+        {position.state === 'stuck' && [position.a, position.b].map(leg => <small key={leg.venue}>{leg.venue} · 原账户指纹 {leg.accountHash ?? '旧记录未保存'}</small>)}
+        {position.note ? <small className="vl-live-note">{position.note}</small> : null}</td>
+      <td className={`num${cells.pnlTone ? ` vl-${cells.pnlTone}` : ''}`}>{cells.pnl}{cells.pnlFoot ? <small>{cells.pnlFoot}</small> : null}</td>
+      <td className="num">{cells.entry}{cells.entryFoot ? <small>{cells.entryFoot}</small> : null}</td>
+      <td className="num" title={cells.exitTitle || undefined}>{cells.exit}{cells.exitFoot ? <small>{cells.exitFoot}</small> : null}</td>
+      <td className={`num${cells.stopWarn ? ' vl-warn' : ''}`}>{cells.stop}{cells.stopFoot ? <small>{cells.stopFoot}</small> : null}</td>
+      <td className="num">{cells.hold}{cells.holdFoot ? <small>{cells.holdFoot}</small> : null}</td>
+      <td className="num">{price(legQty(position, 'a'))} @ {price(avg(position.a.entryQuote, position.a.qty))}<small>{view.venueNames[position.a.venue]} {position.a.side === 'buy' ? '多' : '空'}{position.a.estimated ? ' · 估' : ''}</small></td>
+      <td className="num">{price(legQty(position, 'b'))} @ {price(avg(position.b.entryQuote, position.b.qty))}<small>{view.venueNames[position.b.venue]} {position.b.side === 'buy' ? '多' : '空'}{position.b.estimated ? ' · 估' : ''}</small></td>
+      <td className="vl-stick">{canManualClosePosition(position) ? <button type="button" className="button secondary" disabled={write.busy !== null} onClick={() => void close(position)}>{write.busy === `close:${position.id}` ? <LoaderCircle size={14} className="spin" aria-hidden="true" /> : <X size={14} aria-hidden="true" />}平仓</button>
+        : position.state === 'stuck' ? <button type="button" className="button secondary" disabled={write.busy !== null} onClick={() => void dismiss(position)}>已人工处理</button> : null}</td>
+    </tr>;
+  };
   return <section className="panel" aria-label="实盘持仓">
-    <div className="panel-heading"><h2>实盘持仓</h2><span className="muted">数量与均价来自交易所的成交回报；浮盈、价差与平仓线单位为基点，按最新样本估算</span></div>
+    <div className="panel-heading"><h2>实盘持仓</h2><span className="muted">同标的同向多片合并展示净仓位，点击行首展开每片明细；浮盈、价差与平仓线单位为基点</span></div>
     {write.message ? <div className="vl-actions vl-pause"><Callout tone={write.message.tone}>{write.message.text}</Callout></div> : null}
-    {view.positions.length ? <div className="vl-table"><table>
+    {rows.length ? <div className="vl-table"><table>
       <thead><tr><th>标的 · 方向</th><th>状态</th>
         <th className="num" title="按可成交价现在平掉相对入场的基点（不含手续费）；小字是按两腿实际成交均价、扣掉开平双边手续费后的估算净额（不计全局模拟滑点）">浮盈</th>
         <th className="num" title="按两腿实际成交均价算的入场价差；小字是开仓信号里的价差，以及实际成交比信号好还是差多少基点（已按方向换算）">入场价差</th>
         <th className="num" title="中间价还偏离现在的基线多少 / 当前有效出场线（自适应单向收紧并随持有时间向保利位衰减）；降到出场线及以下回归平仓，悬停看开仓出场线与基线">偏离 / 出场线</th>
         <th className="num" title="浮亏到止损线还差多少基点">距止损</th>
         <th className="num" title="已持有 / 最长持有">持有</th><th className="num">A 腿 数量 @ 均价</th><th className="num">B 腿 数量 @ 均价</th><th className="vl-stick" /></tr></thead>
-      <tbody>{view.positions.map(position => { const label = pairLabel(position.symbol), cells = positionMarkCells(view.marks?.[position.id], view.now - position.openedAt, position); return <tr key={position.id}>
-        <td><span className="vl-symbol">{label.symbol}</span><small>{label.short} · {directionLabel(position.direction, label.a, label.b)}</small></td>
-        <td><Badge tone={STATE_TONE[position.state]}>{STATE_TEXT[position.state]}</Badge>
-          {position.openMode === 'parallel_ioc' ? <Badge tone="info">并发 IOC</Badge> : null}
-          {position.strategy?.arb ? <Badge>自适应</Badge> : null}
-          {position.l2NetExec ? <Badge tone="info">{position.l2NetExec.mode === 'cross_zero_flip' ? '一枪跨零翻仓中' : '跨片平仓中'}</Badge> : null}
-          {position.closingBy ? <Badge tone="warn">协调锁定中</Badge> : null}
-          {[position.pending, position.pendingB].map(order => order && <small key={order.clientId}>{position[order.leg].venue} · {position[order.leg].symbol} · 订单 {order.clientId}</small>)}
-          {position.state === 'stuck' && [position.a, position.b].map(leg => <small key={leg.venue}>{leg.venue} · 原账户指纹 {leg.accountHash ?? '旧记录未保存'}</small>)}
-          {position.note ? <small className="vl-live-note">{position.note}</small> : null}</td>
-        <td className={`num${cells.pnlTone ? ` vl-${cells.pnlTone}` : ''}`}>{cells.pnl}{cells.pnlFoot ? <small>{cells.pnlFoot}</small> : null}</td>
-        <td className="num">{cells.entry}{cells.entryFoot ? <small>{cells.entryFoot}</small> : null}</td>
-        <td className="num" title={cells.exitTitle || undefined}>{cells.exit}{cells.exitFoot ? <small>{cells.exitFoot}</small> : null}</td>
-        <td className={`num${cells.stopWarn ? ' vl-warn' : ''}`}>{cells.stop}{cells.stopFoot ? <small>{cells.stopFoot}</small> : null}</td>
-        <td className="num">{cells.hold}{cells.holdFoot ? <small>{cells.holdFoot}</small> : null}</td>
-        <td className="num">{price(legQty(position, 'a'))} @ {price(avg(position.a.entryQuote, position.a.qty))}<small>{view.venueNames[position.a.venue]} {position.a.side === 'buy' ? '多' : '空'}{position.a.estimated ? ' · 估' : ''}</small></td>
-        <td className="num">{price(legQty(position, 'b'))} @ {price(avg(position.b.entryQuote, position.b.qty))}<small>{view.venueNames[position.b.venue]} {position.b.side === 'buy' ? '多' : '空'}{position.b.estimated ? ' · 估' : ''}</small></td>
-        <td className="vl-stick">{canManualClosePosition(position) ? <button type="button" className="button secondary" disabled={write.busy !== null} onClick={() => void close(position)}>{write.busy === `close:${position.id}` ? <LoaderCircle size={14} className="spin" aria-hidden="true" /> : <X size={14} aria-hidden="true" />}平仓</button>
-          : position.state === 'stuck' ? <button type="button" className="button secondary" disabled={write.busy !== null} onClick={() => void dismiss(position)}>已人工处理</button> : null}</td>
-      </tr>; })}</tbody></table></div> : <TableEmpty>{view.settings.on ? '没有实盘持仓，等待勾选的配对出现开仓信号' : '实盘关闭，没有实盘持仓'}</TableEmpty>}
+      <tbody>{rows.map(item => {
+        if (item.kind === 'carrier') {
+          return renderPositionRow(item.position, item.cells, { rowClass: 'vl-pos-carrier' });
+        }
+        if (item.slices.length === 1) {
+          return renderPositionRow(item.slices[0]!, item.cells);
+        }
+        const label = pairLabel(item.symbol);
+        const expanded = expandedKeys[item.key] ?? item.hasStuck;
+        const visibleSlices = expanded
+          ? item.slices.map((slice, index) => ({ slice, index }))
+          : item.slices.map((slice, index) => ({ slice, index })).filter(({ slice }) => slice.state === 'stuck');
+        const closeLabel = item.closeableIds.length < item.slices.length
+          ? `平可平 (${item.closeableIds.length}/${item.slices.length})`
+          : '平净仓';
+        return <Fragment key={item.key}>
+          <tr className={`vl-pos-group${item.hasStuck ? ' vl-pos-has-stuck' : ''}`}>
+            <td>
+              <div className="vl-pos-group-head">
+                <button
+                  type="button"
+                  className="vl-pos-toggle"
+                  aria-expanded={expanded}
+                  aria-label={`${expanded ? '收起' : '展开'} ${label.symbol} ${item.slices.length} 笔切片明细`}
+                  onClick={() => toggleGroup(item.key, item.hasStuck)}
+                >
+                  {expanded ? <ChevronDown size={14} aria-hidden="true" /> : <ChevronRight size={14} aria-hidden="true" />}
+                </button>
+                <div className="vl-pos-group-title">
+                  <span><span className="vl-symbol">{label.symbol}</span> <Badge tone="info">{item.slices.length} 片</Badge></span>
+                  <small>{label.short} · {directionLabel(item.direction, label.a, label.b)}</small>
+                </div>
+              </div>
+            </td>
+            <td>
+              <div className="vl-pos-badges">
+                {item.stateCounts.map(({ state, count }) => (
+                  <Badge key={state} tone={STATE_TONE[state]}>{STATE_TEXT[state]}{count > 1 || item.stateCounts.length > 1 ? ` ×${count}` : ''}</Badge>
+                ))}
+                {item.lockedCount > 0 ? <Badge tone="warn">协调锁定 ×{item.lockedCount}</Badge> : null}
+                {item.hasParallel ? <Badge tone="info">并发 IOC</Badge> : null}
+                {item.hasArb ? <Badge>自适应</Badge> : null}
+              </div>
+              {item.hasStuck ? <small className="vl-live-note vl-warn">含需人工处理切片，已在下方直接展开</small> : null}
+            </td>
+            <td className={`num${item.cells.pnlTone ? ` vl-${item.cells.pnlTone}` : ''}`}>{item.cells.pnl}{item.cells.pnlFoot ? <small>{item.cells.pnlFoot}</small> : null}</td>
+            <td className="num">{item.cells.entry}{item.cells.entryFoot ? <small>{item.cells.entryFoot}</small> : null}</td>
+            <td className="num" title={item.cells.exitTitle || undefined}>{item.cells.exit}{item.cells.exitFoot ? <small>{item.cells.exitFoot}</small> : null}</td>
+            <td className={`num${item.cells.stopWarn ? ' vl-warn' : ''}`}>{item.cells.stop}{item.cells.stopFoot ? <small>{item.cells.stopFoot}</small> : null}</td>
+            <td className="num">{item.cells.hold}{item.cells.holdFoot ? <small>{item.cells.holdFoot}</small> : null}</td>
+            <td className="num">{price(item.aLeg.remQty)} @ {price(item.aLeg.avgPrice)}<small>{view.venueNames[item.aLeg.venue]} {item.aLeg.side === 'buy' ? '多' : '空'}{item.aLeg.estimated ? ' · 估' : ''}</small></td>
+            <td className="num">{price(item.bLeg.remQty)} @ {price(item.bLeg.avgPrice)}<small>{view.venueNames[item.bLeg.venue]} {item.bLeg.side === 'buy' ? '多' : '空'}{item.bLeg.estimated ? ' · 估' : ''}</small></td>
+            <td className="vl-stick">
+              {item.closeableIds.length > 0 ? (
+                <button
+                  type="button"
+                  className="button secondary"
+                  disabled={write.busy !== null || item.closeBlockedByCarrierOrPending}
+                  title={item.closeBlockedByCarrierOrPending ? '该标的有协调单或在途订单正在执行，请稍候' : undefined}
+                  onClick={() => void closeNet(item)}
+                >
+                  {write.busy === `close-net:${item.key}` ? <LoaderCircle size={14} className="spin" aria-hidden="true" /> : <X size={14} aria-hidden="true" />}
+                  {closeLabel}
+                </button>
+              ) : null}
+            </td>
+          </tr>
+          {visibleSlices.map(({ slice, index }) => renderPositionRow(
+            slice,
+            positionMarkCells(view.marks?.[slice.id], view.now - slice.openedAt, slice),
+            { rowClass: 'vl-pos-slice', sliceIndex: index },
+          ))}
+        </Fragment>;
+      })}</tbody></table></div> : <TableEmpty>{view.settings.on ? '没有实盘持仓，等待勾选的配对出现开仓信号' : '实盘关闭，没有实盘持仓'}</TableEmpty>}
   </section>;
 }
 

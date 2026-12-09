@@ -156,6 +156,8 @@ export interface L2NetExecMeta {
   oldTotalNotionalUsd: number;
   oldDirection: Direction;
   phase: 'executing' | 'settling';
+  /** 手动一键平净仓传入 'manual'；缺省按自动跨片减仓 'rolling_unwind' 处理。 */
+  closeReason?: string;
 }
 /** 开仓信号：方向、名义、持续确认时刻与策略读数。 */
 export interface LiveSignal {
@@ -452,6 +454,8 @@ export function createLiveTrader(deps: LiveDeps) {
     !l2Band || clipPolicy?.l2PreSendGuard !== false;
   const isClosingLocked = (position: LivePosition): boolean =>
     Boolean(position.closingBy && active.has(position.closingBy));
+  const isManualCrossUnwind = (position: LivePosition): boolean =>
+    position.l2NetExec?.mode === 'cross_unwind' && position.l2NetExec.closeReason === 'manual';
   const l2NetTargetIds = (position: LivePosition | undefined, explicit?: ReadonlySet<string>): ReadonlySet<string> | undefined => {
     if (explicit?.size) return explicit;
     if (!position?.l2NetExec?.targets.length) return undefined;
@@ -1091,12 +1095,14 @@ export function createLiveTrader(deps: LiveDeps) {
       .map(spec => ({ spec, pos: active.get(spec.id) }))
       .filter((item): item is { spec: L2NetTarget; pos: LivePosition } => Boolean(item.pos));
 
+    const reason = meta.closeReason ?? 'rolling_unwind';
+    const isManual = reason === 'manual';
     const minCooldown = isRollingPosition(position)
       ? 1_000
-      : Math.max(1_000, deps.cooldownMs?.(position.symbol, 'rolling_unwind') ?? 1_000);
+      : Math.max(1_000, deps.cooldownMs?.(position.symbol, reason) ?? 1_000);
     const cooldownDuration = Math.max(
       minCooldown,
-      position.strategy?.clipPolicy?.clipCooldownMs ?? (deps.cooldownMs?.(position.symbol, 'rolling_unwind') ?? 1_000),
+      position.strategy?.clipPolicy?.clipCooldownMs ?? (deps.cooldownMs?.(position.symbol, reason) ?? 1_000),
     );
     const cooldownUntil = time + cooldownDuration;
 
@@ -1117,19 +1123,32 @@ export function createLiveTrader(deps: LiveDeps) {
       copy.updatedAt = time;
       return copy;
     };
+    const fallbackToClosing = (src: LivePosition): LivePosition => {
+      const copy = unlockCopy(src);
+      copy.state = 'closing';
+      copy.closeReason = 'manual';
+      copy.closeSignalAt = time;
+      copy.tries = 0;
+      copy.retryAt = 0;
+      return copy;
+    };
 
     const traded = position.a.qty > 0 || position.b.qty > 0;
     const noOrdersEverSent = !traded && !position.orders?.length;
     const isZeroExec = execQtyA < stepA / 2 && execQtyB < stepB / 2;
 
     if (isZeroExec || !targetPositions.length) {
-      const unlocked = targetPositions.map(item => unlockCopy(item.pos));
+      const unlocked = targetPositions.map(item => (isManual && targetPositions.length > 0 ? fallbackToClosing(item.pos) : unlockCopy(item.pos)));
       if (noOrdersEverSent && store.deleteLive) {
         try {
           store.writeLiveTransaction(() => {
             for (const copy of unlocked) store.saveLive(copy);
             store.deleteLive!(position.id);
-            if (abortNote) store.event(time, 'live', position.symbol, `实盘未开成：${abortNote}`);
+            if (isManual && unlocked.length > 0) {
+              store.event(time, 'live', position.symbol, `一键平净仓汇总单未发出，已转入 ${unlocked.length} 笔切片宽滑点平仓${abortNote ? `：${abortNote}` : ''}`);
+            } else if (abortNote) {
+              store.event(time, 'live', position.symbol, `实盘未开成：${abortNote}`);
+            }
           });
         } catch (error) {
           position.retryAt = time + RETRY_MS;
@@ -1141,10 +1160,16 @@ export function createLiveTrader(deps: LiveDeps) {
         active.delete(position.id);
         hedgeFailSince.delete(position.id);
         revertCooldownUntil.delete(position.id);
+        if (isManual && unlocked.length > 0) {
+          dirty = true;
+          kick();
+        }
         return true;
       }
       const closeReason = traded ? 'single_leg' : 'not_filled';
-      const note = abortNote || position.note || (traded ? '协调单不对称成交已平回零' : '协调单未成交');
+      const note = isManual && unlocked.length > 0 && !traded
+        ? (abortNote ? `${abortNote}，已转入逐片宽滑点平仓` : '一键平净仓汇总单未成交，已转入逐片宽滑点平仓')
+        : (abortNote || position.note || (traded ? '协调单不对称成交已平回零' : '协调单未成交'));
       const { finishPending: _fp, partialClose: _pc, l2NetExec: _meta, ...record } = structuredClone(position);
       const closed: LivePosition = {
         ...record,
@@ -1200,6 +1225,10 @@ export function createLiveTrader(deps: LiveDeps) {
       if (row) summary?.add(row);
       if (pause) alert(`paused:${symbol}:${closed.id}`, `【DEX 价差实盘】${symbol} 连续两次单腿，已暂停这个配对的实盘；在实盘页恢复`);
       try { deps.onFinished?.(closed, cooldown); } catch (error) { log(`varlighter: 实盘结束后的状态刷新失败：${message(error)}`); }
+      if (isManual && unlocked.length > 0) {
+        dirty = true;
+        kick();
+      }
       return true;
     }
 
@@ -1236,6 +1265,13 @@ export function createLiveTrader(deps: LiveDeps) {
       const { pos, allocA, allocB } = allocs[index]!;
       const cCopy = unlockCopy(pos);
       if (allocA <= 0 && allocB <= 0) {
+        if (isManual) {
+          cCopy.state = 'closing';
+          cCopy.closeReason = 'manual';
+          cCopy.closeSignalAt = time;
+          cCopy.tries = 0;
+          cCopy.retryAt = 0;
+        }
         openedTargets.push(cCopy);
         updatedTargets.push(cCopy);
         continue;
@@ -1270,11 +1306,18 @@ export function createLiveTrader(deps: LiveDeps) {
       const fullyClosed = remainingOf(cCopy.a) < stepA / 2 && remainingOf(cCopy.b) < stepB / 2;
       if (fullyClosed) {
         cCopy.state = 'closed';
-        cCopy.closeReason = 'rolling_unwind';
+        cCopy.closeReason = reason;
         cCopy.closedAt = time;
         cCopy.netUsd = netOf(cCopy);
         closedTargets.push(cCopy);
       } else {
+        if (isManual) {
+          cCopy.state = 'closing';
+          cCopy.closeReason = 'manual';
+          cCopy.closeSignalAt = time;
+          cCopy.tries = 0;
+          cCopy.retryAt = 0;
+        }
         openedTargets.push(cCopy);
       }
       updatedTargets.push(cCopy);
@@ -1375,7 +1418,12 @@ export function createLiveTrader(deps: LiveDeps) {
           .filter(([key, end]) => parsePairKey(key) && Number.isFinite(end) && end > time));
         store.setState(COOLDOWN_KEY, cooldown, time);
         for (const closed of closedTargets) {
-          store.event(time, 'live', symbol, `实盘跨片平仓（rolling_unwind）：净 ${fmt(closed.netUsd!, 2)} 美元`);
+          store.event(time, 'live', symbol, isManual
+            ? `实盘一键平净仓（manual）：净 ${fmt(closed.netUsd!, 2)} 美元`
+            : `实盘跨片平仓（${reason}）：净 ${fmt(closed.netUsd!, 2)} 美元`);
+        }
+        if (isManual && openedTargets.length > 0) {
+          store.event(time, 'live', symbol, `一键平净仓剩余 ${openedTargets.length} 笔尾量，已转入宽滑点平仓重试`);
         }
         if (pNew) {
           store.event(time, 'live', symbol, `实盘一枪跨零翻仓：反向新仓 ${VENUE_NAMES[pNew.a.venue]} ${pNew.a.side === 'buy' ? '买' : '卖'} ${fmt(pNew.a.qty, 6)}，${VENUE_NAMES[pNew.b.venue]} ${pNew.b.side === 'buy' ? '买' : '卖'} ${fmt(pNew.b.qty, 6)}`);
@@ -1408,6 +1456,10 @@ export function createLiveTrader(deps: LiveDeps) {
       active.set(pNew.id, pNew);
     } else {
       active.delete(position.id);
+    }
+    if (isManual && openedTargets.length > 0) {
+      dirty = true;
+      kick();
     }
     hedgeFailSince.delete(position.id);
     revertCooldownUntil.delete(position.id);
@@ -1757,10 +1809,14 @@ export function createLiveTrader(deps: LiveDeps) {
 
   /** 草稿与最终发包共用此检查。排除本笔已占的席位与保证金，再核对两腿。 */
   function firstLegProblem(position: LivePosition): string | null {
+    const meta = position.l2NetExec;
+    if (isManualCrossUnwind(position) && meta) {
+      if (!legInfo(position, 'a') || !legInfo(position, 'b')) return '缺少腿部规格信息';
+      return l2TargetsProblem(position, meta);
+    }
     if (now() - position.openedAt > INTENT_MAX_AGE_MS) return '开仓意图已过期，没有下单';
     const pair = deps.pairOf(position.symbol);
     if (!pair) return '当前目录没有这个配对';
-    const meta = position.l2NetExec;
     if (meta) {
       const targetErr = l2TargetsProblem(position, meta);
       if (targetErr) return targetErr;
@@ -1820,7 +1876,7 @@ export function createLiveTrader(deps: LiveDeps) {
         if (position.closingBy) {
           if (active.has(position.closingBy)) return;
           delete position.closingBy;
-          if (position.state === 'closing' && !position.pending && !position.pendingB) {
+          if (position.state === 'closing' && !position.pending && !position.pendingB && position.closeReason !== 'manual') {
             position.state = 'open';
             position.closeReason = null;
             delete position.closeSignalAt;
@@ -1830,7 +1886,7 @@ export function createLiveTrader(deps: LiveDeps) {
         }
         const binding = bindingProblem(position, deps.keys.read().keys);
         if (binding) {
-          if (binding === '交易凭据已不在，无法继续下单' && position.state === 'opening' && position.step === 'a' && !position.pending && !position.pendingB && !position.orders?.length && !position.a.qty && !position.b.qty && position.a.accountHash && position.b.accountHash) {
+          if (binding === '交易凭据已不在，无法继续下单' && !isManualCrossUnwind(position) && position.state === 'opening' && position.step === 'a' && !position.pending && !position.pendingB && !position.orders?.length && !position.a.qty && !position.b.qty && position.a.accountHash && position.b.accountHash) {
             if (position.l2NetExec) settleL2NetExec(position, '凭据已不在，没有下单');
             else finish(position, 'not_filled', '凭据已不在，没有下单');
           } else {
@@ -1928,9 +1984,10 @@ export function createLiveTrader(deps: LiveDeps) {
         }));
         const applyTargetLock = (at: number) => {
           if (!lockSnapshots) return;
+          const lockReason = meta?.closeReason ?? 'rolling_unwind';
           for (const item of lockSnapshots) {
             item.pos.state = 'closing';
-            item.pos.closeReason = 'rolling_unwind';
+            item.pos.closeReason = lockReason;
             item.pos.closingBy = position.id;
             item.pos.updatedAt = at;
           }
@@ -2001,7 +2058,60 @@ export function createLiveTrader(deps: LiveDeps) {
           if (pos.strategy && prevNotional !== undefined) pos.strategy.notionalUsd = prevNotional;
           return false;
         };
+        const manualCrossUnwind = isManualCrossUnwind(position);
         if (position.step === 'a') {
+          if (parallel && manualCrossUnwind && meta) {
+            const siblingPending = [...active.values()].some(other => other.id !== position.id
+              && other.closingBy !== position.id
+              && other.state !== 'stuck' && other.state !== 'closed'
+              && (other.pending !== null || (other.pendingB ?? null) !== null)
+              && ((other.a.venue === position.a.venue && other.a.symbol === position.a.symbol)
+                || (other.b.venue === position.b.venue && other.b.symbol === position.b.symbol)
+                || (other.a.venue === position.b.venue && other.a.symbol === position.b.symbol)
+                || (other.b.venue === position.a.venue && other.b.symbol === position.a.symbol)));
+            if (siblingPending) { position.retryAt = now() + 200; deps.wake?.(200); return; }
+            const targetErr = l2TargetsProblem(position, meta);
+            if (targetErr) { settleL2NetExec(position, targetErr); return; }
+            const qa = deps.quote(a);
+            if (!qa) { waitQuote(position, position.a.venue); return; }
+            const qb = deps.quote(b);
+            if (!qb) { waitQuote(position, position.b.venue); return; }
+            position.waitSince = null;
+            const { qty, bQty } = position.plan;
+            if (qty === undefined || bQty === undefined || !(qty > 0 && bQty > 0)) {
+              settleL2NetExec(position, '一键平净仓数量不完整');
+              return;
+            }
+            const wideSlip = Math.min(300, Math.max(50, settings.limits.slippageBps));
+            const expectedA = position.a.side === 'buy' ? qa.ask : qa.bid;
+            const expectedB = position.b.side === 'buy' ? qb.ask : qb.bid;
+            const [limitA] = limitPrice(a, position.a.side, expectedA, wideSlip);
+            const [limitB] = limitPrice(b, position.b.side, expectedB, wideSlip);
+            position.plan.limit = limitA;
+            position.plan.bLimit = limitB;
+            position.plan.expected = expectedA;
+            position.plan.bExpected = expectedB;
+            const signalAt = position.openedAt;
+            let sentBoth: boolean;
+            try {
+              sentBoth = await sendBatch(
+                position,
+                [
+                  { slot: 'pending', info: a, order: { leg: 'a', purpose: 'open', side: position.a.side, qty, limit: limitA, expectedPrice: expectedA, signalAt, reduceOnly: true }, openGuard: false },
+                  { slot: 'pendingB', info: b, order: { leg: 'b', purpose: 'hedge', side: position.b.side, qty: bQty, limit: limitB, expectedPrice: expectedB, signalAt, reduceOnly: true }, openGuard: false },
+                ],
+                () => { position.step = 'settle'; applyTargetLock(now()); },
+                () => { position.step = 'a'; rollbackTargetLock(); },
+                lockedTargets?.length ? lockedTargets : undefined,
+              );
+            } catch (error) {
+              if (error instanceof NotSentError) hedgeBlocked(position, error, '平仓单');
+              throw error;
+            }
+            hedgeFailSince.delete(position.id);
+            if (!sentBoth) return;
+            continue;
+          }
           if (parallel) {
             let requireAgentA: (() => void) | undefined;
             let requireAgentB: (() => void) | undefined;
@@ -2170,7 +2280,7 @@ export function createLiveTrader(deps: LiveDeps) {
           continue;
         }
         // settle 之一：第二腿没补齐时，在时限内按第一次定下的限价重试（第 23 节）；一档在限价之外只等不发。
-        const parallelShort = parallel && waitMs > 0 && position.tries === 0 && leadLeg.exitQty === 0 && shortOf() >= minHedge;
+        const parallelShort = parallel && !manualCrossUnwind && waitMs > 0 && position.tries === 0 && leadLeg.exitQty === 0 && shortOf() >= minHedge;
         const window = position.hedge ?? (parallelShort ? (position.hedge = { since: now(), sends: 0 }) : undefined);
         if (window && !window.over) {
           if (wideIocMode && window.sends >= 1) {
@@ -3330,19 +3440,249 @@ export function createLiveTrader(deps: LiveDeps) {
       staged.write();
       return staged.apply();
     },
-    /** 手动平一笔实盘持仓（包含可升级为立即强平的保利回归持仓）。 */
-    close(body: unknown, command?: DexCommandWrite): { ok: true } {
-      const position = isObject(body) && typeof body.id === 'string' ? active.get(body.id) : undefined;
-      if (!position) throw new LiveError('not_found', '没有这笔实盘持仓', 404);
-      if (position.finishPending) throw new LiveError('busy', FINISH_WAIT_NOTE, 409);
-      if (isClosingLocked(position)) throw new LiveError('busy', '这笔持仓正处于跨片平仓/翻仓协调中，请稍候完成', 409);
-      if (position.l2NetExec) throw new LiveError('busy', '这笔跨片/跨零协调执行单正在对冲结算中，请稍候完成', 409);
-      if (position.state !== 'open' && !(position.state === 'closing' && (position.closeReason === 'revert' || position.closeReason === 'rolling_unwind'))) {
-        throw new LiveError('busy', position.state === 'stuck' ? '这笔持仓需要人工处理' : '这笔持仓正在开仓或平仓中', 409);
+    /** 手动平一笔实盘持仓，或按 (symbol, direction, ids) 一键原子平净仓（优先 1 笔并发 reduceOnly 汇总单，不平衡/单腿回退单事务批量平仓）。 */
+    close(body: unknown, command?: DexCommandWrite): { ok: true; count?: number; carrierId?: string } {
+      if (isObject(body) && typeof body.id === 'string') {
+        const position = active.get(body.id);
+        if (!position) throw new LiveError('not_found', '没有这笔实盘持仓', 404);
+        if (position.finishPending) throw new LiveError('busy', FINISH_WAIT_NOTE, 409);
+        if (isClosingLocked(position)) throw new LiveError('busy', '这笔持仓正处于跨片平仓/翻仓协调中，请稍候完成', 409);
+        if (position.l2NetExec) throw new LiveError('busy', '这笔跨片/跨零协调执行单正在对冲结算中，请稍候完成', 409);
+        if (position.state !== 'open' && !(position.state === 'closing' && (position.closeReason === 'revert' || position.closeReason === 'rolling_unwind'))) {
+          throw new LiveError('busy', position.state === 'stuck' ? '这笔持仓需要人工处理' : '这笔持仓正在开仓或平仓中', 409);
+        }
+        requestClose(position, 'manual', now(), command);
+        kick();
+        return { ok: true };
       }
-      requestClose(position, 'manual', now(), command);
+      if (!isObject(body) || typeof body.symbol !== 'string' || (body.direction !== 'a_rich' && body.direction !== 'a_cheap') || !Array.isArray(body.ids)) {
+        throw new LiveError('not_found', '没有这笔实盘持仓', 404);
+      }
+      const { symbol, direction, ids: rawIds } = body;
+      if (rawIds.length === 0 || rawIds.length > 200) {
+        throw new LiveError('invalid', '平净仓切片列表无效', 400);
+      }
+      const seen = new Set<string>();
+      const targets: LivePosition[] = [];
+      for (const rawId of rawIds) {
+        if (typeof rawId !== 'string' || !rawId || seen.has(rawId)) {
+          throw new LiveError('invalid', '平净仓切片编号无效或重复', 400);
+        }
+        seen.add(rawId);
+        const pos = active.get(rawId);
+        if (!pos) throw new LiveError('not_found', '部分实盘持仓已不存在，请刷新后重试', 404);
+        if (pos.symbol !== symbol || pos.direction !== direction) {
+          throw new LiveError('invalid', '所选持仓不属于同一标的或方向', 400);
+        }
+        if (pos.finishPending) throw new LiveError('busy', FINISH_WAIT_NOTE, 409);
+        if (isClosingLocked(pos) || pos.l2NetExec) {
+          throw new LiveError('busy', '所选持仓正处于跨片平仓/翻仓协调中，请稍候完成', 409);
+        }
+        if (pos.state !== 'open' && !(pos.state === 'closing' && (pos.closeReason === 'revert' || pos.closeReason === 'rolling_unwind'))) {
+          throw new LiveError('busy', pos.state === 'stuck' ? '所选持仓包含需要人工处理的切片，请先单独处理' : '所选持仓包含正在开仓或平仓中的切片', 409);
+        }
+        if (pos.pending || pos.pendingB) {
+          throw new LiveError('busy', '所选持仓仍有在途订单，请稍候完成', 409);
+        }
+        targets.push(pos);
+      }
+      for (const other of active.values()) {
+        if (other.symbol !== symbol) continue;
+        if (other.l2NetExec) {
+          throw new LiveError('busy', '该标的当前有协调执行单正在运行，请稍候完成后再平净仓', 409);
+        }
+        if (other.state !== 'stuck' && other.state !== 'closed' && (other.pending || other.pendingB)) {
+          throw new LiveError('busy', '该标的当前有在途订单，请稍候完成后再平净仓', 409);
+        }
+      }
+      targets.sort((x, y) => x.openedAt - y.openedAt || x.id.localeCompare(y.id));
+      const time = now();
+      if (targets.length === 1) {
+        requestClose(targets[0]!, 'manual', time, command);
+        kick();
+        return { ok: true, count: 1 };
+      }
+
+      const keysNow = deps.keys.read().keys;
+      const firstTarget = targets[0]!;
+      const aInfo = legInfo(firstTarget, 'a'), bInfo = legInfo(firstTarget, 'b');
+      const uniformSpec = Boolean(aInfo && bInfo)
+        && targets.every(item =>
+          !item.singleLeg
+          && item.a.venue === firstTarget.a.venue
+          && item.b.venue === firstTarget.b.venue
+          && item.a.symbol === firstTarget.a.symbol
+          && item.b.symbol === firstTarget.b.symbol
+          && item.ratio === firstTarget.ratio
+          && item.a.accountHash === firstTarget.a.accountHash
+          && item.b.accountHash === firstTarget.b.accountHash
+          && bindingProblem(item, keysNow) === null);
+
+      const fallbackBatchClosing = (): { ok: true; count: number } => {
+        const nextCopies = targets.map(item => {
+          const copy = structuredClone(item);
+          copy.state = 'closing';
+          copy.closeReason = 'manual';
+          copy.closeSignalAt = time;
+          delete copy.partialClose;
+          copy.tries = 0;
+          copy.retryAt = 0;
+          copy.updatedAt = time;
+          return copy;
+        });
+        writeDexChange(command, nextCopies[0]!.id, () => {
+          store.writeLiveTransaction(() => {
+            for (const copy of nextCopies) store.saveLive(copy);
+            store.event(time, 'live', symbol, `实盘批量平仓（manual）：共 ${nextCopies.length} 笔切片`);
+          });
+        });
+        for (const copy of nextCopies) {
+          active.set(copy.id, copy);
+          revertCooldownUntil.delete(copy.id);
+        }
+        kick();
+        return { ok: true, count: nextCopies.length };
+      };
+
+      if (!uniformSpec || !aInfo || !bInfo) {
+        return fallbackBatchClosing();
+      }
+      const aDec = aInfo.market.sizeDecimals ?? null, bDec = bInfo.market.sizeDecimals ?? null;
+      const stepA = stepOf(aInfo), stepB = stepOf(bInfo);
+      const ratio = firstTarget.ratio;
+      const netTargets: L2NetTarget[] = targets.map(item => {
+        const remA = roundQtyDecimals(Math.max(0, remainingOf(item.a)), aDec);
+        const remB = roundQtyDecimals(Math.max(0, remainingOf(item.b)), bDec);
+        const pxA = item.a.qty > 0 ? item.a.entryQuote / item.a.qty : 0;
+        const pxB = item.b.qty > 0 ? item.b.entryQuote / item.b.qty : 0;
+        const estNotional = Math.max(remA * pxA, remB * pxB);
+        return {
+          id: item.id,
+          remA,
+          remB,
+          oldNotionalUsd: Number.isFinite(estNotional) && estNotional > 0 ? Math.round(estNotional * 100) / 100 : (item.strategy?.notionalUsd ?? 0),
+        };
+      });
+      const oldTotalA = roundQtyDecimals(netTargets.reduce((sum, item) => sum + item.remA, 0), aDec);
+      const oldTotalB = roundQtyDecimals(netTargets.reduce((sum, item) => sum + item.remB, 0), bDec);
+      const oldTotalNotionalUsd = Math.round(netTargets.reduce((sum, item) => sum + item.oldNotionalUsd, 0) * 100) / 100;
+      const { aQty: qA, bQty: qB } = quantizeBoundedPairQty(
+        Math.min(oldTotalA, oldTotalB / ratio),
+        ratio,
+        aInfo.market.sizeDecimals,
+        bInfo.market.sizeDecimals,
+        oldTotalA,
+        oldTotalB,
+      );
+      const balanced = qA >= stepA - 1e-12
+        && qB >= stepB - 1e-12
+        && Math.abs(oldTotalA - qA) < stepA * 0.99
+        && Math.abs(oldTotalB - qB) < stepB * 0.99;
+      if (!balanced) {
+        return fallbackBatchClosing();
+      }
+
+      const carrierDirection: Direction = direction === 'a_rich' ? 'a_cheap' : 'a_rich';
+      const sideA = opposite(firstTarget.a.side);
+      const sideB = opposite(firstTarget.b.side);
+      const qa = deps.quote(aInfo), qb = deps.quote(bInfo);
+      const wideSlip = Math.min(300, Math.max(50, settings.limits.slippageBps));
+      const fallbackPxA = firstTarget.a.qty > 0 ? firstTarget.a.entryQuote / firstTarget.a.qty : firstTarget.plan.limit;
+      const fallbackPxB = firstTarget.b.qty > 0 ? firstTarget.b.entryQuote / firstTarget.b.qty : (firstTarget.plan.bLimit ?? firstTarget.plan.limit);
+      const expectedA = qa ? (sideA === 'buy' ? qa.ask : qa.bid) : fallbackPxA;
+      const expectedB = qb ? (sideB === 'buy' ? qb.ask : qb.bid) : fallbackPxB;
+      const [limitA] = limitPrice(aInfo, sideA, expectedA, wideSlip);
+      const [limitB] = limitPrice(bInfo, sideB, expectedB, wideSlip);
+      const carrierId = `l${time.toString(36)}-${(++sequence).toString(36)}`;
+      const carrier: LivePosition = {
+        id: carrierId,
+        paperId: carrierId,
+        symbol,
+        direction: carrierDirection,
+        ratio,
+        state: 'opening',
+        step: 'a',
+        openMode: 'parallel_ioc',
+        openedAt: time,
+        updatedAt: time,
+        closedAt: null,
+        a: {
+          venue: firstTarget.a.venue,
+          ...(firstTarget.a.accountHash && { accountHash: firstTarget.a.accountHash }),
+          symbol: firstTarget.a.symbol,
+          side: sideA,
+          qty: 0,
+          entryQuote: 0,
+          exitQty: 0,
+          exitQuote: 0,
+          feesUsd: 0,
+          estimated: false,
+          ...(aInfo.market && { market: aInfo.market }),
+          ...(firstTarget.a.code && { code: firstTarget.a.code }),
+        },
+        b: {
+          venue: firstTarget.b.venue,
+          ...(firstTarget.b.accountHash && { accountHash: firstTarget.b.accountHash }),
+          symbol: firstTarget.b.symbol,
+          side: sideB,
+          qty: 0,
+          entryQuote: 0,
+          exitQty: 0,
+          exitQuote: 0,
+          feesUsd: 0,
+          estimated: false,
+          ...(bInfo.market && { market: bInfo.market }),
+          ...(firstTarget.b.code && { code: firstTarget.b.code }),
+        },
+        plan: { qty: qA, limit: limitA, bQty: qB, bLimit: limitB, expected: expectedA, bExpected: expectedB },
+        pending: null,
+        tries: 0,
+        retryAt: 0,
+        closeReason: null,
+        singleLeg: false,
+        netUsd: null,
+        note: '',
+        l2NetExec: {
+          mode: 'cross_unwind',
+          closeReason: 'manual',
+          targets: netTargets,
+          oldTotalA,
+          oldTotalB,
+          oldTotalNotionalUsd,
+          oldDirection: direction,
+          phase: 'executing',
+        },
+        ...(firstTarget.strategy && {
+          strategy: {
+            ...firstTarget.strategy,
+            notionalUsd: oldTotalNotionalUsd,
+          },
+        }),
+      };
+      const lockedCopies = targets.map(item => {
+        const copy = structuredClone(item);
+        copy.state = 'closing';
+        copy.closeReason = 'manual';
+        copy.closingBy = carrierId;
+        copy.closeSignalAt = time;
+        delete copy.partialClose;
+        copy.updatedAt = time;
+        return copy;
+      });
+      writeDexChange(command, carrierId, () => {
+        store.writeLiveTransaction(() => {
+          for (const copy of lockedCopies) store.saveLive(copy);
+          store.saveLive(carrier);
+          store.event(time, 'live', symbol, `实盘一键平净仓（manual）：合并 ${lockedCopies.length} 笔切片，A ${fmt(qA, 6)} / B ${fmt(qB, 6)}`);
+        });
+      });
+      for (const copy of lockedCopies) {
+        active.set(copy.id, copy);
+        revertCooldownUntil.delete(copy.id);
+      }
+      active.set(carrier.id, carrier);
       kick();
-      return { ok: true };
+      return { ok: true, count: lockedCopies.length, carrierId };
     },
     /** 人工在交易所处理完一笔卡住的持仓后，把它标记为已结束（不发任何单）。 */
     dismiss(body: unknown, command?: DexCommandWrite): { ok: true } {

@@ -11,8 +11,8 @@ import {
   parseState, directionSides, entryProgress, isLegacyUnlinked, isVarPair, overviewRowMatchesEnabled, pairLabel, pairModeBody, pairModeConfirmOptions, pairStrategyMode, partitionLivePairs, rebateAudit,
   settingsBody, signal, sortRows, toggleConfirmed, usd, varLighterHref, VARLIGHTER_TABS, reasonLabel, formatRatePct, liveExecFields, liveExecForm,
   parseLiveExec, tradeTelemetrySummary, RECORD_VENUE_OPTIONS, RECORD_SYMBOLS_MAX, recordCandidates, recordSymbolInput, recordSymbolLegs, recordingStatus, recordingToggleBody, baselineMissing,
-  breakdownRows, canManualClosePosition, firstLegMissRate, firstLegMissed, firstLegSent, followServerForm, gateNote, hasLiveKeyForVenue, liveCandidateStatus, liveLimitsForm, liveOutcomes,
-  liveSwitchForm, msText, orderTelemetryStats, outcomeCounts, outcomeText, parseLiveLimits, positionMarkCells, quantile, rangeFieldErrors, sameLiveForm, tradedPositions, untradedPositions,
+  breakdownRows, canManualClosePosition, firstLegMissRate, firstLegMissed, firstLegSent, followServerForm, gateNote, groupLivePositions, hasLiveKeyForVenue, liveCandidateStatus, liveLimitsForm, liveOutcomes,
+  liveSwitchForm, msText, netCloseBody, orderTelemetryStats, outcomeCounts, outcomeText, parseLiveLimits, positionMarkCells, quantile, rangeFieldErrors, sameLiveForm, summarizeLivePositionMetric, tradedPositions, untradedPositions,
   BRAKE_EXEC_KEYS, CORE_EXEC_KEYS, LIVE_EXEC_FIELDS, LIVE_EXEC_RANGES, LIVE_LIMIT_FIELDS, LIVE_LIMIT_RANGES,
   refRecordingConnection, formatDbBytes,
   ACCOUNTS_VIEW_PATH, accountHealthBadge, duplicateAccountNote, equityChartPoints, formatCurrencyAmount, parseAccountsView, signedCurrencyAmount, summaryCoverage, venueEquityEmpty, venuePnlChart,
@@ -553,6 +553,99 @@ test('live position mark cells and breakdown rows degrade to dashes', () => {
   assert.equal(breakdownRows([{ key: 'not_a_reason', trades: 0, wins: 0, netUsd: 0 }], 'reason')[0].winRate, null);
   assert.equal(breakdownRows([{ key: 'stop', trades: 1, wins: 0, netUsd: -1 }], 'reason')[0].label, '止损');
   assert.equal(breakdownRows([{ key: '2026-01-02', trades: 1, wins: 1, netUsd: 1 }], 'day')[0].label, '2026-01-02');
+});
+
+test('实盘持仓合并净仓位、剩余量加权均价、载体隔离与顶部指标口径', () => {
+  const now = 1_700_000_000_000;
+  const mkPos = (id, extra = {}) => ({
+    id,
+    symbol: 'xyz:NVDA|entropy:NVDA',
+    direction: 'a_cheap',
+    ratio: 1,
+    state: 'open',
+    step: 'settle',
+    openMode: 'parallel_ioc',
+    openedAt: now - 600_000,
+    updatedAt: now - 600_000,
+    closedAt: null,
+    a: { venue: 'xyz', symbol: 'xyz:NVDA', side: 'buy', qty: 2, entryQuote: 200, exitQty: 0, exitQuote: 0, feesUsd: 0.02, estimated: false },
+    b: { venue: 'entropy', symbol: 'io:NVDA', side: 'sell', qty: 2, entryQuote: 200.4, exitQty: 0, exitQuote: 0, feesUsd: 0.01, estimated: false },
+    plan: { qty: 2, limit: 100 },
+    pending: null,
+    tries: 0,
+    retryAt: 0,
+    closeReason: null,
+    singleLeg: false,
+    netUsd: null,
+    note: '',
+    strategy: { notionalUsd: 200, entrySpread: 20, entryBaseline: 0, entryRegime: 'rth', aFeeBps: 0.9, bFeeBps: 0.2, estimated: false, arb: true, l2Band: true },
+    ...extra,
+  });
+
+  // 同标的同向 2 片（第 2 片已部分减仓一半，剩余 1 股 @ 104；第 1 片剩余 2 股 @ 100 → 剩余量加权均价应为 (2*100 + 1*104)/3 = 101.333...）
+  const s1 = mkPos('s1', { openedAt: now - 1_800_000 });
+  const s2 = mkPos('s2', {
+    openedAt: now - 600_000,
+    a: { venue: 'xyz', symbol: 'xyz:NVDA', side: 'buy', qty: 2, entryQuote: 208, exitQty: 1, exitQuote: 105, feesUsd: 0.02, estimated: true },
+    b: { venue: 'entropy', symbol: 'io:NVDA', side: 'sell', qty: 2, entryQuote: 208.8, exitQty: 1, exitQuote: 105, feesUsd: 0.01, estimated: false },
+  });
+  // 同标的反向 1 片（不应与 a_cheap 混并）
+  const opp = mkPos('opp', { direction: 'a_rich', openedAt: now - 300_000 });
+  // 载体单（应独立渲染，绝不计入切片累加，且阻塞同标的平净仓）
+  const carrier = mkPos('c1', {
+    state: 'opening',
+    direction: 'a_rich',
+    l2NetExec: { mode: 'cross_unwind', closeReason: 'manual', targets: [{ id: 's1', remA: 2, remB: 2, oldNotionalUsd: 200 }], oldTotalA: 2, oldTotalB: 2, oldTotalNotionalUsd: 200, oldDirection: 'a_cheap', phase: 'executing' },
+  });
+  // 另一标的混合 stuck + open
+  const aaplOpen = mkPos('a1', { symbol: 'xyz:AAPL|entropy:AAPL', openedAt: now - 900_000 });
+  const aaplStuck = mkPos('a2', { symbol: 'xyz:AAPL|entropy:AAPL', state: 'stuck', openedAt: now - 1_200_000, note: '平不掉' });
+
+  const marks = {
+    s1: { at: now, pnlBps: 10, netUsd: 0.2, estimated: false, signalSpread: 18, entrySpread: 20, entryBaseline: 0, baseline: 0, deviation: 5, exitBps: 1, stopBps: 20, maxHoldMinutes: 120, dualRail: true },
+    s2: { at: now, pnlBps: 4, netUsd: 0.04, estimated: true, signalSpread: 22, entrySpread: 20, entryBaseline: 0, baseline: 0, deviation: 5, exitBps: 1, stopBps: 20, maxHoldMinutes: 120, dualRail: true },
+    a1: { at: now, pnlBps: -16, netUsd: -0.32, estimated: false, signalSpread: 10, entrySpread: 10, entryBaseline: 0, baseline: 0, deviation: 2, exitBps: 1, stopBps: 20, maxHoldMinutes: 60 },
+    a2: { at: now, pnlBps: null, netUsd: null, estimated: false, signalSpread: 10, entrySpread: 10, entryBaseline: 0, baseline: 0, deviation: null, exitBps: 1, stopBps: 20, maxHoldMinutes: 60 },
+  };
+
+  const rows = groupLivePositions([s2, carrier, s1, opp, aaplOpen, aaplStuck], marks, now);
+  assert.equal(rows[0].kind, 'carrier', '同标的载体单独立渲染并置顶于该标的组前');
+  const nvdaCheap = rows.find(item => item.kind === 'group' && item.key === 'xyz:NVDA|entropy:NVDA|a_cheap');
+  assert.ok(nvdaCheap);
+  assert.deepEqual(nvdaCheap.slices.map(item => item.id), ['s1', 's2'], '组内切片按 openedAt 升序');
+  assert.equal(nvdaCheap.aLeg.remQty, 3, '不计入载体单，只合非载体剩余量');
+  assert.ok(Math.abs(nvdaCheap.aLeg.avgPrice - (200 + 104) / 3) < 1e-6, '按剩余量加权均价');
+  assert.equal(nvdaCheap.aLeg.estimated, true);
+  assert.ok(Math.abs(nvdaCheap.estNetUsd - 0.24) < 1e-9);
+  assert.equal(nvdaCheap.cells.exitFoot, '纯双轨（对侧平仓）');
+  assert.equal(nvdaCheap.cells.hold, '30 分钟');
+  assert.equal(nvdaCheap.cells.holdFoot, '跨 2 片 · 无超时限制');
+  assert.equal(nvdaCheap.closeBlockedByCarrierOrPending, true, '存在同标的载体单时阻断重复平净仓');
+
+  const nvdaRich = rows.find(item => item.kind === 'group' && item.key === 'xyz:NVDA|entropy:NVDA|a_rich');
+  assert.equal(nvdaRich.slices.length, 1, '反向单切片独立成组不混并');
+
+  const aaplGroup = rows.find(item => item.kind === 'group' && item.symbol === 'xyz:AAPL|entropy:AAPL');
+  assert.equal(aaplGroup.hasStuck, true);
+  assert.deepEqual(aaplGroup.closeableIds, ['a1'], '仅包含可平切片，排除 stuck');
+  assert.equal(aaplGroup.closeableQtyA, 2);
+  assert.equal(aaplGroup.cells.stopWarn, true, '非纯双轨保留最紧止损告警');
+  assert.equal(aaplGroup.closeBlockedByCarrierOrPending, false);
+
+  // 顶部指标卡口径：剔除载体单后 2 个标的共 5 片
+  const metricMulti = summarizeLivePositionMetric([s1, s2, opp, carrier, aaplOpen, aaplStuck], 2, '$300');
+  assert.equal(metricMulti.value, '2 / 2 标的');
+  assert.equal(metricMulti.foot, '共 5 笔切片 · 1 笔协调执行中 · 单笔 ≤ $300');
+  const metricSingle = summarizeLivePositionMetric([s1, aaplOpen], 2, '$300');
+  assert.equal(metricSingle.value, '2 / 2 笔');
+  assert.equal(metricSingle.foot, '单笔 ≤ $300');
+
+  // 请求体排序与去重
+  assert.deepEqual(netCloseBody('xyz:NVDA|entropy:NVDA', 'a_cheap', ['s2', 's1', 's2']), {
+    symbol: 'xyz:NVDA|entropy:NVDA',
+    direction: 'a_cheap',
+    ids: ['s1', 's2'],
+  });
 });
 
 test('下单测速只有同号回执和状态视图中的同号运行才能一起确认', () => {

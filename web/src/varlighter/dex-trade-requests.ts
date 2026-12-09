@@ -34,6 +34,10 @@ function readPending(getStorage: () => Storage): Snapshot {
 
 function targetOf(operation: DexOperation, input: Input): string {
   if (operation === 'pair-mode') return `${input.mode === 'off' ? '停用 ' : ''}${String(input.symbol ?? '')}`;
+  if (operation === 'live-close' && typeof input.symbol === 'string') {
+    const dir = input.direction === 'a_rich' || input.direction === 'a_cheap' ? `:${input.direction}` : '';
+    return `${input.symbol}${dir}`;
+  }
   if (operation === 'settings' && (input.global as { paused?: unknown } | undefined)?.paused === true) return '暂停自动开仓';
   if ((operation === 'live-settings' || operation === 'scalp-config') && input.on === false) return '关闭实盘';
   if (operation === 'maker-config' && input.on === false) return '关闭预测挂单';

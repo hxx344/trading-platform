@@ -3231,3 +3231,35 @@ v0.237.0 精简页面时去掉了第 14 节的「账户资产」页签（后端�
 ### 75.4 验证
 
 `pnpm check`；`node --test web/test/varlighter-form.test.mjs`（路由、请求路径、金额格式、缺测断点、各场所盈亏标题与空态、鉴权失败与未读取、汇总覆盖说明、同址提示、健康标记）；`web/browser/dex-accounts.test.mjs`（应答不含成交、资金费与策略明细，主账户历史截断时的盈亏原因与汇总「仅含」说明，剥头皮盈亏曲线，1280 / 390 无横向溢出，在 CI 跑）；`pnpm build:web` 后 `scripts/dev-varlighter.ts` 替身 1280 与 375 宽度走查（见 [frontend.md](frontend.md)《DEX 价差页》v0.249.0 条）。全量 `pnpm test` 与 web-browser 在 CI 跑。
+
+## 76. 实盘持仓按标的合并净仓位展示与一键平净仓
+
+`l2_band` 连续净库存滚仓与多切片套利模式下，同一标的同向往往同时持有多个切片。此前 `#/varlighter/ready` 的「实盘持仓」表逐切片平铺展示，难以直接看清该标的合并净仓量、加权入场均价和合并浮盈，手动全平也必须逐片点击、逐片串行发单。本节保持**零 SQLite 表结构（DDL）改动**，将同标的同向切片在页面合并为主行展示，并扩展既有 `live-close` 交易命令支持原子「一键平净仓」。
+
+### 76.1 用户可见行为（R3）
+
+- `#/varlighter/ready`「实盘持仓」表：
+  - 所有非协调载体单（`!position.l2NetExec`）按 `(symbol, direction)` 聚合。单切片标的保持原平铺样式，无额外折叠层级。
+  - 多切片（`>= 2` 片）展示为合并主行：提供行首展开/收起按钮（`aria-expanded`）、切片数徽标、合并状态汇总、合并浮盈（`netUsd` 汇总与剩余名义加权 `pnlBps`）、剩余名义加权入场价差、出场线/最紧距止损、最早开仓持有时长、两腿合并剩余量与剩余量加权均价，以及「平净仓」按钮；点击展开后逐笔展示每片明细并保留原单切片「平仓」和 `stuck`「已人工处理」入口。
+  - `l2NetExec` 瞬态协调载体单（跨片平仓/一枪跨零翻仓）独立渲染在同标的组旁，绝不与被锁定旧切片重复叠加数量或浮盈；载体单转 `stuck` 时直接暴露 `accountHash` 与「已人工处理」入口。
+  - 含 `stuck` 切片的合并组默认自动展开（且折叠时不隐藏 `stuck` 子行），绝不遮蔽人工干预入口。
+  - 顶部「实盘持仓」指标卡：剔除 `l2NetExec` 载体单后，若存在多切片则主值显示去重标的数量 `/ maxOpen`（与后端 `countOpenLimitSlots` 口径一致），副文注明总切片数；单切片场景保持原笔数展示。
+- 一键平净仓：主行「平净仓」弹窗核对标的、方向、切片数、两腿合计净仓量与估算浮盈，确认后通过既有 `dexCommand('live-close', { symbol, direction, ids })` 发 1 条原子命令，后端优先复用 `l2NetExec`（`cross_unwind` + `closeReason: 'manual'`）发 **1 笔并发双腿 `reduceOnly: true` 汇总单**平清全部可平切片；若 0 成交或部分成交留有尾量，同一事务将剩余未平切片直接转入 `closing (manual)` 宽滑点重试环继续平净；若组内存在 `singleLeg` 或单边余量归零则单事务批量转入 `closing (manual)` 收口。
+- 总览页（`VarLighterPage.tsx`）：`ModeCell` 多切片时补充显示 `· N 片`；`Orphans` 对多切片失联标的提示前往实盘页平净仓。
+
+### 76.2 影响面与实现边界
+
+- **后端**：`src/varlighter/live.ts`（`L2NetExecMeta.closeReason` 可选瞬态字段、`close()` 扩展 `{ symbol, direction, ids }`、手动 `cross_unwind` 在 `firstLegProblem()`/`advance()`/`settleL2NetExec()` 跳过 `perTradeUsd`/`INTENT_MAX_AGE_MS`/`signalLagProblem`/开仓盈利对冲门槛、使用 `legInfo()` 兼容孤儿标的、宽滑点实时报价发单与缺报价 `waitQuote()`、未满成交原子转 `closing (manual)`）。复用既有 `live-close` 命令路由、鉴权、只读隔离与 `DexCommandRecovery` 幂等核对，无新增 HTTP 路由或 DDL。
+- **前端**：`web/src/varlighter/varlighter-form.ts`（`groupLivePositions`、`summarizeLivePositionMetric`、`netCloseBody`）、`web/src/varlighter/dex-trade-requests.ts`（`targetOf('live-close')` 适配 `symbol`/`direction`）、`web/src/varlighter/VarLighterLive.tsx`、`web/src/varlighter/VarLighterPage.tsx`、`web/src/varlighter/varlighter.css`（strict CSP 零内联 `style=`）。
+- **预览与测试**：`scripts/dev-varlighter.ts`（新增可选 `--with-positions` 注入多切片与 `stuck` 样例，不改变默认启动行为）、新增 `test/dex-live-net-close.test.ts` 并登记 `scripts/test.ts`、`web/test/varlighter-form.test.mjs`、`web/test/dex-trade-requests.test.mjs`。
+- **本次不做**：不修改 SQLite 表结构，不物理合并底层切片记录；不改动「实盘成交」历史表逐笔口径；不修改 `StateView.trading.open` 后端字段语义；不在总览 `Orphans` 内联批量平仓。
+
+### 76.3 失败表现与回滚方案
+
+- **失败与并发防御**：确认弹窗期间可平切片集合漂移时，前端 `afterConfirm` 中止提交并提示刷新重试；后端严格校验 `ids` 全部存在、同标的同向、状态可平、同标的无在途 `l2NetExec`/`pending`/`pendingB`、凭据绑定有效，否则以 `400`/`404`/`409` fail-closed 拒绝；`command-store` 回执写失败与主事务原子回滚，不留孤立锁定；网络超时由 `DexCommandRecovery` 按 `requestId` 单条幂等核对。
+- **版本混跑兼容**：新版前端向旧版（`v0.250.0`）后端发送 `{ symbol, direction, ids }` 时，旧版 `close()` 要求 `body.id` 直接返回 `404`，安全失败不误平。
+- **回滚版本**：`v0.250.0`（`3c70404b`）。等待在途手动 `cross_unwind` 载体单结算完成（通常 `< 2s`）后原地回退，零配置与 SQLite 迁移。
+
+### 76.4 验证
+
+待实施完成后回填。

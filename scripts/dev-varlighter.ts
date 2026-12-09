@@ -43,13 +43,14 @@ import { DEFAULT_GLOBAL, DEFAULT_SYMBOL } from '../src/varlighter/strategy.ts';
 import { SETTINGS_KEY } from '../src/varlighter/engine.ts';
 import type { OrderBenchProbeView, OrderBenchRunView, Settings } from '../src/varlighter/views.ts';
 import { ORDER_BENCH_HISTORY_KEY, summarizeBenchProbes } from '../src/varlighter/order-bench.ts';
-import { LiveKeysError, parseLiveKeys, type LiveKeys, type LiveKeysStore } from '../src/varlighter/livekeys.ts';
+import { LiveKeysError, accountHashOf as liveAccountHashOf, parseLiveKeys, type LiveKeys, type LiveKeysStore } from '../src/varlighter/livekeys.ts';
 import { cloidOf, type VenueTrader } from '../src/varlighter/orders.ts';
 import { DEFAULT_LIVE_EXEC, DEFAULT_LIVE_SETTINGS, LIVE_EXEC_KEY, LIVE_SETTINGS_KEY, LIVE_SKIP_STATS_KEY, type LiveLeg, type LiveOrderTelemetry, type LivePosition } from '../src/varlighter/live.ts';
 import type { SocketLike } from '../src/varlighter/feeds.ts';
 
-const { values } = parseArgs({ options: { port: { type: 'string', default: '4733' } } });
+const { values } = parseArgs({ options: { port: { type: 'string', default: '4733' }, 'with-positions': { type: 'boolean', default: false } } });
 const port = Number(values.port);
+const withPositions = Boolean(values['with-positions']);
 if (!Number.isInteger(port) || port < 1 || port > 65_535) throw new Error('--port 无效');
 
 /** 替身标的：价格、Var 相对基准价的基差常态（基点）、波动、夜盘偏移；各行情流场所的市场编号与相对基准价的偏移（基点）。
@@ -176,7 +177,8 @@ const now = Date.now();
   const global = { ...DEFAULT_GLOBAL, minSamples: 60 };
   const symbols = {
     'var:AAPL|rh:AAPL': { ...DEFAULT_SYMBOL, enabled: true, entryBps: 9, exitBps: 1 }, 'var:BTC|rh:BTC': { ...DEFAULT_SYMBOL, enabled: true, entryBps: 5, exitBps: 0.5 },
-    'var:ETH|lighter:ETH': { ...DEFAULT_SYMBOL, enabled: true, entryBps: 7, exitBps: 1 }, 'lighter:NVDA|entropy:NVDA': { ...DEFAULT_SYMBOL, enabled: true, entryBps: 6, exitBps: 1 },
+    'var:ETH|lighter:ETH': { ...DEFAULT_SYMBOL, enabled: true, entryBps: 7, exitBps: 1 },
+    'lighter:NVDA|entropy:NVDA': { ...DEFAULT_SYMBOL, enabled: true, entryBps: 6, ...(withPositions ? { exitBps: -200, stopBps: 500, maxHoldMinutes: 9999 } : { exitBps: 1 }) },
   };
   // 一个已下架的配对（不在目录里）：已启用，演示总览的「失联的标的」。不预置实盘持仓（v0.112.0 起没有模拟持仓），预览里不会发任何订单。
   const gone = { ...history.get('var:AAPL|rh:AAPL')!.at(-120)!, symbol: 'var:DELISTED|rh:DELISTED' };
@@ -184,12 +186,12 @@ const now = Date.now();
   const settings: Settings = {
     revision: 1, global, symbols: { ...symbols, [gone.symbol]: { ...DEFAULT_SYMBOL, enabled: true } }, confirmed: ['xyz:NVDA|entropy:NVDA'],
     combos: ['var|rh', 'var|lighter', 'var|entropy', 'rh|lighter', 'rh|entropy', 'lighter|entropy', 'xyz|entropy', 'lighter|xyz', 'rh|xyz'], pairs: [{ a: { venue: 'rh', symbol: 'ETH' }, b: { venue: 'lighter', symbol: 'ETH' }, ratio: 1, kind: 'crypto', note: '预览：两条行情流' }],
-    auto: ['lighter:NVDA|entropy:NVDA'],
+    auto: withPositions ? [] : ['lighter:NVDA|entropy:NVDA'],
   };
   store.setState(SETTINGS_KEY, settings, now);
   store.setState(ARB_CONFIG_KEY, {
     ...DEFAULT_ARB_CONFIG,
-    enabled: true,
+    enabled: !withPositions,
     pairs: ['xyz:NVDA|entropy:NVDA'],
     profile: 'l2_band',
     inventoryMode: 'rolling',
@@ -220,6 +222,72 @@ const now = Date.now();
         strategy: { notionalUsd: trade.notionalUsd, entrySpread: trade.entrySpread, entryBaseline: trade.entryBaseline, entryRegime: trade.entryRegime, aFeeBps: 0, bFeeBps: 0, estimated: trade.estimated },
       });
     }
+  }
+  if (withPositions) {
+    const previewAccounts = { lighter: { accountIndex: 1001 }, rh: { accountIndex: 2002 }, entropy: { address: '0x' + 'ab'.repeat(20) }, entropy_scalp: { address: '0x' + 'cd'.repeat(20) } };
+    const xyzHash = liveAccountHashOf('xyz', previewAccounts)!;
+    const entropyHash = liveAccountHashOf('entropy', previewAccounts)!;
+    const lighterHash = liveAccountHashOf('lighter', previewAccounts)!;
+    const nvdaMktXyz = { venue: 'xyz' as const, symbol: 'NVDA', name: 'NVIDIA', id: 1, coin: 'xyz:NVDA', mark: 182, index: 182, fundingHourly: 0, sizeDecimals: 2, priceDecimals: 2, minBase: 0.01, minQuote: 10, takerFeeBps: 0.9, growthMode: 'enabled' as const };
+    const nvdaMktIo = { venue: 'entropy' as const, symbol: 'NVDA', name: 'NVIDIA', id: 2, coin: 'io:NVDA', mark: 182, index: 182, fundingHourly: 0, sizeDecimals: 2, priceDecimals: 2, minBase: 0.01, minQuote: 10, takerFeeBps: 0.2, growthMode: 'enabled' as const };
+    const aaplMktXyz = { venue: 'xyz' as const, symbol: 'AAPL', name: 'Apple', id: 0, coin: 'xyz:AAPL', mark: 228, index: 228, fundingHourly: 0, sizeDecimals: 2, priceDecimals: 2, minBase: 0.01, minQuote: 10, takerFeeBps: 0.9, growthMode: 'enabled' as const };
+    const aaplMktIo = { venue: 'entropy' as const, symbol: 'AAPL', name: 'Apple', id: 0, coin: 'io:AAPL', mark: 228, index: 228, fundingHourly: 0, sizeDecimals: 2, priceDecimals: 2, minBase: 0.01, minQuote: 10, takerFeeBps: 0.2, growthMode: 'enabled' as const };
+    const nvdaMktLighter = { venue: 'lighter' as const, symbol: 'NVDA', name: 'NVIDIA', id: 110, mark: 182, index: 182, fundingHourly: 0, sizeDecimals: 2, priceDecimals: 2, minBase: 0.01, minQuote: 10, takerFeeBps: 0 };
+    const dualStrategy = (notionalUsd: number) => ({
+      notionalUsd, entrySpread: 8.5, entryBaseline: 0.5, entryRegime: 'rth' as const, aFeeBps: 0.9, bFeeBps: 0.2, estimated: false, arb: true, l2Band: true,
+      clipPolicy: { isArb: true, profile: 'l2_band' as const, inventoryMode: 'rolling' as const, maxPairNotionalUsd: 2000, maxClipsPerPair: 8, clipCooldownMs: 1_000 },
+    });
+    // 1) 多切片 l2_band 合并组：xyz:NVDA|entropy:NVDA 同向 3 片（含 1 片部分减仓）
+    store.saveLive({
+      id: 'preview-open-nvda-1', symbol: 'xyz:NVDA|entropy:NVDA', direction: 'a_cheap', ratio: 1, state: 'open', step: 'settle', openMode: 'parallel_ioc',
+      openedAt: now - 3_600_000, updatedAt: now - 3_600_000, closedAt: null,
+      a: { venue: 'xyz', accountHash: xyzHash, symbol: 'xyz:NVDA', code: 'NVDA', side: 'buy', qty: 1.5, entryQuote: 1.5 * 181.8, exitQty: 0, exitQuote: 0, feesUsd: 0.02, estimated: false, market: nvdaMktXyz },
+      b: { venue: 'entropy', accountHash: entropyHash, symbol: 'io:NVDA', code: 'NVDA', side: 'sell', qty: 1.5, entryQuote: 1.5 * 182.1, exitQty: 0, exitQuote: 0, feesUsd: 0.01, estimated: false, market: nvdaMktIo },
+      plan: { qty: 1.5, limit: 181.8, bQty: 1.5, bLimit: 182.1, expected: 181.8, bExpected: 182.1 }, pending: null, tries: 0, retryAt: 0, closeReason: null, singleLeg: false, netUsd: null, note: '',
+      strategy: dualStrategy(273),
+    });
+    store.saveLive({
+      id: 'preview-open-nvda-2', symbol: 'xyz:NVDA|entropy:NVDA', direction: 'a_cheap', ratio: 1, state: 'open', step: 'settle', openMode: 'parallel_ioc',
+      openedAt: now - 1_800_000, updatedAt: now - 1_800_000, closedAt: null,
+      a: { venue: 'xyz', accountHash: xyzHash, symbol: 'xyz:NVDA', code: 'NVDA', side: 'buy', qty: 2.0, entryQuote: 2.0 * 182.0, exitQty: 0.5, exitQuote: 0.5 * 182.2, feesUsd: 0.03, estimated: false, market: nvdaMktXyz },
+      b: { venue: 'entropy', accountHash: entropyHash, symbol: 'io:NVDA', code: 'NVDA', side: 'sell', qty: 2.0, entryQuote: 2.0 * 182.3, exitQty: 0.5, exitQuote: 0.5 * 182.2, feesUsd: 0.01, estimated: false, market: nvdaMktIo },
+      plan: { qty: 2.0, limit: 182.0, bQty: 2.0, bLimit: 182.3, expected: 182.0, bExpected: 182.3 }, pending: null, tries: 0, retryAt: 0, closeReason: null, singleLeg: false, netUsd: null, note: '',
+      strategy: dualStrategy(273),
+    });
+    store.saveLive({
+      id: 'preview-open-nvda-3', symbol: 'xyz:NVDA|entropy:NVDA', direction: 'a_cheap', ratio: 1, state: 'open', step: 'settle', openMode: 'parallel_ioc',
+      openedAt: now - 600_000, updatedAt: now - 600_000, closedAt: null,
+      a: { venue: 'xyz', accountHash: xyzHash, symbol: 'xyz:NVDA', code: 'NVDA', side: 'buy', qty: 1.0, entryQuote: 1.0 * 182.2, exitQty: 0, exitQuote: 0, feesUsd: 0.02, estimated: false, market: nvdaMktXyz },
+      b: { venue: 'entropy', accountHash: entropyHash, symbol: 'io:NVDA', code: 'NVDA', side: 'sell', qty: 1.0, entryQuote: 1.0 * 182.5, exitQty: 0, exitQuote: 0, feesUsd: 0.01, estimated: false, market: nvdaMktIo },
+      plan: { qty: 1.0, limit: 182.2, bQty: 1.0, bLimit: 182.5, expected: 182.2, bExpected: 182.5 }, pending: null, tries: 0, retryAt: 0, closeReason: null, singleLeg: false, netUsd: null, note: '',
+      strategy: dualStrategy(182),
+    });
+    // 2) 单切片平铺组：lighter:NVDA|entropy:NVDA
+    store.saveLive({
+      id: 'preview-open-single-1', symbol: 'lighter:NVDA|entropy:NVDA', direction: 'a_rich', ratio: 1, state: 'open', step: 'settle',
+      openedAt: now - 900_000, updatedAt: now - 900_000, closedAt: null,
+      a: { venue: 'lighter', accountHash: lighterHash, symbol: 'NVDA', code: 'NVDA', side: 'sell', qty: 1.0, entryQuote: 182.4, exitQty: 0, exitQuote: 0, feesUsd: 0, estimated: false, market: nvdaMktLighter },
+      b: { venue: 'entropy', accountHash: entropyHash, symbol: 'io:NVDA', code: 'NVDA', side: 'buy', qty: 1.0, entryQuote: 182.0, exitQty: 0, exitQuote: 0, feesUsd: 0.01, estimated: false, market: nvdaMktIo },
+      plan: { qty: 1.0, limit: 182.4, bQty: 1.0, bLimit: 182.0 }, pending: null, tries: 0, retryAt: 0, closeReason: null, singleLeg: false, netUsd: null, note: '',
+      strategy: { notionalUsd: 182, entrySpread: 22, entryBaseline: 2, entryRegime: 'rth', aFeeBps: 0, bFeeBps: 0.2, estimated: false },
+    });
+    // 3) 混合异常组（1 片 open + 1 片 stuck，应默认自动展开并暴露「已人工处理」）
+    store.saveLive({
+      id: 'preview-open-aapl-1', symbol: 'xyz:AAPL|entropy:AAPL', direction: 'a_rich', ratio: 1, state: 'open', step: 'settle', openMode: 'parallel_ioc',
+      openedAt: now - 2_400_000, updatedAt: now - 2_400_000, closedAt: null,
+      a: { venue: 'xyz', accountHash: xyzHash, symbol: 'xyz:AAPL', code: 'AAPL', side: 'sell', qty: 1.0, entryQuote: 228.5, exitQty: 0, exitQuote: 0, feesUsd: 0.02, estimated: false, market: aaplMktXyz },
+      b: { venue: 'entropy', accountHash: entropyHash, symbol: 'io:AAPL', code: 'AAPL', side: 'buy', qty: 1.0, entryQuote: 228.0, exitQty: 0, exitQuote: 0, feesUsd: 0.01, estimated: false, market: aaplMktIo },
+      plan: { qty: 1.0, limit: 228.5, bQty: 1.0, bLimit: 228.0 }, pending: null, tries: 0, retryAt: 0, closeReason: null, singleLeg: false, netUsd: null, note: '',
+      strategy: dualStrategy(228),
+    });
+    store.saveLive({
+      id: 'preview-stuck-aapl-2', symbol: 'xyz:AAPL|entropy:AAPL', direction: 'a_rich', ratio: 1, state: 'stuck', step: 'settle', openMode: 'parallel_ioc',
+      openedAt: now - 3_000_000, updatedAt: now - 1_200_000, closedAt: null,
+      a: { venue: 'xyz', accountHash: xyzHash, symbol: 'xyz:AAPL', code: 'AAPL', side: 'sell', qty: 1.0, entryQuote: 228.6, exitQty: 0, exitQuote: 0, feesUsd: 0.02, estimated: false, market: aaplMktXyz },
+      b: { venue: 'entropy', accountHash: entropyHash, symbol: 'io:AAPL', code: 'AAPL', side: 'buy', qty: 1.0, entryQuote: 228.1, exitQty: 0, exitQuote: 0, feesUsd: 0.01, estimated: false, market: aaplMktIo },
+      plan: { qty: 1.0, limit: 228.6, bQty: 1.0, bLimit: 228.1 }, pending: null, tries: 10, retryAt: 0, closeReason: 'manual', singleLeg: false, netUsd: null, note: '演示卡住切片（需人工核对）',
+      strategy: dualStrategy(228),
+    });
   }
   // 实盘页的预览（docs/dexspread.md 第 13、19 节）：两笔带全链路遥测的已结束实盘成交，其中一笔是单腿。不预置凭据、不预置在途持仓，预览里不会发任何订单。
   const liveLeg = (venue: LiveLeg['venue'], symbol: string, side: LiveLeg['side'], qty: number, entry: number, exit: number): LiveLeg => ({ venue, symbol, side, qty, entryQuote: qty * entry, exitQty: qty, exitQuote: qty * exit, feesUsd: 0.02, estimated: false });
@@ -1484,6 +1552,20 @@ const createPreviewTraders = (): ((venue: LiveVenue) => VenueTrader) => {
       });
       if (sig.aborted) return { kind: 'unknown', reason: '测速已停止' };
       const ackAt = Date.now();
+      if (withPositions && _order.reduceOnly) {
+        return {
+          kind: 'done',
+          filledQty: _order.qty,
+          avgPrice: _order.limit,
+          note: '预览只减仓模拟成交',
+          ackAt,
+          confirmAt: ackAt,
+          confirmSource: isHl ? 'sync' : 'ws',
+          prepMs,
+          httpMs: baseHttp,
+          totalMs: prepMs + waitMs,
+        };
+      }
       return {
         kind: 'done',
         filledQty: 0,

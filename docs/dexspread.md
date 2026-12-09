@@ -3146,11 +3146,11 @@ DEX 页面发送策略设置、配对策略切换、双腿实盘与单边剥头�
 - **已运行验证（变基到 `a65284da` 后）**：`pnpm check` 通过；`pnpm build:web` 通过（`860ms`）；14 组 DEX 与前端测试共 `315` 项全通过（`0` 失败、`0` 跳过）；`scripts/dev-varlighter.ts` 浏览器 `1280×800` 与 `390×844` 双视口实测通过。
 - **未运行（交由 CI 与线上实盘观察）**：真实账户 `Hyperliquid io ⇄ xyz` 实盘撮合，以及 Linux systemd / 安装脚本与全仓 CI（本机为 Windows，由主线 GitHub Actions 运行）。
 
-## 73. `l2_band` 协调单跨精度不可交易粉尘容忍与多片分摊护栏（R3，回滚版本 `v0.235.0`）
+## 73. `l2_band` 协调单跨精度不可交易粉尘容忍与多片分摊护栏（R3，回滚版本 `v0.236.0`）
 
 起因：2026-12-09 实盘 `xyz:SNDK`（`sizeDecimals = 3`，步长 `0.001`）⇄ `io:SNDK`（`sizeDecimals = 4`，步长 `0.0001`）执行一枪跨零翻仓（`cross_zero_flip`）时，第一腿 `io:SNDK` 部分成交 `5.2203`，第二腿 `xyz:SNDK` 按 3 位小数向下取整成交 `5.220`，净仓为 `xyz -1.858` / `io +1.8583`（净差 `0.0003 SNDK`，名义约 `$0.026`，远低于交易所最小下单额 `$10`）。原协调单 `step: 'settle'` 分支未像常规开仓（`dust`）与 `open` 态检查（`tolB = coarseStepB * 1.05`）一样豁免跨精度不可交易部分粉尘，连续 3 次发 `reduceOnly` 卖 `0.0003` 均被交易所拒单（`Order must have minimum value of $10`），最终误将健康对冲持仓打成 `stuck` 并锁死旧仓。
 
-定级 **R3**（涉及实盘协调单结算与多片分摊状态机边界）。**回滚版本**：`v0.235.0`（`91d82a2b`）；零 SQLite 表结构与配置键变更，可无损回滚。
+定级 **R3**（涉及实盘协调单结算与多片分摊状态机边界）。**回滚版本**：`v0.236.0`（`07b9af31`）；零 SQLite 表结构与配置键变更，可无损回滚。
 
 ### 73.1 行为与设计
 
@@ -3169,12 +3169,15 @@ DEX 页面发送策略设置、配对策略切换、双腿实盘与单边剥头�
 ### 73.2 影响面、失败与回滚
 
 - **影响面**：仅改动 `src/varlighter/live.ts`、`test/dex-l2-net-flip.test.ts` 与文档/审查记录；非 `l2_band` 档位、常规开平仓、`MarginGuardian`、SQLite DDL、前端页面与 `install.sh` 零改动。
-- **失败表现与回滚**：晋升新仓或剩余旧仓按真实成交量 `revA`/`revB` 精确落库，`reconcile()` 对账零误差；超过容差或单边残仓仍维持有界 `MAX_FLATTEN_TRIES` → `stuck` 告警。回滚版本 `v0.235.0`（`91d82a2b`），零迁移成本。
+- **失败表现与回滚**：晋升新仓或剩余旧仓按真实成交量 `revA`/`revB` 精确落库，`reconcile()` 对账零误差；超过容差或单边残仓仍维持有界 `MAX_FLATTEN_TRIES` → `stuck` 告警。回滚版本 `v0.236.0`（`07b9af31`），零迁移成本。
 - **本次不做**：不放宽 `open` 态 `tolB` 或 `reconcile()` 容差；不自动解救升级前已进入 `stuck` 态的既有持仓记录。
 
 ### 73.3 实施、审查与验证记录
 
-- 待编码、测试与 R3 独立审查完成后回填。
+- **落地提交（变基到 `07b9af31` 后）**：`5239fb59`（基线修复与 `open` 态 `step / 2` 浮点容差修正）、`6f6d358f`（共享全尾分摊规划器 `planL2NetAllocations`、实时目标切片 `mismatchNet` 累计粉尘检测、`expectedPrice <= 0` fail-closed 与全量边界回归单测）。
+- **独立审查**：详见 [docs/reviews/2026-12-09-dexspread-l2-dust-mismatch.md](reviews/2026-12-09-dexspread-l2-dust-mismatch.md)（首轮高深度 `pro` 档审查发现 `P0=1 / P1=1 / P2=2 / P3=2`，全部在 `6f6d358f` 闭环；二轮 `flash` 档增量复审 `6/6` 关闭，终评 `P0=0 / P1=0 / P2=0 / P3=0`）。
+- **已运行验证（变基后）**：`pnpm check` 通过（0 TS 错误）；8 组 DEX 测试（`dex-l2-net-flip`、`dex-l2-arb`、`dex-live`、`dex-rolling-inventory`、`dex-margin-guardian`、`dex-orders`、`dex-fast-pipeline`、`dex-service`）共 `182` 项中 `178` 通过、`0` 失败、`4` 项 Windows 平台跳过。
+- **未运行（交由 CI 与线上实盘观察）**：真实账户 `Hyperliquid io ⇄ xyz` 实盘撮合，以及本机 Windows 跳过的 POSIX 测试、Linux systemd / 安装脚本与全仓 CI（由主线 GitHub Actions 运行）。
 
 
 

@@ -1,4 +1,4 @@
-// The page's views live in the address hash (#/pair/<pair>, #/status, #/logs, #/feishu-alerts, #/settings, #/daily-report, #/oil, #/hynix, #/goldoil, #/options[/positions|/orders|/performance|/rfq|/iv|/ai], #/monitor, #/asset, #/positions, #/news, #/varlighter[/ready|/settings|/arb], #/mev[/opportunities|/transactions|/pools|/settings|/deploy], #/fundingbook[/plan|/paper|/settings]), so a reload or a shared
+// The page's views live in the address hash (#/pair/<pair>, #/status, #/logs, #/feishu-alerts, #/settings, #/daily-report, #/oil, #/hynix, #/goldoil, #/options[/positions|/orders|/performance|/rfq|/iv|/ai], #/monitor, #/asset, #/positions, #/news, #/varlighter[/ready|/settings|/arb|/maker|/order-bench], #/mev[/opportunities|/transactions|/pools|/settings|/deploy], #/fundingbook[/plan|/paper|/settings]), so a reload or a shared
 // link opens the same view. Kept free of the DOM so the server-side tests can import it.
 import type { NativePair } from '../../src/native-contracts.ts';
 import type { AsterWickTab } from './aster-wick-form.ts';
@@ -11,7 +11,7 @@ export type FundingBookTab = 'overview' | 'plan' | 'paper' | 'settings';
 const FUNDINGBOOK_TABS: readonly FundingBookTab[] = ['plan', 'paper', 'settings'];
 export type MevTab = 'overview' | 'opportunities' | 'transactions' | 'pools' | 'settings' | 'deploy';
 const MEV_TABS: readonly MevTab[] = ['opportunities', 'transactions', 'pools', 'settings', 'deploy'];
-export type VarLighterTab = 'overview' | 'ready' | 'settings' | 'arb';
+export type VarLighterTab = 'overview' | 'ready' | 'settings' | 'arb' | 'maker' | 'order-bench';
 const PAIR_ID = /^[0-9A-Za-z_-]{1,64}$/;
 
 export function parseRoute(hash: string): Route {
@@ -38,7 +38,7 @@ export function parseRoute(hash: string): Route {
   // DEX 价差只剩总览、实盘、设置与自适应套利四个页签（v0.237.0 精简）；已去掉的子页（剥头皮、预测挂单、账户资产、标的详情、测速、模拟盘）与 ?tab= 旧链接都回到总览。
   if (hash === '#/varlighter' || hash.startsWith('#/varlighter/') || hash.startsWith('#/varlighter?')) {
     const tab = hash.startsWith('#/varlighter?') ? new URLSearchParams(hash.slice('#/varlighter?'.length)).get('tab') : hash.slice('#/varlighter/'.length);
-    return { page: 'varlighter', tab: tab === 'arb' || tab === 'ready' || tab === 'settings' ? tab : 'overview' };
+    return { page: 'varlighter', tab: tab === 'arb' || tab === 'ready' || tab === 'settings' || tab === 'maker' || tab === 'order-bench' ? tab : 'overview' };
   }
   if (hash === '#/mev') return { page: 'mev', tab: 'overview' };
   if (hash === '#/native-spread') return { page: 'native-spread', pair: null };

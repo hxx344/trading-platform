@@ -24,7 +24,7 @@ export const VARLIGHTER_BASE = '/api/varlighter';
 export const VARLIGHTER_AGENT_CHECK_TIMEOUT_MS = 30_000;
 export type { VarLighterTab };
 export const VARLIGHTER_TABS: readonly { id: VarLighterTab; label: string }[] = [
-  { id: 'overview', label: '总览' }, { id: 'ready', label: '实盘' }, { id: 'settings', label: '设置' }, { id: 'arb', label: '自适应套利' },
+  { id: 'overview', label: '总览' }, { id: 'ready', label: '实盘' }, { id: 'settings', label: '设置' }, { id: 'arb', label: '自适应套利' }, { id: 'maker', label: '预测挂单' }, { id: 'order-bench', label: '下单测速' },
 ];
 export const varLighterHref = (tab: VarLighterTab): string => tab === 'overview' ? '#/varlighter' : `#/varlighter/${tab}`;
 /** 场所（与 src/varlighter/model.ts 的 VENUE_IDS、VENUE_NAMES、VENUE_SHORT 一致；页面不引入后端模块的值）。 */
@@ -806,6 +806,17 @@ export function rebateAudit(input: RebateAuditInput): RebateAuditResult | null {
   const realRoundTripBps = realOneWayBps !== null ? realOneWayBps * 2 : null;
   const deltaOneWayBps = realOneWayBps !== null && finite(input.assumedFeeBps) ? realOneWayBps - input.assumedFeeBps : null;
   return { rebateUsdAtPayout, rebateUsdAtTrade, rebatePctOfTotalFee, rebatePctOfEntropyHalf, realOneWayBps, realRoundTripBps, deltaOneWayBps };
+}
+
+export type BenchBadgeTone = 'ok' | 'warn' | 'bad' | 'info' | '';
+
+export function entropyAccountModeBadge(mode: string | null): { tone: BenchBadgeTone; label: string } | null {
+  if (!mode) return null;
+  if (mode === 'unifiedAccount') return { tone: 'warn', label: '统一账户（unifiedAccount）' };
+  if (mode === 'default' || mode === 'disabled') return { tone: 'ok', label: `手动分账（${mode}）` };
+  if (mode === 'portfolioMargin') return { tone: 'warn', label: '组合保证金（portfolioMargin）' };
+  if (mode === 'dexAbstraction') return { tone: 'warn', label: '旧版 DEX 抽象（dexAbstraction）' };
+  return { tone: 'info', label: mode };
 }
 
 export function formatDbBytes(bytes: number | null, units: 'short' | 'iec' = 'short'): string {

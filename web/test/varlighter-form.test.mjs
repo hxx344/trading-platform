@@ -16,6 +16,11 @@ import {
   BRAKE_EXEC_KEYS, CORE_EXEC_KEYS, LIVE_EXEC_FIELDS, LIVE_EXEC_RANGES, LIVE_LIMIT_FIELDS, LIVE_LIMIT_RANGES,
   refRecordingConnection, formatDbBytes,
 } from '../src/varlighter/varlighter-form.ts';
+import { computeProbeOrder, readOrderBenchRequest } from '../../src/varlighter/order-bench.ts';
+import {
+  DEFAULT_ORDER_BENCH_FORM, benchClassificationBadge, benchStatusBadge, defaultBenchSymbol, entropyAccountModeBadge, entropyAccountModeShort,
+  formatBenchMs, formatBenchStats, orderBenchConfirmText, orderBenchRunConfirmed, parseOrderBenchView, previewProbeOrder, validateOrderBenchForm,
+} from '../src/varlighter/varlighter-order-bench-form.ts';
 import { parseRoute } from '../src/route-parse.ts';
 
 test('参考腿连接仅取本次工作线程的报告，未知、掉线、待匹配和恢复可区分；库大小按 IEC 单位', () => {
@@ -222,13 +227,14 @@ test('readouts, labels and addresses', () => {
   assert.equal(bytesPerDay(1e6, 0, 3_600_000), '24 MB/天');
   assert.equal(bytesPerDay(1e8, 0, 3_600_000), '2.40 GB/天');
   assert.equal(bytesPerDay(1e6, null, 3_600_000), '—');
-  for (const tab of ['overview', 'ready', 'settings', 'arb']) assert.equal(parseRoute(varLighterHref(tab)).tab, tab);
+  for (const tab of ['overview', 'ready', 'settings', 'arb', 'maker', 'order-bench']) assert.equal(parseRoute(varLighterHref(tab)).tab, tab);
   assert.deepEqual(parseRoute('#/varlighter/paper'), { page: 'varlighter', tab: 'overview' }, 'v0.112.0 去掉模拟盘页签，旧地址回到总览');
   assert.deepEqual([reasonLabel('stop'), reasonLabel('not_filled'), reasonLabel('rolling_unwind'), reasonLabel('margin_guardian'), reasonLabel('nope'), reasonLabel(null)], ['止损', '未开成', '反向滚动减仓', '保证金减仓', 'nope', '—']);
   assert.equal(COMBO_OPTIONS.includes('rh|xyz'), true);
   assert.match(comboLabel('rh|xyz'), /Lighter RH.*XYZ/);
-  for (const old of ['#/varlighter/detail/var:AAPL|rh:AAPL', '#/varlighter/detail', '#/varlighter/accounts', '#/varlighter/scalp', '#/varlighter/maker', '#/varlighter/lead', '#/varlighter/order-bench', '#/varlighter?tab=maker', '#/varlighter/<x>']) assert.deepEqual(parseRoute(old), { page: 'varlighter', tab: 'overview' }, `v0.237.0 去掉的子页回到总览：${old}`);
+  for (const old of ['#/varlighter/detail/var:AAPL|rh:AAPL', '#/varlighter/detail', '#/varlighter/accounts', '#/varlighter/scalp', '#/varlighter/lead', '#/varlighter/<x>']) assert.deepEqual(parseRoute(old), { page: 'varlighter', tab: 'overview' }, `v0.237.0 去掉的子页回到总览：${old}`);
   assert.deepEqual(parseRoute('#/varlighter?tab=arb'), { page: 'varlighter', tab: 'arb' });
+  assert.deepEqual(parseRoute('#/varlighter?tab=maker'), { page: 'varlighter', tab: 'maker' }, 'v0.238.0 恢复预测挂单与下单测速页签');
 });
 
 test('overview simple view: entry progress, sell and buy venues, stored mode', () => {
@@ -546,4 +552,116 @@ test('live position mark cells and breakdown rows degrade to dashes', () => {
   assert.equal(breakdownRows([{ key: 'not_a_reason', trades: 0, wins: 0, netUsd: 0 }], 'reason')[0].winRate, null);
   assert.equal(breakdownRows([{ key: 'stop', trades: 1, wins: 0, netUsd: -1 }], 'reason')[0].label, '止损');
   assert.equal(breakdownRows([{ key: '2026-01-02', trades: 1, wins: 1, netUsd: 1 }], 'day')[0].label, '2026-01-02');
+});
+
+test('下单测速只有同号回执和状态视图中的同号运行才能一起确认', () => {
+  const receipt = { runId: 'ob-original', status: 'running' };
+  const other = { id: 'ob-other' }, original = { id: receipt.runId };
+  assert.equal(orderBenchRunConfirmed({ active: null, history: [] }, receipt), false);
+  assert.equal(orderBenchRunConfirmed({ active: other, history: [other] }, receipt), false);
+  assert.equal(orderBenchRunConfirmed({ active: original, history: [] }, { ...receipt, status: null }), false);
+  assert.equal(orderBenchRunConfirmed({ active: original, history: [] }, receipt), true);
+  assert.equal(orderBenchRunConfirmed({ active: other, history: [original] }, receipt), true);
+});
+
+test('order-bench tab helpers: route, preview matches server, validation, mode badges and formatting', () => {
+  assert.deepEqual(parseRoute('#/varlighter/order-bench'), { page: 'varlighter', tab: 'order-bench' });
+  assert.equal(varLighterHref('order-bench'), '#/varlighter/order-bench');
+
+  const entropyVenue = {
+    venue: 'entropy',
+    name: 'Entropy',
+    hasKey: true,
+    venueProblem: null,
+    accountMode: 'unifiedAccount',
+    accountModeLabel: '统一账户（unifiedAccount）',
+    privateWsSubscribed: null,
+    markets: [
+      { symbol: 'AAPL', id: 0, sizeDecimals: 2, priceDecimals: 2, minBase: 0.01, minQuote: 10, bid: 228.1, ask: 228.2, quoteAgeMs: 2_000 },
+      { symbol: 'NVDA', id: 2, sizeDecimals: 2, priceDecimals: 2, minBase: 0.01, minQuote: 10, bid: 182.1, ask: 182.2, quoteAgeMs: 1_500 },
+      { symbol: 'BTC', id: 9, sizeDecimals: 3, priceDecimals: 1, minBase: 0.001, minQuote: 10, bid: 98_500, ask: 98_510, quoteAgeMs: 1_000 },
+      { symbol: 'STALE', id: 5, sizeDecimals: 2, priceDecimals: 2, minBase: 0.01, minQuote: 10, bid: 50, ask: 50.1, quoteAgeMs: 20_000 },
+    ],
+  };
+  assert.equal(defaultBenchSymbol(entropyVenue), 'NVDA');
+
+  const nvda = entropyVenue.markets[1];
+  const fePreview = previewProbeOrder('entropy', nvda, '300');
+  const beSpec = computeProbeOrder(
+    'entropy',
+    { venue: 'entropy', symbol: 'NVDA', name: 'NVDA', id: 2, coin: 'io:NVDA', mark: 182.15, index: null, fundingHourly: null, sizeDecimals: 2, priceDecimals: 2, minBase: 0.01, minQuote: 10, takerFeeBps: 0 },
+    { bid: nvda.bid, ask: nvda.ask, at: 10_000 - nvda.quoteAgeMs },
+    300,
+    10_000,
+  );
+  assert.ok(fePreview.ok);
+  assert.equal(fePreview.limit, beSpec.limit);
+  assert.equal(fePreview.qty, beSpec.qty);
+  assert.ok(Math.abs(fePreview.notionalUsd - beSpec.notionalUsd) < 1e-9);
+
+  assert.match(previewProbeOrder('entropy', entropyVenue.markets[2], '300').reason, /30 安全上限/);
+  assert.match(previewProbeOrder('entropy', entropyVenue.markets[3], '300').reason, /已过期/);
+
+  const valid = validateOrderBenchForm({ ...DEFAULT_ORDER_BENCH_FORM, symbol: 'NVDA', note: '切手动分账对照' }, entropyVenue, null, false);
+  assert.ok(valid.ok);
+  assert.equal(valid.body.confirmed, true);
+  assert.deepEqual(readOrderBenchRequest(valid.body), {
+    venue: 'entropy',
+    symbol: 'NVDA',
+    probeType: 'far_ioc',
+    count: 5,
+    intervalMs: 1500,
+    offsetBps: 300,
+    note: '切手动分账对照',
+  });
+  const confirm = orderBenchConfirmText('Entropy', nvda, valid.body, valid.preview);
+  assert.match(confirm, /Entropy（NVDA）.*5 笔.*上限 \$30/);
+
+  assert.equal(validateOrderBenchForm({ ...DEFAULT_ORDER_BENCH_FORM, symbol: 'NVDA', count: '11' }, entropyVenue, null, false).ok, false);
+  assert.equal(validateOrderBenchForm({ ...DEFAULT_ORDER_BENCH_FORM, symbol: 'NVDA' }, entropyVenue, null, true).ok, false);
+  assert.equal(validateOrderBenchForm({ ...DEFAULT_ORDER_BENCH_FORM, symbol: 'NVDA' }, { ...entropyVenue, hasKey: false }, null, false).ok, false);
+
+  assert.deepEqual(entropyAccountModeBadge('unifiedAccount'), { tone: 'warn', label: '统一账户（unifiedAccount）' });
+  assert.deepEqual(entropyAccountModeBadge('disabled'), { tone: 'ok', label: '手动分账（disabled）' });
+  assert.deepEqual(entropyAccountModeBadge('default'), { tone: 'ok', label: '手动分账（default）' });
+  assert.equal(entropyAccountModeShort('unifiedAccount'), '统一账户');
+  assert.equal(entropyAccountModeShort('disabled'), '手动分账');
+  assert.equal(entropyAccountModeShort(null), '待探测');
+  assert.equal(benchClassificationBadge('ok').tone, 'ok');
+  assert.equal(benchStatusBadge('aborted').tone, 'bad');
+  assert.equal(formatBenchMs(125.6), '126 ms');
+  assert.equal(formatBenchMs(null), '—');
+  assert.equal(formatBenchStats({ n: 3, min: 100, p50: 120, p90: 150, max: 160, mean: 126 }), 'P50 120 / P90 150 ms（100–160）');
+
+  const lighterEth = { symbol: 'ETH', id: 0, sizeDecimals: 4, priceDecimals: 3, minBase: 0.002, minQuote: 5, bid: 3123.456, ask: 3124.0, quoteAgeMs: 1_000 };
+  const feLt = previewProbeOrder('lighter', lighterEth, '250');
+  const beLt = computeProbeOrder(
+    'lighter',
+    { venue: 'lighter', symbol: 'ETH', name: 'ETH', id: 0, mark: 3123.7, index: null, fundingHourly: null, sizeDecimals: 4, priceDecimals: 3, minBase: 0.002, minQuote: 5, takerFeeBps: 0 },
+    { bid: lighterEth.bid, ask: lighterEth.ask, at: 10_000 - lighterEth.quoteAgeMs },
+    250,
+    10_000,
+  );
+  assert.ok(feLt.ok);
+  assert.equal(feLt.limit, beLt.limit);
+  assert.equal(feLt.qty, beLt.qty);
+
+  const rhVenue = { ...entropyVenue, venue: 'rh', name: 'Lighter RH', markets: [lighterEth] };
+  assert.ok(validateOrderBenchForm({ ...DEFAULT_ORDER_BENCH_FORM, venue: 'rh', symbol: 'eth' }, rhVenue, null, false).ok, '标的大小写不敏感匹配');
+
+  const tooSmall8Dec = { symbol: 'TINY', id: 7, sizeDecimals: 2, priceDecimals: 9, minBase: 1, minQuote: 0.0001, bid: 0.000012345, ask: 0.00002, quoteAgeMs: 100 };
+  assert.match(previewProbeOrder('entropy', tooSmall8Dec, '300').reason, /8 位小数/);
+  const minQuoteFail = { symbol: 'MQ', id: 8, sizeDecimals: 0, priceDecimals: 2, minBase: 0, minQuote: 10, bid: 10, ask: 10.1, quoteAgeMs: 100 };
+  const mqPreview = previewProbeOrder('entropy', minQuoteFail, '300');
+  assert.ok(mqPreview.ok && mqPreview.qty >= 2 && mqPreview.notionalUsd >= 10);
+  const crossed = { symbol: 'BAD', id: 10, sizeDecimals: 2, priceDecimals: 2, minBase: 0.01, minQuote: 10, bid: 100, ask: 99, quoteAgeMs: 100 };
+  assert.match(previewProbeOrder('lighter', crossed, '300').reason, /有效买卖一档/);
+  const tightTick = { symbol: 'TICK', id: 11, sizeDecimals: 2, priceDecimals: 0, minBase: 0.01, minQuote: 10, bid: 1, ask: 2, quoteAgeMs: 100 };
+  assert.match(previewProbeOrder('lighter', tightTick, '300').reason, /无法严格低于/);
+  const hugeMinBase = { symbol: 'HUGE', id: 12, sizeDecimals: 1, priceDecimals: 2, minBase: 2, minQuote: 1, bid: 100, ask: 101, quoteAgeMs: 100 };
+  assert.match(previewProbeOrder('rh', hugeMinBase, '300').reason, /30 安全上限/);
+
+  assert.match(validateOrderBenchForm({ ...DEFAULT_ORDER_BENCH_FORM, symbol: 'NVDA', intervalMs: '499' }, entropyVenue, null, false).error, /500 到 10000/);
+  assert.match(validateOrderBenchForm({ ...DEFAULT_ORDER_BENCH_FORM, symbol: 'NVDA', offsetBps: '99' }, entropyVenue, null, false).error, /100 到 500/);
+  assert.match(validateOrderBenchForm({ ...DEFAULT_ORDER_BENCH_FORM, symbol: 'NVDA', note: 'x'.repeat(61) }, entropyVenue, null, false).error, /60/);
 });

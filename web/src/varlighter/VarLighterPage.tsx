@@ -21,13 +21,19 @@ import {
 const loadArb = () => import('./VarLighterArb.tsx');
 const loadReady = () => import('./VarLighterReady.tsx');
 const loadLive = () => import('./VarLighterLive.tsx');
+const loadMaker = () => import('./VarLighterMaker.tsx');
+const loadOrderBench = () => import('./VarLighterOrderBench.tsx');
 const VarLighterArb = lazy(() => loadArb().then(m => ({ default: m.VarLighterArb })));
 const VarLighterReady = lazy(() => loadReady().then(m => ({ default: m.VarLighterReady })));
 const VarLighterLive = lazy(() => loadLive().then(m => ({ default: m.VarLighterLive })));
+const VarLighterMaker = lazy(() => loadMaker().then(m => ({ default: m.VarLighterMaker })));
+const VarLighterOrderBench = lazy(() => loadOrderBench().then(m => ({ default: m.VarLighterOrderBench })));
 
 export const STATE_PATH = `${VARLIGHTER_BASE}/state`;
-// 两腿都是行情流的配对启用后 5 秒一个样本，页面跟着 5 秒读一次。
+// 两腿都是行情流的配对启用后 5 秒一个样本，页面跟着 5 秒读一次；预测挂单与下单测速自己读数据，页头状态 30 秒刷新一次即可。
 export const STATE_REFRESH_MS = 5_000;
+const STATE_BACKGROUND_REFRESH_MS = 30_000;
+const INDEPENDENT_TABS = new Set<VarLighterTab>(['maker', 'order-bench']);
 const READ_TIMEOUT_MS = 15_000;
 const TAB_LABELS = Object.fromEntries(VARLIGHTER_TABS.map(item => [item.id, item.label])) as Record<VarLighterTab, string>;
 
@@ -37,7 +43,8 @@ export function useVarLighterState(onExpired: () => void, intervalMs = STATE_REF
 }
 
 export function VarLighterPage({ tab, onExpired }: { tab: VarLighterTab; onExpired: () => void }) {
-  const live = useVarLighterState(onExpired);
+  const independent = INDEPENDENT_TABS.has(tab);
+  const live = useVarLighterState(onExpired, independent ? STATE_BACKGROUND_REFRESH_MS : STATE_REFRESH_MS);
   const { data, error, status, receivedAt } = live;
   const failure = readFailure(live);
 
@@ -62,7 +69,9 @@ export function VarLighterPage({ tab, onExpired }: { tab: VarLighterTab; onExpir
     </nav>
     <DexCommandRecovery onChanged={live.refresh} onExpired={onExpired} />
     {failure && data ? <p className="vl-note err" role="status">刷新失败：{failure}（数据停留在 {receivedAt ? new Date(receivedAt).toLocaleTimeString() : '—'}）</p> : null}
-    {!data
+    {tab === 'maker' ? lazyTab(<VarLighterMaker onStateChanged={live.refresh} onExpired={onExpired} />)
+      : tab === 'order-bench' ? lazyTab(<VarLighterOrderBench onExpired={onExpired} />)
+      : !data
       ? status === 'error' || status === 'offline' ? <StatePanel kind="error" title="读取价差模块失败" detail={error?.message ?? '网络离线'} /> : <StatePanel kind="loading" title="加载中…" />
       : tab === 'overview' ? <Overview view={data} signalTime={status === 'ready' ? data.now : null} onChanged={live.refresh} />
         : tab === 'ready' ? lazyTab(<VarLighterLive part="live" stateView={data} onStateChanged={live.refresh} onExpired={onExpired} />)

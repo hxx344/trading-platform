@@ -48,7 +48,7 @@
 | 交易中心 | 原油 | `#/oil` | 服务已接入原油执行 | 《原油页样式》《原油自动规则区块》《原油盈亏与资金费》，页面内容见 [oil.md](oil.md) 第 3 节 |
 | 交易中心 | 海力士 | `#/hynix` | 同原油，两者共用执行账户 | 《海力士页》，页面内容见 [hynix.md](hynix.md) 第 3 节 |
 | 交易中心 | 金油 | `#/goldoil` | 同原油，三者共用执行账户 | 《金油页（G1，v0.74.0）》，页面内容见 [goldoil.md](goldoil.md) 第 3 节 |
-| 交易中心 | DEX 价差（原 Var/Lighter 价差） | `#/varlighter`，子页 `#/varlighter/ready`（实盘）、`#/varlighter/settings`（设置）、`#/varlighter/arb`（自适应套利）；v0.237.0 起其余旧子页地址回到总览 | 服务开启了该模块（默认开启，`"varLighter": false` 关闭） | 《DEX 价差页》（以最上面的「v0.237.0 精简」为准，下面各条是历史做法），内容见 [varlighter.md](varlighter.md) 第 10 节、[dexspread.md](dexspread.md) 第 10–49 节 |
+| 交易中心 | DEX 价差（原 Var/Lighter 价差） | `#/varlighter`，子页 `#/varlighter/ready`（实盘）、`#/varlighter/settings`（设置）、`#/varlighter/arb`（自适应套利）、`#/varlighter/maker`（预测挂单）、`#/varlighter/order-bench`（下单测速）；v0.237.0 起其余旧子页地址回到总览 | 服务开启了该模块（默认开启，`"varLighter": false` 关闭） | 《DEX 价差页》（以最上面两条「v0.238.0 恢复」「v0.237.0 精简」为准，下面各条是历史做法），内容见 [varlighter.md](varlighter.md) 第 10 节、[dexspread.md](dexspread.md) 第 10–49 节 |
 | 策略与风险 | 配对组 | `#/`、`#/pair/<配对>` | 总是 | F1–F3、《ASTER 页面按工作台重排（F4）》 |
 | 策略与风险 | 资金费组合 | `#/fundingbook`，子页 `#/fundingbook/plan`、`#/fundingbook/paper`、`#/fundingbook/settings` | 总是显示（默认未启用，在本页设置里打开） | 《资金费组合页》，内容见 [fundingbook.md](fundingbook.md) |
 | 期权 | 期权 | `#/options`，子页 `#/options/positions`、`#/options/orders`、`#/options/performance`、`#/options/rfq`、`#/options/ai`、`#/options/iv` | 已配置期权（后台重试期间也显示）或启用 Deribit IV 监控 | 《期权页》 |
@@ -695,6 +695,8 @@
 **回滚**：见 README 回退表 v0.74.0 一行（先确认没有未结束的金油任务）。
 
 ## DEX 价差页
+
+**v0.238.0 恢复预测挂单与下单测速（R2，回滚版本 `v0.237.0`）**：用户要求把这两个页签加回来，其余精简保持不变。页签为总览、实盘、设置、自适应套利、预测挂单（`#/varlighter/maker`，旧地址 `#/varlighter?tab=maker` 同样直达）、下单测速（`#/varlighter/order-bench`）六个。两页的组件、表单模块、单测与浏览器测试按 `v0.236.1` 原样恢复（`VarLighterMaker.tsx`、`varlighter-maker-form.ts`、`VarLighterOrderBench.tsx`、`varlighter-order-bench-form.ts`，`web/test/varlighter-{maker,order-bench}-form.test.mjs`，`web/browser/varlighter-{maker,order-bench}.test.mjs`），连同它们用到、上一版删掉的 `stampMsText`、`parseRangeTuple`、`entropyAccountModeBadge` 与 `varlighter.css`「预测型 Entropy ALO」小节。两页自己读数据，在这两个页签时页头状态改为 30 秒读一次 `state`；下单测速里「管理实盘凭据」改指向设置页。预测挂单观察盘重新有页面开关。剥头皮、领先测速、标的详情与账户资产仍不提供页面。验证：`pnpm check`、`pnpm build:web`、受影响的 web 单测本机通过；预览替身在 1280 与 390 宽度走查两个页签和总览，`scrollWidth === 390`，控制台只有替身未挂载接口的 404。
 
 **v0.237.0 精简（R2，回滚版本 `v0.236.1`）**：用户认为页面过于复杂，按用户选择只保留自适应套利，其余子功能只删页面、后端与数据不动。本条以下各条里与此冲突的内容都只适用于 v0.236.1 及以前。
 

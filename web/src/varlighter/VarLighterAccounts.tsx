@@ -9,7 +9,7 @@ import { useLiveResource } from '../use-live-resource.ts';
 import type { AccountsRefreshResult, AccountsView, VenueAccountView } from '../../../src/varlighter/views.ts';
 import { AccountLineChart, Badge, Metric, stampText, useWrite } from './parts.tsx';
 import {
-  ACCOUNTS_VIEW_PATH, VARLIGHTER_BASE, accountHealthBadge, age, equityChartPoints, formatCurrencyAmount, parseAccountsView, signedCurrencyAmount, tone, usd,
+  ACCOUNTS_VIEW_PATH, VARLIGHTER_BASE, accountHealthBadge, age, duplicateAccountNote, equityChartPoints, formatCurrencyAmount, parseAccountsView, signedCurrencyAmount, summaryCoverage, tone, usd,
   varLighterHref, venueEquityEmpty, venuePnlChart, type AccountChartKind,
 } from './varlighter-form.ts';
 
@@ -50,6 +50,7 @@ export function VarLighterAccounts({ onExpired }: { onExpired: () => void }) {
   const combined = equityChartPoints(data.equityCurve);
   const coverage = data.equityCoverage;
   const realized = totals.realizedPnlUsd30d, funding = totals.fundingUsd30d;
+  const realizedCoverage = summaryCoverage(data, totals.realizedVenues), fundingCoverage = summaryCoverage(data, totals.fundingVenues);
 
   return <>
     {live.error ? <p className="vl-note err" role="status">刷新失败：{live.error.message}（停留在 {live.receivedAt ? new Date(live.receivedAt).toLocaleTimeString() : '—'}）</p> : null}
@@ -81,7 +82,7 @@ export function VarLighterAccounts({ onExpired }: { onExpired: () => void }) {
       <Metric label="未实现盈亏" value={signedCurrencyAmount(totals.unrealizedPnlUsd, 'USD')} tone={tone(totals.unrealizedPnlUsd)}
         foot={`活跃持仓 ${totals.positionsCount} 个 · 名义 ${usd(totals.positionsNotionalUsd, 0)}`} />
       <Metric label={`近 ${data.windowDays} 天已实现`} value={signedCurrencyAmount(realized, 'USD')} tone={tone(realized)}
-        foot={`资金费 ${signedCurrencyAmount(funding, 'USD')}`} />
+        foot={`${realizedCoverage ? `已实现${realizedCoverage}；` : ''}资金费 ${signedCurrencyAmount(funding, 'USD')}${fundingCoverage ? `，${fundingCoverage}` : ''}`} />
     </section>
 
     <section className="panel" aria-label="合计权益走势">
@@ -109,6 +110,7 @@ function VenueCard({ venue, now, windowDays }: { venue: VenueAccountView; now: n
   const equity = equityChartPoints(venue.equityCurve);
   const pnl = venuePnlChart(venue);
   const realized = venue.summary.realizedPnlUsd;
+  const duplicate = duplicateAccountNote(venue);
   return <section className="panel vl-acc-card" aria-label={`${venue.name} 账户`}>
     <div className="panel-heading">
       <h2>{venue.name} <Badge>{currency}</Badge></h2>
@@ -126,6 +128,7 @@ function VenueCard({ venue, now, windowDays }: { venue: VenueAccountView; now: n
       <div><dt>更新</dt><dd title={venue.at ? new Date(venue.at).toLocaleString() : undefined}>余额 {age(venue.at, now)} · 盈亏 {age(venue.historyAt, now)}</dd></div>
     </dl>
     {venue.error ? <p className="vl-note err">{venue.error}</p> : null}
+    {duplicate ? <p className="vl-note">{duplicate}</p> : null}
     <div className="panel-heading">
       <h3>{kind === 'equity' ? '权益走势' : pnl.title}</h3>
       <div className="vl-seg" role="group" aria-label={`${venue.name} 曲线口径`}>

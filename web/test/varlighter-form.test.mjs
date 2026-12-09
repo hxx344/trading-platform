@@ -15,7 +15,7 @@ import {
   liveSwitchForm, msText, orderTelemetryStats, outcomeCounts, outcomeText, parseLiveLimits, positionMarkCells, quantile, rangeFieldErrors, sameLiveForm, tradedPositions, untradedPositions,
   BRAKE_EXEC_KEYS, CORE_EXEC_KEYS, LIVE_EXEC_FIELDS, LIVE_EXEC_RANGES, LIVE_LIMIT_FIELDS, LIVE_LIMIT_RANGES,
   refRecordingConnection, formatDbBytes,
-  ACCOUNTS_VIEW_PATH, accountHealthBadge, equityChartPoints, formatCurrencyAmount, parseAccountsView, signedCurrencyAmount, venueEquityEmpty, venuePnlChart,
+  ACCOUNTS_VIEW_PATH, accountHealthBadge, duplicateAccountNote, equityChartPoints, formatCurrencyAmount, parseAccountsView, signedCurrencyAmount, summaryCoverage, venueEquityEmpty, venuePnlChart,
 } from '../src/varlighter/varlighter-form.ts';
 import { computeProbeOrder, readOrderBenchRequest } from '../../src/varlighter/order-bench.ts';
 import {
@@ -678,14 +678,27 @@ test('资产页签：路由、只取资产与曲线、金额格式、曲线断�
   const view = { venues: [], totals: {}, equityCurve: [] };
   assert.equal(parseAccountsView(view), view);
   assert.deepEqual(equityChartPoints([{ t: 1, equity: 10 }, { t: 9, equity: 12, gapBefore: 5 }]), [{ t: 1, value: 10 }, { t: 5, value: null }, { t: 9, value: 12 }]);
-  const base = { venue: 'entropy', name: 'Entropy', pnlCurve: [{ at: 1, pnlUsd: -1, equityUsd: null }, { at: 2, pnlUsd: 2, equityUsd: null }], pnlError: null, authRequired: false };
+  const base = { venue: 'entropy', name: 'Entropy', pnlCurve: [{ at: 1, pnlUsd: -1, equityUsd: null }, { at: 2, pnlUsd: 2, equityUsd: null }], pnlError: null, authRequired: false, hasTradingKey: true, historyAt: 2 };
   assert.deepEqual(venuePnlChart(base), { title: '累计净盈亏（含手续费与资金费）', points: [{ t: 1, value: -1 }, { t: 2, value: 2 }], empty: null });
   assert.match(venuePnlChart({ ...base, venue: 'rh', name: 'Lighter RH' }).title, /按日/);
-  assert.match(venuePnlChart({ ...base, venue: 'lighter', authRequired: true, pnlError: '需要鉴权' }).empty, /下单凭据/);
+  const readonlyText = '仅配置了只读账户；在「实盘准备」录入 API 凭据后可查看成交、资金费与盈亏';
+  assert.match(venuePnlChart({ ...base, venue: 'lighter', pnlCurve: [], authRequired: true, hasTradingKey: false, pnlError: readonlyText }).empty, /下单凭据/);
+  assert.match(venuePnlChart({ ...base, venue: 'lighter', pnlCurve: [], authRequired: true, pnlError: readonlyText }).empty, /鉴权没通过/, '已录凭据时是鉴权失败');
+  assert.equal(venuePnlChart({ ...base, venue: 'lighter', authRequired: true }).empty, null, '只有成交或资金费鉴权失败时盈亏曲线照画');
+  assert.match(venuePnlChart({ ...base, pnlCurve: [], historyAt: null }).empty, /尚未读取/);
   assert.equal(venuePnlChart({ ...base, pnlError: '成交历史分页截断' }).empty, '成交历史分页截断');
   assert.match(venuePnlChart({ ...base, pnlCurve: base.pnlCurve.slice(0, 1) }).empty, /至少需要 2 个/);
   assert.match(venueEquityEmpty({ venue: 'xyz', sharedMarginWith: 'entropy' }), /计在 Entropy/);
-  assert.match(venueEquityEmpty({ venue: 'entropy_scalp', sharedMarginWith: 'xyz' }), /已去重/);
+  assert.match(venueEquityEmpty({ venue: 'entropy_scalp', sharedMarginWith: 'xyz' }), /XYZ 账户地址相同.*已去重/);
+  assert.match(venueEquityEmpty({ venue: 'entropy_scalp', sharedMarginWith: 'entropy' }), /主 Entropy 账户/);
+  assert.match(duplicateAccountNote({ venue: 'entropy_scalp', sharedMarginWith: 'entropy' }), /重复，上方汇总只算一次/);
+  assert.equal(duplicateAccountNote({ venue: 'xyz', sharedMarginWith: 'entropy' }), null);
+  const venues = [{ venue: 'lighter', name: 'Lighter', configured: true }, { venue: 'rh', name: 'Lighter RH', configured: true }, { venue: 'entropy', name: 'Entropy', configured: false },
+    { venue: 'entropy_scalp', name: 'Entropy 剥头皮', configured: true, sharedMarginWith: 'xyz' }];
+  assert.equal(summaryCoverage({ venues }, ['lighter', 'rh']), '', '同址剥头皮不计入分母');
+  assert.equal(summaryCoverage({ venues }, ['lighter']), '仅含 Lighter（1 / 2）');
+  assert.equal(summaryCoverage({ venues }, []), '2 个账户都还没读到完整历史');
+  assert.equal(summaryCoverage({ venues: [] }, []), '');
   assert.match(venueEquityEmpty({ venue: 'lighter' }), /5 分钟/);
   assert.deepEqual(accountHealthBadge({ configured: true, at: null, stale: true, error: '超时' }), { tone: 'bad', label: '读取失败' });
   assert.deepEqual(accountHealthBadge({ configured: true, at: 1, stale: false, error: null }), { tone: 'ok', label: '正常' });

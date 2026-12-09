@@ -861,21 +861,44 @@ export function equityChartPoints(curve: readonly { t: number; equity: number; g
 }
 
 /** 交易所盈亏：Hyperliquid 系（Entropy、XYZ、剥头皮）是近 30 天成交与资金费累计的净盈亏；Lighter 主网与 RH 是交易所 /pnl 接口按日的 trade_pnl。 */
-export function venuePnlChart(venue: Pick<VenueAccountView, 'venue' | 'name' | 'pnlCurve' | 'pnlError' | 'authRequired'>): { title: string; points: AccountChartPoint[]; empty: string | null } {
+export function venuePnlChart(venue: Pick<VenueAccountView, 'venue' | 'name' | 'pnlCurve' | 'pnlError' | 'authRequired' | 'hasTradingKey' | 'historyAt'>): { title: string; points: AccountChartPoint[]; empty: string | null } {
   const hyperliquid = venue.venue === 'entropy' || venue.venue === 'xyz' || venue.venue === 'entropy_scalp';
   const title = hyperliquid ? '累计净盈亏（含手续费与资金费）' : '交易盈亏（交易所按日数据）';
   const points = venue.pnlCurve.map(item => ({ t: item.at, value: item.pnlUsd }));
-  const empty = venue.authRequired ? '只录了只读账户编号；在「设置 · 下单凭据」录入 API 私钥后才能读取盈亏'
-    : venue.pnlError ? venue.pnlError
-      : points.length < 2 ? '至少需要 2 个盈亏数据点才能画曲线' : null;
+  // 后端在盈亏请求鉴权不通过时也写「仅配置了只读账户」；已录入下单凭据时那是鉴权失败，不是没录凭据。
+  const empty = points.length >= 2 && !venue.pnlError ? null
+    : venue.authRequired && !venue.hasTradingKey ? '只录了只读账户编号；在「设置 · 下单凭据」录入 API 私钥后才能读取盈亏'
+      : venue.pnlError?.startsWith('仅配置了只读账户') ? '已录入 API 凭据，但交易所盈亏接口鉴权没通过；服务每 3 分钟重试'
+        : venue.pnlError ? venue.pnlError
+          : venue.historyAt === null ? '盈亏尚未读取（服务每 3 分钟读取一次）'
+            : '至少需要 2 个盈亏数据点才能画曲线';
   return { title, points, empty };
 }
 
 /** 单个场所权益曲线为空时的说明。 */
 export function venueEquityEmpty(venue: Pick<VenueAccountView, 'venue' | 'sharedMarginWith'>): string {
   if (venue.sharedMarginWith === 'entropy' && venue.venue === 'xyz') return 'XYZ 与 Entropy 共用统一账户 USDC 池，权益计在 Entropy 的曲线里';
-  if (venue.sharedMarginWith && venue.venue === 'entropy_scalp') return '剥头皮账户与主账户地址相同，权益已去重，计在主账户的曲线里';
+  if (venue.venue === 'entropy_scalp' && venue.sharedMarginWith) return `剥头皮账户与${duplicateTargetName(venue.sharedMarginWith)}地址相同，权益已去重，计在${duplicateTargetName(venue.sharedMarginWith)}的曲线里`;
   return '至少 2 个账户快照后显示走势（服务每 5 分钟记录一次）';
+}
+const duplicateTargetName = (target: 'entropy' | 'xyz'): string => target === 'xyz' ? ' XYZ 账户' : '主 Entropy 账户';
+
+/** 剥头皮与主 Entropy 或 XYZ 同址时，卡片上的盈亏与已实现和那个账户是同一份数据（汇总只算一次）。 */
+export function duplicateAccountNote(venue: Pick<VenueAccountView, 'venue' | 'sharedMarginWith'>): string | null {
+  if (venue.venue !== 'entropy_scalp' || !venue.sharedMarginWith) return null;
+  const target = duplicateTargetName(venue.sharedMarginWith);
+  return `剥头皮账户与${target}是同一个钱包：这张卡片的盈亏曲线与已实现和${target}重复，上方汇总只算一次；实盘剥头皮会拒绝启动，请改填独立账户。`;
+}
+
+/**
+ * 汇总里「近 30 天已实现 / 资金费」只加历史完整的账户（engine.ts accountsView 的 realizedVenues、fundingVenues），
+ * 没有全部计入时写明含哪些；分母同后端：已配置账户去掉与主账户同址的剥头皮。全部计入返回空串。
+ */
+export function summaryCoverage(view: Pick<AccountsView, 'venues'>, included: readonly string[]): string {
+  const all = view.venues.filter(item => item.configured && !(item.venue === 'entropy_scalp' && item.sharedMarginWith));
+  if (!all.length || all.every(item => included.includes(item.venue))) return '';
+  const names = all.filter(item => included.includes(item.venue)).map(item => item.name);
+  return names.length ? `仅含 ${names.join('、')}（${names.length} / ${all.length}）` : `${all.length} 个账户都还没读到完整历史`;
 }
 
 export function accountHealthBadge(venue: Pick<VenueAccountView, 'configured' | 'at' | 'stale' | 'error'>): { tone: 'ok' | 'warn' | 'bad' | ''; label: string } {

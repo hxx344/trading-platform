@@ -34,7 +34,8 @@ test('DEX 资产页签只取资产与曲线，按账户切换权益与盈亏曲�
       await page.route('**/*', route => new URL(route.request().url()).origin === site.origin ? route.continue() : route.abort());
       const read = page.waitForResponse(response => response.url().endsWith('/api/varlighter/accounts?trades=0&funding=0&live=0') && response.ok());
       await page.goto(site.origin + '/#/varlighter/accounts');
-      await read;
+      const body = await (await read).json();
+      assert.deepEqual([body.trades, body.funding, body.liveTrades], [[], [], []], '资产页签不取成交、资金费与策略明细');
       assert.equal(await page.locator('nav[aria-label="DEX 价差页签"] a[aria-current="page"]').textContent(), '资产');
       const main = page.getByRole('region', { name: 'Entropy 账户', exact: true });
       const scalp = page.getByRole('region', { name: 'Entropy 剥头皮 账户', exact: true });
@@ -45,7 +46,8 @@ test('DEX 资产页签只取资产与曲线，按账户切换权益与盈亏曲�
       await main.getByText('成交历史分页截断，无法计算全期累计净盈亏', { exact: true }).waitFor();
       await scalp.getByRole('group', { name: 'Entropy 剥头皮 曲线口径' }).getByRole('button', { name: '盈亏' }).click();
       await scalp.getByLabel('Entropy 剥头皮 累计净盈亏（含手续费与资金费）').waitFor();
-      assert.equal(await page.getByRole('region', { name: '交易与资金费记录' }).count(), 0, '资产页签不展示成交与资金费明细');
+      // 主账户成交被截断（XYZ 复用主账户地址时同样截断），近 30 天已实现只含剥头皮。
+      await page.getByRole('region', { name: '账户资产汇总' }).getByText(/已实现仅含 Entropy 剥头皮（1 \/ [23]）；资金费 /).waitFor();
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
     }));
   } finally { await browser.close(); }

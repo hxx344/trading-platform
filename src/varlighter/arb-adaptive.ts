@@ -789,17 +789,33 @@ export function computeAdaptiveParams(input: AdaptiveInput): AdaptiveSnapshot {
   const unpenRawEntryCheap = manualLower !== null
     ? rawEntryCheap
     : clamp(unpenBaseThreshold + tiltCheap, entryFloor, effectiveEntryHigh);
+  let unpenEntryBpsRich = round1Within(unpenRawEntryRich, richLow, richHigh);
+  let unpenEntryBpsCheap = round1Within(unpenRawEntryCheap, cheapLow, cheapHigh);
+  if (smooth && previous) {
+    if (manualUpper === null) {
+      const prevUnpenRich = previous.breakdown?.l2UnwindBandRichBps !== undefined
+        ? Math.min(previous.entryBpsRich, previous.breakdown.l2UnwindBandRichBps + feeOneWay)
+        : previous.entryBpsRich;
+      unpenEntryBpsRich = smoothStep(prevUnpenRich, unpenRawEntryRich, entryFloor, effectiveEntryHigh, 2.5);
+    }
+    if (manualLower === null) {
+      const prevUnpenCheap = previous.breakdown?.l2UnwindBandCheapBps !== undefined
+        ? Math.min(previous.entryBpsCheap, previous.breakdown.l2UnwindBandCheapBps + feeOneWay)
+        : previous.entryBpsCheap;
+      unpenEntryBpsCheap = smoothStep(prevUnpenCheap, unpenRawEntryCheap, entryFloor, effectiveEntryHigh, 2.5);
+    }
+  }
   const penaltyLiftRich = Math.max(0, rawEntryRich - unpenRawEntryRich);
   const penaltyLiftCheap = Math.max(0, rawEntryCheap - unpenRawEntryCheap);
   const l2UnwindBandRichBps = l2Band && l2BandRichBps !== undefined
     ? (manualUpper !== null || penaltyLiftRich <= 0
       ? l2BandRichBps
-      : round1(Math.max(0.5, Math.max(unpenRawEntryRich - feeOneWay, l2BandRichBps - penaltyLiftRich))))
+      : Math.min(l2BandRichBps, round1(Math.max(0.5, Math.max(unpenEntryBpsRich - feeOneWay, l2BandRichBps - penaltyLiftRich)))))
     : undefined;
   const l2UnwindBandCheapBps = l2Band && l2BandCheapBps !== undefined
     ? (manualLower !== null || penaltyLiftCheap <= 0
       ? l2BandCheapBps
-      : round1(Math.max(0.5, Math.max(unpenRawEntryCheap - feeOneWay, l2BandCheapBps - penaltyLiftCheap))))
+      : Math.min(l2BandCheapBps, round1(Math.max(0.5, Math.max(unpenEntryBpsCheap - feeOneWay, l2BandCheapBps - penaltyLiftCheap)))))
     : undefined;
 
   const baseEntry = Math.min(entryBpsRich, entryBpsCheap);

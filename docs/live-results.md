@@ -326,6 +326,12 @@ ASTER 配对已在 v0.244.0 整体下线（[pair-removal.md](pair-removal.md)）
 - **薄盘口自动缩量触发与成交质量**：在 `xyz:MU|entropy:MU` 等美股薄盘口标的上核对 `实盘开仓信号…（实时盘口缩量：A … / B … 美元）` 与盘口不足拦截日志的触发比例，以及缩量后 `openB` 部分成交/单腿率下降幅度。
 - **50 bps 漂移护盾下双边滑点与回归平仓**：在手动将页面「实盘限额 → 滑点保护」与「自适应最大保护 IOC 滑点」上调至 `50 bps` 后，统计单笔开仓两腿实际滑点分布与 `parallel_ioc` 回归平仓一次全成率（确认不再发生 `closeB` 首轮 5 bps 滑点落空追价）。
 
+### v0.253.0 新增待实测（同连行情与 `src` 延迟门禁、同钱包 `placeBatch` 并发纠偏、72h 连续中轴，[dexspread.md](dexspread.md) 第 77 节）
+
+- **共享 Hyperliquid WS 与 `src` 到达延迟门禁**：在生产服务器真实网络下观察 `entropy`（`io:*`）与 `xyz`（`xyz:*`）复用单条 `wss://api.hyperliquid.xyz/ws` 后的双腿 `deliveryLagMs`、双腿偏斜 `|lagA - lagB|` 分布、静默夜盘 0 误杀表现，以及持续慢流（`>= 2500 ms`）主动重连日志触发率。
+- **同钱包 `placeBatch` 并发 IOC 与单片减仓保护**：在页面 `#/varlighter/arb` 一键同步宽哥并发参数（`openMode: 'parallel_ioc'`、`10–25 bps`、`minEntryBps: 5.5`）后，用极小单量核实 `keys.xyz` 与 `keys.entropy` 显式填同一签名钱包时的开仓、`l2NetExec` 及单片 `rolling_unwind` 均走单次 `placeBatch`，以及单片减仓遇盘口回撤或零成交时无损退回 `open`（不触发 50–300 bps 强平）的真实账单净损益。
+- **72h / 12h 半衰期连续中轴跨美股开收盘稳定性**：连续观察 `xyz:NVDA|entropy:NVDA` 等标的跨美股盘前、正盘开盘（09:30 NY）与收盘边界时的 `valueForL2` 中轴平滑度，以及出现历史亏损触发正值 `telemetryAdjBps` 后存量仓位按未惩罚纯减仓轨正常平清、不误反手新开的表现。
+
 ## 原生跨所套利待实测
 
 待核实 Binance、Bybit、OKX 与 Variational 原生账户上的首次开平仓、部分成交后的实际对冲与断线恢复；针对 Variational 新增场所，另需实测 OLP 市价开平仓与实际成交滑点（含 `< 1 bp` `slipHeadroom` 拒绝发单路径）、运行中 `vr-token`/`vr-ll-token` 后台刷新与同钱包更新衔接、`cancelable: false` 场所超时转人工核对流程、以及 Variational（USDC）对三所（USDT）跨币结算保证金与实际收益口径。交易规则与操作入口见 [原生跨所套利](native-spread.md)。

@@ -223,20 +223,30 @@ export function runBacktest(symbol: string, kind: AssetKind, samples: Iterable<S
           && sample.t - lastRollingCloseAt >= adaptive.clipCooldownSec * 1_000) {
           const oppDir: Direction = openClips[0]!.pos.direction === 'a_rich' ? 'a_cheap' : 'a_rich';
           if (l2Band || effectiveL2.directions.includes(oppDir)) {
-            const oppEntry = oppDir === 'a_rich' ? cachedAdaptive.entryBpsRich : cachedAdaptive.entryBpsCheap;
+            const feeOneWay = fees ? fees.aFeeBps + fees.bFeeBps : 0;
+            const oppOpenEntry = oppDir === 'a_rich' ? cachedAdaptive.entryBpsRich : cachedAdaptive.entryBpsCheap;
+            const oppUnwindBand = oppDir === 'a_rich'
+              ? cachedAdaptive.breakdown?.l2UnwindBandRichBps
+              : cachedAdaptive.breakdown?.l2UnwindBandCheapBps;
+            const oppUnwindEntry = l2Band && oppUnwindBand !== undefined
+              ? Math.min(oppOpenEntry, oppUnwindBand + feeOneWay)
+              : oppOpenEntry;
             const oppExit = oppDir === 'a_rich' ? cachedAdaptive.exitBpsRich : cachedAdaptive.exitBpsCheap;
             const oppHold = oppDir === 'a_rich' ? cachedAdaptive.maxHoldMinutesRich : cachedAdaptive.maxHoldMinutesCheap;
             const oppParams: SymbolParams = {
               ...effectiveL2,
               notionalUsd: cachedAdaptive.clipUsd,
-              entryBps: oppEntry,
+              entryBps: oppUnwindEntry,
               exitBps: oppExit,
               stopBps: cachedAdaptive.stopBps,
               maxHoldMinutes: oppHold,
               directions: [oppDir],
             };
             const oppDec = decide(sample, baseline, oppParams, null, undefined, {
-              entryBpsByDir: { a_rich: cachedAdaptive.entryBpsRich, a_cheap: cachedAdaptive.entryBpsCheap },
+              entryBpsByDir: {
+                a_rich: oppDir === 'a_rich' ? oppUnwindEntry : cachedAdaptive.entryBpsRich,
+                a_cheap: oppDir === 'a_cheap' ? oppUnwindEntry : cachedAdaptive.entryBpsCheap,
+              },
             });
             if (oppDec.kind === 'open') {
               const confirmed = confirmOpen(sample, baseline, oppParams, oppDec, settings.maxQuoteAgeSec);
@@ -246,7 +256,10 @@ export function runBacktest(symbol: string, kind: AssetKind, samples: Iterable<S
                 if (l2Band) {
                   const minClipFloor = adaptive.l2MinOrderUsd ?? 10;
                   const usedNotional = openClips.reduce((sum, item) => sum + item.pos.notionalUsd, 0);
-                  let remBudgetUsd = usedNotional + Math.min(cachedAdaptive.clipUsd, adaptive.maxPairNotionalUsd);
+                  const canCrossZeroFlip = confirmed.deviation >= oppOpenEntry - 1e-9 && effectiveL2.directions.includes(oppDir);
+                  let remBudgetUsd = canCrossZeroFlip
+                    ? usedNotional + Math.min(cachedAdaptive.clipUsd, adaptive.maxPairNotionalUsd)
+                    : usedNotional;
                   const ordered = openClips
                     .map((clip, idx) => ({ clip, idx, pnl: markToMarket(clip.pos, confirmed.spread).pnlBps }))
                     .sort((a, b) => {
@@ -316,8 +329,8 @@ export function runBacktest(symbol: string, kind: AssetKind, samples: Iterable<S
                     lastRollingCloseAt = sample.t;
                     cooldownUntil = sample.t + adaptive.clipCooldownSec * 1_000;
                     const flipUsd = Math.min(Math.floor(remBudgetUsd), adaptive.maxPairNotionalUsd);
-                    if (openClips.length === 0 && flipUsd >= minClipFloor && effectiveL2.directions.includes(oppDir)) {
-                      const flipParams: SymbolParams = { ...oppParams, notionalUsd: flipUsd };
+                    if (canCrossZeroFlip && openClips.length === 0 && flipUsd >= minClipFloor && effectiveL2.directions.includes(oppDir)) {
+                      const flipParams: SymbolParams = { ...oppParams, entryBps: oppOpenEntry, notionalUsd: flipUsd };
                       const flipCostBps = confirmed.spread.buyA - confirmed.spread.sellA;
                       const flipExpectedNetBps = Math.max(settings.minNetBps, confirmed.deviation - (fees ? fees.aFeeBps + fees.bFeeBps : 0));
                       const flipBlock = openBlocker(sample, flipParams, {

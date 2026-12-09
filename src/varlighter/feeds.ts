@@ -939,9 +939,13 @@ export const HL_LAG_RECOVER_MS = 1_000;
 export const HL_LAG_MIN_SAMPLES = 3;
 export const HL_LAG_SUSTAIN_MS = 3_000;
 export const HL_LAG_RECONNECT_COOLDOWN_MS = 30_000;
+/** 本机相对 Hyperliquid 服务端时钟允许抵扣的正向快钟偏置物理上限（毫秒）；超出按时钟失步/真实积压 fail-closed。 */
+export const HL_MAX_POSITIVE_CLOCK_BIAS_MS = 4_500;
 const HL_RECENT_LAG_WINDOW_MS = 5_000;
 const HL_CLOCK_VERIFY_MAX_RTT_MS = 500;
-const HL_CLOCK_PAIR_WINDOW_MS = 2_000;
+const HL_CLOCK_PAIR_WINDOW_MS = 15_000;
+const HL_MIN_RAW_LAG_TTL_MS = 30 * 60_000;
+const HL_LAG_SPIKE_GAP_MS = 25_000;
 /** 市场状态（标记价、预言机价、资金费）的一条。 */
 interface CtxPoint { at: number; mark: number | null; index: number | null; funding: number | null }
 type Subscription = 'bbo' | 'activeAssetCtx' | 'l2Book' | 'trades';
@@ -994,6 +998,12 @@ export function confirmedBookTop(request: BookConfirmation, book: Record<string,
   } catch { return null; }
 }
 
+function controlSubscriptionKey(method: string, sub: unknown): string {
+  const obj = object(sub);
+  if (!obj) return `${method}:`;
+  return `${method}:${typeof obj.type === 'string' ? obj.type : ''}:${typeof obj.coin === 'string' ? obj.coin : ''}:${typeof obj.user === 'string' ? obj.user : ''}`;
+}
+
 /**
  * Hyperliquid 公共行情共享物理连接（docs/dexspread.md 第 76 节）：
  * 将同一网关下的 `entropy`（`io:*`）与 `xyz`（`xyz:*`）多路复用到单条 WebSocket，保证同一区块更新按序同帧到达、消除跨连接 TCP/WS 排队偏斜；
@@ -1011,14 +1021,16 @@ export class HyperliquidHub {
   private lastMessageAt: number | null = null;
   private lastPing: number | null = null;
   private pendingPingAt: number | null = null;
-  private lastSubscribeAt: number | null = null;
+  private pendingSubscribes: { key: string; at: number }[] = [];
   private lastPong: { at: number; rtt: number } | null = null;
   private verifiedLowRtt: { at: number; rtt: number } | null = null;
   private verifiedPositiveBiasMs: number | null = null;
   private minSegmentRawLagMs: number | null = null;
+  private historicalMinRawLag: { value: number; at: number } | null = null;
   private latestRawLag: { at: number; rawLag: number } | null = null;
-  private recentDeliveryLags: { at: number; lag: number }[] = [];
+  private recentDeliveryLags: { at: number; lag: number; rawLag: number }[] = [];
   private highLagSince: number | null = null;
+  private lastHighLagAt: number | null = null;
   private highLagSamples = 0;
   private pendingHighLagMs: number | null = null;
   private lastLagReconnectAt = -Infinity;
@@ -1039,7 +1051,7 @@ export class HyperliquidHub {
 
   private resetLagState(): void {
     this.pendingPingAt = null;
-    this.lastSubscribeAt = null;
+    this.pendingSubscribes = [];
     this.lastPong = null;
     this.verifiedLowRtt = null;
     this.verifiedPositiveBiasMs = null;
@@ -1047,6 +1059,7 @@ export class HyperliquidHub {
     this.latestRawLag = null;
     this.recentDeliveryLags = [];
     this.highLagSince = null;
+    this.lastHighLagAt = null;
     this.highLagSamples = 0;
     this.pendingHighLagMs = null;
   }
@@ -1109,7 +1122,14 @@ export class HyperliquidHub {
   sendRaw(message: unknown): void {
     if (this.socket?.readyState === 1) {
       const m = object(message);
-      if (m?.method === 'subscribe') this.lastSubscribeAt = this.now();
+      if (m?.method === 'subscribe' || m?.method === 'unsubscribe') {
+        const now = this.now();
+        while (this.pendingSubscribes.length > 0 && now - this.pendingSubscribes[0]!.at > TOP_MAX_AGE_MS) {
+          this.pendingSubscribes.shift();
+        }
+        if (this.pendingSubscribes.length >= 256) this.pendingSubscribes.shift();
+        this.pendingSubscribes.push({ key: controlSubscriptionKey(m.method, m.subscription), at: now });
+      }
       this.socket.send(JSON.stringify(message));
     }
   }
@@ -1135,22 +1155,45 @@ export class HyperliquidHub {
     }
   }
 
-  private clockBiasMs(): number {
-    if (this.minSegmentRawLagMs !== null && this.minSegmentRawLagMs < 0) return this.minSegmentRawLagMs;
+  private clockBiasMs(now = this.now()): number {
+    if (this.minSegmentRawLagMs !== null && this.minSegmentRawLagMs < 0) {
+      return Math.max(-HL_MAX_POSITIVE_CLOCK_BIAS_MS, this.minSegmentRawLagMs);
+    }
     if (this.verifiedPositiveBiasMs !== null && this.minSegmentRawLagMs !== null) {
-      return Math.min(Math.max(0, this.minSegmentRawLagMs), this.verifiedPositiveBiasMs);
+      let cap = Math.min(HL_MAX_POSITIVE_CLOCK_BIAS_MS, Math.max(0, this.minSegmentRawLagMs), this.verifiedPositiveBiasMs);
+      if (this.historicalMinRawLag !== null && now - this.historicalMinRawLag.at <= HL_MIN_RAW_LAG_TTL_MS) {
+        const driftAllowance = Math.round(Math.max(0, now - this.historicalMinRawLag.at) * 0.0001);
+        cap = Math.min(cap, Math.max(0, this.historicalMinRawLag.value + driftAllowance));
+      }
+      return cap;
     }
     return 0;
   }
 
-  private noteControlRtt(now: number, rtt: number, isPong = false): void {
-    if (!Number.isFinite(rtt) || rtt < 0) return;
-    if (isPong) this.lastPong = { at: now, rtt };
+  noteControlRtt(now: number, rtt: number, isPong = false): void {
+    if (!Number.isFinite(rtt) || rtt < 0 || rtt > ENTROPY_SILENCE_MS) return;
+    if (isPong) {
+      this.lastPong = { at: now, rtt };
+      this.observeLagSample(now, rtt);
+    }
     if (rtt <= HL_CLOCK_VERIFY_MAX_RTT_MS) {
       this.verifiedLowRtt = { at: now, rtt };
       if (this.latestRawLag && Math.abs(now - this.latestRawLag.at) <= HL_CLOCK_PAIR_WINDOW_MS && this.latestRawLag.rawLag > rtt) {
-        const candidate = Math.max(0, this.latestRawLag.rawLag - rtt);
+        const prevBias = this.clockBiasMs(now);
+        const candidate = Math.min(HL_MAX_POSITIVE_CLOCK_BIAS_MS, Math.max(0, this.latestRawLag.rawLag - rtt));
         this.verifiedPositiveBiasMs = this.verifiedPositiveBiasMs === null ? candidate : Math.min(this.verifiedPositiveBiasMs, candidate);
+        const nextBias = this.clockBiasMs(now);
+        if (nextBias > prevBias) {
+          for (const sample of this.recentDeliveryLags) {
+            sample.lag = Math.max(0, sample.rawLag - nextBias);
+          }
+          if (Math.max(0, this.latestRawLag.rawLag - nextBias) < HL_LAG_RECOVER_MS && (!isPong || rtt < HL_LAG_RECOVER_MS)) {
+            this.highLagSince = null;
+            this.lastHighLagAt = null;
+            this.highLagSamples = 0;
+            this.pendingHighLagMs = null;
+          }
+        }
       }
     }
   }
@@ -1158,11 +1201,18 @@ export class HyperliquidHub {
   private observeLagSample(now: number, lagMs: number): void {
     if (!Number.isFinite(lagMs)) return;
     if (lagMs >= HL_LAG_HIGH_MS) {
-      this.highLagSince ??= now;
-      this.highLagSamples++;
+      if (this.lastHighLagAt !== null && now - this.lastHighLagAt > HL_LAG_SPIKE_GAP_MS) {
+        this.highLagSince = now;
+        this.highLagSamples = 1;
+      } else {
+        this.highLagSince ??= now;
+        this.highLagSamples++;
+      }
+      this.lastHighLagAt = now;
       this.pendingHighLagMs = lagMs;
-    } else if (lagMs < HL_LAG_RECOVER_MS) {
+    } else if (lagMs < HL_LAG_RECOVER_MS || (this.lastHighLagAt !== null && now - this.lastHighLagAt > HL_RECENT_LAG_WINDOW_MS)) {
       this.highLagSince = null;
+      this.lastHighLagAt = null;
       this.highLagSamples = 0;
       this.pendingHighLagMs = null;
     }
@@ -1180,18 +1230,27 @@ export class HyperliquidHub {
     return true;
   }
 
-  noteSourceTime(now: number, time: unknown): CalibratedSourceTime | null {
+  noteSourceTime(now: number, time: unknown, allowPositiveCalibration = false): CalibratedSourceTime | null {
     if (typeof time !== 'number' || !Number.isSafeInteger(time) || time <= 0) return null;
     const rawLag = now - time;
     if (Math.abs(rawLag) > 600_000) return null;
     this.minSegmentRawLagMs = this.minSegmentRawLagMs === null ? rawLag : Math.min(this.minSegmentRawLagMs, rawLag);
-    this.latestRawLag = { at: now, rawLag };
-    if (rawLag > 0 && this.verifiedLowRtt && Math.abs(now - this.verifiedLowRtt.at) <= HL_CLOCK_PAIR_WINDOW_MS) {
-      const candidate = Math.max(0, rawLag - this.verifiedLowRtt.rtt);
-      this.verifiedPositiveBiasMs = this.verifiedPositiveBiasMs === null ? candidate : Math.min(this.verifiedPositiveBiasMs, candidate);
+    if (
+      this.historicalMinRawLag === null
+      || now - this.historicalMinRawLag.at > HL_MIN_RAW_LAG_TTL_MS
+      || rawLag <= this.historicalMinRawLag.value
+    ) {
+      this.historicalMinRawLag = { value: rawLag, at: now };
     }
-    const deliveryLagMs = Math.max(0, rawLag - this.clockBiasMs());
-    this.recentDeliveryLags.push({ at: now, lag: deliveryLagMs });
+    if (allowPositiveCalibration) {
+      this.latestRawLag = { at: now, rawLag };
+      if (rawLag > 0 && this.verifiedLowRtt && Math.abs(now - this.verifiedLowRtt.at) <= HL_CLOCK_PAIR_WINDOW_MS && rawLag > this.verifiedLowRtt.rtt) {
+        const candidate = Math.min(HL_MAX_POSITIVE_CLOCK_BIAS_MS, Math.max(0, rawLag - this.verifiedLowRtt.rtt));
+        this.verifiedPositiveBiasMs = this.verifiedPositiveBiasMs === null ? candidate : Math.min(this.verifiedPositiveBiasMs, candidate);
+      }
+    }
+    const deliveryLagMs = Math.max(0, rawLag - this.clockBiasMs(now));
+    this.recentDeliveryLags.push({ at: now, lag: deliveryLagMs, rawLag });
     const cutoff = now - HL_RECENT_LAG_WINDOW_MS;
     while (this.recentDeliveryLags.length > 8 || (this.recentDeliveryLags.length > 0 && this.recentDeliveryLags[0]!.at < cutoff)) {
       this.recentDeliveryLags.shift();
@@ -1206,8 +1265,10 @@ export class HyperliquidHub {
     while (this.recentDeliveryLags.length > 0 && this.recentDeliveryLags[0]!.at < cutoff) {
       this.recentDeliveryLags.shift();
     }
-    const latest = this.recentDeliveryLags.at(-1);
-    return latest ? latest.lag : null;
+    const latestMarketLag = this.recentDeliveryLags.at(-1)?.lag ?? null;
+    const pongLag = this.lastPong && this.lastPong.at >= cutoff ? this.lastPong.rtt : null;
+    if (latestMarketLag !== null && pongLag !== null) return Math.max(latestMarketLag, pongLag);
+    return latestMarketLag ?? pongLag;
   }
 
   tickTransport(now: number): boolean {
@@ -1224,10 +1285,11 @@ export class HyperliquidHub {
     const idlePing = this.lastMessageAt !== null
       && now - this.lastMessageAt >= ENTROPY_IDLE_PING_MS
       && now - (this.lastPing ?? 0) >= ENTROPY_IDLE_PING_MS;
-    const clockVerifyPing = this.lastPing === null
-      && this.verifiedLowRtt === null
+    const clockVerifyPing = this.pendingPingAt === null
+      && this.verifiedPositiveBiasMs === null
       && this.minSegmentRawLagMs !== null
-      && this.minSegmentRawLagMs > MAX_L2_SRC_LAG_MS;
+      && this.minSegmentRawLagMs > MAX_L2_SRC_LAG_MS
+      && (this.lastPing === null || now - this.lastPing >= ENTROPY_IDLE_PING_MS);
     if (now - (this.lastPing ?? 0) >= ENTROPY_PING_MS || idlePing || clockVerifyPing) {
       this.lastPing = now;
       this.pendingPingAt = now;
@@ -1319,7 +1381,18 @@ export class HyperliquidHub {
       return;
     }
     if (channel === 'subscriptionResponse') {
-      if (this.lastSubscribeAt !== null) this.noteControlRtt(now, now - this.lastSubscribeAt, false);
+      while (this.pendingSubscribes.length > 0 && now - this.pendingSubscribes[0]!.at > TOP_MAX_AGE_MS) {
+        this.pendingSubscribes.shift();
+      }
+      let matched: { key: string; at: number } | undefined;
+      if (payload?.subscription !== undefined) {
+        const key = controlSubscriptionKey(typeof payload.method === 'string' ? payload.method : 'subscribe', payload.subscription);
+        const idx = this.pendingSubscribes.findIndex(item => item.key === key);
+        if (idx >= 0) [matched] = this.pendingSubscribes.splice(idx, 1);
+      } else {
+        matched = this.pendingSubscribes.shift();
+      }
+      if (matched) this.noteControlRtt(now, now - matched.at, false);
       return;
     }
     if (channel === 'post' && payload) {
@@ -1350,7 +1423,7 @@ export class HyperliquidHub {
     if ((channel === 'bbo' || channel === 'activeAssetCtx' || channel === 'l2Book') && payload) {
       const coin = typeof payload.coin === 'string' ? payload.coin : '';
       if (!coin) return;
-      const calibrated = (channel === 'bbo' || channel === 'l2Book') ? this.noteSourceTime(now, payload.time) : null;
+      const calibrated = (channel === 'bbo' || channel === 'l2Book') ? this.noteSourceTime(now, payload.time, channel === 'l2Book') : null;
       for (const stream of this.streams) {
         if (!stream._ownsCoin(coin)) continue;
         try {
@@ -1797,7 +1870,8 @@ export class HyperliquidStream implements LiveStream {
     if (response?.type === 'error') { this.state.lastError = String(response.payload).slice(0, 200); return; }
     const top = confirmedBookTop(request, object(object(response?.payload)?.data));
     if (top) {
-      const calibrated = this.hub.noteSourceTime(now, top.time);
+      this.hub.noteControlRtt(now, now - request.at, false);
+      const calibrated = this.hub.noteSourceTime(now, top.time, true);
       this.record(id, now, top.bid[0], top.ask[0], top.bid[1], top.ask[1], calibrated);
     }
   }

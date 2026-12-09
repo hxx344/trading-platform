@@ -3074,7 +3074,9 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
   type SampleStep = {
     pair: PairInfo; sample: Sample; params: SymbolParams; position: Position | null; closeTarget: LivePosition | null;
     adaptive: AdaptiveSnapshot | null; baseline: Baseline | null; decision: ReturnType<typeof decide>; signalAt: number | null;
-    l2Plan?: L2BandPlan | null; partialTarget?: { aQty: number; bQty: number } | null; bookAt?: number | null;
+    l2Plan?: L2BandPlan | null;
+    partialTarget?: { aQty: number; bQty: number; aExpected?: number; bExpected?: number; iocSlippageBps?: number } | null;
+    bookAt?: number | null;
     l2NetExec?: Omit<L2NetExecMeta, 'phase'> | null;
   };
 
@@ -3406,7 +3408,15 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
                   closeSteps.push({
                     pair, sample, params: { ...holdParams(firstClip, time), regimes: ALL_REGIMES }, position: strategyOf(firstClip), closeTarget: firstClip,
                     adaptive: snap, baseline, decision: { kind: 'close', reason: 'rolling_unwind', spread: effectiveUnwind.spread, deviation: dev },
-                    signalAt, l2Plan: effectiveUnwind.plan, partialTarget: { aQty: effectiveUnwind.plan.aQty, bQty: effectiveUnwind.plan.bQty }, bookAt: latestBookAt,
+                    signalAt, l2Plan: effectiveUnwind.plan,
+                    partialTarget: {
+                      aQty: effectiveUnwind.plan.aQty,
+                      bQty: effectiveUnwind.plan.bQty,
+                      aExpected: effectiveUnwind.plan.aWorstPx,
+                      bExpected: effectiveUnwind.plan.bWorstPx,
+                      iocSlippageBps: snap.iocSlippageBps,
+                    },
+                    bookAt: latestBookAt,
                   });
                 } else {
                   const subsetTotalA = roundQty(targets.reduce((sum, c) => sum + remAOf(c), 0), aDec);

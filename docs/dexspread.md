@@ -3295,35 +3295,35 @@ v0.237.0 精简页面时去掉了第 14 节的「账户资产」页签（后端�
 
 1. **Hyperliquid 公开行情同连多路复用 + 免误杀安静盘口的 `src` 到达延迟门禁 + 慢连接主动重连**：
    - 新增 `HyperliquidHub`（[feeds.ts](../src/varlighter/feeds.ts)）：同 URL 的 `entropy`（`io:*`）与 `xyz`（`xyz:*`）共享单条物理 `wss://api.hyperliquid.xyz/ws` 连接，同一 L1 区块双盘更新（含 `trades` 逐笔成交频道）按序同连到达；保留两个 `HyperliquidStream` 各自的 `marketId` 命名空间、`fastDepth`、订阅生命周期与 `post` 请求 `wireId` 映射隔离，单侧停用只退订该侧币种而不断开另一侧物理连接。
-   - `src` 区块时间到达延迟与偏斜门禁（[feeds.ts](../src/varlighter/feeds.ts)、[l2-arb.ts](../src/varlighter/l2-arb.ts)、[engine.ts](../src/varlighter/engine.ts)、[live.ts](../src/varlighter/live.ts)）：透传 `snapshot.src`、扣除连接段验证时钟偏置后的单帧到达延迟 `deliveryLagMs` 及近 5 秒短窗实时流滞后 `recentSourceLagMs`。在 `planL2BandArb` 与 `live.ts` 开仓/机会性减仓 `quoteProblem` 中同时强制校验：单腿到达延迟 `<= 1500 ms`、实时流滞后 `<= 1500 ms`、双腿到达延迟偏斜 `|lagA - lagB| <= 800 ms`。采用**帧到达时刻减源区块时刻**而非 `now - src`，安静数秒未变价但连接健康的盘口 0 误杀，队列积压脏帧 100% 拦截；`closing` / `MarginGuardian` / `single_leg` 紧急回补不走此门禁（遵守 L084）。
-   - 持续高延迟主动重连（[feeds.ts](../src/varlighter/feeds.ts)）：连接段内按相对最小到达延迟增量 `excessLagMs >= 2500 ms`（或无时钟偏差的 `pong` RTT `>= 2500 ms`）连续命中 `>= 3` 帧且持续 `>= 3000 ms`、距上次慢流重连已满 `30 s` 冷却时，主动断开重连并清空陈旧盘口快照。
+   - `src` 区块时间到达延迟与偏斜门禁（[feeds.ts](../src/varlighter/feeds.ts)、[l2-arb.ts](../src/varlighter/l2-arb.ts)、[engine.ts](../src/varlighter/engine.ts)、[live.ts](../src/varlighter/live.ts)）：透传 `snapshot.src`、扣除经过低 RTT 控制帧（按键匹配的 `subscriptionResponse`、`post`、`pong`）与 `l2Book` 配对校验的时钟偏置（正负上限 `±4500 ms`，排除初始缓存 `bbo`，并跨重连保留 30 分钟 `historicalMinRawLag` + `100 ppm` 晶振漂移余量以防上游积压被误校准为本机快钟）后的单帧到达延迟 `deliveryLagMs`（取一档与深度较大有限值）及近 5 秒短窗实时流滞后 `recentSourceLagMs`（含 `pong` RTT）。在 `planL2BandArb` 与 `live.ts` 开仓、跨片 `l2NetExec`（不含人工一键平净仓 `manual`）及单切片 `rolling_unwind` 发包前同时强制校验：单腿到达延迟 `<= 1500 ms`、实时流滞后 `<= 1500 ms`、双腿到达延迟偏斜 `|lagA - lagB| <= 800 ms`。采用**帧到达时刻减源区块时刻**而非 `now - src`，安静数秒未变价但连接健康的盘口 0 误杀，队列积压脏帧 100% 拦截；非机会性 `closing`（`stop` / `timeout` / `manual` / `MarginGuardian`）与 `single_leg` 紧急回补不走此门禁（遵守 L084）。
+   - 持续高延迟主动重连（[feeds.ts](../src/varlighter/feeds.ts)）：越过 5 秒建连宽限期后，当校准后 `deliveryLagMs >= 2500 ms` 或真实 `pong` RTT `∈ [2500 ms, 45000 ms]` 连续命中 `>= 3` 个样本且持续 `>= 3000 ms`（超过 25 秒的孤立毛刺自动衰减清零）、距上次慢流重连已满 `30 s` 冷却时，主动断开重连并清空陈旧盘口快照。
 2. **恢复双腿并发同发（`openMode: 'parallel_ioc'`）+ 同钱包 `placeBatch` + 单片滚动减仓保护**：
    - 宽哥 1:1 预设（[varlighter-arb-form.ts](../web/src/varlighter/varlighter-arb-form.ts)、[VarLighterArb.tsx](../web/src/varlighter/VarLighterArb.tsx)、[dev-varlighter.ts](../scripts/dev-varlighter.ts)）纠正为 `openMode: 'parallel_ioc'`、IOC 保护滑点区间 `10–25 bps`、自动统计入场下限 `minEntryBps: 5.5`（扣双边实扣毛费后净半宽保底约 `3.7 bps`），保持 `confirmMs: 0`、`hedgeQuietMs: 0`。
    - `startCommittedOrders`（[live-send.ts](../src/varlighter/live-send.ts)）改为按实际生效 `effectiveEntropyKey` 签名凭据归一化判定同钱包批量资格，确保新开仓、`l2NetExec`（`cross_unwind` / `cross_zero_flip`）与单片 `closing` 在同一 Hyperliquid 钱包下全部走单次签名 `placeBatch`，独立双钱包下走同一事件循环并发 IOC；`arb-adaptive.ts` 将 `l2_band + parallel_ioc` 滑点缓冲收敛为 `6 + 1.0 * sigma`。
-   - 修复单片 `l2_band` `rolling_unwind` 走 `state === 'closing'` 时的宽滑点强平隐患（[live.ts](../src/varlighter/live.ts)）：尚未产生平仓成交的首轮仅按策略保护滑点并发下发；若首轮双腿均 0 成交（仓位仍完全对称），立即退回 `open` 等待下次达轨，不再按 `100 → 300 bps` 脱离轨道强平；若一腿已成交出现不对称残余则照常按宽滑点 `reduceOnly` 快速收尾。
+   - 修复单片 `l2_band` `rolling_unwind` 走 `state === 'closing'` 时的跨排队变价与宽滑点强平隐患（[engine.ts](../src/varlighter/engine.ts)、[live.ts](../src/varlighter/live.ts)）：`partialTarget` 透传规划 `aWorstPx` / `bWorstPx` 与策略保护 `iocSlippageBps`，写入瞬态 `rollingUnwindBounds`；首拍且双腿平衡时在 `requestClose` 与 `advance()` 发包前（含 `siblingPending` 排队结束时，遵守 L100）双重核验 `l2QuoteLagProblem` 与锚定保护限价 `aLimit` / `bLimit`。若发单前盘口变差/滞后、首轮双腿均 0 成交或双腿等量部分成交（残仓仍对称），立即退回 `open` 并进入 `pairStaggerCloseAt` 防抖冷却，不再按 `50 → 300 bps` 脱离轨道强平；若一腿已成交出现不对称残余或期间升级为 `stop`/`timeout`/`manual`，立即解除保护并按宽滑点 `reduceOnly` 快速收尾（遵守 L084）。
 3. **`l2_band` 72h 全天候连续长周期中轴（`midline`）与轨道惩罚纠偏**：
    - 在 `BaselineTracker`（[stats.ts](../src/varlighter/stats.ts)）新增面向 `l2_band` 的全天候（不分 `rth`/`ext`/`closed`）长周期滚动窗口 `valueForL2(now)`：窗口取 `Math.max(windowHours, 72)` 小时，指数衰减半衰期取 `l2BaselineHalfLifeSamples`（72h 对应 `720` 个活跃分钟样本 = **12 小时半衰期**，较原 1 小时延长 12 倍，且随 `global.windowHours` 可继续拉长，上限 2,880 样本 = 48 小时）；新配对采满 `minSamples`（默认 120 分钟）即平滑输出中位数，不保持死值不变，同时彻底消除 1 小时短周期追单漂移与美股时段切换跳变。
-   - 引擎决策、`gateOf`、`state`、`arbView`、`liveMarkOf`、`arb-history`、`backtest` 与 `replay-worker` 在 `l2_band` 下统一使用 72h 预热与 `valueForL2`。
-   - `arb-adaptive.ts` 手动填写 `l2UpperBps` / `l2LowerBps` 的方向不再展示未生效的虚假 `telemetryAdjBps`；自动轨道下对侧**纯减仓（`unwind`）**免叠加正值亏损惩罚 `telemetryAdjBps`（跨零新开与同向新开仍严格执行完整惩罚轨道），防止亏损保护把存量仓位的正常回归平仓锁死。
+   - 引擎决策、`gateOf`、`state`、`arbView`、`liveMarkOf`、`arb-history`、`history-worker`、`backtest` 与 `replay-worker` 在 `l2_band` 下统一使用 72h 预热与 `valueForL2`。
+   - `arb-adaptive.ts` 手动填写 `l2UpperBps` / `l2LowerBps` 的方向不再展示未生效的虚假 `telemetryAdjBps`；自动轨道下对侧**纯减仓（`unwind`）**免叠加正值亏损惩罚 `telemetryAdjBps`，并在 `smoothStep` 爬坡过渡期同步平滑未惩罚基线以严格保持 `0.5 <= l2UnwindBand <= l2Band`（实盘与 `backtest.ts` 口径完全对齐：跨零新开与同向新开仍严格执行完整惩罚轨道），防止亏损保护把存量仓位的正常回归平仓锁死。
 
 ### 77.2 影响面
 
-- **后端**：`src/varlighter/feeds.ts`、`src/varlighter/l2-arb.ts`、`src/varlighter/stats.ts`、`src/varlighter/arb-adaptive.ts`、`src/varlighter/live-send.ts`、`src/varlighter/live.ts`、`src/varlighter/engine.ts`、`src/varlighter/arb-history.ts`、`src/varlighter/backtest.ts`、`src/varlighter/replay-worker.ts`。
+- **后端**：`src/varlighter/feeds.ts`、`src/varlighter/l2-arb.ts`、`src/varlighter/stats.ts`、`src/varlighter/arb-adaptive.ts`、`src/varlighter/live-send.ts`、`src/varlighter/live.ts`、`src/varlighter/engine.ts`、`src/varlighter/arb-history.ts`、`src/varlighter/history-worker.ts`、`src/varlighter/backtest.ts`、`src/varlighter/replay-worker.ts`。
 - **前端与预览**：`web/src/varlighter/varlighter-arb-form.ts`、`web/src/varlighter/VarLighterArb.tsx`、`scripts/dev-varlighter.ts`（严格遵守无内联 `style=` CSP）。
-- **测试与文档**：`test/dex-l2-arb.test.ts`、`test/dex-l2-net-flip.test.ts`、`test/dex-arb-adaptive.test.ts`、`web/test/varlighter-arb-form.test.mjs`、`docs/dexspread.md`。
+- **测试与文档**：`test/dex-l2-arb.test.ts`、`web/test/varlighter-arb-form.test.mjs`、`docs/dexspread.md`、`docs/live-results.md`。
 - **不受影响**：`standard` / `thin_edge` 自适应档位、普通非自适应策略、`MakerEngine`、`entropy_scalp`、`MarginGuardian` 紧急减仓、私有执单/回执流、SQLite 表结构、`install.sh` 与 systemd 单元。
 
 ### 77.3 失败表现与回滚方案
 
 - **失败表现（全部 fail-closed）**：
-  - WS 推送积压或双腿到达偏斜超限：开仓与机会性减仓在信号规划与实盘发包前均被拒绝并记录原因，不发陈旧假价差单；持续高延迟满 3 秒且满 3 帧后按 30 秒冷却自动重连，重连期间深度清空等待新快照。
-  - `parallel_ioc` 单腿部分成交/未成：沿用第 71/73 节 `settle` 对冲/回补与净敞口 `reduceOnly` 修复状态机；单片 `rolling_unwind` 首枪双腿均未成时无损退回 `open`。
+  - WS 推送积压或双腿到达偏斜超限：开仓、跨片 `l2NetExec` 与单切片 `rolling_unwind` 在信号规划与实盘发包前均被拒绝并记录原因，不发陈旧假价差单；持续高延迟满 3 秒且满 3 个样本后按 30 秒冷却自动重连，重连期间深度清空等待新快照。
+  - `parallel_ioc` 单腿部分成交/未成：沿用第 71/73 节 `settle` 对冲/回补与净敞口 `reduceOnly` 修复状态机；单片 `rolling_unwind` 首拍发包前超限、双腿均未成或双腿等量部分成交时无损退回 `open`。
   - 样本不足 `minSamples`：`valueForL2` 返回 `null` 等待预热；满 `minSamples` 未满 72h 时按已有全天候样本平滑输出中轴。
 - **回滚方案（回滚版本 `v0.252.0` `23e960f4`）**：
-  - 零 SQLite DDL 变更，零新增持久化状态键或 `ArbConfig` 字段（所有预设参数值均在 `v0.224.1` 起既有合法范围内）。
+  - 零 SQLite DDL 变更，零新增必填配置或 `ArbConfig` 字段（所有预设参数值均在 `v0.224.1` 起既有合法范围内）；`LivePosition` JSON 上可选的 `strategy.l2IocSlippageBps` 与仅在途存在的瞬态 `rollingUnwindBounds`（完成、退回 `open` 或升级强平时即删除）在回退到 `v0.252.0` 时被旧版读取器安全忽略。
   - 待在途 IOC 单结算后直接执行 `sudo bash install.sh --version v0.252.0` 即可无损原地回退。
 
 ### 77.4 本次不做与待改文件清单
 
 - **本次不做**：不在后端启动时静默覆写用户已保存在数据库中的 `arbConfig`（升级后在 `#/varlighter/arb` 点击「一键同步宽哥实盘参数」确认差异后原子保存即可）；不改动 Lighter / Var 行情连接拓扑。
-- **待改文件清单**：见 77.2 节后端 10 个文件、前端与预览 3 个文件、测试与文档 5 个文件。
+- **待改文件清单**：见 77.2 节后端 11 个文件、前端与预览 3 个文件、测试与文档 4 个文件。

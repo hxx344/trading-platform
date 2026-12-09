@@ -221,6 +221,8 @@ export interface LivePosition {
   closeSignalAt?: number | null;
   /** 部分滚动减仓本轮累计已平目标（落库保重启一致，升级强平或完成后清除；回滚时旧版忽略此字段）。 */
   partialClose?: { aTargetExit: number; bTargetExit: number };
+  /** 单切片 L2 滚动减仓规划保护界限（用于跨排队/重启边界发包前按 L100 复核价差与锚定限价；升级强平或完成后清除，回滚旧版安全忽略）。 */
+  rollingUnwindBounds?: { aExpected: number; bExpected: number; aLimit: number; bLimit: number };
   /** 仅挂在 l2_band 跨片减仓/一枪跨零翻仓载体执行单上。 */
   l2NetExec?: L2NetExecMeta;
   /** 仅挂在正被 l2NetExec 协调锁定中的旧切片上，指向载体单 id。 */
@@ -425,6 +427,7 @@ export function createLiveTrader(deps: LiveDeps) {
         position.closeReason = null;
         delete position.closeSignalAt;
         delete position.partialClose;
+        delete position.rollingUnwindBounds;
       }
       try { store.saveLive(position); } catch { /* 启动释放失败留待 advance/reconcile 处理 */ }
     }
@@ -756,17 +759,24 @@ export function createLiveTrader(deps: LiveDeps) {
     const depthA = deps.depth?.(a), depthB = deps.depth?.(b);
     const snapA = depthA && !('pending' in depthA) ? depthA : null;
     const snapB = depthB && !('pending' in depthB) ? depthB : null;
+    const maxFiniteLag = (x?: number | null, y?: number | null): number | null => {
+      const fx = typeof x === 'number' && Number.isFinite(x) ? x : null;
+      const fy = typeof y === 'number' && Number.isFinite(y) ? y : null;
+      return fx !== null && fy !== null ? Math.max(fx, fy) : (fx ?? fy);
+    };
+    const newerA = !snapA || qA.at >= snapA.at;
+    const newerB = !snapB || qB.at >= snapB.at;
     return inspectL2SourceLag(
       {
-        at: snapA?.at ?? qA.at,
-        src: snapA?.src ?? qA.src ?? null,
-        deliveryLagMs: snapA?.deliveryLagMs ?? qA.deliveryLagMs ?? null,
+        at: newerA ? qA.at : snapA!.at,
+        src: newerA ? (qA.src ?? snapA?.src ?? null) : (snapA!.src ?? qA.src ?? null),
+        deliveryLagMs: maxFiniteLag(snapA?.deliveryLagMs, qA.deliveryLagMs),
         streamLagMs: qA.streamLagMs ?? null,
       },
       {
-        at: snapB?.at ?? qB.at,
-        src: snapB?.src ?? qB.src ?? null,
-        deliveryLagMs: snapB?.deliveryLagMs ?? qB.deliveryLagMs ?? null,
+        at: newerB ? qB.at : snapB!.at,
+        src: newerB ? (qB.src ?? snapB?.src ?? null) : (snapB!.src ?? qB.src ?? null),
+        deliveryLagMs: maxFiniteLag(snapB?.deliveryLagMs, qB.deliveryLagMs),
         streamLagMs: qB.streamLagMs ?? null,
       },
     );
@@ -927,6 +937,7 @@ export function createLiveTrader(deps: LiveDeps) {
     const prevState = position.state, prevReason = position.closeReason, prevSignalAt = position.closeSignalAt;
     const prevTries = position.tries, prevRetryAt = position.retryAt, prevWaitSince = position.waitSince, prevUpdatedAt = position.updatedAt;
     const prevPartialClose = position.partialClose ? { ...position.partialClose } : undefined;
+    const prevRollingBounds = position.rollingUnwindBounds ? { ...position.rollingUnwindBounds } : undefined;
     mutate();
     try {
       writeDexChange(command, position.id, () => save(position));
@@ -936,6 +947,7 @@ export function createLiveTrader(deps: LiveDeps) {
       position.closeReason = prevReason;
       if (prevSignalAt === undefined) delete position.closeSignalAt; else position.closeSignalAt = prevSignalAt;
       if (prevPartialClose === undefined) delete position.partialClose; else position.partialClose = prevPartialClose;
+      if (prevRollingBounds === undefined) delete position.rollingUnwindBounds; else position.rollingUnwindBounds = prevRollingBounds;
       position.tries = prevTries;
       position.retryAt = prevRetryAt;
       position.waitSince = prevWaitSince;
@@ -966,6 +978,7 @@ export function createLiveTrader(deps: LiveDeps) {
       position.closeReason = null;
       delete position.closeSignalAt;
       delete position.partialClose;
+      delete position.rollingUnwindBounds;
       position.tries = 0;
       position.retryAt = 0;
       position.waitSince = null;
@@ -988,6 +1001,7 @@ export function createLiveTrader(deps: LiveDeps) {
       position.closeReason = null;
       delete position.closeSignalAt;
       delete position.partialClose;
+      delete position.rollingUnwindBounds;
       position.tries = 0;
       position.retryAt = 0;
       position.waitSince = null;
@@ -1030,7 +1044,7 @@ export function createLiveTrader(deps: LiveDeps) {
       position.note = FINISH_WAIT_NOTE;
       unsavedFinishes.add(position);
     }
-    const { finishPending, partialClose: _partialClose, ...record } = position;
+    const { finishPending, partialClose: _partialClose, rollingUnwindBounds: _rub, ...record } = position;
     const closed: LivePosition = { ...record, state: 'closed', closedAt: finishPending.at, updatedAt: time,
       closeReason: finishPending.reason, note: finishPending.note, netUsd: netOf(position), pending: null, pendingB: null, retryAt: 0 };
     if (reason === 'dismissed') {
@@ -1159,6 +1173,7 @@ export function createLiveTrader(deps: LiveDeps) {
       }
       delete copy.closeSignalAt;
       delete copy.partialClose;
+      delete copy.rollingUnwindBounds;
       copy.tries = 0;
       copy.retryAt = 0;
       copy.waitSince = null;
@@ -1216,7 +1231,7 @@ export function createLiveTrader(deps: LiveDeps) {
       const note = isManual && unlocked.length > 0 && !traded
         ? (abortNote ? `${abortNote}，已转入逐片宽滑点平仓` : '一键平净仓汇总单未成交，已转入逐片宽滑点平仓')
         : (abortNote || position.note || (traded ? '协调单不对称成交已平回零' : '协调单未成交'));
-      const { finishPending: _fp, partialClose: _pc, l2NetExec: _meta, ...record } = structuredClone(position);
+      const { finishPending: _fp, partialClose: _pc, rollingUnwindBounds: _rub, l2NetExec: _meta, ...record } = structuredClone(position);
       const closed: LivePosition = {
         ...record,
         state: 'closed',
@@ -1384,6 +1399,7 @@ export function createLiveTrader(deps: LiveDeps) {
       delete pNew.l2NetExec;
       delete pNew.hedge;
       delete pNew.partialClose;
+      delete pNew.rollingUnwindBounds;
       delete pNew.closeSignalAt;
       delete pNew.finishPending;
       pNew.state = 'open';
@@ -1934,6 +1950,7 @@ export function createLiveTrader(deps: LiveDeps) {
             position.closeReason = null;
             delete position.closeSignalAt;
             delete position.partialClose;
+            delete position.rollingUnwindBounds;
           }
           save(position);
         }
@@ -2539,6 +2556,7 @@ export function createLiveTrader(deps: LiveDeps) {
             position.closeReason = null;
             delete position.closeSignalAt;
             delete position.partialClose;
+            delete position.rollingUnwindBounds;
             position.tries = 0;
             position.retryAt = 0;
             position.waitSince = null;
@@ -2592,6 +2610,22 @@ export function createLiveTrader(deps: LiveDeps) {
         }
         slippage = Math.min(wide, room);
       } else if (l2RollingGuarded) {
+        const lagErr = l2QuoteLagProblem(a, b);
+        if (lagErr) {
+          skip(position.symbol, lagErr);
+          abortL2RollingUnwindToOpen(position, lagErr);
+          return;
+        }
+        const bounds = position.rollingUnwindBounds;
+        if (bounds) {
+          const boundErr = quoteProblem(a, opposite(position.a.side), bounds.aLimit)
+            ?? quoteProblem(b, opposite(position.b.side), bounds.bLimit);
+          if (boundErr) {
+            skip(position.symbol, boundErr);
+            abortL2RollingUnwindToOpen(position, `发单前盘口已越过规划减仓保护限价（${boundErr}）`);
+            return;
+          }
+        }
         const l2ProtectiveSlip = Math.min(
           settings.limits.slippageBps,
           position.strategy?.l2IocSlippageBps ?? position.strategy?.l2HedgeSlippageBps ?? 25,
@@ -2605,10 +2639,14 @@ export function createLiveTrader(deps: LiveDeps) {
         }
       }
       const signalAt = position.closeSignalAt ?? now();
+      const activeBounds = l2RollingGuarded ? position.rollingUnwindBounds : undefined;
       const specs: SendSpec[] = remLegs.map(([name, info], index) => {
         const leg = position[name], quote = quotes.get(name)!, side = opposite(leg.side);
-        const expectedPrice = side === 'buy' ? quote.ask : quote.bid;
-        const [limit] = limitPrice(info, side, expectedPrice, slippage);
+        const marketPx = side === 'buy' ? quote.ask : quote.bid;
+        const expectedPrice = activeBounds ? (name === 'a' ? activeBounds.aExpected : activeBounds.bExpected) : marketPx;
+        const limit = activeBounds
+          ? (name === 'a' ? activeBounds.aLimit : activeBounds.bLimit)
+          : limitPrice(info, side, expectedPrice, slippage)[0];
         return {
           slot: index === 0 ? 'pending' : 'pendingB',
           info,
@@ -2628,6 +2666,7 @@ export function createLiveTrader(deps: LiveDeps) {
       }
       hedgeFailSince.delete(position.id);
       if (!sentClose) return;
+      const incompleteLeg = specs.some(spec => closeNeedOf(position, spec.order.leg) >= stepOf(spec.info) - 1e-12);
       const stalledLeg = specs.some(spec => {
         const legName = spec.order.leg;
         const prev = legName === 'a' ? beforeExitA : beforeExitB;
@@ -2640,7 +2679,7 @@ export function createLiveTrader(deps: LiveDeps) {
       if (escalated) {
         position.retryAt = 0;
         save(position);
-      } else if (stalledLeg && l2RollingGuarded && position.closeReason === 'rolling_unwind') {
+      } else if (incompleteLeg && l2RollingGuarded && position.closeReason === 'rolling_unwind') {
         if (hasBalancedRemainingLegs(position, a, b)) {
           abortL2RollingUnwindToOpen(
             position,
@@ -3040,7 +3079,7 @@ export function createLiveTrader(deps: LiveDeps) {
     reason: string,
     signalAt = now(),
     command?: DexCommandWrite,
-    partialTarget?: { aQty: number; bQty: number },
+    partialTarget?: { aQty: number; bQty: number; aExpected?: number; bExpected?: number; iocSlippageBps?: number },
   ): boolean {
     if (position.l2NetExec || isClosingLocked(position)) return false;
     const isPaced = position.closeReason === 'revert' || position.closeReason === 'rolling_unwind';
@@ -3050,6 +3089,7 @@ export function createLiveTrader(deps: LiveDeps) {
         position.closeSignalAt = signalAt;
         // 升级为止损/超时/强平/人工时取消局部减仓目标，立即全平剩余仓位。
         delete position.partialClose;
+        delete position.rollingUnwindBounds;
         position.retryAt = 0;
       }, () => {
         revertCooldownUntil.delete(position.id);
@@ -3059,6 +3099,31 @@ export function createLiveTrader(deps: LiveDeps) {
     if (position.state === 'open') {
       if ((reason === 'revert' || reason === 'rolling_unwind') && staggerUnwindBlock(position, reason) !== null) return false;
       if (reason === 'revert' && revertCloseBlock(position) !== null) return false;
+      let nextRollingBounds: LivePosition['rollingUnwindBounds'];
+      if (reason === 'rolling_unwind' && isL2BandPosition(position)) {
+        const aInfo = legInfo(position, 'a'), bInfo = legInfo(position, 'b');
+        if (!aInfo || !bInfo) return false;
+        const lagErr = l2QuoteLagProblem(aInfo, bInfo);
+        if (lagErr) { skip(position.symbol, lagErr); return false; }
+        if (
+          partialTarget?.aExpected !== undefined && partialTarget.aExpected > 0
+          && partialTarget?.bExpected !== undefined && partialTarget.bExpected > 0
+        ) {
+          const l2ProtectiveSlip = Math.max(
+            REVERT_MIN_SLIPPAGE_BPS,
+            Math.min(
+              settings.limits.slippageBps,
+              partialTarget.iocSlippageBps ?? position.strategy?.l2IocSlippageBps ?? position.strategy?.l2HedgeSlippageBps ?? 25,
+            ),
+          );
+          const sideA = opposite(position.a.side), sideB = opposite(position.b.side);
+          const [aLimit] = limitPrice(aInfo, sideA, partialTarget.aExpected, l2ProtectiveSlip);
+          const [bLimit] = limitPrice(bInfo, sideB, partialTarget.bExpected, l2ProtectiveSlip);
+          const boundErr = quoteProblem(aInfo, sideA, aLimit) ?? quoteProblem(bInfo, sideB, bLimit);
+          if (boundErr) { skip(position.symbol, boundErr); return false; }
+          nextRollingBounds = { aExpected: partialTarget.aExpected, bExpected: partialTarget.bExpected, aLimit, bLimit };
+        }
+      }
       let nextPartial: { aTargetExit: number; bTargetExit: number } | undefined;
       if (partialTarget && (reason === 'rolling_unwind' || reason === 'revert')) {
         const aInfo = legInfo(position, 'a'), bInfo = legInfo(position, 'b');
@@ -3071,7 +3136,7 @@ export function createLiveTrader(deps: LiveDeps) {
           const closeB = floorTo(Math.min(partialTarget.bQty, remB), bDec);
           const minCloseA = Math.max(stepOf(aInfo), aInfo.market.minBase), minCloseB = Math.max(stepOf(bInfo), bInfo.market.minBase);
           if (closeA < minCloseA || closeB < minCloseB) return false;
-          const afterA = floorTo(remA - closeA, aDec), afterB = floorTo(remB - closeB, bDec);
+          const afterA = floorTo(remA - closeA, aDec), afterB = floorTo(remA - closeA === 0 ? 0 : remB - closeB, bDec);
           const qa = deps.quote(aInfo), qb = deps.quote(bInfo);
           const pxA = qa ? (qa.bid + qa.ask) / 2 : (position.a.qty > 0 ? position.a.entryQuote / position.a.qty : 0);
           const pxB = qb ? (qb.bid + qb.ask) / 2 : (position.b.qty > 0 ? position.b.entryQuote / position.b.qty : 0);
@@ -3089,6 +3154,8 @@ export function createLiveTrader(deps: LiveDeps) {
         position.state = 'closing'; position.closeReason = reason; position.closeSignalAt = signalAt; position.tries = 0; position.retryAt = 0;
         if (nextPartial) position.partialClose = nextPartial;
         else delete position.partialClose;
+        if (nextRollingBounds) position.rollingUnwindBounds = nextRollingBounds;
+        else delete position.rollingUnwindBounds;
       }, () => {
         revertCooldownUntil.delete(position.id);
         if ((reason === 'revert' || reason === 'rolling_unwind') && isRollingPosition(position)) {
@@ -3489,7 +3556,12 @@ export function createLiveTrader(deps: LiveDeps) {
       return accepted;
     },
     /** 按持仓编号触发单笔切片平仓（多切片套利模式用，可选 partialTarget 指定 L2 部分减仓目标量）；返回是否实际受理。 */
-    signalClosePosition(id: string, reason: string, signalAt = now(), partialTarget?: { aQty: number; bQty: number }): boolean {
+    signalClosePosition(
+      id: string,
+      reason: string,
+      signalAt = now(),
+      partialTarget?: { aQty: number; bQty: number; aExpected?: number; bExpected?: number; iocSlippageBps?: number },
+    ): boolean {
       const position = active.get(id);
       const accepted = position ? requestClose(position, reason, signalAt, undefined, partialTarget) : false;
       if (accepted) kick();
@@ -3617,6 +3689,7 @@ export function createLiveTrader(deps: LiveDeps) {
           copy.closeReason = 'manual';
           copy.closeSignalAt = time;
           delete copy.partialClose;
+          delete copy.rollingUnwindBounds;
           copy.tries = 0;
           copy.retryAt = 0;
           copy.updatedAt = time;
@@ -3758,6 +3831,7 @@ export function createLiveTrader(deps: LiveDeps) {
         copy.closingBy = carrierId;
         copy.closeSignalAt = time;
         delete copy.partialClose;
+        delete copy.rollingUnwindBounds;
         copy.tries = 0;
         copy.retryAt = 0;
         copy.waitSince = null;
@@ -3793,7 +3867,7 @@ export function createLiveTrader(deps: LiveDeps) {
         const time = now();
         const closeChild = (child: LivePosition): LivePosition => {
           const unresolved = [child.pending, child.pendingB].filter((order): order is PendingOrder => !!order);
-          const { finishPending: _fp, partialClose: _pc, closingBy: _cb, ...rest } = structuredClone(child);
+          const { finishPending: _fp, partialClose: _pc, rollingUnwindBounds: _rub, closingBy: _cb, ...rest } = structuredClone(child);
           return {
             ...rest,
             state: 'closed',
@@ -3810,7 +3884,7 @@ export function createLiveTrader(deps: LiveDeps) {
         };
         const closedGroup = lockedChildren.map(closeChild);
         const pUnresolved = [position.pending, position.pendingB].filter((order): order is PendingOrder => !!order);
-        const { finishPending: _pfp, partialClose: _ppc, l2NetExec: _pm, ...pRest } = structuredClone(position);
+        const { finishPending: _pfp, partialClose: _ppc, rollingUnwindBounds: _prub, l2NetExec: _pm, ...pRest } = structuredClone(position);
         const closedCoord: LivePosition = {
           ...pRest,
           state: 'closed',

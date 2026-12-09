@@ -37,7 +37,7 @@ import {
   LIVE_SETTINGS_KEY,
   createLiveTrader,
 } from '../src/varlighter/live.ts';
-import { createLiveKeysStore, type LiveKeys } from '../src/varlighter/livekeys.ts';
+import { accountHashOf, createLiveKeysStore, type LiveKeys } from '../src/varlighter/livekeys.ts';
 import { pairKey, type LiveVenue, type PairInfo, type Sample } from '../src/varlighter/model.ts';
 import { openVarLighterStore } from '../src/varlighter/store.ts';
 import { DEFAULT_GLOBAL, DEFAULT_SYMBOL } from '../src/varlighter/strategy.ts';
@@ -1545,7 +1545,7 @@ test('§72：l2_band 纯双轨三类解冻护栏（live.on=false、兄弟 stuck�
   }
 });
 
-test('第 76 节支柱 1：HyperliquidHub 单连接复用 io/xyz、postId 隔离、单侧 close 不断兄弟流、时钟偏置校准、静默 10s 零误杀与慢流重连', () => {
+test('第 77 节支柱 1：HyperliquidHub 单连接复用 io/xyz、postId 隔离、单侧 close 不断兄弟流、时钟偏置校准、静默 10s 零误杀与慢流重连', () => {
   let clock = T0;
   class HubFakeSocket implements SocketLike {
     readyState = 0;
@@ -1693,7 +1693,7 @@ test('第 76 节支柱 1：HyperliquidHub 单连接复用 io/xyz、postId 隔离
   }
 });
 
-test('第 76 节支柱 2：显式重复 keys.xyz 仍归一 placeBatch、发包前 src 延迟硬拦截（紧急平仓豁免）与单切片 rolling_unwind 保护回退', async t => {
+test('第 77 节支柱 2：显式重复 keys.xyz 仍归一 placeBatch、发包前 src 延迟硬拦截（紧急平仓豁免）与单切片 rolling_unwind 保护回退', async t => {
   const h = setupL2EngineHarness(t, { openMode: 'parallel_ioc', clipCooldownSec: 5 });
   t.after(() => h.close());
   // 显式写入与 entropy 同一钱包/Agent 的 keys.xyz，验证 startCommittedOrders 按有效签名身份归一为单次 placeBatch
@@ -1815,7 +1815,7 @@ test('第 76 节支柱 2：显式重复 keys.xyz 仍归一 placeBatch、发包�
   assert.equal(h.engine.live()!.active().length, 0, '单腿成交失衡后立即补平剩余腿，不留裸露敞口');
 });
 
-test('第 76 节支柱 3：72h/12h 半衰期 valueForL2 抗短时脉冲与跨美股时段跳变、滑点缓冲收敛及纯减仓免 telemetryAdjBps 惩罚', async t => {
+test('第 77 节支柱 3：72h/12h 半衰期 valueForL2 抗短时脉冲与跨美股时段跳变、滑点缓冲收敛及纯减仓免 telemetryAdjBps 惩罚', async t => {
   // 1) BaselineTracker.valueForL2：满 minSamples 即平滑输出；72h 0bps 历史 + 跨美股开盘 90m +12bps 偏离不跟漂、不跳变
   const tracker = new BaselineTracker('equity', 24 * 3_600_000, 120, LIVE_BASELINE_GAP_MS);
   const rthOpen = Date.parse('2026-12-07T14:30:00Z'); // 周一 09:30 NY（overnight -> rth 切换边界）
@@ -1943,4 +1943,418 @@ test('第 76 节支柱 3：72h/12h 半衰期 valueForL2 抗短时脉冲与跨美
   );
   await h.engine.live()!.idle();
   assert.equal(h.engine.live()!.active().length, 0, '处于未惩罚纯减仓轨与惩罚开仓轨之间时：应纯减仓清零旧仓且不反手新开仓');
+});
+
+test('第 77 节 R3 首轮审查回归：单切片减仓跨排队限价与延迟门禁、等量部分成交即停、重连积压防误校准、慢 pong 断连、平滑减仓轨不变量与回测纯减仓对齐', async t => {
+  // 1) [P0] + [P1-1 live] + [P3]：单切片 rolling_unwind 跨 siblingPending 排队后的发包前限价复核、一档/深度双源延迟拦截与单批等量部分成交即停
+  {
+    const dir = makeTempDir('dex-l2-r3-fix1-');
+    const store = openVarLighterStore(path.join(dir, 'v.sqlite'));
+    t.after(() => {
+      store.close();
+      removeTempDir(dir);
+    });
+    const keys = createLiveKeysStore(dir);
+    keys.set('entropy', { address: MAIN_ADDR, privateKey: AGENT_PK });
+    keys.set('xyz', { address: MAIN_ADDR, privateKey: AGENT_PK });
+    let clock = T0;
+    const pair = makePair(1, 2, 2);
+    store.setState(LIVE_SETTINGS_KEY, {
+      ...DEFAULT_LIVE_SETTINGS,
+      on: true,
+      pairs: [pair.key],
+      limits: { ...DEFAULT_LIVE_SETTINGS.limits, perTradeUsd: 1000, maxOpen: 10, slippageBps: 60 },
+    }, clock);
+    store.setState(LIVE_EXEC_KEY, { openLegASlippageBps: 3, confirmMs: 0, notFilledCooldownSec: 30, autoSizeByBalance: true, maxLeverage: 1 }, clock);
+
+    const mkQuote = (bid: number, ask: number, at: number, lag: number) => ({
+      bid, ask, at, changedAt: at, bidSz: 5, askSz: 5, src: at - lag, deliveryLagMs: lag, streamLagMs: lag,
+    });
+    const mkDepth = (bid: number, ask: number, at: number, lag: number) => ({
+      at, bid, ask, bid1k: bid, ask1k: ask, bid3k: bid, ask3k: ask, bid100k: bid, ask100k: ask,
+      bids: [[bid, 5]] as [number, number][], asks: [[ask, 5]] as [number, number][],
+      src: at - lag, deliveryLagMs: lag,
+    });
+    let qA = mkQuote(179.75, 179.80, clock, 20);
+    let qB = mkQuote(180.00, 180.05, clock, 20);
+    let dA = mkDepth(179.75, 179.80, clock, 20);
+    let dB = mkDepth(180.00, 180.05, clock, 20);
+    const sentBatches: Array<ReadonlyArray<{ dex?: 'io' | 'xyz'; side: 'buy' | 'sell'; qty: number; limit: number; reduceOnly: boolean }>> = [];
+    let batchFillQty = 1.0;
+    let resolvePending = false;
+
+    const xyzHash = accountHashOf('xyz', keys.read().keys)!;
+    const ioHash = accountHashOf('entropy', keys.read().keys)!;
+
+    // 预置一个持在途 pending 的兄弟切片 + 一个待滚动减仓的 open 单切片
+    store.saveLive({
+      id: 'sib-pending', paperId: 'sib-pending', symbol: pair.key, direction: 'a_rich', ratio: 1,
+      state: 'opening', step: 'a', openMode: 'parallel_ioc',
+      openedAt: clock - 5_000, updatedAt: clock - 100, closedAt: null,
+      a: { venue: 'xyz', symbol: 'xyz:NVDA', accountHash: xyzHash, side: 'sell', qty: 0, entryQuote: 0, exitQty: 0, exitQuote: 0, feesUsd: 0, estimated: false },
+      b: { venue: 'entropy', symbol: 'io:NVDA', accountHash: ioHash, side: 'buy', qty: 0, entryQuote: 0, exitQty: 0, exitQuote: 0, feesUsd: 0, estimated: false },
+      plan: { qty: 1, limit: 180 },
+      pending: { leg: 'a', purpose: 'open', side: 'sell', qty: 1, limit: 180, reduceOnly: false, clientId: 1001, sentAt: clock - 100 },
+      tries: 1, retryAt: clock + 60_000, closeReason: null, singleLeg: false, netUsd: 0, note: '',
+      strategy: { notionalUsd: 180, entrySpread: 5, entryBaseline: 0, entryRegime: 'rth', aFeeBps: 0.9, bFeeBps: 0.2, estimated: false, arb: true, l2Band: true, l2IocSlippageBps: 10 },
+    });
+    store.saveLive({
+      id: 'target-clip', paperId: 'target-clip', symbol: pair.key, direction: 'a_rich', ratio: 1,
+      state: 'open', step: 'settle', openMode: 'parallel_ioc',
+      openedAt: clock - 20_000, updatedAt: clock - 20_000, closedAt: null,
+      a: { venue: 'xyz', symbol: 'xyz:NVDA', accountHash: xyzHash, side: 'sell', qty: 1, entryQuote: 180.2, exitQty: 0, exitQuote: 0, feesUsd: 0.16, estimated: false },
+      b: { venue: 'entropy', symbol: 'io:NVDA', accountHash: ioHash, side: 'buy', qty: 1, entryQuote: 180.0, exitQty: 0, exitQuote: 0, feesUsd: 0.04, estimated: false },
+      plan: { qty: 1, limit: 180.2 }, pending: null, tries: 0, retryAt: 0, closeReason: null, singleLeg: false, netUsd: 0, note: '',
+      strategy: { notionalUsd: 180, entrySpread: 5, entryBaseline: 0, entryRegime: 'rth', aFeeBps: 0.9, bFeeBps: 0.2, estimated: false, arb: true, l2Band: true, l2IocSlippageBps: 10 },
+    });
+
+    const mkTrader = () => ({
+      async place() { throw new Error('expected same-wallet placeBatch'); },
+      async placeBatch(orders: ReadonlyArray<{ dex?: 'io' | 'xyz'; side: 'buy' | 'sell'; qty: number; limit: number; reduceOnly: boolean }>) {
+        sentBatches.push(orders);
+        return orders.map(o => ({ kind: 'done' as const, filledQty: Math.min(o.qty, batchFillQty), avgPrice: o.limit, note: 'batch_ok' }));
+      },
+      async resolve() {
+        return resolvePending
+          ? { kind: 'absent' as const, reason: 'none' }
+          : { kind: 'unknown' as const, reason: 'inflight' };
+      },
+    });
+    const makeTrader = () => createLiveTrader({
+      store,
+      keys,
+      now: () => clock,
+      log: () => {},
+      pairOf: key => (key === pair.key ? pair : undefined),
+      strategyProblem: () => null,
+      venueProblem: () => null,
+      quote: info => (info.venue === 'xyz' ? qA : qB),
+      depth: info => (info.venue === 'xyz' ? dA : dB),
+      takerFeeBps: () => 0.2,
+      account: () => null,
+      async readAccount() { return { collateral: 50_000, equity: 50_000, available: 49_000, marginUsed: 0, positions: [] }; },
+      signalFor: () => new AbortController().signal,
+      trader: () => mkTrader(),
+    });
+    const trader = makeTrader();
+
+    // (a) siblingPending 排队期间接收单切片 rolling_unwind，随后释放兄弟锁但盘口卖一跳高越过规划保护限价 -> 必须 0 发单并退回 open
+    const accepted1 = trader.signalClosePosition('target-clip', 'rolling_unwind', clock, {
+      aQty: 1.0, bQty: 1.0, aExpected: 179.80, bExpected: 180.00, iocSlippageBps: 10,
+    });
+    assert.equal(accepted1, true);
+    trader.tick();
+    await trader.idle();
+    assert.equal(sentBatches.length, 0, 'siblingPending 阻塞期间不得抢跑发单');
+    assert.equal(trader.active().find(p => p.id === 'target-clip')?.state, 'closing');
+    assert.ok(trader.active().find(p => p.id === 'target-clip')?.rollingUnwindBounds, '应持久化规划保护限价锚点');
+
+    // 兄弟单结束，同时 xyz 卖一恶化到 180.25（超过 179.80 * 1.001 = 179.98 保护限价）
+    resolvePending = true;
+    clock += 60_500;
+    qA = mkQuote(180.20, 180.25, clock, 20);
+    qB = mkQuote(180.00, 180.05, clock, 20);
+    dA = mkDepth(180.20, 180.25, clock, 20);
+    dB = mkDepth(180.00, 180.05, clock, 20);
+    trader.tick();
+    await trader.idle(); // 先结清 sib-pending
+    clock += 300;
+    qA = mkQuote(180.20, 180.25, clock, 20);
+    qB = mkQuote(180.00, 180.05, clock, 20);
+    trader.tick();
+    await trader.idle();
+    const afterPriceAbort = trader.active().find(p => p.id === 'target-clip')!;
+    assert.equal(sentBatches.length, 0, '排队后盘口越过规划减仓保护限价时必须 0 发单中止');
+    assert.equal(afterPriceAbort.state, 'open');
+    assert.equal(afterPriceAbort.rollingUnwindBounds, undefined);
+
+    // (b) 深度快照仍停留在低延迟 20ms，但最新一档 quote 出现 1,900ms 高到达延迟：发单前仍须被 l2QuoteLagProblem 拦截并退回 open
+    resolvePending = false;
+    clock += 6_000;
+    qA = mkQuote(179.75, 179.80, clock, 20);
+    qB = mkQuote(180.00, 180.05, clock, 20);
+    dA = mkDepth(179.75, 179.80, clock, 20);
+    dB = mkDepth(180.00, 180.05, clock, 20);
+    store.saveLive({
+      id: 'sib-pending-2', paperId: 'sib-pending-2', symbol: pair.key, direction: 'a_rich', ratio: 1,
+      state: 'opening', step: 'a', openMode: 'parallel_ioc',
+      openedAt: clock - 500, updatedAt: clock - 50, closedAt: null,
+      a: { venue: 'xyz', symbol: 'xyz:NVDA', accountHash: xyzHash, side: 'sell', qty: 0, entryQuote: 0, exitQty: 0, exitQuote: 0, feesUsd: 0, estimated: false },
+      b: { venue: 'entropy', symbol: 'io:NVDA', accountHash: ioHash, side: 'buy', qty: 0, entryQuote: 0, exitQty: 0, exitQuote: 0, feesUsd: 0, estimated: false },
+      plan: { qty: 1, limit: 180 },
+      pending: { leg: 'a', purpose: 'open', side: 'sell', qty: 1, limit: 180, reduceOnly: false, clientId: 1002, sentAt: clock - 50 },
+      tries: 1, retryAt: clock + 60_000, closeReason: null, singleLeg: false, netUsd: 0, note: '',
+      strategy: { notionalUsd: 180, entrySpread: 5, entryBaseline: 0, entryRegime: 'rth', aFeeBps: 0.9, bFeeBps: 0.2, estimated: false, arb: true, l2Band: true },
+    });
+    const trader2 = makeTrader();
+    assert.equal(trader2.signalClosePosition('target-clip', 'rolling_unwind', clock, {
+      aQty: 1.0, bQty: 1.0, aExpected: 179.80, bExpected: 180.00, iocSlippageBps: 10,
+    }), true);
+    trader2.tick();
+    await trader2.idle();
+    assert.equal(sentBatches.length, 0);
+    // 结清兄弟挂单，同时仅让 qA 产生 1,900ms 到达延迟（dA 保持旧的 20ms）
+    resolvePending = true;
+    clock += 60_500;
+    dA = mkDepth(179.75, 179.80, clock, 20);
+    dB = mkDepth(180.00, 180.05, clock, 20);
+    qA = mkQuote(179.75, 179.80, clock + 50, 1_900);
+    qB = mkQuote(180.00, 180.05, clock + 50, 20);
+    trader2.tick();
+    await trader2.idle();
+    clock += 300;
+    trader2.tick();
+    await trader2.idle();
+    assert.equal(sentBatches.length, 0, '旧 depth 低延迟不得掩盖最新 quote 的高到达延迟');
+    assert.equal(trader2.active().find(p => p.id === 'target-clip')?.state, 'open');
+
+    // (c) [P3] 盘口健康且无排队时，单批双腿等量部分成交（下 1.0 仅成交 0.4/0.4）：必须仅发 1 批锚定保护限价单即退回 open，禁止连发第 2 批宽滑点单
+    clock += 6_000;
+    batchFillQty = 0.4;
+    qA = mkQuote(179.75, 179.80, clock, 20);
+    qB = mkQuote(180.00, 180.05, clock, 20);
+    dA = mkDepth(179.75, 179.80, clock, 20);
+    dB = mkDepth(180.00, 180.05, clock, 20);
+    assert.equal(trader2.signalClosePosition('target-clip', 'rolling_unwind', clock, {
+      aQty: 1.0, bQty: 1.0, aExpected: 179.80, bExpected: 180.00, iocSlippageBps: 10,
+    }), true);
+    trader2.tick();
+    await trader2.idle();
+    assert.equal(sentBatches.length, 1, '双腿等量部分成交后必须立即停手退回 open，不得补发第 2 批单');
+    const buyA = sentBatches[0]!.find(o => o.dex === 'xyz')!;
+    const sellB = sentBatches[0]!.find(o => o.dex !== 'xyz')!;
+    assert.ok(buyA.limit <= 180.00 && sellB.limit >= 179.80, `减仓限价须严格锚定 10 bps 保护边界而非 60 bps 宽滑点（got ${buyA.limit} / ${sellB.limit}）`);
+    const afterPartial = trader2.active().find(p => p.id === 'target-clip')!;
+    assert.equal(afterPartial.state, 'open');
+    assert.equal(afterPartial.a.exitQty, 0.4);
+    assert.equal(afterPartial.b.exitQty, 0.4);
+    assert.equal(afterPartial.rollingUnwindBounds, undefined);
+  }
+
+  // 2) [P1-1 hub] + [P1-2]：快钟延迟首帧校准、重连遇上游积压防误校准、精确订阅键匹配、孤立毛刺衰减与持续慢 pong 主动断连
+  {
+    class HubMockSocket implements SocketLike {
+      readyState = 0;
+      sent: Record<string, unknown>[] = [];
+      onopen: ((event: unknown) => void) | null = null;
+      onmessage: ((event: { data: unknown }) => void) | null = null;
+      onclose: ((event: unknown) => void) | null = null;
+      onerror: ((event: unknown) => void) | null = null;
+      send(data: string) { this.sent.push(JSON.parse(data) as Record<string, unknown>); }
+      close() { this.readyState = 3; }
+      open() { this.readyState = 1; this.onopen?.(undefined); }
+      push(msg: unknown) { this.onmessage?.({ data: JSON.stringify(msg) }); }
+    }
+
+    // (a) +4,000ms 快钟主机：首帧 l2Book 在 subscriptionResponse 后 3,200ms（>2s, <=10s）才到达，仍可准确完成正向偏置校准
+    let fastClock = T0;
+    const fastSockets: HubMockSocket[] = [];
+    const fastHub = new HyperliquidHub({
+      connect: () => { const s = new HubMockSocket(); fastSockets.push(s); return s; },
+      now: () => fastClock,
+    });
+    const fastStream = new HyperliquidStream({ venue: 'entropy', hub: fastHub, connect: () => { throw new Error('hub'); }, now: () => fastClock, fastDepth: true });
+    try {
+      fastStream.setMarkets(new Map([[0, 'io:NVDA']]));
+      fastStream.setDepthMarkets(new Map([[0, 'io:NVDA']]));
+      fastStream.start();
+      fastSockets[0]!.open();
+      fastClock += 25;
+      fastSockets[0]!.push({ channel: 'subscriptionResponse', data: { method: 'subscribe', subscription: { type: 'l2Book', coin: 'io:NVDA' } } });
+      fastClock += 3_200; // 首帧 l2Book 距建连已 3.225s
+      fastSockets[0]!.push({
+        channel: 'l2Book',
+        data: { coin: 'io:NVDA', time: fastClock - 4_025, levels: [[{ px: '179.95', sz: '5' }], [{ px: '180.00', sz: '5' }]] },
+      });
+      assert.ok((fastStream.depth(0)?.deliveryLagMs ?? 9999) <= 100, `3.2s 后到达的首帧 l2Book 仍应完成快钟校准，got ${fastStream.depth(0)?.deliveryLagMs}`);
+    } finally {
+      fastStream.close();
+      fastHub.close();
+    }
+
+    // (b) 正常 30ms 主机重连进 2,800ms 上游积压：historicalMinRawLag 阻止把积压误校准为快钟，且孤立毛刺衰减、持续慢 pong 触发重连
+    let clock = T0;
+    const sockets: HubMockSocket[] = [];
+    const logs: string[] = [];
+    const hub = new HyperliquidHub({
+      connect: () => { const s = new HubMockSocket(); sockets.push(s); return s; },
+      now: () => clock,
+      log: line => logs.push(line),
+    });
+    const stream = new HyperliquidStream({ venue: 'entropy', hub, connect: () => { throw new Error('hub'); }, now: () => clock, fastDepth: true });
+    try {
+      stream.setMarkets(new Map([[0, 'io:NVDA']]));
+      stream.setDepthMarkets(new Map([[0, 'io:NVDA']]));
+      stream.start();
+      sockets[0]!.open();
+      clock += 20;
+      sockets[0]!.push({ channel: 'subscriptionResponse', data: { method: 'subscribe', subscription: { type: 'l2Book', coin: 'io:NVDA' } } });
+      sockets[0]!.push({
+        channel: 'l2Book',
+        data: { coin: 'io:NVDA', time: clock - 30, levels: [[{ px: '179.95', sz: '5' }], [{ px: '180.00', sz: '5' }]] },
+      });
+      assert.ok((stream.depth(0)?.deliveryLagMs ?? 999) <= 50);
+
+      // 模拟断线重连到上游积压 2,800ms 的节点（控制帧 subscriptionResponse RTT 仅 20ms，但行情推送积压 2,800ms）
+      clock += 1_000;
+      sockets[0]!.onclose?.(undefined);
+      hub.ensureSocket();
+      assert.equal(sockets.length, 2);
+      sockets[1]!.open();
+      clock += 20;
+      sockets[1]!.push({ channel: 'subscriptionResponse', data: { method: 'subscribe', subscription: { type: 'l2Book', coin: 'io:NVDA' } } });
+      // 先到一帧带旧时间戳的初始缓存 bbo，再到一帧积压 2,800ms 的 l2Book
+      sockets[1]!.push({
+        channel: 'bbo',
+        data: { coin: 'io:NVDA', time: clock - 2_800, bbo: [{ px: '179.95', sz: '5' }, { px: '180.00', sz: '5' }] },
+      });
+      sockets[1]!.push({
+        channel: 'l2Book',
+        data: { coin: 'io:NVDA', time: clock - 2_800, levels: [[{ px: '179.95', sz: '5' }], [{ px: '180.00', sz: '5' }]] },
+      });
+      const stalledLag = stream.depth(0)?.deliveryLagMs ?? 0;
+      assert.ok(stalledLag >= 2_700, `重连遇上游积压时绝不能误校准为快钟（deliveryLagMs 应 >= 2700ms，实际 ${stalledLag}）`);
+
+      // 先恢复一帧健康行情清零上一段积压测试的计数，再验证孤立高延迟毛刺（相隔 30s > 25s 衰减窗）不会误累计触发重连
+      clock += HL_LAG_GRACE_MS + 1_000;
+      sockets[1]!.push({
+        channel: 'l2Book',
+        data: { coin: 'io:NVDA', time: clock - 30, levels: [[{ px: '179.95', sz: '5' }], [{ px: '180.00', sz: '5' }]] },
+      });
+      clock += 100;
+      sockets[1]!.push({
+        channel: 'bbo',
+        data: { coin: 'io:NVDA', time: clock - 2_900, bbo: [{ px: '179.95', sz: '5' }, { px: '180.00', sz: '5' }] },
+      });
+      // 中间恢复正常帧或隔开 >25s
+      for (let k = 0; k < 2; k++) {
+        clock += 30_000;
+        sockets[1]!.push({
+          channel: 'bbo',
+          data: { coin: 'io:NVDA', time: clock - 2_900, bbo: [{ px: '179.95', sz: '5' }, { px: '180.00', sz: '5' }] },
+        });
+      }
+      assert.equal(sockets[1]!.readyState, 1, '相隔 >25s 的孤立高延迟毛刺应自动衰减，不得误触发断连');
+
+      // 先推一帧新鲜行情清零毛刺计数，再连续 3 次真实慢 pong（RTT = 3,100ms，间隔 16s <= 25s）：recentSourceLagMs 暴露高延迟且第 3 次主动重连
+      clock += 100;
+      sockets[1]!.push({
+        channel: 'l2Book',
+        data: { coin: 'io:NVDA', time: clock - 30, levels: [[{ px: '179.95', sz: '5' }], [{ px: '180.00', sz: '5' }]] },
+      });
+      for (let i = 0; i < 3; i++) {
+        clock += 16_000;
+        hub.tickTransport(clock); // 触发 idlePing / 定时 ping
+        clock += 3_100;
+        sockets[1]!.push({ channel: 'pong' });
+        if (i < 2) {
+          assert.equal(sockets[1]!.readyState, 1);
+          assert.ok((hub.recentSourceLagMs(clock) ?? 0) >= 3_100, '慢 pong RTT 必须同步反映到 recentSourceLagMs 以阻断新开仓');
+        }
+      }
+      assert.equal(sockets[1]!.readyState, 3, '连续 3 次 >=2500ms 慢 pong 应触发共享行情流主动重连');
+      assert.ok(logs.some(line => line.includes('主动重连')));
+    } finally {
+      stream.close();
+      hub.close();
+    }
+  }
+
+  // 3) [P1-3]：smoothStep 向上爬坡过渡期内始终保持 0.5 <= l2UnwindBand <= l2Band 不变量（绝不倒挂）
+  {
+    const pair = makePair(1, 2, 2);
+    const calmStats: RegimeStats = {
+      regime: 'all', samples: 600, median: 0, mean: 0, sigma: 1.0, std: 1.0,
+      p05: -2.5, p25: -0.8, p75: 0.8, p95: 2.5,
+      costMedian: 0.8, halfLifeMin: 15, crossingsPerDay: 20,
+      opportunityShare: 0.25, deviation75: 1.5, deviation90: 2.2, deviation95: 3.0,
+    };
+    const spikeStats: RegimeStats = {
+      ...calmStats,
+      sigma: 4.5, std: 4.5, p05: -15, p95: 15, deviation75: 9.0, deviation90: 14.0, deviation95: 17.0,
+    };
+    const lossTelemetry = {
+      ...EMPTY_ARB_TELEMETRY,
+      trades: 6, sentCount: 6, filledCount: 6, fillRate: 1,
+      ewmaNetBps: -3.0, ewmaSlippageBps: 1.0,
+    };
+    const cfg = { ...DEFAULT_ARB_CONFIG, profile: 'l2_band' as const, inventoryMode: 'rolling' as const, openMode: 'parallel_ioc' as const, minEntryBps: 5.5 };
+    const prev = computeAdaptiveParams({
+      config: cfg, pair, regime: 'rth', stats: calmStats, allStats: calmStats, minSamples: 120,
+      fees: { aFeeBps: 0.9, bFeeBps: 0.9 }, globalCosts: { slippageBps: 1, minNetBps: 1 },
+      liveLimitsSlippageBps: 50, livePerTradeUsd: 300, funding: { aHourly: 0, bHourly: 0 },
+      latestSample: sampleAt(T0, 180, 180), telemetry: EMPTY_ARB_TELEMETRY, previous: null, now: T0,
+    });
+    const next = computeAdaptiveParams({
+      config: cfg, pair, regime: 'rth', stats: spikeStats, allStats: spikeStats, minSamples: 120,
+      fees: { aFeeBps: 0.9, bFeeBps: 0.9 }, globalCosts: { slippageBps: 1, minNetBps: 1 },
+      liveLimitsSlippageBps: 50, livePerTradeUsd: 300, funding: { aHourly: 0, bHourly: 0 },
+      latestSample: sampleAt(T0 + 60_000, 180, 180), telemetry: lossTelemetry, previous: prev, now: T0 + 60_000,
+    });
+    assert.ok(next.breakdown!.l2UnwindBandRichBps! >= 0.5 && next.breakdown!.l2UnwindBandRichBps! <= next.breakdown!.l2BandRichBps!,
+      `爬坡期 l2UnwindBandRichBps(${next.breakdown!.l2UnwindBandRichBps}) 不得大于 l2BandRichBps(${next.breakdown!.l2BandRichBps})`);
+    assert.ok(next.breakdown!.l2UnwindBandCheapBps! >= 0.5 && next.breakdown!.l2UnwindBandCheapBps! <= next.breakdown!.l2BandCheapBps!,
+      `爬坡期 l2UnwindBandCheapBps(${next.breakdown!.l2UnwindBandCheapBps}) 不得大于 l2BandCheapBps(${next.breakdown!.l2BandCheapBps})`);
+  }
+
+  // 4) [P2]：runBacktest 在 l2_band 模式下累计 5 笔亏损抬高 telemetryAdjBps 后，对处于 [l2UnwindBand + fee, entryBps) 的反向行情执行纯减仓且不反手翻仓
+  {
+    const pairKeyStr = 'xyz:NVDA|entropy:NVDA';
+    const samples: Sample[] = [];
+    const start = T0 - 200 * 60_000;
+    // 前 130 分钟连续正弦分布预热基线（median ≈ 0, statTarget ≈ 7.1 > minEntryBps 5.5，使 telemetryAdj=+3.0 能将开仓轨拉高至 ~10.1 而纯减仓轨保持 ~7.1）
+    for (let i = 0; i < 130; i++) {
+      samples.push(sampleAt(start + i * 60_000, 180.00 + 0.18 * Math.sin(i * 0.37), 180.00));
+    }
+    // 第 130..159 分钟构造 5 笔 rolling_unwind 闭环：在 global.slippageBps=18 下 +15 bps 开 a_rich -> -15 bps 平仓（净亏损触发 telemetryAdjBps = +3.0）
+    for (let k = 0; k < 5; k++) {
+      const baseIdx = 130 + k * 6;
+      samples.push(sampleAt(start + baseIdx * 60_000, 180.29, 180.00)); // ~ +15 bps -> open a_rich
+      samples.push(sampleAt(start + (baseIdx + 1) * 60_000, 180.00, 180.00));
+      samples.push(sampleAt(start + (baseIdx + 2) * 60_000, 179.71, 180.00)); // ~ -15 bps -> rolling_unwind
+      for (let fill = 3; fill < 6; fill++) {
+        samples.push(sampleAt(start + (baseIdx + fill) * 60_000, 180.00, 180.00));
+      }
+    }
+    // 第 160 分钟在 +15 bps（> 惩罚后 entryBps ~10.1）开出新一笔 a_rich 持仓（同时平掉上轮残余若有）
+    samples.push(sampleAt(start + 160 * 60_000, 180.29, 180.00));
+    samples.push(sampleAt(start + 161 * 60_000, 180.00, 180.00));
+    // 第 162 分钟给一个可执行偏离 ~11.11 bps 的反向 a_cheap 价差（严格处于 [未惩罚减仓门槛 9.8, 惩罚后新开门槛 12.9) 中点）：应 rolling_unwind 平清且绝不反手开 a_cheap
+    samples.push(sampleAt(start + 162 * 60_000, 179.78, 180.00));
+    samples.push(sampleAt(start + 163 * 60_000, 180.00, 180.00));
+    // 第 164 分钟再给 +16 bps：若 162 分钟曾误反手开出 a_cheap，此处会平出一条 openedAt=162 的 a_cheap 交易
+    samples.push(sampleAt(start + 164 * 60_000, 180.32, 180.00));
+
+    const btCfg = readArbConfig({
+      ...DEFAULT_ARB_CONFIG,
+      enabled: true,
+      pairs: [pairKeyStr],
+      profile: 'l2_band',
+      inventoryMode: 'rolling',
+      openMode: 'parallel_ioc',
+      clipUsd: 300,
+      maxPairNotionalUsd: 600,
+      clipCooldownSec: 1,
+      minEntryBps: 5.5,
+      maxEntryBps: 30,
+      refreshSec: 60,
+    });
+    const res = runBacktest(
+      pairKeyStr,
+      'equity',
+      samples,
+      start + 125 * 60_000,
+      samples.at(-1)!.t + 1_000,
+      { ...DEFAULT_SYMBOL, enabled: true, directions: ['a_rich', 'a_cheap'] },
+      { ...DEFAULT_GLOBAL, minSamples: 60, windowHours: 72, slippageBps: 18, minNetBps: 1 },
+      { aFeeBps: 0.9, bFeeBps: 0.2 },
+      btCfg,
+    );
+    const lastTrade = res.trades.at(-1);
+    assert.ok(lastTrade && res.trades.length >= 6, `回测应完成前 5 笔亏损闭环及第 6 笔未惩罚减仓闭环（trades=${res.trades.length}）`);
+    assert.ok(res.trades.slice(0, 5).every(tr => tr.netUsd < 0), '前 5 笔应为负净值亏损单以激活 telemetryAdjBps 惩罚');
+    assert.equal(lastTrade!.direction, 'a_rich');
+    assert.equal(lastTrade!.reason, 'rolling_unwind', `第 6 笔持仓应在未惩罚纯减仓区间完成 rolling_unwind，实际 reason=${lastTrade!.reason}`);
+    assert.ok(!res.trades.some(tr => tr.direction === 'a_cheap' && tr.openedAt >= start + 162 * 60_000), '处于未惩罚减仓轨与惩罚开仓轨之间时绝不应反手新开 a_cheap 仓位');
+  }
 });

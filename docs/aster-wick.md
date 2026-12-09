@@ -316,7 +316,8 @@ WAL 模式、`schema_version = 1`，不改动 `executor-live.sqlite`：
 ### 14.2 实际落地与审查结论
 
 - **实际做法**：
-  - `src/aster-wick/recording-store.ts` 实现独立 SQLite 库（WAL、`WITHOUT ROWID` 复合主键 `rec_books`/`rec_agg_trades`、L214 单调游标 `k = recv_ms * 1000 + seq` 含重启读库尾续写与断档 `NULL` 占位行、60s 按主键范围分批清理过期数据与 8 GiB / 2 GiB 磁盘迟滞保护、短连接只读查询与 keyset 分页导出）。
-  - `src/aster-wick/recording-worker.ts` 与 `src/aster-wick/recorder.ts` 实现零主线程磁盘 I/O 异步落盘、价变/量变节流与 60s 关键帧、40bps 插针 5s 峰值窗口聚合、10s 噪声事件节流与 Worker 异常自愈。
-  - `src/aster-wick/unwinder.ts` 影子平仓事务同步补齐 Aster `unwind` 委托的 `exchangeOrderId: shadow-<clientOrderId>`、`reportAt`/`statusAt`/`accountedAt`，并在 `!isZero(cur.binanceQty)` 时写入对应影子 Binance `unwind` 记账行到 `wick_hedges`（`pnl.ts` 从仓位字段计算费用，无重复扣费）。
+  - `src/aster-wick/recording-store.ts` 实现独立 SQLite 库（`PRAGMA auto_vacuum = INCREMENTAL` + WAL、`WITHOUT ROWID` 复合主键 `rec_books`/`rec_agg_trades`、L214 单调游标 `k = recv_ms * 1000 + seq` 含重启读库尾续写与断档 `NULL` 占位行、60s 按主键范围分批清理过期数据与增量回收、按在用页 + WAL 统计的 8 GiB / 2 GiB 磁盘迟滞保护、短连接只读查询与 keyset 分页导出、`scans` `IN (...)` 批量查询限 200 条）。
+  - `src/aster-wick/recording-worker.ts` 与 `src/aster-wick/recorder.ts` 实现零主线程磁盘 I/O 异步落盘、价变/量变节流与断流/退订感知的 60s 关键帧、失败批次已缓冲首行 L214 回标断档、40bps 插针 5s 峰值窗口聚合、10s 噪声事件节流与 Worker（`env: {}`、`execArgv: []`）异常自愈。
+  - `src/aster-wick/unwinder.ts` 影子平仓事务按未平余量防重补齐 Aster `unwind` 委托的 `exchangeOrderId: shadow-<clientOrderId>`、`reportAt`/`statusAt`/`accountedAt`，并在余量 `> 0` 时写入对应影子 Binance `unwind` 记账行到 `wick_hedges` 并经 `accrueFill` 累加（`pnl.ts` 从仓位字段计算费用，无重复扣费）。
   - 前端 `web/src/AsterWickPage.tsx` 与 `web/src/aster-wick-form.ts` 新增总览录制卡片、状态徽章、近 24h 事件/选币 JSONL 导出与设置页开关/保留天数表单。
+- **验证与独立审查**：两轮独立 R2 审查已通过（基线 `5a708227`，修复 `438b1dcc`），详见 [reviews/2026-12-09-aster-wick-shadow-recording.md](reviews/2026-12-09-aster-wick-shadow-recording.md)。

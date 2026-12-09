@@ -72,6 +72,7 @@ import {
   FLASH_LOOP_TX_STATUS_TONES,
   FLASH_LOOP_WATCHER_LABELS,
   FLASH_LOOP_WATCHER_TONES,
+  flashLoopAdvancedDraftError,
   flashLoopConfigToDraft,
   flashLoopDeLoopBlocker,
   flashLoopDeLoopConfirmText,
@@ -899,7 +900,6 @@ export function ApyxFlashLoopTab({
     const curDebt = ps ? rawLoanToNumber(ps.debt, loanDecimals) : 0;
     return previewFlashLoopLeverage({
       equityUsdc: Number(d.equityPerTradeUsdc),
-      targetSafeLtvPct: Number(d.targetSafeLtvPct),
       vaultMaxLtvBps: vs ? vs.maxLtvBps : (activeMarket.lltvBps - 400),
       hasOnchainVaultState: Boolean(vs),
       cappedCr: state.anchor.cappedCr,
@@ -908,10 +908,8 @@ export function ApyxFlashLoopTab({
       oraclePriceUsdc: state.morpho.oraclePrice,
       morphoAvailableUsdc: state.morpho.availableUsdc,
       morphoLiquidityBufferPct: parseOptionalFiniteNumber(d.morphoLiquidityBufferPct, state.config.morphoLiquidityBufferPct),
-      minMorphoAvailableUsdc: parseOptionalFiniteNumber(d.minMorphoAvailableUsdc, state.config.minMorphoAvailableUsdc),
       currentDebtUsdc: curDebt,
       maxTotalDebtUsdc: parseOptionalFiniteNumber(d.maxTotalDebtUsdc, state.config.maxTotalDebtUsdc),
-      discountLadderEnabled: d.discountLadderEnabled,
       discountLadder: d.discountLadder,
       currentDiscountPct: state.anchor.discountPct,
       offHours: state.anchor.offHours,
@@ -922,28 +920,30 @@ export function ApyxFlashLoopTab({
     () => validateFlashLoopConfigDraft(draftState.draft),
     [draftState.draft],
   );
+  const advancedDraftError = useMemo(
+    () => flashLoopAdvancedDraftError(draftState.draft),
+    [draftState.draft],
+  );
+  const [advOpen, setAdvOpen] = useState(false);
+  useEffect(() => {
+    if (advancedDraftError) setAdvOpen(true);
+  }, [advancedDraftError]);
   const draftMaxTargetLtvPct = useMemo(() => {
-    const baseTarget = Number(draftState.draft.targetSafeLtvPct);
-    const nums = [Number.isFinite(baseTarget) ? baseTarget : 0];
-    if (draftState.draft.discountLadderEnabled) {
-      for (const r of draftState.draft.discountLadder) {
-        const n = Number(r.targetSafeLtvPct);
-        if (Number.isFinite(n)) nums.push(n);
-      }
+    const nums = [0];
+    for (const r of draftState.draft.discountLadder) {
+      const n = Number(r.targetSafeLtvPct);
+      if (Number.isFinite(n)) nums.push(n);
     }
     return Math.max(...nums);
-  }, [draftState.draft.targetSafeLtvPct, draftState.draft.discountLadderEnabled, draftState.draft.discountLadder]);
+  }, [draftState.draft.discountLadder]);
   const draftHoldOffHoursPct = useMemo(() => {
-    const baseOff = Number(draftState.draft.offHoursMaxSafeLtvPct);
-    const nums = [Number.isFinite(baseOff) ? baseOff : 0];
-    if (draftState.draft.discountLadderEnabled) {
-      for (const r of draftState.draft.discountLadder) {
-        const n = Number(r.offHoursMaxSafeLtvPct);
-        if (Number.isFinite(n)) nums.push(n);
-      }
+    const nums = [0];
+    for (const r of draftState.draft.discountLadder) {
+      const n = Number(r.offHoursMaxSafeLtvPct);
+      if (Number.isFinite(n)) nums.push(n);
     }
     return Math.max(...nums);
-  }, [draftState.draft.offHoursMaxSafeLtvPct, draftState.draft.discountLadderEnabled, draftState.draft.discountLadder]);
+  }, [draftState.draft.discountLadder]);
   const showVaultMaxLtvClampWarn = Boolean(
     state.anchor.vaultMaxLtvClamped
     || (vs && vs.maxLtvBps < Math.round(draftMaxTargetLtvPct * 100)),
@@ -1080,7 +1080,7 @@ export function ApyxFlashLoopTab({
           {fmtCompactUsd(state.morpho.availableUsdc)} · {fmtFractionPct(state.morpho.borrowApy, 2)}
         </strong>
         <small>
-          预言机价 {fmtUsdPrice(state.morpho.oraclePrice)} · 准入 ≥ {fmtCompactUsd(state.config.minMorphoAvailableUsdc)}
+          预言机价 {fmtUsdPrice(state.morpho.oraclePrice)} · 流动性缓冲 {state.config.morphoLiquidityBufferPct}%
         </small>
       </div>
 
@@ -1495,10 +1495,6 @@ export function ApyxFlashLoopTab({
       ) : null}
 
       <div className="apyx-form-grid">
-        <label className="apyx-check">
-          <input type="checkbox" checked={draftState.draft.enabled} onChange={e => mutateDraft({ enabled: e.target.checked })} />
-          <span>允许自动开仓（服务冷启动时仍为停止）</span>
-        </label>
         <div className="apyx-field">
           <label>目标 Morpho 市场</label>
           <select
@@ -1514,98 +1510,10 @@ export function ApyxFlashLoopTab({
             ))}
           </select>
         </div>
-        {draftField('minDiscountPct', `开仓最低折价（%，${getFlashLoopMinDiscountMin(draftState.draft.marketKey)}–40）`)}
-        {draftField('maxDiscountPct', '防接飞刀最高折价上限（%，8–60，须高于触发线）')}
-        {draftField('crDropStepPct', 'CR 单次骤降熔断步长（%，0.5–20）')}
-        {draftField('minCappedCr', '最低允许官方 Capped CR（0.10–0.99）')}
-        {draftField('targetExitCrRatioPct', '平仓目标比率（%，85–105）')}
-        {draftField('equityPerTradeUsdc', '单笔本金（USDC，100–1M）')}
-        {draftField('maxTotalDebtUsdc', '总负债上限（USDC，0–10M）')}
-        {draftField('targetSafeLtvPct', '目标 LTV（%，10–78）')}
-        {draftField('offHoursMaxSafeLtvPct', '休市期最大安全 LTV（%，10–78，须 ≤ 目标 LTV）')}
-        {draftField('emergencyDeLoopLtvPct', '紧急减仓 LTV（%，须比目标高 3% 以上）')}
-        {draftField('minMorphoAvailableUsdc', 'Morpho 最低可用流动（1k–50M）')}
-        {draftField('morphoLiquidityBufferPct', 'Morpho 流动性缓冲（%，50–95）')}
-        {draftField('maxMorphoBorrowApyPct', 'Morpho 开仓借款 APY 上限（%，5–100）')}
-        <div className="apyx-field">
-          <label>路由偏好</label>
-          <select value={draftState.draft.routerPreference} onChange={e => mutateDraft({ routerPreference: e.target.value as FlashLoopRouterPreference })}>
-            {(Object.keys(FLASH_LOOP_ROUTER_LABELS) as FlashLoopRouterPreference[]).map(k => (
-              <option key={k} value={k}>{FLASH_LOOP_ROUTER_LABELS[k]}</option>
-            ))}
-          </select>
-        </div>
-        {draftField('maxSlippageBps', '最大滑点（bps，10–500）')}
-        <div className="apyx-field">
-          <label>交易提交通道</label>
-          <select value={draftState.draft.submitMode} onChange={e => mutateDraft({ submitMode: e.target.value as FlashLoopSubmitMode })}>
-            {(Object.keys(FLASH_LOOP_SUBMIT_LABELS) as FlashLoopSubmitMode[]).map(k => (
-              <option key={k} value={k}>{FLASH_LOOP_SUBMIT_LABELS[k]}</option>
-            ))}
-          </select>
-        </div>
-        {draftField('maxGasGwei', '最高 Gas 费（gwei，5–500）')}
-        {draftField('priorityFeeGwei', '优先小费（gwei，0.1–100）')}
-        <label className="apyx-check">
-          <input type="checkbox" checked={draftState.draft.dynamicPriorityFee} onChange={e => mutateDraft({ dynamicPriorityFee: e.target.checked })} />
-          <span>启用盈利驱动动态优先小费（高竞争开仓按净利出价）</span>
-        </label>
-        {draftField('maxBribeEth', '单笔 Operator 贿赂上限（ETH，0–1，默认 0 禁用）')}
-        <label className="apyx-check">
-          <input type="checkbox" checked={draftState.draft.mevShareEnabled} onChange={e => mutateDraft({ mevShareEnabled: e.target.checked })} />
-          <span>订阅 Flashbots MEV-Share SSE 同块 Backrun</span>
-        </label>
-        {draftField('minEthGas', 'Gas 余额下限（ETH，0.002–5）')}
-        {draftField('blockDeadlineOffset', '截止块数（1–10）')}
-        {draftField('cooldownSec', '执行冷却（秒，12–3600）')}
-        {draftField('maxConsecutiveReverts', '连续回滚上限（1–10）')}
-        <div className="apyx-field apyx-field-span-2">
-          <label>WebSocket RPC 节点</label>
-          <p className="apyx-ref-foot">
-            当前：<code>{state.wallet.wsRpcHost ?? '未配置（用 HTTP 轮询）'}</code>，在上方「RPC 节点与解绑」中修改。
-          </p>
-        </div>
 
-        <div className="apyx-field apyx-field-span-3">
-          <div className="apyx-label-row">
-            <label>Builder / Relay 端点（每行一个 https://&lt;host&gt;，不带路径或参数，最多 12 个）</label>
-            <button
-              type="button"
-              className="apyx-seg-btn"
-              onClick={() => mutateDraft({ builderEndpointsText: DEFAULT_FLASH_LOOP_BUILDERS.join('\n') })}
-            >
-              恢复默认
-            </button>
-          </div>
-          <textarea
-            className="apyx-fl-textarea"
-            rows={3}
-            value={draftState.draft.builderEndpointsText}
-            onChange={e => mutateDraft({ builderEndpointsText: e.target.value })}
-          />
-        </div>
-
-        <div className="apyx-field apyx-field-span-3">
-          <label>执行端多 RPC 备选节点列表（每行一个主网 https:// 或内网 http://，最多 6 个，留空走单主 RPC）</label>
-          <textarea
-            className="apyx-fl-textarea"
-            rows={2}
-            value={draftState.draft.rpcUrlsText}
-            onChange={e => mutateDraft({ rpcUrlsText: e.target.value })}
-            placeholder="https://ethereum-rpc.publicnode.com"
-          />
-        </div>
-
-        <div className="apyx-subcard apyx-field-span-3 apyx-fl-ladder-card" aria-label="动态折价阶梯入场">
+        <div className="apyx-subcard apyx-field-span-3 apyx-fl-ladder-card" aria-label="折价阶梯入场">
           <div className="apyx-subcard-head">
-            <label className="apyx-check">
-              <input
-                type="checkbox"
-                checked={draftState.draft.discountLadderEnabled}
-                onChange={e => mutateDraft({ discountLadderEnabled: e.target.checked })}
-              />
-              <span>启用动态折价阶梯入场（按折价深度分档解锁累计负债上限与目标 LTV，最多 5 档）</span>
-            </label>
+            <strong>折价阶梯入场（按折价深度分档解锁累计负债上限与目标 LTV，1–5 档；折价未到首档时手动开仓按首档执行）</strong>
             <div className="apyx-btn-row">
               <button
                 type="button"
@@ -1629,106 +1537,188 @@ export function ApyxFlashLoopTab({
             </div>
           </div>
 
-          {draftState.draft.discountLadder.length === 0 ? (
-            <p className="apyx-ref-foot">
-              {draftState.draft.discountLadderEnabled
-                ? '已开启阶梯但尚未添加档位，请点击「一键填入推荐 3 档」或「+ 新增档位」。'
-                : `未开启阶梯，沿用基础触发线（${draftState.draft.minDiscountPct}%）与目标 LTV（${draftState.draft.targetSafeLtvPct}%）。`}
-            </p>
-          ) : (
-            <div className="apyx-fl-ladder-list">
-              {draftState.draft.discountLadder.map((rung, idx) => {
-                const isMatched = draftState.draft.discountLadderEnabled && leveragePreview.activeLadderRungIndex === idx;
-                const updateRung = (patch: Partial<FlashLoopConfigDraft['discountLadder'][number]>) => {
-                  mutateDraft(prev => ({
-                    ...prev,
-                    discountLadder: prev.discountLadder.map((item, i) => (i === idx ? { ...item, ...patch } : item)),
-                  }));
-                };
-                return (
-                  <div key={idx} className={`apyx-fl-ladder-row${isMatched ? ' active' : ''}`}>
-                    <div className="apyx-subcard-head">
-                      <div className="apyx-btn-row">
-                        <strong>第 {idx + 1} 档</strong>
-                        {isMatched ? <span className="apyx-pill ok">当前命中</span> : null}
-                      </div>
-                      <button
-                        type="button"
-                        className="apyx-seg-btn"
-                        aria-label={`移除第 ${idx + 1} 档`}
-                        disabled={busy !== null}
-                        onClick={() => mutateDraft(prev => ({
-                          ...prev,
-                          discountLadder: prev.discountLadder.filter((_, i) => i !== idx),
-                        }))}
-                      >
-                        移除
-                      </button>
+          <div className="apyx-fl-ladder-list">
+            {draftState.draft.discountLadder.map((rung, idx) => {
+              const isMatched = leveragePreview.activeLadderRungIndex === idx;
+              const updateRung = (patch: Partial<FlashLoopConfigDraft['discountLadder'][number]>) => {
+                mutateDraft(prev => ({
+                  ...prev,
+                  discountLadder: prev.discountLadder.map((item, i) => (i === idx ? { ...item, ...patch } : item)),
+                }));
+              };
+              return (
+                <div key={idx} className={`apyx-fl-ladder-row${isMatched ? ' active' : ''}`}>
+                  <div className="apyx-subcard-head">
+                    <div className="apyx-btn-row">
+                      <strong>第 {idx + 1} 档</strong>
+                      {isMatched ? <span className="apyx-pill ok">当前命中</span> : null}
                     </div>
-                    <div className="apyx-fl-ladder-fields">
-                      <div className="apyx-field">
-                        <label>最低折价（%，{getFlashLoopMinDiscountMin(draftState.draft.marketKey)}–40）</label>
-                        <input
-                          type="text"
-                          aria-label={`第 ${idx + 1} 档最低折价(%)`}
-                          value={rung.minDiscountPct}
-                          onChange={e => updateRung({ minDiscountPct: e.target.value })}
-                        />
-                      </div>
-                      <div className="apyx-field">
-                        <label>累计负债上限（%，5–100）</label>
-                        <input
-                          type="text"
-                          aria-label={`第 ${idx + 1} 档累计负债比例(%)`}
-                          value={rung.maxDebtSharePct}
-                          onChange={e => updateRung({ maxDebtSharePct: e.target.value })}
-                        />
-                      </div>
-                      <div className="apyx-field">
-                        <label>目标 LTV（%，10–78）</label>
-                        <input
-                          type="text"
-                          aria-label={`第 ${idx + 1} 档目标 LTV(%)`}
-                          value={rung.targetSafeLtvPct}
-                          onChange={e => updateRung({ targetSafeLtvPct: e.target.value })}
-                        />
-                      </div>
-                      <div className="apyx-field">
-                        <label>休市 LTV（%，10–78，须 ≤ 本档目标）</label>
-                        <input
-                          type="text"
-                          aria-label={`第 ${idx + 1} 档休市 LTV(%)`}
-                          value={rung.offHoursMaxSafeLtvPct}
-                          onChange={e => updateRung({ offHoursMaxSafeLtvPct: e.target.value })}
-                        />
-                      </div>
+                    <button
+                      type="button"
+                      className="apyx-seg-btn"
+                      aria-label={`移除第 ${idx + 1} 档`}
+                      disabled={busy !== null || draftState.draft.discountLadder.length <= 1}
+                      onClick={() => mutateDraft(prev => (prev.discountLadder.length <= 1 ? prev : {
+                        ...prev,
+                        discountLadder: prev.discountLadder.filter((_, i) => i !== idx),
+                      }))}
+                    >
+                      移除
+                    </button>
+                  </div>
+                  <div className="apyx-fl-ladder-fields">
+                    <div className="apyx-field">
+                      <label>最低折价（%，{getFlashLoopMinDiscountMin(draftState.draft.marketKey)}–40）</label>
+                      <input
+                        type="text"
+                        aria-label={`第 ${idx + 1} 档最低折价(%)`}
+                        value={rung.minDiscountPct}
+                        onChange={e => updateRung({ minDiscountPct: e.target.value })}
+                      />
+                    </div>
+                    <div className="apyx-field">
+                      <label>累计负债上限（%，5–100）</label>
+                      <input
+                        type="text"
+                        aria-label={`第 ${idx + 1} 档累计负债比例(%)`}
+                        value={rung.maxDebtSharePct}
+                        onChange={e => updateRung({ maxDebtSharePct: e.target.value })}
+                      />
+                    </div>
+                    <div className="apyx-field">
+                      <label>目标 LTV（%，10–78）</label>
+                      <input
+                        type="text"
+                        aria-label={`第 ${idx + 1} 档目标 LTV(%)`}
+                        value={rung.targetSafeLtvPct}
+                        onChange={e => updateRung({ targetSafeLtvPct: e.target.value })}
+                      />
+                    </div>
+                    <div className="apyx-field">
+                      <label>休市 LTV（%，10–78，须 ≤ 本档目标）</label>
+                      <input
+                        type="text"
+                        aria-label={`第 ${idx + 1} 档休市 LTV(%)`}
+                        value={rung.offHoursMaxSafeLtvPct}
+                        onChange={e => updateRung({ offHoursMaxSafeLtvPct: e.target.value })}
+                      />
                     </div>
                   </div>
-                );
-              })}
-            </div>
-          )}
+                </div>
+              );
+            })}
+          </div>
 
-          {(draftState.draft.discountLadderEnabled || draftState.draft.discountLadder.length > 0) ? (
-            !draftValidation.ok ? (
-              <Callout tone="warning">阶梯/参数校验未通过：{draftValidation.error}</Callout>
-            ) : (
-              <Callout tone="info">
-                {draftState.draft.discountLadderEnabled
-                  ? `阶梯配置合法（共 ${draftState.draft.discountLadder.length} 档 · 最高目标 LTV ${draftMaxTargetLtvPct}% · 持仓休市降杠杆线 ${draftHoldOffHoursPct}%）`
-                  : `阶梯档位校验合法（当前未启用，共 ${draftState.draft.discountLadder.length} 档，勾选上方复选框并保存后生效）`}
-              </Callout>
-            )
-          ) : null}
+          {!draftValidation.ok ? (
+            <Callout tone="warning">阶梯/参数校验未通过：{draftValidation.error}</Callout>
+          ) : (
+            <Callout tone="info">
+              {`阶梯配置合法（共 ${draftState.draft.discountLadder.length} 档 · 首档触发 ${draftState.draft.discountLadder[0]?.minDiscountPct ?? '—'}% · 最高目标 LTV ${draftMaxTargetLtvPct}% · 持仓休市降杠杆线 ${draftHoldOffHoursPct}%）`}
+            </Callout>
+          )}
         </div>
 
+        {draftField('maxDiscountPct', '防接飞刀最高折价上限（%，8–60，须高于最高档）')}
+        {draftField('targetExitCrRatioPct', '平仓目标比率（%，85–105，须高于 100 − 首档折价）')}
+        {draftField('equityPerTradeUsdc', '单笔本金（100–1M，余额不足时按余额缩量）')}
+        {draftField('maxTotalDebtUsdc', '总负债上限（0–10M）')}
+        {draftField('emergencyDeLoopLtvPct', '紧急减仓 LTV（%，须比最高档目标 LTV 高 3% 以上）')}
         <label className="apyx-check">
           <input type="checkbox" checked={draftState.draft.enableBinanceHedge} onChange={e => mutateDraft({ enableBinanceHedge: e.target.checked })} />
           <span>用 Binance STRCUSDT 空单对冲</span>
         </label>
         {draftField('hedgeRatio', 'STRC 对冲比率（0.5–1.0）')}
-        {draftField('hedgeMaxSpreadBps', '对冲点差上限（bps，10–500）')}
-        {draftField('maxStrcDropPct', 'STRC 急跌熔断（%，1–30）')}
+
+        <details
+          className="apyx-details apyx-field-span-3"
+          open={advOpen}
+          onToggle={e => setAdvOpen(e.currentTarget.open)}
+        >
+          <summary>
+            <ChevronDown size={15} aria-hidden="true" />
+            <span>高级参数（CR 熔断、流动性缓冲、STRC 急跌暂停、路由、Gas 与提交通道，通常保持默认即可）</span>
+          </summary>
+          <div className="apyx-details-body">
+            {advancedDraftError ? (
+              <Callout tone="warning">高级参数校验未通过：{advancedDraftError}</Callout>
+            ) : null}
+            <div className="apyx-form-grid">
+              {draftField('crDropStepPct', 'CR 单次骤降熔断步长（%，0.5–20）')}
+              {draftField('minCappedCr', '最低允许官方 Capped CR（0.10–0.99）')}
+              {draftField('morphoLiquidityBufferPct', 'Morpho 流动性缓冲（%，50–95）')}
+              {draftField('maxStrcDropPct', 'STRC 急跌阈值（%，1–30）')}
+              {draftField('cooldownSec', 'STRC 急跌后暂停开仓（秒，12–3600）')}
+              {draftField('maxConsecutiveReverts', '连续回滚上限（1–10）')}
+              {draftField('hedgeMaxSpreadBps', '对冲点差上限（bps，10–500）')}
+              <div className="apyx-field">
+                <label>路由偏好</label>
+                <select value={draftState.draft.routerPreference} onChange={e => mutateDraft({ routerPreference: e.target.value as FlashLoopRouterPreference })}>
+                  {(Object.keys(FLASH_LOOP_ROUTER_LABELS) as FlashLoopRouterPreference[]).map(k => (
+                    <option key={k} value={k}>{FLASH_LOOP_ROUTER_LABELS[k]}</option>
+                  ))}
+                </select>
+              </div>
+              {draftField('maxSlippageBps', '最大滑点（bps，10–500）')}
+              <div className="apyx-field">
+                <label>交易提交通道</label>
+                <select value={draftState.draft.submitMode} onChange={e => mutateDraft({ submitMode: e.target.value as FlashLoopSubmitMode })}>
+                  {(Object.keys(FLASH_LOOP_SUBMIT_LABELS) as FlashLoopSubmitMode[]).map(k => (
+                    <option key={k} value={k}>{FLASH_LOOP_SUBMIT_LABELS[k]}</option>
+                  ))}
+                </select>
+              </div>
+              {draftField('maxGasGwei', '最高 Gas 费（gwei，5–500）')}
+              {draftField('priorityFeeGwei', '优先小费（gwei，0.1–100）')}
+              <label className="apyx-check">
+                <input type="checkbox" checked={draftState.draft.dynamicPriorityFee} onChange={e => mutateDraft({ dynamicPriorityFee: e.target.checked })} />
+                <span>启用盈利驱动动态优先小费（高竞争开仓按净利出价）</span>
+              </label>
+              {draftField('maxBribeEth', '单笔 Operator 贿赂上限（ETH，0–1，默认 0 禁用）')}
+              {draftField('minEthGas', 'Gas 余额下限（ETH，0.002–5）')}
+              {draftField('blockDeadlineOffset', '截止块数（1–10）')}
+              <label className="apyx-check">
+                <input type="checkbox" checked={draftState.draft.mevShareEnabled} onChange={e => mutateDraft({ mevShareEnabled: e.target.checked })} />
+                <span>订阅 Flashbots MEV-Share SSE 同块 Backrun</span>
+              </label>
+              <div className="apyx-field apyx-field-span-2">
+                <label>WebSocket RPC 节点</label>
+                <p className="apyx-ref-foot">
+                  当前：<code>{state.wallet.wsRpcHost ?? '未配置（用 HTTP 轮询）'}</code>，在上方「RPC 节点与解绑」中修改。
+                </p>
+              </div>
+
+              <div className="apyx-field apyx-field-span-3">
+                <div className="apyx-label-row">
+                  <label>Builder / Relay 端点（每行一个 https://&lt;host&gt;，不带路径或参数，最多 12 个）</label>
+                  <button
+                    type="button"
+                    className="apyx-seg-btn"
+                    onClick={() => mutateDraft({ builderEndpointsText: DEFAULT_FLASH_LOOP_BUILDERS.join('\n') })}
+                  >
+                    恢复默认
+                  </button>
+                </div>
+                <textarea
+                  className="apyx-fl-textarea"
+                  rows={3}
+                  value={draftState.draft.builderEndpointsText}
+                  onChange={e => mutateDraft({ builderEndpointsText: e.target.value })}
+                />
+              </div>
+
+              <div className="apyx-field apyx-field-span-3">
+                <label>执行端多 RPC 备选节点列表（每行一个主网 https:// 或内网 http://，最多 6 个，留空走单主 RPC）</label>
+                <textarea
+                  className="apyx-fl-textarea"
+                  rows={2}
+                  value={draftState.draft.rpcUrlsText}
+                  onChange={e => mutateDraft({ rpcUrlsText: e.target.value })}
+                  placeholder="https://ethereum-rpc.publicnode.com"
+                />
+              </div>
+            </div>
+          </div>
+        </details>
       </div>
     </section>
 

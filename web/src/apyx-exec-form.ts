@@ -230,9 +230,36 @@ function parseFinite(raw: string, min: number, max: number, label: string, integ
   return { ok: true, value: n };
 }
 
-export function validateConfigDraft(draft: ApyxExecConfigDraft): { ok: true; config: ApyxExecConfig } | { ok: false; error: string } {
+export type ApyxConfigDraftError = { ok: false; error: string; field?: keyof ApyxExecConfigDraft };
+
+/** 页面「高级参数」折叠区里的草稿字段；保存校验失败落在这些字段上时自动展开折叠区。 */
+export const APYX_EXEC_ADVANCED_DRAFT_FIELDS: ReadonlySet<keyof ApyxExecConfigDraft> = new Set<keyof ApyxExecConfigDraft>([
+  'orderTtlSec',
+  'refreshLeadSec',
+  'repriceThresholdBps',
+  'hedgeSlip1Bps',
+  'hedgeSlip2Bps',
+  'hedgeMarketFallback',
+  'hedgeMaxSpreadBps',
+  'exitDiscountBps',
+  'crDropStepPct',
+  'minCappedCr',
+  'maxRpcStaleSec',
+  'maxStrcStaleSec',
+  'minEthGas',
+  'kyberSharePct',
+  'kyberProvisionalHedgeEnabled',
+  'maxUnhedgedDustUsd',
+]);
+
+export function validateConfigDraft(draft: ApyxExecConfigDraft): { ok: true; config: ApyxExecConfig } | ApyxConfigDraftError {
+  const fail = (field: keyof ApyxExecConfigDraft, error: string): ApyxConfigDraftError => ({ ok: false, error, field });
+  const num = (field: keyof ApyxExecConfigDraft, raw: string, min: number, max: number, label: string, integer = false) => {
+    const r = parseFinite(raw, min, max, label, integer);
+    return r.ok ? r : fail(field, r.error);
+  };
   if (!Array.isArray(draft.tiers) || draft.tiers.length < 1 || draft.tiers.length > APYX_MAX_TIERS) {
-    return { ok: false, error: `挂单档位须为 1–${APYX_MAX_TIERS} 档` };
+    return fail('tiers', `挂单档位须为 1–${APYX_MAX_TIERS} 档`);
   }
   const tiers: ApyxExecConfig['tiers'] = [];
   const seen = new Set<string>();
@@ -240,14 +267,14 @@ export function validateConfigDraft(draft: ApyxExecConfigDraft): { ok: true; con
   let minEnabledDiscount = Infinity;
   for (let i = 0; i < draft.tiers.length; i++) {
     const row = draft.tiers[i]!;
-    const d = parseFinite(row.discountPct, APYX_MIN_DISCOUNT_PCT, APYX_MAX_DISCOUNT_PCT, `第 ${i + 1} 档脱锚折价(%)`);
+    const d = num('tiers', row.discountPct, APYX_MIN_DISCOUNT_PCT, APYX_MAX_DISCOUNT_PCT, `第 ${i + 1} 档脱锚折价(%)`);
     if (!d.ok) return d;
-    const a = parseFinite(row.amountUsdc, 50, 500_000, `第 ${i + 1} 档金额(USDC)`);
+    const a = num('tiers', row.amountUsdc, 50, 500_000, `第 ${i + 1} 档金额(USDC)`);
     if (!a.ok) return a;
     const discountPct = Math.round(d.value * 100) / 100;
     const amountUsdc = Math.round(a.value * 100) / 100;
     const key = discountPct.toFixed(2);
-    if (seen.has(key)) return { ok: false, error: `档位折价 ${discountPct}% 重复` };
+    if (seen.has(key)) return fail('tiers', `档位折价 ${discountPct}% 重复`);
     seen.add(key);
     if (row.enabled) {
       enabledCount++;
@@ -255,77 +282,78 @@ export function validateConfigDraft(draft: ApyxExecConfigDraft): { ok: true; con
     }
     tiers.push({ discountPct, amountUsdc, enabled: row.enabled });
   }
-  if (enabledCount === 0) return { ok: false, error: '至少须启用一个挂单档位' };
+  if (enabledCount === 0) return fail('tiers', '至少须启用一个挂单档位');
   tiers.sort((a, b) => a.discountPct - b.discountPct);
 
-  const maxTotalUsdc = parseFinite(draft.maxTotalUsdc, 100, 1_000_000, '总仓位上限(USDC)');
+  const maxTotalUsdc = num('maxTotalUsdc', draft.maxTotalUsdc, 100, 1_000_000, '总仓位上限(USDC)');
   if (!maxTotalUsdc.ok) return maxTotalUsdc;
   const maxTotalRounded = Math.round(maxTotalUsdc.value * 100) / 100;
   for (const tier of tiers) {
     if (tier.enabled && tier.amountUsdc > maxTotalRounded) {
-      return { ok: false, error: `启用档位（-${tier.discountPct}%）金额 ${tier.amountUsdc} 不能超过总上限 ${maxTotalRounded}` };
+      return fail('maxTotalUsdc', `启用档位（-${tier.discountPct}%）金额 ${tier.amountUsdc} 不能超过总上限 ${maxTotalRounded}`);
     }
   }
-  const orderTtlSec = parseFinite(draft.orderTtlSec, 120, 300, '挂单有效期(秒)', true);
+  const orderTtlSec = num('orderTtlSec', draft.orderTtlSec, 120, 300, '挂单有效期(秒)', true);
   if (!orderTtlSec.ok) return orderTtlSec;
-  const refreshLeadSec = parseFinite(draft.refreshLeadSec, 10, 120, '提前接力重挂秒数', true);
+  const refreshLeadSec = num('refreshLeadSec', draft.refreshLeadSec, 10, 120, '提前接力重挂秒数', true);
   if (!refreshLeadSec.ok) return refreshLeadSec;
   if (refreshLeadSec.value >= orderTtlSec.value - 30) {
-    return { ok: false, error: '提前接力重挂秒数须至少比挂单有效期小 30 秒' };
+    return fail('refreshLeadSec', '提前接力重挂秒数须至少比挂单有效期小 30 秒');
   }
-  const repriceThresholdBps = parseFinite(draft.repriceThresholdBps, 10, 500, '改价重挂阈值(bps)', true);
+  const repriceThresholdBps = num('repriceThresholdBps', draft.repriceThresholdBps, 10, 500, '改价重挂阈值(bps)', true);
   if (!repriceThresholdBps.ok) return repriceThresholdBps;
-  const hedgeRatio = parseFinite(draft.hedgeRatio, 0.5, 1.0, 'STRC 对冲比率');
+  const hedgeRatio = num('hedgeRatio', draft.hedgeRatio, 0.5, 1.0, 'STRC 对冲比率');
   if (!hedgeRatio.ok) return hedgeRatio;
-  const hedgeSlip1Bps = parseFinite(draft.hedgeSlip1Bps, 5, 300, '首轮对冲滑点(bps)', true);
+  const hedgeSlip1Bps = num('hedgeSlip1Bps', draft.hedgeSlip1Bps, 5, 300, '首轮对冲滑点(bps)', true);
   if (!hedgeSlip1Bps.ok) return hedgeSlip1Bps;
-  const hedgeSlip2Bps = parseFinite(draft.hedgeSlip2Bps, 10, 500, '二轮对冲滑点(bps)', true);
+  const hedgeSlip2Bps = num('hedgeSlip2Bps', draft.hedgeSlip2Bps, 10, 500, '二轮对冲滑点(bps)', true);
   if (!hedgeSlip2Bps.ok) return hedgeSlip2Bps;
-  if (hedgeSlip2Bps.value < hedgeSlip1Bps.value) return { ok: false, error: '二轮对冲滑点不能小于首轮滑点' };
-  const hedgeMaxSpreadBps = parseFinite(draft.hedgeMaxSpreadBps, 10, 500, '市价兜底点差上限(bps)', true);
+  if (hedgeSlip2Bps.value < hedgeSlip1Bps.value) return fail('hedgeSlip2Bps', '二轮对冲滑点不能小于首轮滑点');
+  const hedgeMaxSpreadBps = num('hedgeMaxSpreadBps', draft.hedgeMaxSpreadBps, 10, 500, '市价兜底点差上限(bps)', true);
   if (!hedgeMaxSpreadBps.ok) return hedgeMaxSpreadBps;
-  const exitTargetRatio = parseFinite(draft.exitTargetRatio, 0.85, 1.01, '回归退出目标比率');
+  const exitTargetRatio = num('exitTargetRatio', draft.exitTargetRatio, 0.85, 1.01, '回归退出目标比率');
   if (!exitTargetRatio.ok) return exitTargetRatio;
   const exitTargetRounded = Math.round(exitTargetRatio.value * 10000) / 10000;
   const shallowest = 1 - minEnabledDiscount / 100;
   if (exitTargetRounded <= shallowest + 0.01) {
-    return { ok: false, error: `回归退出目标比率须高于最浅买单比率（${shallowest.toFixed(4)}）至少 0.01` };
+    return fail('exitTargetRatio', `回归退出目标比率须高于最浅买单比率（${shallowest.toFixed(4)}）至少 0.01`);
   }
-  const exitDiscountBps = parseFinite(draft.exitDiscountBps, 0, 200, '退出卖单让利(bps)', true);
+  const exitDiscountBps = num('exitDiscountBps', draft.exitDiscountBps, 0, 200, '退出卖单让利(bps)', true);
   if (!exitDiscountBps.ok) return exitDiscountBps;
-  const maxHoldHours = parseFinite(draft.maxHoldHours, 1, 720, '最长持仓小时数', true);
+  const maxHoldHours = num('maxHoldHours', draft.maxHoldHours, 1, 720, '最长持仓小时数', true);
   if (!maxHoldHours.ok) return maxHoldHours;
-  const strcDrop1mPct = parseFinite(draft.strcDrop1mPct, 0.5, 20, 'STRC 1分钟急跌熔断(%)');
+  // 急跌三项页面不再显示，草稿原样带回已保存值；后端仍按必填校验，这里保持同一规则
+  const strcDrop1mPct = num('strcDrop1mPct', draft.strcDrop1mPct, 0.5, 20, 'STRC 1分钟急跌熔断(%)');
   if (!strcDrop1mPct.ok) return strcDrop1mPct;
-  const strcDrop5mPct = parseFinite(draft.strcDrop5mPct, 1.0, 30, 'STRC 5分钟急跌熔断(%)');
+  const strcDrop5mPct = num('strcDrop5mPct', draft.strcDrop5mPct, 1.0, 30, 'STRC 5分钟急跌熔断(%)');
   if (!strcDrop5mPct.ok) return strcDrop5mPct;
-  if (strcDrop5mPct.value < strcDrop1mPct.value) return { ok: false, error: 'STRC 5分钟急跌阈值不能小于 1分钟阈值' };
-  const strcCooldownSec = parseFinite(draft.strcCooldownSec, 30, 3600, '急跌熔断冷却(秒)', true);
+  if (strcDrop5mPct.value < strcDrop1mPct.value) return fail('strcDrop5mPct', 'STRC 5分钟急跌阈值不能小于 1分钟阈值');
+  const strcCooldownSec = num('strcCooldownSec', draft.strcCooldownSec, 30, 3600, '急跌熔断冷却(秒)', true);
   if (!strcCooldownSec.ok) return strcCooldownSec;
-  const crDropStepPct = parseFinite(draft.crDropStepPct, 0.2, 20, 'CR 单轮下移熔断(%)');
+  const crDropStepPct = num('crDropStepPct', draft.crDropStepPct, 0.2, 20, 'CR 单轮下移熔断(%)');
   if (!crDropStepPct.ok) return crDropStepPct;
-  const minCappedCr = parseFinite(draft.minCappedCr, 0.1, 0.99, 'CR 绝对下限');
+  const minCappedCr = num('minCappedCr', draft.minCappedCr, 0.1, 0.99, 'CR 绝对下限');
   if (!minCappedCr.ok) return minCappedCr;
-  const maxRpcStaleSec = parseFinite(draft.maxRpcStaleSec, 15, 180, '主网 RPC 陈旧上限(秒)', true);
+  const maxRpcStaleSec = num('maxRpcStaleSec', draft.maxRpcStaleSec, 15, 180, '主网 RPC 陈旧上限(秒)', true);
   if (!maxRpcStaleSec.ok) return maxRpcStaleSec;
-  const maxStrcStaleSec = parseFinite(draft.maxStrcStaleSec, 5, 120, 'STRC 报价陈旧上限(秒)', true);
+  const maxStrcStaleSec = num('maxStrcStaleSec', draft.maxStrcStaleSec, 5, 120, 'STRC 报价陈旧上限(秒)', true);
   if (!maxStrcStaleSec.ok) return maxStrcStaleSec;
-  const maxDailyLossUsd = parseFinite(draft.maxDailyLossUsd, 20, 100_000, '单日亏损硬熔断(USD)');
+  const maxDailyLossUsd = num('maxDailyLossUsd', draft.maxDailyLossUsd, 20, 100_000, '单日亏损硬熔断(USD)');
   if (!maxDailyLossUsd.ok) return maxDailyLossUsd;
   // 允许配置 0（Vault 零 Gas 纯短有效期模式），对齐后端 validateApyxExecConfig
-  const minEthGas = parseFinite(draft.minEthGas, 0, 1.0, 'ETH Gas 警戒下限');
+  const minEthGas = num('minEthGas', draft.minEthGas, 0, 1.0, 'ETH Gas 警戒下限');
   if (!minEthGas.ok) return minEthGas;
 
-  const kyberSharePct = parseFinite(draft.kyberSharePct ?? '50', 0, 100, 'Kyber 通道配额比例(%)', true);
+  const kyberSharePct = num('kyberSharePct', draft.kyberSharePct ?? '50', 0, 100, 'Kyber 通道配额比例(%)', true);
   if (!kyberSharePct.ok) return kyberSharePct;
-  const maxUnhedgedDustUsd = parseFinite(draft.maxUnhedgedDustUsd ?? '20', 1, 200, '未对冲碎单熔断上限(USD)');
+  const maxUnhedgedDustUsd = num('maxUnhedgedDustUsd', draft.maxUnhedgedDustUsd ?? '20', 1, 200, '未对冲碎单熔断上限(USD)');
   if (!maxUnhedgedDustUsd.ok) return maxUnhedgedDustUsd;
 
   const rawApyTiers = Array.isArray(draft.apyUsdTiers) && draft.apyUsdTiers.length > 0
     ? draft.apyUsdTiers
     : [{ discountPct: '9', amountUsdc: '500', enabled: true }];
   if (rawApyTiers.length < 1 || rawApyTiers.length > APYX_MAX_TIERS) {
-    return { ok: false, error: `apyUSD 挂单档位须为 1–${APYX_MAX_TIERS} 档` };
+    return fail('apyUsdTiers', `apyUSD 挂单档位须为 1–${APYX_MAX_TIERS} 档`);
   }
   const apyUsdTiers: ApyxExecConfig['apyUsdTiers'] = [];
   const seenApy = new Set<string>();
@@ -333,14 +361,14 @@ export function validateConfigDraft(draft: ApyxExecConfigDraft): { ok: true; con
   let minApyDiscount = Infinity;
   for (let i = 0; i < rawApyTiers.length; i++) {
     const row = rawApyTiers[i]!;
-    const d = parseFinite(row.discountPct, APYX_MIN_DISCOUNT_PCT, APYX_MAX_DISCOUNT_PCT, `apyUSD 第 ${i + 1} 档脱锚折价(%)`);
+    const d = num('apyUsdTiers', row.discountPct, APYX_MIN_DISCOUNT_PCT, APYX_MAX_DISCOUNT_PCT, `apyUSD 第 ${i + 1} 档脱锚折价(%)`);
     if (!d.ok) return d;
-    const a = parseFinite(row.amountUsdc, 50, 500_000, `apyUSD 第 ${i + 1} 档金额(USDC)`);
+    const a = num('apyUsdTiers', row.amountUsdc, 50, 500_000, `apyUSD 第 ${i + 1} 档金额(USDC)`);
     if (!a.ok) return a;
     const discountPct = Math.round(d.value * 100) / 100;
     const amountUsdc = Math.round(a.value * 100) / 100;
     const key = discountPct.toFixed(2);
-    if (seenApy.has(key)) return { ok: false, error: `apyUSD 档位折价 ${discountPct}% 重复` };
+    if (seenApy.has(key)) return fail('apyUsdTiers', `apyUSD 档位折价 ${discountPct}% 重复`);
     seenApy.add(key);
     if (row.enabled) {
       apyEnabledCount++;
@@ -350,15 +378,15 @@ export function validateConfigDraft(draft: ApyxExecConfigDraft): { ok: true; con
   }
   apyUsdTiers.sort((a, b) => a.discountPct - b.discountPct);
   if (draft.apyUsdEnabled) {
-    if (apyEnabledCount === 0) return { ok: false, error: '启用 apyUSD/USDC 时至少须启用一个 apyUSD 挂单档位' };
+    if (apyEnabledCount === 0) return fail('apyUsdTiers', '启用 apyUSD/USDC 时至少须启用一个 apyUSD 挂单档位');
     for (const tier of apyUsdTiers) {
       if (tier.enabled && tier.amountUsdc > maxTotalRounded) {
-        return { ok: false, error: `apyUSD 启用档位（-${tier.discountPct}%）金额 ${tier.amountUsdc} 不能超过总上限 ${maxTotalRounded}` };
+        return fail('maxTotalUsdc', `apyUSD 启用档位（-${tier.discountPct}%）金额 ${tier.amountUsdc} 不能超过总上限 ${maxTotalRounded}`);
       }
     }
     const apyShallowest = 1 - minApyDiscount / 100;
     if (exitTargetRounded <= apyShallowest + 0.01) {
-      return { ok: false, error: `回归退出目标比率须高于 apyUSD 最浅买单比率（${apyShallowest.toFixed(4)}）至少 0.01` };
+      return fail('exitTargetRatio', `回归退出目标比率须高于 apyUSD 最浅买单比率（${apyShallowest.toFixed(4)}）至少 0.01`);
     }
   }
 
@@ -1049,7 +1077,7 @@ export function liveStartConfirmText(state: ApyxExecStateView): string {
       `链上护栏摘要：${vaultGuardSummaryText(v)}`,
       `apxUSD 档位：${tiers}；总仓位上限：$${state.config.maxTotalUsdc} USDC；挂单 TTL：${state.config.orderTtlSec}s`,
       apyLine,
-      `熔断：STRC 1m/5m 跌 ${state.config.strcDrop1mPct}%/${state.config.strcDrop5mPct}% 撤单，CR 跌破 ${state.config.minCappedCr} 或日亏 $${state.config.maxDailyLossUsd} 停机`,
+      `熔断：CR 跌破 ${state.config.minCappedCr} 或日亏 $${state.config.maxDailyLossUsd} 停机`,
       state.haltReason ? `上次停机原因：${state.haltReason}` : null,
     ].filter(Boolean).join('\n');
   }
@@ -1059,7 +1087,7 @@ export function liveStartConfirmText(state: ApyxExecStateView): string {
     `对冲账户：Binance #${state.binance.accountId ?? '未配置'}（${state.binance.accountMode ?? '-'}，对冲率 ${(state.config.hedgeRatio * 100).toFixed(0)}%）`,
     `apxUSD 档位：${tiers}；总仓位上限：$${state.config.maxTotalUsdc} USDC；挂单 TTL：${state.config.orderTtlSec}s`,
     apyLine,
-    `熔断：STRC 1m/5m 跌 ${state.config.strcDrop1mPct}%/${state.config.strcDrop5mPct}% 撤单，CR 跌破 ${state.config.minCappedCr} 或日亏 $${state.config.maxDailyLossUsd} 停机`,
+    `熔断：CR 跌破 ${state.config.minCappedCr} 或日亏 $${state.config.maxDailyLossUsd} 停机`,
     state.haltReason ? `上次停机原因：${state.haltReason}` : null,
   ].filter(Boolean).join('\n');
 }

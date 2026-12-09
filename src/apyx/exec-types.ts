@@ -54,11 +54,14 @@ export interface ApyxExecConfig {
   exitDiscountBps: number;
   /** 最长持仓时长（小时，超期自动触发回归/退出流程）。 */
   maxHoldHours: number;
-  /** STRC 1 分钟跌幅熔断撤单阈值（%）。 */
+  /**
+   * 原 STRC 1 分钟急跌撤单阈值（%）。引擎不再读取，STRC 下跌由定价锚与改价作废处理；
+   * v0.233.0 及更早版本校验时必填，继续校验并持久化以便直接回滚。
+   */
   strcDrop1mPct: number;
-  /** STRC 5 分钟跌幅熔断撤单阈值（%）。 */
+  /** 原 STRC 5 分钟急跌撤单阈值（%）。引擎不再读取，仅为回滚兼容保留（见 strcDrop1mPct）。 */
   strcDrop5mPct: number;
-  /** STRC 急跌熔断后买单冷却秒数。 */
+  /** 原 STRC 急跌熔断冷却秒数。引擎不再读取，仅为回滚兼容保留（见 strcDrop1mPct）。 */
   strcCooldownSec: number;
   /** Chainlink Capped CR 单轮下移停机熔断阈值（%）。 */
   crDropStepPct: number;
@@ -104,7 +107,10 @@ export const APYX_CRASH_RESUME_MAX_COUNT = 5;
 export const APYX_MAX_ABS_FUNDING_ANNUALIZED = 2.0;
 export const APYX_FUNDING_STALE_MS = 300_000;
 export const APYX_FUNDING_MAX_FUTURE_MS = 30_000;
-/** P0-5：协议基本面熔断默认阈值（apyVaultRate 回撤 > 1 bps 停机、apxTotalSupply 单窗增发 >= 25% 停机、apyToVault < 0.75 冻买）。 */
+/**
+ * P0-5：协议基本面熔断默认阈值（apyVaultRate 回撤 > 1 bps 停机、apxTotalSupply 单窗增发 >= 25% 停机、apyToVault < 0.75 冻买）。
+ * 汇率回撤与 apyToVault 两条只在开启 apyUSD 交易时生效，增发停机始终生效。
+ */
 export const APYX_MAX_VAULT_RATE_DRAWDOWN_BPS = 1.0;
 export const APYX_MAX_SUPPLY_SPIKE_PCT = 25.0;
 export const APYX_SUPPLY_BASELINE_TTL_MS = 24 * 3_600_000;
@@ -710,13 +716,17 @@ export function evaluateStrcFundingGate(input: {
   };
 }
 
-/** P0-5：协议基本面防接飞刀检查（apyVaultRate 回撤、apxTotalSupply 异常增发、apyToVault 深度折价）。 */
+/**
+ * P0-5：协议基本面防接飞刀检查（apyVaultRate 回撤、apxTotalSupply 异常增发、apyToVault 深度折价）。
+ * `apyUsdGuards = false`（未开启 apyUSD 交易）时汇率回撤与 apyToVault 不拦截，回撤幅度仍照常算出；增发停机不受影响。
+ */
 export function evaluateProtocolFundamentals(input: {
   apyVaultRate: number | null;
   peakApyVaultRate: number | null;
   apxTotalSupply: number | null;
   baselineApxTotalSupply: number | null;
   apyToVault?: number | null;
+  apyUsdGuards?: boolean;
   maxVaultRateDrawdownBps?: number;
   maxSupplySpikePct?: number;
   minApyToVaultRatio?: number;
@@ -724,6 +734,7 @@ export function evaluateProtocolFundamentals(input: {
   const maxDrawdownBps = input.maxVaultRateDrawdownBps ?? APYX_MAX_VAULT_RATE_DRAWDOWN_BPS;
   const maxSpikePct = input.maxSupplySpikePct ?? APYX_MAX_SUPPLY_SPIKE_PCT;
   const minApyToVault = input.minApyToVaultRatio ?? APYX_MIN_APY_TO_VAULT_RATIO;
+  const apyUsdGuards = input.apyUsdGuards !== false;
 
   let vaultRateDrawdownBps: number | null = null;
   if (
@@ -732,7 +743,7 @@ export function evaluateProtocolFundamentals(input: {
     && input.apyVaultRate < input.peakApyVaultRate
   ) {
     vaultRateDrawdownBps = Math.round(((input.peakApyVaultRate - input.apyVaultRate) / input.peakApyVaultRate) * 10_000 * 100) / 100;
-    if (vaultRateDrawdownBps > maxDrawdownBps) {
+    if (apyUsdGuards && vaultRateDrawdownBps > maxDrawdownBps) {
       return {
         ok: false,
         haltReason: `apyUSD 金库净值汇率回撤 ${vaultRateDrawdownBps.toFixed(2)} bps（${input.peakApyVaultRate.toFixed(6)} -> ${input.apyVaultRate.toFixed(6)}，超限 ${maxDrawdownBps} bps），触发协议异常熔断`,
@@ -762,7 +773,8 @@ export function evaluateProtocolFundamentals(input: {
   }
 
   if (
-    input.apyToVault !== undefined && input.apyToVault !== null
+    apyUsdGuards
+    && input.apyToVault !== undefined && input.apyToVault !== null
     && Number.isFinite(input.apyToVault) && input.apyToVault > 0
     && input.apyToVault < minApyToVault
   ) {

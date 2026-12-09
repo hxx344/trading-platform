@@ -1373,8 +1373,9 @@ test('旧仓位从唯一原买单恢复 owner，异 EOA、缺证或多笔候选�
   });
 });
 
-test('风控熔断（STRC 急跌、CR 单轮骤降、休市缺 STRC）、Binance 未知单 L039/L091 核验与 L205 隔离', async () => {
+test('风控熔断（STRC 急跌只改价不冷却、CR 单轮骤降）、Binance 未知单 L039/L091 核验与 L205 隔离', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'apyx-exec-risk-'));
+  const alerts: string[] = [];
   let now = 1_800_000_000_000;
   let snap = makeSnapshot({ now, cappedCr: 0.99, cappedCrRoundId: '10', curveSell: 0.96, curveBuy: 0.962 });
   const fakeCow = makeFakeCow();
@@ -1400,6 +1401,7 @@ test('风控熔断（STRC 急跌、CR 单轮骤降、休市缺 STRC）、Binance
     createRpcClient: () => makeFakeRpc({}),
     now: () => now,
     sleep: async ms => { now += ms; },
+    onAlert: (_kind, text) => { alerts.push(text); },
     log: () => {},
   });
 
@@ -1415,18 +1417,48 @@ test('风控熔断（STRC 急跌、CR 单轮骤降、休市缺 STRC）、Binance
     await engine.tick();
     assert.equal(engine.stateView().activeOrders.length, 3);
 
-    // 1) STRC 1 分钟急跌 6.2%（>= 新默认 6.0%）-> 立刻撤清买单进冷却
+    const anchorBefore = engine.stateView().anchor.anchorCr!;
+    const uidsBefore = engine.stateView().activeOrders.map(o => o.orderUid).sort();
+
+    // 1a) STRC 先涨到 110：锚封顶在官方 CR，不改价
+    now += 15_000;
+    bnState.bid = '109.95';
+    bnState.ask = '110.05';
+    snap = makeSnapshot({ now, cappedCr: 0.99, cappedCrRoundId: '10', strcMark: 110 });
+    await engine.tick();
+    assert.equal(fakeCow.canceledBatches.length, 0);
+
+    // 1b) 1 分钟内从 110 跌到 103（约 6.4%，超过保留的 strcDrop1mPct=6）：仍高于 CR 时刻基准，锚不动，买单原样保留
+    now += 15_000;
+    bnState.bid = '102.95';
+    bnState.ask = '103.05';
+    snap = makeSnapshot({ now, cappedCr: 0.99, cappedCrRoundId: '10', strcMark: 103 });
+    await engine.tick();
+    const afterDrop = engine.stateView();
+    assert.ok((afterDrop.anchor.strcDrop1mPct ?? 0) >= DEFAULT_APYX_EXEC_CONFIG.strcDrop1mPct, '1 分钟跌幅仍照常展示');
+    assert.equal(afterDrop.status, 'running');
+    assert.equal(afterDrop.cooldownUntil, null);
+    assert.equal(afterDrop.cooldownReason, null);
+    assert.equal(afterDrop.blockReason, null, '急跌不再拦截买单');
+    assert.equal(afterDrop.anchor.anchorCr, anchorBefore);
+    assert.equal(fakeCow.canceledBatches.length, 0, '急跌但锚未下移时不撤单');
+    assert.deepEqual(afterDrop.activeOrders.filter(o => o.status === 'open').map(o => o.orderUid).sort(), uidsBefore);
+
+    // 1c) 继续跌到 93.8（跌破 CR 时刻基准）：定价锚下移超过改价阈值，旧买单照常撤下
     now += 15_000;
     bnState.bid = '93.75';
     bnState.ask = '93.85';
     snap = makeSnapshot({ now, cappedCr: 0.99, cappedCrRoundId: '10', strcMark: 93.8 });
     await engine.tick();
-    assert.ok(engine.stateView().cooldownUntil !== null);
-    assert.match(engine.stateView().cooldownReason ?? '', /1分钟急跌/);
-    assert.equal(fakeCow.canceledBatches.length, 1);
+    const afterBreak = engine.stateView();
+    assert.ok(afterBreak.anchor.anchorCr! < anchorBefore * (1 - DEFAULT_APYX_EXEC_CONFIG.repriceThresholdBps / 10_000), '锚须随 STRC 下移超过改价阈值');
+    assert.equal(fakeCow.canceledBatches.length, 1, '锚下移超过改价阈值仍须撤单重挂');
+    assert.equal(afterBreak.cooldownUntil, null);
+    assert.equal(afterBreak.blockReason, null);
+    assert.ok(alerts.every(a => !a.includes('急跌熔断')), '不再发出急跌熔断撤单告警');
 
-    // 2) 冷却期满恢复，但 L205 出现本地锁定 -> 拒绝挂新单
-    now += 200_000;
+    // 2) L205 出现本地锁定 -> 拒绝挂新单
+    now += 15_000;
     bnState.bid = '93.80';
     bnState.ask = '93.90';
     localL205 = new Map([['STRCUSDT', '原生跨所规则占用 STRCUSDT']]);

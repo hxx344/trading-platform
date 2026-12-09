@@ -3151,6 +3151,33 @@ test('v0.206.0 复审修复 [P1 #6]：供应量基线过期刷新防停机死锁
   });
   assert.equal(growth20.haltReason, null, '+20% 正常增长不应误熔断');
 
+  // 未开启 apyUSD：汇率回撤与 apyToVault 不拦截（回撤幅度照常算出），增发停机始终生效
+  const drawdownOff = evaluateProtocolFundamentals({
+    apyVaultRate: 1.40, peakApyVaultRate: 1.48, apxTotalSupply: 70_000_000, baselineApxTotalSupply: 70_000_000, apyToVault: 0.6,
+    apyUsdGuards: false,
+  });
+  assert.equal(drawdownOff.haltReason, null, '未开启 apyUSD 时汇率回撤不得停机');
+  assert.equal(drawdownOff.blockReason, null, '未开启 apyUSD 时 apyToVault 深度折价不得冻买');
+  assert.ok((drawdownOff.vaultRateDrawdownBps ?? 0) > 500, '回撤幅度仍照常返回');
+  const spikeOff = evaluateProtocolFundamentals({
+    apyVaultRate: 1.40, peakApyVaultRate: 1.48, apxTotalSupply: 90_000_000, baselineApxTotalSupply: 70_000_000, apyToVault: 0.6,
+    apyUsdGuards: false,
+  });
+  assert.match(spikeOff.haltReason ?? '', /异常增发/, '未开启 apyUSD 时增发停机仍须生效');
+  for (const guards of [true, undefined]) {
+    const on = evaluateProtocolFundamentals({
+      apyVaultRate: 1.40, peakApyVaultRate: 1.48, apxTotalSupply: 70_000_000, baselineApxTotalSupply: 70_000_000, apyToVault: 0.99,
+      ...(guards === undefined ? {} : { apyUsdGuards: guards }),
+    });
+    assert.match(on.haltReason ?? '', /回撤/, `apyUsdGuards=${guards} 时汇率回撤照旧停机`);
+    const freeze = evaluateProtocolFundamentals({
+      apyVaultRate: 1.45, peakApyVaultRate: 1.45, apxTotalSupply: 70_000_000, baselineApxTotalSupply: 70_000_000, apyToVault: 0.6,
+      ...(guards === undefined ? {} : { apyUsdGuards: guards }),
+    });
+    assert.equal(freeze.haltReason, null);
+    assert.match(freeze.blockReason ?? '', /深度折价/, `apyUsdGuards=${guards} 时 apyToVault 照旧冻买`);
+  }
+
   const dir = mkdtempSync(join(tmpdir(), 'apyx-p1-6-supply-base-'));
   let now = 1_800_000_000_000;
   let curSupply = 90_000_000; // 相对旧基线 70M 增长 +28.57% (>= 25%)
@@ -3227,6 +3254,98 @@ test('v0.206.0 复审修复 [P1 #6]：供应量基线过期刷新防停机死锁
     assert.equal(peakRes.previousPeak, 2.5);
     assert.equal(peakRes.peak, 1.45);
     assert.equal(eng.store.getMeta('peak_apy_vault_rate'), '1.45');
+  } finally {
+    await eng.drain();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('apyUSD 两条基本面门禁仅在开启 apyUSD 时生效、增发停机始终生效，旧 STRC 急跌三键保存并重启后原样保留', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'apyx-apyusd-guards-'));
+  let now = 1_800_000_000_000;
+  let curVaultRate = 1.45;
+  let confirmedPeak = 1.45;
+  let curSupply = 70_000_000;
+  let apyToVault = 0.99;
+  const makeSnap = () => {
+    const base = makeSnapshot({ now, cappedCr: 0.99, strcMark: 100, strcOracleUsd: 100 });
+    return {
+      ...base,
+      protocol: { ...base.protocol, apyVaultRate: curVaultRate, apyVaultRatePeak: confirmedPeak, apxTotalSupply: curSupply },
+      ratios: { ...base.ratios, apyToVault },
+    };
+  };
+  const cow = makeFakeCow();
+  const openEng = () => new ApyxExecEngine({
+    dataDir: dir,
+    getMonitorSnapshot: makeSnap,
+    cowClient: cow.client,
+    now: () => now,
+    sleep: async () => {},
+    log: () => {},
+  });
+  const legacyDrops = { strcDrop1mPct: 2.5, strcDrop5mPct: 5, strcCooldownSec: 180 };
+  let eng = openEng();
+  try {
+    await eng.start({ requestId: 'guards-start', mode: 'observe', expectedRevision: 1 }, 's1');
+    await eng.tick();
+    assert.equal(eng.stateView().status, 'running');
+    await eng.saveConfig({ requestId: 'guards-cfg-legacy', expectedRevision: 1, config: { ...DEFAULT_APYX_EXEC_CONFIG, ...legacyDrops } }, 's1');
+    assert.equal(eng.stateView().config.apyUsdEnabled, false);
+
+    // 未开启 apyUSD：apyToVault 深度折价不冻买，真实汇率回撤不停机，但峰值与供应量基线照常推进
+    apyToVault = 0.6;
+    curVaultRate = 1.48;
+    confirmedPeak = 1.48;
+    now += 5_000;
+    await eng.tick();
+    assert.equal(eng.stateView().status, 'running');
+    assert.equal(eng.stateView().blockReason, null, '未开启 apyUSD 时 apyToVault 不得冻买');
+    assert.equal(eng.store.getMeta('peak_apy_vault_rate'), '1.48', '未开启 apyUSD 时峰值仍须推进');
+    assert.equal(eng.store.getMeta('baseline_apx_supply'), '70000000');
+    curVaultRate = 1.40;
+    now += 5_000;
+    await eng.tick();
+    assert.equal(eng.stateView().status, 'running', '未开启 apyUSD 时汇率回撤不得停机');
+    assert.equal(eng.stateView().blockReason, null);
+
+    // 开启 apyUSD：按连续维护的峰值当拍判定回撤停机
+    await eng.saveConfig({
+      requestId: 'guards-cfg-apy-on', expectedRevision: 2,
+      config: { ...DEFAULT_APYX_EXEC_CONFIG, ...legacyDrops, apyUsdEnabled: true },
+    }, 's1');
+    now += 5_000;
+    await eng.tick();
+    assert.equal(eng.stateView().status, 'halted', '开启 apyUSD 后汇率回撤照旧停机');
+    assert.match(eng.stateView().haltReason ?? '', /回撤/);
+
+    // 开启 apyUSD 且无回撤：apyToVault 深度折价照旧冻买
+    await eng.resetVaultRatePeak(1.40);
+    confirmedPeak = 1.40;
+    await eng.start({ requestId: 'guards-restart', mode: 'observe', expectedRevision: 3 }, 's1');
+    now += 5_000;
+    await eng.tick();
+    assert.equal(eng.stateView().status, 'running');
+    assert.match(eng.stateView().blockReason ?? '', /深度折价/, '开启 apyUSD 后 apyToVault 照旧冻买');
+
+    // 关闭 apyUSD：增发 +28.57% 仍停机
+    await eng.saveConfig({ requestId: 'guards-cfg-apy-off', expectedRevision: 3, config: { ...DEFAULT_APYX_EXEC_CONFIG, ...legacyDrops } }, 's1');
+    curSupply = 90_000_000;
+    now += 5_000;
+    await eng.tick();
+    assert.equal(eng.stateView().status, 'halted', '未开启 apyUSD 时增发停机仍须生效');
+    assert.match(eng.stateView().haltReason ?? '', /异常增发/);
+
+    // 重启：旧急跌三键原样加载，冷却字段恒为空
+    eng.close();
+    eng = openEng();
+    const view = eng.stateView();
+    assert.equal(view.configRevision, 4);
+    assert.equal(view.config.strcDrop1mPct, 2.5);
+    assert.equal(view.config.strcDrop5mPct, 5);
+    assert.equal(view.config.strcCooldownSec, 180);
+    assert.equal(view.cooldownUntil, null);
+    assert.equal(view.cooldownReason, null);
   } finally {
     await eng.drain();
     rmSync(dir, { recursive: true, force: true });
@@ -3311,7 +3430,14 @@ test('v0.206.0 独立复审修复 [P1 #3]：CoW 净值峰值仅采信 feed 确�
     confirmedPeak = 1.48;
     now += 5_000;
     await eng.tick();
-    assert.equal(eng.stateView().status, 'halted', '真实回撤相对已确认峰值仍须精准熔断');
+    assert.equal(eng.stateView().status, 'running', '未开启 apyUSD 时汇率回撤不拦截');
+    await eng.saveConfig({
+      requestId: 'p1-3-apy-on', expectedRevision: 1,
+      config: { ...DEFAULT_APYX_EXEC_CONFIG, apyUsdEnabled: true },
+    }, 's1');
+    now += 5_000;
+    await eng.tick();
+    assert.equal(eng.stateView().status, 'halted', '开启 apyUSD 后真实回撤相对已确认峰值仍须精准熔断');
     assert.match(eng.stateView().haltReason ?? '', /回撤/);
 
     // 3) resetVaultRatePeak(overridePeak) 全分支核验：null、合法值 1.05、超界 150、无参新鲜/陈旧/无确认峰值

@@ -55,6 +55,7 @@ import {
   apyxAlertKindLabel,
 } from '../web/src/apyx-alerts-form.ts';
 import {
+  APYX_EXEC_ADVANCED_DRAFT_FIELDS,
   buildOwnerCalldataRequest,
   buildQuickApproveRequest,
   buildQuickDepositRequest,
@@ -387,6 +388,40 @@ test('Apyx 四页签路由解析与前后端配置表单校验一致性', () => 
   }
   assert.equal(validateConfigDraft({ ...draft, minEthGas: '-0.001' }).ok, false);
   assert.equal(validateConfigDraft({ ...draft, minEthGas: '1.01' }).ok, false);
+});
+
+test('CoW 参数草稿：页面不显示的 STRC 急跌三键原样带回，高级区字段校验失败时标出字段', () => {
+  // 旧版本保存的非默认急跌值：保存其他参数时必须原样提交，不能被页面改写成默认值
+  const legacy = validateApyxExecConfig({ ...DEFAULT_APYX_EXEC_CONFIG, strcDrop1mPct: 2.5, strcDrop5mPct: 5, strcCooldownSec: 180 });
+  const draft = configToDraft(legacy);
+  const edited = validateConfigDraft({ ...draft, maxTotalUsdc: '4000' });
+  assert.equal(edited.ok, true);
+  if (edited.ok) {
+    assert.equal(edited.config.maxTotalUsdc, 4000);
+    assert.equal(edited.config.strcDrop1mPct, 2.5);
+    assert.equal(edited.config.strcDrop5mPct, 5);
+    assert.equal(edited.config.strcCooldownSec, 180);
+    assert.deepEqual(validateApyxExecConfig(edited.config), { ...legacy, maxTotalUsdc: 4000 });
+  }
+
+  const ttl = validateConfigDraft({ ...draft, orderTtlSec: '90' });
+  assert.equal(ttl.ok, false);
+  if (!ttl.ok) {
+    assert.equal(ttl.field, 'orderTtlSec');
+    assert.ok(APYX_EXEC_ADVANCED_DRAFT_FIELDS.has(ttl.field!));
+  }
+  const slip = validateConfigDraft({ ...draft, hedgeSlip1Bps: '100', hedgeSlip2Bps: '60' });
+  assert.ok(!slip.ok && slip.field === 'hedgeSlip2Bps' && APYX_EXEC_ADVANCED_DRAFT_FIELDS.has(slip.field));
+  const dust = validateConfigDraft({ ...draft, maxUnhedgedDustUsd: '0' });
+  assert.ok(!dust.ok && dust.field === 'maxUnhedgedDustUsd' && APYX_EXEC_ADVANCED_DRAFT_FIELDS.has(dust.field));
+  // 主区字段报错不应展开高级区
+  const hedge = validateConfigDraft({ ...draft, hedgeRatio: '0.4' });
+  assert.ok(!hedge.ok && hedge.field === 'hedgeRatio' && !APYX_EXEC_ADVANCED_DRAFT_FIELDS.has(hedge.field));
+  const tiers = validateConfigDraft({ ...draft, tiers: [{ discountPct: '7.9', amountUsdc: '500', enabled: true }] });
+  assert.ok(!tiers.ok && tiers.field === 'tiers' && !APYX_EXEC_ADVANCED_DRAFT_FIELDS.has(tiers.field));
+  for (const key of ['strcDrop1mPct', 'strcDrop5mPct', 'strcCooldownSec'] as const) {
+    assert.equal(APYX_EXEC_ADVANCED_DRAFT_FIELDS.has(key), false, `${key} 不在任何可见区域`);
+  }
 });
 
 test('Vault 前端表单：Setup 校验、profile.json 安全解析、静态 GuardConfig 往返与 Calldata 前后端对齐', () => {
@@ -830,6 +865,7 @@ test('Vault liveStartBlocker、6 元组 VaultBinding 身份固定与 liveStartCo
   assert.match(confirm, /代理 Operator：0x19e7e376/);
   assert.match(confirm, /Binance #bn-1/);
   assert.match(confirm, /链上护栏摘要：静态买价≤\$0\.82/);
+  assert.doesNotMatch(confirm, /STRC 1m\/5m/, 'STRC 急跌熔断已取消，确认文案不再列出');
 
   // 阻断条件逐项验证
   assert.match(liveStartBlocker({ ...okView, wallet: { ...okView.wallet, vault: { ...okView.wallet.vault!, paused: true } } }, null) ?? '', /锁定/);

@@ -349,7 +349,9 @@ export interface ApyxExecStateView {
   bootRecovered: boolean;
   bootRecoveryError: string | null;
   haltReason: string | null;
+  /** STRC 急跌冷却已取消，恒为 null；保留字段供旧页面与只读接口读取。 */
   cooldownUntil: number | null;
+  /** 恒为 null，见 cooldownUntil。 */
   cooldownReason: string | null;
   blockReason: string | null;
   config: ApyxExecConfig;
@@ -796,8 +798,6 @@ export class ApyxExecEngine {
   private controlEpoch = 0;
 
   private haltReason: string | null = null;
-  private cooldownUntil: number | null = null;
-  private cooldownReason: string | null = null;
   private blockReason: string | null = null;
 
   private bootRecovered = false;
@@ -857,7 +857,7 @@ export class ApyxExecEngine {
   } | null = null;
   private autoResumeView: ApyxAutoResumeView = idleAutoResumeView();
 
-  // L205 缓存与 STRC 价格急跌跟踪
+  // L205 缓存与 STRC 短窗跌幅（仅供状态视图展示）
   private l205BlockedReason: string | null = null;
   private lastL205CheckAt = 0;
   private lastL205HedgeVersion = -1;
@@ -1749,8 +1749,6 @@ export class ApyxExecEngine {
         this.sessionId = `apx-s-${this.now()}-${this.sessionSeq}`;
         this.controlEpoch++;
         this.haltReason = null;
-        this.cooldownUntil = null;
-        this.cooldownReason = null;
         this.blockReason = null;
         this.consecutiveCowErrors = 0;
         this.cowApiFrozenUntil = 0;
@@ -4087,8 +4085,6 @@ export class ApyxExecEngine {
         this.sessionId = `apx-s-${this.now()}-${this.sessionSeq}`;
         this.controlEpoch++;
         this.haltReason = null;
-        this.cooldownUntil = null;
-        this.cooldownReason = null;
         this.blockReason = null;
         this.consecutiveCowErrors = 0;
         this.cowApiFrozenUntil = 0;
@@ -5513,7 +5509,8 @@ export class ApyxExecEngine {
     }
 
     // 1.5) P0-5 + P1 #6：协议基本面防接飞刀检查（apyVaultRate 净值回撤、apxTotalSupply 异常增发、apyUSD/金库折价失锚）
-    // 过期（>=24h）或缺失的供应量基线先在检查前刷新（优先采信未超期滚动快照基线，否则重置为当前供应量），避免长停机自然增长后复启死锁
+    // 过期（>=24h）或缺失的供应量基线先在检查前刷新（优先采信未超期滚动快照基线，否则重置为当前供应量），避免长停机自然增长后复启死锁。
+    // 净值回撤与 apyToVault 两条只在开启 apyUSD 交易时拦截；未开启时峰值与供应量基线照常推进，开启当拍即按连续维护的基线判定。
     const curVaultRate = snap.protocol.apyVaultRate;
     const snapPeakRate = validSaneVaultRate(snap.protocol.apyVaultRatePeak);
     const localPeakRate = validSaneVaultRate(this.peakApyVaultRate);
@@ -5555,6 +5552,7 @@ export class ApyxExecEngine {
       apxTotalSupply: curSupply,
       baselineApxTotalSupply: effectiveSupplyBase,
       apyToVault: snap.ratios.apyToVault,
+      apyUsdGuards: cfg.apyUsdEnabled === true,
     });
     if (fundamentals.haltReason) {
       await this.triggerHalt(fundamentals.haltReason);
@@ -5618,28 +5616,7 @@ export class ApyxExecEngine {
       }
     }
 
-    // 4) 检查 STRC 1m / 5m 急跌（触发买单全撤 + 冷却）
-    const { drop1mPct, drop5mPct } = this.computeStrcDrops();
-    if (drop1mPct !== null && drop1mPct >= cfg.strcDrop1mPct) {
-      this.cooldownUntil = t + cfg.strcCooldownSec * 1000;
-      this.cooldownReason = `STRC 1分钟急跌 ${drop1mPct.toFixed(2)}%（>= ${cfg.strcDrop1mPct}%），已撤买单并冷却 ${cfg.strcCooldownSec}s`;
-      this.blockReason = this.cooldownReason;
-      this.onAlert?.('apyx-fault', `【Apyx 急跌熔断撤单】${this.cooldownReason}`);
-      return true;
-    }
-    if (drop5mPct !== null && drop5mPct >= cfg.strcDrop5mPct) {
-      this.cooldownUntil = t + cfg.strcCooldownSec * 1000;
-      this.cooldownReason = `STRC 5分钟急跌 ${drop5mPct.toFixed(2)}%（>= ${cfg.strcDrop5mPct}%），已撤买单并冷却 ${cfg.strcCooldownSec}s`;
-      this.blockReason = this.cooldownReason;
-      this.onAlert?.('apyx-fault', `【Apyx 急跌熔断撤单】${this.cooldownReason}`);
-      return true;
-    }
-    if (this.cooldownUntil !== null && t < this.cooldownUntil) {
-      this.blockReason = this.cooldownReason ?? '急跌冷却中';
-      return true;
-    }
-    this.cooldownUntil = null;
-    this.cooldownReason = null;
+    // 4) STRC 下跌不再整体撤单冷却：由定价锚 min(cappedCr, liveEstimatedCr) 下移与改价作废阈值逐单处理
 
     // 5) 检查主网 RPC 与 STRC 行情新鲜度
     const rpcAgeMs = snap.sources.rpc.at !== null ? t - snap.sources.rpc.at : Infinity;
@@ -9182,8 +9159,9 @@ export class ApyxExecEngine {
       bootRecovered: this.bootRecovered,
       bootRecoveryError: this.bootRecoveryError,
       haltReason: this.haltReason,
-      cooldownUntil: this.cooldownUntil,
-      cooldownReason: this.cooldownReason,
+      // STRC 急跌冷却已取消，字段保留供页面与只读接口兼容，恒为 null
+      cooldownUntil: null,
+      cooldownReason: null,
       blockReason: this.blockReason,
       config: cfg,
       configRevision: this.configState.revision,

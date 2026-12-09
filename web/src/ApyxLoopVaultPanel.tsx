@@ -72,6 +72,7 @@ import {
   findFlashLoopMarketById,
   FLASH_LOOP_CONTRACTS,
   FLASH_LOOP_OWNER_ACTIONS,
+  flashLoopConfigMaxTargetLtvPct,
   flashLoopGuardSummary,
   flashLoopReadyChecklist,
   formatFlashLoopCalldataJson,
@@ -2909,9 +2910,9 @@ function FlashLoopOwnerConsole({
           </div>
         </dl>
 
-        {!effectiveOffline && (state.anchor.vaultMaxLtvClamped || (vs && vs.maxLtvBps < Math.round((state.config.discountLadderEnabled && state.config.discountLadder.length > 0 ? Math.max(state.config.targetSafeLtvPct, ...state.config.discountLadder.map(r => r.targetSafeLtvPct)) : state.config.targetSafeLtvPct) * 100))) ? (
+        {!effectiveOffline && (state.anchor.vaultMaxLtvClamped || (vs && vs.maxLtvBps < Math.round(flashLoopConfigMaxTargetLtvPct(state.config) * 100))) ? (
           <Callout tone="warning">
-            金库链上 <code>maxLtvBps</code>（{formatLtvBps(vs?.maxLtvBps)}）低于策略最高目标 LTV（{(state.config.discountLadderEnabled && state.config.discountLadder.length > 0 ? Math.max(state.config.targetSafeLtvPct, ...state.config.discountLadder.map(r => r.targetSafeLtvPct)) : state.config.targetSafeLtvPct).toFixed(2)}%）。如需放开高档 LTV，请展开下方「高级工具 → setGuardConfig」，点击「按当前净值推荐护栏」并由 Safe 签署。
+            金库链上 <code>maxLtvBps</code>（{formatLtvBps(vs?.maxLtvBps)}）低于策略最高目标 LTV（{flashLoopConfigMaxTargetLtvPct(state.config).toFixed(2)}%）。如需放开高档 LTV，请展开下方「高级工具 → setGuardConfig」，点击「按当前净值推荐护栏」并由 Safe 签署。
           </Callout>
         ) : null}
 
@@ -3729,7 +3730,7 @@ function FlashLoopOwnerConsole({
                     </button>
                   </div>
                 </div>
-                {!effectiveOffline && (state.anchor.vaultMaxLtvClamped || (vs && vs.maxLtvBps < Math.round((state.config.discountLadderEnabled && state.config.discountLadder.length > 0 ? Math.max(state.config.targetSafeLtvPct, ...state.config.discountLadder.map(r => r.targetSafeLtvPct)) : state.config.targetSafeLtvPct) * 100))) ? (
+                {!effectiveOffline && (state.anchor.vaultMaxLtvClamped || (vs && vs.maxLtvBps < Math.round(flashLoopConfigMaxTargetLtvPct(state.config) * 100))) ? (
                   <Callout tone="warning">
                     当前策略最高目标 LTV 超过金库 <code>maxLtvBps</code>（{formatLtvBps(vs?.maxLtvBps)}），点击上方「按当前净值推荐护栏」将同步推高 <code>maxLtvBps</code>（保持关闭紧急低卖价保护时仍严守 <code>emergencyLtvBps = 0</code>）。
                   </Callout>

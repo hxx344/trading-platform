@@ -693,9 +693,9 @@ export interface FlashLoopDiscountLadderRungDraft {
 }
 
 export interface FlashLoopConfigDraft {
+  /** 页面不再提供开关，按已保存值原样提交（引擎不读取）。 */
   enabled: boolean;
-  minDiscountPct: string;
-  discountLadderEnabled: boolean;
+  /** 折价阶梯是唯一的入场配置，至少 1 档；基础三项在提交时由首档生成兼容镜像。 */
   discountLadder: FlashLoopDiscountLadderRungDraft[];
   maxDiscountPct: string;
   crDropStepPct: string;
@@ -703,11 +703,11 @@ export interface FlashLoopConfigDraft {
   targetExitCrRatioPct: string;
   equityPerTradeUsdc: string;
   maxTotalDebtUsdc: string;
-  targetSafeLtvPct: string;
-  offHoursMaxSafeLtvPct: string;
   emergencyDeLoopLtvPct: string;
+  /** 引擎不再读取，页面不提供输入框，按已保存值原样提交。 */
   minMorphoAvailableUsdc: string;
   morphoLiquidityBufferPct: string;
+  /** 引擎不再读取，页面不提供输入框，按已保存值原样提交。 */
   maxMorphoBorrowApyPct: string;
   marketKey: FlashLoopMarketKey;
   routerPreference: FlashLoopRouterPreference;
@@ -730,6 +730,61 @@ export interface FlashLoopConfigDraft {
   maxConsecutiveReverts: string;
 }
 
+/**
+ * 与后端归一化一致：阶梯开启且非空时直接用阶梯；旧形态（阶梯关闭或为空）按基础三项合成一档、累计负债上限 100%。
+ */
+export function flashLoopConfigLadder(
+  cfg: Pick<FlashLoopConfig, 'discountLadderEnabled' | 'discountLadder' | 'minDiscountPct' | 'targetSafeLtvPct' | 'offHoursMaxSafeLtvPct'>,
+): FlashLoopDiscountLadderRung[] {
+  if (cfg.discountLadderEnabled === true && Array.isArray(cfg.discountLadder) && cfg.discountLadder.length > 0) {
+    return cfg.discountLadder.map(r => ({ ...r }));
+  }
+  const targetSafeLtvPct = cfg.targetSafeLtvPct;
+  const offHoursMaxSafeLtvPct = typeof cfg.offHoursMaxSafeLtvPct === 'number'
+    ? cfg.offHoursMaxSafeLtvPct
+    : Math.min(DEFAULT_FLASH_LOOP_CONFIG.offHoursMaxSafeLtvPct, targetSafeLtvPct);
+  return [{ minDiscountPct: cfg.minDiscountPct, maxDebtSharePct: 100, targetSafeLtvPct, offHoursMaxSafeLtvPct }];
+}
+
+export function flashLoopConfigMaxTargetLtvPct(
+  cfg: Pick<FlashLoopConfig, 'discountLadderEnabled' | 'discountLadder' | 'minDiscountPct' | 'targetSafeLtvPct' | 'offHoursMaxSafeLtvPct'>,
+): number {
+  return Math.max(...flashLoopConfigLadder(cfg).map(r => r.targetSafeLtvPct));
+}
+
+/**
+ * 「高级参数」区字段的校验错误：主区字段替换为当前市场默认值后再校验，
+ * 只有高级区字段本身不合法时才返回错误，供页面自动展开高级区。
+ */
+export function flashLoopAdvancedDraftError(draft: FlashLoopConfigDraft): string | null {
+  const marketKey: FlashLoopMarketKey = draft.marketKey === 'apyusd-apxusd' ? 'apyusd-apxusd' : 'apyusd-usdc';
+  const base = flashLoopConfigToDraft(getDefaultFlashLoopConfigForMarket(marketKey));
+  const probe: FlashLoopConfigDraft = {
+    ...base,
+    crDropStepPct: draft.crDropStepPct,
+    minCappedCr: draft.minCappedCr,
+    morphoLiquidityBufferPct: draft.morphoLiquidityBufferPct,
+    maxStrcDropPct: draft.maxStrcDropPct,
+    cooldownSec: draft.cooldownSec,
+    maxConsecutiveReverts: draft.maxConsecutiveReverts,
+    hedgeMaxSpreadBps: draft.hedgeMaxSpreadBps,
+    routerPreference: draft.routerPreference,
+    maxSlippageBps: draft.maxSlippageBps,
+    submitMode: draft.submitMode,
+    maxGasGwei: draft.maxGasGwei,
+    priorityFeeGwei: draft.priorityFeeGwei,
+    dynamicPriorityFee: draft.dynamicPriorityFee,
+    maxBribeEth: draft.maxBribeEth,
+    minEthGas: draft.minEthGas,
+    blockDeadlineOffset: draft.blockDeadlineOffset,
+    builderEndpointsText: draft.builderEndpointsText,
+    rpcUrlsText: draft.rpcUrlsText,
+    mevShareEnabled: draft.mevShareEnabled,
+  };
+  const checked = validateFlashLoopConfigDraft(probe);
+  return checked.ok ? null : checked.error;
+}
+
 export function flashLoopConfigToDraft(cfg: FlashLoopConfig): FlashLoopConfigDraft {
   const routerPref: FlashLoopRouterPreference =
     cfg.routerPreference === 'paraswap'
@@ -741,22 +796,13 @@ export function flashLoopConfigToDraft(cfg: FlashLoopConfig): FlashLoopConfigDra
   const marketKey: FlashLoopMarketKey = cfg.marketKey === 'apyusd-apxusd' ? 'apyusd-apxusd' : 'apyusd-usdc';
   return {
     enabled: cfg.enabled,
-    minDiscountPct: String(cfg.minDiscountPct),
-    discountLadderEnabled: Boolean(cfg.discountLadderEnabled),
-    discountLadder: (cfg.discountLadder ?? []).map(r => ({
-      minDiscountPct: String(r.minDiscountPct),
-      maxDebtSharePct: String(r.maxDebtSharePct),
-      targetSafeLtvPct: String(r.targetSafeLtvPct),
-      offHoursMaxSafeLtvPct: String(r.offHoursMaxSafeLtvPct),
-    })),
+    discountLadder: ladderRungsToDraft(flashLoopConfigLadder(cfg)),
     maxDiscountPct: String(cfg.maxDiscountPct ?? DEFAULT_FLASH_LOOP_CONFIG.maxDiscountPct),
     crDropStepPct: String(cfg.crDropStepPct ?? DEFAULT_FLASH_LOOP_CONFIG.crDropStepPct),
     minCappedCr: String(cfg.minCappedCr ?? DEFAULT_FLASH_LOOP_CONFIG.minCappedCr),
     targetExitCrRatioPct: String(cfg.targetExitCrRatioPct),
     equityPerTradeUsdc: String(cfg.equityPerTradeUsdc),
     maxTotalDebtUsdc: String(cfg.maxTotalDebtUsdc),
-    targetSafeLtvPct: String(cfg.targetSafeLtvPct),
-    offHoursMaxSafeLtvPct: String(cfg.offHoursMaxSafeLtvPct ?? DEFAULT_FLASH_LOOP_CONFIG.offHoursMaxSafeLtvPct),
     emergencyDeLoopLtvPct: String(cfg.emergencyDeLoopLtvPct),
     minMorphoAvailableUsdc: String(cfg.minMorphoAvailableUsdc),
     morphoLiquidityBufferPct: String(cfg.morphoLiquidityBufferPct),
@@ -812,19 +858,38 @@ function ladderRungsToDraft(rungs: readonly FlashLoopDiscountLadderRung[]): Flas
   }));
 }
 
-function ladderRungsMatchPreset(
+function ladderRungsMatch(
   draftRungs: readonly FlashLoopDiscountLadderRungDraft[],
-  marketKey: FlashLoopMarketKey,
+  rungs: readonly FlashLoopDiscountLadderRung[],
 ): boolean {
-  const preset = FLASH_LOOP_DISCOUNT_LADDER_PRESETS[marketKey];
-  if (draftRungs.length !== preset.length) return false;
-  return preset.every((p, idx) => {
+  if (draftRungs.length !== rungs.length) return false;
+  return rungs.every((p, idx) => {
     const r = draftRungs[idx]!;
     return Math.abs(Number(r.minDiscountPct.trim()) - p.minDiscountPct) < 1e-6
       && Math.abs(Number(r.maxDebtSharePct.trim()) - p.maxDebtSharePct) < 1e-6
       && Math.abs(Number(r.targetSafeLtvPct.trim()) - p.targetSafeLtvPct) < 1e-6
       && Math.abs(Number(r.offHoursMaxSafeLtvPct.trim()) - p.offHoursMaxSafeLtvPct) < 1e-6;
   });
+}
+
+/** 市场的推荐阶梯：默认单档与多档预设；用户没自定义阶梯时切换市场随之同步。 */
+function marketLadderTemplates(marketKey: FlashLoopMarketKey): readonly (readonly FlashLoopDiscountLadderRung[])[] {
+  return [getDefaultFlashLoopConfigForMarket(marketKey).discountLadder, FLASH_LOOP_DISCOUNT_LADDER_PRESETS[marketKey]];
+}
+
+function syncLadderToMarket(
+  draftRungs: FlashLoopDiscountLadderRungDraft[],
+  fromMarkets: readonly FlashLoopMarketKey[],
+  toMarket: FlashLoopMarketKey,
+): FlashLoopDiscountLadderRungDraft[] {
+  const target = marketLadderTemplates(toMarket);
+  for (const from of fromMarkets) {
+    const source = marketLadderTemplates(from);
+    for (let i = 0; i < source.length; i++) {
+      if (ladderRungsMatch(draftRungs, source[i]!)) return ladderRungsToDraft(target[i]!);
+    }
+  }
+  return draftRungs;
 }
 
 export function applyFlashLoopDiscountLadderPresetToDraft(
@@ -834,11 +899,9 @@ export function applyFlashLoopDiscountLadderPresetToDraft(
   const preset = FLASH_LOOP_DISCOUNT_LADDER_PRESETS[marketKey] ?? FLASH_LOOP_DISCOUNT_LADDER_PRESETS['apyusd-usdc'];
   return {
     ...draft,
-    discountLadderEnabled: true,
     discountLadder: ladderRungsToDraft(preset),
   };
 }
-
 export function createNextLadderRungDraft(draft: FlashLoopConfigDraft): FlashLoopDiscountLadderRungDraft {
   const marketKey: FlashLoopMarketKey = draft.marketKey === 'apyusd-apxusd' ? 'apyusd-apxusd' : 'apyusd-usdc';
   if (draft.discountLadder.length === 0) {
@@ -882,10 +945,7 @@ export function applyFlashLoopMarketSwitchToDraft(
   return {
     ...draft,
     marketKey: nextMarket,
-    minDiscountPct: sameNum(draft.minDiscountPct, prevPreset.minDiscountPct) ? String(nextPreset.minDiscountPct) : draft.minDiscountPct,
-    discountLadder: ladderRungsMatchPreset(draft.discountLadder, prevMarket)
-      ? ladderRungsToDraft(FLASH_LOOP_DISCOUNT_LADDER_PRESETS[nextMarket])
-      : draft.discountLadder,
+    discountLadder: syncLadderToMarket(draft.discountLadder, [prevMarket], nextMarket),
     targetExitCrRatioPct: sameNum(draft.targetExitCrRatioPct, prevPreset.targetExitCrRatioPct) ? String(nextPreset.targetExitCrRatioPct) : draft.targetExitCrRatioPct,
     enableBinanceHedge: draft.enableBinanceHedge === prevPreset.enableBinanceHedge ? nextPreset.enableBinanceHedge : draft.enableBinanceHedge,
   };
@@ -900,15 +960,11 @@ export function applyFlashLoopMarketPresetToDraft(
   return {
     ...draft,
     marketKey,
-    minDiscountPct: String(preset.minDiscountPct),
-    discountLadder: ladderRungsMatchPreset(draft.discountLadder, otherMarket)
-      ? ladderRungsToDraft(FLASH_LOOP_DISCOUNT_LADDER_PRESETS[marketKey])
-      : draft.discountLadder,
+    discountLadder: syncLadderToMarket(draft.discountLadder, [otherMarket], marketKey),
     targetExitCrRatioPct: String(preset.targetExitCrRatioPct),
     enableBinanceHedge: preset.enableBinanceHedge,
   };
 }
-
 export function validateFlashLoopConfigDraft(
   draft: FlashLoopConfigDraft,
 ): { ok: true; config: FlashLoopConfig } | { ok: false; error: string } {
@@ -916,65 +972,12 @@ export function validateFlashLoopConfigDraft(
   const marketKey: FlashLoopMarketKey = draft.marketKey === 'apyusd-apxusd' ? 'apyusd-apxusd' : 'apyusd-usdc';
   const minDiscountMin = getFlashLoopMinDiscountMin(marketKey);
 
-  const minDiscount = parseFiniteNum(draft.minDiscountPct, minDiscountMin, B.minDiscountPct.max, '最低折价触发线(%)');
-  if (!minDiscount.ok) return minDiscount;
-  const minDiscountPct = roundScale(minDiscount.value, 100);
-
-  const maxDiscount = parseFiniteNum(draft.maxDiscountPct, B.maxDiscountPct.min, B.maxDiscountPct.max, '防接飞刀最高折价上限(%)');
-  if (!maxDiscount.ok) return maxDiscount;
-  const maxDiscountPct = roundScale(maxDiscount.value, 100);
-  if (maxDiscountPct <= minDiscountPct) {
-    return {
-      ok: false,
-      error: `防接飞刀最高折价上限（${maxDiscountPct}%）须严格高于最低折价触发线（${minDiscountPct}%）`,
-    };
-  }
-
-  const crDropStep = parseFiniteNum(draft.crDropStepPct, B.crDropStepPct.min, B.crDropStepPct.max, 'CR 单次骤降熔断步长(%)');
-  if (!crDropStep.ok) return crDropStep;
-  const crDropStepPct = roundScale(crDropStep.value, 100);
-
-  const minCappedCrParsed = parseFiniteNum(draft.minCappedCr, B.minCappedCr.min, B.minCappedCr.max, '最低允许链上 Capped CR');
-  if (!minCappedCrParsed.ok) return minCappedCrParsed;
-  const minCappedCr = roundScale(minCappedCrParsed.value, 10_000);
-
-  const targetExit = parseFiniteNum(draft.targetExitCrRatioPct, B.targetExitCrRatioPct.min, B.targetExitCrRatioPct.max, '回归退出目标比率(%)');
-  if (!targetExit.ok) return targetExit;
-  const targetExitCrRatioPct = roundScale(targetExit.value, 100);
-
-  const entryMaxCrRatioPct = roundScale(100 - minDiscountPct, 100);
-  if (targetExitCrRatioPct <= entryMaxCrRatioPct) {
-    return {
-      ok: false,
-      error: `回归退出比率（${targetExitCrRatioPct}%）须严格高于最高开仓比率（${entryMaxCrRatioPct}%）`,
-    };
-  }
-
-  const equity = parseFiniteNum(draft.equityPerTradeUsdc, B.equityPerTradeUsdc.min, B.equityPerTradeUsdc.max, '单笔自有本金(USDC)');
-  if (!equity.ok) return equity;
-  const maxTotalDebt = parseFiniteNum(draft.maxTotalDebtUsdc, B.maxTotalDebtUsdc.min, B.maxTotalDebtUsdc.max, '最大总负债上限(USDC)');
-  if (!maxTotalDebt.ok) return maxTotalDebt;
-
-  const targetSafeLtv = parseFiniteNum(draft.targetSafeLtvPct, B.targetSafeLtvPct.min, B.targetSafeLtvPct.max, '真实锚安全目标 LTV(%)');
-  if (!targetSafeLtv.ok) return targetSafeLtv;
-  const targetSafeLtvPct = roundScale(targetSafeLtv.value, 100);
-
-  const offHoursLtv = parseFiniteNum(draft.offHoursMaxSafeLtvPct, B.offHoursMaxSafeLtvPct.min, B.offHoursMaxSafeLtvPct.max, '休市期最大安全 LTV(%)');
-  if (!offHoursLtv.ok) return offHoursLtv;
-  const offHoursMaxSafeLtvPct = roundScale(offHoursLtv.value, 100);
-  if (offHoursMaxSafeLtvPct > targetSafeLtvPct) {
-    return {
-      ok: false,
-      error: `休市期最大安全 LTV（${offHoursMaxSafeLtvPct}%）不能高于常态目标安全 LTV（${targetSafeLtvPct}%）`,
-    };
-  }
-
   const rawRungs = Array.isArray(draft.discountLadder) ? draft.discountLadder : [];
+  if (rawRungs.length === 0) {
+    return { ok: false, error: `折价阶梯至少须配置 1 个档位（最多 ${B.discountLadderMaxCount} 档）` };
+  }
   if (rawRungs.length > B.discountLadderMaxCount) {
     return { ok: false, error: `动态折价阶梯最多配置 ${B.discountLadderMaxCount} 个档位` };
-  }
-  if (draft.discountLadderEnabled && rawRungs.length === 0) {
-    return { ok: false, error: `启用动态折价阶梯入场时至少须配置 1 个档位（最多 ${B.discountLadderMaxCount} 档）` };
   }
   const discountLadder: FlashLoopDiscountLadderRung[] = [];
   for (let i = 0; i < rawRungs.length; i++) {
@@ -1023,26 +1026,44 @@ export function validateFlashLoopConfigDraft(
       offHoursMaxSafeLtvPct: rOffHoursMaxSafeLtvPct,
     });
   }
-  if (discountLadder.length > 0) {
-    const highestRung = discountLadder[discountLadder.length - 1]!;
-    if (highestRung.minDiscountPct >= maxDiscountPct) {
-      return {
-        ok: false,
-        error: `最高阶梯折价（${highestRung.minDiscountPct}%）须严格低于防接飞刀上限 maxDiscountPct（${maxDiscountPct}%）`,
-      };
-    }
-    const firstRungEntryMaxCr = roundScale(100 - discountLadder[0]!.minDiscountPct, 100);
-    if (targetExitCrRatioPct <= firstRungEntryMaxCr) {
-      return {
-        ok: false,
-        error: `回归退出比率（${targetExitCrRatioPct}%）须严格高于首档最高开仓比率（${firstRungEntryMaxCr}%）`,
-      };
-    }
+  const firstRung = discountLadder[0]!;
+  const highestRung = discountLadder[discountLadder.length - 1]!;
+
+  const maxDiscount = parseFiniteNum(draft.maxDiscountPct, B.maxDiscountPct.min, B.maxDiscountPct.max, '防接飞刀最高折价上限(%)');
+  if (!maxDiscount.ok) return maxDiscount;
+  const maxDiscountPct = roundScale(maxDiscount.value, 100);
+  if (highestRung.minDiscountPct >= maxDiscountPct) {
+    return {
+      ok: false,
+      error: `最高阶梯折价（${highestRung.minDiscountPct}%）须严格低于防接飞刀上限 maxDiscountPct（${maxDiscountPct}%）`,
+    };
   }
 
-  const maxTargetLtvForEmergency = draft.discountLadderEnabled && discountLadder.length > 0
-    ? Math.max(targetSafeLtvPct, ...discountLadder.map(r => r.targetSafeLtvPct))
-    : targetSafeLtvPct;
+  const crDropStep = parseFiniteNum(draft.crDropStepPct, B.crDropStepPct.min, B.crDropStepPct.max, 'CR 单次骤降熔断步长(%)');
+  if (!crDropStep.ok) return crDropStep;
+  const crDropStepPct = roundScale(crDropStep.value, 100);
+
+  const minCappedCrParsed = parseFiniteNum(draft.minCappedCr, B.minCappedCr.min, B.minCappedCr.max, '最低允许链上 Capped CR');
+  if (!minCappedCrParsed.ok) return minCappedCrParsed;
+  const minCappedCr = roundScale(minCappedCrParsed.value, 10_000);
+
+  const targetExit = parseFiniteNum(draft.targetExitCrRatioPct, B.targetExitCrRatioPct.min, B.targetExitCrRatioPct.max, '回归退出目标比率(%)');
+  if (!targetExit.ok) return targetExit;
+  const targetExitCrRatioPct = roundScale(targetExit.value, 100);
+  const firstRungEntryMaxCr = roundScale(100 - firstRung.minDiscountPct, 100);
+  if (targetExitCrRatioPct <= firstRungEntryMaxCr) {
+    return {
+      ok: false,
+      error: `回归退出比率（${targetExitCrRatioPct}%）须严格高于首档最高开仓比率（${firstRungEntryMaxCr}%）`,
+    };
+  }
+
+  const equity = parseFiniteNum(draft.equityPerTradeUsdc, B.equityPerTradeUsdc.min, B.equityPerTradeUsdc.max, '单笔自有本金(USDC)');
+  if (!equity.ok) return equity;
+  const maxTotalDebt = parseFiniteNum(draft.maxTotalDebtUsdc, B.maxTotalDebtUsdc.min, B.maxTotalDebtUsdc.max, '最大总负债上限(USDC)');
+  if (!maxTotalDebt.ok) return maxTotalDebt;
+
+  const maxTargetLtvForEmergency = Math.max(...discountLadder.map(r => r.targetSafeLtvPct));
   const minEmergencyLtv = roundScale(maxTargetLtvForEmergency + B.emergencyDeLoopLtvPct.minSpreadAboveTargetPct, 100);
   const emergencyDeLoop = parseFiniteNum(
     draft.emergencyDeLoopLtvPct,
@@ -1191,7 +1212,7 @@ export function validateFlashLoopConfigDraft(
   if (!hedgeSpread.ok) return hedgeSpread;
   const maxStrcDrop = parseFiniteNum(draft.maxStrcDropPct, B.maxStrcDropPct.min, B.maxStrcDropPct.max, 'STRC 急跌熔断阈值(%)');
   if (!maxStrcDrop.ok) return maxStrcDrop;
-  const cooldown = parseFiniteNum(draft.cooldownSec, B.cooldownSec.min, B.cooldownSec.max, '执行冷却秒数', true);
+  const cooldown = parseFiniteNum(draft.cooldownSec, B.cooldownSec.min, B.cooldownSec.max, 'STRC 急跌后暂停开仓(秒)', true);
   if (!cooldown.ok) return cooldown;
   const maxReverts = parseFiniteNum(
     draft.maxConsecutiveReverts,
@@ -1206,8 +1227,8 @@ export function validateFlashLoopConfigDraft(
     ok: true,
     config: {
       enabled: draft.enabled,
-      minDiscountPct,
-      discountLadderEnabled: Boolean(draft.discountLadderEnabled),
+      minDiscountPct: firstRung.minDiscountPct,
+      discountLadderEnabled: true,
       discountLadder,
       maxDiscountPct,
       crDropStepPct,
@@ -1215,8 +1236,8 @@ export function validateFlashLoopConfigDraft(
       targetExitCrRatioPct,
       equityPerTradeUsdc: roundScale(equity.value, 100),
       maxTotalDebtUsdc: roundScale(maxTotalDebt.value, 100),
-      targetSafeLtvPct,
-      offHoursMaxSafeLtvPct,
+      targetSafeLtvPct: firstRung.targetSafeLtvPct,
+      offHoursMaxSafeLtvPct: firstRung.offHoursMaxSafeLtvPct,
       emergencyDeLoopLtvPct: roundScale(emergencyDeLoop.value, 100),
       minMorphoAvailableUsdc: roundScale(minMorphoAvail.value, 100),
       morphoLiquidityBufferPct: roundScale(morphoBuf.value, 100),
@@ -1248,7 +1269,6 @@ export function validateFlashLoopConfigDraft(
 
 export interface FlashLoopLeveragePreviewInput {
   equityUsdc: number;
-  targetSafeLtvPct: number;
   vaultMaxLtvBps: number;
   cappedCr: number | null;
   liveEstimatedCr: number | null;
@@ -1256,17 +1276,15 @@ export interface FlashLoopLeveragePreviewInput {
   oraclePriceUsdc: number | null;
   morphoAvailableUsdc: number | null;
   morphoLiquidityBufferPct: number;
-  minMorphoAvailableUsdc: number;
   currentDebtUsdc?: number;
   maxTotalDebtUsdc?: number;
-  discountLadderEnabled?: boolean;
-  discountLadder?: readonly (FlashLoopDiscountLadderRung | FlashLoopDiscountLadderRungDraft)[];
+  /** 折价阶梯（唯一入场配置）；折价未到首档时按首档预览（与手动开仓一致）。 */
+  discountLadder: readonly (FlashLoopDiscountLadderRung | FlashLoopDiscountLadderRungDraft)[];
   currentDiscountPct?: number | null;
   offHours?: boolean;
   /** 是否存在真实的链上金库 vaultState（未绑定金库时回退 LLTV-400 且不触发合约钳制告警）。 */
   hasOnchainVaultState?: boolean;
 }
-
 export interface FlashLoopLeveragePreview {
   valid: boolean;
   conservativeAnchorCr: number | null;
@@ -1311,7 +1329,6 @@ function parsePreviewLadderRungs(
 export function previewFlashLoopLeverage(input: FlashLoopLeveragePreviewInput): FlashLoopLeveragePreview {
   const {
     equityUsdc,
-    targetSafeLtvPct,
     vaultMaxLtvBps,
     cappedCr,
     liveEstimatedCr,
@@ -1319,10 +1336,8 @@ export function previewFlashLoopLeverage(input: FlashLoopLeveragePreviewInput): 
     oraclePriceUsdc,
     morphoAvailableUsdc,
     morphoLiquidityBufferPct,
-    minMorphoAvailableUsdc,
     currentDebtUsdc = 0,
     maxTotalDebtUsdc = Number.POSITIVE_INFINITY,
-    discountLadderEnabled = false,
     discountLadder,
     currentDiscountPct = null,
     offHours = false,
@@ -1330,9 +1345,8 @@ export function previewFlashLoopLeverage(input: FlashLoopLeveragePreviewInput): 
   } = input;
 
   const parsedRungs = parsePreviewLadderRungs(discountLadder);
-  const ladderActive = discountLadderEnabled && parsedRungs.length > 0;
   let activeLadderRungIndex: number | null = null;
-  if (ladderActive && currentDiscountPct !== null && Number.isFinite(currentDiscountPct)) {
+  if (currentDiscountPct !== null && Number.isFinite(currentDiscountPct)) {
     for (let i = parsedRungs.length - 1; i >= 0; i--) {
       if (currentDiscountPct >= parsedRungs[i]!.minDiscountPct) {
         activeLadderRungIndex = i;
@@ -1340,17 +1354,15 @@ export function previewFlashLoopLeverage(input: FlashLoopLeveragePreviewInput): 
       }
     }
   }
-  const activeRung = activeLadderRungIndex !== null ? parsedRungs[activeLadderRungIndex]! : null;
+  const activeRung = activeLadderRungIndex !== null ? parsedRungs[activeLadderRungIndex]! : (parsedRungs[0] ?? null);
   const effectiveTargetSafeLtvPct = activeRung
     ? (offHours ? Math.min(activeRung.targetSafeLtvPct, activeRung.offHoursMaxSafeLtvPct) : activeRung.targetSafeLtvPct)
-    : targetSafeLtvPct;
-  const activeMaxDebtSharePct = activeRung ? activeRung.maxDebtSharePct : (ladderActive ? null : 100);
+    : Number.NaN;
+  const activeMaxDebtSharePct = activeRung ? activeRung.maxDebtSharePct : null;
   const effectiveMaxTotalDebtUsdc = activeRung && Number.isFinite(maxTotalDebtUsdc)
     ? (maxTotalDebtUsdc * activeRung.maxDebtSharePct) / 100
     : maxTotalDebtUsdc;
-  const maxConfiguredTargetLtvPct = ladderActive
-    ? Math.max(Number.isFinite(targetSafeLtvPct) ? targetSafeLtvPct : 0, ...parsedRungs.map(r => r.targetSafeLtvPct))
-    : (Number.isFinite(targetSafeLtvPct) ? targetSafeLtvPct : 0);
+  const maxConfiguredTargetLtvPct = parsedRungs.length > 0 ? Math.max(...parsedRungs.map(r => r.targetSafeLtvPct)) : 0;
   const safeVaultMaxBps = Number.isFinite(vaultMaxLtvBps) && vaultMaxLtvBps > 0
     ? Math.floor(vaultMaxLtvBps)
     : (MORPHO_APY_USDC_LLTV_BPS - 400);
@@ -1432,18 +1444,12 @@ export function previewFlashLoopLeverage(input: FlashLoopLeveragePreviewInput): 
     cappedBy = 'debt_cap';
   }
   if (morphoAvailableUsdc !== null && Number.isFinite(morphoAvailableUsdc)) {
-    if (morphoAvailableUsdc < minMorphoAvailableUsdc) {
-      estFlashUsdc = 0;
+    const safeCap = Math.max(0, morphoAvailableUsdc) * (Math.min(100, Math.max(1, morphoLiquidityBufferPct)) / 100);
+    if (estFlashUsdc > safeCap) {
+      estFlashUsdc = safeCap;
       cappedBy = 'morpho_liquidity';
-    } else {
-      const safeCap = morphoAvailableUsdc * (Math.min(100, Math.max(1, morphoLiquidityBufferPct)) / 100);
-      if (estFlashUsdc > safeCap) {
-        estFlashUsdc = safeCap;
-        cappedBy = 'morpho_liquidity';
-      }
     }
   }
-
   estFlashUsdc = Math.max(0, Math.floor(estFlashUsdc * 100) / 100);
   const estTotalUsdc = equityUsdc + estFlashUsdc;
   const estLeverage = equityUsdc > 0 ? estTotalUsdc / equityUsdc : 1;
@@ -1457,12 +1463,12 @@ export function previewFlashLoopLeverage(input: FlashLoopLeveragePreviewInput): 
 
   const rungPrefix = activeRung && activeLadderRungIndex !== null
     ? `阶梯第 ${activeLadderRungIndex + 1} 档（≥${activeRung.minDiscountPct}% · 负债上限 ${activeRung.maxDebtSharePct}%）：`
-    : (ladderActive ? `阶梯已启用（共 ${parsedRungs.length} 档，当前折价未达首档 ${parsedRungs[0]!.minDiscountPct}%）：` : '');
+    : (activeRung ? `当前折价未达首档 ${activeRung.minDiscountPct}%，按首档预览（手动开仓口径）：` : '');
 
   let note: string;
   if (cappedBy === 'morpho_liquidity') {
     note = estFlashUsdc <= 0
-      ? 'Morpho 可用 USDC 低于最低准入门槛，当前拒绝开新杠杆仓'
+      ? 'Morpho 缓冲后可借额为零，当前无法开新杠杆仓'
       : '已按 Morpho 可用流动性安全缓冲自动缩量，避免竞态 revert';
   } else if (cappedBy === 'debt_cap') {
     note = activeRung
@@ -1665,7 +1671,7 @@ export function recommendFlashLoopGuardDraft(
   referencePrice: number | null | undefined,
   marketKey: FlashLoopMarketKey = 'apyusd-usdc',
   base?: Partial<FlashLoopGuardDraft>,
-  strategyConfig?: Partial<Pick<FlashLoopConfig, 'targetSafeLtvPct' | 'discountLadderEnabled' | 'discountLadder'>> | null,
+  strategyConfig?: Partial<Pick<FlashLoopConfig, 'discountLadder'>> | null,
 ): FlashLoopGuardDraft {
   const b = FLASH_LOOP_GUARD_UI_BOUNDS;
   const marketSpec = getFlashLoopMarket(marketKey);
@@ -1678,18 +1684,12 @@ export function recommendFlashLoopGuardDraft(
     && emgLtvVal > 0
     && emgLtvVal >= maxLtvVal + b.minEmergencyLtvGapBps;
 
-  const baseTargetLtv = strategyConfig
-    && typeof strategyConfig.targetSafeLtvPct === 'number'
-    && Number.isFinite(strategyConfig.targetSafeLtvPct)
-    ? strategyConfig.targetSafeLtvPct
-    : 0;
-  const ladderTargets = strategyConfig?.discountLadderEnabled && Array.isArray(strategyConfig.discountLadder)
+  const ladderTargets = Array.isArray(strategyConfig?.discountLadder)
     ? strategyConfig.discountLadder
       .map(r => r?.targetSafeLtvPct)
       .filter((v): v is number => typeof v === 'number' && Number.isFinite(v))
     : [];
-  const maxTargetLtvPct = Math.max(baseTargetLtv, ...ladderTargets);
-
+  const maxTargetLtvPct = ladderTargets.length > 0 ? Math.max(...ladderTargets) : 0;
   let recommendedMaxLtvBps = fallbackRaw.maxLtvBps;
   let recommendedEmgLtvBps = fallbackRaw.emergencyLtvBps;
   if (maxTargetLtvPct > 68) {
@@ -2662,14 +2662,15 @@ export function flashLoopReadyChecklist(state: FlashLoopStateView): FlashLoopRea
     ?? getFlashLoopMarket(state.morpho.marketKey ?? state.config.marketKey ?? 'apyusd-usdc');
   const loanDecimals = vs?.loanDecimals ?? activeMarket.loanDecimals;
   const loanSymbol = state.morpho.loanSymbol ?? activeMarket.loanSymbol;
-  const needLoanRaw = BigInt(Math.round(state.config.equityPerTradeUsdc * 1e6)) * (10n ** BigInt(Math.max(0, loanDecimals - 6)));
+  const minEquity = FLASH_LOOP_CONFIG_BOUNDS.equityPerTradeUsdc.min;
+  const minLoanRaw = BigInt(minEquity) * (10n ** BigInt(Math.max(0, loanDecimals)));
   const loanBalRaw = ps ? rawToBigInt(ps.loanBalance) : 0n;
-  const depositOk = Boolean(ps && loanBalRaw >= needLoanRaw);
+  const depositOk = Boolean(ps && loanBalRaw >= minLoanRaw);
   const depositDetail = !ps
     ? `正在读取金库 ${loanSymbol} 余额…`
     : depositOk
-      ? `当前可用 ${formatRawToken(rawToString(ps.loanBalance), loanDecimals, 2)} ${loanSymbol}（满足单笔本金 $${state.config.equityPerTradeUsdc}）`
-      : `当前余额 ${formatRawToken(rawToString(ps.loanBalance), loanDecimals, 2)} ${loanSymbol}，需向金库转入至少 $${state.config.equityPerTradeUsdc} ${loanSymbol}`;
+      ? `当前可用 ${formatRawToken(rawToString(ps.loanBalance), loanDecimals, 2)} ${loanSymbol}（不低于单笔本金下限 ${minEquity} ${loanSymbol}，不足单笔本金时按余额缩量）`
+      : `当前余额 ${formatRawToken(rawToString(ps.loanBalance), loanDecimals, 2)} ${loanSymbol}，需向金库转入至少 ${minEquity} ${loanSymbol}`;
 
   const opEthWei = oc ? rawToBigInt(oc.operatorEthWei) : 0n;
   const minEthWei = BigInt(Math.round(state.config.minEthGas * 1e18));
@@ -2737,10 +2738,11 @@ export function flashLoopLiveStartBlocker(state: FlashLoopStateView, liveError: 
     ?? getFlashLoopMarket(state.morpho.marketKey ?? state.config.marketKey ?? 'apyusd-usdc');
   const loanDecimals = oc.vaultState.loanDecimals ?? activeMarket.loanDecimals;
   const loanSymbol = state.morpho.loanSymbol ?? activeMarket.loanSymbol;
-  const needLoanRaw = BigInt(Math.round(state.config.equityPerTradeUsdc * 1e6)) * (10n ** BigInt(Math.max(0, loanDecimals - 6)));
+  const minEquity = FLASH_LOOP_CONFIG_BOUNDS.equityPerTradeUsdc.min;
+  const minLoanRaw = BigInt(minEquity) * (10n ** BigInt(Math.max(0, loanDecimals)));
   const loanBalRaw = rawToBigInt(oc.positionState.loanBalance);
-  if (loanBalRaw < needLoanRaw) {
-    return `金库 ${loanSymbol} 余额（${formatRawToken(rawToString(oc.positionState.loanBalance), loanDecimals, 2)}）不足单笔自有本金 $${state.config.equityPerTradeUsdc}`;
+  if (loanBalRaw < minLoanRaw) {
+    return `金库 ${loanSymbol} 余额（${formatRawToken(rawToString(oc.positionState.loanBalance), loanDecimals, 2)}）低于单笔自有本金下限 ${minEquity} ${loanSymbol}`;
   }
   const minEthWei = BigInt(Math.round(state.config.minEthGas * 1e18));
   if (rawToBigInt(oc.operatorEthWei) < minEthWei) {
@@ -2750,31 +2752,21 @@ export function flashLoopLiveStartBlocker(state: FlashLoopStateView, liveError: 
     if (!state.binance.configured) return '已开启 Binance STRCUSDT 自动对冲，但尚未配置 Binance 执行账户';
     if (state.binance.externalConflict) return state.binance.externalConflict;
   }
-  if (state.morpho.availableUsdc !== null && state.morpho.availableUsdc < state.config.minMorphoAvailableUsdc) {
-    return `Morpho 可用 USDC（$${Math.round(state.morpho.availableUsdc).toLocaleString()}）低于最低准入门槛 $${state.config.minMorphoAvailableUsdc.toLocaleString()}`;
-  }
-  if (state.morpho.borrowApy !== null && state.morpho.borrowApy * 100 > state.config.maxMorphoBorrowApyPct) {
-    return `Morpho 借款年化（${(state.morpho.borrowApy * 100).toFixed(2)}%）高于策略上限 ${state.config.maxMorphoBorrowApyPct}%`;
-  }
   return null;
 }
 
 export function flashLoopLiveStartConfirmText(state: FlashLoopStateView): string {
   const vs = state.wallet.onchain?.vaultState;
-  const ladderActive = Boolean(state.config.discountLadderEnabled && state.config.discountLadder?.length > 0);
-  const maxTargetLtvPct = ladderActive
-    ? Math.max(state.config.targetSafeLtvPct, ...state.config.discountLadder.map(r => r.targetSafeLtvPct))
-    : state.config.targetSafeLtvPct;
+  const ladder = flashLoopConfigLadder(state.config);
+  const maxTargetLtvPct = Math.max(...ladder.map(r => r.targetSafeLtvPct));
   const vaultClamped = Boolean(
     state.anchor.vaultMaxLtvClamped
     || (vs && vs.maxLtvBps < Math.round(maxTargetLtvPct * 100)),
   );
   const ltvCapText = state.anchor.realAnchorLtvCapBps !== null
     ? `${(state.anchor.realAnchorLtvCapBps / 100).toFixed(2)}%`
-    : `${state.config.targetSafeLtvPct.toFixed(2)}%`;
-  const ladderLine = ladderActive
-    ? `动态折价阶梯：已启用（${state.config.discountLadder.map((r, i) => `R${i + 1} ≥${r.minDiscountPct}%→债${r.maxDebtSharePct}%/LTV ${r.targetSafeLtvPct}%`).join('；')}）`
-    : null;
+    : `${maxTargetLtvPct.toFixed(2)}%`;
+  const ladderLine = `折价阶梯（${ladder.length} 档）：${ladder.map((r, i) => `R${i + 1} ≥${r.minDiscountPct}%→债${r.maxDebtSharePct}%/LTV ${r.targetSafeLtvPct}%`).join('；')}`;
   const clampedLine = vaultClamped
     ? `⚠️ 金库 maxLtvBps 钳制告警：金库链上 maxLtvBps=${vs ? `${(vs.maxLtvBps / 100).toFixed(2)}%` : '低于策略上限'} 低于策略最高目标 LTV ${maxTargetLtvPct.toFixed(2)}%，实盘开仓将强制钳制在合约上限；如需放开请由 Safe 在 Owner 操作台调整 maxLtvBps。`
     : null;
@@ -2784,7 +2776,7 @@ export function flashLoopLiveStartConfirmText(state: FlashLoopStateView): string
     `代码指纹：${shortHex(state.wallet.expectedCodeHash, 10, 6)}`,
     `冷钱包 Owner：${vs?.owner ?? state.wallet.expectedOwner ?? '未知'}`,
     `代理 Operator：${state.wallet.operatorAddress ?? '未配置'}（节点：${state.wallet.rpcHost}）`,
-    `策略参数：折价 ≥ ${ladderActive ? state.config.discountLadder[0]!.minDiscountPct : state.config.minDiscountPct}% 开仓 · 单笔自有本金 $${state.config.equityPerTradeUsdc} · 退出比率 ${state.config.targetExitCrRatioPct}%`,
+    `策略参数：折价 ≥ ${ladder[0]!.minDiscountPct}% 开仓 · 单笔自有本金 $${state.config.equityPerTradeUsdc} · 退出比率 ${state.config.targetExitCrRatioPct}%`,
     ladderLine,
     `安全杠杆：目标 LTV ${maxTargetLtvPct}%（防周末陈旧 CR 钳制后上限 ${ltvCapText}）· 紧急减仓 ${state.config.emergencyDeLoopLtvPct}% · 总债上限 $${state.config.maxTotalDebtUsdc}`,
     clampedLine,

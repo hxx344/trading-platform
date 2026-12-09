@@ -18,6 +18,7 @@ import { confirmedDomainTrade, scopedStopQuestion } from './domain-trade-request
 import { AutoResumeCallout, runApyxDomainTrade, type ApyxDomainTradeOpts, type ApyxNotice } from './apyx-vault-shared.tsx';
 import { fmtDateTime, fmtRatio, fmtSignedPct, fmtUsdPrice } from './apyx-form.ts';
 import {
+  APYX_EXEC_ADVANCED_DRAFT_FIELDS,
   APYX_EXEC_BASE,
   configToDraft,
   COW_STATUS_LABELS,
@@ -78,6 +79,7 @@ export function ApyxTradeTab({ state, liveError, onRefresh, onCommit, onExpired 
     dirty: false,
     draft: configToDraft(state.config),
   }));
+  const [advancedOpen, setAdvancedOpen] = useState(false);
 
   useEffect(() => {
     setDraftState(prev => {
@@ -416,6 +418,7 @@ export function ApyxTradeTab({ state, liveError, onRefresh, onCommit, onExpired 
     if (busyRef.current) return;
     const checked = validateConfigDraft(draftState.draft);
     if (!checked.ok) {
+      if (checked.field && APYX_EXEC_ADVANCED_DRAFT_FIELDS.has(checked.field)) setAdvancedOpen(true);
       setNotice({ tone: 'error', text: checked.error });
       return;
     }
@@ -742,17 +745,12 @@ export function ApyxTradeTab({ state, liveError, onRefresh, onCommit, onExpired 
         <strong>已熔断停机：</strong>{state.haltReason}
       </Callout>
     ) : null}
-    {state.cooldownReason ? (
-      <Callout tone="warning">
-        <strong>急跌熔断冷却中：</strong>{state.cooldownReason}（{fmtDateTime(state.cooldownUntil)} 解除）
-      </Callout>
-    ) : null}
     {state.kyber?.apiFreeze.frozen ? (
       <Callout tone="warning">
         <strong>Kyber API 限流/异常冻结中：</strong>{state.kyber.apiFreeze.lastError ?? '连续请求异常'}（暂停新发 Kyber 挂单至 {fmtDateTime(state.kyber.apiFreeze.until)}，CoW 通道不受影响）
       </Callout>
     ) : null}
-    {state.blockReason && !state.cooldownReason ? (
+    {state.blockReason ? (
       <Callout tone="warning">
         <strong>暂停挂新买单：</strong>{state.blockReason}
       </Callout>
@@ -1326,32 +1324,10 @@ export function ApyxTradeTab({ state, liveError, onRefresh, onCommit, onExpired 
 
       <div className="apyx-form-grid">
         <div className="apyx-field"><label htmlFor="apyx-cfg-max">总仓位上限 (USDC)</label><input id="apyx-cfg-max" type="text" value={draft.maxTotalUsdc} onChange={e => mutateDraft(d => ({ ...d, maxTotalUsdc: e.target.value }))} /></div>
-        <div className="apyx-field"><label htmlFor="apyx-cfg-ttl">CoW 挂单有效期 (120–300s)</label><input id="apyx-cfg-ttl" type="text" value={draft.orderTtlSec} onChange={e => mutateDraft(d => ({ ...d, orderTtlSec: e.target.value }))} /></div>
-        <div className="apyx-field"><label htmlFor="apyx-cfg-lead">提前接力 (10–120s)</label><input id="apyx-cfg-lead" type="text" value={draft.refreshLeadSec} onChange={e => mutateDraft(d => ({ ...d, refreshLeadSec: e.target.value }))} /></div>
-        <div className="apyx-field"><label htmlFor="apyx-cfg-reprice">偏离多少重新挂单 (bps)</label><input id="apyx-cfg-reprice" type="text" value={draft.repriceThresholdBps} onChange={e => mutateDraft(d => ({ ...d, repriceThresholdBps: e.target.value }))} /></div>
         <div className="apyx-field"><label htmlFor="apyx-cfg-hr">STRC 对冲比率 (0.50–1.00)</label><input id="apyx-cfg-hr" type="text" value={draft.hedgeRatio} onChange={e => mutateDraft(d => ({ ...d, hedgeRatio: e.target.value }))} /></div>
         <div className="apyx-field"><label htmlFor="apyx-cfg-exit">退出目标比率</label><input id="apyx-cfg-exit" type="text" value={draft.exitTargetRatio} onChange={e => mutateDraft(d => ({ ...d, exitTargetRatio: e.target.value }))} /></div>
-        <div className="apyx-field"><label htmlFor="apyx-cfg-exitdisc">退出卖单让利 (bps)</label><input id="apyx-cfg-exitdisc" type="text" value={draft.exitDiscountBps} onChange={e => mutateDraft(d => ({ ...d, exitDiscountBps: e.target.value }))} /></div>
         <div className="apyx-field"><label htmlFor="apyx-cfg-hold">最长持仓时长 (小时)</label><input id="apyx-cfg-hold" type="text" value={draft.maxHoldHours} onChange={e => mutateDraft(d => ({ ...d, maxHoldHours: e.target.value }))} /></div>
-        <div className="apyx-field"><label htmlFor="apyx-cfg-slip1">对冲第1轮滑点 (bps)</label><input id="apyx-cfg-slip1" type="text" value={draft.hedgeSlip1Bps} onChange={e => mutateDraft(d => ({ ...d, hedgeSlip1Bps: e.target.value }))} /></div>
-        <div className="apyx-field"><label htmlFor="apyx-cfg-slip2">对冲第2轮滑点 (bps)</label><input id="apyx-cfg-slip2" type="text" value={draft.hedgeSlip2Bps} onChange={e => mutateDraft(d => ({ ...d, hedgeSlip2Bps: e.target.value }))} /></div>
-        <div className="apyx-field"><label htmlFor="apyx-cfg-spread">市价兜底点差上限 (bps)</label><input id="apyx-cfg-spread" type="text" value={draft.hedgeMaxSpreadBps} onChange={e => mutateDraft(d => ({ ...d, hedgeMaxSpreadBps: e.target.value }))} /></div>
-        <div className="apyx-field">
-          <label>市价兜底开关</label>
-          <label className="apyx-check">
-            <input type="checkbox" checked={draft.hedgeMarketFallback} onChange={e => mutateDraft(d => ({ ...d, hedgeMarketFallback: e.target.checked }))} />
-            <span>两轮 IOC 未全成时允许市价兜底</span>
-          </label>
-        </div>
-        <div className="apyx-field"><label htmlFor="apyx-cfg-d1m">STRC 1m 急跌撤单 (%)</label><input id="apyx-cfg-d1m" type="text" value={draft.strcDrop1mPct} onChange={e => mutateDraft(d => ({ ...d, strcDrop1mPct: e.target.value }))} /></div>
-        <div className="apyx-field"><label htmlFor="apyx-cfg-d5m">STRC 5m 急跌撤单 (%)</label><input id="apyx-cfg-d5m" type="text" value={draft.strcDrop5mPct} onChange={e => mutateDraft(d => ({ ...d, strcDrop5mPct: e.target.value }))} /></div>
-        <div className="apyx-field"><label htmlFor="apyx-cfg-cd">急跌冷却时长 (秒)</label><input id="apyx-cfg-cd" type="text" value={draft.strcCooldownSec} onChange={e => mutateDraft(d => ({ ...d, strcCooldownSec: e.target.value }))} /></div>
-        <div className="apyx-field"><label htmlFor="apyx-cfg-crstep">CR 单轮下跌熔断 (%)</label><input id="apyx-cfg-crstep" type="text" value={draft.crDropStepPct} onChange={e => mutateDraft(d => ({ ...d, crDropStepPct: e.target.value }))} /></div>
-        <div className="apyx-field"><label htmlFor="apyx-cfg-mincr">CR 绝对下限</label><input id="apyx-cfg-mincr" type="text" value={draft.minCappedCr} onChange={e => mutateDraft(d => ({ ...d, minCappedCr: e.target.value }))} /></div>
         <div className="apyx-field"><label htmlFor="apyx-cfg-loss">当日最大亏损熔断 ($)</label><input id="apyx-cfg-loss" type="text" value={draft.maxDailyLossUsd} onChange={e => mutateDraft(d => ({ ...d, maxDailyLossUsd: e.target.value }))} /></div>
-        <div className="apyx-field"><label htmlFor="apyx-cfg-rpcstale">RPC 数据最长延迟 (秒)</label><input id="apyx-cfg-rpcstale" type="text" value={draft.maxRpcStaleSec} onChange={e => mutateDraft(d => ({ ...d, maxRpcStaleSec: e.target.value }))} /></div>
-        <div className="apyx-field"><label htmlFor="apyx-cfg-strcstale">STRC 报价最长延迟 (秒)</label><input id="apyx-cfg-strcstale" type="text" value={draft.maxStrcStaleSec} onChange={e => mutateDraft(d => ({ ...d, maxStrcStaleSec: e.target.value }))} /></div>
-        <div className="apyx-field"><label htmlFor="apyx-cfg-eth">ETH Gas 下限（0 = 不预留 Gas）</label><input id="apyx-cfg-eth" type="text" value={draft.minEthGas} onChange={e => mutateDraft(d => ({ ...d, minEthGas: e.target.value }))} /></div>
       </div>
 
       <div className="apyx-subcard">
@@ -1366,15 +1342,6 @@ export function ApyxTradeTab({ state, liveError, onRefresh, onCommit, onExpired 
               <span>启用并行 Kyber DSLO 挂单（需 v3 金库）</span>
             </label>
           </div>
-          <div className="apyx-field"><label htmlFor="apyx-cfg-kshare">Kyber 配额比例 (0–100%)</label><input id="apyx-cfg-kshare" type="text" value={draft.kyberSharePct} onChange={e => mutateDraft(d => ({ ...d, kyberSharePct: e.target.value }))} /></div>
-          <div className="apyx-field">
-            <label>Kyber 2 确认预对冲</label>
-            <label className="apyx-check">
-              <input type="checkbox" checked={draft.kyberProvisionalHedgeEnabled} onChange={e => mutateDraft(d => ({ ...d, kyberProvisionalHedgeEnabled: e.target.checked }))} />
-              <span>2 区块确认即预对冲 STRC（深重组自动回滚）</span>
-            </label>
-          </div>
-          <div className="apyx-field"><label htmlFor="apyx-cfg-dust">未对冲碎单熔断上限 (1–200 USD)</label><input id="apyx-cfg-dust" type="text" value={draft.maxUnhedgedDustUsd} onChange={e => mutateDraft(d => ({ ...d, maxUnhedgedDustUsd: e.target.value }))} /></div>
           <div className="apyx-field">
             <label>apyUSD/USDC 双标的</label>
             <label className="apyx-check">
@@ -1444,6 +1411,42 @@ export function ApyxTradeTab({ state, liveError, onRefresh, onCommit, onExpired 
           </div>
         ) : null}
       </div>
+
+      <details className="apyx-details" open={advancedOpen} onToggle={e => setAdvancedOpen((e.currentTarget as HTMLDetailsElement).open)}>
+        <summary><ChevronDown size={14} aria-hidden="true" /> <span>高级参数（挂单接力、对冲滑点与兜底、CR 熔断、数据延迟、Gas、Kyber 配额与碎单，一般无需修改）</span></summary>
+        <div className="apyx-details-body">
+          <div className="apyx-form-grid">
+            <div className="apyx-field"><label htmlFor="apyx-cfg-ttl">CoW 挂单有效期 (120–300s)</label><input id="apyx-cfg-ttl" type="text" value={draft.orderTtlSec} onChange={e => mutateDraft(d => ({ ...d, orderTtlSec: e.target.value }))} /></div>
+            <div className="apyx-field"><label htmlFor="apyx-cfg-lead">提前接力 (10–120s)</label><input id="apyx-cfg-lead" type="text" value={draft.refreshLeadSec} onChange={e => mutateDraft(d => ({ ...d, refreshLeadSec: e.target.value }))} /></div>
+            <div className="apyx-field"><label htmlFor="apyx-cfg-reprice">偏离多少重新挂单 (bps)</label><input id="apyx-cfg-reprice" type="text" value={draft.repriceThresholdBps} onChange={e => mutateDraft(d => ({ ...d, repriceThresholdBps: e.target.value }))} /></div>
+            <div className="apyx-field"><label htmlFor="apyx-cfg-slip1">对冲第1轮滑点 (bps)</label><input id="apyx-cfg-slip1" type="text" value={draft.hedgeSlip1Bps} onChange={e => mutateDraft(d => ({ ...d, hedgeSlip1Bps: e.target.value }))} /></div>
+            <div className="apyx-field"><label htmlFor="apyx-cfg-slip2">对冲第2轮滑点 (bps)</label><input id="apyx-cfg-slip2" type="text" value={draft.hedgeSlip2Bps} onChange={e => mutateDraft(d => ({ ...d, hedgeSlip2Bps: e.target.value }))} /></div>
+            <div className="apyx-field">
+              <label>市价兜底开关</label>
+              <label className="apyx-check">
+                <input type="checkbox" checked={draft.hedgeMarketFallback} onChange={e => mutateDraft(d => ({ ...d, hedgeMarketFallback: e.target.checked }))} />
+                <span>两轮 IOC 未全成时允许市价兜底</span>
+              </label>
+            </div>
+            <div className="apyx-field"><label htmlFor="apyx-cfg-spread">市价兜底点差上限 (bps)</label><input id="apyx-cfg-spread" type="text" value={draft.hedgeMaxSpreadBps} onChange={e => mutateDraft(d => ({ ...d, hedgeMaxSpreadBps: e.target.value }))} /></div>
+            <div className="apyx-field"><label htmlFor="apyx-cfg-exitdisc">退出卖单让利 (bps)</label><input id="apyx-cfg-exitdisc" type="text" value={draft.exitDiscountBps} onChange={e => mutateDraft(d => ({ ...d, exitDiscountBps: e.target.value }))} /></div>
+            <div className="apyx-field"><label htmlFor="apyx-cfg-crstep">CR 单轮下跌熔断 (%)</label><input id="apyx-cfg-crstep" type="text" value={draft.crDropStepPct} onChange={e => mutateDraft(d => ({ ...d, crDropStepPct: e.target.value }))} /></div>
+            <div className="apyx-field"><label htmlFor="apyx-cfg-mincr">CR 绝对下限</label><input id="apyx-cfg-mincr" type="text" value={draft.minCappedCr} onChange={e => mutateDraft(d => ({ ...d, minCappedCr: e.target.value }))} /></div>
+            <div className="apyx-field"><label htmlFor="apyx-cfg-rpcstale">RPC 数据最长延迟 (秒)</label><input id="apyx-cfg-rpcstale" type="text" value={draft.maxRpcStaleSec} onChange={e => mutateDraft(d => ({ ...d, maxRpcStaleSec: e.target.value }))} /></div>
+            <div className="apyx-field"><label htmlFor="apyx-cfg-strcstale">STRC 报价最长延迟 (秒)</label><input id="apyx-cfg-strcstale" type="text" value={draft.maxStrcStaleSec} onChange={e => mutateDraft(d => ({ ...d, maxStrcStaleSec: e.target.value }))} /></div>
+            <div className="apyx-field"><label htmlFor="apyx-cfg-eth">ETH Gas 下限（0 = 不预留 Gas）</label><input id="apyx-cfg-eth" type="text" value={draft.minEthGas} onChange={e => mutateDraft(d => ({ ...d, minEthGas: e.target.value }))} /></div>
+            <div className="apyx-field"><label htmlFor="apyx-cfg-kshare">Kyber 配额比例 (0–100%)</label><input id="apyx-cfg-kshare" type="text" value={draft.kyberSharePct} onChange={e => mutateDraft(d => ({ ...d, kyberSharePct: e.target.value }))} /></div>
+            <div className="apyx-field">
+              <label>Kyber 2 确认预对冲</label>
+              <label className="apyx-check">
+                <input type="checkbox" checked={draft.kyberProvisionalHedgeEnabled} onChange={e => mutateDraft(d => ({ ...d, kyberProvisionalHedgeEnabled: e.target.checked }))} />
+                <span>2 区块确认即预对冲 STRC（深重组自动回滚）</span>
+              </label>
+            </div>
+            <div className="apyx-field"><label htmlFor="apyx-cfg-dust">未对冲碎单熔断上限 (1–200 USD)</label><input id="apyx-cfg-dust" type="text" value={draft.maxUnhedgedDustUsd} onChange={e => mutateDraft(d => ({ ...d, maxUnhedgedDustUsd: e.target.value }))} /></div>
+          </div>
+        </div>
+      </details>
 
       <details className="apyx-details">
         <summary><ChevronDown size={14} aria-hidden="true" /> <span>基本面守卫基线重置（仅确认正常扩张或异常单点读数后使用）</span></summary>

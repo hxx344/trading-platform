@@ -134,7 +134,7 @@ node src/apyx/inspect-wallet-tx.ts --data-dir <数据目录> --hash <原交易�
   - 美股休市（`cappedCrOffHours === true`，链上 CR 超 2 小时未更新）且 STRC 永续报价缺失或过期时，拒绝挂新买单、撤销活动开仓单并按 fail-closed 暂停挂出非紧急自动退出卖单（详见 §8.7）。
 - **三档梯度买单与短有效期滚动重挂**：
   - 默认三档脱锚折价：**`-8.0%` / `-10.0%` / `-12.0%`**（所有买单折价下限硬约束 `>= 8.0%` 相对实时锚），默认单档保守起步 **`500 / 1,000 / 1,500 USDC`**、总在途+持仓硬上限 **`3,000 USDC`**（均可在页面调大或调整档位）。
-  - 所有订单强制 `kind = 'sell'`、`feeAmount = '0'`、`partiallyFillable = false`（Fill-or-Kill）、`sellTokenBalance = 'erc20'`、`buyTokenBalance = 'erc20'`、`receiver` 为交易主体（EOA 热钱包或 Vault），`validTo` 默认 **180 秒**（可配 120–300 秒），距到期剩 `refreshLeadSec`（默认 **30 秒**，可配 **10–120 秒**）时采用**临期重叠接力实现 0 空档**（Vault 零 Gas 先挂新单、旧单自然到期；EOA 先挂新单确认 `open` 后一次批量免费撤旧单，详见 §8.10）；实时锚偏移超过 `repriceThresholdBps`（默认 35 bps）或改档时仍按原撤单最终链核验路径处理，直到最终链证实作废、成交或到期零成交；Vault 作废策略见第 8 节。
+  - 所有订单强制 `kind = 'sell'`、`feeAmount = '0'`、`partiallyFillable = false`（Fill-or-Kill）、`sellTokenBalance = 'erc20'`、`buyTokenBalance = 'erc20'`、`receiver` 为交易主体（EOA 热钱包或 Vault），`validTo` 默认 **180 秒**（可配 120–300 秒），距到期剩 `refreshLeadSec`（默认 **30 秒**，可配 **10–120 秒**）时采用**临期重叠接力实现 0 空档**（Vault 零 Gas 先挂新单、旧单自然到期；EOA 先挂新单确认 `open` 后一次批量免费撤旧单，详见 §8.10）；实时锚偏移超过 `repriceThresholdBps`（默认 80 bps）或改档时仍按原撤单最终链核验路径处理，直到最终链证实作废、成交或到期零成交；Vault 作废策略见第 8 节。
   - `BigInt` 精确计算（L208）：买单 `sellAmount` 为整数 USDC（6 位精度），`buyAmount` 按 `(sellAmount × 10^12) / limitPrice` **向上取整**，保证实际成交均价严格不高于目标限价；卖单 `buyAmount` 同理向上取整。
 
 ### 6.3 钱包安全硬约束与 Binance L205 四道隔离
@@ -989,3 +989,77 @@ Morpho 开仓以实际预算变化计本金，减仓分别记录撤押量与实�
 
 - **回滚基线**：`v0.231.0`（`588b7665`，`sudo bash install.sh --version v0.231.0`）。
 - **兼容性与强制离线清理**：零合约改动、零 SQLite schema 版本变更（`APYX_EXEC_SCHEMA_VERSION = 2`、`FLASH_LOOP_SCHEMA_VERSION = 1`）。旧库若已保存历史 `exitMaxBorrowApyPct` 可被新版静默加载、被旧版直接识别；但本版默认 `minCappedCr = 0.20`（校验下限 `0.10`）与循环贷允许 `hedgeMaxSpreadBps` 最高 `500` 超出 `v0.231.0` 严格启动校验（`minCappedCr ∈ [0.50, 0.99]`、`hedgeMaxSpreadBps ∈ [10, 300]`），若库中已写入 `< 0.50` 的 `minCappedCr` 或 `> 300` 的 `hedgeMaxSpreadBps` 而直接回退代码，旧版启动会 `invalid_config` 拒启 Execution/Flash-Loop。因此**回退至 `v0.231.0` 前必须**：(1) 先停盘核清在途单并停止 `trading-platform` 服务；(2) 执行 `node scripts/apyx-rollback-config.ts --data-dir /var/lib/trading-platform --target v0.231.0 --dry-run` 预检，再去掉 `--dry-run` 正式收敛（`0600` 冷备后将 `apyx-exec.sqlite` / `apyx-flash-loop.sqlite` 中越界 `minCappedCr < 0.50` 夹回 `0.50`、`hedgeMaxSpreadBps > 300` 夹回 `300`，保留全部 Kyber/v2/v0.206+ 配置与钱包文件）；(3) 再运行 `sudo bash install.sh --version v0.231.0` 完成回退。
+
+## 22 入场出场参数简化：只用折价阶梯、放开主要拦利润的门禁、机制参数收折（R3，回滚版本 v0.233.0）
+
+### 22.1 背景、范围与定级
+
+- **风险定级**：**R3**。改变 CoW 与循环贷的实盘开仓条件（放开六项门禁）和循环贷入场配置结构。不改任何链上合约，不改 SQLite 表结构（`APYX_EXEC_SCHEMA_VERSION = 2`、`FLASH_LOOP_SCHEMA_VERSION = 1`），不新增 HTTP 路由。
+- **调研结论**：CoW 的 28 个配置键全部被引擎读取；循环贷 35 个键里 `enabled` 从未被引擎读取。两个引擎都不落盘拦截原因，下面「主要拦利润」的判断来自代码逻辑推断，没有线上触发次数验证。第 18 节的回测只校准过循环贷与金库护栏，CoW 的阈值没有回测依据。
+- **分类**：
+  - 拦风险且基本不损失利润（保留）：数据陈旧门禁、`minCappedCr`、`crDropStepPct`、`maxDailyLossUsd`、对冲点差上限、Kyber 碎单上限、紧急减仓 LTV、休市 LTV、连续回滚熔断、Gas 余额、循环贷 `maxStrcDropPct`（只暂停开仓）、防接飞刀上限 `maxDiscountPct`（apyUSD/apxUSD 市场唯一的二级脱锚门）。
+  - 利润与风险的取舍（页面主区）：买入档位、总仓位上限、对冲比率、退出目标、最长持仓；折价阶梯、平仓目标比率、单笔本金、总负债上限。
+  - 主要拦利润（本版放开，见 22.2）。
+  - 机制参数（收进「高级参数」折叠区，配置键不变）。
+
+### 22.2 行为
+
+**放开的六项门禁**
+
+1. **CoW 两条 apyUSD 基本面门禁只在 `apyUsdEnabled = true` 时生效**：apyUSD 相对金库折价低于 `APYX_MIN_APY_TO_VAULT_RATIO`（冻结买单）与 apyUSD 金库汇率回撤超过 `APYX_MAX_VAULT_RATE_DRAWDOWN_BPS`（停机）。未开启 apyUSD 交易时不再影响 apxUSD 买单。`apxTotalSupply` 增发停机不变。
+2. **CoW 取消 STRC 急跌熔断**：1 分钟与 5 分钟跌幅不再撤掉全部买单，也不再进入冷却。STRC 下跌由定价锚（`min(cappedCr, liveEstimatedCr)`，β = 0.80）与改价作废（`APYX_VAULT_URGENT_REPRICE_BPS`）处理；数据陈旧、资金费率、保证金预检与对冲点差门禁不变。`strcDrop1mPct`、`strcDrop5mPct`、`strcCooldownSec` 仍接受并持久化（旧版本必填），引擎不再读取，页面不再显示。升级时遗留的急跌冷却状态直接失效。
+3. **循环贷取消 Morpho 最低可借流动性门槛**：`minMorphoAvailableUsdc` 不再拦截开仓，也不再参与求解器与规模规划。规模仍受可借流动性缓冲、交易后利用率、单例余额、杠杆、总负债与链上 `maxDebtIncreasePerTx` 约束，池子太小时规模自然归零并拒绝。
+4. **循环贷取消借款利率上限门禁**：`maxMorphoBorrowApyPct` 不再拦截开仓。自动开仓按交易后利率扣除 3 天持有期利息，净期望收益低于 5 美元就不开：走求解器时由 `solveOptimalFlashLoopSize` 判断，不走求解器时（报价后改用外部成交价重算规模，或本地 Curve 池数学参数缺失）由 `estimateFlashLoopOpenNetEv` 用同一口径复核。手动开仓不做这项复核。实盘模式下借款利率读不到时仍拒绝开仓（`morpho_apy_missing`）。
+5. **循环贷本金不足时缩量开仓**：实际本金取 `min(equityPerTradeUsdc, 金库可用余额, 剩余本金预算, 链上 maxEquityPerTx)`；只有缩量后低于 `FLASH_LOOP_CONFIG_BOUNDS.equityPerTradeUsdc.min` 才拒绝。启动前检查与自动恢复的本金条件同步放宽到这个下限。
+6. **循环贷两次开仓之间的冷却固定为 12 秒（一个区块）**：不再按 `cooldownSec` 冷却。`cooldownSec` 只继续用于 STRC 急跌后的暂停开仓。
+
+`minMorphoAvailableUsdc`、`maxMorphoBorrowApyPct` 仍接受并持久化，引擎不再读取，页面不再显示。
+
+**循环贷只用折价阶梯**
+
+- `discountLadder` 是唯一的入场配置，须 1 至 5 档；单一触发线等同于只有一档、`maxDebtSharePct = 100` 的阶梯。默认配置为一档：`apyusd-usdc` 取 `8% / 100% / LTV 65% / 休市 58%`，`apyusd-apxusd` 取 `3.5% / 100% / LTV 65% / 休市 58%`，与此前默认行为一致。多档推荐预设 `FLASH_LOOP_DISCOUNT_LADDER_PRESETS` 仍只在用户点击时填入。
+- **读取旧配置**：`discountLadderEnabled` 不为 `true` 或阶梯为空时，按基础三项合成一档 `{ minDiscountPct, maxDebtSharePct: 100, targetSafeLtvPct, offHoursMaxSafeLtvPct }`，实盘行为不变；已配置但未开启的阶梯被这一档取代。`discountLadderEnabled = true` 且阶梯非空时直接采用阶梯，基础三项不再参与：策略最高 LTV、紧急线下界与休市持仓线只在各档之间取最大值。
+- **写入时的兼容镜像**：校验后的配置始终带 `discountLadderEnabled = true`，`minDiscountPct`、`targetSafeLtvPct`、`offHoursMaxSafeLtvPct` 被首档覆盖，`enabled` 原样保留。这些键在旧版本里是必填项，继续写入才能直接回滚。提交里阶梯已开启且非空时，基础三项无论填什么都被首档覆盖，不要求与首档一致。
+- **校验**：沿用第 19.1 节的逐档规则；`maxDiscountPct` 须高于最高档，`targetExitCrRatioPct > 100 - 首档折价`，`emergencyDeLoopLtvPct >= 各档目标 LTV 最大值 + 3`。
+- **手动开仓与未到首档**：折价未到首档时，手动开仓按首档的目标 LTV、休市上限与累计负债上限执行；自动开仓仍以首档折价为触发线。
+- **`enabled`**：引擎本来就不读取，页面去掉「允许自动开仓」开关。不让引擎开始执行它，否则已保存为关闭的实例会在升级后停止自动开仓。
+
+**页面**
+
+- CoW「参数设置」主区：买入档位（apxUSD 与 apyUSD）、总仓位上限、对冲比率、退出目标比率、最长持仓时长、单日亏损熔断、Kyber 与 apyUSD 开关。其余收进默认折叠的「高级参数」：挂单有效期、提前接力、改价阈值、两轮对冲滑点、市价兜底与点差上限、退出卖单让利、CR 单轮下移与绝对下限、数据陈旧上限、Gas 下限、Kyber 配额、预对冲与碎单上限。
+- 循环贷「策略参数」主区：市场、折价阶梯、防接飞刀上限、平仓目标比率、单笔本金、总负债上限、紧急减仓 LTV、对冲开关与比率。其余收进「高级参数」：CR 门禁、流动性缓冲、STRC 急跌阈值与暂停时长、连续回滚次数、对冲点差、路由、滑点、提交通道、Gas 与小费、截止块、Builder 与 RPC 列表、MEV-Share。
+- 高级区里有校验错误时自动展开，避免保存失败却看不到原因。
+
+### 22.3 影响面与改动文件
+
+- **后端**：`src/apyx/exec-types.ts`、`src/apyx/exec-engine.ts`、`src/apyx/kyber-engine.ts`（仅注释）、`src/apyx/flash-loop-types.ts`、`src/apyx/flash-loop-engine.ts`、`src/apyx/flash-loop-math.ts`
+- **前端**：`web/src/apyx-exec-form.ts`、`web/src/ApyxTradeTab.tsx`、`web/src/apyx-flash-loop-form.ts`、`web/src/ApyxFlashLoopTab.tsx`、`web/src/ApyxLoopVaultPanel.tsx`
+- **测试**：`test/apyx-exec*.test.ts`、`test/apyx-kyber-engine.test.ts`、`test/apyx-auto-resume.test.ts`、`test/apyx-flash-loop-*.test.ts`、`test/apyx.test.ts`、`web/browser/apyx-vault-deploy.test.mjs`
+- **不改**：`scripts/apyx-rollback-config.ts` 的 `FLASH_LOOP_V0206_ONLY_KEYS`（`test/apyx.test.ts` 精确断言 10 项）、金库合约与链上护栏、飞书监控告警阈值（`src/apyx/alerts.ts`）。
+- **放开后仍然生效的保护**：定价锚与 7 天陈旧上限、预言机错位保护、CR 下限与单轮下移停机、增发停机、资金费率门禁、数据陈旧门禁、保证金预检、单日亏损熔断、金库链上护栏（`maxBuyPrice`、`maxLtvBps`、`maxTotalDebt`、`maxEquityPerTx`、`maxDebtIncreasePerTx`）、紧急减仓与休市降杠杆、健康因子 Keeper、L205 共享账户隔离。
+
+### 22.4 失败模式与回滚
+
+- **放开门禁带来的新风险**：
+  - STRC 急跌时 CoW 买单继续挂着，成交后对冲可能遇到更宽的点差；对冲失败仍会转为待人工核对并停机。
+  - 未开启 apyUSD 交易时，apyUSD 金库汇率回撤不再让 CoW 停机。
+  - 循环贷可在高借款利率下开仓；高息平仓已在第 21 节移除，持仓期利息没有上限，只靠求解器的开仓前估算。
+  - 循环贷可在小池子里开仓，规模由流动性缓冲与利用率上限限制。
+  - 循环贷连续区块可重复开仓，累计规模由阶梯负债上限、总负债上限与链上护栏限制。
+- **回滚**：`sudo bash install.sh --version v0.233.0`，无需处理数据。新版本写入的配置包含旧版本需要的全部必填键；旧版本按 `discountLadderEnabled = true` 与同一阶梯运行，并恢复被放开的六项门禁（门槛取库里保存的值）。
+- **升级后需要留意**：此前在页面保存过「阶梯已配置但未开启」的实例，升级后那份未开启的阶梯被基础三项合成的一档取代，需要多档时在页面重新填写或点击推荐预设。
+- **升级后可能多一次休市降杠杆**：旧配置已开启阶梯、且基础 `offHoursMaxSafeLtvPct` 或 `targetSafeLtvPct` 高于所有档位时，旧版本的休市持仓线取基础值与各档的最大值，新版本只取各档最大值，持仓线因此下降。此前按基础值开出的仓位，升级后第一次进入休市时若投影 LTV 落在两条线之间，会被预降杠杆一次（降风险方向，有一次卖出滑点）。不想降就在升级前把最高档的休市上限调到不低于基础值。
+
+### 22.5 明确不做
+
+- 不新增拦截原因的落盘统计。
+- 不删除任何持久化配置键，不改回滚脚本。
+- 不调整 `maxDiscountPct`、`minCappedCr`、`crDropStepPct` 等保留门禁的默认值。
+
+### 22.6 实施回填
+
+- **CoW 页面**：三个 STRC 急跌输入框已移除，草稿仍带这三个键的现值提交。保存确认文案不再列出 STRC 1 分钟与 5 分钟跌幅。校验错误落在 `APYX_EXEC_ADVANCED_DRAFT_FIELDS` 列出的字段上时（`ApyxConfigDraftError` 携带字段名），「高级参数」自动展开。运行状态里的 `cooldownUntil`、`cooldownReason` 字段保留，恒为 `null`。
+- **循环贷页面**：「高级参数」是否有错由 `flashLoopAdvancedDraftError` 判定：把主区字段替换成当前市场的默认值后再校验，仍然报错就说明错误在高级区，此时展开折叠区并在区内显示错误。Morpho 指标卡原先显示最低可借流动性，现在显示「流动性缓冲 x%」。启动前清单第 2 步的本金条件放宽为金库余额不低于 100 USDC（`FLASH_LOOP_CONFIG_BOUNDS.equityPerTradeUsdc.min`）。
+- **不经过求解器的开仓路径**：自动开仓在外部报价重算规模（`forceExternalRateSizing`）或本地池数据缺失时走 `planFlashLoopSizing`，随后由 `estimateFlashLoopOpenNetEv` 按与求解器相同的口径复核净期望收益（首轮审查 P1-1 的修复）。手动开仓与 `quotePreview` 不复核净期望收益，取消借款利率上限后这两处没有利率方面的拦截；`quotePreview` 仍按配置本金预览，不按金库余额缩量，预览规模可能大于实际开仓。
+- **回滚兼容核对**：用 20,005 个随机配置核对，新版本校验后写出的配置没有一个被 v0.233.0 的校验拒绝。
+- **浏览器用例**：`web/browser/apyx-vault-deploy.test.mjs` 里定位部署面板折叠区的选择器收窄为「高级参数（自定义 Owner」，避免与策略参数区新增的「高级参数」重名。

@@ -412,7 +412,7 @@ describe('Apyx 一键部署与自动生成热钱包浏览器验收', () => {
     await page.getByRole('heading', { name: /3\. 确认并部署/ }).waitFor();
 
     await checkApyxLayout(page, 'cow-deploy-1280');
-    const advancedOpen = await page.locator('details:has-text("高级参数")').evaluate(el => el.hasAttribute('open'));
+    const advancedOpen = await page.locator('details:has-text("高级参数（自定义 Owner")').evaluate(el => el.hasAttribute('open'));
     assert.equal(advancedOpen, false, '高级参数默认应折叠');
 
     // 自动生成的热钱包地址可见且未写入 localStorage / sessionStorage
@@ -655,7 +655,7 @@ describe('Apyx 一键部署与自动生成热钱包浏览器验收', () => {
     // 切回自动生成模式并测非法自定义 RPC 在部署前拦截
     await page.getByRole('button', { name: '改回自动生成' }).click();
     const freshOp = (await page.locator('.apyx-pill.apyx-mono[title^="0x"]').first().getAttribute('title'))?.trim().toLowerCase() ?? '';
-    await page.locator('details:has-text("高级参数") summary').click();
+    await page.locator('details:has-text("高级参数（自定义 Owner") summary').click();
     await page.locator('#vd-loop-rpc').fill('ftp://bad-rpc.invalid');
     await page.getByRole('button', { name: '用冷钱包部署并自动绑定' }).click();
     await page.getByText(/HTTP RPC 须为/).waitFor();
@@ -832,7 +832,7 @@ describe('Apyx 一键部署与自动生成热钱包浏览器验收', () => {
     };
     let savedConfig = {
       ...DEFAULT_FLASH_LOOP_CONFIG,
-      discountLadder: [],
+      discountLadder: DEFAULT_FLASH_LOOP_CONFIG.discountLadder.map(r => ({ ...r })),
       builderEndpoints: [...DEFAULT_FLASH_LOOP_CONFIG.builderEndpoints],
       rpcUrls: [...DEFAULT_FLASH_LOOP_CONFIG.rpcUrls],
     };
@@ -842,9 +842,8 @@ describe('Apyx 一键部署与自动生成热钱包浏览器验收', () => {
 
     const buildLoopState = now => {
       const base = makeFlashState(bound, now);
-      const maxLtvPct = savedConfig.discountLadderEnabled && savedConfig.discountLadder.length > 0
-        ? Math.max(savedConfig.targetSafeLtvPct, ...savedConfig.discountLadder.map(r => r.targetSafeLtvPct))
-        : savedConfig.targetSafeLtvPct;
+      const maxLtvPct = Math.max(...savedConfig.discountLadder.map(r => r.targetSafeLtvPct));
+      const multiRung = savedConfig.discountLadder.length > 1;
       const clamped = 6800 < Math.round(maxLtvPct * 100);
       return {
         ...base,
@@ -866,11 +865,11 @@ describe('Apyx 一键部署与自动生成热钱包浏览器验收', () => {
           ...base.anchor,
           discountPct: 10.5,
           vaultMaxLtvClamped: clamped,
-          activeLadderRungIndex: savedConfig.discountLadderEnabled ? 1 : null,
-          activeLadderMinDiscountPct: savedConfig.discountLadderEnabled ? 10 : null,
-          activeLadderMaxDebtSharePct: savedConfig.discountLadderEnabled ? 80 : null,
-          activeLadderTargetSafeLtvPct: savedConfig.discountLadderEnabled ? 70 : null,
-          offHoursHoldMaxSafeLtvPct: savedConfig.discountLadderEnabled ? 68 : savedConfig.offHoursMaxSafeLtvPct,
+          activeLadderRungIndex: multiRung ? 1 : 0,
+          activeLadderMinDiscountPct: multiRung ? 10 : 8,
+          activeLadderMaxDebtSharePct: multiRung ? 80 : 100,
+          activeLadderTargetSafeLtvPct: multiRung ? 70 : 65,
+          offHoursHoldMaxSafeLtvPct: multiRung ? 68 : 58,
         },
       };
     };
@@ -958,14 +957,17 @@ describe('Apyx 一键部署与自动生成热钱包浏览器验收', () => {
       },
     });
     await page.goto(`${site.origin}/#/apyx/flash-loop`);
-    await page.getByText('启用动态折价阶梯入场').waitFor({ timeout: 8_000 });
-    await checkApyxLayout(page, 'flash-loop-disabled-1280');
+    await page.getByText(/折价阶梯入场（按折价深度分档/).waitFor({ timeout: 8_000 });
+    await checkApyxLayout(page, 'flash-loop-single-rung-1280');
 
-    // 未开启时无档位行
-    assert.equal(await page.getByLabel('第 1 档最低折价(%)').count(), 0);
+    // 默认单档始终显示且最后一档不可删；基础三项、阶梯开关、自动开仓开关与两项门禁输入框已移除，高级参数默认折叠
+    assert.equal(await page.getByLabel('第 1 档最低折价(%)').inputValue(), '8');
+    assert.equal(await page.getByRole('button', { name: '移除第 1 档' }).isDisabled(), true);
+    assert.equal(await page.getByText('允许自动开仓').count(), 0);
+    assert.equal(await page.getByText(/Morpho 最低可用流动|Morpho 开仓借款 APY 上限/).count(), 0);
+    assert.equal(await page.locator('details', { hasText: '高级参数（CR 熔断' }).getAttribute('open'), null);
 
-    // 2) 开启开关 + 点击「一键填入推荐 3 档」
-    await page.getByLabel(/启用动态折价阶梯入场/).check();
+    // 2) 点击「一键填入推荐 3 档」
     await page.getByRole('button', { name: '一键填入推荐 3 档' }).click();
     await page.getByLabel('第 1 档最低折价(%)').waitFor();
     assert.equal(await page.getByLabel('第 3 档目标 LTV(%)').inputValue(), '75');
@@ -993,6 +995,10 @@ describe('Apyx 一键部署与自动生成热钱包浏览器验收', () => {
     assert.equal(savedPayloads.length, 1);
     assert.equal(savedPayloads[0].config.discountLadderEnabled, true);
     assert.equal(savedPayloads[0].config.discountLadder.length, 3);
+    assert.equal(savedPayloads[0].config.minDiscountPct, savedPayloads[0].config.discountLadder[0].minDiscountPct);
+    assert.equal(savedPayloads[0].config.enabled, DEFAULT_FLASH_LOOP_CONFIG.enabled);
+    assert.equal(savedPayloads[0].config.minMorphoAvailableUsdc, DEFAULT_FLASH_LOOP_CONFIG.minMorphoAvailableUsdc);
+    assert.equal(savedPayloads[0].config.maxMorphoBorrowApyPct, DEFAULT_FLASH_LOOP_CONFIG.maxMorphoBorrowApyPct);
 
     await page.reload();
     await page.getByLabel('第 3 档目标 LTV(%)').waitFor({ timeout: 8_000 });
@@ -1000,7 +1006,7 @@ describe('Apyx 一键部署与自动生成热钱包浏览器验收', () => {
 
     // 5) 点击「启动实盘」核对确认弹窗同时包含阶梯概要与 68.00% 钳制警告，然后取消
     await page.getByRole('button', { name: '启动实盘' }).click();
-    await page.getByText(/动态折价阶梯：已启用（R1 ≥8%→债50%\/LTV 65%/).waitFor({ timeout: 5_000 });
+    await page.getByText(/折价阶梯（3 档）：R1 ≥8%→债50%\/LTV 65%/).waitFor({ timeout: 5_000 });
     await page.getByText(/金库 maxLtvBps 钳制告警：金库链上 maxLtvBps=68\.00% 低于策略最高目标 LTV 75\.00%/).waitFor();
     await page.getByRole('button', { name: '取消' }).click();
 

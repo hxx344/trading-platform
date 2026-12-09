@@ -1,7 +1,7 @@
 // Apyx KyberSwap DSLO 并行限价单引擎（支持 apxUSD/USDC + apyUSD/USDC 双标的，docs/apyx.md §13，R3）。
 // 职责：
 // - 与 CoW Swap 严格共享 maxTotalUsdc 预算与 Binance STRCUSDT L205 对冲通道；
-// - 常规 35–80 bps 漂移采用 120–180s 短 TTL 0-Gas 自然到期接力；急跌 >=80 bps、STRC 熔断或碎单时走 v3 金库链上硬撤单；
+// - 常规 35–80 bps 漂移采用 120–180s 短 TTL 0-Gas 自然到期接力；锚价急跌达到改价作废阈值、风控拦截或碎单时走 v3 金库链上硬撤单；
 // - 增量扫描 DSLOProtocol.OrderFilled / OrderCanceled，按逐笔成交金额计费、开仓对冲与累计碎单；
 // - 支持 2 确认快轨预对冲、深重组自动 reduceOnly 平空回滚，以及 EIP-2935 finalized 终局 + remainingRaw 守恒核验。
 import { randomUUID } from 'node:crypto';

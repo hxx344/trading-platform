@@ -71,6 +71,7 @@ import {
   FLASH_LOOP_GUARD_UI_BOUNDS,
   recommendFlashLoopGuardDraft,
   FLASH_LOOP_OWNER_ACTIONS,
+  flashLoopAdvancedDraftError,
   flashLoopConfigToDraft,
   flashLoopDeLoopBlocker,
   flashLoopDeLoopConfirmText,
@@ -288,15 +289,87 @@ test('循环贷策略配置前端校验与后端 FLASH_LOOP_CONFIG_BOUNDS / vali
     assert.deepEqual(validateFlashLoopConfig(parsed.config), DEFAULT_FLASH_LOOP_CONFIG);
   }
 
-  // 边界下限 / 上限拒绝
-  assert.equal(validateFlashLoopConfigDraft({ ...defaultDraft, minDiscountPct: String(FLASH_LOOP_CONFIG_BOUNDS.minDiscountPct.min - 0.1) }).ok, false);
-  assert.equal(validateFlashLoopConfigDraft({ ...defaultDraft, targetSafeLtvPct: String(FLASH_LOOP_CONFIG_BOUNDS.targetSafeLtvPct.max + 1) }).ok, false);
+  type RungDraft = (typeof defaultDraft)['discountLadder'][number];
+  const withRung0 = (patch: Partial<RungDraft>, rest: Partial<typeof defaultDraft> = {}) => ({
+    ...defaultDraft,
+    ...rest,
+    discountLadder: [{ ...defaultDraft.discountLadder[0]!, ...patch }],
+  });
+  assert.deepEqual(defaultDraft.discountLadder, [{ minDiscountPct: '8', maxDebtSharePct: '100', targetSafeLtvPct: '65', offHoursMaxSafeLtvPct: '58' }]);
+  assert.equal('minDiscountPct' in defaultDraft, false);
+  assert.equal('targetSafeLtvPct' in defaultDraft, false);
+  assert.equal('discountLadderEnabled' in defaultDraft, false);
 
-  // 跨字段：targetExitCrRatioPct 须严格高于 100 - minDiscountPct
-  assert.equal(validateFlashLoopConfigDraft({ ...defaultDraft, minDiscountPct: '8', targetExitCrRatioPct: '92' }).ok, false);
-  // 跨字段：emergencyDeLoopLtvPct 须至少高于 targetSafeLtvPct + 3
-  assert.equal(validateFlashLoopConfigDraft({ ...defaultDraft, targetSafeLtvPct: '70', emergencyDeLoopLtvPct: '72.9' }).ok, false);
-  assert.equal(validateFlashLoopConfigDraft({ ...defaultDraft, targetSafeLtvPct: '70', emergencyDeLoopLtvPct: '73' }).ok, true);
+  // 阶梯是唯一入场配置，至少 1 档
+  const emptyLadder = validateFlashLoopConfigDraft({ ...defaultDraft, discountLadder: [] });
+  assert.equal(emptyLadder.ok, false);
+  if (!emptyLadder.ok) assert.match(emptyLadder.error, /至少须配置 1 个档位/);
+
+  // 边界下限 / 上限拒绝（逐档）
+  assert.equal(validateFlashLoopConfigDraft(withRung0({ minDiscountPct: String(FLASH_LOOP_CONFIG_BOUNDS.minDiscountPct.min - 0.1) })).ok, false);
+  assert.equal(validateFlashLoopConfigDraft(withRung0({ targetSafeLtvPct: String(FLASH_LOOP_CONFIG_BOUNDS.targetSafeLtvPct.max + 1) })).ok, false);
+
+  // 跨字段：targetExitCrRatioPct 须严格高于 100 - 首档折价
+  assert.equal(validateFlashLoopConfigDraft(withRung0({ minDiscountPct: '8' }, { targetExitCrRatioPct: '92' })).ok, false);
+  assert.equal(validateFlashLoopConfigDraft(withRung0({ minDiscountPct: '8' }, { targetExitCrRatioPct: '92.01' })).ok, true);
+  // 跨字段：emergencyDeLoopLtvPct 须至少高于各档目标 LTV 最大值 + 3
+  assert.equal(validateFlashLoopConfigDraft(withRung0({ targetSafeLtvPct: '70' }, { emergencyDeLoopLtvPct: '72.9' })).ok, false);
+  assert.equal(validateFlashLoopConfigDraft(withRung0({ targetSafeLtvPct: '70' }, { emergencyDeLoopLtvPct: '73' })).ok, true);
+  const twoRungs = {
+    ...defaultDraft,
+    discountLadder: [
+      { minDiscountPct: '8', maxDebtSharePct: '50', targetSafeLtvPct: '60', offHoursMaxSafeLtvPct: '55' },
+      { minDiscountPct: '12', maxDebtSharePct: '100', targetSafeLtvPct: '72', offHoursMaxSafeLtvPct: '60' },
+    ],
+  };
+  assert.equal(validateFlashLoopConfigDraft({ ...twoRungs, emergencyDeLoopLtvPct: '74.9' }).ok, false);
+  const twoRungsOk = validateFlashLoopConfigDraft({ ...twoRungs, emergencyDeLoopLtvPct: '75' });
+  assert.equal(twoRungsOk.ok, true);
+  if (twoRungsOk.ok) {
+    // 兼容镜像：基础三项等于首档、阶梯开关恒为 true，后端可原样接受
+    assert.equal(twoRungsOk.config.discountLadderEnabled, true);
+    assert.equal(twoRungsOk.config.minDiscountPct, 8);
+    assert.equal(twoRungsOk.config.targetSafeLtvPct, 60);
+    assert.equal(twoRungsOk.config.offHoursMaxSafeLtvPct, 55);
+    assert.deepEqual(validateFlashLoopConfig(twoRungsOk.config), twoRungsOk.config);
+  }
+  // 最高档须低于防接飞刀上限
+  assert.equal(validateFlashLoopConfigDraft({ ...twoRungs, emergencyDeLoopLtvPct: '75', maxDiscountPct: '12' }).ok, false);
+
+  // 页面不提供 enabled / minMorphoAvailableUsdc / maxMorphoBorrowApyPct 输入框，草稿与提交原样携带已保存值
+  const carried = validateFlashLoopConfigDraft(flashLoopConfigToDraft({
+    ...DEFAULT_FLASH_LOOP_CONFIG,
+    enabled: false,
+    minMorphoAvailableUsdc: 250_000,
+    maxMorphoBorrowApyPct: 33,
+  }));
+  assert.equal(carried.ok, true);
+  if (carried.ok) {
+    assert.equal(carried.config.enabled, false);
+    assert.equal(carried.config.minMorphoAvailableUsdc, 250_000);
+    assert.equal(carried.config.maxMorphoBorrowApyPct, 33);
+  }
+  // 旧形态（阶梯关闭）载入草稿时按基础三项合成一档；保存后写成阶梯开启
+  const legacyDraft = flashLoopConfigToDraft({
+    ...DEFAULT_FLASH_LOOP_CONFIG,
+    discountLadderEnabled: false,
+    discountLadder: [{ minDiscountPct: 15, maxDebtSharePct: 100, targetSafeLtvPct: 70, offHoursMaxSafeLtvPct: 60 }],
+    minDiscountPct: 12,
+    targetSafeLtvPct: 60,
+    offHoursMaxSafeLtvPct: 50,
+  });
+  assert.deepEqual(legacyDraft.discountLadder, [{ minDiscountPct: '12', maxDebtSharePct: '100', targetSafeLtvPct: '60', offHoursMaxSafeLtvPct: '50' }]);
+  const legacySaved = validateFlashLoopConfigDraft(legacyDraft);
+  assert.equal(legacySaved.ok, true);
+  if (legacySaved.ok) {
+    assert.equal(legacySaved.config.discountLadderEnabled, true);
+    assert.deepEqual(legacySaved.config.discountLadder, [{ minDiscountPct: 12, maxDebtSharePct: 100, targetSafeLtvPct: 60, offHoursMaxSafeLtvPct: 50 }]);
+  }
+  // 高级区字段出错才返回高级区错误（用于自动展开高级参数）
+  assert.equal(flashLoopAdvancedDraftError(defaultDraft), null);
+  assert.equal(flashLoopAdvancedDraftError({ ...defaultDraft, discountLadder: [] }), null);
+  assert.match(flashLoopAdvancedDraftError({ ...defaultDraft, cooldownSec: '5' }) ?? '', /STRC 急跌后暂停开仓/);
+  assert.notEqual(flashLoopAdvancedDraftError({ ...defaultDraft, maxSlippageBps: '9999' }), null);
   // 跨字段：priorityFeeGwei 不能大于 maxGasGwei
   assert.equal(validateFlashLoopConfigDraft({ ...defaultDraft, maxGasGwei: '10', priorityFeeGwei: '12' }).ok, false);
 
@@ -322,8 +395,8 @@ test('循环贷策略配置前端校验与后端 FLASH_LOOP_CONFIG_BOUNDS / vali
   assert.equal('wsRpcUrl' in defaultDraft, false);
 
   // Phase 1/2 策略配置边界与跨字段校验（含 minCappedCr/hedgeMaxSpreadBps 放宽边界，已移除 exitMaxBorrowApyPct 干扰）
-  assert.equal(validateFlashLoopConfigDraft({ ...defaultDraft, minDiscountPct: '15', maxDiscountPct: '15' }).ok, false);
-  assert.equal(validateFlashLoopConfigDraft({ ...defaultDraft, targetSafeLtvPct: '60', offHoursMaxSafeLtvPct: '61' }).ok, false);
+  assert.equal(validateFlashLoopConfigDraft(withRung0({ minDiscountPct: '15' }, { maxDiscountPct: '15' })).ok, false);
+  assert.equal(validateFlashLoopConfigDraft(withRung0({ targetSafeLtvPct: '60', offHoursMaxSafeLtvPct: '61' })).ok, false);
   assert.equal(validateFlashLoopConfigDraft({ ...defaultDraft, minCappedCr: '0.09' }).ok, false);
   assert.equal(validateFlashLoopConfigDraft({ ...defaultDraft, hedgeMaxSpreadBps: '501' }).ok, false);
   assert.equal(validateFlashLoopConfigDraft({ ...defaultDraft, maxBribeEth: '1.1' }).ok, false);
@@ -335,7 +408,7 @@ test('循环贷策略配置前端校验与后端 FLASH_LOOP_CONFIG_BOUNDS / vali
     maxDiscountPct: '28',
     crDropStepPct: '10',
     minCappedCr: '0.15',
-    offHoursMaxSafeLtvPct: '55',
+    discountLadder: [{ ...defaultDraft.discountLadder[0]!, offHoursMaxSafeLtvPct: '55' }],
     hedgeMaxSpreadBps: '450',
     mevShareEnabled: true,
     dynamicPriorityFee: false,
@@ -479,26 +552,56 @@ test('金库静态 GuardConfig 护栏常数收窄至合理单价区间且跨边�
   // 市场切换自动联动未改动默认值，保留用户自定义字段；前端表单按市场校验折价下限
   const baseDraft = flashLoopConfigToDraft(DEFAULT_FLASH_LOOP_CONFIG);
   const switchedToApx = applyFlashLoopMarketSwitchToDraft(baseDraft, 'apyusd-apxusd');
+  const rung0 = (draft: typeof baseDraft, minDiscountPct: string) => ({
+    ...draft,
+    discountLadder: [{ ...draft.discountLadder[0]!, minDiscountPct }, ...draft.discountLadder.slice(1)],
+  });
   assert.equal(switchedToApx.marketKey, 'apyusd-apxusd');
-  assert.equal(switchedToApx.minDiscountPct, '3.5');
+  assert.deepEqual(switchedToApx.discountLadder, [{ minDiscountPct: '3.5', maxDebtSharePct: '100', targetSafeLtvPct: '65', offHoursMaxSafeLtvPct: '58' }]);
   assert.equal(switchedToApx.targetExitCrRatioPct, '98.5');
   assert.equal(switchedToApx.enableBinanceHedge, false);
   assert.equal(validateFlashLoopConfigDraft(switchedToApx).ok, true);
-  assert.equal(validateFlashLoopConfigDraft({ ...switchedToApx, minDiscountPct: '2.9' }).ok, false);
-  assert.equal(validateFlashLoopConfigDraft({ ...baseDraft, minDiscountPct: '3.5' }).ok, false);
+  assert.equal(validateFlashLoopConfigDraft(rung0(switchedToApx, '2.9')).ok, false);
+  assert.equal(validateFlashLoopConfigDraft(rung0(baseDraft, '3.5')).ok, false);
+  // 切回原市场时未自定义的阶梯同步回该市场默认
+  assert.deepEqual(applyFlashLoopMarketSwitchToDraft(switchedToApx, 'apyusd-usdc').discountLadder, baseDraft.discountLadder);
 
-  const customDraft = { ...baseDraft, minDiscountPct: '11' };
+  // 自定义阶梯：切换市场与「应用当前市场推荐」都不覆盖
+  const customDraft = rung0(baseDraft, '11');
   const switchedCustom = applyFlashLoopMarketSwitchToDraft(customDraft, 'apyusd-apxusd');
-  assert.equal(switchedCustom.minDiscountPct, '11');
+  assert.equal(switchedCustom.discountLadder[0]!.minDiscountPct, '11');
   assert.equal(switchedCustom.targetExitCrRatioPct, '98.5');
-  assert.equal(applyFlashLoopMarketPresetToDraft(switchedCustom).minDiscountPct, '3.5');
+  assert.equal(applyFlashLoopMarketPresetToDraft(switchedCustom).discountLadder[0]!.minDiscountPct, '11');
+
+  // 多档预设仅点击填入；未改动的预设随市场切换同步为目标市场的预设
+  const usdcPreset = applyFlashLoopDiscountLadderPresetToDraft(baseDraft);
+  assert.equal(usdcPreset.discountLadder.length, FLASH_LOOP_DISCOUNT_LADDER_PRESETS['apyusd-usdc'].length);
+  assert.equal(usdcPreset.discountLadder[0]!.minDiscountPct, String(FLASH_LOOP_DISCOUNT_LADDER_PRESETS['apyusd-usdc'][0]!.minDiscountPct));
+  const apxPresetDraft = applyFlashLoopMarketSwitchToDraft(usdcPreset, 'apyusd-apxusd');
+  assert.equal(apxPresetDraft.discountLadder[0]!.minDiscountPct, String(FLASH_LOOP_DISCOUNT_LADDER_PRESETS['apyusd-apxusd'][0]!.minDiscountPct));
+  // 未切市场但阶梯仍是另一市场的默认时，「应用当前市场推荐」同步为当前市场默认
+  const staleMarket = { ...baseDraft, marketKey: 'apyusd-apxusd' as const };
+  assert.equal(applyFlashLoopMarketPresetToDraft(staleMarket).discountLadder[0]!.minDiscountPct, '3.5');
+
+  // 页面静态防线：阶梯卡片始终显示、最后一档不可删；基础三项、阶梯开关、enabled 与两项门禁输入框已移除；高级参数受控折叠
+  assert.match(flTabSrc, /discountLadder\.length <= 1/);
+  assert.doesNotMatch(flTabSrc, /draftField\('minDiscountPct'/);
+  assert.doesNotMatch(flTabSrc, /draftField\('targetSafeLtvPct'/);
+  assert.doesNotMatch(flTabSrc, /draftField\('offHoursMaxSafeLtvPct'/);
+  assert.doesNotMatch(flTabSrc, /draftField\('minMorphoAvailableUsdc'/);
+  assert.doesNotMatch(flTabSrc, /draftField\('maxMorphoBorrowApyPct'/);
+  assert.doesNotMatch(flTabSrc, /discountLadderEnabled/);
+  assert.doesNotMatch(flTabSrc, /draftState\.draft\.enabled\b/);
+  assert.match(flTabSrc, /open=\{advOpen\}/);
+  assert.match(flTabSrc, /if \(advancedDraftError\) setAdvOpen\(true\)/);
+  assert.match(flTabSrc, /STRC 急跌后暂停开仓/);
 });
 
 test('防周末陈旧 CR 杠杆与健康因子预览与后端 computeRealAnchorLtvCapBps 精确一致', () => {
   // 周末 STRC 走弱：cappedCr 停在 0.96，liveEstimatedCr 跌至 0.84
   const weekend = previewFlashLoopLeverage({
     equityUsdc: 2_000,
-    targetSafeLtvPct: 65,
+    discountLadder: [{ minDiscountPct: 8, maxDebtSharePct: 100, targetSafeLtvPct: 65, offHoursMaxSafeLtvPct: 58 }],
     vaultMaxLtvBps: 6_800,
     cappedCr: 0.96,
     liveEstimatedCr: 0.84,
@@ -506,7 +609,6 @@ test('防周末陈旧 CR 杠杆与健康因子预览与后端 computeRealAnchorL
     oraclePriceUsdc: 1.40,
     morphoAvailableUsdc: 500_000,
     morphoLiquidityBufferPct: 85,
-    minMorphoAvailableUsdc: 100_000,
     currentDebtUsdc: 0,
     maxTotalDebtUsdc: 50_000,
   });
@@ -517,21 +619,35 @@ test('防周末陈旧 CR 杠杆与健康因子预览与后端 computeRealAnchorL
   assert.ok(weekend.estRealAnchorHf! < weekend.estOracleHf!, '周一补跌后真实锚 HF 应低于陈旧预言机 HF');
   assert.ok(weekend.estRealAnchorHf! > 1.25, '钳制后周一开盘补跌仍应保持充裕安全边际');
 
-  // Morpho 可用流动性不足最低准入
-  const dryMorpho = previewFlashLoopLeverage({
+  // Morpho 可借额不再设最低准入：缓冲后可借额小于规划量时按可借额缩量，为零时不开杠杆
+  const smallPoolInput = {
     equityUsdc: 2_000,
-    targetSafeLtvPct: 65,
+    discountLadder: [{ minDiscountPct: 8, maxDebtSharePct: 100, targetSafeLtvPct: 65, offHoursMaxSafeLtvPct: 58 }],
     vaultMaxLtvBps: 6_800,
     cappedCr: 0.90,
     liveEstimatedCr: 0.90,
     spotApyPriceUsdc: 1.20,
     oraclePriceUsdc: 1.32,
-    morphoAvailableUsdc: 50_000,
+    morphoAvailableUsdc: 3_000,
     morphoLiquidityBufferPct: 85,
-    minMorphoAvailableUsdc: 100_000,
-  });
+  };
+  const smallPool = previewFlashLoopLeverage(smallPoolInput);
+  assert.equal(smallPool.valid, true);
+  assert.equal(smallPool.cappedBy, 'morpho_liquidity');
+  assert.equal(smallPool.estFlashUsdc, 2_550);
+  const dryMorpho = previewFlashLoopLeverage({ ...smallPoolInput, morphoAvailableUsdc: 0 });
   assert.equal(dryMorpho.cappedBy, 'morpho_liquidity');
   assert.equal(dryMorpho.estFlashUsdc, 0);
+
+  // 折价未到首档时按首档预览（与手动开仓一致），命中档位为空
+  const belowFirst = previewFlashLoopLeverage({
+    ...smallPoolInput,
+    morphoAvailableUsdc: 1_000_000,
+    currentDiscountPct: 5,
+  });
+  assert.equal(belowFirst.activeLadderRungIndex, null);
+  assert.equal(belowFirst.targetOracleLtvCapBps, 6_500);
+  assert.match(belowFirst.note, /未达首档 8%/);
 });
 
 test('MorphoLoopVault profile.json 导入、5 元组绑定校验与全部 17 项冷钱包 Owner Calldata + 中性 Safe JSON 对齐后端', () => {
@@ -705,12 +821,21 @@ test('实盘启动预检、3 步清单、二次确认文案、UnlockReceipt 3–
     }), null) ?? '',
     /锁定/,
   );
-  assert.match(
+  // Morpho 借款利率与可借流动性不再作为启动门禁（由求解器按交易后利率与可借额决定规模）
+  assert.equal(
     flashLoopLiveStartBlocker(makeReadyState({
-      morpho: { ...ready.morpho, borrowApy: 0.45 },
-    }), null) ?? '',
-    /借款年化/,
+      morpho: { ...ready.morpho, borrowApy: 0.45, availableUsdc: 1_000 },
+    }), null),
+    null,
   );
+  // 本金只要不低于单笔下限即可启动，不足单笔本金时由引擎按余额缩量
+  const lowBal = makeReadyState();
+  lowBal.wallet.onchain!.positionState!.loanBalance = '150000000';
+  assert.equal(flashLoopLiveStartBlocker(lowBal, null), null);
+  assert.equal(flashLoopReadyChecklist(lowBal).steps[1]!.done, true);
+  lowBal.wallet.onchain!.positionState!.loanBalance = '99999999';
+  assert.match(flashLoopLiveStartBlocker(lowBal, null) ?? '', /低于单笔自有本金下限 100 USDC/);
+  assert.equal(flashLoopReadyChecklist(lowBal).steps[1]!.done, false);
   assert.match(
     flashLoopLiveStartBlocker(makeReadyState({
       binance: { ...ready.binance, externalConflict: '已有外部 STRCUSDT 仓位' },
@@ -1604,7 +1729,7 @@ test('Phase 0 P0-1 / P1-3 / P1-4 / P2-7 / P2-8 / P3-5 与 v2 全量冷钱包安�
   assert.equal(rawLoanToNumber(10_000n * 10n ** 6n, 6), 10_000);
   const apxLevPrev = previewFlashLoopLeverage({
     equityUsdc: 2000,
-    targetSafeLtvPct: 60,
+    discountLadder: [{ minDiscountPct: 3.5, maxDebtSharePct: 100, targetSafeLtvPct: 60, offHoursMaxSafeLtvPct: 58 }],
     vaultMaxLtvBps: 6800,
     cappedCr: 1.0,
     liveEstimatedCr: 1.0,
@@ -1612,7 +1737,6 @@ test('Phase 0 P0-1 / P1-3 / P1-4 / P2-7 / P2-8 / P3-5 与 v2 全量冷钱包安�
     oraclePriceUsdc: 1.05,
     morphoAvailableUsdc: 200_000,
     morphoLiquidityBufferPct: 20,
-    minMorphoAvailableUsdc: 10_000,
     currentDebtUsdc: rawLoanToNumber(10_000n * 10n ** 18n, 18),
     maxTotalDebtUsdc: 50_000,
   });
@@ -3345,12 +3469,10 @@ test('R3 Round-2 前端与冷钱包安全复审回归（循环贷金库）：own
 
 test('动态折价阶梯入场前端 1:1 校验、推荐预设、杠杆预演、护栏推荐联动与防内联样式门禁', () => {
   const baseDraft = flashLoopConfigToDraft(DEFAULT_FLASH_LOOP_CONFIG);
-  assert.equal(baseDraft.discountLadderEnabled, false);
-  assert.deepEqual(baseDraft.discountLadder, []);
+  assert.deepEqual(baseDraft.discountLadder, [{ minDiscountPct: '8', maxDebtSharePct: '100', targetSafeLtvPct: '65', offHoursMaxSafeLtvPct: '58' }]);
 
   // 1) 一键填入推荐 3 档与市场切换联动（含 1:1 后端镜像校验）
   const usdcPresetDraft = applyFlashLoopDiscountLadderPresetToDraft(baseDraft, 'apyusd-usdc');
-  assert.equal(usdcPresetDraft.discountLadderEnabled, true);
   assert.equal(usdcPresetDraft.discountLadder.length, 3);
   const usdcValid = validateFlashLoopConfigDraft(usdcPresetDraft);
   assert.equal(usdcValid.ok, true);
@@ -3367,7 +3489,7 @@ test('动态折价阶梯入场前端 1:1 校验、推荐预设、杠杆预演、
   // 新增档位 helper + 超过 5 档与递增/非递减/emergencyDeLoop 约束 1:1 拦截
   const nextRung = createNextLadderRungDraft(usdcPresetDraft);
   assert.equal(nextRung.minDiscountPct, '14');
-  assert.equal(validateFlashLoopConfigDraft({ ...baseDraft, discountLadderEnabled: true, discountLadder: [] }).ok, false);
+  assert.equal(validateFlashLoopConfigDraft({ ...baseDraft, discountLadder: [] }).ok, false);
   assert.equal(
     validateFlashLoopConfigDraft({
       ...usdcPresetDraft,
@@ -3396,7 +3518,6 @@ test('动态折价阶梯入场前端 1:1 校验、推荐预设、杠杆预演、
   // 2) previewFlashLoopLeverage 命中高档且受金库 maxLtvBps=6800 钳制时显式标出 vaultMaxLtvClamped
   const clampedPrev = previewFlashLoopLeverage({
     equityUsdc: 2_000,
-    targetSafeLtvPct: 65,
     vaultMaxLtvBps: 6_800,
     cappedCr: 0.90,
     liveEstimatedCr: 0.90,
@@ -3404,10 +3525,8 @@ test('动态折价阶梯入场前端 1:1 校验、推荐预设、杠杆预演、
     oraclePriceUsdc: 1.32,
     morphoAvailableUsdc: 500_000,
     morphoLiquidityBufferPct: 85,
-    minMorphoAvailableUsdc: 100_000,
     currentDebtUsdc: 0,
     maxTotalDebtUsdc: 50_000,
-    discountLadderEnabled: true,
     discountLadder: FLASH_LOOP_DISCOUNT_LADDER_PRESETS['apyusd-usdc'],
     currentDiscountPct: 12.5,
     offHours: false,
@@ -3422,7 +3541,6 @@ test('动态折价阶梯入场前端 1:1 校验、推荐预设、杠杆预演、
   // 2b) P2-2 回归：无链上 vaultState（观察模式）按 LLTV-400 (8200) 口径预演且不误报 vaultMaxLtvClamped
   const observePrev = previewFlashLoopLeverage({
     equityUsdc: 2_000,
-    targetSafeLtvPct: 65,
     vaultMaxLtvBps: 8_200,
     hasOnchainVaultState: false,
     cappedCr: 0.90,
@@ -3431,10 +3549,8 @@ test('动态折价阶梯入场前端 1:1 校验、推荐预设、杠杆预演、
     oraclePriceUsdc: 1.32,
     morphoAvailableUsdc: 500_000,
     morphoLiquidityBufferPct: 85,
-    minMorphoAvailableUsdc: 100_000,
     currentDebtUsdc: 0,
     maxTotalDebtUsdc: 50_000,
-    discountLadderEnabled: true,
     discountLadder: FLASH_LOOP_DISCOUNT_LADDER_PRESETS['apyusd-usdc'],
     currentDiscountPct: 12.5,
     offHours: false,
@@ -3467,7 +3583,7 @@ test('动态折价阶梯入场前端 1:1 校验、推荐预设、杠杆预演、
       config: usdcValid.config,
       anchor: { ...ready.anchor, vaultMaxLtvClamped: true },
     });
-    assert.match(confirmText, /动态折价阶梯：已启用/);
+    assert.match(confirmText, /折价阶梯（3 档）/);
     assert.match(confirmText, /金库 maxLtvBps 钳制告警/);
   }
   const normOffline = normalizeOfflineFlashState(

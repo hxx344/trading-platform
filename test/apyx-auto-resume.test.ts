@@ -1104,17 +1104,10 @@ test('R3 审查回归 P0-1/P0-2/P1-1/P1-2/P1-3/P1-4/P2-2/P2-3：日亏按 intent
     await flC.start({ requestId: 'r3c-live', mode: 'live', expectedRevision: 2, confirmWallet: FL_VAULT_ADDR }, 's1');
     await flC.drain();
 
-    // P1-1(无仓瞬态高利率): 走 pending 退避，利率回落后自动恢复
+    // 借款利率高于已保存的 maxMorphoBorrowApyPct 不再延后自动恢复
     borrowApy = 0.45;
     now += 2_000;
     flC = mkFlC();
-    await flC.maintenanceTick();
-    assert.equal(flC.stateView().status, 'stopped');
-    assert.equal(flC.stateView().autoResume?.state, 'pending', '无仓高借贷利率应走瞬态重试而非永久销毁意图');
-    assert.ok(flC.store.getRuntimeIntentRaw());
-
-    borrowApy = 0.08;
-    now += 2_000;
     await flC.maintenanceTick();
     assert.equal(flC.stateView().status, 'running');
     assert.equal(flC.stateView().autoResume?.state, 'resumed');

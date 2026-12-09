@@ -1418,7 +1418,6 @@ export interface OptimalFlashLoopSizeInput {
   morphoTotalSupplyLoanRaw: bigint;
   morphoTotalBorrowLoanRaw: bigint;
   morphoLiquidityBufferPct: number;
-  minMorphoAvailableLoanRaw: bigint;
   /** 交易后利用率硬顶（bps，默认 9200 = 92%）。 */
   maxPostUtilizationBps?: number;
   /** 当前 Morpho 借款 APY（%）。 */
@@ -1507,6 +1506,128 @@ interface CandidateEval {
  * 在 <1ms 内沿 Curve StableSwap-NG 精确冲击曲线执行三分搜索，求解最大化净期望收益的 (E*, F*)，
  * 联合遵守真实锚 LTV、u_post <= 92% 拐点护栏、maxLeverage、maxDiscountPct 与 Morpho/金库硬顶。
  */
+interface OpenNetEvParams {
+  loanUnitNum: number;
+  loanTokenPriceUsd: number;
+  exitValuePerApyUsd: number;
+  vaultRateFloat: number;
+  effectiveAnchorCr: number;
+  anchorForExit: number;
+  hedgeEnabled: boolean;
+  hedgeRatio: number;
+  hedgeRoundTripCostBps: number;
+  strcFundingAnnualizedPct: number;
+  apyNativeYieldPct: number;
+  holdDays: number;
+  bribeSharePct: number;
+  maxBribeUsd: number;
+  gasCostUsd: number;
+}
+
+interface OpenNetEvBreakdown {
+  grossEdgeUsd: number;
+  hedgeCostUsd: number;
+  fundingCostUsd: number;
+  borrowInterestUsd: number;
+  yieldOffsetUsd: number;
+  bribeUsd: number;
+  netEvUsd: number;
+}
+
+function computeOpenNetEvBreakdown(
+  p: OpenNetEvParams,
+  trade: { totalLoanRaw: bigint; flashAmountLoanRaw: bigint; colOut18: bigint; postBorrowApyPct: number },
+): OpenNetEvBreakdown {
+  const totalUsd = (Number(trade.totalLoanRaw) / p.loanUnitNum) * p.loanTokenPriceUsd;
+  const flashUsd = (Number(trade.flashAmountLoanRaw) / p.loanUnitNum) * p.loanTokenPriceUsd;
+  const apyUnits = Number(trade.colOut18 / 10n ** 10n) / 1e8;
+  const expectedExitUsd = apyUnits * p.exitValuePerApyUsd;
+  const grossEdgeUsd = expectedExitUsd - totalUsd;
+
+  // 对冲双边成本 + 负资金费成本
+  const hedgeNotionalUsd = p.hedgeEnabled ? apyUnits * p.vaultRateFloat * p.effectiveAnchorCr * p.hedgeRatio : 0;
+  const hedgeCostUsd = hedgeNotionalUsd * (p.hedgeRoundTripCostBps / 10_000);
+  // 仅当资金费率为负（空头支付多头）时计为净成本，正资费不夸大预期
+  const negFundingAnnual = Math.max(0, -p.strcFundingAnnualizedPct) / 100;
+  const fundingCostUsd = hedgeNotionalUsd * negFundingAnnual * (p.holdDays / 365);
+
+  // 交易后 Morpho 借款利息（含 90% 拐点 4x 陡峭惩罚）与 apyUSD 原生生息抵扣
+  const borrowInterestUsd = flashUsd * (trade.postBorrowApyPct / 100) * (p.holdDays / 365);
+  const yieldOffsetUsd = (apyUnits * p.vaultRateFloat * p.anchorForExit * p.loanTokenPriceUsd) * (p.apyNativeYieldPct / 100) * (p.holdDays / 365);
+
+  const preBribeEv = grossEdgeUsd - hedgeCostUsd - borrowInterestUsd - fundingCostUsd + yieldOffsetUsd - p.gasCostUsd;
+  const bribeUsd = preBribeEv > 0 && p.maxBribeUsd > 0
+    ? Math.min(p.maxBribeUsd, preBribeEv * p.bribeSharePct)
+    : 0;
+  return { grossEdgeUsd, hedgeCostUsd, fundingCostUsd, borrowInterestUsd, yieldOffsetUsd, bribeUsd, netEvUsd: preBribeEv - bribeUsd };
+}
+
+export interface FlashLoopOpenNetEvInput {
+  marketKey: FlashLoopMarketKey;
+  totalLoanRaw: bigint;
+  flashAmountLoanRaw: bigint;
+  estimatedColOut18: bigint;
+  vaultRate18: bigint;
+  effectiveAnchorCr: number;
+  targetExitCrRatioPct: number;
+  currentBorrowApyPct: number;
+  /** 供给或借款总额读不到时传 null：交易后利率按拐点陡峭倍数保守估算。 */
+  morphoTotalSupplyLoanRaw: bigint | null;
+  morphoTotalBorrowLoanRaw: bigint | null;
+  gasCostUsd: number;
+  loanTokenPriceUsd: number;
+  hedgeEnabled: boolean;
+  hedgeRatio: number;
+  strcFundingAnnualizedPct: number;
+  maxBribeUsd: number;
+}
+
+export const FLASH_LOOP_MIN_NET_EV_USD = 5;
+
+/**
+ * 不经 solveOptimalFlashLoopSize 定规模的自动开仓（外部报价重算、本地池数据缺失）用同一口径复核净期望收益，
+ * 否则这些路径在高借款利率下没有任何利息约束。
+ */
+export function estimateFlashLoopOpenNetEv(input: FlashLoopOpenNetEvInput): { netEvUsd: number; postBorrowApyPct: number; minNetEvUsd: number } {
+  const spec = getFlashLoopMarket(input.marketKey);
+  const hedgeEnabled = spec.requiresStrcHedge && input.hedgeEnabled;
+  const vaultRateFloat = Number(input.vaultRate18) / 1e18;
+  const anchorForExit = input.marketKey === 'apyusd-apxusd' ? 1 : input.effectiveAnchorCr;
+  const hasPoolTotals = input.morphoTotalSupplyLoanRaw !== null && input.morphoTotalBorrowLoanRaw !== null;
+  const postBorrowApyPct = estimatePostTradeBorrowApyPct(
+    input.currentBorrowApyPct,
+    hasPoolTotals ? input.morphoTotalSupplyLoanRaw! : 0n,
+    hasPoolTotals ? input.morphoTotalBorrowLoanRaw! : 0n,
+    input.flashAmountLoanRaw,
+  );
+  const { netEvUsd } = computeOpenNetEvBreakdown(
+    {
+      loanUnitNum: Number(10n ** BigInt(spec.loanDecimals)),
+      loanTokenPriceUsd: input.loanTokenPriceUsd,
+      exitValuePerApyUsd: anchorForExit * vaultRateFloat * (input.targetExitCrRatioPct / 100) * input.loanTokenPriceUsd,
+      vaultRateFloat,
+      effectiveAnchorCr: input.effectiveAnchorCr,
+      anchorForExit,
+      hedgeEnabled,
+      hedgeRatio: hedgeEnabled ? input.hedgeRatio : 0,
+      hedgeRoundTripCostBps: hedgeEnabled ? 18 : 0,
+      strcFundingAnnualizedPct: hedgeEnabled ? input.strcFundingAnnualizedPct : 0,
+      apyNativeYieldPct: 8,
+      holdDays: 3,
+      bribeSharePct: 0.2,
+      maxBribeUsd: Math.max(0, input.maxBribeUsd),
+      gasCostUsd: input.gasCostUsd,
+    },
+    {
+      totalLoanRaw: input.totalLoanRaw,
+      flashAmountLoanRaw: input.flashAmountLoanRaw,
+      colOut18: input.estimatedColOut18,
+      postBorrowApyPct,
+    },
+  );
+  return { netEvUsd, postBorrowApyPct, minNetEvUsd: FLASH_LOOP_MIN_NET_EV_USD };
+}
+
 export function solveOptimalFlashLoopSize(input: OptimalFlashLoopSizeInput): OptimalFlashLoopSizeResult {
   const marketKey = input.marketKey ?? 'apyusd-usdc';
   const spec = getFlashLoopMarket(marketKey);
@@ -1522,7 +1643,7 @@ export function solveOptimalFlashLoopSize(input: OptimalFlashLoopSizeInput): Opt
   const apyNativeYieldPct = input.apyNativeYieldPct ?? 8;
   const bribeSharePct = Math.max(0, Math.min(0.5, input.bribeSharePct ?? 0.2));
   const maxBribeUsd = Math.max(0, input.maxBribeUsd ?? 0);
-  const minNetEvUsd = input.minNetEvUsd ?? 5;
+  const minNetEvUsd = input.minNetEvUsd ?? FLASH_LOOP_MIN_NET_EV_USD;
 
   const empty = (reason: string, targetLtv = 0): OptimalFlashLoopSizeResult => ({
     ok: false,
@@ -1574,9 +1695,6 @@ export function solveOptimalFlashLoopSize(input: OptimalFlashLoopSizeInput): Opt
     return empty('安全 LTV 上限为零', 0);
   }
 
-  if (input.morphoAvailableLoanRaw < input.minMorphoAvailableLoanRaw) {
-    return empty('Morpho 市场可用流动性低于最低准入门槛', targetOracleLtvCapBps);
-  }
   if (input.vaultCurrentDebtLoanRaw >= input.vaultMaxTotalDebtLoanRaw) {
     return empty('金库当前负债已达总债务上限', targetOracleLtvCapBps);
   }
@@ -1641,6 +1759,23 @@ export function solveOptimalFlashLoopSize(input: OptimalFlashLoopSizeInput): Opt
   const anchorForExit = marketKey === 'apyusd-apxusd' ? 1 : input.effectiveAnchorCr;
   // 每 1 apyUSD 预期退出价值（以 USD 计）
   const exitValuePerApyUsd = anchorForExit * vaultRateFloat * exitRatio * loanTokenPriceUsd;
+  const evParams: OpenNetEvParams = {
+    loanUnitNum,
+    loanTokenPriceUsd,
+    exitValuePerApyUsd,
+    vaultRateFloat,
+    effectiveAnchorCr: input.effectiveAnchorCr,
+    anchorForExit,
+    hedgeEnabled,
+    hedgeRatio,
+    hedgeRoundTripCostBps,
+    strcFundingAnnualizedPct,
+    apyNativeYieldPct,
+    holdDays,
+    bribeSharePct,
+    maxBribeUsd,
+    gasCostUsd: input.gasCostUsd,
+  };
 
   const evaluateTotal = (totalLoanRaw: bigint): CandidateEval | null => {
     if (totalLoanRaw <= 0n) return null;
@@ -1702,28 +1837,12 @@ export function solveOptimalFlashLoopSize(input: OptimalFlashLoopSizeInput): Opt
       flashAmountLoanRaw,
     );
 
-    const totalUsd = (Number(totalLoanRaw) / loanUnitNum) * loanTokenPriceUsd;
-    const flashUsd = (Number(flashAmountLoanRaw) / loanUnitNum) * loanTokenPriceUsd;
-    const apyUnits = Number(localQuote.expectedOutRaw / 10n ** 10n) / 1e8;
-    const expectedExitUsd = apyUnits * exitValuePerApyUsd;
-    const grossEdgeUsd = expectedExitUsd - totalUsd;
-
-    // 对冲双边成本 + 负资金费成本
-    const hedgeNotionalUsd = hedgeEnabled ? apyUnits * vaultRateFloat * input.effectiveAnchorCr * hedgeRatio : 0;
-    const hedgeCostUsd = hedgeNotionalUsd * (hedgeRoundTripCostBps / 10_000);
-    // 仅当资金费率为负（空头支付多头）时计为净成本，正资费不夸大预期
-    const negFundingAnnual = Math.max(0, -strcFundingAnnualizedPct) / 100;
-    const fundingCostUsd = hedgeNotionalUsd * negFundingAnnual * (holdDays / 365);
-
-    // 交易后 Morpho 借款利息（含 90% 拐点 4x 陡峭惩罚）与 apyUSD 原生生息抵扣
-    const borrowInterestUsd = flashUsd * (postBorrowApyPct / 100) * (holdDays / 365);
-    const yieldOffsetUsd = (apyUnits * vaultRateFloat * anchorForExit * loanTokenPriceUsd) * (apyNativeYieldPct / 100) * (holdDays / 365);
-
-    const preBribeEv = grossEdgeUsd - hedgeCostUsd - borrowInterestUsd - fundingCostUsd + yieldOffsetUsd - input.gasCostUsd;
-    const bribeUsd = preBribeEv > 0 && maxBribeUsd > 0
-      ? Math.min(maxBribeUsd, preBribeEv * bribeSharePct)
-      : 0;
-    const netEvUsd = preBribeEv - bribeUsd;
+    const { grossEdgeUsd, hedgeCostUsd, fundingCostUsd, borrowInterestUsd, yieldOffsetUsd, bribeUsd, netEvUsd } = computeOpenNetEvBreakdown(evParams, {
+      totalLoanRaw,
+      flashAmountLoanRaw,
+      colOut18: localQuote.expectedOutRaw,
+      postBorrowApyPct,
+    });
 
     return {
       feasible: true,

@@ -1970,7 +1970,13 @@ test('P1 #5：持久化配置忽略未知键、API 严格拒收未知键，且 s
   // 1) flash-loop-types：持久化读取忽略未知字段并回调，API 严格模式抛 400
   const unknownSeen: string[] = [];
   const persisted = parsePersistedFlashLoopConfig(
-    { ...DEFAULT_FLASH_LOOP_CONFIG, enabled: true, minDiscountPct: 12.5, futureV207Flag: 'ok', extraNum: 99 },
+    {
+      ...DEFAULT_FLASH_LOOP_CONFIG,
+      enabled: true,
+      discountLadder: [{ ...DEFAULT_FLASH_LOOP_CONFIG.discountLadder[0]!, minDiscountPct: 12.5 }],
+      futureV207Flag: 'ok',
+      extraNum: 99,
+    },
     keys => unknownSeen.push(...keys),
   );
   assert.equal(persisted.enabled, true);
@@ -1981,13 +1987,18 @@ test('P1 #5：持久化配置忽略未知键、API 严格拒收未知键，且 s
     /未知配置字段/,
   );
 
-  // 兼容旧版（v0.224.x）忽略未知字段读取 v0.225.0 阶梯配置，且 v0.225.0 无损读取缺少阶梯键的旧配置
+  // 兼容旧版（v0.224.x）忽略未知字段读取阶梯配置；缺少阶梯键的旧配置按基础三项合成一档阶梯
   const upgradedFromV224: Record<string, unknown> = { ...DEFAULT_FLASH_LOOP_CONFIG };
   delete upgradedFromV224.discountLadderEnabled;
   delete upgradedFromV224.discountLadder;
   const parsedOld = parsePersistedFlashLoopConfig(upgradedFromV224);
-  assert.equal(parsedOld.discountLadderEnabled, false);
-  assert.deepEqual(parsedOld.discountLadder, []);
+  assert.equal(parsedOld.discountLadderEnabled, true);
+  assert.deepEqual(parsedOld.discountLadder, [{
+    minDiscountPct: DEFAULT_FLASH_LOOP_CONFIG.minDiscountPct,
+    maxDebtSharePct: 100,
+    targetSafeLtvPct: DEFAULT_FLASH_LOOP_CONFIG.targetSafeLtvPct,
+    offHoursMaxSafeLtvPct: DEFAULT_FLASH_LOOP_CONFIG.offHoursMaxSafeLtvPct,
+  }]);
 
   // 2) 构造真实 v0.206.0 SQLite 库，验证 dry-run、剥离、备份、幂等与 L063 安全检查
   const dir = mkdtempSync(join(tmpdir(), 'apyx-rollback-cli-'));

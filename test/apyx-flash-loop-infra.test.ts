@@ -80,6 +80,7 @@ import {
   curveStableSwapGetDy,
   curveStableSwapGetY,
   estimateAccruedMorphoDebt,
+  estimateFlashLoopOpenNetEv,
   estimatePostTradeBorrowApyPct,
   maxBorrowForUtilizationBps,
   planDeLeverageToTargetLtv,
@@ -159,37 +160,51 @@ test('validateFlashLoopConfig：默认配置合法，且严守全部硬边界与
   assert.equal('wsRpcUrl' in DEFAULT_FLASH_LOOP_CONFIG, false);
   assert.throws(() => validateFlashLoopConfig({ ...DEFAULT_FLASH_LOOP_CONFIG, extra: 1 }), /未知配置字段/);
   assert.throws(() => validateFlashLoopConfig({ ...DEFAULT_FLASH_LOOP_CONFIG, wsRpcUrl: 'wss://eth.example.com/key' }), /未知配置字段/);
-  // 折价越界拒绝（apyusd-usdc 严守 4% 下限；apyusd-apxusd 零 STRC 池下探至 3%）
-  assert.throws(() => validateFlashLoopConfig({ ...DEFAULT_FLASH_LOOP_CONFIG, minDiscountPct: 3.9 }), /最低折价/);
-  assert.throws(() => validateFlashLoopConfig({ ...DEFAULT_FLASH_LOOP_CONFIG, minDiscountPct: 3.5 }), /最低折价/);
-  assert.throws(() => validateFlashLoopConfig({ ...DEFAULT_FLASH_LOOP_CONFIG, minDiscountPct: 40.1 }), /最低折价/);
+  // 折价越界拒绝（apyusd-usdc 严守 4% 下限；apyusd-apxusd 零 STRC 池下探至 3%）：阶梯首档与旧形态合成档同一规则
+  type Rung = (typeof DEFAULT_FLASH_LOOP_CONFIG)['discountLadder'][number];
+  const withRung0 = (base: typeof DEFAULT_FLASH_LOOP_CONFIG, patch: Partial<Rung>) => ({
+    ...base,
+    discountLadder: [{ ...base.discountLadder[0]!, ...patch }],
+  });
+  const legacyShape = { ...DEFAULT_FLASH_LOOP_CONFIG, discountLadderEnabled: false, discountLadder: [] };
+  assert.throws(() => validateFlashLoopConfig(withRung0(DEFAULT_FLASH_LOOP_CONFIG, { minDiscountPct: 3.9 })), /最低折价/);
+  assert.throws(() => validateFlashLoopConfig(withRung0(DEFAULT_FLASH_LOOP_CONFIG, { minDiscountPct: 3.5 })), /最低折价/);
+  assert.throws(() => validateFlashLoopConfig(withRung0(DEFAULT_FLASH_LOOP_CONFIG, { minDiscountPct: 40.1 })), /最低折价/);
+  assert.throws(() => validateFlashLoopConfig({ ...legacyShape, minDiscountPct: 3.9 }), /最低折价/);
+  assert.throws(() => validateFlashLoopConfig({ ...legacyShape, minDiscountPct: 40.1 }), /最低折价/);
   const apxMarketDefault = validateFlashLoopConfig(getDefaultFlashLoopConfigForMarket('apyusd-apxusd'));
   assert.equal(apxMarketDefault.marketKey, 'apyusd-apxusd');
   assert.equal(apxMarketDefault.minDiscountPct, 3.5);
+  assert.deepEqual(apxMarketDefault.discountLadder, [{ minDiscountPct: 3.5, maxDebtSharePct: 100, targetSafeLtvPct: 65, offHoursMaxSafeLtvPct: 58 }]);
   assert.equal(apxMarketDefault.targetExitCrRatioPct, 98.5);
   assert.equal(apxMarketDefault.enableBinanceHedge, false);
   assert.equal(
-    validateFlashLoopConfig({ ...apxMarketDefault, minDiscountPct: 3.0 }).minDiscountPct,
+    validateFlashLoopConfig(withRung0(apxMarketDefault, { minDiscountPct: 3.0 })).minDiscountPct,
     3,
   );
   assert.throws(
-    () => validateFlashLoopConfig({ ...apxMarketDefault, minDiscountPct: 2.9 }),
+    () => validateFlashLoopConfig(withRung0(apxMarketDefault, { minDiscountPct: 2.9 })),
     /最低折价/,
   );
-  // 退出比率必须严格高于开仓上限 (100 - minDiscountPct)
+  // 退出比率必须严格高于首档开仓上限 (100 - 首档折价)
   assert.throws(
-    () => validateFlashLoopConfig({ ...DEFAULT_FLASH_LOOP_CONFIG, minDiscountPct: 10, targetExitCrRatioPct: 90 }),
-    /严格高于最高开仓比率/,
+    () => validateFlashLoopConfig({ ...withRung0(DEFAULT_FLASH_LOOP_CONFIG, { minDiscountPct: 10 }), targetExitCrRatioPct: 90 }),
+    /严格高于首档最高开仓比率/,
   );
-  // emergencyDeLoopLtvPct 须 >= targetSafeLtvPct + 3 且 <= 83
+  // emergencyDeLoopLtvPct 须 >= 各档目标 LTV 最大值 + 3 且 <= 83
   assert.throws(
-    () => validateFlashLoopConfig({ ...DEFAULT_FLASH_LOOP_CONFIG, targetSafeLtvPct: 70, emergencyDeLoopLtvPct: 72.9 }),
+    () => validateFlashLoopConfig({ ...withRung0(DEFAULT_FLASH_LOOP_CONFIG, { targetSafeLtvPct: 70 }), emergencyDeLoopLtvPct: 72.9 }),
     /紧急减仓/,
   );
   assert.throws(
-    () => validateFlashLoopConfig({ ...DEFAULT_FLASH_LOOP_CONFIG, targetSafeLtvPct: 78, emergencyDeLoopLtvPct: 83.1 }),
+    () => validateFlashLoopConfig({ ...withRung0(DEFAULT_FLASH_LOOP_CONFIG, { targetSafeLtvPct: 78 }), emergencyDeLoopLtvPct: 83.1 }),
     /紧急减仓/,
   );
+  // 阶梯开启且非空时基础三项不参与校验：即使基础项越界也以阶梯为准
+  const ignoredBase = validateFlashLoopConfig({ ...DEFAULT_FLASH_LOOP_CONFIG, minDiscountPct: 3.9, targetSafeLtvPct: 80, offHoursMaxSafeLtvPct: 79 });
+  assert.equal(ignoredBase.minDiscountPct, 8);
+  assert.equal(ignoredBase.targetSafeLtvPct, 65);
+  assert.equal(ignoredBase.offHoursMaxSafeLtvPct, 58);
   // priorityFeeGwei 不能超过 maxGasGwei
   assert.throws(
     () => validateFlashLoopConfig({ ...DEFAULT_FLASH_LOOP_CONFIG, maxGasGwei: 10, priorityFeeGwei: 10.5 }),
@@ -257,9 +272,9 @@ test('validateFlashLoopConfig：默认配置合法，且严守全部硬边界与
   assert.equal(findFlashLoopMarketById(FLASH_LOOP_CONTRACTS.morphoApyApxMarketId)?.key, 'apyusd-apxusd');
 
   // 跨字段安全边界与放宽区间检验
-  assert.throws(() => validateFlashLoopConfig({ ...DEFAULT_FLASH_LOOP_CONFIG, minDiscountPct: 12, maxDiscountPct: 12 }), /严格高于最低折价/);
-  assert.throws(() => validateFlashLoopConfig({ ...DEFAULT_FLASH_LOOP_CONFIG, targetSafeLtvPct: 60, offHoursMaxSafeLtvPct: 62 }), /休市期最大安全 LTV/);
-  assert.throws(() => validateFlashLoopConfig({ ...DEFAULT_FLASH_LOOP_CONFIG, minCappedCr: 0.05 }), /最低允许链上 Capped CR/);
+  assert.throws(() => validateFlashLoopConfig({ ...withRung0(DEFAULT_FLASH_LOOP_CONFIG, { minDiscountPct: 12 }), maxDiscountPct: 12 }), /严格低于防接飞刀上限/);
+  assert.throws(() => validateFlashLoopConfig(withRung0(DEFAULT_FLASH_LOOP_CONFIG, { targetSafeLtvPct: 60, offHoursMaxSafeLtvPct: 62 })), /不能高于本档目标安全 LTV/);
+  assert.throws(() => validateFlashLoopConfig({ ...legacyShape, targetSafeLtvPct: 60, offHoursMaxSafeLtvPct: 62 }), /休市期最大安全 LTV/);  assert.throws(() => validateFlashLoopConfig({ ...DEFAULT_FLASH_LOOP_CONFIG, minCappedCr: 0.05 }), /最低允许链上 Capped CR/);
   assert.equal(validateFlashLoopConfig({ ...DEFAULT_FLASH_LOOP_CONFIG, minCappedCr: 0.1 }).minCappedCr, 0.1);
   assert.equal(validateFlashLoopConfig({ ...DEFAULT_FLASH_LOOP_CONFIG, hedgeMaxSpreadBps: 500 }).hedgeMaxSpreadBps, 500);
   assert.throws(() => validateFlashLoopConfig({ ...DEFAULT_FLASH_LOOP_CONFIG, maxBribeEth: 1.5 }), /条件贿赂/);
@@ -355,7 +370,6 @@ test('planFlashLoopSizing：正常杠杆计算、Morpho 池流动性不足自动
     vaultMaxTotalDebtUsdc6: 50_000_000_000n, // $50,000
     morphoAvailableUsdc6: 919_190_000_000n, // $919,190
     morphoLiquidityBufferPct: 85,
-    minMorphoAvailableUsdc6: 100_000_000_000n, // $100,000
   };
 
   // 1) 无上限约束：精准达到 65% LTV 且严格满足链上 BigInt 边际不等式
@@ -384,14 +398,26 @@ test('planFlashLoopSizing：正常杠杆计算、Morpho 池流动性不足自动
   assert.ok(shrunk.effectiveOracleLtvBps < 6500, '缩量后实际 LTV 更安全');
   assert.ok(shrunk.projectedHf !== null && shrunk.projectedHf > 1.33);
 
-  // 3) Morpho 可用流动性比最低准入门槛少 1 wei -> 严格拒绝（L208）
-  const belowMin = planFlashLoopSizing({
+  // 3) Morpho 可用流动性不再设准入门槛：低于旧 $100k 门槛但足够时照常按缓冲缩量开仓；为零时以 sizing 拒绝码拒绝
+  const smallPool = planFlashLoopSizing({
     ...baseInput,
-    morphoAvailableUsdc6: baseInput.minMorphoAvailableUsdc6 - 1n,
+    morphoAvailableUsdc6: 50_000_000_000n, // $50k，85% 缓冲 = $42.5k，足够 $2k 本金的目标借款
   });
-  assert.equal(belowMin.ok, false);
-  assert.equal(belowMin.cappedBy, 'morpho_liquidity_below_min');
-
+  assert.equal(smallPool.ok, true);
+  assert.equal(smallPool.flashAmountUsdc6, normal.flashAmountUsdc6);
+  const emptyPool = planFlashLoopSizing({
+    ...baseInput,
+    morphoAvailableUsdc6: 0n,
+  });
+  assert.equal(emptyPool.ok, false);
+  assert.equal(emptyPool.cappedBy, 'morpho_liquidity_below_min');
+  assert.equal(emptyPool.flashAmountUsdc6, 0n);
+  const dustPool = planFlashLoopSizing({
+    ...baseInput,
+    morphoAvailableUsdc6: 1n, // 缓冲后 floor 为 0
+  });
+  assert.equal(dustPool.ok, false);
+  assert.equal(dustPool.cappedBy, 'morpho_liquidity_below_min');
   // 4) 剩余总债务空间封顶缩量
   const debtCapped = planFlashLoopSizing({
     ...baseInput,
@@ -451,7 +477,6 @@ test('planFlashLoopSizing：正常杠杆计算、Morpho 池流动性不足自动
     morphoTotalSupplyUsdc6: 1_000_000_000_000n, // $1M 供给
     morphoTotalBorrowUsdc6: 900_000_000_000n, // 当前 90%，92% 拐点最多再借 $20k
     morphoAvailableUsdc6: 100_000_000_000n,
-    minMorphoAvailableUsdc6: 50_000_000_000n,
     maxPostUtilizationBps: 9_200,
   });
   assert.equal(utilGuarded.ok, true);
@@ -473,7 +498,6 @@ test('planFlashLoopSizing：正常杠杆计算、Morpho 池流动性不足自动
     vaultMaxTotalDebtUsdc6: 50_000n * 10n ** 18n,
     morphoAvailableUsdc6: 200_000n * 10n ** 18n,
     morphoLiquidityBufferPct: 85,
-    minMorphoAvailableUsdc6: 10_000n * 10n ** 18n,
     loanDecimals: 18,
   });
   assert.equal(apxPoolSizing.ok, true);
@@ -2131,7 +2155,6 @@ test('flash-loop-math：apyUSD 全净值口径、周末投影 LTV、IRM 90% 拐�
     morphoTotalSupplyLoanRaw: 1_000_000_000_000n,
     morphoTotalBorrowLoanRaw: 880_000_000_000n, // 88% -> 92% 拐点最多再借 $40k！
     morphoLiquidityBufferPct: 85,
-    minMorphoAvailableLoanRaw: 100_000_000_000n,
     maxPostUtilizationBps: 9_200,
     currentBorrowApyPct: 12,
     expectedHoldDays: 3,
@@ -2165,7 +2188,6 @@ test('flash-loop-math：apyUSD 全净值口径、周末投影 LTV、IRM 90% 拐�
     morphoTotalSupplyLoanRaw: 1_000_000_000_000n,
     morphoTotalBorrowLoanRaw: 500_000_000_000n,
     morphoLiquidityBufferPct: 85,
-    minMorphoAvailableLoanRaw: 100_000_000_000n,
     currentBorrowApyPct: 12,
     targetExitCrRatioPct: 97,
     minDiscountPct: 8,
@@ -2193,7 +2215,6 @@ test('flash-loop-math：apyUSD 全净值口径、周末投影 LTV、IRM 90% 拐�
     morphoTotalSupplyLoanRaw: 1_000_000_000_000n,
     morphoTotalBorrowLoanRaw: 500_000_000_000n,
     morphoLiquidityBufferPct: 85,
-    minMorphoAvailableLoanRaw: 100_000_000_000n,
     currentBorrowApyPct: 12,
     targetExitCrRatioPct: 97,
     minDiscountPct: 8,
@@ -2203,6 +2224,72 @@ test('flash-loop-math：apyUSD 全净值口径、周末投影 LTV、IRM 90% 拐�
   });
   assert.equal(knifeOpt.ok, false);
   assert.match(knifeOpt.reason ?? '', /超过防接飞刀上限/);
+
+  // 借款利率与可用流动性不再设硬门槛：交给求解器按交易后借款利率扣持有期利息后判断
+  const solverBase = {
+    marketKey: 'apyusd-usdc' as const,
+    pools: deepPools,
+    effectiveAnchorCr: 1.0,
+    cappedCr: 1.0,
+    morphoOraclePrice: 1_050_000_000_000_000_000_000_000n,
+    targetSafeLtvBps: 6500,
+    vaultMaxLtvBps: 6800,
+    preferredEquityLoanRaw: 2_000_000_000n,
+    maxEquityLoanRaw: 2_000_000_000n,
+    vaultCurrentDebtLoanRaw: 0n,
+    vaultMaxTotalDebtLoanRaw: 200_000_000_000n,
+    morphoAvailableLoanRaw: 500_000_000_000n,
+    morphoTotalSupplyLoanRaw: 1_000_000_000_000n,
+    morphoTotalBorrowLoanRaw: 500_000_000_000n,
+    morphoLiquidityBufferPct: 85,
+    maxPostUtilizationBps: 9_200,
+    currentBorrowApyPct: 12,
+    expectedHoldDays: 3,
+    targetExitCrRatioPct: 97,
+    minDiscountPct: 5,
+    maxDiscountPct: 30,
+    maxSlippageBps: 80,
+    gasCostUsd: 8,
+  };
+  const lowApyOpt = solveOptimalFlashLoopSize(solverBase);
+  assert.equal(lowApyOpt.ok, true, lowApyOpt.reason ?? '');
+  const highApyOpt = solveOptimalFlashLoopSize({ ...solverBase, currentBorrowApyPct: 45 });
+  assert.equal(highApyOpt.ok, true, highApyOpt.reason ?? '借款利率高于旧 30% 上限但仍正收益时应能开仓');
+  assert.ok(highApyOpt.borrowInterestUsd > lowApyOpt.borrowInterestUsd, '高借款利率须多扣持有期利息');
+  const smallLiquidityOpt = solveOptimalFlashLoopSize({ ...solverBase, morphoAvailableLoanRaw: 20_000_000_000n });
+  assert.equal(smallLiquidityOpt.ok, true, smallLiquidityOpt.reason ?? '可借流动性低于旧 $100k 门槛但足够时应能开仓');
+  const zeroLiquidityOpt = solveOptimalFlashLoopSize({ ...solverBase, morphoAvailableLoanRaw: 0n });
+  assert.equal(zeroLiquidityOpt.ok, false);
+  assert.equal(zeroLiquidityOpt.flashAmountLoanRaw, 0n);
+
+  // 不经求解器的自动开仓路径用同一口径复核净期望收益：同一笔规模的结果须与求解器一致，极端借款利率下为负
+  const fallbackEvBase = {
+    marketKey: 'apyusd-usdc' as const,
+    totalLoanRaw: lowApyOpt.totalLoanRaw,
+    flashAmountLoanRaw: lowApyOpt.flashAmountLoanRaw,
+    estimatedColOut18: lowApyOpt.estimatedColOut18,
+    vaultRate18: deepPools.vaultRate18,
+    effectiveAnchorCr: solverBase.effectiveAnchorCr,
+    targetExitCrRatioPct: solverBase.targetExitCrRatioPct,
+    currentBorrowApyPct: solverBase.currentBorrowApyPct,
+    morphoTotalSupplyLoanRaw: solverBase.morphoTotalSupplyLoanRaw,
+    morphoTotalBorrowLoanRaw: solverBase.morphoTotalBorrowLoanRaw,
+    gasCostUsd: solverBase.gasCostUsd,
+    loanTokenPriceUsd: 1,
+    hedgeEnabled: true,
+    hedgeRatio: 0.8,
+    strcFundingAnnualizedPct: 0,
+    maxBribeUsd: 0,
+  };
+  const fallbackEv = estimateFlashLoopOpenNetEv(fallbackEvBase);
+  assert.ok(Math.abs(fallbackEv.netEvUsd - lowApyOpt.netEvUsd) < 1e-6, `${fallbackEv.netEvUsd} vs ${lowApyOpt.netEvUsd}`);
+  assert.equal(fallbackEv.minNetEvUsd, 5);
+  const extremeApyEv = estimateFlashLoopOpenNetEv({ ...fallbackEvBase, currentBorrowApyPct: 3_000 });
+  assert.ok(extremeApyEv.netEvUsd < extremeApyEv.minNetEvUsd, `极端借款利率下净期望收益应低于门槛，实际 ${extremeApyEv.netEvUsd}`);
+  // 池子总量读不到时按拐点陡峭倍数保守估算交易后利率
+  const noTotalsEv = estimateFlashLoopOpenNetEv({ ...fallbackEvBase, morphoTotalSupplyLoanRaw: null, morphoTotalBorrowLoanRaw: null });
+  assert.ok(noTotalsEv.postBorrowApyPct > fallbackEv.postBorrowApyPct);
+  assert.ok(noTotalsEv.netEvUsd < fallbackEv.netEvUsd);
 
   // 6) S4 + 红线 #5 动态 PriorityFee 与条件贿赂
   const calmFee = computeDynamicFeePlan({
@@ -3677,7 +3764,6 @@ test('安全审计 [P1-C1 / P2-C1 / P2-7]：Morpho 单例 2x 余额上限（apyU
     morphoTotalSupplyLoanRaw: 2_000_000n * E18,
     morphoTotalBorrowLoanRaw: 1_000_000n * E18,
     morphoLiquidityBufferPct: 90,
-    minMorphoAvailableLoanRaw: 10_000n * E18,
     morphoSingletonLoanBalanceRaw: 1_000_000n * E18,
     currentBorrowApyPct: 5,
     targetExitCrRatioPct: 99,
@@ -3708,7 +3794,6 @@ test('安全审计 [P1-C1 / P2-C1 / P2-7]：Morpho 单例 2x 余额上限（apyU
     vaultMaxTotalDebtUsdc6: 2_000_000n * E18,
     morphoAvailableUsdc6: 1_000_000n * E18,
     morphoLiquidityBufferPct: 90,
-    minMorphoAvailableUsdc6: 10_000n * E18,
     morphoSingletonLoanBalanceRaw: 1_000_000n * E18,
     loanDecimals: 18,
   });
@@ -3730,7 +3815,6 @@ test('安全审计 [P1-C1 / P2-C1 / P2-7]：Morpho 单例 2x 余额上限（apyU
     vaultMaxTotalDebtUsdc6: 100_000n * 1_000_000n,
     morphoAvailableUsdc6: 50_000n * 1_000_000n,
     morphoLiquidityBufferPct: 85,
-    minMorphoAvailableUsdc6: 1_000n * 1_000_000n,
     morphoSingletonLoanBalanceRaw: 1n,
     loanDecimals: 6,
   });
@@ -4717,11 +4801,48 @@ test('validateFlashLoopConfig 与 resolveFlashLoopEntryPolicy：动态折价阶�
   assert.equal(apxLadderCfg.discountLadder.length, 3);
   assert.equal(apxLadderCfg.discountLadder[0]!.minDiscountPct, 3.5);
 
-  // 2) 启用阶梯须至少 1 档，最多 5 档
-  assert.throws(
-    () => validateFlashLoopConfig({ ...DEFAULT_FLASH_LOOP_CONFIG, discountLadderEnabled: true, discountLadder: [] }),
-    /至少须配置 1 个档位/,
-  );
+  // 2) 旧配置四种形态归一化：阶梯关闭 / 开启但为空 / 已配置但关闭 -> 按基础三项合成一档；开启且非空 -> 直接用阶梯
+  const legacyBase = { ...DEFAULT_FLASH_LOOP_CONFIG, minDiscountPct: 9, targetSafeLtvPct: 66, offHoursMaxSafeLtvPct: 57 };
+  const synthesized = [{ minDiscountPct: 9, maxDebtSharePct: 100, targetSafeLtvPct: 66, offHoursMaxSafeLtvPct: 57 }];
+  const shapeOff = validateFlashLoopConfig({ ...legacyBase, discountLadderEnabled: false, discountLadder: [] });
+  const shapeEmpty = validateFlashLoopConfig({ ...legacyBase, discountLadderEnabled: true, discountLadder: [] });
+  const shapeConfiguredOff = validateFlashLoopConfig({
+    ...legacyBase,
+    discountLadderEnabled: false,
+    discountLadder: [...FLASH_LOOP_DISCOUNT_LADDER_PRESETS['apyusd-usdc']],
+  });
+  const shapeOn = validateFlashLoopConfig({
+    ...legacyBase,
+    discountLadderEnabled: true,
+    discountLadder: [...FLASH_LOOP_DISCOUNT_LADDER_PRESETS['apyusd-usdc']],
+  });
+  for (const cfg of [shapeOff, shapeEmpty, shapeConfiguredOff]) {
+    assert.deepEqual(cfg.discountLadder, synthesized);
+  }
+  assert.deepEqual(shapeOn.discountLadder, [...FLASH_LOOP_DISCOUNT_LADDER_PRESETS['apyusd-usdc']]);
+  // 旧形态缺 offHoursMaxSafeLtvPct 时沿用 min(58, targetSafeLtvPct)
+  const { offHoursMaxSafeLtvPct: _dropOffHours, ...legacyNoOffHours } = { ...legacyBase, discountLadderEnabled: false, discountLadder: [] };
+  assert.equal(validateFlashLoopConfig(legacyNoOffHours).discountLadder[0]!.offHoursMaxSafeLtvPct, 58);
+  // 写出的配置带兼容镜像：discountLadderEnabled 恒为 true，基础三项等于首档，enabled 原样保留
+  for (const cfg of [shapeOff, shapeEmpty, shapeConfiguredOff, shapeOn, validateFlashLoopConfig({ ...shapeOn, enabled: true })]) {
+    const first = cfg.discountLadder[0]!;
+    assert.equal(cfg.discountLadderEnabled, true);
+    assert.equal(cfg.minDiscountPct, first.minDiscountPct);
+    assert.equal(cfg.targetSafeLtvPct, first.targetSafeLtvPct);
+    assert.equal(cfg.offHoursMaxSafeLtvPct, first.offHoursMaxSafeLtvPct);
+    // 再次校验幂等
+    assert.deepEqual(validateFlashLoopConfig(cfg), cfg);
+    // v0.233.0 校验对基础三项的约束：写出的配置须全部满足，才能直接回滚
+    const maxRungLtv = Math.max(...cfg.discountLadder.map(r => r.targetSafeLtvPct));
+    assert.ok(cfg.targetExitCrRatioPct > 100 - cfg.minDiscountPct);
+    assert.ok((cfg.maxDiscountPct ?? 0) > cfg.minDiscountPct);
+    assert.ok(cfg.emergencyDeLoopLtvPct >= Math.max(cfg.targetSafeLtvPct, maxRungLtv) + 3);
+    assert.ok(cfg.offHoursMaxSafeLtvPct <= cfg.targetSafeLtvPct);
+  }
+  assert.equal(validateFlashLoopConfig({ ...shapeOn, enabled: true }).enabled, true);
+  assert.equal(shapeOn.enabled, false);
+
+  // 阶梯开启时最多 5 档
   const sixRungs = Array.from({ length: 6 }, (_, i) => ({
     minDiscountPct: 5 + i * 2,
     maxDebtSharePct: 20 + i * 15,
@@ -4733,11 +4854,11 @@ test('validateFlashLoopConfig 与 resolveFlashLoopEntryPolicy：动态折价阶�
     /最多配置 5 个档位/,
   );
 
-  // 3) 非空即校验（含 discountLadderEnabled: false）
+  // 3) 非空即校验（含 discountLadderEnabled: true）
   assert.throws(
     () => validateFlashLoopConfig({
       ...DEFAULT_FLASH_LOOP_CONFIG,
-      discountLadderEnabled: false,
+      discountLadderEnabled: true,
       discountLadder: [
         { minDiscountPct: 8, maxDebtSharePct: 50, targetSafeLtvPct: 65, offHoursMaxSafeLtvPct: 58 },
         { minDiscountPct: 8, maxDebtSharePct: 80, targetSafeLtvPct: 70, offHoursMaxSafeLtvPct: 63 },
@@ -4748,7 +4869,7 @@ test('validateFlashLoopConfig 与 resolveFlashLoopEntryPolicy：动态折价阶�
   assert.throws(
     () => validateFlashLoopConfig({
       ...DEFAULT_FLASH_LOOP_CONFIG,
-      discountLadderEnabled: false,
+      discountLadderEnabled: true,
       discountLadder: [
         { minDiscountPct: 8, maxDebtSharePct: 50, targetSafeLtvPct: 65, offHoursMaxSafeLtvPct: 58 },
         { minDiscountPct: 10, maxDebtSharePct: 50, targetSafeLtvPct: 70, offHoursMaxSafeLtvPct: 63 },
@@ -4759,7 +4880,7 @@ test('validateFlashLoopConfig 与 resolveFlashLoopEntryPolicy：动态折价阶�
   assert.throws(
     () => validateFlashLoopConfig({
       ...DEFAULT_FLASH_LOOP_CONFIG,
-      discountLadderEnabled: false,
+      discountLadderEnabled: true,
       discountLadder: [
         { minDiscountPct: 8, maxDebtSharePct: 50, targetSafeLtvPct: 70, offHoursMaxSafeLtvPct: 60 },
         { minDiscountPct: 10, maxDebtSharePct: 80, targetSafeLtvPct: 68, offHoursMaxSafeLtvPct: 60 },
@@ -4770,7 +4891,7 @@ test('validateFlashLoopConfig 与 resolveFlashLoopEntryPolicy：动态折价阶�
   assert.throws(
     () => validateFlashLoopConfig({
       ...DEFAULT_FLASH_LOOP_CONFIG,
-      discountLadderEnabled: false,
+      discountLadderEnabled: true,
       discountLadder: [
         { minDiscountPct: 8, maxDebtSharePct: 50, targetSafeLtvPct: 65, offHoursMaxSafeLtvPct: 60 },
         { minDiscountPct: 10, maxDebtSharePct: 80, targetSafeLtvPct: 70, offHoursMaxSafeLtvPct: 59 },
@@ -4781,7 +4902,7 @@ test('validateFlashLoopConfig 与 resolveFlashLoopEntryPolicy：动态折价阶�
   assert.throws(
     () => validateFlashLoopConfig({
       ...DEFAULT_FLASH_LOOP_CONFIG,
-      discountLadderEnabled: false,
+      discountLadderEnabled: true,
       discountLadder: [{ minDiscountPct: 8, maxDebtSharePct: 50, targetSafeLtvPct: 65, offHoursMaxSafeLtvPct: 66 }],
     }),
     /不能高于本档目标安全 LTV/,
@@ -4813,7 +4934,7 @@ test('validateFlashLoopConfig 与 resolveFlashLoopEntryPolicy：动态折价阶�
     }),
     /回归退出比率.*最高开仓比率/,
   );
-  // 启用时强制 emergencyDeLoopLtvPct >= max(cfg.targetSafeLtvPct, ...rungs.targetSafeLtvPct) + 3；关闭时不阻断较低 emergencyDeLoopLtvPct
+  // 紧急线须 >= 各档目标 LTV 最大值 + 3；已配置但关闭的阶梯被基础三项合成档取代，不参与紧急线下界与逐档校验
   assert.throws(
     () => validateFlashLoopConfig({
       ...DEFAULT_FLASH_LOOP_CONFIG,
@@ -4826,11 +4947,15 @@ test('validateFlashLoopConfig 与 resolveFlashLoopEntryPolicy：动态折价阶�
   const disabledHighRung = validateFlashLoopConfig({
     ...DEFAULT_FLASH_LOOP_CONFIG,
     discountLadderEnabled: false,
-    discountLadder: [...FLASH_LOOP_DISCOUNT_LADDER_PRESETS['apyusd-usdc']],
+    discountLadder: [
+      ...FLASH_LOOP_DISCOUNT_LADDER_PRESETS['apyusd-usdc'],
+      { minDiscountPct: 1, maxDebtSharePct: 1, targetSafeLtvPct: 99, offHoursMaxSafeLtvPct: 99 },
+    ],
     targetSafeLtvPct: 65,
     emergencyDeLoopLtvPct: 68,
   });
   assert.equal(disabledHighRung.emergencyDeLoopLtvPct, 68);
+  assert.deepEqual(disabledHighRung.discountLadder, [{ minDiscountPct: 8, maxDebtSharePct: 100, targetSafeLtvPct: 65, offHoursMaxSafeLtvPct: 58 }]);
 
   // 4) computeLadderRungMaxDebtRaw & resolveFlashLoopEntryPolicy 双口径 + vaultMaxLtvBps 钳制
   const baseMax = 50_000n * 1_000_000n;
@@ -4874,6 +4999,40 @@ test('validateFlashLoopConfig 与 resolveFlashLoopEntryPolicy：动态折价阶�
   assert.equal(pUnclamped.clampedTargetSafeLtvBps, 7500);
   assert.equal(pUnclamped.vaultMaxLtvClamped, false);
 
+  // 折价未到首档（手动开仓）：matchedRung 为 null，但按首档的目标 LTV、休市开仓上限与累计负债上限执行
+  const pBelow = resolveFlashLoopEntryPolicy(usdcLadderCfg, 6, {
+    requiresStrcHedge: true,
+    offHours: true,
+    baseMaxDebtRaw: baseMax,
+    vaultMaxLtvBps: 8000,
+    hasOnchainVaultState: true,
+  });
+  const rung0 = usdcLadderCfg.discountLadder[0]!;
+  assert.equal(pBelow.matchedRungIndex, null);
+  assert.equal(pBelow.matchedRung, null);
+  assert.equal(pBelow.activeRungIndex, 0);
+  assert.deepEqual(pBelow.activeRung, rung0);
+  assert.equal(pBelow.entryMinDiscountPct, rung0.minDiscountPct);
+  assert.equal(pBelow.activeTargetSafeLtvPct, rung0.targetSafeLtvPct);
+  assert.equal(pBelow.offHoursOpenMaxSafeLtvPct, rung0.offHoursMaxSafeLtvPct);
+  assert.equal(pBelow.rungMaxTotalDebtRaw, computeLadderRungMaxDebtRaw(baseMax, rung0.maxDebtSharePct));
+  assert.equal(pBelow.effectiveTargetSafeLtvBps, Math.round(rung0.offHoursMaxSafeLtvPct * 100));
+  // 未传 baseMaxDebtRaw 时不施加档位累计负债上限
+  assert.equal(resolveFlashLoopEntryPolicy(usdcLadderCfg, 6).rungMaxTotalDebtRaw, null);
+
+  // 双口径不变量：任意档休市开仓上限 <= 休市持仓线 <= 紧急线 - 3；策略最高 LTV 与休市持仓线只在各档取最大
+  for (const cfg of [usdcLadderCfg, apxLadderCfg, validateFlashLoopConfig(DEFAULT_FLASH_LOOP_CONFIG)]) {
+    const maxTarget = Math.max(...cfg.discountLadder.map(r => r.targetSafeLtvPct));
+    const maxOffHours = Math.max(...cfg.discountLadder.map(r => r.offHoursMaxSafeLtvPct));
+    for (let i = 0; i < cfg.discountLadder.length; i++) {
+      const p = resolveFlashLoopEntryPolicy(cfg, cfg.discountLadder[i]!.minDiscountPct, { offHours: true, requiresStrcHedge: true });
+      assert.equal(p.matchedRungIndex, i);
+      assert.equal(p.maxConfiguredTargetSafeLtvPct, maxTarget);
+      assert.equal(p.offHoursHoldMaxSafeLtvPct, maxOffHours);
+      assert.ok(p.offHoursOpenMaxSafeLtvPct <= p.offHoursHoldMaxSafeLtvPct);
+      assert.ok(p.offHoursHoldMaxSafeLtvPct <= cfg.emergencyDeLoopLtvPct - 3);
+    }
+  }
   // 5) P1-1 回归：vaultMaxLtvBps < targetSafeLtvBps 且带 slippageMarginBps 时，须在完成 CR 与 vaultMaxLtvBps 钳制后再扣滑点（并不得二次乘以 CR）
   const oracle24 = 1_435_500_000_000_000_000_000_000n;
   const clampedSizing = planFlashLoopSizing({
@@ -4890,7 +5049,6 @@ test('validateFlashLoopConfig 与 resolveFlashLoopEntryPolicy：动态折价阶�
     vaultMaxTotalDebtUsdc6: 50_000n * 1_000_000n,
     morphoAvailableUsdc6: 500_000n * 1_000_000n,
     morphoLiquidityBufferPct: 85,
-    minMorphoAvailableUsdc6: 100_000n * 1_000_000n,
     loanDecimals: 6,
   });
   assert.equal(clampedSizing.ok, true);
@@ -4927,7 +5085,6 @@ test('validateFlashLoopConfig 与 resolveFlashLoopEntryPolicy：动态折价阶�
     vaultMaxTotalDebtUsdc6: 50_000n * 1_000_000n,
     morphoAvailableUsdc6: 500_000n * 1_000_000n,
     morphoLiquidityBufferPct: 85,
-    minMorphoAvailableUsdc6: 100_000n * 1_000_000n,
     loanDecimals: 6,
   });
   assert.equal(crTightSizing.targetOracleLtvCapBps, 6_818, 'CR 折算结果不得与滑点裕度叠加错位');

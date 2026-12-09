@@ -44,6 +44,7 @@ import { ApyxFlashLoopStore, type FlashLoopTxRecord } from '../src/apyx/flash-lo
 import {
   DEFAULT_FLASH_LOOP_CONFIG,
   FLASH_LOOP_DISCOUNT_LADDER_PRESETS,
+  getDefaultFlashLoopConfigForMarket,
   parsePersistedFlashLoopConfig,
   resolveFlashLoopEntryPolicy,
   type FlashLoopConfig,
@@ -315,6 +316,18 @@ function makeRouterAndBuilderFetch(opts: {
   }) as typeof fetch;
 }
 
+/** 单档阶梯配置：入场参数只从阶梯读取，基础三项同步写成首档镜像。 */
+function singleRung(base: FlashLoopConfig, rung: Partial<FlashLoopConfig['discountLadder'][number]>): FlashLoopConfig {
+  const first = { ...base.discountLadder[0]!, ...rung };
+  return {
+    ...base,
+    discountLadder: [first],
+    minDiscountPct: first.minDiscountPct,
+    targetSafeLtvPct: first.targetSafeLtvPct,
+    offHoursMaxSafeLtvPct: first.offHoursMaxSafeLtvPct,
+  };
+}
+
 async function waitFor(predicate: () => boolean, timeoutMs = 2000, detail?: () => string): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
@@ -337,7 +350,7 @@ test('flash-loop store: WAL/NORMAL/busy_timeout/schema-version fail-closed, opti
 
     const cfg1 = store.loadConfig(() => 1_700_000_000_000);
     assert.equal(cfg1.revision, 1);
-    const updated: FlashLoopConfig = { ...cfg1.config, minDiscountPct: 9.5 };
+    const updated: FlashLoopConfig = singleRung(cfg1.config, { minDiscountPct: 9.5 });
     const cfg2 = store.saveConfig(updated, 1, 1_700_000_001_000);
     assert.equal(cfg2.revision, 2);
     assert.throws(() => store.saveConfig(updated, 1, 1_700_000_002_000), /revision_mismatch/);
@@ -511,6 +524,64 @@ test('observe mode: full 3-way route quote & simulated open/exit without real tx
     assert.equal(hist.items.length, 1);
     assert.equal(hist.items[0]!.status, 'closed');
     assert.equal(binanceState.placed.length, 0);
+  } finally {
+    await engine.drain();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('自动开仓不经求解器定规模时仍按持有期借款利息复核净期望收益', async () => {
+  const dir = tempDir();
+  FakeWebSocket.instances = [];
+  const nowMs = 1_800_000_000_000;
+  // 默认快照不带 Curve 池数学参数，自动开仓走 planFlashLoopSizing；借款年化 3000% 时 3 天利息远超折价收益
+  const snap = makeSnapshot({ now: nowMs, cappedCr: 0.99, apxBuy: 0.88, apxSell: 0.875, morphoBorrowApy: 30 });
+  const chain = defaultMockChain();
+  const binanceState: FakeBinanceState = { bid: '99.90', ask: '100.10', now: () => nowMs, shortQty: '0', longQty: '0', openOrders: [], placed: [] };
+  let routeQuotes = 0;
+  const routerFetch = makeRouterAndBuilderFetch({
+    paraswapOpenOut: 6_200n * 10n ** 18n,
+    pendleOpenOut: 6_100n * 10n ** 18n,
+    paraswapCloseOut: 7_400n * 1_000_000n,
+    pendleCloseOut: 8_200n * 1_000_000n,
+    builderCalls: [],
+  });
+  const engine = new ApyxFlashLoopEngine({
+    dataDir: dir,
+    getMonitorSnapshot: () => snap,
+    binance: makeFakeBinance(binanceState),
+    binanceBinding: BINANCE_BINDING,
+    createRpcClient: () => makeFakeRpc(chain),
+    fetchImpl: (async (...args: Parameters<typeof fetch>) => {
+      routeQuotes++;
+      return routerFetch(...args);
+    }) as typeof fetch,
+    directQuote: async (_dir, amt) => {
+      routeQuotes++;
+      return { expectedOutRaw: amt, directSubpath: 'curve_2hop' };
+    },
+    WebSocketImpl: FakeWebSocket as unknown as WebSocketConstructor,
+    now: () => nowMs,
+    sleep: async () => undefined,
+    log: () => undefined,
+  });
+
+  try {
+    await engine.setupWallet({ ...BASE_WALLET, wsRpcUrl: 'ws://127.0.0.1:8546' });
+    const started = await engine.start({
+      requestId: '11111111-1111-4111-8111-1111111111a2',
+      mode: 'observe',
+      expectedRevision: 1,
+    }, 'sess-ev');
+    assert.equal(started.status, 'running');
+    const ws = FakeWebSocket.instances[FakeWebSocket.instances.length - 1]!;
+    ws.openNow();
+    await new Promise(r => setTimeout(r, 10));
+    ws.pushBlock(26_572_501);
+
+    await waitFor(() => /净期望收益/.test(engine.stateView().lastError ?? ''));
+    assert.equal(engine.stateView().activePositions.length, 0);
+    assert.equal(routeQuotes, 0, '净期望收益不达标时不应再去询价');
   } finally {
     await engine.drain();
     rmSync(dir, { recursive: true, force: true });
@@ -706,7 +777,7 @@ test('live mode: WS newHeads N+1 open + Morpho liquidity dynamic shrinking + Par
   }
 });
 
-test('weekend stale CR anti-liquidation LTV clamping, off-hours fail-closed, Morpho APY/liquidity gates, and builder-all-fail zero public mempool fallback', async () => {
+test('weekend stale CR anti-liquidation LTV clamping, off-hours fail-closed, no Morpho APY/liquidity gates, and builder-all-fail zero public mempool fallback', async () => {
   const dir = tempDir();
   FakeWebSocket.instances = [];
   const nowMs = 1_800_000_000_000;
@@ -758,34 +829,23 @@ test('weekend stale CR anti-liquidation LTV clamping, off-hours fail-closed, Mor
       strcOracleUsd: 100,
       strcMark: 90,
       apxBuy: 0.80,
-      morphoBorrowApy: 0.45, // 45% > maxMorphoBorrowApyPct 30%!
+      morphoBorrowApy: 0.45, // 高于旧 maxMorphoBorrowApyPct 30%，不再作为门禁
     });
     const viewStaleCr = engine.stateView();
     assert.ok(viewStaleCr.anchor.realAnchorLtvCapBps !== null && viewStaleCr.anchor.realAnchorLtvCapBps < 6000);
-    assert.ok(viewStaleCr.blockers.some(b => b.includes('借款年化')), 'high Morpho borrow APY must appear in blockers');
+    assert.ok(!viewStaleCr.blockers.some(b => b.includes('借款年化')), '借款利率不再作为门禁，交给求解器扣利息判断');
 
     // Verify quote preview sizing also applies clamped LTV cap
     const q = await engine.quotePreview({ direction: 'open', equityUsdc: 2_000 });
     assert.ok(q.sizing && q.sizing.targetOracleLtvCapBps < 6000);
 
-    // 3) Low Morpho liquidity gate
-    chain.morphoAvailableUsdc = 50_000n * 1_000_000n; // below minMorphoAvailableUsdc 100k
-    snap = makeSnapshot({ now: nowMs, cappedCr: 0.99, apxBuy: 0.88, morphoLiquidityUsdc: 50_000, morphoBorrowApy: 0.15 });
+    // 3) Morpho 可用流动性低于旧 10 万门槛、借款利率高于旧 30% 上限都不再拦截启动与开仓
+    //    -> start live -> ALL builders fail -> MUST NOT fall back to public mempool!
+    chain.morphoAvailableUsdc = 50_000n * 1_000_000n;
+    snap = makeSnapshot({ now: nowMs, cappedCr: 0.99, apxBuy: 0.88, morphoLiquidityUsdc: 50_000, morphoBorrowApy: 0.45 });
     await engine.setupWallet(BASE_WALLET);
-    await assert.rejects(
-      () => engine.start({
-        requestId: '33333333-3333-4333-8333-333333333331',
-        mode: 'live',
-        expectedRevision: 1,
-        confirmWallet: VAULT_ADDR,
-        confirmBinanceAccount: BINANCE_BINDING.accountId,
-      }, 'sess-gate'),
-      /Morpho 池可用 USDC/,
-    );
-
-    // 4) Restore liquidity -> start live -> ALL builders fail -> MUST NOT fall back to public mempool!
-    chain.morphoAvailableUsdc = 500_000n * 1_000_000n;
-    snap = makeSnapshot({ now: nowMs, cappedCr: 0.99, apxBuy: 0.88, morphoLiquidityUsdc: 500_000, morphoBorrowApy: 0.15 });
+    const gateView = engine.stateView();
+    assert.ok(!gateView.blockers.some(b => b.includes('Morpho 池可用') || b.includes('借款年化')), gateView.blockers.join(' | '));
     const started = await engine.start({
       requestId: '33333333-3333-4333-8333-333333333332',
       mode: 'live',
@@ -1285,7 +1345,7 @@ test('HTTP routes: /api/apyx/flash-loop/* strict 403 for read-only token, exactK
       body: JSON.stringify({
         requestId: cfgReqId,
         expectedRevision: 1,
-        config: { ...DEFAULT_FLASH_LOOP_CONFIG, minDiscountPct: 10 },
+        config: singleRung(DEFAULT_FLASH_LOOP_CONFIG, { minDiscountPct: 10 }),
       }),
     });
     assert.equal(cfgRes.status, 200);
@@ -5236,9 +5296,8 @@ test('Phase 0/1 [P1-6 / P1-7 / P1-8 / P1-9 / P2 / P3-9 / S4 / S5 / A2]: hedger U
       requestId: 'a2-cfg-1',
       expectedRevision: 1,
       config: {
-        ...DEFAULT_FLASH_LOOP_CONFIG,
+        ...singleRung(DEFAULT_FLASH_LOOP_CONFIG, { minDiscountPct: 5 }),
         marketKey: 'apyusd-apxusd',
-        minDiscountPct: 5,
         targetExitCrRatioPct: 98.5,
         enableBinanceHedge: false,
       },
@@ -8587,11 +8646,9 @@ test('v0.206.0 R3 #32 [P0 #1]: de-leverage post-LTV invariant (emergency high-sl
       requestId: 'r3-p01-cfg',
       expectedRevision: 1,
       config: {
-        ...DEFAULT_FLASH_LOOP_CONFIG,
-        targetSafeLtvPct: 75,
+        ...singleRung(DEFAULT_FLASH_LOOP_CONFIG, { targetSafeLtvPct: 75, offHoursMaxSafeLtvPct: 75 }),
         maxSlippageBps: 400, // critical emergencySlippageBps = min(1000, max(1200, 500)) = 1000 bps
         emergencyDeLoopLtvPct: 80,
-        offHoursMaxSafeLtvPct: 75,
         targetExitCrRatioPct: 99.5,
       },
     }, 'sess-r3-p01');
@@ -9481,9 +9538,7 @@ test('v0.206.0 R3 #54 [P0 / P1 / P2]: virtual-share asset rounding invariant, em
       requestId: 'r3-54-cfg-1',
       expectedRevision: 1,
       config: {
-        ...DEFAULT_FLASH_LOOP_CONFIG,
-        targetSafeLtvPct: 75,
-        offHoursMaxSafeLtvPct: 75,
+        ...singleRung(DEFAULT_FLASH_LOOP_CONFIG, { targetSafeLtvPct: 75, offHoursMaxSafeLtvPct: 75 }),
         emergencyDeLoopLtvPct: 80,
         maxSlippageBps: 400,
         targetExitCrRatioPct: 99.5,
@@ -9706,7 +9761,7 @@ test('v0.206.0 R3 #54 [P0 / P1 / P2]: virtual-share asset rounding invariant, em
         bumpedCfg = true;
         // Simulate concurrent user config revision (L089) during tx planning
         const curRev = engine.stateView().revision;
-        const nextCfg = { ...engine.stateView().config, targetSafeLtvPct: 77, offHoursMaxSafeLtvPct: 77, emergencyDeLoopLtvPct: 82 };
+        const nextCfg = { ...singleRung(engine.stateView().config, { targetSafeLtvPct: 77, offHoursMaxSafeLtvPct: 77 }), emergencyDeLoopLtvPct: 82 };
         engine.store.saveConfig(nextCfg, curRev, nowMs);
         (engine as unknown as { configState: { config: FlashLoopConfig; revision: number } }).configState = engine.store.loadConfig();
       }
@@ -9724,7 +9779,7 @@ test('v0.206.0 R3 #54 [P0 / P1 / P2]: virtual-share asset rounding invariant, em
     await engine.saveConfig({
       requestId: 'r3-54-cfg-3d',
       expectedRevision: revBefore3d,
-      config: { ...engine.stateView().config, targetSafeLtvPct: 75, offHoursMaxSafeLtvPct: 75, emergencyDeLoopLtvPct: 80, maxSlippageBps: 50 },
+      config: { ...singleRung(engine.stateView().config, { targetSafeLtvPct: 75, offHoursMaxSafeLtvPct: 75 }), emergencyDeLoopLtvPct: 80, maxSlippageBps: 50 },
     }, 'sess-r3-54');
     builderMode = 'reject';
     quotedSizes.length = 0;
@@ -10392,6 +10447,7 @@ test('安全审计 [P0-5 / P1-12 / P1-13]：四入口透传 dynamicFee 走实时
         dynamicPriorityFee: true,
         priorityFeeGwei: 2,
         maxGasGwei: 120,
+        discountLadder: [{ ...DEFAULT_FLASH_LOOP_CONFIG.discountLadder[0]!, minDiscountPct: 9 }],
         minDiscountPct: 9,
         maxDiscountPct: 22,
         maxSlippageBps: 150,
@@ -10917,9 +10973,7 @@ test('安全审计 [P2-7]：offHoursPreDeLeverage 在 actualSellPrice >= estSell
       requestId: 'p27-cfg',
       expectedRevision: 1,
       config: {
-        ...DEFAULT_FLASH_LOOP_CONFIG,
-        targetSafeLtvPct: 75,
-        offHoursMaxSafeLtvPct: 75,
+        ...singleRung(DEFAULT_FLASH_LOOP_CONFIG, { targetSafeLtvPct: 75, offHoursMaxSafeLtvPct: 75 }),
         emergencyDeLoopLtvPct: 82,
         maxSlippageBps: 200,
         enableBinanceHedge: false,
@@ -15398,7 +15452,7 @@ test('R3 动态折价阶梯入场：渐进负债解锁、休市双口径防震�
       assert.equal(paraswapAmounts.length, 1, '0ms 本地计算已先降到 Rung 1 后再向外请求 1 次路由报价即可成功');
       assert.ok(builderCalls.length > builderCountBeforeCapReject, '0ms 本地 Curve 滑点降档到 Rung 1 后应成功提交');
 
-      // 清理 pending 后测 manualTrigger（1: 折价低于 0 档时按基础 targetSafeLtvPct 65% 放行）与 MEV-Share Hint（7% >= entryMinDiscountPct - 2 = 6% 预瞄 Rung 0）
+      // 清理 pending 后测 manualTrigger（1: 折价低于 0 档时按首档 targetSafeLtvPct 65% 放行）与 MEV-Share Hint（7% >= entryMinDiscountPct - 2 = 6% 预瞄 Rung 0）
       for (const tx of engine.store.listPendingExecTxs('live')) {
         engine.store.updateTx({ ...tx, status: 'dropped', finalityState: 'finalized', updatedAt: nowMs });
       }
@@ -15446,7 +15500,7 @@ test('R3 动态折价阶梯入场：渐进负债解锁、休市双口径防震�
       assert.ok(paraswapAmounts[1]! < paraswapAmounts[0]!, '同档缩量重报后的总借款规模必须严格缩小以匹配 maxEquityRaw');
       assert.ok(builderCalls.length > sameRungBuildersBefore, '同档大单滑点缩量重报后应成功提交');
 
-      // 测 manualTrigger（折价 7.0% 低于 0 档 8% 时按基础 targetSafeLtvPct 65% 回退放行）
+      // 测 manualTrigger（折价 7.0% 低于 0 档 8% 时按首档 targetSafeLtvPct 65% 与累计负债上限放行）
       for (const tx of engine.store.listPendingExecTxs('live')) {
         engine.store.updateTx({ ...tx, status: 'dropped', finalityState: 'finalized', updatedAt: nowMs });
       }
@@ -15458,7 +15512,7 @@ test('R3 动态折价阶梯入场：渐进负债解锁、休市双口径防震�
         expectedSessionId: started.sessionId!,
         confirmWallet: VAULT_ADDR,
       }, 'sess-ladder-c');
-      assert.ok(manView.recentTxs.some(t => t.kind === 'open' && t.status === 'inflight'), 'manualTrigger 在折价低于 0 档时应回退基础策略成功提交');
+      assert.ok(manView.recentTxs.some(t => t.kind === 'open' && t.status === 'inflight'), 'manualTrigger 在折价低于 0 档时应按首档策略成功提交');
 
       // 额外核对 resolveFlashLoopEntryPolicy 纯函数与预设顺序
       const policyOffRung = resolveFlashLoopEntryPolicy(
@@ -15885,5 +15939,292 @@ test('P2 #1 executeOpenLoop Net EV 求解器在主资费为 null 时须继承 ve
   } finally {
     await engine.drain();
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('入场门禁放开：开仓冷却固定 12 秒、STRC 急跌暂停按 cooldownSec、本金不足按 min(余额, 预算, 链上单笔上限) 缩量且低于下限拒绝（USDC 6 位 / apxUSD 18 位）', async () => {
+  const decodeEquity = (builderCalls: Array<{ body: Record<string, unknown> }>): bigint => {
+    const body = builderCalls[builderCalls.length - 1]!.body as { params?: Array<{ txs?: string[]; body?: Array<{ tx?: string }> }> };
+    const raw = body.params?.[0]?.txs?.[0] ?? body.params?.[0]?.body?.find(b => typeof b.tx === 'string')?.tx;
+    return BigInt('0x' + Transaction.from(raw!).data.slice(10, 74));
+  };
+  type OpenHarness = {
+    deriveMarketContext(snap: ApyxSnapshotView, p?: number | null): unknown;
+    executeOpenLoop(p: Record<string, unknown>): Promise<{ tx: { id: string } }>;
+    refreshWalletOnchainState(s: AbortSignal, f: boolean): Promise<boolean>;
+    stopBlockWatcher(): void;
+  };
+
+  // ---- 1) USDC 市场 ----
+  {
+    const dir = tempDir('apyx-fl-gates-usdc-');
+    let nowMs = 1_800_000_000_000;
+    const blk = 26_870_000;
+    const U = 1_000_000n;
+    const builderCalls: Array<{ url: string; method: string; sig: string | null; body: Record<string, unknown> }> = [];
+    const chain = defaultMockChain({
+      blockNumber: blk,
+      finalizedBlockNumber: blk - 10,
+      blockTimestampSec: Math.floor(nowMs / 1000),
+      operatorNonce: 5,
+      usdcBalance: 150n * U,
+      remainingEquityBudget: 100_000n * U,
+      guardConfig: {
+        ...DEFAULT_FLASH_LOOP_GUARD_CONFIG,
+        maxEquityPerTx: 50_000n * U,
+        maxTotalDebt: 500_000n * U,
+        maxDebtIncreasePerTx: 500_000n * U,
+      },
+    });
+    let snap = makeSnapshot({ now: nowMs, blockNumber: blk, cappedCr: 0.99, apxBuy: 0.88 });
+    const binState: FakeBinanceState = { bid: '99.90', ask: '100.10', now: () => nowMs, shortQty: '0', longQty: '0', openOrders: [], placed: [] };
+    const engine = new ApyxFlashLoopEngine({
+      dataDir: dir,
+      getMonitorSnapshot: () => snap,
+      binance: makeFakeBinance(binState),
+      binanceBinding: BINANCE_BINDING,
+      createRpcClient: () => makeFakeRpc(chain),
+      fetchImpl: (async (input: string | URL | Request, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.startsWith('https://api.paraswap.io/prices')) {
+          const parsed = new URL(url);
+          if (parsed.searchParams.get('srcToken')?.toLowerCase() === APYX_CONTRACTS.usdc.toLowerCase()) {
+            const amtIn = BigInt(parsed.searchParams.get('amount') ?? '0');
+            const out18 = (amtIn * 10n ** 18n) / 1_305_000n;
+            return new Response(JSON.stringify({
+              priceRoute: {
+                destAmount: out18.toString(),
+                contractAddress: FLASH_LOOP_CONTRACTS.paraswapV62,
+                tokenTransferProxy: FLASH_LOOP_CONTRACTS.paraswapV62,
+                gasCost: '700000',
+                bestRoute: [{ swaps: [{ swapExchanges: [{ exchange: 'CurveV1StableNG' }] }] }],
+              },
+            }), { status: 200, headers: { 'content-type': 'application/json' } });
+          }
+        }
+        return makeRouterAndBuilderFetch({
+          paraswapOpenOut: 5_000n * 10n ** 18n,
+          pendleOpenOut: 1n,
+          paraswapCloseOut: 12_000n * 1_000_000n,
+          pendleCloseOut: 12_000n * 1_000_000n,
+          builderCalls,
+        })(input, init);
+      }) as typeof fetch,
+      now: () => nowMs,
+      sleep: async () => undefined,
+      log: () => undefined,
+    });
+    const h = engine as unknown as OpenHarness & {
+      lastExecAt: number;
+      cooldownUntil: number | null;
+      strcSamples: Array<{ at: number; price: number }>;
+      evaluateBlock(b: number, s: AbortSignal): Promise<void>;
+      checkOpenSafetyGates(s: ApyxSnapshotView, sf: boolean, c: unknown, t: number, o: { checkOpportunity: boolean }): { ok: boolean; code?: string };
+    };
+    try {
+      await engine.setupWallet(BASE_WALLET);
+      await engine.saveConfig({
+        requestId: 'gates-usdc-cfg',
+        expectedRevision: 1,
+        config: { ...DEFAULT_FLASH_LOOP_CONFIG, equityPerTradeUsdc: 45_000, maxTotalDebtUsdc: 300_000, cooldownSec: 600 },
+      }, 'sess-gates-usdc');
+      // 金库余额 150 USDC 低于单笔本金 45,000 但高于下限 100：启动前检查不再拦截
+      assert.ok(!engine.stateView().blockers.some(b => b.includes('余额')), engine.stateView().blockers.join(' | '));
+      const st = await engine.start({
+        requestId: 'gates-usdc-start', mode: 'live', expectedRevision: 2,
+        confirmWallet: VAULT_ADDR, confirmBinanceAccount: BINANCE_BINDING.accountId,
+      }, 'sess-gates-usdc');
+      h.stopBlockWatcher();
+      const openManual = () => h.executeOpenLoop({
+        blockNumber: blk, snap, ctx: h.deriveMarketContext(snap, 100),
+        routerPreference: 'auto', equityUsdc: 45_000, expectedEpoch: 1, expectedSessionId: st.sessionId,
+        signal: new AbortController().signal, manual: true,
+      });
+      const dropPending = () => {
+        for (const tx of engine.store.listPendingExecTxs('live')) {
+          engine.store.updateTx({ ...tx, status: 'dropped', finalityState: 'finalized', updatedAt: nowMs });
+        }
+      };
+      const refresh = () => h.refreshWalletOnchainState(new AbortController().signal, true);
+
+      // 1a) 金库余额不足：按余额 150 USDC 缩量开仓
+      await refresh();
+      await openManual();
+      assert.equal(decodeEquity(builderCalls), 150n * U);
+      dropPending();
+
+      // 1b) 剩余本金预算 120 USDC 更小：按预算缩量
+      chain.usdcBalance = 50_000n * U;
+      chain.remainingEquityBudget = 120n * U;
+      await refresh();
+      await openManual();
+      assert.equal(decodeEquity(builderCalls), 120n * U);
+      dropPending();
+
+      // 1c) 链上 maxEquityPerTx 110 USDC 更小：按护栏缩量
+      chain.remainingEquityBudget = 100_000n * U;
+      chain.guardConfig = { ...chain.guardConfig, maxEquityPerTx: 110n * U };
+      await refresh();
+      await openManual();
+      assert.equal(decodeEquity(builderCalls), 110n * U);
+      dropPending();
+
+      // 1d) 恰好等于下限 100 USDC 放行；低 1 wei 以原错误码拒绝（L208 BigInt 精确比较）
+      chain.guardConfig = { ...chain.guardConfig, maxEquityPerTx: 50_000n * U };
+      chain.usdcBalance = 100n * U;
+      await refresh();
+      await openManual();
+      assert.equal(decodeEquity(builderCalls), 100n * U);
+      dropPending();
+      chain.usdcBalance = 100n * U - 1n;
+      await refresh();
+      await assert.rejects(openManual, (err: unknown) => (err as { code?: string }).code === 'insufficient_vault_usdc');
+      assert.ok(engine.stateView().blockers.some(b => b.includes('余额')), '低于下限时启动前检查应提示余额不足');
+      chain.usdcBalance = 50_000n * U;
+      chain.remainingEquityBudget = 100n * U - 1n;
+      await refresh();
+      await assert.rejects(openManual, (err: unknown) => (err as { code?: string }).code === 'insufficient_equity_budget');
+      chain.remainingEquityBudget = 100_000n * U;
+      chain.guardConfig = { ...chain.guardConfig, maxEquityPerTx: 100n * U - 1n };
+      await refresh();
+      await assert.rejects(openManual, (err: unknown) => (err as { code?: string }).code === 'equity_exceeds_guard');
+      chain.guardConfig = { ...chain.guardConfig, maxEquityPerTx: 50_000n * U };
+      await refresh();
+
+      // 2) 开仓冷却固定 12 秒，与 cooldownSec（600）无关
+      const ctx = h.deriveMarketContext(snap, 100);
+      h.cooldownUntil = null;
+      h.lastExecAt = nowMs - 11_999;
+      assert.equal(h.checkOpenSafetyGates(snap, true, ctx, nowMs, { checkOpportunity: true }).code, 'cooldown');
+      h.lastExecAt = nowMs - 12_000;
+      assert.notEqual(h.checkOpenSafetyGates(snap, true, ctx, nowMs, { checkOpportunity: true }).code, 'cooldown');
+
+      // 3) STRC 5 分钟急跌 >= maxStrcDropPct 后按 cooldownSec 暂停新开仓
+      nowMs += 60_000;
+      snap = makeSnapshot({ now: nowMs, blockNumber: blk + 1, cappedCr: 0.99, apxBuy: 0.88, strcMark: 85 });
+      binState.bid = '84.90';
+      binState.ask = '85.10';
+      h.strcSamples = [{ at: nowMs - 60_000, price: 100 }];
+      try {
+        await h.evaluateBlock(blk + 1, new AbortController().signal);
+      } catch {
+        // 本段只核对急跌暂停时长，后续开仓评估的结果无关
+      }
+      assert.equal(h.cooldownUntil, nowMs + 600_000, 'STRC 急跌后暂停时长取 cooldownSec');
+      h.lastExecAt = 0;
+      const ctxAfterDrop = h.deriveMarketContext(snap, 85);
+      assert.equal(h.checkOpenSafetyGates(snap, true, ctxAfterDrop, nowMs + 599_000, { checkOpportunity: true }).code, 'cooldown');
+    } finally {
+      await engine.drain();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // ---- 2) apxUSD 市场（loanToken 18 位小数） ----
+  {
+    const dir = tempDir('apyx-fl-gates-apx-');
+    const nowMs = 1_800_000_000_000;
+    const blk = 26_880_000;
+    const E = 10n ** 18n;
+    const apxMarketId = FLASH_LOOP_CONTRACTS.morphoApyApxMarketId.toLowerCase();
+    const builderCalls: Array<{ url: string; method: string; sig: string | null; body: Record<string, unknown> }> = [];
+    const chain = defaultMockChain({
+      blockNumber: blk,
+      finalizedBlockNumber: blk - 10,
+      blockTimestampSec: Math.floor(nowMs / 1000),
+      overrideMarketId: apxMarketId,
+      overrideLoanToken: APYX_MORPHO_APY_APX_MARKET_PARAMS.loanToken,
+      overrideLoanDecimals: 18,
+      overrideLltv: APYX_MORPHO_APY_APX_MARKET_PARAMS.lltv,
+      guardConfig: {
+        ...DEFAULT_FLASH_LOOP_GUARD_CONFIG,
+        maxTotalDebt: 500_000n * E,
+        maxDebtIncreasePerTx: 500_000n * E,
+        maxEquityPerTx: 100_000n * E,
+        maxLtvBps: 8500,
+        emergencyLtvBps: 8800,
+      },
+      remainingEquityBudget: 500_000n * E,
+      oraclePrice: 1_450_000_000_000_000_000_000_000_000_000_000_000n,
+      usdcBalance: 150n * E,
+      morphoAvailableUsdc: 500_000n * E,
+    });
+    const snap = makeSnapshot({
+      now: nowMs, blockNumber: blk, cappedCr: 0.99, vaultRate: 1.45, apyInApx: 1.35, strcMark: null, includeApyApxMarket: true,
+    });
+    const engine = new ApyxFlashLoopEngine({
+      dataDir: dir,
+      getMonitorSnapshot: () => snap,
+      createRpcClient: () => makeFakeRpc(chain),
+      fetchImpl: (async (input: string | URL | Request, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.startsWith('https://api.paraswap.io/prices')) {
+          const parsed = new URL(url);
+          const isOpen = parsed.searchParams.get('srcToken')?.toLowerCase() === APYX_CONTRACTS.apxUsd.toLowerCase();
+          const amtIn = BigInt(parsed.searchParams.get('amount') ?? '0');
+          const destAmount = isOpen ? (amtIn * 100n) / 135n : (amtIn * 144n) / 100n;
+          return new Response(JSON.stringify({
+            priceRoute: {
+              destAmount: destAmount.toString(),
+              contractAddress: FLASH_LOOP_CONTRACTS.paraswapV62,
+              tokenTransferProxy: FLASH_LOOP_CONTRACTS.paraswapV62,
+              gasCost: '500000',
+              bestRoute: [{ swaps: [{ swapExchanges: [{ exchange: 'CurveV1StableNG' }] }] }],
+            },
+          }), { status: 200, headers: { 'content-type': 'application/json' } });
+        }
+        if (url.startsWith('https://api.paraswap.io/transactions/1')) {
+          const txReq = JSON.parse(String(init?.body ?? '{}')) as {
+            srcToken?: string; destToken?: string; srcAmount?: string; receiver?: string; userAddress?: string; priceRoute?: { destAmount?: string };
+          };
+          return new Response(JSON.stringify({
+            to: FLASH_LOOP_CONTRACTS.paraswapV62,
+            value: '0',
+            data: encodeMockParaswapExactIn({
+              srcToken: txReq.srcToken ?? APYX_CONTRACTS.apxUsd,
+              destToken: txReq.destToken ?? APYX_CONTRACTS.apyUsd,
+              fromAmount: BigInt(txReq.srcAmount ?? '1'),
+              toAmount: BigInt(txReq.priceRoute?.destAmount ?? '1'),
+              beneficiary: txReq.receiver ?? txReq.userAddress ?? VAULT_ADDR,
+            }),
+            gas: '500000',
+          }), { status: 200, headers: { 'content-type': 'application/json' } });
+        }
+        return makeRouterAndBuilderFetch({
+          paraswapOpenOut: 1n, pendleOpenOut: 1n, paraswapCloseOut: 1n, pendleCloseOut: 1n, builderCalls,
+        })(input, init);
+      }) as typeof fetch,
+      now: () => nowMs,
+      sleep: async () => undefined,
+      log: () => undefined,
+    });
+    const h = engine as unknown as OpenHarness;
+    try {
+      await engine.setupWallet({ ...BASE_WALLET, marketId: apxMarketId });
+      await engine.saveConfig({
+        requestId: 'gates-apx-cfg',
+        expectedRevision: 1,
+        config: { ...getDefaultFlashLoopConfigForMarket('apyusd-apxusd'), equityPerTradeUsdc: 45_000, maxTotalDebtUsdc: 300_000 },
+      }, 'sess-gates-apx');
+      const st = await engine.start({ requestId: 'gates-apx-start', mode: 'live', expectedRevision: 2, confirmWallet: VAULT_ADDR }, 'sess-gates-apx');
+      h.stopBlockWatcher();
+      const openManual = () => h.executeOpenLoop({
+        blockNumber: blk, snap, ctx: h.deriveMarketContext(snap, null),
+        routerPreference: 'auto', equityUsdc: 45_000, expectedEpoch: 1, expectedSessionId: st.sessionId,
+        signal: new AbortController().signal, manual: true,
+      });
+      await h.refreshWalletOnchainState(new AbortController().signal, true);
+      await openManual();
+      assert.equal(decodeEquity(builderCalls), 150n * E, 'apxUSD 18 位小数下按金库余额精确缩量');
+      for (const tx of engine.store.listPendingExecTxs('live')) {
+        engine.store.updateTx({ ...tx, status: 'dropped', finalityState: 'finalized', updatedAt: nowMs });
+      }
+      chain.usdcBalance = 100n * E - 1n;
+      await h.refreshWalletOnchainState(new AbortController().signal, true);
+      await assert.rejects(openManual, (err: unknown) => (err as { code?: string }).code === 'insufficient_vault_usdc');
+    } finally {
+      await engine.drain();
+      rmSync(dir, { recursive: true, force: true });
+    }
   }
 });

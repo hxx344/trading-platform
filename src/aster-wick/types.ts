@@ -40,14 +40,25 @@ export const TOP_CAP_DEFAULT_EXCLUDE = [
   'BTC', 'ETH', 'BNB', 'SOL', 'XRP', 'DOGE', 'ADA', 'TRX', 'TON', 'AVAX', 'LINK', 'SUI', 'BCH', 'LTC', 'DOT',
 ] as const;
 
-export interface WickTierLevel {
+export interface WickTierProfile {
   bps: number;
   notionalUsd: number;
+  maxSymbolSideUsd: number;
 }
 
-export interface WickTierProfile {
-  levels: [WickTierLevel, WickTierLevel, WickTierLevel];
-  maxSymbolSideUsd: number;
+export type WickSymbolBudgetState = 'quoting' | 'budget_skipped' | 'budget_trimmed' | 'leverage_pending';
+
+export interface WickMarginBudgetSummary {
+  active: boolean;
+  enterBudgetUsd: number | null;
+  retainBudgetUsd: number | null;
+  occupiedQuoteMarginUsd: number;
+  positionMarginUsd: number;
+  quoteMarginFactor: 1 | 2;
+  balanceStale: boolean;
+  degradedLeverageSymbols: number;
+  skippedSymbols: number;
+  trimmedSymbols: number;
 }
 
 export interface WickConfig {
@@ -131,27 +142,18 @@ export const DEFAULT_WICK_CONFIG: WickConfig = {
   maxAbsFundingRatePct: 0.15,
   fundingFreezeMin: 10,
   tierA: {
-    levels: [
-      { bps: 60, notionalUsd: 1_500 },
-      { bps: 120, notionalUsd: 0 },
-      { bps: 200, notionalUsd: 0 },
-    ],
+    bps: 60,
+    notionalUsd: 1_500,
     maxSymbolSideUsd: 3_000,
   },
   tierB: {
-    levels: [
-      { bps: 80, notionalUsd: 600 },
-      { bps: 160, notionalUsd: 0 },
-      { bps: 260, notionalUsd: 0 },
-    ],
+    bps: 80,
+    notionalUsd: 600,
     maxSymbolSideUsd: 1_500,
   },
   tierC: {
-    levels: [
-      { bps: 100, notionalUsd: 300 },
-      { bps: 180, notionalUsd: 0 },
-      { bps: 300, notionalUsd: 0 },
-    ],
+    bps: 100,
+    notionalUsd: 300,
     maxSymbolSideUsd: 600,
   },
   shrinkTriggerBps: 25,
@@ -350,6 +352,9 @@ export interface UniverseSymbolEntry {
   basisPaused: boolean;
   fundingPaused: boolean;
   momentumCoolingUntil: number | null;
+  effectiveLeverage?: number | null;
+  leverageDegraded?: boolean;
+  budgetState?: WickSymbolBudgetState;
   rules: SymbolContractRules;
 }
 
@@ -664,33 +669,28 @@ function readTierProfile(
   label: string,
   allowDisableTier = false,
 ): WickTierProfile {
-  if (raw === undefined) return { levels: [{ ...fallback.levels[0] }, { ...fallback.levels[1] }, { ...fallback.levels[2] }], maxSymbolSideUsd: fallback.maxSymbolSideUsd };
+  if (raw === undefined) return { ...fallback };
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new ContractError(400, 'invalid_config', `${label} 必须是对象`);
   const obj = raw as Record<string, unknown>;
-  const rawLevels = obj.levels;
-  if (!Array.isArray(rawLevels) || rawLevels.length !== 3) throw new ContractError(400, 'invalid_config', `${label}.levels 必须包含 3 个梯度档位`);
-  const levels = rawLevels.map((item, idx) => {
-    if (!item || typeof item !== 'object' || Array.isArray(item)) throw new ContractError(400, 'invalid_config', `${label} 第 ${idx + 1} 档无效`);
-    const rec = item as Record<string, unknown>;
-    const bps = readNum(rec, 'bps', fallback.levels[idx]!.bps, 20, 900);
-    const notionalUsd = readLevelNotional(rec, fallback.levels[idx]!.notionalUsd, idx > 0 || allowDisableTier, `${label} 第 ${idx + 1} 档 notionalUsd`);
-    return { bps, notionalUsd };
-  }) as [WickTierLevel, WickTierLevel, WickTierLevel];
-  if (!(levels[0].bps < levels[1].bps && levels[1].bps < levels[2].bps)) {
-    throw new ContractError(400, 'invalid_config', `${label} 三档偏离 bps 必须严格递增`);
+  // Backward compatibility: legacy persisted configs stored `{ levels: [L1, L2, L3], maxSymbolSideUsd }`.
+  let sourceRec: Record<string, unknown> = obj;
+  if (obj.levels !== undefined) {
+    if (!Array.isArray(obj.levels) || obj.levels.length < 1) {
+      throw new ContractError(400, 'invalid_config', `${label}.levels 格式无效`);
+    }
+    const first = obj.levels[0];
+    if (!first || typeof first !== 'object' || Array.isArray(first)) {
+      throw new ContractError(400, 'invalid_config', `${label} 第 1 档无效`);
+    }
+    sourceRec = first as Record<string, unknown>;
   }
-  if (allowDisableTier && levels[0].notionalUsd === 0 && (levels[1].notionalUsd > 0 || levels[2].notionalUsd > 0)) {
-    throw new ContractError(400, 'invalid_config', `${label} 第 1 档为 0（禁用整档）时，第 2、3 档金额也必须为 0`);
-  }
-  const sumUsd = levels[0].notionalUsd + levels[1].notionalUsd + levels[2].notionalUsd;
+  const bps = readNum(sourceRec, 'bps', fallback.bps, 20, 900);
+  const notionalUsd = readLevelNotional(sourceRec, fallback.notionalUsd, allowDisableTier, `${label}挂单金额 notionalUsd`);
   const maxSymbolSideUsd = readNum(obj, 'maxSymbolSideUsd', fallback.maxSymbolSideUsd, 50, 100_000);
-  if (maxSymbolSideUsd < levels[0].notionalUsd) {
-    throw new ContractError(400, 'invalid_config', `${label} 单币单侧上限不能小于第 1 档挂单金额`);
+  if (maxSymbolSideUsd < notionalUsd) {
+    throw new ContractError(400, 'invalid_config', `${label}单币单侧上限不能小于单档挂单金额`);
   }
-  if (sumUsd > maxSymbolSideUsd * 2) {
-    throw new ContractError(400, 'invalid_config', `${label} 三档挂单总额显著超过单币单侧上限`);
-  }
-  return { levels, maxSymbolSideUsd };
+  return { bps, notionalUsd, maxSymbolSideUsd };
 }
 
 export function normalizeWickConfig(
@@ -710,17 +710,10 @@ export function normalizeWickConfig(
 
   const tierA = readTierProfile(obj.tierA, base.tierA, 'A 档配置');
   const tierB = readTierProfile(obj.tierB, base.tierB, 'B 档配置');
-  // Legacy DB rows written before tierC existed keep Tier C disabled (all levels = 0) until user opts in.
+  // Legacy DB rows written before tierC existed keep Tier C disabled (notionalUsd = 0) until user opts in.
   const legacyOmittedTierC = Boolean(options?.allowLegacyDefaults && obj.tierC === undefined);
   const tierCFallback: WickTierProfile = legacyOmittedTierC
-    ? {
-        levels: [
-          { ...base.tierC.levels[0], notionalUsd: 0 },
-          { ...base.tierC.levels[1], notionalUsd: 0 },
-          { ...base.tierC.levels[2], notionalUsd: 0 },
-        ],
-        maxSymbolSideUsd: base.tierC.maxSymbolSideUsd,
-      }
+    ? { ...base.tierC, notionalUsd: 0 }
     : base.tierC;
   let tierC = readTierProfile(obj.tierC, tierCFallback, 'C 档配置', true);
   const hedgeSlip1Bps = readNum(obj, 'hedgeSlip1Bps', base.hedgeSlip1Bps, 5, 300);
@@ -729,25 +722,15 @@ export function normalizeWickConfig(
     throw new ContractError(400, 'invalid_config', '二轮对冲保护滑点不能小于一轮滑点');
   }
   const shrinkTriggerBps = readNum(obj, 'shrinkTriggerBps', base.shrinkTriggerBps, 5, 100);
-  if (shrinkTriggerBps >= tierA.levels[0].bps || shrinkTriggerBps >= tierB.levels[0].bps) {
-    throw new ContractError(400, 'invalid_config', '逆向逼近撤单阈值必须小于 A/B/C 档第 1 档偏离');
+  if (shrinkTriggerBps >= tierA.bps || shrinkTriggerBps >= tierB.bps) {
+    throw new ContractError(400, 'invalid_config', '逆向逼近撤单阈值必须小于 A/B/C 档偏离');
   }
-  if (shrinkTriggerBps >= tierC.levels[0].bps) {
-    // Only legacy DB loads (allowLegacyDefaults) may auto-lift omitted tierC.L1 for extreme shrinkTriggerBps === 100.
+  if (shrinkTriggerBps >= tierC.bps) {
+    // Only legacy DB loads (allowLegacyDefaults) may auto-lift omitted tierC.bps for extreme shrinkTriggerBps === 100.
     if (legacyOmittedTierC) {
-      const l1 = Math.min(900, shrinkTriggerBps + 10);
-      const l2 = Math.min(900, Math.max(tierC.levels[1].bps, l1 + 20));
-      const l3 = Math.min(900, Math.max(tierC.levels[2].bps, l2 + 20));
-      tierC = {
-        ...tierC,
-        levels: [
-          { ...tierC.levels[0], bps: l1 },
-          { ...tierC.levels[1], bps: l2 },
-          { ...tierC.levels[2], bps: l3 },
-        ],
-      };
+      tierC = { ...tierC, bps: Math.min(900, shrinkTriggerBps + 10) };
     } else {
-      throw new ContractError(400, 'invalid_config', '逆向逼近撤单阈值必须小于 A/B/C 档第 1 档偏离');
+      throw new ContractError(400, 'invalid_config', '逆向逼近撤单阈值必须小于 A/B/C 档偏离');
     }
   }
 

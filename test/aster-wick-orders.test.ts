@@ -112,9 +112,9 @@ test('多次接针与部分成交：逐单数量与记账进度，合计与仓�
   store.upsertPosition(position(POS));
   store.upsertOrder(order('wk-c1-a'));
   store.upsertOrder(order('wk-c2-b', {
-    createdAt: T0 + 5, filledQty: '40', accountedQty: '40', accountedNotional: '7.96', avgPrice: '0.199', status: 'canceled', closedAt: T0 + 30,
+    tier: 2, createdAt: T0 + 5, filledQty: '40', accountedQty: '40', accountedNotional: '7.96', avgPrice: '0.199', status: 'canceled', closedAt: T0 + 30,
   }));
-  store.upsertOrder(order('wk-c3-c', { createdAt: T0 + 6, filledQty: '0', accountedQty: '0', accountedNotional: '0', avgPrice: null, status: 'canceled', closedAt: T0 + 30 }));
+  store.upsertOrder(order('wk-c3-c', { tier: 3, createdAt: T0 + 6, filledQty: '0', accountedQty: '0', accountedNotional: '0', avgPrice: null, status: 'canceled', closedAt: T0 + 30 }));
   store.upsertOrder(order('wk-u0-d', {
     role: 'unwind', tier: 0, side: 'sell', createdAt: T0 + 60_000, qty: '140', filledQty: '140', accountedQty: '100', accountedNotional: '20.1', avgPrice: '0.201',
   }));
@@ -123,6 +123,8 @@ test('多次接针与部分成交：逐单数量与记账进度，合计与仓�
 
   const aster = positionOrdersView(store, POS, { leg: 'aster', after: null, limit: 20, mode: 'live' });
   const byId = new Map(aster.items.map(r => [r.clientOrderId, r] as const));
+  assert.equal(byId.get('wk-c2-b')!.tier, 2, '历史 T2 委托只读明细须完整兼容保留');
+  assert.equal(byId.get('wk-c3-c')!.tier, 3, '历史 T3 委托只读明细须完整兼容保留');
   assert.equal(byId.get('wk-c2-b')!.filledNotional, '7.96');
   assert.equal(byId.get('wk-c2-b')!.accounting, 'complete');
   assert.equal(byId.get('wk-c2-b')!.terminal, true);

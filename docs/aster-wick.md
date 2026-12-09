@@ -580,3 +580,45 @@ WAL 模式、`schema_version = 1`，不改动 `executor-live.sqlite`：
 - **影子模式批量 SQLite 事务与页缓存扩容（[quoter.ts](../src/aster-wick/quoter.ts)、[store.ts](../src/aster-wick/store.ts)）**：
   - 纯 `mode === 'shadow'` 下 `>= 2` 笔挂单或撤单合并进单次 `this.store.tx(...)` 提交后再更新内存槽位（`mode === 'live'` 实盘路径一字不改），避免影子重挂 6 槽位触发 6 次独立 autocommit `fsync` 阻塞事件循环；`aster-wick.sqlite` 页缓存由 `-256`（256 KB）提升至 `-2048`（2 MB，L202），`PRAGMA synchronous=FULL` 保持不变。
 - **审查与回滚**：详见 [reviews/2026-12-09-platform-cpu-optimization.md](reviews/2026-12-09-platform-cpu-optimization.md)。零表结构与配置变更，回滚可直接执行 `sudo bash install.sh --version v0.242.0`。
+
+---
+
+## 21. 单档精简、保证金预算铺网与杠杆自适应降档（R3，回滚基线 `v0.243.1`）
+
+### 21.1 R3 变更前对齐
+
+- **要改变的用户可见行为**：
+  1. **彻底移除 T2 / T3 挂单档位（只保留每币买卖单档）**：
+     - `WickTierProfile` 从 3 元组 `levels` 收缩为单档 `{ bps, notionalUsd, maxSymbolSideUsd }`，前端「参数与风控」砍掉 12 个冗余的 T2 / T3 偏离与金额输入框，总览与选币池活动挂单展示去掉多余的 `T1` 档位后缀；
+     - 后端配置加载 `normalizeWickConfig` 兼容旧版 3 档 `levels` JSON（升级后自动取 `levels[0]` 并忽略 `levels[1]/[2]`），历史 `wick_orders.tier`（可能含 2/3）及委托明细、录制记录保持完全只读兼容。
+  2. **实盘按保证金预算从高分币铺网 + 滞回有序收缩**：
+     - 铺单前结合 Aster 账户净权益、最低保留可用保证金比例（`minAsterFreeMarginRatio`）、进场/留存双阈值缓冲（4% / 2% 滞回带）、实盘持仓占用及在途/未终结挂单占用（L091），计算可用挂单保证金预算；
+     - 按选币池评分（白名单优先 + `score` 降序）依次分配名额，额度用满即停（不让低分小币插队，也不超挂）；轻度跌破红线时按新余额快照的缺口仅从最低分币有序收缩，避免“一口气全挂 → 破红线 → 一口气全撤 → 再全挂”震荡；极端不足（低于红线一半或余额缺失/长时失联）仍 fail-closed 全撤保护；
+     - 挂单保证金口径默认按单向持仓单侧口径 `max(买, 卖) / effectiveLeverage`，当交易所回报的 `totalOpenOrderInitialMargin` 显示按双边冻结（实测 ≥ 1.5x 本地单侧估算）或遭遇 `-2019` 保证金不足拒单时，自动切换为双边保守口径 `(买 + 卖) / effectiveLeverage` 自校准。
+     - 影子模式（`shadow`）不受实盘账户保证金预算与 `marginGuarded` 阻塞。
+  3. **目标杠杆自适应降档**：
+     - 实盘调用 `POST /fapi/v3/leverage` 时，严格区分**明确杠杆超限拒单**（`-4028` / `-2027` / 含杠杆字样的 `-1130`）与**瞬时或非杠杆错误**（超时、断网、5xx、429/418、本地限流、鉴权/无效合约）；
+     - 仅在明确杠杆超限时按确定性阶梯（`[target, 15, 10, 8, 5, 4, 3, 2, 1]` 中小于 `target` 的递减值）自动降档并缓存该币有效杠杆，照常参与挂单并按**该币实际有效杠杆**扣减保证金预算；瞬时错误仅短退避重试同一目标杠杆，绝不误降成 1x。
+  4. **前端开放 `minAsterFreeMarginRatio` 配置与可观测性**：
+     - 「参数与风控 → 全局风控与熔断」开放「Aster 最低保留可用保证金 (%)」（10%–90%）输入与校验；
+     - 「运行总览」展示挂单保证金预算占用与降档币数，「选币与挂单网」展示每币有效杠杆（含降档标记）与预算状态（正常挂单 / 预算已满 / 预算收缩 / 杠杆确认中）。
+- **影响面**：
+  - 连接层：`src/aster/trading.ts`
+  - 接针核心：`src/aster-wick/types.ts`、`src/aster-wick/scanner.ts`、`src/aster-wick/quoter.ts`、`src/aster-wick/engine.ts`
+  - 前端与预览：`web/src/aster-wick-form.ts`、`web/src/AsterWickPage.tsx`、`scripts/dev-aster-wick.ts`
+  - 测试与文档：`test/aster-wick.test.ts`、`test/aster-wick-feeds.test.ts`、`test/aster-wick-orders.test.ts`、`docs/aster-wick.md`
+  - 明确不改：`aster-wick.sqlite` 与 `aster-wick-recording.sqlite` 表结构（保持 `PRAGMA user_version = 1`）、对冲/平仓账本状态机（`hedger.ts`/`unwinder.ts`）、工作线程协议（`worker-protocol.ts`）、`deploy/install.sh`、systemd 单元及其他交易模块。
+- **失败表现与回滚方案**：
+  - **回滚基线**：`v0.243.1`（`sudo bash install.sh --version v0.243.1`）。
+  - **回滚兼容提醒**：`v0.243.1` 强制校验 `wick_config` 中的 `tierA/B/C.levels` 为 3 元素数组。若在新版中保存过配置（或新建库），回滚前须：
+    1. 在页面点击「急停全撤」并结清全部在途实盘持仓，确认两所无遗留 `wk-*` 委托；
+    2. 备份 `aster-wick.sqlite`；
+    3. 删除新版单档配置行：`sqlite3 <dataDir>/aster-wick.sqlite "DELETE FROM wick_config WHERE id = 1;"`（`v0.243.1` 启动会自动重建其默认配置，历史仓位/委托/对冲/遥测与账户绑定不受影响），或还原升级前备份；
+    4. 安装 `v0.243.1` 后在页面核对参数再启动。
+  - **典型失败降级**：
+    - 实盘余额缺失或净权益 `<= 0` → fail-closed 停挂并撤回接针挂单；余额连续 `> 120s` 未刷新 → 冻结新铺单保留既有单保护；超过 `> 300s` 失联 → fail-closed 收缩撤清接针挂单（平仓腿不受影响）；
+    - 运行期若 `restoreCatchSlot` 意外复活旧版多档（`tier !== 1`）遗留实盘原单 → 立即 `onHaltRequired` fail-closed，不覆盖 L1 槽位；
+    - 杠杆设置遇超时/限流/鉴权等非超限错误 → 不降档、按退避重试且屏蔽该币挂单直至确认。
+- **本期明确不做与未实测项**：
+  - 明确不做：不新增 `/fapi/v3/leverageBracket` 等未实测接口；不改动实盘对冲/平仓账本与工作线程协议；不提供每币独立手工杠杆配置。
+  - 尚未在线上实测：Aster 生产环境 `/fapi/v3/accountWithJoinMargin` 的 `totalOpenOrderInitialMargin` 真实冻结口径（单侧 vs 双边）、小币 `POST /fapi/v3/leverage` 超限返回的确切错误码，以及 10x 杠杆下多币预算铺网的实盘表现，须上线后观察状态卡片与日志核实并回填 [live-results.md](live-results.md)。

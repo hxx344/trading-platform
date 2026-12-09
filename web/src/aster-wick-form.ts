@@ -8,6 +8,7 @@ import type {
   WickEngineStatus,
   WickMode,
   WickPositionStatus,
+  WickSymbolBudgetState,
   WickUnwindMode,
 } from '../../src/aster-wick/types.ts';
 
@@ -75,6 +76,20 @@ export const EXCLUDED_CATEGORY_LABELS: Record<UniverseExcludedEntry['category'],
   volume: '成交量不足',
   filter: '池容量/规则过滤',
   manual: '黑名单/大币排除',
+};
+
+export const BUDGET_STATE_LABELS: Record<WickSymbolBudgetState, string> = {
+  quoting: '正常挂单',
+  budget_skipped: '预算已满',
+  budget_trimmed: '预算收缩',
+  leverage_pending: '杠杆确认中',
+};
+
+export const BUDGET_STATE_TONES: Record<WickSymbolBudgetState, 'ok' | 'warn' | 'info'> = {
+  quoting: 'ok',
+  budget_skipped: 'warn',
+  budget_trimmed: 'warn',
+  leverage_pending: 'info',
 };
 
 export function formatUsd(value: string | number | null | undefined, digits = 2): string {
@@ -196,26 +211,14 @@ export interface WickConfigDraft {
   tierCMaxSlip500Bps: string;
   maxLiveBasisBps: string;
   maxAbsFundingRatePct: string;
-  tierABps1: string;
-  tierAUsd1: string;
-  tierABps2: string;
-  tierAUsd2: string;
-  tierABps3: string;
-  tierAUsd3: string;
+  tierABps: string;
+  tierAUsd: string;
   tierAMaxSideUsd: string;
-  tierBBps1: string;
-  tierBUsd1: string;
-  tierBBps2: string;
-  tierBUsd2: string;
-  tierBBps3: string;
-  tierBUsd3: string;
+  tierBBps: string;
+  tierBUsd: string;
   tierBMaxSideUsd: string;
-  tierCBps1: string;
-  tierCUsd1: string;
-  tierCBps2: string;
-  tierCUsd2: string;
-  tierCBps3: string;
-  tierCUsd3: string;
+  tierCBps: string;
+  tierCUsd: string;
   tierCMaxSideUsd: string;
   shrinkTriggerBps: string;
   expandTriggerBps: string;
@@ -240,6 +243,7 @@ export interface WickConfigDraft {
   lossPauseMinutes: string;
   maxNakedExposureUsd: string;
   maxNakedDurationSec: string;
+  minAsterFreeMarginRatioPct: string;
   allowlistText: string;
   denylistText: string;
   shadowRecordingEnabled: boolean;
@@ -262,26 +266,14 @@ export function configToDraft(cfg: WickConfig): WickConfigDraft {
     tierCMaxSlip500Bps: String(cfg.tierCMaxSlip500Bps),
     maxLiveBasisBps: String(cfg.maxLiveBasisBps),
     maxAbsFundingRatePct: String(cfg.maxAbsFundingRatePct),
-    tierABps1: String(cfg.tierA.levels[0].bps),
-    tierAUsd1: String(cfg.tierA.levels[0].notionalUsd),
-    tierABps2: String(cfg.tierA.levels[1].bps),
-    tierAUsd2: String(cfg.tierA.levels[1].notionalUsd),
-    tierABps3: String(cfg.tierA.levels[2].bps),
-    tierAUsd3: String(cfg.tierA.levels[2].notionalUsd),
+    tierABps: String(cfg.tierA.bps),
+    tierAUsd: String(cfg.tierA.notionalUsd),
     tierAMaxSideUsd: String(cfg.tierA.maxSymbolSideUsd),
-    tierBBps1: String(cfg.tierB.levels[0].bps),
-    tierBUsd1: String(cfg.tierB.levels[0].notionalUsd),
-    tierBBps2: String(cfg.tierB.levels[1].bps),
-    tierBUsd2: String(cfg.tierB.levels[1].notionalUsd),
-    tierBBps3: String(cfg.tierB.levels[2].bps),
-    tierBUsd3: String(cfg.tierB.levels[2].notionalUsd),
+    tierBBps: String(cfg.tierB.bps),
+    tierBUsd: String(cfg.tierB.notionalUsd),
     tierBMaxSideUsd: String(cfg.tierB.maxSymbolSideUsd),
-    tierCBps1: String(cfg.tierC.levels[0].bps),
-    tierCUsd1: String(cfg.tierC.levels[0].notionalUsd),
-    tierCBps2: String(cfg.tierC.levels[1].bps),
-    tierCUsd2: String(cfg.tierC.levels[1].notionalUsd),
-    tierCBps3: String(cfg.tierC.levels[2].bps),
-    tierCUsd3: String(cfg.tierC.levels[2].notionalUsd),
+    tierCBps: String(cfg.tierC.bps),
+    tierCUsd: String(cfg.tierC.notionalUsd),
     tierCMaxSideUsd: String(cfg.tierC.maxSymbolSideUsd),
     shrinkTriggerBps: String(cfg.shrinkTriggerBps),
     expandTriggerBps: String(cfg.expandTriggerBps),
@@ -306,6 +298,7 @@ export function configToDraft(cfg: WickConfig): WickConfigDraft {
     lossPauseMinutes: String(cfg.lossPauseMinutes),
     maxNakedExposureUsd: String(cfg.maxNakedExposureUsd),
     maxNakedDurationSec: String(cfg.maxNakedDurationSec),
+    minAsterFreeMarginRatioPct: String(Number((cfg.minAsterFreeMarginRatio * 100).toFixed(2))),
     allowlistText: cfg.allowlist.join(', '),
     denylistText: cfg.denylist.join(', '),
     shadowRecordingEnabled: cfg.shadowRecordingEnabled,
@@ -325,26 +318,14 @@ export function applyBalancedL1Preset(draft: WickConfigDraft): WickConfigDraft {
     tierBMaxSlip2kBps: '18',
     tierCMinDepth50BpsUsd: '3000',
     tierCMaxSlip500Bps: '15',
-    tierABps1: '60',
-    tierAUsd1: '1500',
-    tierABps2: '120',
-    tierAUsd2: '0',
-    tierABps3: '200',
-    tierAUsd3: '0',
+    tierABps: '60',
+    tierAUsd: '1500',
     tierAMaxSideUsd: '3000',
-    tierBBps1: '80',
-    tierBUsd1: '600',
-    tierBBps2: '160',
-    tierBUsd2: '0',
-    tierBBps3: '260',
-    tierBUsd3: '0',
+    tierBBps: '80',
+    tierBUsd: '600',
     tierBMaxSideUsd: '1500',
-    tierCBps1: '100',
-    tierCUsd1: '300',
-    tierCBps2: '180',
-    tierCUsd2: '0',
-    tierCBps3: '300',
-    tierCUsd3: '0',
+    tierCBps: '100',
+    tierCUsd: '300',
     tierCMaxSideUsd: '600',
     shrinkTriggerBps: '25',
     leverage: '5',
@@ -397,43 +378,24 @@ export function validateDraft(draft: WickConfigDraft, base: WickConfig): { ok: t
   const maxLiveBasisBps = parseFieldNum(draft.maxLiveBasisBps, '暂停开仓基差阈值', 5, 150, errors);
   const maxAbsFundingRatePct = parseFieldNum(draft.maxAbsFundingRatePct, '资金费绝对值上限(%)', 0.02, 2.0, errors);
 
-  const aBps1 = parseFieldNum(draft.tierABps1, 'A 档第 1 档偏离(bps)', 20, 900, errors);
-  const aUsd1 = parseLevelNotional(draft.tierAUsd1, 'A 档第 1 档金额($)', false, errors);
-  const aBps2 = parseFieldNum(draft.tierABps2, 'A 档第 2 档偏离(bps)', 20, 900, errors);
-  const aUsd2 = parseLevelNotional(draft.tierAUsd2, 'A 档第 2 档金额($)', true, errors);
-  const aBps3 = parseFieldNum(draft.tierABps3, 'A 档第 3 档偏离(bps)', 20, 900, errors);
-  const aUsd3 = parseLevelNotional(draft.tierAUsd3, 'A 档第 3 档金额($)', true, errors);
+  const aBps = parseFieldNum(draft.tierABps, 'A 档挂单偏离(bps)', 20, 900, errors);
+  const aUsd = parseLevelNotional(draft.tierAUsd, 'A 档单笔金额($)', false, errors);
   const aMax = parseFieldNum(draft.tierAMaxSideUsd, 'A 档单币单侧上限($)', 50, 100_000, errors);
-  if (!(aBps1 < aBps2 && aBps2 < aBps3)) errors.push('A 档三档偏离 bps 必须严格递增');
-  if (aMax < aUsd1) errors.push('A 档单币单侧上限不能小于第 1 档金额');
-  if (aUsd1 + aUsd2 + aUsd3 > aMax * 2) errors.push('A 档三档金额之和不能超过单币单侧上限的 2 倍');
+  if (aMax < aUsd) errors.push('A 档单币单侧上限不能小于单笔金额');
 
-  const bBps1 = parseFieldNum(draft.tierBBps1, 'B 档第 1 档偏离(bps)', 20, 900, errors);
-  const bUsd1 = parseLevelNotional(draft.tierBUsd1, 'B 档第 1 档金额($)', false, errors);
-  const bBps2 = parseFieldNum(draft.tierBBps2, 'B 档第 2 档偏离(bps)', 20, 900, errors);
-  const bUsd2 = parseLevelNotional(draft.tierBUsd2, 'B 档第 2 档金额($)', true, errors);
-  const bBps3 = parseFieldNum(draft.tierBBps3, 'B 档第 3 档偏离(bps)', 20, 900, errors);
-  const bUsd3 = parseLevelNotional(draft.tierBUsd3, 'B 档第 3 档金额($)', true, errors);
+  const bBps = parseFieldNum(draft.tierBBps, 'B 档挂单偏离(bps)', 20, 900, errors);
+  const bUsd = parseLevelNotional(draft.tierBUsd, 'B 档单笔金额($)', false, errors);
   const bMax = parseFieldNum(draft.tierBMaxSideUsd, 'B 档单币单侧上限($)', 50, 100_000, errors);
-  if (!(bBps1 < bBps2 && bBps2 < bBps3)) errors.push('B 档三档偏离 bps 必须严格递增');
-  if (bMax < bUsd1) errors.push('B 档单币单侧上限不能小于第 1 档金额');
-  if (bUsd1 + bUsd2 + bUsd3 > bMax * 2) errors.push('B 档三档金额之和不能超过单币单侧上限的 2 倍');
+  if (bMax < bUsd) errors.push('B 档单币单侧上限不能小于单笔金额');
 
-  const cBps1 = parseFieldNum(draft.tierCBps1, 'C 档第 1 档偏离(bps)', 20, 900, errors);
-  const cUsd1 = parseLevelNotional(draft.tierCUsd1, 'C 档第 1 档金额($)', true, errors);
-  const cBps2 = parseFieldNum(draft.tierCBps2, 'C 档第 2 档偏离(bps)', 20, 900, errors);
-  const cUsd2 = parseLevelNotional(draft.tierCUsd2, 'C 档第 2 档金额($)', true, errors);
-  const cBps3 = parseFieldNum(draft.tierCBps3, 'C 档第 3 档偏离(bps)', 20, 900, errors);
-  const cUsd3 = parseLevelNotional(draft.tierCUsd3, 'C 档第 3 档金额($)', true, errors);
+  const cBps = parseFieldNum(draft.tierCBps, 'C 档挂单偏离(bps)', 20, 900, errors);
+  const cUsd = parseLevelNotional(draft.tierCUsd, 'C 档单笔金额($)', true, errors);
   const cMax = parseFieldNum(draft.tierCMaxSideUsd, 'C 档单币单侧上限($)', 50, 100_000, errors);
-  if (!(cBps1 < cBps2 && cBps2 < cBps3)) errors.push('C 档三档偏离 bps 必须严格递增');
-  if (cUsd1 === 0 && (cUsd2 > 0 || cUsd3 > 0)) errors.push('C 档第 1 档为 0（禁用整档）时，第 2、3 档金额也必须为 0');
-  if (cMax < cUsd1) errors.push('C 档单币单侧上限不能小于第 1 档金额');
-  if (cUsd1 + cUsd2 + cUsd3 > cMax * 2) errors.push('C 档三档金额之和不能超过单币单侧上限的 2 倍');
+  if (cMax < cUsd) errors.push('C 档单币单侧上限不能小于单笔金额');
 
   const shrinkTriggerBps = parseFieldNum(draft.shrinkTriggerBps, '逆向逼近撤单阈值(bps)', 5, 100, errors);
-  if (shrinkTriggerBps >= aBps1 || shrinkTriggerBps >= bBps1 || shrinkTriggerBps >= cBps1) {
-    errors.push('逆向逼近撤单阈值必须小于 A/B/C 档第 1 档偏离');
+  if (shrinkTriggerBps >= aBps || shrinkTriggerBps >= bBps || shrinkTriggerBps >= cBps) {
+    errors.push('逆向逼近撤单阈值必须小于 A/B/C 档挂单偏离');
   }
   const expandTriggerBps = parseFieldNum(draft.expandTriggerBps, '远离惰性改挂阈值(bps)', 5, 200, errors);
   const momentum1sBps = parseFieldNum(draft.momentum1sBps, '1 秒动量撤单阈值(bps)', 5, 300, errors);
@@ -459,6 +421,7 @@ export function validateDraft(draft: WickConfigDraft, base: WickConfig): { ok: t
   const lossPauseMinutes = parseFieldNum(draft.lossPauseMinutes, '连亏暂停时长(分钟)', 1, 240, errors, true);
   const maxNakedExposureUsd = parseFieldNum(draft.maxNakedExposureUsd, '裸露敞口熔断阈值($)', 50, 20_000, errors);
   const maxNakedDurationSec = parseFieldNum(draft.maxNakedDurationSec, '裸露敞口容忍时长(秒)', 2, 60, errors, true);
+  const minAsterFreeMarginRatioPct = parseFieldNum(draft.minAsterFreeMarginRatioPct, 'Aster 最低保留可用保证金(%)', 10, 90, errors);
 
   const allowParsed = parseAndValidateSymbolList(draft.allowlistText, '优先白名单');
   const denyParsed = parseAndValidateSymbolList(draft.denylistText, '永久黑名单');
@@ -485,30 +448,9 @@ export function validateDraft(draft: WickConfigDraft, base: WickConfig): { ok: t
       tierCMaxSlip500Bps,
       maxLiveBasisBps,
       maxAbsFundingRatePct,
-      tierA: {
-        levels: [
-          { bps: aBps1, notionalUsd: aUsd1 },
-          { bps: aBps2, notionalUsd: aUsd2 },
-          { bps: aBps3, notionalUsd: aUsd3 },
-        ],
-        maxSymbolSideUsd: aMax,
-      },
-      tierB: {
-        levels: [
-          { bps: bBps1, notionalUsd: bUsd1 },
-          { bps: bBps2, notionalUsd: bUsd2 },
-          { bps: bBps3, notionalUsd: bUsd3 },
-        ],
-        maxSymbolSideUsd: bMax,
-      },
-      tierC: {
-        levels: [
-          { bps: cBps1, notionalUsd: cUsd1 },
-          { bps: cBps2, notionalUsd: cUsd2 },
-          { bps: cBps3, notionalUsd: cUsd3 },
-        ],
-        maxSymbolSideUsd: cMax,
-      },
+      tierA: { bps: aBps, notionalUsd: aUsd, maxSymbolSideUsd: aMax },
+      tierB: { bps: bBps, notionalUsd: bUsd, maxSymbolSideUsd: bMax },
+      tierC: { bps: cBps, notionalUsd: cUsd, maxSymbolSideUsd: cMax },
       shrinkTriggerBps,
       expandTriggerBps,
       momentum1sBps,
@@ -532,6 +474,7 @@ export function validateDraft(draft: WickConfigDraft, base: WickConfig): { ok: t
       lossPauseMinutes,
       maxNakedExposureUsd,
       maxNakedDurationSec,
+      minAsterFreeMarginRatio: Number((minAsterFreeMarginRatioPct / 100).toFixed(4)),
       allowlist: allowParsed.symbols,
       denylist: denyParsed.symbols,
       shadowRecordingEnabled: draft.shadowRecordingEnabled,
@@ -559,6 +502,7 @@ export function liveStartConfirmText(state: WickStateView): string {
     `• Aster 专用账户：${state.asterAccountName}（${shortAddress(state.asterAccountId)}，须为单向持仓模式）`,
     `• Binance 对冲腿：${bnText}`,
     `• 敞口与日亏上限：总名义 ${formatUsd(state.config.maxTotalNotionalUsd, 0)} / 最多 ${state.config.maxActiveSymbols} 币 / 日亏熔断 ${formatUsd(state.config.dailyLossLimitUsd, 0)}`,
+    `• 保证金预算与杠杆：最低保留 ${Math.round(state.config.minAsterFreeMarginRatio * 100)}% 可用保证金，按币种评分高到低铺网；目标杠杆 ${state.config.leverage}x（受限币种自动降档）`,
     `• 平仓方式：${state.config.unwindMode === 'maker_first' ? 'Aster GTX Maker 优先 + Binance IOC 秒跟（超时降级双边 IOC）' : '双边 IOC 快平'}`,
     '• 服务重启策略：更新或重启后，若冷启动核验与实盘预检全部通过将自动恢复实盘；检出异常或停机窗口成交则自动拦截。',
   ];

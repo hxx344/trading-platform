@@ -23,6 +23,8 @@ import {
   ASTER_WICK_TABS,
   applyBalancedL1Preset,
   asterWickHref,
+  BUDGET_STATE_LABELS,
+  BUDGET_STATE_TONES,
   configToDraft,
   DIRECTION_LABELS,
   emergencyCancelConfirmText,
@@ -475,7 +477,9 @@ function OverviewTab({ state, telemetry, liveError, write, onChanged }: {
       <Callout tone="warning"><strong>已暂停开新单</strong>：{state.pauseReason}{state.lossCooldownUntil ? `（预计 ${stamp(state.lossCooldownUntil)} 自动恢复）` : ''}</Callout>
     ) : null}
     {state.marginGuarded ? (
-      <Callout tone="warning">Aster 可用保证金比例低于风控下限（{Math.round(state.config.minAsterFreeMarginRatio * 100)}%），已自动暂停新开挂单，仅保留现有仓位平仓。</Callout>
+      <Callout tone="warning">
+        Aster 可用保证金比例低于风控下限（{Math.round(state.config.minAsterFreeMarginRatio * 100)}%），已暂停新开挂单并按评分从低到高收缩挂单；高分币种挂单与在途持仓平仓不受影响。
+      </Callout>
     ) : null}
     {state.wsOutageGuarded ? (
       <Callout tone="warning">行情或用户推送流刚发生中断，已撤回全部接针挂单；稳定连续 10 秒后自动恢复复挂。</Callout>
@@ -531,8 +535,12 @@ function OverviewTab({ state, telemetry, liveError, write, onChanged }: {
       <Metric
         label="Aster 可用保证金"
         value={formatUsd(state.balances.asterAvailableUsd, 0)}
-        foot={`Aster 可用占比 ${state.balances.asterFreeRatio === null ? '—' : `${Math.round(state.balances.asterFreeRatio * 100)}%`} · BN 可用 ${formatUsd(state.balances.binanceAvailableUsd, 0)}`}
-        tone={state.marginGuarded ? 'down' : ''}
+        foot={
+          state.marginBudget.active
+            ? `可用 ${state.balances.asterFreeRatio === null ? '—' : `${Math.round(state.balances.asterFreeRatio * 100)}%`}（底线 ${Math.round(state.config.minAsterFreeMarginRatio * 100)}%）· 预算 ${formatUsd(state.marginBudget.occupiedQuoteMarginUsd, 0)}/${formatUsd(state.marginBudget.enterBudgetUsd, 0)}${state.marginBudget.quoteMarginFactor === 2 ? ' · 2x系数' : ''}${state.marginBudget.degradedLeverageSymbols > 0 ? ` · 降档 ${state.marginBudget.degradedLeverageSymbols} 币` : ''} · BN ${formatUsd(state.balances.binanceAvailableUsd, 0)}`
+            : `Aster 可用占比 ${state.balances.asterFreeRatio === null ? '—' : `${Math.round(state.balances.asterFreeRatio * 100)}%`} · 最低保留 ${Math.round(state.config.minAsterFreeMarginRatio * 100)}% · BN 可用 ${formatUsd(state.balances.binanceAvailableUsd, 0)}`
+        }
+        tone={state.marginGuarded || state.marginBudget.balanceStale ? 'down' : ''}
       />
       <div className={state.exposure.attentionCount > 0 ? 'aw-metric-danger' : undefined}>
         <Metric
@@ -659,7 +667,7 @@ function OverviewTab({ state, telemetry, liveError, write, onChanged }: {
             <thead>
               <tr>
                 <th>标的</th>
-                <th>方向 / 档位</th>
+                <th>方向</th>
                 <th>挂单价</th>
                 <th>数量</th>
                 <th>目标偏离</th>
@@ -671,7 +679,7 @@ function OverviewTab({ state, telemetry, liveError, write, onChanged }: {
               {state.activeQuotes.slice(0, 12).map(q => (
                 <tr key={`${q.symbol}-${q.side}-${q.tier}`}>
                   <td><strong>{q.symbol}</strong></td>
-                  <td><Badge tone={q.side === 'buy' ? 'ok' : 'bad'}>{q.side === 'buy' ? '买接下针' : '卖接上针'}</Badge> T{q.tier}</td>
+                  <td><Badge tone={q.side === 'buy' ? 'ok' : 'bad'}>{q.side === 'buy' ? '买接下针' : '卖接上针'}</Badge></td>
                   <td className="aw-mono">{q.price ?? '—'}</td>
                   <td className="aw-mono">{q.qty ?? '—'}</td>
                   <td className="aw-mono">{q.targetBps !== null ? `${q.targetBps} bps` : '—'}</td>
@@ -750,7 +758,12 @@ function UniverseTab({ state, onExpired }: { state: WickStateView; onExpired: ()
           <button type="button" className="button secondary" onClick={() => void res.refresh()}><RefreshCw size={14} aria-hidden="true" />刷新</button>
         </div>
       </div>
-      <p className="panel-note">最近扫描：{stamp(data.scannedAt)} · 活动挂单共 {data.activeQuotes.length} 张 · 已自动避让 L205 冲突标的 {data.l205BlockedSymbols.length} 个</p>
+      <p className="panel-note">
+        最近扫描：{stamp(data.scannedAt)} · 活动挂单共 {data.activeQuotes.length} 张 · 已自动避让 L205 冲突标的 {data.l205BlockedSymbols.length} 个
+        {state.marginBudget.active
+          ? ` · 预算占用 ${formatUsd(state.marginBudget.occupiedQuoteMarginUsd, 0)} / ${formatUsd(state.marginBudget.enterBudgetUsd, 0)}${state.marginBudget.skippedSymbols > 0 ? ` · 预算已满 ${state.marginBudget.skippedSymbols} 币` : ''}${state.marginBudget.trimmedSymbols > 0 ? ` · 预算收缩 ${state.marginBudget.trimmedSymbols} 币` : ''}${state.marginBudget.degradedLeverageSymbols > 0 ? ` · 杠杆降档 ${state.marginBudget.degradedLeverageSymbols} 币` : ''}`
+          : ''}
+      </p>
       {filtered.length === 0 ? (
         <TableEmpty>暂无符合条件的选币标的（启动影子或实盘后自动刷新选币池）。</TableEmpty>
       ) : (
@@ -760,12 +773,13 @@ function UniverseTab({ state, onExpired }: { state: WickStateView; onExpired: ()
               <tr>
                 <th>标的</th>
                 <th>档位</th>
+                <th>有效杠杆</th>
                 <th>Binance 50bps 深度</th>
                 <th>Aster 50bps 深度</th>
                 <th>BN 滑点</th>
                 <th>实时 / EMA 基差</th>
                 <th>资金费（AS / BN）</th>
-                <th>风控状态</th>
+                <th>风控 / 预算状态</th>
                 <th>活动挂单</th>
               </tr>
             </thead>
@@ -776,6 +790,16 @@ function UniverseTab({ state, onExpired }: { state: WickStateView; onExpired: ()
                 return <tr key={u.symbol}>
                   <td><strong>{u.symbol}</strong></td>
                   <td><Badge tone={u.tier === 'A' ? 'ok' : u.tier === 'B' ? 'info' : 'warn'}>{u.tier} 档</Badge></td>
+                  <td className="aw-mono">
+                    {u.effectiveLeverage !== undefined ? (
+                      <>
+                        {u.effectiveLeverage}x
+                        {u.leverageDegraded ? <> <Badge tone="warn">降档</Badge></> : null}
+                      </>
+                    ) : u.budgetState === 'leverage_pending' ? (
+                      <Badge tone="info">确认中</Badge>
+                    ) : '—'}
+                  </td>
                   <td className="aw-mono">{formatCompactUsd(u.binanceDepth50BpsUsd)}</td>
                   <td className="aw-mono">{formatCompactUsd(u.asterDepth50BpsUsd)}</td>
                   <td className="aw-mono">{u.binanceSlipBps.toFixed(1)} bps</td>
@@ -785,10 +809,11 @@ function UniverseTab({ state, onExpired }: { state: WickStateView; onExpired: ()
                     {u.basisPaused ? <Badge tone="warn">基差暂停</Badge>
                       : u.fundingPaused ? <Badge tone="warn">费率冻结</Badge>
                         : cooling ? <Badge tone="warn">动量冷却</Badge>
-                          : <Badge tone="ok">正常挂单</Badge>}
+                          : u.budgetState ? <Badge tone={BUDGET_STATE_TONES[u.budgetState]}>{BUDGET_STATE_LABELS[u.budgetState]}</Badge>
+                            : <Badge tone="ok">正常挂单</Badge>}
                   </td>
                   <td className="aw-mono">
-                    {qs.length === 0 ? '—' : qs.map(q => `${q.side === 'buy' ? 'B' : 'S'}${q.tier}:${q.price}`).join(' · ')}
+                    {qs.length === 0 ? '—' : qs.map(q => `${q.side === 'buy' ? 'B' : 'S'}:${q.price}`).join(' · ')}
                   </td>
                 </tr>;
               })}
@@ -907,7 +932,7 @@ function SettingsTab({ state, setup, liveError, write, onChanged, onCredentialsC
       <div className="panel-heading">
         <h2>参数与风控设置（当前修订 #{state.configRevision}{dirty ? ` · 编辑自 #${base.rev}` : ''}）</h2>
         <div className="wb-toolbar">
-          <button type="button" className="button secondary" disabled={hasConflict || write.busy !== null} onClick={applyPreset}>填入：均衡扩容 · 聚焦 L1</button>
+          <button type="button" className="button secondary" disabled={hasConflict || write.busy !== null} onClick={applyPreset}>填入：均衡扩容 · 单档推荐</button>
           <button type="button" className="button secondary" disabled={!dirty || write.busy !== null} onClick={reset}>放弃修改</button>
           <button type="button" className="button primary" disabled={!dirty || !validation.ok || hasConflict || liveError !== null || write.busy !== null} onClick={save}>
             <Save size={14} aria-hidden="true" />保存配置
@@ -937,33 +962,21 @@ function SettingsTab({ state, setup, liveError, write, onChanged, onCredentialsC
         </fieldset>
 
         <fieldset className="aw-fieldset">
-          <legend>2. A / B / C 档梯度挂单与动量保护</legend>
-          <p className="vl-note">T2 / T3 金额填 0 表示禁用该档（聚焦 L1，可显著减少挂单数与保证金占用），C 档 T1 填 0 可整档禁用 C 档；点击右上角「填入：均衡扩容 · 聚焦 L1」可一键预填推荐参数，确认后再保存生效。</p>
+          <legend>2. A / B / C 档单档挂单与动量保护</legend>
+          <p className="vl-note">每币种仅在单档双边铺网（实盘按评分高到低分配保证金预算；目标杠杆受限的币种自动降档并按实际杠杆计入预算）。C 档金额填 0 可整档禁用 C 档。</p>
           <div className="aw-grid">
-            <label className="aw-field"><span>A 档 T1 偏离 (bps)</span><input className="aw-input" value={draft.tierABps1} onChange={e => setField('tierABps1', e.target.value)} /></label>
-            <label className="aw-field"><span>A 档 T1 金额 ($)</span><input className="aw-input" value={draft.tierAUsd1} onChange={e => setField('tierAUsd1', e.target.value)} /></label>
-            <label className="aw-field"><span>A 档 T2 偏离 (bps)</span><input className="aw-input" value={draft.tierABps2} onChange={e => setField('tierABps2', e.target.value)} /></label>
-            <label className="aw-field"><span>A 档 T2 金额 ($, 0禁用)</span><input className="aw-input" value={draft.tierAUsd2} onChange={e => setField('tierAUsd2', e.target.value)} /></label>
-            <label className="aw-field"><span>A 档 T3 偏离 (bps)</span><input className="aw-input" value={draft.tierABps3} onChange={e => setField('tierABps3', e.target.value)} /></label>
-            <label className="aw-field"><span>A 档 T3 金额 ($, 0禁用)</span><input className="aw-input" value={draft.tierAUsd3} onChange={e => setField('tierAUsd3', e.target.value)} /></label>
+            <label className="aw-field"><span>A 档挂单偏离 (bps)</span><input className="aw-input" value={draft.tierABps} onChange={e => setField('tierABps', e.target.value)} /></label>
+            <label className="aw-field"><span>A 档单笔金额 ($)</span><input className="aw-input" value={draft.tierAUsd} onChange={e => setField('tierAUsd', e.target.value)} /></label>
             <label className="aw-field"><span>A 档单币单侧上限 ($)</span><input className="aw-input" value={draft.tierAMaxSideUsd} onChange={e => setField('tierAMaxSideUsd', e.target.value)} /></label>
             <label className="aw-field"><span>目标杠杆倍数</span><input className="aw-input" value={draft.leverage} onChange={e => setField('leverage', e.target.value)} /></label>
 
-            <label className="aw-field"><span>B 档 T1 偏离 (bps)</span><input className="aw-input" value={draft.tierBBps1} onChange={e => setField('tierBBps1', e.target.value)} /></label>
-            <label className="aw-field"><span>B 档 T1 金额 ($)</span><input className="aw-input" value={draft.tierBUsd1} onChange={e => setField('tierBUsd1', e.target.value)} /></label>
-            <label className="aw-field"><span>B 档 T2 偏离 (bps)</span><input className="aw-input" value={draft.tierBBps2} onChange={e => setField('tierBBps2', e.target.value)} /></label>
-            <label className="aw-field"><span>B 档 T2 金额 ($, 0禁用)</span><input className="aw-input" value={draft.tierBUsd2} onChange={e => setField('tierBUsd2', e.target.value)} /></label>
-            <label className="aw-field"><span>B 档 T3 偏离 (bps)</span><input className="aw-input" value={draft.tierBBps3} onChange={e => setField('tierBBps3', e.target.value)} /></label>
-            <label className="aw-field"><span>B 档 T3 金额 ($, 0禁用)</span><input className="aw-input" value={draft.tierBUsd3} onChange={e => setField('tierBUsd3', e.target.value)} /></label>
+            <label className="aw-field"><span>B 档挂单偏离 (bps)</span><input className="aw-input" value={draft.tierBBps} onChange={e => setField('tierBBps', e.target.value)} /></label>
+            <label className="aw-field"><span>B 档单笔金额 ($)</span><input className="aw-input" value={draft.tierBUsd} onChange={e => setField('tierBUsd', e.target.value)} /></label>
             <label className="aw-field"><span>B 档单币单侧上限 ($)</span><input className="aw-input" value={draft.tierBMaxSideUsd} onChange={e => setField('tierBMaxSideUsd', e.target.value)} /></label>
             <label className="aw-field"><span>逆向逼近急撤 (bps)</span><input className="aw-input" value={draft.shrinkTriggerBps} onChange={e => setField('shrinkTriggerBps', e.target.value)} /></label>
 
-            <label className="aw-field"><span>C 档 T1 偏离 (bps)</span><input className="aw-input" value={draft.tierCBps1} onChange={e => setField('tierCBps1', e.target.value)} /></label>
-            <label className="aw-field"><span>C 档 T1 金额 ($, 0禁用C档)</span><input className="aw-input" value={draft.tierCUsd1} onChange={e => setField('tierCUsd1', e.target.value)} /></label>
-            <label className="aw-field"><span>C 档 T2 偏离 (bps)</span><input className="aw-input" value={draft.tierCBps2} onChange={e => setField('tierCBps2', e.target.value)} /></label>
-            <label className="aw-field"><span>C 档 T2 金额 ($, 0禁用)</span><input className="aw-input" value={draft.tierCUsd2} onChange={e => setField('tierCUsd2', e.target.value)} /></label>
-            <label className="aw-field"><span>C 档 T3 偏离 (bps)</span><input className="aw-input" value={draft.tierCBps3} onChange={e => setField('tierCBps3', e.target.value)} /></label>
-            <label className="aw-field"><span>C 档 T3 金额 ($, 0禁用)</span><input className="aw-input" value={draft.tierCUsd3} onChange={e => setField('tierCUsd3', e.target.value)} /></label>
+            <label className="aw-field"><span>C 档挂单偏离 (bps)</span><input className="aw-input" value={draft.tierCBps} onChange={e => setField('tierCBps', e.target.value)} /></label>
+            <label className="aw-field"><span>C 档单笔金额 ($, 0禁用C档)</span><input className="aw-input" value={draft.tierCUsd} onChange={e => setField('tierCUsd', e.target.value)} /></label>
             <label className="aw-field"><span>C 档单币单侧上限 ($)</span><input className="aw-input" value={draft.tierCMaxSideUsd} onChange={e => setField('tierCMaxSideUsd', e.target.value)} /></label>
             <label className="aw-field"><span>远离惰性改挂 (bps)</span><input className="aw-input" value={draft.expandTriggerBps} onChange={e => setField('expandTriggerBps', e.target.value)} /></label>
 
@@ -1005,6 +1018,7 @@ function SettingsTab({ state, setup, liveError, write, onChanged, onCredentialsC
             <label className="aw-field"><span>连亏暂停时长 (分钟)</span><input className="aw-input" value={draft.lossPauseMinutes} onChange={e => setField('lossPauseMinutes', e.target.value)} /></label>
             <label className="aw-field"><span>单币裸露熔断阈值 ($)</span><input className="aw-input" value={draft.maxNakedExposureUsd} onChange={e => setField('maxNakedExposureUsd', e.target.value)} /></label>
             <label className="aw-field"><span>裸露容忍时长 (秒)</span><input className="aw-input" value={draft.maxNakedDurationSec} onChange={e => setField('maxNakedDurationSec', e.target.value)} /></label>
+            <label className="aw-field"><span>Aster 最低保留可用保证金 (%, 10–90)</span><input className="aw-input" value={draft.minAsterFreeMarginRatioPct} onChange={e => setField('minAsterFreeMarginRatioPct', e.target.value)} /></label>
           </div>
         </fieldset>
 

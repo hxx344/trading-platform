@@ -407,23 +407,16 @@ test('影子模式 WS 实时撮合：@aggTrade 买卖方向判定、@bookTicker 
 
     const config: WickConfig = {
       ...DEFAULT_WICK_CONFIG,
-      tierA: {
-        levels: [
-          { bps: 80, notionalUsd: 2_000 },
-          { bps: 130, notionalUsd: 3_000 },
-          { bps: 220, notionalUsd: 3_000 },
-        ],
-        maxSymbolSideUsd: 8_000,
-      },
+      tierA: { bps: 80, notionalUsd: 2_000, maxSymbolSideUsd: 8_000 },
     };
     const universe = [makeUniverseEntry('ALGOUSDT', clock)];
     binFeed.ingestPayload({ s: 'BTCUSDT', b: '60000', a: '60001', T: clock });
     binFeed.ingestPayload({ s: 'ALGOUSDT', b: '0.1999', a: '0.2001', T: clock });
     astFeed.ingestPayload({ e: 'bookTicker', u: 1, s: 'ALGOUSDT', b: '0.1999', B: '100', a: '0.2001', A: '100', T: clock });
 
-    // Place shadow quotes (6 slots: buy/sell T1..T3)
+    // Place shadow quotes (2 slots: buy/sell single-level)
     await quoter.reconcileAll({ universe, config, mode: 'shadow', canOpenNew: true, blockedSymbols: new Set(), signal: sig });
-    assert.equal(quoter.activeOrderCount(), 6);
+    assert.equal(quoter.activeOrderCount(), 2);
     const slotsBefore = quoter.listSlotSummaries();
     const buyT1 = slotsBefore.find(s => s.side === 'buy' && s.tier === 1)!;
     const sellT1 = slotsBefore.find(s => s.side === 'sell' && s.tier === 1)!;
@@ -491,14 +484,15 @@ test('影子模式 WS 实时撮合：@aggTrade 买卖方向判定、@bookTicker 
     assert.equal(fills[1]!.clientOrderId, sellT1.clientOrderId);
     assert.equal(fills[1]!.side, 'sell');
 
-    // 4) @bookTicker cross-book fill on buy T2 when ask <= buyT2.price
-    const buyT2 = quoter.listSlotSummaries().find(s => s.side === 'buy' && s.tier === 2)!;
+    // 4) @bookTicker cross-book fill on fresh re-quoted buy T1 when ask <= buy.price
+    await quoter.reconcileAll({ universe, config, mode: 'shadow', canOpenNew: true, blockedSymbols: new Set(), signal: sig });
+    const buyCross = quoter.listSlotSummaries().find(s => s.side === 'buy' && s.tier === 1)!;
     quoter.handleAsterBookTicker(
-      { symbol: 'ALGOUSDT', bid: '0.1900', ask: buyT2.price!, mid: '0.1920', eventTime: clock, updateId: 3, receivedAt: clock, monoAt: mono },
+      { symbol: 'ALGOUSDT', bid: '0.1900', ask: buyCross.price!, mid: '0.1920', eventTime: clock, updateId: 3, receivedAt: clock, monoAt: mono },
       config, 'shadow', true,
     );
     assert.equal(fills.length, 3);
-    assert.equal(fills[2]!.clientOrderId, buyT2.clientOrderId);
+    assert.equal(fills[2]!.clientOrderId, buyCross.clientOrderId);
 
     // 5) pollShadowAndBasis skips REST aster.depth() when Aster WS book is fresh
     await quoter.pollShadowAndBasis(universe, 'shadow', sig, config);
@@ -511,19 +505,19 @@ test('影子模式 WS 实时撮合：@aggTrade 买卖方向判定、@bookTicker 
     await quoter.pollShadowAndBasis(universe, 'shadow', sig, config);
     assert.equal(depthCalls, 1);
 
-    // 6) Shadow GTX -5022 protection: if Aster WS ask is BELOW our buy T1 quote, do not persist crossed shadow order
+    // 6) Shadow GTX -5022 protection: if Aster WS ask is BELOW our buy quote, do not persist crossed shadow order
     await quoter.cancelAll('shadow', sig);
     assert.equal(quoter.activeOrderCount(), 0);
     astFeed.ingestPayload({ e: 'bookTicker', u: 10, s: 'ALGOUSDT', b: '0.1900', B: '100', a: '0.1910', A: '100', T: clock });
     await quoter.reconcileAll({ universe, config, mode: 'shadow', canOpenNew: true, blockedSymbols: new Set(), signal: sig });
-    // Buy orders around ~0.1984 / ~0.1972 / ~0.1960 all cross ask=0.1910 -> rejected by GTX guard; sell orders stay open
+    // Buy order around ~0.1984 crosses ask=0.1910 -> rejected by GTX guard; sell order stays open
     const afterGtx = quoter.listSlotSummaries();
     assert.equal(afterGtx.filter(s => s.side === 'buy').length, 0);
-    assert.equal(afterGtx.filter(s => s.side === 'sell').length, 3);
+    assert.equal(afterGtx.filter(s => s.side === 'sell').length, 1);
     assert.ok(store.telemetrySummary(1, clock, 'shadow').recentSamples.some(t => t.kind === 'gtx_reject' && t.mode === 'shadow'));
 
     // 7) Race safety: cancelAll prevents subsequent WS trade from filling canceled slots
-    const sellT2 = afterGtx.find(s => s.side === 'sell' && s.tier === 2)!;
+    const sellLive = afterGtx.find(s => s.side === 'sell' && s.tier === 1)!;
     await quoter.cancelAll('shadow', sig);
     const fillCountBefore = fills.length;
     quoter.handleAsterAggTrade(
@@ -531,7 +525,7 @@ test('影子模式 WS 实时撮合：@aggTrade 买卖方向判定、@bookTicker 
       'shadow', true,
     );
     assert.equal(fills.length, fillCountBefore);
-    assert.equal(store.getOrder(sellT2.clientOrderId!)?.status, 'canceled');
+    assert.equal(store.getOrder(sellLive.clientOrderId!)?.status, 'canceled');
   } finally {
     astFeed.stop();
     binFeed.stop();
@@ -902,15 +896,8 @@ test('影子 GTX 拒单不耗刷新配额、实盘对冲重试强制 REST、引�
     // 1) Shadow GTX -5022 reject must NOT burn maxRestRefreshPerMin (P2-3)
     const config: WickConfig = {
       ...DEFAULT_WICK_CONFIG,
-      maxRestRefreshPerMin: 6,
-      tierA: {
-        levels: [
-          { bps: 80, notionalUsd: 2_000 },
-          { bps: 130, notionalUsd: 3_000 },
-          { bps: 220, notionalUsd: 3_000 },
-        ],
-        maxSymbolSideUsd: 8_000,
-      },
+      maxRestRefreshPerMin: 3,
+      tierA: { bps: 80, notionalUsd: 2_000, maxSymbolSideUsd: 8_000 },
     };
     const algo = makeUniverseEntry('ALGOUSDT', clock);
     const doge = makeUniverseEntry('DOGEUSDT', clock);
@@ -926,15 +913,15 @@ test('影子 GTX 拒单不耗刷新配额、实盘对冲重试强制 REST、引�
     binFeed.ingestPayload({ s: 'BTCUSDT', b: '60000', a: '60001', T: clock });
     binFeed.ingestPayload({ s: 'ALGOUSDT', b: '0.1999', a: '0.2001', T: clock });
     binFeed.ingestPayload({ s: 'DOGEUSDT', b: '0.1999', a: '0.2001', T: clock });
-    // ALGOUSDT ask=0.1900 crosses all 3 buy tiers -> locally rejected; sell 3 tiers + DOGEUSDT buy 3 tiers = 6 slots fit budget!
+    // ALGOUSDT ask=0.1900 crosses buy -> locally rejected; ALGOUSDT sell (1) + DOGEUSDT buy/sell (2) = 3 slots fit budget!
     astFeed.ingestPayload({ e: 'bookTicker', u: 1, s: 'ALGOUSDT', b: '0.1890', B: '100', a: '0.1900', A: '100', T: clock });
     astFeed.ingestPayload({ e: 'bookTicker', u: 1, s: 'DOGEUSDT', b: '0.1999', B: '100', a: '0.2001', A: '100', T: clock });
 
     await quoter.reconcileAll({ universe: [algo, doge], config, mode: 'shadow', canOpenNew: true, blockedSymbols: new Set(), signal: sig });
     assert.equal(quoter.listSlotSummaries().filter(s => s.symbol === 'ALGOUSDT' && s.side === 'buy').length, 0);
-    assert.equal(quoter.listSlotSummaries().filter(s => s.symbol === 'ALGOUSDT' && s.side === 'sell').length, 3);
-    // Without P2-3 fix, the 3 rejected ALGOUSDT buys would have burned 3 of 6 budget leaving DOGEUSDT with 0 slots!
-    assert.equal(quoter.listSlotSummaries().filter(s => s.symbol === 'DOGEUSDT').length, 3);
+    assert.equal(quoter.listSlotSummaries().filter(s => s.symbol === 'ALGOUSDT' && s.side === 'sell').length, 1);
+    // Without P2-3 fix, the rejected ALGOUSDT buy would have burned 1 of 3 budget leaving DOGEUSDT short 1 slot!
+    assert.equal(quoter.listSlotSummaries().filter(s => s.symbol === 'DOGEUSDT').length, 2);
 
     // 2) Live hedger: attempt 1 uses quiet WS book (0 REST), attempt 2 & 3 force live REST quote (P2-5)
     let restQuoteCalls = 0;
@@ -1613,21 +1600,16 @@ test('WickQuoter 影子模式批量事务失败回滚：store.tx 内写库抛错
     });
     const config: WickConfig = {
       ...DEFAULT_WICK_CONFIG,
-      tierA: {
-        levels: [
-          { bps: 80, notionalUsd: 2_000 },
-          { bps: 130, notionalUsd: 3_000 },
-          { bps: 220, notionalUsd: 3_000 },
-        ],
-        maxSymbolSideUsd: 8_000,
-      },
+      tierA: { bps: 80, notionalUsd: 2_000, maxSymbolSideUsd: 8_000 },
     };
-    const universe = [makeUniverseEntry('ALGOUSDT', clock)];
+    const universe = [makeUniverseEntry('ALGOUSDT', clock), makeUniverseEntry('DOGEUSDT', clock)];
     binFeed.ingestPayload({ s: 'BTCUSDT', b: '60000', a: '60001', T: clock });
     binFeed.ingestPayload({ s: 'ALGOUSDT', b: '0.1999', a: '0.2001', T: clock });
+    binFeed.ingestPayload({ s: 'DOGEUSDT', b: '0.1999', a: '0.2001', T: clock });
     astFeed.ingestPayload({ e: 'bookTicker', u: 1, s: 'ALGOUSDT', b: '0.1999', B: '100', a: '0.2001', A: '100', T: clock });
+    astFeed.ingestPayload({ e: 'bookTicker', u: 1, s: 'DOGEUSDT', b: '0.1999', B: '100', a: '0.2001', A: '100', T: clock });
 
-    // 1) 批量挂单第 3 笔写库抛错：前 2 笔 SQLite 写入必须整批回滚，且内存 6 槽位全为空（afterCommit 不执行）
+    // 1) 批量挂单第 3 笔写库抛错：前 2 笔 SQLite 写入必须整批回滚，且内存 4 槽位全为空（afterCommit 不执行）
     upsertSeq = 0;
     failOnNthUpsert = 3;
     await assert.rejects(
@@ -1638,23 +1620,23 @@ test('WickQuoter 影子模式批量事务失败回滚：store.tx 内写库抛错
     assert.equal(quoter.activeOrderCount(), 0, 'store.tx 抛错后内存槽位不得提前写入未提交订单');
     assert.ok(quoter.listSlotSummaries().every(s => s.clientOrderId === null));
 
-    // 故障解除后重试挂单：6 个槽位全部成功落库并同步内存
+    // 故障解除后重试挂单：4 个槽位全部成功落库并同步内存
     failOnNthUpsert = 0;
     await quoter.reconcileAll({ universe, config, mode: 'shadow', canOpenNew: true, blockedSymbols: new Set(), signal: sig });
-    assert.equal(quoter.activeOrderCount(), 6);
-    assert.equal(store.listActiveOrders('shadow').length, 6);
+    assert.equal(quoter.activeOrderCount(), 4);
+    assert.equal(store.listActiveOrders('shadow').length, 4);
     const committedIds = quoter.listSlotSummaries().map(s => s.clientOrderId!).sort();
 
-    // 2) 批量撤单第 3 笔写库抛错：前 2 笔 canceled 更新必须回滚回 new，内存 6 槽位与 orderToSlot 原样保留
+    // 2) 批量撤单第 3 笔写库抛错：前 2 笔 canceled 更新必须回滚回 new，内存 4 槽位与 orderToSlot 原样保留
     upsertSeq = 0;
     failOnNthUpsert = 3;
     injectedErr = 'SQLITE_BUSY: simulated database locked';
     await assert.rejects(() => quoter.cancelAll('shadow', sig), /SQLITE_BUSY/);
-    assert.equal(store.listActiveOrders('shadow').length, 6, '撤单事务回滚后 SQLite 6 笔订单仍为活跃态');
-    assert.equal(quoter.activeOrderCount(), 6, '撤单事务回滚后内存 6 槽位仍保持挂载');
+    assert.equal(store.listActiveOrders('shadow').length, 4, '撤单事务回滚后 SQLite 4 笔订单仍为活跃态');
+    assert.equal(quoter.activeOrderCount(), 4, '撤单事务回滚后内存 4 槽位仍保持挂载');
     assert.deepEqual(quoter.listSlotSummaries().map(s => s.clientOrderId!).sort(), committedIds);
 
-    // 故障解除后重试撤单：6 个槽位一次性干净撤除
+    // 故障解除后重试撤单：4 个槽位一次性干净撤除
     failOnNthUpsert = 0;
     await quoter.cancelAll('shadow', sig);
     assert.equal(quoter.activeOrderCount(), 0);

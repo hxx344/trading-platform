@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { AsterClient, RequestBudget } from '../src/aster/client.ts';
-import type { AsterAccountBalance, AsterContractSummary, AsterDepth, AsterPremiumIndex, AsterTicker24h, LimitMarketRule, LimitOrderReport } from '../src/aster/trading.ts';
+import { AsterOrderError, type AsterAccountBalance, type AsterContractSummary, type AsterDepth, type AsterPremiumIndex, type AsterTicker24h, type LimitMarketRule, type LimitOrderReport } from '../src/aster/trading.ts';
 import { WickEngine, type EngineAsterApi } from '../src/aster-wick/engine.ts';
 import { asterWickHttp, asterWickTradeRequests } from '../src/aster-wick/http.ts';
 import { openAsterWick } from '../src/service/aster-wick.ts';
@@ -131,10 +131,24 @@ const fakeAster: EngineAsterApi = {
   async allOpenOrdersDetailed() { return []; },
   async positions() { return { accountId: '0x0', receivedAt: Date.now(), positions: [] }; },
   async accountBalance(accountId): Promise<AsterAccountBalance> {
-    return { accountId, canTrade: true, availableBalance: '18420.50', totalWalletBalance: '22000.00', totalMarginBalance: '22180.40', receivedAt: Date.now() };
+    return {
+      accountId,
+      canTrade: true,
+      availableBalance: '18420.50',
+      totalWalletBalance: '22000.00',
+      totalMarginBalance: '22180.40',
+      totalPositionInitialMargin: '320.00',
+      totalOpenOrderInitialMargin: '1150.00',
+      receivedAt: Date.now(),
+    };
   },
   async getPositionMode() { return 'one-way'; },
-  async setLeverage(_acc, symbol, leverage) { return { symbol, leverage }; },
+  async setLeverage(_acc, symbol, leverage) {
+    if (symbol === 'HEIUSDT' && leverage > 5) {
+      throw new AsterOrderError('rejected', 'ASTER HTTP 400 错误码 -4028：Leverage is not valid', -4028);
+    }
+    return { symbol, leverage };
+  },
   subscribePrefixedOrders() { return () => undefined; },
 };
 

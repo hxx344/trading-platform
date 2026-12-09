@@ -126,6 +126,10 @@ export interface AsterAccountBalance {
   availableBalance: string;
   totalWalletBalance: string;
   totalMarginBalance: string;
+  /** Optional initial margin breakdown when returned by /fapi/v3/accountWithJoinMargin. */
+  totalInitialMargin?: string | null;
+  totalPositionInitialMargin?: string | null;
+  totalOpenOrderInitialMargin?: string | null;
   receivedAt: number;
 }
 
@@ -359,7 +363,19 @@ export class AsterTradingConnector {
         : usdt && isRecord(usdt) && usdt.marginBalance !== undefined
           ? num(usdt.marginBalance, 'USDT保证金余额', 'any')
           : totalWalletBalance;
-      return { accountId, canTrade, availableBalance, totalWalletBalance, totalMarginBalance, receivedAt: startedAt };
+      const optNonNeg = (primary: unknown, fallback: unknown, label: string): string | null => {
+        const rawVal = primary !== undefined ? primary : fallback;
+        if (rawVal === undefined || rawVal === null || rawVal === '') return null;
+        try { return num(rawVal, label, 'nonnegative'); } catch { return null; }
+      };
+      const totalInitialMargin = optNonNeg(info.totalInitialMargin, usdt && isRecord(usdt) ? usdt.initialMargin : undefined, '初始保证金总额');
+      const totalPositionInitialMargin = optNonNeg(info.totalPositionInitialMargin, usdt && isRecord(usdt) ? usdt.positionInitialMargin : undefined, '持仓初始保证金');
+      const totalOpenOrderInitialMargin = optNonNeg(info.totalOpenOrderInitialMargin, usdt && isRecord(usdt) ? usdt.openOrderInitialMargin : undefined, '挂单初始保证金');
+      return {
+        accountId, canTrade, availableBalance, totalWalletBalance, totalMarginBalance,
+        totalInitialMargin, totalPositionInitialMargin, totalOpenOrderInitialMargin,
+        receivedAt: startedAt,
+      };
     }, false);
   }
 
@@ -384,7 +400,9 @@ export class AsterTradingConnector {
     );
     const failure = classify(reply, UNWIND_ORDER_REJECTIONS, this.client.requestBudget, '设置杠杆');
     if (failure) throw failOrder(failure.kind === 'not-found' ? { ...failure, kind: 'unknown' } : failure);
-    return { symbol, leverage: value };
+    const echoed = isRecord(reply.data) ? Number(reply.data.leverage) : NaN;
+    const confirmed = Number.isSafeInteger(echoed) && echoed >= 1 && echoed <= 50 ? echoed : value;
+    return { symbol, leverage: confirmed };
   }
 
   /** Public catalog summary for all USDT perpetual contracts (normal priority, uses shared exchangeInfo cache). */

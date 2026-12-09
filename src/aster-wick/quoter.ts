@@ -30,6 +30,7 @@ import {
   type WickMode,
   type WickOrderRecord,
   type WickRecordingEventInput,
+  type WickSymbolBudgetState,
 } from './types.ts';
 
 const EMA_ALPHA = 0.08;
@@ -46,6 +47,39 @@ const MODIFY_MAX_NOTIONAL_DRIFT_RATIO = 0.25;
 const QUOTER_CONCURRENCY = 4;
 const ALL_OPEN_CANCEL_COOLDOWN_MS = 5_000;
 const ALL_OPEN_SETTLE_WAIT_MS = 100;
+const INSUFFICIENT_MARGIN_REJECT_CODE = -2019;
+
+export interface QuoteMarginBudgetInput {
+  /** Max quote margin USD allowed when adding new symbols / sides (includes enter buffer). */
+  enterBudgetUsd: number;
+  /** Max quote margin USD allowed to retain already-quoted symbols (hysteresis band above enterBudgetUsd). */
+  retainBudgetUsd: number;
+  /** When false, no new placements are allowed; existing quotes may still be retained/maintained within retainBudgetUsd. */
+  allowNewPlaces: boolean;
+  /** 1 = single-sided max(buy, sell)/lev (one-way default); 2 = two-sided (buy+sell)/lev (conservative fallback). */
+  quoteMarginFactor: 1 | 2;
+  /** Resolve effective leverage for a symbol; returns null/undefined when unconfirmed (conservative fallback 1). */
+  effectiveLeverageOf: (symbol: string) => number | null | undefined;
+  /** Margin occupied by live catch orders in SQLite not currently tracked in quoter slots (conservative floor). */
+  extraOccupiedMarginUsd?: number;
+  /** Optional callback when any margin-budget trim cancel is enqueued. */
+  onBudgetTrim?: () => void;
+}
+
+export function computeSymbolQuoteMarginUsd(
+  buyNotionalUsd: number,
+  sellNotionalUsd: number,
+  effectiveLeverage: number | null | undefined,
+  quoteMarginFactor: 1 | 2,
+): number {
+  const buy = Number.isFinite(buyNotionalUsd) && buyNotionalUsd > 0 ? buyNotionalUsd : 0;
+  const sell = Number.isFinite(sellNotionalUsd) && sellNotionalUsd > 0 ? sellNotionalUsd : 0;
+  if (buy === 0 && sell === 0) return 0;
+  const lev = typeof effectiveLeverage === 'number' && Number.isFinite(effectiveLeverage) && effectiveLeverage >= 1
+    ? effectiveLeverage
+    : 1;
+  return (quoteMarginFactor === 2 ? buy + sell : Math.max(buy, sell)) / lev;
+}
 
 const TERMINAL_ORDER_STATES = new Set<WickOrderRecord['status']>(['filled', 'canceled', 'expired', 'rejected']);
 
@@ -229,6 +263,8 @@ export interface QuoterDeps {
   canCancelAllOnSymbol?: (symbol: string) => boolean;
   /** Invoked when a catch slot reaches terminal state so the engine can wake up early for Phase B re-quoting. */
   onSlotReleased?: (symbol: string) => void;
+  /** Invoked when Aster rejects a live catch order with -2019 (Margin is insufficient). */
+  onInsufficientMargin?: (symbol: string) => void;
   now?: () => number;
 }
 
@@ -236,10 +272,12 @@ interface QuoteSlot {
   key: string;
   symbol: string;
   side: 'buy' | 'sell';
-  tier: 1 | 2 | 3;
+  tier: 1;
   order: WickOrderRecord | null;
   /** True while Phase A cancel, in-place modify, or Phase B place HTTP call is in flight (never cleared by WS callback). */
   inFlight: boolean;
+  /** Planned notional USD while a Phase B place HTTP call is in flight (counted conservatively in margin budget, L091). */
+  inFlightNotionalUsd: number;
   /** True once a cancel or unknown place awaits confirmed terminal state before Phase B replacement. */
   awaitingCancelTerminal: boolean;
   /** True if a cancel was requested while a place/modify HTTP call was still in flight (Round-2 P0-1). */
@@ -295,7 +333,7 @@ interface PendingCancelTask {
 export interface QuoteSlotSummary {
   symbol: string;
   side: 'buy' | 'sell';
-  tier: 1 | 2 | 3;
+  tier: 1;
   clientOrderId: string | null;
   price: string | null;
   qty: string | null;
@@ -305,10 +343,6 @@ export interface QuoteSlotSummary {
 }
 
 type SymbolSlotTuple = [
-  QuoteSlot | undefined,
-  QuoteSlot | undefined,
-  QuoteSlot | undefined,
-  QuoteSlot | undefined,
   QuoteSlot | undefined,
   QuoteSlot | undefined,
 ];
@@ -328,11 +362,13 @@ export class WickQuoter {
   private readonly onHaltRequired?: (reason: string) => void;
   private readonly canCancelAllOnSymbol: (symbol: string) => boolean;
   private readonly onSlotReleased?: (symbol: string) => void;
+  private readonly onInsufficientMargin?: (symbol: string) => void;
   private readonly now: () => number;
 
   private readonly slots = new Map<string, QuoteSlot>();
   private readonly slotsBySymbol = new Map<string, SymbolSlotTuple>();
   private readonly orderToSlot = new Map<string, string>();
+  private readonly lastBudgetStates = new Map<string, WickSymbolBudgetState>();
   private readonly emaBasis = new Map<string, number>();
   private readonly lastEmaSampleAt = new Map<string, number>();
   private readonly basisSamples = new Map<string, { at: number; rawBps: number; absBps: number }[]>();
@@ -359,7 +395,87 @@ export class WickQuoter {
     this.onHaltRequired = deps.onHaltRequired;
     this.canCancelAllOnSymbol = deps.canCancelAllOnSymbol ?? (() => false);
     this.onSlotReleased = deps.onSlotReleased;
+    this.onInsufficientMargin = deps.onInsufficientMargin;
     this.now = deps.now ?? Date.now;
+  }
+
+  getSymbolBudgetState(symbol: string): WickSymbolBudgetState | undefined {
+    return this.lastBudgetStates.get(symbol);
+  }
+
+  getBudgetStateCounts(): { skipped: number; trimmed: number } {
+    let skipped = 0;
+    let trimmed = 0;
+    for (const st of this.lastBudgetStates.values()) {
+      if (st === 'budget_skipped') skipped++;
+      else if (st === 'budget_trimmed') trimmed++;
+    }
+    return { skipped, trimmed };
+  }
+
+  private slotOccupiedNotionalUsd(slot: QuoteSlot | undefined): number {
+    if (!slot) return 0;
+    const orderNotional = slot.order ? Number(mul(slot.order.qty, slot.order.price)) : 0;
+    const safeOrder = Number.isFinite(orderNotional) && orderNotional > 0 ? orderNotional : 0;
+    const safeInFlight = slot.inFlight && Number.isFinite(slot.inFlightNotionalUsd) && slot.inFlightNotionalUsd > 0
+      ? slot.inFlightNotionalUsd
+      : 0;
+    return Math.max(safeOrder, safeInFlight);
+  }
+
+  private symbolOccupiedMarginUsd(
+    symbol: string,
+    effectiveLeverageOf: (symbol: string) => number | null | undefined,
+    quoteMarginFactor: 1 | 2,
+  ): number {
+    const tuple = this.slotsBySymbol.get(symbol);
+    if (!tuple) return 0;
+    return computeSymbolQuoteMarginUsd(
+      this.slotOccupiedNotionalUsd(tuple[0]),
+      this.slotOccupiedNotionalUsd(tuple[1]),
+      effectiveLeverageOf(symbol),
+      quoteMarginFactor,
+    );
+  }
+
+  /** Compute conservative live/in-flight catch quote margin across all tracked slots plus any unindexed active DB catch orders. */
+  computeOccupiedMarginUsd(
+    quoteMarginFactor: 1 | 2,
+    effectiveLeverageOf: (symbol: string) => number | null | undefined,
+    activeLiveOrders?: readonly WickOrderRecord[],
+  ): number {
+    const bySymbol = new Map<string, { buy: number; sell: number }>();
+    const addSide = (symbol: string, side: 'buy' | 'sell', notional: number) => {
+      if (!(notional > 0)) return;
+      let pair = bySymbol.get(symbol);
+      if (!pair) {
+        pair = { buy: 0, sell: 0 };
+        bySymbol.set(symbol, pair);
+      }
+      if (side === 'buy') pair.buy += notional;
+      else pair.sell += notional;
+    };
+    const trackedIds = new Set<string>();
+    for (const [symbol, tuple] of this.slotsBySymbol.entries()) {
+      const buyNotional = this.slotOccupiedNotionalUsd(tuple[0]);
+      const sellNotional = this.slotOccupiedNotionalUsd(tuple[1]);
+      if (tuple[0]?.order) trackedIds.add(tuple[0].order.clientOrderId);
+      if (tuple[1]?.order) trackedIds.add(tuple[1].order.clientOrderId);
+      if (buyNotional > 0) addSide(symbol, 'buy', buyNotional);
+      if (sellNotional > 0) addSide(symbol, 'sell', sellNotional);
+    }
+    if (activeLiveOrders) {
+      for (const ord of activeLiveOrders) {
+        if (ord.role !== 'catch' || ord.mode !== 'live' || trackedIds.has(ord.clientOrderId)) continue;
+        const n = Number(mul(ord.qty, ord.price));
+        if (Number.isFinite(n) && n > 0) addSide(ord.symbol, ord.side, n);
+      }
+    }
+    let total = 0;
+    for (const [symbol, pair] of bySymbol.entries()) {
+      total += computeSymbolQuoteMarginUsd(pair.buy, pair.sell, effectiveLeverageOf(symbol), quoteMarginFactor);
+    }
+    return total;
   }
 
   private emitRecord(ev: WickRecordingEventInput): void {
@@ -461,7 +577,7 @@ export class WickQuoter {
     if (mode !== 'shadow' || !allowShadowFill) return;
     const symSlots = this.slotsBySymbol.get(tick.symbol);
     if (!symSlots) return;
-    for (let i = 0; i < 6; i++) {
+    for (let i = 0; i < 2; i++) {
       const slot = symSlots[i];
       if (!slot?.order || slot.order.mode !== 'shadow') continue;
       const hit = slot.side === 'buy'
@@ -488,7 +604,7 @@ export class WickQuoter {
     const symSlots = this.slotsBySymbol.get(trade.symbol);
     if (!symSlots) return;
     const at = this.now();
-    for (let i = 0; i < 6; i++) {
+    for (let i = 0; i < 2; i++) {
       const slot = symSlots[i];
       if (!slot?.order || slot.order.mode !== 'shadow') continue;
       const priceCmp = cmp(trade.price, slot.order.price);
@@ -546,10 +662,10 @@ export class WickQuoter {
           });
         }
       }
-      void this.cancelSlot(this.slotKey(tick.symbol, 'buy', 1), mode, signal, true, 'momentum_down').catch(() => undefined);
+      void this.cancelSlot(this.slotKey(tick.symbol, 'buy'), mode, signal, true, 'momentum_down').catch(() => undefined);
     }
 
-    // Upward momentum threatens SELL catch orders (tier 1)
+    // Upward momentum threatens SELL catch orders
     if (momentum.change1sBps >= config.momentum1sBps || momentum.change5sBps >= config.momentum5sBps) {
       if (!entry) { entry = { buyUntil: 0, sellUntil: 0 }; this.momentumCool.set(tick.symbol, entry); }
       const freshTrigger = entry.sellUntil <= at;
@@ -575,7 +691,7 @@ export class WickQuoter {
           });
         }
       }
-      void this.cancelSlot(this.slotKey(tick.symbol, 'sell', 1), mode, signal, true, 'momentum_up').catch(() => undefined);
+      void this.cancelSlot(this.slotKey(tick.symbol, 'sell'), mode, signal, true, 'momentum_up').catch(() => undefined);
     }
 
     // Consistent anchor basis metric (P1-3): prevent false-positive cancel storms on high-basis coins,
@@ -587,7 +703,7 @@ export class WickQuoter {
     const rawAnchorNum = midNum * (1 + basis / 10_000);
     const anchorNum = Number.isFinite(rawAnchorNum) && rawAnchorNum > 0 ? rawAnchorNum : midNum;
 
-    for (let i = 0; i < 6; i++) {
+    for (let i = 0; i < 2; i++) {
       const slot = symSlots[i];
       if (!slot?.order || slot.inFlight || slot.awaitingCancelTerminal) continue;
       const ordPriceNum = Number(slot.order.price);
@@ -599,7 +715,7 @@ export class WickQuoter {
     }
   }
 
-  /** Reconcile all desired catch quote slots against active universe, risk caps, and hysteresis. */
+  /** Reconcile all desired single-level catch quote slots against active universe, margin budget, risk caps, and hysteresis. */
   async reconcileAll(params: {
     universe: readonly UniverseSymbolEntry[];
     universeScannedAt?: number;
@@ -607,9 +723,10 @@ export class WickQuoter {
     mode: WickMode;
     canOpenNew: boolean;
     blockedSymbols: ReadonlySet<string>;
+    marginBudget?: QuoteMarginBudgetInput | null;
     signal: AbortSignal;
   }): Promise<void> {
-    const { universe, universeScannedAt = 0, config, mode, canOpenNew, blockedSymbols, signal } = params;
+    const { universe, universeScannedAt = 0, config, mode, canOpenNew, blockedSymbols, marginBudget = null, signal } = params;
     const startCancelEpoch = this.cancelAllEpoch;
     const at = this.now();
     const activeBySymbol = new Map(universe.map(u => [u.symbol, u]));
@@ -629,201 +746,300 @@ export class WickQuoter {
     if (inactiveCancels.length > 0) {
       await this.executeCancelTasks(inactiveCancels, mode, signal);
     }
-    if (!canOpenNew || signal.aborted || this.cancelAllEpoch !== startCancelEpoch) return;
+    if (!canOpenNew || signal.aborted || this.cancelAllEpoch !== startCancelEpoch) {
+      if (!canOpenNew) this.lastBudgetStates.clear();
+      return;
+    }
 
-    // 2. Plan per-symbol desired actions (cancels, in-place modifies, new placements)
+    // 2. Plan per-symbol desired actions (cancels, in-place modifies, new placements) in universe priority order
     const urgentCancels: PendingCancelTask[] = [];
     const urgentModifies: PendingModifyTask[] = [];
     const lazyCancels: PendingCancelTask[] = [];
     const lazyModifies: PendingModifyTask[] = [];
     const places: PendingPlaceTask[] = [];
+    this.lastBudgetStates.clear();
 
+    // Pre-scan eligible symbols & conservative unmanaged/live margin occupation (L091)
+    const eligibleEntries: { entry: UniverseSymbolEntry; binTick: LiveBookTick; profile: WickConfig['tierA']; levelUsd: number }[] = [];
+    const eligibleSet = new Set<string>();
     for (const entry of universe) {
       if (signal.aborted || this.cancelAllEpoch !== startCancelEpoch) return;
       if (blockedSymbols.has(entry.symbol) || this.isBasisPaused(entry, config, universeScannedAt) || entry.fundingPaused) continue;
       const binTick = this.feed.getFreshBook(entry.symbol, config.bookFreshnessMs, config.symbolBookFreshnessMs);
       if (!binTick) {
-        for (const slot of this.slots.values()) {
-          if (slot.symbol !== entry.symbol) continue;
-          if (slot.inFlight) { slot.pendingCancel = true; continue; }
-          if (slot.order && !slot.awaitingCancelTerminal) {
-            urgentCancels.push({ slot, urgent: true, reason: 'stale_book' });
+        const tuple = this.slotsBySymbol.get(entry.symbol);
+        if (tuple) {
+          for (const slot of tuple) {
+            if (!slot) continue;
+            if (slot.inFlight) { slot.pendingCancel = true; continue; }
+            if (slot.order && !slot.awaitingCancelTerminal) {
+              urgentCancels.push({ slot, urgent: true, reason: 'stale_book' });
+            }
           }
         }
         continue;
       }
-
       const profile = entry.tier === 'A' ? config.tierA : entry.tier === 'B' ? config.tierB : config.tierC;
+      const levelUsd = Math.min(profile.notionalUsd, profile.maxSymbolSideUsd);
+      if (levelUsd <= 0) {
+        const tuple = this.slotsBySymbol.get(entry.symbol);
+        if (tuple) {
+          for (const slot of tuple) {
+            if (!slot) continue;
+            if (slot.inFlight) { slot.pendingCancel = true; continue; }
+            if (slot.order && !slot.awaitingCancelTerminal) {
+              urgentCancels.push({ slot, urgent: true, reason: 'tier_disabled' });
+            }
+          }
+        }
+        continue;
+      }
+      eligibleEntries.push({ entry, binTick, profile, levelUsd });
+      eligibleSet.add(entry.symbol);
+    }
+
+    let unmanagedOccupiedMarginUsd = marginBudget?.extraOccupiedMarginUsd ?? 0;
+    let totalLiveOccupiedMarginUsd = marginBudget?.extraOccupiedMarginUsd ?? 0;
+    if (marginBudget) {
+      for (const symbol of this.slotsBySymbol.keys()) {
+        const occupied = this.symbolOccupiedMarginUsd(symbol, marginBudget.effectiveLeverageOf, marginBudget.quoteMarginFactor);
+        totalLiveOccupiedMarginUsd += occupied;
+        if (!eligibleSet.has(symbol)) unmanagedOccupiedMarginUsd += occupied;
+      }
+    }
+
+    let usedEnterMarginUsd = unmanagedOccupiedMarginUsd;
+    let usedRetainMarginUsd = unmanagedOccupiedMarginUsd;
+    let pendingNewMarginDeltaUsd = 0;
+    let enterExhausted = marginBudget ? !marginBudget.allowNewPlaces : false;
+    let retainExhausted = false;
+    let trimmedAny = false;
+
+    for (const { entry, binTick, profile, levelUsd } of eligibleEntries) {
+      if (signal.aborted || this.cancelAllEpoch !== startCancelEpoch) return;
+      const buySlot = this.ensureSlot(this.slotKey(entry.symbol, 'buy'), entry.symbol, 'buy');
+      const sellSlot = this.ensureSlot(this.slotKey(entry.symbol, 'sell'), entry.symbol, 'sell');
+      const hasExisting = Boolean(
+        buySlot.order || buySlot.inFlight || buySlot.awaitingCancelTerminal
+        || sellSlot.order || sellSlot.inFlight || sellSlot.awaitingCancelTerminal,
+      );
+
+      let allowPlaceForSymbol = true;
+      let existingMargin = 0;
+      let symEffLev: number | null | undefined = null;
+      if (marginBudget) {
+        symEffLev = marginBudget.effectiveLeverageOf(entry.symbol);
+        existingMargin = computeSymbolQuoteMarginUsd(
+          this.slotOccupiedNotionalUsd(buySlot),
+          this.slotOccupiedNotionalUsd(sellSlot),
+          symEffLev,
+          marginBudget.quoteMarginFactor,
+        );
+        const plannedMargin = computeSymbolQuoteMarginUsd(levelUsd, levelUsd, symEffLev, marginBudget.quoteMarginFactor);
+        const symReserveMargin = Math.max(plannedMargin, existingMargin);
+
+        if (hasExisting) {
+          if (!retainExhausted && usedRetainMarginUsd + existingMargin <= marginBudget.retainBudgetUsd + 1e-6) {
+            const additionalMargin = Math.max(0, plannedMargin - existingMargin);
+            const enterFits = !enterExhausted
+              && usedEnterMarginUsd + symReserveMargin <= marginBudget.enterBudgetUsd + 1e-6
+              && totalLiveOccupiedMarginUsd + pendingNewMarginDeltaUsd + additionalMargin <= marginBudget.enterBudgetUsd + 1e-6;
+            if (enterFits) {
+              usedRetainMarginUsd += symReserveMargin;
+              usedEnterMarginUsd += symReserveMargin;
+              allowPlaceForSymbol = true;
+            } else {
+              usedRetainMarginUsd += existingMargin;
+              usedEnterMarginUsd += existingMargin;
+              allowPlaceForSymbol = false;
+              if (usedEnterMarginUsd + additionalMargin > marginBudget.enterBudgetUsd + 1e-6) {
+                enterExhausted = true;
+              }
+            }
+            this.lastBudgetStates.set(entry.symbol, 'quoting');
+          } else {
+            retainExhausted = true;
+            enterExhausted = true;
+            for (const slot of [buySlot, sellSlot]) {
+              if ((slot.order || slot.inFlight) && !slot.awaitingCancelTerminal) {
+                if (slot.inFlight) slot.pendingCancel = true;
+                else urgentCancels.push({ slot, urgent: true, reason: 'margin_budget_trim' });
+                trimmedAny = true;
+              }
+            }
+            this.lastBudgetStates.set(entry.symbol, 'budget_trimmed');
+            continue;
+          }
+        } else {
+          if (
+            !enterExhausted
+            && usedEnterMarginUsd + symReserveMargin <= marginBudget.enterBudgetUsd + 1e-6
+            && totalLiveOccupiedMarginUsd + pendingNewMarginDeltaUsd + plannedMargin <= marginBudget.enterBudgetUsd + 1e-6
+          ) {
+            usedEnterMarginUsd += symReserveMargin;
+            usedRetainMarginUsd += symReserveMargin;
+            allowPlaceForSymbol = true;
+            this.lastBudgetStates.set(entry.symbol, 'quoting');
+          } else {
+            enterExhausted = true;
+            this.lastBudgetStates.set(entry.symbol, 'budget_skipped');
+            continue;
+          }
+        }
+      } else {
+        this.lastBudgetStates.set(entry.symbol, 'quoting');
+      }
+
       const anchor = this.anchorPriceFor(entry.symbol, binTick, entry.rules.asterTickSize);
       const cool = this.momentumCool.get(entry.symbol);
+      const targetBps = btcCrash ? profile.bps + config.btcCrashExtraBps : profile.bps;
+      let plannedBuyNotional = this.slotOccupiedNotionalUsd(buySlot);
+      let plannedSellNotional = this.slotOccupiedNotionalUsd(sellSlot);
 
       for (const side of ['buy', 'sell'] as const) {
-        let sideNotionalAccum = 0;
-        for (const tierIdx of [0, 1, 2] as const) {
-          const tier = (tierIdx + 1) as 1 | 2 | 3;
-          const level = profile.levels[tierIdx]!;
-          const key = this.slotKey(entry.symbol, side, tier);
-          const slot = this.ensureSlot(key, entry.symbol, side, tier);
-          const existingOrderNotional = (): number => (slot.order ? Number(mul(slot.order.qty, slot.order.price)) : 0);
-
-          const tier1Cooling = tier === 1 && cool !== undefined && (side === 'buy' ? cool.buyUntil > at : cool.sellUntil > at);
-          if (tier1Cooling) {
-            if ((slot.order || slot.inFlight) && !slot.awaitingCancelTerminal) {
-              if (slot.inFlight) slot.pendingCancel = true;
-              else urgentCancels.push({ slot, urgent: true, reason: 'momentum_cooling' });
-            }
-            sideNotionalAccum += existingOrderNotional();
-            continue;
+        const slot = side === 'buy' ? buySlot : sellSlot;
+        const cooling = cool !== undefined && (side === 'buy' ? cool.buyUntil > at : cool.sellUntil > at);
+        if (cooling) {
+          if ((slot.order || slot.inFlight) && !slot.awaitingCancelTerminal) {
+            if (slot.inFlight) slot.pendingCancel = true;
+            else urgentCancels.push({ slot, urgent: true, reason: 'momentum_cooling' });
           }
-
-          const remainingCap = profile.maxSymbolSideUsd - sideNotionalAccum;
-          const levelUsd = Math.min(level.notionalUsd, remainingCap);
-          if (levelUsd <= 0) {
-            if ((slot.order || slot.inFlight) && !slot.awaitingCancelTerminal) {
-              if (slot.inFlight) slot.pendingCancel = true;
-              else urgentCancels.push({ slot, urgent: true, reason: level.notionalUsd <= 0 ? 'tier_disabled' : 'cap_exceeded' });
-            }
-            sideNotionalAccum += existingOrderNotional();
-            continue;
-          }
-
-          const targetBps = tier === 1 && btcCrash ? level.bps + config.btcCrashExtraBps : level.bps;
-          const signedBps = side === 'buy' ? -targetBps : targetBps;
-          const rawPrice = priceAtOffsetBps(anchor, signedBps, entry.rules.asterTickSize, side === 'buy' ? 'floor' : 'ceil');
-          const desiredPrice = clampToPercentFilter(
-            rawPrice,
-            binTick.mid,
-            entry.rules.asterPercentUp,
-            entry.rules.asterPercentDown,
-            entry.rules.asterTickSize,
-            side,
-          );
-          if (isZero(desiredPrice)) {
-            sideNotionalAccum += existingOrderNotional();
-            continue;
-          }
-
-          // Ensure post-only safety margin vs both anchor and bare Binance book (P1-3)
-          const anchorDistBps = this.orderDistanceBps(desiredPrice, anchor, side);
-          const bareDistBps = this.orderDistanceBps(desiredPrice, binTick.mid, side);
-          if (anchorDistBps < targetBps - config.shrinkTriggerBps || bareDistBps < MIN_BARE_BOOK_SAFE_BPS) {
-            if ((slot.order || slot.inFlight) && !slot.awaitingCancelTerminal) {
-              if (slot.inFlight) slot.pendingCancel = true;
-              else urgentCancels.push({ slot, urgent: true, reason: 'safety_margin' });
-            }
-            sideNotionalAccum += existingOrderNotional();
-            continue;
-          }
-
-          const desiredQty = qtyFromNotional(levelUsd, desiredPrice, entry.rules.commonQtyStep);
-          if (
-            isZero(desiredQty)
-            || cmp(desiredQty, entry.rules.asterMinQty) < 0
-            || cmp(desiredQty, entry.rules.binanceMinQty) < 0
-            || cmp(desiredQty, entry.rules.asterMaxQty) > 0
-            || cmp(desiredQty, entry.rules.binanceMaxQty) > 0
-          ) {
-            sideNotionalAccum += existingOrderNotional();
-            continue;
-          }
-          const notional = mul(desiredQty, desiredPrice);
-          if (cmp(notional, entry.rules.asterMinNotional) < 0 || cmp(notional, entry.rules.binanceMinNotional) < 0) {
-            sideNotionalAccum += existingOrderNotional();
-            continue;
-          }
-
-          if (slot.inFlight || slot.awaitingCancelTerminal) {
-            sideNotionalAccum += Math.max(Number(notional), existingOrderNotional());
-            continue; // Phase A strict wait!
-          }
-
-          if (slot.order) {
-            const curDistBps = this.orderDistanceBps(slot.order.price, anchor, side);
-            const curBareDist = this.orderDistanceBps(slot.order.price, binTick.mid, side);
-            const restBase = Math.max(slot.order.createdAt, slot.lastActionAt);
-            const tooClose = curDistBps < targetBps - config.shrinkTriggerBps || curBareDist < MIN_BARE_BOOK_SAFE_BPS;
-            const tooFar = curDistBps > targetBps + config.expandTriggerBps && (at - restBase >= config.minRestMs);
-            if (tooClose) {
-              const allowCloseModify = mode === 'live'
-                && !(tier === 1 && btcCrash)
-                && curBareDist >= MIN_BARE_BOOK_SAFE_BPS
-                && this.canModifyOrderPriceOnly(slot.order, desiredPrice, levelUsd, sideNotionalAccum, profile.maxSymbolSideUsd, entry.rules);
-              if (allowCloseModify) {
-                urgentModifies.push({
-                  slot, order: slot.order, price: desiredPrice, anchorPrice: anchor, targetBps,
-                  tickSize: entry.rules.asterTickSize,
-                  urgent: true, reason: 'too_close', bookFreshnessMs: config.bookFreshnessMs, symbolBookFreshnessMs: config.symbolBookFreshnessMs,
-                  shrinkTriggerBps: config.shrinkTriggerBps, btc1mCrashBps: config.btc1mCrashBps, plannedBtcCrash: btcCrash,
-                });
-                sideNotionalAccum += Math.max(existingOrderNotional(), Number(mul(slot.order.qty, desiredPrice)));
-              } else {
-                urgentCancels.push({ slot, urgent: true, reason: 'too_close' });
-                sideNotionalAccum += existingOrderNotional();
-              }
-            } else if (tooFar && this.canSpendRefresh(config.maxRestRefreshPerMin, at)) {
-              const allowFarModify = mode === 'live'
-                && this.canModifyOrderPriceOnly(slot.order, desiredPrice, levelUsd, sideNotionalAccum, profile.maxSymbolSideUsd, entry.rules);
-              if (allowFarModify) {
-                lazyModifies.push({
-                  slot, order: slot.order, price: desiredPrice, anchorPrice: anchor, targetBps,
-                  tickSize: entry.rules.asterTickSize,
-                  urgent: false, reason: 'too_far', bookFreshnessMs: config.bookFreshnessMs, symbolBookFreshnessMs: config.symbolBookFreshnessMs,
-                  shrinkTriggerBps: config.shrinkTriggerBps, btc1mCrashBps: config.btc1mCrashBps, plannedBtcCrash: btcCrash,
-                });
-                sideNotionalAccum += Math.max(existingOrderNotional(), Number(mul(slot.order.qty, desiredPrice)));
-              } else {
-                lazyCancels.push({ slot, urgent: false, reason: 'too_far' });
-                sideNotionalAccum += existingOrderNotional();
-              }
-            } else {
-              sideNotionalAccum += existingOrderNotional();
-            }
-            continue;
-          }
-
-          // Phase B: slot is completely empty and confirmed free -> queue new GTX order
-          if (signal.aborted || this.cancelAllEpoch !== startCancelEpoch) return;
-          if (mode === 'shadow' && this.rejectShadowCrossedGtx(slot, desiredPrice, at)) continue;
-          if (!this.canSpendRefresh(config.maxRestRefreshPerMin, at)) {
-            if (mode === 'shadow') {
-              this.emitRecord({
-                at,
-                symbol: entry.symbol,
-                kind: 'quote_budget_skip',
-                side,
-                tier,
-                price: desiredPrice,
-                qty: desiredQty,
-                anchorPrice: anchor,
-                targetBps,
-                basisBps: this.emaBasis.get(entry.symbol) ?? null,
-                btc60sBps: btcMom.range60sBps,
-                detail: { limitPerMin: config.maxRestRefreshPerMin },
-              });
-            }
-            continue;
-          }
-          sideNotionalAccum += Number(notional);
-          places.push({
-            slot,
-            price: desiredPrice,
-            qty: desiredQty,
-            anchorPrice: anchor,
-            targetBps,
-            tickSize: entry.rules.asterTickSize,
-            bookFreshnessMs: config.bookFreshnessMs,
-            symbolBookFreshnessMs: config.symbolBookFreshnessMs,
-            shrinkTriggerBps: config.shrinkTriggerBps,
-            btc1mCrashBps: config.btc1mCrashBps,
-            plannedBtcCrash: btcCrash,
-          });
+          continue;
         }
+
+        const signedBps = side === 'buy' ? -targetBps : targetBps;
+        const rawPrice = priceAtOffsetBps(anchor, signedBps, entry.rules.asterTickSize, side === 'buy' ? 'floor' : 'ceil');
+        const desiredPrice = clampToPercentFilter(
+          rawPrice,
+          binTick.mid,
+          entry.rules.asterPercentUp,
+          entry.rules.asterPercentDown,
+          entry.rules.asterTickSize,
+          side,
+        );
+        if (isZero(desiredPrice)) continue;
+
+        // Ensure post-only safety margin vs both anchor and bare Binance book (P1-3)
+        const anchorDistBps = this.orderDistanceBps(desiredPrice, anchor, side);
+        const bareDistBps = this.orderDistanceBps(desiredPrice, binTick.mid, side);
+        if (anchorDistBps < targetBps - config.shrinkTriggerBps || bareDistBps < MIN_BARE_BOOK_SAFE_BPS) {
+          if ((slot.order || slot.inFlight) && !slot.awaitingCancelTerminal) {
+            if (slot.inFlight) slot.pendingCancel = true;
+            else urgentCancels.push({ slot, urgent: true, reason: 'safety_margin' });
+          }
+          continue;
+        }
+
+        const desiredQty = qtyFromNotional(levelUsd, desiredPrice, entry.rules.commonQtyStep);
+        if (
+          isZero(desiredQty)
+          || cmp(desiredQty, entry.rules.asterMinQty) < 0
+          || cmp(desiredQty, entry.rules.binanceMinQty) < 0
+          || cmp(desiredQty, entry.rules.asterMaxQty) > 0
+          || cmp(desiredQty, entry.rules.binanceMaxQty) > 0
+        ) {
+          continue;
+        }
+        const notional = mul(desiredQty, desiredPrice);
+        if (cmp(notional, entry.rules.asterMinNotional) < 0 || cmp(notional, entry.rules.binanceMinNotional) < 0) {
+          continue;
+        }
+
+        if (slot.inFlight || slot.awaitingCancelTerminal) {
+          continue; // Phase A strict wait!
+        }
+
+        if (slot.order) {
+          const curDistBps = this.orderDistanceBps(slot.order.price, anchor, side);
+          const curBareDist = this.orderDistanceBps(slot.order.price, binTick.mid, side);
+          const restBase = Math.max(slot.order.createdAt, slot.lastActionAt);
+          const tooClose = curDistBps < targetBps - config.shrinkTriggerBps || curBareDist < MIN_BARE_BOOK_SAFE_BPS;
+          const tooFar = curDistBps > targetBps + config.expandTriggerBps && (at - restBase >= config.minRestMs);
+          if (tooClose) {
+            const allowCloseModify = mode === 'live'
+              && !btcCrash
+              && curBareDist >= MIN_BARE_BOOK_SAFE_BPS
+              && this.canModifyOrderPriceOnly(slot.order, desiredPrice, levelUsd, profile.maxSymbolSideUsd, entry.rules);
+            if (allowCloseModify) {
+              urgentModifies.push({
+                slot, order: slot.order, price: desiredPrice, anchorPrice: anchor, targetBps,
+                tickSize: entry.rules.asterTickSize,
+                urgent: true, reason: 'too_close', bookFreshnessMs: config.bookFreshnessMs, symbolBookFreshnessMs: config.symbolBookFreshnessMs,
+                shrinkTriggerBps: config.shrinkTriggerBps, btc1mCrashBps: config.btc1mCrashBps, plannedBtcCrash: btcCrash,
+              });
+            } else {
+              urgentCancels.push({ slot, urgent: true, reason: 'too_close' });
+            }
+          } else if (tooFar && this.canSpendRefresh(config.maxRestRefreshPerMin, at)) {
+            const allowFarModify = mode === 'live'
+              && this.canModifyOrderPriceOnly(slot.order, desiredPrice, levelUsd, profile.maxSymbolSideUsd, entry.rules);
+            if (allowFarModify) {
+              lazyModifies.push({
+                slot, order: slot.order, price: desiredPrice, anchorPrice: anchor, targetBps,
+                tickSize: entry.rules.asterTickSize,
+                urgent: false, reason: 'too_far', bookFreshnessMs: config.bookFreshnessMs, symbolBookFreshnessMs: config.symbolBookFreshnessMs,
+                shrinkTriggerBps: config.shrinkTriggerBps, btc1mCrashBps: config.btc1mCrashBps, plannedBtcCrash: btcCrash,
+              });
+            } else {
+              lazyCancels.push({ slot, urgent: false, reason: 'too_far' });
+            }
+          }
+          continue;
+        }
+
+        // Phase B: slot is completely empty and confirmed free -> queue new GTX order
+        if (!allowPlaceForSymbol) continue;
+        if (signal.aborted || this.cancelAllEpoch !== startCancelEpoch) return;
+        if (mode === 'shadow' && this.rejectShadowCrossedGtx(slot, desiredPrice, at)) continue;
+        if (!this.canSpendRefresh(config.maxRestRefreshPerMin, at)) {
+          if (mode === 'shadow') {
+            this.emitRecord({
+              at,
+              symbol: entry.symbol,
+              kind: 'quote_budget_skip',
+              side,
+              tier: 1,
+              price: desiredPrice,
+              qty: desiredQty,
+              anchorPrice: anchor,
+              targetBps,
+              basisBps: this.emaBasis.get(entry.symbol) ?? null,
+              btc60sBps: btcMom.range60sBps,
+              detail: { limitPerMin: config.maxRestRefreshPerMin },
+            });
+          }
+          continue;
+        }
+        const notionalNum = Number(notional);
+        if (side === 'buy') plannedBuyNotional = Math.max(plannedBuyNotional, notionalNum);
+        else plannedSellNotional = Math.max(plannedSellNotional, notionalNum);
+        places.push({
+          slot,
+          price: desiredPrice,
+          qty: desiredQty,
+          anchorPrice: anchor,
+          targetBps,
+          tickSize: entry.rules.asterTickSize,
+          bookFreshnessMs: config.bookFreshnessMs,
+          symbolBookFreshnessMs: config.symbolBookFreshnessMs,
+          shrinkTriggerBps: config.shrinkTriggerBps,
+          btc1mCrashBps: config.btc1mCrashBps,
+          plannedBtcCrash: btcCrash,
+        });
+      }
+
+      if (marginBudget) {
+        const postPlanMargin = computeSymbolQuoteMarginUsd(plannedBuyNotional, plannedSellNotional, symEffLev, marginBudget.quoteMarginFactor);
+        pendingNewMarginDeltaUsd += Math.max(0, postPlanMargin - existingMargin);
       }
     }
 
     // 3. Execute urgent risk reductions first (bounded concurrency + symbol allOpenOrders / batch modify)
     if (urgentCancels.length > 0) {
       await this.executeCancelTasks(urgentCancels, mode, signal);
+    }
+    if (trimmedAny) {
+      try { marginBudget?.onBudgetTrim?.(); } catch { /* ignore */ }
     }
     if (urgentModifies.length > 0 && !signal.aborted && this.cancelAllEpoch === startCancelEpoch) {
       await this.executeModifyTasks(urgentModifies, signal);
@@ -900,8 +1116,11 @@ export class WickQuoter {
 
   private restoreCatchSlot(prior: WickOrderRecord | null, merged: WickOrderRecord): void {
     if (!prior || prior.role !== 'catch' || !isTerminalOrderStatus(prior.status) || isTerminalOrderStatus(merged.status)) return;
-    if (prior.tier !== 1 && prior.tier !== 2 && prior.tier !== 3) return;
-    const key = this.slotKey(prior.symbol, prior.side, prior.tier), slot = this.ensureSlot(key, prior.symbol, prior.side, prior.tier);
+    if (prior.tier !== 1) {
+      this.onHaltRequired?.(`检测到历史多档遗留委托 ${prior.clientOrderId}（T${prior.tier}）重新变为活动态，请核对撤清`);
+      return;
+    }
+    const key = this.slotKey(prior.symbol, prior.side), slot = this.ensureSlot(key, prior.symbol, prior.side);
     if (slot.order && slot.order.clientOrderId !== prior.clientOrderId) {
       this.onHaltRequired?.(`接针档位已有另一笔委托，须核对原单 ${prior.clientOrderId}`);
       return;
@@ -1066,19 +1285,17 @@ export class WickQuoter {
         if (mode !== 'shadow') continue;
         const at = this.now();
         for (const side of ['buy', 'sell'] as const) {
-          for (const tier of [1, 2, 3] as const) {
-            const slot = this.slots.get(this.slotKey(entry.symbol, side, tier));
-            if (!slot?.order || slot.order.mode !== 'shadow') continue;
-            const hit = side === 'buy'
-              ? cmp(bestAsk, slot.order.price) <= 0
-              : cmp(bestBid, slot.order.price) >= 0;
-            if (!hit) continue;
-            this.tryFillShadowSlot(slot, slot.order.price, at, at, {
-              source: 'restDepth',
-              asterBid: bestBid,
-              asterAsk: bestAsk,
-            });
-          }
+          const slot = this.slots.get(this.slotKey(entry.symbol, side));
+          if (!slot?.order || slot.order.mode !== 'shadow') continue;
+          const hit = side === 'buy'
+            ? cmp(bestAsk, slot.order.price) <= 0
+            : cmp(bestBid, slot.order.price) >= 0;
+          if (!hit) continue;
+          this.tryFillShadowSlot(slot, slot.order.price, at, at, {
+            source: 'restDepth',
+            asterBid: bestBid,
+            asterAsk: bestAsk,
+          });
         }
       } catch {
         // Ignore transient depth probe failure
@@ -1110,6 +1327,7 @@ export class WickQuoter {
   /** Cancel every active catch order (including in-flight placements) across all symbols (Round-2 P0-1). */
   async cancelAll(mode: WickMode, signal: AbortSignal, options?: { repeatCooldownMs?: number }): Promise<{ attempted: number; failed: number }> {
     this.cancelAllEpoch++;
+    this.lastBudgetStates.clear();
     for (const s of this.slots.values()) {
       if (s.inFlight || s.order !== null) s.pendingCancel = true;
     }
@@ -1216,24 +1434,24 @@ export class WickQuoter {
     return out.sort((a, b) => a.symbol.localeCompare(b.symbol) || a.side.localeCompare(b.side) || a.tier - b.tier);
   }
 
-  private slotKey(symbol: string, side: 'buy' | 'sell', tier: 1 | 2 | 3): string {
-    return `${symbol}:${side}:${tier}`;
+  private slotKey(symbol: string, side: 'buy' | 'sell'): string {
+    return `${symbol}:${side}`;
   }
 
-  private ensureSlot(key: string, symbol: string, side: 'buy' | 'sell', tier: 1 | 2 | 3): QuoteSlot {
+  private ensureSlot(key: string, symbol: string, side: 'buy' | 'sell'): QuoteSlot {
     let slot = this.slots.get(key);
     if (!slot) {
       slot = {
-        key, symbol, side, tier, order: null, inFlight: false, awaitingCancelTerminal: false, pendingCancel: false,
+        key, symbol, side, tier: 1, order: null, inFlight: false, inFlightNotionalUsd: 0, awaitingCancelTerminal: false, pendingCancel: false,
         opToken: 0, cancelChecks: 0, cancelStartedAt: null, cancelOrderId: null, cancelUrgent: false, lastCancelAttemptAt: 0, lastActionAt: 0,
       };
       this.slots.set(key, slot);
       let tuple = this.slotsBySymbol.get(symbol);
       if (!tuple) {
-        tuple = [undefined, undefined, undefined, undefined, undefined, undefined];
+        tuple = [undefined, undefined];
         this.slotsBySymbol.set(symbol, tuple);
       }
-      tuple[(side === 'buy' ? 0 : 3) + (tier - 1)] = slot;
+      tuple[side === 'buy' ? 0 : 1] = slot;
     }
     return slot;
   }
@@ -1272,7 +1490,6 @@ export class WickQuoter {
     order: WickOrderRecord,
     desiredPrice: string,
     levelUsd: number,
-    sideNotionalAccum: number,
     maxSymbolSideUsd: number,
     rules: UniverseSymbolEntry['rules'],
   ): boolean {
@@ -1284,7 +1501,7 @@ export class WickQuoter {
     const newNotional = Number(newNotionalStr);
     if (!Number.isFinite(newNotional) || newNotional <= 0 || levelUsd <= 0) return false;
     if (Math.abs(newNotional - levelUsd) / levelUsd > MODIFY_MAX_NOTIONAL_DRIFT_RATIO) return false;
-    if (sideNotionalAccum + newNotional > maxSymbolSideUsd + 1e-6) return false;
+    if (newNotional > maxSymbolSideUsd + 1e-6) return false;
     return true;
   }
 
@@ -1587,6 +1804,7 @@ export class WickQuoter {
         continue;
       }
       slot.inFlight = true;
+      slot.inFlightNotionalUsd = Number(mul(task.price, task.qty)) || 0;
       slot.pendingCancel = false;
       slot.cancelChecks = 0;
       const token = ++slot.opToken;
@@ -1695,6 +1913,7 @@ export class WickQuoter {
             && slot.opToken === token
             && slot.order !== null;
           slot.pendingCancel = false;
+          slot.inFlightNotionalUsd = 0;
           if (needsImmediateCancel) {
             slot.awaitingCancelTerminal = true;
             slot.inFlight = false;
@@ -1751,8 +1970,10 @@ export class WickQuoter {
         this.store.insertTelemetry({
           at: errAt, mode: 'live', kind: 'gtx_reject', symbol: slot.symbol,
           wsDelayMs: null, prepMs: null, roundTripMs: errAt - startedAt, expectedSlipBps: null, actualSlipBps: null,
-          note: `GTX -5022 拒单 (${slot.side} T${slot.tier})`,
+          note: `GTX -5022 拒单 (${slot.side})`,
         });
+      } else if (error.venueCode === INSUFFICIENT_MARGIN_REJECT_CODE) {
+        try { this.onInsufficientMargin?.(slot.symbol); } catch { /* ignore */ }
       }
     } else if (persisted) {
       this.markPlacedOrderUnknown(slot, token, record, errAt);
@@ -2213,6 +2434,7 @@ export class WickQuoter {
     const slot = task.slot;
     if (slot.inFlight || slot.order || slot.awaitingCancelTerminal) return Promise.resolve();
     slot.inFlight = true;
+    slot.inFlightNotionalUsd = Number(mul(task.price, task.qty)) || 0;
     slot.pendingCancel = false;
     slot.cancelChecks = 0;
     const token = ++slot.opToken;
@@ -2328,8 +2550,10 @@ export class WickQuoter {
           this.store.insertTelemetry({
             at: errAt, mode, kind: 'gtx_reject', symbol: slot.symbol,
             wsDelayMs: null, prepMs: null, roundTripMs: errAt - at, expectedSlipBps: null, actualSlipBps: null,
-            note: `GTX -5022 拒单 (${slot.side} T${slot.tier})`,
+            note: `GTX -5022 拒单 (${slot.side})`,
           });
+        } else if (error.venueCode === INSUFFICIENT_MARGIN_REJECT_CODE) {
+          try { this.onInsufficientMargin?.(slot.symbol); } catch { /* ignore */ }
         }
       } else if (persisted) {
         // Uncertain: mark unknown and leave awaiting cancel/reconcile unless WS already settled it
@@ -2353,6 +2577,7 @@ export class WickQuoter {
         && slot.opToken === token
         && slot.order !== null;
       slot.pendingCancel = false;
+      slot.inFlightNotionalUsd = 0;
       if (needsImmediateCancel) {
         slot.awaitingCancelTerminal = true;
         slot.inFlight = false;

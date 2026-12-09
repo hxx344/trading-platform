@@ -445,7 +445,7 @@ export class UniverseScanner {
 
     // Capture scannedAt AFTER depth probes finish so pre-/mid-probe WS samples never override post-probe basisPaused
     const scannedAt = this.now();
-    const tierCEnabled = config.tierC.levels[0].notionalUsd > 0;
+    const tierCEnabled = config.tierC.notionalUsd > 0;
     const scored: UniverseSymbolEntry[] = [];
     for (const item of probed) {
       if (!item) continue;
@@ -462,7 +462,7 @@ export class UniverseScanner {
         continue;
       }
 
-      // Classify A / B / C tier (Tier C disabled when tierC.L1 notionalUsd === 0)
+      // Classify A / B / C tier (Tier C disabled when tierC.notionalUsd === 0)
       let tier: WickTier | null = null;
       let slipBps = binMetrics.slip5kBps;
       if (binMetrics.minDepth50Usd >= config.tierAMinDepth50BpsUsd && binMetrics.slip5kBps <= config.tierAMaxSlip5kBps) {

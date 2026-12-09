@@ -945,10 +945,17 @@ test('前端纯函数 aster-wick-form：草稿校验边界、黑白名单规范�
   const ok = validateDraft(draft, DEFAULT_WICK_CONFIG);
   assert.equal(ok.ok, true);
 
-  // Non-monotonic tier bps rejected
-  const badTier = validateDraft({ ...draft, tierABps1: '150', tierABps2: '130' }, DEFAULT_WICK_CONFIG);
+  // Out-of-range tier bps rejected
+  const badTier = validateDraft({ ...draft, tierABps: '15' }, DEFAULT_WICK_CONFIG);
   assert.equal(badTier.ok, false);
-  if (!badTier.ok) assert.ok(badTier.errors.some(e => e.includes('严格递增')));
+  if (!badTier.ok) assert.ok(badTier.errors.some(e => e.includes('20 到 900')));
+
+  // minAsterFreeMarginRatioPct bounds (10–90%)
+  assert.equal(validateDraft({ ...draft, minAsterFreeMarginRatioPct: '5' }, DEFAULT_WICK_CONFIG).ok, false);
+  assert.equal(validateDraft({ ...draft, minAsterFreeMarginRatioPct: '95' }, DEFAULT_WICK_CONFIG).ok, false);
+  const okMargin = validateDraft({ ...draft, minAsterFreeMarginRatioPct: '35' }, DEFAULT_WICK_CONFIG);
+  assert.equal(okMargin.ok, true);
+  if (okMargin.ok) assert.equal(okMargin.config.minAsterFreeMarginRatio, 0.35);
 
   // Hedge slip2 < slip1 rejected
   const badSlip = validateDraft({ ...draft, hedgeSlip1Bps: '90', hedgeSlip2Bps: '50' }, DEFAULT_WICK_CONFIG);
@@ -978,6 +985,10 @@ test('前端纯函数 aster-wick-form：草稿校验边界、黑白名单规范�
     asterStreamHealthy: true,
     feedHealth: { connected: true, subscribedCount: 35, activeConnections: 1, startedAt: 1, lastMessageAt: 1, lastMessageAgeMs: 12, stableSince: 1, outageCount: 0, lastError: null },
     balances: { asterAvailableUsd: '20000', asterMarginUsd: '25000', asterFreeRatio: 0.8, binanceAvailableUsd: '87000', binanceEquityUsd: '99300', updatedAt: 1 },
+    marginBudget: {
+      active: false, enterBudgetUsd: 0, retainBudgetUsd: 0, occupiedQuoteMarginUsd: 0, positionMarginUsd: 0,
+      quoteMarginFactor: 1 as const, balanceStale: false, degradedLeverageSymbols: 0, skippedSymbols: 0, trimmedSymbols: 0,
+    },
     exposure: { activeQuotesCount: 0, activeQuotesNotionalUsd: 0, openPositionsCount: 0, openPositionsNotionalUsd: 0, activePositionSymbols: [], attentionCount: 1 },
     todayStats: { netPnlUsd: 0, wins: 0, losses: 0, total: 0, consecutiveLosses: 0 },
     liveTodayStats: { netPnlUsd: 0, wins: 0, losses: 0, total: 0, consecutiveLosses: 0 },
@@ -1013,9 +1024,9 @@ test('前端纯函数 aster-wick-form：草稿校验边界、黑白名单规范�
   if (ok.ok) assert.doesNotThrow(() => normalizeWickConfig(ok.config));
   const badDeny = validateDraft({ ...draft, denylistText: 'BULLA-USDT' }, DEFAULT_WICK_CONFIG);
   assert.equal(badDeny.ok, false);
-  const badSum = validateDraft({ ...draft, tierAUsd1: '2000', tierAUsd2: '2000', tierAUsd3: '2000', tierAMaxSideUsd: '2500' }, DEFAULT_WICK_CONFIG);
-  assert.equal(badSum.ok, false);
-  const badShrinkB = validateDraft({ ...draft, tierBBps1: '40', tierBBps2: '80', tierBBps3: '120', shrinkTriggerBps: '40' }, DEFAULT_WICK_CONFIG);
+  const badMax = validateDraft({ ...draft, tierAUsd: '3000', tierAMaxSideUsd: '2500' }, DEFAULT_WICK_CONFIG);
+  assert.equal(badMax.ok, false);
+  const badShrinkB = validateDraft({ ...draft, tierBBps: '40', shrinkTriggerBps: '40' }, DEFAULT_WICK_CONFIG);
   assert.equal(badShrinkB.ok, false);
   assert.equal(configToDraft({ ...DEFAULT_WICK_CONFIG, exitCaptureRatio: 0.725 }).exitCaptureRatioPct, '72.5');
   // Daily loss blocker triggers in shadow mode using liveTodayStats
@@ -1824,30 +1835,35 @@ test('实盘提速 R3：allOpenOrders 保护边界、placeBatchLimit 原子落�
     });
     const batchCfg: WickConfig = normalizeWickConfig({
       ...DEFAULT_WICK_CONFIG,
+      maxSymbols: 2,
       tierA: {
         ...DEFAULT_WICK_CONFIG.tierA,
-        levels: [
-          { bps: 100, notionalUsd: 200 },
-          { bps: 180, notionalUsd: 200 },
-          { bps: 300, notionalUsd: 0 },
-        ],
+        bps: 100,
+        notionalUsd: 200,
       },
     });
+    const dogeBatchEntry: UniverseSymbolEntry = {
+      ...SAMPLE_UNIVERSE_ENTRY,
+      symbol: 'DOGEUSDT',
+      baseAsset: 'DOGE',
+      rules: { ...SAMPLE_RULES, symbol: 'DOGEUSDT', baseAsset: 'DOGE' },
+    };
     const sig = new AbortController().signal;
     feed.ingestPayload({ s: 'ALGOUSDT', b: '0.1999', B: '1000', a: '0.2001', A: '1000', T: clock });
+    feed.ingestPayload({ s: 'DOGEUSDT', b: '0.1999', B: '1000', a: '0.2001', A: '1000', T: clock });
 
     // 1. throw_before_send -> 0 DB rows persisted
     batchMode = 'throw_before_send';
     await quoter.reconcileAll({
-      universe: [SAMPLE_UNIVERSE_ENTRY], universeScannedAt: clock, config: batchCfg, mode: 'live',
+      universe: [SAMPLE_UNIVERSE_ENTRY, dogeBatchEntry], universeScannedAt: clock, config: batchCfg, mode: 'live',
       canOpenNew: true, blockedSymbols: new Set(), signal: sig,
     });
     assert.equal(store.listActiveOrders('live').length, 0, 'beforeSend 未执行时不得落库残留');
 
-    // 2. mixed batch outcomes (ok + -5022 rejected + -1007 uncertain + ok)
+    // 2. mixed batch outcomes (ok + -5022 rejected + -1007 uncertain + ok across 2 symbols × 2 sides)
     batchMode = 'mixed';
     await quoter.reconcileAll({
-      universe: [SAMPLE_UNIVERSE_ENTRY], universeScannedAt: clock, config: batchCfg, mode: 'live',
+      universe: [SAMPLE_UNIVERSE_ENTRY, dogeBatchEntry], universeScannedAt: clock, config: batchCfg, mode: 'live',
       canOpenNew: true, blockedSymbols: new Set(), signal: sig,
     });
     const activeAfterMixed = store.listActiveOrders('live');
@@ -1860,7 +1876,7 @@ test('实盘提速 R3：allOpenOrders 保护边界、placeBatchLimit 原子落�
     batchMode = 'normal';
     allowCancelAll = true;
     await quoter.cancelAll('live', sig);
-    assert.ok(allOpenCancelSyms.includes('ALGOUSDT'), '同币多张接针单且安全守卫放行时应优先调用 cancelAllOpenOrders');
+    assert.ok(allOpenCancelSyms.includes('DOGEUSDT'), '同币多张接针单且安全守卫放行时应优先调用 cancelAllOpenOrders');
     // Confirm terminal via reconcileStuckSlots (empty venueMap)
     clock += 100;
     await quoter.reconcileStuckSlots(new Map(), sig);
@@ -2083,11 +2099,8 @@ test('实盘提速 R3 失败路径：modifyBatchSlots 混合结果、VenueError(
       maxSymbols: 1,
       tierA: {
         ...DEFAULT_WICK_CONFIG.tierA,
-        levels: [
-          { bps: 100, notionalUsd: 200 },
-          { bps: 180, notionalUsd: 200 },
-          { bps: 300, notionalUsd: 200 },
-        ],
+        bps: 100,
+        notionalUsd: 200,
       },
       minRestMs: 1_000,
       shrinkTriggerBps: 60,
@@ -2157,39 +2170,44 @@ test('实盘提速 R3 失败路径：modifyBatchSlots 混合结果、VenueError(
     });
     const sig = new AbortController().signal;
 
-    // 1. Place 6 orders (3 buy + 3 sell) at mid=0.2000
+    // 1. Place 2 orders (1 buy + 1 sell) on 1 symbol, then expand to 6 symbols (6 buy orders)
     feed.ingestPayload({ s: 'ALGOUSDT', b: '0.1999', B: '1000', a: '0.2001', A: '1000', T: clock });
     await quoter.reconcileAll({
       universe: [SAMPLE_UNIVERSE_ENTRY], universeScannedAt: clock, config: cfg, mode: 'live',
       canOpenNew: true, blockedSymbols: new Set(), signal: sig,
     });
-    const buyOrders = store.listActiveOrders('live').filter(o => o.side === 'buy').sort((a, b) => a.tier - b.tier);
-    assert.equal(buyOrders.length, 3);
-    // Add 1 more buy symbol? Actually with 3 buy + 1 sell too_far? Better: raise mid +0.4% -> all 3 buy orders become too_far (3 items in modifyBatchLimit!)
-    // Also set cfg to 2 symbols or wait — let's use 4 tiers? No, 3 buy orders on ALGOUSDT + 1 buy order on a 2nd symbol gives 4 too_far modifies in one batch!
-    const entry2: UniverseSymbolEntry = {
+    const buyOrders = store.listActiveOrders('live').filter(o => o.side === 'buy');
+    assert.equal(buyOrders.length, 1);
+    const extraSyms = ['DOGEUSDT', 'SUIUSDT', 'LINKUSDT', 'AVAXUSDT', 'NEARUSDT'] as const;
+    const extraEntries: UniverseSymbolEntry[] = extraSyms.map(symbol => ({
       ...SAMPLE_UNIVERSE_ENTRY,
-      symbol: 'DOGEUSDT',
-      rules: { ...SAMPLE_RULES, symbol: 'DOGEUSDT', baseAsset: 'DOGE' },
-    };
-    const cfg2: WickConfig = normalizeWickConfig({ ...cfg, maxSymbols: 2 });
-    feed.ingestPayload({ s: 'DOGEUSDT', b: '0.1999', B: '1000', a: '0.2001', A: '1000', T: clock });
+      symbol,
+      baseAsset: symbol.slice(0, -4),
+      rules: { ...SAMPLE_RULES, symbol, baseAsset: symbol.slice(0, -4) },
+    }));
+    const entry2 = extraEntries[0]!;
+    const allEntries = [SAMPLE_UNIVERSE_ENTRY, ...extraEntries];
+    const cfg2: WickConfig = normalizeWickConfig({ ...cfg, maxSymbols: 6 });
+    for (const symbol of extraSyms) {
+      feed.ingestPayload({ s: symbol, b: '0.1999', B: '1000', a: '0.2001', A: '1000', T: clock });
+    }
     await quoter.reconcileAll({
-      universe: [SAMPLE_UNIVERSE_ENTRY, entry2], universeScannedAt: clock, config: cfg2, mode: 'live',
+      universe: allEntries, universeScannedAt: clock, config: cfg2, mode: 'live',
       canOpenNew: true, blockedSymbols: new Set(), signal: sig,
     });
     const initialBuys = store.listActiveOrders('live').filter(o => o.side === 'buy');
     assert.equal(initialBuys.length, 6);
     const oldPrices = new Map(initialBuys.map(o => [o.clientOrderId, o.price]));
 
-    // 2. Price rises +0.4% on both -> buy orders become too_far -> triggers modifyBatchLimit!
+    // 2. Price rises +0.4% on all 6 -> buy orders become too_far -> triggers modifyBatchLimit!
     // Batch 1 has 5 items: idx 0 ok, idx 1 missing (-2011), idx 2 rejected (-5022), idx 3&4 uncertain (-1007);
     // Batch 2 has 1 item -> goes through single modifyLimit throwing VenueError('not-sent')!
     clock += 2_000;
-    feed.ingestPayload({ s: 'ALGOUSDT', b: '0.2007', B: '1000', a: '0.2009', A: '1000', T: clock });
-    feed.ingestPayload({ s: 'DOGEUSDT', b: '0.2007', B: '1000', a: '0.2009', A: '1000', T: clock });
+    for (const entry of allEntries) {
+      feed.ingestPayload({ s: entry.symbol, b: '0.2007', B: '1000', a: '0.2009', A: '1000', T: clock });
+    }
     await quoter.reconcileAll({
-      universe: [SAMPLE_UNIVERSE_ENTRY, entry2], universeScannedAt: clock, config: cfg2, mode: 'live',
+      universe: allEntries, universeScannedAt: clock, config: cfg2, mode: 'live',
       canOpenNew: true, blockedSymbols: new Set(), signal: sig,
     });
 
@@ -2271,7 +2289,7 @@ test('实盘提速 R3 失败路径：modifyBatchSlots 混合结果、VenueError(
       const p2Cfg = normalizeWickConfig({
         ...DEFAULT_WICK_CONFIG,
         maxSymbols: 2,
-        tierA: { ...DEFAULT_WICK_CONFIG.tierA, levels: [{ bps: 100, notionalUsd: 200 }, { bps: 180, notionalUsd: 0 }, { bps: 300, notionalUsd: 0 }] },
+        tierA: { ...DEFAULT_WICK_CONFIG.tierA, bps: 100, notionalUsd: 200 },
         shrinkTriggerBps: 25,
       });
       p2Feed.ingestPayload({ s: 'ALGOUSDT', b: '0.1999', B: '1000', a: '0.2001', A: '1000', T: p2Clock });
@@ -2295,13 +2313,13 @@ test('实盘提速 R3 失败路径：modifyBatchSlots 混合结果、VenueError(
       };
       const batchPromise = priv.modifyBatchSlots([
         {
-          slot: priv.slots.get('ALGOUSDT:buy:1'), order: algoBuy, price: '0.1973', anchorPrice: '0.1993', targetBps: 100,
+          slot: priv.slots.get('ALGOUSDT:buy'), order: algoBuy, price: '0.1973', anchorPrice: '0.1993', targetBps: 100,
           tickSize: '0.0001', urgent: true, reason: 'too_close', bookFreshnessMs: p2Cfg.bookFreshnessMs,
           symbolBookFreshnessMs: p2Cfg.symbolBookFreshnessMs, shrinkTriggerBps: p2Cfg.shrinkTriggerBps,
           btc1mCrashBps: p2Cfg.btc1mCrashBps, plannedBtcCrash: false,
         },
         {
-          slot: priv.slots.get('DOGEUSDT:buy:1'), order: dogeBuy, price: '0.1973', anchorPrice: '0.1993', targetBps: 100,
+          slot: priv.slots.get('DOGEUSDT:buy'), order: dogeBuy, price: '0.1973', anchorPrice: '0.1993', targetBps: 100,
           tickSize: '0.0001', urgent: true, reason: 'too_close', bookFreshnessMs: p2Cfg.bookFreshnessMs,
           symbolBookFreshnessMs: p2Cfg.symbolBookFreshnessMs, shrinkTriggerBps: p2Cfg.shrinkTriggerBps,
           btc1mCrashBps: p2Cfg.btc1mCrashBps, plannedBtcCrash: false,
@@ -4473,7 +4491,14 @@ test('R3 复审回归：冷启动未撤清实盘单阻断、stop/pause 撤单中
       };
       (eng as unknown as { universeBySymbol: Map<string, UniverseSymbolEntry> }).universeBySymbol.set('ALGOUSDT', SAMPLE_UNIVERSE_ENTRY);
       (eng as unknown as { lastScanAt: number }).lastScanAt = clock;
-      (eng as unknown as { leverageConfirmed: Set<string> }).leverageConfirmed.add(`ALGOUSDT:${DEFAULT_WICK_CONFIG.leverage}`);
+      (eng as unknown as {
+        effectiveLeverageBySymbol: Map<string, { targetLeverage: number; effectiveLeverage: number; degraded: boolean; confirmedAt: number }>;
+      }).effectiveLeverageBySymbol.set('ALGOUSDT', {
+        targetLeverage: DEFAULT_WICK_CONFIG.leverage,
+        effectiveLeverage: DEFAULT_WICK_CONFIG.leverage,
+        degraded: false,
+        confirmedAt: clock,
+      });
       eng.feed.ingestPayload({ s: 'BTCUSDT', b: '95000', B: '10', a: '95001', A: '10', T: clock });
       eng.feed.ingestPayload({ s: 'ALGOUSDT', b: '0.2000', B: '1000', a: '0.2002', A: '1000', T: clock });
 
@@ -5565,14 +5590,7 @@ test('#147 满规模扫描、动量全网撤单、断流与补查：确定性队
     const config: WickConfig = {
       ...DEFAULT_WICK_CONFIG,
       maxSymbols: size,
-      tierA: {
-        levels: [
-          { bps: 80, notionalUsd: 2_000 },
-          { bps: 130, notionalUsd: 3_000 },
-          { bps: 220, notionalUsd: 3_000 },
-        ],
-        maxSymbolSideUsd: 8_000,
-      },
+      tierA: { bps: 80, notionalUsd: 2_000, maxSymbolSideUsd: 8_000 },
     };
     const loopDelay = monitorEventLoopDelay({ resolution: 1 });
     loopDelay.enable();
@@ -5620,7 +5638,7 @@ test('#147 满规模扫描、动量全网撤单、断流与补查：确定性队
       const reconcile = (canOpenNew: boolean) => quoter.reconcileAll({ universe, config, mode: 'live', blockedSymbols: new Set(), canOpenNew, signal: sig });
       for (const symbol of symbols) feed.ingestPayload({ s: symbol, b: '99.99', a: '100.01', T: clock });
       await reconcile(true);
-      assert.equal(quoter.activeOrderCount(), size * 6);
+      assert.equal(quoter.activeOrderCount(), size * 2);
       // A scheduled rescan overlaps a whole-market 3% move and the stop sweep. No new source ticks after this burst.
       clock += config.scanIntervalSec * 1000;
       burstAt = clock; hostBurstAt = performance.now();
@@ -5637,7 +5655,7 @@ test('#147 满规模扫描、动量全网撤单、断流与补查：确定性队
       assert.equal(failedIds.size, 2);
       clock += config.bookFreshnessMs + 3_000;
       await reconcile(true);
-      assert.equal(counts.place, size * 6);
+      assert.equal(counts.place, size * 2);
       recover = true;
       await quoter.reconcileStuckSlots(new Map(), sig);
       await quoter.cancelAll('live', sig);
@@ -5649,16 +5667,17 @@ test('#147 满规模扫描、动量全网撤单、断流与补查：确定性队
       assert.deepEqual([counts.binCatalog, counts.binTickers, counts.binPremium], [2, 2, 2]);
       assert.equal(store.listActivePositions('live')[0]?.binanceQty, '1');
       assert.equal(queueDepth, 0);
-      assert.equal(counts.place, size * 6);
+      assert.equal(counts.place, size * 2);
       const sorted = latencies.sort((a, b) => a - b);
       const pct = (p: number) => sorted[Math.ceil(p * sorted.length) - 1]!;
       hostLatencies.sort((a, b) => a - b);
       const hostPct = (p: number) => Math.round(hostLatencies[Math.ceil(p * hostLatencies.length) - 1]!);
       const actual = { p50: pct(.5), p95: pct(.95), p99: pct(.99), max: sorted.at(-1), peakQueue, counts };
-      // At most six requests per symbol per sweep, plus retries of the two faulted originals.
-      assert.equal(sorted.length, size * 6);
-      assert.ok(counts.cancel <= size * 6 + 8 && peakQueue <= size * 6);
-      assert.ok(pct(.99) <= (size * 6 + 6) * 2);
+      // At most two requests per symbol per sweep, plus retries of the two faulted originals.
+      assert.equal(sorted.length, size * 2);
+      assert.ok(counts.cancel <= size * 2 + 8 && peakQueue <= size * 2);
+      // Exclude the 2 intentionally faulted orders that cross the stale-book sleep window (+18s).
+      assert.ok(sorted.at(-3)! <= (size * 2 + 6) * 2);
       assert.equal(counts.depth, size * 2);
       await new Promise(resolve => setTimeout(resolve, 3));
       const cpu = process.cpuUsage(cpuStart);
@@ -5669,45 +5688,41 @@ test('#147 满规模扫描、动量全网撤单、断流与补查：确定性队
   }
 });
 
-test('均衡扩容与聚焦 L1：C 档门禁与禁用、L2/L3 归零与未终结敞口上限、旧库安全兼容、动态基差失联闭环、扫描时序与杠杆退避', async () => {
-  // 1. Validation bounds: L2/L3 === 0 allowed, A/B L1 === 0 rejected, C L1 === 0 allowed only when C L2/L3 === 0,
-  //    0 < L2 < 20 rejected, maxSymbols 80 ok / 81 fail, strict reject on saveConfig partial patch shrink >= tierC.L1
+test('均衡扩容与单档精简：C 档门禁与禁用、旧三档库兼容、动态基差失联闭环、扫描时序与杠杆退避', async () => {
+  // 1. Validation bounds: A/B notionalUsd === 0 rejected, C notionalUsd === 0 allowed,
+  //    0 < notionalUsd < 20 rejected, maxSymbols 80 ok / 81 fail, strict reject on saveConfig partial patch shrink >= tierC.bps
   const cfg80 = normalizeWickConfig({ ...DEFAULT_WICK_CONFIG, maxSymbols: 80 });
   assert.equal(cfg80.maxSymbols, 80);
-  assert.equal(cfg80.tierA.levels[1].notionalUsd, 0);
-  assert.equal(cfg80.tierC.levels[0].notionalUsd, 300);
+  assert.equal(cfg80.tierA.notionalUsd, 1_500);
+  assert.equal(cfg80.tierC.notionalUsd, 300);
   const cfgNoTierC = normalizeWickConfig({
     ...DEFAULT_WICK_CONFIG,
-    tierC: { ...DEFAULT_WICK_CONFIG.tierC, levels: [{ bps: 100, notionalUsd: 0 }, { bps: 180, notionalUsd: 0 }, { bps: 300, notionalUsd: 0 }] },
+    tierC: { ...DEFAULT_WICK_CONFIG.tierC, notionalUsd: 0 },
   });
-  assert.equal(cfgNoTierC.tierC.levels[0].notionalUsd, 0);
+  assert.equal(cfgNoTierC.tierC.notionalUsd, 0);
   assert.throws(() => normalizeWickConfig({ ...DEFAULT_WICK_CONFIG, maxSymbols: 81 }), /maxSymbols/);
   assert.throws(() => normalizeWickConfig({
     ...DEFAULT_WICK_CONFIG,
-    tierA: { ...DEFAULT_WICK_CONFIG.tierA, levels: [{ bps: 60, notionalUsd: 0 }, { bps: 120, notionalUsd: 0 }, { bps: 200, notionalUsd: 0 }] },
-  }), /第 1 档/);
+    tierA: { bps: 60, notionalUsd: 0, maxSymbolSideUsd: 3_000 },
+  }), /20/);
   assert.throws(() => normalizeWickConfig({
     ...DEFAULT_WICK_CONFIG,
-    tierC: { ...DEFAULT_WICK_CONFIG.tierC, levels: [{ bps: 100, notionalUsd: 0 }, { bps: 180, notionalUsd: 100 }, { bps: 300, notionalUsd: 0 }] },
-  }), /禁用整档/);
-  assert.throws(() => normalizeWickConfig({
-    ...DEFAULT_WICK_CONFIG,
-    tierB: { ...DEFAULT_WICK_CONFIG.tierB, levels: [{ bps: 80, notionalUsd: 600 }, { bps: 160, notionalUsd: 10 }, { bps: 260, notionalUsd: 0 }] },
-  }), /0（禁用）/);
+    tierB: { bps: 80, notionalUsd: 10, maxSymbolSideUsd: 1_500 },
+  }), /20/);
   assert.throws(() => normalizeWickConfig({
     ...DEFAULT_WICK_CONFIG,
     shrinkTriggerBps: 50,
-    tierC: { ...DEFAULT_WICK_CONFIG.tierC, levels: [{ bps: 50, notionalUsd: 300 }, { bps: 120, notionalUsd: 0 }, { bps: 220, notionalUsd: 0 }] },
+    tierC: { bps: 50, notionalUsd: 300, maxSymbolSideUsd: 600 },
   }), /A\/B\/C 档/);
-  // Normal saveConfig partial patch omitting tierC MUST reject shrinkTriggerBps >= tierC.L1 (never silently auto-lift!)
+  // Normal saveConfig partial patch omitting tierC MUST reject shrinkTriggerBps >= tierC.bps (never silently auto-lift!)
   assert.throws(() => normalizeWickConfig({
-    tierA: { levels: [{ bps: 110, notionalUsd: 1_500 }, { bps: 160, notionalUsd: 0 }, { bps: 240, notionalUsd: 0 }], maxSymbolSideUsd: 3_000 },
-    tierB: { levels: [{ bps: 120, notionalUsd: 600 }, { bps: 200, notionalUsd: 0 }, { bps: 300, notionalUsd: 0 }], maxSymbolSideUsd: 1_500 },
+    tierA: { bps: 110, notionalUsd: 1_500, maxSymbolSideUsd: 3_000 },
+    tierB: { bps: 120, notionalUsd: 600, maxSymbolSideUsd: 1_500 },
     shrinkTriggerBps: 100,
   }, DEFAULT_WICK_CONFIG), /A\/B\/C 档/);
 
-  // 2. Legacy DB row without tierC* fields loads cleanly, preserves user settings, keeps Tier C DISABLED (0/0/0),
-  //    and handles extreme shrinkTriggerBps=100 without crashing startup load
+  // 2. Legacy 3-level DB row without tierC* fields loads cleanly, maps levels[0] to single-level, ignores levels[1..2],
+  //    keeps Tier C DISABLED (0), and handles extreme shrinkTriggerBps=100 without crashing startup load
   const legacyDir = tempDir();
   try {
     const store = openWickStore(legacyDir);
@@ -5728,16 +5743,17 @@ test('均衡扩容与聚焦 L1：C 档门禁与禁用、L2/L3 归零与未终结
     assert.equal(loaded.maxSymbols, 35);
     assert.equal(loaded.minAsterVol24hUsd, 300_000);
     assert.equal(loaded.leverage, 3);
+    assert.deepEqual(loaded.tierA, { bps: 110, notionalUsd: 2_000, maxSymbolSideUsd: 8_000 });
+    assert.deepEqual(loaded.tierB, { bps: 120, notionalUsd: 800, maxSymbolSideUsd: 3_500 });
     assert.equal(loaded.tierCMinDepth50BpsUsd, DEFAULT_WICK_CONFIG.tierCMinDepth50BpsUsd);
-    assert.deepEqual(loaded.tierC.levels.map(l => l.notionalUsd), [0, 0, 0], '旧库升级须默认禁用 C 档，避免存量实盘静默扩至薄深度小币');
-    assert.equal(loaded.tierC.levels[0].bps, 110, '旧库极端 shrinkTriggerBps=100 缺 tierC 时须自动抬高默认 tierC.L1 避免冷启动崩溃');
-    assert.ok(loaded.tierC.levels[0].bps < loaded.tierC.levels[1].bps && loaded.tierC.levels[1].bps < loaded.tierC.levels[2].bps);
+    assert.equal(loaded.tierC.notionalUsd, 0, '旧库升级须默认禁用 C 档，避免存量实盘静默扩至薄深度小币');
+    assert.equal(loaded.tierC.bps, 110, '旧库极端 shrinkTriggerBps=100 缺 tierC 时须自动抬高默认 tierC.bps 避免冷启动崩溃');
     store.close();
   } finally {
     cleanDir(legacyDir);
   }
 
-  // 3. Frontend preset parity: applyBalancedL1Preset on legacy draft (even with shrinkTriggerBps=75) matches DEFAULT_WICK_CONFIG & preserves custom lists/risk caps
+  // 3. Frontend preset parity: applyBalancedL1Preset on legacy draft matches DEFAULT_WICK_CONFIG & preserves custom lists/risk caps
   const legacyCfg: WickConfig = {
     ...DEFAULT_WICK_CONFIG,
     maxSymbols: 35,
@@ -5748,11 +5764,12 @@ test('均衡扩容与聚焦 L1：C 档门禁与禁用、L2/L3 归零与未终结
     momentum1sBps: 30,
     momentumCooldownSec: 15,
     dailyLossLimitUsd: 888,
+    minAsterFreeMarginRatio: 0.42,
     allowlist: ['ALGOUSDT'],
     denylist: ['BULLAUSDT'],
-    tierA: { levels: [{ bps: 80, notionalUsd: 2_000 }, { bps: 130, notionalUsd: 3_000 }, { bps: 220, notionalUsd: 3_000 }], maxSymbolSideUsd: 8_000 },
-    tierB: { levels: [{ bps: 120, notionalUsd: 800 }, { bps: 220, notionalUsd: 1_200 }, { bps: 350, notionalUsd: 1_500 }], maxSymbolSideUsd: 3_500 },
-    tierC: { levels: [{ bps: 100, notionalUsd: 0 }, { bps: 180, notionalUsd: 0 }, { bps: 300, notionalUsd: 0 }], maxSymbolSideUsd: 600 },
+    tierA: { bps: 80, notionalUsd: 2_000, maxSymbolSideUsd: 8_000 },
+    tierB: { bps: 120, notionalUsd: 800, maxSymbolSideUsd: 3_500 },
+    tierC: { bps: 100, notionalUsd: 0, maxSymbolSideUsd: 600 },
   };
   const presetDraft = applyBalancedL1Preset(configToDraft(legacyCfg));
   const presetValidated = validateDraft(presetDraft, legacyCfg);
@@ -5769,14 +5786,14 @@ test('均衡扩容与聚焦 L1：C 档门禁与禁用、L2/L3 归零与未终结
     assert.equal(presetValidated.config.momentum1sBps, DEFAULT_WICK_CONFIG.momentum1sBps);
     assert.equal(presetValidated.config.momentumCooldownSec, DEFAULT_WICK_CONFIG.momentumCooldownSec);
     assert.equal(presetValidated.config.dailyLossLimitUsd, 888);
+    assert.equal(presetValidated.config.minAsterFreeMarginRatio, 0.42);
     assert.deepEqual(presetValidated.config.allowlist, ['ALGOUSDT']);
     assert.deepEqual(presetValidated.config.denylist, ['BULLAUSDT']);
     assert.doesNotThrow(() => normalizeWickConfig(presetValidated.config));
   }
-  assert.equal(validateDraft({ ...presetDraft, tierAUsd1: '0' }, legacyCfg).ok, false);
-  assert.equal(validateDraft({ ...presetDraft, tierCUsd1: '0', tierCUsd2: '0', tierCUsd3: '0' }, legacyCfg).ok, true);
-  assert.equal(validateDraft({ ...presetDraft, tierCUsd1: '0', tierCUsd2: '100', tierCUsd3: '0' }, legacyCfg).ok, false);
-  assert.equal(validateDraft({ ...presetDraft, tierAUsd2: '15' }, legacyCfg).ok, false);
+  assert.equal(validateDraft({ ...presetDraft, tierAUsd: '0' }, legacyCfg).ok, false);
+  assert.equal(validateDraft({ ...presetDraft, tierCUsd: '0' }, legacyCfg).ok, true);
+  assert.equal(validateDraft({ ...presetDraft, tierAUsd: '15' }, legacyCfg).ok, false);
   assert.equal(validateDraft({ ...presetDraft, maxSymbols: '80' }, legacyCfg).ok, true);
   assert.equal(validateDraft({ ...presetDraft, maxSymbols: '81' }, legacyCfg).ok, false);
 
@@ -5892,10 +5909,6 @@ test('均衡扩容与聚焦 L1：C 档门禁与禁用、L2/L3 归零与未终结
     feed.ingestPayload({ s: 'ALGOUSDT', b: '0.1999', B: '1000', a: '0.2001', A: '1000', T: clock });
     feed.ingestPayload({ s: 'HEIUSDT', b: '0.9999', B: '1000', a: '1.0001', A: '1000', T: clock });
 
-    const threeTierCfg: WickConfig = {
-      ...DEFAULT_WICK_CONFIG,
-      tierA: { levels: [{ bps: 60, notionalUsd: 1_500 }, { bps: 120, notionalUsd: 1_000 }, { bps: 200, notionalUsd: 1_000 }], maxSymbolSideUsd: 4_000 },
-    };
     const tierCEntry: UniverseSymbolEntry = {
       ...SAMPLE_UNIVERSE_ENTRY,
       symbol: 'HEIUSDT',
@@ -5915,22 +5928,9 @@ test('均衡扩容与聚焦 L1：C 档门禁与禁用、L2/L3 归零与未终结
     assert.equal(quoter.isBasisPaused(tierCEntry, DEFAULT_WICK_CONFIG, postProbeScanAt), true, '探测前/中样本绝不可解除探测后 basisPaused');
     assert.equal(quoter.getFreshLiveBasisBps('HEIUSDT', postProbeScanAt), null);
 
-    // Place 6 slots on ALGOUSDT under 3-tier config; HEIUSDT is scan-paused so 0 slots
+    // Place 2 single-level slots on ALGOUSDT; HEIUSDT is scan-paused so 0 slots
     feed.ingestPayload({ s: 'ALGOUSDT', b: '0.1999', B: '1000', a: '0.2001', A: '1000', T: clock });
     feed.ingestPayload({ s: 'HEIUSDT', b: '0.9999', B: '1000', a: '1.0001', A: '1000', T: clock });
-    await quoter.reconcileAll({
-      universe: [SAMPLE_UNIVERSE_ENTRY, tierCEntry],
-      universeScannedAt: postProbeScanAt,
-      config: threeTierCfg,
-      mode: 'shadow',
-      canOpenNew: true,
-      blockedSymbols: new Set(),
-      signal: sig,
-    });
-    assert.equal(quoter.listSlotSummaries().filter(s => s.symbol === 'ALGOUSDT').length, 6);
-    assert.equal(quoter.listSlotSummaries().filter(s => s.symbol === 'HEIUSDT').length, 0);
-
-    // Switch to L1-only DEFAULT_WICK_CONFIG -> T2 & T3 on ALGOUSDT must be auto-canceled, leaving only T1 (2 slots)
     await quoter.reconcileAll({
       universe: [SAMPLE_UNIVERSE_ENTRY, tierCEntry],
       universeScannedAt: postProbeScanAt,
@@ -5943,6 +5943,7 @@ test('均衡扩容与聚焦 L1：C 档门禁与禁用、L2/L3 归零与未终结
     const algoL1 = quoter.listSlotSummaries().filter(s => s.symbol === 'ALGOUSDT');
     assert.equal(algoL1.length, 2);
     assert.ok(algoL1.every(s => s.tier === 1));
+    assert.equal(quoter.listSlotSummaries().filter(s => s.symbol === 'HEIUSDT').length, 0);
 
     // Dynamic basisPaused unpause for HEIUSDT: 1 calm sample at +10s stays paused; 2nd calm sample at +20s unpauses & quotes Tier C (100 bps, $300)!
     const scanAt = postProbeScanAt;
@@ -6019,7 +6020,7 @@ test('均衡扩容与聚焦 L1：C 档门禁与禁用、L2/L3 归零与未终结
     assert.equal(quoter.isBasisPaused(SAMPLE_UNIVERSE_ENTRY, DEFAULT_WICK_CONFIG, scanAt), true);
     assert.equal(quoter.isBasisPaused(SAMPLE_UNIVERSE_ENTRY, DEFAULT_WICK_CONFIG, clock + 1), false);
 
-    // Live mode: hot-switching T2 to 0 with uncertain cancel (awaitingCancelTerminal) counts unclosed T2 notional against maxSymbolSideUsd
+    // Live mode: uncertain cancel (awaitingCancelTerminal) on a trimmed symbol counts against total live margin budget (L091)
     let failCancel = false;
     let livePlaced = 0;
     const liveAster = makeFakeAsterApi({
@@ -6046,40 +6047,71 @@ test('均衡扩容与聚焦 L1：C 档门禁与禁用、L2/L3 归零与未终结
       onFill: () => undefined,
       now: () => clock,
     });
+    const algoEntry: UniverseSymbolEntry = { ...SAMPLE_UNIVERSE_ENTRY, symbol: 'ALGOUSDT', tier: 'A', score: 100 };
+    const dogeEntry: UniverseSymbolEntry = { ...SAMPLE_UNIVERSE_ENTRY, symbol: 'DOGEUSDT', baseAsset: 'DOGE', tier: 'A', score: 80, rules: { ...SAMPLE_RULES, symbol: 'DOGEUSDT', baseAsset: 'DOGE' } };
     feed.ingestPayload({ s: 'ALGOUSDT', b: '0.1999', B: '1000', a: '0.2001', A: '1000', T: clock });
-    const liveTwoTierCfg: WickConfig = {
+    feed.ingestPayload({ s: 'DOGEUSDT', b: '0.1999', B: '1000', a: '0.2001', A: '1000', T: clock });
+    const liveSingleCfg: WickConfig = {
       ...DEFAULT_WICK_CONFIG,
-      tierA: { levels: [{ bps: 60, notionalUsd: 400 }, { bps: 120, notionalUsd: 200 }, { bps: 200, notionalUsd: 0 }], maxSymbolSideUsd: 600 },
+      tierA: { bps: 60, notionalUsd: 500, maxSymbolSideUsd: 1_000 },
     };
     await liveQuoter.reconcileAll({
-      universe: [SAMPLE_UNIVERSE_ENTRY],
+      universe: [algoEntry, dogeEntry],
       universeScannedAt: clock,
-      config: liveTwoTierCfg,
+      config: liveSingleCfg,
       mode: 'live',
       canOpenNew: true,
       blockedSymbols: new Set(),
+      marginBudget: {
+        enterBudgetUsd: 250,
+        retainBudgetUsd: 250,
+        allowNewPlaces: true,
+        quoteMarginFactor: 1,
+        effectiveLeverageOf: () => 5,
+      },
       signal: sig,
     });
-    assert.equal(liveQuoter.listSlotSummaries().filter(s => s.symbol === 'ALGOUSDT').length, 4); // T1 + T2 on both sides
+    assert.equal(liveQuoter.listSlotSummaries().length, 4); // ALGO ($100) + DOGE ($100) = $200 <= $250
 
-    // Hot-switch T2 -> 0 and T3 -> 200 while cancel fails (uncertain cancel -> awaitingCancelTerminal)
+    // Tighten budget so DOGE must be trimmed, while cancel fails (uncertain -> awaitingCancelTerminal).
+    // Even if a new top symbol SUIUSDT appears with budget $220, DOGE's unreleased $100 MUST block SUIUSDT!
     failCancel = true;
-    const liveHotSwitchCfg: WickConfig = {
-      ...DEFAULT_WICK_CONFIG,
-      tierA: { levels: [{ bps: 60, notionalUsd: 400 }, { bps: 120, notionalUsd: 0 }, { bps: 200, notionalUsd: 200 }], maxSymbolSideUsd: 600 },
-    };
+    const suiEntry: UniverseSymbolEntry = { ...SAMPLE_UNIVERSE_ENTRY, symbol: 'SUIUSDT', baseAsset: 'SUI', tier: 'A', score: 120, rules: { ...SAMPLE_RULES, symbol: 'SUIUSDT', baseAsset: 'SUI' } };
+    feed.ingestPayload({ s: 'SUIUSDT', b: '0.1999', B: '1000', a: '0.2001', A: '1000', T: clock });
     await liveQuoter.reconcileAll({
-      universe: [SAMPLE_UNIVERSE_ENTRY],
+      universe: [algoEntry, dogeEntry],
       universeScannedAt: clock,
-      config: liveHotSwitchCfg,
+      config: liveSingleCfg,
       mode: 'live',
       canOpenNew: true,
       blockedSymbols: new Set(),
+      marginBudget: {
+        enterBudgetUsd: 120,
+        retainBudgetUsd: 120,
+        allowNewPlaces: false,
+        quoteMarginFactor: 1,
+        effectiveLeverageOf: () => 5,
+      },
       signal: sig,
     });
-    const afterUncertain = liveQuoter.listSlotSummaries().filter(s => s.symbol === 'ALGOUSDT');
-    assert.equal(afterUncertain.filter(s => s.tier === 2 && s.status === 'canceling').length, 2, 'T2 撤单未终结须标记 canceling');
-    assert.equal(afterUncertain.filter(s => s.tier === 3).length, 0, 'T2 未终结金额须计入单侧上限，严禁同时下 T3 突破 maxSymbolSideUsd');
+    assert.equal(liveQuoter.listSlotSummaries().filter(s => s.symbol === 'DOGEUSDT' && s.status === 'canceling').length, 2);
+    await liveQuoter.reconcileAll({
+      universe: [suiEntry, algoEntry, dogeEntry],
+      universeScannedAt: clock,
+      config: liveSingleCfg,
+      mode: 'live',
+      canOpenNew: true,
+      blockedSymbols: new Set(),
+      marginBudget: {
+        enterBudgetUsd: 220,
+        retainBudgetUsd: 220,
+        allowNewPlaces: true,
+        quoteMarginFactor: 1,
+        effectiveLeverageOf: () => 5,
+      },
+      signal: sig,
+    });
+    assert.equal(liveQuoter.listSlotSummaries().filter(s => s.symbol === 'SUIUSDT').length, 0, '未终结撤单保证金释放前绝不可抢跑加挂新币');
 
     feed.stop();
     store.close();
@@ -6184,12 +6216,12 @@ test('均衡扩容与聚焦 L1：C 档门禁与禁用、L2/L3 归零与未终结
       expectedRevision: curState.configRevision,
       config: {
         ...curState.config,
-        tierC: { ...curState.config.tierC, levels: [{ bps: 100, notionalUsd: 0 }, { bps: 180, notionalUsd: 0 }, { bps: 300, notionalUsd: 0 }] },
+        tierC: { ...curState.config.tierC, notionalUsd: 0 },
       },
     }, 'sess-1');
     assert.equal(internal.lastScanAt, 0, '切换 C 档开关后须立即归零 lastScanAt 触发重扫');
 
-    // ensureLeverages failure backoff: FAIL1/FAIL2 fail once, then stay backed off for 120s while OK1..OK4 all succeed!
+    // ensureLeverages failure backoff: FAIL1/FAIL2 fail once (generic error = transient, 30s backoff, NO degrade), while OK1..OK4 succeed!
     internal.status = 'running';
     internal.mode = 'live';
     engine.feed.start();
@@ -6209,11 +6241,460 @@ test('均衡扩容与聚焦 L1：C 档门禁与禁用、L2/L3 归零与未终结
     await internal.stepOnce(sig);
     await new Promise(r => setTimeout(r, 20));
 
-    assert.equal(setLevCalls.filter(c => c === 'FAIL1USDT:5').length, 1, '杠杆设置失败的标的须在 120s 退避期内不再重复冲击接口');
+    assert.equal(setLevCalls.filter(c => c === 'FAIL1USDT:5').length, 1, '杠杆设置失败的标的须在退避期内不再重复冲击接口');
     assert.equal(setLevCalls.filter(c => c === 'FAIL2USDT:5').length, 1);
+    assert.equal(setLevCalls.some(c => c.startsWith('FAIL1USDT:') && !c.endsWith(':5')), false, '非杠杆上限错误绝不可触发降档');
     for (const okSym of ['OK1USDT', 'OK2USDT', 'OK3USDT', 'OK4USDT']) {
       assert.ok(setLevCalls.includes(`${okSym}:5`), `${okSym} 不得被前面失败标的饿死`);
     }
+    await engine.drain();
+  } finally {
+    cleanDir(engDir);
+  }
+});
+
+test('保证金预算铺网、迟滞防抖动收缩、单/双边系数自校准、自适应杠杆降档与旧 T2 复活 fail-closed', async () => {
+  // 1. Quoter: score-prioritized allocation without low-score jumping ahead + legacy tier=2 resurrection fail-closed
+  const qDir = tempDir();
+  try {
+    let clock = 1_700_000_000_000;
+    let seq = 0;
+    const halts: string[] = [];
+    const insufficientSymbols: string[] = [];
+    let rejectWith2019 = false;
+    const store = openWickStore(qDir, () => clock);
+    const feed = new BinanceBookFeed({ now: () => clock, monoNow: () => clock });
+    const placedMap = new Map<string, LimitOrderReport>();
+    const aster = makeFakeAsterApi({
+      placeLimit: async (_acct, req, opts) => {
+        opts.beforeSend();
+        if (rejectWith2019) throw new AsterOrderError('rejected', 'ASTER HTTP 400 错误码 -2019：Margin is insufficient.', -2019);
+        seq++;
+        const rep: LimitOrderReport = {
+          clientOrderId: req.clientOrderId, orderId: `mb-${seq}`, symbol: req.symbol,
+          side: req.side, positionSide: 'BOTH', price: req.price, quantity: req.quantity,
+          filledQuantity: '0', averagePrice: null, status: 'new', updateTime: clock,
+        };
+        placedMap.set(req.clientOrderId, rep);
+        return rep;
+      },
+      cancelOrder: async (_acct, _sym, clientOrderId) => {
+        const cur = placedMap.get(clientOrderId);
+        return cur ? { ...cur, status: 'canceled', updateTime: clock } : { missing: true as const };
+      },
+      placeBatchLimit: undefined,
+      cancelAllOpenOrders: undefined,
+    });
+    const quoter = new WickQuoter({
+      asterAccountId: '0x0000000000000000000000000000000000000014',
+      aster,
+      feed,
+      store,
+      onFill: () => undefined,
+      onHaltRequired: reason => halts.push(reason),
+      onInsufficientMargin: sym => insufficientSymbols.push(sym),
+      now: () => clock,
+    });
+    const mkEntry = (symbol: string, tier: 'A' | 'B' | 'C', score: number): UniverseSymbolEntry => ({
+      ...SAMPLE_UNIVERSE_ENTRY,
+      symbol,
+      baseAsset: symbol.slice(0, -4),
+      tier,
+      score,
+      rules: { ...SAMPLE_RULES, symbol, baseAsset: symbol.slice(0, -4) },
+    });
+    // Score order: S1(A,$1500->150@10x), S2(A,$1500->150@10x), S3(A,$1500->150@10x), S4(C,$300->30@10x)
+    // Budget = $360 -> fits S1 ($150) + S2 ($150) = $300; S3 ($150) does not fit -> stops immediately, S4 ($30) MUST NOT jump ahead!
+    const entries = [mkEntry('S1USDT', 'A', 100), mkEntry('S2USDT', 'A', 90), mkEntry('S3USDT', 'A', 80), mkEntry('S4USDT', 'C', 10)];
+    for (const e of entries) feed.ingestPayload({ s: e.symbol, b: '0.9999', B: '1000', a: '1.0001', A: '1000', T: clock });
+    const sig = new AbortController().signal;
+    await quoter.reconcileAll({
+      universe: entries,
+      universeScannedAt: clock,
+      config: DEFAULT_WICK_CONFIG,
+      mode: 'live',
+      canOpenNew: true,
+      blockedSymbols: new Set(),
+      marginBudget: {
+        enterBudgetUsd: 360,
+        retainBudgetUsd: 400,
+        allowNewPlaces: true,
+        quoteMarginFactor: 1,
+        effectiveLeverageOf: () => 10,
+      },
+      signal: sig,
+    });
+    const quotedSyms = new Set(quoter.listSlotSummaries().map(s => s.symbol));
+    assert.deepEqual([...quotedSyms].sort(), ['S1USDT', 'S2USDT']);
+    assert.equal(quoter.getSymbolBudgetState('S1USDT'), 'quoting');
+    assert.equal(quoter.getSymbolBudgetState('S2USDT'), 'quoting');
+    assert.equal(quoter.getSymbolBudgetState('S3USDT'), 'budget_skipped');
+    assert.equal(quoter.getSymbolBudgetState('S4USDT'), 'budget_skipped', '低分小币不得绕过高分币抢跑占预算');
+    assert.deepEqual(quoter.getBudgetStateCounts(), { skipped: 2, trimmed: 0 });
+
+    // Hysteresis band: enterBudget=250 (<300), retainBudget=320 (>=300) -> S1 & S2 both RETAINED without cancel churn!
+    await quoter.reconcileAll({
+      universe: entries,
+      universeScannedAt: clock,
+      config: DEFAULT_WICK_CONFIG,
+      mode: 'live',
+      canOpenNew: true,
+      blockedSymbols: new Set(),
+      marginBudget: {
+        enterBudgetUsd: 250,
+        retainBudgetUsd: 320,
+        allowNewPlaces: true,
+        quoteMarginFactor: 1,
+        effectiveLeverageOf: () => 10,
+      },
+      signal: sig,
+    });
+    assert.deepEqual([...new Set(quoter.listSlotSummaries().map(s => s.symbol))].sort(), ['S1USDT', 'S2USDT']);
+
+    // Mild trim: retainBudget=200 -> S1 ($150) retained, S2 ($150) trimmed!
+    clock += 100;
+    let trimNotified = 0;
+    await quoter.reconcileAll({
+      universe: entries,
+      universeScannedAt: clock,
+      config: DEFAULT_WICK_CONFIG,
+      mode: 'live',
+      canOpenNew: true,
+      blockedSymbols: new Set(),
+      marginBudget: {
+        enterBudgetUsd: 0,
+        retainBudgetUsd: 200,
+        allowNewPlaces: false,
+        quoteMarginFactor: 1,
+        effectiveLeverageOf: () => 10,
+        onBudgetTrim: () => { trimNotified++; },
+      },
+      signal: sig,
+    });
+    assert.deepEqual([...new Set(quoter.listSlotSummaries().map(s => s.symbol))], ['S1USDT']);
+    assert.equal(quoter.getSymbolBudgetState('S1USDT'), 'quoting');
+    assert.equal(quoter.getSymbolBudgetState('S2USDT'), 'budget_trimmed');
+    assert.equal(trimNotified, 1);
+
+    // -2019 rejection triggers onInsufficientMargin callback
+    rejectWith2019 = true;
+    await quoter.reconcileAll({
+      universe: [entries[0]!, entries[1]!],
+      universeScannedAt: clock,
+      config: DEFAULT_WICK_CONFIG,
+      mode: 'live',
+      canOpenNew: true,
+      blockedSymbols: new Set(),
+      marginBudget: {
+        enterBudgetUsd: 500,
+        retainBudgetUsd: 550,
+        allowNewPlaces: true,
+        quoteMarginFactor: 1,
+        effectiveLeverageOf: () => 10,
+      },
+      signal: sig,
+    });
+    assert.ok(insufficientSymbols.includes('S2USDT'));
+    rejectWith2019 = false;
+
+    // Legacy tier=2 resurrection via live WS update MUST fail-closed (onHaltRequired) and NEVER overwrite L1!
+    const legacyT2: WickOrderRecord = {
+      clientOrderId: 'wk-legacy-t2',
+      exchangeOrderId: 'ex-legacy-t2',
+      mode: 'live',
+      symbol: 'S1USDT',
+      role: 'catch',
+      tier: 2,
+      side: 'buy',
+      price: '0.9800',
+      qty: '500',
+      filledQty: '0',
+      accountedQty: '0',
+      accountedNotional: '0',
+      accountedAt: null,
+      reportAt: clock,
+      statusAt: clock,
+      orderType: 'GTX',
+      avgPrice: null,
+      anchorPrice: '1.0000',
+      targetBps: 120,
+      status: 'canceled',
+      positionId: null,
+      createdAt: clock - 10_000,
+      updatedAt: clock - 5_000,
+      closedAt: clock - 5_000,
+    };
+    store.upsertOrder(legacyT2);
+    quoter.handleOrderUpdate({
+      clientOrderId: 'wk-legacy-t2',
+      orderId: 'ex-legacy-t2',
+      symbol: 'S1USDT',
+      side: 'buy',
+      positionSide: 'BOTH',
+      price: '0.9800',
+      quantity: '500',
+      filledQuantity: '0',
+      averagePrice: null,
+      status: 'new',
+      updateTime: clock + 100,
+    }, 'live');
+    assert.equal(halts.length, 1);
+    assert.match(halts[0]!, /历史多档遗留委托/);
+
+    feed.stop();
+    store.close();
+  } finally {
+    cleanDir(qDir);
+  }
+
+  // 2. Engine: adaptive leverage downgrade (-4028/-2027/-1130 leverage), non-degrade on transient/auth,
+  //    L054 anti-oscillation snapshot retain cap, auto-calibration 1x<->2x, shadow unblocked & live momentum still cancels during marginGuarded
+  const engDir = tempDir();
+  try {
+    let clock = 1_700_000_000_000;
+    const syms = ['TOP1USDT', 'DEG2USDT', 'NET3USDT', 'AUTH4USDT'];
+    const levAttempts: string[] = [];
+    let bal: AsterAccountBalance = {
+      accountId: '0x0000000000000000000000000000000000000014',
+      canTrade: true,
+      availableBalance: '900',
+      totalWalletBalance: '1000',
+      totalMarginBalance: '1000',
+      totalPositionInitialMargin: '0',
+      totalOpenOrderInitialMargin: '0',
+      receivedAt: clock,
+    };
+    let placedSeq = 0;
+    let cancelCount = 0;
+    let failBalanceFetch = false;
+    const engPlaced = new Map<string, LimitOrderReport>();
+    const asterApi = makeFakeAsterApi({
+      allLimitRules: async (): Promise<AsterContractSummary[]> => syms.map(symbol => ({
+        symbol, baseAsset: symbol.slice(0, -4), quoteAsset: 'USDT', status: 'TRADING',
+        contractType: 'PERPETUAL', underlyingType: 'COIN',
+        tickSize: '0.0001', minPrice: '0.0001', maxPrice: '100000',
+        quantityStep: '1', minQuantity: '1', maxQuantity: '1000000', minNotional: '5',
+        percentPriceUp: '1.15', percentPriceDown: '0.85', tradable: true, supportsGtx: true, supportsHidden: false,
+      })),
+      tickers24h: async (): Promise<AsterTicker24h[]> => syms.map((symbol, idx) => ({
+        symbol, lastPrice: '1.0000', quoteVolume: String(5_000_000 - idx * 500_000), count: 1000,
+      })),
+      premiumIndex: async (): Promise<AsterPremiumIndex[]> => syms.map(symbol => ({
+        symbol, markPrice: '1.0000', indexPrice: '1.0000', lastFundingRate: '0.0001', nextFundingTime: clock + 3_600_000,
+      })),
+      depth: async (symbol): Promise<AsterDepth> => ({
+        symbol, bids: [['0.9999', '50000']], asks: [['1.0001', '50000']], lastUpdateId: 1, venueTime: clock, receivedAt: clock,
+      }),
+      accountBalance: async () => {
+        if (failBalanceFetch) throw new Error('simulated transient balance lag');
+        return { ...bal, receivedAt: clock };
+      },
+      placeLimit: async (_acct, req, opts) => {
+        opts.beforeSend();
+        placedSeq++;
+        const rep: LimitOrderReport = {
+          clientOrderId: req.clientOrderId, orderId: `e-${placedSeq}`, symbol: req.symbol,
+          side: req.side, positionSide: 'BOTH', price: req.price, quantity: req.quantity,
+          filledQuantity: '0', averagePrice: null, status: 'new', updateTime: clock,
+        };
+        engPlaced.set(req.clientOrderId, rep);
+        return rep;
+      },
+      cancelOrder: async (_acct, _sym, clientOrderId) => {
+        cancelCount++;
+        const cur = engPlaced.get(clientOrderId);
+        return cur ? { ...cur, status: 'canceled', updateTime: clock } : { missing: true as const };
+      },
+      placeBatchLimit: undefined,
+      cancelAllOpenOrders: undefined,
+      setLeverage: async (_acct, symbol, lev) => {
+        levAttempts.push(`${symbol}:${lev}`);
+        if (symbol === 'DEG2USDT' && lev > 5) {
+          throw new AsterOrderError('rejected', 'ASTER HTTP 400 错误码 -4028：Leverage 10 is not valid', -4028);
+        }
+        if (symbol === 'NET3USDT') {
+          throw new AsterOrderError('uncertain', 'ASTER HTTP 429 错误码 -1003：Too many requests', -1003);
+        }
+        if (symbol === 'AUTH4USDT') {
+          throw new AsterOrderError('rejected', 'ASTER HTTP 400 错误码 -1121：Invalid symbol', -1121);
+        }
+        return { symbol, leverage: lev };
+      },
+    });
+    const dummyWs = (): WsLike => ({ readyState: 1, addEventListener() {}, removeEventListener() {}, send() {}, close() {} });
+    const engine = new WickEngine({
+      dataDir: engDir,
+      asterAccountName: 'aster-test',
+      asterAccountId: '0x0000000000000000000000000000000000000014',
+      binanceSource: 'dedicated',
+      binanceBinding: BINDING,
+      aster: asterApi,
+      binance: makeFakeBinanceConnector(),
+      l205Check: async () => ({ blocked: new Map() }),
+      wsFactory: dummyWs,
+      asterWsFactory: dummyWs,
+      now: () => clock,
+      log: () => undefined,
+      allowAutoResume: false,
+      fetchImpl: (async (input) => {
+        const url = String(input);
+        if (url.includes('exchangeInfo')) {
+          return new Response(JSON.stringify({
+            symbols: syms.map(symbol => ({
+              symbol, baseAsset: symbol.slice(0, -4), quoteAsset: 'USDT', marginAsset: 'USDT', status: 'TRADING',
+              contractType: 'PERPETUAL', underlyingType: 'COIN', underlyingSubType: [],
+              filters: [
+                { filterType: 'PRICE_FILTER', tickSize: '0.0001' },
+                { filterType: 'LOT_SIZE', stepSize: '1', minQty: '1', maxQty: '1000000' },
+                { filterType: 'MARKET_LOT_SIZE', stepSize: '1', minQty: '1', maxQty: '1000000' },
+                { filterType: 'MIN_NOTIONAL', notional: '5' },
+              ],
+            })),
+          }));
+        }
+        if (url.includes('ticker/24hr')) {
+          return new Response(JSON.stringify(syms.map((symbol, idx) => ({
+            symbol, lastPrice: '1.0000', quoteVolume: String(50_000_000 - idx * 5_000_000),
+          }))));
+        }
+        if (url.includes('premiumIndex')) {
+          return new Response(JSON.stringify(syms.map(symbol => ({
+            symbol, markPrice: '1.0000', lastFundingRate: '0.0001', nextFundingTime: clock + 3_600_000,
+          }))));
+        }
+        return new Response(JSON.stringify({ bids: [['0.9999', '50000']], asks: [['1.0001', '50000']] }));
+      }) as typeof fetch,
+    });
+    const sig = new AbortController().signal;
+    await engine.initialize(sig);
+    // Set target leverage=10, tierA notional=$1500, minAsterFreeMarginRatio=0.30
+    const s0 = engine.stateView();
+    await engine.saveConfig({
+      requestId: 'req-mb-cfg',
+      expectedRevision: s0.configRevision,
+      config: {
+        ...s0.config,
+        leverage: 10,
+        minAsterFreeMarginRatio: 0.30,
+        tierA: { bps: 60, notionalUsd: 1_500, maxSymbolSideUsd: 3_000 },
+      },
+    }, 'sess-mb');
+
+    const internal = engine as unknown as {
+      status: string;
+      mode: string;
+      applyAsterBalance: (b: AsterAccountBalance) => void;
+      refreshUniverse: (signal: AbortSignal) => Promise<void>;
+      stepOnce: (signal: AbortSignal) => Promise<void>;
+    };
+    internal.status = 'running';
+    internal.mode = 'live';
+    engine.feed.start();
+    const feedAll = () => {
+      engine.feed.ingestPayload({ s: 'BTCUSDT', b: '60000', B: '10', a: '60001', A: '10', T: clock });
+      for (const s of syms) engine.feed.ingestPayload({ s, b: '0.9999', B: '1000', a: '1.0001', A: '1000', T: clock });
+    };
+    await internal.refreshUniverse(sig);
+    // Adaptive leverage check: TOP1->10x, DEG2->10(-4028)->8(-4028)->5(ok, degraded!), NET3->10(uncertain, NO degrade), AUTH4->10(-1121, NO degrade)
+    assert.ok(levAttempts.includes('TOP1USDT:10'));
+    assert.deepEqual(levAttempts.filter(c => c.startsWith('DEG2USDT:')), ['DEG2USDT:10', 'DEG2USDT:8', 'DEG2USDT:5']);
+    assert.deepEqual(levAttempts.filter(c => c.startsWith('NET3USDT:')), ['NET3USDT:10']);
+    assert.deepEqual(levAttempts.filter(c => c.startsWith('AUTH4USDT:')), ['AUTH4USDT:10']);
+
+    const uView = engine.universeView();
+    const top1 = uView.active.find(u => u.symbol === 'TOP1USDT')!;
+    const deg2 = uView.active.find(u => u.symbol === 'DEG2USDT')!;
+    const net3 = uView.active.find(u => u.symbol === 'NET3USDT')!;
+    assert.equal(top1.effectiveLeverage, 10);
+    assert.equal(top1.leverageDegraded, false);
+    assert.equal(deg2.effectiveLeverage, 5);
+    assert.equal(deg2.leverageDegraded, true);
+    assert.equal(net3.effectiveLeverage, undefined);
+    assert.equal(net3.budgetState, 'leverage_pending');
+
+    // Apply balance ($1000 equity, $900 avail -> enterBudget = 1000*(1-0.34) = $660).
+    // TOP1 needs $1500/10 = $150; DEG2 (degraded 5x!) needs $1500/5 = $300 -> total $450 <= $660 -> both quote!
+    internal.applyAsterBalance({ ...bal, receivedAt: clock });
+    feedAll();
+    await internal.stepOnce(sig);
+    assert.deepEqual([...new Set(engine.quoter.listSlotSummaries().map(s => s.symbol))].sort(), ['DEG2USDT', 'TOP1USDT']);
+    const st1 = engine.stateView();
+    assert.equal(st1.marginBudget.active, true);
+    assert.equal(st1.marginBudget.degradedLeverageSymbols, 1);
+    assert.ok(st1.marginBudget.occupiedQuoteMarginUsd >= 449 && st1.marginBudget.occupiedQuoteMarginUsd <= 450.5);
+
+    // Mild marginGuarded: avail drops to $280 (< 30% of $1000), deficit to clear (32% = $320) is $40.
+    // occupiedAtSnap = $450 -> snapRetainCapUsd = $410 -> TOP1 ($150) fits, DEG2 ($300 -> 150+300=450 > 410) trimmed ONCE!
+    // Repeated 1s stepOnce ticks before next balance snapshot (and stale pre-trim balance arrivals) MUST NOT trim TOP1 (L054)!
+    failBalanceFetch = true;
+    const preTrimBalAt = clock;
+    bal = { ...bal, availableBalance: '280', totalMarginBalance: '1000', receivedAt: preTrimBalAt };
+    internal.applyAsterBalance(bal);
+    assert.equal(engine.stateView().marginGuarded, true);
+    for (let i = 0; i < 4; i++) {
+      clock += 1_000;
+      feedAll();
+      await internal.stepOnce(sig);
+    }
+    // Simulate an in-flight pre-trim balance response arriving after trim -> must NOT re-ratchet snapRetainCapUsd downward!
+    (internal as unknown as { applyAsterBalance: (b: AsterAccountBalance, reqStartedAt?: number) => void })
+      .applyAsterBalance({ ...bal, receivedAt: clock }, preTrimBalAt);
+    clock += 1_000;
+    feedAll();
+    await internal.stepOnce(sig);
+    failBalanceFetch = false;
+    assert.deepEqual([...new Set(engine.quoter.listSlotSummaries().map(s => s.symbol))], ['TOP1USDT'], '轻度越线只应收缩低分 DEG2，不得因重复 1s tick 或收缩前旧余额迟到误撤高分 TOP1');
+
+    // Live momentum protection MUST still fire during marginGuarded on retained TOP1!
+    const cancelsBeforeMom = cancelCount;
+    clock += 500;
+    engine.feed.ingestPayload({ s: 'TOP1USDT', b: '0.9900', B: '1000', a: '0.9902', A: '1000', T: clock });
+    await new Promise(r => setTimeout(r, 20));
+    assert.ok(cancelCount > cancelsBeforeMom, 'marginGuarded 期间已保留的高分挂单仍须触发实时动量急撤');
+
+    // Balance recovery at 31% (still < 32% hysteresis clear line) keeps marginGuarded=true; 33% clears it!
+    bal = { ...bal, availableBalance: '310', totalMarginBalance: '1000', receivedAt: clock };
+    internal.applyAsterBalance(bal);
+    assert.equal(engine.stateView().marginGuarded, true);
+    bal = { ...bal, availableBalance: '330', totalMarginBalance: '1000', receivedAt: clock };
+    internal.applyAsterBalance(bal);
+    assert.equal(engine.stateView().marginGuarded, false);
+
+    // Auto-calibration: venue totalOpenOrderInitialMargin = 2x local single-sided -> factor switches 1 -> 2; then <= 1.2x -> 2 -> 1
+    clock += 10_000;
+    feedAll();
+    await internal.stepOnce(sig); // re-quotes TOP1 ($150) + DEG2 ($300) = $450 single-sided
+    internal.applyAsterBalance({ ...bal, availableBalance: '800', totalOpenOrderInitialMargin: '900', receivedAt: clock });
+    assert.equal(engine.stateView().marginBudget.quoteMarginFactor, 2);
+    internal.applyAsterBalance({ ...bal, availableBalance: '800', totalOpenOrderInitialMargin: '450', receivedAt: clock });
+    assert.equal(engine.stateView().marginBudget.quoteMarginFactor, 1);
+
+    // Severe breach (< 0.5 * 0.30 = 15%) fails closed (retainBudget=0 -> cancels all)
+    internal.applyAsterBalance({ ...bal, availableBalance: '100', totalMarginBalance: '1000', receivedAt: clock });
+    assert.equal(engine.stateView().marginBudget.retainBudgetUsd, 0);
+    clock += 1_000;
+    feedAll();
+    await internal.stepOnce(sig);
+    assert.equal(engine.quoter.activeOrderCount(), 0);
+
+    // Changing config.leverage clears effectiveLeverage cache
+    const sBeforeLev = engine.stateView();
+    await engine.saveConfig({
+      requestId: 'req-chg-lev',
+      expectedRevision: sBeforeLev.configRevision,
+      config: { ...sBeforeLev.config, leverage: 8 },
+    }, 'sess-mb');
+    assert.equal(engine.universeView().active.find(u => u.symbol === 'TOP1USDT')!.effectiveLeverage, undefined);
+
+    // Shadow mode MUST NOT be blocked by marginGuarded or missing balance!
+    internal.mode = 'shadow';
+    internal.status = 'shadow';
+    clock += 1_000;
+    feedAll();
+    await internal.stepOnce(sig);
+    assert.equal(engine.stateView().marginBudget.active, false);
+    assert.ok(engine.quoter.activeOrderCount() > 0, '影子模式不得受 Aster 实盘保证金不足或 marginGuarded 阻断');
+
     await engine.drain();
   } finally {
     cleanDir(engDir);

@@ -105,7 +105,7 @@
 }
 ```
 
-- `asterAccount`（必填）：引用 `secrets.json` `accounts` 中的专用 Aster 账户名（不能与 `transferPairs` 重复，也不能与 `transferPairs` 共用 `signer`；可以是同一主钱包名下新开的子账号，见第 10 节）。
+- `asterAccount`（必填）：引用 `secrets.json` `accounts` 中的专用 Aster 账户名（不能是已下线 ASTER 配对引用的账户——`config.json` 的 `pairs` 保留供回退，见 [pair-removal.md](pair-removal.md)——也不能与这些账户共用 `signer`；可以是同一主钱包名下新开的子账号，见第 10 节）。
 - `binanceSource`（可选，默认 `'oil'`）：`'oil'` 复用 `oil` 配置的 Binance 账户；`'dedicated'` 须同时填写 `binanceAccount`（`{ accountId, accountMode, credentialVersion }`）并在 `secrets.json` 中配 `asterWickBinance`（`{ apiKey, apiSecret }`）。
 - **页面直接录入（v0.186.0 起，默认推荐）**：不要求修改 `config.json` 与 `secrets.json`，见第 9 节。当 `config.json` 配置了 `asterWick` 时，以 `config.json` 为托管优先（页面只读）。
 
@@ -463,6 +463,8 @@ WAL 模式、`schema_version = 1`，不改动 `executor-live.sqlite`：
 - **`tradeRequestStatus`**（同步接口）：主线程对 `aster-wick.sqlite` 开一条只读连接（WAL，按 L063 只读、不建表、不写），只查命令表。
 
 ### 18.4 工作线程的 Aster 请求额度
+
+（配对与拆单已在 v0.244.0 下线：`WICK_WORKER_BUDGET` 只剩 `limitPerMinute = 1800`；主线程共享客户端的 `budget.limitPerMinute`（默认 1200）全部按普通优先级使用，车道只剩 `urgent` 与 `normal`，用它的只剩复用原油 Binance 身份的接针与工作线程崩溃后的撤单清理。见 [pair-removal.md](pair-removal.md) 第 5 节第 3 步。）
 
 原方案让工作线程与主线程共用一份放在共享内存里的 `RequestBudget`（`SharedRequestBudget`），理由是保护 ASTER 配对的 ADL 预留。配对功能已停用，不再需要 ADL 预留，按用户决定改为各用各的额度，不新增共享内存额度：
 

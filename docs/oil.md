@@ -57,8 +57,8 @@
 ## 3 架构
 
 - 意图（`POST /api/preview`）：`same-exchange` 不写顶层 `symbol`，每腿带 `{ venue, symbol, side, orderType, quantity | barrels, limitPrice? }`，两腿同一交易所、合约不同、方向相反；`cross-exchange` 写法不变（顶层 `symbol`，腿上不写 `symbol`），也可用 `barrels`。规划之后执行器各环节本就按腿上的合约工作，状态机未改。
-- 同一进程、同一库 `executor-live.sqlite`、同一执行器实例：两腿任务、划转、ADL 是同一实例下的三条循环（原型 `src/main.ts` 已这样跑），租约天然互斥。
-- 配置 `config.json` 新增可选 `oil`：`{ accounts: [{ venue, accountId, accountMode, credentialVersion }] }`，Binance、Bybit 各至多一个；没有 `oil` 时服务与现在完全相同（不建连接器、不开任务循环、页面不显示原油页）。`pairs` 与 `oil` 可以只有其一。
+- 同一进程、同一库 `executor-live.sqlite`、同一执行器实例：两腿任务由同一实例的任务循环推进，租约天然互斥（v0.244.0 前与 ASTER 划转、ADL 共三条循环，配对已下线，见 [pair-removal.md](pair-removal.md)）。
+- 配置 `config.json` 新增可选 `oil`：`{ accounts: [{ venue, accountId, accountMode, credentialVersion }] }`，Binance、Bybit 各至多一个；没有 `oil` 时服务与现在完全相同（不建连接器、不开任务循环、页面不显示原油页）。`pairs` 与 `oil` 可以只有其一（v0.244.0 起 `pairs` 随配对下线，接受并忽略，不配置任何模块也能启动）。
 - 密钥 `secrets.json` 新增可选 `binance`、`bybit`：`{ apiKey, apiSecret }`；同样 600、64 KiB 上限、报错不回显内容。
 - 启动：配置了 `oil` 时按账户取进程锁（与金丝雀同名 `pa-executor-live/<交易所>/<账户>`，二者不能同时操作同一账户），逐个账户 `preflightLive`（30 s 上限），失败拒绝启动（安装时自动回退旧版本）；`registerAccount`；`passes` 加 `jobs`。
 - 库里有未结束的原油任务、但它的交易所（或整个 `oil`）已不在配置里时，启动照常，日志与飞书【配置未生效】逐条提示该任务不会被推进或核对。
@@ -84,7 +84,7 @@
   - 工作台 `execution_jobs` 里未结束（不是 completed/stopped，含转人工）的任务按腿上交易所拦截对应账户，不论品种；无法解析或看不出交易所的任务拦截全部。
   - 已在 `oil.accounts` 里的交易所保留现有设置，不覆盖；`secrets.json` 已有同名交易所密钥但 `config.json` 没有对应账户时也不覆盖。
   - 导入不写 `notionalLimits`（v0.50.0 起不设名义金额上限）；已有 `oil` 里的这一项原样保留、不生效。
-  - 命令行 `--oil` 单独使用时只导入原油账户（工作台没有 ASTER 模块也可以），同时要配对时再加 `--pairs`；不加 `--oil` 时行为不变。
+  - 命令行 `--oil` 单独使用时只导入原油账户（工作台没有 ASTER 模块也可以）；`--pairs` 已随配对在 v0.244.0 去掉。
   - 页面预览总是列出原油账户（交易所、账户模式、打码账户、拦截规则），勾选后才导入。
 
 ## 4 切换与回退

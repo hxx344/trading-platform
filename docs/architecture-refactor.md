@@ -36,7 +36,7 @@ flowchart TB
 | --- | --- |
 | `control` | 提供浏览器入口、页面资源和在线更新交接，按本机协议转发请求。执行面校验会话，各执行域受理自身交易请求。[控制面](../src/control/main.ts) · [执行面 HTTP](../src/http.ts) |
 | `market` | 由专用服务账户运行。公开行情、历史、快照和资金费率排行，以及 Var 标的筛选、EQN 快讯和异动由本进程采集。Var 向执行面提供公开标的目录和限流期限。主配置、账户凭据和执行数据目录受服务权限隔离。[行情装配](../src/market/modules.ts) · [公开采集](../src/market/observer-data.ts) · [服务单元](../deploy/trading-platform-market.service) |
-| `executor` | 处理页面会话、只读令牌、业务装配和公开读投影。主租约和主 SQLite 承载通用双腿、ASTER 划转及 ADL。GTX 用独立账本，并在发包前检查同一主租约。期权、Ondo 和 MEV 保留各自的受理、凭据和结果核对方式。原油、海力士和金油沿用各自的交易政策。[服务入口](../src/service/main.ts) · [执行模块](../src/service/executor-modules.ts) · [GTX](aster-unwind.md) |
+| `executor` | 处理页面会话、只读令牌、业务装配和公开读投影。主租约和主 SQLite 承载通用双腿；ASTER 划转、ADL 与 GTX 拆单已在 v0.244.0 下线，主库迁移 3、4 的表与拆单库保留不读写。期权、Ondo 和 MEV 保留各自的受理、凭据和结果核对方式。原油、海力士和金油沿用各自的交易政策。[服务入口](../src/service/main.ts) · [执行模块](../src/service/executor-modules.ts) · [配对下线](pair-removal.md) |
 | `dex` | 用独立服务账户和状态目录装配 DEX 采集、录制、策略与执行。专用 SQLite、场所凭据、签名、在途意图和持仓核对由 DEX 持有。执行面按本机协议访问。[DEX 服务单元](../deploy/trading-platform-dex.service) · [DEX 协议](../src/dex/protocol.ts) |
 | 安装、导入与更新助手 | 按已有权限处理配置、迁移及独立组件激活。常驻服务通过交接接口提交请求，root 助手核对入口和文件权限后处理。[模块导入](module-import.md) · [系统更新](update.md) |
 
@@ -58,7 +58,7 @@ OKX 原有的 `depositCatalog` 和 `depositBook` 向 market 提供受限的合�
 实际宿主先核对工厂的 `owner`，再按能力声明检查必需、可选与禁止的绑定。接入模块时登记其最小读取器、写回调和生命周期。HTTP 方法、路径、页面标志、开关键和配置归属都在启动时核对。错误宿主、重复路由、无效绑定或缺失必需能力会使该次装配失败，已启动资源随之清退。[宿主校验](../src/module-capabilities.ts) · [执行模块合同](../src/executor-module.ts) · [路由注册](../src/module-routes.ts)
 
 - `market` 装配公开盘口、资金费率排行、Var 与 EQN 的采集和检查点，并提供期权和 Ondo 使用的公开行情操作组。
-- `executor` 装配原油、海力士、金油、原生跨所、ASTER 划转与 ADL、GTX、资产、资金费组合、期权、Ondo 与 MEV 的业务。监控与排行、Var 筛选、EQN 快讯和 DEX 的页面入口在此处理会话和授权转发。Variational 会话续期登记一次。
+- `executor` 装配原油、海力士、金油、原生跨所、资产、资金费组合、期权、Ondo 与 MEV 的业务。监控与排行、Var 筛选、EQN 快讯和 DEX 的页面入口在此处理会话和授权转发。Variational 会话续期登记一次。
 - `dex` 装配自己的行情、录制、签名和交易执行。受控的页面与状态查询经 executor 转发。
 
 HTTP 宿主管理 Origin、会话与写请求标记、只读令牌白名单和脱敏、体积上限、展示缓存、断连与流式传输。共享执行入口、运行状态、日志、通知、导入和更新仍由宿主提供，优先匹配其固定路由。业务以普通或参数路径注册处理器，可声明未知子路径的响应、较大的输入上限和发送前复核。配置已有 root 助手认可、模块已有会话或令牌授权时，登记路由复用原权限。新增授权仍须明确修改白名单及相关配置合同。[执行面 HTTP](../src/http.ts) · [公共执行接口](../src/http-execution.ts) · [只读令牌](mcp.md)
@@ -202,6 +202,8 @@ H 批随 `v0.162.1` 发布，紧邻回退版本为 `v0.162.0`。本批搬移代�
 
 
 ## 8. 从 v0.166.0 继续完成装配与执行边界
+
+（本节与第 9 节记录的 ASTER 划转、ADL、持仓与 GTX 已在 v0.244.0 随配对下线，见 [pair-removal.md](pair-removal.md)；`src/service/aster-page.ts` 等文件已删除，记录保留原文。）
 
 本批以 `8fd3740` 为开发基线。主线发布正式 `v0.166.1`（`57bc035`）后，重构的 23 个提交完整重放到 `6f70715be59df8aaf4d8eb7e3aa8a308b70388d1`，逐个补丁对照一致。四个进程继续使用现有配置、授权和账本。版本回退按各执行域先停发、排空并核对原委托，再由旧版按原号接管未决记录。[执行器](executor.md)
 

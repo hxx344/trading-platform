@@ -39,7 +39,7 @@ Bitget 充值核验连接位于「交易所连接」。选择与 API Key 对应�
 "asset": {}
 ```
 
-- 本批没有选项，也不需要密钥；`asset` 只接受空对象，写了别的字段配置检查报错。配置了 `asset`（或 `oil`、`monitor`）时 `pairs` 可以省略。解析在 `src/service/asset-config.ts`，`--check-config` 的输出末尾加“资产账本已启用”。
+- 本批没有选项，也不需要密钥；`asset` 只接受空对象，写了别的字段配置检查报错。配置了 `asset`（或 `oil`、`monitor`）时 `pairs` 可以省略（v0.244.0 起 `pairs` 随 ASTER 配对下线，接受并忽略，不再必填）。解析在 `src/service/asset-config.ts`，`--check-config` 的输出末尾加“资产账本已启用”。
 
 **数据**
 

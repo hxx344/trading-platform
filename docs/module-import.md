@@ -13,13 +13,13 @@
 
 导入会拒绝其他账户能遍历并改写的目录或文件。专属的 `0700` 数据目录内仍可读取工作台的 `0664` 文件。来源文件和 SQLite 的 WAL、SHM、回滚日志均须为单链接普通文件。
 
-- 工作台每个内置模块的数据目录是 `<DATA_DIR>/modules/<模块>`（工作台 `server/modules/runtime.mjs` 第 131 行 `moduleData = path.join(dataDir, 'modules', id)`）。`DATA_DIR` 的取法与配对、原油、期权导入相同：`--workbench-data`，否则工作台环境文件 `/etc/project-aggregation.env` 的 `DATA_DIR`，否则 `/var/lib/project-aggregation`。
+- 工作台每个内置模块的数据目录是 `<DATA_DIR>/modules/<模块>`（工作台 `server/modules/runtime.mjs` 第 131 行 `moduleData = path.join(dataDir, 'modules', id)`）。`DATA_DIR` 的取法与原油、期权导入相同（v0.244.0 前还有配对导入）：`--workbench-data`，否则工作台环境文件 `/etc/project-aggregation.env` 的 `DATA_DIR`，否则 `/var/lib/project-aggregation`。
 - 资产账本：`<DATA_DIR>/modules/asset/ledger.sqlite`（工作台 `server/recovery/data-catalog.mjs` 第 43 行；`server/modules/asset.mjs` 把 `ASSET_DATA_DIR` 设为模块数据目录，`modules/asset/lib/sqlite.ts` 第 98 行在其中打开 `ledger.sqlite`，WAL 模式）。
 - 行情监控：模块数据在 `<DATA_DIR>/modules/monitor/`（`market.sqlite`、`perpetual/market.sqlite`，data-catalog.mjs 第 41–42 行）。Anthropic 股数设置只存在浏览器 localStorage 的 `workbench:anthropic-shares:v1`（工作台 `src/trading-preferences.ts` 第 8 行），由工作台主页面经桥接能力 `anthropic-shares` 交给 Monitor 页面，服务器上没有保存。所以导入时一律用默认股数（流通 13.116、完全稀释 17.68 十亿股），预览里写明；要改股数仍在 `config.json` 的 `monitor.anthropic.shares` 改（这是调参，不是启用）。
 
 ## 2 预览
 
-页面「读取工作台」与命令行用同一套读取与计划（`previewImport` / `planImport`），在配对、原油执行账户、期权账户之外再列两项：
+页面「读取工作台」与命令行用同一套读取与计划（`previewImport` / `planImport`），在原油执行账户、期权账户之外再列两项（配对导入已随 ASTER 配对在 v0.244.0 去掉，见 [pair-removal.md](pair-removal.md)）：
 
 **行情监控**
 
@@ -33,7 +33,7 @@
 - 本服务是否已启用 `asset`；`asset.sqlite` 里已有导入时，上次导入的时刻、来源用户与条数（以服务账户只读打开 `asset.sqlite` 读 `import-info`；读不到时写原因）。
 - 工作台 `ledger.sqlite` 的路径与状态，不能读取时逐项写原因：库不存在；不是普通文件（符号链接等）；文件或目录属主与工作台不符；打不开或不是工作台资产库（缺表）；没有任何用户有账本（没有 `source-ledger` 设置）。
 - 有账本的每个用户（`settings` 里有 `source-ledger` 的 owner，最多列 20 个）：资产条数、快照条数、最近的日快照日期，以及按 `importLedger` 的全部校验跑一遍后能否导入、不能时的原因（凭据字段、格式无效、缺起始快照等，原因只写字段名不带内容）；用户名不符合页面规则（见 §4）的标为不能从页面导入。
-- 读取方式同 ASTER 库：root 在子进程里以工作台数据目录属主的身份、空环境只读打开，正常加锁，只把行以 JSON 传回；校验在助手进程里做。SQLite 读取时可能新建的 `-wal`/`-shm` 归工作台账户。
+- 读取方式与读工作台其他库相同：root 在子进程里以工作台数据目录属主的身份、空环境只读打开，正常加锁，只把行以 JSON 传回；校验在助手进程里做。SQLite 读取时可能新建的 `-wal`/`-shm` 归工作台账户。
 
 ## 3 导入
 
@@ -43,7 +43,7 @@ root 导入助手与命令行导入沿用同一密钥文件边界。导入时只
 
 `/api/import` 在执行面完成会话和写入检查后解析正文，分离部署的控制面按原样转发。设置页的在线更新在执行面完成同类授权后交给控制面处理。[设置页 API](../src/http-settings.ts)
 
-面板新增两个默认不勾选的选项「启用行情监控」「导入资产账本」（多个用户时在用户表里选一个，只有一个可导入的用户时自动选中）。只勾这两项、不选任何配对也可以。只重新导入资产账本时按钮显示「导入所选」，否则仍是「导入所选并重启服务」。
+面板新增两个默认不勾选的选项「启用行情监控」「导入资产账本」（多个用户时在用户表里选一个，只有一个可导入的用户时自动选中）。只勾这两项也可以。只重新导入资产账本时按钮显示「导入所选」，否则仍是「导入所选并重启服务」。
 
 - **行情监控**：`config.json` 没有 `monitor` 时写入 `"monitor": { "anthropic": {} }`（默认股数）；已有时原样保留，不覆盖用户改过的股数，该项显示“已启用，保留现有设置”。（v0.20.0 起写入所有已接入的市场，v0.21.0 起为 `{ "anthropic": {}, "oil": {}, "hynix": {} }`，已有配置缺市场时只补缺的，规则见 [monitor.md](monitor.md) 的 M-2a 实施记录。）
 - **资产账本**：`config.json` 没有 `asset` 时写入 `"asset": {}`；已有时保留。账本按 `src/asset/import.ts` 的规则（只读打开来源库、写入前全部读出并校验、凭据表不读、设置白名单、钱包地址与密钥尾号去掉、一个事务整体替换）写入数据目录的 `asset.sqlite`。已启用 `asset` 时再勾选等于“重新导入最新账本”。
@@ -54,7 +54,7 @@ root 导入助手与命令行导入沿用同一密钥文件边界。导入时只
 **顺序与失败行为**
 
 1. 读工作台、读本服务配置、计划（纯计算）。任何一步失败：什么都不写。
-2. 选了资产账本且计划可导入：先写 `asset.sqlite`。失败（校验不过、库被占用、属主不对、子进程超时 60 秒）：配置与已有 `asset.sqlite` 都不变，整次请求失败（同时选的配对、原油、期权、行情监控也不导入），提示原因，可重试。
+2. 选了资产账本且计划可导入：先写 `asset.sqlite`。失败（校验不过、库被占用、属主不对、子进程超时 60 秒）：配置与已有 `asset.sqlite` 都不变，整次请求失败（同时选的原油、期权、行情监控也不导入），提示原因，可重试。
 3. 配置没有变化（`filesUnchanged`：只是重新导入账本，`asset` 已启用、其余都没选或已存在）：不写配置、不重启服务，结果为完成；页面下次读取就是新账本（服务读 `asset.sqlite` 不需要重启）。
 4. 配置有变化：沿用现有流程——撤销记录 → 写配置与密钥 → 以服务账户 `--check-config` → 重启 → 健康检查；检查或启动失败时逐字节恢复导入前的配置并再次重启。此时第 2 步已写入的账本保留：若导入前没有启用 `asset`，服务不读它，等于没导入；若已启用，服务读到的是最新账本，与单独运行 `src/asset/import.ts` 的效果相同。结果消息写明“资产账本已写入、配置已恢复”，重新勾选导入即可（账本整体替换，重复执行结果相同）。
 5. 助手中途被终止：配置按撤销记录处理（与现在相同）；账本要么整体写入、要么未写入（单个事务）。
@@ -89,7 +89,7 @@ root 导入助手与命令行导入沿用同一密钥文件边界。导入时只
 sudo bash install.sh --import-workbench --monitor --asset [--asset-owner <用户>]
 ```
 
-- 可与 `--pairs`、`--oil`、`--options` 同用；只带 `--monitor` / `--asset` 时不导入配对。
+- 可与 `--oil`、`--options` 同用（`--pairs` 已随配对在 v0.244.0 去掉，导入至少要选一个模块）。
 - `--asset` 不带 `--asset-owner` 时，工作台账本只有一个用户就用它，多个用户时报错并列出用户名；`--asset-owner` 须和 `--asset` 一起用，用户名规则同页面。
 - 导入器新增 `--monitor`、`--asset`、`--asset-owner`、`--data-dir`（安装脚本传入本服务数据目录）。账本先写、再写配置；之后安装脚本照旧检查配置、重启，失败时恢复导入前的配置（账本保留，同 §3 第 4 步）。
 - 旧版本包不支持时安装脚本报“版本 … 不支持 --monitor / --asset”。

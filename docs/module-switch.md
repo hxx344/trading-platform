@@ -20,7 +20,7 @@
 
 不在开关里的：
 
-- **保证金平衡配对**（划转与 ADL）：每个配对在「配对组」页自己启用、停用。
+- **保证金平衡配对**（划转与 ADL）：已在 v0.244.0 随 ASTER 配对整体下线（[pair-removal.md](pair-removal.md)）；`config.json` 里留下的 `pairs` 接受并忽略，不是模块，不进开关。
 - **DEX 价差**（`varLighter`）：启停要安装或卸载独立的 systemd 服务并迁移 `varlighter.sqlite`，只有 `install.sh` 做得了（[dexspread.md](dexspread.md) 11 节）。
 - **MEV 套利**：在自己的页面启用、停止实盘和移除热钱包，命令行是 `--set-mev` / `--unset-mev`（[mev.md](mev.md)）。
 - **Aster 接针**：在自己的页面录入专用账户、启停策略和移除凭据（或由 `config.json` 托管，[aster-wick.md](aster-wick.md)）。
@@ -43,7 +43,7 @@
 
 设置页在「从工作台导入」下面加「模块开关」面板（`web/src/ModuleSwitches.tsx`）：每行是模块名、关闭后的影响、状态（已开启 / 已关闭 / 未配置）和一个按钮。点按钮弹确认框（关闭为危险色，写明影响、配置与密钥保留、服务重启约半分钟且期间划转与 ADL 暂停），确认后一次只提交一个模块。只在服务有导入助手目录时显示（`/api/status` 带 `modules`）。
 
-- 请求：`POST /api/import`，`{ "action": "modules", "modules": { "<键>": true|false } }`。`modules` 只接受上表的键与布尔值，不能与导入内容（配对、账户、`monitor` 等）混用，也不能用于其它 `action`。
+- 请求：`POST /api/import`，`{ "action": "modules", "modules": { "<键>": true|false } }`。`modules` 只接受上表的键与布尔值，不能与导入内容（账户、`monitor` 等）混用，也不能用于其它 `action`。
 - 结果：与导入相同的 `GET /api/import` 轮询（`running` → `restarting` → `done` / `failed`），多一个 `modules` 字段（改后的各模块状态）。服务重启期间的 401 / 断线照导入面板的做法继续等（`web/src/import-request.ts`，两个面板共用）。
 - 请求体、确认文案、影响说明在不依赖 DOM 的 `web/src/module-switch-form.ts`。
 
@@ -59,7 +59,7 @@
 - 拒绝时回 409 `module_busy`，消息列出每条原因；探测本身抛错按「无法确认」处理，同样拒绝。期权一直起不来又要停用时，用第 2 节的备选方式手工编辑。
 - 未配置的模块回 409 `module_absent`，不生成请求文件。
 - 行情监控、资产账本、快讯、Var 标的筛选没有会留下在途资金操作的状态，不拦截；影响写在确认框里。
-- 这是一次性检查：从受理到服务停止之间新发起的操作，由服务正常的停止流程处理（与导入、在线更新引起的重启相同）。重启期间配对的划转与 ADL 暂停，同导入。
+- 这是一次性检查：从受理到服务停止之间新发起的操作，由服务正常的停止流程处理（与导入、在线更新引起的重启相同）。
 - 关闭不会平仓或撤单。持仓留在交易所，要处理就先处理再关，或重新开启后处理。
 
 ## 5 导入助手

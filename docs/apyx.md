@@ -1060,6 +1060,6 @@ Morpho 开仓以实际预算变化计本金，减仓分别记录撤押量与实�
 
 - **CoW 页面**：三个 STRC 急跌输入框已移除，草稿仍带这三个键的现值提交。保存确认文案不再列出 STRC 1 分钟与 5 分钟跌幅。校验错误落在 `APYX_EXEC_ADVANCED_DRAFT_FIELDS` 列出的字段上时（`ApyxConfigDraftError` 携带字段名），「高级参数」自动展开。运行状态里的 `cooldownUntil`、`cooldownReason` 字段保留，恒为 `null`。
 - **循环贷页面**：「高级参数」是否有错由 `flashLoopAdvancedDraftError` 判定：把主区字段替换成当前市场的默认值后再校验，仍然报错就说明错误在高级区，此时展开折叠区并在区内显示错误。Morpho 指标卡原先显示最低可借流动性，现在显示「流动性缓冲 x%」。启动前清单第 2 步的本金条件放宽为金库余额不低于 100 USDC（`FLASH_LOOP_CONFIG_BOUNDS.equityPerTradeUsdc.min`）。
-- **不经过求解器的开仓路径**：自动开仓在外部报价重算规模（`forceExternalRateSizing`）或本地池数据缺失时走 `planFlashLoopSizing`，随后由 `estimateFlashLoopOpenNetEv` 按与求解器相同的口径复核净期望收益（首轮审查 P1-1 的修复）。手动开仓与 `quotePreview` 不复核净期望收益，取消借款利率上限后这两处没有利率方面的拦截；`quotePreview` 仍按配置本金预览，不按金库余额缩量，预览规模可能大于实际开仓。
+- **不经过求解器的开仓路径**：自动开仓在外部报价重算规模（`forceExternalRateSizing`）或本地池数据缺失时走 `planFlashLoopSizing`，随后由 `estimateFlashLoopOpenNetEv` 按与求解器相同的口径复核净期望收益（首轮审查 P1-1 的修复）。本地池数据缺失时这次复核用现货价估算产出，不含大单冲击，询价后不再复核，净期望收益接近 5 美元门槛时结果偏乐观。手动开仓与 `quotePreview` 不复核净期望收益，取消借款利率上限后这两处没有利率方面的拦截；`quotePreview` 仍按配置本金预览，不按金库余额缩量，预览规模可能大于实际开仓。
 - **回滚兼容核对**：用 20,005 个随机配置核对，新版本校验后写出的配置没有一个被 v0.233.0 的校验拒绝。
 - **浏览器用例**：`web/browser/apyx-vault-deploy.test.mjs` 里定位部署面板折叠区的选择器收窄为「高级参数（自定义 Owner」，避免与策略参数区新增的「高级参数」重名。

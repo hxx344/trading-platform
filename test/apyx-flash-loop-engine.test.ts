@@ -579,7 +579,7 @@ test('自动开仓不经求解器定规模时仍按持有期借款利息复核�
     await new Promise(r => setTimeout(r, 10));
     ws.pushBlock(26_572_501);
 
-    await waitFor(() => /净期望收益/.test(engine.stateView().lastError ?? ''));
+    await waitFor(() => /按交易后借款利率/.test(engine.stateView().lastError ?? ''));
     assert.equal(engine.stateView().activePositions.length, 0);
     assert.equal(routeQuotes, 0, '净期望收益不达标时不应再去询价');
   } finally {

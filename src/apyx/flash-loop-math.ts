@@ -1501,11 +1501,6 @@ interface CandidateEval {
   netEvUsd: number;
 }
 
-/**
- * 0ms 本地 Net EV 全局最优 (E*, F*) 仓位与杠杆求解器（S3 + A1）：
- * 在 <1ms 内沿 Curve StableSwap-NG 精确冲击曲线执行三分搜索，求解最大化净期望收益的 (E*, F*)，
- * 联合遵守真实锚 LTV、u_post <= 92% 拐点护栏、maxLeverage、maxDiscountPct 与 Morpho/金库硬顶。
- */
 interface OpenNetEvParams {
   loanUnitNum: number;
   loanTokenPriceUsd: number;
@@ -1628,6 +1623,11 @@ export function estimateFlashLoopOpenNetEv(input: FlashLoopOpenNetEvInput): { ne
   return { netEvUsd, postBorrowApyPct, minNetEvUsd: FLASH_LOOP_MIN_NET_EV_USD };
 }
 
+/**
+ * 0ms 本地 Net EV 全局最优 (E*, F*) 仓位与杠杆求解器（S3 + A1）：
+ * 在 <1ms 内沿 Curve StableSwap-NG 精确冲击曲线执行三分搜索，求解最大化净期望收益的 (E*, F*)，
+ * 联合遵守真实锚 LTV、u_post <= 92% 拐点护栏、maxLeverage、maxDiscountPct 与 Morpho/金库硬顶。
+ */
 export function solveOptimalFlashLoopSize(input: OptimalFlashLoopSizeInput): OptimalFlashLoopSizeResult {
   const marketKey = input.marketKey ?? 'apyusd-usdc';
   const spec = getFlashLoopMarket(marketKey);

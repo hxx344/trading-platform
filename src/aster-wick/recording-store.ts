@@ -6,6 +6,16 @@ import { dirname, join } from 'node:path';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import { ContractError } from '../contracts.ts';
 import {
+  WICK_REC_SEALED_ZSTD_LEVEL,
+  WICK_REC_SEGMENT_ZSTD_LEVEL,
+  decodeWickRecChunk,
+  encodeWickRecChunk,
+  type WickRecBookRow,
+  type WickRecLeg,
+  type WickRecStream,
+  type WickRecTradeRow,
+} from './recording-codec.ts';
+import {
   sanitizeErrorText,
   type UniverseSnapshot,
   type WickConfig,
@@ -27,6 +37,14 @@ export const WICK_RECORDING_MAX_BYTES = 8 * 1024 * 1024 * 1024; // 8 GiB
 export const WICK_RECORDING_MIN_FREE_BYTES = 2 * 1024 * 1024 * 1024; // 2 GiB
 export const WICK_RECORDING_HYSTERESIS = 0.1;
 export const WICK_RECORDING_SEQ_PER_MS = 1_000;
+/** Books and trades are stored as one compressed chunk per window; retention drops whole windows. */
+export const WICK_RECORDING_WINDOW_MS = 300_000;
+
+// Rows reach the writer a few seconds after their receive time, so a window is merged only once it has settled.
+const COMPACT_SETTLE_MS = 10_000;
+const COMPACT_WINDOWS_PER_PASS = 4;
+// Bounds how much compressed data one export request may decode on the caller's thread.
+const EXPORT_CHUNK_BYTES_BUDGET = 1024 * 1024;
 
 const PRUNE_BATCH_LIMIT = 50_000;
 const INCREMENTAL_VACUUM_PAGES = 2_000;
@@ -289,6 +307,25 @@ CREATE TABLE IF NOT EXISTS rec_events (
 );
 CREATE INDEX IF NOT EXISTS idx_rec_events_at ON rec_events(at, id);
 CREATE INDEX IF NOT EXISTS idx_rec_events_sym_kind ON rec_events(symbol, kind, at);
+
+CREATE TABLE IF NOT EXISTS rec_chunks (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  win INTEGER NOT NULL,
+  sealed INTEGER NOT NULL,
+  row_count INTEGER NOT NULL,
+  data BLOB NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_rec_chunks_win ON rec_chunks(win, sealed);
+
+CREATE TABLE IF NOT EXISTS rec_chunk_legs (
+  stream INTEGER NOT NULL,
+  sym_id INTEGER NOT NULL,
+  k_max INTEGER NOT NULL,
+  chunk_id INTEGER NOT NULL,
+  k_min INTEGER NOT NULL,
+  row_count INTEGER NOT NULL,
+  PRIMARY KEY (stream, sym_id, k_max)
+) WITHOUT ROWID;
 `;
 
 export function openWickRecordingStore(dbFile: string): WickRecordingStore {
@@ -385,6 +422,7 @@ export function createWickRecordingWriter(
   // Legs that hit per-ms sequence overflow and must emit a gap before next accepted row
   const overflowBookGap = new Set<string>();
   const overflowTradeGap = new Set<number>();
+  const failedCompactWins = new Set<number>();
 
   const stmts = {
     getSym: db.prepare('SELECT id FROM rec_symbols WHERE symbol = ?'),
@@ -392,14 +430,22 @@ export function createWickRecordingWriter(
     listSyms: db.prepare('SELECT id, symbol FROM rec_symbols'),
     maxBookK: db.prepare('SELECT MAX(k) AS k FROM rec_books WHERE venue = ? AND sym_id = ?'),
     maxTradeK: db.prepare('SELECT MAX(k) AS k FROM rec_agg_trades WHERE sym_id = ?'),
-    insertBook: db.prepare(`
-      INSERT INTO rec_books(venue, sym_id, k, src_ms, bid, ask, bid_qty, ask_qty)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    maxLegK: db.prepare('SELECT MAX(k_max) AS k FROM rec_chunk_legs WHERE stream = ? AND sym_id = ?'),
+    insertChunk: db.prepare('INSERT INTO rec_chunks(win, sealed, row_count, data) VALUES (?, ?, ?, ?)'),
+    insertChunkLeg: db.prepare(`
+      INSERT INTO rec_chunk_legs(stream, sym_id, k_max, chunk_id, k_min, row_count) VALUES (?, ?, ?, ?, ?, ?)
     `),
-    insertTrade: db.prepare(`
-      INSERT INTO rec_agg_trades(sym_id, k, trade_ms, agg_trade_id, price, qty, is_buyer_maker)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
+    deleteChunkLeg: db.prepare('DELETE FROM rec_chunk_legs WHERE stream = ? AND sym_id = ? AND k_max = ?'),
+    deleteChunk: db.prepare('DELETE FROM rec_chunks WHERE id = ?'),
+    expiredChunkRows: db.prepare('SELECT COALESCE(SUM(row_count), 0) AS n FROM rec_chunks WHERE win < ?'),
+    pruneChunks: db.prepare('DELETE FROM rec_chunks WHERE win < ?'),
+    pruneChunkLegs: db.prepare('DELETE FROM rec_chunk_legs WHERE k_max < ?'),
+    compactWins: db.prepare(`
+      SELECT win FROM rec_chunks WHERE win < ?
+      GROUP BY win HAVING COUNT(*) > 1 OR MIN(sealed) = 0
+      ORDER BY win LIMIT ?
     `),
+    winChunks: db.prepare('SELECT id, data FROM rec_chunks WHERE win = ? ORDER BY id'),
     insertSession: db.prepare(`
       INSERT INTO rec_sessions(session_id, started_at, ended_at, start_reason, end_reason, config_revision, config_json)
       VALUES (?, ?, NULL, ?, NULL, ?, ?)
@@ -491,12 +537,21 @@ export function createWickRecordingWriter(
     return row.id;
   }
 
+  // Rows written before chunk storage still live in rec_books / rec_agg_trades, so a leg's tail is the larger of both.
+  function committedTail(stream: WickRecStream, symId: number): number | undefined {
+    const legacy = (stream === 2 ? stmts.maxTradeK.get(symId) : stmts.maxBookK.get(stream, symId)) as { k: number | null } | undefined;
+    const chunk = stmts.maxLegK.get(stream, symId) as { k: number | null } | undefined;
+    const a = typeof legacy?.k === 'number' ? legacy.k : undefined;
+    const b = typeof chunk?.k === 'number' ? chunk.k : undefined;
+    if (a === undefined) return b;
+    return b === undefined ? a : Math.max(a, b);
+  }
+
   function readBookTail(venue: RecordingVenueCode, symId: number, stagedTails: Map<string, number | undefined>): number | undefined {
     const key = `${venue}:${symId}`;
     if (stagedTails.has(key)) return stagedTails.get(key);
     if (bookTails.has(key)) return bookTails.get(key);
-    const row = stmts.maxBookK.get(venue, symId) as { k: number | null } | undefined;
-    const val = typeof row?.k === 'number' ? row.k : undefined;
+    const val = committedTail(venue, symId);
     stagedTails.set(key, val);
     return val;
   }
@@ -504,10 +559,55 @@ export function createWickRecordingWriter(
   function readTradeTail(symId: number, stagedTails: Map<number, number | undefined>): number | undefined {
     if (stagedTails.has(symId)) return stagedTails.get(symId);
     if (tradeTails.has(symId)) return tradeTails.get(symId);
-    const row = stmts.maxTradeK.get(symId) as { k: number | null } | undefined;
-    const val = typeof row?.k === 'number' ? row.k : undefined;
+    const val = committedTail(2, symId);
     stagedTails.set(symId, val);
     return val;
+  }
+
+  function insertChunk(win: number, sealed: boolean, legs: readonly WickRecLeg[]): void {
+    const present = legs.filter(l => l.rows.length > 0);
+    if (present.length === 0) return;
+    const data = encodeWickRecChunk(present, sealed ? WICK_REC_SEALED_ZSTD_LEVEL : WICK_REC_SEGMENT_ZSTD_LEVEL);
+    const rowCount = present.reduce((sum, l) => sum + l.rows.length, 0);
+    const chunkId = Number(stmts.insertChunk.run(win, sealed ? 1 : 0, rowCount, data).lastInsertRowid);
+    for (const leg of present) {
+      stmts.insertChunkLeg.run(leg.stream, leg.symId, leg.rows[leg.rows.length - 1]!.k, chunkId, leg.rows[0]!.k, leg.rows.length);
+    }
+  }
+
+  /** Merge every chunk of a settled window into one sealed chunk compressed at the high level. */
+  function compactWindow(win: number): void {
+    const chunks = stmts.winChunks.all(win) as { id: number; data: Uint8Array }[];
+    const merged = new Map<string, WickRecLeg>();
+    const oldLegs: [number, number, number][] = [];
+    for (const c of chunks) {
+      for (const leg of decodeWickRecChunk(c.data)) {
+        if (leg.rows.length === 0) continue;
+        oldLegs.push([leg.stream, leg.symId, leg.rows[leg.rows.length - 1]!.k]);
+        const key = `${leg.stream}:${leg.symId}`;
+        const into = merged.get(key);
+        if (!into) {
+          merged.set(key, leg);
+          continue;
+        }
+        const target = into.rows as { k: number }[];
+        for (const row of leg.rows) target.push(row);
+      }
+    }
+    for (const leg of merged.values()) {
+      const rows = leg.rows as { k: number }[];
+      if (rows.some((r, i) => i > 0 && r.k <= rows[i - 1]!.k)) rows.sort((a, b) => a.k - b.k);
+    }
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      for (const [stream, symId, kMax] of oldLegs) stmts.deleteChunkLeg.run(stream, symId, kMax);
+      for (const c of chunks) stmts.deleteChunk.run(c.id);
+      insertChunk(win, true, [...merged.values()]);
+      db.exec('COMMIT');
+    } catch (err) {
+      try { db.exec('ROLLBACK'); } catch { /* ignore */ }
+      throw err;
+    }
   }
 
   function applySessionOps(sessions: readonly RecordingSessionOp[]): void {
@@ -567,6 +667,23 @@ export function createWickRecordingWriter(
     let writtenScans = 0;
     let dropped = 0;
 
+    const stagedWindows = new Map<number, Map<string, WickRecLeg>>();
+    const stageRow = (stream: WickRecStream, symId: number, row: WickRecBookRow | WickRecTradeRow): void => {
+      const win = Math.floor(Math.floor(row.k / WICK_RECORDING_SEQ_PER_MS) / WICK_RECORDING_WINDOW_MS);
+      let legs = stagedWindows.get(win);
+      if (!legs) {
+        legs = new Map();
+        stagedWindows.set(win, legs);
+      }
+      const key = `${stream}:${symId}`;
+      let leg = legs.get(key);
+      if (!leg) {
+        leg = { stream, symId, rows: [] } as WickRecLeg;
+        legs.set(key, leg);
+      }
+      (leg.rows as (WickRecBookRow | WickRecTradeRow)[]).push(row);
+    };
+
     db.exec('BEGIN IMMEDIATE');
     try {
       applySessionOps(batch.sessions);
@@ -585,7 +702,7 @@ export function createWickRecordingWriter(
             stagedOverflowBook.add(legKey);
             continue;
           }
-          stmts.insertBook.run(b.venue, symId, gapK, null, null, null, null, null);
+          stageRow(b.venue, symId, { k: gapK, srcMs: null, bid: null, ask: null, bidQty: null, askQty: null });
           tail = gapK;
           stagedBookTails.set(legKey, tail);
           stagedOverflowBook.delete(legKey);
@@ -598,7 +715,7 @@ export function createWickRecordingWriter(
           stagedOverflowBook.add(legKey);
           continue;
         }
-        stmts.insertBook.run(b.venue, symId, nextK, b.srcMs, b.bid, b.ask, b.bidQty, b.askQty);
+        stageRow(b.venue, symId, { k: nextK, srcMs: b.srcMs, bid: b.bid, ask: b.ask, bidQty: b.bidQty, askQty: b.askQty });
         stagedBookTails.set(legKey, nextK);
         if (isExplicitGap) stagedOverflowBook.delete(legKey);
         writtenBooks++;
@@ -617,7 +734,7 @@ export function createWickRecordingWriter(
             stagedOverflowTrade.add(symId);
             continue;
           }
-          stmts.insertTrade.run(symId, gapK, null, null, null, null, null);
+          stageRow(2, symId, { k: gapK, tradeMs: null, aggTradeId: null, price: null, qty: null, isBuyerMaker: null });
           tail = gapK;
           stagedTradeTails.set(symId, tail);
           stagedOverflowTrade.delete(symId);
@@ -630,12 +747,13 @@ export function createWickRecordingWriter(
           stagedOverflowTrade.add(symId);
           continue;
         }
-        const makerFlag = t.isBuyerMaker === null ? null : t.isBuyerMaker ? 1 : 0;
-        stmts.insertTrade.run(symId, nextK, t.tradeMs, t.aggTradeId, t.price, t.qty, makerFlag);
+        stageRow(2, symId, { k: nextK, tradeMs: t.tradeMs, aggTradeId: t.aggTradeId, price: t.price, qty: t.qty, isBuyerMaker: t.isBuyerMaker });
         stagedTradeTails.set(symId, nextK);
         if (isExplicitGap) stagedOverflowTrade.delete(symId);
         writtenTrades++;
       }
+
+      for (const [win, legs] of stagedWindows) insertChunk(win, false, [...legs.values()]);
 
       for (const sc of batch.scans) {
         const snap = sc.snapshot;
@@ -761,15 +879,41 @@ export function createWickRecordingWriter(
         }
         const rs = stmts.pruneSessions.run(cutoffMs);
         pruned += Number(rs.changes ?? 0);
+        const cutoffWin = Math.floor(cutoffMs / WICK_RECORDING_WINDOW_MS);
+        const expiredRows = Number((stmts.expiredChunkRows.get(cutoffWin) as { n: number }).n ?? 0);
+        if (expiredRows > 0) {
+          stmts.pruneChunks.run(cutoffWin);
+          stmts.pruneChunkLegs.run(cutoffWin * WICK_RECORDING_WINDOW_MS * WICK_RECORDING_SEQ_PER_MS);
+          pruned += expiredRows;
+        }
         db.exec('COMMIT');
       } catch (err) {
         try { db.exec('ROLLBACK'); } catch { /* ignore */ }
         throw err;
       }
 
+      let compacted = 0;
+      const settledWin = Math.floor((nowMs - COMPACT_SETTLE_MS) / WICK_RECORDING_WINDOW_MS);
+      const dueWins = (stmts.compactWins.all(settledWin, COMPACT_WINDOWS_PER_PASS + failedCompactWins.size) as { win: number }[])
+        .map(r => r.win)
+        .filter(win => !failedCompactWins.has(win))
+        .slice(0, COMPACT_WINDOWS_PER_PASS);
+      for (const win of dueWins) {
+        try {
+          compactWindow(win);
+          compacted++;
+        } catch (err) {
+          // The window stays readable as separate chunks; skip it for this process so later windows still merge.
+          failedCompactWins.add(win);
+          log?.(`aster-wick 录制分块合并失败（窗口 ${win}）：${sanitizeErrorText(err, 120)}`);
+        }
+      }
+
       if (pruned > 0) {
         bookTails.clear();
         tradeTails.clear();
+      }
+      if (pruned > 0 || compacted > 0) {
         try { db.exec(`PRAGMA incremental_vacuum(${INCREMENTAL_VACUUM_PAGES})`); } catch { /* ignore */ }
       }
       try { db.exec('PRAGMA wal_checkpoint(TRUNCATE)'); } catch {
@@ -830,6 +974,61 @@ function openReadOnlyIfExists(dbFile: string): DatabaseSync | null {
   }
 }
 
+function hasChunkTables(db: DatabaseSync): boolean {
+  return db.prepare("SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = 'rec_chunk_legs'").get() !== undefined;
+}
+
+/**
+ * Rows of one leg with lowerExclusive < k < upperExclusive, ascending. Stops once limit + 1 rows are in hand
+ * or the decode budget is spent; `horizon` is then the last key the returned rows are complete up to.
+ */
+function readChunkRows<Row extends { k: number }>(
+  db: DatabaseSync,
+  stream: WickRecStream,
+  symId: number,
+  lowerExclusive: number,
+  upperExclusive: number,
+  limit: number,
+  bytesBudget: number,
+): { rows: Row[]; horizon: number | null } {
+  const rows: Row[] = [];
+  if (!hasChunkTables(db)) return { rows, horizon: null };
+  const iter = db.prepare(`
+    SELECT l.k_max AS k_max, c.data AS data
+    FROM rec_chunk_legs l JOIN rec_chunks c ON c.id = l.chunk_id
+    WHERE l.stream = ? AND l.sym_id = ? AND l.k_max > ? AND l.k_min < ?
+    ORDER BY l.k_max ASC
+  `).iterate(stream, symId, lowerExclusive, upperExclusive) as IterableIterator<{ k_max: number; data: Uint8Array }>;
+  let bytes = 0;
+  let lastKMax: number | null = null;
+  for (const chunk of iter) {
+    if (rows.length > limit || (bytes > 0 && bytes + chunk.data.length > bytesBudget)) {
+      return { rows, horizon: lastKMax };
+    }
+    bytes += chunk.data.length;
+    for (const leg of decodeWickRecChunk(chunk.data, { stream, symId })) {
+      for (const row of leg.rows as unknown as Row[]) {
+        if (row.k > lowerExclusive && row.k < upperExclusive) rows.push(row);
+      }
+    }
+    lastKMax = chunk.k_max;
+  }
+  return { rows, horizon: null };
+}
+
+function mergeExportPage<Row extends { k: number }>(
+  legacy: readonly Row[],
+  chunked: { rows: Row[]; horizon: number | null },
+  limit: number,
+): { page: Row[]; hasMore: boolean; nextAfter: string | null } {
+  const all = legacy.length === 0 ? chunked.rows : [...legacy, ...chunked.rows].sort((a, b) => a.k - b.k);
+  const hasMore = all.length > limit || chunked.horizon !== null;
+  const page = all.length > limit ? all.slice(0, limit) : all;
+  const last = page[page.length - 1];
+  const cursor = all.length > limit ? last?.k : chunked.horizon ?? last?.k;
+  return { page, hasMore, nextAfter: hasMore && cursor !== undefined ? String(cursor) : null };
+}
+
 export function queryWickRecordingSummary(dbFile: string, hoursRaw: number, nowMs: number = Date.now()): WickRecordingSummary {
   const hours = Math.max(1, Math.min(720, Number.isFinite(hoursRaw) ? Math.round(hoursRaw) : 24));
   const fromAt = Math.max(0, nowMs - hours * 3_600_000);
@@ -864,6 +1063,20 @@ export function queryWickRecordingSummary(dbFile: string, hoursRaw: number, nowM
     // Use indexed per-symbol range counts on rec_books / rec_agg_trades to avoid full table scans
     const countBookStmt = db.prepare('SELECT COUNT(*) AS c, MIN(k) AS min_k, MAX(k) AS max_k FROM rec_books WHERE venue = ? AND sym_id = ? AND k >= ?');
     const countTradeStmt = db.prepare('SELECT COUNT(*) AS c, MIN(k) AS min_k, MAX(k) AS max_k FROM rec_agg_trades WHERE sym_id = ? AND k >= ?');
+    const countLegStmt = hasChunkTables(db)
+      ? db.prepare('SELECT COALESCE(SUM(row_count), 0) AS c, MIN(k_min) AS min_k, MAX(k_max) AS max_k FROM rec_chunk_legs WHERE stream = ? AND sym_id = ? AND k_max >= ?')
+      : null;
+    // A chunk straddling the range start counts whole, so its earliest key is clamped to the range.
+    const chunkCount = (stream: WickRecStream, symId: number): number => {
+      if (!countLegStmt) return 0;
+      const r = countLegStmt.get(stream, symId, fromK) as { c: number; min_k: number | null; max_k: number | null };
+      const cnt = Number(r.c ?? 0);
+      if (cnt > 0) {
+        trackK(typeof r.min_k === 'number' ? Math.max(r.min_k, fromK) : null);
+        trackK(r.max_k);
+      }
+      return cnt;
+    };
     let books = 0;
     let trades = 0;
     let minMs: number | null = null;
@@ -886,6 +1099,11 @@ export function queryWickRecordingSummary(dbFile: string, hoursRaw: number, nowM
           trackK(rb.min_k);
           trackK(rb.max_k);
         }
+        const chunkBooks = chunkCount(venue, s.id);
+        if (chunkBooks > 0) {
+          books += chunkBooks;
+          symHasData = true;
+        }
       }
       const rt = countTradeStmt.get(s.id, fromK) as { c: number; min_k: number | null; max_k: number | null };
       const tcnt = Number(rt.c ?? 0);
@@ -894,6 +1112,11 @@ export function queryWickRecordingSummary(dbFile: string, hoursRaw: number, nowM
         symHasData = true;
         trackK(rt.min_k);
         trackK(rt.max_k);
+      }
+      const chunkTrades = chunkCount(2, s.id);
+      if (chunkTrades > 0) {
+        trades += chunkTrades;
+        symHasData = true;
       }
       if (symHasData) activeSyms++;
     }
@@ -1070,7 +1293,11 @@ export function parseWickRecordingExportQuery(searchParams: URLSearchParams): Wi
   return { table: rawTable, symbol: rawSym, venue, kind: rawKind, from, to, after, limit };
 }
 
-export function queryWickRecordingExport(dbFile: string, query: WickRecordingExportQuery): WickRecordingExportResult {
+export function queryWickRecordingExport(
+  dbFile: string,
+  query: WickRecordingExportQuery,
+  chunkBytesBudget: number = EXPORT_CHUNK_BYTES_BUDGET,
+): WickRecordingExportResult {
   const maxLimit = query.table === 'scans' ? EXPORT_SCANS_MAX_LIMIT : EXPORT_MAX_LIMIT;
   const limit = Math.max(1, Math.min(maxLimit, query.limit ?? Math.min(EXPORT_DEFAULT_LIMIT, maxLimit)));
   const fromBound = query.from !== null && query.from !== undefined ? Math.max(0, Math.min(EXPORT_MAX_TS_MS, Math.floor(query.from))) : null;
@@ -1210,70 +1437,69 @@ export function queryWickRecordingExport(dbFile: string, query: WickRecordingExp
     const symRow = db.prepare('SELECT id FROM rec_symbols WHERE symbol = ?').get(query.symbol!) as { id: number } | undefined;
     if (!symRow) return { table: query.table, items: [], nextAfter: null, hasMore: false };
 
+    const lowerExclusive = Math.max(
+      afterNum ?? -1,
+      fromBound !== null ? fromBound * WICK_RECORDING_SEQ_PER_MS - 1 : -1,
+    );
+    const upperExclusive = toBound !== null ? (toBound + 1) * WICK_RECORDING_SEQ_PER_MS : Number.MAX_SAFE_INTEGER;
+
     if (query.table === 'books') {
       const venueCode: RecordingVenueCode = query.venue === 'aster' ? 1 : 0;
-      const clauses = ['venue = ?', 'sym_id = ?'];
-      const params: number[] = [venueCode, symRow.id];
-      if (afterNum !== null) { clauses.push('k > ?'); params.push(afterNum); }
-      if (fromBound !== null) { clauses.push('k >= ?'); params.push(fromBound * WICK_RECORDING_SEQ_PER_MS); }
-      if (toBound !== null) { clauses.push('k < ?'); params.push((toBound + 1) * WICK_RECORDING_SEQ_PER_MS); }
-      const rows = db.prepare(`
-        SELECT k, src_ms, bid, ask, bid_qty, ask_qty
+      const chunked = readChunkRows<WickRecBookRow>(db, venueCode, symRow.id, lowerExclusive, upperExclusive, limit, chunkBytesBudget);
+      const legacy = (db.prepare(`
+        SELECT k, src_ms AS srcMs, bid, ask, bid_qty AS bidQty, ask_qty AS askQty
         FROM rec_books
-        WHERE ${clauses.join(' AND ')}
+        WHERE venue = ? AND sym_id = ? AND k > ? AND k < ? AND k <= ?
         ORDER BY k ASC
         LIMIT ?
-      `).all(...params, limit + 1) as {
-        k: number; src_ms: number | null; bid: string | null; ask: string | null; bid_qty: string | null; ask_qty: string | null;
-      }[];
-      const hasMore = rows.length > limit;
-      const page = hasMore ? rows.slice(0, limit) : rows;
+      `).all(venueCode, symRow.id, lowerExclusive, upperExclusive, chunked.horizon ?? Number.MAX_SAFE_INTEGER, limit + 1) as unknown as WickRecBookRow[]);
+      const { page, hasMore, nextAfter } = mergeExportPage(legacy, chunked, limit);
       const items = page.map(r => ({
         venue: query.venue,
         symbol: query.symbol,
         k: r.k,
         recvMs: Math.floor(r.k / WICK_RECORDING_SEQ_PER_MS),
-        srcMs: r.src_ms,
+        srcMs: r.srcMs,
         bid: r.bid,
         ask: r.ask,
-        bidQty: r.bid_qty,
-        askQty: r.ask_qty,
+        bidQty: r.bidQty,
+        askQty: r.askQty,
         gap: r.bid === null && r.ask === null,
       }));
-      const last = page[page.length - 1];
-      return { table: 'books', items, nextAfter: hasMore && last ? String(last.k) : null, hasMore };
+      return { table: 'books', items, nextAfter, hasMore };
     }
 
     // trades
-    const clauses = ['sym_id = ?'];
-    const params: number[] = [symRow.id];
-    if (afterNum !== null) { clauses.push('k > ?'); params.push(afterNum); }
-    if (fromBound !== null) { clauses.push('k >= ?'); params.push(fromBound * WICK_RECORDING_SEQ_PER_MS); }
-    if (toBound !== null) { clauses.push('k < ?'); params.push((toBound + 1) * WICK_RECORDING_SEQ_PER_MS); }
-    const rows = db.prepare(`
-      SELECT k, trade_ms, agg_trade_id, price, qty, is_buyer_maker
+    const chunked = readChunkRows<WickRecTradeRow>(db, 2, symRow.id, lowerExclusive, upperExclusive, limit, chunkBytesBudget);
+    const legacy = (db.prepare(`
+      SELECT k, trade_ms AS tradeMs, agg_trade_id AS aggTradeId, price, qty, is_buyer_maker AS maker
       FROM rec_agg_trades
-      WHERE ${clauses.join(' AND ')}
+      WHERE sym_id = ? AND k > ? AND k < ? AND k <= ?
       ORDER BY k ASC
       LIMIT ?
-    `).all(...params, limit + 1) as {
-      k: number; trade_ms: number | null; agg_trade_id: number | null; price: string | null; qty: string | null; is_buyer_maker: number | null;
-    }[];
-    const hasMore = rows.length > limit;
-    const page = hasMore ? rows.slice(0, limit) : rows;
+    `).all(symRow.id, lowerExclusive, upperExclusive, chunked.horizon ?? Number.MAX_SAFE_INTEGER, limit + 1) as {
+      k: number; tradeMs: number | null; aggTradeId: number | null; price: string | null; qty: string | null; maker: number | null;
+    }[]).map((r): WickRecTradeRow => ({
+      k: r.k,
+      tradeMs: r.tradeMs,
+      aggTradeId: r.aggTradeId,
+      price: r.price,
+      qty: r.qty,
+      isBuyerMaker: r.maker === null ? null : r.maker === 1,
+    }));
+    const { page, hasMore, nextAfter } = mergeExportPage(legacy, chunked, limit);
     const items = page.map(r => ({
       symbol: query.symbol,
       k: r.k,
       recvMs: Math.floor(r.k / WICK_RECORDING_SEQ_PER_MS),
-      tradeMs: r.trade_ms,
-      aggTradeId: r.agg_trade_id,
+      tradeMs: r.tradeMs,
+      aggTradeId: r.aggTradeId,
       price: r.price,
       qty: r.qty,
-      isBuyerMaker: r.is_buyer_maker === null ? null : r.is_buyer_maker === 1,
+      isBuyerMaker: r.isBuyerMaker,
       gap: r.price === null && r.qty === null,
     }));
-    const last = page[page.length - 1];
-    return { table: 'trades', items, nextAfter: hasMore && last ? String(last.k) : null, hasMore };
+    return { table: 'trades', items, nextAfter, hasMore };
   } finally {
     db.close();
   }

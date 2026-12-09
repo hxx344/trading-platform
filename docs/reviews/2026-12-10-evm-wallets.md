@@ -1,8 +1,8 @@
 # EVM 钱包地址资产扫描审查记录
 
 - 日期：2026-12-10
-- 功能基线：`5fe02d544ba170cee044c1fe5c3ca9236f60bb78`（`feat(asset): 增加 EVM 地址资产扫描`；由 `1c78d6de` 变基到 v0.245.0 主线，功能代码与测试文件逐路径比较无差异）
-- 范围：`origin/main..5fe02d54` 的资产账本、Zerion 读取、连接页面、测试与文档；本文件及回滚版本更新为后续纯文档提交
+- 功能基线：`4764122c4313ad254c52bbb09d5614f86ee6deb0`（`feat(asset): 增加 EVM 地址资产扫描`，已变基到 v0.246.0 主线）；CI 测试修复：`7f624f5cbc94143cc2f5d3a29f8bc3de4fefb92e`
+- 范围：v0.246.0 主线到 `7f624f5c` 的资产账本、Zerion 读取、连接页面、测试与文档；本文件及回滚版本更新为后续纯文档提交
 - 等级：R3（Zerion API Key 加密存放、新增外部读取、资产账本与快照写入）
 - 审查方式：作者自审；独立 R3 首轮审查；修复后新审查者增量复审；按 `security-review` diff 流程进行独立安全审查
 - 回滚版本：v0.246.0。配置与库结构不变；旧版忽略新增设置和连接行，EVM 汇总行按普通资产保留最后估值
@@ -36,9 +36,10 @@ P0、P1、P2、P3 均为 0，达到 R3 合并门槛。增量复审确认首轮�
 - 最终定向测试：168 项中 166 通过、1 项仅 Linux 跳过；唯一失败为未改动的 Windows `symlink` 权限用例（`EPERM`），不是本功能断言失败。
 - `node --test web/browser/asset.test.mjs`：7/7 通过，其中 EVM 1280×800、390×844 两例覆盖 Key 保存与拒绝、地址添加/改名/删除、删除 Key 保留旧值、借款负值、无价代币、无横向溢出、无页面异常/CSP 违规及秘密不回显。
 - `git diff --check`：通过。
+- 候选 CI：首轮 [48352689325](https://github.com/hxx344/trading-platform/actions/runs/48352689325) 发现窄屏测试标题定位与生产装配白名单两处测试问题，由 `7f624f5c` 修复；最终 [48363933170](https://github.com/hxx344/trading-platform/actions/runs/48363933170) 为 `success`，完整测试、两组浏览器、安装、巡检及九组真实 systemd（Ubuntu 24 / X64 / systemd 255.4-1ubuntu8.19）全部通过。
 
 ## 未运行与待实测
 
 - 未访问真实 Zerion：免费档日配额、`no_filter` 的 25% 高级请求上限、`GET /v1/chains/` 对无效 Key 的响应及真实估值抽样，需用户配置真实 API Key 后按 `docs/live-results.md` 回填。
-- 本机未跑完整 `pnpm test`：Windows 既有目录 `fsync`、符号链接权限和路径语义会产生环境失败；Linux 完整测试由发布流程 CI 执行。
-- 未做服务器部署、真实 systemd 或生产账户验证；本流程只发布安装包，服务器由用户自行更新。
+- 本机未跑完整 `pnpm test`：Windows 既有目录 `fsync`、符号链接权限和路径语义会产生环境失败；Linux 完整测试已由上述候选 CI 执行并通过。
+- 未做服务器部署或生产账户验证；真实 systemd 已在 CI 的一次性 Ubuntu runner 通过。本流程只发布安装包，服务器由用户自行更新。

@@ -425,9 +425,10 @@ test('管理器：工作线程崩溃后主线程按镜像、账本与交易所�
     await waitFor(() => setupStage(manager).stage === 'error', '阶段置为 error');
     assert.deepEqual([...new Set(cancels)].sort(), ['AAAUSDT', 'BBBUSDT', 'CCCUSDT']);
     assert.equal(cancels.filter(symbol => symbol === 'AAAUSDT').length, 2, '失败的整币撤单有界重试');
+    assert.equal(cancels.filter(symbol => symbol === 'CCCUSDT').length, 2, '复核仍有挂单的标的补撤一次');
     const fault = alerts.filter(alert => alert.category === 'aster-wick-fault');
     assert.equal(fault.length, 1);
-    assert.match(fault[0]!.text, /加急.*工作线程异常退出.*memory limit.*3 个标的.*复核仍有挂单：CCCUSDT/);
+    assert.match(fault[0]!.text, /加急.*工作线程异常退出.*memory limit.*3 个标的.*复核仍有挂单：CCCUSDT.*已补撤 CCCUSDT/);
     assert.match(setupStage(manager).error ?? '', /工作线程异常退出/);
     assert.throws(() => manager.views.universe(), (error: unknown) => error instanceof ContractError && error.status === 503);
     assert.ok(manager.busy().some(reason => reason.includes('未终结实盘挂单')), '账本仍有未终结挂单时模块开关拒绝关闭');
@@ -645,4 +646,83 @@ test('管理器：崩溃撤单进行中移除凭据，等撤单结束才删凭�
     await running;
     cleanDir(dir);
   }
+});
+
+test('管理器：主线程较长的冷却在工作线程上报较短冷却后仍会转发', async () => {
+  const dir = tempDir();
+  let built = null as FakeEngineHandle | null;
+  const bridge = inThread(fakeBuild({}, handle => { built = handle; }));
+  const { manager, client } = openManager(dir, bridge.spawn, stubAster(() => [], []));
+  const { ctx, stop } = runContext();
+  const running = manager.loop(ctx);
+  try {
+    await waitFor(() => setupStage(manager).stage === 'ready', '工作线程就绪');
+    await sleep(1_100); // just after a forwarding check
+    client.requestBudget.cooldown(30_000, 'HTTP 418');
+    built!.hooks!.cooldown(Date.now() + 5_000, 'HTTP 429');
+    await waitFor(() => built!.cooldowns.some(item => item.reason === 'HTTP 418'), '主线程较长冷却转发到工作线程', 3_000);
+    assert.equal(built!.cooldowns.find(item => item.reason === 'HTTP 418')!.until, client.requestBudget.state().coolingUntil);
+  } finally {
+    stop();
+    await manager.drain();
+    await running;
+    cleanDir(dir);
+  }
+});
+
+test('管理器：崩溃撤单超过总时限后首次撤单照发、重试截断', async () => {
+  const dir = tempDir();
+  const bridge = inThread(fakeBuild({ mode: 'live', quoteSymbols: ['AAAUSDT', 'BBBUSDT'] }));
+  const cancels: string[] = [];
+  const aster = stubAster(() => [], cancels, new Set(['AAAUSDT']));
+  const { manager, alerts } = openManager(dir, bridge.spawn, aster, { crashCancelDeadlineMs: 1 });
+  const { ctx, stop } = runContext();
+  const running = manager.loop(ctx);
+  try {
+    await waitFor(() => setupStage(manager).stage === 'ready', '工作线程就绪');
+    await sleep(5);
+    bridge.spawned[0]!.crash();
+    await waitFor(() => setupStage(manager).stage === 'error', '阶段置为 error');
+    assert.deepEqual([...cancels].sort(), ['AAAUSDT', 'BBBUSDT'], '每个标的首次撤单都发出，失败的不再重试');
+    assert.match(alerts.find(alert => alert.category === 'aster-wick-fault')?.text ?? '', /AAAUSDT 撤单失败或未发出/);
+  } finally {
+    stop();
+    await manager.drain();
+    await running;
+    cleanDir(dir);
+  }
+});
+
+test('管理器：服务停止时退出等待与崩溃撤单按停止时刻截止，截止后不再发请求', async () => {
+  const dir = tempDir();
+  let built = null as FakeEngineHandle | null;
+  const symbols = ['S1USDT', 'S2USDT', 'S3USDT', 'S4USDT', 'S5USDT', 'S6USDT'];
+  const bridge = inThread(fakeBuild({ mode: 'live', quoteSymbols: symbols, hangDrain: true }, handle => { built = handle; }));
+  const sent: string[] = [];
+  const aster = {
+    async allOpenOrdersDetailed() { return []; },
+    cancelAllOpenOrders(_account: string, symbol: string, opts: { signal: AbortSignal }) {
+      sent.push(symbol);
+      return new Promise<void>((_resolve, reject) => {
+        opts.signal.addEventListener('abort', () => reject(new Error('超时')), { once: true });
+      });
+    },
+  } as unknown as EngineAsterApi;
+  const { manager, alerts } = openManager(dir, bridge.spawn, aster, { shutdownWorkerExitWaitMs: 50, shutdownTotalMs: 300 });
+  const { ctx, stop } = runContext();
+  const running = manager.loop(ctx);
+  const startedAt = Date.now();
+  try {
+    await waitFor(() => setupStage(manager).stage === 'ready', '工作线程就绪');
+  } finally {
+    stop();
+    const stopAt = Date.now();
+    await manager.drain();
+    await running;
+    built!.releaseDrain();
+    cleanDir(dir);
+    assert.ok(Date.now() - stopAt < 1_500, `停服在时限内结束（${Date.now() - stopAt} ms，自开始 ${Date.now() - startedAt} ms）`);
+  }
+  assert.equal(sent.length, 4, '截止前只有第一批（并发 4）发出，其余不再发送');
+  assert.match(alerts.find(alert => alert.category === 'aster-wick-fault')?.text ?? '', /撤单失败或未发出.*服务停止时限已到，未复核挂单/);
 });

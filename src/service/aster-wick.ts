@@ -72,12 +72,15 @@ const CRASH_CANCEL_RETRY_DELAYS_MS = [1_000, 3_000] as const;
 const CRASH_CANCEL_DEADLINE_MS = 45_000;
 const CRASH_CALL_TIMEOUT_MS = 8_000;
 /**
- * During a service stop both waits must end well inside systemd's TimeoutStopSec=30 (deploy/trading-platform.service),
- * or the crash cleanup is cut off by SIGKILL: at most 10 s for the worker to drain, then 10 s for the whole cleanup.
+ * During a service stop both waits end at fixed times after the stop began, well inside systemd's TimeoutStopSec=30
+ * (deploy/trading-platform.service), or the crash cleanup and the final alert are cut off by SIGKILL: the worker gets
+ * until 10 s after the stop to drain, and the whole cleanup (listing, cancels, re-check) ends 20 s after it, including
+ * a cleanup or a wait that was already running when the stop came. Nothing is sent after that.
  */
 const SHUTDOWN_WORKER_EXIT_WAIT_MS = 10_000;
-const SHUTDOWN_CRASH_CANCEL_DEADLINE_MS = 10_000;
+const SHUTDOWN_TOTAL_MS = 20_000;
 const CRASH_CALL_MIN_MS = 500;
+const EXIT_POLL_MS = 250;
 
 export interface AsterWickOptions {
   fetchImpl?: (url: string, init: RequestInit) => Promise<Response>;
@@ -97,13 +100,16 @@ export interface AsterWickOptions {
   /** Spawns the engine worker; a test supplying one forces the worker path for dedicated identities. */
   spawnEngineWorker?: SpawnWickWorker;
   /**
-   * How long a stopping worker may take to drain and exit before it is terminated and handled as a crash
-   * (default 30 s, 10 s while the service stops).
+   * How long a stopping worker may take to drain and exit before it is terminated and handled as a crash (default 30 s;
+   * while the service stops, never past `shutdownWorkerExitWaitMs` after the stop began).
    */
   workerExitWaitMs?: number;
-  /** Bounds of the crash cleanup (docs/aster-wick.md 18.5); tests shorten them. Default deadline 45 s, 10 s while the service stops. */
+  /** Bounds of the crash cleanup (docs/aster-wick.md 18.5); tests shorten them. Default deadline 45 s. */
   crashCancelRetryDelaysMs?: readonly number[];
   crashCancelDeadlineMs?: number;
+  /** Service-stop bounds, measured from the stop (defaults 10 s and 20 s); tests shorten them. */
+  shutdownWorkerExitWaitMs?: number;
+  shutdownTotalMs?: number;
 }
 
 export interface AsterWickHooks {
@@ -225,6 +231,13 @@ export function openAsterWick(
   let pendingUsesOil = false;
   let nextGenAllowAutoResume = true;
   let shut = false;
+  /** When the service stop began; the shutdown bounds count from here. */
+  let stopAt: number | null = null;
+  const markStopping = (): void => {
+    shut = true;
+    if (stopAt === null) stopAt = Date.now();
+  };
+  const shutdownBy = (ms: number): number => (stopAt === null ? Infinity : stopAt + ms);
   let mutating = false;
   let wakeLoop: (() => void) | null = null;
   let drainPromise: Promise<void> | null = null;
@@ -913,8 +926,12 @@ export function openAsterWick(
           if (typeof mainBudget?.cooldown !== 'function') return;
           const left = until - Date.now();
           if (left <= 0) return;
-          mainBudget.cooldown(left, `Aster 接针工作线程限流：${reason}`);
-          cooldownSeen = Math.max(cooldownSeen, mainBudget.state?.().coolingUntil ?? until);
+          const tag = `Aster 接针工作线程限流：${reason}`;
+          mainBudget.cooldown(left, tag);
+          // Mark as known on the worker only what came from it: a longer main-thread cooldown not yet forwarded still
+          // goes out on the next check.
+          const after = mainBudget.state?.();
+          cooldownSeen = Math.max(cooldownSeen, after && after.reason === tag && after.coolingUntil !== null ? after.coolingUntil : until);
         },
       });
       const forwardCooldown = (): void => {
@@ -960,7 +977,17 @@ export function openAsterWick(
       if (genAbort === abort) genAbort = null;
       if (thread) {
         thread.stop();
-        const exit = await thread.waitExit(options.workerExitWaitMs ?? (shut ? SHUTDOWN_WORKER_EXIT_WAIT_MS : WORKER_EXIT_WAIT_MS));
+        // Re-read on every poll: a service stop that begins during a page stop or rebind shortens the wait.
+        const waitFrom = Date.now();
+        const exitBy = () => Math.min(
+          waitFrom + (options.workerExitWaitMs ?? WORKER_EXIT_WAIT_MS),
+          shutdownBy(options.shutdownWorkerExitWaitMs ?? SHUTDOWN_WORKER_EXIT_WAIT_MS),
+        );
+        while (!thread.hasExited && Date.now() < exitBy()) {
+          const step = Math.max(1, Math.min(EXIT_POLL_MS, exitBy() - Date.now()));
+          await Promise.race([thread.exited, new Promise(resolve => setTimeout(resolve, step))]);
+        }
+        const exit = await thread.waitExit(0);
         if (threadHandle === thread) threadHandle = null;
         if (currentThread === thread) currentThread = null;
         if (!exit.controlled) {
@@ -1013,9 +1040,16 @@ export function openAsterWick(
   /** Cancels all open orders of the dedicated account symbol by symbol, bounded in attempts and total time (L206). */
   async function cancelAccountOrders(id: ResolvedIdentity, known: readonly string[]): Promise<string> {
     const user = id.aster.user;
-    // One deadline covers listing, cancelling and the re-check, so a service stop ends inside systemd's stop timeout.
-    const deadline = Date.now() + (options.crashCancelDeadlineMs ?? (shut ? SHUTDOWN_CRASH_CANCEL_DEADLINE_MS : CRASH_CANCEL_DEADLINE_MS));
-    const callTimeout = () => Math.max(CRASH_CALL_MIN_MS, Math.min(CRASH_CALL_TIMEOUT_MS, deadline - Date.now()));
+    // One deadline covers listing, cancelling and the re-check. A service stop (now or later) cuts it to a fixed time
+    // after the stop; past that nothing more is sent, so the stop ends inside systemd's stop timeout.
+    const startedAt = Date.now();
+    const stopBy = () => shutdownBy(options.shutdownTotalMs ?? SHUTDOWN_TOTAL_MS);
+    const deadline = () => Math.min(startedAt + (options.crashCancelDeadlineMs ?? CRASH_CANCEL_DEADLINE_MS), stopBy());
+    const pastStop = () => Date.now() >= stopBy();
+    const callTimeout = () => {
+      const left = Math.min(CRASH_CALL_TIMEOUT_MS, deadline() - Date.now());
+      return stopAt === null ? Math.max(CRASH_CALL_MIN_MS, left) : Math.max(1, Math.min(left, stopBy() - Date.now()));
+    };
     const symbols = new Set(known.map(symbol => symbol.toUpperCase()));
     try {
       const reader = openWickLedgerReader(dir);
@@ -1043,6 +1077,7 @@ export function openAsterWick(
     };
     let venueListed = true;
     try {
+      if (pastStop()) throw new Error('服务停止时限已到');
       for (const symbol of await openSymbols()) symbols.add(symbol);
     } catch (cause) {
       venueListed = false;
@@ -1053,27 +1088,32 @@ export function openAsterWick(
     if (bumped) source.asterClient.setSignerConcurrency(id.aster.signer, ASTER_WICK_SIGNER_CONCURRENCY);
     const delays = options.crashCancelRetryDelaysMs ?? CRASH_CANCEL_RETRY_DELAYS_MS;
     const failed: string[] = [];
+    const cancelOnce = async (symbol: string, label: string): Promise<boolean> => {
+      try {
+        if (!api.cancelAllOpenOrders) throw new Error('连接器不支持整币撤单');
+        await api.cancelAllOpenOrders(user, symbol, { signal: AbortSignal.timeout(callTimeout()), beforeSend: () => undefined });
+        return true;
+      } catch (cause) {
+        hooks.log(`aster-wick: 崩溃后${label} ${symbol} 挂单失败：${sanitizeErrorText(cause, 140)}`);
+        return false;
+      }
+    };
     const cancelSymbol = async (symbol: string): Promise<boolean> => {
       for (let attempt = 0; attempt <= delays.length; attempt++) {
         if (attempt > 0) {
-          const wait = Math.min(delays[attempt - 1]!, deadline - Date.now());
+          const wait = Math.min(delays[attempt - 1]!, deadline() - Date.now());
           if (wait > 0) await new Promise(resolve => setTimeout(resolve, wait));
         }
-        // The first attempt always goes out, even past the deadline; only retries are cut off.
-        if (attempt > 0 && deadline - Date.now() <= 0) return false;
-        try {
-          if (!api.cancelAllOpenOrders) throw new Error('连接器不支持整币撤单');
-          await api.cancelAllOpenOrders(user, symbol, {
-            signal: AbortSignal.timeout(callTimeout()),
-            beforeSend: () => undefined,
-          });
-          return true;
-        } catch (cause) {
-          hooks.log(`aster-wick: 崩溃后撤销 ${symbol} 挂单失败（第 ${attempt + 1} 次）：${sanitizeErrorText(cause, 140)}`);
-        }
+        // Outside a service stop the first attempt always goes out, even past the deadline; retries are cut off.
+        if (pastStop() || (attempt > 0 && deadline() - Date.now() <= 0)) return false;
+        if (await cancelOnce(symbol, `撤销（第 ${attempt + 1} 次）`)) return true;
       }
       return false;
     };
+    let remaining: string[] | null = null;
+    let recheck = '复核挂单读取失败';
+    const recancelled: string[] = [];
+    const recancelFailed: string[] = [];
     try {
       const queue = [...symbols];
       await Promise.all(Array.from({ length: Math.min(ASTER_WICK_SIGNER_CONCURRENCY, queue.length) }, async () => {
@@ -1081,34 +1121,31 @@ export function openAsterWick(
           if (!(await cancelSymbol(symbol))) failed.push(symbol);
         }
       }));
+      if (pastStop()) {
+        recheck = '服务停止时限已到，未复核挂单';
+      } else {
+        try { remaining = await openSymbols(); } catch { remaining = null; }
+        // Orders the re-check still lists (placed while the first round ran, or a cancel that did not take): one more
+        // cancel each while the deadline lasts, still at the raised signer concurrency.
+        if (remaining?.length && deadline() - Date.now() > 0) {
+          await Promise.all(remaining.map(async symbol => {
+            if (pastStop()) { recancelFailed.push(symbol); return; }
+            (await cancelOnce(symbol, '复核补撤') ? recancelled : recancelFailed).push(symbol);
+          }));
+        }
+      }
     } finally {
       if (bumped) {
         if (typeof source.asterClient.resetSignerConcurrency === 'function') source.asterClient.resetSignerConcurrency(id.aster.signer);
         else source.asterClient.setSignerConcurrency(id.aster.signer, 1);
       }
     }
-
-    let remaining: string[] | null;
-    try { remaining = await openSymbols(); } catch { remaining = null; }
-    // Orders the re-check still lists (placed while the first round ran, or a cancel that did not take): one more
-    // cancel each while the deadline lasts.
-    const recancelled: string[] = [];
-    if (remaining?.length && deadline - Date.now() > 0 && api.cancelAllOpenOrders) {
-      const cancelAll = api.cancelAllOpenOrders.bind(api);
-      await Promise.all(remaining.map(async symbol => {
-        try {
-          await cancelAll(user, symbol, { signal: AbortSignal.timeout(callTimeout()), beforeSend: () => undefined });
-          recancelled.push(symbol);
-        } catch (cause) {
-          hooks.log(`aster-wick: 崩溃后复核补撤 ${symbol} 挂单失败：${sanitizeErrorText(cause, 140)}`);
-        }
-      }));
-    }
-    const parts = [symbols.size ? `已对 ${symbols.size} 个标的发出整币撤单` : '未发现需要撤销的挂单'];
+    const parts = [symbols.size ? `已撤销 ${symbols.size - failed.length}/${symbols.size} 个标的的挂单` : '未发现需要撤销的挂单'];
     if (!venueListed) parts.push('撤单前未能读取 Aster 挂单列表（按镜像与本地账本）');
-    if (failed.length) parts.push(`${failed.join('、')} 撤单失败`);
-    parts.push(remaining === null ? '复核挂单读取失败' : remaining.length ? `复核仍有挂单：${remaining.join('、')}` : '复核无剩余挂单');
-    if (remaining?.length) parts.push(recancelled.length ? `已补撤 ${recancelled.sort().join('、')}，请到交易所确认` : '未能补撤');
+    if (failed.length) parts.push(`${failed.sort().join('、')} 撤单失败或未发出`);
+    parts.push(remaining === null ? recheck : remaining.length ? `复核仍有挂单：${remaining.join('、')}` : '复核无剩余挂单');
+    if (recancelled.length) parts.push(`已补撤 ${recancelled.sort().join('、')}，请到交易所确认`);
+    if (recancelFailed.length) parts.push(`${recancelFailed.sort().join('、')} 补撤失败`);
     return parts.join('，');
   }
 
@@ -1136,7 +1173,7 @@ export function openAsterWick(
         }
       }
     } finally {
-      shut = true;
+      markStopping();
       genAbort?.abort();
       if (pendingLock) {
         try { pendingLock.release(); } catch { /* ignore */ }
@@ -1146,7 +1183,7 @@ export function openAsterWick(
   }
 
   function beginStop(): void {
-    shut = true;
+    markStopping();
     genAbort?.abort();
     engine?.beginStop();
     currentThread?.stop();

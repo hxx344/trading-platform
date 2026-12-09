@@ -1,7 +1,7 @@
 // aster-wick engine worker thread (docs/aster-wick.md section 18): runs one engine generation for a dedicated Binance
 // identity on its own event loop: its own AsterClient on its own request budget, the Aster user stream, the
 // Binance hedge connector, both public feeds, and the only write connection to aster-wick.sqlite.
-// Spawned by src/service/aster-wick-thread.ts with `env: {}` and `execArgv: []` (L207/L211).
+// Spawned by src/service/aster-wick-thread.ts with only the proxy variables in `env` and `execArgv: []` (L207/L211).
 import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { isMainThread, parentPort, workerData } from 'node:worker_threads';
 import { AsterClient, RequestBudget } from '../aster/client.ts';

@@ -425,3 +425,4 @@ WAL 模式、`schema_version = 1`，不改动 `executor-live.sqlite`：
   - 当新帧买一价 `b` 与卖一价 `a` 均未变化（仅买一/卖一挂单量 `B`/`A` 变化）时计入 `priceUnchangedTicks`，直接复用既有 `mid` 与 `spreadBps` 刷新盘口新鲜度、以 O(1) 原地延长 50ms OHLC 动量桶尾部时间戳并回调 `onQtyHeartbeat`（影子录制照常采样），**跳过**十进制中价/点差重算、动量窗口遍历以及 `quoter.handleBookTick` 6 槽位撤单扫描；`getMomentum` 按 250ms 惰性刷新窗口衰减，确保横盘量变后突发 1s 急拉仍能毫秒级触发动量撤单，且 `BTCUSDT` 60s 暴跌熔断在横盘满 60 秒后准时解除。
 - **延迟分拆观测与回滚**：
   - `BinanceFeedHealth` 新增 `targetConnections`、`transport`（`direct` / `native`）、`dedupDropped`、`priceUnchangedTicks`、`exchangeQueueMs`（`E - T` 交易所排队耗时 P50/P90）与 `rawLagMs`（`receivedAt - (T ?? E)` 到达滞后 P50/P90），并在 `#/aster-wick` 顶部状态徽章与总控栏展示。本批不改 SQLite 表结构、不改 `config.json` 与 systemd 单元，回滚可直接执行 `sudo bash install.sh --version v0.239.0`。
+- **独立审查**：两轮独立 R2 审查全部通过（基线 `39cdf6f3`、修复 `16333811`，终审 0 P0 / 0 P1 / 0 P2 / 0 P3），详见 [reviews/2026-12-09-aster-wick-binance-ws-racing.md](reviews/2026-12-09-aster-wick-binance-ws-racing.md)。

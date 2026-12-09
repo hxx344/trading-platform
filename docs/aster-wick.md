@@ -632,3 +632,136 @@ WAL 模式、`schema_version = 1`，不改动 `executor-live.sqlite`：
   - 轻度越线触发的 `allOpenOrders` / `pendingCancel` 异步收缩经 `pendingTrimSlotKeys` 跟踪，仅在全部收缩槽位终结后通过 `onBudgetTrimSettled` 记下 `lastBudgetTrimAt` 并触发快速余额刷新，期间及 `reqStartedAt <= lastBudgetTrimAt` 的旧快照不二次压低 `snapRetainCapUsd`。
 - **杠杆自适应降档并发与生命周期安全**：`ensureLeverages` 按 `symbol` 单维去重，外层与候选阶梯每步及落缓存前检查中止/停机/模式/目标杠杆变更/凭据有效性，`refreshUniverse` 排除在途持仓标的，`start('live')` 清空旧缓存与退避记录。
 - **审查记录**：[docs/reviews/2026-12-09-aster-wick-single-tier-margin-budget.md](reviews/2026-12-09-aster-wick-single-tier-margin-budget.md)（首轮 11 项全部修复，二轮增量复审 `PASS`）。
+## 20. 复用原油 Binance 的接针也移入工作线程：主线程统一裁决 L205 占用（R3，方案待确认，回滚基线见 20.8）
+
+> 状态：**调研与定案**，尚未改代码。编码须等 ASTER 配对下线（`docs/pair-removal.md`）发布后，从当时最新的 `origin/main` 新开分支开始。配对下线正在大改 `src/service/main.ts`；本方案预计不改 `main.ts`（见 20.6），但仍按先后顺序做，避免两边同时改接针与配对的互斥校验。
+
+### 20.1 现状，以及第 18 节为什么没做
+
+- v0.241.0 起，`binanceSource = 'dedicated'` 的一代引擎在工作线程运行；`'oil'` 仍走主线程 `runOneGeneration`（`src/service/aster-wick.ts` 的 `usesWorker` 对 oil 返回假）。
+- 主线程的 L205 互判今天靠「同一事件循环里同步执行」成立，共四处：
+  1. **原生跨所 → 接针**：`checkExternalNativeConflict`（`src/service/main.ts`）在预览、规则启动、手动确认时同步读 `asterWick.busySymbols()`；接针启动中（`isStarting()`）直接返回 409。确认与规则启动的检查，和写入 `locks`、`native_spread_rules` 在同一个同步回调里完成（`src/legs/acceptance.ts` `confirmInTransaction`、`src/native-spread/rules.ts` `start`），中间没有 `await`。
+  2. **Apyx → 接针**：`peerBusySymbols` 读 `asterWick.busySymbols()`；接针启动中或降级时另加 `STRCUSDT`。
+  3. **接针 → 原生与 Apyx（每拍）**：`WickEngine.tick` 第 7 步同步调用 `readLocalL205Blocked()`（读执行器库的 `locks` 和 `native_spread_rules(ended=0)`，并上 Apyx `busySymbols()`），随后同步取 `this.universe.active` 交给 `quoter.reconcileAll`。读库失败按 fail-closed 撤掉全部挂单。
+  4. **接针 → 外部（每轮选币）**：`l205Check` 异步读 Binance 持仓与挂单（`readVenueBinanceL205`），再并上同一份本地读取。
+- 真正兜底的是 `busySymbols()`：实盘 `running` 时它包含**整个 `universe.active`**。标的只要在选币池里，原生跨所与 Apyx 就开不了仓；不在选币池里，接针就不会挂单。两边都在同一线程里串行判定，所以不会出现「这边检查通过、对方随后也通过」。
+- 第 18 节没做的原因：如果工作线程只推送镜像，主线程读到的 `busySymbols` 会滞后。典型交错是：工作线程装入新一轮选币结果（含 X）→ 镜像还没送到 → 原生确认 X 通过并写锁 → 工作线程这一拍读本地 L205 时锁还没提交，或用的是更早那次读取 → 两边在同一 Binance 账户的同一合约上同时下单。
+
+### 20.2 方案：主线程统一裁决，工作线程先申请、获准后再启用
+
+核心不变式（实盘模式）：**工作线程只在主线程已记入「接针占用」的标的上挂单、持仓或对冲；主线程只在标的不属于「接针占用」时放行原生跨所与 Apyx。** 两种判定都在主线程同步执行，仍然串行。
+
+1. **占用集合 `claims`（主线程，`src/service/aster-wick.ts`）**：复用原油 Binance、运行在工作线程的那一代引擎对应一份集合。元素是 Binance 合约名（`XXXUSDT`），与 `checkExternalNativeConflict` 的归一化方式相同。
+2. **申请（工作线程 → 主线程）**：在以下四个时刻，工作线程把还没获准的标的发给主线程申请，拿到答复后才生效。被拒的标的移出 `universe.active`，记入 `excluded`（类别 `l205`，原因用主线程给的文案）。
+   - 装入选币结果时（`refreshUniverse` 中 `this.universe = snap` 之前），仅限 `mode = 'live'`；
+   - 页面启动实盘时（`start` 置 `running` 之前，`engine.ts` 约 1858 行）；
+   - 冷启动自动恢复实盘时（约 958 行）；
+   - 连亏冷却到期自动恢复时（约 2522 行）。这一处在 `tick` 里，改为：发出申请后本拍仍保持 `paused`，收到答复后的下一拍再置 `running`。
+   影子模式不在 Binance 下单，所以不申请；影子模式每拍仍用主线程推来的本地 L205 集合（第 5 条）排除被占的标的，与现在一致。
+3. **裁决（主线程，同步）**：对申请的每个标的依次检查 `readLocalBinanceL205(executorDb, 原油账户键)` 和 Apyx `busySymbols()`，命中任一就拒绝；否则立即加入 `claims`，再回复。读库抛错时整批拒绝（fail-closed）。裁决时不查交易所；外部持仓与挂单仍由选币轮的 `readVenueBinanceL205` 负责，与现在相同。
+4. **释放（工作线程 → 主线程）**：工作线程在每拍末尾算出「仍需持有」的集合：实盘 `running` 时的 `universe.active`，加上**报价槽仍有任何活动**（有挂单、正在发送 `inFlight`、等待撤单终态或待撤）、有实盘持仓、有待人工核对仓位、有未记账委托的标的。已获准、但不在这个集合里的标的才发 `release`。释放来得晚只会多挡一会儿。
+   - 注意：现有的 `quoter.listSlotSummaries()` 会跳过 `order = null` 的槽，所以正在发送的下单不计入 `busySymbols()`。今天这一点被「`running` 时整个选币池都算占用」掩盖了，但在 `pausing` 期间仍有一个很小的空窗：选币池已经不算占用，下单还在途。新方案的释放条件必须改用新增的「槽有任何活动」判定，顺带补上这个空窗。
+5. **每拍的本地 L205 改由主线程推送**：主线程每 250 ms 同步读一次 `readLocalBinanceL205`，并上 Apyx `busySymbols()`；每次裁决后也立即读一次。集合有变化就推送 `l205Local`，没变化时每秒发一次心跳。工作线程每拍用最近一次收到的集合代替 `readLocalL205Blocked()`。**超过 3 秒没有收到推送，或推送带有读库错误时，按现在读库失败的方式处理：撤掉全部挂单，本拍不挂单。** 这一层只是兜底，用来防范绕过裁决直接写锁的路径（见 20.4 R10）；真正的隔离靠第 2–4 条。
+   - 不采用「每拍向主线程请求并等待应答」：那样主线程一卡顿，工作线程的挂单节拍就跟着变慢，而消除这类卡顿正是工作线程化的目的。对冲热路径（用户流 → `WickHedger` → Binance IOC）在两种做法下都不经过主线程。
+   - 主线程如果发现 `claims` 与本地 L205 有交集（说明有路径绕过了裁决），记日志并发一次飞书告警。
+6. **主线程的同步接口**（原油身份、工作线程运行时）：
+   - `busySymbols()` 返回 `claims` 与镜像 `busySymbols` 的并集。镜像只作补充，按不变式它应当是 `claims` 的子集。
+   - `isStarting()`、`isStartingOrDegraded()` 的定义不变（`stage === 'starting' || mutating`，后者再加 `'error'`）。`stage` 只在处理 `ready` 消息时置为 `'ready'`，并与初始化 `claims` 在同一段同步代码里完成。因此 `ready` 之前，原生跨所一律返回 409 `aster_wick_starting`，Apyx 一律加挡 `STRCUSDT`，与现在相同。
+   - `oilSwitchBlockers()`：原油身份下仍始终返回第一条阻断原因（不变）；后面的明细改为与 `busy()` 取自相同来源（镜像、崩溃处置中、崩溃后账本未结清），不再只看 `engine`。
+7. **冷启动**：工作线程在冷启动核验期间就可以申请（自动恢复实盘时需要）。`ready` 消息附带「强制占用」：本地账本里实盘持仓、待人工核对仓位和未记账委托所在的标的。这些仓位已经存在，主线程不裁决，直接并入 `claims`；若与本地 L205 冲突，只告警、不拒绝（现状下这类冲突同样存在，由人工处理）。
+8. **退出与崩溃**：
+   - 受控排空退出（换绑、移除凭据、服务停止）：换绑和移除凭据要求 `tryBeginDeactivate` 通过，也就是没有持仓、挂单和在途委托，此时清空 `claims`。服务停止时进程随即结束。
+   - 初始化或运行失败（退出码 3，已排空）和崩溃（未排空）：`claims` **原样冻结**，不随镜像清空。崩溃处置（18.5、18.9）撤单并复核到 Aster 挂单为零后，把 `claims` 收缩为只读账本中仍未结清的实盘标的（持仓、待人工核对、未记账委托，包括对冲处于 `inflight`/`unknown` 的仓位）。复核失败则保持冻结。下一代冷启动在 `ready` 时用新的强制占用和申请结果替换（拍板点 1）。
+   - 对比现状：主线程的原油引擎出错后 `engine = null`，`busySymbols()` 立刻变成空集，账本里的持仓标的不再受保护。新方案在这一点上更严格。
+9. **凭据**：原油 Binance 的 `apiKey`/`apiSecret` 与专用身份一样，只通过 `workerData`（结构化克隆）交给工作线程，不进环境变量和命令行（L207/L211）。`workerData` 新增 `binanceSource`。原油凭据在服务启动时从 `secrets.json` 读入，运行中不换（现在的主线程引擎也是启动时取定）。编码时要核实：原油凭据导入是否一定伴随服务重启；如果不是，导入后要让接针换代。
+10. **请求权重与下单频率**：现在主线程上的接针已经使用自己的 `createBinanceConnector` 实例（与原油、原生、Apyx 的连接器不是同一个）。Binance 侧没有本地权重额度，IP 权重和账户下单频率（每账户每 10 秒 300 单、每分钟 1200 单）都由交易所统一计数。移入工作线程后这些都不变：出口 IP 和账户相同，合计用量也与现在相同。`dualSidePosition` 缓存本来就由各连接器各自维护。Aster 侧沿用 18.4 的工作线程独立额度与冷却互通。
+11. **oil 与 dedicated 互相换绑**：沿用「代」机制，旧代排空并 `exit` 后才起新代。oil → dedicated：旧代退出前已通过停用判定，此时 `claims` 已为空，新身份不使用 `claims`。dedicated → oil：`mutating` 期间 `pendingUsesOil` 使 `usesOilBinance()` 和 `isStarting()` 都为真，新代 `ready` 之前原生跨所一律返回 409。
+12. **主线程模式只留给测试**：注入连接器、`fetch`、时钟等的测试仍在主线程运行。主线程引擎也改用同一套申请/释放接口，只是同步裁决（`Promise.resolve`）。这样两种线程跑的是同一份引擎代码，测试也是同一套。
+
+### 20.3 线程间协议的新增消息（`src/aster-wick/worker-protocol.ts`）
+
+| 方向 | 消息 | 内容 | 语义 |
+| --- | --- | --- | --- |
+| 工作 → 主 | `claim` | `id`、`symbols[]`、`reason`（`scan`/`start`/`autoResume`/`cooldownResume`） | 申请占用；主线程按到达顺序同步裁决 |
+| 主 → 工作 | `claimReply` | `id`、`granted[]`、`denied[{symbol, reason}]` | 获准的标的在发出答复前已进入 `claims` |
+| 工作 → 主 | `release` | `symbols[]` | 幂等；对未持有的标的不做任何事 |
+| 主 → 工作 | `l205Local` | `seq`、`at`、`symbols[]`、`error` | 有变化即推，另每秒一次心跳；工作线程超过 3 秒没收到即视为过期 |
+| 工作 → 主 | `ready`（扩展） | 原有 `mirror` 加 `forcedClaims[]` | 主线程同步合并后才置 `stage = 'ready'` |
+
+- `MessagePort` 每个方向各自保序，所以同一工作线程先发的 `claim` 一定先于后发的 `release` 被处理。
+- 申请超时：工作线程最多等 5 秒。超时按全部被拒处理（不装入），并立即对这批标的发 `release`；因为保序，主线程即使迟到地批准了，也会紧接着释放。迟到的 `claimReply` 按 `id` 丢弃。
+- 同一时刻只允许一个申请在途。选币 5 分钟一次，启动和恢复很少发生，不影响吞吐，还能省去去重。
+
+### 20.4 竞态逐项分析
+
+记号：C 是主线程裁决工作线程的申请；N 是原生跨所在主线程的同步检查与写锁、写规则；A 是 Apyx 的同步检查。
+
+- **R1 原生确认 X 与接针申请 X**：两者都在主线程同步执行，只有两种顺序。N 在前：`locks` 已在同一事务里写入，C 读到后拒绝。C 在前：X 已在 `claims` 里，N 的 `checkExternalNativeConflict` 拒绝。
+- **R2 原生规则启动与申请**：规则启动的检查和 `INSERT native_spread_rules` 在同一个同步回调里，分析同 R1。规则之后自己开仓时不再查接针，但规则行 `ended=0` 会让 C 拒绝 X。
+- **R3 原生预览通过后、确认前，接针拿到了 X**：确认时 `checkManualOwnership` 再同步检查一次，原生被拒。
+- **R4 Apyx 与申请**：A 读 `busySymbols()`（含 `claims`），C 读 Apyx `busySymbols()`，都在主线程里串行。Apyx 只交易 `STRCUSDT`。
+- **R5 主线程卡顿**：申请和释放被推迟，选币结果晚装入；已获准标的的挂单和对冲不受影响。超过 5 秒按 20.3 视为被拒，下一轮再申请。`l205Local` 超过 3 秒没到则撤单并停挂，主线程恢复后下一次推送即解除。线上偶发停顿最长约 146 ms，远低于阈值。
+- **R6 释放在途时原生检查 X**：主线程还没处理 `release`，X 仍在 `claims` 里，原生被拒。这只是多挡，安全。
+- **R7 工作线程释放 X 后又马上需要 X**：必须重新申请；如果原生在这期间拿到了 X，申请被拒。工作线程发 `release` 时，X 已满足：没有任何槽活动、没有持仓、没有未记账委托、不在运行中的选币池里。此后只有重新获准才会再碰 X。
+- **R8 镜像滞后**：持仓只可能出现在已获准的标的上，而持仓存在期间释放条件不成立，所以 `claims` 始终覆盖持仓，镜像滞后不影响判定。
+- **R9 申请的答复丢失（线程崩溃）**：主线程可能已经批准，`claims` 里多出 X，只会多挡；随崩溃处置按 20.2 第 8 条收缩。
+- **R10 绕过裁决的写锁路径**：例如手动调平（`plan.rebalance`）在 `checkPairOwnership` 里跳过了 `checkManualOwnership`，不经过接针互判；原油、海力士、金油任务也不查接针，靠专用合约硬黑名单兜底。现状下这类锁由接针每拍同步读库发现，滞后一拍；新方案由 `l205Local` 推送发现，滞后不超过 250 ms 加一拍。两种做法都不是严格互斥，但新方案在 X 已被占用时还会告警（20.2 第 5 条）。手动调平是否纳入裁决见拍板点 3。
+- **R11 外部持仓与挂单（用户直接在交易所下单）**：与现状相同，只在选币轮异步发现，不是同步互斥。
+- **R12 启动期间**：`ready` 之前原生一律返回 409，Apyx 加挡 `STRCUSDT`。`ready` 与初始化 `claims` 在同一段同步代码里完成，不存在「已经 ready、`claims` 却还是空的」时刻。
+- **R13 暂停与停止**：`pausing` 期间选币池不再计入「仍需持有」，但仍有活动的槽会保留占用，直到撤单终态。现状下选币池在状态切换时立即不算占用；新方案对已撤干净的标的同样在一拍内释放，对原生跨所用户来说，只是最多晚一拍加一次消息往返。
+- **R14 换绑**：见 20.2 第 11 条。同一时刻只有一代引擎，`claims` 只属于原油身份的当前这一代。
+
+### 20.5 要改变的用户可见行为
+
+1. 复用原油 Binance 的接针也在工作线程运行：状态视图 `thread` 显示 `worker`，`workerLoopDelayMs` 有值。对冲尾部延时的预期收益与 18.1 相同。
+2. 实盘模式下，新一轮选币结果要等主线程答复后才生效，通常只晚不到 1 ms，主线程卡顿时晚相应时长。被主线程拒绝的标的出现在「排除」列表，类别 L205，原因如「执行器合约锁占用」「原生跨所套利规则占用」「Apyx 占用」。
+3. 暂停或停止实盘后，原生跨所在接针选币池标的上解除阻挡的时间，由「状态切换当刻」改为「该标的挂单撤干净后的一拍内」。
+4. 接针引擎降级或工作线程崩溃后，原生跨所继续被挡在接针占用过的标的上，直到撤单复核完成后收缩为账本里仍未结清的标的（现状是降级当刻全部放开）。
+5. 主线程超过 3 秒没把本地 L205 推给工作线程时，接针撤掉全部挂单、暂停挂新单，推送恢复后自动继续。
+6. 不变：原生跨所和 Apyx 的报错文案与错误码、`oil` 关闭拦截、专用身份的全部行为、影子模式行为、配置格式、页面、库结构。
+
+### 20.6 影响面（待改文件清单）
+
+- `src/aster-wick/engine.ts`：新增依赖 `l205Claims`（`claim(symbols, reason, signal)`、`release(symbols)`、`localBlocked()`；最后一个返回最近一次收到的集合，或「过期／出错」），替换 `readLocalL205Blocked`。在 20.2 第 2 条列出的四个时刻加申请；`tick` 末尾计算「仍需持有」并释放；冷却恢复改为先申请、下一拍再切换。`busySymbols()` 语义不变。
+- `src/aster-wick/quoter.ts`：新增「槽有任何活动」的标的列表（含 `inFlight`、`awaitingCancelTerminal`、`pendingCancel`）。
+- `src/aster-wick/worker-protocol.ts`：20.3 的消息与校验；`WickWorkerData.binanceSource`；`ready` 附带 `forcedClaims`。
+- `src/aster-wick/worker-main.ts`：原油身份建引擎时，接上经消息实现的 `l205Claims`；`l205Check` 使用 `readVenueBinanceL205` 与最近一次 `l205Local` 的并集。
+- `src/service/aster-wick-thread.ts`：处理 `claim`/`release`；按 20.2 第 5 条定时推送 `l205Local`；转交 `forcedClaims`。
+- `src/service/aster-wick.ts`：`usesWorker` 对原油身份放行；`claims` 的保存、裁决、崩溃冻结与收缩；工作线程原油身份下 `busySymbols`/`oilSwitchBlockers` 的取值；主线程引擎改用同步版 `l205Claims`。
+- `src/aster-wick/store.ts`：只读账本读取增加「未结清的实盘标的」（如果现有 `crashLedgerBlockers` 用的读取给不出标的）。
+- 测试：`test/aster-wick-thread.test.ts`、`test/aster-wick.test.ts`、`test/aster-wick-setup.test.ts`（见 20.7）；按需更新 `scripts/test-durations.json`。
+- 文档：本节回填、`docs/live-results.md` 待实测项、`docs/reviews/` 审查记录。
+- **明确不改**：`src/service/main.ts`（`checkExternalNativeConflict`、Apyx `peerBusySymbols`、`openAsterWick` 入参都沿用；编码时若发现必须改，就在配对下线发布后的 `main.ts` 上改）、`src/native-spread/*`、`src/apyx/*`、`src/service/oil.ts`、`aster-wick.sqlite` 与执行器库结构（零迁移）、`deploy/`、`web/`，以及对冲、平仓、撤改挂状态机。
+
+### 20.7 测试计划（在 GitHub CI 上运行；本机只做 `pnpm check` 与构建）
+
+- **同线程替身**（确定性地构造 20.4 的交错）：原生确认先于申请 → 申请被拒；申请先于原生确认 → 原生返回 409；规则启动与申请的两种顺序；Apyx 与申请的两种顺序；释放在途时原生被拒、处理后放行；释放后重新申请、被原生抢先而被拒；申请超时后补发释放、迟到答复被丢弃；`ready` 前原生返回 409、`ready` 后强制占用生效。
+- **真实 `worker_threads` 夹具**：原油身份走工作线程；`workerData` 带原油凭据，`env` 只有代理键；`l205Local` 心跳停 3 秒后撤单停挂、恢复后继续；主线程裁决时读库抛错 → 整批拒绝。
+- **释放条件**：报价槽正在发送（`order = null`、`inFlight`）时不释放；撤单等终态期间不释放；有持仓或未记账委托时不释放；回归 `pausing` 期间在途下单的空窗。
+- **崩溃**：强制结束线程后 `claims` 冻结、原生被挡；撤单复核为零后收缩为账本未结清标的；复核失败时保持冻结；下一代 `ready` 后替换。
+- **换绑**：oil → dedicated、dedicated → oil 期间原生跨所与 `oil` 关闭的拦截；`oilSwitchBlockers` 的明细来自镜像。
+- **回归**：现有 `test/aster-wick*.test.ts`、`test/apyx-l205-hedger.test.ts`、原生跨所与模块开关测试不改断言即可通过；主线程模式（测试注入）走同步版接口，原有 L205 用例不变。
+- 生产用的 `buildWickWorkerEngine` 依赖真实交易所，单测只验证入口能加载。上线后在 `live-results.md` 登记待实测项：原油身份对冲 `prepMs`/`roundTripMs` 的 p99 升级前后对比、申请往返耗时、崩溃撤单演练。
+
+### 20.8 失败表现与回滚
+
+- **回滚基线**：开始编码时 `origin/main` 的最新版本。目前是 `v0.242.0`；按约定本项排在 ASTER 配对下线发布之后，届时以那一版为准并回填。无库迁移、无部署改动。实盘回滚前在页面急停撤单，并结清在途持仓。
+- **典型失败**：
+  - 申请一直超时或被拒 → 选币池为空，接针不挂单（失败即阻断），页面「排除」列表给出原因；
+  - `l205Local` 推送停止 → 撤单并停挂，主线程恢复后自动继续；
+  - 工作线程崩溃 → 执行 18.5 的撤单与告警，`claims` 冻结，原生跨所在这些标的上被挡，直到复核后收缩或下一代冷启动；
+  - 主线程裁决逻辑本身有缺陷 → 最坏情况与 20.1 描述的跨线程空窗相同，即同账户同合约两边同时下单。所以 20.7 的交错测试是合并门槛，首轮独立审查按 R3 高深度档进行（唯一写者与资金边界）。
+
+### 20.9 本期不做
+
+- 手动调平纳入接针裁决（R10，见拍板点 3）。
+- 原油、海力士、金油任务查接针占用（靠专用合约硬黑名单，现状不变）。
+- 用户直接在交易所下单的同步互斥（与现状相同，只在选币轮发现）。
+- 工作线程崩溃后自动重启、拆成独立服务（同 18.8）。
+
+### 20.10 需要拍板的点
+
+1. **崩溃或降级后，占用何时放开**：推荐 B「撤单复核为零后，收缩为账本里仍未结清的标的」。保守的 A 是「整份占用冻结到下一代冷启动」，代价是用户不重启接针时，原生跨所会一直被挡在原选币池约 35 个标的上。
+2. **每拍本地 L205 怎么取**：推荐「主线程每 250 ms 推送，超过 3 秒没收到就撤单停挂」。备选「每拍向主线程请求并等待」，更接近现在的逐拍同步，但主线程卡顿会拖慢挂单节拍（两种做法下对冲路径都不受影响）。
+3. **手动调平是否纳入接针裁决**：推荐本期不改，单独登记。它是现状就有的绕过路径；如果纳入，接针运行时就无法对选币池里的标的做调平。若要纳入，就在 `checkPairOwnership` 中对 `plan.rebalance` 也调用接针检查，这属于原生跨所的行为变化。
+4. **是否保留「原油身份留在主线程」的运行开关**：推荐不保留，出问题按 20.8 回滚版本。保留开关意味着生产上要长期维护两条路径的验证。

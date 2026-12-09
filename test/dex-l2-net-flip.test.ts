@@ -1401,3 +1401,273 @@ test('P0-2/P1-2/P1-3/P2-1/P2-2/P2-3/P3-2：降级三路、非对称精度余量�
   assert.equal(tinyCand?.gate?.blocker, null, '二轮 P2: gateOf 翻仓应透传 targetIds 放行 $8 残仓翻仓，不误报已有反向持仓');
   assert.equal(tinyCand?.gate?.reached, true);
 });
+
+test('第 73 节：l2_band 协调单跨精度不可交易粉尘豁免、多片分摊防单边粉尘与三条安全红线', async t => {
+  const { accountHashOf } = await import('../src/varlighter/livekeys.ts');
+  const makeAsymPair = (symbol: string, mark: number, minQuote = 10): PairInfo => {
+    const base = makePair(symbol, 1);
+    return {
+      ...base,
+      a: { ...base.a, market: { ...base.a.market, mark, index: mark, sizeDecimals: 3, minBase: 0, minQuote, takerFeeBps: 0.9 } },
+      b: { ...base.b, market: { ...base.b.market, mark, index: mark, sizeDecimals: 4, minBase: 0, minQuote, takerFeeBps: 0.9 } },
+    };
+  };
+
+  // 1) 线上 SNDK 实盘复现：xyz 3 位小数 vs io 4 位小数，旧仓 3.362/3.362，一枪翻仓 B 部分成交 5.2203、A 对冲成交 5.220（差 0.0003 约 $0.026 < $10）
+  //    期望：跳过必败 repair 单、零 singleLeg、零 stuck，正常晋升为新仓 (1.858 / 1.8583)，open 态续推与 reconcile 零误差！
+  {
+    const dir = makeTempDir('dex-l2-dust-flip-');
+    const store = openVarLighterStore(path.join(dir, 'varlighter.sqlite'));
+    t.after(() => { try { store.close(); } catch { /* noop */ } removeTempDir(dir); });
+    const keys = createLiveKeysStore(dir);
+    keys.set('entropy', { address: MAIN_ADDR, privateKey: AGENT_PK });
+    const hHashA = accountHashOf('xyz', keys.read().keys)!;
+    const hHashB = accountHashOf('entropy', keys.read().keys)!;
+    let clk = T0;
+    const pair = makeAsymPair('SNDK', 86.89, 10);
+    store.setState(LIVE_SETTINGS_KEY, { ...DEFAULT_LIVE_SETTINGS, on: true, pairs: [pair.key], limits: { ...DEFAULT_LIVE_SETTINGS.limits, perTradeUsd: 1000, slippageBps: 50 } }, clk);
+    store.setState(LIVE_EXEC_MORE_KEY, { firstLeg: 'entropy', hedgeWaitSec: 3, hedgeRetryMs: 500, hedgeAbortBps: 10, hedgeEdgeBps: 5, revertMinNetBps: 0 }, clk);
+    store.setState(LIVE_EXEC_BRAKES_KEY, { hedgeQuietMs: 0, openQuoteMaxAgeMs: 15_000, openSignalMaxLagMs: 5_000, volatilityPauseBps: 0, volatilityPauseSec: 0, missPauseCount: 0, missPauseSec: 0, momentumBlockBps: 0 }, clk);
+    store.saveLive({
+      id: 'sndk-old-1', symbol: pair.key, direction: 'a_cheap', ratio: 1, state: 'open', step: 'settle',
+      openedAt: clk - 60_000, updatedAt: clk - 60_000, closedAt: null,
+      a: { venue: 'xyz', accountHash: hHashA, symbol: 'xyz:SNDK', side: 'buy', qty: 3.362, entryQuote: 3.362 * 87.051, exitQty: 0, exitQuote: 0, feesUsd: 0.025, estimated: false, market: pair.a.market, code: 'SNDK' },
+      b: { venue: 'entropy', accountHash: hHashB, symbol: 'io:SNDK', side: 'sell', qty: 3.362, entryQuote: 3.362 * 87.06, exitQty: 0, exitQuote: 0, feesUsd: 0.025, estimated: false, market: pair.b.market, code: 'SNDK' },
+      plan: { qty: 3.362, limit: 87.24, bQty: 3.362, bLimit: 87.06 }, pending: null, tries: 0, retryAt: 0, closeReason: null, singleLeg: false, netUsd: null, note: '',
+      strategy: { entrySpread: -6.66, entryBaseline: -2.25, entryRegime: 'overnight', notionalUsd: 292.76, aFeeBps: 0.864, bFeeBps: 0.864, estimated: false, arb: true, l2Band: true },
+    });
+    const placed: Array<{ venue: string; qty: number; reduceOnly: boolean; side: string }> = [];
+    const trader = createLiveTrader({
+      store, keys, now: () => clk, log: () => {}, signalFor: () => new AbortController().signal,
+      trader: venue => ({
+        async place(o) {
+          placed.push({ venue, qty: o.qty, reduceOnly: o.reduceOnly, side: o.side });
+          if (venue === 'entropy') return { kind: 'done', filledQty: 5.2203, avgPrice: 86.89, note: 'partial_4dec' };
+          return { kind: 'done', filledQty: o.qty, avgPrice: 86.894, note: 'full_3dec' };
+        },
+        async resolve() { return { kind: 'absent', reason: 'none' }; },
+      }),
+      pairOf: () => pair,
+      quote: leg => leg.venue === 'xyz'
+        ? { bid: 86.919, ask: 86.93, at: clk, changedAt: clk - 500, bidSz: 20, askSz: 20 }
+        : { bid: 86.86, ask: 86.87, at: clk, changedAt: clk - 500, bidSz: 20, askSz: 20 },
+      takerFeeBps: leg => leg.market.takerFeeBps ?? 0.9,
+      account: venue => ({
+        at: clk,
+        snapshot: {
+          equity: 10_000, collateral: 10_000, available: 10_000, unrealizedPnl: 0, accountMode: 'disabled',
+          positions: venue === 'xyz'
+            ? [{ symbol: 'xyz:SNDK', size: -1.858, valueUsd: 1.858 * 86.894, entryPrice: 86.894, unrealizedPnl: 0 }]
+            : [{ symbol: 'io:SNDK', size: 1.8583, valueUsd: 1.8583 * 86.89, entryPrice: 86.89, unrealizedPnl: 0 }],
+        },
+      }),
+      readAccount: async () => ({ equity: 10_000, collateral: 10_000, available: 10_000, unrealizedPnl: 0, accountMode: 'disabled', positions: [] }),
+      venueProblem: () => null,
+      otherExpectedEntropy: () => 0,
+      otherCommittedEntropy: () => 0,
+    });
+    const commit = trader.prepare(pair, {
+      direction: 'a_rich', notionalUsd: 592.76, signalAt: clk, openMode: 'sequential', iocSlippageBps: 25, l2Band: true,
+      clipPolicy: { isArb: true, maxClipsPerPair: 8, maxPairNotionalUsd: 2000, clipCooldownMs: 1000, inventoryMode: 'rolling', profile: 'l2_band', l2HedgeMode: 'wide_ioc', l2PreSendGuard: false },
+      exactPlan: { aQty: 6.819, bQty: 6.819, aExpected: 86.919, bExpected: 86.87, notionalUsd: 592.76 },
+      l2NetExec: {
+        mode: 'cross_zero_flip',
+        targets: [{ id: 'sndk-old-1', remA: 3.362, remB: 3.362, oldNotionalUsd: 292.76 }],
+        oldTotalA: 3.362, oldTotalB: 3.362, oldTotalNotionalUsd: 292.76, oldDirection: 'a_cheap',
+      },
+      strategy: { entrySpread: 5.6, entryBaseline: -2.25, entryRegime: 'overnight', aFeeBps: 0.864, bFeeBps: 0.864, estimated: false, arb: true, l2Band: true },
+    }, sampleAt(pair.key, clk, 86.924, 86.865));
+    assert.equal(typeof commit, 'function');
+    (commit as () => void)();
+    await trader.idle();
+    assert.equal(placed.length, 2, '仅发首腿 io + 对冲腿 xyz，不得对 0.0003 粉尘连发必败 repair 单');
+    assert.equal(placed[0]!.venue, 'entropy');
+    assert.equal(placed[1]!.venue, 'xyz');
+    assert.equal(placed[1]!.qty, 5.22);
+    const activeAfter = trader.active();
+    assert.equal(activeAfter.length, 1);
+    const pNew = activeAfter[0]!;
+    assert.equal(pNew.state, 'open');
+    assert.equal(pNew.direction, 'a_rich');
+    assert.equal(pNew.singleLeg, false);
+    assert.ok(Math.abs(pNew.a.qty - 1.858) < 1e-9);
+    assert.ok(Math.abs(pNew.b.qty - 1.8583) < 1e-9);
+    // 续推与对账（连续 3 次 reconcile 窗口）：open 态 tolB 放行，reconcile 零误差且不 halt
+    for (let i = 0; i < 3; i++) {
+      clk += 35_000;
+      trader.tick();
+      await trader.idle();
+    }
+    assert.equal(trader.active().length, 1);
+    assert.equal(trader.active()[0]!.state, 'open');
+    assert.equal(trader.halt(), null);
+    assert.equal(placed.length, 2, '后续 open 态检查不得触发修平或重发');
+  }
+
+  // 2) 多片部分减仓（cross_unwind）防单边粉尘：C1(2.000/2.000) + C2(2.000/2.000)，成交 execA=2.000, execB=1.9997
+  //    期望：跳过 0.0003 粉尘 repair，C1 让渡 0.001 A 给 C2 -> C1 剩 0.001/0.0003、C2 剩 1.999/2.000，两片双腿非零且总余量严格守恒！
+  {
+    const dir = makeTempDir('dex-l2-dust-unwind-');
+    const store = openVarLighterStore(path.join(dir, 'varlighter.sqlite'));
+    t.after(() => { try { store.close(); } catch { /* noop */ } removeTempDir(dir); });
+    const keys = createLiveKeysStore(dir);
+    keys.set('entropy', { address: MAIN_ADDR, privateKey: AGENT_PK });
+    const hHashA = accountHashOf('xyz', keys.read().keys)!;
+    const hHashB = accountHashOf('entropy', keys.read().keys)!;
+    let clk = T0;
+    const pair = makeAsymPair('SNDK', 87, 10);
+    store.setState(LIVE_SETTINGS_KEY, { ...DEFAULT_LIVE_SETTINGS, on: true, pairs: [pair.key], limits: { ...DEFAULT_LIVE_SETTINGS.limits, perTradeUsd: 1000, slippageBps: 50 } }, clk);
+    store.setState(LIVE_EXEC_MORE_KEY, { firstLeg: 'entropy', hedgeWaitSec: 0, hedgeRetryMs: 500, hedgeAbortBps: 10, hedgeEdgeBps: 5, revertMinNetBps: 0 }, clk);
+    store.setState(LIVE_EXEC_BRAKES_KEY, { hedgeQuietMs: 0, openQuoteMaxAgeMs: 15_000, openSignalMaxLagMs: 5_000, volatilityPauseBps: 0, volatilityPauseSec: 0, missPauseCount: 0, missPauseSec: 0, momentumBlockBps: 0 }, clk);
+    for (const id of ['du-c1', 'du-c2']) {
+      store.saveLive({
+        id, symbol: pair.key, direction: 'a_cheap', ratio: 1, state: 'open', step: 'settle',
+        openedAt: clk - 30_000, updatedAt: clk - 30_000, closedAt: null,
+        a: { venue: 'xyz', accountHash: hHashA, symbol: 'xyz:SNDK', side: 'buy', qty: 2.0, entryQuote: 174, exitQty: 0, exitQuote: 0, feesUsd: 0.015, estimated: false, market: pair.a.market, code: 'SNDK' },
+        b: { venue: 'entropy', accountHash: hHashB, symbol: 'io:SNDK', side: 'sell', qty: 2.0, entryQuote: 174, exitQty: 0, exitQuote: 0, feesUsd: 0.015, estimated: false, market: pair.b.market, code: 'SNDK' },
+        plan: { qty: 2.0, limit: 87.2 }, pending: null, tries: 0, retryAt: 0, closeReason: null, singleLeg: false, netUsd: null, note: '',
+        strategy: { entrySpread: -6, entryBaseline: 0, entryRegime: 'overnight', notionalUsd: 174, aFeeBps: 0.864, bFeeBps: 0.864, estimated: false, arb: true, l2Band: true },
+      });
+    }
+    const orders: Array<{ venue: string; qty: number }> = [];
+    const trader = createLiveTrader({
+      store, keys, now: () => clk, log: () => {}, signalFor: () => new AbortController().signal,
+      trader: () => ({
+        async place(o) { orders.push({ venue: 'single', qty: o.qty }); return { kind: 'done', filledQty: o.qty, avgPrice: 87, note: 'repair' }; },
+        async placeBatch(batch) {
+          return batch.map(o => {
+            const v = o.dex === 'xyz' ? 'xyz' : 'entropy';
+            const filled = v === 'xyz' ? 2.0 : 1.9997;
+            orders.push({ venue: v, qty: filled });
+            return { kind: 'done', filledQty: filled, avgPrice: 87, note: 'ok' };
+          });
+        },
+        async resolve() { return { kind: 'absent', reason: 'none' }; },
+      }),
+      pairOf: () => pair,
+      quote: leg => leg.venue === 'xyz'
+        ? { bid: 87.05, ask: 87.06, at: clk, changedAt: clk - 500, bidSz: 20, askSz: 20 }
+        : { bid: 86.99, ask: 87.0, at: clk, changedAt: clk - 500, bidSz: 20, askSz: 20 },
+      takerFeeBps: () => 0.864,
+      account: () => ({ at: clk, snapshot: { equity: 10_000, collateral: 10_000, available: 10_000, unrealizedPnl: 0, accountMode: 'disabled', positions: [] } }),
+      readAccount: async () => ({ equity: 10_000, collateral: 10_000, available: 10_000, unrealizedPnl: 0, accountMode: 'disabled', positions: [] }),
+      venueProblem: () => null, otherExpectedEntropy: () => 0, otherCommittedEntropy: () => 0,
+    });
+    const commit = trader.prepare(pair, {
+      direction: 'a_rich', notionalUsd: 174, signalAt: clk, openMode: 'parallel_ioc', iocSlippageBps: 25, l2Band: true,
+      clipPolicy: { isArb: true, maxClipsPerPair: 8, maxPairNotionalUsd: 2000, clipCooldownMs: 1000, inventoryMode: 'rolling', profile: 'l2_band', l2HedgeMode: 'wide_ioc', l2PreSendGuard: false },
+      exactPlan: { aQty: 2.0, bQty: 2.0, aExpected: 87.05, bExpected: 87.0, notionalUsd: 174 },
+      l2NetExec: {
+        mode: 'cross_unwind',
+        targets: [
+          { id: 'du-c1', remA: 2.0, remB: 2.0, oldNotionalUsd: 174 },
+          { id: 'du-c2', remA: 2.0, remB: 2.0, oldNotionalUsd: 174 },
+        ],
+        oldTotalA: 4.0, oldTotalB: 4.0, oldTotalNotionalUsd: 348, oldDirection: 'a_cheap',
+      },
+      strategy: { entrySpread: 5.7, entryBaseline: 0, entryRegime: 'overnight', aFeeBps: 0.864, bFeeBps: 0.864, estimated: false, arb: true, l2Band: true },
+    }, sampleAt(pair.key, clk, 87.055, 86.995));
+    assert.equal(typeof commit, 'function');
+    (commit as () => void)();
+    await trader.idle();
+    assert.equal(orders.length, 2, '跨精度 0.0003 粉尘不发必败 repair 单');
+    const c1 = trader.active().find(p => p.id === 'du-c1')!;
+    const c2 = trader.active().find(p => p.id === 'du-c2')!;
+    assert.ok(c1 && c2 && c1.state === 'open' && c2.state === 'open');
+    assert.ok(Math.abs((c1.a.qty - c1.a.exitQty) - 0.001) < 1e-9, 'C1 让渡 0.001 A 保持双腿非零');
+    assert.ok(Math.abs((c1.b.qty - c1.b.exitQty) - 0.0003) < 1e-9);
+    assert.ok(Math.abs((c2.a.qty - c2.a.exitQty) - 1.999) < 1e-9, 'C2 吸收 0.001 A 保持总余量守恒');
+    assert.ok(Math.abs((c2.b.qty - c2.b.exitQty) - 2.0) < 1e-9);
+    clk += 5_000;
+    trader.tick();
+    await trader.idle();
+    assert.equal(trader.active().every(p => p.state === 'open' && !p.singleLeg), true, '后续推进不得误触发 single_leg 假平仓');
+  }
+
+  // 3) 三条安全红线：
+  //    3a) 整腿全平残仓（netA=0, netB=+0.0003, isFullCloseLeg=true）不得跳过，必须尝试 reduceOnly 全平归零（拒单满 3 次转 stuck）；
+  //    3b) 超过粗腿 1 步长失衡（diff=0.0015 > 0.00105，即便 < $10）不得跳过，必须尝试修平（拒单满 3 次转 stuck）；
+  //    3c) 高价标的（$50,000）0.0003 = $15 >= minQuote($10) 不得跳过，必须正常发 reduceOnly 修平。
+  for (const scenario of [
+    { name: '3a-full-close-single-dust', mark: 87, oldQty: 3.362, planQty: 6.0, bFilled: 3.3623, aFilled: 3.362, repairOk: false, expectState: 'stuck', expectRepairCalls: 3 },
+    { name: '3b-exceed-coarse-step', mark: 87, oldQty: 3.362, planQty: 6.0, bFilled: 5.2215, aFilled: 5.22, repairOk: false, expectState: 'stuck', expectRepairCalls: 3 },
+    { name: '3c-high-price-tradable', mark: 50_000, oldQty: 0.362, planQty: 0.6, bFilled: 0.5203, aFilled: 0.52, repairOk: true, expectState: 'open', expectRepairCalls: 1 },
+  ] as const) {
+    const dir = makeTempDir(`dex-l2-redline-${scenario.name}-`);
+    const store = openVarLighterStore(path.join(dir, 'varlighter.sqlite'));
+    t.after(() => { try { store.close(); } catch { /* noop */ } removeTempDir(dir); });
+    const keys = createLiveKeysStore(dir);
+    keys.set('entropy', { address: MAIN_ADDR, privateKey: AGENT_PK });
+    const hHashA = accountHashOf('xyz', keys.read().keys)!;
+    const hHashB = accountHashOf('entropy', keys.read().keys)!;
+    let clk = T0;
+    const pair = makeAsymPair('SNDK', scenario.mark, 10);
+    store.setState(LIVE_SETTINGS_KEY, { ...DEFAULT_LIVE_SETTINGS, on: true, pairs: [pair.key], limits: { ...DEFAULT_LIVE_SETTINGS.limits, perTradeUsd: 100_000, slippageBps: 50 } }, clk);
+    store.setState(LIVE_EXEC_MORE_KEY, { firstLeg: 'entropy', hedgeWaitSec: 0, hedgeRetryMs: 500, hedgeAbortBps: 10, hedgeEdgeBps: 5, revertMinNetBps: 0 }, clk);
+    store.setState(LIVE_EXEC_BRAKES_KEY, { hedgeQuietMs: 0, openQuoteMaxAgeMs: 15_000, openSignalMaxLagMs: 5_000, volatilityPauseBps: 0, volatilityPauseSec: 0, missPauseCount: 0, missPauseSec: 0, momentumBlockBps: 0 }, clk);
+    store.saveLive({
+      id: 'rl-old', symbol: pair.key, direction: 'a_cheap', ratio: 1, state: 'open', step: 'settle',
+      openedAt: clk - 60_000, updatedAt: clk - 60_000, closedAt: null,
+      a: { venue: 'xyz', accountHash: hHashA, symbol: 'xyz:SNDK', side: 'buy', qty: scenario.oldQty, entryQuote: scenario.oldQty * scenario.mark, exitQty: 0, exitQuote: 0, feesUsd: 0.02, estimated: false, market: pair.a.market, code: 'SNDK' },
+      b: { venue: 'entropy', accountHash: hHashB, symbol: 'io:SNDK', side: 'sell', qty: scenario.oldQty, entryQuote: scenario.oldQty * scenario.mark, exitQty: 0, exitQuote: 0, feesUsd: 0.02, estimated: false, market: pair.b.market, code: 'SNDK' },
+      plan: { qty: scenario.oldQty, limit: scenario.mark }, pending: null, tries: 0, retryAt: 0, closeReason: null, singleLeg: false, netUsd: null, note: '',
+      strategy: { entrySpread: -6, entryBaseline: 0, entryRegime: 'overnight', notionalUsd: scenario.oldQty * scenario.mark, aFeeBps: 0.864, bFeeBps: 0.864, estimated: false, arb: true, l2Band: true },
+    });
+    let repairCalls = 0;
+    const trader = createLiveTrader({
+      store, keys, now: () => clk, log: () => {}, signalFor: () => new AbortController().signal,
+      trader: () => ({
+        async place(o) {
+          repairCalls++;
+          assert.equal(o.reduceOnly, true, `${scenario.name}: 修平必须 reduceOnly=true`);
+          if (scenario.repairOk) return { kind: 'done', filledQty: o.qty, avgPrice: scenario.mark, note: 'repaired' };
+          return { kind: 'done', filledQty: 0, avgPrice: null, note: 'Order must have minimum value of $10' };
+        },
+        async placeBatch(batch) {
+          return batch.map(o => {
+            const v = o.dex === 'xyz' ? 'xyz' : 'entropy';
+            return { kind: 'done', filledQty: v === 'xyz' ? scenario.aFilled : scenario.bFilled, avgPrice: scenario.mark, note: 'ok' };
+          });
+        },
+        async resolve() { return { kind: 'absent', reason: 'none' }; },
+      }),
+      pairOf: () => pair,
+      quote: leg => leg.venue === 'xyz'
+        ? { bid: scenario.mark * 1.0006, ask: scenario.mark * 1.0007, at: clk, changedAt: clk - 500, bidSz: 20, askSz: 20 }
+        : { bid: scenario.mark * 0.9999, ask: scenario.mark * 1.0, at: clk, changedAt: clk - 500, bidSz: 20, askSz: 20 },
+      takerFeeBps: () => 0.864,
+      account: () => ({ at: clk, snapshot: { equity: 5_000_000, collateral: 5_000_000, available: 5_000_000, unrealizedPnl: 0, accountMode: 'disabled', positions: [] } }),
+      readAccount: async () => ({ equity: 5_000_000, collateral: 5_000_000, available: 5_000_000, unrealizedPnl: 0, accountMode: 'disabled', positions: [] }),
+      venueProblem: () => null, otherExpectedEntropy: () => 0, otherCommittedEntropy: () => 0,
+    });
+    const commit = trader.prepare(pair, {
+      direction: 'a_rich', notionalUsd: scenario.planQty * scenario.mark, signalAt: clk, openMode: 'parallel_ioc', iocSlippageBps: 25, l2Band: true,
+      clipPolicy: { isArb: true, maxClipsPerPair: 8, maxPairNotionalUsd: 100_000, clipCooldownMs: 1000, inventoryMode: 'rolling', profile: 'l2_band', l2HedgeMode: 'wide_ioc', l2PreSendGuard: false },
+      exactPlan: { aQty: scenario.planQty, bQty: scenario.planQty, aExpected: scenario.mark * 1.0006, bExpected: scenario.mark, notionalUsd: scenario.planQty * scenario.mark },
+      l2NetExec: {
+        mode: 'cross_zero_flip',
+        targets: [{ id: 'rl-old', remA: scenario.oldQty, remB: scenario.oldQty, oldNotionalUsd: scenario.oldQty * scenario.mark }],
+        oldTotalA: scenario.oldQty, oldTotalB: scenario.oldQty, oldTotalNotionalUsd: scenario.oldQty * scenario.mark, oldDirection: 'a_cheap',
+      },
+      strategy: { entrySpread: 6, entryBaseline: 0, entryRegime: 'overnight', aFeeBps: 0.864, bFeeBps: 0.864, estimated: false, arb: true, l2Band: true },
+    }, sampleAt(pair.key, clk, scenario.mark * 1.00065, scenario.mark * 0.99995));
+    assert.equal(typeof commit, 'function');
+    (commit as () => void)();
+    await trader.idle();
+    for (let i = 0; i < 4; i++) {
+      clk += 5_000;
+      trader.tick();
+      await trader.idle();
+    }
+    assert.equal(repairCalls, scenario.expectRepairCalls, `${scenario.name}: 修平尝试次数`);
+    const active = trader.active();
+    if (scenario.expectState === 'stuck') {
+      assert.equal(active.some(p => p.state === 'stuck'), true, `${scenario.name}: 拒单满 3 次必须转 stuck`);
+    } else {
+      assert.equal(active.length, 1, `${scenario.name}: 高价标的修平后正常晋升`);
+      assert.equal(active[0]!.state, 'open');
+      assert.ok(Math.abs(active[0]!.a.qty - (scenario.aFilled - scenario.oldQty)) < 1e-9);
+      assert.ok(Math.abs(active[0]!.b.qty - (scenario.aFilled - scenario.oldQty)) < 1e-9);
+    }
+  }
+});

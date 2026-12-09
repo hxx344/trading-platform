@@ -1045,12 +1045,24 @@ export function createLiveTrader(deps: LiveDeps) {
           allocB = Math.min(remOldB, remExecB);
         }
       }
+      if (!provisionalReverse && index < targetPositions.length - 1) {
+        const coarseB = Math.max(stepA * position.ratio, stepB);
+        const leftA = roundQtyDecimals(Math.max(0, remOldA - allocA), aDec);
+        const leftB = roundQtyDecimals(Math.max(0, remOldB - allocB), bDec);
+        const tailCapA = targetPositions.slice(index + 1).reduce((sum, item) => sum + Math.max(0, remainingOf(item.pos.a)), 0);
+        const tailCapB = targetPositions.slice(index + 1).reduce((sum, item) => sum + Math.max(0, remainingOf(item.pos.b)), 0);
+        if (leftA < stepA / 2 && leftB >= stepB / 2 && leftB <= coarseB * 1.05 && allocA >= stepA && tailCapA >= (remExecA - allocA) + stepA * 1.5) {
+          allocA = roundQtyDecimals(allocA - stepA, aDec);
+        } else if (leftB < stepB / 2 && leftA >= stepA / 2 && leftA * position.ratio <= coarseB * 1.05 && allocB >= stepB && tailCapB >= (remExecB - allocB) + stepB * 1.5) {
+          allocB = roundQtyDecimals(allocB - stepB, bDec);
+        }
+      }
       if (allocA <= 0 && allocB <= 0) {
         allocs.push({ pos, allocA: 0, allocB: 0 });
         continue;
       }
-      remExecA = Math.max(0, remExecA - allocA);
-      remExecB = Math.max(0, remExecB - allocB);
+      remExecA = roundQtyDecimals(Math.max(0, remExecA - allocA), aDec);
+      remExecB = roundQtyDecimals(Math.max(0, remExecB - allocB), bDec);
       totalAllocA += allocA;
       totalAllocB += allocB;
       allocs.push({ pos, allocA, allocB });
@@ -1701,7 +1713,7 @@ export function createLiveTrader(deps: LiveDeps) {
             finish(position, 'signal', '双腿余量已归零，自动结清');
             return;
           }
-          if ((aRem >= stepA && bRem < stepB) || (bRem >= stepB && aRem < stepA)) {
+          if ((aRem >= stepA / 2 && bRem < stepB / 2) || (bRem >= stepB / 2 && aRem < stepA / 2)) {
             saveCloseTransition(position, () => {
               position.singleLeg = true;
               position.state = 'closing';
@@ -2057,6 +2069,7 @@ export function createLiveTrader(deps: LiveDeps) {
         // settle 之二：协调单走真实带符号净持仓 100% reduceOnly 修复；常规开仓按既有单腿余量平多余腿。
         if (meta) {
           const stepA = stepOf(a), stepB = stepOf(b);
+          const coarseStepB = Math.max(stepA * position.ratio, stepB);
           const netExecA = remainingOf(position.a), netExecB = remainingOf(position.b);
           const mismatchExec = Math.abs(netExecA - netExecB / position.ratio) >= stepA * 0.99
             || Math.abs(netExecA * position.ratio - netExecB) >= stepB * 0.99;
@@ -2069,6 +2082,10 @@ export function createLiveTrader(deps: LiveDeps) {
             const netB = oldSignedB + execSignB * netExecB;
             const deltaA = netA + netB / position.ratio;
             const deltaB = deltaA * position.ratio;
+            const withinCoarseDust = netA * netB < 0
+              && Math.abs(netA) >= stepA / 2
+              && Math.abs(netB) >= stepB / 2
+              && Math.abs(deltaB) <= coarseStepB * 1.05;
             const repairSpecs: SendSpec[] = [];
             const repairQuotes = new Map<LegName, { bid: number; ask: number }>();
             const candidates: { legName: LegName; info: LegInfo; netLeg: number; delta: number; step: number }[] = [
@@ -2085,6 +2102,13 @@ export function createLiveTrader(deps: LiveDeps) {
               repairQuotes.set(item.legName, quote);
               const side: Side = item.netLeg > 0 ? 'sell' : 'buy';
               const expectedPrice = side === 'buy' ? quote.ask : quote.bid;
+              const isFullCloseLeg = Math.abs(item.netLeg) - fixQty < item.step / 2;
+              const belowExchangeMin = (item.info.market.minQuote > 0 && fixQty * expectedPrice < item.info.market.minQuote)
+                || (item.info.market.minBase > 0 && fixQty < item.info.market.minBase);
+              if (withinCoarseDust && !isFullCloseLeg && belowExchangeMin) {
+                log(`varlighter: 实盘 ${position.symbol} 协调单跨精度粉尘 ${fixQty} ${VENUE_NAMES[item.info.venue]}（约 ${fmt(fixQty * expectedPrice, 2)} 美元，低于最小下单门槛）按对冲容差直接结算`);
+                continue;
+              }
               const [limit] = limitPrice(item.info, side, expectedPrice, flattenSlippage(position.tries));
               const purpose: PendingOrder['purpose'] = side === position[item.legName].side ? 'hedge' : 'flatten';
               const signalAt = position.orders?.findLast(order => order.role === 'openB' || order.role === 'openA')?.confirmAt ?? position.updatedAt;

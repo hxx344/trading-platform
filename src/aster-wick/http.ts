@@ -106,40 +106,40 @@ export function asterWickHttp(target: AsterWickHttpTarget | undefined): ModuleHt
     enabled: () => target !== undefined,
     routes: [
       route('GET', `${basePath}/state`, active => ok(isViews(active) ? active.state() : active.stateView())),
-      route('GET', `${basePath}/universe`, active => ok(isViews(active) ? active.universe() : active.universeView())),
-      route('GET', `${basePath}/history`, (active, { url: { searchParams } }) => {
+      route('GET', `${basePath}/universe`, async active => ok(isViews(active) ? await active.universe() : active.universeView())),
+      route('GET', `${basePath}/history`, async (active, { url: { searchParams } }) => {
         const page = parsePage(searchParams.get('before'), searchParams.get('limit'), 100, 30);
         const opts = {
           before: page.before,
           limit: page.limit,
           mode: parseModeFilter(searchParams.get('mode')),
         };
-        return ok(isViews(active) ? active.history(opts) : active.historyView(opts));
+        return ok(isViews(active) ? await active.history(opts) : active.historyView(opts));
       }),
-      route('GET', ordersPath, (active, { params, url: { searchParams } }) => {
+      route('GET', ordersPath, async (active, { params, url: { searchParams } }) => {
         const query = parseOrderDetailQuery(searchParams);
         const positionId = params[0]!;
-        return ok(isViews(active) ? active.positionOrders(positionId, query) : active.positionOrdersView(positionId, query));
+        return ok(isViews(active) ? await active.positionOrders(positionId, query) : active.positionOrdersView(positionId, query));
       }),
-      route('GET', `${basePath}/telemetry`, (active, { url: { searchParams } }) => {
+      route('GET', `${basePath}/telemetry`, async (active, { url: { searchParams } }) => {
         const rawHours = Number(searchParams.get('hours') ?? '24');
         const hours = Number.isFinite(rawHours) ? rawHours : 24;
         const mode = parseModeFilter(searchParams.get('mode'));
-        return ok(isViews(active) ? active.telemetry(hours, mode) : active.telemetryView(hours, mode));
+        return ok(isViews(active) ? await active.telemetry(hours, mode) : active.telemetryView(hours, mode));
       }),
-      route('GET', `${basePath}/recording/summary`, (active, { url: { searchParams } }) => {
+      route('GET', `${basePath}/recording/summary`, async (active, { url: { searchParams } }) => {
         const rawHours = Number(searchParams.get('hours') ?? '24');
         const hours = Number.isFinite(rawHours) ? rawHours : 24;
-        return ok(isViews(active) ? active.recordingSummary(hours) : active.recordingSummaryView(hours));
+        return ok(isViews(active) ? await active.recordingSummary(hours) : active.recordingSummaryView(hours));
       }),
-      route('GET', `${basePath}/recording/sessions`, (active, { url: { searchParams } }) => {
+      route('GET', `${basePath}/recording/sessions`, async (active, { url: { searchParams } }) => {
         const rawLimit = Number(searchParams.get('limit') ?? '50');
         const limit = Number.isInteger(rawLimit) ? rawLimit : 50;
-        return ok(isViews(active) ? active.recordingSessions(limit) : active.recordingSessionsView(limit));
+        return ok(isViews(active) ? await active.recordingSessions(limit) : active.recordingSessionsView(limit));
       }),
-      route('GET', `${basePath}/recording/export`, (active, { url: { searchParams } }) => {
+      route('GET', `${basePath}/recording/export`, async (active, { url: { searchParams } }) => {
         const query = parseWickRecordingExportQuery(searchParams);
-        return ok(isViews(active) ? active.recordingExport(query) : active.recordingExportView(query));
+        return ok(isViews(active) ? await active.recordingExport(query) : active.recordingExportView(query));
       }),
       route('POST', `${basePath}/setup`, async (active, request) => {
         requireSession(request);

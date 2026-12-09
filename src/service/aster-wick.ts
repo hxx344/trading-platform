@@ -13,12 +13,15 @@ import type { VenueConnector } from '../connector.ts';
 import type { TradeRequestResolution } from '../trade-request.ts';
 import { runUserStream, type SocketLike } from './stream.ts';
 import type { AsterWickServiceConfig } from './aster-wick-config.ts';
-import { WickEngine, type EngineAsterApi, type WickStateView } from '../aster-wick/engine.ts';
+import { WickEngine, wickSessionHash, type EngineAsterApi, type WickStateView } from '../aster-wick/engine.ts';
 import type { WickRecordingSinkFactory } from '../aster-wick/recorder.ts';
 import type { WickRecordingExportQuery } from '../aster-wick/recording-store.ts';
-import { clearWickRuntimeState, openWickStore } from '../aster-wick/store.ts';
+import { clearWickRuntimeState, openWickLedgerReader, openWickStore } from '../aster-wick/store.ts';
+import { WICK_WORKER_KIND, type LoopDelayMs, type WickWorkerRead, type WickWorkerWrite } from '../aster-wick/worker-protocol.ts';
+import { SharedRequestBudget } from '../live/shared-budget.ts';
+import { WickEngineThread, spawnWickWorker, type SpawnWickWorker, type WickWorkerExit } from './aster-wick-thread.ts';
 import type { WebSocketFactory } from '../aster-wick/binance-feed.ts';
-import { readLocalBinanceL205 } from '../aster-wick/scanner.ts';
+import { readLocalBinanceL205, readVenueBinanceL205 } from '../aster-wick/scanner.ts';
 import {
   checkStoredCredentialsConflicts,
   cleanCredentialsTemps,
@@ -39,7 +42,7 @@ import {
   type AsterWickStoredCredentials,
   type CredentialsFileFingerprint,
 } from '../aster-wick/setup.ts';
-import { sanitizeErrorText, type WickMode } from '../aster-wick/types.ts';
+import { sanitizeErrorText, type WickCommandRecord, type WickMode } from '../aster-wick/types.ts';
 
 export interface AsterWickSource {
   /** Managed config.json `asterWick` block (takes precedence over page credentials). */
@@ -65,6 +68,10 @@ export interface AsterWickSource {
 }
 
 const ASTER_WICK_SIGNER_CONCURRENCY = 4;
+const WORKER_EXIT_WAIT_MS = 30_000;
+const CRASH_CANCEL_RETRY_DELAYS_MS = [1_000, 3_000] as const;
+const CRASH_CANCEL_DEADLINE_MS = 45_000;
+const CRASH_CALL_TIMEOUT_MS = 8_000;
 
 export interface AsterWickOptions {
   fetchImpl?: (url: string, init: RequestInit) => Promise<Response>;
@@ -76,6 +83,18 @@ export interface AsterWickOptions {
   createAster?: (creds: AsterCredentials) => EngineAsterApi;
   createBinance?: (creds: LiveCredentials) => VenueConnector;
   recordingSinkFactory?: (retentionMs: number) => WickRecordingSinkFactory;
+  /**
+   * Where a dedicated-Binance generation runs (docs/aster-wick.md 17.2). 'auto' (default) uses the worker thread unless
+   * a test injects connectors, fetch, sockets or a clock above, which cannot cross the thread boundary; 'main' never does.
+   */
+  engineThread?: 'auto' | 'main';
+  /** Spawns the engine worker; a test supplying one forces the worker path for dedicated identities. */
+  spawnEngineWorker?: SpawnWickWorker;
+  /** How long a stopping worker may take to drain and exit before it is terminated and handled as a crash. */
+  workerExitWaitMs?: number;
+  /** Bounds of the crash cleanup (docs/aster-wick.md 17.5); tests shorten them. */
+  crashCancelRetryDelaysMs?: readonly number[];
+  crashCancelDeadlineMs?: number;
 }
 
 export interface AsterWickHooks {
@@ -93,8 +112,15 @@ interface ResolvedIdentity {
   updatedAt: number | null;
 }
 
+/** Where the running engine lives, and the worker's own event-loop delay (docs/aster-wick.md 17.7). */
+export interface WickThreadView {
+  thread: 'worker' | 'main';
+  workerLoopDelayMs: LoopDelayMs | null;
+}
+
 export interface AsterWickViews {
-  state(): (WickStateView & { setup: AsterWickSetupView }) | { setup: AsterWickSetupView };
+  state(): (WickStateView & WickThreadView & { setup: AsterWickSetupView }) | { setup: AsterWickSetupView };
+  /** Read views answer synchronously on the main thread and as a promise from the worker thread. */
   universe(): unknown;
   history(options: { before?: PageCursor | null; limit: number; mode?: WickMode | 'all' }): unknown;
   telemetry(hours: number, mode?: WickMode | 'all'): unknown;
@@ -173,6 +199,14 @@ export function openAsterWick(
   let storedFileOnDisk = false;
   let engine: WickEngine | null = null;
   let streamConnected = false;
+  /** Bridge of a worker-thread generation once its cold start is done (docs/aster-wick.md 17); null otherwise. */
+  let threadHandle: WickEngineThread | null = null;
+  /** The current worker generation's bridge from spawn to exit, so a stop reaches it before it is ready. */
+  let currentThread: WickEngineThread | null = null;
+  /** Set while the main thread cancels the account's orders after the worker crashed. */
+  let crashCleanup: string | null = null;
+  /** After a crash the ledger, not an engine, says whether the module is still busy; cleared by the next generation. */
+  let crashLedgerCheck = false;
 
   let generation = 0;
   let genAbort: AbortController | null = null;
@@ -285,8 +319,19 @@ export function openAsterWick(
     if (shut) return ['服务正在停止'];
     if (mutating) return ['账户配置操作正在进行'];
     if (stage === 'starting') return ['模块正在初始化核对，请稍候'];
+    if (crashCleanup) return [crashCleanup];
     if (engine) return engine.deactivationBlockers();
+    if (threadHandle) return threadHandle.mirror?.deactivationBlockers ?? ['Aster 接针工作线程状态未知'];
     return [];
+  }
+
+  /** Unsettled ledger items after a worker crash (read only); fail closed when the ledger cannot be read. */
+  function crashLedgerBlockers(): string[] {
+    try {
+      return inspectUnsettledWickDb(dir).reasons;
+    } catch (cause) {
+      return [`工作线程异常退出后无法核对本地账本：${sanitizeErrorText(cause, 120)}`];
+    }
   }
 
   function setupView(): AsterWickSetupView {
@@ -310,15 +355,19 @@ export function openAsterWick(
       storedFileOnDisk: diskPresent,
       canManage: !managed && !shut && blocked.length === 0,
       manageBlockedReasons: blocked,
-      engineHalted: engine?.isHalted() ?? false,
+      engineHalted: engine?.isHalted() ?? threadHandle?.mirror?.halted ?? false,
       error: effectiveError,
       updatedAt: activeIdentity?.updatedAt ?? null,
     };
   }
 
-  function requireEngine(): WickEngine {
+  type ActiveEngine = { kind: 'main'; engine: WickEngine } | { kind: 'worker'; thread: WickEngineThread };
+
+  function requireActive(): ActiveEngine {
     if (shut) throw new ContractError(503, 'stopping', '服务正在停止');
-    if (engine) return engine;
+    if (engine) return { kind: 'main', engine };
+    if (threadHandle) return { kind: 'worker', thread: threadHandle };
+    if (crashCleanup) throw new ContractError(503, 'unavailable', crashCleanup);
     if (activeIdentity) {
       throw new ContractError(503, 'unavailable', error ? `Aster 接针模块不可用：${error}` : 'Aster 接针正在初始化核对，请稍候几秒');
     }
@@ -385,26 +434,8 @@ export function openAsterWick(
           }
         : {}),
       l205Check: async signal => {
-        const blocked = new Map<string, string>();
         const ownLiveSyms = new Set(createdRef?.store.listActivePositions('live').map(p => p.symbol) ?? []);
-        if (binanceConnector.nativePositions) {
-          const snap = await binanceConnector.nativePositions(id.binanceBinding, { signal });
-          for (const pos of snap.positions) {
-            const sym = pos.symbol.toUpperCase();
-            if (!ownLiveSyms.has(sym)) {
-              blocked.set(sym, `Binance 账户已有外部持仓（${pos.side === 'long' ? '多' : '空'} ${pos.quantity}），按 L205 隔离跳过`);
-            }
-          }
-        }
-        if (binanceConnector.allOpenOrderSymbols) {
-          const openSyms = await binanceConnector.allOpenOrderSymbols(id.binanceBinding, { signal });
-          for (const symRaw of openSyms) {
-            const sym = symRaw.toUpperCase();
-            if (!ownLiveSyms.has(sym) && !blocked.has(sym)) {
-              blocked.set(sym, 'Binance 账户已有外部未成交委托（含普通挂单或条件单），按 L205 隔离跳过');
-            }
-          }
-        }
+        const blocked = await readVenueBinanceL205(binanceConnector, id.binanceBinding, ownLiveSyms, signal);
         if (id.binanceSource === 'oil') {
           const localBlocked = readLocalBinanceL205(source.executorDb, binanceAccKey);
           for (const [sym, reason] of localBlocked) {
@@ -458,6 +489,9 @@ export function openAsterWick(
         throw new ContractError(409, 'busy', check.reasons.join('；'));
       }
     }
+    // A worker-thread engine checks and fences atomically on its own thread; `mutating` below holds off other
+    // account operations while the answer is on its way.
+    const workerToDeactivate = engine ? null : threadHandle;
 
     const restorePreviousIfIntact = () => {
       if (shut) return;
@@ -480,6 +514,10 @@ export function openAsterWick(
     pendingUsesOil = nextIdentity.binanceSource === 'oil';
     let newLock: { release(): void } | null = null;
     try {
+      if (workerToDeactivate) {
+        const check = await workerToDeactivate.tryBeginDeactivate();
+        if (!check.ok) throw new ContractError(409, 'busy', check.reasons.join('；'));
+      }
       await stopActiveGeneration();
       if (shut) throw new ContractError(503, 'stopping', '服务正在停止');
 
@@ -586,16 +624,21 @@ export function openAsterWick(
       const report = inspectUnsettledWickDb(dir);
       if (report.unsettled) throw new ContractError(409, 'busy', report.reasons.join('；'));
     };
-    if (!engine) ensureResetSafe();
+    if (!engine && !threadHandle) ensureResetSafe();
     if (engine) {
       const check = engine.tryBeginDeactivate();
       if (!check.ok) {
         throw new ContractError(409, 'busy', check.reasons.join('；'));
       }
     }
+    const workerToDeactivate = engine ? null : threadHandle;
 
     mutating = true;
     try {
+      if (workerToDeactivate) {
+        const check = await workerToDeactivate.tryBeginDeactivate();
+        if (!check.ok) throw new ContractError(409, 'busy', check.reasons.join('；'));
+      }
       await stopActiveGeneration();
       if (shut) throw new ContractError(503, 'stopping', '服务正在停止');
       ensureResetSafe();
@@ -616,6 +659,7 @@ export function openAsterWick(
       activeFingerprint = null;
       storedFileOnDisk = false;
       error = null;
+      crashLedgerCheck = false;
       stage = 'none';
       const oldAddr = prevIdentity ? shortWallet(prevIdentity.aster.user) : '已失效凭据';
       hooks.log(`aster-wick: 页面已移除账户凭据（${oldAddr}）`);
@@ -632,40 +676,84 @@ export function openAsterWick(
     }
   }
 
+  const commandResolution = (cmd: WickCommandRecord | null, operation: string): TradeRequestResolution => {
+    if (!cmd || cmd.operation !== operation) return { state: 'unknown' };
+    if (cmd.state === 'rejected') {
+      return { state: 'rejected', code: cmd.rejectionCode ?? 'precondition_failed' };
+    }
+    let value: unknown;
+    try { value = JSON.parse(cmd.responseJson); } catch { value = undefined; }
+    return {
+      state: 'accepted',
+      receipt: { acceptedAt: cmd.acceptedAt, reference: { kind: cmd.referenceKind, id: cmd.referenceId } },
+      result: value !== undefined ? { state: 'available', value } : { state: 'unavailable' },
+    };
+  };
+
+  /** Numbered-write lookup in the worker's ledger through a read-only connection (docs/aster-wick.md 17.3). */
+  const workerCommandStatus = (operation: string, requestId: string, subject: string): TradeRequestResolution => {
+    let reader: ReturnType<typeof openWickLedgerReader>;
+    try { reader = openWickLedgerReader(dir); } catch { return { state: 'unavailable' }; }
+    if (!reader) return { state: 'unavailable' };
+    try {
+      const cmd = reader.command(requestId);
+      // Same caller check as WickEngine.command: a receipt bound to another session is not shown.
+      const owned = cmd && (!cmd.sessionDigest || cmd.sessionDigest === wickSessionHash(subject)) ? cmd : null;
+      return commandResolution(owned, operation);
+    } catch {
+      return { state: 'unavailable' };
+    } finally {
+      reader.close();
+    }
+  };
+
+  const read = (onMain: (active: WickEngine) => unknown, op: WickWorkerRead, args: unknown[]): unknown => {
+    const active = requireActive();
+    return active.kind === 'main' ? onMain(active.engine) : active.thread.read(op, args);
+  };
+  const write = (onMain: (active: WickEngine) => Promise<unknown>, op: WickWorkerWrite, args: unknown[]): Promise<unknown> => {
+    const active = requireActive();
+    return active.kind === 'main' ? onMain(active.engine) : active.thread.write(op, args);
+  };
+
   const views: AsterWickViews = {
-    state: () => (engine ? { ...engine.stateView(), setup: setupView() } : { setup: setupView() }),
-    universe: () => requireEngine().universeView(),
-    history: opts => requireEngine().historyView(opts),
-    telemetry: (hours, mode) => requireEngine().telemetryView(hours, mode),
-    recordingSummary: hours => requireEngine().recordingSummaryView(hours),
-    recordingSessions: limit => requireEngine().recordingSessionsView(limit),
-    recordingExport: query => requireEngine().recordingExportView(query),
-    positionOrders: (positionId, query) => requireEngine().positionOrdersView(positionId, query),
-    saveConfig: (input, sessionId) => requireEngine().saveConfig(input, sessionId),
-    start: (input, sessionId) => requireEngine().start(input, sessionId),
-    pause: (input, sessionId) => requireEngine().pause(input, sessionId),
-    stop: (input, sessionId) => requireEngine().stop(input, sessionId),
-    emergencyCancel: (input, sessionId) => requireEngine().emergencyCancel(input, sessionId),
-    forceUnwindPosition: (input, sessionId) => requireEngine().forceUnwindPosition(input, sessionId),
-    dismissPosition: (input, sessionId) => requireEngine().dismissPosition(input, sessionId),
+    state: () => {
+      if (engine) return { ...engine.stateView(), thread: 'main', workerLoopDelayMs: null, setup: setupView() };
+      const mirror = threadHandle?.mirror;
+      if (mirror) return { ...mirror.state, thread: 'worker', workerLoopDelayMs: mirror.loopDelayMs, setup: setupView() };
+      return { setup: setupView() };
+    },
+    universe: () => read(e => e.universeView(), 'universe', []),
+    history: opts => read(e => e.historyView(opts), 'history', [opts]),
+    telemetry: (hours, mode) => read(e => e.telemetryView(hours, mode), 'telemetry', [hours, mode]),
+    recordingSummary: hours => read(e => e.recordingSummaryView(hours), 'recordingSummary', [hours]),
+    recordingSessions: limit => read(e => e.recordingSessionsView(limit), 'recordingSessions', [limit]),
+    recordingExport: query => read(e => e.recordingExportView(query), 'recordingExport', [query]),
+    positionOrders: (positionId, query) => read(e => e.positionOrdersView(positionId, query), 'positionOrders', [positionId, query]),
+    saveConfig: (input, sessionId) => write(e => e.saveConfig(input, sessionId), 'saveConfig', [input, sessionId]),
+    start: (input, sessionId) => write(e => e.start(input, sessionId), 'start', [input, sessionId]),
+    pause: (input, sessionId) => write(e => e.pause(input, sessionId), 'pause', [input, sessionId]),
+    stop: (input, sessionId) => write(e => e.stop(input, sessionId), 'stop', [input, sessionId]),
+    emergencyCancel: (input, sessionId) => write(e => e.emergencyCancel(input, sessionId), 'emergencyCancel', [input, sessionId]),
+    forceUnwindPosition: (input, sessionId) => write(e => e.forceUnwindPosition(input, sessionId), 'forceUnwindPosition', [input, sessionId]),
+    dismissPosition: (input, sessionId) => write(e => e.dismissPosition(input, sessionId), 'dismissPosition', [input, sessionId]),
     setup,
     reset,
     tradeRequestStatus(operation, requestId, subject) {
-      if (shut || !engine) return { state: 'unavailable' };
-      const cmd = engine.command(requestId, subject);
-      if (!cmd || cmd.operation !== operation) return { state: 'unknown' };
-      if (cmd.state === 'rejected') {
-        return { state: 'rejected', code: cmd.rejectionCode ?? 'precondition_failed' };
-      }
-      let value: unknown;
-      try { value = JSON.parse(cmd.responseJson); } catch { value = undefined; }
-      return {
-        state: 'accepted',
-        receipt: { acceptedAt: cmd.acceptedAt, reference: { kind: cmd.referenceKind, id: cmd.referenceId } },
-        result: value !== undefined ? { state: 'available', value } : { state: 'unavailable' },
-      };
+      if (shut) return { state: 'unavailable' };
+      if (engine) return commandResolution(engine.command(requestId, subject), operation);
+      // The worker owns the ledger whenever a worker identity is active, also while it starts, drains or after a crash.
+      if (activeIdentity && usesWorker(activeIdentity)) return workerCommandStatus(operation, requestId, subject);
+      return { state: 'unavailable' };
     },
   };
+
+  function usesWorker(id: ResolvedIdentity): boolean {
+    if (id.binanceSource !== 'dedicated' || options.engineThread === 'main') return false;
+    if (options.spawnEngineWorker) return true;
+    return !(options.createAster || options.createBinance || options.fetchImpl || options.connect || options.wsFactory
+      || options.recordingSinkFactory || options.now);
+  }
 
   async function runOneGeneration(id: ResolvedIdentity, myGen: number, ctx: RunContext): Promise<void> {
     const abort = new AbortController();
@@ -680,6 +768,7 @@ export function openAsterWick(
     try {
       stage = 'starting';
       error = null;
+      crashLedgerCheck = false;
       if (!lock) {
         lock = await acquireLocks(lockSpecs(id));
       }
@@ -766,6 +855,224 @@ export function openAsterWick(
     }
   }
 
+  /**
+   * One generation on the engine worker thread (dedicated Binance identity, docs/aster-wick.md 17). The worker owns the
+   * engine, the user stream and the ledger writer; this side holds the account locks, forwards calls once the worker
+   * reports `ready`, and after the worker ends tells a drained exit from a crash, cancelling the account's orders itself
+   * after a crash.
+   */
+  async function runWorkerGeneration(id: ResolvedIdentity, myGen: number, ctx: RunContext): Promise<void> {
+    const abort = new AbortController();
+    genAbort = abort;
+    let lock: { release(): void } | null = pendingLock;
+    pendingLock = null;
+    let thread: WickEngineThread | null = null;
+    const genStopped = () => ctx.stopped() || shut || generation !== myGen || abort.signal.aborted;
+
+    try {
+      stage = 'starting';
+      error = null;
+      crashLedgerCheck = false;
+      if (!lock) {
+        lock = await acquireLocks(lockSpecs(id));
+      }
+      if (genStopped()) return;
+
+      const allowAutoResume = nextGenAllowAutoResume;
+      nextGenAllowAutoResume = true;
+      const budget = source.asterClient.requestBudget;
+      if (!(budget instanceof SharedRequestBudget)) {
+        throw new Error('执行进程的 Aster 请求额度不在共享内存中，无法启动接针工作线程');
+      }
+      const spawned = (options.spawnEngineWorker ?? spawnWickWorker)({
+        kind: WICK_WORKER_KIND,
+        dataDir: dir,
+        asterAccountName: id.asterAccountName,
+        aster: id.aster,
+        binanceBinding: id.binanceBinding,
+        binanceCredentials: id.binanceCredentials,
+        managed: id.managed,
+        credentialsFingerprint: id.managed ? null : activeFingerprint,
+        allowAutoResume,
+        budget: budget.buffer,
+        signerConcurrency: ASTER_WICK_SIGNER_CONCURRENCY,
+      });
+      const started = new WickEngineThread(spawned, {
+        log: hooks.log,
+        notify: (category, text) => {
+          try { hooks.notify(category, text); } catch { /* notification failure never blocks engine */ }
+        },
+      });
+      thread = started;
+      currentThread = started;
+      // Cold-start reconciliation runs on the worker; write routes open only after it reports ready.
+      void started.ready.then(ok => {
+        if (!ok || genStopped() || currentThread !== started) return;
+        try {
+          writeLastAccount(dir, {
+            asterUser: id.aster.user,
+            binanceSource: id.binanceSource,
+            binanceAccountId: id.binanceBinding.accountId,
+          });
+        } catch (cause) {
+          hooks.log(`aster-wick: 记录最近使用的账户失败：${sanitizeErrorText(cause, 140)}`);
+        }
+        threadHandle = started;
+        stage = 'ready';
+      });
+      while (!started.hasExited && !genStopped()) {
+        await Promise.race([started.exited, pauseWithSignal(1_000, abort.signal, ctx)]);
+      }
+    } catch (cause) {
+      if (!genStopped()) {
+        const msg = sanitizeErrorText(cause, 200);
+        error = msg;
+        stage = 'error';
+        hooks.log(`aster-wick: 模块运行失败，已降级停用（不影响主服务）：${msg}`);
+        try {
+          hooks.notify('aster-wick-fault', `【Aster 接针不可用】初始化或数据库失败，仅本模块降级停用：${msg.slice(0, 160)}`);
+        } catch { /* ignore */ }
+      }
+    } finally {
+      abort.abort();
+      if (genAbort === abort) genAbort = null;
+      if (thread) {
+        thread.stop();
+        const exit = await thread.waitExit(options.workerExitWaitMs ?? WORKER_EXIT_WAIT_MS);
+        if (threadHandle === thread) threadHandle = null;
+        if (currentThread === thread) currentThread = null;
+        if (!exit.controlled) {
+          // Whatever stopped the generation, a worker that died without draining may have left live orders behind.
+          const summary = await cleanUpAfterCrash(id, thread, exit);
+          if (generation === myGen && !shut) {
+            error = summary;
+            stage = 'error';
+          }
+        } else if (exit.failedMessage !== null && generation === myGen && !shut && !ctx.stopped()) {
+          const msg = exit.failedMessage;
+          error = msg;
+          stage = 'error';
+          hooks.log(`aster-wick: 模块运行失败，已降级停用（不影响主服务）：${msg}`);
+          try {
+            hooks.notify('aster-wick-fault', `【Aster 接针不可用】初始化或数据库失败，仅本模块降级停用：${msg.slice(0, 160)}`);
+          } catch { /* ignore */ }
+        }
+      }
+      if (lock) {
+        try { lock.release(); } catch { /* ignore */ }
+      }
+    }
+  }
+
+  /**
+   * After a worker crash (docs/aster-wick.md 17.5): cancel every open order of the dedicated Aster account from the
+   * main thread, alert, and leave the module stopped. Returns the outcome for the page's error line.
+   */
+  async function cleanUpAfterCrash(id: ResolvedIdentity, thread: WickEngineThread, exit: WickWorkerExit): Promise<string> {
+    const why = exit.terminated
+      ? '停止时未在限时内退出，已强制结束'
+      : exit.error ? sanitizeErrorText(exit.error, 120) : `退出码 ${exit.code}`;
+    crashCleanup = `Aster 接针工作线程异常退出（${why}），正在撤销专用账户挂单`;
+    crashLedgerCheck = true;
+    hooks.log(`aster-wick: ${crashCleanup}`);
+    try {
+      const outcome = await cancelAccountOrders(id, thread.mirror?.orderSymbols ?? []);
+      const summary = `工作线程异常退出（${why}），${outcome}`;
+      hooks.log(`aster-wick: ${summary}`);
+      try {
+        hooks.notify('aster-wick-fault', `【Aster 接针加急】${summary}。在途 Binance 对冲与两边持仓未自动处理，模块已停用，请立即核对持仓后在页面重新启用`);
+      } catch { /* ignore */ }
+      return summary;
+    } finally {
+      crashCleanup = null;
+    }
+  }
+
+  /** Cancels all open orders of the dedicated account symbol by symbol, bounded in attempts and total time (L206). */
+  async function cancelAccountOrders(id: ResolvedIdentity, known: readonly string[]): Promise<string> {
+    const user = id.aster.user;
+    const symbols = new Set(known.map(symbol => symbol.toUpperCase()));
+    try {
+      const reader = openWickLedgerReader(dir);
+      if (reader) {
+        try { for (const symbol of reader.liveOrderSymbols()) symbols.add(symbol); } finally { reader.close(); }
+      }
+    } catch (cause) {
+      hooks.log(`aster-wick: 崩溃后读取本地挂单账本失败：${sanitizeErrorText(cause, 140)}`);
+    }
+    const api: Pick<EngineAsterApi, 'allOpenOrdersDetailed' | 'cancelAllOpenOrders'> = options.createAster
+      ? options.createAster(id.aster)
+      : new AsterTradingConnector({
+          client: source.asterClient,
+          credentials: accountId => {
+            if (accountId.toLowerCase() !== user.toLowerCase()) {
+              throw new Error(`Aster 接针连接器拒绝访问非专用账户 ***${accountId.slice(-4)}`);
+            }
+            return id.aster;
+          },
+          now,
+        });
+    const openSymbols = async (): Promise<string[]> => {
+      const rows = await api.allOpenOrdersDetailed(user, { signal: AbortSignal.timeout(CRASH_CALL_TIMEOUT_MS) });
+      return [...new Set(rows.map(row => row.symbol.toUpperCase()))];
+    };
+    let venueListed = true;
+    try {
+      for (const symbol of await openSymbols()) symbols.add(symbol);
+    } catch (cause) {
+      venueListed = false;
+      hooks.log(`aster-wick: 崩溃后读取 Aster 挂单失败，按镜像与本地账本撤单：${sanitizeErrorText(cause, 140)}`);
+    }
+
+    const bumped = !options.createAster && typeof source.asterClient.setSignerConcurrency === 'function';
+    if (bumped) source.asterClient.setSignerConcurrency(id.aster.signer, ASTER_WICK_SIGNER_CONCURRENCY);
+    const delays = options.crashCancelRetryDelaysMs ?? CRASH_CANCEL_RETRY_DELAYS_MS;
+    const deadline = Date.now() + (options.crashCancelDeadlineMs ?? CRASH_CANCEL_DEADLINE_MS);
+    const failed: string[] = [];
+    const cancelSymbol = async (symbol: string): Promise<boolean> => {
+      for (let attempt = 0; attempt <= delays.length; attempt++) {
+        if (attempt > 0) {
+          const wait = Math.min(delays[attempt - 1]!, deadline - Date.now());
+          if (wait > 0) await new Promise(resolve => setTimeout(resolve, wait));
+        }
+        const left = deadline - Date.now();
+        if (left <= 0) return false;
+        try {
+          if (!api.cancelAllOpenOrders) throw new Error('连接器不支持整币撤单');
+          await api.cancelAllOpenOrders(user, symbol, {
+            signal: AbortSignal.timeout(Math.min(CRASH_CALL_TIMEOUT_MS, left)),
+            beforeSend: () => undefined,
+          });
+          return true;
+        } catch (cause) {
+          hooks.log(`aster-wick: 崩溃后撤销 ${symbol} 挂单失败（第 ${attempt + 1} 次）：${sanitizeErrorText(cause, 140)}`);
+        }
+      }
+      return false;
+    };
+    try {
+      const queue = [...symbols];
+      await Promise.all(Array.from({ length: Math.min(ASTER_WICK_SIGNER_CONCURRENCY, queue.length) }, async () => {
+        for (let symbol = queue.shift(); symbol !== undefined; symbol = queue.shift()) {
+          if (!(await cancelSymbol(symbol))) failed.push(symbol);
+        }
+      }));
+    } finally {
+      if (bumped) {
+        if (typeof source.asterClient.resetSignerConcurrency === 'function') source.asterClient.resetSignerConcurrency(id.aster.signer);
+        else source.asterClient.setSignerConcurrency(id.aster.signer, 1);
+      }
+    }
+
+    let remaining: string[] | null;
+    try { remaining = await openSymbols(); } catch { remaining = null; }
+    const parts = [symbols.size ? `已对 ${symbols.size} 个标的发出整币撤单` : '未发现需要撤销的挂单'];
+    if (!venueListed) parts.push('撤单前未能读取 Aster 挂单列表（按镜像与本地账本）');
+    if (failed.length) parts.push(`${failed.join('、')} 撤单失败`);
+    parts.push(remaining === null ? '复核挂单读取失败' : remaining.length ? `复核仍有挂单：${remaining.join('、')}` : '复核无剩余挂单');
+    return parts.join('，');
+  }
+
   async function loop(ctx: RunContext): Promise<void> {
     try {
       while (!ctx.stopped() && !shut) {
@@ -784,7 +1091,7 @@ export function openAsterWick(
         let markDone!: () => void;
         generationDone = new Promise<void>(resolve => { markDone = resolve; });
         try {
-          await runOneGeneration(id, myGen, ctx);
+          await (usesWorker(id) ? runWorkerGeneration(id, myGen, ctx) : runOneGeneration(id, myGen, ctx));
         } finally {
           markDone();
         }
@@ -803,6 +1110,7 @@ export function openAsterWick(
     shut = true;
     genAbort?.abort();
     engine?.beginStop();
+    currentThread?.stop();
     notifyWake();
   }
 
@@ -831,10 +1139,17 @@ export function openAsterWick(
     engine: () => engine,
     busy: () => {
       if (engine) return engine.busy();
+      if (crashCleanup) return [crashCleanup];
+      if (threadHandle) return threadHandle.mirror?.busy ?? ['Aster 接针工作线程状态未知'];
       if (mutating) return ['Aster 接针正在变更账户配置'];
+      if (crashLedgerCheck) return crashLedgerBlockers();
       return [];
     },
-    busySymbols: () => (engine ? engine.busySymbols() : new Set()),
+    busySymbols: () => {
+      if (engine) return engine.busySymbols();
+      if (threadHandle?.mirror) return new Set(threadHandle.mirror.busySymbols);
+      return new Set();
+    },
     usesOilBinance: () => activeIdentity?.binanceSource === 'oil' || pendingUsesOil,
     isStarting: () => stage === 'starting' || mutating,
     isStartingOrDegraded: () => stage === 'starting' || mutating || stage === 'error',

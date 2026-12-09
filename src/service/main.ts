@@ -16,7 +16,8 @@ import type { PairRecord } from '../transfer.ts';
 import { DATABASE_FILES, assertDedicatedDataDir, claimDataDirEnvironment } from '../data-dir.ts';
 import { openSessionStore, sessionEpoch } from '../sessions.ts';
 import { holdAccountLocks } from '../live/setup.ts';
-import { AsterClient, RequestBudget, type AsterCredentials } from '../aster/client.ts';
+import { AsterClient, type AsterCredentials } from '../aster/client.ts';
+import { SharedRequestBudget } from '../live/shared-budget.ts';
 import { AsterTransferConnector } from '../aster/transfer.ts';
 import { AsterTradingConnector } from '../aster/trading.ts';
 import { createAsterDepthStream } from '../aster/depth-stream.ts';
@@ -199,7 +200,8 @@ export async function wireService(config: ServiceConfig, secrets: ServiceSecrets
     if (!found) throw new Error(`账户 ***${accountId.slice(-4)} 没有配置密钥`);
     return found;
   };
-  const budget = new RequestBudget({ ...config.budget, now });
+  // Shared memory so the Aster wick worker thread spends the same per-process weight and ADL reserve (docs/aster-wick.md 17.4).
+  const budget = new SharedRequestBudget({ ...config.budget, now });
   const client = new AsterClient({ budget, ...(fetchImpl ? { fetchImpl } : {}) });
   const subAccounts = [...new Set(config.pairs.flatMap(pair => [address(pair.long), address(pair.short)]))];
   const transfers = new AsterTransferConnector({ client, credentials, knownAccounts: () => subAccounts, now });

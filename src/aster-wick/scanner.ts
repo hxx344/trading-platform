@@ -2,6 +2,8 @@
 // by identity, price parity, volume, 50bps depth & slippage, basis, funding, and L205 isolation.
 import { anySignal } from '../any-signal.mjs';
 import type { AsterContractSummary, AsterDepth, AsterPremiumIndex, AsterTicker24h } from '../aster/trading.ts';
+import type { VenueConnector } from '../connector.ts';
+import type { AccountBinding } from '../contracts.ts';
 import { cmp, decimal, isZero } from '../decimal.ts';
 import type { FetchLike } from '../live/http.ts';
 import { EXCLUDED_NATIVE_BASES, isKnownEquityTicker } from '../live/native-symbols.ts';
@@ -599,6 +601,38 @@ export function readLocalBinanceL205(db: LocalL205Db, binanceAccountKey: string)
       }
       const normalized = rawSym.endsWith('USDT') ? rawSym : `${rawSym}USDT`;
       blocked.set(normalized, '原生跨所套利规则占用（同 Binance 账户 L205 隔离）');
+    }
+  }
+  return blocked;
+}
+
+/**
+ * L205 exclusions read from the Binance account itself: symbols with a position or an open order that this engine's
+ * own live positions do not explain. Shared by the main-thread engine and the worker thread (docs/aster-wick.md 17).
+ */
+export async function readVenueBinanceL205(
+  binance: Pick<VenueConnector, 'nativePositions' | 'allOpenOrderSymbols'>,
+  binding: AccountBinding,
+  ownLiveSymbols: ReadonlySet<string>,
+  signal: AbortSignal,
+): Promise<Map<string, string>> {
+  const blocked = new Map<string, string>();
+  if (binance.nativePositions) {
+    const snap = await binance.nativePositions(binding, { signal });
+    for (const pos of snap.positions) {
+      const sym = pos.symbol.toUpperCase();
+      if (!ownLiveSymbols.has(sym)) {
+        blocked.set(sym, `Binance 账户已有外部持仓（${pos.side === 'long' ? '多' : '空'} ${pos.quantity}），按 L205 隔离跳过`);
+      }
+    }
+  }
+  if (binance.allOpenOrderSymbols) {
+    const openSyms = await binance.allOpenOrderSymbols(binding, { signal });
+    for (const symRaw of openSyms) {
+      const sym = symRaw.toUpperCase();
+      if (!ownLiveSymbols.has(sym) && !blocked.has(sym)) {
+        blocked.set(sym, 'Binance 账户已有外部未成交委托（含普通挂单或条件单），按 L205 隔离跳过');
+      }
     }
   }
   return blocked;

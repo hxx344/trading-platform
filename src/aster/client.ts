@@ -5,4 +5,4 @@ export {
   POST_ONLY_REJECT_CODE, REDUCE_ONLY_REJECT_CODE, RequestBudget, TRANSFER_REJECTIONS, UNWIND_ORDER_REJECTIONS, classify,
   parseAsterCredentials, venueText,
 } from '../live/aster-client.ts';
-export type { AsterClientOptions, AsterCredentials, BudgetOptions, Failure, Lane, Priority, SignedRequest } from '../live/aster-client.ts';
+export type { AsterClientOptions, AsterCredentials, AsterRequestBudget, BudgetOptions, Failure, Lane, Priority, RequestBudgetState, SignedRequest } from '../live/aster-client.ts';

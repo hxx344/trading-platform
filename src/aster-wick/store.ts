@@ -89,6 +89,21 @@ function percentile(sorted: number[], p: number): number | null {
   return sorted[idx]!;
 }
 
+const mapCommand = (row: Record<string, unknown>): WickCommandRecord => ({
+  requestId: String(row.request_id),
+  operation: String(row.operation),
+  digest: String(row.digest),
+  state: row.state === 'rejected' ? 'rejected' : 'accepted',
+  rejectionCode: row.rejection_code === 'invalid_request' || row.rejection_code === 'precondition_failed' || row.rejection_code === 'not_permitted'
+    ? row.rejection_code
+    : null,
+  referenceKind: String(row.reference_kind),
+  referenceId: String(row.reference_id),
+  acceptedAt: Number(row.accepted_at),
+  responseJson: String(row.response_json),
+  sessionDigest: row.session_digest === null ? null : String(row.session_digest),
+});
+
 export function openWickStore(dir: string, now: () => number = Date.now, account?: WickAccount, last: WickAccountHint | null = null): WickStore {
   let scope: string | null = null;
   const db = new DatabaseSync(join(dir, WICK_DB_FILE));
@@ -579,20 +594,6 @@ export function openWickStore(dir: string, now: () => number = Date.now, account
     error: row.error === null ? null : String(row.error),
   });
 
-  const mapCommand = (row: Record<string, unknown>): WickCommandRecord => ({
-    requestId: String(row.request_id),
-    operation: String(row.operation),
-    digest: String(row.digest),
-    state: row.state === 'rejected' ? 'rejected' : 'accepted',
-    rejectionCode: row.rejection_code === 'invalid_request' || row.rejection_code === 'precondition_failed' || row.rejection_code === 'not_permitted'
-      ? row.rejection_code
-      : null,
-    referenceKind: String(row.reference_kind),
-    referenceId: String(row.reference_id),
-    acceptedAt: Number(row.accepted_at),
-    responseJson: String(row.response_json),
-    sessionDigest: row.session_digest === null ? null : String(row.session_digest),
-  });
 
   return {
     db,
@@ -1009,4 +1010,33 @@ export function clearWickRuntimeState(dir: string): void {
   } finally {
     try { db.close(); } catch { /* ignore */ }
   }
+}
+
+/**
+ * Read-only view of aster-wick.sqlite for the main thread while the worker thread owns the writer (docs/aster-wick.md
+ * 17.3): never creates the file or a table and never writes (L063). Null when the ledger does not exist yet.
+ */
+export function openWickLedgerReader(dir: string): { command(requestId: string): WickCommandRecord | null; liveOrderSymbols(): string[]; close(): void } | null {
+  const file = join(dir, WICK_DB_FILE);
+  if (!existsSync(file)) return null;
+  const db = new DatabaseSync(file, { readOnly: true });
+  try {
+    db.exec('PRAGMA busy_timeout=2000;');
+  } catch (error) {
+    try { db.close(); } catch { /* ignore */ }
+    throw error;
+  }
+  return {
+    command(requestId) {
+      const row = db.prepare('SELECT * FROM wick_commands WHERE request_id = ?').get(requestId) as Record<string, unknown> | undefined;
+      return row ? mapCommand(row) : null;
+    },
+    liveOrderSymbols() {
+      const rows = db.prepare("SELECT DISTINCT symbol FROM wick_orders WHERE mode = 'live' AND closed_at IS NULL").all() as { symbol: unknown }[];
+      return rows.flatMap(row => typeof row.symbol === 'string' && row.symbol ? [row.symbol.toUpperCase()] : []);
+    },
+    close() {
+      try { db.close(); } catch { /* ignore */ }
+    },
+  };
 }

@@ -518,3 +518,14 @@
 - **直连无压缩 3 路建连与边缘节点去重率**：确认生产环境下 `feedHealth.transport === "direct"`、`activeConnections / targetConnections` 稳定保持 `3 / 3`（含 `/stream` 与 `/market/stream` 混合直连或自动回退），以及 `dedupDropped` 随行情推送稳定递增且慢副本不触发 15 秒看门狗重连。
 - **交易所排队与网络到达延迟分拆**：在欧美高波动时段记录 `feedHealth.exchangeQueueMs`（`E - T` P50/P90）与 `feedHealth.rawLagMs`（`receivedAt - T` P50/P90），对照单路升级前的对冲 `wsDelayMs` 与逆向滑点分布。
 - **单路轮换零误撤与纯量变快路径占比**：长跑 24 小时确认单条 Binance 边缘连接满 24h 断开重连期间 `outageCount` 不增加、`wsOutageGuarded` 不误触发全仓撤单，并核对 `priceUnchangedTicks` 过滤比例及高波动期进程事件循环延迟表现。
+
+---
+
+## 待实测：Aster 接针引擎移入进程内工作线程（[aster-wick.md](aster-wick.md) 第 18 节，v0.241.0）
+
+只在替身引擎、同线程替身工作线程、真实 `worker_threads` 夹具与单元测试上验证过，尚未在真实服务器和真实资金账户上运行。部署后按以下清单确认，结果回填本节与 [aster-wick.md](aster-wick.md) 第 18 节：
+
+- **线程归属与收益**：专用 Binance 身份启动后页面状态的 `thread` 为 `worker`、复用原油 Binance 时为 `main`；对比升级前后实盘对冲 `prepMs` 与 `roundTripMs` 的 p99 与最大值，并对照「服务器状态」里执行进程事件循环延迟与接针状态里的 `workerLoopDelayMs`（均为 20 ms 采样精度）。
+- **共享请求额度**：接针铺网高峰期间观察 ASTER 配对的 `budget.usedLastMinute` 与 ADL 预留是否仍按每分钟上限一起计数，日志中没有接针请求越过本进程上限。
+- **线程异常退出演练**：在影子或极小额实盘下让工作线程异常退出（例如临时调低堆上限复现内存超限），确认主线程对镜像、账本与交易所挂单列出的标的发出整币撤单、飞书收到「【Aster 接针加急】」、阶段停在 `error` 不自动重启，页面重新录入后冷启动核验正常。
+- **停止与换绑**：服务停止、页面停止后换绑账户时，工作线程在限时内排空退出（日志无「未在限时内退出」），账户锁随线程退出释放，新代只在旧线程退出后启动。

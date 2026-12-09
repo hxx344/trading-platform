@@ -1,0 +1,500 @@
+// Aster wick engine on a worker thread (docs/aster-wick.md section 17): protocol, mirror, numbered writes, crash
+// cleanup and manager wiring. Uses fake engines and stub venues only; nothing reaches a real exchange.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { Worker } from 'node:worker_threads';
+import { AsterClient, type AsterCredentials } from '../src/live/aster-client.ts';
+import { SharedRequestBudget } from '../src/live/shared-budget.ts';
+import { addressOf } from '../src/aster/eip712.ts';
+import type { EngineAsterApi } from '../src/aster-wick/engine.ts';
+import { wickSessionHash } from '../src/aster-wick/engine.ts';
+import { openWickLedgerReader, openWickStore } from '../src/aster-wick/store.ts';
+import { runWickWorker, type WickWorkerBuild } from '../src/aster-wick/worker-main.ts';
+import { WICK_WORKER_KIND, type WickWorkerData } from '../src/aster-wick/worker-protocol.ts';
+import { ContractError, type AccountBinding } from '../src/contracts.ts';
+import type { RunContext } from '../src/executor-module.ts';
+import { openAsterWick } from '../src/service/aster-wick.ts';
+import { WickEngineThread, type SpawnWickWorker, type WickWorkerLike } from '../src/service/aster-wick-thread.ts';
+import { fakeBuild, type FakeEngineHandle, type FakeEngineOptions } from './fixtures/wick-fake-engine.ts';
+
+const KEY = '0x0000000000000000000000000000000000000000000000000000000000000044';
+const ASTER: AsterCredentials = { user: '0xdddddddddddddddddddddddddddddddddddddddd', signer: addressOf(KEY), privateKey: KEY };
+const BINDING: AccountBinding = { venue: 'binance', environment: 'mainnet', accountId: '20001234', accountMode: 'portfolio-margin', credentialVersion: 1 };
+const ACCOUNT = { asterUser: ASTER.user, binanceSource: 'dedicated' as const, binanceAccountId: BINDING.accountId };
+
+const tempDir = () => mkdtempSync(join(tmpdir(), 'tp-wick-thread-'));
+const cleanDir = (dir: string) => { try { rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ } };
+const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+async function waitFor(check: () => boolean, label = '条件', timeoutMs = 5_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!check()) {
+    if (Date.now() > deadline) throw new Error(`等待超时：${label}`);
+    await sleep(10);
+  }
+}
+
+function workerData(dir: string, budget = new SharedRequestBudget({ limitPerMinute: 1200, adlReserve: 200 })): WickWorkerData {
+  return {
+    kind: WICK_WORKER_KIND, dataDir: dir, asterAccountName: 'wick-1', aster: ASTER, binanceBinding: BINDING,
+    binanceCredentials: { apiKey: 'k', apiSecret: 's' }, managed: true, credentialsFingerprint: null, allowAutoResume: true,
+    budget: budget.buffer, signerConcurrency: 4,
+  };
+}
+
+/** A worker bridge that runs runWickWorker on this thread; messages still cross by structured clone. */
+function inThread(build: WickWorkerBuild) {
+  const spawned: { data: WickWorkerData; crash(message?: string): void; worker: WickWorkerLike }[] = [];
+  const spawn: SpawnWickWorker = data => {
+    const toMain = new EventEmitter(), toWorker = new EventEmitter();
+    let dead = false;
+    const deliver = (target: EventEmitter, message: unknown) => {
+      const copy = structuredClone(message);
+      setImmediate(() => { if (!dead) target.emit('message', copy); });
+    };
+    const worker: WickWorkerLike = {
+      postMessage: message => { if (!dead) deliver(toWorker, message); },
+      on: ((event: string, listener: (...args: unknown[]) => void) => { toMain.on(event, listener); return worker; }) as WickWorkerLike['on'],
+      terminate: async () => {
+        if (!dead) {
+          dead = true;
+          toWorker.emit('message', { type: 'stop' });
+          setImmediate(() => toMain.emit('exit', 1));
+        }
+        return 1;
+      },
+    };
+    const port = {
+      postMessage: (message: unknown) => { if (!dead) deliver(toMain, message); },
+      on: (event: string, listener: (message: unknown) => void) => { toWorker.on(event, listener); return port; },
+    };
+    void runWickWorker(port, data, build).then(code => setImmediate(() => {
+      if (dead) return;
+      dead = true;
+      toMain.emit('exit', code);
+    }));
+    spawned.push({
+      data, worker,
+      crash: (message = 'worker crashed') => {
+        dead = true;
+        toWorker.emit('message', { type: 'stop' }); // let the in-thread engine wind down; its messages are dropped
+        toMain.emit('error', new Error(message));
+        toMain.emit('exit', 1);
+      },
+    });
+    return worker;
+  };
+  return { spawn, spawned };
+}
+
+function runContext() {
+  let stopped = false;
+  const waiters = new Set<() => void>();
+  const ctx: RunContext = {
+    stopped: () => stopped,
+    notReady: () => null,
+    pause: ms => new Promise<void>(resolve => {
+      if (stopped) { resolve(); return; }
+      const done = () => { waiters.delete(done); clearTimeout(timer); resolve(); };
+      const timer = setTimeout(done, ms);
+      waiters.add(done);
+    }),
+  };
+  return { ctx, stop: () => { stopped = true; for (const fn of [...waiters]) fn(); } };
+}
+
+// ---- worker loop and bridge, on this thread ---------------------------------------------------------------------
+
+test('工作线程协议：就绪后转发读写，写命令应答前先推镜像，停止后排空并以 0 退出', async () => {
+  const dir = tempDir();
+  let built: FakeEngineHandle | null = null;
+  const { spawn } = inThread(fakeBuild({ quoteSymbols: ['AAAUSDT'] }, handle => { built = handle; }));
+  const logs: string[] = [];
+  const thread = new WickEngineThread(spawn(workerData(dir)), { log: line => logs.push(line), notify: () => undefined });
+  try {
+    assert.equal(await thread.ready, true);
+    assert.equal(thread.mirror?.state.status, 'stopped');
+    assert.deepEqual(thread.mirror?.busySymbols, ['AAAUSDT']);
+    assert.deepEqual(await thread.read('universe', []), { active: [], activeQuotes: [], at: 1 });
+    const started = await thread.write('start', [{ requestId: 'req-1', mode: 'shadow' }, 'sess-1']) as { status: string };
+    assert.equal(started.status, 'shadow');
+    assert.equal(thread.mirror?.state.status, 'shadow', '镜像在应答之前已更新');
+    assert.deepEqual(built!.calls, ['universe', 'start:req-1:sess-1']);
+    await assert.rejects(thread.write('saveConfig', [{}, 'sess-1']), (error: unknown) =>
+      error instanceof ContractError && error.status === 409 && error.code === 'revision_conflict');
+    const refused = await thread.tryBeginDeactivate();
+    assert.equal(refused.ok, false, '运行中拒绝停用');
+    thread.stop();
+    const exit = await thread.waitExit(5_000);
+    assert.deepEqual({ code: exit.code, controlled: exit.controlled, failed: exit.failedMessage }, { code: 0, controlled: true, failed: null });
+    assert.equal(built!.drains(), 1);
+    await assert.rejects(thread.read('universe', []), (error: unknown) => error instanceof ContractError && error.status === 503);
+  } finally {
+    cleanDir(dir);
+  }
+});
+
+test('工作线程协议：初始化失败报原因并以 3 退出；停止中的初始化失败不算失败', async () => {
+  const dir = tempDir();
+  try {
+    const failing = inThread(fakeBuild({ initialize: async () => { throw new ContractError(409, 'unsettled', '本地账本归属不符'); } }));
+    const thread = new WickEngineThread(failing.spawn(workerData(dir)), { log: () => undefined, notify: () => undefined });
+    assert.equal(await thread.ready, false);
+    const exit = await thread.exited;
+    assert.equal(exit.code, 3);
+    assert.equal(exit.controlled, true);
+    assert.match(exit.failedMessage ?? '', /本地账本归属不符/);
+
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const slow = inThread(fakeBuild({ initialize: async signal => { await gate; if (signal.aborted) throw new Error('aborted'); } }));
+    const stopping = new WickEngineThread(slow.spawn(workerData(dir)), { log: () => undefined, notify: () => undefined });
+    await assert.rejects(stopping.write('start', [{ requestId: 'r', mode: 'shadow' }, 's']), (error: unknown) =>
+      error instanceof ContractError && error.status === 503, '就绪前的写命令被工作线程拒绝');
+    stopping.stop();
+    release();
+    const stoppedExit = await stopping.exited;
+    assert.deepEqual({ code: stoppedExit.code, controlled: stoppedExit.controlled, failed: stoppedExit.failedMessage }, { code: 0, controlled: true, failed: null });
+  } finally {
+    cleanDir(dir);
+  }
+});
+
+test('线程桥：读超时 503、写超时与线程消失都报结果未知、停用无应答算拒绝、超时强制结束算失控', async () => {
+  const toMain = new EventEmitter();
+  const posted: unknown[] = [];
+  let terminated = 0;
+  const worker: WickWorkerLike = {
+    postMessage: message => { posted.push(message); },
+    on: ((event: string, listener: (...args: unknown[]) => void) => { toMain.on(event, listener); return worker; }) as WickWorkerLike['on'],
+    terminate: async () => { terminated++; setImmediate(() => toMain.emit('exit', 0)); return 0; },
+  };
+  const notices: string[] = [];
+  const thread = new WickEngineThread(worker, { log: () => undefined, notify: (category, text) => notices.push(`${category}:${text}`) },
+    { readTimeoutMs: 30, writeTimeoutMs: 40, controlTimeoutMs: 30 });
+  toMain.emit('message', { type: 'notify', category: 'other', text: '不合法的类别被丢弃' });
+  toMain.emit('message', { type: 'notify', category: 'aster-wick-fault', text: '告警转交' });
+  toMain.emit('message', { type: 'reply', id: 999, ok: true, value: 1 }); // nobody waits for it
+  assert.deepEqual(notices, ['aster-wick-fault:告警转交']);
+
+  await assert.rejects(thread.read('universe', []), (error: unknown) => error instanceof ContractError && error.status === 503 && error.code === 'unavailable');
+  await assert.rejects(thread.write('start', [{}, 's']), (error: unknown) => error instanceof ContractError && error.status === 503 && error.code === 'result_unknown');
+  assert.deepEqual(await thread.tryBeginDeactivate(), { ok: false, reasons: ['Aster 接针工作线程未及时应答，请稍后重试'] });
+
+  const pendingWrite = thread.write('stop', [{}, 's']);
+  thread.stop();
+  thread.stop();
+  assert.equal(posted.filter(message => (message as { type: string }).type === 'stop').length, 1, '停止只发一次');
+  const exit = await thread.waitExit(20);
+  assert.equal(terminated, 1);
+  assert.equal(exit.terminated, true);
+  assert.equal(exit.controlled, false, '强制结束即使退出码为 0 也算失控');
+  await assert.rejects(pendingWrite, (error: unknown) => error instanceof ContractError && error.code === 'result_unknown');
+});
+
+test('真实工作线程：协议跨线程结构化克隆，未捕获异常按失控退出', async () => {
+  const dir = tempDir();
+  const fixture = new URL('./fixtures/aster-wick-worker-fixture.ts', import.meta.url);
+  const spawnFixture = (fake: FakeEngineOptions) => new Worker(fixture, {
+    workerData: { ...workerData(dir), kind: 'fixture', fake }, env: {}, execArgv: [],
+  });
+  try {
+    const healthy = new WickEngineThread(spawnFixture({}), { log: () => undefined, notify: () => undefined });
+    assert.equal(await healthy.ready, true);
+    assert.equal((await healthy.write('start', [{ requestId: 'r-1', mode: 'shadow' }, 's']) as { status: string }).status, 'shadow');
+    await assert.rejects(healthy.write('saveConfig', [{}, 's']), (error: unknown) => error instanceof ContractError && error.code === 'revision_conflict');
+    healthy.stop();
+    const clean = await healthy.waitExit(10_000);
+    assert.deepEqual({ code: clean.code, controlled: clean.controlled }, { code: 0, controlled: true });
+
+    const crashing = new WickEngineThread(spawnFixture({ crashOnUniverse: true }), { log: () => undefined, notify: () => undefined });
+    assert.equal(await crashing.ready, true);
+    await crashing.read('universe', []).catch(() => undefined);
+    const crashed = await crashing.waitExit(10_000);
+    assert.equal(crashed.controlled, false);
+    assert.notEqual(crashed.code, 0);
+    assert.match(crashed.error ?? '', /fixture crash/);
+  } finally {
+    cleanDir(dir);
+  }
+});
+
+test('真实工作线程：接针工作线程入口在空环境与无启动参数下可加载', async () => {
+  const worker = new Worker(new URL('../src/aster-wick/worker-main.ts', import.meta.url), { workerData: null, env: {}, execArgv: [] });
+  const code = await new Promise<number>((resolve, reject) => { worker.once('exit', resolve); worker.once('error', reject); });
+  assert.equal(code, 0);
+});
+
+// ---- ledger reader ------------------------------------------------------------------------------------------------
+
+test('只读账本：查编号命令与未结束实盘挂单标的，不建库不写库', () => {
+  const dir = tempDir();
+  try {
+    assert.equal(openWickLedgerReader(dir), null, '账本不存在时不创建');
+    const store = openWickStore(dir, Date.now, ACCOUNT);
+    store.saveCommand({
+      requestId: 'req-1', operation: 'start', digest: 'd', state: 'accepted', rejectionCode: null, referenceKind: 'session',
+      referenceId: 'wk-s-1', acceptedAt: 1, responseJson: '{"status":"shadow"}', sessionDigest: wickSessionHash('sess-1'),
+    });
+    const order = {
+      clientOrderId: 'wk-c-1', exchangeOrderId: null, mode: 'live' as const, symbol: 'bbbusdt', role: 'catch' as const, tier: 1, side: 'buy' as const,
+      price: '1', qty: '10', filledQty: '0', accountedQty: '0', avgPrice: null, anchorPrice: '1', targetBps: 100, status: 'new' as const,
+      positionId: null, createdAt: 1, updatedAt: 1, closedAt: null,
+    };
+    store.upsertOrder(order);
+    store.upsertOrder({ ...order, clientOrderId: 'wk-c-2', symbol: 'CCCUSDT', status: 'canceled', closedAt: 2 });
+    store.upsertOrder({ ...order, clientOrderId: 'wk-c-3', symbol: 'DDDUSDT', mode: 'shadow' });
+    const reader = openWickLedgerReader(dir)!;
+    try {
+      assert.equal(reader.command('req-1')?.responseJson, '{"status":"shadow"}');
+      assert.equal(reader.command('req-2'), null);
+      assert.deepEqual(reader.liveOrderSymbols(), ['BBBUSDT']);
+      const before = store.getCommand('req-1');
+      assert.deepEqual(before?.sessionDigest, wickSessionHash('sess-1'));
+    } finally {
+      reader.close();
+      store.close();
+    }
+    const raw = new DatabaseSync(join(dir, 'aster-wick.sqlite'), { readOnly: true });
+    try {
+      assert.equal((raw.prepare('SELECT COUNT(*) AS n FROM wick_commands').get() as { n: number }).n, 1);
+    } finally {
+      raw.close();
+    }
+  } finally {
+    cleanDir(dir);
+  }
+});
+
+// ---- manager wiring ------------------------------------------------------------------------------------------------
+
+function stubAster(openSymbols: () => string[], cancels: string[], failFirst: Set<string> = new Set()): EngineAsterApi {
+  return {
+    async allOpenOrdersDetailed() {
+      return openSymbols().map(symbol => ({ symbol, clientOrderId: 'x', orderId: '1', side: 'buy', positionSide: 'BOTH', price: '1', quantity: '1', filledQuantity: '0' }));
+    },
+    async cancelAllOpenOrders(_account: string, symbol: string) {
+      cancels.push(symbol);
+      if (failFirst.delete(symbol)) throw new Error('网关超时');
+    },
+  } as unknown as EngineAsterApi;
+}
+
+function openManager(dir: string, spawn: SpawnWickWorker, aster: EngineAsterApi, extra: Record<string, unknown> = {}) {
+  const logs: string[] = [];
+  const alerts: { category: string; text: string }[] = [];
+  const locks = new Set<string>();
+  const client = new AsterClient({ budget: new SharedRequestBudget({ limitPerMinute: 1200, adlReserve: 200 }) });
+  const manager = openAsterWick({
+    config: { asterAccount: 'wick-1', binanceSource: 'dedicated', binanceAccount: BINDING },
+    asterCredentials: ASTER,
+    dedicatedBinanceCredentials: { apiKey: 'dedicated-key', apiSecret: 'dedicated-secret' },
+    otherAddresses: () => [],
+    asterClient: client,
+    executorDb: new DatabaseSync(':memory:'),
+  }, dir, {
+    spawnEngineWorker: spawn,
+    createAster: () => aster,
+    crashCancelRetryDelaysMs: [5, 5],
+    locks: (async (items: readonly { venue: string; accountId: string }[]) => {
+      const keys = items.map(item => `${item.venue}:${item.accountId}`);
+      for (const key of keys) locks.add(key);
+      return { release: () => { for (const key of keys) locks.delete(key); } };
+    }) as never,
+    ...extra,
+  }, {
+    log: line => logs.push(line),
+    notify: (category, text) => alerts.push({ category, text }),
+  });
+  return { manager, logs, alerts, locks };
+}
+
+const setupStage = (manager: ReturnType<typeof openAsterWick>) => (manager.views.state() as { setup: { stage: string; error: string | null } }).setup;
+
+test('管理器：专用 Binance 身份跑在工作线程，状态读镜像，编号写入走只读账本核对，停服排空', async () => {
+  const dir = tempDir();
+  const ledger = openWickStore(dir, Date.now, ACCOUNT);
+  ledger.saveCommand({
+    requestId: 'req-9', operation: 'start', digest: 'd', state: 'accepted', rejectionCode: null, referenceKind: 'session',
+    referenceId: 'wk-s-1', acceptedAt: 5, responseJson: '{"status":"shadow"}', sessionDigest: wickSessionHash('sess-1'),
+  });
+  ledger.close();
+  let built: FakeEngineHandle | null = null;
+  const bridge = inThread(fakeBuild({ quoteSymbols: ['AAAUSDT'] }, handle => { built = handle; }));
+  const { manager, alerts, locks } = openManager(dir, bridge.spawn, stubAster(() => [], []));
+  const { ctx, stop } = runContext();
+  const running = manager.loop(ctx);
+  try {
+    await waitFor(() => setupStage(manager).stage === 'ready', '工作线程就绪');
+    assert.equal(bridge.spawned.length, 1);
+    assert.equal(bridge.spawned[0]!.data.signerConcurrency, 4);
+    assert.ok(bridge.spawned[0]!.data.budget instanceof SharedArrayBuffer);
+    assert.equal(manager.engine(), null, '主线程没有引擎实例');
+    const state = manager.views.state() as { thread: string; status: string; workerLoopDelayMs: unknown };
+    assert.equal(state.thread, 'worker');
+    assert.equal(state.status, 'stopped');
+    assert.deepEqual([...manager.busySymbols()], ['AAAUSDT']);
+    assert.equal(manager.usesOilBinance(), false);
+    assert.ok(locks.has(`aster:${ASTER.user}`) && locks.has(`binance:${BINDING.accountId}`), '主线程持有账户锁');
+
+    assert.deepEqual(await manager.views.universe(), { active: [], activeQuotes: [], at: 1 });
+    const started = await manager.views.start({ requestId: 'req-10', mode: 'shadow' }, 'sess-1') as { status: string };
+    assert.equal(started.status, 'shadow');
+    assert.deepEqual(built!.calls.at(-1), 'start:req-10:sess-1');
+    assert.deepEqual(manager.busy(), ['Aster 接针正在影子模式运行']);
+
+    const status = manager.views.tradeRequestStatus('start', 'req-9', 'sess-1');
+    assert.equal(status.state, 'accepted');
+    assert.deepEqual(status.state === 'accepted' ? status.result : null, { state: 'available', value: { status: 'shadow' } });
+    assert.deepEqual(manager.views.tradeRequestStatus('start', 'req-9', 'sess-2'), { state: 'unknown' }, '别的会话看不到回执');
+    assert.deepEqual(manager.views.tradeRequestStatus('stop', 'req-9', 'sess-1'), { state: 'unknown' });
+    assert.deepEqual(manager.views.tradeRequestStatus('start', 'req-404', 'sess-1'), { state: 'unknown' });
+  } finally {
+    stop();
+    await manager.drain();
+    await running;
+    cleanDir(dir);
+  }
+  assert.equal(built!.drains(), 1, '停服时工作线程内排空一次');
+  assert.equal(alerts.filter(alert => alert.category === 'aster-wick-fault').length, 0);
+  assert.equal(locks.size, 0, '工作线程退出后释放账户锁');
+});
+
+test('管理器：工作线程崩溃后主线程按镜像、账本与交易所挂单整币撤单，加急告警，不自动重启', async () => {
+  const dir = tempDir();
+  const ledger = openWickStore(dir, Date.now, ACCOUNT);
+  ledger.upsertOrder({
+    clientOrderId: 'wk-c-1', exchangeOrderId: null, mode: 'live', symbol: 'BBBUSDT', role: 'catch', tier: 1, side: 'buy',
+    price: '1', qty: '10', filledQty: '0', accountedQty: '0', avgPrice: null, anchorPrice: '1', targetBps: 100, status: 'new',
+    positionId: null, createdAt: 1, updatedAt: 1, closedAt: null,
+  });
+  ledger.close();
+  const bridge = inThread(fakeBuild({ mode: 'live', quoteSymbols: ['AAAUSDT'] }));
+  const cancels: string[] = [];
+  let venueOpen = ['CCCUSDT'];
+  const aster = stubAster(() => venueOpen, cancels, new Set(['AAAUSDT']));
+  const { manager, alerts } = openManager(dir, bridge.spawn, aster);
+  const { ctx, stop } = runContext();
+  const running = manager.loop(ctx);
+  try {
+    await waitFor(() => setupStage(manager).stage === 'ready', '工作线程就绪');
+    await manager.views.start({ requestId: 'req-1', mode: 'live' }, 'sess-1');
+    const write = manager.views.stop({ requestId: 'req-2', expectedSessionId: 'wk-s-1' }, 'sess-1');
+    bridge.spawned[0]!.crash('Worker terminated due to reaching memory limit: JS heap out of memory');
+    await assert.rejects(write, (error: unknown) => error instanceof ContractError && error.code === 'result_unknown', '在途写命令按结果未知返回');
+    await waitFor(() => setupStage(manager).stage === 'error', '阶段置为 error');
+    assert.deepEqual([...new Set(cancels)].sort(), ['AAAUSDT', 'BBBUSDT', 'CCCUSDT']);
+    assert.equal(cancels.filter(symbol => symbol === 'AAAUSDT').length, 2, '失败的整币撤单有界重试');
+    const fault = alerts.filter(alert => alert.category === 'aster-wick-fault');
+    assert.equal(fault.length, 1);
+    assert.match(fault[0]!.text, /加急.*工作线程异常退出.*memory limit.*3 个标的.*复核仍有挂单：CCCUSDT/);
+    assert.match(setupStage(manager).error ?? '', /工作线程异常退出/);
+    assert.throws(() => manager.views.universe(), (error: unknown) => error instanceof ContractError && error.status === 503);
+    assert.ok(manager.busy().some(reason => reason.includes('未终结实盘挂单')), '账本仍有未终结挂单时模块开关拒绝关闭');
+    venueOpen = [];
+    await sleep(200);
+    assert.equal(bridge.spawned.length, 1, '不自动重启');
+  } finally {
+    stop();
+    await manager.drain();
+    await running;
+    cleanDir(dir);
+  }
+});
+
+test('管理器：停止时工作线程未在限时内退出则强制结束并按崩溃撤单', async () => {
+  const dir = tempDir();
+  let built: FakeEngineHandle | null = null;
+  const bridge = inThread(fakeBuild({ mode: 'live', quoteSymbols: ['EEEUSDT'], hangDrain: true }, handle => { built = handle; }));
+  const cancels: string[] = [];
+  const { manager, alerts } = openManager(dir, bridge.spawn, stubAster(() => [], cancels), { workerExitWaitMs: 50 });
+  const { ctx, stop } = runContext();
+  const running = manager.loop(ctx);
+  try {
+    await waitFor(() => setupStage(manager).stage === 'ready', '工作线程就绪');
+  } finally {
+    stop();
+    await manager.drain();
+    await running;
+    built!.releaseDrain();
+    cleanDir(dir);
+  }
+  assert.deepEqual(cancels, ['EEEUSDT']);
+  assert.match(alerts.find(alert => alert.category === 'aster-wick-fault')?.text ?? '', /未在限时内退出/);
+});
+
+test('管理器：复用原油 Binance 或注入测试连接器时保持主线程', async () => {
+  const dir = tempDir();
+  let spawns = 0;
+  const { manager } = openManager(dir, () => { spawns++; throw new Error('不应启动工作线程'); }, stubAster(() => [], []), {
+    engineThread: 'main',
+    fetchImpl: (async () => new Response('[]', { status: 200 })) as typeof fetch,
+    createBinance: () => ({}) as never,
+  });
+  const { ctx, stop } = runContext();
+  const running = manager.loop(ctx);
+  try {
+    await sleep(100);
+    assert.equal(spawns, 0);
+  } finally {
+    stop();
+    await manager.drain();
+    await running;
+    cleanDir(dir);
+  }
+});
+
+test('管理器：页面换绑时工作线程内原子判定停用，运行中拒绝，停止后旧线程退出才起新线程', async () => {
+  const dir = tempDir();
+  const engines: FakeEngineHandle[] = [];
+  const bridge = inThread(fakeBuild({}, handle => { engines.push(handle); }));
+  const client = new AsterClient({ budget: new SharedRequestBudget({ limitPerMinute: 1200, adlReserve: 200 }) });
+  const manager = openAsterWick({
+    otherAddresses: () => [],
+    asterClient: client,
+    executorDb: new DatabaseSync(':memory:'),
+  }, dir, {
+    spawnEngineWorker: bridge.spawn,
+    createAster: () => stubAster(() => [], []),
+    locks: (async () => ({ release() {} })) as never,
+  }, { log: () => undefined, notify: () => undefined });
+  const { ctx, stop } = runContext();
+  const running = manager.loop(ctx);
+  const body = (user: string, key: string, accountId: string, confirm?: string) => ({
+    ...(confirm ? { confirm } : {}),
+    asterAccountName: 'wick-page', asterUser: user, asterPrivateKey: key, binanceSource: 'dedicated',
+    binanceAccountId: accountId, binanceAccountMode: 'standard',
+    binanceApiKey: 'pageBinanceKeyValueABCDEF1234567890abcdef', binanceApiSecret: 'pageBinanceSecretValueFEDCBA0987654321abcd',
+  });
+  const KEY_2 = '0x0000000000000000000000000000000000000000000000000000000000000055';
+  const USER_2 = '0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee';
+  try {
+    await manager.views.setup(body(ASTER.user, KEY, '20005555'));
+    await waitFor(() => setupStage(manager).stage === 'ready', '首个工作线程就绪');
+    assert.equal(bridge.spawned.length, 1);
+    assert.ok(bridge.spawned[0]!.data.credentialsFingerprint, '页面凭据把文件指纹交给工作线程核对（L207）');
+    assert.equal(bridge.spawned[0]!.data.managed, false);
+    assert.equal(bridge.spawned[0]!.data.allowAutoResume, false, '页面录入后的首代不自动恢复');
+
+    await manager.views.start({ requestId: 'req-run', mode: 'shadow' }, 'sess-1');
+    await assert.rejects(manager.views.setup(body(USER_2, KEY_2, '20006666', ASTER.user)), (error: unknown) =>
+      error instanceof ContractError && error.status === 409 && error.code === 'busy');
+    assert.equal(bridge.spawned.length, 1, '运行中拒绝换绑，旧线程照常');
+    assert.equal(engines[0]!.status(), 'shadow');
+
+    await manager.views.stop({ requestId: 'req-stop', expectedSessionId: 'wk-s-1' }, 'sess-1');
+    await manager.views.setup(body(USER_2, KEY_2, '20006666', ASTER.user));
+    assert.equal(engines[0]!.drains(), 1, '旧线程已排空退出后 setup 才返回');
+    await waitFor(() => setupStage(manager).stage === 'ready' && bridge.spawned.length === 2, '新工作线程就绪');
+    assert.equal(bridge.spawned[1]!.data.aster.user, USER_2);
+  } finally {
+    stop();
+    await manager.drain();
+    await running;
+    cleanDir(dir);
+  }
+});

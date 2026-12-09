@@ -1,0 +1,294 @@
+// aster-wick engine worker thread (docs/aster-wick.md section 17): runs one engine generation for a dedicated Binance
+// identity on its own event loop: its own AsterClient on the shared request budget, the Aster user stream, the
+// Binance hedge connector, both public feeds, and the only write connection to aster-wick.sqlite.
+// Spawned by src/service/aster-wick-thread.ts with `env: {}` and `execArgv: []` (L207/L211).
+import { monitorEventLoopDelay } from 'node:perf_hooks';
+import { isMainThread, parentPort, workerData } from 'node:worker_threads';
+import { AsterClient } from '../aster/client.ts';
+import { AsterTradingConnector } from '../aster/trading.ts';
+import { ContractError } from '../contracts.ts';
+import type { RunContext } from '../executor-module.ts';
+import { createBinanceConnector } from '../live/binance.ts';
+import { SharedRequestBudget } from '../live/shared-budget.ts';
+import { runUserStream } from '../service/stream.ts';
+import { WickEngine } from './engine.ts';
+import { readVenueBinanceL205 } from './scanner.ts';
+import { credentialsFingerprintMatches } from './setup.ts';
+import { sanitizeErrorText } from './types.ts';
+import {
+  WICK_WORKER_EXIT_DRAINED,
+  WICK_WORKER_EXIT_FAILED,
+  isWickWorkerData,
+  isWickWorkerRequest,
+  toWorkerError,
+  type LoopDelayMs,
+  type WickWorkerData,
+  type WickWorkerMessage,
+  type WickWorkerMirror,
+  type WickWorkerOp,
+  type WickWorkerRequest,
+} from './worker-protocol.ts';
+
+/** The part of WickEngine the worker loop drives; tests supply a stand-in. */
+export type WorkerEngine = Pick<WickEngine,
+  | 'initialize' | 'runLoop' | 'beginStop' | 'drain' | 'stateView' | 'busy' | 'busySymbols' | 'isHalted'
+  | 'deactivationBlockers' | 'tryBeginDeactivate' | 'universeView' | 'historyView' | 'telemetryView'
+  | 'recordingSummaryView' | 'recordingSessionsView' | 'recordingExportView' | 'positionOrdersView'
+  | 'saveConfig' | 'start' | 'pause' | 'stop' | 'emergencyCancel' | 'forceUnwindPosition' | 'dismissPosition'>;
+
+export interface WickWorkerHooks {
+  log(line: string): void;
+  notify(category: 'aster-wick-fault' | 'aster-wick-progress', text: string): void;
+  onStateChange(): void;
+  stopped(): boolean;
+  pause(ms: number): Promise<void>;
+}
+
+export interface WickWorkerParts {
+  engine: WorkerEngine;
+  /** Live symbols with orders in the engine's ledger (unclosed wick_orders rows); [] once the store is closed. */
+  ledgerOrderSymbols(): string[];
+  /** Background tasks (the user stream) awaited after the drain. */
+  background: Promise<unknown>[];
+}
+
+export type WickWorkerBuild = (data: WickWorkerData, hooks: WickWorkerHooks) => WickWorkerParts;
+
+export interface WickWorkerPort {
+  postMessage(message: unknown): void;
+  on(event: 'message', listener: (message: unknown) => void): unknown;
+}
+
+const MIRROR_INTERVAL_MS = 1_000;
+const LOOP_WINDOW_MS = 10 * 60_000;
+const round = (ns: number): number => Math.round(ns / 1e5) / 10;
+
+function dispatch(engine: WorkerEngine, op: WickWorkerOp, args: unknown[]): unknown {
+  const a = args as never[];
+  switch (op) {
+    case 'universe': return engine.universeView();
+    case 'history': return engine.historyView(a[0]!);
+    case 'telemetry': return engine.telemetryView(a[0]!, a[1]);
+    case 'recordingSummary': return engine.recordingSummaryView(a[0]!);
+    case 'recordingSessions': return engine.recordingSessionsView(a[0]!);
+    case 'recordingExport': return engine.recordingExportView(a[0]!);
+    case 'positionOrders': return engine.positionOrdersView(a[0]!, a[1]!);
+    case 'saveConfig': return engine.saveConfig(a[0]!, a[1]!);
+    case 'start': return engine.start(a[0]!, a[1]!);
+    case 'pause': return engine.pause(a[0]!, a[1]!);
+    case 'stop': return engine.stop(a[0]!, a[1]!);
+    case 'emergencyCancel': return engine.emergencyCancel(a[0]!, a[1]!);
+    case 'forceUnwindPosition': return engine.forceUnwindPosition(a[0]!, a[1]!);
+    case 'dismissPosition': return engine.dismissPosition(a[0]!, a[1]!);
+    case 'tryBeginDeactivate': return engine.tryBeginDeactivate();
+  }
+}
+
+/**
+ * Runs one engine generation on this thread and serves the main thread's calls. Resolves with the exit code once the
+ * engine has drained (its orders cancelled and the store closed).
+ */
+export async function runWickWorker(port: WickWorkerPort, data: WickWorkerData, build: WickWorkerBuild): Promise<number> {
+  const post = (message: WickWorkerMessage): void => {
+    try { port.postMessage(message); } catch { /* the main thread is gone */ }
+  };
+  const loop = monitorEventLoopDelay({ resolution: 20 });
+  loop.enable();
+  let loopSince = Date.now();
+  const loopDelay = (): LoopDelayMs | null => {
+    if (loop.count === 0) return null;
+    const value = { mean: round(loop.mean), p99: round(loop.percentile(99)), max: round(loop.max) };
+    if (Date.now() - loopSince >= LOOP_WINDOW_MS) { loop.reset(); loopSince = Date.now(); }
+    return value;
+  };
+
+  const abort = new AbortController();
+  let stopRequested = false;
+  const stopped = (): boolean => stopRequested || abort.signal.aborted;
+  const pause = (ms: number): Promise<void> => new Promise<void>(resolve => {
+    if (abort.signal.aborted) { resolve(); return; }
+    const done = () => { clearTimeout(timer); abort.signal.removeEventListener('abort', done); resolve(); };
+    const timer = setTimeout(done, ms);
+    abort.signal.addEventListener('abort', done, { once: true });
+  });
+
+  let parts: WickWorkerParts | null = null;
+  let ready = false;
+
+  const mirror = (): WickWorkerMirror | null => {
+    if (!parts) return null;
+    try {
+      const { engine } = parts;
+      const state = engine.stateView();
+      const orderSymbols = new Set(parts.ledgerOrderSymbols());
+      if (state.mode === 'live') for (const quote of state.activeQuotes) orderSymbols.add(quote.symbol);
+      for (const position of state.positions) if (position.mode === 'live') orderSymbols.add(position.symbol);
+      return {
+        state,
+        busy: engine.busy(),
+        busySymbols: [...engine.busySymbols()],
+        halted: engine.isHalted(),
+        deactivationBlockers: engine.deactivationBlockers(),
+        orderSymbols: [...orderSymbols],
+        loopDelayMs: loopDelay(),
+        at: Date.now(),
+      };
+    } catch (cause) {
+      post({ type: 'log', line: `aster-wick: 工作线程状态镜像生成失败：${sanitizeErrorText(cause, 160)}` });
+      return null;
+    }
+  };
+  const pushMirror = (): void => {
+    const value = mirror();
+    if (value) post({ type: 'mirror', mirror: value });
+  };
+  let pushQueued = false;
+  const queuePush = (): void => {
+    if (pushQueued) return;
+    pushQueued = true;
+    setImmediate(() => { pushQueued = false; pushMirror(); });
+  };
+  const timer = setInterval(pushMirror, MIRROR_INTERVAL_MS);
+
+  const handleCall = async (msg: Extract<WickWorkerRequest, { type: 'call' }>): Promise<void> => {
+    try {
+      if (!parts || !ready) throw new ContractError(503, 'unavailable', 'Aster 接针正在初始化核对或正在停止，请稍候几秒');
+      const value = await dispatch(parts.engine, msg.op, msg.args);
+      // The main thread's mirror reflects the command before its HTTP answer goes out.
+      pushMirror();
+      try {
+        port.postMessage({ type: 'reply', id: msg.id, ok: true, value } satisfies WickWorkerMessage);
+      } catch (cause) {
+        post({ type: 'reply', id: msg.id, ok: false, error: { status: null, code: null, message: `应答无法跨线程传递：${sanitizeErrorText(cause, 120)}` } });
+      }
+    } catch (cause) {
+      pushMirror();
+      post({ type: 'reply', id: msg.id, ok: false, error: toWorkerError(cause) });
+    }
+  };
+
+  port.on('message', raw => {
+    if (!isWickWorkerRequest(raw)) return;
+    if (raw.type === 'stop') {
+      stopRequested = true;
+      parts?.engine.beginStop();
+      abort.abort();
+      return;
+    }
+    void handleCall(raw);
+  });
+
+  let exitCode = WICK_WORKER_EXIT_DRAINED;
+  try {
+    parts = build(data, {
+      log: line => post({ type: 'log', line }),
+      notify: (category, text) => post({ type: 'notify', category, text }),
+      onStateChange: queuePush,
+      stopped,
+      pause,
+    });
+    await parts.engine.initialize(abort.signal);
+    if (!stopped()) {
+      ready = true;
+      const first = mirror();
+      if (!first) throw new Error('工作线程首个状态镜像生成失败');
+      post({ type: 'ready', mirror: first });
+      const ctx: RunContext = { stopped, pause, notReady: () => null };
+      await parts.engine.runLoop(ctx);
+    }
+  } catch (cause) {
+    if (!stopped()) {
+      exitCode = WICK_WORKER_EXIT_FAILED;
+      post({ type: 'failed', message: sanitizeErrorText(cause, 200) });
+    }
+  } finally {
+    ready = false;
+    abort.abort();
+    if (parts) {
+      try { await parts.engine.drain(); } catch { /* drain is best effort and bounded */ }
+      await Promise.allSettled(parts.background);
+      pushMirror();
+    }
+    clearInterval(timer);
+    loop.disable();
+  }
+  return exitCode;
+}
+
+/** The production engine for a dedicated Binance identity. */
+export const buildWickWorkerEngine: WickWorkerBuild = (data, hooks) => {
+  const client = new AsterClient({ budget: SharedRequestBudget.attach(data.budget) });
+  client.setSignerConcurrency(data.aster.signer, data.signerConcurrency);
+  const user = data.aster.user.toLowerCase();
+  const asterTrading = new AsterTradingConnector({
+    client,
+    credentials: accountId => {
+      if (accountId.toLowerCase() !== user) throw new Error(`Aster 接针连接器拒绝访问非专用账户 ***${accountId.slice(-4)}`);
+      return data.aster;
+    },
+  });
+  const binance = createBinanceConnector({ nativeSpreads: true, allowMultiplierCrypto: true, credentials: () => data.binanceCredentials });
+  const fingerprint = data.credentialsFingerprint;
+  const intact = (): boolean => fingerprint !== null && credentialsFingerprintMatches(data.dataDir, fingerprint);
+  let streamConnected = false;
+  let engineRef: WickEngine | null = null;
+  const engine = new WickEngine({
+    dataDir: data.dataDir,
+    asterAccountName: data.asterAccountName,
+    asterAccountId: data.aster.user,
+    binanceSource: 'dedicated',
+    binanceBinding: data.binanceBinding,
+    aster: asterTrading,
+    binance,
+    isAsterStreamHealthy: () => streamConnected,
+    beforeStartCheck: data.managed
+      ? undefined
+      : () => {
+          if (!intact()) {
+            throw new ContractError(409, 'credentials_missing', '磁盘上的 Aster 接针凭据文件已被移除、改写或权限异常，请重新录入账户凭据后再启动');
+          }
+        },
+    isCredentialsValid: data.managed ? undefined : intact,
+    allowAutoResume: data.allowAutoResume,
+    onAlert: hooks.notify,
+    log: line => hooks.log(`[aster-wick] ${line}`),
+    onStateChange: hooks.onStateChange,
+    l205Check: async signal => {
+      const ownLiveSyms = new Set(engineRef?.store.listActivePositions('live').map(p => p.symbol) ?? []);
+      return { blocked: await readVenueBinanceL205(binance, data.binanceBinding, ownLiveSyms, signal) };
+    },
+  });
+  engineRef = engine;
+  const stream = runUserStream({
+    client,
+    credentials: data.aster,
+    accountId: data.aster.user,
+    push: (accountId, event) => asterTrading.push(accountId, event),
+    stopped: hooks.stopped,
+    pause: hooks.pause,
+    log: line => hooks.log(`[aster-wick] ${line}`),
+    onState: connected => { streamConnected = connected; },
+  }).catch(cause => {
+    if (!hooks.stopped()) hooks.log(`aster-wick: 用户流退出：${sanitizeErrorText(cause, 160)}`);
+  });
+  return {
+    engine,
+    background: [stream],
+    ledgerOrderSymbols: () => {
+      try {
+        return [...new Set(engine.store.listActiveOrders('live').map(order => order.symbol))];
+      } catch {
+        return [];
+      }
+    },
+  };
+};
+
+if (!isMainThread && parentPort && isWickWorkerData(workerData)) {
+  const port = parentPort;
+  runWickWorker(port, workerData, buildWickWorkerEngine).then(
+    code => process.exit(code),
+    // Not a drained exit: the main thread treats it like a crash and cancels the account's orders itself.
+    () => process.exit(1),
+  );
+}

@@ -144,6 +144,8 @@ export interface WickEngineDeps {
   allowAutoResume?: boolean;
   /** Optional custom recording sink factory (defaults to dedicated worker thread). */
   recordingSinkFactory?: (retentionMs: number) => WickRecordingSinkFactory;
+  /** Called synchronously whenever the engine status changes (the worker thread pushes its state mirror on it). */
+  onStateChange?: () => void;
 }
 
 export interface DailyStatsSummary {
@@ -199,7 +201,9 @@ export interface WickStateView {
   updatedAt: number;
 }
 
-const sessionHash = (sessionId: string): string => createHash('sha256').update(sessionId).digest('hex');
+/** How a numbered command records its caller (read back by the main thread's ledger reader, docs/aster-wick.md 17.3). */
+export const wickSessionHash = (sessionId: string): string => createHash('sha256').update(sessionId).digest('hex');
+const sessionHash = wickSessionHash;
 
 function mapRejectionCode(error: ContractError): 'invalid_request' | 'precondition_failed' | 'not_permitted' {
   if (error.status === 400) return 'invalid_request';
@@ -236,7 +240,14 @@ export class WickEngine {
   readonly hedger: WickHedger;
   readonly unwinder: WickUnwinder;
 
-  private status: WickEngineStatus = 'stopped';
+  private statusValue: WickEngineStatus = 'stopped';
+  private readonly onStateChange: () => void;
+  private get status(): WickEngineStatus { return this.statusValue; }
+  private set status(next: WickEngineStatus) {
+    if (next === this.statusValue) return;
+    this.statusValue = next;
+    try { this.onStateChange(); } catch { /* a mirror push never breaks the engine */ }
+  }
   private mode: WickMode = 'shadow';
   private sessionSeq = 0;
   private sessionId = 'wk-s-0';
@@ -318,6 +329,7 @@ export class WickEngine {
     this.preflightTimeoutMs = deps.preflightTimeoutMs ?? PREFLIGHT_TIMEOUT_MS;
     this.asterStreamWarmupMs = deps.asterStreamWarmupMs ?? ASTER_STREAM_WARMUP_MS;
     this.allowAutoResume = deps.allowAutoResume ?? true;
+    this.onStateChange = deps.onStateChange ?? (() => undefined);
 
     this.store = openWickStore(deps.dataDir, this.now, {
       asterUser: this.asterAccountId, binanceSource: this.binanceSource, binanceAccountId: this.binanceBinding.accountId,

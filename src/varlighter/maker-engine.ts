@@ -1084,6 +1084,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
       const entries = candidatesByBinance.get(binanceSymbol);
       if (!entries?.length) return;
       stepActiveEntries(entries, nowMs, feeSnapshot());
+      syncDepthTargetsIfChanged();
     },
     onVenueDepth(venue: LiveVenue, marketId: number, depth: DepthSnapshot, medianLagMs: number | null): void {
       if (closed || !options.streamsRunning()) return;
@@ -1094,6 +1095,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
       const entries = candidatesByVenueMarket.get(`${venue}:${marketId}`);
       if (!entries?.length) return;
       stepActiveEntries(entries, now(), feeSnapshot());
+      syncDepthTargetsIfChanged();
     },
     onEntropyTrades(marketId: number, trades: readonly MarketTrade[]): void {
       if (closed || !options.streamsRunning() || !trades.length) return;

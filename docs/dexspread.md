@@ -2794,9 +2794,9 @@ DEX 页面发送策略设置、配对策略切换、双腿实盘与单边剥头�
    - 自适应 `requoteDriftBps` 抬升至 `clamp(max(2.0 * tick, 0.60 * spreadE, 1.0 * vol, 2.0), 2.0, 12.0)`，`minQuoteLifeMs` 抬升至 `clamp(roundStep(max(cycleMs * 2.5, 2_500) * lifeScale, 50), 2_200, 8_000)`（`lifeScale ∈ [0.85, 1.8]`），开仓对冲失效撤单单侧冷却由 `min(500, toxicCooldownMs)` 调整为 `min(1_000, toxicCooldownMs)`；毒流与对冲失效即时撤单通道及平仓 0ms 冷却完全保留。
 - **失败时的表现与回滚**：仅涉及观察模式模拟盘内存评分与报价/撤单计算，无真实下单、无配置键与数据库结构改动；需回退时直接切回 **`v0.249.1`**（`1fba3d7c`）即可无损恢复。
 
-### 66.13 预测挂单观察盘改按 Entropy 真实逐笔成交量撮合与部分成交（R2，回滚版本 `v0.250.0`）
+### 66.13 预测挂单观察盘改按 Entropy 真实逐笔成交量撮合与部分成交（R2，回滚版本 `v0.251.0`）
 
-原观察盘 `strict` 模式仅依据 `l2Book` 盘口价位移动与挂单量减少估算成交，既无法区分其他做市商撤单与真实主动成交，又在触发时按整笔名义额全额计成，导致模拟成交频率与成交量显著虚高。本次改为接入 Entropy（Hyperliquid）公开 `trades` 逐笔成交频道，按真实主动成交量扣减队列并按两腿共享步长支持部分成交与分批对冲（零 SQLite 表结构变更、零新增配置键，风险等级 **R2**，回滚版本 **`v0.250.0`**，`3c70404b`）：
+原观察盘 `strict` 模式仅依据 `l2Book` 盘口价位移动与挂单量减少估算成交，既无法区分其他做市商撤单与真实主动成交，又在触发时按整笔名义额全额计成，导致模拟成交频率与成交量显著虚高。本次改为接入 Entropy（Hyperliquid）公开 `trades` 逐笔成交频道，按真实主动成交量扣减队列并按两腿共享步长支持部分成交与分批对冲（零 SQLite 表结构变更、零新增配置键，风险等级 **R2**，回滚版本 **`v0.251.0`**，`580d2b1b`）：
 
 1. **Hyperliquid 公开 `trades` 订阅与首包/重连防重（[feeds.ts](../src/varlighter/feeds.ts)、[engine.ts](../src/varlighter/engine.ts)）**：
    - `LiveStream` 增可选 `setTradeMarkets`，`HyperliquidStream` 增 `onTrades` 回调与 `trades` 频道订阅（不带 `fast: true`），`parseHyperliquidTrades` 校验正数价格/数量与安全毫秒时间戳，将 `side: 'B'/'A'` 映射为 `takerSide: 'buy'/'sell'`；按 `(time ASC, tid ASC)` 排序并维护每币种 1,024 条有界 `seenTids`（断线重连保留、退订时清理）；不把 `trades.time` 计入 `medianLagMs()`，且 `trades` 静默不判过期。
@@ -2810,7 +2810,7 @@ DEX 页面发送策略设置、配对策略切换、双腿实盘与单边剥头�
    - `pendingHedges` 改用 `${order.id}#${++order.fillSeq}` 唯一键支持同单多批增量对冲；开仓多次部分成交累加进同一 `MakerPosition` 并按已对冲量 `hedgedQty` 加权更新 `entryPriceL` / `entryHedgeSlipBps` 与订单对冲均价；残余开仓单保留等待连续吃单，盘口偏离或超过 3s 撤清尾量后按实成仓位转入常规减仓平仓（不二次补开）。
    - 平仓部分成交在对冲结清时按比例拆分对应开仓费用并即时落账 `MakerTradeRecord` 与缩减剩余持仓；重启恢复仅对 `qty - hedgedQty` 补发未对冲差量；`pendingMarkouts` 支持回填同一开仓单拆分出的多条平仓记录。
    - 前端活跃挂单表透出部分成交进度（`filledQty/qty`）与剩余队列前量（`queueRemainingSz/queueAheadSz`），并更新 `strict` 下拉说明。
-- **失败时的表现与回滚**：`trades` 静默或未到时 `strict` fail-closed（零误成交）；重连首包与历史成交由 `tid` + `restingExchangeMs` 双层过滤；零表结构变更与零新配置键，回退至 **`v0.250.0`**（`3c70404b`）即可无损恢复。
+- **失败时的表现与回滚**：`trades` 静默或未到时 `strict` fail-closed（零误成交）；重连首包与历史成交由 `tid` + `restingExchangeMs` 双层过滤；零表结构变更与零新配置键，回退至 **`v0.251.0`**（`580d2b1b`）即可无损恢复。
 
 ## 67. 薄边际连续净库存滚动套利、XYZ 独立子账户与跨所保证金守卫（R3，已验收，回滚版本 v0.221.0）
 

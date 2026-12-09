@@ -210,6 +210,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
   let cachedViewStats: { at: number; epoch: number; markout: MakerMarkoutStats; slip: MakerHedgeSlipDist } | null = null;
   let cachedFeeSnap: { mono: number; value: StoredEntropyFeeSnapshot | null } | null = null;
   let dataEpoch = 1;
+  let lastDepthTargetSig = '';
 
   function feeSnapshot(fresh = false): StoredEntropyFeeSnapshot | null {
     const mono = monoNow();
@@ -582,11 +583,45 @@ export function createMakerEngine(options: MakerEngineOptions) {
     if (ctxs.length > 0) sim.stepPairs(ctxs, nowMs);
   }
 
+  function activeDepthTargetsList(): { hedgeVenue: 'lighter' | 'rh'; hedgeSymbol: string; entropySymbol: string; pairKey: string }[] {
+    const cfg = sim.config();
+    const wanted = new Map<string, { hedgeVenue: 'lighter' | 'rh'; hedgeSymbol: string; entropySymbol: string; pairKey: string }>();
+    for (const pos of sim.activePositions()) {
+      const parsed = parseMakerPairKey(pos.pairKey);
+      if (parsed) wanted.set(pos.pairKey, { ...parsed, pairKey: pos.pairKey });
+    }
+    for (const ord of sim.activeOrders()) {
+      if (wanted.has(ord.pairKey)) continue;
+      const parsed = parseMakerPairKey(ord.pairKey);
+      if (parsed) wanted.set(ord.pairKey, { ...parsed, pairKey: ord.pairKey });
+    }
+    if (cfg.on) {
+      for (const [key, pairCfg] of Object.entries(cfg.pairs)) {
+        if (!pairCfg.enabled || wanted.has(key)) continue;
+        const parsed = parseMakerPairKey(key);
+        if (parsed) wanted.set(key, { ...parsed, pairKey: key });
+      }
+    }
+    return [...wanted.values()];
+  }
+
+  function depthTargetSignature(): string {
+    return activeDepthTargetsList().map(t => t.pairKey).sort().join(',');
+  }
+
+  function syncDepthTargetsIfChanged(): void {
+    const sig = depthTargetSignature();
+    if (sig === lastDepthTargetSig) return;
+    lastDepthTargetSig = sig;
+    options.onConfigOrStateChanged();
+  }
+
   function tick(nowMs = now()): void {
     if (closed) return;
     stepTimersNow(nowMs);
     stepActiveEntries(candidateList, nowMs, feeSnapshot());
     flush(false);
+    syncDepthTargetsIfChanged();
   }
 
   function view(opts?: { touch?: boolean }): MakerView {
@@ -917,6 +952,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
     ));
     cachedViewStats = null;
     rebuildCandidates();
+    lastDepthTargetSig = depthTargetSignature();
     options.onConfigOrStateChanged();
     return nextCfg;
   }
@@ -938,6 +974,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
       }),
     ));
     cachedViewStats = null;
+    lastDepthTargetSig = depthTargetSignature();
     options.onConfigOrStateChanged();
     return nextCfg;
   }
@@ -955,6 +992,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
       }),
     ));
     cachedViewStats = null;
+    lastDepthTargetSig = depthTargetSignature();
     options.onConfigOrStateChanged();
     return { ok: true, sessionId: result.sessionId };
   }
@@ -986,27 +1024,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
       }
       return used;
     },
-    activeDepthTargets(): { hedgeVenue: 'lighter' | 'rh'; hedgeSymbol: string; entropySymbol: string; pairKey: string }[] {
-      const cfg = sim.config();
-      const wanted = new Map<string, { hedgeVenue: 'lighter' | 'rh'; hedgeSymbol: string; entropySymbol: string; pairKey: string }>();
-      for (const pos of sim.activePositions()) {
-        const parsed = parseMakerPairKey(pos.pairKey);
-        if (parsed) wanted.set(pos.pairKey, { ...parsed, pairKey: pos.pairKey });
-      }
-      for (const ord of sim.activeOrders()) {
-        if (wanted.has(ord.pairKey)) continue;
-        const parsed = parseMakerPairKey(ord.pairKey);
-        if (parsed) wanted.set(ord.pairKey, { ...parsed, pairKey: ord.pairKey });
-      }
-      if (cfg.on) {
-        for (const [key, pairCfg] of Object.entries(cfg.pairs)) {
-          if (!pairCfg.enabled || wanted.has(key)) continue;
-          const parsed = parseMakerPairKey(key);
-          if (parsed) wanted.set(key, { ...parsed, pairKey: key });
-        }
-      }
-      return [...wanted.values()];
-    },
+    activeDepthTargets: activeDepthTargetsList,
     activeBinanceSymbols(): string[] {
       if (!candidateList.length) rebuildCandidates();
       const cfg = sim.config();
@@ -1093,6 +1111,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
         t,
       );
       flush(false);
+      syncDepthTargetsIfChanged();
     },
     tick,
     flush,

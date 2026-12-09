@@ -2807,7 +2807,7 @@ DEX 页面发送策略设置、配对策略切换、双腿实盘与单边剥头�
    - 按两腿共享步长与最小手数/名义额（L208）引入碎单累计桶 `accumulatedFillableSz` 与零头收敛不变式：每次增量成交量 `fillQty >= minExecQty` 且剩余量要么归 `0`、要么 `>= minExecQty`，杜绝不可对冲/不可平仓粉尘。
    - `optimistic` 完整保留原有「盘口触价即全成」语义作为收益上界对照项。
 3. **部分成交建仓、分批对冲、分片平仓与前端展示（[maker-types.ts](../src/varlighter/maker-types.ts)、[maker-paper.ts](../src/varlighter/maker-paper.ts)、[VarLighterMaker.tsx](../web/src/varlighter/VarLighterMaker.tsx)）**：
-   - `pendingHedges` 改用 `${order.id}#${++fillSeq}` 唯一键支持同单多批增量对冲；开仓多次部分成交累加进同一 `MakerPosition` 并按已对冲量 `hedgedQty` 加权更新 `entryPriceL` / `entryHedgeSlipBps` 与订单对冲均价；残余开仓单保留等待连续吃单，盘口偏离或超过 3s 撤清尾量后按实成仓位转入常规减仓平仓（不二次补开）。
+   - `pendingHedges` 改用 `${order.id}#${++order.fillSeq}` 唯一键支持同单多批增量对冲；开仓多次部分成交累加进同一 `MakerPosition` 并按已对冲量 `hedgedQty` 加权更新 `entryPriceL` / `entryHedgeSlipBps` 与订单对冲均价；残余开仓单保留等待连续吃单，盘口偏离或超过 3s 撤清尾量后按实成仓位转入常规减仓平仓（不二次补开）。
    - 平仓部分成交在对冲结清时按比例拆分对应开仓费用并即时落账 `MakerTradeRecord` 与缩减剩余持仓；重启恢复仅对 `qty - hedgedQty` 补发未对冲差量；`pendingMarkouts` 支持回填同一开仓单拆分出的多条平仓记录。
    - 前端活跃挂单表透出部分成交进度（`filledQty/qty`）与剩余队列前量（`queueRemainingSz/queueAheadSz`），并更新 `strict` 下拉说明。
 - **失败时的表现与回滚**：`trades` 静默或未到时 `strict` fail-closed（零误成交）；重连首包与历史成交由 `tid` + `restingExchangeMs` 双层过滤；零表结构变更与零新配置键，回退至 **`v0.250.0`**（`3c70404b`）即可无损恢复。

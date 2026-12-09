@@ -590,31 +590,3 @@ a.vl-symbol:hover{color:var(--accent)}
 .vl-rebate-editor h3{padding:0 14px}
 @media (max-width:1100px){.vl-rebate-sources{grid-template-columns:minmax(0,1fr)}.vl-rebate-source{border-right:0;border-bottom:1px solid var(--surface-4)}.vl-rebate-source:last-child{border-bottom:0}}
 @media (max-width:650px){.vl-rebate-gen{width:100%}.vl-rebate-gen select{max-width:none;flex:1}.vl-rebate-entry-actions{margin-left:0}.vl-rebate-submit{justify-content:flex-start}}
-
-/* 预测型 Entropy ALO 挂单（VarLighterMaker.tsx） */
-.vl-maker-mode-switch{display:inline-flex;flex-wrap:wrap;gap:6px}
-.vl-maker-param-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px 16px;padding:12px 16px 16px;align-items:end}
-.vl-maker-check-field{grid-column:1 / -1;padding-top:4px}
-.vl-maker-row-click{cursor:pointer}
-.vl-maker-stack{display:flex;flex-direction:column;gap:2px;min-width:0}
-.vl-maker-badges{display:flex;flex-wrap:wrap;gap:4px;align-items:center}
-.vl-maker-toggles{display:flex;flex-wrap:wrap;gap:8px 14px;align-items:center}
-.vl-maker-adaptive-box{margin:8px 14px 4px;padding:10px 12px;border:1px solid var(--surface-4);border-radius:var(--radius-sm);background:var(--surface-2);display:flex;flex-direction:column;gap:6px;min-width:0}
-.vl-maker-adaptive-head{display:flex;flex-wrap:wrap;justify-content:space-between;gap:4px 10px;align-items:baseline;font-size:.75rem;color:var(--text-primary)}
-.vl-maker-adaptive-reasons{margin:0;padding-left:18px;font-size:.75rem;color:var(--text-secondary);display:flex;flex-direction:column;gap:2px}
-.vl-maker-adaptive-box .vl-note{margin:0;padding:0;font-size:.75rem}
-.vl-maker-field-label{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:baseline;gap:4px 8px}
-.vl-maker-eff-hint{color:var(--accent);font-family:var(--font-mono);font-variant-numeric:tabular-nums;font-size:.7rem;white-space:nowrap}
-.vl-maker-field-managed input{border-style:dashed}
-.vl-maker-range-tabs{display:inline-flex;flex-wrap:wrap;gap:4px}
-.vl-maker-subhead{margin:12px 16px 6px;font-size:.875rem;color:var(--text-primary)}
-.vl-maker-events{padding:12px 16px 16px;border-top:1px solid var(--surface-4)}
-.vl-maker-events h3{margin:0 0 8px;font-size:.875rem;color:var(--text-primary)}
-.vl-maker-events ul{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:6px;max-height:260px;overflow-y:auto;font-size:.75rem}
-.vl-maker-events li{display:flex;flex-wrap:wrap;gap:6px 10px;padding-bottom:6px;border-bottom:1px solid var(--surface-3);color:var(--text-secondary)}
-.vl-maker-events li:last-child{border-bottom:0;padding-bottom:0}
-.vl-maker-events time{color:var(--text-tertiary);font-variant-numeric:tabular-nums}
-.vl-note.ok{color:var(--emerald)}
-.vl-note.warn{color:var(--warning)}
-@media (max-width:1100px){.vl-maker-param-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
-@media (max-width:650px){.vl-maker-param-grid{grid-template-columns:minmax(0,1fr);padding:10px}.vl-maker-subhead{margin:10px 10px 6px}.vl-maker-events{padding:10px}.vl-maker-adaptive-box{margin:8px 10px 4px}}

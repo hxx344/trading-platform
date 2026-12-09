@@ -74,16 +74,17 @@ export function VarLighterPage({ tab, onExpired }: { tab: VarLighterTab; onExpir
 /** 页头只留一枚数据状态：全部正常时一个绿点，有问题时写几项，悬停看明细（明细在「设置 · 采集状态」）。 */
 function Health({ view }: { view: StateView }) {
   const now = view.now, issues: string[] = [];
+  let broken = false;
   const varSource = view.sources.var;
-  if (varSource.enabled !== false && (varSource.error || !varSource.ok || now - varSource.ok >= 180_000)) issues.push(`Var ${varSource.error ?? '报价过期'}`);
+  if (varSource.enabled !== false && (varSource.error || !varSource.ok || now - varSource.ok >= 180_000)) { issues.push(`Var ${varSource.error ? `读取失败：${varSource.error}` : '报价过期'}`); broken ||= Boolean(varSource.error); }
   for (const venue of view.sources.venues.filter(item => item.enabled)) {
     const staleDepth = venue.depth.filter(item => item.at === null || item.error !== null || now - item.at > 180_000).length;
-    if (!venue.stream?.connected) issues.push(`${venue.name} 行情流未连接`);
-    if (venue.catalog.error) issues.push(`${venue.name} 目录读取失败`);
+    if (!venue.stream?.connected) { issues.push(`${venue.name} 行情流未连接`); broken = true; }
+    if (venue.catalog.error) { issues.push(`${venue.name} 目录读取失败`); broken = true; }
     if (staleDepth) issues.push(`${venue.name} ${staleDepth} 个盘口未同步`);
   }
   if (view.settings.global.paused) issues.push('策略已暂停开仓');
-  const tone = !issues.length ? 'ok' : issues.some(text => /未连接|失败/.test(text)) ? 'bad' : 'warn';
+  const tone = !issues.length ? 'ok' : broken ? 'bad' : 'warn';
   return <div className="vl-sources" aria-label="数据来源"><span className={`vl-chip ${tone}`} title={issues.join('\n') || undefined}><i />{issues.length ? `${issues.length} 项异常` : '数据正常'}</span></div>;
 }
 

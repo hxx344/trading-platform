@@ -124,6 +124,8 @@ function SwitchPanel({ stateView, view, onChanged }: { stateView?: StateView; vi
   const advErrors = [...advExecFields, ...brakeFields].filter(field => execErrors[field.key]).length;
   const hasAdvErrors = advErrors > 0;
   useEffect(() => { if (hasAdvErrors) setAdvOpen(true); }, [hasAdvErrors]);
+  const hasParamErrors = !parsed.ok || !parsedExec.ok;
+  useEffect(() => { if (hasParamErrors) setParamsOpen(true); }, [hasParamErrors]);
   const { active, legacyUnlinked, legacyOrphanKeys } = useMemo(
     () => partitionLivePairs(view.candidates, saved.pairs),
     [view.candidates, saved.pairs],
@@ -242,7 +244,7 @@ function SwitchPanel({ stateView, view, onChanged }: { stateView?: StateView; vi
       {saved.on
         ? <button type="button" className="button secondary" disabled={write.busy !== null} onClick={() => send({ on: false }, '实盘已关闭：不再开新仓，已有实盘持仓仍按策略平仓')}>关闭实盘</button>
         : <button type="button" className="button primary" disabled={write.busy !== null || !parsed.ok || !parsedExec.ok || !active.length} onClick={() => void turnOn()}><Play size={14} aria-hidden="true" />打开实盘</button>}
-      <span className="muted">{saved.on ? '关闭只停开新仓，已有实盘持仓照常按策略平仓' : active.length ? '打开前先确认两边账户有足够保证金' : '先在「价差总览」启用至少一个双行情流配对'}</span>
+      <span className="muted">{saved.on ? '关闭只停开新仓，已有实盘持仓照常按策略平仓' : active.length ? '打开前先确认两边账户有足够保证金' : '先在「总览」启用至少一个双行情流配对'}</span>
     </div>
     <section className="vl-metrics" aria-label="实盘汇总">
       <Metric label="实盘累计净盈亏" value={signedUsd(view.totals.netUsd)} tone={tone(view.totals.netUsd)} foot={`${view.totals.trades} 笔，胜率 ${view.totals.trades ? percent(view.totals.wins / view.totals.trades) : '—'}`} />
@@ -288,7 +290,7 @@ function SwitchPanel({ stateView, view, onChanged }: { stateView?: StateView; vi
         <button type="button" className="button secondary" disabled={write.busy !== null} onClick={() => void clearOrphans()}>清理无效白名单</button>
       </div>
     </Callout></div> : null}
-    <details className="vl-help" open={paramsOpen || !parsed.ok || !parsedExec.ok} onToggle={event => setParamsOpen(event.currentTarget.open)}>
+    <details className="vl-help" open={paramsOpen} onToggle={event => setParamsOpen(event.currentTarget.open)}>
     <summary>限额与执行参数（单笔 ≤ {usd(saved.limits.perTradeUsd, 0)}、同时 ≤ {saved.limits.maxOpen} 笔、日亏 ≤ {usd(saved.limits.dailyLossUsd, 0)}）{dirty ? <span className="vl-warn"> · 有未保存的修改</span> : null}</summary>
     <h3 className="vl-live-sub">限额</h3>
     <div className="vl-fields">

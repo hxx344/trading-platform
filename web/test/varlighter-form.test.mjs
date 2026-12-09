@@ -7,15 +7,36 @@ import { pairKey, parsePairKey } from '../../src/varlighter/model.ts';
 import { readCustomPair } from '../../src/varlighter/engine.ts';
 import { DEFAULT_LIVE_EXEC, DEFAULT_LIVE_SETTINGS, LIVE_EXEC_RANGES as SERVER_EXEC_RANGES, LIVE_LIMIT_RANGES as SERVER_LIMIT_RANGES, readLiveExecSettings, readLiveSettings } from '../../src/varlighter/live.ts';
 import {
-  EMPTY_PAIR_FORM, bps, bytesPerDay, chartRange, COMBO_OPTIONS, comboLabel, customPairKey, customPairRequest, directionLabel, directionShort, globalBaseFields, globalFields, globalForm, globalRequest,
+  EMPTY_PAIR_FORM, bps, bytesPerDay, COMBO_OPTIONS, comboLabel, customPairKey, customPairRequest, directionLabel, directionShort, globalBaseFields, globalFields, globalForm, globalRequest,
   parseState, directionSides, entryProgress, isLegacyUnlinked, isVarPair, overviewRowMatchesEnabled, pairLabel, pairModeBody, pairModeConfirmOptions, pairStrategyMode, partitionLivePairs, rebateAudit,
-  settingsBody, signal, sortRows, toggleConfirmed, usd, varLighterHref, VARLIGHTER_TABS, reasonLabel, formatCurrencyAmount, signedCurrencyAmount, formatRatePct, liveExecFields, liveExecForm,
+  settingsBody, signal, sortRows, toggleConfirmed, usd, varLighterHref, VARLIGHTER_TABS, reasonLabel, formatRatePct, liveExecFields, liveExecForm,
   parseLiveExec, tradeTelemetrySummary, RECORD_VENUE_OPTIONS, RECORD_SYMBOLS_MAX, recordCandidates, recordSymbolInput, recordSymbolLegs, recordingStatus, recordingToggleBody, baselineMissing,
   breakdownRows, canManualClosePosition, firstLegMissRate, firstLegMissed, firstLegSent, followServerForm, gateNote, hasLiveKeyForVenue, liveCandidateStatus, liveLimitsForm, liveOutcomes,
   liveSwitchForm, msText, orderTelemetryStats, outcomeCounts, outcomeText, parseLiveLimits, positionMarkCells, quantile, rangeFieldErrors, sameLiveForm, tradedPositions, untradedPositions,
   BRAKE_EXEC_KEYS, CORE_EXEC_KEYS, LIVE_EXEC_FIELDS, LIVE_EXEC_RANGES, LIVE_LIMIT_FIELDS, LIVE_LIMIT_RANGES,
+  refRecordingConnection, formatDbBytes,
 } from '../src/varlighter/varlighter-form.ts';
 import { parseRoute } from '../src/route-parse.ts';
+
+test('参考腿连接仅取本次工作线程的报告，未知、掉线、待匹配和恢复可区分；库大小按 IEC 单位', () => {
+  const ref = { pairs: 1, matched: 1, symbols: 1, connected: true, error: null, written: 19, dropped: 0, reportedAt: 130_000 };
+  const connection = (view, fresh = true, enabled = true) => refRecordingConnection(view, fresh, 130_000, 60_000, enabled).text;
+  assert.equal(connection(ref, true, false), '已关闭');
+  assert.equal(connection(undefined, true, false), '已关闭');
+  assert.equal(connection(undefined), '未收到工作线程报告');
+  assert.equal(connection({ ...ref, pairs: 0, connected: false }), '等待配对');
+  assert.equal(connection({ ...ref, connected: false, error: '目录取不到' }), '行情未连接');
+  assert.equal(connection(ref, false), '连接待更新');
+  assert.equal(connection({ ...ref, connected: undefined }), '连接状态未上报');
+  assert.equal(connection({ ...ref, written: 0, matched: 0 }), '行情已连接');
+  assert.equal(connection({ ...ref, reportedAt: 10_000 }), '参考腿报告已过期');
+  assert.equal(connection({ ...ref, reportedAt: undefined }), '上次报告已连接');
+  assert.equal(formatDbBytes(undefined, 'iec'), '—');
+  assert.equal(formatDbBytes(0, 'iec'), '0 B');
+  assert.equal(formatDbBytes(384 * 1024, 'iec'), '384 KiB');
+  assert.equal(formatDbBytes(2.5 * 1024 ** 2, 'iec'), '2.5 MiB');
+  assert.equal(formatDbBytes(20 * 1024 ** 3, 'iec'), '20 GiB');
+});
 
 test('录制启用、等待首批、丢弃后的恢复、存储保护与上次快照分别显示', () => {
   const now = 130_000, storage = { checkedAt: now, full: false, error: null };

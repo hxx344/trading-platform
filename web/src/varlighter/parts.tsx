@@ -4,8 +4,7 @@ import { ApiError } from '../api.ts';
 import { useDialogGuard } from '../AppDialog.tsx';
 import { SvgPlot, type PlotLayer } from '../svg-plot.tsx';
 import { niceAxis } from '../svg-plot-geometry.ts';
-import type { LiveTradeView } from '../../../src/varlighter/views.ts';
-import { bps, chartRange, clamp, signedUsd, type ChartRow } from './varlighter-form.ts';
+import { signedUsd } from './varlighter-form.ts';
 
 export function Metric({ label, value, foot, tone = '', accent = false }: { label: ReactNode; value: ReactNode; foot?: ReactNode; tone?: string; /** 需要注意的读数：整张卡用强调色 */ accent?: boolean }) {
   return <div className={accent ? 'vl-metric accent' : 'vl-metric'}><span>{label}</span><strong className={tone ? `vl-${tone}` : undefined}>{value}</strong>{foot ? <small>{foot}</small> : null}</div>;
@@ -74,35 +73,6 @@ export const timeTick = (span: number) => (time: number): string => {
 };
 export const stampText = (time: number) => new Date(time).toLocaleString([], { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
 
-const SPREAD_LAYERS: PlotLayer[] = [
-  { kind: 'area', key: 'upper', lower: 'lower', fill: 'var(--accent)', opacity: 0.08 },
-  { kind: 'line', key: 'upper', color: 'var(--text-tertiary)', width: 1, dash: '3 3' },
-  { kind: 'line', key: 'lower', color: 'var(--text-tertiary)', width: 1, dash: '3 3' },
-  { kind: 'line', key: 'median', color: 'var(--text-secondary)', width: 1.25, dash: '6 4' },
-  { kind: 'line', key: 'sellA', color: 'var(--emerald)', width: 1, opacity: 0.75 },
-  { kind: 'line', key: 'buyA', color: 'var(--error)', width: 1, dash: '4 2', opacity: 0.75 },
-  { kind: 'line', key: 'mid', color: 'var(--accent)', width: 1.75, active: true },
-];
-
-/** 价差走势：中间价基差、两个方向的可成交价差、基线中位数与入场带；开平仓画在可成交价差上。 */
-export function SpreadChart({ rows, trades, from, to, label, aName = 'A' }: { rows: readonly ChartRow[]; trades: readonly LiveTradeView[]; from: number; to: number; label: string; /** A 腿场所的简称 */ aName?: string }) {
-  const range = useMemo(() => chartRange(rows), [rows]);
-  const samples = useMemo(() => rows.filter(row => row.mid !== null), [rows]);
-  const axis = useMemo(() => range ? niceAxis(range[0], range[1]) : null, [range]);
-  const tick = useMemo(() => timeTick(to - from), [from, to]);
-  if (!axis) return null;
-  const domain = axis.domain;
-  const inside = trades.filter(trade => trade.closedAt >= from && trade.openedAt <= to);
-  return <SvgPlot rows={rows} hoverRows={samples} xDomain={[from, to]} yDomain={domain} yTicks={axis.ticks} yTick={value => bps(value, 0)} xTick={tick}
-    layers={SPREAD_LAYERS} margin={MARGIN} height={320} label={label}
-    tooltip={row => { const item = row as ChartRow; return <div className="vl-tip"><b>{stampText(item.time)}</b>
-      <span>中间价基差</span><span>{bps(item.mid)}</span><span>卖 {aName} 价差</span><span>{bps(item.sellA)}</span><span>买 {aName} 价差</span><span>{bps(item.buyA)}</span>
-      <span>基线中位数</span><span>{bps(item.median)}</span><span>入场上 / 下线</span><span>{bps(item.upper)} / {bps(item.lower)}</span></div>; }}
-    overlay={scales => <g aria-hidden="true">{inside.map(trade => <g key={trade.id}>
-      {trade.openedAt >= from ? <circle className="vl-marker-open" data-outside={clamp(trade.entrySpread, domain) !== trade.entrySpread || undefined} cx={scales.x(trade.openedAt)} cy={scales.y(clamp(trade.entrySpread, domain))} r={4} /> : null}
-      {trade.closedAt <= to ? <circle className="vl-marker-close" data-outside={clamp(trade.exitSpread, domain) !== trade.exitSpread || undefined} cx={scales.x(trade.closedAt)} cy={scales.y(clamp(trade.exitSpread, domain))} r={3.5} /> : null}
-    </g>)}</g>} />;
-}
 
 const EQUITY_LAYERS: PlotLayer[] = [{ kind: 'line', key: 'net', color: 'var(--accent)', width: 1.75, active: true, step: true }];
 /** 累计净盈亏（每笔平仓后的值，按平仓时刻跳变）。 */

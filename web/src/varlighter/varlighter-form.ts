@@ -299,7 +299,8 @@ export const STALE_SAMPLE_MS = 5 * 60_000;
 export const sampleStale = (row: Pick<StateRow, 'sampleAt'>, now: number | null): boolean => now === null || row.sampleAt === null || now - row.sampleAt > STALE_SAMPLE_MS;
 /** 基线为 null 时的说明：后台还在预热，或同时段样本不足。 */
 export const baselineMissing = (row: Pick<StateRow, 'baselineWarming'>, simple: boolean): string =>
-  row.baselineWarming ? '基线预热中' : simple ? '平时水平统计中' : '样本不足';/** 排序：缺数的行总在最后；同值按标的代码。 */
+  row.baselineWarming ? '基线预热中' : simple ? '平时水平统计中' : '样本不足';
+/** 排序：缺数的行总在最后；同值按标的代码。 */
 export function sortRows(rows: readonly StateRow[], key: SortKey, descending: boolean, now: number | null): StateRow[] {
   const value = (row: StateRow): number | string | null => {
     switch (key) {
@@ -350,7 +351,7 @@ export const LEGACY_GLOBAL_RISK_KEYS: readonly (keyof GlobalParams)[] = ['maxOpe
 /** 服务端当前认识的全局参数字段（旧服务端不含 xyzFeeBps 时不渲染也不提交，防止 unknown-key 拒绝）。 */
 export const globalFields = (params: Partial<GlobalParams>): readonly NumberField<Exclude<keyof GlobalParams, 'paused'>>[] =>
   GLOBAL_FIELDS.filter(field => field.key !== 'xyzFeeBps' || params[field.key] !== undefined);
-/** 实盘准备页仅编辑基线与成本字段（持仓数/名义/当日亏损限额已收口到实盘限额，不在全局重复配置）。 */
+/** 设置页仅编辑基线与成本字段（持仓数/名义/当日亏损限额已收口到实盘限额，不在全局重复配置）。 */
 export const globalBaseFields = (params: Partial<GlobalParams>): readonly NumberField<Exclude<keyof GlobalParams, 'paused'>>[] =>
   globalFields(params).filter(field => !LEGACY_GLOBAL_RISK_KEYS.includes(field.key));
 export function globalForm(params: Partial<GlobalParams> & Pick<GlobalParams, 'paused'>): GlobalForm {
@@ -455,19 +456,6 @@ export function pairModeConfirmOptions(input: {
     confirmSpec: true,
   };
 }
-
-// ---- 走势图 ----
-export interface ChartRow { time: number; mid: number | null; sellA: number | null; buyA: number | null; median: number | null; upper: number | null; lower: number | null }
-/** 纵轴范围取所有可见序列的 1–99 分位，避免单个跳点把曲线压扁。 */
-export function chartRange(rows: readonly ChartRow[]): [number, number] | null {
-  const values: number[] = [];
-  for (const row of rows) for (const value of [row.mid, row.sellA, row.buyA, row.upper, row.lower]) if (finite(value)) values.push(value);
-  if (!values.length) return null;
-  values.sort((a, b) => a - b);
-  const at = (q: number) => values[Math.min(values.length - 1, Math.max(0, Math.round(q * (values.length - 1))))]!;
-  return values.length < 50 ? [values[0]!, values.at(-1)!] : [at(0.01), at(0.99)];
-}
-export const clamp = (value: number, [low, high]: readonly [number, number]): number => Math.min(high, Math.max(low, value));
 
 // ---- 手动配对 ----
 export const KIND_OPTIONS: readonly { id: AssetKind; label: string }[] = [
@@ -777,17 +765,6 @@ export function breakdownRows(rows: readonly LiveBreakdownRow[] | undefined, kin
     const pair = kind === 'pair' ? pairLabel(row.key) : null;
     return { key: row.key, label: pair ? pair.symbol : kind === 'reason' ? reasonLabel(row.key) : row.key, sub: pair?.short ?? '', trades: row.trades, winRate: row.trades > 0 ? row.wins / row.trades : null, netUsd: row.netUsd };
   });
-}
-
-export function formatCurrencyAmount(value: number | null | undefined, currency: string, digits = 2): string {
-  if (!finite(value)) return '—';
-  const text = Math.abs(value).toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits });
-  return `${value < 0 ? '−' : ''}${text} ${currency}`;
-}
-
-export function signedCurrencyAmount(value: number | null | undefined, currency: string, digits = 2): string {
-  if (!finite(value)) return '—';
-  return `${value > 0 ? '+' : ''}${formatCurrencyAmount(value, currency, digits)}`;
 }
 
 export const formatRatePct = (rate: number | null | undefined): string =>

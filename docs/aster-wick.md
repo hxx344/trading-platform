@@ -324,7 +324,7 @@ WAL 模式、`schema_version = 1`，不改动 `executor-live.sqlite`：
 
 ---
 
-## 15. 均衡扩容与聚焦 L1（C 档标的池、L2/L3 按零停用与动态基差恢复，R3，回滚基线 `v0.234.1`）
+## 15. 均衡扩容与聚焦 L1（C 档标的池、L2/L3 按零停用与动态基差恢复，R3，回滚基线 `v0.235.0`）
 
 ### 15.1 R3 变更前对齐
 
@@ -346,8 +346,17 @@ WAL 模式、`schema_version = 1`，不改动 `executor-live.sqlite`：
   - 测试与文档：`test/aster-wick.test.ts`、`test/aster-wick-feeds.test.ts`、`docs/aster-wick.md`
   - 明确不改：`aster-wick.sqlite` 与 `aster-wick-recording.sqlite` 表结构（`PRAGMA user_version = 1` 不变）、实盘对冲/平仓账本状态机（`hedger.ts`/`unwinder.ts`）、`deploy/install.sh`、systemd 单元及其他交易模块。
 - **失败表现与回滚方案**：
-  - **回滚基线**：`v0.234.1`（`sudo bash install.sh --version v0.234.1`）。零库迁移；回滚后旧版加载 `wick_config` 时忽略 `tierC*` 额外键，但须注意：**全新安装默认写入**或**旧库手动保存**了 `maxSymbols > 50` 或 A/B 档 L2/L3 为 `0` 的配置后，直接回滚旧版 `v0.234.1` 会因旧版 `normalizeWickConfig` 校验 `[1, 50]` / `[20, 50_000]` 拒绝读取配置——因此回滚前须先在页面将 `maxSymbols` 调回 `<= 50` 且恢复 A/B 档 L2/L3 `>= 20`（或急停后按备份恢复 `wick_config`），实盘回滚前须先急停撤单并结清在途实盘持仓。
+  - **回滚基线**：`v0.235.0`（`sudo bash install.sh --version v0.235.0`）。零库迁移；回滚后旧版加载 `wick_config` 时忽略 `tierC*` 额外键，但须注意：**全新安装默认写入**或**旧库手动保存**了 `maxSymbols > 50` 或 A/B 档 L2/L3 为 `0` 的配置后，直接回滚旧版 `v0.235.0` 会因旧版 `normalizeWickConfig` 校验 `[1, 50]` / `[20, 50_000]` 拒绝读取配置——因此回滚前须先在页面将 `maxSymbols` 调回 `<= 50` 且恢复 A/B 档 L2/L3 `>= 20`（或急停后按备份恢复 `wick_config`），实盘回滚前须先急停撤单并结清在途实盘持仓。
   - **故障降级**：C 档标的依然受同价校验（`<=2%`）、L205 同账户隔离、单币/总名义敞口、免费保证金率（`minAsterFreeMarginRatio`）及 Binance 实时滑点门禁约束；若动态基差样本过期（>120s）或无新样本，已暂停标的保持 fail-closed 暂停直至 2 次连续温和样本或下一轮扫描确认恢复。
 - **本期明确不做与未实测项**：
   - 明确不做：不新增其他 Perp DEX（Hyperliquid / Lighter / Paradex 等）接针接入；不修改实盘对冲三轮滑点与平仓状态机；不修改数据库 Schema。
   - 尚未在线上实测：60 币并发 L1 挂单在真实 Aster 账户上的挂单上限余量、杠杆批量设置耗时与真实 48 小时接针成交表现，须升级后先在影子模式观察并核对录制数据。
+
+### 15.2 实际落地与审查结论
+
+- **实际做法**：
+  - `src/aster-wick/types.ts`、`src/aster-wick/store.ts` 扩展 `WickTier = 'A' | 'B' | 'C'` 与 `tierC*` 配置，默认配置切换为「均衡扩容 · 聚焦 L1」（60 币、A/B/C 档仅 L1、5x 杠杆、动量 45bps/8s）；`readTierProfile` 放行 L2/L3=0 与 C 档 T1=0（要求 C 档 L2/L3 同为 0）；仅 `store.getConfig()` 传 `{ allowLegacyDefaults: true }`，确保旧库升级后默认禁用 C 档（`[0, 0, 0]`）不静默扩至薄深度小币，正常 `saveConfig` 严检全部边界。
+  - `src/aster-wick/scanner.ts` 补算 `$500` 滑点、对数活跃度预探测排序（`probeLimit = max(maxSymbols * 2, 140)`）、深度探测后取值 `scannedAt`、C 档 T1=0 跳过分类，以及 `excluded` 优先保留 `l205` 与非 `volume` 淘汰项再截断 120 条。
+  - `src/aster-wick/quoter.ts`、`src/aster-wick/engine.ts` 实现 L2/L3 归零热撤单（含 `inFlight` `pendingCancel` 锁存与未终结挂单名义额计入 `sideNotionalAccum`）、按扫描纪元 fail-closed 锁存与 0.8x 对称迟滞恢复的动态 `basisPaused`、每批 8 币且优先已暂停标的的 REST 兜底轮询、`universeView()` 实时基差刷新、`saveConfig` 选币/C 档开关变更即时归零 `lastScanAt`，以及 `ensureLeverages` 在途去重与 120s 失败退避。
+  - `web/src/aster-wick-form.ts`、`web/src/AsterWickPage.tsx` 与 `scripts/dev-aster-wick.ts` 补齐 C 档筛选/徽章、C 档配置与 0 禁用校验、冲突时禁用的「填入：均衡扩容 · 聚焦 L1」预设按钮（含 `shrinkTriggerBps=25`）。
+- **验证与独立审查**：两轮独立 R3 审查已通过（首轮基线 `9d723a07`、修复 `b77add4d`，二轮 0 P0 / 0 P1 / 0 P2 / 0 P3），详见 [reviews/2026-12-09-aster-wick-balanced-l1.md](reviews/2026-12-09-aster-wick-balanced-l1.md)。

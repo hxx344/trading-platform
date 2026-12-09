@@ -3327,3 +3327,10 @@ v0.237.0 精简页面时去掉了第 14 节的「账户资产」页签（后端�
 
 - **本次不做**：不在后端启动时静默覆写用户已保存在数据库中的 `arbConfig`（升级后在 `#/varlighter/arb` 点击「一键同步宽哥实盘参数」确认差异后原子保存即可）；不改动 Lighter / Var 行情连接拓扑。
 - **待改文件清单**：见 77.2 节后端 11 个文件、前端与预览 3 个文件、测试与文档 4 个文件。
+
+### 77.5 验证
+
+- 类型检查与前端构建：`pnpm check`、`pnpm build:web` 均通过。
+- 后端与前端定向回归测试：`node --test --test-reporter=dot test/dex-l2-arb.test.ts test/dex-l2-net-flip.test.ts test/dex-live-net-close.test.ts test/dex-maker-paper.test.ts test/dex-arb-adaptive.test.ts test/dex-hyperliquid.test.ts test/dex-live.test.ts test/dex-orders.test.ts test/dex-spread-hotpath.test.ts test/varlighter.test.ts test/dex-ticks.test.ts web/test/varlighter-arb-form.test.mjs web/test/varlighter-arb-viz.test.mjs web/test/varlighter-form.test.mjs` 全部通过（覆盖 `HyperliquidHub` 同连多路复用与 `trades` 逐笔频道兼容、时钟偏置防误校准、静默 10s 零误杀、持续慢流与慢 `pong` 重连、同钱包 `placeBatch` 归一、单切片 `rolling_unwind` 跨排队保护与等量部分成交回退、手动平净仓兼容、72h/12h 连续中轴抗漂移与纯减仓免惩罚回测/实盘对齐）。
+- 浏览器双视口验收（`scripts/dev-varlighter.ts`，`1280×800` 与 `390×844`）：`#/varlighter/arb` 宽哥 1:1 预设（并发保护 IOC、`10–25 bps`、`minEntryBps: 5.5`、72h/12h 中轴提示）与 `#/varlighter/ready` 同连 `HyperliquidHub` 状态正常渲染，0 控制台错误、0 CSP 违规、0 横向溢出。
+- 独立审查记录：[docs/reviews/2026-12-10-dexspread-l2-loss-fix.md](reviews/2026-12-10-dexspread-l2-loss-fix.md)。

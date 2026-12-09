@@ -4,7 +4,7 @@ import { ApiError } from '../api.ts';
 import { useDialogGuard } from '../AppDialog.tsx';
 import { SvgPlot, type PlotLayer } from '../svg-plot.tsx';
 import { niceAxis } from '../svg-plot-geometry.ts';
-import { signedUsd } from './varlighter-form.ts';
+import { formatCurrencyAmount, signedCurrencyAmount, signedUsd } from './varlighter-form.ts';
 
 export function Metric({ label, value, foot, tone = '', accent = false }: { label: ReactNode; value: ReactNode; foot?: ReactNode; tone?: string; /** 需要注意的读数：整张卡用强调色 */ accent?: boolean }) {
   return <div className={accent ? 'vl-metric accent' : 'vl-metric'}><span>{label}</span><strong className={tone ? `vl-${tone}` : undefined}>{value}</strong>{foot ? <small>{foot}</small> : null}</div>;
@@ -92,3 +92,26 @@ export function EquityChart({ points, label }: { points: readonly { t: number; n
     tooltip={row => { const item = row as { time: number; net: number }; return <div className="vl-tip"><b>{stampText(item.time)}</b><span>累计净盈亏</span><span>{signedUsd(item.net)}</span></div>; }} />;
 }
 
+const VALUE_LAYERS: PlotLayer[] = [{ kind: 'line', key: 'value', color: 'var(--accent)', width: 1.75, active: true }];
+const CURRENCY_MARGIN = { top: 12, right: 104, bottom: 30 };
+/** 账户权益或交易所盈亏走势（资产页签）。value 为 null 的点是缺测，曲线在那里断开；zeroRef 时纵轴含 0 并画零线。 */
+export function AccountLineChart({ points, label, valueLabel, currency, zeroRef = false }: {
+  points: readonly { t: number; value: number | null }[];
+  label: string;
+  valueLabel: string;
+  currency: string;
+  zeroRef?: boolean;
+}) {
+  const rows = useMemo(() => points.map(point => ({ time: point.t, value: point.value })), [points]);
+  const values = rows.flatMap(row => row.value === null ? [] : [row.value]);
+  if (rows.length < 2 || values.length < 2) return null;
+  const from = rows[0]!.time, to = rows.at(-1)!.time;
+  const axis = niceAxis(zeroRef ? Math.min(0, ...values) : Math.min(...values), zeroRef ? Math.max(0, ...values) : Math.max(...values));
+  const step = axis.ticks.length > 1 ? Math.abs(axis.ticks[1]! - axis.ticks[0]!) : 1;
+  const digits = step >= 10 ? 0 : step >= 1 ? 1 : 2;
+  const format = zeroRef ? signedCurrencyAmount : formatCurrencyAmount;
+  return <SvgPlot rows={rows} xDomain={[from, to > from ? to : from + 60_000]} yDomain={axis.domain} yTicks={axis.ticks}
+    yTick={value => format(Math.abs(value) < step / 1e6 ? 0 : value, currency, digits)} xTick={timeTick(to - from)}
+    layers={VALUE_LAYERS} references={zeroRef ? [{ y: 0, color: 'var(--surface-6)' }] : []} margin={CURRENCY_MARGIN} height={200} label={label}
+    tooltip={row => { const item = row as { time: number; value: number | null }; return <div className="vl-tip"><b>{stampText(item.time)}</b><span>{valueLabel}</span><span>{item.value === null ? '缺测' : format(item.value, currency)}</span></div>; }} />;
+}

@@ -1,4 +1,4 @@
-// The page's views live in the address hash (#/status, #/logs, #/feishu-alerts, #/settings, #/daily-report, #/oil, #/hynix, #/goldoil, #/options[/positions|/orders|/performance|/rfq|/iv|/ai], #/monitor, #/asset, #/positions, #/news, #/varlighter[/ready|/settings|/arb|/maker|/order-bench], #/mev[/opportunities|/transactions|/pools|/settings|/deploy], #/fundingbook[/plan|/paper|/settings]), so a reload or a shared
+// The page's views live in the address hash (#/status, #/logs, #/feishu-alerts, #/settings, #/daily-report, #/oil, #/hynix, #/goldoil, #/options[/positions|/orders|/performance|/rfq|/iv|/ai], #/monitor, #/asset, #/positions, #/news, #/varlighter[/ready|/settings|/arb|/maker|/order-bench|/accounts], #/mev[/opportunities|/transactions|/pools|/settings|/deploy], #/fundingbook[/plan|/paper|/settings]), so a reload or a shared
 // link opens the same view. The default page is 运行状态: `#/`, an empty hash and any unknown address (including the
 // retired ASTER pairs' `#/pair/<id>`, docs/pair-removal.md) open #/status. Kept free of the DOM so the server-side tests can import it.
 import type { NativePair } from '../../src/native-contracts.ts';
@@ -12,7 +12,7 @@ export type FundingBookTab = 'overview' | 'plan' | 'paper' | 'settings';
 const FUNDINGBOOK_TABS: readonly FundingBookTab[] = ['plan', 'paper', 'settings'];
 export type MevTab = 'overview' | 'opportunities' | 'transactions' | 'pools' | 'settings' | 'deploy';
 const MEV_TABS: readonly MevTab[] = ['opportunities', 'transactions', 'pools', 'settings', 'deploy'];
-export type VarLighterTab = 'overview' | 'ready' | 'settings' | 'arb' | 'maker' | 'order-bench';
+export type VarLighterTab = 'overview' | 'ready' | 'settings' | 'arb' | 'maker' | 'order-bench' | 'accounts';
 
 export function parseRoute(hash: string): Route {
   if (hash === '#/status') return { page: 'status' };
@@ -38,7 +38,7 @@ export function parseRoute(hash: string): Route {
   // DEX 价差六个页签：总览、实盘、设置、自适应套利（v0.237.0 精简）与预测挂单、下单测速（v0.238.0 加回）；其余已去掉的子页（剥头皮、账户资产、标的详情、领先测速、模拟盘）与未知 ?tab= 旧链接都回到总览。
   if (hash === '#/varlighter' || hash.startsWith('#/varlighter/') || hash.startsWith('#/varlighter?')) {
     const tab = hash.startsWith('#/varlighter?') ? new URLSearchParams(hash.slice('#/varlighter?'.length)).get('tab') : hash.slice('#/varlighter/'.length);
-    return { page: 'varlighter', tab: tab === 'arb' || tab === 'ready' || tab === 'settings' || tab === 'maker' || tab === 'order-bench' ? tab : 'overview' };
+    return { page: 'varlighter', tab: tab === 'arb' || tab === 'ready' || tab === 'settings' || tab === 'maker' || tab === 'order-bench' || tab === 'accounts' ? tab : 'overview' };
   }
   if (hash === '#/mev') return { page: 'mev', tab: 'overview' };
   if (hash === '#/native-spread') return { page: 'native-spread', pair: null };

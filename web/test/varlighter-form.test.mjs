@@ -15,6 +15,7 @@ import {
   liveSwitchForm, msText, orderTelemetryStats, outcomeCounts, outcomeText, parseLiveLimits, positionMarkCells, quantile, rangeFieldErrors, sameLiveForm, tradedPositions, untradedPositions,
   BRAKE_EXEC_KEYS, CORE_EXEC_KEYS, LIVE_EXEC_FIELDS, LIVE_EXEC_RANGES, LIVE_LIMIT_FIELDS, LIVE_LIMIT_RANGES,
   refRecordingConnection, formatDbBytes,
+  ACCOUNTS_VIEW_PATH, accountHealthBadge, equityChartPoints, formatCurrencyAmount, parseAccountsView, signedCurrencyAmount, venueEquityEmpty, venuePnlChart,
 } from '../src/varlighter/varlighter-form.ts';
 import { computeProbeOrder, readOrderBenchRequest } from '../../src/varlighter/order-bench.ts';
 import {
@@ -227,12 +228,12 @@ test('readouts, labels and addresses', () => {
   assert.equal(bytesPerDay(1e6, 0, 3_600_000), '24 MB/天');
   assert.equal(bytesPerDay(1e8, 0, 3_600_000), '2.40 GB/天');
   assert.equal(bytesPerDay(1e6, null, 3_600_000), '—');
-  for (const tab of ['overview', 'ready', 'settings', 'arb', 'maker', 'order-bench']) assert.equal(parseRoute(varLighterHref(tab)).tab, tab);
+  for (const tab of ['overview', 'ready', 'settings', 'arb', 'maker', 'order-bench', 'accounts']) assert.equal(parseRoute(varLighterHref(tab)).tab, tab);
   assert.deepEqual(parseRoute('#/varlighter/paper'), { page: 'varlighter', tab: 'overview' }, 'v0.112.0 去掉模拟盘页签，旧地址回到总览');
   assert.deepEqual([reasonLabel('stop'), reasonLabel('not_filled'), reasonLabel('rolling_unwind'), reasonLabel('margin_guardian'), reasonLabel('nope'), reasonLabel(null)], ['止损', '未开成', '反向滚动减仓', '保证金减仓', 'nope', '—']);
   assert.equal(COMBO_OPTIONS.includes('rh|xyz'), true);
   assert.match(comboLabel('rh|xyz'), /Lighter RH.*XYZ/);
-  for (const old of ['#/varlighter/detail/var:AAPL|rh:AAPL', '#/varlighter/detail', '#/varlighter/accounts', '#/varlighter/scalp', '#/varlighter/lead', '#/varlighter/<x>']) assert.deepEqual(parseRoute(old), { page: 'varlighter', tab: 'overview' }, `v0.237.0 去掉的子页回到总览：${old}`);
+  for (const old of ['#/varlighter/detail/var:AAPL|rh:AAPL', '#/varlighter/detail', '#/varlighter/scalp', '#/varlighter/lead', '#/varlighter/<x>']) assert.deepEqual(parseRoute(old), { page: 'varlighter', tab: 'overview' }, `v0.237.0 去掉的子页回到总览：${old}`);
   assert.deepEqual(parseRoute('#/varlighter?tab=arb'), { page: 'varlighter', tab: 'arb' });
   assert.deepEqual(parseRoute('#/varlighter?tab=maker'), { page: 'varlighter', tab: 'maker' }, 'v0.238.0 恢复预测挂单与下单测速页签');
 });
@@ -664,4 +665,28 @@ test('order-bench tab helpers: route, preview matches server, validation, mode b
   assert.match(validateOrderBenchForm({ ...DEFAULT_ORDER_BENCH_FORM, symbol: 'NVDA', intervalMs: '499' }, entropyVenue, null, false).error, /500 到 10000/);
   assert.match(validateOrderBenchForm({ ...DEFAULT_ORDER_BENCH_FORM, symbol: 'NVDA', offsetBps: '99' }, entropyVenue, null, false).error, /100 到 500/);
   assert.match(validateOrderBenchForm({ ...DEFAULT_ORDER_BENCH_FORM, symbol: 'NVDA', note: 'x'.repeat(61) }, entropyVenue, null, false).error, /60/);
+});
+
+test('资产页签：路由、只取资产与曲线、金额格式、曲线断点与空态说明', () => {
+  assert.deepEqual(parseRoute('#/varlighter/accounts'), { page: 'varlighter', tab: 'accounts' }, '资产页签恢复 v0.237.0 去掉的旧地址');
+  assert.ok(VARLIGHTER_TABS.some(item => item.id === 'accounts' && item.label === '资产'));
+  assert.equal(ACCOUNTS_VIEW_PATH, '/api/varlighter/accounts?trades=0&funding=0&live=0');
+  assert.equal(formatCurrencyAmount(-1234.5, 'USDG'), '−1,234.50 USDG');
+  assert.equal(signedCurrencyAmount(3, 'USDC'), '+3.00 USDC');
+  assert.equal(signedCurrencyAmount(null, 'USDC'), '—');
+  assert.throws(() => parseAccountsView({ venues: [] }), /格式不对/);
+  const view = { venues: [], totals: {}, equityCurve: [] };
+  assert.equal(parseAccountsView(view), view);
+  assert.deepEqual(equityChartPoints([{ t: 1, equity: 10 }, { t: 9, equity: 12, gapBefore: 5 }]), [{ t: 1, value: 10 }, { t: 5, value: null }, { t: 9, value: 12 }]);
+  const base = { venue: 'entropy', name: 'Entropy', pnlCurve: [{ at: 1, pnlUsd: -1, equityUsd: null }, { at: 2, pnlUsd: 2, equityUsd: null }], pnlError: null, authRequired: false };
+  assert.deepEqual(venuePnlChart(base), { title: '累计净盈亏（含手续费与资金费）', points: [{ t: 1, value: -1 }, { t: 2, value: 2 }], empty: null });
+  assert.match(venuePnlChart({ ...base, venue: 'rh', name: 'Lighter RH' }).title, /按日/);
+  assert.match(venuePnlChart({ ...base, venue: 'lighter', authRequired: true, pnlError: '需要鉴权' }).empty, /下单凭据/);
+  assert.equal(venuePnlChart({ ...base, pnlError: '成交历史分页截断' }).empty, '成交历史分页截断');
+  assert.match(venuePnlChart({ ...base, pnlCurve: base.pnlCurve.slice(0, 1) }).empty, /至少需要 2 个/);
+  assert.match(venueEquityEmpty({ venue: 'xyz', sharedMarginWith: 'entropy' }), /计在 Entropy/);
+  assert.match(venueEquityEmpty({ venue: 'entropy_scalp', sharedMarginWith: 'xyz' }), /已去重/);
+  assert.match(venueEquityEmpty({ venue: 'lighter' }), /5 分钟/);
+  assert.deepEqual(accountHealthBadge({ configured: true, at: null, stale: true, error: '超时' }), { tone: 'bad', label: '读取失败' });
+  assert.deepEqual(accountHealthBadge({ configured: true, at: 1, stale: false, error: null }), { tone: 'ok', label: '正常' });
 });

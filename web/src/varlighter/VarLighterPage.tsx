@@ -1,5 +1,6 @@
 // DEX 价差页（#/varlighter，docs/varlighter.md 第 10 节、docs/dexspread.md 第 7 节、docs/frontend.md《DEX 价差页》）。
-// v0.237.0 精简为总览（配对表，唯一的启停入口）、实盘（总开关、持仓、成交）、设置（凭据、参数、配对、录制、采集）、自适应套利；v0.238.0 加回预测挂单与下单测速。
+// v0.237.0 精简为总览（配对表，唯一的启停入口）、实盘（总开关、持仓、成交）、设置（凭据、参数、配对、录制、采集）、自适应套利；v0.238.0 加回预测挂单与下单测速；
+// 资产页签（各实盘账户的资产与权益、盈亏曲线，docs/dexspread.md 第 75 节）。
 // 页签在地址里，刷新或分享链接回到同一处；已去掉的子页地址回到总览。
 import './varlighter.css';
 import { Suspense, lazy, memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
@@ -23,17 +24,19 @@ const loadReady = () => import('./VarLighterReady.tsx');
 const loadLive = () => import('./VarLighterLive.tsx');
 const loadMaker = () => import('./VarLighterMaker.tsx');
 const loadOrderBench = () => import('./VarLighterOrderBench.tsx');
+const loadAccounts = () => import('./VarLighterAccounts.tsx');
 const VarLighterArb = lazy(() => loadArb().then(m => ({ default: m.VarLighterArb })));
 const VarLighterReady = lazy(() => loadReady().then(m => ({ default: m.VarLighterReady })));
 const VarLighterLive = lazy(() => loadLive().then(m => ({ default: m.VarLighterLive })));
 const VarLighterMaker = lazy(() => loadMaker().then(m => ({ default: m.VarLighterMaker })));
 const VarLighterOrderBench = lazy(() => loadOrderBench().then(m => ({ default: m.VarLighterOrderBench })));
+const VarLighterAccounts = lazy(() => loadAccounts().then(m => ({ default: m.VarLighterAccounts })));
 
 export const STATE_PATH = `${VARLIGHTER_BASE}/state`;
-// 两腿都是行情流的配对启用后 5 秒一个样本，页面跟着 5 秒读一次；预测挂单与下单测速自己读数据，页头状态 30 秒刷新一次即可。
+// 两腿都是行情流的配对启用后 5 秒一个样本，页面跟着 5 秒读一次；预测挂单、下单测速与资产自己读数据，页头状态 30 秒刷新一次即可。
 export const STATE_REFRESH_MS = 5_000;
 const STATE_BACKGROUND_REFRESH_MS = 30_000;
-const INDEPENDENT_TABS = new Set<VarLighterTab>(['maker', 'order-bench']);
+const INDEPENDENT_TABS = new Set<VarLighterTab>(['maker', 'order-bench', 'accounts']);
 const READ_TIMEOUT_MS = 15_000;
 const TAB_LABELS = Object.fromEntries(VARLIGHTER_TABS.map(item => [item.id, item.label])) as Record<VarLighterTab, string>;
 
@@ -71,6 +74,7 @@ export function VarLighterPage({ tab, onExpired }: { tab: VarLighterTab; onExpir
     {failure && data ? <p className="vl-note err" role="status">刷新失败：{failure}（数据停留在 {receivedAt ? new Date(receivedAt).toLocaleTimeString() : '—'}）</p> : null}
     {tab === 'maker' ? lazyTab(<VarLighterMaker onStateChanged={live.refresh} onExpired={onExpired} />)
       : tab === 'order-bench' ? lazyTab(<VarLighterOrderBench onExpired={onExpired} />)
+      : tab === 'accounts' ? lazyTab(<VarLighterAccounts onExpired={onExpired} />)
       : !data
       ? status === 'error' || status === 'offline' ? <StatePanel kind="error" title="读取价差模块失败" detail={error?.message ?? '网络离线'} /> : <StatePanel kind="loading" title="加载中…" />
       : tab === 'overview' ? <Overview view={data} signalTime={status === 'ready' ? data.now : null} onChanged={live.refresh} />

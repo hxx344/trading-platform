@@ -3191,6 +3191,27 @@ DEX 页面发送策略设置、配对策略切换、双腿实盘与单边剥头�
    - `makeSample` 改为显式构造全部 43 个固定属性对象（`satisfies Sample`）以保持 V8 单态隐藏类，`heldByPair()` / `held()` 在无在途实盘持仓时直接短路返回共享空 `Map`。
 3. **审查与回滚**：详见 [docs/reviews/2026-12-09-platform-cpu-optimization.md](reviews/2026-12-09-platform-cpu-optimization.md)。零配置与 SQLite 结构变更，可无损回滚至 `v0.242.0`（`sudo bash install.sh --version v0.242.0`）。
 
+## 75. 资产页签：各实盘账户的资产与权益、盈亏曲线（v0.247.0，R2，回滚版本 v0.246.0）
 
+### 75.1 为什么做、改变了什么
 
+v0.237.0 精简页面时去掉了第 14 节的「账户资产」页签（后端照常采集）。用户要求在 DEX 价差模块里重新看到几个交易所的资产与盈亏曲线，并选定：范围是现有的 5 个实盘账户（Lighter 主网、Lighter RH、Entropy、XYZ、Entropy 剥头皮），形态是精简的「资产」页签（`#/varlighter/accounts`），不恢复成交、资金费、持仓与策略实盘明细。
 
+- 汇总：账户总权益、可用余额与已用保证金、未实现盈亏与持仓名义、近 30 天已实现与资金费（口径同第 14 节，RH 按 1 USDG = 1 USD 折算，Hyperliquid 共用账户池只算一次）。
+- 合计权益曲线：第 14.2 节的同轮快照相加曲线，附覆盖区间与缺测段。
+- 每个已配置账户一张卡片：权益、可用、未实现、近 30 天已实现、已用保证金与持仓数、余额与盈亏的更新时间；卡片内「权益 / 盈亏」切换两条曲线：
+  - 权益：该账户 5 分钟快照（`account_snapshots`），缺测处断开；XYZ 与 Entropy 共用统一账户、剥头皮与主账户同址时说明计在哪条曲线里。
+  - 盈亏：Entropy、XYZ、剥头皮为近 30 天成交已实现盈亏、手续费与资金费按时间累计的净盈亏；Lighter 主网与 RH 为交易所 `/pnl` 按日 `trade_pnl`。只录了只读账户编号、签名器不可用或历史截断时显示后端给出的原因。
+- Var 没有公开账户接口，仍不展示。
+
+### 75.2 做法与影响面
+
+只改页面：`web/src/route-parse.ts`（新页签）、`web/src/varlighter/VarLighterPage.tsx`（懒加载、在该页签时页头 `state` 30 秒一次）、新增 `VarLighterAccounts.tsx`、`parts.tsx`（`AccountLineChart`）、`varlighter-form.ts`（读取路径与曲线、空态的纯函数）、`varlighter.css` 一条规则、`web/test/varlighter-form.test.mjs`。读取既有的 `GET /api/varlighter/accounts?trades=0&funding=0&live=0`，刷新走既有的 `POST accounts/refresh`；接口、引擎、库表、只读令牌与 MCP、部署都不变。页面与接口仍不含账户编号、地址或密钥。
+
+### 75.3 失败与回滚
+
+读取失败时保留上次结果并标明停留时刻（`use-live-resource`），某个账户读取失败只在它的卡片上标「读取失败 / 读数过期」。回滚到 `v0.246.0` 只是少一个页签，`#/varlighter/accounts` 回到总览，无数据迁移。
+
+### 75.4 验证
+
+`pnpm check`；`node --test web/test/varlighter-form.test.mjs`（路由、请求路径、金额格式、缺测断点、各场所盈亏标题与空态、健康标记）；`pnpm build:web` 后 `scripts/dev-varlighter.ts` 替身 1280 与 375 宽度走查（见 [frontend.md](frontend.md)《DEX 价差页》v0.247.0 条）。全量 `pnpm test` 与 web-browser 在 CI 跑。

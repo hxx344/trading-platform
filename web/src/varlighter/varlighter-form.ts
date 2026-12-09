@@ -3,7 +3,7 @@
 import type { LiveExecSettings, LiveLimits, LiveOrderRole, LivePosition, LiveSettings } from '../../../src/varlighter/live.ts';
 import type { AssetKind, Combo, CustomPair, Regime, VenueId } from '../../../src/varlighter/model.ts';
 import type { Direction, GlobalParams, SymbolParams } from '../../../src/varlighter/strategy.ts';
-import type { LiveBreakdownRow, LiveCandidate, LiveOutcomeCounts, LivePositionMark, LiveView, PairModeResult, PairStrategyMode, RecordLegMode, RecordRetentionPreview, RecordSettings, RecordSymbolView, RecordVenue, RecordingView, Settings, StateRow, StateView } from '../../../src/varlighter/views.ts';
+import type { AccountsView, LiveBreakdownRow, LiveCandidate, LiveOutcomeCounts, LivePositionMark, LiveView, PairModeResult, PairStrategyMode, RecordLegMode, RecordRetentionPreview, RecordSettings, RecordSymbolView, RecordVenue, RecordingView, Settings, StateRow, StateView, VenueAccountView } from '../../../src/varlighter/views.ts';
 import type { VarLighterTab } from '../route-parse.ts';
 import {
   isFiniteNumber as finite,
@@ -24,7 +24,7 @@ export const VARLIGHTER_BASE = '/api/varlighter';
 export const VARLIGHTER_AGENT_CHECK_TIMEOUT_MS = 30_000;
 export type { VarLighterTab };
 export const VARLIGHTER_TABS: readonly { id: VarLighterTab; label: string }[] = [
-  { id: 'overview', label: '总览' }, { id: 'ready', label: '实盘' }, { id: 'settings', label: '设置' }, { id: 'arb', label: '自适应套利' }, { id: 'maker', label: '预测挂单' }, { id: 'order-bench', label: '下单测速' },
+  { id: 'overview', label: '总览' }, { id: 'ready', label: '实盘' }, { id: 'settings', label: '设置' }, { id: 'arb', label: '自适应套利' }, { id: 'maker', label: '预测挂单' }, { id: 'order-bench', label: '下单测速' }, { id: 'accounts', label: '资产' },
 ];
 export const varLighterHref = (tab: VarLighterTab): string => tab === 'overview' ? '#/varlighter' : `#/varlighter/${tab}`;
 /** 场所（与 src/varlighter/model.ts 的 VENUE_IDS、VENUE_NAMES、VENUE_SHORT 一致；页面不引入后端模块的值）。 */
@@ -828,3 +828,60 @@ export function formatDbBytes(bytes: number | null, units: 'short' | 'iec' = 'sh
   return units === 'iec' ? `${Number(size)} ${prefix}iB` : `${size} ${prefix}B`;
 }
 
+// ---- 资产页签（#/varlighter/accounts，docs/dexspread.md 第 75 节）----
+/** 只取资产与曲线：成交、资金费与策略实盘明细不在本页展示，请求时裁掉（服务端默认 300 个曲线点）。 */
+export const ACCOUNTS_VIEW_PATH = `${VARLIGHTER_BASE}/accounts?trades=0&funding=0&live=0`;
+export type AccountChartKind = 'equity' | 'pnl';
+export interface AccountChartPoint { t: number; value: number | null }
+
+export function formatCurrencyAmount(value: number | null | undefined, currency: string, digits = 2): string {
+  if (!finite(value)) return '—';
+  const text = Math.abs(value).toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits });
+  return `${value < 0 ? '−' : ''}${text} ${currency}`;
+}
+export function signedCurrencyAmount(value: number | null | undefined, currency: string, digits = 2): string {
+  if (!finite(value)) return '—';
+  return `${value > 0 ? '+' : ''}${formatCurrencyAmount(value, currency, digits)}`;
+}
+
+export function parseAccountsView(raw: unknown): AccountsView {
+  const value = raw as AccountsView | null;
+  if (!value || typeof value !== 'object' || !Array.isArray(value.venues) || !value.totals || !Array.isArray(value.equityCurve)) throw new Error('账户资产应答格式不对');
+  return value;
+}
+
+/** 权益快照：缺测处插一个空点，让曲线在那里断开，不把两段数据连起来。 */
+export function equityChartPoints(curve: readonly { t: number; equity: number; gapBefore?: number }[]): AccountChartPoint[] {
+  const points: AccountChartPoint[] = [];
+  for (const item of curve) {
+    if (item.gapBefore !== undefined) points.push({ t: item.gapBefore, value: null });
+    points.push({ t: item.t, value: item.equity });
+  }
+  return points;
+}
+
+/** 交易所盈亏：Hyperliquid 系（Entropy、XYZ、剥头皮）是近 30 天成交与资金费累计的净盈亏；Lighter 主网与 RH 是交易所 /pnl 接口按日的 trade_pnl。 */
+export function venuePnlChart(venue: Pick<VenueAccountView, 'venue' | 'name' | 'pnlCurve' | 'pnlError' | 'authRequired'>): { title: string; points: AccountChartPoint[]; empty: string | null } {
+  const hyperliquid = venue.venue === 'entropy' || venue.venue === 'xyz' || venue.venue === 'entropy_scalp';
+  const title = hyperliquid ? '累计净盈亏（含手续费与资金费）' : '交易盈亏（交易所按日数据）';
+  const points = venue.pnlCurve.map(item => ({ t: item.at, value: item.pnlUsd }));
+  const empty = venue.authRequired ? '只录了只读账户编号；在「设置 · 下单凭据」录入 API 私钥后才能读取盈亏'
+    : venue.pnlError ? venue.pnlError
+      : points.length < 2 ? '至少需要 2 个盈亏数据点才能画曲线' : null;
+  return { title, points, empty };
+}
+
+/** 单个场所权益曲线为空时的说明。 */
+export function venueEquityEmpty(venue: Pick<VenueAccountView, 'venue' | 'sharedMarginWith'>): string {
+  if (venue.sharedMarginWith === 'entropy' && venue.venue === 'xyz') return 'XYZ 与 Entropy 共用统一账户 USDC 池，权益计在 Entropy 的曲线里';
+  if (venue.sharedMarginWith && venue.venue === 'entropy_scalp') return '剥头皮账户与主账户地址相同，权益已去重，计在主账户的曲线里';
+  return '至少 2 个账户快照后显示走势（服务每 5 分钟记录一次）';
+}
+
+export function accountHealthBadge(venue: Pick<VenueAccountView, 'configured' | 'at' | 'stale' | 'error'>): { tone: 'ok' | 'warn' | 'bad' | ''; label: string } {
+  if (!venue.configured) return { tone: '', label: '未配置' };
+  if (venue.error && venue.at === null) return { tone: 'bad', label: '读取失败' };
+  if (venue.stale) return { tone: 'warn', label: venue.error ? '读取失败（已过期）' : '读数过期' };
+  if (venue.error) return { tone: 'warn', label: '上次刷新失败' };
+  return { tone: 'ok', label: '正常' };
+}

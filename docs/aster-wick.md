@@ -510,3 +510,4 @@ WAL 模式、`schema_version = 1`，不改动 `executor-live.sqlite`：
 - **状态视图**：`views.state()` 新增 `thread`（`worker` | `main`）与 `workerLoopDelayMs`（主线程身份为 `null`），页面未改。
 - **测试**：`test/aster-wick-thread.test.ts`（同线程替身与真实 `worker_threads` 夹具：转发、错误码保留、镜像先于应答、初始化失败、超时与结果未知、强制结束、入口在空环境可加载、启动参数不完整以 2 退出、环境变量只带代理键、独立额度与冷却互通、只读账本、崩溃撤单与不重启、停止超时按崩溃、页面换绑与移除凭据握手、崩溃撤单期间移除凭据等撤单结束、复核补撤、超时限后首次照发而重试截断、服务停止按停止时刻截止且截止后不再发送、主线程较长冷却不被较短冷却吞掉、原油身份留在主线程），夹具在 `test/fixtures/`；`test/architecture.test.ts` 的 Worker 入口基线加入 `src/service/aster-wick-thread.ts -> src/aster-wick/worker-main.ts`。生产用的 `buildWickWorkerEngine` 需要真实交易所，单测只覆盖入口加载，留待实盘验证。
 - **与方案的差异**：崩溃撤单在镜像标的之外，还并入只读账本与交易所挂单列表，避免镜像滞后漏撤；请求额度由共享内存改为工作线程独立额度（18.4，配对已停用）；`views.state()` 的新字段只加在接针状态里，没有进「服务器状态」。
+- **独立审查**：三轮独立 R3 审查（首轮高深度、二轮按完整 R3 审独立额度方案、三轮轻量增量），终审 P0、P1、P2 为 0，P3 已收口，详见 [reviews/2026-12-09-aster-wick-worker-thread.md](reviews/2026-12-09-aster-wick-worker-thread.md)。

@@ -74,11 +74,11 @@ const CRASH_CALL_TIMEOUT_MS = 8_000;
 /**
  * During a service stop both waits end at fixed times after the stop began, well inside systemd's TimeoutStopSec=30
  * (deploy/trading-platform.service), or the crash cleanup and the final alert are cut off by SIGKILL: the worker gets
- * until 10 s after the stop to drain, and the whole cleanup (listing, cancels, re-check) ends 20 s after it, including
+ * until 10 s after the stop to drain, and the whole cleanup (listing, cancels, re-check) ends 15 s after it, including
  * a cleanup or a wait that was already running when the stop came. Nothing is sent after that.
  */
 const SHUTDOWN_WORKER_EXIT_WAIT_MS = 10_000;
-const SHUTDOWN_TOTAL_MS = 20_000;
+const SHUTDOWN_TOTAL_MS = 15_000;
 const CRASH_CALL_MIN_MS = 500;
 const EXIT_POLL_MS = 250;
 
@@ -107,7 +107,7 @@ export interface AsterWickOptions {
   /** Bounds of the crash cleanup (docs/aster-wick.md 18.5); tests shorten them. Default deadline 45 s. */
   crashCancelRetryDelaysMs?: readonly number[];
   crashCancelDeadlineMs?: number;
-  /** Service-stop bounds, measured from the stop (defaults 10 s and 20 s); tests shorten them. */
+  /** Service-stop bounds, measured from the stop (defaults 10 s and 15 s); tests shorten them. */
   shutdownWorkerExitWaitMs?: number;
   shutdownTotalMs?: number;
 }

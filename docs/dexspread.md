@@ -3154,14 +3154,17 @@ DEX 页面发送策略设置、配对策略切换、双腿实盘与单边剥头�
 
 ### 73.1 行为与设计
 
-1. **协调单 `settle` 跨精度不可交易粉尘豁免（[live.ts](../src/varlighter/live.ts)）**：
-   - 在 `step === 'settle'` 的协调单分支（`if (meta)`）计算较粗腿等价步长 `coarseStepB = Math.max(stepA * position.ratio, stepB)`，当且仅当同时满足以下条件时，跳过必败的部分减仓 repair 单并记普通日志，直接进入 `settleL2NetExec(position)` 正常结算（不置 `singleLeg = true`、不 `stuck`）：
-     1. 两腿净持仓均非零（`Math.abs(netA) >= stepA / 2 && Math.abs(netB) >= stepB / 2`）；
-     2. 净失衡严格落在较粗腿 1 个步长容差内（`Math.abs(deltaB) <= coarseStepB * 1.05`，与 `open` 态第 1715 行 `tolB` 严格同口径）；
-     3. 待修平动作属于部分减仓（`!isFullCloseLeg`，即 `Math.abs(item.netLeg) - fixQty >= item.step / 2`），且低于交易所最小下单门槛（`(minQuote > 0 && fixQty * expectedPrice < minQuote) || (minBase > 0 && fixQty < minBase)`）。
-   - **保留三条安全红线**：可交易缺口（`>= minQuote` 且 `>= minBase`，如高价标的）、整腿全平单边残仓（`isFullCloseLeg === true`）、以及超过粗腿 1 步长失衡（`Math.abs(deltaB) > coarseStepB * 1.05`）仍照常发 `reduceOnly` 修复或有界转 `stuck`。
-2. **多片部分减仓单边粉尘防护（[live.ts](../src/varlighter/live.ts) `settleL2NetExec`）**：
-   - 非跨零多片分摊循环中，将每轮剩余量按精度 `roundQtyDecimals` 收敛避免浮点截断，且当中间切片（`index < targetPositions.length - 1`）一条腿刚好清零而另一条腿遗留 `<= coarseStep * 1.05` 的单边粉尘、且后续切片有余量承接 `1 * step` 配额转移时，向后续切片让渡 `1 * step`，确保总分摊 100% 守恒且每片未关闭旧仓双腿非零、不触发 `open` 态单边 `single_leg` 假平仓。
+1. **协调单 `settle` 跨精度不可交易粉尘豁免与累计失衡检测（[live.ts](../src/varlighter/live.ts)）**：
+   - 在 `step === 'settle'` 的协调单分支（`if (meta)`）无条件计算真实带符号净持仓 `netA`、`netB` 与净失衡 `deltaA`/`deltaB`；只要协调单有实际成交（`hasExec`）且满足本单不对称（`mismatchExec`）或累计净失衡达到任一腿步长（`mismatchNet`），即进入修复判断，杜绝多片自带粉尘叠加后经对称成交翻仓逃逸修平。
+   - 计算较粗腿等价步长 `coarseStepB = Math.max(stepA * position.ratio, stepB)`，当且仅当同时满足以下条件时，跳过必败的部分减仓 repair 单并记普通日志，直接进入 `settleL2NetExec(position)` 正常结算（不置 `singleLeg = true`、不 `stuck`）：
+     1. 两腿净持仓异号且均非零（`netA * netB < 0 && Math.abs(netA) >= stepA / 2 && Math.abs(netB) >= stepB / 2`）；
+     2. 净失衡严格落在较粗腿 1 个步长容差内（`Math.abs(deltaB) <= coarseStepB * 1.05`，与 `open` 态 `tolB` 严格同口径）；
+     3. 共享分摊规划器 `planL2NetAllocations` 模拟全部目标切片与跨零余量后确认 `allHealthy === true`（否则 fail-closed 拒绝豁免）；
+     4. 报价有效（`Number.isFinite(expectedPrice) && expectedPrice > 0`，否则 fail-closed），待修平动作属于部分减仓（`!isFullCloseLeg`），且低于交易所最小下单门槛（`(minQuote > 0 && fixQty * expectedPrice < minQuote) || (minBase > 0 && fixQty < minBase)`）。
+   - **保留四条安全红线**：可交易缺口（`>= minQuote` 且 `>= minBase`，如高价标的）、整腿全平单边残仓（`isFullCloseLeg === true` 或 `netA * netB >= 0`）、超过粗腿 1 步长失衡（`Math.abs(deltaB) > coarseStepB * 1.05`，含多片累计粉尘超限）、以及无法找到全尾健康分摊方案或异常报价（`expectedPrice <= 0`）仍照常发 `reduceOnly` 修复或有界转 `stuck`。
+2. **多片部分减仓共享规划与全尾模拟（[live.ts](../src/varlighter/live.ts) `planL2NetAllocations` / `settleL2NetExec`）**：
+   - 将多片分摊逻辑抽取为 `planL2NetAllocations`，供 `step === 'settle'` 与 `settleL2NetExec` 共同调用：先按精度收敛执行贪心分摊；非跨零多片场景若某片落入单边残余或失衡超 `tolB`，成对搜索向后续切片让渡 `(dA, dB)` 配额并完整模拟剩余全部尾片，仅当全部切片均健康（双零或双腿非零且 `|leftA * ratio - leftB| <= tolB`）且零未分摊余量时采纳，确保总分摊 100% 守恒且不产生单边残余或下游超容差切片。
+   - 同时将 `open` 态单边残余判定阈值与 `closing` 态浮点精度容差对齐为 `stepA / 2` 与 `stepB / 2`，消除 `2.0 - 1.999 < 0.001` 浮点误差误判。
 
 ### 73.2 影响面、失败与回滚
 

@@ -462,6 +462,190 @@ export function createLiveTrader(deps: LiveDeps) {
     const scale = 10 ** decimals;
     return Math.round(qty * scale) / scale;
   };
+  type L2NetAllocSlice = { remOldA: number; remOldB: number };
+  type L2NetAllocPlan = {
+    allocs: { allocA: number; allocB: number }[];
+    totalAllocA: number;
+    totalAllocB: number;
+    revA: number;
+    revB: number;
+    isReverse: boolean;
+    allHealthy: boolean;
+  };
+  // 协调单多片分摊规划（供 step='settle' 粉尘豁免门槛与 settleL2NetExec 落库共用）：
+  // 先跑贪心分摊；若非跨零多片场景某片落入单边残余或失衡超容差，尝试向后续切片成对让渡配额并对全尾部做完整模拟，
+  // 仅当全部切片剩余量均健康（双零或双腿非零且失衡 <= coarseB*1.05）且零未分摊余量时返回 allHealthy=true。
+  const planL2NetAllocations = (
+    slices: readonly L2NetAllocSlice[],
+    execQtyA: number,
+    execQtyB: number,
+    ratio: number,
+    stepA: number,
+    stepB: number,
+    aDec: number | null,
+    bDec: number | null,
+  ): L2NetAllocPlan => {
+    const coarseB = Math.max(stepA * ratio, stepB);
+    const tolB = coarseB * 1.05;
+    const isHealthyPair = (lA: number, lB: number): boolean =>
+      (lA < stepA / 2 && lB < stepB / 2)
+      || (lA >= stepA / 2 && lB >= stepB / 2 && Math.abs(lA * ratio - lB) <= tolB);
+    const oldTotalA = roundQtyDecimals(slices.reduce((sum, item) => sum + item.remOldA, 0), aDec);
+    const oldTotalB = roundQtyDecimals(slices.reduce((sum, item) => sum + item.remOldB, 0), bDec);
+    const rawRevA = roundQtyDecimals(Math.max(0, execQtyA - oldTotalA), aDec);
+    const rawRevB = roundQtyDecimals(Math.max(0, execQtyB - oldTotalB), bDec);
+    const provisionalReverse = rawRevA >= stepA / 2 && rawRevB >= stepB / 2;
+
+    type Row = { allocA: number; allocB: number; leftA: number; leftB: number; healthy: boolean; inRemA: number; inRemB: number };
+    const runGreedy = (startIdx: number, initRemA: number, initRemB: number): Row[] => {
+      const rows: Row[] = [];
+      let remA = roundQtyDecimals(Math.max(0, initRemA), aDec);
+      let remB = roundQtyDecimals(Math.max(0, initRemB), bDec);
+      for (let i = startIdx; i < slices.length; i++) {
+        const inRemA = remA, inRemB = remB;
+        const { remOldA, remOldB } = slices[i]!;
+        let allocA = Math.min(remOldA, remA);
+        let allocB = Math.min(remOldB, remB);
+        if (aDec !== null) allocA = floorTo(allocA, aDec);
+        if (bDec !== null) allocB = floorTo(allocB, bDec);
+        if (remOldA - allocA < stepA / 2 && remA >= remOldA - stepA / 2) allocA = remOldA;
+        if (remOldB - allocB < stepB / 2 && remB >= remOldB - stepB / 2) allocB = remOldB;
+        if (!provisionalReverse && i === slices.length - 1) {
+          if (allocA > 0 && Math.abs(remA - allocA) <= stepA / 2 && allocA <= remOldA + stepA / 2) {
+            allocA = Math.min(remOldA, remA);
+          }
+          if (allocB > 0 && Math.abs(remB - allocB) <= stepB / 2 && allocB <= remOldB + stepB / 2) {
+            allocB = Math.min(remOldB, remB);
+          }
+        }
+        if (allocA <= 0 && allocB <= 0) {
+          allocA = 0;
+          allocB = 0;
+        } else {
+          remA = roundQtyDecimals(Math.max(0, remA - allocA), aDec);
+          remB = roundQtyDecimals(Math.max(0, remB - allocB), bDec);
+        }
+        const leftA = roundQtyDecimals(Math.max(0, remOldA - allocA), aDec);
+        const leftB = roundQtyDecimals(Math.max(0, remOldB - allocB), bDec);
+        rows.push({ allocA, allocB, leftA, leftB, healthy: isHealthyPair(leftA, leftB), inRemA, inRemB });
+      }
+      return rows;
+    };
+
+    const finalize = (rows: readonly Row[]): L2NetAllocPlan => {
+      let totalAllocA = 0, totalAllocB = 0;
+      let slicesHealthy = true;
+      for (const row of rows) {
+        totalAllocA += row.allocA;
+        totalAllocB += row.allocB;
+        if (!row.healthy) slicesHealthy = false;
+      }
+      const revA = roundQtyDecimals(Math.max(0, execQtyA - totalAllocA), aDec);
+      const revB = roundQtyDecimals(Math.max(0, execQtyB - totalAllocB), bDec);
+      const isReverse = provisionalReverse && revA >= stepA / 2 && revB >= stepB / 2;
+      const revHealthy = isReverse
+        ? isHealthyPair(revA, revB)
+        : (revA < stepA / 2 && revB < stepB / 2);
+      return {
+        allocs: rows.map(row => ({ allocA: row.allocA, allocB: row.allocB })),
+        totalAllocA,
+        totalAllocB,
+        revA,
+        revB,
+        isReverse,
+        allHealthy: slicesHealthy && revHealthy,
+      };
+    };
+
+    const baseRows = runGreedy(0, execQtyA, execQtyB);
+    const basePlan = finalize(baseRows);
+    if (provisionalReverse || basePlan.allHealthy || slices.length < 2) return basePlan;
+
+    const badIdx = baseRows.findIndex(row => !row.healthy);
+    if (badIdx < 0 || badIdx >= slices.length - 1) return basePlan;
+
+    const bad = baseRows[badIdx]!;
+    const slice = slices[badIdx]!;
+    const prefix = baseRows.slice(0, badIdx);
+    const tailCapA = slices.slice(badIdx + 1).reduce((sum, item) => sum + item.remOldA, 0);
+    const tailCapB = slices.slice(badIdx + 1).reduce((sum, item) => sum + item.remOldB, 0);
+    const tailUsedA = roundQtyDecimals(Math.max(0, bad.inRemA - bad.allocA), aDec);
+    const tailUsedB = roundQtyDecimals(Math.max(0, bad.inRemB - bad.allocB), bDec);
+
+    const tryCandidate = (dA: number, dB: number): L2NetAllocPlan | null => {
+      const qA = roundQtyDecimals(Math.max(0, Math.min(bad.allocA, dA)), aDec);
+      const qB = roundQtyDecimals(Math.max(0, Math.min(bad.allocB, dB)), bDec);
+      if (qA <= 0 && qB <= 0) return null;
+      const candAllocA = roundQtyDecimals(bad.allocA - qA, aDec);
+      const candAllocB = roundQtyDecimals(bad.allocB - qB, bDec);
+      const candLeftA = roundQtyDecimals(Math.max(0, slice.remOldA - candAllocA), aDec);
+      const candLeftB = roundQtyDecimals(Math.max(0, slice.remOldB - candAllocB), bDec);
+      if (!isHealthyPair(candLeftA, candLeftB)) return null;
+      const tailRows = runGreedy(
+        badIdx + 1,
+        roundQtyDecimals(Math.max(0, bad.inRemA - candAllocA), aDec),
+        roundQtyDecimals(Math.max(0, bad.inRemB - candAllocB), bDec),
+      );
+      const candRow: Row = {
+        allocA: candAllocA,
+        allocB: candAllocB,
+        leftA: candLeftA,
+        leftB: candLeftB,
+        healthy: true,
+        inRemA: bad.inRemA,
+        inRemB: bad.inRemB,
+      };
+      const plan = finalize([...prefix, candRow, ...tailRows]);
+      return plan.allHealthy ? plan : null;
+    };
+
+    const uniqueCands = (vals: number[], dec: number | null, maxVal: number): number[] => {
+      const seen = new Set<number>();
+      const out: number[] = [];
+      for (const raw of vals) {
+        const clamped = roundQtyDecimals(Math.max(0, Math.min(maxVal, raw)), dec);
+        if (!seen.has(clamped)) {
+          seen.add(clamped);
+          out.push(clamped);
+        }
+      }
+      return out;
+    };
+
+    if (bad.leftB > bad.leftA * ratio && bad.allocA >= stepA) {
+      const excessB = bad.leftB - bad.leftA * ratio;
+      const dACands = uniqueCands([stepA, Math.max(stepA, excessB / ratio)], aDec, bad.allocA).filter(v => v >= stepA / 2);
+      for (const dA of dACands) {
+        const dBCands = uniqueCands([
+          dA * ratio - excessB,
+          tailCapB - tailUsedB,
+          dA * ratio,
+          0,
+        ], bDec, bad.allocB);
+        for (const dB of dBCands) {
+          const found = tryCandidate(dA, dB);
+          if (found) return found;
+        }
+      }
+    } else if (bad.leftA * ratio > bad.leftB && bad.allocB >= stepB) {
+      const excessA = bad.leftA - bad.leftB / ratio;
+      const dBCands = uniqueCands([stepB, Math.max(stepB, excessA * ratio)], bDec, bad.allocB).filter(v => v >= stepB / 2);
+      for (const dB of dBCands) {
+        const dACands = uniqueCands([
+          dB / ratio - excessA,
+          tailCapA - tailUsedA,
+          dB / ratio,
+          0,
+        ], aDec, bad.allocA);
+        for (const dA of dACands) {
+          const found = tryCandidate(dA, dB);
+          if (found) return found;
+        }
+      }
+    }
+
+    return basePlan;
+  };
   const remainingFrac = (position: LivePosition): number => {
     const fracs: number[] = [];
     if (position.a.qty > 0) fracs.push(Math.max(0, Math.min(1, remainingOf(position.a) / position.a.qty)));
@@ -1020,57 +1204,22 @@ export function createLiveTrader(deps: LiveDeps) {
     }
 
     // 分支 Unwind / Flip：两阶段分摊，先算清全部旧片配额与精确跨零净剩余，再 100% 守恒拆分 quote 与手续费
-    const allocs: { pos: LivePosition; allocA: number; allocB: number }[] = [];
-    let remExecA = execQtyA, remExecB = execQtyB;
-    let totalAllocA = 0, totalAllocB = 0;
-    const rawRevA = roundQtyDecimals(Math.max(0, execQtyA - meta.oldTotalA), aDec);
-    const rawRevB = roundQtyDecimals(Math.max(0, execQtyB - meta.oldTotalB), bDec);
-    const provisionalReverse = rawRevA >= stepA / 2 && rawRevB >= stepB / 2;
-
-    for (let index = 0; index < targetPositions.length; index++) {
-      const { pos } = targetPositions[index]!;
-      const remOldA = Math.max(0, remainingOf(pos.a));
-      const remOldB = Math.max(0, remainingOf(pos.b));
-      let allocA = Math.min(remOldA, remExecA);
-      let allocB = Math.min(remOldB, remExecB);
-      if (aDec !== null) allocA = floorTo(allocA, aDec);
-      if (bDec !== null) allocB = floorTo(allocB, bDec);
-      if (remOldA - allocA < stepA / 2 && remExecA >= remOldA - stepA / 2) allocA = remOldA;
-      if (remOldB - allocB < stepB / 2 && remExecB >= remOldB - stepB / 2) allocB = remOldB;
-      if (!provisionalReverse && index === targetPositions.length - 1) {
-        if (allocA > 0 && Math.abs(remExecA - allocA) <= stepA / 2 && allocA <= remOldA + stepA / 2) {
-          allocA = Math.min(remOldA, remExecA);
-        }
-        if (allocB > 0 && Math.abs(remExecB - allocB) <= stepB / 2 && allocB <= remOldB + stepB / 2) {
-          allocB = Math.min(remOldB, remExecB);
-        }
-      }
-      if (!provisionalReverse && index < targetPositions.length - 1) {
-        const coarseB = Math.max(stepA * position.ratio, stepB);
-        const leftA = roundQtyDecimals(Math.max(0, remOldA - allocA), aDec);
-        const leftB = roundQtyDecimals(Math.max(0, remOldB - allocB), bDec);
-        const tailCapA = targetPositions.slice(index + 1).reduce((sum, item) => sum + Math.max(0, remainingOf(item.pos.a)), 0);
-        const tailCapB = targetPositions.slice(index + 1).reduce((sum, item) => sum + Math.max(0, remainingOf(item.pos.b)), 0);
-        if (leftA < stepA / 2 && leftB >= stepB / 2 && leftB <= coarseB * 1.05 && allocA >= stepA && tailCapA >= (remExecA - allocA) + stepA * 1.5) {
-          allocA = roundQtyDecimals(allocA - stepA, aDec);
-        } else if (leftB < stepB / 2 && leftA >= stepA / 2 && leftA * position.ratio <= coarseB * 1.05 && allocB >= stepB && tailCapB >= (remExecB - allocB) + stepB * 1.5) {
-          allocB = roundQtyDecimals(allocB - stepB, bDec);
-        }
-      }
-      if (allocA <= 0 && allocB <= 0) {
-        allocs.push({ pos, allocA: 0, allocB: 0 });
-        continue;
-      }
-      remExecA = roundQtyDecimals(Math.max(0, remExecA - allocA), aDec);
-      remExecB = roundQtyDecimals(Math.max(0, remExecB - allocB), bDec);
-      totalAllocA += allocA;
-      totalAllocB += allocB;
-      allocs.push({ pos, allocA, allocB });
-    }
-
-    const revA = roundQtyDecimals(Math.max(0, execQtyA - totalAllocA), aDec);
-    const revB = roundQtyDecimals(Math.max(0, execQtyB - totalAllocB), bDec);
-    const isReverse = provisionalReverse && revA >= stepA / 2 && revB >= stepB / 2;
+    const plan = planL2NetAllocations(
+      targetPositions.map(item => ({ remOldA: Math.max(0, remainingOf(item.pos.a)), remOldB: Math.max(0, remainingOf(item.pos.b)) })),
+      execQtyA,
+      execQtyB,
+      position.ratio,
+      stepA,
+      stepB,
+      aDec,
+      bDec,
+    );
+    const allocs = targetPositions.map((item, index) => ({
+      pos: item.pos,
+      allocA: plan.allocs[index]?.allocA ?? 0,
+      allocB: plan.allocs[index]?.allocB ?? 0,
+    }));
+    const { revA, revB, isReverse } = plan;
 
     if (!isReverse && (revA >= stepA * 0.99 || revB >= stepB * 0.99)) {
       stuck(position, `协调单结算余量不守恒（A 余 ${fmt(revA, 6)}，B 余 ${fmt(revB, 6)}）`);
@@ -2069,25 +2218,49 @@ export function createLiveTrader(deps: LiveDeps) {
         // settle 之二：协调单走真实带符号净持仓 100% reduceOnly 修复；常规开仓按既有单腿余量平多余腿。
         if (meta) {
           const stepA = stepOf(a), stepB = stepOf(b);
+          const aDec = a.market.sizeDecimals ?? null, bDec = b.market.sizeDecimals ?? null;
           const coarseStepB = Math.max(stepA * position.ratio, stepB);
-          const netExecA = remainingOf(position.a), netExecB = remainingOf(position.b);
+          const netExecA = roundQtyDecimals(Math.max(0, remainingOf(position.a)), aDec);
+          const netExecB = roundQtyDecimals(Math.max(0, remainingOf(position.b)), bDec);
+          const hasExec = netExecA >= stepA / 2 || netExecB >= stepB / 2;
+          const targetSlices = meta.targets
+            .map(spec => active.get(spec.id))
+            .filter((pos): pos is LivePosition => Boolean(pos))
+            .map(pos => ({ remOldA: Math.max(0, remainingOf(pos.a)), remOldB: Math.max(0, remainingOf(pos.b)) }));
+          const liveOldA = targetSlices.length > 0
+            ? roundQtyDecimals(targetSlices.reduce((sum, item) => sum + item.remOldA, 0), aDec)
+            : meta.oldTotalA;
+          const liveOldB = targetSlices.length > 0
+            ? roundQtyDecimals(targetSlices.reduce((sum, item) => sum + item.remOldB, 0), bDec)
+            : meta.oldTotalB;
+          const oldSignedA = (meta.oldDirection === 'a_cheap' ? 1 : -1) * liveOldA;
+          const oldSignedB = (meta.oldDirection === 'a_cheap' ? -1 : 1) * liveOldB;
+          const execSignA = position.a.side === 'buy' ? 1 : -1;
+          const execSignB = position.b.side === 'buy' ? 1 : -1;
+          const netA = oldSignedA + execSignA * netExecA;
+          const netB = oldSignedB + execSignB * netExecB;
+          const deltaA = netA + netB / position.ratio;
+          const deltaB = deltaA * position.ratio;
           const mismatchExec = Math.abs(netExecA - netExecB / position.ratio) >= stepA * 0.99
             || Math.abs(netExecA * position.ratio - netExecB) >= stepB * 0.99;
-          if (mismatchExec) {
-            const oldSignedA = (meta.oldDirection === 'a_cheap' ? 1 : -1) * meta.oldTotalA;
-            const oldSignedB = (meta.oldDirection === 'a_cheap' ? -1 : 1) * meta.oldTotalB;
-            const execSignA = position.a.side === 'buy' ? 1 : -1;
-            const execSignB = position.b.side === 'buy' ? 1 : -1;
-            const netA = oldSignedA + execSignA * netExecA;
-            const netB = oldSignedB + execSignB * netExecB;
-            const deltaA = netA + netB / position.ratio;
-            const deltaB = deltaA * position.ratio;
+          const mismatchNet = Math.abs(deltaA) >= stepA * 0.99 || Math.abs(deltaB) >= stepB * 0.99;
+          if (hasExec && (mismatchExec || mismatchNet)) {
+            const dustAllocHealthy = targetSlices.length > 0 && planL2NetAllocations(
+              targetSlices,
+              netExecA,
+              netExecB,
+              position.ratio,
+              stepA,
+              stepB,
+              aDec,
+              bDec,
+            ).allHealthy;
             const withinCoarseDust = netA * netB < 0
               && Math.abs(netA) >= stepA / 2
               && Math.abs(netB) >= stepB / 2
-              && Math.abs(deltaB) <= coarseStepB * 1.05;
+              && Math.abs(deltaB) <= coarseStepB * 1.05
+              && dustAllocHealthy;
             const repairSpecs: SendSpec[] = [];
-            const repairQuotes = new Map<LegName, { bid: number; ask: number }>();
             const candidates: { legName: LegName; info: LegInfo; netLeg: number; delta: number; step: number }[] = [
               { legName: 'a', info: a, netLeg: netA, delta: deltaA, step: stepA },
               { legName: 'b', info: b, netLeg: netB, delta: deltaB, step: stepB },
@@ -2099,12 +2272,14 @@ export function createLiveTrader(deps: LiveDeps) {
               if (fixQty < item.step) continue;
               const quote = deps.quote(item.info);
               if (!quote) { waitQuote(position, position[item.legName].venue); return; }
-              repairQuotes.set(item.legName, quote);
               const side: Side = item.netLeg > 0 ? 'sell' : 'buy';
               const expectedPrice = side === 'buy' ? quote.ask : quote.bid;
+              const validPrice = Number.isFinite(expectedPrice) && expectedPrice > 0;
               const isFullCloseLeg = Math.abs(item.netLeg) - fixQty < item.step / 2;
-              const belowExchangeMin = (item.info.market.minQuote > 0 && fixQty * expectedPrice < item.info.market.minQuote)
-                || (item.info.market.minBase > 0 && fixQty < item.info.market.minBase);
+              const belowExchangeMin = validPrice && (
+                (item.info.market.minQuote > 0 && fixQty * expectedPrice < item.info.market.minQuote)
+                || (item.info.market.minBase > 0 && fixQty < item.info.market.minBase)
+              );
               if (withinCoarseDust && !isFullCloseLeg && belowExchangeMin) {
                 log(`varlighter: 实盘 ${position.symbol} 协调单跨精度粉尘 ${fixQty} ${VENUE_NAMES[item.info.venue]}（约 ${fmt(fixQty * expectedPrice, 2)} 美元，低于最小下单门槛）按对冲容差直接结算`);
                 continue;
@@ -2135,7 +2310,8 @@ export function createLiveTrader(deps: LiveDeps) {
               }
               hedgeFailSince.delete(position.id);
               if (!sentRepair) return;
-              if (remainingOf(position.a) === beforeNetA && remainingOf(position.b) === beforeNetB) {
+              if (roundQtyDecimals(Math.max(0, remainingOf(position.a)), aDec) === beforeNetA
+                && roundQtyDecimals(Math.max(0, remainingOf(position.b)), bDec) === beforeNetB) {
                 position.retryAt = now() + RETRY_MS;
               }
               continue;

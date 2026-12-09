@@ -986,7 +986,7 @@ test('线程桥（原油身份）：本地 L205 读数变化即推，不变时�
       localSnapshot: () => snapshot,
     },
     l205PushMs: 10,
-    l205HeartbeatMs: 150,
+    l205HeartbeatMs: 1_000,
   });
   const pushes = () => posted.filter(message => message.type === 'l205Local');
   try {
@@ -996,7 +996,7 @@ test('线程桥（原油身份）：本地 L205 读数变化即推，不变时�
     snapshot = { blocked: [['LOCKUSDT', '执行器合约锁占用（含在途或待人工处理任务）']], error: null };
     await waitFor(() => pushes().length === 2, '读数变化即推', 1_000);
     assert.deepEqual(pushes()[1]!.blocked, snapshot.blocked);
-    await waitFor(() => pushes().length === 3, '读数不变时按心跳重发', 1_000);
+    await waitFor(() => pushes().length === 3, '读数不变时按心跳重发', 4_000);
     assert.deepEqual(pushes()[2]!.blocked, snapshot.blocked);
     assert.ok(pushes()[2]!.seq! > pushes()[1]!.seq!, '序号递增');
 

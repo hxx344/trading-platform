@@ -1570,3 +1570,99 @@ test('BinanceBookFeed 防毒化前置去重（L100/L223）与 readLocalBinanceL2
     db.close();
   }
 });
+
+test('WickQuoter 影子模式批量事务失败回滚：store.tx 内写库抛错时 SQLite 与内存槽位保持原子一致，故障恢复后正常挂撤', async () => {
+  const dir = tempDir();
+  let clock = 1_700_000_000_000;
+  let mono = 60_000;
+  const sig = new AbortController().signal;
+  const store = openWickStore(dir, () => clock);
+  const binFeed = new BinanceBookFeed({
+    connections: 1,
+    now: () => clock,
+    monoNow: () => mono,
+    wsFactory: () => ({ readyState: 1, addEventListener() {}, removeEventListener() {}, close() {} }),
+  });
+  const astFeed = new AsterPublicFeed({
+    now: () => clock,
+    monoNow: () => mono,
+    wsFactory: () => ({ readyState: 1, addEventListener() {}, removeEventListener() {}, close() {} }),
+  });
+
+  try {
+    const origUpsert = store.upsertOrder.bind(store);
+    let failOnNthUpsert = 0;
+    let upsertSeq = 0;
+    let injectedErr = 'SQLITE_IOERR: simulated write failure';
+    store.upsertOrder = record => {
+      upsertSeq++;
+      if (failOnNthUpsert > 0 && upsertSeq === failOnNthUpsert) {
+        throw new Error(injectedErr);
+      }
+      origUpsert(record);
+    };
+
+    const quoter = new WickQuoter({
+      asterAccountId: 'shadow-rollback-acc',
+      aster: makeFakeAsterApi({}, () => clock),
+      feed: binFeed,
+      getAsterBook: (symbol, maxAgeMs) => astFeed.getBook(symbol, maxAgeMs),
+      store,
+      onFill: () => undefined,
+      now: () => clock,
+    });
+    const config: WickConfig = {
+      ...DEFAULT_WICK_CONFIG,
+      tierA: {
+        levels: [
+          { bps: 80, notionalUsd: 2_000 },
+          { bps: 130, notionalUsd: 3_000 },
+          { bps: 220, notionalUsd: 3_000 },
+        ],
+        maxSymbolSideUsd: 8_000,
+      },
+    };
+    const universe = [makeUniverseEntry('ALGOUSDT', clock)];
+    binFeed.ingestPayload({ s: 'BTCUSDT', b: '60000', a: '60001', T: clock });
+    binFeed.ingestPayload({ s: 'ALGOUSDT', b: '0.1999', a: '0.2001', T: clock });
+    astFeed.ingestPayload({ e: 'bookTicker', u: 1, s: 'ALGOUSDT', b: '0.1999', B: '100', a: '0.2001', A: '100', T: clock });
+
+    // 1) 批量挂单第 3 笔写库抛错：前 2 笔 SQLite 写入必须整批回滚，且内存 6 槽位全为空（afterCommit 不执行）
+    upsertSeq = 0;
+    failOnNthUpsert = 3;
+    await assert.rejects(
+      () => quoter.reconcileAll({ universe, config, mode: 'shadow', canOpenNew: true, blockedSymbols: new Set(), signal: sig }),
+      /SQLITE_IOERR/,
+    );
+    assert.equal(store.listActiveOrders('shadow').length, 0, 'store.tx 抛错后 SQLite 不得残留半批影子挂单');
+    assert.equal(quoter.activeOrderCount(), 0, 'store.tx 抛错后内存槽位不得提前写入未提交订单');
+    assert.ok(quoter.listSlotSummaries().every(s => s.clientOrderId === null));
+
+    // 故障解除后重试挂单：6 个槽位全部成功落库并同步内存
+    failOnNthUpsert = 0;
+    await quoter.reconcileAll({ universe, config, mode: 'shadow', canOpenNew: true, blockedSymbols: new Set(), signal: sig });
+    assert.equal(quoter.activeOrderCount(), 6);
+    assert.equal(store.listActiveOrders('shadow').length, 6);
+    const committedIds = quoter.listSlotSummaries().map(s => s.clientOrderId!).sort();
+
+    // 2) 批量撤单第 3 笔写库抛错：前 2 笔 canceled 更新必须回滚回 new，内存 6 槽位与 orderToSlot 原样保留
+    upsertSeq = 0;
+    failOnNthUpsert = 3;
+    injectedErr = 'SQLITE_BUSY: simulated database locked';
+    await assert.rejects(() => quoter.cancelAll('shadow', sig), /SQLITE_BUSY/);
+    assert.equal(store.listActiveOrders('shadow').length, 6, '撤单事务回滚后 SQLite 6 笔订单仍为活跃态');
+    assert.equal(quoter.activeOrderCount(), 6, '撤单事务回滚后内存 6 槽位仍保持挂载');
+    assert.deepEqual(quoter.listSlotSummaries().map(s => s.clientOrderId!).sort(), committedIds);
+
+    // 故障解除后重试撤单：6 个槽位一次性干净撤除
+    failOnNthUpsert = 0;
+    await quoter.cancelAll('shadow', sig);
+    assert.equal(quoter.activeOrderCount(), 0);
+    assert.equal(store.listActiveOrders('shadow').length, 0);
+  } finally {
+    astFeed.stop();
+    binFeed.stop();
+    store.close();
+    cleanDir(dir);
+  }
+});

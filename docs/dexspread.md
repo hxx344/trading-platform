@@ -3187,7 +3187,7 @@ DEX 页面发送策略设置、配对策略切换、双腿实盘与单边剥头�
    - 公开行情流（`HyperliquidStream`、`LighterStream`、`leadTester`、`recording`、`tick-worker`、`MakerEngine` 公开流）默认通过 `openPublic`（`createLowLatencyWs`）建连，禁用 `permessage-deflate` 协商并启用 `TCP_NODELAY`；离线测试预加载替换 `globalThis.WebSocket` 或配置代理环境变量时自动回退。
    - 私有账户流（`LighterPrivateStream`、`EntropyExecStream`）继续保持原生 `WebSocket`（`open`），不改变实盘成交回执与鉴权握手链路。
 2. **`LighterStream` 按需深度排序与热路径结构固定（[feeds.ts](../src/varlighter/feeds.ts)、[engine.ts](../src/varlighter/engine.ts)）**：
-   - `LighterStream` 新增 `hasVenueMarket` 与 `wantsDepthPush` 钩子：收到高频 `order_book` 增量时始终以 O(N) 维护 `Map` 盘口与最优买一/卖一（`bestFromMap`），仅当做市引擎或启用了 `l2_band` 的配对确实消费推送深度时才在逐帧增量上执行 250 档 `sortedLevels` + `depthSnapshot` 排序；其余调用方读取 `stream.depth(id)` 时按需惰性生成完整排序快照。
+   - `LighterStream` 新增 `hasVenueMarket` 与 `wantsDepthPush` 钩子：收到高频 `order_book` 增量时始终以 O(N) 维护 `Map` 盘口与最优买一/卖一（`apply` / `extreme` 增量维护 `bestBid` / `bestAsk`），仅当做市引擎或启用了 `l2_band` 的配对确实消费推送深度时才在逐帧增量上执行 250 档 `sortedLevels` + `depthSnapshot` 排序；其余调用方读取 `stream.depth(id)` 时按需惰性生成完整排序快照。
    - `makeSample` 改为显式构造全部 43 个固定属性对象（`satisfies Sample`）以保持 V8 单态隐藏类，`heldByPair()` / `held()` 在无在途实盘持仓时直接短路返回共享空 `Map`。
 3. **审查与回滚**：详见 [docs/reviews/2026-12-09-platform-cpu-optimization.md](reviews/2026-12-09-platform-cpu-optimization.md)。零配置与 SQLite 结构变更，可无损回滚至 `v0.242.0`（`sudo bash install.sh --version v0.242.0`）。
 

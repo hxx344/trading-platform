@@ -108,12 +108,14 @@ export function createRemoteMonitor(client: MarketClient, clock: () => number = 
       let stopInner: (() => void) | null = null;
       let bootstrapWatch: ReturnType<typeof setInterval> | null = null;
       let connecting = false;
+      let streamToken = 0;
       const hydratedQuotes = new Map<string, PerpetualQuote>();
 
       const clearWatch = () => {
         if (bootstrapWatch) { clearInterval(bootstrapWatch); bootstrapWatch = null; }
       };
       const clearInner = () => {
+        ++streamToken;
         clearWatch();
         const prev = stopInner;
         stopInner = null;
@@ -133,6 +135,7 @@ export function createRemoteMonitor(client: MarketClient, clock: () => number = 
         connecting = true;
         try {
           while (!life.signal.aborted && !stopInner) {
+            const epochBefore = client.epoch();
             let streamOp: 'monitor.perpetual.quotePatches' | 'monitor.perpetual.quotes';
             try {
               const reply = await client.call<MarketRead<{ quotePatches?: number }>>(
@@ -153,11 +156,17 @@ export function createRemoteMonitor(client: MarketClient, clock: () => number = 
               continue;
             }
             const expectedEpoch = client.epoch();
+            if (expectedEpoch === null || (epochBefore !== null && expectedEpoch !== epochBefore)) {
+              await waitRetry();
+              continue;
+            }
             hydratedQuotes.clear();
             let gotFrame = false;
-            stopInner = client.stream(streamOp, null, {
+            let downDuringOpen = false;
+            const myToken = ++streamToken;
+            const stop = client.stream(streamOp, null, {
               data(raw) {
-                if (life.signal.aborted) return;
+                if (life.signal.aborted || myToken !== streamToken) return;
                 if (!gotFrame) { gotFrame = true; clearWatch(); }
                 const event = raw as FeedEvent | { type: 'quotePatches'; patches: IpcPerpetualQuotePatchTuple[]; removed: string[] };
                 if (event.type === 'reset') {
@@ -182,25 +191,30 @@ export function createRemoteMonitor(client: MarketClient, clock: () => number = 
                 receive(event);
               },
               down() {
+                if (life.signal.aborted || myToken !== streamToken) return;
                 hydratedQuotes.clear();
                 cached.clear();
                 clearInner();
                 down();
+                if (connecting) { downDuringOpen = true; return; }
                 if (!life.signal.aborted) void connectOnce();
               },
             });
-            if (expectedEpoch !== null) {
-              bootstrapWatch = setInterval(() => {
-                if (life.signal.aborted || gotFrame) { clearWatch(); return; }
-                const curEpoch = client.epoch();
-                if (curEpoch !== null && curEpoch !== expectedEpoch) {
-                  hydratedQuotes.clear();
-                  clearInner();
-                  void connectOnce();
-                }
-              }, 300);
-              bootstrapWatch.unref?.();
+            if (myToken !== streamToken || downDuringOpen) {
+              stop();
+              continue;
             }
+            stopInner = stop;
+            bootstrapWatch = setInterval(() => {
+              if (life.signal.aborted || myToken !== streamToken || gotFrame) { clearWatch(); return; }
+              const curEpoch = client.epoch();
+              if (curEpoch !== null && curEpoch !== expectedEpoch) {
+                hydratedQuotes.clear();
+                clearInner();
+                void connectOnce();
+              }
+            }, 300);
+            bootstrapWatch.unref?.();
           }
         } finally {
           connecting = false;

@@ -717,7 +717,7 @@ test('永续行情 quotePatches 无损增量与滚动升级兼容：裸 ping/pon
     takerFeeSource: 'schedule',
   };
   const dir = makeTempDir('tp-market-quotepatches-'), path = socketPath(dir);
-  const newSettings = { now, log: quiet, perpetual: venue.options };
+  const newSettings = { now, log: quiet, perpetual: { ...venue.options, discoveryIntervalMs: 40 } };
 
   // 构造模拟 v0.240.0 旧版 market server（无 capabilities 接口、仅识别 monitor.perpetual.quotes，未知 stream 直接断开）
   async function listenLegacyV240() {
@@ -811,12 +811,39 @@ test('永续行情 quotePatches 无损增量与滚动升级兼容：裸 ping/pon
     bookSock.drop();
     await until(() => planner.quotes()[0]?.bid === null);
 
-    // 目录元数据撤销（delisting -> false，delistingAt -> null）经 patch 准确同步
+    // 目录元数据撤销（delisting -> false，delistingAt -> null，takerFee* -> null）由定时目录刷新经 quotePatches 同步
     await until(() => !!venue.active('book'));
-    venue.markets[0] = { ...venue.markets[0]!, delisting: false, delistingAt: null };
+    venue.markets[0] = {
+      id: 'binance:BZUSDT',
+      exchange: 'binance',
+      symbol: 'BZUSDT',
+      base: 'BZ',
+      quoteCurrency: 'USDT',
+      listedAt: venue.markets[0]!.listedAt,
+    };
+    await until(() => collector.snapshot().quotes[0]?.delisting === false);
+    const afterCatalogClear = collector.snapshot().quotes[0]!;
+    assert.equal(afterCatalogClear.delisting, false);
+    assert.equal(afterCatalogClear.delistingAt, null);
+    assert.equal(afterCatalogClear.takerFeeRate, null);
+    assert.equal(afterCatalogClear.takerFeeSource, null);
+
+    // 可选字段转为 undefined（合约身份 multiplier 变更且仅报单边 bid，使原先已有的 askAt / bidAskAt / displayBase 变为 undefined）必须经 unset 列表删除远端属性
     time += 1_000;
-    venue.active('book')!.tick({ bid: 82, ask: 83, sourceTime: time });
-    await until(() => collector.snapshot().quotes[0]?.bid === 82);
+    venue.active('book')!.tick({ bid: 82, ask: 83, displayBase: 'BZ-PERP', sourceTime: time });
+    await until(() => collector.snapshot().quotes[0]?.bid === 82 && collector.snapshot().quotes[0]?.displayBase === 'BZ-PERP');
+    assert.equal(collector.snapshot().quotes[0]?.bidAskAt, time);
+    time += 1_000;
+    venue.active('book')!.tick({ multiplier: 1000, bid: 84, sourceTime: time });
+    await until(() => collector.snapshot().quotes[0]?.bid === 84 && collector.snapshot().quotes[0]?.multiplier === 1000);
+    const afterUnset = collector.snapshot().quotes[0]!;
+    assert.equal(afterUnset.ask, null);
+    assert.equal(afterUnset.askAt, undefined);
+    assert.equal(afterUnset.bidAskAt, undefined);
+    assert.equal(afterUnset.displayBase, undefined);
+    assert.equal(Object.hasOwn(afterUnset, 'askAt'), false);
+    assert.equal(Object.hasOwn(afterUnset, 'bidAskAt'), false);
+    assert.equal(Object.hasOwn(afterUnset, 'displayBase'), false);
 
     // 阶段 3：从新版行情进程热回滚至模拟 v0.240.0 旧行情进程 -> 新 epoch 重新探测并无缝回退 quotes
     const quotesCountBeforeRollback = streamOps.filter(op => op === 'monitor.perpetual.quotes').length;
@@ -836,5 +863,78 @@ test('永续行情 quotePatches 无损增量与滚动升级兼容：裸 ping/pon
     daemon.close();
     removeTempDir(dir);
   }
+});
+
+test('createRemoteMonitor.perpetual.subscribe 跨 epoch 重建流令牌隔离：旧流异步 down() 不反杀新建流，capabilities 后瞬间断连不滞留死流', async () => {
+  let curEpoch: string | null = 'e1/1';
+  let dropAfterFirstCapProbe = true;
+  const opened: {
+    id: number;
+    op: string;
+    aborted: boolean;
+    handlers: Parameters<MarketClient['stream']>[2];
+  }[] = [];
+  let streamSeq = 0;
+
+  const mockClient: MarketClient = {
+    epoch: () => curEpoch,
+    async call<T>(op: string): Promise<T> {
+      assert.equal(op, 'monitor.perpetual.capabilities');
+      // 场景 A：首次 capabilities 探测返回瞬间连接断开（epoch 变为 null），不得误建无监控死流
+      if (dropAfterFirstCapProbe) {
+        dropAfterFirstCapProbe = false;
+        curEpoch = null;
+        setTimeout(() => { curEpoch = 'e1/1'; }, 40);
+        return { ok: true, value: { quotePatches: 1 } } as T;
+      }
+      if (curEpoch === 'e2/2') {
+        return { ok: false, error: { name: 'Error', message: '未知公开行情操作' } } as T;
+      }
+      return { ok: true, value: { quotePatches: 1 } } as T;
+    },
+    stream(op, _input, handlers) {
+      const entry = { id: ++streamSeq, op, aborted: false, handlers };
+      opened.push(entry);
+      return () => {
+        if (entry.aborted) return;
+        entry.aborted = true;
+        // 模拟 ipc.ts 中已达 HTTP 200 (online=true) 但尚未收到首帧的旧流在 abort 后于微任务异步触发 callbacks.down()
+        queueMicrotask(() => {
+          entry.handlers.down();
+        });
+      };
+    },
+  };
+
+  const remote = createRemoteMonitor(mockClient, () => 1_700_000_000_000);
+  const events: { type: string }[] = [];
+  let downCalls = 0;
+  const unsubscribe = remote.perpetual.subscribe(ev => events.push(ev), () => { downCalls++; });
+
+  try {
+    // 场景 A 恢复后应在 e1/1 建立首条有效 quotePatches 流 S1（且此前 curEpoch === null 时未创建流）
+    await until(() => opened.length === 1);
+    assert.equal(opened[0]!.op, 'monitor.perpetual.quotePatches');
+    assert.equal(opened[0]!.aborted, false);
+
+    // 场景 B：首帧到达前服务端重启切换为旧版 e2/2，bootstrapWatch 中止 S1 并建立回退流 S2；S1 的延迟 down() 绝不能反杀 S2 或误报 down()
+    curEpoch = 'e2/2';
+    await until(() => opened.length >= 2);
+    await pause(50);
+    assert.equal(opened.length, 2, '旧流 S1 的异步 down() 不得重复触发第 3 条流');
+    assert.equal(opened[0]!.aborted, true);
+    assert.equal(opened[1]!.op, 'monitor.perpetual.quotes');
+    assert.equal(opened[1]!.aborted, false, '新建流 S2 不得被旧流 S1 的异步 down() 反杀');
+    assert.equal(downCalls, 0, '跨 epoch bootstrap 切换期间旧流中止不得向上游误报 down()');
+
+    // S2 正常投递行情事件；主动 unsubscribe 后 S2 的异步 down() 同样静默忽略
+    opened[1]!.handlers.data({ type: 'reset' });
+    assert.equal(events.length, 1);
+    assert.equal(events[0]!.type, 'reset');
+  } finally {
+    unsubscribe();
+  }
+  await pause(20);
+  assert.equal(downCalls, 0, '主动退订后底层流中止不得触发 down()');
 });
 });

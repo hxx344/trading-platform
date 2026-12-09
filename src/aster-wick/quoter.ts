@@ -1470,9 +1470,13 @@ export class WickQuoter {
         const { slot, price, qty, anchorPrice, targetBps } = task;
         if (seenSlots.has(slot) || slot.inFlight || slot.order || slot.awaitingCancelTerminal) continue;
         seenSlots.add(slot);
-        slot.pendingCancel = false;
-        slot.cancelChecks = 0;
-        if (this.rejectShadowCrossedGtx(slot, price, at)) continue;
+        if (this.rejectShadowCrossedGtx(slot, price, at)) {
+          afterCommit.push(() => {
+            slot.pendingCancel = false;
+            slot.cancelChecks = 0;
+          });
+          continue;
+        }
         const clientOrderId = makeOrderId('c', slot.tier);
         const record: WickOrderRecord = {
           clientOrderId,

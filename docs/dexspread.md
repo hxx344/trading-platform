@@ -3191,7 +3191,7 @@ DEX 页面发送策略设置、配对策略切换、双腿实盘与单边剥头�
    - `makeSample` 改为显式构造全部 43 个固定属性对象（`satisfies Sample`）以保持 V8 单态隐藏类，`heldByPair()` / `held()` 在无在途实盘持仓时直接短路返回共享空 `Map`。
 3. **审查与回滚**：详见 [docs/reviews/2026-12-09-platform-cpu-optimization.md](reviews/2026-12-09-platform-cpu-optimization.md)。零配置与 SQLite 结构变更，可无损回滚至 `v0.242.0`（`sudo bash install.sh --version v0.242.0`）。
 
-## 75. 资产页签：各实盘账户的资产与权益、盈亏曲线（v0.248.0，R2，回滚版本 v0.247.0）
+## 75. 资产页签：各实盘账户的资产与权益、盈亏曲线（v0.249.0，R2，回滚版本 v0.248.0）
 
 ### 75.1 为什么做、改变了什么
 
@@ -3211,8 +3211,8 @@ v0.237.0 精简页面时去掉了第 14 节的「账户资产」页签（后端�
 
 ### 75.3 失败与回滚
 
-读取失败时保留上次结果并标明停留时刻（`use-live-resource`），某个账户读取失败只在它的卡片上标「读取失败 / 读数过期」。回滚到 `v0.247.0` 只是少一个页签，`#/varlighter/accounts` 回到总览，无数据迁移。
+读取失败时保留上次结果并标明停留时刻（`use-live-resource`），某个账户读取失败只在它的卡片上标「读取失败 / 读数过期」。回滚到 `v0.248.0` 只是少一个页签，`#/varlighter/accounts` 回到总览，无数据迁移。
 
 ### 75.4 验证
 
-`pnpm check`；`node --test web/test/varlighter-form.test.mjs`（路由、请求路径、金额格式、缺测断点、各场所盈亏标题与空态、鉴权失败与未读取、汇总覆盖说明、同址提示、健康标记）；`web/browser/dex-accounts.test.mjs`（应答不含成交、资金费与策略明细，主账户历史截断时的盈亏原因与汇总「仅含」说明，剥头皮盈亏曲线，1280 / 390 无横向溢出，在 CI 跑）；`pnpm build:web` 后 `scripts/dev-varlighter.ts` 替身 1280 与 375 宽度走查（见 [frontend.md](frontend.md)《DEX 价差页》v0.248.0 条）。全量 `pnpm test` 与 web-browser 在 CI 跑。
+`pnpm check`；`node --test web/test/varlighter-form.test.mjs`（路由、请求路径、金额格式、缺测断点、各场所盈亏标题与空态、鉴权失败与未读取、汇总覆盖说明、同址提示、健康标记）；`web/browser/dex-accounts.test.mjs`（应答不含成交、资金费与策略明细，主账户历史截断时的盈亏原因与汇总「仅含」说明，剥头皮盈亏曲线，1280 / 390 无横向溢出，在 CI 跑）；`pnpm build:web` 后 `scripts/dev-varlighter.ts` 替身 1280 与 375 宽度走查（见 [frontend.md](frontend.md)《DEX 价差页》v0.249.0 条）。全量 `pnpm test` 与 web-browser 在 CI 跑。

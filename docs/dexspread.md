@@ -3262,4 +3262,9 @@ v0.237.0 精简页面时去掉了第 14 节的「账户资产」页签（后端�
 
 ### 76.4 验证
 
-待实施完成后回填。
+- `pnpm check`：通过（exit 0）。
+- `pnpm build:web`：通过（820ms）。
+- 后端定向测试 `node --test --test-reporter=dot test/dex-live-net-close.test.ts test/dex-l2-net-flip.test.ts test/dex-live.test.ts test/dex-trade-commands.test.ts`：全部通过（含 10 组平净仓专项用例：合并并发 `reduceOnly` 汇总单、部分成交尾量兜底、0 成交删载体零幻象与非 `l2_band` 不触发熔断、单腿不对称补平、不平衡/`singleLeg` 回退与单切片退化、凭据缺失/失配 409 fail-closed、`stuck` 载体一键 `dismiss`、`closing(revert/rolling_unwind)` 带 `partialClose` 升级与并发 `drive()` 引用保鲜、跨精度 `sizeDecimals` & `ratio=10`、command-store 原子回滚与崩溃重启续做）。
+- 前端单元测试 `node --test --test-reporter=dot web/test/varlighter-form.test.mjs web/test/dex-trade-requests.test.mjs`：全部通过（28/28）。
+- 无头 Chromium 双视口验收（`scripts/dev-varlighter.ts --port 4791 --with-positions`，1280×800 与 390×844）：合并主行、展开明细、载体独立行、`stuck` 自动展开与折叠保留、一键平净仓弹窗与端到端平清 NVDA 3 片入成交列表均通过，`deskOverflow: 0`、`mobileOverflow: 0`、`cspCount: 0`、`errorCount: 0`。
+- 全量 `pnpm test` 与 `web-browser` 留待推送主线后由 GitHub Actions Ubuntu CI 执行。

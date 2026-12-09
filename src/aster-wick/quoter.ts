@@ -19,6 +19,7 @@ import {
   type WickConfig,
   type WickMode,
   type WickOrderRecord,
+  type WickRecordingEventInput,
 } from './types.ts';
 
 const EMA_ALPHA = 0.08;
@@ -138,9 +139,10 @@ export interface QuoterDeps {
   asterAccountId: string;
   aster: QuoterAsterApi;
   feed: BinanceBookFeed;
-  getAsterBook?: (symbol: string, maxAgeMs?: number) => { bid: string; ask: string; mid: string } | null;
+  getAsterBook?: (symbol: string, maxAgeMs?: number) => { bid: string; ask: string; mid: string; bidQty?: string | null; askQty?: string | null } | null;
   store: WickStore;
   onFill: (fill: QuoterFillEvent) => void;
+  onRecordEvent?: (ev: WickRecordingEventInput) => void;
   onHaltRequired?: (reason: string) => void;
   now?: () => number;
 }
@@ -184,9 +186,10 @@ export class WickQuoter {
   private readonly asterAccountId: string;
   private readonly aster: QuoterAsterApi;
   private readonly feed: BinanceBookFeed;
-  private readonly getAsterBook?: (symbol: string, maxAgeMs?: number) => { bid: string; ask: string; mid: string } | null;
+  private readonly getAsterBook?: (symbol: string, maxAgeMs?: number) => { bid: string; ask: string; mid: string; bidQty?: string | null; askQty?: string | null } | null;
   private readonly store: WickStore;
   private readonly onFill: (fill: QuoterFillEvent) => void;
+  private readonly onRecordEvent?: (ev: WickRecordingEventInput) => void;
   private readonly onHaltRequired?: (reason: string) => void;
   private readonly now: () => number;
 
@@ -208,8 +211,13 @@ export class WickQuoter {
     this.getAsterBook = deps.getAsterBook;
     this.store = deps.store;
     this.onFill = deps.onFill;
+    this.onRecordEvent = deps.onRecordEvent;
     this.onHaltRequired = deps.onHaltRequired;
     this.now = deps.now ?? Date.now;
+  }
+
+  private emitRecord(ev: WickRecordingEventInput): void {
+    try { this.onRecordEvent?.(ev); } catch { /* recording must never affect quoting */ }
   }
 
   getEmaBasisMap(): ReadonlyMap<string, number> {
@@ -259,7 +267,13 @@ export class WickQuoter {
           ? cmp(tick.ask, slot.order.price) <= 0
           : cmp(tick.bid, slot.order.price) >= 0;
         if (!hit) continue;
-        this.tryFillShadowSlot(slot, slot.order.price, tick.eventTime || at, at);
+        this.tryFillShadowSlot(slot, slot.order.price, tick.eventTime || at, at, {
+          source: 'bookTicker',
+          asterBid: tick.bid,
+          asterAsk: tick.ask,
+          asterBidQty: tick.bidQty ?? null,
+          asterAskQty: tick.askQty ?? null,
+        });
       }
     }
   }
@@ -281,7 +295,14 @@ export class WickQuoter {
           ? priceCmp < 0 || (priceCmp === 0 && trade.isBuyerMaker !== false)
           : priceCmp > 0 || (priceCmp === 0 && trade.isBuyerMaker !== true);
         if (!hit) continue;
-        this.tryFillShadowSlot(slot, slot.order.price, trade.tradeTime || at, at);
+        this.tryFillShadowSlot(slot, slot.order.price, trade.tradeTime || at, at, {
+          source: 'aggTrade',
+          aggTradeId: trade.aggTradeId,
+          tradePrice: trade.price,
+          tradeQty: trade.qty,
+          tradeNotionalUsd: Number(mul(trade.price, trade.qty)),
+          isBuyerMaker: trade.isBuyerMaker,
+        });
       }
     }
   }
@@ -310,8 +331,22 @@ export class WickQuoter {
           wsDelayMs: null, prepMs: null, roundTripMs: null, expectedSlipBps: null, actualSlipBps: null,
           note: `下行动量触发撤近档买单 (1s=${momentum.change1sBps.toFixed(1)}bps, 5s=${momentum.change5sBps.toFixed(1)}bps)`,
         });
+        if (mode === 'shadow') {
+          this.emitRecord({
+            at,
+            symbol: tick.symbol,
+            kind: 'momentum_cancel',
+            side: 'buy',
+            tier: 1,
+            basisBps: this.emaBasis.get(tick.symbol) ?? null,
+            mom1sBps: momentum.change1sBps,
+            mom5sBps: momentum.change5sBps,
+            btc60sBps: this.feed.getMomentum('BTCUSDT').range60sBps,
+            detail: { direction: 'down', cooldownSec: config.momentumCooldownSec, binMid: tick.mid },
+          });
+        }
       }
-      void this.cancelSlot(this.slotKey(tick.symbol, 'buy', 1), mode, signal, true).catch(() => undefined);
+      void this.cancelSlot(this.slotKey(tick.symbol, 'buy', 1), mode, signal, true, 'momentum_down').catch(() => undefined);
     }
 
     // Upward momentum threatens SELL catch orders (tier 1)
@@ -325,8 +360,22 @@ export class WickQuoter {
           wsDelayMs: null, prepMs: null, roundTripMs: null, expectedSlipBps: null, actualSlipBps: null,
           note: `上行动量触发撤近档卖单 (1s=${momentum.change1sBps.toFixed(1)}bps, 5s=${momentum.change5sBps.toFixed(1)}bps)`,
         });
+        if (mode === 'shadow') {
+          this.emitRecord({
+            at,
+            symbol: tick.symbol,
+            kind: 'momentum_cancel',
+            side: 'sell',
+            tier: 1,
+            basisBps: this.emaBasis.get(tick.symbol) ?? null,
+            mom1sBps: momentum.change1sBps,
+            mom5sBps: momentum.change5sBps,
+            btc60sBps: this.feed.getMomentum('BTCUSDT').range60sBps,
+            detail: { direction: 'up', cooldownSec: config.momentumCooldownSec, binMid: tick.mid },
+          });
+        }
       }
-      void this.cancelSlot(this.slotKey(tick.symbol, 'sell', 1), mode, signal, true).catch(() => undefined);
+      void this.cancelSlot(this.slotKey(tick.symbol, 'sell', 1), mode, signal, true, 'momentum_up').catch(() => undefined);
     }
 
     // Consistent anchor basis metric (P1-3): prevent false-positive cancel storms on high-basis coins,
@@ -342,7 +391,7 @@ export class WickQuoter {
         const anchorDistBps = this.orderDistanceBps(slot.order.price, anchorRef, side);
         const bareDistBps = this.orderDistanceBps(slot.order.price, tick.mid, side);
         if (anchorDistBps < slot.order.targetBps - config.shrinkTriggerBps || bareDistBps < MIN_BARE_BOOK_SAFE_BPS) {
-          void this.cancelSlot(slot.key, mode, signal, true).catch(() => undefined);
+          void this.cancelSlot(slot.key, mode, signal, true, 'shrink_guard').catch(() => undefined);
         }
       }
     }
@@ -369,7 +418,7 @@ export class WickQuoter {
       if (!slot.order || slot.inFlight || slot.awaitingCancelTerminal) continue;
       const entry = activeBySymbol.get(slot.symbol);
       if (!canOpenNew || !entry || blockedSymbols.has(slot.symbol) || entry.basisPaused || entry.fundingPaused) {
-        await this.cancelSlot(slot.key, mode, signal, true);
+        await this.cancelSlot(slot.key, mode, signal, true, 'inactive_or_blocked');
       }
     }
     if (!canOpenNew || signal.aborted || this.cancelAllEpoch !== startCancelEpoch) return;
@@ -399,7 +448,7 @@ export class WickQuoter {
           const tier1Cooling = tier === 1 && cool !== undefined && (side === 'buy' ? cool.buyUntil > at : cool.sellUntil > at);
           if (tier1Cooling) {
             if (slot.order && !slot.inFlight && !slot.awaitingCancelTerminal) {
-              await this.cancelSlot(key, mode, signal, true);
+              await this.cancelSlot(key, mode, signal, true, 'momentum_cooling');
             }
             continue;
           }
@@ -408,7 +457,7 @@ export class WickQuoter {
           const levelUsd = Math.min(level.notionalUsd, remainingCap);
           if (levelUsd <= 0) {
             if (slot.order && !slot.inFlight && !slot.awaitingCancelTerminal) {
-              await this.cancelSlot(key, mode, signal, true);
+              await this.cancelSlot(key, mode, signal, true, 'cap_exceeded');
             }
             continue;
           }
@@ -431,7 +480,7 @@ export class WickQuoter {
           const bareDistBps = this.orderDistanceBps(desiredPrice, binTick.mid, side);
           if (anchorDistBps < targetBps - config.shrinkTriggerBps || bareDistBps < MIN_BARE_BOOK_SAFE_BPS) {
             if (slot.order && !slot.inFlight && !slot.awaitingCancelTerminal) {
-              await this.cancelSlot(key, mode, signal, true);
+              await this.cancelSlot(key, mode, signal, true, 'safety_margin');
             }
             continue;
           }
@@ -460,9 +509,9 @@ export class WickQuoter {
             const tooClose = curDistBps < targetBps - config.shrinkTriggerBps || curBareDist < MIN_BARE_BOOK_SAFE_BPS;
             const tooFar = curDistBps > targetBps + config.expandTriggerBps && (at - slot.order.createdAt >= config.minRestMs);
             if (tooClose) {
-              await this.cancelSlot(key, mode, signal, true);
+              await this.cancelSlot(key, mode, signal, true, 'too_close');
             } else if (tooFar && this.canSpendRefresh(config.maxRestRefreshPerMin, at)) {
-              await this.cancelSlot(key, mode, signal, false);
+              await this.cancelSlot(key, mode, signal, false, 'too_far');
             }
             continue;
           }
@@ -470,7 +519,25 @@ export class WickQuoter {
           // Phase B: slot is completely empty and confirmed free -> place new GTX order (abort immediately if cancelAll ran mid-loop, Round-2 P0-1)
           if (signal.aborted || this.cancelAllEpoch !== startCancelEpoch) return;
           if (mode === 'shadow' && this.rejectShadowCrossedGtx(slot, desiredPrice, at)) continue;
-          if (!this.canSpendRefresh(config.maxRestRefreshPerMin, at)) continue;
+          if (!this.canSpendRefresh(config.maxRestRefreshPerMin, at)) {
+            if (mode === 'shadow') {
+              this.emitRecord({
+                at,
+                symbol: entry.symbol,
+                kind: 'quote_budget_skip',
+                side,
+                tier,
+                price: desiredPrice,
+                qty: desiredQty,
+                anchorPrice: anchor,
+                targetBps,
+                basisBps: this.emaBasis.get(entry.symbol) ?? null,
+                btc60sBps: btcMom.range60sBps,
+                detail: { limitPerMin: config.maxRestRefreshPerMin },
+              });
+            }
+            continue;
+          }
           await this.placeSlot(slot, desiredPrice, desiredQty, anchor, targetBps, mode, signal, config.bookFreshnessMs, config.symbolBookFreshnessMs);
         }
       }
@@ -647,7 +714,11 @@ export class WickQuoter {
               ? cmp(bestAsk, slot.order.price) <= 0
               : cmp(bestBid, slot.order.price) >= 0;
             if (!hit) continue;
-            this.tryFillShadowSlot(slot, slot.order.price, at, at);
+            this.tryFillShadowSlot(slot, slot.order.price, at, at, {
+              source: 'restDepth',
+              asterBid: bestBid,
+              asterAsk: bestAsk,
+            });
           }
         }
       } catch {
@@ -782,10 +853,37 @@ export class WickQuoter {
         note: `影子 GTX -5022 保护拒单 (${slot.side} T${slot.tier} @ ${price}, Aster ${astBook.bid}/${astBook.ask})`,
       });
     }
+    this.emitRecord({
+      at,
+      symbol: slot.symbol,
+      kind: 'quote_gtx_reject',
+      side: slot.side,
+      tier: slot.tier,
+      price,
+      basisBps: this.emaBasis.get(slot.symbol) ?? null,
+      detail: { astBid: astBook.bid, astAsk: astBook.ask },
+    });
     return true;
   }
 
-  private tryFillShadowSlot(slot: QuoteSlot, fillPrice: string, tradeTime: number, at: number): boolean {
+  private tryFillShadowSlot(
+    slot: QuoteSlot,
+    fillPrice: string,
+    tradeTime: number,
+    at: number,
+    trigger?: {
+      source: 'aggTrade' | 'bookTicker' | 'restDepth';
+      asterBid?: string;
+      asterAsk?: string;
+      asterBidQty?: string | null;
+      asterAskQty?: string | null;
+      aggTradeId?: number | null;
+      tradePrice?: string;
+      tradeQty?: string;
+      tradeNotionalUsd?: number;
+      isBuyerMaker?: boolean | null;
+    },
+  ): boolean {
     const order = slot.order;
     if (
       !order
@@ -812,6 +910,49 @@ export class WickQuoter {
     this.store.upsertOrder(closed);
     slot.order = null;
     this.orderToSlot.delete(order.clientOrderId);
+    const binTick = this.feed.getBook(order.symbol);
+    const astBook = this.getAsterBook?.(order.symbol, ASTER_WS_BOOK_FRESHNESS_MS);
+    const mom = this.feed.getMomentum(order.symbol);
+    const btcMom = this.feed.getMomentum('BTCUSDT');
+    this.emitRecord({
+      at,
+      symbol: order.symbol,
+      kind: 'shadow_fill',
+      side: order.side,
+      tier: order.tier,
+      refId: order.clientOrderId,
+      price: fillPrice,
+      qty: order.qty,
+      anchorPrice: order.anchorPrice,
+      targetBps: order.targetBps,
+      basisBps: this.emaBasis.get(order.symbol) ?? null,
+      spreadBps: binTick ? Number(this.orderDistanceBps(fillPrice, binTick.mid, order.side).toFixed(2)) : null,
+      mom1sBps: mom.change1sBps,
+      mom5sBps: mom.change5sBps,
+      btc60sBps: btcMom.range60sBps,
+      detail: {
+        trigger: trigger?.source ?? 'unknown',
+        orderAgeMs: Math.max(0, at - order.createdAt),
+        tradeTime,
+        binBid: binTick?.bid ?? null,
+        binAsk: binTick?.ask ?? null,
+        binBidQty: binTick?.bidQty ?? null,
+        binAskQty: binTick?.askQty ?? null,
+        astBid: astBook?.bid ?? trigger?.asterBid ?? null,
+        astAsk: astBook?.ask ?? trigger?.asterAsk ?? null,
+        astBidQty: astBook?.bidQty ?? trigger?.asterBidQty ?? null,
+        astAskQty: astBook?.askQty ?? trigger?.asterAskQty ?? null,
+        ...(trigger?.source === 'aggTrade'
+          ? {
+              aggTradeId: trigger.aggTradeId ?? null,
+              tradePrice: trigger.tradePrice ?? null,
+              tradeQty: trigger.tradeQty ?? null,
+              tradeNotionalUsd: trigger.tradeNotionalUsd ?? null,
+              isBuyerMaker: trigger.isBuyerMaker ?? null,
+            }
+          : {}),
+      },
+    });
     this.onFill({
       clientOrderId: order.clientOrderId,
       exchangeOrderId: `shadow-${order.clientOrderId}`,
@@ -894,6 +1035,20 @@ export class WickQuoter {
         slot.order = record;
         this.orderToSlot.set(clientOrderId, slot.key);
         slot.lastActionAt = at;
+        this.emitRecord({
+          at,
+          symbol: slot.symbol,
+          kind: 'quote_place',
+          side: slot.side,
+          tier: slot.tier,
+          refId: clientOrderId,
+          price,
+          qty,
+          anchorPrice,
+          targetBps,
+          basisBps: this.emaBasis.get(slot.symbol) ?? null,
+          btc60sBps: this.feed.getMomentum('BTCUSDT').range60sBps,
+        });
         return;
       }
 
@@ -979,7 +1134,7 @@ export class WickQuoter {
     }
   }
 
-  private cancelSlot(key: string, mode: WickMode, signal: AbortSignal, urgent: boolean): Promise<boolean> {
+  private cancelSlot(key: string, mode: WickMode, signal: AbortSignal, urgent: boolean, reason?: string): Promise<boolean> {
     const slot = this.slots.get(key);
     if (!slot) return Promise.resolve(true);
     if (slot.inFlight) {
@@ -993,7 +1148,7 @@ export class WickQuoter {
     slot.inFlight = true;
     slot.awaitingCancelTerminal = true;
     // Track in-flight cancelSlot inside inFlightOps so cancelAll/drain waits for completion instead of aborting mid-flight (Round-3 P0-1)
-    return this.trackOp(this.cancelSlotInner(slot, order, token, mode, signal, urgent));
+    return this.trackOp(this.cancelSlotInner(slot, order, token, mode, signal, urgent, reason));
   }
 
   private async cancelSlotInner(
@@ -1003,6 +1158,7 @@ export class WickQuoter {
     mode: WickMode,
     signal: AbortSignal,
     urgent: boolean,
+    reason?: string,
   ): Promise<boolean> {
     const startedAt = this.now();
 
@@ -1018,6 +1174,24 @@ export class WickQuoter {
           slot.awaitingCancelTerminal = false;
           this.orderToSlot.delete(order.clientOrderId);
         }
+        this.emitRecord({
+          at: startedAt,
+          symbol: order.symbol,
+          kind: 'quote_cancel',
+          side: order.side,
+          tier: order.tier,
+          refId: order.clientOrderId,
+          price: order.price,
+          qty: order.qty,
+          anchorPrice: order.anchorPrice,
+          targetBps: order.targetBps,
+          basisBps: this.emaBasis.get(order.symbol) ?? null,
+          detail: {
+            urgent,
+            reason: reason ?? (urgent ? 'urgent' : 'reprice'),
+            orderAgeMs: Math.max(0, startedAt - order.createdAt),
+          },
+        });
         return true;
       }
 

@@ -2,11 +2,11 @@
 // 零内联样式与脚本（满足严格 CSP）；复用了 varlighter.css 与 parts.tsx 的基础卡片/徽章/图表部件。
 import './varlighter/varlighter.css';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AlertTriangle, CheckCircle2, ChevronDown, ChevronRight, Pause, Play, RefreshCw, Save, ShieldAlert, Square } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, ChevronDown, ChevronRight, Download, Pause, Play, RefreshCw, Save, ShieldAlert, Square } from 'lucide-react';
 import type { WickStateView } from '../../src/aster-wick/engine.ts';
 import type { AsterWickSetupView } from '../../src/aster-wick/setup.ts';
 import type { WickTelemetrySummary } from '../../src/aster-wick/store.ts';
-import type { UniverseSnapshot, WickConfig, WickMode, WickPositionRecord } from '../../src/aster-wick/types.ts';
+import type { UniverseSnapshot, WickConfig, WickMode, WickPositionRecord, WickRecordingExportResult } from '../../src/aster-wick/types.ts';
 import type { QuoteSlotSummary } from '../../src/aster-wick/quoter.ts';
 import type { WickLegRoleTotal, WickOrderDetailRow, WickPositionOrdersView } from '../../src/aster-wick/order-detail.ts';
 import { api, ApiError } from './api.ts';
@@ -29,16 +29,19 @@ import {
   ENGINE_STATUS_TONES,
   EXCLUDED_CATEGORY_LABELS,
   formatBps,
+  formatBytes,
   formatCompactUsd,
   formatDuration,
   formatMs,
   formatSignedUsd,
   formatUsd,
   isEngineReadyState,
+  itemsToJsonl,
   liveStartBlocker,
   liveStartConfirmText,
   POSITION_STATUS_LABELS,
   POSITION_STATUS_TONES,
+  recordingExportUrl,
   saveConfigBody,
   sessionActionBody,
   shortAddress,
@@ -134,8 +137,21 @@ function StatusChips({ state }: { state: WickStateView }) {
   const wsOk = state.feedHealth.connected && !state.wsOutageGuarded;
   const wsTone = state.status === 'stopped' ? '' : wsOk ? 'ok' : 'bad';
   const astTone = state.mode === 'shadow' || state.status === 'stopped' ? '' : state.asterStreamHealthy ? 'ok' : 'bad';
+  const rec = state.recording;
+  const recChip = state.status === 'shadow'
+    ? rec.error
+      ? { tone: 'bad', label: '录制异常', title: rec.error }
+      : rec.full
+        ? { tone: 'warn', label: '录制暂停（空间不足）', title: '录制库或磁盘可用空间达到上限' }
+        : rec.active
+          ? { tone: 'ok', label: '实盘录制中', title: `保留 ${rec.retentionDays} 天` }
+          : !rec.enabled
+            ? { tone: '', label: '录制已关闭', title: '可在「参数与风控」开启' }
+            : { tone: 'warn', label: '录制待机', title: undefined }
+    : null;
   return <div className="vl-sources" aria-label="引擎健康状态">
     <span className={`vl-chip ${engineTone}`}><i />{ENGINE_STATUS_LABELS[state.status]}</span>
+    {recChip ? <span className={`vl-chip ${recChip.tone}`} title={recChip.title}><i />{recChip.label}</span> : null}
     <span className={`vl-chip ${wsTone}`} title={state.feedHealth.lastError ?? undefined}>
       <i />Binance WS {state.feedHealth.connected ? `${state.feedHealth.subscribedCount} 路 · ${formatMs(state.feedHealth.lastMessageAgeMs)}` : '未连接'}
     </span>
@@ -153,6 +169,10 @@ function OverviewTab({ state, telemetry, liveError, write, onChanged }: {
 }) {
   const dialog = useDialogGuard();
   const [dismissedRecoveryAt, setDismissedRecoveryAt] = useState<number | null>(null);
+  const [exportingTable, setExportingTable] = useState<'events' | 'scans' | null>(null);
+  const [exportNote, setExportNote] = useState<{ tone: 'info' | 'err'; text: string } | null>(null);
+  const exportAbortRef = useRef<AbortController | null>(null);
+  useEffect(() => () => { exportAbortRef.current?.abort(); }, []);
   const stateRef = useRef(state);
   stateRef.current = state;
   const writeBusyRef = useRef(write.busy);
@@ -365,7 +385,70 @@ function OverviewTab({ state, telemetry, liveError, write, onChanged }: {
     });
   };
 
+  const doExportRecording = async (table: 'events' | 'scans') => {
+    if (exportingTable !== null) return;
+    exportAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    exportAbortRef.current = ctrl;
+    setExportingTable(table);
+    setExportNote(null);
+    const label = table === 'events' ? '决策与插针事件' : '选币快照';
+    try {
+      const fromAt = Date.now() - 24 * 3_600_000;
+      const items: unknown[] = [];
+      let after: string | null = null;
+      let truncated = false;
+      for (let page = 0; page < 20; page++) {
+        const res: WickRecordingExportResult = await api<WickRecordingExportResult>(recordingExportUrl(table, fromAt, after, 1_000), {
+          signal: ctrl.signal,
+          timeoutMs: 15_000,
+        });
+        items.push(...res.items);
+        if (!res.nextAfter) {
+          after = null;
+          break;
+        }
+        after = res.nextAfter;
+        if (page === 19) truncated = true;
+      }
+      if (ctrl.signal.aborted) return;
+      if (items.length === 0) {
+        setExportNote({ tone: 'info', text: `近 24 小时暂无${label}录制记录。` });
+        return;
+      }
+      const blob = new Blob([itemsToJsonl(items)], { type: 'application/x-ndjson;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `aster-wick-${table}-24h.jsonl`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1_000);
+      setExportNote({
+        tone: 'info',
+        text: `已导出 ${items.length} 条${label}（JSONL）${truncated ? '；仅截断前 20,000 条，完整数据请在服务器备份 SQLite' : ''}。`,
+      });
+    } catch (error) {
+      if (ctrl.signal.aborted) return;
+      setExportNote({ tone: 'err', text: `导出${label}失败：${error instanceof Error ? error.message : String(error)}` });
+    } finally {
+      if (exportAbortRef.current === ctrl) exportAbortRef.current = null;
+      setExportingTable(null);
+    }
+  };
+
   const winRate = state.todayStats.total > 0 ? `${Math.round((state.todayStats.wins / state.todayStats.total) * 100)}%` : '—';
+  const rec = state.recording;
+  const recBadge = rec.error
+    ? { tone: 'bad' as const, label: '异常' }
+    : rec.full
+      ? { tone: 'warn' as const, label: '空间上限暂停' }
+      : rec.active
+        ? { tone: 'ok' as const, label: '录制中' }
+        : !rec.enabled
+          ? { tone: '' as const, label: '已关闭' }
+          : { tone: 'info' as const, label: '待机（仅影子运行写入）' };
 
   return <div className="aw-stack">
     {state.recoveryNotice && dismissedRecoveryAt !== state.recoveryNotice.at ? (
@@ -447,6 +530,34 @@ function OverviewTab({ state, telemetry, liveError, write, onChanged }: {
         foot={`样本 ${telemetry?.hedgeCount ?? 0} 笔 · 均滑点 ${formatBps(telemetry?.avgSlipBps)} · 动量撤单 ${telemetry?.momentumCancelCount ?? 0}`}
       />
     </div>
+
+    <section className="panel">
+      <div className="panel-heading">
+        <h2>影子实盘录制（<code className="aw-mono">{rec.dbFile}</code>）</h2>
+        <div className="wb-toolbar">
+          <button type="button" className="button secondary" disabled={exportingTable !== null} onClick={() => void doExportRecording('events')}>
+            <Download size={14} aria-hidden="true" />{exportingTable === 'events' ? '导出中…' : '导出近 24h 事件'}
+          </button>
+          <button type="button" className="button secondary" disabled={exportingTable !== null} onClick={() => void doExportRecording('scans')}>
+            <Download size={14} aria-hidden="true" />{exportingTable === 'scans' ? '导出中…' : '导出近 24h 选币'}
+          </button>
+        </div>
+      </div>
+      <div className="panel-body aw-account-bar">
+        <span>状态：<Badge tone={recBadge.tone}>{recBadge.label}</Badge></span>
+        <span>保留期：<strong>{rec.retentionDays} 天</strong></span>
+        <span>录制库 / 磁盘可用：<strong className="aw-mono">{formatBytes(rec.bytes)} / {formatBytes(rec.freeBytes)}</strong></span>
+        <span>
+          本会话写入：<strong className="aw-mono">盘口 {rec.written.books} · 成交 {rec.written.trades} · 事件 {rec.written.events} · 选币 {rec.written.scans}</strong>
+          {rec.pending > 0 ? <> · 待落盘 <span className="aw-mono">{rec.pending}</span></> : null}
+          {rec.dropped > 0 ? <> · 丢弃 <span className="aw-mono">{rec.dropped}</span></> : null}
+        </span>
+        <span>最近落盘：<strong className="aw-mono">{stamp(rec.lastWriteAt)}</strong></span>
+      </div>
+      {rec.error ? <p className="vl-note err">录制提示：{rec.error}（不影响影子撮合，自动退避重试）</p> : null}
+      {exportNote ? <p className={`vl-note${exportNote.tone === 'err' ? ' err' : ''}`}>{exportNote.text}</p> : null}
+      <p className="vl-note">仅影子模式开启且独立线程落盘，实盘绝不写入。高密盘口与逐笔成交表请在服务器安全热备后离线分析：<code className="aw-mono">sqlite3 {rec.dbFile} ".backup /tmp/wick-rec.sqlite"</code></p>
+    </section>
 
     <section className="panel">
       <div className="panel-heading">
@@ -861,6 +972,21 @@ function SettingsTab({ state, setup, liveError, write, onChanged, onCredentialsC
             <label className="aw-field"><span>优先白名单（仍受 L205 与同价校验约束）</span><input className="aw-input" value={draft.allowlistText} onChange={e => setField('allowlistText', e.target.value)} placeholder="如：ALGOUSDT, STRKUSDT" /></label>
             <label className="aw-field"><span>永久黑名单</span><input className="aw-input" value={draft.denylistText} onChange={e => setField('denylistText', e.target.value)} placeholder="如：BULLAUSDT" /></label>
           </div>
+        </fieldset>
+
+        <fieldset className="aw-fieldset">
+          <legend>6. 影子实盘录制（仅影子模式生效，实盘绝不写入）</legend>
+          <div className="aw-grid aw-grid-2">
+            <label className="aw-check">
+              <input type="checkbox" checked={draft.shadowRecordingEnabled} onChange={e => setField('shadowRecordingEnabled', e.target.checked)} />
+              影子模式自动开启实盘录制（双所盘口、Aster 逐笔成交、选币快照与策略决策）
+            </label>
+            <label className="aw-field">
+              <span>录制数据保留天数 (1–30 天)</span>
+              <input className="aw-input" value={draft.shadowRecordingRetentionDays} onChange={e => setField('shadowRecordingRetentionDays', e.target.value)} />
+            </label>
+          </div>
+          <p className="vl-note">数据写入独立库 aster-wick-recording.sqlite（独立后台线程、单库 8 GiB / 磁盘剩余 2 GiB 自动保护），不阻塞撮合，也不修改交易主库。</p>
         </fieldset>
       </div>
     </section>

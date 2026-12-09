@@ -165,10 +165,10 @@ const tickTimer = setInterval(() => {
     const jitter = 1 + (Math.sin(ts / 3000 + c.mid * 100) * 0.0005);
     const bid = (c.mid * jitter * 0.9998).toFixed(6);
     const ask = (c.mid * jitter * 1.0002).toFixed(6);
-    const payload = JSON.stringify({ data: { s: c.symbol, b: bid, B: '50000', a: ask, A: '50000', T: ts } });
+    const payload = JSON.stringify({ stream: `${c.symbol.toLowerCase()}@bookTicker`, data: { s: c.symbol, b: bid, B: '50000', a: ask, A: '50000', T: ts } });
     for (const fn of wsListeners) fn({ data: payload });
   }
-  const btcPayload = JSON.stringify({ data: { s: 'BTCUSDT', b: '95400.0', B: '12', a: '95401.0', A: '10', T: ts } });
+  const btcPayload = JSON.stringify({ stream: 'btcusdt@bookTicker', data: { s: 'BTCUSDT', b: '95400.0', B: '12', a: '95401.0', A: '10', T: ts } });
   for (const fn of wsListeners) fn({ data: btcPayload });
 }, 800);
 tickTimer.unref?.();

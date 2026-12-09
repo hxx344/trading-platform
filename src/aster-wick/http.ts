@@ -8,6 +8,7 @@ import { validTradeRequestId, type TradeRequestStatusReader } from '../trade-req
 import type { AsterWickViews } from '../service/aster-wick.ts';
 import type { WickEngine } from './engine.ts';
 import { parseOrderDetailQuery } from './order-detail.ts';
+import { parseWickRecordingExportQuery } from './recording-store.ts';
 import { sanitizeErrorText, type WickMode } from './types.ts';
 
 const basePath = '/api/aster-wick';
@@ -125,6 +126,20 @@ export function asterWickHttp(target: AsterWickHttpTarget | undefined): ModuleHt
         const hours = Number.isFinite(rawHours) ? rawHours : 24;
         const mode = parseModeFilter(searchParams.get('mode'));
         return ok(isViews(active) ? active.telemetry(hours, mode) : active.telemetryView(hours, mode));
+      }),
+      route('GET', `${basePath}/recording/summary`, (active, { url: { searchParams } }) => {
+        const rawHours = Number(searchParams.get('hours') ?? '24');
+        const hours = Number.isFinite(rawHours) ? rawHours : 24;
+        return ok(isViews(active) ? active.recordingSummary(hours) : active.recordingSummaryView(hours));
+      }),
+      route('GET', `${basePath}/recording/sessions`, (active, { url: { searchParams } }) => {
+        const rawLimit = Number(searchParams.get('limit') ?? '50');
+        const limit = Number.isInteger(rawLimit) ? rawLimit : 50;
+        return ok(isViews(active) ? active.recordingSessions(limit) : active.recordingSessionsView(limit));
+      }),
+      route('GET', `${basePath}/recording/export`, (active, { url: { searchParams } }) => {
+        const query = parseWickRecordingExportQuery(searchParams);
+        return ok(isViews(active) ? active.recordingExport(query) : active.recordingExportView(query));
       }),
       route('POST', `${basePath}/setup`, async (active, request) => {
         requireSession(request);

@@ -26,6 +26,7 @@ import {
   type WickHedgeRecord,
   type WickHedgeRole,
   type WickPositionRecord,
+  type WickRecordingEventInput,
 } from './types.ts';
 
 const UNKNOWN_BACKOFF_MS = [1_500, 2_500, 3_500, 4_000, 4_500, 5_000, 5_000];
@@ -40,6 +41,7 @@ export interface HedgerDeps {
   getRules: (symbol: string) => SymbolContractRules | undefined;
   onPositionRepriced?: (pos: WickPositionRecord) => void;
   onFillOpened?: (symbol: string, side: 'buy' | 'sell') => void;
+  onRecordEvent?: (ev: WickRecordingEventInput) => void;
   onHaltRequired: (reason: string, positionId: string) => void;
   onAlert: (category: 'fault' | 'progress', text: string) => void;
   now?: () => number;
@@ -81,6 +83,7 @@ export class WickHedger {
   private readonly getRules: (symbol: string) => SymbolContractRules | undefined;
   private readonly onPositionRepriced?: (pos: WickPositionRecord) => void;
   private readonly onFillOpened?: (symbol: string, side: 'buy' | 'sell') => void;
+  private readonly onRecordEvent?: (ev: WickRecordingEventInput) => void;
   private readonly onHaltRequired: (reason: string, positionId: string) => void;
   private readonly onAlert: (category: 'fault' | 'progress', text: string) => void;
   private readonly now: () => number;
@@ -99,6 +102,7 @@ export class WickHedger {
     this.getRules = deps.getRules;
     this.onFillOpened = deps.onFillOpened;
     this.onPositionRepriced = deps.onPositionRepriced;
+    this.onRecordEvent = deps.onRecordEvent;
     this.onHaltRequired = deps.onHaltRequired;
     this.onAlert = deps.onAlert;
     this.now = deps.now ?? Date.now;
@@ -625,6 +629,31 @@ export class WickHedger {
           note: `影子模拟${role === 'hedge' ? '对冲' : '平仓'}`,
         });
       } catch { /* Telemetry is optional after a committed fill. */ }
+      try {
+        const rawBook = this.feed.getBook(symbol);
+        this.onRecordEvent?.({
+          at: sentAt,
+          symbol,
+          kind: 'shadow_hedge',
+          side,
+          refId: positionId,
+          price: simAvg,
+          qty: remaining,
+          spreadBps: Number.isFinite(book.spreadBps) ? Number(book.spreadBps.toFixed(2)) : null,
+          detail: {
+            role,
+            clientOrderId: rec.clientOrderId,
+            binBid: book.bid,
+            binAsk: book.ask,
+            binBidQty: rawBook?.bidQty ?? null,
+            binAskQty: rawBook?.askQty ?? null,
+            simSlipBps,
+            feeUsd,
+            wsDelayMs: Math.max(0, wsReceivedAt - fillTriggerAt),
+            prepMs: Math.max(0, sentAt - prepStart),
+          },
+        });
+      } catch { /* recording must never affect hedging */ }
       return { ok: true, filledQty: remaining, avgPrice: simAvg, remainingQty: sub(targetQty, remaining), attentionReason: null };
     }
 

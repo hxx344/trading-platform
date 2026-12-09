@@ -20,6 +20,8 @@ export interface AsterBookTick {
   symbol: string;
   bid: string;
   ask: string;
+  bidQty?: string | null;
+  askQty?: string | null;
   mid: string;
   eventTime: number;
   updateId: number | null;
@@ -224,11 +226,19 @@ export class AsterPublicFeed {
       if (data.b === undefined || data.a === undefined) return false;
       let bid: string;
       let ask: string;
+      let bidQty: string | null = null;
+      let askQty: string | null = null;
       try {
         bid = decimal(String(data.b), 'positive');
         ask = decimal(String(data.a), 'positive');
-        if (data.B !== undefined && isZero(decimal(String(data.B), 'nonnegative'))) return false;
-        if (data.A !== undefined && isZero(decimal(String(data.A), 'nonnegative'))) return false;
+        if (data.B !== undefined) {
+          bidQty = decimal(String(data.B), 'nonnegative');
+          if (isZero(bidQty)) return false;
+        }
+        if (data.A !== undefined) {
+          askQty = decimal(String(data.A), 'nonnegative');
+          if (isZero(askQty)) return false;
+        }
       } catch {
         return false;
       }
@@ -248,6 +258,8 @@ export class AsterPublicFeed {
         symbol,
         bid,
         ask,
+        bidQty,
+        askQty,
         mid: midDecimal(bid, ask),
         eventTime,
         updateId,

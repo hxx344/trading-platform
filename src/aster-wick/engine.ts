@@ -15,6 +15,14 @@ import { BinanceBookFeed, type BinanceFeedHealth, type WebSocketFactory } from '
 import { WickHedger } from './hedger.ts';
 import { positionOrdersView, type WickOrderLeg, type WickPositionOrdersView } from './order-detail.ts';
 import { assertWickReport, isTerminalOrderStatus, mergeOrderMonotonic, WickQuoter, type QuoteSlotSummary } from './quoter.ts';
+import { WickShadowRecorder, type WickRecordingSinkFactory, type WickRecordingStateMeta } from './recorder.ts';
+import {
+  queryWickRecordingExport,
+  queryWickRecordingSessions,
+  queryWickRecordingSummary,
+  recordingDbPath,
+  type WickRecordingExportQuery,
+} from './recording-store.ts';
 import { UniverseScanner, type L205ExclusionResult } from './scanner.ts';
 import { openWickStore, wickCommandDigest, type WickStore, type WickTelemetrySummary } from './store.ts';
 import {
@@ -30,6 +38,10 @@ import {
   type WickOrderRecord,
   type WickPersistedStatus,
   type WickPositionRecord,
+  type WickRecordingExportResult,
+  type WickRecordingSessionRow,
+  type WickRecordingStatus,
+  type WickRecordingSummary,
   type WickRecoveryNotice,
   type WickRuntimeStateRecord,
 } from './types.ts';
@@ -123,6 +135,8 @@ export interface WickEngineDeps {
   asterStreamWarmupMs?: number;
   /** When false (e.g. fresh generation spawned by page setup()), ignore and clear any persisted runtime intent. */
   allowAutoResume?: boolean;
+  /** Optional custom recording sink factory (defaults to dedicated worker thread). */
+  recordingSinkFactory?: (retentionMs: number) => WickRecordingSinkFactory;
 }
 
 export interface DailyStatsSummary {
@@ -173,6 +187,7 @@ export interface WickStateView {
   liveTodayStats: DailyStatsSummary;
   positions: WickPositionRecord[];
   activeQuotes: QuoteSlotSummary[];
+  recording: WickRecordingStatus;
   busyReasons: string[];
   updatedAt: number;
 }
@@ -203,8 +218,10 @@ export class WickEngine {
   private readonly preflightTimeoutMs: number;
   private readonly asterStreamWarmupMs: number;
   private readonly allowAutoResume: boolean;
+  private readonly recordingFile: string;
 
   readonly store: WickStore;
+  readonly recorder: WickShadowRecorder;
   readonly feed: BinanceBookFeed;
   readonly asterFeed: AsterPublicFeed;
   readonly scanner: UniverseScanner;
@@ -233,6 +250,7 @@ export class WickEngine {
   /** Tracks `${symbol}:${leverage}` confirmed on Aster (P2-3). */
   private readonly leverageConfirmed = new Set<string>();
   private readonly nakedSince = new Map<string, number>();
+  private readonly shadowPositionSymbols = new Set<string>();
 
   private balances: WickStateView['balances'] = {
     asterAvailableUsd: null,
@@ -268,6 +286,7 @@ export class WickEngine {
   private lastBalanceAt = 0;
   private lastBasisPollAt = 0;
   private lastPruneAt = 0;
+  private lastAsterFeedConnected = false;
 
   constructor(deps: WickEngineDeps) {
     this.asterAccountName = deps.asterAccountName;
@@ -295,11 +314,29 @@ export class WickEngine {
     this.config = loaded.config;
     this.configRevision = loaded.revision;
 
+    this.recordingFile = recordingDbPath(deps.dataDir);
+    this.recorder = new WickShadowRecorder({
+      dbFile: this.recordingFile,
+      sinkFactory: deps.recordingSinkFactory,
+      now: this.now,
+      log: this.log,
+    });
+    this.recorder.syncConfigMeta(this.config);
+
+    const recordShadowEvent = (ev: Parameters<WickShadowRecorder['recordEvent']>[0]): void => {
+      if (!this.dbClosed && this.status === 'shadow' && this.mode === 'shadow') {
+        this.recorder.recordEvent(ev);
+      }
+    };
+
     this.feed = new BinanceBookFeed({
       wsFactory: deps.wsFactory,
       now: this.now,
       onTick: (tick, momentum) => {
         if (!this.dbClosed && (this.status === 'running' || this.status === 'shadow')) {
+          if (this.status === 'shadow' && this.mode === 'shadow') {
+            this.recorder.recordBinanceBook(tick, momentum);
+          }
           this.quoter.handleBookTick(tick, momentum, this.config, this.mode, !this.wsOutageGuarded && !this.marginGuarded, this.stopCtrl.signal);
         }
       },
@@ -313,12 +350,26 @@ export class WickEngine {
       onBookTick: tick => {
         if (this.dbClosed || this.stopping) return;
         if (this.status !== 'running' && this.status !== 'shadow') return;
+        if (this.status === 'shadow' && this.mode === 'shadow') {
+          this.recorder.recordAsterBook(
+            tick,
+            this.feed.getBook(tick.symbol),
+            this.quoter.getEmaBasisMap().get(tick.symbol) ?? 0,
+            this.shadowStateMeta(tick.symbol),
+          );
+        }
         const allowShadowFill = this.status === 'shadow' && this.mode === 'shadow' && !this.wsOutageGuarded && !this.marginGuarded;
         this.quoter.handleAsterBookTicker(tick, this.config, this.mode, allowShadowFill);
       },
       onAggTrade: trade => {
         if (this.dbClosed || this.stopping) return;
         if (this.status !== 'shadow' || this.mode !== 'shadow') return;
+        this.recorder.recordAsterTrade(
+          trade,
+          this.feed.getBook(trade.symbol),
+          this.quoter.getEmaBasisMap().get(trade.symbol) ?? 0,
+          this.shadowStateMeta(trade.symbol),
+        );
         const allowShadowFill = !this.wsOutageGuarded && !this.marginGuarded;
         this.quoter.handleAsterAggTrade(trade, 'shadow', allowShadowFill);
       },
@@ -339,10 +390,12 @@ export class WickEngine {
       getRules: symbol => this.universeBySymbol.get(symbol)?.rules,
       onPositionRepriced: pos => this.handlePositionClosed(pos),
       onFillOpened: (symbol, side) => {
+        if (this.mode === 'shadow') this.shadowPositionSymbols.add(symbol);
         void this.quoter.cancelSymbol(symbol, this.mode, this.stopCtrl.signal, side).catch(err => {
           if (!this.dbClosed) this.log(`成交后撤同侧挂单异常：${sanitizeErrorText(err)}`);
         });
       },
+      onRecordEvent: recordShadowEvent,
       onHaltRequired: (reason, positionId) => this.enterHalted(`${reason} (仓位 ${positionId.slice(0, 8)})`),
       onAlert: (cat, text) => this.notifyAlert(cat === 'fault' ? 'aster-wick-fault' : 'aster-wick-progress', text),
       now: this.now,
@@ -354,6 +407,7 @@ export class WickEngine {
       feed: this.feed,
       getAsterBook: (symbol, maxAgeMs) => this.asterFeed.getBook(symbol, maxAgeMs),
       store: this.store,
+      onRecordEvent: recordShadowEvent,
       onHaltRequired: reason => this.enterHalted(reason),
       onFill: fill => {
         void this.hedger.handleAsterFill(fill, this.config, this.stopCtrl.signal).catch(err => {
@@ -371,7 +425,11 @@ export class WickEngine {
       feed: this.feed,
       store: this.store,
       getUniverseEntry: symbol => this.universeBySymbol.get(symbol),
-      onPositionClosed: pos => this.handlePositionClosed(pos),
+      onPositionClosed: pos => {
+        if (pos.mode === 'shadow') this.shadowPositionSymbols.delete(pos.symbol);
+        this.handlePositionClosed(pos);
+      },
+      onRecordEvent: recordShadowEvent,
       onHaltRequired: (reason, positionId) => this.enterHalted(`${reason} (仓位 ${positionId.slice(0, 8)})`),
       onAlert: (cat, text) => this.notifyAlert(cat === 'fault' ? 'aster-wick-fault' : 'aster-wick-progress', text),
       now: this.now,
@@ -827,6 +885,13 @@ export class WickEngine {
       this.syncPublicFeeds(allActivePositions.map(p => p.symbol), true);
       this.bumpSessionId();
       this.persistRuntimeState('shadow');
+      await this.recorder.startSession({
+        sessionId: this.sessionId,
+        reason: 'cold_start_resume',
+        configRevision: this.configRevision,
+        config: this.config,
+        at,
+      });
       this.recoveryNotice = {
         kind: 'resumed',
         previousStatus: effectiveSaved.desiredStatus,
@@ -1358,6 +1423,7 @@ export class WickEngine {
         this.unsubAsterOrders = null;
         this.feed.stop();
         this.asterFeed.stop();
+        await this.recorder.endSession('drain').catch(() => undefined);
         this.status = 'stopped';
         if (!this.dbClosed) {
           this.dbClosed = true;
@@ -1578,7 +1644,7 @@ export class WickEngine {
   }
 
   saveConfig(input: { requestId: string; expectedRevision: number; config: unknown }, sessionId: string): Promise<WickStateView> {
-    return this.runIdempotent('config', input.requestId, sessionId, { expectedRevision: input.expectedRevision, config: input.config }, 'aster-wick-config', () => {
+    return this.runIdempotent('config', input.requestId, sessionId, { expectedRevision: input.expectedRevision, config: input.config }, 'aster-wick-config', async () => {
       const normalized = normalizeWickConfig(input.config, this.config);
       const saved = this.store.saveConfig(normalized, input.expectedRevision, this.now());
       if (!saved) {
@@ -1587,6 +1653,13 @@ export class WickEngine {
       this.config = saved.config;
       this.configRevision = saved.revision;
       this.readGeneration++;
+      await this.recorder.updateConfig({
+        sessionId: this.sessionId,
+        configRevision: this.configRevision,
+        config: this.config,
+        shadowRunning: this.status === 'shadow' && this.mode === 'shadow',
+        at: this.now(),
+      });
       return { referenceId: `rev-${saved.revision}`, value: this.stateView() };
     });
   }
@@ -1682,6 +1755,9 @@ export class WickEngine {
         ...this.store.listActivePositions().map(p => p.symbol),
       ], true);
 
+      if (input.mode === 'live') {
+        await this.recorder.endSession('switch_to_live', this.now());
+      }
       this.haltReason = null;
       this.mode = input.mode;
       this.status = input.mode === 'live' ? 'running' : 'shadow';
@@ -1692,6 +1768,18 @@ export class WickEngine {
       this.asterStreamWarmupUntil = null;
       this.bumpSessionId();
       this.persistRuntimeState(this.status);
+      if (input.mode === 'shadow') {
+        await this.recorder.startSession({
+          sessionId: this.sessionId,
+          reason: 'shadow_start',
+          configRevision: this.configRevision,
+          config: this.config,
+          at: this.now(),
+        });
+        if (this.universe.scannedAt > 0) {
+          this.recorder.recordUniverseScan(this.universe);
+        }
+      }
 
       this.notifyAlert(
         'aster-wick-progress',
@@ -1747,6 +1835,7 @@ export class WickEngine {
       this.pauseReason = pauseReason;
       this.recoveryNotice = null;
       this.asterFeed.stop();
+      await this.recorder.endSession('pause', this.now());
       this.persistRuntimeState('paused');
       return { referenceId: this.sessionId, value: this.stateView() };
     });
@@ -1799,6 +1888,7 @@ export class WickEngine {
       this.assertNotInterrupted(myGen, '停止');
       this.feed.stop();
       this.asterFeed.stop();
+      await this.recorder.endSession('stop', this.now());
       this.status = 'stopped';
       this.pauseReason = null;
       this.recoveryNotice = null;
@@ -1821,6 +1911,7 @@ export class WickEngine {
       this.readGeneration++;
       this.status = 'draining';
       this.asterFeed.stop();
+      await this.recorder.endSession('emergency_cancel', this.now());
       // Persist halted intent immediately BEFORE async cancels so a crash or SIGTERM mid-cancel never resumes running
       this.persistRuntimeState('halted', { haltReason: safeReason, pauseReason: null, lossCooldownUntil: null });
       await Promise.allSettled([
@@ -1911,6 +2002,7 @@ export class WickEngine {
       liveTodayStats,
       positions: activePositions,
       activeQuotes: this.quoter.listSlotSummaries(),
+      recording: this.recorder.status(),
       busyReasons: this.busy(),
       updatedAt: at,
     };
@@ -1958,7 +2050,48 @@ export class WickEngine {
     return this.store.telemetrySummary(hours, this.now(), mode);
   }
 
+  recordingSummaryView(hours: number): WickRecordingSummary {
+    const h = Math.max(1, Math.min(720, Number.isFinite(hours) ? Math.round(hours) : 24));
+    const at = this.now();
+    if (this.dbClosed) {
+      return {
+        exists: false,
+        hours: h,
+        fromAt: Math.max(0, at - h * 3_600_000),
+        toAt: at,
+        bytes: null,
+        counts: { sessions: 0, books: 0, trades: 0, scans: 0, events: 0 },
+        eventKinds: {},
+        symbolsCount: 0,
+        earliestAt: null,
+        latestAt: null,
+        topSymbols: [],
+      };
+    }
+    return queryWickRecordingSummary(this.recordingFile, h, at);
+  }
+
+  recordingSessionsView(limit: number): WickRecordingSessionRow[] {
+    if (this.dbClosed) return [];
+    return queryWickRecordingSessions(this.recordingFile, limit);
+  }
+
+  recordingExportView(query: WickRecordingExportQuery): WickRecordingExportResult {
+    if (this.dbClosed) return { table: query.table, items: [], nextAfter: null, hasMore: false };
+    return queryWickRecordingExport(this.recordingFile, query);
+  }
+
   // ---- Internal loop steps (non-blocking slow jobs to preserve budget & 1s risk cadence, P1-1) --------
+
+  private shadowStateMeta(symbol: string): WickRecordingStateMeta {
+    const entry = this.universeBySymbol.get(symbol);
+    return {
+      cooling: this.quoter.getMomentumCoolUntil(symbol) !== null,
+      basisPaused: entry?.basisPaused ?? false,
+      fundingPaused: entry?.fundingPaused ?? false,
+      hasPosition: this.shadowPositionSymbols.has(symbol),
+    };
+  }
 
   private assertSessionMatch(expectedSessionId: string): void {
     if (!expectedSessionId || expectedSessionId !== this.sessionId) {
@@ -1975,6 +2108,9 @@ export class WickEngine {
   private handleFeedOutage(reason: string): void {
     if (this.dbClosed) return;
     const at = this.now();
+    if (this.status === 'shadow' && this.mode === 'shadow') {
+      this.recorder.markOutage('binance', reason, at);
+    }
     this.store.insertTelemetry({
       at, mode: this.mode, kind: 'ws_outage', symbol: 'ALL',
       wsDelayMs: null, prepMs: null, roundTripMs: null, expectedSlipBps: null, actualSlipBps: null, note: sanitizeErrorText(reason),
@@ -2002,6 +2138,7 @@ export class WickEngine {
     this.haltReason = safe;
     this.asterStreamWarmupUntil = null;
     this.asterFeed.stop();
+    void this.recorder.endSession('halted', this.now());
     this.readGeneration++;
     this.persistRuntimeState('halted');
     void this.quoter.cancelAll(this.mode, this.stopCtrl.signal).catch(err => {
@@ -2070,6 +2207,9 @@ export class WickEngine {
         const allSyms = [...snap.active.map(u => u.symbol), ...openPosSyms];
         this.feed.setSymbols(allSyms);
         this.asterFeed.setSymbols(allSyms);
+        if (this.status === 'shadow' && this.mode === 'shadow') {
+          this.recorder.recordUniverseScan(snap);
+        }
       }
       if (this.mode === 'live' && this.status === 'running') {
         await this.ensureLeverages(snap.active, signal);
@@ -2255,6 +2395,13 @@ export class WickEngine {
         this.status = 'shadow';
         this.syncPublicFeeds([...this.universe.active.map(u => u.symbol), ...this.store.listActivePositions().map(p => p.symbol)], true);
         this.persistRuntimeState('shadow');
+        void this.recorder.startSession({
+          sessionId: this.sessionId,
+          reason: 'cooldown_resume',
+          configRevision: this.configRevision,
+          config: this.config,
+          at,
+        });
       }
     }
 
@@ -2295,6 +2442,9 @@ export class WickEngine {
     if (binanceOutage || asterOutage) {
       if (!this.wsOutageGuarded && (this.status === 'running' || this.status === 'shadow')) {
         this.wsOutageGuarded = true;
+        if (this.status === 'shadow' && this.mode === 'shadow' && binanceOutage) {
+          this.recorder.markOutage('binance', 'Binance 行情流超期', at);
+        }
         await this.quoter.cancelAll(this.mode, signal);
         if (this.mode === 'live') {
           this.notifyAlert('aster-wick-fault', `【Aster 接针流中断保护】${binanceOutage ? 'Binance 行情流超期' : 'Aster 用户流断开'}，已撤回全部接针挂单`);
@@ -2323,7 +2473,12 @@ export class WickEngine {
     }
 
     // 6. Non-blocking batch basis/shadow depth fallback (15s normally; 5s in shadow only when Aster public WS is disconnected)
-    const basisCadence = this.mode === 'shadow' && !this.asterFeed.health().connected ? 5_000 : BASIS_POLL_MS;
+    const asterFeedConnected = this.asterFeed.health().connected;
+    if (this.status === 'shadow' && this.mode === 'shadow' && this.lastAsterFeedConnected && !asterFeedConnected) {
+      this.recorder.markOutage('aster', 'Aster 公开行情流断开', at);
+    }
+    this.lastAsterFeedConnected = asterFeedConnected;
+    const basisCadence = this.mode === 'shadow' && !asterFeedConnected ? 5_000 : BASIS_POLL_MS;
     if ((this.status === 'running' || this.status === 'shadow') && at - this.lastBasisPollAt >= basisCadence && !this.basisPollInFlight) {
       this.basisPollInFlight = true;
       this.lastBasisPollAt = at;
@@ -2335,6 +2490,10 @@ export class WickEngine {
     // 7. Quote management when running / shadow (with real-time local L205 check & leverage gate, P0-6 / P2-3)
     if (this.status === 'running' || this.status === 'shadow') {
       const activePositions = this.store.listActivePositions(this.mode);
+      if (this.mode === 'shadow') {
+        this.shadowPositionSymbols.clear();
+        for (const p of activePositions) this.shadowPositionSymbols.add(p.symbol);
+      }
       const openNotional = activePositions.reduce((s, p) => s + Number(p.asterQty) * Number(p.asterAvgPrice), 0);
       const activePosSymbols = new Set(activePositions.map(p => p.symbol));
       const overNotional = openNotional >= this.config.maxTotalNotionalUsd;
@@ -2371,6 +2530,9 @@ export class WickEngine {
         blockedSymbols: blocked,
         signal,
       });
+      if (this.status === 'shadow' && this.mode === 'shadow') {
+        this.recorder.flush(this.now());
+      }
     }
   }
 }

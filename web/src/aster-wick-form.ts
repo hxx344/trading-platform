@@ -110,6 +110,33 @@ export function formatMs(value: number | null | undefined): string {
   return `${Math.round(value)} ms`;
 }
 
+export function formatBytes(value: number | null | undefined): string {
+  if (value === null || value === undefined || !Number.isFinite(value) || value < 0) return '—';
+  if (value >= 1024 ** 3) return `${(value / 1024 ** 3).toFixed(2)} GB`;
+  if (value >= 1024 ** 2) return `${(value / 1024 ** 2).toFixed(1)} MB`;
+  if (value >= 1024) return `${(value / 1024).toFixed(1)} KB`;
+  return `${Math.round(value)} B`;
+}
+
+export function recordingExportUrl(
+  table: 'events' | 'scans',
+  fromAt: number,
+  after: string | null = null,
+  limit = 1_000,
+): string {
+  const qs = new URLSearchParams({
+    table,
+    from: String(Math.max(0, Math.floor(fromAt))),
+    limit: String(limit),
+  });
+  if (after) qs.set('after', after);
+  return `${ASTER_WICK_BASE}/recording/export?${qs.toString()}`;
+}
+
+export function itemsToJsonl(items: readonly unknown[]): string {
+  return items.map(item => JSON.stringify(item)).join('\n') + (items.length > 0 ? '\n' : '');
+}
+
 export function formatDuration(ms: number): string {
   if (!Number.isFinite(ms) || ms < 0) return '—';
   const sec = Math.floor(ms / 1_000);
@@ -205,6 +232,8 @@ export interface WickConfigDraft {
   maxNakedDurationSec: string;
   allowlistText: string;
   denylistText: string;
+  shadowRecordingEnabled: boolean;
+  shadowRecordingRetentionDays: string;
 }
 
 export function configToDraft(cfg: WickConfig): WickConfigDraft {
@@ -259,6 +288,8 @@ export function configToDraft(cfg: WickConfig): WickConfigDraft {
     maxNakedDurationSec: String(cfg.maxNakedDurationSec),
     allowlistText: cfg.allowlist.join(', '),
     denylistText: cfg.denylist.join(', '),
+    shadowRecordingEnabled: cfg.shadowRecordingEnabled,
+    shadowRecordingRetentionDays: String(cfg.shadowRecordingRetentionDays),
   };
 }
 
@@ -344,6 +375,7 @@ export function validateDraft(draft: WickConfigDraft, base: WickConfig): { ok: t
   const allowParsed = parseAndValidateSymbolList(draft.allowlistText, '优先白名单');
   const denyParsed = parseAndValidateSymbolList(draft.denylistText, '永久黑名单');
   errors.push(...allowParsed.errors, ...denyParsed.errors);
+  const shadowRecordingRetentionDays = parseFieldNum(draft.shadowRecordingRetentionDays, '影子实盘录制保留天数', 1, 30, errors, true);
 
   if (errors.length > 0) return { ok: false, errors };
 
@@ -403,6 +435,8 @@ export function validateDraft(draft: WickConfigDraft, base: WickConfig): { ok: t
       maxNakedDurationSec,
       allowlist: allowParsed.symbols,
       denylist: denyParsed.symbols,
+      shadowRecordingEnabled: draft.shadowRecordingEnabled,
+      shadowRecordingRetentionDays,
     },
   };
 }

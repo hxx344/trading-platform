@@ -287,3 +287,36 @@ WAL 模式、`schema_version = 1`，不改动 `executor-live.sqlite`：
   - `src/aster-wick/binance-feed.ts` 新增 `getFreshBook(symbol, streamMaxAgeMs, symbolMaxAgeMs)`，多分片下为每片注入 `BTCUSDT` 心跳金丝雀并独立核验所属分片与全局流的单调+墙钟双期限，断连立即清空受影响分片缓存；`quoter.ts`、`hedger.ts`（第 1 轮用 WS 缓存，第 2/3 轮重试强制实时 REST `binance.quote()`）与 `unwinder.ts` 均切至该接口。
   - `src/aster-wick/engine.ts` 将 `asterFeed` 生命周期接入启动、扫描热更新、冷却恢复以及 `pause`/`stop`/`emergencyCancel`/`enterHalted`/连亏暂停/`drain` 全路径，同时保持实盘模式下零虚拟成交、零断流停机干扰的硬隔离。
 - **验证与独立审查**：两轮独立 R3 审查已通过（基线 `00d54e51`，修复 `e79d3674`），详见 [reviews/2026-12-09-aster-wick-shadow-freshness.md](reviews/2026-12-09-aster-wick-shadow-freshness.md)。
+
+---
+
+## 14. 影子模式自动实盘录制与影子平仓委托补记（R2，回滚基线 `v0.233.0`）
+
+### 14.1 变更前对齐（行为、影响面、失败与回滚）
+
+- **要改变的用户可见行为**：
+  1. **影子模式（`shadow`）默认自动开启实盘录制**：启动影子观测、冷启动自动恢复影子或连亏冷却到期恢复影子时，自动同步开启实盘数据录制，将可用于策略复盘与参数优化的四类数据落盘至独立库 `aster-wick-recording.sqlite`：
+     - 双所 BBO 盘口（Binance + Aster 买一/卖一价与量；价变必录，价不变仅盘口量变化 ≥25% 且间隔 ≥500ms 才录，另每 60s 写关键帧，按 L214 单调游标与断档占位行记录连续性）；
+     - Aster 全量 `@aggTrade` 逐笔成交（含成交价、量、`isBuyerMaker` 与 `aggTradeId`）；
+     - 完整选币扫描快照（每轮候选池 A/B 档评分、24h 量、50bps 深度、滑点、基差、资金费与淘汰原因）；
+     - 策略决策与微结构事件流（`wick_spike` 40bps 插针 5s 峰值聚合窗口、`momentum_cancel`、`quote_place`/`quote_cancel`/`quote_gtx_reject`/`quote_budget_skip`、`shadow_fill`、`shadow_hedge`、`shadow_unwind_trigger`、`shadow_close`、`ws_outage`）。
+  2. **配置与页面**：新增 `shadowRecordingEnabled`（默认 `true`）与 `shadowRecordingRetentionDays`（默认 `7`，范围 `1–30` 天）；总览页新增「影子实盘录制」卡片（展示录制状态、库大小/磁盘可用、写入与丢弃计数、近 24h 事件/选币 JSONL 导出与服务器 `sqlite3 .backup` 命令提示）；设置页新增对应开关与保留天数；`GET /api/aster-wick/recording/{summary,sessions,export}` 三个只读接口严格沿用会话鉴权（只读令牌返回 `403 read_token_forbidden`）。
+  3. **实盘零开销硬隔离**：仅 `status === 'shadow' && mode === 'shadow'` 开启录制；`live` 模式从不打开/创建 `aster-wick-recording.sqlite`，不启动录制线程，不写入任何录制数据；切换至 `live`、暂停、停止、急停、异常停机与 `drain` 均刷新并关闭录制会话。
+  4. **修复影子平仓委托明细漏记**：修复影子模式平仓时 Aster `unwind` 委托未填 `exchangeOrderId`/`reportAt`/`statusAt`/`accountedAt`，以及未在 `wick_hedges` 写入影子 Binance `unwind` 对冲单的问题，使「流水与收益 → 查看委托」两腿对平完整一致。
+- **影响面**：
+  - 新增：`src/aster-wick/recording-store.ts`、`src/aster-wick/recording-worker.ts`、`src/aster-wick/recorder.ts`、`test/aster-wick-recording.test.ts`
+  - 修改：`src/aster-wick/types.ts`、`src/aster-wick/aster-feed.ts`、`src/aster-wick/quoter.ts`、`src/aster-wick/hedger.ts`、`src/aster-wick/unwinder.ts`、`src/aster-wick/engine.ts`、`src/service/aster-wick.ts`、`src/aster-wick/http.ts`、`web/src/aster-wick-form.ts`、`web/src/AsterWickPage.tsx`、`scripts/dev-aster-wick.ts`、`docs/aster-wick.md`
+  - 明确不改：`aster-wick.sqlite` 与 `executor-live.sqlite` 表结构（零库迁移）、`deploy/install.sh`、systemd 单元、其他模块；录制模块 100% 自包含于 `src/aster-wick/`，不引用 `src/varlighter/*`（保持 `deploy/component-digests.mjs` 边界）。
+- **失败表现与回滚方案**：
+  - **回滚基线**：`v0.233.0`（`sudo bash install.sh --version v0.233.0`）。无交易主库迁移；旧版忽略 `wick_config` 中的 `shadowRecordingEnabled`/`shadowRecordingRetentionDays`，磁盘上的 `aster-wick-recording.sqlite` 保留且不干扰运行（可按需手工删除）。
+  - **故障降级**：录制写入在独立 `node:worker_threads` 线程（`env: {}` 零凭据继承，`maxOldGenerationSizeMb: 192`）执行；写入失败、队列满（books 100k / trades 50k / events 10k / scans 64）、库大小超 `8 GiB` 或磁盘可用低于 `2 GiB`（10% 迟滞）或 Worker 崩溃（30s 退避重启）均仅降级丢弃并写 L214 断档占位，绝不抛错或阻塞影子撮合与风控。
+- **本期明确不做**：
+  - 不在实盘模式开启录制；不在浏览器内提供高频 `books`/`trades` 整库下载（由服务器 `sqlite3 .backup` 离线分析）；不改变 `aster-wick.sqlite` 表结构。
+
+### 14.2 实际落地与审查结论
+
+- **实际做法**：
+  - `src/aster-wick/recording-store.ts` 实现独立 SQLite 库（WAL、`WITHOUT ROWID` 复合主键 `rec_books`/`rec_agg_trades`、L214 单调游标 `k = recv_ms * 1000 + seq` 含重启读库尾续写与断档 `NULL` 占位行、60s 按主键范围分批清理过期数据与 8 GiB / 2 GiB 磁盘迟滞保护、短连接只读查询与 keyset 分页导出）。
+  - `src/aster-wick/recording-worker.ts` 与 `src/aster-wick/recorder.ts` 实现零主线程磁盘 I/O 异步落盘、价变/量变节流与 60s 关键帧、40bps 插针 5s 峰值窗口聚合、10s 噪声事件节流与 Worker 异常自愈。
+  - `src/aster-wick/unwinder.ts` 影子平仓事务同步补齐 Aster `unwind` 委托的 `exchangeOrderId: shadow-<clientOrderId>`、`reportAt`/`statusAt`/`accountedAt`，并在 `!isZero(cur.binanceQty)` 时写入对应影子 Binance `unwind` 记账行到 `wick_hedges`（`pnl.ts` 从仓位字段计算费用，无重复扣费）。
+  - 前端 `web/src/AsterWickPage.tsx` 与 `web/src/aster-wick-form.ts` 新增总览录制卡片、状态徽章、近 24h 事件/选币 JSONL 导出与设置页开关/保留天数表单。

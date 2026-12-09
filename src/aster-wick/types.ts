@@ -105,6 +105,9 @@ export interface WickConfig {
   /** Manual allow/deny lists (uppercase base or full *USDT symbol) */
   allowlist: string[];
   denylist: string[];
+  /** Shadow live recording */
+  shadowRecordingEnabled: boolean;
+  shadowRecordingRetentionDays: number;
 }
 
 export const DEFAULT_WICK_CONFIG: WickConfig = {
@@ -170,6 +173,8 @@ export const DEFAULT_WICK_CONFIG: WickConfig = {
   minAsterFreeMarginRatio: 0.30,
   allowlist: [],
   denylist: [],
+  shadowRecordingEnabled: true,
+  shadowRecordingRetentionDays: 7,
 };
 
 export interface WickConfigRow {
@@ -358,6 +363,105 @@ export interface LiveBookTick {
   eventTime: number;
   receivedAt: number;
   monoAt: number;
+}
+
+export type WickRecordingEventKind =
+  | 'wick_spike'
+  | 'momentum_cancel'
+  | 'quote_place'
+  | 'quote_cancel'
+  | 'quote_gtx_reject'
+  | 'quote_budget_skip'
+  | 'shadow_fill'
+  | 'shadow_hedge'
+  | 'shadow_unwind_trigger'
+  | 'shadow_close'
+  | 'ws_outage'
+  | 'feed_gap';
+
+export interface WickRecordingEventInput {
+  at?: number;
+  symbol: string;
+  kind: WickRecordingEventKind;
+  side?: 'buy' | 'sell' | null;
+  tier?: number | null;
+  refId?: string | null;
+  price?: string | null;
+  qty?: string | null;
+  anchorPrice?: string | null;
+  targetBps?: number | null;
+  basisBps?: number | null;
+  spreadBps?: number | null;
+  mom1sBps?: number | null;
+  mom5sBps?: number | null;
+  btc60sBps?: number | null;
+  detail?: Record<string, unknown> | null;
+}
+
+export interface WickRecordingStatus {
+  enabled: boolean;
+  active: boolean;
+  sessionId: string | null;
+  retentionDays: number;
+  written: { books: number; trades: number; events: number; scans: number };
+  dropped: number;
+  pending: number;
+  bytes: number | null;
+  freeBytes: number | null;
+  full: boolean;
+  lastWriteAt: number | null;
+  checkedAt: number | null;
+  error: string | null;
+  dbFile: string;
+}
+
+export interface WickRecordingSymbolSummary {
+  symbol: string;
+  spikes: number;
+  maxSpikeBps: number | null;
+  momentumCancels: number;
+  shadowFills: number;
+  shadowCloses: number;
+}
+
+export interface WickRecordingSummary {
+  exists: boolean;
+  hours: number;
+  fromAt: number;
+  toAt: number;
+  bytes: number | null;
+  counts: {
+    sessions: number;
+    books: number;
+    trades: number;
+    scans: number;
+    events: number;
+  };
+  eventKinds: Record<string, number>;
+  symbolsCount: number;
+  earliestAt: number | null;
+  latestAt: number | null;
+  topSymbols: WickRecordingSymbolSummary[];
+}
+
+export interface WickRecordingSessionRow {
+  id: number;
+  sessionId: string;
+  startedAt: number;
+  endedAt: number | null;
+  startReason: string;
+  endReason: string | null;
+  configRevision: number;
+  config: WickConfig | null;
+}
+
+export type WickRecordingExportTable = 'events' | 'scans' | 'books' | 'trades';
+
+export interface WickRecordingExportResult {
+  table: WickRecordingExportTable;
+  items: unknown[];
+  nextAfter: string | null;
+  hasMore: boolean;
 }
 
 // ---- Exact decimal helpers -------------------------------------------------------------------------
@@ -625,5 +729,7 @@ export function normalizeWickConfig(input: unknown, base: WickConfig = DEFAULT_W
     minAsterFreeMarginRatio: readNum(obj, 'minAsterFreeMarginRatio', base.minAsterFreeMarginRatio, 0.1, 0.9),
     allowlist: obj.allowlist === undefined ? [...base.allowlist] : readSymbolList(obj.allowlist, 'allowlist'),
     denylist: obj.denylist === undefined ? [...base.denylist] : readSymbolList(obj.denylist, 'denylist'),
+    shadowRecordingEnabled: readBool(obj, 'shadowRecordingEnabled', base.shadowRecordingEnabled),
+    shadowRecordingRetentionDays: readNum(obj, 'shadowRecordingRetentionDays', base.shadowRecordingRetentionDays, 1, 30, true),
   };
 }

@@ -14,6 +14,8 @@ import type { TradeRequestResolution } from '../trade-request.ts';
 import { runUserStream, type SocketLike } from './stream.ts';
 import type { AsterWickServiceConfig } from './aster-wick-config.ts';
 import { WickEngine, type EngineAsterApi, type WickStateView } from '../aster-wick/engine.ts';
+import type { WickRecordingSinkFactory } from '../aster-wick/recorder.ts';
+import type { WickRecordingExportQuery } from '../aster-wick/recording-store.ts';
 import { clearWickRuntimeState, openWickStore } from '../aster-wick/store.ts';
 import type { WebSocketFactory } from '../aster-wick/binance-feed.ts';
 import { readLocalBinanceL205 } from '../aster-wick/scanner.ts';
@@ -71,6 +73,7 @@ export interface AsterWickOptions {
   /** Optional test/preview connector factories. */
   createAster?: (creds: AsterCredentials) => EngineAsterApi;
   createBinance?: (creds: LiveCredentials) => VenueConnector;
+  recordingSinkFactory?: (retentionMs: number) => WickRecordingSinkFactory;
 }
 
 export interface AsterWickHooks {
@@ -93,6 +96,9 @@ export interface AsterWickViews {
   universe(): unknown;
   history(options: { before?: PageCursor | null; limit: number; mode?: WickMode | 'all' }): unknown;
   telemetry(hours: number, mode?: WickMode | 'all'): unknown;
+  recordingSummary(hours: number): unknown;
+  recordingSessions(limit: number): unknown;
+  recordingExport(query: WickRecordingExportQuery): unknown;
   positionOrders(positionId: string, query: Parameters<WickEngine['positionOrdersView']>[1]): unknown;
   saveConfig(input: { requestId: string; expectedRevision: number; config: unknown }, sessionId: string): Promise<unknown>;
   start(input: { requestId: string; mode: WickMode; confirmLive?: boolean; clearHalt?: boolean; expectedRevision?: number; expectedSessionId?: string }, sessionId: string): Promise<unknown>;
@@ -352,6 +358,7 @@ export function openAsterWick(
       binance: binanceConnector,
       ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
       ...(options.wsFactory ? { wsFactory: options.wsFactory } : {}),
+      ...(options.recordingSinkFactory ? { recordingSinkFactory: options.recordingSinkFactory } : {}),
       now,
       isAsterStreamHealthy: () => streamConnected,
       beforeStartCheck: id.managed
@@ -628,6 +635,9 @@ export function openAsterWick(
     universe: () => requireEngine().universeView(),
     history: opts => requireEngine().historyView(opts),
     telemetry: (hours, mode) => requireEngine().telemetryView(hours, mode),
+    recordingSummary: hours => requireEngine().recordingSummaryView(hours),
+    recordingSessions: limit => requireEngine().recordingSessionsView(limit),
+    recordingExport: query => requireEngine().recordingExportView(query),
     positionOrders: (positionId, query) => requireEngine().positionOrdersView(positionId, query),
     saveConfig: (input, sessionId) => requireEngine().saveConfig(input, sessionId),
     start: (input, sessionId) => requireEngine().start(input, sessionId),

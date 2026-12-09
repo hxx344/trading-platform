@@ -71,6 +71,13 @@ const WORKER_EXIT_WAIT_MS = 30_000;
 const CRASH_CANCEL_RETRY_DELAYS_MS = [1_000, 3_000] as const;
 const CRASH_CANCEL_DEADLINE_MS = 45_000;
 const CRASH_CALL_TIMEOUT_MS = 8_000;
+/**
+ * During a service stop both waits must end well inside systemd's TimeoutStopSec=30 (deploy/trading-platform.service),
+ * or the crash cleanup is cut off by SIGKILL: at most 15 s for the worker to drain, then 10 s for the whole cleanup.
+ */
+const SHUTDOWN_WORKER_EXIT_WAIT_MS = 15_000;
+const SHUTDOWN_CRASH_CANCEL_DEADLINE_MS = 10_000;
+const CRASH_CALL_MIN_MS = 500;
 
 export interface AsterWickOptions {
   fetchImpl?: (url: string, init: RequestInit) => Promise<Response>;
@@ -89,9 +96,12 @@ export interface AsterWickOptions {
   engineThread?: 'auto' | 'main';
   /** Spawns the engine worker; a test supplying one forces the worker path for dedicated identities. */
   spawnEngineWorker?: SpawnWickWorker;
-  /** How long a stopping worker may take to drain and exit before it is terminated and handled as a crash. */
+  /**
+   * How long a stopping worker may take to drain and exit before it is terminated and handled as a crash
+   * (default 30 s, 15 s while the service stops).
+   */
   workerExitWaitMs?: number;
-  /** Bounds of the crash cleanup (docs/aster-wick.md 18.5); tests shorten them. */
+  /** Bounds of the crash cleanup (docs/aster-wick.md 18.5); tests shorten them. Default deadline 45 s, 10 s while the service stops. */
   crashCancelRetryDelaysMs?: readonly number[];
   crashCancelDeadlineMs?: number;
 }
@@ -932,7 +942,7 @@ export function openAsterWick(
       if (genAbort === abort) genAbort = null;
       if (thread) {
         thread.stop();
-        const exit = await thread.waitExit(options.workerExitWaitMs ?? WORKER_EXIT_WAIT_MS);
+        const exit = await thread.waitExit(options.workerExitWaitMs ?? (shut ? SHUTDOWN_WORKER_EXIT_WAIT_MS : WORKER_EXIT_WAIT_MS));
         if (threadHandle === thread) threadHandle = null;
         if (currentThread === thread) currentThread = null;
         if (!exit.controlled) {
@@ -985,6 +995,9 @@ export function openAsterWick(
   /** Cancels all open orders of the dedicated account symbol by symbol, bounded in attempts and total time (L206). */
   async function cancelAccountOrders(id: ResolvedIdentity, known: readonly string[]): Promise<string> {
     const user = id.aster.user;
+    // One deadline covers listing, cancelling and the re-check, so a service stop ends inside systemd's stop timeout.
+    const deadline = Date.now() + (options.crashCancelDeadlineMs ?? (shut ? SHUTDOWN_CRASH_CANCEL_DEADLINE_MS : CRASH_CANCEL_DEADLINE_MS));
+    const callTimeout = () => Math.max(CRASH_CALL_MIN_MS, Math.min(CRASH_CALL_TIMEOUT_MS, deadline - Date.now()));
     const symbols = new Set(known.map(symbol => symbol.toUpperCase()));
     try {
       const reader = openWickLedgerReader(dir);
@@ -1007,7 +1020,7 @@ export function openAsterWick(
           now,
         });
     const openSymbols = async (): Promise<string[]> => {
-      const rows = await api.allOpenOrdersDetailed(user, { signal: AbortSignal.timeout(CRASH_CALL_TIMEOUT_MS) });
+      const rows = await api.allOpenOrdersDetailed(user, { signal: AbortSignal.timeout(callTimeout()) });
       return [...new Set(rows.map(row => row.symbol.toUpperCase()))];
     };
     let venueListed = true;
@@ -1021,7 +1034,6 @@ export function openAsterWick(
     const bumped = !options.createAster && typeof source.asterClient.setSignerConcurrency === 'function';
     if (bumped) source.asterClient.setSignerConcurrency(id.aster.signer, ASTER_WICK_SIGNER_CONCURRENCY);
     const delays = options.crashCancelRetryDelaysMs ?? CRASH_CANCEL_RETRY_DELAYS_MS;
-    const deadline = Date.now() + (options.crashCancelDeadlineMs ?? CRASH_CANCEL_DEADLINE_MS);
     const failed: string[] = [];
     const cancelSymbol = async (symbol: string): Promise<boolean> => {
       for (let attempt = 0; attempt <= delays.length; attempt++) {
@@ -1029,12 +1041,12 @@ export function openAsterWick(
           const wait = Math.min(delays[attempt - 1]!, deadline - Date.now());
           if (wait > 0) await new Promise(resolve => setTimeout(resolve, wait));
         }
-        const left = deadline - Date.now();
-        if (left <= 0) return false;
+        // The first attempt always goes out, even past the deadline; only retries are cut off.
+        if (attempt > 0 && deadline - Date.now() <= 0) return false;
         try {
           if (!api.cancelAllOpenOrders) throw new Error('连接器不支持整币撤单');
           await api.cancelAllOpenOrders(user, symbol, {
-            signal: AbortSignal.timeout(Math.min(CRASH_CALL_TIMEOUT_MS, left)),
+            signal: AbortSignal.timeout(callTimeout()),
             beforeSend: () => undefined,
           });
           return true;

@@ -13,7 +13,7 @@ import {
   type ModifyLimitOrderRequest,
   type OpenOrderSummary,
 } from '../aster/trading.ts';
-import { cmp, isZero, mul } from '../decimal.ts';
+import { add, cmp, floorToStep, isZero, min, mul, sub } from '../decimal.ts';
 import type { AsterAggTrade, AsterBookTick } from './aster-feed.ts';
 import type { BinanceBookFeed, MomentumMetrics } from './binance-feed.ts';
 import type { WickStore } from './store.ts';
@@ -43,6 +43,7 @@ const SHADOW_GTX_REJECT_LOG_INTERVAL_MS = 30_000;
 const ASTER_WS_BOOK_FRESHNESS_MS = 30_000;
 const BASIS_DYNAMIC_SAMPLE_TTL_MS = 120_000;
 const BASIS_UNPAUSE_RATIO = 0.8;
+const SHADOW_MIN_FILL_NOTIONAL_USD = '5';
 const MODIFY_MAX_NOTIONAL_DRIFT_RATIO = 0.25;
 const QUOTER_CONCURRENCY = 4;
 const ALL_OPEN_CANCEL_COOLDOWN_MS = 5_000;
@@ -146,6 +147,8 @@ export function mergeOrderMonotonic(
   } else if (eventAt === lastStatusAt && growth >= 0) {
     if (incoming.status === 'unknown' && priorTerminal && growth === 0) {
       // Never downgrade a confirmed terminal order to synthetic `unknown` at equal exchange time and fill.
+    } else if (existing.mode === 'shadow' && priorTerminal && !terminal && growth === 0) {
+      // Never let an asynchronous shadow partial-fill callback reopen an already terminal shadow order at equal timestamp.
     } else if (growth > 0 || existing.exchangeOrderId === null || existing.mode === 'shadow' || !terminal || status === incoming.status) {
       status = incoming.status;
     } else if (priorTerminal) {
@@ -294,6 +297,9 @@ interface QuoteSlot {
   cancelUrgent: boolean;
   lastCancelAttemptAt: number;
   lastActionAt: number;
+  commonQtyStep: string | null;
+  minQty: string | null;
+  minNotional: string | null;
 }
 
 interface PendingPlaceTask {
@@ -613,7 +619,9 @@ export class WickQuoter {
         ? cmp(tick.ask, slot.order.price) <= 0
         : cmp(tick.bid, slot.order.price) >= 0;
       if (!hit) continue;
-      this.tryFillShadowSlot(slot, slot.order.price, tick.eventTime || at, at, {
+      const availableQty = slot.side === 'buy' ? tick.askQty : tick.bidQty;
+      if (!availableQty || cmp(availableQty, '0') <= 0) continue;
+      this.tryFillShadowSlot(slot, slot.order.price, tick.eventTime || at, at, availableQty, {
         source: 'bookTicker',
         asterBid: tick.bid,
         asterAsk: tick.ask,
@@ -641,7 +649,8 @@ export class WickQuoter {
         ? priceCmp < 0 || (priceCmp === 0 && trade.isBuyerMaker !== false)
         : priceCmp > 0 || (priceCmp === 0 && trade.isBuyerMaker !== true);
       if (!hit) continue;
-      this.tryFillShadowSlot(slot, slot.order.price, trade.tradeTime || at, at, {
+      if (!trade.qty || cmp(trade.qty, '0') <= 0) continue;
+      this.tryFillShadowSlot(slot, slot.order.price, trade.tradeTime || at, at, trade.qty, {
         source: 'aggTrade',
         aggTradeId: trade.aggTradeId,
         tradePrice: trade.price,
@@ -789,8 +798,9 @@ export class WickQuoter {
     this.lastBudgetStates.clear();
 
     // Pre-scan eligible symbols & conservative unmanaged/live margin occupation (L091)
-    const eligibleEntries: { entry: UniverseSymbolEntry; binTick: LiveBookTick; profile: WickConfig['tierA']; levelUsd: number }[] = [];
+    const eligibleEntries: { entry: UniverseSymbolEntry; binTick: LiveBookTick; profile: WickConfig['tierA']; levelUsd: number; asterWidePauseNew: boolean }[] = [];
     const eligibleSet = new Set<string>();
+    const asterWideCancelBps = Math.max(config.maxAsterSpreadBps * 1.5, 50);
     for (const entry of universe) {
       if (signal.aborted || this.cancelAllEpoch !== startCancelEpoch) return;
       if (blockedSymbols.has(entry.symbol) || this.isBasisPaused(entry, config, universeScannedAt) || entry.fundingPaused) continue;
@@ -808,8 +818,26 @@ export class WickQuoter {
         }
         continue;
       }
+      const astBook = this.getAsterBook?.(entry.symbol, ASTER_WS_BOOK_FRESHNESS_MS) ?? null;
+      const astSpreadBps = astBook ? diffBps(astBook.ask, astBook.bid) : null;
+      if (astSpreadBps !== null && Number.isFinite(astSpreadBps) && astSpreadBps > asterWideCancelBps) {
+        const tuple = this.slotsBySymbol.get(entry.symbol);
+        if (tuple) {
+          for (const slot of tuple) {
+            if (!slot) continue;
+            if (slot.inFlight) { slot.pendingCancel = true; continue; }
+            if (slot.order && !slot.awaitingCancelTerminal) {
+              urgentCancels.push({ slot, urgent: true, reason: 'aster_wide_spread' });
+            }
+          }
+        }
+        continue;
+      }
+      const asterWidePauseNew = astSpreadBps !== null && Number.isFinite(astSpreadBps) && astSpreadBps > config.maxAsterSpreadBps;
       const profile = entry.tier === 'A' ? config.tierA : entry.tier === 'B' ? config.tierB : config.tierC;
-      const levelUsd = Math.min(profile.notionalUsd, profile.maxSymbolSideUsd);
+      const rawLevelUsd = Math.min(profile.notionalUsd, profile.maxSymbolSideUsd);
+      const depthCapUsd = entry.asterDepth50BpsUsd > 0 ? entry.asterDepth50BpsUsd * 0.4 : rawLevelUsd;
+      const levelUsd = Math.min(rawLevelUsd, depthCapUsd);
       if (levelUsd <= 0) {
         const tuple = this.slotsBySymbol.get(entry.symbol);
         if (tuple) {
@@ -823,7 +851,7 @@ export class WickQuoter {
         }
         continue;
       }
-      eligibleEntries.push({ entry, binTick, profile, levelUsd });
+      eligibleEntries.push({ entry, binTick, profile, levelUsd, asterWidePauseNew });
       eligibleSet.add(entry.symbol);
     }
 
@@ -845,10 +873,21 @@ export class WickQuoter {
     let trimmedAny = false;
     const trimmedSlotsThisSweep: QuoteSlot[] = [];
 
-    for (const { entry, binTick, profile, levelUsd } of eligibleEntries) {
+    for (const { entry, binTick, profile, levelUsd, asterWidePauseNew } of eligibleEntries) {
       if (signal.aborted || this.cancelAllEpoch !== startCancelEpoch) return;
       const buySlot = this.ensureSlot(this.slotKey(entry.symbol, 'buy'), entry.symbol, 'buy');
       const sellSlot = this.ensureSlot(this.slotKey(entry.symbol, 'sell'), entry.symbol, 'sell');
+      const slotMinQty = cmp(entry.rules.asterMinQty, entry.rules.binanceMinQty) >= 0
+        ? entry.rules.asterMinQty
+        : entry.rules.binanceMinQty;
+      const slotMinNotional = cmp(entry.rules.asterMinNotional, entry.rules.binanceMinNotional) >= 0
+        ? entry.rules.asterMinNotional
+        : entry.rules.binanceMinNotional;
+      for (const s of [buySlot, sellSlot]) {
+        s.commonQtyStep = entry.rules.commonQtyStep;
+        s.minQty = slotMinQty;
+        s.minNotional = slotMinNotional;
+      }
       const hasExisting = Boolean(
         buySlot.order || buySlot.inFlight || buySlot.awaitingCancelTerminal
         || sellSlot.order || sellSlot.inFlight || sellSlot.awaitingCancelTerminal,
@@ -923,6 +962,7 @@ export class WickQuoter {
       } else {
         this.lastBudgetStates.set(entry.symbol, 'quoting');
       }
+      if (asterWidePauseNew) allowPlaceForSymbol = false;
 
       const anchor = this.anchorPriceFor(entry.symbol, binTick, entry.rules.asterTickSize);
       const cool = this.momentumCool.get(entry.symbol);
@@ -1343,7 +1383,17 @@ export class WickQuoter {
             ? cmp(bestAsk, slot.order.price) <= 0
             : cmp(bestBid, slot.order.price) >= 0;
           if (!hit) continue;
-          this.tryFillShadowSlot(slot, slot.order.price, at, at, {
+          const levels = side === 'buy' ? depth.asks : depth.bids;
+          let availableQty = '0';
+          for (const [lvlPx, lvlQty] of levels) {
+            const crossed = side === 'buy'
+              ? cmp(lvlPx, slot.order.price) <= 0
+              : cmp(lvlPx, slot.order.price) >= 0;
+            if (!crossed) break;
+            if (cmp(lvlQty, '0') > 0) availableQty = add(availableQty, lvlQty);
+          }
+          if (isZero(availableQty)) continue;
+          this.tryFillShadowSlot(slot, slot.order.price, at, at, availableQty, {
             source: 'restDepth',
             asterBid: bestBid,
             asterAsk: bestAsk,
@@ -1511,6 +1561,7 @@ export class WickQuoter {
       slot = {
         key, symbol, side, tier: 1, order: null, inFlight: false, inFlightNotionalUsd: 0, awaitingCancelTerminal: false, pendingCancel: false,
         opToken: 0, cancelChecks: 0, cancelStartedAt: null, cancelOrderId: null, cancelUrgent: false, lastCancelAttemptAt: 0, lastActionAt: 0,
+        commonQtyStep: null, minQty: null, minNotional: null,
       };
       this.slots.set(key, slot);
       let tuple = this.slotsBySymbol.get(symbol);
@@ -1696,8 +1747,10 @@ export class WickQuoter {
           if (seenSlots.has(slot) || slot.inFlight || !slot.order || slot.order.mode !== 'shadow') continue;
           seenSlots.add(slot);
           const order = slot.order;
-          const closed = mergeOrderMonotonic(this.store.getOrder(order.clientOrderId), {
-            ...order, status: 'canceled', updatedAt: startedAt, closedAt: startedAt,
+          const dbOrder = this.store.getOrder(order.clientOrderId);
+          const cancelStatusAt = Math.max(startedAt, dbOrder?.statusAt ?? 0);
+          const closed = mergeOrderMonotonic(dbOrder, {
+            ...(dbOrder ?? order), status: 'canceled', statusAt: cancelStatusAt, updatedAt: startedAt, closedAt: startedAt,
           });
           this.store.upsertOrder(closed);
           afterCommit.push(() => {
@@ -2405,6 +2458,7 @@ export class WickQuoter {
     fillPrice: string,
     tradeTime: number,
     at: number,
+    availableQty: string,
     trigger?: {
       source: 'aggTrade' | 'bookTicker' | 'restDepth';
       asterBid?: string;
@@ -2429,21 +2483,47 @@ export class WickQuoter {
     ) {
       return false;
     }
+    if (!availableQty || cmp(availableQty, '0') <= 0) return false;
     const currentDb = this.store.getOrder(order.clientOrderId);
     if (currentDb && (currentDb.mode !== 'shadow' || currentDb.closedAt !== null || isTerminalOrderStatus(currentDb.status))) {
       return false;
     }
+    const prevFilledQty = currentDb ? currentDb.filledQty : order.filledQty;
+    const remaining = sub(order.qty, prevFilledQty);
+    if (cmp(remaining, '0') <= 0) return false;
+    const rawFill = min(remaining, availableQty);
+    const fillQty = slot.commonQtyStep && !isZero(slot.commonQtyStep)
+      ? floorToStep(rawFill, slot.commonQtyStep)
+      : rawFill;
+    if (isZero(fillQty)) return false;
+    if (slot.minQty && cmp(fillQty, slot.minQty) < 0) return false;
+    const minNotional = slot.minNotional && cmp(slot.minNotional, SHADOW_MIN_FILL_NOTIONAL_USD) > 0
+      ? slot.minNotional
+      : SHADOW_MIN_FILL_NOTIONAL_USD;
+    if (cmp(mul(fillQty, fillPrice), minNotional) < 0) return false;
+
+    const nextFilledQty = add(prevFilledQty, fillQty);
+    const isFull = cmp(nextFilledQty, order.qty) >= 0;
+    const nextStatus: WickOrderRecord['status'] = isFull ? 'filled' : 'partially-filled';
+    const statusAt = Math.max(at, currentDb?.statusAt ?? 0);
     const closed = mergeOrderMonotonic(currentDb, {
-      ...order,
-      filledQty: order.qty,
+      ...(currentDb ?? order),
+      exchangeOrderId: currentDb?.exchangeOrderId ?? `shadow-${order.clientOrderId}`,
+      filledQty: nextFilledQty,
       avgPrice: fillPrice,
-      status: 'filled',
+      reportAt: statusAt,
+      statusAt,
+      status: nextStatus,
       updatedAt: at,
-      closedAt: at,
+      closedAt: isFull ? at : null,
     });
     this.store.upsertOrder(closed);
-    slot.order = null;
-    this.orderToSlot.delete(order.clientOrderId);
+    if (isFull) {
+      slot.order = null;
+      this.orderToSlot.delete(order.clientOrderId);
+    } else {
+      slot.order = closed;
+    }
     const binTick = this.feed.getBook(order.symbol);
     const astBook = this.getAsterBook?.(order.symbol, ASTER_WS_BOOK_FRESHNESS_MS);
     const mom = this.feed.getMomentum(order.symbol);
@@ -2456,7 +2536,7 @@ export class WickQuoter {
       tier: order.tier,
       refId: order.clientOrderId,
       price: fillPrice,
-      qty: order.qty,
+      qty: fillQty,
       anchorPrice: order.anchorPrice,
       targetBps: order.targetBps,
       basisBps: this.emaBasis.get(order.symbol) ?? null,
@@ -2468,6 +2548,11 @@ export class WickQuoter {
         trigger: trigger?.source ?? 'unknown',
         orderAgeMs: Math.max(0, at - order.createdAt),
         tradeTime,
+        fillQty,
+        cumulativeFilledQty: nextFilledQty,
+        orderQty: order.qty,
+        availableQty,
+        partial: !isFull,
         binBid: binTick?.bid ?? null,
         binAsk: binTick?.ask ?? null,
         binBidQty: binTick?.bidQty ?? null,
@@ -2489,12 +2574,15 @@ export class WickQuoter {
     });
     this.onFill({
       clientOrderId: order.clientOrderId,
-      exchangeOrderId: `shadow-${order.clientOrderId}`,
+      exchangeOrderId: closed.exchangeOrderId,
       symbol: order.symbol,
       side: order.side,
-      filledQty: order.qty,
+      filledQty: nextFilledQty,
+      quantity: order.qty,
       avgPrice: fillPrice,
-      status: 'filled',
+      reportAt: statusAt,
+      statusAt,
+      status: nextStatus,
       tradeTime,
       receivedAt: at,
       mode: 'shadow',
@@ -2701,8 +2789,10 @@ export class WickQuoter {
     try {
       const orderMode = order.mode;
       if (orderMode === 'shadow') {
-        const closed = mergeOrderMonotonic(this.store.getOrder(order.clientOrderId), {
-          ...order, status: 'canceled', updatedAt: startedAt, closedAt: startedAt,
+        const dbOrder = this.store.getOrder(order.clientOrderId);
+        const cancelStatusAt = Math.max(startedAt, dbOrder?.statusAt ?? 0);
+        const closed = mergeOrderMonotonic(dbOrder, {
+          ...(dbOrder ?? order), status: 'canceled', statusAt: cancelStatusAt, updatedAt: startedAt, closedAt: startedAt,
         });
         this.store.upsertOrder(closed);
         if (slot.opToken === token) {

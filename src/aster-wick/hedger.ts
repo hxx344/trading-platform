@@ -587,8 +587,9 @@ export class WickHedger {
       const sentAt = this.now();
       const notional = Number(mul(remaining, simAvg));
       const feeUsd = (notional * BINANCE_TAKER_FEE_RATE).toFixed(4);
+      const clientOrderId = makeHedgeOrderId(role, 1);
       const rec: WickHedgeRecord = {
-        clientOrderId: makeHedgeOrderId(role, 1),
+        clientOrderId,
         positionId,
         mode: 'shadow',
         role,
@@ -602,7 +603,7 @@ export class WickHedger {
         avgPrice: simAvg,
         feeUsd,
         status: 'filled',
-        remoteId: `shadow-${sentAt}`,
+        remoteId: `shadow-${clientOrderId}`,
         sentAt,
         ackAt: sentAt,
         fillTriggerAt,

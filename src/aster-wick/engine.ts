@@ -464,6 +464,9 @@ export class WickEngine {
         }
         const allowShadowFill = this.status === 'shadow' && this.mode === 'shadow' && !this.wsOutageGuarded;
         this.quoter.handleAsterBookTicker(tick, this.config, this.mode, allowShadowFill);
+        if (allowShadowFill) {
+          this.unwinder.handleShadowAsterBookTicker(tick, this.config, this.stopCtrl.signal);
+        }
       },
       onAggTrade: trade => {
         if (this.dbClosed || this.stopping) return;
@@ -476,6 +479,9 @@ export class WickEngine {
         );
         const allowShadowFill = !this.wsOutageGuarded;
         this.quoter.handleAsterAggTrade(trade, 'shadow', allowShadowFill);
+        if (allowShadowFill) {
+          this.unwinder.handleShadowAsterAggTrade(trade, this.config, this.stopCtrl.signal);
+        }
       },
     });
 

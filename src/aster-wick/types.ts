@@ -69,6 +69,9 @@ export interface WickConfig {
   allowMultiplier: boolean;
   minAsterVol24hUsd: number;
   minBinanceVol24hUsd: number;
+  minAsterDepth50BpsUsd: number;
+  maxAsterSpreadBps: number;
+  minAsterTrades24h: number;
   tierAMinDepth50BpsUsd: number;
   tierAMaxSlip5kBps: number;
   tierBMinDepth50BpsUsd: number;
@@ -129,8 +132,11 @@ export const DEFAULT_WICK_CONFIG: WickConfig = {
   maxSymbols: 60,
   excludeTopCaps: true,
   allowMultiplier: true,
-  minAsterVol24hUsd: 50_000,
+  minAsterVol24hUsd: 200_000,
   minBinanceVol24hUsd: 3_000_000,
+  minAsterDepth50BpsUsd: 1_200,
+  maxAsterSpreadBps: 35,
+  minAsterTrades24h: 300,
   tierAMinDepth50BpsUsd: 35_000,
   tierAMaxSlip5kBps: 10,
   tierBMinDepth50BpsUsd: 8_000,
@@ -341,6 +347,8 @@ export interface UniverseSymbolEntry {
   binanceVol24hUsd: number;
   asterDepth50BpsUsd: number;
   binanceDepth50BpsUsd: number;
+  asterSpreadBps?: number;
+  asterTrades24h?: number;
   binanceSlipBps: number;
   asterMid: string;
   binanceMid: string;
@@ -741,6 +749,9 @@ export function normalizeWickConfig(
     allowMultiplier: readBool(obj, 'allowMultiplier', base.allowMultiplier),
     minAsterVol24hUsd: readNum(obj, 'minAsterVol24hUsd', base.minAsterVol24hUsd, 10_000, 100_000_000),
     minBinanceVol24hUsd: readNum(obj, 'minBinanceVol24hUsd', base.minBinanceVol24hUsd, 100_000, 1_000_000_000),
+    minAsterDepth50BpsUsd: readNum(obj, 'minAsterDepth50BpsUsd', base.minAsterDepth50BpsUsd, 200, 500_000),
+    maxAsterSpreadBps: readNum(obj, 'maxAsterSpreadBps', base.maxAsterSpreadBps, 5, 300),
+    minAsterTrades24h: readNum(obj, 'minAsterTrades24h', base.minAsterTrades24h, 0, 100_000, true),
     tierAMinDepth50BpsUsd: readNum(obj, 'tierAMinDepth50BpsUsd', base.tierAMinDepth50BpsUsd, 5_000, 5_000_000),
     tierAMaxSlip5kBps: readNum(obj, 'tierAMaxSlip5kBps', base.tierAMaxSlip5kBps, 1, 100),
     tierBMinDepth50BpsUsd: readNum(obj, 'tierBMinDepth50BpsUsd', base.tierBMinDepth50BpsUsd, 2_000, 5_000_000),

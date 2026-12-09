@@ -5822,7 +5822,7 @@ test('均衡扩容与单档精简：C 档门禁与禁用、旧三档库兼容、
         symbol,
         lastPrice: '1.0000',
         quoteVolume: symbol === 'HEIUSDT' ? '200000' : '1000',
-        count: 100,
+        count: symbol === 'HEIUSDT' ? 500 : 100,
       })),
       premiumIndex: async (): Promise<AsterPremiumIndex[]> => allSyms.map(symbol => ({
         symbol, markPrice: '1.0000', indexPrice: '1.0000', lastFundingRate: '0.0001', nextFundingTime: scanClock + 3_600_000,
@@ -6138,7 +6138,7 @@ test('均衡扩容与单档精简：C 档门禁与禁用、旧三档库兼容、
           percentPriceUp: '1.15', percentPriceDown: '0.85', tradable: true, supportsGtx: true, supportsHidden: false,
         }));
       },
-      tickers24h: async (): Promise<AsterTicker24h[]> => syms.map(symbol => ({ symbol, lastPrice: '1.0000', quoteVolume: '200000', count: 100 })),
+      tickers24h: async (): Promise<AsterTicker24h[]> => syms.map(symbol => ({ symbol, lastPrice: '1.0000', quoteVolume: '200000', count: 500 })),
       premiumIndex: async (): Promise<AsterPremiumIndex[]> => syms.map(symbol => ({ symbol, markPrice: '1.0000', indexPrice: '1.0000', lastFundingRate: '0.0001', nextFundingTime: clock + 3_600_000 })),
       depth: async (symbol): Promise<AsterDepth> => ({
         symbol, bids: [['0.9999', '50000']], asks: [['1.0001', '50000']], lastUpdateId: 1, venueTime: clock, receivedAt: clock,

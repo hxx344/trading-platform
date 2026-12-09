@@ -814,3 +814,57 @@ WAL 模式、`schema_version = 1`，不改动 `executor-live.sqlite`：
   - `test/aster-wick.test.ts` 新增 8 项：释放条件与 `pausing` 空窗、账本各类未结项（实盘持仓、待人工核对、待记账成交、在途对冲）挡住释放、强制占用与运行选币池保持、只在获准标的挂单与补申请、推送过期撤单停挂、冷却恢复先申请后切换、实盘启动按 `start` 申请且重启自动恢复后按 `scan` 申请、扫描申请期间读代际变化不采用该轮结果；以及报价器 `cancelAll` 撤单终态后不再计入占用（P1 回归）。
   - 测试里的同步判定（`nativeCheck`）照抄 `src/service/main.ts` 的 `checkExternalNativeConflict` 接针部分，两处改动时要一起改。
   - **未覆盖、留待实测**：真实 `worker_threads` 下的原油身份（生产 `buildWickWorkerEngine` 依赖真实交易所）、推送心跳停 3 秒的真实时序、主线程 250 ms 读库的耗时。
+
+---
+
+## 23. Aster 流动性底线、成本收益比平仓与影子按量撮合（R3，回滚基线 `v0.246.0`）
+
+### 23.1 背景与问题复盘
+
+2026-12-09 23:54–23:55 线上影子观测出现两笔非必要亏损：
+1. `ZKUSDT`（`-$9.22`，持仓整 20 分，`+74.9 → +125.1 bps`）：Aster 24h 成交额仅约 `$6.4` 万（近 6h 60/74 根 5 分钟 K 线零成交），却因仅按 Binance 深度分档被评为 A 档 `$1,500`；入场由 Aster 单笔 `$5.60` 成交触发影子全额 `$1,500` 成交；入场 54 秒后 Aster 成交价即回归至 `+13.3 bps`，但平仓回归只盯空荡的 `astAsk`（`+100–125 bps`），方案 A 买单从未触发，满 20 分钟后 `hardTimeout` 强切双边 IOC 按 `+125.1 bps` 割肉。
+2. `BABYUSDT`（`-$8.47`，持仓 17 分 3 秒，`+80.8 → +211.3 bps`）：Aster 24h 成交额仅约 `$9.9` 万（44/74 根 5m 零成交、卖一 50 bps 深度 `$481`、点差 `54.5 bps`、卖二后断档 `+210 bps`），却被评为 B 档 `$600`；`23:55:00` 结算前 5 分钟为省约 `6.2 bps`（`$0.37`）资金费触发 `fundingExit` 强切双边 IOC，扫穿 `+211.3 bps` 真空卖一，损失为资金费的 23 倍。
+
+### 23.2 R3 变更前对齐
+
+- **要改变的用户可见行为**：
+  1. **选币与挂单加 Aster 流动性硬底线、Aster 侧分档封顶及实时点差保护**：
+     - 选币门槛提高默认 `minAsterVol24hUsd`（`$50,000 → $200,000`，兼容旧库保留既有值），新增可配置项 `minAsterDepth50BpsUsd`（默认 `$1,200`，范围 `[200, 500_000]`）、`maxAsterSpreadBps`（默认 `35` bps，范围 `[5, 300]`）与 `minAsterTrades24h`（默认 `300`，范围 `[0, 100_000]`）；
+     - 深度探测后除 Binance 档位判定外，再按 Aster 24h 成交额、50 bps 深度与点差对 A/B 档向下封顶降档（A 档需 Aster 24h `>= max(minAsterVol24hUsd, 500k)`、深度 `>= max(minAsterDepth50BpsUsd, tierA.notionalUsd * 3)`、点差 `<= min(maxAsterSpreadBps, 20)`；B 档对应 `200k` / `tierB.notionalUsd * 3` / `30` bps），并修正评分公式避免最薄僵尸盘口居首；
+     - 挂单期读 Aster 公开 WS 实时点差：超 `max(maxAsterSpreadBps * 1.5, 50)` bps 急撤在挂单，超 `maxAsterSpreadBps` 暂停新挂；单笔挂单名义额按 `entry.asterDepth50BpsUsd * 0.4` 封顶。
+  2. **资金费强平改按成本收益比判定**：
+     - 结算前 `preFundingCloseMin` 窗口内，净付资金费 `fundingCostBps = netRate * 100 >= 5` 时不再直接置 `forcedIoc = true`；
+     - `maker_first` 下在 `makerExitSpreadBps <= targetExitSpreadBps + fundingCostBps` 时先被动挂 Maker 平仓；仅当 `fundingCostBps > iocExtraCostBps * 1.2`（其中 `iocExtraCostBps = max(0, takerExitSpreadBps - max(0, exitTargetBps)) + 4`）、盘口点差健康（`<= max(maxAsterSpreadBps, 40)`）且处于 `bilateral_ioc` 或距结算 `<= 60s` 时，才允许升级双边 IOC。
+  3. **回归口径、分级超时退场与影子 Maker 平仓**：
+     - 拆分 `takerExitSpreadBps` 与 `makerExitSpreadBps`；`maker_first` 下任一口径达到 `targetExitSpreadBps` 即触发方案 A `GTX` Maker 平仓，并通过 `computeMakerUnwindPrice` 施加价格护栏（严格 Post-Only，宽点差时在护栏内向 Binance 公允价靠拢而不追坏价）；
+     - 超时退场分 3 阶段：未满 `maxHoldMinutes` 时 `makerUnwindTimeoutSec` 仅在盘口健康且吃单不亏时降级 IOC；满 `maxHoldMinutes` 先进入 `makerUnwindTimeoutSec` 积极 Maker 宽限期；宽限期满后盘口健康且吃单价差在上限内才转 IOC，极端真空盘口发 `fault` 告警并继续积极 Maker 扩展窗口（默认 `max(makerUnwindTimeoutSec * 3, 300)` 秒），扩展期满仍未成则**实盘撤单转 `attention` + `halted`**（避免真空裸市价爆损）、**影子按当前 BBO 收口**；**人工强平（`forced=true`）始终绕过全部盘口保护立即可用**；
+     - 影子模式在 Maker 阶段改为真实落库虚拟 `GTX` 平仓单（不再按 `astAsk`/`astBid` 瞬时吃单割肉），由 `AsterPublicFeed` `@aggTrade`/`@bookTicker`（及 REST 深度兜底）按对手成交量触发 Maker 成交与 Binance 影子平仓，重启或切 IOC 时原子撤清未终结虚拟平仓单。
+  4. **影子撮合受对手成交量约束**：
+     - `@aggTrade`、`@bookTicker` 与 REST 深度兜底统一传入真实对手可用量，按 `commonQtyStep` 截断部分成交并过滤低于 `minQty` / `minNotional`（兜底 `$5`）的灰尘成交；修复影子终态防回退与撤单合并 DB 最新快照，保证 `wick_orders` / `wick_hedges` / `wick_positions` / `pnl.ts` / `order-detail.ts` 零缺口。
+- **影响面**：
+  - `src/aster-wick/types.ts`、`src/aster-wick/scanner.ts`、`src/aster-wick/quoter.ts`、`src/aster-wick/unwinder.ts`、`src/aster-wick/hedger.ts`、`src/aster-wick/engine.ts`、`web/src/aster-wick-form.ts`、`docs/aster-wick.md`、`test/aster-wick.test.ts`、`test/aster-wick-feeds.test.ts`、`test/aster-wick-orders.test.ts`、`test/aster-wick-recording.test.ts`。
+  - **明确不改**：`aster-wick.sqlite` 与 `aster-wick-recording.sqlite` 表结构（`PRAGMA user_version = 1` 不变）、`src/aster-wick/store.ts`、`src/aster-wick/order-detail.ts`、`src/aster-wick/pnl.ts`、`src/aster-wick/http.ts`、`src/aster-wick/worker-protocol.ts`、`web/src/AsterWickPage.tsx`、`deploy/*`。
+- **失败表现与回滚方案**：
+  - **回滚基线**：`v0.246.0`（`sudo bash install.sh --version v0.246.0`）。无数据库迁移，`v0.246.0` 的 `normalizeWickConfig` 自动忽略新增的 3 个配置键；实盘回滚前须急停全撤并结清双所在途持仓。
+  - **典型失败降级**：Aster 公开 WS 缺失时，挂单点差守卫不误杀，平仓回退 1Hz 节流 REST `depth(5)`；极端真空盘口下实盘不会无脑市价扫穿，扩展积极 Maker 期满自动撤单并 `escalateAttention` + 飞书告警交人工核对，人工一键强平始终畅通；影子模式重启遇到残留未终结虚拟平仓单自动标 `canceled` 不阻塞后续结清。
+- **本期明确不做与待实测项**：
+  - 明确不做：不在 `AsterWickPage.tsx` 新增 3 个流动性参数输入框（表单通过 `...base` 无损透传，仍支持 `/api/aster-wick/config` 调整，并将「均衡扩容」预设的 `minAsterVol24hUsd` 同步更新为 `200000`）。
+  - 尚未在线上实测：新流动性门槛在真实线上 Aster 全市场下的入选币种数与接针频次、方案 A 宽点差靠拢定价在真实 Aster 盘口上的 Maker 成交率，以及真空超时保护的线上表现，须升级后观察影子观测与录制数据核对。
+
+### 23.3 实际落地细节与测试覆盖
+
+- **选币与挂单保护**（`src/aster-wick/types.ts`、`scanner.ts`、`quoter.ts`、`web/src/aster-wick-form.ts`）：
+  - `WickConfig` 新增 `minAsterDepth50BpsUsd`（默认 `1200`）、`maxAsterSpreadBps`（默认 `35`）、`minAsterTrades24h`（默认 `300`），并将默认 `minAsterVol24hUsd` 与前端「均衡扩容」预设同步升至 `200000`。
+  - `scanner.ts` 的 `computeDepthMetrics` 增算 `spreadBps`，24h 成交笔数过滤受白名单豁免，深度/点差硬过滤连白名单一并拦截；深度探测后按 Aster 侧 24h 成交额/50bps 深度/点差对 A/B 档向下封顶降档，并改写 `score` 避免最薄僵尸盘口排在最前。
+  - `quoter.ts` 的 `reconcileAll` 在读取实时 Aster WS BBO 时执行两档点差保护（超 `max(maxAsterSpreadBps * 1.5, 50)` bps 急撤，超 `maxAsterSpreadBps` 暂停新挂），并将单笔挂单名义额按 `entry.asterDepth50BpsUsd * 0.4` 封顶。
+- **平仓口径、资金费成本收益比与分级超时**（`src/aster-wick/unwinder.ts`、`engine.ts`）：
+  - 导出 `computeMakerUnwindPrice`，统一实盘与影子 Maker 平仓定价护栏（绝不突破 `allowedMakerSpreadBps`，保持 Post-Only，宽点差且滞后 Binance 超 25 bps 时向公允价靠拢，积极模式仅在有档距时前移 1 tick 而不盲追上限）。
+  - 资金费窗口内仅当 `makerExitSpreadBps <= max(targetExitSpreadBps, fundingCostBps * 0.8)` 触发被动 Maker 避险；仅当 `iocBookHealthy` 且 `fundingCostBps > iocExtraCostBps * 1.2`（`bilateral_ioc` 或距结算 `<= 60s`）才升级 IOC。
+  - 超时按三阶段收敛：`hardTimeout` 触发时将宽限期起点锚定为实际开始挂主动 Maker 的 `at`，避免重启后直接跳过宽限期；宽限期满后若盘口健康且 Taker 价差在 `maxTimeoutIocSpreadBps` 内才升级 IOC，否则发一次 `fault` 告警进入 `max(makerUnwindTimeoutSec * 3, 300)` 秒扩展积极 Maker 窗口，期满后实盘撤单转 `attention`，影子按 `vacuum_timeout_close` 收口；人工 `forceUnwind` 始终绕过盘口守卫。
+  - 影子模式 `maker_first` 落地真实虚拟 `GTX` 平仓单（经 `engine.ts` 接入 `asterFeed` `@aggTrade` / `@bookTicker` 与 REST 深度兜底），`cancelMakerOrder` 在影子模式下本地串行撤单不触碰实盘接口，且余量 `< $15` 自动收口时将部分成交虚拟平仓单标为 `canceled` 以满足 `checkAndFinalizeClosed` 与 `order-detail` 零缺口校验。
+- **影子按量撮合与对账一致**（`src/aster-wick/quoter.ts`、`hedger.ts`）：
+  - `@aggTrade`、`@bookTicker` 与 `pollShadowAndBasis` 统一传入真实对手可用量，按 `commonQtyStep` 向下取整部分成交并过滤 `< minQty` / `< max(minNotional, $5)` 灰尘成交；修复 `mergeOrderMonotonic` 防影子同毫秒回调重开终态，撤单合并 DB 最新快照，并将影子对冲 `remoteId` 绑定为 `shadow-${clientOrderId}`。
+- **测试覆盖**：
+  - `test/aster-wick-feeds.test.ts` 新增 4 组综合用例（覆盖选币流动性硬底线/降档/评分/Quoter 宽点差急撤与深度封顶、BABYUSDT 6.2 bps vs +211 bps 拒扫与高资金费升级、分口径回归/`computeMakerUnwindPrice`/三级超时真空保护/人工强平绕过/影子 Maker 完整生命周期与 `order-detail` 对账、影子按量撮合/灰尘过滤/同毫秒撤单终态保真与双腿对账）。
+  - 同步更新 5 处既有测试夹具；`pnpm check`、`pnpm build:web` 及 `test/aster-wick*.test.ts`（`aster-wick.test.ts` 66/66、`aster-wick-feeds.test.ts` 17/17、`aster-wick-orders.test.ts` + `aster-wick-recording.test.ts` 20/20）全部通过。
+

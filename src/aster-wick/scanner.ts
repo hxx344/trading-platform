@@ -65,6 +65,7 @@ interface BinanceContractMeta {
 
 interface BookMetrics {
   mid: string;
+  spreadBps: number;
   bidDepth50Usd: number;
   askDepth50Usd: number;
   minDepth50Usd: number;
@@ -124,6 +125,7 @@ export function computeDepthMetrics(bids: readonly [string, string][], asks: rea
 
   return {
     mid,
+    spreadBps: Number((((bestAsk - bestBid) / midNum) * 10_000).toFixed(2)),
     bidDepth50Usd: Math.round(bidDepth50Usd),
     askDepth50Usd: Math.round(askDepth50Usd),
     minDepth50Usd: Math.round(Math.min(bidDepth50Usd, askDepth50Usd)),
@@ -277,6 +279,7 @@ export class UniverseScanner {
       binMeta: BinanceContractMeta;
       asterVol24hUsd: number;
       binanceVol24hUsd: number;
+      asterTrades24h: number;
       asterFundingRatePct: number;
       binanceFundingRatePct: number;
       nextFundingTime: number;
@@ -344,6 +347,7 @@ export class UniverseScanner {
       }
       const asterVol = Number(astTk.quoteVolume);
       const binVol = binTk.quoteVolume;
+      const asterTrades24h = Number.isFinite(astTk.count) && astTk.count >= 0 ? Math.trunc(astTk.count) : 0;
       if (!allowSet.has(symbol)) {
         if (!Number.isFinite(asterVol) || asterVol < config.minAsterVol24hUsd) {
           excluded.push({ symbol, reason: `Aster 24h 成交额不足（${Math.round(asterVol / 1e4)} 万美元）`, category: 'volume' });
@@ -351,6 +355,10 @@ export class UniverseScanner {
         }
         if (!Number.isFinite(binVol) || binVol < config.minBinanceVol24hUsd) {
           excluded.push({ symbol, reason: `Binance 24h 成交额不足（${Math.round(binVol / 1e4)} 万美元）`, category: 'volume' });
+          continue;
+        }
+        if (config.minAsterTrades24h > 0 && asterTrades24h < config.minAsterTrades24h) {
+          excluded.push({ symbol, reason: `Aster 24h 成交笔数不足（${asterTrades24h} < ${config.minAsterTrades24h}）`, category: 'volume' });
           continue;
         }
       }
@@ -393,6 +401,7 @@ export class UniverseScanner {
         binMeta: bin,
         asterVol24hUsd: asterVol,
         binanceVol24hUsd: binVol,
+        asterTrades24h,
         asterFundingRatePct: Number.isFinite(asterFundingRatePct) ? asterFundingRatePct : 0,
         binanceFundingRatePct: Number.isFinite(binanceFundingRatePct) ? binanceFundingRatePct : 0,
         nextFundingTime: nextFundingTime === Number.MAX_SAFE_INTEGER ? 0 : nextFundingTime,
@@ -462,6 +471,24 @@ export class UniverseScanner {
         continue;
       }
 
+      // Structural Aster exit-liquidity floors (apply even to allowlist so empty/vacuum books are never quoted)
+      if (astMetrics.minDepth50Usd < config.minAsterDepth50BpsUsd) {
+        excluded.push({
+          symbol: cand.symbol,
+          reason: `Aster 50bps 深度不足（$${astMetrics.minDepth50Usd.toLocaleString()} < $${config.minAsterDepth50BpsUsd.toLocaleString()}）`,
+          category: 'depth',
+        });
+        continue;
+      }
+      if (astMetrics.spreadBps > config.maxAsterSpreadBps) {
+        excluded.push({
+          symbol: cand.symbol,
+          reason: `Aster 盘口点差过宽（${astMetrics.spreadBps} bps > ${config.maxAsterSpreadBps} bps）`,
+          category: 'depth',
+        });
+        continue;
+      }
+
       // Classify A / B / C tier (Tier C disabled when tierC.notionalUsd === 0)
       let tier: WickTier | null = null;
       let slipBps = binMetrics.slip5kBps;
@@ -486,6 +513,43 @@ export class UniverseScanner {
         continue;
       }
 
+      // Cap tier downward by Aster liquidity so thin Aster books never get oversized Tier A/B quotes
+      if (tier === 'A') {
+        const minAstAUsd = Math.max(config.minAsterDepth50BpsUsd, config.tierA.notionalUsd * 3);
+        const minAstAVol = Math.max(config.minAsterVol24hUsd, 500_000);
+        const maxAstASpread = Math.min(config.maxAsterSpreadBps, 20);
+        if (
+          cand.asterVol24hUsd < minAstAVol
+          || astMetrics.minDepth50Usd < minAstAUsd
+          || astMetrics.spreadBps > maxAstASpread
+        ) {
+          tier = 'B';
+          slipBps = binMetrics.slip2kBps;
+        }
+      }
+      if (tier === 'B') {
+        const minAstBUsd = Math.max(config.minAsterDepth50BpsUsd, config.tierB.notionalUsd * 3);
+        const minAstBVol = Math.max(config.minAsterVol24hUsd, 200_000);
+        const maxAstBSpread = Math.min(config.maxAsterSpreadBps, 30);
+        if (
+          cand.asterVol24hUsd < minAstBVol
+          || astMetrics.minDepth50Usd < minAstBUsd
+          || astMetrics.spreadBps > maxAstBSpread
+        ) {
+          if (tierCEnabled) {
+            tier = 'C';
+            slipBps = binMetrics.slip500Bps;
+          } else {
+            excluded.push({
+              symbol: cand.symbol,
+              reason: `Aster 流动性未达 B 档要求且 C 档已禁用（24h $${Math.round(cand.asterVol24hUsd / 1e4)}万，深度 $${astMetrics.minDepth50Usd.toLocaleString()}，点差 ${astMetrics.spreadBps} bps）`,
+              category: 'depth',
+            });
+            continue;
+          }
+        }
+      }
+
       const liveBasisBps = Number(diffBps(astMetrics.mid, binMetrics.mid).toFixed(2));
       const basisPaused = Math.abs(liveBasisBps) > config.maxLiveBasisBps;
       const maxAbsFunding = Math.max(Math.abs(cand.asterFundingRatePct), Math.abs(cand.binanceFundingRatePct));
@@ -494,10 +558,11 @@ export class UniverseScanner {
         && msToFunding <= config.fundingFreezeMin * 60_000
         || maxAbsFunding > config.maxAbsFundingRatePct * 1.5;
 
-      // Higher Binance/Aster depth ratio = easier for Aster to wick while Binance absorbs hedge cleanly
-      const depthRatio = binMetrics.minDepth50Usd / Math.max(astMetrics.minDepth50Usd, 1_000);
+      // Higher Binance/Aster depth ratio = easier for Aster to wick, tempered by Aster depth health & spread so dead books don't rank first
+      const depthRatio = binMetrics.minDepth50Usd / Math.max(astMetrics.minDepth50Usd, 2_000);
+      const asterHealth = Math.min(1, astMetrics.minDepth50Usd / 5_000) / (1 + astMetrics.spreadBps / 25);
       const tierBonus = tier === 'A' ? 1.5 : tier === 'B' ? 1.0 : 0.7;
-      const score = Number((tierBonus * Math.min(depthRatio, 30) * Math.log10(Math.max(cand.asterVol24hUsd, 10_000))).toFixed(2));
+      const score = Number((tierBonus * Math.min(depthRatio, 15) * asterHealth * Math.log10(Math.max(cand.asterVol24hUsd, 10_000))).toFixed(2));
       const prevEma = prevEmaBasis.get(cand.symbol);
       const clampedEma = prevEma !== undefined ? prevEma : Math.max(-25, Math.min(25, liveBasisBps));
 
@@ -510,6 +575,8 @@ export class UniverseScanner {
         binanceVol24hUsd: Math.round(cand.binanceVol24hUsd),
         asterDepth50BpsUsd: astMetrics.minDepth50Usd,
         binanceDepth50BpsUsd: binMetrics.minDepth50Usd,
+        asterSpreadBps: astMetrics.spreadBps,
+        asterTrades24h: cand.asterTrades24h,
         binanceSlipBps: slipBps,
         asterMid: astMetrics.mid,
         binanceMid: binMetrics.mid,

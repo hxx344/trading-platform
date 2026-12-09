@@ -310,7 +310,7 @@ export function applyBalancedL1Preset(draft: WickConfigDraft): WickConfigDraft {
   return {
     ...draft,
     maxSymbols: '60',
-    minAsterVol24hUsd: '50000',
+    minAsterVol24hUsd: '200000',
     minBinanceVol24hUsd: '3000000',
     tierAMinDepth50BpsUsd: '35000',
     tierAMaxSlip5kBps: '10',

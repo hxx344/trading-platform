@@ -860,11 +860,22 @@ test('WickEngine live mode never creates recording DB; shadow mode auto-records 
     assert.equal(activePos[0]!.status, 'hedged');
     const posId = activePos[0]!.id;
 
-    // Now price reverted on Aster (depthRef is 0.1999/0.2001 vs binance 0.1999/0.2001 -> ~10bps <= exitTargetBps/captureRatio)
+    // Now price reverted on Aster (0.1999/0.2001 vs binance 0.1999/0.2001 -> maker_first places resting GTX unwind order)
     nowMs += 3_000;
     sendBn('BTCUSDT', '95000', '95001');
     sendBn('ALGOUSDT', '0.1999', '0.2001');
+    sendAstBook('ALGOUSDT', '0.1999', '0.2001');
     await (engine as unknown as { stepOnce(sig: AbortSignal): Promise<void> }).stepOnce(new AbortController().signal);
+    assert.equal(engine.store.getPosition(posId)?.status, 'unwinding');
+
+    // Crossing Aster aggTrade fills the resting shadow maker unwind order and closes the position
+    nowMs += 1_000;
+    sendBn('BTCUSDT', '95000', '95001');
+    sendBn('ALGOUSDT', '0.1999', '0.2001');
+    sendAstTrade('ALGOUSDT', '0.2001', '25000', false, 778);
+    for (let i = 0; i < 20 && engine.store.getPosition(posId)?.status !== 'closed'; i++) {
+      await new Promise(r => setTimeout(r, 15));
+    }
 
     // Verify shadow position closed AND order-detail reconciliation on BOTH Aster & Binance legs!
     const closedPos = engine.store.getPosition(posId);

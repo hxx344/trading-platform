@@ -4,32 +4,63 @@
     {
       "name": "monitor-preview",
       "runtimeExecutable": "node",
-      "runtimeArgs": ["scripts/dev-monitor.ts", "--port", "4731"],
+      "runtimeArgs": [
+        "scripts/dev-monitor.ts",
+        "--port",
+        "4731"
+      ],
       "port": 4731
     },
     {
       "name": "var-screener-preview",
       "runtimeExecutable": "node",
-      "runtimeArgs": ["scripts/dev-var-screener.ts", "--port", "4735"],
+      "runtimeArgs": [
+        "scripts/dev-var-screener.ts",
+        "--port",
+        "4735"
+      ],
       "port": 4735
     },
     {
       "name": "varlighter-preview",
       "runtimeExecutable": "node",
-      "runtimeArgs": ["scripts/dev-varlighter.ts", "--port", "4746"],
+      "runtimeArgs": [
+        "scripts/dev-varlighter.ts",
+        "--port",
+        "4746"
+      ],
       "port": 4746
     },
     {
       "name": "options-ai-preview",
       "runtimeExecutable": "node",
-      "runtimeArgs": ["scripts/dev-options-ai.ts", "--port", "4743"],
+      "runtimeArgs": [
+        "scripts/dev-options-ai.ts",
+        "--port",
+        "4743"
+      ],
       "port": 4743
     },
     {
       "name": "aster-wick-setup-preview",
       "runtimeExecutable": "node",
-      "runtimeArgs": ["scripts/dev-aster-wick.ts", "--port", "4740", "--setup"],
+      "runtimeArgs": [
+        "scripts/dev-aster-wick.ts",
+        "--port",
+        "4740",
+        "--setup"
+      ],
       "port": 4740
+    },
+    {
+      "name": "settings-preview",
+      "runtimeExecutable": "node",
+      "runtimeArgs": [
+        "scripts/dev-settings.ts",
+        "--port",
+        "4736"
+      ],
+      "port": 4736
     }
   ]
 }

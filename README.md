@@ -1,15 +1,12 @@
 # trading-platform
 
-统一交易平台。第一个模块是 ASTER 配对的两项核心功能：
+统一交易平台。第一个模块 ASTER 配对（保证金平衡划转、ADL 应急处理，以及后来的双边错价拆单）已在 v0.244.0 下线：`config.json` 的 `pairs` 与 `secrets.json` 里配对的三个账户保留并被忽略，库里的配对与拆单记录保留不读，回退方法见 [docs/pair-removal.md](docs/pair-removal.md)。原来的说明留档在 [docs/archive/aster-pairs.md](docs/archive/aster-pairs.md) 与 [docs/archive/aster-unwind.md](docs/archive/aster-unwind.md)。
 
-- 保证金平衡划转：同一主账户下两个子账户之间按可用余额差额划转 USD1。
-- ADL 应急处理：发现自动减仓后，两账户合计多空偏差超过较大一侧的 0.5% 时，对多出的一侧分批下只减仓市价单，直到两边相等；偏差在 0.5% 内不减仓。
-
-第二个模块“原油双腿”（Binance/Bybit 的 BZUSDT、CLUSDT，同所或跨所两腿）自 v0.8.0 起可用（2026-11-13、11-14 已在真实账户上开仓、平仓各两笔，见 [docs/live-results.md](docs/live-results.md)），方案与进度见 [docs/oil.md](docs/oil.md)；`config.json` 里没有 `oil` 时服务仍只服务 ASTER，行为与之前相同。
+第二个模块“原油双腿”（Binance/Bybit 的 BZUSDT、CLUSDT，同所或跨所两腿）自 v0.8.0 起可用（2026-11-13、11-14 已在真实账户上开仓、平仓各两笔，见 [docs/live-results.md](docs/live-results.md)），方案与进度见 [docs/oil.md](docs/oil.md)；只在 `config.json` 有 `oil` 时启用。
 
 第三个模块“期权 Greeks”（Bybit BTC 期权铁鹰 / 卖出宽跨：手动开平仓、周五定时开仓、收益页、组合询价）自 v0.11.0 起可用，方案与进度见 [docs/options.md](docs/options.md)；只在 `config.json` 有 `options` 时启用，启用在设置页「从工作台导入」里完成（见下文部署一节）。
 
-第四个模块“行情监控”（工作台 Monitor 分批接入，方案与进度见 [docs/monitor.md](docs/monitor.md)）第一批是 Anthropic 价差：Binance、Hyperliquid（xyz:ANT、io:ANTH）、Lighter RH 的报价与 15 分钟 K 线，按每股口径算溢价，只读公开行情，不需要密钥。在设置页「从工作台导入」里勾选「启用行情监控」即可启用（命令行 `sudo bash install.sh --import-workbench --monitor`，见下文部署一节），写入的是 `"monitor": { "anthropic": {} }`；也可以手写这一段（可加 `"shares": { "outstanding": 13.116, "diluted": 17.68 }`，十亿股，不写用这两个默认值，须满足 1 ≤ 流通 ≤ 完全稀释 ≤ 100）；只配 `monitor` 时 `pairs` 可以省略。第二批起加了原油价差（Binance BZUSDT / CLUSDT 标记价与 15 分钟 K 线，布伦特 − WTI，USDT / 桶），配置写 `"oil": {}`，导入时随「启用行情监控」一起写入，已启用的配置会补上缺的市场。没有 `monitor` 时不采集、不显示页面，行为与之前相同。启用后服务器会定时访问 Binance、Hyperliquid、Lighter RH 的公开行情接口（`deploy/config.example.json` 带了这一项，安装脚本生成的配置不带）；服务器所在地区被某家交易所限制时，那一家读不到，页面显示为快照或暂无数据，其余功能不受影响。
+第四个模块“行情监控”（工作台 Monitor 分批接入，方案与进度见 [docs/monitor.md](docs/monitor.md)）第一批是 Anthropic 价差：Binance、Hyperliquid（xyz:ANT、io:ANTH）、Lighter RH 的报价与 15 分钟 K 线，按每股口径算溢价，只读公开行情，不需要密钥。在设置页「从工作台导入」里勾选「启用行情监控」即可启用（命令行 `sudo bash install.sh --import-workbench --monitor`，见下文部署一节），写入的是 `"monitor": { "anthropic": {} }`；也可以手写这一段（可加 `"shares": { "outstanding": 13.116, "diluted": 17.68 }`，十亿股，不写用这两个默认值，须满足 1 ≤ 流通 ≤ 完全稀释 ≤ 100）。第二批起加了原油价差（Binance BZUSDT / CLUSDT 标记价与 15 分钟 K 线，布伦特 − WTI，USDT / 桶），配置写 `"oil": {}`，导入时随「启用行情监控」一起写入，已启用的配置会补上缺的市场。没有 `monitor` 时不采集、不显示页面，行为与之前相同。启用后服务器会定时访问 Binance、Hyperliquid、Lighter RH 的公开行情接口（`deploy/config.example.json` 带了这一项，安装脚本生成的配置不带）；服务器所在地区被某家交易所限制时，那一家读不到，页面显示为快照或暂无数据，其余功能不受影响。
 
 在「行情监控 → 合约价差」可以收藏或屏蔽组合、设置持续净价差提醒，并从机会表或展开详情带入「原生跨所套利」。旧工作台的提醒规则从设置页导入，自选等浏览器偏好从合约价差页的「监控工具与设置」迁移。见[合约价差导入说明](docs/module-import.md#合约价差规则与筛选)。
 
@@ -44,48 +41,45 @@ pnpm test        # 全部离线测试，不连任何交易所
 curl -fsSLO https://github.com/hxx344/trading-platform/releases/latest/download/install.sh && sudo bash install.sh
 ```
 
-- **首次执行即启动服务**（配置里还没有配对），然后在页面上导入：打开本机页面（见下），在「设置」页的「从工作台导入配对」里点「读取工作台」，页面列出工作台每个配对能否导入及原因；勾选后点「导入所选并重启服务」，约半分钟后新配对以停用状态出现在列表里。导入由安装脚本装好的 root 导入助手（`trading-platform-import.path` / `.service`）完成：只读工作台数据，写好 `config.json`、`secrets.json`，以服务账户校验后重启服务，启动失败时恢复导入前的配置。之后每个配对：在工作台删除该配对 → 页面点「启用」。
-- 命令行方式仍可用：`sudo bash install.sh --import-workbench`（从工作台导入已开启保证金平衡的配对、三个账户的凭据、ADL 设置和飞书机器人，写好 `config.json`、`secrets.json` 并启动。只读工作台数据，不改动工作台。导入的配对登记为停用；在工作台删除该配对后，到本项目页面点「启用」。只导入部分配对时加 `--pairs id1,id2`；工作台数据目录不在 `/var/lib/project-aggregation` 时加 `--workbench-data <目录>`。已有配置时只追加新配对，重复执行不改动。
-- 原油执行账户（Binance/Bybit，见 [docs/oil.md](docs/oil.md)）：页面「从工作台导入」的预览同时列出工作台的原油执行账户（交易所、账户模式、打码账户、能否导入及原因），勾选「导入原油执行账户」后随导入一起写入；命令行为 `sudo bash install.sh --import-workbench --oil`（只导入原油账户；同时导入配对再加 `--pairs`）。工作台里有实盘启用的原油自动规则、执行中或待核对的原油规则，或该交易所还有未结束的执行任务时，拒绝导入该交易所账户，须先在工作台停用规则并让任务完成或停止；已配置的交易所不覆盖。原油与海力士下单不设名义金额上限（v0.50.0 起），导入不写 `oil.notionalLimits`，已有的这一项不再生效。导入后页面出现「原油」标签。
+- **首次执行即启动服务**（空配置，还没有任何模块），然后在页面上导入：打开本机页面（见下），在「设置」页的「从工作台导入」里点「读取工作台」，页面列出原油执行账户、期权账户、行情监控与资产账本能否导入及原因；勾选后点「导入所选并重启服务」。导入由安装脚本装好的 root 导入助手（`trading-platform-import.path` / `.service`）完成：只读工作台数据，写好 `config.json`、`secrets.json`，以服务账户校验后重启服务，启动失败时恢复导入前的配置。
+- 命令行方式仍可用：`sudo bash install.sh --import-workbench` 加下面至少一个模块选项（`--oil`、`--options`、`--monitor`、`--asset` 等）。只读工作台数据，不改动工作台；工作台数据目录不在 `/var/lib/project-aggregation` 时加 `--workbench-data <目录>`。ASTER 配对已下线，不再导入，`--pairs` 也已去掉。飞书告警机器人不再随导入带过来，需要时在 `secrets.json` 手写 `feishu`（格式见 `secrets.example.json`）。
+- 原油执行账户（Binance/Bybit，见 [docs/oil.md](docs/oil.md)）：页面「从工作台导入」的预览同时列出工作台的原油执行账户（交易所、账户模式、打码账户、能否导入及原因），勾选「导入原油执行账户」后随导入一起写入；命令行为 `sudo bash install.sh --import-workbench --oil`。工作台里有实盘启用的原油自动规则、执行中或待核对的原油规则，或该交易所还有未结束的执行任务时，拒绝导入该交易所账户，须先在工作台停用规则并让任务完成或停止；已配置的交易所不覆盖。原油与海力士下单不设名义金额上限（v0.50.0 起），导入不写 `oil.notionalLimits`，已有的这一项不再生效。导入后页面出现「原油」标签。
 - 行情监控与资产账本（见 [docs/module-import.md](docs/module-import.md)）：
   - 页面「从工作台导入」的预览同时列出行情监控（本项目是否已启用、股数取默认值）与资产账本（工作台 `<工作台数据目录>/modules/asset/ledger.sqlite` 里每个用户的资产与快照条数、能否导入及原因，以及本项目上次导入），勾选「启用行情监控」「导入资产账本」（多个用户时选一个）后随导入一起写入，只勾这两项也可以。
-  - 命令行为 `sudo bash install.sh --import-workbench --monitor --asset [--asset-owner <用户>]`（两项可分开用，也可与 `--oil`、`--options`、`--pairs` 同用；账本有多个用户时须加 `--asset-owner`）。
+  - 命令行为 `sudo bash install.sh --import-workbench --monitor --asset [--asset-owner <用户>]`（两项可分开用，也可与 `--oil`、`--options` 同用；账本有多个用户时须加 `--asset-owner`）。
   - 行情监控写入默认股数（流通 13.116、完全稀释 17.68 十亿股；工作台的股数设置只存在浏览器里，带不过来），已启用时保留现有设置。
   - 资产账本先写入数据目录的 `asset.sqlite`（以服务账户身份写入，600），再写配置并重启；账本写入失败时什么都不改；配置检查或启动失败时恢复导入前的配置，已写入的账本保留，重新勾选导入即可。
   - 已启用 `asset` 时再导入只整体替换账本、不重启服务，页面下次读取就是新数据。
   - 账本行不带凭据、钱包地址与密钥尾号；工作台保存的交易所连接（v0.19.0 起）由以工作台库属主身份运行的子进程用工作台资产模块 `config.json` 的 `credentialKey` 解开，经管道直接交给写入子进程，用本服务的密钥（数据目录 `asset-credential.key`）重新加密，与账本在同一事务写入；预览与结果只列连接名，工作台密钥缺失或解不开时只导入账本并写明原因（规则见 [docs/asset.md](docs/asset.md) A-3/A-4）。重新导入会整体替换账本与已保存的连接，页面上做过的修改一并被覆盖。
   - 备选：手写 `config.json` 的 `monitor` / `asset` 段后执行 `sudo bash install.sh`，账本用 `sudo -u trading-platform node /opt/trading-platform/current/src/asset/import.ts --from <工作台数据目录>/modules/asset/ledger.sqlite --owner <工作台用户名> --data-dir /var/lib/trading-platform` 单独导入（`trading-platform` 账户须能读到工作台的库）。
-- 期权账户（工作台期权模块 Greeks 的 Bybit 密钥与风险上限，见 [docs/options.md](docs/options.md)）：页面「从工作台导入」的预览同时列出工作台期权账户（打码 UID、能否导入及原因），勾选「导入期权账户」后随导入一起写入；命令行为 `sudo bash install.sh --import-workbench --options`（可与 `--oil`、`--pairs` 同用）。工作台开着自动开仓（`AUTO_OPEN`）、不是实盘主网、还有未结束的订单 / 执行任务 / RFQ，或还在跟踪一组策略时拒绝导入；导入时用密钥读一次 Bybit 账户 UID 并检查权限、绑定 IP 与统一账户。已配置 `options` 时不覆盖。导入后页面出现「期权」标签，导入写入的配置里定时开仓为关闭（要用时在期权页打开；数据目录里留有以前的 `options.sqlite`、且当时在页面打开过定时开仓时，沿用页面上的开关，导入后先在期权页确认），工作台期权模块此后不能再用这个账户下期权单。
-- 首次执行放好程序（`/opt/trading-platform`）、系统账号 `trading-platform`、数据目录 `/var/lib/trading-platform`、导入交接目录 `/var/lib/trading-platform-import`、示例配置和不含配对的空配置，并启动 systemd 服务 `trading-platform`。也可以按 `/etc/trading-platform/config.example.json` 与 `secrets.example.json` 手写配置后再执行一次。
-- 每次执行都是增量升级。v0.64.0 起，`trading-platform.service` 运行交易、划转、ADL 和行情采集，`trading-platform-control.service` 提供浏览器入口和在线更新。首次从单进程升级会有一次有序重启。此后只更新页面资源时刷新即可载入新版，控制面代码升级或单独执行 `sudo systemctl restart trading-platform-control` 时，浏览器可能短暂断开，后台交易继续运行。执行器代码、单元或生效配置变化时，安装器会有序重启执行器并验证启动。配置校验或启动失败的处理见 [docs/update.md](docs/update.md)。
+- 期权账户（工作台期权模块 Greeks 的 Bybit 密钥与风险上限，见 [docs/options.md](docs/options.md)）：页面「从工作台导入」的预览同时列出工作台期权账户（打码 UID、能否导入及原因），勾选「导入期权账户」后随导入一起写入；命令行为 `sudo bash install.sh --import-workbench --options`（可与 `--oil` 同用）。工作台开着自动开仓（`AUTO_OPEN`）、不是实盘主网、还有未结束的订单 / 执行任务 / RFQ，或还在跟踪一组策略时拒绝导入；导入时用密钥读一次 Bybit 账户 UID 并检查权限、绑定 IP 与统一账户。已配置 `options` 时不覆盖。导入后页面出现「期权」标签，导入写入的配置里定时开仓为关闭（要用时在期权页打开；数据目录里留有以前的 `options.sqlite`、且当时在页面打开过定时开仓时，沿用页面上的开关，导入后先在期权页确认），工作台期权模块此后不能再用这个账户下期权单。
+- 首次执行放好程序（`/opt/trading-platform`）、系统账号 `trading-platform`、数据目录 `/var/lib/trading-platform`、导入交接目录 `/var/lib/trading-platform-import`、示例配置和空配置，并启动 systemd 服务 `trading-platform`。也可以按 `/etc/trading-platform/config.example.json` 与 `secrets.example.json` 手写配置后再执行一次。
+- 每次执行都是增量升级。v0.64.0 起，`trading-platform.service` 运行交易和行情采集（v0.244.0 之前还有 ASTER 配对的划转与 ADL），`trading-platform-control.service` 提供浏览器入口和在线更新。首次从单进程升级会有一次有序重启。此后只更新页面资源时刷新即可载入新版，控制面代码升级或单独执行 `sudo systemctl restart trading-platform-control` 时，浏览器可能短暂断开，后台交易继续运行。执行器代码、单元或生效配置变化时，安装器会有序重启执行器并验证启动。配置校验或启动失败的处理见 [docs/update.md](docs/update.md)。
 - v0.67.0 起，`trading-platform-market.service` 单独运行公开盘口订阅、期权链和行情历史读取。它使用独立账户和本机套接字。单独重启或升级行情服务时，执行器继续订阅账户推送、核对原委托和处理已成交风险。需要盘口的新委托在发送前检查交易所时间、原始接收时间和行情连接代次。恢复后使用新连接取得的新鲜盘口。历史数据仍使用原 SQLite 文件，日志可用 `journalctl -u trading-platform-market` 查看。
-- 修改启动配置后，再运行一次安装命令使它生效。配对的 `transfer` 与 `adl` 以页面设置为准。回退到 v0.7.0 之前的版本会用 `config.json` 中的 `transfer` 覆盖页面改过的参数，见下文回退表。
+- 修改启动配置后，再运行一次安装命令使它生效。
 - 页面在线更新（v0.51.0 起）：侧栏「系统」组的「系统更新」查看最新正式版，确认后由服务器上的 root 助手执行 `install.sh --version <新版本>`，按组件激活并显示结果。从 v0.50.0 及更早版本升级时要先在服务器上手工执行一次上面的一键部署命令。指定旧版本回退使用命令行。
 - 指定或回退版本：`sudo bash install.sh --version v0.1.0`。服务器访问不了 GitHub 时，在别处下载 Release 的三个文件放进同一目录，然后执行 `sudo bash install.sh --package <目录>`。回退前先看下文《回退到旧版本》。
 - 打开页面：
   - **Tailscale（推荐）**：在 `/etc/trading-platform/config.json` 加一行 `"host": "<服务器的 Tailscale IP>"`（`tailscale ip -4` 查看，只能填本机的具体 IP，不能填 `0.0.0.0`），再执行一次 `sudo bash install.sh`，之后直接打开 `http://<Tailscale IP>:4720/`。该地址绑不上时（开机 Tailscale 还没连上、节点已登出）服务照常运行，持续重试，间隔最长 30 秒；配置检查会提示地址不在本机网卡上。
   - **SSH 隧道**：服务总在 `127.0.0.1:4720` 监听，写不写 `host` 都能用。在自己电脑上执行 `ssh -N -L 4720:127.0.0.1:4720 <服务器>` 后打开 `http://127.0.0.1:4720/`。
   - **登录**：`sudo bash install.sh --set-password` 设置登录密码（输入两次、不回显，只保存 scrypt 摘要到 `/etc/trading-platform/login-password`；沿用当前已装版本，不联网升级；脚本化时加 `--password-stdin` 从标准输入读一行；更换密码同样执行，已登录的浏览器须重新登录，只读接口令牌全部吊销），之后页面输入密码即可。连续输错 5 次后锁定 30 秒，每再错一次锁定时间加倍，最长 15 分钟；一小时没有输错就重新计数。`sudo cat /var/lib/trading-platform/access-url` 里的登录链接始终可用（也会解除锁定）；删除 `login-password` 再执行一次安装脚本即取消密码。登录状态保留 30 天，服务重启（升级、页面导入）后不用重新登录。
-  - 页面固定有五页，按配置另有模块页：
-    - 「配对组」（配对开关、两侧余额与走势、持仓、ADL 处理、划转与 ADL 历史、结算依据）
-    - 「运行状态」（后台循环、数据库、请求权重、推送连接、飞书发件箱与定时摘要；开了副服务器巡检心跳时多一栏送达情况）
+  - 页面固定有这几页，按配置另有模块页：
+    - 「运行状态」（默认首页；后台循环、数据库、主进程共享 Aster 客户端的请求权重、飞书发件箱与定时摘要；开了副服务器巡检心跳时多一栏送达情况）
     - 「日志」（服务日志，与 `journalctl -u trading-platform` 相同，可只看告警与问题；数据目录 `logs.sqlite` 保留 14 天、最多 5 万行，删掉只丢页面上的日志）
-    - 「飞书告警」（按类别开关此前没有页面设置的飞书告警：服务故障、划转与 ADL、执行任务、海力士调平、期权、DEX、MEV 等；关闭后只写日志，重新开启不补发，见 [docs/feishu-alerts.md](docs/feishu-alerts.md)）
-    - 「设置」（每个配对的划转参数与 ADL 设置、从工作台导入）
+    - 「飞书告警」（按类别开关此前没有页面设置的飞书告警：服务故障、Aster 接针、执行任务、海力士调平、期权、DEX、MEV 等；关闭后只写日志，重新开启不补发，见 [docs/feishu-alerts.md](docs/feishu-alerts.md)）
+    - 「设置」（从工作台导入、模块开关、飞书定时摘要、只读令牌、登录会话、请求权重说明）
     - 配置了原油执行账户时还多一个「海力士」页（SK 海力士 ADR 与正股的溢价与盘口、持仓、下单预览与实盘确认、任务；同所两腿名义平衡：净敞口读数、可在页面修改的调平线 / 硬上限 / 最小差额、飞书告警与一键单腿调平，阈值存在数据目录的 `hynix.sqlite`；与原油共用执行账户和执行器，见 [docs/hynix.md](docs/hynix.md)）
     - 配置了原油执行账户时多一个「原油」页（价差与盘口、持仓、下单预览与实盘确认、任务与人工处理、自动开平仓，以及原油总盈亏：每分钟记录持仓浮盈亏、每 5 分钟同步资金费 / 平仓盈亏 / 手续费账单，存在数据目录的 `oil-pnl.sqlite`，这个文件打不开时只是不显示盈亏，其余照常）
     - 配置了 `options` 时多一个「期权」页（执行台、持仓、组合执行、收益、组合询价，见 [docs/options.md](docs/options.md)）
     - 配置了 `monitor` 时多一个「行情监控」页（Anthropic 价差：对比合约切换、当前溢价与两边每股价、溢价率 / 每股价差 / 每股价格走势、近期观察、换算说明；配置了原油时多一个「原油」标签：当前价差与两腿标记价、价差 / 价格对比走势、近期观察；原油与海力士的图表下方有交易所实时对比表，列出各交易所同所两腿的价差与资金费年化，只在页面打开时按需读取各交易所公开行情，结果 5 秒内共用；对比表下方是多空价差资金费：原油 Binance 4 小时、海力士 Hyperliquid 每小时的已结算资金费，后台每 5 分钟回补一次，存进 `monitor.sqlite`，按区间显示累计资金费与累计年化；点对比表某一家的年化可展开这一家两腿最近 60 天的实际结算（按需读取交易所公开历史，5 分钟内共用，不入库）；三个市场的价差走势图都有 7 日均线、20 日布林带与 Z-score，可按市场开关）。行情由服务后台采集（报价每 10 秒、K 线每 60 秒），K 线历史在数据目录的 `monitor.sqlite`（最多保留 400 天；删掉只丢历史，重启后从交易所回补最近约 50 天），这个文件打不开时只是不显示行情监控页，其余功能照常。
     - 配置了 `asset` 时多一个「资产」页（资产总览、历史记录、出金记录；交易所连接；可编辑手动资产、修改汇率、登记出金与资金流；页面打开时每 60 秒同步交易所余额、行情与汇率，服务端不定时同步）。
-  - 划转参数与 ADL 设置保存在数据库里，`config.json` 里的 `transfer` 与 `adl` 只在配对第一次登记时作为初始值，之后以页面为准（两边不一致时启动日志会列出页面当前值）；改短检查间隔使空闲请求权重超出「每分钟上限减 ADL 预留」时会被拒绝，并给出能用的最短间隔。
-  - 余额走势来自数据目录里的 `samples.sqlite`（每分钟一条，保留 30 天；删掉只丢走势图）。
 - 需要代理时写 `/etc/trading-platform/environment`，例如 `NODE_USE_ENV_PROXY=1` 与 `HTTPS_PROXY=…`。
 - 合约价差的质量依据可选用 CoinGecko 演示键 `COINGECKO_DEMO_API_KEY=…` 和币种映射 `PERPETUAL_COIN_IDS={"XXX":"coin-id"}`。两项也写在这个文件里，未设置时使用公开限额与自动匹配。修改后用当前版本的安装脚本执行 `sudo bash install.sh --version "$(cut -d' ' -f1 /opt/trading-platform/current/VERSION)"`，安装器会重新生成 `market.env`，仅重启行情服务。
 - 只校验配置、不启动（`node` 用 `systemctl cat trading-platform` 里 ExecStart 的那个）：`sudo -u trading-platform node /opt/trading-platform/current/src/service/main.ts --config /etc/trading-platform/config.json --check-config`。
 - 执行日志可在页面「日志」或 `journalctl -u trading-platform -f` 查看。页面监听和资源切换记录在 `journalctl -u trading-platform-control`。
 - 外部巡检（v0.46.0 起）：`GET /api/ready` 不用登录，服务就绪时返回 200 `{"ready":true}`，否则返回 503 `{"ready":false}`，不带其他内容。
-  - 就绪的条件：服务没在停止、持有写入租约，并且「运行状态」页列出的每个循环最近 3 分钟内都完成过一轮。这些循环是划转、ADL、持仓读取，以及历史清理（配了原油执行账户时换成两腿任务循环）。刚启动、还有循环没完成第一轮时是 503。原油规则、期权、行情监控、资产、飞书发件、用户推送等其他后台循环不参与判定。
-  - 它判断的是进程在运行、持有租约、这些循环没卡住，**发现不了交易所连不上**：划转、ADL、持仓读取单轮里的交易所报错都记在各自的状态与事件里，这一轮仍算完成，接口照样是 200；这类故障由服务自己的飞书告警和页面提示处理。例外是配了原油、有未结束的两腿任务且交易所持续超时的时候，两腿任务循环一轮可能超过 3 分钟，接口会暂时变成 503。
+  - 就绪的条件：服务没在停止、持有写入租约，并且「运行状态」页列出的每个循环最近 3 分钟内都完成过一轮。这个循环是历史清理（配了原油执行账户或原生跨所时换成两腿任务循环）。v0.244.0 起不再有划转、ADL、持仓读取三条循环。刚启动、还有循环没完成第一轮时是 503。原油规则、期权、行情监控、资产、飞书发件等其他后台循环不参与判定。
+  - 它判断的是进程在运行、持有租约、这些循环没卡住，**发现不了交易所连不上**：交易所报错记在各模块自己的状态与事件里，由服务自己的飞书告警和页面提示处理。例外是配了原油、有未结束的两腿任务且交易所持续超时的时候，两腿任务循环一轮可能超过 3 分钟，接口会暂时变成 503。
   - 只支持 GET（HEAD、OPTIONS 等方法照旧要登录，返回 401）。接口只在服务监听的地址上可达（`127.0.0.1` 与 `config.json` 的 `host`），Host 头检查照旧（须是本机回环地址或 `config.json` 的 `host`），不需要也不应该为它对公网开放端口。
   - 副服务器能直连本机（例如同在一个 Tailscale 网络）时，可以让副服务器的巡检直接探测 `http://<本机 Tailscale IP>:4720/api/ready`（`install-watch.sh --main <本机 Tailscale IP>:4720`）。连不到时用下一条的心跳。
 - EQN 快讯与异动行情（v0.72.0 起，见 [docs/news.md](docs/news.md)）：侧栏「快讯」页与行情监控「异动行情」页签，只读展示 eqn.news 的公开快讯。默认开启，服务器需能出站访问 `api.eqn.news:443`；不需要时在 `config.json` 写 `"news": false` 再执行一次 `sudo bash install.sh`。
@@ -93,9 +87,7 @@ curl -fsSLO https://github.com/hxx344/trading-platform/releases/latest/download/
   - 副服务器：`curl -fsSLO https://github.com/hxx344/trading-platform/releases/latest/download/install-watch.sh && sudo bash install-watch.sh --heartbeat-listen 0.0.0.0:8792 --webhook <飞书机器人地址> --name 统一交易平台`，安全组放行 TCP 8792、来源只填本机公网 IP。已部署过（含工作台版本的 main-watch）时不带参数执行即升级，配置保留。
   - 本机：执行副服务器脚本结束时打印的命令 `sudo bash install.sh --watch-url http://<副服务器 IP>:8792/heartbeat --watch-token <令牌>`。本机装过工作台推送端的，用 `sudo bash install.sh --watch-import` 直接沿用它的地址与令牌，并停用它（之后副服务器只收到本服务的就绪情况，工作台不再上报）。关闭用 `sudo bash install.sh --watch-off`。这几个开关沿用当前已装版本，不联网升级。
   - 核对：页面「运行状态」→「副服务器巡检心跳」；副服务器上 `sudo main-watch probe`。
-- 飞书定时运行摘要（照工作台的「ASTER 运行摘要」卡片）：默认每 60 分钟一张，服务首次启动约 2 分钟后发第一张；重启沿用下次发送时间，停机错过的周期只补发一张（启动约 2 分钟后，等持仓与余额读到再发），不逐期补发。发往 `secrets.json` 的 `feishuScheduled` 机器人（格式同 `feishu`：`{"webhook": "…", "secret": "…"}`；页面导入新配对时从工作台的 `FEISHU_SCHEDULED_WEBHOOK_URL` / `FEISHU_SCHEDULED_SIGN_SECRET` 带过来），没有时发往告警机器人 `feishu`。间隔在页面「设置」→「飞书定时运行摘要」修改（1–1440 分钟，0 关闭，保存后以页面为准、重启保留），那里也能「立即发送一张」；没在页面改过时用 `config.json` 的 `"summary": {"intervalMinutes": 30}`（改完执行一次 `sudo bash install.sh`）。换了机器人（例如补上 `feishuScheduled`）后，重启约 2 分钟会先发一张到新机器人。已配置且未关闭的原油、期权各在卡片里加一段（模块状态、最后成功读取时间、未结束与待人工核对任务数，过期或读取失败会写明）；只有原油或期权、没有配对时也照常发送，配对、原油、期权都没有时不发。
-
-配对接管与回退步骤见 [docs/plan.md](docs/plan.md) 第 4 节。
+- 飞书定时运行摘要（照工作台的「ASTER 运行摘要」卡片）：默认每 60 分钟一张，服务首次启动约 2 分钟后发第一张；重启沿用下次发送时间，停机错过的周期只补发一张（启动约 2 分钟后，等各模块读到状态再发），不逐期补发。发往 `secrets.json` 的 `feishuScheduled` 机器人（格式同 `feishu`：`{"webhook": "…", "secret": "…"}`，手写在 `secrets.json`），没有时发往告警机器人 `feishu`。间隔在页面「设置」→「飞书定时运行摘要」修改（1–1440 分钟，0 关闭，保存后以页面为准、重启保留），那里也能「立即发送一张」；没在页面改过时用 `config.json` 的 `"summary": {"intervalMinutes": 30}`（改完执行一次 `sudo bash install.sh`）。换了机器人（例如补上 `feishuScheduled`）后，重启约 2 分钟会先发一张到新机器人。已配置且未关闭的原油、期权各在卡片里加一段（模块状态、最后成功读取时间、未结束与待人工核对任务数，过期或读取失败会写明）；原油、期权都没有时不发。
 
 ## 回退到旧版本
 
@@ -105,6 +97,7 @@ curl -fsSLO https://github.com/hxx344/trading-platform/releases/latest/download/
 
 | 回退到早于 | 回退前要做的事 | 说明 | 详见 |
 | --- | --- | --- | --- |
+| v0.244.0 | 升级后保留的 `config.json` 的 `pairs` 与 `secrets.json` 里配对的三个账户不要删，就不用做什么。删过其中账户的：先把账户补回，或从 `config.json` 删掉 `pairs`。v0.244.0 起首次安装、还没有任何模块的空配置：先加 `"pairs": []` | 下线前的版本按 `pairs` 登记 ASTER 配对：缺少引用的账户时拒绝启动，没有任何模块时要求写 `pairs`。库里的配对（停用）、划转与 ADL 记录和 `aster-unwind.sqlite` 都还在，回退后配对仍为停用 | [docs/pair-removal.md](docs/pair-removal.md) 第 4 节 |
 | v0.209.0 | 开过以太坊主网 MEV 套利（本机托管、页面启用或 `--set-mev-remote` 远端节点）的：先在「MEV 套利」页停止实盘并等待在途交易结清；在主平台执行 `sudo bash install.sh --unset-mev`（页面启用过的同步在设置页签移除 `mev-wallet.json`），远端节点机执行 `sudo bash install-mev-worker.sh --uninstall`，然后回退 | `v0.208.0` 及更早版本按 Base 主网读 MEV 配置且不认 `mode: "remote"` / `controlToken`，主网 `mev.sqlite`（`chainId = 1`）也不兼容旧版 Base 引擎；关闭 MEV 时数据目录里的 `mev.sqlite` 旧版本不读，若回退后需重开 Base MEV 须先移走或归档该库 | [docs/mev.md](docs/mev.md) 1.4 |
 | v0.207.0 | 在「原生跨所套利」页配置过 Aster 或 Bitget 账户的：先停止所有含这两个场所的自动规则，在任务进度与交易所上核实并结清在途单和两腿持仓，再在页面移除对应账户，然后回退 | v0.206.0 及更早版本不认 `aster`、`bitget` 场所，库里留着该场所的账户或任务时旧版读到会报错；`aster-account.json`、`bitget-account.json` 旧版本不读，可留可删 | [docs/native-spread.md](docs/native-spread.md)《Aster 与 Bitget 场所》 |
 | v0.205.0 | 在「原生跨所套利」页配置过 Hyperliquid 账户的：先停止所有含 Hyperliquid 的自动规则，在任务进度与 Hyperliquid 上核实并结清在途单和两腿持仓，再在页面移除 Hyperliquid 账户，然后回退 | v0.204.0 及更早版本不认 `hyperliquid` 场所，库里留着该场所的账户或任务时旧版读到会报错；`hyperliquid-account.json` 旧版本不读，可留可删 | [docs/native-spread.md](docs/native-spread.md)《Hyperliquid 场所》 |

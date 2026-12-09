@@ -2,7 +2,7 @@
 
 用户决定（2026-12-09）：“不再需要配对功能了 额度可以释放”“整个下线”。本文是 R3 第一阶段（调研与定案）的交付物，写清行为、影响面、失败与回滚、待改文件清单和分步计划。**本文确认前不改代码。**
 
-- 状态：**已定案**（2026-12-09 用户确认第 7 节全部按推荐项执行：拆单一起下线、历史数据保留、`pairs` 与配对账户凭据保留并忽略、余额由用户在 Aster 自行归集、默认首页改为运行状态、删除划转探测与负载测量脚本）。编码会话 A（后端、部署、测试，以及为让类型检查、构建和 CI 通过而做的最小页面删除）在分支 `claude/pair-removal-code-8e08ae` 上完成，基于 `v0.243.1`（下线版本按 `v0.244.0` 登记，见 `src/service/rollback-rules.ts` 的 `PAIRS_RETIRED_IN`，发布时核对）；页面收尾、文档和浏览器验收由会话 B 接着做。
+- 状态：**已定案**（2026-12-09 用户确认第 7 节全部按推荐项执行：拆单一起下线、历史数据保留、`pairs` 与配对账户凭据保留并忽略、余额由用户在 Aster 自行归集、默认首页改为运行状态、删除划转探测与负载测量脚本）。编码会话 A（后端、部署、测试，以及为让类型检查、构建和 CI 通过而做的最小页面删除）在分支 `claude/pair-removal-code-8e08ae` 上完成，基于 `v0.243.1`（下线版本按 `v0.244.0` 登记，见 `src/service/rollback-rules.ts` 的 `PAIRS_RETIRED_IN`，发布时核对）；页面收尾、文档和浏览器验收由编码会话 B 在分支 `claude/pair-removal-ui-c248a9`（从会话 A 头部 `4f2638a9` 切出）完成，做法见第 8 节。
 - 等级：R3（ASTER 划转与 ADL 执行循环、`config.json` / `secrets.json` 的解析兼容、主库与拆单库、`install.sh` 与从工作台导入、只读令牌白名单与 MCP、部署激活与回退验收）。
 - 编码起点：Aster 接针工作线程改造已在 `v0.241.0` 发布，编码分支从它开始。（定案时的考虑：两边都要动 `src/service/main.ts`、`src/service/config.ts`（接针的配对互斥校验）、`src/live/aster-client.ts`（额度与车道）、`src/aster/trading.ts`，同时改必冲突。）
 - 回滚基线：下线前最后一个发布版本 `v0.243.1`（若下线发布前 main 上又有新版本，以发布时的上一版为准，并同步 README《回退到旧版本》表）。
@@ -69,9 +69,9 @@
 - **页面**：`web/src/App.tsx`、`route-parse.ts`、`route.ts`、`workspace-nav.ts`、`types.ts`、`labels.ts`、`api.ts`、`trade-request-client.ts`、`domain-trade-requests.ts`、`SettingsPage.tsx`（「请求权重」面板）、`ImportPanel.tsx`、`import-form.ts`、`module-switch-form.ts`、`read-token-form.ts`、`StatusPage.tsx`、`LogsPage.tsx`、`DependencyHistory.tsx`、`aster.css`（`pair-settings-form` 被只读令牌设置与设置页复用，要保留或改名）、`src/page.ts`（兜底页）。
 - **部署**：`deploy/install.sh`（`--pairs`、空配置）、`config.example.json`、`secrets.example.json`、`trading-platform.service` 与 `trading-platform-import.service` 的描述。
 - **CI 与安装测试**：
-  - `deploy/test-install.sh` 第 2 部分（导入配对与账户及失败恢复）改为以原油、期权账户为主体，保留“导入后配置检查失败恢复”“停止信号推迟恢复”的覆盖。
-  - 第 4 部分用 `c.pairs="invalid"`、第 5 部分用 `short-1`→`long-1` 制造无效配置，要换成别的无效字段。
-  - 第 7 部分对第 2 部分 `wb-gold` 的依赖要自己补齐前置。
+  - `deploy/test-install.sh` 第 2 部分改为从工作台导入原油执行账户（`--oil`，导入到保留着已下线配对 `pair-1` 的配置旁边），保留“导入后配置检查失败时恢复”“导入后收到停止信号时恢复”“一项恢复失败时保留私有原件”的覆盖，另加“不再接受 `--pairs`”“`--import-workbench` 须指定要导入的模块”。
+  - 第 1 部分的升级前置写一份下线前服务器的配置（`pair-1` 与它的三个账户、`budget.adlReserve: 200`），检查新程序接受并提示不再生效；第 5 部分检查升级后 `pairs` 原样保留。
+  - 第 4 部分的无效配置从 `c.pairs="invalid"` 改为 `c.budget={ limitPerMinute: 1 }`；第 7 部分不再依赖第 2 部分的 `wb-gold`，工作台文件由第 2、7 部分各自生成。
   - `deploy/test-platform-systemd.sh:309` 的 `"pairs":[]` 保留：新版本接受并忽略，旧版本（`v0.63.0` 等回退验收目标）需要它。
   - `scripts/ci-systemd.mjs` 场景表不用改；`.github/workflows/ci.yml` 的 8 组分部不变。
   - `scripts/test-durations.json` 删掉被删测试的条目。
@@ -168,3 +168,13 @@
 | D | 两个子账户里的余额 | 留在原处，由用户在 Aster 自行归集 | 无（本服务不新增划出资金的功能） |
 | E | 默认首页 | **运行状态**（`#/status`，总是存在） | 资产（模块关闭时不存在）、第一个启用的交易页 |
 | F | `probes/aster-transfer.ts`、`scripts/measure.ts` | **删除**（只测划转与 ADL） | 保留探测脚本留作参考 |
+
+## 8 编码会话 B 的实际做法（页面、文档、浏览器验收）
+
+- **页面**：会话 A 已删掉配对与拆单组件、导入面板配对项并把默认页改为 `#/status`。会话 B 核对导航、默认页、设置页、运行状态页、导入面板与飞书告警页，没有再找到残留的配对内容；补的改动是删掉只被已删持仓面板用的 `.aster-desk .stale-tag` 规则，以及设置页在 `/api/status` 没有 `budget` 时不再一直显示“读取中…”（整块不显示，同运行状态页）。页面现状见 [frontend.md](frontend.md)《ASTER 配对下线（v0.244.0）》。
+- **本地预览**：`scripts/dev-settings.ts` 去掉示例配置里的 `"pairs": []`，接上真实的飞书告警开关库与一份共享客户端额度，`.claude/launch.json` 加 `settings-preview`。
+- **浏览器验收**：1280 与 390 宽度检查侧栏、`#/`、`#/pair/xau` 回落、运行状态、设置、飞书告警，无 CSP 报错、无横向溢出（截图存于会话共享笔记目录 `pair-removal-ui-screens/`）。
+- **文档**：`docs/aster-unwind.md` 整篇移到 [archive/aster-unwind.md](archive/aster-unwind.md)（加归档说明，相对链接改为 `../`），回退规则 `aster-unwind-hidden`、`aster-unwind-evidence` 的依据路径跟着改；`executor.md` 的配对各节移到 [archive/aster-pairs.md](archive/aster-pairs.md)；`frontend.md`、`feishu-alerts.md`、`plan.md`、`mcp.md`、`live-results.md` 等改成下线后的现状，历史小节保留并标注；README 改写模块介绍、部署导入、页面列表与 `/api/ready` 循环说明；`AGENTS.md`「开发前必读」合并为一行指向本文与两份归档，LESSONS 对照表去掉“划转、ADL”；LESSONS 里“本仓库的应用”指向已删文件的 L049、L054、L084、L092 与 L203 的拆单回放改为注明删除版本并指向归档。
+- **README 回退表**：加 `v0.244.0` 一行（保留的 `pairs` 与配对账户不要删；删过账户的先补回或删 `pairs`；首次安装的空配置先加 `"pairs": []`）。`retired-pairs-accounts`、`retired-pairs-empty-config` 两条规则加上 `readme(PAIRS_RETIRED_IN)` 依据，测试要求 README 行与规则一一对应。**下线版本号若在发布时改变，`PAIRS_RETIRED_IN`、`ROLLBACK_KNOWN_RELEASES(_THROUGH)`、`test/rollback-preview.test.ts` 与 README 这一行的版本号要一起改。**
+- **第 106–107 行未改**，所以两条回退规则引用的原句不变。
+

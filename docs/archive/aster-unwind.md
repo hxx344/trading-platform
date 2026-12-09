@@ -1,4 +1,6 @@
-# ASTER 配对双边错价挂单拆单平仓
+# ASTER 配对双边错价挂单拆单平仓（归档）
+
+> 双边拆单随 ASTER 配对在 `v0.244.0` 一起下线（[../pair-removal.md](../pair-removal.md) 定案 A），本文 2026-12-09 从 `docs/aster-unwind.md` 原文移到这里，只作历史参考，不再维护。文中的代码（`src/aster/unwind*.ts`、`depth-stream.ts`、`PairUnwindPanel`、`unwind-form.ts`、`scripts/dev-aster-unwind.ts`）、`/api/aster/unwind/*` 接口、`aster-gtx` 回执域和拆单面板都已删除；数据目录里的 `aster-unwind.sqlite` 保留，新版本不打开。回退到下线前的版本时，回退预览仍按本文第 1 节与《历史成交汇总与终态补价》一节的回退要求检查这个库（`src/service/rollback-rules.ts` 的 `aster-unwind-hidden`、`aster-unwind-evidence`）。
 
 用于解决 ASTER 配对组同一主账户下两个子账号持有相反方向仓位（无论 A 多 B 空如 `XAGUSD1`，还是 A 空 B 多如 `XAUUSD1` / `CRCLUSD1`）时，双边市价平仓损耗过大、且直接同价对敲会被交易所自成交防卫（STP）取消的问题。
 
@@ -70,15 +72,15 @@
 - `POST /api/aster/unwind/preview`：拉取实时规则、持仓、挂单与深度，校验无现有挂单后生成 30 秒有效预览（`previewId`）。
 - `POST /api/aster/unwind/start`：校验 `{ requestId, previewId }`，幂等落盘并启动任务。
 - `POST /api/aster/unwind/:id/pause` / `resume` / `cancel`：按具体任务编号校验 `{ requestId }` 执行幂等控制。
-- [统一回执查询](trade-requests.md) 使用 `aster-gtx` 域和 `start`、`pause`、`resume`、`cancel` 操作名。受理时在 `aster-unwind.sqlite` 同事务保存命令与原登录会话摘要，任务清理后仍能凭命令回执核对受理。旧命令沿用原请求摘要检查，经原会话和原参数重放后可补齐查询证据。守卫继续检查主执行器租约。新版页面按 v1 别名提交这些操作。浏览器会话存储不可用时，仍可对已选定的任务暂停或结束；原号可在当前页面核对。
+- [统一回执查询](../trade-requests.md) 使用 `aster-gtx` 域和 `start`、`pause`、`resume`、`cancel` 操作名。受理时在 `aster-unwind.sqlite` 同事务保存命令与原登录会话摘要，任务清理后仍能凭命令回执核对受理。旧命令沿用原请求摘要检查，经原会话和原参数重放后可补齐查询证据。守卫继续检查主执行器租约。新版页面按 v1 别名提交这些操作。浏览器会话存储不可用时，仍可对已选定的任务暂停或结束；原号可在当前页面核对。
 
 ## 5. 待实测项
 
-真实账户上线后的核对清单见 [live-results.md](live-results.md)《待实测：ASTER 双边挂单平仓（GTX）》。
+真实账户上线后的核对清单见 [live-results.md](../live-results.md)《待实测：ASTER 双边挂单平仓（GTX）》。
 
 ### 2026-12-06 拆单成交证据与撤挂回放（R3，回滚基线 `v0.194.0`）
 
-回放覆盖两个配对共用 signer、盘口微抖和越界、部分成交后的场景滞后与限流。自动结清查无原单时，最新实际持仓须与账本预期相等。委托缺少成交均价时仍保留已成交数量，金额、均价和依赖两腿价格的收益待补证。回退前停止活动任务并核对其原单。旧版能打开含新增证据标记的任务，但会按旧口径展示金额缺证的记录。共用 signer 的请求预算与撤单延迟见[逐项验收记录](reviews/2026-12-06-aster-ledger-audit.md)。
+回放覆盖两个配对共用 signer、盘口微抖和越界、部分成交后的场景滞后与限流。自动结清查无原单时，最新实际持仓须与账本预期相等。委托缺少成交均价时仍保留已成交数量，金额、均价和依赖两腿价格的收益待补证。回退前停止活动任务并核对其原单。旧版能打开含新增证据标记的任务，但会按旧口径展示金额缺证的记录。共用 signer 的请求预算与撤单延迟见[逐项验收记录](../reviews/2026-12-06-aster-ledger-audit.md)。
 
 ### 历史成交汇总与终态补价（R3）
 
@@ -101,5 +103,5 @@
 - **不可用**：任务不存在或已超过 90 天保留期被清理时返回 404 `unwind_task_unavailable`；拆单库未打开为 503 `unwind_unavailable`，委托记录损坏为 503 `unwind_task_corrupt`。页面把这三种显示为「逐笔委托不可用」，不显示成没有委托；任务存在但确实没有委托时才显示「该任务没有委托记录」。有成交但均价缺失的委托显示「未知」，未记录发送时间、交易所单号也显示「未知」。
 - **页面**：`web/src/PairUnwindPanel.tsx` 的 `TaskOrdersView`，展开时才读取，`useLiveResource` 取 `intervalMs: null` 只读一次，收起即取消订阅，翻页换一个地址读取一次，不轮询。表格放在 `.table-scroll` 内，390 宽度下只在自身框内横向滚动；新增样式在 `web/src/styles.css` 本模块小节，只用设计令牌。
 - **测试**：`test/aster-unwind-orders.test.ts` 覆盖超过一页、同时间按 `rowid` 排序且无重复无漏项、不串任务、翻页期间新增委托不进入上界、部分成交后取消与缺均价、任务不存在与清理后不可用、翻页参数越界、未登录与只读令牌拒绝、账户打码，以及全程没有交易所请求。
-- **本地预览**：`pnpm build:web; node scripts/dev-aster-unwind.ts [--port 4763]`，预置两条已结束任务（一条 56 笔委托、一条逐笔合计与汇总故意不一致），交易接口全部拒绝。浏览器验收见 [reviews/2026-12-07-issue-evidence-views-and-summary.md](reviews/2026-12-07-issue-evidence-views-and-summary.md)。
+- **本地预览**：`pnpm build:web; node scripts/dev-aster-unwind.ts [--port 4763]`，预置两条已结束任务（一条 56 笔委托、一条逐笔合计与汇总故意不一致），交易接口全部拒绝。浏览器验收见 [reviews/2026-12-07-issue-evidence-views-and-summary.md](../reviews/2026-12-07-issue-evidence-views-and-summary.md)。
 - **回滚**：回退到 `v0.199.1` 只会去掉这个只读入口，拆单库结构不变（仍为第 1 版），无需迁移。

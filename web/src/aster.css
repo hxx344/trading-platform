@@ -387,20 +387,6 @@
   padding: 0 10px;
   font-size: 12px;
 }
-.aster-desk .stale-tag {
-  display: inline-block;
-  margin-left: 6px;
-  padding: 0 3px;
-  border: 1px solid rgba(240, 176, 63, 0.45);
-  border-radius: 3px;
-  color: var(--warning);
-  font-family: var(--font-sans);
-  font-size: 10px;
-  font-weight: 500;
-  line-height: 14px;
-  letter-spacing: 0;
-  vertical-align: 2px;
-}
 .aster-desk .stale-row td {
   color: var(--subtle-foreground);
 }

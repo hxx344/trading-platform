@@ -31,9 +31,8 @@
 | --- | --- |
 | 任何页面（新模块页面、已有页面改版） | [docs/frontend.md](docs/frontend.md)《页面开发规则》 |
 | 新模块接入、范围与决策 | [docs/plan.md](docs/plan.md) |
-| 执行器、划转、ADL 语义 | [docs/executor.md](docs/executor.md) |
-| ASTER 配对双边错价 GTX 拆单平仓 | [docs/aster-unwind.md](docs/aster-unwind.md) |
-| ASTER 配对整体下线（划转、ADL、拆单、导入与配置兼容、回滚） | [docs/pair-removal.md](docs/pair-removal.md) |
+| 执行器语义 | [docs/executor.md](docs/executor.md) |
+| ASTER 配对整体下线（v0.244.0：划转、ADL、拆单、导入与配置兼容、回滚；原说明归档） | [docs/pair-removal.md](docs/pair-removal.md)，归档 [docs/archive/aster-pairs.md](docs/archive/aster-pairs.md)、[docs/archive/aster-unwind.md](docs/archive/aster-unwind.md) |
 | Aster 接针（远档 GTX 挂单接针 + Binance 同步对冲与回归平仓） | [docs/aster-wick.md](docs/aster-wick.md) |
 | 原油双腿 | [docs/oil.md](docs/oil.md) |
 | 海力士双腿交易 | [docs/hynix.md](docs/hynix.md) |
@@ -89,7 +88,7 @@
 
 | 改动涉及 | 条目 |
 | --- | --- |
-| 下单、平仓、对冲、划转、ADL、执行状态机 | L039 L054 L084 L091 L092 L093 L095 L100 L110 L212 |
+| 下单、平仓、对冲、执行状态机 | L039 L054 L084 L091 L092 L093 L095 L100 L110 L212 |
 | 调度、轮询、恢复、页面读写竞争与空闲 WAL 检查点 | L049 L089 L091 L202 |
 | 撤单、改挂和订单链路延时统计 | L203 |
 | 行情、盘口新鲜度、价差保护、链上与交易所数量步长 | L100 L208 |

@@ -62,7 +62,8 @@ export const ROLLBACK_RULES_REVIEWED_THROUGH = 'v0.210.0';
 export const ROLLBACK_KNOWN_RELEASES_THROUGH = 'v0.244.0';
 /**
  * The first release without the ASTER pairs (docs/pair-removal.md). At release, check that this is the version the
- * removal actually ships in (and that ROLLBACK_KNOWN_RELEASES ends with it); if main moved on first, update both.
+ * removal actually ships in (and that ROLLBACK_KNOWN_RELEASES ends with it); if main moved on first, update both and
+ * the README 「回退到旧版本」 row of the same version.
  */
 export const PAIRS_RETIRED_IN = 'v0.244.0';
 /** Rolling back before this goes by docs/plan.md 第 7 节, outside the table. */
@@ -251,7 +252,7 @@ export const ROLLBACK_RULES: readonly RollbackRule[] = [
     steps: ['把 pairs 引用的账户（main / long / short）补回密钥文件的 accounts', '或从 config.json 删掉 pairs（同时没有任何模块时改为 "pairs": []）'],
     unknownHint: '对照 config.json 的 pairs 与密钥文件 accounts 里的账户名',
     when: retiredPairAccounts,
-    sources: [src('docs/pair-removal.md', '如果只删了 `secrets.json` 的配对账户、`pairs` 还在，旧版本启动会报“缺少账户”')],
+    sources: [readme(PAIRS_RETIRED_IN), src('docs/pair-removal.md', '如果只删了 `secrets.json` 的配对账户、`pairs` 还在，旧版本启动会报“缺少账户”')],
   },
   {
     id: 'retired-pairs-empty-config', before: PAIRS_RETIRED_IN, verdict: 'blocking', title: '没有模块时的 pairs',
@@ -264,7 +265,7 @@ export const ROLLBACK_RULES: readonly RollbackRule[] = [
       if (modules.length) return { holds: false, evidence: [`config.json 有模块 ${modules.join('、')}`] };
       return { holds: true, evidence: ['config.json 既没有 pairs 也没有任何模块'] };
     },
-    sources: [src('docs/pair-removal.md', '回退到下线前的版本、又没有任何模块时，旧版本会要求 `pairs`')],
+    sources: [readme(PAIRS_RETIRED_IN), src('docs/pair-removal.md', '回退到下线前的版本、又没有任何模块时，旧版本会要求 `pairs`')],
   },
   {
     id: 'mev-eth-v2', before: 'v0.209.0', verdict: 'blocking', title: '以太坊主网 MEV V2 与远端节点模式',
@@ -424,7 +425,7 @@ export const ROLLBACK_RULES: readonly RollbackRule[] = [
     steps: ['停止活动的拆单任务并核对原单', '备份 aster-unwind.sqlite'],
     unknownHint: '在「双边拆单」页查看活动任务与原单',
     when: filesState(['aster-unwind.sqlite'], '活动拆单任务'),
-    sources: [src('docs/aster-unwind.md', '前停止活动任务、核对原单并备份 `aster-unwind.sqlite`')],
+    sources: [src('docs/archive/aster-unwind.md', '前停止活动任务、核对原单并备份 `aster-unwind.sqlite`')],
   },
   {
     id: 'mev-chain-audit', before: 'v0.196.2', verdict: 'blocking', title: 'MEV 停止回执与在途交易核对',
@@ -685,7 +686,7 @@ export const ROLLBACK_RULES: readonly RollbackRule[] = [
     steps: ['在「双边拆单」页暂停并结束运行中的任务，尤其是 HIDDEN 任务', '在交易所确认已无任何 unw-* 挂单'],
     unknownHint: '在「双边拆单」页和 ASTER 交易所核对活动任务及 unw-* 挂单',
     when: filesState(['aster-unwind.sqlite'], '活动拆单任务'),
-    sources: [src('docs/aster-unwind.md', '1. 范围与回滚')],
+    sources: [src('docs/archive/aster-unwind.md', '1. 范围与回滚')],
   },
   {
     id: 'dex-mev-persistence', before: 'v0.127.1', verdict: 'manual', title: 'DEX 终态写入与待保存结算',

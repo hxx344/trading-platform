@@ -124,6 +124,7 @@ export function SettingsPage({ onChanged, onExpired }: { onChanged: () => void; 
     <SummarySettings summary={data?.summary} refresh={refresh} />
     <ReadTokenSettings resource={readToken} />
     <SessionSettings onExpired={onExpired} />
-    <Weight budget={data?.budget} />
+    {/* Like 运行状态: a service without the shared Aster client (the local previews) has no budget, so no panel. */}
+    {data && !data.budget ? null : <Weight budget={data?.budget} />}
   </div>;
 }

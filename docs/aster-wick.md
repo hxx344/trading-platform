@@ -454,7 +454,7 @@ WAL 模式、`schema_version = 1`，不改动 `executor-live.sqlite`：
 
 ### 18.3 线程间协议（`MessagePort`，结构化克隆）
 
-- **启动**：`workerData` 只带身份所需的 Aster/Binance 凭据、账户绑定、状态目录、`allowAutoResume`（额度在线程内自建，见 18.4）；`env: {}`、`execArgv` 只保留类型擦除所需参数，凭据不进环境变量与命令行（L207/L211）。`resourceLimits.maxOldGenerationSizeMb` 设 384。
+- **启动**：`workerData` 只带身份所需的 Aster/Binance 凭据、账户绑定、状态目录、`allowAutoResume`（额度在线程内自建，见 18.4）；`env` 只带代理变量（`proxyEnvOnly()`，`NODE_USE_ENV_PROXY` 与 `HTTP(S)_PROXY`/`ALL_PROXY`/`NO_PROXY` 及其小写），`execArgv: []`（Node 24 原生类型擦除），凭据不进环境变量与命令行（L207/L211）。`resourceLimits.maxOldGenerationSizeMb` 设 384。
 - **主线程 → 工作线程（请求/应答，带序号与超时）**：页面读视图（`universe`、`history`、`telemetry`、`recording*`、`positionOrders`）、页面写命令（`saveConfig`、`start`、`pause`、`stop`、`emergencyCancel`、`forceUnwindPosition`、`dismissPosition`）、`tryBeginDeactivate`（在工作线程内原子判定并置 `draining`，主线程等应答）、`beginStop`、`drain`。读视图超时 10 秒返回 503；写命令发出后应答丢失按 L204 返回结果未知，页面按原请求号查询（写命令本就带 `requestId` 幂等）。
 - **工作线程 → 主线程（推送）**：
   - 状态镜像：`stateView`、`busy()`、`busySymbols()`、`isHalted()`、`deactivationBlockers()`、用户流连接状态、工作线程事件循环延迟（均值 / p99 / 最大），状态变化时立即推送，另每秒一次兜底。主线程的同步接口（`views.state`、`busy`、`busySymbols`、`oilSwitchBlockers`、服务器状态）读镜像。专用账户身份下 `usesOilBinance()` 为假，镜像滞后不影响 L205。
@@ -467,7 +467,8 @@ WAL 模式、`schema_version = 1`，不改动 `executor-live.sqlite`：
 原方案让工作线程与主线程共用一份放在共享内存里的 `RequestBudget`（`SharedRequestBudget`），理由是保护 ASTER 配对的 ADL 预留。配对功能已停用，不再需要 ADL 预留，按用户决定改为各用各的额度，不新增共享内存额度：
 
 - 工作线程的 `AsterClient` 用自己独立的 `RequestBudget`（`WICK_WORKER_BUDGET`，`src/aster-wick/worker-protocol.ts`）：`limitPerMinute = 1800`、`adlReserve = 0`。交易所按出口 IP 计每分钟 2400 权重，1800 给主线程的拆单、原生跨所等留出余量。
-- 两份额度都照常按交易所回报的出口 IP 权重（`X-MBX-USED-WEIGHT-1M`，`observe`）在 `IP_CEILING`（2100）处让行，遇 429/418 各自冷却；所以两边合计仍受出口 IP 实际用量约束，只是不再在本进程内精确合计。
+- 两份额度都照常按交易所回报的出口 IP 权重（`X-MBX-USED-WEIGHT-1M`，`observe`）在 `IP_CEILING`（2100）处让行，所以两边合计仍受出口 IP 实际用量约束，只是不再在本进程内精确合计。
+- 限流冷却两边互通：工作线程额度因 429/418 进入冷却时发 `cooldown` 消息，主线程把同一截止时刻写进自己的额度；主线程额度进入冷却时（每秒检查一次）同样转给工作线程。转来的冷却不再回传。这样一边被限流，另一边不会继续打满同一出口 IP 而把 429 升级成 418 封禁。
 - 主线程的 `RequestBudget`、`src/service/main.ts` 的预算构造、`AsterClient` 的预算类型均不改。配对模块本身的代码这次不动（下线另议）。
 
 ### 18.5 工作线程异常退出
@@ -475,7 +476,7 @@ WAL 模式、`schema_version = 1`，不改动 `executor-live.sqlite`：
 - 工作线程 `error`/`exit`（含内存超限）而非受控 `drain` 时，主线程：
   1. 立即把镜像置为「接针不可用」，`busy()` 返回阻断原因，模块开关与换绑拒绝；
   2. 用主线程的 `AsterClient` 与接针 Aster 凭据，对镜像里最后一次已知有活动挂单的每个标的发 `DELETE /fapi/v3/allOpenOrders`（专用账户，不会误伤其他模块；`wk-u*` 平仓单一并撤掉，由下次冷启动按持仓重建），失败按 L206 有界重试并告警；
-  3. 飞书加急告警「Aster 接针工作线程异常退出，已撤挂单，请核对持仓」，阶段置 `error`，**不自动重启**，与现在引擎异常「降级停用」一致；用户在页面重新启用时走正常冷启动核验（`inflight`/`unknown` 对冲单核验、孤儿 `wk-*` 清理）。
+  3. 飞书加急告警「Aster 接针工作线程异常退出，已撤挂单，请核对持仓」，阶段置 `error`，**不自动重启**，与现在引擎异常「降级停用」一致；用户在页面重新启用时走正常冷启动核验（`inflight`/`unknown` 对冲单核验、孤儿 `wk-*` 清理）；`config.json` 托管的身份没有页面入口，与原先主线程降级停用一样，需重启服务。
 - 在途 Binance 对冲单随线程消失时，`wick_hedges(status='inflight')` 已在发出前落库（L095），冷启动按原 `clientOrderId` 核验，语义不变。
 
 ### 18.6 影响面（待改文件）
@@ -501,11 +502,11 @@ WAL 模式、`schema_version = 1`，不改动 `executor-live.sqlite`：
 
 - **请求额度**：工作线程用独立 `RequestBudget`（`WICK_WORKER_BUDGET`：每分钟 1800、ADL 预留 0），不与主线程共享，原因见 18.4；主线程额度、`src/service/main.ts` 与 `src/live/aster-client.ts` 未改。
 - **身份分流**：`openAsterWick` 按身份选择 `runWorkerGeneration`（`binanceSource = 'dedicated'`）或原 `runOneGeneration`（`'oil'`，未改）。测试注入连接器、`fetch`、套接字或时钟时这些对象不能跨线程，仍走主线程；`engineThread: 'main'` 可强制主线程，`spawnEngineWorker` 供测试替换线程。
-- **工作线程**：`src/aster-wick/worker-main.ts` 的 `runWickWorker` 负责一代引擎的冷启动核验、`runLoop`、命令分发、状态镜像（状态变化即推、另每秒兜底、每条命令应答前先推）、事件循环延迟（20 ms 精度，10 分钟窗口）与排空；`buildWickWorkerEngine` 在线程内建立自己的 `AsterClient`（独立额度、接针 signer 并发 4）、`AsterTradingConnector`、Binance 连接器、Aster 用户流和 `WickEngine`。页面录入凭据的文件指纹随 `workerData` 传入，开始与挂单前在线程内核对（L207）。正常排空以 0 退出，初始化或运行失败先排空再以 3 退出并发 `failed`，其他退出码、`terminate` 都按崩溃处理。`WickEngine` 只新增 `onStateChange` 回调（状态字段改为访问器）。外部持仓与委托的 L205 读取抽成 `readVenueBinanceL205`（`src/aster-wick/scanner.ts`），主线程与工作线程共用。
-- **主线程桥**：`src/service/aster-wick-thread.ts` 的 `WickEngineThread` 以 `env: {}`、`execArgv: []`、`maxOldGenerationSizeMb: 384` 起线程；读视图 10 秒、停用判定 10 秒、写命令 120 秒无应答分别返回 503、视为拒绝、返回 503 `result_unknown`（页面按原请求号核对，L204），线程退出时在途写命令同样按结果未知返回。`src/aster-wick/http.ts` 的读路由改为等待结果。
+- **工作线程**：`src/aster-wick/worker-main.ts` 的 `runWickWorker` 负责一代引擎的冷启动核验、`runLoop`、命令分发、状态镜像（状态变化即推、另每秒兜底、每条命令应答前先推）、事件循环延迟（20 ms 精度，10 分钟窗口）与排空；`buildWickWorkerEngine` 在线程内建立自己的 `AsterClient`（独立额度、接针 signer 并发 4）、`AsterTradingConnector`、Binance 连接器、Aster 用户流和 `WickEngine`。页面录入凭据的文件指纹随 `workerData` 传入，开始与挂单前在线程内核对（L207）。正常排空以 0 退出，初始化或运行失败先排空再以 3 退出并发 `failed`，带接针标记但 `workerData` 不完整时以 2 退出，其他退出码、`terminate` 都按崩溃处理。线程内额度为 `WorkerRequestBudget`（`RequestBudget` 子类，冷却上报主线程、转来的冷却不回传）。`WickEngine` 只新增 `onStateChange` 回调（状态字段改为访问器）。外部持仓与委托的 L205 读取抽成 `readVenueBinanceL205`（`src/aster-wick/scanner.ts`），主线程与工作线程共用。
+- **主线程桥**：`src/service/aster-wick-thread.ts` 的 `WickEngineThread` 按 `wickWorkerOptions()` 起线程：`env` 只带代理变量（`src/live/proxy-env.ts`，由 `src/varlighter/proxy-env.ts` 迁来并保留重导出），`execArgv: []`、`maxOldGenerationSizeMb: 384`；读视图 10 秒、停用判定 10 秒、写命令 120 秒无应答分别返回 503、视为拒绝、返回 503 `result_unknown`（页面按原请求号核对，L204），线程退出时在途写命令同样按结果未知返回。`src/aster-wick/http.ts` 的读路由改为等待结果。
 - **编号写入核对**：`tradeRequestStatus` 在工作线程身份下（含启动中、排空中与崩溃后）经 `openWickLedgerReader`（`src/aster-wick/store.ts`，只读、不建库不建表不写）按请求号查命令表，会话摘要不符时不显示回执，与 `WickEngine.command` 一致。
-- **换绑与停用**：`setup`/`reset` 先置 `mutating`，再由工作线程内 `tryBeginDeactivate` 原子判定并置 `draining`；被拒或无应答时旧代照常运行。随后等工作线程 `exit` 才释放账户锁、写库或起新代。停止时线程 30 秒内未退出则 `terminate` 并按崩溃处理；服务停止期间改为 15 秒，好让后续撤单赶在 systemd `TimeoutStopSec=30` 之前完成。
-- **崩溃处置**：对镜像中的挂单与实盘持仓标的、只读账本中未结束的实盘挂单标的、主线程 `GET openOrders` 列出的标的逐一发 `DELETE /fapi/v3/allOpenOrders`（主线程 `AsterClient`、接针凭据、临时并发 4，每标的最多 3 次；列单、撤单与复核共用一个总时限，平时 45 秒、服务停止期间 10 秒，首次撤单即使超时限也照发），再复核一次挂单，然后发「【Aster 接针加急】」告警，阶段置 `error`、不自动重启。处置期间与之后 `busy()` 分别返回处置中原因与本地账本未结清项，模块开关据此拒绝关闭。
+- **换绑与停用**：`setup`/`reset` 先置 `mutating`，再由工作线程内 `tryBeginDeactivate` 原子判定并置 `draining`；被拒或无应答时旧代照常运行；判定请求超时后并未撤回，若工作线程晚些时候判定成功（只在引擎空闲时成立），旧代会排空退出，随后按原身份再起一代，结果无害。随后等工作线程 `exit` 才释放账户锁、写库或起新代。停止时线程 30 秒内未退出则 `terminate` 并按崩溃处理；服务停止期间改为 10 秒，好让后续撤单赶在 systemd `TimeoutStopSec=30` 之前完成。
+- **崩溃处置**：对镜像中的挂单与实盘持仓标的、只读账本中未结束的实盘挂单标的、主线程 `GET openOrders` 列出的标的逐一发 `DELETE /fapi/v3/allOpenOrders`（主线程 `AsterClient`、接针凭据、临时并发 4，每标的最多 3 次；列单、撤单与复核共用一个总时限，平时 45 秒、服务停止期间 10 秒，首次撤单即使超时限也照发），再复核一次挂单，复核仍有的标的在时限内再补撤一次，然后发「【Aster 接针加急】」告警，阶段置 `error`、不自动重启。处置期间与之后 `busy()` 分别返回处置中原因与本地账本未结清项，模块开关据此拒绝关闭。
 - **状态视图**：`views.state()` 新增 `thread`（`worker` | `main`）与 `workerLoopDelayMs`（主线程身份为 `null`），页面未改。
-- **测试**：`test/aster-wick-thread.test.ts`（同线程替身与真实 `worker_threads` 夹具：转发、错误码保留、镜像先于应答、初始化失败、超时与结果未知、强制结束、入口在空环境可加载、只读账本、崩溃撤单与不重启、停止超时按崩溃、页面换绑握手、原油身份留在主线程），夹具在 `test/fixtures/`；`test/architecture.test.ts` 的 Worker 入口基线加入 `src/service/aster-wick-thread.ts -> src/aster-wick/worker-main.ts`。
+- **测试**：`test/aster-wick-thread.test.ts`（同线程替身与真实 `worker_threads` 夹具：转发、错误码保留、镜像先于应答、初始化失败、超时与结果未知、强制结束、入口在空环境可加载、启动参数不完整以 2 退出、环境变量只带代理键、独立额度与冷却互通、只读账本、崩溃撤单与不重启、停止超时按崩溃、页面换绑与移除凭据握手、崩溃撤单期间移除凭据等撤单结束、原油身份留在主线程），夹具在 `test/fixtures/`；`test/architecture.test.ts` 的 Worker 入口基线加入 `src/service/aster-wick-thread.ts -> src/aster-wick/worker-main.ts`。生产用的 `buildWickWorkerEngine` 需要真实交易所，单测只覆盖入口加载，留待实盘验证。
 - **与方案的差异**：崩溃撤单在镜像标的之外，还并入只读账本与交易所挂单列表，避免镜像滞后漏撤；请求额度由共享内存改为工作线程独立额度（18.4，配对已停用）；`views.state()` 的新字段只加在接针状态里，没有进「服务器状态」。

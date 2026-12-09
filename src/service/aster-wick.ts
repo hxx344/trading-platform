@@ -2,7 +2,7 @@
 // Supports both config.json managed credentials (precedence) and page-saved aster-wick-credentials.json
 // with dynamic hot-enable, hot-reconfigure, hot-remove, per-generation user stream, and host account locks.
 import type { DatabaseSync } from 'node:sqlite';
-import type { AsterClient, AsterCredentials } from '../aster/client.ts';
+import type { AsterClient, AsterCredentials, RequestBudget } from '../aster/client.ts';
 import { AsterTradingConnector } from '../aster/trading.ts';
 import { accountKey, ContractError, exactSecretKeys, type AccountBinding, type PageCursor } from '../contracts.ts';
 import type { RunContext } from '../executor-module.ts';
@@ -73,9 +73,9 @@ const CRASH_CANCEL_DEADLINE_MS = 45_000;
 const CRASH_CALL_TIMEOUT_MS = 8_000;
 /**
  * During a service stop both waits must end well inside systemd's TimeoutStopSec=30 (deploy/trading-platform.service),
- * or the crash cleanup is cut off by SIGKILL: at most 15 s for the worker to drain, then 10 s for the whole cleanup.
+ * or the crash cleanup is cut off by SIGKILL: at most 10 s for the worker to drain, then 10 s for the whole cleanup.
  */
-const SHUTDOWN_WORKER_EXIT_WAIT_MS = 15_000;
+const SHUTDOWN_WORKER_EXIT_WAIT_MS = 10_000;
 const SHUTDOWN_CRASH_CANCEL_DEADLINE_MS = 10_000;
 const CRASH_CALL_MIN_MS = 500;
 
@@ -98,7 +98,7 @@ export interface AsterWickOptions {
   spawnEngineWorker?: SpawnWickWorker;
   /**
    * How long a stopping worker may take to drain and exit before it is terminated and handled as a crash
-   * (default 30 s, 15 s while the service stops).
+   * (default 30 s, 10 s while the service stops).
    */
   workerExitWaitMs?: number;
   /** Bounds of the crash cleanup (docs/aster-wick.md 18.5); tests shorten them. Default deadline 45 s, 10 s while the service stops. */
@@ -901,12 +901,29 @@ export function openAsterWick(
         allowAutoResume,
         signerConcurrency: ASTER_WICK_SIGNER_CONCURRENCY,
       });
+      // Rate-limit cooldowns cross in both directions (docs/aster-wick.md 18.4): each thread has its own budget.
+      const mainBudget = source.asterClient.requestBudget as Partial<Pick<RequestBudget, 'cooldown' | 'state'>> | undefined;
+      let cooldownSeen = 0;
       const started = new WickEngineThread(spawned, {
         log: hooks.log,
         notify: (category, text) => {
           try { hooks.notify(category, text); } catch { /* notification failure never blocks engine */ }
         },
+        cooldown: (until, reason) => {
+          if (typeof mainBudget?.cooldown !== 'function') return;
+          const left = until - Date.now();
+          if (left <= 0) return;
+          mainBudget.cooldown(left, `Aster 接针工作线程限流：${reason}`);
+          cooldownSeen = Math.max(cooldownSeen, mainBudget.state?.().coolingUntil ?? until);
+        },
       });
+      const forwardCooldown = (): void => {
+        if (typeof mainBudget?.state !== 'function') return;
+        const { coolingUntil, reason } = mainBudget.state();
+        if (coolingUntil === null || coolingUntil <= cooldownSeen) return;
+        cooldownSeen = coolingUntil;
+        started.cooldown(coolingUntil, reason ?? '执行进程 Aster 请求限流');
+      };
       thread = started;
       currentThread = started;
       // Cold-start reconciliation runs on the worker; write routes open only after it reports ready.
@@ -925,6 +942,7 @@ export function openAsterWick(
         stage = 'ready';
       });
       while (!started.hasExited && !genStopped()) {
+        forwardCooldown();
         await Promise.race([started.exited, pauseWithSignal(1_000, abort.signal, ctx)]);
       }
     } catch (cause) {
@@ -1072,10 +1090,25 @@ export function openAsterWick(
 
     let remaining: string[] | null;
     try { remaining = await openSymbols(); } catch { remaining = null; }
+    // Orders the re-check still lists (placed while the first round ran, or a cancel that did not take): one more
+    // cancel each while the deadline lasts.
+    const recancelled: string[] = [];
+    if (remaining?.length && deadline - Date.now() > 0 && api.cancelAllOpenOrders) {
+      const cancelAll = api.cancelAllOpenOrders.bind(api);
+      await Promise.all(remaining.map(async symbol => {
+        try {
+          await cancelAll(user, symbol, { signal: AbortSignal.timeout(callTimeout()), beforeSend: () => undefined });
+          recancelled.push(symbol);
+        } catch (cause) {
+          hooks.log(`aster-wick: 崩溃后复核补撤 ${symbol} 挂单失败：${sanitizeErrorText(cause, 140)}`);
+        }
+      }));
+    }
     const parts = [symbols.size ? `已对 ${symbols.size} 个标的发出整币撤单` : '未发现需要撤销的挂单'];
     if (!venueListed) parts.push('撤单前未能读取 Aster 挂单列表（按镜像与本地账本）');
     if (failed.length) parts.push(`${failed.join('、')} 撤单失败`);
     parts.push(remaining === null ? '复核挂单读取失败' : remaining.length ? `复核仍有挂单：${remaining.join('、')}` : '复核无剩余挂单');
+    if (remaining?.length) parts.push(recancelled.length ? `已补撤 ${recancelled.sort().join('、')}，请到交易所确认` : '未能补撤');
     return parts.join('，');
   }
 

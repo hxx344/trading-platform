@@ -18,6 +18,8 @@ import { sanitizeErrorText } from './types.ts';
 import {
   WICK_WORKER_EXIT_DRAINED,
   WICK_WORKER_EXIT_FAILED,
+  WICK_WORKER_EXIT_INVALID,
+  WICK_WORKER_KIND,
   isWickWorkerData,
   isWickWorkerRequest,
   toWorkerError,
@@ -42,6 +44,8 @@ export interface WickWorkerHooks {
   onStateChange(): void;
   stopped(): boolean;
   pause(ms: number): Promise<void>;
+  /** The worker's Aster budget started a rate-limit cooldown; the main thread copies it (docs/aster-wick.md 18.4). */
+  cooldown(until: number, reason: string): void;
 }
 
 export interface WickWorkerParts {
@@ -50,6 +54,8 @@ export interface WickWorkerParts {
   ledgerOrderSymbols(): string[];
   /** Background tasks (the user stream) awaited after the drain. */
   background: Promise<unknown>[];
+  /** Applies the main thread's rate-limit cooldown to the worker's own Aster budget, without echoing it back. */
+  applyCooldown?(until: number, reason: string): void;
 }
 
 export type WickWorkerBuild = (data: WickWorkerData, hooks: WickWorkerHooks) => WickWorkerParts;
@@ -167,8 +173,14 @@ export async function runWickWorker(port: WickWorkerPort, data: WickWorkerData, 
     }
   };
 
+  let remoteCooldown = null as { until: number; reason: string } | null;
   port.on('message', raw => {
     if (!isWickWorkerRequest(raw)) return;
+    if (raw.type === 'cooldown') {
+      if (parts?.applyCooldown) parts.applyCooldown(raw.until, raw.reason);
+      else if (!remoteCooldown || raw.until > remoteCooldown.until) remoteCooldown = { until: raw.until, reason: raw.reason };
+      return;
+    }
     if (raw.type === 'stop') {
       stopRequested = true;
       parts?.engine.beginStop();
@@ -186,7 +198,9 @@ export async function runWickWorker(port: WickWorkerPort, data: WickWorkerData, 
       onStateChange: queuePush,
       stopped,
       pause,
+      cooldown: (until, reason) => post({ type: 'cooldown', until, reason }),
     });
+    if (remoteCooldown) parts.applyCooldown?.(remoteCooldown.until, remoteCooldown.reason);
     await parts.engine.initialize(abort.signal);
     if (!stopped()) {
       ready = true;
@@ -215,9 +229,33 @@ export async function runWickWorker(port: WickWorkerPort, data: WickWorkerData, 
   return exitCode;
 }
 
+/**
+ * The worker's own Aster budget (docs/aster-wick.md 18.4). A cooldown the client starts on a 429/418 is reported to the
+ * main thread; one copied from the main thread is applied without being reported back.
+ */
+export class WorkerRequestBudget extends RequestBudget {
+  private readonly report: (until: number, reason: string) => void;
+  constructor(report: (until: number, reason: string) => void, now: () => number = Date.now) {
+    super({ ...WICK_WORKER_BUDGET, now });
+    this.report = report;
+  }
+  override cooldown(ms: number, reason: string): void {
+    const before = this.state().coolingUntil;
+    super.cooldown(ms, reason);
+    const after = this.state().coolingUntil;
+    if (after !== null && after !== before) {
+      try { this.report(after, reason); } catch { /* the main thread is gone */ }
+    }
+  }
+  applyRemote(until: number, reason: string, now: number = Date.now()): void {
+    if (until > now) super.cooldown(until - now, reason);
+  }
+}
+
 /** The production engine for a dedicated Binance identity. */
 export const buildWickWorkerEngine: WickWorkerBuild = (data, hooks) => {
-  const client = new AsterClient({ budget: new RequestBudget(WICK_WORKER_BUDGET) });
+  const budget = new WorkerRequestBudget(hooks.cooldown);
+  const client = new AsterClient({ budget });
   client.setSignerConcurrency(data.aster.signer, data.signerConcurrency);
   const user = data.aster.user.toLowerCase();
   const asterTrading = new AsterTradingConnector({
@@ -274,6 +312,7 @@ export const buildWickWorkerEngine: WickWorkerBuild = (data, hooks) => {
   return {
     engine,
     background: [stream],
+    applyCooldown: (until, reason) => budget.applyRemote(until, reason),
     ledgerOrderSymbols: () => {
       try {
         return [...new Set(engine.store.listActiveOrders('live').map(order => order.symbol))];
@@ -284,7 +323,12 @@ export const buildWickWorkerEngine: WickWorkerBuild = (data, hooks) => {
   };
 };
 
-if (!isMainThread && parentPort && isWickWorkerData(workerData)) {
+const startedAsEngine = !isMainThread && parentPort !== null && workerData !== null && typeof workerData === 'object'
+  && (workerData as { kind?: unknown }).kind === WICK_WORKER_KIND;
+if (startedAsEngine && !isWickWorkerData(workerData)) {
+  // Spawned as the engine but with data it cannot use: not a drained exit, so the main thread does not restart it.
+  process.exit(WICK_WORKER_EXIT_INVALID);
+} else if (startedAsEngine && parentPort && isWickWorkerData(workerData)) {
   const port = parentPort;
   runWickWorker(port, workerData, buildWickWorkerEngine).then(
     code => process.exit(code),

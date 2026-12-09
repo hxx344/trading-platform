@@ -1,8 +1,9 @@
 // Main-thread side of the aster-wick engine worker (docs/aster-wick.md section 18): spawns the worker, forwards page
 // reads and numbered writes as request/reply pairs, keeps the state mirror that the executor's synchronous interfaces
 // read, and reports how the worker ended so the manager can tell a drained exit from a crash.
-import { Worker } from 'node:worker_threads';
+import { Worker, type WorkerOptions } from 'node:worker_threads';
 import { ContractError } from '../contracts.ts';
+import { proxyEnvOnly } from '../live/proxy-env.ts';
 import {
   WICK_WORKER_EXIT_DRAINED,
   WICK_WORKER_EXIT_FAILED,
@@ -29,12 +30,18 @@ export type SpawnWickWorker = (data: WickWorkerData) => WickWorkerLike;
 /** Old-generation heap cap of the worker: a leak there ends the worker (handled as a crash), not the executor. */
 export const WICK_WORKER_HEAP_MB = 384;
 
-export const spawnWickWorker: SpawnWickWorker = data => new Worker(new URL('../aster-wick/worker-main.ts', import.meta.url), {
-  workerData: data,
-  env: {},
-  execArgv: [],
-  resourceLimits: { maxOldGenerationSizeMb: WICK_WORKER_HEAP_MB },
-});
+export function wickWorkerOptions(data: WickWorkerData, env: NodeJS.ProcessEnv = process.env): WorkerOptions {
+  return {
+    workerData: data,
+    // Only the proxy variables (L211): the worker's REST and WebSocket traffic leaves through the same proxy and exit IP
+    // as the rest of the executor; credentials travel in workerData alone.
+    env: proxyEnvOnly(env),
+    execArgv: [],
+    resourceLimits: { maxOldGenerationSizeMb: WICK_WORKER_HEAP_MB },
+  };
+}
+
+export const spawnWickWorker: SpawnWickWorker = data => new Worker(new URL('../aster-wick/worker-main.ts', import.meta.url), wickWorkerOptions(data));
 
 export interface WickWorkerExit {
   code: number;
@@ -51,6 +58,8 @@ export interface WickWorkerExit {
 export interface WickEngineThreadHooks {
   log(line: string): void;
   notify(category: 'aster-wick-fault' | 'aster-wick-progress', text: string): void;
+  /** The worker's Aster budget started a rate-limit cooldown until `until` (epoch ms). */
+  cooldown?(until: number, reason: string): void;
 }
 
 export interface WickEngineThreadOptions {
@@ -138,6 +147,9 @@ export class WickEngineThread {
       case 'failed':
         this.failedMessage = message.message;
         return;
+      case 'cooldown':
+        try { this.hooks.cooldown?.(message.until, message.reason); } catch { /* best effort */ }
+        return;
     }
   }
 
@@ -206,6 +218,12 @@ export class WickEngineThread {
     } catch (cause) {
       return { ok: false, reasons: [cause instanceof Error ? cause.message : 'Aster 接针工作线程未应答'] };
     }
+  }
+
+  /** Copies the main thread's rate-limit cooldown to the worker's Aster budget. */
+  cooldown(until: number, reason: string): void {
+    if (this.exitValue) return;
+    try { this.worker.postMessage({ type: 'cooldown', until, reason } satisfies WickWorkerRequest); } catch { /* the worker is gone */ }
   }
 
   /** Asks the engine to drain and the worker to exit; idempotent. */

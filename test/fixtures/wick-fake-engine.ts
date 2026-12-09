@@ -1,7 +1,7 @@
 // A stand-in for WickEngine behind the worker protocol (test/aster-wick-thread.test.ts and its worker fixture).
 import { ContractError } from '../../src/contracts.ts';
 import type { WickStateView } from '../../src/aster-wick/engine.ts';
-import type { WorkerEngine, WickWorkerBuild } from '../../src/aster-wick/worker-main.ts';
+import type { WorkerEngine, WickWorkerBuild, WickWorkerHooks } from '../../src/aster-wick/worker-main.ts';
 
 export interface FakeEngineOptions {
   mode?: 'live' | 'shadow';
@@ -21,6 +21,10 @@ export interface FakeEngineHandle {
   status(): string;
   /** Lets a `hangDrain` drain finish (an in-thread stand-in cannot be terminated like a real worker). */
   releaseDrain(): void;
+  /** The worker hooks the build received (fakeBuild only). */
+  hooks: WickWorkerHooks | null;
+  /** Cooldowns the main thread copied to this worker's budget. */
+  cooldowns: { until: number; reason: string }[];
 }
 
 export function fakeEngine(options: FakeEngineOptions = {}): FakeEngineHandle {
@@ -77,13 +81,20 @@ export function fakeEngine(options: FakeEngineOptions = {}): FakeEngineHandle {
     async forceUnwindPosition() { throw new Error('未实现'); },
     async dismissPosition() { throw new Error('未实现'); },
   };
-  return { engine: engine as unknown as WorkerEngine, calls, drains: () => drains, status: () => status, releaseDrain: () => releaseDrain() };
+  return {
+    engine: engine as unknown as WorkerEngine, calls, drains: () => drains, status: () => status, releaseDrain: () => releaseDrain(),
+    hooks: null, cooldowns: [],
+  };
 }
 
 export function fakeBuild(options: FakeEngineOptions = {}, onBuilt?: (handle: FakeEngineHandle) => void): WickWorkerBuild {
-  return () => {
+  return (_data, hooks) => {
     const handle = fakeEngine(options);
+    handle.hooks = hooks;
     onBuilt?.(handle);
-    return { engine: handle.engine, ledgerOrderSymbols: () => options.ledgerSymbols ?? [], background: [] };
+    return {
+      engine: handle.engine, ledgerOrderSymbols: () => options.ledgerSymbols ?? [], background: [],
+      applyCooldown: (until, reason) => { handle.cooldowns.push({ until, reason }); },
+    };
   };
 }

@@ -11,11 +11,14 @@ export const WICK_WORKER_KIND = 'aster-wick-engine';
 export const WICK_WORKER_EXIT_DRAINED = 0;
 /** Exit code after the engine failed to start or run and was drained; a `failed` message carries why. */
 export const WICK_WORKER_EXIT_FAILED = 3;
+/** Exit code when the worker was started with workerData it cannot use (handled as a crash: nothing was drained). */
+export const WICK_WORKER_EXIT_INVALID = 2;
 
 /**
  * The worker's own Aster request budget (docs/aster-wick.md 18.4). It is not shared with the main thread: the ASTER pair
  * module is retired, so no ADL reserve is kept here, and 1800 of the venue's 2400 per-IP weight leaves room for the
- * main thread's unwind and native-spread calls. Both budgets still back off on the venue-reported IP weight (IP_CEILING).
+ * main thread's unwind and native-spread calls. Both budgets still back off on the venue-reported IP weight (IP_CEILING),
+ * and a rate-limit cooldown (429/418) started on either thread is copied to the other (`cooldown` messages).
  */
 export const WICK_WORKER_BUDGET = { limitPerMinute: 1_800, adlReserve: 0 } as const;
 
@@ -43,7 +46,9 @@ export type WickWorkerOp = WickWorkerRead | WickWorkerWrite | 'tryBeginDeactivat
 export type WickWorkerRequest =
   | { type: 'call'; id: number; op: WickWorkerOp; args: unknown[] }
   /** Begin stopping: the engine drains (cancels its orders), then the worker exits with WICK_WORKER_EXIT_DRAINED. */
-  | { type: 'stop' };
+  | { type: 'stop' }
+  /** The main thread's Aster budget is cooling down until `until` (epoch ms): the worker's budget holds off as well. */
+  | { type: 'cooldown'; until: number; reason: string };
 
 export interface LoopDelayMs { mean: number; p99: number; max: number }
 
@@ -71,7 +76,9 @@ export type WickWorkerMessage =
   | { type: 'reply'; id: number; ok: false; error: WickWorkerError }
   | { type: 'log'; line: string }
   | { type: 'notify'; category: 'aster-wick-fault' | 'aster-wick-progress'; text: string }
-  | { type: 'failed'; message: string };
+  | { type: 'failed'; message: string }
+  /** The worker's Aster budget started a rate-limit cooldown until `until` (epoch ms); the main thread copies it. */
+  | { type: 'cooldown'; until: number; reason: string };
 
 export function isWickWorkerData(value: unknown): value is WickWorkerData {
   if (value === null || typeof value !== 'object') return false;
@@ -80,10 +87,16 @@ export function isWickWorkerData(value: unknown): value is WickWorkerData {
     && typeof data.aster?.user === 'string' && typeof data.binanceBinding?.accountId === 'string';
 }
 
+function isCooldown(value: object): boolean {
+  const { until, reason } = value as { until?: unknown; reason?: unknown };
+  return typeof until === 'number' && Number.isFinite(until) && typeof reason === 'string';
+}
+
 export function isWickWorkerRequest(value: unknown): value is WickWorkerRequest {
   if (value === null || typeof value !== 'object') return false;
   const msg = value as { type?: unknown; id?: unknown; op?: unknown; args?: unknown };
   if (msg.type === 'stop') return true;
+  if (msg.type === 'cooldown') return isCooldown(value);
   return msg.type === 'call' && Number.isSafeInteger(msg.id) && Array.isArray(msg.args) && typeof msg.op === 'string'
     && (msg.op === 'tryBeginDeactivate' || (WICK_WORKER_READS as readonly string[]).includes(msg.op) || (WICK_WORKER_WRITES as readonly string[]).includes(msg.op));
 }
@@ -100,6 +113,7 @@ export function isWickWorkerMessage(value: unknown): value is WickWorkerMessage 
       return (category === 'aster-wick-fault' || category === 'aster-wick-progress') && typeof text === 'string';
     }
     case 'failed': return typeof (value as { message?: unknown }).message === 'string';
+    case 'cooldown': return isCooldown(value);
     default: return false;
   }
 }

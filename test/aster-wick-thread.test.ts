@@ -13,12 +13,12 @@ import { addressOf } from '../src/aster/eip712.ts';
 import type { EngineAsterApi } from '../src/aster-wick/engine.ts';
 import { wickSessionHash } from '../src/aster-wick/engine.ts';
 import { openWickLedgerReader, openWickStore } from '../src/aster-wick/store.ts';
-import { runWickWorker, type WickWorkerBuild } from '../src/aster-wick/worker-main.ts';
-import { WICK_WORKER_KIND, type WickWorkerData } from '../src/aster-wick/worker-protocol.ts';
+import { WorkerRequestBudget, runWickWorker, type WickWorkerBuild } from '../src/aster-wick/worker-main.ts';
+import { WICK_WORKER_BUDGET, WICK_WORKER_EXIT_INVALID, WICK_WORKER_KIND, type WickWorkerData } from '../src/aster-wick/worker-protocol.ts';
 import { ContractError, type AccountBinding } from '../src/contracts.ts';
 import type { RunContext } from '../src/executor-module.ts';
 import { openAsterWick } from '../src/service/aster-wick.ts';
-import { WickEngineThread, type SpawnWickWorker, type WickWorkerLike } from '../src/service/aster-wick-thread.ts';
+import { WickEngineThread, wickWorkerOptions, type SpawnWickWorker, type WickWorkerLike } from '../src/service/aster-wick-thread.ts';
 import { fakeBuild, type FakeEngineHandle, type FakeEngineOptions } from './fixtures/wick-fake-engine.ts';
 
 const KEY = '0x0000000000000000000000000000000000000000000000000000000000000044';
@@ -230,6 +230,44 @@ test('真实工作线程：接针工作线程入口在空环境与无启动参�
 
 // ---- ledger reader ------------------------------------------------------------------------------------------------
 
+test('真实工作线程：带接针标记但启动参数不完整时以非 0 非 3 退出（按崩溃处理，不会被当成排空后反复重启）', async () => {
+  const worker = new Worker(new URL('../src/aster-wick/worker-main.ts', import.meta.url), { workerData: { kind: WICK_WORKER_KIND }, env: {}, execArgv: [] });
+  const code = await new Promise<number>((resolve, reject) => { worker.once('exit', resolve); worker.once('error', reject); });
+  assert.equal(code, WICK_WORKER_EXIT_INVALID);
+});
+
+test('工作线程启动参数：环境变量只带代理键（L211），凭据只在 workerData，不带启动参数', () => {
+  const data = workerData(tempDir());
+  const options = wickWorkerOptions(data, {
+    NODE_USE_ENV_PROXY: '1', HTTPS_PROXY: 'http://127.0.0.1:8447', no_proxy: 'localhost', HTTP_PROXY: '',
+    TP_ASTER_PRIVATE_KEY: 'secret', BINANCE_API_SECRET: 'secret', PATH: '/usr/bin', HOME: '/root',
+  });
+  assert.deepEqual(options.env, { NODE_USE_ENV_PROXY: '1', HTTPS_PROXY: 'http://127.0.0.1:8447', no_proxy: 'localhost' });
+  assert.deepEqual(options.execArgv, []);
+  assert.equal(options.workerData, data);
+  assert.equal(options.resourceLimits?.maxOldGenerationSizeMb, 384);
+  assert.ok(!JSON.stringify(options.env).includes('secret'));
+  cleanDir(data.dataDir);
+});
+
+test('工作线程请求额度：独立额度每分钟 1800、无 ADL 预留，本线程限流冷却上报主线程，主线程转来的冷却不回传', () => {
+  let at = 1_000_000;
+  const reports: { until: number; reason: string }[] = [];
+  const budget = new WorkerRequestBudget((until, reason) => reports.push({ until, reason }), () => at);
+  assert.deepEqual({ limit: budget.limitPerMinute, adl: budget.adlReserve }, { limit: WICK_WORKER_BUDGET.limitPerMinute, adl: 0 });
+  assert.equal(WICK_WORKER_BUDGET.limitPerMinute, 1_800);
+  budget.cooldown(5_000, '429');
+  assert.deepEqual(reports, [{ until: 1_005_000, reason: '429' }]);
+  budget.cooldown(1_000, '短冷却');
+  assert.equal(reports.length, 1, '没有延长冷却时不重复上报');
+  budget.applyRemote(1_020_000, '主线程 418', at);
+  assert.equal(reports.length, 1, '主线程转来的冷却不回传');
+  assert.equal(budget.state().coolingUntil, 1_020_000);
+  assert.match(budget.take(1, 'normal') ?? '', /./, '冷却中拒绝请求');
+  at = 1_020_001;
+  assert.equal(budget.take(1, 'normal'), null);
+});
+
 test('只读账本：查编号命令与未结束实盘挂单标的，不建库不写库', () => {
   const dir = tempDir();
   try {
@@ -309,7 +347,7 @@ function openManager(dir: string, spawn: SpawnWickWorker, aster: EngineAsterApi,
     log: line => logs.push(line),
     notify: (category, text) => alerts.push({ category, text }),
   });
-  return { manager, logs, alerts, locks };
+  return { manager, logs, alerts, locks, client };
 }
 
 const setupStage = (manager: ReturnType<typeof openAsterWick>) => (manager.views.state() as { setup: { stage: string; error: string | null } }).setup;
@@ -490,6 +528,118 @@ test('管理器：页面换绑时工作线程内原子判定停用，运行中�
     await waitFor(() => setupStage(manager).stage === 'ready' && bridge.spawned.length === 2, '新工作线程就绪');
     assert.equal(bridge.spawned[1]!.data.aster.user, USER_2);
   } finally {
+    stop();
+    await manager.drain();
+    await running;
+    cleanDir(dir);
+  }
+});
+
+test('管理器：两个线程的 Aster 限流冷却互相同步，不回传', async () => {
+  const dir = tempDir();
+  let built = null as FakeEngineHandle | null;
+  const bridge = inThread(fakeBuild({}, handle => { built = handle; }));
+  const { manager, client } = openManager(dir, bridge.spawn, stubAster(() => [], []));
+  const { ctx, stop } = runContext();
+  const running = manager.loop(ctx);
+  try {
+    await waitFor(() => setupStage(manager).stage === 'ready', '工作线程就绪');
+    built!.hooks!.cooldown(Date.now() + 5_000, 'HTTP 429');
+    await waitFor(() => client.requestBudget.state().coolingUntil !== null, '主线程额度跟随工作线程冷却');
+    assert.match(client.requestBudget.state().reason ?? '', /接针工作线程限流：HTTP 429/);
+    await sleep(1_200);
+    assert.equal(built!.cooldowns.length, 0, '工作线程转来的冷却不回传');
+    client.requestBudget.cooldown(30_000, 'HTTP 418');
+    await waitFor(() => built!.cooldowns.length === 1, '工作线程额度跟随主线程冷却', 3_000);
+    assert.equal(built!.cooldowns[0]!.reason, 'HTTP 418');
+    assert.equal(built!.cooldowns[0]!.until, client.requestBudget.state().coolingUntil);
+  } finally {
+    stop();
+    await manager.drain();
+    await running;
+    cleanDir(dir);
+  }
+});
+
+function pageManager(dir: string, spawn: SpawnWickWorker, aster: EngineAsterApi) {
+  const alerts: { category: string; text: string }[] = [];
+  const manager = openAsterWick({
+    otherAddresses: () => [],
+    asterClient: new AsterClient({ budget: new RequestBudget({ limitPerMinute: 1200, adlReserve: 200 }) }),
+    executorDb: new DatabaseSync(':memory:'),
+  }, dir, {
+    spawnEngineWorker: spawn,
+    createAster: () => aster,
+    crashCancelRetryDelaysMs: [5, 5],
+    locks: (async () => ({ release() {} })) as never,
+  }, { log: () => undefined, notify: (category, text) => alerts.push({ category, text }) });
+  const setupBody = {
+    asterAccountName: 'wick-page', asterUser: ASTER.user, asterPrivateKey: KEY, binanceSource: 'dedicated',
+    binanceAccountId: '20005555', binanceAccountMode: 'standard',
+    binanceApiKey: 'pageBinanceKeyValueABCDEF1234567890abcdef', binanceApiSecret: 'pageBinanceSecretValueFEDCBA0987654321abcd',
+  };
+  return { manager, alerts, setupBody };
+}
+
+test('管理器：页面移除凭据时工作线程内原子判定停用，运行中拒绝，停止后等旧线程退出再删凭据', async () => {
+  const dir = tempDir();
+  const engines: FakeEngineHandle[] = [];
+  const bridge = inThread(fakeBuild({}, handle => { engines.push(handle); }));
+  const { manager, setupBody } = pageManager(dir, bridge.spawn, stubAster(() => [], []));
+  const { ctx, stop } = runContext();
+  const running = manager.loop(ctx);
+  try {
+    await manager.views.setup(setupBody);
+    await waitFor(() => setupStage(manager).stage === 'ready', '工作线程就绪');
+    await manager.views.start({ requestId: 'req-run', mode: 'shadow' }, 'sess-1');
+    await assert.rejects(manager.views.reset({ confirm: ASTER.user }), (error: unknown) =>
+      error instanceof ContractError && error.status === 409 && error.code === 'busy');
+    assert.equal(engines[0]!.status(), 'shadow', '被拒后旧代照常运行');
+    await manager.views.stop({ requestId: 'req-stop', expectedSessionId: 'wk-s-1' }, 'sess-1');
+    await manager.views.reset({ confirm: ASTER.user });
+    assert.equal(engines[0]!.drains(), 1, '旧线程排空退出后 reset 才返回');
+    assert.equal(setupStage(manager).stage, 'none');
+    await sleep(100);
+    assert.equal(bridge.spawned.length, 1, '移除后不再起新线程');
+  } finally {
+    stop();
+    await manager.drain();
+    await running;
+    cleanDir(dir);
+  }
+});
+
+test('管理器：崩溃撤单进行中移除凭据，等撤单结束才删凭据', async () => {
+  const dir = tempDir();
+  const bridge = inThread(fakeBuild({ mode: 'live', quoteSymbols: ['AAAUSDT'] }));
+  const cancels: string[] = [];
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const aster = {
+    async allOpenOrdersDetailed() { return []; },
+    async cancelAllOpenOrders(_account: string, symbol: string) { await gate; cancels.push(symbol); },
+  } as unknown as EngineAsterApi;
+  const { manager, alerts, setupBody } = pageManager(dir, bridge.spawn, aster);
+  const { ctx, stop } = runContext();
+  const running = manager.loop(ctx);
+  try {
+    await manager.views.setup(setupBody);
+    await waitFor(() => setupStage(manager).stage === 'ready', '工作线程就绪');
+    bridge.spawned[0]!.crash();
+    await waitFor(() => manager.busy().some(reason => reason.includes('撤销专用账户挂单')), '崩溃撤单进行中');
+    let settled = false;
+    const resetting = manager.views.reset({ confirm: ASTER.user }).finally(() => { settled = true; });
+    await sleep(100);
+    assert.equal(settled, false, '撤单结束前 reset 不返回');
+    assert.deepEqual(cancels, []);
+    release();
+    await resetting;
+    assert.deepEqual(cancels, ['AAAUSDT'], '先撤完单');
+    assert.equal(setupStage(manager).stage, 'none');
+    assert.equal(alerts.filter(alert => alert.category === 'aster-wick-fault').length, 1);
+    assert.equal(bridge.spawned.length, 1);
+  } finally {
+    release();
     stop();
     await manager.drain();
     await running;

@@ -898,7 +898,7 @@ export function summaryCoverage(view: Pick<AccountsView, 'venues'>, included: re
   const all = view.venues.filter(item => item.configured && !(item.venue === 'entropy_scalp' && item.sharedMarginWith));
   if (!all.length || all.every(item => included.includes(item.venue))) return '';
   const names = all.filter(item => included.includes(item.venue)).map(item => item.name);
-  return names.length ? `仅含 ${names.join('、')}（${names.length} / ${all.length}）` : `${all.length} 个账户都还没读到完整历史`;
+  return names.length ? `仅含 ${names.join('、')}（${names.length} / ${all.length}）` : `均未读到完整历史（0 / ${all.length}）`;
 }
 
 export function accountHealthBadge(venue: Pick<VenueAccountView, 'configured' | 'at' | 'stale' | 'error'>): { tone: 'ok' | 'warn' | 'bad' | ''; label: string } {

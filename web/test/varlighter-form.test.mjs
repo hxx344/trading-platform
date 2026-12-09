@@ -697,7 +697,7 @@ test('资产页签：路由、只取资产与曲线、金额格式、曲线断�
     { venue: 'entropy_scalp', name: 'Entropy 剥头皮', configured: true, sharedMarginWith: 'xyz' }];
   assert.equal(summaryCoverage({ venues }, ['lighter', 'rh']), '', '同址剥头皮不计入分母');
   assert.equal(summaryCoverage({ venues }, ['lighter']), '仅含 Lighter（1 / 2）');
-  assert.equal(summaryCoverage({ venues }, []), '2 个账户都还没读到完整历史');
+  assert.equal(summaryCoverage({ venues }, []), '均未读到完整历史（0 / 2）');
   assert.equal(summaryCoverage({ venues: [] }, []), '');
   assert.match(venueEquityEmpty({ venue: 'lighter' }), /5 分钟/);
   assert.deepEqual(accountHealthBadge({ configured: true, at: null, stale: true, error: '超时' }), { tone: 'bad', label: '读取失败' });

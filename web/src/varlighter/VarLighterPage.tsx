@@ -1,5 +1,5 @@
 // DEX 价差页（#/varlighter，docs/varlighter.md 第 10 节、docs/dexspread.md 第 7 节、docs/frontend.md《DEX 价差页》）。
-// v0.237.0 精简为四个页签：总览（配对表，唯一的启停入口）、实盘（总开关、持仓、成交）、设置（凭据、参数、配对、录制、采集）、自适应套利。
+// v0.237.0 精简为总览（配对表，唯一的启停入口）、实盘（总开关、持仓、成交）、设置（凭据、参数、配对、录制、采集）、自适应套利；v0.238.0 加回预测挂单与下单测速。
 // 页签在地址里，刷新或分享链接回到同一处；已去掉的子页地址回到总览。
 import './varlighter.css';
 import { Suspense, lazy, memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';

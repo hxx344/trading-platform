@@ -255,7 +255,7 @@ export function VarLighterOrderBench({ onExpired }: { onExpired: () => void }) {
 
   const handleClear = async () => {
     if (activeRun || !data.history.length || writeBusyRef.current !== null) return;
-    if (!await dialog.confirm(`清空最近 ${data.history.length} 条下单测速历史记录？该操作不可撤销，不影响领先测速与实盘成交。`, {
+    if (!await dialog.confirm(`清空最近 ${data.history.length} 条下单测速历史记录？该操作不可撤销，不影响实盘成交。`, {
       title: '清空下单测速历史',
       confirmLabel: '确认清空',
       tone: 'danger',

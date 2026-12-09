@@ -35,7 +35,7 @@ export function parseRoute(hash: string): Route {
   if (hash === '#/options/ai') return { page: 'options', tab: 'ai' };
   if (hash === '#/news') return { page: 'news' };
   if (hash === '#/var-screener') return { page: 'var-screener' };
-  // DEX 价差只剩总览、实盘、设置与自适应套利四个页签（v0.237.0 精简）；已去掉的子页（剥头皮、预测挂单、账户资产、标的详情、测速、模拟盘）与 ?tab= 旧链接都回到总览。
+  // DEX 价差六个页签：总览、实盘、设置、自适应套利（v0.237.0 精简）与预测挂单、下单测速（v0.238.0 加回）；其余已去掉的子页（剥头皮、账户资产、标的详情、领先测速、模拟盘）与未知 ?tab= 旧链接都回到总览。
   if (hash === '#/varlighter' || hash.startsWith('#/varlighter/') || hash.startsWith('#/varlighter?')) {
     const tab = hash.startsWith('#/varlighter?') ? new URLSearchParams(hash.slice('#/varlighter?'.length)).get('tab') : hash.slice('#/varlighter/'.length);
     return { page: 'varlighter', tab: tab === 'arb' || tab === 'ready' || tab === 'settings' || tab === 'maker' || tab === 'order-bench' ? tab : 'overview' };

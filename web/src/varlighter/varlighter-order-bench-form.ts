@@ -244,7 +244,7 @@ export function validateOrderBenchForm(
   if (activeRunning) return { ok: false, error: '已有下单测速任务正在运行，请等待完成或先停止' };
   if (keysProblem) return { ok: false, error: keysProblem };
   if (!venueView) return { ok: false, error: '找不到目标场所信息' };
-  if (!venueView.hasKey) return { ok: false, error: `${venueView.name} 未录入实盘下单凭据，请先到实盘准备页录入` };
+  if (!venueView.hasKey) return { ok: false, error: `${venueView.name} 未录入实盘下单凭据，请先到设置页录入` };
   if (venueView.venueProblem) return { ok: false, error: venueView.venueProblem };
 
   const probeType: OrderBenchMethod = form.probeType === 'far_alo_cancel' ? 'far_alo_cancel' : 'far_ioc';

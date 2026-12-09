@@ -632,9 +632,12 @@ WAL 模式、`schema_version = 1`，不改动 `executor-live.sqlite`：
   - 轻度越线触发的 `allOpenOrders` / `pendingCancel` 异步收缩经 `pendingTrimSlotKeys` 跟踪，仅在全部收缩槽位终结后通过 `onBudgetTrimSettled` 记下 `lastBudgetTrimAt` 并触发快速余额刷新，期间及 `reqStartedAt <= lastBudgetTrimAt` 的旧快照不二次压低 `snapRetainCapUsd`。
 - **杠杆自适应降档并发与生命周期安全**：`ensureLeverages` 按 `symbol` 单维去重，外层与候选阶梯每步及落缓存前检查中止/停机/模式/目标杠杆变更/凭据有效性，`refreshUniverse` 排除在途持仓标的，`start('live')` 清空旧缓存与退避记录。
 - **审查记录**：[docs/reviews/2026-12-09-aster-wick-single-tier-margin-budget.md](reviews/2026-12-09-aster-wick-single-tier-margin-budget.md)（首轮 11 项全部修复，二轮增量复审 `PASS`）。
-## 20. 复用原油 Binance 的接针也移入工作线程：主线程统一裁决 L205 占用（R3，方案待确认，回滚基线见 20.8）
 
-> 状态：**调研与定案**，尚未改代码。编码须等 ASTER 配对下线（`docs/pair-removal.md`）发布后，从当时最新的 `origin/main` 新开分支开始。配对下线正在大改 `src/service/main.ts`；本方案预计不改 `main.ts`（见 20.6），但仍按先后顺序做，避免两边同时改接针与配对的互斥校验。
+---
+
+## 20. 复用原油 Binance 的接针也移入工作线程：主线程统一裁决 L205 占用（R3，方案已确认，回滚基线见 20.8）
+
+> 状态：**方案已定案**（2026-12-09 用户确认 20.10 四项均按推荐执行），尚未改代码。编码须等 ASTER 配对下线（`docs/pair-removal.md`）发布后，从当时最新的 `origin/main` 新开分支开始。配对下线正在大改 `src/service/main.ts`；本方案预计不改 `main.ts`（见 20.6），但仍按先后顺序做，避免两边同时改接针与配对的互斥校验。
 
 ### 20.1 现状，以及第 18 节为什么没做
 
@@ -759,7 +762,7 @@ WAL 模式、`schema_version = 1`，不改动 `executor-live.sqlite`：
 - 用户直接在交易所下单的同步互斥（与现状相同，只在选币轮发现）。
 - 工作线程崩溃后自动重启、拆成独立服务（同 18.8）。
 
-### 20.10 需要拍板的点
+### 20.10 拍板点（2026-12-09 用户确认：四项均按推荐执行）
 
 1. **崩溃或降级后，占用何时放开**：推荐 B「撤单复核为零后，收缩为账本里仍未结清的标的」。保守的 A 是「整份占用冻结到下一代冷启动」，代价是用户不重启接针时，原生跨所会一直被挡在原选币池约 35 个标的上。
 2. **每拍本地 L205 怎么取**：推荐「主线程每 250 ms 推送，超过 3 秒没收到就撤单停挂」。备选「每拍向主线程请求并等待」，更接近现在的逐拍同步，但主线程卡顿会拖慢挂单节拍（两种做法下对冲路径都不受影响）。

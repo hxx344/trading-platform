@@ -1086,7 +1086,13 @@ function assertUint256(value: bigint, label: string): bigint {
 /** 仅编码浏览器本地已确认的 MorphoLoopVault Owner 操作参数，不信任服务端返回的 calldata 字节。 */
 export function encodeFlashLoopVaultIntent(
   intent: FlashLoopVaultIntent,
-  options: { adapterAddress?: string | null; collateralToken?: string | null; loanToken?: string | null; loanDecimals?: number } = {},
+  options: {
+    adapterAddress?: string | null;
+    collateralToken?: string | null;
+    loanToken?: string | null;
+    loanDecimals?: number;
+    allowMaxWithdrawWithOnchainVerify?: boolean;
+  } = {},
 ): FlashLoopOwnerCalldataReply {
   const action = intent.action;
   const address = (input: string) => {
@@ -1201,6 +1207,12 @@ export function encodeFlashLoopVaultIntent(
       const router = address(intent.router);
       const repayShares = parseUintOrMax(intent.repayShares, 'repayShares');
       const withdrawCollateral = parseUintOrMax(intent.withdrawCollateral, 'withdrawCollateral');
+      if (withdrawCollateral <= 0n) {
+        throw new Error('ownerDeLoop 撤出抵押数量须严格大于 0');
+      }
+      if (withdrawCollateral === UINT256_MAX && !options.allowMaxWithdrawWithOnchainVerify) {
+        throw new Error("高危拦截：离线编码 ownerDeLoop 不支持 withdrawCollateral='max'，必须填入与路由器卖出数量精确一致的数量或经独立节点全仓核验");
+      }
       const minLoanOut = assertUint256(BigInt(intent.minLoanOut), 'minLoanOut');
       const deadlineBlock = assertUint256(BigInt(intent.deadlineBlock), 'deadlineBlock');
       if (minLoanOut <= 0n) {
@@ -1565,6 +1577,9 @@ export async function verifyFlashLoopWalletVault(
     // P0-2：PoolSwapAdapter 仅采信已在本机固定并通过 eth_getCode 指纹核验的 pinnedAdapter，绝不采信未固定地址
     const verifiedAdapterAddr = pinnedAdapter?.address ?? null;
     const requestedWithdrawInit = parseUintOrMax(intent.withdrawCollateral, 'withdrawCollateral');
+    if (requestedWithdrawInit <= 0n) {
+      throw new Error('ownerDeLoop 撤出抵押数量须严格大于 0');
+    }
     const minLoanOutInit = assertUint256(BigInt(intent.minLoanOut), 'minLoanOut');
     const inspected = inspectOwnerDeLoopRouterData({
       router: intent.router,
@@ -1584,6 +1599,7 @@ export async function verifyFlashLoopWalletVault(
       collateralToken: String(state.collateralToken),
       loanToken: String(state.loanToken),
       loanDecimals: marketSpec.loanDecimals,
+      allowMaxWithdrawWithOnchainVerify: true,
     });
 
     const [rawPosition, rawSim] = await Promise.all([

@@ -1118,14 +1118,21 @@ export function priceAtOffsetBps(
   return fromUnits(steps * tickUnits);
 }
 
-/** 清理报错字符串，剥离潜在的 64 位私钥十六进制串与带密钥的 URL 路径/查询串。 */
+/** 清理报错字符串：剥离 64+ 位十六进制私钥/签名、HTTP(S)/WS(S) URL 路径查询凭据、Bearer 与键值令牌。 */
 export function sanitizeExecError(error: unknown, maxLen = 200): string {
   const raw = error instanceof Error ? error.message : String(error ?? '未知错误');
   const cleaned = raw
-    .replace(/https?:\/\/[^\s"'<>]+/gi, match => {
-      try { return `https://${new URL(match).hostname}/***`; } catch { return '[url-redacted]'; }
+    .replace(/(?:https?|wss?):\/\/[^\s"'<>]+/gi, match => {
+      try {
+        const parsed = new URL(match);
+        return `${parsed.protocol}//${parsed.hostname}/***`;
+      } catch {
+        return '[url-redacted]';
+      }
     })
-    .replace(/\b(?:0x)?[0-9a-fA-F]{64}\b/g, '[hex64-redacted]')
+    .replace(/\b(?:0x)?[0-9a-fA-F]{64,}\b/g, '[hex64-redacted]')
+    .replace(/\b(Bearer)\s+[^\s"'<>]+/gi, '$1 [redacted]')
+    .replace(/\b(api[_-]?key|token|secret|password)\s*[=:]\s*[^\s&"'<>]+/gi, '$1=[redacted]')
     .replace(/[\r\n\t]+/g, ' ')
     .trim();
   return cleaned.slice(0, maxLen) || '未知错误';

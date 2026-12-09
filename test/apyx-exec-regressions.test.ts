@@ -29,11 +29,13 @@ import { COW_DEFAULT_APP_DATA_HASH, signCowOrder } from '../src/apyx/cow-eip712.
 import { CowApiError } from '../src/apyx/cow-client.ts';
 import { ApyxExecEngine, computeBuyLadderBudget, FINALIZING_TAIL_POLL_INTERVAL_MS, isFinalizingRolloverTail } from '../src/apyx/exec-engine.ts';
 import { ApyxExecStore } from '../src/apyx/exec-store.ts';
+import { kyberCancelBlockKey, verifiedKyberCancelKey } from '../src/apyx/kyber-finality.ts';
 import {
   APYX_MAX_SUPPLY_SPIKE_PCT,
   DEFAULT_APYX_EXEC_CONFIG,
   evaluateProtocolFundamentals,
   hedgeAccountKey,
+  sanitizeExecError,
   type ApyxKyberOrderRecord,
   type ApyxPositionRecord,
 } from '../src/apyx/exec-types.ts';
@@ -6907,7 +6909,19 @@ test('F04 + F13 回归：无仓位 Kyber 单异常自动补建 attention 占位�
     assert.equal(eng.store.getPosition(placeholder1.id)?.status, 'attention');
     assert.equal(eng.store.getKyberOrder(ord1)?.status, 'attention');
 
-    // 推进时间越过 expiredAt 后，dismissPosition 归档占位仓并同步将 attention Kyber 单结清为 expired，且 realizedPnlUsd 保持 null 不污染损益
+    // 1b) R3 审查回归 [A-P1-1]：范围扫描未核实候选高度 kyberCancelBlockKey 绝不得绕过未到期 open_orders 拦截，到期后亦按 expired 而非伪造 canceled 归档
+    eng.store.setMeta(kyberCancelBlockKey(ord1), '26600001');
+    await assert.rejects(
+      () => eng.dismissPosition({
+        requestId: 'f04-dismiss-unverified-cancel-hint',
+        positionId: placeholder1.id,
+        force: true,
+        note: '范围扫描候选高度未完成 EIP-2935 终局与余量守恒证明，禁止提前归档',
+      }, 's1'),
+      (err: unknown) => err instanceof ContractError && err.status === 409 && err.code === 'open_orders',
+    );
+
+    // 推进时间越过 expiredAt 后，dismissPosition 归档占位仓并同步将 attention Kyber 单结清为 expired（即使残留未核实 kyberCancelBlockKey），且 realizedPnlUsd 保持 null 不污染损益
     nowSec += 360;
     now = nowSec * 1000;
     world.setTimestamp(nowSec);
@@ -6921,6 +6935,33 @@ test('F04 + F13 回归：无仓位 Kyber 单异常自动补建 attention 占位�
     assert.equal(closed1.realizedPnlUsd, null);
     assert.equal(eng.store.getKyberOrder(ord1)?.status, 'expired');
     assert.equal(eng.store.hasAttentionKyberOrder('live'), false);
+
+    // 1c) 已落库终局撤单证明 verifiedKyberCancelKey 时，未到期异常占位仓允许按 canceled 结清
+    const ordVerifiedCancel = seedExecKyberOrder(eng.store, world.vaultAddress, 9109, now, {
+      operatorAddress: OP_ADDR,
+      positionId: null,
+      expiredAt: nowSec + 300,
+    });
+    eng.store.markKyberConservationMismatch({
+      orderHash: ordVerifiedCancel,
+      positionId: null,
+      reason: '已终局证明撤单后待核归档测试',
+      updatedAt: now,
+    });
+    const placeholderVerified = eng.store.listActivePositions('live').find(p => p.kyberOrderHash === ordVerifiedCancel)!;
+    eng.store.setMeta(verifiedKyberCancelKey(ordVerifiedCancel), '26600005');
+    await eng.dismissPosition({
+      requestId: 'f04-dismiss-verified-cancel',
+      positionId: placeholderVerified.id,
+      note: '已完成 EIP-2935 终局撤单核验归档',
+    }, 's1');
+    assert.equal(eng.store.getKyberOrder(ordVerifiedCancel)?.status, 'canceled');
+
+    // 1d) R3 审查回归 [A-P2-3]：sanitizeExecError 同步脱敏 wss://、Bearer、apiKey= 与 >64 位 hex 签名
+    const scrubbed = sanitizeExecError(new Error(
+      `ws fail wss://eth-mainnet.example.com/v2/WS_SECRET_TOKEN_111 auth=Bearer BEARER_SECRET_222 apiKey=BINANCE_ALNUM_KEY_333 sig=0x${'cd'.repeat(65)}`,
+    ), 500);
+    assert.doesNotMatch(scrubbed, /WS_SECRET_TOKEN_111|BEARER_SECRET_222|BINANCE_ALNUM_KEY_333|cdcdcdcd/i);
 
     // 2) F04：无关联持仓碎单成交触发 revertKyberProvisionalReorg -> 同样自动生成 attention 占位仓阻断实盘，到期归档同步结清为 expired
     const ord2 = seedExecKyberOrder(eng.store, world.vaultAddress, 9102, now, {

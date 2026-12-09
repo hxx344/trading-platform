@@ -5155,6 +5155,19 @@ test('F10 & F11 回归：ownerDeLoop 拒收 max 与伪造 routerData，HTTP/WS �
       `F10: withdrawCollateral=${badWithdraw} 必须以 400 invalid_amount 拒绝`,
     );
   }
+  assert.throws(
+    () => buildFlashLoopOwnerCalldata({
+      action: 'ownerDeLoop',
+      repayShares: '123456',
+      withdrawCollateral: '500000000000000000000',
+      minLoanOut: '0',
+      router: FLASH_LOOP_CONTRACTS.curveRouterNg,
+      routerData: validCurveData,
+      deadlineBlock: '26572999',
+    }, ownerCtx),
+    (err: unknown) => err instanceof ContractError && err.status === 400 && err.code === 'invalid_amount',
+    'B-P2-5: ownerDeLoop minLoanOut=0 必须以 400 invalid_amount 拒绝',
+  );
 
   // 伪造字节桩、错误收款人、卖出量不一致、loanToken 错配及非白名单 router 均以 400 invalid_router_data 拒绝
   const wrongReceiverData = encodeCurveRouterNgExchangeCall({
@@ -5313,5 +5326,38 @@ test('F10 & F11 回归：ownerDeLoop 拒收 max 与伪造 routerData，HTTP/WS �
     assert.equal(wsNoTsWatcher.getStatus().fallbackPolling, true);
   } finally {
     wsNoTsWatcher.stop();
+  }
+
+  // ---- 5) R3 审查回归 [B-P2-4]：WS 心跳 eth_blockNumber 仅作存活与越界探针，不无时间戳推进 lastBlockNumber 水位 ----
+  FakeWebSocket.instances = [];
+  const hbEmitted: number[] = [];
+  const hbProbeWatcher = createBlockHeadWatcher({
+    wsUrl: 'wss://hb-probe.example.com/ws',
+    httpPollFallbackMs: 60_000,
+    reconnectBackoffMs: [60_000],
+    heartbeatMs: 80,
+    staleWsMs: 60_000,
+    now: () => nowMs,
+    getHttpAnchor: () => ({ blockNumber: 20_000_000, observedAtMs: nowMs }),
+    WebSocketImpl: FakeWebSocket,
+    readLatestBlock: async () => null,
+    onNewBlock: n => { hbEmitted.push(n); },
+  });
+  try {
+    hbProbeWatcher.start();
+    const wsHb = FakeWebSocket.instances[0]!;
+    wsHb.emitOpen();
+    const cidHb = JSON.parse(wsHb.sent[0]!) as { id: number };
+    wsHb.emitMessage({ jsonrpc: '2.0', id: cidHb.id, result: '0x1' });
+    const subHb = JSON.parse(wsHb.sent[1]!) as { id: number };
+    wsHb.emitMessage({ jsonrpc: '2.0', id: subHb.id, result: '0xsub_hb' });
+    await sleep(110);
+    const hbPing = wsHb.sent.map(s => JSON.parse(s) as { id: number; method: string }).find(m => m.method === 'eth_blockNumber');
+    assert.ok(hbPing);
+    wsHb.emitMessage({ jsonrpc: '2.0', id: hbPing!.id, result: '0x' + (20_000_003).toString(16) });
+    assert.equal(hbEmitted.length, 0, 'B-P2-4: 无时间戳 WS 心跳 eth_blockNumber 不得触发 onNewBlock');
+    assert.equal(hbProbeWatcher.getStatus().lastBlockNumber, null, 'B-P2-4: 无时间戳 WS 心跳不得推进 lastBlockNumber');
+  } finally {
+    hbProbeWatcher.stop();
   }
 });

@@ -2933,6 +2933,49 @@ test('F07 rpc.ts：拒绝错链空字节码响应、拦截异常块高暴跳，�
   t += 12_000;
   const healedSnap = await rpcHeal.fetchOnchainSnapshot();
   assert.equal(healedSnap.blockNumber, 24_820_201, '两独立主网节点高度一致时应在同一轮自动回落自愈高水位');
+
+  // 4) R3 审查回归 [A-P2-4]：无时间推移下连续 +50 块渐进棘轮在越过初始锚点 +64 后立即被拦截，且滞后冷启动在 >=2 节点正向共识下自动前移自愈
+  let ratchetCalls = 0;
+  const rpcRatchet = createApyxRpcClient({
+    urls: [jumpUrl, mainA],
+    now: () => t,
+    fetchImpl: async (url, init) => {
+      if (isIrmBorrowRateViewBatch(init)) {
+        return jsonResponse({ jsonrpc: '2.0', id: 2, result: buildMockIrmViewReturn([8_700_238_041n, 2_278_676_499n]) });
+      }
+      if (url === jumpUrl) {
+        const step = ratchetCalls++;
+        const bn = 24_830_000n + BigInt(step * 50);
+        return jsonResponse({ jsonrpc: '2.0', id: 1, result: buildMockSnapshotReturn({ blockNumber: bn, blockTimestampSec: nowSec() - 2n, crUpdatedSec: nowSec() - 30n }) });
+      }
+      return jsonResponse({ jsonrpc: '2.0', id: 1, result: buildMockSnapshotReturn({ blockNumber: 24_830_051n, blockTimestampSec: nowSec() - 2n, crUpdatedSec: nowSec() - 30n }) });
+    },
+  });
+  assert.equal((await rpcRatchet.fetchOnchainSnapshot()).blockNumber, 24_830_000);
+  assert.equal((await rpcRatchet.fetchOnchainSnapshot()).blockNumber, 24_830_050);
+  // 第 3 次无时间推进尝试推高至 +100（> 初始锚点 24_830_000 + 64）-> 必须拒绝棘轮虚抬并切至 mainA(24_830_051)
+  assert.equal((await rpcRatchet.fetchOnchainSnapshot()).blockNumber, 24_830_051);
+
+  let forwardRound = 0;
+  const rpcForwardHeal = createApyxRpcClient({
+    urls: [jumpUrl, mainA, mainB],
+    now: () => t,
+    maxBlockAgeMs: Number.POSITIVE_INFINITY,
+    fetchImpl: async (url, init) => {
+      if (isIrmBorrowRateViewBatch(init)) {
+        return jsonResponse({ jsonrpc: '2.0', id: 2, result: buildMockIrmViewReturn([8_700_238_041n, 2_278_676_499n]) });
+      }
+      if (forwardRound === 0) {
+        return jsonResponse({ jsonrpc: '2.0', id: 1, result: buildMockSnapshotReturn({ blockNumber: 24_800_000n, blockTimestampSec: nowSec() - 1_000n, crUpdatedSec: nowSec() - 30n }) });
+      }
+      if (url === jumpUrl) return new Response('offline', { status: 503 });
+      const bn = url === mainA ? 24_810_000n : 24_810_001n;
+      return jsonResponse({ jsonrpc: '2.0', id: 1, result: buildMockSnapshotReturn({ blockNumber: bn, blockTimestampSec: nowSec() - 2n, crUpdatedSec: nowSec() - 30n }) });
+    },
+  });
+  assert.equal((await rpcForwardHeal.fetchOnchainSnapshot()).blockNumber, 24_800_000);
+  forwardRound = 1;
+  assert.equal((await rpcForwardHeal.fetchOnchainSnapshot()).blockNumber, 24_810_001, '滞后冷启动后 >=2 节点正向共识应自动前移自愈锚点');
 });
 
 test('F17 & F18：监控视图隔离跨场所 STRC K 线基准混算，且峰值/供应基线重置 HTTP 错误严格脱敏', async () => {

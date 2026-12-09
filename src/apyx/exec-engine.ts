@@ -82,7 +82,7 @@ import {
   splitTierAmounts,
   type KyberEngineHost,
 } from './kyber-engine.ts';
-import { kyberCancelBlockKey, readKyberNonceAtBlock } from './kyber-finality.ts';
+import { readKyberNonceAtBlock, verifiedKyberCancelKey } from './kyber-finality.ts';
 import type { ApyxL205Coordinator } from './l205-coordinator.ts';
 import type { ApyxSnapshotView } from './model.ts';
 import {
@@ -861,7 +861,7 @@ export class ApyxExecEngine {
   private l205BlockedReason: string | null = null;
   private lastL205CheckAt = 0;
   private lastL205HedgeVersion = -1;
-  private readonly strcSamples: { at: number; price: number }[] = [];
+  private readonly strcSamples: { at: number; price: number; venue: string }[] = [];
   private lastSeenCrRoundId: string | null = null;
   private lastSeenCrValue: number | null = null;
   private lastCrStrcPrice: number | null = null;
@@ -2194,7 +2194,7 @@ export class ApyxExecEngine {
     if (this.store.listTrackingCowOrders('live').length || this.store.unverifiedArchivedCowOrders(1).length || this.store.pendingCowOrphans(vault, 'vault', 1).length
         || this.store.listProvisionalReorgRecoveryOrders().length || this.store.listActiveKyberOrders('live').length || this.store.hasAttentionKyberOrder(vault)
         || this.store.listProvisionalKyberFillEvents().length || this.store.listUnsettledHedges().some(h => h.mode === 'live')
-        || this.store.listKyberDust().some(d => BigInt(d.accumulatedUsdcRaw) > 0n || BigInt(d.accumulatedQtyRaw) > 0n)
+        || this.store.listKyberDust(vault).some(d => BigInt(d.accumulatedUsdcRaw) > 0n || BigInt(d.accumulatedQtyRaw) > 0n)
         || this.store.listPendingApproveTxs().length || this.store.listPendingVaultTxs().length
         || this.store.legacyReceipts(sender, vault, Number.MAX_SAFE_INTEGER).length) {
       throw new ContractError(409, 'unsettled_writes', '仍有待结清的订单、成交、对冲或 Operator 交易，请核清后再更换');
@@ -4966,12 +4966,13 @@ export class ApyxExecEngine {
     const nonce = this.store.getMeta(verifiedKyberNonceKey(maker)) ?? this.store.getMeta(verifiedKyberNonceKey(order.owner));
     return (nonce !== null && BigInt(nonce) > BigInt(order.protocolNonce))
       || this.store.hasConfirmedKyberOrderCancel(maker, order.orderHash)
-      || (maker.toLowerCase() !== order.owner.toLowerCase() && this.store.hasConfirmedKyberOrderCancel(order.owner, order.orderHash));
+      || (maker.toLowerCase() !== order.owner.toLowerCase() && this.store.hasConfirmedKyberOrderCancel(order.owner, order.orderHash))
+      || this.store.getMeta(verifiedKyberCancelKey(order.orderHash)) !== null;
   }
 
   private isKyberCancelConfirmed(order: ApyxKyberOrderRecord): boolean {
     if (order.mode === 'observe') return order.cancelRequestedAt !== null;
-    return this.hasProvenKyberCancel(order) || this.store.getMeta(kyberCancelBlockKey(order.orderHash)) !== null;
+    return this.hasProvenKyberCancel(order);
   }
 
   private async recordVaultReceipt(receipt: ApyxVaultTxRecord, rpc: RpcClient, signal: AbortSignal, epoch: number): Promise<boolean> {
@@ -5476,9 +5477,10 @@ export class ApyxExecEngine {
     binanceBook: { bid: string; ask: string; receivedAt: number } | null,
     nowMs: number,
     maxAgeMs: number,
-  ): { price: number | null; source: string; fresh: boolean; ageMs: number | null } {
+  ): { price: number | null; source: string; venue: string; fresh: boolean; ageMs: number | null } {
     let price: number | null = null;
     let source = 'none';
+    let venue = 'none';
     let updatedAt: number | null = null;
 
     if (binanceBook) {
@@ -5487,6 +5489,7 @@ export class ApyxExecEngine {
       if (Number.isFinite(mid) && mid > 0 && bookAge <= maxAgeMs) {
         price = mid;
         source = 'binance_connector';
+        venue = 'binance';
         updatedAt = binanceBook.receivedAt;
       }
     }
@@ -5501,12 +5504,13 @@ export class ApyxExecEngine {
     ) {
       price = snap.strc.markPrice;
       source = snap.strc.source;
+      venue = (snap.strc.primaryVenue ?? snap.strc.source ?? 'monitor').toLowerCase();
       updatedAt = snap.sources.strc.at;
     }
 
     const ageMs = updatedAt !== null ? Math.max(0, nowMs - updatedAt) : null;
     const fresh = price !== null && ageMs !== null && ageMs <= maxAgeMs;
-    return { price: fresh ? price : null, source, fresh, ageMs };
+    return { price: fresh ? price : null, source, venue, fresh, ageMs };
   }
 
   private async sampleStrcPrice(
@@ -5524,7 +5528,7 @@ export class ApyxExecEngine {
     const t = this.now();
     const resolved = this.resolveFreshStrcPrice(this.mode, snap, binanceBook, t, maxAgeMs);
     if (resolved.fresh && resolved.price !== null) {
-      this.strcSamples.push({ at: t, price: resolved.price });
+      this.strcSamples.push({ at: t, price: resolved.price, venue: resolved.venue });
       const cutoff = t - STRC_HISTORY_WINDOW_MS;
       while (this.strcSamples.length > 0 && this.strcSamples[0]!.at < cutoff) {
         this.strcSamples.shift();
@@ -5536,15 +5540,24 @@ export class ApyxExecEngine {
   private computeStrcDrops(): { drop1mPct: number | null; drop5mPct: number | null } {
     if (this.strcSamples.length < 2) return { drop1mPct: null, drop5mPct: null };
     const latest = this.strcSamples[this.strcSamples.length - 1]!;
+    let count1m = 0;
+    let count5m = 0;
     let high1m = latest.price;
     let high5m = latest.price;
     for (const s of this.strcSamples) {
+      if (s.venue !== latest.venue) continue;
       const dt = latest.at - s.at;
-      if (dt <= 60_000 && s.price > high1m) high1m = s.price;
-      if (dt <= 300_000 && s.price > high5m) high5m = s.price;
+      if (dt <= 60_000) {
+        count1m += 1;
+        if (s.price > high1m) high1m = s.price;
+      }
+      if (dt <= 300_000) {
+        count5m += 1;
+        if (s.price > high5m) high5m = s.price;
+      }
     }
-    const drop1mPct = high1m > 0 ? Math.round(((high1m - latest.price) / high1m) * 10000) / 100 : null;
-    const drop5mPct = high5m > 0 ? Math.round(((high5m - latest.price) / high5m) * 10000) / 100 : null;
+    const drop1mPct = count1m >= 2 && high1m > 0 ? Math.round(((high1m - latest.price) / high1m) * 10000) / 100 : null;
+    const drop5mPct = count5m >= 2 && high5m > 0 ? Math.round(((high5m - latest.price) / high5m) * 10000) / 100 : null;
     return { drop1mPct, drop5mPct };
   }
 

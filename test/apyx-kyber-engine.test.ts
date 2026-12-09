@@ -2145,6 +2145,32 @@ test('P1 回归：2 确认入桶的碎单晋升终局后整桶合仓并对冲，
     assert.equal(await merge.mergeFinalizedDustBuckets(host, params), 0);
     assert.equal(store.getKyberDust('apxUSD', VAULT_ADDR)?.accumulatedUsdcRaw, '8000000');
     assert.equal(store.getKyberFillEvent(txC, 1)?.positionId, null);
+
+    // 6) R3 审查回归 [A-P2-2]：其他钱包/金库的已终局达标碎单桶绝不得在当前金库运行期被跨钱包合仓为无法对冲的 hedging 持仓
+    const foreignVault = '0x9999999999999999999999999999999999999999';
+    const foreignOrder = '0x' + 'f8'.repeat(32);
+    store.insertKyberOrder({
+      ...baseOrder(foreignOrder, '21'),
+      vaultAddress: foreignVault,
+      owner: foreignVault,
+    });
+    const txForeign = '0x' + 'f9'.repeat(32);
+    store.accumulateKyberDustAndMaybeOpenPosition({
+      orderHash: foreignOrder,
+      txHash: txForeign,
+      logIndex: 1,
+      makingAmountRaw: '12000000',
+      takingAmountRaw: '13200000000000000000',
+      feeAmountRaw: '12000',
+      blockNumber: 21_600_030,
+      blockHash: '0x' + (21_600_030).toString(16).padStart(64, '0'),
+      confirmations: 2,
+      updatedAt: 1_800_000_040_000,
+    });
+    assert.equal(store.promoteKyberProvisionalFill(txForeign, 1, 1_800_000_041_000), true);
+    assert.equal(await merge.mergeFinalizedDustBuckets(host, params), 0, '非当前活跃金库的碎单桶必须隔离跳过');
+    assert.equal(store.getKyberDust('apxUSD', foreignVault)?.accumulatedUsdcRaw, '12000000');
+    assert.equal(store.listActivePositions('live').some(p => p.vaultAddress === foreignVault), false);
     store.close();
   } finally {
     try { rmSync(dir, { recursive: true, force: true, maxRetries: 6, retryDelay: 40 }); } catch { /* Windows SQLite lock release */ }

@@ -29,6 +29,7 @@ import {
 const MAINNET_HISTORY_STORAGE = '0x0000f90827f1c53a10cb7a02335b175320002935';
 export { decodeKyberCancelLog, KYBER_ORDER_CANCELED_TOPIC };
 export const kyberCancelBlockKey = (orderHash: string): string => `kyber_cancel_block:${orderHash.toLowerCase()}`;
+export const verifiedKyberCancelKey = (orderHash: string): string => `kyber_cancel_verified:${orderHash.toLowerCase()}`;
 export const kyberFillBlockKey = (orderHash: string, txHash: string): string => `kyber_fill_block:${orderHash.toLowerCase()}:${txHash.toLowerCase()}`;
 
 export interface KyberFinalityProgress {

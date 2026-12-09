@@ -8376,7 +8376,7 @@ test('v0.206.0 [P2 Batch 2 + Emergency Gas + Peer Helpers]: margin pre-check & G
     // 4a) Missing fundingAnnualized
     const noFundSnap = makeSnapshot({ now: nowMs, blockNumber: blk, cappedCr: 0.99, cappedCrUpdatedAt: 1_799_999_900_000, apxBuy: 0.88, fundingAnnualized: null });
     const ctxNoFund = (engine as unknown as { deriveMarketContext(s: ApyxSnapshotView, p: number | null): unknown }).deriveMarketContext(noFundSnap, 100);
-    (engine as unknown as { strcSamples: Array<{ at: number; price: number }> }).strcSamples = [{ at: nowMs, price: 100 }];
+    (engine as unknown as { strcSamples: Array<{ at: number; price: number; venue: string }> }).strcSamples = [{ at: nowMs, price: 100, venue: 'binance' }];
     assert.equal(checkGates(noFundSnap, true, ctxNoFund).code, 'strc_funding_missing', 'P2 :3930: missing fundingAnnualized must fail-closed');
     // 4a-2) Dual-venue funding gate: min(|f_binance|, |f_hyperliquid|) <= 200% passes; both > 200% fails with strc_funding_extreme
     const baseFundSnap = makeSnapshot({ now: nowMs, blockNumber: blk, cappedCr: 0.99, cappedCrUpdatedAt: 1_799_999_900_000, apxBuy: 0.88, fundingAnnualized: -2.6 });
@@ -8409,7 +8409,7 @@ test('v0.206.0 [P2 Batch 2 + Emergency Gas + Peer Helpers]: margin pre-check & G
     const ctxOk = (engine as unknown as { deriveMarketContext(s: ApyxSnapshotView, p: number | null): unknown }).deriveMarketContext(okSnap, 100);
     assert.equal(checkGates(okSnap, true, ctxOk).code, 'strc_samples_missing', 'P2 :3930: empty STRC samples must fail-closed');
     // 4c) Missing liveEstimatedCr (CR round mismatch -> liveEstimatedCr === null)
-    (engine as unknown as { strcSamples: Array<{ at: number; price: number }> }).strcSamples = [{ at: nowMs, price: 100 }];
+    (engine as unknown as { strcSamples: Array<{ at: number; price: number; venue: string }> }).strcSamples = [{ at: nowMs, price: 100, venue: 'binance' }];
     const mismatchSnap = makeSnapshot({ now: nowMs, blockNumber: blk, cappedCr: 0.99, cappedCrUpdatedAt: nowMs - 10_000, apxBuy: 0.88 });
     const ctxNoLive = (engine as unknown as { deriveMarketContext(s: ApyxSnapshotView, p: number | null): { liveEstimatedCr: number | null } }).deriveMarketContext(mismatchSnap, 100);
     assert.equal(ctxNoLive.liveEstimatedCr, null);
@@ -16035,7 +16035,7 @@ test('入场门禁放开：开仓冷却固定 12 秒、STRC 急跌暂停按 cool
     const h = engine as unknown as OpenHarness & {
       lastExecAt: number;
       cooldownUntil: number | null;
-      strcSamples: Array<{ at: number; price: number }>;
+      strcSamples: Array<{ at: number; price: number; venue: string }>;
       evaluateBlock(b: number, s: AbortSignal): Promise<void>;
       checkOpenSafetyGates(s: ApyxSnapshotView, sf: boolean, c: unknown, t: number, o: { checkOpportunity: boolean }): { ok: boolean; code?: string };
     };
@@ -16122,7 +16122,7 @@ test('入场门禁放开：开仓冷却固定 12 秒、STRC 急跌暂停按 cool
       snap = makeSnapshot({ now: nowMs, blockNumber: blk + 1, cappedCr: 0.99, apxBuy: 0.88, strcMark: 85 });
       binState.bid = '84.90';
       binState.ask = '85.10';
-      h.strcSamples = [{ at: nowMs - 60_000, price: 100 }];
+      h.strcSamples = [{ at: nowMs - 60_000, price: 100, venue: 'binance' }];
       try {
         await h.evaluateBlock(blk + 1, new AbortController().signal);
       } catch {
@@ -16894,6 +16894,279 @@ test('F01 / F02 / F03 / F12 回归：实盘报价后复核净 EV、多仓按最�
       engine.store.updateTx({ ...pendingDeloop, status: 'dropped', finalityState: 'finalized', updatedAt: nowMs });
       h.finishSaleUnwind(engine.store.getPosition('pos-f12-1')!);
       assert.equal(engine.store.getPosition('pos-f12-1')?.status, 'hedged', 'F12(c): 无并发 deloop 且仍有剩余抵押时正常恢复 hedged');
+    } finally {
+      await engine.drain();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // ---- 5) R3 首轮审查回归 [B-P0-1 / B-P1-2 / B-P1-3]：
+  //   (a) 实盘金库有抵押与活跃 live 持仓时，observe 会话触发自动休市降杠杆与紧急减仓绝不越权签发主网交易或平实盘空单，且不抛 wallet_mismatch；
+  //   (b) live 会话运行/暂停中 saveConfig 切换异市场及 checkOpenSafetyGates/manualTrigger 市场错配必须 409 market_mismatch 阻断；
+  //   (c) sampleStrcPrice -> deriveMarketContext 精确区分 fromBinanceConnector，阻断 binance_kline 与 hyperliquid 现价跨所混算并放行同所 hyperliquid_kline。
+  {
+    const dir = tempDir('apyx-fl-r3-b-p0-p1-');
+    const nowMs = 1_800_000_000_000;
+    const blk = 26_940_000;
+    const U = 1_000_000n;
+    const E = 10n ** 18n;
+    const chain = defaultMockChain({
+      blockNumber: blk,
+      blockTimestampSec: Math.floor(nowMs / 1000),
+      collateralApy: 10_000n * E,
+      debtUsdc: 7_200n * U,
+      borrowShares: 7_200n * U,
+      usdcBalance: 10_000n * U,
+    });
+    const binanceState: FakeBinanceState = {
+      bid: '100',
+      ask: '100.1',
+      now: () => nowMs,
+      shortQty: '10',
+      longQty: '0',
+      openOrders: [],
+      placed: [],
+    };
+    let snap = makeSnapshot({
+      now: nowMs,
+      blockNumber: blk,
+      cappedCr: 0.99,
+      apxBuy: 0.90,
+      apxSell: 0.90,
+      morphoLiquidityUsdc: 500_000,
+      morphoUtilization: 0.4,
+      morphoBorrowApy: 0.06,
+    });
+    const engine = new ApyxFlashLoopEngine({
+      dataDir: dir,
+      getMonitorSnapshot: () => snap,
+      binance: makeFakeBinance(binanceState),
+      binanceBinding: BINANCE_BINDING,
+      createRpcClient: () => makeFakeRpc(chain),
+      fetchImpl: makeRouterAndBuilderFetch({
+        paraswapOpenOut: 3_500n * E,
+        pendleOpenOut: 3_500n * E,
+        paraswapCloseOut: 4_500n * U,
+        pendleCloseOut: 4_500n * U,
+      }),
+      WebSocketImpl: FakeWebSocket as unknown as WebSocketConstructor,
+      now: () => nowMs,
+      sleep: async () => undefined,
+      log: () => undefined,
+    });
+    try {
+      FakeWebSocket.instances = [];
+      FakeWebSocket.chainIdReply = '0x1';
+      await engine.setupWallet(BASE_WALLET);
+      engine.store.insertPosition({
+        id: 'pos-live-protected',
+        mode: 'live',
+        status: 'hedged',
+        vaultAddress: VAULT_ADDR,
+        binanceAccountKey: BINANCE_ACCOUNT_KEY,
+        marketKey: 'apyusd-usdc',
+        marketId: MOCK_MARKET_ID,
+        equityUsdc: 2_800,
+        debtUsdc: 7_200,
+        collateralApy: 10_000,
+        equityUsdcRaw: (2_800n * U).toString(),
+        debtUsdcRaw: (7_200n * U).toString(),
+        collateralApyRaw: (10_000n * E).toString(),
+        borrowSharesRaw: (7_200n * U).toString(),
+        closedCollateralApyRaw: '0',
+        repaidDebtUsdcRaw: '0',
+        entryPriceUsdc: 1.0,
+        entryAnchorCr: 0.99,
+        entryVaultRate: 1.45,
+        entryVaultRate18: (1_450_000_000_000_000_000n).toString(),
+        routerUsed: 'paraswap',
+        openTxHash: '0x' + 'e1'.repeat(32),
+        closeTxHash: null,
+        hedgeSymbol: 'STRCUSDT',
+        hedgeRatio: 0.8,
+        targetHedgeQty: '10',
+        hedgeQty: '10',
+        unwoundHedgeQty: '0',
+        hedgeAvgPrice: '100',
+        unwindAvgPrice: null,
+        hedgeFeeUsdc: 0,
+        realizedPnlUsdc: null,
+        attentionReason: null,
+        createdAt: nowMs - 60_000,
+        updatedAt: nowMs - 60_000,
+        closedAt: null,
+      });
+
+      const mkObsPos = (id: string, txByte: string) => ({
+        id,
+        mode: 'observe' as const,
+        status: 'hedged' as const,
+        vaultAddress: null,
+        binanceAccountKey: null,
+        marketKey: 'apyusd-usdc' as const,
+        marketId: MOCK_MARKET_ID,
+        equityUsdc: 1_000,
+        debtUsdc: 3_600,
+        collateralApy: 3_500,
+        equityUsdcRaw: (1_000n * U).toString(),
+        debtUsdcRaw: (3_600n * U).toString(),
+        collateralApyRaw: (3_500n * E).toString(),
+        borrowSharesRaw: (3_600n * U).toString(),
+        closedCollateralApyRaw: '0',
+        repaidDebtUsdcRaw: '0',
+        entryPriceUsdc: 1.31,
+        entryAnchorCr: 0.99,
+        entryVaultRate: 1.45,
+        entryVaultRate18: (1_450_000_000_000_000_000n).toString(),
+        routerUsed: 'paraswap' as const,
+        openTxHash: '0x' + txByte.repeat(32),
+        closeTxHash: null,
+        hedgeSymbol: 'STRCUSDT',
+        hedgeRatio: 0.8,
+        targetHedgeQty: '5',
+        hedgeQty: '5',
+        unwoundHedgeQty: '0',
+        hedgeAvgPrice: '100',
+        unwindAvgPrice: null,
+        hedgeFeeUsdc: 0,
+        realizedPnlUsdc: null,
+        attentionReason: null,
+        createdAt: nowMs - 30_000,
+        updatedAt: nowMs - 30_000,
+        closedAt: null,
+      });
+      engine.store.insertPosition(mkObsPos('pos-obs-offhours', 'e2'));
+
+      const obsStarted = await engine.start({ requestId: 'r3-obs-start', mode: 'observe', expectedRevision: 1 }, 'sess-r3-b');
+      const internal = engine as unknown as {
+        controlEpoch: number;
+        refreshWalletOnchainState(s: AbortSignal, force?: boolean): Promise<boolean>;
+        deriveMarketContext(s: ApyxSnapshotView, strcOverride?: number | null, forMode?: 'observe' | 'live', strcFromBinance?: boolean): {
+          liveEstimatedCr: number | null;
+          anchorOk: boolean;
+          offHours: boolean;
+          projectedLtvPct: number | null;
+        } & Record<string, unknown>;
+        evaluateActivePositionExits(b: number, ctx: unknown, sig: AbortSignal, epoch: number, sid: string | null): Promise<void>;
+        executeEmergencyDeLeverage(p: {
+          blockNumber: number;
+          ctx: unknown;
+          reason: string;
+          signal: AbortSignal;
+          expectedEpoch?: number;
+          expectedSessionId?: string | null;
+          keeperMode: boolean;
+        }): Promise<FlashLoopTxRecord | null>;
+        checkOpenSafetyGates(
+          s: ApyxSnapshotView,
+          strcFresh: boolean,
+          ctx: unknown,
+          nowMs: number,
+          opts: { checkOpportunity: boolean },
+        ): { ok: boolean; code?: string };
+        configState: { config: FlashLoopConfig; revision: number; updatedAt: number };
+      };
+
+      // (a1) 触发美股休市投影 LTV 超限自动平仓（observe 模式）：必须仅关闭 observe 持仓，零主网发单、零实盘 Binance 平空！
+      const wkCrAtMs = nowMs - 4 * 3_600_000;
+      chain.ltvBps = 6_800n;
+      chain.healthFactor1e4 = 12_600n;
+      chain.crUpdatedAtSec = BigInt(Math.floor(wkCrAtMs / 1000));
+      await internal.refreshWalletOnchainState(new AbortController().signal, true);
+      const offHoursSnap = makeSnapshot({
+        now: nowMs,
+        blockNumber: blk,
+        cappedCr: 0.99,
+        cappedCrOffHours: true,
+        cappedCrUpdatedAt: wkCrAtMs,
+        strcMark: 90,
+        apxBuy: 0.90,
+        apxSell: 0.90,
+      });
+      offHoursSnap.protocol.strcRefUsd = 100;
+      offHoursSnap.protocol.strcRefSource = 'binance_kline';
+      snap = offHoursSnap;
+      const obsCtx = internal.deriveMarketContext(snap, 90, 'observe', true);
+      assert.equal(obsCtx.offHours, true, '休市上下文应生效');
+      assert.ok(obsCtx.projectedLtvPct !== null && obsCtx.projectedLtvPct > 70 && obsCtx.projectedLtvPct < 80, '投影 LTV 应落在休市预降杠杆区间');
+      await internal.evaluateActivePositionExits(blk, obsCtx, new AbortController().signal, internal.controlEpoch, obsStarted.sessionId);
+      assert.equal(chain.sendRawTxCalls, 0, 'B-P0-1: observe 休市自动降杠杆绝不得动用实盘热钱包发主网交易');
+      assert.equal(binanceState.placed.length, 0, 'B-P0-1: observe 休市自动降杠杆绝不得平实盘 Binance STRC 空单');
+      assert.equal(engine.store.getPosition('pos-live-protected')?.status, 'hedged', 'B-P0-1: 实盘持仓必须毫发无损');
+      assert.equal(engine.store.getPosition('pos-obs-offhours')?.status, 'closed', 'B-P0-1: 观察持仓应按观察模式正常平仓');
+
+      // (a2) observe 模式下触发 executeEmergencyDeLeverage(keeperMode=false)：不得抛 wallet_mismatch，且零主网签名
+      engine.store.insertPosition(mkObsPos('pos-obs-emg', 'e3'));
+      const emgTx = await internal.executeEmergencyDeLeverage({
+        blockNumber: blk + 1,
+        ctx: obsCtx,
+        reason: '模拟观察态紧急减仓',
+        signal: new AbortController().signal,
+        expectedEpoch: internal.controlEpoch,
+        expectedSessionId: obsStarted.sessionId,
+        keeperMode: false,
+      });
+      assert.ok(emgTx, 'B-P0-1: observe 紧急减仓必须成功产出观察演练平仓记录而非 409 wallet_mismatch');
+      assert.equal(emgTx!.mode, 'observe');
+      assert.equal(chain.sendRawTxCalls, 0);
+      assert.equal(binanceState.placed.length, 0);
+      assert.equal(engine.store.getPosition('pos-obs-emg')?.status, 'closed');
+
+      // (c) [B-P1-3] STRC 非 Binance 连接器来源（fromBinanceConnector=false）且主场所为 hyperliquid 时：
+      //     binance_kline 跨所基准必须被拒（anchorOk=false），同所 hyperliquid_kline 正常放行（anchorOk=true）
+      snap.strc.primaryVenue = 'hyperliquid';
+      snap.protocol.strcRefSource = 'binance_kline';
+      snap.protocol.strcRefUsd = 100;
+      const crossVenueCtx = internal.deriveMarketContext(snap, 96, 'observe', false);
+      assert.equal(crossVenueCtx.anchorOk, false, 'B-P1-3: hyperliquid 现价与 binance_kline 跨所混算在休市必须被拒');
+      snap.protocol.strcRefSource = 'hyperliquid_kline';
+      const sameVenueCtx = internal.deriveMarketContext(snap, 96, 'observe', false);
+      assert.equal(sameVenueCtx.anchorOk, true, 'B-P1-3: hyperliquid 现价与同所 hyperliquid_kline 基准在休市应正常放行');
+
+      await engine.stop({ requestId: 'r3-obs-stop', expectedSessionId: obsStarted.sessionId }, 'sess-r3-b');
+
+      // (b) [B-P1-2] 启动实盘会话后，运行中 saveConfig 切换为 apyusd-apxusd 必须被 409 market_mismatch 拦截；
+      //     即使内存配置出现错配，checkOpenSafetyGates 与 manualTrigger 亦必须以 market_mismatch 阻断新开仓
+      snap = makeSnapshot({
+        now: nowMs,
+        blockNumber: blk + 2,
+        cappedCr: 0.99,
+        apxBuy: 0.90,
+        apxSell: 0.90,
+        morphoLiquidityUsdc: 500_000,
+        morphoUtilization: 0.4,
+        morphoBorrowApy: 0.06,
+      });
+      const liveStarted = await engine.start({
+        requestId: 'r3-live-start',
+        mode: 'live',
+        expectedRevision: 1,
+        confirmWallet: VAULT_ADDR,
+        confirmBinanceAccount: BINANCE_BINDING.accountId,
+      }, 'sess-r3-b');
+      const apxCfg = getDefaultFlashLoopConfigForMarket('apyusd-apxusd');
+      await assert.rejects(
+        () => engine.saveConfig({
+          requestId: 'r3-live-save-mismatch',
+          expectedRevision: 1,
+          config: apxCfg,
+        }, 'sess-r3-b'),
+        (err: unknown) => err instanceof ContractError && err.status === 409 && err.code === 'market_mismatch',
+        'B-P1-2: 实盘运行中严禁通过 saveConfig 切换至与绑定金库失配的市场',
+      );
+      internal.configState = { ...internal.configState, config: apxCfg };
+      const mismatchCtx = internal.deriveMarketContext(snap, 100, 'live', true);
+      const gateRes = internal.checkOpenSafetyGates(snap, true, mismatchCtx, nowMs, { checkOpportunity: false });
+      assert.equal(gateRes.ok, false);
+      assert.equal(gateRes.code, 'market_mismatch', 'B-P1-2: checkOpenSafetyGates 必须在实盘市场失配时拦截新开仓');
+      await assert.rejects(
+        () => engine.manualTrigger({
+          requestId: 'r3-live-manual-mismatch',
+          expectedSessionId: liveStarted.sessionId,
+          confirmWallet: VAULT_ADDR,
+        }, 'sess-r3-b'),
+        (err: unknown) => err instanceof ContractError && err.status === 409 && err.code === 'market_mismatch',
+      );
     } finally {
       await engine.drain();
       rmSync(dir, { recursive: true, force: true });

@@ -452,8 +452,13 @@ export function createBlockHeadWatcher(options: BlockHeadWatcherOptions): BlockH
         const receivedAt = now();
         if (typeof res === 'number') {
           if (Number.isSafeInteger(res) && res > 0) {
-            // 裸块号不含区块时间戳，不得用当前本地时间覆写已验证 HTTP 锚点（防陈旧快照持续续期误杀主网 WS）
-            emitBlock(res, 'http', undefined, receivedAt);
+            const rejectReason = validateWsBlock(res, undefined, receivedAt);
+            if (rejectReason) {
+              log('warn', `HTTP 兜底轮询裸块号 #${res} 未通过跳变校验：${rejectReason}`);
+            } else {
+              // 裸块号不含区块时间戳，不得用当前本地时间覆写已验证 HTTP 锚点（防陈旧快照持续续期误杀主网 WS）
+              emitBlock(res, 'http', undefined, receivedAt);
+            }
           }
         } else {
           const hasTimestamp = res.timestamp !== null && res.timestamp !== undefined;
@@ -743,7 +748,7 @@ export function createBlockHeadWatcher(options: BlockHeadWatcherOptions): BlockH
         return;
       }
 
-      // 2) 心跳 eth_blockNumber 应答（仅刷新 WS 传输心跳，绝不刷新 lastWsHeadReceivedAt 以防掩盖 newHeads 静默断流）
+      // 2) 心跳 eth_blockNumber 应答（仅作 WS 传输探针与虚高跳变断连校验，不推进无时间戳块高水位、不刷新 lastWsHeadReceivedAt）
       if (pingReqId !== null && msg.id === pingReqId) {
         const num = parseHexBlockNumber(msg.result);
         if (num !== null) {
@@ -753,7 +758,6 @@ export function createBlockHeadWatcher(options: BlockHeadWatcherOptions): BlockH
             handleSocketLoss(sock, rejectReason);
             return;
           }
-          emitBlock(num, 'ws', undefined, receivedAt);
         }
         const sinceLastHead = now() - lastWsHeadReceivedAt;
         if (sinceLastHead > staleHeadMs) {

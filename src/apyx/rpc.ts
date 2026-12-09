@@ -385,7 +385,8 @@ export function createApyxRpcClient(options: ApyxRpcOptions = {}): ApyxRpcClient
   // eth_getLogs 独立冷却表，防止某些公开节点拒绝 getLogs 时连累主 eth_call 快照采集
   const logCooldownUntil = new Map<string, number>();
   let highestValidBlockNumber = 0;
-  let highestValidObservedAtMs = 0;
+  let jumpAnchorBlockNumber = 0;
+  let jumpAnchorObservedAtMs = 0;
   let nextRpcId = 1;
 
   function orderedEndpoints(table: ReadonlyMap<string, number> = cooldownUntil): string[] {
@@ -621,26 +622,38 @@ export function createApyxRpcClient(options: ApyxRpcOptions = {}): ApyxRpcClient
               return { ok: false, error: `${epLabel} 核心主网合约读取无效（疑似错链或非以太坊主网节点）` };
             }
             validPeerHeights.set(epUrl, bn);
+            const hasPeerConsensus = (): boolean => {
+              let consensusPeers = 0;
+              for (const [peerUrl, peerBn] of validPeerHeights) {
+                if (peerUrl !== epUrl && Math.abs(peerBn - bn) <= maxBlockRegression) {
+                  consensusPeers += 1;
+                }
+              }
+              return consensusPeers >= 1;
+            };
             if (highestValidBlockNumber > 0) {
               if (bn + maxBlockRegression < highestValidBlockNumber) {
-                let consensusPeers = 0;
-                for (const [peerUrl, peerBn] of validPeerHeights) {
-                  if (peerUrl !== epUrl && Math.abs(peerBn - bn) <= maxBlockRegression) {
-                    consensusPeers += 1;
-                  }
-                }
-                if (consensusPeers >= 1) {
+                if (hasPeerConsensus()) {
                   highestValidBlockNumber = bn;
-                  highestValidObservedAtMs = tNow;
+                  jumpAnchorBlockNumber = bn;
+                  jumpAnchorObservedAtMs = tNow;
                   cooldownUntil.clear();
                   return { ok: true };
                 }
                 return { ok: false, error: `${epLabel} 区块高度回退（#${bn} < #${highestValidBlockNumber}）` };
               }
-              const elapsedMs = Math.max(0, tNow - highestValidObservedAtMs);
+              const anchorBlock = jumpAnchorBlockNumber > 0 ? jumpAnchorBlockNumber : highestValidBlockNumber;
+              const elapsedMs = Math.max(0, tNow - jumpAnchorObservedAtMs);
               const maxJumpBlocks = Math.ceil(elapsedMs / 12_000) + 64;
-              if (bn > highestValidBlockNumber + maxJumpBlocks) {
-                return { ok: false, error: `${epLabel} 区块高度异常跳变（#${bn} > #${highestValidBlockNumber} + ${maxJumpBlocks}）` };
+              if (bn > anchorBlock + maxJumpBlocks) {
+                if (hasPeerConsensus()) {
+                  highestValidBlockNumber = bn;
+                  jumpAnchorBlockNumber = bn;
+                  jumpAnchorObservedAtMs = tNow;
+                  cooldownUntil.clear();
+                  return { ok: true };
+                }
+                return { ok: false, error: `${epLabel} 区块高度异常跳变（#${bn} > #${anchorBlock} + ${maxJumpBlocks}）` };
               }
             }
             return { ok: true };
@@ -653,9 +666,12 @@ export function createApyxRpcClient(options: ApyxRpcOptions = {}): ApyxRpcClient
       if (rawBlock === null || rawTs === null) throw new Error('区块头 Multicall 解码失败');
       const blockNumber = Number(rawBlock);
       const blockTimestamp = Number(rawTs) * 1_000;
+      if (jumpAnchorBlockNumber === 0) {
+        jumpAnchorBlockNumber = blockNumber;
+        jumpAnchorObservedAtMs = now();
+      }
       if (blockNumber >= highestValidBlockNumber) {
         highestValidBlockNumber = blockNumber;
-        highestValidObservedAtMs = now();
       }
 
       const rawApxSupply = safeDecodeUint(results[2]);

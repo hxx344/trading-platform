@@ -2891,7 +2891,7 @@ export class ApyxFlashLoopEngine {
   private l205BlockedReason: string | null = null;
   private lastL205CheckAt = 0;
   private lastUnlockRefreshAt = 0;
-  private strcSamples: Array<{ at: number; price: number }> = [];
+  private strcSamples: Array<{ at: number; price: number; venue: string }> = [];
   private latestQuote: FlashLoopQuoteSnapshot | null = null;
   private confirmedBinanceAccountKey: string | null = null;
   private pendingAutoResume: {
@@ -4000,14 +4000,6 @@ export class ApyxFlashLoopEngine {
               };
             }
           }
-          const replies = await rpc.batch([{ method: 'eth_blockNumber', params: [] }]);
-          if (replies[0]?.ok) {
-            const num = parseHexBigInt(replies[0].result);
-            if (num !== null && num > 0n && num <= BigInt(Number.MAX_SAFE_INTEGER)) {
-              // 无时间戳的裸块号不得续期 lastVerifiedHttpBlock（防经 getHttpAnchor 绕过 watcher 锚点保护误杀健康 WS）
-              return Number(num);
-            }
-          }
         } catch {
           // fallback to fresh monitor snapshot block
         }
@@ -4075,7 +4067,7 @@ export class ApyxFlashLoopEngine {
       const snap = this.getMonitorSnapshot();
       const strc = await this.sampleStrcPrice(snap, this.ioStopCtrl.signal);
       if (this.controlEpoch !== tickEpoch || this.status !== 'running' || this.ioStopCtrl.signal.aborted) return;
-      const ctx = this.deriveMarketContext(snap, strc.price);
+      const ctx = this.deriveMarketContext(snap, strc.price, this.mode, strc.fromBinanceConnector);
       const gate = this.checkOpenSafetyGates(snap, strc.fresh, ctx, t, { checkOpportunity: false, forMevShare: true });
       if (!gate.ok) {
         // P1 #8：MEV-Share hint 路径必须尊重安全门禁的熔断结果（如 cr_step_drop / apy_vault_rate_drawdown / apx_supply_spike / vault_paused）
@@ -4759,50 +4751,70 @@ export class ApyxFlashLoopEngine {
     }
   }
 
-  private async sampleStrcPrice(snap: ApyxSnapshotView, signal: AbortSignal): Promise<{ price: number | null; fresh: boolean }> {
+  private async sampleStrcPrice(
+    snap: ApyxSnapshotView,
+    signal: AbortSignal,
+  ): Promise<{ price: number | null; fresh: boolean; fromBinanceConnector: boolean }> {
     const t = this.now();
     let price: number | null = null;
     let updatedAt: number | null = null;
+    let fromBinanceConnector = false;
+    let venue = 'none';
     if (this.hedger.configured()) {
       try {
         const book = await this.hedger.readBook(signal, STRC_MAX_STALE_MS);
         price = (Number(book.bid) + Number(book.ask)) / 2;
         updatedAt = book.receivedAt;
+        fromBinanceConnector = true;
+        venue = 'binance';
       } catch {
         if (this.mode === 'observe' && snap.strc.markPrice !== null && snap.sources.strc.ok && snap.sources.strc.at !== null) {
           price = snap.strc.markPrice;
           updatedAt = snap.sources.strc.at;
+          venue = (snap.strc.primaryVenue ?? snap.strc.source ?? 'monitor').toLowerCase();
         }
       }
     } else if (snap.strc.markPrice !== null && snap.sources.strc.ok && snap.sources.strc.at !== null) {
       price = snap.strc.markPrice;
       updatedAt = snap.sources.strc.at;
+      venue = (snap.strc.primaryVenue ?? snap.strc.source ?? 'monitor').toLowerCase();
     }
 
     const fresh = price !== null && updatedAt !== null && Math.max(0, t - updatedAt) <= STRC_MAX_STALE_MS;
     if (fresh && price !== null) {
-      this.strcSamples.push({ at: t, price });
+      this.strcSamples.push({ at: t, price, venue });
       const cutoff = t - STRC_HISTORY_WINDOW_MS;
       while (this.strcSamples.length > 0 && this.strcSamples[0]!.at < cutoff) {
         this.strcSamples.shift();
       }
     }
-    return { price: fresh ? price : null, fresh };
+    return { price: fresh ? price : null, fresh, fromBinanceConnector: fresh && fromBinanceConnector };
   }
 
   private computeStrcDrop5mPct(): number | null {
     if (this.strcSamples.length < 2) return null;
     const latest = this.strcSamples[this.strcSamples.length - 1]!;
+    let sameVenueCount = 0;
     let high5m = latest.price;
     for (const s of this.strcSamples) {
-      if (latest.at - s.at <= 300_000 && s.price > high5m) high5m = s.price;
+      if (s.venue !== latest.venue) continue;
+      if (latest.at - s.at <= 300_000) {
+        sameVenueCount += 1;
+        if (s.price > high5m) high5m = s.price;
+      }
     }
+    if (sameVenueCount < 2) return null;
     return high5m > 0 ? Math.round(((high5m - latest.price) / high5m) * 10000) / 100 : null;
   }
 
   // ---- Market & Anchor Derivation ----
 
-  private deriveMarketContext(snap: ApyxSnapshotView, strcOverride?: number | null, forMode: FlashLoopMode = this.mode): {
+  private deriveMarketContext(
+    snap: ApyxSnapshotView,
+    strcOverride?: number | null,
+    forMode: FlashLoopMode = this.mode,
+    strcFromBinance?: boolean,
+  ): {
     marketMeta: ActiveFlashLoopMarketMeta;
     morphoMarket: ApyxSnapshotView['morpho']['markets'][number] | null;
     availableUsdc6: bigint | null;
@@ -4940,8 +4952,11 @@ export class ApyxFlashLoopEngine {
       // 按喂价更新时间比较：两边对 CR 的小数位处理不同，数值不能直接比。
       const sameCrRound = !walletCrUsed
         || (oc!.cappedCrUpdatedAtMs !== null && oc!.cappedCrUpdatedAtMs === snap.protocol.cappedCrUpdatedAt);
+      const liveFromBinance = strcOverride !== undefined
+        ? Boolean(strcFromBinance)
+        : Boolean(bookFresh);
       const strcRefUsd = sameCrRound
-        ? anchorStrcRef(snap.protocol, strcOverride !== undefined || Boolean(bookFresh), snap.strc.primaryVenue)
+        ? anchorStrcRef(snap.protocol, liveFromBinance, snap.strc.primaryVenue)
         : null;
       const strcRefSource = strcRefUsd !== null ? snap.protocol.strcRefSource : null;
       const effectiveCrUpdatedAt = walletCrUsed
@@ -5235,7 +5250,7 @@ export class ApyxFlashLoopEngine {
       this.wallet ? this.refreshWalletOnchainState(signal, this.mode === 'live', undefined, true) : Promise.resolve(false),
       this.activeMarketMeta().requiresStrcHedge
         ? this.sampleStrcPrice(snap, signal)
-        : Promise.resolve({ price: null, fresh: true }),
+        : Promise.resolve({ price: null, fresh: true, fromBinanceConnector: false }),
       needL205 ? this.refreshL205Status(signal, false) : Promise.resolve(),
     ]);
     if (this.controlEpoch !== tickEpoch || this.status !== 'running' || signal.aborted) return;
@@ -5250,7 +5265,7 @@ export class ApyxFlashLoopEngine {
       }
     }
 
-    const ctx = this.deriveMarketContext(snap, strc.price);
+    const ctx = this.deriveMarketContext(snap, strc.price, this.mode, strc.fromBinanceConnector);
 
     // 4) 基本面异常前置核查（apyVaultRate 回撤 / apxTotalSupply 增发 / Capped CR 单轮骤降）
     const fundamental = this.checkFundamentalAnomalies(snap, ctx);
@@ -5308,18 +5323,6 @@ export class ApyxFlashLoopEngine {
               return num;
         }
       }
-      const replies = await rpc.batch([{ method: 'eth_blockNumber', params: [] }]);
-      if (replies[0]?.ok) {
-        const n = parseHexBigInt(replies[0].result);
-        if (n !== null && n > 0n && n <= BigInt(Number.MAX_SAFE_INTEGER)) {
-          const num = Number(n);
-          // 无时间戳的 eth_blockNumber 回退绝不写入 lastVerifiedHttpBlock，避免污染 WS 锚点
-          if (this.lastBlockNumber === null || num > this.lastBlockNumber) {
-            this.lastBlockNumber = num;
-          }
-          return num;
-        }
-      }
     } catch {
       // fall back to caller-known blockNumber
     }
@@ -5354,6 +5357,12 @@ export class ApyxFlashLoopEngine {
       hasOnchainVaultState: Boolean(vs),
     });
 
+    if (this.mode === 'live') {
+      const marketMismatch = this.checkLiveMarketConfigMismatch();
+      if (marketMismatch) {
+        return { ok: false, code: 'market_mismatch', message: marketMismatch };
+      }
+    }
     if (this.store.listPendingExecTxs(this.mode, this.vaultAddress(), this.operatorAddress()).length > 0) {
       return { ok: false, code: 'tx_pending', message: '已有在途循环贷链上交易尚未结清', silent: true };
     }
@@ -5890,6 +5899,7 @@ export class ApyxFlashLoopEngine {
           throwOnError: false,
           manual: false,
           urgent: true,
+          allowedMode: this.mode,
           expectedEpoch,
           expectedSessionId,
         });
@@ -5954,6 +5964,7 @@ export class ApyxFlashLoopEngine {
       throwOnError: false,
       manual: false,
       urgent: false, // 常态回归退出启用低小费 + 非紧急 GTX Maker 降本
+      allowedMode: this.mode,
       expectedEpoch,
       expectedSessionId,
     });
@@ -6202,8 +6213,8 @@ export class ApyxFlashLoopEngine {
     const snap = this.getMonitorSnapshot();
     const strc = this.activeMarketMeta('live').requiresStrcHedge
       ? await this.sampleStrcPrice(snap, signal)
-      : { price: null, fresh: true };
-    const ctx = this.deriveMarketContext(snap, strc.price, 'live');
+      : { price: null, fresh: true, fromBinanceConnector: false };
+    const ctx = this.deriveMarketContext(snap, strc.price, 'live', strc.fromBinanceConnector);
     const ltvPct = ctx.currentLtvPct ?? (Number(ps0.ltvBps) / 100);
     let hf = Number(ps0.healthFactor1e4) / 10_000;
     const accruedDebt0 = ctx.accruedDebtRaw ?? ps0.debt;
@@ -6307,7 +6318,7 @@ export class ApyxFlashLoopEngine {
       return;
     }
 
-    const freshCtx = this.deriveMarketContext(snap, strc.price, 'live');
+    const freshCtx = this.deriveMarketContext(snap, strc.price, 'live', strc.fromBinanceConnector);
     const reason = `独立健康因子 Keeper 触发纯减险（${metricSummary}）`;
     this.log(reason);
     await this.executeEmergencyDeLeverage({
@@ -6346,6 +6357,12 @@ export class ApyxFlashLoopEngine {
 
       if (!manual && (this.controlEpoch !== params.expectedEpoch || this.sessionId !== params.expectedSessionId || this.status !== 'running')) {
         throw new ContractError(409, 'session_changed', '会话状态已变更，取消本次开仓');
+      }
+      if (this.mode === 'live') {
+        const marketMismatch = this.checkLiveMarketConfigMismatch();
+        if (marketMismatch) {
+          throw new ContractError(409, 'market_mismatch', marketMismatch);
+        }
       }
       if (this.store.listPendingExecTxs(this.mode, this.vaultAddress(), this.operatorAddress()).length > 0) {
         throw new ContractError(409, 'tx_pending', '已有在途循环贷链上交易尚未结清');
@@ -7337,17 +7354,22 @@ export class ApyxFlashLoopEngine {
         if (pos && pos.status === 'closed') throw new ContractError(409, 'already_closed', '该持仓已平仓结清');
         const oc = this.onchainStatus;
         const ps = oc?.positionState ?? null;
-        if (!pos && this.wallet && !ps && params.allowedMode === 'observe') {
+        if (params.manual && !pos && this.wallet && !ps && params.allowedMode === 'observe') {
           throw new ContractError(409, 'onchain_state_unknown', '尚未读到金库链上仓位，无法确认无链上抵押，拒绝以观察模式执行平仓');
         }
         const hasLivePosOrOnchain = this.store.listActivePositions('live').length > 0
           || Boolean(this.wallet && ps && ps.collateral > 0n);
         const effectiveMode: FlashLoopMode = pos
           ? pos.mode
-          : (this.mode === 'live' || hasLivePosOrOnchain ? 'live' : 'observe');
-        // P0 跨端硬锁：严禁 confirmWallet='observe' 在任何竞态下升级执行实盘平仓
+          : (params.manual
+            ? (this.mode === 'live' || hasLivePosOrOnchain ? 'live' : 'observe')
+            : (params.keeperMode ? 'live' : this.mode));
+        // P0 跨端硬锁：严禁 confirmWallet='observe' 在任何竞态下升级执行实盘平仓，亦严禁实盘请求降级平观察仓
         if (effectiveMode === 'live' && params.allowedMode === 'observe') {
           throw new ContractError(409, 'wallet_mismatch', '检测到实盘仓位或链上抵押，拒绝以观察模式执行平仓，请刷新页面按实盘二次确认');
+        }
+        if (effectiveMode === 'observe' && params.allowedMode === 'live') {
+          throw new ContractError(409, 'wallet_mismatch', '已按实盘模式请求平仓，但目标持仓属于观察模式');
         }
         const marketMeta = this.activeMarketMeta(effectiveMode);
         const loanDec = marketMeta.loanDecimals;
@@ -11077,6 +11099,17 @@ export class ApyxFlashLoopEngine {
           throw new ContractError(400, 'invalid_revision', 'expectedRevision 须为正整数');
         }
         const validated = validateFlashLoopConfig(input.config);
+        if (this.mode === 'live' && (this.status === 'running' || this.status === 'paused') && this.wallet) {
+          const liveMarketMeta = this.activeMarketMeta('live');
+          const nextMarketKey = validated.marketKey ?? 'apyusd-usdc';
+          if (liveMarketMeta.marketKey !== nextMarketKey) {
+            throw new ContractError(
+              409,
+              'market_mismatch',
+              `实盘运行/暂停期间禁止将策略市场切换为 ${nextMarketKey}（已绑定金库市场为 ${liveMarketMeta.marketKey}），请先停止会话后再切换`,
+            );
+          }
+        }
         const prevRpcUrlsKey = this.configState.config.rpcUrls.join('\0');
         try {
           this.configState = this.store.saveConfig(validated, input.expectedRevision, this.now());
@@ -11399,8 +11432,8 @@ export class ApyxFlashLoopEngine {
       const snap = this.getMonitorSnapshot();
       const strc = this.activeMarketMeta().requiresStrcHedge
         ? await this.sampleStrcPrice(snap, this.ioStopCtrl.signal)
-        : { price: null, fresh: true };
-      const ctx = this.deriveMarketContext(snap, strc.price);
+        : { price: null, fresh: true, fromBinanceConnector: false };
+      const ctx = this.deriveMarketContext(snap, strc.price, this.mode, strc.fromBinanceConnector);
       // P1-6：复用统一实盘安全门禁，仅豁免首档折价触发线与开仓冷却
       const gate = this.checkOpenSafetyGates(snap, strc.fresh, ctx, this.now(), { checkOpportunity: false });
       if (!gate.ok) {

@@ -3042,7 +3042,7 @@ export function buildFlashLoopOwnerCalldata(
     if (withdrawCollateral === UINT256_MAX) {
       throw new ContractError(400, 'invalid_amount', "ownerDeLoop 不支持 withdrawCollateral='max'，必须与路由器卖出数量精确一致");
     }
-    const minLoanOut = pickExclusiveRawField(raw, 'minLoanOut', 'minUsdcOut', 'minLoanOut', true);
+    const minLoanOut = pickExclusiveRawField(raw, 'minLoanOut', 'minUsdcOut', 'minLoanOut', false);
     const deadlineBlock = parseRawUintInput(raw.deadlineBlock, 'deadlineBlock', false);
     const router = requireAddr(raw.router, 'router');
     if (router === vault) throw new ContractError(400, 'wallet_confusion', 'router 不能等于金库地址');

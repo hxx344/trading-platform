@@ -56,6 +56,7 @@ import {
   KYBER_ORDER_CANCELED_TOPIC,
   kyberCancelBlockKey,
   kyberFillBlockKey,
+  verifiedKyberCancelKey,
   readKyberRemainingRawAtBlock,
   verifyKyberOrderFinality,
   verifyKyberBlockFinalized,
@@ -1378,6 +1379,7 @@ export class ApyxKyberChannel {
           const evidence = await readFinalizedKyberOrderCancel(rpc, order, finalizedBlock, candidate, this.finalityProgress);
           if (evidence.status === 'mismatch') await checkCancelMismatch(order, evidence);
           if (evidence.status !== 'confirmed') continue;
+          host.store.setMeta(verifiedKyberCancelKey(order.orderHash), candidate ?? String(finalizedBlock.number));
           nextStatus = 'canceled';
         } else if (rem > 1n && filledMaking > 0n && rem - 1n === totalMaking - filledMaking) {
           nextStatus = 'expired';
@@ -1421,12 +1423,14 @@ export class ApyxKyberChannel {
     },
   ): Promise<number> {
     const { cfg, effectiveHedgeRatio, strcLivePrice, strcRules, signal } = params;
-    if (!strcRules || strcLivePrice === null || !(strcLivePrice > 0)) return 0;
+    const activeVault = host.getVaultAddress();
+    const activeAccountKey = host.getBinanceAccountKey();
+    if (!activeVault || !strcRules || strcLivePrice === null || !(strcLivePrice > 0)) return 0;
     let opened = 0;
-    for (const dust of host.store.listKyberDust()) {
+    for (const dust of host.store.listKyberDust(activeVault)) {
       if (signal.aborted) break;
       const anchor = host.store.kyberDustBucketAnchor(dust.baseAsset, dust.walletAddress);
-      if (!anchor) continue;
+      if (!anchor || anchor.order.binanceAccountKey !== activeAccountKey) continue;
       const qtyRaw = BigInt(anchor.dust.accumulatedQtyRaw);
       const usdcRaw = BigInt(anchor.dust.accumulatedUsdcRaw);
       const combinedUsdc = scaleBigInt(usdcRaw, APYX_DECIMALS.usdc, 4);

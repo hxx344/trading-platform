@@ -3624,4 +3624,21 @@ test('动态折价阶梯入场前端 1:1 校验、推荐预设、杠杆预演、
   assert.match(flTabSrc, /draftState\.dirty/);
   assert.match(flPanelSrc, /recommendFlashLoopGuardDraft\(refForTarget,\s*targetMarketKey,\s*prev\.guard,\s*state\.config\)/);
   assert.match(flPanelSrc, /state\.anchor\.vaultMaxLtvClamped/);
+
+  // 6) R3 审查回归 [B-P2-5]：前端离线 encodeFlashLoopVaultIntent 同步拒绝 ownerDeLoop withdrawCollateral='max'/UINT256_MAX
+  for (const badWithdraw of ['max', 'MAX', ((1n << 256n) - 1n).toString()]) {
+    assert.throws(
+      () => encodeFlashLoopVaultIntent({
+        action: 'ownerDeLoop',
+        vaultAddress: VAULT_ADDR,
+        repayShares: '1000',
+        withdrawCollateral: badWithdraw,
+        minLoanOut: '1000000',
+        router: CURVE_ROUTER_NG_ADDRESS,
+        routerData: '0x11223344',
+        deadlineBlock: '26000000',
+      }),
+      /不支持 withdrawCollateral='max'/,
+    );
+  }
 });

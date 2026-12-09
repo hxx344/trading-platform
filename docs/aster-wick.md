@@ -426,3 +426,73 @@ WAL 模式、`schema_version = 1`，不改动 `executor-live.sqlite`：
 - **延迟分拆观测与回滚**：
   - `BinanceFeedHealth` 新增 `targetConnections`、`transport`（`direct` / `native`）、`dedupDropped`、`priceUnchangedTicks`、`exchangeQueueMs`（`E - T` 交易所排队耗时 P50/P90）与 `rawLagMs`（`receivedAt - (T ?? E)` 到达滞后 P50/P90），并在 `#/aster-wick` 顶部状态徽章与总控栏展示。本批不改 SQLite 表结构、不改 `config.json` 与 systemd 单元，回滚可直接执行 `sudo bash install.sh --version v0.239.0`。
 - **独立审查**：两轮独立 R2 审查全部通过（基线 `39cdf6f3`、修复 `16333811`，终审 0 P0 / 0 P1 / 0 P2 / 0 P3），详见 [reviews/2026-12-09-aster-wick-binance-ws-racing.md](reviews/2026-12-09-aster-wick-binance-ws-racing.md)。
+
+---
+
+## 18. 接针引擎移入进程内工作线程（R3，方案待确认，回滚基线 `v0.239.0`）
+
+### 18.1 为什么做、做成什么样
+
+- 现状：接针引擎、Aster 用户流、Binance 对冲与执行器、ASTER 配对划转与 ADL、原油、期权、资产账本等共用执行进程的一个事件循环。2026-12-09 线上 `host_status`（采样精度 20 ms）显示执行进程事件循环延迟均值 20.7 ms、p99 40 ms、最大 146 ms，即扣掉采样精度后平时多卡 < 1 ms，p99 多卡约 20 ms，最长一次约 126 ms。接针成交刚好碰上主线程忙时，对冲发单会被整段推迟。
+- 目标：把接针的**热路径**（Aster 用户流 → `WickHedger` → Binance IOC，以及 `WickQuoter` 撤改挂、两路公开行情）整体搬进执行进程内的一个 `node:worker_threads` 工作线程，拥有独立事件循环；执行进程主线程只保留账户身份、锁、页面路由与跨模块隔离。不改 systemd、安装器、组件指纹与独立服务拓扑。
+- 预期收益（如实）：平均对冲延时基本不变；去掉的是主线程偶发卡顿带来的 p99 约 20 ms、最长百毫秒级的尾部。网络往返与交易所推送耗时不受影响（见第 16 节之后的延时分析）。工作线程自身事件循环延迟另行上报，上线后用来对比。
+
+### 18.2 切分边界
+
+一代引擎（`runOneGeneration` 内的连接器、`WickEngine`、用户流、冷启动核验、`runLoop`、`drain`）按身份决定落在哪里：
+
+| 身份 | 引擎所在 | 理由 |
+| --- | --- | --- |
+| `binanceSource = 'dedicated'`（专用 Binance 账户） | **工作线程** | 不与原油、原生跨所、Apyx 共账户，没有 L205 跨模块同步判定 |
+| `binanceSource = 'oil'`（复用原油 Binance） | **主线程，与现在完全相同** | 原生跨所 `checkExternalNativeConflict`、Apyx `peerBusySymbols` 需要与接针 `busySymbols()` 同步互判（L205）；跨线程镜像存在检查与下单之间的空窗，本期不做 |
+
+页面换绑在两种身份间切换时，沿用现有「代」机制：旧代完整 `drain` 并退出（工作线程等 `exit` 事件）后才起新代，同一时刻只有一个引擎、一个库写者。
+
+**主线程保留**：`openAsterWick` 的身份解析、页面录入凭据与 `setup`/`reset`、`holdAccountLocks`（抽象套接字，跨线程同样排他）、地址冲突检查（`otherAddresses`、`asterWalletAddresses`）、模块开关、`/api/aster-wick/*` 路由与 CSRF、只读令牌、飞书告警发送、服务停止时的 `drain` 编排。
+
+**工作线程拥有**：`aster-wick.sqlite` 与录制库的唯一写连接、`WickEngine` 全部组件、自己的 `AsterClient`（只服务接针专用 signer，并发度 4）与 `AsterTradingConnector`、Binance 连接器、Aster 用户流、Binance/Aster 公开 WS、录制子线程。
+
+### 18.3 线程间协议（`MessagePort`，结构化克隆）
+
+- **启动**：`workerData` 只带身份所需的 Aster/Binance 凭据、账户绑定、状态目录、`allowAutoResume` 与共享预算的 `SharedArrayBuffer`；`env: {}`、`execArgv` 只保留类型擦除所需参数，凭据不进环境变量与命令行（L207/L211）。`resourceLimits.maxOldGenerationSizeMb` 设 384。
+- **主线程 → 工作线程（请求/应答，带序号与超时）**：页面读视图（`universe`、`history`、`telemetry`、`recording*`、`positionOrders`）、页面写命令（`saveConfig`、`start`、`pause`、`stop`、`emergencyCancel`、`forceUnwindPosition`、`dismissPosition`）、`tryBeginDeactivate`（在工作线程内原子判定并置 `draining`，主线程等应答）、`beginStop`、`drain`。读视图超时 10 秒返回 503；写命令发出后应答丢失按 L204 返回结果未知，页面按原请求号查询（写命令本就带 `requestId` 幂等）。
+- **工作线程 → 主线程（推送）**：
+  - 状态镜像：`stateView`、`busy()`、`busySymbols()`、`isHalted()`、`deactivationBlockers()`、用户流连接状态、工作线程事件循环延迟（均值 / p99 / 最大），状态变化时立即推送，另每秒一次兜底。主线程的同步接口（`views.state`、`busy`、`busySymbols`、`oilSwitchBlockers`、服务器状态）读镜像。专用账户身份下 `usesOilBinance()` 为假，镜像滞后不影响 L205。
+  - 日志与告警：转交主线程 `hooks.log` / `hooks.notify`。
+  - 就绪：冷启动核验完成后发 `ready`，主线程此后才把写命令转发过去（保持「核验完成前不暴露写路由」）。
+- **`tradeRequestStatus`**（同步接口）：主线程对 `aster-wick.sqlite` 开一条只读连接（WAL，按 L063 只读、不建表、不写），只查命令表。
+
+### 18.4 Aster 请求权重跨线程共享
+
+接针现在与配对、拆单共用执行进程的 `RequestBudget`（本进程每分钟上限、ADL 预留、交易所回报的出口 IP 权重与冷却）。工作线程用自己的 `AsterClient` 后必须继续共用同一份额度，否则 ADL 预留会被接针挤占：
+
+- 新增 `SharedRequestBudget`，接口与 `RequestBudget` 相同，状态放在 `SharedArrayBuffer`：按 100 ms 分桶的 60 秒滑动窗口、本分钟最高 IP 回报、冷却截止时刻与原因编号；`take`/`observe`/`cooldown` 在 `Atomics.compareExchange` 自旋锁内完成（临界区只做整数加减，无等待）。
+- 分桶让过期权重最多晚 100 ms 释放，只会更保守，不会超额。ADL 车道仍只在主线程使用。
+- 执行进程 `main.ts` 用它替换现有 `RequestBudget` 实例，单线程行为与现在等价；`RequestBudget` 原类保留给其他只在本线程使用的场合。
+
+### 18.5 工作线程异常退出
+
+- 工作线程 `error`/`exit`（含内存超限）而非受控 `drain` 时，主线程：
+  1. 立即把镜像置为「接针不可用」，`busy()` 返回阻断原因，模块开关与换绑拒绝；
+  2. 用主线程的 `AsterClient` 与接针 Aster 凭据，对镜像里最后一次已知有活动挂单的每个标的发 `DELETE /fapi/v3/allOpenOrders`（专用账户，不会误伤其他模块；`wk-u*` 平仓单一并撤掉，由下次冷启动按持仓重建），失败按 L206 有界重试并告警；
+  3. 飞书加急告警「Aster 接针工作线程异常退出，已撤挂单，请核对持仓」，阶段置 `error`，**不自动重启**，与现在引擎异常「降级停用」一致；用户在页面重新启用时走正常冷启动核验（`inflight`/`unknown` 对冲单核验、孤儿 `wk-*` 清理）。
+- 在途 Binance 对冲单随线程消失时，`wick_hedges(status='inflight')` 已在发出前落库（L095），冷启动按原 `clientOrderId` 核验，语义不变。
+
+### 18.6 影响面（待改文件）
+
+- 新增：`src/aster-wick/worker-protocol.ts`（消息类型与校验）、`src/aster-wick/worker-main.ts`（工作线程入口：建连接器、引擎、用户流、消息循环、事件循环延迟采样）、`src/service/aster-wick-thread.ts`（主线程侧：起线程、请求/应答、状态镜像、异常撤单）、`src/live/shared-budget.ts`（`SharedRequestBudget`）、`test/aster-wick-thread.test.ts`、`test/shared-budget.test.ts`。
+- 修改：`src/service/aster-wick.ts`（把一代引擎抽成「引擎句柄」接口，按身份选主线程或工作线程实现）、`src/aster-wick/engine.ts`（状态变化回调，供工作线程推镜像）、`src/service/main.ts`（共享预算实例、传给接针）、`src/live/aster-client.ts`（预算类型改为接口）、`scripts/test.ts`、`docs/aster-wick.md`、`docs/live-results.md`。
+- 明确不改：`aster-wick.sqlite` 与录制库表结构（零迁移）、对冲/平仓/撤改挂状态机、`deploy/`（systemd、安装器、组件指纹）、`web/` 页面、其他交易模块、复用原油 Binance 时的全部行为。
+
+### 18.7 失败表现与回滚
+
+- **回滚基线**：`v0.239.0`（`sudo bash install.sh --version v0.239.0`）。无库迁移、无部署改动；实盘时先在页面急停撤单并结清在途持仓再回滚。
+- **典型失败**：工作线程起不来（类型擦除加载失败、`SharedArrayBuffer` 不可用）→ 本代失败、模块降级停用并告警，不影响执行进程其他模块；消息应答超时 → 读视图 503、写命令结果未知按原号查；共享预算锁异常（理论上不会）→ `take` 拒绝请求，表现为接口额度不足而非超额。
+- **观测**：状态视图新增 `thread: 'worker' | 'main'` 与工作线程事件循环延迟，用来确认收益；`live-results.md` 登记待实测项：实盘对冲 `prepMs` 与 `roundTripMs` 的 p99 升级前后对比、线程异常退出撤单演练。
+
+### 18.8 本期不做
+
+- 复用原油 Binance 身份的工作线程化（需要跨线程 L205 预留协议，单独立项）。
+- 拆成独立 systemd 服务（发版隔离，见第 16 节之后的讨论）。
+- 工作线程异常后自动重启。
+- Binance 对冲改走 `ws-fapi`（Portfolio Margin 不支持，第 16 节已排除）。

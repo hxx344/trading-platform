@@ -1,4 +1,4 @@
-// Main-thread side of the aster-wick engine worker (docs/aster-wick.md section 17): spawns the worker, forwards page
+// Main-thread side of the aster-wick engine worker (docs/aster-wick.md section 18): spawns the worker, forwards page
 // reads and numbered writes as request/reply pairs, keeps the state mirror that the executor's synchronous interfaces
 // read, and reports how the worker ended so the manager can tell a drained exit from a crash.
 import { Worker } from 'node:worker_threads';

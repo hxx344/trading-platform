@@ -1,18 +1,18 @@
-// aster-wick engine worker thread (docs/aster-wick.md section 17): runs one engine generation for a dedicated Binance
-// identity on its own event loop: its own AsterClient on the shared request budget, the Aster user stream, the
+// aster-wick engine worker thread (docs/aster-wick.md section 18): runs one engine generation for a dedicated Binance
+// identity on its own event loop: its own AsterClient on its own request budget, the Aster user stream, the
 // Binance hedge connector, both public feeds, and the only write connection to aster-wick.sqlite.
 // Spawned by src/service/aster-wick-thread.ts with `env: {}` and `execArgv: []` (L207/L211).
 import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { isMainThread, parentPort, workerData } from 'node:worker_threads';
-import { AsterClient } from '../aster/client.ts';
+import { AsterClient, RequestBudget } from '../aster/client.ts';
 import { AsterTradingConnector } from '../aster/trading.ts';
 import { ContractError } from '../contracts.ts';
 import type { RunContext } from '../executor-module.ts';
 import { createBinanceConnector } from '../live/binance.ts';
-import { SharedRequestBudget } from '../live/shared-budget.ts';
 import { runUserStream } from '../service/stream.ts';
 import { WickEngine } from './engine.ts';
 import { readVenueBinanceL205 } from './scanner.ts';
+import { WICK_WORKER_BUDGET } from './worker-protocol.ts';
 import { credentialsFingerprintMatches } from './setup.ts';
 import { sanitizeErrorText } from './types.ts';
 import {
@@ -217,7 +217,7 @@ export async function runWickWorker(port: WickWorkerPort, data: WickWorkerData, 
 
 /** The production engine for a dedicated Binance identity. */
 export const buildWickWorkerEngine: WickWorkerBuild = (data, hooks) => {
-  const client = new AsterClient({ budget: SharedRequestBudget.attach(data.budget) });
+  const client = new AsterClient({ budget: new RequestBudget(WICK_WORKER_BUDGET) });
   client.setSignerConcurrency(data.aster.signer, data.signerConcurrency);
   const user = data.aster.user.toLowerCase();
   const asterTrading = new AsterTradingConnector({

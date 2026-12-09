@@ -18,7 +18,6 @@ import type { WickRecordingSinkFactory } from '../aster-wick/recorder.ts';
 import type { WickRecordingExportQuery } from '../aster-wick/recording-store.ts';
 import { clearWickRuntimeState, openWickLedgerReader, openWickStore } from '../aster-wick/store.ts';
 import { WICK_WORKER_KIND, type LoopDelayMs, type WickWorkerRead, type WickWorkerWrite } from '../aster-wick/worker-protocol.ts';
-import { SharedRequestBudget } from '../live/shared-budget.ts';
 import { WickEngineThread, spawnWickWorker, type SpawnWickWorker, type WickWorkerExit } from './aster-wick-thread.ts';
 import type { WebSocketFactory } from '../aster-wick/binance-feed.ts';
 import { readLocalBinanceL205, readVenueBinanceL205 } from '../aster-wick/scanner.ts';
@@ -84,7 +83,7 @@ export interface AsterWickOptions {
   createBinance?: (creds: LiveCredentials) => VenueConnector;
   recordingSinkFactory?: (retentionMs: number) => WickRecordingSinkFactory;
   /**
-   * Where a dedicated-Binance generation runs (docs/aster-wick.md 17.2). 'auto' (default) uses the worker thread unless
+   * Where a dedicated-Binance generation runs (docs/aster-wick.md 18.2). 'auto' (default) uses the worker thread unless
    * a test injects connectors, fetch, sockets or a clock above, which cannot cross the thread boundary; 'main' never does.
    */
   engineThread?: 'auto' | 'main';
@@ -92,7 +91,7 @@ export interface AsterWickOptions {
   spawnEngineWorker?: SpawnWickWorker;
   /** How long a stopping worker may take to drain and exit before it is terminated and handled as a crash. */
   workerExitWaitMs?: number;
-  /** Bounds of the crash cleanup (docs/aster-wick.md 17.5); tests shorten them. */
+  /** Bounds of the crash cleanup (docs/aster-wick.md 18.5); tests shorten them. */
   crashCancelRetryDelaysMs?: readonly number[];
   crashCancelDeadlineMs?: number;
 }
@@ -112,7 +111,7 @@ interface ResolvedIdentity {
   updatedAt: number | null;
 }
 
-/** Where the running engine lives, and the worker's own event-loop delay (docs/aster-wick.md 17.7). */
+/** Where the running engine lives, and the worker's own event-loop delay (docs/aster-wick.md 18.7). */
 export interface WickThreadView {
   thread: 'worker' | 'main';
   workerLoopDelayMs: LoopDelayMs | null;
@@ -199,7 +198,7 @@ export function openAsterWick(
   let storedFileOnDisk = false;
   let engine: WickEngine | null = null;
   let streamConnected = false;
-  /** Bridge of a worker-thread generation once its cold start is done (docs/aster-wick.md 17); null otherwise. */
+  /** Bridge of a worker-thread generation once its cold start is done (docs/aster-wick.md 18); null otherwise. */
   let threadHandle: WickEngineThread | null = null;
   /** The current worker generation's bridge from spawn to exit, so a stop reaches it before it is ready. */
   let currentThread: WickEngineThread | null = null;
@@ -690,7 +689,7 @@ export function openAsterWick(
     };
   };
 
-  /** Numbered-write lookup in the worker's ledger through a read-only connection (docs/aster-wick.md 17.3). */
+  /** Numbered-write lookup in the worker's ledger through a read-only connection (docs/aster-wick.md 18.3). */
   const workerCommandStatus = (operation: string, requestId: string, subject: string): TradeRequestResolution => {
     let reader: ReturnType<typeof openWickLedgerReader>;
     try { reader = openWickLedgerReader(dir); } catch { return { state: 'unavailable' }; }
@@ -856,7 +855,7 @@ export function openAsterWick(
   }
 
   /**
-   * One generation on the engine worker thread (dedicated Binance identity, docs/aster-wick.md 17). The worker owns the
+   * One generation on the engine worker thread (dedicated Binance identity, docs/aster-wick.md 18). The worker owns the
    * engine, the user stream and the ledger writer; this side holds the account locks, forwards calls once the worker
    * reports `ready`, and after the worker ends tells a drained exit from a crash, cancelling the account's orders itself
    * after a crash.
@@ -880,10 +879,6 @@ export function openAsterWick(
 
       const allowAutoResume = nextGenAllowAutoResume;
       nextGenAllowAutoResume = true;
-      const budget = source.asterClient.requestBudget;
-      if (!(budget instanceof SharedRequestBudget)) {
-        throw new Error('执行进程的 Aster 请求额度不在共享内存中，无法启动接针工作线程');
-      }
       const spawned = (options.spawnEngineWorker ?? spawnWickWorker)({
         kind: WICK_WORKER_KIND,
         dataDir: dir,
@@ -894,7 +889,6 @@ export function openAsterWick(
         managed: id.managed,
         credentialsFingerprint: id.managed ? null : activeFingerprint,
         allowAutoResume,
-        budget: budget.buffer,
         signerConcurrency: ASTER_WICK_SIGNER_CONCURRENCY,
       });
       const started = new WickEngineThread(spawned, {
@@ -965,7 +959,7 @@ export function openAsterWick(
   }
 
   /**
-   * After a worker crash (docs/aster-wick.md 17.5): cancel every open order of the dedicated Aster account from the
+   * After a worker crash (docs/aster-wick.md 18.5): cancel every open order of the dedicated Aster account from the
    * main thread, alert, and leave the module stopped. Returns the outcome for the page's error line.
    */
   async function cleanUpAfterCrash(id: ResolvedIdentity, thread: WickEngineThread, exit: WickWorkerExit): Promise<string> {

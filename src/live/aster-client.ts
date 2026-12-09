@@ -53,35 +53,9 @@ export interface BudgetOptions {
  * process yields once the shared IP nears the limit, keeping the last part for ADL.
  */
 export const IP_CEILING = 2_100;
-export const IP_CEILING_ADL = 2_350;
+const IP_CEILING_ADL = 2_350;
 
-/** A snapshot of the request budget for status pages. */
-export interface RequestBudgetState {
-  usedLastMinute: number; limitPerMinute: number; adlReserve: number; ipUsedThisMinute: number | null;
-  ipCeiling: number; ipCeilingAdl: number; coolingUntil: number | null; reason: string | null;
-}
-
-/**
- * What the client needs from a request budget. `RequestBudget` keeps it in this thread; `SharedRequestBudget`
- * (src/live/shared-budget.ts) keeps the same state in shared memory so a worker thread spends the same weight.
- */
-export interface AsterRequestBudget {
-  readonly limitPerMinute: number;
-  readonly adlReserve: number;
-  /** Returns the refusal message, or null after recording the weight as spent. */
-  take(weight: number, priority: Priority): string | null;
-  observe(weight: number): void;
-  cooldown(ms: number, reason: string): void;
-  state(): RequestBudgetState;
-}
-
-/** Same checks as the budget's constructor; shared by both budgets. */
-export function validateBudgetLimits(limitPerMinute: number, adlReserve: number): void {
-  if (!Number.isSafeInteger(limitPerMinute) || limitPerMinute < 100 || limitPerMinute > 2400) throw new Error('ASTER 每分钟请求权重上限须为 100–2400');
-  if (!Number.isSafeInteger(adlReserve) || adlReserve < 0 || adlReserve >= limitPerMinute) throw new Error('ADL 保留权重须为非负整数且小于每分钟上限');
-}
-
-export class RequestBudget implements AsterRequestBudget {
+export class RequestBudget {
   private readonly spent: { at: number; weight: number }[] = [];
   /** The exit IP's weight this minute as the venue last reported it (X-MBX-USED-WEIGHT-1M), workbench use included. */
   private reported: { minute: number; weight: number } | null = null;
@@ -91,7 +65,8 @@ export class RequestBudget implements AsterRequestBudget {
   readonly adlReserve: number;
   private readonly now: () => number;
   constructor({ limitPerMinute, adlReserve, now = Date.now }: BudgetOptions) {
-    validateBudgetLimits(limitPerMinute, adlReserve);
+    if (!Number.isSafeInteger(limitPerMinute) || limitPerMinute < 100 || limitPerMinute > 2400) throw new Error('ASTER 每分钟请求权重上限须为 100–2400');
+    if (!Number.isSafeInteger(adlReserve) || adlReserve < 0 || adlReserve >= limitPerMinute) throw new Error('ADL 保留权重须为非负整数且小于每分钟上限');
     this.limitPerMinute = limitPerMinute; this.adlReserve = adlReserve; this.now = now;
   }
   private used(at: number): number {
@@ -122,7 +97,7 @@ export class RequestBudget implements AsterRequestBudget {
     if (until > this.coolUntil) { this.coolUntil = until; this.coolReason = reason; }
   }
   /** ipUsedThisMinute: the venue's last report for the current minute (workbench use included), null without one. */
-  state(): RequestBudgetState {
+  state(): { usedLastMinute: number; limitPerMinute: number; adlReserve: number; ipUsedThisMinute: number | null; ipCeiling: number; ipCeilingAdl: number; coolingUntil: number | null; reason: string | null } {
     const at = this.now();
     return {
       usedLastMinute: this.used(at), limitPerMinute: this.limitPerMinute, adlReserve: this.adlReserve,
@@ -165,7 +140,7 @@ function retryAfterMs(reply: HttpReply & { retryAfter?: string | null }): number
 }
 
 /** null for a success answer; otherwise what the answer proves. Also starts the budget's back-off on rate limits. */
-export function classify(reply: HttpReply & { retryAfter?: string | null }, rejections: ReadonlySet<number>, budget: Pick<AsterRequestBudget, 'cooldown'>, label: string): Failure | null {
+export function classify(reply: HttpReply & { retryAfter?: string | null }, rejections: ReadonlySet<number>, budget: RequestBudget, label: string): Failure | null {
   const data = reply.data;
   const raw = isRecord(data) ? data.code : undefined;
   const code = typeof raw === 'number' && Number.isSafeInteger(raw) ? raw : null;
@@ -195,7 +170,7 @@ const LANE_ORDER: readonly Lane[] = ['adl', 'urgent', 'normal'];
 
 // ---- client ---------------------------------------------------------------------------------------
 export interface AsterClientOptions {
-  budget: AsterRequestBudget;
+  budget: RequestBudget;
   fetchImpl?: FetchLike;
   /** Per HTTP exchange. */
   timeoutMs?: number;
@@ -222,7 +197,7 @@ export interface SignedRequest {
  * refusal there or by the budget proves nothing was sent. From the fetch call on, a mutation's failure is uncertain.
  */
 export class AsterClient {
-  private readonly budget: AsterRequestBudget;
+  private readonly budget: RequestBudget;
   private readonly fetchImpl: FetchLike;
   private readonly timeoutMs: number;
   private readonly microseconds: () => bigint;
@@ -249,7 +224,7 @@ export class AsterClient {
     this.base = base;
     this.defaultMaxConcurrentPerSigner = maxConcurrentPerSigner;
   }
-  get requestBudget(): AsterRequestBudget { return this.budget; }
+  get requestBudget(): RequestBudget { return this.budget; }
 
   /** Configures bounded in-flight concurrency for one dedicated API signer (1–16; default 1). */
   setSignerConcurrency(signer: string, limit: number): void {

@@ -201,7 +201,7 @@ export interface WickStateView {
   updatedAt: number;
 }
 
-/** How a numbered command records its caller (read back by the main thread's ledger reader, docs/aster-wick.md 17.3). */
+/** How a numbered command records its caller (read back by the main thread's ledger reader, docs/aster-wick.md 18.3). */
 export const wickSessionHash = (sessionId: string): string => createHash('sha256').update(sessionId).digest('hex');
 const sessionHash = wickSessionHash;
 

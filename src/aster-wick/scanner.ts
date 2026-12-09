@@ -608,7 +608,7 @@ export function readLocalBinanceL205(db: LocalL205Db, binanceAccountKey: string)
 
 /**
  * L205 exclusions read from the Binance account itself: symbols with a position or an open order that this engine's
- * own live positions do not explain. Shared by the main-thread engine and the worker thread (docs/aster-wick.md 17).
+ * own live positions do not explain. Shared by the main-thread engine and the worker thread (docs/aster-wick.md 18).
  */
 export async function readVenueBinanceL205(
   binance: Pick<VenueConnector, 'nativePositions' | 'allOpenOrderSymbols'>,

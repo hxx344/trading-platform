@@ -1,4 +1,4 @@
-// Messages between the executor's main thread and the aster-wick engine worker thread (docs/aster-wick.md section 17.3).
+// Messages between the executor's main thread and the aster-wick engine worker thread (docs/aster-wick.md section 18.3).
 // Everything crosses by structured clone; credentials travel only in workerData (never env or argv, L207/L211).
 import { ContractError, type AccountBinding } from '../contracts.ts';
 import type { AsterCredentials } from '../live/aster-client.ts';
@@ -12,6 +12,13 @@ export const WICK_WORKER_EXIT_DRAINED = 0;
 /** Exit code after the engine failed to start or run and was drained; a `failed` message carries why. */
 export const WICK_WORKER_EXIT_FAILED = 3;
 
+/**
+ * The worker's own Aster request budget (docs/aster-wick.md 18.4). It is not shared with the main thread: the ASTER pair
+ * module is retired, so no ADL reserve is kept here, and 1800 of the venue's 2400 per-IP weight leaves room for the
+ * main thread's unwind and native-spread calls. Both budgets still back off on the venue-reported IP weight (IP_CEILING).
+ */
+export const WICK_WORKER_BUDGET = { limitPerMinute: 1_800, adlReserve: 0 } as const;
+
 export interface WickWorkerData {
   kind: typeof WICK_WORKER_KIND;
   dataDir: string;
@@ -23,8 +30,6 @@ export interface WickWorkerData {
   /** Page-entered credentials: the file the worker re-checks before starts and quotes (L207); null when managed. */
   credentialsFingerprint: CredentialsFileFingerprint | null;
   allowAutoResume: boolean;
-  /** SharedRequestBudget memory of the executor (docs/aster-wick.md 17.4). */
-  budget: SharedArrayBuffer;
   /** In-flight signed requests for the wick API signer on the worker's own AsterClient. */
   signerConcurrency: number;
 }
@@ -71,7 +76,7 @@ export type WickWorkerMessage =
 export function isWickWorkerData(value: unknown): value is WickWorkerData {
   if (value === null || typeof value !== 'object') return false;
   const data = value as Partial<WickWorkerData>;
-  return data.kind === WICK_WORKER_KIND && typeof data.dataDir === 'string' && data.budget instanceof SharedArrayBuffer
+  return data.kind === WICK_WORKER_KIND && typeof data.dataDir === 'string'
     && typeof data.aster?.user === 'string' && typeof data.binanceBinding?.accountId === 'string';
 }
 

@@ -1014,7 +1014,7 @@ export function clearWickRuntimeState(dir: string): void {
 
 /**
  * Read-only view of aster-wick.sqlite for the main thread while the worker thread owns the writer (docs/aster-wick.md
- * 17.3): never creates the file or a table and never writes (L063). Null when the ledger does not exist yet.
+ * 18.3): never creates the file or a table and never writes (L063). Null when the ledger does not exist yet.
  */
 export function openWickLedgerReader(dir: string): { command(requestId: string): WickCommandRecord | null; liveOrderSymbols(): string[]; close(): void } | null {
   const file = join(dir, WICK_DB_FILE);

@@ -318,7 +318,6 @@
   "test/samples.test.ts": 179,
   "test/service.test.ts": 9339,
   "test/sessions.test.ts": 43,
-  "test/shared-budget.test.ts": 400,
   "test/store.test.ts": 350,
   "test/summary.test.ts": 118,
   "test/trade-request-contract.test.ts": 18,

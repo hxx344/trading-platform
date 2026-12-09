@@ -1,4 +1,4 @@
-// Aster wick engine on a worker thread (docs/aster-wick.md section 17): protocol, mirror, numbered writes, crash
+// Aster wick engine on a worker thread (docs/aster-wick.md section 18): protocol, mirror, numbered writes, crash
 // cleanup and manager wiring. Uses fake engines and stub venues only; nothing reaches a real exchange.
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -8,8 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { Worker } from 'node:worker_threads';
-import { AsterClient, type AsterCredentials } from '../src/live/aster-client.ts';
-import { SharedRequestBudget } from '../src/live/shared-budget.ts';
+import { AsterClient, RequestBudget, type AsterCredentials } from '../src/live/aster-client.ts';
 import { addressOf } from '../src/aster/eip712.ts';
 import type { EngineAsterApi } from '../src/aster-wick/engine.ts';
 import { wickSessionHash } from '../src/aster-wick/engine.ts';
@@ -38,11 +37,11 @@ async function waitFor(check: () => boolean, label = '条件', timeoutMs = 5_000
   }
 }
 
-function workerData(dir: string, budget = new SharedRequestBudget({ limitPerMinute: 1200, adlReserve: 200 })): WickWorkerData {
+function workerData(dir: string): WickWorkerData {
   return {
     kind: WICK_WORKER_KIND, dataDir: dir, asterAccountName: 'wick-1', aster: ASTER, binanceBinding: BINDING,
     binanceCredentials: { apiKey: 'k', apiSecret: 's' }, managed: true, credentialsFingerprint: null, allowAutoResume: true,
-    budget: budget.buffer, signerConcurrency: 4,
+    signerConcurrency: 4,
   };
 }
 
@@ -288,7 +287,7 @@ function openManager(dir: string, spawn: SpawnWickWorker, aster: EngineAsterApi,
   const logs: string[] = [];
   const alerts: { category: string; text: string }[] = [];
   const locks = new Set<string>();
-  const client = new AsterClient({ budget: new SharedRequestBudget({ limitPerMinute: 1200, adlReserve: 200 }) });
+  const client = new AsterClient({ budget: new RequestBudget({ limitPerMinute: 1200, adlReserve: 200 }) });
   const manager = openAsterWick({
     config: { asterAccount: 'wick-1', binanceSource: 'dedicated', binanceAccount: BINDING },
     asterCredentials: ASTER,
@@ -332,7 +331,6 @@ test('管理器：专用 Binance 身份跑在工作线程，状态读镜像，�
     await waitFor(() => setupStage(manager).stage === 'ready', '工作线程就绪');
     assert.equal(bridge.spawned.length, 1);
     assert.equal(bridge.spawned[0]!.data.signerConcurrency, 4);
-    assert.ok(bridge.spawned[0]!.data.budget instanceof SharedArrayBuffer);
     assert.equal(manager.engine(), null, '主线程没有引擎实例');
     const state = manager.views.state() as { thread: string; status: string; workerLoopDelayMs: unknown };
     assert.equal(state.thread, 'worker');
@@ -452,7 +450,7 @@ test('管理器：页面换绑时工作线程内原子判定停用，运行中�
   const dir = tempDir();
   const engines: FakeEngineHandle[] = [];
   const bridge = inThread(fakeBuild({}, handle => { engines.push(handle); }));
-  const client = new AsterClient({ budget: new SharedRequestBudget({ limitPerMinute: 1200, adlReserve: 200 }) });
+  const client = new AsterClient({ budget: new RequestBudget({ limitPerMinute: 1200, adlReserve: 200 }) });
   const manager = openAsterWick({
     otherAddresses: () => [],
     asterClient: client,

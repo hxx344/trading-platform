@@ -2,17 +2,21 @@
 // live-mode isolation, HTTP export/auth routes, and shadow unwind order-detail reconciliation.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import type { Worker } from 'node:worker_threads';
 import type { VenueConnector } from '../src/connector.ts';
 import { ContractError, type AccountBinding } from '../src/contracts.ts';
 import type { ModuleJsonReply, ModuleReply, ModuleRequest } from '../src/module-routes.ts';
 import { createSimulatedVenues } from '../src/simulation.ts';
 import type { AsterAccountBalance, AsterContractSummary, AsterDepth, AsterPremiumIndex, AsterTicker24h, LimitMarketRule, LimitOrderReport } from '../src/aster/trading.ts';
-import type { WsLike } from '../src/aster-wick/binance-feed.ts';
+import { BinanceBookFeed, type WsLike } from '../src/aster-wick/binance-feed.ts';
 import { WickEngine, type EngineAsterApi } from '../src/aster-wick/engine.ts';
+import { WickHedger } from '../src/aster-wick/hedger.ts';
 import { asterWickHttp } from '../src/aster-wick/http.ts';
+import { positionOrdersView } from '../src/aster-wick/order-detail.ts';
 import {
   createDirectRecordingSink,
   createWorkerRecordingSink,
@@ -31,7 +35,9 @@ import {
   WICK_RECORDING_DAY_MS,
   WICK_RECORDING_SEQ_PER_MS,
 } from '../src/aster-wick/recording-store.ts';
+import { openWickStore } from '../src/aster-wick/store.ts';
 import { DEFAULT_WICK_CONFIG, normalizeWickConfig, type UniverseSnapshot } from '../src/aster-wick/types.ts';
+import { WickUnwinder } from '../src/aster-wick/unwinder.ts';
 import {
   configToDraft,
   formatBytes,
@@ -871,4 +877,603 @@ test('config normalization and frontend form helpers validate shadow recording f
 // Keep imported constants verified
 test('recording store key precision constant matches L214 spec', () => {
   assert.equal(WICK_RECORDING_SEQ_PER_MS, 1_000);
+});
+
+// ----------------------------------------------------------------------------------------------------
+// 6. Review-hardening failure-path regression tests (P1/P2/P3)
+// ----------------------------------------------------------------------------------------------------
+
+test('real SQLite full -> prune -> incremental vacuum recovers without bytesOf mock, closes stale sessions, and validates export bounds', () => {
+  const dir = tempDir();
+  try {
+    const dbFile = recordingDbPath(dir);
+    const store = openWickRecordingStore(dbFile);
+    let nowMs = 1_700_000_000_000;
+    // Use real SQLite page_count/freelist_count + WAL accounting (NO bytesOf mock!)
+    const writer = createWickRecordingWriter(store, {
+      retentionMs: WICK_RECORDING_DAY_MS,
+      maxBytes: 180_000,
+      minFreeBytes: 1,
+      freeBytesOf: () => 10_000_000_000,
+      now: () => nowMs,
+    });
+
+    // Open a session that will be left unclosed (simulating crash)
+    const startAck = writer.writeBatch({
+      batchId: 1,
+      sessions: [{ op: 'start', sessionId: 'wk-crash', at: nowMs, reason: 'shadow_start', configRevision: 1, configJson: '{}' }],
+      books: [],
+      trades: [],
+      scans: [],
+      events: [],
+    });
+    assert.equal(startAck.ok, true);
+
+    // Fill real SQLite pages past maxBytes (180 KB)
+    let batchId = 2;
+    let hitFull = false;
+    for (let round = 0; round < 20; round++) {
+      const books = Array.from({ length: 400 }, (_, i) => ({
+        venue: (i % 2) as 0 | 1,
+        symbol: 'ALGOUSDT',
+        recvMs: nowMs + round * 1000 + i,
+        srcMs: nowMs + round * 1000 + i,
+        bid: '0.19991234',
+        ask: '0.20015678',
+        bidQty: '12345.6789',
+        askQty: '23456.7891',
+      }));
+      const ack = writer.writeBatch({ batchId: batchId++, sessions: [], books, trades: [], scans: [], events: [] });
+      if (ack.full) {
+        hitFull = true;
+        break;
+      }
+    }
+    assert.equal(hitFull, true, 'real SQLite usage must hit maxBytes');
+
+    // Session start metadata still succeeds under full=true and closes orphaned session as 'interrupted'
+    const metaAck = writer.writeBatch({
+      batchId: batchId++,
+      sessions: [{ op: 'start', sessionId: 'wk-after-crash', at: nowMs + 50_000, reason: 'auto_resume', configRevision: 1, configJson: '{}' }],
+      books: [],
+      trades: [],
+      scans: [],
+      events: [],
+    });
+    assert.equal(metaAck.ok, true);
+    assert.equal(metaAck.full, true);
+
+    // Verify orphaned session was immediately closed with endReason='interrupted' before retention pruning removes it
+    const beforePruneSessions = queryWickRecordingSessions(dbFile, 10);
+    const crashed = beforePruneSessions.find(s => s.sessionId === 'wk-crash');
+    assert.ok(crashed);
+    assert.equal(crashed.endReason, 'interrupted');
+    assert.notEqual(crashed.endedAt, null);
+
+    // Advance past retention and run maintain() — real freelist + incremental_vacuum + WAL truncate must clear full
+    nowMs += 2 * WICK_RECORDING_DAY_MS;
+    const st = writer.maintain(nowMs);
+    assert.ok(st.pruned > 0);
+    assert.equal(st.full, false, 'real SQLite in-use bytes must recover from full after prune');
+
+    const sampleSnap: UniverseSnapshot = {
+      scannedAt: nowMs,
+      active: [{
+        symbol: 'ALGOUSDT', baseAsset: 'ALGO', tier: 'A' as const, score: 85,
+        asterVol24hUsd: 5_000_000, binanceVol24hUsd: 50_000_000,
+        asterDepth50BpsUsd: 50_000, binanceDepth50BpsUsd: 200_000,
+        binanceSlipBps: 2, asterMid: '0.2005', binanceMid: '0.2005',
+        liveBasisBps: 0, emaBasisBps: 0,
+        asterFundingRatePct: 0.01, binanceFundingRatePct: 0.01,
+        nextFundingTime: nowMs + 3_600_000, basisPaused: false, fundingPaused: false,
+        momentumCoolingUntil: null,
+        rules: {
+          symbol: 'ALGOUSDT', baseAsset: 'ALGO',
+          asterTickSize: '0.0001', asterQtyStep: '1', asterMinQty: '1', asterMaxQty: '1000000', asterMinNotional: '5',
+          asterPercentUp: '1.1', asterPercentDown: '0.9',
+          binanceTickSize: '0.0001', binanceQtyStep: '1', binanceMinQty: '1', binanceMaxQty: '1000000', binanceMaxMarketQty: '1000000',
+          binanceMinNotional: '5', commonQtyStep: '1',
+        },
+      }],
+      excluded: [{ symbol: 'BADUSDT', category: 'volume', reason: '成交量不足' }],
+      l205BlockedSymbols: [],
+      error: null,
+    };
+    const postRecover = writer.writeBatch({
+      batchId: batchId++,
+      sessions: [],
+      books: [{ venue: 0, symbol: 'ALGOUSDT', recvMs: nowMs, srcMs: nowMs, bid: '0.20', ask: '0.21', bidQty: '10', askQty: '10' }],
+      trades: [],
+      scans: [{ sessionId: 'wk-after-crash', snapshot: sampleSnap }],
+      events: [],
+    });
+    assert.equal(postRecover.ok, true);
+    assert.equal(postRecover.full, false);
+    store.close();
+
+    // Closed expired session 'wk-crash' must now be pruned by maintain()
+    const afterPruneSessions = queryWickRecordingSessions(dbFile, 10);
+    assert.equal(afterPruneSessions.some(s => s.sessionId === 'wk-crash'), false);
+
+    // Verify export bounds: from/to overflow rejected; scans max limit capped at 200 and batched query returns items
+    assert.throws(() => parseWickRecordingExportQuery(new URLSearchParams('table=books&symbol=ALGOUSDT&venue=aster&from=9007199254740000')), ContractError);
+    assert.throws(() => parseWickRecordingExportQuery(new URLSearchParams('table=scans&limit=201')), ContractError);
+    const scansParsed = parseWickRecordingExportQuery(new URLSearchParams('table=scans'));
+    assert.equal(scansParsed.limit, 200);
+    const scansRes = queryWickRecordingExport(dbFile, scansParsed);
+    assert.equal(scansRes.items.length, 1);
+    assert.equal(((scansRes.items[0] as { items: unknown[] }).items).length, 2);
+  } finally {
+    cleanDir(dir);
+  }
+});
+
+test('WS outage >60s suppresses stale keyframes and preserves L214 gap; syncSymbols stops keyframes for unsubscribed symbols', async () => {
+  const dir = tempDir();
+  try {
+    const dbFile = recordingDbPath(dir);
+    let nowMs = 1_700_000_000_000;
+    const rec = new WickShadowRecorder({
+      dbFile,
+      now: () => nowMs,
+      sinkFactory: ret => createDirectRecordingSink(dbFile, { retentionMs: ret, now: () => nowMs }),
+    });
+    await rec.startSession({ sessionId: 'wk-outage', reason: 'shadow_start', configRevision: 1, config: DEFAULT_WICK_CONFIG, at: nowMs });
+
+    // Record initial books for ALGOUSDT and DOGEUSDT on Aster
+    rec.recordAsterBook({ symbol: 'ALGOUSDT', bid: '0.200', ask: '0.201', mid: '0.2005', bidQty: '10', askQty: '10', updateId: 1, eventTime: nowMs, receivedAt: nowMs, monoAt: 1 }, null, 0);
+    rec.recordAsterBook({ symbol: 'DOGEUSDT', bid: '0.100', ask: '0.101', mid: '0.1005', bidQty: '10', askQty: '10', updateId: 1, eventTime: nowMs, receivedAt: nowMs, monoAt: 1 }, null, 0);
+    rec.flush(nowMs);
+
+    // Mark Aster WS outage and advance > 2 * keyframe interval without any live tick
+    rec.markOutage('aster', 'ws_disconnected', nowMs + 1_000);
+    nowMs += WICK_REC_KEYFRAME_MS + 5_000;
+    rec.flush(nowMs);
+    nowMs += WICK_REC_KEYFRAME_MS + 5_000;
+    rec.flush(nowMs);
+
+    // Unsubscribe DOGEUSDT via syncSymbols before recovery
+    rec.syncSymbols(['ALGOUSDT']);
+
+    // First real tick after outage arrives for ALGOUSDT
+    nowMs += 2_000;
+    rec.recordAsterBook({ symbol: 'ALGOUSDT', bid: '0.205', ask: '0.206', mid: '0.2055', bidQty: '12', askQty: '12', updateId: 2, eventTime: nowMs, receivedAt: nowMs, monoAt: 2 }, null, 0);
+    rec.flush(nowMs);
+
+    // Advance past another keyframe interval: ALGOUSDT gets 1 keyframe, DOGEUSDT gets 0
+    nowMs += WICK_REC_KEYFRAME_MS + 1_000;
+    rec.flush(nowMs);
+
+    await rec.endSession('stop', nowMs + 100);
+
+    const algoBooks = queryWickRecordingExport(dbFile, { table: 'books', symbol: 'ALGOUSDT', venue: 'aster', limit: 100 }).items as { bid: string | null; gap: boolean }[];
+    // Expected: [initial 0.200, gap(null), recovery 0.205, keyframe 0.205] — NO stale 0.200 keyframes during outage!
+    assert.equal(algoBooks.length, 4);
+    assert.equal(algoBooks[0]?.bid, '0.200');
+    assert.equal(algoBooks[1]?.gap, true);
+    assert.equal(algoBooks[2]?.bid, '0.205');
+    assert.equal(algoBooks[3]?.bid, '0.205');
+
+    const dogeBooks = queryWickRecordingExport(dbFile, { table: 'books', symbol: 'DOGEUSDT', venue: 'aster', limit: 100 }).items as { bid: string | null; gap: boolean }[];
+    // Expected: only the single initial row, zero keyframes after outage/unsubscribe
+    assert.equal(dogeBooks.length, 1);
+    assert.equal(dogeBooks[0]?.bid, '0.100');
+  } finally {
+    cleanDir(dir);
+  }
+});
+
+test('in-flight batch failure retroactively tags already-buffered pending rows with L214 gapBefore and new session resets counters', async () => {
+  const dir = tempDir();
+  try {
+    const dbFile = recordingDbPath(dir);
+    let nowMs = 1_700_000_000_000;
+    const store = openWickRecordingStore(dbFile);
+    const writer = createWickRecordingWriter(store, { retentionMs: WICK_RECORDING_DAY_MS, now: () => nowMs });
+    let holdNext = false;
+    const heldAcks: (() => void)[] = [];
+    const rec = new WickShadowRecorder({
+      dbFile,
+      now: () => nowMs,
+      sinkFactory: () => handlers => ({
+        post(batch) {
+          if (holdNext) {
+            holdNext = false;
+            heldAcks.push(() => handlers.ack({
+              batchId: batch.batchId,
+              ok: false,
+              written: { books: 0, trades: 0, events: 0, scans: 0 },
+              dropped: batch.books.length + batch.trades.length,
+              bytes: 0,
+              freeBytes: null,
+              full: false,
+              at: nowMs,
+              error: 'simulated_write_error',
+            }));
+            return true;
+          }
+          handlers.ack(writer.writeBatch(batch));
+          return true;
+        },
+        setRetentionMs() {},
+        async close() {},
+      }),
+    });
+
+    await rec.startSession({ sessionId: 'wk-s1', reason: 'shadow_start', configRevision: 1, config: DEFAULT_WICK_CONFIG, at: nowMs });
+    // Batch 1 commits initial book + trade
+    rec.recordAsterBook({ symbol: 'ALGOUSDT', bid: '0.200', ask: '0.201', mid: '0.2005', bidQty: '10', askQty: '10', updateId: 1, eventTime: nowMs, receivedAt: nowMs, monoAt: 1 }, null, 0);
+    rec.recordAsterTrade({ symbol: 'ALGOUSDT', aggTradeId: 1, price: '0.2005', qty: '5', isBuyerMaker: false, tradeTime: nowMs, receivedAt: nowMs, monoAt: 1 }, null, 0);
+    rec.flush(nowMs);
+    assert.equal(rec.status().written.books, 1);
+
+    // Batch 2 goes in-flight and will fail
+    holdNext = true;
+    nowMs += 100;
+    rec.recordAsterBook({ symbol: 'ALGOUSDT', bid: '0.202', ask: '0.203', mid: '0.2025', bidQty: '10', askQty: '10', updateId: 2, eventTime: nowMs, receivedAt: nowMs, monoAt: 2 }, null, 0);
+    rec.recordAsterTrade({ symbol: 'ALGOUSDT', aggTradeId: 2, price: '0.2025', qty: '5', isBuyerMaker: false, tradeTime: nowMs, receivedAt: nowMs, monoAt: 2 }, null, 0);
+    rec.flush(nowMs);
+
+    // While Batch 2 is STILL in-flight, Batch 3 ticks arrive into pendingBooks/pendingTrades without gapBefore
+    nowMs += 100;
+    rec.recordAsterBook({ symbol: 'ALGOUSDT', bid: '0.204', ask: '0.205', mid: '0.2045', bidQty: '10', askQty: '10', updateId: 3, eventTime: nowMs, receivedAt: nowMs, monoAt: 3 }, null, 0);
+    rec.recordAsterTrade({ symbol: 'ALGOUSDT', aggTradeId: 3, price: '0.2045', qty: '5', isBuyerMaker: false, tradeTime: nowMs, receivedAt: nowMs, monoAt: 3 }, null, 0);
+
+    // Now Batch 2 fails -> must retroactively mark pending Batch 3 first rows with gapBefore: true
+    assert.equal(heldAcks.length, 1);
+    heldAcks[0]!();
+
+    // Flush Batch 3
+    nowMs += 100;
+    rec.flush(nowMs);
+    assert.ok(rec.status().dropped >= 2);
+
+    // Starting a new session resets per-session written & dropped counters (P3-1)
+    await rec.startSession({ sessionId: 'wk-s2', reason: 'shadow_start', configRevision: 1, config: DEFAULT_WICK_CONFIG, at: nowMs + 100 });
+    assert.equal(rec.status().written.books, 0);
+    assert.equal(rec.status().dropped, 0);
+
+    // Stale queued startSession cancelled immediately by endSession (transitionEpoch)
+    const staleStart = rec.startSession({ sessionId: 'wk-s3', reason: 'shadow_start', configRevision: 1, config: DEFAULT_WICK_CONFIG, at: nowMs + 200 });
+    const stopAfter = rec.endSession('stop', nowMs + 201);
+    await Promise.all([staleStart, stopAfter]);
+    assert.equal(rec.isActive(), false);
+    store.close();
+
+    const books = queryWickRecordingExport(dbFile, { table: 'books', symbol: 'ALGOUSDT', venue: 'aster', limit: 20 }).items as { bid: string | null; gap: boolean }[];
+    assert.deepEqual(books.map(b => (b.gap ? 'GAP' : b.bid)), ['0.200', 'GAP', '0.204']);
+
+    const trades = queryWickRecordingExport(dbFile, { table: 'trades', symbol: 'ALGOUSDT', limit: 20 }).items as { price: string | null; gap: boolean }[];
+    assert.deepEqual(trades.map(t => (t.gap ? 'GAP' : t.price)), ['0.2005', 'GAP', '0.2045']);
+  } finally {
+    cleanDir(dir);
+  }
+});
+
+test('worker recording sink enforces 30s crash respawn backoff and close() timeout terminate()', async () => {
+  let nowMs = 1_700_000_000_000;
+  let spawnCount = 0;
+  let terminatedCount = 0;
+  const lostReasons: string[] = [];
+
+  class FakeWorker extends EventEmitter {
+    postMessage(_msg: unknown): void {}
+    async terminate(): Promise<number> {
+      terminatedCount++;
+      this.emit('exit', 1);
+      return 1;
+    }
+  }
+  const workers: FakeWorker[] = [];
+
+  const factory = createWorkerRecordingSink('/tmp/unused.sqlite', {
+    now: () => nowMs,
+    spawnWorker: () => {
+      spawnCount++;
+      const w = new FakeWorker();
+      workers.push(w);
+      return w as unknown as Worker;
+    },
+  });
+  const sink = factory({
+    ack() {},
+    storage() {},
+    lost(reason) { lostReasons.push(reason); },
+    log() {},
+  });
+
+  const dummyBatch = { batchId: 1, sessions: [], books: [], trades: [], scans: [], events: [] };
+  assert.equal(sink.post(dummyBatch), true);
+  assert.equal(spawnCount, 1);
+
+  // Crash worker -> triggers lost and 30s backoff
+  workers[0]!.emit('exit', 1);
+  assert.equal(lostReasons.length, 1);
+
+  // Within 30s cooldown: post returns false without respawning
+  nowMs += 15_000;
+  assert.equal(sink.post(dummyBatch), false);
+  assert.equal(spawnCount, 1);
+
+  // After 30s cooldown: respawns cleanly
+  nowMs += 16_000;
+  assert.equal(sink.post(dummyBatch), true);
+  assert.equal(spawnCount, 2);
+
+  // close(60ms) when worker ignores 'close' message must force terminate()
+  await sink.close(60);
+  assert.equal(terminatedCount, 1);
+});
+
+test('shadow unwind handles zero binanceQty and re-entrant partially-closed unwinding without duplicating orders or hedges', async () => {
+  const dir = tempDir();
+  try {
+    const store = openWickStore(dir);
+    const nowMs = 1_700_000_000_000;
+    const binWsFactory = makeMockWsFactory();
+    const liveFeed = new BinanceBookFeed({
+      now: () => nowMs,
+      monoNow: () => nowMs,
+      wsFactory: binWsFactory.factory,
+    });
+    liveFeed.setSymbols(['ALGOUSDT']);
+    liveFeed.start();
+    const binWs = binWsFactory.sockets[0]!;
+    binWs.emit('open');
+    binWs.emit('message', {
+      data: JSON.stringify({
+        stream: 'algousdt@bookTicker',
+        data: { s: 'ALGOUSDT', b: '0.2000', a: '0.2002', B: '1000', A: '1000', E: nowMs },
+      }),
+    });
+
+    const sim = createSimulatedVenues(() => nowMs);
+    const asterStub = makeFakeAster({ bid: '0.2000', ask: '0.2002' });
+    const hedger = new WickHedger({
+      binance: sim.binance,
+      binanceBinding: BINDING,
+      feed: liveFeed,
+      store,
+      getRules: () => undefined,
+      onHaltRequired: () => undefined,
+      onAlert: () => undefined,
+      now: () => nowMs,
+    });
+    const unwinder = new WickUnwinder({
+      asterAccountId: '0x1111111111111111111111111111111111111111',
+      aster: asterStub,
+      binance: sim.binance,
+      hedger,
+      feed: liveFeed,
+      store,
+      getUniverseEntry: () => undefined,
+      onHaltRequired: () => undefined,
+      onAlert: () => undefined,
+      now: () => nowMs,
+    });
+
+    // Case A: zero binanceQty shadow position
+    store.upsertPosition({
+      id: 'pos-zero-bin',
+      mode: 'shadow',
+      symbol: 'ALGOUSDT',
+      direction: 'long_aster',
+      status: 'hedged',
+      openedAt: nowMs - 10_000,
+      hedgedAt: nowMs - 10_000,
+      unwindingAt: null,
+      closedAt: null,
+      asterQty: '100',
+      asterAvgPrice: '0.1950',
+      asterNotional: '19.5',
+      binanceQty: '0',
+      binanceAvgPrice: null,
+      binanceNotional: '0',
+      asterClosedQty: '0',
+      asterCloseAvgPrice: null,
+      asterCloseNotional: '0',
+      binanceClosedQty: '0',
+      binanceCloseAvgPrice: null,
+      binanceCloseNotional: '0',
+      residualQty: '0',
+      entrySpreadBps: 250,
+      exitSpreadBps: null,
+      realizedPnlUsd: null,
+      feesUsd: null,
+      netPnlUsd: null,
+      attentionReason: null,
+      updatedAt: nowMs - 10_000,
+    });
+    store.upsertOrder({
+      clientOrderId: 'wk-c1-zero',
+      exchangeOrderId: 'shadow-wk-c1-zero',
+      mode: 'shadow',
+      symbol: 'ALGOUSDT',
+      role: 'catch',
+      orderType: 'GTX',
+      tier: 1,
+      side: 'buy',
+      price: '0.1950',
+      qty: '100',
+      filledQty: '100',
+      accountedQty: '100',
+      accountedNotional: '19.5',
+      avgPrice: '0.1950',
+      anchorPrice: '0.2000',
+      targetBps: 80,
+      status: 'filled',
+      statusAt: nowMs - 10_000,
+      reportAt: nowMs - 10_000,
+      accountedAt: nowMs - 10_000,
+      positionId: 'pos-zero-bin',
+      createdAt: nowMs - 10_000,
+      updatedAt: nowMs - 10_000,
+      closedAt: nowMs - 10_000,
+    });
+
+    await unwinder.forceUnwind('pos-zero-bin', DEFAULT_WICK_CONFIG, new AbortController().signal);
+    const posA = store.getPosition('pos-zero-bin');
+    // Zero Binance leg lacks Binance price evidence so pnlForPosition escalates to 'attention',
+    // while Aster unwind order is recorded cleanly and NO bogus zero-qty Binance unwind hedge is inserted.
+    assert.equal(posA?.status, 'attention');
+    assert.equal(posA?.asterClosedQty, '100');
+    assert.equal(posA?.binanceClosedQty, '0');
+    const asterOrdersA = store.listOrdersForPosition('pos-zero-bin').filter(o => o.role === 'unwind');
+    assert.equal(asterOrdersA.length, 1);
+    assert.ok(asterOrdersA[0]!.exchangeOrderId?.startsWith('shadow-'));
+    assert.equal(store.listHedgesForPosition('pos-zero-bin').length, 0);
+
+    // Case B: re-entrant partially-closed unwinding shadow position (100 of 200 already closed on both legs; remaining $20 >= $15 dust threshold)
+    store.upsertPosition({
+      id: 'pos-partial',
+      mode: 'shadow',
+      symbol: 'ALGOUSDT',
+      direction: 'long_aster',
+      status: 'unwinding',
+      openedAt: nowMs - 20_000,
+      hedgedAt: nowMs - 20_000,
+      unwindingAt: nowMs - 5_000,
+      closedAt: null,
+      asterQty: '200',
+      asterAvgPrice: '0.1950',
+      asterNotional: '39',
+      binanceQty: '200',
+      binanceAvgPrice: '0.2000',
+      binanceNotional: '40',
+      asterClosedQty: '100',
+      asterCloseAvgPrice: '0.2000',
+      asterCloseNotional: '20',
+      binanceClosedQty: '100',
+      binanceCloseAvgPrice: '0.2002',
+      binanceCloseNotional: '20.02',
+      residualQty: '0',
+      entrySpreadBps: 250,
+      exitSpreadBps: null,
+      realizedPnlUsd: null,
+      feesUsd: null,
+      netPnlUsd: null,
+      attentionReason: null,
+      updatedAt: nowMs - 5_000,
+    });
+    store.upsertOrder({
+      clientOrderId: 'wk-c1-part',
+      exchangeOrderId: 'shadow-wk-c1-part',
+      mode: 'shadow',
+      symbol: 'ALGOUSDT',
+      role: 'catch',
+      orderType: 'GTX',
+      tier: 1,
+      side: 'buy',
+      price: '0.1950',
+      qty: '200',
+      filledQty: '200',
+      accountedQty: '200',
+      accountedNotional: '39',
+      avgPrice: '0.1950',
+      anchorPrice: '0.2000',
+      targetBps: 80,
+      status: 'filled',
+      statusAt: nowMs - 20_000,
+      reportAt: nowMs - 20_000,
+      accountedAt: nowMs - 20_000,
+      positionId: 'pos-partial',
+      createdAt: nowMs - 20_000,
+      updatedAt: nowMs - 20_000,
+      closedAt: nowMs - 20_000,
+    });
+    store.upsertOrder({
+      clientOrderId: 'wk-u0-prev100',
+      exchangeOrderId: 'shadow-wk-u0-prev100',
+      mode: 'shadow',
+      symbol: 'ALGOUSDT',
+      role: 'unwind',
+      orderType: 'GTX',
+      tier: 0,
+      side: 'sell',
+      price: '0.2000',
+      qty: '100',
+      filledQty: '100',
+      accountedQty: '100',
+      accountedNotional: '20',
+      avgPrice: '0.2000',
+      anchorPrice: '0.2000',
+      targetBps: 0,
+      status: 'filled',
+      statusAt: nowMs - 5_000,
+      reportAt: nowMs - 5_000,
+      accountedAt: nowMs - 5_000,
+      positionId: 'pos-partial',
+      createdAt: nowMs - 5_000,
+      updatedAt: nowMs - 5_000,
+      closedAt: nowMs - 5_000,
+    });
+    store.insertHedge({
+      clientOrderId: 'wh-h1-part',
+      positionId: 'pos-partial',
+      mode: 'shadow',
+      role: 'hedge',
+      attempt: 1,
+      symbol: 'ALGOUSDT',
+      side: 'sell',
+      orderType: 'LIMIT_IOC',
+      limitPrice: '0.2000',
+      qty: '200',
+      filledQty: '200',
+      accountedNotional: '40',
+      avgPrice: '0.2000',
+      feeUsd: '0.0160',
+      status: 'filled',
+      remoteId: 'shadow-wh-h1-part',
+      sentAt: nowMs - 20_000,
+      ackAt: nowMs - 20_000,
+      fillTriggerAt: nowMs - 20_000,
+      error: null,
+    });
+    store.insertHedge({
+      clientOrderId: 'wh-u1-prev100',
+      positionId: 'pos-partial',
+      mode: 'shadow',
+      role: 'unwind',
+      attempt: 1,
+      symbol: 'ALGOUSDT',
+      side: 'buy',
+      orderType: 'LIMIT_IOC',
+      limitPrice: '0.2002',
+      qty: '100',
+      filledQty: '100',
+      accountedNotional: '20.02',
+      avgPrice: '0.2002',
+      feeUsd: '0.0080',
+      status: 'filled',
+      remoteId: 'shadow-wh-u1-prev100',
+      sentAt: nowMs - 5_000,
+      ackAt: nowMs - 5_000,
+      fillTriggerAt: nowMs - 5_000,
+      error: null,
+    });
+
+    await unwinder.forceUnwind('pos-partial', DEFAULT_WICK_CONFIG, new AbortController().signal);
+    const posB = store.getPosition('pos-partial');
+    assert.equal(posB?.status, 'closed');
+    assert.equal(posB?.asterClosedQty, '200');
+    assert.equal(posB?.binanceClosedQty, '200');
+    // Must only insert delta (100), never full 200 again
+    const unwindOrdersB = store.listOrdersForPosition('pos-partial').filter(o => o.role === 'unwind');
+    assert.equal(unwindOrdersB.length, 2);
+    assert.equal(unwindOrdersB.find(o => o.clientOrderId !== 'wk-u0-prev100')?.filledQty, '100');
+    const unwindHedgesB = store.listHedgesForPosition('pos-partial').filter(h => h.role === 'unwind');
+    assert.equal(unwindHedgesB.length, 2);
+    assert.equal(unwindHedgesB.find(h => h.clientOrderId !== 'wh-u1-prev100')?.filledQty, '100');
+    const asterViewB = positionOrdersView(store, 'pos-partial', { leg: 'aster', after: null, limit: 20, mode: 'shadow' });
+    const binViewB = positionOrdersView(store, 'pos-partial', { leg: 'binance', after: null, limit: 20, mode: 'shadow' });
+    assert.equal(asterViewB.totals.every(t => t.matches), true);
+    assert.equal(binViewB.totals.every(t => t.matches), true);
+    assert.deepEqual(asterViewB.gaps, []);
+    assert.deepEqual(binViewB.gaps, []);
+
+    liveFeed.stop();
+    store.close();
+  } finally {
+    cleanDir(dir);
+  }
 });

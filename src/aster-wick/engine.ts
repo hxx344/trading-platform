@@ -1865,6 +1865,7 @@ export class WickEngine {
       this.assertNotInterrupted(myGen, '停止');
       const activeLive = this.store.listActivePositions('live');
       if (activeLive.length > 0) {
+        await this.recorder.endSession('stop', this.now());
         this.status = 'paused';
         this.mode = 'live';
         this.pauseReason = `已撤清全部接针挂单，但仍有 ${activeLive.length} 笔未平实盘持仓，请先强平或待其平仓完成后再完全停止`;
@@ -1875,6 +1876,7 @@ export class WickEngine {
       // Keep running in paused mode if any live order failed cancel or remains non-terminal so stepOnce keeps sweeping/reconciling (Round-3 P0-1)
       const remainingLiveOrders = this.store.listActiveOrders('live').length;
       if (this.quoter.activeOrderCount() > 0 || remainingLiveOrders > 0) {
+        await this.recorder.endSession('stop', this.now());
         this.status = 'paused';
         if (remainingLiveOrders > 0) this.mode = 'live';
         this.pauseReason = `仍有 ${Math.max(this.quoter.activeOrderCount(), remainingLiveOrders)} 笔实盘挂单未确认撤清，已保持暂停继续补撤与对账`;
@@ -2185,6 +2187,7 @@ export class WickEngine {
   private syncPublicFeeds(symbols: readonly string[], ensureStarted: boolean): void {
     this.feed.setSymbols(symbols);
     this.asterFeed.setSymbols(symbols);
+    if (this.mode === 'shadow') this.recorder.syncSymbols(symbols);
     if (ensureStarted) {
       if (this.feed.health().startedAt === null) this.feed.start();
       if (this.asterFeed.health().startedAt === null) this.asterFeed.start();
@@ -2208,6 +2211,7 @@ export class WickEngine {
         this.feed.setSymbols(allSyms);
         this.asterFeed.setSymbols(allSyms);
         if (this.status === 'shadow' && this.mode === 'shadow') {
+          this.recorder.syncSymbols(allSyms);
           this.recorder.recordUniverseScan(snap);
         }
       }

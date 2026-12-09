@@ -476,39 +476,59 @@ export class WickUnwinder {
         const makerClose = config.unwindMode === 'maker_first' && !state.forcedIoc;
         const updatedShadow = this.store.tx(() => {
           const cur = this.store.getPosition(latestPos.id);
-          if (!cur || cur.status === 'closed' || cur.status === 'attention' || cur.status === 'hedging') return false;
-          const unwindOrderId = makeUnwindOrderId();
-          const astCloseNotional = mul(cur.asterQty, astClosePx);
-          const binCloseNotional = mul(cur.binanceQty, binClosePx);
-          this.store.upsertOrder({
-            clientOrderId: unwindOrderId,
-            exchangeOrderId: `shadow-${unwindOrderId}`,
-            mode: 'shadow',
-            symbol: cur.symbol,
-            role: 'unwind',
-            orderType: makerClose ? 'GTX' : 'IOC',
-            tier: 0,
-            side: cur.direction === 'long_aster' ? 'sell' : 'buy',
-            price: astClosePx,
-            qty: cur.asterQty,
-            filledQty: cur.asterQty,
-            accountedQty: cur.asterQty,
-            accountedNotional: astCloseNotional,
-            avgPrice: astClosePx,
-            anchorPrice: astClosePx,
-            targetBps: 0,
-            status: 'filled',
-            statusAt: at,
-            reportAt: at,
-            accountedAt: at,
-            positionId: cur.id,
-            createdAt: at,
-            updatedAt: at,
-            closedAt: at,
-          });
-          if (!isZero(cur.binanceQty)) {
+          if (!cur || cur.status === 'closed' || cur.status === 'attention' || cur.status === 'hedging') return 'skip' as const;
+          const remAster = sub(cur.asterQty, cur.asterClosedQty);
+          const remBin = sub(cur.binanceQty, cur.binanceClosedQty);
+          const hasRemAster = cmp(remAster, '0') > 0;
+          const hasRemBin = cmp(remBin, '0') > 0;
+          if (!hasRemAster && !hasRemBin) return 'already_closed' as const;
+
+          let nextAsterClosed: { qty: string; notional: string | null | undefined; avg: string | null } = {
+            qty: cur.asterClosedQty,
+            notional: cur.asterCloseNotional,
+            avg: cur.asterCloseAvgPrice,
+          };
+          if (hasRemAster) {
+            const unwindOrderId = makeUnwindOrderId();
+            const astDeltaNotional = mul(remAster, astClosePx);
+            this.store.upsertOrder({
+              clientOrderId: unwindOrderId,
+              exchangeOrderId: `shadow-${unwindOrderId}`,
+              mode: 'shadow',
+              symbol: cur.symbol,
+              role: 'unwind',
+              orderType: makerClose ? 'GTX' : 'IOC',
+              tier: 0,
+              side: cur.direction === 'long_aster' ? 'sell' : 'buy',
+              price: astClosePx,
+              qty: remAster,
+              filledQty: remAster,
+              accountedQty: remAster,
+              accountedNotional: astDeltaNotional,
+              avgPrice: astClosePx,
+              anchorPrice: astClosePx,
+              targetBps: 0,
+              status: 'filled',
+              statusAt: at,
+              reportAt: at,
+              accountedAt: at,
+              positionId: cur.id,
+              createdAt: at,
+              updatedAt: at,
+              closedAt: at,
+            });
+            nextAsterClosed = accrueFill(cur.asterClosedQty, cur.asterCloseAvgPrice, cur.asterCloseNotional, remAster, astDeltaNotional);
+          }
+
+          let nextBinClosed: { qty: string; notional: string | null | undefined; avg: string | null } = {
+            qty: cur.binanceClosedQty,
+            notional: cur.binanceCloseNotional,
+            avg: cur.binanceCloseAvgPrice,
+          };
+          if (hasRemBin) {
             const binUnwindId = `${WICK_HEDGE_PREFIX}u1-${randomBytes(5).toString('hex')}`;
-            const binFeeUsd = (Number(binCloseNotional) * BINANCE_TAKER_FEE_RATE).toFixed(4);
+            const binDeltaNotional = mul(remBin, binClosePx);
+            const binFeeUsd = (Number(binDeltaNotional) * BINANCE_TAKER_FEE_RATE).toFixed(4);
             this.store.insertHedge({
               clientOrderId: binUnwindId,
               positionId: cur.id,
@@ -519,9 +539,9 @@ export class WickUnwinder {
               side: cur.direction === 'long_aster' ? 'buy' : 'sell',
               orderType: 'LIMIT_IOC',
               limitPrice: binClosePx,
-              qty: cur.binanceQty,
-              filledQty: cur.binanceQty,
-              accountedNotional: binCloseNotional,
+              qty: remBin,
+              filledQty: remBin,
+              accountedNotional: binDeltaNotional,
               avgPrice: binClosePx,
               feeUsd: binFeeUsd,
               status: 'filled',
@@ -531,22 +551,24 @@ export class WickUnwinder {
               fillTriggerAt: at,
               error: null,
             });
+            nextBinClosed = accrueFill(cur.binanceClosedQty, cur.binanceCloseAvgPrice, cur.binanceCloseNotional, remBin, binDeltaNotional);
           }
+
           this.store.upsertPosition({
             ...cur,
             status: 'unwinding',
             unwindingAt: cur.unwindingAt ?? at,
-            asterClosedQty: cur.asterQty,
-            asterCloseAvgPrice: astClosePx,
-            asterCloseNotional: astCloseNotional,
-            binanceClosedQty: cur.binanceQty,
-            binanceCloseAvgPrice: binClosePx,
-            binanceCloseNotional: binCloseNotional,
+            asterClosedQty: nextAsterClosed.qty,
+            asterCloseAvgPrice: nextAsterClosed.avg,
+            asterCloseNotional: nextAsterClosed.notional,
+            binanceClosedQty: nextBinClosed.qty,
+            binanceCloseAvgPrice: nextBinClosed.avg,
+            binanceCloseNotional: nextBinClosed.notional,
             updatedAt: at,
           });
-          return true;
+          return 'closed_now' as const;
         });
-        if (updatedShadow) {
+        if (updatedShadow === 'closed_now') {
           const unwindSide: 'buy' | 'sell' = latestPos.direction === 'long_aster' ? 'sell' : 'buy';
           const exitSpreadNum = Number.isFinite(liveExitSpreadBps) ? Number(liveExitSpreadBps.toFixed(2)) : null;
           try {
@@ -575,6 +597,10 @@ export class WickUnwinder {
               },
             });
           } catch { /* recording must never affect unwinding */ }
+        }
+        if (updatedShadow !== 'skip') {
+          const unwindSide: 'buy' | 'sell' = latestPos.direction === 'long_aster' ? 'sell' : 'buy';
+          const exitSpreadNum = Number.isFinite(liveExitSpreadBps) ? Number(liveExitSpreadBps.toFixed(2)) : null;
           if (this.checkAndFinalizeClosed(latestPos.id)) {
             const finalPos = this.store.getPosition(latestPos.id);
             if (finalPos?.status === 'closed') {

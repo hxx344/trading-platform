@@ -122,7 +122,7 @@ export function recordingExportUrl(
   table: 'events' | 'scans',
   fromAt: number,
   after: string | null = null,
-  limit = 1_000,
+  limit = table === 'scans' ? 200 : 1_000,
 ): string {
   const qs = new URLSearchParams({
     table,

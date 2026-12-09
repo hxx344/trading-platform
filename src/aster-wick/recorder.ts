@@ -148,6 +148,7 @@ export function createWorkerRecordingSink(
     new Worker(new URL('./recording-worker.ts', import.meta.url), {
       workerData: data,
       env: {},
+      execArgv: [],
       resourceLimits: { maxOldGenerationSizeMb: 192 },
     }));
 
@@ -171,9 +172,12 @@ export function createWorkerRecordingSink(
         });
         worker = w;
         w.on('message', (msg: WickRecordingWorkerReply) => {
-          if (msg.type === 'ack') handlers.ack(msg.ack);
-          else if (msg.type === 'storage') handlers.storage(msg.status);
-          else if (msg.type === 'log') handlers.log(msg.line);
+          if (worker !== w) return;
+          try {
+            if (msg.type === 'ack') handlers.ack(msg.ack);
+            else if (msg.type === 'storage') handlers.storage(msg.status);
+            else if (msg.type === 'log') handlers.log(msg.line);
+          } catch { /* ignore */ }
         });
         w.on('error', err => {
           if (worker === w) {
@@ -303,6 +307,7 @@ export class WickShadowRecorder {
   private error: string | null = null;
   private lastErrorLogAt = -Infinity;
   private transitionQueue: Promise<void> = Promise.resolve();
+  private transitionEpoch = 0;
 
   constructor(options: WickShadowRecorderOptions) {
     this.dbFile = options.dbFile;
@@ -334,23 +339,38 @@ export class WickShadowRecorder {
       return this.endSession('recording_disabled', input.at);
     }
     const at = input.at ?? this.now();
+    const epoch = ++this.transitionEpoch;
     this.transitionQueue = this.transitionQueue.then(async () => {
+      if (epoch !== this.transitionEpoch) return;
       if (this.active && this.sessionId === input.sessionId && this.sink) {
         this.sink.setRetentionMs(input.config.shadowRecordingRetentionDays * WICK_RECORDING_DAY_MS);
         return;
       }
       if (this.sink) {
         await this.stopSinkInternal('session_replaced', at);
+        if (epoch !== this.transitionEpoch) return;
+      }
+      try {
+        this.openSink(input.config.shadowRecordingRetentionDays * WICK_RECORDING_DAY_MS);
+      } catch (err) {
+        this.active = false;
+        this.sink = null;
+        this.sessionId = null;
+        this.error = sanitizeErrorText(err, 160);
+        this.throttledErrorLog(`初始化录制通道失败：${this.error}`);
+        return;
       }
       this.active = true;
       this.sessionId = input.sessionId;
       this.error = null;
+      this.written = { books: 0, trades: 0, events: 0, scans: 0 };
+      this.dropped = 0;
       this.lastBook.clear();
       this.bookGapNeeded.clear();
       this.tradeGapNeeded.clear();
       this.spikeWindows.clear();
       this.lastNoisyEventAt.clear();
-      this.openSink(input.config.shadowRecordingRetentionDays * WICK_RECORDING_DAY_MS);
+      this.seenTradeSymbols.clear();
       this.pendingSessions.push({
         op: 'start',
         sessionId: input.sessionId,
@@ -386,8 +406,9 @@ export class WickShadowRecorder {
         at,
       });
     }
+    const epoch = ++this.transitionEpoch;
     this.transitionQueue = this.transitionQueue.then(() => {
-      if (!this.active || !this.sink) return;
+      if (epoch !== this.transitionEpoch || !this.active || !this.sink) return;
       this.sink.setRetentionMs(input.config.shadowRecordingRetentionDays * WICK_RECORDING_DAY_MS);
       this.pendingSessions.push({
         op: 'config',
@@ -404,11 +425,12 @@ export class WickShadowRecorder {
   /** Stop accepting new data, flush final batch, close session row, and close sink within graceMs. */
   endSession(reason: string, at?: number, graceMs = WICK_REC_CLOSE_MS): Promise<void> {
     const endAt = at ?? this.now();
-    // Synchronously fence ingestion so live/pause/stop callbacks never append after endSession is called
-    const wasActive = this.active;
+    // Synchronously fence ingestion & invalidate any older queued startSession
+    const epoch = ++this.transitionEpoch;
     this.active = false;
     this.transitionQueue = this.transitionQueue.then(async () => {
-      if (!wasActive && !this.sink) return;
+      if (epoch !== this.transitionEpoch) return;
+      if (!this.sink && !this.sessionId && !this.hasPending()) return;
       await this.stopSinkInternal(reason, endAt, graceMs);
     }, () => undefined);
     return this.transitionQueue;
@@ -512,6 +534,33 @@ export class WickShadowRecorder {
     } catch { /* never throw */ }
   }
 
+  /** Remove unsubscribed symbols from keyframe cache so stale books are never emitted after rotation. */
+  syncSymbols(activeSymbols: Iterable<string>): void {
+    try {
+      const keep = new Set<string>();
+      for (const s of activeSymbols) keep.add(s);
+      for (const legKey of [...this.lastBook.keys()]) {
+        const sep = legKey.indexOf(':');
+        const symbol = sep >= 0 ? legKey.slice(sep + 1) : legKey;
+        if (!keep.has(symbol)) {
+          this.lastBook.delete(legKey);
+          this.bookGapNeeded.add(legKey);
+        }
+      }
+      for (const sym of [...this.seenTradeSymbols]) {
+        if (!keep.has(sym)) {
+          this.seenTradeSymbols.delete(sym);
+          this.tradeGapNeeded.add(sym);
+        }
+      }
+      for (const k of [...this.lastNoisyEventAt.keys()]) {
+        const sep = k.indexOf(':');
+        const symbol = sep >= 0 ? k.slice(0, sep) : k;
+        if (!keep.has(symbol)) this.lastNoisyEventAt.delete(k);
+      }
+    } catch { /* never throw */ }
+  }
+
   markOutage(venue: 'binance' | 'aster' | 'all', reason: string, at: number = this.now()): void {
     if (!this.active) return;
     try {
@@ -597,6 +646,10 @@ export class WickShadowRecorder {
       if (this.inFlight) {
         await this.waitInFlight(Math.max(50, Math.min(500, deadline - Date.now())));
       }
+      // If prior inFlight timed out, clear slot so the final session-end batch can still be posted before close()
+      if (this.inFlight) {
+        this.inFlight = null;
+      }
       if (this.hasPending()) {
         this.postPendingBatch();
         if (this.inFlight) {
@@ -613,6 +666,11 @@ export class WickShadowRecorder {
     this.pendingTrades = [];
     this.pendingScans = [];
     this.pendingEvents = [];
+    this.lastBook.clear();
+    this.bookGapNeeded.clear();
+    this.tradeGapNeeded.clear();
+    this.spikeWindows.clear();
+    this.lastNoisyEventAt.clear();
     this.seenTradeSymbols.clear();
   }
 
@@ -693,6 +751,8 @@ export class WickShadowRecorder {
 
   private emitKeyframes(at: number): void {
     for (const [legKey, prev] of this.lastBook) {
+      // L100/L214: never synthesize stale keyframes while leg is awaiting a real recovery tick after outage/gap
+      if (this.bookGapNeeded.has(legKey)) continue;
       if (at - prev.at < WICK_REC_KEYFRAME_MS) continue;
       if (this.pendingBooks.length >= WICK_REC_MAX_PENDING_BOOKS) {
         this.dropped++;
@@ -702,7 +762,6 @@ export class WickShadowRecorder {
       const sep = legKey.indexOf(':');
       const venue = Number(legKey.slice(0, sep)) as RecordingVenueCode;
       const symbol = legKey.slice(sep + 1);
-      const gapBefore = this.bookGapNeeded.delete(legKey);
       this.lastBook.set(legKey, { ...prev, at });
       this.pendingBooks.push({
         venue,
@@ -713,7 +772,6 @@ export class WickShadowRecorder {
         ask: prev.ask,
         bidQty: prev.bidQty,
         askQty: prev.askQty,
-        ...(gapBefore ? { gapBefore: true } : {}),
       });
     }
   }
@@ -867,6 +925,30 @@ export class WickShadowRecorder {
     this.pendingEvents.push(item);
   }
 
+  /** L214: if newer rows for a lost leg are already buffered, tag the first buffered row with gapBefore directly. */
+  private markBookGapAfterLoss(legKey: string): void {
+    const sep = legKey.indexOf(':');
+    const venue = Number(legKey.slice(0, sep));
+    const symbol = legKey.slice(sep + 1);
+    for (const b of this.pendingBooks) {
+      if (b.venue === venue && b.symbol === symbol) {
+        b.gapBefore = true;
+        return;
+      }
+    }
+    this.bookGapNeeded.add(legKey);
+  }
+
+  private markTradeGapAfterLoss(symbol: string): void {
+    for (const t of this.pendingTrades) {
+      if (t.symbol === symbol) {
+        t.gapBefore = true;
+        return;
+      }
+    }
+    this.tradeGapNeeded.add(symbol);
+  }
+
   private postPendingBatch(): void {
     if (!this.sink || this.inFlight || !this.hasPending()) return;
     const batchId = this.nextBatchId++;
@@ -897,8 +979,8 @@ export class WickShadowRecorder {
       // Sink temporarily unavailable (e.g. respawn cooldown): drop batch and mark L214 gaps
       this.inFlight = null;
       this.dropped += count;
-      for (const leg of bookLegs) this.bookGapNeeded.add(leg);
-      for (const sym of tradeSyms) this.tradeGapNeeded.add(sym);
+      for (const leg of bookLegs) this.markBookGapAfterLoss(leg);
+      for (const sym of tradeSyms) this.markTradeGapAfterLoss(sym);
     }
   }
 
@@ -924,8 +1006,8 @@ export class WickShadowRecorder {
       this.dropped += ack.dropped;
       this.error = ack.error;
       if (flight) {
-        for (const leg of flight.bookLegs) this.bookGapNeeded.add(leg);
-        for (const sym of flight.tradeSyms) this.tradeGapNeeded.add(sym);
+        for (const leg of flight.bookLegs) this.markBookGapAfterLoss(leg);
+        for (const sym of flight.tradeSyms) this.markTradeGapAfterLoss(sym);
       }
       this.throttledErrorLog(ack.error ?? '录制写入失败');
     }
@@ -949,8 +1031,8 @@ export class WickShadowRecorder {
     if (flight) {
       this.inFlight = null;
       this.dropped += flight.count;
-      for (const leg of flight.bookLegs) this.bookGapNeeded.add(leg);
-      for (const sym of flight.tradeSyms) this.tradeGapNeeded.add(sym);
+      for (const leg of flight.bookLegs) this.markBookGapAfterLoss(leg);
+      for (const sym of flight.tradeSyms) this.markTradeGapAfterLoss(sym);
       flight.resolve?.();
     }
     this.error = sanitizeErrorText(reason, 160);

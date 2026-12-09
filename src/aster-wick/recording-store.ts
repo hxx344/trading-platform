@@ -29,8 +29,11 @@ export const WICK_RECORDING_HYSTERESIS = 0.1;
 export const WICK_RECORDING_SEQ_PER_MS = 1_000;
 
 const PRUNE_BATCH_LIMIT = 50_000;
+const INCREMENTAL_VACUUM_PAGES = 2_000;
 const EXPORT_DEFAULT_LIMIT = 1_000;
 const EXPORT_MAX_LIMIT = 5_000;
+const EXPORT_SCANS_MAX_LIMIT = 200;
+const EXPORT_MAX_TS_MS = Math.floor(Number.MAX_SAFE_INTEGER / WICK_RECORDING_SEQ_PER_MS) - 1;
 const SYMBOL_RE = /^[A-Z0-9]{1,24}$/;
 const KIND_RE = /^[a-z0-9_]{1,40}$/;
 
@@ -150,6 +153,17 @@ export function validRecordingRetentionMs(ms: unknown): ms is number {
 export function dbFileBytes(dbFile: string): number {
   let total = 0;
   for (const suffix of ['', '-wal', '-shm']) {
+    try {
+      const st = statSync(`${dbFile}${suffix}`);
+      if (st.isFile()) total += st.size;
+    } catch { /* file may not exist */ }
+  }
+  return total;
+}
+
+function walFileBytes(dbFile: string): number {
+  let total = 0;
+  for (const suffix of ['-wal', '-shm']) {
     try {
       const st = statSync(`${dbFile}${suffix}`);
       if (st.isFile()) total += st.size;
@@ -281,6 +295,7 @@ export function openWickRecordingStore(dbFile: string): WickRecordingStore {
   mkdirSync(dirname(dbFile), { recursive: true });
   const db = new DatabaseSync(dbFile);
   db.exec(`
+    PRAGMA auto_vacuum = INCREMENTAL;
     PRAGMA journal_mode = WAL;
     PRAGMA synchronous = NORMAL;
     PRAGMA busy_timeout = 2000;
@@ -334,9 +349,23 @@ export function createWickRecordingWriter(
   const maxBytes = options.maxBytes ?? WICK_RECORDING_MAX_BYTES;
   const minFreeBytes = options.minFreeBytes ?? WICK_RECORDING_MIN_FREE_BYTES;
   const getFreeBytes = options.freeBytesOf ?? (() => diskFreeBytes(file));
-  const getBytes = options.bytesOf ?? (() => dbFileBytes(file));
   const now = options.now ?? Date.now;
   const log = options.log;
+
+  const pageCountStmt = db.prepare('PRAGMA page_count');
+  const freelistCountStmt = db.prepare('PRAGMA freelist_count');
+  const pageSizeStmt = db.prepare('PRAGMA page_size');
+  const usedDbBytes = (): number => {
+    try {
+      const count = Number((pageCountStmt.get() as { page_count?: number } | undefined)?.page_count ?? 0);
+      const free = Number((freelistCountStmt.get() as { freelist_count?: number } | undefined)?.freelist_count ?? 0);
+      const pageSize = Number((pageSizeStmt.get() as { page_size?: number } | undefined)?.page_size ?? 4096);
+      return Math.max(0, count - free) * pageSize + walFileBytes(file);
+    } catch {
+      return dbFileBytes(file);
+    }
+  };
+  const getBytes = options.bytesOf ?? usedDbBytes;
 
   let retentionMs = validRecordingRetentionMs(options.retentionMs)
     ? options.retentionMs
@@ -378,6 +407,10 @@ export function createWickRecordingWriter(
     endOpenSessions: db.prepare(`
       UPDATE rec_sessions SET ended_at = ?, end_reason = ?
       WHERE session_id = ? AND ended_at IS NULL
+    `),
+    closeStaleSessions: db.prepare(`
+      UPDATE rec_sessions SET ended_at = ?, end_reason = ?
+      WHERE ended_at IS NULL
     `),
     insertScan: db.prepare(`
       INSERT INTO rec_universe_scans(session_id, scanned_at, active_count, excluded_count, l205_count, error)
@@ -477,21 +510,48 @@ export function createWickRecordingWriter(
     return val;
   }
 
+  function applySessionOps(sessions: readonly RecordingSessionOp[]): void {
+    for (const s of sessions) {
+      if (s.op === 'start') {
+        stmts.closeStaleSessions.run(s.at, 'interrupted');
+        stmts.insertSession.run(s.sessionId, s.at, s.reason ?? 'shadow_start', s.configRevision ?? 1, s.configJson ?? '{}');
+      } else if (s.op === 'config') {
+        stmts.endOpenSessions.run(s.at, s.reason ?? 'config_updated', s.sessionId);
+        stmts.insertSession.run(s.sessionId, s.at, s.reason ?? 'config_updated', s.configRevision ?? 1, s.configJson ?? '{}');
+      } else if (s.op === 'end') {
+        stmts.endOpenSessions.run(s.at, s.reason ?? 'shadow_stop', s.sessionId);
+      }
+    }
+  }
+
   function writeBatch(batch: WickRecordingBatch): WickRecordingAck {
     const at = now();
     evaluateSpace(at);
     const totalInput = batch.books.length + batch.trades.length + batch.events.length + batch.scans.length;
     if (full) {
+      // Still persist tiny session start/end metadata so rec_sessions never leaks unclosed rows when disk is full
+      if (batch.sessions.length > 0) {
+        try {
+          db.exec('BEGIN IMMEDIATE');
+          try {
+            applySessionOps(batch.sessions);
+            db.exec('COMMIT');
+          } catch (err) {
+            try { db.exec('ROLLBACK'); } catch { /* ignore */ }
+            throw err;
+          }
+        } catch { /* ignore session metadata write error under full disk */ }
+      }
       return {
         batchId: batch.batchId,
-        ok: false,
+        ok: totalInput === 0,
         written: { books: 0, trades: 0, events: 0, scans: 0 },
         dropped: totalInput,
         bytes: lastBytes,
         freeBytes: lastFreeBytes,
         full: true,
         at,
-        error: '录制空间达到上限，已暂停写入',
+        error: totalInput > 0 ? '录制空间达到上限，已暂停写入' : null,
       };
     }
 
@@ -509,16 +569,7 @@ export function createWickRecordingWriter(
 
     db.exec('BEGIN IMMEDIATE');
     try {
-      for (const s of batch.sessions) {
-        if (s.op === 'start') {
-          stmts.insertSession.run(s.sessionId, s.at, s.reason ?? 'shadow_start', s.configRevision ?? 1, s.configJson ?? '{}');
-        } else if (s.op === 'config') {
-          stmts.endOpenSessions.run(s.at, s.reason ?? 'config_updated', s.sessionId);
-          stmts.insertSession.run(s.sessionId, s.at, s.reason ?? 'config_updated', s.configRevision ?? 1, s.configJson ?? '{}');
-        } else if (s.op === 'end') {
-          stmts.endOpenSessions.run(s.at, s.reason ?? 'shadow_stop', s.sessionId);
-        }
-      }
+      applySessionOps(batch.sessions);
 
       for (const b of batch.books) {
         const symId = resolveSymbolId(b.symbol, stagedSyms);
@@ -676,7 +727,10 @@ export function createWickRecordingWriter(
     const cutoffK = cutoffMs * WICK_RECORDING_SEQ_PER_MS;
     let pruned = 0;
     try {
-      const symIds = [...symbolIds.values()];
+      // Read symbol table directly from SQLite so maintenance never stalls even if in-memory cache was cleared
+      const symRows = stmts.listSyms.all() as { id: number; symbol: string }[];
+      for (const r of symRows) symbolIds.set(r.symbol, r.id);
+      const symIds = symRows.map(r => r.id);
       let budget = PRUNE_BATCH_LIMIT;
       db.exec('BEGIN IMMEDIATE');
       try {
@@ -716,8 +770,11 @@ export function createWickRecordingWriter(
       if (pruned > 0) {
         bookTails.clear();
         tradeTails.clear();
+        try { db.exec(`PRAGMA incremental_vacuum(${INCREMENTAL_VACUUM_PAGES})`); } catch { /* ignore */ }
       }
-      try { db.exec('PRAGMA wal_checkpoint(PASSIVE)'); } catch { /* ignore */ }
+      try { db.exec('PRAGMA wal_checkpoint(TRUNCATE)'); } catch {
+        try { db.exec('PRAGMA wal_checkpoint(PASSIVE)'); } catch { /* ignore */ }
+      }
       evaluateSpace(nowMs);
       lastError = null;
     } catch (err) {
@@ -760,11 +817,15 @@ export function createWickRecordingWriter(
 
 function openReadOnlyIfExists(dbFile: string): DatabaseSync | null {
   if (!existsSync(dbFile)) return null;
+  let db: DatabaseSync | null = null;
   try {
-    const db = new DatabaseSync(dbFile, { readOnly: true });
+    db = new DatabaseSync(dbFile, { readOnly: true });
     db.exec('PRAGMA busy_timeout = 1500; PRAGMA query_only = ON;');
     return db;
   } catch {
+    if (db) {
+      try { db.close(); } catch { /* ignore */ }
+    }
     return null;
   }
 }
@@ -974,7 +1035,9 @@ export function parseWickRecordingExportQuery(searchParams: URLSearchParams): Wi
     if (raw === null || raw === '') return null;
     if (!/^\d{1,16}$/.test(raw)) throw new ContractError(400, 'invalid_range', `${name} 须为非负整数`);
     const n = Number(raw);
-    if (!Number.isSafeInteger(n)) throw new ContractError(400, 'invalid_range', `${name} 超出安全整数范围`);
+    if (!Number.isSafeInteger(n) || n > EXPORT_MAX_TS_MS) {
+      throw new ContractError(400, 'invalid_range', `${name} 超出允许时间戳范围`);
+    }
     return n;
   };
   const from = parseOptInt('from');
@@ -992,13 +1055,14 @@ export function parseWickRecordingExportQuery(searchParams: URLSearchParams): Wi
     after = rawAfter;
   }
 
+  const maxLimit = rawTable === 'scans' ? EXPORT_SCANS_MAX_LIMIT : EXPORT_MAX_LIMIT;
   const rawLimit = searchParams.get('limit');
-  let limit = EXPORT_DEFAULT_LIMIT;
+  let limit = Math.min(EXPORT_DEFAULT_LIMIT, maxLimit);
   if (rawLimit !== null && rawLimit !== '') {
-    if (!/^\d{1,5}$/.test(rawLimit)) throw new ContractError(400, 'invalid_limit', `limit 须为 1–${EXPORT_MAX_LIMIT} 的整数`);
+    if (!/^\d{1,5}$/.test(rawLimit)) throw new ContractError(400, 'invalid_limit', `limit 须为 1–${maxLimit} 的整数`);
     const parsed = Number(rawLimit);
-    if (!Number.isInteger(parsed) || parsed < 1 || parsed > EXPORT_MAX_LIMIT) {
-      throw new ContractError(400, 'invalid_limit', `limit 须为 1–${EXPORT_MAX_LIMIT} 的整数`);
+    if (!Number.isInteger(parsed) || parsed < 1 || parsed > maxLimit) {
+      throw new ContractError(400, 'invalid_limit', `limit 须为 1–${maxLimit} 的整数`);
     }
     limit = parsed;
   }
@@ -1007,7 +1071,10 @@ export function parseWickRecordingExportQuery(searchParams: URLSearchParams): Wi
 }
 
 export function queryWickRecordingExport(dbFile: string, query: WickRecordingExportQuery): WickRecordingExportResult {
-  const limit = Math.max(1, Math.min(EXPORT_MAX_LIMIT, query.limit ?? EXPORT_DEFAULT_LIMIT));
+  const maxLimit = query.table === 'scans' ? EXPORT_SCANS_MAX_LIMIT : EXPORT_MAX_LIMIT;
+  const limit = Math.max(1, Math.min(maxLimit, query.limit ?? Math.min(EXPORT_DEFAULT_LIMIT, maxLimit)));
+  const fromBound = query.from !== null && query.from !== undefined ? Math.max(0, Math.min(EXPORT_MAX_TS_MS, Math.floor(query.from))) : null;
+  const toBound = query.to !== null && query.to !== undefined ? Math.max(0, Math.min(EXPORT_MAX_TS_MS, Math.floor(query.to))) : null;
   const afterNum = query.after !== null && query.after !== undefined ? Number(query.after) : null;
   const db = openReadOnlyIfExists(dbFile);
   if (!db) return { table: query.table, items: [], nextAfter: null, hasMore: false };
@@ -1017,8 +1084,8 @@ export function queryWickRecordingExport(dbFile: string, query: WickRecordingExp
       const clauses: string[] = [];
       const params: (string | number)[] = [];
       if (afterNum !== null) { clauses.push('id > ?'); params.push(afterNum); }
-      if (query.from !== null && query.from !== undefined) { clauses.push('at >= ?'); params.push(query.from); }
-      if (query.to !== null && query.to !== undefined) { clauses.push('at <= ?'); params.push(query.to); }
+      if (fromBound !== null) { clauses.push('at >= ?'); params.push(fromBound); }
+      if (toBound !== null) { clauses.push('at <= ?'); params.push(toBound); }
       if (query.symbol) { clauses.push('symbol = ?'); params.push(query.symbol); }
       if (query.kind) { clauses.push('kind = ?'); params.push(query.kind); }
       const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
@@ -1065,8 +1132,8 @@ export function queryWickRecordingExport(dbFile: string, query: WickRecordingExp
       const clauses: string[] = [];
       const params: (string | number)[] = [];
       if (afterNum !== null) { clauses.push('id > ?'); params.push(afterNum); }
-      if (query.from !== null && query.from !== undefined) { clauses.push('scanned_at >= ?'); params.push(query.from); }
-      if (query.to !== null && query.to !== undefined) { clauses.push('scanned_at <= ?'); params.push(query.to); }
+      if (fromBound !== null) { clauses.push('scanned_at >= ?'); params.push(fromBound); }
+      if (toBound !== null) { clauses.push('scanned_at <= ?'); params.push(toBound); }
       const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
       const scanRows = db.prepare(`
         SELECT id, session_id, scanned_at, active_count, excluded_count, l205_count, error
@@ -1084,11 +1151,26 @@ export function queryWickRecordingExport(dbFile: string, query: WickRecordingExp
       }[];
       const hasMore = scanRows.length > limit;
       const page = hasMore ? scanRows.slice(0, limit) : scanRows;
-      const itemStmt = query.symbol
-        ? db.prepare('SELECT * FROM rec_universe_items WHERE scan_id = ? AND symbol = ? ORDER BY symbol ASC')
-        : db.prepare('SELECT * FROM rec_universe_items WHERE scan_id = ? ORDER BY status ASC, score DESC, symbol ASC');
+      const byScanId = new Map<number, Record<string, unknown>[]>();
+      if (page.length > 0) {
+        const placeholders = page.map(() => '?').join(', ');
+        const scanIds = page.map(s => s.id);
+        const subRows = (query.symbol
+          ? db.prepare(`SELECT * FROM rec_universe_items WHERE scan_id IN (${placeholders}) AND symbol = ? ORDER BY scan_id ASC, symbol ASC`).all(...scanIds, query.symbol)
+          : db.prepare(`SELECT * FROM rec_universe_items WHERE scan_id IN (${placeholders}) ORDER BY scan_id ASC, status ASC, score DESC, symbol ASC`).all(...scanIds)
+        ) as Record<string, unknown>[];
+        for (const u of subRows) {
+          const sid = Number(u.scan_id);
+          let list = byScanId.get(sid);
+          if (!list) {
+            list = [];
+            byScanId.set(sid, list);
+          }
+          list.push(u);
+        }
+      }
       const items = page.map(s => {
-        const sub = (query.symbol ? itemStmt.all(s.id, query.symbol) : itemStmt.all(s.id)) as Record<string, unknown>[];
+        const sub = byScanId.get(s.id) ?? [];
         return {
           id: s.id,
           sessionId: s.session_id,
@@ -1133,8 +1215,8 @@ export function queryWickRecordingExport(dbFile: string, query: WickRecordingExp
       const clauses = ['venue = ?', 'sym_id = ?'];
       const params: number[] = [venueCode, symRow.id];
       if (afterNum !== null) { clauses.push('k > ?'); params.push(afterNum); }
-      if (query.from !== null && query.from !== undefined) { clauses.push('k >= ?'); params.push(query.from * WICK_RECORDING_SEQ_PER_MS); }
-      if (query.to !== null && query.to !== undefined) { clauses.push('k < ?'); params.push((query.to + 1) * WICK_RECORDING_SEQ_PER_MS); }
+      if (fromBound !== null) { clauses.push('k >= ?'); params.push(fromBound * WICK_RECORDING_SEQ_PER_MS); }
+      if (toBound !== null) { clauses.push('k < ?'); params.push((toBound + 1) * WICK_RECORDING_SEQ_PER_MS); }
       const rows = db.prepare(`
         SELECT k, src_ms, bid, ask, bid_qty, ask_qty
         FROM rec_books
@@ -1166,8 +1248,8 @@ export function queryWickRecordingExport(dbFile: string, query: WickRecordingExp
     const clauses = ['sym_id = ?'];
     const params: number[] = [symRow.id];
     if (afterNum !== null) { clauses.push('k > ?'); params.push(afterNum); }
-    if (query.from !== null && query.from !== undefined) { clauses.push('k >= ?'); params.push(query.from * WICK_RECORDING_SEQ_PER_MS); }
-    if (query.to !== null && query.to !== undefined) { clauses.push('k < ?'); params.push((query.to + 1) * WICK_RECORDING_SEQ_PER_MS); }
+    if (fromBound !== null) { clauses.push('k >= ?'); params.push(fromBound * WICK_RECORDING_SEQ_PER_MS); }
+    if (toBound !== null) { clauses.push('k < ?'); params.push((toBound + 1) * WICK_RECORDING_SEQ_PER_MS); }
     const rows = db.prepare(`
       SELECT k, trade_ms, agg_trade_id, price, qty, is_buyer_maker
       FROM rec_agg_trades

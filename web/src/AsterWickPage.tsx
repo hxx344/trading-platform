@@ -395,11 +395,12 @@ function OverviewTab({ state, telemetry, liveError, write, onChanged }: {
     const label = table === 'events' ? '决策与插针事件' : '选币快照';
     try {
       const fromAt = Date.now() - 24 * 3_600_000;
+      const pageLimit = table === 'scans' ? 200 : 1_000;
       const items: unknown[] = [];
       let after: string | null = null;
       let truncated = false;
       for (let page = 0; page < 20; page++) {
-        const res: WickRecordingExportResult = await api<WickRecordingExportResult>(recordingExportUrl(table, fromAt, after, 1_000), {
+        const res: WickRecordingExportResult = await api<WickRecordingExportResult>(recordingExportUrl(table, fromAt, after, pageLimit), {
           signal: ctrl.signal,
           timeoutMs: 15_000,
         });
@@ -427,7 +428,7 @@ function OverviewTab({ state, telemetry, liveError, write, onChanged }: {
       setTimeout(() => URL.revokeObjectURL(url), 1_000);
       setExportNote({
         tone: 'info',
-        text: `已导出 ${items.length} 条${label}（JSONL）${truncated ? '；仅截断前 20,000 条，完整数据请在服务器备份 SQLite' : ''}。`,
+        text: `已导出 ${items.length} 条${label}（JSONL）${truncated ? `；仅截断前 ${(20 * pageLimit).toLocaleString('en-US')} 条，完整数据请在服务器备份 SQLite` : ''}。`,
       });
     } catch (error) {
       if (ctrl.signal.aborted) return;

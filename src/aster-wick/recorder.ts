@@ -554,8 +554,8 @@ export class WickShadowRecorder {
         }
       }
       for (const k of [...this.lastNoisyEventAt.keys()]) {
-        const sep = k.indexOf(':');
-        const symbol = sep >= 0 ? k.slice(0, sep) : k;
+        const parts = k.split(':');
+        const symbol = parts[1] ?? k;
         if (!keep.has(symbol)) this.lastNoisyEventAt.delete(k);
       }
     } catch { /* never throw */ }

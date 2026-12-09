@@ -131,6 +131,8 @@ export interface WickEngineDeps {
   onAlert?: (category: 'aster-wick-fault' | 'aster-wick-progress', text: string) => void;
   fetchImpl?: FetchLike;
   wsFactory?: WebSocketFactory;
+  /** Optional parallel Binance WS racing connection count per shard (1..4; defaults to 3 in production, 1 with custom wsFactory). */
+  wsConnections?: number;
   asterWsFactory?: WebSocketFactory;
   now?: () => number;
   log?: (line: string) => void;
@@ -341,6 +343,7 @@ export class WickEngine {
 
     this.feed = new BinanceBookFeed({
       wsFactory: deps.wsFactory,
+      ...(deps.wsConnections !== undefined ? { connections: deps.wsConnections } : {}),
       now: this.now,
       onTick: (tick, momentum) => {
         if (!this.dbClosed && (this.status === 'running' || this.status === 'shadow')) {
@@ -348,6 +351,11 @@ export class WickEngine {
             this.recorder.recordBinanceBook(tick, momentum);
           }
           this.quoter.handleBookTick(tick, momentum, this.config, this.mode, !this.wsOutageGuarded && !this.marginGuarded, this.stopCtrl.signal);
+        }
+      },
+      onQtyHeartbeat: tick => {
+        if (!this.dbClosed && this.status === 'shadow' && this.mode === 'shadow') {
+          this.recorder.recordBinanceBook(tick);
         }
       },
       onOutage: reason => this.handleFeedOutage(reason),
@@ -510,6 +518,9 @@ export class WickEngine {
       }
       return;
     }
+
+    // Pre-warm Binance edge IPv4 pool in background while cold-start reconciliation runs
+    void this.feed.warmIps();
 
     // Verify the signed Binance identity before WS callbacks, old-order recovery or any new hedge.
     const outstanding = this.store.listUnaccountedOrders()[0] ?? this.store.listActiveOrders('live')[0] ??

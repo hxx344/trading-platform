@@ -510,3 +510,11 @@
 - **v3 原地改单与批量发改单真实回执**：核实 `PUT /fapi/v3/order`、`POST /fapi/v3/batchOrders`、`PUT /fapi/v3/batchOrders` 在 `GTX` 穿盘时的真实错误码（`-5022` vs 立即 `EXPIRED`）、改价成功后 WS `ORDER_TRADE_UPDATE` 是否带最新 `p`/`T` 且不触发价位回退，以及 `DELETE /fapi/v3/allOpenOrders` 后 WS 终态到达延时与 `settleAllOpenCanceledSlots` 收敛速度。
 - **单 `signer` 4 并发网关窗口稳定性**：在 60 币多档铺网与行情急撤高峰下观察日志中是否出现 `-1022`（签名/nonce 乱序拒单）或 `429` 限流；如遇 `-1022` 可先将接针 `signer` 并发度回调至 `2` 或 `1`（保留三车道优先级、原生改单与 `batchOrders` 收益）。
 - **改单与平仓追价真实延时**：对比升级前后 `aster-wick` 遥测中的 L203 撤单全链路耗时、60 币铺网首轮完成耗时及方案 A Maker 追价改单成交表现。
+
+## 待实测：Aster 接针 Binance 多路无压缩竞速与纯量变快路径（[aster-wick.md](aster-wick.md) 第 17 节，v0.240.0）
+
+只在本地多路替身 WebSocket、无头浏览器预览与单元测试上验证过，尚未在生产服务器真实外网出口下观测多边缘 IP 竞速表现。服务器升级后在 `#/aster-wick` 页面与接口 `GET /api/aster-wick/state` 的 `feedHealth` 中核对并回填本节：
+
+- **直连无压缩 3 路建连与边缘节点去重率**：确认生产环境下 `feedHealth.transport === "direct"`、`activeConnections / targetConnections` 稳定保持 `3 / 3`（含 `/stream` 与 `/market/stream` 混合直连或自动回退），以及 `dedupDropped` 随行情推送稳定递增且慢副本不触发 15 秒看门狗重连。
+- **交易所排队与网络到达延迟分拆**：在欧美高波动时段记录 `feedHealth.exchangeQueueMs`（`E - T` P50/P90）与 `feedHealth.rawLagMs`（`receivedAt - T` P50/P90），对照单路升级前的对冲 `wsDelayMs` 与逆向滑点分布。
+- **单路轮换零误撤与纯量变快路径占比**：长跑 24 小时确认单条 Binance 边缘连接满 24h 断开重连期间 `outageCount` 不增加、`wsOutageGuarded` 不误触发全仓撤单，并核对 `priceUnchangedTicks` 过滤比例及高波动期进程事件循环延迟表现。

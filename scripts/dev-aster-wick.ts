@@ -138,14 +138,39 @@ const fakeAster: EngineAsterApi = {
   subscribePrefixedOrders() { return () => undefined; },
 };
 
-// Local fake WS that feeds live-looking ticks every 800ms
+// Local fake WS that feeds live-looking multi-route ticks (with `u` / `E` / `T` and pure-qty updates) every 800ms
+let mockUpdateId = 10_000;
+const emitLiveBatch = () => {
+  const ts = Date.now();
+  for (const c of MOCK_COINS) {
+    const u = ++mockUpdateId;
+    const jitter = 1 + (Math.sin(ts / 3000 + c.mid * 100) * 0.0005);
+    const bid = (c.mid * jitter * 0.9998).toFixed(6);
+    const ask = (c.mid * jitter * 1.0002).toFixed(6);
+    const payload = JSON.stringify({
+      stream: `${c.symbol.toLowerCase()}@bookTicker`,
+      data: { s: c.symbol, u, b: bid, B: '50000', a: ask, A: '50000', T: ts - 5, E: ts - 3 },
+    });
+    for (const fn of wsListeners) fn({ data: payload });
+  }
+  const btcU = ++mockUpdateId;
+  const btcPayload = JSON.stringify({
+    stream: 'btcusdt@bookTicker',
+    data: { s: 'BTCUSDT', u: btcU, b: '95400.0', B: String(12 + (btcU % 5)), a: '95401.0', A: '10', T: ts - 4, E: ts - 3 },
+  });
+  for (const fn of wsListeners) fn({ data: btcPayload });
+};
+
 const wsListeners = new Set<(event: unknown) => void>();
 const wsFactory = (): WsLike => {
   const listeners = new Map<string, Set<(event: unknown) => void>>();
   const emit = (type: string, ev: unknown) => {
     for (const fn of listeners.get(type) ?? []) fn(ev);
   };
-  setTimeout(() => emit('open', {}), 10);
+  setTimeout(() => {
+    emit('open', {});
+    emitLiveBatch();
+  }, 10);
   const msgForward = (ev: unknown) => emit('message', ev);
   wsListeners.add(msgForward);
   return {
@@ -156,22 +181,12 @@ const wsFactory = (): WsLike => {
       s.add(fn);
     },
     removeEventListener(type, fn) { listeners.get(type)?.delete(fn); },
+    send() {},
     close() { wsListeners.delete(msgForward); },
   };
 };
 
-const tickTimer = setInterval(() => {
-  const ts = Date.now();
-  for (const c of MOCK_COINS) {
-    const jitter = 1 + (Math.sin(ts / 3000 + c.mid * 100) * 0.0005);
-    const bid = (c.mid * jitter * 0.9998).toFixed(6);
-    const ask = (c.mid * jitter * 1.0002).toFixed(6);
-    const payload = JSON.stringify({ stream: `${c.symbol.toLowerCase()}@bookTicker`, data: { s: c.symbol, b: bid, B: '50000', a: ask, A: '50000', T: ts } });
-    for (const fn of wsListeners) fn({ data: payload });
-  }
-  const btcPayload = JSON.stringify({ stream: 'btcusdt@bookTicker', data: { s: 'BTCUSDT', b: '95400.0', B: '12', a: '95401.0', A: '10', T: ts } });
-  for (const fn of wsListeners) fn({ data: btcPayload });
-}, 800);
+const tickTimer = setInterval(emitLiveBatch, 800);
 tickTimer.unref?.();
 
 const store = openStore(join(dir, 'executor.sqlite'));
@@ -215,6 +230,7 @@ const wick = setupMode
       binance,
       fetchImpl: fakeFetch,
       wsFactory,
+      wsConnections: 3,
       isAsterStreamHealthy: () => true,
       l205Check: async () => ({
         blocked: new Map([['BTWUSDT', 'Binance 账户已有外部持仓（空 52120），按 L205 隔离跳过']]),

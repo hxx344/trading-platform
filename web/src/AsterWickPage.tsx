@@ -135,8 +135,14 @@ export function AsterWickPage({ tab, onExpired }: { tab: AsterWickTab; onExpired
 
 function StatusChips({ state }: { state: WickStateView }) {
   const engineTone = ENGINE_STATUS_TONES[state.status];
-  const wsOk = state.feedHealth.connected && !state.wsOutageGuarded;
+  const fh = state.feedHealth;
+  const wsOk = fh.connected && !state.wsOutageGuarded;
   const wsTone = state.status === 'stopped' ? '' : wsOk ? 'ok' : 'bad';
+  const wsRoutes = (fh.targetConnections ?? 1) > 1 ? `${fh.activeConnections}/${fh.targetConnections} 路 · ` : '';
+  const wsTitle = fh.lastError
+    ?? (fh.connected
+      ? `${fh.transport === 'direct' ? '直连无压缩 TCP_NODELAY' : '标准 WebSocket'} · 排队 P50 ${formatMs(fh.exchangeQueueMs?.p50)} · 到达 P50 ${formatMs(fh.rawLagMs?.p50)}`
+      : undefined);
   const astTone = state.mode === 'shadow' || state.status === 'stopped' ? '' : state.asterStreamHealthy ? 'ok' : 'bad';
   const rec = state.recording;
   const recChip = state.status === 'shadow'
@@ -153,8 +159,8 @@ function StatusChips({ state }: { state: WickStateView }) {
   return <div className="vl-sources" aria-label="引擎健康状态">
     <span className={`vl-chip ${engineTone}`}><i />{ENGINE_STATUS_LABELS[state.status]}</span>
     {recChip ? <span className={`vl-chip ${recChip.tone}`} title={recChip.title}><i />{recChip.label}</span> : null}
-    <span className={`vl-chip ${wsTone}`} title={state.feedHealth.lastError ?? undefined}>
-      <i />Binance WS {state.feedHealth.connected ? `${state.feedHealth.subscribedCount} 路 · ${formatMs(state.feedHealth.lastMessageAgeMs)}` : '未连接'}
+    <span className={`vl-chip ${wsTone}`} title={wsTitle}>
+      <i />Binance WS {fh.connected ? `${wsRoutes}${fh.subscribedCount} 币 · ${formatMs(fh.lastMessageAgeMs)}` : '未连接'}
     </span>
     <span className={`vl-chip ${astTone}`}><i />Aster 用户流 {state.asterStreamHealthy ? '正常' : '未连'}</span>
     <span className="vl-chip info"><i />{state.binanceSource === 'oil' ? 'L205 共用隔离' : '独立 Binance'}</span>
@@ -500,6 +506,22 @@ function OverviewTab({ state, telemetry, liveError, write, onChanged }: {
         <span>Aster 专用账户：<strong>{state.asterAccountName}</strong>（<code className="aw-mono">{shortAddress(state.asterAccountId)}</code>）</span>
         <span>Binance 对冲腿：<strong>{state.binanceSource === 'oil' ? '复用 oil 统一账户' : '独立 Binance'}</strong>（<code className="aw-mono">***{state.binanceAccountId.slice(-4)}</code> · {state.binanceAccountMode}）</span>
         <span>平仓模式：<strong>{state.config.unwindMode === 'maker_first' ? '方案 A · Maker 优先' : '方案 B · 双边 IOC'}</strong></span>
+        <span>
+          Binance 行情源：
+          <strong>
+            {state.feedHealth.transport === 'direct' ? '直连无压缩' : '标准 WS'}
+            {(state.feedHealth.targetConnections ?? 0) > 0 ? ` ${state.feedHealth.activeConnections}/${state.feedHealth.targetConnections} 路` : ''}
+          </strong>
+          {state.feedHealth.exchangeQueueMs || state.feedHealth.rawLagMs ? (
+            <>
+              （排队 P50/P90 <code className="aw-mono">{formatMs(state.feedHealth.exchangeQueueMs?.p50)} / {formatMs(state.feedHealth.exchangeQueueMs?.p90)}</code>
+              {' · '}到达 <code className="aw-mono">{formatMs(state.feedHealth.rawLagMs?.p50)} / {formatMs(state.feedHealth.rawLagMs?.p90)}</code>
+              {typeof state.feedHealth.dedupDropped === 'number' ? (
+                <> · 去重 <code className="aw-mono">{state.feedHealth.dedupDropped}</code> · 量变快路径 <code className="aw-mono">{state.feedHealth.priceUnchangedTicks ?? 0}</code></>
+              ) : null}）
+            </>
+          ) : null}
+        </span>
         <span>会话编号：<code className="aw-mono">{state.sessionId}</code></span>
       </div>
       {!isLive && blocker ? <p className="vl-note">暂不能启动实盘：{blocker}</p> : null}

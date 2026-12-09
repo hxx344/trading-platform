@@ -405,3 +405,23 @@ WAL 模式、`schema_version = 1`，不改动 `executor-live.sqlite`：
   - `src/aster-wick/unwinder.ts` 优先消费 `AsterPublicFeed` 新鲜盘口（缺失或过期回退 ≤1Hz 节流缓存的 REST `aster.depth`），方案 A 追价在零成交且数量不变时走 `modifyLimit`，成功与 `missing` 查单回报统一经 `handleAsterUnwindUpdate` 入 `reportQueues` 串行落库，并发 WS 终态与 `VenueError('not-sent')` 均不降级终态。
   - `src/aster-wick/engine.ts`、`src/service/aster-wick.ts` 接入 `canCancelAllOnSymbol`、`onSlotReleased` 触发 50ms 防抖可中断 `runLoop` 提前唤醒、`stepOnce` paused/halted 带 5s 冷却巡检、`getAsterBook` 注入 `WickUnwinder`，并在拿到独立 `signer` 主机锁期间将该 `signer` 并发度设为 `4`（停用/换账户时经 `resetSignerConcurrency` 自动恢复默认值）。
 - **验证与独立审查**：三轮独立 R3 审查已全部通过（基线 `f4cd656e`、首轮修复 `6bb65e52`、二轮收口 `3a91e8a3`，终审 0 P0 / 0 P1 / 0 P2 / 0 P3），详见 [reviews/2026-12-09-aster-wick-live-speed.md](reviews/2026-12-09-aster-wick-live-speed.md)。
+
+---
+
+## 17. Binance 多路无压缩竞速、按 u 去重与纯量变快路径（R2，回滚基线 v0.239.0）
+
+针对接针实盘最关键的「Binance 领先价格发现 → Aster 毒流急撤（`quoter.handleBookTick`）」与「Aster 成交 → Binance 零 REST 实时盘口对冲（`hedger`）」两条热路径，消除原生 WebSocket 协商 `permessage-deflate` 的解压长尾抖动、单边缘节点拥塞/24h 轮换触发全仓误撤单以及纯挂单量变动引起的主线程空转：
+
+- **公共直连低延迟传输抽离（遵守组件摘要边界）**：
+  - 将零依赖无压缩 RFC 6455 客户端与有界滚动分位数窗口迁入 `src/live/low-latency-ws.ts` 与 `src/live/latency-window.ts`（`src/varlighter/low-latency-ws.ts`、`src/varlighter/latency-window.ts` 保留纯重导出），既让 `aster-wick` 直接启用无 `permessage-deflate`、`TCP_NODELAY`、TCP Keep-Alive 与预解析 IP SNI 直连（`NODE_USE_ENV_PROXY=1` 命中代理时自动回退标准 `WebSocket`），又严格保持 `deploy/component-digests.mjs` 禁止 `executor` 依赖 `src/varlighter/*` 的组件摘要边界。
+- **单分片 3 路多 IP / 多入口并行竞速与热订阅同步**：
+  - 生产环境每个订阅分片默认建立 `3` 条并行连接（自定义单测 `wsFactory` 未显式指定 `connections` 时默认 `1` 路保持确定性兼容），5 分钟缓存 `resolveHostIps('fstream.binance.com')` 的多边缘 IPv4 并在 `WickEngine.initialize()` 期间后台预热；并行副本轮转 `wss://fstream.binance.com/stream?streams=` 与 `wss://fstream.binance.com/market/stream?streams=`（备用入口建连或首帧前失败自动回退主 `/stream` 入口）。
+  - 单分片 `<= 180` 币种动态增删时对所有已打开副本同步下发 `SUBSCRIBE` / `UNSUBSCRIBE`；处于 `CONNECTING` 握手途中的副本记录初始 URL 订阅快照并在 `open` 时自动补齐增量差集，退避重连中的副本直接读取分片最新 `symbols`，已退订币种的在途残留帧按 `shard.symbolSet` 立即丢弃。
+- **按订单簿 `u` 单调去重与慢副本保活**：
+  - 任一已订阅合法 `@bookTicker` 帧到达时**先刷新**该副本 `lastBookMono` / `lastBookAt` 与全局新鲜度时间戳，再按 `data.u`（订单簿 `updateId`）执行严格单调递增去重（`u <= lastUpdateId` 计入 `dedupDropped` 并丢弃；无 `u` 载荷回退按 `eventTime` 防倒退），既保证同毫秒乱序旧帧绝不污染最优盘口（L100），又避免较慢的健康备份连接因被去重而在 15 秒看门狗下误判超时重连。
+- **单路故障隔离（避免单连接抖动触发全撤保护）**：
+  - 单个副本发生 `error`、`close`、协议错误帧或 15 秒看门狗静默超时时，只要同分片仍有至少 1 条健康活跃副本，仅单独关闭并指数退避重连该故障副本，**不清空** `books` / `lastUpdateId` / `samples` 缓存，也**不触发** `onOutage` 与 `wsOutageGuarded` 急撤全部在挂接针单；仅当某分片的最后一条健康副本也失联或超时时才立即清空该分片盘口并触发断流保护。
+- **纯量变快路径与 OHLC 平台动量桶**：
+  - 当新帧买一价 `b` 与卖一价 `a` 均未变化（仅买一/卖一挂单量 `B`/`A` 变化）时计入 `priceUnchangedTicks`，直接复用既有 `mid` 与 `spreadBps` 刷新盘口新鲜度、以 O(1) 原地延长 50ms OHLC 动量桶尾部时间戳并回调 `onQtyHeartbeat`（影子录制照常采样），**跳过**十进制中价/点差重算、动量窗口遍历以及 `quoter.handleBookTick` 6 槽位撤单扫描；`getMomentum` 按 250ms 惰性刷新窗口衰减，确保横盘量变后突发 1s 急拉仍能毫秒级触发动量撤单，且 `BTCUSDT` 60s 暴跌熔断在横盘满 60 秒后准时解除。
+- **延迟分拆观测与回滚**：
+  - `BinanceFeedHealth` 新增 `targetConnections`、`transport`（`direct` / `native`）、`dedupDropped`、`priceUnchangedTicks`、`exchangeQueueMs`（`E - T` 交易所排队耗时 P50/P90）与 `rawLagMs`（`receivedAt - (T ?? E)` 到达滞后 P50/P90），并在 `#/aster-wick` 顶部状态徽章与总控栏展示。本批不改 SQLite 表结构、不改 `config.json` 与 systemd 单元，回滚可直接执行 `sudo bash install.sh --version v0.239.0`。

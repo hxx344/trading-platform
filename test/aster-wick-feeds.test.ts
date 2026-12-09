@@ -9,6 +9,7 @@ import type { AccountBinding } from '../src/contracts.ts';
 import type { AsterDepth, LimitOrderReport } from '../src/aster/trading.ts';
 import { AsterPublicFeed, type AsterAggTrade, type AsterBookTick } from '../src/aster-wick/aster-feed.ts';
 import { BinanceBookFeed, type WsLike } from '../src/aster-wick/binance-feed.ts';
+import type { LowLatencySocket, LowLatencyWsOptions } from '../src/live/low-latency-ws.ts';
 import { WickEngine, type EngineAsterApi } from '../src/aster-wick/engine.ts';
 import { WickHedger } from '../src/aster-wick/hedger.ts';
 import { WickQuoter, type QuoterFillEvent } from '../src/aster-wick/quoter.ts';
@@ -1050,5 +1051,311 @@ test('影子 GTX 拒单不耗刷新配额、实盘对冲重试强制 REST、引�
   } finally {
     await engine.drain();
     cleanDir(dir2);
+  }
+});
+
+// ---- 9. Multi-route racing, monotonic `u` dedup, slow-replica keepalive, fault isolation & hot delta ----
+
+interface MockDirectWs {
+  url: string;
+  options: LowLatencyWsOptions | undefined;
+  ws: LowLatencySocket;
+  sent: string[];
+  closed: boolean;
+  open: () => void;
+  message: (payload: unknown) => void;
+  error: (message?: string) => void;
+  closeFromPeer: () => void;
+}
+
+function makeMockDirectWsFactory(): {
+  factory: (url: string, options?: LowLatencyWsOptions) => LowLatencySocket;
+  sockets: MockDirectWs[];
+} {
+  const sockets: MockDirectWs[] = [];
+  const factory = (url: string, options?: LowLatencyWsOptions): LowLatencySocket => {
+    const sent: string[] = [];
+    let state = 0;
+    const item: MockDirectWs = {
+      url,
+      options,
+      sent,
+      closed: false,
+      ws: {
+        lowLatency: true,
+        get readyState() { return state; },
+        onopen: null,
+        onmessage: null,
+        onerror: null,
+        onclose: null,
+        send(data: string) {
+          if (state !== 1) throw new Error('socket not open');
+          sent.push(data);
+        },
+        close() {
+          item.closed = true;
+          state = 3;
+        },
+      },
+      open() {
+        state = 1;
+        item.ws.onopen?.({});
+      },
+      message(payload: unknown) {
+        const text = typeof payload === 'string' ? payload : JSON.stringify(payload);
+        item.ws.onmessage?.({ data: text });
+      },
+      error(message = 'mock reset') {
+        item.ws.onerror?.({ message });
+      },
+      closeFromPeer() {
+        state = 3;
+        item.closed = true;
+        item.ws.onclose?.({});
+      },
+    };
+    sockets.push(item);
+    return item.ws;
+  };
+  return { factory, sockets };
+}
+
+test('BinanceBookFeed 多路多 IP 竞速、备用入口回退、CONNECTING 热订阅补齐、按 u 去重保活与单路故障隔离', async () => {
+  let wall = 1_700_000_000_000;
+  let mono = 200_000;
+  const { factory, sockets } = makeMockDirectWsFactory();
+  const ticks: string[] = [];
+  const outages: string[] = [];
+
+  const feed = new BinanceBookFeed({
+    wsFactory: factory,
+    connections: 3,
+    resolveIps: async () => ['10.10.0.1', '10.10.0.2', '10.10.0.3'],
+    now: () => wall,
+    monoNow: () => mono,
+    onTick: tick => ticks.push(`${tick.symbol}:${tick.bid}/${tick.ask}`),
+    onOutage: reason => outages.push(reason),
+  });
+
+  try {
+    const ips = await feed.warmIps();
+    assert.deepEqual(ips, ['10.10.0.1', '10.10.0.2', '10.10.0.3']);
+
+    feed.setSymbols(['ALGOUSDT']);
+    feed.start();
+    assert.equal(sockets.length, 3);
+    assert.ok(sockets[0]!.url.startsWith('wss://fstream.binance.com/stream?streams='));
+    assert.ok(sockets[1]!.url.startsWith('wss://fstream.binance.com/market/stream?streams='));
+    assert.ok(sockets[2]!.url.startsWith('wss://fstream.binance.com/stream?streams='));
+    assert.equal(sockets[0]!.options?.ip, '10.10.0.1');
+    assert.equal(sockets[1]!.options?.ip, '10.10.0.2');
+    assert.equal(sockets[2]!.options?.ip, '10.10.0.3');
+
+    // Replica 1 (/market/stream) fails handshake while 0 & 2 are still CONNECTING -> zero startup outage, falls back to /stream
+    sockets[1]!.error('HTTP 404');
+    sockets[1]!.closeFromPeer();
+    assert.equal(outages.length, 0);
+    assert.equal(feed.health().outageCount, 0);
+
+    // Open Replica 0 while Replica 2 stays CONNECTING, then hot-swap ALGOUSDT -> DOGEUSDT
+    sockets[0]!.open();
+    feed.setSymbols(['DOGEUSDT']);
+    assert.ok(sockets[0]!.sent.some(s => s.includes('"UNSUBSCRIBE"') && s.includes('algousdt@bookTicker')));
+    assert.ok(sockets[0]!.sent.some(s => s.includes('"SUBSCRIBE"') && s.includes('dogeusdt@bookTicker')));
+
+    // Now Replica 2 finishes handshake -> automatically reconciles UNSUBSCRIBE algousdt + SUBSCRIBE dogeusdt on open!
+    sockets[2]!.open();
+    assert.ok(sockets[2]!.sent.some(s => s.includes('"UNSUBSCRIBE"') && s.includes('algousdt@bookTicker')));
+    assert.ok(sockets[2]!.sent.some(s => s.includes('"SUBSCRIBE"') && s.includes('dogeusdt@bookTicker')));
+
+    // Wait for Replica 1 backoff retry (~1000ms for attempt=1) -> falls back to primary /stream with latest DOGEUSDT URL
+    await new Promise(resolve => setTimeout(resolve, 1_120));
+    assert.equal(sockets.length, 4);
+    assert.ok(sockets[3]!.url.startsWith('wss://fstream.binance.com/stream?streams='));
+    assert.ok(sockets[3]!.url.includes('dogeusdt@bookTicker'));
+    assert.ok(!sockets[3]!.url.includes('algousdt@bookTicker'));
+    sockets[3]!.open();
+
+    assert.equal(feed.health().transport, 'direct');
+    assert.equal(feed.health().activeConnections, 3);
+    assert.equal(feed.health().targetConnections, 3);
+
+    // Replica 0 wins race for u=500 (T = wall - 10, E = wall - 7 -> queue=3ms, rawLag=10ms)
+    sockets[0]!.message({ stream: 'dogeusdt@bookTicker', data: { s: 'DOGEUSDT', u: 500, b: '0.1000', B: '100', a: '0.1002', A: '100', T: wall - 10, E: wall - 7 } });
+    sockets[0]!.message({ stream: 'btcusdt@bookTicker', data: { s: 'BTCUSDT', u: 900, b: '95000', B: '10', a: '95001', A: '10', T: wall - 8, E: wall - 6 } });
+    assert.equal(ticks.length, 2);
+
+    // 8s later, slower Replicas 2 & 3 deliver duplicate u=500 and same-ms older u=499 -> deduped, YET refresh replica keepalive!
+    wall += 8_000; mono += 8_000;
+    sockets[2]!.message({ stream: 'dogeusdt@bookTicker', data: { s: 'DOGEUSDT', u: 500, b: '0.1000', B: '100', a: '0.1002', A: '100', T: wall - 8_010, E: wall - 8_007 } });
+    sockets[3]!.message({ stream: 'dogeusdt@bookTicker', data: { s: 'DOGEUSDT', u: 499, b: '0.0990', B: '100', a: '0.0992', A: '100', T: wall, E: wall } });
+    assert.equal(ticks.length, 2);
+    assert.equal(feed.getBook('DOGEUSDT')?.bid, '0.1');
+
+    // Another 8s later (16s > 15s since open, but only 8s since deduped frames on Replicas 2 & 3!), watchdog must NOT kill Replicas 2 & 3
+    wall += 8_000; mono += 8_000;
+    sockets[0]!.message({ stream: 'btcusdt@bookTicker', data: { s: 'BTCUSDT', u: 901, b: '95002', B: '10', a: '95003', A: '10', T: wall - 6, E: wall - 4 } });
+    (feed as unknown as { checkWatchdog: () => void }).checkWatchdog();
+    assert.equal(sockets[2]!.closed, false);
+    assert.equal(sockets[3]!.closed, false);
+
+    const h1 = feed.health();
+    assert.equal(h1.dedupDropped, 2);
+    assert.equal(h1.exchangeQueueMs?.n, 3);
+    assert.equal(h1.exchangeQueueMs?.p50, 2);
+    assert.equal(h1.rawLagMs?.p50, 8);
+
+    // Single-replica close + protocol error on 2nd replica -> books stay warm & 0 outages while 3rd replica stays open
+    sockets[0]!.closeFromPeer();
+    assert.equal(outages.length, 0);
+    assert.ok(feed.getFreshBook('DOGEUSDT', 1_500, 60_000));
+
+    sockets[2]!.message({ code: 3, msg: 'Invalid request' });
+    assert.equal(sockets[2]!.closed, true);
+    assert.equal(outages.length, 0);
+    assert.equal(feed.health().activeConnections, 1);
+    assert.ok(feed.getFreshBook('DOGEUSDT', 1_500, 60_000));
+
+    // Losing the LAST healthy replica immediately clears books and fires onOutage once
+    sockets[3]!.error('connection reset');
+    sockets[3]!.closeFromPeer();
+    assert.equal(outages.length, 1);
+    assert.equal(feed.health().outageCount, 1);
+    assert.equal(feed.getFreshBook('DOGEUSDT', 1_500, 60_000), null);
+  } finally {
+    feed.stop();
+  }
+});
+
+// ---- 10. Pure quantity-change fast path, plateau spike accuracy, BTC 60s decay & engine fault isolation ----
+
+test('纯量变快路径：跳过报价扫描但保活盘口与录制，横盘后急拉动量不漏检、BTC 60s 熔断准时衰减，引擎单路断连不误撤单', async () => {
+  let clock = 1_700_000_000_000;
+  let mono = 300_000;
+  let tickCalls = 0;
+  let qtyCalls = 0;
+  let lastMomentum = { change1sBps: 0, range1sBps: 0 };
+
+  const feed = new BinanceBookFeed({
+    now: () => clock,
+    monoNow: () => mono,
+    onTick: (_tick, m) => {
+      tickCalls++;
+      lastMomentum = { change1sBps: m.change1sBps, range1sBps: m.range1sBps };
+    },
+    onQtyHeartbeat: () => {
+      qtyCalls++;
+    },
+  });
+
+  // Initial price tick for ALGOUSDT (mid = 0.2000)
+  feed.ingestPayload({ s: 'ALGOUSDT', u: 1, b: '0.1999', B: '1000', a: '0.2001', A: '1000', T: clock });
+  assert.equal(tickCalls, 1);
+  assert.equal(qtyCalls, 0);
+
+  // 30 pure quantity-change frames across 3,000ms -> skips onTick, fires onQtyHeartbeat, keeps book fresh
+  for (let i = 1; i <= 30; i++) {
+    clock += 100;
+    mono += 100;
+    feed.ingestPayload({
+      s: 'ALGOUSDT',
+      u: 1 + i,
+      b: '0.1999',
+      B: String(1000 + i * 50),
+      a: '0.2001',
+      A: String(900 + i * 20),
+      T: clock,
+    });
+  }
+  assert.equal(tickCalls, 1);
+  assert.equal(qtyCalls, 30);
+  assert.equal(feed.health().priceUnchangedTicks, 30);
+  assert.equal(feed.getBook('ALGOUSDT', 500)?.bidQty, '2500');
+
+  // Sudden +200 bps spike 20ms later (within <50ms of the last qty tick!) must still measure +200 bps 1s move accurately
+  clock += 20;
+  mono += 20;
+  feed.ingestPayload({ s: 'ALGOUSDT', u: 32, b: '0.2039', B: '500', a: '0.2041', A: '500', T: clock });
+  assert.equal(tickCalls, 2);
+  assert.ok(lastMomentum.change1sBps > 195 && lastMomentum.change1sBps < 205, `expected ~200 bps, got ${lastMomentum.change1sBps}`);
+  assert.ok(lastMomentum.range1sBps > 195 && lastMomentum.range1sBps < 205, `expected ~200 bps, got ${lastMomentum.range1sBps}`);
+
+  // BTCUSDT -250 bps crash latches range60sBps, then decays cleanly to ~0 after >60s of pure-qty ticks
+  feed.ingestPayload({ s: 'BTCUSDT', u: 100, b: '60000', B: '10', a: '60002', A: '10', T: clock });
+  clock += 200;
+  mono += 200;
+  feed.ingestPayload({ s: 'BTCUSDT', u: 101, b: '58500', B: '10', a: '58502', A: '10', T: clock });
+  assert.ok(feed.getMomentum('BTCUSDT').range60sBps > 240);
+
+  clock += 61_000;
+  mono += 61_000;
+  feed.ingestPayload({ s: 'BTCUSDT', u: 102, b: '58500', B: '15', a: '58502', A: '12', T: clock });
+  assert.ok(feed.getMomentum('BTCUSDT').range60sBps < 1, `expected BTC 60s range decay to ~0, got ${feed.getMomentum('BTCUSDT').range60sBps}`);
+
+  // WickEngine with wsConnections=3: single-route disconnect does NOT trigger wsOutageGuarded or cancel resting quotes
+  const dir = tempDir();
+  const sig = new AbortController().signal;
+  const binMock = makeMockWsFactory();
+  const astMock = makeMockWsFactory();
+  const entry = makeUniverseEntry('ALGOUSDT', clock);
+  const engine = new WickEngine({
+    dataDir: dir,
+    asterAccountName: 'wick-multi-ws',
+    asterAccountId: '0x3333',
+    binanceSource: 'oil',
+    binanceBinding: BINDING,
+    aster: makeFakeAsterApi({}, () => clock),
+    binance: makeFakeBinanceConnector(),
+    l205Check: async () => ({ blocked: new Map() }),
+    wsFactory: binMock.factory,
+    wsConnections: 3,
+    asterWsFactory: astMock.factory,
+    now: () => clock,
+    log: () => undefined,
+  });
+
+  try {
+    await engine.initialize(sig);
+    engine.scanner.scan = async () => ({ scannedAt: clock, active: [entry], excluded: [], l205BlockedSymbols: [], error: null });
+    await engine.start({ mode: 'shadow', requestId: 'mw-start-1', expectedSessionId: engine.stateView().sessionId }, 'sess-mw');
+    assert.equal(binMock.sockets.length, 3);
+    binMock.sockets[0]!.emit('open');
+    binMock.sockets[1]!.emit('open');
+    binMock.sockets[2]!.emit('open');
+    astMock.sockets[0]!.emit('open');
+
+    const nowTs = Date.now();
+    binMock.sockets[0]!.emit('message', { data: JSON.stringify({ data: { s: 'BTCUSDT', u: 1, b: '60000', B: '10', a: '60001', A: '10', T: nowTs } }) });
+    binMock.sockets[0]!.emit('message', { data: JSON.stringify({ data: { s: 'ALGOUSDT', u: 1, b: '0.1999', B: '100', a: '0.2001', A: '100', T: nowTs } }) });
+    astMock.sockets[0]!.emit('message', { data: JSON.stringify({ data: { e: 'bookTicker', u: 1, s: 'ALGOUSDT', b: '0.1999', B: '100', a: '0.2001', A: '100', T: nowTs } }) });
+
+    await engine.quoter.reconcileAll({
+      universe: [entry],
+      config: engine.stateView().config,
+      mode: 'shadow',
+      canOpenNew: true,
+      blockedSymbols: new Set(),
+      signal: sig,
+    });
+    assert.ok(engine.stateView().activeQuotes.length > 0);
+    assert.equal(engine.stateView().wsOutageGuarded, false);
+
+    // 1 of 3 Binance WS routes drops -> wsOutageGuarded stays false and quotes remain resting!
+    binMock.sockets[0]!.emit('close');
+    assert.equal(engine.stateView().wsOutageGuarded, false);
+    assert.equal(engine.stateView().feedHealth.activeConnections, 2);
+    assert.ok(engine.stateView().activeQuotes.length > 0);
+
+    // Remaining 2 routes also drop -> wsOutageGuarded engages and cancels all quotes immediately
+    binMock.sockets[1]!.emit('close');
+    binMock.sockets[2]!.emit('close');
+    for (let i = 0; i < 20 && engine.stateView().activeQuotes.length > 0; i++) {
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    assert.equal(engine.stateView().wsOutageGuarded, true);
+    assert.equal(engine.stateView().activeQuotes.length, 0);
+  } finally {
+    await engine.drain();
+    cleanDir(dir);
   }
 });

@@ -506,7 +506,7 @@ export class AsterTradingConnector {
     return this.exchangeInfo.symbols;
   }
 
-  /** Contract rules for LIMIT (GTX / HIDDEN) orders (normal priority, normal priority). */
+  /** Contract rules for LIMIT (GTX / HIDDEN) orders (normal priority). */
   async limitRule(symbol: string, { signal }: CallOptions): Promise<LimitMarketRule> {
     const symbols = await this.loadExchangeInfo('normal', signal);
     const row = symbols.get(symbol);

@@ -22,6 +22,9 @@ test('会话存储里已下线域（aster、aster-gtx）的待核对原号被静
   assert.deepEqual(storedTradeRequests(null), { records: [], dropped: 0 });
   assert.throws(() => pendingTradeRequests(JSON.stringify([{ ...kept, requestId: 'not-a-number' }])), /无法读取本地交易请求/);
   assert.throws(() => pendingTradeRequests(JSON.stringify([{ ...kept, domain: 7 }])), /无法读取本地交易请求/);
+  // An unknown domain that is not one of the two retired ones (e.g. added by a newer version before a rollback) is not dropped.
+  assert.throws(() => pendingTradeRequests(JSON.stringify([{ ...kept, domain: 'future-domain' }])), /无法读取本地交易请求/);
+  assert.throws(() => pendingTradeRequests(JSON.stringify([...retired(), { ...kept, domain: 'future-domain' }])), /无法读取本地交易请求/);
   assert.throws(() => pendingTradeRequests(JSON.stringify([null])), /无法读取本地交易请求/);
   assert.throws(() => pendingTradeRequests('{}'), /无法读取本地交易请求/);
 });

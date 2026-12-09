@@ -178,3 +178,15 @@
 - **README 回退表**：加 `v0.244.0` 一行（保留的 `pairs` 与配对账户不要删；删过账户的先补回或删 `pairs`；首次安装的空配置先加 `"pairs": []`）。`retired-pairs-accounts`、`retired-pairs-empty-config` 两条规则加上 `readme(PAIRS_RETIRED_IN)` 依据，测试要求 README 行与规则一一对应。**下线版本号若在发布时改变，`PAIRS_RETIRED_IN`、`ROLLBACK_KNOWN_RELEASES(_THROUGH)`、`test/rollback-preview.test.ts` 与 README 这一行的版本号要一起改。**
 - **第 106–107 行未改**，所以两条回退规则引用的原句不变。
 
+
+## 9 审查与发布（第 4 步的实际做法）
+
+- **首轮独立审查**：`r3-reviewer` 高深度档按后端/部署与页面/文档两路，范围 `origin/main...5d9e99a5`（`R1_SHA`）。两路都是 P0 0、P1 0，共 13 条 P2，处理见审查记录 [reviews/2026-12-09-remove-aster-pairs.md](reviews/2026-12-09-remove-aster-pairs.md)。
+- **据审查修改**：
+  - 页面会话存储只丢弃 `aster`、`aster-gtx` 两个已下线域的待核对原号；其他不认识的域（例如更新版本加的域、回退后刷新）仍按“无法读取”挡住新请求，不静默丢掉。
+  - 回退规则 `aster-unwind-evidence`、`aster-unwind-hidden` 的步骤与提示改为：当前版本已没有「双边拆单」页，下线前已确认无活动任务与 `unw-*` 挂单，仍需核对时先回到 `v0.243.1` 在该页查看。依据原句不变。
+  - 恢复回退规则 `transfer-settings`（回退到 `v0.7.0` 之前时旧版会用 `config.json` 的 `transfer` 覆盖页面改过的划转参数）与 README 回退表的 `v0.7.0` 行：`pairs` 仍保留在配置里，这条提醒仍然成立；步骤注明要先回到 `v0.243.1` 才能看到页面上的值。`aster-auto-transfer`（`v0.134.1`，等在途开关操作结束、签名队列排空）不恢复：`v0.244.0` 起没有划转与签名队列，回退前不可能有在途操作。
+  - 测试结果管道守卫 `scripts/test-stdout-guard.mjs` 从当前 Node 的 v8 序列化器取帧头，不再写死 `0xff 0x0f`。
+  - 补测试：没有两腿任务循环时，历史清理取不到租约的那一轮不清理、服务按失去租约停止。
+- **登记不做**（P2，理由见审查记录）：启动时只读检查旧库里是否还有启用的配对、未结划转或未结 ADL 事件并告警；回退预览检查 `budget.adlReserve` 是否落在旧版允许的范围；从工作台导入飞书事件与定时摘要机器人（原来只能随配对导入）。
+- **回滚版本**：`v0.243.1`（`sudo bash install.sh --version v0.243.1`），前提与步骤见第 4 节。

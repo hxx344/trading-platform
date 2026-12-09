@@ -422,8 +422,8 @@ export const ROLLBACK_RULES: readonly RollbackRule[] = [
   {
     id: 'aster-unwind-evidence', before: 'v0.196.2', verdict: 'blocking', title: 'ASTER 拆单成交证据',
     detail: '旧程序可能按旧口径展示缺少价格证据的收益，不能接续本批未核实的原单',
-    steps: ['停止活动的拆单任务并核对原单', '备份 aster-unwind.sqlite'],
-    unknownHint: '在「双边拆单」页查看活动任务与原单',
+    steps: ['v0.244.0 起拆单已下线、不会再有活动任务；仍要核对时先回到 v0.243.1，在「双边拆单」页停止活动任务并核对原单', '备份 aster-unwind.sqlite'],
+    unknownHint: '当前版本已没有「双边拆单」页：下线前已确认无活动任务与 unw-* 挂单；仍需核对时先回到 v0.243.1 在该页查看，并在 Aster 网页核对 unw-* 挂单',
     when: filesState(['aster-unwind.sqlite'], '活动拆单任务'),
     sources: [src('docs/archive/aster-unwind.md', '前停止活动任务、核对原单并备份 `aster-unwind.sqlite`')],
   },
@@ -683,8 +683,8 @@ export const ROLLBACK_RULES: readonly RollbackRule[] = [
   {
     id: 'aster-unwind-hidden', before: 'v0.132.0', verdict: 'blocking', title: 'ASTER 拆单 HIDDEN 隐藏单',
     detail: '旧版本不认识 HIDDEN 任务载荷；活动拆单和 unw-* 挂单不会按新版逻辑继续管理',
-    steps: ['在「双边拆单」页暂停并结束运行中的任务，尤其是 HIDDEN 任务', '在交易所确认已无任何 unw-* 挂单'],
-    unknownHint: '在「双边拆单」页和 ASTER 交易所核对活动任务及 unw-* 挂单',
+    steps: ['v0.244.0 起拆单已下线、不会再有活动任务；仍要核对时先回到 v0.243.1，在「双边拆单」页结束运行中的任务，尤其是 HIDDEN 任务', '在交易所确认已无任何 unw-* 挂单'],
+    unknownHint: '当前版本已没有「双边拆单」页：下线前已确认无活动任务与 unw-* 挂单；仍需核对时先回到 v0.243.1 在该页查看，并在 Aster 网页核对 unw-* 挂单',
     when: filesState(['aster-unwind.sqlite'], '活动拆单任务'),
     sources: [src('docs/archive/aster-unwind.md', '1. 范围与回滚')],
   },
@@ -1108,6 +1108,19 @@ export const ROLLBACK_RULES: readonly RollbackRule[] = [
     steps: ['在原油页确认没有未结束的原油任务', '从 config.json 删掉 oil、从密钥文件删掉 binance / bybit'],
     when: facts => anyKey(facts, [['oil']], ['binance', 'bybit']),
     sources: [readme('v0.8.0'), src('docs/oil.md', '4 切换与回退')],
+  },
+  {
+    id: 'transfer-settings', before: 'v0.7.0', verdict: 'manual', title: '页面改过的划转参数',
+    detail: '旧版本每次启动都用 config.json 的 transfer 覆盖页面改过的参数',
+    steps: ['把页面「设置」里改过的划转参数抄回 config.json 的 transfer（v0.244.0 起页面已没有划转设置，先回到 v0.243.1 在「设置」页抄出）'],
+    unknownHint: '配对已在 v0.244.0 下线、页面不再显示划转参数；先回到 v0.243.1 在「设置」页对照 config.json 的 transfer',
+    when: facts => {
+      if (!facts.config) return { holds: null, evidence: ['读不到 config.json'] };
+      const pairs = facts.config.pairs;
+      if (!Array.isArray(pairs) || pairs.length === 0) return { holds: false, evidence: ['config.json 没有配对'] };
+      return { holds: null, evidence: [`config.json 保留着 ${pairs.length} 个已下线配对；页面改过的参数在执行库里，预览不读`] };
+    },
+    sources: [readme('v0.7.0'), src('docs/frontend.md', '回退前把页面上的值抄回 `config.json`')],
   },
   {
     id: 'host', before: 'v0.4.0', verdict: 'blocking', title: '监听地址 host',

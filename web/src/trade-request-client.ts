@@ -31,9 +31,14 @@ export async function readTradeRequest(domain: TradeRequestDomain, operation: st
 }
 
 const knownDomain = (domain: unknown): domain is TradeRequestDomain => (TRADE_REQUEST_DOMAINS as readonly unknown[]).includes(domain);
-/** A record of a domain this page no longer has: the retired ASTER pairs' `aster` and `aster-gtx` (docs/pair-removal.md). */
+/**
+ * Domains this page no longer has: the retired ASTER pairs' `aster` and `aster-gtx` (docs/pair-removal.md). Only these
+ * are dropped; any other unknown domain (say, one a newer version added before a rollback) still makes the store
+ * unreadable, so its original is checked rather than silently forgotten.
+ */
+const RETIRED_DOMAINS: ReadonlySet<string> = new Set(['aster', 'aster-gtx']);
 const retiredDomain = (record: unknown): boolean => typeof record === 'object' && record !== null &&
-  typeof (record as { domain?: unknown }).domain === 'string' && !knownDomain((record as { domain: string }).domain);
+  RETIRED_DOMAINS.has((record as { domain?: unknown }).domain as string);
 
 /**
  * The stored originals, and how many records of a retired domain were dropped. Nothing can check those any more (the

@@ -1330,7 +1330,7 @@ DEX 价差详情在采集缺口处断开价差、基线和入场带。图形限�
 用户决定整体下线 ASTER 配对与双边拆单，方案、配置兼容与回滚见 [pair-removal.md](pair-removal.md)。页面上的变化：
 
 - **删除的页面与组件**：配对组（`PairsWorkspace`、`PairAdlPanel`、`PairSettings`、`PairPositions`、`PairHistory`、`BalanceChart`）、双边拆单面板（`PairUnwindPanel`）和它们的表单逻辑（`transfer-form.ts`、`unwind-form.ts`）。日志页与依赖故障时间线共用的「加载更早的记录」按钮从 `PairHistory.tsx` 移到 `HistoryMore.tsx`。`aster.css` 里只有这些组件用到的规则一并删掉；`pair-settings-form` 改名 `settings-form`（设置页的定时摘要与只读令牌表单在用），导入面板的勾选行 `pair-pick` 改名 `import-pick`。
-- **导航与默认页**：侧栏「策略与风险」组只剩资金费组合；`#/`、空地址和未知地址（含书签与旧飞书消息里的 `#/pair/<配对>`）都打开「运行状态」，地址栏保持原样、侧栏高亮运行状态。运行状态页改为随首页同步载入（不再是懒加载分块），首屏只读 `/api/shell` 与 `/api/status`，不再读 `/api/state`。
+- **导航与默认页**：侧栏「策略与风险」组只剩资金费组合；`#/`、空地址和未知地址（含书签与旧飞书消息里的 `#/pair/<配对>`）都打开「运行状态」，地址栏保持原样、侧栏高亮运行状态。运行状态页改为随首页同步载入（不再是懒加载分块），首屏读取外壳的 `/api/shell`、`/api/host`、`/api/read-token`、`/api/update`，加上运行状态页的 `/api/status` 与依赖故障时间线（`/api/dependencies/history`），不再读 `/api/state`（以 `web/browser/loading.test.mjs` 的首屏请求列表为准）。
 - **运行状态页**：去掉「账户推送连接」表和空闲用量估算；「ASTER 请求权重」只显示主进程共享 Aster 客户端（`budget.limitPerMinute`）的近一分钟用量、出口 IP 本分钟用量（达到 `ipCeiling` 时暂停这个客户端的请求）与冷却，并写明接针工作线程与原生跨所各用独立额度。服务没有这个客户端（本地预览）时整块不显示。
 - **设置页**：「请求权重」面板只说明 `budget.limitPerMinute` 在哪里改、现在给谁用；`/api/status` 读到了但没有 `budget` 时整块不显示（以前读取前后都显示“读取中…”）。导入面板去掉「工作台配对 / 保证金平衡」勾选表和导入结果的配对表，说明文字改为原油、期权、行情监控与资产账本。
 - **飞书告警页**：内容来自服务端，「ASTER 配对」组随类别表一起去掉，页面代码不变。

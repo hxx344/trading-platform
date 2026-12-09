@@ -144,6 +144,7 @@ curl -fsSLO https://github.com/hxx344/trading-platform/releases/latest/download/
 | v0.11.0 | 先在期权页确认没有进行中的期权任务和未结束订单，再从 `config.json` 删掉 `options`、从 `secrets.json` 删掉 `bybitOptions` | 旧版本不认识这些字段；`options.sqlite` 留在数据目录，旧版本不读 | [docs/options.md](docs/options.md) 第 4 节 |
 | v0.10.0 | 从 `config.json` 删掉 `summary`、从 `secrets.json` 删掉 `feishuScheduled` | 旧版本不认识这些字段；页面导入配对时会自动写入 `feishuScheduled`，自己没写过也要检查 | [docs/frontend.md](docs/frontend.md)《日志页与定时摘要状态》 |
 | v0.8.0 | 先在原油页确认没有未结束的原油任务，再从 `config.json` 删掉 `oil`、从 `secrets.json` 删掉 `binance`/`bybit` | 旧版本不认识这些字段 | [docs/oil.md](docs/oil.md) 第 4 节 |
+| v0.7.0 | 把页面「设置」里改过的划转参数抄回 `config.json` 的 `transfer`（v0.244.0 起页面已没有划转设置，先回到 v0.243.1 抄出；配对停用时可不处理） | 旧版本每次启动都用配置文件里的值覆盖。安装脚本自动回退到 v0.7.0 之前的版本同样会覆盖，配对保持启用；建议页面改完后同步写回 `config.json` | [docs/frontend.md](docs/frontend.md) F3 |
 | v0.4.0 | 从 `config.json` 删掉 `host` | 旧版本不认识这个字段 | |
 
 回退到早于 v0.3.0 的版本、或回退到 v0.1.0 的注意事项见 [docs/plan.md](docs/plan.md) 第 7 节。升级后启动失败时，安装脚本会先用上一版本校验当前配置，不通过就不自动回退并说明原因。

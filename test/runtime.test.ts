@@ -128,3 +128,28 @@ test('运行循环：停止时先等进行中的写入完成再交还租约；�
     rmSync(idleDir, { recursive: true, force: true });
   }
 });
+
+test('没有两腿任务循环时，历史清理每轮先取租约：取不到就不再清理，并按失去租约停止', { timeout: 10_000 }, async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'tp-prune-lease-'));
+  const { executor, store, maintained } = standIn(0);
+  const detail = '写入租约已失去（其他实例已接管），持有者已变化';
+  let rounds = 0, lost = false;
+  const stops: [string, string][] = [];
+  const exitCode = process.exitCode;
+  const run = runExecutor({
+    executor: {
+      ...executor,
+      // The first round holds the lease; the second finds it taken over, the way Executor.acquire retires itself.
+      acquire: () => { rounds++; if (rounds >= 2) lost = true; return !lost; },
+      get retired() { return lost; }, get leaseLossDetail() { return lost ? detail : null; },
+    },
+    store, dir, port: 0, passes: [], startedMessage: 'test', log: () => undefined,
+    onStopping: (reason, message) => stops.push([reason, message]),
+  });
+  t.after(async () => { await run.shutdown(); process.exitCode = exitCode; process.removeAllListeners('SIGINT'); process.removeAllListeners('SIGTERM'); rmSync(dir, { recursive: true, force: true }); });
+  await run.done;
+  assert.equal(maintained(), 1, '失去租约后的那一轮不应再清理历史');
+  assert.ok(rounds >= 2);
+  assert.deepEqual(stops, [['lease-lost', detail]]);
+  assert.equal(process.exitCode, 1);
+});

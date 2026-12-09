@@ -125,7 +125,7 @@ A 建立发布影响的基线。C 已用生产策略和额外离线策略验收�
 
 | 现有引用 | 迁移时的处理 |
 | --- | --- |
-| ASTER 盘口从账户推送模块借用 `SocketLike` | G 批已将套接字形状移到 [ASTER 目录](../src/aster/socket.ts)，账户推送模块原名转出。私有流的 listen key 及续期仍归 ASTER 账户推送。登录和 MEV 密钥校验各自归鉴权与 MEV 模块。[盘口](../src/aster/depth-stream.ts) · [私有流](../src/service/stream.ts) |
+| ASTER 盘口从账户推送模块借用 `SocketLike` | G 批已将套接字形状移到 [ASTER 目录](../src/aster/socket.ts)，账户推送模块原名转出。私有流的 listen key 及续期仍归 ASTER 账户推送。登录和 MEV 密钥校验各自归鉴权与 MEV 模块。[盘口](../src/aster/depth-stream.ts)（v0.244.0 随拆单删除，见 [archive/aster-unwind.md](archive/aster-unwind.md)） · [私有流](../src/service/stream.ts) |
 | 资产、链上套利复用网络与到账证明，资产同步还反向导入 `currentLedger` | G 批已提取 [账本查询](../src/asset/ledger-read.ts)，同步不再加载持锁的存储，`store/sync` 的循环例外已删除。链上业务声明目录与到账证明接口，资产存储实现后由服务注入，原有用例覆盖账户更换与撤权后的旧证明。共用的中止等待移到 [公共文件](../src/until-aborted.ts)，链上套利对资产目录没有运行时引用。币安连接器和监控读取器各自的同名函数在中止时的错误处理不同，有意保留。同步锁、凭据和快照事务仍由资产端管理。[资产存储](../src/asset/store.ts) · [证明装配](../src/service/chain-arb-ledger.ts) |
 | 期权与行情服务互引，DEX 同时有协议、宿主和引擎 | 保留已有协议。G 批登记了两条运行边：期权客户端在没有行情服务时动态加载本地公开行情，行情侧只复用 Bybit 分页且不加载签名客户端，其余均为类型引用。D 批已拆录制，第二种独立引擎出现时再抽注册接口。[期权客户端](../src/options/client.ts) · [行情读取](../src/market/options-data.ts) · [DEX 宿主](../src/dex/host.ts) |
 | 网页直接导入精度与 K 线代码，静态资源位置相对 `web-assets.ts` 计算 | 各批没有搬移这些公共文件，现有导入保持不变。以后搬移时同步调整实际使用方，或短期保留兼容入口，并用页面构建和包内资源加载验证路径。[前端合约读取](../web/src/native-spread-requests.ts) · [K 线缓存](../web/src/monitor-candle-cache.ts) · [资源路径](../src/web-assets.ts) |
@@ -213,7 +213,7 @@ H 批随 `v0.162.1` 发布，紧邻回退版本为 `v0.162.0`。本批搬移代�
 | --- | --- |
 | 模块与宿主 | 各模块通过业务声明提供路径、循环和停用检查。新增观察模块通常只改本域和启动登记。设置项和只读令牌授权继续按现有合同显式登记。主进程统一管理运行就绪、续租、账本清理、进程间通知、账户流及共享资源关闭，并让已有在途工作按原顺序接管。[模块装配](../src/service/executor-modules.ts) · [运行调度](../src/runtime.ts) · [模块审查](reviews/2026-12-04-architecture-modules.md) |
 | 共用交易执行 | 原油、海力士、金油和原生规则由各自的政策产生计划或意图。双腿执行统一办理受理、原号去重、合约锁、订单查撤与补对冲。原生即时和持续规则复用同一受理事务和最终报价时效检查。共同接入原 SQLite 账本。新策略复用既有执行方式时，只需策略判断、状态及明确接线。[执行模块目录](../src/execution-entry-modules.ts) · [两腿执行](../src/legs/executor.ts) · [策略审查](reviews/2026-12-04-architecture-strategy.md) |
-| ASTER | 划转、ADL 和持仓在 ASTER 域装配，继续使用同一 executor 的主写者和主账本。恢复在同一事务按既有顺序处理。GTX 仍用独立账本，发包前借用同进程的实时租约检查，停机时允许核对与撤销已有原单。旧 `/api/state` 的 ASTER 字段由窄读取投影提供。[ASTER 域审查](reviews/2026-12-04-architecture-execution.md) · [状态投影](../src/service/aster-page.ts) |
+| ASTER | 划转、ADL 和持仓在 ASTER 域装配，继续使用同一 executor 的主写者和主账本。恢复在同一事务按既有顺序处理。GTX 仍用独立账本，发包前借用同进程的实时租约检查，停机时允许核对与撤销已有原单。旧 `/api/state` 的 ASTER 字段由窄读取投影提供。[ASTER 域审查](reviews/2026-12-04-architecture-execution.md) · [状态投影](../src/service/aster-page.ts)（v0.244.0 删除） |
 | 独立执行与公开数据 | 期权、Ondo 和 MEV 沿用本域的 RFQ、场所委托、会话或链上确认边界。DEX 执行由 dex 自己持有账本和签名。市场进程继续持有公开资金费率排行的来源与检查点，executor 只按监控开关、代次及会话权限转发。root 助手继续经原交接目录接收设置与更新请求。[市场与 DEX 审查](reviews/2026-12-04-architecture-market.md) · [导入交接](module-import.md) |
 
 ### 验收证据
@@ -238,7 +238,7 @@ Windows 原生的模块工作树在 `3ab568d` 完成类型检查。第一组 40 
 
 | 架构图要求 | 对照验收与依据 |
 | --- | --- |
-| 四服务、原业务规则与权威账本 | 启动单元和进程边界核对 `control`、`executor`、`market` 与 `dex`。ASTER 划转与 ADL 继续共用主 SQLite 与主租约，GTX 独立账本借用该租约，MEV 仍由 executor 管理。DEX 自有状态和签名。原油、海力士规则与已有归属按定向业务测试核对。[执行装配](../test/executor-modules.test.ts) · [GTX](../test/aster-unwind.test.ts) · [海力士调平](../test/hynix-rebalance.test.ts) · [DEX 服务](../deploy/trading-platform-dex.service) |
+| 四服务、原业务规则与权威账本 | 启动单元和进程边界核对 `control`、`executor`、`market` 与 `dex`。ASTER 划转与 ADL 继续共用主 SQLite 与主租约，GTX 独立账本借用该租约，MEV 仍由 executor 管理。DEX 自有状态和签名。原油、海力士规则与已有归属按定向业务测试核对。[执行装配](../test/executor-modules.test.ts) · [GTX](../test/aster-unwind.test.ts)（v0.244.0 删除） · [海力士调平](../test/hynix-rebalance.test.ts) · [DEX 服务](../deploy/trading-platform-dex.service) |
 | Var、EQN 和资金费率归 market | Var、EQN 的采集和限流状态由 market 的公开能力运行，执行面按启用和代次提供受控入口。旧 market 在同一连接代次明确不支持时，执行面启用兼容采集。双向 IPC、原生目录、429 期限、两步独立回退、资金费率排行有固定用例。[公开采集](../test/market-observers.test.ts) · [限流交接](../test/var-cooldown-handoff.test.ts) · [资金费率排行](../test/market-funding-ranking.test.ts) · [权限单元](../deploy/trading-platform-market.service) |
 | 宿主按 `owner` 和 `requires` 装配 | 正常工厂和实际启动入口检查宿主归属、最少能力、路由重复和缺失。观察绑定失败能关主库、清退资源以及同目录重启，DEX 在打开账本前拒绝错误令牌投影。原模块停用与清退继续走原入口。[宿主能力](../test/module-host-capabilities.test.ts) · [执行装配](../test/executor-modules.test.ts) |
 | 各域原号受理与只读查询 | 主执行、ASTER 与 GTX、期权、Ondo、MEV 及 DEX 用各自权威域保存受理。用不同会话、重复编号、重启、响应丢失和旧发行版核对原引用及派发数。[主域](../test/trade-request-main.test.ts) · [HTTP](../test/http.test.ts) · [期权](../test/options.test.ts) · [Ondo](../test/ondo-service.test.ts) · [MEV](../test/mev-setup.test.ts) · [DEX](../test/dex-trade-commands.test.ts) |

@@ -10,13 +10,17 @@
 //
 // So in a test file's own process, everything written to stdout that is not a result frame goes to stderr instead; the
 // runner shows both the same way. Processes the tests start themselves are not test files and keep their stdout.
-const FRAME = [0xff, 0x0f]; // the v8 serializer header every result frame starts with
+import { Serializer } from 'node:v8';
+
+// The v8 serializer header every result frame starts with, taken from this Node's own serializer the way the runner
+// writes it (0xff, then the serializer version: 0x0f on Node 24), so a Node with another version still matches.
+const FRAME = (() => { const serializer = new Serializer(); serializer.writeHeader(); return [...serializer.releaseBuffer()]; })();
 
 if (process.env.NODE_TEST_CONTEXT === 'child-v8' && /\.test\.(?:ts|mjs)$/.test(process.argv[1] ?? '')) {
   const stdout = process.stdout, stderr = process.stderr;
   const write = stdout.write;
   stdout.write = function (chunk, ...rest) {
-    const frame = chunk instanceof Uint8Array && chunk[0] === FRAME[0] && chunk[1] === FRAME[1];
+    const frame = chunk instanceof Uint8Array && FRAME.every((byte, index) => chunk[index] === byte);
     return frame ? write.call(this, chunk, ...rest) : stderr.write(chunk, ...rest);
   };
 }

@@ -358,8 +358,8 @@ export function VarLighterMaker({
             value={form.paper.strictness}
             onChange={e => updateForm(f => ({ ...f, paper: { ...f.paper, strictness: e.target.value as 'strict' | 'optimistic' } }))}
           >
-            <option value="strict">strict（严格穿盘或队列消耗超 queueAhead 才成，默认）</option>
-            <option value="optimistic">optimistic（触价即成，对照上界）</option>
+            <option value="strict">strict（按 Entropy 真实逐笔成交量扣减队列并支持部分成交，默认）</option>
+            <option value="optimistic">optimistic（盘口触价即全成，对照上界）</option>
           </select>
         </label>
         {(Object.entries(MAKER_PAPER_RANGES) as [MakerPaperNumericKey, readonly [number, number, boolean, string]][]).map(([k, [min, max, _int, label]]) => (
@@ -660,7 +660,10 @@ export function VarLighterMaker({
                     <td>
                       <div className="vl-maker-stack">
                         <strong>{ord.pairKey}</strong>
-                        <small>{ord.role === 'open' ? '开仓' : '减仓'} {ord.side === 'buy' ? '买' : '卖'} {ord.qty}</small>
+                        <small>
+                          {ord.role === 'open' ? '开仓' : '减仓'} {ord.side === 'buy' ? '买' : '卖'}{' '}
+                          {typeof ord.filledQty === 'number' && ord.filledQty > 0 ? `${ord.filledQty}/${ord.qty}` : ord.qty}
+                        </small>
                       </div>
                     </td>
                     <td>
@@ -674,7 +677,13 @@ export function VarLighterMaker({
                     </td>
                     <td>
                       <div className="vl-maker-stack">
-                        <span>前序 {ord.queueAheadSz.toFixed(2)}{ord.touched ? '（已触价）' : ''}</span>
+                        <span>
+                          前序{' '}
+                          {typeof ord.queueRemainingSz === 'number' && ord.queueRemainingSz < ord.queueAheadSz
+                            ? `${ord.queueRemainingSz.toFixed(2)}/${ord.queueAheadSz.toFixed(2)}`
+                            : ord.queueAheadSz.toFixed(2)}
+                          {ord.touched ? '（已触价）' : ''}
+                        </span>
                         <small className="vl-dim">{ord.cancelReason ?? ord.note}</small>
                       </div>
                     </td>

@@ -11,7 +11,7 @@ import {
   entropyTier3Fee,
   entropyTier3MakerFee,
 } from './entropy-cost.ts';
-import type { DepthSnapshot, HyperliquidStream, LiveStream } from './feeds.ts';
+import type { DepthSnapshot, HyperliquidStream, LiveStream, MarketTrade } from './feeds.ts';
 import { createMakerPaperSimulator, type MakerPairMarketContext } from './maker-paper.ts';
 import { computeEntropyLagMs, effectiveFreshAt, evaluateMakerSignal, vwapByQty } from './maker-signal.ts';
 import {
@@ -818,7 +818,9 @@ export function createMakerEngine(options: MakerEngineOptions) {
       positions: sim.activePositions(),
       activeOrders: sim.activeOrders().map(({
         hedgeVenue: _hv, entropySymbol: _es, hedgeSide: _hs, placeEffectiveAt: _pe, cancelEffectiveAt: _ce,
-        cumConsumedAtPx: _cc, lastLevelSzAtPx: _ls, seenSameSideAtPx: _ss, priceDecimalsE: _pd,
+        restingExchangeMs: _re, accumulatedFillableSz: _af, filledDuringCancelQty: _fc, fillSeq: _fs,
+        hedgedQty: _hq, hedgedPxSum: _hp, hedgedSlipSum: _hsl, sharedSizeDecimals: _sd, minExecQty: _mq,
+        seenSameSideAtPx: _ss, priceDecimalsE: _pd,
         entropyGrossFeeBps: _eg, entropyRebateRate: _er, entropyNetFeeBps: _en, lighterTakerFeeBps: _lt,
         ...rec
       }) => rec),
@@ -991,6 +993,11 @@ export function createMakerEngine(options: MakerEngineOptions) {
         const parsed = parseMakerPairKey(pos.pairKey);
         if (parsed) wanted.set(pos.pairKey, { ...parsed, pairKey: pos.pairKey });
       }
+      for (const ord of sim.activeOrders()) {
+        if (wanted.has(ord.pairKey)) continue;
+        const parsed = parseMakerPairKey(ord.pairKey);
+        if (parsed) wanted.set(ord.pairKey, { ...parsed, pairKey: ord.pairKey });
+      }
       if (cfg.on) {
         for (const [key, pairCfg] of Object.entries(cfg.pairs)) {
           if (!pairCfg.enabled || wanted.has(key)) continue;
@@ -1069,6 +1076,23 @@ export function createMakerEngine(options: MakerEngineOptions) {
       const entries = candidatesByVenueMarket.get(`${venue}:${marketId}`);
       if (!entries?.length) return;
       stepActiveEntries(entries, now(), feeSnapshot());
+    },
+    onEntropyTrades(marketId: number, trades: readonly MarketTrade[]): void {
+      if (closed || !options.streamsRunning() || !trades.length) return;
+      const spec = options.getVenueMarkets('entropy').find(m => m.id === marketId);
+      if (!spec) return;
+      const t = now();
+      const snap = feeSnapshot();
+      sim.onEntropyTrades(
+        spec.symbol,
+        trades,
+        pairKey => {
+          const entry = candidateByPair.get(pairKey);
+          return entry ? contextOf(entry, t, snap) : undefined;
+        },
+        t,
+      );
+      flush(false);
     },
     tick,
     flush,

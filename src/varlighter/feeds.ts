@@ -284,6 +284,24 @@ export type TopListener = (marketId: number) => void;
 /** 某个市场的 L2 盘口更新回调（已生成快照之后调用）。 */
 export type DepthListener = (marketId: number, snapshot: DepthSnapshot) => void;
 
+/** 交易所公开逐笔成交事件（Hyperliquid trades 频道）。 */
+export interface MarketTrade {
+  coin: string;
+  /** 主动吃单方向：buy = 主动买入（吃卖盘，Hyperliquid side 'B'）；sell = 主动卖出（砸买盘，Hyperliquid side 'A'）。 */
+  takerSide: 'buy' | 'sell';
+  price: number;
+  size: number;
+  /** 交易所撮合毫秒时间戳。 */
+  time: number;
+  /** 交易所成交序号（可选，用于跨重连去重与同毫秒排序）。 */
+  tid: number | null;
+  /** 本机收到该条成交的毫秒时间戳。 */
+  receivedAt: number;
+}
+
+/** 某个市场的公开逐笔成交回调（按交易所时间升序排列）。 */
+export type TradeListener = (marketId: number, trades: readonly MarketTrade[]) => void;
+
 /** 行情流的共同接口（Lighter 两个场所与 Entropy）：按市场编号回看某一时刻的一档，以及订阅了完整盘口的市场的当前冲击。 */
 export interface LiveStream {
   readonly venueName: string;
@@ -303,6 +321,8 @@ export interface LiveStream {
   segmentAliveAt?(t: number): number | null;
   /** 要订阅完整盘口的市场：编号 → 订阅用的代码（Lighter 不用，Entropy 是 io: 代码）；新加的立即订阅，去掉的退订。 */
   setDepthMarkets(markets: ReadonlyMap<number, string>): void;
+  /** 要订阅公开逐笔成交的市场：编号 → 订阅用的代码；仅需要的交易所实现。 */
+  setTradeMarkets?(markets: ReadonlyMap<number, string>): void;
   /** 同一订阅内已确认的盘口；推送判断可短暂复用该盘口的冲击。失效、断线或过期为 null。 */
   depth(marketId: number, reuseMs?: number): DepthSnapshot | null;
   /** 盘口最新确认时间戳（ms）；缺失或过期为 null。 */
@@ -897,9 +917,30 @@ export const ENTROPY_IDLE_PING_MS = 3_000;
 const ENTROPY_SILENCE_MS = 45_000;
 /** l2Book 推送的一档与上一条相同时，至少隔这么久才再记一条（作为确认），免得每个区块都记。 */
 const ENTROPY_BOOK_TOP_MS = 10_000;
+/** 每个市场保留最近已见成交序号上限，用于断线重连后过滤首包重推的历史成交。 */
+const MAX_SEEN_TIDS_PER_COIN = 1_024;
 /** 市场状态（标记价、预言机价、资金费）的一条。 */
 interface CtxPoint { at: number; mark: number | null; index: number | null; funding: number | null }
-type Subscription = 'bbo' | 'activeAssetCtx' | 'l2Book';
+type Subscription = 'bbo' | 'activeAssetCtx' | 'l2Book' | 'trades';
+
+/** 解析 Hyperliquid trades 频道消息体（数组），忽略缺失或非法字段的条目。 */
+export function parseHyperliquidTrades(raw: unknown, receivedAt: number): MarketTrade[] {
+  if (!Array.isArray(raw)) return [];
+  const out: MarketTrade[] = [];
+  for (const item of raw) {
+    const row = object(item);
+    if (!row || typeof row.coin !== 'string' || !row.coin) continue;
+    const takerSide = row.side === 'B' ? 'buy' : row.side === 'A' ? 'sell' : null;
+    if (!takerSide) continue;
+    const price = positiveDecimal(row.px);
+    const size = positiveDecimal(row.sz);
+    const time = typeof row.time === 'number' && Number.isSafeInteger(row.time) && row.time > 0 ? row.time : null;
+    if (price === null || size === null || time === null) continue;
+    const tid = typeof row.tid === 'number' && Number.isSafeInteger(row.tid) ? row.tid : null;
+    out.push({ coin: row.coin, takerSide, price, size, time, tid, receivedAt });
+  }
+  return out;
+}
 type PushedLevel = [price: number, size: number | null];
 export interface BookConfirmation { id: number; coin: string; at: number; bid?: PushedLevel; ask?: PushedLevel }
 
@@ -959,6 +1000,11 @@ export class HyperliquidStream implements LiveStream {
   private readonly byCoin = new Map<string, number>();
   /** 深度订阅按币种跟踪；目录编号重排时不把一个市场的深度读到另一个市场。 */
   private depthCoins = new Map<number, string>();
+  /** 公开逐笔成交订阅（仅按需为预测挂单等启用市场开启）。 */
+  private tradeCoins = new Map<number, string>();
+  private readonly tradeIdByCoin = new Map<string, number>();
+  /** 每个币种最近已见成交 tid（断线重连保留以过滤重推快照，仅退订时清理）。 */
+  private readonly seenTids = new Map<string, Set<number>>();
   private readonly books = new Map<string, { snapshot: DepthSnapshot | null; error: string | null; askedAt: number }>();
   /** 已发出的订阅：`类型|代码` -> 当时下发的订阅对象（退订时原样带回 fast 等可选字段）。 */
   private readonly subscribed = new Map<string, { type: Subscription; coin: string; fast?: boolean }>();
@@ -969,8 +1015,8 @@ export class HyperliquidStream implements LiveStream {
   private postId = 0;
   private readonly posts = new Map<number, BookConfirmation>();
   private historyMs = HISTORY_MS;
-  private readonly options: { url?: string; venue?: HyperliquidVenue; connect: Connect; now?: () => number; log?: (line: string) => void; onTop?: TopListener; onDepth?: DepthListener; fastDepth?: boolean };
-  constructor(options: { url?: string; venue?: HyperliquidVenue; connect: Connect; now?: () => number; log?: (line: string) => void; onTop?: TopListener; onDepth?: DepthListener; fastDepth?: boolean }) {
+  private readonly options: { url?: string; venue?: HyperliquidVenue; connect: Connect; now?: () => number; log?: (line: string) => void; onTop?: TopListener; onDepth?: DepthListener; onTrades?: TradeListener; fastDepth?: boolean };
+  constructor(options: { url?: string; venue?: HyperliquidVenue; connect: Connect; now?: () => number; log?: (line: string) => void; onTop?: TopListener; onDepth?: DepthListener; onTrades?: TradeListener; fastDepth?: boolean }) {
     this.options = options;
     this.fastDepth = Boolean(options.fastDepth);
   }
@@ -999,6 +1045,15 @@ export class HyperliquidStream implements LiveStream {
     this.depthCoins = new Map(markets);
     this.syncSubscriptions();
   }
+  setTradeMarkets(markets: ReadonlyMap<number, string>): void {
+    this.tradeCoins = new Map(markets);
+    this.tradeIdByCoin.clear();
+    for (const [id, coin] of markets) this.tradeIdByCoin.set(coin, id);
+    for (const coin of [...this.seenTids.keys()]) {
+      if (!this.tradeIdByCoin.has(coin)) this.seenTids.delete(coin);
+    }
+    this.syncSubscriptions();
+  }
   /** 切换 l2Book 订阅是否开启 fast: true（切换时平滑退订旧订阅并重订）。 */
   setFastDepth(enabled: boolean): void {
     if (this.fastDepth === enabled) return;
@@ -1015,6 +1070,7 @@ export class HyperliquidStream implements LiveStream {
     const wanted: [Subscription, string][] = [];
     for (const coin of this.byCoin.keys()) wanted.push(['bbo', coin], ['activeAssetCtx', coin]);
     for (const coin of this.depthCoins.values()) wanted.push(['l2Book', coin]);
+    for (const coin of this.tradeCoins.values()) wanted.push(['trades', coin]);
     const keys = new Set(wanted.map(([type, coin]) => `${type}|${coin}`));
     for (const [key, sub] of [...this.subscribed]) {
       const wantFast = sub.type === 'l2Book' && this.fastDepth;
@@ -1022,6 +1078,7 @@ export class HyperliquidStream implements LiveStream {
         this.send({ method: 'unsubscribe', subscription: sub });
         this.subscribed.delete(key);
         if (sub.type === 'l2Book') this.books.delete(sub.coin);
+        if (sub.type === 'trades') this.seenTids.delete(sub.coin);
       }
     }
     for (const [type, coin] of wanted) {
@@ -1201,6 +1258,33 @@ export class HyperliquidStream implements LiveStream {
     if (!message) return;
     const channel = message.channel, payload = object(message.data);
     if (channel === 'error') { this.state.lastError = String(message.data).slice(0, 200); return; }
+    if (channel === 'trades' && Array.isArray(message.data)) {
+      const parsed = parseHyperliquidTrades(message.data, now);
+      if (!parsed.length) return;
+      const byMarket = new Map<number, MarketTrade[]>();
+      for (const tr of parsed) {
+        const id = this.tradeIdByCoin.get(tr.coin);
+        if (id === undefined) continue;
+        if (tr.tid !== null) {
+          let seen = this.seenTids.get(tr.coin);
+          if (!seen) { seen = new Set(); this.seenTids.set(tr.coin, seen); }
+          if (seen.has(tr.tid)) continue;
+          seen.add(tr.tid);
+          while (seen.size > MAX_SEEN_TIDS_PER_COIN) seen.delete(seen.values().next().value!);
+        }
+        let list = byMarket.get(id);
+        if (!list) { list = []; byMarket.set(id, list); }
+        list.push(tr);
+      }
+      if (!this.options.onTrades) return;
+      for (const [id, list] of byMarket) {
+        if (list.length > 1) {
+          list.sort((a, b) => (a.time - b.time) || ((a.tid ?? 0) - (b.tid ?? 0)));
+        }
+        try { this.options.onTrades(id, list); } catch { /* 订阅方自行防御 */ }
+      }
+      return;
+    }
     if (channel === 'bbo' && payload) {
       const id = typeof payload.coin === 'string' ? this.byCoin.get(payload.coin) : undefined;
       if (id === undefined) return;

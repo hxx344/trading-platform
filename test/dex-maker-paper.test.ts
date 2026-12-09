@@ -8,7 +8,7 @@ import { DEFAULT_MAKER_CONFIG, DEFAULT_MAKER_PAIR, MAKER_ACTIVE_KEY, MAKER_CONFI
 import { createMakerEngine } from '../src/varlighter/maker-engine.ts';
 import { openVarLighterStore, VARLIGHTER_FILE } from '../src/varlighter/store.ts';
 import { VarLighterError } from '../src/varlighter/errors.ts';
-import { HyperliquidStream, LighterStream, MAX_DEPTH_MARKETS, type DepthSnapshot } from '../src/varlighter/feeds.ts';
+import { HyperliquidStream, LighterStream, MAX_DEPTH_MARKETS, type DepthSnapshot, type MarketTrade, type SocketLike } from '../src/varlighter/feeds.ts';
 import type { MarketSpec } from '../src/varlighter/model.ts';
 import { createVarLighterEngine } from '../src/varlighter/engine.ts';
 
@@ -251,15 +251,23 @@ test('strict 口径（触价记 touchWithoutFill、穿盘或队列消耗超 queu
   assert.equal(oStrict.status, 'resting');
   assert.ok(Math.abs(oStrict.quotePrice - 181.95) < 0.02);
 
-  // 同价触盘 askE === oStrict.quotePrice，队列只消 3 张 (< queueAhead=5)：touched=true 但不得成交！
+  // 仅盘口变化（无真实逐笔成交）绝不得成交，再推 3 张同价主动卖单 (< queueAhead=5)：touched=true 但不得成交！
   clock = 60_100;
-  sim.tickTimers(clock, () => makeCtx(clock, { bidE: oStrict.quotePrice, askE: oStrict.quotePrice, bidSzE: 2, askSzE: 1, bidL: 182.06, askL: 182.55, srcE: clock - 10 }));
+  const ctxMid = makeCtx(clock, { bidE: oStrict.quotePrice, askE: oStrict.quotePrice, bidSzE: 2, askSzE: 1, bidL: 182.06, askL: 182.55, srcE: clock - 10 });
+  sim.tickTimers(clock, () => ctxMid);
+  sim.onEntropyTrades('NVDA', [{
+    coin: 'io:NVDA', takerSide: 'sell', price: oStrict.quotePrice, size: 3, time: 60_050, tid: 1, receivedAt: clock,
+  }], () => ctxMid, clock);
   assert.equal(sim.activeOrders().length, 1, '队列消耗不足不得在 strict 模式下成交');
   assert.equal(sim.activeOrders()[0]?.touched, true);
+  assert.equal(sim.activeOrders()[0]?.queueRemainingSz, 2);
 
-  // 严格穿盘 askE < oStrict.quotePrice（在 60_200）-> 立即成交并排 250+320=570ms 对冲 + 1s/3s/10s Markout
+  // 再推一笔严格穿盘主动卖单（size=2 >= qty=1.6，在 60_200）-> 立即成交并排 250+320=570ms 对冲 + 1s/3s/10s Markout
   clock = 60_200;
-  sim.tickTimers(clock, () => makeCtx(clock, { bidE: oStrict.quotePrice - 0.10, askE: oStrict.quotePrice - 0.05, bidL: 182.06, askL: 182.10, microB: 182.02, srcE: 60_190 }));
+  const ctxCrossTrade = makeCtx(clock, { bidE: oStrict.quotePrice - 0.10, askE: oStrict.quotePrice - 0.05, bidL: 182.06, askL: 182.10, microB: 182.02, srcE: 60_190 });
+  sim.onEntropyTrades('NVDA', [{
+    coin: 'io:NVDA', takerSide: 'sell', price: oStrict.quotePrice - 0.05, size: 2.0, time: 60_180, tid: 2, receivedAt: clock,
+  }], () => ctxCrossTrade, clock);
   assert.equal(sim.activeOrders().length, 0);
   assert.equal(sim.activePositions().length, 1);
   assert.equal(sim.activePositions()[0]?.hedgePending, true);
@@ -1002,14 +1010,14 @@ test('createMakerEngine 热路径走 binanceFeed.streamAliveAt 与 1s feeSnapsho
   }
 }));
 
-test('checkFillOnBook 修复：同侧档被扫穿判成交、队列消耗 >= queueAheadSz 成交、点差内侧挂单首 tick 不误成', () => {
-  // 场景 A：挂买单落在点差内侧（bidE=181.90 < quotePrice=181.96 < askE=182.05，queueAheadSz=0）
+test('strict 逐笔成交队列扣减 vs optimistic 盘口触价：点差内侧不误成、撤单移价不误成、真实溢出量足额成交', () => {
+  // 场景 A（optimistic）：挂买单落在点差内侧（bidE=181.90 < quotePrice < askE=182.05，queueAheadSz=0）
   // 公开 L2 不含观察盘虚拟单，bidE < quotePrice 不得首 tick 误判成交，直到 askE <= quotePrice 才成
   let clock = 100_000;
   const simInside = createMakerPaperSimulator({ now: () => clock });
   simInside.updateConfig({
     on: true,
-    paper: { strictness: 'strict', simPlaceLatencyMs: 0, simCancelLatencyMs: 100, simFillNotifyMs: 250, simHedgeLatencyMs: 320 },
+    paper: { strictness: 'optimistic', simPlaceLatencyMs: 0, simCancelLatencyMs: 100, simFillNotifyMs: 250, simHedgeLatencyMs: 320 },
     pairs: {
       [PAIR]: { ...DEFAULT_MAKER_PAIR, enabled: true, notionalUsd: 300, minEdgeBps: 0.5, minQuoteOffsetBps: 0.2, safetySkewBps: 0 },
     },
@@ -1026,14 +1034,14 @@ test('checkFillOnBook 修复：同侧档被扫穿判成交、队列消耗 >= que
   simInside.tickTimers(clock, () => makeCtx(clock, { bidE: 181.90, askE: 182.05, bidSzE: 5, askSzE: 5, bidL: 182.25, askL: 182.70, microB: 182.00, srcE: clock }));
   assert.equal(simInside.activeOrders().length, 1, '点差内侧挂单未触价不得误判成交');
 
-  // 卖一触及挂单价（askE === quotePrice，queueAheadSz === 0）-> 正常成交
+  // optimistic 卖一触及挂单价（askE === quotePrice）-> 正常成交
   clock += 100;
   simInside.tickTimers(clock, () => makeCtx(clock, { bidE: 181.90, askE: insideOrd.quotePrice, bidSzE: 5, askSzE: 2, bidL: 182.25, askL: 182.70, microB: 182.00, srcE: clock }));
   assert.equal(simInside.activeOrders().length, 0);
   assert.equal(simInside.runtime().funnel.filledNormal, 1);
 
-  // 场景 B：挂买单挂在 bidE=181.95（seenSameSideAtPx=true, queueAheadSz=5），
-  // 宽点差下市价卖单把 181.95 扫光导致 bidE 跌至 181.90 而 askE 仍留在 182.05 -> 应判成交！
+  // 场景 B（strict）：挂买单挂在 bidE=181.95（queueAheadSz=5），
+  // 盘口做市商集体撤单导致 bidE 跌至 181.90、askE 跌至 181.92 但无真实主动卖单 -> strict 模式绝不误判成交！
   clock = 200_000;
   const simSweep = createMakerPaperSimulator({ now: () => clock });
   simSweep.updateConfig({
@@ -1049,11 +1057,11 @@ test('checkFillOnBook 修复：同侧档被扫穿判成交、队列消耗 >= que
   assert.equal(sweepOrd.quotePrice, 181.95);
 
   clock += 100;
-  simSweep.tickTimers(clock, () => makeCtx(clock, { bidE: 181.90, askE: 182.05, bidSzE: 8, askSzE: 5, bidL: 181.968, askL: 182.55, microB: 181.95, srcE: clock }));
-  assert.equal(simSweep.activeOrders().length, 0, '同侧买一被扫穿后 strict 模式应判成交');
-  assert.equal(simSweep.runtime().funnel.filledNormal, 1);
+  simSweep.tickTimers(clock, () => makeCtx(clock, { bidE: 181.90, askE: 181.92, bidSzE: 8, askSzE: 5, bidL: 181.968, askL: 182.55, microB: 181.95, srcE: clock }));
+  assert.equal(simSweep.activeOrders().length, 1, '仅有盘口撤单移价而无真实成交时 strict 模式不得误判成交');
+  assert.equal(simSweep.runtime().funnel.filledNormal, 0);
 
-  // 场景 C：队列消耗刚好等于 queueAheadSz（5 >= 5）且已触价 -> 成交（修复原严格 > 导致永不成交的边界）
+  // 场景 C（strict）：同价真实主动卖单先消耗完 queueAheadSz=5（5 张只清队列不成交），再溢出足额 1.6 张才全额成交
   clock = 300_000;
   const simExact = createMakerPaperSimulator({ now: () => clock });
   simExact.updateConfig({
@@ -1063,13 +1071,23 @@ test('checkFillOnBook 修复：同侧档被扫穿判成交、队列消耗 >= que
       [PAIR]: { ...DEFAULT_MAKER_PAIR, enabled: true, notionalUsd: 300, minEdgeBps: 1.0, minQuoteOffsetBps: 0.5, safetySkewBps: 0 },
     },
   });
-  simExact.stepPair(makeCtx(clock, { bidE: 181.95, askE: 182.05, bidSzE: 5, askSzE: 5, bidL: 181.968, askL: 182.55, microB: 181.95, srcE: clock }), clock);
+  const ctxExact = makeCtx(clock, { bidE: 181.95, askE: 182.05, bidSzE: 5, askSzE: 5, bidL: 181.968, askL: 182.55, microB: 181.95, srcE: clock });
+  simExact.stepPair(ctxExact, clock);
   const exactOrd = simExact.activeOrders()[0]!;
   assert.equal(exactOrd.queueAheadSz, 5);
   clock += 100;
-  // 买一仍留在 181.95 但前方 5 张全部消耗归 0，且 askE 触及 181.95
-  simExact.tickTimers(clock, () => makeCtx(clock, { bidE: 181.95, askE: 181.95, bidSzE: 0, askSzE: 2, bidL: 181.968, askL: 182.55, microB: 181.95, srcE: clock }));
-  assert.equal(simExact.activeOrders().length, 0, '累计消耗量刚好等于 queueAheadSz 且触价应判成交');
+  // 刚好 5 张同价主动卖单：刚好把前方队列清零，尚无溢出给本单 -> 不得成交
+  simExact.onEntropyTrades('NVDA', [{
+    coin: 'io:NVDA', takerSide: 'sell', price: 181.95, size: 5, time: 300_050, tid: 10, receivedAt: clock,
+  }], () => ctxExact, clock);
+  assert.equal(simExact.activeOrders().length, 1, '刚清完前方队列尚无溢出量不得成交');
+  assert.equal(simExact.activeOrders()[0]?.queueRemainingSz, 0);
+  // 再来 1.6 张同价主动卖单 -> 恰好全额成交
+  clock += 50;
+  simExact.onEntropyTrades('NVDA', [{
+    coin: 'io:NVDA', takerSide: 'sell', price: 181.95, size: 1.6, time: 300_120, tid: 11, receivedAt: clock,
+  }], () => ctxExact, clock);
+  assert.equal(simExact.activeOrders().length, 0, '清完前方队列并收到足额溢出真实成交后应全额成交');
   assert.equal(simExact.runtime().funnel.filledNormal, 1);
 });
 
@@ -1596,4 +1614,366 @@ test('平仓守成期对冲腿小幅漂移触发正收益保护撤单并 0ms 冷
   const reQuoted = sim.activeOrders().find(o => o.side === 'sell' && o.role === 'close');
   assert.ok(reQuoted && reQuoted.id !== closeSell.id, '撤清后平仓单应 0ms 冷却立即重挂');
   assert.ok(reQuoted.quotePrice > closeSell.quotePrice, `重挂卖价 (${reQuoted.quotePrice}) 须高于原卖价 (${closeSell.quotePrice}) 以守住盈利`);
+});
+
+test('HyperliquidStream trades 订阅/退订（无 fast）、A/B 方向映射、tid 跨重连去重、排序与不污染 medianLagMs', () => {
+  let clock = 1_700_000_500_000;
+  const sent: Record<string, unknown>[] = [];
+  const sockets: SocketLike[] = [];
+  const received: { id: number; trades: readonly MarketTrade[] }[] = [];
+
+  const stream = new HyperliquidStream({
+    venue: 'entropy',
+    now: () => clock,
+    fastDepth: true,
+    connect: () => {
+      const sock: SocketLike = {
+        readyState: 1,
+        onopen: null,
+        onmessage: null,
+        onclose: null,
+        onerror: null,
+        send: data => { sent.push(JSON.parse(data) as Record<string, unknown>); },
+        close: () => { sock.readyState = 3; },
+      };
+      sockets.push(sock);
+      return sock;
+    },
+    onTrades: (id, trades) => { received.push({ id, trades }); },
+  });
+
+  stream.setMarkets(new Map([[2, 'io:NVDA']]));
+  stream.setDepthMarkets(new Map([[2, 'io:NVDA']]));
+  stream.setTradeMarkets(new Map([[2, 'io:NVDA']]));
+  stream.start();
+  sockets[0]!.onopen?.({});
+
+  const subs = sent.filter(m => m.method === 'subscribe').map(m => m.subscription as Record<string, unknown>);
+  const tradeSub = subs.find(s => s.type === 'trades' && s.coin === 'io:NVDA');
+  const bookSub = subs.find(s => s.type === 'l2Book' && s.coin === 'io:NVDA');
+  assert.ok(tradeSub, '应发出 trades 订阅');
+  assert.equal('fast' in tradeSub!, false, 'trades 订阅不得带 fast 字段');
+  assert.equal(bookSub?.fast, true, 'l2Book 订阅仍保留 fast: true');
+
+  // 推送乱序且含旧时间历史成交（比 clock 早 10 分钟），须排序且不污染 medianLagMs
+  sockets[0]!.onmessage?.({
+    data: JSON.stringify({
+      channel: 'trades',
+      data: [
+        { coin: 'io:NVDA', side: 'B', px: '182.10', sz: '0.5', time: clock - 600_000, tid: 102 },
+        { coin: 'io:NVDA', side: 'A', px: '182.00', sz: '1.2', time: clock - 600_000, tid: 101 },
+        { coin: 'io:OTHER', side: 'A', px: '10.00', sz: '5', time: clock, tid: 999 },
+      ],
+    }),
+  });
+  assert.equal(received.length, 1);
+  assert.equal(received[0]!.id, 2);
+  assert.deepEqual(
+    received[0]!.trades.map(t => ({ side: t.takerSide, px: t.price, sz: t.size, tid: t.tid })),
+    [
+      { side: 'sell', px: 182.00, sz: 1.2, tid: 101 },
+      { side: 'buy', px: 182.10, sz: 0.5, tid: 102 },
+    ],
+  );
+  assert.equal(stream.medianLagMs(), null, '历史 trades.time 不得污染 medianLagMs');
+
+  // 模拟断线重连后交易所首包重推 tid=101,102 及新增 tid=103：只派发 tid=103
+  sockets[0]!.onclose?.({});
+  clock += 1_500;
+  stream.close();
+  // 验证未关闭重连路径：新建实例测试断线保留 seenTids，以及退订清空 seenTids
+  const received2: MarketTrade[][] = [];
+  const sent2: Record<string, unknown>[] = [];
+  const socks2: SocketLike[] = [];
+  const stream2 = new HyperliquidStream({
+    venue: 'entropy',
+    now: () => clock,
+    connect: () => {
+      const sock: SocketLike = {
+        readyState: 1, onopen: null, onmessage: null, onclose: null, onerror: null,
+        send: data => { sent2.push(JSON.parse(data) as Record<string, unknown>); },
+        close: () => { sock.readyState = 3; },
+      };
+      socks2.push(sock);
+      return sock;
+    },
+    onTrades: (_id, trades) => { received2.push([...trades]); },
+  });
+  stream2.setMarkets(new Map([[2, 'io:NVDA']]));
+  stream2.setTradeMarkets(new Map([[2, 'io:NVDA']]));
+  stream2.start();
+  socks2[0]!.onopen?.({});
+  socks2[0]!.onmessage?.({
+    data: JSON.stringify({ channel: 'trades', data: [{ coin: 'io:NVDA', side: 'A', px: '182', sz: '1', time: clock, tid: 500 }] }),
+  });
+  assert.equal(received2.length, 1);
+  // 同连接重推 tid=500 被去重
+  socks2[0]!.onmessage?.({
+    data: JSON.stringify({ channel: 'trades', data: [{ coin: 'io:NVDA', side: 'A', px: '182', sz: '1', time: clock, tid: 500 }] }),
+  });
+  assert.equal(received2.length, 1);
+  // 退订后再重订，seenTids 清理，tid=500 可重新接收
+  stream2.setTradeMarkets(new Map());
+  assert.ok(sent2.some(m => m.method === 'unsubscribe' && (m.subscription as Record<string, unknown>)?.type === 'trades'));
+  stream2.setTradeMarkets(new Map([[2, 'io:NVDA']]));
+  socks2[0]!.onmessage?.({
+    data: JSON.stringify({ channel: 'trades', data: [{ coin: 'io:NVDA', side: 'A', px: '182', sz: '1', time: clock, tid: 500 }] }),
+  });
+  assert.equal(received2.length, 2);
+  stream2.close();
+});
+
+test('strict 逐笔成交门禁与 L208 零头收敛：历史/同块成交不击穿、反方向不成交、穿盘仍受真实量上限约束', () => {
+  let clock = 600_000;
+  const sim = createMakerPaperSimulator({ now: () => clock });
+  sim.updateConfig({
+    on: true,
+    paper: { strictness: 'strict', simPlaceLatencyMs: 0, simCancelLatencyMs: 100, simFillNotifyMs: 250, simHedgeLatencyMs: 320 },
+    pairs: {
+      [PAIR]: { ...DEFAULT_MAKER_PAIR, enabled: true, notionalUsd: 300, minEdgeBps: 1.0, minQuoteOffsetBps: 0.5, safetySkewBps: 0 },
+    },
+  });
+  // ENT_SPEC minBase=0.1, minQuote=10, LIGHTER_SPEC sizeDecimals=1, minBase=0.1, minQuote=10 -> sharedDec=1, minExecQty=0.1, order.qty=1.6
+  const ctx0 = makeCtx(clock, { bidE: 181.95, askE: 182.05, bidSzE: 2, askSzE: 5, bidL: 181.968, askL: 182.55, microB: 181.95, srcE: 600_000 });
+  sim.stepPair(ctx0, clock);
+  const ord = sim.activeOrders()[0]!;
+  assert.equal(ord.status, 'resting');
+  assert.equal(ord.quotePrice, 181.95);
+  assert.equal(ord.qty, 1.6);
+  assert.equal(ord.queueAheadSz, 2);
+
+  clock = 600_100;
+  // 1) 同块历史成交（time === restingExchangeMs=600_000）+ 反方向主动买单（takerSide='buy'）均不得消耗队列或成交
+  sim.onEntropyTrades('NVDA', [
+    { coin: 'io:NVDA', takerSide: 'sell', price: 181.80, size: 10, time: 600_000, tid: 1, receivedAt: clock },
+    { coin: 'io:NVDA', takerSide: 'buy', price: 181.80, size: 10, time: 600_050, tid: 2, receivedAt: clock },
+  ], () => ctx0, clock);
+  assert.equal(sim.activeOrders()[0]?.queueRemainingSz, 2);
+  assert.equal(sim.activeOrders()[0]?.filledQty, 0);
+  assert.equal(sim.activePositions().length, 0);
+
+  // 2) 严格穿盘小单（size=0.05 < minExecQty=0.1）：清空队列但暂存碎单桶不成交（绝不凭空放大成 1.6）
+  clock = 600_200;
+  sim.onEntropyTrades('NVDA', [
+    { coin: 'io:NVDA', takerSide: 'sell', price: 181.80, size: 0.05, time: 600_150, tid: 3, receivedAt: clock },
+  ], () => ctx0, clock);
+  assert.equal(sim.activeOrders()[0]?.queueRemainingSz, 0);
+  assert.equal(sim.activeOrders()[0]?.filledQty, 0);
+  assert.equal(sim.activePositions().length, 0);
+
+  // 3) 再来 0.08（桶累计 0.13 >= 0.1）-> 按共享步长 0.1 向下取整部分成交 0.1，余 1.5 继续挂单
+  clock = 600_250;
+  sim.onEntropyTrades('NVDA', [
+    { coin: 'io:NVDA', takerSide: 'sell', price: 181.95, size: 0.08, time: 600_220, tid: 4, receivedAt: clock },
+  ], () => ctx0, clock);
+  assert.equal(sim.activeOrders()[0]?.filledQty, 0.1);
+  assert.equal(sim.activePositions()[0]?.qty, 0.1);
+
+  // 4) 验证零头收敛不变式：当前 remaining=1.5, minExecQty=0.1, 桶余 0.03；
+  // 再来 1.42（桶=1.45）-> 若成交 1.4 剩 0.1（>= 0.1 合法），实际成交 1.4，累计 1.5，余 0.1！
+  clock = 600_300;
+  sim.onEntropyTrades('NVDA', [
+    { coin: 'io:NVDA', takerSide: 'sell', price: 181.95, size: 1.42, time: 600_280, tid: 5, receivedAt: clock },
+  ], () => ctx0, clock);
+  assert.equal(sim.activeOrders()[0]?.filledQty, 1.5);
+  assert.equal(sim.activePositions()[0]?.qty, 1.5);
+
+  // 5) 最后来 0.05（桶 0.05 + 0.05 = 0.10 >= remaining 0.1）-> 全额收尾
+  clock = 600_350;
+  sim.onEntropyTrades('NVDA', [
+    { coin: 'io:NVDA', takerSide: 'sell', price: 181.95, size: 0.05, time: 600_330, tid: 6, receivedAt: clock },
+  ], () => ctx0, clock);
+  assert.equal(sim.activeOrders().length, 0);
+  assert.equal(sim.activePositions()[0]?.qty, 1.6);
+  assert.equal(sim.runtime().funnel.filledNormal, 1);
+});
+
+test('strict 开仓多次部分成交：分批 Lighter VWAP 对冲加权均价、残余撤清转平仓与在途撤单穿单判定（L203）', () => {
+  let clock = 700_000;
+  const orderUpdates: MakerOrderRecord[] = [];
+  const sim = createMakerPaperSimulator({ now: () => clock, onOrderUpdate: o => orderUpdates.push(o) });
+  sim.updateConfig({
+    on: true,
+    paper: { strictness: 'strict', simPlaceLatencyMs: 0, simCancelLatencyMs: 500, simFillNotifyMs: 250, simHedgeLatencyMs: 320 },
+    pairs: {
+      [PAIR]: {
+        ...DEFAULT_MAKER_PAIR, enabled: true, notionalUsd: 300, minEdgeBps: 1.0, exitEdgeBps: -2.0,
+        minQuoteOffsetBps: 0.5, safetySkewBps: 0, minQuoteLifeMs: 500, toxicMoveBps: 50,
+      },
+    },
+  });
+
+  const ctxBase = () => makeCtx(clock, { bidE: 181.95, askE: 182.05, bidSzE: 0.1, askSzE: 5, bidL: 181.968, askL: 182.55, szL: 5, microB: 181.95, srcE: clock });
+  sim.stepPair(ctxBase(), clock);
+  const ord = sim.activeOrders()[0]!;
+  assert.equal(ord.quotePrice, 181.95);
+  assert.equal(ord.queueAheadSz, 0.1);
+  assert.equal(ord.qty, 1.6);
+
+  // 第 1 批正常部分成交：t=700_100，清掉 0.1 队列 + 成交 0.4
+  clock = 700_100;
+  sim.onEntropyTrades('NVDA', [{
+    coin: 'io:NVDA', takerSide: 'sell', price: ord.quotePrice, size: 0.5, time: 700_050, tid: 201, receivedAt: clock,
+  }], ctxBase, clock);
+  assert.equal(sim.activeOrders()[0]?.filledQty, 0.4);
+  assert.equal(sim.activePositions()[0]?.qty, 0.4);
+  assert.equal(sim.activePositions()[0]?.hedgePending, true);
+
+  // t=700_670 第 1 批 0.4 对冲按 Lighter bid=182.10 结清
+  clock = 700_670;
+  const ctxHedge1 = makeCtx(clock, { bidE: 181.95, askE: 182.05, bidL: 182.10, askL: 182.20, szL: 5, microB: 181.95, srcE: clock });
+  sim.tickTimers(clock, () => ctxHedge1);
+  assert.equal(sim.activePositions()[0]?.hedgePending, false);
+  assert.equal(sim.activePositions()[0]?.hedgedQty, 0.4);
+  assert.ok(Math.abs(sim.activePositions()[0]!.entryPriceL - 182.10) < 1e-6);
+  // 原开仓单仍在盘口挂余量 1.2，不提前挂减仓单
+  sim.stepPair(ctxHedge1, clock);
+  assert.equal(sim.activeOrders().length, 1);
+  assert.equal(sim.activeOrders()[0]?.id, ord.id);
+
+  // t=700_800 停用总开关触发撤单（cancelEffectiveAt = 701_300）
+  clock = 700_800;
+  sim.updateConfig({ on: false });
+  assert.equal(sim.activeOrders()[0]?.status, 'pending_cancel');
+
+  // t=701_000 撤单在途期间收到 0.6 成交（time=700_950 <= cancelExchangeMs=701_300）-> 记入在途穿单
+  // 同时验证晚于 cancelExchangeMs=701_300 的成交（time=701_350）被截断不计入！
+  clock = 701_000;
+  sim.onEntropyTrades('NVDA', [
+    { coin: 'io:NVDA', takerSide: 'sell', price: ord.quotePrice, size: 0.6, time: 700_950, tid: 202, receivedAt: clock },
+    { coin: 'io:NVDA', takerSide: 'sell', price: ord.quotePrice, size: 0.6, time: 701_350, tid: 203, receivedAt: clock },
+  ], ctxBase, clock);
+  assert.equal(sim.activeOrders()[0]?.filledQty, 1.0);
+  assert.equal(sim.activePositions()[0]?.qty, 1.0);
+
+  // t=701_300 撤单到期，余量 0.6 撤回；因在途有穿单 -> 状态判 filled_during_cancel
+  clock = 701_300;
+  sim.tickTimers(clock, ctxBase);
+  assert.equal(sim.activeOrders().length, 0);
+  const doneRec = orderUpdates.filter(u => u.id === ord.id).at(-1);
+  assert.equal(doneRec?.status, 'filled_during_cancel');
+  assert.match(doneRec?.note ?? '', /部分成交 1\/1\.6/);
+  assert.equal(sim.runtime().funnel.filledDuringCancel, 1);
+
+  // t=701_570 第 2 批 0.6 对冲按 Lighter bid=182.20 结清 -> 加权均价 (0.4*182.10 + 0.6*182.20)/1.0 = 182.16
+  clock = 701_570;
+  const ctxHedge2 = makeCtx(clock, { bidE: 181.95, askE: 182.05, bidL: 182.20, askL: 182.30, szL: 5, microB: 182.02, srcE: clock });
+  sim.tickTimers(clock, () => ctxHedge2);
+  const pos = sim.activePositions()[0]!;
+  assert.equal(pos.qty, 1.0);
+  assert.equal(pos.hedgedQty, 1.0);
+  assert.equal(pos.hedgePending, false);
+  assert.ok(Math.abs(pos.entryPriceL - 182.16) < 1e-6, `加权对冲均价应为 182.16，实得 ${pos.entryPriceL}`);
+});
+
+test('strict 平仓部分成交：即时分片落账与按比例拆费缩仓，Markout 回填全部分片', () => {
+  let clock = 800_000;
+  const trades: MakerTradeRecord[] = [];
+  const backfills: string[] = [];
+  const sim = createMakerPaperSimulator({ now: () => clock, onTradeClosed: t => trades.push(t) });
+  sim.updateConfig({
+    on: true,
+    paper: { strictness: 'strict', simPlaceLatencyMs: 0, simCancelLatencyMs: 100, simFillNotifyMs: 250, simHedgeLatencyMs: 320 },
+    pairs: {
+      [PAIR]: {
+        ...DEFAULT_MAKER_PAIR, enabled: true, notionalUsd: 300, minEdgeBps: 1.0, exitEdgeBps: -2.0,
+        minQuoteOffsetBps: 0.5, safetySkewBps: 0, minQuoteLifeMs: 500, toxicMoveBps: 50,
+      },
+    },
+  });
+
+  // 1. 开多 1.6 并完成对冲
+  const ctxOpen = () => makeCtx(clock, { bidE: 181.95, askE: 182.05, bidSzE: 0, askSzE: 0, bidL: 182.10, askL: 182.16, szL: 10, microB: 182.02, srcE: clock });
+  sim.stepPair(ctxOpen(), clock);
+  const openOrd = sim.activeOrders()[0]!;
+  clock = 800_100;
+  sim.onEntropyTrades('NVDA', [{ coin: 'io:NVDA', takerSide: 'sell', price: openOrd.quotePrice, size: 1.6, time: 800_050, tid: 301, receivedAt: clock }], ctxOpen, clock);
+  clock = 800_700;
+  sim.tickTimers(clock, ctxOpen);
+  assert.equal(sim.activePositions()[0]?.qty, 1.6);
+  assert.equal(sim.activePositions()[0]?.hedgePending, false);
+  const entryGrossFeeTotal = sim.activePositions()[0]!.entryGrossFeeUsd;
+
+  // 2. 挂出 1.6 平仓卖单
+  sim.stepPair(ctxOpen(), clock);
+  const closeOrd = sim.activeOrders().find(o => o.role === 'close' && o.side === 'sell')!;
+  assert.ok(closeOrd && closeOrd.qty === 1.6);
+
+  // 3. 第 1 批平仓部分成交 0.6（主动买单吃我卖单）
+  clock = 800_800;
+  sim.onEntropyTrades('NVDA', [{ coin: 'io:NVDA', takerSide: 'buy', price: closeOrd.quotePrice, size: 0.6, time: 800_750, tid: 302, receivedAt: clock }], ctxOpen, clock);
+  assert.equal(sim.activeOrders()[0]?.filledQty, 0.6);
+  // t=801_370 第 1 批对冲结清：即时落账 1 条 0.6 成交记录，持仓缩至 1.0，费用按 0.6/1.6 拆出
+  clock = 801_370;
+  sim.tickTimers(clock, ctxOpen);
+  assert.equal(trades.length, 1);
+  assert.equal(trades[0]!.qty, 0.6);
+  assert.equal(sim.activePositions()[0]?.qty, 1.0);
+  assert.equal(sim.activePositions()[0]?.closingPending, false);
+  assert.ok(Math.abs(sim.activePositions()[0]!.entryGrossFeeUsd - entryGrossFeeTotal * (1.0 / 1.6)) < 1e-6);
+
+  // 4. 第 2 批平仓余量 1.0 成交并结清 -> 落账第 2 条记录（独立 trade.id），仓位清零
+  clock = 801_400;
+  sim.onEntropyTrades('NVDA', [{ coin: 'io:NVDA', takerSide: 'buy', price: closeOrd.quotePrice, size: 1.0, time: 801_380, tid: 303, receivedAt: clock }], ctxOpen, clock);
+  assert.equal(sim.activeOrders().length, 0);
+  clock = 802_000;
+  sim.tickTimers(clock, ctxOpen);
+  assert.equal(trades.length, 2);
+  assert.equal(trades[1]!.qty, 1.0);
+  assert.notEqual(trades[0]!.id, trades[1]!.id);
+  assert.equal(sim.activePositions().length, 0);
+
+  // 5. +10s Markout 采样能同时回填全部 2 条平仓分片记录
+  clock = 810_200;
+  sim.tickTimers(clock, ctxOpen, tid => { backfills.push(tid); });
+  assert.ok(backfills.includes(trades[0]!.id) && backfills.includes(trades[1]!.id));
+});
+
+test('部分已对冲持仓重启恢复只补未对冲差量', () => {
+  let clock = 900_000;
+  const sim = createMakerPaperSimulator(
+    { now: () => clock },
+    {
+      positions: [{
+        id: 'mp-boot-1',
+        sessionId: 'mk-boot',
+        mode: 'observe',
+        pairKey: PAIR,
+        symbol: 'NVDA',
+        hedgeVenue: 'lighter',
+        entropySymbol: 'NVDA',
+        side: 'buy',
+        qty: 1.0,
+        hedgedQty: 0.4,
+        notionalUsd: 182,
+        openedAt: 899_000,
+        entryOrderId: 'mo-boot-1',
+        entryPriceE: 182.0,
+        entryPriceL: 182.10,
+        entryHedgeExpectedPx: 182.10,
+        entryHedgeSlipBps: 0,
+        entryGrossFeeUsd: 0.02,
+        entryRebateUsd: 0,
+        entryNetFeeUsd: 0.02,
+        entryLighterTakerFeeBps: 0,
+        hedgePending: true,
+        closingPending: false,
+        closeRetries: 0,
+        entryMicroB: 182.0,
+        entryLighterMid: 182.10,
+        markout1sBps: null,
+        markout3sBps: null,
+        markout10sBps: null,
+      }],
+    },
+  );
+  assert.equal(sim.pendingHedgeCount(), 1);
+  clock = 900_500;
+  const ctx = makeCtx(clock, { bidE: 182.00, askE: 182.10, bidL: 182.20, askL: 182.30, szL: 10, microB: 182.05, srcE: clock });
+  sim.tickTimers(clock, () => ctx);
+  const pos = sim.activePositions()[0]!;
+  assert.equal(pos.hedgePending, false);
+  assert.equal(pos.hedgedQty, 1.0);
+  // 只补了未对冲的 0.6 @ 182.20：加权均价 = (0.4 * 182.10 + 0.6 * 182.20) / 1.0 = 182.16
+  assert.ok(Math.abs(pos.entryPriceL - 182.16) < 1e-6, `重启补差均价应为 182.16，实得 ${pos.entryPriceL}`);
 });

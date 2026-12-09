@@ -384,11 +384,15 @@ export interface MakerOrderRecord {
   role: MakerOrderRole;
   strictness: MakerPaperStrictness;
   qty: number;
+  /** 累计已成交基础数量（观察盘内存态透出，缺省或未部分成交时由状态决定）。 */
+  filledQty?: number;
   quotePrice: number;
   predFairE: number;
   refMicroB: number;
   refLighterMid: number;
   queueAheadSz: number;
+  /** 当前剩余队列前量（逐笔真实成交扣减后的余量，观察盘内存态透出）。 */
+  queueRemainingSz?: number;
   status: MakerOrderStatus;
   cancelReason: string | null;
   touched: boolean;
@@ -427,6 +431,8 @@ export interface MakerPosition {
   /** 持仓方向：buy = 做多 Entropy + 做空 Lighter；sell = 做空 Entropy + 做多 Lighter。 */
   side: MakerSide;
   qty: number;
+  /** 已在 Lighter 端完成对冲的基础数量（用于部分成交分批对冲与重启精准补差）。 */
+  hedgedQty?: number;
   notionalUsd: number;
   openedAt: number;
   entryOrderId: string;

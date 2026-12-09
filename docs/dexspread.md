@@ -2794,6 +2794,24 @@ DEX 页面发送策略设置、配对策略切换、双腿实盘与单边剥头�
    - 自适应 `requoteDriftBps` 抬升至 `clamp(max(2.0 * tick, 0.60 * spreadE, 1.0 * vol, 2.0), 2.0, 12.0)`，`minQuoteLifeMs` 抬升至 `clamp(roundStep(max(cycleMs * 2.5, 2_500) * lifeScale, 50), 2_200, 8_000)`（`lifeScale ∈ [0.85, 1.8]`），开仓对冲失效撤单单侧冷却由 `min(500, toxicCooldownMs)` 调整为 `min(1_000, toxicCooldownMs)`；毒流与对冲失效即时撤单通道及平仓 0ms 冷却完全保留。
 - **失败时的表现与回滚**：仅涉及观察模式模拟盘内存评分与报价/撤单计算，无真实下单、无配置键与数据库结构改动；需回退时直接切回 **`v0.249.1`**（`1fba3d7c`）即可无损恢复。
 
+### 66.13 预测挂单观察盘改按 Entropy 真实逐笔成交量撮合与部分成交（R2，回滚版本 `v0.250.0`）
+
+原观察盘 `strict` 模式仅依据 `l2Book` 盘口价位移动与挂单量减少估算成交，既无法区分其他做市商撤单与真实主动成交，又在触发时按整笔名义额全额计成，导致模拟成交频率与成交量显著虚高。本次改为接入 Entropy（Hyperliquid）公开 `trades` 逐笔成交频道，按真实主动成交量扣减队列并按两腿共享步长支持部分成交与分批对冲（零 SQLite 表结构变更、零新增配置键，风险等级 **R2**，回滚版本 **`v0.250.0`**，`3c70404b`）：
+
+1. **Hyperliquid 公开 `trades` 订阅与首包/重连防重（[feeds.ts](../src/varlighter/feeds.ts)、[engine.ts](../src/varlighter/engine.ts)）**：
+   - `LiveStream` 增可选 `setTradeMarkets`，`HyperliquidStream` 增 `onTrades` 回调与 `trades` 频道订阅（不带 `fast: true`），`parseHyperliquidTrades` 校验正数价格/数量与安全毫秒时间戳，将 `side: 'B'/'A'` 映射为 `takerSide: 'buy'/'sell'`；按 `(time ASC, tid ASC)` 排序并维护每币种 1,024 条有界 `seenTids`（断线重连保留、退订时清理）；不把 `trades.time` 计入 `medianLagMs()`，且 `trades` 静默不判过期。
+   - `engine.ts` 的 `updateDepth()` 仅对 Entropy 已获得 `l2Book` 槽位的预测挂单目标（含持仓、在途活跃挂单与启用配对）订阅 `trades`，对 `arb`/`xyz`/`scalp`/`ticks` 零额外订阅与流量开销。
+2. **`strict` 真实逐笔成交量撮合、队列扣减与零头收敛（[maker-paper.ts](../src/varlighter/maker-paper.ts)、[maker-engine.ts](../src/varlighter/maker-engine.ts)）**：
+   - `strict` 彻底移除基于 `l2Book` 移价/挂单量差值的猜成交分支，仅由 `onEntropyTrades` 驱动；订单进入 `resting` 时锁定盘口快照交易所时间 `restingExchangeMs`，严格过滤 `tr.time <= restingExchangeMs` 与 `tr.receivedAt < createdAt` 的历史/同块成交，并在途撤单按 `cancelExchangeMs = restingExchangeMs + (cancelEffectiveAt - restingAt)` 截断（遵守 L203）。
+   - 仅接受与我方挂单方向相反的主动吃单成交（买单仅认 `takerSide === 'sell'`，卖单仅认 `takerSide === 'buy'`）：同价成交先扣减 `queueRemainingSz`，溢出量进入可成交量；严格穿盘成交清空 `queueRemainingSz` 且仍严格受单笔真实 `tr.size` 上限约束。
+   - 按两腿共享步长与最小手数/名义额（L208）引入碎单累计桶 `accumulatedFillableSz` 与零头收敛不变式：每次增量成交量 `fillQty >= minExecQty` 且剩余量要么归 `0`、要么 `>= minExecQty`，杜绝不可对冲/不可平仓粉尘。
+   - `optimistic` 完整保留原有「盘口触价即全成」语义作为收益上界对照项。
+3. **部分成交建仓、分批对冲、分片平仓与前端展示（[maker-types.ts](../src/varlighter/maker-types.ts)、[maker-paper.ts](../src/varlighter/maker-paper.ts)、[VarLighterMaker.tsx](../web/src/varlighter/VarLighterMaker.tsx)）**：
+   - `pendingHedges` 改用 `${order.id}#${++fillSeq}` 唯一键支持同单多批增量对冲；开仓多次部分成交累加进同一 `MakerPosition` 并按已对冲量 `hedgedQty` 加权更新 `entryPriceL` / `entryHedgeSlipBps` 与订单对冲均价；残余开仓单保留等待连续吃单，盘口偏离或超过 3s 撤清尾量后按实成仓位转入常规减仓平仓（不二次补开）。
+   - 平仓部分成交在对冲结清时按比例拆分对应开仓费用并即时落账 `MakerTradeRecord` 与缩减剩余持仓；重启恢复仅对 `qty - hedgedQty` 补发未对冲差量；`pendingMarkouts` 支持回填同一开仓单拆分出的多条平仓记录。
+   - 前端活跃挂单表透出部分成交进度（`filledQty/qty`）与剩余队列前量（`queueRemainingSz/queueAheadSz`），并更新 `strict` 下拉说明。
+- **失败时的表现与回滚**：`trades` 静默或未到时 `strict` fail-closed（零误成交）；重连首包与历史成交由 `tid` + `restingExchangeMs` 双层过滤；零表结构变更与零新配置键，回退至 **`v0.250.0`**（`3c70404b`）即可无损恢复。
+
 ## 67. 薄边际连续净库存滚动套利、XYZ 独立子账户与跨所保证金守卫（R3，已验收，回滚版本 v0.221.0）
 
 基于对 Atoma RWA 实盘（5 个月 3,382 小时链上净值 + Hyperliquid 主/子账户全量成交与 Lighter 对照分析）的复盘，将「低成本跨所 RWA 薄边际均值回归（阶段 1）」与「连续净库存滚动、`xyz` 独立 Hyperliquid 子账户隔离、跨所保证金率自动减仓 Guardian（阶段 2）」整体纳入 `dexspread` 自适应套利体系。

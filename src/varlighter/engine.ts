@@ -19,7 +19,7 @@ import { createLowLatencyWs, resolveHostIps } from './low-latency-ws.ts';
 import { ACCOUNT_VENUE_NAMES, isSeparateHlMode } from './accounts.ts';
 import { IDENTITY_MAX_GAP_BPS } from './model.ts';
 import { DEPTH_MAX_GAP_MS, HyperliquidStream, LighterStream, MAX_DEPTH_MARKETS, depthAt, fetchEntropyMarkets, fetchRhMarkets, fetchVarListings, fetchXyzMarkets,
-  type Connect, type DepthSnapshot, type FetchLike, type LiveStream, type TopPoint } from './feeds.ts';
+  type Connect, type DepthSnapshot, type FetchLike, type LiveStream, type MarketTrade, type TopPoint } from './feeds.ts';
 import { EntropyExecStream } from './entropy-exec.ts';
 import type { HistoryJob, HistoryWorkerResult } from './history-worker.ts';
 import type { ArbHistoryJob, ArbHistoryWorkerResult } from './arb-history-worker.ts';
@@ -2633,6 +2633,16 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       }
       runtime.tickIds = nextIds;
       runtime.stream?.setDepthMarkets(subscribed);
+      if (runtime.venue === 'entropy') {
+        const tradeMarkets = new Map<number, string>();
+        for (const mt of makerTargets) {
+          const market = runtime.bySymbol.get(mt.entropySymbol);
+          if (market && subscribed.has(market.id)) {
+            tradeMarkets.set(market.id, market.coin ?? hyperliquidCoinOf('entropy', market.symbol));
+          }
+        }
+        runtime.stream?.setTradeMarkets?.(tradeMarkets);
+      }
       runtime.stream?.setFastDepth?.(wantsFastDepth(runtime.venue));
     }
     recording.syncLegs();
@@ -2717,8 +2727,14 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
           if (!active?.length) return false;
           return active.some(clip => isL2BandClip(clip) && list.some(pair => pair.key === clip.symbol));
         };
+        const onTrades = runtime.venue === 'entropy'
+          ? (id: number, trades: readonly MarketTrade[]) => {
+              if (!running) return;
+              makerEngine?.onEntropyTrades(id, trades);
+            }
+          : undefined;
         runtime.stream = isHyperliquidVenue(runtime.venue)
-          ? new HyperliquidStream({ venue: runtime.venue, connect: openPublic, now, log, onTop: id => onTop(runtime.venue, id), onDepth, fastDepth: wantsFastDepth(runtime.venue) })
+          ? new HyperliquidStream({ venue: runtime.venue, connect: openPublic, now, log, onTop: id => onTop(runtime.venue, id), onDepth, onTrades, fastDepth: wantsFastDepth(runtime.venue) })
           : new LighterStream({ venue: runtime.venue, connect: openPublic, now, log, onTop: id => onTop(runtime.venue, id), onDepth, wantsDepthPush: wantsLighterDepthPush });
         runtime.stream.setHistoryMs?.(historyMs);
         runtime.stream.start();

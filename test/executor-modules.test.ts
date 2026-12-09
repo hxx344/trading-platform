@@ -689,9 +689,10 @@ async function loadService(scenario?: 'registration-failure' | 'observer-binding
       import { assetModule as mount } from ${JSON.stringify(asset)};
       export function assetModule(views) {
         assert.deepEqual(Object.keys(views).sort(), [
-          'cashFlows', 'connect', 'dailyChanges', 'deleteAsterAccount', 'deleteWithdrawal', 'disconnect', 'editAsset', 'editFx',
-          'fills', 'history', 'importSource', 'ledger', 'period', 'positions', 'saveAsterAccount', 'saveCashFlow', 'saveWithdrawal',
-          'state', 'sync', 'variationalSession', 'withdrawals',
+          'addEvmWallet', 'cashFlows', 'connect', 'dailyChanges', 'deleteAsterAccount', 'deleteEvmKey', 'deleteEvmWallet',
+          'deleteWithdrawal', 'disconnect', 'editAsset', 'editEvmWallet', 'editFx', 'fills', 'history', 'importSource', 'ledger',
+          'period', 'positions', 'saveAsterAccount', 'saveCashFlow', 'saveEvmKey', 'saveWithdrawal', 'state', 'sync',
+          'variationalSession', 'withdrawals',
         ]);
         assert.deepEqual(Object.keys(views.variationalSession).sort(), ['refreshNow', 'remove', 'update', 'view']);
         return mount(views);

@@ -282,7 +282,7 @@ for (const [label, size] of [['桌面', viewport], ['窄屏', mobile]]) {
     await panel.getByRole('button', { name: '改名' }).click();
     await panel.getByRole('textbox', { name: '地址名称', exact: true }).fill('冷钱包 A');
     await panel.getByRole('button', { name: '保存名称' }).click();
-    await panel.getByRole('heading', { name: '冷钱包 A' }).waitFor();
+    await panel.getByRole('heading', { name: '冷钱包 A', exact: true }).waitFor();
     const renamed = await store().ledger();
     assert.equal(renamed.evmWallets.wallets[0].name, '冷钱包 A');
     assert.ok(renamed.ledger.assets.find(asset => asset.mode === 'evm-wallet').details.every(line => line.account.startsWith('冷钱包 A / ')));
@@ -295,7 +295,7 @@ for (const [label, size] of [['桌面', viewport], ['窄屏', mobile]]) {
 
     await panel.getByRole('button', { name: '删除地址' }).click();
     await panel.getByRole('button', { name: '确认删除' }).click();
-    await panel.getByRole('heading', { name: '冷钱包 A' }).waitFor({ state: 'detached' });
+    await panel.getByRole('heading', { name: '冷钱包 A', exact: true }).waitFor({ state: 'detached' });
     const removed = await store().ledger();
     assert.equal(removed.evmWallets.wallets.length, 0);
     assert.ok(!removed.ledger.assets.some(asset => asset.mode === 'evm-wallet'));

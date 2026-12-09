@@ -43,6 +43,10 @@ export function workbookMissingValueSql(row: string) {
   return `(${missingValueSql(row)} AND NOT (${blank}))`;
 }
 
+export const SNAPSHOT_SOURCE_MAX_AGE_MS = 15 * 60_000;
+/** EVM wallets are normally read every 30 minutes, so their snapshot freshness matches the page's 45-minute threshold. */
+export const EVM_SNAPSHOT_MAX_AGE_MS = 45 * 60_000;
+
 const EXCHANGE_MODES = ['bybit', 'aster', 'binance', 'okx', 'gate', 'variational', 'hyperliquid', 'rh-lighter'] as const;
 type ExchangeConnections = Record<(typeof EXCHANGE_MODES)[number], Pick<Connection, 'configured'>>;
 
@@ -60,7 +64,8 @@ export function snapshotValues(assets: readonly Asset[], fxStatus: Pick<FxStatus
   const values = sumKnownValues(assets);
   const retained = (asset: Asset) => connected !== undefined && (EXCHANGE_MODES as readonly string[]).includes(asset.mode) && !connected.includes(asset.mode);
   const partial = values.partial || !!fxStatus.error || assets.some(asset => asset.mode !== 'manual' && !retained(asset) &&
-    (!!asset.error || !Number.isFinite(Date.parse(asset.updatedAt)) || now - Date.parse(asset.updatedAt) > 900_000));
+    (!!asset.error || !Number.isFinite(Date.parse(asset.updatedAt)) || now - Date.parse(asset.updatedAt) >
+      (asset.mode === 'evm-wallet' ? EVM_SNAPSHOT_MAX_AGE_MS : SNAPSHOT_SOURCE_MAX_AGE_MS)));
   return { ...values, partial };
 }
 

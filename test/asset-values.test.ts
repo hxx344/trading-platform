@@ -52,6 +52,14 @@ test('snapshot completeness still includes FX failures, asset errors and source 
   assert.equal(snapshotValues([{ ...asset(10), updatedAt: '2020-01-01' }], { error: null }, now).partial, false);
 });
 
+test('EVM wallet rows stay complete through their normal 30-minute read interval and become stale only after 45 minutes', () => {
+  const evm = (ageMs: number) => ({ ...asset(100, 'evm-wallet'), updatedAt: new Date(now - ageMs).toISOString() });
+  assert.equal(snapshotValues([evm(30 * 60_000)], { error: null }, now).partial, false);
+  assert.equal(snapshotValues([evm(45 * 60_000)], { error: null }, now).partial, false);
+  assert.equal(snapshotValues([evm(45 * 60_000 + 1)], { error: null }, now).partial, true);
+  assert.equal(snapshotValues([{ ...evm(30 * 60_000), mode: 'market' as const }], { error: null }, now).partial, true, '其他数据源仍用 15 分钟时效');
+});
+
 test('unconnected exchange rows keep their valuation without making a snapshot partial; configured failures still do', () => {
   const old = '2026-09-21T00:00:00+08:00';
   for (const mode of ['bybit', 'aster', 'binance', 'okx', 'gate', 'variational', 'hyperliquid', 'rh-lighter'] as const) {

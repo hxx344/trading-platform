@@ -209,3 +209,25 @@ export function connectionExchange(name: unknown): ConnectionExchange | null {
   if ((CONNECTION_EXCHANGES as readonly string[]).includes(name)) return name as ConnectionExchange;
   return name.startsWith('aster:') && ZOD_UUID.test(name.slice(6)) ? 'aster' : null;
 }
+
+export type EvmWalletInput = { id: string; name: string; walletAddress: string };
+/** POST /api/asset/evm-wallets/key: {apiKey}, 8–256 visible ASCII characters after trim. */
+export function parseEvmKey(value: unknown): string {
+  return text(strict(value, ['apiKey']).apiKey, 'apiKey', { min: 8, max: 256, pattern: /^[\x21-\x7e]+$/ });
+}
+/** POST /api/asset/evm-wallets/key/delete: {}. */
+export function parseEvmKeyDelete(value: unknown): void { strict(value, []); }
+/** POST /api/asset/evm-wallets/add: {id: UUID, name: 1–40 after trim, walletAddress: 0x and 40 hex digits}. */
+export function parseEvmWalletAdd(value: unknown): EvmWalletInput {
+  const body = strict(value, ['id', 'name', 'walletAddress']);
+  return { id: uuid(body.id, 'id'), name: text(body.name, 'name', { min: 1, max: 40 }), walletAddress: text(body.walletAddress, 'walletAddress', { pattern: ADDRESS }) };
+}
+/** POST /api/asset/evm-wallets/edit: {id, name}. */
+export function parseEvmWalletEdit(value: unknown): { id: string; name: string } {
+  const body = strict(value, ['id', 'name']);
+  return { id: uuid(body.id, 'id'), name: text(body.name, 'name', { min: 1, max: 40 }) };
+}
+/** POST /api/asset/evm-wallets/delete: {id}. */
+export function parseEvmWalletId(value: unknown): string {
+  return uuid(strict(value, ['id']).id, 'id');
+}

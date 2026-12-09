@@ -9,6 +9,7 @@ import { readSnapshotHistory } from './snapshot-history.ts';
 import { aggregateAster, readAsterAccounts } from './aster-accounts.ts';
 import { knownAssetValue } from './asset-values.ts';
 import { rowOrder } from './dex-spread.ts';
+import { EVM_WALLETS_KEY, evmWalletsView, readEvmWallets } from './evm-wallets.ts';
 
 const EXCHANGES = ['bybit', 'aster', 'binance', 'okx', 'gate', 'variational', 'hyperliquid', 'rh-lighter', 'bitget'] as const;
 
@@ -54,6 +55,7 @@ function assembleLedger(rows: LedgerRows, includeHistory: boolean, at: number, s
   const asterAsset = ledger.assets.find(a => a.mode === 'aster');
   ledger.asterAccounts = readAsterAccounts(savedAccounts, connections, asterAsset, ledger.connections.aster);
   if (savedAccounts !== undefined && asterAsset) ledger.connections.aster = aggregateAster(ledger.asterAccounts, asterAsset, new Date(at).toISOString()).connection;
+  ledger.evmWallets = evmWalletsView(readEvmWallets(settings.find(s => s.key === EVM_WALLETS_KEY)?.value), connections);
   ledger.history.push(...rows.snapshots);
   ledger.withdrawals = JSON.parse(settings.find(s => s.key === 'withdrawals')?.value ?? '[]');
   return ledger;

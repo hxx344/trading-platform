@@ -21,8 +21,10 @@ export const fullStamp = (s: string | null | undefined): string => s ? new Date(
 export const dayTick = (time: number): string => new Date(time).toLocaleDateString('zh-CN', { month: '2-digit', day: '2-digit', timeZone: 'Asia/Shanghai' });
 export const amountTick = (value: number): string => Math.abs(value) >= 1000 ? (value / 1000).toLocaleString('zh-CN', { maximumFractionDigits: 1 }) + 'k' : String(value);
 
+/** EVM wallets are read every 30 minutes, one due wallet at a time, so their row is older than the others' between reads. */
+const EVM_STALE_MS = 45 * 60_000;
 export function badge(a: Asset, now: number): string {
-  if (a.mode !== 'manual' && a.status.includes('同步') && !a.error && now - new Date(a.updatedAt).getTime() > 300000) return '数据已过期 · 保留旧值';
+  if (a.mode !== 'manual' && a.status.includes('同步') && !a.error && now - new Date(a.updatedAt).getTime() > (a.mode === 'evm-wallet' ? EVM_STALE_MS : 300000)) return '数据已过期 · 保留旧值';
   if (a.mode === 'market' && !a.error && now - new Date(a.updatedAt).getTime() > 900000) return '行情已过期 · 保留旧值';
   return a.status;
 }
@@ -31,7 +33,7 @@ export const statusTone = (a: Asset, label: string): string => a.mode === 'manua
 export const staleRow = (a: Asset, label: string): boolean => !!a.error || label.includes('旧值');
 
 export function quantityText(a: Asset, current: boolean): string {
-  if (current && isExchangeMode(a.mode)) return a.mode === 'binance' ? '钱包资产估值' : a.mode === 'okx' || a.mode === 'gate' ? '账户资产估值' : a.mode === 'hyperliquid' || a.mode === 'rh-lighter' || a.mode === 'dex-spread' ? '账户总值' : '账户权益';
+  if (current && isExchangeMode(a.mode)) return a.mode === 'binance' ? '钱包资产估值' : a.mode === 'okx' || a.mode === 'gate' ? '账户资产估值' : a.mode === 'hyperliquid' || a.mode === 'rh-lighter' || a.mode === 'dex-spread' ? '账户总值' : a.mode === 'evm-wallet' ? '地址总值' : '账户权益';
   return a.quantity === null ? '—' : money(a.quantity, a.quantity % 1 ? 4 : 0);
 }
 export const priceText = (a: Asset, current: boolean): string => current && isExchangeMode(a.mode) ? '—' : a.price === null ? '—' : money(a.price, a.price < 1 ? 6 : 2);
@@ -51,9 +53,9 @@ export const periodKind = (p: Period): string => p.archived ? '导入前示例�
 export const periodFxTitle = (p: Period): string => p.fxStatus ? (p.fxStatus.source === 'Frankfurter' ? 'Frankfurter / ECB · 报价日 ' + p.fxStatus.rateDate : p.fxStatus.source + ' · ' + stamp(p.fxStatus.fetchedAt)) : '原记录汇率';
 
 type Mode = Asset['mode'];
-const wallet = (mode: Mode) => mode === 'hyperliquid' || mode === 'rh-lighter' || mode === 'dex-spread';
+const wallet = (mode: Mode) => mode === 'hyperliquid' || mode === 'rh-lighter' || mode === 'dex-spread' || mode === 'evm-wallet';
 export const detailTitle = (mode: Mode): string => mode === 'binance' ? '钱包资产明细' : mode === 'okx' || mode === 'gate' ? '账户资产估值明细' : wallet(mode) ? '账户总值明细' : '账户明细';
-export const detailSubtitle = (a: Asset): string => (a.mode === 'variational' || a.mode === 'gate' || a.mode === 'hyperliquid' || a.mode === 'dex-spread' ? '估值时间 ' : a.mode === 'rh-lighter' ? '获取时间 ' : '最近同步 ') + stamp(a.updatedAt) + ' · '
+export const detailSubtitle = (a: Asset): string => (a.mode === 'variational' || a.mode === 'gate' || a.mode === 'hyperliquid' || a.mode === 'dex-spread' || a.mode === 'evm-wallet' ? '估值时间 ' : a.mode === 'rh-lighter' ? '获取时间 ' : '最近同步 ') + stamp(a.updatedAt) + ' · '
   + (a.mode === 'binance' ? '钱包资产估值 / USD' : a.mode === 'okx' || a.mode === 'gate' ? '账户资产估值 / USD' : wallet(a.mode) ? '账户总值 / USD' : '美元净权益');
 export const detailHeads = (mode: Mode): [string, string] => [
   mode === 'binance' || mode === 'okx' || mode === 'gate' ? '账户 / 估值单位' : '账户 / 币种',
@@ -72,6 +74,7 @@ const DETAIL_NOTES: Partial<Record<Mode, string>> = {
   okx: '总额直接采用 OKX 返回的账户总资产美元估值；分项是各账户的折合金额，不代表实际 USD 持仓，分项与总额可能存在舍入差异。不额外累加保证金、未实现盈亏或持仓名义价值，不自动汇总子账户。',
   binance: '按 Binance 返回的各钱包折合 USDT 余额汇总，再按 USDT/USD 汇率换算；折合余额不是实际 USDT 持仓。不额外累加现货、合约或持仓名义价值，未实现盈亏是否包含以接口返回为准。',
   'dex-spread': '汇总 DEX 价差模块中录入的场所账户（Lighter 主网、Lighter RH 与 Entropy），并自动去重剔除已在「交易所连接」中连接的重复账户（Hyperliquid 同主账户地址、Lighter RH 同 L1 地址或其名下子账户）。Lighter 主网与 Entropy 按 USDC/USD 汇率换算美元，Lighter RH 以 USDG 按 1:1 计为美元；现货代币、挂单锁定与公共池份额仅作参考不计入总额。账户凭据请在「DEX 价差」页管理。',
+  'evm-wallet': '汇总「交易所连接」中添加的 EVM 地址在 Ethereum、Base、Arbitrum 与 BNB Chain 上的钱包代币和 DeFi 协议仓位（存款、质押、锁仓、待领奖励、投资），借款按负数扣减，美元估值取自 Zerion；Zerion 没有可靠价格的代币只列数量、显示未估值，不计入总额。每个地址约 30 分钟读取一次，估值时间取最早一个地址的读取时间；每个地址最多列出估值最大的 200 项，其余合并为一行。',
 };
 export const detailNote = (mode: Mode): string => DETAIL_NOTES[mode] ?? '账户合计采用交易所净权益。币种行仅供核对，不将保证金和持仓名义价值再次计入。';
 

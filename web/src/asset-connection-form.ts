@@ -1,7 +1,7 @@
 import type { Ledger } from '../../src/asset/types.ts';
 import { EXCHANGE_NAMES } from '../../src/asset/views.ts';
 
-const { 'dex-spread': _dexSpread, ...LEDGER_EXCHANGE_NAMES } = EXCHANGE_NAMES;
+const { 'dex-spread': _dexSpread, 'evm-wallet': _evmWallet, ...LEDGER_EXCHANGE_NAMES } = EXCHANGE_NAMES;
 export type ConnectionExchange = keyof Ledger['connections'];
 export const CONNECTION_NAMES: Record<ConnectionExchange, string> = { ...LEDGER_EXCHANGE_NAMES, bitget: 'Bitget' };
 export type CardExchange = Exclude<ConnectionExchange, 'aster'>;

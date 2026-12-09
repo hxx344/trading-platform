@@ -47,7 +47,7 @@ export function invalidateMutationReads(path: string, finished: boolean): void {
   }
   const monitor = /^\/api\/monitor\/(oil|goldoil|hynix|anthropic|perpetual)\//.exec(path);
   const prefix = path.startsWith('/api/asset/') ? '/api/asset/' : monitor?.[0] ?? '/api/';
-  const changesScope = /^\/api\/(?:asset\/(?:connections|aster-accounts|import)(?:\/|$)|import$)/.test(path) ||
+  const changesScope = /^\/api\/(?:asset\/(?:connections|aster-accounts|evm-wallets|import)(?:\/|$)|import$)/.test(path) ||
     Boolean(monitor && /\/control$/.test(path));
   if (changesScope) views.deletePrefix(prefix);
   // The ledger can show its saved values while a valuation sync is still contacting exchanges.

@@ -38,7 +38,7 @@ export const ASSET_WRITE_TIMEOUT_MS = 20_000;
 const SYNC_PATH = '/api/asset/sync';
 const SYNC_TIMEOUT_MS = 80_000, CONNECT_TIMEOUT_MS = 60_000;
 // The workbook import sends up to 5 MB and backs the database up before it writes: it gets the connection's limit.
-const writeTimeout = (path: string): number => path.startsWith(CONNECTIONS_PATH) || path.startsWith('/api/asset/aster-accounts/') || path === IMPORT_PATH ? CONNECT_TIMEOUT_MS : ASSET_WRITE_TIMEOUT_MS;
+const writeTimeout = (path: string): number => path.startsWith(CONNECTIONS_PATH) || path.startsWith('/api/asset/aster-accounts/') || path.startsWith('/api/asset/evm-wallets/') || path === IMPORT_PATH ? CONNECT_TIMEOUT_MS : ASSET_WRITE_TIMEOUT_MS;
 
 /**
  * One write at a time for the whole page, like the workbench's mutate(): busy blocks the other forms, the error stays in
@@ -152,7 +152,7 @@ export function AssetPage({ onExpired }: { onExpired: () => void }) {
           {view === 'overview' ? <Overview data={data as LoadedLedger} history={history.data?.imported ? history.data : null} historyError={readFailure(history)} version={version} example={example} writer={writer} onHistory={goHistory} onWithdrawals={goWithdrawals} onConnect={connect} onExpired={onExpired} />
             : view === 'history' ? <History history={history.data?.imported ? history.data : null} error={readFailure(history)} />
             : view === 'withdrawals' ? <Withdrawals view={withdrawals.data?.imported ? withdrawals.data : null} today={data.today} error={readFailure(withdrawals)} writer={writer} />
-            : <LazyBoundary key="asset-connections" what="交易所连接管理" className="notice"><Suspense fallback={<StatePanel kind="loading" title="加载交易所连接…" />}><ConnectionsView connections={data.ledger.connections} accounts={data.ledger.asterAccounts} now={Date.now()} writer={writer} opened={connecting} onOpen={setConnecting} onExpired={onExpired} onVarSessionChanged={onVarSessionChanged} /></Suspense></LazyBoundary>}
+            : <LazyBoundary key="asset-connections" what="交易所连接管理" className="notice"><Suspense fallback={<StatePanel kind="loading" title="加载交易所连接…" />}><ConnectionsView connections={data.ledger.connections} accounts={data.ledger.asterAccounts} evmWallets={data.evmWallets} now={Date.now()} writer={writer} opened={connecting} onOpen={setConnecting} onExpired={onExpired} onVarSessionChanged={onVarSessionChanged} /></Suspense></LazyBoundary>}
           <footer className="page-footer">{VIEW_DESCRIPTIONS[view]} · {data.ledger.dataKind === 'example' ? '示例账本 · 尚未导入原表' : '源自《资产统计.xlsx》'} · 起始持仓 {data.ledger.baselineDate} · 自 {data.ledger.startedAt} 开始更新</footer>
         </>}
     </div>

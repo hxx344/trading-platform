@@ -7,7 +7,8 @@ import { comboOf, comparePositions, type GroupId, type PositionAnalysis, type Po
 import { openAssetDb, type AssetDb } from '../src/asset/db.ts';
 import { readSnapshotHistory } from '../src/asset/snapshot-history.ts';
 import { CASH_FLOW_KEY } from '../src/asset/cash-flows.ts';
-import type { QuoteEvidence } from '../src/asset/types.ts';
+import { snapshotValues } from '../src/asset/asset-values.ts';
+import type { Asset, QuoteEvidence } from '../src/asset/types.ts';
 import { randomUUID } from 'node:crypto';
 
 const batch = (database: AssetDb, statements: { run(): number }[]) => database.replace(() => { for (const statement of statements) statement.run(); });
@@ -96,6 +97,29 @@ test('unknown existing asset values are not compared as zero or attributed as ga
   ] }).days;
   assert.equal(zero.partial, false);
   assert.equal(zero.sources[0].change, -100, 'a genuine zero remains a known loss');
+});
+
+test('a normal 30-minute EVM sample keeps daily changes complete; a sample older than 45 minutes is partial', () => {
+  const observedAt = Date.parse('2026-10-23T04:00:00Z');
+  const evmSnapshot = (date: string, ageMs: number, value: number) => {
+    const row: Asset = {
+      id: 'evm-summary', project: 'EVM 钱包', kind: '资产', quantity: value, price: 1, value,
+      mode: 'evm-wallet', updatedAt: new Date(observedAt - ageMs).toISOString(), status: '只读同步 · 1 个地址', cell: 'E77',
+    };
+    return snap(date, [row], { partial: snapshotValues([row], { error: null }, observedAt).partial });
+  };
+  const input = { ...base, today: '2026-10-23', withdrawals: [] };
+  const normal = calculateDailyChanges({ ...input, snapshots: [
+    evmSnapshot('2026-10-22', 30 * 60_000, 100), evmSnapshot('2026-10-23', 30 * 60_000, 110),
+  ] }).days[0];
+  assert.equal(normal.partial, false);
+  assert.equal(normal.change, 10);
+  assert.deepEqual(normal.sources.map(source => [source.project, source.change]), [['EVM 钱包', 10]]);
+  const stale = calculateDailyChanges({ ...input, snapshots: [
+    evmSnapshot('2026-10-22', 30 * 60_000, 100), evmSnapshot('2026-10-23', 45 * 60_000 + 1, 110),
+  ] }).days[0];
+  assert.equal(stale.partial, true);
+  assert.equal(stale.change, 10, '时效只影响完整性，不把已知估值改为零');
 });
 
 test('legacy market zeros moving to or from a known quantity stay unattributed; genuine zero remains comparable', () => {

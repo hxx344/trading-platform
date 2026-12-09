@@ -312,7 +312,8 @@ test('旧投影列不可读时，保持只在归档中的已知冲突并按原�
   const confirmId = randomUUID();
   const preview = await h.ex.preview(openIntent(), SESSION);
   const { job } = h.ex.confirm({ previewId: preview.id, requestId: confirmId, confirmLive: true }, SESSION);
-  const later = await h.ex.preview(openIntent(), SESSION);
+  // Another contract: CLUSDT has the unfinished job above.
+  const later = await h.ex.preview({ ...openIntent(), symbol: 'BZUSDT' }, SESSION);
   const db = h.store.db;
   // Leave one known ID only in the archive. The original business tables remain readable.
   db.prepare('DELETE FROM commands WHERE request_id=?').run(confirmId);

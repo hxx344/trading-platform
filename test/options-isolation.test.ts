@@ -1,5 +1,5 @@
 // Issue #10: a failed options start (Bybit unreachable, the key refused, a state document of another account, the account
-// locked by another process) disables options only. The ASTER pairs keep running, /api/options answers 503
+// locked by another process) disables options only. The rest of the service keeps running, /api/options answers 503
 // options_unavailable for reads and writes, nothing is sent to Bybit's order endpoints, the lock is not held, Feishu says
 // so once per reason, and the start is retried as a whole new start. Bybit and ASTER are fakes; nothing leaves the host.
 import { test } from 'node:test';
@@ -90,12 +90,16 @@ async function runService(data: string, accountId: string, fetch: (url: string, 
   } catch (error) { await run.shutdown(); await run.done; throw error; }
 }
 
-/** The ASTER side runs: the pair is listed and the transfer page reads. */
-async function asterRuns(call: (path: string) => Promise<{ status: number; body: Record<string, any> }>): Promise<void> {
+/**
+ * The rest of the service runs while options are down. The config still carries a retired ASTER pair (docs/pair-removal.md):
+ * it is ignored, so nothing of it shows and its routes are gone.
+ */
+async function serviceRuns(call: (path: string) => Promise<{ status: number; body: Record<string, any> }>): Promise<void> {
   const state = await call('/api/state');
   assert.equal(state.status, 200);
-  assert.deepEqual(state.body.transfers.pairs.map((pair: { id: string }) => pair.id), ['p1']);
-  assert.equal((await call('/api/transfer-pairs/p1/balances')).status, 200);
+  assert.equal(state.body.transfers, undefined);
+  assert.equal((await call('/api/status')).status, 200);
+  assert.equal((await call('/api/transfer-pairs/p1/balances')).status, 404);
 }
 
 /** Every options route answers 503 options_unavailable naming the reason; writes too, before anything is sent. */
@@ -120,14 +124,14 @@ async function lockFree(uid: string): Promise<boolean> {
   try { (await holdAccountLocks([{ venue: 'bybit', accountId: uid }], 'pa-options')).release(); return true; } catch { return false; }
 }
 
-test('期权启动：Bybit 不通 → 只停期权，ASTER 照常；接口 503、不持锁、飞书一条；恢复后重试启动并告知', linuxOnly, async () => {
+test('期权启动：Bybit 不通 → 只停期权，其他模块照常；接口 503、不持锁、飞书一条；恢复后重试启动并告知', linuxOnly, async () => {
   const dir = mkdtempSync(join(tmpdir(), 'tp-options-down-')), data = join(dir, 'data'), uid = nextUid();
   const venue = bybit(uid);
   venue.control.mode = 'down';
   try {
     const { run, call } = await runService(data, uid, venue.fetch);
     try {
-      await asterRuns(call);
+      await serviceRuns(call);
       await optionsRefused(call, /读不到 Bybit 账户信息/);
       // Several retries fail the same way: one Feishu message for the reason.
       const before = venue.calls.length;
@@ -143,7 +147,7 @@ test('期权启动：Bybit 不通 → 只停期权，ASTER 照常；接口 503�
       assert.match(texts.find(text => text.startsWith('【期权未启动】'))!, /；其他模块照常运行，/);
       assert.equal(await lockFree(uid), false, '启动后持有账户锁');
       assert.ok(!texts.join('\n').includes(OPTIONS_KEY.apiKey) && !texts.join('\n').includes(OPTIONS_KEY.apiSecret));
-      await asterRuns(call);
+      await serviceRuns(call);
     } finally { await run.shutdown(); await run.done; }
     assert.equal(await lockFree(uid), true, '停服后释放账户锁');
     assert.ok(!venue.calls.some(path => ORDER_PATHS.includes(path)), '没有任何下单或询价请求');
@@ -158,7 +162,7 @@ test('期权启动：密钥被拒反复重试只提醒一次；状态库属于�
     refused.fake.permissions = { ...refused.fake.permissions, Options: [] };
     const first = await runService(data, uid, refused.fetch);
     try {
-      await asterRuns(first.call);
+      await serviceRuns(first.call);
       await optionsRefused(first.call, /密钥没有通过启动检查/);
       await until(() => refused.calls.filter(path => path === '/v5/user/query-api').length >= 3, '三次启动检查');
       await until(() => outbox(data).some(text => text.startsWith('【期权未启动】')), '飞书提醒');
@@ -174,12 +178,12 @@ test('期权启动：密钥被拒反复重试只提醒一次；状态库属于�
     const store = openOptionsStore(join(data, OPTIONS_DATABASE));
     try { store.save({ uid, tasks: {}, journal: {}, tracked: { groupId: null, sizes: {} }, pmBaseline: null, executions: [] }); } finally { store.close(); }
 
-    // ... which another account's config may not take over: the state is refused, options stays down, ASTER runs.
+    // ... which another account's config may not take over: the state is refused, options stays down, the rest runs.
     // (the next retry is a minute away, so the lock probe below does not meet it)
     const foreign = bybit(other);
     const third = await runService(data, other, foreign.fetch, { retryMs: 60_000 });
     try {
-      await asterRuns(third.call);
+      await serviceRuns(third.call);
       await optionsRefused(third.call, /期权状态无法恢复/);
       assert.equal(await lockFree(other), true, '状态无法恢复时释放账户锁');
       assert.ok(foreign.calls.includes('/v5/user/query-api'), '启动检查本身通过');
@@ -196,7 +200,7 @@ test('期权启动：账户被本机另一个进程占用 → 只停期权；对
   try {
     const { run, call } = await runService(data, uid, venue.fetch);
     try {
-      await asterRuns(call);
+      await serviceRuns(call);
       await optionsRefused(call, /另一个进程正占用此 Bybit 期权账户/);
       assert.equal(venue.calls.length, 0, '没取得锁就不读 Bybit');
       held.release(); released = true;
@@ -212,7 +216,7 @@ test('期权启动：停服时进行中的启动检查立即放弃，不等满�
   try {
     const { run, call } = await runService(data, uid, venue.fetch, { retryMs: 100, preflightMs: 60_000 });
     try {
-      await asterRuns(call);
+      await serviceRuns(call);
       // The next retry hangs on Bybit (a 60 s start check).
       venue.control.mode = 'hang';
       const before = venue.calls.length;
@@ -226,7 +230,7 @@ test('期权启动：停服时进行中的启动检查立即放弃，不等满�
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-test('期权启动：启动检查超时 → 只停期权，ASTER 照常；接口 503 说明读不到 Bybit', linuxOnly, async () => {
+test('期权启动：启动检查超时 → 只停期权，其他模块照常；接口 503 说明读不到 Bybit', linuxOnly, async () => {
   const dir = mkdtempSync(join(tmpdir(), 'tp-options-timeout-')), data = join(dir, 'data'), uid = nextUid();
   const venue = bybit(uid);
   venue.control.mode = 'hang';
@@ -235,7 +239,7 @@ test('期权启动：启动检查超时 → 只停期权，ASTER 照常；接口
     const { run, call } = await runService(data, uid, venue.fetch, { retryMs: 60_000, preflightMs: 300 });
     try {
       assert.ok(Date.now() - started < 10_000, '启动不被期权拖住');
-      await asterRuns(call);
+      await serviceRuns(call);
       await optionsRefused(call, /读不到 Bybit 账户信息/);
       assert.equal(await lockFree(uid), true, '超时后释放账户锁');
     } finally { await run.shutdown(); await run.done; }

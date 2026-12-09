@@ -200,8 +200,9 @@ export function runExecutor({ executor, store, dir, port, socketPath, executionB
   }
   const passFns = { jobs: ['两腿任务循环', executor.tickJobs] } as const;
   loops = passes.map(name => passLoop(passFns[name][0], passFns[name][1]));
-  // The jobs pass prunes history; a process without it prunes on its own schedule.
-  if (!passes.includes('jobs')) loops.push(passLoop('历史清理', async () => { executor.maintain(); }));
+  // The jobs pass prunes history; a process without it prunes on its own schedule. Like the jobs pass (and the retired
+  // transfer and ADL passes before it), each round takes the lease first, so a takeover is seen within a tick.
+  if (!passes.includes('jobs')) loops.push(passLoop('历史清理', async () => { if (executor.acquire()) executor.maintain(); }));
   if (background) loops.push(...background(context).map(loop => loop.catch(error => { log(`后台循环异常退出：${message(error)}`); })));
 
   async function shutdown(reason = 'signal', detail = ''): Promise<void> {

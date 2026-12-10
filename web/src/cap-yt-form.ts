@@ -1,5 +1,6 @@
 // Cap Pendle YT-stcUSD 监控页的纯解析、格式化、校验与 SvgPlot 序列构造（无 DOM 依赖，供单元测试直引）。
-import type { CapYtHistoryRange, CapYtHistoryView, CapYtSnapshotView } from '../../src/cap-yt/model.ts';
+import { CAP_YT_CAMPAIGN } from '../../src/cap-yt/contracts.ts';
+import type { CapYtHistoryPoint, CapYtHistoryRange, CapYtHistoryView, CapYtSnapshotView } from '../../src/cap-yt/model.ts';
 import { niceAxis } from './svg-plot-geometry.ts';
 
 export const CAP_YT_SNAPSHOT_PATH = '/api/cap-yt';
@@ -13,11 +14,12 @@ export const CAP_YT_POLL_MS = 15_000;
 export const CAP_YT_HISTORY_POLL_MS = 60_000;
 export const CAP_YT_READ_TIMEOUT_MS = 12_000;
 
-export type CapYtChartTab = 'yt' | 'cap';
+export type CapYtChartTab = 'yt' | 'cap' | 'decay';
 
 export const CAP_YT_CHART_TABS: readonly { id: CapYtChartTab; label: string }[] = [
   { id: 'yt', label: '全网合格 YT 规模' },
   { id: 'cap', label: '全网累计已发 $CAP' },
+  { id: 'decay', label: 'YT 日衰减 / 日 CAP 奖励' },
 ];
 
 export const CAP_YT_RANGE_OPTIONS: readonly { id: CapYtHistoryRange; label: string }[] = [
@@ -31,6 +33,10 @@ export interface CapYtPlotRow {
   ytM: number | null;
   capM: number | null;
   holders: number | null;
+  /** 全网 YT 每日时间衰减价值占全网每日 $CAP 奖励价值的百分比（仅 decay 页签，来自本地采样）。 */
+  decayPct?: number | null;
+  decayUsdPerDay?: number | null;
+  rewardUsdPerDay?: number | null;
 }
 
 export interface CapYtPlotData {
@@ -60,18 +66,55 @@ export function parseCapYtHistory(raw: unknown): CapYtHistoryView {
   return raw as CapYtHistoryView;
 }
 
-export function buildCapYtPlotData(history: CapYtHistoryView, tab: CapYtChartTab): CapYtPlotData {
-  const rows: CapYtPlotRow[] = history.campaignPoints
-    .filter(p => Number.isFinite(p.at))
-    .map(p => ({
-      time: p.at,
-      ytM: p.ytTotal !== null && Number.isFinite(p.ytTotal) ? p.ytTotal / 1_000_000 : null,
-      capM: p.cumulativeCapAllocated !== null && Number.isFinite(p.cumulativeCapAllocated) ? p.cumulativeCapAllocated / 1_000_000 : null,
-      holders: p.holders,
-    }));
+const DAY_MS = 86_400_000;
 
-  const key = tab === 'yt' ? 'ytM' : 'capM';
-  const values = rows.map(r => r[key]).filter((v): v is number => v !== null && Number.isFinite(v));
+function posNum(v: number | null): number | null {
+  return v !== null && Number.isFinite(v) && v > 0 ? v : null;
+}
+
+/**
+ * YT 线性衰减到到期归零：全网每日衰减价值 = 全网 YT × YT 价格 / 剩余天数；
+ * 全网每日奖励价值 = 当期奖励池 / 活动总天数 × $CAP 价格（池子口径与快照 dailyEmissionCap 一致，达扩容门槛按扩容池）。
+ */
+export function capYtDecayRow(p: CapYtHistoryPoint): CapYtPlotRow {
+  const ytTotal = posNum(p.ytTotal);
+  const ytPrice = posNum(p.ytPriceUsd);
+  const capPrice = posNum(p.capPriceUsd);
+  const daysLeft = (CAP_YT_CAMPAIGN.maturityMs - p.at) / DAY_MS;
+  const totalDays = (CAP_YT_CAMPAIGN.maturityMs - CAP_YT_CAMPAIGN.startMs) / DAY_MS;
+  let decayUsdPerDay: number | null = null;
+  let rewardUsdPerDay: number | null = null;
+  if (ytTotal !== null && ytPrice !== null && daysLeft > 0) decayUsdPerDay = ytTotal * ytPrice / daysLeft;
+  if (ytTotal !== null && capPrice !== null) {
+    const pool = ytTotal >= CAP_YT_CAMPAIGN.expansionYtThreshold ? CAP_YT_CAMPAIGN.expandedCapPool : CAP_YT_CAMPAIGN.baseCapPool;
+    rewardUsdPerDay = pool / totalDays * capPrice;
+  }
+  return {
+    time: p.at,
+    ytM: ytTotal !== null ? ytTotal / 1_000_000 : null,
+    capM: null,
+    holders: p.holders,
+    decayPct: decayUsdPerDay !== null && rewardUsdPerDay !== null ? decayUsdPerDay / rewardUsdPerDay * 100 : null,
+    decayUsdPerDay,
+    rewardUsdPerDay,
+  };
+}
+
+export function buildCapYtPlotData(history: CapYtHistoryView, tab: CapYtChartTab): CapYtPlotData {
+  // 官方序列不含价格，decay 页签改用本模块 5 分钟采样（含 YT / $CAP 价格）。
+  const rows: CapYtPlotRow[] = tab === 'decay'
+    ? history.localSamples.filter(p => Number.isFinite(p.at)).sort((a, b) => a.at - b.at).map(capYtDecayRow)
+    : history.campaignPoints
+      .filter(p => Number.isFinite(p.at))
+      .map(p => ({
+        time: p.at,
+        ytM: p.ytTotal !== null && Number.isFinite(p.ytTotal) ? p.ytTotal / 1_000_000 : null,
+        capM: p.cumulativeCapAllocated !== null && Number.isFinite(p.cumulativeCapAllocated) ? p.cumulativeCapAllocated / 1_000_000 : null,
+        holders: p.holders,
+      }));
+
+  const key = tab === 'yt' ? 'ytM' : tab === 'cap' ? 'capM' : 'decayPct';
+  const values = rows.map(r => r[key]).filter((v): v is number => typeof v === 'number' && Number.isFinite(v));
   if (!rows.length || !values.length) {
     return {
       rows: [],

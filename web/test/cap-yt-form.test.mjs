@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
   buildCapYtPlotData,
+  capYtDecayRow,
   EMPTY_MANUAL_HEDGE_DRAFT,
   fmtCompactNum,
   fmtCompactUsd,
@@ -81,6 +82,35 @@ test('buildCapYtPlotData 处理空序列与双页签百万缩放', () => {
   assert.equal(capPlot.rows[0].capM, 0.5);
   assert.equal(capPlot.rows[1].capM, 1.8);
   assert.ok(capPlot.yDomain[1] >= 1.8);
+});
+
+test('buildCapYtPlotData decay 页签用本地采样计算 YT 日衰减占每日 CAP 奖励百分比', () => {
+  const at = Date.parse('2026-12-11T00:00:00.000Z');
+  const sample = { at, ytTotal: 18_760_000, holders: 65, cumulativeCapAllocated: null, ytPriceUsd: 0.03067, capPriceUsd: 0.10027, myEffectiveYt: null, myAccruedCap: null };
+  const plot = buildCapYtPlotData({
+    generatedAt: at,
+    range: '7d',
+    from: at - 3_600_000,
+    to: at + 300_000,
+    campaignPoints: [{ ...sample, ytPriceUsd: null, capPriceUsd: null }],
+    localSamples: [{ ...sample, at: at + 300_000, capPriceUsd: null }, sample],
+    storage: { degraded: false, error: null },
+  }, 'decay');
+  assert.equal(plot.hasData, true);
+  assert.equal(plot.rows.length, 2);
+  const [row, noPrice] = plot.rows;
+  assert.equal(row.time, at);
+  // 剩 97 天；活动总时长 111.625 天，基础池 15M → 134,378.5 CAP/天
+  const decay = 18_760_000 * 0.03067 / 97;
+  const reward = 15_000_000 / 111.625 * 0.10027;
+  assert.ok(Math.abs(row.decayUsdPerDay - decay) < 1e-6);
+  assert.ok(Math.abs(row.rewardUsdPerDay - reward) < 1e-6);
+  assert.ok(Math.abs(row.decayPct - 44.02) < 0.01);
+  assert.equal(noPrice.decayPct, null);
+  assert.ok(plot.yDomain[0] <= 44 && plot.yDomain[1] >= 44.1);
+
+  const expanded = capYtDecayRow({ ...sample, ytTotal: 65_000_000 });
+  assert.ok(Math.abs(expanded.rewardUsdPerDay - 25_000_000 / 111.625 * 0.10027) < 1e-6);
 });
 
 test('parseCostBasisDraft 与 parseManualHedgeDraft 校验边界并拦截 42 位以太坊地址', () => {

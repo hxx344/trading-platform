@@ -57,6 +57,17 @@ const CAP_LAYERS: readonly PlotLayer[] = [
   { kind: 'line', key: 'capM', color: 'var(--emerald)', width: 2.2, active: true },
 ];
 
+const DECAY_LAYERS: readonly PlotLayer[] = [
+  { kind: 'area', key: 'decayPct', lower: 0, fill: 'var(--warning)', opacity: 0.12 },
+  { kind: 'line', key: 'decayPct', color: 'var(--warning)', width: 2.2, active: true },
+];
+
+const CHART_META: Record<CapYtChartTab, { layers: readonly PlotLayer[]; label: string; yTick: (v: number) => string }> = {
+  yt: { layers: YT_LAYERS, label: '全网参与计奖 YT 规模走势', yTick: v => `${v.toFixed(1)}M` },
+  cap: { layers: CAP_LAYERS, label: '全网累计已发 CAP 走势', yTick: v => `${v.toFixed(1)}M` },
+  decay: { layers: DECAY_LAYERS, label: 'YT 日衰减价值占每日 CAP 奖励价值百分比走势', yTick: v => `${v.toFixed(0)}%` },
+};
+
 const PLOT_MARGIN = { top: 12, right: 56, bottom: 30 };
 // 页面端逐秒外推已累计 $CAP 的上限：超过这个时长仍没拿到新快照就停在最后外推值，等下一次轮询校正。
 const LIVE_ACCRUAL_MAX_MS = 120_000;
@@ -129,6 +140,8 @@ export function CapYtPage({ onExpired }: { onExpired: () => void }) {
   const xTick = useMemo(() => chartXTick(range), [range]);
   const ytRefs = useMemo(() => [{ y: 65, color: 'var(--warning)', dash: '4 4' }], []);
   const capRefs = useMemo(() => [{ y: 15, color: 'var(--emerald)', dash: '4 4' }], []);
+  // 100% = 每日时间衰减恰好等于每日 CAP 奖励价值
+  const decayRefs = useMemo(() => [{ y: 100, color: 'var(--danger)', dash: '4 4' }], []);
 
   const handleRefresh = useCallback(async () => {
     if (refreshing) return;
@@ -265,6 +278,15 @@ export function CapYtPage({ onExpired }: { onExpired: () => void }) {
 
   const renderTooltip = (row: { time: number }) => {
     const r = row as CapYtPlotRow;
+    if (chartTab === 'decay') {
+      return <div className="capyt-tip">
+        <div className="capyt-tip-time">{fmtDateTime(r.time)}</div>
+        <div className="capyt-tip-row"><span>衰减 / 奖励</span><strong>{fmtPct(r.decayPct ?? null, 1)}</strong></div>
+        <div className="capyt-tip-row"><span>全网 YT 日衰减</span><strong>{fmtUsd(r.decayUsdPerDay ?? null, 0)}/天</strong></div>
+        <div className="capyt-tip-row"><span>全网 CAP 日奖励</span><strong>{fmtUsd(r.rewardUsdPerDay ?? null, 0)}/天</strong></div>
+        <div className="capyt-tip-row"><span>全网合格 YT</span><strong>{r.ytM !== null ? `${r.ytM.toFixed(2)}M` : '—'}</strong></div>
+      </div>;
+    }
     return <div className="capyt-tip">
       <div className="capyt-tip-time">{fmtDateTime(r.time)}</div>
       <div className="capyt-tip-row"><span>全网合格 YT</span><strong>{r.ytM !== null ? `${r.ytM.toFixed(2)}M` : '—'}</strong></div>
@@ -517,17 +539,17 @@ export function CapYtPage({ onExpired }: { onExpired: () => void }) {
             xDomain={plot.xDomain}
             yDomain={plot.yDomain}
             yTicks={plot.yTicks}
-            yTick={v => `${v.toFixed(1)}M`}
+            yTick={CHART_META[chartTab].yTick}
             xTick={xTick}
-            layers={chartTab === 'yt' ? YT_LAYERS : CAP_LAYERS}
-            references={chartTab === 'yt' ? ytRefs : capRefs}
+            layers={CHART_META[chartTab].layers}
+            references={chartTab === 'yt' ? ytRefs : chartTab === 'cap' ? capRefs : decayRefs}
             margin={PLOT_MARGIN}
-            label={chartTab === 'yt' ? '全网参与计奖 YT 规模走势' : '全网累计已发 CAP 走势'}
+            label={CHART_META[chartTab].label}
             height={230}
             tooltip={renderTooltip}
           />
         ) : (
-          <TableEmpty>{histRes.error ? `历史曲线读取失败：${histRes.error instanceof Error ? histRes.error.message : String(histRes.error)}` : '暂无历史曲线数据'}</TableEmpty>
+          <TableEmpty>{histRes.error ? `历史曲线读取失败：${histRes.error instanceof Error ? histRes.error.message : String(histRes.error)}` : chartTab === 'decay' ? '暂无含 YT / CAP 价格的本地采样（每 5 分钟采样一次）' : '暂无历史曲线数据'}</TableEmpty>
         )}
       </div>
     </section>

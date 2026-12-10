@@ -419,7 +419,7 @@
 
 2026-12-10 决定并实施：在现有 Bybit 期权执行台（`#/options`）新增手动「自定义组合（`manual_custom`）」开仓入口，支持手动选择或一键粘贴标准策略 JSON 导入任意 1–4 腿 Bybit BTC 期权组合（支持跨到期日与多组并发持仓），并可选附带固定目标数量的 `BTCUSDT` 永续对冲单，由现有自动跟价限价/对手价引擎执行。
 
-定级 R3（新增手动自定义多腿开仓模式 `manual_custom`、开放 `POST /api/options/custom-preview` 与 `POST /api/options/plans` 手动多腿与固定目标数量 BTC 永续对冲参数、扩展 `Task.hedge` 持久化结构与页面实盘下单入口）。回滚版本 `v0.255.0`。
+定级 R3（新增手动自定义多腿开仓模式 `manual_custom`、开放 `POST /api/options/custom-preview` 与 `POST /api/options/plans` 手动多腿与固定目标数量 BTC 永续对冲参数、扩展 `Task.hedge` 持久化结构与页面实盘下单入口）。回滚版本 `v0.255.1`（原设计基线 `v0.255.0` 亦同等适用）。
 
 ### 用户可见行为
 
@@ -445,7 +445,7 @@
 ### 影响面
 
 - 后端：`src/options/strategy.ts`（`TaskStrategyMode` 新增 `'manual_custom'`、`isCustomMode` 与 `OPTION_SYMBOL_RE`）、`src/options/ai-schema.ts`（复用 `OPTION_SYMBOL_RE`）、`src/options/hedge.ts`（支持固定目标数量 `sizeFixedHedge` 及 `Hedge` / `PlanHedge` 兼容字段与 `hedgeText` 文案）、`src/options/engine.ts`（`customPreview`、`createPlan` / `startTask` / `planHedge` / `runHedge` / `stateView` / `retireClosedPositions` / 风险预留统一走 `isCustomMode`）、`src/options/module-http.ts`（新增 `POST /api/options/custom-preview`）、`src/service/options.ts`（参数白名单校验与 `customPreview` 接线）、`src/options/performance.ts`（`manual_custom` 组统计与跨期排除口径与 `ai_custom` 一致）。
-- 前端：`web/src/options-types.ts`、`web/src/options-form.ts`（JSON 导入解析与校验、自定义方案请求构造、永续对冲展示文案）、`web/src/OptionsPage.tsx`（自定义组合编辑器、JSON 导入框、链上快捷加腿、异步跨期合约解析、预览与 `PlanDialog` 适配）、`web/src/OptionsRfq.tsx`（`manual_custom` 禁用 RFQ 说明）、`web/src/styles.css`。
+- 前端：`web/src/options-types.ts`、`web/src/options-form.ts`（JSON 导入解析与校验、自定义方案请求构造、永续对冲展示文案）、`web/src/api.ts`（`/api/options/custom-preview` 纳入只读查询白名单）、`web/src/OptionsPage.tsx`（自定义组合编辑器、JSON 导入框、链上快捷加腿、异步跨期合约解析与失败重试、预览与 `PlanDialog` 适配）、`web/src/OptionsRfq.tsx`（`manual_custom` 禁用 RFQ 说明）、`web/src/styles.css`。
 - 测试：`test/options-custom.test.ts`、`test/options.test.ts`（覆盖 `manual_custom` 开仓、并发多组、同合约互斥、风险/保证金超限拒绝、固定永续按成交比例缩放/权限拒绝/双向持仓拒绝/零成交跳过/结果未知恢复、HTTP 鉴权与只读令牌 403）、`web/test/options-form.test.mjs`、`web/browser/options-custom.test.mjs`（替身后端 `1280` / `390` 宽度完整交互验收）。
 - 不改：`config.json` / `secrets.json` 格式、`options.sqlite` 与 `options-ai.sqlite` 表结构及版本号、`src/options/orders.ts`、`src/options/rfq.ts`、`src/read-token.ts`、`deploy/install.sh` 与 systemd 单元。
 
@@ -453,7 +453,7 @@
 
 - 期权链过期、合约不存在或盘口缺失：`custom-preview` 与 `plans` 明确拒绝，不发任何写请求；永续接口失败、无合约权限或双向持仓模式时方案直接拒绝，期权腿也不开。
 - 永续单发送后结果未知：沿用现有 `tph-<taskId>` 落盘守卫与 `settleHedge` 分页对账，期间拦下新单直至结清。
-- 回滚到 `v0.255.0`：先在「组合执行」确认没有进行中或需人工核对的任务，并平掉或等待交割所有 `manual_custom` 持仓（旧版本不识别 `manual_custom` 模式名，但对已退役的历史台账仍可读），再执行 `sudo bash install.sh --version v0.255.0`，无需改动配置或迁移数据库。
+- 回滚到 `v0.255.1`（或原基线 `v0.255.0`）：先在「组合执行」确认没有进行中或需人工核对的任务，并平掉或等待交割所有 `manual_custom` 持仓（旧版本不识别 `manual_custom` 模式名，但对已退役的历史台账仍可读），再执行 `sudo bash install.sh --version v0.255.1`，无需改动配置或迁移数据库。
 
 ### 本次不做
 

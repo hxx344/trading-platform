@@ -436,7 +436,7 @@ export function buildCapYtSnapshot(input: BuildCapYtSnapshotInput): CapYtSnapsho
     const eligible = finiteNonNeg(w.eligibleYt);
     const accruedSnapshot = finiteNonNeg(w.accruedCap);
     const accrued = accruedSnapshot !== null && eligible !== null && eligible > 0 && ytTotal !== null && ytTotal > 0
-      ? accruedSnapshot + (eligible / ytTotal) * emissionPerMs * msSinceSnapshot(w.asOf)
+      ? accruedSnapshot + Math.min(1, eligible / ytTotal) * emissionPerMs * msSinceSnapshot(w.asOf)
       : accruedSnapshot;
     const pendingEligibility = onchain !== null && onchain > 1 && (eligible === null || onchain - eligible > 1);
     const effectiveYt = eligible !== null && eligible > 0 ? eligible : (onchain ?? 0);

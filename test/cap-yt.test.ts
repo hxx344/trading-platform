@@ -218,7 +218,7 @@ test('Cap YT 已累计 $CAP 按整点快照时持有 YT 外推到当前，与官
   const now = asOfMs + 30 * 60_000;
   const perMs = 15_000_000 / (CAP_YT_CAMPAIGN.maturityMs - CAP_YT_CAMPAIGN.startMs);
   const asOf = new Date(asOfMs).toISOString();
-  const snap = buildCapYtSnapshot({
+  const input: Parameters<typeof buildCapYtSnapshot>[0] = {
     now,
     staleAfterMs: 180_000,
     assetEnabled: true,
@@ -244,7 +244,8 @@ test('Cap YT 已累计 $CAP 按整点快照时持有 YT 外推到当前，与官
       asset: { ok: true, at: now, error: null },
     },
     storage: { degraded: false, error: null },
-  });
+  };
+  const snap = buildCapYtSnapshot(input);
   const elapsed = 30 * 60_000;
   const w1 = 200 + (1_000_000 / 20_000_000) * perMs * elapsed;
   assert.ok(Math.abs((snap.wallets[0]!.accruedCap ?? 0) - w1) < 1e-3);
@@ -253,6 +254,16 @@ test('Cap YT 已累计 $CAP 按整点快照时持有 YT 外推到当前，与官
   const cumulative = 2_000_000 + perMs * elapsed;
   assert.ok(Math.abs((snap.campaign.cumulativeCapAllocated ?? 0) - cumulative) < 0.01);
   assert.ok(Math.abs((snap.campaign.remainingCapPool ?? 0) - (15_000_000 - cumulative)) < 0.01);
+
+  // asOf 缺失时不外推
+  const noAsOf = buildCapYtSnapshot({ ...input, campaign: { ...input.campaign, asOf: null }, wallets: input.wallets.map(w => ({ ...w, asOf: null })) });
+  assert.equal(noAsOf.wallets[0]!.accruedCap, 200);
+  assert.equal(noAsOf.campaign.cumulativeCapAllocated, 2_000_000);
+  // 到期后停止外推，全网累计不超过奖励池
+  const afterMaturity = buildCapYtSnapshot({ ...input, now: CAP_YT_CAMPAIGN.maturityMs + 86_400_000 });
+  const toMaturity = CAP_YT_CAMPAIGN.maturityMs - asOfMs;
+  assert.ok(Math.abs((afterMaturity.wallets[0]!.accruedCap ?? 0) - (200 + 0.05 * perMs * toMaturity)) < 1e-3);
+  assert.equal(afterMaturity.campaign.cumulativeCapAllocated, 15_000_000);
 });
 
 test('extractCapShortHedgesFromAsset 正确处理币本位、OKX 线性张数与反向 USD 合约，跳过缺乘数/缺价/多单与离线账户', () => {

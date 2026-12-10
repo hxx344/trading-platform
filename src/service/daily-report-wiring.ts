@@ -757,9 +757,12 @@ export function buildDailyReportCollectors(input: DailyReportWiringInput): Daily
       }
       const setupError = setup ? cleanText(setup.error) : null;
       if (state.observeOnly === true && state.status === 'stopped' && !setupError) {
-        const today = isObj(state.todayStats) && isObj(state.todayStats.shadow) ? state.todayStats.shadow : null;
-        const shadowTrades = typeof today?.trades === 'number' ? today.trades : 0;
-        if (shadowTrades === 0) return null;
+        const todayShadow = isObj(state.todayStats) && isObj(state.todayStats.shadow) ? state.todayStats.shadow : null;
+        const todayLive = isObj(state.todayStats) && isObj(state.todayStats.live) ? state.todayStats.live : null;
+        const shadowTrades = typeof todayShadow?.trades === 'number' ? todayShadow.trades : 0;
+        const liveTrades = typeof todayLive?.trades === 'number' ? todayLive.trades : 0;
+        const recoveryKind = isObj(state.recoveryNotice) ? strOrNull(state.recoveryNotice.kind) : null;
+        if (shadowTrades === 0 && liveTrades === 0 && recoveryKind !== 'blocked') return null;
       }
       return {
         status: state.status,

@@ -506,9 +506,10 @@ function OverviewTab({
     {state.observeOnly ? (
       <Callout
         tone="info"
-        action={!setup.managed ? { label: '接入实盘账户', onClick: onOpenLiveSetup } : undefined}
+        action={!setup.managed && setup.canManage ? { label: '接入实盘账户', onClick: onOpenLiveSetup } : undefined}
       >
-        <strong>免 API 观察模式</strong>：无需配置交易所 API 密钥，可直接启动 Gate + Bitget 公开行情模拟盘、查看选币与挂单网、采集盘口与逐笔录制。启动实盘前需先接入账户凭据。
+        <strong>免 API 观察模式</strong>：无需配置交易所 API 密钥，可直接启动 Gate + Bitget 公开行情模拟盘、查看选币与挂单网、采集盘口与逐笔录制。启动实盘前需先接入账户凭据
+        {!setup.managed && !setup.canManage ? '（请先停止当前模拟盘后再前往设置页接入）' : ''}。
       </Callout>
     ) : null}
 

@@ -1177,4 +1177,62 @@ test('日报采集对免 API 观察模式空闲停机 cexWick 标记 disabled，
     signal: new AbortController().signal,
   });
   assert.equal(activeRes.facts.sources.find(s => s.id === 'cexWick')?.status, 'ok');
+
+  // 当日有过实盘成交或存在 blocked 恢复拦截时，即使退回空闲观察态也不得静默省略
+  const liveHistoryWired = buildDailyReportCollectors({
+    host: baseHost,
+    status: baseStatus,
+    cexWick: {
+      state: () => ({
+        observeOnly: true,
+        status: 'stopped',
+        mode: 'shadow',
+        haltReason: null,
+        pauseReason: null,
+        marginGuarded: false,
+        wsOutageGuarded: false,
+        positions: [],
+        attentionPositions: [],
+        activeQuotes: [],
+        todayStats: { live: { trades: 1, netPnlUsd: 12.3 }, shadow: { trades: 0, netPnlUsd: 0 } },
+        setup: { stage: 'ready', observeOnly: true, liveReady: false, error: null },
+      }),
+    },
+  });
+  const liveHistRes = await collectDailyReportContext(liveHistoryWired, {
+    includeNews: false,
+    includeOpportunities: false,
+    now: NOW,
+    signal: new AbortController().signal,
+  });
+  assert.equal(liveHistRes.facts.sources.find(s => s.id === 'cexWick')?.status, 'ok');
+
+  const blockedNoticeWired = buildDailyReportCollectors({
+    host: baseHost,
+    status: baseStatus,
+    cexWick: {
+      state: () => ({
+        observeOnly: true,
+        status: 'stopped',
+        mode: 'shadow',
+        haltReason: null,
+        pauseReason: null,
+        marginGuarded: false,
+        wsOutageGuarded: false,
+        positions: [],
+        attentionPositions: [],
+        activeQuotes: [],
+        recoveryNotice: { kind: 'blocked', message: '停机前为实盘模式，已拦截自动恢复' },
+        todayStats: { live: { trades: 0, netPnlUsd: 0 }, shadow: { trades: 0, netPnlUsd: 0 } },
+        setup: { stage: 'ready', observeOnly: true, liveReady: false, error: null },
+      }),
+    },
+  });
+  const blockedRes = await collectDailyReportContext(blockedNoticeWired, {
+    includeNews: false,
+    includeOpportunities: false,
+    now: NOW,
+    signal: new AbortController().signal,
+  });
+  assert.equal(blockedRes.facts.sources.find(s => s.id === 'cexWick')?.status, 'ok');
 });

@@ -431,14 +431,14 @@ export function AccountCredentialsCard({
   onConsumedDefaultOpen?: () => void;
 }) {
   const dialog = useDialogGuard();
-  const [editing, setEditing] = useState(Boolean(defaultOpen && !setup.managed));
+  const [editing, setEditing] = useState(Boolean(defaultOpen && !setup.managed && setup.canManage));
 
   useEffect(() => {
-    if (defaultOpen && !setup.managed) {
-      setEditing(true);
+    if (defaultOpen) {
+      if (!setup.managed && setup.canManage) setEditing(true);
       onConsumedDefaultOpen?.();
     }
-  }, [defaultOpen, setup.managed, onConsumedDefaultOpen]);
+  }, [defaultOpen, setup.managed, setup.canManage, onConsumedDefaultOpen]);
 
   const handleReset = async () => {
     const ok = await dialog.confirm(
@@ -465,7 +465,7 @@ export function AccountCredentialsCard({
             <button
               type="button"
               className={setup.observeOnly && !editing ? 'button primary' : 'button secondary'}
-              disabled={!setup.canManage || write.busy !== null}
+              disabled={(!editing && !setup.canManage) || write.busy !== null}
               onClick={() => setEditing(prev => !prev)}
               data-setup-toggle-replace
             >
@@ -494,7 +494,9 @@ export function AccountCredentialsCard({
         <dd className="cw-mono">
           {setup.observeOnly
             ? '免 API 观察模式（Gate + Bitget 公开行情 · 未接入实盘密钥）'
-            : '实盘就绪（已接入交易所账户凭据）'}
+            : setup.liveReady
+              ? '实盘就绪（已接入交易所账户凭据）'
+              : '实盘凭据异常或待初始化（暂不可启动实盘）'}
         </dd>
         <dt>Gate 接针腿</dt>
         <dd className="cw-mono">
@@ -527,6 +529,12 @@ export function AccountCredentialsCard({
         <dt>最近激活/更新</dt>
         <dd className="cw-mono">{fmtDateTime(setup.updatedAt)}</dd>
       </dl>
+
+      {setup.error ? (
+        <Callout tone="error">
+          <strong>账户凭据异常</strong>：{setup.error}
+        </Callout>
+      ) : null}
 
       {!setup.canManage && setup.manageBlockedReasons.length > 0 ? (
         <Callout tone="warning">

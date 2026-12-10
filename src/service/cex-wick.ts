@@ -968,9 +968,10 @@ export function openCexWick(
     };
 
     mutating = true;
-    const verifyController = new AbortController();
-    let verifiedIds: { gateAccountId?: string | null; bitgetAccountId?: string | null };
+    let newLock: { release(): void } | null = null;
     try {
+      const verifyController = new AbortController();
+      let verifiedIds: { gateAccountId?: string | null; bitgetAccountId?: string | null };
       const verifyTimer = setTimeout(() => verifyController.abort(), VERIFY_TIMEOUT_MS);
       verifyTimer.unref?.();
       try {
@@ -978,21 +979,17 @@ export function openCexWick(
       } finally {
         clearTimeout(verifyTimer);
       }
-    } catch (cause) {
-      mutating = false;
-      throw cause;
-    }
+      if (shut) throw new ContractError(503, 'stopping', '服务正在停止');
 
-    const storedCreds = finalizeCexWickSetup(draft, verifiedIds, currentConflicts());
-    const nextIdentity = resolvePageIdentity(storedCreds);
-    const nextAccount = credentialsToWickAccount(storedCreds, nextIdentity.binanceBinding.accountId);
-    inspectUnsettledWickDb(dir, nextAccount);
+      const storedCreds = finalizeCexWickSetup(draft, verifiedIds, currentConflicts());
+      const nextIdentity = resolvePageIdentity(storedCreds);
+      const nextAccount = credentialsToWickAccount(storedCreds, nextIdentity.binanceBinding.accountId);
+      inspectUnsettledWickDb(dir, nextAccount);
 
-    pendingUsesOil = nextIdentity.binanceSource === 'oil';
-    pendingUsesPlatformBitget = nextIdentity.bitget?.source === 'platform';
-    pendingUsesPlatformGate = nextIdentity.gate?.source === 'platform';
-    let newLock: { release(): void } | null = null;
-    try {
+      pendingUsesOil = nextIdentity.binanceSource === 'oil';
+      pendingUsesPlatformBitget = nextIdentity.bitget?.source === 'platform';
+      pendingUsesPlatformGate = nextIdentity.gate?.source === 'platform';
+
       if (engine) {
         if (!engine.tryBeginDeactivate()) {
           throw new ContractError(409, 'busy', engine.deactivationBlockers().join('；'));

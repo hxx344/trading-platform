@@ -6,6 +6,7 @@ import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { ContractError, type AccountBinding } from '../src/contracts.ts';
 import { SIM_ACCOUNTS, createSimulatedVenues } from '../src/simulation.ts';
+import { unsettledWickReasons } from '../src/cex-wick/account.ts';
 import { BinanceBookFeed } from '../src/cex-wick/binance-feed.ts';
 import { WickEngine } from '../src/cex-wick/engine.ts';
 import { LAST_ACCOUNT_FILE, LEGACY_WICK_DB_FILE } from '../src/cex-wick/setup.ts';
@@ -843,7 +844,7 @@ test('WickEngine observeOnly 免 API 模式：零私有调用完成双所模拟�
       err => err instanceof ContractError && err.status === 409 && err.code === 'live_credentials_required',
     );
 
-    // 存储层也必须拒绝任何 live 写入
+    // 存储层必须全面拒绝任何 live 写入（订单/仓位/对冲/运行态/遥测）
     assert.throws(
       () => engine.store.upsertOrder({
         clientOrderId: 'obs-live-ord-1',
@@ -867,6 +868,123 @@ test('WickEngine observeOnly 免 API 模式：零私有调用完成双所模拟�
         createdAt: clock,
         updatedAt: clock,
         closedAt: null,
+      }),
+      err => err instanceof ContractError && err.status === 409 && err.code === 'live_credentials_required',
+    );
+    assert.throws(
+      () => engine.store.upsertPosition({
+        id: 'obs-live-pos-1',
+        venue: 'gate',
+        mode: 'live',
+        symbol: 'WIFUSDT',
+        direction: 'long_catch',
+        status: 'hedged',
+        catchQty: '10',
+        catchAvgPrice: '2.0',
+        catchClosedQty: '0',
+        catchCloseAvgPrice: null,
+        binanceQty: '10',
+        binanceAvgPrice: '2.0',
+        binanceClosedQty: '0',
+        binanceCloseAvgPrice: null,
+        residualQty: '0',
+        catchMakerFeeRate: '0.0002',
+        catchTakerFeeRate: '0.0005',
+        binanceTakerFeeRate: '0.0004',
+        entrySpreadBps: 50,
+        exitSpreadBps: null,
+        realizedPnlUsd: null,
+        feesUsd: null,
+        netPnlUsd: null,
+        openedAt: clock,
+        hedgedAt: clock,
+        unwindingAt: null,
+        closedAt: null,
+        attentionReason: null,
+        updatedAt: clock,
+      }),
+      err => err instanceof ContractError && err.status === 409 && err.code === 'live_credentials_required',
+    );
+    assert.throws(
+      () => engine.store.insertHedge({
+        clientOrderId: 'obs-live-hedge-1',
+        positionId: 'obs-live-pos-1',
+        venue: 'gate',
+        mode: 'live',
+        role: 'hedge',
+        attempt: 1,
+        symbol: 'WIFUSDT',
+        side: 'sell',
+        orderType: 'LIMIT_IOC',
+        limitPrice: '1.99',
+        qty: '10',
+        filledQty: '0',
+        avgPrice: null,
+        feeUsd: null,
+        status: 'inflight',
+        remoteId: null,
+        sentAt: clock,
+        ackAt: null,
+        fillTriggerAt: clock,
+        error: null,
+      }),
+      err => err instanceof ContractError && err.status === 409 && err.code === 'live_credentials_required',
+    );
+    assert.throws(
+      () => engine.store.updateHedge({
+        clientOrderId: 'obs-live-hedge-1',
+        positionId: 'obs-live-pos-1',
+        venue: 'gate',
+        mode: 'live',
+        role: 'hedge',
+        attempt: 1,
+        symbol: 'WIFUSDT',
+        side: 'sell',
+        orderType: 'LIMIT_IOC',
+        limitPrice: '1.99',
+        qty: '10',
+        filledQty: '0',
+        avgPrice: null,
+        feeUsd: null,
+        status: 'canceled',
+        remoteId: null,
+        sentAt: clock,
+        ackAt: clock,
+        fillTriggerAt: clock,
+        error: null,
+      }),
+      err => err instanceof ContractError && err.status === 409 && err.code === 'live_credentials_required',
+    );
+    assert.throws(
+      () => engine.store.saveRuntimeState({
+        desiredStatus: 'running',
+        desiredMode: 'live',
+        gateAccountId: null,
+        gateSource: 'dedicated',
+        bitgetAccountId: null,
+        bitgetSource: 'dedicated',
+        binanceSource: 'none',
+        binanceAccountId: '',
+        pauseReason: null,
+        haltReason: null,
+        lossCooldownUntil: null,
+        updatedAt: clock,
+      }),
+      err => err instanceof ContractError && err.status === 409 && err.code === 'live_credentials_required',
+    );
+    assert.throws(
+      () => engine.store.insertTelemetry({
+        at: clock,
+        venue: 'gate',
+        mode: 'live',
+        kind: 'hedge',
+        symbol: 'WIFUSDT',
+        wsDelayMs: 10,
+        prepMs: 5,
+        roundTripMs: 20,
+        expectedSlipBps: 2,
+        actualSlipBps: 2,
+        note: null,
       }),
       err => err instanceof ContractError && err.status === 409 && err.code === 'live_credentials_required',
     );
@@ -966,6 +1084,181 @@ test('WickEngine observeOnly 免 API 模式：零私有调用完成双所模拟�
       assert.equal(engine3.stateView().recoveryNotice?.kind, 'blocked');
     } finally {
       await engine3.drain();
+    }
+
+    // 停机前为已停止的 live 状态：不产生误导性的 blocked 拦截提示
+    const rawStoreStoppedLive = openWickStore(dir, () => clock);
+    rawStoreStoppedLive.saveRuntimeState({
+      desiredStatus: 'stopped',
+      desiredMode: 'live',
+      pauseReason: null,
+      haltReason: null,
+      lossCooldownUntil: null,
+      gateAccountId: 'g-1',
+      gateSource: 'dedicated',
+      bitgetAccountId: 'b-1',
+      bitgetSource: 'dedicated',
+      binanceSource: 'oil',
+      binanceAccountId: 'bn-1',
+      updatedAt: clock,
+    });
+    rawStoreStoppedLive.close();
+
+    const engineStoppedLive = new WickEngine({
+      dataDir: dir,
+      observeOnly: true,
+      allowAutoResume: true,
+      binanceSource: 'none',
+      binanceBinding: null,
+      adapters: { gate: makeObserveAdapter('gate').adapter, bitget: makeObserveAdapter('bitget').adapter },
+      binance: observeBinance,
+      feed: new BinanceBookFeed({ now: () => clock, monoNow: () => mono }),
+      scanner,
+      venueStreamWarmupMs: 0,
+      now: () => clock,
+    });
+    try {
+      await engineStoppedLive.initialize(new AbortController().signal);
+      assert.equal(engineStoppedLive.stateView().status, 'stopped');
+      assert.equal(engineStoppedLive.stateView().recoveryNotice, null);
+    } finally {
+      await engineStoppedLive.drain();
+    }
+
+    // 影子 attention 仓位 + 未结影子对冲 + halted/paused(shadow) 重启恢复：不得误判为未结清实盘而死锁
+    const shadowAttnStore = openWickStore(dir, () => clock, undefined, null, { shadowOnly: true });
+    shadowAttnStore.upsertPosition({
+      id: 'pos-shadow-attn-1',
+      venue: 'gate',
+      mode: 'shadow',
+      symbol: 'WIFUSDT',
+      direction: 'long_catch',
+      status: 'attention',
+      catchQty: '10',
+      catchAvgPrice: '2.0',
+      catchClosedQty: '0',
+      catchCloseAvgPrice: null,
+      binanceQty: '0',
+      binanceAvgPrice: null,
+      binanceClosedQty: '0',
+      binanceCloseAvgPrice: null,
+      residualQty: '10',
+      catchMakerFeeRate: '0.0002',
+      catchTakerFeeRate: '0.0005',
+      binanceTakerFeeRate: '0.0004',
+      entrySpreadBps: null,
+      exitSpreadBps: null,
+      realizedPnlUsd: null,
+      feesUsd: null,
+      netPnlUsd: null,
+      openedAt: clock,
+      hedgedAt: null,
+      unwindingAt: null,
+      closedAt: null,
+      attentionReason: '影子模拟成交量低于 Binance minQty',
+      updatedAt: clock,
+    });
+    shadowAttnStore.insertHedge({
+      clientOrderId: 'cwh-shadow-inflight-1',
+      positionId: 'pos-shadow-attn-1',
+      venue: 'gate',
+      mode: 'shadow',
+      role: 'hedge',
+      attempt: 1,
+      symbol: 'WIFUSDT',
+      side: 'sell',
+      orderType: 'LIMIT_IOC',
+      limitPrice: '1.99',
+      qty: '10',
+      filledQty: '0',
+      avgPrice: null,
+      feeUsd: null,
+      status: 'inflight',
+      remoteId: null,
+      sentAt: clock,
+      ackAt: null,
+      fillTriggerAt: clock,
+      error: null,
+    });
+    shadowAttnStore.saveRuntimeState({
+      desiredStatus: 'halted',
+      desiredMode: 'shadow',
+      pauseReason: null,
+      haltReason: '影子对冲异常停机',
+      lossCooldownUntil: null,
+      gateAccountId: null,
+      gateSource: 'dedicated',
+      bitgetAccountId: null,
+      bitgetSource: 'dedicated',
+      binanceSource: 'none',
+      binanceAccountId: '',
+      updatedAt: clock,
+    });
+    assert.deepEqual(unsettledWickReasons(shadowAttnStore.db), [], '影子 attention 仓位与影子未结对冲不得计入实盘未结清原因');
+    shadowAttnStore.close();
+
+    const engineShadowHalted = new WickEngine({
+      dataDir: dir,
+      observeOnly: true,
+      allowAutoResume: true,
+      binanceSource: 'none',
+      binanceBinding: null,
+      adapters: { gate: makeObserveAdapter('gate').adapter, bitget: makeObserveAdapter('bitget').adapter },
+      binance: observeBinance,
+      feed: new BinanceBookFeed({ now: () => clock, monoNow: () => mono }),
+      scanner,
+      venueStreamWarmupMs: 0,
+      now: () => clock,
+    });
+    try {
+      await engineShadowHalted.initialize(new AbortController().signal);
+      assert.equal(engineShadowHalted.stateView().status, 'halted');
+      assert.equal(engineShadowHalted.stateView().attentionPositions.length, 1);
+      assert.equal(engineShadowHalted.store.getHedge('cwh-shadow-inflight-1')?.status, 'canceled');
+      await engineShadowHalted.dismissPosition({ requestId: 'dismiss-shadow-attn', positionId: 'pos-shadow-attn-1', note: '测试归档' }, 'sess-obs');
+      assert.equal(engineShadowHalted.stateView().attentionPositions.length, 0);
+    } finally {
+      await engineShadowHalted.drain();
+    }
+
+    // paused(shadow) 带冷却时间重启恢复
+    const shadowPausedStore = openWickStore(dir, () => clock, undefined, null, { shadowOnly: true });
+    shadowPausedStore.saveRuntimeState({
+      desiredStatus: 'paused',
+      desiredMode: 'shadow',
+      pauseReason: '连续亏损冷却中',
+      haltReason: null,
+      lossCooldownUntil: clock + 60_000,
+      gateAccountId: null,
+      gateSource: 'dedicated',
+      bitgetAccountId: null,
+      bitgetSource: 'dedicated',
+      binanceSource: 'none',
+      binanceAccountId: '',
+      updatedAt: clock,
+    });
+    shadowPausedStore.close();
+
+    const engineShadowPaused = new WickEngine({
+      dataDir: dir,
+      observeOnly: true,
+      allowAutoResume: true,
+      binanceSource: 'none',
+      binanceBinding: null,
+      adapters: { gate: makeObserveAdapter('gate').adapter, bitget: makeObserveAdapter('bitget').adapter },
+      binance: observeBinance,
+      feed: new BinanceBookFeed({ now: () => clock, monoNow: () => mono }),
+      scanner,
+      venueStreamWarmupMs: 0,
+      now: () => clock,
+    });
+    try {
+      await engineShadowPaused.initialize(new AbortController().signal);
+      assert.equal(engineShadowPaused.stateView().status, 'paused');
+      assert.equal(engineShadowPaused.stateView().lossCooldownUntil, clock + 60_000);
+      assert.equal(engineShadowPaused.stateView().recoveryNotice?.kind, 'resumed');
+    } finally {
+      await engineShadowPaused.drain();
     }
 
     // 存在未结清 live 仓位时，openWickStore(shadowOnly) / WickEngine(observeOnly) 必须 fail-closed 拒绝

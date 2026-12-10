@@ -62,7 +62,7 @@ export function unsettledWickVenues(db: DatabaseSync): Set<CatchVenueId> {
     if (raw === 'gate' || raw === 'bitget') venues.add(raw);
   };
   if (hasTable(db, 'wick_positions')) {
-    for (const row of db.prepare("SELECT DISTINCT venue FROM wick_positions WHERE (mode = 'live' AND status != 'closed') OR status = 'attention'").all() as { venue: unknown }[]) {
+    for (const row of db.prepare("SELECT DISTINCT venue FROM wick_positions WHERE mode = 'live' AND status != 'closed'").all() as { venue: unknown }[]) {
       addVenue(row.venue);
     }
   }
@@ -91,9 +91,9 @@ export function unsettledWickReasons(db: DatabaseSync, venue?: CatchVenueId): st
   const count = (sql: string): number => Number(db.prepare(sql).get(...args)?.n ?? 0);
   if (hasTable(db, 'wick_positions')) {
     const live = count(`SELECT COUNT(*) AS n FROM wick_positions WHERE mode = 'live' AND status != 'closed'${filter}`);
-    const attention = count(`SELECT COUNT(*) AS n FROM wick_positions WHERE status = 'attention'${filter}`);
+    const attention = count(`SELECT COUNT(*) AS n FROM wick_positions WHERE mode = 'live' AND status = 'attention'${filter}`);
     if (live) reasons.push(`本地账本存在 ${live} 笔未平实盘持仓`);
-    if (attention) reasons.push(`本地账本存在 ${attention} 笔待人工核对仓位`);
+    if (attention) reasons.push(`本地账本存在 ${attention} 笔待人工核对实盘仓位`);
   }
   if (hasTable(db, 'wick_orders')) {
     const open = count(`SELECT COUNT(*) AS n FROM wick_orders WHERE closed_at IS NULL AND mode = 'live'${filter}`);
@@ -106,8 +106,8 @@ export function unsettledWickReasons(db: DatabaseSync, venue?: CatchVenueId): st
     if (pending.length) reasons.push(`本地账本存在 ${pending.length} 笔已终态但成交待记账的原单`);
   }
   if (hasTable(db, 'wick_hedges')) {
-    const hedges = count(`SELECT COUNT(*) AS n FROM wick_hedges WHERE status IN ('inflight', 'unknown')${filter}`);
-    if (hedges) reasons.push(`本地账本存在 ${hedges} 笔未结清 Binance 对冲单`);
+    const hedges = count(`SELECT COUNT(*) AS n FROM wick_hedges WHERE mode = 'live' AND status IN ('inflight', 'unknown')${filter}`);
+    if (hedges) reasons.push(`本地账本存在 ${hedges} 笔未结清实盘 Binance 对冲单`);
   }
   return reasons;
 }
@@ -125,7 +125,7 @@ export function unsettledWickSymbols(db: DatabaseSync): { all: string[]; byVenue
     for (const row of db.prepare(sql).all() as { venue: unknown; symbol: unknown }[]) addRow(row.venue, row.symbol);
   };
   if (hasTable(db, 'wick_positions')) {
-    run("SELECT DISTINCT venue, symbol FROM wick_positions WHERE (mode = 'live' AND status != 'closed') OR status = 'attention'");
+    run("SELECT DISTINCT venue, symbol FROM wick_positions WHERE mode = 'live' AND status != 'closed'");
   }
   if (hasTable(db, 'wick_orders')) {
     run("SELECT DISTINCT venue, symbol FROM wick_orders WHERE mode = 'live' AND closed_at IS NULL");

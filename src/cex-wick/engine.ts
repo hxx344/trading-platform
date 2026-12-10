@@ -848,7 +848,7 @@ export class WickEngine {
         || this.store.listActiveOrders('live').length > 0
         || this.store.listUnaccountedOrders().length > 0
         || this.store.listUnsettledHedges().some(h => h.mode === 'live')
-        || this.store.listAttentionPositions().length > 0;
+        || this.store.listAttentionPositions().some(p => p.mode === 'live');
       if (leftoverLive) {
         throw new ContractError(409, 'unsettled_live_ledger', '本地账本存在未结清实盘记录，禁止在免 API 观察模式下继续运行');
       }
@@ -859,14 +859,16 @@ export class WickEngine {
         this.haltReason = null;
         this.lossCooldownUntil = null;
         this.persistRuntimeState('stopped', { mode: 'shadow' });
-        this.recoveryNotice = {
-          kind: 'blocked',
-          previousStatus: saved.desiredStatus,
-          previousMode: saved.desiredMode,
-          currentStatus: 'stopped',
-          message: '停机前为实盘模式，当前处于免 API 观察模式，已拦截自动恢复并保持停止',
-          at,
-        };
+        if (saved.desiredStatus !== 'stopped') {
+          this.recoveryNotice = {
+            kind: 'blocked',
+            previousStatus: saved.desiredStatus,
+            previousMode: saved.desiredMode,
+            currentStatus: 'stopped',
+            message: '停机前为实盘模式，当前处于免 API 观察模式，已拦截自动恢复并保持停止',
+            at,
+          };
+        }
         return;
       }
       if (!effectiveSaved || effectiveSaved.desiredStatus === 'stopped') {
@@ -3069,10 +3071,10 @@ export class WickEngine {
       if (activeQuoterOrders > 0 || remainingLiveOrders > 0 || unsettledLiveHedges > 0 || unaccountedLiveOrders > 0) {
         await this.recorder.endSession('stop', this.now());
         this.status = 'paused';
-        this.mode = 'live';
+        this.mode = this.observeOnly ? 'shadow' : 'live';
         this.pauseReason = unsettledLiveHedges > 0 || unaccountedLiveOrders > 0
           ? `仍有 ${unsettledLiveHedges} 笔未结对冲或 ${unaccountedLiveOrders} 笔待记账实盘委托，已保持暂停等待核对后再停`
-          : `仍有 ${Math.max(activeQuoterOrders, remainingLiveOrders)} 笔实盘挂单未确认撤清，已保持暂停继续补撤与对账`;
+          : `仍有 ${Math.max(activeQuoterOrders, remainingLiveOrders)} 笔${this.observeOnly ? '模拟' : '实盘'}挂单未确认撤清，已保持暂停继续补撤与对账`;
         this.recoveryNotice = null;
         this.persistRuntimeState('paused');
         return { referenceId: this.sessionId, value: this.stateView() };

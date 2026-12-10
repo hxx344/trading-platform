@@ -125,8 +125,8 @@ function createMockCexWickViews({ configured = true, observeOnly = false, setupE
     oilBinanceAccountMode: 'standard',
     storedFileOnDisk: active || Boolean(errText),
     confirmToken: active ? 'cfg-deadbeef12345678' : null,
-    canManage: true,
-    manageBlockedReasons: [],
+    canManage: (!active && !observe) ? true : status === 'stopped',
+    manageBlockedReasons: (!active && !observe) || status === 'stopped' ? [] : ['CEX 接针正在运行，请先停止后再接入或更换账户'],
     engineHalted: false,
     error: errText,
     updatedAt: active ? now : null,
@@ -586,9 +586,14 @@ describe('cex-wick browser', { concurrency: 2 }, () => {
     assert.equal(await desktopPage.locator('[data-action-start-live]').isDisabled(), true);
     await desktopPage.locator('[data-action-start-shadow]').click();
     await desktopPage.getByText('已启动 CEX 接针模拟盘').first().waitFor();
+    // 模拟盘运行中不允许直接展开接入实盘表单，提示先停止模拟盘
+    await desktopPage.getByText('请先停止当前模拟盘后再前往设置页接入').first().waitFor();
     await checkLayout(desktopPage, 'desktop-1280:observe-running');
 
-    // 点击观察横幅里的「接入实盘账户」跳至设置页并自动展开实盘接入表单
+    // 停止模拟盘后，点击观察横幅里的「接入实盘账户」跳至设置页并自动展开实盘接入表单
+    await desktopPage.locator('[data-action-stop]').click();
+    await desktopPage.getByRole('button', { name: '确认停止' }).click();
+    await desktopPage.getByRole('button', { name: '接入实盘账户' }).waitFor();
     await desktopPage.getByRole('button', { name: '接入实盘账户' }).click();
     await desktopPage.locator('[data-cex-wick-setup-form]').waitFor();
     await desktopPage.locator('[data-setup-gate-key]').fill('gate-live-key-1');

@@ -765,6 +765,9 @@ export function openWickStore(
     },
 
     saveRuntimeState(state: WickRuntimeStateRecord): void {
+      if (shadowOnly && (state.desiredMode === 'live' || state.desiredStatus === 'running')) {
+        throw new ContractError(409, 'live_credentials_required', '免 API 观察模式禁止写入实盘运行态');
+      }
       stmtSaveRuntimeState.run(
         state.desiredStatus,
         state.desiredMode,
@@ -1009,6 +1012,9 @@ export function openWickStore(
     },
 
     insertTelemetry(row: WickTelemetryRecord): void {
+      if (shadowOnly && row.mode === 'live') {
+        throw new ContractError(409, 'live_credentials_required', '免 API 观察模式禁止写入实盘遥测记录');
+      }
       stmtInsertTelemetry.run(
         row.at, row.venue, row.mode, row.kind, row.symbol, row.wsDelayMs, row.prepMs, row.roundTripMs,
         row.expectedSlipBps, row.actualSlipBps,

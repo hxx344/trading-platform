@@ -9,7 +9,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { Worker } from 'node:worker_threads';
 import { wickSessionHash } from '../src/cex-wick/engine.ts';
 import { openWickLedgerReader, openWickStore } from '../src/cex-wick/store.ts';
-import { runWickWorker, type WickWorkerBuild } from '../src/cex-wick/worker-main.ts';
+import { buildWickWorkerEngine, runWickWorker, type WickWorkerBuild } from '../src/cex-wick/worker-main.ts';
 import { isWickWorkerData, WICK_WORKER_EXIT_INVALID, WICK_WORKER_KIND, type WickWorkerData } from '../src/cex-wick/worker-protocol.ts';
 import type { CatchVenueAdapter } from '../src/cex-wick/venues/types.ts';
 import { ContractError, accountKey, type AccountBinding } from '../src/contracts.ts';
@@ -647,15 +647,37 @@ test('openCexWick 免 API 观察模式：损坏凭据/未结清实盘库 fail-cl
       });
       s.close();
 
-      const dirtyMgr = openCexWick({ executorDb: db }, dirtyDir, {
+      const dirtyMgr = openCexWick({
+        oilBinanceBinding: OIL_BINANCE,
+        oilBinanceCredentials: { apiKey: 'oil-k', apiSecret: 'oil-s' },
+        executorDb: db,
+      }, dirtyDir, {
         engineThread: 'main',
         locks: async () => ({ release: () => undefined }),
+        verifyGateAccount: async creds => ({ userId: creds.apiKey === 'gk-right' ? 'g-1' : 'g-wrong' }),
       }, { log: () => undefined, notify: () => undefined });
       try {
         const st = dirtyMgr.views.state();
         assert.equal(st.setup.observeOnly, false);
         assert.equal(st.setup.stage, 'error');
         assert.match(st.setup.error ?? '', /未平实盘持仓|未结清/);
+
+        // P1-2: setup() fails at inspectUnsettledWickDb (account mismatch) -> must reset mutating so immediate retry succeeds
+        await assert.rejects(
+          () => dirtyMgr.views.setup({
+            gate: { source: 'dedicated', accountName: 'g-wrong', apiKey: 'gk-wrong', apiSecret: 'gs-wrong' },
+            binanceSource: 'oil',
+          }),
+          (err: unknown) => err instanceof ContractError && err.status === 409 && err.code === 'unsettled_db_account_mismatch',
+        );
+        assert.equal(dirtyMgr.views.state().setup.canManage, true, 'setup 校验失败后 mutating 必须复位');
+
+        await dirtyMgr.views.setup({
+          gate: { source: 'dedicated', accountName: 'g-right', apiKey: 'gk-right', apiSecret: 'gs-right' },
+          binanceSource: 'oil',
+        });
+        assert.equal(dirtyMgr.views.state().setup.stage, 'starting');
+        assert.equal(dirtyMgr.views.state().setup.gate.configured, true);
       } finally {
         await dirtyMgr.drain();
       }
@@ -663,7 +685,94 @@ test('openCexWick 免 API 观察模式：损坏凭据/未结清实盘库 fail-cl
       cleanDir(dirtyDir);
     }
 
-    // 4) Worker crash in observe mode skips private order cancellation cleanly
+    // 4) Observe-mode setup() failure during verifyDraftCredentials must keep observe engine alive
+    const obsRetryDir = tempDir();
+    try {
+      const rigRetry = inThread(fakeBuild({ mode: 'shadow' }));
+      const runnerRetry = runContext();
+      let failVerify = true;
+      const retryMgr = openCexWick({
+        oilBinanceBinding: OIL_BINANCE,
+        oilBinanceCredentials: { apiKey: 'oil-k', apiSecret: 'oil-s' },
+        executorDb: db,
+      }, obsRetryDir, {
+        engineThread: 'auto',
+        spawnEngineWorker: rigRetry.spawn,
+        locks: async () => ({ release: () => undefined }),
+        verifyGateAccount: async () => {
+          if (failVerify) throw new ContractError(400, 'invalid_key', 'Gate API Key 无效');
+          return { userId: 'g-ok' };
+        },
+      }, { log: () => undefined, notify: () => undefined });
+      const loopDoneRetry = retryMgr.loop(runnerRetry.ctx);
+      try {
+        await waitFor(() => retryMgr.views.state().setup.stage === 'ready' && retryMgr.views.state().setup.observeOnly, 'observe ready');
+        await assert.rejects(
+          () => retryMgr.views.setup({
+            gate: { source: 'dedicated', accountName: 'g-1', apiKey: 'bad-k', apiSecret: 'bad-s' },
+            binanceSource: 'oil',
+          }),
+          /Gate API Key 无效/,
+        );
+        assert.equal(retryMgr.views.state().setup.observeOnly, true);
+        assert.equal(retryMgr.views.state().setup.canManage, true);
+        failVerify = false;
+        await retryMgr.views.setup({
+          gate: { source: 'dedicated', accountName: 'g-1', apiKey: 'ok-k', apiSecret: 'ok-s' },
+          binanceSource: 'oil',
+        });
+        await waitFor(() => retryMgr.views.state().setup.stage === 'ready' && retryMgr.views.state().setup.liveReady, 'upgraded after retry');
+      } finally {
+        runnerRetry.stop();
+        await retryMgr.drain();
+        await loopDoneRetry;
+      }
+    } finally {
+      cleanDir(obsRetryDir);
+    }
+
+    // 5) Direct buildWickWorkerEngine(observeOnly) builds a real observe engine that rejects live start
+    const realBuildDir = tempDir();
+    try {
+      const parts = buildWickWorkerEngine({
+        kind: WICK_WORKER_KIND,
+        dataDir: realBuildDir,
+        observeOnly: true,
+        managed: false,
+        allowAutoResume: false,
+        credentialsFingerprint: null,
+        binanceSource: 'none',
+      }, {
+        log: () => undefined,
+        notify: () => undefined,
+        onStateChange: () => undefined,
+        stopped: () => false,
+        pause: async () => undefined,
+        claims: {
+          claim: async () => ({ granted: [], denied: [] }),
+          release: () => undefined,
+          localBlocked: () => ({
+            byVenue: { gate: new Map(), bitget: new Map(), binance: new Map() },
+            reasonFor: () => null,
+          }),
+        },
+      });
+      try {
+        await parts.engine.initialize(new AbortController().signal);
+        assert.equal(parts.engine.stateView().observeOnly, true);
+        assert.equal(parts.engine.stateView().account.binanceSource, 'none');
+        await assert.rejects(
+          () => parts.engine.start({ requestId: 'real-build-live', mode: 'live', confirmLive: true }, 'sess-rb'),
+          (err: unknown) => err instanceof ContractError && err.status === 409 && err.code === 'live_credentials_required',
+        );
+      } finally {
+        await parts.engine.drain();
+      }
+    } finally {
+      cleanDir(realBuildDir);
+    }
+
+    // 6) Worker crash in observe mode skips private order cancellation cleanly
     const crashDir = tempDir();
     try {
       const cancelCalls: string[] = [];

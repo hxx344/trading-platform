@@ -3334,3 +3334,46 @@ v0.237.0 精简页面时去掉了第 14 节的「账户资产」页签（后端�
 - 后端与前端定向回归测试：`node --test --test-reporter=dot test/dex-l2-arb.test.ts test/dex-l2-net-flip.test.ts test/dex-live-net-close.test.ts test/dex-maker-paper.test.ts test/dex-arb-adaptive.test.ts test/dex-hyperliquid.test.ts test/dex-live.test.ts test/dex-orders.test.ts test/dex-spread-hotpath.test.ts test/varlighter.test.ts test/dex-ticks.test.ts web/test/varlighter-arb-form.test.mjs web/test/varlighter-arb-viz.test.mjs web/test/varlighter-form.test.mjs` 全部通过（覆盖 `HyperliquidHub` 同连多路复用与 `trades` 逐笔频道兼容、时钟偏置防误校准、静默 10s 零误杀、持续慢流与慢 `pong` 重连、同钱包 `placeBatch` 归一、单切片 `rolling_unwind` 跨排队保护与等量部分成交回退、手动平净仓兼容、72h/12h 连续中轴抗漂移与纯减仓免惩罚回测/实盘对齐）。
 - 浏览器双视口验收（`scripts/dev-varlighter.ts`，`1280×800` 与 `390×844`）：`#/varlighter/arb` 宽哥 1:1 预设（并发保护 IOC、`10–25 bps`、`minEntryBps: 5.5`、72h/12h 中轴提示）与 `#/varlighter/ready` 同连 `HyperliquidHub` 状态正常渲染，0 控制台错误、0 CSP 违规、0 横向溢出。
 - 独立审查记录：[docs/reviews/2026-12-10-dexspread-l2-loss-fix.md](reviews/2026-12-10-dexspread-l2-loss-fix.md)。
+
+## 78. DEX 价差页卡顿与自适应套利缓存抖动根因修复（R3，回滚版本 `v0.253.0`）
+
+### 78.1 现象与根因
+
+生产观测（38 个非 Var 候选配对，4 个启用 `xyz|entropy`）显示 `#/varlighter/arb` 间歇性长时间停留在加载中，同时侧边连通探针报 `DEX 价差服务: 未就绪: The operation was aborted (The operation was aborted due to timeout)`：
+
+1. **每分钟无条件整表清空自适应缓存**：`pollVar()`（60s）与 4 个场所的 `refreshCatalog()`（10m）每次均调用 `rebuildPairs()`，后者无条件执行 `clearArbCaches()`，把全部 38 个非 Var 配对的 `arbSnapshots`、`arbSparkRing` 与 `arbHistoryCache` 一并清空（即便 `var.enabled === false` 或目录规格未变化）。
+2. **`arbView()` 冷路径同步全量扫库卡死主线程**：缓存被清后，单次 `/api/varlighter/arb` 同步遍历全部 38 个候选执行 72h SQLite 递归 CTE（每配对 ~230–280 ms，合计 ~8.5–10+ 秒阻塞主事件循环），直接击穿 `/status` 2.5s 探针超时、逼近 IPC 10s 读超时并拖慢 WS 盘口处理。
+3. **前端 `/state -> /arb` 串行瀑布与冷态提示混淆**：`VarLighterPage` 原本需等 `/state` 返回才挂载 `VarLighterArb` 发起 `/arb`；候选配对 `adaptive: null` 时表格副文案与示波器轨条误退化为「就绪，等待价差越线」/「受阻」。
+
+### 78.2 行为变化与影响面
+
+- **后端引擎（[src/varlighter/engine.ts](../src/varlighter/engine.ts)、[src/varlighter/views.ts](../src/varlighter/views.ts)）**：
+  - `arbPairSignature(pair)` 提取影响自适应参数/费率/口径的稳定字段（`kind`、`ratio`、`identity` 及双腿 `venue`、`symbol`、`market.id`、`minQuote`、`takerFeeBps`、`growthMode`），不含波动行情字段；`rebuildPairs()` 仅对签名变更或新增/移除的配对执行 `invalidateArbPair(key)`，不再整表 `clearArbCaches()`。
+  - `pollVar()` 在 `!usedVenues().has('var')` 时跳过 `rebuildPairs()`，避免空转重建与多余订阅刷新。
+  - `arbSnapshots` 引入错峰过期时间 `expiresAt = time + arbRefreshTtlMs(key, refreshSec)`（`[0.8×, 1.0×] refreshSec` 确定性分布）与 `pairSig` 校验；`arbSnapshotFor()` 实盘热路径保持 100% 同步保鲜，且元数据变更时不与旧口径快照做 EMA 平滑。
+  - `arbView()` 改用 `arbSnapshotForView(pair, time, isActive)`：后台循环运行时，活跃或持仓配对当场保鲜，冷态非活跃候选不阻塞请求线程（未算过或元数据变更返回 `null`，纯 TTL 过期沿用同口径旧快照并入队刷新）；非循环模式（单测）保持全量同步计算兼容。`ArbView` 补充可选 `settingsRevision`。
+  - 原 `warmTrackers` 升级为统一串行 `warmBackground`：按「活跃基线 → 活跃自适应（含到期前 `min(30s, 20% TTL)` 主动预刷新）→ 冷候选基线 → 冷候选自适应」排序，每算完一个自适应快照在仍有后续任务时让出 `15ms` unref 定时器，把单次主线程阻塞从 ~9–10s 降至单配对 ~250ms。
+- **前端页面（[web/src/varlighter/VarLighterPage.tsx](../web/src/varlighter/VarLighterPage.tsx)、[web/src/varlighter/VarLighterArb.tsx](../web/src/varlighter/VarLighterArb.tsx)、[web/src/varlighter/ArbAdaptivePanel.tsx](../web/src/varlighter/ArbAdaptivePanel.tsx)）**：
+  - `'arb'` 纳入 `INDEPENDENT_TABS`，直接挂载并发请求 `/arb` 与后台 30s `/state`，消除串行瀑布。
+  - `VarLighterArb` 的 `stateView` 改为可选，切配对模式回退使用 `ArbView.settingsRevision`，开启组合按钮在 `stateView` 未到前禁用；候选行与示波器针对 `adaptive === null` 展示中性「计算中 / 后台预热参数中… / 预热中」状态。
+
+### 78.3 失败边界与回滚方案
+
+- **失败与并发安全**：
+  - 实盘开平仓热路径（`evaluateSampleSteps`、`holdParams` 等）仍直调同步 `arbSnapshotFor()`，且 `configRev` / `settingsRev` / `feeKey` / `pairSig` / `regime` 任一变化或时钟回拨（`time < hit.at`）均视为失效，绝不向实盘喂入过期或旧费率参数。
+  - 冷候选在 `growthMode` / 费率 / 配置 / 时段变化后 `metaValid === false`，`arbSnapshotForView` 返回 `null` 而不展示旧快照。
+  - `warmBackground` 每次循环均检查 `stopped()` 并使用 `unref()` 定时器，停服即时退出不拖住进程关闭。
+- **回滚方案（回滚版本 `v0.253.0`）**：
+  - 零 SQLite DDL 变更，零配置格式变更，`ArbView.settingsRevision` 为向后兼容可选字段；直接执行 `sudo bash install.sh --version v0.253.0` 即可无损回退。
+
+### 78.4 本次不做与待改文件清单
+
+- **本次不做**：不重写 72h SQLite 递归 CTE 查询或另建内存样本索引（缓存不再每分钟被误清空后稳态 `/arb` 仅 ~50ms）。
+- **待改文件清单**：`src/varlighter/engine.ts`、`src/varlighter/views.ts`、`web/src/varlighter/VarLighterPage.tsx`、`web/src/varlighter/VarLighterArb.tsx`、`web/src/varlighter/ArbAdaptivePanel.tsx`、`test/dex-arb-adaptive.test.ts`、`web/browser/varlighter-arb-loading.test.mjs`、`docs/dexspread.md`。
+
+### 78.5 验证
+
+- 类型检查与前端构建：`pnpm check`、`pnpm build:web` 均通过。
+- 后端与前端定向测试：`node --test --test-reporter=dot test/dex-arb-adaptive.test.ts test/dex-l2-arb.test.ts test/dex-margin-guardian.test.ts test/dex-spread-hotpath.test.ts test/varlighter.test.ts web/test/varlighter-arb-form.test.mjs web/test/varlighter-arb-viz.test.mjs web/test/varlighter-form.test.mjs` 全部通过。
+- 浏览器双视口验收：`node --test --test-reporter=spec web/browser/varlighter-arb-loading.test.mjs`（1280×800 与 390×844）通过，验证 `#/varlighter/arb` 在 `/state` 挂起时独立加载、冷候选展示预热态、0 CSP 违规、0 API 报错、0 横向溢出。
+- 独立审查记录：待独立审查完成后回填。

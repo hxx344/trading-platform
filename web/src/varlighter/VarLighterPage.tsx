@@ -33,10 +33,10 @@ const VarLighterOrderBench = lazy(() => loadOrderBench().then(m => ({ default: m
 const VarLighterAccounts = lazy(() => loadAccounts().then(m => ({ default: m.VarLighterAccounts })));
 
 export const STATE_PATH = `${VARLIGHTER_BASE}/state`;
-// 两腿都是行情流的配对启用后 5 秒一个样本，页面跟着 5 秒读一次；预测挂单、下单测速与资产自己读数据，页头状态 30 秒刷新一次即可。
+// 两腿都是行情流的配对启用后 5 秒一个样本，页面跟着 5 秒读一次；自适应套利、预测挂单、下单测速与资产自己读数据，页头状态 30 秒刷新一次即可。
 export const STATE_REFRESH_MS = 5_000;
 const STATE_BACKGROUND_REFRESH_MS = 30_000;
-const INDEPENDENT_TABS = new Set<VarLighterTab>(['maker', 'order-bench', 'accounts']);
+const INDEPENDENT_TABS = new Set<VarLighterTab>(['arb', 'maker', 'order-bench', 'accounts']);
 const READ_TIMEOUT_MS = 15_000;
 const TAB_LABELS = Object.fromEntries(VARLIGHTER_TABS.map(item => [item.id, item.label])) as Record<VarLighterTab, string>;
 
@@ -54,8 +54,7 @@ export function VarLighterPage({ tab, onExpired }: { tab: VarLighterTab; onExpir
   // 懒加载的页签在首屏 /state 返回前预取 JS 分块，避免串行瀑布。
   useEffect(() => {
     if (data) return;
-    if (tab === 'arb') void loadArb().catch(() => {});
-    else if (tab === 'ready') void loadLive().catch(() => {});
+    if (tab === 'ready') void loadLive().catch(() => {});
     else if (tab === 'settings') void loadReady().catch(() => {});
   }, [tab, data]);
 
@@ -72,15 +71,15 @@ export function VarLighterPage({ tab, onExpired }: { tab: VarLighterTab; onExpir
     </nav>
     <DexCommandRecovery onChanged={live.refresh} onExpired={onExpired} />
     {failure && data ? <p className="vl-note err" role="status">刷新失败：{failure}（数据停留在 {receivedAt ? new Date(receivedAt).toLocaleTimeString() : '—'}）</p> : null}
-    {tab === 'maker' ? lazyTab(<VarLighterMaker onStateChanged={live.refresh} onExpired={onExpired} />)
+    {tab === 'arb' ? lazyTab(<VarLighterArb stateView={data ?? undefined} onStateChanged={live.refresh} onExpired={onExpired} />)
+      : tab === 'maker' ? lazyTab(<VarLighterMaker onStateChanged={live.refresh} onExpired={onExpired} />)
       : tab === 'order-bench' ? lazyTab(<VarLighterOrderBench onExpired={onExpired} />)
       : tab === 'accounts' ? lazyTab(<VarLighterAccounts onExpired={onExpired} />)
       : !data
       ? status === 'error' || status === 'offline' ? <StatePanel kind="error" title="读取价差模块失败" detail={error?.message ?? '网络离线'} /> : <StatePanel kind="loading" title="加载中…" />
       : tab === 'overview' ? <Overview view={data} signalTime={status === 'ready' ? data.now : null} onChanged={live.refresh} />
         : tab === 'ready' ? lazyTab(<VarLighterLive part="live" stateView={data} onStateChanged={live.refresh} onExpired={onExpired} />)
-          : tab === 'settings' ? lazyTab(<VarLighterReady view={data} fresh={status === 'ready'} onChanged={live.refresh} onExpired={onExpired} />)
-            : lazyTab(<VarLighterArb stateView={data} onStateChanged={live.refresh} onExpired={onExpired} />)}
+          : lazyTab(<VarLighterReady view={data} fresh={status === 'ready'} onChanged={live.refresh} onExpired={onExpired} />)}
   </div>;
 }
 

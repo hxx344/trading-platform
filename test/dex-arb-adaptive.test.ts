@@ -3970,3 +3970,225 @@ test('arb/config syncLive returns 503 when live trading is unavailable and rolls
   assert.equal(txEngine.views.arb().livePerTradeUsd, 100);
   assert.equal(txEngine.views.arb().liveExec?.hedgeQuietMs, 300);
 });
+
+test('第 78 节：rebuildPairs 细粒度缓存失效与 pollVar 免清非 Var 配对', async t => {
+  const dir = makeTempDir('dex-arb-fine-inval-');
+  const store = openVarLighterStore(path.join(dir, 'varlighter.sqlite'));
+  let clock = T0;
+  const symbols = ['NVDA', 'AAPL', 'TSLA'];
+  const pairKeys = symbols.map(sym => `xyz:${sym}|entropy:${sym}`);
+  const growthBySym: Record<string, 'enabled' | 'disabled'> = { NVDA: 'enabled', AAPL: 'enabled', TSLA: 'enabled' };
+  let markPx = '180.0';
+
+  const fetchImpl = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    if (url.includes('variational') || url.includes('stats')) {
+      return Response.json({
+        listings: [{
+          ticker: 'NVDA', name: 'NVIDIA', mark_price: '180.0', funding_rate: '0.05', funding_interval_s: 28800,
+          quotes: {
+            updated_at: new Date(clock).toISOString(),
+            size_1k: { bid: '179.9', ask: '180.1' },
+            size_100k: { bid: '179.8', ask: '180.2' },
+          },
+        }],
+      });
+    }
+    const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : {};
+    if (body.type === 'metaAndAssetCtxs') {
+      const dex = body.dex === 'xyz' ? 'xyz' : 'io';
+      return Response.json([
+        {
+          universe: symbols.map(sym => ({
+            name: `${dex}:${sym}`, szDecimals: 2, maxLeverage: 10, deployerFeeScale: '1',
+            growthMode: dex === 'xyz' ? growthBySym[sym] : 'enabled',
+          })),
+          collateralToken: 0,
+        },
+        symbols.map(() => ({ markPx, oraclePx: markPx, funding: '0.00001' })),
+      ]);
+    }
+    return Response.json({});
+  };
+
+  store.setState(SETTINGS_KEY, {
+    revision: 7,
+    global: { ...DEFAULT_GLOBAL, windowHours: 24, minSamples: 10, slippageBps: 1, minNetBps: 1 },
+    symbols: {},
+    confirmed: pairKeys,
+    combos: ['xyz|entropy'],
+    pairs: [],
+    auto: [],
+  }, clock);
+  store.setState(ARB_CONFIG_KEY, { ...DEFAULT_ARB_CONFIG, enabled: true, pairs: [pairKeys[0]!], refreshSec: 300 }, clock);
+  store.addSamples(pairKeys.flatMap(symbol =>
+    Array.from({ length: 15 }, (_, i) => sampleAt(T0 - (20 - i) * 60_000, 180, 180, { symbol, regime: 'rth' })),
+  ));
+
+  const engine = createVarLighterEngine({ store, fetchImpl: fetchImpl as typeof fetch, now: () => clock, signerProblem: () => null });
+  t.after(() => { engine.close(); removeTempDir(dir); });
+  await engine.refreshCatalog(new AbortController().signal, 'entropy');
+  await engine.refreshCatalog(new AbortController().signal, 'xyz');
+
+  const spaced = t.mock.method(store, 'liveRecommendationSamples');
+  const firstView = engine.views.arb();
+  assert.equal(firstView.settingsRevision, 7, 'ArbView 携带 settingsRevision 供并发加载切模式');
+  assert.equal(spaced.mock.callCount(), 3);
+  const nvdaBefore = firstView.candidates.find(c => c.key === pairKeys[0])!.adaptive!;
+  assert.equal(nvdaBefore.ready, true);
+
+  // 1) Var 未启用时，pollVar() 不触发 rebuildPairs 也不清空非 Var 自适应缓存
+  clock += 10_000;
+  await engine.pollVar(new AbortController().signal);
+  engine.views.arb();
+  assert.equal(spaced.mock.callCount(), 3, 'pollVar 后非 Var 自适应缓存完整命中');
+
+  // 2) 目录刷新仅价格变动（规格/费率/growthMode 不变），0 次失效
+  markPx = '181.5';
+  clock += 10_000;
+  await engine.refreshCatalog(new AbortController().signal, 'xyz');
+  engine.views.arb();
+  assert.equal(spaced.mock.callCount(), 3, '无实质规格变更的目录刷新不清空任何自适应缓存');
+
+  // 3) 仅 AAPL 的 growthMode 变更，只失效 AAPL 1 个配对，NVDA / TSLA 继续命中缓存
+  growthBySym.AAPL = 'disabled';
+  clock += 10_000;
+  await engine.refreshCatalog(new AbortController().signal, 'xyz');
+  const afterFlip = engine.views.arb();
+  assert.equal(spaced.mock.callCount(), 4, '仅 growthMode 变更的 AAPL 触发重算，其余 2 对命中缓存');
+  assert.equal(afterFlip.candidates.find(c => c.key === pairKeys[1])!.adaptive?.ready, false);
+  assert.equal(afterFlip.candidates.find(c => c.key === pairKeys[0])!.adaptive?.ready, true);
+  assert.equal(afterFlip.candidates.find(c => c.key === pairKeys[2])!.adaptive?.ready, true);
+
+  // 4) 开启 var|entropy 后 pollVar 会 rebuildPairs，但仍不得清空非 Var 的 xyz|entropy 缓存
+  engine.views.settings({ revision: 7, combos: ['var|entropy', 'xyz|entropy'] });
+  engine.views.arb();
+  const afterSettings = spaced.mock.callCount();
+  clock += 10_000;
+  await engine.pollVar(new AbortController().signal);
+  engine.views.arb();
+  assert.equal(spaced.mock.callCount(), afterSettings, 'Var 组合启用时 pollVar 重建配对也不误清非 Var 缓存');
+});
+
+test('第 78 节：looping 模式冷候选非阻塞返回 null、后台串行预热、元数据失效不展示旧值与临期预刷新', async t => {
+  const dir = makeTempDir('dex-arb-loop-warm-');
+  const store = openVarLighterStore(path.join(dir, 'varlighter.sqlite'));
+  let clock = T0;
+  const symbols = ['NVDA', 'AAPL', 'TSLA'];
+  const pairKeys = symbols.map(sym => `xyz:${sym}|entropy:${sym}`);
+  const growthBySym: Record<string, 'enabled' | 'disabled'> = { NVDA: 'enabled', AAPL: 'enabled', TSLA: 'enabled' };
+
+  const fetchImpl = async (_input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : {};
+    if (body.type === 'metaAndAssetCtxs') {
+      const dex = body.dex === 'xyz' ? 'xyz' : 'io';
+      return Response.json([
+        {
+          universe: symbols.map(sym => ({
+            name: `${dex}:${sym}`, szDecimals: 2, maxLeverage: 10, deployerFeeScale: '1',
+            growthMode: dex === 'xyz' ? growthBySym[sym] : 'enabled',
+          })),
+          collateralToken: 0,
+        },
+        symbols.map(() => ({ markPx: '180.0', oraclePx: '180.0', funding: '0.00001' })),
+      ]);
+    }
+    return Response.json({});
+  };
+
+  store.setState(SETTINGS_KEY, {
+    revision: 1,
+    global: { ...DEFAULT_GLOBAL, windowHours: 24, minSamples: 10, slippageBps: 1, minNetBps: 1 },
+    symbols: {},
+    confirmed: pairKeys,
+    combos: ['xyz|entropy'],
+    pairs: [],
+    auto: [],
+  }, clock);
+  store.setState(ARB_CONFIG_KEY, { ...DEFAULT_ARB_CONFIG, enabled: true, pairs: [pairKeys[0]!], refreshSec: 300 }, clock);
+  store.addSamples(pairKeys.flatMap(symbol =>
+    Array.from({ length: 15 }, (_, i) => sampleAt(T0 - (20 - i) * 60_000, 180, 180, { symbol, regime: 'rth' })),
+  ));
+
+  const engine = createVarLighterEngine({
+    store,
+    fetchImpl: fetchImpl as typeof fetch,
+    connect: () => ({ readyState: 1, onopen: null, onmessage: null, onclose: null, onerror: null, send() {}, close() {} }),
+    now: () => clock,
+    signerProblem: () => null,
+  });
+  await engine.refreshCatalog(new AbortController().signal, 'entropy');
+  await engine.refreshCatalog(new AbortController().signal, 'xyz');
+
+  let stopped = false;
+  const waiters: Array<() => void> = [];
+  const pause = () => new Promise<void>(resolve => { if (stopped) resolve(); else waiters.push(resolve); });
+  const tick = () => { for (const release of waiters.splice(0)) release(); };
+  const settle = (ms = 80) => new Promise<void>(resolve => setTimeout(resolve, ms));
+  const stop = () => { stopped = true; tick(); };
+
+  const loopPromise = engine.loop({ stopped: () => stopped, pause });
+  t.after(async () => { stop(); await loopPromise; engine.close(); removeTempDir(dir); });
+  // 等待启动期的活跃配对（NVDA）后台预热落稳
+  await settle(80);
+
+  const spaced = t.mock.method(store, 'liveRecommendationSamples');
+  // 1) 首次 arbView：活跃配对 NVDA 已热命中（0 次同步扫库），冷候选 AAPL/TSLA 非阻塞返回 null 并入队
+  const coldView = engine.views.arb();
+  assert.equal(spaced.mock.callCount(), 0, 'looping 模式下冷候选不阻塞 arbView 同步扫库');
+  assert.equal(coldView.candidates.find(c => c.key === pairKeys[0])!.adaptive?.ready, true);
+  assert.equal(coldView.candidates.find(c => c.key === pairKeys[1])!.adaptive, null);
+  assert.equal(coldView.candidates.find(c => c.key === pairKeys[2])!.adaptive, null);
+
+  // 2) 推进一轮循环后，后台串行预热队列完成 AAPL & TSLA，后续 arbView 全量命中
+  tick();
+  await settle(120);
+  const afterWarmCalls = spaced.mock.callCount();
+  assert.equal(afterWarmCalls, 2, '后台预热完成 2 个冷候选');
+  const warmView = engine.views.arb();
+  assert.equal(spaced.mock.callCount(), afterWarmCalls, '预热完成后 arbView 0 次同步扫库');
+  assert.equal(warmView.candidates.find(c => c.key === pairKeys[1])!.adaptive?.ready, true);
+  assert.equal(warmView.candidates.find(c => c.key === pairKeys[2])!.adaptive?.ready, true);
+
+  // 3) 元数据变更（AAPL growthMode 翻转为 disabled）时，冷候选不得返回旧 ready=true 快照，须返回 null 待重热
+  growthBySym.AAPL = 'disabled';
+  await engine.refreshCatalog(new AbortController().signal, 'xyz');
+  const afterMetaFlip = engine.views.arb();
+  assert.equal(afterMetaFlip.candidates.find(c => c.key === pairKeys[1])!.adaptive, null, 'growthMode 变更后冷候选不展示旧快照');
+  assert.equal(afterMetaFlip.candidates.find(c => c.key === pairKeys[2])!.adaptive?.ready, true, '未变更的冷候选 TSLA 仍保持命中');
+  tick();
+  await settle(80);
+  const rewarmed = engine.views.arb();
+  assert.equal(rewarmed.candidates.find(c => c.key === pairKeys[1])!.adaptive?.ready, false, '后台重热后 AAPL 正确显示受阻');
+
+  // 4) 活跃配对临期主动预刷新：在到期前推进时钟并 tick，NVDA 在后台提前刷新，不拖慢随后 arbView
+  const nvdaInitialAt = rewarmed.candidates.find(c => c.key === pairKeys[0])!.adaptive!.at;
+  for (let step = 0; step < 14; step++) {
+    clock += 20_000;
+    tick();
+    await settle(40);
+  }
+  // 此时 clock = T0 + 280_000（仍在 300s 基准之内，但已跨过任意 [240s, 300s] TTL 的 30s 预刷新窗口）
+  const callsBeforeCheck = spaced.mock.callCount();
+  const proactiveView = engine.views.arb();
+  assert.equal(spaced.mock.callCount(), callsBeforeCheck, '临期预刷新后活跃配对读取 0 次同步扫库');
+  const nvdaRefreshedAt = proactiveView.candidates.find(c => c.key === pairKeys[0])!.adaptive!.at;
+  assert.ok(nvdaRefreshedAt > nvdaInitialAt, '活跃配对在后台完成临期主动预刷新');
+
+  // 5) 纯 TTL 过期（无元数据变更）的冷候选 TSLA：arbView 沿用同口径旧快照并入队刷新，tick 后更新为新时间戳
+  clock += 310_000;
+  const tslaBeforeExpire = warmView.candidates.find(c => c.key === pairKeys[2])!.adaptive!.at;
+  const staleColdView = engine.views.arb();
+  const tslaDuringExpire = staleColdView.candidates.find(c => c.key === pairKeys[2])!.adaptive;
+  assert.ok(tslaDuringExpire !== null && tslaDuringExpire.at === tslaBeforeExpire, '纯 TTL 过期的冷候选暂用同口径旧快照，不闪烁 null');
+  tick();
+  await settle(120);
+  const tslaRefreshed = engine.views.arb().candidates.find(c => c.key === pairKeys[2])!.adaptive!;
+  assert.equal(tslaRefreshed.at, clock, '后台刷新后冷候选更新为最新时间戳');
+
+  // 6) 时钟回拨保护：活跃配对不命中未来时间戳缓存
+  const futureAt = engine.views.arb().candidates.find(c => c.key === pairKeys[0])!.adaptive!.at;
+  clock = futureAt - 5_000;
+  const rolledBack = engine.views.arb().candidates.find(c => c.key === pairKeys[0])!.adaptive!;
+  assert.equal(rolledBack.at, clock, '时钟回拨时活跃配对立即重算，不复用未来时间戳快照');
+});

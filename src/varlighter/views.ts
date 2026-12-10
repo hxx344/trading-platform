@@ -978,6 +978,7 @@ export interface ArbLiveExecSummary {
 
 export interface ArbView {
   now: number;
+  settingsRevision?: number;
   config: ArbConfig;
   liveOn: boolean;
   liveHalt: string | null;

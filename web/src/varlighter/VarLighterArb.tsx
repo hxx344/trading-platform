@@ -38,7 +38,7 @@ export function VarLighterArb({
   onStateChanged,
   onExpired,
 }: {
-  stateView: StateView;
+  stateView?: StateView;
   onStateChanged: () => Promise<void>;
   onExpired: () => void;
 }) {
@@ -264,7 +264,7 @@ export function VarLighterArb({
     if (modeWrite.busyRef.current !== null) return;
     const currentMode = pairStrategyMode({ enabled: row.strategyEnabled, arb: dataRef.current?.config.enabled && row.arbSelected });
     const label = `${row.symbol}（${venueShort(row.a.venue)}↔${venueShort(row.b.venue)}）`;
-    const baseRevision = stateViewRef.current.settings.revision;
+    const baseRevision = stateViewRef.current?.settings.revision ?? dataRef.current?.settingsRevision;
     const liveOnBefore = dataRef.current?.liveOn ?? false;
     const confirmOpts = pairModeConfirmOptions({
       label, targetMode, currentMode, varPair: false,
@@ -316,11 +316,15 @@ export function VarLighterArb({
   };
 
   const enableXyzCombo = (combosToAdd: ('xyz|entropy' | 'rh|xyz')[] = ['xyz|entropy']) => {
-    const nextCombos = [...new Set([...stateViewRef.current.settings.combos, ...combosToAdd])] as typeof stateView.settings.combos;
+    const currentState = stateViewRef.current;
+    if (!currentState) return;
+    const nextCombos = [...new Set([...currentState.settings.combos, ...combosToAdd])] as typeof currentState.settings.combos;
     void comboWrite.run(
       'combo',
       async () => {
-        await dexCommand('settings', settingsBody(stateViewRef.current.settings, { combos: nextCombos }));
+        const latestState = stateViewRef.current;
+        if (!latestState) return;
+        await dexCommand('settings', settingsBody(latestState.settings, { combos: nextCombos }));
         await Promise.all([live.refresh(), onStateChanged()]).catch(() => {});
       },
       () => `已开启 ${combosToAdd.join(' / ')} 自动配对组合`,
@@ -350,11 +354,11 @@ export function VarLighterArb({
       <Callout tone="info">
         尚未开启 <strong>XYZ</strong> 自动配对组合（<code>XYZ ↔ Entropy</code> / <code>RH ↔ XYZ</code>），启用后会自动拉取 Hyperliquid HIP-3 <code>xyz</code> 目录与盘口。
         <div className="vl-live-inline">
-          <button type="button" className="button primary" disabled={comboWrite.busy !== null} onClick={() => enableXyzCombo(['xyz|entropy'])}>
+          <button type="button" className="button primary" disabled={comboWrite.busy !== null || !stateView} onClick={() => enableXyzCombo(['xyz|entropy'])}>
             {comboWrite.busy === 'combo' ? <LoaderCircle size={14} className="spin" aria-hidden="true" /> : <Play size={14} aria-hidden="true" />}
             开启 XYZ ↔ Entropy 组合
           </button>
-          <button type="button" className="button secondary" disabled={comboWrite.busy !== null} onClick={() => enableXyzCombo(['rh|xyz'])}>
+          <button type="button" className="button secondary" disabled={comboWrite.busy !== null || !stateView} onClick={() => enableXyzCombo(['rh|xyz'])}>
             开启 RH ↔ XYZ 组合
           </button>
           {comboWrite.message ? <span className={comboWrite.message.tone === 'error' ? 'vl-down' : 'muted'}>{comboWrite.message.text}</span> : null}
@@ -805,15 +809,17 @@ export function VarLighterArb({
                           ) : null}
                         </div>
                         <small className={(adapt && !adapt.ready) || (activeArb && !row.liveSelected) ? 'vl-warn' : undefined}>
-                          {adapt && !adapt.ready
-                            ? adapt.blockedReason
-                            : activeArb && !row.liveSelected
-                              ? '尚未纳入实盘白名单（点「纳入实盘」同步）'
-                              : row.gate?.blocker
-                                ? row.gate.blocker
-                                : row.telemetry.sentCount > 0
-                                  ? `24h 成交 ${percent(row.telemetry.fillRate, 0)} · 单腿 ${percent(row.telemetry.singleLegRate, 0)}`
-                                  : '就绪，等待价差越线'}
+                          {!adapt
+                            ? '后台预热参数中…'
+                            : !adapt.ready
+                              ? adapt.blockedReason
+                              : activeArb && !row.liveSelected
+                                ? '尚未纳入实盘白名单（点「纳入实盘」同步）'
+                                : row.gate?.blocker
+                                  ? row.gate.blocker
+                                  : row.telemetry.sentCount > 0
+                                    ? `24h 成交 ${percent(row.telemetry.fillRate, 0)} · 单腿 ${percent(row.telemetry.singleLegRate, 0)}`
+                                    : '就绪，等待价差越线'}
                         </small>
                       </td>
                       <td>
@@ -946,7 +952,7 @@ export function VarLighterArb({
                 to={btResult.view.to}
                 config={btResult.config}
                 livePerTradeUsd={btResult.config.clipUsd}
-                liveSlippageBps={Math.max(btResult.config.maxIocSlippageBps, stateView.settings.global.slippageBps)}
+                liveSlippageBps={Math.max(btResult.config.maxIocSlippageBps, stateView?.settings.global.slippageBps ?? data.liveSlippageBps)}
                 minFloorUsd={btMinFloor}
                 regimeNames={data.regimeNames}
               />

@@ -889,6 +889,7 @@ export function ArbAdaptivePanel({
   const summary = history?.symbol === targetKey ? history.summary : null;
   const xFrom = history?.symbol === targetKey ? history.from : Date.now() - hours * 3_600_000;
   const xTo = history?.symbol === targetKey ? history.to : Date.now();
+  const hudWarming = !activeCurrent && !points.length;
 
   return (
     <section className="panel vl-arb-viz" aria-label="配对自适应参数演化示波器">
@@ -897,8 +898,8 @@ export function ArbAdaptivePanel({
           <div className="vl-arb-viz-title">
             <Sparkles size={16} className="vl-arb-viz-icon" aria-hidden="true" />
             <h2>自适应参数量化示波器</h2>
-            <Badge tone={hud.ready ? 'ok' : hud.blockedReason?.includes('growthMode') ? 'bad' : 'warn'}>
-              {hud.ready ? '自适应就绪' : '当前受阻'}
+            <Badge tone={hudWarming ? '' : hud.ready ? 'ok' : hud.blockedReason?.includes('growthMode') ? 'bad' : 'warn'}>
+              {hudWarming ? '参数预热中' : hud.ready ? '自适应就绪' : '当前受阻'}
             </Badge>
             <Badge tone={hud.mode === 'hover' ? 'info' : ''}>
               {hud.mode === 'hover' ? <><Crosshair size={11} aria-hidden="true" /> 历史回放 {hud.at ? formatStamp(hud.at) : '—'}</> : `实时快照 ${hud.at ? formatStamp(hud.at) : '—'}`}
@@ -944,10 +945,10 @@ export function ArbAdaptivePanel({
                 className={`vl-arb-pair-pill${active ? ' active' : ''}`}
                 onClick={() => onSelectKey(row.key)}
               >
-                <span className={`vl-arb-dot${rAdapt?.ready ? ' ok' : rAdapt?.blockedReason?.includes('growthMode') ? ' bad' : ' warn'}`} />
+                <span className={`vl-arb-dot${!rAdapt ? '' : rAdapt.ready ? ' ok' : rAdapt.blockedReason?.includes('growthMode') ? ' bad' : ' warn'}`} />
                 <b>{row.symbol}</b>
                 <small>{venueShort(row.a.venue)}↔{venueShort(row.b.venue)}</small>
-                <em>{rAdapt?.breakdown ? `${plain(rAdapt.entryBpsRich)}/${plain(rAdapt.entryBpsCheap)}` : '受阻'}</em>
+                <em>{!rAdapt ? '预热中' : rAdapt.breakdown ? `${plain(rAdapt.entryBpsRich)}/${plain(rAdapt.entryBpsCheap)}` : '受阻'}</em>
               </button>
             );
           })}
@@ -976,7 +977,7 @@ export function ArbAdaptivePanel({
           title="卖 A 入场阈值 (Rich)"
           valueText={plain(hud.entryBpsRich)}
           unit="bps"
-          subText={hud.breakdown ? `资金费倾斜 ${signedBps(hud.breakdown.fundingTiltRichBps)} · 区间 [${bounds.minEntryBps}, ${bounds.maxEntryBps}]` : '当前点受阻无拆解'}
+          subText={hud.breakdown ? `资金费倾斜 ${signedBps(hud.breakdown.fundingTiltRichBps)} · 区间 [${bounds.minEntryBps}, ${bounds.maxEntryBps}]` : hudWarming ? '参数预热中…' : '当前点受阻无拆解'}
           value={hud.entryBpsRich}
           min={bounds.minEntryBps}
           max={effEntryUpper}
@@ -986,7 +987,7 @@ export function ArbAdaptivePanel({
           title="买 A 入场阈值 (Cheap)"
           valueText={plain(hud.entryBpsCheap)}
           unit="bps"
-          subText={hud.breakdown ? `资金费倾斜 ${signedBps(hud.breakdown.fundingTiltCheapBps)} · 样本 ${hud.samples}` : '当前点受阻无拆解'}
+          subText={hud.breakdown ? `资金费倾斜 ${signedBps(hud.breakdown.fundingTiltCheapBps)} · 样本 ${hud.samples}` : hudWarming ? '参数预热中…' : '当前点受阻无拆解'}
           value={hud.entryBpsCheap}
           min={bounds.minEntryBps}
           max={effEntryUpper}

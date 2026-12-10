@@ -619,7 +619,7 @@ test('实盘持仓合并净仓位、剩余量加权均价、载体隔离与顶�
   assert.ok(Math.abs(nvdaCheap.estNetUsd - 0.24) < 1e-9);
   assert.equal(nvdaCheap.cells.exitFoot, '纯双轨（对侧平仓）');
   assert.equal(nvdaCheap.cells.hold, '30 分钟');
-  assert.equal(nvdaCheap.cells.holdFoot, '跨 2 片 · 无超时限制');
+  assert.equal(nvdaCheap.cells.holdFoot, '无超时限制');
   assert.equal(nvdaCheap.closeBlockedByCarrierOrPending, true, '存在同标的载体单时阻断重复平净仓');
 
   const nvdaRich = rows.find(item => item.kind === 'group' && item.key === 'xyz:NVDA|entropy:NVDA|a_rich');
@@ -635,7 +635,7 @@ test('实盘持仓合并净仓位、剩余量加权均价、载体隔离与顶�
   // 顶部指标卡口径：剔除载体单后 2 个标的共 5 片
   const metricMulti = summarizeLivePositionMetric([s1, s2, opp, carrier, aaplOpen, aaplStuck], 2, '$300');
   assert.equal(metricMulti.value, '2 / 2 标的');
-  assert.equal(metricMulti.foot, '共 5 笔切片 · 1 笔协调执行中 · 单笔 ≤ $300');
+  assert.equal(metricMulti.foot, '1 笔协调执行中 · 单笔 ≤ $300');
   const metricSingle = summarizeLivePositionMetric([s1, aaplOpen], 2, '$300');
   assert.equal(metricSingle.value, '2 / 2 笔');
   assert.equal(metricSingle.foot, '单笔 ≤ $300');

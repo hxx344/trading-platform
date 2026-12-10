@@ -1182,6 +1182,102 @@ test('对账：记录与账户持仓连续两次对不上才停止，只一次�
   h.check();
 });
 
+test('实盘关闭后在交易所手动平掉两腿：连续两轮对账确认后按外部平仓结束记录，不停止、不发单；只平一条腿照常停止', async t => {
+  const h = harness(t), live = h.boot(), s = h.s;
+  h.enable(live, [NVDA]);
+  await h.open(live, NVDA);
+  assert.equal(h.position(live).state, 'open');
+  live.update({ on: false }, () => true);
+  // 两腿都在交易所手动平掉。
+  s.book.clear();
+  await h.run(live, RECONCILE_MS + 15_000);
+  assert.equal(live.view().positions.length, 1, '只看到一次归零不结束');
+  await h.run(live, RECONCILE_MS);
+  assert.deepEqual([live.view().positions.length, live.view().halt, s.sent.length], [0, null, 2], '第二次确认后结束记录，不停止、不发单');
+  const closed = h.trades(live)[0]!;
+  assert.equal(closed.closeReason, 'external');
+  assert.match(closed.note, /手动平仓/);
+  assert.deepEqual([closed.a.exitQty, closed.b.exitQty], [closed.a.qty, closed.b.qty], '未平部分按中间价估算出场');
+  assert.ok(closed.a.estimated && closed.b.estimated);
+  assert.ok(Number.isFinite(closed.netUsd));
+  h.check();
+
+  // 只平了一条腿：仍按对不上停止，记录保留。
+  const g = harness(t), other = g.boot();
+  g.enable(other, [NVDA]);
+  await g.open(other, NVDA);
+  other.update({ on: false }, () => true);
+  g.s.book.set('entropy:io:NVDA', 0);
+  await g.run(other, 2 * RECONCILE_MS + 15_000);
+  assert.equal(other.view().positions.length, 1);
+  assert.match(other.view().halt!, /账户持仓与实盘记录对不上：Entropy io:NVDA/);
+  g.check();
+
+  // 总开关开着时手动平仓：照旧停止，不自动结束记录（账户应当专用）。
+  const k = harness(t), on = k.boot();
+  k.enable(on, [NVDA]);
+  await k.open(on, NVDA);
+  k.s.book.clear();
+  await k.run(on, 2 * RECONCILE_MS + 15_000);
+  assert.equal(on.view().positions.length, 1);
+  assert.match(on.view().halt!, /账户持仓与实盘记录对不上/);
+  k.check();
+});
+
+test('外部平仓判定的失败场景：换了账户照旧停止；两轮须是两份不同的账户读数；保存失败等待重试期间不停止、不重复估价，之后续做', async t => {
+  // 凭据换成别的账户：新账户上两腿为零不代表原账户已平，照旧停止、记录保留。
+  const h = harness(t), live = h.boot();
+  h.enable(live, [NVDA]);
+  await h.open(live, NVDA);
+  live.update({ on: false }, () => true);
+  h.s.keys = { ...ALL_KEYS, lighter: { ...ALL_KEYS.lighter!, accountIndex: ACCOUNT + 1 } };
+  h.s.book.clear();
+  await h.run(live, 3 * RECONCILE_MS + 15_000);
+  assert.equal(live.view().positions.length, 1, '换了账户不按外部平仓结束');
+  assert.ok(live.view().halt, '照旧停止（转人工或对不上）');
+  assert.equal(h.trades(live).length, 0);
+  assert.equal(h.s.sent.length, 2);
+
+  // 账户读数停在同一份快照：不论多少轮都不确认；换了新读数才结束。
+  const g = harness(t), other = g.boot();
+  g.enable(other, [NVDA]);
+  await g.open(other, NVDA);
+  other.update({ on: false }, () => true);
+  g.s.book.clear();
+  await g.run(other, 20_000);
+  g.s.accountAt = { lighter: g.s.clock, entropy: g.s.clock };
+  await g.run(other, 3 * RECONCILE_MS);
+  assert.deepEqual([other.view().positions.length, other.view().halt], [1, null], '同一份快照不算两轮');
+  g.s.accountAt = {};
+  await g.run(other, RECONCILE_MS);
+  assert.deepEqual([other.view().positions.length, g.trades(other)[0]!.closeReason], [0, 'external']);
+  g.check();
+
+  // 结算写库失败：等待保存结算，期间不停止、不再估价，恢复后续做且估价不变。
+  const k = harness(t), third = k.boot();
+  k.enable(third, [NVDA]);
+  await k.open(third, NVDA);
+  third.update({ on: false }, () => true);
+  k.s.book.clear();
+  const event = k.store.event;
+  let failing = true;
+  t.mock.method(k.store, 'event', (...args: Parameters<typeof event>) => {
+    if (failing && args[3].startsWith('实盘平仓')) throw new Error('模拟短暂写入故障');
+    event(...args);
+  });
+  await k.run(third, 2 * RECONCILE_MS + 15_000);
+  const waiting = k.position(third);
+  assert.match(waiting.note, /等待保存结算/);
+  const exitA = waiting.a.exitQuote;
+  k.s.quotes.set('lighter:NVDA', { bid: 150, ask: 150.02 });
+  await k.run(third, 2 * RECONCILE_MS);
+  assert.deepEqual([third.view().halt, k.position(third).a.exitQuote], [null, exitA], '等待期间不停止、不重复估价');
+  failing = false;
+  await k.run(third, 10_000);
+  assert.deepEqual([third.view().positions.length, k.trades(third)[0]!.closeReason, k.trades(third)[0]!.a.exitQuote, k.s.sent.length], [0, 'external', exitA, 2]);
+  k.check();
+});
+
 test('持仓途中凭据被移除或凭据文件读不懂：还没发过单的放弃；发过单的转人工并停止，不再发任何单', async t => {
   // 还没发过单（目录还没取到，持仓停在第一步）时凭据没了：放弃。
   const h = harness(t), live = h.boot(), s = h.s;

@@ -61,6 +61,17 @@
         "4736"
       ],
       "port": 4736
+    },
+    {
+      "name": "varlighter-positions-preview",
+      "runtimeExecutable": "node",
+      "runtimeArgs": [
+        "scripts/dev-varlighter.ts",
+        "--port",
+        "4791",
+        "--with-positions"
+      ],
+      "port": 4791
     }
   ]
 }

@@ -225,7 +225,7 @@ function Orphans({ view, rows, write, onChanged }: { view: StateView; rows: Orph
       <thead><tr><th>标的</th><th>状态</th><th>最后样本</th><th /></tr></thead>
       <tbody>{rows.map(row => <tr key={row.key}>
         <td><span className="vl-symbol">{row.symbol}</span><small>{row.a && row.b ? `${row.a.name} ↔ ${row.b.name}` : row.key}</small></td>
-        <td className="wrap">{row.reason}<small>{row.position ? <>{directionShort(row.position.direction, row.a?.venue ?? null)} {row.position.state ? LIVE_STATE_LABELS[row.position.state] ?? row.position.state : '持有'}{row.position.clipCount && row.position.clipCount > 1 ? ` · ${row.position.clipCount} 片` : ''} {positionPnl(row.position)}{row.position.state === 'stuck' ? <> · <a href={varLighterHref('ready')}>到实盘页处理</a></> : row.position.clipCount && row.position.clipCount > 1 ? <> · <a href={varLighterHref('ready')}>到实盘页平净仓</a></> : null}</> : null}</small></td>
+        <td className="wrap">{row.reason}<small>{row.position ? <>{directionShort(row.position.direction, row.a?.venue ?? null)} {row.position.state ? LIVE_STATE_LABELS[row.position.state] ?? row.position.state : '持有'} {positionPnl(row.position)}{row.position.state === 'stuck' ? <> · <a href={varLighterHref('ready')}>到实盘页处理</a></> : null}</> : null}</small></td>
         <td>{age(row.lastSampleAt, view.now)}</td>
         <td><div className="vl-actions">
           {row.enabled ? <button type="button" className="button secondary" disabled={write.busy !== null} onClick={() => disable(row)}>停用</button> : null}
@@ -246,7 +246,7 @@ function ModeCell({ row, busy, unlinked, onChangeMode }: RowProps) {
     ? [{ id: 'off', label: '关' }, { id: 'normal', label: '仅采集' }]
     : [{ id: 'off', label: '关' }, { id: 'adaptive', label: '自适应' }, { id: 'normal', label: '普通' }];
   const note = row.position
-    ? <small>{row.position.state && row.position.state !== 'open' ? LIVE_STATE_LABELS[row.position.state] : '持仓'} {directionShort(row.position.direction, row.a.venue)}{row.position.clipCount && row.position.clipCount > 1 ? ` · ${row.position.clipCount} 片` : ''} · {positionPnl(row.position) ?? '—'}</small>
+    ? <small>{row.position.state && row.position.state !== 'open' ? LIVE_STATE_LABELS[row.position.state] : '持仓'} {directionShort(row.position.direction, row.a.venue)} · {positionPnl(row.position) ?? '—'}</small>
     : unlinked ? <small className="vl-warn">尚未纳入实盘 <button type="button" className="vl-inline-link" disabled={busy} onClick={() => onChangeMode(row, mode)}>纳入</button></small>
       : row.arb && row.arbReady === false ? <small className="vl-warn">自适应未就绪</small>
         : row.enabled && row.autoPending ? <small className="vl-warn">样本不足</small>

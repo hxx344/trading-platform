@@ -3423,3 +3423,30 @@ v0.237.0 精简页面时去掉了第 14 节的「账户资产」页签（后端�
 - 后端与前端定向测试（基于 `1a7ced7f`）：`node --test --test-reporter=dot test/dex-arb-adaptive.test.ts test/dex-l2-arb.test.ts`、`node --test --test-reporter=dot test/dex-l2-net-flip.test.ts`、`node --test --test-reporter=dot test/dex-live.test.ts test/dex-live-net-close.test.ts test/dex-margin-guardian.test.ts test/dex-spread-hotpath.test.ts test/varlighter.test.ts test/dex-hyperliquid.test.ts test/dex-maker-paper.test.ts`、`node --test --test-reporter=dot web/test/varlighter-arb-form.test.mjs web/test/varlighter-arb-viz.test.mjs` 全部通过。
 - 双视口无头浏览器验收（`pnpm build:web` 后基于 `1a7ced7f`）：`node --test --test-reporter=dot web/browser/varlighter-arb-loading.test.mjs`（`1280×800` 与 `390×844`）通过，验证 `4–10 bps` 预设与 `5 秒波幅熔断倍数 = 3` 控件、`基准 = max(...) + 遥测惩罚` 公式条、`含超额滑点 +6.4` 与 `惩罚期禁用（仅纯减仓）` 拆解正常渲染，0 控制台 error、0 CSP 违规、0 失败 `/api/varlighter/*` 请求、0 横向溢出、0 内联 `style=`。
 - 独立审查记录：[docs/reviews/2026-12-10-dexspread-l2-flight-vol-fix.md](reviews/2026-12-10-dexspread-l2-flight-vol-fix.md)（首轮 `inherit` 审查发现 1 条 P1 / 2 条 P2 / 1 条 P3；修复提交 `1a7ced7f` 经二轮 `flash` 增量复审全部归零通过）。
+
+## 80. 实盘关闭后交易所手动平仓自动结束记录、持仓表只列两腿合计（R3，回滚版本 `v0.257.0`）
+
+### 80.1 现象与根因
+
+- 关掉实盘总开关后在交易所手动平掉两腿，`#/varlighter/ready`「实盘持仓」里的记录一直留着：定时对账（`live.ts` `reconcile()`）只会在连续两次对不上时「停止」，从不结束记录，只能人工逐笔处理。
+- 持仓表在 `l2_band` 多切片时显示「N 片」徽标、可展开逐片明细，确认弹窗和指标卡也按切片计数；用户只关心两条腿各自的合计持仓。
+
+### 80.2 行为变化
+
+- **外部平仓自动结束**：总开关关闭、没有动作在途、账户读数在动作结束后且不超过 3 分钟时，若某笔持仓两条腿上「本执行器应有的量」都不为零、而账户上扣掉同账户其他引擎的预期量（`otherExpectedEntropy`，目前引擎没有注入、恒为 0，靠同标的互斥兜底）后都已为零，两腿原账户指纹与当前凭据一致（`bindingProblem` 为空，否则可能是换了账户），并且连续两轮对账指向同一组持仓、第二轮每个场所都换了一份更新的账户读数（同一份快照不算两轮，中间任何一轮早退都重新计），就按 `closeReason: 'external'`（页面显示「交易所手动平仓」）调 `finish()` 结束，不发任何单、不停止。未平部分按对账时两腿一档中间价估出场并标为估算（`estimated`），不含手动平仓手续费；任一腿报价缺失、超过 `openQuoteMaxAgeMs`（关闭时按 15 秒）或买卖价异常时两腿都不估，只计已记录的成交。结束时刻记为对账确认时刻，估算盈亏计入当天（UTC）已实现净额，可能影响重新打开实盘后的当日亏损上限。保存失败走既有「等待保存结算」重试，重试期间该组不算对不上。
+- **仍按对不上停止的情况**：总开关开着（账户须专用，L205）；只平了一条腿或只平了一部分；凭据已换成别的账户或持仓缺原账户指纹；同一条腿上还有不能结束的持仓（开仓中、平仓中、协调锁定、载体单）。
+- 已因对不上进入的「停止」不自动解除，打开实盘前照旧「核对后恢复」。
+- **持仓表**：同标的同向的多笔只显示一行两腿合计数量与加权均价，去掉「N 片」徽标、展开按钮与逐片明细；需要人工处理的那一笔仍单独一行，保留「已人工处理」入口。按钮与确认弹窗改为「平仓 / 平可平部分」并只报两腿合计；指标卡副文不再列切片数；总览的配对行与失联列表去掉「· N 片」。后端合并平仓（第 76 节 `live-close` 的 `{ symbol, direction, ids }`）不变。
+
+### 80.3 影响面、失败与回滚
+
+- 后端：`src/varlighter/live.ts`（`reconcile()`、新增 `closeExternally()`）。前端：`web/src/varlighter/VarLighterLive.tsx`、`varlighter-form.ts`（`REASON_LABELS.external`、合并行脚注、指标卡）、`VarLighterPage.tsx`、`varlighter.css`（删去不再用的展开样式）。零表结构改动。
+- 失败表现：误判的代价是结束一条交易所上其实还有仓的记录（仓位没人管），比误停止严重，所以判据比停止更严：两腿账户都为零、原账户指纹一致、两份不同的新鲜读数、不在动作中。账户读不到时不判。
+- 本次不做（登记）：合并行不汇总其余各笔的备注与在途订单编号（如「等待保存结算」），这类情况靠告警提示。
+- 回滚到 `v0.257.0`：已按 `external` 结束的记录旧版本照常显示（原因原样显示英文键），无迁移。
+
+### 80.4 验证
+
+- `pnpm check`、`pnpm build:web` 通过。
+- 定向测试：`test/dex-live.test.ts` 新增「实盘关闭后在交易所手动平掉两腿…」（两轮确认后结束、不停止不发单、估算出场；只平一条腿照常停止；总开关开着照常停止）与「外部平仓判定的失败场景…」（换了账户不结束；同一份快照不确认；结算写库失败时等待重试、不停止不重复估价、恢复后续做），与 `test/dex-live-net-close.test.ts`、`test/dex-l2-net-flip.test.ts`、`web/test/varlighter-form.test.mjs`、`web/test/dex-trade-requests.test.mjs` 一并在本机通过。
+- 内置浏览器（`scripts/dev-varlighter.ts --with-positions`）：XYZ↔Entropy NVDA 三笔合成一行「4 @ 181.975 / 4 @ 182.275」，无「片」字样；AAPL 卡住的一笔单独一行带「已人工处理」；平仓弹窗只报两腿合计；无横向溢出。

@@ -68,7 +68,7 @@ export const directionLabel = (direction: Direction, a: VenueId | null, b: Venue
 /** 表格里的简写：B 腿总是反向，只写 A 一侧。 */
 export const directionShort = (direction: Direction, a: VenueId | null): string => `${direction === 'a_rich' ? '卖' : '买'} ${a ? venueShort(a) : 'A'}`;
 export const REASON_LABELS: Record<string, string> = {
-  revert: '回归平仓', stop: '止损', timeout: '超时平仓', manual: '手动平仓', rolling_unwind: '反向滚动减仓', margin_guardian: '保证金减仓', signal: '策略平仓', not_filled: '未开成', single_leg: '单腿', dismissed: '已人工处理',
+  revert: '回归平仓', stop: '止损', timeout: '超时平仓', manual: '手动平仓', rolling_unwind: '反向滚动减仓', margin_guardian: '保证金减仓', signal: '策略平仓', not_filled: '未开成', single_leg: '单腿', dismissed: '已人工处理', external: '交易所手动平仓',
   // v0.112.0 以前的实盘持仓跟随的模拟持仓不在了时的平仓原因，只出现在旧记录里。
   paper_gone: '模拟持仓不在了',
 };
@@ -691,7 +691,7 @@ export interface LivePositionMetricSummary {
   sliceCount: number;
   carrierCount: number;
 }
-/** 顶部「实盘持仓」指标卡：剔除 l2NetExec 载体单，多切片时按去重标的数对照 maxOpen 上限并在副文注明总切片数。 */
+/** 顶部「实盘持仓」指标卡：剔除 l2NetExec 载体单，多切片时按去重标的数对照 maxOpen 上限（只看标的，不列切片数）。 */
 export function summarizeLivePositionMetric(
   positions: readonly Pick<LivePosition, 'symbol' | 'l2NetExec'>[],
   maxOpen: number,
@@ -703,7 +703,7 @@ export function summarizeLivePositionMetric(
   const sliceCount = nonCarrier.length;
   const carrierNote = carrierCount > 0 ? `${carrierCount} 笔协调执行中` : '';
   if (sliceCount > pairCount) {
-    const foot = [`共 ${sliceCount} 笔切片`, carrierNote, `单笔 ≤ ${perTradeUsdText}`].filter(Boolean).join(' · ');
+    const foot = [carrierNote, `单笔 ≤ ${perTradeUsdText}`].filter(Boolean).join(' · ');
     return { value: `${pairCount} / ${maxOpen} 标的`, foot, pairCount, sliceCount, carrierCount };
   }
   const foot = [carrierNote, `单笔 ≤ ${perTradeUsdText}`].filter(Boolean).join(' · ');
@@ -851,7 +851,7 @@ function mergeGroupMarkCells(
         stopFoot: '无止损',
         stopWarn: false,
         hold: `${minutes} 分钟`,
-        holdFoot: `跨 ${slices.length} 片 · 无超时限制`,
+        holdFoot: '无超时限制',
       },
     };
   }
@@ -874,7 +874,7 @@ function mergeGroupMarkCells(
         stopFoot: '',
         stopWarn: false,
         hold: duration(heldMs),
-        holdFoot: `跨 ${slices.length} 片`,
+        holdFoot: '',
       },
     };
   }
@@ -886,7 +886,7 @@ function mergeGroupMarkCells(
   const exitFoot = !finite(exitMark.deviation)
     ? (openSlices.length ? '缺样本或基线' : '不在持有中，不估值')
     : exitMark.deviation! <= exitMark.exitBps ? '已到出场线' : `还差 ${plain(exitMark.deviation! - exitMark.exitBps)}`;
-  const exitTitle = `按最接近出场线切片展示 · 开仓基线 ${bps(exitMark.entryBaseline)} · 现在基线 ${bps(exitMark.baseline)} 基点`;
+  const exitTitle = `按最接近出场线的一笔展示 · 开仓基线 ${bps(exitMark.entryBaseline)} · 现在基线 ${bps(exitMark.baseline)} 基点`;
 
   // 距止损：取组内最小安全余量（最坏风险，不被平均掩盖）
   let tightestRoom: { room: number; stopBps: number } | null = null;
@@ -915,7 +915,7 @@ function mergeGroupMarkCells(
       stopFoot: tightestRoom ? `最紧止损线 ${bps(-tightestRoom.stopBps)}` : `止损线 ${bps(-nonDual[0]!.mark.stopBps)}`,
       stopWarn,
       hold: `${minutes} / ${minMaxHold} 分钟`,
-      holdFoot: minutes >= minMaxHold ? `跨 ${slices.length} 片 · 已到最长持有` : `跨 ${slices.length} 片 · 还剩 ${minMaxHold - minutes} 分钟`,
+      holdFoot: minutes >= minMaxHold ? '已到最长持有' : `还剩 ${minMaxHold - minutes} 分钟`,
     },
   };
 }

@@ -243,10 +243,6 @@ a.vl-symbol:hover{color:var(--accent)}
 .vl-table tbody tr:hover td.vl-stick{background:var(--surface-3)}
 .vl-table small.vl-live-note{max-width:220px;white-space:normal;overflow-wrap:anywhere}
 .vl-table small.vl-live-note.vl-warn{color:var(--warning)}
-.vl-pos-group-head{display:flex;align-items:flex-start;gap:6px;min-width:0}
-.vl-pos-group-title{display:flex;flex-direction:column;min-width:0}
-.vl-pos-toggle{display:inline-flex;align-items:center;justify-content:center;width:22px;height:22px;padding:0;margin-top:1px;border:1px solid var(--surface-4);border-radius:4px;background:var(--surface-1);color:var(--text-secondary);cursor:pointer;flex:none}
-.vl-pos-toggle:hover{background:var(--surface-3);color:var(--text-primary)}
 .vl-pos-badges{display:flex;flex-wrap:wrap;align-items:center;gap:4px}
 .vl-table tbody tr.vl-pos-group td{font-weight:500}
 .vl-table tbody tr.vl-pos-group.vl-pos-has-stuck td:first-child{box-shadow:inset 3px 0 0 var(--error)}

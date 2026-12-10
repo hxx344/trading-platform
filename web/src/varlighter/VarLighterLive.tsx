@@ -1,7 +1,7 @@
 // 实盘（docs/dexspread.md 第 13 节）：按场所录入下单凭据、实盘总开关与配对、限额、实盘持仓与成交。
 // 凭据只往服务器写、不回读：页面只知道每个场所「已录入」与否，输入框提交后立即清空。
 import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
-import { ChevronDown, ChevronRight, Download, KeyRound, LoaderCircle, Play, RefreshCw, Save, Trash2, X } from 'lucide-react';
+import { Download, KeyRound, LoaderCircle, Play, RefreshCw, Save, Trash2, X } from 'lucide-react';
 import { ApiError, api } from '../api.ts';
 import { dexCommand } from './dex-trade-requests.ts';
 import { Callout, StatePanel, TableEmpty } from '../StateViews.tsx';
@@ -384,12 +384,8 @@ function PositionsPanel({ view, onChanged }: { view: LiveView; onChanged: () => 
   marksRef.current = view.marks;
   const nowRef = useRef(view.now);
   nowRef.current = view.now;
-  const [expandedKeys, setExpandedKeys] = useState<Record<string, boolean>>({});
   const write = useGuardedWrite();
   const rows = useMemo(() => groupLivePositions(view.positions, view.marks, view.now), [view.positions, view.marks, view.now]);
-  const toggleGroup = (key: string, defaultExpanded: boolean) => {
-    setExpandedKeys(prev => ({ ...prev, [key]: !(prev[key] ?? defaultExpanded) }));
-  };
   const close = (position: LivePosition) => write.confirmAndRun({
     key: `close:${position.id}`,
     canRun: () => canManualClosePosition(position),
@@ -403,34 +399,34 @@ function PositionsPanel({ view, onChanged }: { view: LiveView; onChanged: () => 
     const label = pairLabel(group.symbol);
     const dirText = directionLabel(group.direction, label.a, label.b);
     const partialNote = confirmedIds.length < group.slices.length
-      ? `（组内共 ${group.slices.length} 片，本次仅平可平的 ${confirmedIds.length} 片）`
+      ? '（其中有在处理中或待人工处理的部分，本次只平可平的部分）'
       : '';
     const pnlText = group.estNetUsd !== null ? `，估算净浮盈 ${signedUsd(group.estNetUsd)}` : '';
     return write.confirmAndRun({
       key: `close-net:${group.key}`,
       canRun: () => confirmedIds.length > 0 && !group.closeBlockedByCarrierOrPending,
       confirm: {
-        message: `一键平掉 ${label.symbol}（${label.short} · ${dirText}）的净仓位共 ${confirmedIds.length} 片${partialNote}？A 腿合计 ${price(group.closeableQtyA)} ${view.venueNames[group.aLeg.venue]}，B 腿合计 ${price(group.closeableQtyB)} ${view.venueNames[group.bLeg.venue]}${pnlText}。优先发 1 笔并发只减仓汇总单，未成尾量自动宽滑点平净。`,
-        title: '一键平净仓',
-        confirmLabel: confirmedIds.length < group.slices.length ? `确认平可平（${confirmedIds.length}/${group.slices.length}）` : `确认平净仓（${confirmedIds.length} 片）`,
+        message: `在两个交易所平掉 ${label.symbol}（${label.short} · ${dirText}）的实盘持仓${partialNote}？A 腿合计 ${price(group.closeableQtyA)} ${view.venueNames[group.aLeg.venue]}，B 腿合计 ${price(group.closeableQtyB)} ${view.venueNames[group.bLeg.venue]}${pnlText}。优先发 1 笔并发只减仓汇总单，未成尾量自动宽滑点平净。`,
+        title: '平掉实盘持仓',
+        confirmLabel: confirmedIds.length < group.slices.length ? '确认平可平部分' : '确认平仓',
         tone: 'danger',
       },
       afterConfirm: () => {
         const latest = groupLivePositions(positionsRef.current, marksRef.current, nowRef.current)
           .find((item): item is LivePositionGroup => item.kind === 'group' && item.key === group.key);
         if (!latest || latest.closeBlockedByCarrierOrPending) {
-          void write.dialog.alert('确认期间该标的持仓已变化或已有协调/在途订单执行，已取消本次平净仓，请核对后再试', { title: '持仓已变更', tone: 'warning' });
+          void write.dialog.alert('确认期间该标的持仓已变化或已有协调/在途订单执行，已取消本次平仓，请核对后再试', { title: '持仓已变更', tone: 'warning' });
           return false;
         }
         const latestIds = [...latest.closeableIds].sort();
         if (latestIds.length !== confirmedIds.length || latestIds.some((id, idx) => id !== confirmedIds[idx])) {
-          void write.dialog.alert('确认期间该标的可平切片集合已变化，已取消本次平净仓，请核对后再试', { title: '持仓已变更', tone: 'warning' });
+          void write.dialog.alert('确认期间该标的持仓已变化，已取消本次平仓，请核对后再试', { title: '持仓已变更', tone: 'warning' });
           return false;
         }
         return true;
       },
       send: () => dexCommand('live-close', netCloseBody(group.symbol, group.direction, confirmedIds)),
-      done: () => { void onChanged(); return `已发出 ${label.symbol} 一键平净仓（${confirmedIds.length} 片），进展见下方`; },
+      done: () => { void onChanged(); return `已开始平掉 ${label.symbol}，结果见下方`; },
     });
   };
   const dismiss = (position: LivePosition) => write.confirmAndRun({
@@ -443,8 +439,8 @@ function PositionsPanel({ view, onChanged }: { view: LiveView; onChanged: () => 
   });
   const carrierBadgeText = (position: LivePosition): string => {
     if (position.l2NetExec?.mode === 'cross_zero_flip') return '一枪跨零翻仓中';
-    if (position.l2NetExec?.closeReason === 'manual') return '一键平净仓中';
-    return '跨片平仓中';
+    if (position.l2NetExec?.closeReason === 'manual') return '手动平仓中';
+    return '协调平仓中';
   };
   const renderPositionRow = (
     position: LivePosition,
@@ -455,7 +451,7 @@ function PositionsPanel({ view, onChanged }: { view: LiveView; onChanged: () => 
     const isSlice = options?.sliceIndex !== undefined;
     return <tr key={position.id} className={options?.rowClass}>
       <td>
-        {isSlice ? <div className="vl-pos-slice-id"><span>片 {options.sliceIndex! + 1}</span><small>{stampText(position.openedAt)}</small></div>
+        {isSlice ? <div className="vl-pos-slice-id"><span>待人工处理的一笔</span><small>{stampText(position.openedAt)}</small></div>
           : <><span className="vl-symbol">{label.symbol}</span><small>{label.short} · {directionLabel(position.direction, label.a, label.b)}</small></>}
       </td>
       <td><Badge tone={STATE_TONE[position.state]}>{STATE_TEXT[position.state]}</Badge>
@@ -478,7 +474,7 @@ function PositionsPanel({ view, onChanged }: { view: LiveView; onChanged: () => 
     </tr>;
   };
   return <section className="panel" aria-label="实盘持仓">
-    <div className="panel-heading"><h2>实盘持仓</h2><span className="muted">同标的同向多片合并展示净仓位，点击行首展开每片明细；浮盈、价差与平仓线单位为基点</span></div>
+    <div className="panel-heading"><h2>实盘持仓</h2><span className="muted">每个标的只列两腿合计持仓与加权均价；浮盈、价差与平仓线单位为基点</span></div>
     {write.message ? <div className="vl-actions vl-pause"><Callout tone={write.message.tone}>{write.message.text}</Callout></div> : null}
     {rows.length ? <div className="vl-table"><table>
       <thead><tr><th>标的 · 方向</th><th>状态</th>
@@ -495,42 +491,22 @@ function PositionsPanel({ view, onChanged }: { view: LiveView; onChanged: () => 
           return renderPositionRow(item.slices[0]!, item.cells);
         }
         const label = pairLabel(item.symbol);
-        const expanded = expandedKeys[item.key] ?? item.hasStuck;
-        const visibleSlices = expanded
-          ? item.slices.map((slice, index) => ({ slice, index }))
-          : item.slices.map((slice, index) => ({ slice, index })).filter(({ slice }) => slice.state === 'stuck');
-        const closeLabel = item.closeableIds.length < item.slices.length
-          ? `平可平 (${item.closeableIds.length}/${item.slices.length})`
-          : '平净仓';
+        // 只列两腿合计；需要人工处理的那一笔另起一行，保留「已人工处理」入口。
+        const visibleSlices = item.slices.map((slice, index) => ({ slice, index })).filter(({ slice }) => slice.state === 'stuck');
+        const closeLabel = item.closeableIds.length < item.slices.length ? '平可平部分' : '平仓';
         return <Fragment key={item.key}>
           <tr className={`vl-pos-group${item.hasStuck ? ' vl-pos-has-stuck' : ''}`}>
-            <td>
-              <div className="vl-pos-group-head">
-                <button
-                  type="button"
-                  className="vl-pos-toggle"
-                  aria-expanded={expanded}
-                  aria-label={`${expanded ? '收起' : '展开'} ${label.symbol} ${item.slices.length} 笔切片明细`}
-                  onClick={() => toggleGroup(item.key, item.hasStuck)}
-                >
-                  {expanded ? <ChevronDown size={14} aria-hidden="true" /> : <ChevronRight size={14} aria-hidden="true" />}
-                </button>
-                <div className="vl-pos-group-title">
-                  <span><span className="vl-symbol">{label.symbol}</span> <Badge tone="info">{item.slices.length} 片</Badge></span>
-                  <small>{label.short} · {directionLabel(item.direction, label.a, label.b)}</small>
-                </div>
-              </div>
-            </td>
+            <td><span className="vl-symbol">{label.symbol}</span><small>{label.short} · {directionLabel(item.direction, label.a, label.b)}</small></td>
             <td>
               <div className="vl-pos-badges">
-                {item.stateCounts.map(({ state, count }) => (
-                  <Badge key={state} tone={STATE_TONE[state]}>{STATE_TEXT[state]}{count > 1 || item.stateCounts.length > 1 ? ` ×${count}` : ''}</Badge>
+                {item.stateCounts.map(({ state }) => (
+                  <Badge key={state} tone={STATE_TONE[state]}>{STATE_TEXT[state]}</Badge>
                 ))}
-                {item.lockedCount > 0 ? <Badge tone="warn">协调锁定 ×{item.lockedCount}</Badge> : null}
+                {item.lockedCount > 0 ? <Badge tone="warn">协调锁定中</Badge> : null}
                 {item.hasParallel ? <Badge tone="info">并发 IOC</Badge> : null}
                 {item.hasArb ? <Badge>自适应</Badge> : null}
               </div>
-              {item.hasStuck ? <small className="vl-live-note vl-warn">含需人工处理切片，已在下方直接展开</small> : null}
+              {item.hasStuck ? <small className="vl-live-note vl-warn">有需要人工处理的部分，见下一行</small> : null}
             </td>
             <td className={`num${item.cells.pnlTone ? ` vl-${item.cells.pnlTone}` : ''}`}>{item.cells.pnl}{item.cells.pnlFoot ? <small>{item.cells.pnlFoot}</small> : null}</td>
             <td className="num">{item.cells.entry}{item.cells.entryFoot ? <small>{item.cells.entryFoot}</small> : null}</td>

@@ -240,7 +240,7 @@ export function recordWickOpenSnapshot(
 
 export type QuoterVenueApi = Pick<
   CatchVenueAdapter,
-  'venue' | 'orderPrefix' | 'maxBatchOrders' | 'placeLimit' | 'cancelOrder' | 'queryOrder' | 'depth'
+  'venue' | 'orderPrefix' | 'maxBatchOrders' | 'supportsInPlaceModify' | 'placeLimit' | 'cancelOrder' | 'queryOrder' | 'depth'
   | 'modifyLimit' | 'placeBatchLimit' | 'modifyBatchLimit' | 'cancelAllOpenOrders'
 >;
 
@@ -807,16 +807,21 @@ export class WickQuoter {
       eligibleSet.add(entry.symbol);
     }
 
+    const pendingCancelSlotKeys = new Set<string>();
+    for (const t of urgentCancels) pendingCancelSlotKeys.add(t.slot.key);
+
     let unmanagedOccupiedMarginUsd = marginBudget?.extraOccupiedMarginUsd ?? 0;
     let totalLiveOccupiedMarginUsd = marginBudget?.extraOccupiedMarginUsd ?? 0;
-    let usedNotionalUsd = 0;
-    let usedActiveSymbols = 0;
+    let unmanagedNotionalUsd = 0;
+    let unmanagedActiveSymbols = 0;
 
     for (const [symbol, tuple] of this.slotsBySymbol.entries()) {
-      const symNotional = Math.max(this.slotOccupiedNotionalUsd(tuple[0]), this.slotOccupiedNotionalUsd(tuple[1]));
-      if (symNotional > 0) {
-        usedNotionalUsd += this.slotOccupiedNotionalUsd(tuple[0]) + this.slotOccupiedNotionalUsd(tuple[1]);
-        usedActiveSymbols++;
+      const buyNotional = tuple[0] && !pendingCancelSlotKeys.has(tuple[0].key) ? this.slotOccupiedNotionalUsd(tuple[0]) : 0;
+      const sellNotional = tuple[1] && !pendingCancelSlotKeys.has(tuple[1].key) ? this.slotOccupiedNotionalUsd(tuple[1]) : 0;
+      const symNotional = buyNotional + sellNotional;
+      if (!eligibleSet.has(symbol) && symNotional > 0) {
+        unmanagedNotionalUsd += symNotional;
+        unmanagedActiveSymbols++;
       }
       if (marginBudget) {
         const occupied = this.symbolOccupiedMarginUsd(symbol, marginBudget.effectiveLeverageOf, marginBudget.quoteMarginFactor);
@@ -825,19 +830,22 @@ export class WickQuoter {
       }
     }
 
+    let usedNotionalUsd = unmanagedNotionalUsd;
+    let usedActiveSymbols = unmanagedActiveSymbols;
     let usedEnterMarginUsd = unmanagedOccupiedMarginUsd;
     let usedRetainMarginUsd = unmanagedOccupiedMarginUsd;
     let pendingNewMarginDeltaUsd = 0;
     let enterExhausted = marginBudget ? !marginBudget.allowNewPlaces : false;
     let retainExhausted = false;
+    let retainNotionalExhausted = false;
     let trimmedAny = false;
     const trimmedSlotsThisSweep: QuoteSlot[] = [];
 
     const maxNotionalUsd = marginBudget?.globalRemainingNotionalUsd !== undefined
-      ? Math.min(venueCfg.maxTotalNotionalUsd, usedNotionalUsd + Math.max(0, marginBudget.globalRemainingNotionalUsd))
+      ? Math.min(venueCfg.maxTotalNotionalUsd, Math.max(0, marginBudget.globalRemainingNotionalUsd))
       : venueCfg.maxTotalNotionalUsd;
     const maxSymbolsCap = marginBudget?.globalRemainingActiveSymbols !== undefined
-      ? Math.min(venueCfg.maxActiveSymbols, usedActiveSymbols + Math.max(0, marginBudget.globalRemainingActiveSymbols))
+      ? Math.min(venueCfg.maxActiveSymbols, Math.max(0, marginBudget.globalRemainingActiveSymbols))
       : venueCfg.maxActiveSymbols;
 
     for (const { entry, binTick, profile, levelUsd, venueWidePauseNew } of eligibleEntries) {
@@ -859,6 +867,12 @@ export class WickQuoter {
         buySlot.order || buySlot.inFlight || buySlot.awaitingCancelTerminal
         || sellSlot.order || sellSlot.inFlight || sellSlot.awaitingCancelTerminal,
       );
+      const existingBuyNotional = this.slotOccupiedNotionalUsd(buySlot);
+      const existingSellNotional = this.slotOccupiedNotionalUsd(sellSlot);
+      const existingSymNotional = existingBuyNotional + existingSellNotional;
+      const cool = this.momentumCool.get(entry.symbol);
+      const plannedSides = (cool && cool.buyUntil > at ? 0 : 1) + (cool && cool.sellUntil > at ? 0 : 1);
+      const neededEntryNotional = levelUsd * plannedSides;
 
       let allowPlaceForSymbol = true;
       let existingMargin = 0;
@@ -868,16 +882,47 @@ export class WickQuoter {
         continue;
       }
 
-      if (!hasExisting && (usedActiveSymbols >= maxSymbolsCap || usedNotionalUsd + levelUsd > maxNotionalUsd + 1e-6)) {
+      const queueTrim = (reason: string): void => {
+        for (const slot of [buySlot, sellSlot]) {
+          if ((slot.order || slot.inFlight) && !slot.awaitingCancelTerminal) {
+            if (slot.inFlight) slot.pendingCancel = true;
+            else urgentCancels.push({ slot, urgent: true, reason });
+            if (mode === 'live') {
+              this.pendingTrimSlotKeys.add(slot.key);
+              trimmedSlotsThisSweep.push(slot);
+            }
+            trimmedAny = true;
+          }
+        }
+        this.lastBudgetStates.set(entry.symbol, 'budget_trimmed');
+      };
+
+      if (!hasExisting && (
+        retainNotionalExhausted
+        || usedActiveSymbols >= maxSymbolsCap
+        || (plannedSides > 0 && usedNotionalUsd + neededEntryNotional > maxNotionalUsd + 1e-6)
+      )) {
         this.lastBudgetStates.set(entry.symbol, 'budget_skipped');
         continue;
+      }
+
+      if (hasExisting) {
+        const retainNotionalOk = !retainNotionalExhausted
+          && usedActiveSymbols + 1 <= maxSymbolsCap
+          && usedNotionalUsd + existingSymNotional <= maxNotionalUsd + 1e-6;
+        if (!retainNotionalOk) {
+          retainNotionalExhausted = true;
+          enterExhausted = true;
+          queueTrim('notional_cap_trim');
+          continue;
+        }
       }
 
       if (marginBudget) {
         symEffLev = marginBudget.effectiveLeverageOf(entry.symbol);
         existingMargin = computeSymbolQuoteMarginUsd(
-          this.slotOccupiedNotionalUsd(buySlot),
-          this.slotOccupiedNotionalUsd(sellSlot),
+          existingBuyNotional,
+          existingSellNotional,
           symEffLev,
           marginBudget.quoteMarginFactor,
         );
@@ -906,18 +951,7 @@ export class WickQuoter {
           } else {
             retainExhausted = true;
             enterExhausted = true;
-            for (const slot of [buySlot, sellSlot]) {
-              if ((slot.order || slot.inFlight) && !slot.awaitingCancelTerminal) {
-                if (slot.inFlight) slot.pendingCancel = true;
-                else urgentCancels.push({ slot, urgent: true, reason: 'margin_budget_trim' });
-                if (mode === 'live') {
-                  this.pendingTrimSlotKeys.add(slot.key);
-                  trimmedSlotsThisSweep.push(slot);
-                }
-                trimmedAny = true;
-              }
-            }
-            this.lastBudgetStates.set(entry.symbol, 'budget_trimmed');
+            queueTrim('margin_budget_trim');
             continue;
           }
         } else {
@@ -939,13 +973,16 @@ export class WickQuoter {
       } else {
         this.lastBudgetStates.set(entry.symbol, 'quoting');
       }
+      if (hasExisting) {
+        usedActiveSymbols += 1;
+        usedNotionalUsd += existingSymNotional;
+      }
       if (venueWidePauseNew) allowPlaceForSymbol = false;
 
       const anchor = this.anchorPriceFor(entry.symbol, binTick, entry.rules.catchTickSize);
-      const cool = this.momentumCool.get(entry.symbol);
       const targetBps = btcCrash ? profile.bps + config.btcCrashExtraBps : profile.bps;
-      let plannedBuyNotional = this.slotOccupiedNotionalUsd(buySlot);
-      let plannedSellNotional = this.slotOccupiedNotionalUsd(sellSlot);
+      let plannedBuyNotional = existingBuyNotional;
+      let plannedSellNotional = existingSellNotional;
       let symbolPlacedNew = false;
 
       for (const side of ['buy', 'sell'] as const) {
@@ -1469,9 +1506,7 @@ export class WickQuoter {
   activeOrderNotionalUsd(): number {
     let total = 0;
     for (const s of this.slots.values()) {
-      if (!s.order) continue;
-      const v = Number(s.order.price) * Number(s.order.qty);
-      if (Number.isFinite(v)) total += v;
+      total += this.slotOccupiedNotionalUsd(s);
     }
     return total;
   }
@@ -1556,7 +1591,7 @@ export class WickQuoter {
     maxSymbolSideUsd: number,
     rules: UniverseSymbolEntry['rules'],
   ): boolean {
-    if (!this.adapter.modifyLimit) return false;
+    if (this.adapter.supportsInPlaceModify !== true || !this.adapter.modifyLimit) return false;
     if (order.mode !== 'live' || order.status !== 'new' || !isZero(order.filledQty)) return false;
     if (cmp(desiredPrice, order.price) === 0) return false;
     const newNotionalStr = mul(order.qty, desiredPrice);
@@ -1824,6 +1859,11 @@ export class WickQuoter {
 
   private async executeModifyTasks(tasks: readonly PendingModifyTask[], signal: AbortSignal): Promise<void> {
     const startCancelEpoch = this.cancelAllEpoch;
+    if (this.adapter.supportsInPlaceModify !== true || (!this.adapter.modifyLimit && !this.adapter.modifyBatchLimit)) {
+      const urgentCancels = tasks.filter(t => t.urgent).map(t => ({ slot: t.slot, urgent: true, reason: 'too_close_no_modify' }));
+      if (urgentCancels.length > 0) await this.executeCancelTasks(urgentCancels, 'live', signal);
+      return;
+    }
     if (!this.adapter.modifyBatchLimit || tasks.length < 2) {
       await runBounded(tasks, QUOTER_CONCURRENCY, async task => {
         if (signal.aborted || this.cancelAllEpoch !== startCancelEpoch) return;
@@ -2039,7 +2079,7 @@ export class WickQuoter {
     if (slot.inFlight || slot.awaitingCancelTerminal || !slot.order || slot.order.clientOrderId !== task.order.clientOrderId) {
       return Promise.resolve();
     }
-    if (!this.adapter.modifyLimit) {
+    if (this.adapter.supportsInPlaceModify !== true || !this.adapter.modifyLimit) {
       return task.urgent
         ? this.cancelSlot(slot.key, 'live', signal, true, 'too_close_no_modify').then(() => undefined)
         : Promise.resolve();

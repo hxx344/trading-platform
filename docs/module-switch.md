@@ -23,7 +23,7 @@
 - **保证金平衡配对**（划转与 ADL）：已在 v0.244.0 随 ASTER 配对整体下线（[pair-removal.md](pair-removal.md)）；`config.json` 里留下的 `pairs` 接受并忽略，不是模块，不进开关。
 - **DEX 价差**（`varLighter`）：启停要安装或卸载独立的 systemd 服务并迁移 `varlighter.sqlite`，只有 `install.sh` 做得了（[dexspread.md](dexspread.md) 11 节）。
 - **MEV 套利**：在自己的页面启用、停止实盘和移除热钱包，命令行是 `--set-mev` / `--unset-mev`（[mev.md](mev.md)）。
-- **Aster 接针**：在自己的页面录入专用账户、启停策略和移除凭据（或由 `config.json` 托管，[aster-wick.md](aster-wick.md)）。
+- **CEX 接针**：在自己的页面录入专用账户、启停策略和移除凭据（或由 `config.json` 托管，[cex-wick.md](cex-wick.md)；原 `aster-wick` 已于 v0.259.0 下线并归档至 [archive/aster-wick.md](archive/aster-wick.md)）。
 - **资金费组合**：在自己的页面设置里开关，不需要重启。
 - **未配置的模块**：`config.json` 里没有对应的块，面板显示「未配置 / 先导入」，接入仍走「从工作台导入」（[module-import.md](module-import.md)）。开关不替用户生成配置或密钥。
 

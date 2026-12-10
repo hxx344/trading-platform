@@ -333,6 +333,9 @@ export async function verifyGateAccount(
       throw new GateAccountDenied('Gate 合约账户当前为双向持仓模式，请先在 Gate 切换为单向持仓后重新保存');
     }
     const isUnified = row.enable_credit === true || row.enable_tiered_mm === true;
+    if (isUnified) {
+      throw new GateAccountDenied('Gate 账户已开启统一账户信用/阶梯保证金，暂不支持；请关闭统一账户模式或使用经典 USDT 永续账户后重试');
+    }
     const availableBalance = parseDecimalFlexible(row.available ?? '0', '可用余额', 'any');
     const totalWalletBalance = parseDecimalFlexible(row.total ?? availableBalance, '钱包总额', 'any');
     const unrealised = parseDecimalFlexible(row.unrealised_pnl ?? '0', '未实现盈亏', 'any');

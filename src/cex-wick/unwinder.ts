@@ -47,7 +47,7 @@ const MAX_SHADOW_TRADE_CLOCK_SKEW_MS = 2_000;
 
 export type UnwinderVenueApi = Pick<
   CatchVenueAdapter,
-  'venue' | 'placeLimit' | 'placeMarket' | 'cancelOrder' | 'modifyLimit' | 'queryOrder' | 'limitRule' | 'depth'
+  'venue' | 'supportsInPlaceModify' | 'placeLimit' | 'placeMarket' | 'cancelOrder' | 'modifyLimit' | 'queryOrder' | 'limitRule' | 'depth'
 >;
 
 export interface UnwinderDeps {
@@ -247,22 +247,114 @@ export class WickUnwinder {
   }
 
   dismissAttention(positionId: string, note: string): WickPositionRecord {
-    const pos = this.store.getPosition(positionId);
-    if (!pos) throw new Error('仓位不存在');
-    if (pos.status !== 'attention') throw new Error('只有待人工核对（attention）状态的仓位可以归档');
+    if (this.inFlightPositions.has(positionId)) {
+      throw new ContractError(409, 'unwind_busy', '原仓位正在执行平仓或对冲检查，请稍候再试');
+    }
     const at = this.now();
     const safeNote = sanitizeErrorText(note, 100) || '已确认结清';
-    const closed: WickPositionRecord = {
-      ...pos,
-      status: 'closed',
-      closedAt: at,
-      updatedAt: at,
-      netPnlUsd: null,
-      attentionReason: `${pos.attentionReason ?? ''} | 人工核对归档：${safeNote}`.trim(),
-    };
-    this.store.upsertPosition(closed);
+    const closed = this.store.tx(() => {
+      const pos = this.store.getPosition(positionId);
+      if (!pos) throw new Error('仓位不存在');
+      if (pos.status !== 'attention') throw new Error('只有待人工核对（attention）状态的仓位可以归档');
+
+      for (const h of this.store.listHedgesForPosition(pos.id)) {
+        if (h.status === 'inflight' || h.status === 'unknown') {
+          this.store.updateHedge({
+            ...h,
+            status: isZero(h.filledQty) ? 'canceled' : 'filled',
+            ackAt: h.ackAt ?? at,
+            error: `人工核对归档终结：${safeNote}`,
+          });
+        }
+      }
+
+      for (const o of this.store.listOrdersForPosition(pos.id)) {
+        this.orderToPos.delete(o.clientOrderId);
+        this.untrackShadowMaker(venueSymbolKey(pos.venue, pos.symbol), o.clientOrderId);
+        if (!isTerminalOrderStatus(o.status) || o.closedAt === null) {
+          this.store.upsertOrder({
+            ...o,
+            status: isZero(o.filledQty) ? 'canceled' : 'filled',
+            updatedAt: at,
+            closedAt: o.closedAt ?? at,
+          });
+        }
+        const reportedNotional = o.avgPrice ? mul(o.filledQty, o.avgPrice) : null;
+        if (
+          cmp(o.filledQty, o.accountedQty) !== 0
+          || (reportedNotional !== null && (o.accountedNotional == null || cmp(reportedNotional, o.accountedNotional) !== 0))
+        ) {
+          this.store.settleOrderAccounting(
+            o.clientOrderId,
+            o.filledQty,
+            isZero(o.filledQty) ? '0' : reportedNotional,
+            o.accountedAt ?? o.reportAt ?? at,
+          );
+        }
+      }
+
+      const next: WickPositionRecord = {
+        ...pos,
+        status: 'closed',
+        closedAt: at,
+        updatedAt: at,
+        netPnlUsd: null,
+        attentionReason: `${pos.attentionReason ?? ''} | 人工核对归档：${safeNote}`.trim(),
+      };
+      this.store.upsertPosition(next);
+      return next;
+    });
     this.clearActivePosition(positionId);
     return closed;
+  }
+
+  /** Close remaining active shadow positions cleanly when shadow session stops. */
+  closeShadowPositionsOnStop(): number {
+    const openShadow = this.store.listActivePositions('shadow');
+    if (openShadow.length === 0) return 0;
+    const at = this.now();
+    this.store.tx(() => {
+      for (const pos of openShadow) {
+        for (const o of this.store.listOrdersForPosition(pos.id)) {
+          if (o.mode !== 'shadow') continue;
+          this.orderToPos.delete(o.clientOrderId);
+          this.untrackShadowMaker(venueSymbolKey(pos.venue, pos.symbol), o.clientOrderId);
+          if (!isTerminalOrderStatus(o.status) || o.closedAt === null) {
+            this.store.upsertOrder({
+              ...o,
+              status: isZero(o.filledQty) ? 'canceled' : 'filled',
+              updatedAt: at,
+              closedAt: o.closedAt ?? at,
+            });
+          }
+          const reportedNotional = o.avgPrice ? mul(o.filledQty, o.avgPrice) : null;
+          if (
+            cmp(o.filledQty, o.accountedQty) !== 0
+            || (reportedNotional !== null && (o.accountedNotional == null || cmp(reportedNotional, o.accountedNotional) !== 0))
+          ) {
+            this.store.settleOrderAccounting(
+              o.clientOrderId,
+              o.filledQty,
+              isZero(o.filledQty) ? '0' : reportedNotional,
+              o.accountedAt ?? o.reportAt ?? at,
+            );
+          }
+        }
+        const computedPnl = cmp(pos.catchClosedQty, '0') > 0 ? pnlForPosition(this.store, pos) : null;
+        const hasValidPnl = computedPnl !== null && computedPnl.netPnlUsd !== null;
+        const closed: WickPositionRecord = {
+          ...pos,
+          ...(hasValidPnl ? computedPnl : { realizedPnlUsd: null, feesUsd: null, netPnlUsd: null }),
+          status: 'closed',
+          closedAt: at,
+          updatedAt: at,
+          attentionReason: `${pos.attentionReason ? `${pos.attentionReason} | ` : ''}影子观测停止自动结束`.trim(),
+        };
+        this.store.upsertPosition(closed);
+        this.clearActivePosition(pos.id);
+      }
+    });
+    return openShadow.length;
   }
 
   /**
@@ -498,13 +590,23 @@ export class WickUnwinder {
           },
           modifyMeta?.authoritativePrice ? { authoritativePrice: true } : undefined,
         );
+    const priorFee = existing.feeUsd ?? null;
+    const feeChanged = !storedFill && priorFee !== (merged.feeUsd ?? null);
     let delta;
     try {
       this.store.upsertOrder({ ...merged, closedAt: isTerminalOrderStatus(merged.status) ? existing.closedAt : null });
       delta = this.store.tx(() => {
         this.store.upsertOrder(merged);
         const change = this.store.claimOrderFill(existing, merged.filledQty, merged.avgPrice, merged.reportAt ?? report.updateTime);
-        if (!change) return null;
+        if (!change) {
+          if (feeChanged) {
+            const cur = this.store.getPosition(positionId);
+            if (cur && cur.status === 'closed' && cur.netPnlUsd !== null) {
+              this.store.upsertPosition({ ...cur, ...pnlForPosition(this.store, cur), updatedAt: at });
+            }
+          }
+          return null;
+        }
         const cur = this.store.getPosition(positionId);
         if (!cur) throw new Error('平仓委托的关联仓位缺失');
         const total = accrueFill(cur.catchClosedQty, cur.catchCloseAvgPrice, cur.catchCloseNotional, change.qty, change.notional);
@@ -539,7 +641,7 @@ export class WickUnwinder {
     }
     const updated = this.store.getPosition(positionId);
     if (updated?.status === 'closed') {
-      if (delta && updated.netPnlUsd !== null) this.onPositionClosed?.(updated);
+      if ((delta || feeChanged) && updated.netPnlUsd !== null) this.onPositionClosed?.(updated);
       return delta?.qty ?? '0';
     }
     if (!delta && !isTerminalOrderStatus(merged.status)) return '0';
@@ -1416,7 +1518,8 @@ export class WickUnwinder {
     if (state.makerOrder) {
       if (cmp(state.makerOrder.price, desiredPrice) === 0 || at - state.lastRepriceAt < MAKER_REPRICE_MS) return;
       const maker = state.makerOrder;
-      const canModify = adapter.modifyLimit !== undefined
+      const canModify = adapter.supportsInPlaceModify === true
+        && adapter.modifyLimit !== undefined
         && maker.mode === 'live'
         && maker.status === 'new'
         && isZero(maker.filledQty)

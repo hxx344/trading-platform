@@ -464,13 +464,13 @@ ASTER 配对已在 v0.244.0 整体下线（[pair-removal.md](pair-removal.md)）
 
 > 原 `aster-wick` 模块已于 `v0.259.0` 整体下线并替换为基于 Gate + Bitget 的 `cex-wick`（见文末《待实测：CEX 接针》）；以下原待实测小节保留供历史回滚参照。
 
-只在替身 Aster/Binance 连接器、本地替身预览服务与自动化故障注入测试上验证过，尚未在真实服务器和真实资金账户上实测。部署后按以下清单逐项确认，结果回填本节与 [aster-wick.md](aster-wick.md) 第 8 节：
+只在替身 Aster/Binance 连接器、本地替身预览服务与自动化故障注入测试上验证过，尚未在真实服务器和真实资金账户上实测。部署后按以下清单逐项确认，结果回填本节与 [archive/aster-wick.md](archive/aster-wick.md) 第 8 节（历史归档）：
 
-- **同一主钱包名下的子账号（v0.186.2，[aster-wick.md](aster-wick.md) 第 10 节）**：在配对所在主钱包下新开第三个子账号并单独授权 API 钱包，页面「Aster 账户地址（user）」填该子账号地址，确认能通过冲突校验并完成初始化；核对该子账号与配对两个子账号保证金互不影响、单向持仓模式预检通过、用户流与 `wk-*` 挂单只落在该子账号，且配对的划转与 ADL 不把它当作自己的账户。
+- **同一主钱包名下的子账号（v0.186.2，[archive/aster-wick.md](archive/aster-wick.md) 第 10 节）**：在配对所在主钱包下新开第三个子账号并单独授权 API 钱包，页面「Aster 账户地址（user）」填该子账号地址，确认能通过冲突校验并完成初始化；核对该子账号与配对两个子账号保证金互不影响、单向持仓模式预检通过、用户流与 `wk-*` 挂单只落在该子账号，且配对的划转与 ADL 不把它当作自己的账户。
 - **影子观测阶段**：确认直连 Binance `wss://fstream.binance.com/stream` `@bookTicker` 热订阅/退订在 35 币规模下的到达延迟与 24h 重连连续性；确认 Aster `/fapi/v1/exchangeInfo`、`24hr`、`premiumIndex` 与 50 档深度扫描耗时及真实权重消耗（预期常规 200–250/分钟，不挤占划转/ADL 配额）。
 - **L205 隔离实测**：复用 `oil` 的 Binance 账户时，确认外部已有持仓、普通/条件委托、执行器 `locks` 及活跃原生跨所规则标的均准确进入「被自动隔离 / 剔除的标的」清单，且原生跨所预览/启动/确认在同一标的被 `aster-wick` 占用时稳定返回 409。
 - **小额实盘端到端**：先将每档金额调低至 50–100 美元、总名义上限 500 美元启动实盘，核对 Aster 单向持仓预检、`GTX` `-5022` 拒单频次、真实接针成交后 `ORDER_TRADE_UPDATE` 推送延时与 Binance 同步对冲（PM `/papi/v1/um` 或标准 `/fapi/v1`）往返 P50/P90 及滑点，以及方案 A Aster `GTX reduceOnly` 回归平仓与超时降级双边 IOC 的真实成交表现。
-- **实盘提速与原生改单（[aster-wick.md](aster-wick.md) 第 16 节）**：在小额实盘核实真实 Aster Futures v3 对 `PUT /fapi/v3/order`、`POST /fapi/v3/batchOrders`、`PUT /fapi/v3/batchOrders` 与 `DELETE /fapi/v3/allOpenOrders` 的回执与 `GTX` 穿盘错误码、WS `ORDER_TRADE_UPDATE` 改价推送行为，以及接针专用 `signer` 在 `maxConcurrentPerSigner = 4` 并发发包下是否触发网关 `-1022` 乱序拒单。
+- **实盘提速与原生改单（[archive/aster-wick.md](archive/aster-wick.md) 第 16 节）**：在小额实盘核实真实 Aster Futures v3 对 `PUT /fapi/v3/order`、`POST /fapi/v3/batchOrders`、`PUT /fapi/v3/batchOrders` 与 `DELETE /fapi/v3/allOpenOrders` 的回执与 `GTX` 穿盘错误码、WS `ORDER_TRADE_UPDATE` 改价推送行为，以及接针专用 `signer` 在 `maxConcurrentPerSigner = 4` 并发发包下是否触发网关 `-1022` 乱序拒单。
 
 ## 待实测：Apyx CoW Swap 实盘执行与 Binance STRCUSDT 自动对冲（apyx.md 第 6 节，v0.185.0）
 
@@ -521,15 +521,15 @@ ASTER 配对已在 v0.244.0 整体下线（[pair-removal.md](pair-removal.md)）
 - **只读 MCP 与 `oid` 脱敏**：在真实只读令牌下核对 `varlighter(view="order_bench")` 返回的 `far_alo_cancel` 记录包含挂撤统计与 `makerCalibration`，且 `probes[].oid` 均已匿名映射为 `acct-*`、与 `entropy-cost` 映射一致且无明文订单号泄露。
 - **预测挂单对冲腿边际失效即时撤单与挂单期漂移观察**：升级后观察预测挂单模拟盘 `varlighter(view="maker")` 的 `cancelReason`（对冲腿边际失效触发频次）、订单 `note` 中的「挂单期漂移 ±Y.YY bps」分布，以及已平仓胜率与毛盈亏较升级前（`28.7%` / `-$13.07`）的改善幅度。
 
-## 待实测：Aster 接针实盘提速与原生改单（[aster-wick.md](aster-wick.md) 第 16 节，v0.239.0）
+## 待实测（已归档）：Aster 接针实盘提速与原生改单（[archive/aster-wick.md](archive/aster-wick.md) 第 16 节，v0.239.0，已在 v0.259.0 下线）
 
-只在替身 Aster Futures v3 接口与单元测试上验证过，尚未连过真实 Aster 账户实盘下单。上线后先以小额单档实盘核对，结果回填本节与 [aster-wick.md](aster-wick.md) 第 16 节：
+只在替身 Aster Futures v3 接口与单元测试上验证过，尚未连过真实 Aster 账户实盘下单。上线后先以小额单档实盘核对，结果回填本节与 [archive/aster-wick.md](archive/aster-wick.md) 第 16 节：
 
 - **v3 原地改单与批量发改单真实回执**：核实 `PUT /fapi/v3/order`、`POST /fapi/v3/batchOrders`、`PUT /fapi/v3/batchOrders` 在 `GTX` 穿盘时的真实错误码（`-5022` vs 立即 `EXPIRED`）、改价成功后 WS `ORDER_TRADE_UPDATE` 是否带最新 `p`/`T` 且不触发价位回退，以及 `DELETE /fapi/v3/allOpenOrders` 后 WS 终态到达延时与 `settleAllOpenCanceledSlots` 收敛速度。
 - **单 `signer` 4 并发网关窗口稳定性**：在 60 币多档铺网与行情急撤高峰下观察日志中是否出现 `-1022`（签名/nonce 乱序拒单）或 `429` 限流；如遇 `-1022` 可先将接针 `signer` 并发度回调至 `2` 或 `1`（保留三车道优先级、原生改单与 `batchOrders` 收益）。
 - **改单与平仓追价真实延时**：对比升级前后 `aster-wick` 遥测中的 L203 撤单全链路耗时、60 币铺网首轮完成耗时及方案 A Maker 追价改单成交表现。
 
-## 待实测：Aster 接针 Binance 多路无压缩竞速与纯量变快路径（[aster-wick.md](aster-wick.md) 第 17 节，v0.240.0）
+## 待实测（已归档）：Aster 接针 Binance 多路无压缩竞速与纯量变快路径（[archive/aster-wick.md](archive/aster-wick.md) 第 17 节，v0.240.0，已在 v0.259.0 下线）
 
 只在本地多路替身 WebSocket、无头浏览器预览与单元测试上验证过，尚未在生产服务器真实外网出口下观测多边缘 IP 竞速表现。服务器升级后在 `#/aster-wick` 页面与接口 `GET /api/aster-wick/state` 的 `feedHealth` 中核对并回填本节：
 
@@ -537,9 +537,9 @@ ASTER 配对已在 v0.244.0 整体下线（[pair-removal.md](pair-removal.md)）
 - **交易所排队与网络到达延迟分拆**：在欧美高波动时段记录 `feedHealth.exchangeQueueMs`（`E - T` P50/P90）与 `feedHealth.rawLagMs`（`receivedAt - T` P50/P90），对照单路升级前的对冲 `wsDelayMs` 与逆向滑点分布。
 - **单路轮换零误撤与纯量变快路径占比**：长跑 24 小时确认单条 Binance 边缘连接满 24h 断开重连期间 `outageCount` 不增加、`wsOutageGuarded` 不误触发全仓撤单，并核对 `priceUnchangedTicks` 过滤比例及高波动期进程事件循环延迟表现。
 
-## 待实测：Aster 接针引擎移入进程内工作线程（[aster-wick.md](aster-wick.md) 第 18 节，v0.241.0）
+## 待实测（已归档）：Aster 接针引擎移入进程内工作线程（[archive/aster-wick.md](archive/aster-wick.md) 第 18 节，v0.241.0，已在 v0.259.0 下线）
 
-只在替身引擎、同线程替身工作线程、真实 `worker_threads` 夹具与单元测试上验证过，尚未在真实服务器和真实资金账户上运行。部署后按以下清单确认，结果回填本节与 [aster-wick.md](aster-wick.md) 第 18 节：
+只在替身引擎、同线程替身工作线程、真实 `worker_threads` 夹具与单元测试上验证过，尚未在真实服务器和真实资金账户上运行。部署后按以下清单确认，结果回填本节与 [archive/aster-wick.md](archive/aster-wick.md) 第 18 节：
 
 - **线程归属与收益**：专用 Binance 身份启动后页面状态的 `thread` 为 `worker`、复用原油 Binance 时为 `main`；对比升级前后实盘对冲 `prepMs` 与 `roundTripMs` 的 p99 与最大值，并对照「服务器状态」里执行进程事件循环延迟与接针状态里的 `workerLoopDelayMs`（均为 20 ms 采样精度）。
 - **独立请求额度**：接针铺网高峰期间工作线程独立额度（每分钟 1800）与原生跨所同时用量时（主线程拆单已在 v0.244.0 下线），日志中没有 Aster 429/418，两边都在交易所回报的出口 IP 权重接近 2100 时让行。
@@ -547,17 +547,17 @@ ASTER 配对已在 v0.244.0 整体下线（[pair-removal.md](pair-removal.md)）
 - **代理出口**：服务环境配置了 `NODE_USE_ENV_PROXY=1` 与 `HTTPS_PROXY` 时，接针工作线程的 Aster/Binance REST 与 WebSocket 同样经代理出网（交易所回报的出口 IP 权重与执行进程其他模块一致，绑定代理出口 IP 的 Binance 专用 Key 签名正常）。
 - **停止与换绑**：服务停止、页面停止后换绑账户时，工作线程在限时内排空退出（日志无「未在限时内退出」，服务停止 30 秒内完成、无 SIGKILL），账户锁随线程退出释放，新代只在旧线程退出后启动。
 
-## 待实测：Aster 接针单档精简、保证金预算铺网与杠杆自适应降档（[aster-wick.md](aster-wick.md) 第 21 节，v0.245.0）
+## 待实测（已归档）：Aster 接针单档精简、保证金预算铺网与杠杆自适应降档（[archive/aster-wick.md](archive/aster-wick.md) 第 21 节，v0.245.0，已在 v0.259.0 下线）
 
-只在替身 Aster Futures v3 接口、本地预览页面与单元测试上验证过，尚未连过真实 Aster 实盘账户运行。服务器升级后在 `#/aster-wick` 页面与服务日志中核对并回填本节与 [aster-wick.md](aster-wick.md) 第 21 节：
+只在替身 Aster Futures v3 接口、本地预览页面与单元测试上验证过，尚未连过真实 Aster 实盘账户运行。服务器升级后在 `#/aster-wick` 页面与服务日志中核对并回填本节与 [archive/aster-wick.md](archive/aster-wick.md) 第 21 节：
 
 - **挂单保证金真实冻结口径与系数自校准**：核实生产环境 `/fapi/v3/accountWithJoinMargin` 返回的 `totalOpenOrderInitialMargin` 与 `totalPositionInitialMargin` 字段数值，确认单向持仓下挂单是按单侧 `max(买, 卖)/lev`（`1x`）还是双边 `(买+卖)/lev`（`2x`）冻结，以及高并发铺网期 `quoteMarginFactor` 自校准与 `otherMarginDragUsd` 是否稳定、无 `-2019` 拒单与 30 秒周期震荡。
 - **小币自适应杠杆降档**：将目标杠杆设为 `10x`（或更高）观察小盘币 `POST /fapi/v3/leverage` 返回的实际错误码（`-4028` / `-2027` / `-1130` 或交易所直接截断回显），确认仅杠杆上限拒单自动降档、选币池「有效杠杆」列准确展示降档徽章，且瞬态限流/超时不误降档。
 - **预算铺网与轻度收缩表现**：核实运行总览与选币池中的「预算占用 / 上限」「预算已满」「预算收缩」与实盘可用保证金占比一致；模拟持仓占满部分保证金后仅收缩低分尾部币种、高分头部币种挂单与在途平仓腿不受影响。
 
-## 待实测：复用原油 Binance 的接针移入工作线程与主线程 L205 裁决（[aster-wick.md](aster-wick.md) 第 22 节，v0.246.0）
+## 待实测（已归档）：复用原油 Binance 的接针移入工作线程与主线程 L205 裁决（[archive/aster-wick.md](archive/aster-wick.md) 第 22 节，v0.246.0，已在 v0.259.0 下线）
 
-只在同线程替身、真实 `worker_threads` 夹具与单元测试上验证过，尚未在真实服务器上以原油身份运行。升级后在 `#/aster-wick` 页面、服务器状态与服务日志中核对，并回填本节与 [aster-wick.md](aster-wick.md) 第 22.11 节：
+只在同线程替身、真实 `worker_threads` 夹具与单元测试上验证过，尚未在真实服务器上以原油身份运行。升级后在 `#/aster-wick` 页面、服务器状态与服务日志中核对，并回填本节与 [archive/aster-wick.md](archive/aster-wick.md) 第 22.11 节：
 
 - **对冲尾部延时**：状态视图 `thread` 显示 `worker`、`workerLoopDelayMs` 有值。对比升级前后原油身份对冲的 `prepMs`、`roundTripMs` 的 p99，确认主线程卡顿不再推迟对冲发单。
 - **申请往返耗时**：实盘启动和每轮选币时，选币结果从扫描完成到生效只多出不到数毫秒，主线程卡顿时多出相应时长。日志里没有「主线程 5 秒内未裁决同账户占用」，也没有「同账户 L205 占用推送已中断」。

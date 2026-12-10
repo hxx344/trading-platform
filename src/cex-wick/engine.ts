@@ -432,6 +432,7 @@ export class WickEngine {
   private scanInFlight = false;
   private balanceInFlight = false;
   private reconcileInFlight = false;
+  private reconcileVenueFlip = false;
   private basisPollInFlight = false;
   private lastScanAt = 0;
   private lastClaimTopUpAt = 0;
@@ -2883,6 +2884,12 @@ export class WickEngine {
       if (this.stopping) return { referenceId: this.sessionId, value: this.stateView() };
       this.assertNotInterrupted(myGen, '停止');
 
+      if (this.mode === 'shadow') {
+        await this.unwinder.cancelAllMakerUnwinds(this.stopCtrl.signal, this.config);
+        this.unwinder.closeShadowPositionsOnStop();
+        this.shadowPositionKeys.clear();
+      }
+
       const activeLive = this.store.listActivePositions('live');
       if (activeLive.length > 0) {
         await this.recorder.endSession('stop', this.now());
@@ -2895,13 +2902,17 @@ export class WickEngine {
       }
 
       const remainingLiveOrders = this.store.listActiveOrders('live').length;
+      const unsettledLiveHedges = this.store.listUnsettledHedges().filter(h => h.mode === 'live').length;
+      const unaccountedLiveOrders = this.store.listUnaccountedOrders().length;
       let activeQuoterOrders = 0;
       for (const rt of this.venueRuntimes.values()) activeQuoterOrders += rt.quoter.activeOrderCount();
-      if (activeQuoterOrders > 0 || remainingLiveOrders > 0) {
+      if (activeQuoterOrders > 0 || remainingLiveOrders > 0 || unsettledLiveHedges > 0 || unaccountedLiveOrders > 0) {
         await this.recorder.endSession('stop', this.now());
         this.status = 'paused';
-        if (remainingLiveOrders > 0) this.mode = 'live';
-        this.pauseReason = `仍有 ${Math.max(activeQuoterOrders, remainingLiveOrders)} 笔实盘挂单未确认撤清，已保持暂停继续补撤与对账`;
+        this.mode = 'live';
+        this.pauseReason = unsettledLiveHedges > 0 || unaccountedLiveOrders > 0
+          ? `仍有 ${unsettledLiveHedges} 笔未结对冲或 ${unaccountedLiveOrders} 笔待记账实盘委托，已保持暂停等待核对后再停`
+          : `仍有 ${Math.max(activeQuoterOrders, remainingLiveOrders)} 笔实盘挂单未确认撤清，已保持暂停继续补撤与对账`;
         this.recoveryNotice = null;
         this.persistRuntimeState('paused');
         return { referenceId: this.sessionId, value: this.stateView() };
@@ -3116,13 +3127,11 @@ export class WickEngine {
     }, 0);
     const activePosCount = activePositions.length;
 
-    let otherVenueQuoteNotional = 0;
-    let otherVenueQuoteSymbols = 0;
     const enabled = this.enabledConfiguredVenues();
-    for (const rt of enabled) {
-      otherVenueQuoteNotional += rt.quoter.activeOrderNotionalUsd();
-      otherVenueQuoteSymbols += rt.quoter.activeSlotSymbols().size;
-    }
+    this.reconcileVenueFlip = !this.reconcileVenueFlip;
+    const orderedEnabled = this.reconcileVenueFlip && enabled.length > 1
+      ? [...enabled].reverse()
+      : enabled;
 
     const blockedByVenue = new Map<CatchVenueId, Set<string>>();
     for (const rt of enabled) blockedByVenue.set(rt.venue, new Set<string>());
@@ -3140,12 +3149,15 @@ export class WickEngine {
       }
     }
 
-    await Promise.allSettled(enabled.map(async rt => {
-      if (signal.aborted || this.dbClosed) return;
-      const ownQuoteNotional = rt.quoter.activeOrderNotionalUsd();
-      const ownQuoteSymbols = rt.quoter.activeSlotSymbols().size;
-      const siblingQuoteNotional = Math.max(0, otherVenueQuoteNotional - ownQuoteNotional);
-      const siblingQuoteSymbols = Math.max(0, otherVenueQuoteSymbols - ownQuoteSymbols);
+    for (const rt of orderedEnabled) {
+      if (signal.aborted || this.dbClosed) break;
+      let siblingQuoteNotional = 0;
+      let siblingQuoteSymbols = 0;
+      for (const other of enabled) {
+        if (other === rt) continue;
+        siblingQuoteNotional += other.quoter.activeOrderNotionalUsd();
+        siblingQuoteSymbols += other.quoter.activeSlotSymbols().size;
+      }
       const globalRemainingNotionalUsd = Math.max(0, this.config.maxTotalNotionalUsd - openPosNotional - siblingQuoteNotional);
       const globalRemainingActiveSymbols = Math.max(0, this.config.maxActiveSymbols - activePosCount - siblingQuoteSymbols);
       const { input } = this.computeVenueBudgetSummary(rt);
@@ -3163,17 +3175,21 @@ export class WickEngine {
           }
           : null;
 
-      await rt.quoter.reconcileAll({
-        universe: this.universe.active,
-        universeScannedAt: this.universe.scannedAt,
-        config: this.config,
-        mode: this.mode,
-        canOpenNew: this.canVenueQuote(rt),
-        blockedSymbols: blockedByVenue.get(rt.venue) ?? new Set(),
-        marginBudget,
-        signal,
-      });
-    }));
+      try {
+        await rt.quoter.reconcileAll({
+          universe: this.universe.active,
+          universeScannedAt: this.universe.scannedAt,
+          config: this.config,
+          mode: this.mode,
+          canOpenNew: this.canVenueQuote(rt),
+          blockedSymbols: blockedByVenue.get(rt.venue) ?? new Set(),
+          marginBudget,
+          signal,
+        });
+      } catch (err) {
+        this.log(`${rt.venue.toUpperCase()} 调度协调异常（已隔离）：${sanitizeErrorText(err, 160)}`);
+      }
+    }
   }
 
   private evaluateOutageGuards(at: number): void {

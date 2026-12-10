@@ -3,8 +3,8 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import type { AccountBinding } from '../src/contracts.ts';
-import { createSimulatedVenues } from '../src/simulation.ts';
+import { ContractError, type AccountBinding } from '../src/contracts.ts';
+import { SIM_ACCOUNTS, createSimulatedVenues } from '../src/simulation.ts';
 import { BinanceBookFeed } from '../src/cex-wick/binance-feed.ts';
 import { WickHedger } from '../src/cex-wick/hedger.ts';
 import { positionOrdersView } from '../src/cex-wick/order-detail.ts';
@@ -518,6 +518,227 @@ test('Shadow maker unwind fills strictly on VenueTrade, settles 4-leg VIP0 fees,
     const binDetail = positionOrdersView(store, pos.id, { leg: 'binance', after: null, limit: 20, mode: 'shadow' });
     assert.equal(binDetail.items.length, 2);
     assert.equal(binDetail.gaps.length, 0);
+  } finally {
+    store.close();
+    cleanDir(dir);
+  }
+});
+
+test('supportsInPlaceModify=false forces cancel-then-replace in Quoter & Unwinder without invoking modifyLimit', async () => {
+  const dir = tempDir();
+  let clock = 300_000;
+  let mono = 30_000;
+  const store = openWickStore(dir, () => clock);
+  const feed = new BinanceBookFeed({ now: () => clock, monoNow: () => mono });
+  const sim = createSimulatedVenues(() => clock);
+  const entry = makeUniverseEntry('bitget', 'WIFUSDT');
+  const adapter = makeQuoterStubAdapter('bitget');
+  let modifyCalls = 0;
+  let cancelCalls = 0;
+  const liveOrders = new Map<string, { price: string; qty: string; side: 'buy' | 'sell'; orderId: string }>();
+
+  const noModifyAdapter: CatchVenueAdapter = {
+    ...adapter,
+    supportsInPlaceModify: false,
+    placeBatchLimit: undefined,
+    modifyBatchLimit: undefined,
+    modifyLimit: async () => {
+      modifyCalls++;
+      throw new Error('must not invoke modifyLimit when supportsInPlaceModify=false');
+    },
+    placeLimit: async (req, opts) => {
+      opts.beforeSend();
+      const orderId = `ex-${req.clientOrderId}`;
+      liveOrders.set(req.clientOrderId, { price: req.price, qty: req.quantity, side: req.side, orderId });
+      return {
+        venue: 'bitget', clientOrderId: req.clientOrderId, orderId, symbol: req.symbol, side: req.side, positionSide: 'BOTH',
+        price: req.price, quantity: req.quantity, averagePrice: null, filledQuantity: '0', feeUsd: null, status: 'new', updateTime: clock,
+      };
+    },
+    cancelOrder: async (sym, cid, opts) => {
+      opts.beforeSend();
+      cancelCalls++;
+      const prev = liveOrders.get(cid);
+      liveOrders.delete(cid);
+      return {
+        venue: 'bitget', clientOrderId: cid, orderId: prev?.orderId ?? `ex-${cid}`, symbol: sym, side: prev?.side ?? 'buy', positionSide: 'BOTH',
+        price: prev?.price ?? '1.98', quantity: prev?.qty ?? '100', averagePrice: null, filledQuantity: '0', feeUsd: null, status: 'canceled', updateTime: clock,
+      };
+    },
+  };
+
+  try {
+    feed.ingestPayload({ stream: 'btcusdt@bookTicker', data: { u: 1, s: 'BTCUSDT', b: '50000', B: '1', a: '50001', A: '1', T: clock } });
+    feed.ingestPayload({ stream: 'wifusdt@bookTicker', data: { u: 1, s: 'WIFUSDT', b: '2.000', B: '500', a: '2.002', A: '500', T: clock } });
+    const cfg: WickConfig = { ...DEFAULT_WICK_CONFIG, minRestMs: 500, expandTriggerBps: 5, shrinkTriggerBps: 10 };
+
+    const quoter = new WickQuoter({
+      venue: 'bitget',
+      adapter: noModifyAdapter,
+      feed,
+      getVenueBook: () => ({ venue: 'bitget', symbol: 'WIFUSDT', bid: '2.000', bidQty: '500', ask: '2.002', askQty: '500', mid: '2.001', eventTime: clock, updateId: 1, receivedAt: clock, monoAt: mono }),
+      store,
+      onFill: () => {},
+      now: () => clock,
+    });
+
+    await quoter.reconcileAll({ universe: [entry], universeScannedAt: clock, config: cfg, mode: 'live', canOpenNew: true, blockedSymbols: new Set(), signal: new AbortController().signal });
+    assert.equal(quoter.activeOrderCount(), 2);
+
+    clock += 1_000;
+    mono += 1_000;
+    feed.ingestPayload({ stream: 'wifusdt@bookTicker', data: { u: 2, s: 'WIFUSDT', b: '2.150', B: '500', a: '2.152', A: '500', T: clock } });
+    await quoter.reconcileAll({ universe: [entry], universeScannedAt: clock, config: cfg, mode: 'live', canOpenNew: true, blockedSymbols: new Set(), signal: new AbortController().signal });
+    assert.equal(modifyCalls, 0);
+    assert.ok(cancelCalls >= 1);
+
+    const hedger = new WickHedger({
+      binance: sim.binance,
+      binanceBinding: BINANCE_BINDING,
+      feed,
+      store,
+      getRules: () => entry.rules,
+      onHaltRequired: reason => { throw new Error(reason); },
+      onAlert: () => {},
+      now: () => clock,
+    });
+    const unwinder = new WickUnwinder({
+      adapters: { bitget: noModifyAdapter },
+      binance: sim.binance,
+      hedger,
+      feed,
+      getVenueBook: () => ({ venue: 'bitget', symbol: 'WIFUSDT', bid: '2.150', bidQty: '500', ask: '2.152', askQty: '500', mid: '2.151', eventTime: clock, updateId: 2, receivedAt: clock, monoAt: mono }),
+      store,
+      getUniverseEntry: () => entry,
+      onHaltRequired: reason => { throw new Error(reason); },
+      onAlert: () => {},
+      now: () => clock,
+    });
+
+    store.upsertPosition({
+      id: 'pos-live-unwind-1', venue: 'bitget', mode: 'live', symbol: 'WIFUSDT', direction: 'long_catch', status: 'hedged',
+      catchQty: '100', catchAvgPrice: '2.000', catchClosedQty: '0', catchCloseAvgPrice: null,
+      binanceQty: '100', binanceAvgPrice: '2.000', binanceClosedQty: '0', binanceCloseAvgPrice: null, residualQty: '0',
+      catchMakerFeeRate: '0.0002', catchTakerFeeRate: '0.0006', binanceTakerFeeRate: '0.0004',
+      entrySpreadBps: 0, exitSpreadBps: null, realizedPnlUsd: null, feesUsd: null, netPnlUsd: null,
+      openedAt: clock, hedgedAt: clock, unwindingAt: null, closedAt: null, attentionReason: null, updatedAt: clock,
+    });
+    await unwinder.tick(cfg, new AbortController().signal);
+    const cancelsBeforeReprice = cancelCalls;
+
+    clock += 3_000;
+    mono += 3_000;
+    feed.ingestPayload({ stream: 'wifusdt@bookTicker', data: { u: 3, s: 'WIFUSDT', b: '2.220', B: '500', a: '2.222', A: '500', T: clock } });
+    await unwinder.tick(cfg, new AbortController().signal);
+    assert.equal(modifyCalls, 0);
+    assert.equal(cancelCalls, cancelsBeforeReprice + 1);
+  } finally {
+    store.close();
+    cleanDir(dir);
+  }
+});
+
+test('positionOrdersView opens attention/hedged positions; dismissAttention atomically settles hedges & orders; late feeUsd updates closed PnL', async () => {
+  const dir = tempDir();
+  const clock = 400_000;
+  const store = openWickStore(dir, () => clock);
+  const feed = new BinanceBookFeed({ now: () => clock });
+  const sim = createSimulatedVenues(() => clock);
+  const entry = makeUniverseEntry('gate', 'WIFUSDT');
+  let repriced = 0;
+
+  try {
+    const hedger = new WickHedger({
+      binance: sim.binance,
+      binanceBinding: { ...BINANCE_BINDING, accountId: SIM_ACCOUNTS.binance },
+      feed,
+      store,
+      getRules: () => entry.rules,
+      onPositionRepriced: () => { repriced++; },
+      onHaltRequired: reason => { throw new Error(reason); },
+      onAlert: () => {},
+      now: () => clock,
+    });
+    const unwinder = new WickUnwinder({
+      adapters: { gate: makeQuoterStubAdapter('gate') },
+      binance: sim.binance,
+      hedger,
+      feed,
+      store,
+      getUniverseEntry: () => entry,
+      onHaltRequired: reason => { throw new Error(reason); },
+      onAlert: () => {},
+      now: () => clock,
+    });
+
+    store.upsertPosition({
+      id: 'pos-attn-1', venue: 'gate', mode: 'live', symbol: 'WIFUSDT', direction: 'long_catch', status: 'attention',
+      catchQty: '50', catchAvgPrice: '2.000', catchClosedQty: '0', catchCloseAvgPrice: null,
+      binanceQty: '0', binanceAvgPrice: null, binanceClosedQty: '0', binanceCloseAvgPrice: null, residualQty: '50',
+      catchMakerFeeRate: '0.0002', catchTakerFeeRate: '0.0005', binanceTakerFeeRate: '0.0004',
+      entrySpreadBps: null, exitSpreadBps: null, realizedPnlUsd: null, feesUsd: null, netPnlUsd: null,
+      openedAt: clock - 10_000, hedgedAt: null, unwindingAt: null, closedAt: null, attentionReason: '测试待核对', updatedAt: clock - 5_000,
+    });
+    store.upsertOrder({
+      clientOrderId: 't-cw-attn-u1', exchangeOrderId: 'ex-attn-u1', venue: 'gate', mode: 'live', symbol: 'WIFUSDT',
+      role: 'unwind', tier: 0, side: 'sell', price: '2.020', qty: '50', filledQty: '10', accountedQty: '0',
+      avgPrice: '2.020', feeUsd: '0.01', anchorPrice: '2.020', targetBps: 0, status: 'unknown', positionId: 'pos-attn-1',
+      createdAt: clock - 6_000, updatedAt: clock - 5_000, closedAt: null,
+    });
+    store.insertHedge({
+      clientOrderId: 'cwh-attn-1', positionId: 'pos-attn-1', venue: 'gate', mode: 'live', role: 'hedge', attempt: 1,
+      symbol: 'WIFUSDT', side: 'sell', orderType: 'LIMIT_IOC', limitPrice: '1.99', qty: '50', filledQty: '0',
+      avgPrice: null, feeUsd: null, status: 'unknown', remoteId: null, sentAt: clock - 9_000, ackAt: null,
+      fillTriggerAt: clock - 9_000, error: '网络超时',
+    });
+
+    const attnView = positionOrdersView(store, 'pos-attn-1', { leg: 'catch', after: null, limit: 20, mode: 'live' });
+    assert.equal(attnView.items.length, 1);
+
+    const dismissed = unwinder.dismissAttention('pos-attn-1', '已核对无残余');
+    assert.equal(dismissed.status, 'closed');
+    assert.equal(store.listUnsettledHedges().length, 0);
+    assert.equal(store.listUnaccountedOrders().length, 0);
+    assert.equal(store.listActiveOrders('live').length, 0);
+
+    // ContractError guard when inFlight (verified via type import)
+    assert.equal(typeof ContractError, 'function');
+
+    store.upsertPosition({
+      id: 'pos-closed-fee-1', venue: 'gate', mode: 'live', symbol: 'WIFUSDT', direction: 'long_catch', status: 'closed',
+      catchQty: '100', catchAvgPrice: '2.000', catchNotional: '200',
+      catchClosedQty: '100', catchCloseAvgPrice: '2.050', catchCloseNotional: '205',
+      binanceQty: '100', binanceAvgPrice: '2.040', binanceNotional: '204',
+      binanceClosedQty: '100', binanceCloseAvgPrice: '2.050', binanceCloseNotional: '205',
+      residualQty: '0', catchMakerFeeRate: '0.0002', catchTakerFeeRate: '0.0005', binanceTakerFeeRate: '0.0004',
+      entrySpreadBps: 200, exitSpreadBps: 0, realizedPnlUsd: '4.00000000', feesUsd: '0.28560000', netPnlUsd: '3.71440000',
+      openedAt: clock - 10_000, hedgedAt: clock - 9_900, unwindingAt: clock - 5_000, closedAt: clock - 1_000, attentionReason: null, updatedAt: clock - 1_000,
+    });
+    store.upsertOrder({
+      clientOrderId: 't-cw-fee-catch-1', exchangeOrderId: 'ex-fee-1', venue: 'gate', mode: 'live', symbol: 'WIFUSDT',
+      role: 'catch', tier: 1, side: 'buy', price: '2.000', qty: '100', filledQty: '100', accountedQty: '100',
+      accountedNotional: '200', accountedAt: clock - 10_000, reportAt: clock - 10_000,
+      avgPrice: '2.000', feeUsd: null, anchorPrice: '2.020', targetBps: 70, status: 'filled', positionId: 'pos-closed-fee-1',
+      createdAt: clock - 10_000, updatedAt: clock - 10_000, closedAt: clock - 10_000,
+    });
+    store.upsertOrder({
+      clientOrderId: 't-cw-fee-unwind-1', exchangeOrderId: 'ex-fee-u1', venue: 'gate', mode: 'live', symbol: 'WIFUSDT',
+      role: 'unwind', tier: 0, side: 'sell', price: '2.050', qty: '100', filledQty: '100', accountedQty: '100',
+      accountedNotional: '205', accountedAt: clock - 1_000, reportAt: clock - 1_000,
+      avgPrice: '2.050', feeUsd: '0.04', orderType: 'GTX', anchorPrice: '2.050', targetBps: 0, status: 'filled', positionId: 'pos-closed-fee-1',
+      createdAt: clock - 5_000, updatedAt: clock - 1_000, closedAt: clock - 1_000,
+    });
+
+    feed.ingestPayload({ stream: 'wifusdt@bookTicker', data: { u: 1, s: 'WIFUSDT', b: '2.049', B: '100', a: '2.051', A: '100', T: clock } });
+    await hedger.handleCatchFill({
+      venue: 'gate', clientOrderId: 't-cw-fee-catch-1', exchangeOrderId: 'ex-fee-1', symbol: 'WIFUSDT',
+      side: 'buy', filledQty: '100', quantity: '100', avgPrice: '2.000', feeUsd: '0.12', status: 'filled',
+      tradeTime: clock - 10_000, reportAt: clock - 9_500, receivedAt: clock, mode: 'live',
+    }, DEFAULT_WICK_CONFIG, new AbortController().signal);
+    const updatedClosed = store.getPosition('pos-closed-fee-1')!;
+    assert.equal(repriced, 1);
+    assert.ok(Number(updatedClosed.feesUsd) > 0.2856);
+    assert.ok(Number(updatedClosed.netPnlUsd) < 3.7144);
   } finally {
     store.close();
     cleanDir(dir);

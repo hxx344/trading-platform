@@ -750,5 +750,95 @@ test('BitgetPrivateStream & Adapter isolate cw* orders from pa1* native-spread o
   // Gate adapter smoke check
   const gateAdapter = createGateVenueAdapter({ accountId: 'gate-uid-1', credentials: () => ({ apiKey: 'gk', apiSecret: 'gs' }) });
   assert.equal(gateAdapter.orderPrefix, 't-cw');
+  assert.equal(gateAdapter.supportsInPlaceModify, true);
   stream.stop();
+});
+
+test('Gate verifyGateAccount rejects classic unified-margin account (enable_credit / enable_tiered_mm)', async () => {
+  const creds = { apiKey: 'gate-k', apiSecret: 'gate-s' };
+  for (const field of ['enable_credit', 'enable_tiered_mm'] as const) {
+    const fetchImpl = async (): Promise<Response> => new Response(
+      JSON.stringify({ user: 998877, [field]: true, total: '1000', available: '500', in_dual_mode: false }),
+      { status: 200, headers: { 'content-type': 'application/json' } },
+    );
+    await assert.rejects(
+      () => verifyGateAccount(fetchImpl, creds, new AbortController().signal, { now: () => 1_700_000_000_000 }),
+      err => err instanceof GateAccountDenied,
+    );
+  }
+});
+
+test('Bitget adapter disables in-place modify and REST enforces market limits, >50 batch-cancel chunking & cancel ack identity', async () => {
+  const creds = { apiKey: 'ak', apiSecret: 'as', passphrase: 'ap' };
+  const adapter = createBitgetVenueAdapter({ accountId: 'bg-uid-1', credentials: () => creds });
+  assert.equal(adapter.supportsInPlaceModify, false);
+
+  const batchCancelChunks: unknown[][] = [];
+  let cancelMode: 'ok' | 'mismatch' = 'ok';
+  const fetchImpl = async (url: string, init: RequestInit): Promise<Response> => {
+    const parsed = new URL(url);
+    const body = typeof init.body === 'string' && init.body ? JSON.parse(init.body) : undefined;
+    const jsonResp = (data: unknown, status = 200) => new Response(JSON.stringify(data), { status, headers: { 'content-type': 'application/json' } });
+
+    if (parsed.pathname === '/api/v2/public/time') {
+      return jsonResp({ code: '00000', msg: 'success', data: { serverTime: '1700000000000' } });
+    }
+    if (parsed.pathname === '/api/v2/mix/market/contracts') {
+      return jsonResp({
+        code: '00000',
+        data: [{
+          symbol: 'WIFUSDT', baseCoin: 'WIF', quoteCoin: 'USDT', supportMarginCoins: ['USDT'],
+          symbolType: 'perpetual', symbolStatus: 'normal', offTime: '-1', limitOpenTime: '-1', deliveryTime: '0',
+          isRwa: 'NO', pricePlace: '4', priceEndStep: '1', volumePlace: '0', sizeMultiplier: '1',
+          minTradeNum: '5', maxOrderQty: '500', maxMarketOrderQty: '200', minTradeUSDT: '5',
+        }],
+      });
+    }
+    if (parsed.pathname === '/api/v2/mix/order/orders-pending') {
+      const list = Array.from({ length: 55 }, (_, idx) => ({
+        symbol: 'WIFUSDT', orderId: `bg-${idx + 1}`, clientOid: `${BITGET_ORDER_PREFIX}k${idx + 1}`,
+        side: 'buy', size: '10', baseVolume: '0', price: '2.0', state: 'live', cTime: '1700000000000',
+      }));
+      list.push({
+        symbol: 'WIFUSDT', orderId: 'bg-pa1', clientOid: 'pa1foreign',
+        side: 'buy', size: '10', baseVolume: '0', price: '2.0', state: 'live', cTime: '1700000000000',
+      });
+      return jsonResp({ code: '00000', data: { entrustedList: list, endId: 'bg-pa1' } });
+    }
+    if (parsed.pathname === '/api/v2/mix/order/batch-cancel-orders') {
+      batchCancelChunks.push(body.orderIdList);
+      return jsonResp({ code: '00000', data: { successList: body.orderIdList, failureList: [] } });
+    }
+    if (parsed.pathname === '/api/v2/mix/order/cancel-order') {
+      if (cancelMode === 'mismatch') {
+        return jsonResp({ code: '00000', data: { orderId: 'bg-wrong', clientOid: 'other-client' } });
+      }
+      return jsonResp({ code: '00000', data: { orderId: 'bg-1', clientOid: body.clientOid } });
+    }
+    return jsonResp({ code: '40404', msg: 'not found' }, 404);
+  };
+
+  const rest = createBitgetWickRest({ credentials: () => creds, accountId: 'bg-uid-1', fetchImpl, now: () => 1_700_000_000_000, monotonic: () => 1_000 });
+  const ac = new AbortController();
+
+  // placeMarket below minTradeNum / step mismatch -> not-sent without hitting exchange
+  await assert.rejects(
+    () => rest.placeMarket({ clientOrderId: `${BITGET_ORDER_PREFIX}m1`, symbol: 'WIFUSDT', side: 'buy', quantity: '2', reduceOnly: false }, { signal: ac.signal, beforeSend: () => undefined }),
+    err => err instanceof CatchVenueOrderError && err.kind === 'not-sent',
+  );
+  await assert.rejects(
+    () => rest.placeMarket({ clientOrderId: `${BITGET_ORDER_PREFIX}m2`, symbol: 'WIFUSDT', side: 'buy', quantity: '600', reduceOnly: false }, { signal: ac.signal, beforeSend: () => undefined }),
+    err => err instanceof CatchVenueOrderError && err.kind === 'not-sent',
+  );
+
+  // cancelAllOpenOrders with 55 cw* orders splits into [50, 5] and skips pa1*
+  await rest.cancelAllOpenOrders('WIFUSDT', { signal: ac.signal, beforeSend: () => undefined });
+  assert.deepEqual(batchCancelChunks.map(c => c.length), [50, 5]);
+
+  // cancelOrder identity mismatch retries once then classifies uncertain
+  cancelMode = 'mismatch';
+  await assert.rejects(
+    () => rest.cancelOrder('WIFUSDT', `${BITGET_ORDER_PREFIX}x1`, { signal: ac.signal, beforeSend: () => undefined, orderId: 'bg-expected' }),
+    err => err instanceof CatchVenueOrderError && err.kind === 'uncertain',
+  );
 });

@@ -174,6 +174,9 @@ export class WickHedger {
       const outcome = await this.reconcileUnknownHedge(hedge, orderReq, pos.id, signal, true);
       if (outcome.settled) {
         resolved++;
+      } else if (pos.status === 'closed') {
+        attentionCount++;
+        this.onHaltRequired(outcome.reason ?? `冷启动发现已归档仓位 ${pos.id} 遗留未结对冲单 ${hedge.clientOrderId}`, pos.id);
       } else {
         attentionCount++;
         this.escalateAttention(pos.id, outcome.reason ?? `冷启动核验对冲单 ${hedge.clientOrderId} 无法确认结果`);
@@ -267,9 +270,21 @@ export class WickHedger {
     this.store.upsertOrder(observed);
     if (fill.mode === 'live') await this.verifyBinanceAccount(fill.symbol, signal);
 
+    const priorFee = prior?.feeUsd ?? null;
+    const feeChanged = priorFee !== (observed.feeUsd ?? null);
     const claimed = this.store.tx(() => {
       const delta = this.store.claimOrderFill(observed, observed.filledQty, observed.avgPrice, observed.reportAt ?? reportAt);
-      if (!delta) return null;
+      if (!delta) {
+        if (feeChanged && observed.positionId) {
+          const closedPos = this.store.getPosition(observed.positionId);
+          if (closedPos && closedPos.status === 'closed' && closedPos.netPnlUsd !== null) {
+            const repriced: WickPositionRecord = { ...closedPos, ...pnlForPosition(this.store, closedPos), updatedAt: at };
+            this.store.upsertPosition(repriced);
+            return { target: repriced, deltaQty: '0' };
+          }
+        }
+        return null;
+      }
       const existing = observed.positionId
         ? this.store.getPosition(observed.positionId)
         : this.store.listActivePositions(fill.mode, venue).find(

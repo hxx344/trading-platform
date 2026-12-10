@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -14,6 +14,7 @@ import { WICK_WORKER_EXIT_INVALID, WICK_WORKER_KIND, type WickWorkerData } from 
 import type { CatchVenueAdapter } from '../src/cex-wick/venues/types.ts';
 import { ContractError, accountKey, type AccountBinding } from '../src/contracts.ts';
 import type { RunContext } from '../src/executor-module.ts';
+import { BITGET_ACCOUNT_FILE } from '../src/live/bitget-account.ts';
 import { openCexWick } from '../src/service/cex-wick.ts';
 import { WickEngineThread, wickWorkerOptions, type SpawnWickWorker, type WickWorkerLike } from '../src/service/cex-wick-thread.ts';
 import { fakeBuild, type FakeEngineHandle, type FakeEngineOptions } from './fixtures/cex-wick-fake-engine.ts';
@@ -417,6 +418,74 @@ test('openCexWick：页面录入双所+Bitget 平台复用校验、确认码更�
       assert.equal(openWickLedgerReader(dir)?.command('cmd-1')?.requestId, 'cmd-1');
 
       platBg = null;
+    } finally {
+      runner.stop();
+      await mgr.drain();
+      await loopDone;
+    }
+  } finally {
+    db.close();
+    cleanDir(dir);
+  }
+});
+
+test('openCexWick：managed 冲突检测、bitget-account.json 删除后立即拒绝 start 并触发 idle 停止降级', async () => {
+  const dir = tempDir();
+  const db = executorDb();
+  try {
+    const conflictMgr = openCexWick({
+      config: {
+        gate: { source: 'dedicated', accountId: 'gate-uid-1' },
+        binanceSource: 'dedicated',
+        binanceAccount: OIL_BINANCE,
+      },
+      managedGateCredentials: { apiKey: 'gk', apiSecret: 'gs' },
+      managedBinanceCredentials: { apiKey: 'bn-other', apiSecret: 'bn-s' },
+      oilBinanceBinding: OIL_BINANCE,
+      oilBinanceCredentials: { apiKey: 'oil-k', apiSecret: 'oil-s' },
+      executorDb: db,
+    }, dir, { engineThread: 'main', locks: async () => ({ release: () => undefined }) }, { log: () => undefined, notify: () => undefined });
+    assert.equal(conflictMgr.views.state().setup.stage, 'error');
+    await conflictMgr.drain();
+
+    const bgFile = join(dir, BITGET_ACCOUNT_FILE);
+    writeFileSync(bgFile, JSON.stringify({ userId: PLAT_BITGET_UID, apiKey: 'bg-k', apiSecret: 'bg-s', passphrase: 'bg-p' }));
+    let platBg: { userId: string; apiKey: string; apiSecret: string; passphrase: string; credentialVersion: number } | null = {
+      userId: PLAT_BITGET_UID, apiKey: 'bg-k', apiSecret: 'bg-s', passphrase: 'bg-p', credentialVersion: 1,
+    };
+
+    const rig = inThread(fakeBuild({ mode: 'shadow' }));
+    const runner = runContext();
+    const mgr = openCexWick({
+      config: {
+        gate: { source: 'dedicated', accountId: 'gate-uid-1' },
+        bitget: { source: 'platform' },
+        binanceSource: 'oil',
+      },
+      managedGateCredentials: { apiKey: 'gk', apiSecret: 'gs' },
+      oilBinanceBinding: OIL_BINANCE,
+      oilBinanceCredentials: { apiKey: 'oil-k', apiSecret: 'oil-s' },
+      platformBitgetCredentials: () => platBg,
+      executorDb: db,
+    }, dir, {
+      engineThread: 'auto',
+      spawnEngineWorker: rig.spawn,
+      locks: async () => ({ release: () => undefined }),
+    }, { log: () => undefined, notify: () => undefined });
+
+    const loopDone = mgr.loop(runner.ctx);
+    try {
+      await waitFor(() => mgr.views.state().setup.stage === 'ready', 'managed platform bitget ready');
+
+      unlinkSync(bgFile);
+      await assert.rejects(
+        () => mgr.views.start({ requestId: 'start-after-unlink', mode: 'shadow' }, 'sess-1'),
+        (err: unknown) => err instanceof ContractError && err.status === 409 && err.code === 'credentials_missing',
+      );
+
+      platBg = null;
+      mgr.notifyPlatformBitgetChanged();
+      await waitFor(() => mgr.views.state().setup.stage === 'error', 'aborted after platform bitget removed');
     } finally {
       runner.stop();
       await mgr.drain();

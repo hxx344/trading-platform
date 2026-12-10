@@ -370,23 +370,34 @@ export function credentialsFilePresent(dir: string): boolean {
   }
 }
 
-/** Verify the credentials file on disk still matches the loaded/written fingerprint, ownership, and 600 mode (L207). */
-export function credentialsFingerprintMatches(dir: string, expected: CredentialsFileFingerprint): boolean {
-  const file = join(dir, CREDENTIALS_FILE);
+/** Read fingerprint of a private 0o600 regular file on disk, or null if absent/invalid. */
+export function readFileFingerprint(file: string): CredentialsFileFingerprint | null {
   try {
     const stat = lstatSync(file);
-    if (stat.isSymbolicLink() || !stat.isFile() || stat.size === 0 || stat.size > MAX_CREDENTIALS_BYTES) return false;
+    if (stat.isSymbolicLink() || !stat.isFile() || stat.size === 0 || stat.size > MAX_CREDENTIALS_BYTES) return null;
     if (process.platform !== 'win32') {
-      if ((stat.mode & 0o077) !== 0) return false;
-      if (typeof process.getuid === 'function' && stat.uid !== process.getuid()) return false;
+      if ((stat.mode & 0o077) !== 0) return null;
+      if (typeof process.getuid === 'function' && stat.uid !== process.getuid()) return null;
     }
-    return stat.ino === expected.ino
-      && stat.size === expected.size
-      && stat.mtimeMs === expected.mtimeMs
-      && stat.ctimeMs === expected.ctimeMs;
+    return statToFingerprint(stat);
   } catch {
-    return false;
+    return null;
   }
+}
+
+/** Verify a private regular non-symlink file on disk matches its loaded/written fingerprint & 600 mode (L207). */
+export function fileFingerprintMatches(file: string, expected: CredentialsFileFingerprint): boolean {
+  const current = readFileFingerprint(file);
+  return current !== null
+    && current.ino === expected.ino
+    && current.size === expected.size
+    && current.mtimeMs === expected.mtimeMs
+    && current.ctimeMs === expected.ctimeMs;
+}
+
+/** Verify the credentials file on disk still matches the loaded/written fingerprint, ownership, and 600 mode (L207). */
+export function credentialsFingerprintMatches(dir: string, expected: CredentialsFileFingerprint): boolean {
+  return fileFingerprintMatches(join(dir, CREDENTIALS_FILE), expected);
 }
 
 export function readCredentialsWithFingerprint(dir: string): { credentials: CexWickStoredCredentials; fingerprint: CredentialsFileFingerprint } | null {

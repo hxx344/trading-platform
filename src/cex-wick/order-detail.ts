@@ -1,4 +1,4 @@
-// Read-only per-position order evidence for closed cex-wick positions.
+// Read-only per-position order evidence for cex-wick positions (open, attention, and closed).
 // Reads only local cex-wick.sqlite; never touches the engine, the exchanges, or any ledger column.
 import { ContractError } from '../contracts.ts';
 import { add, cmp, isZero, mul } from '../decimal.ts';
@@ -257,7 +257,6 @@ export function positionOrdersView(
 ): WickPositionOrdersView {
   const position = store.getPosition(positionId);
   if (!position || (query.mode !== null && position.mode !== query.mode)) throw unavailable();
-  if (position.status !== 'closed') throw new ContractError(409, 'position_open', '该仓位尚未结束，请在运行总览查看在途仓位');
   const mode = position.mode;
   const limit = Math.min(Math.max(1, Math.trunc(query.limit)), ORDER_DETAIL_MAX_LIMIT);
   let items: WickOrderDetailRow[];

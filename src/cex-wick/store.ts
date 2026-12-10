@@ -72,6 +72,7 @@ export interface WickStore {
   bindOrderPosition(clientOrderId: string, positionId: string, updatedAt: number): void;
   getOrder(clientOrderId: string): WickOrderRecord | null;
   claimOrderFill(order: WickOrderRecord, qty: string, avg: string | null, reportAt: number): { qty: string; notional: string } | null;
+  settleOrderAccounting(clientOrderId: string, accountedQty: string, accountedNotional: string | null, accountedAt: number): void;
   listUnaccountedOrders(): WickOrderRecord[];
   listActiveOrders(mode?: WickMode, venue?: CatchVenueId): WickOrderRecord[];
   listOrdersForPosition(positionId: string): WickOrderRecord[];
@@ -817,6 +818,10 @@ export function openWickStore(
       }
       stmtUpdateOrderFill.run(qty, amount, reportAt, order.clientOrderId);
       return growth === 0 && isZero(notional) ? null : { qty: sub(qty, order.accountedQty), notional };
+    },
+
+    settleOrderAccounting(clientOrderId: string, accountedQty: string, accountedNotional: string | null, accountedAt: number): void {
+      stmtUpdateOrderFill.run(accountedQty, accountedNotional, accountedAt, clientOrderId);
     },
 
     listUnaccountedOrders() {

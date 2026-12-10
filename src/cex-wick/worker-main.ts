@@ -3,13 +3,15 @@
 // Spawned by src/service/cex-wick-thread.ts with only proxy env vars & execArgv: [] (L207/L211).
 import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { isMainThread, parentPort, workerData } from 'node:worker_threads';
+import { join } from 'node:path';
 import { ContractError } from '../contracts.ts';
 import type { RunContext } from '../executor-module.ts';
+import { BITGET_ACCOUNT_FILE } from '../live/bitget-account.ts';
 import { createBinanceConnector } from '../live/binance.ts';
 import { WorkerClaimsClient, type WickL205Claims } from './claims.ts';
 import { WickEngine } from './engine.ts';
 import { readCatchVenueRemoteL205, readVenueBinanceL205, type L205ExclusionResult } from './scanner.ts';
-import { credentialsFingerprintMatches } from './setup.ts';
+import { credentialsFingerprintMatches, fileFingerprintMatches } from './setup.ts';
 import { sanitizeErrorText, type CatchVenueId, type VenueSymbolKey } from './types.ts';
 import { createBitgetVenueAdapter } from './venues/bitget-adapter.ts';
 import { createGateVenueAdapter } from './venues/gate-adapter.ts';
@@ -286,7 +288,14 @@ export const buildWickWorkerEngine: WickWorkerBuild = (data, hooks) => {
     || data.bitget?.source === 'platform';
 
   const fingerprint = data.credentialsFingerprint;
-  const intact = (): boolean => fingerprint !== null && credentialsFingerprintMatches(data.dataDir, fingerprint);
+  const platformBitgetFp = data.platformBitgetFingerprint ?? null;
+  const hasPlatformBitgetDiskWatch = data.bitget?.source === 'platform' && platformBitgetFp !== null;
+  const hasDiskWatch = !data.managed || hasPlatformBitgetDiskWatch;
+  const intact = (): boolean => {
+    if (!data.managed && (fingerprint === null || !credentialsFingerprintMatches(data.dataDir, fingerprint))) return false;
+    if (hasPlatformBitgetDiskWatch && !fileFingerprintMatches(join(data.dataDir, BITGET_ACCOUNT_FILE), platformBitgetFp!)) return false;
+    return true;
+  };
 
   let engineRef: WickEngine | null = null;
   const engine = new WickEngine({
@@ -302,14 +311,14 @@ export const buildWickWorkerEngine: WickWorkerBuild = (data, hooks) => {
     ...(needsClaimsArbiter ? { l205Claims: hooks.claims } : {}),
     adapters,
     binance,
-    beforeStartCheck: data.managed
+    beforeStartCheck: !hasDiskWatch
       ? undefined
       : () => {
           if (!intact()) {
-            throw new ContractError(409, 'credentials_missing', '磁盘上的 CEX 接针凭据文件已被移除、改写或权限异常，请重新录入账户凭据后再启动');
+            throw new ContractError(409, 'credentials_missing', '磁盘上的 CEX 接针凭据或平台 Bitget 账户文件已被移除、改写或权限异常，请重新录入或核对后再启动');
           }
         },
-    isCredentialsValid: data.managed ? undefined : intact,
+    isCredentialsValid: !hasDiskWatch ? undefined : intact,
     allowAutoResume: data.allowAutoResume,
     onAlert: hooks.notify,
     log: line => hooks.log(`[cex-wick] ${line}`),

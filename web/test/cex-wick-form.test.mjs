@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { DEFAULT_WICK_CONFIG, normalizeWickConfig } from '../../src/cex-wick/types.ts';
+import { insecurePage } from '../src/page-transport.ts';
 import {
   buildHistoryPath,
   canOperateWick,
@@ -145,4 +146,49 @@ test('路由、历史查询、选币筛选与实盘确认文案', () => {
   });
   assert.match(confirm, /Gate/);
   assert.doesNotMatch(confirm, /Bitget/);
+});
+
+test('validateDraft 与 validateSetupForm 拒绝新增档位参数越界与缺失 Binance 独立凭据', () => {
+  const badTrades = draftFromConfig(DEFAULT_WICK_CONFIG);
+  badTrades.venues.gate.minTrades24h = '-5';
+  assert.equal(validateDraft(badTrades).ok, false);
+
+  const badSlip = draftFromConfig(DEFAULT_WICK_CONFIG);
+  badSlip.venues.bitget.tierAMaxSlip5kBps = '0';
+  assert.equal(validateDraft(badSlip).ok, false);
+
+  const badDelay = draftFromConfig(DEFAULT_WICK_CONFIG);
+  badDelay.shadowHedgeDelayMs = '-1';
+  assert.equal(validateDraft(badDelay).ok, false);
+
+  const empty = initialSetupForm({
+    stage: 'none',
+    managed: false,
+    gate: { configured: false, source: null, accountName: null, accountId: null },
+    bitget: { configured: false, source: null, accountName: null, accountId: null },
+    platformBitgetAvailable: false,
+    platformBitgetAccountId: null,
+    binanceSource: null,
+    binanceAccountId: null,
+    binanceAccountMode: null,
+    oilBinanceAvailable: false,
+    oilBinanceAccountId: null,
+    oilBinanceAccountMode: null,
+    storedFileOnDisk: false,
+    confirmToken: null,
+    canManage: true,
+    manageBlockedReasons: [],
+    engineHalted: false,
+    error: null,
+    updatedAt: null,
+  });
+  empty.gateEnabled = true;
+  empty.gateApiKey = 'gk';
+  empty.gateApiSecret = 'gs';
+  empty.binanceSource = 'dedicated';
+  empty.binanceAccountId = '';
+  const missBn = validateSetupForm(empty, { ...empty, confirmToken: null, storedFileOnDisk: false, gate: { configured: false, source: null, accountName: null, accountId: null }, bitget: { configured: false, source: null, accountName: null, accountId: null }, stage: 'none', managed: false, platformBitgetAvailable: false, platformBitgetAccountId: null, binanceSource: null, binanceAccountId: null, binanceAccountMode: null, oilBinanceAvailable: false, oilBinanceAccountId: null, oilBinanceAccountMode: null, canManage: true, manageBlockedReasons: [], engineHalted: false, error: null, updatedAt: null });
+  assert.equal(missBn.ok, false);
+  assert.equal(insecurePage({ protocol: 'http:', hostname: '192.168.1.50' }), true);
+  assert.equal(insecurePage({ protocol: 'http:', hostname: '127.0.0.1' }), false);
 });

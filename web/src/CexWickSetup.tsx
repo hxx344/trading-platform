@@ -3,6 +3,7 @@ import { useState, type FormEvent } from 'react';
 import type { CexWickSetupView } from '../../src/cex-wick/setup.ts';
 import { api } from './api.ts';
 import { useDialogGuard } from './AppDialog.tsx';
+import { insecurePage } from './page-transport.ts';
 import { Callout } from './StateViews.tsx';
 import type { useWrite } from './varlighter/parts.tsx';
 import {
@@ -50,6 +51,16 @@ function SetupForm({
     setError(null);
     void api(SETUP_PATH, { body: checked.payload })
       .then(() => {
+        setForm(prev => ({
+          ...prev,
+          gateApiKey: '',
+          gateApiSecret: '',
+          bitgetApiKey: '',
+          bitgetApiSecret: '',
+          bitgetPassphrase: '',
+          binanceApiKey: '',
+          binanceApiSecret: '',
+        }));
         onDone();
       })
       .catch(cause => {
@@ -61,8 +72,14 @@ function SetupForm({
   };
 
   const isReplace = setup.gate.configured || setup.bitget.configured;
+  const pageInsecure = typeof window !== 'undefined' && insecurePage(window.location);
 
   return <form className="cw-stack" data-cex-wick-setup-form onSubmit={handleSubmit}>
+    {pageInsecure ? (
+      <Callout tone="warning">
+        <strong>当前页面使用明文 HTTP 连接</strong>：建议仅通过本机回环（127.0.0.1 / localhost）或 HTTPS 访问，避免 API 密钥与口令在网络传输中暴露。
+      </Callout>
+    ) : null}
     {error ? <Callout tone="error"><strong>无法保存账户凭据</strong>：{error}</Callout> : null}
 
     <fieldset className="cw-fieldset">

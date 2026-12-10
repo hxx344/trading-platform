@@ -737,6 +737,15 @@ export function createBitgetWickRest(options: BitgetWickRestOptions = {}) {
       if (!/^[A-Za-z0-9]{1,32}$/.test(request.clientOrderId)) {
         throw new CatchVenueOrderError('bitget', 'not-sent', `Bitget clientOid 无效: ${request.clientOrderId}`);
       }
+      let spec: VenueContractSummary;
+      try {
+        spec = await this.limitRule(request.symbol, { signal });
+        if (!isMultiple(request.quantity, spec.quantityStep) || cmp(request.quantity, spec.minQuantity) < 0 || cmp(request.quantity, spec.maxQuantity) > 0) {
+          throw new Error('数量不满足合约规则');
+        }
+      } catch (err) {
+        throw new CatchVenueOrderError('bitget', 'not-sent', `Bitget 市价下单参数拒绝：${describe(err)}`);
+      }
       const body = {
         symbol: resolved.venueSymbol,
         productType: BITGET_PRODUCT_TYPE,
@@ -965,9 +974,24 @@ export function createBitgetWickRest(options: BitgetWickRestOptions = {}) {
       const { reply, outcome } = await signedCall('POST', '/api/v2/mix/order/cancel-order', body, signal, beforeSend);
       if (outcome === 'not-found' || outcome === 'nothing-to-cancel') return { missing: true };
       if (outcome !== 'ok') throw buildBitgetFailure(reply, outcome, '撤单');
+      const ackData = isRecord(reply.data) ? reply.data : null;
+      if (!ackData
+        || (ackData.clientOid !== undefined && ackData.clientOid !== null && ackData.clientOid !== '' && ackData.clientOid !== clientOrderId)
+        || (byId && ackData.orderId !== undefined && ackData.orderId !== null && String(ackData.orderId) !== orderId)) {
+        throw new CatchVenueOrderError('bitget', 'uncertain', 'Bitget 撤单应答与原单身份不符');
+      }
       let queried: VenueOrderReport | null;
       try {
         queried = await findOrderInternal(symbol, clientOrderId, signal, orderId);
+        if (!queried && !signal.aborted) {
+          await new Promise<void>(resolve => {
+            const t = setTimeout(resolve, 50);
+            t.unref?.();
+          });
+          if (!signal.aborted) {
+            queried = await findOrderInternal(symbol, clientOrderId, signal, orderId);
+          }
+        }
       } catch (err) {
         throw new CatchVenueOrderError('bitget', 'uncertain', `Bitget 撤单已受理，但查单确认失败：${describe(err)}`);
       }
@@ -986,15 +1010,24 @@ export function createBitgetWickRest(options: BitgetWickRestOptions = {}) {
         beforeSend();
         return;
       }
-      const orderIdList = matching.map(o => ({ orderId: o.orderId }));
-      const { reply, outcome } = await signedCall('POST', '/api/v2/mix/order/batch-cancel-orders', {
-        symbol: resolved.venueSymbol,
-        productType: BITGET_PRODUCT_TYPE,
-        marginCoin: 'USDT',
-        orderIdList,
-      }, signal, beforeSend);
-      if (outcome !== 'ok' && outcome !== 'nothing-to-cancel' && outcome !== 'not-found') {
-        throw buildBitgetFailure(reply, outcome, '整币撤单');
+      const MAX_BATCH_CANCEL = 50;
+      let guardExecuted = false;
+      const runBeforeSendOnce = () => {
+        if (guardExecuted) return;
+        guardExecuted = true;
+        beforeSend();
+      };
+      for (let i = 0; i < matching.length; i += MAX_BATCH_CANCEL) {
+        const orderIdList = matching.slice(i, i + MAX_BATCH_CANCEL).map(o => ({ orderId: o.orderId }));
+        const { reply, outcome } = await signedCall('POST', '/api/v2/mix/order/batch-cancel-orders', {
+          symbol: resolved.venueSymbol,
+          productType: BITGET_PRODUCT_TYPE,
+          marginCoin: 'USDT',
+          orderIdList,
+        }, signal, runBeforeSendOnce);
+        if (outcome !== 'ok' && outcome !== 'nothing-to-cancel' && outcome !== 'not-found') {
+          throw buildBitgetFailure(reply, outcome, '整币撤单');
+        }
       }
     },
 

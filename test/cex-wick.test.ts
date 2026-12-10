@@ -488,3 +488,174 @@ test('Cold-start cancels orphan orders per venue, halts on unresolved hedge, and
     cleanDir(dir);
   }
 });
+
+test('Two-venue sequential reconcileAllVenues enforces global maxTotalNotionalUsd and trims excess on cap reduction', async () => {
+  const dir = tempDir();
+  let clock = 1_700_100_000_000;
+  let mono = 60_000;
+  const gate = makeFakeVenueRig('gate', () => clock);
+  const bitget = makeFakeVenueRig('bitget', () => clock);
+  const sim = createSimulatedVenues(() => clock);
+  const feed = new BinanceBookFeed({ now: () => clock, monoNow: () => mono });
+  const scanner = new UniverseScanner({ venues: {}, l205Check: async () => ({ blockedFor: () => null, blockedSymbols: [] }) });
+  scanner.scan = async () => makeDualUniverse(clock);
+
+  const engine = new WickEngine({
+    dataDir: dir,
+    gateAccountId: 'gate-uid-1',
+    bitgetAccountId: 'bg-uid-1',
+    binanceSource: 'oil',
+    binanceBinding: OIL_BINDING,
+    adapters: { gate: gate.adapter, bitget: bitget.adapter },
+    binance: sim.binance,
+    feed,
+    scanner,
+    venueStreamWarmupMs: 0,
+    now: () => clock,
+  });
+
+  try {
+    await engine.initialize(new AbortController().signal);
+    const s0 = engine.stateView();
+    const cfgCap600 = {
+      ...s0.config,
+      maxTotalNotionalUsd: 600,
+      maxActiveSymbols: 2,
+      venues: {
+        gate: { ...s0.config.venues.gate, maxTotalNotionalUsd: 1000, tierA: { ...s0.config.venues.gate.tierA, notionalUsd: 200, maxSymbolSideUsd: 200 } },
+        bitget: { ...s0.config.venues.bitget, maxTotalNotionalUsd: 1000, tierA: { ...s0.config.venues.bitget.tierA, notionalUsd: 200, maxSymbolSideUsd: 200 } },
+      },
+    };
+    const s1 = await engine.saveConfig({ requestId: 'cap-cfg-1', expectedRevision: s0.configRevision, config: cfgCap600 }, 'sess-cap');
+    await engine.start({ requestId: 'cap-start', mode: 'shadow', expectedRevision: s1.configRevision, expectedSessionId: s1.sessionId }, 'sess-cap');
+
+    feed.ingestPayload({ stream: 'btcusdt@bookTicker', data: { u: 1, s: 'BTCUSDT', b: '50000', B: '1', a: '50001', A: '1', T: clock } });
+    feed.ingestPayload({ stream: 'wifusdt@bookTicker', data: { u: 1, s: 'WIFUSDT', b: '2.000', B: '500', a: '2.002', A: '500', T: clock } });
+    gate.emitBook('WIFUSDT', '2.000', '2.001');
+    bitget.emitBook('WIFUSDT', '2.000', '2.001');
+
+    clock += 100;
+    mono += 100;
+    await engine.stepOnce(new AbortController().signal);
+    const v1 = engine.stateView();
+    const totalQuoteNotional1 = v1.activeQuotes.reduce((sum, q) => sum + Number(q.price ?? 0) * Number(q.qty ?? 0), 0);
+    assert.ok(totalQuoteNotional1 > 0 && totalQuoteNotional1 <= 600, `global quote notional must stay <= 600, got ${totalQuoteNotional1}`);
+    assert.equal(v1.venues.gate.activeOrders + v1.venues.bitget.activeOrders, 2);
+
+    clock += 500;
+    mono += 500;
+    feed.ingestPayload({ stream: 'btcusdt@bookTicker', data: { u: 2, s: 'BTCUSDT', b: '50000', B: '1', a: '50001', A: '1', T: clock } });
+    feed.ingestPayload({ stream: 'wifusdt@bookTicker', data: { u: 2, s: 'WIFUSDT', b: '2.000', B: '500', a: '2.002', A: '500', T: clock } });
+    gate.emitBook('WIFUSDT', '2.000', '2.001');
+    bitget.emitBook('WIFUSDT', '2.000', '2.001');
+    await engine.saveConfig({
+      requestId: 'cap-cfg-2',
+      expectedRevision: v1.configRevision,
+      config: { ...cfgCap600, maxTotalNotionalUsd: 200 },
+    }, 'sess-cap');
+    await engine.stepOnce(new AbortController().signal);
+    const v2 = engine.stateView();
+    assert.equal(v2.activeQuotes.length, 0);
+  } finally {
+    await engine.drain();
+    cleanDir(dir);
+  }
+});
+
+test('recoverUnsettledHedges never reopens dismissed closed position, and live stop blocks on unsettled hedge', async () => {
+  const dir = tempDir();
+  const clock = 1_700_200_000_000;
+
+  const preStore = openWickStore(dir, () => clock, {
+    gateAccountId: 'gate-uid-1',
+    gateSource: 'dedicated',
+    bitgetAccountId: 'bg-uid-1',
+    bitgetSource: 'dedicated',
+    binanceSource: 'oil',
+    binanceAccountId: OIL_BINDING.accountId,
+  });
+  preStore.upsertPosition({
+    id: 'pos-dismissed-closed-1',
+    venue: 'gate',
+    mode: 'live',
+    symbol: 'WIFUSDT',
+    direction: 'long_catch',
+    status: 'closed',
+    catchQty: '50',
+    catchAvgPrice: '2.0',
+    catchClosedQty: '0',
+    catchCloseAvgPrice: null,
+    binanceQty: '0',
+    binanceAvgPrice: null,
+    binanceClosedQty: '0',
+    binanceCloseAvgPrice: null,
+    residualQty: '50',
+    catchMakerFeeRate: '0.0002',
+    catchTakerFeeRate: '0.0005',
+    binanceTakerFeeRate: '0.0004',
+    entrySpreadBps: null,
+    exitSpreadBps: null,
+    realizedPnlUsd: null,
+    feesUsd: null,
+    netPnlUsd: null,
+    openedAt: clock - 10_000,
+    hedgedAt: null,
+    unwindingAt: null,
+    closedAt: clock - 5_000,
+    attentionReason: '人工核对归档：已确认',
+    updatedAt: clock - 5_000,
+  });
+  preStore.insertHedge({
+    clientOrderId: 'cwh-dangling-1',
+    positionId: 'pos-dismissed-closed-1',
+    venue: 'gate',
+    mode: 'live',
+    role: 'hedge',
+    attempt: 1,
+    symbol: 'WIFUSDT',
+    side: 'sell',
+    orderType: 'LIMIT_IOC',
+    limitPrice: '1.99',
+    qty: '50',
+    filledQty: '0',
+    avgPrice: null,
+    feeUsd: null,
+    status: 'unknown',
+    remoteId: null,
+    sentAt: clock - 9_000,
+    ackAt: null,
+    fillTriggerAt: clock - 9_000,
+    error: 'timeout',
+  });
+  preStore.close();
+
+  const gate = makeFakeVenueRig('gate', () => clock);
+  const bitget = makeFakeVenueRig('bitget', () => clock);
+  const sim = createSimulatedVenues(() => clock);
+  sim.binance.query = async () => { throw new Error('binance unreachable'); };
+
+  const engine = new WickEngine({
+    dataDir: dir,
+    gateAccountId: 'gate-uid-1',
+    bitgetAccountId: 'bg-uid-1',
+    binanceSource: 'oil',
+    binanceBinding: OIL_BINDING,
+    adapters: { gate: gate.adapter, bitget: bitget.adapter },
+    binance: sim.binance,
+    now: () => clock,
+  });
+
+  try {
+    await engine.initialize(new AbortController().signal);
+    assert.equal(engine.isHalted(), true);
+    assert.equal(engine.store.getPosition('pos-dismissed-closed-1')!.status, 'closed');
+    assert.equal(engine.store.listAttentionPositions().length, 0);
+
+    const s = engine.stateView();
+    const ok = await engine.stop({ requestId: 'live-stop-blocked', expectedSessionId: s.sessionId }, 's1').catch(() => null);
+    assert.equal(ok, null);
+  } finally {
+    await engine.drain();
+    cleanDir(dir);
+  }
+});

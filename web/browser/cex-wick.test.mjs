@@ -453,12 +453,21 @@ describe('cex-wick browser', { concurrency: 2 }, () => {
 
     for (const [label, size] of [['desktop-1280', viewport], ['mobile-390', mobile]]) {
       const page = await openPage(t, browser, site, size);
+      const postedPaths = [];
+      page.on('request', req => {
+        if (req.method() === 'POST') postedPaths.push(new URL(req.url()).pathname);
+      });
 
       await page.goto(`${site.origin}/#/cex-wick`);
       await page.locator('[data-venue-card="gate"]').waitFor();
       await page.locator('[data-venue-card="bitget"]').waitFor();
       await page.getByText('今日实盘净盈亏').first().waitFor();
       await page.getByText('待人工核对仓位').first().waitFor();
+      if (label === 'desktop-1280') {
+        await page.locator('[data-cex-wick-attention] button', { hasText: '明细' }).first().click();
+        await page.locator('[data-cex-wick-order-detail]').waitFor();
+        await page.getByRole('button', { name: '关闭明细', exact: true }).click();
+      }
       await checkLayout(page, `${label}:overview`);
 
       await page.goto(`${site.origin}/#/cex-wick/universe`);
@@ -471,12 +480,15 @@ describe('cex-wick browser', { concurrency: 2 }, () => {
       await page.goto(`${site.origin}/#/cex-wick/settings`);
       await page.locator('[data-cex-wick-account-card]').waitFor();
       await page.locator('[data-cex-wick-config-form]').waitFor();
+      assert.ok(await page.locator('[data-venue-config="gate"] input').count() >= 24);
       await checkLayout(page, `${label}:settings`);
 
       if (label === 'desktop-1280') {
         await page.locator('[data-save-config]').click();
         await page.getByText('策略与双所参数已保存生效').first().waitFor();
         assert.equal(mock.savedConfigs.length, 1);
+        assert.ok(postedPaths.includes('/api/trade-requests/v1/write/cex-wick/config'));
+        assert.equal(postedPaths.includes('/api/cex-wick/config'), false);
       }
 
       await page.goto(`${site.origin}/#/cex-wick/history`);
@@ -486,6 +498,15 @@ describe('cex-wick browser', { concurrency: 2 }, () => {
       await page.locator('[data-cex-wick-order-detail]').waitFor();
       await page.getByRole('button', { name: 'Binance 对冲腿' }).click();
       await page.getByText('cwh-wif-hedge-1').first().waitFor();
+      if (label === 'desktop-1280') {
+        await page.locator('[data-cex-wick-recording] summary').click();
+        await page.locator('[data-recording-table]').selectOption('trades');
+        assert.equal(await page.locator('[data-recording-venue] option[value="binance"]').isDisabled(), true);
+        await page.locator('[data-recording-pick-symbol="WIFUSDT"]').click();
+        await page.locator('[data-recording-table]').selectOption('books');
+        await page.locator('[data-recording-query]').click();
+        await page.locator('[data-cex-wick-recording]').getByText('插针触发').first().waitFor();
+      }
       await checkLayout(page, `${label}:history`);
 
       // 旧 #/aster-wick 路由必须无报错回落到默认运行状态页
@@ -516,6 +537,7 @@ describe('cex-wick browser', { concurrency: 2 }, () => {
     const desktopPage = await openPage(t, browser, site, viewport);
     await desktopPage.goto(`${site.origin}/#/cex-wick`);
     await desktopPage.locator('[data-cex-wick-setup]').waitFor();
+    assert.equal(await desktopPage.getByText('当前页面使用明文 HTTP 连接').count(), 0);
     await desktopPage.locator('[data-setup-gate-key]').fill('gate-demo-key-1');
     await desktopPage.locator('[data-setup-gate-secret]').fill('gate-demo-secret-1');
     await desktopPage.locator('[data-setup-submit]').click();

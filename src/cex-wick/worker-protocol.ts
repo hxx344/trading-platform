@@ -28,6 +28,7 @@ export interface WickWorkerData {
   managed: boolean;
   allowAutoResume: boolean;
   credentialsFingerprint: CredentialsFileFingerprint | null;
+  platformBitgetFingerprint?: CredentialsFileFingerprint | null;
   gate?: WickWorkerVenueData<GateCredentials>;
   bitget?: WickWorkerVenueData<BitgetCredentials>;
   binanceSource: 'oil' | 'dedicated';

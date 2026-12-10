@@ -61,7 +61,9 @@ export function createBitgetVenueAdapter(options: BitgetVenueAdapterOptions): Ca
     accountId: options.accountId,
     orderPrefix: BITGET_ORDER_PREFIX,
     maxBatchOrders: 20,
-    supportsInPlaceModify: true,
+    // Bitget /api/v2/mix/order/modify-order 实盘改单可能更换 orderId 且复用 clientOid 可能触发 45034 拒单（待实测 docs/cex-wick.md §5.3），
+    // 在确认前安全回退撤后重挂，避免 assertWickReport 误判订单身份不符停机。
+    supportsInPlaceModify: false,
 
     allLimitRules: opts => rest.allLimitRules(opts),
     limitRule: (symbol, opts) => rest.limitRule(symbol, opts),

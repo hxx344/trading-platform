@@ -16,7 +16,7 @@ import type {
   WickRecordingSessionRow,
   WickRecordingSummary,
 } from '../../src/cex-wick/types.ts';
-import { api } from './api.ts';
+import { api, writeTradeRequest } from './api.ts';
 import { useDialogGuard } from './AppDialog.tsx';
 import { AccountCredentialsCard, CexWickSetupPanel } from './CexWickSetup.tsx';
 import { DomainTradeRecovery } from './DomainTradeRecovery.tsx';
@@ -107,6 +107,7 @@ export function CexWickPage({ tab, onExpired }: { tab: CexWickTab; onExpired: ()
     onExpired,
   });
   const payload = live.data;
+  const pollStale = Boolean(payload && (live.status === 'error' || live.status === 'offline'));
   const activeState = hasActiveWickEngine(payload) ? payload : null;
 
   useEffect(() => {
@@ -226,6 +227,12 @@ export function CexWickPage({ tab, onExpired }: { tab: CexWickTab; onExpired: ()
       </Callout>
     ) : null}
 
+    {pollStale ? (
+      <Callout tone="warning" action={{ label: '立即重试', onClick: () => void refreshAll() }}>
+        <strong>状态轮询中断（{live.error?.message ?? '网络离线'}）</strong>：当前展示的为上次轮询快照，为避免误操作已锁定常规启停与配置写入。
+      </Callout>
+    ) : null}
+
     {!payload ? (
       live.status === 'error' || live.status === 'offline'
         ? <StatePanel kind="error" title="读取 CEX 接针模块失败" detail={live.error?.message ?? '网络离线或模块未挂载'} />
@@ -234,9 +241,9 @@ export function CexWickPage({ tab, onExpired }: { tab: CexWickTab; onExpired: ()
       <CexWickSetupPanel setup={payload.setup} onChanged={refreshStateOnly} />
     ) : (
       <>
-        {tab === 'overview' ? <OverviewTab state={activeState} write={write} refreshAll={refreshAll} /> : null}
+        {tab === 'overview' ? <OverviewTab state={activeState} write={write} refreshAll={refreshAll} onExpired={onExpired} pollStale={pollStale} /> : null}
         {tab === 'universe' ? <UniverseTab state={activeState} reloadKey={universeReloadKey} onExpired={onExpired} /> : null}
-        {tab === 'settings' ? <SettingsTab state={activeState} setup={payload.setup} write={write} onRefresh={refreshAll} onSetupChanged={refreshStateOnly} /> : null}
+        {tab === 'settings' ? <SettingsTab state={activeState} setup={payload.setup} write={write} onRefresh={refreshAll} onSetupChanged={refreshStateOnly} pollStale={pollStale} /> : null}
         {tab === 'history' ? <HistoryTab state={activeState} reloadKey={historyReloadKey} onExpired={onExpired} /> : null}
       </>
     )}
@@ -249,10 +256,14 @@ function OverviewTab({
   state,
   write,
   refreshAll,
+  onExpired,
+  pollStale,
 }: {
   state: WickStateView & CexWickThreadView;
   write: WriteHandle;
   refreshAll: () => Promise<void>;
+  onExpired: () => void;
+  pollStale: boolean;
 }) {
   const dialog = useDialogGuard();
   const [detailPos, setDetailPos] = useState<WickPositionRecord | null>(null);
@@ -278,15 +289,13 @@ function OverviewTab({
       () => submitDomainTrade<WickStateView>(
         'cex-wick',
         'start',
-        requestId => api(STATE_PATH.replace('/state', '/start'), {
-          body: {
-            requestId,
-            mode,
-            confirmLive: mode === 'live',
-            clearHalt,
-            expectedRevision: state.configRevision,
-            expectedSessionId: state.sessionId,
-          },
+        requestId => writeTradeRequest('/api/cex-wick/start', {
+          requestId,
+          mode,
+          confirmLive: mode === 'live',
+          clearHalt,
+          expectedRevision: state.configRevision,
+          expectedSessionId: state.sessionId,
         }),
         { accepts: reply => typeof reply?.status === 'string' },
       ),
@@ -305,7 +314,7 @@ function OverviewTab({
       () => submitDomainTrade<WickStateView>(
         'cex-wick',
         'pause',
-        requestId => api('/api/cex-wick/pause', { body: { requestId, expectedSessionId: state.sessionId } }),
+        requestId => writeTradeRequest('/api/cex-wick/pause', { requestId, expectedSessionId: state.sessionId }),
         { accepts: reply => typeof reply?.status === 'string' },
       ),
       res => {
@@ -322,7 +331,7 @@ function OverviewTab({
       () => submitDomainTrade<WickStateView>(
         'cex-wick',
         'stop',
-        requestId => api('/api/cex-wick/stop', { body: { requestId, expectedSessionId: state.sessionId } }),
+        requestId => writeTradeRequest('/api/cex-wick/stop', { requestId, expectedSessionId: state.sessionId }),
         {
           accepts: reply => typeof reply?.status === 'string',
           stop: {
@@ -360,7 +369,7 @@ function OverviewTab({
       () => submitDomainTrade<WickStateView>(
         'cex-wick',
         'emergency-cancel',
-        requestId => api('/api/cex-wick/emergency-cancel', { body: { requestId, expectedSessionId: state.sessionId } }),
+        requestId => writeTradeRequest('/api/cex-wick/emergency-cancel', { requestId, expectedSessionId: state.sessionId }),
         { accepts: reply => typeof reply?.status === 'string' },
       ),
       res => {
@@ -394,8 +403,10 @@ function OverviewTab({
       () => submitDomainTrade<WickStateView>(
         'cex-wick',
         'config',
-        requestId => api('/api/cex-wick/config', {
-          body: { requestId, expectedRevision: state.configRevision, config: nextConfig },
+        requestId => writeTradeRequest('/api/cex-wick/config', {
+          requestId,
+          expectedRevision: state.configRevision,
+          config: nextConfig,
         }),
         { accepts: reply => typeof reply?.configRevision === 'number' },
       ),
@@ -418,8 +429,9 @@ function OverviewTab({
       () => submitDomainTrade<WickPositionRecord>(
         'cex-wick',
         'unwind',
-        requestId => api(`/api/cex-wick/positions/${encodeURIComponent(pos.id)}/unwind`, {
-          body: { requestId, expectedSessionId: state.sessionId },
+        requestId => writeTradeRequest(`/api/cex-wick/positions/${encodeURIComponent(pos.id)}/unwind`, {
+          requestId,
+          expectedSessionId: state.sessionId,
         }),
         { accepts: reply => typeof reply?.id === 'string' },
       ),
@@ -442,8 +454,9 @@ function OverviewTab({
       () => submitDomainTrade<WickPositionRecord>(
         'cex-wick',
         'dismiss',
-        requestId => api(`/api/cex-wick/positions/${encodeURIComponent(pos.id)}/dismiss`, {
-          body: { requestId, note: '页面人工核清关闭' },
+        requestId => writeTradeRequest(`/api/cex-wick/positions/${encodeURIComponent(pos.id)}/dismiss`, {
+          requestId,
+          note: '页面人工核清关闭',
         }),
         { accepts: reply => typeof reply?.id === 'string' },
       ),
@@ -501,7 +514,7 @@ function OverviewTab({
             <button
               type="button"
               className="button secondary"
-              disabled={!opGate.ok || write.busy !== null}
+              disabled={!opGate.ok || pollStale || write.busy !== null}
               onClick={() => void startMode('shadow')}
               data-action-start-shadow
             >
@@ -512,7 +525,7 @@ function OverviewTab({
             <button
               type="button"
               className="button primary"
-              disabled={!opGate.ok || write.busy !== null}
+              disabled={!opGate.ok || pollStale || write.busy !== null}
               onClick={() => void startMode('live')}
               data-action-start-live
             >
@@ -524,7 +537,7 @@ function OverviewTab({
               <button
                 type="button"
                 className="button secondary"
-                disabled={Boolean(state.thread && (!state.thread.running || !state.thread.ready || state.thread.restarting)) || write.busy !== null}
+                disabled={pollStale || Boolean(state.thread && (!state.thread.running || !state.thread.ready || state.thread.restarting)) || write.busy !== null}
                 onClick={() => void startMode('shadow', true)}
                 data-action-resume-shadow
               >
@@ -533,7 +546,7 @@ function OverviewTab({
               <button
                 type="button"
                 className="button primary"
-                disabled={Boolean(state.thread && (!state.thread.running || !state.thread.ready || state.thread.restarting)) || write.busy !== null}
+                disabled={pollStale || Boolean(state.thread && (!state.thread.running || !state.thread.ready || state.thread.restarting)) || write.busy !== null}
                 onClick={() => void startMode('live', true)}
                 data-action-resume-live
               >
@@ -542,13 +555,13 @@ function OverviewTab({
             </>
           ) : null}
           {(isShadow || isLive) ? (
-            <button type="button" className="button secondary" disabled={write.busy !== null} onClick={pause} data-action-pause>
+            <button type="button" className="button secondary" disabled={pollStale || write.busy !== null} onClick={pause} data-action-pause>
               暂停接针
             </button>
           ) : null}
           {!isStopped ? (
             <>
-              <button type="button" className="button secondary" disabled={write.busy !== null} onClick={stop} data-action-stop>
+              <button type="button" className="button secondary" disabled={pollStale || write.busy !== null} onClick={stop} data-action-stop>
                 优雅停止
               </button>
               <button type="button" className="button danger" disabled={write.busy !== null} onClick={() => void emergencyCancel()} data-action-emergency>
@@ -600,7 +613,7 @@ function OverviewTab({
         <VenueStatusCard
           key={venueId}
           venueState={state.venues[venueId]}
-          busy={write.busy !== null}
+          busy={pollStale || write.busy !== null}
           onToggle={() => void toggleVenue(venueId)}
         />
       ))}
@@ -755,7 +768,7 @@ function OverviewTab({
     </section>
 
     {detailPos ? (
-      <PositionOrdersPanel key={detailPos.id} position={detailPos} onClose={() => setDetailPos(null)} onExpired={refreshAll} />
+      <PositionOrdersPanel key={detailPos.id} position={detailPos} onClose={() => setDetailPos(null)} onExpired={onExpired} />
     ) : null}
   </div>;
 }
@@ -1032,12 +1045,14 @@ function SettingsTab({
   write,
   onRefresh,
   onSetupChanged,
+  pollStale,
 }: {
   state: WickStateView;
   setup: CexWickPageProps['setup'];
   write: WriteHandle;
   onRefresh: () => Promise<void>;
   onSetupChanged: () => Promise<void>;
+  pollStale: boolean;
 }) {
   const [draft, setDraft] = useState<WickConfigDraft>(() => draftFromConfig(state.config));
   const [dirty, setDirty] = useState(false);
@@ -1081,22 +1096,32 @@ function SettingsTab({
 
   const handleSave = (event: React.FormEvent) => {
     event.preventDefault();
-    if (!validation.ok || write.busyRef.current !== null) return;
-    const expectedRev = state.configRevision;
+    if (!validation.ok || pollStale || write.busyRef.current !== null) return;
+    const expectedRev = baseRevisionRef.current;
     void write.run(
       'save-config',
-      () => submitDomainTrade<WickStateView>(
-        'cex-wick',
-        'config',
-        requestId => api('/api/cex-wick/config', {
-          body: { requestId, expectedRevision: expectedRev, config: validation.config },
-        }),
-        { accepts: reply => typeof reply?.configRevision === 'number' },
-      ),
+      async () => {
+        const res = await submitDomainTrade<WickStateView>(
+          'cex-wick',
+          'config',
+          requestId => writeTradeRequest('/api/cex-wick/config', {
+            requestId,
+            expectedRevision: expectedRev,
+            config: validation.config,
+          }),
+          { accepts: reply => typeof reply?.configRevision === 'number' },
+        );
+        try { await onRefresh(); } catch { /* ignore refresh failure after save */ }
+        return res;
+      },
       res => {
+        if (res.state === 'cancelled') return { tone: 'warning', text: '已取消保存参数' };
+        if (res.state === 'submitted') {
+          setDraft(draftFromConfig(res.value.config));
+          baseRevisionRef.current = res.value.configRevision;
+        }
         setDirty(false);
         setServerUpdatedWhileDirty(false);
-        void onRefresh();
         return res.state === 'recovered' ? confirmedDomainTrade(res.requestId) : '策略与双所参数已保存生效';
       },
     );
@@ -1227,7 +1252,7 @@ function SettingsTab({
             <button
               type="submit"
               className="button primary"
-              disabled={!validation.ok || write.busy !== null}
+              disabled={!validation.ok || pollStale || write.busy !== null}
               data-save-config
             >
               {write.busy === 'save-config' ? '保存中…' : '保存并应用策略参数'}
@@ -1267,18 +1292,25 @@ function VenueConfigFieldset({
       <FieldInput label={`${title} 最小 24h 成交额（USD）`} value={draft.minVol24hUsd} onChange={v => onChange('minVol24hUsd', v)} />
       <FieldInput label={`${title} 最小 ±50bps 深度`} value={draft.minDepth50BpsUsd} onChange={v => onChange('minDepth50BpsUsd', v)} />
       <FieldInput label={`${title} 最大盘口点差（bps）`} value={draft.maxSpreadBps} onChange={v => onChange('maxSpreadBps', v)} />
+      <FieldInput label={`${title} 最小 24h 成交笔数`} value={draft.minTrades24h} onChange={v => onChange('minTrades24h', v)} />
       <FieldInput label={`${title} 杠杆（1–20x）`} value={draft.leverage} onChange={v => onChange('leverage', v)} />
       <FieldInput label={`${title} 场所持仓上限（USD）`} value={draft.maxTotalNotionalUsd} onChange={v => onChange('maxTotalNotionalUsd', v)} />
       <FieldInput label={`${title} 同时最多持仓币种`} value={draft.maxActiveSymbols} onChange={v => onChange('maxActiveSymbols', v)} />
       <FieldInput label={`${title} 最低可用保证金比`} value={draft.minFreeMarginRatio} onChange={v => onChange('minFreeMarginRatio', v)} />
       <FieldInput label={`${title} Maker 费率（%，如 0.02）`} value={draft.makerFeeRatePct} onChange={v => onChange('makerFeeRatePct', v)} />
       <FieldInput label={`${title} Taker 费率（%，如 0.05）`} value={draft.takerFeeRatePct} onChange={v => onChange('takerFeeRatePct', v)} />
+      <FieldInput label={`${title} A 档最低 50bps 深度`} value={draft.tierAMinDepth50BpsUsd} onChange={v => onChange('tierAMinDepth50BpsUsd', v)} />
+      <FieldInput label={`${title} A 档 5k 最大滑点（bps）`} value={draft.tierAMaxSlip5kBps} onChange={v => onChange('tierAMaxSlip5kBps', v)} />
       <FieldInput label={`${title} A 档偏离（bps）`} value={draft.tierABps} onChange={v => onChange('tierABps', v)} />
       <FieldInput label={`${title} A 档单笔额（USD）`} value={draft.tierANotionalUsd} onChange={v => onChange('tierANotionalUsd', v)} />
       <FieldInput label={`${title} A 档单币侧上限`} value={draft.tierAMaxSymbolSideUsd} onChange={v => onChange('tierAMaxSymbolSideUsd', v)} />
+      <FieldInput label={`${title} B 档最低 50bps 深度`} value={draft.tierBMinDepth50BpsUsd} onChange={v => onChange('tierBMinDepth50BpsUsd', v)} />
+      <FieldInput label={`${title} B 档 2k 最大滑点（bps）`} value={draft.tierBMaxSlip2kBps} onChange={v => onChange('tierBMaxSlip2kBps', v)} />
       <FieldInput label={`${title} B 档偏离（bps）`} value={draft.tierBBps} onChange={v => onChange('tierBBps', v)} />
       <FieldInput label={`${title} B 档单笔额（USD）`} value={draft.tierBNotionalUsd} onChange={v => onChange('tierBNotionalUsd', v)} />
       <FieldInput label={`${title} B 档单币侧上限`} value={draft.tierBMaxSymbolSideUsd} onChange={v => onChange('tierBMaxSymbolSideUsd', v)} />
+      <FieldInput label={`${title} C 档最低 50bps 深度`} value={draft.tierCMinDepth50BpsUsd} onChange={v => onChange('tierCMinDepth50BpsUsd', v)} />
+      <FieldInput label={`${title} C 档 500u 最大滑点（bps）`} value={draft.tierCMaxSlip500Bps} onChange={v => onChange('tierCMaxSlip500Bps', v)} />
       <FieldInput label={`${title} C 档偏离（bps）`} value={draft.tierCBps} onChange={v => onChange('tierCBps', v)} />
       <FieldInput label={`${title} C 档单笔额（0 禁用）`} value={draft.tierCNotionalUsd} onChange={v => onChange('tierCNotionalUsd', v)} />
       <FieldInput label={`${title} C 档单币侧上限`} value={draft.tierCMaxSymbolSideUsd} onChange={v => onChange('tierCMaxSymbolSideUsd', v)} />
@@ -1311,7 +1343,10 @@ function HistoryTab({
   const [nextBefore, setNextBefore] = useState<string | null>(null);
   const [hasMore, setHasMore] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
+  const [loadMoreError, setLoadMoreError] = useState<string | null>(null);
   const [detailPos, setDetailPos] = useState<WickPositionRecord | null>(null);
+  const filterGenRef = useRef(0);
+  const loadMoreAbortRef = useRef<AbortController | null>(null);
 
   const historyPath = useMemo(
     () => buildHistoryPath({ mode: modeFilter, venue: venueFilter, limit: 30 }),
@@ -1326,10 +1361,17 @@ function HistoryTab({
   const prevReloadKeyRef = useRef(reloadKey);
 
   useEffect(() => {
+    filterGenRef.current += 1;
+    loadMoreAbortRef.current?.abort();
+    loadMoreAbortRef.current = null;
     setExtraItems([]);
     setNextBefore(null);
     setHasMore(false);
+    setLoadingMore(false);
+    setLoadMoreError(null);
   }, [historyPath]);
+
+  useEffect(() => () => { loadMoreAbortRef.current?.abort(); }, []);
 
   useEffect(() => {
     if (histRes.data && extraItems.length === 0) {
@@ -1355,16 +1397,26 @@ function HistoryTab({
 
   const loadMore = async () => {
     if (!nextBefore || loadingMore) return;
+    loadMoreAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    loadMoreAbortRef.current = ctrl;
+    const gen = filterGenRef.current;
     setLoadingMore(true);
+    setLoadMoreError(null);
     try {
       const page = await api<HistoryPayload>(
         buildHistoryPath({ mode: modeFilter, venue: venueFilter, limit: 30, before: nextBefore }),
+        { signal: ctrl.signal },
       );
+      if (ctrl.signal.aborted || gen !== filterGenRef.current) return;
       setExtraItems(prev => [...prev, ...page.items]);
       setNextBefore(page.nextBefore);
       setHasMore(page.hasMore);
+    } catch (cause) {
+      if (ctrl.signal.aborted || gen !== filterGenRef.current) return;
+      setLoadMoreError(cause instanceof Error ? cause.message : String(cause));
     } finally {
-      setLoadingMore(false);
+      if (gen === filterGenRef.current) setLoadingMore(false);
     }
   };
 
@@ -1513,6 +1565,11 @@ function HistoryTab({
           </tbody>
         </table>
       </div>}
+      {loadMoreError ? (
+        <div className="panel-body">
+          <Callout tone="error">{loadMoreError}</Callout>
+        </div>
+      ) : null}
       {hasMore ? (
         <div className="panel-body cw-load-more cw-actions">
           <button type="button" className="button secondary" disabled={loadingMore} onClick={() => void loadMore()}>
@@ -1533,9 +1590,14 @@ function HistoryTab({
 function RecordingExplorerPanel({ state, onExpired }: { state: WickStateView; onExpired: () => void }) {
   const [table, setTable] = useState<WickRecordingExportTable>('events');
   const [venue, setVenue] = useState<CatchVenueId | 'binance' | 'all'>('all');
+  const [symbol, setSymbol] = useState<string>('');
   const [exportRes, setExportRes] = useState<WickRecordingExportResult | null>(null);
   const [exportErr, setExportErr] = useState<string | null>(null);
   const [exporting, setExporting] = useState(false);
+  const exportSeqRef = useRef(0);
+  const exportAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => () => { exportAbortRef.current?.abort(); }, []);
 
   const summary = useLiveResource<WickRecordingSummary>('/api/cex-wick/recording/summary?hours=24', {
     intervalMs: 30_000,
@@ -1548,17 +1610,44 @@ function RecordingExplorerPanel({ state, onExpired }: { state: WickStateView; on
     onExpired,
   });
 
+  const handleTableChange = (nextTable: WickRecordingExportTable) => {
+    setTable(nextTable);
+    setExportErr(null);
+    if (nextTable === 'trades' && venue === 'binance') {
+      setVenue('all');
+    }
+  };
+
   const querySample = async () => {
+    const cleanSymbol = symbol.trim().toUpperCase();
+    if (table === 'books' && !cleanSymbol) {
+      setExportErr('查询盘口快照须指定合约符号（如 WIFUSDT）');
+      return;
+    }
+    if (cleanSymbol && !/^[A-Z0-9._-]{1,32}$/.test(cleanSymbol)) {
+      setExportErr('合约符号格式无效（1–32 位字母/数字/._-）');
+      return;
+    }
+    exportAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    exportAbortRef.current = ctrl;
+    const seq = ++exportSeqRef.current;
     setExporting(true);
     setExportErr(null);
     try {
-      const venuePart = venue === 'all' ? '' : `&venue=${venue}`;
-      const res = await api<WickRecordingExportResult>(`/api/cex-wick/recording/export?table=${table}&limit=50${venuePart}`);
+      const qs = new URLSearchParams({ table, limit: '50' });
+      if (venue !== 'all' && !(table === 'trades' && venue === 'binance')) qs.set('venue', venue);
+      if (cleanSymbol) qs.set('symbol', cleanSymbol);
+      const res = await api<WickRecordingExportResult>(`/api/cex-wick/recording/export?${qs.toString()}`, {
+        signal: ctrl.signal,
+      });
+      if (ctrl.signal.aborted || seq !== exportSeqRef.current) return;
       setExportRes(res);
     } catch (cause) {
+      if (ctrl.signal.aborted || seq !== exportSeqRef.current) return;
       setExportErr(cause instanceof Error ? cause.message : String(cause));
     } finally {
-      setExporting(false);
+      if (seq === exportSeqRef.current) setExporting(false);
     }
   };
 
@@ -1594,7 +1683,16 @@ function RecordingExplorerPanel({ state, onExpired }: { state: WickStateView; on
                 {summary.data.topSymbols.map(row => (
                   <tr key={`${row.venue}:${row.symbol}`}>
                     <td><Badge tone="info">{catchVenueLabel(row.venue)}</Badge></td>
-                    <td className="cw-mono">{row.symbol}</td>
+                    <td className="cw-mono">
+                      <button
+                        type="button"
+                        className="button secondary"
+                        onClick={() => { setVenue(row.venue); setSymbol(row.symbol); setExportErr(null); }}
+                        data-recording-pick-symbol={row.symbol}
+                      >
+                        {row.symbol}
+                      </button>
+                    </td>
                     <td className="cw-mono">{row.spikes}</td>
                     <td className="cw-mono">{fmtBps(row.maxSpikeBps)}</td>
                     <td className="cw-mono">{row.momentumCancels}</td>
@@ -1635,18 +1733,45 @@ function RecordingExplorerPanel({ state, onExpired }: { state: WickStateView; on
         ) : null}
 
         <div className="cw-toolbar">
-          <select className="cw-input" value={table} onChange={e => setTable(e.target.value as WickRecordingExportTable)} aria-label="录制表">
+          <select
+            className="cw-input"
+            value={table}
+            onChange={e => handleTableChange(e.target.value as WickRecordingExportTable)}
+            aria-label="录制表"
+            data-recording-table
+          >
             {(Object.keys(RECORDING_TABLE_LABELS) as WickRecordingExportTable[]).map(t => (
               <option key={t} value={t}>{RECORDING_TABLE_LABELS[t]}</option>
             ))}
           </select>
-          <select className="cw-input" value={venue} onChange={e => setVenue(e.target.value as CatchVenueId | 'binance' | 'all')} aria-label="录制场所">
+          <select
+            className="cw-input"
+            value={venue}
+            onChange={e => { setVenue(e.target.value as CatchVenueId | 'binance' | 'all'); setExportErr(null); }}
+            aria-label="录制场所"
+            data-recording-venue
+          >
             <option value="all">全部场所</option>
             <option value="gate">Gate</option>
             <option value="bitget">Bitget</option>
-            <option value="binance">Binance</option>
+            <option value="binance" disabled={table === 'trades'}>Binance{table === 'trades' ? '（仅限盘口/事件）' : ''}</option>
           </select>
-          <button type="button" className="button secondary" disabled={exporting} onClick={() => void querySample()}>
+          <input
+            type="text"
+            className="cw-input cw-mono"
+            value={symbol}
+            onChange={e => { setSymbol(e.target.value); setExportErr(null); }}
+            placeholder={table === 'books' ? '必填合约（如 WIFUSDT）' : '可选合约筛选（如 WIFUSDT）'}
+            aria-label="录制合约"
+            data-recording-symbol
+          />
+          <button
+            type="button"
+            className="button secondary"
+            disabled={exporting || (table === 'books' && !symbol.trim())}
+            onClick={() => void querySample()}
+            data-recording-query
+          >
             {exporting ? '查询中…' : '查看最近 50 条样本'}
           </button>
         </div>

@@ -2,12 +2,13 @@
 // Supports optional config.json `cexWick` block (precedence) and page-saved `cex-wick-credentials.json`
 // with hot-enable/reconfigure/remove, Bitget platform reuse + L205 bidir arbiter + beforeChange guard,
 // host account locks for dedicated credentials, worker-thread isolation, and post-crash multi-venue cleanup.
+import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import type { VenueConnector } from '../connector.ts';
 import { accountKey, ContractError, exactSecretKeys, type AccountBinding } from '../contracts.ts';
 import type { RunContext } from '../executor-module.ts';
 import type { BitgetKey, BitgetSignedGet } from '../live/bitget-account.ts';
-import { verifyBitgetAccount as defaultVerifyBitgetAccount, BitgetAccountDenied } from '../live/bitget-account.ts';
+import { BITGET_ACCOUNT_FILE, verifyBitgetAccount as defaultVerifyBitgetAccount, BitgetAccountDenied } from '../live/bitget-account.ts';
 import type { BitgetMarket } from '../live/bitget-market.ts';
 import type { BitgetCredentials } from '../live/bitget-signing.ts';
 import { createBinanceConnector } from '../live/binance.ts';
@@ -31,6 +32,7 @@ import {
   cleanCredentialsTemps,
   credentialsFingerprintMatches,
   credentialsToWickAccount,
+  fileFingerprintMatches,
   finalizeCexWickSetup,
   hasRawCredentialsFile,
   inspectLegacyAsterWickDb,
@@ -38,12 +40,14 @@ import {
   maskAccountId,
   parseCexWickSetupDraft,
   readCredentialsWithFingerprint,
+  readFileFingerprint,
   readLastAccount,
   removeCredentials,
   setupConfirmToken,
   setupPublicConfirmToken,
   writeCredentials,
   writeLastAccount,
+  type CexWickBinanceMode,
   type CexWickSetupConflicts,
   type CexWickSetupStage,
   type CexWickSetupView,
@@ -206,6 +210,8 @@ export function openCexWick(
 
   let activeIdentity: ResolvedIdentity | null = null;
   let activeFingerprint: CredentialsFileFingerprint | null = null;
+  let activePlatformBitgetFingerprint: CredentialsFileFingerprint | null = null;
+  let needsIdentitySync = false;
   let stage: CexWickSetupStage = 'none';
   let error: string | null = null;
   let storedFileOnDisk = false;
@@ -312,13 +318,31 @@ export function openCexWick(
     }
   };
 
-  const isPageCredentialsIntact = (): boolean => {
+  const resolvePlatformBitgetFingerprint = (id: ResolvedIdentity | null): CredentialsFileFingerprint | null =>
+    id?.bitget?.source === 'platform' ? readFileFingerprint(join(dir, BITGET_ACCOUNT_FILE)) : null;
+
+  const isCredentialsIntact = (): boolean => {
     if (!activeIdentity) return false;
-    if (activeIdentity.managed) return true;
-    if (activeFingerprint === null || !credentialsFingerprintMatches(dir, activeFingerprint)) return false;
+    if (!activeIdentity.managed) {
+      if (activeFingerprint === null || !credentialsFingerprintMatches(dir, activeFingerprint)) return false;
+    }
     if (activeIdentity.bitget?.source === 'platform') {
+      if (
+        activePlatformBitgetFingerprint !== null
+        && !fileFingerprintMatches(join(dir, BITGET_ACCOUNT_FILE), activePlatformBitgetFingerprint)
+      ) {
+        return false;
+      }
       const cur = source.platformBitgetCredentials?.();
-      if (!cur || cur.userId !== activeIdentity.bitget.accountId) return false;
+      if (
+        !cur
+        || cur.userId !== activeIdentity.bitget.accountId
+        || cur.apiKey !== activeIdentity.bitget.credentials.apiKey
+        || cur.apiSecret !== activeIdentity.bitget.credentials.apiSecret
+        || cur.passphrase !== activeIdentity.bitget.credentials.passphrase
+      ) {
+        return false;
+      }
     }
     return true;
   };
@@ -422,9 +446,7 @@ export function openCexWick(
     };
   };
 
-  // ---- Initial credential load (never throws / never blocks executor startup) ------------------------
-  cleanCredentialsTemps(dir);
-  if (managed) {
+  const resolveManagedIdentity = (): ResolvedIdentity => {
     const cfg = source.config!;
     const platBitget = source.platformBitgetCredentials?.();
     const binanceBinding = cfg.binanceSource === 'dedicated' ? cfg.binanceAccount : source.oilBinanceBinding;
@@ -439,37 +461,83 @@ export function openCexWick(
       ? (cfg.bitget.source === 'platform' ? platBitget?.userId : cfg.bitget.accountId)
       : undefined;
     const bitgetOk = !cfg.bitget || Boolean(bitgetCreds && bitgetId);
+    if (!gateOk || !bitgetOk || !binanceBinding || !binanceCredentials) {
+      throw new ContractError(409, 'missing_managed_credentials', 'config.json 中的 cexWick 配置缺少对应的 Gate / Bitget / Binance 凭据');
+    }
+    const synthetic: CexWickStoredCredentials = {
+      version: 1,
+      ...(cfg.gate && source.managedGateCredentials && cfg.gate.accountId ? {
+        gate: {
+          source: cfg.gate.source,
+          accountName: cfg.gate.accountName ?? 'gate-wick',
+          accountId: cfg.gate.accountId,
+          apiKey: source.managedGateCredentials.apiKey,
+          apiSecret: source.managedGateCredentials.apiSecret,
+        },
+      } : {}),
+      ...(cfg.bitget && bitgetCreds && bitgetId ? {
+        bitget: {
+          source: cfg.bitget.source,
+          accountName: cfg.bitget.accountName ?? 'bitget-wick',
+          accountId: bitgetId,
+          ...(cfg.bitget.source === 'dedicated' ? {
+            apiKey: bitgetCreds.apiKey,
+            apiSecret: bitgetCreds.apiSecret,
+            passphrase: bitgetCreds.passphrase,
+          } : {}),
+        },
+      } : {}),
+      binanceSource: cfg.binanceSource,
+      ...(cfg.binanceSource === 'dedicated' ? {
+        binance: {
+          accountId: binanceBinding.accountId,
+          accountMode: (binanceBinding.accountMode === 'portfolio-margin' ? 'portfolio-margin' : 'standard') as CexWickBinanceMode,
+          apiKey: binanceCredentials.apiKey,
+          apiSecret: binanceCredentials.apiSecret,
+        },
+      } : {}),
+      updatedAt: 0,
+    };
+    checkStoredCredentialsConflicts(synthetic, currentConflicts());
+    return {
+      managed: true,
+      ...(cfg.gate && source.managedGateCredentials && cfg.gate.accountId ? {
+        gate: {
+          accountName: cfg.gate.accountName ?? 'gate-wick',
+          source: cfg.gate.source,
+          accountId: cfg.gate.accountId,
+          credentials: source.managedGateCredentials,
+        },
+      } : {}),
+      ...(cfg.bitget && bitgetCreds && bitgetId ? {
+        bitget: {
+          accountName: cfg.bitget.accountName ?? 'bitget-wick',
+          source: cfg.bitget.source,
+          accountId: bitgetId,
+          credentials: bitgetCreds,
+        },
+      } : {}),
+      binanceSource: cfg.binanceSource,
+      binanceBinding,
+      binanceCredentials,
+      updatedAt: null,
+      publicConfirmToken: '',
+      confirmTokens: [],
+    };
+  };
 
-    if (gateOk && bitgetOk && binanceBinding && binanceCredentials) {
-      activeIdentity = {
-        managed: true,
-        ...(cfg.gate && source.managedGateCredentials && cfg.gate.accountId ? {
-          gate: {
-            accountName: cfg.gate.accountName ?? 'gate-wick',
-            source: cfg.gate.source,
-            accountId: cfg.gate.accountId,
-            credentials: source.managedGateCredentials,
-          },
-        } : {}),
-        ...(cfg.bitget && bitgetCreds && bitgetId ? {
-          bitget: {
-            accountName: cfg.bitget.accountName ?? 'bitget-wick',
-            source: cfg.bitget.source,
-            accountId: bitgetId,
-            credentials: bitgetCreds,
-          },
-        } : {}),
-        binanceSource: cfg.binanceSource,
-        binanceBinding,
-        binanceCredentials,
-        updatedAt: null,
-        publicConfirmToken: '',
-        confirmTokens: [],
-      };
+  // ---- Initial credential load (never throws / never blocks executor startup) ------------------------
+  cleanCredentialsTemps(dir);
+  if (managed) {
+    try {
+      activeIdentity = resolveManagedIdentity();
+      activePlatformBitgetFingerprint = resolvePlatformBitgetFingerprint(activeIdentity);
       stage = 'starting';
-    } else {
+    } catch (cause) {
+      activeIdentity = null;
+      activePlatformBitgetFingerprint = null;
       stage = 'error';
-      error = 'config.json 中的 cexWick 配置缺少对应的 Gate / Bitget / Binance 凭据';
+      error = sanitizeErrorText(cause, 200);
       hooks.log(`cex-wick: ${error}`);
     }
   } else {
@@ -480,12 +548,14 @@ export function openCexWick(
         checkStoredCredentialsConflicts(loaded.credentials, currentConflicts());
         activeIdentity = resolvePageIdentity(loaded.credentials);
         activeFingerprint = loaded.fingerprint;
+        activePlatformBitgetFingerprint = resolvePlatformBitgetFingerprint(activeIdentity);
         stage = 'starting';
       }
     } catch (cause) {
       storedFileOnDisk = hasRawCredentialsFile(dir);
       activeIdentity = null;
       activeFingerprint = null;
+      activePlatformBitgetFingerprint = null;
       stage = 'none';
       error = sanitizeErrorText(cause, 200);
       hooks.log(`cex-wick: ${error}，模块等待在页面重新录入或清除`);
@@ -526,7 +596,7 @@ export function openCexWick(
     const diskPresent = managed ? false : hasRawCredentialsFile(dir);
     if (!managed) storedFileOnDisk = diskPresent;
     const platBg = source.platformBitgetCredentials?.();
-    const revokedOnDisk = !managed && activeIdentity !== null && !isPageCredentialsIntact();
+    const revokedOnDisk = !managed && activeIdentity !== null && !isCredentialsIntact();
     const effectiveError = error ?? (revokedOnDisk
       ? (activeIdentity?.bitget?.source === 'platform' && !platBg
           ? '平台 Bitget 账户已移除或已变更，请在「CEX 接针」页重新确认配置'
@@ -641,14 +711,12 @@ export function openCexWick(
       ...(options.wsFactory ? { wsFactory: options.wsFactory } : {}),
       ...(options.recordingSinkFactory ? { recordingSinkFactory: options.recordingSinkFactory } : {}),
       now,
-      beforeStartCheck: id.managed
-        ? undefined
-        : () => {
-            if (!isPageCredentialsIntact()) {
-              throw new ContractError(409, 'credentials_missing', '磁盘上的 CEX 接针凭据文件已被移除、改写，或复用账户已变更，请重新保存配置后再启动');
-            }
-          },
-      isCredentialsValid: id.managed ? undefined : isPageCredentialsIntact,
+      beforeStartCheck: () => {
+        if (!isCredentialsIntact()) {
+          throw new ContractError(409, 'credentials_missing', '磁盘上的 CEX 接针凭据文件已被移除、改写，或复用平台 Bitget 账户已变更，请重新保存配置后再启动');
+        }
+      },
+      isCredentialsValid: isCredentialsIntact,
       allowAutoResume,
       onAlert: (category, text) => {
         try { hooks.notify(category, text); } catch { /* ignore */ }
@@ -782,11 +850,13 @@ export function openCexWick(
       if (prevIdentity && (prevIdentity.managed || (prevFingerprint !== null && credentialsFingerprintMatches(dir, prevFingerprint)))) {
         activeIdentity = prevIdentity;
         activeFingerprint = prevFingerprint;
+        activePlatformBitgetFingerprint = resolvePlatformBitgetFingerprint(prevIdentity);
         stage = 'starting';
         generation += 1;
       } else {
         activeIdentity = null;
         activeFingerprint = null;
+        activePlatformBitgetFingerprint = null;
         storedFileOnDisk = hasRawCredentialsFile(dir);
         stage = 'none';
       }
@@ -878,6 +948,7 @@ export function openCexWick(
       newLock = null;
       activeIdentity = nextIdentity;
       activeFingerprint = nextFingerprint;
+      activePlatformBitgetFingerprint = resolvePlatformBitgetFingerprint(nextIdentity);
       claimsVerified = false;
       storedFileOnDisk = true;
       error = null;
@@ -968,6 +1039,7 @@ export function openCexWick(
       }
       activeIdentity = null;
       activeFingerprint = null;
+      activePlatformBitgetFingerprint = null;
       storedFileOnDisk = false;
       error = null;
       crashLedgerCheck = false;
@@ -1054,7 +1126,12 @@ export function openCexWick(
     recordingExport: query => read(e => e.recordingExportView(query), 'recordingExport', [query]),
     positionOrders: (positionId, query) => read(e => e.positionOrdersView(positionId, query), 'positionOrders', [positionId, query]),
     saveConfig: (input, sessionId) => write(e => e.saveConfig(input, sessionId), 'saveConfig', [input, sessionId]),
-    start: (input, sessionId) => write(e => e.start(input, sessionId), 'start', [input, sessionId]),
+    start: (input, sessionId) => {
+      if (!isCredentialsIntact()) {
+        return Promise.reject(new ContractError(409, 'credentials_missing', '磁盘上的 CEX 接针凭据文件或复用平台 Bitget 账户已失效或变更，请重新确认配置后再启动'));
+      }
+      return write(e => e.start(input, sessionId), 'start', [input, sessionId]);
+    },
     pause: (input, sessionId) => write(e => e.pause(input, sessionId), 'pause', [input, sessionId]),
     stop: (input, sessionId) => write(e => e.stop(input, sessionId), 'stop', [input, sessionId]),
     emergencyCancel: (input, sessionId) => write(e => e.emergencyCancel(input, sessionId), 'emergencyCancel', [input, sessionId]),
@@ -1183,6 +1260,7 @@ export function openCexWick(
         managed: id.managed,
         allowAutoResume,
         credentialsFingerprint: id.managed ? null : activeFingerprint,
+        platformBitgetFingerprint: activePlatformBitgetFingerprint,
         ...(id.gate ? { gate: id.gate } : {}),
         ...(id.bitget ? { bitget: id.bitget } : {}),
         binanceSource: id.binanceSource,
@@ -1441,9 +1519,58 @@ export function openCexWick(
     return { text: results.join('；'), dirtyVenues };
   }
 
+  function syncIdentityForNextLoop(): void {
+    if (!needsIdentitySync || mutating || shut) return;
+    needsIdentitySync = false;
+    if (managed) {
+      try {
+        activeIdentity = resolveManagedIdentity();
+        activeFingerprint = null;
+        activePlatformBitgetFingerprint = resolvePlatformBitgetFingerprint(activeIdentity);
+        error = null;
+        stage = 'starting';
+      } catch (cause) {
+        activeIdentity = null;
+        activeFingerprint = null;
+        activePlatformBitgetFingerprint = null;
+        error = sanitizeErrorText(cause, 200);
+        stage = 'error';
+        hooks.log(`cex-wick: 平台账户变更后重新校验托管配置失败：${error}`);
+      }
+      return;
+    }
+    try {
+      const loaded = readCredentialsWithFingerprint(dir);
+      if (!loaded) {
+        storedFileOnDisk = false;
+        activeIdentity = null;
+        activeFingerprint = null;
+        activePlatformBitgetFingerprint = null;
+        stage = 'none';
+        return;
+      }
+      storedFileOnDisk = true;
+      checkStoredCredentialsConflicts(loaded.credentials, currentConflicts());
+      activeIdentity = resolvePageIdentity(loaded.credentials);
+      activeFingerprint = loaded.fingerprint;
+      activePlatformBitgetFingerprint = resolvePlatformBitgetFingerprint(activeIdentity);
+      error = null;
+      stage = 'starting';
+    } catch (cause) {
+      storedFileOnDisk = hasRawCredentialsFile(dir);
+      activeIdentity = null;
+      activeFingerprint = null;
+      activePlatformBitgetFingerprint = null;
+      error = sanitizeErrorText(cause, 200);
+      stage = 'error';
+      hooks.log(`cex-wick: 平台账户变更后重新校验账户配置失败：${error}`);
+    }
+  }
+
   async function loop(ctx: RunContext): Promise<void> {
     try {
       while (!ctx.stopped() && !shut) {
+        syncIdentityForNextLoop();
         const myGen = generation;
         const id = activeIdentity;
         if (!id || stage === 'error' || mutating) {
@@ -1578,15 +1705,31 @@ export function openCexWick(
       return [];
     },
     notifyPlatformBitgetChanged: () => {
-      if (!activeIdentity || activeIdentity.bitget?.source !== 'platform') return;
       const plat = source.platformBitgetCredentials?.();
-      if (!plat || plat.userId !== activeIdentity.bitget.accountId || !activeIdentity.managed) {
-        // Trigger fast wake/restart if idle so stale platform binding stops or refreshes immediately.
-        if (!isStartingOrUnverified() && busyReasons().length === 0) {
+      if (!activeIdentity) {
+        // Recover if page/managed config waits on platform Bitget and it was added/fixed cleanly.
+        const recoverable = !mutating && !shut && (managed || (storedFileOnDisk && !crashCleanup))
+          && !isStartingOrUnverified() && busyReasons().length === 0;
+        if (recoverable && plat) {
+          needsIdentitySync = true;
           generation += 1;
-          genAbort?.abort();
           notifyWake();
         }
+        return;
+      }
+      if (activeIdentity.bitget?.source !== 'platform') return;
+      const cur = activeIdentity.bitget;
+      const changed = !plat
+        || plat.userId !== cur.accountId
+        || plat.apiKey !== cur.credentials.apiKey
+        || plat.apiSecret !== cur.credentials.apiSecret
+        || plat.passphrase !== cur.credentials.passphrase
+        || !isCredentialsIntact();
+      if (changed && !isStartingOrUnverified() && busyReasons().length === 0) {
+        needsIdentitySync = true;
+        generation += 1;
+        genAbort?.abort();
+        notifyWake();
       }
     },
   };

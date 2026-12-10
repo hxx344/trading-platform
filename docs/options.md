@@ -414,3 +414,50 @@
 - 单条平仓任务同时平多组（保持每条平仓任务对应唯一 `openingGroup` 与 `<= 4` 腿）；
 - 不同跟踪组或未跟踪持仓复用同一合约 `symbol`（加仓/反向对冲同一合约）；
 - 跨组累计保证金或跨组合最大亏损硬拦截、AI 自动下单/自动平仓。
+
+## 自定义多腿策略导入与同步 BTC 永续对冲（v0.256.0，R3）
+
+2026-12-10 决定并实施：在现有 Bybit 期权执行台（`#/options`）新增手动「自定义组合（`manual_custom`）」开仓入口，支持手动选择或一键粘贴标准策略 JSON 导入任意 1–4 腿 Bybit BTC 期权组合（支持跨到期日与多组并发持仓），并可选附带固定目标数量的 `BTCUSDT` 永续对冲单，由现有自动跟价限价/对手价引擎执行。
+
+定级 R3（新增手动自定义多腿开仓模式 `manual_custom`、开放 `POST /api/options/custom-preview` 与 `POST /api/options/plans` 手动多腿与固定目标数量 BTC 永续对冲参数、扩展 `Task.hedge` 持久化结构与页面实盘下单入口）。回滚版本 `v0.255.0`。
+
+### 用户可见行为
+
+- **执行台「自定义组合」入口与 JSON 导入**：
+  - `#/options` 执行台「结构」下拉新增「自定义组合」（`manual_custom`），不改动侧栏与 6 页签结构。
+  - 选择「自定义组合」后展示：
+    1. **策略 JSON 一键导入区**：支持粘贴标准策略 JSON（例如 `{ "legs": [{ "symbol": "BTC-25DEC26-47000-P-USDT", "side": "Sell", "qty": "1" }, { "symbol": "BTC-25DEC26-45000-P-USDT", "side": "Sell", "qty": "1" }], "hedge": { "side": "Sell", "qty": "0.73" } }`），点击「解析填充」校验并填入下方腿列表与永续对冲栏；字段缺失、合约格式不对或超 4 腿时给出清晰中文提示。
+    2. **1–4 腿手动编辑器**：支持增删腿、选到期日/行权价/看涨看跌/买卖方向/数量，并支持从右侧期权链单行快捷添加买/卖腿。
+    3. **可选「同时开 BTC 永续」栏**：支持选择「不开 / 买入开多 / 卖出开空」及目标数量（如 `0.73` BTC），仅在当前页面会话有效、不写进 `config.json`。
+  - 前端通过登录保护的只读预览接口 `POST /api/options/custom-preview` 实时向服务端核对逐腿盘口、Greeks、保守保证金、保守最大亏损与裸卖提示；单到期日复用现有 `PayoffChart` 绘制到期盈亏曲线，跨到期日标明不画单到期日曲线。
+- **服务端方案生成与风控硬边界（`POST /api/options/plans`）**：
+  - 扩展支持 `{ operation: 'open', mode: 'manual_custom', legs: [{ symbol, side, qty }], hedge?: { side: 'Buy' | 'Sell', qty: string } }`；不接受 `proposalId`、`quantity`、`hedgeRatioPct`、`groupId`。
+  - 复用 `evaluateCustomCombo` 与 `assertNoCustomOverlap`：1–4 条不重复的 Bybit BTC 期权腿，校验存在性、盘口、数量步长与 `[max(2h, orderTimeoutMs), 150天]` 到期窗口；不得与任一已跟踪组合或交易所已有持仓复用同一 `symbol`；支持在已有跟踪持仓时并发新开独立跟踪组。
+  - 风险与保证金硬拦截：保守预留保证金须 `<= settings.maxMarginUsd`；纯买方与覆盖组合保守最大亏损须 `<= settings.maxRiskUsd`；允许含裸卖腿（`riskType: 'naked_short'`），并在确认框醒目标注裸卖/亏损无上限风险，绝不信任前端估算值。
+  - 下单确认沿用共享 `PlanDialog`（支持默认先买后卖被动跟价与「对手价立即成交」`execution: 'taker'`），需人工勾选确认后走 `POST /api/v1/trade-requests/options/tasks`。
+- **自定义组合的 BTC 永续对冲语义**：
+  - `hedge.qty` 须为正数且不超过本方案期权各腿计划数量之和（防误填过大敞口），同样校验期权 API Key 的「合约交易 - 订单、持仓」权限与单向持仓模式。
+  - 期权腿全部结束后按**实际成交比例**缩放永续目标量：`targetQty = floorToStep(fixedTargetQty * actualFilledOptionQty / plannedOptionQty, qtyStep)`；期权 0 成交、存在未确认订单、任务停止或服务停服时不发永续单。
+  - 沿用现有 `src/options/hedge.ts` 与 `runHedge` / `settleHedge` 全部规则：只补同向差额、已有反向持仓不下单、IOC 滑点 10 bps、发单前落盘 `tph-<taskId>` 意图、结果未知走完整分页对账；平仓不动永续，平仓结束飞书保留手动平永续提醒。
+- **不污染 AI 提案与传统策略**：
+  - `manual_custom` 不写入 `options-ai.sqlite`，不触发 `recheckCustomProposal` / `reopenUnfilled`，不改变铁鹰/宽跨/M50/定时开仓/RFQ 行为；收益页、按组平仓与退役对账按与 `ai_custom` 一致的多组/跨期口径处理。
+
+### 影响面
+
+- 后端：`src/options/strategy.ts`（`TaskStrategyMode` 新增 `'manual_custom'`、`isCustomMode` 与 `OPTION_SYMBOL_RE`）、`src/options/ai-schema.ts`（复用 `OPTION_SYMBOL_RE`）、`src/options/hedge.ts`（支持固定目标数量 `sizeFixedHedge` 及 `Hedge` / `PlanHedge` 兼容字段与 `hedgeText` 文案）、`src/options/engine.ts`（`customPreview`、`createPlan` / `startTask` / `planHedge` / `runHedge` / `stateView` / `retireClosedPositions` / 风险预留统一走 `isCustomMode`）、`src/options/module-http.ts`（新增 `POST /api/options/custom-preview`）、`src/service/options.ts`（参数白名单校验与 `customPreview` 接线）、`src/options/performance.ts`（`manual_custom` 组统计与跨期排除口径与 `ai_custom` 一致）。
+- 前端：`web/src/options-types.ts`、`web/src/options-form.ts`（JSON 导入解析与校验、自定义方案请求构造、永续对冲展示文案）、`web/src/OptionsPage.tsx`（自定义组合编辑器、JSON 导入框、链上快捷加腿、异步跨期合约解析、预览与 `PlanDialog` 适配）、`web/src/OptionsRfq.tsx`（`manual_custom` 禁用 RFQ 说明）、`web/src/styles.css`。
+- 测试：`test/options-custom.test.ts`、`test/options.test.ts`（覆盖 `manual_custom` 开仓、并发多组、同合约互斥、风险/保证金超限拒绝、固定永续按成交比例缩放/权限拒绝/双向持仓拒绝/零成交跳过/结果未知恢复、HTTP 鉴权与只读令牌 403）、`web/test/options-form.test.mjs`、`web/browser/options-custom.test.mjs`（替身后端 `1280` / `390` 宽度完整交互验收）。
+- 不改：`config.json` / `secrets.json` 格式、`options.sqlite` 与 `options-ai.sqlite` 表结构及版本号、`src/options/orders.ts`、`src/options/rfq.ts`、`src/read-token.ts`、`deploy/install.sh` 与 systemd 单元。
+
+### 失败与回滚
+
+- 期权链过期、合约不存在或盘口缺失：`custom-preview` 与 `plans` 明确拒绝，不发任何写请求；永续接口失败、无合约权限或双向持仓模式时方案直接拒绝，期权腿也不开。
+- 永续单发送后结果未知：沿用现有 `tph-<taskId>` 落盘守卫与 `settleHedge` 分页对账，期间拦下新单直至结清。
+- 回滚到 `v0.255.0`：先在「组合执行」确认没有进行中或需人工核对的任务，并平掉或等待交割所有 `manual_custom` 持仓（旧版本不识别 `manual_custom` 模式名，但对已退役的历史台账仍可读），再执行 `sudo bash install.sh --version v0.255.0`，无需改动配置或迁移数据库。
+
+### 本次不做
+
+- Binance 期权交易接入（仅限现有 Bybit 期权模块）；
+- 永续先于期权下单、平仓时自动平永续或按 Delta 自动再平衡；
+- 通过只读 MCP 或只读令牌创建/导入任何草案或写操作；
+- 把自定义策略模板持久化到数据库或定时自动执行。

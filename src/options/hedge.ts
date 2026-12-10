@@ -24,7 +24,7 @@ export type HedgeStatus = 'pending' | 'skipped' | 'sending' | 'unknown' | 'fille
 /** unquantified: a fill was reported but its quantity could not be checked against individual executions. */
 export type HedgeEvidence = 'order' | 'execution' | 'unquantified' | 'conflict';
 export interface Hedge {
-  ratioPct: number; symbol: string; side: Side; link: string; status: HedgeStatus;
+  ratioPct?: number; fixedTargetQty?: string; plannedOptionQty?: string; symbol: string; side: Side; link: string; status: HedgeStatus;
   /** The option quantity that filled, the perpetual quantity it asks for and the signed position read before ordering. */
   optionQty: string | null; targetQty: string | null; heldQty: string | null;
   orderQty: string | null; price: string | null; orderId: string; filledQty: string; avgPrice: string | null;
@@ -36,7 +36,7 @@ export interface Hedge {
   createdAt: number | null; lastPossibleSendAt: number | null; updatedAt: number;
 }
 export interface PlanHedge {
-  ratioPct: number; symbol: string; side: Side; targetQty: string; heldQty: string; orderQty: string;
+  ratioPct?: number; fixedTargetQty?: string; plannedOptionQty?: string; symbol: string; side: Side; targetQty: string; heldQty: string; orderQty: string;
   referencePrice: string | null; notionalUsd: number | null; note: string | null;
 }
 export interface PerpInstrument { qtyStep: string; minQty: string; maxQty: string; tick: string }
@@ -70,10 +70,8 @@ export function perpHeld(rows: readonly Row[]): string {
   return net ?? '0';
 }
 
-/** What to send for `optionQty` filled: the target floored to the lot step, less what is already held in that direction. */
-export function sizeHedge(optionQty: string, ratioPct: number, side: Side, held: string, instrument: PerpInstrument): HedgeSizing {
-  if (!validHedgeRatio(ratioPct)) throw new Error('永续比例无效');
-  const target = floorToStep(fromUnits(units(decimal(optionQty, 'positive')) * BigInt(ratioPct) / 100n), instrument.qtyStep);
+/** What to send for a floored perpetual `target`, less what is already held in that direction. */
+function sizeAgainstHeld(target: string, side: Side, held: string, instrument: PerpInstrument): HedgeSizing {
   const heldUnits = units(held), long = side === 'Buy', word = long ? '多' : '空';
   const none = (note: string): HedgeSizing => ({ targetQty: target, orderQty: '0', note });
   if (isZero(target)) return none(`目标数量不足 BTCUSDT 的数量步长 ${instrument.qtyStep}，不下单`);
@@ -84,6 +82,31 @@ export function sizeHedge(optionQty: string, ratioPct: number, side: Side, held:
   if (cmp(order, instrument.minQty) < 0) return none(`与目标的差额 ${gap} 低于最小下单量 ${instrument.minQty}，不下单`);
   if (cmp(order, instrument.maxQty) > 0) return none(`与目标的差额 ${gap} 超过单笔上限 ${instrument.maxQty}，不下单，请手动处理`);
   return { targetQty: target, orderQty: order, note: isZero(same) ? null : `已有 BTC 永续${word}单 ${same}，只补差额` };
+}
+
+/** What to send for `optionQty` filled: the target floored to the lot step, less what is already held in that direction. */
+export function sizeHedge(optionQty: string, ratioPct: number, side: Side, held: string, instrument: PerpInstrument): HedgeSizing {
+  if (!validHedgeRatio(ratioPct)) throw new Error('永续比例无效');
+  const target = floorToStep(fromUnits(units(decimal(optionQty, 'positive')) * BigInt(ratioPct) / 100n), instrument.qtyStep);
+  return sizeAgainstHeld(target, side, held, instrument);
+}
+
+/** What to send for a custom combo's fixed target perpetual quantity, scaled down by actual option fill ratio. */
+export function sizeFixedHedge(
+  fixedTargetQty: string,
+  actualOptionQty: string,
+  plannedOptionQty: string,
+  side: Side,
+  held: string,
+  instrument: PerpInstrument,
+): HedgeSizing {
+  const fixedUnits = units(decimal(fixedTargetQty, 'positive'));
+  const actualUnits = units(decimal(actualOptionQty, 'positive'));
+  const plannedUnits = units(decimal(plannedOptionQty, 'positive'));
+  if (fixedUnits > plannedUnits) throw new Error('永续目标数量不能超过期权各腿计划数量之和');
+  const effectiveActual = actualUnits > plannedUnits ? plannedUnits : actualUnits;
+  const target = floorToStep(fromUnits(fixedUnits * effectiveActual / plannedUnits), instrument.qtyStep);
+  return sizeAgainstHeld(target, side, held, instrument);
 }
 
 /** The IOC limit: ask 1 widened up for a buy, bid 1 widened down for a sell, kept inside the band on the tick grid. */
@@ -156,5 +179,8 @@ export function hedgeText(hedge: Hedge): string {
     : hedge.status === 'not_sent' ? `${order} 未下单`
     : hedge.status === 'skipped' ? '未下单'
     : hedge.status === 'pending' ? '尚未执行' : `${order} 状态未确认，请到交易所核对`;
-  return `BTC 永续（期权数量的 ${hedge.ratioPct}%）：${detail}${hedge.message ? `（${hedge.message}）` : ''}`;
+  const label = hedge.fixedTargetQty !== undefined
+    ? `BTC 永续（固定目标 ${hedge.fixedTargetQty} BTC）`
+    : `BTC 永续（期权数量的 ${hedge.ratioPct}%）`;
+  return `${label}：${detail}${hedge.message ? `（${hedge.message}）` : ''}`;
 }

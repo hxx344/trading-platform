@@ -4,6 +4,7 @@ import { moduleRouteIdentity, type ModuleHandler, type ModuleHttp, type ModuleHt
 export interface OptionsHttpViews {
   market(expiry: string | null): unknown;
   preview(quantity: string | null, mode: string | null, signal?: string | null): unknown;
+  customPreview(body: unknown): unknown;
   state(): unknown;
   performance(): unknown;
   plan(body: unknown): Promise<unknown>;
@@ -49,6 +50,7 @@ const route = (method: OptionsRoute['method'], path: OptionsRoute['path'], handl
 const routes = [
   route('GET', `${prefix}market`, (view, { url }) => ok(view.market(url.searchParams.get('expiry')))),
   route('GET', `${prefix}preview`, (view, { url }) => ok(view.preview(url.searchParams.get('quantity'), url.searchParams.get('mode'), url.searchParams.get('signal')))),
+  route('POST', `${prefix}custom-preview`, async (view, request) => ok(await view.customPreview(await request.readJson()))),
   route('GET', `${prefix}state`, view => ok(view.state())),
   route('GET', `${prefix}performance`, view => ok(view.performance())),
   route('POST', `${prefix}plans`, async (view, request) => ok(await view.plan(await request.readJson()))),

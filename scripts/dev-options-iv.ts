@@ -155,6 +155,7 @@ if (values['with-desk']) {
     }),
     market: () => ({ at: Date.now(), stale: false, index: 96000, error: null, expiries: [], expiry: null, rows: [] }),
     preview: () => ({ preview: null, riskProblem: '预览模式' }),
+    customPreview: () => ({ preview: null, riskProblem: '预览模式', warnings: [] }),
     performance: () => ({ account: 'demo', sampleSeconds: 60, unassignedCloses: 0, groups: [], series: [], ledger: { count: 0, firstAt: null }, positionsAt: null, error: null }),
     plan: async () => { throw new Error('预览模式不下单'); },
     start: async () => { throw new Error('预览模式不下单'); },

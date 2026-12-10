@@ -4,8 +4,10 @@
 export type Side = 'Buy' | 'Sell';
 export type OptionType = 'Call' | 'Put';
 export type StrategyMode = 'iron_condor' | 'short_strangle' | 'trend_m50';
-export type TaskStrategyMode = StrategyMode | 'ai_custom';
+export type DeskStrategyMode = StrategyMode | 'manual_custom';
+export type TaskStrategyMode = StrategyMode | 'ai_custom' | 'manual_custom';
 export type CustomRiskType = 'defined' | 'calendar_covered' | 'naked_short';
+export const isCustomMode = (mode: TaskStrategyMode | null | undefined): mode is 'ai_custom' | 'manual_custom' => mode === 'ai_custom' || mode === 'manual_custom';
 export type TaskStatus = 'accepted' | 'running' | 'stopping' | 'recovering' | 'recovery_needed' | 'completed' | 'partial' | 'stopped' | 'failed';
 
 export interface ChainRow {
@@ -27,6 +29,71 @@ export interface Preview {
   index: number | null; marketAt: number;
 }
 export interface PreviewView { preview: Preview; riskProblem: string | null }
+export interface CustomLegInput {
+  symbol: string;
+  side: Side;
+  qty: string;
+}
+export interface CustomHedgeInput {
+  side: Side;
+  qty: string;
+}
+export interface CustomPreviewLeg {
+  symbol: string;
+  side: Side;
+  optionType: OptionType;
+  strike: number;
+  delta: number | null;
+  gamma: number | null;
+  vega: number | null;
+  theta: number | null;
+  qty: string;
+  mark: number;
+  bid: number;
+  ask: number;
+  iv: number;
+  targetDelta: number;
+  estimatedFeeUsd: number;
+  feeCapUsd: number;
+  feeBasisPrice: number;
+  expiry: number;
+  priceBound: number;
+}
+export interface CustomPreview {
+  mode: 'manual_custom';
+  riskType: CustomRiskType;
+  hasNakedShort: boolean;
+  unboundedLoss: boolean;
+  crossExpiry: boolean;
+  expiry: number;
+  maxExpiry: number;
+  legs: CustomPreviewLeg[];
+  plannedOptionQty: string;
+  netCreditUsd: number;
+  estimatedGrossUsd: number;
+  estimatedFeeUsd: number;
+  estimatedNetUsd: number;
+  maxLossUsd: number | null;
+  maxProfitUsd: number | null;
+  estimatedMarginUsd: number;
+  estimatedTradingCostUsd: number;
+  estimatedInitialMarginUsd: number;
+  estimatedMaintenanceMarginUsd: number;
+  marginBasis: string;
+  marginMode: string;
+  marginBufferPct: number;
+  feeRate: number;
+  feeCapPct: number;
+  index: number | null;
+  marketAt: number;
+  greeks: Record<GreekName, number | null>;
+  hedge: CustomHedgeInput | null;
+}
+export interface CustomPreviewView {
+  preview: CustomPreview;
+  riskProblem: string | null;
+  warnings: string[];
+}
 
 export interface PlanLeg { symbol: string; side: Side; qty: string; expiry: number; strike: number; optionType: OptionType; referencePrice: number }
 export interface Plan {
@@ -54,13 +121,13 @@ export interface TrackedGroupView {
   legs: { symbol: string; side: Side; size: string; expiry: number | null }[];
 }
 export interface PlanHedge {
-  ratioPct: number; symbol: string; side: Side; targetQty: string; heldQty: string; orderQty: string;
+  ratioPct?: number; fixedTargetQty?: string; plannedOptionQty?: string; symbol: string; side: Side; targetQty: string; heldQty: string; orderQty: string;
   referencePrice: string | null; notionalUsd: number | null; note: string | null;
 }
 export type HedgeStatus = 'pending' | 'skipped' | 'sending' | 'unknown' | 'filled' | 'partial' | 'unfilled' | 'not_sent';
-/** The BTC perpetual beside an M50 opening, as the task carries it (src/options/hedge.ts). */
+/** The BTC perpetual beside an M50 or custom combo opening, as the task carries it (src/options/hedge.ts). */
 export interface Hedge {
-  ratioPct: number; symbol: string; side: Side; link: string; status: HedgeStatus;
+  ratioPct?: number; fixedTargetQty?: string; plannedOptionQty?: string; symbol: string; side: Side; link: string; status: HedgeStatus;
   optionQty: string | null; targetQty: string | null; heldQty: string | null; orderQty: string | null; price: string | null;
   orderId: string; filledQty: string; avgPrice: string | null; message: string | null; updatedAt: number;
 }

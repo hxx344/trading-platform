@@ -1151,3 +1151,38 @@ table.data.module-switch-table td.module-switch-name>small{display:block;margin-
   .aster-desk .capyt-head-actions{width:100%}
   .aster-desk .capyt-field input,.aster-desk .capyt-inline-edit input{font-size:16px}
 }
+
+/* 期权自定义组合导入与多腿编辑器（OptionsPage.tsx，docs/options.md） */
+.options-desk .chain-quick-actions{display:inline-flex;align-items:center;gap:3px}
+.options-desk .chain-quick-btn{min-width:22px;height:22px;padding:0 5px;border:1px solid var(--surface-5);border-radius:4px;background:var(--surface-1);color:var(--text-secondary);font:600 10px/1 var(--sans);cursor:pointer}
+.options-desk .chain-quick-btn.buy:hover:not(:disabled){border-color:var(--emerald-border);color:var(--positive)}
+.options-desk .chain-quick-btn.sell:hover:not(:disabled){border-color:var(--error-border);color:var(--negative)}
+.options-desk .chain-quick-btn.buy.active{border-color:var(--emerald-border);background:var(--emerald-soft);color:var(--positive)}
+.options-desk .chain-quick-btn.sell.active{border-color:var(--error-border);background:var(--error-soft);color:var(--negative)}
+.options-desk .chain-quick-btn:disabled{opacity:.4;cursor:not-allowed}
+.options-desk .custom-json-input{width:100%;min-width:0;box-sizing:border-box;padding:8px 10px;border:1px solid var(--surface-6);border-radius:7px;background:var(--surface-1);color:var(--text);font:11.5px/1.45 var(--mono);resize:vertical;min-height:68px}
+.options-desk .custom-json-input:focus{outline:none;border-color:var(--accent)}
+.options-desk .custom-json-actions{display:flex;align-items:center;gap:8px;margin-top:8px}
+.options-desk .custom-json-actions .button.ghost{min-height:32px;padding:5px 12px;font-size:12px}
+.options-desk .custom-legs-head{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.options-desk .custom-legs-head label{margin-bottom:0;flex:1 1 auto}
+.options-desk .custom-legs-list{display:flex;flex-direction:column;gap:8px;margin-top:8px;min-width:0}
+.options-desk .custom-leg-card{display:flex;flex-direction:column;gap:7px;padding:9px 10px;border:1px solid var(--surface-5);border-radius:7px;background:var(--surface-1);min-width:0}
+.options-desk .custom-leg-top{display:flex;align-items:center;justify-content:space-between;gap:8px;min-width:0}
+.options-desk .custom-leg-symbol{font:600 11px/1.35 var(--mono);color:var(--text-primary);overflow-wrap:anywhere;min-width:0}
+.options-desk .custom-leg-remove{padding:2px 6px;color:var(--negative);flex-shrink:0}
+.options-desk .custom-leg-controls{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px;min-width:0}
+.options-desk .custom-leg-controls select,.options-desk .custom-leg-controls input{min-height:34px;padding:5px 8px;font-size:12px}
+.options-desk .custom-leg-controls select:last-child{grid-column:span 2}
+.options-desk .custom-legs-empty{margin-top:8px;padding:14px 10px;border:1px dashed var(--surface-5);border-radius:7px;background:var(--surface-1);color:var(--quiet);font-size:11px;line-height:1.55;text-align:center}
+.options-desk .custom-hedge-row{grid-template-columns:108px minmax(0,1fr)}
+.options-desk .custom-cross-note{padding:16px 14px;border:1px dashed var(--surface-5);border-radius:8px;background:var(--surface-1);color:var(--text-secondary);font-size:11.5px;line-height:1.6}
+.options-desk .custom-cross-note strong{display:block;margin-bottom:6px;color:var(--text-primary);font-size:12px}
+.options-desk .custom-cross-note p{margin:0}
+.options-desk .custom-preview-greeks{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px 14px;margin-top:12px;padding:8px 10px;border:1px solid var(--surface-4);border-radius:7px;background:var(--surface-raised);font-size:11px;color:var(--text-secondary)}
+.options-desk .custom-preview-greeks b{font-family:var(--font-mono);color:var(--text-primary);font-weight:500}
+.options-desk .custom-hedge-badge{padding:2px 8px;border:1px solid var(--accent-border);border-radius:4px;background:var(--accent-subtle);color:var(--accent);font-size:11px}
+.options-desk .custom-warnings{color:var(--warning)}
+@media (max-width:760px){
+  .options-desk .custom-json-input,.options-desk .custom-leg-controls select,.options-desk .custom-leg-controls input{font-size:16px}
+}

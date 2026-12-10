@@ -5,7 +5,7 @@ import { useDialogGuard } from './AppDialog.tsx';
 import {
   money, quantityText, quoteFingerprint, quoteSecondsLeft, RFQ_PATH, rfqCreateBody, rfqCreateProblem, rfqExecuteBody, rfqOpen, rfqStrategyLabel, signedMoney, utcTime,
 } from './options-form.ts';
-import type { RfqAccepted, RfqQuote, RfqStatus, RfqView, StrategyMode } from './options-types.ts';
+import type { DeskStrategyMode, RfqAccepted, RfqQuote, RfqStatus, RfqView } from './options-types.ts';
 import { tradeRequestWritePath } from '../../src/trade-request.ts';
 import { confirmedDomainTrade, hasPendingDomainTrade, scopedStopQuestion, submitDomainTrade } from './domain-trade-requests.ts';
 import { useLiveResource } from './use-live-resource.ts';
@@ -99,7 +99,7 @@ function ExecuteDialog({ selected, view, offset, changed, blocked, error, sendin
   </dialog>;
 }
 
-export function RfqPane({ strategy, quantity, onExpired, onChanged }: { strategy: StrategyMode; quantity: string | null; onExpired: () => void; onChanged: () => void }) {
+export function RfqPane({ strategy, quantity, onExpired, onChanged }: { strategy: DeskStrategyMode; quantity: string | null; onExpired: () => void; onChanged: () => void }) {
   const openRef = useRef(false);
   const read = useLiveResource<RfqView>(RFQ_PATH, { intervalMs: openRef.current ? OPEN_MS : IDLE_MS, timeoutMs: READ_TIMEOUT_MS, onExpired });
   const view = read.data;
@@ -153,7 +153,7 @@ export function RfqPane({ strategy, quantity, onExpired, onChanged }: { strategy
   const executeBlocked = !open ? '询价已不在可执行状态' : sending || canceling ? '另一项操作进行中' : null;
 
   async function create() {
-    if (quantity === null || creatingRef.current || createProblemRef.current !== null) return;
+    if (quantity === null || strategy === 'trend_m50' || strategy === 'manual_custom' || creatingRef.current || createProblemRef.current !== null) return;
     if (!await dialog.confirm(CREATE_CONFIRM(rfqStrategyLabel(strategy), quantity), { title: '创建组合询价', confirmLabel: '确认创建' })) return;
     if (!dialog.isAlive() || creatingRef.current || createProblemRef.current !== null) return;
     setCreating(true); setNotice(null);

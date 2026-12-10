@@ -16,9 +16,11 @@ import {
   StrategyError,
   analyzeCustomCoverage,
   evaluateCustomCombo,
+  isCustomMode,
   reserveCustomRisk,
   validateCustomStructure,
 } from '../src/options/strategy.ts';
+import { hedgeText, sizeFixedHedge } from '../src/options/hedge.ts';
 import type { ExecutionRecord, Position } from '../src/options/account.ts';
 import { EXPIRY, FRIDAY, FakeOptions, UID, symbolOf } from './options-fake.ts';
 
@@ -59,6 +61,7 @@ interface Setup {
   store: OptionsStore;
   dir: string;
   accepted: string[];
+  notes: string[];
   hooks: { skewMs: number };
   dispose(): void;
 }
@@ -73,19 +76,20 @@ function setup({ maxRiskUsd = 50_000, maxMarginUsd = 50_000, base = FRIDAY }: { 
   const dir = mkdtempSync(join(tmpdir(), 'options-custom-'));
   const store = openOptionsStore(join(dir, 'options.sqlite'));
   const accepted: string[] = [];
+  const notes: string[] = [];
   const engine = createOptionsEngine({
     client,
     market,
     store,
     uid: UID,
     now,
-    notify: () => undefined,
+    notify: text => { notes.push(text); },
     log: () => undefined,
     onTaskAccepted: task => { accepted.push(`${task.type}:${task.id}:${task.aiProposalId ?? ''}`); },
     sleep: () => new Promise(resolve => setTimeout(resolve, 2)),
     pollMs: 20,
     sampleMs: 40,
-    settings: { maxRiskUsd, maxMarginUsd, legQty: '0.1', strategyMode: 'iron_condor', orderTimeoutMs: 600, estimates: DEFAULT_ESTIMATES },
+    settings: { maxRiskUsd, maxMarginUsd, legQty: '1', strategyMode: 'iron_condor', orderTimeoutMs: 600, estimates: DEFAULT_ESTIMATES },
   });
   return {
     fake,
@@ -94,6 +98,7 @@ function setup({ maxRiskUsd = 50_000, maxMarginUsd = 50_000, base = FRIDAY }: { 
     store,
     dir,
     accepted,
+    notes,
     hooks,
     dispose: () => {
       try { store.close(); } catch { /* closed */ }
@@ -881,5 +886,244 @@ test('多组并发失败路径与边界：pmBaseline 保护与失败回清、sta
     }
   } finally {
     s.dispose();
+  }
+});
+
+test('manual_custom 预览、永续缩放与端到端边界：固定目标按实际成交比例缩放、不污染 AI 提案、并发多组与平仓提醒', async () => {
+  assert.equal(isCustomMode('ai_custom'), true);
+  assert.equal(isCustomMode('manual_custom'), true);
+  assert.equal(isCustomMode('iron_condor'), false);
+  const inst = { qtyStep: '0.001', minQty: '0.001', maxQty: '100', tick: '0.1' };
+  assert.deepEqual(sizeFixedHedge('0.73', '2', '2', 'Sell', '0', inst), { targetQty: '0.73', orderQty: '0.73', note: null });
+  assert.deepEqual(sizeFixedHedge('0.73', '1', '2', 'Sell', '0', inst), { targetQty: '0.365', orderQty: '0.365', note: null });
+  assert.deepEqual(sizeFixedHedge('0.73', '1', '2', 'Sell', '-0.2', inst), { targetQty: '0.365', orderQty: '0.165', note: '已有 BTC 永续空单 0.2，只补差额' });
+  assert.throws(() => sizeFixedHedge('2.1', '1', '2', 'Sell', '0', inst), /不能超过期权各腿计划数量之和/);
+
+  const s = setup({ maxRiskUsd: 25_000, maxMarginUsd: 50_000 });
+  try {
+    s.fake.permissions = { ContractTrade: ['Order', 'Position'], Derivatives: [], Wallet: [], Spot: [], Options: ['OptionsTrade'] };
+    await s.market.refresh();
+    const putSell = symbolOf(98_000, 'P', NEAR_DAY);
+    const putBuy = symbolOf(94_000, 'P', NEAR_DAY);
+    const callSell = symbolOf(102_000, 'C', FAR_DAY);
+    const callBuy = symbolOf(106_000, 'C', FAR_DAY);
+    const legs = [
+      { symbol: putSell, side: 'Sell' as const, qty: '1' },
+      { symbol: putBuy, side: 'Buy' as const, qty: '1' },
+    ];
+
+    // 1) customPreview checks single expiry, Greeks, and riskProblem on oversized hedge or stale chain
+    const okPreview = s.engine.customPreview({ legs, hedge: { side: 'Sell', qty: '0.73' } });
+    assert.equal(okPreview.preview.mode, 'manual_custom');
+    assert.equal(okPreview.preview.crossExpiry, false);
+    assert.equal(okPreview.preview.plannedOptionQty, '2');
+    assert.equal(okPreview.riskProblem, null);
+    assert.ok(okPreview.preview.greeks.delta !== null);
+    assert.equal(s.engine.customPreview({ legs, hedge: { side: 'Sell', qty: '2.01' } }).riskProblem !== null, true);
+
+    // Expired chain is refused by customPreview
+    s.hooks.skewMs = 60_000;
+    assert.throws(() => s.engine.customPreview({ legs }), refused('market_stale'));
+    s.hooks.skewMs = 0;
+
+    // 2) createPlan rejects hedge > plannedOptionQty, missing permission, and two-way perp mode
+    await assert.rejects(
+      s.engine.createPlan({ operation: 'open', mode: 'manual_custom', customLegs: legs, customHedge: { side: 'Sell', qty: '2.1' } }),
+      refused('hedge_qty'),
+    );
+    s.fake.permissions = { ContractTrade: [], Derivatives: [], Wallet: [], Spot: [], Options: ['OptionsTrade'] };
+    await assert.rejects(
+      s.engine.createPlan({ operation: 'open', mode: 'manual_custom', customLegs: legs, customHedge: { side: 'Sell', qty: '0.73' } }),
+      refused('hedge_permission'),
+    );
+    s.fake.permissions = { ContractTrade: ['Order', 'Position'], Derivatives: [], Wallet: [], Spot: [], Options: ['OptionsTrade'] };
+    s.fake.perpIdx = 1;
+    await assert.rejects(
+      s.engine.createPlan({ operation: 'open', mode: 'manual_custom', customLegs: legs, customHedge: { side: 'Sell', qty: '0.73' } }),
+      refused('hedge_unavailable'),
+    );
+    s.fake.perpIdx = 0;
+
+    // 3) Full fill opens option legs first (Buy -> Sell), then sells fixed 0.73 BTCUSDT IOC
+    const p1 = await s.engine.createPlan({ operation: 'open', mode: 'manual_custom', customLegs: legs, customHedge: { side: 'Sell', qty: '0.73' } });
+    assert.equal(p1.mode, 'manual_custom');
+    assert.equal(p1.hedge?.fixedTargetQty, '0.73');
+    assert.equal(p1.hedge?.plannedOptionQty, '2');
+    assert.equal(p1.hedge?.orderQty, '0.73');
+    const t1 = await s.engine.startTask({ planId: p1.planId, requestId: 'manual-custom-open-01', confirmLive: true });
+    await until(() => TERMINAL.includes(s.engine.state().tasks[t1.taskId]!.status));
+    const task1 = s.engine.state().tasks[t1.taskId]!;
+    assert.equal(task1.status, 'completed');
+    assert.equal(task1.mode, 'manual_custom');
+    assert.equal(task1.aiProposalId, undefined);
+    assert.equal(task1.hedge?.status, 'filled');
+    assert.equal(task1.hedge?.targetQty, '0.73');
+    assert.equal(task1.hedge?.filledQty, '0.73');
+    assert.equal(s.fake.perpSize, -0.73);
+    assert.match(hedgeText(task1.hedge!), /固定目标 0\.73 BTC.*0\.73 BTCUSDT 已成交/);
+
+    // 4) Concurrent second manual_custom group (naked short Call allowed + taker IOC) with partial fill scales perp proportionally
+    // Set putSell to rest -> putBuy fills (1 of 2), putSell times out -> actual=1 / planned=2 -> perp target = 0.73 * 1 / 2 = 0.365
+    // Use different strikes on FAR_DAY so there is no overlap with group 1
+    s.fake.modes.set(callSell, 'rest');
+    const g2Legs = [
+      { symbol: callSell, side: 'Sell' as const, qty: '1' },
+      { symbol: callBuy, side: 'Buy' as const, qty: '1' },
+    ];
+    // Existing overlap with group 1 is rejected even in manual_custom
+    await assert.rejects(
+      s.engine.createPlan({ operation: 'open', mode: 'manual_custom', customLegs: [{ symbol: putSell, side: 'Buy', qty: '1' }] }),
+      refused('symbol_overlap'),
+    );
+    s.fake.perpSize = 0; // reset perp for clean scale verification
+    const p2 = await s.engine.createPlan({ operation: 'open', mode: 'manual_custom', customLegs: g2Legs, customHedge: { side: 'Buy', qty: '0.73' } });
+    const t2 = await s.engine.startTask({ planId: p2.planId, requestId: 'manual-custom-partial-02', confirmLive: true });
+    await until(() => TERMINAL.includes(s.engine.state().tasks[t2.taskId]!.status));
+    const task2 = s.engine.state().tasks[t2.taskId]!;
+    assert.equal(task2.status, 'partial');
+    assert.equal(task2.hedge?.status, 'filled');
+    assert.equal(task2.hedge?.optionQty, '1');
+    assert.equal(task2.hedge?.targetQty, '0.365');
+    assert.equal(task2.hedge?.filledQty, '0.365');
+    assert.equal(s.fake.perpSize, 0.365);
+
+    // 5) Closing group 1 leaves perp untouched and emits manual perpetual close reminder in Feishu
+    const closeP1 = await s.engine.createPlan({ operation: 'close', groupId: t1.taskId });
+    assert.equal(closeP1.closeGroupId, t1.taskId);
+    const closeT1 = await s.engine.startTask({ planId: closeP1.planId, requestId: 'manual-custom-close-01', confirmLive: true });
+    await until(() => TERMINAL.includes(s.engine.state().tasks[closeT1.taskId]!.status));
+    assert.equal(s.engine.state().tasks[closeT1.taskId]!.status, 'completed');
+    assert.equal(s.fake.perpSize, 0.365, '平仓绝不自动动永续');
+    assert.match(s.notes.at(-1)!, /开仓时卖出的 0\.73 BTC 永续不会自动平仓，请手动处理/);
+    // Performance ledger ignores perpetual trades and tracks manual_custom options cleanly
+    await s.engine.performanceTick();
+    const perfG1 = s.engine.performanceView().groups.find(g => g.id === t1.taskId)!;
+    assert.equal(perfG1.strategyMode, 'manual_custom');
+    assert.deepEqual(perfG1.issues, []);
+    assert.equal(perfG1.closureKind, 'early');
+  } finally {
+    s.dispose();
+  }
+});
+
+test('manual_custom 失败路径与永续守卫：零成交/停止/未确认不发永续、结果未知重启核对、不调用 AI 重开钩子', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'options-manual-guard-'));
+  const started = Date.now();
+  const now = () => FRIDAY + (Date.now() - started);
+  const fake = new FakeOptions(now);
+  fake.permissions = { ContractTrade: ['Order', 'Position'], Derivatives: [], Wallet: [], Spot: [], Options: ['OptionsTrade'] };
+  const client = createOptionsClient({ credentials: { apiKey: 'k', apiSecret: 's' }, fetchImpl: async (u, i) => fake.fetch(u, i) });
+  const market = createOptionMarket(client, { now });
+  let activeStore: OptionsStore | null = openOptionsStore(join(dir, 'options.sqlite'));
+  const store = activeStore;
+  let recheckCalls = 0;
+  let reopenCalls = 0;
+  const make = (s: OptionsStore) => createOptionsEngine({
+    client, market, store: s, uid: UID, now, notify: () => undefined, log: () => undefined,
+    recheckCustomProposal: () => { recheckCalls++; return {}; },
+    onTaskFinished: task => { if (task.mode !== 'manual_custom') reopenCalls++; },
+    sleep: () => new Promise(resolve => setTimeout(resolve, 2)), pollMs: 20, sampleMs: 40,
+    settings: { maxRiskUsd: 50_000, maxMarginUsd: 50_000, legQty: '1', strategyMode: 'iron_condor', orderTimeoutMs: 600, estimates: DEFAULT_ESTIMATES },
+  });
+  let engine = make(store);
+  let lowMarginEngine: OptionsEngine | null = null;
+  try {
+    await market.refresh();
+    const putSell = symbolOf(98_000, 'P', NEAR_DAY);
+    const putBuy = symbolOf(94_000, 'P', NEAR_DAY);
+    const callNaked = symbolOf(104_000, 'C', NEAR_DAY);
+
+    // 1) Zero option fill -> perp skipped, zero perp orders
+    fake.modes.set(putBuy, 'rest');
+    const pZero = await engine.createPlan({
+      operation: 'open', mode: 'manual_custom',
+      customLegs: [{ symbol: putBuy, side: 'Buy', qty: '1' }],
+      customHedge: { side: 'Sell', qty: '0.5' },
+    });
+    const tZero = await engine.startTask({ planId: pZero.planId, requestId: 'manual-zero-fill-01', confirmLive: true });
+    await until(() => TERMINAL.includes(engine.state().tasks[tZero.taskId]!.status));
+    assert.equal(engine.state().tasks[tZero.taskId]!.status, 'failed');
+    assert.equal(engine.state().tasks[tZero.taskId]!.hedge?.status, 'skipped');
+    assert.equal(fake.perpCreates.length, 0);
+    assert.equal(recheckCalls, 0);
+    assert.equal(reopenCalls, 0);
+    fake.modes.clear();
+
+    // 2) Manual stop during option order -> perp skipped
+    fake.modes.set(putBuy, 'rest');
+    const pStop = await engine.createPlan({
+      operation: 'open', mode: 'manual_custom',
+      customLegs: [{ symbol: putBuy, side: 'Buy', qty: '1' }],
+      customHedge: { side: 'Sell', qty: '0.5' },
+    });
+    const tStop = await engine.startTask({ planId: pStop.planId, requestId: 'manual-stop-01', confirmLive: true });
+    await until(() => fake.orders.size > 0);
+    engine.stopTask(tStop.taskId);
+    await until(() => TERMINAL.includes(engine.state().tasks[tStop.taskId]!.status));
+    assert.equal(engine.state().tasks[tStop.taskId]!.status, 'stopped');
+    assert.equal(engine.state().tasks[tStop.taskId]!.hedge?.status, 'skipped');
+    assert.equal(fake.perpCreates.length, 0);
+    fake.modes.clear();
+
+    // 3) Unconfirmed option order (invisible) -> perp skipped, task recovery_needed
+    fake.modes.set(putBuy, 'invisible');
+    const pInv = await engine.createPlan({
+      operation: 'open', mode: 'manual_custom',
+      customLegs: [{ symbol: putBuy, side: 'Buy', qty: '1' }],
+      customHedge: { side: 'Sell', qty: '0.5' },
+    });
+    const tInv = await engine.startTask({ planId: pInv.planId, requestId: 'manual-invisible-01', confirmLive: true });
+    await until(() => engine.state().tasks[tInv.taskId]!.status === 'recovery_needed');
+    assert.equal(engine.state().tasks[tInv.taskId]!.hedge?.status, 'skipped');
+    assert.equal(fake.perpCreates.length, 0);
+    // Clean up invisible order so engine settles tInv and becomes idle again
+    for (const order of fake.orders.values()) order.visible = true;
+    fake.modes.clear();
+    await engine.reconcileOnce();
+    assert.equal(engine.state().tasks[tInv.taskId]!.status, 'failed');
+    assert.equal(engine.stateView().trackedGroups.length, 0);
+
+    // 4) Naked short Call allowed in manual_custom + perp lost reply recovers safely across restart without double-ordering
+    fake.perpMode = 'lost';
+    fake.perpVisible = false;
+    const pLost = await engine.createPlan({
+      operation: 'open', mode: 'manual_custom',
+      customLegs: [{ symbol: callNaked, side: 'Sell', qty: '1' }],
+      customHedge: { side: 'Buy', qty: '0.45' },
+    });
+    assert.equal(pLost.unboundedLoss, true);
+    const tLost = await engine.startTask({ planId: pLost.planId, requestId: 'manual-perp-lost-01', confirmLive: true });
+    await until(() => engine.state().tasks[tLost.taskId]!.status === 'recovery_needed');
+    assert.equal(engine.state().tasks[tLost.taskId]!.hedge?.status, 'unknown');
+    assert.equal(fake.perpCreates.length, 1);
+    await engine.close();
+    store.close();
+    activeStore = null;
+
+    const reopenedStore = openOptionsStore(join(dir, 'options.sqlite'));
+    activeStore = reopenedStore;
+    engine = make(reopenedStore);
+    fake.perpVisible = true;
+    await engine.reconcileOnce();
+    const settled = engine.state().tasks[tLost.taskId]!;
+    assert.equal(settled.status, 'completed');
+    assert.equal(settled.hedge?.status, 'filled');
+    assert.equal(settled.hedge?.filledQty, '0.45');
+    assert.equal(fake.perpCreates.length, 1, '重启恢复不得重发永续单');
+
+    // 5) Risk / margin cap and taker execution refusal check
+    lowMarginEngine = createOptionsEngine({
+      client, market, store: reopenedStore, uid: UID, now, notify: () => undefined, log: () => undefined,
+      settings: { maxRiskUsd: 50, maxMarginUsd: 50, legQty: '1', strategyMode: 'iron_condor', orderTimeoutMs: 600, estimates: DEFAULT_ESTIMATES },
+    });
+    await assert.rejects(
+      lowMarginEngine.createPlan({ operation: 'open', mode: 'manual_custom', customLegs: [{ symbol: putSell, side: 'Sell', qty: '1' }] }),
+      refused('risk_limit'),
+    );
+  } finally {
+    await lowMarginEngine?.close();
+    await engine.close();
+    activeStore?.close();
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });

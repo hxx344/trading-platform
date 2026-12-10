@@ -2,10 +2,10 @@
 import { createHash } from 'node:crypto';
 import { ContractError, exactKeys } from '../contracts.ts';
 import { decimal } from '../decimal.ts';
-import { CUSTOM_MAX_LEGS, type CustomRiskType, type Side } from './strategy.ts';
+import { CUSTOM_MAX_LEGS, OPTION_SYMBOL_RE, type CustomRiskType, type Side } from './strategy.ts';
 import { AI_EFFORTS, MODEL_SLUG_RE, type AiEffort } from '../ai/agy-runner.ts';
 
-export { AI_EFFORTS, MODEL_SLUG_RE, type AiEffort };
+export { AI_EFFORTS, MODEL_SLUG_RE, OPTION_SYMBOL_RE, type AiEffort };
 
 export type AiAction = 'open' | 'close' | 'hold' | 'wait';
 export type AiConfidence = 'high' | 'medium' | 'low';
@@ -117,7 +117,6 @@ export const AI_ACTIONS: readonly AiAction[] = ['open', 'close', 'hold', 'wait']
 export const AI_CONFIDENCES: readonly AiConfidence[] = ['high', 'medium', 'low'];
 export const AI_DIRECTIONS: readonly AiDirection[] = ['bullish', 'bearish', 'neutral', 'volatility'];
 
-export const OPTION_SYMBOL_RE = /^BTC-\d{1,2}(?:JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)\d{2}-\d+(?:\.\d+)?-[CP](?:-USDT|-USDC)?$/;
 export const QTY_RE = /^\d{1,4}(\.\d{1,8})?$/;
 export const CLOSE_GROUP_ID_RE = /^[0-9a-zA-Z_-]{8,32}$/;
 

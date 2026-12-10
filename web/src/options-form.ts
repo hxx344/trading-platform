@@ -2,7 +2,9 @@
 // start bodies, the net limit typed in the confirmation, the expiry payoff curve, the chain rows around the index and the
 // per-task progress and amounts. Rules and wording follow the workbench Greeks page (modules/greeks/app/static/app.js,
 // 2f0593d).
-import type { ChainRow, Execution, Hedge, PlanHedge, M50View, OptionsState, OrderRow, PerformanceGroup, PerformancePoint, PerformanceSeries, PerformanceView, Plan, Preview, PreviewLeg, ScheduleView, StrategyMode, Task, TaskStatus, TaskStrategyMode, TrackedGroupView, RfqQuote, RfqRecord, RfqView } from './options-types.ts';
+import { add, cmp, decimal } from '../../src/decimal.ts';
+import { CUSTOM_MAX_LEGS, OPTION_SYMBOL_RE } from '../../src/options/strategy.ts';
+import type { ChainRow, CustomHedgeInput, CustomLegInput, DeskStrategyMode, Execution, Hedge, M50View, OptionType, OptionsState, OrderRow, PerformanceGroup, PerformancePoint, PerformanceSeries, PerformanceView, Plan, PlanHedge, Preview, PreviewLeg, RfqQuote, RfqRecord, RfqView, ScheduleView, Side, StrategyMode, Task, TaskStatus, TaskStrategyMode, TrackedGroupView } from './options-types.ts';
 
 export const ACTIVE_STATUSES: readonly TaskStatus[] = ['accepted', 'running', 'stopping', 'recovering', 'recovery_needed'];
 export const isActive = (task: Pick<Task, 'status'>): boolean => ACTIVE_STATUSES.includes(task.status);
@@ -10,9 +12,11 @@ export const STATUS_TEXT: Record<TaskStatus, string> = {
   accepted: '已受理', running: '执行中', stopping: '请求停止 · 正在核对', recovering: '恢复中 · 正在核对', recovery_needed: '状态待核对',
   completed: '全部成交', stopped: '已停止', partial: '部分成交 · 已结束', failed: '执行失败',
 };
-export const strategyName = (mode: TaskStrategyMode | null | undefined): string => mode === 'short_strangle' ? '双腿卖出' : mode === 'trend_m50' ? 'M50 均线择边' : mode === 'ai_custom' ? 'AI 提案组合' : '四腿铁鹰';
+export const strategyName = (mode: TaskStrategyMode | null | undefined): string =>
+  mode === 'short_strangle' ? '双腿卖出' : mode === 'trend_m50' ? 'M50 均线择边' : mode === 'ai_custom' ? 'AI 提案组合' : mode === 'manual_custom' ? '自定义组合' : '四腿铁鹰';
 /** Legs of a mode, for the open button and the risk checkbox. */
-export const legWord = (mode: StrategyMode): string => mode === 'trend_m50' ? '单腿' : mode === 'short_strangle' ? '两腿' : '四腿';
+export const legWord = (mode: DeskStrategyMode): string =>
+  mode === 'trend_m50' ? '单腿' : mode === 'short_strangle' ? '两腿' : mode === 'manual_custom' ? '自定义组合' : '四腿';
 const sideText = (side: 'Put' | 'Call'): string => `卖 ${side}`;
 /** M50: the day's signal and what it asks of the tracked strategy, as the desk shows it. */
 export function m50Summary(view: M50View | null | undefined): { signal: string; action: string } {
@@ -39,15 +43,225 @@ export function parseQuantity(text: string): string | null {
 export function planBody(
   operation: 'open' | 'close',
   quantity: string,
-  mode: StrategyMode,
+  mode: DeskStrategyMode,
   hedgeRatioPct: number | null = null,
   closeGroupId: string | null = null,
+  customLegs: readonly CustomLegInput[] = [],
+  customHedge: CustomHedgeInput | null = null,
 ): Record<string, unknown> {
   if (operation === 'open') {
+    if (mode === 'manual_custom') {
+      return { operation, mode, legs: customLegs, ...(customHedge ? { hedge: customHedge } : {}) };
+    }
     return { operation, quantity, mode, ...(mode === 'trend_m50' && hedgeRatioPct !== null ? { hedgeRatioPct } : {}) };
   }
   return closeGroupId ? { operation, groupId: closeGroupId } : { operation };
 }
+
+const MONTH_INDEX: Readonly<Record<string, number>> = {
+  JAN: 0, FEB: 1, MAR: 2, APR: 3, MAY: 4, JUN: 5,
+  JUL: 6, AUG: 7, SEP: 8, OCT: 9, NOV: 10, DEC: 11,
+};
+const SYMBOL_PARTS_RE = /^BTC-(\d{1,2})(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)(\d{2})-(\d+(?:\.\d+)?)-(C|P)(?:-USDT|-USDC)?$/;
+
+export interface OptionSymbolMeta {
+  expiryTag: string;
+  expiryMs: number | null;
+  strike: number;
+  optionType: OptionType;
+}
+
+/** Parses strike, option type and UTC 08:00 expiry from a Bybit BTC option symbol. */
+export function parseOptionSymbolMeta(symbol: string): OptionSymbolMeta | null {
+  const match = SYMBOL_PARTS_RE.exec(symbol.trim().toUpperCase());
+  if (!match) return null;
+  const day = Number(match[1]);
+  const month = MONTH_INDEX[match[2]!];
+  const year = 2000 + Number(match[3]);
+  const strike = Number(match[4]);
+  if (!Number.isInteger(day) || day < 1 || day > 31 || month === undefined || !Number.isFinite(strike) || strike <= 0) return null;
+  const expiryMs = Date.UTC(year, month, day, 8, 0, 0);
+  const check = new Date(expiryMs);
+  const validDate = check.getUTCFullYear() === year && check.getUTCMonth() === month && check.getUTCDate() === day;
+  return {
+    expiryTag: `${match[1]}${match[2]}${match[3]}`,
+    expiryMs: validDate ? expiryMs : null,
+    strike,
+    optionType: match[5] === 'C' ? 'Call' : 'Put',
+  };
+}
+
+/** Sum of positive option leg quantities as exact decimal string; null when any leg quantity is missing/invalid. */
+export function sumCustomOptionQty(legs: readonly Pick<CustomLegInput, 'qty'>[]): string | null {
+  if (!legs.length) return null;
+  let total = '0';
+  for (const leg of legs) {
+    const qty = parseQuantity(leg.qty);
+    if (qty === null) return null;
+    total = add(total, decimal(qty, 'positive'));
+  }
+  return total;
+}
+
+function normalizeJsonSide(value: unknown): Side | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim().toLowerCase();
+  if (trimmed === 'buy') return 'Buy';
+  if (trimmed === 'sell') return 'Sell';
+  return null;
+}
+
+function normalizeJsonQty(value: unknown): { ok: true; qty: string } | { ok: false; negative: boolean } {
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) return { ok: false, negative: false };
+    if (value < 0) return { ok: false, negative: true };
+    const text = String(value);
+    const parsed = parseQuantity(text);
+    return parsed ? { ok: true, qty: decimal(parsed, 'positive') } : { ok: false, negative: false };
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (trimmed.startsWith('-')) return { ok: false, negative: true };
+    const parsed = parseQuantity(trimmed);
+    return parsed ? { ok: true, qty: decimal(parsed, 'positive') } : { ok: false, negative: false };
+  }
+  return { ok: false, negative: false };
+}
+
+/** Validates custom fixed-target perpetual input against the sum of option leg quantities. */
+export function parseCustomHedge(
+  side: 'off' | Side,
+  qtyText: string,
+  plannedOptionQty: string | null,
+): { hedge: CustomHedgeInput | null; error: string | null } {
+  if (side === 'off') return { hedge: null, error: null };
+  const trimmed = qtyText.trim();
+  if (trimmed.startsWith('-')) return { hedge: null, error: 'BTC 永续目标数量须为正数（方向由「买入开多 / 卖出开空」选择）' };
+  const parsed = parseQuantity(trimmed);
+  if (parsed === null) return { hedge: null, error: 'BTC 永续目标数量须为正数（最多 8 位小数）' };
+  const normalized = decimal(parsed, 'positive');
+  if (plannedOptionQty !== null && cmp(normalized, plannedOptionQty) > 0) {
+    return { hedge: null, error: `BTC 永续目标数量 ${normalized} 不能超过期权各腿计划数量之和 ${plannedOptionQty}` };
+  }
+  return { hedge: { side, qty: normalized }, error: null };
+}
+
+/** Validates and parses pasted strategy JSON into 1–4 option legs and an optional fixed-target BTC perpetual hedge. */
+export function parseCustomStrategyJson(
+  raw: string,
+): { ok: true; legs: CustomLegInput[]; hedge: CustomHedgeInput | null } | { ok: false; error: string } {
+  const trimmed = raw.trim();
+  if (!trimmed) return { ok: false, error: '请先粘贴策略 JSON' };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch (error) {
+    return { ok: false, error: `JSON 格式无效：${error instanceof Error ? error.message : String(error)}` };
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    return { ok: false, error: '策略 JSON 须为对象（例如 {"legs":[...],"hedge":{...}}）' };
+  }
+  const obj = parsed as Record<string, unknown>;
+  if (!Array.isArray(obj.legs)) {
+    return { ok: false, error: '策略 JSON 缺少 legs 数组' };
+  }
+  if (obj.legs.length < 1 || obj.legs.length > CUSTOM_MAX_LEGS) {
+    return { ok: false, error: `自定义组合须包含 1 到 ${CUSTOM_MAX_LEGS} 条合约腿（当前 ${obj.legs.length} 条）` };
+  }
+  const legs: CustomLegInput[] = [];
+  const seen = new Set<string>();
+  for (let i = 0; i < obj.legs.length; i++) {
+    const rawLeg = obj.legs[i];
+    if (typeof rawLeg !== 'object' || rawLeg === null || Array.isArray(rawLeg)) {
+      return { ok: false, error: `第 ${i + 1} 条腿格式无效，须为包含 symbol、side、qty 的对象` };
+    }
+    const entry = rawLeg as Record<string, unknown>;
+    const symbol = typeof entry.symbol === 'string' ? entry.symbol.trim().toUpperCase() : '';
+    if (!OPTION_SYMBOL_RE.test(symbol)) {
+      return { ok: false, error: `第 ${i + 1} 条腿合约格式无效：${symbol || '(空)'}（示例：BTC-25DEC26-47000-P-USDT）` };
+    }
+    if (seen.has(symbol)) {
+      return { ok: false, error: `组合包含重复合约：${symbol}` };
+    }
+    seen.add(symbol);
+    const side = normalizeJsonSide(entry.side);
+    if (!side) {
+      return { ok: false, error: `第 ${i + 1} 条腿（${symbol}）方向无效，须为 Buy 或 Sell` };
+    }
+    const qtyRes = normalizeJsonQty(entry.qty);
+    if (!qtyRes.ok) {
+      return { ok: false, error: `第 ${i + 1} 条腿（${symbol}）数量无效，须为正数（最多 8 位小数）` };
+    }
+    legs.push({ symbol, side, qty: qtyRes.qty });
+  }
+
+  let hedge: CustomHedgeInput | null = null;
+  if (obj.hedge !== undefined && obj.hedge !== null) {
+    if (typeof obj.hedge !== 'object' || Array.isArray(obj.hedge)) {
+      return { ok: false, error: 'hedge 字段须为包含 side、qty 的对象，或省略/设为 null' };
+    }
+    const h = obj.hedge as Record<string, unknown>;
+    const side = normalizeJsonSide(h.side);
+    if (!side) {
+      return { ok: false, error: '永续对冲方向（hedge.side）无效，须为 Buy 或 Sell' };
+    }
+    const qtyRes = normalizeJsonQty(h.qty);
+    if (!qtyRes.ok) {
+      return {
+        ok: false,
+        error: qtyRes.negative
+          ? '永续对冲数量（hedge.qty）须为正数（用 side: "Sell" 表示卖出开空），不能填负数'
+          : '永续对冲数量（hedge.qty）无效，须为正数（最多 8 位小数）',
+      };
+    }
+    const totalOptionQty = sumCustomOptionQty(legs)!;
+    if (cmp(qtyRes.qty, totalOptionQty) > 0) {
+      return { ok: false, error: `永续目标数量 ${qtyRes.qty} 超过期权各腿计划数量之和 ${totalOptionQty}` };
+    }
+    hedge = { side, qty: qtyRes.qty };
+  }
+  return { ok: true, legs, hedge };
+}
+
+/** Validates edited custom legs and optional perpetual hedge before calling preview or plan APIs. */
+export function validateCustomDraft(
+  legs: readonly CustomLegInput[],
+  hedgeSide: 'off' | Side,
+  hedgeQtyText: string,
+): { legs: CustomLegInput[]; hedge: CustomHedgeInput | null; plannedOptionQty: string; error: string | null } {
+  if (legs.length < 1 || legs.length > CUSTOM_MAX_LEGS) {
+    return { legs: [], hedge: null, plannedOptionQty: '0', error: `请添加 1 到 ${CUSTOM_MAX_LEGS} 条合约腿` };
+  }
+  const normalized: CustomLegInput[] = [];
+  const seen = new Set<string>();
+  for (let i = 0; i < legs.length; i++) {
+    const leg = legs[i]!;
+    const symbol = leg.symbol.trim().toUpperCase();
+    if (!OPTION_SYMBOL_RE.test(symbol)) {
+      return { legs: [], hedge: null, plannedOptionQty: '0', error: `第 ${i + 1} 条腿尚未选择有效合约` };
+    }
+    if (seen.has(symbol)) {
+      return { legs: [], hedge: null, plannedOptionQty: '0', error: `包含重复合约：${symbol}` };
+    }
+    seen.add(symbol);
+    const qty = parseQuantity(leg.qty);
+    if (qty === null) {
+      return { legs: [], hedge: null, plannedOptionQty: '0', error: `${symbol} 数量须为正数（最多 8 位小数）` };
+    }
+    normalized.push({ symbol, side: leg.side, qty: decimal(qty, 'positive') });
+  }
+  const plannedOptionQty = sumCustomOptionQty(normalized)!;
+  const hedgeParsed = parseCustomHedge(hedgeSide, hedgeQtyText, plannedOptionQty);
+  return {
+    legs: normalized,
+    hedge: hedgeParsed.hedge,
+    plannedOptionQty,
+    error: hedgeParsed.error,
+  };
+}
+
+export const customPreviewBody = (legs: readonly CustomLegInput[], hedge: CustomHedgeInput | null): Record<string, unknown> =>
+  ({ legs, ...(hedge ? { hedge } : {}) });
 
 /** Normalizes tracked groups from new multi-group state or legacy single-group `state.tracked`. */
 export function normalizeTrackedGroups(
@@ -81,9 +295,12 @@ const heldWord = (held: string | null): string => held === null ? '未读取' : 
 /** The confirmation's lines for the perpetual: what will be sent if the option leg fills in full. */
 export function hedgePlanLines(hedge: PlanHedge): { order: string; detail: string; note: string } {
   const sends = Number(hedge.orderQty) > 0;
+  const basis = hedge.fixedTargetQty !== undefined
+    ? `固定目标 ${hedge.fixedTargetQty} BTC，按期权实际成交比例缩放`
+    : `期权数量的 ${hedge.ratioPct}%`;
   return {
     order: sends ? `${hedgeSideWord(hedge.side)} ${hedge.orderQty} BTC` : '不下单',
-    detail: `目标 ${hedge.targetQty} BTC（期权数量的 ${hedge.ratioPct}%）· 现有持仓 ${heldWord(hedge.heldQty)}${sends && hedge.referencePrice ? ` · IOC 限价约 ${hedge.referencePrice}${hedge.notionalUsd === null ? '' : `，名义 ${money(hedge.notionalUsd)}`}` : ''}`,
+    detail: `目标 ${hedge.targetQty} BTC（${basis}）· 现有持仓 ${heldWord(hedge.heldQty)}${sends && hedge.referencePrice ? ` · IOC 限价约 ${hedge.referencePrice}${hedge.notionalUsd === null ? '' : `，名义 ${money(hedge.notionalUsd)}`}` : ''}`,
     note: hedge.note ?? '',
   };
 }
@@ -92,7 +309,11 @@ export function hedgeTaskLine(hedge: Hedge): { label: string; tone: 'profit' | '
   const label = hedge.status === 'filled' ? '已成交' : hedge.status === 'partial' ? '部分成交，其余已撤' : hedge.status === 'unfilled' ? '未成交，已撤' : hedge.status === 'not_sent' ? '未下单'
     : hedge.status === 'skipped' ? '未下单' : hedge.status === 'pending' ? '等待期权腿结束' : hedge.status === 'sending' ? '正在下单' : '状态未确认，请到交易所核对';
   const tone = hedge.status === 'filled' ? 'profit' : hedge.status === 'pending' || hedge.status === 'skipped' || hedge.status === 'sending' ? 'muted' : 'loss';
-  const parts = [`期权数量的 ${hedge.ratioPct}%`];
+  const parts = [
+    hedge.fixedTargetQty !== undefined
+      ? `固定目标 ${hedge.fixedTargetQty} BTC${hedge.optionQty !== null && hedge.plannedOptionQty !== undefined ? `（期权成交 ${hedge.optionQty}/${hedge.plannedOptionQty}）` : ''}`
+      : `期权数量的 ${hedge.ratioPct}%`,
+  ];
   if (hedge.targetQty !== null) parts.push(`目标 ${hedge.targetQty}`);
   if (hedge.heldQty !== null) parts.push(`下单前持仓 ${heldWord(hedge.heldQty)}`);
   if (hedge.orderQty !== null) parts.push(`委托 ${hedge.orderQty} @ ${hedge.price ?? '--'}`, `成交 ${hedge.filledQty}${hedge.avgPrice ? ` @ ${hedge.avgPrice}` : ''}`);
@@ -133,8 +354,10 @@ export function formatPlanLimit(value: number | null, operation: Plan['operation
   return fixed === '-0' ? '0' : fixed;
 }
 
+type PayoffInputLeg = Pick<PreviewLeg, 'side' | 'optionType' | 'strike' | 'qty'> & Partial<Omit<PreviewLeg, 'delta'>> & { delta?: number | null };
+
 /** The expiry P&L of the previewed strategy at one index price, as the workbench draws it (USD, net credit included). */
-export function payoffAt(price: number, preview: Pick<Preview, 'netCreditUsd' | 'legs'>): number {
+export function payoffAt(price: number, preview: { netCreditUsd: number; legs: readonly PayoffInputLeg[] }): number {
   let value = preview.netCreditUsd;
   for (const leg of preview.legs) {
     const intrinsic = leg.optionType === 'Call' ? Math.max(price - leg.strike, 0) : Math.max(leg.strike - price, 0);
@@ -144,7 +367,7 @@ export function payoffAt(price: number, preview: Pick<Preview, 'netCreditUsd' | 
 }
 export interface PayoffCurve { low: number; high: number; samples: { price: number; pnl: number }[]; breakevens: number[]; min: number; max: number }
 /** 121 samples over the strikes widened by 32 % of their span (at least 1 000), and where the curve crosses zero. */
-export function payoffCurve(preview: Pick<Preview, 'netCreditUsd' | 'legs'> & { index?: number | null }): PayoffCurve | null {
+export function payoffCurve(preview: { netCreditUsd: number; legs: readonly PayoffInputLeg[]; index?: number | null }): PayoffCurve | null {
   if (!preview.legs.length) return null;
   // A single strike (M50 single leg, or a same-strike straddle/synthetic) has no spread width: span 25% of strike
   // (~±8% after 0.32 margins) and include spot so the spot line stays visible.
@@ -185,7 +408,7 @@ export function defaultMarketExpiry(expiries: readonly number[]): number | null 
 }
 
 /** Fallback strategy expiry when preview is temporarily unavailable (e.g. M50 pre-08:15 no_signal or risk refusal). */
-export function fallbackStrategyExpiry(mode: StrategyMode, expiries: readonly number[], now: number | null): number | null {
+export function fallbackStrategyExpiry(mode: DeskStrategyMode, expiries: readonly number[], now: number | null): number | null {
   const sorted = [...new Set(expiries)].sort((a, b) => a - b);
   if (!sorted.length) return null;
   if (mode !== 'trend_m50') {
@@ -206,7 +429,7 @@ export function fallbackStrategyExpiry(mode: StrategyMode, expiries: readonly nu
 export function resolveChainRequestExpiry(
   selectedExpiry: number | null,
   recommendedExpiry: number | null,
-  strategy: StrategyMode,
+  strategy: DeskStrategyMode,
   knownExpiries: readonly number[],
 ): number | null {
   if (selectedExpiry !== null) return selectedExpiry;
@@ -466,10 +689,12 @@ export const RFQ_PATH = '/api/options/rfq';
 /** The create body; the page adds the request id it keeps until an answer arrives. */
 export const rfqCreateBody = (quantity: string, mode: StrategyMode): Record<string, unknown> => ({ confirmLive: true, quantity, mode });
 export const rfqExecuteBody = (rfqId: string, quoteId: string): Record<string, unknown> => ({ rfqId, quoteId, confirmLive: true });
-export const rfqStrategyLabel = (mode: StrategyMode): string => mode === 'short_strangle' ? '双腿卖出 · 无保护腿，亏损无上限' : mode === 'trend_m50' ? 'M50 均线择边 · 单腿，不走询价' : '四腿铁鹰';
+export const rfqStrategyLabel = (mode: DeskStrategyMode): string =>
+  mode === 'short_strangle' ? '双腿卖出 · 无保护腿，亏损无上限' : mode === 'trend_m50' ? 'M50 均线择边 · 单腿，不走询价' : mode === 'manual_custom' ? '自定义组合 · 请在执行台下单' : '四腿铁鹰';
 /** Why the page cannot send a new RFQ now; null when it can (the server checks again). */
-export function rfqCreateProblem(view: Pick<RfqView, 'finished' | 'blocked' | 'market'> | null, quantity: string | null, strategy?: StrategyMode): string | null {
+export function rfqCreateProblem(view: Pick<RfqView, 'finished' | 'blocked' | 'market'> | null, quantity: string | null, strategy?: DeskStrategyMode): string | null {
   if (strategy === 'trend_m50') return 'M50 是单腿策略，不走组合询价';
+  if (strategy === 'manual_custom') return '自定义组合不走组合询价，请在执行台下单';
   if (!view) return '等待询价状态同步';
   if (!view.finished) return '上一笔询价尚未结束';
   if (view.blocked) return view.blocked;

@@ -62,7 +62,7 @@ test('期权 RFQ 保留三条写入入口、原编号和会话权限', async () 
   };
   const empty = () => ({});
   const options: OptionsHttpViews = {
-    market: empty, preview: empty, state: empty, performance: empty,
+    market: empty, preview: empty, customPreview: empty, state: empty, performance: empty,
     plan: async () => ({}), start: async () => ({}), stop: empty, autoOpen: empty,
     rfq: () => ({ state: 'active' }), rfqCreate: action('create'), rfqExecute: action('execute'), rfqCancel: action('cancel'),
   };

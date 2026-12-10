@@ -422,6 +422,7 @@ test('HTTP 与隔离边界：无 Bybit 期权或 Bybit 503 时 /api/options/iv �
     state: () => { throw new ContractError(503, 'options_unavailable', '期权未启动：读不到 Bybit 账户信息'); },
     market: () => { throw new ContractError(503, 'options_unavailable', '期权未启动'); },
     preview: () => { throw new ContractError(503, 'options_unavailable', '期权未启动'); },
+    customPreview: () => { throw new ContractError(503, 'options_unavailable', '期权未启动'); },
     performance: () => { throw new ContractError(503, 'options_unavailable', '期权未启动'); },
     plan: async () => { throw new ContractError(503, 'options_unavailable', '期权未启动'); },
     start: async () => { throw new ContractError(503, 'options_unavailable', '期权未启动'); },

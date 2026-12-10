@@ -5,10 +5,10 @@ import { LazyBoundary } from './LazyBoundary.tsx';
 import { api, ApiError } from './api.ts';
 import { useDialogGuard } from './AppDialog.tsx';
 import {
-  autoOpenConfirm, chainLegSummary, chainLines, chainStrikeRefs, fallbackStrategyExpiry, formatExpiryOption, formatPlanLimit, HEDGE_PRESETS, hedgePlanLines, hedgeTaskLine, isActive, marketPath, normalizeTrackedGroups, parseHedgeRatio, money, orderState, payoffAt, payoffCurve, planBody, planFigures, planLimit, parseQuantity, quantityText, QUANTITY_PRESETS,
-  resolveChainRequestExpiry, resolveViewingExpiry, signedMoney, startBody, takerAvailable, STATUS_TEXT, stickyStrategyExpiry, scheduleTime, strategyLegsText, strategyName, legWord, m50Summary, taskSummary, utcDate, utcTime,
+  autoOpenConfirm, chainLegSummary, chainLines, chainStrikeRefs, customPreviewBody, fallbackStrategyExpiry, formatExpiryOption, formatPlanLimit, HEDGE_PRESETS, hedgePlanLines, hedgeTaskLine, isActive, marketPath, normalizeTrackedGroups, parseCustomStrategyJson, parseHedgeRatio, parseOptionSymbolMeta, money, orderState, payoffAt, payoffCurve, planBody, planFigures, planLimit, parseQuantity, quantityText, QUANTITY_PRESETS,
+  resolveChainRequestExpiry, resolveViewingExpiry, signedMoney, startBody, sumCustomOptionQty, takerAvailable, STATUS_TEXT, stickyStrategyExpiry, scheduleTime, strategyLegsText, strategyName, legWord, m50Summary, taskSummary, utcDate, utcTime, validateCustomDraft,
 } from './options-form.ts';
-import type { ChainRow, GreekName, OptionsMarket, OptionsState, Plan, Preview, PreviewView, ScheduleView, StrategyMode, Task, TaskAccepted } from './options-types.ts';
+import { isCustomMode, type ChainRow, type CustomPreview, type CustomPreviewView, type DeskStrategyMode, type GreekName, type OptionsMarket, type OptionsState, type OptionType, type Plan, type Preview, type PreviewView, type ScheduleView, type Side, type Task, type TaskAccepted } from './options-types.ts';
 import { tradeRequestWritePath } from '../../src/trade-request.ts';
 import { confirmedDomainTrade, hasPendingDomainTrade, scopedStopQuestion, submitDomainTrade } from './domain-trade-requests.ts';
 import { DomainTradeRecovery } from './DomainTradeRecovery.tsx';
@@ -75,9 +75,37 @@ function deltaCell(row: ChainRow | null, side: 'call' | 'put') {
   const delta = typeof row.delta === 'number' && Number.isFinite(row.delta) ? row.delta : null;
   return <td className={`delta ${side}`}><span className="delta-value">{delta === null ? '--' : delta.toFixed(3)}</span><Bar className="delta-track" ratio={delta === null ? null : Math.abs(delta)} /></td>;
 }
-function legCell(row: ChainRow | null, legs: Map<string, 'Buy' | 'Sell'>) {
-  const side = row ? legs.get(row.symbol) : undefined;
-  return <td className="position">{side ? <span className={`selected-mark ${side.toLowerCase()}`}>{side === 'Sell' ? 'S' : 'B'}</span> : '--'}</td>;
+function legCell(
+  row: ChainRow | null,
+  legs: Map<string, 'Buy' | 'Sell'>,
+  manualCustom = false,
+  customLegFull = false,
+  onQuickToggleLeg?: (row: ChainRow, side: Side) => void,
+) {
+  if (!manualCustom) {
+    const side = row ? legs.get(row.symbol) : undefined;
+    return <td className="position">{side ? <span className={`selected-mark ${side.toLowerCase()}`}>{side === 'Sell' ? 'S' : 'B'}</span> : '--'}</td>;
+  }
+  if (!row) return <td className="empty-cell">--</td>;
+  const picked = legs.get(row.symbol);
+  return <td className="position">
+    <span className="chain-quick-actions">
+      <button
+        type="button"
+        className={`chain-quick-btn buy${picked === 'Buy' ? ' active' : ''}`}
+        disabled={!picked && customLegFull}
+        title={picked === 'Buy' ? `移除买入 ${row.symbol}` : customLegFull && !picked ? '最多添加 4 条腿' : `添加买入 ${row.symbol}`}
+        onClick={() => onQuickToggleLeg?.(row, 'Buy')}
+      >买</button>
+      <button
+        type="button"
+        className={`chain-quick-btn sell${picked === 'Sell' ? ' active' : ''}`}
+        disabled={!picked && customLegFull}
+        title={picked === 'Sell' ? `移除卖出 ${row.symbol}` : customLegFull && !picked ? '最多添加 4 条腿' : `添加卖出 ${row.symbol}`}
+        onClick={() => onQuickToggleLeg?.(row, 'Sell')}
+      >卖</button>
+    </span>
+  </td>;
 }
 
 interface ChainPanelProps {
@@ -90,17 +118,33 @@ interface ChainPanelProps {
   referenceAt: number | null;
   canReset: boolean;
   onSelectExpiry: (expiry: number | null) => void;
-  preview: Preview | null;
+  preview: Pick<Preview, 'expiry' | 'index'> & { legs: readonly { symbol: string; side: Side; optionType: OptionType; strike: number }[] } | null;
+  manualCustom?: boolean;
+  customLegs?: readonly { symbol: string; side: Side; optionType: OptionType; strike: number | null; expiry: number | null }[];
+  onQuickToggleLeg?: (row: ChainRow, side: Side) => void;
 }
 
-function ChainPanel({ market, marketStatus, marketReadError, expiries, viewingExpiry, recommendedExpiry, referenceAt, canReset, onSelectExpiry, preview }: ChainPanelProps) {
+function ChainPanel({ market, marketStatus, marketReadError, expiries, viewingExpiry, recommendedExpiry, referenceAt, canReset, onSelectExpiry, preview, manualCustom = false, customLegs = [], onQuickToggleLeg }: ChainPanelProps) {
   const [full, setFull] = useState(false);
   const rows = market?.rows ?? [];
-  const legSummary = chainLegSummary(preview?.legs ?? [], preview?.expiry ?? null, viewingExpiry);
-  const otherExpiry = viewingExpiry !== null && ((preview !== null && preview.expiry !== viewingExpiry) || (preview === null && recommendedExpiry !== null && recommendedExpiry !== viewingExpiry));
-  const activeLegs = otherExpiry ? new Map<string, 'Buy' | 'Sell'>() : new Map((preview?.legs ?? []).map(leg => [leg.symbol, leg.side] as const));
-  const referenceStrikes = legSummary.otherExpiry && preview ? preview.legs.map(leg => leg.strike) : [];
-  const strikeRefs = legSummary.otherExpiry && preview ? chainStrikeRefs(preview.legs) : new Map<number, string>();
+  const customLegFull = manualCustom && customLegs.length >= 4;
+  const legSummary = manualCustom
+    ? {
+      text: customLegs.length ? `已选 ${customLegs.length}/4 腿 · BUY ${customLegs.filter(leg => leg.side === 'Buy').length} · SELL ${customLegs.filter(leg => leg.side === 'Sell').length}` : '自定义组合 · 点「买/卖」加腿',
+      sameExpiry: true,
+      otherExpiry: false,
+    }
+    : chainLegSummary(preview?.legs ?? [], preview?.expiry ?? null, viewingExpiry);
+  const otherExpiry = !manualCustom && viewingExpiry !== null && ((preview !== null && preview.expiry !== viewingExpiry) || (preview === null && recommendedExpiry !== null && recommendedExpiry !== viewingExpiry));
+  const activeLegs = manualCustom
+    ? new Map(customLegs.filter(leg => leg.expiry === null || leg.expiry === viewingExpiry || rows.some(row => row.symbol === leg.symbol)).map(leg => [leg.symbol, leg.side] as const))
+    : otherExpiry ? new Map<string, 'Buy' | 'Sell'>() : new Map((preview?.legs ?? []).map(leg => [leg.symbol, leg.side] as const));
+  const referenceStrikes = manualCustom
+    ? customLegs.filter(leg => leg.expiry !== viewingExpiry && leg.strike !== null).map(leg => leg.strike!)
+    : legSummary.otherExpiry && preview ? preview.legs.map(leg => leg.strike) : [];
+  const strikeRefs = manualCustom
+    ? chainStrikeRefs(customLegs.filter(leg => leg.expiry !== viewingExpiry && leg.strike !== null).map(leg => ({ side: leg.side, optionType: leg.optionType, strike: leg.strike! })))
+    : legSummary.otherExpiry && preview ? chainStrikeRefs(preview.legs) : new Map<number, string>();
   const lines = chainLines(rows, market?.index ?? null, [...activeLegs.keys()], referenceStrikes);
   const n = (row: ChainRow, key: 'volume' | 'openInterest' | 'bidSize' | 'askSize' | 'bid' | 'ask' | 'mark') => number(row[key]);
   const selectValue = viewingExpiry !== null && expiries.includes(viewingExpiry) ? String(viewingExpiry) : expiries.length ? String(expiries[0]!) : '';
@@ -112,7 +156,7 @@ function ChainPanel({ market, marketStatus, marketReadError, expiries, viewingEx
       <h2>期权链<span className="heading-detail">双侧盘口</span></h2>
       <span className="source-tag">Bybit</span>
       <span className={`expiry-tag${otherExpiry ? ' chain-expiry-other' : ''}`}>
-        {otherExpiry ? `仅查看 ${utcDate(viewingExpiry)} · 非下单腿` : `到期 ${utcDate(viewingExpiry)}${recommendedExpiry !== null && viewingExpiry === recommendedExpiry ? ' · 策略推荐' : ''}`}
+        {otherExpiry ? `仅查看 ${utcDate(viewingExpiry)} · 非下单腿` : `到期 ${utcDate(viewingExpiry)}${!manualCustom && recommendedExpiry !== null && viewingExpiry === recommendedExpiry ? ' · 策略推荐' : ''}`}
       </span>
       <div className="right"><span className="spot-tag">BTC <b>{indexValue ? number(indexValue, 0) : '--'}</b></span></div>
     </div>
@@ -128,12 +172,12 @@ function ChainPanel({ market, marketStatus, marketReadError, expiries, viewingEx
           onChange={event => {
             const next = Number(event.target.value);
             if (!Number.isSafeInteger(next) || next <= 0) return;
-            onSelectExpiry(next === recommendedExpiry ? null : next);
+            onSelectExpiry(!manualCustom && next === recommendedExpiry ? null : next);
           }}
         >
           {expiries.length ? expiries.map(expiry => (
             <option key={expiry} value={String(expiry)}>
-              {formatExpiryOption(expiry, referenceAt, recommendedExpiry)}
+              {formatExpiryOption(expiry, referenceAt, manualCustom ? null : recommendedExpiry)}
             </option>
           )) : <option value="">等待到期日…</option>}
         </select>
@@ -159,9 +203,9 @@ function ChainPanel({ market, marketStatus, marketReadError, expiries, viewingEx
           const refLabel = line.reference ? strikeRefs.get(line.strike) : undefined;
           const rowClass = [line.atm ? 'atm' : '', line.selected ? 'selected' : '', line.reference ? 'ref-strike' : ''].filter(Boolean).join(' ') || undefined;
           return <tr key={line.strike} className={rowClass}>
-            {quoteCell(line.call, row => n(row, 'volume'))}{quoteCell(line.call, row => n(row, 'openInterest'))}{deltaCell(line.call, 'call')}{quoteCell(line.call, row => n(row, 'bidSize'))}{quoteCell(line.call, row => n(row, 'bid'), 'bid')}{quoteCell(line.call, row => n(row, 'mark'), 'mark')}{quoteCell(line.call, row => n(row, 'ask'), 'ask')}{quoteCell(line.call, row => n(row, 'askSize'))}{legCell(line.call, activeLegs)}
-            <td className="strike"><span>{line.strike.toLocaleString('en-US')}</span>{refLabel ? <small className="strike-ref-tag" title={`策略(${utcDate(preview?.expiry)})参考行权价`}>策略 {refLabel}</small> : null}</td>
-            {legCell(line.put, activeLegs)}{quoteCell(line.put, row => n(row, 'askSize'))}{quoteCell(line.put, row => n(row, 'ask'), 'ask')}{quoteCell(line.put, row => n(row, 'mark'), 'mark')}{quoteCell(line.put, row => n(row, 'bid'), 'bid')}{quoteCell(line.put, row => n(row, 'bidSize'))}{deltaCell(line.put, 'put')}{quoteCell(line.put, row => n(row, 'openInterest'))}{quoteCell(line.put, row => n(row, 'volume'))}
+            {quoteCell(line.call, row => n(row, 'volume'))}{quoteCell(line.call, row => n(row, 'openInterest'))}{deltaCell(line.call, 'call')}{quoteCell(line.call, row => n(row, 'bidSize'))}{quoteCell(line.call, row => n(row, 'bid'), 'bid')}{quoteCell(line.call, row => n(row, 'mark'), 'mark')}{quoteCell(line.call, row => n(row, 'ask'), 'ask')}{quoteCell(line.call, row => n(row, 'askSize'))}{legCell(line.call, activeLegs, manualCustom, customLegFull, onQuickToggleLeg)}
+            <td className="strike"><span>{line.strike.toLocaleString('en-US')}</span>{refLabel ? <small className="strike-ref-tag" title={manualCustom ? '已选其他到期日参考行权价' : `策略(${utcDate(preview?.expiry)})参考行权价`}>{manualCustom ? `他期 ${refLabel}` : `策略 ${refLabel}`}</small> : null}</td>
+            {legCell(line.put, activeLegs, manualCustom, customLegFull, onQuickToggleLeg)}{quoteCell(line.put, row => n(row, 'askSize'))}{quoteCell(line.put, row => n(row, 'ask'), 'ask')}{quoteCell(line.put, row => n(row, 'mark'), 'mark')}{quoteCell(line.put, row => n(row, 'bid'), 'bid')}{quoteCell(line.put, row => n(row, 'bidSize'))}{deltaCell(line.put, 'put')}{quoteCell(line.put, row => n(row, 'openInterest'))}{quoteCell(line.put, row => n(row, 'volume'))}
           </tr>;
         }) : <tr><td className="empty-cell" colSpan={19}>{emptyText}</td></tr>}</tbody>
       </table>
@@ -169,7 +213,9 @@ function ChainPanel({ market, marketStatus, marketReadError, expiries, viewingEx
     <div className="chain-foot">
       <span>{rows.length ? `${expiries.length} 个到期日 · ${rows.length} 个合约 · 展示 ${lines.length} 个行权价` : expiries.length ? `共 ${expiries.length} 个可用到期日` : '暂无到期日'}</span>
       <span>
-        {legSummary.otherExpiry && preview
+        {manualCustom
+          ? <>点击「买 / 卖」快捷添加或移除期权腿（最多 4 腿）<span className="text-divider">·</span> 可切换到期日拼跨期组合</>
+          : legSummary.otherExpiry && preview
           ? `当前仅查看 ${utcDate(viewingExpiry)} 盘口 · 策略(${utcDate(preview.expiry)})：${strategyLegsText(preview.legs)}`
           : otherExpiry
             ? `当前仅查看 ${utcDate(viewingExpiry)} 盘口（开仓仍按策略推荐到期日）`
@@ -180,7 +226,7 @@ function ChainPanel({ market, marketStatus, marketReadError, expiries, viewingEx
   </section>;
 }
 
-function PayoffChart({ preview }: { preview: Preview }) {
+function PayoffChart({ preview }: { preview: { netCreditUsd: number; legs: readonly { symbol: string; side: Side; optionType: OptionType; strike: number; qty: string }[]; index: number | null; unboundedLoss: boolean } }) {
   const clip = useId();
   const curve = payoffCurve(preview);
   if (!curve) return null;
@@ -201,7 +247,76 @@ function PayoffChart({ preview }: { preview: Preview }) {
   </svg>;
 }
 
-function StrategyPanel({ preview, problem }: { preview: Preview | null; problem: string | null }) {
+const CUSTOM_RISK_LABEL: Record<CustomPreview['riskType'], string> = {
+  defined: '限定风险',
+  calendar_covered: '跨期时间覆盖',
+  naked_short: '含裸卖腿',
+};
+
+function StrategyPanel({
+  strategy,
+  preview,
+  customPreview,
+  warnings,
+  problem,
+}: {
+  strategy: DeskStrategyMode;
+  preview: Preview | null;
+  customPreview: CustomPreview | null;
+  warnings: readonly string[];
+  problem: string | null;
+}) {
+  if (strategy === 'manual_custom') {
+    const curve = customPreview && !customPreview.crossExpiry ? payoffCurve(customPreview) : null;
+    const current = customPreview && !customPreview.crossExpiry && customPreview.index !== null ? payoffAt(customPreview.index, customPreview) : null;
+    const expiryLabel = customPreview
+      ? customPreview.crossExpiry
+        ? `跨到期日 ${utcDate(customPreview.expiry)} ~ ${utcDate(customPreview.maxExpiry)}`
+        : `到期 ${utcDate(customPreview.expiry)}`
+      : '';
+    return <Panel
+      className="strategy-panel"
+      title="组合结构"
+      detail={<span className="muted">{customPreview ? `自定义组合 · ${CUSTOM_RISK_LABEL[customPreview.riskType]} · ${expiryLabel}` : '自定义组合 · 1–4 腿'}</span>}
+      right={customPreview?.crossExpiry ? '跨到期日保守风险估算 · USD' : '到期盈亏曲线按当前报价估算 · USD'}
+    >
+      {customPreview ? <>
+        <div className="strategy-body">
+          <div className="legs"><table className="legs-table" aria-label="策略腿"><thead><tr><th scope="col">腿</th><th scope="col">合约</th><th scope="col" className="r">Δ</th><th scope="col" className="r">标记 / 盘口</th><th scope="col" className="r">预估费 / 封顶</th></tr></thead>
+            <tbody>{customPreview.legs.map(leg => <tr key={leg.symbol}>
+              <td><span className={`leg-mark ${leg.side.toLowerCase()}`} title={`${leg.side === 'Sell' ? '卖出' : '买入'} ${leg.optionType}`}>{leg.side === 'Sell' ? 'S' : 'B'} {leg.optionType[0]}</span></td>
+              <td className="leg-symbol">{leg.symbol}<small>{leg.side === 'Sell' ? '卖出' : '买入'} {leg.optionType} · {quantityText(leg.qty)} BTC · {utcDate(leg.expiry)}</small></td>
+              <td className="r">{leg.delta === null ? '--' : leg.delta.toFixed(3)}</td>
+              <td className="r">{money(leg.mark)} <small>{leg.side === 'Buy' ? `B ${number(leg.bid, 0)}` : `A ${number(leg.ask, 0)}`}</small></td>
+              <td className="r">{money(leg.estimatedFeeUsd)} / {money(leg.feeCapUsd)}</td>
+            </tr>)}</tbody></table></div>
+          <div className="payoff">
+            {!customPreview.crossExpiry ? <div className="payoff-chart-wrap"><PayoffChart preview={customPreview} />{customPreview.unboundedLoss ? <p className="payoff-risk">亏损无上限 · 图中仅展示有限价格范围，曲线边缘不是亏损上限。</p> : null}</div>
+              : <div className="custom-cross-note"><strong>跨到期日组合 · 不画单一到期盈亏曲线</strong><p>{customPreview.riskType === 'calendar_covered' ? '保守最大亏损按近月到期同步结清远月口径估算；近月交割后若继续持有远月，仍受后续波动率与路径影响。' : '各腿到期日不同，近月腿先到期退役后远月腿继续跟踪。'}</p></div>}
+          </div>
+        </div>
+        <div className="custom-preview-greeks" aria-label="自定义组合 Greeks 与永续摘要">
+          <span>组合 Greeks：Δ <b>{customPreview.greeks.delta === null ? '—' : fixed(customPreview.greeks.delta, 4)}</b> · Γ <b>{customPreview.greeks.gamma === null ? '—' : fixed(customPreview.greeks.gamma, 5)}</b> · ν <b>{customPreview.greeks.vega === null ? '—' : fixed(customPreview.greeks.vega, 2)}</b> · Θ <b>{customPreview.greeks.theta === null ? '—' : fixed(customPreview.greeks.theta, 2)}</b></span>
+          {customPreview.hedge ? <span className="custom-hedge-badge">同步 BTC 永续：{customPreview.hedge.side === 'Buy' ? '买入开多' : '卖出开空'} {quantityText(customPreview.hedge.qty)} BTCUSDT（按期权实成比例缩放）</span> : null}
+        </div>
+        <div className="payoff-stats">
+          {!customPreview.crossExpiry ? <>
+            <div className="payoff-stat"><span>现价对应到期盈亏</span><strong className={current !== null && current >= 0 ? 'profit' : 'loss'}>{money(current)}</strong></div>
+            <div className="payoff-stat"><span>最大收益</span><strong className="profit">{customPreview.maxProfitUsd === null ? '无上限' : money(customPreview.maxProfitUsd)}</strong></div>
+            <div className="payoff-stat"><span>保守最大亏损</span><strong className="loss">{customPreview.unboundedLoss ? '无上限' : money(customPreview.maxLossUsd)}</strong></div>
+            <div className="payoff-stat"><span>盈亏平衡</span><strong>{curve?.breakevens.length ? curve.breakevens.map(point => Math.round(point).toLocaleString('en-US')).join(' / ') : '--'}</strong></div>
+          </> : <>
+            <div className="payoff-stat"><span>净权利金（按标记）</span><strong className={customPreview.netCreditUsd >= 0 ? 'profit' : 'loss'}>{signedMoney(customPreview.netCreditUsd)}</strong></div>
+            <div className="payoff-stat"><span>预估成交净额（含费）</span><strong className={customPreview.estimatedNetUsd >= 0 ? 'profit' : 'loss'}>{signedMoney(customPreview.estimatedNetUsd)}</strong></div>
+            <div className="payoff-stat"><span>保守最大亏损</span><strong className="loss">{customPreview.unboundedLoss ? '无上限' : money(customPreview.maxLossUsd)}</strong></div>
+            <div className="payoff-stat"><span>预估保证金</span><strong>{money(customPreview.estimatedMarginUsd)}</strong></div>
+          </>}
+        </div>
+        {warnings.length ? <p className="panel-f custom-warnings">{warnings.join('；')}</p> : null}
+        {problem ? <p className="panel-f loss" role="status">{problem}</p> : null}
+      </> : <div className="strategy-empty">{problem ?? '请从右方编辑区导入策略 JSON、手动添加腿，或在上方期权链点击「买 / 卖」加腿'}</div>}
+    </Panel>;
+  }
   const curve = preview ? payoffCurve(preview) : null;
   const current = preview && preview.index !== null ? payoffAt(preview.index, preview) : null;
   return <Panel className="strategy-panel" title="组合结构" detail={<span className="muted">{preview?.mode === 'trend_m50' ? `均线择边 · 卖出 ${preview.legs[0]?.optionType ?? ''}` : preview?.mode === 'short_strangle' ? '双侧卖出 · 无保护腿' : '双侧卖出 · 远端保护'}{preview?.expiry ? ` · 到期 ${utcDate(preview.expiry)}` : ''}</span>} right="到期盈亏曲线按当前报价估算 · USD">
@@ -339,19 +454,46 @@ function PlanDialog({ plan, error, sending, pending, fallback, trackedGroupCount
   return <dialog ref={dialog} className="trade-dialog" aria-labelledby="planTitle" onCancel={event => { event.preventDefault(); onClose(); }}>
     {plan ? <>
       <div className="dialog-head"><div><div className="kicker">确认固定交易方案</div><h2 id="planTitle">{closing ? '核对平仓方案' : '核对开仓方案'}</h2></div><button className="link-button" type="button" onClick={onClose}>关闭</button></div>
-      <p className="plan-environment">主网实盘 · {closing ? (plan.closeGroupId ? `平仓组合 #${plan.closeGroupId}（${strategyName(plan.mode)}）· 实际剩余数量` : '跟踪持仓的实际剩余数量') : strategyName(plan.mode)}{plan.proposalId ? ` · 提案 #${plan.proposalId}` : ''}{plan.crossExpiry ? ' · 跨到期日' : ''}{!closing && plan.mode === 'ai_custom' && trackedGroupCount > 0 ? ` · 新增并发持仓（当前已有 ${trackedGroupCount} 组）` : ''}</p>
+      <p className="plan-environment">主网实盘 · {closing ? (plan.closeGroupId ? `平仓组合 #${plan.closeGroupId}（${strategyName(plan.mode)}）· 实际剩余数量` : '跟踪持仓的实际剩余数量') : strategyName(plan.mode)}{plan.proposalId ? ` · 提案 #${plan.proposalId}` : ''}{plan.crossExpiry ? ' · 跨到期日' : ''}{!closing && isCustomMode(plan.mode) && trackedGroupCount > 0 ? ` · 新增并发持仓（当前已有 ${trackedGroupCount} 组）` : ''}</p>
       <p className="plan-expiry" role="timer" aria-live="off">{left > 0 ? `方案 ${left} 秒后过期，过期后须重新核对` : pending ? '方案已过期；上次提交结果未知，仍可点确认用同一请求编号核对' : '方案已过期，请关闭后重新核对'}</p>
       <div className="plan-legs">{plan.legs.map(leg => <div className="plan-leg" key={leg.symbol}><strong>{leg.symbol}</strong><span className={`order-side ${leg.side === 'Buy' ? 'buy' : 'sell'}`}>{leg.side === 'Buy' ? '买入' : '卖出'}</span><span>数量 {quantityText(leg.qty)} BTC</span><small>到期 {utcTime(leg.expiry)} UTC · 行权价 {leg.strike.toLocaleString('en-US')} · {leg.optionType}</small><small>{takerOn ? '对手价' : '参考价'} {number(figures!.price(leg.symbol, leg.referencePrice))} USD</small></div>)}{plan.hedge ? (() => { const lines = hedgePlanLines(plan.hedge); return <div className="plan-leg plan-hedge"><strong>{plan.hedge.symbol} 永续</strong><span className={`order-side${Number(plan.hedge.orderQty) > 0 ? plan.hedge.side === 'Buy' ? ' buy' : ' sell' : ''}`}>{lines.order}</span><small>{lines.detail}</small>{lines.note ? <small className="loss">{lines.note}</small> : null}</div>; })() : null}</div>
-      <div className="plan-amounts"><div><span>预估成交净额（未扣费）</span><strong>{signedMoney(figures!.grossUsd)}</strong></div><div><span>预估手续费</span><strong>{money(figures!.feeUsd)}</strong></div><div><span>预估成交净额（含费）</span><strong>{signedMoney(figures!.netUsd)}</strong></div><div><span>预估保证金{takerOn ? '（按被动价）' : ''}</span><strong>{money(plan.estimatedMarginUsd)}</strong></div>{!closing && plan.mode === 'ai_custom' ? <div><span>保守最大亏损{takerOn ? '（按被动价）' : ''}</span><strong className="loss">{plan.unboundedLoss ? '无上限' : money(plan.maxLossUsd ?? null)}</strong></div> : null}</div>
+      <div className="plan-amounts"><div><span>预估成交净额（未扣费）</span><strong>{signedMoney(figures!.grossUsd)}</strong></div><div><span>预估手续费</span><strong>{money(figures!.feeUsd)}</strong></div><div><span>预估成交净额（含费）</span><strong>{signedMoney(figures!.netUsd)}</strong></div><div><span>预估保证金{takerOn ? '（按被动价）' : ''}</span><strong>{money(plan.estimatedMarginUsd)}</strong></div>{!closing && isCustomMode(plan.mode) ? <div><span>保守最大亏损{takerOn ? '（按被动价）' : ''}</span><strong className="loss">{plan.unboundedLoss ? '无上限' : money(plan.maxLossUsd ?? null)}</strong></div> : null}</div>
       {takerAvailable(plan) ? <label className="confirm plan-taker"><input id="planTaker" type="checkbox" checked={takerOn} disabled={pending || sending} onChange={event => chooseTaker(event.target.checked)} /><span>对手价立即成交：每腿只发一张 IOC 限价单（买入按卖一、卖出按买一），不挂单等待；没成交的部分自动撤销、不补单。</span></label> : null}
       <label id="planNetLabel" htmlFor="planNetLimit">{closing ? '最多接受的平仓净支出（含预估手续费）· USD' : '最低接受的开仓净收入（扣预估手续费，负数表示最多净支出）· USD'}</label>
       <input id="planNetLimit" type="text" autoComplete="off" value={limit} readOnly={pending} onChange={event => setLimit(event.target.value)} aria-describedby="planRisk planError" />
-      <p id="planRisk" className="execution-caveat">{plan.unboundedLoss && !closing ? '无保护腿，亏损无上限。' : plan.riskType === 'naked_short' && !closing ? '含未对冲卖出腿，按保证金上限控制风险。' : ''}{plan.crossExpiry && !closing ? (plan.riskType === 'calendar_covered' ? '跨到期日组合：保守最大亏损按近月到期同步结清远月口径估算；近月交割退役后若继续持有远月，仍存在二次波动路径风险；整组不纳入单一到期日综合曲线。' : '跨到期日组合：近月腿先到期退役后，远月腿继续跟踪且可手动平仓，整组不纳入单一到期日综合曲线。') : ''}{takerOn ? `已选对手价立即成交：以上价格与金额按当前卖一 / 买一估算，比被动挂单${plan.taker!.estimatedNetUsd < plan.estimatedNetUsd ? `少 ${money(plan.estimatedNetUsd - plan.taker!.estimatedNetUsd)}` : '没有更差'}，保证金与最大亏损仍是被动价口径的估算（对手价下净收入更少，实际亏损上限相应更大，服务端按对手价核对上限）；发单时盘口变差、超出下面的限制就不下单（此时买入腿可能已经成交）。${plan.taker!.thin.length ? `第一档数量不足计划数量：${plan.taker!.thin.join('、')}；提交时仍不足会被拒绝、不下单。` : ''}某腿只成交一部分时任务以部分成交结束，需自行处理。` : ''}各腿分别执行（先买后卖）；净价限制不等于部分成交时已实现的净额。停止仅撤未成交委托，已成交部分保留。{closing ? '净支出为负数表示平仓应取得净收入。' : figures!.netUsd < 0 ? '当前为净支出组合：最低净收入填负数（如 -1500 表示最多净支出 1500 USD）。' : ''}{!closing && fallback && !takerOn ? 'IOC 兜底已打开：超时未成交的腿会按对手价补发一次 IOC，价格仍受上面的最低净收入限制。' : ''}{plan.hedge ? 'BTC 永续在期权腿结束后下一张对手价 IOC 限价单：数量按期权实际成交量和届时的持仓重新计算，不受净价限制和保证金上限约束；没成交的部分不重发，平仓时永续不会自动平。' : ''}</p>
+      <p id="planRisk" className="execution-caveat">{plan.unboundedLoss && !closing ? '无保护腿，亏损无上限。' : plan.riskType === 'naked_short' && !closing ? '含未对冲卖出腿，按保证金上限控制风险。' : ''}{plan.crossExpiry && !closing ? (plan.riskType === 'calendar_covered' ? '跨到期日组合：保守最大亏损按近月到期同步结清远月口径估算；近月交割退役后若继续持有远月，仍存在二次波动路径风险；整组不纳入单一到期日综合曲线。' : '跨到期日组合：近月腿先到期退役后，远月腿继续跟踪且可手动平仓，整组不纳入单一到期日综合曲线。') : ''}{takerOn ? `已选对手价立即成交：以上价格与金额按当前卖一 / 买一估算，比被动挂单${plan.taker!.estimatedNetUsd < plan.estimatedNetUsd ? `少 ${money(plan.estimatedNetUsd - plan.taker!.estimatedNetUsd)}` : '没有更差'}，保证金与最大亏损仍是被动价口径的估算（对手价下净收入更少，实际亏损上限相应更大，服务端按对手价核对上限）；发单时盘口变差、超出下面的限制就不下单（此时买入腿可能已经成交）。${plan.taker!.thin.length ? `第一档数量不足计划数量：${plan.taker!.thin.join('、')}；提交时仍不足会被拒绝、不下单。` : ''}某腿只成交一部分时任务以部分成交结束，需自行处理。` : ''}各腿分别执行（先买后卖）；净价限制不等于部分成交时已实现的净额。停止仅撤未成交委托，已成交部分保留。{closing ? '净支出为负数表示平仓应取得净收入。' : figures!.netUsd < 0 ? '当前为净支出组合：最低净收入填负数（如 -1500 表示最多净支出 1500 USD）。' : ''}{!closing && fallback && !takerOn ? 'IOC 兜底已打开：超时未成交的腿会按对手价补发一次 IOC，价格仍受上面的最低净收入限制。' : ''}{plan.hedge ? 'BTC 永续在期权腿结束后下一张对手价 IOC 限价单：数量按期权实际成交量比例及届时的持仓重新计算，不受净价限制和保证金上限约束；没成交的部分不重发，平仓时永续不会自动平。' : ''}</p>
       <p id="planError" className="loss" role="status">{error ?? ''}</p>
       <label className="confirm"><input type="checkbox" checked={confirmed} disabled={expired} onChange={event => setConfirmedPlanId(event.target.checked && plan ? plan.planId : null)} /><span>{closing ? '我确认按以上合约、方向和实际剩余数量平仓。' : `我确认以上固定合约、方向、数量与净价限制${plan.unboundedLoss ? '，并了解无保护腿、亏损无上限' : plan.riskType === 'naked_short' ? '，并了解含未对冲卖出腿的组合风险' : plan.riskType === 'calendar_covered' ? '，并了解跨到期日路径风险' : '及组合风险'}${plan.hedge ? '，以及同时下的 BTC 永续单' : ''}。`}</span></label>
       <button className="button primary" type="button" disabled={!confirmed || sending || expired} data-busy={sending ? '' : undefined} onClick={() => onSubmit(limit, takerOn)}>{sending ? '提交中…' : `确认并${closing ? '平仓' : '开仓'}`}</button>
     </> : null}
   </dialog>;
+}
+
+interface CustomLegDraft {
+  key: string;
+  symbol: string;
+  side: Side;
+  qty: string;
+  expiry: number | null;
+  strike: number | null;
+  optionType: OptionType;
+}
+
+let customLegSeq = 0;
+const nextCustomLegKey = () => `leg-${++customLegSeq}`;
+
+function draftFromSymbol(symbol: string, side: Side, qty: string, expiryOverride?: number | null): CustomLegDraft {
+  const clean = symbol.trim().toUpperCase();
+  const meta = parseOptionSymbolMeta(clean);
+  return {
+    key: nextCustomLegKey(),
+    symbol: clean,
+    side,
+    qty,
+    expiry: expiryOverride ?? meta?.expiryMs ?? null,
+    strike: meta?.strike ?? null,
+    optionType: meta?.optionType ?? 'Put',
+  };
 }
 
 export function OptionsPage({ tab, hasDesk, hasIv, onExpired }: { tab: OptionsTab; hasDesk?: boolean | null; hasIv?: boolean | null; onExpired: () => void }) {
@@ -361,7 +503,7 @@ export function OptionsPage({ tab, hasDesk, hasIv, onExpired }: { tab: OptionsTa
   const ivEnabled = hasIv === undefined ? true : hasIv === true;
   const activeTab: OptionsTab = shellPending ? (tab === 'iv' ? 'iv' : 'desk') : !deskEnabled && ivEnabled ? 'iv' : tab === 'iv' && !ivEnabled ? 'desk' : tab;
   const visibleTabs = shellPending ? (tab === 'iv' ? TABS.filter(item => item.tab === 'iv') : []) : TABS.filter(item => item.tab === 'iv' ? ivEnabled : deskEnabled);
-  const [mode, setMode] = useState<StrategyMode | null>(null);
+  const [mode, setMode] = useState<DeskStrategyMode | null>(null);
   const [preset, setPreset] = useState<string>('');
   const [custom, setCustom] = useState('');
   const [riskChecked, setRiskChecked] = useState(false);
@@ -379,6 +521,16 @@ export function OptionsPage({ tab, hasDesk, hasIv, onExpired }: { tab: OptionsTa
   // M50: the BTC perpetual beside the opening, off unless picked; 'custom' takes the typed percentage.
   const [hedgePreset, setHedgePreset] = useState<string>('off');
   const [hedgeCustom, setHedgeCustom] = useState('100');
+  // manual_custom: pasted JSON, 1-4 editable legs, cached rows by expiry, and optional fixed-target perpetual.
+  const [customJsonText, setCustomJsonText] = useState('');
+  const [customImportNotice, setCustomImportNotice] = useState<{ tone: 'ok' | 'error'; text: string } | null>(null);
+  const [customLegs, setCustomLegs] = useState<CustomLegDraft[]>([]);
+  const [customHedgeSide, setCustomHedgeSide] = useState<'off' | Side>('off');
+  const [customHedgeQty, setCustomHedgeQty] = useState('');
+  const [rowsByExpiry, setRowsByExpiry] = useState<Record<number, ChainRow[]>>({});
+  const fetchingExpiriesRef = useRef<Set<number>>(new Set());
+  const [customPreviewState, setCustomPreviewState] = useState<{ key: string; data: CustomPreviewView | null; error: string | null; loading: boolean }>({ key: '', data: null, error: null, loading: false });
+  const customPreviewSeq = useRef(0);
   const dialog = useDialogGuard();
   const sendingRef = useRef(false);
   sendingRef.current = sending;
@@ -392,7 +544,8 @@ export function OptionsPage({ tab, hasDesk, hasIv, onExpired }: { tab: OptionsTa
   const state = useLiveResource<OptionsState>(OPTIONS_STATE_PATH, { intervalMs: busyRef.current ? ACTIVE_MS : IDLE_MS, timeoutMs: OPTIONS_READ_TIMEOUT_MS, onExpired, enabled: deskEnabled });
   const data = state.data;
   busyRef.current = data?.busy === true;
-  const strategy = mode ?? data?.settings.strategyMode ?? 'iron_condor';
+  const strategy: DeskStrategyMode = mode ?? data?.settings.strategyMode ?? 'iron_condor';
+  const isManualCustom = strategy === 'manual_custom';
   const quantityInput = preset === '' ? data?.settings.legQty ?? '1' : preset === 'custom' ? custom : preset;
   const quantity = parseQuantity(quantityInput);
   // Chain expiry: null follows the active strategy's recommended expiry; picking another expiry only switches the read view.
@@ -404,36 +557,125 @@ export function OptionsPage({ tab, hasDesk, hasIv, onExpired }: { tab: OptionsTa
   const strategyKey = `${strategy}|${m50Key}`;
   const [lastRecommended, setLastRecommended] = useState<{ key: string; expiry: number } | null>(null);
   const previewPath = `/api/options/preview?quantity=${encodeURIComponent(quantity ?? '1')}&mode=${strategy}${m50Key ? `&signal=${encodeURIComponent(m50Key)}` : ''}`;
-  const previewRead = useLiveResource<PreviewView>(previewPath, { intervalMs: MARKET_MS, timeoutMs: OPTIONS_READ_TIMEOUT_MS, onExpired, enabled: deskEnabled && activeTab === 'desk' && quantity !== null, clearOnError: strategy === 'trend_m50' ? previewConflict : undefined });
+  const previewRead = useLiveResource<PreviewView>(previewPath, { intervalMs: MARKET_MS, timeoutMs: OPTIONS_READ_TIMEOUT_MS, onExpired, enabled: deskEnabled && activeTab === 'desk' && !isManualCustom && quantity !== null, clearOnError: strategy === 'trend_m50' ? previewConflict : undefined });
   // An M50 read refused by the service (409: no signal yet, side changed) must not leave the last day's leg on the desk;
   // a passing timeout keeps the last preview as other reads do.
   const m50Stale = strategy === 'trend_m50' && previewConflict(previewRead.error);
-  const preview = quantity !== null && !m50Stale ? previewRead.data?.preview ?? null : null;
-  const riskProblem = quantity === null ? '每腿数量须为正数（最多 8 位小数）' : m50Stale ? previewRead.error!.message : previewRead.data?.riskProblem ?? (previewRead.error && !previewRead.data ? previewRead.error.message : null);
+  const preview = !isManualCustom && quantity !== null && !m50Stale ? previewRead.data?.preview ?? null : null;
+  const riskProblem = isManualCustom ? null : quantity === null ? '每腿数量须为正数（最多 8 位小数）' : m50Stale ? previewRead.error!.message : previewRead.data?.riskProblem ?? (previewRead.error && !previewRead.data ? previewRead.error.message : null);
   useEffect(() => {
+    if (isManualCustom) return;
     if (preview?.expiry) setLastRecommended({ key: strategyKey, expiry: preview.expiry });
     else if (m50Stale || (previewRead.error && previewRead.data === null && quantity !== null)) {
       setLastRecommended(current => current?.key === strategyKey ? null : current);
     }
-  }, [strategyKey, preview?.expiry, m50Stale, previewRead.error, previewRead.data, quantity]);
-  const stickyRecommended = stickyStrategyExpiry(
+  }, [isManualCustom, strategyKey, preview?.expiry, m50Stale, previewRead.error, previewRead.data, quantity]);
+  const stickyRecommended = isManualCustom ? null : stickyStrategyExpiry(
     lastRecommended,
     strategyKey,
     preview !== null,
     m50Stale || previewRead.error !== null,
   );
-  const fallbackRecommended = fallbackStrategyExpiry(strategy, knownExpiries, knownMarketAt ?? data?.market.at ?? null);
-  const recommendedExpiry = preview?.expiry ?? stickyRecommended ?? fallbackRecommended;
+  const fallbackRecommended = isManualCustom
+    ? (customLegs.find(leg => leg.expiry !== null && knownExpiries.includes(leg.expiry))?.expiry ?? fallbackStrategyExpiry(strategy, knownExpiries, knownMarketAt ?? data?.market.at ?? null))
+    : fallbackStrategyExpiry(strategy, knownExpiries, knownMarketAt ?? data?.market.at ?? null);
+  const recommendedExpiry = isManualCustom ? fallbackRecommended : (preview?.expiry ?? stickyRecommended ?? fallbackRecommended);
   const requestExpiry = resolveChainRequestExpiry(selectedChainExpiry, recommendedExpiry, strategy, knownExpiries);
   const market = useLiveResource<OptionsMarket>(marketPath(requestExpiry), { intervalMs: MARKET_MS, timeoutMs: OPTIONS_READ_TIMEOUT_MS, onExpired, enabled: deskEnabled && activeTab === 'desk' });
   useEffect(() => {
     if (!market.data) return;
     setKnownExpiries(market.data.expiries);
     setKnownMarketAt(market.data.at);
+    if (market.data.expiry !== null && market.data.rows.length) {
+      const exp = market.data.expiry;
+      const rows = market.data.rows;
+      setRowsByExpiry(prev => prev[exp] === rows ? prev : { ...prev, [exp]: rows });
+    }
     if (selectedChainExpiry !== null && market.data.expiries.length > 0 && !market.data.expiries.includes(selectedChainExpiry)) {
       setSelectedChainExpiry(null);
     }
   }, [market.data, selectedChainExpiry]);
+
+  const ensureExpiryRows = useCallback((expiry: number) => {
+    if (rowsByExpiry[expiry]?.length || fetchingExpiriesRef.current.has(expiry)) return;
+    fetchingExpiriesRef.current.add(expiry);
+    void api<OptionsMarket>(marketPath(expiry), { timeoutMs: OPTIONS_READ_TIMEOUT_MS })
+      .then(fetched => {
+        if (!dialog.isAlive() || !fetched.rows.length) return;
+        setRowsByExpiry(prev => ({ ...prev, [expiry]: fetched.rows }));
+      })
+      .catch(() => undefined)
+      .finally(() => { fetchingExpiriesRef.current.delete(expiry); });
+  }, [rowsByExpiry, dialog]);
+
+  useEffect(() => {
+    if (!isManualCustom || !deskEnabled || activeTab !== 'desk') return;
+    for (const leg of customLegs) {
+      if (leg.expiry !== null && !rowsByExpiry[leg.expiry]?.length && knownExpiries.includes(leg.expiry)) {
+        ensureExpiryRows(leg.expiry);
+      }
+    }
+    setCustomLegs(current => {
+      let changed = false;
+      const next = current.map(leg => {
+        if (leg.expiry === null) return leg;
+        const rows = rowsByExpiry[leg.expiry];
+        if (!rows?.length) return leg;
+        const meta = parseOptionSymbolMeta(leg.symbol);
+        const aligned = meta !== null && meta.expiryMs === leg.expiry && meta.optionType === leg.optionType && (leg.strike === null || meta.strike === leg.strike);
+        if (aligned) return leg;
+        const takenByOthers = new Set(current.filter(other => other.key !== leg.key).map(other => other.symbol));
+        const exact = leg.strike !== null ? rows.find(r => r.optionType === leg.optionType && r.strike === leg.strike) : undefined;
+        const matched = exact ?? pickContractRow(leg.expiry, leg.optionType, leg.strike, takenByOthers);
+        if (!matched || matched.symbol === leg.symbol) return leg;
+        changed = true;
+        return { ...leg, symbol: matched.symbol, expiry: matched.expiry, strike: matched.strike, optionType: matched.optionType };
+      });
+      return changed ? next : current;
+    });
+  }, [isManualCustom, deskEnabled, activeTab, customLegs, rowsByExpiry, knownExpiries, ensureExpiryRows]);
+
+  const customDraft = validateCustomDraft(customLegs, customHedgeSide, customHedgeQty);
+  const customDraftKey = isManualCustom ? JSON.stringify({ legs: customDraft.legs, hedge: customDraft.hedge, err: customDraft.error }) : '';
+  const customMarketTick = market.data?.at ?? data?.market.at ?? 0;
+  const customPositionTick = data?.positions?.at ?? 0;
+  const customTrackedCount = data?.trackedGroups?.length ?? (data?.tracked.groupId ? 1 : 0);
+
+  useEffect(() => {
+    if (!isManualCustom || !deskEnabled || activeTab !== 'desk' || customDraft.error !== null) {
+      customPreviewSeq.current += 1;
+      setCustomPreviewState(prev => (prev.key === '' && prev.data === null && prev.error === null && !prev.loading) ? prev : { key: '', data: null, error: null, loading: false });
+      return;
+    }
+    const seq = ++customPreviewSeq.current;
+    const controller = new AbortController();
+    setCustomPreviewState(prev => ({
+      key: customDraftKey,
+      data: prev.key === customDraftKey ? prev.data : null,
+      error: prev.key === customDraftKey ? prev.error : null,
+      loading: prev.key !== customDraftKey || prev.data === null,
+    }));
+    void api<CustomPreviewView>('/api/options/custom-preview', {
+      body: customPreviewBody(customDraft.legs, customDraft.hedge),
+      timeoutMs: OPTIONS_READ_TIMEOUT_MS,
+      signal: controller.signal,
+    }).then(view => {
+      if (!dialog.isAlive() || seq !== customPreviewSeq.current) return;
+      setCustomPreviewState({ key: customDraftKey, data: view, error: null, loading: false });
+    }).catch(error => {
+      if (!dialog.isAlive() || controller.signal.aborted || seq !== customPreviewSeq.current) return;
+      if (error instanceof ApiError && error.status === 401) onExpired();
+      setCustomPreviewState({ key: customDraftKey, data: null, error: errorText(error), loading: false });
+    });
+    return () => controller.abort();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isManualCustom, deskEnabled, activeTab, customDraftKey, customMarketTick, customPositionTick, customTrackedCount]);
+
+  const customPreviewView = isManualCustom && customDraft.error === null && customPreviewState.key === customDraftKey ? customPreviewState.data : null;
+  const customPreview = customPreviewView?.preview ?? null;
+  const customPreviewError = isManualCustom && customDraft.error === null && customPreviewState.key === customDraftKey ? customPreviewState.error : null;
+  const customProblem = !isManualCustom ? null : customDraft.error ?? customPreviewError ?? customPreviewView?.riskProblem ?? null;
+
   const busy = data?.busy === true;
   const tasks = data?.tasks ?? [];
   const tasksRef = useRef(tasks);
@@ -448,22 +690,131 @@ export function OptionsPage({ tab, hasDesk, hasIv, onExpired }: { tab: OptionsTa
   useLayoutEffect(() => {
     openingRevision.current++;
     setRiskChecked(false);
-    if (planRef.current?.operation === 'open' && planRef.current.mode === 'trend_m50' && !sendingRef.current && unanswered !== planRef.current.planId) {
+    if (planRef.current?.operation === 'open' && (planRef.current.mode === 'trend_m50' || planRef.current.mode === 'manual_custom') && !sendingRef.current && unanswered !== planRef.current.planId) {
       setPlan(null); setPlanError(null);
     }
-  }, [activeTab, strategy, quantity, m50Key, hedgeWanted, hedgeRatio, m50Stale]);
-  const refresh = useCallback(() => { void state.refresh(); void market.refresh(); void previewRead.refresh(); }, [state, market, previewRead]);
+  }, [activeTab, strategy, quantity, m50Key, hedgeWanted, hedgeRatio, m50Stale, customDraftKey]);
+  const refresh = useCallback(() => { void state.refresh(); void market.refresh(); if (!isManualCustom) void previewRead.refresh(); }, [state, market, previewRead, isManualCustom]);
+
+  function pickContractRow(expiry: number, optionType: OptionType, targetStrike: number | null, excludeSymbols: ReadonlySet<string> = new Set()): ChainRow | null {
+    const rows = rowsByExpiry[expiry] ?? (market.data?.expiry === expiry ? market.data.rows : []);
+    if (!rows.length) return null;
+    const typed = rows.filter(row => row.optionType === optionType && !excludeSymbols.has(row.symbol));
+    const pool = typed.length ? typed : rows.filter(row => !excludeSymbols.has(row.symbol));
+    if (!pool.length) return null;
+    const mid = targetStrike ?? market.data?.index ?? data?.health?.availableBalanceUsd ?? pool[Math.floor(pool.length / 2)]!.strike;
+    const spot = targetStrike ?? market.data?.index ?? mid;
+    return pool.reduce((best, row) => Math.abs(row.strike - spot) < Math.abs(best.strike - spot) ? row : best);
+  }
+
+  function addCustomLeg() {
+    if (customLegs.length >= 4) return;
+    setCustomImportNotice(null);
+    const expiry = viewingExpiry ?? recommendedExpiry ?? knownExpiries[0] ?? null;
+    const taken = new Set(customLegs.map(leg => leg.symbol));
+    const row = expiry !== null ? pickContractRow(expiry, customLegs.length % 2 === 0 ? 'Put' : 'Call', market.data?.index ?? null, taken) : null;
+    const defaultQty = customLegs[customLegs.length - 1]?.qty || data?.settings.legQty || '0.1';
+    if (row) {
+      setCustomLegs(current => current.length >= 4 ? current : [...current, {
+        key: nextCustomLegKey(),
+        symbol: row.symbol,
+        side: 'Sell',
+        qty: defaultQty,
+        expiry: row.expiry,
+        strike: row.strike,
+        optionType: row.optionType,
+      }]);
+    } else if (expiry !== null) {
+      ensureExpiryRows(expiry);
+      setNotice({ tone: 'info', text: '正在读取所选到期日期权链，请稍候再试或直接粘贴策略 JSON' });
+    }
+  }
+
+  function quickToggleChainLeg(row: ChainRow, side: Side) {
+    setCustomImportNotice(null);
+    setCustomLegs(current => {
+      const idx = current.findIndex(leg => leg.symbol === row.symbol);
+      if (idx >= 0) {
+        if (current[idx]!.side === side) return current.filter((_, i) => i !== idx);
+        return current.map((leg, i) => i === idx ? { ...leg, side } : leg);
+      }
+      if (current.length >= 4) return current;
+      const defaultQty = current[current.length - 1]?.qty || data?.settings.legQty || '0.1';
+      return [...current, {
+        key: nextCustomLegKey(),
+        symbol: row.symbol,
+        side,
+        qty: defaultQty,
+        expiry: row.expiry,
+        strike: row.strike,
+        optionType: row.optionType,
+      }];
+    });
+  }
+
+  function updateCustomLegSelection(key: string, nextExpiry: number | null, nextStrike: number | null, nextType: OptionType) {
+    setCustomImportNotice(null);
+    if (nextExpiry !== null && !rowsByExpiry[nextExpiry]?.length) ensureExpiryRows(nextExpiry);
+    setCustomLegs(current => current.map(leg => {
+      if (leg.key !== key) return leg;
+      const rows = nextExpiry !== null ? (rowsByExpiry[nextExpiry] ?? (market.data?.expiry === nextExpiry ? market.data.rows : [])) : [];
+      if (!rows.length) return { ...leg, expiry: nextExpiry, strike: nextStrike, optionType: nextType };
+      const exact = nextStrike !== null ? rows.find(r => r.optionType === nextType && r.strike === nextStrike) : undefined;
+      const takenByOthers = new Set(current.filter(other => other.key !== key).map(other => other.symbol));
+      const matched = exact ?? pickContractRow(nextExpiry!, nextType, nextStrike ?? leg.strike, takenByOthers);
+      if (!matched) return { ...leg, expiry: nextExpiry, strike: nextStrike, optionType: nextType };
+      return { ...leg, symbol: matched.symbol, expiry: matched.expiry, strike: matched.strike, optionType: matched.optionType };
+    }));
+  }
+
+  function applyCustomJsonImport() {
+    const parsed = parseCustomStrategyJson(customJsonText);
+    if (!parsed.ok) {
+      setCustomImportNotice({ tone: 'error', text: parsed.error });
+      return;
+    }
+    const drafts = parsed.legs.map(leg => draftFromSymbol(leg.symbol, leg.side, leg.qty));
+    setCustomLegs(drafts);
+    if (parsed.hedge) {
+      setCustomHedgeSide(parsed.hedge.side);
+      setCustomHedgeQty(parsed.hedge.qty);
+    } else {
+      setCustomHedgeSide('off');
+      setCustomHedgeQty('');
+    }
+    const firstExpiry = drafts[0]?.expiry;
+    if (firstExpiry && knownExpiries.includes(firstExpiry)) setSelectedChainExpiry(firstExpiry);
+    setCustomImportNotice({
+      tone: 'ok',
+      text: `已导入 ${parsed.legs.length} 条期权腿${parsed.hedge ? `，BTC 永续：${parsed.hedge.side === 'Buy' ? '买入开多' : '卖出开空'} ${parsed.hedge.qty} BTC` : ''}`,
+    });
+  }
 
   async function prepare(operation: 'open' | 'close', closeGroupId?: string | null) {
     const revision = openingRevision.current;
     setPreparing(operation);
     setNotice(null);
     try {
-      const created = await api<Plan>('/api/options/plans', { body: planBody(operation, quantity ?? '1', strategy, hedgeRatio, closeGroupId ?? null), timeoutMs: WRITE_TIMEOUT_MS });
+      const created = await api<Plan>('/api/options/plans', {
+        body: planBody(
+          operation,
+          quantity ?? '1',
+          strategy,
+          hedgeRatio,
+          closeGroupId ?? null,
+          isManualCustom ? customDraft.legs : [],
+          isManualCustom ? customDraft.hedge : null,
+        ),
+        timeoutMs: WRITE_TIMEOUT_MS,
+      });
       if (!dialog.isAlive()) return;
       if (operation === 'open' && strategy === 'trend_m50' && (revision !== openingRevision.current ||
           m50SignalDay(created.createdAt) !== data?.m50?.signal?.day || created.legs[0]?.optionType !== data?.m50?.signal?.side)) {
         setNotice({ tone: 'info', text: '开仓条件已变化，请重新核对当前方案。' });
+        return;
+      }
+      if (operation === 'open' && strategy === 'manual_custom' && revision !== openingRevision.current) {
+        setNotice({ tone: 'info', text: '自定义组合参数已变化，请重新核对当前方案。' });
         return;
       }
       setPlanError(null);
@@ -486,6 +837,13 @@ export function OptionsPage({ tab, hasDesk, hasIv, onExpired }: { tab: OptionsTa
       setPlan(null);
       setUnanswered(null);
       setRiskChecked(false);
+      if (plan.operation === 'open' && plan.mode === 'manual_custom') {
+        setCustomLegs([]);
+        setCustomHedgeSide('off');
+        setCustomHedgeQty('');
+        setCustomJsonText('');
+        setCustomImportNotice(null);
+      }
       setNotice({ tone: 'info', text: result.state === 'recovered' ? confirmedDomainTrade(result.requestId)
         : `${result.value.operation === 'close' ? '平仓' : '开仓'}任务已受理（${STATUS_TEXT[result.value.status]}），进度见“组合执行”。` });
       if (location.hash === submittedFrom) location.hash = '#/options/orders';
@@ -595,14 +953,18 @@ export function OptionsPage({ tab, hasDesk, hasIv, onExpired }: { tab: OptionsTa
   const trackedGroups = normalizeTrackedGroups(data);
   const totalTrackedLegs = trackedGroups.reduce((sum, group) => sum + group.legs.length, 0);
   const effectiveCloseGroupId = trackedGroups.length === 0 ? null : trackedGroups.some(group => group.groupId === selectedCloseGroup) ? selectedCloseGroup : trackedGroups[0]!.groupId;
-  const canOpen = !busy && riskChecked && preview !== null && !riskProblem && quantity !== null && preparing === null && trackedGroups.length === 0 && (!hedgeWanted || hedgeRatio !== null);
+  const activePreview = isManualCustom ? customPreview : preview;
+  const canOpen = isManualCustom
+    ? !busy && riskChecked && customDraft.error === null && customPreview !== null && !customPreviewView?.riskProblem && !customPreviewState.loading && !customPreviewError && preparing === null
+    : !busy && riskChecked && preview !== null && !riskProblem && quantity !== null && preparing === null && trackedGroups.length === 0 && (!hedgeWanted || hedgeRatio !== null);
   const canClose = !busy && preparing === null && trackedGroups.length > 0;
+  const plannedCustomTotal = sumCustomOptionQty(customLegs);
   return <div className="options-desk">
     <header className="ph">
       <div className="ph-main">
         {deskEnabled ? <>
           <div className="ph-title"><h1>BTC 期权执行台</h1><span className="status-chip" data-mode="live">主网实盘 · {data?.account ?? '--'}</span></div>
-          <div className="ph-meta"><span>{strategy === 'trend_m50' ? 'M50 每日 08:15 信号 / 约 14 天到期' : '周五开仓 / 周日到期'}</span><span className="sep" aria-hidden="true" /><a href="#/options/orders">{hero ? `${hero.type === 'close' ? '平仓' : '开仓'}执行中 · ${STATUS_TEXT[hero.status]}` : '当前无活动执行'}</a><span className="sep" aria-hidden="true" /><span>时间统一为 UTC</span></div>
+          <div className="ph-meta"><span>{strategy === 'trend_m50' ? 'M50 每日 08:15 信号 / 约 14 天到期' : strategy === 'manual_custom' ? '自定义多腿 / 跨期 / 同步永续' : '周五开仓 / 周日到期'}</span><span className="sep" aria-hidden="true" /><a href="#/options/orders">{hero ? `${hero.type === 'close' ? '平仓' : '开仓'}执行中 · ${STATUS_TEXT[hero.status]}` : '当前无活动执行'}</a><span className="sep" aria-hidden="true" /><span>时间统一为 UTC</span></div>
         </> : ivEnabled ? <>
           <div className="ph-title"><h1>期权 IV 监控</h1><span className="status-chip" data-mode="live">Deribit 公开行情 · 只读</span></div>
           <div className="ph-meta"><span>BTC / ETH 隐含波动率、期限结构与远期低波候选</span><span className="sep" aria-hidden="true" /><span>时间统一为 UTC</span></div>
@@ -626,11 +988,11 @@ export function OptionsPage({ tab, hasDesk, hasIv, onExpired }: { tab: OptionsTa
       {notice && activeTab !== 'iv' ? <p className={`orders-notice${notice.tone === 'error' ? ' loss' : ''}`} role="status">{notice.text}</p> : null}
       {activeTab === 'iv' ? <LazyBoundary key="iv" what="IV 历史" className="empty"><Suspense fallback={<div className="empty" role="status">正在加载 IV 历史…</div>}><IvPane onExpired={onExpired} /></Suspense></LazyBoundary> : shellPending ? <div className="empty">等待服务模块状态…</div> : !deskEnabled && !ivEnabled ? <div className="tab-pane"><div className="empty">当前未启用 Bybit 期权或 IV 监控模块。</div></div> : activeTab === 'desk' ? <div className="tab-pane">
         <section className="panel kpi-panel" aria-label="策略指标"><div className="kpis">
-          <article className="kpi"><span className="l">净权利金 <small>USD</small></span><strong>{money(preview?.netCreditUsd)}</strong><small>每组策略</small></article>
-          <article className="kpi"><span className="l">最大亏损</span><strong>{preview?.unboundedLoss ? '无上限' : money(preview?.maxLossUsd)}</strong><small>{strategy === 'trend_m50' ? 'M50 只展示，按保证金上限拦截' : `风险上限 ${data ? money(data.settings.maxRiskUsd) : '--'}`}</small></article>
-          <article className="kpi"><span className="l">保证金需求</span><strong>{money(preview?.estimatedMarginUsd)}</strong><small>{preview ? marginLabel(preview.marginMode) : '官方公式估算'}</small></article>
-          <article className="kpi"><span className="l">维护保证金</span><strong>{money(preview?.estimatedMaintenanceMarginUsd)}</strong><small>短期权 MM</small></article>
-          <article className="kpi"><span className="l">交易成本</span><strong>{money(preview?.estimatedTradingCostUsd)}</strong><small>手续费率 {preview ? `${(preview.feeRate * 100).toFixed(3)}%` : '--'}</small></article>
+          <article className="kpi"><span className="l">净权利金 <small>USD</small></span><strong>{money(activePreview?.netCreditUsd)}</strong><small>每组策略</small></article>
+          <article className="kpi"><span className="l">最大亏损</span><strong>{activePreview?.unboundedLoss ? '无上限' : money(activePreview?.maxLossUsd)}</strong><small>{strategy === 'trend_m50' ? 'M50 只展示，按保证金上限拦截' : isManualCustom && customPreview?.hasNakedShort ? '含裸卖，按保证金上限拦截' : `风险上限 ${data ? money(data.settings.maxRiskUsd) : '--'}`}</small></article>
+          <article className="kpi"><span className="l">保证金需求</span><strong>{money(activePreview?.estimatedMarginUsd)}</strong><small>{activePreview ? marginLabel(activePreview.marginMode) : '官方公式估算'}</small></article>
+          <article className="kpi"><span className="l">维护保证金</span><strong>{money(activePreview?.estimatedMaintenanceMarginUsd)}</strong><small>短期权 MM</small></article>
+          <article className="kpi"><span className="l">交易成本</span><strong>{money(activePreview?.estimatedTradingCostUsd)}</strong><small>手续费率 {activePreview ? `${(activePreview.feeRate * 100).toFixed(3)}%` : '--'}</small></article>
           <article className="kpi metric-status"><span className="l">行情状态</span><strong>{market.data?.error || market.error ? '读取失败' : !marketAt ? '准备中' : marketStale ? '已过期' : '正常'}</strong><small>{marketAt ? `${utcTime(marketAt).slice(6)} UTC` : '等待行情'}</small></article>
         </div></section>
         <div className="desk-grid">
@@ -642,12 +1004,21 @@ export function OptionsPage({ tab, hasDesk, hasIv, onExpired }: { tab: OptionsTa
               expiries={chainExpiries}
               viewingExpiry={viewingExpiry}
               recommendedExpiry={recommendedExpiry}
-              referenceAt={marketAt ?? preview?.marketAt ?? null}
-              canReset={canResetChain}
+              referenceAt={marketAt ?? activePreview?.marketAt ?? null}
+              canReset={!isManualCustom && canResetChain}
               onSelectExpiry={setSelectedChainExpiry}
-              preview={preview}
+              preview={activePreview}
+              manualCustom={isManualCustom}
+              customLegs={customLegs}
+              onQuickToggleLeg={quickToggleChainLeg}
             />
-            <StrategyPanel preview={preview} problem={riskProblem} />
+            <StrategyPanel
+              strategy={strategy}
+              preview={preview}
+              customPreview={customPreview}
+              warnings={customPreviewView?.warnings ?? []}
+              problem={isManualCustom ? customProblem : riskProblem}
+            />
             <GreeksPanel state={data} />
           </div>
           <div className="stack desk-side">
@@ -657,20 +1028,155 @@ export function OptionsPage({ tab, hasDesk, hasIv, onExpired }: { tab: OptionsTa
                 <div className="mode-box" data-mode="live"><span className="mode-icon" aria-hidden="true">!</span><div><strong>主网实盘</strong><p>确认后向 Bybit 发送真实期权限价单，按盘口最优价跟价。</p></div></div>
                 <div className="execution-inputs">
                   <div className="field"><label htmlFor="optionsStrategy">开仓结构 <span>STRATEGY</span></label>
-                    <select id="optionsStrategy" value={strategy} onChange={event => { setMode(event.target.value as StrategyMode); setSelectedChainExpiry(null); }}><option value="iron_condor">四腿铁鹰 · 带保护腿</option><option value="short_strangle">双腿卖出 · 无保护腿</option><option value="trend_m50">M50 均线择边 · 单腿卖出</option></select>
-                    <small className="field-hint strategy-risk" data-unbounded={String(strategy !== 'iron_condor')} role="status">{strategy === 'short_strangle' ? '不买保护腿，亏损无上限；按保证金上限控制风险。' : strategy === 'trend_m50' ? '指数在 MA50 上方卖 Put、下方卖 Call，约 14 天到期 |Δ| 0.30；无保护腿，按保证金上限控制风险。' : '买入远端保护腿，按最大亏损控制风险。'}</small></div>
-                  <div className="field"><label htmlFor="optionsQuantity">每腿数量 <span>BTC</span></label>
-                    <div className="quantity-row"><select aria-label="每腿数量预设" value={preset === '' ? (QUANTITY_PRESETS as readonly string[]).includes(quantityInput) ? quantityInput : 'custom' : preset} onChange={event => { setPreset(event.target.value); if (event.target.value === 'custom') setCustom(quantityInput); }}>
-                      {QUANTITY_PRESETS.map(value => <option key={value} value={value}>{Number(value).toFixed(2)}</option>)}<option value="custom">自定义</option></select>
-                      <input id="optionsQuantity" aria-label="自定义每腿数量" type="text" inputMode="decimal" value={preset === 'custom' ? custom : quantityInput} onChange={event => { setPreset('custom'); setCustom(event.target.value); }} /></div>
-                    <small className="field-hint">调整数量后，自动重算保证金与交易成本。</small></div>
-                  {strategy === 'trend_m50' ? <div className="field"><label htmlFor="optionsHedge">同时开 BTC 永续 <span>% OF QTY</span></label>
-                    <div className="quantity-row"><select id="optionsHedge" value={hedgePreset} onChange={event => { if (event.target.value === 'custom' && hedgePreset !== 'off' && hedgePreset !== 'custom') setHedgeCustom(hedgePreset); setHedgePreset(event.target.value); }}>
-                      <option value="off">不开</option>{HEDGE_PRESETS.map(value => <option key={value} value={value}>{value}%</option>)}<option value="custom">自定义</option></select>
-                      <input aria-label="BTC 永续占期权数量的百分比" type="text" inputMode="numeric" disabled={!hedgeWanted} aria-invalid={hedgeWanted && hedgeRatio === null} value={!hedgeWanted ? '' : hedgePreset === 'custom' ? hedgeCustom : hedgePreset} placeholder={hedgeWanted ? '1–100' : '—'} onChange={event => { setHedgePreset('custom'); setHedgeCustom(event.target.value); }} /></div>
-                    <small className="field-hint" role="status">{!hedgeWanted ? '选择比例后，期权成交时同时开 BTCUSDT 永续：卖 Call 开多，卖 Put 开空。' : hedgeRatio === null ? '比例须为 1 到 100 的整数。' : `${preview?.legs[0]?.optionType === 'Call' ? '卖 Call 开多' : preview?.legs[0]?.optionType === 'Put' ? '卖 Put 开空' : '卖 Call 开多 / 卖 Put 开空'}，目标为期权成交数量的 ${hedgeRatio}%。已有同向持仓只补差额，已满足或持仓反向时不下单；平仓时永续须手动平。`}</small></div> : null}
+                    <select id="optionsStrategy" value={strategy} onChange={event => { setMode(event.target.value as DeskStrategyMode); setSelectedChainExpiry(null); }}><option value="iron_condor">四腿铁鹰 · 带保护腿</option><option value="short_strangle">双腿卖出 · 无保护腿</option><option value="trend_m50">M50 均线择边 · 单腿卖出</option><option value="manual_custom">自定义组合 · 1–4 腿 / 跨期 / 永续</option></select>
+                    <small className="field-hint strategy-risk" data-unbounded={String(strategy === 'short_strangle' || strategy === 'trend_m50' || (isManualCustom && (customPreview?.hasNakedShort ?? false)))} role="status">{strategy === 'short_strangle' ? '不买保护腿，亏损无上限；按保证金上限控制风险。' : strategy === 'trend_m50' ? '指数在 MA50 上方卖 Put、下方卖 Call，约 14 天到期 |Δ| 0.30；无保护腿，按保证金上限控制风险。' : isManualCustom ? '手动编排或 JSON 导入 1–4 条 Bybit BTC 期权腿（支持跨期与并发多组），可选同时开固定目标 BTCUSDT 永续。' : '买入远端保护腿，按最大亏损控制风险。'}</small></div>
+                  {isManualCustom ? <>
+                    <div className="field custom-import-box">
+                      <label htmlFor="customStrategyJson">策略 JSON 一键导入 <span>PASTE JSON</span></label>
+                      <textarea
+                        id="customStrategyJson"
+                        className="custom-json-input"
+                        rows={3}
+                        value={customJsonText}
+                        placeholder='{"legs":[{"symbol":"BTC-25DEC26-47000-P-USDT","side":"Sell","qty":"1"}],"hedge":{"side":"Sell","qty":"0.73"}}'
+                        onChange={event => setCustomJsonText(event.target.value)}
+                      />
+                      <div className="custom-json-actions">
+                        <button type="button" id="customJsonImportBtn" className="button ghost" onClick={applyCustomJsonImport}>解析填充</button>
+                        {customJsonText ? <button type="button" className="link-button" onClick={() => { setCustomJsonText(''); setCustomImportNotice(null); }}>清空</button> : null}
+                      </div>
+                      {customImportNotice ? <small className={`field-hint ${customImportNotice.tone === 'error' ? 'loss' : 'profit'}`} role="status">{customImportNotice.text}</small> : null}
+                    </div>
+                    <div className="field custom-legs-editor">
+                      <div className="custom-legs-head">
+                        <label>自定义合约腿 <span>{customLegs.length}/4 腿{plannedCustomTotal ? ` · 合计 ${plannedCustomTotal} BTC` : ''}</span></label>
+                        <button type="button" id="customAddLegBtn" className="link-button" disabled={customLegs.length >= 4 || !knownExpiries.length} onClick={addCustomLeg}>+ 添加腿</button>
+                      </div>
+                      {customLegs.length ? <div className="custom-legs-list">
+                        {customLegs.map((leg, idx) => {
+                          const expiryRows = leg.expiry !== null ? (rowsByExpiry[leg.expiry] ?? (market.data?.expiry === leg.expiry ? market.data.rows : [])) : [];
+                          const availableStrikes = [...new Set(expiryRows.filter(r => r.optionType === leg.optionType).map(r => r.strike))].sort((a, b) => a - b);
+                          return <div className="custom-leg-card" key={leg.key}>
+                            <div className="custom-leg-top">
+                              <strong className="custom-leg-symbol">#{idx + 1} {leg.symbol}</strong>
+                              <button type="button" className="link-button custom-leg-remove" aria-label={`删除第 ${idx + 1} 条腿 ${leg.symbol}`} onClick={() => { setCustomImportNotice(null); setCustomLegs(cur => cur.filter(item => item.key !== leg.key)); }}>移除</button>
+                            </div>
+                            <div className="custom-leg-controls">
+                              <select
+                                aria-label={`第 ${idx + 1} 条腿方向`}
+                                value={leg.side}
+                                onChange={event => {
+                                  const side = event.target.value as Side;
+                                  setCustomImportNotice(null);
+                                  setCustomLegs(cur => cur.map(item => item.key === leg.key ? { ...item, side } : item));
+                                }}
+                              >
+                                <option value="Buy">买入 Buy</option>
+                                <option value="Sell">卖出 Sell</option>
+                              </select>
+                              <input
+                                aria-label={`第 ${idx + 1} 条腿数量`}
+                                type="text"
+                                inputMode="decimal"
+                                value={leg.qty}
+                                placeholder="数量 BTC"
+                                onChange={event => {
+                                  const qty = event.target.value;
+                                  setCustomImportNotice(null);
+                                  setCustomLegs(cur => cur.map(item => item.key === leg.key ? { ...item, qty } : item));
+                                }}
+                              />
+                              <select
+                                aria-label={`第 ${idx + 1} 条腿到期日`}
+                                value={leg.expiry !== null && knownExpiries.includes(leg.expiry) ? String(leg.expiry) : ''}
+                                disabled={!knownExpiries.length}
+                                onChange={event => {
+                                  const exp = Number(event.target.value);
+                                  if (!Number.isSafeInteger(exp) || exp <= 0) return;
+                                  updateCustomLegSelection(leg.key, exp, leg.strike, leg.optionType);
+                                }}
+                              >
+                                {!leg.expiry || !knownExpiries.includes(leg.expiry) ? <option value="">{leg.expiry ? utcDate(leg.expiry) : '到期日'}</option> : null}
+                                {knownExpiries.map(exp => <option key={exp} value={String(exp)}>{utcDate(exp)}</option>)}
+                              </select>
+                              <select
+                                aria-label={`第 ${idx + 1} 条腿类型`}
+                                value={leg.optionType}
+                                onChange={event => updateCustomLegSelection(leg.key, leg.expiry, leg.strike, event.target.value as OptionType)}
+                              >
+                                <option value="Call">Call</option>
+                                <option value="Put">Put</option>
+                              </select>
+                              <select
+                                aria-label={`第 ${idx + 1} 条腿行权价`}
+                                value={leg.strike !== null && availableStrikes.includes(leg.strike) ? String(leg.strike) : ''}
+                                disabled={!availableStrikes.length}
+                                onChange={event => {
+                                  const strike = Number(event.target.value);
+                                  if (!Number.isFinite(strike) || strike <= 0) return;
+                                  updateCustomLegSelection(leg.key, leg.expiry, strike, leg.optionType);
+                                }}
+                              >
+                                {!availableStrikes.length || leg.strike === null || !availableStrikes.includes(leg.strike)
+                                  ? <option value="">{leg.strike ? leg.strike.toLocaleString('en-US') : '行权价'}</option>
+                                  : null}
+                                {availableStrikes.map(strike => <option key={strike} value={String(strike)}>{strike.toLocaleString('en-US')}</option>)}
+                              </select>
+                            </div>
+                          </div>;
+                        })}
+                      </div> : <div className="custom-legs-empty">暂无合约腿：请粘贴 JSON、点击「+ 添加腿」，或在期权链行内点击「买 / 卖」。</div>}
+                    </div>
+                    <div className="field">
+                      <label htmlFor="customHedgeSide">同时开 BTC 永续 <span>FIXED QTY</span></label>
+                      <div className="quantity-row custom-hedge-row">
+                        <select
+                          id="customHedgeSide"
+                          value={customHedgeSide}
+                          onChange={event => {
+                            const next = event.target.value as 'off' | Side;
+                            setCustomHedgeSide(next);
+                            if (next === 'off') setCustomHedgeQty('');
+                          }}
+                        >
+                          <option value="off">不开</option>
+                          <option value="Buy">买入开多</option>
+                          <option value="Sell">卖出开空</option>
+                        </select>
+                        <input
+                          id="customHedgeQty"
+                          aria-label="BTC 永续目标数量"
+                          type="text"
+                          inputMode="decimal"
+                          disabled={customHedgeSide === 'off'}
+                          aria-invalid={customHedgeSide !== 'off' && customDraft.error !== null}
+                          value={customHedgeSide === 'off' ? '' : customHedgeQty}
+                          placeholder={customHedgeSide === 'off' ? '—' : '目标 BTC'}
+                          onChange={event => setCustomHedgeQty(event.target.value)}
+                        />
+                      </div>
+                      <small className="field-hint" role="status">
+                        {customHedgeSide === 'off'
+                          ? '可选填入固定目标 BTCUSDT 永续数量（不超过期权腿合计数量）；只在当前页面会话有效，不写进配置。'
+                          : customDraft.error && customDraft.error.includes('永续')
+                            ? customDraft.error
+                            : '期权腿结束后按实际成交比例缩放目标，只补同向差额（IOC 限价），反向或已满足不下单；平仓时永续须手动平。'}
+                      </small>
+                    </div>
+                  </> : <>
+                    <div className="field"><label htmlFor="optionsQuantity">每腿数量 <span>BTC</span></label>
+                      <div className="quantity-row"><select aria-label="每腿数量预设" value={preset === '' ? (QUANTITY_PRESETS as readonly string[]).includes(quantityInput) ? quantityInput : 'custom' : preset} onChange={event => { setPreset(event.target.value); if (event.target.value === 'custom') setCustom(quantityInput); }}>
+                        {QUANTITY_PRESETS.map(value => <option key={value} value={value}>{Number(value).toFixed(2)}</option>)}<option value="custom">自定义</option></select>
+                        <input id="optionsQuantity" aria-label="自定义每腿数量" type="text" inputMode="decimal" value={preset === 'custom' ? custom : quantityInput} onChange={event => { setPreset('custom'); setCustom(event.target.value); }} /></div>
+                      <small className="field-hint">调整数量后，自动重算保证金与交易成本。</small></div>
+                    {strategy === 'trend_m50' ? <div className="field"><label htmlFor="optionsHedge">同时开 BTC 永续 <span>% OF QTY</span></label>
+                      <div className="quantity-row"><select id="optionsHedge" value={hedgePreset} onChange={event => { if (event.target.value === 'custom' && hedgePreset !== 'off' && hedgePreset !== 'custom') setHedgeCustom(hedgePreset); setHedgePreset(event.target.value); }}>
+                        <option value="off">不开</option>{HEDGE_PRESETS.map(value => <option key={value} value={value}>{value}%</option>)}<option value="custom">自定义</option></select>
+                        <input aria-label="BTC 永续占期权数量的百分比" type="text" inputMode="numeric" disabled={!hedgeWanted} aria-invalid={hedgeWanted && hedgeRatio === null} value={!hedgeWanted ? '' : hedgePreset === 'custom' ? hedgeCustom : hedgePreset} placeholder={hedgeWanted ? '1–100' : '—'} onChange={event => { setHedgePreset('custom'); setHedgeCustom(event.target.value); }} /></div>
+                      <small className="field-hint" role="status">{!hedgeWanted ? '选择比例后，期权成交时同时开 BTCUSDT 永续：卖 Call 开多，卖 Put 开空。' : hedgeRatio === null ? '比例须为 1 到 100 的整数。' : `${preview?.legs[0]?.optionType === 'Call' ? '卖 Call 开多' : preview?.legs[0]?.optionType === 'Put' ? '卖 Put 开空' : '卖 Call 开多 / 卖 Put 开空'}，目标为期权成交数量的 ${hedgeRatio}%。已有同向持仓只补差额，已满足或持仓反向时不下单；平仓时永续须手动平。`}</small></div> : null}
+                  </>}
                 </div>
-                <label className="confirm"><input type="checkbox" checked={riskChecked} onChange={event => setRiskChecked(event.target.checked)} /><span>{strategy === 'short_strangle' ? '我已核对两腿、报价和保证金上限，了解亏损无上限' : strategy === 'trend_m50' ? `我已核对信号方向、合约、报价和保证金上限，了解无保护腿${preview?.unboundedLoss ? '、亏损无上限' : ''}` : '我已核对四腿、报价和风险上限'}</span></label>
+                <label className="confirm"><input type="checkbox" checked={riskChecked} onChange={event => setRiskChecked(event.target.checked)} /><span>{strategy === 'short_strangle' ? '我已核对两腿、报价和保证金上限，了解亏损无上限' : strategy === 'trend_m50' ? `我已核对信号方向、合约、报价和保证金上限，了解无保护腿${preview?.unboundedLoss ? '、亏损无上限' : ''}` : isManualCustom ? `我已核对自定义合约腿、盘口报价与风控上限${customPreview?.unboundedLoss ? '，了解含裸卖腿亏损无上限' : customPreview?.hasNakedShort ? '，了解含未对冲卖出腿风险' : ''}${customDraft.hedge ? '及同步 BTC 永续对冲' : ''}` : '我已核对四腿、报价和风险上限'}</span></label>
                 <button type="button" className="button primary" disabled={!canOpen} data-busy={preparing === 'open' ? '' : undefined} onClick={() => void prepare('open')}>{preparing === 'open' ? '正在生成方案…' : `实盘开仓${legWord(strategy)}`}</button>
                 {trackedGroups.length > 1 ? <div className="close-group-field">
                   <label htmlFor="optionsCloseGroup">选择平仓组合</label>
@@ -679,7 +1185,7 @@ export function OptionsPage({ tab, hasDesk, hasIv, onExpired }: { tab: OptionsTa
                   </select>
                 </div> : null}
                 <button type="button" className="button close-button" disabled={!canClose} data-busy={preparing === 'close' ? '' : undefined} onClick={() => void prepare('close', effectiveCloseGroupId)}>{preparing === 'close' ? '正在生成方案…' : trackedGroups.length > 1 && effectiveCloseGroupId ? `实盘平仓组合 #${effectiveCloseGroupId}` : '实盘平仓已跟踪持仓'}</button>
-                <p className="microcopy">{busy ? '有任务或订单未结束，结束前不能开始新的开仓或平仓。' : trackedGroups.length > 0 ? `当前有 ${trackedGroups.length} 组跟踪策略：传统策略须先平清或在交易所平掉后才能再开仓；AI 提案支持并发新增不重叠组合。` : strategy === 'trend_m50' ? '开仓与平仓先核对固定方案，再独立确认提交。M50 按当天信号开仓；换边须先平仓再开仓。' : '开仓与平仓先核对固定方案，再独立确认提交。实盘开仓只在周五（UTC）。'}</p>
+                <p className="microcopy">{busy ? '有任务或订单未结束，结束前不能开始新的开仓或平仓。' : trackedGroups.length > 0 ? `当前有 ${trackedGroups.length} 组跟踪策略：传统策略须先平清或在交易所平掉后才能再开仓；自定义组合与 AI 提案支持并发新增不重叠组合。` : strategy === 'trend_m50' ? '开仓与平仓先核对固定方案，再独立确认提交。M50 按当天信号开仓；换边须先平仓再开仓。' : isManualCustom ? '开仓与平仓先核对固定方案，再独立确认提交；自定义组合不限制周五开仓，并支持多组不重叠并发持仓。' : '开仓与平仓先核对固定方案，再独立确认提交。实盘开仓只在周五（UTC）。'}</p>
               </div>
               {strategy === 'trend_m50' || data?.m50?.configured ? <div className="schedule m50-signal" role="status"><span>M50 信号 <small>{m50.signal}</small></span>
                 <span className="schedule-side"><strong>{m50.action}</strong></span></div> : null}

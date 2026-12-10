@@ -4,10 +4,12 @@
 import { isSunday, type OptionRow, type OptionType } from './market.ts';
 
 export type StrategyMode = 'iron_condor' | 'short_strangle' | 'trend_m50';
-export type TaskStrategyMode = StrategyMode | 'ai_custom';
+export type TaskStrategyMode = StrategyMode | 'ai_custom' | 'manual_custom';
+export const isCustomMode = (mode: TaskStrategyMode | null | undefined): mode is 'ai_custom' | 'manual_custom' => mode === 'ai_custom' || mode === 'manual_custom';
 export type Side = 'Buy' | 'Sell';
 export type CustomRiskType = 'defined' | 'calendar_covered' | 'naked_short';
 export const STRATEGY_MODES: readonly StrategyMode[] = ['iron_condor', 'short_strangle', 'trend_m50'];
+export const OPTION_SYMBOL_RE = /^BTC-\d{1,2}(?:JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)\d{2}-\d+(?:\.\d+)?-[CP](?:-USDT|-USDC)?$/;
 export const legCount = (mode: TaskStrategyMode): number => mode === 'trend_m50' ? 1 : mode === 'short_strangle' ? 2 : 4;
 /** Modes without protective wings: risk is the reserved short-option margin against maxMarginUsd. */
 export const marginBound = (mode: TaskStrategyMode): boolean => mode === 'short_strangle' || mode === 'trend_m50';
@@ -244,7 +246,7 @@ export interface CustomLegEvaluation extends PreviewLeg {
 }
 
 export interface CustomComboEvaluation {
-  mode: 'ai_custom';
+  mode: 'ai_custom' | 'manual_custom';
   riskType: CustomRiskType;
   hasNakedShort: boolean;
   unboundedLoss: boolean;
@@ -498,7 +500,7 @@ export function reserveCustomRisk(
 /** Evaluates an arbitrary 1–4 leg custom / cross-expiry combination against the live Bybit option chain. */
 export function evaluateCustomCombo(
   chain: readonly OptionRow[],
-  { legs: requested, index, estimates, marketAt }: { legs: readonly CustomLegInput[]; index: number | null; estimates: Estimates; marketAt: number },
+  { legs: requested, index, estimates, marketAt, mode = 'ai_custom' }: { legs: readonly CustomLegInput[]; index: number | null; estimates: Estimates; marketAt: number; mode?: 'ai_custom' | 'manual_custom' },
 ): CustomComboEvaluation {
   if (requested.length < 1 || requested.length > CUSTOM_MAX_LEGS) {
     throw new StrategyError('structure', `自定义组合须包含 1 到 ${CUSTOM_MAX_LEGS} 条合约腿`);
@@ -574,7 +576,7 @@ export function evaluateCustomCombo(
     throw new StrategyError('margin', '自定义组合保证金估算无效');
   }
   return {
-    mode: 'ai_custom',
+    mode,
     riskType: reserved.riskType,
     hasNakedShort: reserved.hasNakedShort,
     unboundedLoss: reserved.unboundedLoss,

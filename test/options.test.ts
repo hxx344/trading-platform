@@ -18,8 +18,9 @@ import { optionsSummary, parseOptionsConfig } from '../src/service/options-confi
 import { optionsViews, preflightOptions } from '../src/service/options.ts';
 import { optionsTradeRequests } from '../src/options/module-http.ts';
 import { registerModuleHttp } from '../src/module-routes.ts';
+import { createReadTokens, READ_SCOPES } from '../src/read-token.ts';
 import { executorSessionId, openSessionStore } from '../src/sessions.ts';
-import type { TradeRequestStatus } from '../src/trade-request.ts';
+import { tradeRequestWritePath, type TradeRequestStatus } from '../src/trade-request.ts';
 import { tradeRequestStatusHttp } from '../src/trade-request-http.ts';
 import { bindAccounts, createHarness } from './harness.ts';
 import { assertMasked, moduleReader } from './module-read-fixture.ts';
@@ -2306,5 +2307,114 @@ test('期权链视图返回全部可用到期日、支持按 expiry 过滤并统
     const plan = await views.plan({ operation: 'open', quantity: '0.5', mode: 'iron_condor' }) as { legs: { expiry: number }[] };
     assert.ok(plan.legs.every(leg => leg.expiry === EXPIRY));
   } finally { s.dispose(); }
+});
+
+test('期权 HTTP 路由（manual_custom）：登录/CSRF/只读令牌 403 边界、参数白名单与端到端自定义多腿+永续开仓', async () => {
+  const s = setup();
+  s.fake.permissions = { ContractTrade: ['Order', 'Position'], Derivatives: [], Wallet: [], Spot: [], Options: ['OptionsTrade'] };
+  const h = createHarness();
+  bindAccounts(h.ex);
+  const options = optionsViews(s.engine), tradeRequests = { options: optionsTradeRequests(options) };
+  const readTokens = createReadTokens({ dir: s.dir, now: s.now, log: () => undefined });
+  const server = createExecutorServer({
+    executor: h.ex,
+    accessToken: 'manual-custom-http-token',
+    session: 'manual-custom-http-session',
+    readTokens,
+    views: { options },
+    tradeRequests,
+    moduleHttp: registerModuleHttp([tradeRequestStatusHttp(tradeRequests)]),
+    log: () => undefined,
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const putSell = symbolOf(98_000, 'P');
+  const putBuy = symbolOf(94_000, 'P');
+  const payload = {
+    legs: [
+      { symbol: putSell, side: 'Sell', qty: '1' },
+      { symbol: putBuy, side: 'Buy', qty: '1' },
+    ],
+    hedge: { side: 'Sell', qty: '0.73' },
+  };
+  try {
+    await s.market.refresh();
+    // 1) Unauthenticated -> 401
+    assert.equal((await fetch(`${base}/api/options/custom-preview`, {
+      method: 'POST', headers: { 'content-type': 'application/json', 'x-pa-executor': '1' }, body: JSON.stringify(payload),
+    })).status, 401);
+
+    const login = await fetch(`${base}/login?token=manual-custom-http-token`, { redirect: 'manual' });
+    const cookie = (login.headers.get('set-cookie') ?? '').split(';')[0]!;
+    const post = (path: string, body: unknown, withHeader = true) => fetch(`${base}${path}`, {
+      method: 'POST',
+      headers: { cookie, 'content-type': 'application/json', ...(withHeader ? { 'x-pa-executor': '1' } : {}) },
+      body: JSON.stringify(body),
+    });
+
+    // 2) Missing CSRF header -> 403
+    assert.equal((await post('/api/options/custom-preview', payload, false)).status, 403);
+
+    // 3) Read-only token -> 403 on POST /api/options/custom-preview and POST /api/options/plans
+    const genRes = await post('/api/read-token/generate', { name: 'ro-custom', scopes: [...READ_SCOPES] });
+    assert.equal(genRes.status, 200);
+    const { token: roToken } = await genRes.json() as { token: string };
+    for (const [path, body] of [['/api/options/custom-preview', payload], ['/api/options/plans', { operation: 'open', mode: 'manual_custom', ...payload }]] as const) {
+      const roRes = await fetch(`${base}${path}`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${roToken}`, 'content-type': 'application/json', 'x-pa-executor': '1' },
+        body: JSON.stringify(body),
+      });
+      assert.equal(roRes.status, 403, `只读令牌访问 ${path} 必须返回 403`);
+    }
+
+    // 4) Strict parameter validation on service/options.ts
+    for (const bad of [
+      { operation: 'open', mode: 'manual_custom', legs: payload.legs, quantity: '1' },
+      { operation: 'open', mode: 'manual_custom', legs: payload.legs, hedgeRatioPct: 50 },
+      { operation: 'open', mode: 'manual_custom', legs: payload.legs, proposalId: '0123456789abcdef' },
+      { operation: 'open', mode: 'iron_condor', quantity: '1', legs: payload.legs },
+      { operation: 'close', legs: payload.legs },
+      { operation: 'open', mode: 'manual_custom', legs: [{ symbol: 'BAD', side: 'Sell', qty: '1' }] },
+      { operation: 'open', mode: 'manual_custom', legs: payload.legs, hedge: { side: 'Sell', qty: '-0.73' } },
+      { operation: 'open', mode: 'manual_custom', legs: payload.legs, hedge: { side: 'Sell', qty: '2.5' } },
+    ]) {
+      const r = await post('/api/options/plans', bad);
+      assert.equal(r.status, 400, `非法请求应拒绝 400：${JSON.stringify(bad)}`);
+    }
+
+    // 5) End-to-end: custom-preview -> plans -> trade-requests/options/tasks -> executed with fixed perp hedge
+    const prevRes = await post('/api/options/custom-preview', payload);
+    assert.equal(prevRes.status, 200);
+    const prevBody = await prevRes.json() as { preview: { mode: string; plannedOptionQty: string }; riskProblem: string | null };
+    assert.equal(prevBody.preview.mode, 'manual_custom');
+    assert.equal(prevBody.preview.plannedOptionQty, '2');
+    assert.equal(prevBody.riskProblem, null);
+
+    const planRes = await post('/api/options/plans', { operation: 'open', mode: 'manual_custom', ...payload });
+    assert.equal(planRes.status, 200);
+    const plan = await planRes.json() as { planId: string; mode: string; hedge?: { fixedTargetQty?: string; orderQty: string } };
+    assert.equal(plan.mode, 'manual_custom');
+    assert.equal(plan.hedge?.fixedTargetQty, '0.73');
+    assert.equal(plan.hedge?.orderQty, '0.73');
+
+    const startRes = await post(tradeRequestWritePath('/api/options/tasks'), {
+      planId: plan.planId, requestId: 'http-manual-custom-01', confirmLive: true, execution: 'taker',
+    });
+    assert.equal(startRes.status, 200);
+    const started = await startRes.json() as { taskId: string };
+    await finished(s, started.taskId);
+    const task = s.engine.state().tasks[started.taskId]!;
+    assert.equal(task.status, 'completed');
+    assert.equal(task.mode, 'manual_custom');
+    assert.equal(task.execution, 'taker');
+    assert.equal(task.hedge?.status, 'filled');
+    assert.equal(task.hedge?.filledQty, '0.73');
+    assert.equal(s.fake.perpSize, -0.73);
+  } finally {
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    h.dispose();
+    s.dispose();
+  }
 });
 });

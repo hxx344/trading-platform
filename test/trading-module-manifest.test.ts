@@ -131,7 +131,7 @@ test('期权与 Variational 续期按登记顺序启动与停新动作', async (
   const modules = assembleExecutorModules({
     options: declareExecutorModule('executor', { ...optionsDeclaration, ...supervised }, optionsModule({
       views: {
-        market: empty, preview: empty, state: empty, performance: empty, plan: emptyAsync, start: emptyAsync,
+        market: empty, preview: empty, customPreview: empty, state: empty, performance: empty, plan: emptyAsync, start: emptyAsync,
         stop: empty, autoOpen: empty, rfq: empty, rfqCreate: emptyAsync, rfqExecute: emptyAsync, rfqCancel: emptyAsync,
       },
       busy: () => optionsSwitchBlockers(optionsStatus),

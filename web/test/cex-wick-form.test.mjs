@@ -234,6 +234,23 @@ test('免 API 观察模式与模拟盘的场馆健康态及实盘启动门禁', 
     venueHealthLabel({ ...baseVenue, publicFeedHealth: { connected: false, subscribedCount: 0 } }, 'shadow', 'shadow', '合约名无效'),
     '选币异常',
   );
+  // stopped 与 enabled: false 优先级高于 venueError
+  assert.equal(
+    venueHealthTone({ ...baseVenue, publicFeedHealth: { connected: false, subscribedCount: 0 } }, 'shadow', 'stopped', '合约名无效'),
+    'muted',
+  );
+  assert.equal(
+    venueHealthLabel({ ...baseVenue, publicFeedHealth: { connected: false, subscribedCount: 0 } }, 'shadow', 'stopped', '合约名无效'),
+    '观察待启动',
+  );
+  assert.equal(
+    venueHealthTone({ ...baseVenue, enabled: false, publicFeedHealth: { connected: false, subscribedCount: 0 } }, 'shadow', 'shadow', '合约名无效'),
+    'muted',
+  );
+  assert.equal(
+    venueHealthLabel({ ...baseVenue, enabled: false, publicFeedHealth: { connected: false, subscribedCount: 0 } }, 'shadow', 'shadow', '合约名无效'),
+    '已开关关闭',
+  );
 
   assert.deepEqual(parseRoute('#/cex-wick'), { page: 'cex-wick', tab: 'overview' });
   assert.deepEqual(parseRoute('#/cex-wick/'), { page: 'cex-wick', tab: 'overview' });
@@ -244,6 +261,14 @@ test('免 API 观察模式与模拟盘的场馆健康态及实盘启动门禁', 
   assert.equal(venueHealthTone(liveVenue, 'shadow', 'shadow'), 'ok');
   assert.equal(venueHealthTone(liveVenue, 'live', 'running'), 'warn');
   assert.equal(venueHealthLabel(liveVenue, 'live', 'running'), '私有推流未连接');
+  assert.equal(
+    venueHealthTone({ ...liveVenue, streamHealthy: true, privateStreamHealth: { connected: true }, publicFeedHealth: { connected: false, subscribedCount: 0 } }, 'live', 'running'),
+    'warn',
+  );
+  assert.equal(
+    venueHealthLabel({ ...liveVenue, streamHealthy: true, privateStreamHealth: { connected: true }, publicFeedHealth: { connected: false, subscribedCount: 0 } }, 'live', 'running'),
+    '无候选标的',
+  );
   assert.equal(venueHealthTone({ ...liveVenue, privateStreamHealth: { connected: true } }, 'live', 'running'), 'ok');
 
   assert.equal(canStartLive({ observeOnly: true, setup: { liveReady: false } }), false);

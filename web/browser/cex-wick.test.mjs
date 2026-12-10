@@ -25,7 +25,7 @@ async function checkLayout(page, label) {
   assert.equal(metrics.overflow, 0, `${label}: 出现横向溢出 ${metrics.overflow}px`);
 }
 
-function createMockCexWickViews({ configured = true, observeOnly = false, setupError = null } = {}) {
+function createMockCexWickViews({ configured = true, observeOnly = false, setupError = null, venueErrors = {} } = {}) {
   const now = Date.UTC(2026, 11, 10, 12, 0, 0);
   let active = configured;
   let observe = observeOnly;
@@ -149,12 +149,12 @@ function createMockCexWickViews({ configured = true, observeOnly = false, setupE
     marginGuarded: false,
     publicFeedHealth: {
       venue,
-      connected: true,
-      subscribedCount: 4,
-      activeConnections: 1,
+      connected: !venueErrors[venue],
+      subscribedCount: venueErrors[venue] ? 0 : 4,
+      activeConnections: venueErrors[venue] ? 0 : 1,
       startedAt: now - 3_600_000,
-      lastMessageAt: now - 100,
-      lastMessageAgeMs: 100,
+      lastMessageAt: venueErrors[venue] ? null : now - 100,
+      lastMessageAgeMs: venueErrors[venue] ? null : 100,
       outageCount: 0,
       lastError: null,
     },
@@ -255,8 +255,8 @@ function createMockCexWickViews({ configured = true, observeOnly = false, setupE
           l205BlockedCount: 1,
           l205BlockedSymbols: ['ETHUSDT'],
           error: null,
-          venueErrors: {},
-          byVenueCount: { gate: 1, bitget: 1 },
+          venueErrors,
+          byVenueCount: { gate: 1, bitget: venueErrors.bitget ? 0 : 1 },
         },
         activeQuotes: [
           { venue: 'gate', symbol: 'WIFUSDT', side: 'buy', tier: 1, clientOrderId: 't-cw-wif-b1', price: '1.8380', qty: '540', targetBps: 70, liveDistanceBps: 72.1, status: 'resting' },
@@ -322,7 +322,7 @@ function createMockCexWickViews({ configured = true, observeOnly = false, setupE
         ],
         l205BlockedSymbols: ['ETHUSDT'],
         error: null,
-        venueErrors: {},
+        venueErrors,
       };
     },
     history({ venue = 'all' }) {
@@ -583,7 +583,11 @@ describe('cex-wick browser', { concurrency: 2 }, () => {
   });
 
   test('免 API 观察模式直进完整页面、锁定实盘按钮，并可经设置页热接入实盘账户（1280/390）', async t => {
-    const mock = createMockCexWickViews({ configured: false, observeOnly: true });
+    const mock = createMockCexWickViews({
+      configured: false,
+      observeOnly: true,
+      venueErrors: { bitget: '合约目录异常（模拟）' },
+    });
     const statusViews = homeViews('nonempty');
     const site = await serve(t, () => ({
       moduleHttp: registerModuleHttp([cexWickHttp(mock.views)]),
@@ -609,6 +613,15 @@ describe('cex-wick browser', { concurrency: 2 }, () => {
     assert.equal(await desktopPage.locator('[data-action-start-live]').isDisabled(), true);
     await desktopPage.locator('[data-action-start-shadow]').click();
     await desktopPage.getByText('已启动 CEX 接针模拟盘').first().waitFor();
+    // 单所选币异常在总览卡片与选币页均应给出明确提示（而非误报「公有 断」）
+    const bgCard = desktopPage.locator('[data-venue-card="bitget"]');
+    await bgCard.getByText('选币异常', { exact: true }).waitFor();
+    await bgCard.getByText('未订阅（选币异常）（免 API）', { exact: true }).waitFor();
+    await bgCard.getByText('Bitget 选币异常').waitFor();
+    await desktopPage.locator('nav.vl-tabs a', { hasText: '选币与挂单网' }).click();
+    await desktopPage.getByText('Bitget 选币出错：合约目录异常（模拟）').first().waitFor();
+    await desktopPage.locator('nav.vl-tabs a', { hasText: '总览' }).click();
+    await desktopPage.locator('[data-venue-card="bitget"]').waitFor();
     // 模拟盘运行中不允许直接展开接入实盘表单，提示先停止模拟盘
     await desktopPage.getByText('请先停止当前模拟盘后再前往设置页接入').first().waitFor();
     await checkLayout(desktopPage, 'desktop-1280:observe-running');

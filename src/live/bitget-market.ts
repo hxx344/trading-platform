@@ -162,7 +162,7 @@ export function createBitgetMarket(options: BitgetMarketOptions = {}) {
     const items = list(data, '合约目录', 5_000);
     for (const item of items) {
       const row = record(item, '合约');
-      if (typeof row.symbol !== 'string' || row.symbol.trim().length === 0) throw new ShapeError('合约名无效');
+      if (typeof row.symbol !== 'string' || row.symbol.trim().length === 0 || row.symbol.trim() !== row.symbol) throw new ShapeError('合约名无效');
       // Bitget 合约目录包含中文等非 ASCII 永续合约（如 龙虾USDT），跳过非标准合约名避免拖垮整份目录。
       if (!/^[A-Z0-9]{1,40}$/.test(row.symbol)) continue;
       if (rows.has(row.symbol)) throw new ShapeError('合约名重复');

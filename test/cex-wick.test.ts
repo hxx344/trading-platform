@@ -1313,3 +1313,45 @@ test('WickEngine observeOnly 免 API 模式：零私有调用完成双所模拟�
     cleanDir(dir);
   }
 });
+
+test('WickEngine.refreshUniverse 记录单所 venueErrors 扫描异常日志并透传给状态视图', async () => {
+  const dir = tempDir();
+  const clock = 1_700_000_000_000;
+  const mono = 10_000;
+  const logs: string[] = [];
+  const gateRig = makeFakeVenueRig('gate', () => clock);
+  const bitgetRig = makeFakeVenueRig('bitget', () => clock);
+  const scanner = new UniverseScanner({
+    venues: { gate: gateRig.adapter, bitget: bitgetRig.adapter },
+    l205Check: async () => ({ blockedFor: () => null, blockedSymbols: [] }),
+  });
+  scanner.scan = async (): Promise<UniverseSnapshot> => ({
+    scannedAt: clock,
+    active: [],
+    excluded: [],
+    l205BlockedSymbols: [],
+    error: null,
+    venueErrors: { bitget: 'Bitget 合约目录异常：合约名无效' },
+  });
+  const engine = new WickEngine({
+    dataDir: dir,
+    observeOnly: true,
+    binanceSource: 'none',
+    binanceBinding: null,
+    adapters: { gate: gateRig.adapter, bitget: bitgetRig.adapter },
+    binance: createSimulatedVenues(() => clock).binance,
+    feed: new BinanceBookFeed({ now: () => clock, monoNow: () => mono }),
+    scanner,
+    venueStreamWarmupMs: 0,
+    now: () => clock,
+    log: msg => { logs.push(msg); },
+  });
+  try {
+    await engine.refreshUniverse(new AbortController().signal, null);
+    assert.ok(logs.some(line => line.includes('选币扫描异常（BITGET）：Bitget 合约目录异常：合约名无效')), `日志应记录 Bitget 选币异常，实际: ${logs.join(' | ')}`);
+    assert.equal(engine.stateView().universe.venueErrors?.bitget, 'Bitget 合约目录异常：合约名无效');
+  } finally {
+    await engine.drain().catch(() => {});
+    cleanDir(dir);
+  }
+});

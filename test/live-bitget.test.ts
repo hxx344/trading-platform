@@ -259,6 +259,10 @@ test('Bitget 合约目录容错：跳过中文等非 ASCII 合约名，仍拒绝
   emptyName.contracts = [contractRow({ symbol: '  ', baseCoin: 'BTC' })];
   await assert.rejects(createBitgetMarket({ fetchImpl: emptyName.fetch, now: () => emptyName.clock }).catalog(s), /合约名无效/);
 
+  const paddedName = new FakeBitget();
+  paddedName.contracts = [contractRow({ symbol: ' BTCUSDT ', baseCoin: 'BTC' })];
+  await assert.rejects(createBitgetMarket({ fetchImpl: paddedName.fetch, now: () => paddedName.clock }).catalog(s), /合约名无效/);
+
   const allNonAscii = new FakeBitget();
   allNonAscii.contracts = [contractRow({ symbol: '龙虾USDT', baseCoin: '龙虾' })];
   await assert.rejects(createBitgetMarket({ fetchImpl: allNonAscii.fetch, now: () => allNonAscii.clock }).catalog(s), /缺少可用标准合约/);

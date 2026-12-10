@@ -666,6 +666,7 @@ function OverviewTab({
           status={state.status}
           busy={pollStale || write.busy !== null}
           onToggle={() => void toggleVenue(venueId)}
+          onOpenLiveSetup={onOpenLiveSetup}
         />
       ))}
     </div>
@@ -831,6 +832,7 @@ function VenueStatusCard({
   status,
   busy,
   onToggle,
+  onOpenLiveSetup,
 }: {
   venueState: VenueStateView;
   venueError?: string | null;
@@ -838,17 +840,20 @@ function VenueStatusCard({
   status: WickEngineStatus;
   busy: boolean;
   onToggle: () => void;
+  onOpenLiveSetup: () => void;
 }) {
   const tone = venueHealthTone(venueState, mode, status, venueError);
   const label = CATCH_VENUE_LABELS[venueState.venue];
   const observeVenue = venueState.liveReady === false;
-  const pubStatusText = venueState.publicFeedHealth.connected
-    ? `公有 连 (${fmtAge(venueState.publicFeedHealth.lastMessageAgeMs)})`
-    : venueError && status !== 'stopped'
-      ? '未订阅（选币异常）'
-      : venueState.publicFeedHealth.subscribedCount === 0 && status !== 'stopped'
-        ? '未订阅（无候选标的）'
-        : '公有 断';
+  const pubStatusText = !venueState.enabled
+    ? '已开关关闭'
+    : venueState.publicFeedHealth.connected
+      ? `公有 连 (${fmtAge(venueState.publicFeedHealth.lastMessageAgeMs)})`
+      : venueError && status !== 'stopped'
+        ? '未订阅（选币异常）'
+        : venueState.publicFeedHealth.subscribedCount === 0 && status !== 'stopped'
+          ? '未订阅（无候选标的）'
+          : '公有 断';
   return <section className="panel" data-venue-card={venueState.venue}>
     <div className="section-head">
       <div className="cw-venue-title">
@@ -878,7 +883,7 @@ function VenueStatusCard({
       {!venueState.configured ? (
         <p className="muted">
           尚未接入 {label} 账户，如需使用请前往
-          {' '}<a className="cw-link" href={cexWickHref('settings')}>参数与风控 → 更换账户</a>{' '}
+          {' '}<a className="cw-link" href={cexWickHref('settings')} onClick={e => { e.preventDefault(); onOpenLiveSetup(); }}>参数与风控 → 更换账户</a>{' '}
           补配。
         </p>
       ) : (

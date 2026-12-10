@@ -209,6 +209,7 @@ export function venueHealthTone(
   if (v.liveReady === false || mode === 'shadow') {
     return v.publicFeedHealth.connected ? 'ok' : 'warn';
   }
+  if (!v.publicFeedHealth.connected && v.publicFeedHealth.subscribedCount === 0) return 'warn';
   if (!v.streamHealthy || !v.privateStreamHealth.connected) return 'warn';
   return 'ok';
 }
@@ -231,6 +232,7 @@ export function venueHealthLabel(
     if (v.publicFeedHealth.subscribedCount === 0) return '无候选标的';
     return '公开流重连中';
   }
+  if (!v.publicFeedHealth.connected && v.publicFeedHealth.subscribedCount === 0) return '无候选标的';
   if (!v.streamHealthy) return '行情未就绪';
   if (!v.privateStreamHealth.connected) return '私有推流未连接';
   return '运行正常';

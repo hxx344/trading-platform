@@ -18,10 +18,12 @@ import {
   CAP_YT_CAMPAIGN,
   CAP_YT_CONTRACTS,
   CAP_YT_MORPHO_CORE_MARKET,
+  CAP_YT_URLS,
   ERC20_TRANSFER_TOPIC,
   MORPHO_CREATE_MARKET_TOPIC,
   shortHex,
 } from '../src/cap-yt/contracts.ts';
+import { createCapYtClients } from '../src/cap-yt/clients.ts';
 import { createCapYtFeed } from '../src/cap-yt/feed.ts';
 import { capYtHttp } from '../src/cap-yt/http.ts';
 import { buildCapYtSnapshot, type CapYtMorphoMarketInput, type CapYtSnapshotView } from '../src/cap-yt/model.ts';
@@ -407,13 +409,48 @@ test('createCapYtAlertEngine：链上 CreateMarket、PT 买入去重/5m 窗口�
       assert.equal(sent.length, 0);
       assert.equal(engine.view().history[0]!.delivered, 'failed');
 
-      // 恢复通道，触发重试 -> 补发成功并正式提交去重集合
+      // 恢复通道 + 同轮发生 2 块重叠重扫（仍包含 buyTx1 与 NEW_MARKET_ID）-> 仅补发一次，不与重试队列重复入队
       allowSend = true;
       now += 10_000;
+      const overlapPt = engine.nextPtScanRange(22_000_004, now);
+      const overlapMorpho = engine.nextMorphoCreateScanRange(22_000_004, now);
+      assert.equal(overlapPt?.fromBlock, 22_000_002);
+      assert.equal(overlapMorpho?.fromBlock, 22_000_002);
+      const histCountBeforeRetry = engine.view().history.length;
       engine.beginPollBatch();
+      engine.recordPtScanResult({
+        events: [
+          ev(buyTx1, MARKET, ROUTER, 300_000, 22_000_002, 1),
+          ev(buyTx1, ROUTER, BUYER_A, 300_000, 22_000_002, 2),
+        ],
+        scannedFromBlock: 22_000_002,
+        scannedToBlock: 22_000_004,
+        truncated: false,
+        droppedBlocks: 0,
+        endpointLabel: 'mock-rpc',
+      }, snap, now, overlapPt!.epoch);
+      engine.recordMorphoCreateResult({
+        events: [{
+          blockNumber: 22_000_003,
+          logIndex: 0,
+          txHash: txHashOf('cc33'),
+          marketId: NEW_MARKET_ID,
+          loanToken: CAP_YT_CONTRACTS.usdc,
+          collateralToken: CAP_YT_CONTRACTS.pt,
+          oracle: NEW_ORACLE,
+          irm: '0x870ac11d48b15db9a138cf899d20f13f79ba00bc',
+          lltv: 0.915,
+        }],
+        scannedFromBlock: 22_000_002,
+        scannedToBlock: 22_000_004,
+        truncated: false,
+        droppedBlocks: 0,
+        endpointLabel: 'mock-rpc',
+      }, snap, now, overlapMorpho!.epoch);
       engine.evaluateSnapshot(snap, [], false, now);
       engine.flushPollBatch(snap, now);
       assert.equal(sent.length, 1);
+      assert.equal(engine.view().history.length, histCountBeforeRetry + 2, '重叠重扫与重试队列合并，每种事件只记一次');
       assert.equal(engine.view().history[0]!.delivered, 'sent');
 
       // 5 分钟内再买 260,000 PT -> 累计 560,000 PT >= 500,000 PT 触发单笔 + 5m 窗口告警
@@ -631,8 +668,8 @@ test('capYtHttp 告警三路由端到端：只读令牌 403、会话读写、409
             totalSupply: 18_860_000,
             balances: new Map(),
             blockNumber: 22_000_010,
-            blockTimestampMs: now,
-            morphoCoreMarket: makeMorphoMarket({ source: 'onchain', supplyApy: null, borrowApy: null }),
+            blockTimestamp: now,
+            morphoCore: makeMorphoMarket({ source: 'onchain', supplyApy: null, borrowApy: null }),
           };
         },
         async fetchCapCampaign() { return { asOf: new Date(now).toISOString(), startMs: CAP_YT_CAMPAIGN.startMs, maturityMs: CAP_YT_CAMPAIGN.maturityMs, capTotal: 15_000_000, ytTotal: 18_750_000, holders: 65, cumulativeCapAllocated: 1_930_000 }; },
@@ -740,4 +777,237 @@ test('capYtHttp 告警三路由端到端：只读令牌 403、会话读写、409
       await new Promise(resolve => setTimeout(resolve, 30));
     }
   });
+});
+
+function abiWordUint(n: bigint): string {
+  return n.toString(16).padStart(64, '0');
+}
+
+function abiWordAddr(addr: string): string {
+  return addr.replace(/^0x/i, '').toLowerCase().padStart(64, '0');
+}
+
+function encodeAggregate3Return(items: Array<{ success: boolean; dataHex: string }>): string {
+  const n = items.length;
+  const heads: string[] = [];
+  const tails: string[] = [];
+  let tailByteOffset = n * 32;
+  for (const item of items) {
+    heads.push(abiWordUint(BigInt(tailByteOffset)));
+    const rawHex = item.dataHex.replace(/^0x/i, '');
+    const byteLen = rawHex.length / 2;
+    const paddedBytes = Math.ceil(byteLen / 32) * 32;
+    const paddedHex = rawHex.padEnd(paddedBytes * 2, '0');
+    const structHex = abiWordUint(item.success ? 1n : 0n)
+      + abiWordUint(64n)
+      + abiWordUint(BigInt(byteLen))
+      + paddedHex;
+    tails.push(structHex);
+    tailByteOffset += structHex.length / 2;
+  }
+  return '0x' + abiWordUint(32n) + abiWordUint(BigInt(n)) + heads.join('') + tails.join('');
+}
+
+test('createCapYtClients：Multicall3 解码、Morpho GraphQL 正常/429 降级与 eth_getLogs 截断/ABI 解码', async () => {
+  let now = Date.UTC(2026, 11, 10, 16, 0, 0);
+  let graphqlMode: 'ok' | '429' = 'ok';
+  const logChunks: Array<{ from: string; to: string; topic0: string }> = [];
+
+  const clients = createCapYtClients({
+    rpcUrls: ['https://rpc.example.invalid'],
+    now: () => now,
+    fetchImpl: async (url, init) => {
+      const urlStr = String(url);
+      if (urlStr === CAP_YT_URLS.morphoGraphqlUrl) {
+        if (graphqlMode === '429') {
+          return new Response('rate limited', { status: 429 });
+        }
+        return new Response(JSON.stringify({
+          data: {
+            markets: {
+              items: [
+                {
+                  marketId: CAP_YT_MORPHO_CORE_MARKET.marketId,
+                  listed: true,
+                  lltv: '860000000000000000',
+                  oracleAddress: CAP_YT_CONTRACTS.morphoPtUsdcOracle,
+                  collateralAsset: { address: CAP_YT_CONTRACTS.pt, symbol: 'PT-stcUSD', decimals: 18 },
+                  loanAsset: { address: CAP_YT_CONTRACTS.usdc, symbol: 'USDC', decimals: 6 },
+                  state: {
+                    supplyAssets: '150000000000',
+                    borrowAssets: '60000000000',
+                    liquidityAssets: '90000000000',
+                    supplyAssetsUsd: 150_000,
+                    borrowAssetsUsd: 60_000,
+                    liquidityAssetsUsd: 90_000,
+                    utilization: 0.4,
+                    supplyApy: 0.032,
+                    borrowApy: 0.085,
+                  },
+                },
+                {
+                  marketId: NEW_MARKET_ID,
+                  listed: false,
+                  lltv: '915000000000000000',
+                  oracleAddress: NEW_ORACLE,
+                  collateralAsset: { address: CAP_YT_CONTRACTS.pt, symbol: 'PT-stcUSD', decimals: 18 },
+                  loanAsset: { address: '0xdac17f958d2ee523a2206206994597c13d831ec7', symbol: 'USDT', decimals: 6 },
+                  state: {
+                    supplyAssets: '20000000000',
+                    borrowAssets: '0',
+                    liquidityAssets: '20000000000',
+                    supplyAssetsUsd: 20_000,
+                    borrowAssetsUsd: 0,
+                    liquidityAssetsUsd: 20_000,
+                    utilization: 0,
+                    supplyApy: 0,
+                    borrowApy: 0,
+                  },
+                },
+              ],
+            },
+          },
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+
+      const rpcBody = JSON.parse(String(init?.body ?? '{}')) as { method: string; params: unknown[] };
+      if (rpcBody.method === 'eth_call') {
+        const morphoTuple = [
+          abiWordUint(250_000_000_000n), // totalSupplyAssets = 250,000 USDC
+          abiWordUint(250_000_000_000n), // totalSupplyShares
+          abiWordUint(100_000_000_000n), // totalBorrowAssets = 100,000 USDC
+          abiWordUint(100_000_000_000n), // totalBorrowShares
+          abiWordUint(BigInt(Math.floor(now / 1000))),
+          abiWordUint(0n),
+        ].join('');
+        const encoded = encodeAggregate3Return([
+          { success: true, dataHex: '0x' + abiWordUint(18_860_000n * 10n ** 18n) }, // totalSupply
+          { success: true, dataHex: '0x' + abiWordUint(22_000_500n) }, // blockNumber
+          { success: true, dataHex: '0x' + abiWordUint(1_796_918_400n) }, // blockTimestamp
+          { success: true, dataHex: '0x' + morphoTuple }, // MorphoBlue.market(coreId)
+          { success: true, dataHex: '0x' + abiWordUint(500_000n * 10n ** 18n) }, // balanceOf(BUYER_A)
+        ]);
+        return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: encoded }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+
+      if (rpcBody.method === 'eth_getLogs') {
+        const filter = rpcBody.params[0] as { fromBlock: string; toBlock: string; topics: string[] };
+        const topic0 = filter.topics[0]!;
+        logChunks.push({ from: filter.fromBlock, to: filter.toBlock, topic0 });
+        if (topic0 === ERC20_TRANSFER_TOPIC && filter.toBlock === '0x' + (22_000_500).toString(16)) {
+          return new Response(JSON.stringify({
+            jsonrpc: '2.0',
+            id: 1,
+            result: [{
+              address: CAP_YT_CONTRACTS.pt,
+              blockNumber: '0x' + (22_000_499).toString(16),
+              logIndex: '0x1',
+              transactionHash: txHashOf('abcd'),
+              topics: [
+                ERC20_TRANSFER_TOPIC,
+                '0x' + abiWordAddr(MARKET),
+                '0x' + abiWordAddr(BUYER_A),
+              ],
+              data: '0x' + abiWordUint(320_000n * 10n ** 18n),
+            }],
+          }), { status: 200, headers: { 'content-type': 'application/json' } });
+        }
+        if (topic0 === MORPHO_CREATE_MARKET_TOPIC) {
+          const makeCreateData = (loan: string, col: string, oracle: string, lltvWad: bigint) => '0x'
+            + abiWordAddr(loan)
+            + abiWordAddr(col)
+            + abiWordAddr(oracle)
+            + abiWordAddr('0x870ac11d48b15db9a138cf899d20f13f79ba00bc')
+            + abiWordUint(lltvWad);
+          return new Response(JSON.stringify({
+            jsonrpc: '2.0',
+            id: 1,
+            result: [
+              // 非 PT-stcUSD 抵押市场（应被过滤）
+              {
+                address: CAP_YT_CONTRACTS.morphoBlue,
+                blockNumber: filter.fromBlock,
+                logIndex: '0x0',
+                transactionHash: txHashOf('0001'),
+                topics: [MORPHO_CREATE_MARKET_TOPIC, txHashOf('9999')],
+                data: makeCreateData(CAP_YT_CONTRACTS.usdc, BUYER_B, NEW_ORACLE, 860_000_000_000_000_000n),
+              },
+              // PT-stcUSD 新市场（应被解码）
+              {
+                address: CAP_YT_CONTRACTS.morphoBlue,
+                blockNumber: filter.fromBlock,
+                logIndex: '0x1',
+                transactionHash: txHashOf('0002'),
+                topics: [MORPHO_CREATE_MARKET_TOPIC, NEW_MARKET_ID],
+                data: makeCreateData(CAP_YT_CONTRACTS.usdc, CAP_YT_CONTRACTS.pt, NEW_ORACLE, 915_000_000_000_000_000n),
+              },
+            ],
+          }), { status: 200, headers: { 'content-type': 'application/json' } });
+        }
+        return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: [] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+
+      throw new Error(`unexpected request: ${urlStr}`);
+    },
+  });
+
+  // 1. Multicall3 一次解码 totalSupply + blockNumber + blockTimestamp + morphoCore + balanceOf
+  const onchain = await clients.fetchOnchainYt([BUYER_A]);
+  assert.equal(onchain.totalSupply, 18_860_000);
+  assert.equal(onchain.blockNumber, 22_000_500);
+  assert.equal(onchain.blockTimestamp, 1_796_918_400_000);
+  assert.equal(onchain.balances.get(BUYER_A), 500_000);
+  assert.ok(onchain.morphoCore);
+  assert.equal(onchain.morphoCore!.supplyUsd, 250_000);
+  assert.equal(onchain.morphoCore!.borrowUsd, 100_000);
+  assert.equal(onchain.morphoCore!.utilization, 0.4);
+
+  // 2. Morpho GraphQL 正常合并链上核心池实时数据 + 发现额外市场
+  const morphoOk = await clients.fetchMorphoMarkets!(onchain.morphoCore!);
+  assert.equal(morphoOk.ok, true);
+  assert.equal(morphoOk.graphqlOk, true);
+  assert.equal(morphoOk.markets.length, 2);
+  const coreMerged = morphoOk.markets.find(m => m.isCore)!;
+  assert.equal(coreMerged.source, 'onchain_graphql');
+  assert.equal(coreMerged.supplyUsd, 250_000, '链上实时存款优先于延迟 GraphQL 存款');
+  assert.equal(coreMerged.borrowApy, 0.085);
+
+  // 3. Morpho GraphQL 429 限流 -> 降级保留链上核心池并进入冷却
+  graphqlMode = '429';
+  const morpho429 = await clients.fetchMorphoMarkets!(onchain.morphoCore!);
+  assert.equal(morpho429.ok, true);
+  assert.equal(morpho429.graphqlOk, false);
+  assert.equal(morpho429.markets.length, 1);
+  assert.equal(morpho429.markets[0]!.supplyUsd, 250_000);
+
+  // 冷却期内不再打 GraphQL，直接回退链上核心池
+  graphqlMode = 'ok';
+  const morphoCooldown = await clients.fetchMorphoMarkets!(onchain.morphoCore!);
+  assert.equal(morphoCooldown.graphqlOk, false);
+  assert.ok(morphoCooldown.detail.includes('冷却中'));
+
+  // 4. PT Transfer 日志扫描：超出 120 块自动截断并分成 3 段 × 40 块
+  const ptScan = await clients.fetchPtTransfers!(22_000_201, 22_000_500);
+  assert.equal(ptScan.truncated, true);
+  assert.equal(ptScan.droppedBlocks, 180);
+  assert.equal(ptScan.scannedFromBlock, 22_000_381);
+  assert.equal(ptScan.scannedToBlock, 22_000_500);
+  assert.equal(logChunks.filter(c => c.topic0 === ERC20_TRANSFER_TOPIC).length, 3);
+  assert.equal(ptScan.events.length, 1);
+  assert.equal(ptScan.events[0]!.amountPt, 320_000);
+  assert.equal(ptScan.events[0]!.from, MARKET.toLowerCase());
+  assert.equal(ptScan.events[0]!.to, BUYER_A);
+
+  // 5. Morpho CreateMarket 日志扫描：仅保留 collateralToken === PT-stcUSD 的新市场
+  const createScan = await clients.fetchMorphoCreateMarkets!(22_000_500, 22_000_500);
+  assert.equal(createScan.events.length, 1);
+  assert.equal(createScan.events[0]!.marketId, NEW_MARKET_ID);
+  assert.equal(createScan.events[0]!.lltv, 0.915);
+  assert.equal(createScan.events[0]!.oracle, NEW_ORACLE);
 });

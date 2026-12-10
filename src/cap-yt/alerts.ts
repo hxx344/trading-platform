@@ -19,6 +19,7 @@ import {
   CAP_YT_CONTRACTS,
   CAP_YT_LOG_OVERLAP_BLOCKS,
   CAP_YT_MORPHO_CORE_MARKET,
+  sanitizeCapYtError,
   shortHex,
 } from './contracts.ts';
 import type {
@@ -514,7 +515,7 @@ function trimMessage(text: string): string {
 }
 
 function errorSummary(error: unknown): string {
-  return (error instanceof Error ? error.message : String(error)).slice(0, 160);
+  return sanitizeCapYtError(error, '未知错误');
 }
 
 interface PtScanCursorMeta {
@@ -1266,7 +1267,12 @@ export function createCapYtAlertEngine(options: CapYtAlertEngineOptions): CapYtA
           windowTxSet.add(tx.txHash);
           windowEntries.push({ txHash: tx.txHash, at, boughtPt: tx.boughtPt });
         }
-        if (cfg.ptBuyTxMinPt !== null && tx.boughtPt >= cfg.ptBuyTxMinPt && !reportedTxSet.has(tx.txHash)) {
+        if (
+          cfg.ptBuyTxMinPt !== null
+          && tx.boughtPt >= cfg.ptBuyTxMinPt
+          && !reportedTxSet.has(tx.txHash)
+          && !pendingPtRetries.has(tx.txHash)
+        ) {
           queuePtBuyAlert(tx, cfg.ptBuyTxMinPt, snapshot, at);
         }
       }
@@ -1327,7 +1333,7 @@ export function createCapYtAlertEngine(options: CapYtAlertEngineOptions): CapYtA
 
       for (const ev of result.events) {
         const idLower = ev.marketId.toLowerCase();
-        if (knownMorphoSet.has(idLower)) continue;
+        if (knownMorphoSet.has(idLower) || pendingNewMarketRetries.has(idLower)) continue;
         const loanLabel = ev.loanToken.toLowerCase() === CAP_YT_CONTRACTS.usdc.toLowerCase()
           ? 'USDC'
           : shortHex(ev.loanToken, 6, 4);

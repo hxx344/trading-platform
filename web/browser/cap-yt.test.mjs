@@ -39,8 +39,8 @@ async function startCapYtPage(t, size, { empty = false } = {}) {
             totalSupply: 18_420_000,
             balances,
             blockNumber: 22_000_100,
-            blockTimestampMs: clock,
-            morphoCoreMarket: {
+            blockTimestamp: clock,
+            morphoCore: {
               marketId: CAP_YT_MORPHO_CORE_MARKET.marketId,
               label: CAP_YT_MORPHO_CORE_MARKET.label,
               isCore: true,

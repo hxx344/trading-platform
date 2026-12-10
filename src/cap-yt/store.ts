@@ -304,8 +304,10 @@ export function createCapYtStore(options: { dir?: string; log?: (line: string) =
       }
       const handle = db;
       const json = JSON.stringify(config);
-      handle.exec('BEGIN IMMEDIATE');
+      let inTx = false;
       try {
+        handle.exec('BEGIN IMMEDIATE');
+        inTx = true;
         const existing = handle.prepare('SELECT revision FROM cap_yt_alert_config WHERE id = 1').get() as
           | { revision: number }
           | undefined;
@@ -317,6 +319,7 @@ export function createCapYtStore(options: { dir?: string; log?: (line: string) =
             'INSERT INTO cap_yt_alert_config (id, revision, json, updated_at) VALUES (1, 1, ?, ?)',
           ).run(json, now);
           handle.exec('COMMIT');
+          inTx = false;
           lastError = null;
           return { revision: 1, config: { ...config }, updatedAt: now };
         }
@@ -331,10 +334,13 @@ export function createCapYtStore(options: { dir?: string; log?: (line: string) =
           throw new ContractError(409, 'stale_revision', '告警配置已在别处修改，请先载入最新设置');
         }
         handle.exec('COMMIT');
+        inTx = false;
         lastError = null;
         return { revision: nextRevision, config: { ...config }, updatedAt: now };
       } catch (error) {
-        try { handle.exec('ROLLBACK'); } catch { /* ignore */ }
+        if (inTx) {
+          try { handle.exec('ROLLBACK'); } catch { /* ignore */ }
+        }
         if (error instanceof ContractError) throw error;
         lastError = sanitizeCapYtError(error, '保存告警配置失败');
         throw new ContractError(503, 'storage_unavailable', lastError);

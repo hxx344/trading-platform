@@ -29,7 +29,7 @@
 | `$CAP` Token | `0x99991c6AAbba5a096f24f250b73580F5179b9999` | 奖励代币（总供应 `10B`） |
 | Multicall3 | `0xcA11bde05977b3631167028862bE2a173976CA11` | 同块批量读取 `totalSupply`、各钱包 `balanceOf`、区块号/时间戳与 Morpho 核心池状态 |
 | Morpho Blue | `0xBBBBBbbBBb9cC5e90e3b3Af64bdAF62C37EEFFCb` | `market(bytes32)` 与 `CreateMarket` 新池事件扫描 |
-| Morpho 核心池 (`PT-stcUSD / USDC`) | `0x58b0c70641e969cff5ff797d9d67bf0b88d7264f9f2848a66ed2f17df9f08181` | 86% LLTV 已知冒烟池（Oracle `0x320C...7f99`） |
+| Morpho 核心池 (`PT-stcUSD / USDC`) | `0x58b0c70641e969cff5ff797d9d67bf0b88d7264f9f2848a66ed2f17df9f08181` | 86% LLTV 已知冒烟池（Oracle `0x113e…70f0`） |
 | Pendle Router V4 / Limit Order | `0x888888888889758F76e7103c6CbF23ABbF58F946` / `0x000000000000c9b3e2c3ec88b1b4c0cd853f4321` | `PT-stcUSD` 买入路径归因与过滤 |
 
 ### 2.2 活动与收益计算口径

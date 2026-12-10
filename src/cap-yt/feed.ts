@@ -33,6 +33,8 @@ export const CAP_YT_IDLE_POLL_MS = 300_000;
 export const CAP_YT_ACTIVE_VIEWER_TTL_MS = 120_000;
 export const CAP_YT_REFRESH_COOLDOWN_MS = 10_000;
 export const CAP_YT_STALE_AFTER_MS = 180_000;
+// 读取时按当前时刻重算按时间外推的字段（已累计 $CAP、全网累计已发、剩余池、剩余天数），避免两次采集之间数值冻结。
+const CAP_YT_VIEW_REBUILD_MS = 1_000;
 const CAP_YT_TIMESERIES_TTL_MS = 5 * 60_000;
 
 export interface CapYtLoopContext {
@@ -405,6 +407,14 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
     return cachedSnapshot;
   }
 
+  function liveSnapshot(): CapYtSnapshotView {
+    const at = now();
+    if (at - cachedSnapshot.generatedAt >= CAP_YT_VIEW_REBUILD_MS) {
+      cachedSnapshot = rebuildSnapshot(at);
+    }
+    return cachedSnapshot;
+  }
+
   async function pollOnce(signal?: AbortSignal): Promise<CapYtSnapshotView> {
     if (!inflightPoll) {
       const job = runPoll().finally(() => {
@@ -451,20 +461,38 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
         lastViewerAt = now();
         if (!wasActive) wake();
       }
-      return cachedSnapshot;
+      return liveSnapshot();
     },
     async history(range, signal) {
       const ts = await loadTimeseries(range, signal);
-      const to = ts.fetchedAt;
+      // 官方序列只到最近的整点/日线点，末尾补一个“当前”点（合格 YT 取最新整点快照，累计已发按释放速率外推到现在）。
+      const live = liveSnapshot();
+      const lastPoint = ts.points[ts.points.length - 1];
+      const liveCampaign = live.campaign;
+      const points = lastPoint && liveCampaign.asOf !== null
+        && (liveCampaign.ytTotal !== null || liveCampaign.cumulativeCapAllocated !== null)
+        && live.generatedAt > lastPoint.at
+        ? [...ts.points, {
+            at: live.generatedAt,
+            ytTotal: liveCampaign.ytTotal,
+            holders: liveCampaign.holders,
+            cumulativeCapAllocated: liveCampaign.cumulativeCapAllocated,
+            ytPriceUsd: null,
+            capPriceUsd: null,
+            myEffectiveYt: null,
+            myAccruedCap: null,
+          }]
+        : ts.points;
+      const to = Math.max(ts.fetchedAt, points[points.length - 1]?.at ?? ts.fetchedAt);
       const spanMs = range === '7d' ? 7 * 86_400_000 : range === '30d' ? 30 * 86_400_000 : Math.max(30 * 86_400_000, to - CAP_YT_CAMPAIGN.startMs);
       const from = Math.max(CAP_YT_CAMPAIGN.startMs, to - spanMs);
       const localSamples = store.querySamples(from, to);
       return {
-        generatedAt: ts.fetchedAt,
+        generatedAt: to,
         range,
         from,
         to,
-        campaignPoints: ts.points,
+        campaignPoints: points,
         localSamples,
         storage: store.status(),
       };

@@ -528,6 +528,23 @@ test('createCapYtFeed：L089 并发写不被在途轮询覆盖、10 秒刷新冷
       assert.equal(second.refreshed, true);
       assert.equal(rpcCalls, 2);
 
+      // 两次采集之间读取：已累计 $CAP 与全网累计已发按当前时刻外推，不冻结在上次采集时刻
+      clock = CAP_YT_CAMPAIGN.startMs + 86_400_000;
+      await feed.refreshNow();
+      const atPoll = feed.view();
+      clock += 600_000;
+      const later = feed.view();
+      assert.equal(rpcCalls, 3);
+      assert.equal(later.generatedAt, clock);
+      assert.ok(later.position.accruedCap! > atPoll.position.accruedCap!);
+      assert.ok(later.campaign.cumulativeCapAllocated! > atPoll.campaign.cumulativeCapAllocated!);
+      // 历史曲线末尾补当前点，累计已发与快照外推值一致
+      const liveHist = await feed.history('7d');
+      const tail = liveHist.campaignPoints[liveHist.campaignPoints.length - 1]!;
+      assert.equal(tail.at, clock);
+      assert.equal(tail.cumulativeCapAllocated, later.campaign.cumulativeCapAllocated);
+      assert.equal(liveHist.to, clock);
+
       // 序列化视图与历史绝不包含任何 42 位以太坊地址（排除 contracts 字段中的公开合约地址）
       const viewWithoutContracts = { ...feed.view(), contracts: null };
       assert.equal(ETH_ADDR_RE.test(JSON.stringify(viewWithoutContracts)), false, '快照中不能泄露用户 EVM 地址');

@@ -61,11 +61,11 @@ const PLOT_MARGIN = { top: 12, right: 56, bottom: 30 };
 const LIVE_ACCRUAL_MAX_MS = 120_000;
 
 /** 按当前日增速率逐秒外推的 $CAP 数量（以浏览器收到快照的本地时刻为基准，避开服务器与浏览器时钟偏差）。 */
-function LiveCapQty({ value, perDay, receivedAt, digits }: { value: number | null; perDay: number | null; receivedAt: number; digits: number }) {
+function LiveCapQty({ value, perDay, receivedAt, digits }: { value: number | null; perDay: number | null | undefined; receivedAt: number; digits: number }) {
   const now = useCoarseNow(1_000);
   if (value === null) return <>{fmtCapQty(null, digits)}</>;
   const elapsed = Math.min(LIVE_ACCRUAL_MAX_MS, Math.max(0, now - receivedAt));
-  const extra = perDay !== null && perDay > 0 ? (perDay * elapsed) / 86_400_000 : 0;
+  const extra = typeof perDay === 'number' && perDay > 0 ? (perDay * elapsed) / 86_400_000 : 0;
   return <>{fmtCapQty(value + extra, digits)}</>;
 }
 
@@ -339,7 +339,7 @@ export function CapYtPage({ onExpired }: { onExpired: () => void }) {
 
       <article className="panel capyt-kpi">
         <span className="capyt-kpi-label">已累计 $CAP 奖励</span>
-        <strong className="capyt-kpi-val num"><LiveCapQty value={position.accruedCap} perDay={position.dailyAccrualCapNow} receivedAt={receivedAt} digits={1} /> CAP</strong>
+        <strong className="capyt-kpi-val num"><LiveCapQty value={position.accruedCap} perDay={position.liveAccrualCapPerDay} receivedAt={receivedAt} digits={1} /> CAP</strong>
         <div className="capyt-kpi-sub">
           <span>按现价约 {fmtUsd(position.accruedCap !== null && market.capPriceUsd !== null ? position.accruedCap * market.capPriceUsd : null)}</span>
           <span>当前日增 {fmtCapQty(position.dailyAccrualCapNow, 0)} CAP/天（{fmtUsd(position.dailyAccrualUsdNow)}/天）</span>

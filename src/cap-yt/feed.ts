@@ -469,7 +469,8 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
       const live = liveSnapshot();
       const lastPoint = ts.points[ts.points.length - 1];
       const liveCampaign = live.campaign;
-      const points = lastPoint && liveCampaign.asOf !== null
+      const liveAsOfMs = liveCampaign.asOf !== null ? Date.parse(liveCampaign.asOf) : Number.NaN;
+      const points = lastPoint && live.sources.cap.ok && Number.isFinite(liveAsOfMs) && liveAsOfMs >= lastPoint.at
         && (liveCampaign.ytTotal !== null || liveCampaign.cumulativeCapAllocated !== null)
         && live.generatedAt > lastPoint.at
         ? [...ts.points, {
@@ -501,7 +502,7 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
       lastViewerAt = now();
       const remaining = refreshCooldownMs - (now() - lastManualRefreshAt);
       if (lastManualRefreshAt > 0 && remaining > 0) {
-        return { refreshed: false, cooldownRemainingMs: remaining, snapshot: cachedSnapshot };
+        return { refreshed: false, cooldownRemainingMs: remaining, snapshot: liveSnapshot() };
       }
       const snapshot = await pollOnce(signal);
       lastManualRefreshAt = now();

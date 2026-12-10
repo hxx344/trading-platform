@@ -189,6 +189,8 @@ export interface CapYtSnapshotView {
     breakevenCapPriceUsd: number | null;
     dailyAccrualCapNow: number | null;
     dailyAccrualUsdNow: number | null;
+    /** 与 accruedCap 同口径的实时外推速率（仅已计入官方快照的 YT，到期后为 0），供页面逐秒走动。 */
+    liveAccrualCapPerDay: number;
   };
   hedge: {
     autoShortCap: number;
@@ -428,6 +430,7 @@ export function buildCapYtSnapshot(input: BuildCapYtSnapshotInput): CapYtSnapsho
   let totalEligibleYt = 0;
   let totalEffectiveYt = 0;
   let totalAccruedCap = 0;
+  let liveAccrualPerMs = 0;
   let costSum = 0;
   let hasAnyCost = false;
 
@@ -438,6 +441,9 @@ export function buildCapYtSnapshot(input: BuildCapYtSnapshotInput): CapYtSnapsho
     const accrued = accruedSnapshot !== null && eligible !== null && eligible > 0 && ytTotal !== null && ytTotal > 0
       ? accruedSnapshot + Math.min(1, eligible / ytTotal) * emissionPerMs * msSinceSnapshot(w.asOf)
       : accruedSnapshot;
+    if (accruedSnapshot !== null && eligible !== null && eligible > 0 && ytTotal !== null && ytTotal > 0 && now < maturityAt) {
+      liveAccrualPerMs += Math.min(1, eligible / ytTotal) * emissionPerMs;
+    }
     const pendingEligibility = onchain !== null && onchain > 1 && (eligible === null || onchain - eligible > 1);
     const effectiveYt = eligible !== null && eligible > 0 ? eligible : (onchain ?? 0);
     const costUsd = finiteNonNeg(w.costUsd);
@@ -702,6 +708,7 @@ export function buildCapYtSnapshot(input: BuildCapYtSnapshotInput): CapYtSnapsho
       breakevenCapPriceUsd: roundNum(breakevenCapPriceUsd, 5),
       dailyAccrualCapNow: roundNum(dailyAccrualCapNow, 2),
       dailyAccrualUsdNow: roundNum(dailyAccrualUsdNow, 2),
+      liveAccrualCapPerDay: roundNum(liveAccrualPerMs * 86_400_000, 4) ?? 0,
     },
     hedge: {
       autoShortCap: roundNum(autoShortCap, 4) ?? 0,

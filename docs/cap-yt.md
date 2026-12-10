@@ -64,6 +64,7 @@
 
 - **独立库 `cap-yt.sqlite`**：WAL 模式、`PRAGMA busy_timeout = 2000`，保存 `cap_yt_cost_basis`（按 `wallet_id`）、`cap_yt_manual_hedges` 与 `cap_yt_samples`（5 分钟桶本地历史）。打开失败时独立降级为只读内存模式，不阻断服务启动，写操作返回 `503`。
 - **双频轮询（L049 / L206）**：页面 120 秒内有查看时每 30 秒刷新，无人查看时每 5 分钟采样，下一拍等待严格扣除本轮耗时；全部网络请求使用 `anySignal`（`src/any-signal.mjs`）组合停机信号与单源超时；手动刷新（`POST /api/cap-yt/refresh`）单飞且带 10 秒冷却。
+- **读取时实时外推（v0.259.1）**：`GET /api/cap-yt` 距上次快照超过 1 秒即按当前时刻重建快照（不请求上游），已累计 `$CAP`、全网累计已发、剩余池与剩余天数不再冻结在上次采集时刻；`history` 在官方序列末尾补一个“当前”点（仅当 Cap 源正常且整点快照不早于序列末点）；页面按 `position.liveAccrualCapPerDay`（与 `accruedCap` 同口径，只算已计入快照的 YT，到期后为 0）逐秒外推已累计 `$CAP`，上限 120 秒。全网合格 YT 与参与地址数来自官方整点快照，只能每小时更新，页面已标注。
 - **局部降级**：以太坊 RPC、Cap API、Pendle API、`$CAP` 行情与资产持仓互不阻断；未导入资产账本或未添加 EVM 地址时仍可完整查看全网活动、Pendle 行情、资金费率与手动对冲，并引导前往「资产 → 交易所连接 → EVM 钱包」添加地址。
 
 ## 5. 接口与文件布局

@@ -537,6 +537,9 @@ test('createCapYtFeed：L089 并发写不被在途轮询覆盖、10 秒刷新冷
       assert.equal(rpcCalls, 3);
       assert.equal(later.generatedAt, clock);
       assert.ok(later.position.accruedCap! > atPoll.position.accruedCap!);
+      // 页面逐秒外推速率与后端 accruedCap 外推同口径，避免下次快照到达时回跳
+      const expectedDelta = atPoll.position.liveAccrualCapPerDay * 600_000 / 86_400_000;
+      assert.ok(Math.abs(later.position.accruedCap! - atPoll.position.accruedCap! - expectedDelta) < 0.01);
       assert.ok(later.campaign.cumulativeCapAllocated! > atPoll.campaign.cumulativeCapAllocated!);
       // 历史曲线末尾补当前点，累计已发与快照外推值一致
       const liveHist = await feed.history('7d');

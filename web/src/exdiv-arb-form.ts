@@ -67,10 +67,28 @@ export function formatCutoffUtc8(utcMs: number): string {
   return `${y}-${m}-${day} ${hh}:${mm} UTC+8`;
 }
 
+/** 单腿资金费方向：多头付正费率、收负费率；空头收正费率、付负费率（与 pricing.ts 一致）。 */
+export function formatFundingFlow(side: ExDivSide, fundingRate: number, intervalHours: number): string {
+  const bp = fundingRate * 10_000;
+  const sideLabel = side === 'short' ? '空单' : '多单';
+  if (!Number.isFinite(bp) || Math.abs(bp) < 0.05) return `${sideLabel}不收不付（费率 0.0 bp/${intervalHours}h）`;
+  const receive = side === 'short' ? bp > 0 : bp < 0;
+  return `${sideLabel}${receive ? '收' : '付'} ${Math.abs(bp).toFixed(1)} bp/${intervalHours}h（费率 ${bp > 0 ? '+' : ''}${bp.toFixed(1)}）`;
+}
+
+/** 持仓期资金费净额：正值为支出（付），负值为净收入（收）。 */
+export function formatFundingNet(costBp: number): string {
+  if (!Number.isFinite(costBp) || Math.abs(costBp) < 0.05) return '资金费 0';
+  return `资金费${costBp > 0 ? '付' : '收'} ${Math.abs(costBp).toFixed(1)}`;
+}
+
+export type ExDivSortMode = 'yield' | 'time';
+
 export function filterAndSortEvents(
   rows: readonly ExDivEventRowView[],
   pathFilter: 'ALL' | ExDivPath,
   onlyUpcoming: boolean,
+  sortMode: ExDivSortMode = 'yield',
 ): ExDivEventRowView[] {
   return rows
     .filter(r => (pathFilter === 'ALL' || r.event.path === pathFilter))
@@ -80,6 +98,13 @@ export function filterAndSortEvents(
       const aPast = a.pricing.msToCutoff < 0;
       const bPast = b.pricing.msToCutoff < 0;
       if (aPast !== bPast) return aPast ? 1 : -1;
+      if (sortMode === 'time') {
+        // 按离切价时间由近到远：未来的越早越前，已过的越近越前
+        const aDist = Math.abs(a.pricing.msToCutoff);
+        const bDist = Math.abs(b.pricing.msToCutoff);
+        if (aDist !== bDist) return aDist - bDist;
+        return b.pricing.netYieldLeg1Bp - a.pricing.netYieldLeg1Bp;
+      }
       if (b.pricing.netYieldLeg1Bp !== a.pricing.netYieldLeg1Bp) {
         return b.pricing.netYieldLeg1Bp - a.pricing.netYieldLeg1Bp;
       }

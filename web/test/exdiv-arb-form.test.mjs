@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   defaultEventDraft, filterAndSortEvents, formatBp, formatCountdown,
-  formatCutoffUtc8, settingsToDraft, validateAutoRuleDraft, validateEventDraft,
+  formatCutoffUtc8, formatFundingFlow, formatFundingNet, settingsToDraft, validateAutoRuleDraft, validateEventDraft,
   validateSettingsDraft,
 } from '../src/exdiv-arb-form.ts';
 import { parseRoute } from '../src/route-parse.ts';
@@ -120,4 +120,23 @@ test('机会榜格式化与排序将未来高净收益机会排在前面', () =>
     row('high', 'C', 420, 3_600_000),
   ], 'ALL', true);
   assert.deepEqual(sorted.map(r => r.event.id), ['high', 'low', 'past']);
+
+  const byTime = filterAndSortEvents([
+    row('past-far', 'A', 900, -5 * 3_600_000),
+    row('past-near', 'A', 1, -1000),
+    row('far', 'B', 800, 10 * 86_400_000),
+    row('near', 'C', 5, 3_600_000),
+  ], 'ALL', false, 'time');
+  assert.deepEqual(byTime.map(r => r.event.id), ['near', 'far', 'past-near', 'past-far']);
+});
+
+test('资金费按持仓方向标明收或付', () => {
+  assert.equal(formatFundingFlow('short', 0.00018, 8), '空单收 1.8 bp/8h（费率 +1.8）');
+  assert.equal(formatFundingFlow('short', -0.00018, 8), '空单付 1.8 bp/8h（费率 -1.8）');
+  assert.equal(formatFundingFlow('long', 0.00013, 8), '多单付 1.3 bp/8h（费率 +1.3）');
+  assert.equal(formatFundingFlow('long', -0.00001, 1), '多单收 0.1 bp/1h（费率 -0.1）');
+  assert.equal(formatFundingFlow('long', 0, 8), '多单不收不付（费率 0.0 bp/8h）');
+  assert.equal(formatFundingNet(23.6), '资金费付 23.6');
+  assert.equal(formatFundingNet(-6.6), '资金费收 6.6');
+  assert.equal(formatFundingNet(0), '资金费 0');
 });

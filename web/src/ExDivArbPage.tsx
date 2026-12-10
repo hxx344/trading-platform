@@ -16,7 +16,7 @@ import { submitDomainTrade } from './domain-trade-requests.ts';
 import { DomainTradeRecovery } from './DomainTradeRecovery.tsx';
 import {
   autoRuleToDraft, defaultEventDraft, EXDIV_TABS, filterAndSortEvents, formatBp, formatCountdown,
-  formatCutoffUtc8, formatUsd, PATH_LABELS, PATH_SHORT_LABELS, settingsToDraft,
+  formatCutoffUtc8, formatFundingFlow, formatFundingNet, formatUsd, type ExDivSortMode, PATH_LABELS, PATH_SHORT_LABELS, settingsToDraft,
   validateAutoRuleDraft, validateEventDraft, validateSettingsDraft, WARNING_LABELS,
   type AutoRuleDraft, type EventDraft, type ExDivTab, type SettingsDraft,
 } from './exdiv-arb-form.ts';
@@ -61,6 +61,7 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
   // Tab 1: Opportunities & Calendar state
   const [pathFilter, setPathFilter] = useState<'ALL' | ExDivPath>('ALL');
   const [onlyUpcoming, setOnlyUpcoming] = useState(true);
+  const [sortMode, setSortMode] = useState<ExDivSortMode>('yield');
   const [showEventForm, setShowEventForm] = useState(false);
   const [eventDraft, setEventDraft] = useState<EventDraft>(() => defaultEventDraft('B'));
 
@@ -91,8 +92,8 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
   const [hlPrivateKey, setHlPrivateKey] = useState('');
 
   const filteredEvents = useMemo(
-    () => (state ? filterAndSortEvents(state.events, pathFilter, onlyUpcoming) : []),
-    [state, pathFilter, onlyUpcoming],
+    () => (state ? filterAndSortEvents(state.events, pathFilter, onlyUpcoming, sortMode) : []),
+    [state, pathFilter, onlyUpcoming, sortMode],
   );
 
   // 离开设置页签时清理内存中的明文凭据输入（FP2-1）
@@ -736,6 +737,19 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
                   </button>
                 ))}
               </div>
+              <div className="exdiv-filter-group" role="group" aria-label="排序方式">
+                {([['yield', '按净收益'], ['time', '按时间临近']] as const).map(([mode, label]) => (
+                  <button
+                    key={mode}
+                    type="button"
+                    className={`exdiv-chip${sortMode === mode ? ' active' : ''}`}
+                    aria-pressed={sortMode === mode}
+                    onClick={() => setSortMode(mode)}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
               <label className="exdiv-check-inline">
                 <input type="checkbox" checked={onlyUpcoming} onChange={e => setOnlyUpcoming(e.target.checked)} />
                 仅看未来 / 近期
@@ -888,8 +902,8 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
                         <td className="exdiv-mono-cell">
                           {quote?.leg1 && quote?.leg2 ? (
                             <>
-                              <div>L1: {quote.leg1.mid.toFixed(4)}（费率 {(quote.leg1.fundingRate * 10000).toFixed(1)} bp/{quote.leg1.fundingIntervalHours}h）</div>
-                              <div>L2: {quote.leg2.mid.toFixed(4)}（费率 {(quote.leg2.fundingRate * 10000).toFixed(1)} bp/{quote.leg2.fundingIntervalHours}h）</div>
+                              <div>L1: {quote.leg1.mid.toFixed(4)} · {formatFundingFlow(event.leg1.openSide, quote.leg1.fundingRate, quote.leg1.fundingIntervalHours)}</div>
+                              <div>L2: {quote.leg2.mid.toFixed(4)} · {formatFundingFlow(event.leg2.openSide, quote.leg2.fundingRate, quote.leg2.fundingIntervalHours)}</div>
                             </>
                           ) : (
                             <span className="muted">{quote?.error ?? '等待刷新'}</span>
@@ -898,7 +912,7 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
                         <td className="exdiv-mono-cell">
                           <div>毛除息：{formatBp(pricing.grossDividendLeg1Bp)}</div>
                           <div className="muted">
-                            基差 {pricing.entryBasisBp.toFixed(1)} · 费 {pricing.feeCostLeg1Bp.toFixed(1)} · 滑 {pricing.slippageCostLeg1Bp.toFixed(1)} · 资 {pricing.fundingCostLeg1Bp.toFixed(1)} bp
+                            基差 {pricing.entryBasisBp.toFixed(1)} · 费 {pricing.feeCostLeg1Bp.toFixed(1)} · 滑 {pricing.slippageCostLeg1Bp.toFixed(1)} · {formatFundingNet(pricing.fundingCostLeg1Bp)} bp
                           </div>
                         </td>
                         <td className="exdiv-mono-cell">

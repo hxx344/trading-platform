@@ -2903,7 +2903,7 @@ export class WickEngine {
 
       const remainingLiveOrders = this.store.listActiveOrders('live').length;
       const unsettledLiveHedges = this.store.listUnsettledHedges().filter(h => h.mode === 'live').length;
-      const unaccountedLiveOrders = this.store.listUnaccountedOrders().length;
+      const unaccountedLiveOrders = this.store.listUnaccountedOrders().filter(o => o.mode === 'live').length;
       let activeQuoterOrders = 0;
       for (const rt of this.venueRuntimes.values()) activeQuoterOrders += rt.quoter.activeOrderCount();
       if (activeQuoterOrders > 0 || remainingLiveOrders > 0 || unsettledLiveHedges > 0 || unaccountedLiveOrders > 0) {

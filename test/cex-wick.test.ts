@@ -329,6 +329,7 @@ test('WickEngine runs dual-venue shadow mode with Day-1 fidelity, concurrent hed
     // Stop cleanly
     await engine.stop({ requestId: 'req-stop-1', expectedSessionId: engine.stateView().sessionId }, 'sess-1');
     assert.equal(engine.stateView().status, 'stopped');
+    assert.equal(engine.store.listActivePositions('shadow').length, 0);
   } finally {
     await engine.drain();
     cleanDir(dir);
@@ -654,6 +655,98 @@ test('recoverUnsettledHedges never reopens dismissed closed position, and live s
     const s = engine.stateView();
     const ok = await engine.stop({ requestId: 'live-stop-blocked', expectedSessionId: s.sessionId }, 's1').catch(() => null);
     assert.equal(ok, null);
+  } finally {
+    await engine.drain();
+    cleanDir(dir);
+  }
+});
+
+test('Live engine.stop() keeps paused/live instead of stopped when an unknown live hedge remains', async () => {
+  const dir = tempDir();
+  const clock = 1_700_250_000_000;
+  const gate = makeFakeVenueRig('gate', () => clock);
+  const bitget = makeFakeVenueRig('bitget', () => clock);
+  const sim = createSimulatedVenues(() => clock);
+  const scanner = new UniverseScanner({ venues: {}, l205Check: async () => ({ blockedFor: () => null, blockedSymbols: [] }) });
+  scanner.scan = async () => makeDualUniverse(clock);
+
+  const engine = new WickEngine({
+    dataDir: dir,
+    gateAccountId: 'gate-uid-1',
+    bitgetAccountId: 'bg-uid-1',
+    binanceSource: 'oil',
+    binanceBinding: OIL_BINDING,
+    adapters: { gate: gate.adapter, bitget: bitget.adapter },
+    binance: sim.binance,
+    scanner,
+    venueStreamWarmupMs: 0,
+    now: () => clock,
+  });
+
+  try {
+    await engine.initialize(new AbortController().signal);
+    const s0 = engine.stateView();
+    await engine.start({ requestId: 'live-start-1', mode: 'live', confirmLive: true, expectedSessionId: s0.sessionId }, 'sess-live');
+    assert.equal(engine.stateView().status, 'running');
+
+    engine.store.upsertPosition({
+      id: 'pos-placeholder-1',
+      venue: 'gate',
+      mode: 'live',
+      symbol: 'WIFUSDT',
+      direction: 'long_catch',
+      status: 'closed',
+      catchQty: '25',
+      catchAvgPrice: '2.0',
+      catchClosedQty: '25',
+      catchCloseAvgPrice: '2.01',
+      binanceQty: '25',
+      binanceAvgPrice: '2.0',
+      binanceClosedQty: '25',
+      binanceCloseAvgPrice: '2.01',
+      residualQty: '0',
+      catchMakerFeeRate: '0.0002',
+      catchTakerFeeRate: '0.0005',
+      binanceTakerFeeRate: '0.0004',
+      entrySpreadBps: 0,
+      exitSpreadBps: 0,
+      realizedPnlUsd: '0',
+      feesUsd: '0.04',
+      netPnlUsd: '-0.04',
+      openedAt: clock - 5_000,
+      hedgedAt: clock - 4_000,
+      unwindingAt: clock - 2_000,
+      closedAt: clock - 1_000,
+      attentionReason: null,
+      updatedAt: clock - 1_000,
+    });
+    engine.store.insertHedge({
+      clientOrderId: 'cwh-live-stop-block-1',
+      positionId: 'pos-placeholder-1',
+      venue: 'gate',
+      mode: 'live',
+      role: 'hedge',
+      attempt: 1,
+      symbol: 'WIFUSDT',
+      side: 'sell',
+      orderType: 'LIMIT_IOC',
+      limitPrice: '1.99',
+      qty: '25',
+      filledQty: '0',
+      avgPrice: null,
+      feeUsd: null,
+      status: 'unknown',
+      remoteId: null,
+      sentAt: clock,
+      ackAt: null,
+      fillTriggerAt: clock,
+      error: 'timeout',
+    });
+
+    const stopped = await engine.stop({ requestId: 'live-stop-1', expectedSessionId: engine.stateView().sessionId }, 'sess-live');
+    assert.equal(stopped.status, 'paused');
+    assert.equal(stopped.mode, 'live');
+    assert.match(stopped.pauseReason ?? '', /未结对冲/);
   } finally {
     await engine.drain();
     cleanDir(dir);

@@ -596,11 +596,11 @@ export function openCexWick(
     const diskPresent = managed ? false : hasRawCredentialsFile(dir);
     if (!managed) storedFileOnDisk = diskPresent;
     const platBg = source.platformBitgetCredentials?.();
-    const revokedOnDisk = !managed && activeIdentity !== null && !isCredentialsIntact();
+    const revokedOnDisk = activeIdentity !== null && !isCredentialsIntact();
     const effectiveError = error ?? (revokedOnDisk
-      ? (activeIdentity?.bitget?.source === 'platform' && !platBg
-          ? '平台 Bitget 账户已移除或已变更，请在「CEX 接针」页重新确认配置'
-          : '磁盘上的 cex-wick-credentials.json 已被删除、改写或权限异常，请重新录入或移除账户')
+      ? (activeIdentity?.bitget?.source === 'platform' && (!platBg || platBg.userId !== activeIdentity.bitget.accountId)
+          ? '平台 Bitget 账户已移除或已变更，请在「CEX 接针」页或账户接入重新确认配置'
+          : '磁盘上的 cex-wick-credentials.json 或复用凭据已被删除、改写或权限异常，请重新录入或移除账户')
       : null);
     return {
       stage,

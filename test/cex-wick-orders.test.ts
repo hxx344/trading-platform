@@ -701,8 +701,72 @@ test('positionOrdersView opens attention/hedged positions; dismissAttention atom
     assert.equal(store.listUnaccountedOrders().length, 0);
     assert.equal(store.listActiveOrders('live').length, 0);
 
-    // ContractError guard when inFlight (verified via type import)
-    assert.equal(typeof ContractError, 'function');
+    // Runtime 409 unwind_busy guard while position unwind is inFlight
+    let releaseSlowUnwind!: () => void;
+    const slowBarrier = new Promise<void>(resolve => { releaseSlowUnwind = resolve; });
+    let enteredSlow = false;
+    let resolveEntered!: () => void;
+    const waitEntered = new Promise<void>(resolve => { resolveEntered = resolve; });
+    const slowUnwinder = new WickUnwinder({
+      adapters: {
+        gate: {
+          ...makeQuoterStubAdapter('gate'),
+          placeLimit: async (req, opts) => {
+            opts.beforeSend();
+            enteredSlow = true;
+            resolveEntered();
+            await slowBarrier;
+            return {
+              venue: 'gate', clientOrderId: req.clientOrderId, orderId: 'ex-slow-1', symbol: req.symbol, side: req.side,
+              positionSide: 'BOTH', price: req.price, quantity: req.quantity, averagePrice: req.price,
+              filledQuantity: req.quantity, feeUsd: '0.01', status: 'filled', updateTime: clock,
+            };
+          },
+        },
+      },
+      binance: sim.binance,
+      hedger,
+      feed,
+      store,
+      getUniverseEntry: () => entry,
+      onHaltRequired: () => undefined,
+      onAlert: () => {},
+      now: () => clock,
+      sleep: async () => undefined,
+    });
+    store.upsertPosition({
+      id: 'pos-inflight-1', venue: 'gate', mode: 'live', symbol: 'WIFUSDT', direction: 'long_catch', status: 'hedged',
+      catchQty: '20', catchAvgPrice: '2.000', catchClosedQty: '0', catchCloseAvgPrice: null,
+      binanceQty: '20', binanceAvgPrice: '2.000', binanceClosedQty: '0', binanceCloseAvgPrice: null, residualQty: '0',
+      catchMakerFeeRate: '0.0002', catchTakerFeeRate: '0.0005', binanceTakerFeeRate: '0.0004',
+      entrySpreadBps: 0, exitSpreadBps: null, realizedPnlUsd: null, feesUsd: null, netPnlUsd: null,
+      openedAt: clock, hedgedAt: clock, unwindingAt: null, closedAt: null, attentionReason: null, updatedAt: clock,
+    });
+    feed.ingestPayload({ stream: 'wifusdt@bookTicker', data: { u: 2, s: 'WIFUSDT', b: '2.050', B: '100', a: '2.052', A: '100', T: clock } });
+    const slowAc = new AbortController();
+    const unwindPromise = slowUnwinder.forceUnwind('pos-inflight-1', { ...DEFAULT_WICK_CONFIG, unwindMode: 'bilateral_ioc' }, slowAc.signal);
+    await waitEntered;
+    assert.equal(enteredSlow, true);
+    assert.throws(
+      () => slowUnwinder.dismissAttention('pos-inflight-1', '并发归档'),
+      err => err instanceof ContractError && err.status === 409 && err.code === 'unwind_busy',
+    );
+    slowAc.abort();
+    releaseSlowUnwind();
+    await unwindPromise.catch(() => undefined);
+
+    // closeShadowPositionsOnStop closes open shadow positions & orders
+    store.upsertPosition({
+      id: 'pos-shadow-open-1', venue: 'gate', mode: 'shadow', symbol: 'WIFUSDT', direction: 'long_catch', status: 'hedged',
+      catchQty: '10', catchAvgPrice: '2.000', catchClosedQty: '0', catchCloseAvgPrice: null,
+      binanceQty: '10', binanceAvgPrice: '2.000', binanceClosedQty: '0', binanceCloseAvgPrice: null, residualQty: '0',
+      catchMakerFeeRate: '0.0002', catchTakerFeeRate: '0.0005', binanceTakerFeeRate: '0.0004',
+      entrySpreadBps: 0, exitSpreadBps: null, realizedPnlUsd: null, feesUsd: null, netPnlUsd: null,
+      openedAt: clock, hedgedAt: clock, unwindingAt: null, closedAt: null, attentionReason: null, updatedAt: clock,
+    });
+    assert.equal(unwinder.closeShadowPositionsOnStop(), 1);
+    assert.equal(store.getPosition('pos-shadow-open-1')!.status, 'closed');
+    assert.equal(store.listActivePositions('shadow').length, 0);
 
     store.upsertPosition({
       id: 'pos-closed-fee-1', venue: 'gate', mode: 'live', symbol: 'WIFUSDT', direction: 'long_catch', status: 'closed',

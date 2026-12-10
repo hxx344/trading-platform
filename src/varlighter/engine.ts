@@ -6077,6 +6077,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
         if (arbConfig.enabled && arbConfig.guardianEnabled) nextGuardian = Math.min(nextGuardian, now());
       }
       stagedLive?.apply();
+      if (fresh.arbChanged || stagedLive) liveTrader?.syncBrakes?.();
       clearArbCaches();
       updateDepth();
       syncPrivateStreams();

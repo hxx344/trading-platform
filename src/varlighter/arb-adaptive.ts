@@ -864,14 +864,14 @@ export function computeAdaptiveParams(input: AdaptiveInput): AdaptiveSnapshot {
   const l2BandRichBps = l2Band ? round1(manualUpper ?? Math.max(0.5, entryBpsRich - feeOneWay)) : undefined;
   const l2BandCheapBps = l2Band ? round1(manualLower ?? Math.max(0.5, entryBpsCheap - feeOneWay)) : undefined;
   const l2UnwindBandRichBps = l2Band && l2BandRichBps !== undefined
-    ? (manualUpper !== null || penaltyLiftRich <= 0
+    ? (manualUpper !== null
       ? l2BandRichBps
-      : Math.min(l2BandRichBps, round1(Math.max(0.5, Math.max(unpenEntryBpsRich - feeOneWay, l2BandRichBps - penaltyLiftRich)))))
+      : Math.min(l2BandRichBps, round1(Math.max(0.5, unpenEntryBpsRich - feeOneWay))))
     : undefined;
   const l2UnwindBandCheapBps = l2Band && l2BandCheapBps !== undefined
-    ? (manualLower !== null || penaltyLiftCheap <= 0
+    ? (manualLower !== null
       ? l2BandCheapBps
-      : Math.min(l2BandCheapBps, round1(Math.max(0.5, Math.max(unpenEntryBpsCheap - feeOneWay, l2BandCheapBps - penaltyLiftCheap)))))
+      : Math.min(l2BandCheapBps, round1(Math.max(0.5, unpenEntryBpsCheap - feeOneWay))))
     : undefined;
 
   const baseEntry = Math.min(entryBpsRich, entryBpsCheap);

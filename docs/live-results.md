@@ -332,7 +332,7 @@ ASTER 配对已在 v0.244.0 整体下线（[pair-removal.md](pair-removal.md)）
 - **同钱包 `placeBatch` 并发 IOC 与单片减仓保护**：在页面 `#/varlighter/arb` 一键同步宽哥并发参数（`openMode: 'parallel_ioc'`、`10–25 bps`、`minEntryBps: 5.5`）后，用极小单量核实 `keys.xyz` 与 `keys.entropy` 显式填同一签名钱包时的开仓、`l2NetExec` 及单片 `rolling_unwind` 均走单次 `placeBatch`，以及单片减仓遇盘口回撤或零成交时无损退回 `open`（不触发 50–300 bps 强平）的真实账单净损益。
 - **72h / 12h 半衰期连续中轴跨美股开收盘稳定性**：连续观察 `xyz:NVDA|entropy:NVDA` 等标的跨美股盘前、正盘开盘（09:30 NY）与收盘边界时的 `valueForL2` 中轴平滑度，以及出现历史亏损触发正值 `telemetryAdjBps` 后存量仓位按未惩罚纯减仓轨正常平清、不误反手新开的表现。
 
-### v0.254.2 新增待实测（`xyz↔entropy` 高飞行延迟与美股开盘高波防御，[dexspread.md](dexspread.md) 第 79 节）
+### v0.255.1 新增待实测（`xyz↔entropy` 高飞行延迟与美股开盘高波防御，[dexspread.md](dexspread.md) 第 79 节）
 
 - **分层抬轨分化效果**：在 `xyz:NVDA|entropy:NVDA`（低滑点厚盘）与 `xyz:SNDK|entropy:SNDK`（高滑点/连亏）同场实盘中核对 `NVDA` 继续维持 `l2Band ~4 bps` 灵敏开仓，而连亏或超额飞行滑点（`ewmaSlippageBps > 2.8`）标的即时抬高开仓/翻仓轨、同时 `l2UnwindBand*` 保持未惩罚基线正常减仓不锁死。
 - **`4–10 bps` 收敛与倒挂成交拦截**：确认升级启动后 `L2_PARALLEL_IOC_SLIP_MIGRATED_KEY` 将原 `10–25 bps` 预设平滑迁为 `4–10 bps`，在 `httpMs = 700–1050 ms` 下开仓倒挂单笔亏损显著下降且低 `fillRate` 不再盲目放大滑点追价。

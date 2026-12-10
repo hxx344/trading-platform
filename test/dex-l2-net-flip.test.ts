@@ -216,7 +216,7 @@ function setupNetEngineHarness(opts: {
     l2LowerBps: 3,
     l2HedgeMode: opts.l2HedgeMode ?? 'wide_ioc',
     l2PreSendGuard: opts.l2PreSendGuard ?? true,
-    l2ShortVolMult: opts.l2ShortVolMult ?? 0,
+    l2ShortVolMult: opts.l2ShortVolMult ?? 3,
     guardianEnabled: opts.marginUsedPct !== undefined,
     guardianTriggerPct: 75,
     guardianRecoverPct: 65,
@@ -407,6 +407,7 @@ test('需求2：解除 maxClipsPerPair 与 maxOpen 连续加仓 + 跨片减仓�
     openMode: 'parallel_ioc',
     maxOpen: 1,
     maxClipsPerPair: 1,
+    l2ShortVolMult: 0,
     clipUsd: 45, // 每笔 0.4 NVDA ($40.04 < $45)
     maxPairNotionalUsd: 100,
     tslaPair: true,
@@ -489,6 +490,7 @@ test('需求2 顺序链路 & 异常：未跨零强制 hedgeReduceOnly=true、同
     profile: 'l2_band',
     openMode: 'sequential',
     l2HedgeMode: 'wide_ioc',
+    l2ShortVolMult: 0,
     clipUsd: 60,
     maxPairNotionalUsd: 200,
   });
@@ -522,7 +524,7 @@ test('需求2 顺序链路 & 异常：未跨零强制 hedgeReduceOnly=true、同
   assert.equal(hSeq.engine.live()!.active()[0]!.direction, 'a_rich', '未跨零零反向新仓建立');
 
   // 2) 经典跨零同号裂口不对称修复：old=1.0, flip=1.5, F_xyz=1.2, F_io=0.7 (netXyz=+0.2, netIo=+0.3) 且对冲窗追单未成/关闭 -> 双腿均发 reduceOnly=true 归零！
-  const hAsym = setupNetEngineHarness({ profile: 'l2_band', openMode: 'parallel_ioc', clipUsd: 60, maxPairNotionalUsd: 200 });
+  const hAsym = setupNetEngineHarness({ profile: 'l2_band', openMode: 'parallel_ioc', clipUsd: 60, maxPairNotionalUsd: 200, l2ShortVolMult: 0 });
   t.after(() => hAsym.close());
   await hAsym.start();
   // 模拟 hedgeWaitSec=0（如已超对冲窗口直接进入 settle 净仓修复）
@@ -585,7 +587,7 @@ test('需求2 顺序链路 & 异常：未跨零强制 hedgeReduceOnly=true、同
   assert.equal(hAsym.engine.views.live().marks?.[overNew.id]?.dualRail, true, 'P_new 恢复 dualRail=true 标记');
 
   // 4) MarginGuardian 触发或余额不足拦截翻仓新仓时，自动无感降级为 reduceOnly=true 纯平旧仓！
-  const hGuard = setupNetEngineHarness({ profile: 'l2_band', clipUsd: 60, maxPairNotionalUsd: 200, marginUsedPct: 10 });
+  const hGuard = setupNetEngineHarness({ profile: 'l2_band', clipUsd: 60, maxPairNotionalUsd: 200, marginUsedPct: 10, l2ShortVolMult: 0 });
   t.after(() => hGuard.close());
   await hGuard.start();
   hGuard.clock += 5_000;
@@ -610,7 +612,7 @@ test('需求2 顺序链路 & 异常：未跨零强制 hedgeReduceOnly=true、同
   assert.equal(hGuard.engine.live()!.active().length, 0);
 
   // 5) L039 崩溃恢复：placeBatch 返回 unknown 后重启，recoverFromAccount(actual - expected) 精确还原并晋升 P_new
-  const hCrash = setupNetEngineHarness({ profile: 'l2_band', clipUsd: 60, maxPairNotionalUsd: 200 });
+  const hCrash = setupNetEngineHarness({ profile: 'l2_band', clipUsd: 60, maxPairNotionalUsd: 200, l2ShortVolMult: 0 });
   t.after(() => hCrash.close());
   await hCrash.start();
   hCrash.clock += 5_000;
@@ -651,7 +653,7 @@ test('需求2 顺序链路 & 异常：未跨零强制 hedgeReduceOnly=true、同
   assert.ok(Math.abs(hCrash.engine.live()!.active()[0]!.a.qty - 0.5) < 1e-6, '重启通过 recoverFromAccount 精确还原 P_new=0.5');
 
   // 6) L095/L212：placeBatch 中 slotA 已确认成交落盘、slotB 仍为 unknown pendingB 崩溃重启
-  const hCrash2 = setupNetEngineHarness({ profile: 'l2_band', clipUsd: 60, maxPairNotionalUsd: 200 });
+  const hCrash2 = setupNetEngineHarness({ profile: 'l2_band', clipUsd: 60, maxPairNotionalUsd: 200, l2ShortVolMult: 0 });
   t.after(() => hCrash2.close());
   await hCrash2.start();
   hCrash2.clock += 5_000;
@@ -1248,7 +1250,7 @@ test('P0-2/P1-2/P1-3/P2-1/P2-2/P2-3/P3-2：降级三路、非对称精度余量�
   assert.equal(traderA2.active().length, 0);
 
   // B) P1-2 hedgeQuietMs / autoSizeByBalance 部分可用余额降级 + P2-2 多片防尾单粉尘 + P2-3 gateOf
-  const hDown = setupNetEngineHarness({ profile: 'l2_band', clipUsd: 50, maxPairNotionalUsd: 100 });
+  const hDown = setupNetEngineHarness({ profile: 'l2_band', clipUsd: 50, maxPairNotionalUsd: 100, l2ShortVolMult: 0 });
   t.after(() => hDown.close());
   await hDown.start();
   hDown.clock += 5_000;
@@ -1279,7 +1281,7 @@ test('P0-2/P1-2/P1-3/P2-1/P2-2/P2-3/P3-2：降级三路、非对称精度余量�
   assert.equal(marginDownOrders[0]!.qty, 0.98);
   assert.equal(hDown.engine.live()!.active().length, 0);
 
-  const hQuiet = setupNetEngineHarness({ profile: 'l2_band', clipUsd: 60, maxPairNotionalUsd: 200 });
+  const hQuiet = setupNetEngineHarness({ profile: 'l2_band', clipUsd: 60, maxPairNotionalUsd: 200, l2ShortVolMult: 0 });
   t.after(() => hQuiet.close());
   await hQuiet.start();
   hQuiet.clock += 5_000;

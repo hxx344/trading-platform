@@ -372,9 +372,12 @@ test('adaptive arb L089 dirty draft guard and candidate helpers', () => {
   const persistedCustom = persistableArbConfig(readArbConfig({ ...DEFAULT_ARB_CONFIG, profile: 'l2_band', l2ShortVolMult: 5 }));
   assert.equal(persistedCustom.l2ShortVolMult, 5);
   const alignedWithDrift = inspectKuangeAlignment(
-    { ...alignedCfg, l2ShortVolMult: 6 },
+    { ...alignedCfg, l2InvFloorFrac: 0.4, l2InvScaleBps: 15, l2ShortVolMult: 6 },
     { livePerTradeUsd: 1000, liveMaxOpen: 8, liveSlippageBps: 50, liveOpenLegASlippageBps: 2, liveExec: { ...KUANGE_LIVE_EXEC_PRESET } },
     'conservative',
   );
   assert.ok(alignedWithDrift.diffs.some(d => d.label === '5 秒波幅倍数' && d.target === '3×'));
+  assert.equal(new Set(alignedWithDrift.diffs.map(d => d.label)).size, alignedWithDrift.diffs.length, '对齐差异标签不得重复');
+  assert.equal(alignedWithDrift.diffs.filter(d => d.label.includes('库存加价起点')).length, 1);
+  assert.equal(alignedWithDrift.diffs.filter(d => d.label.includes('加价')).length, 2);
 });

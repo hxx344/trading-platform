@@ -391,8 +391,6 @@ export function inspectKuangeAlignment(
   if (Math.abs(invFloor - 0.25) > 1e-6) diffs.push({ scope: 'arb', label: 'L2 库存加价起点', current: String(invFloor), target: '0.25' });
   if (Math.abs(invScale - 10) > 1e-6) diffs.push({ scope: 'arb', label: 'L2 满仓加价', current: `${invScale} bps`, target: '10 bps' });
   if (Math.abs(shortVolMult - 3) > 1e-6) diffs.push({ scope: 'arb', label: '5 秒波幅倍数', current: `${shortVolMult}×`, target: '3×' });
-  if (invFloor !== 0.25) diffs.push({ scope: 'arb', label: '库存加价起点', current: String(invFloor), target: '0.25' });
-  if (invScale !== 10) diffs.push({ scope: 'arb', label: '满仓惩罚加价', current: `${invScale} bps`, target: '10 bps' });
   if (upper !== null || lower !== null) diffs.push({ scope: 'arb', label: '上下轨偏离', current: fmtBandPair(upper, lower), target: '自动统计' });
   if (config.minEntryBps !== KUANGE_ARB_BAND_BOUNDS.minEntryBps || config.maxEntryBps !== KUANGE_ARB_BAND_BOUNDS.maxEntryBps) {
     diffs.push({

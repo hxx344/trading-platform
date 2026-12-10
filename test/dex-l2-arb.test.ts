@@ -541,7 +541,7 @@ function setupL2EngineHarness(t: test.TestContext, opts: L2HarnessOptions = {}) 
     l2UpperBps: 3,
     l2LowerBps: 3,
     l2HedgeMode: 'wide_ioc',
-    l2ShortVolMult: opts.l2ShortVolMult ?? 0,
+    l2ShortVolMult: opts.l2ShortVolMult ?? 3,
     refreshSec: 60,
   }, clock);
 
@@ -1696,7 +1696,7 @@ test('第 77 节支柱 1：HyperliquidHub 单连接复用 io/xyz、postId 隔离
 });
 
 test('第 77 节支柱 2：显式重复 keys.xyz 仍归一 placeBatch、发包前 src 延迟硬拦截（紧急平仓豁免）与单切片 rolling_unwind 保护回退', async t => {
-  const h = setupL2EngineHarness(t, { openMode: 'parallel_ioc', clipCooldownSec: 5 });
+  const h = setupL2EngineHarness(t, { openMode: 'parallel_ioc', clipCooldownSec: 5, l2ShortVolMult: 0 });
   t.after(() => h.close());
   // 显式写入与 entropy 同一钱包/Agent 的 keys.xyz，验证 startCommittedOrders 按有效签名身份归一为单次 placeBatch
   h.keys.set('xyz', { address: MAIN_ADDR, privateKey: AGENT_PK });
@@ -2471,6 +2471,39 @@ test('xyz↔entropy 美股高波与高延迟根治：遥测叠在 entryFloor 之
   assert.equal(manualLoss.breakdown?.telemetryAdjBps, 0);
   assert.equal(manualLoss.breakdown?.l2FlipBlocked, true, '手动固定上下轨在负收益期同样禁跨零翻仓');
 
+  // 1c) 惩罚消退平滑期：telemetryAdj 回落后 l2Band 慢步降温，但 l2UnwindBand 保持平稳基线绝不反向跳升锁高纯减仓（[P1] 回归）
+  const recoveredSnap = computeAdaptiveParams({
+    config: cfg410, pair, regime: 'rth', stats: calmStats, allStats: calmStats, minSamples: 120,
+    fees: { aFeeBps: 0.85, bFeeBps: 0.85 }, globalCosts: { slippageBps: 2, minNetBps: 3 },
+    liveLimitsSlippageBps: 50, livePerTradeUsd: 300, funding: { aHourly: 0, bHourly: 0 },
+    latestSample: sampleAt(T0, 180, 180),
+    telemetry: { ...EMPTY_ARB_TELEMETRY, trades: 24, sentCount: 24, filledCount: 24, fillRate: 1, singleLegRate: 0, ewmaNetBps: 1.5, ewmaSlippageBps: 2.8 },
+    previous: sndkSnap, now: T0 + 600_000,
+  });
+  assert.equal(recoveredSnap.breakdown?.l2BandRichBps, 15.6, '惩罚消除后开仓轨按 2.5 bps/tick 慢速冷却至 15.6');
+  assert.equal(recoveredSnap.breakdown?.l2UnwindBandRichBps, 3.8, '纯减仓轨保持未惩罚基线 3.8 bps 不得反向跳升至 15.6');
+
+  // 1d) 仅由超额滑点 slipPenalty >= 2.0 单独触发 l2FlipBlocked 边界（3.9 bps 触发 vs 3.7 bps 不触发）
+  const slipOnlyBlocked = computeAdaptiveParams({
+    config: cfg410, pair, regime: 'rth', stats: calmStats, allStats: calmStats, minSamples: 120,
+    fees: { aFeeBps: 0.85, bFeeBps: 0.85 }, globalCosts: { slippageBps: 2, minNetBps: 3 },
+    liveLimitsSlippageBps: 50, livePerTradeUsd: 300, funding: { aHourly: 0, bHourly: 0 },
+    latestSample: sampleAt(T0, 180, 180),
+    telemetry: { ...EMPTY_ARB_TELEMETRY, trades: 10, sentCount: 10, filledCount: 10, fillRate: 1, singleLegRate: 0, ewmaNetBps: 1.5, ewmaSlippageBps: 3.9 },
+    previous: null, now: T0,
+  });
+  const slipBelowBlocked = computeAdaptiveParams({
+    config: cfg410, pair, regime: 'rth', stats: calmStats, allStats: calmStats, minSamples: 120,
+    fees: { aFeeBps: 0.85, bFeeBps: 0.85 }, globalCosts: { slippageBps: 2, minNetBps: 3 },
+    liveLimitsSlippageBps: 50, livePerTradeUsd: 300, funding: { aHourly: 0, bHourly: 0 },
+    latestSample: sampleAt(T0, 180, 180),
+    telemetry: { ...EMPTY_ARB_TELEMETRY, trades: 10, sentCount: 10, filledCount: 10, fillRate: 1, singleLegRate: 0, ewmaNetBps: 1.5, ewmaSlippageBps: 3.7 },
+    previous: null, now: T0,
+  });
+  assert.equal(slipOnlyBlocked.breakdown?.slipPenaltyBps, 2.2);
+  assert.equal(slipOnlyBlocked.breakdown?.l2FlipBlocked, true, '正收益下超额滑点惩罚 >= 2.0 仍应单独触发禁翻仓');
+  assert.equal(slipBelowBlocked.breakdown?.l2FlipBlocked, undefined, '超额滑点惩罚 1.8 < 2.0 不误禁翻仓');
+
   // 2) 启动一次性迁移：仅当精确匹配旧预设 (l2_band, parallel_ioc, 10, 25) 时迁为 (4, 10)，自定义参数不动
   {
     const dirMig = makeTempDir('dex-l2-slip-mig-');
@@ -2487,6 +2520,15 @@ test('xyz↔entropy 美股高波与高延迟根治：遥测叠在 entryFloor 之
     assert.equal(migrated.maxIocSlippageBps, 10);
     assert.equal(stMig.state<{ applied: boolean }>(L2_PARALLEL_IOC_SLIP_MIGRATED_KEY)?.applied, true);
     eng1.close();
+
+    // 已迁移后若用户再次手动设回 (10, 25)，二次启动保持用户设置不重复覆盖
+    const stReopen = openVarLighterStore(dbMig);
+    stReopen.setState(ARB_CONFIG_KEY, { ...DEFAULT_ARB_CONFIG, profile: 'l2_band', inventoryMode: 'rolling', openMode: 'parallel_ioc', minIocSlippageBps: 10, maxIocSlippageBps: 25 }, T0 + 1_000);
+    stReopen.close();
+    const engReopen = createVarLighterEngine({ store: openVarLighterStore(dbMig), now: () => T0 + 2_000 });
+    assert.equal(engReopen.views.arb().config.minIocSlippageBps, 10);
+    assert.equal(engReopen.views.arb().config.maxIocSlippageBps, 25);
+    engReopen.close();
 
     const dbCust = path.join(dirMig, 'cust.sqlite');
     const stCust = openVarLighterStore(dbCust);
@@ -2658,5 +2700,56 @@ test('xyz↔entropy 美股高波与高延迟根治：遥测叠在 entryFloor 之
     const trace = res.trades.map(tr => `${tr.direction}:${tr.reason}@${Math.round((tr.openedAt - start) / 60_000)}->${Math.round((tr.closedAt - start) / 60_000)}`).join(',');
     assert.ok(res.trades.length >= 6 && res.trades.at(-1)?.direction === 'a_rich' && res.trades.at(-1)?.reason === 'rolling_unwind', `第 6 笔应以 rolling_unwind 收口：${trace}`);
     assert.ok(!res.trades.some(tr => tr.direction === 'a_cheap' && tr.openedAt >= start + 162 * 60_000), `惩罚态即便反向偏离越过开仓轨也不得跨零反手开 a_cheap：${trace}`);
+  }
+
+  // 5) 零亏损平静遥测（l2FlipBlocked=false）下：仅因 5s 短窗波幅触发，将 cross_zero_flip 精准降级为 cross_unwind(reduceOnly=true)，
+  //    并验证 setPairMode('adaptive' -> 'normal') 调用 syncBrakes 即时清净 quoteHistory
+  {
+    const h2 = setupL2EngineHarness(t, { openMode: 'parallel_ioc', maxOrderUsd: 300, maxPairNotionalUsd: 2000 });
+    t.after(() => h2.close());
+    await h2.engine.refreshCatalog(new AbortController().signal, 'xyz');
+    await h2.engine.refreshCatalog(new AbortController().signal, 'entropy');
+    h2.engine.startStreams();
+    await new Promise(resolve => setImmediate(resolve));
+    await h2.engine.refreshAccounts(() => new AbortController().signal);
+    assert.equal(h2.engine.views.arb().candidates.find(c => c.key === pair.key)?.adaptive?.breakdown?.l2FlipBlocked, undefined);
+
+    // 5a) 开出 1 笔 a_rich（仅 1 点冷启动平稳开仓）
+    h2.clock += 2_000;
+    h2.pushL2([[180.18, 2.0]], [[180.22, 2.0]], [[179.98, 2.0]], [[180.02, 2.0]]);
+    await h2.engine.live()!.idle();
+    assert.equal(h2.engine.live()!.active().length, 1);
+    const beforeShortFlip = h2.orderLog.length;
+
+    // 5b) 1s 内单腿暴跌 -21 bps（触发 5s 短窗门槛），对侧深度充足本会走 cross_zero_flip，应仅降级为 1.0 手 reduceOnly 纯平
+    h2.clock += 1_000;
+    h2.pushL2([[179.80, 8.0]], [[179.84, 8.0]], [[180.14, 8.0]], [[180.18, 8.0]]);
+    await h2.engine.live()!.idle();
+    assert.equal(h2.engine.live()!.active().length, 0, '仅 5s 波幅超限时翻仓须降级为 pure cross_unwind 清仓');
+    const downFlipOrders = h2.orderLog.slice(beforeShortFlip);
+    assert.equal(downFlipOrders.length, 2);
+    assert.ok(downFlipOrders.every(o => o.reduceOnly && o.qty === 1.0), '降级单须全为 1.0 且 reduceOnly=true');
+
+    // 5c) setPairMode 切出 adaptive 再切回（全局波动开关关）：切换清理 quoteHistory，不被旧波幅残留误拦
+    h2.engine.views.liveSettings({ exec: { ...h2.engine.live()!.exec(), volatilityPauseBps: 0, momentumBlockBps: 0 } });
+    h2.clock += 185_000;
+    await h2.engine.refreshAccounts(() => new AbortController().signal);
+    h2.pushBboOnly(179.99, 180.01, 179.99, 180.01);
+    h2.clock += 1_000;
+    const beforeSpikedOpen = h2.orderLog.length;
+    h2.pushL2([[180.32, 5.0]], [[180.36, 5.0]], [[179.98, 5.0]], [[180.02, 5.0]]);
+    await h2.engine.live()!.idle();
+    assert.equal(h2.orderLog.length, beforeSpikedOpen, '1s 暴涨应先被 5s 短窗波幅拦住');
+    const spikedReason = h2.engine.views.arb().candidates.find(c => c.key === pair.key)?.gate?.last?.reason ?? '';
+    assert.ok(spikedReason.includes('5 秒一档中间价波幅'), `阻塞原因应为 5s 波幅，实际：${spikedReason}`);
+
+    await h2.engine.views.pairMode({ symbol: pair.key, mode: 'normal' });
+    h2.clock += 500;
+    await h2.engine.views.pairMode({ symbol: pair.key, mode: 'adaptive' });
+    h2.clock += 500;
+    h2.pushL2([[180.32, 5.0]], [[180.36, 5.0]], [[179.98, 5.0]], [[180.02, 5.0]]);
+    await h2.engine.live()!.idle();
+    const afterGate = h2.engine.views.arb().candidates.find(c => c.key === pair.key)?.gate;
+    assert.equal(h2.engine.live()!.active().length, 1, `setPairMode 切出已清理旧短窗历史，切回后平稳单点可直接开仓（orders=${h2.orderLog.length}, gate=${JSON.stringify(afterGate)}）`);
   }
 });

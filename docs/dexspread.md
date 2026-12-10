@@ -3378,7 +3378,7 @@ v0.237.0 精简页面时去掉了第 14 节的「账户资产」页签（后端�
 - 浏览器双视口验收：`node --test --test-reporter=spec web/browser/varlighter-arb-loading.test.mjs`（1280×800 与 390×844）通过，验证 `#/varlighter/arb` 在 `/state` 挂起时独立加载、滞后 `/state` 下优先使用 `ArbView.settingsRevision` 切模式、冷候选展示预热态、口径翻转不残留旧示波器快照、0 CSP 违规、0 API 报错、0 横向溢出。
 - 独立审查记录：[docs/reviews/2026-12-10-dex-arb-lag-fix.md](reviews/2026-12-10-dex-arb-lag-fix.md)（首轮发现 2 条 P1 / 2 条 P2 / 1 条 P3，二轮增量复审全部归零通过）。
 
-## 79. `xyz ↔ entropy`（`l2_band`）美股开盘高波与高飞行延迟暴亏根治（R3，回滚版本 `v0.254.1`）
+## 79. `xyz ↔ entropy`（`l2_band`）美股开盘高波与高飞行延迟暴亏根治（R3，回滚版本 `v0.255.0`）
 
 ### 79.1 线上实盘复盘与三大根因
 
@@ -3396,7 +3396,7 @@ v0.237.0 精简页面时去掉了第 14 节的「账户资产」页签（后端�
 
 - **遥测叠加与防御性抬轨（[arb-adaptive.ts](../src/varlighter/arb-adaptive.ts)、[arb-history.ts](../src/varlighter/arb-history.ts)）**：
   - `unpenBaseThreshold = Math.max(entryFloor, statTarget)`，`baseThreshold = unpenBaseThreshold + telemetryAdj`；正值惩罚叠在保底门槛之上，不再被 `minEntryBps` 吞没。
-  - `l2_band` 下取消 `effSlip` `+0.75` 上限，新增实盘超额飞行滑点惩罚 `slipPenalty = min(12.0, 2.0 * max(0, ewmaSlip - 2.8))`，并将 `l2_band` `netPenalty` 上限从 `3.0` 提至 `8.0 bps`（`telemetryAdj` 总上限 `22.0 bps`；`standard`/`thin_edge` 保持 `3.0` 与 `MAX_TELEMETRY_SLIP_ADD_BPS = 0.75` 不变）。在 `NVDA` 上 `l2Band` 维持 `~4.0 bps` 灵敏度，而在 `SNDK`（`ewmaNet=-11.32`、`ewmaSlip=5.96`）下开仓/翻仓净轨自动跃升至 `18.1 bps`，纯减仓轨 `l2UnwindBand*` 仍锚定未惩罚基线 `3.8 bps`（保持 `0.5 <= l2UnwindBand <= l2Band` 与平滑爬坡即时抬升防御）。
+  - `l2_band` 下取消 `effSlip` `+0.75` 上限，新增实盘超额飞行滑点惩罚 `slipPenalty = min(12.0, 2.0 * max(0, ewmaSlip - 2.8))`，并将 `l2_band` `netPenalty` 上限从 `3.0` 提至 `8.0 bps`（`telemetryAdj` 总上限 `22.0 bps`；`standard`/`thin_edge` 保持 `3.0` 与 `MAX_TELEMETRY_SLIP_ADD_BPS = 0.75` 不变）。在 `NVDA` 上 `l2Band` 维持 `~4.0 bps` 灵敏度，而在 `SNDK`（`ewmaNet=-11.32`、`ewmaSlip=5.96`）下开仓/翻仓净轨自动跃升至 `18.1 bps`，纯减仓轨 `l2UnwindBand*` 直接锚定独立平滑的未惩罚基线 `unpenEntryBps - feeOneWay`（`3.8 bps`，保持 `0.5 <= l2UnwindBand <= l2Band` 且惩罚消退冷却期绝不反向跳升锁高平仓）。
   - 前端公式条（[varlighter-arb-viz.ts](../web/src/varlighter/varlighter-arb-viz.ts)、[ArbAdaptivePanel.tsx](../web/src/varlighter/ArbAdaptivePanel.tsx)）与明细面板（[VarLighterArb.tsx](../web/src/varlighter/VarLighterArb.tsx)）对齐新公式口径并展示 `slipPenaltyBps` 与 `l2FlipBlocked`。
 - **`l2_band + parallel_ioc` 保护滑点收敛与预设迁移（[arb-adaptive.ts](../src/varlighter/arb-adaptive.ts)、[varlighter-arb-form.ts](../web/src/varlighter/varlighter-arb-form.ts)、[live.ts](../src/varlighter/live.ts)、[engine.ts](../src/varlighter/engine.ts)、[dev-varlighter.ts](../scripts/dev-varlighter.ts)）**：
   - `l2_band + parallel_ioc` 保护滑点收敛为 `min(2.5 + 0.5*min(sigma, 6) + 0.6*min(effSlip, 5) + (singleLegRate > 0.05 ? 2 : 0), max(6, min(rawEntryRich, rawEntryCheap) + 2))`，移除 `fillRate < 0.85 / < 0.6` 的 `+5 / +10` 追价逻辑；宽哥预设收敛为 `4–10 bps`；`rolling_unwind` 缺失 `l2IocSlippageBps` 的 `parallel_ioc` 兜底滑点从 `25` 降至 `8`；启动一次性幂等迁移 `L2_PARALLEL_IOC_SLIP_MIGRATED_KEY = 'l2_parallel_ioc_slip_01'` 仅当精确匹配 `(l2_band, parallel_ioc, 10, 25)` 时收敛为 `(4, 10)`，自定义参数不动。
@@ -3408,9 +3408,9 @@ v0.237.0 精简页面时去掉了第 14 节的「账户资产」页签（后端�
 
 - **失败与并发安全**：
   - 启动滑点迁移与 `commitArbConfig` 均在 `store.writeLiveTransaction` 单事务中提交；仅当 `l2_band + parallel_ioc + 10/25` 精确匹配时才迁为 `4/10`，且由 `L2_PARALLEL_IOC_SLIP_MIGRATED_KEY` 保证幂等不重复覆盖用户后续修改。
-  - 5 秒短窗波幅历史通过 `observeLeg` 每次清理 `p.at < time - 60_000` 及未来时间戳并按 `openQuoteMaxAgeMs` 校验，配置变更经 `liveTrader.syncBrakes()` 即时裁剪冗余缓存；冷启动仅 1 个报价点时不误拦截，高波窗口滑过 5 秒后自动恢复；所有减仓/紧急路径绕过 `marketBrakeProblem` 绝不锁仓（`L084`）。
-- **回滚方案（回滚版本 `v0.254.1`）**：
-  - 零 SQLite DDL 变更；`persistableArbConfig` 在非 `l2_band` 剥离所有 L2 键并在 `l2_band` 下默认 `l2ShortVolMult === 3` 时省略该键，迁后 `minIocSlippageBps = 4 / maxIocSlippageBps = 10` 完全落在 `v0.254.1` `ARB_CONFIG_RANGES` 合法范围内。直接执行 `sudo bash install.sh --version v0.254.1` 即可无损回滚（仅自定义了非 `3` 的 `l2ShortVolMult` 时回退前在页面置回 `3` 即可）。
+  - 5 秒短窗波幅历史通过 `observeLeg` 每次清理 `p.at < time - 60_000` 及未来时间戳并按 `openQuoteMaxAgeMs` 校验，配置与 `setPairMode` 切换均经 `liveTrader.syncBrakes()` 即时裁剪冗余缓存；冷启动仅 1 个报价点时不误拦截，高波窗口滑过 5 秒后自动恢复；所有减仓/紧急路径绕过 `marketBrakeProblem` 绝不锁仓（`L084`）。
+- **回滚方案（回滚版本 `v0.255.0`）**：
+  - 零 SQLite DDL 变更；`persistableArbConfig` 在非 `l2_band` 剥离所有 L2 键并在 `l2_band` 下默认 `l2ShortVolMult === 3` 时省略该键，迁后 `minIocSlippageBps = 4 / maxIocSlippageBps = 10` 完全落在 `v0.255.0` `ARB_CONFIG_RANGES` 合法范围内。直接执行 `sudo bash install.sh --version v0.255.0` 即可无损回滚（仅自定义了非 `3` 的 `l2ShortVolMult` 时回退前在页面置回 `3` 即可）。
 
 ### 79.4 本次不做与待改文件清单
 

@@ -1,4 +1,5 @@
 // CEX 接针（Gate + Bitget -> Binance 同步对冲）交易页（#/cex-wick，docs/cex-wick.md、docs/frontend.md）.
+import './varlighter/varlighter.css';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { CexWickSetupView } from '../../src/cex-wick/setup.ts';
 import type { CexWickThreadView } from '../../src/cex-wick/http.ts';
@@ -77,8 +78,8 @@ const TABS: { id: CexWickTab; label: string }[] = [
 ];
 
 const STATUS_DOT: Record<'ok' | 'warn' | 'err' | 'info' | 'muted', string> = {
-  ok: 'mint',
-  warn: 'amber',
+  ok: 'ok',
+  warn: 'warn',
   err: 'bad',
   info: 'info',
   muted: '',
@@ -162,7 +163,7 @@ export function CexWickPage({ tab, onExpired }: { tab: CexWickTab; onExpired: ()
         : '待配置账户';
 
   return <div className="vl-page cw-page" data-cex-wick>
-    <header className="vl-head">
+    <header className="wb-heading">
       <div>
         <h1>CEX 接针</h1>
         {activeState ? (
@@ -211,7 +212,7 @@ export function CexWickPage({ tab, onExpired }: { tab: CexWickTab; onExpired: ()
           <p className="muted">Gate + Bitget 双所并行接针 + 共享 Binance 永续同步对冲</p>
         )}
       </div>
-      <div className="vl-head-side">
+      <div className="vl-sources">
         <span className={`vl-chip ${STATUS_DOT[statusTone]}`}>
           <i aria-hidden="true" />
           {statusText}
@@ -220,17 +221,19 @@ export function CexWickPage({ tab, onExpired }: { tab: CexWickTab; onExpired: ()
       </div>
     </header>
 
-    <nav className="vl-tabs" aria-label="CEX 接针页签">
-      {TABS.map(item => (
-        <a
-          key={item.id}
-          href={cexWickHref(item.id)}
-          aria-current={tab === item.id ? 'page' : undefined}
-        >
-          {item.label}
-        </a>
-      ))}
-    </nav>
+    {activeState ? (
+      <nav className="vl-tabs" aria-label="CEX 接针页签">
+        {TABS.map(item => (
+          <a
+            key={item.id}
+            href={cexWickHref(item.id)}
+            aria-current={tab === item.id ? 'page' : undefined}
+          >
+            {item.label}
+          </a>
+        ))}
+      </nav>
+    ) : null}
 
     {payload && 'legacyAsterNotice' in payload && payload.legacyAsterNotice?.exists && payload.legacyAsterNotice.unsettled ? (
       <Callout tone="warning">
@@ -658,6 +661,7 @@ function OverviewTab({
         <VenueStatusCard
           key={venueId}
           venueState={state.venues[venueId]}
+          venueError={state.universe.venueErrors?.[venueId] ?? null}
           mode={state.mode}
           status={state.status}
           busy={pollStale || write.busy !== null}
@@ -822,25 +826,34 @@ function OverviewTab({
 
 function VenueStatusCard({
   venueState,
+  venueError,
   mode,
   status,
   busy,
   onToggle,
 }: {
   venueState: VenueStateView;
+  venueError?: string | null;
   mode: WickMode;
   status: WickEngineStatus;
   busy: boolean;
   onToggle: () => void;
 }) {
-  const tone = venueHealthTone(venueState, mode, status);
+  const tone = venueHealthTone(venueState, mode, status, venueError);
   const label = CATCH_VENUE_LABELS[venueState.venue];
   const observeVenue = venueState.liveReady === false;
+  const pubStatusText = venueState.publicFeedHealth.connected
+    ? `公有 连 (${fmtAge(venueState.publicFeedHealth.lastMessageAgeMs)})`
+    : venueError && status !== 'stopped'
+      ? '未订阅（选币异常）'
+      : venueState.publicFeedHealth.subscribedCount === 0 && status !== 'stopped'
+        ? '未订阅（无候选标的）'
+        : '公有 断';
   return <section className="panel" data-venue-card={venueState.venue}>
     <div className="section-head">
       <div className="cw-venue-title">
         <h2>{label} 接针腿</h2>
-        <Badge tone={BADGE_MAP[tone]}>{venueHealthLabel(venueState, mode, status)}</Badge>
+        <Badge tone={BADGE_MAP[tone]}>{venueHealthLabel(venueState, mode, status, venueError)}</Badge>
         {venueState.configured ? (
           <span className="small-note cw-mono">
             {observeVenue
@@ -863,54 +876,65 @@ function VenueStatusCard({
     </div>
     <div className="panel-body">
       {!venueState.configured ? (
-        <p className="muted">尚未接入 {label} 账户，如需使用请前往「参数与风控 → 更换账户」补配。</p>
+        <p className="muted">
+          尚未接入 {label} 账户，如需使用请前往
+          {' '}<a className="cw-link" href={cexWickHref('settings')}>参数与风控 → 更换账户</a>{' '}
+          补配。
+        </p>
       ) : (
-        <div className="cw-venue-metrics">
-          <div className="cw-kv">
-            <span>可用余额 / 权益保证金</span>
-            <strong className="cw-mono">
-              {observeVenue
-                ? '免 API 观察模式'
-                : `${fmtUsd(venueState.availableUsd)} / ${fmtUsd(venueState.marginUsd)}${venueState.freeRatio !== null ? ` (${fmtPct(venueState.freeRatio * 100, 1)})` : ''}`}
-            </strong>
+        <>
+          {venueError && venueState.enabled && status !== 'stopped' ? (
+            <Callout tone="warning">
+              <strong>{label} 选币异常</strong>：{venueError}
+            </Callout>
+          ) : null}
+          <div className="cw-venue-metrics">
+            <div className="cw-kv">
+              <span>可用余额 / 权益保证金</span>
+              <strong className="cw-mono">
+                {observeVenue
+                  ? '免 API 观察模式'
+                  : `${fmtUsd(venueState.availableUsd)} / ${fmtUsd(venueState.marginUsd)}${venueState.freeRatio !== null ? ` (${fmtPct(venueState.freeRatio * 100, 1)})` : ''}`}
+              </strong>
+            </div>
+            <div className="cw-kv">
+              <span>活跃挂单 / 在途持仓</span>
+              <strong className="cw-mono">
+                {venueState.activeOrders} 单 ({fmtUsd(venueState.activeOrderNotionalUsd, 0)}) / {venueState.openPositions} 仓
+              </strong>
+            </div>
+            <div className="cw-kv">
+              <span>今日净盈亏（当前模式）</span>
+              <strong className={`cw-mono ${venueState.dailyStats.netPnlUsd > 0 ? 'cw-pos' : venueState.dailyStats.netPnlUsd < 0 ? 'cw-neg' : ''}`}>
+                {fmtSignedUsd(venueState.dailyStats.netPnlUsd)} · {venueState.dailyStats.trades} 笔
+              </strong>
+            </div>
+            <div className="cw-kv">
+              <span>{observeVenue || mode === 'shadow' ? 'WS 公开行情' : 'WS 行情 / 私有推流'}</span>
+              <strong className="cw-mono">
+                {pubStatusText}
+                {observeVenue
+                  ? '（免 API）'
+                  : mode === 'shadow'
+                    ? '（模拟盘无需私有流）'
+                    : ` · 私有 ${venueState.privateStreamHealth.connected ? '连' : '断'}`}
+              </strong>
+            </div>
+            <div className="cw-kv">
+              <span>保证金预算占用</span>
+              <strong className="cw-mono">
+                挂单 {fmtUsd(venueState.budgetSummary.occupiedQuoteMarginUsd, 0)} / 持仓 {fmtUsd(venueState.budgetSummary.positionMarginUsd, 0)}
+                {venueState.budgetSummary.skippedSymbols > 0 ? ` · 跳过 ${venueState.budgetSummary.skippedSymbols}` : ''}
+              </strong>
+            </div>
+            <div className="cw-kv">
+              <span>断连 / 低保证金计数</span>
+              <strong className="cw-mono">
+                断连 {venueState.publicFeedHealth.outageCount} 次 · 降档杠杆 {venueState.budgetSummary.degradedLeverageSymbols} 币
+              </strong>
+            </div>
           </div>
-          <div className="cw-kv">
-            <span>活跃挂单 / 在途持仓</span>
-            <strong className="cw-mono">
-              {venueState.activeOrders} 单 ({fmtUsd(venueState.activeOrderNotionalUsd, 0)}) / {venueState.openPositions} 仓
-            </strong>
-          </div>
-          <div className="cw-kv">
-            <span>今日净盈亏（当前模式）</span>
-            <strong className={`cw-mono ${venueState.dailyStats.netPnlUsd > 0 ? 'cw-pos' : venueState.dailyStats.netPnlUsd < 0 ? 'cw-neg' : ''}`}>
-              {fmtSignedUsd(venueState.dailyStats.netPnlUsd)} · {venueState.dailyStats.trades} 笔
-            </strong>
-          </div>
-          <div className="cw-kv">
-            <span>{observeVenue || mode === 'shadow' ? 'WS 公开行情' : 'WS 行情 / 私有推流'}</span>
-            <strong className="cw-mono">
-              公有 {venueState.publicFeedHealth.connected ? `连 (${fmtAge(venueState.publicFeedHealth.lastMessageAgeMs)})` : '断'}
-              {observeVenue
-                ? '（免 API）'
-                : mode === 'shadow'
-                  ? '（模拟盘无需私有流）'
-                  : ` · 私有 ${venueState.privateStreamHealth.connected ? '连' : '断'}`}
-            </strong>
-          </div>
-          <div className="cw-kv">
-            <span>保证金预算占用</span>
-            <strong className="cw-mono">
-              挂单 {fmtUsd(venueState.budgetSummary.occupiedQuoteMarginUsd, 0)} / 持仓 {fmtUsd(venueState.budgetSummary.positionMarginUsd, 0)}
-              {venueState.budgetSummary.skippedSymbols > 0 ? ` · 跳过 ${venueState.budgetSummary.skippedSymbols}` : ''}
-            </strong>
-          </div>
-          <div className="cw-kv">
-            <span>断连 / 低保证金计数</span>
-            <strong className="cw-mono">
-              断连 {venueState.publicFeedHealth.outageCount} 次 · 降档杠杆 {venueState.budgetSummary.degradedLeverageSymbols} 币
-            </strong>
-          </div>
-        </div>
+        </>
       )}
     </div>
   </section>;
@@ -1191,14 +1215,6 @@ function SettingsTab({
   };
 
   return <div className="cw-stack" data-cex-wick-settings>
-    <AccountCredentialsCard
-      setup={setup}
-      write={write}
-      onChanged={onSetupChanged}
-      defaultOpen={autoOpenSetup}
-      onConsumedDefaultOpen={onConsumedAutoOpenSetup}
-    />
-
     <section className="panel">
       <div className="section-head">
         <div>
@@ -1295,7 +1311,7 @@ function SettingsTab({
               <FieldInput label="Maker 平仓超时（秒）" value={draft.makerUnwindTimeoutSec} onChange={v => patchShared('makerUnwindTimeoutSec', v)} />
               <FieldInput label="结算前强平退出（分）" value={draft.preFundingCloseMin} onChange={v => patchShared('preFundingCloseMin', v)} />
               <FieldInput label="全局双所合计持仓上限（USD）" value={draft.maxTotalNotionalUsd} onChange={v => patchShared('maxTotalNotionalUsd', v)} />
-              <FieldInput label="全局同时最多持有币种数" value={draft.maxActiveSymbols} onChange={v => patchShared('maxActiveSymbols', v)} />
+              <FieldInput label="全局同时活跃币种上限（挂单+持仓）" value={draft.maxActiveSymbols} onChange={v => patchShared('maxActiveSymbols', v)} />
               <FieldInput label="单日最大亏损熔断（USD）" value={draft.dailyLossLimitUsd} onChange={v => patchShared('dailyLossLimitUsd', v)} />
               <FieldInput label="连续亏损冷静阈值（笔）" value={draft.maxConsecutiveLosses} onChange={v => patchShared('maxConsecutiveLosses', v)} />
               <FieldInput label="连亏冷静时长（分）" value={draft.lossPauseMinutes} onChange={v => patchShared('lossPauseMinutes', v)} />
@@ -1330,6 +1346,14 @@ function SettingsTab({
         </form>
       </div>
     </section>
+
+    <AccountCredentialsCard
+      setup={setup}
+      write={write}
+      onChanged={onSetupChanged}
+      defaultOpen={autoOpenSetup}
+      onConsumedDefaultOpen={onConsumedAutoOpenSetup}
+    />
   </div>;
 }
 
@@ -1364,7 +1388,7 @@ function VenueConfigFieldset({
       <FieldInput label={`${title} 最小 24h 成交笔数`} value={draft.minTrades24h} onChange={v => onChange('minTrades24h', v)} />
       <FieldInput label={`${title} 杠杆（1–20x）`} value={draft.leverage} onChange={v => onChange('leverage', v)} />
       <FieldInput label={`${title} 场所持仓上限（USD）`} value={draft.maxTotalNotionalUsd} onChange={v => onChange('maxTotalNotionalUsd', v)} />
-      <FieldInput label={`${title} 同时最多持仓币种`} value={draft.maxActiveSymbols} onChange={v => onChange('maxActiveSymbols', v)} />
+      <FieldInput label={`${title} 同时活跃币种上限（挂单+持仓）`} value={draft.maxActiveSymbols} onChange={v => onChange('maxActiveSymbols', v)} />
       <FieldInput label={`${title} 最低可用保证金比`} value={draft.minFreeMarginRatio} onChange={v => onChange('minFreeMarginRatio', v)} />
       <FieldInput label={`${title} Maker 费率（%，如 0.02）`} value={draft.makerFeeRatePct} onChange={v => onChange('makerFeeRatePct', v)} />
       <FieldInput label={`${title} Taker 费率（%，如 0.05）`} value={draft.takerFeeRatePct} onChange={v => onChange('takerFeeRatePct', v)} />

@@ -3515,6 +3515,11 @@ export class WickEngine {
       }
     }
     let next = await this.scanner.scan(this.config, prevEmaBasis, signal);
+    if (next.venueErrors) {
+      for (const [venue, err] of Object.entries(next.venueErrors)) {
+        if (err) this.log(`选币扫描异常（${venue.toUpperCase()}）：${err}`);
+      }
+    }
     if (claimReason && this.mode === 'live' && this.l205Claims && next.active.length > 0) {
       const keys = next.active.filter(u => this.config.venues[u.venue].enabled).map(u => u.venueKey);
       const denied = await this.requestClaims(keys, claimReason, signal);

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { DEFAULT_WICK_CONFIG, normalizeWickConfig } from '../../src/cex-wick/types.ts';
 import { insecurePage } from '../src/page-transport.ts';
+import { parseRoute } from '../src/route-parse.ts';
 import {
   buildHistoryPath,
   canOperateWick,
@@ -221,6 +222,23 @@ test('免 API 观察模式与模拟盘的场馆健康态及实盘启动门禁', 
     venueHealthLabel({ ...baseVenue, publicFeedHealth: { connected: false } }, 'shadow', 'shadow'),
     '公开流重连中',
   );
+  assert.equal(
+    venueHealthLabel({ ...baseVenue, publicFeedHealth: { connected: false, subscribedCount: 0 } }, 'shadow', 'shadow'),
+    '无候选标的',
+  );
+  assert.equal(
+    venueHealthTone({ ...baseVenue, publicFeedHealth: { connected: false, subscribedCount: 0 } }, 'shadow', 'shadow', '合约名无效'),
+    'err',
+  );
+  assert.equal(
+    venueHealthLabel({ ...baseVenue, publicFeedHealth: { connected: false, subscribedCount: 0 } }, 'shadow', 'shadow', '合约名无效'),
+    '选币异常',
+  );
+
+  assert.deepEqual(parseRoute('#/cex-wick'), { page: 'cex-wick', tab: 'overview' });
+  assert.deepEqual(parseRoute('#/cex-wick/'), { page: 'cex-wick', tab: 'overview' });
+  assert.deepEqual(parseRoute('#/cex-wick/settings'), { page: 'cex-wick', tab: 'settings' });
+  assert.deepEqual(parseRoute('#/cex-wick/unknown'), { page: 'cex-wick', tab: 'overview' });
 
   const liveVenue = { ...baseVenue, liveReady: true };
   assert.equal(venueHealthTone(liveVenue, 'shadow', 'shadow'), 'ok');

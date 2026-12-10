@@ -199,10 +199,12 @@ export function venueHealthTone(
   v: VenueStateView,
   mode?: WickMode,
   status?: WickEngineStatus,
+  venueError?: string | null,
 ): 'ok' | 'warn' | 'err' | 'muted' {
   if (!v.configured) return 'muted';
   if (!v.enabled) return 'muted';
   if (status === 'stopped') return 'muted';
+  if (venueError) return 'err';
   if (v.wsOutageGuarded || v.marginGuarded || v.pausedReason) return 'warn';
   if (v.liveReady === false || mode === 'shadow') {
     return v.publicFeedHealth.connected ? 'ok' : 'warn';
@@ -215,15 +217,19 @@ export function venueHealthLabel(
   v: VenueStateView,
   mode?: WickMode,
   status?: WickEngineStatus,
+  venueError?: string | null,
 ): string {
   if (!v.configured) return '未配置';
   if (!v.enabled) return '已开关关闭';
   if (status === 'stopped') return v.liveReady === false ? '观察待启动' : '待启动';
+  if (venueError) return '选币异常';
   if (v.wsOutageGuarded) return 'WS 断连保护中';
   if (v.marginGuarded) return '低余保证金暂停';
   if (v.pausedReason) return `暂停：${v.pausedReason}`;
   if (v.liveReady === false || mode === 'shadow') {
-    return v.publicFeedHealth.connected ? '公开行情正常' : '公开流重连中';
+    if (v.publicFeedHealth.connected) return '公开行情正常';
+    if (v.publicFeedHealth.subscribedCount === 0) return '无候选标的';
+    return '公开流重连中';
   }
   if (!v.streamHealthy) return '行情未就绪';
   if (!v.privateStreamHealth.connected) return '私有推流未连接';

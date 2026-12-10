@@ -551,6 +551,12 @@ test('Bitget REST supports 1000* multipliers, post_only reject, batch-place-orde
             isRwa: 'YES', pricePlace: '2', priceEndStep: '1', volumePlace: '2', sizeMultiplier: '0.01',
             minTradeNum: '1', maxOrderQty: '1000', maxMarketOrderQty: '1000', minTradeUSDT: '5',
           },
+          {
+            symbol: '龙虾USDT', baseCoin: '龙虾', quoteCoin: 'USDT', supportMarginCoins: ['USDT'],
+            symbolType: 'perpetual', symbolStatus: 'normal', offTime: '-1', limitOpenTime: '-1', deliveryTime: '0',
+            isRwa: 'NO', pricePlace: '4', priceEndStep: '1', volumePlace: '1', sizeMultiplier: '1',
+            minTradeNum: '1', maxOrderQty: '50000', maxMarketOrderQty: '20000', minTradeUSDT: '5',
+          },
         ],
       });
     }

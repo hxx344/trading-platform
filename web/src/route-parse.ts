@@ -50,8 +50,11 @@ export function parseRoute(hash: string): Route {
     if (pair) return { page: 'native-spread', pair };
   }
   if (hash === '#/chain-arb') return { page: 'chain-arb' };
-  if (hash === '#/cex-wick') return { page: 'cex-wick', tab: 'overview' };
-  if (hash.startsWith('#/cex-wick/')) { const tab = CEX_WICK_ROUTE_TABS.find(item => hash === `#/cex-wick/${item}`); if (tab) return { page: 'cex-wick', tab }; }
+  if (hash === '#/cex-wick' || hash === '#/cex-wick/') return { page: 'cex-wick', tab: 'overview' };
+  if (hash.startsWith('#/cex-wick/')) {
+    const tab = CEX_WICK_ROUTE_TABS.find(item => hash === `#/cex-wick/${item}`);
+    return { page: 'cex-wick', tab: tab ?? 'overview' };
+  }
   if (hash === '#/exdiv-arb') return { page: 'exdiv-arb', tab: 'opportunities' };
   if (hash.startsWith('#/exdiv-arb/')) { const tab = EXDIV_ROUTE_TABS.find(item => hash === `#/exdiv-arb/${item}`); if (tab) return { page: 'exdiv-arb', tab }; }
   if (hash === '#/apyx') return { page: 'apyx', tab: 'monitor' };

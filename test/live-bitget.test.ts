@@ -237,6 +237,33 @@ test('Bitget 合约核验：加密与已核对股票通过；未核对 RWA、倍
   await assert.rejects(connector.instrument('XYZWUSDT', { signal: s }), kind('read-failed', /RWA/));
 });
 
+test('Bitget 合约目录容错：跳过中文等非 ASCII 合约名，仍拒绝空合约名、重复标准合约名与全无效目录', async () => {
+  const s = signal();
+  const mixed = new FakeBitget();
+  mixed.contracts = [
+    contractRow({ symbol: '龙虾USDT', baseCoin: '龙虾' }),
+    contractRow({ symbol: '牛来USDT', baseCoin: '牛来' }),
+    contractRow({ symbol: 'BTCUSDT', baseCoin: 'BTC' }),
+    contractRow({ symbol: '哈基米USDT', baseCoin: '哈基米' }),
+  ];
+  const mixedMarket = createBitgetMarket({ fetchImpl: mixed.fetch, now: () => mixed.clock });
+  const catalog = await mixedMarket.catalog(s);
+  assert.deepEqual([...catalog.keys()], ['BTCUSDT']);
+  assert.equal((await mixedMarket.spec('BTCUSDT', s)).symbol, 'BTCUSDT');
+
+  const dup = new FakeBitget();
+  dup.contracts = [contractRow({ symbol: 'BTCUSDT', baseCoin: 'BTC' }), contractRow({ symbol: 'BTCUSDT', baseCoin: 'BTC' })];
+  await assert.rejects(createBitgetMarket({ fetchImpl: dup.fetch, now: () => dup.clock }).catalog(s), /合约名重复/);
+
+  const emptyName = new FakeBitget();
+  emptyName.contracts = [contractRow({ symbol: '  ', baseCoin: 'BTC' })];
+  await assert.rejects(createBitgetMarket({ fetchImpl: emptyName.fetch, now: () => emptyName.clock }).catalog(s), /合约名无效/);
+
+  const allNonAscii = new FakeBitget();
+  allNonAscii.contracts = [contractRow({ symbol: '龙虾USDT', baseCoin: '龙虾' })];
+  await assert.rejects(createBitgetMarket({ fetchImpl: allNonAscii.fetch, now: () => allNonAscii.clock }).catalog(s), /缺少可用标准合约/);
+});
+
 test('Bitget 盘口：买卖各侧有序且不交叉；数字形式的档位也按十进制读；空盘或交叉按读取失败', async () => {
   const { venue, connector } = setup();
   const quote = await connector.quote('ETHUSDT', { signal: signal() });

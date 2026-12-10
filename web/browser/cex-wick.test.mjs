@@ -473,6 +473,21 @@ describe('cex-wick browser', { concurrency: 2 }, () => {
       await page.locator('[data-venue-card="bitget"]').waitFor();
       await page.getByText('今日实盘净盈亏').first().waitFor();
       await page.getByText('待人工核对仓位').first().waitFor();
+      const styleCheck = await page.evaluate(() => {
+        const tabs = document.querySelector('nav.vl-tabs');
+        const head = document.querySelector('[data-venue-card="gate"] .section-head');
+        const badge = document.querySelector('[data-venue-card="gate"] .vl-badge');
+        return {
+          tabsDisplay: tabs ? getComputedStyle(tabs).display : null,
+          headDisplay: head ? getComputedStyle(head).display : null,
+          badgeDisplay: badge ? getComputedStyle(badge).display : null,
+          badgeHeight: badge ? getComputedStyle(badge).height : null,
+        };
+      });
+      assert.equal(styleCheck.tabsDisplay, 'flex', `${label}: .vl-tabs 须加载 varlighter.css`);
+      assert.equal(styleCheck.headDisplay, 'flex', `${label}: .cw-page .section-head 须生效`);
+      assert.equal(styleCheck.badgeDisplay, 'flex', `${label}: .vl-badge 须加载 varlighter.css`);
+      assert.equal(styleCheck.badgeHeight, '18px', `${label}: .vl-badge 高度须加载 varlighter.css`);
       if (label === 'desktop-1280') {
         await page.locator('[data-cex-wick-attention] button', { hasText: '明细' }).first().click();
         await page.locator('[data-cex-wick-order-detail]').waitFor();
@@ -480,16 +495,21 @@ describe('cex-wick browser', { concurrency: 2 }, () => {
       }
       await checkLayout(page, `${label}:overview`);
 
-      await page.goto(`${site.origin}/#/cex-wick/universe`);
+      // 通过点击页签切换，验证真实跳转与 aria-current 高亮
+      await page.locator('nav.vl-tabs a', { hasText: '选币与挂单网' }).click();
       await page.getByText('双所入选标的池').first().waitFor();
+      assert.equal(await page.evaluate(() => location.hash), '#/cex-wick/universe');
+      assert.equal(await page.locator('nav.vl-tabs a[aria-current="page"]').textContent(), '选币与挂单网');
       await page.getByText('ETHUSDT').first().waitFor();
       await page.getByRole('button', { name: 'Bitget' }).click();
       await page.getByText('BONKUSDT').first().waitFor();
       await checkLayout(page, `${label}:universe`);
 
-      await page.goto(`${site.origin}/#/cex-wick/settings`);
-      await page.locator('[data-cex-wick-account-card]').waitFor();
+      await page.locator('nav.vl-tabs a', { hasText: '参数与风控' }).click();
       await page.locator('[data-cex-wick-config-form]').waitFor();
+      await page.locator('[data-cex-wick-account-card]').waitFor();
+      assert.equal(await page.evaluate(() => location.hash), '#/cex-wick/settings');
+      assert.equal(await page.locator('nav.vl-tabs a[aria-current="page"]').textContent(), '参数与风控');
       assert.ok(await page.locator('[data-venue-config="gate"] input').count() >= 24);
       await checkLayout(page, `${label}:settings`);
 
@@ -501,8 +521,10 @@ describe('cex-wick browser', { concurrency: 2 }, () => {
         assert.equal(postedPaths.includes('/api/cex-wick/config'), false);
       }
 
-      await page.goto(`${site.origin}/#/cex-wick/history`);
+      await page.locator('nav.vl-tabs a', { hasText: '历史与录制' }).click();
       await page.getByText('多所链路延时与校准统计').first().waitFor();
+      assert.equal(await page.evaluate(() => location.hash), '#/cex-wick/history');
+      assert.equal(await page.locator('nav.vl-tabs a[aria-current="page"]').textContent(), '历史与录制');
       await page.getByText('已平仓历史记录').first().waitFor();
       await page.getByRole('button', { name: '订单证据' }).first().click();
       await page.locator('[data-cex-wick-order-detail]').waitFor();
@@ -541,6 +563,7 @@ describe('cex-wick browser', { concurrency: 2 }, () => {
     const mobilePage = await openPage(t, browser, site, mobile);
     await mobilePage.goto(`${site.origin}/#/cex-wick`);
     await mobilePage.locator('[data-cex-wick-setup]').waitFor();
+    assert.equal(await mobilePage.locator('nav.vl-tabs').count(), 0, '未激活向导态不应显示无效页签栏');
     await mobilePage.getByText('旧版遗留提醒（非阻塞）').first().waitFor();
     await checkLayout(mobilePage, 'mobile-390:setup');
 

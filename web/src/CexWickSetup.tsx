@@ -1,5 +1,5 @@
 // CEX 接针（Gate + Bitget -> Binance）多所账户凭据接入与管理组件（web/src/CexWickPage.tsx）.
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import type { CexWickSetupView } from '../../src/cex-wick/setup.ts';
 import { api } from './api.ts';
 import { useDialogGuard } from './AppDialog.tsx';
@@ -431,11 +431,13 @@ export function AccountCredentialsCard({
   onConsumedDefaultOpen?: () => void;
 }) {
   const dialog = useDialogGuard();
+  const cardRef = useRef<HTMLElement>(null);
   const [editing, setEditing] = useState(Boolean(defaultOpen && !setup.managed && setup.canManage));
 
   useEffect(() => {
     if (defaultOpen) {
       if (!setup.managed && setup.canManage) setEditing(true);
+      cardRef.current?.scrollIntoView?.({ block: 'start' });
       onConsumedDefaultOpen?.();
     }
   }, [defaultOpen, setup.managed, setup.canManage, onConsumedDefaultOpen]);
@@ -456,7 +458,7 @@ export function AccountCredentialsCard({
     );
   };
 
-  return <section className="panel" data-cex-wick-account-card>
+  return <section className="panel" ref={cardRef} data-cex-wick-account-card>
     <div className="section-head">
       <h2>账户与凭据管理</h2>
       <div className="cw-actions">

@@ -2778,11 +2778,12 @@ export function createLiveTrader(deps: LiveDeps) {
    */
   async function probeExternal(): Promise<void> {
     const time = now();
-    if (settings.on || deps.stopped?.()) { probeFlat = null; return; }
+    if (settings.on || deps.stopped?.()) { probeFlat = null; probeFailures = 0; return; }
     if (probing || time < nextExternalProbe) return;
     const inFlight = (list: readonly LivePosition[]) => list.some(position => position.state === 'opening' || position.state === 'closing' || position.pending || position.pendingB);
     const positions = [...active.values()];
-    if (!positions.length || inFlight(positions) || time < lastOperationAt + RECONCILE_SETTLE_MS) { probeFlat = null; return; }
+    if (!positions.length) { probeFlat = null; probeFailures = 0; return; }
+    if (inFlight(positions) || time < lastOperationAt + RECONCILE_SETTLE_MS) { probeFlat = null; return; }
     const keys = deps.keys.read().keys;
     const venues = new Set<LiveVenue>();
     for (const position of positions) for (const leg of [position.a, position.b]) venues.add(leg.venue);

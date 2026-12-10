@@ -39,3 +39,17 @@ P0、P1 为 0；P2 已修；P3 已修或登记。
 
 说明：读的期间手动平仓的用例在去掉读完后的 `inFlight` 复核时仍通过，因为 `flatGroups()` 的状态检查先挡住了（两层防护），用例验证的是结果。
 
+### 增量复审（`r3-reviewer`，轻量档）
+
+范围：`7ca294f8..aa327fd4`。原两条 P2、两条 P3 均关闭；`fetchPositions()` 的持仓与 `fetchAccount` 一致，保证金字段只在 `probeExternal` 局部使用。新增：
+
+| 级别 | 发现 | 处理 |
+| --- | --- | --- |
+| P2 | `fetchPositions()` 无测试，日后与 `fetchAccount` 的账户或 dex 选择分叉会读错账户 | 已补 `test/dex-accounts.test.ts`：Entropy / XYZ（含回落主地址）/ 剥头皮各只发 1 个 `clearinghouseState`，账户与 dex 正确，持仓与 `fetchAccount` 深度相等 |
+| P3 | 失败计数只在读成功时归零，新持仓首次失败就退避很久 | 已修：无持仓或实盘打开时清零 |
+| P3 | 读挂起期间手动平仓用例只断言「不是 external」 | 已补：断言手动平仓照常进行、换账户记录保留 |
+
+## 结论（第二批）
+
+P0、P1 为 0；P2 已修；P3 已修；待核实项登记。满足合并门槛。
+

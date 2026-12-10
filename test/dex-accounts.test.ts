@@ -36,7 +36,7 @@ import {
 } from '../src/varlighter/engine.ts';
 import { DEFAULT_GLOBAL } from '../src/varlighter/strategy.ts';
 import {
-  fetchAccount, fetchAccountHistory, parseEntropyAccount, parseEntropyFunding, parseEntropyTrades,
+  fetchAccount, fetchAccountHistory, fetchPositions, parseEntropyAccount, parseEntropyFunding, parseEntropyTrades,
   parseLighterAccount, parseLighterFunding, parseLighterPnl, parseLighterTrades,
 } from '../src/varlighter/accounts.ts';
 import type { SocketLike } from '../src/varlighter/feeds.ts';
@@ -1056,4 +1056,36 @@ test('R3 修复回归：keys.env 含异址 xyz 而 liveKeys 仅配 entropy 时�
   t.after(() => { eng2.close(); removeTempDir(dir2); });
   const viewBeforeRefresh = eng2.views.accounts();
   assert.ok(viewBeforeRefresh.venues.some(v => v.venue === 'xyz' && v.configured), '未首轮刷新前已录入的 xyz 凭据立即可见');
+});
+
+test('外部平仓现读 fetchPositions：Entropy / XYZ 只发 1 个 clearinghouseState（账户与 dex 同 fetchAccount），持仓与 fetchAccount 完全一致', async () => {
+  const main = '0x' + '1'.repeat(40), xyzAddr = '0x' + '2'.repeat(40), scalp = '0x' + '3'.repeat(40);
+  const bodies: { type: string; user: string; dex?: string }[] = [];
+  const fetchImpl = (async (_url: string, init: RequestInit) => {
+    const body = JSON.parse(String(init.body)) as { type: string; user: string; dex?: string };
+    bodies.push(body);
+    if (body.type === 'clearinghouseState') {
+      return json({
+        marginSummary: { accountValue: '420.5', totalMarginUsed: '35' },
+        withdrawable: '385.5',
+        assetPositions: [{ type: 'oneWay', position: { coin: `${body.dex}:NVDA`, szi: '-1.2', positionValue: '160', unrealizedPnl: '2.5' } }],
+      });
+    }
+    if (body.type === 'userAbstraction') return json('default');
+    return json({}, 404);
+  }) as unknown as typeof fetch;
+  const signal = new AbortController().signal;
+  for (const [venue, accounts, user] of [
+    ['entropy', { entropy: { address: main } }, main],
+    ['xyz', { entropy: { address: main }, xyz: { address: xyzAddr } }, xyzAddr],
+    ['xyz', { entropy: { address: main } }, main],
+    ['entropy_scalp', { entropy: { address: main }, entropy_scalp: { address: scalp } }, scalp],
+  ] as const) {
+    bodies.length = 0;
+    const light = await fetchPositions(fetchImpl, signal, venue, accounts);
+    assert.deepEqual(bodies.map(b => [b.type, b.user, b.dex]), [['clearinghouseState', user, venue === 'xyz' ? 'xyz' : 'io']], `${venue} 只发 1 个请求`);
+    const full = await fetchAccount(fetchImpl, signal, venue, accounts);
+    assert.deepEqual(light.positions, full.positions, `${venue} 持仓与 fetchAccount 一致`);
+    assert.equal(light.positions.length, 1);
+  }
 });

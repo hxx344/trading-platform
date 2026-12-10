@@ -1315,6 +1315,8 @@ test('外部平仓判定的失败场景：换了账户不结束；现读失败�
     release();
     await q.run(sixth, 5_000);
     assert.ok(!q.trades(sixth).some(row => row.closeReason === 'external'), `${change}：读的期间状态变了，不按外部平仓结束`);
+    if (change === 'close') assert.ok(q.trades(sixth).some(row => row.id === id && row.closeReason === 'manual') || sixth.view().positions.some(row => row.id === id && row.state === 'closing'), '手动平仓照常进行');
+    else assert.ok(sixth.view().positions.some(row => row.id === id), '换了账户记录保留');
     q.check();
   }
 

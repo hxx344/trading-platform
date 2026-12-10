@@ -8,9 +8,13 @@
   3. **预期到期总奖励与情景矩阵**：基于已累计 `$CAP`、剩余活动时长、全网当前合格 YT 规模及多档稀释情景（当前 / `25M` / `35M` / `50M` / `60M` / 达 `$65M` 触发 `25M $CAP` 扩容档）测算预期到期总 `$CAP`、按实时 `$CAP` 价格折算的 USD 收益、净盈亏、ROI 与保本 `$CAP` 价格。
   4. **已对冲部分与资金费率**：自动读取资产模块已连接交易所的 `CAP` 永续空单持仓（`asset.positions()`），并支持在本模块独立库中补充/编辑手动外部对冲单与每钱包 YT 投入成本，实时汇总总对冲 `CAP` 数量、对已累计/预期总奖励的对冲覆盖率、净未对冲敞口、加权空单均价、已锁定盈亏与多所 `CAP` 资金费率（Gate、Lighter、Variational 及平台永续行情）。
   5. **全网活动与行情趋势**：展示 Cap 官方活动全网参与计算奖励的合格 YT 数量、持有人数、全网累计已发 `$CAP`、日均释放速率、距 `$65M` 扩容门槛进度、链上 `YT.totalSupply()`、Pendle V2 `Implied APY` / `Underlying APY` / YT 价格 / 池流动性 / 24h 成交量，以及全网合格 YT 与累计释放曲线图。
-- **风险定级**：**R3**（在 `AssetStore` 新增服务端只读 EVM 地址解密访问器、涉及隐私与会话鉴权边界、新增独立 SQLite 库 `cap-yt.sqlite` 并跨模块读取 `asset.positions()`）。
+  6. **Morpho Blue 借贷池与飞书监控告警（v0.260.0，R2 增量，回滚版本 `v0.259.2`）**：
+     - 监控以太坊主网 `PT-stcUSD-18MAR2027` 作为抵押品的 Morpho Blue 借贷池（GraphQL `blue-api.morpho.org` + 链上 `CreateMarket` 事件双通道发现新池，同块 Multicall3 实时读取已知核心池 `0x58b0…8181` 存款/借款），当新池部署或任一池总存款达到阈值（默认 `$100,000`）时推送飞书 Card 2.0 通知；
+     - 增量扫描链上 `PT-stcUSD` `Transfer` 日志（每次最多 3 段 × 40 块、2 块重叠，冷启动不回溯历史），按 `txHash` 聚合净变动，剔除加 LP、赎回、卖出、自转与普通转账，同时保留 Morpho Blue 作为循环贷/抵押买方，触发单笔大额买 PT（默认 `250,000 PT`）与 5 分钟滚动窗口累计买 PT（默认 `500,000 PT`）告警；
+     - 监控 Pendle `Implied APY` 上下限（默认 `16% / 9.5%`）与可选 `Underlying APY` 上下限，支持冷却时间（默认 30 分钟）、恢复重武装回差（默认 `0.5%`）与恢复通知；所有飞书卡片与历史记录仅含公开市场数据及截断短十六进制（`shortHex`），零完整 42 位地址或 64 位哈希泄露。
+- **风险定级**：基础模块 **R3**（在 `AssetStore` 新增服务端只读 EVM 地址解密访问器、涉及隐私与会话鉴权边界、新增独立 SQLite 库 `cap-yt.sqlite` 并跨模块读取 `asset.positions()`）；本次 Morpho/PT/APY 告警增量为 **R2**（纯只读链上/GraphQL 监控、`cap-yt.sqlite` 增量三表、飞书监控机器人通知与页面配置面板，零实盘交易与凭据改动）。
 - **明确不做**：不涉及链上或交易所实盘下单、不触碰私钥、不改 `config.json` / `secrets.json` / `executor-live.sqlite` / `asset.sqlite` 表结构、不改 `install.sh` 与 systemd 单元。
-- **回滚版本**：**`v0.254.1`**（基线提交 `fafa430d`）。回退到 `v0.254.1` 无需改配置或迁移数据，旧版忽略新增的独立库 `cap-yt.sqlite`。
+- **回滚版本**：告警增量回滚至 **`v0.259.2`**（基线提交 `af9886c0`，旧版自动忽略 `cap-yt.sqlite` 内新增的三张告警表）；整模块回滚至 **`v0.254.1`**（基线提交 `fafa430d`）。
 
 ## 2. 合约、公开数据源与口径
 
@@ -23,7 +27,10 @@
 | `PT-stcUSD` | `0x5b3f63ed08649da363a1a86bf9ac11cd2a80ad0a` | 对应本金代币 |
 | `SY-stcUSD` | `0x25fc71c5db3feee24c404883b77c6a30fae93246` | 计价资产 `cUSD`（约 `$1`） |
 | `$CAP` Token | `0x99991c6AAbba5a096f24f250b73580F5179b9999` | 奖励代币（总供应 `10B`） |
-| Multicall3 | `0xcA11bde05977b3631167028862bE2a173976CA11` | 同块批量读取 `totalSupply` 与各钱包 `balanceOf` |
+| Multicall3 | `0xcA11bde05977b3631167028862bE2a173976CA11` | 同块批量读取 `totalSupply`、各钱包 `balanceOf`、区块号/时间戳与 Morpho 核心池状态 |
+| Morpho Blue | `0xBBBBBbbBBb9cC5e90e3b3Af64bdAF62C37EEFFCb` | `market(bytes32)` 与 `CreateMarket` 新池事件扫描 |
+| Morpho 核心池 (`PT-stcUSD / USDC`) | `0x58b0c70641e969cff5ff797d9d67bf0b88d7264f9f2848a66ed2f17df9f08181` | 86% LLTV 已知冒烟池（Oracle `0x320C...7f99`） |
+| Pendle Router V4 / Limit Order | `0x888888888889758F76e7103c6CbF23ABbF58F946` / `0x000000000000c9b3e2c3ec88b1b4c0cd853f4321` | `PT-stcUSD` 买入路径归因与过滤 |
 
 ### 2.2 活动与收益计算口径
 
@@ -62,8 +69,8 @@
 
 ## 4. 轮询、持久化与降级
 
-- **独立库 `cap-yt.sqlite`**：WAL 模式、`PRAGMA busy_timeout = 2000`，保存 `cap_yt_cost_basis`（按 `wallet_id`）、`cap_yt_manual_hedges` 与 `cap_yt_samples`（5 分钟桶本地历史）。打开失败时独立降级为只读内存模式，不阻断服务启动，写操作返回 `503`。
-- **双频轮询（L049 / L206）**：页面 120 秒内有查看时每 30 秒刷新，无人查看时每 5 分钟采样，下一拍等待严格扣除本轮耗时；全部网络请求使用 `anySignal`（`src/any-signal.mjs`）组合停机信号与单源超时；手动刷新（`POST /api/cap-yt/refresh`）单飞且带 10 秒冷却。
+- **独立库 `cap-yt.sqlite`**：WAL 模式、`PRAGMA busy_timeout = 2000`，保存 `cap_yt_cost_basis`（按 `wallet_id`）、`cap_yt_manual_hedges`、`cap_yt_samples`（5 分钟桶本地历史）以及告警增量三表 `cap_yt_alert_config`（单行 JSON + 乐观锁 `revision`）、`cap_yt_alert_state`（规则武装/冷却与链上扫描游标/已知池基线）与 `cap_yt_alert_history`（最近 100 条触发记录）。打开失败时独立降级为只读内存模式，不阻断服务启动，写操作返回 `503`。
+- **双频轮询（L049 / L206）**：页面 120 秒内有查看**或飞书告警已启用**时每 30 秒刷新，否则每 5 分钟采样；Morpho GraphQL 常规按 60 秒节流（手动刷新强制拉取），`eth_getLogs` 仅在对应告警启用时按增量区块扫描。全部网络请求使用 `anySignal`（`src/any-signal.mjs`）组合停机信号与单源超时；手动刷新（`POST /api/cap-yt/refresh`）单飞且带 10 秒冷却。
 - **读取时实时外推（v0.259.1）**：`GET /api/cap-yt` 距上次快照超过 1 秒即按当前时刻重建快照（不请求上游），已累计 `$CAP`、全网累计已发、剩余池与剩余天数不再冻结在上次采集时刻；`history` 在官方序列末尾补一个“当前”点（仅当 Cap 源正常且整点快照不早于序列末点）；页面按 `position.liveAccrualCapPerDay`（与 `accruedCap` 同口径，只算已计入快照的 YT，到期后为 0）逐秒外推已累计 `$CAP`，上限 120 秒。全网合格 YT 与参与地址数来自官方整点快照，只能每小时更新，页面已标注。
 - **局部降级**：以太坊 RPC、Cap API、Pendle API、`$CAP` 行情与资产持仓互不阻断；未导入资产账本或未添加 EVM 地址时仍可完整查看全网活动、Pendle 行情、资金费率与手动对冲，并引导前往「资产 → 交易所连接 → EVM 钱包」添加地址。
 
@@ -76,8 +83,11 @@
   - `POST /api/cap-yt/cost-basis`（`{ walletId, costUsd }`，`costUsd: null` 表示清除）
   - `POST /api/cap-yt/hedges/save`（`{ id?, venue, qty, entryPriceUsd, note }`）
   - `POST /api/cap-yt/hedges/delete`（`{ id }`）
+  - `GET /api/cap-yt/alerts`（仅网页会话，返回配置、乐观锁 `revision`、链上扫描状态与近 100 条历史）
+  - `POST /api/cap-yt/alerts/config`（`{ expectedRevision, config }`，乐观锁冲突返回 `409 stale_revision`）
+  - `POST /api/cap-yt/alerts/test`（经 `monitorRobot` 发送公开市场测试 Card 2.0，60 秒冷却）
 - **核心文件**：
-  - 后端：`src/cap-yt/{contracts,model,clients,store,feed,http,module}.ts`、`src/service/cap-yt.ts`、`src/asset/store.ts`（只读 `evmWalletAddresses()`）、`src/shell-view.ts`、`src/read-view.ts`、`src/service/{executor-modules,main}.ts`
-  - 前端：`web/src/{CapYtPage.tsx,cap-yt-form.ts,styles.css,workspace-nav.ts,route-parse.ts,App.tsx,api.ts}`
-  - 预览与测试：`scripts/dev-cap-yt.ts`、`test/cap-yt.test.ts`、`web/test/cap-yt-form.test.mjs`、`web/browser/cap-yt.test.mjs`
-- **验收结果（2026-12-10）**：`pnpm check`、`pnpm build:web`、`test/cap-yt.test.ts`、`web/test/cap-yt-form.test.mjs`、`test/workspace-nav.test.ts`、`test/read-view.test.ts`、`test/read-token.test.ts`、`test/executor-modules.test.ts` 与 `web/browser/cap-yt.test.mjs`（无头 Chrome `1280×800` & `390×844`，生产严格 CSP）全部通过。
+  - 后端：`src/cap-yt/{contracts,model,alerts,clients,store,feed,http,module}.ts`、`src/service/cap-yt.ts`、`src/asset/store.ts`（只读 `evmWalletAddresses()`）、`src/shell-view.ts`、`src/read-view.ts`、`src/service/{executor-modules,main}.ts`
+  - 前端：`web/src/{CapYtPage.tsx,CapYtAlertsPanel.tsx,cap-yt-form.ts,cap-yt-alerts-form.ts,styles.css,workspace-nav.ts,route-parse.ts,App.tsx,api.ts}`
+  - 预览与测试：`scripts/dev-cap-yt.ts`、`test/cap-yt.test.ts`、`test/cap-yt-alerts.test.ts`、`web/test/cap-yt-form.test.mjs`、`web/test/cap-yt-alerts-form.test.mjs`、`web/browser/cap-yt.test.mjs`
+- **验收结果（2026-12-11）**：`pnpm check`、`pnpm build:web`、`test/cap-yt.test.ts`、`test/cap-yt-alerts.test.ts`、`web/test/cap-yt-form.test.mjs`、`web/test/cap-yt-alerts-form.test.mjs`、`test/read-view.test.ts`、`test/read-token.test.ts`、`test/executor-modules.test.ts` 与 `web/browser/cap-yt.test.mjs`（无头 Chrome `1280×800` & `390×844`，生产严格 CSP，含 Morpho 借贷池面板与飞书告警展开/保存/测试流程）全部通过。

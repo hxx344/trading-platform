@@ -1,6 +1,6 @@
 // Cap Pendle YT-stcUSD 纯计算模型与视图契约（无 I/O，docs/cap-yt.md）。
 // 遵循 L208：链上 18 位精度余额在客户端层通过 BigInt 缩放后进入本模型；所有数值均做有限性保护。
-import { CAP_YT_CAMPAIGN, CAP_YT_CONTRACTS, isCapPerpSymbol } from './contracts.ts';
+import { CAP_YT_CAMPAIGN, CAP_YT_CONTRACTS, isCapPerpSymbol, shortHex } from './contracts.ts';
 import type { HubPositions } from '../asset/positions-types.ts';
 
 export type CapYtHistoryRange = '7d' | '30d' | 'all';
@@ -126,6 +126,67 @@ export interface CapYtMarketInput {
   capPriceSource: string | null;
 }
 
+/** 服务端内部使用的 Morpho 市场结构（含完整 marketId 供去重与规则匹配；视图层仅输出 shortHex）。 */
+export interface CapYtMorphoMarketInput {
+  marketId: string;
+  label: string;
+  isCore: boolean;
+  listed: boolean | null;
+  source: 'onchain' | 'graphql' | 'onchain_graphql';
+  collateralSymbol: string;
+  loanSymbol: string;
+  lltv: number | null;
+  supplyAssets: number | null;
+  borrowAssets: number | null;
+  liquidityAssets: number | null;
+  supplyUsd: number | null;
+  borrowUsd: number | null;
+  liquidityUsd: number | null;
+  utilization: number | null;
+  borrowApy: number | null;
+  supplyApy: number | null;
+  oracle: string | null;
+}
+
+/** 对外暴露的 Morpho PT-stcUSD 借贷池视图（严禁包含完整 42 位地址或 64 位哈希）。 */
+export interface CapYtMorphoMarketView {
+  idShort: string;
+  label: string;
+  isCore: boolean;
+  listed: boolean | null;
+  source: 'onchain' | 'graphql' | 'onchain_graphql';
+  collateralSymbol: string;
+  loanSymbol: string;
+  lltvPct: number | null;
+  supplyAssets: number | null;
+  borrowAssets: number | null;
+  liquidityAssets: number | null;
+  supplyUsd: number | null;
+  borrowUsd: number | null;
+  liquidityUsd: number | null;
+  utilizationPct: number | null;
+  borrowApyPct: number | null;
+  supplyApyPct: number | null;
+  oracleShort: string | null;
+  active: boolean;
+}
+
+export interface CapYtMorphoSummaryView {
+  marketCount: number;
+  activeMarketCount: number;
+  totalSupplyUsd: number | null;
+  totalBorrowUsd: number | null;
+  markets: CapYtMorphoMarketView[];
+}
+
+export interface CapYtAlertsSummary {
+  enabled: boolean;
+  robotAvailable: boolean;
+  activeRuleCount: number;
+  scanOk: boolean;
+  lastAlertAt: number | null;
+}
+
 export interface CapYtSnapshotView {
   generatedAt: number;
   stale: boolean;
@@ -208,12 +269,15 @@ export interface CapYtSnapshotView {
   wallets: CapYtWalletView[];
   scenarios: CapYtScenarioRow[];
   funding: CapYtFundingVenueView[];
+  morpho: CapYtMorphoSummaryView;
+  alertsSummary: CapYtAlertsSummary;
   sources: {
     rpc: CapYtSourceHealth;
     cap: CapYtSourceHealth;
     pendle: CapYtSourceHealth;
     price: CapYtSourceHealth;
     asset: CapYtSourceHealth;
+    morpho: CapYtSourceHealth;
   };
   storage: {
     degraded: boolean;
@@ -381,7 +445,9 @@ export interface BuildCapYtSnapshotInput {
   autoHedges: readonly CapYtHedgePositionView[];
   manualHedges: readonly CapYtManualHedgeRecord[];
   funding: readonly CapYtFundingVenueView[];
-  sources: CapYtSnapshotView['sources'];
+  morphoMarkets?: readonly CapYtMorphoMarketInput[];
+  alertsSummary?: CapYtAlertsSummary;
+  sources: Omit<CapYtSnapshotView['sources'], 'morpho'> & { morpho?: CapYtSourceHealth };
   storage: { degraded: boolean; error: string | null };
 }
 
@@ -645,6 +711,66 @@ export function buildCapYtSnapshot(input: BuildCapYtSnapshotInput): CapYtSnapsho
   const capAt = input.sources.cap.at;
   const stale = !input.sources.cap.ok || capAt === null || now - capAt > staleAfterMs;
 
+  const morphoList: CapYtMorphoMarketView[] = (input.morphoMarkets ?? []).map(m => {
+    const supplyUsd = roundNum(finiteNonNeg(m.supplyUsd), 2);
+    const borrowUsd = roundNum(finiteNonNeg(m.borrowUsd), 2);
+    const liquidityUsd = roundNum(finiteNonNeg(m.liquidityUsd), 2);
+    const util = finiteNonNeg(m.utilization);
+    return {
+      idShort: shortHex(m.marketId, 6, 4),
+      label: m.label,
+      isCore: m.isCore,
+      listed: m.listed,
+      source: m.source,
+      collateralSymbol: m.collateralSymbol,
+      loanSymbol: m.loanSymbol,
+      lltvPct: m.lltv !== null && Number.isFinite(m.lltv) ? roundNum(m.lltv * 100, 2) : null,
+      supplyAssets: roundNum(finiteNonNeg(m.supplyAssets), 2),
+      borrowAssets: roundNum(finiteNonNeg(m.borrowAssets), 2),
+      liquidityAssets: roundNum(finiteNonNeg(m.liquidityAssets), 2),
+      supplyUsd,
+      borrowUsd,
+      liquidityUsd,
+      utilizationPct: util !== null ? roundNum(Math.min(100, util * 100), 2) : null,
+      borrowApyPct: m.borrowApy !== null && Number.isFinite(m.borrowApy) ? roundNum(m.borrowApy * 100, 2) : null,
+      supplyApyPct: m.supplyApy !== null && Number.isFinite(m.supplyApy) ? roundNum(m.supplyApy * 100, 2) : null,
+      oracleShort: m.oracle ? shortHex(m.oracle, 6, 4) : null,
+      active: (supplyUsd ?? 0) >= 1_000,
+    };
+  });
+
+  let morphoSupplySum = 0;
+  let hasMorphoSupply = false;
+  let morphoBorrowSum = 0;
+  let hasMorphoBorrow = false;
+  let activeMarketCount = 0;
+  for (const m of morphoList) {
+    if (m.active) activeMarketCount++;
+    if (m.supplyUsd !== null) {
+      morphoSupplySum += m.supplyUsd;
+      hasMorphoSupply = true;
+    }
+    if (m.borrowUsd !== null) {
+      morphoBorrowSum += m.borrowUsd;
+      hasMorphoBorrow = true;
+    }
+  }
+  const morphoSummary: CapYtMorphoSummaryView = {
+    marketCount: morphoList.length,
+    activeMarketCount,
+    totalSupplyUsd: hasMorphoSupply ? roundNum(morphoSupplySum, 2) : null,
+    totalBorrowUsd: hasMorphoBorrow ? roundNum(morphoBorrowSum, 2) : null,
+    markets: morphoList,
+  };
+  const alertsSummary: CapYtAlertsSummary = input.alertsSummary ?? {
+    enabled: false,
+    robotAvailable: false,
+    activeRuleCount: 0,
+    scanOk: true,
+    lastAlertAt: null,
+  };
+  const morphoHealth: CapYtSourceHealth = input.sources.morpho ?? { ok: false, at: null, error: null };
+
   return {
     generatedAt: now,
     stale,
@@ -726,7 +852,12 @@ export function buildCapYtSnapshot(input: BuildCapYtSnapshotInput): CapYtSnapsho
     wallets,
     scenarios,
     funding: [...input.funding],
-    sources: input.sources,
+    morpho: morphoSummary,
+    alertsSummary,
+    sources: {
+      ...input.sources,
+      morpho: morphoHealth,
+    },
     storage: input.storage,
     contracts: CAP_YT_CONTRACTS,
   };

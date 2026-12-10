@@ -5,6 +5,19 @@
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { ContractError } from '../contracts.ts';
+import {
+  DEFAULT_CAP_YT_ALERT_CONFIG,
+  parsePersistedCapYtAlertConfig,
+  type CapYtAlertConfig,
+  type CapYtAlertConfigRecord,
+  type CapYtAlertDelivered,
+  type CapYtAlertHistoryRow,
+  type CapYtAlertKind,
+  type CapYtAlertPersistence,
+  type CapYtAlertRuleState,
+  type CapYtAlertSeverity,
+} from './alerts.ts';
 import { CAP_YT_DB_FILE, sanitizeCapYtError } from './contracts.ts';
 import type { CapYtHistoryPoint, CapYtManualHedgeRecord } from './model.ts';
 
@@ -12,7 +25,7 @@ export const CAP_YT_SAMPLE_BUCKET_MS = 5 * 60_000;
 export const CAP_YT_MAX_MANUAL_HEDGES = 30;
 const CAP_YT_SAMPLE_RETENTION_MS = 180 * 86_400_000;
 
-export interface CapYtStore {
+export interface CapYtStore extends CapYtAlertPersistence {
   status(): { degraded: boolean; error: string | null };
   listCostBasis(): ReadonlyMap<string, number>;
   saveCostBasis(walletId: string, costUsd: number | null, now: number): void;
@@ -59,6 +72,30 @@ export function createCapYtStore(options: { dir?: string; log?: (line: string) =
         cap_price_usd REAL,
         my_effective_yt REAL,
         my_accrued_cap REAL
+      );
+      CREATE TABLE IF NOT EXISTS cap_yt_alert_config (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        revision INTEGER NOT NULL,
+        json TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS cap_yt_alert_state (
+        rule_key TEXT PRIMARY KEY,
+        armed INTEGER NOT NULL,
+        last_triggered_at INTEGER,
+        last_value REAL,
+        meta TEXT,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS cap_yt_alert_history (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        at INTEGER NOT NULL,
+        kind TEXT NOT NULL,
+        severity TEXT NOT NULL,
+        message TEXT NOT NULL,
+        value REAL,
+        threshold REAL,
+        delivered TEXT NOT NULL
       );
     `);
   } catch (error) {
@@ -226,6 +263,201 @@ export function createCapYtStore(options: { dir?: string; log?: (line: string) =
         }));
       } catch (error) {
         lastError = sanitizeCapYtError(error, '查询本地样本失败');
+        return [];
+      }
+    },
+    isAvailable() {
+      return Boolean(db && !degraded && !closed);
+    },
+    storageError() {
+      return degraded || closed || !db ? (lastError ?? 'Cap YT 本地存储当前不可用') : null;
+    },
+    getAlertConfig(): CapYtAlertConfigRecord {
+      const fallback = (): CapYtAlertConfigRecord => ({
+        revision: 0,
+        config: { ...DEFAULT_CAP_YT_ALERT_CONFIG },
+        updatedAt: 0,
+      });
+      if (!db || degraded || closed) return fallback();
+      try {
+        const row = db.prepare('SELECT revision, json, updated_at FROM cap_yt_alert_config WHERE id = 1').get() as
+          | { revision: number; json: string; updated_at: number }
+          | undefined;
+        if (!row) return fallback();
+        const parsed = parsePersistedCapYtAlertConfig(JSON.parse(row.json), keys => {
+          log?.(`cap-yt: cap_yt_alert_config 忽略未知字段（${keys.join(', ')}）`);
+        });
+        return {
+          revision: typeof row.revision === 'number' && Number.isInteger(row.revision) && row.revision >= 0 ? row.revision : 1,
+          config: parsed,
+          updatedAt: typeof row.updated_at === 'number' && Number.isFinite(row.updated_at) ? row.updated_at : 0,
+        };
+      } catch (error) {
+        const msg = sanitizeCapYtError(error, '读取告警配置失败');
+        log?.(`cap-yt: 告警配置解析失败，已回落默认配置：${msg}`);
+        return fallback();
+      }
+    },
+    saveAlertConfig(config: CapYtAlertConfig, expectedRevision: number, now: number): CapYtAlertConfigRecord {
+      if (closed || !db || degraded) {
+        throw new ContractError(503, 'storage_unavailable', lastError ?? 'Cap YT 本地存储当前不可用');
+      }
+      const handle = db;
+      const json = JSON.stringify(config);
+      handle.exec('BEGIN IMMEDIATE');
+      try {
+        const existing = handle.prepare('SELECT revision FROM cap_yt_alert_config WHERE id = 1').get() as
+          | { revision: number }
+          | undefined;
+        if (!existing) {
+          if (expectedRevision !== 0) {
+            throw new ContractError(409, 'stale_revision', '告警配置已在别处修改，请先载入最新设置');
+          }
+          handle.prepare(
+            'INSERT INTO cap_yt_alert_config (id, revision, json, updated_at) VALUES (1, 1, ?, ?)',
+          ).run(json, now);
+          handle.exec('COMMIT');
+          lastError = null;
+          return { revision: 1, config: { ...config }, updatedAt: now };
+        }
+        if (existing.revision !== expectedRevision) {
+          throw new ContractError(409, 'stale_revision', '告警配置已在别处修改，请先载入最新设置');
+        }
+        const nextRevision = existing.revision + 1;
+        const res = handle.prepare(
+          'UPDATE cap_yt_alert_config SET revision = ?, json = ?, updated_at = ? WHERE id = 1 AND revision = ?',
+        ).run(nextRevision, json, now, expectedRevision);
+        if (Number(res.changes ?? 0) !== 1) {
+          throw new ContractError(409, 'stale_revision', '告警配置已在别处修改，请先载入最新设置');
+        }
+        handle.exec('COMMIT');
+        lastError = null;
+        return { revision: nextRevision, config: { ...config }, updatedAt: now };
+      } catch (error) {
+        try { handle.exec('ROLLBACK'); } catch { /* ignore */ }
+        if (error instanceof ContractError) throw error;
+        lastError = sanitizeCapYtError(error, '保存告警配置失败');
+        throw new ContractError(503, 'storage_unavailable', lastError);
+      }
+    },
+    getAlertStates(): Map<string, CapYtAlertRuleState> {
+      const out = new Map<string, CapYtAlertRuleState>();
+      if (!db || degraded || closed) return out;
+      try {
+        const rows = db.prepare(
+          'SELECT rule_key, armed, last_triggered_at, last_value, meta, updated_at FROM cap_yt_alert_state',
+        ).all() as Array<{
+          rule_key: string;
+          armed: number;
+          last_triggered_at: number | null;
+          last_value: number | null;
+          meta: string | null;
+          updated_at: number;
+        }>;
+        for (const r of rows) {
+          if (typeof r.rule_key !== 'string' || !r.rule_key) continue;
+          out.set(r.rule_key, {
+            ruleKey: r.rule_key,
+            armed: r.armed !== 0,
+            lastTriggeredAt: typeof r.last_triggered_at === 'number' && Number.isFinite(r.last_triggered_at) ? r.last_triggered_at : null,
+            lastValue: typeof r.last_value === 'number' && Number.isFinite(r.last_value) ? r.last_value : null,
+            meta: typeof r.meta === 'string' ? r.meta : null,
+            updatedAt: typeof r.updated_at === 'number' && Number.isFinite(r.updated_at) ? r.updated_at : 0,
+          });
+        }
+      } catch (error) {
+        lastError = sanitizeCapYtError(error, '读取告警状态失败');
+      }
+      return out;
+    },
+    upsertAlertState(state: CapYtAlertRuleState): void {
+      if (!db || degraded || closed) return;
+      try {
+        db.prepare(
+          `INSERT INTO cap_yt_alert_state (rule_key, armed, last_triggered_at, last_value, meta, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?)
+           ON CONFLICT(rule_key) DO UPDATE SET
+             armed = excluded.armed,
+             last_triggered_at = excluded.last_triggered_at,
+             last_value = excluded.last_value,
+             meta = excluded.meta,
+             updated_at = excluded.updated_at`,
+        ).run(
+          state.ruleKey,
+          state.armed ? 1 : 0,
+          state.lastTriggeredAt,
+          state.lastValue,
+          state.meta,
+          state.updatedAt,
+        );
+      } catch (error) {
+        lastError = sanitizeCapYtError(error, '更新告警状态失败');
+      }
+    },
+    appendAlertHistory(entry: Omit<CapYtAlertHistoryRow, 'id'>, keepLimit: number): CapYtAlertHistoryRow | null {
+      if (!db || degraded || closed) return null;
+      try {
+        const res = db.prepare(
+          `INSERT INTO cap_yt_alert_history (at, kind, severity, message, value, threshold, delivered)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        ).run(
+          entry.at,
+          entry.kind,
+          entry.severity,
+          entry.message,
+          entry.value,
+          entry.threshold,
+          entry.delivered,
+        );
+        const id = Number(res.lastInsertRowid ?? 0);
+        const safeKeep = Math.max(10, Math.min(500, Math.floor(keepLimit)));
+        db.prepare(
+          `DELETE FROM cap_yt_alert_history
+           WHERE id NOT IN (SELECT id FROM cap_yt_alert_history ORDER BY id DESC LIMIT ?)`,
+        ).run(safeKeep);
+        return { id, ...entry };
+      } catch (error) {
+        lastError = sanitizeCapYtError(error, '写入告警历史失败');
+        return null;
+      }
+    },
+    listAlertHistory(limit: number): CapYtAlertHistoryRow[] {
+      if (!db || degraded || closed) return [];
+      const safeLimit = Math.max(1, Math.min(500, Math.floor(limit)));
+      try {
+        const rows = db.prepare(
+          `SELECT id, at, kind, severity, message, value, threshold, delivered
+           FROM cap_yt_alert_history
+           ORDER BY id DESC
+           LIMIT ?`,
+        ).all(safeLimit) as Array<{
+          id: number;
+          at: number;
+          kind: string;
+          severity: string;
+          message: string;
+          value: number | null;
+          threshold: number | null;
+          delivered: string;
+        }>;
+        return rows
+          .filter(r => typeof r.id === 'number' && typeof r.at === 'number' && typeof r.kind === 'string' && typeof r.message === 'string')
+          .map(r => ({
+            id: r.id,
+            at: r.at,
+            kind: r.kind as CapYtAlertKind,
+            severity: (r.severity === 'critical' || r.severity === 'warning' || r.severity === 'info' || r.severity === 'recovery'
+              ? r.severity
+              : 'info') as CapYtAlertSeverity,
+            message: r.message,
+            value: typeof r.value === 'number' && Number.isFinite(r.value) ? r.value : null,
+            threshold: typeof r.threshold === 'number' && Number.isFinite(r.threshold) ? r.threshold : null,
+            delivered: (r.delivered === 'sent' || r.delivered === 'no_robot' || r.delivered === 'failed'
+              ? r.delivered
+              : 'no_robot') as CapYtAlertDelivered,
+          }));
+      } catch (error) {
+        lastError = sanitizeCapYtError(error, '读取告警历史失败');
         return [];
       }
     },

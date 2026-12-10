@@ -3,6 +3,7 @@
 // 不加入只读接口令牌白名单，且每条路由均显式拒绝 read-token 访问（返回 403 read_only）。
 import { ContractError, exactKeys } from '../contracts.ts';
 import type { ModuleHttp, ModuleJsonReply, ModuleRequest } from '../module-routes.ts';
+import type { CapYtAlertsView } from './alerts.ts';
 import { sanitizeCapYtError } from './contracts.ts';
 import type { CapYtRefreshResult } from './feed.ts';
 import { validCapYtHistoryRange, type CapYtHistoryRange, type CapYtHistoryView, type CapYtSnapshotView } from './model.ts';
@@ -14,6 +15,9 @@ export interface CapYtViews {
   saveCostBasis(walletId: string, costUsd: number | null): CapYtSnapshotView;
   saveManualHedge(input: { id?: string; venue: string; qty: number; entryPriceUsd: number | null; note: string }): CapYtSnapshotView;
   deleteManualHedge(id: string): CapYtSnapshotView;
+  alertsView?: () => CapYtAlertsView;
+  saveAlerts?: (body: unknown) => CapYtAlertsView;
+  testAlert?: () => Promise<{ ok: true; robot: string; sentAt: number }>;
 }
 
 const UUID_RE = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
@@ -195,6 +199,35 @@ export function capYtHttp(views: CapYtViews | undefined): ModuleHttp {
           if (!views) return missing();
           const parsed = parseDeleteHedgeBody(await request.readJson());
           return handleStorageWrite(() => views.deleteManualHedge(parsed.id));
+        },
+      },
+      {
+        method: 'GET',
+        path: '/api/cap-yt/alerts',
+        handle(request) {
+          requireSession(request);
+          if (!views?.alertsView) return missing();
+          return { status: 200, body: views.alertsView() };
+        },
+      },
+      {
+        method: 'POST',
+        path: '/api/cap-yt/alerts/config',
+        async handle(request) {
+          requireSession(request);
+          if (!views?.saveAlerts) return missing();
+          return { status: 200, body: views.saveAlerts(await request.readJson()) };
+        },
+      },
+      {
+        method: 'POST',
+        path: '/api/cap-yt/alerts/test',
+        timeoutMs: 15_000,
+        async handle(request) {
+          requireSession(request);
+          if (!views?.testAlert) return missing();
+          exactKeys(await request.readJson(), []);
+          return { status: 200, body: await views.testAlert() };
         },
       },
     ],

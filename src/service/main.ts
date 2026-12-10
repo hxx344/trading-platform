@@ -865,7 +865,18 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, notifyF
         } : {}),
         perpetualQuotes: () => monitor?.perpetual?.liveQuotes() ?? [],
         ...capYtOptions,
-      }, { log: line => process.stderr.write(`${line}\n`) })
+      }, {
+        log: line => process.stderr.write(`${line}\n`),
+        monitorRobotName: monitorRobot?.name ?? null,
+        monitorNotify: monitorRobot ? (text, card) => monitorRobot.queue(text, card) : undefined,
+        monitorSendTest: monitorRobot
+          ? (text, card) => sendFeishu(
+              monitorRobot.secret,
+              buildDirectAlertPayload(text, card, Date.now(), { redact: redactDiagnostic }),
+              { ...(notifyFetch ? { fetchImpl: notifyFetch } : {}) },
+            ).then(() => undefined)
+          : undefined,
+      })
     : undefined;
   // CEX 接针（Gate + Bitget -> Binance，docs/cex-wick.md）：常驻管理器，支持可选 config.json 与页面直接录入。
   const oilBinanceCredentials = oilBinanceBinding ? secrets.exchanges?.get('binance') : undefined;

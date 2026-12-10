@@ -43,6 +43,7 @@ import {
   type ManualHedgeDraft,
 } from './cap-yt-form.ts';
 import { Callout, StatePanel, TableEmpty } from './StateViews.tsx';
+import { CapYtAlertsPanel } from './CapYtAlertsPanel.tsx';
 import { SvgPlot, type PlotLayer } from './svg-plot.tsx';
 import { useCoarseNow, useLiveResource } from './use-live-resource.ts';
 
@@ -257,6 +258,9 @@ export function CapYtPage({ onExpired }: { onExpired: () => void }) {
   }
 
   const { campaign, market, position, hedge, wallets, scenarios, funding, sources, assetStatus, storage } = data;
+  const morpho = data.morpho ?? { marketCount: 0, activeMarketCount: 0, totalSupplyUsd: null, totalBorrowUsd: null, markets: [] };
+  const alertsSummary = data.alertsSummary;
+  const morphoHealth: CapYtSourceHealth = sources.morpho ?? { ok: false, at: null, error: null };
   const expansionPct = Math.max(0, Math.min(100, campaign.progressToExpansionPct ?? 0));
 
   const renderTooltip = (row: { time: number }) => {
@@ -301,6 +305,12 @@ export function CapYtPage({ onExpired }: { onExpired: () => void }) {
       </span>
       <span className={`capyt-pill ${pillTone(sources.price)}`} title={sources.price.error ?? undefined}>
         CAP 行情：{sources.price.ok ? `${market.capPriceSource ?? '正常'} ${fmtPriceUsd(market.capPriceUsd)}` : sources.price.error ?? '等待采样'}
+      </span>
+      <span className={`capyt-pill ${pillTone(morphoHealth)}`} title={morphoHealth.error ?? undefined}>
+        Morpho：{morphoHealth.ok ? (morphoHealth.detail ?? `${morpho.marketCount} 池`) : morphoHealth.error ?? '等待采样'}
+      </span>
+      <span className={`capyt-pill ${alertsSummary?.enabled ? (alertsSummary.scanOk ? 'ok' : 'err') : 'muted'}`}>
+        飞书告警：{alertsSummary?.enabled ? (alertsSummary.scanOk ? `已开启 (${alertsSummary.activeRuleCount} 项)` : '扫描异常') : '未开启'}
       </span>
       <span className={`capyt-pill ${storage.degraded ? 'err' : 'ok'}`} title={storage.error ?? undefined}>
         本地库：{storage.degraded ? '降级只读' : '正常'}
@@ -409,6 +419,63 @@ export function CapYtPage({ onExpired }: { onExpired: () => void }) {
         </dl>
       </section>
     </div>
+
+    <CapYtAlertsPanel
+      summary={alertsSummary}
+      onExpired={onExpired}
+      onSaved={() => { void snapRes.refresh(); }}
+    />
+
+    <section className="panel capyt-panel" aria-label="Morpho PT-stcUSD 借贷池状态">
+      <div className="section-head">
+        <h2>Morpho Blue PT-stcUSD 借贷池</h2>
+        <span className="capyt-meta">
+          已监测 {morpho.marketCount} 池（已放量 {morpho.activeMarketCount} 池） · 总存款 {fmtCompactUsd(morpho.totalSupplyUsd)} · 总已借 {fmtCompactUsd(morpho.totalBorrowUsd)}
+        </span>
+      </div>
+      <div className="capyt-table-wrap">
+        {morpho.markets.length === 0 ? (
+          <TableEmpty>暂未检测到 PT-stcUSD Morpho Blue 借贷池数据</TableEmpty>
+        ) : (
+          <table className="data">
+            <thead>
+              <tr>
+                <th>市场 / 短 ID</th>
+                <th className="num">LLTV</th>
+                <th className="num">总存款</th>
+                <th className="num">已借 / 可借</th>
+                <th className="num">利用率</th>
+                <th className="num">借款 APY</th>
+                <th>状态</th>
+              </tr>
+            </thead>
+            <tbody>
+              {morpho.markets.map(m => (
+                <tr key={m.idShort}>
+                  <td>
+                    <strong>{m.label}</strong>
+                    <span className="capyt-tag muted">{m.idShort}</span>
+                    {m.isCore ? <span className="capyt-tag info">核心监测</span> : null}
+                  </td>
+                  <td className="num">{fmtPct(m.lltvPct, 1)}</td>
+                  <td className="num">{fmtCompactUsd(m.supplyUsd)}</td>
+                  <td className="num">{fmtCompactUsd(m.borrowUsd)} / {fmtCompactUsd(m.liquidityUsd)}</td>
+                  <td className="num">{fmtPct(m.utilizationPct, 1)}</td>
+                  <td className="num">{fmtPct(m.borrowApyPct, 2)}</td>
+                  <td>
+                    {m.active ? (
+                      <span className="capyt-badge ok">已放量</span>
+                    ) : (
+                      <span className="capyt-badge warn">待放量 / 冒烟</span>
+                    )}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+      </div>
+    </section>
 
     <section className="panel capyt-panel" aria-label="全网活动历史曲线">
       <div className="capyt-chart-head">
@@ -769,6 +836,10 @@ export function CapYtPage({ onExpired }: { onExpired: () => void }) {
         <div><dt>PT-stcUSD</dt><dd><code>{data.contracts.pt}</code></dd></div>
         <div><dt>SY-stcUSD</dt><dd><code>{data.contracts.sy}</code></dd></div>
         <div><dt>$CAP Token</dt><dd><code>{data.contracts.capToken}</code></dd></div>
+        <div><dt>Morpho Blue</dt><dd><code>{data.contracts.morphoBlue}</code></dd></div>
+        <div><dt>Morpho PT/USDC Market ID</dt><dd><code>{data.contracts.morphoPtUsdcMarketId}</code></dd></div>
+        <div><dt>Morpho Oracle</dt><dd><code>{data.contracts.morphoPtUsdcOracle}</code></dd></div>
+        <div><dt>Pendle Router V4</dt><dd><code>{data.contracts.pendleRouter}</code></dd></div>
         <div><dt>活动窗口</dt><dd>2026-11-26 09:00 UTC → 2027-03-18 00:00 UTC（不计入官网未展示的 USDC 字段）</dd></div>
       </dl>
     </details>

@@ -1,7 +1,7 @@
 // Cap Pendle YT-stcUSD 监控页真实无头 Chrome 浏览器验收（1280×800 与 390×844，严格 CSP）。
 import assert from 'node:assert/strict';
 import { after, before, describe, test } from 'node:test';
-import { CAP_YT_CAMPAIGN } from '../../src/cap-yt/contracts.ts';
+import { CAP_YT_CAMPAIGN, CAP_YT_CONTRACTS, CAP_YT_MORPHO_CORE_MARKET } from '../../src/cap-yt/contracts.ts';
 import { createCapYtFeed } from '../../src/cap-yt/feed.ts';
 import { capYtHttp } from '../../src/cap-yt/http.ts';
 import { registerModuleHttp } from '../../src/module-routes.ts';
@@ -20,17 +20,47 @@ after(async () => { await browser?.close().catch(() => {}); });
 
 async function startCapYtPage(t, size, { empty = false } = {}) {
   let clock = Date.UTC(2026, 10, 21, 8, 0, 0);
+  const sentTests = [];
   const site = await serve(t, async h => {
     const feed = createCapYtFeed({
       dir: h.dir,
       now: () => clock,
+      alertRobotName: '测试飞书机器人',
+      alertNotify: () => true,
+      alertSendTest: async text => { sentTests.push(text); },
       clients: {
         async fetchOnchainYt(addresses) {
           const balances = new Map();
           for (const a of addresses) {
             balances.set(a, a === W1_ADDR ? 1_000_000 : a === W2_ADDR ? 150_000 : 0);
           }
-          return { endpointLabel: 'mock-rpc', totalSupply: 18_420_000, balances };
+          return {
+            endpointLabel: 'mock-rpc',
+            totalSupply: 18_420_000,
+            balances,
+            blockNumber: 22_000_100,
+            blockTimestampMs: clock,
+            morphoCoreMarket: {
+              marketId: CAP_YT_MORPHO_CORE_MARKET.marketId,
+              label: CAP_YT_MORPHO_CORE_MARKET.label,
+              isCore: true,
+              listed: true,
+              source: 'onchain',
+              collateralSymbol: 'PT-stcUSD',
+              loanSymbol: 'USDC',
+              lltv: 0.86,
+              supplyAssets: 10,
+              borrowAssets: 0,
+              liquidityAssets: 10,
+              supplyUsd: 10,
+              borrowUsd: 0,
+              liquidityUsd: 10,
+              utilization: 0,
+              supplyApy: null,
+              borrowApy: null,
+              oracle: CAP_YT_CONTRACTS.morphoPtUsdcOracle,
+            },
+          };
         },
         async fetchCapCampaign() {
           return {
@@ -97,6 +127,34 @@ async function startCapYtPage(t, size, { empty = false } = {}) {
             errors: [],
           };
         },
+        async fetchMorphoMarkets() {
+          return {
+            ok: true,
+            graphqlOk: true,
+            markets: [{
+              marketId: CAP_YT_MORPHO_CORE_MARKET.marketId,
+              label: CAP_YT_MORPHO_CORE_MARKET.label,
+              isCore: true,
+              listed: true,
+              source: 'onchain_graphql',
+              collateralSymbol: 'PT-stcUSD',
+              loanSymbol: 'USDC',
+              lltv: 0.86,
+              supplyAssets: 10,
+              borrowAssets: 0,
+              liquidityAssets: 10,
+              supplyUsd: 10,
+              borrowUsd: 0,
+              liquidityUsd: 10,
+              utilization: 0,
+              supplyApy: 0,
+              borrowApy: 0,
+              oracle: CAP_YT_CONTRACTS.morphoPtUsdcOracle,
+            }],
+            detail: 'mock',
+            error: null,
+          };
+        },
       },
       readEvmWallets: async () => empty
         ? { imported: true, wallets: [] }
@@ -160,6 +218,9 @@ async function startCapYtPage(t, size, { empty = false } = {}) {
         saveCostBasis: (walletId, costUsd) => feed.saveCostBasis(walletId, costUsd),
         saveManualHedge: input => feed.saveManualHedge(input),
         deleteManualHedge: id => feed.deleteManualHedge(id),
+        alertsView: () => feed.alertsView(),
+        saveAlerts: body => feed.saveAlerts(body),
+        testAlert: () => feed.testAlert(),
       })]),
     };
   });
@@ -171,19 +232,21 @@ async function startCapYtPage(t, size, { empty = false } = {}) {
   page.on('response', res => { if (res.status() >= 400) failedUrls.push(`${res.status()} ${new URL(res.url()).pathname}`); });
   await page.goto(site.origin + '/#/cap-yt');
   await page.getByRole('heading', { name: 'Cap Pendle YT-stcUSD' }).waitFor();
-  return { page, consoleErrors, failedUrls, advanceClock: ms => { clock += ms; } };
+  return { page, consoleErrors, failedUrls, sentTests, advanceClock: ms => { clock += ms; } };
 }
 
 describe('cap-yt browser', { concurrency: 2 }, () => {
   test('桌面 1280×800：核心面板、图表切换、成本编辑、手动对冲增删改与零地址泄露', async t => {
-    const { page, consoleErrors, failedUrls } = await startCapYtPage(t, viewport);
+    const { page, consoleErrors, failedUrls, sentTests } = await startCapYtPage(t, viewport);
 
-    // 校验核心文本与零 42 位用户地址泄露（合约折叠区未展开）
+    // 校验核心文本、Morpho 借贷池面板与零 42 位用户地址泄露（合约折叠区未展开）
     const bodyText = await page.evaluate(() => document.body.innerText);
     assert.ok(bodyText.includes('我的 YT-stcUSD 仓位'));
     assert.ok(bodyText.includes('已累计 $CAP 奖励'));
     assert.ok(bodyText.includes('主力钱包 (…1a2b)'));
     assert.ok(bodyText.includes('链上待下小时计入'));
+    assert.ok(bodyText.includes('PT-stcUSD / USDC'));
+    assert.ok(bodyText.includes('待放量 / 冒烟'));
     assert.equal(bodyText.includes(W1_ADDR), false, '页面文本绝不含用户完整 EVM 地址');
     assert.equal(bodyText.includes(W2_ADDR), false, '页面文本绝不含用户完整 EVM 地址');
 
@@ -229,6 +292,28 @@ describe('cap-yt browser', { concurrency: 2 }, () => {
     await page.getByRole('button', { name: '删除' }).first().click();
     await page.waitForFunction(() => !document.body.innerText.includes('浏览器验收已更新'));
 
+    // 展开飞书监控与告警折叠面板：启用、修改阈值保存、发送测试通知
+    await page.locator('.capyt-alerts-summary').click();
+    const alertsPanel = page.locator('.capyt-alerts-panel');
+    await alertsPanel.getByLabel(/启用飞书告警/).check();
+    await alertsPanel.getByLabel(/Implied APY 上限/).fill('17.5');
+    await alertsPanel.getByRole('button', { name: '保存告警设置' }).click();
+    await alertsPanel.getByText(/已保存并启用飞书告警/).waitFor();
+    await alertsPanel.getByText(/已开启 · 6 项/).waitFor();
+
+    await alertsPanel.getByRole('button', { name: '发送测试通知' }).click();
+    await alertsPanel.getByText(/已发送测试卡片到「测试飞书机器人」/).waitFor();
+    assert.equal(sentTests.length, 1);
+
+    // 展开态下再次确认无水平溢出与零内联 style
+    const expandedLayout = await page.evaluate(() => {
+      const overflow = document.documentElement.scrollWidth - document.documentElement.clientWidth;
+      const inlineStyles = [...document.querySelectorAll('.capyt-page [style]')].filter(el => !el.closest('.svg-plot')).length;
+      return { overflow, inlineStyles };
+    });
+    assert.ok(expandedLayout.overflow <= 1, `展开告警面板后桌面端水平溢出 ${expandedLayout.overflow}px`);
+    assert.equal(expandedLayout.inlineStyles, 0, '告警面板不允许内联 style');
+
     assert.deepEqual(failedUrls.filter(u => !/^404 \/api\/(update|host|read-token)$/.test(u)), [], `非外壳可选接口零 4xx/5xx（failedUrls=${JSON.stringify(failedUrls)}）`);
     assert.deepEqual(consoleErrors.filter(m => !m.includes('status of 404')), [], `零非预期控制台错误（consoleErrors=${JSON.stringify(consoleErrors)}）`);
   });
@@ -236,6 +321,8 @@ describe('cap-yt browser', { concurrency: 2 }, () => {
   test('移动端 390×844 与空地址引导态：无水平溢出且正常引导至资产页', async t => {
     const { page, consoleErrors, failedUrls } = await startCapYtPage(t, mobile, { empty: true });
     await page.getByText('资产模块尚未添加 EVM 钱包地址').waitFor();
+    await page.locator('.capyt-alerts-summary').click();
+    await page.locator('.capyt-alerts-panel').getByRole('button', { name: '发送测试通知' }).waitFor();
     const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
     assert.ok(overflow <= 1, `移动端水平溢出 ${overflow}px`);
     assert.deepEqual(failedUrls.filter(u => !/^404 \/api\/(update|host|read-token)$/.test(u)), [], `非外壳可选接口零 4xx/5xx（failedUrls=${JSON.stringify(failedUrls)}）`);

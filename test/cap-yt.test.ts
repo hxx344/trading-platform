@@ -599,6 +599,9 @@ test('capYtHttp 安全边界：只读令牌全路由拒绝 403，会话读写校
         saveCostBasis: (walletId, costUsd) => feed.saveCostBasis(walletId, costUsd),
         saveManualHedge: input => feed.saveManualHedge(input),
         deleteManualHedge: id => feed.deleteManualHedge(id),
+        alertsView: () => feed.alertsView(),
+        saveAlerts: body => feed.saveAlerts(body),
+        testAlert: () => feed.testAlert(),
       })]),
     });
     const { base } = await listenServer(server);
@@ -624,6 +627,9 @@ test('capYtHttp 安全边界：只读令牌全路由拒绝 403，会话读写校
         ['POST', '/api/cap-yt/cost-basis', { walletId: W1_ID, costUsd: 100 }],
         ['POST', '/api/cap-yt/hedges/save', { venue: 'Gate', qty: 10, entryPriceUsd: null, note: '' }],
         ['POST', '/api/cap-yt/hedges/delete', { id: 'x' }],
+        ['GET', '/api/cap-yt/alerts', undefined],
+        ['POST', '/api/cap-yt/alerts/config', { expectedRevision: 0, config: {} }],
+        ['POST', '/api/cap-yt/alerts/test', {}],
       ] as const) {
         const res = await fetch(base + path, {
           method,

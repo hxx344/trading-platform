@@ -7,23 +7,38 @@
 import { anySignal } from '../any-signal.mjs';
 import {
   ABI_SELECTORS,
+  decodeAddress,
   decodeAggregate3,
+  decodeMorphoMarket,
   decodeUint256,
   encodeAddress,
   encodeAggregate3,
+  encodeBytes32,
   encodeCall,
+  parseRawBigInt,
   scaleBigInt,
   type Multicall3Call,
 } from '../apyx/abi.ts';
 import { resolveEthRpcUrls, rpcEndpointLabel } from '../apyx/contracts.ts';
 import { createKeepAliveFetch, type EthFetchImpl } from '../eth/http-pool.ts';
 import { readJsonResponse } from '../vendor/response.mjs';
+import type {
+  MorphoCreateMarketLogEvent,
+  MorphoCreateScanResult,
+  PtTransferLogEvent,
+  PtTransferScanResult,
+} from './alerts.ts';
 import {
   CAP_YT_CAMPAIGN,
   CAP_YT_CONTRACTS,
   CAP_YT_DECIMALS,
+  CAP_YT_LOG_CHUNK_BLOCKS,
+  CAP_YT_LOG_MAX_CHUNKS_PER_POLL,
+  CAP_YT_MORPHO_CORE_MARKET,
   CAP_YT_URLS,
+  ERC20_TRANSFER_TOPIC,
   isCapPerpSymbol,
+  MORPHO_CREATE_MARKET_TOPIC,
   sanitizeCapYtError,
 } from './contracts.ts';
 import {
@@ -33,16 +48,48 @@ import {
   type CapYtHistoryPoint,
   type CapYtHistoryRange,
   type CapYtMarketInput,
+  type CapYtMorphoMarketInput,
 } from './model.ts';
 
 const MAX_JSON_BYTES = 4 * 1024 * 1024;
+const MAX_MORPHO_BYTES = 2 * 1024 * 1024;
 const DEFAULT_HTTP_TIMEOUT_MS = 10_000;
+const MORPHO_TIMEOUT_MS = 8_000;
 const DEFAULT_RPC_PER_URL_TIMEOUT_MS = 7_000;
 const DEFAULT_RPC_BUDGET_MS = 16_000;
 const RPC_COOLDOWN_MS = 45_000;
+const MORPHO_ERROR_COOLDOWN_MS = 30_000;
+const MORPHO_RATE_LIMIT_COOLDOWN_MS = 45_000;
+const LOG_ERROR_COOLDOWN_MS = 30_000;
+const LOG_RATE_LIMIT_COOLDOWN_MS = 45_000;
 const PLATFORM_PRICE_STALE_MS = 180_000;
 const PLATFORM_FUNDING_STALE_MS = 300_000;
 const MAX_FUTURE_MS = 60_000;
+
+const MORPHO_PT_QUERY = `
+query CapYtMorphoMarkets($addrs: [String!]!) {
+  markets(first: 50, orderBy: UniqueKey, orderDirection: Asc, where: { chainId_in: [1], collateralAssetAddress_in: $addrs }) {
+    items {
+      marketId
+      listed
+      lltv
+      oracleAddress
+      collateralAsset { address symbol decimals }
+      loanAsset { address symbol decimals }
+      state {
+        supplyAssets
+        borrowAssets
+        liquidityAssets
+        supplyAssetsUsd
+        borrowAssetsUsd
+        liquidityAssetsUsd
+        utilization
+        supplyApy
+        borrowApy
+      }
+    }
+  }
+}`.trim();
 
 export interface CapPerpetualQuoteInput {
   exchange: string;
@@ -68,6 +115,17 @@ export interface OnchainYtReadResult {
   endpointLabel: string;
   totalSupply: number | null;
   balances: ReadonlyMap<string, number | null>;
+  blockNumber?: number | null;
+  blockTimestamp?: number | null;
+  morphoCore?: CapYtMorphoMarketInput | null;
+}
+
+export interface CapYtMorphoFetchOutcome {
+  ok: boolean;
+  graphqlOk: boolean;
+  markets: CapYtMorphoMarketInput[];
+  detail: string;
+  error: string | null;
 }
 
 export interface CapAccountApiResult {
@@ -92,6 +150,9 @@ export interface CapYtClients {
   fetchCapTimeseries(range: CapYtHistoryRange, signal?: AbortSignal): Promise<CapYtHistoryPoint[]>;
   fetchPendleMarket(signal?: AbortSignal): Promise<Omit<CapYtMarketInput, 'capPriceUsd' | 'capPriceSource'>>;
   fetchCapPriceAndFunding(platformQuotes: readonly CapPerpetualQuoteInput[], signal?: AbortSignal): Promise<CapPriceFundingResult>;
+  fetchMorphoMarkets?(onchainCore: CapYtMorphoMarketInput | null, signal?: AbortSignal): Promise<CapYtMorphoFetchOutcome>;
+  fetchPtTransfers?(fromBlock: number, toBlock: number, signal?: AbortSignal): Promise<PtTransferScanResult>;
+  fetchMorphoCreateMarkets?(fromBlock: number, toBlock: number, signal?: AbortSignal): Promise<MorphoCreateScanResult>;
 }
 
 export interface CapYtClientsOptions {
@@ -188,11 +249,20 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
     ? { urls: [...options.rpcUrls], customUrl: null }
     : resolveEthRpcUrls(process.env.CAP_YT_ETH_RPC_URL ?? process.env.APYX_ETH_RPC_URL);
   const rpcCooldownUntil = new Map<string, number>();
+  const logCooldownUntil = new Map<string, number>();
+  let morphoCooldownUntil = 0;
 
   async function fetchOnchainYt(addresses: readonly string[], signal?: AbortSignal): Promise<OnchainYtReadResult> {
     const validAddrs = [...new Set(addresses.map(a => a.trim().toLowerCase()).filter(a => /^0x[0-9a-f]{40}$/.test(a)))];
     const calls: Multicall3Call[] = [
       { target: CAP_YT_CONTRACTS.yt, allowFailure: true, callData: encodeCall(ABI_SELECTORS.totalSupply) },
+      { target: CAP_YT_CONTRACTS.multicall3, allowFailure: true, callData: encodeCall(ABI_SELECTORS.getBlockNumber) },
+      { target: CAP_YT_CONTRACTS.multicall3, allowFailure: true, callData: encodeCall(ABI_SELECTORS.getCurrentBlockTimestamp) },
+      {
+        target: CAP_YT_CONTRACTS.morphoBlue,
+        allowFailure: true,
+        callData: encodeCall(ABI_SELECTORS.morphoMarket, [encodeBytes32(CAP_YT_MORPHO_CORE_MARKET.marketId)]),
+      },
       ...validAddrs.map(addr => ({
         target: CAP_YT_CONTRACTS.yt,
         allowFailure: true,
@@ -238,16 +308,60 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
         const totalSupply = supplyRes.success && supplyRes.returnData.length >= 66
           ? scaleBigInt(decodeUint256(supplyRes.returnData), CAP_YT_DECIMALS)
           : null;
+        const blockRes = results[1]!;
+        const rawBlock = blockRes.success && blockRes.returnData.length >= 66 ? decodeUint256(blockRes.returnData) : null;
+        const blockNumber = rawBlock !== null && rawBlock > 0n && rawBlock <= BigInt(Number.MAX_SAFE_INTEGER)
+          ? Number(rawBlock)
+          : null;
+        const tsRes = results[2]!;
+        const rawTs = tsRes.success && tsRes.returnData.length >= 66 ? decodeUint256(tsRes.returnData) : null;
+        const blockTimestamp = rawTs !== null && rawTs > 0n && rawTs <= BigInt(Math.floor(Number.MAX_SAFE_INTEGER / 1000))
+          ? Number(rawTs) * 1_000
+          : null;
+        const morphoRes = results[3]!;
+        let morphoCore: CapYtMorphoMarketInput | null = null;
+        if (morphoRes.success && morphoRes.returnData.length >= 386) {
+          try {
+            const m = decodeMorphoMarket(morphoRes.returnData);
+            const supplyAssets = roundNum(scaleBigInt(m.totalSupplyAssets, CAP_YT_MORPHO_CORE_MARKET.loanDecimals, 4), 2);
+            const borrowAssets = roundNum(scaleBigInt(m.totalBorrowAssets, CAP_YT_MORPHO_CORE_MARKET.loanDecimals, 4), 2);
+            const liqRaw = m.totalSupplyAssets > m.totalBorrowAssets ? m.totalSupplyAssets - m.totalBorrowAssets : 0n;
+            const liquidityAssets = roundNum(scaleBigInt(liqRaw, CAP_YT_MORPHO_CORE_MARKET.loanDecimals, 4), 2);
+            const utilization = m.totalSupplyAssets > 0n
+              ? roundNum(Math.min(1, Number((m.totalBorrowAssets * 100_000n) / m.totalSupplyAssets) / 100_000), 5)
+              : 0;
+            morphoCore = {
+              marketId: CAP_YT_MORPHO_CORE_MARKET.marketId.toLowerCase(),
+              label: CAP_YT_MORPHO_CORE_MARKET.label,
+              isCore: true,
+              listed: null,
+              source: 'onchain',
+              collateralSymbol: CAP_YT_MORPHO_CORE_MARKET.collateralSymbol,
+              loanSymbol: CAP_YT_MORPHO_CORE_MARKET.loanSymbol,
+              lltv: CAP_YT_MORPHO_CORE_MARKET.lltv,
+              supplyAssets,
+              borrowAssets,
+              liquidityAssets,
+              supplyUsd: supplyAssets,
+              borrowUsd: borrowAssets,
+              liquidityUsd: liquidityAssets,
+              utilization,
+              borrowApy: null,
+              supplyApy: null,
+              oracle: CAP_YT_MORPHO_CORE_MARKET.oracle,
+            };
+          } catch { /* ignore decode failure */ }
+        }
         const balances = new Map<string, number | null>();
         for (let i = 0; i < validAddrs.length; i++) {
-          const item = results[i + 1]!;
+          const item = results[i + 4]!;
           const bal = item.success && item.returnData.length >= 66
             ? scaleBigInt(decodeUint256(item.returnData), CAP_YT_DECIMALS)
             : null;
           balances.set(validAddrs[i]!, bal);
         }
         rpcCooldownUntil.delete(url);
-        return { endpointLabel: label, totalSupply, balances };
+        return { endpointLabel: label, totalSupply, balances, blockNumber, blockTimestamp, morphoCore };
       } catch (error) {
         if (signal?.aborted) {
           throw error;
@@ -583,6 +697,400 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
     return { capPriceUsd, capPriceSource, funding, errors };
   }
 
+  function parseLltvValue(raw: unknown): number | null {
+    const bi = parseRawBigInt(raw);
+    if (bi !== null && bi > 1n) {
+      return roundNum(scaleBigInt(bi, 18, 4), 4);
+    }
+    const n = toFinite(raw);
+    if (n !== null && n > 0 && n <= 1) return roundNum(n, 4);
+    return null;
+  }
+
+  function mergeCapYtMorphoMarkets(
+    graphqlMarkets: readonly CapYtMorphoMarketInput[],
+    onchainCore: CapYtMorphoMarketInput | null,
+  ): CapYtMorphoMarketInput[] {
+    const coreId = CAP_YT_MORPHO_CORE_MARKET.marketId.toLowerCase();
+    const byId = new Map<string, CapYtMorphoMarketInput>();
+    for (const m of graphqlMarkets) {
+      byId.set(m.marketId.toLowerCase(), { ...m, marketId: m.marketId.toLowerCase(), isCore: m.marketId.toLowerCase() === coreId });
+    }
+    if (onchainCore) {
+      const idLower = onchainCore.marketId.toLowerCase();
+      const gql = byId.get(idLower);
+      if (!gql) {
+        byId.set(idLower, { ...onchainCore, marketId: idLower, isCore: true });
+      } else {
+        byId.set(idLower, {
+          ...gql,
+          isCore: true,
+          source: 'onchain_graphql',
+          supplyAssets: onchainCore.supplyAssets ?? gql.supplyAssets,
+          borrowAssets: onchainCore.borrowAssets ?? gql.borrowAssets,
+          liquidityAssets: onchainCore.liquidityAssets ?? gql.liquidityAssets,
+          supplyUsd: onchainCore.supplyUsd ?? gql.supplyUsd,
+          borrowUsd: onchainCore.borrowUsd ?? gql.borrowUsd,
+          liquidityUsd: onchainCore.liquidityUsd ?? gql.liquidityUsd,
+          utilization: onchainCore.utilization ?? gql.utilization,
+          oracle: gql.oracle ?? onchainCore.oracle,
+        });
+      }
+    }
+    return [...byId.values()].sort((a, b) => {
+      if (a.isCore !== b.isCore) return a.isCore ? -1 : 1;
+      const diff = (b.supplyUsd ?? 0) - (a.supplyUsd ?? 0);
+      if (diff !== 0) return diff;
+      return a.marketId < b.marketId ? -1 : 1;
+    });
+  }
+
+  async function fetchMorphoMarkets(
+    onchainCore: CapYtMorphoMarketInput | null,
+    signal?: AbortSignal,
+  ): Promise<CapYtMorphoFetchOutcome> {
+    const coreFallback = mergeCapYtMorphoMarkets([], onchainCore);
+    if (now() < morphoCooldownUntil) {
+      return {
+        ok: coreFallback.length > 0,
+        graphqlOk: false,
+        markets: coreFallback,
+        detail: coreFallback.length > 0 ? `链上核心池 ${coreFallback.length} 池（GraphQL 冷却中）` : 'Morpho GraphQL 冷却中',
+        error: coreFallback.length > 0 ? null : 'Morpho GraphQL 冷却中',
+      };
+    }
+
+    const reqSignal = anySignal(signal ? [signal] : [], MORPHO_TIMEOUT_MS);
+    try {
+      const response = await fetcher(CAP_YT_URLS.morphoGraphqlUrl, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', accept: 'application/json' },
+        body: JSON.stringify({
+          query: MORPHO_PT_QUERY,
+          variables: { addrs: [CAP_YT_CONTRACTS.pt] },
+        }),
+        redirect: 'error',
+        signal: reqSignal,
+      });
+      if (!response.ok) {
+        try { await response.body?.cancel(); } catch { /* ignore */ }
+        if (response.status === 429) {
+          morphoCooldownUntil = now() + MORPHO_RATE_LIMIT_COOLDOWN_MS;
+          throw new Error('Morpho GraphQL 限流（HTTP 429）');
+        }
+        morphoCooldownUntil = now() + MORPHO_ERROR_COOLDOWN_MS;
+        throw new Error(`Morpho GraphQL 请求失败（HTTP ${response.status}）`);
+      }
+      const payload = await readJsonResponse(response, { maxBytes: MAX_MORPHO_BYTES, signal: reqSignal }) as {
+        data?: { markets?: { items?: unknown[] } };
+        errors?: unknown[];
+      } | null;
+      if (payload?.errors && Array.isArray(payload.errors) && payload.errors.length > 0) {
+        morphoCooldownUntil = now() + MORPHO_ERROR_COOLDOWN_MS;
+        throw new Error('Morpho GraphQL 返回查询异常');
+      }
+      const items = payload?.data?.markets?.items;
+      if (!Array.isArray(items)) {
+        morphoCooldownUntil = now() + MORPHO_ERROR_COOLDOWN_MS;
+        throw new Error('Morpho GraphQL 缺少市场列表');
+      }
+
+      const parsed: CapYtMorphoMarketInput[] = [];
+      const coreId = CAP_YT_MORPHO_CORE_MARKET.marketId.toLowerCase();
+      for (const rawItem of items.slice(0, 50)) {
+        if (!isRecord(rawItem)) continue;
+        const marketId = typeof rawItem.marketId === 'string' && /^0x[0-9a-fA-F]{64}$/.test(rawItem.marketId)
+          ? rawItem.marketId.toLowerCase()
+          : null;
+        if (!marketId) continue;
+        const col = isRecord(rawItem.collateralAsset) ? rawItem.collateralAsset : null;
+        const loan = isRecord(rawItem.loanAsset) ? rawItem.loanAsset : null;
+        if (!col || !loan) continue;
+        const colSymbol = typeof col.symbol === 'string' && col.symbol.trim() ? col.symbol.trim() : 'PT-stcUSD';
+        const loanSymbol = typeof loan.symbol === 'string' && loan.symbol.trim() ? loan.symbol.trim() : 'UNKNOWN';
+        const loanDec = typeof loan.decimals === 'number' && Number.isInteger(loan.decimals) && loan.decimals >= 0 && loan.decimals <= 36
+          ? loan.decimals
+          : 18;
+        const st = isRecord(rawItem.state) ? rawItem.state : null;
+        const rawSupply = parseRawBigInt(st?.supplyAssets);
+        const rawBorrow = parseRawBigInt(st?.borrowAssets);
+        const rawLiq = parseRawBigInt(st?.liquidityAssets);
+        const supplyAssets = rawSupply !== null ? roundNum(scaleBigInt(rawSupply, loanDec, 4), 2) : null;
+        const borrowAssets = rawBorrow !== null ? roundNum(scaleBigInt(rawBorrow, loanDec, 4), 2) : null;
+        const liquidityAssets = rawLiq !== null
+          ? roundNum(scaleBigInt(rawLiq, loanDec, 4), 2)
+          : (supplyAssets !== null && borrowAssets !== null ? roundNum(Math.max(0, supplyAssets - borrowAssets), 2) : null);
+        const supplyUsd = roundNum(toNonNeg(st?.supplyAssetsUsd), 2);
+        const borrowUsd = roundNum(toNonNeg(st?.borrowAssetsUsd), 2);
+        const liquidityUsd = roundNum(toNonNeg(st?.liquidityAssetsUsd), 2);
+        const utilRaw = toNonNeg(st?.utilization);
+        const utilization = utilRaw !== null
+          ? roundNum(Math.min(1, utilRaw), 5)
+          : (supplyAssets !== null && supplyAssets > 0 && borrowAssets !== null ? roundNum(Math.min(1, borrowAssets / supplyAssets), 5) : null);
+        const oracle = typeof rawItem.oracleAddress === 'string' && /^0x[0-9a-fA-F]{40}$/.test(rawItem.oracleAddress)
+          ? rawItem.oracleAddress.toLowerCase()
+          : null;
+
+        parsed.push({
+          marketId,
+          label: `${colSymbol} / ${loanSymbol}`,
+          isCore: marketId === coreId,
+          listed: typeof rawItem.listed === 'boolean' ? rawItem.listed : null,
+          source: 'graphql',
+          collateralSymbol: colSymbol,
+          loanSymbol,
+          lltv: parseLltvValue(rawItem.lltv),
+          supplyAssets,
+          borrowAssets,
+          liquidityAssets,
+          supplyUsd,
+          borrowUsd,
+          liquidityUsd,
+          utilization,
+          borrowApy: roundNum(toFinite(st?.borrowApy), 5),
+          supplyApy: roundNum(toFinite(st?.supplyApy), 5),
+          oracle,
+        });
+      }
+
+      const merged = mergeCapYtMorphoMarkets(parsed, onchainCore);
+      return {
+        ok: true,
+        graphqlOk: true,
+        markets: merged,
+        detail: `${onchainCore ? '链上 + GraphQL' : 'GraphQL'} ${merged.length} 池`,
+        error: null,
+      };
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      if (now() >= morphoCooldownUntil) morphoCooldownUntil = now() + MORPHO_ERROR_COOLDOWN_MS;
+      const errText = sanitizeCapYtError(error, 'Morpho GraphQL 读取失败');
+      return {
+        ok: coreFallback.length > 0,
+        graphqlOk: false,
+        markets: coreFallback,
+        detail: coreFallback.length > 0 ? `链上核心池 ${coreFallback.length} 池（GraphQL 降级）` : errText,
+        error: coreFallback.length > 0 ? null : errText,
+      };
+    }
+  }
+
+  function parseHexUint(raw: unknown): number | null {
+    if (typeof raw !== 'string' || !/^0x[0-9a-fA-F]+$/.test(raw)) return null;
+    try {
+      const bi = BigInt(raw);
+      if (bi < 0n || bi > BigInt(Number.MAX_SAFE_INTEGER)) return null;
+      return Number(bi);
+    } catch {
+      return null;
+    }
+  }
+
+  async function requestRpcGetLogsChunk(
+    filter: { address: string; fromBlock: number; toBlock: number; topics: readonly string[] },
+    signal?: AbortSignal,
+    budgetMs = rpcBudgetMs,
+  ): Promise<{ label: string; logs: unknown[] }> {
+    const body = JSON.stringify({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'eth_getLogs',
+      params: [{
+        address: filter.address,
+        fromBlock: `0x${filter.fromBlock.toString(16)}`,
+        toBlock: `0x${filter.toBlock.toString(16)}`,
+        topics: filter.topics,
+      }],
+    });
+    const t0 = now();
+    const candidates = resolvedRpc.urls.filter(u => (logCooldownUntil.get(u) ?? 0) <= t0);
+    const ordered = candidates.length > 0 ? candidates : resolvedRpc.urls;
+    const budgetSignal = anySignal(signal ? [signal] : [], Math.max(500, budgetMs));
+    let lastErr = 'eth_getLogs 暂不可用';
+
+    for (const url of ordered) {
+      if (budgetSignal.aborted) break;
+      const label = rpcEndpointLabel(url, url === resolvedRpc.customUrl);
+      try {
+        const res = await fetcher(url, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', accept: 'application/json' },
+          body,
+          signal: anySignal([budgetSignal], rpcPerUrlTimeoutMs),
+        });
+        if (!res.ok) {
+          try { await res.body?.cancel(); } catch { /* ignore */ }
+          logCooldownUntil.set(url, now() + (res.status === 429 ? LOG_RATE_LIMIT_COOLDOWN_MS : LOG_ERROR_COOLDOWN_MS));
+          lastErr = `ETH RPC(${label}) HTTP ${res.status}`;
+          continue;
+        }
+        const raw = await readJsonResponse(res, { maxBytes: MAX_MORPHO_BYTES, signal: budgetSignal });
+        if (!isRecord(raw) || !Array.isArray(raw.result)) {
+          const msg = isRecord(raw) && isRecord(raw.error) && typeof raw.error.message === 'string'
+            ? raw.error.message
+            : 'eth_getLogs 返回格式无效';
+          throw new Error(msg);
+        }
+        if (raw.result.length > 4_000) {
+          throw new Error('eth_getLogs 返回条数超过上限');
+        }
+        logCooldownUntil.delete(url);
+        return { label, logs: raw.result };
+      } catch (error) {
+        if (signal?.aborted) throw error;
+        logCooldownUntil.set(url, now() + LOG_ERROR_COOLDOWN_MS);
+        lastErr = sanitizeCapYtError(error, `ETH RPC(${label}) 日志扫描失败`);
+      }
+    }
+    throw new Error(lastErr);
+  }
+
+  async function fetchPtTransfers(
+    fromBlock: number,
+    toBlock: number,
+    signal?: AbortSignal,
+  ): Promise<PtTransferScanResult> {
+    if (!Number.isSafeInteger(fromBlock) || !Number.isSafeInteger(toBlock) || fromBlock <= 0 || toBlock < fromBlock) {
+      throw new Error('无效的 PT 日志扫描区块范围');
+    }
+    const maxSpan = CAP_YT_LOG_CHUNK_BLOCKS * CAP_YT_LOG_MAX_CHUNKS_PER_POLL;
+    const truncated = toBlock - fromBlock + 1 > maxSpan;
+    const effectiveFrom = truncated ? toBlock - maxSpan + 1 : fromBlock;
+    const droppedBlocks = truncated ? effectiveFrom - fromBlock : 0;
+    const ptLower = CAP_YT_CONTRACTS.pt.toLowerCase();
+    const events: PtTransferLogEvent[] = [];
+    let lastLabel = 'rpc';
+    const deadline = now() + rpcBudgetMs;
+
+    for (let cursor = effectiveFrom; cursor <= toBlock; cursor += CAP_YT_LOG_CHUNK_BLOCKS) {
+      if (signal?.aborted) throw signal.reason ?? new DOMException('已中止', 'AbortError');
+      const chunkEnd = Math.min(toBlock, cursor + CAP_YT_LOG_CHUNK_BLOCKS - 1);
+      const remaining = deadline - now();
+      if (remaining <= 200) throw new Error('PT 日志扫描超出单轮时限');
+      const { label, logs } = await requestRpcGetLogsChunk({
+        address: CAP_YT_CONTRACTS.pt,
+        fromBlock: cursor,
+        toBlock: chunkEnd,
+        topics: [ERC20_TRANSFER_TOPIC],
+      }, signal, remaining);
+      lastLabel = label;
+
+      for (const item of logs) {
+        if (!isRecord(item) || item.removed === true) continue;
+        if (typeof item.address !== 'string' || item.address.toLowerCase() !== ptLower) continue;
+        const txHash = typeof item.transactionHash === 'string' && /^0x[0-9a-fA-F]{64}$/.test(item.transactionHash)
+          ? item.transactionHash.toLowerCase()
+          : null;
+        const blockNum = parseHexUint(item.blockNumber);
+        const logIndex = parseHexUint(item.logIndex);
+        if (!txHash || blockNum === null || logIndex === null || blockNum < cursor || blockNum > chunkEnd) continue;
+        if (!Array.isArray(item.topics) || item.topics.length < 3 || typeof item.data !== 'string' || item.data.length < 66) continue;
+        const t0 = typeof item.topics[0] === 'string' ? item.topics[0].toLowerCase() : '';
+        const t1 = typeof item.topics[1] === 'string' ? item.topics[1] : '';
+        const t2 = typeof item.topics[2] === 'string' ? item.topics[2] : '';
+        if (t0 !== ERC20_TRANSFER_TOPIC || !/^0x[0-9a-fA-F]{64}$/.test(t1) || !/^0x[0-9a-fA-F]{64}$/.test(t2)) continue;
+        try {
+          const from = `0x${t1.slice(-40).toLowerCase()}`;
+          const to = `0x${t2.slice(-40).toLowerCase()}`;
+          const amountPtRaw = decodeUint256(item.data, 0);
+          if (amountPtRaw <= 0n) continue;
+          const amountPt = roundNum(scaleBigInt(amountPtRaw, CAP_YT_DECIMALS, 4), 2) ?? 0;
+          events.push({ blockNumber: blockNum, logIndex, txHash, from, to, amountPtRaw, amountPt });
+        } catch { /* skip malformed log */ }
+      }
+    }
+
+    events.sort((a, b) => a.blockNumber - b.blockNumber || a.logIndex - b.logIndex);
+    return {
+      events,
+      scannedFromBlock: effectiveFrom,
+      scannedToBlock: toBlock,
+      truncated,
+      droppedBlocks,
+      endpointLabel: lastLabel,
+    };
+  }
+
+  async function fetchMorphoCreateMarkets(
+    fromBlock: number,
+    toBlock: number,
+    signal?: AbortSignal,
+  ): Promise<MorphoCreateScanResult> {
+    if (!Number.isSafeInteger(fromBlock) || !Number.isSafeInteger(toBlock) || fromBlock <= 0 || toBlock < fromBlock) {
+      throw new Error('无效的 Morpho CreateMarket 扫描区块范围');
+    }
+    const maxSpan = CAP_YT_LOG_CHUNK_BLOCKS * CAP_YT_LOG_MAX_CHUNKS_PER_POLL;
+    const truncated = toBlock - fromBlock + 1 > maxSpan;
+    const effectiveFrom = truncated ? toBlock - maxSpan + 1 : fromBlock;
+    const droppedBlocks = truncated ? effectiveFrom - fromBlock : 0;
+    const morphoLower = CAP_YT_CONTRACTS.morphoBlue.toLowerCase();
+    const ptLower = CAP_YT_CONTRACTS.pt.toLowerCase();
+    const events: MorphoCreateMarketLogEvent[] = [];
+    let lastLabel = 'rpc';
+    const deadline = now() + rpcBudgetMs;
+
+    for (let cursor = effectiveFrom; cursor <= toBlock; cursor += CAP_YT_LOG_CHUNK_BLOCKS) {
+      if (signal?.aborted) throw signal.reason ?? new DOMException('已中止', 'AbortError');
+      const chunkEnd = Math.min(toBlock, cursor + CAP_YT_LOG_CHUNK_BLOCKS - 1);
+      const remaining = deadline - now();
+      if (remaining <= 200) throw new Error('Morpho CreateMarket 扫描超出单轮时限');
+      const { label, logs } = await requestRpcGetLogsChunk({
+        address: CAP_YT_CONTRACTS.morphoBlue,
+        fromBlock: cursor,
+        toBlock: chunkEnd,
+        topics: [MORPHO_CREATE_MARKET_TOPIC],
+      }, signal, remaining);
+      lastLabel = label;
+
+      for (const item of logs) {
+        if (!isRecord(item) || item.removed === true) continue;
+        if (typeof item.address !== 'string' || item.address.toLowerCase() !== morphoLower) continue;
+        const txHash = typeof item.transactionHash === 'string' && /^0x[0-9a-fA-F]{64}$/.test(item.transactionHash)
+          ? item.transactionHash.toLowerCase()
+          : null;
+        const blockNum = parseHexUint(item.blockNumber);
+        const logIndex = parseHexUint(item.logIndex);
+        if (!txHash || blockNum === null || logIndex === null || blockNum < cursor || blockNum > chunkEnd) continue;
+        if (!Array.isArray(item.topics) || item.topics.length < 2 || typeof item.data !== 'string' || item.data.length < 322) continue;
+        const t0 = typeof item.topics[0] === 'string' ? item.topics[0].toLowerCase() : '';
+        const marketId = typeof item.topics[1] === 'string' && /^0x[0-9a-fA-F]{64}$/.test(item.topics[1])
+          ? item.topics[1].toLowerCase()
+          : null;
+        if (t0 !== MORPHO_CREATE_MARKET_TOPIC || !marketId) continue;
+        try {
+          const loanToken = decodeAddress(item.data, 0);
+          const collateralToken = decodeAddress(item.data, 1);
+          if (collateralToken !== ptLower) continue;
+          const oracle = decodeAddress(item.data, 2);
+          const irm = decodeAddress(item.data, 3);
+          const lltvRaw = decodeUint256(item.data, 4);
+          const lltv = roundNum(scaleBigInt(lltvRaw, 18, 4), 4) ?? 0;
+          events.push({
+            blockNumber: blockNum,
+            logIndex,
+            txHash,
+            marketId,
+            loanToken,
+            collateralToken,
+            oracle,
+            irm,
+            lltv,
+          });
+        } catch { /* skip malformed log */ }
+      }
+    }
+
+    events.sort((a, b) => a.blockNumber - b.blockNumber || a.logIndex - b.logIndex);
+    return {
+      events,
+      scannedFromBlock: effectiveFrom,
+      scannedToBlock: toBlock,
+      truncated,
+      droppedBlocks,
+      endpointLabel: lastLabel,
+    };
+  }
+
   return {
     fetchOnchainYt,
     fetchCapCampaign,
@@ -590,5 +1098,8 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
     fetchCapTimeseries,
     fetchPendleMarket,
     fetchCapPriceAndFunding,
+    fetchMorphoMarkets,
+    fetchPtTransfers,
+    fetchMorphoCreateMarkets,
   };
 }

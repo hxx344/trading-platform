@@ -7,6 +7,8 @@ import { anySignal } from '../any-signal.mjs';
 import { untilAborted } from '../until-aborted.ts';
 import type { AssetEvmWalletsResult } from '../asset/store.ts';
 import type { HubPositions } from '../asset/positions-types.ts';
+import type { FeishuCard } from '../service/feishu-card.ts';
+import { createCapYtAlertEngine, type CapYtAlertsView } from './alerts.ts';
 import { CAP_YT_CAMPAIGN, sanitizeCapYtError } from './contracts.ts';
 import { createCapYtClients, type CapAccountApiResult, type CapPerpetualQuoteInput, type CapYtClients } from './clients.ts';
 import {
@@ -19,6 +21,7 @@ import {
   type CapYtHistoryRange,
   type CapYtHistoryView,
   type CapYtMarketInput,
+  type CapYtMorphoMarketInput,
   type CapYtRefreshResult,
   type CapYtSnapshotView,
   type CapYtSourceHealth,
@@ -36,6 +39,7 @@ export const CAP_YT_STALE_AFTER_MS = 180_000;
 // 读取时按当前时刻重算按时间外推的字段（已累计 $CAP、全网累计已发、剩余池、剩余天数），避免两次采集之间数值冻结。
 const CAP_YT_VIEW_REBUILD_MS = 1_000;
 const CAP_YT_TIMESERIES_TTL_MS = 5 * 60_000;
+const CAP_YT_MORPHO_GRAPHQL_MIN_INTERVAL_MS = 60_000;
 
 export interface CapYtLoopContext {
   stopped(): boolean;
@@ -49,6 +53,9 @@ export interface CapYtFeedOptions {
   readEvmWallets?: () => Promise<AssetEvmWalletsResult>;
   readAssetPositions?: () => Promise<HubPositions>;
   perpetualQuotes?: () => readonly CapPerpetualQuoteInput[];
+  alertRobotName?: string | null;
+  alertNotify?: (text: string, card?: FeishuCard) => boolean;
+  alertSendTest?: (text: string, card?: FeishuCard) => Promise<void>;
   now?: () => number;
   log?: (line: string) => void;
   activePollMs?: number;
@@ -56,16 +63,20 @@ export interface CapYtFeedOptions {
   activeViewerTtlMs?: number;
   refreshCooldownMs?: number;
   staleAfterMs?: number;
+  morphoGraphqlMinIntervalMs?: number;
 }
 
 export interface CapYtFeed {
   view(options?: { touch?: boolean }): CapYtSnapshotView;
   history(range: CapYtHistoryRange, signal?: AbortSignal): Promise<CapYtHistoryView>;
   refreshNow(signal?: AbortSignal): Promise<CapYtRefreshResult>;
-  pollOnce(signal?: AbortSignal): Promise<CapYtSnapshotView>;
+  pollOnce(signal?: AbortSignal, options?: { forceMorpho?: boolean }): Promise<CapYtSnapshotView>;
   saveCostBasis(walletId: string, costUsd: number | null): CapYtSnapshotView;
   saveManualHedge(input: { id?: string; venue: string; qty: number; entryPriceUsd: number | null; note: string }): CapYtSnapshotView;
   deleteManualHedge(id: string): CapYtSnapshotView;
+  alertsView(): CapYtAlertsView;
+  saveAlerts(body: unknown): CapYtAlertsView;
+  testAlert(): Promise<{ ok: true; robot: string; sentAt: number }>;
   loop(context: CapYtLoopContext): Promise<void>;
   shutdown(): void;
   close(): void;
@@ -82,6 +93,7 @@ interface LastCollectedState {
   wallets: Omit<CapYtWalletInput, 'costUsd'>[];
   autoHedges: CapYtHedgePositionView[];
   funding: CapYtFundingVenueView[];
+  morphoMarkets: CapYtMorphoMarketInput[];
   sources: CapYtSnapshotView['sources'];
 }
 
@@ -124,6 +136,7 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
   const activeViewerTtlMs = options.activeViewerTtlMs ?? CAP_YT_ACTIVE_VIEWER_TTL_MS;
   const refreshCooldownMs = options.refreshCooldownMs ?? CAP_YT_REFRESH_COOLDOWN_MS;
   const staleAfterMs = options.staleAfterMs ?? CAP_YT_STALE_AFTER_MS;
+  const morphoGraphqlMinIntervalMs = options.morphoGraphqlMinIntervalMs ?? CAP_YT_MORPHO_GRAPHQL_MIN_INTERVAL_MS;
 
   const store = options.store ?? createCapYtStore({ dir: options.dir, log });
   const clients = options.clients ?? createCapYtClients({ now });
@@ -132,8 +145,27 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
   const stopController = new AbortController();
   let lastViewerAt = 0;
   let lastManualRefreshAt = 0;
+  let lastMorphoGraphqlAt = 0;
   let inflightPoll: Promise<CapYtSnapshotView> | null = null;
   let wakeTimer: (() => void) | null = null;
+
+  function wake(): void {
+    const fn = wakeTimer;
+    wakeTimer = null;
+    fn?.();
+  }
+
+  const alerts = createCapYtAlertEngine({
+    store,
+    robotName: options.alertRobotName ?? null,
+    notify: options.alertNotify,
+    sendTest: options.alertSendTest,
+    now,
+    log,
+    onEnabledChange(enabled) {
+      if (enabled) wake();
+    },
+  });
 
   let collected: LastCollectedState = {
     collectedAt: now(),
@@ -146,12 +178,14 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
     wallets: [],
     autoHedges: [],
     funding: [],
+    morphoMarkets: [],
     sources: {
       rpc: emptyHealth(),
       cap: emptyHealth(),
       pendle: emptyHealth(),
       price: emptyHealth(),
       asset: emptyHealth(),
+      morpho: emptyHealth(),
     },
   };
 
@@ -179,6 +213,8 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
       autoHedges: collected.autoHedges,
       manualHedges,
       funding: collected.funding,
+      morphoMarkets: collected.morphoMarkets,
+      alertsSummary: alerts.summary(),
       sources: collected.sources,
       storage: store.status(),
     });
@@ -186,17 +222,38 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
 
   let cachedSnapshot: CapYtSnapshotView = rebuildSnapshot(collected.collectedAt);
 
-  function wake(): void {
-    const fn = wakeTimer;
-    wakeTimer = null;
-    fn?.();
-  }
-
   function isActive(): boolean {
     return lastViewerAt > 0 && now() - lastViewerAt <= activeViewerTtlMs;
   }
 
-  async function runPoll(): Promise<CapYtSnapshotView> {
+  function overlayOnchainCore(
+    existing: readonly CapYtMorphoMarketInput[],
+    onchainCore: CapYtMorphoMarketInput | null,
+  ): CapYtMorphoMarketInput[] {
+    if (!onchainCore) return [...existing];
+    const idLower = onchainCore.marketId.toLowerCase();
+    let matched = false;
+    const next = existing.map(m => {
+      if (m.marketId.toLowerCase() !== idLower) return m;
+      matched = true;
+      return {
+        ...m,
+        isCore: true,
+        source: (m.source === 'onchain' ? 'onchain' : 'onchain_graphql') as CapYtMorphoMarketInput['source'],
+        supplyAssets: onchainCore.supplyAssets ?? m.supplyAssets,
+        borrowAssets: onchainCore.borrowAssets ?? m.borrowAssets,
+        liquidityAssets: onchainCore.liquidityAssets ?? m.liquidityAssets,
+        supplyUsd: onchainCore.supplyUsd ?? m.supplyUsd,
+        borrowUsd: onchainCore.borrowUsd ?? m.borrowUsd,
+        liquidityUsd: onchainCore.liquidityUsd ?? m.liquidityUsd,
+        utilization: onchainCore.utilization ?? m.utilization,
+      };
+    });
+    if (!matched) next.unshift({ ...onchainCore, marketId: idLower, isCore: true });
+    return next;
+  }
+
+  async function runPoll(forceMorpho = false): Promise<CapYtSnapshotView> {
     const startedAt = now();
     // 上游拉取仅绑定停机信号与轮询超时，绝不绑定单个 HTTP 请求 signal，避免单客户端断连毒化共享状态与 RPC 冷却。
     const pollSignal = anySignal([stopController.signal], 25_000);
@@ -368,6 +425,76 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
         })
       : collected.wallets;
 
+    // 3. 并发执行 Morpho 市场发现（60s 节流）与按需增量链上日志扫描（PT 大额买入、Morpho 建池）
+    const currentBlock = rpcRes.ok && typeof rpcRes.value.blockNumber === 'number' && rpcRes.value.blockNumber > 0
+      ? rpcRes.value.blockNumber
+      : null;
+    const onchainMorphoCore = rpcRes.ok ? (rpcRes.value.morphoCore ?? null) : null;
+    const shouldFetchMorphoGraphql = Boolean(clients.fetchMorphoMarkets)
+      && (forceMorpho || lastMorphoGraphqlAt === 0 || startedAt - lastMorphoGraphqlAt >= morphoGraphqlMinIntervalMs);
+    const ptRange = currentBlock !== null && clients.fetchPtTransfers
+      ? alerts.nextPtScanRange(currentBlock, startedAt)
+      : null;
+    const mcRange = currentBlock !== null && clients.fetchMorphoCreateMarkets
+      ? alerts.nextMorphoCreateScanRange(currentBlock, startedAt)
+      : null;
+
+    const [morphoRes, ptScanRes, mcScanRes] = await Promise.all([
+      shouldFetchMorphoGraphql && clients.fetchMorphoMarkets
+        ? clients.fetchMorphoMarkets(onchainMorphoCore, pollSignal).then(
+            value => ({ ok: true as const, value }),
+            error => ({ ok: false as const, error }),
+          )
+        : Promise.resolve(null),
+      ptRange && clients.fetchPtTransfers
+        ? clients.fetchPtTransfers(ptRange.fromBlock, ptRange.toBlock, pollSignal).then(
+            value => ({ ok: true as const, value }),
+            error => ({ ok: false as const, error }),
+          )
+        : Promise.resolve(null),
+      mcRange && clients.fetchMorphoCreateMarkets
+        ? clients.fetchMorphoCreateMarkets(mcRange.fromBlock, mcRange.toBlock, pollSignal).then(
+            value => ({ ok: true as const, value }),
+            error => ({ ok: false as const, error }),
+          )
+        : Promise.resolve(null),
+    ]);
+
+    if (stopController.signal.aborted) {
+      return cachedSnapshot;
+    }
+
+    let nextMorphoMarkets: CapYtMorphoMarketInput[] = overlayOnchainCore(collected.morphoMarkets, onchainMorphoCore);
+    let morphoGraphqlOk = false;
+    let nextMorphoHealth: CapYtSourceHealth = collected.sources.morpho;
+    if (morphoRes) {
+      if (morphoRes.ok) {
+        if (morphoRes.value.graphqlOk) lastMorphoGraphqlAt = startedAt;
+        morphoGraphqlOk = morphoRes.value.graphqlOk;
+        nextMorphoMarkets = morphoRes.value.markets.length > 0 ? morphoRes.value.markets : nextMorphoMarkets;
+        nextMorphoHealth = {
+          ok: morphoRes.value.ok,
+          at: morphoRes.value.ok ? startedAt : collected.sources.morpho.at,
+          error: morphoRes.value.error,
+          detail: morphoRes.value.detail,
+        };
+      } else {
+        nextMorphoHealth = {
+          ok: nextMorphoMarkets.length > 0,
+          at: nextMorphoMarkets.length > 0 ? startedAt : collected.sources.morpho.at,
+          error: sanitizeCapYtError(morphoRes.error, 'Morpho 市场读取失败'),
+          detail: nextMorphoMarkets.length > 0 ? `链上核心池 ${nextMorphoMarkets.length} 池` : undefined,
+        };
+      }
+    } else if (onchainMorphoCore) {
+      nextMorphoHealth = {
+        ok: true,
+        at: startedAt,
+        error: null,
+        detail: collected.sources.morpho.detail ?? `链上核心池 ${nextMorphoMarkets.length} 池`,
+      };
+    }
+
     // L089：rebuildSnapshot 始终现读最新 SQLite cost/manualHedges，因此本轮在途轮询绝不覆写并发提交的写入。
     const finishedAt = now();
     collected = {
@@ -381,14 +508,39 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
       wallets: nextWallets,
       autoHedges,
       funding: nextFunding,
+      morphoMarkets: nextMorphoMarkets,
       sources: {
         rpc: nextRpcHealth,
         cap: nextCapHealth,
         pendle: nextPendleHealth,
         price: nextPriceHealth,
         asset: assetHealth,
+        morpho: nextMorphoHealth,
       },
     };
+    cachedSnapshot = rebuildSnapshot(finishedAt);
+
+    // 4. 同轮聚合评估飞书告警（Morpho 新池/放量、PT 大额买入、Pendle APY 阈值）
+    alerts.beginPollBatch();
+    try {
+      if (ptRange && ptScanRes) {
+        if (ptScanRes.ok) {
+          alerts.recordPtScanResult(ptScanRes.value, cachedSnapshot, finishedAt, ptRange.epoch);
+        } else {
+          alerts.recordPtScanFailure(sanitizeCapYtError(ptScanRes.error, 'PT 大额买入扫描失败'), finishedAt, ptRange.epoch);
+        }
+      }
+      if (mcRange && mcScanRes) {
+        if (mcScanRes.ok) {
+          alerts.recordMorphoCreateResult(mcScanRes.value, cachedSnapshot, finishedAt, mcRange.epoch);
+        } else {
+          alerts.recordMorphoCreateFailure(sanitizeCapYtError(mcScanRes.error, 'Morpho 建池扫描失败'), finishedAt, mcRange.epoch);
+        }
+      }
+      alerts.evaluateSnapshot(cachedSnapshot, nextMorphoMarkets, morphoGraphqlOk, finishedAt);
+    } finally {
+      alerts.flushPollBatch(cachedSnapshot, finishedAt);
+    }
     cachedSnapshot = rebuildSnapshot(finishedAt);
 
     if (capRes.ok || pendleRes.ok || rpcRes.ok) {
@@ -415,9 +567,9 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
     return cachedSnapshot;
   }
 
-  async function pollOnce(signal?: AbortSignal): Promise<CapYtSnapshotView> {
+  async function pollOnce(signal?: AbortSignal, pollOpts?: { forceMorpho?: boolean }): Promise<CapYtSnapshotView> {
     if (!inflightPoll) {
-      const job = runPoll().finally(() => {
+      const job = runPoll(pollOpts?.forceMorpho === true).finally(() => {
         if (inflightPoll === job) inflightPoll = null;
       });
       inflightPoll = job;
@@ -504,7 +656,7 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
       if (lastManualRefreshAt > 0 && remaining > 0) {
         return { refreshed: false, cooldownRemainingMs: remaining, snapshot: liveSnapshot() };
       }
-      const snapshot = await pollOnce(signal);
+      const snapshot = await pollOnce(signal, { forceMorpho: true });
       lastManualRefreshAt = now();
       return { refreshed: true, cooldownRemainingMs: refreshCooldownMs, snapshot };
     },
@@ -527,6 +679,17 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
       cachedSnapshot = rebuildSnapshot(at);
       return cachedSnapshot;
     },
+    alertsView() {
+      return alerts.view();
+    },
+    saveAlerts(body) {
+      const next = alerts.save(body);
+      cachedSnapshot = rebuildSnapshot(now());
+      return next;
+    },
+    testAlert() {
+      return alerts.testAlert(liveSnapshot());
+    },
     async loop(context) {
       while (!context.stopped() && !stopController.signal.aborted) {
         const t0 = now();
@@ -537,7 +700,7 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
         }
         if (context.stopped() || stopController.signal.aborted) break;
         const elapsed = Math.max(0, now() - t0);
-        const interval = isActive() ? activePollMs : idlePollMs;
+        const interval = (isActive() || alerts.isEnabled()) ? activePollMs : idlePollMs;
         const waitMs = Math.max(1_000, interval - elapsed);
         await new Promise<void>(resolve => {
           let settled = false;

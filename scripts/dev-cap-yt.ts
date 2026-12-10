@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
-import { CAP_YT_CAMPAIGN } from '../src/cap-yt/contracts.ts';
+import { CAP_YT_CAMPAIGN, CAP_YT_MORPHO_CORE_MARKET } from '../src/cap-yt/contracts.ts';
 import { createCapYtFeed } from '../src/cap-yt/feed.ts';
 import { capYtHttp } from '../src/cap-yt/http.ts';
 import { createCapYtStore } from '../src/cap-yt/store.ts';
@@ -63,6 +63,37 @@ const clients: CapYtClients = {
       endpointLabel: 'offline-mock-rpc',
       totalSupply: 18_420_000,
       balances,
+      blockNumber: 24_950_000,
+      blockTimestamp: now,
+      morphoCore: {
+        marketId: CAP_YT_MORPHO_CORE_MARKET.marketId,
+        label: CAP_YT_MORPHO_CORE_MARKET.label,
+        isCore: true,
+        listed: false,
+        source: 'onchain',
+        collateralSymbol: 'PT-stcUSD',
+        loanSymbol: 'USDC',
+        lltv: 0.86,
+        supplyAssets: 1,
+        borrowAssets: 0.9,
+        liquidityAssets: 0.1,
+        supplyUsd: 1,
+        borrowUsd: 0.9,
+        liquidityUsd: 0.1,
+        utilization: 0.9,
+        borrowApy: null,
+        supplyApy: null,
+        oracle: CAP_YT_MORPHO_CORE_MARKET.oracle,
+      },
+    };
+  },
+  async fetchMorphoMarkets(onchainCore) {
+    return {
+      ok: true,
+      graphqlOk: true,
+      markets: onchainCore ? [{ ...onchainCore, source: 'onchain_graphql', borrowApy: 0.0825, supplyApy: 0.071 }] : [],
+      detail: '链上 + GraphQL 1 池',
+      error: null,
     };
   },
   async fetchCapCampaign() {
@@ -171,6 +202,9 @@ const clients: CapYtClients = {
 const feed = createCapYtFeed({
   store: capStore,
   clients,
+  alertRobotName: '预览飞书机器人',
+  alertNotify: () => true,
+  alertSendTest: async () => {},
   readEvmWallets: async () => values.empty
     ? { imported: true, wallets: [] }
     : {
@@ -243,6 +277,9 @@ const run = runExecutor({
       saveCostBasis: (walletId, costUsd) => feed.saveCostBasis(walletId, costUsd),
       saveManualHedge: input => feed.saveManualHedge(input),
       deleteManualHedge: id => feed.deleteManualHedge(id),
+      alertsView: () => feed.alertsView(),
+      saveAlerts: body => feed.saveAlerts(body),
+      testAlert: () => feed.testAlert(),
     })],
     flags: { capYt: true, asset: true },
   }),

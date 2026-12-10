@@ -1,0 +1,1659 @@
+// Cap Pendle YT-stcUSD 飞书监控告警引擎（docs/cap-yt.md）。
+// 零 node:* 依赖，前后端可共用配置边界、校验与标签；仅在飞书通道推送结构化 Card JSON 2.0，绝不输出完整 42 位以太坊地址或 64 位哈希。
+import { ContractError, exactKeys } from '../contracts.ts';
+import {
+  buildFeishuCard,
+  cardColumns,
+  cardDivider,
+  cardMetric,
+  cardText,
+  formatFeishuStamp,
+  MAX_ALERT_CARD_BYTES,
+  truncateUtf8,
+  utf8ByteLength,
+  type FeishuCard,
+  type FeishuCardTemplate,
+  type FeishuTextColor,
+} from '../service/feishu-card.ts';
+import {
+  CAP_YT_CONTRACTS,
+  CAP_YT_LOG_OVERLAP_BLOCKS,
+  CAP_YT_MORPHO_CORE_MARKET,
+  shortHex,
+} from './contracts.ts';
+import type {
+  CapYtAlertsSummary,
+  CapYtMorphoMarketInput,
+  CapYtSnapshotView,
+} from './model.ts';
+
+export type CapYtAlertKind =
+  | 'morpho_new_market'
+  | 'morpho_liquidity_active'
+  | 'pt_buy_tx'
+  | 'pt_buy_window'
+  | 'implied_apy_high'
+  | 'implied_apy_low'
+  | 'underlying_apy_high'
+  | 'underlying_apy_low';
+
+export type CapYtAlertSeverity = 'critical' | 'warning' | 'info' | 'recovery';
+export type CapYtAlertDelivered = 'sent' | 'no_robot' | 'failed';
+
+export interface CapYtAlertConfig {
+  enabled: boolean;
+  /** 发现新的 PT-stcUSD Morpho Blue 借贷池时提醒。 */
+  morphoNewMarketEnabled: boolean;
+  /** 任一 PT-stcUSD Morpho 池总存款达到阈值（USD）时提醒（含核心测试池放量启动），null 关闭。 */
+  morphoSupplyMinUsd: number | null;
+  /** 单笔交易净买入 PT-stcUSD ≥ 阈值（PT 枚数）时提醒，null 关闭。 */
+  ptBuyTxMinPt: number | null;
+  /** 5 分钟滚动窗口累计净买入 PT-stcUSD ≥ 阈值（PT 枚数）时提醒，null 关闭。 */
+  ptBuy5mMinPt: number | null;
+  /** Pendle Implied APY ≥ 上限（%）时提醒，null 关闭。 */
+  impliedApyHighPct: number | null;
+  /** Pendle Implied APY ≤ 下限（%）时提醒，null 关闭。 */
+  impliedApyLowPct: number | null;
+  /** Pendle Underlying APY ≥ 上限（%）时提醒，null 关闭。 */
+  underlyingApyHighPct: number | null;
+  /** Pendle Underlying APY ≤ 下限（%）时提醒，null 关闭。 */
+  underlyingApyLowPct: number | null;
+  /** 同类状态规则最短重复提醒间隔（分钟）。 */
+  cooldownMinutes: number;
+  /** 恢复重武装回差（APY 规则按百分点，Morpho/窗口按百分比回落）。 */
+  hysteresisPct: number;
+  /** 退出告警区间后是否推送恢复通知。 */
+  notifyRecovery: boolean;
+}
+
+export interface CapYtAlertConfigRecord {
+  revision: number;
+  config: CapYtAlertConfig;
+  updatedAt: number;
+}
+
+export interface CapYtAlertRuleState {
+  ruleKey: string;
+  armed: boolean;
+  lastTriggeredAt: number | null;
+  lastValue: number | null;
+  meta: string | null;
+  updatedAt: number;
+}
+
+export interface CapYtAlertHistoryRow {
+  id: number;
+  at: number;
+  kind: CapYtAlertKind;
+  severity: CapYtAlertSeverity;
+  message: string;
+  value: number | null;
+  threshold: number | null;
+  delivered: CapYtAlertDelivered;
+}
+
+export interface CapYtScanStatusView {
+  ptActive: boolean;
+  ptOk: boolean;
+  ptLastScannedBlock: number | null;
+  ptLastScanAt: number | null;
+  ptError: string | null;
+  ptTruncated: boolean;
+  window5mBoughtPt: number;
+  window5mTxCount: number;
+  morphoCreateActive: boolean;
+  morphoCreateOk: boolean;
+  morphoCreateLastScannedBlock: number | null;
+  morphoCreateError: string | null;
+}
+
+export interface CapYtAlertsView {
+  storageAvailable: boolean;
+  storageError: string | null;
+  robotAvailable: boolean;
+  robotName: string | null;
+  revision: number;
+  updatedAt: number;
+  config: CapYtAlertConfig;
+  scan: CapYtScanStatusView;
+  history: CapYtAlertHistoryRow[];
+}
+
+export interface CapYtAlertPersistence {
+  isAvailable(): boolean;
+  storageError(): string | null;
+  getAlertConfig(): CapYtAlertConfigRecord;
+  saveAlertConfig(config: CapYtAlertConfig, expectedRevision: number, now: number): CapYtAlertConfigRecord;
+  getAlertStates(): Map<string, CapYtAlertRuleState>;
+  upsertAlertState(state: CapYtAlertRuleState): void;
+  appendAlertHistory(entry: Omit<CapYtAlertHistoryRow, 'id'>, keepLimit: number): CapYtAlertHistoryRow | null;
+  listAlertHistory(limit: number): CapYtAlertHistoryRow[];
+}
+
+export interface PtTransferLogEvent {
+  blockNumber: number;
+  logIndex: number;
+  txHash: string;
+  from: string;
+  to: string;
+  amountPtRaw: bigint;
+  amountPt: number;
+}
+
+export interface PtTransferScanResult {
+  events: PtTransferLogEvent[];
+  scannedFromBlock: number;
+  scannedToBlock: number;
+  truncated: boolean;
+  droppedBlocks: number;
+  endpointLabel: string;
+}
+
+export interface MorphoCreateMarketLogEvent {
+  blockNumber: number;
+  logIndex: number;
+  txHash: string;
+  marketId: string;
+  loanToken: string;
+  collateralToken: string;
+  oracle: string;
+  irm: string;
+  lltv: number;
+}
+
+export interface MorphoCreateScanResult {
+  events: MorphoCreateMarketLogEvent[];
+  scannedFromBlock: number;
+  scannedToBlock: number;
+  truncated: boolean;
+  droppedBlocks: number;
+  endpointLabel: string;
+}
+
+export type PtBuyRouteKind = 'amm' | 'mint' | 'amm_mint' | 'morpho_loop' | 'router_limit';
+
+export interface AggregatedPtBuyTx {
+  txHash: string;
+  txShort: string;
+  blockNumber: number;
+  boughtPt: number;
+  buyerShort: string;
+  buyerCount: number;
+  routeKind: PtBuyRouteKind;
+  transferCount: number;
+}
+
+export interface CapYtScanRange {
+  fromBlock: number;
+  toBlock: number;
+  epoch: number;
+}
+
+export const CAP_YT_ALERT_HISTORY_MAX = 100;
+export const CAP_YT_ALERT_TEST_COOLDOWN_MS = 60_000;
+export const CAP_YT_PT_WINDOW_MS = 5 * 60_000;
+const MAX_REPORTED_TXS = 200;
+const MAX_PENDING_RETRIES = 50;
+const PENDING_RETRY_TTL_MS = 24 * 3_600_000;
+const MAX_MESSAGE_CHARS = 900;
+const ENQUEUE_RETRY_BACKOFFS_MS = [0, 15_000, 60_000, 300_000] as const;
+
+const ZERO_ADDRESS = '0x0000000000000000000000000000000000000000';
+const META_PT_SCAN_CURSOR = 'meta:pt_scan_cursor';
+const META_MORPHO_CREATE_CURSOR = 'meta:morpho_create_cursor';
+const META_KNOWN_MORPHO_MARKETS = 'meta:known_morpho_markets';
+
+export const CAP_YT_ALERT_BOUNDS = {
+  morphoSupplyMinUsd: { min: 1_000, max: 100_000_000, digits: 0, label: 'Morpho 池存款激活门槛 (USD)' },
+  ptBuyTxMinPt: { min: 10_000, max: 50_000_000, digits: 0, label: '单笔大额买 PT 阈值 (PT)' },
+  ptBuy5mMinPt: { min: 10_000, max: 100_000_000, digits: 0, label: '5 分钟累计买 PT 阈值 (PT)' },
+  impliedApyHighPct: { min: 1, max: 200, digits: 2, label: 'Implied APY 上限 (%)' },
+  impliedApyLowPct: { min: 0.1, max: 100, digits: 2, label: 'Implied APY 下限 (%)' },
+  underlyingApyHighPct: { min: 1, max: 200, digits: 2, label: 'Underlying APY 上限 (%)' },
+  underlyingApyLowPct: { min: 0.1, max: 100, digits: 2, label: 'Underlying APY 下限 (%)' },
+  cooldownMinutes: { min: 1, max: 1_440, digits: 0, label: '冷却时间 (分钟)' },
+  hysteresisPct: { min: 0, max: 20, digits: 2, label: '回差 (%)' },
+} as const;
+
+export const DEFAULT_CAP_YT_ALERT_CONFIG: CapYtAlertConfig = {
+  enabled: false,
+  morphoNewMarketEnabled: true,
+  morphoSupplyMinUsd: 100_000,
+  ptBuyTxMinPt: 250_000,
+  ptBuy5mMinPt: 500_000,
+  impliedApyHighPct: 16,
+  impliedApyLowPct: 9.5,
+  underlyingApyHighPct: null,
+  underlyingApyLowPct: null,
+  cooldownMinutes: 30,
+  hysteresisPct: 0.5,
+  notifyRecovery: true,
+};
+
+const REQUIRED_CONFIG_KEYS = [
+  'enabled',
+  'morphoNewMarketEnabled',
+  'morphoSupplyMinUsd',
+  'ptBuyTxMinPt',
+  'ptBuy5mMinPt',
+  'impliedApyHighPct',
+  'impliedApyLowPct',
+  'underlyingApyHighPct',
+  'underlyingApyLowPct',
+  'cooldownMinutes',
+  'hysteresisPct',
+  'notifyRecovery',
+] as const;
+
+const ALLOWED_CONFIG_KEYS = new Set<string>(REQUIRED_CONFIG_KEYS);
+
+function roundDigits(value: number, digits: number): number {
+  const f = 10 ** digits;
+  return Math.round(value * f) / f;
+}
+
+function nullableBounded(
+  value: unknown,
+  spec: { min: number; max: number; digits: number; label: string },
+  integer = false,
+): number | null {
+  if (value === null) return null;
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < spec.min || value > spec.max) {
+    throw new ContractError(400, 'invalid_value', `${spec.label}须为 ${spec.min} 到 ${spec.max} 的${integer ? '整数' : '数字'}或 null`);
+  }
+  if (integer && !Number.isInteger(value)) {
+    throw new ContractError(400, 'invalid_value', `${spec.label}须为整数`);
+  }
+  return integer ? value : roundDigits(value, spec.digits);
+}
+
+function requiredBounded(
+  value: unknown,
+  spec: { min: number; max: number; digits: number; label: string },
+  integer = false,
+): number {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < spec.min || value > spec.max) {
+    throw new ContractError(400, 'invalid_value', `${spec.label}须为 ${spec.min} 到 ${spec.max} 的${integer ? '整数' : '数字'}`);
+  }
+  if (integer && !Number.isInteger(value)) {
+    throw new ContractError(400, 'invalid_value', `${spec.label}须为整数`);
+  }
+  return integer ? value : roundDigits(value, spec.digits);
+}
+
+export interface ParseCapYtAlertConfigOptions {
+  allowUnknown?: boolean;
+  onUnknownKeys?: (keys: string[]) => void;
+}
+
+export function parseCapYtAlertConfig(raw: unknown, options?: ParseCapYtAlertConfigOptions): CapYtAlertConfig {
+  let candidate: unknown = raw;
+  if (options?.allowUnknown && raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    const obj = raw as Record<string, unknown>;
+    const cleaned: Record<string, unknown> = {};
+    const unknown: string[] = [];
+    for (const [k, v] of Object.entries(obj)) {
+      if (ALLOWED_CONFIG_KEYS.has(k)) cleaned[k] = v;
+      else unknown.push(k);
+    }
+    if (unknown.length > 0) options.onUnknownKeys?.(unknown);
+    candidate = cleaned;
+  }
+  const input = exactKeys(candidate, [...REQUIRED_CONFIG_KEYS]);
+  if (typeof input.enabled !== 'boolean') {
+    throw new ContractError(400, 'invalid_value', 'enabled 须为 true 或 false');
+  }
+  if (typeof input.morphoNewMarketEnabled !== 'boolean') {
+    throw new ContractError(400, 'invalid_value', 'morphoNewMarketEnabled 须为 true 或 false');
+  }
+  if (typeof input.notifyRecovery !== 'boolean') {
+    throw new ContractError(400, 'invalid_value', 'notifyRecovery 须为 true 或 false');
+  }
+  const morphoSupplyMinUsd = nullableBounded(input.morphoSupplyMinUsd, CAP_YT_ALERT_BOUNDS.morphoSupplyMinUsd, true);
+  const ptBuyTxMinPt = nullableBounded(input.ptBuyTxMinPt, CAP_YT_ALERT_BOUNDS.ptBuyTxMinPt, true);
+  const ptBuy5mMinPt = nullableBounded(input.ptBuy5mMinPt, CAP_YT_ALERT_BOUNDS.ptBuy5mMinPt, true);
+  if (ptBuyTxMinPt !== null && ptBuy5mMinPt !== null && ptBuy5mMinPt < ptBuyTxMinPt) {
+    throw new ContractError(400, 'invalid_value', '5 分钟累计买 PT 阈值不能小于单笔大额买 PT 阈值');
+  }
+  const impliedApyHighPct = nullableBounded(input.impliedApyHighPct, CAP_YT_ALERT_BOUNDS.impliedApyHighPct);
+  const impliedApyLowPct = nullableBounded(input.impliedApyLowPct, CAP_YT_ALERT_BOUNDS.impliedApyLowPct);
+  if (impliedApyHighPct !== null && impliedApyLowPct !== null && impliedApyLowPct >= impliedApyHighPct) {
+    throw new ContractError(400, 'invalid_value', 'Implied APY 下限须小于上限');
+  }
+  const underlyingApyHighPct = nullableBounded(input.underlyingApyHighPct, CAP_YT_ALERT_BOUNDS.underlyingApyHighPct);
+  const underlyingApyLowPct = nullableBounded(input.underlyingApyLowPct, CAP_YT_ALERT_BOUNDS.underlyingApyLowPct);
+  if (underlyingApyHighPct !== null && underlyingApyLowPct !== null && underlyingApyLowPct >= underlyingApyHighPct) {
+    throw new ContractError(400, 'invalid_value', 'Underlying APY 下限须小于上限');
+  }
+  const cooldownMinutes = requiredBounded(input.cooldownMinutes, CAP_YT_ALERT_BOUNDS.cooldownMinutes, true);
+  const hysteresisPct = requiredBounded(input.hysteresisPct, CAP_YT_ALERT_BOUNDS.hysteresisPct);
+
+  return {
+    enabled: input.enabled,
+    morphoNewMarketEnabled: input.morphoNewMarketEnabled,
+    morphoSupplyMinUsd,
+    ptBuyTxMinPt,
+    ptBuy5mMinPt,
+    impliedApyHighPct,
+    impliedApyLowPct,
+    underlyingApyHighPct,
+    underlyingApyLowPct,
+    cooldownMinutes,
+    hysteresisPct,
+    notifyRecovery: input.notifyRecovery,
+  };
+}
+
+export function parsePersistedCapYtAlertConfig(
+  raw: unknown,
+  onUnknownKeys?: (keys: string[]) => void,
+): CapYtAlertConfig {
+  return parseCapYtAlertConfig(raw, { allowUnknown: true, onUnknownKeys });
+}
+
+export function countActiveCapYtAlertRules(config: CapYtAlertConfig): number {
+  let count = 0;
+  if (config.morphoNewMarketEnabled) count++;
+  if (config.morphoSupplyMinUsd !== null) count++;
+  if (config.ptBuyTxMinPt !== null) count++;
+  if (config.ptBuy5mMinPt !== null) count++;
+  if (config.impliedApyHighPct !== null) count++;
+  if (config.impliedApyLowPct !== null) count++;
+  if (config.underlyingApyHighPct !== null) count++;
+  if (config.underlyingApyLowPct !== null) count++;
+  return count;
+}
+
+const PT_INFRA_ADDRESSES = new Set<string>([
+  ZERO_ADDRESS,
+  CAP_YT_CONTRACTS.market.toLowerCase(),
+  CAP_YT_CONTRACTS.pendleRouter.toLowerCase(),
+  CAP_YT_CONTRACTS.pendleLimitOrderRouter.toLowerCase(),
+  CAP_YT_CONTRACTS.sy.toLowerCase(),
+  CAP_YT_CONTRACTS.yt.toLowerCase(),
+]);
+
+const PENDLE_MARKET_LOWER = CAP_YT_CONTRACTS.market.toLowerCase();
+const PENDLE_ROUTER_LOWER = CAP_YT_CONTRACTS.pendleRouter.toLowerCase();
+const PENDLE_LIMIT_ROUTER_LOWER = CAP_YT_CONTRACTS.pendleLimitOrderRouter.toLowerCase();
+const MORPHO_BLUE_LOWER = CAP_YT_CONTRACTS.morphoBlue.toLowerCase();
+
+function bigIntToScaledPt(raw: bigint): number {
+  const scaled = Number(raw / 10_000_000_000_000_000n) / 100;
+  return Number.isFinite(scaled) ? roundDigits(scaled, 2) : 0;
+}
+
+/**
+ * 按 txHash 聚合单笔交易内 PT-stcUSD Transfer 净变动，精准区分真实大额买入与加 LP/赎回/套利拆单/普通转账。
+ * Morpho Blue 不计入基础设施剔除集，以捕获 Pendle -> Helper -> Morpho Blue 闪贷循环买 PT 入池的巨鲸交易。
+ */
+export function aggregatePtBuysByTx(events: readonly PtTransferLogEvent[]): AggregatedPtBuyTx[] {
+  const groups = new Map<string, { blockNumber: number; items: PtTransferLogEvent[] }>();
+  for (const ev of events) {
+    if (!ev.txHash || ev.amountPtRaw <= 0n) continue;
+    const from = ev.from.toLowerCase();
+    const to = ev.to.toLowerCase();
+    if (from === to) continue;
+    const key = ev.txHash.toLowerCase();
+    const g = groups.get(key);
+    if (g) {
+      g.items.push(ev);
+      if (ev.blockNumber > g.blockNumber) g.blockNumber = ev.blockNumber;
+    } else {
+      groups.set(key, { blockNumber: ev.blockNumber, items: [ev] });
+    }
+  }
+
+  const out: AggregatedPtBuyTx[] = [];
+  for (const [txHash, group] of groups.entries()) {
+    const netDelta = new Map<string, bigint>();
+    let touchedRouter = false;
+    for (const ev of group.items) {
+      const from = ev.from.toLowerCase();
+      const to = ev.to.toLowerCase();
+      if (
+        from === PENDLE_ROUTER_LOWER
+        || to === PENDLE_ROUTER_LOWER
+        || from === PENDLE_LIMIT_ROUTER_LOWER
+        || to === PENDLE_LIMIT_ROUTER_LOWER
+      ) {
+        touchedRouter = true;
+      }
+      netDelta.set(from, (netDelta.get(from) ?? 0n) - ev.amountPtRaw);
+      netDelta.set(to, (netDelta.get(to) ?? 0n) + ev.amountPtRaw);
+    }
+
+    let acquiredRaw = 0n;
+    let topBuyerAddr: string | null = null;
+    let topBuyerDelta = 0n;
+    let buyerCount = 0;
+    for (const [addr, delta] of netDelta.entries()) {
+      if (PT_INFRA_ADDRESSES.has(addr) || delta <= 0n) continue;
+      acquiredRaw += delta;
+      buyerCount += 1;
+      if (delta > topBuyerDelta) {
+        topBuyerDelta = delta;
+        topBuyerAddr = addr;
+      }
+    }
+    if (acquiredRaw <= 0n || !topBuyerAddr) continue;
+
+    const marketDelta = netDelta.get(PENDLE_MARKET_LOWER) ?? 0n;
+    const zeroDelta = netDelta.get(ZERO_ADDRESS) ?? 0n;
+    const marketOutflow = marketDelta < 0n ? -marketDelta : 0n;
+    const netMinted = zeroDelta < 0n ? -zeroDelta : 0n;
+    const buySourceRaw = marketOutflow + netMinted;
+
+    let boughtRaw = 0n;
+    if (buySourceRaw > 0n) {
+      boughtRaw = acquiredRaw < buySourceRaw ? acquiredRaw : buySourceRaw;
+    } else if (touchedRouter && marketDelta <= 0n && zeroDelta <= 0n) {
+      boughtRaw = acquiredRaw;
+    }
+    if (boughtRaw <= 0n) continue;
+
+    const boughtPt = bigIntToScaledPt(boughtRaw);
+    if (boughtPt <= 0) continue;
+
+    const isMorphoBuyer = topBuyerAddr === MORPHO_BLUE_LOWER;
+    const buyerShort = isMorphoBuyer ? 'Morpho Blue (循环贷/抵押)' : shortHex(topBuyerAddr, 6, 4);
+    const routeKind: PtBuyRouteKind = isMorphoBuyer
+      ? 'morpho_loop'
+      : marketOutflow > 0n && netMinted > 0n
+        ? 'amm_mint'
+        : marketOutflow > 0n
+          ? 'amm'
+          : netMinted > 0n
+            ? 'mint'
+            : 'router_limit';
+
+    out.push({
+      txHash,
+      txShort: shortHex(txHash, 8, 6),
+      blockNumber: group.blockNumber,
+      boughtPt,
+      buyerShort,
+      buyerCount,
+      routeKind,
+      transferCount: group.items.length,
+    });
+  }
+
+  return out.sort((a, b) => a.blockNumber - b.blockNumber || (a.txHash < b.txHash ? -1 : 1));
+}
+
+function routeKindLabel(kind: PtBuyRouteKind): string {
+  switch (kind) {
+    case 'amm': return 'Pendle AMM 买入';
+    case 'mint': return '铸造/合成买入';
+    case 'amm_mint': return 'AMM + 铸造买入';
+    case 'morpho_loop': return 'Morpho 循环贷买入';
+    case 'router_limit': return 'Router / 限价单买入';
+  }
+}
+
+function fmtAmount(v: number | null): string {
+  if (v === null || !Number.isFinite(v)) return '--';
+  if (Math.abs(v) >= 1_000_000) return `${(v / 1_000_000).toFixed(2)}M`;
+  if (Math.abs(v) >= 1_000) return `${Math.round(v).toLocaleString('en-US')}`;
+  return v.toFixed(2);
+}
+
+function fmtUsd(v: number | null): string {
+  if (v === null || !Number.isFinite(v)) return '--';
+  return `$${fmtAmount(v)}`;
+}
+
+function fmtPct(v: number | null, digits = 2): string {
+  if (v === null || !Number.isFinite(v)) return '--';
+  return `${v.toFixed(digits)}%`;
+}
+
+function trimMessage(text: string): string {
+  return text.length > MAX_MESSAGE_CHARS ? `${text.slice(0, MAX_MESSAGE_CHARS - 1)}…` : text;
+}
+
+function errorSummary(error: unknown): string {
+  return (error instanceof Error ? error.message : String(error)).slice(0, 160);
+}
+
+interface PtScanCursorMeta {
+  lastBlock: number | null;
+  minScanBlock: number | null;
+  reportedTxs: string[];
+}
+
+interface BlockCursorMeta {
+  lastBlock: number | null;
+  minScanBlock: number | null;
+}
+
+interface KnownMorphoMarketsMeta {
+  initialized: boolean;
+  marketIds: string[];
+}
+
+function parsePtScanCursorMeta(raw: string | null): PtScanCursorMeta {
+  if (!raw) return { lastBlock: null, minScanBlock: null, reportedTxs: [] };
+  try {
+    const parsed = JSON.parse(raw) as { lastBlock?: unknown; minScanBlock?: unknown; reportedTxs?: unknown };
+    const lastBlock = typeof parsed.lastBlock === 'number' && Number.isSafeInteger(parsed.lastBlock) && parsed.lastBlock > 0
+      ? parsed.lastBlock
+      : null;
+    const minScanBlock = typeof parsed.minScanBlock === 'number' && Number.isSafeInteger(parsed.minScanBlock) && parsed.minScanBlock > 0
+      ? parsed.minScanBlock
+      : (lastBlock !== null ? lastBlock + 1 : null);
+    const reportedTxs = Array.isArray(parsed.reportedTxs)
+      ? parsed.reportedTxs.filter((x): x is string => typeof x === 'string' && /^0x[0-9a-f]{64}$/.test(x)).slice(-MAX_REPORTED_TXS)
+      : [];
+    return { lastBlock, minScanBlock, reportedTxs };
+  } catch {
+    return { lastBlock: null, minScanBlock: null, reportedTxs: [] };
+  }
+}
+
+function parseBlockCursorMeta(raw: string | null): BlockCursorMeta {
+  if (!raw) return { lastBlock: null, minScanBlock: null };
+  try {
+    const parsed = JSON.parse(raw) as { lastBlock?: unknown; minScanBlock?: unknown };
+    const lastBlock = typeof parsed.lastBlock === 'number' && Number.isSafeInteger(parsed.lastBlock) && parsed.lastBlock > 0
+      ? parsed.lastBlock
+      : null;
+    const minScanBlock = typeof parsed.minScanBlock === 'number' && Number.isSafeInteger(parsed.minScanBlock) && parsed.minScanBlock > 0
+      ? parsed.minScanBlock
+      : (lastBlock !== null ? lastBlock + 1 : null);
+    return { lastBlock, minScanBlock };
+  } catch {
+    return { lastBlock: null, minScanBlock: null };
+  }
+}
+
+function parseKnownMorphoMeta(raw: string | null): KnownMorphoMarketsMeta {
+  const coreId = CAP_YT_MORPHO_CORE_MARKET.marketId.toLowerCase();
+  const base = new Set<string>([coreId]);
+  if (!raw) return { initialized: false, marketIds: [...base] };
+  try {
+    const parsed = JSON.parse(raw) as { initialized?: unknown; marketIds?: unknown };
+    if (Array.isArray(parsed.marketIds)) {
+      for (const item of parsed.marketIds) {
+        if (typeof item === 'string' && /^0x[0-9a-fA-F]{64}$/.test(item)) {
+          base.add(item.toLowerCase());
+        }
+      }
+    }
+    return { initialized: parsed.initialized === true, marketIds: [...base].slice(-200) };
+  } catch {
+    return { initialized: false, marketIds: [...base] };
+  }
+}
+
+interface CapYtAlertMetric {
+  label: string;
+  value: string;
+  color?: FeishuTextColor;
+  sub?: string | null;
+  subColor?: FeishuTextColor;
+}
+
+interface PendingCapYtAlert {
+  at: number;
+  kind: CapYtAlertKind;
+  severity: CapYtAlertSeverity;
+  title: string;
+  summary: string;
+  metrics: CapYtAlertMetric[];
+  detail?: string | null;
+  includeMarketFooter?: boolean;
+  value: number | null;
+  threshold: number | null;
+  onSettled?: (delivered: CapYtAlertDelivered) => void;
+}
+
+const SEVERITY_PRIORITY: Readonly<Record<CapYtAlertSeverity, number>> = {
+  critical: 3,
+  warning: 2,
+  info: 1,
+  recovery: 0,
+};
+
+const SEVERITY_TEMPLATE: Readonly<Record<CapYtAlertSeverity, FeishuCardTemplate>> = {
+  critical: 'red',
+  warning: 'orange',
+  info: 'blue',
+  recovery: 'green',
+};
+
+const SEVERITY_COLOR: Readonly<Record<CapYtAlertSeverity, FeishuTextColor>> = {
+  critical: 'red',
+  warning: 'orange',
+  info: 'blue',
+  recovery: 'green',
+};
+
+function buildCapYtMarketFooter(snapshot: CapYtSnapshotView | null): unknown[] {
+  if (!snapshot) return [];
+  const row1: unknown[][] = [];
+  const row2: unknown[][] = [];
+  if (snapshot.market.impliedApyPct !== null) {
+    row1.push(cardMetric('Implied APY', fmtPct(snapshot.market.impliedApyPct, 2), { size: 'normal' }));
+  }
+  if (snapshot.market.ptPriceUsd !== null || snapshot.market.ytPriceUsd !== null) {
+    row1.push(cardMetric(
+      'PT / YT 价格',
+      `${snapshot.market.ptPriceUsd !== null ? `$${snapshot.market.ptPriceUsd.toFixed(4)}` : '--'} / ${snapshot.market.ytPriceUsd !== null ? `$${snapshot.market.ytPriceUsd.toFixed(4)}` : '--'}`,
+      { size: 'normal' },
+    ));
+  }
+  if (snapshot.campaign.ytTotal !== null) {
+    row2.push(cardMetric('全网合格 YT', `${fmtAmount(snapshot.campaign.ytTotal)} YT`, { size: 'normal' }));
+  }
+  if (snapshot.morpho.totalSupplyUsd !== null) {
+    row2.push(cardMetric(
+      'Morpho 总存款',
+      `${fmtUsd(snapshot.morpho.totalSupplyUsd)} (${snapshot.morpho.marketCount} 池)`,
+      { size: 'normal' },
+    ));
+  }
+  const inner: unknown[] = [];
+  if (row1.length > 0) inner.push(cardColumns(row1, { background: 'grey', flexMode: row1.length === 2 ? 'bisect' : 'none' }));
+  if (row2.length > 0) inner.push(cardColumns(row2, { background: 'grey', flexMode: row2.length === 2 ? 'bisect' : 'none' }));
+  if (inner.length === 0) return [];
+  return [cardDivider(), cardColumns([inner], { background: 'grey', padding: '10px', flexMode: 'none' })];
+}
+
+function renderItemElements(item: PendingCapYtAlert, showHeading: boolean): unknown[] {
+  const color = SEVERITY_COLOR[item.severity];
+  const elements: unknown[] = [];
+  if (showHeading) {
+    elements.push(cardText(item.title, 'heading', color));
+  }
+  if (item.metrics.length > 0) {
+    elements.push(cardColumns(
+      item.metrics.map(m => cardMetric(m.label, m.value, {
+        size: 'heading-2',
+        color: m.color ?? 'default',
+        sub: m.sub ?? null,
+        subColor: m.subColor ?? 'grey',
+      })),
+      { flexMode: item.metrics.length === 2 ? 'bisect' : item.metrics.length === 3 ? 'trisect' : 'none' },
+    ));
+  } else {
+    elements.push(cardText(item.summary, 'normal', item.severity === 'recovery' ? 'green' : 'default'));
+  }
+  if (item.detail) {
+    elements.push(cardText(item.detail, 'notation', 'grey'));
+  }
+  return elements;
+}
+
+function buildGroupCard(
+  items: readonly PendingCapYtAlert[],
+  snapshot: CapYtSnapshotView | null,
+  at: number,
+  isRecovery: boolean,
+): { text: string; card: FeishuCard } {
+  const sorted = isRecovery
+    ? [...items]
+    : [...items].sort((a, b) => SEVERITY_PRIORITY[b.severity] - SEVERITY_PRIORITY[a.severity]);
+  const topSeverity: CapYtAlertSeverity = isRecovery ? 'recovery' : sorted[0]!.severity;
+  const multi = sorted.length > 1;
+  const headerTitle = isRecovery
+    ? (multi ? `Cap YT 监控 · ${sorted.length} 项已恢复` : `Cap YT 监控 · ${sorted[0]!.title}`)
+    : (multi ? `Cap YT 监控 · ${sorted.length} 项提醒` : `Cap YT 监控 · ${sorted[0]!.title}`);
+  const subtitle = formatFeishuStamp(at);
+  const includeFooter = !isRecovery && sorted.some(i => i.includeMarketFooter);
+  const footer = includeFooter ? buildCapYtMarketFooter(snapshot) : [];
+  const summaryText = multi
+    ? `${headerTitle}：${sorted.map(i => i.title).slice(0, 3).join('、')}`
+    : `${headerTitle}：${sorted[0]!.summary}`;
+
+  const makeCard = (elements: unknown[]): FeishuCard => buildFeishuCard({
+    template: SEVERITY_TEMPLATE[topSeverity],
+    title: headerTitle,
+    subtitle,
+    summary: summaryText,
+    elements,
+  });
+
+  const omittedNote = (count: number) => cardText(`另有 ${count} 项未展开，请在 Cap YT 页面查看。`, 'notation', 'grey');
+  let bodyElements: unknown[] = [];
+  let omitted = 0;
+  for (let i = 0; i < sorted.length; i++) {
+    const itemElements = renderItemElements(sorted[i]!, multi);
+    const candidate = i === 0 ? itemElements : [...bodyElements, cardDivider(), ...itemElements];
+    const remaining = sorted.length - i - 1;
+    const tail = remaining > 0 ? [omittedNote(remaining), ...footer] : footer;
+    const probe = makeCard([...candidate, ...tail]);
+    if (i === 0 || utf8ByteLength(JSON.stringify(probe)) <= MAX_ALERT_CARD_BYTES) {
+      bodyElements = candidate;
+    } else {
+      omitted = sorted.length - i;
+      break;
+    }
+  }
+  if (omitted > 0) bodyElements.push(omittedNote(omitted));
+  let card = makeCard([...bodyElements, ...footer]);
+  if (utf8ByteLength(JSON.stringify(card)) > MAX_ALERT_CARD_BYTES) {
+    card = makeCard(bodyElements);
+  }
+  if (utf8ByteLength(JSON.stringify(card)) > MAX_ALERT_CARD_BYTES) {
+    const only = sorted[0]!;
+    card = makeCard([cardText(truncateUtf8(only.summary, 2_048) || only.title, 'normal', SEVERITY_COLOR[only.severity])]);
+  }
+  const text = trimMessage(
+    multi
+      ? `【${headerTitle}】${sorted.map(i => `${i.title}：${i.summary}`).join('；')}`
+      : `【${headerTitle}】${sorted[0]!.summary}`,
+  );
+  return { text, card };
+}
+
+export interface CapYtAlertEngineOptions {
+  store: CapYtAlertPersistence;
+  robotName?: string | null;
+  notify?: (text: string, card?: FeishuCard) => boolean;
+  sendTest?: (text: string, card?: FeishuCard) => Promise<void>;
+  now?: () => number;
+  log?: (line: string) => void;
+  onEnabledChange?: (enabled: boolean) => void;
+}
+
+export interface CapYtAlertEngine {
+  isEnabled(): boolean;
+  needsPtScan(): boolean;
+  needsMorphoCreateScan(): boolean;
+  nextPtScanRange(currentBlock: number, at: number): CapYtScanRange | null;
+  nextMorphoCreateScanRange(currentBlock: number, at: number): CapYtScanRange | null;
+  beginPollBatch(): void;
+  flushPollBatch(snapshot: CapYtSnapshotView, at: number): void;
+  recordPtScanResult(result: PtTransferScanResult, snapshot: CapYtSnapshotView, at: number, epoch?: number): void;
+  recordPtScanFailure(error: string, at: number, epoch?: number): void;
+  recordMorphoCreateResult(result: MorphoCreateScanResult, snapshot: CapYtSnapshotView, at: number, epoch?: number): void;
+  recordMorphoCreateFailure(error: string, at: number, epoch?: number): void;
+  evaluateSnapshot(snapshot: CapYtSnapshotView, morphoMarkets: readonly CapYtMorphoMarketInput[], morphoGraphqlOk: boolean, at: number): void;
+  summary(): CapYtAlertsSummary;
+  view(): CapYtAlertsView;
+  save(body: unknown): CapYtAlertsView;
+  testAlert(snapshot: CapYtSnapshotView | null): Promise<{ ok: true; robot: string; sentAt: number }>;
+}
+
+interface WindowPtBuyEntry {
+  txHash: string;
+  at: number;
+  boughtPt: number;
+}
+
+interface PendingPtBuyRetry {
+  tx: AggregatedPtBuyTx;
+  attempts: number;
+  nextRetryAt: number;
+  firstSeenAt: number;
+}
+
+interface PendingNewMarketRetry {
+  marketId: string;
+  label: string;
+  lltvPct: number | null;
+  supplyUsd: number | null;
+  oracleShort: string | null;
+  sourceLabel: string;
+  attempts: number;
+  nextRetryAt: number;
+  firstSeenAt: number;
+}
+
+export function createCapYtAlertEngine(options: CapYtAlertEngineOptions): CapYtAlertEngine {
+  const { store, notify, sendTest, onEnabledChange } = options;
+  const robotName = options.robotName ?? null;
+  const now = options.now ?? Date.now;
+  const log = options.log ?? (line => process.stderr.write(`${line}\n`));
+
+  let configRecord: CapYtAlertConfigRecord = store.getAlertConfig();
+  const ruleStates = store.getAlertStates();
+  let memoryHistory: CapYtAlertHistoryRow[] = store.listAlertHistory(CAP_YT_ALERT_HISTORY_MAX);
+
+  let ptCursor: PtScanCursorMeta = parsePtScanCursorMeta(ruleStates.get(META_PT_SCAN_CURSOR)?.meta ?? null);
+  const reportedTxSet = new Set<string>(ptCursor.reportedTxs);
+  let morphoCreateCursor: BlockCursorMeta = parseBlockCursorMeta(ruleStates.get(META_MORPHO_CREATE_CURSOR)?.meta ?? null);
+  const knownMorphoMeta: KnownMorphoMarketsMeta = parseKnownMorphoMeta(ruleStates.get(META_KNOWN_MORPHO_MARKETS)?.meta ?? null);
+  const knownMorphoSet = new Set<string>(knownMorphoMeta.marketIds);
+
+  let windowEntries: WindowPtBuyEntry[] = [];
+  const windowTxSet = new Set<string>();
+
+  let scanEpoch = 0;
+  let ptScanOk = true;
+  let ptScanError: string | null = null;
+  let ptScanAt: number | null = null;
+  let ptScanTruncated = false;
+
+  let morphoCreateOk = true;
+  let morphoCreateError: string | null = null;
+
+  let lastTestAt = 0;
+  const enqueueRetryState = new Map<string, { attempts: number; nextRetryAt: number }>();
+  const pendingPtRetries = new Map<string, PendingPtBuyRetry>();
+  const pendingNewMarketRetries = new Map<string, PendingNewMarketRetry>();
+
+  let batchOpen = false;
+  let batchItems: PendingCapYtAlert[] = [];
+
+  const robotAvailable = (): boolean => Boolean(robotName && notify);
+
+  function persistRuleState(state: CapYtAlertRuleState): void {
+    ruleStates.set(state.ruleKey, state);
+    store.upsertAlertState(state);
+  }
+
+  function persistPtCursor(at: number): void {
+    if (ptCursor.reportedTxs.length > MAX_REPORTED_TXS) {
+      const removed = ptCursor.reportedTxs.splice(0, ptCursor.reportedTxs.length - MAX_REPORTED_TXS);
+      for (const h of removed) reportedTxSet.delete(h);
+    }
+    persistRuleState({
+      ruleKey: META_PT_SCAN_CURSOR,
+      armed: true,
+      lastTriggeredAt: null,
+      lastValue: ptCursor.lastBlock,
+      meta: JSON.stringify(ptCursor),
+      updatedAt: at,
+    });
+  }
+
+  function persistMorphoCreateCursor(at: number): void {
+    persistRuleState({
+      ruleKey: META_MORPHO_CREATE_CURSOR,
+      armed: true,
+      lastTriggeredAt: null,
+      lastValue: morphoCreateCursor.lastBlock,
+      meta: JSON.stringify(morphoCreateCursor),
+      updatedAt: at,
+    });
+  }
+
+  function persistKnownMorpho(at: number): void {
+    knownMorphoMeta.marketIds = [...knownMorphoSet].slice(-200);
+    persistRuleState({
+      ruleKey: META_KNOWN_MORPHO_MARKETS,
+      armed: true,
+      lastTriggeredAt: null,
+      lastValue: knownMorphoMeta.marketIds.length,
+      meta: JSON.stringify(knownMorphoMeta),
+      updatedAt: at,
+    });
+  }
+
+  function getRuleState(ruleKey: string, at: number): CapYtAlertRuleState {
+    const existing = ruleStates.get(ruleKey);
+    if (existing) return existing;
+    return {
+      ruleKey,
+      armed: true,
+      lastTriggeredAt: null,
+      lastValue: null,
+      meta: null,
+      updatedAt: at,
+    };
+  }
+
+  function recordHistory(entry: Omit<CapYtAlertHistoryRow, 'id'>): void {
+    const stored = store.appendAlertHistory(entry, CAP_YT_ALERT_HISTORY_MAX);
+    const row: CapYtAlertHistoryRow = stored ?? {
+      id: (memoryHistory[0]?.id ?? 0) + 1,
+      ...entry,
+    };
+    memoryHistory = [row, ...memoryHistory].slice(0, CAP_YT_ALERT_HISTORY_MAX);
+  }
+
+  function deliverGroup(items: readonly PendingCapYtAlert[], snapshot: CapYtSnapshotView | null, at: number, isRecovery: boolean): void {
+    if (items.length === 0) return;
+    const { text, card } = buildGroupCard(items, snapshot, at, isRecovery);
+    let delivered: CapYtAlertDelivered = 'no_robot';
+    if (notify && robotName) {
+      try {
+        delivered = notify(text, card) ? 'sent' : 'failed';
+      } catch (error) {
+        delivered = 'failed';
+        log(`cap-yt-alerts: 飞书推送异常：${errorSummary(error)}`);
+      }
+    }
+    for (const item of items) {
+      recordHistory({
+        at: item.at,
+        kind: item.kind,
+        severity: item.severity,
+        message: trimMessage(`${item.title}：${item.summary}`),
+        value: item.value,
+        threshold: item.threshold,
+        delivered,
+      });
+      item.onSettled?.(delivered);
+    }
+  }
+
+  function emitAlert(item: PendingCapYtAlert, snapshot: CapYtSnapshotView | null): void {
+    if (batchOpen) {
+      batchItems.push(item);
+      return;
+    }
+    deliverGroup([item], snapshot, item.at, item.severity === 'recovery');
+  }
+
+  function pruneWindow(at: number): void {
+    const cutoff = at - CAP_YT_PT_WINDOW_MS;
+    if (windowEntries.length === 0) return;
+    const kept: WindowPtBuyEntry[] = [];
+    for (const entry of windowEntries) {
+      if (entry.at >= cutoff) kept.push(entry);
+      else windowTxSet.delete(entry.txHash);
+    }
+    windowEntries = kept;
+  }
+
+  function currentWindowStats(at: number): { boughtPt: number; txCount: number } {
+    pruneWindow(at);
+    let total = 0;
+    for (const e of windowEntries) total += e.boughtPt;
+    return { boughtPt: roundDigits(total, 2), txCount: windowEntries.length };
+  }
+
+  function canTriggerStateRule(ruleKey: string, state: CapYtAlertRuleState, cooldownMs: number, at: number): boolean {
+    if (!state.armed) return false;
+    if (state.lastTriggeredAt !== null && at - state.lastTriggeredAt < cooldownMs) return false;
+    const retry = enqueueRetryState.get(ruleKey);
+    if (retry && at < retry.nextRetryAt) return false;
+    return true;
+  }
+
+  function evaluateThresholdRule(params: {
+    ruleKey: string;
+    kind: CapYtAlertKind;
+    direction: 'gte' | 'lte';
+    value: number | null;
+    threshold: number | null;
+    rearmValue: number | null;
+    title: string;
+    summary: string;
+    recoveryTitle: string;
+    recoverySummary: string;
+    metrics: CapYtAlertMetric[];
+    detail?: string | null;
+    snapshot: CapYtSnapshotView;
+    cooldownMs: number;
+    at: number;
+  }): void {
+    const {
+      ruleKey, kind, direction, value, threshold, rearmValue,
+      title, summary, recoveryTitle, recoverySummary, metrics, detail, snapshot, cooldownMs, at,
+    } = params;
+    if (threshold === null || value === null || !Number.isFinite(value)) return;
+    const state = getRuleState(ruleKey, at);
+    const breached = direction === 'gte' ? value >= threshold : value <= threshold;
+    const recovered = rearmValue !== null && (direction === 'gte' ? value <= rearmValue : value >= rearmValue);
+
+    if (breached) {
+      if (!canTriggerStateRule(ruleKey, state, cooldownMs, at)) return;
+      emitAlert({
+        at,
+        kind,
+        severity: 'warning',
+        title,
+        summary,
+        metrics,
+        detail: detail ?? null,
+        includeMarketFooter: true,
+        value: roundDigits(value, 4),
+        threshold,
+        onSettled(delivered) {
+          if (delivered === 'failed') {
+            const prev = enqueueRetryState.get(ruleKey);
+            const attempts = (prev?.attempts ?? 0) + 1;
+            const backoff = ENQUEUE_RETRY_BACKOFFS_MS[Math.min(attempts - 1, ENQUEUE_RETRY_BACKOFFS_MS.length - 1)]!;
+            enqueueRetryState.set(ruleKey, { attempts, nextRetryAt: at + Math.min(backoff, cooldownMs) });
+            return;
+          }
+          enqueueRetryState.delete(ruleKey);
+          persistRuleState({
+            ruleKey,
+            armed: false,
+            lastTriggeredAt: at,
+            lastValue: roundDigits(value, 4),
+            meta: state.meta,
+            updatedAt: at,
+          });
+        },
+      }, snapshot);
+      return;
+    }
+
+    if (!state.armed && recovered) {
+      persistRuleState({
+        ruleKey,
+        armed: true,
+        lastTriggeredAt: state.lastTriggeredAt,
+        lastValue: roundDigits(value, 4),
+        meta: state.meta,
+        updatedAt: at,
+      });
+      enqueueRetryState.delete(ruleKey);
+      if (configRecord.config.notifyRecovery) {
+        emitAlert({
+          at,
+          kind,
+          severity: 'recovery',
+          title: recoveryTitle,
+          summary: recoverySummary,
+          metrics: [],
+          detail: null,
+          includeMarketFooter: false,
+          value: roundDigits(value, 4),
+          threshold,
+        }, snapshot);
+      }
+    }
+  }
+
+  function queuePtBuyAlert(tx: AggregatedPtBuyTx, threshold: number, snapshot: CapYtSnapshotView, at: number): void {
+    const estUsd = snapshot.market.ptPriceUsd !== null ? tx.boughtPt * snapshot.market.ptPriceUsd : null;
+    const metrics: CapYtAlertMetric[] = [
+      {
+        label: '单笔买入 PT',
+        value: `${fmtAmount(tx.boughtPt)} PT`,
+        color: 'orange',
+        sub: estUsd !== null ? `估算约 ${fmtUsd(estUsd)}（阈值 ${fmtAmount(threshold)} PT）` : `阈值 ${fmtAmount(threshold)} PT`,
+      },
+      {
+        label: '买方与路径',
+        value: routeKindLabel(tx.routeKind),
+        sub: `买方 ${tx.buyerShort}${tx.buyerCount > 1 ? ` 等 ${tx.buyerCount} 地址` : ''}`,
+      },
+    ];
+    const summary = `单笔买入 ${fmtAmount(tx.boughtPt)} PT${estUsd !== null ? `（约 ${fmtUsd(estUsd)}）` : ''}，路径 ${routeKindLabel(tx.routeKind)}，买方 ${tx.buyerShort}，交易 ${tx.txShort}`;
+    emitAlert({
+      at,
+      kind: 'pt_buy_tx',
+      severity: 'warning',
+      title: 'PT-stcUSD 大额买入',
+      summary,
+      metrics,
+      detail: `区块 #${tx.blockNumber} · 交易 ${tx.txShort} · 转账条数 ${tx.transferCount}`,
+      includeMarketFooter: true,
+      value: tx.boughtPt,
+      threshold,
+      onSettled(delivered) {
+        if (delivered === 'failed') {
+          const prev = pendingPtRetries.get(tx.txHash);
+          const attempts = (prev?.attempts ?? 0) + 1;
+          const backoff = ENQUEUE_RETRY_BACKOFFS_MS[Math.min(attempts - 1, ENQUEUE_RETRY_BACKOFFS_MS.length - 1)]!;
+          if (pendingPtRetries.size < MAX_PENDING_RETRIES || pendingPtRetries.has(tx.txHash)) {
+            pendingPtRetries.set(tx.txHash, {
+              tx,
+              attempts,
+              nextRetryAt: at + backoff,
+              firstSeenAt: prev?.firstSeenAt ?? at,
+            });
+          }
+          return;
+        }
+        pendingPtRetries.delete(tx.txHash);
+        if (!reportedTxSet.has(tx.txHash)) {
+          reportedTxSet.add(tx.txHash);
+          ptCursor.reportedTxs.push(tx.txHash);
+          persistPtCursor(at);
+        }
+      },
+    }, snapshot);
+  }
+
+  function emitNewMorphoMarketAlert(
+    item: {
+      marketId: string;
+      label: string;
+      lltvPct: number | null;
+      supplyUsd: number | null;
+      oracleShort: string | null;
+      sourceLabel: string;
+    },
+    snapshot: CapYtSnapshotView,
+    at: number,
+  ): void {
+    const idShort = shortHex(item.marketId, 6, 4);
+    const metrics: CapYtAlertMetric[] = [
+      {
+        label: '新 Morpho 池',
+        value: item.label,
+        color: 'orange',
+        sub: `Market ${idShort} · LLTV ${item.lltvPct !== null ? `${item.lltvPct.toFixed(1)}%` : '--'}`,
+      },
+      {
+        label: '当前总存款',
+        value: item.supplyUsd !== null ? fmtUsd(item.supplyUsd) : '刚部署 ($0)',
+        sub: `来源 ${item.sourceLabel}${item.oracleShort ? ` · Oracle ${item.oracleShort}` : ''}`,
+      },
+    ];
+    const summary = `发现新 PT-stcUSD Morpho 池 ${item.label}（${idShort}，LLTV ${item.lltvPct !== null ? `${item.lltvPct.toFixed(1)}%` : '--'}，存款 ${item.supplyUsd !== null ? fmtUsd(item.supplyUsd) : '$0'}）`;
+    emitAlert({
+      at,
+      kind: 'morpho_new_market',
+      severity: 'warning',
+      title: 'Morpho 新借贷池上线',
+      summary,
+      metrics,
+      detail: `发现途径：${item.sourceLabel} · 市场短 ID ${idShort}`,
+      includeMarketFooter: true,
+      value: item.supplyUsd ?? 0,
+      threshold: null,
+      onSettled(delivered) {
+        if (delivered === 'failed') {
+          const prev = pendingNewMarketRetries.get(item.marketId);
+          const attempts = (prev?.attempts ?? 0) + 1;
+          const backoff = ENQUEUE_RETRY_BACKOFFS_MS[Math.min(attempts - 1, ENQUEUE_RETRY_BACKOFFS_MS.length - 1)]!;
+          if (pendingNewMarketRetries.size < MAX_PENDING_RETRIES || pendingNewMarketRetries.has(item.marketId)) {
+            pendingNewMarketRetries.set(item.marketId, {
+              ...item,
+              attempts,
+              nextRetryAt: at + backoff,
+              firstSeenAt: prev?.firstSeenAt ?? at,
+            });
+          }
+          return;
+        }
+        pendingNewMarketRetries.delete(item.marketId);
+        if (!knownMorphoSet.has(item.marketId)) {
+          knownMorphoSet.add(item.marketId);
+          persistKnownMorpho(at);
+        }
+      },
+    }, snapshot);
+  }
+
+  function flushPendingRetries(snapshot: CapYtSnapshotView, at: number): void {
+    const cfg = configRecord.config;
+    if (cfg.ptBuyTxMinPt !== null) {
+      for (const [txHash, entry] of pendingPtRetries.entries()) {
+        if (at - entry.firstSeenAt > PENDING_RETRY_TTL_MS || reportedTxSet.has(txHash)) {
+          pendingPtRetries.delete(txHash);
+          continue;
+        }
+        if (at >= entry.nextRetryAt && entry.tx.boughtPt >= cfg.ptBuyTxMinPt) {
+          queuePtBuyAlert(entry.tx, cfg.ptBuyTxMinPt, snapshot, at);
+        }
+      }
+    }
+    if (cfg.morphoNewMarketEnabled) {
+      for (const [marketId, entry] of pendingNewMarketRetries.entries()) {
+        if (at - entry.firstSeenAt > PENDING_RETRY_TTL_MS || knownMorphoSet.has(marketId)) {
+          pendingNewMarketRetries.delete(marketId);
+          continue;
+        }
+        if (at >= entry.nextRetryAt) {
+          emitNewMorphoMarketAlert(entry, snapshot, at);
+        }
+      }
+    }
+  }
+
+  return {
+    isEnabled() {
+      return configRecord.config.enabled;
+    },
+    needsPtScan() {
+      const cfg = configRecord.config;
+      return cfg.enabled && (cfg.ptBuyTxMinPt !== null || cfg.ptBuy5mMinPt !== null);
+    },
+    needsMorphoCreateScan() {
+      const cfg = configRecord.config;
+      return cfg.enabled && cfg.morphoNewMarketEnabled;
+    },
+    nextPtScanRange(currentBlock, at) {
+      if (!this.needsPtScan() || !Number.isSafeInteger(currentBlock) || currentBlock <= 0) return null;
+      if (ptCursor.lastBlock === null) {
+        ptCursor = { lastBlock: currentBlock, minScanBlock: currentBlock + 1, reportedTxs: ptCursor.reportedTxs };
+        persistPtCursor(at);
+        return null;
+      }
+      if (currentBlock <= ptCursor.lastBlock) return null;
+      const minBlock = ptCursor.minScanBlock ?? (ptCursor.lastBlock + 1);
+      const overlapStart = Math.max(1, ptCursor.lastBlock - CAP_YT_LOG_OVERLAP_BLOCKS + 1);
+      const fromBlock = Math.max(minBlock, overlapStart);
+      if (fromBlock > currentBlock) return null;
+      return { fromBlock, toBlock: currentBlock, epoch: scanEpoch };
+    },
+    nextMorphoCreateScanRange(currentBlock, at) {
+      if (!this.needsMorphoCreateScan() || !Number.isSafeInteger(currentBlock) || currentBlock <= 0) return null;
+      if (morphoCreateCursor.lastBlock === null) {
+        morphoCreateCursor = { lastBlock: currentBlock, minScanBlock: currentBlock + 1 };
+        persistMorphoCreateCursor(at);
+        return null;
+      }
+      if (currentBlock <= morphoCreateCursor.lastBlock) return null;
+      const minBlock = morphoCreateCursor.minScanBlock ?? (morphoCreateCursor.lastBlock + 1);
+      const overlapStart = Math.max(1, morphoCreateCursor.lastBlock - CAP_YT_LOG_OVERLAP_BLOCKS + 1);
+      const fromBlock = Math.max(minBlock, overlapStart);
+      if (fromBlock > currentBlock) return null;
+      return { fromBlock, toBlock: currentBlock, epoch: scanEpoch };
+    },
+    beginPollBatch() {
+      batchOpen = true;
+      batchItems = [];
+    },
+    flushPollBatch(snapshot, at) {
+      const items = batchItems;
+      batchItems = [];
+      batchOpen = false;
+      if (items.length === 0) return;
+      const alerts = items.filter(i => i.severity !== 'recovery');
+      const recoveries = items.filter(i => i.severity === 'recovery');
+      deliverGroup(alerts, snapshot, at, false);
+      deliverGroup(recoveries, snapshot, at, true);
+    },
+    recordPtScanResult(result, snapshot, at, epoch) {
+      if (epoch !== undefined && epoch !== scanEpoch) return;
+      const cfg = configRecord.config;
+      ptScanOk = true;
+      ptScanError = null;
+      ptScanAt = at;
+      ptScanTruncated = result.truncated;
+      if (ptCursor.lastBlock === null || result.scannedToBlock > ptCursor.lastBlock) {
+        ptCursor.lastBlock = result.scannedToBlock;
+        persistPtCursor(at);
+      }
+      if (!cfg.enabled) return;
+
+      const buys = aggregatePtBuysByTx(result.events);
+      for (const tx of buys) {
+        if (!windowTxSet.has(tx.txHash)) {
+          windowTxSet.add(tx.txHash);
+          windowEntries.push({ txHash: tx.txHash, at, boughtPt: tx.boughtPt });
+        }
+        if (cfg.ptBuyTxMinPt !== null && tx.boughtPt >= cfg.ptBuyTxMinPt && !reportedTxSet.has(tx.txHash)) {
+          queuePtBuyAlert(tx, cfg.ptBuyTxMinPt, snapshot, at);
+        }
+      }
+
+      const win = currentWindowStats(at);
+      if (cfg.ptBuy5mMinPt !== null) {
+        const threshold = cfg.ptBuy5mMinPt;
+        const rearm = cfg.hysteresisPct > 0
+          ? threshold * (1 - Math.min(50, cfg.hysteresisPct) / 100)
+          : threshold - 0.01;
+        const estUsd = snapshot.market.ptPriceUsd !== null ? win.boughtPt * snapshot.market.ptPriceUsd : null;
+        evaluateThresholdRule({
+          ruleKey: 'pt_buy_window',
+          kind: 'pt_buy_window',
+          direction: 'gte',
+          value: win.boughtPt,
+          threshold,
+          rearmValue: rearm,
+          title: '5 分钟累计大额买 PT',
+          summary: `近 5 分钟累计净买入 ${fmtAmount(win.boughtPt)} PT（${win.txCount} 笔${estUsd !== null ? `，约 ${fmtUsd(estUsd)}` : ''}），触发阈值 ${fmtAmount(threshold)} PT`,
+          recoveryTitle: '5 分钟累计买 PT 已回落',
+          recoverySummary: `近 5 分钟累计买入回落至 ${fmtAmount(win.boughtPt)} PT（低于阈值 ${fmtAmount(threshold)} PT）`,
+          metrics: [
+            {
+              label: '5 分钟累计买入',
+              value: `${fmtAmount(win.boughtPt)} PT`,
+              color: 'orange',
+              sub: estUsd !== null ? `约 ${fmtUsd(estUsd)} · ${win.txCount} 笔交易` : `${win.txCount} 笔交易`,
+            },
+            {
+              label: '告警阈值',
+              value: `${fmtAmount(threshold)} PT`,
+              sub: `冷却 ${cfg.cooldownMinutes} 分钟`,
+            },
+          ],
+          snapshot,
+          cooldownMs: cfg.cooldownMinutes * 60_000,
+          at,
+        });
+      }
+    },
+    recordPtScanFailure(error, at, epoch) {
+      if (epoch !== undefined && epoch !== scanEpoch) return;
+      ptScanOk = false;
+      ptScanError = error.slice(0, 180);
+      ptScanAt = at;
+    },
+    recordMorphoCreateResult(result, snapshot, at, epoch) {
+      if (epoch !== undefined && epoch !== scanEpoch) return;
+      const cfg = configRecord.config;
+      morphoCreateOk = true;
+      morphoCreateError = null;
+      if (morphoCreateCursor.lastBlock === null || result.scannedToBlock > morphoCreateCursor.lastBlock) {
+        morphoCreateCursor.lastBlock = result.scannedToBlock;
+        persistMorphoCreateCursor(at);
+      }
+      if (!cfg.enabled || !cfg.morphoNewMarketEnabled) return;
+
+      for (const ev of result.events) {
+        const idLower = ev.marketId.toLowerCase();
+        if (knownMorphoSet.has(idLower)) continue;
+        const loanLabel = ev.loanToken.toLowerCase() === CAP_YT_CONTRACTS.usdc.toLowerCase()
+          ? 'USDC'
+          : shortHex(ev.loanToken, 6, 4);
+        emitNewMorphoMarketAlert({
+          marketId: idLower,
+          label: `PT-stcUSD / ${loanLabel}`,
+          lltvPct: roundDigits(ev.lltv * 100, 2),
+          supplyUsd: 0,
+          oracleShort: shortHex(ev.oracle, 6, 4),
+          sourceLabel: `链上 CreateMarket (#${ev.blockNumber})`,
+        }, snapshot, at);
+      }
+    },
+    recordMorphoCreateFailure(error, _at, epoch) {
+      if (epoch !== undefined && epoch !== scanEpoch) return;
+      morphoCreateOk = false;
+      morphoCreateError = error.slice(0, 180);
+    },
+    evaluateSnapshot(snapshot, morphoMarkets, morphoGraphqlOk, at) {
+      const cfg = configRecord.config;
+      // 首次成功读取 Morpho GraphQL 时静默纳入既有市场建立基线，避免对已部署的测试池或历史池误报“新池上线”
+      if (morphoGraphqlOk && !knownMorphoMeta.initialized) {
+        for (const m of morphoMarkets) {
+          knownMorphoSet.add(m.marketId.toLowerCase());
+        }
+        knownMorphoMeta.initialized = true;
+        persistKnownMorpho(at);
+      }
+      if (!cfg.enabled) return;
+
+      flushPendingRetries(snapshot, at);
+
+      const cooldownMs = cfg.cooldownMinutes * 60_000;
+      const hyst = cfg.hysteresisPct;
+
+      // 1a. Morpho 新借贷池（GraphQL 发现路径，补充链上 CreateMarket）
+      if (cfg.morphoNewMarketEnabled && knownMorphoMeta.initialized) {
+        for (const m of morphoMarkets) {
+          const idLower = m.marketId.toLowerCase();
+          if (knownMorphoSet.has(idLower) || pendingNewMarketRetries.has(idLower)) continue;
+          emitNewMorphoMarketAlert({
+            marketId: idLower,
+            label: m.label,
+            lltvPct: m.lltv !== null ? roundDigits(m.lltv * 100, 2) : null,
+            supplyUsd: m.supplyUsd,
+            oracleShort: m.oracle ? shortHex(m.oracle, 6, 4) : null,
+            sourceLabel: m.source === 'onchain' ? '链上核心池' : 'Morpho GraphQL',
+          }, snapshot, at);
+        }
+      }
+
+      // 1b. Morpho 借贷池流动性激活（总存款 USD 达标）
+      if (cfg.morphoSupplyMinUsd !== null) {
+        const threshold = cfg.morphoSupplyMinUsd;
+        const rearm = hyst > 0 ? threshold * (1 - Math.min(50, hyst) / 100) : threshold - 0.01;
+        for (const m of morphoMarkets) {
+          if (m.supplyUsd === null || !Number.isFinite(m.supplyUsd)) continue;
+          const idShort = shortHex(m.marketId, 6, 4);
+          const lltvText = m.lltv !== null ? `${(m.lltv * 100).toFixed(0)}%` : '--';
+          const utilText = m.utilization !== null ? `${(m.utilization * 100).toFixed(1)}%` : '--';
+          evaluateThresholdRule({
+            ruleKey: `morpho_liq:${m.marketId.toLowerCase()}`,
+            kind: 'morpho_liquidity_active',
+            direction: 'gte',
+            value: m.supplyUsd,
+            threshold,
+            rearmValue: rearm,
+            title: `Morpho 池流动性激活 (${m.label})`,
+            summary: `${m.label}（${idShort}，LLTV ${lltvText}）总存款达 ${fmtUsd(m.supplyUsd)}（阈值 ${fmtUsd(threshold)}），已借 ${fmtUsd(m.borrowUsd)}，利用率 ${utilText}`,
+            recoveryTitle: `Morpho 池存款回落 (${m.label})`,
+            recoverySummary: `${m.label}（${idShort}）总存款回落至 ${fmtUsd(m.supplyUsd)}（低于阈值 ${fmtUsd(threshold)}）`,
+            metrics: [
+              {
+                label: '池子总存款',
+                value: fmtUsd(m.supplyUsd),
+                color: 'orange',
+                sub: `激活阈值 ${fmtUsd(threshold)} · LLTV ${lltvText}`,
+              },
+              {
+                label: '已借 / 利用率',
+                value: `${fmtUsd(m.borrowUsd)} (${utilText})`,
+                sub: `Market ${idShort}${m.borrowApy !== null ? ` · 借息 ${(m.borrowApy * 100).toFixed(2)}%` : ''}`,
+              },
+            ],
+            detail: `池子 ${m.label} (${idShort}) · 数据源 ${m.source}`,
+            snapshot,
+            cooldownMs,
+            at,
+          });
+        }
+      }
+
+      // 3. Pendle APY 阈值监控（仅当 Pendle 数据源正常时评估，避免旧数据误报）
+      if (snapshot.sources.pendle.ok) {
+        const imp = snapshot.market.impliedApyPct;
+        if (cfg.impliedApyHighPct !== null && imp !== null) {
+          const th = cfg.impliedApyHighPct;
+          const rearm = hyst > 0 ? th - hyst : th - 0.0001;
+          evaluateThresholdRule({
+            ruleKey: 'implied_apy_high',
+            kind: 'implied_apy_high',
+            direction: 'gte',
+            value: imp,
+            threshold: th,
+            rearmValue: rearm,
+            title: 'Pendle Implied APY 达到上限',
+            summary: `PT-stcUSD Implied APY 升至 ${fmtPct(imp, 2)}（≥ 上限 ${fmtPct(th, 2)}），YT 价格 ${snapshot.market.ytPriceUsd !== null ? `$${snapshot.market.ytPriceUsd.toFixed(5)}` : '--'}`,
+            recoveryTitle: 'Pendle Implied APY 回落至上限下方',
+            recoverySummary: `Implied APY 回落至 ${fmtPct(imp, 2)}（上限 ${fmtPct(th, 2)}）`,
+            metrics: [
+              { label: '当前 Implied APY', value: fmtPct(imp, 2), color: 'orange', sub: `上限阈值 ${fmtPct(th, 2)}` },
+              { label: 'Underlying APY', value: fmtPct(snapshot.market.underlyingApyPct, 2), sub: `剩余 ${snapshot.campaign.daysLeft.toFixed(1)} 天` },
+            ],
+            snapshot,
+            cooldownMs,
+            at,
+          });
+        }
+        if (cfg.impliedApyLowPct !== null && imp !== null) {
+          const th = cfg.impliedApyLowPct;
+          const rearm = hyst > 0 ? th + hyst : th + 0.0001;
+          evaluateThresholdRule({
+            ruleKey: 'implied_apy_low',
+            kind: 'implied_apy_low',
+            direction: 'lte',
+            value: imp,
+            threshold: th,
+            rearmValue: rearm,
+            title: 'Pendle Implied APY 触及下限',
+            summary: `PT-stcUSD Implied APY 降至 ${fmtPct(imp, 2)}（≤ 下限 ${fmtPct(th, 2)}），YT 价格 ${snapshot.market.ytPriceUsd !== null ? `$${snapshot.market.ytPriceUsd.toFixed(5)}` : '--'}`,
+            recoveryTitle: 'Pendle Implied APY 回升至下限上方',
+            recoverySummary: `Implied APY 回升至 ${fmtPct(imp, 2)}（下限 ${fmtPct(th, 2)}）`,
+            metrics: [
+              { label: '当前 Implied APY', value: fmtPct(imp, 2), color: 'orange', sub: `下限阈值 ${fmtPct(th, 2)}` },
+              { label: 'Underlying APY', value: fmtPct(snapshot.market.underlyingApyPct, 2), sub: `剩余 ${snapshot.campaign.daysLeft.toFixed(1)} 天` },
+            ],
+            snapshot,
+            cooldownMs,
+            at,
+          });
+        }
+
+        const und = snapshot.market.underlyingApyPct;
+        if (cfg.underlyingApyHighPct !== null && und !== null) {
+          const th = cfg.underlyingApyHighPct;
+          const rearm = hyst > 0 ? th - hyst : th - 0.0001;
+          evaluateThresholdRule({
+            ruleKey: 'underlying_apy_high',
+            kind: 'underlying_apy_high',
+            direction: 'gte',
+            value: und,
+            threshold: th,
+            rearmValue: rearm,
+            title: 'Underlying APY 达到上限',
+            summary: `stcUSD Underlying APY 升至 ${fmtPct(und, 2)}（≥ 上限 ${fmtPct(th, 2)}）`,
+            recoveryTitle: 'Underlying APY 回落至上限下方',
+            recoverySummary: `Underlying APY 回落至 ${fmtPct(und, 2)}（上限 ${fmtPct(th, 2)}）`,
+            metrics: [
+              { label: '当前 Underlying APY', value: fmtPct(und, 2), color: 'orange', sub: `上限阈值 ${fmtPct(th, 2)}` },
+              { label: 'Implied APY', value: fmtPct(imp, 2), sub: `剩余 ${snapshot.campaign.daysLeft.toFixed(1)} 天` },
+            ],
+            snapshot,
+            cooldownMs,
+            at,
+          });
+        }
+        if (cfg.underlyingApyLowPct !== null && und !== null) {
+          const th = cfg.underlyingApyLowPct;
+          const rearm = hyst > 0 ? th + hyst : th + 0.0001;
+          evaluateThresholdRule({
+            ruleKey: 'underlying_apy_low',
+            kind: 'underlying_apy_low',
+            direction: 'lte',
+            value: und,
+            threshold: th,
+            rearmValue: rearm,
+            title: 'Underlying APY 触及下限',
+            summary: `stcUSD Underlying APY 降至 ${fmtPct(und, 2)}（≤ 下限 ${fmtPct(th, 2)}）`,
+            recoveryTitle: 'Underlying APY 回升至下限上方',
+            recoverySummary: `Underlying APY 回升至 ${fmtPct(und, 2)}（下限 ${fmtPct(th, 2)}）`,
+            metrics: [
+              { label: '当前 Underlying APY', value: fmtPct(und, 2), color: 'orange', sub: `下限阈值 ${fmtPct(th, 2)}` },
+              { label: 'Implied APY', value: fmtPct(imp, 2), sub: `剩余 ${snapshot.campaign.daysLeft.toFixed(1)} 天` },
+            ],
+            snapshot,
+            cooldownMs,
+            at,
+          });
+        }
+      }
+    },
+    summary() {
+      const cfg = configRecord.config;
+      const scanOk = (!this.needsPtScan() || ptScanOk) && (!this.needsMorphoCreateScan() || morphoCreateOk);
+      return {
+        enabled: cfg.enabled,
+        robotAvailable: robotAvailable(),
+        activeRuleCount: countActiveCapYtAlertRules(cfg),
+        scanOk,
+        lastAlertAt: memoryHistory[0]?.at ?? null,
+      };
+    },
+    view() {
+      const at = now();
+      const win = currentWindowStats(at);
+      return {
+        storageAvailable: store.isAvailable(),
+        storageError: store.storageError(),
+        robotAvailable: robotAvailable(),
+        robotName,
+        revision: configRecord.revision,
+        updatedAt: configRecord.updatedAt,
+        config: { ...configRecord.config },
+        scan: {
+          ptActive: this.needsPtScan(),
+          ptOk: ptScanOk,
+          ptLastScannedBlock: ptCursor.lastBlock,
+          ptLastScanAt: ptScanAt,
+          ptError: ptScanError,
+          ptTruncated: ptScanTruncated,
+          window5mBoughtPt: win.boughtPt,
+          window5mTxCount: win.txCount,
+          morphoCreateActive: this.needsMorphoCreateScan(),
+          morphoCreateOk,
+          morphoCreateLastScannedBlock: morphoCreateCursor.lastBlock,
+          morphoCreateError,
+        },
+        history: memoryHistory.slice(0, CAP_YT_ALERT_HISTORY_MAX),
+      };
+    },
+    save(body) {
+      const req = exactKeys(body, ['expectedRevision', 'config']);
+      if (typeof req.expectedRevision !== 'number' || !Number.isInteger(req.expectedRevision) || req.expectedRevision < 0) {
+        throw new ContractError(400, 'invalid_value', 'expectedRevision 须为非负整数');
+      }
+      const nextConfig = parseCapYtAlertConfig(req.config);
+      if (!store.isAvailable()) {
+        throw new ContractError(503, 'storage_unavailable', store.storageError() ?? '本地库降级，暂无法保存告警设置');
+      }
+      const prevEnabled = configRecord.config.enabled;
+      const prevPtActive = this.needsPtScan();
+      const prevMorphoActive = this.needsMorphoCreateScan();
+      const at = now();
+      configRecord = store.saveAlertConfig(nextConfig, req.expectedRevision, at);
+
+      // 开关变化或重新开启日志扫描时递增 epoch 并重置扫描基线，避免淘汰在途响应遗漏或补报历史旧块
+      const nextPtActive = this.needsPtScan();
+      const nextMorphoActive = this.needsMorphoCreateScan();
+      if (!prevPtActive && nextPtActive) {
+        scanEpoch += 1;
+        ptCursor = { lastBlock: null, minScanBlock: null, reportedTxs: ptCursor.reportedTxs };
+        windowEntries = [];
+        windowTxSet.clear();
+        ptScanOk = true;
+        ptScanError = null;
+        ptScanTruncated = false;
+        persistPtCursor(at);
+      } else if (prevPtActive && !nextPtActive) {
+        scanEpoch += 1;
+        windowEntries = [];
+        windowTxSet.clear();
+      }
+      if (!prevMorphoActive && nextMorphoActive) {
+        scanEpoch += 1;
+        morphoCreateCursor = { lastBlock: null, minScanBlock: null };
+        morphoCreateOk = true;
+        morphoCreateError = null;
+        persistMorphoCreateCursor(at);
+      } else if (prevMorphoActive && !nextMorphoActive) {
+        scanEpoch += 1;
+      }
+
+      if (prevEnabled !== nextConfig.enabled) {
+        onEnabledChange?.(nextConfig.enabled);
+      }
+      return this.view();
+    },
+    async testAlert(snapshot) {
+      if (!robotName || !sendTest) {
+        throw new ContractError(400, 'no_robot', '未配置飞书监控机器人（secrets.json 缺 feishuMonitor 或 feishu）');
+      }
+      const at = now();
+      const remaining = CAP_YT_ALERT_TEST_COOLDOWN_MS - (at - lastTestAt);
+      if (lastTestAt > 0 && remaining > 0) {
+        throw new ContractError(429, 'rate_limited', `测试通知冷却中，请 ${Math.ceil(remaining / 1000)} 秒后再试`);
+      }
+      lastTestAt = at;
+
+      const activeRules = countActiveCapYtAlertRules(configRecord.config);
+      const subtitle = `${formatFeishuStamp(at)} · 机器人 ${robotName}`;
+      const metrics: unknown[][] = [
+        cardMetric(
+          'Implied APY',
+          fmtPct(snapshot?.market.impliedApyPct ?? null, 2),
+          { size: 'heading-2', color: 'blue', sub: `Underlying ${fmtPct(snapshot?.market.underlyingApyPct ?? null, 2)}` },
+        ),
+        cardMetric(
+          'Morpho 池总存款',
+          fmtUsd(snapshot?.morpho.totalSupplyUsd ?? null),
+          { size: 'heading-2', sub: `已监测 ${snapshot?.morpho.marketCount ?? 0} 个 PT-stcUSD 池` },
+        ),
+      ];
+      const elements: unknown[] = [
+        cardColumns(metrics, { flexMode: 'bisect' }),
+        cardText(
+          `当前状态：${configRecord.config.enabled ? '已启用' : '未启用'} · 已配置 ${activeRules} 项规则（Morpho 池上线/放量、PT 大额买入、APY 阈值）。本测试不含任何个人钱包或仓位信息。`,
+          'notation',
+          'grey',
+        ),
+      ];
+      const card = buildFeishuCard({
+        template: 'blue',
+        title: 'Cap YT 监控 · 测试通知',
+        subtitle,
+        summary: `Cap YT 监控测试通知（Implied APY ${fmtPct(snapshot?.market.impliedApyPct ?? null, 2)}，已配置 ${activeRules} 项规则）`,
+        elements,
+      });
+      const text = `【Cap YT 监控 · 测试通知】飞书通道正常（机器人 ${robotName}，Implied APY ${fmtPct(snapshot?.market.impliedApyPct ?? null, 2)}，已配置 ${activeRules} 项规则）。`;
+
+      try {
+        await sendTest(text, card);
+        return { ok: true, robot: robotName, sentAt: at };
+      } catch (error) {
+        lastTestAt = 0;
+        throw new ContractError(502, 'feishu_failed', `飞书测试通知发送失败：${errorSummary(error)}`);
+      }
+    },
+  };
+}

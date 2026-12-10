@@ -3335,7 +3335,7 @@ v0.237.0 精简页面时去掉了第 14 节的「账户资产」页签（后端�
 - 浏览器双视口验收（`scripts/dev-varlighter.ts`，`1280×800` 与 `390×844`）：`#/varlighter/arb` 宽哥 1:1 预设（并发保护 IOC、`10–25 bps`、`minEntryBps: 5.5`、72h/12h 中轴提示）与 `#/varlighter/ready` 同连 `HyperliquidHub` 状态正常渲染，0 控制台错误、0 CSP 违规、0 横向溢出。
 - 独立审查记录：[docs/reviews/2026-12-10-dexspread-l2-loss-fix.md](reviews/2026-12-10-dexspread-l2-loss-fix.md)。
 
-## 78. DEX 价差页卡顿与自适应套利缓存抖动根因修复（R3，回滚版本 `v0.253.0`）
+## 78. DEX 价差页卡顿与自适应套利缓存抖动根因修复（R3，回滚版本 `v0.254.0`）
 
 ### 78.1 现象与根因
 
@@ -3363,8 +3363,8 @@ v0.237.0 精简页面时去掉了第 14 节的「账户资产」页签（后端�
   - 实盘开平仓热路径（`evaluateSampleSteps`、`holdParams` 等）仍直调同步 `arbSnapshotFor()`，且 `configRev` / `settingsRev` / `feeKey` / `pairSig` / `regime` 任一变化或时钟回拨（`time < hit.at`）均视为失效，绝不向实盘喂入过期或旧费率参数。
   - 冷候选在 `growthMode` / 费率 / 配置 / 时段变化后 `metaValid === false`，`arbSnapshotForView` 返回 `null` 而不展示旧快照。
   - `warmBackground` 每次循环均检查 `stopped()` 并使用 `unref()` 定时器，停服即时退出不拖住进程关闭。
-- **回滚方案（回滚版本 `v0.253.0`）**：
-  - 零 SQLite DDL 变更，零配置格式变更，`ArbView.settingsRevision` 为向后兼容可选字段；直接执行 `sudo bash install.sh --version v0.253.0` 即可无损回退。
+- **回滚方案（回滚版本 `v0.254.0`）**：
+  - 零 SQLite DDL 变更，零配置格式变更，`ArbView.settingsRevision` 为向后兼容可选字段；直接执行 `sudo bash install.sh --version v0.254.0` 即可无损回退。
 
 ### 78.4 本次不做与待改文件清单
 
@@ -3375,5 +3375,5 @@ v0.237.0 精简页面时去掉了第 14 节的「账户资产」页签（后端�
 
 - 类型检查与前端构建：`pnpm check`、`pnpm build:web` 均通过。
 - 后端与前端定向测试：`node --test --test-reporter=dot test/dex-arb-adaptive.test.ts test/dex-l2-arb.test.ts test/dex-margin-guardian.test.ts test/dex-spread-hotpath.test.ts test/varlighter.test.ts web/test/varlighter-arb-form.test.mjs web/test/varlighter-arb-viz.test.mjs web/test/varlighter-form.test.mjs` 全部通过。
-- 浏览器双视口验收：`node --test --test-reporter=spec web/browser/varlighter-arb-loading.test.mjs`（1280×800 与 390×844）通过，验证 `#/varlighter/arb` 在 `/state` 挂起时独立加载、冷候选展示预热态、0 CSP 违规、0 API 报错、0 横向溢出。
-- 独立审查记录：待独立审查完成后回填。
+- 浏览器双视口验收：`node --test --test-reporter=spec web/browser/varlighter-arb-loading.test.mjs`（1280×800 与 390×844）通过，验证 `#/varlighter/arb` 在 `/state` 挂起时独立加载、滞后 `/state` 下优先使用 `ArbView.settingsRevision` 切模式、冷候选展示预热态、口径翻转不残留旧示波器快照、0 CSP 违规、0 API 报错、0 横向溢出。
+- 独立审查记录：[docs/reviews/2026-12-10-dex-arb-lag-fix.md](reviews/2026-12-10-dex-arb-lag-fix.md)（首轮发现 2 条 P1 / 2 条 P2 / 1 条 P3，二轮增量复审全部归零通过）。

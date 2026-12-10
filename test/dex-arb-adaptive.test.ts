@@ -4025,7 +4025,9 @@ test('第 78 节：rebuildPairs 细粒度缓存失效与 pollVar 免清非 Var �
     Array.from({ length: 15 }, (_, i) => sampleAt(T0 - (20 - i) * 60_000, 180, 180, { symbol, regime: 'rth' })),
   ));
 
-  const engine = createVarLighterEngine({ store, fetchImpl: fetchImpl as typeof fetch, now: () => clock, signerProblem: () => null });
+  const keys = createLiveKeysStore(dir);
+  keys.set('entropy', { address: MAIN_ADDR, privateKey: AGENT_PK });
+  const engine = createVarLighterEngine({ store, liveKeys: keys, fetchImpl: fetchImpl as typeof fetch, now: () => clock, signerProblem: () => null });
   t.after(() => { engine.close(); removeTempDir(dir); });
   await engine.refreshCatalog(new AbortController().signal, 'entropy');
   await engine.refreshCatalog(new AbortController().signal, 'xyz');
@@ -4068,6 +4070,14 @@ test('第 78 节：rebuildPairs 细粒度缓存失效与 pollVar 免清非 Var �
   await engine.pollVar(new AbortController().signal);
   engine.views.arb();
   assert.equal(spaced.mock.callCount(), afterSettings, 'Var 组合启用时 pollVar 重建配对也不误清非 Var 缓存');
+
+  // 5) 实盘 limits（perTradeUsd / slippageBps）变更通过 liveSettings 即时失效自适应缓存
+  const beforeLimits = spaced.mock.callCount();
+  await engine.views.liveSettings({ limits: { perTradeUsd: 250, maxOpen: 3, dailyLossUsd: 50, slippageBps: 18 } });
+  const afterLimitsView = engine.views.arb();
+  assert.ok(spaced.mock.callCount() > beforeLimits, 'liveSettings 变更实盘 limits 后即时失效并重算自适应缓存');
+  assert.equal(afterLimitsView.livePerTradeUsd, 250);
+  assert.equal(afterLimitsView.liveSlippageBps, 18);
 });
 
 test('第 78 节：looping 模式冷候选非阻塞返回 null、后台串行预热、元数据失效不展示旧值与临期预刷新', async t => {
@@ -4124,27 +4134,34 @@ test('第 78 节：looping 模式冷候选非阻塞返回 null、后台串行预
   const waiters: Array<() => void> = [];
   const pause = () => new Promise<void>(resolve => { if (stopped) resolve(); else waiters.push(resolve); });
   const tick = () => { for (const release of waiters.splice(0)) release(); };
-  const settle = (ms = 80) => new Promise<void>(resolve => setTimeout(resolve, ms));
+  const waitUntil = async (pred: () => boolean, label: string, timeoutMs = 3_000): Promise<void> => {
+    const deadline = Date.now() + timeoutMs;
+    while (!pred()) {
+      if (Date.now() > deadline) throw new Error(`waitUntil 超时：${label}`);
+      await new Promise<void>(resolve => setTimeout(resolve, 10));
+    }
+  };
   const stop = () => { stopped = true; tick(); };
 
   const loopPromise = engine.loop({ stopped: () => stopped, pause });
   t.after(async () => { stop(); await loopPromise; engine.close(); removeTempDir(dir); });
-  // 等待启动期的活跃配对（NVDA）后台预热落稳
-  await settle(80);
-
+  // 条件等待启动期的活跃配对（NVDA）后台预热落稳（避免固定 sleep 在高负载 CI 下抖动）
   const spaced = t.mock.method(store, 'liveRecommendationSamples');
+  await waitUntil(() => spaced.mock.callCount() >= 1, '启动期活跃配对 NVDA 预热');
+  const callsAfterStartup = spaced.mock.callCount();
+
   // 1) 首次 arbView：活跃配对 NVDA 已热命中（0 次同步扫库），冷候选 AAPL/TSLA 非阻塞返回 null 并入队
   const coldView = engine.views.arb();
-  assert.equal(spaced.mock.callCount(), 0, 'looping 模式下冷候选不阻塞 arbView 同步扫库');
+  assert.equal(spaced.mock.callCount(), callsAfterStartup, 'looping 模式下冷候选不阻塞 arbView 同步扫库');
   assert.equal(coldView.candidates.find(c => c.key === pairKeys[0])!.adaptive?.ready, true);
   assert.equal(coldView.candidates.find(c => c.key === pairKeys[1])!.adaptive, null);
   assert.equal(coldView.candidates.find(c => c.key === pairKeys[2])!.adaptive, null);
 
   // 2) 推进一轮循环后，后台串行预热队列完成 AAPL & TSLA，后续 arbView 全量命中
   tick();
-  await settle(120);
+  await waitUntil(() => spaced.mock.callCount() >= callsAfterStartup + 2, '冷候选 AAPL/TSLA 后台预热');
   const afterWarmCalls = spaced.mock.callCount();
-  assert.equal(afterWarmCalls, 2, '后台预热完成 2 个冷候选');
+  assert.equal(afterWarmCalls, callsAfterStartup + 2, '后台预热完成 2 个冷候选');
   const warmView = engine.views.arb();
   assert.equal(spaced.mock.callCount(), afterWarmCalls, '预热完成后 arbView 0 次同步扫库');
   assert.equal(warmView.candidates.find(c => c.key === pairKeys[1])!.adaptive?.ready, true);
@@ -4156,19 +4173,22 @@ test('第 78 节：looping 模式冷候选非阻塞返回 null、后台串行预
   const afterMetaFlip = engine.views.arb();
   assert.equal(afterMetaFlip.candidates.find(c => c.key === pairKeys[1])!.adaptive, null, 'growthMode 变更后冷候选不展示旧快照');
   assert.equal(afterMetaFlip.candidates.find(c => c.key === pairKeys[2])!.adaptive?.ready, true, '未变更的冷候选 TSLA 仍保持命中');
+  const beforeRewarmCalls = spaced.mock.callCount();
   tick();
-  await settle(80);
+  await waitUntil(() => spaced.mock.callCount() >= beforeRewarmCalls + 1, 'AAPL 翻转后后台重热');
   const rewarmed = engine.views.arb();
   assert.equal(rewarmed.candidates.find(c => c.key === pairKeys[1])!.adaptive?.ready, false, '后台重热后 AAPL 正确显示受阻');
 
   // 4) 活跃配对临期主动预刷新：在到期前推进时钟并 tick，NVDA 在后台提前刷新，不拖慢随后 arbView
   const nvdaInitialAt = rewarmed.candidates.find(c => c.key === pairKeys[0])!.adaptive!.at;
-  for (let step = 0; step < 14; step++) {
+  const beforeProactiveCalls = spaced.mock.callCount();
+  for (let step = 0; step < 14 && spaced.mock.callCount() === beforeProactiveCalls; step++) {
     clock += 20_000;
     tick();
-    await settle(40);
+    await new Promise<void>(resolve => setTimeout(resolve, 15));
   }
-  // 此时 clock = T0 + 280_000（仍在 300s 基准之内，但已跨过任意 [240s, 300s] TTL 的 30s 预刷新窗口）
+  await waitUntil(() => spaced.mock.callCount() > beforeProactiveCalls, '活跃配对临期主动预刷新');
+  // 此时 clock 仍在 300s 基准之内，但已跨过任意 [240s, 300s] TTL 的 30s 预刷新窗口
   const callsBeforeCheck = spaced.mock.callCount();
   const proactiveView = engine.views.arb();
   assert.equal(spaced.mock.callCount(), callsBeforeCheck, '临期预刷新后活跃配对读取 0 次同步扫库');
@@ -4182,13 +4202,15 @@ test('第 78 节：looping 模式冷候选非阻塞返回 null、后台串行预
   const tslaDuringExpire = staleColdView.candidates.find(c => c.key === pairKeys[2])!.adaptive;
   assert.ok(tslaDuringExpire !== null && tslaDuringExpire.at === tslaBeforeExpire, '纯 TTL 过期的冷候选暂用同口径旧快照，不闪烁 null');
   tick();
-  await settle(120);
+  await waitUntil(() => engine.views.arb().candidates.find(c => c.key === pairKeys[2])!.adaptive?.at === clock, '冷候选 TSLA TTL 过期后后台刷新');
   const tslaRefreshed = engine.views.arb().candidates.find(c => c.key === pairKeys[2])!.adaptive!;
   assert.equal(tslaRefreshed.at, clock, '后台刷新后冷候选更新为最新时间戳');
 
-  // 6) 时钟回拨保护：活跃配对不命中未来时间戳缓存
+  // 6) 时钟回拨保护：活跃配对立即重算且不复用未来快照，冷候选也不返回未来时间戳旧快照
   const futureAt = engine.views.arb().candidates.find(c => c.key === pairKeys[0])!.adaptive!.at;
   clock = futureAt - 5_000;
-  const rolledBack = engine.views.arb().candidates.find(c => c.key === pairKeys[0])!.adaptive!;
-  assert.equal(rolledBack.at, clock, '时钟回拨时活跃配对立即重算，不复用未来时间戳快照');
+  const rolledBackView = engine.views.arb();
+  const rolledBackActive = rolledBackView.candidates.find(c => c.key === pairKeys[0])!.adaptive!;
+  assert.equal(rolledBackActive.at, clock, '时钟回拨时活跃配对立即重算，不复用未来时间戳快照');
+  assert.equal(rolledBackView.candidates.find(c => c.key === pairKeys[2])!.adaptive, null, '时钟回拨时冷候选不展示未来时间戳旧快照');
 });

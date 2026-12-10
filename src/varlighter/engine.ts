@@ -2319,8 +2319,9 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       && hit.pairSig === pairSig
       && hit.snapshot.regime === regime,
     );
-    const fresh = metaValid && time >= hit!.at && time < hit!.expiresAt;
-    return { regime, currentFees, feeKey, pairSig, hit, metaValid, fresh };
+    const prevValid = metaValid && time >= hit!.at;
+    const fresh = prevValid && time < hit!.expiresAt;
+    return { regime, currentFees, feeKey, pairSig, hit, metaValid, prevValid, fresh };
   }
 
   function arbSnapshotFor(pair: PairInfo, time = now(), force = false, closedPositions?: readonly LivePosition[], overrideL2 = false): AdaptiveSnapshot {
@@ -2359,7 +2360,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       funding: { aHourly: sample?.aFunding ?? pair.a.market.fundingHourly, bHourly: sample?.bFunding ?? pair.b.market.fundingHourly },
       latestSample: sample,
       telemetry,
-      previous: cache?.metaValid ? (cache.hit?.snapshot ?? null) : null,
+      previous: cache?.prevValid ? (cache.hit?.snapshot ?? null) : null,
       now: time,
     });
     if (cache) {
@@ -2377,7 +2378,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     if (cache.fresh) return cache.hit!.snapshot;
     if (!looping || isActive) return arbSnapshotFor(pair, time);
     arbWarmQueue.add(pair.key);
-    return cache.metaValid ? cache.hit!.snapshot : null;
+    return cache.prevValid ? cache.hit!.snapshot : null;
   }
   /**
    * 实盘持仓还原成策略持仓：入场按两腿实际成交均价（B 乘乘数），两腿还没都成交时按开仓信号里的价差；

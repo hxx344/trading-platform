@@ -3355,7 +3355,7 @@ v0.237.0 精简页面时去掉了第 14 节的「账户资产」页签（后端�
   - 原 `warmTrackers` 升级为统一串行 `warmBackground`：按「活跃基线 → 活跃自适应（含到期前 `min(30s, 20% TTL)` 主动预刷新）→ 冷候选基线 → 冷候选自适应」排序，每算完一个自适应快照在仍有后续任务时让出 `15ms` unref 定时器，把单次主线程阻塞从 ~9–10s 降至单配对 ~250ms。
 - **前端页面（[web/src/varlighter/VarLighterPage.tsx](../web/src/varlighter/VarLighterPage.tsx)、[web/src/varlighter/VarLighterArb.tsx](../web/src/varlighter/VarLighterArb.tsx)、[web/src/varlighter/ArbAdaptivePanel.tsx](../web/src/varlighter/ArbAdaptivePanel.tsx)）**：
   - `'arb'` 纳入 `INDEPENDENT_TABS`，直接挂载并发请求 `/arb` 与后台 30s `/state`，消除串行瀑布。
-  - `VarLighterArb` 的 `stateView` 改为可选，切配对模式回退使用 `ArbView.settingsRevision`，开启组合按钮在 `stateView` 未到前禁用；候选行与示波器针对 `adaptive === null` 展示中性「计算中 / 后台预热参数中… / 预热中」状态。
+  - `VarLighterArb` 的 `stateView` 改为可选，切配对模式优先使用每 5s 刷新的 `ArbView.settingsRevision`（仅兼容旧服务端时回退 `stateView.settings.revision`），开启组合按钮在 `stateView` 未到前禁用并提示同步/失败重试；候选行与示波器针对 `adaptive === null` 展示中性「计算中 / 后台预热参数中… / 预热中」状态，且示波器历史响应绑定口径键（配置/限额/费率/`growthMode`），口径变更且 `adaptive === null` 时立即进入「参数预热中」而不残留旧 `history.current`。
 
 ### 78.3 失败边界与回滚方案
 

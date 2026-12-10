@@ -71,7 +71,7 @@ export function VarLighterPage({ tab, onExpired }: { tab: VarLighterTab; onExpir
     </nav>
     <DexCommandRecovery onChanged={live.refresh} onExpired={onExpired} />
     {failure && data ? <p className="vl-note err" role="status">刷新失败：{failure}（数据停留在 {receivedAt ? new Date(receivedAt).toLocaleTimeString() : '—'}）</p> : null}
-    {tab === 'arb' ? lazyTab(<VarLighterArb stateView={data ?? undefined} onStateChanged={live.refresh} onExpired={onExpired} />)
+    {tab === 'arb' ? lazyTab(<VarLighterArb stateView={data ?? undefined} stateFailure={failure} onStateChanged={live.refresh} onExpired={onExpired} />)
       : tab === 'maker' ? lazyTab(<VarLighterMaker onStateChanged={live.refresh} onExpired={onExpired} />)
       : tab === 'order-bench' ? lazyTab(<VarLighterOrderBench onExpired={onExpired} />)
       : tab === 'accounts' ? lazyTab(<VarLighterAccounts onExpired={onExpired} />)

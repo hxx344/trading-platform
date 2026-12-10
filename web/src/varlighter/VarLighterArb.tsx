@@ -35,10 +35,12 @@ function parseArbView(raw: unknown): ArbView {
 
 export function VarLighterArb({
   stateView,
+  stateFailure,
   onStateChanged,
   onExpired,
 }: {
   stateView?: StateView;
+  stateFailure?: string | null;
   onStateChanged: () => Promise<void>;
   onExpired: () => void;
 }) {
@@ -264,7 +266,7 @@ export function VarLighterArb({
     if (modeWrite.busyRef.current !== null) return;
     const currentMode = pairStrategyMode({ enabled: row.strategyEnabled, arb: dataRef.current?.config.enabled && row.arbSelected });
     const label = `${row.symbol}（${venueShort(row.a.venue)}↔${venueShort(row.b.venue)}）`;
-    const baseRevision = stateViewRef.current?.settings.revision ?? dataRef.current?.settingsRevision;
+    const baseRevision = dataRef.current?.settingsRevision ?? stateViewRef.current?.settings.revision;
     const liveOnBefore = dataRef.current?.liveOn ?? false;
     const confirmOpts = pairModeConfirmOptions({
       label, targetMode, currentMode, varPair: false,
@@ -361,6 +363,12 @@ export function VarLighterArb({
           <button type="button" className="button secondary" disabled={comboWrite.busy !== null || !stateView} onClick={() => enableXyzCombo(['rh|xyz'])}>
             开启 RH ↔ XYZ 组合
           </button>
+          {!stateView ? (
+            <span className={stateFailure ? 'vl-down' : 'muted'}>
+              {stateFailure ? `设置状态加载失败：${stateFailure}` : '正在同步设置状态…'}
+              {stateFailure ? <> <button type="button" className="vl-inline-link" onClick={() => void onStateChanged()}>重试</button></> : null}
+            </span>
+          ) : null}
           {comboWrite.message ? <span className={comboWrite.message.tone === 'error' ? 'vl-down' : 'muted'}>{comboWrite.message.text}</span> : null}
         </div>
       </Callout>

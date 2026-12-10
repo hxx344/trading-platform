@@ -752,7 +752,7 @@ export function ArbAdaptivePanel({
   onSparkHydrated?: (symbol: string, spark: ArbSparkPoint[]) => void;
 }) {
   const [hours, setHours] = useState<number>(24);
-  const [history, setHistory] = useState<ArbHistoryView | null>(null);
+  const [historyState, setHistoryState] = useState<{ scopeKey: string; view: ArbHistoryView } | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [hover] = useState(createHoverStore);
@@ -780,7 +780,8 @@ export function ArbAdaptivePanel({
     return selectedCandidates;
   }, [candidates, selectedCandidates, selectedRow, showAllRail]);
   const targetKey = selectedRow?.key ?? '';
-  const latestRevKey = JSON.stringify([
+  const scopeKey = JSON.stringify([
+    targetKey,
     config.refreshSec, config.openMode, config.profile, config.inventoryMode, config.l2HedgeMode, config.l2PreSendGuard,
     config.clipUsd, config.maxPairNotionalUsd, config.maxClipsPerPair, config.clipCooldownSec, config.clipStepBps,
     config.minEntryBps, config.maxEntryBps, config.minExitBps, config.maxExitBps,
@@ -790,12 +791,13 @@ export function ArbAdaptivePanel({
     config.l2UpperBps, config.l2LowerBps,
     livePerTradeUsd, liveSlippageBps,
     selectedRow?.a.growthMode ?? null, selectedRow?.b.growthMode ?? null,
-    selectedRow?.feeRoundTripBps ?? null, selectedRow?.adaptive?.at ?? null,
+    selectedRow?.feeRoundTripBps ?? null,
   ]);
+  const latestRevKey = `${scopeKey}|${selectedRow?.adaptive?.at ?? ''}`;
 
-  const fetchHistory = useCallback(async (sym: string, hrs: number) => {
+  const fetchHistory = useCallback(async (sym: string, hrs: number, scope: string) => {
     if (!sym) {
-      setHistory(null);
+      setHistoryState(null);
       setError(null);
       return;
     }
@@ -811,7 +813,7 @@ export function ArbAdaptivePanel({
         timeoutMs: 18_000,
       });
       if (ctrl.signal.aborted) return;
-      setHistory(res);
+      setHistoryState({ scopeKey: scope, view: res });
       if (onSparkHydratedRef.current && res.points.length) {
         onSparkHydratedRef.current(
           sym,
@@ -836,7 +838,7 @@ export function ArbAdaptivePanel({
           return;
         }
         if (err.status === 404) {
-          setHistory(null);
+          setHistoryState(null);
           setError('服务端暂未升级参数演化接口（当前仅展示最新快照）');
           return;
         }
@@ -851,12 +853,15 @@ export function ArbAdaptivePanel({
 
   useEffect(() => {
     hover.set(null);
-    void fetchHistory(targetKey, hours);
+    void fetchHistory(targetKey, hours, scopeKey);
     return () => {
       abortRef.current?.abort();
     };
-  }, [targetKey, hours, latestRevKey, fetchHistory, hover]);
+  }, [targetKey, hours, scopeKey, latestRevKey, fetchHistory, hover]);
 
+  const history = historyState && historyState.scopeKey === scopeKey && historyState.view.symbol === targetKey
+    ? historyState.view
+    : null;
   const points = useMemo(
     () => (history?.symbol === targetKey ? history.points : []),
     [history, targetKey],
@@ -924,7 +929,7 @@ export function ArbAdaptivePanel({
               type="button"
               className="button secondary"
               disabled={loading || !targetKey}
-              onClick={() => void fetchHistory(targetKey, hours)}
+              onClick={() => void fetchHistory(targetKey, hours, scopeKey)}
             >
               {loading ? <LoaderCircle size={13} className="spin" aria-hidden="true" /> : <RefreshCw size={13} aria-hidden="true" />}
               刷新轨迹

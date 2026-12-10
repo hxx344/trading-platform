@@ -79,6 +79,9 @@ test('币名与协议名只收可显示的短文本，地址样式一律拒绝',
 test('拒绝与失败：固定文案，带 Retry-After；不回显 Key、地址与应答内容', async () => {
   const cases: [number, Record<string, string>, string, number | null][] = [
     [401, {}, 'unauthorized', null], [400, {}, 'rejected', null], [429, { 'retry-after': '120' }, 'rate-limited', 120_000],
+    [429, { 'ratelimit-org-day-remaining': '12' }, 'rate-limited', null],
+    [429, { 'ratelimit-org-day-remaining': '0', 'ratelimit-org-day-reset': '3600' }, 'quota-exhausted', 3_600_000],
+    [429, { 'ratelimit-org-day-remaining': '0', 'retry-after': '60', 'ratelimit-org-day-reset': '3600' }, 'quota-exhausted', 60_000],
     [503, { 'retry-after': '3' }, 'preparing', 3000], [500, {}, 'server', null], [404, {}, 'invalid', null], [302, { location: 'https://evil.example/' }, 'invalid', null],
   ];
   for (const [status, headers, kind, retry] of cases) {

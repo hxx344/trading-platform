@@ -21,11 +21,12 @@ export const ZERION_DETAIL_LIMIT = 200;
 const ADDRESS = /^0x[0-9a-fA-F]{40}$/;
 const POSITION_TYPES: Record<string, string> = { wallet: '余额', deposit: '存款', staked: '质押', reward: '待领奖励', locked: '锁仓', loan: '借款', investment: '投资' };
 
-export type ZerionErrorKind = 'unauthorized' | 'rejected' | 'rate-limited' | 'preparing' | 'server' | 'network' | 'invalid';
+export type ZerionErrorKind = 'unauthorized' | 'rejected' | 'rate-limited' | 'quota-exhausted' | 'preparing' | 'server' | 'network' | 'invalid';
 export const ZERION_ERRORS = {
   unauthorized: 'Zerion API Key 无效或已停用（HTTP 401），请更换 Key',
   rejected: 'Zerion 不接受该地址或请求参数（HTTP 400）',
   'rate-limited': 'Zerion 请求受到限流（HTTP 429），已推迟下次读取；已保留上次数据',
+  'quota-exhausted': 'Zerion 当日请求额度已用完（HTTP 429，UTC 零点重置），已推迟下次读取；已保留上次数据',
   preparing: 'Zerion 正在准备该地址的数据（HTTP 503），稍后自动重读',
   server: 'Zerion 接口暂时不可用，稍后重试；已保留上次数据',
   network: 'Zerion 读取失败：请求未完成或超时，稍后重试；已保留上次数据',
@@ -69,6 +70,19 @@ export function retryAfterMs(response: Pick<Response, 'headers'>, now = Date.now
   return Number.isFinite(at) ? Math.max(0, at - now) : null;
 }
 
+const headerInt = (response: Pick<Response, 'headers'>, name: string): number | null => {
+  const raw = response.headers.get(name)?.trim();
+  return raw && /^\d{1,12}$/.test(raw) ? Number(raw) : null;
+};
+/** Zerion's daily counter says nothing is left: the 429 is the day's quota, not a short burst. */
+export const zerionDayExhausted = (response: Pick<Response, 'headers'>) => headerInt(response, 'ratelimit-org-day-remaining') === 0;
+/** Time to Zerion's daily reset: seconds from now, or a Unix time in seconds when the value is that large; null when absent. */
+export function zerionDayResetMs(response: Pick<Response, 'headers'>, now = Date.now()): number | null {
+  const value = headerInt(response, 'ratelimit-org-day-reset');
+  if (value === null) return null;
+  return value > 1e9 ? Math.max(0, value * 1000 - now) : value * 1000;
+}
+
 const authorization = (apiKey: string) => 'Basic ' + Buffer.from(apiKey + ':', 'utf8').toString('base64');
 
 async function request(url: string, apiKey: string, fetcher: Fetcher, signal: AbortSignal | undefined, maxBytes: number): Promise<unknown> {
@@ -85,7 +99,10 @@ async function request(url: string, apiKey: string, fetcher: Fetcher, signal: Ab
     const status = response.status;
     if (status === 401) throw new ZerionError('unauthorized');
     if (status === 400) throw new ZerionError('rejected');
-    if (status === 429) throw new ZerionError('rate-limited', retryAfterMs(response));
+    if (status === 429) {
+      const retry = retryAfterMs(response);
+      throw zerionDayExhausted(response) ? new ZerionError('quota-exhausted', retry ?? zerionDayResetMs(response)) : new ZerionError('rate-limited', retry);
+    }
     if (status === 503) throw new ZerionError('preparing', retryAfterMs(response));
     throw new ZerionError(status >= 500 ? 'server' : 'invalid');
   }

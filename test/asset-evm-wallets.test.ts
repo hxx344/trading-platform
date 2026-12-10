@@ -146,7 +146,10 @@ test('纯函数：状态解析容错、到期判断、退避时间与汇总行�
 
   assert.equal(evmRetryMs({ kind: 'preparing', retryAfterMs: 1000 }), 10_000);
   assert.equal(evmRetryMs({ kind: 'preparing', retryAfterMs: 3_600_000 }), 5 * MINUTE);
-  assert.equal(evmRetryMs({ kind: 'rate-limited', retryAfterMs: 60_000 }), 30 * MINUTE);
+  assert.equal(evmRetryMs({ kind: 'rate-limited', retryAfterMs: 60_000 }), 5 * MINUTE);
+  assert.equal(evmRetryMs({ kind: 'rate-limited', retryAfterMs: null }), 5 * MINUTE);
+  assert.equal(evmRetryMs({ kind: 'quota-exhausted', retryAfterMs: null }), 30 * MINUTE);
+  assert.equal(evmRetryMs({ kind: 'quota-exhausted', retryAfterMs: 3 * 3_600_000 }), 3 * 3_600_000);
   assert.equal(evmRetryMs({ kind: 'rate-limited', retryAfterMs: 3 * 3_600_000 }), 3 * 3_600_000);
   assert.equal(evmRetryMs({ kind: 'rate-limited', retryAfterMs: 3 * 86_400_000 }), 86_400_000);
   assert.equal(evmRetryMs({ kind: 'network', retryAfterMs: null }), 5 * MINUTE);
@@ -331,6 +334,30 @@ test('同步：只读到期地址并保持间隔，30 分钟内不重读；超�
   assert.deepEqual(slow.control.reads.map(r => r.address), [address(3)]);
 });
 
+test('同步遇短暂 429：本轮按 Retry-After 补读一次，成功即不退避；当日额度用完不补读并退避到重置', async t => {
+  const w = setup(t);
+  await w.store.saveEvmKey({ apiKey: KEY });
+  for (const n of [1, 2]) await add(w, n);
+  const walletOf = (n: number) => w.state().wallets.find(x => x.id === uuid(n))!;
+  w.control.reads.length = 0;
+  w.control.sleeps.length = 0;
+  w.control.answers.set(address(2), [new ZerionError('rate-limited', 1000)]);
+  await w.sync(31 * MINUTE);
+  assert.deepEqual(w.control.reads.map(r => r.address), [address(1), address(2), address(2)]);
+  assert.deepEqual(w.control.sleeps, [2000]);
+  assert.equal(walletOf(2).error, null);
+  assert.equal(Date.parse(walletOf(2).nextAttemptAt!), w.clock.at + 30 * MINUTE);
+
+  // Retry-After longer than 30 s: no in-round retry.
+  w.control.reads.length = 0;
+  w.control.answers.set(address(1), [new ZerionError('quota-exhausted', 3 * 3_600_000)]);
+  await w.sync(31 * MINUTE);
+  assert.deepEqual(w.control.reads.map(r => r.address), [address(1)]);
+  assert.equal(Date.parse(walletOf(1).nextAttemptAt!), w.clock.at + 3 * 3_600_000);
+  assert.match(walletOf(1).error!, /当日请求额度已用完/);
+  await rejects(w.store.refreshEvmWallets({}), /限流退避期/);
+});
+
 test('同步失败：保留旧值并按种类退避；429 停止本轮；401 记到 Key 上、停止本轮并暂停 30 分钟，换 Key 后重读', async t => {
   const w = setup(t);
   await w.store.saveEvmKey({ apiKey: KEY });
@@ -350,12 +377,12 @@ test('同步失败：保留旧值并按种类退避；429 停止本轮；401 记
   assert.match(summary.error!, /钱包1：Zerion 正在准备/);
   assert.match(summary.error!, /钱包2：Zerion 读取失败/);
 
-  // 429 on the first due wallet: the second is not asked this round.
+  // A 429 that stays after the in-round retry on the first due wallet: the second is not asked this round.
   w.control.reads.length = 0;
-  w.control.answers.set(address(1), [new ZerionError('rate-limited', null)]);
+  w.control.answers.set(address(1), [new ZerionError('rate-limited', null), new ZerionError('rate-limited', null)]);
   await w.sync(6 * MINUTE);
-  assert.deepEqual(w.control.reads.map(r => r.address), [address(1)]);
-  assert.equal(nextOf(1), w.clock.at + 30 * MINUTE);
+  assert.deepEqual(w.control.reads.map(r => r.address), [address(1), address(1)]);
+  assert.equal(nextOf(1), w.clock.at + 5 * MINUTE);
   assert.ok(evmWalletDue(w.state().wallets.find(x => x.id === uuid(2))!, w.clock.at));
 
   w.control.reads.length = 0;

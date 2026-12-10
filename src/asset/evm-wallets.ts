@@ -15,8 +15,12 @@ export const EVM_INTERVAL_MS = EVM_INTERVAL_MINUTES * 60_000;
 /** Minimum interval between manual reads of the same EVM wallet, guarding Zerion's daily quota from double clicks. */
 export const EVM_MANUAL_COOLDOWN_MS = 10_000;
 export const EVM_RATE_LIMIT_MAX_MS = 24 * 3_600_000;
+/** Backoff after a short 429 (requests too close together, daily quota not spent) that the in-round retry did not clear. */
+export const EVM_RATE_LIMIT_BACKOFF_MS = 5 * 60_000;
+/** A short 429 is read again once in the same round when its Retry-After is at most this long. */
+export const EVM_RATE_LIMIT_RETRY_MAX_MS = 30_000;
 /** Pause between two Zerion requests of one round, and the time one round (or one add) may spend on Zerion. */
-export const EVM_SPACING_MS = 400;
+export const EVM_SPACING_MS = 2_000;
 export const EVM_BUDGET_MS = 40_000;
 /** A wallet Zerion was still preparing when it was added is read again this soon. */
 export const EVM_PENDING_RETRY_MS = 60_000;
@@ -80,7 +84,7 @@ export function evmRateLimitRemainingMs(state: EvmWalletsState, cooldown: EvmCoo
   let until = cooldown.rateLimitedUntil ?? 0;
   if (fallbackToWallets) {
     for (const wallet of state.wallets) {
-      if (wallet.error !== ZERION_ERRORS['rate-limited'] || wallet.nextAttemptAt === null) continue;
+      if ((wallet.error !== ZERION_ERRORS['rate-limited'] && wallet.error !== ZERION_ERRORS['quota-exhausted']) || wallet.nextAttemptAt === null) continue;
       const next = Date.parse(wallet.nextAttemptAt);
       if (Number.isFinite(next) && next > until) until = next;
     }
@@ -145,12 +149,17 @@ const clamp = (value: number, min: number, max: number) => Math.min(max, Math.ma
 export function evmRetryMs(failure: { kind: ZerionErrorKind; retryAfterMs: number | null }): number {
   switch (failure.kind) {
     case 'preparing': return clamp(failure.retryAfterMs ?? 60_000, 10_000, 5 * 60_000);
-    case 'rate-limited': return Math.min(EVM_RATE_LIMIT_MAX_MS, Math.max(failure.retryAfterMs ?? 0, EVM_INTERVAL_MS));
+    case 'rate-limited': return Math.min(EVM_RATE_LIMIT_MAX_MS, Math.max(failure.retryAfterMs ?? 0, EVM_RATE_LIMIT_BACKOFF_MS));
+    case 'quota-exhausted': return Math.min(EVM_RATE_LIMIT_MAX_MS, Math.max(failure.retryAfterMs ?? 0, EVM_INTERVAL_MS));
     case 'unauthorized':
     case 'rejected': return EVM_INTERVAL_MS;
     default: return 5 * 60_000;
   }
 }
+
+/** The wait before re-reading a wallet after a short 429 in the same round (2–30 s), or null when Zerion asks for longer. */
+export const evmRateLimitRetryWaitMs = (retryAfterMs: number | null): number | null =>
+  retryAfterMs !== null && retryAfterMs > EVM_RATE_LIMIT_RETRY_MAX_MS ? null : clamp(retryAfterMs ?? 3_000, 2_000, EVM_RATE_LIMIT_RETRY_MAX_MS);
 
 /** Zerion's wait before re-reading a wallet it is still preparing, while an add waits for it: 1–12 s. */
 export const evmPreparingWaitMs = (retryAfterMs: number | null) => clamp(retryAfterMs ?? 5_000, 1_000, 12_000);

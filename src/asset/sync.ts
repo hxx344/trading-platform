@@ -47,7 +47,7 @@ import { currentLedger } from './ledger-read.ts';
 import { parseConnection, type AsterAccountInput, type ConnectionExchange, type Credentials, type EvmWalletInput } from './validation.ts';
 import {
   aggregateEvmWallets, emptyEvmCooldown, EVM_BUDGET_MS, EVM_COOLDOWN_KEY, EVM_INTERVAL_MS, EVM_PENDING_RETRY_MS, EVM_SPACING_MS, EVM_WALLET_LIMIT, EVM_WALLETS_KEY,
-  evmCooldownMessage, evmPreparingWaitMs, evmRateLimitMessage, evmRateLimitRemainingMs, evmRetryMs, evmWalletConnection, evmWalletCooldownRemainingMs, evmWalletDue,
+  evmCooldownMessage, evmPreparingWaitMs, evmRateLimitMessage, evmRateLimitRemainingMs, evmRateLimitRetryWaitMs, evmRetryMs, evmWalletConnection, evmWalletCooldownRemainingMs, evmWalletDue,
   readEvmCooldown, readEvmWallets, ZERION_CONNECTION,
   type EvmCooldownState, type EvmKeyState, type EvmWalletsState, type EvmWalletState,
 } from './evm-wallets.ts';
@@ -498,7 +498,7 @@ async function readEvmWalletsBatch(ctx: SyncContext, stored: readonly Stored[], 
   let rateLimitedUntil: number | null = null, unauthorizedAttempt: { id: string; at: number } | null = null;
   let apiKey: string | null = null;
   try { apiKey = openKey(vault, keyRow.encrypted); } catch { keyPatch = { error: EVM_KEY_UNREADABLE }; refused = true; }
-  for (const [index, wallet] of apiKey === null ? [] : targets.entries()) {
+  wallets: for (const [index, wallet] of apiKey === null ? [] : targets.entries()) {
     if (index > 0 && spacingMs > 0) await sleep(spacingMs);
     if (signal.aborted || ctx.now() - started >= budgetMs) { timedOut = true; break; }
     const row = stored.find(item => item.exchange === evmWalletConnection(wallet.id));
@@ -510,28 +510,40 @@ async function readEvmWalletsBatch(ctx: SyncContext, stored: readonly Stored[], 
       results.push({ id: wallet.id, credential: row?.encrypted ?? '', attemptedAt: null, patch: { error: EVM_WALLET_UNREADABLE, nextAttemptAt: iso(ctx.now() + EVM_INTERVAL_MS) } });
       continue;
     }
-    try {
-      const read = await sources.readZerionPositions(apiKey!, address, signal);
-      const at = ctx.now(), now = iso(at);
-      results.push({ id: wallet.id, credential: row.encrypted, attemptedAt: at, patch: { value: read.total, details: read.details, updatedAt: read.updatedAt, lastSync: now, nextAttemptAt: iso(at + EVM_INTERVAL_MS), error: null } });
-      keyPatch = { error: null, lastSync: now };
-      succeeded = true;
-    } catch (error) {
-      // A read cut off by the round's budget is not the wallet's failure: it stays due for the next round.
-      if (signal.aborted) { timedOut = true; break; }
-      const failure = asZerion(error), at = ctx.now();
-      if (failure.kind === 'unauthorized') {
-        keyPatch = { error: failure.message };
-        refused = true;
-        unauthorizedAttempt = { id: wallet.id, at };
-        break;
+    let retried = false;
+    for (;;) {
+      try {
+        const read = await sources.readZerionPositions(apiKey!, address, signal);
+        const at = ctx.now(), now = iso(at);
+        results.push({ id: wallet.id, credential: row.encrypted, attemptedAt: at, patch: { value: read.total, details: read.details, updatedAt: read.updatedAt, lastSync: now, nextAttemptAt: iso(at + EVM_INTERVAL_MS), error: null } });
+        keyPatch = { error: null, lastSync: now };
+        succeeded = true;
+      } catch (error) {
+        // A read cut off by the round's budget is not the wallet's failure: it stays due for the next round.
+        if (signal.aborted) { timedOut = true; break wallets; }
+        const failure = asZerion(error), at = ctx.now();
+        // A short 429 (requests too close together) is read again once after Zerion's wait, within the budget.
+        const wait = failure.kind === 'rate-limited' && !retried ? evmRateLimitRetryWaitMs(failure.retryAfterMs) : null;
+        if (wait !== null && at - started + wait < budgetMs) {
+          retried = true;
+          await sleep(wait);
+          if (signal.aborted || ctx.now() - started >= budgetMs) { timedOut = true; break wallets; }
+          continue;
+        }
+        if (failure.kind === 'unauthorized') {
+          keyPatch = { error: failure.message };
+          refused = true;
+          unauthorizedAttempt = { id: wallet.id, at };
+          break wallets;
+        }
+        const retryMs = evmRetryMs(failure);
+        results.push({ id: wallet.id, credential: row.encrypted, attemptedAt: at, patch: { error: failure.message, nextAttemptAt: iso(at + retryMs) } });
+        if (failure.kind === 'rate-limited' || failure.kind === 'quota-exhausted') {
+          rateLimitedUntil = Math.max(rateLimitedUntil ?? 0, at + retryMs);
+          break wallets;
+        }
       }
-      const retryMs = evmRetryMs(failure);
-      results.push({ id: wallet.id, credential: row.encrypted, attemptedAt: at, patch: { error: failure.message, nextAttemptAt: iso(at + retryMs) } });
-      if (failure.kind === 'rate-limited') {
-        rateLimitedUntil = Math.max(rateLimitedUntil ?? 0, at + retryMs);
-        break;
-      }
+      break;
     }
   }
   return { results, keyPatch, refused, timedOut, succeeded, rateLimitedUntil, unauthorizedAttempt };

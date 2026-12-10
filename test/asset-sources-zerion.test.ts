@@ -4,7 +4,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  nameText, parseZerionPositions, readZerionPositions, retryAfterMs, symbolText, verifyZerionKey, ZERION_DETAIL_LIMIT, ZerionError,
+  nameText, parseZerionPositions, readZerionPositions, retryAfterMs, symbolText, verifyZerionKey, ZERION_DETAIL_LIMIT, zerionDayResetMs, ZerionError,
 } from '../src/asset/sources/zerion.ts';
 
 const KEY = 'zk_dev_secret_key_0001';
@@ -103,4 +103,8 @@ test('拒绝与失败：固定文案，带 Retry-After；不回显 Key、地址�
   assert.equal(unused.calls.length, 0);
   assert.equal(retryAfterMs(new Response(null, { headers: { 'retry-after': new Date(AT + 7000).toUTCString() } }), AT), 7000);
   assert.equal(retryAfterMs(new Response(null)), null);
+  const resetAt = Math.floor(AT / 1000) + 7;
+  assert.equal(zerionDayResetMs(new Response(null, { headers: { 'ratelimit-org-day-reset': String(resetAt) } }), AT), resetAt * 1000 - AT);
+  assert.equal(zerionDayResetMs(new Response(null, { headers: { 'ratelimit-org-day-reset': 'soon' } }), AT), null);
+  assert.equal(zerionDayResetMs(new Response(null), AT), null);
 });

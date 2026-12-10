@@ -589,6 +589,9 @@ async function evmSync(ctx: SyncContext, stored: readonly Stored[]): Promise<voi
   const keyRow = stored.find(row => row.exchange === ZERION_CONNECTION);
   if (!keyRow) return;
   const started = ctx.now();
+  // Inside a 429 backoff no wallet is asked, so the wallets a stopped round left due do not spend more requests.
+  const { persisted, cooldown } = evmCooldownEntry(database);
+  if (evmRateLimitRemainingMs(evmState(database), cooldown, started, !persisted) > 0) return;
   const due = evmState(database).wallets
     .filter(wallet => evmWalletDue(wallet, started) && stored.some(row => row.exchange === evmWalletConnection(wallet.id)))
     .sort((a, b) => evmAttemptOf(a) - evmAttemptOf(b));

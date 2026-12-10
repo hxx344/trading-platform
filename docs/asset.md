@@ -479,6 +479,6 @@ Binance、Bybit 和 OKX 的持仓页用实时账户快照确定当前方向和�
 - 删除 Key 后 `evmWallets.key.label` 保留原尾号（`configured: false`），便于看出断开的是哪个 Key。
 - 账本视图未导入时 `evmWallets` 为 `null`；已导入但还没有 Key 和地址时是空视图（`configured: false`、`wallets: []`）。
 - 汇总行在资产明细里的过期提示阈值为 45 分钟（交易所行仍按原阈值），因为地址本身 30 分钟才读一次。后端日快照的完整性判断也从单一常量使用 45 分钟，每日波动因此不会把正常 30 分钟样本误判为部分数据。页面对 `/api/asset/evm-wallets/*` 的写入超时为 60 秒（添加时可能等 Zerion 准备数据）。
-- `SyncContext.evm` 可注入请求间隔、总预算与等待函数，测试用它缩短时间；生产取默认的 400 毫秒、40 秒。
+- `SyncContext.evm` 可注入请求间隔、总预算与等待函数，测试用它缩短时间；生产取默认的 2 秒、40 秒。自动同步在 429 退避期（`rateLimitedUntil`）内不请求任何地址，被中止的一轮剩下的地址不会继续消耗请求。
 - 演示脚本 `scripts/asset-demo.ts` 带 Zerion 替身：Key 含 `fail` 时回 401；地址以 `503` 结尾时一直回 503（准备数据中）；其余地址返回一组固定仓位（含一笔借款与一个无价代币）。演示和测试都不访问 `api.zerion.io`。
 - 测试：`test/asset-sources-zerion.test.ts`（解析与报错文案）、`test/asset-evm-wallets.test.ts`（接口、到期与间隔、退避、原表导入保留、HTTP 登录与校验、不回显完整地址与 Key；用受控 Promise 暂停真实读取，覆盖同地址竞争添加、换 Key、删最后一个地址、删 Key、同编号密文替换，以及 Key 和地址解密失败），`test/asset-values.test.ts` 与 `test/asset-daily-changes.test.ts` 覆盖 45 分钟时效和日报完整性，`test/asset-format.test.ts` 补了该行的文案。

@@ -24,12 +24,15 @@ export interface ExDivArbServiceOptions {
   intervalMs?: number;
   otherWallets?: () => readonly string[];
   externalOilConflicts?: (symbols: readonly string[]) => string[];
+  /** 是否在复用 oil Binance 实盘开仓前执行远端 Binance 持仓与挂单 L205 检查（默认 true；离线预览可设 false）。 */
+  checkRemoteBinanceL205?: boolean;
   notify?: (category: 'exdiv-arb-fault' | 'exdiv-arb-progress', text: string) => void;
   log?: (line: string) => void;
 }
 
 export interface ExDivArbManager {
-  readonly engine: ExDivEngine;
+  readonly engine: ExDivEngine | undefined;
+  readonly degradedReason: string | null;
   loop(ctx: RunContext): Promise<void>;
   beginStop(): void;
   drain(): Promise<void>;
@@ -42,7 +45,31 @@ export interface ExDivArbManager {
 export function openExDivArb(options: ExDivArbServiceOptions): ExDivArbManager {
   const now = options.now ?? Date.now;
   const log = options.log ?? (() => {});
-  const store: ExDivStore = openExDivStore(options.dataDir, now);
+  const notify = options.notify ?? (() => {});
+
+  // BP1-4: 建库异常严格 fail-closed 降级本模块，绝不拖垮主服务其余交易/监控模块
+  let store: ExDivStore;
+  try {
+    store = openExDivStore(options.dataDir, now);
+  } catch (err) {
+    const reason = sanitizeErrorText(err);
+    log(`除息套利状态库打开失败，模块以降级模式运行（不影响其他模块）：${reason}`);
+    notify('exdiv-arb-fault', `【除息套利降级】状态库 exdiv-arb.sqlite 无法打开，本模块已停用写入：${reason}`);
+    return {
+      engine: undefined,
+      degradedReason: reason,
+      loop: async () => {},
+      beginStop: () => {},
+      drain: async () => {},
+      usesOilBinance: () => Boolean(options.oilBinanceBinding),
+      busySymbols: () => new Set<string>(),
+      oilSwitchBlockers: () => (options.oilBinanceBinding
+        ? [`除息套利状态库不可用（${reason}），暂无法确认是否占用主服务 Binance`]
+        : []),
+      hlSignerAddresses: () => [],
+    };
+  }
+
   const feed = createExDivMarketFeed({ ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}), now });
   const hlClient = createHlXyzClient({ ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}), now });
 
@@ -68,6 +95,7 @@ export function openExDivArb(options: ExDivArbServiceOptions): ExDivArbManager {
     }
   };
 
+  let engineRef: ExDivEngine | null = null;
   const accounts = createExDivAccounts({
     dataDir: options.dataDir,
     ...(options.oilBinanceBinding ? { oilBinanceBinding: options.oilBinanceBinding } : {}),
@@ -75,8 +103,49 @@ export function openExDivArb(options: ExDivArbServiceOptions): ExDivArbManager {
     hlClient,
     verifyBinance,
     ...(options.otherWallets ? { otherWallets: options.otherWallets } : {}),
+    activeLiveGuard: target => engineRef?.activeLiveAccountGuard(target) ?? null,
     now,
   });
+
+  // 远端 Binance L205 检查：查目标合约在共享 oil Binance 账户的远端持仓与挂单，读取失败按 fail-closed 阻断实盘开仓（BP1-3）
+  const oilL205Connector = options.checkRemoteBinanceL205 !== false && options.oilBinanceBinding && options.oilBinanceCredentials
+    ? createBinanceConnector({
+        nativeSpreads: true,
+        allowTradfiPerpetual: true,
+        credentials: () => options.oilBinanceCredentials!,
+        ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+        now,
+      })
+    : null;
+
+  const remoteOilConflicts = oilL205Connector && options.oilBinanceBinding
+    ? async (symbols: readonly string[], ownLiveSymbols: ReadonlySet<string>, signal: AbortSignal): Promise<string[]> => {
+        const targetSet = new Set(symbols.filter(s => !ownLiveSymbols.has(s)));
+        if (targetSet.size === 0) return [];
+        const conflicts: string[] = [];
+        try {
+          if (oilL205Connector.nativePositions) {
+            const snap = await oilL205Connector.nativePositions(options.oilBinanceBinding!, { symbols: [...targetSet], signal });
+            for (const pos of snap.positions) {
+              if (targetSet.has(pos.symbol) && Number(pos.quantity) !== 0) {
+                conflicts.push(`${pos.symbol} 在共享 Binance 账户已有远端持仓（${pos.side} ${pos.quantity}）`);
+              }
+            }
+          }
+          if (oilL205Connector.allOpenOrderSymbols) {
+            const openSyms = await oilL205Connector.allOpenOrderSymbols(options.oilBinanceBinding!, { signal });
+            for (const sym of openSyms) {
+              if (targetSet.has(sym)) {
+                conflicts.push(`${sym} 在共享 Binance 账户已有未结远端挂单`);
+              }
+            }
+          }
+        } catch (err) {
+          conflicts.push(`无法核查共享 Binance 远端持仓/挂单（fail-closed）：${sanitizeErrorText(err)}`);
+        }
+        return conflicts;
+      }
+    : undefined;
 
   const engine = createExDivEngine({
     store,
@@ -87,9 +156,11 @@ export function openExDivArb(options: ExDivArbServiceOptions): ExDivArbManager {
     ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
     now,
     ...(options.externalOilConflicts ? { externalOilConflicts: options.externalOilConflicts } : {}),
+    ...(remoteOilConflicts ? { remoteOilConflicts } : {}),
     ...(options.notify ? { notify: options.notify } : {}),
     log,
   });
+  engineRef = engine;
 
   const scheduler = createExDivScheduler({
     engine,
@@ -103,6 +174,7 @@ export function openExDivArb(options: ExDivArbServiceOptions): ExDivArbManager {
 
   return {
     engine,
+    degradedReason: null,
     loop(ctx: RunContext): Promise<void> {
       const ctrl = new AbortController();
       stopCtrl = ctrl;

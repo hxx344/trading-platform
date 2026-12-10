@@ -5,18 +5,20 @@ import {
   AlertTriangle, ArrowLeftRight, CalendarClock, CheckCircle2, Plus, RefreshCw,
   ShieldAlert, SlidersHorizontal, Trash2, Wallet,
 } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   ExDivAutoRule, ExDivBinanceSource, ExDivEvent, ExDivEventRowView, ExDivMode,
-  ExDivPath, ExDivPosition, ExDivPreview, ExDivSettings, ExDivStateView,
+  ExDivPath, ExDivPosition, ExDivPreview, ExDivSettings, ExDivSide, ExDivStateView,
 } from '../../src/exdiv-arb/types.ts';
 import { api, ApiError, writeTradeRequest } from './api.ts';
 import { useDialogGuard } from './AppDialog.tsx';
 import { submitDomainTrade } from './domain-trade-requests.ts';
+import { DomainTradeRecovery } from './DomainTradeRecovery.tsx';
 import {
-  defaultEventDraft, EXDIV_TABS, filterAndSortEvents, formatBp, formatCountdown,
-  formatCutoffUtc8, formatUsd, PATH_LABELS, PATH_SHORT_LABELS, validateEventDraft,
-  WARNING_LABELS, type EventDraft, type ExDivTab,
+  autoRuleToDraft, defaultEventDraft, EXDIV_TABS, filterAndSortEvents, formatBp, formatCountdown,
+  formatCutoffUtc8, formatUsd, PATH_LABELS, PATH_SHORT_LABELS, settingsToDraft,
+  validateAutoRuleDraft, validateEventDraft, validateSettingsDraft, WARNING_LABELS,
+  type AutoRuleDraft, type EventDraft, type ExDivTab, type SettingsDraft,
 } from './exdiv-arb-form.ts';
 import { Callout, StatePanel, TableEmpty } from './StateViews.tsx';
 import { useLiveResource } from './use-live-resource.ts';
@@ -43,16 +45,18 @@ function jobStatusLabel(status: string): string {
 }
 
 export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () => void }) {
-  const { confirm } = useDialogGuard();
+  const { confirm, isAlive } = useDialogGuard();
   const resource = useLiveResource<ExDivStateView>('/api/exdiv-arb/state', {
     intervalMs: REFRESH_MS,
     timeoutMs: 10_000,
     onExpired,
   });
   const { data: state, status, error, refresh } = resource;
+  const pollBlocked = status === 'error' || status === 'offline' || Boolean(error);
 
   const [banner, setBanner] = useState<{ tone: 'info' | 'success' | 'warning' | 'error'; text: string } | null>(null);
   const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
 
   // Tab 1: Opportunities & Calendar state
   const [pathFilter, setPathFilter] = useState<'ALL' | ExDivPath>('ALL');
@@ -66,23 +70,19 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
   const [openMode, setOpenMode] = useState<'shadow' | 'live'>('shadow');
   const [openPreview, setOpenPreview] = useState<ExDivPreview | null>(null);
   const [confirmUnverified, setConfirmUnverified] = useState(false);
+  const openPreviewSeqRef = useRef(0);
 
-  const [ruleEnabled, setRuleEnabled] = useState(false);
-  const [ruleMode, setRuleMode] = useState<'shadow' | 'live'>('shadow');
-  const [ruleLeadMin, setRuleLeadMin] = useState('180');
-  const [ruleStopMin, setRuleStopMin] = useState('5');
-  const [ruleMinYieldBp, setRuleMinYieldBp] = useState('40');
-  const [ruleMaxNegFundBp, setRuleMaxNegFundBp] = useState('50');
-  const [ruleSliceUsd, setRuleSliceUsd] = useState('500');
-  const [ruleMaxTotalUsd, setRuleMaxTotalUsd] = useState('1500');
-  const [ruleExitMin, setRuleExitMin] = useState('15');
-  const [ruleConfirmUnverified, setRuleConfirmUnverified] = useState(false);
+  const [ruleDraft, setRuleDraft] = useState<AutoRuleDraft>(() => autoRuleToDraft(null, '', undefined));
+  const [ruleDirty, setRuleDirty] = useState(false);
+  const lastRuleEventIdRef = useRef<string>('');
 
   // Tab 3: Close Preview state
   const [closePreview, setClosePreview] = useState<ExDivPreview | null>(null);
+  const closePreviewSeqRef = useRef(0);
 
   // Tab 4: Settings & Accounts forms
-  const [settingsDraft, setSettingsDraft] = useState<ExDivSettings | null>(null);
+  const [settingsDraft, setSettingsDraft] = useState<SettingsDraft | null>(null);
+  const [settingsDirty, setSettingsDirty] = useState(false);
   const [bnApiKey, setBnApiKey] = useState('');
   const [bnApiSecret, setBnApiSecret] = useState('');
   const [bnAccountMode, setBnAccountMode] = useState<'standard' | 'portfolio-margin'>('standard');
@@ -95,56 +95,80 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
     [state, pathFilter, onlyUpcoming],
   );
 
-  // Sync default selected event & settings draft
+  // 离开设置页签时清理内存中的明文凭据输入（FP2-1）
+  useEffect(() => {
+    if (tab !== 'settings') {
+      setBnApiSecret('');
+      setHlPrivateKey('');
+    }
+  }, [tab]);
+
+  // 预览存在时每秒更新倒计时，用于过期按钮禁点（FP1-2）
+  useEffect(() => {
+    if (!openPreview && !closePreview) return;
+    setNowMs(Date.now());
+    const id = window.setInterval(() => setNowMs(Date.now()), 1_000);
+    return () => window.clearInterval(id);
+  }, [openPreview, closePreview]);
+
+  // Sync selected event (including reset when deleted) & settings draft (FP1-1 / FP2-2)
   useEffect(() => {
     if (!state) return;
-    if (!selectedEventId && state.events.length > 0) {
-      const first = filterAndSortEvents(state.events, 'ALL', true)[0] ?? state.events[0]!;
-      setSelectedEventId(first.event.id);
-      setOpenNotional(String(state.settings.defaultNotionalUsd));
-      setOpenMode(state.settings.mode === 'live' ? 'live' : 'shadow');
+    const stillExists = selectedEventId && state.events.some(r => r.event.id === selectedEventId);
+    if (!stillExists) {
+      if (state.events.length > 0) {
+        const first = filterAndSortEvents(state.events, 'ALL', true)[0] ?? state.events[0]!;
+        setSelectedEventId(first.event.id);
+        if (!selectedEventId) {
+          setOpenNotional(String(state.settings.defaultNotionalUsd));
+          setOpenMode(state.settings.mode === 'live' ? 'live' : 'shadow');
+        }
+      } else if (selectedEventId) {
+        setSelectedEventId('');
+      }
     }
     if (!settingsDraft) {
-      setSettingsDraft(state.settings);
+      setSettingsDraft(settingsToDraft(state.settings));
+      setSettingsDirty(false);
+    } else if (!settingsDirty && state.settings.revision !== settingsDraft.revision) {
+      setSettingsDraft(settingsToDraft(state.settings));
     }
-  }, [state, selectedEventId, settingsDraft]);
+  }, [state, selectedEventId, settingsDraft, settingsDirty]);
 
   const selectedRow: ExDivEventRowView | null = useMemo(
     () => state?.events.find(r => r.event.id === selectedEventId) ?? null,
     [state, selectedEventId],
   );
 
-  // Sync auto-rule form when selected event changes
+  // 开仓预览随事件/金额/模式变更立即失效，避免旧预览串单（FP1-2）
   useEffect(() => {
-    if (!selectedRow) return;
-    const r = selectedRow.autoRule;
+    openPreviewSeqRef.current += 1;
     setOpenPreview(null);
     setConfirmUnverified(false);
-    if (r) {
-      setRuleEnabled(r.enabled);
-      setRuleMode(r.mode);
-      setRuleLeadMin(String(r.entryLeadMinutes));
-      setRuleStopMin(String(r.entryStopBeforeMinutes));
-      setRuleMinYieldBp(String(r.minNetYieldBp));
-      setRuleMaxNegFundBp(String(r.maxNegFundingBp));
-      setRuleSliceUsd(String(r.sliceNotionalUsd));
-      setRuleMaxTotalUsd(String(r.maxTotalNotionalUsd));
-      setRuleExitMin(String(r.exitAfterCutoffMinutes));
-      setRuleConfirmUnverified(r.confirmUnverifiedExemption);
-    } else {
-      const defUsd = state?.settings.defaultNotionalUsd ?? 500;
-      setRuleEnabled(false);
-      setRuleMode(state?.settings.mode === 'live' ? 'live' : 'shadow');
-      setRuleLeadMin('180');
-      setRuleStopMin('5');
-      setRuleMinYieldBp('40');
-      setRuleMaxNegFundBp('50');
-      setRuleSliceUsd(String(defUsd));
-      setRuleMaxTotalUsd(String(defUsd * 3));
-      setRuleExitMin(String(state?.settings.defaultExitHoldMinutes ?? 15));
-      setRuleConfirmUnverified(false);
+  }, [selectedEventId, openNotional, openMode]);
+
+  // 自动规则表单仅在切换事件或未编辑状态下随服务端同步，不覆盖用户正在编辑的输入（FP2-2）
+  useEffect(() => {
+    if (!selectedRow) return;
+    const eventChanged = lastRuleEventIdRef.current !== selectedRow.event.id;
+    if (eventChanged) {
+      lastRuleEventIdRef.current = selectedRow.event.id;
+      setRuleDraft(autoRuleToDraft(selectedRow.autoRule, selectedRow.event.id, state?.settings));
+      setRuleDirty(false);
+    } else if (!ruleDirty) {
+      setRuleDraft(autoRuleToDraft(selectedRow.autoRule, selectedRow.event.id, state?.settings));
     }
-  }, [selectedRow?.event.id, selectedRow?.autoRule?.updatedAt]);
+  }, [selectedRow?.event.id, selectedRow?.autoRule?.updatedAt, ruleDirty, state?.settings]);
+
+  // 平仓预览对应持仓不再为 open 时自动清空（FP1-2）
+  useEffect(() => {
+    if (!closePreview?.positionId || !state) return;
+    const target = state.positions.find(p => p.id === closePreview.positionId);
+    if (!target || target.status !== 'open') {
+      closePreviewSeqRef.current += 1;
+      setClosePreview(null);
+    }
+  }, [closePreview, state]);
 
   const handleError = useCallback((err: unknown, fallback: string) => {
     const msg = err instanceof ApiError || err instanceof Error ? err.message : fallback;
@@ -196,6 +220,7 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
       leg1Symbol: evt.leg1.symbol,
       leg1DividendUsd: String(evt.leg1.dividendUsd),
       leg2Symbol: evt.leg2.symbol,
+      leg2OpenSide: evt.leg2.openSide,
       leg2DividendUsd: String(evt.leg2.dividendUsd),
       hedgeRatio: String(evt.leg2.notionalRatio),
       notes: evt.notes,
@@ -210,7 +235,7 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
       confirmLabel: '确认删除',
       tone: 'danger',
     });
-    if (!ok) return;
+    if (!ok || !isAlive()) return;
     setBusyKey(`del-${evt.id}`);
     setBanner(null);
     try {
@@ -226,38 +251,57 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
 
   const onPreviewOpen = async () => {
     if (!selectedEventId) return;
+    const notional = Number(openNotional.trim());
+    if (!openNotional.trim() || !Number.isFinite(notional) || notional < 10) {
+      setBanner({ tone: 'warning', text: '请输入有效的 Leg 1 名义金额（至少 10 USD）' });
+      return;
+    }
+    const seq = ++openPreviewSeqRef.current;
     setBusyKey('preview-open');
     setBanner(null);
     setOpenPreview(null);
     setConfirmUnverified(false);
     try {
       const preview = await api<ExDivPreview>('/api/exdiv-arb/preview/open', {
-        body: { eventId: selectedEventId, notionalLeg1Usd: Number(openNotional), mode: openMode },
+        body: { eventId: selectedEventId, notionalLeg1Usd: notional, mode: openMode },
       });
+      if (seq !== openPreviewSeqRef.current || !isAlive()) return;
       setOpenPreview(preview);
+      setNowMs(Date.now());
     } catch (err) {
+      if (seq !== openPreviewSeqRef.current || !isAlive()) return;
       handleError(err, '生成双腿开仓预览失败');
     } finally {
-      setBusyKey(null);
+      if (seq === openPreviewSeqRef.current && isAlive()) setBusyKey(null);
     }
   };
 
   const onSubmitOpen = async () => {
-    if (!openPreview) return;
-    if (openPreview.requiresUnverifiedConfirm && !confirmUnverified) {
+    const activePreview = openPreview;
+    if (!activePreview) return;
+    if (activePreview.expiresAt <= Date.now()) {
+      setBanner({ tone: 'warning', text: '该开仓预览已过期，请重新生成预览后再提交' });
+      return;
+    }
+    if (activePreview.requiresUnverifiedConfirm && !confirmUnverified) {
       setBanner({ tone: 'warning', text: '该标的未列入 Binance 官方豁免名单，请先勾选下方风险确认框' });
       return;
     }
-    if (openPreview.mode === 'live') {
+    const seqAtStart = openPreviewSeqRef.current;
+    if (activePreview.mode === 'live') {
       const ok = await confirm(
-        `即将发送真实资金 IOC 双腿委托：${openPreview.leg1.symbol}（${openPreview.leg1.side === 'short' ? '做空' : '做多'} ${openPreview.leg1.quantity}）+ ${openPreview.leg2.symbol}（${openPreview.leg2.side === 'short' ? '做空' : '做多'} ${openPreview.leg2.quantity}）。`,
+        `即将发送真实资金 IOC 双腿委托：${activePreview.leg1.symbol}（${activePreview.leg1.side === 'short' ? '做空' : '做多'} ${activePreview.leg1.quantity}）+ ${activePreview.leg2.symbol}（${activePreview.leg2.side === 'short' ? '做空' : '做多'} ${activePreview.leg2.quantity}）。`,
         {
           title: '确认提交实盘双腿委托',
           confirmLabel: '确认实盘下单',
           tone: 'danger',
         },
       );
-      if (!ok) return;
+      if (!ok || !isAlive() || seqAtStart !== openPreviewSeqRef.current) return;
+      if (activePreview.expiresAt <= Date.now()) {
+        setBanner({ tone: 'warning', text: '确认期间预览已过期，请重新生成预览' });
+        return;
+      }
     }
     setBusyKey('submit-open');
     setBanner(null);
@@ -267,7 +311,7 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
         'open',
         requestId => writeTradeRequest('/api/exdiv-arb/open', {
           requestId,
-          previewId: openPreview.previewId,
+          previewId: activePreview.previewId,
           confirmUnverifiedExemption: confirmUnverified,
         }),
         { accepts: r => Boolean(r?.job?.id) },
@@ -291,33 +335,37 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
   };
 
   const onSaveAutoRule = async () => {
-    if (!selectedEventId) return;
+    if (!selectedEventId || !state) return;
+    const checked = validateAutoRuleDraft(
+      { ...ruleDraft, eventId: selectedEventId },
+      {
+        maxSingleNotionalUsd: state.settings.maxSingleNotionalUsd,
+        unverifiedExemption: selectedRow?.event.exemptionStatus === 'unverified',
+      },
+    );
+    if (!checked.ok) {
+      setBanner({ tone: 'warning', text: checked.error });
+      return;
+    }
     setBusyKey('save-rule');
     setBanner(null);
     try {
-      await submitDomainTrade<ExDivAutoRule>(
+      const res = await submitDomainTrade<ExDivAutoRule>(
         'exdiv-arb',
         'auto-rule',
         requestId => writeTradeRequest('/api/exdiv-arb/auto-rules', {
           requestId,
-          rule: {
-            eventId: selectedEventId,
-            enabled: ruleEnabled,
-            mode: ruleMode,
-            entryLeadMinutes: Number(ruleLeadMin),
-            entryStopBeforeMinutes: Number(ruleStopMin),
-            minNetYieldBp: Number(ruleMinYieldBp),
-            maxNegFundingBp: Number(ruleMaxNegFundBp),
-            sliceNotionalUsd: Number(ruleSliceUsd),
-            maxTotalNotionalUsd: Number(ruleMaxTotalUsd),
-            exitAfterCutoffMinutes: Number(ruleExitMin),
-            confirmUnverifiedExemption: ruleConfirmUnverified,
-          },
+          rule: checked.payload,
         }),
         { accepts: r => Boolean(r?.id) },
       );
+      setRuleDirty(false);
       await refresh();
-      setBanner({ tone: 'success', text: ruleEnabled ? '已保存并启用该事件的自动规则' : '已保存自动规则（当前未启用）' });
+      if (res.state === 'recovered') {
+        setBanner({ tone: 'info', text: `已按原请求号 ${res.requestId} 核实自动规则保存` });
+      } else {
+        setBanner({ tone: 'success', text: checked.payload.enabled ? '已保存并启用该事件的自动规则' : '已保存自动规则（当前未启用）' });
+      }
     } catch (err) {
       handleError(err, '保存自动规则失败');
     } finally {
@@ -331,6 +379,7 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
     setBanner(null);
     try {
       await api(`/api/exdiv-arb/auto-rules/${selectedEventId}/delete`, { body: {} });
+      setRuleDirty(false);
       await refresh();
       setBanner({ tone: 'info', text: '已移除该事件的自动规则' });
     } catch (err) {
@@ -341,27 +390,53 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
   };
 
   const onPreviewClose = async (pos: ExDivPosition) => {
+    const seq = ++closePreviewSeqRef.current;
     setBusyKey(`prv-close-${pos.id}`);
     setBanner(null);
     try {
       const prv = await api<ExDivPreview>('/api/exdiv-arb/preview/close', { body: { positionId: pos.id } });
+      if (seq !== closePreviewSeqRef.current || !isAlive()) return;
       setClosePreview(prv);
+      setNowMs(Date.now());
     } catch (err) {
+      if (seq !== closePreviewSeqRef.current || !isAlive()) return;
       handleError(err, '生成平仓预览失败');
     } finally {
-      setBusyKey(null);
+      if (seq === closePreviewSeqRef.current && isAlive()) setBusyKey(null);
     }
   };
 
   const onSubmitClose = async () => {
-    if (!closePreview) return;
+    const activePreview = closePreview;
+    if (!activePreview) return;
+    if (activePreview.expiresAt <= Date.now()) {
+      setBanner({ tone: 'warning', text: '该平仓预览已过期，请重新生成平仓预览' });
+      return;
+    }
+    const seqAtStart = closePreviewSeqRef.current;
+    if (activePreview.mode === 'live') {
+      const targetPos = state?.positions.find(p => p.id === activePreview.positionId);
+      const ok = await confirm(
+        `即将发送真实资金 reduceOnly IOC 双腿平仓委托（${targetPos?.eventName ?? activePreview.eventId} · ${activePreview.positionId ?? ''}）：${activePreview.leg1.symbol} ${activePreview.leg1.quantity} + ${activePreview.leg2.symbol} ${activePreview.leg2.quantity}。`,
+        {
+          title: '确认提交实盘双腿平仓',
+          confirmLabel: '确认实盘平仓',
+          tone: 'danger',
+        },
+      );
+      if (!ok || !isAlive() || seqAtStart !== closePreviewSeqRef.current) return;
+      if (activePreview.expiresAt <= Date.now()) {
+        setBanner({ tone: 'warning', text: '确认期间平仓预览已过期，请重新生成预览' });
+        return;
+      }
+    }
     setBusyKey('submit-close');
     setBanner(null);
     try {
       const res = await submitDomainTrade<{ job: { id: string; status: string; message: string | null } }>(
         'exdiv-arb',
         'close',
-        requestId => writeTradeRequest('/api/exdiv-arb/close', { requestId, previewId: closePreview.previewId }),
+        requestId => writeTradeRequest('/api/exdiv-arb/close', { requestId, previewId: activePreview.previewId }),
         { accepts: r => Boolean(r?.job?.id) },
       );
       setClosePreview(null);
@@ -372,6 +447,8 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
           tone: j.status === 'completed' ? 'success' : 'warning',
           text: j.message ?? `平仓任务 ${j.id} 状态：${jobStatusLabel(j.status)}`,
         });
+      } else if (res.state === 'recovered') {
+        setBanner({ tone: 'info', text: `已按原请求号 ${res.requestId} 核实平仓受理，请查看最新持仓与任务状态` });
       }
     } catch (err) {
       handleError(err, '提交双腿平仓失败');
@@ -384,14 +461,19 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
     setBusyKey(`rec-${pos.id}`);
     setBanner(null);
     try {
-      await submitDomainTrade<ExDivPosition>(
+      const res = await submitDomainTrade<ExDivPosition>(
         'exdiv-arb',
         'reconcile',
         requestId => writeTradeRequest(`/api/exdiv-arb/positions/${pos.id}/reconcile`, { requestId }),
         { accepts: r => Boolean(r?.id) },
       );
       await refresh();
-      setBanner({ tone: 'info', text: `已完成 ${pos.eventName} 交易所查单核对，请查看最新状态` });
+      setBanner({
+        tone: 'info',
+        text: res.state === 'recovered'
+          ? `已按原请求号 ${res.requestId} 核实查单结果，请查看最新状态`
+          : `已完成 ${pos.eventName} 交易所查单核对，请查看最新状态`,
+      });
     } catch (err) {
       handleError(err, '查单核对失败');
     } finally {
@@ -408,11 +490,11 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
         tone: 'danger',
       },
     );
-    if (!ok) return;
+    if (!ok || !isAlive()) return;
     setBusyKey(`dis-${pos.id}`);
     setBanner(null);
     try {
-      await submitDomainTrade<ExDivPosition>(
+      const res = await submitDomainTrade<ExDivPosition>(
         'exdiv-arb',
         'dismiss',
         requestId => writeTradeRequest(`/api/exdiv-arb/positions/${pos.id}/dismiss`, {
@@ -422,7 +504,12 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
         { accepts: r => Boolean(r?.id) },
       );
       await refresh();
-      setBanner({ tone: 'success', text: `已解除「${pos.eventName}」异常状态并释放 L205 锁定` });
+      setBanner({
+        tone: res.state === 'recovered' ? 'info' : 'success',
+        text: res.state === 'recovered'
+          ? `已按原请求号 ${res.requestId} 核实异常解除`
+          : `已解除「${pos.eventName}」异常状态并释放 L205 锁定`,
+      });
     } catch (err) {
       handleError(err, '解除异常失败');
     } finally {
@@ -432,7 +519,13 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
 
   const onSaveSettings = async () => {
     if (!state || !settingsDraft) return;
-    if (settingsDraft.mode === 'live' && state.settings.mode !== 'live') {
+    const checked = validateSettingsDraft(settingsDraft);
+    if (!checked.ok) {
+      setBanner({ tone: 'warning', text: checked.error });
+      return;
+    }
+    const expectedRevision = settingsDraft.revision;
+    if (checked.payload.mode === 'live' && state.settings.mode !== 'live') {
       const ok = await confirm(
         '切换为「实盘」后，页面手动实盘确认与已启用的实盘自动规则将向交易所发送真实资金委托。确认开启？',
         {
@@ -441,7 +534,7 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
           tone: 'danger',
         },
       );
-      if (!ok) return;
+      if (!ok || !isAlive()) return;
     }
     setBusyKey('save-settings');
     setBanner(null);
@@ -451,26 +544,21 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
         'settings',
         requestId => writeTradeRequest('/api/exdiv-arb/settings', {
           requestId,
-          expectedRevision: state.settings.revision,
-          settings: {
-            mode: settingsDraft.mode,
-            binanceSource: settingsDraft.binanceSource,
-            defaultNotionalUsd: settingsDraft.defaultNotionalUsd,
-            maxSingleNotionalUsd: settingsDraft.maxSingleNotionalUsd,
-            maxSlippageBp: settingsDraft.maxSlippageBp,
-            maxQuoteAgeMs: settingsDraft.maxQuoteAgeMs,
-            binanceTakerFeeBp: settingsDraft.binanceTakerFeeBp,
-            hlTakerFeeBp: settingsDraft.hlTakerFeeBp,
-            alertMinNetYieldBp: settingsDraft.alertMinNetYieldBp,
-            alertOpportunityEnabled: settingsDraft.alertOpportunityEnabled,
-            defaultExitHoldMinutes: settingsDraft.defaultExitHoldMinutes,
-          },
+          expectedRevision,
+          settings: checked.payload,
         }),
         { accepts: r => typeof r?.revision === 'number' },
       );
-      if (res.state === 'submitted') setSettingsDraft(res.value);
-      await refresh();
-      setBanner({ tone: 'success', text: '已保存除息套利运行与风控设置' });
+      if (res.state === 'submitted') {
+        setSettingsDraft(settingsToDraft(res.value));
+        setSettingsDirty(false);
+        await refresh();
+        setBanner({ tone: 'success', text: `已保存除息套利运行与风控设置（v${res.value.revision}）` });
+      } else if (res.state === 'recovered') {
+        setSettingsDirty(false);
+        await refresh();
+        setBanner({ tone: 'info', text: `已按原请求号 ${res.requestId} 核实设置保存，已同步最新配置` });
+      }
     } catch (err) {
       handleError(err, '保存设置失败');
     } finally {
@@ -497,6 +585,12 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
   };
 
   const onResetDedicatedBinance = async () => {
+    const ok = await confirm('确认移除已保存的独立 Binance 子账号凭据文件？移除后若仍选择独立子账号来源将无法实盘下单。', {
+      title: '移除独立 Binance 凭据',
+      confirmLabel: '确认移除',
+      tone: 'danger',
+    });
+    if (!ok || !isAlive()) return;
     setBusyKey('reset-bn');
     setBanner(null);
     try {
@@ -528,6 +622,12 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
   };
 
   const onResetHl = async () => {
+    const ok = await confirm('确认移除 Hyperliquid xyz: API 钱包凭据？移除后路径 C 实盘下单与查单将不可用。', {
+      title: '移除 Hyperliquid xyz 凭据',
+      confirmLabel: '确认移除',
+      tone: 'danger',
+    });
+    if (!ok || !isAlive()) return;
     setBusyKey('reset-hl');
     setBanner(null);
     try {
@@ -604,6 +704,13 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
         </nav>
       </header>
 
+      <DomainTradeRecovery domain="exdiv-arb" onAcknowledged={() => void refresh()} />
+      {pollBlocked ? (
+        <Callout tone="error">
+          状态轮询异常，当前页面数据可能已过期（已暂停写入操作）：{error?.message ?? '服务连接中断'}{' '}
+          <button type="button" className="button secondary exdiv-btn-sm" onClick={() => void refresh()}>重试连接</button>
+        </Callout>
+      ) : null}
       {banner ? <Callout tone={banner.tone}>{banner.text}</Callout> : null}
       {state.lastRefreshError ? <Callout tone="warning">最近行情抓取部分异常：{state.lastRefreshError}</Callout> : null}
 
@@ -656,6 +763,7 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
                         ...d,
                         path: nextPath,
                         hedgeRatio: nextPath === 'A' ? '2' : '1',
+                        leg2OpenSide: nextPath === 'B' ? 'short' : 'long',
                         leg1Symbol: nextPath === 'C' && !d.leg1Symbol.startsWith('xyz:') ? 'xyz:' : d.leg1Symbol,
                       }));
                     }}
@@ -686,9 +794,21 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
                   <input value={eventDraft.leg1DividendUsd} onChange={e => setEventDraft(d => ({ ...d, leg1DividendUsd: e.target.value }))} placeholder="0.085" />
                 </label>
                 <label className="exdiv-field">
-                  <span>Leg 2 {eventDraft.path === 'B' ? '做空' : '做多'}合约（Binance）</span>
+                  <span>Leg 2 {eventDraft.path === 'B' ? '做空' : eventDraft.path === 'C' ? '做多' : (eventDraft.leg2OpenSide === 'short' ? '做空' : '做多')}合约（Binance）</span>
                   <input value={eventDraft.leg2Symbol} onChange={e => setEventDraft(d => ({ ...d, leg2Symbol: e.target.value }))} placeholder={eventDraft.path === 'C' ? 'URNMUSDT' : 'SOXLUSDT'} />
                 </label>
+                {eventDraft.path === 'A' ? (
+                  <label className="exdiv-field">
+                    <span>路径 A 底层对冲方向</span>
+                    <select
+                      value={eventDraft.leg2OpenSide}
+                      onChange={e => setEventDraft(d => ({ ...d, leg2OpenSide: e.target.value as ExDivSide }))}
+                    >
+                      <option value="long">做多底层（正向杠杆 ETF 对冲）</option>
+                      <option value="short">做空底层（反向杠杆 ETF 如 TZA/SOXS 对冲）</option>
+                    </select>
+                  </label>
+                ) : null}
                 <label className="exdiv-field">
                   <span>Leg 2 名义比例（k / r）</span>
                   <input value={eventDraft.hedgeRatio} onChange={e => setEventDraft(d => ({ ...d, hedgeRatio: e.target.value }))} placeholder="1" />
@@ -709,7 +829,7 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
                 </label>
               </div>
               <div className="exdiv-form-actions">
-                <button type="button" className="button primary" disabled={busyKey !== null} onClick={() => void onSaveEvent()}>
+                <button type="button" className="button primary" disabled={busyKey !== null || pollBlocked} onClick={() => void onSaveEvent()}>
                   保存事件
                 </button>
                 <button type="button" className="button secondary" onClick={() => setShowEventForm(false)}>
@@ -798,6 +918,7 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
                             <button
                               type="button"
                               className="button secondary exdiv-btn-sm"
+                              disabled={busyKey !== null || pollBlocked}
                               aria-label={`删除 ${event.name}`}
                               onClick={() => void onDeleteEvent(event)}
                             >
@@ -863,14 +984,19 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
               </div>
 
               <div className="exdiv-form-actions">
-                <button type="button" className="button primary" disabled={busyKey !== null || !selectedEventId} onClick={() => void onPreviewOpen()}>
+                <button type="button" className="button primary" disabled={busyKey !== null || pollBlocked || !selectedEventId} onClick={() => void onPreviewOpen()}>
                   生成双腿预览
                 </button>
               </div>
 
-              {openPreview ? (
+              {openPreview ? (() => {
+                const openRemainSec = Math.max(0, Math.ceil((openPreview.expiresAt - nowMs) / 1000));
+                const openExpired = openRemainSec <= 0;
+                return (
                 <div className="exdiv-preview-box">
-                  <h3>预览结果（20 秒内有效 · {openPreview.mode === 'live' ? '实盘' : 'Shadow'}）</h3>
+                  <h3>
+                    预览结果（{openExpired ? '已过期，请重新生成' : `剩余 ${openRemainSec} 秒`} · {openPreview.mode === 'live' ? '实盘' : 'Shadow'}）
+                  </h3>
                   <div className="exdiv-leg-pair">
                     <div className="exdiv-leg-card">
                       <div className="muted">Leg 1（先执行）· {openPreview.leg1.venue}</div>
@@ -898,7 +1024,7 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
                     <button
                       type="button"
                       className={openPreview.mode === 'live' ? 'button danger' : 'button primary'}
-                      disabled={busyKey !== null}
+                      disabled={busyKey !== null || pollBlocked || openExpired}
                       onClick={() => void onSubmitOpen()}
                     >
                       <CheckCircle2 size={14} aria-hidden="true" /> 确认提交{openPreview.mode === 'live' ? '实盘' : '模拟盘'}双腿委托
@@ -906,7 +1032,8 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
                     <button type="button" className="button secondary" onClick={() => setOpenPreview(null)}>放弃预览</button>
                   </div>
                 </div>
-              ) : null}
+                );
+              })() : null}
             </div>
           </section>
 
@@ -920,48 +1047,59 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
               </p>
               <div className="exdiv-grid">
                 <label className="exdiv-check-inline">
-                  <input type="checkbox" checked={ruleEnabled} onChange={e => setRuleEnabled(e.target.checked)} />
+                  <input
+                    type="checkbox"
+                    checked={ruleDraft.enabled}
+                    onChange={e => { setRuleDirty(true); setRuleDraft(d => ({ ...d, enabled: e.target.checked })); }}
+                  />
                   启用该事件自动规则
                 </label>
                 <label className="exdiv-field">
                   <span>自动规则模式</span>
-                  <select value={ruleMode} onChange={e => setRuleMode(e.target.value as 'shadow' | 'live')}>
+                  <select
+                    value={ruleDraft.mode}
+                    onChange={e => { setRuleDirty(true); setRuleDraft(d => ({ ...d, mode: e.target.value as 'shadow' | 'live' })); }}
+                  >
                     <option value="shadow">Shadow 模拟盘</option>
                     <option value="live">实盘</option>
                   </select>
                 </label>
                 <label className="exdiv-field">
                   <span>切价前多少分钟开启建仓</span>
-                  <input value={ruleLeadMin} onChange={e => setRuleLeadMin(e.target.value)} />
+                  <input value={ruleDraft.entryLeadMinutes} onChange={e => { setRuleDirty(true); setRuleDraft(d => ({ ...d, entryLeadMinutes: e.target.value })); }} />
                 </label>
                 <label className="exdiv-field">
                   <span>切价前多少分钟停止新开</span>
-                  <input value={ruleStopMin} onChange={e => setRuleStopMin(e.target.value)} />
+                  <input value={ruleDraft.entryStopBeforeMinutes} onChange={e => { setRuleDirty(true); setRuleDraft(d => ({ ...d, entryStopBeforeMinutes: e.target.value })); }} />
                 </label>
                 <label className="exdiv-field">
                   <span>最低净收益门槛（bp）</span>
-                  <input value={ruleMinYieldBp} onChange={e => setRuleMinYieldBp(e.target.value)} />
+                  <input value={ruleDraft.minNetYieldBp} onChange={e => { setRuleDirty(true); setRuleDraft(d => ({ ...d, minNetYieldBp: e.target.value })); }} />
                 </label>
                 <label className="exdiv-field">
                   <span>最大负资金费容忍（单期 bp）</span>
-                  <input value={ruleMaxNegFundBp} onChange={e => setRuleMaxNegFundBp(e.target.value)} />
+                  <input value={ruleDraft.maxNegFundingBp} onChange={e => { setRuleDirty(true); setRuleDraft(d => ({ ...d, maxNegFundingBp: e.target.value })); }} />
                 </label>
                 <label className="exdiv-field">
                   <span>单批名义金额（Leg 1 USD）</span>
-                  <input value={ruleSliceUsd} onChange={e => setRuleSliceUsd(e.target.value)} />
+                  <input value={ruleDraft.sliceNotionalUsd} onChange={e => { setRuleDirty(true); setRuleDraft(d => ({ ...d, sliceNotionalUsd: e.target.value })); }} />
                 </label>
                 <label className="exdiv-field">
                   <span>事件总目标名义（Leg 1 USD）</span>
-                  <input value={ruleMaxTotalUsd} onChange={e => setRuleMaxTotalUsd(e.target.value)} />
+                  <input value={ruleDraft.maxTotalNotionalUsd} onChange={e => { setRuleDirty(true); setRuleDraft(d => ({ ...d, maxTotalNotionalUsd: e.target.value })); }} />
                 </label>
                 <label className="exdiv-field">
                   <span>除息后延迟平仓（分钟）</span>
-                  <input value={ruleExitMin} onChange={e => setRuleExitMin(e.target.value)} />
+                  <input value={ruleDraft.exitAfterCutoffMinutes} onChange={e => { setRuleDirty(true); setRuleDraft(d => ({ ...d, exitAfterCutoffMinutes: e.target.value })); }} />
                 </label>
               </div>
               {selectedRow?.event.exemptionStatus === 'unverified' ? (
                 <label className="exdiv-check-inline exdiv-danger-check">
-                  <input type="checkbox" checked={ruleConfirmUnverified} onChange={e => setRuleConfirmUnverified(e.target.checked)} />
+                  <input
+                    type="checkbox"
+                    checked={ruleDraft.confirmUnverifiedExemption}
+                    onChange={e => { setRuleDirty(true); setRuleDraft(d => ({ ...d, confirmUnverifiedExemption: e.target.checked })); }}
+                  />
                   我已人工核实该标的豁免规则，允许实盘自动规则触发
                 </label>
               ) : null}
@@ -972,11 +1110,11 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
                 <Callout tone="warning">最近异常：{selectedRow.autoRule.lastError}</Callout>
               ) : null}
               <div className="exdiv-form-actions">
-                <button type="button" className="button primary" disabled={busyKey !== null || !selectedEventId} onClick={() => void onSaveAutoRule()}>
+                <button type="button" className="button primary" disabled={busyKey !== null || pollBlocked || !selectedEventId} onClick={() => void onSaveAutoRule()}>
                   保存自动规则
                 </button>
                 {selectedRow?.autoRule ? (
-                  <button type="button" className="button secondary" disabled={busyKey !== null} onClick={() => void onDeleteAutoRule()}>
+                  <button type="button" className="button secondary" disabled={busyKey !== null || pollBlocked} onClick={() => void onDeleteAutoRule()}>
                     移除规则
                   </button>
                 ) : null}
@@ -989,10 +1127,16 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
       {/* === Tab 3: 持仓、任务与异常核对 === */}
       {tab === 'positions' ? (
         <div className="exdiv-stack">
-          {closePreview ? (
+          {closePreview ? (() => {
+            const closeRemainSec = Math.max(0, Math.ceil((closePreview.expiresAt - nowMs) / 1000));
+            const closeExpired = closeRemainSec <= 0;
+            const targetPos = state.positions.find(p => p.id === closePreview.positionId);
+            return (
             <section className="panel exdiv-preview-panel">
               <div className="panel-heading">
-                <h2>双腿平仓预览（{closePreview.mode === 'live' ? '实盘' : 'Shadow'} · 20 秒有效）</h2>
+                <h2>
+                  双腿平仓预览 · {targetPos?.eventName ?? closePreview.eventId}（{closePreview.positionId ?? ''} · {closePreview.mode === 'live' ? '实盘' : 'Shadow'} · {closeExpired ? '已过期，请重新生成' : `剩余 ${closeRemainSec} 秒`}）
+                </h2>
               </div>
               <div className="exdiv-card-body">
                 <div className="exdiv-leg-pair">
@@ -1008,14 +1152,15 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
                   </div>
                 </div>
                 <div className="exdiv-form-actions">
-                  <button type="button" className={closePreview.mode === 'live' ? 'button danger' : 'button primary'} disabled={busyKey !== null} onClick={() => void onSubmitClose()}>
+                  <button type="button" className={closePreview.mode === 'live' ? 'button danger' : 'button primary'} disabled={busyKey !== null || pollBlocked || closeExpired} onClick={() => void onSubmitClose()}>
                     确认双腿平仓
                   </button>
                   <button type="button" className="button secondary" onClick={() => setClosePreview(null)}>取消</button>
                 </div>
               </div>
             </section>
-          ) : null}
+            );
+          })() : null}
 
           <section className="panel">
             <div className="panel-heading">
@@ -1060,16 +1205,16 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
                         <td>
                           <div className="exdiv-row-actions">
                             {pos.status === 'open' ? (
-                              <button type="button" className="button primary exdiv-btn-sm" disabled={busyKey !== null} onClick={() => void onPreviewClose(pos)}>
+                              <button type="button" className="button primary exdiv-btn-sm" disabled={busyKey !== null || pollBlocked} onClick={() => void onPreviewClose(pos)}>
                                 预览平仓
                               </button>
                             ) : null}
                             {pos.status === 'attention' ? (
                               <>
-                                <button type="button" className="button secondary exdiv-btn-sm" disabled={busyKey !== null} onClick={() => void onReconcile(pos)}>
+                                <button type="button" className="button secondary exdiv-btn-sm" disabled={busyKey !== null || pollBlocked} onClick={() => void onReconcile(pos)}>
                                   查单核对
                                 </button>
-                                <button type="button" className="button danger exdiv-btn-sm" disabled={busyKey !== null} onClick={() => void onDismiss(pos)}>
+                                <button type="button" className="button danger exdiv-btn-sm" disabled={busyKey !== null || pollBlocked} onClick={() => void onDismiss(pos)}>
                                   人工解除锁定
                                 </button>
                               </>
@@ -1138,12 +1283,27 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
               <h2><SlidersHorizontal size={15} aria-hidden="true" /> 运行模式、Binance 来源与风控参数</h2>
             </div>
             <div className="exdiv-card-body">
+              {settingsDirty && state.settings.revision !== settingsDraft.revision ? (
+                <Callout tone="warning">
+                  配置已在其他窗口更新为 v{state.settings.revision}（当前草稿基于 v{settingsDraft.revision}）。保存将被拒绝以避免覆盖他处修改。{' '}
+                  <button
+                    type="button"
+                    className="button secondary exdiv-btn-sm"
+                    onClick={() => {
+                      setSettingsDraft(settingsToDraft(state.settings));
+                      setSettingsDirty(false);
+                    }}
+                  >
+                    载入最新设置
+                  </button>
+                </Callout>
+              ) : null}
               <div className="exdiv-grid">
                 <label className="exdiv-field">
                   <span>模块运行模式</span>
                   <select
                     value={settingsDraft.mode}
-                    onChange={e => setSettingsDraft(s => s ? { ...s, mode: e.target.value as ExDivMode } : s)}
+                    onChange={e => { setSettingsDirty(true); setSettingsDraft(s => s ? { ...s, mode: e.target.value as ExDivMode } : s); }}
                   >
                     <option value="monitor">仅监控与测算</option>
                     <option value="shadow">Shadow 模拟盘</option>
@@ -1154,7 +1314,7 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
                   <span>Binance 账户来源</span>
                   <select
                     value={settingsDraft.binanceSource}
-                    onChange={e => setSettingsDraft(s => s ? { ...s, binanceSource: e.target.value as ExDivBinanceSource } : s)}
+                    onChange={e => { setSettingsDirty(true); setSettingsDraft(s => s ? { ...s, binanceSource: e.target.value as ExDivBinanceSource } : s); }}
                   >
                     <option value="oil">复用主服务 oil Binance（带 L205 隔离）</option>
                     <option value="dedicated">使用本模块独立 Binance 子账号</option>
@@ -1162,48 +1322,48 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
                 </label>
                 <label className="exdiv-field">
                   <span>榜单默认 Leg 1 名义（USD）</span>
-                  <input type="number" value={settingsDraft.defaultNotionalUsd} onChange={e => setSettingsDraft(s => s ? { ...s, defaultNotionalUsd: Number(e.target.value) } : s)} />
+                  <input value={settingsDraft.defaultNotionalUsd} onChange={e => { setSettingsDirty(true); setSettingsDraft(s => s ? { ...s, defaultNotionalUsd: e.target.value } : s); }} />
                 </label>
                 <label className="exdiv-field">
                   <span>单次最大 Leg 1 名义（USD）</span>
-                  <input type="number" value={settingsDraft.maxSingleNotionalUsd} onChange={e => setSettingsDraft(s => s ? { ...s, maxSingleNotionalUsd: Number(e.target.value) } : s)} />
+                  <input value={settingsDraft.maxSingleNotionalUsd} onChange={e => { setSettingsDirty(true); setSettingsDraft(s => s ? { ...s, maxSingleNotionalUsd: e.target.value } : s); }} />
                 </label>
                 <label className="exdiv-field">
                   <span>实盘最大滑点保护（bp）</span>
-                  <input type="number" value={settingsDraft.maxSlippageBp} onChange={e => setSettingsDraft(s => s ? { ...s, maxSlippageBp: Number(e.target.value) } : s)} />
+                  <input value={settingsDraft.maxSlippageBp} onChange={e => { setSettingsDirty(true); setSettingsDraft(s => s ? { ...s, maxSlippageBp: e.target.value } : s); }} />
                 </label>
                 <label className="exdiv-field">
                   <span>盘口新鲜度上限（ms）</span>
-                  <input type="number" value={settingsDraft.maxQuoteAgeMs} onChange={e => setSettingsDraft(s => s ? { ...s, maxQuoteAgeMs: Number(e.target.value) } : s)} />
+                  <input value={settingsDraft.maxQuoteAgeMs} onChange={e => { setSettingsDirty(true); setSettingsDraft(s => s ? { ...s, maxQuoteAgeMs: e.target.value } : s); }} />
                 </label>
                 <label className="exdiv-field">
                   <span>Binance Taker 费率（bp）</span>
-                  <input type="number" step="0.5" value={settingsDraft.binanceTakerFeeBp} onChange={e => setSettingsDraft(s => s ? { ...s, binanceTakerFeeBp: Number(e.target.value) } : s)} />
+                  <input value={settingsDraft.binanceTakerFeeBp} onChange={e => { setSettingsDirty(true); setSettingsDraft(s => s ? { ...s, binanceTakerFeeBp: e.target.value } : s); }} />
                 </label>
                 <label className="exdiv-field">
                   <span>Hyperliquid Taker 费率（bp）</span>
-                  <input type="number" step="0.5" value={settingsDraft.hlTakerFeeBp} onChange={e => setSettingsDraft(s => s ? { ...s, hlTakerFeeBp: Number(e.target.value) } : s)} />
+                  <input value={settingsDraft.hlTakerFeeBp} onChange={e => { setSettingsDirty(true); setSettingsDraft(s => s ? { ...s, hlTakerFeeBp: e.target.value } : s); }} />
                 </label>
                 <label className="exdiv-field">
                   <span>飞书机会告警阈值（bp）</span>
-                  <input type="number" value={settingsDraft.alertMinNetYieldBp} onChange={e => setSettingsDraft(s => s ? { ...s, alertMinNetYieldBp: Number(e.target.value) } : s)} />
+                  <input value={settingsDraft.alertMinNetYieldBp} onChange={e => { setSettingsDirty(true); setSettingsDraft(s => s ? { ...s, alertMinNetYieldBp: e.target.value } : s); }} />
                 </label>
                 <label className="exdiv-field">
                   <span>除息后默认持有（分钟）</span>
-                  <input type="number" value={settingsDraft.defaultExitHoldMinutes} onChange={e => setSettingsDraft(s => s ? { ...s, defaultExitHoldMinutes: Number(e.target.value) } : s)} />
+                  <input value={settingsDraft.defaultExitHoldMinutes} onChange={e => { setSettingsDirty(true); setSettingsDraft(s => s ? { ...s, defaultExitHoldMinutes: e.target.value } : s); }} />
                 </label>
                 <label className="exdiv-check-inline">
                   <input
                     type="checkbox"
                     checked={settingsDraft.alertOpportunityEnabled}
-                    onChange={e => setSettingsDraft(s => s ? { ...s, alertOpportunityEnabled: e.target.checked } : s)}
+                    onChange={e => { setSettingsDirty(true); setSettingsDraft(s => s ? { ...s, alertOpportunityEnabled: e.target.checked } : s); }}
                   />
                   启用飞书高净收益机会提醒（4h 去重）
                 </label>
               </div>
               <div className="exdiv-form-actions">
-                <button type="button" className="button primary" disabled={busyKey !== null} onClick={() => void onSaveSettings()}>
-                  保存设置（v{state.settings.revision}）
+                <button type="button" className="button primary" disabled={busyKey !== null || pollBlocked} onClick={() => void onSaveSettings()}>
+                  保存设置（基于 v{settingsDraft.revision}）
                 </button>
               </div>
             </div>
@@ -1219,6 +1379,7 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
                   主服务状态：{state.accounts.oilBinanceLabel ?? '当前服务未配置 oil Binance 账户'}。
                   独立子账号状态：{state.accounts.dedicatedBinance.configured ? `${state.accounts.dedicatedBinance.maskedId}（${state.accounts.dedicatedBinance.extraMasked}）` : '未录入'}。
                 </p>
+                {state.accounts.dedicatedBinance.error ? <Callout tone="warning">{state.accounts.dedicatedBinance.error}</Callout> : null}
                 <div className="exdiv-grid">
                   <label className="exdiv-field">
                     <span>独立子账号 API Key</span>
@@ -1237,11 +1398,11 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
                   </label>
                 </div>
                 <div className="exdiv-form-actions">
-                  <button type="button" className="button primary" disabled={busyKey !== null || !bnApiKey || !bnApiSecret} onClick={() => void onSaveDedicatedBinance()}>
+                  <button type="button" className="button primary" disabled={busyKey !== null || pollBlocked || !bnApiKey || !bnApiSecret} onClick={() => void onSaveDedicatedBinance()}>
                     验证并保存独立 Binance
                   </button>
                   {state.accounts.dedicatedBinance.configured ? (
-                    <button type="button" className="button secondary" disabled={busyKey !== null} onClick={() => void onResetDedicatedBinance()}>
+                    <button type="button" className="button secondary" disabled={busyKey !== null || pollBlocked} onClick={() => void onResetDedicatedBinance()}>
                       移除独立凭据
                     </button>
                   ) : null}
@@ -1275,11 +1436,11 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
                   </label>
                 </div>
                 <div className="exdiv-form-actions">
-                  <button type="button" className="button primary" disabled={busyKey !== null || !hlAddress || !hlPrivateKey} onClick={() => void onSaveHl()}>
+                  <button type="button" className="button primary" disabled={busyKey !== null || pollBlocked || !hlAddress || !hlPrivateKey} onClick={() => void onSaveHl()}>
                     核验并保存 HL xyz 凭据
                   </button>
                   {state.accounts.hyperliquidXyz.configured ? (
-                    <button type="button" className="button secondary" disabled={busyKey !== null} onClick={() => void onResetHl()}>
+                    <button type="button" className="button secondary" disabled={busyKey !== null || pollBlocked} onClick={() => void onResetHl()}>
                       移除 HL 凭据
                     </button>
                   ) : null}

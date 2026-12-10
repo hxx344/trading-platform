@@ -1190,7 +1190,7 @@ table.data.module-switch-table td.module-switch-name>small{display:block;margin-
 /* exdiv-arb 除息套利工作区 */
 .exdiv-page{display:flex;flex-direction:column;gap:14px;min-width:0;max-width:100%}
 .exdiv-page .panel,.exdiv-stack{min-width:0;max-width:100%}
-.exdiv-page a.button.primary,.exdiv-page a.button.primary:hover{color:#fff;text-decoration:none}
+.exdiv-page a.button.primary,.exdiv-page a.button.primary:hover{color:var(--primary-foreground);text-decoration:none}
 .exdiv-header{display:flex;flex-direction:column}
 .exdiv-header-main{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;padding:14px 16px;flex-wrap:wrap}
 .exdiv-title{display:flex;align-items:center;gap:8px;font-size:1.05rem;margin-bottom:4px}

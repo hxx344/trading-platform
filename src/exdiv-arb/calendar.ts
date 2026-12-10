@@ -206,6 +206,16 @@ export function parseEventInput(raw: unknown, nowMs: number = Date.now()): ExDiv
   const notes = typeof body.notes === 'string' ? body.notes.trim().slice(0, 300) : '';
   const enabled = body.enabled !== false;
 
+  const leg2OpenSide: 'long' | 'short' = path === 'B'
+    ? 'short'
+    : path === 'C'
+      ? 'long'
+      : body.leg2OpenSide === 'short'
+        ? 'short'
+        : body.leg2OpenSide === undefined || body.leg2OpenSide === 'long'
+          ? 'long'
+          : (() => { throw new ContractError(400, 'invalid_leg2_side', '路径 A 对冲腿方向须为 long 或 short'); })();
+
   return {
     id,
     path,
@@ -223,7 +233,7 @@ export function parseEventInput(raw: unknown, nowMs: number = Date.now()): ExDiv
     leg2: {
       venue: leg2Venue,
       symbol: leg2Symbol,
-      openSide: path === 'B' ? 'short' : 'long',
+      openSide: leg2OpenSide,
       dividendUsd: path === 'B' ? leg2DividendUsd : 0,
       notionalRatio: hedgeRatio,
     },
@@ -395,8 +405,9 @@ export function buildSeedEvents(nowMs: number = Date.now()): ExDivEvent[] {
       leg1Symbol: 'TZAUSDT',
       leg1DividendUsd: 0.14,
       leg2Symbol: 'IWMUSDT',
+      leg2OpenSide: 'short',
       hedgeRatio: 3,
-      notes: 'TZA 在 Binance 官方豁免名单内；注意 TZA 为反向 3x ETF，做空 TZA 等价于做多 3x IWM，实盘对冲方向请结合正股方向与持仓验证。',
+      notes: 'TZA 在 Binance 官方豁免名单内；TZA 为反向 3x ETF，做空 TZA 等价于做多 3x IWM，因此对冲腿做空 3x IWMUSDT 实现零 Delta 对冲。',
     }),
     make({
       id: 'seed-a-muu-mu-template',

@@ -59,7 +59,7 @@ export function exdivArbTradeRequests(engine: ExDivEngine | undefined): TradeReq
   };
 }
 
-export function exdivArbHttp(engine: ExDivEngine | undefined): ModuleHttp {
+export function exdivArbHttp(engine: ExDivEngine | undefined, degradedReason: string | null = null): ModuleHttp {
   const route = (
     method: ModuleRoute['method'],
     path: ModuleRoute['path'],
@@ -69,14 +69,19 @@ export function exdivArbHttp(engine: ExDivEngine | undefined): ModuleHttp {
     path,
     async handle(request) {
       requireSession(request);
-      if (!engine) return unconfigured;
+      if (!engine) {
+        if (degradedReason) {
+          return { status: 503, body: { code: 'exdiv_degraded', message: `除息套利模块降级不可用：${degradedReason}` } };
+        }
+        return unconfigured;
+      }
       return await handle(engine, request);
     },
   });
 
   return {
     key: 'exdivArb',
-    enabled: () => engine !== undefined,
+    enabled: () => engine !== undefined || degradedReason !== null,
     routes: [
       route('GET', `${basePath}/state`, active => ok(active.stateView())),
       route('POST', `${basePath}/refresh`, async (active, request) => ok(await active.refreshQuotes(request.signal))),

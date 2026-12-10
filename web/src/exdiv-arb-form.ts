@@ -1,6 +1,7 @@
 // 除息套利页纯函数表单校验、格式化与排序逻辑（无 DOM 依赖，便于 web/test 离线单测）。
 import type {
-  ExDivEventInput, ExDivEventRowView, ExDivPath, ExDivWarningCode,
+  ExDivAutoRule, ExDivBinanceSource, ExDivEventInput, ExDivEventRowView, ExDivMode, ExDivPath,
+  ExDivSettings, ExDivSide, ExDivWarningCode,
 } from '../../src/exdiv-arb/types.ts';
 
 export type ExDivTab = 'opportunities' | 'desk' | 'positions' | 'settings';
@@ -95,6 +96,7 @@ export interface EventDraft {
   leg1Symbol: string;
   leg1DividendUsd: string;
   leg2Symbol: string;
+  leg2OpenSide: ExDivSide;
   leg2DividendUsd: string;
   hedgeRatio: string;
   notes: string;
@@ -110,6 +112,7 @@ export function defaultEventDraft(path: ExDivPath = 'B'): EventDraft {
     leg1Symbol: path === 'C' ? 'xyz:' : '',
     leg1DividendUsd: '',
     leg2Symbol: '',
+    leg2OpenSide: path === 'B' ? 'short' : 'long',
     leg2DividendUsd: '0',
     hedgeRatio: path === 'A' ? '2' : '1',
     notes: '',
@@ -117,24 +120,72 @@ export function defaultEventDraft(path: ExDivPath = 'B'): EventDraft {
   };
 }
 
+const BN_SYMBOL_RE = /^[A-Z0-9]{2,20}USDT$/;
+const HL_XYZ_SYMBOL_RE = /^xyz:[A-Z0-9]{1,16}$/;
+
+function isValidYmd(ymd: string): boolean {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(ymd);
+  if (!m) return false;
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  const dt = new Date(Date.UTC(year, month - 1, day));
+  return dt.getUTCFullYear() === year && dt.getUTCMonth() === month - 1 && dt.getUTCDate() === day;
+}
+
+function normalizeDraftSymbol(venue: 'binance' | 'hyperliquid-xyz', raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (venue === 'binance') {
+    const upper = trimmed.toUpperCase();
+    const sym = upper.endsWith('USDT') ? upper : `${upper}USDT`;
+    return BN_SYMBOL_RE.test(sym) ? sym : null;
+  }
+  const bare = trimmed.replace(/^xyz:/i, '').toUpperCase();
+  const sym = `xyz:${bare}`;
+  return HL_XYZ_SYMBOL_RE.test(sym) ? sym : null;
+}
+
+function parseStrictFinite(raw: string, min: number, max: number, label: string): { ok: true; value: number } | { ok: false; error: string } {
+  const trimmed = raw.trim();
+  if (!trimmed) return { ok: false, error: `${label}不能为空` };
+  const n = Number(trimmed);
+  if (!Number.isFinite(n) || n < min || n > max) {
+    return { ok: false, error: `${label}须在 ${min}–${max} 之间` };
+  }
+  return { ok: true, value: n };
+}
+
 export function validateEventDraft(draft: EventDraft): { ok: true; payload: ExDivEventInput } | { ok: false; error: string } {
   const name = draft.name.trim();
-  if (!name) return { ok: false, error: '请填写事件名称' };
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(draft.exDate.trim())) {
-    return { ok: false, error: '除息日须为 YYYY-MM-DD 格式' };
+  if (!name || name.length > 80) return { ok: false, error: '事件名称须为 1–80 字符' };
+  const exDate = draft.exDate.trim();
+  if (!isValidYmd(exDate)) {
+    return { ok: false, error: '除息日须为有效日期（YYYY-MM-DD）' };
   }
-  const leg1Symbol = draft.leg1Symbol.trim();
-  const leg2Symbol = draft.leg2Symbol.trim();
-  if (!leg1Symbol || !leg2Symbol) return { ok: false, error: '请填写双腿合约代码' };
-  const leg1DividendUsd = Number(draft.leg1DividendUsd);
-  const leg2DividendUsd = draft.path === 'B' ? Number(draft.leg2DividendUsd || '0') : 0;
-  if (!Number.isFinite(leg1DividendUsd) || leg1DividendUsd < 0) return { ok: false, error: 'Leg 1 预计每股分红无效' };
-  if (!Number.isFinite(leg2DividendUsd) || leg2DividendUsd < 0) return { ok: false, error: 'Leg 2 预计每股分红无效' };
-  if (leg1DividendUsd === 0 && leg2DividendUsd === 0) return { ok: false, error: '至少一条腿的预计分红金额须大于 0' };
-  const hedgeRatio = Number(draft.hedgeRatio);
-  if (!Number.isFinite(hedgeRatio) || hedgeRatio < 0.1 || hedgeRatio > 5) {
-    return { ok: false, error: '对冲名义比例须在 0.1–5 之间' };
+  const leg1Venue = draft.path === 'C' ? 'hyperliquid-xyz' : 'binance';
+  const leg1Norm = normalizeDraftSymbol(leg1Venue, draft.leg1Symbol);
+  if (!leg1Norm) {
+    return { ok: false, error: draft.path === 'C' ? 'Leg 1 Hyperliquid xyz 合约格式无效（如 xyz:URNM）' : 'Leg 1 Binance 合约代码格式无效' };
   }
+  const leg2Norm = normalizeDraftSymbol('binance', draft.leg2Symbol);
+  if (!leg2Norm) return { ok: false, error: 'Leg 2 Binance 合约代码格式无效' };
+  if (leg1Venue === 'binance' && leg1Norm === leg2Norm) {
+    return { ok: false, error: '同一交易所双腿合约不能相同' };
+  }
+  const d1 = parseStrictFinite(draft.leg1DividendUsd, 0, 1000, 'Leg 1 预计每股分红');
+  if (!d1.ok) return d1;
+  const d2 = draft.path === 'B'
+    ? parseStrictFinite(draft.leg2DividendUsd || '0', 0, 1000, 'Leg 2 预计每股分红')
+    : { ok: true as const, value: 0 };
+  if (!d2.ok) return d2;
+  if (d1.value === 0 && d2.value === 0) return { ok: false, error: '至少一条腿的预计分红金额须大于 0' };
+  const ratio = parseStrictFinite(draft.hedgeRatio, 0.1, 5, '对冲名义比例');
+  if (!ratio.ok) return ratio;
+  if (draft.path === 'C' && Math.abs(ratio.value - 1) > 0.25) {
+    return { ok: false, error: '路径 C 跨所同标的套利对冲比例须在 0.75–1.25 之间' };
+  }
+  const leg2OpenSide: ExDivSide = draft.path === 'B' ? 'short' : draft.path === 'C' ? 'long' : draft.leg2OpenSide;
   return {
     ok: true,
     payload: {
@@ -142,14 +193,185 @@ export function validateEventDraft(draft: EventDraft): { ok: true; payload: ExDi
       path: draft.path,
       name,
       issuer: draft.issuer.trim(),
-      exDate: draft.exDate.trim(),
-      leg1Symbol,
-      leg1DividendUsd,
-      leg2Symbol,
-      leg2DividendUsd,
-      hedgeRatio,
+      exDate,
+      leg1Symbol: leg1Norm,
+      leg1DividendUsd: d1.value,
+      leg2Symbol: leg2Norm,
+      ...(draft.path === 'A' ? { leg2OpenSide } : {}),
+      leg2DividendUsd: d2.value,
+      hedgeRatio: ratio.value,
       notes: draft.notes.trim(),
       enabled: draft.enabled,
     },
+  };
+}
+
+export interface AutoRuleDraft {
+  eventId: string;
+  enabled: boolean;
+  mode: 'shadow' | 'live';
+  entryLeadMinutes: string;
+  entryStopBeforeMinutes: string;
+  minNetYieldBp: string;
+  maxNegFundingBp: string;
+  sliceNotionalUsd: string;
+  maxTotalNotionalUsd: string;
+  exitAfterCutoffMinutes: string;
+  confirmUnverifiedExemption: boolean;
+}
+
+export interface ValidatedAutoRulePayload {
+  eventId: string;
+  enabled: boolean;
+  mode: 'shadow' | 'live';
+  entryLeadMinutes: number;
+  entryStopBeforeMinutes: number;
+  minNetYieldBp: number;
+  maxNegFundingBp: number;
+  sliceNotionalUsd: number;
+  maxTotalNotionalUsd: number;
+  exitAfterCutoffMinutes: number;
+  confirmUnverifiedExemption: boolean;
+}
+
+export function validateAutoRuleDraft(
+  draft: AutoRuleDraft,
+  opts: { maxSingleNotionalUsd: number; unverifiedExemption: boolean },
+): { ok: true; payload: ValidatedAutoRulePayload } | { ok: false; error: string } {
+  if (!draft.eventId.trim()) return { ok: false, error: '请先选择除息事件' };
+  const lead = parseStrictFinite(draft.entryLeadMinutes, 10, 4320, '提前建仓窗口（分钟）');
+  if (!lead.ok) return lead;
+  const stop = parseStrictFinite(draft.entryStopBeforeMinutes, 1, Math.max(1, lead.value - 1), '停止新开仓缓冲（分钟）');
+  if (!stop.ok) return stop;
+  const minYield = parseStrictFinite(draft.minNetYieldBp, -500, 10_000, '最低净收益门槛（bp）');
+  if (!minYield.ok) return minYield;
+  const maxNegFund = parseStrictFinite(draft.maxNegFundingBp, 0, 1_000, '最大负资金费容忍（bp）');
+  if (!maxNegFund.ok) return maxNegFund;
+  const slice = parseStrictFinite(draft.sliceNotionalUsd, 10, opts.maxSingleNotionalUsd, '单批名义金额（USD）');
+  if (!slice.ok) return slice;
+  const maxTotal = parseStrictFinite(draft.maxTotalNotionalUsd, slice.value, opts.maxSingleNotionalUsd * 10, '总目标名义金额（USD）');
+  if (!maxTotal.ok) return maxTotal;
+  const exitMin = parseStrictFinite(draft.exitAfterCutoffMinutes, 1, 1440, '除息后平仓延迟（分钟）');
+  if (!exitMin.ok) return exitMin;
+  if (draft.enabled && draft.mode === 'live' && opts.unverifiedExemption && !draft.confirmUnverifiedExemption) {
+    return { ok: false, error: '该标的未列入 Binance 官方豁免名单，启用实盘自动规则前必须勾选人工核实风险确认' };
+  }
+  return {
+    ok: true,
+    payload: {
+      eventId: draft.eventId,
+      enabled: draft.enabled,
+      mode: draft.mode,
+      entryLeadMinutes: lead.value,
+      entryStopBeforeMinutes: stop.value,
+      minNetYieldBp: minYield.value,
+      maxNegFundingBp: maxNegFund.value,
+      sliceNotionalUsd: slice.value,
+      maxTotalNotionalUsd: maxTotal.value,
+      exitAfterCutoffMinutes: exitMin.value,
+      confirmUnverifiedExemption: draft.confirmUnverifiedExemption,
+    },
+  };
+}
+
+export interface SettingsDraft {
+  revision: number;
+  mode: ExDivMode;
+  binanceSource: ExDivBinanceSource;
+  defaultNotionalUsd: string;
+  maxSingleNotionalUsd: string;
+  maxSlippageBp: string;
+  maxQuoteAgeMs: string;
+  binanceTakerFeeBp: string;
+  hlTakerFeeBp: string;
+  alertMinNetYieldBp: string;
+  alertOpportunityEnabled: boolean;
+  defaultExitHoldMinutes: string;
+}
+
+export function settingsToDraft(settings: ExDivSettings): SettingsDraft {
+  return {
+    revision: settings.revision,
+    mode: settings.mode,
+    binanceSource: settings.binanceSource,
+    defaultNotionalUsd: String(settings.defaultNotionalUsd),
+    maxSingleNotionalUsd: String(settings.maxSingleNotionalUsd),
+    maxSlippageBp: String(settings.maxSlippageBp),
+    maxQuoteAgeMs: String(settings.maxQuoteAgeMs),
+    binanceTakerFeeBp: String(settings.binanceTakerFeeBp),
+    hlTakerFeeBp: String(settings.hlTakerFeeBp),
+    alertMinNetYieldBp: String(settings.alertMinNetYieldBp),
+    alertOpportunityEnabled: settings.alertOpportunityEnabled,
+    defaultExitHoldMinutes: String(settings.defaultExitHoldMinutes),
+  };
+}
+
+export function validateSettingsDraft(draft: SettingsDraft): {
+  ok: true;
+  payload: Omit<ExDivSettings, 'revision' | 'updatedAt'>;
+} | { ok: false; error: string } {
+  const defaultNotionalUsd = parseStrictFinite(draft.defaultNotionalUsd, 10, 100_000, '默认参考名义金额');
+  if (!defaultNotionalUsd.ok) return defaultNotionalUsd;
+  const maxSingleNotionalUsd = parseStrictFinite(draft.maxSingleNotionalUsd, 10, 200_000, '单次最大名义金额');
+  if (!maxSingleNotionalUsd.ok) return maxSingleNotionalUsd;
+  const maxSlippageBp = parseStrictFinite(draft.maxSlippageBp, 5, 300, '实盘最大滑点保护');
+  if (!maxSlippageBp.ok) return maxSlippageBp;
+  const maxQuoteAgeMs = parseStrictFinite(draft.maxQuoteAgeMs, 3_000, 120_000, '盘口新鲜度上限');
+  if (!maxQuoteAgeMs.ok) return maxQuoteAgeMs;
+  const binanceTakerFeeBp = parseStrictFinite(draft.binanceTakerFeeBp, 0, 50, 'Binance 手续费');
+  if (!binanceTakerFeeBp.ok) return binanceTakerFeeBp;
+  const hlTakerFeeBp = parseStrictFinite(draft.hlTakerFeeBp, 0, 50, 'Hyperliquid 手续费');
+  if (!hlTakerFeeBp.ok) return hlTakerFeeBp;
+  const alertMinNetYieldBp = parseStrictFinite(draft.alertMinNetYieldBp, 0, 5_000, '飞书机会告警阈值');
+  if (!alertMinNetYieldBp.ok) return alertMinNetYieldBp;
+  const defaultExitHoldMinutes = parseStrictFinite(draft.defaultExitHoldMinutes, 0, 1440, '除息后默认持有分钟');
+  if (!defaultExitHoldMinutes.ok) return defaultExitHoldMinutes;
+  return {
+    ok: true,
+    payload: {
+      mode: draft.mode,
+      binanceSource: draft.binanceSource,
+      defaultNotionalUsd: defaultNotionalUsd.value,
+      maxSingleNotionalUsd: maxSingleNotionalUsd.value,
+      maxSlippageBp: maxSlippageBp.value,
+      maxQuoteAgeMs: maxQuoteAgeMs.value,
+      binanceTakerFeeBp: binanceTakerFeeBp.value,
+      hlTakerFeeBp: hlTakerFeeBp.value,
+      alertMinNetYieldBp: alertMinNetYieldBp.value,
+      alertOpportunityEnabled: draft.alertOpportunityEnabled,
+      defaultExitHoldMinutes: defaultExitHoldMinutes.value,
+    },
+  };
+}
+
+export function autoRuleToDraft(rule: ExDivAutoRule | null, eventId: string, settings: ExDivSettings | undefined): AutoRuleDraft {
+  if (rule) {
+    return {
+      eventId,
+      enabled: rule.enabled,
+      mode: rule.mode,
+      entryLeadMinutes: String(rule.entryLeadMinutes),
+      entryStopBeforeMinutes: String(rule.entryStopBeforeMinutes),
+      minNetYieldBp: String(rule.minNetYieldBp),
+      maxNegFundingBp: String(rule.maxNegFundingBp),
+      sliceNotionalUsd: String(rule.sliceNotionalUsd),
+      maxTotalNotionalUsd: String(rule.maxTotalNotionalUsd),
+      exitAfterCutoffMinutes: String(rule.exitAfterCutoffMinutes),
+      confirmUnverifiedExemption: rule.confirmUnverifiedExemption,
+    };
+  }
+  const defUsd = settings?.defaultNotionalUsd ?? 500;
+  return {
+    eventId,
+    enabled: false,
+    mode: settings?.mode === 'live' ? 'live' : 'shadow',
+    entryLeadMinutes: '180',
+    entryStopBeforeMinutes: '5',
+    minNetYieldBp: '40',
+    maxNegFundingBp: '50',
+    sliceNotionalUsd: String(defUsd),
+    maxTotalNotionalUsd: String(defUsd * 3),
+    exitAfterCutoffMinutes: String(settings?.defaultExitHoldMinutes ?? 15),
+    confirmUnverifiedExemption: false,
   };
 }

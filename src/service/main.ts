@@ -474,7 +474,14 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
   const hyperliquidRow = () => store.db.prepare('SELECT account_key, credential_version FROM accounts WHERE venue = ? AND environment = ?').get('hyperliquid', 'mainnet') as { account_key: string; credential_version: number } | undefined;
   const hyperliquidAccount = createHyperliquidAccount({
     dir,
-    verify: (key, signal) => verifyHyperliquidAgent(hyperliquidMarket.info, key, signal),
+    verify: (key, signal) => {
+      const signer = addressOf(key.privateKey).toLowerCase();
+      const exdivSigners = new Set((exdivArb?.hlSignerAddresses() ?? []).map(a => a.toLowerCase()));
+      if (exdivSigners.has(signer)) {
+        throw new ContractError(409, 'hl_signer_conflict', '该 Hyperliquid API 钱包已被「除息套利」模块占用，请使用独立私钥以防 nonce 冲突');
+      }
+      return verifyHyperliquidAgent(hyperliquidMarket.info, key, signal);
+    },
     storedVersion: () => hyperliquidRow()?.credential_version ?? 0,
     beforeChange: () => {
       const current = executorRef ? hyperliquidRow() : undefined;
@@ -518,6 +525,7 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
     reserved: () => [
       ...[...secrets.accounts.values()].map(account => ({ user: account.user, signer: account.signer })),
       ...(asterWick?.asterWalletAddresses() ?? []).map(address => ({ user: address, signer: address })),
+      ...(exdivArb?.hlSignerAddresses() ?? []).map(address => ({ user: address, signer: address })),
     ],
   });
   const asterConnector = createAsterConnector({ credentials: asterAccount.credentials, market: asterMarket, ...(fetchImpl ? { fetchImpl } : {}) });
@@ -755,6 +763,7 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
       ...asterWallets,
       ...(apyxRef?.walletAddresses() ?? []),
       ...(asterWick?.asterWalletAddresses() ?? []),
+      ...(exdivArb?.hlSignerAddresses() ?? []),
     ],
   }, dir, mevOptions ?? {}, { log: line => process.stderr.write(`${line}\n`), notify: (key, text) => notifier.notifyOnce(key, text, mevCategory(text)) });
   // 资金费组合（docs/fundingbook.md）：默认不启用；启用后只读公开行情、记模拟盘。打不开库只停用本模块。

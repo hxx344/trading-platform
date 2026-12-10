@@ -17,6 +17,7 @@ const operations: Record<string, string> = {
   'fl-config': '循环贷保存参数', 'fl-start': '循环贷启动', 'fl-pause': '循环贷暂停', 'fl-stop': '循环贷停止',
   'fl-trigger': '循环贷手动开仓', 'fl-deloop': '循环贷单块平仓', 'fl-emergency-pause': '循环贷金库锁定',
   'fl-dismiss': '循环贷核实归档', 'fl-reset-reverts': '重置回滚熔断',
+  settings: '除息风控设置', 'auto-rule': '保存自动规则', open: '双腿开仓', close: '双腿平仓', reconcile: '查单核对',
 };
 
 type Check = PendingDomainRequest & { resolution?: TradeRequestResolution };

@@ -63,6 +63,7 @@ export interface ExDivEventInput {
   leg1DividendUsd: number;
   leg2Venue?: ExDivVenue;
   leg2Symbol: string;
+  leg2OpenSide?: ExDivSide;
   leg2DividendUsd?: number;
   hedgeRatio: number;
   exemptionStatus?: ExemptionStatus;

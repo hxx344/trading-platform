@@ -186,9 +186,9 @@ export function createExDivMarketFeed(options: ExDivMarketFeedOptions = {}): ExD
     const asks = parseLevels(depth?.asks);
     const prem = premRaw as Record<string, unknown>;
     const markPrice = asNumber(prem?.markPrice) ?? 0;
-    const bid = bids[0]?.price ?? markPrice;
-    const ask = asks[0]?.price ?? markPrice;
-    if (!(bid > 0) || !(ask > 0)) throw new Error(`Binance ${symbol} 盘口缺失`);
+    const bid = bids[0]?.price ?? 0;
+    const ask = asks[0]?.price ?? 0;
+    if (!(bid > 0) || !(ask > 0)) throw new Error(`Binance ${symbol} L2 盘口缺失`);
     const mid = (bid + ask) / 2;
     const fundingRate = asNumber(prem?.lastFundingRate) ?? 0;
     const nextFundingTimeMs = asNumber(prem?.nextFundingTime);
@@ -238,9 +238,9 @@ export function createExDivMarketFeed(options: ExDivMarketFeedOptions = {}): ExD
       .filter(l => Number.isFinite(l.price) && l.price > 0 && Number.isFinite(l.size) && l.size > 0);
     const bids = parseSide(bookRaw?.levels?.[0]);
     const asks = parseSide(bookRaw?.levels?.[1]);
-    const bid = bids[0]?.price ?? info.midPx;
-    const ask = asks[0]?.price ?? info.midPx;
-    if (!(bid > 0) || !(ask > 0)) throw new Error(`Hyperliquid ${coin} 盘口缺失`);
+    const bid = bids[0]?.price ?? 0;
+    const ask = asks[0]?.price ?? 0;
+    if (!(bid > 0) || !(ask > 0)) throw new Error(`Hyperliquid ${coin} L2 盘口缺失`);
     const mid = (bid + ask) / 2;
     const nextHour = Math.floor(now() / 3_600_000) * 3_600_000 + 3_600_000;
     return {

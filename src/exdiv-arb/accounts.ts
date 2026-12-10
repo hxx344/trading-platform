@@ -57,8 +57,15 @@ export interface ExDivAccountsOptions {
   verifyBinance?: (creds: LiveCredentials, accountMode: 'standard' | 'portfolio-margin', signal: AbortSignal) => Promise<void>;
   /** 返回其他模块占用的 EVM/HL signer 或钱包地址，用于防止跨模块 nonce 冲突。 */
   otherWallets?: () => readonly string[];
+  /** 检查是否允许修改/移除独立凭据；返回非空说明时返回 409 拒绝变更。 */
+  activeLiveGuard?: (target: 'binance-dedicated' | 'hl-xyz') => string | null;
   now?: () => number;
 }
+
+type StampRead =
+  | { status: 'ok'; stamp: FileStamp }
+  | { status: 'missing' }
+  | { status: 'error'; message: string };
 
 export interface ExDivAccountsManager {
   view(binanceSource: ExDivBinanceSource): ExDivAccountsView;
@@ -76,15 +83,19 @@ function maskApiKey(key: string): string {
   return `${key.slice(0, 4)}…${key.slice(-4)}`;
 }
 
-function readStamp(filePath: string): FileStamp | null {
+function readStamp(filePath: string): StampRead {
   try {
     const st = lstatSync(filePath);
-    if (!st.isFile() || st.size > MAX_FILE_BYTES) return null;
+    if (!st.isFile()) return { status: 'error', message: '凭据路径不是普通文件（拒绝符号链接或目录）' };
+    if (st.size > MAX_FILE_BYTES) return { status: 'error', message: '凭据文件体积超过安全上限' };
     // POSIX 下拒绝过宽权限（同 L207）
-    if (process.platform !== 'win32' && (st.mode & 0o077) !== 0) return null;
-    return { dev: st.dev, ino: st.ino, mode: st.mode, mtimeMs: st.mtimeMs, size: st.size };
-  } catch {
-    return null;
+    if (process.platform !== 'win32' && (st.mode & 0o077) !== 0) {
+      return { status: 'error', message: '凭据文件权限过宽，请执行 chmod 600 后重试' };
+    }
+    return { status: 'ok', stamp: { dev: st.dev, ino: st.ino, mode: st.mode, mtimeMs: st.mtimeMs, size: st.size } };
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return { status: 'missing' };
+    return { status: 'error', message: `无法读取凭据文件：${sanitizeErrorText(err)}` };
   }
 }
 
@@ -118,12 +129,18 @@ export function createExDivAccounts(options: ExDivAccountsOptions): ExDivAccount
   let hlError: string | null = null;
 
   function loadDedicatedBinance(): SavedBinanceAccount | null {
-    const stamp = readStamp(bnFile);
-    if (!stamp) {
+    const read = readStamp(bnFile);
+    if (read.status === 'missing') {
       bnCache = null;
       bnError = null;
       return null;
     }
+    if (read.status === 'error') {
+      bnCache = null;
+      bnError = read.message;
+      return null;
+    }
+    const { stamp } = read;
     if (bnCache && sameStamp(bnCache.stamp, stamp)) return bnCache.value;
     try {
       const parsed = JSON.parse(readFileSync(bnFile, 'utf8')) as Partial<SavedBinanceAccount>;
@@ -154,12 +171,18 @@ export function createExDivAccounts(options: ExDivAccountsOptions): ExDivAccount
   }
 
   function loadHl(): SavedHlAccount | null {
-    const stamp = readStamp(hlFile);
-    if (!stamp) {
+    const read = readStamp(hlFile);
+    if (read.status === 'missing') {
       hlCache = null;
       hlError = null;
       return null;
     }
+    if (read.status === 'error') {
+      hlCache = null;
+      hlError = read.message;
+      return null;
+    }
+    const { stamp } = read;
     if (hlCache && sameStamp(hlCache.stamp, stamp)) return hlCache.value;
     try {
       const parsed = JSON.parse(readFileSync(hlFile, 'utf8')) as Partial<SavedHlAccount>;
@@ -270,6 +293,8 @@ export function createExDivAccounts(options: ExDivAccountsOptions): ExDivAccount
     },
 
     async saveDedicatedBinance(body, signal) {
+      const busyReason = options.activeLiveGuard?.('binance-dedicated');
+      if (busyReason) throw new ContractError(409, 'account_busy', busyReason);
       const parsed = exactSecretKeys(body, ['apiKey', 'apiSecret'], ['accountMode']);
       const apiKey = typeof parsed.apiKey === 'string' ? parsed.apiKey.trim() : '';
       const apiSecret = typeof parsed.apiSecret === 'string' ? parsed.apiSecret.trim() : '';
@@ -296,6 +321,8 @@ export function createExDivAccounts(options: ExDivAccountsOptions): ExDivAccount
     },
 
     resetDedicatedBinance() {
+      const busyReason = options.activeLiveGuard?.('binance-dedicated');
+      if (busyReason) throw new ContractError(409, 'account_busy', busyReason);
       try { unlinkSync(bnFile); } catch { /* already absent */ }
       bnCache = null;
       bnError = null;
@@ -303,6 +330,8 @@ export function createExDivAccounts(options: ExDivAccountsOptions): ExDivAccount
     },
 
     async saveHyperliquidXyz(body, signal) {
+      const busyReason = options.activeLiveGuard?.('hl-xyz');
+      if (busyReason) throw new ContractError(409, 'account_busy', busyReason);
       const parsed = exactSecretKeys(body, ['address', 'privateKey'], ['master']);
       const address = typeof parsed.address === 'string' ? parsed.address.trim().toLowerCase() : '';
       const masterRaw = typeof parsed.master === 'string' && parsed.master.trim() ? parsed.master.trim().toLowerCase() : undefined;
@@ -357,6 +386,8 @@ export function createExDivAccounts(options: ExDivAccountsOptions): ExDivAccount
     },
 
     resetHyperliquidXyz() {
+      const busyReason = options.activeLiveGuard?.('hl-xyz');
+      if (busyReason) throw new ContractError(409, 'account_busy', busyReason);
       try { unlinkSync(hlFile); } catch { /* already absent */ }
       hlCache = null;
       hlError = null;

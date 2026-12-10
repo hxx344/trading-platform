@@ -281,6 +281,8 @@ export function createHlXyzClient(options: HlXyzClientOptions = {}): HlXyzClient
       const orderInfo = statusObj?.order?.order;
       const oidStr = orderInfo?.oid !== undefined ? String(orderInfo.oid) : null;
 
+      // L093: userFillsByTime 必须返回完整数组；非数组或命中 2000 条单页截断上限不得据此判零成交
+      const fillsComplete = Array.isArray(fillsRaw) && fillsRaw.length < 2_000;
       let fillQty = 0;
       let fillNotional = 0;
       if (Array.isArray(fillsRaw)) {
@@ -301,6 +303,15 @@ export function createHlXyzClient(options: HlXyzClientOptions = {}): HlXyzClient
       if (fillQty > 0) {
         const avg = fillNotional / fillQty;
         const isFull = Number.isFinite(reqNum) && reqNum > 0 && fillQty >= reqNum * 0.999;
+        if (!fillsComplete && !isFull) {
+          return {
+            outcome: 'uncertain',
+            filledQty: stripTrailingZeros(fillQty.toFixed(8)),
+            avgPrice: stripTrailingZeros(avg.toFixed(6)),
+            remoteOrderId: oidStr,
+            error: 'Hyperliquid 成交历史达到单页截断上限，部分成交可能未完整拉取',
+          };
+        }
         return {
           outcome: isFull ? 'filled' : 'partial',
           filledQty: stripTrailingZeros(fillQty.toFixed(8)),
@@ -310,8 +321,32 @@ export function createHlXyzClient(options: HlXyzClientOptions = {}): HlXyzClient
         };
       }
 
+      if (!fillsComplete) {
+        return {
+          outcome: 'uncertain',
+          filledQty: '0',
+          avgPrice: null,
+          remoteOrderId: oidStr,
+          error: 'Hyperliquid 成交历史返回异常或达到单页上限，暂无法证明零成交',
+        };
+      }
+
       if (statusObj?.status === 'order') {
         const st = String(statusObj.order?.status ?? '').toLowerCase();
+        const origSz = Number(orderInfo?.origSz);
+        const remSz = Number(orderInfo?.sz);
+        const impliedFilled = Number.isFinite(origSz) && Number.isFinite(remSz) && origSz > remSz + 1e-12
+          ? origSz - remSz
+          : 0;
+        if (impliedFilled > 0) {
+          return {
+            outcome: 'uncertain',
+            filledQty: stripTrailingZeros(impliedFilled.toFixed(8)),
+            avgPrice: null,
+            remoteOrderId: oidStr,
+            error: `订单状态 ${st} 显示存在部分成交（${stripTrailingZeros(impliedFilled.toFixed(8))}），但成交明细尚未同步`,
+          };
+        }
         if (st === 'canceled' || st === 'rejected' || st === 'ioccancelrejected' || st === 'badalopxrejected') {
           return { outcome: 'canceled', filledQty: '0', avgPrice: null, remoteOrderId: oidStr, error: `交易所状态：${st}` };
         }
@@ -329,11 +364,8 @@ export function createHlXyzClient(options: HlXyzClientOptions = {}): HlXyzClient
       }
 
       if (statusObj?.status === 'unknownOid') {
-        // 仅当超过 expiresAfter + 缓冲且 fills 中也查无记录，才可判定未成交已取消；否则维持 uncertain
-        if (now() > params.sinceMs + EXPIRES_AFTER_MS + 15_000) {
-          return { outcome: 'canceled', filledQty: '0', avgPrice: null, remoteOrderId: null, error: '超过有效期且成交与订单查询均无记录' };
-        }
-        return { outcome: 'uncertain', filledQty: '0', avgPrice: null, remoteOrderId: null, error: '尚未过订单有效期，继续等待核实' };
+        // L093/L212: unknownOid 无法独立证明未成交，保持 uncertain 待人工核对账户持仓
+        return { outcome: 'uncertain', filledQty: '0', avgPrice: null, remoteOrderId: null, error: 'Hyperliquid 暂查无该 cloid，请结合账户实际持仓核对' };
       }
 
       return { outcome: 'uncertain', filledQty: '0', avgPrice: null, remoteOrderId: oidStr, error: '查单结果未明' };

@@ -143,13 +143,16 @@ const exdivArb = openExDivArb({
   oilBinanceBinding: { venue: 'binance', environment: 'mainnet', accountId: 'demo-oil-bn', accountMode: 'standard', credentialVersion: 1 },
   oilBinanceCredentials: { apiKey: 'demo-oil-api-key-123456', apiSecret: 'demo-oil-api-secret-123456' },
   fetchImpl: fakeFetch,
+  checkRemoteBinanceL205: false,
   intervalMs: 60_000,
 });
+if (!exdivArb.engine) throw new Error(`除息套利本地预览初始化失败：${exdivArb.degradedReason ?? 'unknown'}`);
+const engine = exdivArb.engine;
 
 // 初始化切换到 shadow 模式并预拉一次离线替身行情，方便浏览器直接预览与下单验证
 const initCtrl = new AbortController();
-await exdivArb.engine.refreshQuotes(initCtrl.signal);
-exdivArb.engine.saveSettings({
+await engine.refreshQuotes(initCtrl.signal);
+engine.saveSettings({
   expectedRevision: 1,
   settings: { mode: 'shadow' },
 }, 'dev-init-settings-0000-000000000001', 'dev-bootstrap');
@@ -161,9 +164,9 @@ const runtime = runExecutor({
   port,
   app,
   passes: [],
-  tradeRequests: { 'exdiv-arb': exdivArbTradeRequests(exdivArb.engine) },
+  tradeRequests: { 'exdiv-arb': exdivArbTradeRequests(engine) },
   ...demoHttp(executor, {
-    modules: [exdivArbHttp(exdivArb.engine)],
+    modules: [exdivArbHttp(engine)],
     flags: { exdivArb: true },
   }),
   startedMessage: `除息套利本地预览（替身后端）已启动，数据目录 ${dir}`,

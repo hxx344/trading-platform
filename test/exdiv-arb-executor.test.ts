@@ -7,12 +7,15 @@ import test from 'node:test';
 import { ContractError, type AccountBinding } from '../src/contracts.ts';
 import { addressOf } from '../src/core/secp256k1.ts';
 import { createExDivAccounts, EXDIV_HL_ACCOUNT_FILE } from '../src/exdiv-arb/accounts.ts';
-import { createExDivEngine, type ExDivBinanceAdapter, type LegFillOutcome } from '../src/exdiv-arb/executor.ts';
+import {
+  createDefaultBinanceAdapter, createExDivEngine, type ExDivBinanceAdapter, type LegFillOutcome,
+} from '../src/exdiv-arb/executor.ts';
 import { createHlXyzClient, formatHlPrice, formatHlSize, type HlXyzClient } from '../src/exdiv-arb/hl-xyz-client.ts';
 import { exdivArbHttp, exdivArbTradeRequests } from '../src/exdiv-arb/http.ts';
 import type { ExDivMarketFeed } from '../src/exdiv-arb/market-feed.ts';
 import { EXDIV_DB_FILE, openExDivStore } from '../src/exdiv-arb/store.ts';
 import type { ExDivEvent, ExDivEventQuote, ExDivLegQuote } from '../src/exdiv-arb/types.ts';
+import { openExDivArb } from '../src/service/exdiv-arb.ts';
 
 const TEST_AGENT_KEY = '0x' + '11'.repeat(32);
 const TEST_AGENT_ADDR = addressOf(TEST_AGENT_KEY).toLowerCase();
@@ -165,9 +168,13 @@ test('Shadow 模拟盘开仓、平仓与幂等重放，以及只读令牌 403 �
   assert.equal(res1.job.status, 'completed');
   assert.equal(res1.position.status, 'open');
 
-  // 同一 requestId 幂等重放不重复下单
-  const resReplay = await engine.executeOpen({ requestId: reqId, previewId: 'expired-id' }, reqId, 'sess-1', new AbortController().signal) as { job: { id: string } };
+  // 同一 requestId + 相同参数幂等重放不重复下单；修改参数复用同一 requestId 返回 409 request_reused
+  const resReplay = await engine.executeOpen({ requestId: reqId, previewId: prv.previewId }, reqId, 'sess-1', new AbortController().signal) as { job: { id: string } };
   assert.equal(resReplay.job.id, res1.job.id);
+  await assert.rejects(
+    () => engine.executeOpen({ requestId: reqId, previewId: 'different-preview' }, reqId, 'sess-1', new AbortController().signal),
+    (err: unknown) => err instanceof ContractError && err.status === 409 && err.code === 'request_reused',
+  );
 
   // TradeRequestStatusReader 返回 accepted
   const reader = exdivArbTradeRequests(engine);
@@ -356,4 +363,255 @@ test('HlXyzClient 核单按 cloid 匹配成交记录并正确签名', async () =
   assert.equal(res.outcome, 'filled');
   assert.equal(res.filledQty, '10');
   assert.equal(res.avgPrice, '48.25');
+});
+
+test('HlXyzClient 核单严格遵守 L093：unknownOid、2000 截断成交与 origSz>sz 零成交均保持 uncertain', async () => {
+  const cloid = '0x' + 'cd'.repeat(16);
+  const baseKey = { address: TEST_USER_ADDR, privateKey: TEST_AGENT_KEY, agent: TEST_AGENT_ADDR, validUntil: Date.now() + 60_000 };
+
+  // 1. unknownOid → uncertain
+  const unknownClient = createHlXyzClient({
+    fetchImpl: (async (_url, init) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as { type?: string };
+      if (body.type === 'orderStatus') return new Response(JSON.stringify({ status: 'unknownOid' }), { status: 200 });
+      return new Response(JSON.stringify([]), { status: 200 });
+    }) as typeof fetch,
+  });
+  const rUnknown = await unknownClient.reconcileOrder({
+    key: baseKey, coin: 'xyz:URNM', cloid, sinceMs: Date.now() - 5_000, requestedQty: '10', signal: new AbortController().signal,
+  });
+  assert.equal(rUnknown.outcome, 'uncertain');
+
+  // 2. fills 达 2000 截断上限 → uncertain
+  const truncClient = createHlXyzClient({
+    fetchImpl: (async (_url, init) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as { type?: string };
+      if (body.type === 'orderStatus') {
+        return new Response(JSON.stringify({ status: 'order', order: { status: 'canceled', order: { oid: 101, origSz: '10', sz: '10', cloid } } }), { status: 200 });
+      }
+      return new Response(JSON.stringify(Array.from({ length: 2000 }, (_, i) => ({ cloid: '0x0', oid: 5000 + i, sz: '1', px: '1' }))), { status: 200 });
+    }) as typeof fetch,
+  });
+  const rTrunc = await truncClient.reconcileOrder({
+    key: baseKey, coin: 'xyz:URNM', cloid, sinceMs: Date.now() - 5_000, requestedQty: '10', signal: new AbortController().signal,
+  });
+  assert.equal(rTrunc.outcome, 'uncertain');
+
+  // 3. canceled 但 origSz > sz 且 fills 为空 → uncertain（不误判为未成交撤单）
+  const partialLeakClient = createHlXyzClient({
+    fetchImpl: (async (_url, init) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as { type?: string };
+      if (body.type === 'orderStatus') {
+        return new Response(JSON.stringify({ status: 'order', order: { status: 'canceled', order: { oid: 102, origSz: '10', sz: '4', cloid } } }), { status: 200 });
+      }
+      return new Response(JSON.stringify([]), { status: 200 });
+    }) as typeof fetch,
+  });
+  const rLeak = await partialLeakClient.reconcileOrder({
+    key: baseKey, coin: 'xyz:URNM', cloid, sinceMs: Date.now() - 5_000, requestedQty: '10', signal: new AbortController().signal,
+  });
+  assert.equal(rLeak.outcome, 'uncertain');
+});
+
+test('createDefaultBinanceAdapter 并发双账户凭据零串扰，queryOrder 正确传递 limitPrice 且 -2013 返回 uncertain', async () => {
+  const seenKeys: Record<string, string> = {};
+  const fakeFetch: typeof fetch = (async (input, init) => {
+    const url = String(input);
+    const headers = init?.headers as Record<string, string> | undefined;
+    const apiKey = headers?.['X-MBX-APIKEY'] ?? headers?.['x-mbx-apikey'] ?? '';
+    if (url.includes('/fapi/v1/exchangeInfo')) {
+      return new Response(JSON.stringify({
+        symbols: [
+          {
+            symbol: 'SOXSUSDT', status: 'TRADING', contractType: 'PERPETUAL', quoteAsset: 'USDT',
+            filters: [
+              { filterType: 'PRICE_FILTER', tickSize: '0.01' },
+              { filterType: 'LOT_SIZE', stepSize: '0.01', minQty: '0.01' },
+              { filterType: 'MIN_NOTIONAL', notional: '5' },
+            ],
+          },
+        ],
+      }), { status: 200 });
+    }
+    if (url.includes('/fapi/v1/order') && init?.method === 'GET') {
+      const origCid = new URL(url).searchParams.get('origClientOrderId') ?? '';
+      seenKeys[origCid] = apiKey;
+      if (origCid === 'exdMissingOid01') {
+        return new Response(JSON.stringify({ code: -2013, msg: 'Order does not exist.' }), { status: 400 });
+      }
+      return new Response(JSON.stringify({
+        orderId: 888, clientOrderId: origCid,
+        symbol: 'SOXSUSDT', side: 'SELL', type: 'LIMIT', timeInForce: 'IOC',
+        price: '6.80', positionSide: 'BOTH', reduceOnly: false,
+        status: 'FILLED', origQty: '10', executedQty: '10', avgPrice: '6.85',
+        updateTime: 1_700_000_000_000,
+      }), { status: 200 });
+    }
+    return new Response('{}', { status: 200 });
+  }) as typeof fetch;
+
+  const adapter = createDefaultBinanceAdapter(fakeFetch, () => 1_700_000_000_000);
+  const bindingA: AccountBinding = { venue: 'binance', environment: 'mainnet', accountId: 'acct-a', accountMode: 'standard', credentialVersion: 1 };
+  const bindingB: AccountBinding = { venue: 'binance', environment: 'mainnet', accountId: 'acct-b', accountMode: 'standard', credentialVersion: 2 };
+
+  const [resA, resB, resMissing] = await Promise.all([
+    adapter.queryOrder({
+      binding: bindingA, credentials: { apiKey: 'key-AAA', apiSecret: 'sec-AAA' },
+      symbol: 'SOXSUSDT', side: 'short', reduceOnly: false, quantity: '10', limitPrice: '6.80',
+      clientOrderId: 'exdCidAccountA1', remoteOrderId: null, signal: new AbortController().signal,
+    }),
+    adapter.queryOrder({
+      binding: bindingB, credentials: { apiKey: 'key-BBB', apiSecret: 'sec-BBB' },
+      symbol: 'SOXSUSDT', side: 'short', reduceOnly: false, quantity: '10', limitPrice: '6.80',
+      clientOrderId: 'exdCidAccountB1', remoteOrderId: null, signal: new AbortController().signal,
+    }),
+    adapter.queryOrder({
+      binding: bindingA, credentials: { apiKey: 'key-AAA', apiSecret: 'sec-AAA' },
+      symbol: 'SOXSUSDT', side: 'short', reduceOnly: false, quantity: '10', limitPrice: '6.80',
+      clientOrderId: 'exdMissingOid01', remoteOrderId: null, signal: new AbortController().signal,
+    }),
+  ]);
+  assert.equal(resA.status, 'filled');
+  assert.equal(resB.status, 'filled');
+  assert.equal(seenKeys['exdCidAccountA1'], 'key-AAA');
+  assert.equal(seenKeys['exdCidAccountB1'], 'key-BBB');
+  assert.equal(resMissing.status, 'uncertain');
+});
+
+test('部分平仓保留 open 状态与 L205 锁、启动崩溃恢复与确定性 4xx 落盘 rejected 避免前端死锁', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'tp-exdiv-edge-'));
+  const nowMs = Date.UTC(2026, 11, 28, 22, 0, 0);
+  const store = openExDivStore(dir, () => nowMs);
+  t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+  const feed = makeFakeFeed(() => nowMs);
+  const hlClient = makeFakeHlClient();
+  const accounts = createExDivAccounts({
+    dataDir: dir,
+    oilBinanceBinding: OIL_BINDING,
+    oilBinanceCredentials: { apiKey: 'oil-key-12345678901234', apiSecret: 'oil-sec-12345678901234' },
+    hlClient,
+    activeLiveGuard: () => '存在活跃实盘持仓',
+  });
+
+  // 活跃实盘期间拒绝修改/重置凭据（409 account_busy）
+  await assert.rejects(
+    () => accounts.saveHyperliquidXyz({ address: TEST_USER_ADDR, privateKey: TEST_AGENT_KEY }, new AbortController().signal),
+    (err: unknown) => err instanceof ContractError && err.status === 409 && err.code === 'account_busy',
+  );
+  assert.throws(
+    () => accounts.resetDedicatedBinance(),
+    (err: unknown) => err instanceof ContractError && err.status === 409 && err.code === 'account_busy',
+  );
+
+  let modeClosePartial = false;
+  const binanceAdapter: ExDivBinanceAdapter = {
+    async placeIoc(params) {
+      if (modeClosePartial && params.reduceOnly && params.symbol === 'SOXSUSDT') {
+        // Leg 1 仅平掉 50%，引擎按比例把 Leg 2 平仓委托缩为 50%，随后 Leg 2 完整成交这 50%
+        const half = (Number(params.quantity) * 0.5).toFixed(2);
+        return { status: 'partial', filledQty: half, avgPrice: '6.70', remoteOrderId: 'bn-close-p1', error: null };
+      }
+      if (modeClosePartial && params.reduceOnly) {
+        return { status: 'filled', filledQty: params.quantity, avgPrice: '34.30', remoteOrderId: 'bn-close-p2', error: null };
+      }
+      return { status: 'filled', filledQty: params.quantity, avgPrice: params.symbol === 'SOXSUSDT' ? '6.85' : '34.20', remoteOrderId: 'bn-open-1', error: null };
+    },
+    async queryOrder(params) {
+      return { status: 'filled', filledQty: params.quantity, avgPrice: '6.85', remoteOrderId: 'bn-rec-1', error: null };
+    },
+  };
+
+  const alerts: string[] = [];
+  const engine = createExDivEngine({
+    store, feed, accounts, hlClient, binanceAdapter, now: () => nowMs,
+    notify: (_c, text) => alerts.push(text),
+  });
+
+  // 1. null 数值字段被 strictFiniteNumber 拒绝，并持久化 rejected 回执（FP0-1 / FP0-3）
+  const badReqId = '33333333-3333-4333-8333-333333333333';
+  assert.throws(
+    () => engine.saveSettings({ expectedRevision: 1, settings: { defaultNotionalUsd: null as unknown as number } }, badReqId, 'sess-1'),
+    (err: unknown) => err instanceof ContractError && err.status === 400 && err.code === 'invalid_setting_value',
+  );
+  const reader = exdivArbTradeRequests(engine);
+  const rejStatus = await reader.read({ domain: 'exdiv-arb', operation: 'settings', requestId: badReqId }, { subject: 'sess-1', signal: new AbortController().signal });
+  assert.equal(rejStatus.state, 'rejected');
+
+  // 正常切换为 live，再以相同 requestId + 不同 payload 重用时返回 409 request_reused
+  const liveReqId = '44444444-4444-4444-8444-444444444444';
+  engine.saveSettings({ expectedRevision: 1, settings: { mode: 'live' } }, liveReqId, 'sess-1');
+  assert.throws(
+    () => engine.saveSettings({ expectedRevision: 2, settings: { mode: 'shadow' } }, liveReqId, 'sess-1'),
+    (err: unknown) => err instanceof ContractError && err.status === 409 && err.code === 'request_reused',
+  );
+
+  // 2. 实盘开仓后执行 50% 部分平仓 → 仓位保留 open，剩余数量减半，L205 锁保持不释放（BP0-5）
+  const openPrv = await engine.previewOpen({ eventId: 'seed-b-soxs-soxl-2026-12-29', notionalLeg1Usd: 685, mode: 'live' }, new AbortController().signal);
+  const opened = await engine.executeOpen({ requestId: '55555555-5555-4555-8555-555555555555', previewId: openPrv.previewId }, '55555555-5555-4555-8555-555555555555', 'sess-1', new AbortController().signal) as { position: { id: string; leg1Qty: string; leg2Qty: string } };
+  modeClosePartial = true;
+  const closePrv = await engine.previewClose({ positionId: opened.position.id }, new AbortController().signal);
+  const closedPart = await engine.executeClose({ requestId: '66666666-6666-4666-8666-666666666666', previewId: closePrv.previewId }, '66666666-6666-4666-8666-666666666666', 'sess-1', new AbortController().signal) as { position: { status: string; leg1Qty: string; leg2Qty: string } };
+  assert.equal(closedPart.position.status, 'open');
+  assert.ok(Number(closedPart.position.leg1Qty) > 0 && Number(closedPart.position.leg1Qty) < Number(opened.position.leg1Qty));
+  assert.ok(engine.busyBinanceSymbols().has('SOXSUSDT'));
+  assert.ok(engine.oilSwitchBlockers().length > 0);
+
+  // 3. 模拟崩溃遗留一条 running 实盘开仓任务（尚未落仓位），重启初始化引擎必须自动转为 attention + 告警（BP0-6）
+  store.upsertJob({
+    id: 'exj-crash-1', requestId: 'req-crash', eventId: 'seed-b-soxs-soxl-2026-12-29', positionId: null,
+    action: 'open', mode: 'live', source: 'manual', status: 'running', notionalLeg1Usd: 342.5,
+    message: 'crashed mid-flight', createdAt: nowMs, updatedAt: nowMs, legs: [],
+  });
+  store.upsertJobLeg({
+    id: 'exj-crash-1-1', jobId: 'exj-crash-1', legIndex: 1, venue: 'binance', symbol: 'SOXSUSDT', side: 'short',
+    reduceOnly: false, clientOrderId: 'xd-crash-1', remoteOrderId: 'bn-c1', requestedQty: '50', filledQty: '50',
+    limitPrice: '6.8', avgPrice: '6.85', feeUsd: null, status: 'filled', error: null, updatedAt: nowMs,
+  });
+  const alerts2: string[] = [];
+  const engine2 = createExDivEngine({
+    store, feed, accounts, hlClient, binanceAdapter, now: () => nowMs + 1000,
+    notify: (_c, text) => alerts2.push(text),
+  });
+  const recoveredJob = store.getJob('exj-crash-1');
+  assert.equal(recoveredJob?.status, 'attention');
+  assert.ok(recoveredJob?.positionId);
+  assert.equal(store.getPosition(recoveredJob!.positionId!)?.status, 'attention');
+  assert.ok(alerts2.some(a => a.includes('除息套利重启恢复')));
+  assert.ok(engine2.oilSwitchBlockers().length > 0);
+});
+
+test('openExDivArb 遇到高版本损坏数据库严格 fail-closed 降级，不拖垮主服务并返回 503', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'tp-exdiv-degraded-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const db = new DatabaseSync(join(dir, EXDIV_DB_FILE));
+  db.exec('PRAGMA user_version = 99;');
+  db.close();
+
+  const alerts: string[] = [];
+  const mgr = openExDivArb({
+    dataDir: dir,
+    oilBinanceBinding: OIL_BINDING,
+    notify: (_c, text) => alerts.push(text),
+  });
+  assert.equal(mgr.engine, undefined);
+  assert.ok(mgr.degradedReason?.includes('版本 99'));
+  assert.ok(mgr.oilSwitchBlockers().length > 0);
+  assert.ok(alerts.some(a => a.includes('除息套利降级')));
+
+  const http = exdivArbHttp(mgr.engine, mgr.degradedReason);
+  assert.equal(http.enabled?.(), true);
+  const stateRoute = http.routes.find(r => r.path === '/api/exdiv-arb/state')!;
+  const reply = await stateRoute.handle({
+    access: 'session',
+    sessionId: 'sess-1',
+    url: new URL('http://127.0.0.1/api/exdiv-arb/state'),
+    method: 'GET',
+    params: [],
+    signal: new AbortController().signal,
+    readJson: async () => ({}),
+    guardReply: () => {},
+  });
+  assert.ok('status' in reply);
+  assert.equal(reply.status, 503);
+  assert.equal((reply.body as { code?: string }).code, 'exdiv_degraded');
 });

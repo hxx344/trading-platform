@@ -342,7 +342,7 @@ export function createBinanceConnector(options: BinanceConnectorOptions): VenueC
     const row = record(matches[0], '合约');
     const base = symbol.slice(0, -4);
     if (isDedicatedCommodityBase(base) && row.baseAsset !== base) throw new ShapeError(`${symbol} 的商品数量单位不符`);
-    const isNative = isNativeSymbol(symbol) || isMultiplierCrypto(symbol);
+    const isNative = isNativeSymbol(symbol) || isMultiplierCrypto(symbol) || isExtraTradfi(symbol);
     let assetClass: 'crypto' | 'equity' | undefined;
     if (isNative) {
       const allStringSubTypes = Array.isArray(row.underlyingSubType) && row.underlyingSubType.every(value => typeof value === 'string');

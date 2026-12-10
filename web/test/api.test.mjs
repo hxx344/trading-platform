@@ -22,6 +22,9 @@ test('api：只读预览与反查 POST 路由超时不误报实盘未知，空�
     '/api/monitor/perpetual/exit',
     '/api/var-screener/watch',
     '/api/apyx/refresh',
+    '/api/exdiv-arb/preview/open',
+    '/api/exdiv-arb/preview/close',
+    '/api/exdiv-arb/refresh',
   ];
 
   for (const path of queryPaths) {

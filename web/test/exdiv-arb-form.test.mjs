@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   defaultEventDraft, filterAndSortEvents, formatBp, formatCountdown,
-  formatCutoffUtc8, validateEventDraft,
+  formatCutoffUtc8, settingsToDraft, validateAutoRuleDraft, validateEventDraft,
+  validateSettingsDraft,
 } from '../src/exdiv-arb-form.ts';
 import { parseRoute } from '../src/route-parse.ts';
 import { breadcrumbOf, navEntries } from '../src/workspace-nav.ts';
@@ -28,6 +29,7 @@ test('除息事件表单校验覆盖路径 A/B/C 与非法输入拦截', () => {
     leg1Symbol: 'xyz:URNM',
     leg1DividendUsd: '2.3',
     leg2Symbol: 'URNMUSDT',
+    leg2OpenSide: 'long',
     leg2DividendUsd: '0',
     hedgeRatio: '1',
     notes: '年度分红',
@@ -38,6 +40,65 @@ test('除息事件表单校验覆盖路径 A/B/C 与非法输入拦截', () => {
     assert.equal(okC.payload.leg1DividendUsd, 2.3);
     assert.equal(okC.payload.leg2DividendUsd, 0);
   }
+
+  // 路径 A 支持反向杠杆 ETF 指定 leg2OpenSide='short'
+  const okA = validateEventDraft({
+    ...defaultEventDraft('A'),
+    name: 'TZA 反向',
+    exDate: '2026-12-29',
+    leg1Symbol: 'TZAUSDT',
+    leg1DividendUsd: '0.14',
+    leg2Symbol: 'IWMUSDT',
+    leg2OpenSide: 'short',
+    hedgeRatio: '3',
+  });
+  assert.equal(okA.ok, true);
+  if (okA.ok) assert.equal(okA.payload.leg2OpenSide, 'short');
+
+  // 拦截非法日期、空 xyz:、同所重复合约、路径 C 超出 0.75-1.25 对冲比
+  assert.equal(validateEventDraft({ ...defaultEventDraft('B'), name: '坏日期', exDate: '2026-02-30', leg1Symbol: 'SOXSUSDT', leg1DividendUsd: '0.1', leg2Symbol: 'SOXLUSDT' }).ok, false);
+  assert.equal(validateEventDraft({ ...defaultEventDraft('C'), name: '空xyz', exDate: '2026-12-17', leg1Symbol: 'xyz:', leg1DividendUsd: '1', leg2Symbol: 'URNMUSDT' }).ok, false);
+  assert.equal(validateEventDraft({ ...defaultEventDraft('B'), name: '同合约', exDate: '2026-12-29', leg1Symbol: 'SOXSUSDT', leg1DividendUsd: '0.1', leg2Symbol: 'SOXSUSDT' }).ok, false);
+  assert.equal(validateEventDraft({ ...defaultEventDraft('C'), name: '错比例', exDate: '2026-12-17', leg1Symbol: 'xyz:URNM', leg1DividendUsd: '1', leg2Symbol: 'URNMUSDT', hedgeRatio: '2' }).ok, false);
+});
+
+test('自动规则与风控设置纯校验严格拦截空串、带单位文本及越界数值', () => {
+  const baseRule = {
+    eventId: 'seed-b-soxs-soxl-2026-12-29',
+    enabled: true,
+    mode: 'shadow',
+    entryLeadMinutes: '180',
+    entryStopBeforeMinutes: '5',
+    minNetYieldBp: '40',
+    maxNegFundingBp: '50',
+    sliceNotionalUsd: '500',
+    maxTotalNotionalUsd: '1500',
+    exitAfterCutoffMinutes: '15',
+    confirmUnverifiedExemption: false,
+  };
+  assert.equal(validateAutoRuleDraft(baseRule, { maxSingleNotionalUsd: 2000, unverifiedExemption: false }).ok, true);
+  assert.equal(validateAutoRuleDraft({ ...baseRule, minNetYieldBp: '40bp' }, { maxSingleNotionalUsd: 2000, unverifiedExemption: false }).ok, false);
+  assert.equal(validateAutoRuleDraft({ ...baseRule, sliceNotionalUsd: '' }, { maxSingleNotionalUsd: 2000, unverifiedExemption: false }).ok, false);
+  assert.equal(validateAutoRuleDraft({ ...baseRule, mode: 'live' }, { maxSingleNotionalUsd: 2000, unverifiedExemption: true }).ok, false);
+
+  const settingsDraft = settingsToDraft({
+    mode: 'shadow',
+    binanceSource: 'oil',
+    defaultNotionalUsd: 500,
+    maxSingleNotionalUsd: 2000,
+    maxSlippageBp: 40,
+    maxQuoteAgeMs: 25_000,
+    binanceTakerFeeBp: 4,
+    hlTakerFeeBp: 4.5,
+    alertMinNetYieldBp: 80,
+    alertOpportunityEnabled: true,
+    defaultExitHoldMinutes: 15,
+    revision: 3,
+    updatedAt: 1000,
+  });
+  assert.equal(validateSettingsDraft(settingsDraft).ok, true);
+  assert.equal(validateSettingsDraft({ ...settingsDraft, maxSlippageBp: '' }).ok, false);
+  assert.equal(validateSettingsDraft({ ...settingsDraft, binanceTakerFeeBp: 'abc' }).ok, false);
 });
 
 test('机会榜格式化与排序将未来高净收益机会排在前面', () => {

@@ -1,8 +1,8 @@
 # `exdiv-arb`：美股 ETF 除息套利模块（路径 A / B / C）
 
-> **状态**：方案定稿待确认（尚未进入编码）
+> **状态**：已实现（含 R3 双路审查与闭环修复）
 > **风险等级：R3（高风险）** — 涉及 Binance TradFi 永续与 Hyperliquid HIP-3（`xyz:`）真实资金双腿开平仓下单、账户凭据与并发写边界、L205 同账户跨模块隔离及独立状态库持久化。
-> **回滚基线**：`v0.253.0`（`sudo bash install.sh --version v0.253.0`）。
+> **回滚基线**：`v0.254.1`（`sudo bash install.sh --version v0.254.1`）。
 
 ---
 
@@ -67,14 +67,16 @@
 ### 2.3 失败表现与回滚方案
 
 - **典型失败与安全降级**：
-  - `exdiv-arb.sqlite` 损坏或结构版本高于当前支持版本 → fail-closed，仅停用本模块并告警，不影响主服务及其他模块启动。
-  - 行情/盘口/费率过期（>15s）或任一腿缺数据 → 拒绝预览与自动触发，榜单保留旧值并标明「陈旧」。
+  - `exdiv-arb.sqlite` 损坏或结构版本高于当前支持版本 → fail-closed，仅停用本模块（HTTP 返回 503 `exdiv_degraded`、保留 `oilSwitchBlockers` 保护）并告警，不影响主服务及其他模块启动。
+  - 行情/盘口/费率过期（默认 `25s`，可配 `3–120s`）或任一腿缺少 L2 深度 → 拒绝预览与自动触发，榜单保留旧值并标明「陈旧」。
+  - 进程崩溃后重启若存在未终结的 `pending`/`running` 任务或 `closing` 持仓 → 启动自检 `recoverInFlightOnStartup()` 自动转为 `attention`、保留 L205 合约锁并发送飞书高优告警。
   - 首腿下单返回超时/网络中断/5xx → 记为 `uncertain` **绝不重发**，持久化订单号后按原 `clientOrderId`/`cloid` 有界查单与成交核对（L039/L093/L212）；若确认成交则按实际成交量对冲二腿，超宽限期仍无法收敛则标 `attention`、保留锁并推飞书高优告警。
-  - 首腿已成交但二腿对冲失败 → 按 L084 独立有限重试（不复用开仓门槛），耗尽后立刻冻结该事件并推飞书高优告警等待人工处置。
-  - 账户文件缺失、被替换或权限异常（L207）→ 立即停用对应交易所写能力并清空内存密钥；只读令牌访问任何写接口与敏感账户接口一律返回 `403`。
-- **回滚方案（回滚至 `v0.253.0`）**：
+  - 首腿已成交但二腿对冲失败 → 按 L084 仅对明确拒绝或交易所确认撤单执行独立有限重试（每次尝试保留独立 `job_legs` 审计行），耗尽后立刻冻结该事件并推飞书高优告警等待人工处置。
+  - 部分平仓 → 仅按双腿实际成交量扣减持仓并保持 `status = 'open'` 与 L205 锁，直到剩余仓位全部结清。
+  - 账户文件缺失、被替换或权限异常（L207）→ 立即停用对应交易所写能力并清空内存密钥；存在活跃实盘持仓/在途任务时禁止变更或移除对应账户凭据（409 `account_busy`）；只读令牌访问任何接口一律返回 `403`。
+- **回滚方案（回滚至 `v0.254.1`）**：
   1. 回滚前在 `#/exdiv-arb` 停用所有自动规则，核实并结清所有在途双腿任务与两所对应仓位；
-  2. 执行 `sudo bash install.sh --version v0.253.0`；
+  2. 执行 `sudo bash install.sh --version v0.254.1`；
   3. 数据目录中的 `exdiv-arb.sqlite`、`exdiv-binance-account.json`、`exdiv-hl-account.json` 旧版完全不读取，可保留备份或手工删除；**`config.json` 与 `executor-live.sqlite` 无任何结构变更，无需迁移即可直接回滚**。
 
 ### 2.4 本期明确不做（单独登记）
@@ -113,7 +115,7 @@
    - **扣减项**：
      - 已提前折价基差（路径 C 直接由 `HL_bid - BN_ask` 相对参考基差计算；路径 A/B 由入场瞬时盘口与基准收盘价偏离估算并允许人工覆盖）；
      - 预计穿越资金费成本：自动统计 `[now, cutoffUtcMs + holdAfterMs]` 区间内落入的 Binance 8h 结算点（`00/08/16 UTC`）与 Hyperliquid 1h 结算点次数 × 当前预测费率；
-     - 双边吃单滑点（按目标名义额吃 L2 订单簿 VWAP）+ 可配置的 Taker 费率（默认 BN `0.05%` / HL `0.045%`，按开平双程 × 实际总名义额计）。
+     - 双边吃单滑点（按目标名义额吃 L2 订单簿 VWAP）+ 可配置的 Taker 费率（默认 BN `4 bp` / HL `4.5 bp`，按开平双程 × 实际总名义额计）。
 3. **Hyperliquid `xyz:` 独立适配器（`src/exdiv-arb/hl-xyz-client.ts`）**：
    - 仅依赖 `src/live/hyperliquid-signing.ts`（L1 签名 + msgpack）与 `src/live/hyperliquid-account.ts` 校验原语，**不导入 `src/varlighter/*`**；
    - 动态读取 `perpDexs` 定位 `dex: 'xyz'` 索引与 `metaAndAssetCtxs({ dex: 'xyz' })` 计算 `hip3AssetId = 100000 + dexIndex * 10000 + assetIndex`；

@@ -159,3 +159,44 @@ test('路径 B（站内双空）与路径 C（HL 空 + BN 多）净收益计算�
   assert.equal(stalePricing.executable, false);
   assert.ok(stalePricing.warnings.includes('quote_stale'));
 });
+
+test('路径 A 反向杠杆 ETF（TZA + IWM）对冲腿方向为做空，资金费符号与显式输入校验准确', () => {
+  const seeds = buildSeedEvents(1_000_000);
+  const tza = seeds.find(e => e.id === 'seed-a-tza-iwm-2026-12-29')!;
+  assert.equal(tza.leg1.openSide, 'short');
+  assert.equal(tza.leg2.openSide, 'short');
+  assert.equal(tza.leg2.notionalRatio, 3);
+
+  const nowMs = tza.cutoffUtcMs - 3 * 3_600_000;
+  // Leg 2 做空且资金费为负（-0.001 = -10bp/8h）→ 空头付息，总资金费成本应 > 0（3x 比例放大至 +30bp）
+  const quoteNeg: ExDivEventQuote = {
+    eventId: tza.id,
+    leg1: makeLegQuote({ symbol: 'TZAUSDT', mid: 12.0, fundingRate: 0, receivedAt: nowMs }),
+    leg2: makeLegQuote({ symbol: 'IWMUSDT', mid: 220.0, fundingRate: -0.001, receivedAt: nowMs }),
+    fetchedAt: nowMs,
+    stale: false,
+    error: null,
+  };
+  const pNeg = computeEventPricing(tza, quoteNeg, {
+    nowMs,
+    notionalLeg1Usd: 1000,
+    binanceTakerFeeBp: 4,
+    hlTakerFeeBp: 4.5,
+    maxQuoteAgeMs: 25_000,
+    exitHoldMinutes: 15,
+  });
+  assert.ok(pNeg.fundingCostLeg1Bp > 29 && pNeg.fundingCostLeg1Bp < 31);
+
+  // parseEventInput 支持路径 A 显式指定 leg2OpenSide='short'
+  const parsed = parseEventInput({
+    path: 'A',
+    name: 'TZA 反向测试',
+    exDate: '2026-12-29',
+    leg1Symbol: 'TZAUSDT',
+    leg1DividendUsd: 0.14,
+    leg2Symbol: 'IWMUSDT',
+    leg2OpenSide: 'short',
+    hedgeRatio: 3,
+  });
+  assert.equal(parsed.leg2.openSide, 'short');
+});

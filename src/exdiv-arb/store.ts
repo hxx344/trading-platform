@@ -18,6 +18,7 @@ export interface TradeRequestRecord {
   rejectionCode: TradeRequestRejectionCode | null;
   referenceKind: string;
   referenceId: string;
+  payloadHash: string | null;
   responseJson: string;
   acceptedAt: number;
 }
@@ -52,6 +53,7 @@ export interface ExDivStore {
   listAutoRules(): ExDivAutoRule[];
   getAutoRuleByEvent(eventId: string): ExDivAutoRule | null;
   upsertAutoRule(rule: ExDivAutoRule): void;
+  updateAutoRuleStatus(eventId: string, status: { lastEvaluatedAt: number; lastAction: string | null; lastError: string | null }): boolean;
   deleteAutoRuleByEvent(eventId: string): boolean;
   listPositions(limit?: number): ExDivPosition[];
   listActivePositions(): ExDivPosition[];
@@ -59,6 +61,7 @@ export interface ExDivStore {
   upsertPosition(pos: ExDivPosition): void;
   listJobs(limit?: number): ExDivJob[];
   listInFlightJobs(): ExDivJob[];
+  findLatestJobForPosition(positionId: string): ExDivJob | null;
   getJob(id: string): ExDivJob | null;
   upsertJob(job: ExDivJob): void;
   upsertJobLeg(leg: ExDivJobLeg): void;
@@ -152,6 +155,7 @@ export function openExDivStore(dataDir: string, now: () => number = Date.now): E
           rejection_code TEXT,
           reference_kind TEXT NOT NULL,
           reference_id TEXT NOT NULL,
+          payload_hash TEXT,
           response_json TEXT NOT NULL,
           accepted_at INTEGER NOT NULL
         );
@@ -279,9 +283,27 @@ export function openExDivStore(dataDir: string, now: () => number = Date.now): E
     },
     upsertAutoRule(rule) {
       db.prepare(`
-        INSERT OR REPLACE INTO auto_rules (id, event_id, enabled, json, updated_at)
+        INSERT INTO auto_rules (id, event_id, enabled, json, updated_at)
         VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(event_id) DO UPDATE SET
+          id = excluded.id,
+          enabled = excluded.enabled,
+          json = excluded.json,
+          updated_at = excluded.updated_at
       `).run(rule.id, rule.eventId, rule.enabled ? 1 : 0, JSON.stringify(rule), rule.updatedAt);
+    },
+    updateAutoRuleStatus(eventId, status) {
+      const row = db.prepare('SELECT json FROM auto_rules WHERE event_id = ?').get(eventId) as { json: string } | undefined;
+      if (!row) return false;
+      const current = JSON.parse(row.json) as ExDivAutoRule;
+      const next: ExDivAutoRule = {
+        ...current,
+        lastEvaluatedAt: status.lastEvaluatedAt,
+        lastAction: status.lastAction,
+        lastError: status.lastError,
+      };
+      db.prepare('UPDATE auto_rules SET json = ? WHERE event_id = ?').run(JSON.stringify(next), eventId);
+      return true;
     },
     deleteAutoRuleByEvent(eventId) {
       const res = db.prepare('DELETE FROM auto_rules WHERE event_id = ?').run(eventId);
@@ -324,6 +346,12 @@ export function openExDivStore(dataDir: string, now: () => number = Date.now): E
         return { ...job, legs: legsByJob.get(r.id) ?? job.legs ?? [] };
       });
     },
+    findLatestJobForPosition(positionId) {
+      const row = db.prepare('SELECT id, json FROM jobs WHERE position_id = ? ORDER BY created_at DESC LIMIT 1').get(positionId) as { id: string; json: string } | undefined;
+      if (!row) return null;
+      const legs = loadLegsForJobs([row.id]).get(row.id) ?? [];
+      return { ...(JSON.parse(row.json) as ExDivJob), legs };
+    },
     getJob(id) {
       const row = db.prepare('SELECT id, json FROM jobs WHERE id = ?').get(id) as { id: string; json: string } | undefined;
       if (!row) return null;
@@ -334,8 +362,13 @@ export function openExDivStore(dataDir: string, now: () => number = Date.now): E
       const { legs, ...rest } = job;
       transaction(() => {
         db.prepare(`
-          INSERT OR REPLACE INTO jobs (id, request_id, event_id, position_id, action, mode, status, json, created_at, updated_at)
+          INSERT INTO jobs (id, request_id, event_id, position_id, action, mode, status, json, created_at, updated_at)
           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(id) DO UPDATE SET
+            position_id = excluded.position_id,
+            status = excluded.status,
+            json = excluded.json,
+            updated_at = excluded.updated_at
         `).run(
           job.id, job.requestId, job.eventId, job.positionId,
           job.action, job.mode, job.status, JSON.stringify({ ...rest, legs: [] }),
@@ -343,16 +376,24 @@ export function openExDivStore(dataDir: string, now: () => number = Date.now): E
         );
         for (const leg of legs) {
           db.prepare(`
-            INSERT OR REPLACE INTO job_legs (id, job_id, leg_index, client_order_id, status, json, updated_at)
+            INSERT INTO job_legs (id, job_id, leg_index, client_order_id, status, json, updated_at)
             VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+              status = excluded.status,
+              json = excluded.json,
+              updated_at = excluded.updated_at
           `).run(leg.id, job.id, leg.legIndex, leg.clientOrderId, leg.status, JSON.stringify(leg), leg.updatedAt);
         }
       });
     },
     upsertJobLeg(leg) {
       db.prepare(`
-        INSERT OR REPLACE INTO job_legs (id, job_id, leg_index, client_order_id, status, json, updated_at)
+        INSERT INTO job_legs (id, job_id, leg_index, client_order_id, status, json, updated_at)
         VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          status = excluded.status,
+          json = excluded.json,
+          updated_at = excluded.updated_at
       `).run(leg.id, leg.jobId, leg.legIndex, leg.clientOrderId, leg.status, JSON.stringify(leg), leg.updatedAt);
     },
     getTradeRequest(requestId, subject) {
@@ -366,6 +407,7 @@ export function openExDivStore(dataDir: string, now: () => number = Date.now): E
         rejectionCode: (row.rejection_code as TradeRequestRejectionCode | null) ?? null,
         referenceKind: String(row.reference_kind),
         referenceId: String(row.reference_id),
+        payloadHash: typeof row.payload_hash === 'string' ? row.payload_hash : null,
         responseJson: String(row.response_json),
         acceptedAt: Number(row.accepted_at),
       };
@@ -381,18 +423,19 @@ export function openExDivStore(dataDir: string, now: () => number = Date.now): E
         rejectionCode: (row.rejection_code as TradeRequestRejectionCode | null) ?? null,
         referenceKind: String(row.reference_kind),
         referenceId: String(row.reference_id),
+        payloadHash: typeof row.payload_hash === 'string' ? row.payload_hash : null,
         responseJson: String(row.response_json),
         acceptedAt: Number(row.accepted_at),
       };
     },
     saveTradeRequest(record) {
       db.prepare(`
-        INSERT OR IGNORE INTO trade_requests (request_id, subject, operation, state, rejection_code, reference_kind, reference_id, response_json, accepted_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT OR IGNORE INTO trade_requests (request_id, subject, operation, state, rejection_code, reference_kind, reference_id, payload_hash, response_json, accepted_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
         record.requestId, record.subject, record.operation, record.state,
         record.rejectionCode, record.referenceKind, record.referenceId,
-        record.responseJson, record.acceptedAt,
+        record.payloadHash, record.responseJson, record.acceptedAt,
       );
     },
     wasAlertSentRecently(key, cooldownMs, nowMs) {

@@ -330,4 +330,74 @@ test('buildArbPlotSeries gap breaks, arbRegimeBands, arbAxisBounds, formula, gau
   assert.equal(spark.deltaRich, 4.5);
   assert.equal(spark.deltaCheap, -0.8);
   assert.ok(spark.richPath.includes(' ') && spark.cheapPath.includes(' '));
+
+  // Formula stacks telemetryAdj on top of max(costFloor, statTarget) & hover restores l2FlipBlocked/slipPenaltyBps
+  const segFloorDom = arbFormulaSegments({
+    costFloorBps: 5.5,
+    bookCostBps: 2.0,
+    feeRoundTripBps: 3.4,
+    statTargetBps: 2.3,
+    telemetryAdjBps: 14.3,
+    effSlippageBps: 6.0,
+    hourlyCarryRichBps: 0,
+    fundingTiltRichBps: 0,
+    fundingTiltCheapBps: 0,
+    impact1kBps: null,
+    minNetBps: 3.0,
+  });
+  assert.equal(segFloorDom.dominantSource, 'cost');
+  assert.equal(segFloorDom.effectiveTargetBps, 19.8, 'costFloor > statTarget 时 telemetryAdj 叠在成本底线之上而不被吞没');
+  assert.ok(segFloorDom.floorRatio > 0 && segFloorDom.telemetryRatio > 0);
+
+  const l2PenaltyPt = {
+    t: t0 + 600_000,
+    regime: 'rth',
+    ready: true,
+    fallback: false,
+    samples: 120,
+    blockedReason: null,
+    smoothed: false,
+    entryBpsRich: 19.8,
+    entryBpsCheap: 19.8,
+    exitBpsRich: -1.0,
+    exitBpsCheap: -1.0,
+    stopBps: 35,
+    maxHoldMinutesRich: 480,
+    maxHoldMinutesCheap: 480,
+    iocSlippageBps: 8.5,
+    clipUsd: 300,
+    costFloorBps: 4.7,
+    bookCostBps: 2.3,
+    feeRoundTripBps: 3.4,
+    statTargetBps: 2.3,
+    telemetryAdjBps: 14.3,
+    effSlippageBps: 6.0,
+    hourlyCarryRichBps: 0,
+    fundingTiltRichBps: 0,
+    fundingTiltCheapBps: 0,
+    impact1kBps: null,
+    minNetBps: 3.0,
+    devBlendBps: 2.1,
+    sigmaBps: 1.8,
+    singleLegPenaltyBps: 0,
+    slipPenaltyBps: 6.3,
+    fillRatePct: 60,
+    profile: 'l2_band',
+    inventoryMode: 'rolling',
+    openMode: 'parallel_ioc',
+    l2HedgeMode: 'wide_ioc',
+    l2BandRichBps: 18.1,
+    l2BandCheapBps: 18.1,
+    l2ManualBand: false,
+    l2FlipBlocked: true,
+    medianBps: 0,
+    richDeviation: 2.0,
+    cheapDeviation: -2.0,
+  };
+  const hoveredL2 = resolveArbHudState(null, [l2PenaltyPt], l2PenaltyPt.t);
+  assert.equal(hoveredL2.breakdown?.slipPenaltyBps, 6.3);
+  assert.equal(hoveredL2.breakdown?.l2FlipBlocked, true);
+  assert.ok(hoveredL2.reasons.some(r => r.includes('超额滑点 6.3')));
+  assert.ok(hoveredL2.reasons.some(r => r.includes('禁用跨零反手仅允许纯减仓')));
+  assert.ok(hoveredL2.reasons.some(r => r.includes('不因漏单追价')));
 });

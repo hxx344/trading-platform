@@ -202,8 +202,8 @@ const now = Date.now();
     maxClipsPerPair: 8,
     clipCooldownSec: 1,
     clipStepBps: 0,
-    minIocSlippageBps: 10,
-    maxIocSlippageBps: 25,
+    minIocSlippageBps: 4,
+    maxIocSlippageBps: 10,
     minEntryBps: 5.5,
   }, now);
   store.setState(LIVE_SETTINGS_KEY, { ...DEFAULT_LIVE_SETTINGS, on: false, pairs: ['lighter:NVDA|entropy:NVDA', 'xyz:NVDA|entropy:NVDA'] }, now);

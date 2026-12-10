@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { ARB_CONFIG_RANGES, ARB_MAX_PAIRS, DEFAULT_ARB_CONFIG, readArbConfig } from '../../src/varlighter/arb-adaptive.ts';
+import { ARB_CONFIG_RANGES, ARB_MAX_PAIRS, DEFAULT_ARB_CONFIG, persistableArbConfig, readArbConfig } from '../../src/varlighter/arb-adaptive.ts';
 import {
   ARB_COLLAPSED_KEYS, ARB_GUARDIAN_KEYS, ARB_INVENTORY_MODE_OPTIONS, ARB_LEGACY_KEYS, ARB_NUMBER_FIELDS, ARB_OPEN_MODE_OPTIONS, ARB_PROFILE_OPTIONS,
   KUANGE_IO_XYZ_PRESET_NOTE, KUANGE_IO_XYZ_TIERS, KUANGE_LIVE_EXEC_PRESET, applyKuangeIoXyzPreset, arbCollapsedConflictCount, arbCollapsedErrorCount,
@@ -120,12 +120,12 @@ test('adaptive arb L089 dirty draft guard and candidate helpers', () => {
   assert.deepEqual(sortArbCandidates(rows, '', 'selected').map(r => r.key), ['xyz:NVDA|entropy:NVDA']);
   assert.deepEqual(sortArbCandidates(rows, '', 'selected', false).map(r => r.key), [], 'arbEnabled=false 时不展示休眠入选');
   assert.deepEqual(sortArbCandidates(rows, 'gold', 'xyz').map(r => r.key), ['xyz:GOLD|entropy:GOLD']);
-  assert.equal(ARB_NUMBER_FIELDS.length, 23);
+  assert.equal(ARB_NUMBER_FIELDS.length, 24);
 
   // 精简后的分组显示：l2_band 主区仅 4 项、关闭守卫隐藏 3 项、旧版 8 项数值与档位选择器隐藏、出错自动兜底显露
   const l2Main = arbVisibleFields({ profile: 'l2_band', openMode: 'parallel_ioc', guardianEnabled: false, l2HedgeMode: 'wide_ioc' });
   assert.deepEqual(l2Main.primary.map(f => f.key), ['clipUsd', 'maxPairNotionalUsd', 'l2UpperBps', 'l2LowerBps']);
-  assert.deepEqual(l2Main.l2Tuning.map(f => f.key), ['l2TakeFraction', 'l2MinOrderUsd', 'l2InvFloorFrac', 'l2InvScaleBps']);
+  assert.deepEqual(l2Main.l2Tuning.map(f => f.key), ['l2TakeFraction', 'l2MinOrderUsd', 'l2InvFloorFrac', 'l2InvScaleBps', 'l2ShortVolMult']);
   assert.deepEqual(l2Main.execution.map(f => f.key), ['clipCooldownSec', 'minIocSlippageBps', 'maxIocSlippageBps']);
   assert.equal(l2Main.guardian.length, 0, '守卫未开启时隐藏 3 项保证金阈值');
   assert.equal(l2Main.legacy.length, 0, 'l2_band 下隐藏全部 8 项旧版数值参数');
@@ -244,8 +244,9 @@ test('adaptive arb L089 dirty draft guard and candidate helpers', () => {
     assert.equal(kuangeParsed.value.maxClipsPerPair, 8);
     assert.equal(kuangeParsed.value.clipCooldownSec, 1);
     assert.equal(kuangeParsed.value.clipStepBps, 0);
-    assert.equal(kuangeParsed.value.minIocSlippageBps, 10);
-    assert.equal(kuangeParsed.value.maxIocSlippageBps, 25);
+    assert.equal(kuangeParsed.value.minIocSlippageBps, 4);
+    assert.equal(kuangeParsed.value.maxIocSlippageBps, 10);
+    assert.equal(kuangeParsed.value.l2ShortVolMult, 3);
     assert.equal(kuangeParsed.value.minEntryBps, 5.5);
     assert.equal(kuangeParsed.value.l2UpperBps, null);
     assert.equal(kuangeParsed.value.l2LowerBps, null);
@@ -312,7 +313,7 @@ test('adaptive arb L089 dirty draft guard and candidate helpers', () => {
   );
   assert.equal(drifted.aligned, false);
   assert.ok(drifted.diffs.some(d => d.label === '开仓方式' && d.target === '并发 IOC'));
-  assert.ok(drifted.diffs.some(d => d.label === 'IOC 滑点区间' && d.target === '10–25 bps'));
+  assert.ok(drifted.diffs.some(d => d.label === 'IOC 滑点区间' && d.target === '4–10 bps'));
   assert.ok(drifted.diffs.some(d => d.label === '实盘单笔上限' && d.target === '$300'));
   assert.ok(drifted.diffs.some(d => d.label === '实盘同时上限' && d.target === '8 笔'));
   assert.ok(drifted.diffs.some(d => d.label === '实盘保护滑点' && d.target === '50 bps'));
@@ -360,4 +361,20 @@ test('adaptive arb L089 dirty draft guard and candidate helpers', () => {
     { perTradeUsd: 500, maxOpen: 1, slippageBps: 60 },
   );
   assert.equal(l2BandConflicts.maxClipsPerPair, undefined, 'l2_band 下不因 maxClipsPerPair > liveMaxOpen 报冲突');
+
+  // l2ShortVolMult 边界校验与回滚兼容性
+  assert.equal(arbFieldErrors({ ...kuangeForm, l2ShortVolMult: '0' }).l2ShortVolMult, undefined);
+  assert.equal(arbFieldErrors({ ...kuangeForm, l2ShortVolMult: '20' }).l2ShortVolMult, undefined);
+  assert.ok(arbFieldErrors({ ...kuangeForm, l2ShortVolMult: '25' }).l2ShortVolMult);
+  assert.ok(arbFieldErrors({ ...kuangeForm, l2ShortVolMult: '-1' }).l2ShortVolMult);
+  const persistedDefault = persistableArbConfig(readArbConfig({ ...DEFAULT_ARB_CONFIG, profile: 'l2_band', l2ShortVolMult: 3 }));
+  assert.equal('l2ShortVolMult' in persistedDefault, false, '默认值 3 在序列化时省略以兼容 v0.254.1 回滚');
+  const persistedCustom = persistableArbConfig(readArbConfig({ ...DEFAULT_ARB_CONFIG, profile: 'l2_band', l2ShortVolMult: 5 }));
+  assert.equal(persistedCustom.l2ShortVolMult, 5);
+  const alignedWithDrift = inspectKuangeAlignment(
+    { ...alignedCfg, l2ShortVolMult: 6 },
+    { livePerTradeUsd: 1000, liveMaxOpen: 8, liveSlippageBps: 50, liveOpenLegASlippageBps: 2, liveExec: { ...KUANGE_LIVE_EXEC_PRESET } },
+    'conservative',
+  );
+  assert.ok(alignedWithDrift.diffs.some(d => d.label === '5 秒波幅倍数' && d.target === '3×'));
 });

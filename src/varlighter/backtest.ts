@@ -256,7 +256,9 @@ export function runBacktest(symbol: string, kind: AssetKind, samples: Iterable<S
                 if (l2Band) {
                   const minClipFloor = adaptive.l2MinOrderUsd ?? 10;
                   const usedNotional = openClips.reduce((sum, item) => sum + item.pos.notionalUsd, 0);
-                  const canCrossZeroFlip = confirmed.deviation >= oppOpenEntry - 1e-9 && effectiveL2.directions.includes(oppDir);
+                  const canCrossZeroFlip = !cachedAdaptive.breakdown?.l2FlipBlocked
+                    && confirmed.deviation >= oppOpenEntry - 1e-9
+                    && effectiveL2.directions.includes(oppDir);
                   let remBudgetUsd = canCrossZeroFlip
                     ? usedNotional + Math.min(cachedAdaptive.clipUsd, adaptive.maxPairNotionalUsd)
                     : usedNotional;

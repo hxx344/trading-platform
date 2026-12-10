@@ -208,7 +208,7 @@ function ArbFormulaBar({
       <div className="vl-arb-formula-head">
         <span className="vl-arb-formula-title">
           <Waves size={14} aria-hidden="true" />
-          参数合成能量拆解（基准 = max(成本底线, {bd?.profile === 'l2_band' ? 'L2 P90/σ 穿档' : bd?.profile === 'thin_edge' ? 'P90/σ 薄边际统计' : 'P90/95 统计'} + 遥测惩罚) ± 资金费倾斜）
+          参数合成能量拆解（基准 = max(成本底线, {bd?.profile === 'l2_band' ? 'L2 P90/σ 穿档' : bd?.profile === 'thin_edge' ? 'P90/σ 薄边际统计' : 'P90/95 统计'}) + 遥测惩罚 ± 资金费倾斜）
         </span>
         {bd ? (
           <span className="vl-arb-formula-badge">

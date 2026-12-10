@@ -4214,3 +4214,35 @@ test('第 78 节：looping 模式冷候选非阻塞返回 null、后台串行预
   assert.equal(rolledBackActive.at, clock, '时钟回拨时活跃配对立即重算，不复用未来时间戳快照');
   assert.equal(rolledBackView.candidates.find(c => c.key === pairKeys[2])!.adaptive, null, '时钟回拨时冷候选不展示未来时间戳旧快照');
 });
+
+test('standard 档位下 telemetryAdjBps 同样叠在 entryFloor 之上而不被 minEntryBps 吞没', () => {
+  const calmStats = {
+    regime: 'rth' as const, samples: 200, median: 0, mean: 0, sigma: 2.0, std: 2.2,
+    p05: -3, p25: -1, p75: 1, p95: 3, costMedian: 2.0, halfLifeMin: 20, crossingsPerDay: 8,
+    opportunityShare: 0.2, deviation75: 1.5, deviation90: 2.5, deviation95: 3.2,
+  };
+  const baseInput = {
+    config: { ...DEFAULT_ARB_CONFIG, minEntryBps: 10, maxEntryBps: 80 },
+    pair: makePair(spec('xyz', 'NVDA'), spec('entropy', 'NVDA')),
+    regime: 'rth' as const,
+    stats: calmStats,
+    allStats: calmStats,
+    minSamples: 60,
+    fees: { aFeeBps: 0.2, bFeeBps: 0.2 },
+    globalCosts: { slippageBps: 1, minNetBps: 2 },
+    liveLimitsSlippageBps: 50,
+    livePerTradeUsd: 500,
+    funding: { aHourly: 0, bHourly: 0 },
+    latestSample: null,
+    previous: null,
+    now: T0,
+  };
+  const cleanSnap = computeAdaptiveParams({ ...baseInput, telemetry: EMPTY_ARB_TELEMETRY });
+  const penalizedSnap = computeAdaptiveParams({
+    ...baseInput,
+    telemetry: { ...EMPTY_ARB_TELEMETRY, filledCount: 5, singleLegCount: 2, singleLegRate: 0.4, trades: 6, ewmaNetBps: -3.0 },
+  });
+  assert.equal(cleanSnap.entryBpsRich, 10);
+  assert.equal(penalizedSnap.breakdown?.telemetryAdjBps, 5);
+  assert.equal(penalizedSnap.entryBpsRich, 15, 'minEntryBps=10 应保留 +5 bps 遥测抬轨而不是被吞没回 10');
+});

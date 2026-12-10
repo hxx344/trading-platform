@@ -163,13 +163,16 @@ export function resolveArbHudState(
           ...(pt.halfLifeMin !== undefined ? { halfLifeMin: pt.halfLifeMin } : {}),
           ...(pt.fastReversion !== undefined ? { fastReversion: pt.fastReversion } : {}),
           ...(pt.singleLegPenaltyBps !== undefined ? { singleLegPenaltyBps: pt.singleLegPenaltyBps } : {}),
+          ...(pt.slipPenaltyBps !== undefined ? { slipPenaltyBps: pt.slipPenaltyBps } : {}),
           ...(pt.fillRatePct !== undefined ? { fillRatePct: pt.fillRatePct } : {}),
           ...(pt.profile !== undefined ? { profile: pt.profile } : {}),
           ...(pt.inventoryMode !== undefined ? { inventoryMode: pt.inventoryMode } : {}),
+          ...(pt.openMode !== undefined ? { openMode: pt.openMode } : {}),
           ...(pt.l2HedgeMode !== undefined ? { l2HedgeMode: pt.l2HedgeMode } : {}),
           ...(pt.l2BandRichBps !== undefined ? { l2BandRichBps: pt.l2BandRichBps } : {}),
           ...(pt.l2BandCheapBps !== undefined ? { l2BandCheapBps: pt.l2BandCheapBps } : {}),
           ...(pt.l2ManualBand !== undefined ? { l2ManualBand: pt.l2ManualBand } : {}),
+          ...(pt.l2FlipBlocked !== undefined ? { l2FlipBlocked: pt.l2FlipBlocked } : {}),
         }
       : null;
     const reasons = breakdown
@@ -195,6 +198,7 @@ export function resolveArbHudState(
           fundingTiltCheapBps: breakdown.fundingTiltCheapBps,
           telemetryAdjBps: breakdown.telemetryAdjBps,
           singleLegPenaltyBps: breakdown.singleLegPenaltyBps,
+          slipPenaltyBps: breakdown.slipPenaltyBps,
           impact1kBps: breakdown.impact1kBps,
           clipUsd: valid ? pt.clipUsd : null,
           fillRatePct: breakdown.fillRatePct,
@@ -202,10 +206,12 @@ export function resolveArbHudState(
           smoothed: Boolean(pt.smoothed),
           profile: breakdown.profile,
           inventoryMode: breakdown.inventoryMode,
+          openMode: breakdown.openMode,
           l2HedgeMode: breakdown.l2HedgeMode,
           l2BandRichBps: breakdown.l2BandRichBps,
           l2BandCheapBps: breakdown.l2BandCheapBps,
           l2ManualBand: breakdown.l2ManualBand,
+          l2FlipBlocked: breakdown.l2FlipBlocked,
         })
       : [];
     return {
@@ -418,8 +424,9 @@ export function arbFormulaSegments(
     ? Math.max(0, round1(breakdown.minNetBps))
     : Math.max(0, round1(breakdown.costFloorBps - (halfBookBps + feeRtBps + slip4xBps)));
   const floorSum = Math.max(1e-6, halfBookBps + feeRtBps + slip4xBps + minNetBps);
-  const statWithTel = Math.max(0, breakdown.statTargetBps + breakdown.telemetryAdjBps);
-  const refMax = Math.max(1e-6, breakdown.costFloorBps, statWithTel);
+  const baseTarget = Math.max(breakdown.costFloorBps, breakdown.statTargetBps);
+  const effectiveTargetBps = round1(baseTarget + Math.max(0, breakdown.telemetryAdjBps));
+  const refMax = Math.max(1e-6, effectiveTargetBps);
   const tiltCap = Math.max(0.5, maxFundingTiltBps, Math.abs(breakdown.fundingTiltRichBps), Math.abs(breakdown.fundingTiltCheapBps));
   const clampUnit = (v: number) => Math.min(1, Math.max(-1, v));
 
@@ -431,8 +438,8 @@ export function arbFormulaSegments(
     costFloorBps: breakdown.costFloorBps,
     statTargetBps: breakdown.statTargetBps,
     telemetryAdjBps: breakdown.telemetryAdjBps,
-    effectiveTargetBps: round1(Math.max(breakdown.costFloorBps, statWithTel)),
-    dominantSource: breakdown.costFloorBps >= statWithTel ? 'cost' : 'stat',
+    effectiveTargetBps,
+    dominantSource: breakdown.costFloorBps >= breakdown.statTargetBps ? 'cost' : 'stat',
     floorShares: {
       halfBook: halfBookBps / floorSum,
       feeRt: feeRtBps / floorSum,

@@ -79,13 +79,16 @@ export interface ArbHistoryPoint {
   halfLifeMin?: number;
   fastReversion?: boolean;
   singleLegPenaltyBps?: number;
+  slipPenaltyBps?: number;
   fillRatePct?: number;
   profile?: ArbProfile;
   inventoryMode?: ArbInventoryMode;
+  openMode?: ArbOpenMode;
   l2HedgeMode?: ArbL2HedgeMode;
   l2BandRichBps?: number;
   l2BandCheapBps?: number;
   l2ManualBand?: boolean;
+  l2FlipBlocked?: boolean;
   // 同刻可观测价差偏离对照
   medianBps: number | null;
   richDeviation: number | null;
@@ -283,13 +286,16 @@ export function adaptivePointFromSnapshot(input: {
     ...(bd?.halfLifeMin !== undefined && bd.halfLifeMin !== null ? { halfLifeMin: bd.halfLifeMin } : {}),
     ...(bd?.fastReversion !== undefined ? { fastReversion: bd.fastReversion } : {}),
     ...(bd?.singleLegPenaltyBps !== undefined ? { singleLegPenaltyBps: bd.singleLegPenaltyBps } : {}),
+    ...(bd?.slipPenaltyBps !== undefined ? { slipPenaltyBps: bd.slipPenaltyBps } : {}),
     ...(bd?.fillRatePct !== undefined ? { fillRatePct: bd.fillRatePct } : {}),
     ...(bd?.profile !== undefined ? { profile: bd.profile } : {}),
     ...(bd?.inventoryMode !== undefined ? { inventoryMode: bd.inventoryMode } : {}),
+    ...(bd?.openMode !== undefined ? { openMode: bd.openMode } : {}),
     ...(bd?.l2HedgeMode !== undefined ? { l2HedgeMode: bd.l2HedgeMode } : {}),
     ...(bd?.l2BandRichBps !== undefined ? { l2BandRichBps: bd.l2BandRichBps } : {}),
     ...(bd?.l2BandCheapBps !== undefined ? { l2BandCheapBps: bd.l2BandCheapBps } : {}),
     ...(bd?.l2ManualBand !== undefined ? { l2ManualBand: bd.l2ManualBand } : {}),
+    ...(bd?.l2FlipBlocked !== undefined ? { l2FlipBlocked: bd.l2FlipBlocked } : {}),
     medianBps: input.medianBps ?? null,
     richDeviation: input.richDeviation ?? null,
     cheapDeviation: input.cheapDeviation ?? null,

@@ -33,7 +33,8 @@ export type ArbNumberKey =
   | 'l2InvFloorFrac'
   | 'l2InvScaleBps'
   | 'l2UpperBps'
-  | 'l2LowerBps';
+  | 'l2LowerBps'
+  | 'l2ShortVolMult';
 
 export interface ArbNumberField extends NumericFieldSpec<ArbNumberKey> {
   unit: string;
@@ -64,6 +65,7 @@ export const ARB_NUMBER_FIELDS: readonly ArbNumberField[] = [
   { key: 'l2InvScaleBps', label: 'L2 满仓惩罚加价', min: 0, max: 30, unit: '基点', hint: '同向满仓时附加的最大阈值加价，减仓或跨零时恒为 0（默认 10）' },
   { key: 'l2UpperBps', label: '上轨偏离（卖A买B）', min: 0.5, max: 50, optional: true, unit: '基点', hint: '留空自动统计；填写固定扣费后净上轨（宽哥参考 3.5–5）' },
   { key: 'l2LowerBps', label: '下轨偏离（买A卖B）', min: 0.5, max: 50, optional: true, unit: '基点', hint: '留空自动统计；填写固定扣费后净下轨（宽哥参考 3.5–5）' },
+  { key: 'l2ShortVolMult', label: '5 秒波幅熔断倍数', min: 0, max: 20, unit: '倍', hint: '5 秒单腿波幅 >= max(12, 倍数 × 最小减仓轨) bps 时暂缓新开/降级翻仓（0 关闭，默认 3）' },
 ];
 
 export const ARB_OPEN_MODE_OPTIONS: readonly { value: ArbOpenMode; label: string }[] = [
@@ -89,7 +91,7 @@ export const ARB_L2_HEDGE_MODE_OPTIONS: readonly { value: ArbL2HedgeMode; label:
 
 export const ARB_PRIMARY_BASE_KEYS: readonly ArbNumberKey[] = ['clipUsd', 'maxPairNotionalUsd'];
 export const ARB_PRIMARY_BAND_KEYS: readonly ArbNumberKey[] = ['l2UpperBps', 'l2LowerBps'];
-export const ARB_L2_TUNING_KEYS: readonly ArbNumberKey[] = ['l2TakeFraction', 'l2MinOrderUsd', 'l2InvFloorFrac', 'l2InvScaleBps'];
+export const ARB_L2_TUNING_KEYS: readonly ArbNumberKey[] = ['l2TakeFraction', 'l2MinOrderUsd', 'l2InvFloorFrac', 'l2InvScaleBps', 'l2ShortVolMult'];
 export const ARB_EXEC_KEYS: readonly ArbNumberKey[] = ['maxClipsPerPair', 'clipCooldownSec', 'minIocSlippageBps', 'maxIocSlippageBps'];
 export const ARB_IOC_ONLY_KEYS: readonly ArbNumberKey[] = ['minIocSlippageBps', 'maxIocSlippageBps'];
 export const ARB_GUARDIAN_KEYS: readonly ArbNumberKey[] = ['guardianTriggerPct', 'guardianRecoverPct', 'guardianIntervalSec'];
@@ -248,7 +250,7 @@ export const KUANGE_LIVE_LIMIT_FLOOR = {
   slippageBps: 50,
 } as const;
 
-export const KUANGE_IO_XYZ_PRESET_NOTE = '1:1 对齐宽哥实盘：双腿并发保护 IOC（同钱包 placeBatch，滑点 10–25 bps）、L2 穿档滚动、确认/静默 0 ms；不动总开关、配对、日亏上限与杠杆';
+export const KUANGE_IO_XYZ_PRESET_NOTE = '1:1 对齐宽哥实盘：双腿并发保护 IOC（同钱包 placeBatch，滑点 4–10 bps）、L2 穿档滚动、5 秒短窗波幅门禁、确认/静默 0 ms；不动总开关、配对、日亏上限与杠杆';
 
 export interface KuangeLiveLimitsTarget {
   perTradeUsd: number;
@@ -321,14 +323,15 @@ export function applyKuangeIoXyzPreset(form: ArbConfigForm, tier: KuangeScaleTie
     openMode: 'parallel_ioc',
     l2HedgeMode: 'wide_ioc',
     l2PreSendGuard: true,
+    l2ShortVolMult: '3',
     requireGrowthMode: true,
     clipUsd: String(spec.clipUsd),
     maxPairNotionalUsd: String(spec.maxPairNotionalUsd),
     maxClipsPerPair: '8',
     clipCooldownSec: '1',
     clipStepBps: '0',
-    minIocSlippageBps: '10',
-    maxIocSlippageBps: '25',
+    minIocSlippageBps: '4',
+    maxIocSlippageBps: '10',
     minEntryBps: String(KUANGE_ARB_BAND_BOUNDS.minEntryBps),
     maxEntryBps: String(KUANGE_ARB_BAND_BOUNDS.maxEntryBps),
     minExitBps: String(KUANGE_ARB_BAND_BOUNDS.minExitBps),
@@ -373,17 +376,21 @@ export function inspectKuangeAlignment(
   if (config.maxClipsPerPair !== 8) diffs.push({ scope: 'arb', label: '最大切片数', current: `${config.maxClipsPerPair} 笔`, target: '8 笔' });
   if (config.clipCooldownSec !== 1) diffs.push({ scope: 'arb', label: '下单冷却', current: `${config.clipCooldownSec} s`, target: '1 s' });
   if (config.clipStepBps !== 0) diffs.push({ scope: 'arb', label: '阶梯递进', current: `${config.clipStepBps} bps`, target: '0 bps' });
-  if (config.minIocSlippageBps !== 10 || config.maxIocSlippageBps !== 25) {
-    diffs.push({ scope: 'arb', label: 'IOC 滑点区间', current: `${config.minIocSlippageBps}–${config.maxIocSlippageBps} bps`, target: '10–25 bps' });
+  if (config.minIocSlippageBps !== 4 || config.maxIocSlippageBps !== 10) {
+    diffs.push({ scope: 'arb', label: 'IOC 滑点区间', current: `${config.minIocSlippageBps}–${config.maxIocSlippageBps} bps`, target: '4–10 bps' });
   }
   const takeFrac = config.l2TakeFraction ?? DEFAULT_ARB_CONFIG.l2TakeFraction!;
   const minOrd = config.l2MinOrderUsd ?? DEFAULT_ARB_CONFIG.l2MinOrderUsd!;
   const invFloor = config.l2InvFloorFrac ?? DEFAULT_ARB_CONFIG.l2InvFloorFrac!;
   const invScale = config.l2InvScaleBps ?? DEFAULT_ARB_CONFIG.l2InvScaleBps!;
+  const shortVolMult = config.l2ShortVolMult ?? DEFAULT_ARB_CONFIG.l2ShortVolMult!;
   const upper = config.l2UpperBps ?? null;
   const lower = config.l2LowerBps ?? null;
   if (takeFrac !== 0.5) diffs.push({ scope: 'arb', label: 'L2 吃单比例', current: String(takeFrac), target: '0.5' });
   if (minOrd !== 10) diffs.push({ scope: 'arb', label: 'L2 最小下单', current: `$${minOrd}`, target: '$10' });
+  if (Math.abs(invFloor - 0.25) > 1e-6) diffs.push({ scope: 'arb', label: 'L2 库存加价起点', current: String(invFloor), target: '0.25' });
+  if (Math.abs(invScale - 10) > 1e-6) diffs.push({ scope: 'arb', label: 'L2 满仓加价', current: `${invScale} bps`, target: '10 bps' });
+  if (Math.abs(shortVolMult - 3) > 1e-6) diffs.push({ scope: 'arb', label: '5 秒波幅倍数', current: `${shortVolMult}×`, target: '3×' });
   if (invFloor !== 0.25) diffs.push({ scope: 'arb', label: '库存加价起点', current: String(invFloor), target: '0.25' });
   if (invScale !== 10) diffs.push({ scope: 'arb', label: '满仓惩罚加价', current: `${invScale} bps`, target: '10 bps' });
   if (upper !== null || lower !== null) diffs.push({ scope: 'arb', label: '上下轨偏离', current: fmtBandPair(upper, lower), target: '自动统计' });

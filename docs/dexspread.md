@@ -3377,3 +3377,49 @@ v0.237.0 精简页面时去掉了第 14 节的「账户资产」页签（后端�
 - 后端与前端定向测试：`node --test --test-reporter=dot test/dex-arb-adaptive.test.ts test/dex-l2-arb.test.ts test/dex-margin-guardian.test.ts test/dex-spread-hotpath.test.ts test/varlighter.test.ts web/test/varlighter-arb-form.test.mjs web/test/varlighter-arb-viz.test.mjs web/test/varlighter-form.test.mjs` 全部通过。
 - 浏览器双视口验收：`node --test --test-reporter=spec web/browser/varlighter-arb-loading.test.mjs`（1280×800 与 390×844）通过，验证 `#/varlighter/arb` 在 `/state` 挂起时独立加载、滞后 `/state` 下优先使用 `ArbView.settingsRevision` 切模式、冷候选展示预热态、口径翻转不残留旧示波器快照、0 CSP 违规、0 API 报错、0 横向溢出。
 - 独立审查记录：[docs/reviews/2026-12-10-dex-arb-lag-fix.md](reviews/2026-12-10-dex-arb-lag-fix.md)（首轮发现 2 条 P1 / 2 条 P2 / 1 条 P3，二轮增量复审全部归零通过）。
+
+## 79. `xyz ↔ entropy`（`l2_band`）美股开盘高波与高飞行延迟暴亏根治（R3，回滚版本 `v0.254.1`）
+
+### 79.1 线上实盘复盘与三大根因
+
+基于 `v0.254.1`（同钱包统一账户 `unifiedAccount` + `placeBatch`，发单 HTTP 确认往返 `httpMs = 730–1048 ms`）真实账单排查：同日同账户下品种表现极度分化——`xyz:NVDA|entropy:NVDA` 23 笔 0 单腿净赚 `+$0.54`（`ewmaSlippageBps = 2.88 bps`，盘口厚），`xyz:DRAM|entropy:DRAM` 净赚 `+$0.26`；而 `xyz:SNDK|entropy:SNDK` 24 笔亏 23 笔共 `-$5.17`（仅 22:30 美股开盘后 33 分钟内亏 `-$3.89`），已算得 `ewmaNetBps = -11.32 bps`、`ewmaSlippageBps = 5.96 bps/腿`、`telemetryAdjBps = +3.0 bps`。代码定位到三处缺陷与漏洞：
+
+1. **遥测惩罚被 `entryFloor` 吞没且 `l2_band` 忽略超额飞行滑点（[src/varlighter/arb-adaptive.ts](../src/varlighter/arb-adaptive.ts)）**：
+   - `baseThreshold = Math.max(entryFloor, statTarget + telemetryAdj)` 在 `statTarget = 2.3 < entryFloor = 5.5` 时将 `+3.0 bps` 惩罚 100% 吞掉，导致连亏 23 笔后 `l2Band` 仍锁死在 `3.8 bps`；
+   - `effSlip` 被截断在 `safeGlobalSlip + 0.75`，且 `l2_band` 成本底线 `costFloor = feeOneWay + minNetBps` 完全不计实盘超额飞行滑点，`netPenalty` 上限仅 `3.0 bps`。
+2. **`l2_band + parallel_ioc` 保护滑点过宽并在低成交率下追价放水**：
+   - 原公式在 `parallel_ioc` 下给出 `14.6–25 bps/腿` 保护滑点，且 `fillRate < 85% / < 60%` 时再加 `+5 / +10 bps`；在 800ms 飞行期内把跳价盘强行吃成开仓即倒挂（如 22:40:57 SNDK `-8.1 bps` 信号成交在 `+5.5 bps`，12 秒后减仓再滑 `13.5 bps`）；宽哥预设滑点区间也为偏宽的 `10–25 bps`。
+3. **亏损期 `cross_zero_flip` 跨零乒乓反手磨损 + 缺少短窗高波门禁（[src/varlighter/engine.ts](../src/varlighter/engine.ts)、[src/varlighter/live.ts](../src/varlighter/live.ts)）**：
+   - 22:46–22:51 五分钟内 SNDK 连触发 3 次 `$600–$905` 的 `cross_zero_flip` 跨零翻仓来回挨打；全局 `volatilityPauseBps = 100 bps` 对 `3.8 bps` 穿档策略形同虚设。
+
+### 79.2 行为变化与影响面
+
+- **遥测叠加与防御性抬轨（[arb-adaptive.ts](../src/varlighter/arb-adaptive.ts)、[arb-history.ts](../src/varlighter/arb-history.ts)）**：
+  - `unpenBaseThreshold = Math.max(entryFloor, statTarget)`，`baseThreshold = unpenBaseThreshold + telemetryAdj`；正值惩罚叠在保底门槛之上，不再被 `minEntryBps` 吞没。
+  - `l2_band` 下取消 `effSlip` `+0.75` 上限，新增实盘超额飞行滑点惩罚 `slipPenalty = min(12.0, 2.0 * max(0, ewmaSlip - 2.8))`，并将 `l2_band` `netPenalty` 上限从 `3.0` 提至 `8.0 bps`（`telemetryAdj` 总上限 `22.0 bps`；`standard`/`thin_edge` 保持 `3.0` 与 `MAX_TELEMETRY_SLIP_ADD_BPS = 0.75` 不变）。在 `NVDA` 上 `l2Band` 维持 `~4.0 bps` 灵敏度，而在 `SNDK`（`ewmaNet=-11.32`、`ewmaSlip=5.96`）下开仓/翻仓净轨自动跃升至 `18.1 bps`，纯减仓轨 `l2UnwindBand*` 仍锚定未惩罚基线 `3.8 bps`（保持 `0.5 <= l2UnwindBand <= l2Band` 与平滑爬坡即时抬升防御）。
+  - 前端公式条（[varlighter-arb-viz.ts](../web/src/varlighter/varlighter-arb-viz.ts)、[ArbAdaptivePanel.tsx](../web/src/varlighter/ArbAdaptivePanel.tsx)）与明细面板（[VarLighterArb.tsx](../web/src/varlighter/VarLighterArb.tsx)）对齐新公式口径并展示 `slipPenaltyBps` 与 `l2FlipBlocked`。
+- **`l2_band + parallel_ioc` 保护滑点收敛与预设迁移（[arb-adaptive.ts](../src/varlighter/arb-adaptive.ts)、[varlighter-arb-form.ts](../web/src/varlighter/varlighter-arb-form.ts)、[live.ts](../src/varlighter/live.ts)、[engine.ts](../src/varlighter/engine.ts)、[dev-varlighter.ts](../scripts/dev-varlighter.ts)）**：
+  - `l2_band + parallel_ioc` 保护滑点收敛为 `min(2.5 + 0.5*min(sigma, 6) + 0.6*min(effSlip, 5) + (singleLegRate > 0.05 ? 2 : 0), max(6, min(rawEntryRich, rawEntryCheap) + 2))`，移除 `fillRate < 0.85 / < 0.6` 的 `+5 / +10` 追价逻辑；宽哥预设收敛为 `4–10 bps`；`rolling_unwind` 缺失 `l2IocSlippageBps` 的 `parallel_ioc` 兜底滑点从 `25` 降至 `8`；启动一次性幂等迁移 `L2_PARALLEL_IOC_SLIP_MIGRATED_KEY = 'l2_parallel_ioc_slip_01'` 仅当精确匹配 `(l2_band, parallel_ioc, 10, 25)` 时收敛为 `(4, 10)`，自定义参数不动。
+- **惩罚态禁用 `cross_zero_flip` 与 5 秒短窗波幅门禁（[engine.ts](../src/varlighter/engine.ts)、[live.ts](../src/varlighter/live.ts)、[backtest.ts](../src/varlighter/backtest.ts)）**：
+  - 当 `l2FlipBlocked = l2Band && (netPenalty > 0 || singleLegPenalty > 0 || slipPenalty >= 2.0)` 为真时（包括手动固定上下轨 `l2UpperBps/l2LowerBps` 场景），实盘 `evaluateSampleSteps` / `gateOf`、`strategyProblem` 排队降级（经 `tryDowngradeFlipInAdvance` 转 `reduceOnly` `cross_unwind`）及 `runBacktest` 一律禁止 `cross_zero_flip`，只执行纯减仓。
+  - 新增 `ArbConfig.l2ShortVolMult`（默认 `3`，范围 `[0, 20]`，`0` 关闭），实盘对新开仓与跨零翻仓施加 `SHORT_VOLATILITY_WINDOW_MS = 5_000` 单腿中间价波幅阈值 `max(12, mult × 最小 L2 减仓轨)` bps（至少 2 个有效未过期样本，时钟回拨与超龄样本自动丢弃，不锁 300s 冷却且翻仓触发时自动降级 `cross_unwind` `reduceOnly: true`）。`rolling_unwind`、`revert`、`stop`、`timeout`、`manual`、`MarginGuardian`、强平及第二腿对冲严格按 `L084` 完全豁免。
+
+### 79.3 失败边界与回滚方案
+
+- **失败与并发安全**：
+  - 启动滑点迁移与 `commitArbConfig` 均在 `store.writeLiveTransaction` 单事务中提交；仅当 `l2_band + parallel_ioc + 10/25` 精确匹配时才迁为 `4/10`，且由 `L2_PARALLEL_IOC_SLIP_MIGRATED_KEY` 保证幂等不重复覆盖用户后续修改。
+  - 5 秒短窗波幅历史通过 `observeLeg` 每次清理 `p.at < time - 60_000` 及未来时间戳并按 `openQuoteMaxAgeMs` 校验，配置变更经 `liveTrader.syncBrakes()` 即时裁剪冗余缓存；冷启动仅 1 个报价点时不误拦截，高波窗口滑过 5 秒后自动恢复；所有减仓/紧急路径绕过 `marketBrakeProblem` 绝不锁仓（`L084`）。
+- **回滚方案（回滚版本 `v0.254.1`）**：
+  - 零 SQLite DDL 变更；`persistableArbConfig` 在非 `l2_band` 剥离所有 L2 键并在 `l2_band` 下默认 `l2ShortVolMult === 3` 时省略该键，迁后 `minIocSlippageBps = 4 / maxIocSlippageBps = 10` 完全落在 `v0.254.1` `ARB_CONFIG_RANGES` 合法范围内。直接执行 `sudo bash install.sh --version v0.254.1` 即可无损回滚（仅自定义了非 `3` 的 `l2ShortVolMult` 时回退前在页面置回 `3` 即可）。
+
+### 79.4 本次不做与待改文件清单
+
+- **本次不做**：不降低 Hyperliquid HTTP 发单网络往返（物理网络延时由机房链路决定），不修改 `standard`/`thin_edge` 的 `4× 滑点` 成本底线与 `fillRate` 逻辑，不改动数据库表结构，不触碰生产服务器。
+- **待改文件清单**：`src/varlighter/arb-adaptive.ts`、`src/varlighter/arb-history.ts`、`src/varlighter/backtest.ts`、`src/varlighter/live.ts`、`src/varlighter/engine.ts`、`web/src/varlighter/varlighter-arb-form.ts`、`web/src/varlighter/varlighter-arb-viz.ts`、`web/src/varlighter/ArbAdaptivePanel.tsx`、`web/src/varlighter/VarLighterArb.tsx`、`scripts/dev-varlighter.ts`、`test/dex-arb-adaptive.test.ts`、`test/dex-l2-arb.test.ts`、`test/dex-l2-net-flip.test.ts`、`web/test/varlighter-arb-form.test.mjs`、`web/test/varlighter-arb-viz.test.mjs`、`web/browser/varlighter-arb-loading.test.mjs`、`docs/dexspread.md`、`docs/live-results.md`。
+
+### 79.5 验证
+
+- 类型检查与构建：`pnpm check`、`pnpm build:web` 通过。
+- 后端与前端定向测试：`node --test --test-reporter=dot test/dex-arb-adaptive.test.ts test/dex-l2-arb.test.ts`、`node --test --test-reporter=dot test/dex-l2-net-flip.test.ts test/dex-live.test.ts`、`node --test --test-reporter=dot web/test/varlighter-arb-form.test.mjs web/test/varlighter-arb-viz.test.mjs` 全部通过。
+- 双视口无头浏览器验收：`node --test --test-reporter=dot web/browser/varlighter-arb-loading.test.mjs`（`1280×800` 与 `390×844`）通过，验证 `4–10 bps` 预设与 `5 秒波幅熔断倍数 = 3` 控件、`基准 = max(...) + 遥测惩罚` 公式条、`含超额滑点 +6.4` 与 `惩罚期禁用（仅纯减仓）` 拆解正常渲染，0 控制台 error、0 CSP 违规、0 失败 `/api/varlighter/*` 请求、0 横向溢出、0 内联 `style=`。
+- 独立审查记录：（待 R3 首轮审查与复审完成后补入）

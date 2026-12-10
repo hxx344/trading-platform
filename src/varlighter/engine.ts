@@ -181,6 +181,8 @@ const DEFAULT_SETTINGS: Settings = { revision: 0, global: DEFAULT_GLOBAL, symbol
 export { COOLDOWN_KEY, SETTINGS_KEY };
 /** v0.107.0 把保存为 null 的默认 Entropy 手续费一次性升级为 0.2 基点（不覆盖已有自定义值或用户之后主动清空的选择）。 */
 export const ENTROPY_FEE_DEFAULT_MIGRATED_KEY = 'entropy_fee_default_02';
+/** 把 l2_band + parallel_ioc 未自定义的旧预设滑点 10–25 bps 一次性收敛为 4–10 bps。 */
+export const L2_PARALLEL_IOC_SLIP_MIGRATED_KEY = 'l2_parallel_ioc_slip_01';
 
 export interface EngineOptions { store: VarLighterStore; /** 领先测速独立数据库路径（默认与 store 同目录 lead.sqlite）。 */ leadStoreFile?: string; /** 逐笔一档录制库路径（docs/dexspread.md 第 30 节）：不给时正式运行写在 store 同目录的 ticks.sqlite，测试（注入了连接、时钟或内存库）不录；给了路径而不满足正式运行条件时在进程内同步写。 */ tickStoreFile?: string; /** 进程内同步写时也录 Binance 合约参考腿（第 36 节，用注入的连接与请求；正式运行由工作线程录，不看这一项）。 */ tickBinance?: boolean; /** 进程内同步写时也录 Arcus 合约参考腿（第 48 节，用注入的连接与请求；正式运行由工作线程录，不看这一项）。 */ tickArcus?: boolean; fetchImpl?: FetchLike; connect?: Connect; now?: () => number; /** 单调时钟（领先测速用；默认随 custom now 或 performance.now()）。 */ monoNow?: () => number; log?: (line: string) => void; /** Var token 询价；不给就只用公开报价。 */ quoter?: VarQuoter; /** 实盘场所账户（docs/dexspread.md 第 12 节）；不给就是没有配置。 */ accounts?: DexAccountsSource;
   /** 指定录制写入端以便在替身行情下验证工作线程的真实交付与关闭。 */ tickSink?: typeof directTickSink;
@@ -485,6 +487,28 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       applied = true;
     }
     store.setState(ENTROPY_FEE_DEFAULT_MIGRATED_KEY, { at: tMigrate, applied }, tMigrate);
+  }
+  if (!store.state(L2_PARALLEL_IOC_SLIP_MIGRATED_KEY)) {
+    const tMigrate = now();
+    const savedArb = store.state<ArbConfig>(ARB_CONFIG_KEY);
+    let applied = false;
+    if (
+      savedArb !== null
+      && arbConfig.profile === 'l2_band'
+      && arbConfig.openMode === 'parallel_ioc'
+      && arbConfig.minIocSlippageBps === 10
+      && arbConfig.maxIocSlippageBps === 25
+    ) {
+      arbConfig = { ...arbConfig, minIocSlippageBps: 4, maxIocSlippageBps: 10 };
+      store.writeLiveTransaction(() => {
+        store.setState(ARB_CONFIG_KEY, persistableArbConfig(arbConfig), tMigrate);
+        store.setState(L2_PARALLEL_IOC_SLIP_MIGRATED_KEY, { at: tMigrate, applied: true }, tMigrate);
+        store.event(tMigrate, 'live', null, '自适应套利 l2_band 并发 IOC 保护滑点预设已由 10–25 bps 自动收敛为 4–10 bps');
+      });
+      applied = true;
+    } else {
+      store.setState(L2_PARALLEL_IOC_SLIP_MIGRATED_KEY, { at: tMigrate, applied }, tMigrate);
+    }
   }
   let autoKeys = new Set(settings.auto);
   /** 自动配置用的统计（各时段与全天），按配对缓存；名义金额档或类别变了就重算。 */
@@ -1133,6 +1157,10 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
         if (!fees) return '两腿手续费未知';
         if (legBusy(pair, open.map(other => other.symbol))) return '有一条腿已被别的实盘持仓占用';
         if (fees.aFeeBps !== saved.aFeeBps || fees.bFeeBps !== saved.bFeeBps) return '手续费已变化';
+        if (position.l2NetExec?.mode === 'cross_zero_flip' && (arbConfig.profile === 'l2_band' || Boolean(saved.l2Band))) {
+          const snap = arbSnapshotFor(pair, time, false, undefined, arbConfig.profile !== 'l2_band');
+          if (snap.ready && snap.breakdown?.l2FlipBlocked) return '近期遥测处于惩罚态，禁用跨零反手';
+        }
         return null;
       }
       const params = paramsOf(pair.key);
@@ -1209,6 +1237,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       return benchTarget ? (orderBencher?.liveBlock(benchTarget, symbol) ?? null) : null;
     },
     isRollingPair: symbol => (isArbPair(symbol) && ((arbConfig.inventoryMode ?? 'discrete') === 'rolling' || arbConfig.profile === 'l2_band')) || hasL2BandHeld(symbol),
+    wantsShortVolBrake: symbol => (arbConfig.l2ShortVolMult ?? 3) > 0 && ((isArbPair(symbol) && arbConfig.profile === 'l2_band') || hasL2BandHeld(symbol)),
   }) : null;
   const marginGuardian = createMarginGuardian({
     now,
@@ -2164,7 +2193,19 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       dailyLossLimitUsd: Number.MAX_SAFE_INTEGER,
     };
   }
-  const arbClipPolicyFor = (forceL2 = false): ArbClipPolicy => {
+  const l2ShortVolCapFor = (snap?: AdaptiveSnapshot | null): number | undefined => {
+    const mult = arbConfig.l2ShortVolMult ?? 3;
+    if (!(mult > 0)) return undefined;
+    const minUnwind = snap?.ready
+      ? Math.min(
+          snap.breakdown?.l2UnwindBandRichBps ?? snap.breakdown?.l2BandRichBps ?? Math.max(0.5, snap.entryBpsRich),
+          snap.breakdown?.l2UnwindBandCheapBps ?? snap.breakdown?.l2BandCheapBps ?? Math.max(0.5, snap.entryBpsCheap),
+        )
+      : Math.max(0.5, arbConfig.minEntryBps - 2);
+    if (!Number.isFinite(minUnwind) || minUnwind <= 0) return undefined;
+    return Math.max(12, Math.round(mult * minUnwind * 10) / 10);
+  };
+  const arbClipPolicyFor = (forceL2 = false, l2ShortVolCapBps?: number): ArbClipPolicy => {
     const l2 = forceL2 || arbConfig.profile === 'l2_band';
     return {
       isArb: true,
@@ -2175,6 +2216,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       profile: l2 ? 'l2_band' : (arbConfig.profile ?? 'standard'),
       l2HedgeMode: l2 ? (arbConfig.l2HedgeMode ?? 'wide_ioc') : (arbConfig.l2HedgeMode ?? 'economic'),
       ...(l2 && { l2PreSendGuard: arbConfig.l2PreSendGuard ?? true }),
+      ...(l2 && l2ShortVolCapBps !== undefined && { l2ShortVolCapBps }),
     };
   };
   let closedViewCache: {
@@ -3336,6 +3378,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
             const unwindOnlyHeadroom = isDustUnwind ? currentOldUsd * 1.05 : currentOldUsd;
             const canFlipOpen = Boolean(liveTrader)
               && l2BandActive
+              && !snap.breakdown?.l2FlipBlocked
               && tradable(pair, params)
               && params.directions.includes(oppDir)
               && openClips.length === clips.length
@@ -3411,7 +3454,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
                     expectedNetBps: Math.max(effectiveGlobal.minNetBps, rawPlan.vwapNetEdgeBps),
                     costBps: spreadCost,
                   });
-                  if (blockMsg || liveTrader.blocker(pair, revNotionalUsd, undefined, arbClipPolicyFor(), oppDir, targetIds)) {
+                  if (blockMsg || liveTrader.blocker(pair, revNotionalUsd, undefined, arbClipPolicyFor(false, l2ShortVolCapFor(snap)), oppDir, targetIds)) {
                     revAllowed = false;
                   }
                 }
@@ -3939,7 +3982,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     const signal = openPosition(`s${sample.decisionAt.toString(36)}-${(++sequence).toString(36)}`, sample, params, confirmed, baseline, costs);
     const rules = adaptive || autoKeys.has(pair.key) ? { exitBps: params.exitBps, stopBps: params.stopBps, maxHoldMinutes: params.maxHoldMinutes } : undefined;
     const signalBbo = { aBid: sample.aBid0, aAsk: sample.aAsk0, bBid: sample.bBid0, bAsk: sample.bAsk0, at: sample.t };
-    const clipPolicy = adaptive ? arbClipPolicyFor(l2Band) : undefined;
+    const clipPolicy = adaptive ? arbClipPolicyFor(l2Band, l2Band ? l2ShortVolCapFor(adaptive) : undefined) : undefined;
     const request: LiveSignal = {
       direction: signal.direction,
       notionalUsd: params.notionalUsd,
@@ -4087,7 +4130,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
           directions: clips.length > 0 ? [clips[0]!.direction] : params.directions,
         }
       : params;
-    const clipPolicy = arb ? arbClipPolicyFor() : undefined;
+    const clipPolicy = arb ? arbClipPolicyFor(false, l2Band ? l2ShortVolCapFor(snap) : undefined) : undefined;
     const context = {
       openPositions: risk.openPositions, openNotionalUsd: risk.openNotionalUsd, dailyNetUsd: risk.dailyNetUsd, cooldownUntil: cooldown[pair.key] ?? 0, eligible: eligible(pair),
       legBusy: legBusy(pair, risk.openKeys), feeUnknown: !fees, fallbackBaseline: l2Band ? false : (baseline?.fallback ?? false), autoPending: arb ? false : autoPending(pair.key),
@@ -4141,7 +4184,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
         const dustMaxUsd = Math.min(Math.max(currentOldUsd * 1.05, minOrderUsd), perTradeUsd);
         const unwindOnlyMax = isDustUnwind ? dustMaxUsd : Math.min(currentOldUsd, perTradeUsd);
         const unwindOnlyHeadroom = isDustUnwind ? currentOldUsd * 1.05 : currentOldUsd;
-        const canFlip = l2BandActive && tradable(pair, params) && params.directions.includes(oppDir) && openClips.length === clips.length && unwindClips.length === clips.length && maxRevUsd >= minOrderUsd;
+        const canFlip = l2BandActive && !snap.breakdown?.l2FlipBlocked && tradable(pair, params) && params.directions.includes(oppDir) && openClips.length === clips.length && unwindClips.length === clips.length && maxRevUsd >= minOrderUsd;
         const oppMaxOrder = canFlip ? Math.min(currentOldUsd + maxRevUsd, perTradeUsd) : unwindOnlyMax;
         const oppHeadroom = canFlip ? currentOldUsd + maxRevUsd : unwindOnlyHeadroom;
         const stepB = bDec !== null ? 10 ** -bDec : 1e-8;
@@ -5730,6 +5773,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     arbConfig = next;
     arbConfigRev++;
     clearArbCaches();
+    liveTrader?.syncBrakes?.();
     updateDepth();
     syncPrivateStreams();
     queueActiveBaselines();

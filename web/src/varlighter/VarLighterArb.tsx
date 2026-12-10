@@ -636,7 +636,7 @@ export function VarLighterArb({
               <select value={form.openMode} onChange={e => setForm(v => ({ ...v, openMode: e.target.value as ArbConfig['openMode'] }))}>
                 {ARB_OPEN_MODE_OPTIONS.map(opt => <option key={opt.value} value={opt.value}>{opt.label}</option>)}
               </select>
-              {form.openMode === 'sequential' ? <small>沿用实盘准备的第一腿滑点（{data.liveOpenLegASlippageBps ?? 2} bps）与{isL2Band && form.l2HedgeMode === 'wide_ioc' ? '第二腿宽滑点 IOC（25–50 bps）' : `第二腿限价保护（${data.liveSlippageBps} bps）`}</small> : null}
+              {form.openMode === 'sequential' ? <small>沿用实盘准备的第一腿滑点（{data.liveOpenLegASlippageBps ?? 2} bps）与{isL2Band && form.l2HedgeMode === 'wide_ioc' ? '第二腿宽滑点 IOC（25–50 bps）' : `第二腿限价保护（${data.liveSlippageBps} bps）`}</small> : <small>{isL2Band ? '同钱包 placeBatch 双腿并发保护 IOC（按轨道+滑点上界控制，不再随低成交率盲目加宽）' : null}</small>}
             </label>
             {visible.showL2HedgeMode ? (
               <label className="vl-arb-mode">
@@ -993,7 +993,10 @@ function ArbBreakdownDetail({ row }: { row: ArbCandidateView }) {
           {bd.profile === 'l2_band' && bd.l2BandRichBps !== undefined && bd.l2BandCheapBps !== undefined ? (
             <div><dt>L2 扣费净轨（{bd.l2ManualBand ? '手动' : '自适应'}）</dt><dd>+{plain(bd.l2BandRichBps)} / -{plain(bd.l2BandCheapBps)} bps</dd></div>
           ) : null}
-          <div><dt>实盘质量惩罚</dt><dd>+{plain(bd.telemetryAdjBps)} bps</dd></div>
+          <div><dt>实盘质量惩罚</dt><dd>+{plain(bd.telemetryAdjBps)} bps{bd.slipPenaltyBps ? `（含超额滑点 +${plain(bd.slipPenaltyBps)}）` : ''}</dd></div>
+          {bd.profile === 'l2_band' && bd.l2FlipBlocked ? (
+            <div><dt>跨零翻仓</dt><dd className="vl-warn">惩罚期禁用（仅纯减仓）</dd></div>
+          ) : null}
           <div><dt>1k 盘口冲击</dt><dd>{bd.impact1kBps === null ? '—' : `${plain(bd.impact1kBps)} bps`}</dd></div>
         </dl>
       ) : null}

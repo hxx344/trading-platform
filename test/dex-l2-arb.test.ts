@@ -17,7 +17,7 @@ import { runBacktest } from '../src/varlighter/backtest.ts';
 import {
   BaselineTracker, L2_BASELINE_WINDOW_HOURS, LIVE_BASELINE_GAP_MS, type RegimeStats,
 } from '../src/varlighter/stats.ts';
-import { createVarLighterEngine, SETTINGS_KEY } from '../src/varlighter/engine.ts';
+import { L2_PARALLEL_IOC_SLIP_MIGRATED_KEY, createVarLighterEngine, SETTINGS_KEY } from '../src/varlighter/engine.ts';
 import { accountHashOf as entropyAccountHashOf } from '../src/varlighter/entropy-cost.ts';
 import {
   DEPTH_MAX_GAP_MS, HL_LAG_GRACE_MS, HL_LAG_RECONNECT_COOLDOWN_MS, HL_LAG_SUSTAIN_MS,
@@ -418,6 +418,7 @@ interface L2HarnessOptions {
   userFeesSnap?: { userCrossRate: number; referralDiscount?: number; stakingDiscount?: number };
   liveOn?: boolean;
   directions?: ('a_rich' | 'a_cheap')[];
+  l2ShortVolMult?: number;
 }
 
 function setupL2EngineHarness(t: test.TestContext, opts: L2HarnessOptions = {}) {
@@ -540,6 +541,7 @@ function setupL2EngineHarness(t: test.TestContext, opts: L2HarnessOptions = {}) 
     l2UpperBps: 3,
     l2LowerBps: 3,
     l2HedgeMode: 'wide_ioc',
+    l2ShortVolMult: opts.l2ShortVolMult ?? 0,
     refreshSec: 60,
   }, clock);
 
@@ -2316,14 +2318,14 @@ test('第 77 节 R3 首轮审查回归：单切片减仓跨排队限价与延迟
         samples.push(sampleAt(start + (baseIdx + fill) * 60_000, 180.00, 180.00));
       }
     }
-    // 第 160 分钟在 +15 bps（> 惩罚后 entryBps ~10.1）开出新一笔 a_rich 持仓（同时平掉上轮残余若有）
-    samples.push(sampleAt(start + 160 * 60_000, 180.29, 180.00));
+    // 第 160 分钟在 +20 bps（> 惩罚后 entryBps ~17.8）开出新一笔 a_rich 持仓（同时平掉上轮残余若有）
+    samples.push(sampleAt(start + 160 * 60_000, 180.38, 180.00));
     samples.push(sampleAt(start + 161 * 60_000, 180.00, 180.00));
-    // 第 162 分钟给一个可执行偏离 ~11.11 bps 的反向 a_cheap 价差（严格处于 [未惩罚减仓门槛 9.8, 惩罚后新开门槛 12.9) 中点）：应 rolling_unwind 平清且绝不反手开 a_cheap
+    // 第 162 分钟给一个可执行偏离 ~11.11 bps 的反向 a_cheap 价差（严格处于 [未惩罚减仓门槛, 惩罚后新开门槛) 中点）：应 rolling_unwind 平清且绝不反手开 a_cheap
     samples.push(sampleAt(start + 162 * 60_000, 179.78, 180.00));
     samples.push(sampleAt(start + 163 * 60_000, 180.00, 180.00));
-    // 第 164 分钟再给 +16 bps：若 162 分钟曾误反手开出 a_cheap，此处会平出一条 openedAt=162 的 a_cheap 交易
-    samples.push(sampleAt(start + 164 * 60_000, 180.32, 180.00));
+    // 第 164 分钟再给 +21 bps：若 162 分钟曾误反手开出 a_cheap，此处会平出一条 openedAt=162 的 a_cheap 交易
+    samples.push(sampleAt(start + 164 * 60_000, 180.40, 180.00));
 
     const btCfg = readArbConfig({
       ...DEFAULT_ARB_CONFIG,
@@ -2356,5 +2358,305 @@ test('第 77 节 R3 首轮审查回归：单切片减仓跨排队限价与延迟
     assert.equal(lastTrade!.direction, 'a_rich');
     assert.equal(lastTrade!.reason, 'rolling_unwind', `第 6 笔持仓应在未惩罚纯减仓区间完成 rolling_unwind，实际 reason=${lastTrade!.reason}`);
     assert.ok(!res.trades.some(tr => tr.direction === 'a_cheap' && tr.openedAt >= start + 162 * 60_000), '处于未惩罚减仓轨与惩罚开仓轨之间时绝不应反手新开 a_cheap 仓位');
+  }
+});
+
+test('xyz↔entropy 美股高波与高延迟根治：遥测叠在 entryFloor 之上、超额滑点+netPenalty=8、4-10 bps 滑点与迁移、禁翻仓及 5s 短窗波幅刹车', async t => {
+  const pair = makePair(1, 2, 2);
+  const calmStats: RegimeStats = {
+    regime: 'rth', samples: 600, median: 0, mean: 0, sigma: 1.8, std: 2.0,
+    p05: -4, p25: -1.5, p75: 1.5, p95: 4.0,
+    costMedian: 2.3, halfLifeMin: 20, crossingsPerDay: 12,
+    opportunityShare: 0.2, deviation75: 2.0, deviation90: 2.5, deviation95: 3.5,
+  };
+  const cfg410 = readArbConfig({
+    ...DEFAULT_ARB_CONFIG,
+    enabled: true,
+    pairs: [pair.key],
+    profile: 'l2_band',
+    inventoryMode: 'rolling',
+    openMode: 'parallel_ioc',
+    minIocSlippageBps: 4,
+    maxIocSlippageBps: 10,
+    minEntryBps: 5.5,
+    maxEntryBps: 50,
+  });
+
+  // 1) NVDA(低滑点正收益) vs SNDK(ewmaNet=-11.32, ewmaSlip=5.96): entryFloor 不吞惩罚、超额飞行滑点与 netPenalty=8 即时拉高开仓轨、减仓轨保灵敏
+  const nvdaSnap = computeAdaptiveParams({
+    config: cfg410, pair, regime: 'rth', stats: calmStats, allStats: calmStats, minSamples: 120,
+    fees: { aFeeBps: 0.85, bFeeBps: 0.85 }, globalCosts: { slippageBps: 2, minNetBps: 3 },
+    liveLimitsSlippageBps: 50, livePerTradeUsd: 300, funding: { aHourly: 0, bHourly: 0 },
+    latestSample: sampleAt(T0, 180, 180),
+    telemetry: { ...EMPTY_ARB_TELEMETRY, trades: 23, sentCount: 23, filledCount: 23, fillRate: 1, singleLegRate: 0, ewmaNetBps: 1.2, ewmaSlippageBps: 2.88 },
+    previous: null, now: T0,
+  });
+  assert.equal(nvdaSnap.breakdown?.l2BandRichBps, 4.0);
+  assert.equal(nvdaSnap.breakdown?.l2UnwindBandRichBps, 3.8);
+  assert.equal(nvdaSnap.breakdown?.l2FlipBlocked, undefined);
+  assert.ok(nvdaSnap.iocSlippageBps >= 4 && nvdaSnap.iocSlippageBps <= 7, `NVDA IOC 滑点应收敛在 4-7 bps，实际 ${nvdaSnap.iocSlippageBps}`);
+
+  const sndkTelemetry = {
+    ...EMPTY_ARB_TELEMETRY,
+    trades: 24,
+    sentCount: 40,
+    filledCount: 12,
+    fillRate: 0.3,
+    singleLegCount: 0,
+    singleLegRate: 0,
+    ewmaNetBps: -11.32,
+    ewmaSlippageBps: 5.96,
+  };
+  const sndkSnap = computeAdaptiveParams({
+    config: cfg410, pair, regime: 'rth', stats: calmStats, allStats: calmStats, minSamples: 120,
+    fees: { aFeeBps: 0.85, bFeeBps: 0.85 }, globalCosts: { slippageBps: 2, minNetBps: 3 },
+    liveLimitsSlippageBps: 50, livePerTradeUsd: 300, funding: { aHourly: 0, bHourly: 0 },
+    latestSample: sampleAt(T0, 180, 180), telemetry: sndkTelemetry, previous: nvdaSnap, now: T0 + 300_000,
+  });
+  assert.equal(sndkSnap.breakdown?.slipPenaltyBps, 6.3, '超额飞行滑点 (5.96-2.8)*2 应记录为 6.3 bps');
+  assert.equal(sndkSnap.breakdown?.telemetryAdjBps, 14.3, 'netPenalty=8 + slipPenalty=6.3 = 14.3 bps');
+  assert.equal(sndkSnap.entryBpsRich, 19.8, '惩罚必须叠在 entryFloor=5.5 之上，即时拉升至 19.8 bps');
+  assert.equal(sndkSnap.breakdown?.l2BandRichBps, 18.1, '首跳即时防御抬轨至 18.1 bps（不被 2.5 bps 步长卡死）');
+  assert.equal(sndkSnap.breakdown?.l2UnwindBandRichBps, 3.8, '纯减仓轨保持未惩罚基线 3.8 bps 不锁死平仓');
+  assert.equal(sndkSnap.breakdown?.l2FlipBlocked, true, '负收益期自动禁用跨零翻仓');
+  assert.ok(sndkSnap.iocSlippageBps <= 10, `fillRate=30% 下 l2_band+parallel_ioc 不追价放大滑点：${sndkSnap.iocSlippageBps}`);
+  assert.ok(sndkSnap.reasons.some(r => r.includes('不因漏单追价')));
+  assert.ok(sndkSnap.reasons.some(r => r.includes('禁用跨零反手仅允许纯减仓')));
+
+  // 1b) formatAdaptiveReasons 与 adaptivePointFromSnapshot 1:1 一致 + 手动轨仍触发 l2FlipBlocked
+  const round1 = (v: number) => Math.round(v * 10) / 10;
+  const pt = adaptivePointFromSnapshot({ snap: sndkSnap, smoothed: true });
+  assert.deepEqual(
+    formatAdaptiveReasons({
+      costFloorBps: pt.costFloorBps!,
+      halfBookBps: round1((pt.bookCostBps ?? 0) / 2),
+      feeRoundTripBps: pt.feeRoundTripBps ?? 0,
+      slip4xBps: round1(4 * (pt.effSlippageBps ?? 0)),
+      minNetBps: pt.minNetBps!,
+      statTargetBps: pt.statTargetBps!,
+      devBlendBps: pt.devBlendBps,
+      sigmaBps: pt.sigmaBps,
+      halfLifeMin: pt.halfLifeMin,
+      fastReversion: pt.fastReversion,
+      samples: pt.samples,
+      hourlyCarryRichBps: pt.hourlyCarryRichBps ?? 0,
+      fundingTiltRichBps: pt.fundingTiltRichBps ?? 0,
+      fundingTiltCheapBps: pt.fundingTiltCheapBps ?? 0,
+      telemetryAdjBps: pt.telemetryAdjBps ?? 0,
+      singleLegPenaltyBps: pt.singleLegPenaltyBps,
+      slipPenaltyBps: pt.slipPenaltyBps,
+      impact1kBps: pt.impact1kBps,
+      clipUsd: pt.clipUsd,
+      fillRatePct: pt.fillRatePct,
+      iocSlippageBps: pt.iocSlippageBps,
+      smoothed: Boolean(pt.smoothed),
+      profile: pt.profile,
+      inventoryMode: pt.inventoryMode,
+      openMode: pt.openMode,
+      l2HedgeMode: pt.l2HedgeMode,
+      l2BandRichBps: pt.l2BandRichBps,
+      l2BandCheapBps: pt.l2BandCheapBps,
+      l2ManualBand: pt.l2ManualBand,
+      l2FlipBlocked: pt.l2FlipBlocked,
+    }),
+    sndkSnap.reasons,
+  );
+  const manualLoss = computeAdaptiveParams({
+    config: { ...cfg410, l2UpperBps: 4, l2LowerBps: 4 },
+    pair, regime: 'rth', stats: calmStats, allStats: calmStats, minSamples: 120,
+    fees: { aFeeBps: 0.85, bFeeBps: 0.85 }, globalCosts: { slippageBps: 2, minNetBps: 3 },
+    liveLimitsSlippageBps: 50, livePerTradeUsd: 300, funding: { aHourly: 0, bHourly: 0 },
+    latestSample: sampleAt(T0, 180, 180), telemetry: sndkTelemetry, previous: null, now: T0,
+  });
+  assert.equal(manualLoss.breakdown?.telemetryAdjBps, 0);
+  assert.equal(manualLoss.breakdown?.l2FlipBlocked, true, '手动固定上下轨在负收益期同样禁跨零翻仓');
+
+  // 2) 启动一次性迁移：仅当精确匹配旧预设 (l2_band, parallel_ioc, 10, 25) 时迁为 (4, 10)，自定义参数不动
+  {
+    const dirMig = makeTempDir('dex-l2-slip-mig-');
+    t.after(() => removeTempDir(dirMig));
+    const dbMig = path.join(dirMig, 'mig.sqlite');
+    const st1 = openVarLighterStore(dbMig);
+    st1.setState(ARB_CONFIG_KEY, { ...DEFAULT_ARB_CONFIG, profile: 'l2_band', inventoryMode: 'rolling', openMode: 'parallel_ioc', minIocSlippageBps: 10, maxIocSlippageBps: 25 }, T0);
+    st1.close();
+
+    const stMig = openVarLighterStore(dbMig);
+    const eng1 = createVarLighterEngine({ store: stMig, now: () => T0 });
+    const migrated = eng1.views.arb().config;
+    assert.equal(migrated.minIocSlippageBps, 4);
+    assert.equal(migrated.maxIocSlippageBps, 10);
+    assert.equal(stMig.state<{ applied: boolean }>(L2_PARALLEL_IOC_SLIP_MIGRATED_KEY)?.applied, true);
+    eng1.close();
+
+    const dbCust = path.join(dirMig, 'cust.sqlite');
+    const stCust = openVarLighterStore(dbCust);
+    stCust.setState(ARB_CONFIG_KEY, { ...DEFAULT_ARB_CONFIG, profile: 'l2_band', inventoryMode: 'rolling', openMode: 'parallel_ioc', minIocSlippageBps: 8, maxIocSlippageBps: 20 }, T0);
+    stCust.close();
+    const stCustCheck = openVarLighterStore(dbCust);
+    const engCust = createVarLighterEngine({ store: stCustCheck, now: () => T0 });
+    assert.equal(engCust.views.arb().config.minIocSlippageBps, 8);
+    assert.equal(engCust.views.arb().config.maxIocSlippageBps, 20);
+    assert.equal(stCustCheck.state<{ applied: boolean }>(L2_PARALLEL_IOC_SLIP_MIGRATED_KEY)?.applied, false);
+    engCust.close();
+  }
+
+  // 3) 实盘 5s 短窗波幅门禁 + 自动恢复 + L084 纯减仓豁免 + 惩罚期跨零翻仓降级纯平
+  {
+    const h = setupL2EngineHarness(t, { openMode: 'parallel_ioc', maxOrderUsd: 300, maxPairNotionalUsd: 2000, l2ShortVolMult: 3 });
+    t.after(() => h.close());
+    await h.engine.refreshCatalog(new AbortController().signal, 'xyz');
+    await h.engine.refreshCatalog(new AbortController().signal, 'entropy');
+    h.engine.startStreams();
+    await new Promise(resolve => setImmediate(resolve));
+    await h.engine.refreshAccounts(() => new AbortController().signal);
+
+    // 3a) 热身一档平稳点，随后 1s 内单腿暴跳 +18 bps（>= 12 bps 门槛）：新开被 5s 短窗波幅门禁暂缓，且不锁死 300s
+    h.clock += 2_000;
+    h.pushBboOnly(179.98, 180.02, 179.98, 180.02);
+    h.clock += 1_000;
+    h.pushL2([[180.32, 5.0]], [[180.36, 5.0]], [[179.98, 5.0]], [[180.02, 5.0]]);
+    await h.engine.live()!.idle();
+    assert.equal(h.engine.live()!.active().length, 0, '5 秒单腿波幅 >= 12 bps 时应拦截新开仓');
+    assert.equal(h.orderLog.length, 0);
+
+    // 6s 后（超过 5s 短窗），平稳行情自动解锁并成功开出 1 笔 a_rich 仓位
+    h.clock += 6_000;
+    h.pushL2([[180.20, 5.0]], [[180.24, 5.0]], [[179.98, 5.0]], [[180.02, 5.0]]);
+    await h.engine.live()!.idle();
+    assert.equal(h.engine.live()!.active().length, 1, '5 秒窗滑过后自动解除拦截并开仓');
+    assert.equal(h.engine.live()!.active()[0]!.direction, 'a_rich');
+    const openCount = h.orderLog.length;
+
+    // 3b) 持仓期间单腿暴跌 -25 bps 并出现巨大反向信号：禁止跨零翻仓，L084 豁免保障全额 reduceOnly 纯平旧仓
+    h.clock += 1_000;
+    h.pushL2([[179.72, 8.0]], [[179.76, 8.0]], [[180.10, 8.0]], [[180.14, 8.0]]);
+    await h.engine.live()!.idle();
+    assert.equal(h.engine.live()!.active().length, 0, '5s 高波期遇到持仓反向信号：L084 豁免纯减仓必须照常清零且绝不跨零反手');
+    const closeOrders = h.orderLog.slice(openCount);
+    assert.ok(closeOrders.length > 0 && closeOrders.every(o => o.reduceOnly), '平仓单须全部为 reduceOnly，不得夹带反向开仓');
+
+    // 3c) 排队中的 cross_zero_flip 在惩罚期进入 advance 时，通过 strategyProblem + tryDowngradeFlipInAdvance 自动降级为 reduceOnly 纯平
+    for (let idx = 1; idx <= 5; idx++) {
+      h.store.saveLive({
+        id: `flip-loss-${idx}`, paperId: `flip-loss-${idx}`, symbol: pair.key, direction: 'a_rich', ratio: 1,
+        state: 'closed', step: 'settle', openMode: 'parallel_ioc',
+        openedAt: h.clock - 60_000, updatedAt: h.clock - 30_000, closedAt: h.clock - 30_000,
+        a: { venue: 'xyz', symbol: 'NVDA', side: 'sell', qty: 1, entryQuote: 180, exitQty: 1, exitQuote: 181, feesUsd: 0.2, estimated: false },
+        b: { venue: 'entropy', symbol: 'io:NVDA', side: 'buy', qty: 1, entryQuote: 180, exitQty: 1, exitQuote: 179, feesUsd: 0.1, estimated: false },
+        plan: { qty: 1, limit: 180 }, pending: null, tries: 1, retryAt: 0, closeReason: 'stop', singleLeg: false, netUsd: -2.0, note: 'loss',
+        strategy: { notionalUsd: 180, entrySpread: 5, entryBaseline: 0, entryRegime: 'rth', aFeeBps: 0.9, bFeeBps: 0.2, estimated: false, arb: true, l2Band: true },
+      });
+    }
+    await h.engine.views.arbConfig({ ...h.engine.views.arb().config, l2UpperBps: 3, l2LowerBps: 3 });
+    assert.equal(h.engine.views.arb().candidates.find(c => c.key === pair.key)?.adaptive?.breakdown?.l2FlipBlocked, true);
+    h.clock += 6_000;
+    h.pushL2([[180.18, 5.0]], [[180.22, 5.0]], [[179.98, 5.0]], [[180.02, 5.0]]);
+    await h.engine.live()!.idle();
+    assert.equal(h.engine.live()!.active().length, 1);
+    const beforeBlockedFlip = h.orderLog.length;
+    h.clock += 6_000;
+    h.pushL2([[179.96, 8.0]], [[180.00, 8.0]], [[180.20, 8.0]], [[180.24, 8.0]]);
+    await h.engine.live()!.idle();
+    assert.equal(h.engine.live()!.active().length, 0, '惩罚态禁用 cross_zero_flip，应仅执行纯减仓平清旧仓而不开出反向新仓');
+    const unwindOrders = h.orderLog.slice(beforeBlockedFlip);
+    assert.ok(unwindOrders.length > 0 && unwindOrders.every(o => o.reduceOnly));
+
+    // 3d) 传统 parallel_ioc 无 l2IocSlippageBps 历史持仓触发 rolling_unwind 时保护滑点兜底收敛为 8 bps（非旧版 25 bps）
+    const xyzSym = pair.a.market.coin ?? 'xyz:NVDA';
+    const ioSym = pair.b.market.coin ?? 'io:NVDA';
+    const xyzHash = accountHashOf('xyz', h.keys.read().keys)!;
+    const ioHash = accountHashOf('entropy', h.keys.read().keys)!;
+    h.store.saveLive({
+      id: 'legacy-par-clip', paperId: 'legacy-par-clip', symbol: pair.key, direction: 'a_rich', ratio: 1,
+      state: 'open', step: 'settle', openMode: 'parallel_ioc',
+      openedAt: h.clock - 30_000, updatedAt: h.clock - 30_000, closedAt: null,
+      a: { venue: 'xyz', symbol: xyzSym, accountHash: xyzHash, side: 'sell', qty: 1, entryQuote: 180, exitQty: 0, exitQuote: 0, feesUsd: 0.1, estimated: false },
+      b: { venue: 'entropy', symbol: ioSym, accountHash: ioHash, side: 'buy', qty: 1, entryQuote: 180, exitQty: 0, exitQuote: 0, feesUsd: 0.1, estimated: false },
+      plan: { qty: 1, limit: 180, bQty: 1, bLimit: 180 }, pending: null, tries: 0, retryAt: 0, closeReason: null, singleLeg: false, netUsd: null, note: '',
+      strategy: { notionalUsd: 180, entrySpread: 5, entryBaseline: 0, entryRegime: 'rth', aFeeBps: 0.9, bFeeBps: 0.2, estimated: false, arb: true, l2Band: true },
+    });
+    await h.restart();
+    h.clock += 2_000;
+    h.pushBboOnly(179.98, 180.00, 180.02, 180.04);
+    const live = h.engine.live()!;
+    const beforeLegacySlip = h.orderLog.length;
+    live.signalClosePosition('legacy-par-clip', 'rolling_unwind', h.clock, { aQty: 1, bQty: 1, aExpected: 180.00, bExpected: 180.02 });
+    await live.idle();
+    const legacyCloseOrders = h.orderLog.slice(beforeLegacySlip);
+    assert.equal(legacyCloseOrders.length, 2, 'legacy parallel_ioc rolling_unwind 应发出双腿平仓单');
+    const aBuyOrder = legacyCloseOrders.find(o => o.venue === 'xyz' && o.side === 'buy');
+    assert.ok(aBuyOrder && aBuyOrder.limit <= 180.00 * (1 + 8.5 / 1e4), `无 l2IocSlippageBps 时兜底保护滑点须收敛为 8 bps，实际限价 ${aBuyOrder?.limit}`);
+
+    // 3e) 已入队 cross_zero_flip 重启恢复后处于惩罚态时，advance -> strategyProblem -> tryDowngradeFlipInAdvance 自动降级为 reduceOnly 纯平
+    h.store.saveLive({
+      id: 'flip-target-clip', paperId: 'flip-target-clip', symbol: pair.key, direction: 'a_rich', ratio: 1,
+      state: 'open', step: 'settle', openMode: 'parallel_ioc',
+      openedAt: h.clock - 20_000, updatedAt: h.clock - 20_000, closedAt: null,
+      a: { venue: 'xyz', symbol: xyzSym, accountHash: xyzHash, side: 'sell', qty: 1, entryQuote: 180, exitQty: 0, exitQuote: 0, feesUsd: 0.1, estimated: false },
+      b: { venue: 'entropy', symbol: ioSym, accountHash: ioHash, side: 'buy', qty: 1, entryQuote: 180, exitQty: 0, exitQuote: 0, feesUsd: 0.1, estimated: false },
+      plan: { qty: 1, limit: 180, bQty: 1, bLimit: 180 }, pending: null, tries: 0, retryAt: 0, closeReason: null, singleLeg: false, netUsd: null, note: '',
+      strategy: { notionalUsd: 180, entrySpread: 5, entryBaseline: 0, entryRegime: 'rth', aFeeBps: 0.9, bFeeBps: 0.2, estimated: false, arb: true, l2Band: true },
+    });
+    h.store.saveLive({
+      id: 'queued-flip-clip', paperId: 'queued-flip-clip', symbol: pair.key, direction: 'a_cheap', ratio: 1,
+      state: 'opening', step: 'a', openMode: 'parallel_ioc',
+      openedAt: h.clock - 1_000, updatedAt: h.clock - 1_000, closedAt: null,
+      a: { venue: 'xyz', symbol: xyzSym, accountHash: xyzHash, side: 'buy', qty: 0, entryQuote: 0, exitQty: 0, exitQuote: 0, feesUsd: 0, estimated: false },
+      b: { venue: 'entropy', symbol: ioSym, accountHash: ioHash, side: 'sell', qty: 0, entryQuote: 0, exitQty: 0, exitQuote: 0, feesUsd: 0, estimated: false },
+      plan: { qty: 2, limit: 180.50, expected: 179.96, bQty: 2, bLimit: 179.50, bExpected: 180.20 },
+      pending: null, tries: 0, retryAt: h.clock + 1_000, closeReason: null, singleLeg: false, netUsd: null, note: '',
+      l2NetExec: {
+        mode: 'cross_zero_flip',
+        phase: 'executing',
+        targets: [{ id: 'flip-target-clip', remA: 1, remB: 1, oldNotionalUsd: 180 }],
+        oldTotalA: 1, oldTotalB: 1, oldTotalNotionalUsd: 180, oldDirection: 'a_rich',
+      },
+      strategy: { notionalUsd: 360, entrySpread: 13, entryBaseline: 0, entryRegime: 'rth', aFeeBps: 0.9, bFeeBps: 0.2, estimated: false, arb: true, l2Band: true },
+    });
+    await h.restart();
+    h.clock += 2_000;
+    const beforeQueuedFlip = h.orderLog.length;
+    h.pushBboOnly(179.90, 179.96, 180.20, 180.24);
+    h.engine.live()!.tick();
+    await h.engine.live()!.idle();
+    const downgradedOrders = h.orderLog.slice(beforeQueuedFlip);
+    assert.equal(downgradedOrders.length, 2, '已入队 cross_zero_flip 在惩罚期恢复后应自动降级发出双腿 reduceOnly 纯平单');
+    assert.ok(downgradedOrders.every(o => o.reduceOnly && o.qty === 1), '降级后须缩量为 1.0 且全部 reduceOnly=true');
+    assert.equal(h.engine.live()!.active().length, 0);
+  }
+
+  // 4) runBacktest 在惩罚态（l2FlipBlocked=true）即便出现 >= oppOpenEntry 的大反向偏离也只纯平不跨零翻仓
+  {
+    const samples: Sample[] = [];
+    const start = T0 - 200 * 60_000;
+    for (let i = 0; i < 130; i++) {
+      samples.push(sampleAt(start + i * 60_000, 180.00 + 0.12 * Math.sin(i * 0.37), 180.00));
+    }
+    for (let k = 0; k < 4; k++) {
+      const idx = 130 + k * 6;
+      samples.push(sampleAt(start + idx * 60_000, 180.32, 180.00));
+      samples.push(sampleAt(start + (idx + 1) * 60_000, 180.00, 180.00));
+      samples.push(sampleAt(start + (idx + 2) * 60_000, k === 3 ? 180.00 : 179.68, 180.00));
+      for (let fill = 3; fill < 6; fill++) samples.push(sampleAt(start + (idx + fill) * 60_000, 180.00, 180.00));
+    }
+    for (let m = 154; m < 160; m++) samples.push(sampleAt(start + m * 60_000, 180.00, 180.00));
+    samples.push(sampleAt(start + 160 * 60_000, 180.52, 180.00)); // +28 bps（确保惩罚后仍开出 a_rich）
+    samples.push(sampleAt(start + 161 * 60_000, 180.00, 180.00));
+    samples.push(sampleAt(start + 162 * 60_000, 179.48, 180.00)); // -28 bps（超过 oppOpenEntry 但 l2FlipBlocked=true，仅 pure rolling_unwind 不翻仓）
+    samples.push(sampleAt(start + 163 * 60_000, 180.00, 180.00));
+    samples.push(sampleAt(start + 164 * 60_000, 180.52, 180.00));
+    const btCfg = readArbConfig({
+      ...DEFAULT_ARB_CONFIG, enabled: true, pairs: [pair.key], profile: 'l2_band', inventoryMode: 'rolling',
+      openMode: 'parallel_ioc', clipUsd: 300, maxPairNotionalUsd: 600, clipCooldownSec: 1, minEntryBps: 5.5, maxEntryBps: 40, refreshSec: 60,
+    });
+    const res = runBacktest(
+      pair.key, 'equity', samples, start + 125 * 60_000, samples.at(-1)!.t + 1_000,
+      { ...DEFAULT_SYMBOL, enabled: true, directions: ['a_rich', 'a_cheap'] },
+      { ...DEFAULT_GLOBAL, minSamples: 60, windowHours: 72, slippageBps: 18, minNetBps: 1 },
+      { aFeeBps: 0.9, bFeeBps: 0.2 }, btCfg,
+    );
+    const trace = res.trades.map(tr => `${tr.direction}:${tr.reason}@${Math.round((tr.openedAt - start) / 60_000)}->${Math.round((tr.closedAt - start) / 60_000)}`).join(',');
+    assert.ok(res.trades.length >= 6 && res.trades.at(-1)?.direction === 'a_rich' && res.trades.at(-1)?.reason === 'rolling_unwind', `第 6 笔应以 rolling_unwind 收口：${trace}`);
+    assert.ok(!res.trades.some(tr => tr.direction === 'a_cheap' && tr.openedAt >= start + 162 * 60_000), `惩罚态即便反向偏离越过开仓轨也不得跨零反手开 a_cheap：${trace}`);
   }
 });

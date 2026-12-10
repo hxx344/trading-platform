@@ -94,6 +94,7 @@ function setupNetEngineHarness(opts: {
   marginUsedPct?: number;
   growthEnabled?: boolean;
   tslaPair?: boolean;
+  l2ShortVolMult?: number;
 } = {}) {
   const dir = makeTempDir('dex-l2-net-');
   const dbPath = path.join(dir, 'varlighter.sqlite');
@@ -215,6 +216,7 @@ function setupNetEngineHarness(opts: {
     l2LowerBps: 3,
     l2HedgeMode: opts.l2HedgeMode ?? 'wide_ioc',
     l2PreSendGuard: opts.l2PreSendGuard ?? true,
+    l2ShortVolMult: opts.l2ShortVolMult ?? 0,
     guardianEnabled: opts.marginUsedPct !== undefined,
     guardianTriggerPct: 75,
     guardianRecoverPct: 65,

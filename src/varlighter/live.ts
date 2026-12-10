@@ -120,6 +120,8 @@ export interface ArbClipPolicy {
   profile?: ArbProfile;
   l2HedgeMode?: ArbL2HedgeMode;
   l2PreSendGuard?: boolean;
+  /** l2_band 短窗（5 秒）单腿中间价波幅熔断阈值（bps，仅拦新开与跨零反手，不拦纯减仓）。 */
+  l2ShortVolCapBps?: number;
 }
 /** 开仓门槛上下文（来自引擎规则）：用于在提交前与发 A 腿前按最新盘口复算两腿实时价差与预期净利。 */
 export interface LiveEntryCheck { entryBps: number; exitBps: number; stopBps: number; slippageBps: number; minNetBps: number }
@@ -286,6 +288,8 @@ export interface LiveDeps {
   otherExpectedEntropy?: (symbol: string) => number;
   /** 同一 Entropy 账户下其他实盘引擎在 readAt 之后尚未被账户快照反映的已占保证金。 */
   otherCommittedEntropy?: (readAt: number) => number;
+  /** 配对是否开启 l2_band 短窗（5 秒）波幅刹车（决定行情推送时是否记录短历史）。 */
+  wantsShortVolBrake?: (symbol: string) => boolean;
 }
 export class LiveError extends Error { readonly code: string; readonly status: number; constructor(code: string, message: string, status = 400) { super(message); this.code = code; this.status = status; } }
 
@@ -300,8 +304,8 @@ const REVERT_TIGHT_TRIES = 2;
 export const REVERT_MIN_SLIPPAGE_BPS = 1, REVERT_ABORT_COOLDOWN_MS = 20_000, REVERT_ROOM_ABORT_COOLDOWN_MS = 5_000;
 /** 并发 IOC 动态缩量：一档起算带宽、折算系数、最大深度年龄，以及缺深度证据时的保守滑点上限。 */
 const PARALLEL_DEPTH_BAND_BPS = 3, PARALLEL_DEPTH_HAIRCUT = 0.8, PARALLEL_DEPTH_MAX_AGE_MS = 15_000, UNVERIFIED_PARALLEL_IOC_SLIP_CAP_BPS = 30;
-/** 开仓刹车只看内存里的短历史：波幅 60 秒、漏单 10 分钟、动量最多 2 秒。 */
-const VOLATILITY_WINDOW_MS = 60_000, MISS_WINDOW_MS = 10 * 60_000, MOMENTUM_WINDOW_MS = 2_000;
+/** 开仓刹车只看内存里的短历史：波幅 60 秒 / L2 短窗 5 秒、漏单 10 分钟、动量最多 2 秒。 */
+const VOLATILITY_WINDOW_MS = 60_000, SHORT_VOLATILITY_WINDOW_MS = 5_000, MISS_WINDOW_MS = 10 * 60_000, MOMENTUM_WINDOW_MS = 2_000;
 const QUOTE_HISTORY_LIMIT = 1024, QUOTE_HISTORY_MAX_LEGS = 256, MISS_HISTORY_MAX_PAIRS = 64;
 /** 实盘页的成交表列这么多笔；被挡下的统计最多这么久落一次库。 */
 export const LIVE_TRADES_SHOWN = 50, SKIP_SAVE_MS = 1_000;
@@ -381,6 +385,7 @@ function skipBucket(reason: string): string {
   if (reason.includes('已越过限价')) return '价格已越过限价';
   if (reason.includes('实时价差偏离')) return '实时价差已缩窄';
   if (reason.includes('实时预期净利')) return '实时预期净利不足';
+  if (reason.includes('5 秒一档中间价波幅')) return '5 秒中间价波幅过大';
   return reason.replace(/\s*-?\d+(?:\.\d+)?/g, '').trim().slice(0, 48) || reason.slice(0, 48);
 }
 function normalizeSkipStats(raw: unknown, today: number): LiveSkipStats {
@@ -1928,7 +1933,7 @@ export function createLiveTrader(deps: LiveDeps) {
     return quoteProblem(a, position.a.side, position.plan.limit)
       ?? quoteProblem(b, position.b.side, position.plan.bLimit)
       ?? (l2Band ? l2QuoteLagProblem(a, b) : null)
-      ?? marketBrakeProblem(position.symbol, a, b, pair[first], first === 'a' ? b : a, position[first].side)
+      ?? marketBrakeProblem(position.symbol, a, b, pair[first], first === 'a' ? b : a, position[first].side, undefined, position.strategy?.clipPolicy?.l2ShortVolCapBps)
       ?? (position.strategy?.check && shouldCheckLiveSpread(l2Band, position.strategy.clipPolicy)
         ? liveSpreadProblem(a, b, position.ratio, position.direction, position.strategy)
         : null);
@@ -2628,7 +2633,7 @@ export function createLiveTrader(deps: LiveDeps) {
         }
         const l2ProtectiveSlip = Math.min(
           settings.limits.slippageBps,
-          position.strategy?.l2IocSlippageBps ?? position.strategy?.l2HedgeSlippageBps ?? 25,
+          position.strategy?.l2IocSlippageBps ?? position.strategy?.l2HedgeSlippageBps ?? (position.openMode === 'parallel_ioc' ? 8 : 25),
         );
         slippage = Math.min(wide, Math.max(REVERT_MIN_SLIPPAGE_BPS, l2ProtectiveSlip));
       } else if (position.closeReason === 'revert' && !position.singleLeg && !hasCloseFill(position) && isRevertGuardOn() && remLegs.length === 2) {
@@ -2961,41 +2966,51 @@ export function createLiveTrader(deps: LiveDeps) {
     missHistory.delete(position.symbol);
     pauseOpen(position.symbol, `10 分钟内第一腿 ${points.length} 次发出但未成交`, execSettings.missPauseSec);
   }
+  const wantsVolHistory = (symbol: string): boolean =>
+    execSettings.volatilityPauseBps > 0 || execSettings.momentumBlockBps > 0 || Boolean(deps.wantsShortVolBrake?.(symbol));
   function observeLeg(info: LegInfo): void {
     const quote = deps.quote(info), time = now();
-    if (!quote || !(quote.bid > 0 && quote.ask >= quote.bid)) return;
-    const key = `${info.venue}:${positionSymbol(info)}`, points = quoteHistory.get(key) ?? [];
-    const point = { at: time, bid: quote.bid, ask: quote.ask, mid: (quote.bid + quote.ask) / 2 };
-    const previous = points.at(-1);
-    if (!previous || previous.bid !== point.bid || previous.ask !== point.ask || time - previous.at >= 200) points.push(point);
-    while (points.length > 1 && points[0]!.at < time - VOLATILITY_WINDOW_MS) points.shift();
-    if (points.length > QUOTE_HISTORY_LIMIT) points.splice(0, points.length - QUOTE_HISTORY_LIMIT);
+    const key = `${info.venue}:${positionSymbol(info)}`, existing = quoteHistory.get(key) ?? [];
+    const points = existing.filter(p => p.at >= time - VOLATILITY_WINDOW_MS && p.at <= time);
+    const maxAge = execSettings.openQuoteMaxAgeMs;
+    const validQuote = quote !== null
+      && Number.isFinite(quote.bid) && Number.isFinite(quote.ask)
+      && quote.bid > 0 && quote.ask >= quote.bid
+      && (maxAge <= 0 || time - quote.at <= maxAge);
+    if (validQuote) {
+      const point = { at: time, bid: quote.bid, ask: quote.ask, mid: (quote.bid + quote.ask) / 2 };
+      const previous = points.at(-1);
+      if (!previous || previous.bid !== point.bid || previous.ask !== point.ask || time - previous.at >= 200) {
+        points.push(point);
+      }
+      if (points.length > QUOTE_HISTORY_LIMIT) points.splice(0, points.length - QUOTE_HISTORY_LIMIT);
+    }
     quoteHistory.delete(key);
-    quoteHistory.set(key, points);
+    if (points.length > 0) quoteHistory.set(key, points);
     while (quoteHistory.size > QUOTE_HISTORY_MAX_LEGS) quoteHistory.delete(quoteHistory.keys().next().value!);
   }
-  /** 只给实盘勾选的配对留短历史；两个使用它的开关都关闭时不读报价、不占内存。 */
+  /** 只给实盘勾选且启用任意波幅/动量刹车的配对留短历史；均关闭时不读报价、不占内存。 */
   function notePair(symbol: string): void {
-    if (execSettings.volatilityPauseBps <= 0 && execSettings.momentumBlockBps <= 0) return;
+    if (!wantsVolHistory(symbol)) return;
     const pair = settings.pairs.includes(symbol) ? deps.pairOf(symbol) : undefined;
     if (pair) { observeLeg(pair.a); observeLeg(pair.b); }
   }
   function pruneBrakeHistory(): void {
     const allowed = new Set<string>();
     for (const symbol of settings.pairs) {
+      if (!wantsVolHistory(symbol)) continue;
       const pair = deps.pairOf(symbol);
       if (pair) for (const info of [pair.a, pair.b]) allowed.add(`${info.venue}:${positionSymbol(info)}`);
     }
     for (const key of quoteHistory.keys()) if (!allowed.has(key)) quoteHistory.delete(key);
     for (const symbol of missHistory.keys()) if (!settings.pairs.includes(symbol)) missHistory.delete(symbol);
-    if (execSettings.volatilityPauseBps <= 0 && execSettings.momentumBlockBps <= 0) quoteHistory.clear();
   }
   function signalLagProblem(signalAt: number): string | null {
     const limit = execSettings.openSignalMaxLagMs;
     return limit > 0 && now() - signalAt > limit ? `开仓信号到下单已 ${Math.round(now() - signalAt)} 毫秒，超过上限 ${limit} 毫秒` : null;
   }
-  /** 只用于开仓的瞬时刹车；调用前两腿报价与限价复核已通过。onQuiet：只因对冲腿静默期被挡时收到静默期还剩的毫秒数。 */
-  function marketBrakeProblem(symbol: string, a: LegInfo, b: LegInfo, lead: LegInfo, hedge: LegInfo, leadSide: Side, onQuiet?: (leftMs: number) => void): string | null {
+  /** 只用于开仓的瞬时刹车：60s 熔断、l2_band 5s 短窗波幅暂缓、对冲腿变价静默及第一腿动量；onQuiet 收剩余静默毫秒数。 */
+  function marketBrakeProblem(symbol: string, a: LegInfo, b: LegInfo, lead: LegInfo, hedge: LegInfo, leadSide: Side, onQuiet?: (leftMs: number) => void, l2ShortVolCapBps?: number): string | null {
     const automatic = autoBrakeReason(symbol);
     if (automatic) return automatic;
     const hedgeQuote = deps.quote(hedge), quiet = execSettings.hedgeQuietMs;
@@ -3003,7 +3018,8 @@ export function createLiveTrader(deps: LiveDeps) {
       onQuiet?.(Math.min(quiet, Math.max(1, Math.ceil(quiet - (now() - hedgeQuote.changedAt)))));
       return `对冲腿 ${VENUE_NAMES[hedge.venue]} 一档刚变价，静默 ${quiet} 毫秒后再开仓`;
     }
-    if (execSettings.volatilityPauseBps > 0 || execSettings.momentumBlockBps > 0) { observeLeg(a); observeLeg(b); }
+    const shortVolCap = typeof l2ShortVolCapBps === 'number' && Number.isFinite(l2ShortVolCapBps) && l2ShortVolCapBps > 0 ? l2ShortVolCapBps : 0;
+    if (execSettings.volatilityPauseBps > 0 || execSettings.momentumBlockBps > 0 || shortVolCap > 0) { observeLeg(a); observeLeg(b); }
     const volatility = execSettings.volatilityPauseBps;
     if (volatility > 0) {
       for (const info of [a, b]) {
@@ -3015,6 +3031,21 @@ export function createLiveTrader(deps: LiveDeps) {
           const reason = `${VENUE_NAMES[info.venue]} 60 秒一档中间价波幅 ${fmt(range, 1)} 基点达到 ${volatility} 基点`;
           pauseOpen(symbol, reason, execSettings.volatilityPauseSec);
           return autoBrakeReason(symbol);
+        }
+      }
+    }
+    if (shortVolCap > 0) {
+      const time = now();
+      const cutoff = time - SHORT_VOLATILITY_WINDOW_MS;
+      for (const info of [a, b]) {
+        const all = quoteHistory.get(`${info.venue}:${positionSymbol(info)}`) ?? [];
+        const points = all.filter(point => point.at >= cutoff && point.at <= time);
+        if (points.length < 2) continue;
+        let low = Infinity, high = 0;
+        for (const point of points) { low = Math.min(low, point.mid); high = Math.max(high, point.mid); }
+        const range = low > 0 && Number.isFinite(low) ? (high - low) / ((high + low) / 2) * 1e4 : 0;
+        if (range >= shortVolCap) {
+          return `${VENUE_NAMES[info.venue]} 5 秒一档中间价波幅 ${fmt(range, 1)} 基点达到 ${fmt(shortVolCap, 1)} 基点`;
         }
       }
     }
@@ -3113,7 +3144,7 @@ export function createLiveTrader(deps: LiveDeps) {
             REVERT_MIN_SLIPPAGE_BPS,
             Math.min(
               settings.limits.slippageBps,
-              partialTarget.iocSlippageBps ?? position.strategy?.l2IocSlippageBps ?? position.strategy?.l2HedgeSlippageBps ?? 25,
+              partialTarget.iocSlippageBps ?? position.strategy?.l2IocSlippageBps ?? position.strategy?.l2HedgeSlippageBps ?? (position.openMode === 'parallel_ioc' ? 8 : 25),
             ),
           );
           const sideA = opposite(position.a.side), sideB = opposite(position.b.side);
@@ -3420,7 +3451,7 @@ export function createLiveTrader(deps: LiveDeps) {
         const spreadStrategy = { ...signal.strategy, notionalUsd: effectiveNotionalUsd, ...(signal.check && { check: signal.check }), ...(l2Band && { l2Band: true }) };
         const leadInfo = first === 'a' ? pair.a : pair.b, hedgeInfo = first === 'a' ? pair.b : pair.a;
         const openGuardErr = (signal.check && checkLiveSpread ? liveSpreadProblem(pair.a, pair.b, pair.ratio, signal.direction, spreadStrategy) : null)
-          ?? marketBrakeProblem(pair.key, pair.a, pair.b, leadInfo, hedgeInfo, first === 'a' ? plan.legs[0].side : plan.legs[1].side, requestRecheck(pair.key));
+          ?? marketBrakeProblem(pair.key, pair.a, pair.b, leadInfo, hedgeInfo, first === 'a' ? plan.legs[0].side : plan.legs[1].side, requestRecheck(pair.key), signal.clipPolicy?.l2ShortVolCapBps);
         if (openGuardErr) {
           if (isCrossFlipMode() && signal.exactPlan && netMeta) {
             activeMode = 'cross_unwind';
@@ -3491,7 +3522,7 @@ export function createLiveTrader(deps: LiveDeps) {
           const checkLateSpread = shouldCheckLiveSpread(l2Band, signal.clipPolicy);
           const leadInfo = first === 'a' ? pair.a : pair.b, hedgeInfo = first === 'a' ? pair.b : pair.a;
           const openLateGuard = (signal.check && checkLateSpread ? liveSpreadProblem(pair.a, pair.b, pair.ratio, signal.direction, { ...signal.strategy, notionalUsd: activeNotionalUsd, check: signal.check, ...(l2Band && { l2Band: true }) }) : null)
-            ?? marketBrakeProblem(pair.key, pair.a, pair.b, leadInfo, hedgeInfo, first === 'a' ? legA.side : legB.side, requestRecheck(pair.key));
+            ?? marketBrakeProblem(pair.key, pair.a, pair.b, leadInfo, hedgeInfo, first === 'a' ? legA.side : legB.side, requestRecheck(pair.key), signal.clipPolicy?.l2ShortVolCapBps);
           if (openLateGuard) {
             if (!tryCommitDowngrade(openLateGuard)) return;
             [legA, legB] = activePlan.legs;
@@ -3583,6 +3614,8 @@ export function createLiveTrader(deps: LiveDeps) {
     },
     /** 引擎在一档变化时先记开仓刹车用的短历史。 */
     notePair,
+    /** 配置变更后按最新启用状态清理不再需要的短历史缓存。 */
+    syncBrakes: pruneBrakeHistory,
     /** 静默期满复判时入场信号已经不在：计入被挡统计（第 25 节）。 */
     recheckMissed(key: string): void { skip(key, QUIET_RECHECK_GONE); },
     drive,

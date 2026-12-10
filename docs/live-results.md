@@ -332,6 +332,12 @@ ASTER 配对已在 v0.244.0 整体下线（[pair-removal.md](pair-removal.md)）
 - **同钱包 `placeBatch` 并发 IOC 与单片减仓保护**：在页面 `#/varlighter/arb` 一键同步宽哥并发参数（`openMode: 'parallel_ioc'`、`10–25 bps`、`minEntryBps: 5.5`）后，用极小单量核实 `keys.xyz` 与 `keys.entropy` 显式填同一签名钱包时的开仓、`l2NetExec` 及单片 `rolling_unwind` 均走单次 `placeBatch`，以及单片减仓遇盘口回撤或零成交时无损退回 `open`（不触发 50–300 bps 强平）的真实账单净损益。
 - **72h / 12h 半衰期连续中轴跨美股开收盘稳定性**：连续观察 `xyz:NVDA|entropy:NVDA` 等标的跨美股盘前、正盘开盘（09:30 NY）与收盘边界时的 `valueForL2` 中轴平滑度，以及出现历史亏损触发正值 `telemetryAdjBps` 后存量仓位按未惩罚纯减仓轨正常平清、不误反手新开的表现。
 
+### v0.254.2 新增待实测（`xyz↔entropy` 高飞行延迟与美股开盘高波防御，[dexspread.md](dexspread.md) 第 79 节）
+
+- **分层抬轨分化效果**：在 `xyz:NVDA|entropy:NVDA`（低滑点厚盘）与 `xyz:SNDK|entropy:SNDK`（高滑点/连亏）同场实盘中核对 `NVDA` 继续维持 `l2Band ~4 bps` 灵敏开仓，而连亏或超额飞行滑点（`ewmaSlippageBps > 2.8`）标的即时抬高开仓/翻仓轨、同时 `l2UnwindBand*` 保持未惩罚基线正常减仓不锁死。
+- **`4–10 bps` 收敛与倒挂成交拦截**：确认升级启动后 `L2_PARALLEL_IOC_SLIP_MIGRATED_KEY` 将原 `10–25 bps` 预设平滑迁为 `4–10 bps`，在 `httpMs = 700–1050 ms` 下开仓倒挂单笔亏损显著下降且低 `fillRate` 不再盲目放大滑点追价。
+- **惩罚期禁翻仓与 5 秒短窗波幅门禁**：核实 `l2FlipBlocked` 激活后仅通过 `cross_unwind`/`rolling_unwind` 平回零仓不再连续跨零反手挨打；美股 22:30 开盘短窗单腿急跳期间新开仓被 `5 秒中间价波幅过大` 暂缓且窗口滑过后自动恢复，存量持仓纯减仓零阻断（`L084`）。
+
 ## 原生跨所套利待实测
 
 待核实 Binance、Bybit、OKX 与 Variational 原生账户上的首次开平仓、部分成交后的实际对冲与断线恢复；针对 Variational 新增场所，另需实测 OLP 市价开平仓与实际成交滑点（含 `< 1 bp` `slipHeadroom` 拒绝发单路径）、运行中 `vr-token`/`vr-ll-token` 后台刷新与同钱包更新衔接、`cancelable: false` 场所超时转人工核对流程、以及 Variational（USDC）对三所（USDT）跨币结算保证金与实际收益口径。交易规则与操作入口见 [原生跨所套利](native-spread.md)。

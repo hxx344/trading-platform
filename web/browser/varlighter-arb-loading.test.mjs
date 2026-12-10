@@ -4,6 +4,11 @@ import test from 'node:test';
 import { localDexForward, varLighterViews } from '../../src/dex/host.ts';
 import { ARB_CONFIG_KEY, DEFAULT_ARB_CONFIG } from '../../src/varlighter/arb-adaptive.ts';
 import { createVarLighterEngine, SETTINGS_KEY } from '../../src/varlighter/engine.ts';
+import { createLiveKeysStore } from '../../src/varlighter/livekeys.ts';
+import {
+  DEFAULT_LIVE_EXEC, DEFAULT_LIVE_SETTINGS, LIVE_EXEC_BRAKES_KEY, LIVE_EXEC_KEY, LIVE_EXEC_MORE_KEY, LIVE_SETTINGS_KEY,
+} from '../../src/varlighter/live.ts';
+import { makeTempDir, removeTempDir } from '../../test/helpers/temp-dir.ts';
 import { openVarLighterStore } from '../../src/varlighter/store.ts';
 import { DEFAULT_GLOBAL } from '../../src/varlighter/strategy.ts';
 import { json, launchBrowser, mobile, nextRequest, openPage, serve, viewport } from './fixture.mjs';
@@ -34,9 +39,11 @@ async function waitUntil(pred, label, timeoutMs = 3_000) {
   }
 }
 
-async function createArbSite(t) {
+async function createArbSite(t, onStore = null, withLiveKeys = false) {
   const clock = Date.UTC(2026, 11, 10, 15, 0, 0);
   const store = openVarLighterStore(':memory:');
+  const keyDir = withLiveKeys ? makeTempDir('arb-browser-keys-') : null;
+  const liveKeys = keyDir ? createLiveKeysStore(keyDir) : undefined;
   const symbols = ['NVDA', 'AAPL'];
   const pairKeys = symbols.map(sym => `xyz:${sym}|entropy:${sym}`);
   const growthBySym = { NVDA: 'enabled', AAPL: 'enabled' };
@@ -54,9 +61,11 @@ async function createArbSite(t) {
   store.addSamples(pairKeys.flatMap(symbol =>
     Array.from({ length: 15 }, (_, i) => makeSample(symbol, clock - (20 - i) * 60_000)),
   ));
+  onStore?.(store, clock, pairKeys);
 
   const engine = createVarLighterEngine({
     store,
+    ...(liveKeys ? { liveKeys } : {}),
     now: () => clock,
     signerProblem: () => null,
     connect: () => ({ readyState: 1, onopen: null, onmessage: null, onclose: null, onerror: null, send() {}, close() {} }),
@@ -95,6 +104,7 @@ async function createArbSite(t) {
     tick();
     await loopPromise;
     engine.close();
+    if (keyDir) removeTempDir(keyDir);
   });
   await waitUntil(() => warmCalls >= 1, 'NVDA 启动预热');
 
@@ -187,6 +197,103 @@ test('DEX 自适应套利页与 /state 并发加载、优先采用 ArbView.setti
         await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth),
         `视口 ${size.width}×${size.height} 不应出现横向溢出`,
       );
+    }
+  } finally {
+    await browser.close();
+  }
+});
+
+test('DEX 自适应套利页：4–10 bps 宽哥预设、5 秒波幅熔断倍数、惩罚拆解与禁翻仓标签真实渲染（1280×800 与 390×844）', async t => {
+  const browser = await launchBrowser();
+  try {
+    for (const size of [viewport, mobile]) {
+      const { site } = await createArbSite(t, (store, clock, pairKeys) => {
+        store.setState(LIVE_SETTINGS_KEY, {
+          ...DEFAULT_LIVE_SETTINGS,
+          pairs: [pairKeys[0]],
+          limits: { ...DEFAULT_LIVE_SETTINGS.limits, perTradeUsd: 300, maxOpen: 8, slippageBps: 50 },
+        }, clock);
+        store.setState(LIVE_EXEC_KEY, { ...DEFAULT_LIVE_EXEC, openLegASlippageBps: 2, confirmMs: 0, autoSizeByBalance: true }, clock);
+        store.setState(LIVE_EXEC_MORE_KEY, { firstLeg: 'entropy', hedgeWaitSec: 3, hedgeRetryMs: 500, hedgeAbortBps: 10, hedgeEdgeBps: 1, revertMinNetBps: 0 }, clock);
+        store.setState(LIVE_EXEC_BRAKES_KEY, { hedgeQuietMs: 0, openQuoteMaxAgeMs: 15_000, openSignalMaxLagMs: 2_000, volatilityPauseBps: 100, volatilityPauseSec: 300, missPauseCount: 3, missPauseSec: 300, momentumBlockBps: 0 }, clock);
+        store.setState(ARB_CONFIG_KEY, {
+          ...DEFAULT_ARB_CONFIG,
+          enabled: true,
+          pairs: [pairKeys[0]],
+          profile: 'l2_band',
+          inventoryMode: 'rolling',
+          openMode: 'parallel_ioc',
+          l2HedgeMode: 'wide_ioc',
+          l2PreSendGuard: true,
+          l2ShortVolMult: 3,
+          clipUsd: 300,
+          maxPairNotionalUsd: 2000,
+          maxClipsPerPair: 8,
+          clipCooldownSec: 1,
+          clipStepBps: 0,
+          minIocSlippageBps: 4,
+          maxIocSlippageBps: 10,
+          minEntryBps: 5.5,
+          maxEntryBps: 50,
+          minExitBps: DEFAULT_ARB_CONFIG.minExitBps,
+          maxExitBps: DEFAULT_ARB_CONFIG.maxExitBps,
+          fundingWeight: DEFAULT_ARB_CONFIG.fundingWeight,
+          maxFundingTiltBps: DEFAULT_ARB_CONFIG.maxFundingTiltBps,
+          refreshSec: DEFAULT_ARB_CONFIG.refreshSec,
+        }, clock);
+        for (let i = 1; i <= 6; i++) {
+          store.saveLive({
+            id: `ui-loss-${i}`, paperId: `ui-loss-${i}`, symbol: pairKeys[0], direction: 'a_rich', ratio: 1,
+            state: 'closed', step: 'settle', openMode: 'parallel_ioc',
+            openedAt: clock - 120_000 - i * 10_000, updatedAt: clock - 60_000 - i * 10_000, closedAt: clock - 60_000 - i * 10_000,
+            a: { venue: 'xyz', symbol: 'xyz:NVDA', side: 'sell', qty: 1, entryQuote: 180, exitQty: 1, exitQuote: 180.4, feesUsd: 0.2, estimated: false },
+            b: { venue: 'entropy', symbol: 'io:NVDA', side: 'buy', qty: 1, entryQuote: 180, exitQty: 1, exitQuote: 179.6, feesUsd: 0.1, estimated: false },
+            plan: { qty: 1, limit: 180 }, pending: null, tries: 1, retryAt: 0, closeReason: 'stop', singleLeg: false, netUsd: -2.0, note: 'loss',
+            orders: [
+              { leg: 'a', role: 'openA', clientId: 100 + i, orderId: '', side: 'sell', qty: 1, limit: 180, reduceOnly: false, sentAt: clock - 120_000, confirmAt: clock - 119_000, filledQty: 1, avgPrice: 179.89, slippageBps: 6.0, latencyMs: 800 },
+              { leg: 'b', role: 'openB', clientId: 200 + i, orderId: '', side: 'buy', qty: 1, limit: 180, reduceOnly: false, sentAt: clock - 120_000, confirmAt: clock - 119_000, filledQty: 1, avgPrice: 180.11, slippageBps: 6.0, latencyMs: 800 },
+            ],
+            strategy: { notionalUsd: 180, entrySpread: 5, entryBaseline: 0, entryRegime: 'rth', aFeeBps: 0.9, bFeeBps: 0.2, estimated: false, arb: true, l2Band: true },
+          });
+        }
+      }, true);
+      const page = await openPage(t, browser, site, size);
+      const failedApi = [];
+      page.on('response', res => {
+        if (res.url().includes('/api/varlighter/') && res.status() >= 400) failedApi.push(`${res.status()} ${res.url()}`);
+      });
+      const consoleErrors = [];
+      page.on('console', msg => {
+        const txt = msg.text();
+        if (msg.type() === 'error' && !txt.includes('status of 404 (Not Found)')) consoleErrors.push(txt);
+      });
+
+      await page.goto(`${site.origin}/#/varlighter/arb`);
+      await page.getByRole('heading', { name: '自适应参数量化示波器' }).waitFor();
+
+      const kuange = page.getByLabel('宽哥实盘 1:1 预设同步');
+      await kuange.getByText(/4–10 bps/).waitFor();
+      await kuange.getByText(/5 秒短窗波幅门禁/).waitFor();
+
+      await page.locator('details.vl-arb-adv summary').click();
+      const shortVolInput = page.locator('label.vl-field', { hasText: '5 秒波幅熔断倍数' }).locator('input');
+      assert.equal(await shortVolInput.inputValue(), '3');
+
+      await page.getByText(/基准 = max\(成本底线, .*\) \+ 遥测惩罚/).waitFor();
+      await page.getByRole('button', { name: '明细' }).first().click();
+      await page.getByText(/含超额滑点 \+6\.4/).waitFor();
+      await page.getByText('惩罚期禁用（仅纯减仓）').waitFor();
+
+      const layoutCheck = await page.evaluate(() => ({
+        overflow: document.documentElement.scrollWidth > innerWidth,
+        inlineStyles: document.querySelectorAll('.vl-arb-kuange [style], .vl-arb-detail [style], .vl-arb-adv [style]').length,
+        hasNan: document.body.innerText.includes('NaN'),
+      }));
+      assert.equal(layoutCheck.overflow, false, `视口 ${size.width}×${size.height} 不应出现横向溢出`);
+      assert.equal(layoutCheck.inlineStyles, 0, '严禁内联 style 属性');
+      assert.equal(layoutCheck.hasNan, false, '页面文本不应包含 NaN');
+      assert.deepEqual(failedApi, [], '不应出现失败的 /api/varlighter/* 请求');
+      assert.deepEqual(consoleErrors, [], `不应有控制台 error：${consoleErrors.join('; ')}`);
     }
   } finally {
     await browser.close();

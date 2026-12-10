@@ -87,7 +87,7 @@ function harness(t: test.TestContext) {
     /** 交易所那边的真实持仓（场所:代码 → 带符号数量）。 */ book: new Map<string, number>(),
     available: { lighter: 1000, rh: 1000, entropy: 1000, xyz: 1000 } as Record<LiveVenue, number>,
     /** 定时读到账户的时刻：不设就是此刻，null 为还没读到。 */ accountAt: {} as Partial<Record<LiveVenue, number | null>>,
-    readFails: false, fees: { lighter: 2, rh: 2, entropy: 5, xyz: 5 } as Record<LiveVenue, number>,
+    readFails: false, /** 设了就让现读账户挂起到它 resolve（模拟读的期间状态变化）。 */ readGate: null as Promise<void> | null, fees: { lighter: 2, rh: 2, entropy: 5, xyz: 5 } as Record<LiveVenue, number>,
     place: { lighter: [], rh: [], entropy: [], xyz: [] } as Record<LiveVenue, Script[]>, resolve: { lighter: [], rh: [], entropy: [], xyz: [] } as Record<LiveVenue, ResolveOutcome[]>, stopped: false,
     resolveGate: {} as Partial<Record<LiveVenue, Promise<void>>>,
     realTrader: {} as Partial<Record<LiveVenue, VenueTrader>>,
@@ -152,7 +152,7 @@ function harness(t: test.TestContext) {
       quote,
       takerFeeBps: info => s.fees[info.venue as LiveVenue],
       account: venue => { const at = s.accountAt[venue]; return at === null ? null : { at: at ?? s.clock, snapshot: snapshot(venue) }; },
-      readAccount: async venue => { s.reads.push(venue); if (s.readFails) throw new Error('HTTP 500'); return snapshot(venue); },
+      readAccount: async venue => { s.reads.push(venue); if (s.readGate) await s.readGate; if (s.readFails) throw new Error('HTTP 500'); return snapshot(venue); },
       signalFor: () => new AbortController().signal,
     });
     s.traders.push(live);
@@ -1276,6 +1276,47 @@ test('外部平仓判定的失败场景：换了账户不结束；现读失败�
   await m.run(fourth, 30_000);
   assert.deepEqual([fourth.view().positions.length, m.trades(fourth).length], [1, 0], '读的期间开了实盘，不按外部平仓结束');
   m.check();
+
+  // 第一次现读归零、第二次现读仍有持仓（第一次是残缺读数）：不结束；之后真的归零才重新两次确认。
+  const n = harness(t), fifth = n.boot();
+  n.enable(fifth, [NVDA]);
+  await n.open(fifth, NVDA);
+  fifth.update({ on: false }, () => true);
+  await n.run(fifth, 15_000);
+  const held = new Map(n.s.book);
+  n.s.book.clear();
+  const firstFlat = n.s.reads.length;
+  while (n.s.reads.length < firstFlat + 2) await n.step(fifth, 1_000);
+  for (const [key, value] of held) n.s.book.set(key, value);
+  await n.run(fifth, 25_000);
+  assert.deepEqual([fifth.view().positions.length, n.trades(fifth).length], [1, 0], '第二次读到持仓就不结束');
+  n.s.book.clear();
+  await n.run(fifth, 25_000);
+  assert.equal(n.trades(fifth)[0]!.closeReason, 'external');
+  n.check();
+
+  // 确认那次现读挂起期间：手动平仓（持仓转平仓中、发单）或凭据换了账户，这次读数作废，不按外部平仓结束。
+  for (const change of ['close', 'keys'] as const) {
+    const q = harness(t), sixth = q.boot();
+    q.enable(sixth, [NVDA]);
+    await q.open(sixth, NVDA);
+    sixth.update({ on: false }, () => true);
+    await q.run(sixth, 15_000);
+    q.s.book.clear();
+    const before = q.s.reads.length;
+    while (q.s.reads.length < before + 2) await q.step(sixth, 1_000);
+    let release!: () => void;
+    q.s.readGate = new Promise(resolve => { release = resolve; });
+    while (q.s.reads.length < before + 3) await q.step(sixth, 1_000);
+    const id = q.position(sixth).id;
+    if (change === 'close') sixth.close({ id });
+    else q.s.keys = { ...ALL_KEYS, lighter: { ...ALL_KEYS.lighter!, accountIndex: ACCOUNT + 1 } };
+    q.s.readGate = null;
+    release();
+    await q.run(sixth, 5_000);
+    assert.ok(!q.trades(sixth).some(row => row.closeReason === 'external'), `${change}：读的期间状态变了，不按外部平仓结束`);
+    q.check();
+  }
 
   // 结算写库失败：等待保存结算，期间不停止、不再估价，恢复后续做且估价不变。
   const k = harness(t), third = k.boot();

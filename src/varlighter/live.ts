@@ -265,6 +265,7 @@ export interface LiveDeps {
   takerFeeBps(leg: LegInfo): number;
   /** 最近一次定时读到的账户。 */ account(venue: LiveVenue): { at: number; snapshot: AccountSnapshot } | null;
   /** 现读意图原账户的持仓。 */ readAccount(venue: LiveVenue, signal: AbortSignal, accounts: LiveKeys): Promise<AccountSnapshot>;
+  /** 只读持仓的轻量现读（外部平仓确认用，保证金字段可能不可用）；没有时用 readAccount。 */ readPositions?(venue: LiveVenue, signal: AbortSignal, accounts: LiveKeys): Promise<AccountSnapshot>;
   /** Lighter / RH 私有订单 WS 状态。 */ privateStreams?: () => Partial<Record<'lighter' | 'rh', LighterPrivateStatus>>;
   /** Entropy / XYZ 共用 WS 下单通道状态。 */ entropyExec?: () => EntropyExecStatus | null;
   /** 有成交或人工处理后的配对冷却时间。未开成按实盘执行设置取值。 */
@@ -328,6 +329,8 @@ const ACCOUNT_BLIND_ALERT_MS = 10 * 60_000;
 const ACCOUNT_FRESH_MS = 3 * 60_000, RECONCILE_MS = 60_000, RECONCILE_SETTLE_MS = 10_000;
 /** 实盘关闭且有持仓时，每这么久现读一次两边账户看是否已在交易所手动平掉；第一次看到归零后隔这么久再现读一次确认。 */
 export const EXTERNAL_PROBE_MS = 10_000, EXTERNAL_CONFIRM_MS = 3_000;
+/** 现读失败时按次数加倍退避，最长这么久；失败日志最多这么久记一条。 */
+const EXTERNAL_PROBE_MAX_BACKOFF_MS = 5 * 60_000, EXTERNAL_PROBE_LOG_MS = 10 * 60_000;
 const isLiveVenue = (venue: string): venue is LiveVenue => venue === 'lighter' || venue === 'rh' || venue === 'entropy' || venue === 'xyz';
 const ARB_REVERT_MIN_COOLDOWN_MS = 3_000;
 const dayStart = (time: number) => Math.floor(time / 86_400_000) * 86_400_000;
@@ -701,7 +704,7 @@ export function createLiveTrader(deps: LiveDeps) {
    */
   let externalFlat: { key: string; reads: Map<LiveVenue, number> } | null = null;
   /** 现读确认：上一次现读看到归零的那组持仓与那次读完的时刻；下一次现读须在它之后发起。 */
-  let probeFlat: { key: string; doneAt: number } | null = null, nextExternalProbe = 0, probing = false;
+  let probeFlat: { key: string; doneAt: number } | null = null, nextExternalProbe = 0, probing = false, probeFailures = 0, probeLoggedAt = -Infinity;
 
   const saveRuntime = () => { try { (store.saveLiveState ?? store.setState)(LIVE_RUNTIME_KEY, runtime, now()); } catch (error) { log(`varlighter: 实盘运行状态保存失败：${message(error)}`); } };
   const event = (symbol: string | null, text: string) => { try { store.event(now(), 'live', symbol, text); } catch (error) { log(`varlighter: 实盘事件写入失败：${message(error)}`); } };
@@ -2775,7 +2778,8 @@ export function createLiveTrader(deps: LiveDeps) {
    */
   async function probeExternal(): Promise<void> {
     const time = now();
-    if (probing || settings.on || time < nextExternalProbe || deps.stopped?.()) return;
+    if (settings.on || deps.stopped?.()) { probeFlat = null; return; }
+    if (probing || time < nextExternalProbe) return;
     const inFlight = (list: readonly LivePosition[]) => list.some(position => position.state === 'opening' || position.state === 'closing' || position.pending || position.pendingB);
     const positions = [...active.values()];
     if (!positions.length || inFlight(positions) || time < lastOperationAt + RECONCILE_SETTLE_MS) { probeFlat = null; return; }
@@ -2788,9 +2792,18 @@ export function createLiveTrader(deps: LiveDeps) {
     const operationAt = lastOperationAt;
     let snapshots: Map<LiveVenue, AccountSnapshot>;
     try {
-      snapshots = new Map(await Promise.all([...venues].map(async venue => [venue, await deps.readAccount(venue, deps.signalFor(), keys)] as const)));
-    } catch {
+      const read = deps.readPositions ?? deps.readAccount;
+      snapshots = new Map(await Promise.all([...venues].map(async venue => [venue, await read(venue, deps.signalFor(), keys)] as const)));
+      probeFailures = 0;
+    } catch (error) {
       probeFlat = null;
+      probeFailures++;
+      // 限流或接口故障时退避，不持续挤占同机其他模块的请求额度；定时对账仍兜底。
+      nextExternalProbe = now() + Math.min(EXTERNAL_PROBE_MAX_BACKOFF_MS, EXTERNAL_PROBE_MS * 2 ** probeFailures);
+      if (now() - probeLoggedAt >= EXTERNAL_PROBE_LOG_MS) {
+        probeLoggedAt = now();
+        log(`varlighter: 外部平仓现读账户失败（连续 ${probeFailures} 次），退回定时对账：${scrub(message(error))}`);
+      }
       return;
     } finally { probing = false; }
     const doneAt = now(), currentKeys = deps.keys.read().keys, current = [...active.values()];
@@ -2807,7 +2820,8 @@ export function createLiveTrader(deps: LiveDeps) {
     const { gone } = flatGroups(current, selfFlat, currentKeys);
     if (!gone.length) { probeFlat = null; return; }
     const key = gone.map(position => position.id).sort().join(',');
-    if (probeFlat?.key === key && time >= probeFlat.doneAt) {
+    // 第二次现读须在第一次读完之后发起，且相隔不超过两个现读周期（中间开过实盘或退避过就重来）。
+    if (probeFlat?.key === key && time >= probeFlat.doneAt && time - probeFlat.doneAt <= 2 * EXTERNAL_PROBE_MS) {
       probeFlat = null;
       // 已在等待保存结算的由 advance() 续做，不重复估价。
       for (const position of gone) if (!position.finishPending) closeExternally(position);

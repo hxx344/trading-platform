@@ -37,7 +37,7 @@ import { TICK_DB_FILE, TICK_SEQ, openTickReader, type TickReader } from './tick-
 import { createOrderBencher } from './order-bench.ts';
 import { createAccountCurveReader } from './account-curve-cache.ts';
 import { sampleExtrema } from './account-curves.ts';
-import { ACCOUNT_HISTORY_LIMIT, ACCOUNT_HISTORY_WINDOW_MS, ACCOUNT_VENUES, COLLATERAL_ASSET, fetchAccount, fetchAccountHistory, type AccountFunding, type AccountHistorySnapshot, type AccountSnapshot, type AccountTrade, type AccountVenue } from './accounts.ts';
+import { ACCOUNT_HISTORY_LIMIT, ACCOUNT_HISTORY_WINDOW_MS, ACCOUNT_VENUES, COLLATERAL_ASSET, fetchAccount, fetchAccountHistory, fetchPositions, type AccountFunding, type AccountHistorySnapshot, type AccountSnapshot, type AccountTrade, type AccountVenue } from './accounts.ts';
 import { writeDexChange, type DexCommandWrite } from '../dex/command-write.ts';
 import { createDexCommandStore } from '../dex/command-store.ts';
 import { KEY_VENUES, configuredVenues, type DexAccounts, type DexAccountsSource, type KeyVenue } from '../dex/keys.ts';
@@ -1208,6 +1208,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     takerFeeBps: leg => legFeeBps(settings.global, leg.venue, leg.market.takerFeeBps) ?? 0,
     account: venue => { const read = accountReads.get(venue); return read && read.hash === accountHashOf(venue, liveKeys.read().keys) && read.at !== null && read.snapshot ? { at: read.at, snapshot: read.snapshot } : null; },
     readAccount: (venue, signal, accounts) => fetchAccount(fetchImpl, signal, venue, accounts),
+    readPositions: (venue, signal, accounts) => fetchPositions(fetchImpl, signal, venue, accounts),
     privateStreams: () => {
       const out: Partial<Record<'lighter' | 'rh', LighterPrivateStatus>> = {};
       for (const [venue, entry] of privateStreams) out[venue] = entry.stream.status();

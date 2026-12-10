@@ -454,6 +454,20 @@ export function parseLighterPnl(value: unknown): AccountPnlPoint[] {
   return [...byTime.values()].sort((a, b) => a.at - b.at);
 }
 
+/**
+ * 只为核对持仓的轻量读取：Entropy / XYZ 只读 clearinghouseState（权重 2），不读账户模式与现货余额，保证金字段在统一账户下不可用；
+ * Lighter 本来就只有一个请求，同 fetchAccount。用于实盘关闭时的外部平仓现读（docs/dexspread.md 第 80.5 节）。
+ */
+export async function fetchPositions(fetchImpl: FetchLike, signal: AbortSignal, venue: AccountVenue, accounts: DexAccounts): Promise<AccountSnapshot> {
+  if (venue === 'entropy' || venue === 'xyz' || venue === 'entropy_scalp') {
+    const account = venue === 'entropy_scalp' ? accounts.entropy_scalp : venue === 'xyz' ? (accounts.xyz ?? accounts.entropy) : accounts.entropy;
+    if (!account) throw new Error('没有配置账户');
+    const dex = venue === 'xyz' ? XYZ_ENDPOINTS.dex : ENTROPY_ENDPOINTS.dex;
+    return parseEntropyAccount(await readJson(fetchImpl, ENTROPY_ENDPOINTS.info, signal, ACCOUNT_LIMIT, {}, { type: 'clearinghouseState', user: account.address, dex }));
+  }
+  return fetchAccount(fetchImpl, signal, venue, accounts);
+}
+
 export async function fetchAccount(fetchImpl: FetchLike, signal: AbortSignal, venue: AccountVenue, accounts: DexAccounts): Promise<AccountSnapshot> {
   if (venue === 'entropy' || venue === 'xyz' || venue === 'entropy_scalp') {
     const account = venue === 'entropy_scalp' ? accounts.entropy_scalp : venue === 'xyz' ? (accounts.xyz ?? accounts.entropy) : accounts.entropy;

@@ -881,7 +881,10 @@ export function createExDivEngine(options: ExDivEngineOptions) {
       throw new ContractError(404, 'event_not_found', '除息事件不存在');
     }
 
-    if (preview.requiresUnverifiedConfirm && !confirmUnverifiedExemption) {
+    // 按下单时重读的事件判定：预览后豁免名单被缩小时，旧预览不得绕过人工确认
+    const needsUnverifiedConfirm = preview.requiresUnverifiedConfirm
+      || (preview.action === 'open' && preview.mode === 'live' && event.exemptionStatus === 'unverified');
+    if (needsUnverifiedConfirm && !confirmUnverifiedExemption) {
       recordRejected(requestId, subject, operation, 'invalid_request', '未确认豁免名单风险', pHash);
       throw new ContractError(400, 'unverified_exemption_required', '该标的不在当前 Binance 豁免名单中，请勾选确认后再提交实盘委托');
     }

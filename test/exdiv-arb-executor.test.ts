@@ -301,6 +301,19 @@ test('实盘双腿编排：豁免未核实门禁、L205 外部冲突、Leg1 部�
     (err: unknown) => err instanceof ContractError && err.code === 'unverified_exemption_required',
   );
 
+  // 2b. 预览时已核实，执行前名单被缩小 → 旧预览不得绕过人工确认
+  const sqqqPrv = await engine.previewOpen({ eventId: 'seed-b-sqqq-tqqq-2026-12-23', notionalLeg1Usd: 500, mode: 'live' }, new AbortController().signal);
+  assert.equal(sqqqPrv.requiresUnverifiedConfirm, false);
+  const fullList = store.getSettings().exemptSymbols;
+  const shrunk = engine.saveSettings({ expectedRevision: 2, settings: { exemptSymbols: fullList.filter(s => s !== 'SQQQUSDT') } }, 'req-shrink', 'sess-1');
+  const placedBefore = placed.length;
+  await assert.rejects(
+    () => engine.executeOpen({ requestId: 'req-sqqq-stale', previewId: sqqqPrv.previewId }, 'req-sqqq-stale', 'sess-1', new AbortController().signal),
+    (err: unknown) => err instanceof ContractError && err.code === 'unverified_exemption_required',
+  );
+  assert.equal(placed.length, placedBefore);
+  engine.saveSettings({ expectedRevision: shrunk.revision, settings: { exemptSymbols: fullList } }, 'req-restore', 'sess-1');
+
   // 3. Leg 1 部分成交（50%）→ Leg 2 按 50% 实际成交名义对冲，并且 L205 busySymbols 与 oilSwitchBlockers 生效
   binanceBehavior = (symbol, qty) => {
     if (symbol === 'SOXSUSDT') {

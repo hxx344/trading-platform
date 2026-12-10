@@ -238,7 +238,9 @@ export function openExDivStore(dataDir: string, now: () => number = Date.now): E
   function readSettings(): ExDivSettings {
     const row = db.prepare('SELECT json FROM settings WHERE id = 1').get() as { json: string } | undefined;
     const merged = row ? { ...defaultExDivSettings(now()), ...(JSON.parse(row.json) as Partial<ExDivSettings>) } : defaultExDivSettings(now());
-    if (!Array.isArray(merged.exemptSymbols)) merged.exemptSymbols = defaultExDivSettings(now()).exemptSymbols;
+    merged.exemptSymbols = Array.isArray(merged.exemptSymbols)
+      ? merged.exemptSymbols.filter((s): s is string => typeof s === 'string')
+      : defaultExDivSettings(now()).exemptSymbols;
     return merged;
   }
 

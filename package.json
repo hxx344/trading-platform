@@ -1,9 +1,9 @@
 {
   "name": "trading-platform",
-  "version": "0.257.1",
+  "version": "0.257.2",
   "private": true,
   "type": "module",
-  "description": "统一交易平台：原油、海力士、金油与原生跨所双腿执行，期权、接针、MEV、行情监控与资产账本",
+  "description": "缁熶竴浜ゆ槗骞冲彴锛氬師娌广€佹捣鍔涘＋銆侀噾娌逛笌鍘熺敓璺ㄦ墍鍙岃吙鎵ц锛屾湡鏉冦€佹帴閽堛€丮EV銆佽鎯呯洃鎺т笌璧勪骇璐︽湰",
   "engines": {
     "node": ">=24.15.0"
   },

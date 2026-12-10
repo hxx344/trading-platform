@@ -213,6 +213,48 @@ test('computeYtExpectedCashYieldUsd 与 buildCapYtSnapshot 计算现金收益、
   assert.ok((expanded.expectedTotalCap ?? 0) > snap.position.accruedCap);
 });
 
+test('Cap YT 已累计 $CAP 按整点快照时持有 YT 外推到当前，与官网 ticking 口径一致', () => {
+  const asOfMs = CAP_YT_CAMPAIGN.startMs + 14 * 86_400_000;
+  const now = asOfMs + 30 * 60_000;
+  const perMs = 15_000_000 / (CAP_YT_CAMPAIGN.maturityMs - CAP_YT_CAMPAIGN.startMs);
+  const asOf = new Date(asOfMs).toISOString();
+  const snap = buildCapYtSnapshot({
+    now,
+    staleAfterMs: 180_000,
+    assetEnabled: true,
+    assetImported: true,
+    positionsStatus: 'ok',
+    positionsError: null,
+    campaign: { asOf, startMs: CAP_YT_CAMPAIGN.startMs, maturityMs: CAP_YT_CAMPAIGN.maturityMs, capTotal: 15_000_000, ytTotal: 20_000_000, holders: 60, cumulativeCapAllocated: 2_000_000 },
+    market: { ytPriceUsd: 0.03, ptPriceUsd: 0.97, syPriceUsd: 1.09, impliedApy: 0.12, underlyingApy: 0.05, liquidityUsd: 1, volume24hUsd: 1, totalTvlUsd: 1, capPriceUsd: 0.1, capPriceSource: 'test' },
+    onchainTotalSupply: 20_000_000,
+    funding: [],
+    wallets: [
+      // eligibleYt 是快照时持有量；链上已加仓的部分不计入外推
+      { walletId: W1_ID, name: '主力', label: '1a2b', unreadable: false, onchainYt: 2_000_000, eligibleYt: 1_000_000, accruedCap: 200, allocatedShare: 0.0001, asOf, costUsd: null, error: null },
+      { walletId: W2_ID, name: '新仓', label: '3c4d', unreadable: false, onchainYt: 500_000, eligibleYt: 0, accruedCap: 0, allocatedShare: 0, asOf, costUsd: null, error: null },
+    ],
+    autoHedges: [],
+    manualHedges: [],
+    sources: {
+      rpc: { ok: true, at: now, error: null },
+      cap: { ok: true, at: now, error: null },
+      pendle: { ok: true, at: now, error: null },
+      price: { ok: true, at: now, error: null },
+      asset: { ok: true, at: now, error: null },
+    },
+    storage: { degraded: false, error: null },
+  });
+  const elapsed = 30 * 60_000;
+  const w1 = 200 + (1_000_000 / 20_000_000) * perMs * elapsed;
+  assert.ok(Math.abs((snap.wallets[0]!.accruedCap ?? 0) - w1) < 1e-3);
+  assert.equal(snap.wallets[1]!.accruedCap, 0);
+  assert.ok(Math.abs(snap.position.accruedCap - w1) < 0.01);
+  const cumulative = 2_000_000 + perMs * elapsed;
+  assert.ok(Math.abs((snap.campaign.cumulativeCapAllocated ?? 0) - cumulative) < 0.01);
+  assert.ok(Math.abs((snap.campaign.remainingCapPool ?? 0) - (15_000_000 - cumulative)) < 0.01);
+});
+
 test('extractCapShortHedgesFromAsset 正确处理币本位、OKX 线性张数与反向 USD 合约，跳过缺乘数/缺价/多单与离线账户', () => {
   const iso = new Date().toISOString();
   const positions: HubPositions = {

@@ -393,8 +393,20 @@ export function buildCapYtSnapshot(input: BuildCapYtSnapshotInput): CapYtSnapsho
 
   const ytTotal = finiteNonNeg(campaign.ytTotal);
   const onchainTotalSupply = finiteNonNeg(input.onchainTotalSupply);
-  const cumulativeCapAllocated = finiteNonNeg(campaign.cumulativeCapAllocated);
   const apiPool = finiteNonNeg(campaign.capTotal);
+  // Cap 官方接口只给整点快照；官网按快照时持有的 YT 线性外推到当前（"ticking since"）。
+  // 这里同口径外推，否则已累计 $CAP 最多滞后 1 小时的释放量。
+  const emittingPool = apiPool ?? CAP_YT_CAMPAIGN.baseCapPool;
+  const emissionPerMs = emittingPool / Math.max(1, maturityAt - startAt);
+  const accrualEnd = Math.min(now, maturityAt);
+  const msSinceSnapshot = (asOf: string | null): number => {
+    const t = asOf ? Date.parse(asOf) : Number.NaN;
+    return Number.isFinite(t) ? Math.max(0, accrualEnd - Math.max(t, startAt)) : 0;
+  };
+  const snapshotCumulative = finiteNonNeg(campaign.cumulativeCapAllocated);
+  const cumulativeCapAllocated = snapshotCumulative !== null
+    ? Math.min(Math.max(emittingPool, snapshotCumulative), snapshotCumulative + emissionPerMs * msSinceSnapshot(campaign.asOf))
+    : null;
   const currentPoolCap = ytTotal !== null && ytTotal >= CAP_YT_CAMPAIGN.expansionYtThreshold
     ? Math.max(apiPool ?? CAP_YT_CAMPAIGN.baseCapPool, CAP_YT_CAMPAIGN.expandedCapPool)
     : (apiPool ?? CAP_YT_CAMPAIGN.baseCapPool);
@@ -422,7 +434,10 @@ export function buildCapYtSnapshot(input: BuildCapYtSnapshotInput): CapYtSnapsho
   const wallets: CapYtWalletView[] = input.wallets.map(w => {
     const onchain = finiteNonNeg(w.onchainYt);
     const eligible = finiteNonNeg(w.eligibleYt);
-    const accrued = finiteNonNeg(w.accruedCap);
+    const accruedSnapshot = finiteNonNeg(w.accruedCap);
+    const accrued = accruedSnapshot !== null && eligible !== null && eligible > 0 && ytTotal !== null && ytTotal > 0
+      ? accruedSnapshot + (eligible / ytTotal) * emissionPerMs * msSinceSnapshot(w.asOf)
+      : accruedSnapshot;
     const pendingEligibility = onchain !== null && onchain > 1 && (eligible === null || onchain - eligible > 1);
     const effectiveYt = eligible !== null && eligible > 0 ? eligible : (onchain ?? 0);
     const costUsd = finiteNonNeg(w.costUsd);

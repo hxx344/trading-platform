@@ -4,7 +4,7 @@
 
 - **目标**：在 `trading-platform` 的「链上」工作区新增独立监控模块 **`#/cap-yt`**（`Cap YT`），实时跟踪以太坊主网 Cap Pendle `YT-stcUSD`（到期日 `2027-03-18 00:00:00 UTC`）的：
   1. **我的 YT 仓位**：自动复用「资产」模块中已配置的 EVM 钱包地址（`evm-wallets`），对比链上实时 `YT-stcUSD.balanceOf()` 与 Cap 官方每小时统计的合格 YT 余额（`eligibleYt`），结合手动录入的投入成本（USDC）计算当前市值、剩余到期天数、扣 5% Pendle 收益费后的预期到期现金息与净燃烧成本。
-  2. **已累计 `$CAP` 奖励**：直读 Cap 官方公开账户接口（`GET /v1/pendle-campaign/1/accounts/{address}`）按钱包汇总已分配的 `$CAP` 数量及 `asOf` 快照时间。
+  2. **已累计 `$CAP` 奖励**：直读 Cap 官方公开账户接口（`GET /v1/pendle-campaign/1/accounts/{address}`）按钱包汇总已分配的 `$CAP` 数量及 `asOf` 快照时间。官方接口只给整点快照，官网按快照时持有的合格 YT 线性外推到当前（"ticking since"），本模块同口径外推：`accruedCap = 快照值 + eligibleYt / ytTotal × capTotal / 活动总时长 × (now − asOf)`，全网累计已发与剩余待释放池同样按 `capTotal / 活动总时长 × (now − asOf)` 外推，截止到期日；快照后新加仓的 YT 要等下一个整点快照才计入。
   3. **预期到期总奖励与情景矩阵**：基于已累计 `$CAP`、剩余活动时长、全网当前合格 YT 规模及多档稀释情景（当前 / `25M` / `35M` / `50M` / `60M` / 达 `$65M` 触发 `25M $CAP` 扩容档）测算预期到期总 `$CAP`、按实时 `$CAP` 价格折算的 USD 收益、净盈亏、ROI 与保本 `$CAP` 价格。
   4. **已对冲部分与资金费率**：自动读取资产模块已连接交易所的 `CAP` 永续空单持仓（`asset.positions()`），并支持在本模块独立库中补充/编辑手动外部对冲单与每钱包 YT 投入成本，实时汇总总对冲 `CAP` 数量、对已累计/预期总奖励的对冲覆盖率、净未对冲敞口、加权空单均价、已锁定盈亏与多所 `CAP` 资金费率（Gate、Lighter、Variational 及平台永续行情）。
   5. **全网活动与行情趋势**：展示 Cap 官方活动全网参与计算奖励的合格 YT 数量、持有人数、全网累计已发 `$CAP`、日均释放速率、距 `$65M` 扩容门槛进度、链上 `YT.totalSupply()`、Pendle V2 `Implied APY` / `Underlying APY` / YT 价格 / 池流动性 / 24h 成交量，以及全网合格 YT 与累计释放曲线图。

@@ -308,6 +308,9 @@ export function createExDivAccounts(options: ExDivAccountsOptions): ExDivAccount
       if (options.verifyBinance) {
         await options.verifyBinance({ apiKey, apiSecret }, accountMode, signal);
       }
+      // 落盘前再复核一次活跃实盘守卫，防止异步校验期间新开实盘（TOCTOU）
+      const busyAfterVerify = options.activeLiveGuard?.('binance-dedicated');
+      if (busyAfterVerify) throw new ContractError(409, 'account_busy', busyAfterVerify);
       const record: SavedBinanceAccount = {
         version: 1,
         apiKey,
@@ -370,6 +373,8 @@ export function createExDivAccounts(options: ExDivAccountsOptions): ExDivAccount
       if (others.has(verified.agent.toLowerCase())) {
         throw new ContractError(409, 'hl_signer_conflict', '该 Hyperliquid API 钱包已被平台其他模块占用，请为除息套利生成独立的 API 钱包私钥以防 nonce 冲突');
       }
+      const busyAfterVerify = options.activeLiveGuard?.('hl-xyz');
+      if (busyAfterVerify) throw new ContractError(409, 'account_busy', busyAfterVerify);
 
       const record: SavedHlAccount = {
         version: 1,

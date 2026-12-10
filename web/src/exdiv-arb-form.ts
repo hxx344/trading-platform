@@ -120,7 +120,7 @@ export function defaultEventDraft(path: ExDivPath = 'B'): EventDraft {
   };
 }
 
-const BN_SYMBOL_RE = /^[A-Z0-9]{2,20}USDT$/;
+const BN_SYMBOL_RE = /^[A-Z0-9]{2,16}USDT$/;
 const HL_XYZ_SYMBOL_RE = /^xyz:[A-Z0-9]{1,16}$/;
 
 function isValidYmd(ymd: string): boolean {

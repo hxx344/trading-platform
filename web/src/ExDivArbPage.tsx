@@ -272,7 +272,7 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
       if (seq !== openPreviewSeqRef.current || !isAlive()) return;
       handleError(err, '生成双腿开仓预览失败');
     } finally {
-      if (seq === openPreviewSeqRef.current && isAlive()) setBusyKey(null);
+      if (isAlive()) setBusyKey(curr => (curr === 'preview-open' ? null : curr));
     }
   };
 
@@ -359,6 +359,9 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
         }),
         { accepts: r => Boolean(r?.id) },
       );
+      if (res.state === 'submitted') {
+        setRuleDraft(autoRuleToDraft(res.value, selectedEventId, state.settings));
+      }
       setRuleDirty(false);
       await refresh();
       if (res.state === 'recovered') {
@@ -391,7 +394,8 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
 
   const onPreviewClose = async (pos: ExDivPosition) => {
     const seq = ++closePreviewSeqRef.current;
-    setBusyKey(`prv-close-${pos.id}`);
+    const closeBusyKey = `prv-close-${pos.id}`;
+    setBusyKey(closeBusyKey);
     setBanner(null);
     try {
       const prv = await api<ExDivPreview>('/api/exdiv-arb/preview/close', { body: { positionId: pos.id } });
@@ -402,7 +406,7 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
       if (seq !== closePreviewSeqRef.current || !isAlive()) return;
       handleError(err, '生成平仓预览失败');
     } finally {
-      if (seq === closePreviewSeqRef.current && isAlive()) setBusyKey(null);
+      if (isAlive()) setBusyKey(curr => (curr === closeBusyKey ? null : curr));
     }
   };
 

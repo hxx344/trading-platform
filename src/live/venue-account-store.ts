@@ -311,6 +311,7 @@ export function createVenueAccountStore<
           let verified: TVerified;
           try { verified = await verifyInput(input, verifying.signal); }
           catch (error) {
+            if (error instanceof ContractError) throw error;
             if (error instanceof Error && isDeniedError(error)) throw new ContractError(400, codes.denied, error.message);
             const message = error instanceof Error && /^暂时无法/.test(error.message)
               ? (maxUnavailableLength !== undefined ? error.message.slice(0, maxUnavailableLength) : error.message)

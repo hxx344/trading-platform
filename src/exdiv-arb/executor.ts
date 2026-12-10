@@ -1161,7 +1161,7 @@ export function createExDivEngine(options: ExDivEngineOptions) {
             latestQuote?.leg2?.bid ?? preview.leg2.referencePrice,
             latestQuote?.leg2?.ask ?? preview.leg2.referencePrice,
             leg2.side,
-            Math.min(150, settings.maxSlippageBp * 1.5),
+            Math.min(300, Math.max(settings.maxSlippageBp, settings.maxSlippageBp * 1.5)),
           );
           const retryLeg: ExDivJobLeg = {
             ...leg2,
@@ -1279,7 +1279,9 @@ export function createExDivEngine(options: ExDivEngineOptions) {
         ) * 100) / 100;
         const rem1 = Math.max(0, Number(p.leg1Qty) - filled1);
         const rem2 = Math.max(0, Number(p.leg2Qty) - filled2);
-        const fullyClosed = leg1.status === 'filled' && activeLeg2.status === 'filled' && rem1 <= 1e-9 && rem2 <= 1e-9;
+        const leg1Zero = rem1 <= 1e-9;
+        const leg2Zero = rem2 <= 1e-9;
+        const fullyClosed = leg1.status === 'filled' && activeLeg2.status === 'filled' && leg1Zero && leg2Zero;
         if (fullyClosed) {
           position = {
             ...p,
@@ -1290,8 +1292,34 @@ export function createExDivEngine(options: ExDivEngineOptions) {
             closedAt: t,
             updatedAt: t,
           };
+        } else if (leg1Zero !== leg2Zero) {
+          // 单腿已清零而另一腿残留零头（避免回落 open 后因 previewClose 拒零而死锁），转人工核对并保留 L205 锁
+          const rem1Text = leg1Zero ? '0' : (rem1.toFixed(8).replace(/0+$/, '').replace(/\.$/, '') || '0');
+          const rem2Text = leg2Zero ? '0' : (rem2.toFixed(8).replace(/0+$/, '').replace(/\.$/, '') || '0');
+          const reason = `部分平仓后单腿已清零而另一腿仍有残余敞口（剩余 ${leg1.symbol} ${rem1Text} / ${activeLeg2.symbol} ${rem2Text}），已转人工核对并保持 L205 锁定`;
+          position = {
+            ...p,
+            status: 'attention',
+            leg1Qty: rem1Text,
+            leg2Qty: rem2Text,
+            notionalLeg1Usd: Math.round(rem1 * p.leg1EntryPrice * 100) / 100,
+            realizedPnlUsd: Math.round(((p.realizedPnlUsd ?? 0) + partRealized) * 100) / 100,
+            attentionReason: reason,
+            updatedAt: t,
+          };
+          job.status = 'attention';
+          job.message = reason;
+          job.updatedAt = t;
+          store.transaction(() => {
+            store.upsertPosition(position);
+            store.upsertJob(job);
+          });
+          notify('exdiv-arb-fault', `【除息套利平仓残余敞口需人工核对】${event.name}：${reason}`);
+          const reply = { job, position };
+          recordAccepted(requestId, subject, operation, 'job', job.id, reply, pHash);
+          return reply;
         } else {
-          // BP0-5: 部分平仓严禁标 closed 或释放 L205 锁；扣减剩余数量保持 open 等待继续平仓
+          // BP0-5: 双腿均有剩余时严禁标 closed 或释放 L205 锁；扣减剩余数量保持 open 等待继续平仓
           const rem1Text = rem1.toFixed(8).replace(/0+$/, '').replace(/\.$/, '') || '0';
           const rem2Text = rem2.toFixed(8).replace(/0+$/, '').replace(/\.$/, '') || '0';
           completionLabel = `双腿部分平仓（剩余 ${leg1.symbol} ${rem1Text} / ${activeLeg2.symbol} ${rem2Text}，保持持仓与 L205 锁）`;
@@ -1408,6 +1436,9 @@ export function createExDivEngine(options: ExDivEngineOptions) {
     try {
       const pos = store.getPosition(positionId);
       if (!pos) throw new ContractError(404, 'position_not_found', '持仓不存在');
+      if (pos.status !== 'attention') {
+        throw new ContractError(409, 'not_attention', '当前持仓不处于待核对异常状态，无需查单核对');
+      }
       if (busyPositions.has(positionId)) {
         throw new ContractError(409, 'position_busy', '该持仓正在核单或解除中，请稍候');
       }

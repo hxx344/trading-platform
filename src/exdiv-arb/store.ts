@@ -224,7 +224,7 @@ export function openExDivStore(dataDir: string, now: () => number = Date.now): E
     const map = new Map<string, ExDivJobLeg[]>();
     if (!jobIds.length) return map;
     const placeholders = jobIds.map(() => '?').join(',');
-    const rows = db.prepare(`SELECT job_id, json FROM job_legs WHERE job_id IN (${placeholders}) ORDER BY leg_index ASC`)
+    const rows = db.prepare(`SELECT job_id, json FROM job_legs WHERE job_id IN (${placeholders}) ORDER BY leg_index ASC, rowid ASC`)
       .all(...jobIds) as { job_id: string; json: string }[];
     for (const row of rows) {
       const list = map.get(row.job_id) ?? [];

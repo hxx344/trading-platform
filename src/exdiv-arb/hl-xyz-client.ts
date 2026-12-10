@@ -348,6 +348,9 @@ export function createHlXyzClient(options: HlXyzClientOptions = {}): HlXyzClient
           };
         }
         if (st === 'canceled' || st === 'rejected' || st === 'ioccancelrejected' || st === 'badalopxrejected') {
+          if (!Number.isFinite(origSz) || !Number.isFinite(remSz)) {
+            return { outcome: 'uncertain', filledQty: '0', avgPrice: null, remoteOrderId: oidStr, error: `订单状态 ${st} 缺少 origSz/sz 字段，暂无法证明零成交` };
+          }
           return { outcome: 'canceled', filledQty: '0', avgPrice: null, remoteOrderId: oidStr, error: `交易所状态：${st}` };
         }
         if (st === 'filled') {

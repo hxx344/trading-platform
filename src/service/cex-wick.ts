@@ -2,6 +2,7 @@
 // Supports optional config.json `cexWick` block (precedence) and page-saved `cex-wick-credentials.json`
 // with hot-enable/reconfigure/remove, Bitget platform reuse + L205 bidir arbiter + beforeChange guard,
 // host account locks for dedicated credentials, worker-thread isolation, and post-crash multi-venue cleanup.
+import { lstatSync } from 'node:fs';
 import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import type { VenueConnector } from '../connector.ts';
@@ -318,8 +319,19 @@ export function openCexWick(
     }
   };
 
-  const resolvePlatformBitgetFingerprint = (id: ResolvedIdentity | null): CredentialsFileFingerprint | null =>
-    id?.bitget?.source === 'platform' ? readFileFingerprint(join(dir, BITGET_ACCOUNT_FILE)) : null;
+  const INVALID_FINGERPRINT: CredentialsFileFingerprint = { ino: -1, size: -1, mtimeMs: -1, ctimeMs: -1 };
+  const resolvePlatformBitgetFingerprint = (id: ResolvedIdentity | null): CredentialsFileFingerprint | null => {
+    if (id?.bitget?.source !== 'platform') return null;
+    const bgFile = join(dir, BITGET_ACCOUNT_FILE);
+    const fp = readFileFingerprint(bgFile);
+    if (fp) return fp;
+    try {
+      lstatSync(bgFile);
+      return INVALID_FINGERPRINT;
+    } catch (err) {
+      return (err as NodeJS.ErrnoException).code === 'ENOENT' ? null : INVALID_FINGERPRINT;
+    }
+  };
 
   const isCredentialsIntact = (): boolean => {
     if (!activeIdentity) return false;

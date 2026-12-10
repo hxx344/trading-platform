@@ -449,7 +449,7 @@ test('openCexWick：managed 冲突检测、bitget-account.json 删除后立即�
     await conflictMgr.drain();
 
     const bgFile = join(dir, BITGET_ACCOUNT_FILE);
-    writeFileSync(bgFile, JSON.stringify({ userId: PLAT_BITGET_UID, apiKey: 'bg-k', apiSecret: 'bg-s', passphrase: 'bg-p' }));
+    writeFileSync(bgFile, JSON.stringify({ userId: PLAT_BITGET_UID, apiKey: 'bg-k', apiSecret: 'bg-s', passphrase: 'bg-p' }), { mode: 0o600 });
     let platBg: { userId: string; apiKey: string; apiSecret: string; passphrase: string; credentialVersion: number } | null = {
       userId: PLAT_BITGET_UID, apiKey: 'bg-k', apiSecret: 'bg-s', passphrase: 'bg-p', credentialVersion: 1,
     };
@@ -490,6 +490,38 @@ test('openCexWick：managed 冲突检测、bitget-account.json 删除后立即�
       runner.stop();
       await mgr.drain();
       await loopDone;
+    }
+
+    if (process.platform !== 'win32') {
+      const unsafeDir = tempDir();
+      try {
+        writeFileSync(join(unsafeDir, BITGET_ACCOUNT_FILE), JSON.stringify({
+          userId: PLAT_BITGET_UID, apiKey: 'bg-k', apiSecret: 'bg-s', passphrase: 'bg-p',
+        }), { mode: 0o644 });
+        const unsafeMgr = openCexWick({
+          config: { gate: { source: 'dedicated', accountId: 'gate-uid-1' }, bitget: { source: 'platform' }, binanceSource: 'oil' },
+          managedGateCredentials: { apiKey: 'gk', apiSecret: 'gs' },
+          oilBinanceBinding: OIL_BINANCE,
+          oilBinanceCredentials: { apiKey: 'oil-k', apiSecret: 'oil-s' },
+          platformBitgetCredentials: () => ({
+            userId: PLAT_BITGET_UID, apiKey: 'bg-k', apiSecret: 'bg-s', passphrase: 'bg-p', credentialVersion: 1,
+          }),
+          executorDb: db,
+        }, unsafeDir, {
+          engineThread: 'main',
+          locks: async () => ({ release: () => undefined }),
+        }, { log: () => undefined, notify: () => undefined });
+        try {
+          await assert.rejects(
+            () => unsafeMgr.views.start({ requestId: 'unsafe-mode', mode: 'shadow' }, 'sess-u'),
+            (err: unknown) => err instanceof ContractError && err.status === 409 && err.code === 'credentials_missing',
+          );
+        } finally {
+          await unsafeMgr.drain();
+        }
+      } finally {
+        cleanDir(unsafeDir);
+      }
     }
   } finally {
     db.close();

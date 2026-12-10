@@ -1,0 +1,142 @@
+# `exdiv-arb`：美股 ETF 除息套利模块（路径 A / B / C）
+
+> **状态**：方案定稿待确认（尚未进入编码）
+> **风险等级：R3（高风险）** — 涉及 Binance TradFi 永续与 Hyperliquid HIP-3（`xyz:`）真实资金双腿开平仓下单、账户凭据与并发写边界、L205 同账户跨模块隔离及独立状态库持久化。
+> **回滚基线**：`v0.253.0`（`sudo bash install.sh --version v0.253.0`）。
+
+---
+
+## 1. 背景、范围与三条套利路径
+
+利用美股 ETF 除息时二级市场按分红金额 `$D` 向下跳空、而部分加密衍生品永续合约**豁免一次性特别股息资金费调整**的规则差异，构建 Delta 中性组合捕获扣除资金费、滑点与手续费后的净除息价差。
+
+本模块统一收口三条路径：
+
+| 路径 | 名称与原理 | 腿 1（收益腿 / 做空） | 腿 2（对冲腿） | 名义配比与净 Beta | 代表标的（2026-12 已核实） |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **路径 A** | Binance 站内单向杠杆 ETF + 底层对冲 | Short Binance 豁免杠杆 ETF（`N`） | 正向杠杆：`Long` 底层永续（`k·N`）<br>反向杠杆：`Short` 底层永续（`k·N`） | `1 : k`（`k` 为标称日倍数 `2`/`3`），净 Beta = 0 | `MUU/MU`、`TSLL/TSLA`、`TZA/IWM`、`TMF/TLT(或TBT)`、`KORU/EWY`、`BITO/BTC`；观察：`NVDL/NVDA`、`AMDL/AMD`、`MSTU/MSTR` |
+| **路径 B** | Binance 站内正反杠杆 ETF 双空零 Delta | Short Binance 反向杠杆 ETF（`N`） | Short Binance 正向杠杆 ETF（`r·N`） | 同倍 `1 : 1`（`TMF/TBT` 为 `1 : 1.5`），净 Beta = 0；**双向同吃除息 + 资金占用减半** | `SOXS+SOXL`（12/29）、`SQQQ+TQQQ`（12/23）、`TMF+TBT`（12/23 & 12/29）；高赔率观察：`NVD+NVDL`（12/29）、`SKDD+SKUU`、`DAMD+AMDL` |
+| **路径 C** | 跨所 1:1 规则套利（HL 免调 vs BN 实收） | Short Hyperliquid `xyz:<SYM>`（无特别股息扣费，仅付常规小时资金费） | Long Binance `<SYM>USDT`（1x 常规 ETF，实收全额特别股息资金费 `+D/M`） | `1 : 1` 严格同标的，**零杠杆复利误差**，标注 `跨币结算`（USDC vs USDT） | `URNM`（12/17）、`EWZ`（12/15）、`EWY`（12/15）、`EWJ`（12/15）、`EWT`（12/15）、`XLE`（12/21）、`SMH`（12/21） |
+
+- **模块标识与入口**：
+  - 模块标识：`exdivArb`（后端目录 `src/exdiv-arb/`、服务接线 `src/service/exdiv-arb.ts`、HTTP 前缀 `/api/exdiv-arb/*`、页面路由 `#/exdiv-arb`、独立库 `exdiv-arb.sqlite`、交易请求域 `exdiv-arb`、客户订单号前缀 `xd-`）。
+  - 侧栏工作区：左侧栏「交易中心（`trading`）」工作区，名称 **「除息套利」**，常驻显示。
+- **默认开关与启用方式**：
+  - 常驻挂载为**只读监控与测算模式**（零资金、不自动下单），不进设置页「模块开关」与 `disabledModules`（同 `asterWick` / `fundingbook` / `mev`），无需修改 `config.json` 即可查看日历、实时净收益与飞书提醒；
+  - 实盘交易默认关闭，须在 `#/exdiv-arb` 页面内明确选择/录入账户凭据并确认风控提示后方可执行（同时支持 `shadow` 影子模式零资金演练）。
+  - **不进「从工作台导入」面板**：工作台（`project-aggregation`）无除息套利功能，无历史数据需迁移。
+- **对照的工作台页面**：
+  - 工作台无对应页面；按 [frontend.md](frontend.md)《页面开发规则》第 2 条，沿用本服务已有「原生跨所套利」（`NativeSpreadPage.tsx`）与「Aster 接针」（`AsterWickPage.tsx`）的面板骨架、表格、预览确认弹窗与 CSS 令牌，不新增设计体系或内联样式。
+
+---
+
+## 2. R3 变更前对齐（四项必备）
+
+### 2.1 要改变的用户可见行为
+
+1. **新增交易页「除息套利」（`#/exdiv-arb`）**，分 4 个核心视图区块：
+   - **除息机会榜与日历（路径 A / B / C 筛选）**：
+     - 内置 2026-12 已核实的高优先级事件与常态化季/半年模板，支持页面内手动**新增 / 编辑 / 停用**事件（填写标的、路径、发行商公告精确每股派息 `$D`、除息日、核验状态与备注）；
+     - 自动按美东冬/夏令时（EST/EDT）推算美股夜盘除息切换时刻（美东前一日 `20:00 ET` → 冬令时 `09:00 UTC+8` / 夏令时 `08:00 UTC+8`）与倒计时；
+     - 实时计算并展示：理论毛跳空 `D/P`（路径 B 为双腿加权和）、相对美股收盘基准的已定价折价、预计穿越资金费结算次数与当前预测资金费率、按目标名义额估算的双边 L2 吃单滑点与手续费、**预估净收益率（bp / %）** 及双边 24h 成交额/OI 容量；
+     - **规则豁免安全门禁**：明确区分「Binance 官方清单已确认豁免（11 合约）」与「新上线杠杆 ETF（待人工复核豁免）」；对后者实盘下单前强制要求二次确认；
+   - **双腿交易与执行工作区（支持 `shadow` 影子与 `live` 实盘）**：
+     - **手动建仓 / 平仓**：选择某条机会后填入名义额与滑点保护，走「预览（实时双腿盘口 VWAP、各腿数量步长/最小额/HL 5 位有效数字取整、L205 冲突检查、跨币结算提示）→ 用户确认 → `requestId` 幂等提交」；首腿 IOC 限价成交后按实际成交比例秒级对冲二腿，支持一键按已建仓位带入平仓；
+     - **定时 / 条件自动规则（按事件独立开关）**：支持为单个除息事件配置入场窗口（如除息切换前 `N` 小时）、最低净收益率阈值（bp）、预测资金费上限、分批笔数与拆单间隔，以及除息切换后自动退出条件（如切换后延迟 `M` 分钟或价差收敛达到 `>= X% × D` 时自动分批平仓）；
+   - **持仓、任务进度与异常核对**：
+     - 展示本模块归属的活跃组合持仓、在途/历史双腿任务、逐腿原始订单回报、预计/实际盈亏归因（价差收益 − 资金费 − 手续费）；
+     - 遇到结果未知或残余单边敞口时，冻结该事件自动开仓、保留合约锁并标 `attention`，提供「重新查单核对」与「人工已处置确认」入口；
+   - **账户与告警设置**：
+     - Binance 账户支持「复用 `oil` 执行账户（默认，受 L205 四道隔离保护）」或「页面录入专用 Binance 账户（`exdiv-binance-account.json`，600 权限）」；
+     - Hyperliquid `xyz:` 账户（仅路径 C 实盘需要）支持页面录入交易地址（主/子账户）+ API 钱包私钥（`exdiv-hl-account.json`，600 权限），保存前在线校验 `userRole`、`extraAgents` 有效期、`dex: 'xyz'` 保证金状态及 signer 唯一性；
+     - 飞书告警接入 `feishu-alerts` 新分组「除息套利」：分高优告警（对冲失败、单边敞口转人工、资金费异常飙升、凭据失效）与机会/进度通知（临近除息且净收益超阈值、建仓/平仓完成）。
+2. **未开启实盘时的零影响**：未录入账户或未启动实盘下单时，模块仅运行只读行情/费率测算，与原油、海力士、金油、原生跨所、Aster 接针、Apyx、DEX 价差等既有模块完全无写交互。
+
+### 2.2 影响面（目录与文件）
+
+| 层面 | 新增文件 | 修改文件 |
+| :--- | :--- | :--- |
+| **后端模块核心** | `src/exdiv-arb/`（`types.ts`、`calendar.ts`、`pricing.ts`、`market-feed.ts`、`hl-xyz-client.ts`、`store.ts`、`executor.ts`、`scheduler.ts`、`accounts.ts`、`http.ts`、`module.ts`） | 无（独立业务目录，严禁导入 `src/varlighter/*`，符合 `test/architecture.test.ts` 分层约束） |
+| **Binance / HL 底层最小复用** | 无 | `src/live/binance.ts`（如需放行已配置的 TradFi 杠杆 ETF 白名单外合约，采用显式可选参数，不改变 `native-spread` 默认白名单）；`src/live/hyperliquid-signing.ts` 与 `src/live/hyperliquid-account.ts` 只读复用，不改既有签名逻辑 |
+| **服务接线与 L205 隔离** | `src/service/exdiv-arb.ts` | `src/service/executor-modules.ts`、`src/service/main.ts`（模块注册、`oilSwitchBlockers`、双向 `peerBusySymbols`、`checkExternalNativeConflict`、优雅停机）、`src/service/feishu-alerts.ts`、`src/service/independent-trade-requests.ts`、`src/trade-request.ts`、`src/shell-view.ts`、`src/http.ts` |
+| **前端页面** | `web/src/ExDivArbPage.tsx`、`web/src/exdiv-arb-form.ts` | `web/src/route-parse.ts`、`web/src/workspace-nav.ts`、`web/src/App.tsx`、`web/src/styles.css` |
+| **替身预览、文档与测试** | `docs/exdiv-arb.md`、`scripts/dev-exdiv-arb.ts`、`test/exdiv-arb-*.test.ts`、`web/test/exdiv-arb-form.test.mjs` | `AGENTS.md`、`docs/frontend.md`、`scripts/test.ts` |
+
+- **明确不改**：主执行库 `executor-live.sqlite` 表结构、`src/legs/executor.ts` / `src/native-spread/` 核心状态机、`deploy/install.sh` 与 systemd 单元、`src/control/main.ts`、`src/varlighter/*`、`src/dex/*`。
+
+### 2.3 失败表现与回滚方案
+
+- **典型失败与安全降级**：
+  - `exdiv-arb.sqlite` 损坏或结构版本高于当前支持版本 → fail-closed，仅停用本模块并告警，不影响主服务及其他模块启动。
+  - 行情/盘口/费率过期（>15s）或任一腿缺数据 → 拒绝预览与自动触发，榜单保留旧值并标明「陈旧」。
+  - 首腿下单返回超时/网络中断/5xx → 记为 `uncertain` **绝不重发**，持久化订单号后按原 `clientOrderId`/`cloid` 有界查单与成交核对（L039/L093/L212）；若确认成交则按实际成交量对冲二腿，超宽限期仍无法收敛则标 `attention`、保留锁并推飞书高优告警。
+  - 首腿已成交但二腿对冲失败 → 按 L084 独立有限重试（不复用开仓门槛），耗尽后立刻冻结该事件并推飞书高优告警等待人工处置。
+  - 账户文件缺失、被替换或权限异常（L207）→ 立即停用对应交易所写能力并清空内存密钥；只读令牌访问任何写接口与敏感账户接口一律返回 `403`。
+- **回滚方案（回滚至 `v0.253.0`）**：
+  1. 回滚前在 `#/exdiv-arb` 停用所有自动规则，核实并结清所有在途双腿任务与两所对应仓位；
+  2. 执行 `sudo bash install.sh --version v0.253.0`；
+  3. 数据目录中的 `exdiv-arb.sqlite`、`exdiv-binance-account.json`、`exdiv-hl-account.json` 旧版完全不读取，可保留备份或手工删除；**`config.json` 与 `executor-live.sqlite` 无任何结构变更，无需迁移即可直接回滚**。
+
+### 2.4 本期明确不做（单独登记）
+
+- 不做跨所自动资金划转（Binance USDT ↔ Hyperliquid USDC 及 HL 主盘 ↔ `xyz:` 独立保证金划转由用户自行调拨）。
+- 不做交易所杠杆倍数与全仓/逐仓保证金模式自动修改。
+- 不做自动抓取第三方非官方股息预测站并直接驱动实盘下单（避免类似 `TSLL` 12/10 误报导致亏损；所有实盘事件金额 `$D` 与除息日均以内置核验表或用户依据官方公告确认后的记录为准）。
+- 不做挂单做市（GTX/ALO 追价）；首版双腿统一走可控滑点的 IOC 限价单。
+- 不首版开放只读 MCP 工具（待模块实盘运行稳定后再按需补充）。
+- 真实账户实盘成交与资金费实测结果在上线前均以离线替身测试覆盖，实盘表现后续补录至 [live-results.md](live-results.md)。
+
+---
+
+## 3. 核心架构与数据设计
+
+### 3.1 独立数据库（`exdiv-arb.sqlite`）
+
+- 开启 `WAL` + `busy_timeout = 2000` + `PRAGMA user_version = 1`（读到更高版本直接抛错拒绝）。
+- 核心表：
+  1. `events`：除息事件定义（`id`, `path: 'A'|'B'|'C'`, `title`, `exDate`, `cutoffUtcMs`, `leg1Venue`, `leg1Symbol`, `leg1Side`, `leg1DividendPerShare`, `leg2Venue`, `leg2Symbol`, `leg2Side`, `leg2Ratio`, `leg2DividendPerShare`, `exemptionStatus: 'verified'|'unverified'`, `sourceNote`, `enabled`, `updatedAt`）。
+  2. `auto_rules`：每个事件对应的可选自动策略参数与运行状态（入场窗口、最小净收益 bp、最大资金费 bp、目标名义额、分批数、退出延迟/收敛目标、当前状态 `idle|armed|entering|holding|exiting|done|attention|stopped`）。
+  3. `jobs` & `job_legs`：每次预览确认或自动触发生成的双腿执行任务，**先落盘意图与订单号再发单**，逐腿记录 `clientOrderId`、`exchangeOrderId`、`requestedQty`、`filledQty`、`avgPrice`、`status`、`errorCode`、`updatedAt`。
+  4. `positions`：本模块归属的已建组合净持仓（按事件与双腿标的跟踪已开/已平数量与估算资金费/手续费）。
+  5. `trade_requests`：写请求 `requestId` 幂等回执表（同 payload 重放返回原结果，不同 payload 拒绝，409 冲突保护）。
+  6. `alert_dedup`：飞书机会/告警限频记录（重启保留）。
+
+### 3.2 关键计算与时区口径
+
+1. **美股夜盘除息切换时间（`cutoffUtcMs`）**：
+   - 美东时间（`America/New_York`）前一个交易日 `20:00`（借助 `Intl.DateTimeFormat` 动态识别 EST UTC-5 与 EDT UTC-4，不硬编码 `+13h` 或 `+12h`）。
+2. **预期净收益率口径（分母统一为总占用名义额或腿 1 名义额并双口径明示）**：
+   - **毛跳空（以腿 1 名义额 `N` 为基准）**：
+     - 路径 A：`D1 / P1`（底层为常规股/ETF 且不恰逢同日除息；若底层同日除息则自动扣除 `k · D2 / P2` 或标警）；
+     - 路径 B：`D1 / P1 + r · (D2 / P2)`（双空同日除息时双腿收益叠加）；
+     - 路径 C：`D1 / P1`（来自 Binance 多头实收特别股息 `+D1/M` 与 HL 空头价格跳空 `-D1` 的规则差）。
+   - **扣减项**：
+     - 已提前折价基差（路径 C 直接由 `HL_bid - BN_ask` 相对参考基差计算；路径 A/B 由入场瞬时盘口与基准收盘价偏离估算并允许人工覆盖）；
+     - 预计穿越资金费成本：自动统计 `[now, cutoffUtcMs + holdAfterMs]` 区间内落入的 Binance 8h 结算点（`00/08/16 UTC`）与 Hyperliquid 1h 结算点次数 × 当前预测费率；
+     - 双边吃单滑点（按目标名义额吃 L2 订单簿 VWAP）+ 可配置的 Taker 费率（默认 BN `0.05%` / HL `0.045%`，按开平双程 × 实际总名义额计）。
+3. **Hyperliquid `xyz:` 独立适配器（`src/exdiv-arb/hl-xyz-client.ts`）**：
+   - 仅依赖 `src/live/hyperliquid-signing.ts`（L1 签名 + msgpack）与 `src/live/hyperliquid-account.ts` 校验原语，**不导入 `src/varlighter/*`**；
+   - 动态读取 `perpDexs` 定位 `dex: 'xyz'` 索引与 `metaAndAssetCtxs({ dex: 'xyz' })` 计算 `hip3AssetId = 100000 + dexIndex * 10000 + assetIndex`；
+   - 下单严格执行 5 位有效数字与 `6 - szDecimals` 小数位取整、IOC 限价保护与 `expiresAfter = now + 30s`、`cloid` 双向映射，查单核对 `orderStatus` + `userFillsByTime`（L039/L093/L212）；
+   - 保证金余额严格读 `clearinghouseState({ user, dex: 'xyz' })`（不与主盘或 `io:` 混算）。
+
+### 3.3 L205 同账户并发与多腿锁隔离
+
+- 复用 `oil` Binance 账户时，完整接入现有 L205 四道防线：
+  1. 本模块暴露 `busy()` 与 `busySymbols()`（同时包含路径 A/B 活跃任务与持仓的**两条腿合约名**），接入 `oilSwitchBlockers`、`checkExternalNativeConflict`、`asterWick` 与 `apyx` 互斥探测；
+  2. 本模块每次预览与发单前，反向检查 `executor-live.sqlite` 活动锁、`native_spread_rules`、`asterWick` 活跃标的及账户当前 `openOrders`/`positionRisk`，发现外部占用同标的即拒绝开仓；
+  3. 路径 C 的 Hyperliquid API 钱包保存时校验其 `signer` 地址不与 `native-spread` 的 `hyperliquid-account.json` 重复，避免跨模块 nonce 争抢。
+
+---
+
+## 4. 实施阶段与验证计划
+
+按 [AGENTS.md](../AGENTS.md)《会话拆分与子代理分级》分阶段推进：
+
+1. **阶段 1（本会话 — 调研与定案）**：产出本方案文档 `docs/exdiv-arb.md`，与用户确认范围、R3 等级及关键设计选项。
+2. **阶段 2（编码与本地自测）**：
+   - 后端：`src/exdiv-arb/*`、服务接线 `src/service/exdiv-arb.ts` 与 L205 隔离、飞书告警组、单元测试与故障注入测试（覆盖 ABC 三路径测算、冬/夏令时切换、豁免门禁、首腿部分成交按比例对冲、二腿失败/超时 `uncertain` 恢复、L205 冲突拦截、只读令牌 403、SQLite 损坏/高版本 fail-closed）。
+   - 前端：`web/src/ExDivArbPage.tsx`、`web/src/exdiv-arb-form.ts` 及纯函数单测、替身后端 `scripts/dev-exdiv-arb.ts`。
+   - 验收：`pnpm check`、`pnpm build:web`、定向单测、替身后端无头浏览器 1280px / 390px 截图与零 CSP 报错验收，打功能基线提交（`R1_SHA`）。
+3. **阶段 3（独立审查与发布）**：
+   - 按 [code-review.md](code-review.md) 启动独立只读高深度 R3 审查子代理核查 `origin/main..R1_SHA`，闭环全部 P0/P1/P2 后增量复审，记录落盘 `docs/reviews/<日期>-exdiv-arb.md`，推送 `main` 并按需走正式发布与 CI 核实。

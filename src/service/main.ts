@@ -73,10 +73,13 @@ import { mevModule } from '../mev/module.ts';
 import { dexModule } from '../dex/executor-module.ts';
 import { dexTradeRequestReader } from '../dex/http.ts';
 import { independentTradeRequestReaders } from './independent-trade-requests.ts';
+import { addressOf } from '../core/secp256k1.ts';
 import { asterWickModule } from '../aster-wick/module.ts';
 import { readLocalBinanceL205 } from '../aster-wick/scanner.ts';
 import { openAsterWick, type AsterWickManager, type AsterWickOptions } from './aster-wick.ts';
 import { asterWickSummary } from './aster-wick-config.ts';
+import { exdivArbModule } from '../exdiv-arb/module.ts';
+import { openExDivArb, type ExDivArbManager } from './exdiv-arb.ts';
 import { oilModule } from '../oil/module.ts';
 import { hynixModule } from '../hynix/module.ts';
 import { goldoilModule } from '../goldoil/module.ts';
@@ -489,6 +492,7 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
   let oilRules: OilRulesRuntime | undefined;
   let asterWick: AsterWickManager | undefined;
   let apyxRef: ReturnType<typeof openApyx> | undefined;
+  let exdivArb: ExDivArbManager | undefined;
   // Aster 与 Bitget 下单账户（docs/native-spread.md《Aster 与 Bitget 场所》）：凭据只在执行进程的数据目录与内存里。
   const venueRow = (venue: NativeAccountVenue) => store.db.prepare('SELECT account_key, credential_version FROM accounts WHERE venue = ? AND environment = ?').get(venue, 'mainnet') as { account_key: string; credential_version: number } | undefined;
   const venueAccountHooks = (venue: NativeAccountVenue) => ({
@@ -576,6 +580,12 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
             throw new ContractError(409, 'apyx_busy', `${normalized} 正在「Apyx 脱锚执行」中使用同一 Binance 账户对冲或挂单（L205 隔离），请先在 Apyx 页面停止实盘并平仓`);
           }
         }
+        if (exdivArb?.usesOilBinance()) {
+          const exdivBusy = exdivArb.busySymbols();
+          if (exdivBusy.has(sym) || exdivBusy.has(normalized)) {
+            throw new ContractError(409, 'exdiv_arb_busy', `${normalized} 正在「除息套利」中使用同一 Binance 账户持仓或待核对异常（L205 隔离），请先在除息套利页平仓或解除异常`);
+          }
+        }
       },
     });
   }
@@ -590,7 +600,7 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
   };
   // The page's switches of the alerts without a setting of their own (docs/feishu-alerts.md). The groups follow the
   // modules this service runs; they are read on each request, once the modules below exist.
-  const alertGroups = (): ReadonlySet<AlertGroup> => new Set<AlertGroup>(['system', 'aster-wick', 'mev', ...(oil || executor.nativeConfigured() ? ['trading' as const] : []),
+  const alertGroups = (): ReadonlySet<AlertGroup> => new Set<AlertGroup>(['system', 'aster-wick', 'exdiv-arb', 'mev', ...(oil || executor.nativeConfigured() ? ['trading' as const] : []),
     ...(apyxRef ? ['apyx' as const] : []),
     ...(options ? ['options' as const] : []), ...(dex ? ['dex' as const] : [])]);
   const alertSettings = openAlertSettings(join(dir, 'notify.sqlite'), { robot: secrets.feishu !== null, groups: alertGroups,
@@ -787,16 +797,18 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
         perpetualQuotes: () => monitor?.perpetual?.liveQuotes() ?? [],
         getEthPriceUsd: () => resolveLiveEthPriceUsd(monitor?.perpetual?.liveQuotes() ?? []),
         ...(oilBinanceConnector && oilBinanceBinding ? { binance: oilBinanceConnector, binanceBinding: oilBinanceBinding } : {}),
-        otherWallets: () => [...asterWallets, ...(mev.operatorAddress() ? [mev.operatorAddress()!] : []), ...(asterWick?.asterWalletAddresses() ?? [])],
+        otherWallets: () => [...asterWallets, ...(mev.operatorAddress() ? [mev.operatorAddress()!] : []), ...(asterWick?.asterWalletAddresses() ?? []), ...(exdivArb?.hlSignerAddresses() ?? [])],
         ...(oilBinanceKey ? { readLocalL205: () => readLocalBinanceL205(store.db, oilBinanceKey) } : {}),
         peerBusySymbols: () => {
-          if (!asterWick?.usesOilBinance()) return new Set();
-          if (asterWick.isStartingOrDegraded()) {
-            const busy = new Set(asterWick.busySymbols());
-            busy.add(APYX_HEDGE_SYMBOL);
-            return busy;
+          const busy = new Set<string>();
+          if (asterWick?.usesOilBinance()) {
+            for (const s of asterWick.busySymbols()) busy.add(s);
+            if (asterWick.isStartingOrDegraded()) busy.add(APYX_HEDGE_SYMBOL);
           }
-          return asterWick.busySymbols();
+          if (exdivArb?.usesOilBinance()) {
+            for (const s of exdivArb.busySymbols()) busy.add(s);
+          }
+          return busy;
         },
         ...apyxOptions,
       }, {
@@ -838,6 +850,7 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
       ...nativeAsterWallets(),
       ...(mev.operatorAddress() ? [mev.operatorAddress()!] : []),
       ...(apyxRef?.walletAddresses() ?? []),
+      ...(exdivArb?.hlSignerAddresses() ?? []),
     ],
     // 只用于拒绝文案：指出撞上的是哪个已登记账户，方便分清主钱包与子账号（docs/aster-wick.md 第 10 节）。
     describeAddress: address => {
@@ -848,9 +861,16 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
       if (nativeAsterWallets().some(wallet => wallet.toLowerCase() === address)) return '原生跨所的 Aster 账户或其 API 钱包';
       if (mev.operatorAddress()?.toLowerCase() === address) return ' MEV 热钱包';
       if (apyxRef?.walletAddresses().some(a => a.toLowerCase() === address)) return ' Apyx 钱包';
+      if (exdivArb?.hlSignerAddresses().some(a => a.toLowerCase() === address)) return '除息套利 Hyperliquid API 钱包';
       return null;
     },
-    peerBusySymbols: () => (apyx ? apyx.busySymbols() : new Set()),
+    peerBusySymbols: () => {
+      const busy = new Set<string>(apyx ? apyx.busySymbols() : []);
+      if (exdivArb?.usesOilBinance()) {
+        for (const s of exdivArb.busySymbols()) busy.add(s);
+      }
+      return busy;
+    },
     asterClient: client,
     executorDb: store.db,
   }, dir, {
@@ -858,6 +878,53 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
     ...(connect ? { connect } : {}),
     ...asterWickOptions,
   }, {
+    log: line => process.stderr.write(`${line}\n`),
+    notify: (category, text) => notifier.notify(text, category),
+  });
+  // 除息套利（路径 A/B/C，docs/exdiv-arb.md）：常驻模块，默认复用 oil Binance 并遵守双向 L205 隔离。
+  exdivArb = openExDivArb({
+    dataDir: dir,
+    ...(oilBinanceBinding && oilBinanceCredentials ? { oilBinanceBinding, oilBinanceCredentials } : {}),
+    ...(oilFetch ?? fetchImpl ? { fetchImpl: oilFetch ?? fetchImpl } : {}),
+    otherWallets: () => {
+      const hlCreds = hyperliquidAccount.credentials();
+      const hlSigner = hlCreds ? [addressOf(hlCreds.privateKey).toLowerCase()] : [];
+      return [
+        ...asterWallets,
+        ...nativeAsterWallets(),
+        ...hlSigner,
+        ...(mev.operatorAddress() ? [mev.operatorAddress()!] : []),
+        ...(apyxRef?.walletAddresses() ?? []),
+        ...(asterWick?.asterWalletAddresses() ?? []),
+      ];
+    },
+    externalOilConflicts: symbols => {
+      const conflicts: string[] = [];
+      if (oilBinanceKey) {
+        const local = readLocalBinanceL205(store.db, oilBinanceKey);
+        for (const sym of symbols) {
+          const reason = local.get(sym);
+          if (reason) conflicts.push(`${sym} 正在被执行器/原生跨所占用（${reason}）`);
+        }
+      }
+      if (asterWick?.usesOilBinance()) {
+        if (asterWick.isStartingOrUnverified()) {
+          conflicts.push('Aster 接针正在初始化或状态未核实');
+        } else {
+          const wickBusy = asterWick.busySymbols();
+          for (const sym of symbols) {
+            if (wickBusy.has(sym)) conflicts.push(`${sym} 正在被 Aster 接针占用`);
+          }
+        }
+      }
+      if (apyxRef) {
+        const apyxBusy = apyxRef.busySymbols();
+        for (const sym of symbols) {
+          if (apyxBusy.has(sym)) conflicts.push(`${sym} 正在被 Apyx 脱锚执行占用`);
+        }
+      }
+      return conflicts;
+    },
     log: line => process.stderr.write(`${line}\n`),
     notify: (category, text) => notifier.notify(text, category),
   });
@@ -976,6 +1043,7 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
             () => [
               ...asterWick.oilSwitchBlockers(),
               ...(apyx ? apyx.busy() : []),
+              ...(exdivArb ? exdivArb.oilSwitchBlockers() : []),
             ],
           ),
           rules: oilRules && { tick: oilRules.tick, notices: oilRules.notices, noticeSent: oilRules.noticeSent },
@@ -1057,6 +1125,9 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
       asterWick: declareExecutorModule('executor', {
         http: 'asterWick', configKey: 'asterWick', shell: 'asterWick', run: 'required', beginStop: 'required',
       }, asterWickModule(asterWick)),
+      exdivArb: declareExecutorModule('executor', {
+        http: 'exdivArb', shell: 'exdivArb', run: 'required', beginStop: 'required',
+      }, exdivArbModule(exdivArb)),
       dailyReport: declareExecutorModule('executor', {
         http: 'dailyReport', run: 'required', beginStop: 'required',
       }, dailyReportModule(dailyReport, moduleLog)),
@@ -1064,7 +1135,7 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
     boundModules = assembleExecutorModules(moduleManifest, SERVICE_MODULE_KEYS);
   }
   catch (error) {
-    for (const close of [() => dailyReport.close(), () => dependencyHistory?.close(), () => optionsIv?.close(), () => mev.shutdown(), () => fundingbook.close(), () => apyx?.drain(), () => capYt?.close(), () => asterWick?.drain(), closeBeforeRuntime]) {
+    for (const close of [() => dailyReport.close(), () => dependencyHistory?.close(), () => optionsIv?.close(), () => mev.shutdown(), () => fundingbook.close(), () => apyx?.drain(), () => capYt?.close(), () => asterWick?.drain(), () => exdivArb?.drain(), closeBeforeRuntime]) {
       try { await close(); }
       catch (cause) { moduleLog(`执行模块装配失败后清理出错：${cause instanceof Error ? cause.message : String(cause)}`); }
     }
@@ -1075,7 +1146,7 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
     moduleHttp: boundModules.http,
     onStatusSource: read => { runtimeStatusReader = read; },
     tradeRequests: {
-      ...independentTradeRequestReaders({ asterWick: asterWick.views, apyx: apyx?.views.exec, apyxFlashLoop: apyx?.views.flashLoop, options: options?.views, mev: mev.views }),
+      ...independentTradeRequestReaders({ asterWick: asterWick.views, apyx: apyx?.views.exec, apyxFlashLoop: apyx?.views.flashLoop, options: options?.views, mev: mev.views, exdivArb: exdivArb.engine }),
       dex: dexTradeRequestReader(dex?.forward),
       'oil-rules': oilRules?.tradeRequests,
     },
@@ -1180,6 +1251,7 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
         { label: 'hynixBalance.close', run: () => hynixBalance?.close() },
         { label: 'optionsIv.close', run: () => optionsIv?.close() },
         { label: 'asterWick.drain', run: () => asterWick?.drain() },
+        { label: 'exdivArb.drain', run: () => exdivArb?.drain() },
         { label: 'stopOptions', run: () => stopOptions() },
         { label: 'releaseOil', run: () => releaseOil() },
         { label: 'closeLogs', run: () => closeLogs() },

@@ -1,0 +1,245 @@
+// 除息套利净收益定价引擎（纯函数，覆盖路径 A / B / C；docs/exdiv-arb.md）。
+import { isNyStandardTime } from './calendar.ts';
+import type {
+  DepthLevel, ExDivEvent, ExDivEventQuote, ExDivLegQuote, ExDivPricing,
+  ExDivSide, ExDivWarningCode,
+} from './types.ts';
+
+export interface PricingOptions {
+  nowMs: number;
+  notionalLeg1Usd: number;
+  binanceTakerFeeBp: number;
+  hlTakerFeeBp: number;
+  maxQuoteAgeMs: number;
+  exitHoldMinutes: number;
+}
+
+const HOUR_MS = 3_600_000;
+const MIN_LIQUIDITY_24H_USD = 2_000_000;
+const WIDE_BASIS_BP = 40;
+
+/**
+ * 统计 (fromMs, toMs] 区间内 Binance 资金费结算次数（按 UTC 整点每 intervalHours 小时结算一次，默认 8h 即 00/08/16 UTC）。
+ */
+export function countBinanceFundingSettlements(fromMs: number, toMs: number, intervalHours = 8): number {
+  if (toMs <= fromMs) return 0;
+  const stepMs = Math.max(1, Math.round(intervalHours)) * HOUR_MS;
+  const firstAfter = Math.floor(fromMs / stepMs) * stepMs + stepMs;
+  if (firstAfter > toMs) return 0;
+  return Math.floor((toMs - firstAfter) / stepMs) + 1;
+}
+
+/** 统计 (fromMs, toMs] 区间内 Hyperliquid 每小时整点资金费结算次数。 */
+export function countHyperliquidFundingSettlements(fromMs: number, toMs: number): number {
+  return countBinanceFundingSettlements(fromMs, toMs, 1);
+}
+
+/**
+ * 估算在 L2 盘口上按指定名义金额吃单的滑点（相对最优价的 bp，不含半价差）。
+ * 若盘口为空返回 null；若深度不足以吃满该名义金额，按最后档外推并标记 depthInsufficient。
+ */
+export function estimateBookSlippageBp(
+  levels: readonly DepthLevel[],
+  referencePrice: number,
+  notionalUsd: number,
+): { slippageBp: number; depthInsufficient: boolean } | null {
+  if (!levels.length || !(referencePrice > 0) || !(notionalUsd > 0)) return null;
+  let remainingUsd = notionalUsd;
+  let totalQty = 0;
+  let totalUsd = 0;
+  for (const level of levels) {
+    if (!(level.price > 0) || !(level.size > 0)) continue;
+    const levelUsd = level.price * level.size;
+    const takeUsd = Math.min(remainingUsd, levelUsd);
+    totalUsd += takeUsd;
+    totalQty += takeUsd / level.price;
+    remainingUsd -= takeUsd;
+    if (remainingUsd <= 1e-9) break;
+  }
+  if (!(totalQty > 0)) return null;
+  const vwap = totalUsd / totalQty;
+  const rawBp = (Math.abs(vwap - referencePrice) / referencePrice) * 10_000;
+  if (remainingUsd > 1e-6) {
+    // 盘口深度不足：保守附加剩余比例惩罚
+    const shortfallRatio = remainingUsd / notionalUsd;
+    return { slippageBp: rawBp + shortfallRatio * 50, depthInsufficient: true };
+  }
+  return { slippageBp: rawBp, depthInsufficient: false };
+}
+
+/** 计算一条腿单边吃单相对 mid 的成本（半价差 + 深度滑点，bp）。 */
+function legOneWayImpactBp(quote: ExDivLegQuote, side: ExDivSide, notionalUsd: number): { bp: number; thin: boolean } {
+  const halfSpreadBp = quote.mid > 0 ? ((quote.ask - quote.bid) / (2 * quote.mid)) * 10_000 : 0;
+  const book = side === 'long' ? quote.asks : quote.bids;
+  const top = side === 'long' ? quote.ask : quote.bid;
+  const depth = estimateBookSlippageBp(book, top, notionalUsd);
+  return {
+    bp: Math.max(0, halfSpreadBp) + (depth ? depth.slippageBp : 5),
+    thin: depth?.depthInsufficient === true,
+  };
+}
+
+/** 单腿持仓方向对应的资金费净成本（小数，正值=支出，负值=净收入）。 */
+function legFundingCostRate(side: ExDivSide, fundingRate: number, settlements: number): number {
+  if (settlements <= 0 || !Number.isFinite(fundingRate)) return 0;
+  // 多头付正费率、收负费率；空头收正费率、付负费率
+  return (side === 'long' ? 1 : -1) * fundingRate * settlements;
+}
+
+const round2 = (v: number): number => Math.round(v * 100) / 100;
+
+/**
+ * 综合计算单个除息事件的实时净收益拆解、风控警告与可执行性。
+ */
+export function computeEventPricing(
+  event: ExDivEvent,
+  quote: ExDivEventQuote | null,
+  options: PricingOptions,
+): ExDivPricing {
+  const { nowMs, notionalLeg1Usd, binanceTakerFeeBp, hlTakerFeeBp, maxQuoteAgeMs, exitHoldMinutes } = options;
+  const ratio = event.leg2.notionalRatio;
+  const notionalLeg2Usd = round2(notionalLeg1Usd * ratio);
+  const totalNotionalUsd = round2(notionalLeg1Usd + notionalLeg2Usd);
+  const msToCutoff = event.cutoffUtcMs - nowMs;
+  const warnings: ExDivWarningCode[] = [];
+  const blockReasons: string[] = [];
+
+  if (event.exemptionStatus === 'unverified') {
+    warnings.push('exemption_unverified');
+  }
+  if (event.path === 'C') {
+    warnings.push('cross_settlement_usdc_usdt');
+  }
+  if (msToCutoff < 0) {
+    warnings.push('past_cutoff');
+    blockReasons.push('已过美股夜盘除息切价时刻');
+  }
+
+  // 冬令时 EST（20:00 ET = 09:00 UTC+8）时，Binance 08:00 UTC+8 资金费结算在切价前 1 小时触发
+  if (event.path !== 'C' && isNyStandardTime(event.cutoffUtcMs)) {
+    warnings.push('winter_est_funding_trap');
+  }
+
+  if (!quote || !quote.leg1 || !quote.leg2 || quote.error) {
+    warnings.push('quote_missing');
+    blockReasons.push(quote?.error ? `行情不可用：${quote.error}` : '缺少双腿实时行情');
+    return {
+      eventId: event.id,
+      notionalLeg1Usd,
+      notionalLeg2Usd,
+      totalNotionalUsd,
+      grossDividendLeg1Bp: 0,
+      grossDividendTotalBp: 0,
+      entryBasisBp: 0,
+      feeCostLeg1Bp: 0,
+      slippageCostLeg1Bp: 0,
+      fundingCostLeg1Bp: 0,
+      binanceFundingSettlements: 0,
+      hlFundingSettlements: 0,
+      netYieldLeg1Bp: 0,
+      netYieldTotalBp: 0,
+      expectedPnlUsd: 0,
+      msToCutoff,
+      warnings,
+      executable: false,
+      blockReasons,
+      computedAt: nowMs,
+    };
+  }
+
+  const leg1Q = quote.leg1;
+  const leg2Q = quote.leg2;
+  const age1 = nowMs - leg1Q.receivedAt;
+  const age2 = nowMs - leg2Q.receivedAt;
+  if (quote.stale || age1 > maxQuoteAgeMs || age2 > maxQuoteAgeMs) {
+    warnings.push('quote_stale');
+    blockReasons.push('双腿盘口行情已过期');
+  }
+
+  // 1. 毛除息收益（按 Leg 1 名义 bp）
+  // Path A: 做空豁免杠杆 ETF，获得 D1/P1
+  // Path B: 双空，获得 D1/P1 + ratio * (D2/P2)
+  // Path C: HL 做空不扣分红 + BN 做多收特殊分红，获得 D1/P_bn（或 D1/P_leg1）
+  const leg1Price = leg1Q.mid > 0 ? leg1Q.mid : leg1Q.markPrice;
+  const leg2Price = leg2Q.mid > 0 ? leg2Q.mid : leg2Q.markPrice;
+  const div1Rate = leg1Price > 0 ? event.leg1.dividendUsd / leg1Price : 0;
+  const div2Rate = event.path === 'B' && leg2Price > 0 ? event.leg2.dividendUsd / leg2Price : 0;
+  const grossDividendLeg1Bp = (div1Rate + ratio * div2Rate) * 10_000;
+  const grossDividendTotalBp = grossDividendLeg1Bp / (1 + ratio);
+
+  // 2. 建仓基差成本（仅 Path C 显式存在跨所同标的价差：买 BN ask 相对卖 HL bid 的溢价）
+  // 若假设平仓时基差回归至 0，则当前 (bnMid - hlMid)/hlMid 为建仓基差成本（半价差在滑点中计算）
+  const entryBasisBp = event.path === 'C' && leg1Price > 0
+    ? ((leg2Price - leg1Price) / leg1Price) * 10_000
+    : 0;
+  if (event.path === 'C' && entryBasisBp > WIDE_BASIS_BP) {
+    warnings.push('hl_basis_wide');
+  }
+
+  // 3. 双边手续费（开+平 = 2x，按 Leg 1 名义归集）
+  const leg1FeeBp = event.leg1.venue === 'hyperliquid-xyz' ? hlTakerFeeBp : binanceTakerFeeBp;
+  const leg2FeeBp = event.leg2.venue === 'hyperliquid-xyz' ? hlTakerFeeBp : binanceTakerFeeBp;
+  const feeCostLeg1Bp = 2 * (leg1FeeBp + ratio * leg2FeeBp);
+
+  // 4. 双边滑点与价差冲击（开仓按当前盘口，平仓保守按同档估算）
+  const open1 = legOneWayImpactBp(leg1Q, event.leg1.openSide, notionalLeg1Usd);
+  const open2 = legOneWayImpactBp(leg2Q, event.leg2.openSide, notionalLeg2Usd);
+  const slippageCostLeg1Bp = 2 * (open1.bp + ratio * open2.bp);
+
+  const lowVol = (leg1Q.volume24hUsd !== null && leg1Q.volume24hUsd < MIN_LIQUIDITY_24H_USD)
+    || (leg2Q.volume24hUsd !== null && leg2Q.volume24hUsd < MIN_LIQUIDITY_24H_USD);
+  if (open1.thin || open2.thin || lowVol) {
+    warnings.push('low_liquidity');
+  }
+
+  // 5. 资金费估算：从当前时刻到（除息切价 + 持有缓冲）
+  const holdEndMs = Math.max(nowMs, event.cutoffUtcMs + Math.max(0, exitHoldMinutes) * 60_000);
+  const bnSettle1 = event.leg1.venue === 'binance'
+    ? countBinanceFundingSettlements(nowMs, holdEndMs, leg1Q.fundingIntervalHours || 8)
+    : 0;
+  const bnSettle2 = event.leg2.venue === 'binance'
+    ? countBinanceFundingSettlements(nowMs, holdEndMs, leg2Q.fundingIntervalHours || 8)
+    : 0;
+  const hlSettle1 = event.leg1.venue === 'hyperliquid-xyz'
+    ? countHyperliquidFundingSettlements(nowMs, holdEndMs)
+    : 0;
+
+  const leg1FundingRateCost = legFundingCostRate(
+    event.leg1.openSide,
+    leg1Q.fundingRate,
+    event.leg1.venue === 'hyperliquid-xyz' ? hlSettle1 : bnSettle1,
+  );
+  const leg2FundingRateCost = legFundingCostRate(event.leg2.openSide, leg2Q.fundingRate, bnSettle2);
+  const fundingCostLeg1Bp = (leg1FundingRateCost + ratio * leg2FundingRateCost) * 10_000;
+
+  const netYieldLeg1Bp = grossDividendLeg1Bp - entryBasisBp - feeCostLeg1Bp - slippageCostLeg1Bp - fundingCostLeg1Bp;
+  const netYieldTotalBp = netYieldLeg1Bp / (1 + ratio);
+  const expectedPnlUsd = (notionalLeg1Usd * netYieldLeg1Bp) / 10_000;
+
+  if (netYieldLeg1Bp <= 0) {
+    warnings.push('negative_net_yield');
+  }
+
+  return {
+    eventId: event.id,
+    notionalLeg1Usd: round2(notionalLeg1Usd),
+    notionalLeg2Usd,
+    totalNotionalUsd,
+    grossDividendLeg1Bp: round2(grossDividendLeg1Bp),
+    grossDividendTotalBp: round2(grossDividendTotalBp),
+    entryBasisBp: round2(entryBasisBp),
+    feeCostLeg1Bp: round2(feeCostLeg1Bp),
+    slippageCostLeg1Bp: round2(slippageCostLeg1Bp),
+    fundingCostLeg1Bp: round2(fundingCostLeg1Bp),
+    binanceFundingSettlements: Math.max(bnSettle1, bnSettle2),
+    hlFundingSettlements: hlSettle1,
+    netYieldLeg1Bp: round2(netYieldLeg1Bp),
+    netYieldTotalBp: round2(netYieldTotalBp),
+    expectedPnlUsd: round2(expectedPnlUsd),
+    msToCutoff,
+    warnings,
+    executable: blockReasons.length === 0,
+    blockReasons,
+    computedAt: nowMs,
+  };
+}

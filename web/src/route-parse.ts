@@ -4,9 +4,11 @@
 import type { NativePair } from '../../src/native-contracts.ts';
 import type { AsterWickTab } from './aster-wick-form.ts';
 import type { ApyxTab } from './apyx-exec-form.ts';
+import type { ExDivTab } from './exdiv-arb-form.ts';
 import { nativePair } from './native-spread-form.ts';
-export type Route = { page: 'native-spread'; pair: NativePair | null } | { page: 'status' } | { page: 'logs' } | { page: 'feishu-alerts' } | { page: 'settings' } | { page: 'daily-report' } | { page: 'oil' } | { page: 'hynix' } | { page: 'goldoil' } | { page: 'options'; tab: 'desk' | 'positions' | 'orders' | 'performance' | 'rfq' | 'iv' | 'ai' } | { page: 'monitor' } | { page: 'asset' } | { page: 'positions' } | { page: 'news' } | { page: 'var-screener' } | { page: 'varlighter'; tab: VarLighterTab } | { page: 'mev'; tab: MevTab } | { page: 'chain-arb' } | { page: 'apyx'; tab: ApyxTab } | { page: 'cap-yt' } | { page: 'fundingbook'; tab: FundingBookTab } | { page: 'aster-wick'; tab: AsterWickTab };
+export type Route = { page: 'native-spread'; pair: NativePair | null } | { page: 'status' } | { page: 'logs' } | { page: 'feishu-alerts' } | { page: 'settings' } | { page: 'daily-report' } | { page: 'oil' } | { page: 'hynix' } | { page: 'goldoil' } | { page: 'options'; tab: 'desk' | 'positions' | 'orders' | 'performance' | 'rfq' | 'iv' | 'ai' } | { page: 'monitor' } | { page: 'asset' } | { page: 'positions' } | { page: 'news' } | { page: 'var-screener' } | { page: 'varlighter'; tab: VarLighterTab } | { page: 'mev'; tab: MevTab } | { page: 'chain-arb' } | { page: 'apyx'; tab: ApyxTab } | { page: 'cap-yt' } | { page: 'fundingbook'; tab: FundingBookTab } | { page: 'aster-wick'; tab: AsterWickTab } | { page: 'exdiv-arb'; tab: ExDivTab };
 const ASTER_WICK_ROUTE_TABS: readonly AsterWickTab[] = ['universe', 'settings', 'history'];
+const EXDIV_ROUTE_TABS: readonly ExDivTab[] = ['desk', 'positions', 'settings'];
 const APYX_ROUTE_TABS: readonly ApyxTab[] = ['trade', 'wallet', 'history', 'flash-loop'];
 export type FundingBookTab = 'overview' | 'plan' | 'paper' | 'settings';
 const FUNDINGBOOK_TABS: readonly FundingBookTab[] = ['plan', 'paper', 'settings'];
@@ -50,6 +52,8 @@ export function parseRoute(hash: string): Route {
   if (hash === '#/chain-arb') return { page: 'chain-arb' };
   if (hash === '#/aster-wick') return { page: 'aster-wick', tab: 'overview' };
   if (hash.startsWith('#/aster-wick/')) { const tab = ASTER_WICK_ROUTE_TABS.find(item => hash === `#/aster-wick/${item}`); if (tab) return { page: 'aster-wick', tab }; }
+  if (hash === '#/exdiv-arb') return { page: 'exdiv-arb', tab: 'opportunities' };
+  if (hash.startsWith('#/exdiv-arb/')) { const tab = EXDIV_ROUTE_TABS.find(item => hash === `#/exdiv-arb/${item}`); if (tab) return { page: 'exdiv-arb', tab }; }
   if (hash === '#/apyx') return { page: 'apyx', tab: 'monitor' };
   if (hash.startsWith('#/apyx/')) { const tab = APYX_ROUTE_TABS.find(item => hash === `#/apyx/${item}`); if (tab) return { page: 'apyx', tab }; }
   if (hash === '#/cap-yt') return { page: 'cap-yt' };

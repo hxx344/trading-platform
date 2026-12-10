@@ -15,6 +15,8 @@ export interface BinanceConnectorOptions {
   nativeSpreads?: boolean;
   /** Optional opt-in for exact same-multiplier crypto USDT perpetuals (e.g. 1000SHIBUSDT) used by aster-wick. */
   allowMultiplierCrypto?: boolean;
+  /** Optional opt-in for all Binance TRADIFI_PERPETUAL equity/ETF USDT contracts used by exdiv-arb. */
+  allowTradfiPerpetual?: boolean;
   /** Resolves the key for one binding; a throw refuses the call before anything is sent. */
   credentials: (binding: AccountBinding) => LiveCredentials;
   fetchImpl?: FetchLike;
@@ -112,9 +114,11 @@ export function createBinanceConnector(options: BinanceConnectorOptions): VenueC
   const MAX_CACHED_RULES = 256;
   const nativeSpreads = options.nativeSpreads === true;
   const allowMultiplierCrypto = options.allowMultiplierCrypto === true;
+  const allowTradfiPerpetual = options.allowTradfiPerpetual === true;
   const isMultiplierCrypto = (symbol: string): boolean => allowMultiplierCrypto && MULTIPLIER_CRYPTO_SYMBOL.test(symbol);
-  const canRead = (symbol: string): boolean => isBookSymbol('binance', symbol, nativeSpreads) || isMultiplierCrypto(symbol);
-  const canOrder = (symbol: string): boolean => isOrderSymbol('binance', symbol, nativeSpreads) || isMultiplierCrypto(symbol);
+  const isExtraTradfi = (symbol: string): boolean => allowTradfiPerpetual && /^[A-Z0-9]{2,16}USDT$/.test(symbol);
+  const canRead = (symbol: string): boolean => isBookSymbol('binance', symbol, nativeSpreads) || isMultiplierCrypto(symbol) || isExtraTradfi(symbol);
+  const canOrder = (symbol: string): boolean => isOrderSymbol('binance', symbol, nativeSpreads) || isMultiplierCrypto(symbol) || isExtraTradfi(symbol);
   const pinnedReadSymbols = new Set<string>(VENUE_READ_SYMBOLS.binance);
   const knownDynamicSymbols: string[] = [];
   const fetchImpl = options.fetchImpl ?? ((url, init) => fetch(url, init));
@@ -354,7 +358,7 @@ export function createBinanceConnector(options: BinanceConnectorOptions): VenueC
         && noPreMarket
         && subTypes.every(value => !['stock', 'etf', 'commodities', 'commodity', 'forex', 'index', 'indices', 'tradfi'].includes(value))
         && validDelivery;
-      const isVerifiedEquity = verifiedEquityBase('binance', symbol) === base
+      const isVerifiedEquity = (verifiedEquityBase('binance', symbol) === base || allowTradfiPerpetual)
         && row.baseAsset === base
         && row.contractType === 'TRADIFI_PERPETUAL'
         && ['EQUITY', 'HK_EQUITY', 'KR_EQUITY', 'CN_EQUITY'].includes(String(row.underlyingType))

@@ -1,0 +1,415 @@
+// 除息日历、美东夜盘换日时间（EST/EDT）计算与 Binance 官方豁免名单（docs/exdiv-arb.md）。
+import { ContractError } from '../contracts.ts';
+import type { ExDivEvent, ExDivEventInput, ExDivPath, ExDivVenue, ExemptionStatus } from './types.ts';
+
+/**
+ * Binance 官方《TradFi 永续合约企业行为/分红处理规则》豁免的 11 个杠杆 ETF 合约。
+ * 规则：常规 1x 股指/行业 ETF 会收付特殊分红资金费，但下列 11 个杠杆 ETF 明确豁免。
+ */
+export const BINANCE_VERIFIED_EXEMPT_ETFS: ReadonlySet<string> = new Set([
+  'MUUUSDT',
+  'TSLLUSDT',
+  'SOXLUSDT',
+  'KORUUSDT',
+  'TMFUSDT',
+  'TQQQUSDT',
+  'SOXSUSDT',
+  'TZAUSDT',
+  'SQQQUSDT',
+  'TBTUSDT',
+  'BITOUSDT',
+]);
+
+/** 2026–2027 年 NYSE 休市日（YYYY-MM-DD），用于由 exDate 反推前一美股交易日。 */
+const NYSE_HOLIDAYS: ReadonlySet<string> = new Set([
+  // 2026
+  '2026-01-01', '2026-01-19', '2026-02-16', '2026-04-03', '2026-05-25',
+  '2026-06-19', '2026-07-03', '2026-09-07', '2026-11-26', '2026-12-25',
+  // 2027
+  '2027-01-01', '2027-01-18', '2027-02-15', '2027-03-26', '2027-05-31',
+  '2027-06-18', '2027-07-05', '2027-09-06', '2027-11-25', '2027-12-24',
+]);
+
+const DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
+const BN_SYMBOL_RE = /^[A-Z0-9]{2,16}USDT$/;
+const HL_XYZ_SYMBOL_RE = /^xyz:[A-Z0-9]{1,16}$/;
+
+const nyPartsFormatter = new Intl.DateTimeFormat('en-US', {
+  timeZone: 'America/New_York',
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+  hour: '2-digit',
+  minute: '2-digit',
+  second: '2-digit',
+  hourCycle: 'h23',
+});
+
+function parseYmd(ymd: string): { year: number; month: number; day: number } {
+  const m = DATE_RE.exec(ymd);
+  if (!m) throw new ContractError(400, 'invalid_ex_date', `除息日须为 YYYY-MM-DD 格式：${ymd}`);
+  const year = Number(m[1]), month = Number(m[2]), day = Number(m[3]);
+  const check = new Date(Date.UTC(year, month - 1, day));
+  if (check.getUTCFullYear() !== year || check.getUTCMonth() !== month - 1 || check.getUTCDate() !== day) {
+    throw new ContractError(400, 'invalid_ex_date', `除息日不是有效日期：${ymd}`);
+  }
+  return { year, month, day };
+}
+
+function formatUtcYmd(ms: number): string {
+  const d = new Date(ms);
+  const y = d.getUTCFullYear();
+  const m = String(d.getUTCMonth() + 1).padStart(2, '0');
+  const day = String(d.getUTCDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+/** 由除息日 YYYY-MM-DD 反推前一美股交易日（跳过周末与 NYSE 节假日）。 */
+export function previousNyseTradingDay(exDate: string): string {
+  const { year, month, day } = parseYmd(exDate);
+  let cursor = Date.UTC(year, month - 1, day) - 86_400_000;
+  for (let i = 0; i < 10; i++) {
+    const dow = new Date(cursor).getUTCDay();
+    const ymd = formatUtcYmd(cursor);
+    if (dow !== 0 && dow !== 6 && !NYSE_HOLIDAYS.has(ymd)) return ymd;
+    cursor -= 86_400_000;
+  }
+  return formatUtcYmd(cursor);
+}
+
+/**
+ * 将美东本地日期时间（America/New_York）精确换算为 UTC 毫秒。
+ * 严格使用 Intl.DateTimeFormat 判定 EST (-05:00) / EDT (-04:00)，绝不硬编码偏移量。
+ */
+export function nyLocalToUtcMs(ymd: string, hour: number, minute = 0): number {
+  const { year, month, day } = parseYmd(ymd);
+  // 初始猜测：UTC = local + 5h（EST），然后通过 NY 实际格式化结果迭代校准（最多 2 次即可收敛）
+  let guess = Date.UTC(year, month - 1, day, hour + 5, minute, 0, 0);
+  const targetAsUtc = Date.UTC(year, month - 1, day, hour, minute, 0, 0);
+  for (let i = 0; i < 3; i++) {
+    const parts = nyPartsFormatter.formatToParts(new Date(guess));
+    const get = (type: string) => Number(parts.find(p => p.type === type)?.value ?? '0');
+    const nyAsUtc = Date.UTC(get('year'), get('month') - 1, get('day'), get('hour'), get('minute'), get('second'));
+    const diff = targetAsUtc - nyAsUtc;
+    if (diff === 0) break;
+    guess += diff;
+  }
+  return guess;
+}
+
+/**
+ * 计算除息事件对应的美股夜盘切价时刻（UTC 毫秒）：
+ * 前一美股交易日 20:00 America/New_York（夏令时 EDT 为次日 00:00 UTC / 08:00 UTC+8；
+ * 冬令时 EST 为次日 01:00 UTC / 09:00 UTC+8）。
+ */
+export function computeNyCutoffUtcMs(exDate: string): number {
+  const prevDay = previousNyseTradingDay(exDate);
+  return nyLocalToUtcMs(prevDay, 20, 0);
+}
+
+/** 判断某 UTC 毫秒时刻美东是否处于冬令时（EST，UTC-5）。 */
+export function isNyStandardTime(utcMs: number): boolean {
+  const parts = nyPartsFormatter.formatToParts(new Date(utcMs));
+  const get = (type: string) => Number(parts.find(p => p.type === type)?.value ?? '0');
+  const nyAsUtc = Date.UTC(get('year'), get('month') - 1, get('day'), get('hour'), get('minute'), get('second'));
+  const offsetHours = Math.round((utcMs - nyAsUtc) / 3_600_000);
+  return offsetHours === 5;
+}
+
+export function inferExemptionStatus(path: ExDivPath, leg1Symbol: string, leg2Symbol: string): ExemptionStatus {
+  if (path === 'C') return 'not_applicable';
+  if (path === 'A') {
+    return BINANCE_VERIFIED_EXEMPT_ETFS.has(leg1Symbol) ? 'verified' : 'unverified';
+  }
+  // Path B: 两条腿均为 Binance 杠杆 ETF
+  return BINANCE_VERIFIED_EXEMPT_ETFS.has(leg1Symbol) && BINANCE_VERIFIED_EXEMPT_ETFS.has(leg2Symbol)
+    ? 'verified'
+    : 'unverified';
+}
+
+export function normalizeVenueSymbol(venue: ExDivVenue, raw: string, label: string): string {
+  const trimmed = raw.trim();
+  if (venue === 'binance') {
+    const upper = trimmed.toUpperCase();
+    const sym = upper.endsWith('USDT') ? upper : `${upper}USDT`;
+    if (!BN_SYMBOL_RE.test(sym)) throw new ContractError(400, 'invalid_symbol', `${label} 合约格式无效：${raw}`);
+    return sym;
+  }
+  const bare = trimmed.replace(/^xyz:/i, '').toUpperCase();
+  const sym = `xyz:${bare}`;
+  if (!HL_XYZ_SYMBOL_RE.test(sym)) throw new ContractError(400, 'invalid_symbol', `${label} Hyperliquid xyz 合约格式无效：${raw}`);
+  return sym;
+}
+
+export function parseEventInput(raw: unknown, nowMs: number = Date.now()): ExDivEvent {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new ContractError(400, 'invalid_event', '事件参数须为对象');
+  }
+  const body = raw as Partial<ExDivEventInput>;
+  const path = body.path;
+  if (path !== 'A' && path !== 'B' && path !== 'C') {
+    throw new ContractError(400, 'invalid_path', '套利路径须为 A、B 或 C');
+  }
+  const name = typeof body.name === 'string' ? body.name.trim() : '';
+  if (!name || name.length > 80) throw new ContractError(400, 'invalid_name', '事件名称须为 1–80 字符');
+  const issuer = typeof body.issuer === 'string' ? body.issuer.trim().slice(0, 80) : '';
+  const exDate = typeof body.exDate === 'string' ? body.exDate.trim() : '';
+  parseYmd(exDate);
+
+  const leg1Venue: ExDivVenue = path === 'C' ? 'hyperliquid-xyz' : 'binance';
+  const leg2Venue: ExDivVenue = 'binance';
+  if (typeof body.leg1Symbol !== 'string' || typeof body.leg2Symbol !== 'string') {
+    throw new ContractError(400, 'invalid_symbol', '请填写双腿合约代码');
+  }
+  const leg1Symbol = normalizeVenueSymbol(leg1Venue, body.leg1Symbol, 'Leg 1');
+  const leg2Symbol = normalizeVenueSymbol(leg2Venue, body.leg2Symbol, 'Leg 2');
+  if (leg1Venue === leg2Venue && leg1Symbol === leg2Symbol) {
+    throw new ContractError(400, 'same_symbol', '同一交易所双腿合约不能相同');
+  }
+
+  const leg1DividendUsd = Number(body.leg1DividendUsd);
+  const leg2DividendUsd = body.leg2DividendUsd === undefined ? 0 : Number(body.leg2DividendUsd);
+  if (!Number.isFinite(leg1DividendUsd) || leg1DividendUsd < 0 || leg1DividendUsd > 1000) {
+    throw new ContractError(400, 'invalid_dividend', 'Leg 1 预计每股分红无效');
+  }
+  if (!Number.isFinite(leg2DividendUsd) || leg2DividendUsd < 0 || leg2DividendUsd > 1000) {
+    throw new ContractError(400, 'invalid_dividend', 'Leg 2 预计每股分红无效');
+  }
+  if (leg1DividendUsd === 0 && leg2DividendUsd === 0) {
+    throw new ContractError(400, 'invalid_dividend', '至少一条腿的预计分红金额须大于 0');
+  }
+
+  const hedgeRatio = Number(body.hedgeRatio);
+  if (!Number.isFinite(hedgeRatio) || hedgeRatio < 0.1 || hedgeRatio > 5) {
+    throw new ContractError(400, 'invalid_ratio', '对冲名义比例须在 0.1–5 之间');
+  }
+  if (path === 'C' && Math.abs(hedgeRatio - 1) > 0.25) {
+    throw new ContractError(400, 'invalid_ratio', '路径 C 跨所同标的套利对冲比例须接近 1（0.75–1.25）');
+  }
+
+  const cutoffUtcMs = body.cutoffUtcMs !== undefined && Number.isSafeInteger(body.cutoffUtcMs) && body.cutoffUtcMs > 0
+    ? body.cutoffUtcMs
+    : computeNyCutoffUtcMs(exDate);
+
+  const inferred = inferExemptionStatus(path, leg1Symbol, leg2Symbol);
+  // 禁止将不在官方名单的 A/B 合约伪造为 verified
+  const exemptionStatus: ExemptionStatus = path === 'C'
+    ? 'not_applicable'
+    : inferred === 'verified'
+      ? 'verified'
+      : 'unverified';
+
+  const id = typeof body.id === 'string' && /^[a-z0-9][a-z0-9_-]{1,63}$/.test(body.id.trim())
+    ? body.id.trim()
+    : `evt-${path.toLowerCase()}-${leg1Symbol.replace(/[^a-zA-Z0-9]/g, '').toLowerCase()}-${exDate}`;
+
+  const notes = typeof body.notes === 'string' ? body.notes.trim().slice(0, 300) : '';
+  const enabled = body.enabled !== false;
+
+  return {
+    id,
+    path,
+    name,
+    issuer,
+    exDate,
+    cutoffUtcMs,
+    leg1: {
+      venue: leg1Venue,
+      symbol: leg1Symbol,
+      openSide: 'short',
+      dividendUsd: leg1DividendUsd,
+      notionalRatio: 1,
+    },
+    leg2: {
+      venue: leg2Venue,
+      symbol: leg2Symbol,
+      openSide: path === 'B' ? 'short' : 'long',
+      dividendUsd: path === 'B' ? leg2DividendUsd : 0,
+      notionalRatio: hedgeRatio,
+    },
+    exemptionStatus,
+    notes,
+    builtin: false,
+    enabled,
+    createdAt: nowMs,
+    updatedAt: nowMs,
+  };
+}
+
+/**
+ * 内置种子除息机会（2026 年 12 月经发行方公告与 Binance/HL 合约目录核实的数据）。
+ * 注：所有预估每股分红均可由用户在页面中按发行方最新正式公告随时更新，严禁盲信第三方日历站。
+ */
+export function buildSeedEvents(nowMs: number = Date.now()): ExDivEvent[] {
+  const make = (input: ExDivEventInput & { id: string }): ExDivEvent => ({
+    ...parseEventInput(input, nowMs),
+    builtin: true,
+  });
+  return [
+    // Path B — 站内双空零 Delta（优先展示：无跨所保证金割裂，零资金费摩擦）
+    make({
+      id: 'seed-b-soxs-soxl-2026-12-29',
+      path: 'B',
+      name: 'SOXS + SOXL 双向做空（半导体 3x）',
+      issuer: 'Direxion 季度分红',
+      exDate: '2026-12-29',
+      leg1Symbol: 'SOXSUSDT',
+      leg1DividendUsd: 0.085,
+      leg2Symbol: 'SOXLUSDT',
+      leg2DividendUsd: 0.02,
+      hedgeRatio: 1,
+      notes: '双方均在 Binance 11 合约豁免名单内；9 月实证 SOXS 跌幅 -1.10%~-1.20%、0 bp 资金费。请于 12/28 核对 Direxion 最终公告每股分红。',
+    }),
+    make({
+      id: 'seed-b-sqqq-tqqq-2026-12-23',
+      path: 'B',
+      name: 'SQQQ + TQQQ 双向做空（纳指 3x）',
+      issuer: 'ProShares 季度分红',
+      exDate: '2026-12-23',
+      leg1Symbol: 'SQQQUSDT',
+      leg1DividendUsd: 0.72,
+      leg2Symbol: 'TQQQUSDT',
+      leg2DividendUsd: 0.14,
+      hedgeRatio: 1,
+      notes: '双方均在豁免名单内；9 月实证 SQQQ 跌幅 -1.05%、资金费 -13.9 bp。请于 12/22 核对 ProShares 公告分红。',
+    }),
+    make({
+      id: 'seed-b-tmf-tbt-tmf-2026-12-29',
+      path: 'B',
+      name: 'TMF + TBT 双向做空（TMF 除息日）',
+      issuer: 'Direxion 季度分红',
+      exDate: '2026-12-29',
+      leg1Symbol: 'TMFUSDT',
+      leg1DividendUsd: 0.36,
+      leg2Symbol: 'TBTUSDT',
+      leg2DividendUsd: 0,
+      hedgeRatio: 1.5,
+      notes: 'TMF 为 3x 做多 20Y 美债，TBT 为 2x 做空，按 1:1.5 名义配比近似零 Delta；双方均在豁免名单内。',
+    }),
+    make({
+      id: 'seed-b-tbt-tmf-tbt-2026-12-23',
+      path: 'B',
+      name: 'TBT + TMF 双向做空（TBT 除息日）',
+      issuer: 'ProShares 季度分红',
+      exDate: '2026-12-23',
+      leg1Symbol: 'TBTUSDT',
+      leg1DividendUsd: 0.34,
+      leg2Symbol: 'TMFUSDT',
+      leg2DividendUsd: 0,
+      hedgeRatio: 0.67,
+      notes: 'ProShares TBT 除息日独立建仓；TBT(2x) 对 TMF(3x) 名义配比约 1:0.67。',
+    }),
+    make({
+      id: 'seed-b-nvd-nvdl-2026-12-29',
+      path: 'B',
+      name: 'NVD + NVDL 双向做空（NVDA 2x 年度高息观察）',
+      issuer: 'GraniteShares 年度分红',
+      exDate: '2026-12-29',
+      leg1Symbol: 'NVDUSDT',
+      leg1DividendUsd: 1.15,
+      leg2Symbol: 'NVDLUSDT',
+      leg2DividendUsd: 0.1,
+      hedgeRatio: 1,
+      notes: '未列入 Binance 早期 11 合约豁免清单（标记为未核实），实盘前必须先确认 Binance 是否对该合约豁免分红资金费，并核对 GraniteShares 年度公告。',
+    }),
+    // Path C — 跨所 1:1（做空 Hyperliquid xyz: + 做多 Binance 常规 1x ETF）
+    make({
+      id: 'seed-c-urnm-2026-12-17',
+      path: 'C',
+      name: 'URNM 跨所除息（HL 空 + BN 多，年度高息）',
+      issuer: 'Sprott 年度分红',
+      exDate: '2026-12-17',
+      leg1Symbol: 'xyz:URNM',
+      leg1DividendUsd: 2.3,
+      leg2Symbol: 'URNMUSDT',
+      hedgeRatio: 1,
+      notes: 'Sprott 铀矿 ETF 年度一次性派息（历史股息率约 4.5%–4.9%）；Binance 1x ETF 触发特殊分红资金费由多头收取，HL xyz: 无一次性分红扣款。注意 HL USDC 与 BN USDT 跨保证金风险。',
+    }),
+    make({
+      id: 'seed-c-ewz-2026-12-15',
+      path: 'C',
+      name: 'EWZ 跨所除息（HL 空 + BN 多，巴西 ETF）',
+      issuer: 'iShares 半年度分红',
+      exDate: '2026-12-15',
+      leg1Symbol: 'xyz:EWZ',
+      leg1DividendUsd: 0.72,
+      leg2Symbol: 'EWZUSDT',
+      hedgeRatio: 1,
+      notes: 'iShares 巴西 ETF 半年度分红（预估 2%–3%）；建仓前重点核对 HL xyz:EWZ 盘口深度与基差。',
+    }),
+    make({
+      id: 'seed-c-ewy-2026-12-15',
+      path: 'C',
+      name: 'EWY 跨所除息（HL 空 + BN 多，韩国 ETF）',
+      issuer: 'iShares 半年度分红',
+      exDate: '2026-12-15',
+      leg1Symbol: 'xyz:EWY',
+      leg1DividendUsd: 0.85,
+      leg2Symbol: 'EWYUSDT',
+      hedgeRatio: 1,
+      notes: '流动性最佳的跨所标的之一（HL OI 与 BN 成交额均较充裕）。',
+    }),
+    make({
+      id: 'seed-c-ewj-2026-12-15',
+      path: 'C',
+      name: 'EWJ 跨所除息（HL 空 + BN 多，日本 ETF）',
+      issuer: 'iShares 半年度分红',
+      exDate: '2026-12-15',
+      leg1Symbol: 'xyz:EWJ',
+      leg1DividendUsd: 1.15,
+      leg2Symbol: 'EWJUSDT',
+      hedgeRatio: 1,
+      notes: 'iShares 日本 ETF 12 月半年度分红（预估 1.5%–2.0%）。',
+    }),
+    make({
+      id: 'seed-c-ewt-2026-12-15',
+      path: 'C',
+      name: 'EWT 跨所除息（HL 空 + BN 多，台湾 ETF）',
+      issuer: 'iShares 半年度分红',
+      exDate: '2026-12-15',
+      leg1Symbol: 'xyz:EWT',
+      leg1DividendUsd: 0.55,
+      leg2Symbol: 'EWTUSDT',
+      hedgeRatio: 1,
+      notes: 'iShares 台湾 ETF 半年度分红。',
+    }),
+    make({
+      id: 'seed-c-xle-2026-12-21',
+      path: 'C',
+      name: 'XLE 跨所除息（HL 空 + BN 多，能源 ETF）',
+      issuer: 'State Street SPDR 季度分红',
+      exDate: '2026-12-21',
+      leg1Symbol: 'xyz:XLE',
+      leg1DividendUsd: 0.58,
+      leg2Symbol: 'XLEUSDT',
+      hedgeRatio: 1,
+      notes: 'SPDR 能源板块 ETF 季度分红（历史约 0.6%），需核对双边手续费与基差后是否达门槛。',
+    }),
+    // Path A — 豁免杠杆 ETF 做空 + 正股永续 1:k 对冲
+    make({
+      id: 'seed-a-tza-iwm-2026-12-29',
+      path: 'A',
+      name: 'TZA 做空 + IWM 做空对冲（罗素 3x 反向）',
+      issuer: 'Direxion 季度分红',
+      exDate: '2026-12-29',
+      leg1Symbol: 'TZAUSDT',
+      leg1DividendUsd: 0.14,
+      leg2Symbol: 'IWMUSDT',
+      hedgeRatio: 3,
+      notes: 'TZA 在 Binance 官方豁免名单内；注意 TZA 为反向 3x ETF，做空 TZA 等价于做多 3x IWM，实盘对冲方向请结合正股方向与持仓验证。',
+    }),
+    make({
+      id: 'seed-a-muu-mu-template',
+      path: 'A',
+      name: 'MUU 做空 + MU 做多 1:2（Direxion 2x 案例模板）',
+      issuer: 'Direxion 季度分红',
+      exDate: '2026-12-10',
+      leg1Symbol: 'MUUUSDT',
+      leg1DividendUsd: 0.4586,
+      leg2Symbol: 'MUUSDT',
+      hedgeRatio: 2,
+      notes: '12/10 实证案例模板（冬令时 08:00 UTC+8 资金费 -80.09 bp 在 09:00 切价前扣除）；供下季度分红前克隆修改日期与分红金额使用。',
+      enabled: false,
+    }),
+  ];
+}

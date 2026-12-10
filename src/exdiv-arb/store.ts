@@ -1,0 +1,409 @@
+// 除息套利独立 SQLite 状态库（<dataDir>/exdiv-arb.sqlite，不改动 executor-live.sqlite；docs/exdiv-arb.md）。
+import { DatabaseSync } from 'node:sqlite';
+import { join } from 'node:path';
+import type { TradeRequestRejectionCode } from '../trade-request.ts';
+import { buildSeedEvents } from './calendar.ts';
+import type {
+  ExDivAutoRule, ExDivEvent, ExDivJob, ExDivJobLeg, ExDivPosition, ExDivSettings,
+} from './types.ts';
+
+export const EXDIV_DB_FILE = 'exdiv-arb.sqlite';
+export const EXDIV_SCHEMA_VERSION = 1;
+
+export interface TradeRequestRecord {
+  requestId: string;
+  subject: string;
+  operation: string;
+  state: 'accepted' | 'rejected';
+  rejectionCode: TradeRequestRejectionCode | null;
+  referenceKind: string;
+  referenceId: string;
+  responseJson: string;
+  acceptedAt: number;
+}
+
+export function defaultExDivSettings(nowMs: number = Date.now()): ExDivSettings {
+  return {
+    mode: 'monitor',
+    binanceSource: 'oil',
+    defaultNotionalUsd: 500,
+    maxSingleNotionalUsd: 2_000,
+    maxSlippageBp: 35,
+    maxQuoteAgeMs: 25_000,
+    binanceTakerFeeBp: 4,
+    hlTakerFeeBp: 4.5,
+    alertMinNetYieldBp: 60,
+    alertOpportunityEnabled: true,
+    defaultExitHoldMinutes: 15,
+    revision: 1,
+    updatedAt: nowMs,
+  };
+}
+
+export interface ExDivStore {
+  readonly db: DatabaseSync;
+  transaction<T>(fn: () => T): T;
+  getSettings(): ExDivSettings;
+  saveSettings(next: ExDivSettings): ExDivSettings;
+  listEvents(): ExDivEvent[];
+  getEvent(id: string): ExDivEvent | null;
+  upsertEvent(event: ExDivEvent): void;
+  deleteEvent(id: string): boolean;
+  listAutoRules(): ExDivAutoRule[];
+  getAutoRuleByEvent(eventId: string): ExDivAutoRule | null;
+  upsertAutoRule(rule: ExDivAutoRule): void;
+  deleteAutoRuleByEvent(eventId: string): boolean;
+  listPositions(limit?: number): ExDivPosition[];
+  listActivePositions(): ExDivPosition[];
+  getPosition(id: string): ExDivPosition | null;
+  upsertPosition(pos: ExDivPosition): void;
+  listJobs(limit?: number): ExDivJob[];
+  listInFlightJobs(): ExDivJob[];
+  getJob(id: string): ExDivJob | null;
+  upsertJob(job: ExDivJob): void;
+  upsertJobLeg(leg: ExDivJobLeg): void;
+  getTradeRequest(requestId: string, subject: string): TradeRequestRecord | null;
+  getTradeRequestAnySubject(requestId: string): TradeRequestRecord | null;
+  saveTradeRequest(record: TradeRequestRecord): void;
+  wasAlertSentRecently(key: string, cooldownMs: number, nowMs: number): boolean;
+  markAlertSent(key: string, nowMs: number): void;
+  close(): void;
+}
+
+export function openExDivStore(dataDir: string, now: () => number = Date.now): ExDivStore {
+  const file = join(dataDir, EXDIV_DB_FILE);
+  const db = new DatabaseSync(file);
+  try {
+    db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=2000; PRAGMA foreign_keys=ON;');
+    const verRow = db.prepare('PRAGMA user_version').get() as { user_version: number } | undefined;
+    const version = verRow?.user_version ?? 0;
+    if (version > EXDIV_SCHEMA_VERSION) {
+      throw new Error(`exdiv-arb.sqlite 版本 ${version} 高于当前程序支持的版本 ${EXDIV_SCHEMA_VERSION}，拒绝打开以防损坏数据`);
+    }
+    if (version === 0) {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS meta (
+          key TEXT PRIMARY KEY,
+          value TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS settings (
+          id INTEGER PRIMARY KEY CHECK (id = 1),
+          json TEXT NOT NULL,
+          revision INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS events (
+          id TEXT PRIMARY KEY,
+          path TEXT NOT NULL,
+          ex_date TEXT NOT NULL,
+          cutoff_utc_ms INTEGER NOT NULL,
+          enabled INTEGER NOT NULL,
+          builtin INTEGER NOT NULL,
+          json TEXT NOT NULL,
+          updated_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS auto_rules (
+          id TEXT PRIMARY KEY,
+          event_id TEXT NOT NULL UNIQUE,
+          enabled INTEGER NOT NULL,
+          json TEXT NOT NULL,
+          updated_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS positions (
+          id TEXT PRIMARY KEY,
+          event_id TEXT NOT NULL,
+          mode TEXT NOT NULL,
+          status TEXT NOT NULL,
+          leg1_symbol TEXT NOT NULL,
+          leg2_symbol TEXT NOT NULL,
+          json TEXT NOT NULL,
+          opened_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_exdiv_positions_status ON positions(status, updated_at DESC);
+        CREATE TABLE IF NOT EXISTS jobs (
+          id TEXT PRIMARY KEY,
+          request_id TEXT NOT NULL,
+          event_id TEXT NOT NULL,
+          position_id TEXT,
+          action TEXT NOT NULL,
+          mode TEXT NOT NULL,
+          status TEXT NOT NULL,
+          json TEXT NOT NULL,
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_exdiv_jobs_created ON jobs(created_at DESC);
+        CREATE TABLE IF NOT EXISTS job_legs (
+          id TEXT PRIMARY KEY,
+          job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+          leg_index INTEGER NOT NULL,
+          client_order_id TEXT NOT NULL UNIQUE,
+          status TEXT NOT NULL,
+          json TEXT NOT NULL,
+          updated_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_exdiv_job_legs_job ON job_legs(job_id, leg_index);
+        CREATE TABLE IF NOT EXISTS trade_requests (
+          request_id TEXT PRIMARY KEY,
+          subject TEXT NOT NULL,
+          operation TEXT NOT NULL,
+          state TEXT NOT NULL,
+          rejection_code TEXT,
+          reference_kind TEXT NOT NULL,
+          reference_id TEXT NOT NULL,
+          response_json TEXT NOT NULL,
+          accepted_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS alert_dedup (
+          key TEXT PRIMARY KEY,
+          sent_at INTEGER NOT NULL
+        );
+        PRAGMA user_version = ${EXDIV_SCHEMA_VERSION};
+      `);
+    }
+
+    // 首次建库写入默认设置与内置种子事件
+    const hasSettings = db.prepare('SELECT 1 FROM settings WHERE id = 1').get();
+    if (!hasSettings) {
+      const def = defaultExDivSettings(now());
+      db.prepare('INSERT INTO settings (id, json, revision, updated_at) VALUES (1, ?, ?, ?)').run(
+        JSON.stringify(def),
+        def.revision,
+        def.updatedAt,
+      );
+    }
+    const seeded = db.prepare('SELECT value FROM meta WHERE key = ?').get('seeded_v1') as { value: string } | undefined;
+    if (!seeded) {
+      const insertEvent = db.prepare(`
+        INSERT OR IGNORE INTO events (id, path, ex_date, cutoff_utc_ms, enabled, builtin, json, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        for (const evt of buildSeedEvents(now())) {
+          insertEvent.run(
+            evt.id, evt.path, evt.exDate, evt.cutoffUtcMs,
+            evt.enabled ? 1 : 0, evt.builtin ? 1 : 0, JSON.stringify(evt), evt.updatedAt,
+          );
+        }
+        db.prepare('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)').run('seeded_v1', String(now()));
+        db.exec('COMMIT');
+      } catch (err) {
+        db.exec('ROLLBACK');
+        throw err;
+      }
+    }
+  } catch (err) {
+    try { db.close(); } catch { /* ignore */ }
+    throw err;
+  }
+
+  let txDepth = 0;
+  function transaction<T>(fn: () => T): T {
+    if (txDepth > 0) return fn();
+    db.exec('BEGIN IMMEDIATE');
+    txDepth++;
+    try {
+      const result = fn();
+      db.exec('COMMIT');
+      return result;
+    } catch (err) {
+      try { db.exec('ROLLBACK'); } catch { /* ignore */ }
+      throw err;
+    } finally {
+      txDepth--;
+    }
+  }
+
+  function loadLegsForJobs(jobIds: readonly string[]): Map<string, ExDivJobLeg[]> {
+    const map = new Map<string, ExDivJobLeg[]>();
+    if (!jobIds.length) return map;
+    const placeholders = jobIds.map(() => '?').join(',');
+    const rows = db.prepare(`SELECT job_id, json FROM job_legs WHERE job_id IN (${placeholders}) ORDER BY leg_index ASC`)
+      .all(...jobIds) as { job_id: string; json: string }[];
+    for (const row of rows) {
+      const list = map.get(row.job_id) ?? [];
+      list.push(JSON.parse(row.json) as ExDivJobLeg);
+      map.set(row.job_id, list);
+    }
+    return map;
+  }
+
+  return {
+    db,
+    transaction,
+    getSettings() {
+      const row = db.prepare('SELECT json FROM settings WHERE id = 1').get() as { json: string } | undefined;
+      return row ? { ...defaultExDivSettings(now()), ...(JSON.parse(row.json) as Partial<ExDivSettings>) } : defaultExDivSettings(now());
+    },
+    saveSettings(next) {
+      db.prepare('INSERT OR REPLACE INTO settings (id, json, revision, updated_at) VALUES (1, ?, ?, ?)').run(
+        JSON.stringify(next),
+        next.revision,
+        next.updatedAt,
+      );
+      return next;
+    },
+    listEvents() {
+      const rows = db.prepare('SELECT json FROM events ORDER BY enabled DESC, cutoff_utc_ms ASC, id ASC').all() as { json: string }[];
+      return rows.map(r => JSON.parse(r.json) as ExDivEvent);
+    },
+    getEvent(id) {
+      const row = db.prepare('SELECT json FROM events WHERE id = ?').get(id) as { json: string } | undefined;
+      return row ? (JSON.parse(row.json) as ExDivEvent) : null;
+    },
+    upsertEvent(event) {
+      db.prepare(`
+        INSERT OR REPLACE INTO events (id, path, ex_date, cutoff_utc_ms, enabled, builtin, json, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        event.id, event.path, event.exDate, event.cutoffUtcMs,
+        event.enabled ? 1 : 0, event.builtin ? 1 : 0, JSON.stringify(event), event.updatedAt,
+      );
+    },
+    deleteEvent(id) {
+      return transaction(() => {
+        db.prepare('DELETE FROM auto_rules WHERE event_id = ?').run(id);
+        const res = db.prepare('DELETE FROM events WHERE id = ?').run(id);
+        return Number(res.changes) > 0;
+      });
+    },
+    listAutoRules() {
+      const rows = db.prepare('SELECT json FROM auto_rules ORDER BY updated_at DESC').all() as { json: string }[];
+      return rows.map(r => JSON.parse(r.json) as ExDivAutoRule);
+    },
+    getAutoRuleByEvent(eventId) {
+      const row = db.prepare('SELECT json FROM auto_rules WHERE event_id = ?').get(eventId) as { json: string } | undefined;
+      return row ? (JSON.parse(row.json) as ExDivAutoRule) : null;
+    },
+    upsertAutoRule(rule) {
+      db.prepare(`
+        INSERT OR REPLACE INTO auto_rules (id, event_id, enabled, json, updated_at)
+        VALUES (?, ?, ?, ?, ?)
+      `).run(rule.id, rule.eventId, rule.enabled ? 1 : 0, JSON.stringify(rule), rule.updatedAt);
+    },
+    deleteAutoRuleByEvent(eventId) {
+      const res = db.prepare('DELETE FROM auto_rules WHERE event_id = ?').run(eventId);
+      return Number(res.changes) > 0;
+    },
+    listPositions(limit = 100) {
+      const rows = db.prepare('SELECT json FROM positions ORDER BY updated_at DESC LIMIT ?').all(limit) as { json: string }[];
+      return rows.map(r => JSON.parse(r.json) as ExDivPosition);
+    },
+    listActivePositions() {
+      const rows = db.prepare("SELECT json FROM positions WHERE status IN ('open', 'closing', 'attention') ORDER BY updated_at DESC").all() as { json: string }[];
+      return rows.map(r => JSON.parse(r.json) as ExDivPosition);
+    },
+    getPosition(id) {
+      const row = db.prepare('SELECT json FROM positions WHERE id = ?').get(id) as { json: string } | undefined;
+      return row ? (JSON.parse(row.json) as ExDivPosition) : null;
+    },
+    upsertPosition(pos) {
+      db.prepare(`
+        INSERT OR REPLACE INTO positions (id, event_id, mode, status, leg1_symbol, leg2_symbol, json, opened_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        pos.id, pos.eventId, pos.mode, pos.status,
+        pos.leg1Symbol, pos.leg2Symbol, JSON.stringify(pos), pos.openedAt, pos.updatedAt,
+      );
+    },
+    listJobs(limit = 50) {
+      const rows = db.prepare('SELECT id, json FROM jobs ORDER BY created_at DESC LIMIT ?').all(limit) as { id: string; json: string }[];
+      const legsByJob = loadLegsForJobs(rows.map(r => r.id));
+      return rows.map(r => {
+        const job = JSON.parse(r.json) as ExDivJob;
+        return { ...job, legs: legsByJob.get(r.id) ?? job.legs ?? [] };
+      });
+    },
+    listInFlightJobs() {
+      const rows = db.prepare("SELECT id, json FROM jobs WHERE status IN ('pending', 'running', 'attention') ORDER BY created_at DESC").all() as { id: string; json: string }[];
+      const legsByJob = loadLegsForJobs(rows.map(r => r.id));
+      return rows.map(r => {
+        const job = JSON.parse(r.json) as ExDivJob;
+        return { ...job, legs: legsByJob.get(r.id) ?? job.legs ?? [] };
+      });
+    },
+    getJob(id) {
+      const row = db.prepare('SELECT id, json FROM jobs WHERE id = ?').get(id) as { id: string; json: string } | undefined;
+      if (!row) return null;
+      const legs = loadLegsForJobs([row.id]).get(row.id) ?? [];
+      return { ...(JSON.parse(row.json) as ExDivJob), legs };
+    },
+    upsertJob(job) {
+      const { legs, ...rest } = job;
+      transaction(() => {
+        db.prepare(`
+          INSERT OR REPLACE INTO jobs (id, request_id, event_id, position_id, action, mode, status, json, created_at, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `).run(
+          job.id, job.requestId, job.eventId, job.positionId,
+          job.action, job.mode, job.status, JSON.stringify({ ...rest, legs: [] }),
+          job.createdAt, job.updatedAt,
+        );
+        for (const leg of legs) {
+          db.prepare(`
+            INSERT OR REPLACE INTO job_legs (id, job_id, leg_index, client_order_id, status, json, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+          `).run(leg.id, job.id, leg.legIndex, leg.clientOrderId, leg.status, JSON.stringify(leg), leg.updatedAt);
+        }
+      });
+    },
+    upsertJobLeg(leg) {
+      db.prepare(`
+        INSERT OR REPLACE INTO job_legs (id, job_id, leg_index, client_order_id, status, json, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+      `).run(leg.id, leg.jobId, leg.legIndex, leg.clientOrderId, leg.status, JSON.stringify(leg), leg.updatedAt);
+    },
+    getTradeRequest(requestId, subject) {
+      const row = db.prepare('SELECT * FROM trade_requests WHERE request_id = ? AND subject = ?').get(requestId, subject) as Record<string, unknown> | undefined;
+      if (!row) return null;
+      return {
+        requestId: String(row.request_id),
+        subject: String(row.subject),
+        operation: String(row.operation),
+        state: row.state as 'accepted' | 'rejected',
+        rejectionCode: (row.rejection_code as TradeRequestRejectionCode | null) ?? null,
+        referenceKind: String(row.reference_kind),
+        referenceId: String(row.reference_id),
+        responseJson: String(row.response_json),
+        acceptedAt: Number(row.accepted_at),
+      };
+    },
+    getTradeRequestAnySubject(requestId) {
+      const row = db.prepare('SELECT * FROM trade_requests WHERE request_id = ?').get(requestId) as Record<string, unknown> | undefined;
+      if (!row) return null;
+      return {
+        requestId: String(row.request_id),
+        subject: String(row.subject),
+        operation: String(row.operation),
+        state: row.state as 'accepted' | 'rejected',
+        rejectionCode: (row.rejection_code as TradeRequestRejectionCode | null) ?? null,
+        referenceKind: String(row.reference_kind),
+        referenceId: String(row.reference_id),
+        responseJson: String(row.response_json),
+        acceptedAt: Number(row.accepted_at),
+      };
+    },
+    saveTradeRequest(record) {
+      db.prepare(`
+        INSERT OR IGNORE INTO trade_requests (request_id, subject, operation, state, rejection_code, reference_kind, reference_id, response_json, accepted_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        record.requestId, record.subject, record.operation, record.state,
+        record.rejectionCode, record.referenceKind, record.referenceId,
+        record.responseJson, record.acceptedAt,
+      );
+    },
+    wasAlertSentRecently(key, cooldownMs, nowMs) {
+      const row = db.prepare('SELECT sent_at FROM alert_dedup WHERE key = ?').get(key) as { sent_at: number } | undefined;
+      return row !== undefined && nowMs - row.sent_at < cooldownMs;
+    },
+    markAlertSent(key, nowMs) {
+      db.prepare('INSERT OR REPLACE INTO alert_dedup (key, sent_at) VALUES (?, ?)').run(key, nowMs);
+    },
+    close() {
+      db.close();
+    },
+  };
+}

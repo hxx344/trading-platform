@@ -1,0 +1,366 @@
+// 除息套利模块领域类型定义（docs/exdiv-arb.md）。
+// 覆盖路径 A（Binance 豁免杠杆 ETF 做空 + 正股永续 1:k 对冲）、
+// 路径 B（Binance 站内多空反向杠杆 ETF 双空零 Delta）、
+// 路径 C（Hyperliquid xyz: 做空 + Binance 做多 1:1 跨所普通 ETF）。
+
+export type ExDivPath = 'A' | 'B' | 'C';
+export type ExDivVenue = 'binance' | 'hyperliquid-xyz';
+export type ExDivSide = 'long' | 'short';
+export type ExDivMode = 'monitor' | 'shadow' | 'live';
+export type ExemptionStatus = 'verified' | 'unverified' | 'not_applicable';
+export type ExDivBinanceSource = 'oil' | 'dedicated';
+
+export interface ExDivLegSpec {
+  venue: ExDivVenue;
+  /** Binance 如 MUUUSDT / SOXSUSDT / URNMUSDT；Hyperliquid xyz 如 xyz:URNM。 */
+  symbol: string;
+  /** 开仓方向（平仓时自动取反）。 */
+  openSide: ExDivSide;
+  /** 每份预计每股分红（USD），仅除息腿大于 0；非除息腿为 0。 */
+  dividendUsd: number;
+  /** 相对于 Leg 1 名义金额的比例（Leg 1 恒为 1；Leg 2 为 k 或 r）。 */
+  notionalRatio: number;
+}
+
+export interface ExDivEvent {
+  id: string;
+  path: ExDivPath;
+  /** 展示名称，如 "SOXS + SOXL 双向做空" 或 "URNM HL/BN 跨所"。 */
+  name: string;
+  /** 发行方/来源说明，如 "Direxion 官方季度分红"。 */
+  issuer: string;
+  /** 除息日 YYYY-MM-DD（美东日期）。 */
+  exDate: string;
+  /** 美股夜盘除息切价时刻（UTC 毫秒，精确按 America/New_York 20:00 计算）。 */
+  cutoffUtcMs: number;
+  /** Leg 1（主空腿，或 Path B 第一空腿）。 */
+  leg1: ExDivLegSpec;
+  /** Leg 2（对冲腿，或 Path B 第二空腿，或 Path C Binance 多腿）。 */
+  leg2: ExDivLegSpec;
+  /** Binance 豁免状态：A/B 路径若未列入官方 11 合约名单则为 unverified；Path C 为 not_applicable。 */
+  exemptionStatus: ExemptionStatus;
+  /** 发行方公告或验证备注。 */
+  notes: string;
+  /** 是否内置种子事件。 */
+  builtin: boolean;
+  /** 是否在列表中启用监控。 */
+  enabled: boolean;
+  /** 创建/更新时间（UTC ms）。 */
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface ExDivEventInput {
+  id?: string;
+  path: ExDivPath;
+  name: string;
+  issuer?: string;
+  exDate: string;
+  /** 可选自定义切价时刻（UTC ms），不传则按 exDate 自动算前一美股交易日 20:00 ET。 */
+  cutoffUtcMs?: number;
+  leg1Venue?: ExDivVenue;
+  leg1Symbol: string;
+  leg1DividendUsd: number;
+  leg2Venue?: ExDivVenue;
+  leg2Symbol: string;
+  leg2DividendUsd?: number;
+  hedgeRatio: number;
+  exemptionStatus?: ExemptionStatus;
+  notes?: string;
+  enabled?: boolean;
+}
+
+export interface DepthLevel {
+  price: number;
+  size: number;
+}
+
+export interface ExDivLegQuote {
+  venue: ExDivVenue;
+  symbol: string;
+  bid: number;
+  ask: number;
+  mid: number;
+  markPrice: number;
+  /** Binance 为单期资金费率（通常 8h，偶见 4h）；HL 为 1h 资金费率。小数形式，如 -0.0005 表示 -5 bp。 */
+  fundingRate: number;
+  fundingIntervalHours: number;
+  nextFundingTimeMs: number | null;
+  volume24hUsd: number | null;
+  openInterestUsd: number | null;
+  bids: DepthLevel[];
+  asks: DepthLevel[];
+  /** 合约精度与最小下单规则（可用时）。 */
+  stepSize: string | null;
+  tickSize: string | null;
+  minQty: string | null;
+  minNotional: number | null;
+  szDecimals: number | null;
+  hlAssetId: number | null;
+  receivedAt: number;
+}
+
+export interface ExDivEventQuote {
+  eventId: string;
+  leg1: ExDivLegQuote | null;
+  leg2: ExDivLegQuote | null;
+  fetchedAt: number;
+  stale: boolean;
+  error: string | null;
+}
+
+export type ExDivWarningCode =
+  | 'quote_missing'
+  | 'quote_stale'
+  | 'exemption_unverified'
+  | 'winter_est_funding_trap'
+  | 'low_liquidity'
+  | 'hl_basis_wide'
+  | 'past_cutoff'
+  | 'cross_settlement_usdc_usdt'
+  | 'negative_net_yield';
+
+export interface ExDivPricing {
+  eventId: string;
+  notionalLeg1Usd: number;
+  notionalLeg2Usd: number;
+  totalNotionalUsd: number;
+  /** 按 Leg 1 名义计算的毛除息收益（bp）。 */
+  grossDividendLeg1Bp: number;
+  /** 按双腿合计名义计算的毛除息收益（bp）。 */
+  grossDividendTotalBp: number;
+  /** 建仓基差成本（bp，正值表示成本；Path C 为 BN 买价相对 HL 卖价溢价）。 */
+  entryBasisBp: number;
+  /** 预计建仓+平仓双边 Taker 手续费（按 Leg 1 名义，bp）。 */
+  feeCostLeg1Bp: number;
+  /** 预计双边滑点成本（按 Leg 1 名义，bp）。 */
+  slippageCostLeg1Bp: number;
+  /** 预计持仓至除息后平仓期间资金费净成本（按 Leg 1 名义，bp；正值为支出，负值为净收入）。 */
+  fundingCostLeg1Bp: number;
+  /** 窗口内预计经历的 Binance / HL 资金费结算次数。 */
+  binanceFundingSettlements: number;
+  hlFundingSettlements: number;
+  /** 净收益（按 Leg 1 名义，bp）。 */
+  netYieldLeg1Bp: number;
+  /** 净收益（按双腿合计名义，bp）。 */
+  netYieldTotalBp: number;
+  /** 预计净收益（USD）。 */
+  expectedPnlUsd: number;
+  /** 距离美股夜盘除息切价剩余毫秒数（可为负）。 */
+  msToCutoff: number;
+  /** 告警标签。 */
+  warnings: ExDivWarningCode[];
+  /** 是否可预览/执行实盘（不含需显式勾选确认的 unverified 提示）。 */
+  executable: boolean;
+  blockReasons: string[];
+  computedAt: number;
+}
+
+export interface ExDivAutoRule {
+  id: string;
+  eventId: string;
+  enabled: boolean;
+  mode: 'shadow' | 'live';
+  /** 距离除息切价前多少分钟进入监控建仓窗口（默认 180 分钟）。 */
+  entryLeadMinutes: number;
+  /** 距离除息切价前多少分钟停止新开仓（默认 5 分钟）。 */
+  entryStopBeforeMinutes: number;
+  /** 最低净收益门槛（按 Leg 1 名义 bp，如 40 表示 +0.40%）。 */
+  minNetYieldBp: number;
+  /** 允许的最高负资金费绝对值门槛（单期 bp，超过则暂缓开仓）。 */
+  maxNegFundingBp: number;
+  /** 单批建仓 Leg 1 名义金额（USD）。 */
+  sliceNotionalUsd: number;
+  /** 该事件总目标 Leg 1 名义金额（USD）。 */
+  maxTotalNotionalUsd: number;
+  /** 除息切价后延迟多少分钟自动平仓（默认 15 分钟）。 */
+  exitAfterCutoffMinutes: number;
+  /** 是否已显式确认未验证豁免名单的标的（仅 A/B unverified 有效）。 */
+  confirmUnverifiedExemption: boolean;
+  lastEvaluatedAt: number | null;
+  lastAction: string | null;
+  lastError: string | null;
+  updatedAt: number;
+}
+
+export interface ExDivPreview {
+  previewId: string;
+  eventId: string;
+  action: 'open' | 'close';
+  mode: 'shadow' | 'live';
+  positionId: string | null;
+  notionalLeg1Usd: number;
+  leg1: {
+    venue: ExDivVenue;
+    symbol: string;
+    side: ExDivSide;
+    quantity: string;
+    limitPrice: string;
+    referencePrice: number;
+    notionalUsd: number;
+  };
+  leg2: {
+    venue: ExDivVenue;
+    symbol: string;
+    side: ExDivSide;
+    quantity: string;
+    limitPrice: string;
+    referencePrice: number;
+    notionalUsd: number;
+  };
+  pricing: ExDivPricing;
+  exemptionWarning: string | null;
+  requiresUnverifiedConfirm: boolean;
+  crossSettlementWarning: string | null;
+  createdAt: number;
+  expiresAt: number;
+}
+
+export type ExDivLegStatus = 'pending' | 'submitted' | 'filled' | 'partial' | 'rejected' | 'uncertain' | 'canceled';
+export type ExDivJobStatus = 'pending' | 'running' | 'completed' | 'attention' | 'failed';
+export type ExDivPositionStatus = 'open' | 'closing' | 'closed' | 'attention';
+
+export interface ExDivJobLeg {
+  id: string;
+  jobId: string;
+  legIndex: 1 | 2;
+  venue: ExDivVenue;
+  symbol: string;
+  side: ExDivSide;
+  reduceOnly: boolean;
+  clientOrderId: string;
+  remoteOrderId: string | null;
+  requestedQty: string;
+  filledQty: string;
+  limitPrice: string;
+  avgPrice: string | null;
+  feeUsd: number | null;
+  status: ExDivLegStatus;
+  error: string | null;
+  updatedAt: number;
+}
+
+export interface ExDivJob {
+  id: string;
+  requestId: string;
+  eventId: string;
+  positionId: string | null;
+  action: 'open' | 'close';
+  mode: 'shadow' | 'live';
+  source: 'manual' | 'auto';
+  status: ExDivJobStatus;
+  notionalLeg1Usd: number;
+  message: string | null;
+  legs: ExDivJobLeg[];
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface ExDivPosition {
+  id: string;
+  eventId: string;
+  eventName: string;
+  path: ExDivPath;
+  mode: 'shadow' | 'live';
+  status: ExDivPositionStatus;
+  leg1Venue: ExDivVenue;
+  leg1Symbol: string;
+  leg1Side: ExDivSide;
+  leg1Qty: string;
+  leg1EntryPrice: number;
+  leg1ClosePrice: number | null;
+  leg2Venue: ExDivVenue;
+  leg2Symbol: string;
+  leg2Side: ExDivSide;
+  leg2Qty: string;
+  leg2EntryPrice: number;
+  leg2ClosePrice: number | null;
+  notionalLeg1Usd: number;
+  estimatedPnlUsd: number | null;
+  realizedPnlUsd: number | null;
+  attentionReason: string | null;
+  openedAt: number;
+  closedAt: number | null;
+  updatedAt: number;
+}
+
+export interface ExDivSettings {
+  mode: ExDivMode;
+  binanceSource: ExDivBinanceSource;
+  /** 预览/榜单默认参考 Leg 1 名义金额（USD）。 */
+  defaultNotionalUsd: number;
+  /** 最大单次名义金额上限（USD）。 */
+  maxSingleNotionalUsd: number;
+  /** 实盘允许的最大滑点保护（bp）。 */
+  maxSlippageBp: number;
+  /** 盘口行情新鲜度上限（ms）。 */
+  maxQuoteAgeMs: number;
+  /** Binance Taker 费率（bp，默认 4 bp）。 */
+  binanceTakerFeeBp: number;
+  /** Hyperliquid Taker 费率（bp，默认 4.5 bp）。 */
+  hlTakerFeeBp: number;
+  /** 飞书机会告警阈值（bp）。 */
+  alertMinNetYieldBp: number;
+  /** 是否启用飞书机会提醒。 */
+  alertOpportunityEnabled: boolean;
+  /** 除息后默认持有分钟数（用于净收益资金费估算）。 */
+  defaultExitHoldMinutes: number;
+  revision: number;
+  updatedAt: number;
+}
+
+export interface ExDivAccountStatus {
+  configured: boolean;
+  status: 'missing' | 'ready' | 'expired' | 'error';
+  sourceLabel: string;
+  maskedId: string | null;
+  extraMasked: string | null;
+  validUntil: string | null;
+  updatedAt: string | null;
+  error: string | null;
+}
+
+export interface ExDivAccountsView {
+  binanceSource: ExDivBinanceSource;
+  oilBinanceAvailable: boolean;
+  oilBinanceLabel: string | null;
+  dedicatedBinance: ExDivAccountStatus;
+  hyperliquidXyz: ExDivAccountStatus;
+  activeBinanceReady: boolean;
+  activeHlReady: boolean;
+}
+
+export interface ExDivEventRowView {
+  event: ExDivEvent;
+  quote: ExDivEventQuote | null;
+  pricing: ExDivPricing;
+  autoRule: ExDivAutoRule | null;
+  openPositionCount: number;
+  openNotionalLeg1Usd: number;
+}
+
+export interface ExDivStateView {
+  now: number;
+  settings: ExDivSettings;
+  accounts: ExDivAccountsView;
+  events: ExDivEventRowView[];
+  positions: ExDivPosition[];
+  recentJobs: ExDivJob[];
+  /** 正在占用共享 Binance 账户的合约（含本模块活跃持仓与未决异常任务）。 */
+  busySymbols: string[];
+  /** 是否存在待人工核对的异常持仓/任务。 */
+  attentionCount: number;
+  lastRefreshAt: number | null;
+  lastRefreshError: string | null;
+}
+
+export function sanitizeErrorText(raw: unknown, maxLen = 240): string {
+  const text = raw instanceof Error ? raw.message : typeof raw === 'string' ? raw : String(raw ?? '');
+  return text
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/0x[0-9a-fA-F]{64}/g, '[redacted-key]')
+    .replace(/(?:api[_-]?key|secret|signature|authorization|token)\s*[:=]\s*[^\s,;]+/gi, '[redacted]')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, maxLen);
+}

@@ -1,0 +1,187 @@
+// 除息套利页（#/exdiv-arb，docs/exdiv-arb.md）本地替身预览：零外网、零真实密钥，预置路径 A/B/C 实时行情与双腿模拟执行。
+//   pnpm build:web; node scripts/dev-exdiv-arb.ts [--port 4742]
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { parseArgs } from 'node:util';
+import { createExecutor } from '../src/executor.ts';
+import { exdivArbHttp, exdivArbTradeRequests } from '../src/exdiv-arb/http.ts';
+import { runExecutor } from '../src/runtime.ts';
+import { openExDivArb } from '../src/service/exdiv-arb.ts';
+import { createSimulatedVenues } from '../src/simulation.ts';
+import { openStore } from '../src/store.ts';
+import { loadWebApp } from '../src/web-assets.ts';
+import { demoHttp } from './demo-http.ts';
+
+const { values } = parseArgs({ options: { port: { type: 'string', default: '4742' } } });
+const port = Number(values.port);
+if (!Number.isInteger(port) || port < 1 || port > 65_535) throw new Error('--port 无效');
+
+const app = loadWebApp();
+const dir = mkdtempSync(join(tmpdir(), 'tp-dev-exdiv-arb-'));
+
+const BN_PRICES: Record<string, { mid: number; funding: number; vol: number; step: string; tick: string }> = {
+  SOXSUSDT: { mid: 6.85, funding: 0.0001, vol: 1_850_000_000, step: '0.1', tick: '0.001' },
+  SOXLUSDT: { mid: 34.2, funding: 0.0001, vol: 6_180_000_000, step: '0.1', tick: '0.01' },
+  SQQQUSDT: { mid: 44.5, funding: -0.00015, vol: 146_000_000, step: '0.01', tick: '0.01' },
+  TQQQUSDT: { mid: 82.1, funding: 0.0001, vol: 319_000_000, step: '0.01', tick: '0.01' },
+  TMFUSDT: { mid: 42.3, funding: 0.00005, vol: 22_000_000, step: '0.01', tick: '0.01' },
+  TBTUSDT: { mid: 35.8, funding: 0.00005, vol: 18_000_000, step: '0.01', tick: '0.01' },
+  NVDUSDT: { mid: 7.4, funding: -0.0002, vol: 95_000_000, step: '0.1', tick: '0.001' },
+  NVDLUSDT: { mid: 62.5, funding: 0.0001, vol: 210_000_000, step: '0.01', tick: '0.01' },
+  URNMUSDT: { mid: 48.2, funding: 0.0001, vol: 12_000_000, step: '0.01', tick: '0.01' },
+  EWZUSDT: { mid: 28.4, funding: 0.0001, vol: 45_000_000, step: '0.1', tick: '0.01' },
+  EWYUSDT: { mid: 64.1, funding: 0.0001, vol: 225_000_000, step: '0.01', tick: '0.01' },
+  EWJUSDT: { mid: 71.8, funding: 0.0001, vol: 38_000_000, step: '0.01', tick: '0.01' },
+  EWTUSDT: { mid: 56.2, funding: 0.0001, vol: 29_000_000, step: '0.01', tick: '0.01' },
+  XLEUSDT: { mid: 92.4, funding: 0.0001, vol: 84_000_000, step: '0.01', tick: '0.01' },
+  TZAUSDT: { mid: 12.1, funding: 0.00005, vol: 32_000_000, step: '0.1', tick: '0.01' },
+  IWMUSDT: { mid: 234.5, funding: 0.0001, vol: 180_000_000, step: '0.01', tick: '0.01' },
+  MUUUSDT: { mid: 22.8, funding: -0.0008, vol: 65_000_000, step: '0.01', tick: '0.01' },
+  MUUSDT: { mid: 108.4, funding: 0.0001, vol: 420_000_000, step: '0.01', tick: '0.01' },
+};
+
+const HL_XYZ_COINS = [
+  { coin: 'xyz:URNM', mid: 48.16, funding: 0.000012, vol: 6_500_000, oi: 2_800_000, szDecimals: 2 },
+  { coin: 'xyz:EWZ', mid: 28.38, funding: 0.00001, vol: 9_200_000, oi: 4_100_000, szDecimals: 2 },
+  { coin: 'xyz:EWY', mid: 64.08, funding: 0.000012, vol: 38_000_000, oi: 21_200_000, szDecimals: 2 },
+  { coin: 'xyz:EWJ', mid: 71.75, funding: 0.00001, vol: 8_400_000, oi: 5_400_000, szDecimals: 2 },
+  { coin: 'xyz:EWT', mid: 56.18, funding: 0.00001, vol: 4_200_000, oi: 2_100_000, szDecimals: 2 },
+  { coin: 'xyz:XLE', mid: 92.36, funding: 0.000012, vol: 14_000_000, oi: 6_900_000, szDecimals: 2 },
+];
+
+function makeDepth(mid: number) {
+  const bids: [string, string][] = [];
+  const asks: [string, string][] = [];
+  for (let i = 0; i < 8; i++) {
+    const bp = mid * (1 - 0.0002 * (i + 1));
+    const ap = mid * (1 + 0.0002 * (i + 1));
+    bids.push([bp.toFixed(4), (50_000 / bp).toFixed(2)]);
+    asks.push([ap.toFixed(4), (50_000 / ap).toFixed(2)]);
+  }
+  return { bids, asks };
+}
+
+const fakeFetch: typeof fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+  const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+  const json = (data: unknown) => new Response(JSON.stringify(data), { status: 200, headers: { 'content-type': 'application/json' } });
+
+  if (url.includes('/fapi/v1/exchangeInfo')) {
+    return json({
+      symbols: Object.entries(BN_PRICES).map(([symbol, info]) => ({
+        symbol,
+        baseAsset: symbol.slice(0, -4),
+        status: 'TRADING',
+        contractType: 'TRADIFI_PERPETUAL',
+        underlyingType: 'EQUITY',
+        underlyingSubType: ['ETF'],
+        quoteAsset: 'USDT',
+        marginAsset: 'USDT',
+        deliveryDate: 4133404800000,
+        orderTypes: ['LIMIT', 'MARKET'],
+        timeInForce: ['GTC', 'IOC', 'GTX'],
+        filters: [
+          { filterType: 'PRICE_FILTER', tickSize: info.tick },
+          { filterType: 'LOT_SIZE', stepSize: info.step, minQty: info.step, maxQty: '1000000' },
+          { filterType: 'MARKET_LOT_SIZE', stepSize: info.step, minQty: info.step, maxQty: '1000000' },
+          { filterType: 'MIN_NOTIONAL', notional: '5' },
+        ],
+      })),
+    });
+  }
+  if (url.includes('/fapi/v1/fundingInfo')) return json([]);
+  if (url.includes('/fapi/v1/depth')) {
+    const sym = new URL(url).searchParams.get('symbol') ?? 'SOXSUSDT';
+    const info = BN_PRICES[sym] ?? { mid: 10 };
+    return json(makeDepth(info.mid));
+  }
+  if (url.includes('/fapi/v1/premiumIndex')) {
+    const sym = new URL(url).searchParams.get('symbol') ?? 'SOXSUSDT';
+    const info = BN_PRICES[sym] ?? { mid: 10, funding: 0.0001 };
+    return json({ symbol: sym, markPrice: String(info.mid), lastFundingRate: String(info.funding), nextFundingTime: Date.now() + 3_600_000 });
+  }
+  if (url.includes('/fapi/v1/ticker/24hr')) {
+    const sym = new URL(url).searchParams.get('symbol') ?? 'SOXSUSDT';
+    const info = BN_PRICES[sym] ?? { mid: 10, vol: 20_000_000 };
+    return json({ symbol: sym, lastPrice: String(info.mid), quoteVolume: String(info.vol) });
+  }
+  if (url.includes('api.hyperliquid.xyz/info')) {
+    const body = JSON.parse(String(init?.body ?? '{}')) as { type?: string; coin?: string };
+    if (body.type === 'perpDexs') return json([null, { name: 'xyz' }]);
+    if (body.type === 'metaAndAssetCtxs') {
+      return json([
+        { universe: HL_XYZ_COINS.map(c => ({ name: c.coin, szDecimals: c.szDecimals })) },
+        HL_XYZ_COINS.map(c => ({
+          markPx: String(c.mid),
+          midPx: String(c.mid),
+          funding: String(c.funding),
+          dayNtlVlm: String(c.vol),
+          openInterest: String(c.oi / c.mid),
+        })),
+      ]);
+    }
+    if (body.type === 'l2Book') {
+      const found = HL_XYZ_COINS.find(c => c.coin === body.coin) ?? HL_XYZ_COINS[0]!;
+      const d = makeDepth(found.mid);
+      return json({
+        levels: [
+          d.bids.map(([px, sz]) => ({ px, sz })),
+          d.asks.map(([px, sz]) => ({ px, sz })),
+        ],
+      });
+    }
+  }
+  return new Response('{}', { status: 404 });
+}) as typeof fetch;
+
+const store = openStore(join(dir, 'executor.sqlite'));
+const { binance, bybit } = createSimulatedVenues(Date.now);
+const executor = createExecutor({ store, connectors: [binance, bybit] });
+if (!executor.acquire()) throw new Error('写入租约被占用');
+const exdivArb = openExDivArb({
+  dataDir: dir,
+  oilBinanceBinding: { venue: 'binance', environment: 'mainnet', accountId: 'demo-oil-bn', accountMode: 'standard', credentialVersion: 1 },
+  oilBinanceCredentials: { apiKey: 'demo-oil-api-key-123456', apiSecret: 'demo-oil-api-secret-123456' },
+  fetchImpl: fakeFetch,
+  intervalMs: 60_000,
+});
+
+// 初始化切换到 shadow 模式并预拉一次离线替身行情，方便浏览器直接预览与下单验证
+const initCtrl = new AbortController();
+await exdivArb.engine.refreshQuotes(initCtrl.signal);
+exdivArb.engine.saveSettings({
+  expectedRevision: 1,
+  settings: { mode: 'shadow' },
+}, 'dev-init-settings-0000-000000000001', 'dev-bootstrap');
+
+const runtime = runExecutor({
+  executor,
+  store,
+  dir,
+  port,
+  app,
+  passes: [],
+  tradeRequests: { 'exdiv-arb': exdivArbTradeRequests(exdivArb.engine) },
+  ...demoHttp(executor, {
+    modules: [exdivArbHttp(exdivArb.engine)],
+    flags: { exdivArb: true },
+  }),
+  startedMessage: `除息套利本地预览（替身后端）已启动，数据目录 ${dir}`,
+  background: ctx => [exdivArb.loop(ctx)],
+});
+
+let loginUrl = '';
+for (let i = 0; i < 100 && !loginUrl; i++) {
+  try { loginUrl = readFileSync(join(dir, 'access-url'), 'utf8').trim().split(/\r?\n/).at(-1)!; }
+  catch { await new Promise(resolve => setTimeout(resolve, 50)); }
+}
+process.stdout.write(`除息套利本地预览已启动：\n  登录链接：${loginUrl}\n  页面地址：http://127.0.0.1:${port}/#/exdiv-arb\n`);
+
+const stop = async () => {
+  await exdivArb.drain().catch(() => undefined);
+  await runtime.shutdown('signal');
+  rmSync(dir, { recursive: true, force: true });
+  process.exit(0);
+};
+process.once('SIGINT', () => { void stop(); });
+process.once('SIGTERM', () => { void stop(); });

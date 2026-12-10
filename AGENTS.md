@@ -34,6 +34,7 @@
 | 执行器语义 | [docs/executor.md](docs/executor.md) |
 | ASTER 配对整体下线（v0.244.0：划转、ADL、拆单、导入与配置兼容、回滚；原说明归档） | [docs/pair-removal.md](docs/pair-removal.md)，归档 [docs/archive/aster-pairs.md](docs/archive/aster-pairs.md)、[docs/archive/aster-unwind.md](docs/archive/aster-unwind.md) |
 | Aster 接针（远档 GTX 挂单接针 + Binance 同步对冲与回归平仓） | [docs/aster-wick.md](docs/aster-wick.md) |
+| 除息套利（路径 A 杠杆 ETF+正股、路径 B 站内多空双空、路径 C Hyperliquid `xyz:`+Binance 1:1；监控、模拟盘、双腿实盘与自动规则） | [docs/exdiv-arb.md](docs/exdiv-arb.md) |
 | 原油双腿 | [docs/oil.md](docs/oil.md) |
 | 海力士双腿交易 | [docs/hynix.md](docs/hynix.md) |
 | 金油双腿交易（XAU 对 CL / BZ） | [docs/goldoil.md](docs/goldoil.md) |

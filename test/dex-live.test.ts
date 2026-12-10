@@ -1182,24 +1182,33 @@ test('对账：记录与账户持仓连续两次对不上才停止，只一次�
   h.check();
 });
 
-test('实盘关闭后在交易所手动平掉两腿：连续两轮对账确认后按外部平仓结束记录，不停止、不发单；只平一条腿照常停止', async t => {
+test('实盘关闭后在交易所手动平掉两腿：现读两次确认后十几秒内按外部平仓结束，不停止、不发单；只平一条腿或总开关开着照常停止', async t => {
   const h = harness(t), live = h.boot(), s = h.s;
   h.enable(live, [NVDA]);
   await h.open(live, NVDA);
   assert.equal(h.position(live).state, 'open');
   live.update({ on: false }, () => true);
+  // 两腿都还在：现读看不到归零，不结束。
+  await h.run(live, 30_000);
+  assert.equal(live.view().positions.length, 1);
+  const readsBefore = s.reads.length;
+  assert.ok(readsBefore >= 4, '实盘关闭且有持仓时按 10 秒节拍现读两边账户');
   // 两腿都在交易所手动平掉。
   s.book.clear();
-  await h.run(live, RECONCILE_MS + 15_000);
+  await h.run(live, 2_000);
   assert.equal(live.view().positions.length, 1, '只看到一次归零不结束');
-  await h.run(live, RECONCILE_MS);
-  assert.deepEqual([live.view().positions.length, live.view().halt, s.sent.length], [0, null, 2], '第二次确认后结束记录，不停止、不发单');
+  await h.run(live, 15_000);
+  assert.deepEqual([live.view().positions.length, live.view().halt, s.sent.length], [0, null, 2], '十几秒内结束记录，不停止、不发单');
   const closed = h.trades(live)[0]!;
   assert.equal(closed.closeReason, 'external');
   assert.match(closed.note, /手动平仓/);
   assert.deepEqual([closed.a.exitQty, closed.b.exitQty], [closed.a.qty, closed.b.qty], '未平部分按中间价估算出场');
   assert.ok(closed.a.estimated && closed.b.estimated);
   assert.ok(Number.isFinite(closed.netUsd));
+  // 没有持仓了就不再现读。
+  const readsAfter = s.reads.length;
+  await h.run(live, 30_000);
+  assert.ok(s.reads.length - readsAfter <= 1, '没有持仓不再现读');
   h.check();
 
   // 只平了一条腿：仍按对不上停止，记录保留。
@@ -1213,19 +1222,21 @@ test('实盘关闭后在交易所手动平掉两腿：连续两轮对账确认�
   assert.match(other.view().halt!, /账户持仓与实盘记录对不上：Entropy io:NVDA/);
   g.check();
 
-  // 总开关开着时手动平仓：照旧停止，不自动结束记录（账户应当专用）。
+  // 总开关开着时手动平仓：照旧停止，不自动结束记录（账户应当专用），也不额外现读。
   const k = harness(t), on = k.boot();
   k.enable(on, [NVDA]);
   await k.open(on, NVDA);
   k.s.book.clear();
+  const readsOn = k.s.reads.length;
   await k.run(on, 2 * RECONCILE_MS + 15_000);
   assert.equal(on.view().positions.length, 1);
   assert.match(on.view().halt!, /账户持仓与实盘记录对不上/);
+  assert.equal(k.s.reads.length, readsOn, '总开关开着不做外部平仓现读');
   k.check();
 });
 
-test('外部平仓判定的失败场景：换了账户照旧停止；两轮须是两份不同的账户读数；保存失败等待重试期间不停止、不重复估价，之后续做', async t => {
-  // 凭据换成别的账户：新账户上两腿为零不代表原账户已平，照旧停止、记录保留。
+test('外部平仓判定的失败场景：换了账户不结束；现读失败时由定时对账兜底且两轮须是两份不同的读数；读的期间有动作作废；保存失败等待重试期间不停止、不重复估价，之后续做', async t => {
+  // 凭据换成别的账户：新账户上两腿为零不代表原账户已平，不结束、照旧停止。
   const h = harness(t), live = h.boot();
   h.enable(live, [NVDA]);
   await h.open(live, NVDA);
@@ -1238,11 +1249,12 @@ test('外部平仓判定的失败场景：换了账户照旧停止；两轮须�
   assert.equal(h.trades(live).length, 0);
   assert.equal(h.s.sent.length, 2);
 
-  // 账户读数停在同一份快照：不论多少轮都不确认；换了新读数才结束。
+  // 现读一直失败：定时对账兜底；账户读数停在同一份快照时不论多少轮都不确认，换了新读数才结束。
   const g = harness(t), other = g.boot();
   g.enable(other, [NVDA]);
   await g.open(other, NVDA);
   other.update({ on: false }, () => true);
+  g.s.readFails = true;
   g.s.book.clear();
   await g.run(other, 20_000);
   g.s.accountAt = { lighter: g.s.clock, entropy: g.s.clock };
@@ -1252,6 +1264,18 @@ test('外部平仓判定的失败场景：换了账户照旧停止；两轮须�
   await g.run(other, RECONCILE_MS);
   assert.deepEqual([other.view().positions.length, g.trades(other)[0]!.closeReason], [0, 'external']);
   g.check();
+
+  // 现读期间打开了实盘：这次读数作废，不结束记录。
+  const m = harness(t), fourth = m.boot();
+  m.enable(fourth, [NVDA]);
+  await m.open(fourth, NVDA);
+  fourth.update({ on: false }, () => true);
+  m.s.book.clear();
+  let reads = 0;
+  Object.defineProperty(m.s, 'readFails', { configurable: true, get() { if (++reads === 3) m.enable(fourth, [NVDA]); return false; } });
+  await m.run(fourth, 30_000);
+  assert.deepEqual([fourth.view().positions.length, m.trades(fourth).length], [1, 0], '读的期间开了实盘，不按外部平仓结束');
+  m.check();
 
   // 结算写库失败：等待保存结算，期间不停止、不再估价，恢复后续做且估价不变。
   const k = harness(t), third = k.boot();
@@ -1265,7 +1289,7 @@ test('外部平仓判定的失败场景：换了账户照旧停止；两轮须�
     if (failing && args[3].startsWith('实盘平仓')) throw new Error('模拟短暂写入故障');
     event(...args);
   });
-  await k.run(third, 2 * RECONCILE_MS + 15_000);
+  await k.run(third, 30_000);
   const waiting = k.position(third);
   assert.match(waiting.note, /等待保存结算/);
   const exitA = waiting.a.exitQuote;

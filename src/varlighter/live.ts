@@ -326,6 +326,8 @@ class NotSentError extends Error {}
 /** 有实盘持仓而账户一直读不到：过这么久告警。 */
 const ACCOUNT_BLIND_ALERT_MS = 10 * 60_000;
 const ACCOUNT_FRESH_MS = 3 * 60_000, RECONCILE_MS = 60_000, RECONCILE_SETTLE_MS = 10_000;
+/** 实盘关闭且有持仓时，每这么久现读一次两边账户看是否已在交易所手动平掉；第一次看到归零后隔这么久再现读一次确认。 */
+export const EXTERNAL_PROBE_MS = 10_000, EXTERNAL_CONFIRM_MS = 3_000;
 const isLiveVenue = (venue: string): venue is LiveVenue => venue === 'lighter' || venue === 'rh' || venue === 'entropy' || venue === 'xyz';
 const ARB_REVERT_MIN_COOLDOWN_MS = 3_000;
 const dayStart = (time: number) => Math.floor(time / 86_400_000) * 86_400_000;
@@ -698,6 +700,8 @@ export function createLiveTrader(deps: LiveDeps) {
    * 且每个场所都换了一份更新的读数才按外部平仓结束；任何一轮没走到判定（早退）都清掉，重新计。
    */
   let externalFlat: { key: string; reads: Map<LiveVenue, number> } | null = null;
+  /** 现读确认：上一次现读看到归零的那组持仓与那次读完的时刻；下一次现读须在它之后发起。 */
+  let probeFlat: { key: string; doneAt: number } | null = null, nextExternalProbe = 0, probing = false;
 
   const saveRuntime = () => { try { (store.saveLiveState ?? store.setState)(LIVE_RUNTIME_KEY, runtime, now()); } catch (error) { log(`varlighter: 实盘运行状态保存失败：${message(error)}`); } };
   const event = (symbol: string | null, text: string) => { try { store.event(now(), 'live', symbol, text); } catch (error) { log(`varlighter: 实盘事件写入失败：${message(error)}`); } };
@@ -2740,6 +2744,80 @@ export function createLiveTrader(deps: LiveDeps) {
     finish(position, 'external', note);
   }
 
+  /**
+   * 两腿都已归零（selfFlat 里按「场所:代码」记）的持仓才算外部平仓；同一条腿上只要有一笔不能结束（只平了一条腿、
+   * 原账户指纹与当前凭据不符、不在可结束的状态），这条腿上的都不结束，返回的 uncovered 照常按对不上处理。
+   */
+  function flatGroups(positions: readonly LivePosition[], selfFlat: ReadonlyMap<string, string>, currentKeys: LiveKeys): { gone: LivePosition[]; uncovered: string[] } {
+    const gone: LivePosition[] = [], covered = new Set<string>();
+    if (!selfFlat.size) return { gone, uncovered: [] };
+    const legKey = (leg: LiveLeg) => `${leg.venue}:${leg.symbol}`;
+    const touching = positions.filter(position => selfFlat.has(legKey(position.a)) || selfFlat.has(legKey(position.b)));
+    const blocked = new Set<string>();
+    for (const position of touching) {
+      // 读数只代表当前凭据的账户：两腿原账户指纹须与当前凭据一致，否则可能是换了账户（L205、L093），照旧按对不上处理。
+      const ok = selfFlat.has(legKey(position.a)) && selfFlat.has(legKey(position.b)) && !bindingProblem(position, currentKeys)
+        && (position.state === 'open' || position.state === 'stuck') && (!position.finishPending || position.finishPending.reason === 'external') && !position.closingBy && !position.l2NetExec;
+      if (!ok) { blocked.add(legKey(position.a)); blocked.add(legKey(position.b)); }
+    }
+    for (const position of touching) {
+      if (blocked.has(legKey(position.a)) || blocked.has(legKey(position.b))) continue;
+      gone.push(position);
+      covered.add(legKey(position.a)); covered.add(legKey(position.b));
+    }
+    return { gone, uncovered: [...selfFlat].filter(([key]) => !covered.has(key)).map(([, text]) => text) };
+  }
+
+  /**
+   * 实盘关闭且有持仓时的快速确认（docs/dexspread.md 第 80.5 节）：每 EXTERNAL_PROBE_MS 直接现读持仓涉及的场所账户，
+   * 两腿都已归零就隔 EXTERNAL_CONFIRM_MS 再现读一次，两次都是同一组持仓才按外部平仓结束。读的期间有动作、开了实盘、
+   * 换了凭据或读失败都作废重来；定时对账（reconcile）仍作兜底。
+   */
+  async function probeExternal(): Promise<void> {
+    const time = now();
+    if (probing || settings.on || time < nextExternalProbe || deps.stopped?.()) return;
+    const inFlight = (list: readonly LivePosition[]) => list.some(position => position.state === 'opening' || position.state === 'closing' || position.pending || position.pendingB);
+    const positions = [...active.values()];
+    if (!positions.length || inFlight(positions) || time < lastOperationAt + RECONCILE_SETTLE_MS) { probeFlat = null; return; }
+    const keys = deps.keys.read().keys;
+    const venues = new Set<LiveVenue>();
+    for (const position of positions) for (const leg of [position.a, position.b]) venues.add(leg.venue);
+    if ([...venues].some(venue => !accountHashOf(venue, keys))) { probeFlat = null; return; }
+    probing = true;
+    nextExternalProbe = time + EXTERNAL_PROBE_MS;
+    const operationAt = lastOperationAt;
+    let snapshots: Map<LiveVenue, AccountSnapshot>;
+    try {
+      snapshots = new Map(await Promise.all([...venues].map(async venue => [venue, await deps.readAccount(venue, deps.signalFor(), keys)] as const)));
+    } catch {
+      probeFlat = null;
+      return;
+    } finally { probing = false; }
+    const doneAt = now(), currentKeys = deps.keys.read().keys, current = [...active.values()];
+    if (settings.on || deps.stopped?.() || lastOperationAt !== operationAt || inFlight(current)
+      || [...venues].some(venue => accountHashOf(venue, currentKeys) !== accountHashOf(venue, keys))) { probeFlat = null; return; }
+    const selfFlat = new Map<string, string>();
+    for (const position of current) for (const name of ['a', 'b'] as const) {
+      const leg = position[name], info = legInfo(position, name), snapshot = snapshots.get(leg.venue);
+      const key = `${leg.venue}:${leg.symbol}`;
+      if (!info || !snapshot || selfFlat.has(key)) continue;
+      const step = stepOf(info), mine = selfExpected(leg.venue, leg.symbol), want = expected(leg.venue, leg.symbol), have = actual(snapshot, leg.symbol);
+      if (Math.abs(mine) > step / 2 && Math.abs(have - (want - mine)) <= step / 2) selfFlat.set(key, key);
+    }
+    const { gone } = flatGroups(current, selfFlat, currentKeys);
+    if (!gone.length) { probeFlat = null; return; }
+    const key = gone.map(position => position.id).sort().join(',');
+    if (probeFlat?.key === key && time >= probeFlat.doneAt) {
+      probeFlat = null;
+      // 已在等待保存结算的由 advance() 续做，不重复估价。
+      for (const position of gone) if (!position.finishPending) closeExternally(position);
+      return;
+    }
+    probeFlat = { key, doneAt };
+    nextExternalProbe = doneAt + EXTERNAL_CONFIRM_MS;
+    deps.wake?.(EXTERNAL_CONFIRM_MS);
+  }
+
   /** 定时对账：没有动作在途时，记录里应有的持仓与账户实际持仓逐个比；连续两次对不上就停止。 */
   function reconcile(): void {
     const time = now();
@@ -2783,24 +2861,8 @@ export function createLiveTrader(deps: LiveDeps) {
     }
     blindSince = null;
     // 两腿都已归零的持仓才算外部平仓；只平了一条腿、或有持仓不在可结束的状态，照常按对不上处理。
-    const gone: LivePosition[] = [], covered = new Set<string>();
-    if (selfFlat.size) {
-      const legKey = (leg: LiveLeg) => `${leg.venue}:${leg.symbol}`;
-      const touching = positions.filter(position => selfFlat.has(legKey(position.a)) || selfFlat.has(legKey(position.b)));
-      const blocked = new Set<string>();
-      for (const position of touching) {
-        // 读数只代表当前凭据的账户：两腿原账户指纹须与当前凭据一致，否则可能是换了账户（L205、L093），照旧按对不上处理。
-        const ok = selfFlat.has(legKey(position.a)) && selfFlat.has(legKey(position.b)) && !bindingProblem(position, currentKeys)
-          && (position.state === 'open' || position.state === 'stuck') && (!position.finishPending || position.finishPending.reason === 'external') && !position.closingBy && !position.l2NetExec;
-        if (!ok) { blocked.add(legKey(position.a)); blocked.add(legKey(position.b)); }
-      }
-      for (const position of touching) {
-        if (blocked.has(legKey(position.a)) || blocked.has(legKey(position.b))) continue;
-        gone.push(position);
-        covered.add(legKey(position.a)); covered.add(legKey(position.b));
-      }
-      for (const [key, text] of selfFlat) if (!covered.has(key)) problems.push(text);
-    }
+    const { gone, uncovered } = flatGroups(positions, selfFlat, currentKeys);
+    problems.push(...uncovered);
     if (gone.length) {
       const key = gone.map(position => position.id).sort().join(',');
       const venues = new Set(gone.flatMap(position => [position.a.venue, position.b.venue]));
@@ -3157,6 +3219,7 @@ export function createLiveTrader(deps: LiveDeps) {
       reschedule = dirty && !deps.stopped?.();
       dirty = false;
       try { reconcile(); } catch (error) { log(`varlighter: 实盘对账失败：${message(error)}`); }
+      void probeExternal().catch(error => log(`varlighter: 外部平仓现读失败：${message(error)}`));
     } finally {
       busy = false;
       if (reschedule && !deps.stopped?.()) {

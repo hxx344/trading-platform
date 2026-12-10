@@ -10,7 +10,7 @@ import { Worker } from 'node:worker_threads';
 import { wickSessionHash } from '../src/cex-wick/engine.ts';
 import { openWickLedgerReader, openWickStore } from '../src/cex-wick/store.ts';
 import { runWickWorker, type WickWorkerBuild } from '../src/cex-wick/worker-main.ts';
-import { WICK_WORKER_EXIT_INVALID, WICK_WORKER_KIND, type WickWorkerData } from '../src/cex-wick/worker-protocol.ts';
+import { isWickWorkerData, WICK_WORKER_EXIT_INVALID, WICK_WORKER_KIND, type WickWorkerData } from '../src/cex-wick/worker-protocol.ts';
 import type { CatchVenueAdapter } from '../src/cex-wick/venues/types.ts';
 import { ContractError, accountKey, type AccountBinding } from '../src/contracts.ts';
 import type { RunContext } from '../src/executor-module.ts';
@@ -347,16 +347,29 @@ test('openCexWick：页面录入双所+Bitget 平台复用校验、确认码更�
 
     const loopDone = mgr.loop(runner.ctx);
     try {
-      assert.equal(mgr.views.state().setup.stage, 'none');
+      await waitFor(() => mgr.views.state().setup.stage === 'ready', 'observe mode ready before setup');
+      assert.equal(mgr.views.state().setup.observeOnly, true);
+      assert.equal(mgr.views.state().setup.liveReady, false);
+
+      // Observe mode allows shadow start, blocks live start with 409 live_credentials_required
+      await assert.rejects(
+        () => mgr.views.start({ requestId: 'obs-live-blocked', mode: 'live', confirmLive: true }, 'sess-obs'),
+        (err: unknown) => err instanceof ContractError && err.status === 409 && err.code === 'live_credentials_required',
+      );
+      const startedShadow = await mgr.views.start({ requestId: 'obs-shadow-start', mode: 'shadow' }, 'sess-obs') as { status: string; sessionId: string };
+      assert.equal(startedShadow.status, 'shadow');
+      await mgr.views.stop({ requestId: 'obs-shadow-stop', expectedSessionId: startedShadow.sessionId }, 'sess-obs');
 
       await mgr.views.setup({
         gate: { source: 'dedicated', accountName: 'gate-main', apiKey: 'gk-live', apiSecret: 'gs-live' },
         bitget: { source: 'platform', accountName: 'bg-plat' },
         binanceSource: 'oil',
       });
-      await waitFor(() => mgr.views.state().setup.stage === 'ready', 'page setup ready');
+      await waitFor(() => mgr.views.state().setup.stage === 'ready' && mgr.views.state().setup.liveReady, 'page setup ready');
 
       const s1 = mgr.views.state().setup;
+      assert.equal(s1.observeOnly, false);
+      assert.equal(s1.liveReady, true);
       assert.equal(s1.gate.configured, true);
       assert.equal(s1.gate.source, 'dedicated');
       assert.equal(s1.bitget.configured, true);
@@ -411,10 +424,11 @@ test('openCexWick：页面录入双所+Bitget 平台复用校验、确认码更�
       assert.equal(mgr.usesPlatformBitget(), false);
       assert.equal(mgr.usesOilBinance(), false);
 
-      // Reset with verified UID removes credentials file cleanly
+      // Reset with verified UID removes credentials file cleanly and falls back to observe mode
       await mgr.views.reset({ confirm: 'bg-ded-99' });
-      assert.equal(mgr.views.state().setup.stage, 'none');
       assert.equal(existsSync(join(dir, 'cex-wick-credentials.json')), false);
+      await waitFor(() => mgr.views.state().setup.stage === 'ready' && mgr.views.state().setup.observeOnly, 'fallback to observe mode after reset');
+      assert.equal(mgr.views.state().setup.liveReady, false);
       assert.equal(openWickLedgerReader(dir)?.command('cmd-1')?.requestId, 'cmd-1');
 
       platBg = null;
@@ -526,5 +540,162 @@ test('openCexWick：managed 冲突检测、bitget-account.json 删除后立即�
   } finally {
     db.close();
     cleanDir(dir);
+  }
+});
+
+test('openCexWick 免 API 观察模式：损坏凭据/未结清实盘库 fail-closed、观察态崩溃不调私有撤单、workerData 校验', async () => {
+  // 1) isWickWorkerData strict validation for observe mode
+  assert.equal(isWickWorkerData({
+    kind: WICK_WORKER_KIND,
+    dataDir: '/tmp/obs',
+    observeOnly: true,
+    managed: false,
+    allowAutoResume: true,
+    credentialsFingerprint: null,
+    binanceSource: 'none',
+  }), true);
+  assert.equal(isWickWorkerData({
+    kind: WICK_WORKER_KIND,
+    dataDir: '/tmp/obs',
+    observeOnly: true,
+    managed: true,
+    allowAutoResume: true,
+    credentialsFingerprint: null,
+    binanceSource: 'none',
+  }), false);
+  assert.equal(isWickWorkerData({
+    kind: WICK_WORKER_KIND,
+    dataDir: '/tmp/obs',
+    observeOnly: true,
+    managed: false,
+    allowAutoResume: true,
+    credentialsFingerprint: null,
+    binanceSource: 'oil',
+  }), false);
+
+  // 2) Broken credentials file on disk must NOT silently drop into observe mode; clearing recovers into observe mode
+  const brokenDir = tempDir();
+  const db = executorDb();
+  try {
+    writeFileSync(join(brokenDir, 'cex-wick-credentials.json'), '{broken json', { mode: 0o600 });
+    const rig = inThread(fakeBuild({ mode: 'shadow' }));
+    const runner = runContext();
+    const mgr = openCexWick({ executorDb: db }, brokenDir, {
+      engineThread: 'auto',
+      spawnEngineWorker: rig.spawn,
+      locks: async () => ({ release: () => undefined }),
+    }, { log: () => undefined, notify: () => undefined });
+    const loopDone = mgr.loop(runner.ctx);
+    try {
+      const s0 = mgr.views.state();
+      assert.equal(s0.setup.observeOnly, false);
+      assert.equal(s0.setup.liveReady, false);
+      assert.equal(s0.setup.storedFileOnDisk, true);
+      assert.equal(s0.setup.stage, 'none');
+      assert.ok(s0.setup.error);
+
+      await mgr.views.reset({ confirm: 'clear' });
+      await waitFor(() => mgr.views.state().setup.stage === 'ready' && mgr.views.state().setup.observeOnly, 'recover observe mode after clearing broken file');
+      assert.equal(mgr.views.state().setup.storedFileOnDisk, false);
+    } finally {
+      runner.stop();
+      await mgr.drain();
+      await loopDone;
+    }
+
+    // 3) Unsettled live ledger on disk + no credentials must fail-closed to stage=error
+    const dirtyDir = tempDir();
+    try {
+      const s = openWickStore(dirtyDir, () => 10_000, {
+        gateAccountId: 'g-1',
+        gateSource: 'dedicated',
+        bitgetAccountId: null,
+        bitgetSource: 'dedicated',
+        binanceSource: 'oil',
+        binanceAccountId: OIL_BINANCE.accountId,
+      });
+      s.upsertPosition({
+        id: 'pos-live-dirty-1',
+        venue: 'gate',
+        mode: 'live',
+        symbol: 'WIFUSDT',
+        direction: 'long_catch',
+        status: 'hedged',
+        catchQty: '10',
+        catchAvgPrice: '2.0',
+        catchClosedQty: '0',
+        catchCloseAvgPrice: null,
+        binanceQty: '10',
+        binanceAvgPrice: '2.0',
+        binanceClosedQty: '0',
+        binanceCloseAvgPrice: null,
+        residualQty: '0',
+        catchMakerFeeRate: '0.0002',
+        catchTakerFeeRate: '0.0005',
+        binanceTakerFeeRate: '0.0004',
+        entrySpreadBps: 50,
+        exitSpreadBps: null,
+        realizedPnlUsd: null,
+        feesUsd: null,
+        netPnlUsd: null,
+        openedAt: 10_000,
+        hedgedAt: 10_000,
+        unwindingAt: null,
+        closedAt: null,
+        attentionReason: null,
+        updatedAt: 10_000,
+      });
+      s.close();
+
+      const dirtyMgr = openCexWick({ executorDb: db }, dirtyDir, {
+        engineThread: 'main',
+        locks: async () => ({ release: () => undefined }),
+      }, { log: () => undefined, notify: () => undefined });
+      try {
+        const st = dirtyMgr.views.state();
+        assert.equal(st.setup.observeOnly, false);
+        assert.equal(st.setup.stage, 'error');
+        assert.match(st.setup.error ?? '', /未平实盘持仓|未结清/);
+      } finally {
+        await dirtyMgr.drain();
+      }
+    } finally {
+      cleanDir(dirtyDir);
+    }
+
+    // 4) Worker crash in observe mode skips private order cancellation cleanly
+    const crashDir = tempDir();
+    try {
+      const cancelCalls: string[] = [];
+      const rig2 = inThread(fakeBuild({ mode: 'shadow' }));
+      const runner2 = runContext();
+      const crashMgr = openCexWick({ executorDb: db }, crashDir, {
+        engineThread: 'auto',
+        spawnEngineWorker: rig2.spawn,
+        locks: async () => ({ release: () => undefined }),
+        createAdapters: () => {
+          cancelCalls.push('should-not-create-adapters-for-observe-crash');
+          return {};
+        },
+        workerExitWaitMs: 500,
+      }, { log: () => undefined, notify: () => undefined });
+      const loopDone2 = crashMgr.loop(runner2.ctx);
+      try {
+        await waitFor(() => crashMgr.views.state().setup.stage === 'ready' && rig2.spawned.length === 1, 'observe worker ready');
+        assert.equal(rig2.spawned[0]!.data.observeOnly, true);
+        rig2.spawned[0]!.crash('observe oom');
+        await waitFor(() => crashMgr.views.state().setup.stage === 'error', 'observe worker error after crash');
+        assert.deepEqual(cancelCalls, []);
+      } finally {
+        runner2.stop();
+        await crashMgr.drain();
+        await loopDone2;
+      }
+    } finally {
+      cleanDir(crashDir);
+    }
+  } finally {
+    db.close();
+    cleanDir(brokenDir);
   }
 });

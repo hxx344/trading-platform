@@ -1,5 +1,5 @@
 // CEX 接针（Gate + Bitget -> Binance）多所账户凭据接入与管理组件（web/src/CexWickPage.tsx）.
-import { useState, type FormEvent } from 'react';
+import { useEffect, useState, type FormEvent } from 'react';
 import type { CexWickSetupView } from '../../src/cex-wick/setup.ts';
 import { api } from './api.ts';
 import { useDialogGuard } from './AppDialog.tsx';
@@ -342,7 +342,7 @@ export function CexWickSetupPanel({
 
   const handleClearBroken = async () => {
     const ok = await dialog.confirm(
-      '确认删除磁盘上失效的 cex-wick-credentials.json？删除后可重新录入新的 Gate / Bitget / Binance 账户；历史 cex-wick.sqlite 账本仍保留。',
+      '确认删除磁盘上失效的 cex-wick-credentials.json？删除后将自动切回免 API 观察模式，或可随时重新录入 Gate / Bitget / Binance 实盘账户；历史 cex-wick.sqlite 账本仍保留。',
       { title: '清除失效凭据文件', confirmLabel: '确认清除', tone: 'danger' },
     );
     if (!ok || !dialog.isAlive()) return;
@@ -370,7 +370,10 @@ export function CexWickSetupPanel({
 
       {setup.stage === 'starting' ? (
         <Callout tone="info">
-          <strong>正在核验账户并启动策略工作线程</strong>：正在连接交易所核对 Gate / Bitget 与 Binance 账户权限、L205 冲突与历史未结清状态，请稍候…
+          <strong>{setup.observeOnly ? '正在启动免 API 观察模式' : '正在核验账户并启动策略工作线程'}</strong>：
+          {setup.observeOnly
+            ? '正在初始化 Gate / Bitget 公开行情与模拟盘环境，请稍候…'
+            : '正在连接交易所核对 Gate / Bitget 与 Binance 账户权限、L205 冲突与历史未结清状态，请稍候…'}
         </Callout>
       ) : null}
 
@@ -418,17 +421,28 @@ export function AccountCredentialsCard({
   setup,
   write,
   onChanged,
+  defaultOpen,
+  onConsumedDefaultOpen,
 }: {
   setup: CexWickSetupView;
   write: SetupWriteHandle;
   onChanged: () => Promise<void> | void;
+  defaultOpen?: boolean;
+  onConsumedDefaultOpen?: () => void;
 }) {
   const dialog = useDialogGuard();
-  const [editing, setEditing] = useState(false);
+  const [editing, setEditing] = useState(Boolean(defaultOpen && !setup.managed));
+
+  useEffect(() => {
+    if (defaultOpen && !setup.managed) {
+      setEditing(true);
+      onConsumedDefaultOpen?.();
+    }
+  }, [defaultOpen, setup.managed, onConsumedDefaultOpen]);
 
   const handleReset = async () => {
     const ok = await dialog.confirm(
-      '确认停用并移除页面保存的 Gate / Bitget / Binance 接针账户？操作前必须已停止策略且两所无在途挂单或未平持仓；历史 cex-wick.sqlite 仍保留。',
+      '确认停用并移除页面保存的 Gate / Bitget / Binance 接针账户？移除后将自动切回免 API 观察模式；操作前必须已停止策略且两所无在途挂单或未平持仓，历史 cex-wick.sqlite 仍保留。',
       { title: '移除 CEX 接针账户', confirmLabel: '确认移除', tone: 'danger' },
     );
     if (!ok || !dialog.isAlive()) return;
@@ -438,7 +452,7 @@ export function AccountCredentialsCard({
         await api(RESET_PATH, { body: { confirm: setup.confirmToken ?? 'clear' } });
         await onChanged();
       },
-      () => '已移除页面接针账户并清除凭据文件',
+      () => '已移除页面接针账户并切回免 API 观察模式',
     );
   };
 
@@ -450,22 +464,24 @@ export function AccountCredentialsCard({
           <>
             <button
               type="button"
-              className="button secondary"
+              className={setup.observeOnly && !editing ? 'button primary' : 'button secondary'}
               disabled={!setup.canManage || write.busy !== null}
               onClick={() => setEditing(prev => !prev)}
               data-setup-toggle-replace
             >
-              {editing ? '收起表单' : '更换账户'}
+              {editing ? '收起表单' : setup.observeOnly ? '接入实盘账户' : '更换账户'}
             </button>
-            <button
-              type="button"
-              className="button danger"
-              disabled={!setup.canManage || write.busy !== null}
-              onClick={() => void handleReset()}
-              data-setup-reset
-            >
-              移除账户
-            </button>
+            {!setup.observeOnly ? (
+              <button
+                type="button"
+                className="button danger"
+                disabled={!setup.canManage || write.busy !== null}
+                onClick={() => void handleReset()}
+                data-setup-reset
+              >
+                移除账户
+              </button>
+            ) : null}
           </>
         ) : (
           <span className="small-note">config.json 托管</span>
@@ -474,21 +490,37 @@ export function AccountCredentialsCard({
     </div>
     <div className="panel-body cw-stack">
       <dl className="cw-facts">
+        <dt>运行模式</dt>
+        <dd className="cw-mono">
+          {setup.observeOnly
+            ? '免 API 观察模式（Gate + Bitget 公开行情 · 未接入实盘密钥）'
+            : '实盘就绪（已接入交易所账户凭据）'}
+        </dd>
         <dt>Gate 接针腿</dt>
         <dd className="cw-mono">
           {setup.gate.configured
             ? `${setup.gate.accountName ?? 'gate-wick'}（${SOURCE_KIND_LABELS[setup.gate.source ?? 'dedicated']} · UID ${setup.gate.accountId ?? '—'}）`
-            : '未启用'}
+            : setup.observeOnly
+              ? '公开行情观察（免 API）'
+              : '未启用'}
         </dd>
         <dt>Bitget 接针腿</dt>
         <dd className="cw-mono">
           {setup.bitget.configured
             ? `${setup.bitget.accountName ?? 'bitget-wick'}（${SOURCE_KIND_LABELS[setup.bitget.source ?? 'dedicated']} · UID ${setup.bitget.accountId ?? '—'}）`
-            : '未启用'}
+            : setup.observeOnly
+              ? '公开行情观察（免 API）'
+              : '未启用'}
         </dd>
         <dt>Binance 对冲腿</dt>
         <dd className="cw-mono">
-          {setup.binanceSource === 'oil' ? '复用 oil Binance' : setup.binanceSource === 'dedicated' ? '独立 Binance' : '未配置'}
+          {setup.binanceSource === 'oil'
+            ? '复用 oil Binance'
+            : setup.binanceSource === 'dedicated'
+              ? '独立 Binance'
+              : setup.observeOnly
+                ? '公开行情观察（免 API，模拟 75ms/2bps 对冲）'
+                : '未配置'}
           {setup.binanceAccountId ? ` · UID ${setup.binanceAccountId}` : ''}
           {setup.binanceAccountMode ? ` · ${setup.binanceAccountMode}` : ''}
         </dd>
@@ -498,14 +530,14 @@ export function AccountCredentialsCard({
 
       {!setup.canManage && setup.manageBlockedReasons.length > 0 ? (
         <Callout tone="warning">
-          <strong>当前禁止更换或移除账户</strong>：{setup.manageBlockedReasons.join('；')}
+          <strong>当前禁止{setup.observeOnly ? '接入' : '更换或移除'}账户</strong>：{setup.manageBlockedReasons.join('；')}
         </Callout>
       ) : null}
 
       {editing ? (
         <SetupForm
           setup={setup}
-          submitLabel="验证并替换账户"
+          submitLabel={setup.observeOnly ? '核验并接入实盘账户' : '验证并替换账户'}
           onCancel={() => setEditing(false)}
           onDone={() => {
             setEditing(false);

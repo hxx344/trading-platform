@@ -748,12 +748,18 @@ export function buildDailyReportCollectors(input: DailyReportWiringInput): Daily
       if (!isObj(state)) return null;
       const setup = isObj(state.setup) ? state.setup : null;
       if (typeof state.status !== 'string') {
-        if (!setup || setup.stage === 'none') return null;
+        if (!setup || setup.stage === 'none' || (setup.observeOnly === true && setup.stage === 'starting' && !cleanText(setup.error))) return null;
         return {
           _degraded: true,
           stage: strOrNull(setup.stage),
           error: cleanText(setup.error),
         };
+      }
+      const setupError = setup ? cleanText(setup.error) : null;
+      if (state.observeOnly === true && state.status === 'stopped' && !setupError) {
+        const today = isObj(state.todayStats) && isObj(state.todayStats.shadow) ? state.todayStats.shadow : null;
+        const shadowTrades = typeof today?.trades === 'number' ? today.trades : 0;
+        if (shadowTrades === 0) return null;
       }
       return {
         status: state.status,
@@ -766,7 +772,7 @@ export function buildDailyReportCollectors(input: DailyReportWiringInput): Daily
         exposure: isObj(state.exposure) ? state.exposure : null,
         todayStats: isObj(state.todayStats) ? state.todayStats : null,
         liveTodayStats: isObj(state.liveTodayStats) ? state.liveTodayStats : null,
-        setupError: setup ? cleanText(setup.error) : null,
+        setupError,
       };
     };
   }

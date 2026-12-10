@@ -7,7 +7,7 @@
 import { randomUUID } from 'node:crypto';
 import { anySignal } from '../any-signal.mjs';
 import { VenueError, type OrderReport, type OrderRequest, type VenueConnector } from '../connector.ts';
-import type { AccountBinding } from '../contracts.ts';
+import { ContractError, type AccountBinding } from '../contracts.ts';
 import { add, cmp, decimal, floorToStep, isZero, min, mul, sub } from '../decimal.ts';
 import type { BinanceBookFeed } from './binance-feed.ts';
 import { pnlForPosition } from './pnl.ts';
@@ -35,7 +35,7 @@ const UNKNOWN_MAX_ELAPSED_MS = 30_000;
 
 export interface HedgerDeps {
   binance: VenueConnector;
-  binanceBinding: AccountBinding;
+  binanceBinding: AccountBinding | null;
   feed: BinanceBookFeed;
   store: WickStore;
   getRules: (venue: CatchVenueId, symbol: string) => SymbolContractRules | undefined;
@@ -80,7 +80,7 @@ function computeAdverseSelectionBps(hedgeSide: 'buy' | 'sell', triggerMid: strin
 
 export class WickHedger {
   private readonly binance: VenueConnector;
-  private readonly binanceBinding: AccountBinding;
+  private readonly binanceBinding: AccountBinding | null;
   private readonly feed: BinanceBookFeed;
   private readonly store: WickStore;
   private readonly getRules: (venue: CatchVenueId, symbol: string) => SymbolContractRules | undefined;
@@ -117,12 +117,16 @@ export class WickHedger {
   }
 
   verifyBinanceAccount(symbol: string, signal: AbortSignal): Promise<void> {
+    const binding = this.binanceBinding;
+    if (!binding) {
+      return Promise.reject(new ContractError(409, 'live_credentials_required', '当前为免 API 观察模式，请先配置实盘账户后再执行 Binance 实盘操作'));
+    }
     if (!this.verifiedAccount) {
       const snapshot = this.binance.accountBalance
-        ? this.binance.accountBalance(this.binanceBinding, { signal })
-        : this.binance.account(this.binanceBinding, [symbol], { signal });
+        ? this.binance.accountBalance(binding, { signal })
+        : this.binance.account(binding, [symbol], { signal });
       this.verifiedAccount = snapshot.then(row => {
-        if (row.venue !== 'binance' || row.accountId !== this.binanceBinding.accountId) {
+        if (row.venue !== 'binance' || row.accountId !== binding.accountId) {
           throw new Error('Binance 签名读取的账户与接针账本绑定不一致');
         }
       }).catch(error => { this.verifiedAccount = null; throw error; });
@@ -851,8 +855,18 @@ export class WickHedger {
       let persisted = false;
       let report: OrderReport | null = null;
       let receipt = hedgeRec;
+      const binding = this.binanceBinding;
+      if (!binding) {
+        return {
+          ok: false,
+          filledQty: totalFilled,
+          avgPrice: totalAvg,
+          remainingQty: sub(targetQty, totalFilled),
+          attentionReason: '当前为免 API 观察模式，禁止执行 Binance 实盘下单',
+        };
+      }
       try {
-        report = await this.binance.place(this.binanceBinding, orderReq, {
+        report = await this.binance.place(binding, orderReq, {
           signal,
           beforeSend: () => {
             this.store.tx(() => {
@@ -953,6 +967,8 @@ export class WickHedger {
     signal: AbortSignal,
     coldStart: boolean,
   ): Promise<{ settled: boolean; filledQty: string; avgPrice: string | null; reason: string | null }> {
+    const binding = this.binanceBinding;
+    if (!binding) return { settled: false, filledQty: '0', avgPrice: null, reason: '当前为免 API 观察模式，缺少 Binance 实盘账户绑定' };
     const startAt = this.now();
     const validityMs = this.binance.capabilities.requestValidityMs ?? 10_000;
     let consecutiveNotFound = 0;
@@ -965,7 +981,7 @@ export class WickHedger {
       if (this.now() - startAt > UNKNOWN_MAX_ELAPSED_MS) break;
 
       try {
-        const report = await this.binance.query(this.binanceBinding, orderReq, { signal, remoteId: hedge.remoteId });
+        const report = await this.binance.query(binding, orderReq, { signal, remoteId: hedge.remoteId });
         if (report === null) {
           if (!sawWorkingOrder && this.now() - hedge.sentAt >= validityMs) {
             consecutiveNotFound++;
@@ -974,7 +990,7 @@ export class WickHedger {
           }
 
           if (!sawWorkingOrder && consecutiveNotFound >= 2) {
-            const snap = await this.binance.account(this.binanceBinding, [hedge.symbol], { signal }).catch(() => null);
+            const snap = await this.binance.account(binding, [hedge.symbol], { signal }).catch(() => null);
             if (!snap) {
               consecutiveNotFound = 0;
               continue;

@@ -1,5 +1,6 @@
 // CEX 接针（Gate + Bitget -> Binance 同步对冲）交易页（#/cex-wick，docs/cex-wick.md、docs/frontend.md）.
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { CexWickSetupView } from '../../src/cex-wick/setup.ts';
 import type { CexWickThreadView } from '../../src/cex-wick/http.ts';
 import type { WickStateView, VenueStateView } from '../../src/cex-wick/engine.ts';
 import type { WickLegRoleTotal, WickOrderDetailRow, WickPositionOrdersView } from '../../src/cex-wick/order-detail.ts';
@@ -9,6 +10,7 @@ import type {
   CatchVenueId,
   UniverseSnapshot,
   WickConfig,
+  WickEngineStatus,
   WickMode,
   WickPositionRecord,
   WickRecordingExportResult,
@@ -28,6 +30,7 @@ import {
   BUDGET_STATE_LABELS,
   buildHistoryPath,
   canOperateWick,
+  canStartLive,
   CATCH_VENUE_LABELS,
   catchVenueLabel,
   cexWickHref,
@@ -124,6 +127,16 @@ export function CexWickPage({ tab, onExpired }: { tab: CexWickTab; onExpired: ()
   const write = useWrite();
   const [universeReloadKey, setUniverseReloadKey] = useState(0);
   const [historyReloadKey, setHistoryReloadKey] = useState(0);
+  const [autoOpenSetup, setAutoOpenSetup] = useState(false);
+
+  const openLiveSetup = useCallback(() => {
+    setAutoOpenSetup(true);
+    if (typeof window !== 'undefined') window.location.hash = cexWickHref('settings');
+  }, []);
+
+  const clearAutoOpenSetup = useCallback(() => {
+    setAutoOpenSetup(false);
+  }, []);
 
   const refreshStateOnly = useCallback(async () => {
     await live.refresh();
@@ -137,9 +150,13 @@ export function CexWickPage({ tab, onExpired }: { tab: CexWickTab; onExpired: ()
 
   const statusTone = activeState ? STATUS_TONES[activeState.status] : 'muted';
   const statusText = activeState
-    ? WICK_STATUS_LABELS[activeState.status]
+    ? activeState.observeOnly && activeState.status === 'stopped'
+      ? '观察待启动'
+      : WICK_STATUS_LABELS[activeState.status]
     : payload?.setup.stage === 'starting'
-      ? '初始化核对中'
+      ? payload.setup.observeOnly
+        ? '观察初始化中'
+        : '初始化核对中'
       : payload?.setup.error
         ? '接入异常'
         : '待配置账户';
@@ -149,36 +166,47 @@ export function CexWickPage({ tab, onExpired }: { tab: CexWickTab; onExpired: ()
       <div>
         <h1>CEX 接针</h1>
         {activeState ? (
-          <div className="cw-account-bar">
-            <span>
-              Gate：
-              <strong>
-                {activeState.account.gateName
-                  ? `${activeState.account.gateName} (${activeState.account.gateAccountIdMasked ?? '—'})`
-                  : '未接入'}
-              </strong>
-            </span>
-            <span>
-              Bitget：
-              <strong>
-                {activeState.account.bitgetName
-                  ? `${activeState.account.bitgetName} (${SOURCE_KIND_LABELS[activeState.account.bitgetSource ?? 'dedicated']} · ${activeState.account.bitgetAccountIdMasked ?? '—'})`
-                  : '未接入'}
-              </strong>
-            </span>
-            <span>
-              Binance 对冲：
-              <strong>
-                {activeState.account.binanceSource === 'oil' ? '复用 oil' : '独立'} ({activeState.account.binanceAccountIdMasked || '—'})
-              </strong>
-            </span>
-            <span>
-              BN 可用 / 权益：
-              <strong className="cw-mono">
-                {fmtUsd(activeState.balances.binanceAvailableUsd)} / {fmtUsd(activeState.balances.binanceEquityUsd)}
-              </strong>
-            </span>
-          </div>
+          activeState.observeOnly ? (
+            <div className="cw-account-bar" data-cex-wick-observe-bar>
+              <span>
+                运行模式：<strong>免 API 观察模式</strong>（Gate + Bitget 公开行情 · 模拟盘与录制）
+              </span>
+              <span>
+                实盘账户：<strong>未接入</strong>（不可启动实盘下单）
+              </span>
+            </div>
+          ) : (
+            <div className="cw-account-bar">
+              <span>
+                Gate：
+                <strong>
+                  {activeState.account.gateName
+                    ? `${activeState.account.gateName} (${activeState.account.gateAccountIdMasked ?? '—'})`
+                    : '未接入'}
+                </strong>
+              </span>
+              <span>
+                Bitget：
+                <strong>
+                  {activeState.account.bitgetName
+                    ? `${activeState.account.bitgetName} (${SOURCE_KIND_LABELS[activeState.account.bitgetSource ?? 'dedicated']} · ${activeState.account.bitgetAccountIdMasked ?? '—'})`
+                    : '未接入'}
+                </strong>
+              </span>
+              <span>
+                Binance 对冲：
+                <strong>
+                  {activeState.account.binanceSource === 'oil' ? '复用 oil' : '独立'} ({activeState.account.binanceAccountIdMasked || '—'})
+                </strong>
+              </span>
+              <span>
+                BN 可用 / 权益：
+                <strong className="cw-mono">
+                  {fmtUsd(activeState.balances.binanceAvailableUsd)} / {fmtUsd(activeState.balances.binanceEquityUsd)}
+                </strong>
+              </span>
+            </div>
+          )
         ) : (
           <p className="muted">Gate + Bitget 双所并行接针 + 共享 Binance 永续同步对冲</p>
         )}
@@ -241,9 +269,9 @@ export function CexWickPage({ tab, onExpired }: { tab: CexWickTab; onExpired: ()
       <CexWickSetupPanel setup={payload.setup} onChanged={refreshStateOnly} />
     ) : (
       <>
-        {tab === 'overview' ? <OverviewTab state={activeState} write={write} refreshAll={refreshAll} onExpired={onExpired} pollStale={pollStale} /> : null}
+        {tab === 'overview' ? <OverviewTab state={activeState} setup={payload.setup} write={write} refreshAll={refreshAll} onExpired={onExpired} onOpenLiveSetup={openLiveSetup} pollStale={pollStale} /> : null}
         {tab === 'universe' ? <UniverseTab state={activeState} reloadKey={universeReloadKey} onExpired={onExpired} /> : null}
-        {tab === 'settings' ? <SettingsTab state={activeState} setup={payload.setup} write={write} onRefresh={refreshAll} onSetupChanged={refreshStateOnly} pollStale={pollStale} /> : null}
+        {tab === 'settings' ? <SettingsTab state={activeState} setup={payload.setup} write={write} onRefresh={refreshAll} onSetupChanged={refreshStateOnly} pollStale={pollStale} autoOpenSetup={autoOpenSetup} onConsumedAutoOpenSetup={clearAutoOpenSetup} /> : null}
         {tab === 'history' ? <HistoryTab state={activeState} reloadKey={historyReloadKey} onExpired={onExpired} /> : null}
       </>
     )}
@@ -254,20 +282,25 @@ export function CexWickPage({ tab, onExpired }: { tab: CexWickTab; onExpired: ()
 
 function OverviewTab({
   state,
+  setup,
   write,
   refreshAll,
   onExpired,
+  onOpenLiveSetup,
   pollStale,
 }: {
   state: WickStateView & CexWickThreadView;
+  setup: CexWickSetupView;
   write: WriteHandle;
   refreshAll: () => Promise<void>;
   onExpired: () => void;
+  onOpenLiveSetup: () => void;
   pollStale: boolean;
 }) {
   const dialog = useDialogGuard();
   const [detailPos, setDetailPos] = useState<WickPositionRecord | null>(null);
   const opGate = canOperateWick(state);
+  const liveReady = canStartLive({ observeOnly: state.observeOnly, setup });
   const isStopped = state.status === 'stopped';
   const isShadow = state.status === 'shadow';
   const isLive = state.status === 'running';
@@ -470,6 +503,15 @@ function OverviewTab({
   const cooldownRemaining = fmtRemaining(state.lossCooldownUntil, state.updatedAt);
 
   return <div className="cw-stack" data-cex-wick-overview>
+    {state.observeOnly ? (
+      <Callout
+        tone="info"
+        action={!setup.managed ? { label: '接入实盘账户', onClick: onOpenLiveSetup } : undefined}
+      >
+        <strong>免 API 观察模式</strong>：无需配置交易所 API 密钥，可直接启动 Gate + Bitget 公开行情模拟盘、查看选币与挂单网、采集盘口与逐笔录制。启动实盘前需先接入账户凭据。
+      </Callout>
+    ) : null}
+
     {state.recoveryNotice ? (
       <Callout tone={state.recoveryNotice.kind === 'blocked' ? 'warning' : 'info'}>
         <strong>重启恢复提示</strong>：{state.recoveryNotice.message}
@@ -513,7 +555,7 @@ function OverviewTab({
           {(isStopped || isPaused) ? (
             <button
               type="button"
-              className="button secondary"
+              className={state.observeOnly ? 'button primary' : 'button secondary'}
               disabled={!opGate.ok || pollStale || write.busy !== null}
               onClick={() => void startMode('shadow')}
               data-action-start-shadow
@@ -524,8 +566,9 @@ function OverviewTab({
           {(isStopped || isPaused || isShadow) ? (
             <button
               type="button"
-              className="button primary"
-              disabled={!opGate.ok || pollStale || write.busy !== null}
+              className={state.observeOnly ? 'button secondary' : 'button primary'}
+              disabled={!liveReady || !opGate.ok || pollStale || write.busy !== null}
+              title={!liveReady ? '免 API 观察模式不可启动实盘，请先接入实盘账户凭据' : undefined}
               onClick={() => void startMode('live')}
               data-action-start-live
             >
@@ -536,7 +579,7 @@ function OverviewTab({
             <>
               <button
                 type="button"
-                className="button secondary"
+                className={state.observeOnly ? 'button primary' : 'button secondary'}
                 disabled={pollStale || Boolean(state.thread && (!state.thread.running || !state.thread.ready || state.thread.restarting)) || write.busy !== null}
                 onClick={() => void startMode('shadow', true)}
                 data-action-resume-shadow
@@ -545,8 +588,9 @@ function OverviewTab({
               </button>
               <button
                 type="button"
-                className="button primary"
-                disabled={pollStale || Boolean(state.thread && (!state.thread.running || !state.thread.ready || state.thread.restarting)) || write.busy !== null}
+                className={state.observeOnly ? 'button secondary' : 'button primary'}
+                disabled={!liveReady || pollStale || Boolean(state.thread && (!state.thread.running || !state.thread.ready || state.thread.restarting)) || write.busy !== null}
+                title={!liveReady ? '免 API 观察模式不可启动实盘，请先接入实盘账户凭据' : undefined}
                 onClick={() => void startMode('live', true)}
                 data-action-resume-live
               >
@@ -613,6 +657,8 @@ function OverviewTab({
         <VenueStatusCard
           key={venueId}
           venueState={state.venues[venueId]}
+          mode={state.mode}
+          status={state.status}
           busy={pollStale || write.busy !== null}
           onToggle={() => void toggleVenue(venueId)}
         />
@@ -775,23 +821,30 @@ function OverviewTab({
 
 function VenueStatusCard({
   venueState,
+  mode,
+  status,
   busy,
   onToggle,
 }: {
   venueState: VenueStateView;
+  mode: WickMode;
+  status: WickEngineStatus;
   busy: boolean;
   onToggle: () => void;
 }) {
-  const tone = venueHealthTone(venueState);
+  const tone = venueHealthTone(venueState, mode, status);
   const label = CATCH_VENUE_LABELS[venueState.venue];
+  const observeVenue = venueState.liveReady === false;
   return <section className="panel" data-venue-card={venueState.venue}>
     <div className="section-head">
       <div className="cw-venue-title">
         <h2>{label} 接针腿</h2>
-        <Badge tone={BADGE_MAP[tone]}>{venueHealthLabel(venueState)}</Badge>
+        <Badge tone={BADGE_MAP[tone]}>{venueHealthLabel(venueState, mode, status)}</Badge>
         {venueState.configured ? (
           <span className="small-note cw-mono">
-            {venueState.accountName ?? label} · {SOURCE_KIND_LABELS[venueState.source ?? 'dedicated']}
+            {observeVenue
+              ? '公开观察 · 免 API'
+              : `${venueState.accountName ?? label} · ${SOURCE_KIND_LABELS[venueState.source ?? 'dedicated']}`}
           </span>
         ) : null}
       </div>
@@ -815,8 +868,9 @@ function VenueStatusCard({
           <div className="cw-kv">
             <span>可用余额 / 权益保证金</span>
             <strong className="cw-mono">
-              {fmtUsd(venueState.availableUsd)} / {fmtUsd(venueState.marginUsd)}
-              {venueState.freeRatio !== null ? ` (${fmtPct(venueState.freeRatio * 100, 1)})` : ''}
+              {observeVenue
+                ? '免 API 观察模式'
+                : `${fmtUsd(venueState.availableUsd)} / ${fmtUsd(venueState.marginUsd)}${venueState.freeRatio !== null ? ` (${fmtPct(venueState.freeRatio * 100, 1)})` : ''}`}
             </strong>
           </div>
           <div className="cw-kv">
@@ -832,10 +886,14 @@ function VenueStatusCard({
             </strong>
           </div>
           <div className="cw-kv">
-            <span>WS 行情 / 私有推流</span>
+            <span>{observeVenue || mode === 'shadow' ? 'WS 公开行情' : 'WS 行情 / 私有推流'}</span>
             <strong className="cw-mono">
-              公有 {venueState.publicFeedHealth.connected ? `连 (${fmtAge(venueState.publicFeedHealth.lastMessageAgeMs)})` : '断'} · 私有{' '}
-              {venueState.privateStreamHealth.connected ? '连' : '断'}
+              公有 {venueState.publicFeedHealth.connected ? `连 (${fmtAge(venueState.publicFeedHealth.lastMessageAgeMs)})` : '断'}
+              {observeVenue
+                ? '（免 API）'
+                : mode === 'shadow'
+                  ? '（模拟盘无需私有流）'
+                  : ` · 私有 ${venueState.privateStreamHealth.connected ? '连' : '断'}`}
             </strong>
           </div>
           <div className="cw-kv">
@@ -1046,13 +1104,17 @@ function SettingsTab({
   onRefresh,
   onSetupChanged,
   pollStale,
+  autoOpenSetup,
+  onConsumedAutoOpenSetup,
 }: {
   state: WickStateView;
-  setup: CexWickPageProps['setup'];
+  setup: CexWickSetupView;
   write: WriteHandle;
   onRefresh: () => Promise<void>;
   onSetupChanged: () => Promise<void>;
   pollStale: boolean;
+  autoOpenSetup: boolean;
+  onConsumedAutoOpenSetup: () => void;
 }) {
   const [draft, setDraft] = useState<WickConfigDraft>(() => draftFromConfig(state.config));
   const [dirty, setDirty] = useState(false);
@@ -1128,7 +1190,13 @@ function SettingsTab({
   };
 
   return <div className="cw-stack" data-cex-wick-settings>
-    <AccountCredentialsCard setup={setup} write={write} onChanged={onSetupChanged} />
+    <AccountCredentialsCard
+      setup={setup}
+      write={write}
+      onChanged={onSetupChanged}
+      defaultOpen={autoOpenSetup}
+      onConsumedDefaultOpen={onConsumedAutoOpenSetup}
+    />
 
     <section className="panel">
       <div className="section-head">

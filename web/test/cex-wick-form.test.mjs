@@ -5,6 +5,7 @@ import { insecurePage } from '../src/page-transport.ts';
 import {
   buildHistoryPath,
   canOperateWick,
+  canStartLive,
   cexWickHref,
   draftFromConfig,
   filterUniverseEntries,
@@ -14,6 +15,8 @@ import {
   parseSymbolListText,
   validateDraft,
   validateSetupForm,
+  venueHealthLabel,
+  venueHealthTone,
 } from '../src/cex-wick-form.ts';
 
 test('draftFromConfig 与 validateDraft 与服务端 normalizeWickConfig 1:1 往返对齐', () => {
@@ -191,4 +194,41 @@ test('validateDraft 与 validateSetupForm 拒绝新增档位参数越界与缺�
   assert.equal(missBn.ok, false);
   assert.equal(insecurePage({ protocol: 'http:', hostname: '192.168.1.50' }), true);
   assert.equal(insecurePage({ protocol: 'http:', hostname: '127.0.0.1' }), false);
+});
+
+test('免 API 观察模式与模拟盘的场馆健康态及实盘启动门禁', () => {
+  const baseVenue = {
+    venue: 'gate',
+    configured: true,
+    enabled: true,
+    liveReady: false,
+    wsOutageGuarded: false,
+    marginGuarded: false,
+    pausedReason: null,
+    streamHealthy: true,
+    publicFeedHealth: { connected: true },
+    privateStreamHealth: { connected: false },
+  };
+  assert.equal(venueHealthTone(baseVenue, 'shadow', 'stopped'), 'muted');
+  assert.equal(venueHealthLabel(baseVenue, 'shadow', 'stopped'), '观察待启动');
+  assert.equal(venueHealthTone(baseVenue, 'shadow', 'shadow'), 'ok');
+  assert.equal(venueHealthLabel(baseVenue, 'shadow', 'shadow'), '公开行情正常');
+  assert.equal(
+    venueHealthTone({ ...baseVenue, publicFeedHealth: { connected: false } }, 'shadow', 'shadow'),
+    'warn',
+  );
+  assert.equal(
+    venueHealthLabel({ ...baseVenue, publicFeedHealth: { connected: false } }, 'shadow', 'shadow'),
+    '公开流重连中',
+  );
+
+  const liveVenue = { ...baseVenue, liveReady: true };
+  assert.equal(venueHealthTone(liveVenue, 'shadow', 'shadow'), 'ok');
+  assert.equal(venueHealthTone(liveVenue, 'live', 'running'), 'warn');
+  assert.equal(venueHealthLabel(liveVenue, 'live', 'running'), '私有推流未连接');
+  assert.equal(venueHealthTone({ ...liveVenue, privateStreamHealth: { connected: true } }, 'live', 'running'), 'ok');
+
+  assert.equal(canStartLive({ observeOnly: true, setup: { liveReady: false } }), false);
+  assert.equal(canStartLive({ observeOnly: false, setup: { liveReady: false } }), false);
+  assert.equal(canStartLive({ observeOnly: false, setup: { liveReady: true } }), true);
 });

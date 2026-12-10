@@ -831,10 +831,18 @@ const cexWick = openCexWick(
     locks: async () => ({ release() {} }),
     verifyGateAccount: async () => ({ userId: '10086001' }),
     verifyBitgetAccount: async () => ({ userId: 'bg-plat-8899' }),
-    createAdapters: id => ({
-      ...(id.gate ? { gate: makeFakeAdapter('gate', id.gate.accountId) } : {}),
-      ...(id.bitget ? { bitget: makeFakeAdapter('bitget', id.bitget.accountId) } : {}),
-    }),
+    createAdapters: id => {
+      if (!id) {
+        return {
+          gate: makeFakeAdapter('gate', 'observe-gate'),
+          bitget: makeFakeAdapter('bitget', 'observe-bitget'),
+        };
+      }
+      return {
+        ...(id.gate ? { gate: makeFakeAdapter('gate', id.gate.accountId) } : {}),
+        ...(id.bitget ? { bitget: makeFakeAdapter('bitget', id.bitget.accountId) } : {}),
+      };
+    },
     createBinance: () => venues.binance,
     fetchImpl: (url: string) => fakeBinanceFetch(url),
     wsFactory: createFakeBinanceWs(),
@@ -857,7 +865,7 @@ const runner = runExecutor({
     modules: [cexWickHttp(cexWick.views)],
     flags: { cexWick: true, oil: true },
   }),
-  startedMessage: `CEX 接针预览（${setupMode ? '账户接入向导模式' : '双所替身后端'}）已启动，数据目录 ${dir}`,
+  startedMessage: `CEX 接针预览（${setupMode ? '免 API 观察模式替身后端' : '双所替身后端'}）已启动，数据目录 ${dir}`,
   background: ctx => [cexWick.loop(ctx)],
   onStopping: () => cexWick.beginStop(),
   onStopped: async () => {

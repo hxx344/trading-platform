@@ -25,13 +25,15 @@ async function checkLayout(page, label) {
   assert.equal(metrics.overflow, 0, `${label}: 出现横向溢出 ${metrics.overflow}px`);
 }
 
-function createMockCexWickViews({ configured = true } = {}) {
+function createMockCexWickViews({ configured = true, observeOnly = false, setupError = null } = {}) {
   const now = Date.UTC(2026, 11, 10, 12, 0, 0);
   let active = configured;
+  let observe = observeOnly;
+  let errText = setupError;
   let config = normalizeWickConfig(DEFAULT_WICK_CONFIG);
   let configRevision = 1;
   const sessionId = 'cw-s-1-1700000000000';
-  let status = 'shadow';
+  let status = observe ? 'stopped' : 'shadow';
 
   const closedGatePos = {
     id: 'pos-gate-wif-1',
@@ -107,8 +109,10 @@ function createMockCexWickViews({ configured = true } = {}) {
   };
 
   const setupView = () => ({
-    stage: active ? 'ready' : 'none',
+    stage: (active || observe) ? 'ready' : 'none',
     managed: false,
+    observeOnly: !active && observe,
+    liveReady: active,
     gate: { configured: active, source: active ? 'dedicated' : null, accountName: active ? 'gate-wick-demo' : null, accountId: active ? '***6001' : null },
     bitget: { configured: active, source: active ? 'platform' : null, accountName: active ? 'bitget-plat-demo' : null, accountId: active ? '***8899' : null },
     platformBitgetAvailable: true,
@@ -119,26 +123,27 @@ function createMockCexWickViews({ configured = true } = {}) {
     oilBinanceAvailable: true,
     oilBinanceAccountId: '***1001',
     oilBinanceAccountMode: 'standard',
-    storedFileOnDisk: active,
+    storedFileOnDisk: active || Boolean(errText),
     confirmToken: active ? 'cfg-deadbeef12345678' : null,
     canManage: true,
     manageBlockedReasons: [],
     engineHalted: false,
-    error: null,
+    error: errText,
     updatedAt: active ? now : null,
   });
 
   const baseVenueState = (venue) => ({
     venue,
-    configured: active,
+    configured: active || observe,
     enabled: config.venues[venue].enabled,
-    accountName: venue === 'gate' ? 'gate-wick-demo' : 'bitget-plat-demo',
-    accountId: venue === 'gate' ? '***6001' : '***8899',
-    source: venue === 'gate' ? 'dedicated' : 'platform',
-    availableUsd: venue === 'gate' ? '12450.25' : '15800.80',
-    marginUsd: venue === 'gate' ? '15200.00' : '18900.00',
-    freeRatio: 0.82,
-    balanceUpdatedAt: now,
+    liveReady: active,
+    accountName: active ? (venue === 'gate' ? 'gate-wick-demo' : 'bitget-plat-demo') : null,
+    accountId: active ? (venue === 'gate' ? '***6001' : '***8899') : null,
+    source: active ? (venue === 'gate' ? 'dedicated' : 'platform') : null,
+    availableUsd: active ? (venue === 'gate' ? '12450.25' : '15800.80') : null,
+    marginUsd: active ? (venue === 'gate' ? '15200.00' : '18900.00') : null,
+    freeRatio: active ? 0.82 : null,
+    balanceUpdatedAt: active ? now : null,
     streamHealthy: true,
     wsOutageGuarded: false,
     marginGuarded: false,
@@ -153,7 +158,7 @@ function createMockCexWickViews({ configured = true } = {}) {
       outageCount: 0,
       lastError: null,
     },
-    privateStreamHealth: { connected: true, lastMessageAt: now - 200, lastError: null, reconnectCount: 0 },
+    privateStreamHealth: { connected: active, lastMessageAt: active ? now - 200 : null, lastError: null, reconnectCount: 0 },
     activeOrders: 2,
     activeOrderNotionalUsd: 2000,
     openPositions: 1,
@@ -185,10 +190,11 @@ function createMockCexWickViews({ configured = true } = {}) {
         unreadable: false,
         reasons: ['旧 aster-wick.sqlite 存在 1 笔待核对仓位'],
       };
-      if (!active) {
+      if (!active && !observe) {
         return { setup: setupView(), legacyAsterNotice };
       }
       return {
+        observeOnly: !active && observe,
         mode: 'shadow',
         status,
         sessionId,
@@ -203,14 +209,14 @@ function createMockCexWickViews({ configured = true } = {}) {
         wsOutageGuarded: false,
         marginGuarded: false,
         account: {
-          gateName: 'gate-wick-demo',
-          gateAccountIdMasked: '***6001',
-          gateSource: 'dedicated',
-          bitgetName: 'bitget-plat-demo',
-          bitgetAccountIdMasked: '***8899',
-          bitgetSource: 'platform',
-          binanceSource: 'oil',
-          binanceAccountIdMasked: '***1001',
+          gateName: active ? 'gate-wick-demo' : null,
+          gateAccountIdMasked: active ? '***6001' : null,
+          gateSource: active ? 'dedicated' : null,
+          bitgetName: active ? 'bitget-plat-demo' : null,
+          bitgetAccountIdMasked: active ? '***8899' : null,
+          bitgetSource: active ? 'platform' : null,
+          binanceSource: active ? 'oil' : 'none',
+          binanceAccountIdMasked: active ? '***1001' : null,
         },
         venues: {
           gate: baseVenueState('gate'),
@@ -423,10 +429,14 @@ function createMockCexWickViews({ configured = true } = {}) {
     async setup(body) {
       setups.push(body);
       active = true;
+      observe = false;
+      errText = null;
       return { ok: true, setup: setupView() };
     },
     async reset() {
       active = false;
+      observe = true;
+      errText = null;
       return { ok: true, setup: setupView() };
     },
     tradeRequestStatus() {
@@ -547,5 +557,48 @@ describe('cex-wick browser', { concurrency: 2 }, () => {
     assert.equal(mock.setups[0].bitget.source, 'platform');
     assert.equal(mock.setups[0].binanceSource, 'oil');
     await checkLayout(desktopPage, 'desktop-1280:post-setup');
+  });
+
+  test('免 API 观察模式直进完整页面、锁定实盘按钮，并可经设置页热接入实盘账户（1280/390）', async t => {
+    const mock = createMockCexWickViews({ configured: false, observeOnly: true });
+    const statusViews = homeViews('nonempty');
+    const site = await serve(t, () => ({
+      moduleHttp: registerModuleHttp([cexWickHttp(mock.views)]),
+      tradeRequests: { 'cex-wick': cexWickTradeRequests(mock.views) },
+      shell: () => ({ modules: { cexWick: true, oil: true }, monitor: null }),
+      views: {
+        status: statusViews.status,
+        dependencyHistory: statusViews.dependencyHistory,
+      },
+    }));
+
+    const mobilePage = await openPage(t, browser, site, mobile);
+    await mobilePage.goto(`${site.origin}/#/cex-wick`);
+    await mobilePage.locator('[data-cex-wick-observe-bar]').waitFor();
+    await mobilePage.locator('[data-venue-card="gate"]').waitFor();
+    assert.equal(await mobilePage.locator('[data-cex-wick-setup]').count(), 0);
+    assert.equal(await mobilePage.locator('[data-action-start-live]').isDisabled(), true);
+    await checkLayout(mobilePage, 'mobile-390:observe');
+
+    const desktopPage = await openPage(t, browser, site, viewport);
+    await desktopPage.goto(`${site.origin}/#/cex-wick`);
+    await desktopPage.locator('[data-cex-wick-observe-bar]').waitFor();
+    assert.equal(await desktopPage.locator('[data-action-start-live]').isDisabled(), true);
+    await desktopPage.locator('[data-action-start-shadow]').click();
+    await desktopPage.getByText('已启动 CEX 接针模拟盘').first().waitFor();
+    await checkLayout(desktopPage, 'desktop-1280:observe-running');
+
+    // 点击观察横幅里的「接入实盘账户」跳至设置页并自动展开实盘接入表单
+    await desktopPage.getByRole('button', { name: '接入实盘账户' }).click();
+    await desktopPage.locator('[data-cex-wick-setup-form]').waitFor();
+    await desktopPage.locator('[data-setup-gate-key]').fill('gate-live-key-1');
+    await desktopPage.locator('[data-setup-gate-secret]').fill('gate-live-secret-1');
+    await desktopPage.locator('[data-setup-submit]').click();
+    await desktopPage.locator('[data-cex-wick-setup-form]').waitFor({ state: 'detached' });
+    await desktopPage.goto(`${site.origin}/#/cex-wick`);
+    await desktopPage.locator('[data-action-start-live]').waitFor();
+    assert.equal(await desktopPage.locator('[data-action-start-live]').isDisabled(), false);
+    assert.equal(mock.setups.length, 1);
+    await checkLayout(desktopPage, 'desktop-1280:observe-upgraded');
   });
 });

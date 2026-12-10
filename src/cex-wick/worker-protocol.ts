@@ -22,8 +22,9 @@ export interface WickWorkerVenueData<Cred> {
   credentials: Cred;
 }
 
-export interface WickWorkerData {
+export interface WickWorkerLiveData {
   kind: typeof WICK_WORKER_KIND;
+  observeOnly?: false;
   dataDir: string;
   managed: boolean;
   allowAutoResume: boolean;
@@ -35,6 +36,19 @@ export interface WickWorkerData {
   binanceBinding: AccountBinding;
   binanceCredentials: LiveCredentials;
 }
+
+export interface WickWorkerObserveData {
+  kind: typeof WICK_WORKER_KIND;
+  observeOnly: true;
+  dataDir: string;
+  managed: false;
+  allowAutoResume: boolean;
+  credentialsFingerprint: null;
+  platformBitgetFingerprint?: null;
+  binanceSource: 'none';
+}
+
+export type WickWorkerData = WickWorkerLiveData | WickWorkerObserveData;
 
 export const WICK_WORKER_READS = [
   'universe',
@@ -109,6 +123,17 @@ export function isWickWorkerData(value: unknown): value is WickWorkerData {
   if (!isRecord(value) || value.kind !== WICK_WORKER_KIND) return false;
   if (typeof value.dataDir !== 'string' || !value.dataDir) return false;
   if (typeof value.managed !== 'boolean' || typeof value.allowAutoResume !== 'boolean') return false;
+  if (value.observeOnly === true) {
+    return value.managed === false
+      && value.credentialsFingerprint === null
+      && (value.platformBitgetFingerprint === undefined || value.platformBitgetFingerprint === null)
+      && value.binanceSource === 'none'
+      && value.gate === undefined
+      && value.bitget === undefined
+      && value.binanceBinding === undefined
+      && value.binanceCredentials === undefined;
+  }
+  if (value.observeOnly !== undefined && value.observeOnly !== false) return false;
   if (value.gate === undefined && value.bitget === undefined) return false;
   if (value.gate !== undefined && !validVenueEntry<GateCredentials>(value.gate, gateCredentialsValid)) return false;
   if (value.bitget !== undefined && !validVenueEntry<BitgetCredentials>(value.bitget, bitgetCredentialsValid)) return false;

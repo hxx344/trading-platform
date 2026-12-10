@@ -98,8 +98,8 @@ export interface CexWickOptions {
   now?: () => number;
   verifyGateAccount?: (creds: GateCredentials, signal: AbortSignal) => Promise<{ userId: string }>;
   verifyBitgetAccount?: (creds: BitgetCredentials, signal: AbortSignal) => Promise<{ userId: string; warnings?: string[] }>;
-  createAdapters?: (id: ResolvedIdentity) => Partial<Record<CatchVenueId, CatchVenueAdapter>>;
-  createBinance?: (creds: LiveCredentials) => VenueConnector;
+  createAdapters?: (id: ResolvedIdentity | null) => Partial<Record<CatchVenueId, CatchVenueAdapter>>;
+  createBinance?: (creds: LiveCredentials | null) => VenueConnector;
   recordingSinkFactory?: (retentionMs: number) => WickRecordingSinkFactory;
   engineThread?: 'auto' | 'main';
   spawnEngineWorker?: SpawnWickWorker;
@@ -210,6 +210,7 @@ export function openCexWick(
   const managed = source.config !== undefined;
 
   let activeIdentity: ResolvedIdentity | null = null;
+  let observeMode = false;
   let activeFingerprint: CredentialsFileFingerprint | null = null;
   let activePlatformBitgetFingerprint: CredentialsFileFingerprint | null = null;
   let needsIdentitySync = false;
@@ -538,16 +539,46 @@ export function openCexWick(
     };
   };
 
+  function tryEnterObserveMode(): boolean {
+    if (managed || activeIdentity !== null || hasRawCredentialsFile(dir)) return false;
+    let ledger: UnsettledDbReport;
+    try {
+      ledger = inspectUnsettledWickDb(dir);
+    } catch (cause) {
+      observeMode = false;
+      stage = 'error';
+      error = `读取本地账本失败，暂不可进入免 API 观察模式：${sanitizeErrorText(cause, 160)}`;
+      hooks.log(`cex-wick: ${error}`);
+      return false;
+    }
+    if (ledger.unsettled || ledger.unreadable) {
+      observeMode = false;
+      stage = 'error';
+      error = ledger.reasons.length > 0
+        ? `${ledger.reasons.join('；')}，请先接入原实盘账户核对结清`
+        : '本地账本存在未结清实盘记录或无法读取，请先接入原实盘账户核对结清';
+      hooks.log(`cex-wick: ${error}`);
+      return false;
+    }
+    observeMode = true;
+    storedFileOnDisk = false;
+    error = null;
+    stage = 'starting';
+    return true;
+  }
+
   // ---- Initial credential load (never throws / never blocks executor startup) ------------------------
   cleanCredentialsTemps(dir);
   if (managed) {
     try {
       activeIdentity = resolveManagedIdentity();
       activePlatformBitgetFingerprint = resolvePlatformBitgetFingerprint(activeIdentity);
+      observeMode = false;
       stage = 'starting';
     } catch (cause) {
       activeIdentity = null;
       activePlatformBitgetFingerprint = null;
+      observeMode = false;
       stage = 'error';
       error = sanitizeErrorText(cause, 200);
       hooks.log(`cex-wick: ${error}`);
@@ -561,13 +592,17 @@ export function openCexWick(
         activeIdentity = resolvePageIdentity(loaded.credentials);
         activeFingerprint = loaded.fingerprint;
         activePlatformBitgetFingerprint = resolvePlatformBitgetFingerprint(activeIdentity);
+        observeMode = false;
         stage = 'starting';
+      } else {
+        tryEnterObserveMode();
       }
     } catch (cause) {
       storedFileOnDisk = hasRawCredentialsFile(dir);
       activeIdentity = null;
       activeFingerprint = null;
       activePlatformBitgetFingerprint = null;
+      observeMode = false;
       stage = 'none';
       error = sanitizeErrorText(cause, 200);
       hooks.log(`cex-wick: ${error}，模块等待在页面重新录入或清除`);
@@ -614,9 +649,13 @@ export function openCexWick(
           ? '平台 Bitget 账户已移除或已变更，请在「CEX 接针」页或账户接入重新确认配置'
           : '磁盘上的 cex-wick-credentials.json 或复用凭据已被删除、改写或权限异常，请重新录入或移除账户')
       : null);
+    const isObserveOnly = observeMode && activeIdentity === null && !managed && !diskPresent && stage !== 'error';
+    const isLiveReady = activeIdentity !== null && stage === 'ready' && !revokedOnDisk;
     return {
       stage,
       managed,
+      observeOnly: isObserveOnly,
+      liveReady: isLiveReady,
       gate: {
         configured: Boolean(activeIdentity?.gate),
         source: activeIdentity?.gate?.source ?? null,
@@ -654,15 +693,33 @@ export function openCexWick(
     if (engine) return { kind: 'main', engine };
     if (threadHandle) return { kind: 'worker', thread: threadHandle };
     if (crashCleanup) throw new ContractError(503, 'unavailable', crashCleanup);
-    if (activeIdentity) {
+    if (activeIdentity || observeMode) {
       throw new ContractError(503, 'unavailable', error ? `CEX 接针模块不可用：${error}` : 'CEX 接针正在初始化核对，请稍候几秒');
     }
     throw new ContractError(503, 'unavailable', '尚未配置 CEX 接针账户，请先在本页录入 Gate / Bitget 账户凭据');
   }
 
-  function createAdaptersForIdentity(id: ResolvedIdentity): Partial<Record<CatchVenueId, CatchVenueAdapter>> {
+  function createAdaptersForIdentity(id: ResolvedIdentity | null): Partial<Record<CatchVenueId, CatchVenueAdapter>> {
     if (options.createAdapters) return options.createAdapters(id);
     const out: Partial<Record<CatchVenueId, CatchVenueAdapter>> = {};
+    if (id === null) {
+      out.gate = createGateVenueAdapter({
+        accountId: '',
+        credentials: () => null,
+        ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+        ...(options.wsFactory ? { wsFactory: options.wsFactory } : {}),
+        now,
+      });
+      out.bitget = createBitgetVenueAdapter({
+        accountId: '',
+        credentials: () => null,
+        ...(source.bitgetMarket ? { market: source.bitgetMarket } : {}),
+        ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+        ...(options.wsFactory ? { wsFactory: options.wsFactory } : {}),
+        now,
+      });
+      return out;
+    }
     if (id.gate) {
       const gateCreds = id.gate.credentials;
       out.gate = createGateVenueAdapter({
@@ -687,8 +744,37 @@ export function openCexWick(
     return out;
   }
 
-  function buildEngineFor(id: ResolvedIdentity, allowAutoResume: boolean): WickEngine {
+  function buildEngineFor(id: ResolvedIdentity | null, allowAutoResume: boolean): WickEngine {
     const adapters = createAdaptersForIdentity(id);
+    if (id === null) {
+      const binanceConnector: VenueConnector = options.createBinance
+        ? options.createBinance(null)
+        : createBinanceConnector({
+            nativeSpreads: true,
+            allowMultiplierCrypto: true,
+            credentials: () => {
+              throw new ContractError(409, 'live_credentials_required', '当前为免 API 观察模式，禁止访问 Binance 私有接口');
+            },
+            ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+          });
+      return new WickEngine({
+        observeOnly: true,
+        dataDir: dir,
+        binanceSource: 'none',
+        binanceBinding: null,
+        adapters,
+        binance: binanceConnector,
+        ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+        ...(options.wsFactory ? { wsFactory: options.wsFactory } : {}),
+        ...(options.recordingSinkFactory ? { recordingSinkFactory: options.recordingSinkFactory } : {}),
+        now,
+        allowAutoResume,
+        onAlert: (category, text) => {
+          try { hooks.notify(category, text); } catch { /* ignore */ }
+        },
+        log: line => hooks.log(`[cex-wick] ${line}`),
+      });
+    }
     const binanceConnector: VenueConnector = options.createBinance
       ? options.createBinance(id.binanceCredentials)
       : createBinanceConnector({
@@ -851,8 +937,9 @@ export function openCexWick(
     });
 
     if (engine) {
-      if (!engine.tryBeginDeactivate()) {
-        throw new ContractError(409, 'busy', engine.deactivationBlockers().join('；'));
+      const blockers = engine.deactivationBlockers();
+      if (blockers.length > 0) {
+        throw new ContractError(409, 'busy', blockers.join('；'));
       }
     }
     const workerToDeactivate = engine ? null : threadHandle;
@@ -860,6 +947,7 @@ export function openCexWick(
     const restorePreviousIfIntact = () => {
       if (shut) return;
       if (prevIdentity && (prevIdentity.managed || (prevFingerprint !== null && credentialsFingerprintMatches(dir, prevFingerprint)))) {
+        observeMode = false;
         activeIdentity = prevIdentity;
         activeFingerprint = prevFingerprint;
         activePlatformBitgetFingerprint = resolvePlatformBitgetFingerprint(prevIdentity);
@@ -870,7 +958,12 @@ export function openCexWick(
         activeFingerprint = null;
         activePlatformBitgetFingerprint = null;
         storedFileOnDisk = hasRawCredentialsFile(dir);
-        stage = 'none';
+        if (!storedFileOnDisk && tryEnterObserveMode()) {
+          generation += 1;
+        } else {
+          observeMode = false;
+          if (storedFileOnDisk || stage !== 'error') stage = 'none';
+        }
       }
     };
 
@@ -900,7 +993,11 @@ export function openCexWick(
     pendingUsesPlatformGate = nextIdentity.gate?.source === 'platform';
     let newLock: { release(): void } | null = null;
     try {
-      if (workerToDeactivate) {
+      if (engine) {
+        if (!engine.tryBeginDeactivate()) {
+          throw new ContractError(409, 'busy', engine.deactivationBlockers().join('；'));
+        }
+      } else if (workerToDeactivate) {
         const check = await workerToDeactivate.tryBeginDeactivate();
         if (!check.ok) throw new ContractError(409, 'busy', check.reasons.join('；'));
       }
@@ -958,6 +1055,7 @@ export function openCexWick(
       nextGenAllowAutoResume = false;
       pendingLock = newLock;
       newLock = null;
+      observeMode = false;
       activeIdentity = nextIdentity;
       activeFingerprint = nextFingerprint;
       activePlatformBitgetFingerprint = resolvePlatformBitgetFingerprint(nextIdentity);
@@ -1056,13 +1154,19 @@ export function openCexWick(
       error = null;
       crashLedgerCheck = false;
       arbiter.clear();
-      stage = 'none';
+      nextGenAllowAutoResume = false;
+      if (tryEnterObserveMode()) {
+        generation += 1;
+      } else {
+        observeMode = false;
+        if (stage !== 'error') stage = 'none';
+      }
       const label = prevIdentity ? venueAccountLabel(prevIdentity) : '已失效凭据';
-      hooks.log(`cex-wick: 页面已移除账户凭据（${label}）`);
+      hooks.log(`cex-wick: 页面已移除账户凭据（${label}），${observeMode ? '已切回免 API 观察模式' : '等待重新配置'}`);
       try {
         hooks.notify(
           'cex-wick-progress',
-          `【CEX 接针】页面已移除账户凭据（${label}），凭据文件已从服务器删除`,
+          `【CEX 接针】页面已移除账户凭据（${label}），凭据文件已从服务器删除${observeMode ? '，已切回免 API 观察模式' : ''}`,
         );
       } catch { /* ignore */ }
       return views.state();
@@ -1114,7 +1218,7 @@ export function openCexWick(
     thread: {
       running: Boolean(engine || threadHandle || currentThread),
       ready: stage === 'ready',
-      restarting: stage === 'starting' && Boolean(activeIdentity),
+      restarting: stage === 'starting' && Boolean(activeIdentity || observeMode),
       degradedReason: error,
       loopDelayMs,
     },
@@ -1139,7 +1243,14 @@ export function openCexWick(
     positionOrders: (positionId, query) => read(e => e.positionOrdersView(positionId, query), 'positionOrders', [positionId, query]),
     saveConfig: (input, sessionId) => write(e => e.saveConfig(input, sessionId), 'saveConfig', [input, sessionId]),
     start: (input, sessionId) => {
-      if (!isCredentialsIntact()) {
+      if (!activeIdentity) {
+        if (input.mode === 'live') {
+          return Promise.reject(new ContractError(409, 'live_credentials_required', '当前为免 API 观察模式，请先在本页接入 Gate / Bitget 与 Binance 实盘账户凭据后再启动实盘'));
+        }
+        if (!observeMode) {
+          return Promise.reject(new ContractError(503, 'unavailable', error ? `CEX 接针模块不可用：${error}` : 'CEX 接针未就绪，请先检查账户配置'));
+        }
+      } else if (!isCredentialsIntact()) {
         return Promise.reject(new ContractError(409, 'credentials_missing', '磁盘上的 CEX 接针凭据文件或复用平台 Bitget 账户已失效或变更，请重新确认配置后再启动'));
       }
       return write(e => e.start(input, sessionId), 'start', [input, sessionId]);
@@ -1154,7 +1265,7 @@ export function openCexWick(
     tradeRequestStatus(operation, requestId, subject) {
       if (shut) return { state: 'unavailable' };
       if (engine) return commandResolution(engine.getCommandReceipt(requestId, subject), operation);
-      if (activeIdentity && usesWorker()) return workerCommandStatus(operation, requestId, subject);
+      if ((activeIdentity || observeMode) && usesWorker()) return workerCommandStatus(operation, requestId, subject);
       return { state: 'unavailable' };
     },
   };
@@ -1166,19 +1277,20 @@ export function openCexWick(
       || options.recordingSinkFactory || options.now);
   }
 
-  async function runOneGeneration(id: ResolvedIdentity, myGen: number, ctx: RunContext): Promise<void> {
+  async function runOneGeneration(id: ResolvedIdentity | null, myGen: number, ctx: RunContext): Promise<void> {
     const abort = new AbortController();
     genAbort = abort;
     let lock: { release(): void } | null = pendingLock;
     pendingLock = null;
     let created: WickEngine | null = null;
     const genStopped = () => ctx.stopped() || shut || generation !== myGen || abort.signal.aborted;
+    const useArbiter = id !== null && needsArbiter(id);
 
     try {
       stage = 'starting';
       error = null;
       crashLedgerCheck = false;
-      const specs = lockSpecs(id);
+      const specs = id ? lockSpecs(id) : [];
       if (!lock && specs.length > 0) {
         lock = await acquireLocks(specs);
       }
@@ -1186,7 +1298,7 @@ export function openCexWick(
 
       const allowAutoResume = nextGenAllowAutoResume;
       nextGenAllowAutoResume = true;
-      if (needsArbiter(id)) arbiter.beginGeneration();
+      if (useArbiter) arbiter.beginGeneration();
       else {
         arbiter.clear();
         claimsVerified = false;
@@ -1196,15 +1308,17 @@ export function openCexWick(
       await created.initialize(abort.signal);
       if (genStopped()) return;
 
-      writeLastAccount(dir, {
-        gateAccountId: id.gate?.accountId ?? null,
-        gateSource: id.gate?.source ?? 'dedicated',
-        bitgetAccountId: id.bitget?.accountId ?? null,
-        bitgetSource: id.bitget?.source ?? 'dedicated',
-        binanceSource: id.binanceSource,
-        binanceAccountId: id.binanceBinding.accountId,
-      });
-      if (needsArbiter(id)) {
+      if (id) {
+        writeLastAccount(dir, {
+          gateAccountId: id.gate?.accountId ?? null,
+          gateSource: id.gate?.source ?? 'dedicated',
+          bitgetAccountId: id.bitget?.accountId ?? null,
+          bitgetSource: id.bitget?.source ?? 'dedicated',
+          binanceSource: id.binanceSource,
+          binanceAccountId: id.binanceBinding.accountId,
+        });
+      }
+      if (useArbiter) {
         arbiter.ready(created.adoptForcedClaims());
         claimsVerified = true;
       }
@@ -1232,26 +1346,27 @@ export function openCexWick(
       if (created) {
         try { await created.drain(); } catch { /* ignore */ }
       }
-      if (needsArbiter(id)) shrinkClaimsToLedger();
+      if (useArbiter) shrinkClaimsToLedger();
       if (lock) {
         try { lock.release(); } catch { /* ignore */ }
       }
     }
   }
 
-  async function runWorkerGeneration(id: ResolvedIdentity, myGen: number, ctx: RunContext): Promise<void> {
+  async function runWorkerGeneration(id: ResolvedIdentity | null, myGen: number, ctx: RunContext): Promise<void> {
     const abort = new AbortController();
     genAbort = abort;
     let lock: { release(): void } | null = pendingLock;
     pendingLock = null;
     let thread: WickEngineThread | null = null;
     const genStopped = () => ctx.stopped() || shut || generation !== myGen || abort.signal.aborted;
+    const useArbiter = id !== null && needsArbiter(id);
 
     try {
       stage = 'starting';
       error = null;
       crashLedgerCheck = false;
-      const specs = lockSpecs(id);
+      const specs = id ? lockSpecs(id) : [];
       if (!lock && specs.length > 0) {
         lock = await acquireLocks(specs);
       }
@@ -1259,26 +1374,38 @@ export function openCexWick(
 
       const allowAutoResume = nextGenAllowAutoResume;
       nextGenAllowAutoResume = true;
-      const useArbiter = needsArbiter(id);
       if (useArbiter) arbiter.beginGeneration();
       else {
         arbiter.clear();
         claimsVerified = false;
       }
 
-      const spawned = (options.spawnEngineWorker ?? spawnWickWorker)({
-        kind: WICK_WORKER_KIND,
-        dataDir: dir,
-        managed: id.managed,
-        allowAutoResume,
-        credentialsFingerprint: id.managed ? null : activeFingerprint,
-        platformBitgetFingerprint: activePlatformBitgetFingerprint,
-        ...(id.gate ? { gate: id.gate } : {}),
-        ...(id.bitget ? { bitget: id.bitget } : {}),
-        binanceSource: id.binanceSource,
-        binanceBinding: id.binanceBinding,
-        binanceCredentials: id.binanceCredentials,
-      });
+      const spawned = (options.spawnEngineWorker ?? spawnWickWorker)(
+        id === null
+          ? {
+              kind: WICK_WORKER_KIND,
+              observeOnly: true,
+              dataDir: dir,
+              managed: false,
+              allowAutoResume,
+              credentialsFingerprint: null,
+              platformBitgetFingerprint: null,
+              binanceSource: 'none',
+            }
+          : {
+              kind: WICK_WORKER_KIND,
+              dataDir: dir,
+              managed: id.managed,
+              allowAutoResume,
+              credentialsFingerprint: id.managed ? null : activeFingerprint,
+              platformBitgetFingerprint: activePlatformBitgetFingerprint,
+              ...(id.gate ? { gate: id.gate } : {}),
+              ...(id.bitget ? { bitget: id.bitget } : {}),
+              binanceSource: id.binanceSource,
+              binanceBinding: id.binanceBinding,
+              binanceCredentials: id.binanceCredentials,
+            },
+      );
       const started = new WickEngineThread(spawned, {
         log: hooks.log,
         notify: (category, text) => {
@@ -1286,17 +1413,19 @@ export function openCexWick(
         },
         onReady: () => {
           if (genStopped() || currentThread !== started) return;
-          try {
-            writeLastAccount(dir, {
-              gateAccountId: id.gate?.accountId ?? null,
-              gateSource: id.gate?.source ?? 'dedicated',
-              bitgetAccountId: id.bitget?.accountId ?? null,
-              bitgetSource: id.bitget?.source ?? 'dedicated',
-              binanceSource: id.binanceSource,
-              binanceAccountId: id.binanceBinding.accountId,
-            });
-          } catch (cause) {
-            hooks.log(`cex-wick: 记录最近使用的账户失败：${sanitizeErrorText(cause, 140)}`);
+          if (id) {
+            try {
+              writeLastAccount(dir, {
+                gateAccountId: id.gate?.accountId ?? null,
+                gateSource: id.gate?.source ?? 'dedicated',
+                bitgetAccountId: id.bitget?.accountId ?? null,
+                bitgetSource: id.bitget?.source ?? 'dedicated',
+                binanceSource: id.binanceSource,
+                binanceAccountId: id.binanceBinding.accountId,
+              });
+            } catch (cause) {
+              hooks.log(`cex-wick: 记录最近使用的账户失败：${sanitizeErrorText(cause, 140)}`);
+            }
           }
           if (useArbiter) claimsVerified = true;
           threadHandle = started;
@@ -1335,7 +1464,6 @@ export function openCexWick(
         const exit = await thread.waitExit(0);
         if (threadHandle === thread) threadHandle = null;
         if (currentThread === thread) currentThread = null;
-        const useArbiter = needsArbiter(id);
         if (exit.controlled && useArbiter) shrinkClaimsToLedger();
         if (!exit.controlled) {
           const { summary, dirtyVenues } = await cleanUpAfterCrash(id, thread, exit);
@@ -1361,13 +1489,21 @@ export function openCexWick(
   }
 
   async function cleanUpAfterCrash(
-    id: ResolvedIdentity,
+    id: ResolvedIdentity | null,
     thread: WickEngineThread,
     exit: WickWorkerExit,
   ): Promise<{ summary: string; dirtyVenues: Set<CatchVenueId> }> {
     const why = exit.terminated
       ? '停止时未在限时内退出，已强制结束'
       : exit.error ? sanitizeErrorText(exit.error, 120) : `退出码 ${exit.code}`;
+    if (id === null) {
+      const summary = `观察模式工作线程异常退出（${why}），未持有实盘账户与挂单`;
+      hooks.log(`cex-wick: ${summary}`);
+      try {
+        hooks.notify('cex-wick-fault', `【CEX 接针观察模式异常】${summary}，模块已停用`);
+      } catch { /* ignore */ }
+      return { summary, dirtyVenues: new Set() };
+    }
     crashCleanup = `CEX 接针工作线程异常退出（${why}），正在撤销接针挂单`;
     crashLedgerCheck = true;
     hooks.log(`cex-wick: ${crashCleanup}`);
@@ -1558,7 +1694,10 @@ export function openCexWick(
         activeIdentity = null;
         activeFingerprint = null;
         activePlatformBitgetFingerprint = null;
-        stage = 'none';
+        if (!tryEnterObserveMode() && stage !== 'error') {
+          observeMode = false;
+          stage = 'none';
+        }
         return;
       }
       storedFileOnDisk = true;
@@ -1566,6 +1705,7 @@ export function openCexWick(
       activeIdentity = resolvePageIdentity(loaded.credentials);
       activeFingerprint = loaded.fingerprint;
       activePlatformBitgetFingerprint = resolvePlatformBitgetFingerprint(activeIdentity);
+      observeMode = false;
       error = null;
       stage = 'starting';
     } catch (cause) {
@@ -1573,6 +1713,7 @@ export function openCexWick(
       activeIdentity = null;
       activeFingerprint = null;
       activePlatformBitgetFingerprint = null;
+      observeMode = false;
       error = sanitizeErrorText(cause, 200);
       stage = 'error';
       hooks.log(`cex-wick: 平台账户变更后重新校验账户配置失败：${error}`);
@@ -1585,7 +1726,8 @@ export function openCexWick(
         syncIdentityForNextLoop();
         const myGen = generation;
         const id = activeIdentity;
-        if (!id || stage === 'error' || mutating) {
+        const runnable = Boolean(id) || observeMode;
+        if (!runnable || stage === 'error' || mutating) {
           await new Promise<void>(resolve => {
             wakeLoop = resolve;
             void ctx.pause(5_000).then(() => {
@@ -1720,7 +1862,7 @@ export function openCexWick(
       const plat = source.platformBitgetCredentials?.();
       if (!activeIdentity) {
         // Recover if page/managed config waits on platform Bitget and it was added/fixed cleanly.
-        const recoverable = !mutating && !shut && (managed || (storedFileOnDisk && !crashCleanup))
+        const recoverable = !observeMode && !mutating && !shut && (managed || (storedFileOnDisk && !crashCleanup))
           && !isStartingOrUnverified() && busyReasons().length === 0;
         if (recoverable && plat) {
           needsIdentitySync = true;

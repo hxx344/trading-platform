@@ -187,20 +187,44 @@ export function canOperateWick(state: Pick<WickStateView, 'status'> & CexWickThr
   return { ok: true, reason: null };
 }
 
-export function venueHealthTone(v: VenueStateView): 'ok' | 'warn' | 'err' | 'muted' {
+export function canStartLive(
+  state: Pick<WickStateView, 'observeOnly'> & { setup?: Pick<CexWickSetupView, 'liveReady'> },
+): boolean {
+  if (state.observeOnly) return false;
+  if (state.setup && !state.setup.liveReady) return false;
+  return true;
+}
+
+export function venueHealthTone(
+  v: VenueStateView,
+  mode?: WickMode,
+  status?: WickEngineStatus,
+): 'ok' | 'warn' | 'err' | 'muted' {
   if (!v.configured) return 'muted';
   if (!v.enabled) return 'muted';
+  if (status === 'stopped') return 'muted';
   if (v.wsOutageGuarded || v.marginGuarded || v.pausedReason) return 'warn';
+  if (v.liveReady === false || mode === 'shadow') {
+    return v.publicFeedHealth.connected ? 'ok' : 'warn';
+  }
   if (!v.streamHealthy || !v.privateStreamHealth.connected) return 'warn';
   return 'ok';
 }
 
-export function venueHealthLabel(v: VenueStateView): string {
+export function venueHealthLabel(
+  v: VenueStateView,
+  mode?: WickMode,
+  status?: WickEngineStatus,
+): string {
   if (!v.configured) return '未配置';
   if (!v.enabled) return '已开关关闭';
+  if (status === 'stopped') return v.liveReady === false ? '观察待启动' : '待启动';
   if (v.wsOutageGuarded) return 'WS 断连保护中';
   if (v.marginGuarded) return '低余保证金暂停';
   if (v.pausedReason) return `暂停：${v.pausedReason}`;
+  if (v.liveReady === false || mode === 'shadow') {
+    return v.publicFeedHealth.connected ? '公开行情正常' : '公开流重连中';
+  }
   if (!v.streamHealthy) return '行情未就绪';
   if (!v.privateStreamHealth.connected) return '私有推流未连接';
   return '运行正常';
@@ -211,7 +235,9 @@ export function liveStartConfirmText(state: WickStateView): string {
   if (state.venues.gate.configured && state.config.venues.gate.enabled) activeVenues.push('Gate');
   if (state.venues.bitget.configured && state.config.venues.bitget.enabled) activeVenues.push('Bitget');
   const venueSummary = activeVenues.length ? activeVenues.join(' + ') : '无已启用的接针所（仅空跑对账）';
-  const bnSource = state.account.binanceSource === 'oil' ? '复用 oil Binance' : `独立 Binance (${state.account.binanceAccountIdMasked})`;
+  const bnSource = state.account.binanceSource === 'oil'
+    ? '复用 oil Binance'
+    : `独立 Binance (${state.account.binanceAccountIdMasked ?? '—'})`;
   return [
     '确认以「实盘模式」启动 CEX 接针？将向真实交易所挂单并对冲！',
     '',

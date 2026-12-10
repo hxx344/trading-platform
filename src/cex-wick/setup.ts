@@ -83,6 +83,8 @@ export interface CexWickSetupVenueView {
 export interface CexWickSetupView {
   stage: CexWickSetupStage;
   managed: boolean;
+  observeOnly: boolean;
+  liveReady: boolean;
   gate: CexWickSetupVenueView;
   bitget: CexWickSetupVenueView;
   platformBitgetAvailable: boolean;

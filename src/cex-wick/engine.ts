@@ -183,6 +183,7 @@ const emptyVenueFeedHealth = (venue: CatchVenueId): VenueFeedHealth => ({
 });
 
 export interface WickEngineDeps {
+  observeOnly?: boolean;
   dataDir: string;
   gateAccountName?: string | null;
   gateAccountId?: string | null;
@@ -190,8 +191,8 @@ export interface WickEngineDeps {
   bitgetAccountName?: string | null;
   bitgetAccountId?: string | null;
   bitgetSource?: VenueSourceKind;
-  binanceSource: 'oil' | 'dedicated';
-  binanceBinding: AccountBinding;
+  binanceSource: 'oil' | 'dedicated' | 'none';
+  binanceBinding: AccountBinding | null;
   adapters: Partial<Record<CatchVenueId, CatchVenueAdapter>>;
   binance: VenueConnector;
   publicFeeds?: Partial<Record<CatchVenueId, CatchVenueFeed>>;
@@ -231,6 +232,7 @@ export interface DailyStatsSummary {
 export interface VenueStateView {
   venue: CatchVenueId;
   configured: boolean;
+  liveReady: boolean;
   enabled: boolean;
   accountName: string | null;
   accountId: string | null;
@@ -258,6 +260,7 @@ export interface VenueStateView {
 }
 
 export interface WickStateView {
+  observeOnly: boolean;
   mode: WickMode;
   status: WickEngineStatus;
   sessionId: string;
@@ -278,8 +281,8 @@ export interface WickStateView {
     bitgetName: string | null;
     bitgetAccountIdMasked: string | null;
     bitgetSource: VenueSourceKind | null;
-    binanceSource: 'oil' | 'dedicated';
-    binanceAccountIdMasked: string;
+    binanceSource: 'oil' | 'dedicated' | 'none';
+    binanceAccountIdMasked: string | null;
   };
   venues: Record<CatchVenueId, VenueStateView>;
   balances: {
@@ -359,14 +362,15 @@ export class WickEngine {
   readonly unwinder: WickUnwinder;
   readonly recorder: WickShadowRecorder;
 
+  private readonly observeOnly: boolean;
   private readonly gateAccountName: string | null;
   private readonly gateAccountId: string | null;
   private readonly gateSource: VenueSourceKind;
   private readonly bitgetAccountName: string | null;
   private readonly bitgetAccountId: string | null;
   private readonly bitgetSource: VenueSourceKind;
-  private readonly binanceSource: 'oil' | 'dedicated';
-  private readonly binanceBinding: AccountBinding;
+  private readonly binanceSource: 'oil' | 'dedicated' | 'none';
+  private readonly binanceBinding: AccountBinding | null;
   private readonly adapters: Partial<Record<CatchVenueId, CatchVenueAdapter>>;
   private readonly binance: VenueConnector;
   private readonly venueRuntimes = new Map<CatchVenueId, VenueRuntime>();
@@ -446,21 +450,25 @@ export class WickEngine {
   private loopWakeResolve: (() => void) | null = null;
 
   constructor(deps: WickEngineDeps) {
+    this.observeOnly = Boolean(deps.observeOnly || deps.binanceSource === 'none');
+    if (!this.observeOnly && (deps.binanceSource === 'none' || !deps.binanceBinding)) {
+      throw new ContractError(400, 'invalid_binance_binding', '实盘引擎必须提供有效的 Binance 账户绑定');
+    }
     this.dataDir = deps.dataDir;
-    this.gateAccountName = deps.gateAccountName ?? null;
-    this.gateAccountId = deps.gateAccountId ?? null;
+    this.gateAccountName = this.observeOnly ? null : (deps.gateAccountName ?? null);
+    this.gateAccountId = this.observeOnly ? null : (deps.gateAccountId ?? null);
     this.gateSource = deps.gateSource ?? 'dedicated';
-    this.bitgetAccountName = deps.bitgetAccountName ?? null;
-    this.bitgetAccountId = deps.bitgetAccountId ?? null;
+    this.bitgetAccountName = this.observeOnly ? null : (deps.bitgetAccountName ?? null);
+    this.bitgetAccountId = this.observeOnly ? null : (deps.bitgetAccountId ?? null);
     this.bitgetSource = deps.bitgetSource ?? 'dedicated';
-    this.binanceSource = deps.binanceSource;
-    this.binanceBinding = deps.binanceBinding;
+    this.binanceSource = this.observeOnly ? 'none' : deps.binanceSource;
+    this.binanceBinding = this.observeOnly ? null : deps.binanceBinding;
     this.adapters = { ...deps.adapters };
     this.binance = deps.binance;
-    this.l205Claims = deps.l205Claims ?? null;
+    this.l205Claims = this.observeOnly ? null : (deps.l205Claims ?? null);
     this.isVenueStreamHealthy = deps.isVenueStreamHealthy;
     this.beforeStartCheck = deps.beforeStartCheck;
-    this.isCredentialsValid = deps.isCredentialsValid;
+    this.isCredentialsValid = this.observeOnly ? undefined : deps.isCredentialsValid;
     this.allowAutoResume = deps.allowAutoResume ?? false;
     this.preflightTimeoutMs = deps.preflightTimeoutMs ?? PREFLIGHT_TIMEOUT_MS;
     this.preflightRetryDelaysMs = deps.preflightRetryDelaysMs ?? PREFLIGHT_RETRY_DELAYS_MS;
@@ -471,16 +479,20 @@ export class WickEngine {
     this.now = deps.now ?? Date.now;
     this.sessionId = `cw-s-0-${this.now()}`;
 
-    const account: WickAccount = {
-      gateAccountId: this.gateAccountId,
-      gateSource: this.gateSource,
-      bitgetAccountId: this.bitgetAccountId,
-      bitgetSource: this.bitgetSource,
-      binanceSource: this.binanceSource,
-      binanceAccountId: this.binanceBinding.accountId,
-    };
-    this.store = openWickStore(this.dataDir, this.now, account, readLastAccount(this.dataDir));
-    writeLastAccount(this.dataDir, account);
+    if (this.observeOnly) {
+      this.store = openWickStore(this.dataDir, this.now, undefined, null, { shadowOnly: true });
+    } else {
+      const account: WickAccount = {
+        gateAccountId: this.gateAccountId,
+        gateSource: this.gateSource,
+        bitgetAccountId: this.bitgetAccountId,
+        bitgetSource: this.bitgetSource,
+        binanceSource: this.binanceSource as 'oil' | 'dedicated',
+        binanceAccountId: this.binanceBinding!.accountId,
+      };
+      this.store = openWickStore(this.dataDir, this.now, account, readLastAccount(this.dataDir));
+      writeLastAccount(this.dataDir, account);
+    }
     const cfgRow = this.store.getConfig();
     this.config = cfgRow.config;
     this.configRevision = cfgRow.revision;
@@ -645,18 +657,20 @@ export class WickEngine {
         },
       });
 
-      const privateStream = deps.privateStreams?.[venue] ?? (adapter.createPrivateStream ? adapter.createPrivateStream({
-        log: line => this.log(line),
-        onState: (connected, reason) => {
-          const rt = this.venueRuntimes.get(venue);
-          if (!rt) return;
-          rt.streamHealthy = connected;
-          if (!connected && reason && this.mode === 'live' && this.status === 'running') {
-            this.log(`${venue.toUpperCase()} 私有流断开：${reason}`);
-          }
-          this.onStateChange();
-        },
-      }) : null);
+      const privateStream = this.observeOnly
+        ? null
+        : (deps.privateStreams?.[venue] ?? (adapter.createPrivateStream ? adapter.createPrivateStream({
+            log: line => this.log(line),
+            onState: (connected, reason) => {
+              const rt = this.venueRuntimes.get(venue);
+              if (!rt) return;
+              rt.streamHealthy = connected;
+              if (!connected && reason && this.mode === 'live' && this.status === 'running') {
+                this.log(`${venue.toUpperCase()} 私有流断开：${reason}`);
+              }
+              this.onStateChange();
+            },
+          }) : null));
 
       this.venueRuntimes.set(venue, {
         venue,
@@ -818,6 +832,132 @@ export class WickEngine {
     const effectiveSaved = identityMismatch ? null : saved;
     if (identityMismatch) {
       this.log('冷启动检测到持久化运行态与当前账户配置不一致，已忽略旧账户自动恢复意图');
+    }
+
+    if (this.observeOnly) {
+      const at = this.now();
+      for (const hedge of this.store.listUnsettledHedges()) {
+        if (hedge.mode === 'shadow') {
+          this.store.updateHedge({ ...hedge, status: 'canceled', ackAt: at, error: '冷启动清理未结影子对冲' });
+        }
+      }
+      for (const ord of this.store.listActiveOrders('shadow')) {
+        this.markOrderClosedSafe(ord.clientOrderId, 'canceled');
+      }
+      const leftoverLive = this.store.listActivePositions('live').length > 0
+        || this.store.listActiveOrders('live').length > 0
+        || this.store.listUnaccountedOrders().length > 0
+        || this.store.listUnsettledHedges().some(h => h.mode === 'live')
+        || this.store.listAttentionPositions().length > 0;
+      if (leftoverLive) {
+        throw new ContractError(409, 'unsettled_live_ledger', '本地账本存在未结清实盘记录，禁止在免 API 观察模式下继续运行');
+      }
+      if (saved && (saved.desiredMode === 'live' || saved.desiredStatus === 'running')) {
+        this.status = 'stopped';
+        this.mode = 'shadow';
+        this.pauseReason = null;
+        this.haltReason = null;
+        this.lossCooldownUntil = null;
+        this.persistRuntimeState('stopped', { mode: 'shadow' });
+        this.recoveryNotice = {
+          kind: 'blocked',
+          previousStatus: saved.desiredStatus,
+          previousMode: saved.desiredMode,
+          currentStatus: 'stopped',
+          message: '停机前为实盘模式，当前处于免 API 观察模式，已拦截自动恢复并保持停止',
+          at,
+        };
+        return;
+      }
+      if (!effectiveSaved || effectiveSaved.desiredStatus === 'stopped') {
+        this.status = 'stopped';
+        this.mode = 'shadow';
+        this.pauseReason = null;
+        this.haltReason = null;
+        this.lossCooldownUntil = null;
+        if (identityMismatch) {
+          this.persistRuntimeState('stopped', { mode: 'shadow' });
+        }
+        return;
+      }
+      if (effectiveSaved.desiredStatus === 'halted') {
+        this.status = 'halted';
+        this.mode = 'shadow';
+        this.lossCooldownUntil = null;
+        this.pauseReason = null;
+        this.haltReason = effectiveSaved.haltReason || '停机前处于异常停机状态，请人工核实后重新启动模拟盘';
+        this.bumpSessionId();
+        return;
+      }
+      if (effectiveSaved.desiredStatus === 'paused') {
+        const allActivePositions = this.store.listActivePositions('shadow');
+        this.status = 'paused';
+        this.mode = 'shadow';
+        this.haltReason = null;
+        if (effectiveSaved.lossCooldownUntil !== null && at < effectiveSaved.lossCooldownUntil) {
+          this.lossCooldownUntil = effectiveSaved.lossCooldownUntil;
+          this.pauseReason = effectiveSaved.pauseReason ?? '服务重启后保持冷却暂停';
+          this.lastScanAt = 0;
+          void this.feed.warmIps();
+          this.syncFeedSubscriptions();
+          this.bumpSessionId();
+          this.recoveryNotice = {
+            kind: 'resumed',
+            previousStatus: 'paused',
+            previousMode: 'shadow',
+            currentStatus: 'paused',
+            message: '服务重启后继续保持冷却暂停，到期后将自动恢复影子观测',
+            at,
+          };
+        } else {
+          this.lossCooldownUntil = null;
+          this.pauseReason = effectiveSaved.pauseReason ?? '服务重启后保持暂停开新单（在途持仓继续监控平仓）';
+          if (allActivePositions.length > 0) {
+            void this.feed.warmIps();
+            this.syncFeedSubscriptions();
+          }
+          this.bumpSessionId();
+          this.recoveryNotice = {
+            kind: 'resumed',
+            previousStatus: 'paused',
+            previousMode: 'shadow',
+            currentStatus: 'paused',
+            message: '服务重启后已保持停机前的暂停开新单状态（在途持仓继续监控平仓）',
+            at,
+          };
+        }
+        return;
+      }
+      // Resume shadow in observeOnly mode
+      this.status = 'shadow';
+      this.mode = 'shadow';
+      this.pauseReason = null;
+      this.haltReason = null;
+      this.lossCooldownUntil = null;
+      this.binanceOutageGuarded = false;
+      this.resetVenueStreamGuards(null);
+      this.lastScanAt = 0;
+      void this.feed.warmIps();
+      this.syncFeedSubscriptions();
+      this.bumpSessionId();
+      this.persistRuntimeState('shadow', { mode: 'shadow' });
+      await this.recorder.startSession({
+        sessionId: this.sessionId,
+        reason: 'cold_start_resume',
+        configRevision: this.configRevision,
+        config: this.config,
+        at,
+      });
+      this.recoveryNotice = {
+        kind: 'resumed',
+        previousStatus: effectiveSaved.desiredStatus,
+        previousMode: 'shadow',
+        currentStatus: 'shadow',
+        message: '服务重启核验通过，已自动恢复免 API 观察模式（shadow）',
+        at,
+      };
+      this.notifyAlert('cex-wick-progress', '【CEX 接针已自动恢复】服务重启核验通过，已恢复免 API 观察模式 (shadow)');
+      return;
     }
 
     // L207: verify disk credentials BEFORE issuing any signed external calls
@@ -1490,6 +1630,12 @@ export class WickEngine {
   }
 
   private identityMatches(saved: WickRuntimeStateRecord): boolean {
+    if (this.observeOnly) {
+      return saved.binanceSource === 'none'
+        && saved.binanceAccountId === ''
+        && !saved.gateAccountId
+        && !saved.bitgetAccountId;
+    }
     const gateMatch = (saved.gateAccountId ?? '') === (this.gateAccountId ?? '')
       && (!this.gateAccountId || saved.gateSource === this.gateSource);
     const bitgetMatch = (saved.bitgetAccountId ?? '') === (this.bitgetAccountId ?? '')
@@ -1497,7 +1643,7 @@ export class WickEngine {
     return gateMatch
       && bitgetMatch
       && saved.binanceSource === this.binanceSource
-      && saved.binanceAccountId === this.binanceBinding.accountId;
+      && saved.binanceAccountId === (this.binanceBinding?.accountId ?? '');
   }
 
   private persistedLabel(saved: Pick<WickRuntimeStateRecord, 'desiredStatus' | 'desiredMode' | 'lossCooldownUntil'>): string {
@@ -1521,7 +1667,7 @@ export class WickEngine {
       bitgetAccountId: this.bitgetAccountId,
       bitgetSource: this.bitgetSource,
       binanceSource: this.binanceSource,
-      binanceAccountId: this.binanceBinding.accountId,
+      binanceAccountId: this.binanceBinding?.accountId ?? '',
       pauseReason: overrides && 'pauseReason' in overrides ? (overrides.pauseReason ?? null) : (desiredStatus === 'paused' ? this.pauseReason : null),
       haltReason: overrides && 'haltReason' in overrides ? (overrides.haltReason ?? null) : (desiredStatus === 'halted' ? this.haltReason : null),
       lossCooldownUntil: overrides && 'lossCooldownUntil' in overrides ? (overrides.lossCooldownUntil ?? null) : (desiredStatus === 'paused' ? this.lossCooldownUntil : null),
@@ -1530,6 +1676,9 @@ export class WickEngine {
   }
 
   private async runLivePreflight(signal: AbortSignal, afterAwait?: () => void): Promise<Partial<Record<CatchVenueId, VenueAccountBalance>>> {
+    if (this.observeOnly || !this.binanceBinding) {
+      throw new ContractError(409, 'live_credentials_required', '当前为免 API 观察模式，请先配置 Gate / Bitget 与 Binance 实盘账户凭据后再启动实盘');
+    }
     const enabled = this.enabledConfiguredVenues();
     if (enabled.length === 0) {
       throw new ContractError(400, 'no_venue_enabled', 'Gate 和 Bitget 接针开关均已关闭或未配置账户，请至少启用一个已配场馆后再启动实盘');
@@ -2220,6 +2369,7 @@ export class WickEngine {
       return {
         venue,
         configured: false,
+        liveReady: false,
         enabled: false,
         accountName: null,
         accountId: null,
@@ -2255,28 +2405,33 @@ export class WickEngine {
     }
 
     const { summary } = this.computeVenueBudgetSummary(rt);
+    const pubHealth = rt.publicFeed.health();
     const privateHealth = rt.privateStream?.health() ?? {
-      connected: this.isVenueStreamHealthy ? this.isVenueStreamHealthy(venue) : false,
+      connected: this.observeOnly ? false : (this.isVenueStreamHealthy ? this.isVenueStreamHealthy(venue) : false),
       lastMessageAt: null,
       lastError: null,
       reconnectCount: 0,
     };
+    const streamHealthy = (this.observeOnly || this.mode === 'shadow')
+      ? pubHealth.connected
+      : (this.isVenueStreamHealthy ? this.isVenueStreamHealthy(venue) : (rt.privateStream ? rt.privateStream.isConnected() : rt.streamHealthy));
 
     return {
       venue,
       configured: true,
+      liveReady: !this.observeOnly,
       enabled: this.config.venues[venue].enabled,
       accountName,
       accountId: accountId || null,
-      source,
+      source: this.observeOnly ? null : source,
       availableUsd: rt.availableUsd,
       marginUsd: rt.marginUsd,
       freeRatio: rt.freeRatio,
       balanceUpdatedAt: rt.balanceUpdatedAt,
-      streamHealthy: this.isVenueStreamHealthy ? this.isVenueStreamHealthy(venue) : (rt.privateStream ? rt.privateStream.isConnected() : rt.streamHealthy),
+      streamHealthy,
       wsOutageGuarded: rt.wsOutageGuarded,
       marginGuarded: rt.marginGuarded,
-      publicFeedHealth: rt.publicFeed.health(),
+      publicFeedHealth: pubHealth,
       privateStreamHealth: privateHealth,
       activeOrders: rt.quoter.activeOrderCount(),
       activeOrderNotionalUsd: rt.quoter.activeOrderNotionalUsd(),
@@ -2328,6 +2483,7 @@ export class WickEngine {
     const activeBitgetCount = this.universe.active.filter(u => u.venue === 'bitget').length;
 
     return {
+      observeOnly: this.observeOnly,
       mode: this.mode,
       status: this.status,
       sessionId: this.sessionId,
@@ -2344,12 +2500,12 @@ export class WickEngine {
       account: {
         gateName: this.gateAccountName,
         gateAccountIdMasked: maskAccountId(this.gateAccountId) || null,
-        gateSource: this.venueRuntimes.has('gate') ? this.gateSource : null,
+        gateSource: !this.observeOnly && this.venueRuntimes.has('gate') ? this.gateSource : null,
         bitgetName: this.bitgetAccountName,
         bitgetAccountIdMasked: maskAccountId(this.bitgetAccountId) || null,
-        bitgetSource: this.venueRuntimes.has('bitget') ? this.bitgetSource : null,
+        bitgetSource: !this.observeOnly && this.venueRuntimes.has('bitget') ? this.bitgetSource : null,
         binanceSource: this.binanceSource,
-        binanceAccountIdMasked: maskAccountId(this.binanceBinding.accountId),
+        binanceAccountIdMasked: this.observeOnly ? null : maskAccountId(this.binanceBinding?.accountId),
       },
       venues: { gate: gateView, bitget: bitgetView },
       balances: {
@@ -2684,6 +2840,9 @@ export class WickEngine {
   ): Promise<WickStateView> {
     return this.runIdempotent('start', input.requestId, sessionId, input, 'cex-wick-session', async () => {
       this.assertOpen();
+      if (this.observeOnly && input.mode === 'live') {
+        throw new ContractError(409, 'live_credentials_required', '当前为免 API 观察模式，请先配置 Gate / Bitget 与 Binance 实盘账户凭据后再启动实盘');
+      }
       this.beforeStartCheck?.();
       const myGen = this.lifecycleGeneration;
 
@@ -2791,6 +2950,7 @@ export class WickEngine {
       this.recoveryNotice = null;
       this.binanceOutageGuarded = false;
       this.resetVenueStreamGuards(null);
+      void this.feed.warmIps();
       this.syncFeedSubscriptions();
       this.bumpSessionId();
       this.persistRuntimeState(this.status);
@@ -3512,7 +3672,8 @@ export class WickEngine {
   }
 
   private async refreshBalances(signal: AbortSignal): Promise<void> {
-    if (this.dbClosed || this.stopping || signal.aborted) return;
+    if (this.observeOnly || !this.binanceBinding || this.dbClosed || this.stopping || signal.aborted) return;
+    const binanceBinding = this.binanceBinding;
     this.lastBalanceAt = this.now();
     const enabled = this.enabledConfiguredVenues();
 
@@ -3553,7 +3714,7 @@ export class WickEngine {
       (async () => {
         try {
           if (this.binance.accountBalance) {
-            const bal = await this.binance.accountBalance(this.binanceBinding, { signal });
+            const bal = await this.binance.accountBalance(binanceBinding, { signal });
             if (!signal.aborted && !this.stopping && bal.venue === 'binance') {
               this.binanceAvailableUsd = bal.available;
               this.binanceEquityUsd = bal.equity;

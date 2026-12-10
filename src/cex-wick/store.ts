@@ -4,7 +4,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
-import type { PageCursor } from '../contracts.ts';
+import { ContractError, type PageCursor } from '../contracts.ts';
 import { cmp, isZero, mul, sub } from '../decimal.ts';
 import {
   bindWickLedger,
@@ -180,7 +180,9 @@ export function openWickStore(
   now: () => number = Date.now,
   account?: WickAccount,
   last: WickAccountHint | null = null,
+  options?: { shadowOnly?: boolean },
 ): WickStore {
+  const shadowOnly = Boolean(options?.shadowOnly);
   let scope: string | null = null;
   const db = new DatabaseSync(join(dir, WICK_DB_FILE));
   try {
@@ -370,7 +372,18 @@ export function openWickStore(
         PRAGMA user_version = ${WICK_SCHEMA_VERSION};
       `);
     }
-    if (account) scope = bindWickLedger(db, account, last);
+    if (shadowOnly) {
+      const reasons = unsettledWickReasons(db);
+      if (reasons.length > 0) {
+        throw new ContractError(
+          409,
+          'unsettled_live_ledger',
+          `${reasons.join('；')}，请先接入原实盘账户核对结清，再切回免 API 观察模式`,
+        );
+      }
+    } else if (account) {
+      scope = bindWickLedger(db, account, last);
+    }
     const existingCfg = db.prepare('SELECT id FROM wick_config WHERE id = 1').get();
     if (!existingCfg) {
       db.prepare('INSERT INTO wick_config (id, revision, updated_at, json) VALUES (1, 1, ?, ?)').run(now(), JSON.stringify(DEFAULT_WICK_CONFIG));
@@ -727,7 +740,7 @@ export function openWickStore(
       if (
         !['stopped', 'shadow', 'running', 'paused', 'halted'].includes(desiredStatus)
         || (desiredMode !== 'shadow' && desiredMode !== 'live')
-        || (binanceSource !== 'oil' && binanceSource !== 'dedicated')
+        || (binanceSource !== 'oil' && binanceSource !== 'dedicated' && binanceSource !== 'none')
         || (gateSource !== 'dedicated' && gateSource !== 'platform')
         || (bitgetSource !== 'dedicated' && bitgetSource !== 'platform')
       ) {
@@ -773,6 +786,9 @@ export function openWickStore(
     },
 
     upsertOrder(order: WickOrderRecord): void {
+      if (shadowOnly && order.mode === 'live') {
+        throw new ContractError(409, 'live_credentials_required', '免 API 观察模式禁止写入实盘挂单记录');
+      }
       const result = stmtUpsertOrder.run(
         order.clientOrderId, order.exchangeOrderId, order.venue, order.mode, order.symbol, order.role, order.tier, order.side,
         order.price, order.qty, order.filledQty, order.accountedQty, order.avgPrice, order.feeUsd ?? null,
@@ -855,6 +871,9 @@ export function openWickStore(
     },
 
     upsertPosition(pos: WickPositionRecord): void {
+      if (shadowOnly && pos.mode === 'live') {
+        throw new ContractError(409, 'live_credentials_required', '免 API 观察模式禁止写入实盘仓位记录');
+      }
       stmtUpsertPosition.run(
         pos.id, pos.venue, pos.mode, pos.symbol, pos.direction, pos.status,
         pos.catchQty, pos.catchAvgPrice, pos.catchNotional ?? null, pos.catchCloseNotional ?? null,
@@ -941,6 +960,9 @@ export function openWickStore(
     },
 
     insertHedge(hedge: WickHedgeRecord): void {
+      if (shadowOnly && hedge.mode === 'live') {
+        throw new ContractError(409, 'live_credentials_required', '免 API 观察模式禁止写入实盘对冲记录');
+      }
       stmtInsertHedge.run(
         hedge.clientOrderId, hedge.positionId, hedge.venue, hedge.mode, hedge.role, hedge.attempt, hedge.symbol,
         hedge.side, hedge.orderType, hedge.limitPrice, hedge.qty, hedge.filledQty, hedge.avgPrice,
@@ -952,6 +974,9 @@ export function openWickStore(
     },
 
     updateHedge(hedge: WickHedgeRecord): void {
+      if (shadowOnly && hedge.mode === 'live') {
+        throw new ContractError(409, 'live_credentials_required', '免 API 观察模式禁止更新实盘对冲记录');
+      }
       stmtUpdateHedge.run(
         hedge.filledQty, hedge.avgPrice, hedge.feeUsd, hedge.status, hedge.remoteId, hedge.ackAt,
         hedge.accountedNotional ?? null, hedge.triggerBinMid ?? null, hedge.postDelayBinMid ?? null,

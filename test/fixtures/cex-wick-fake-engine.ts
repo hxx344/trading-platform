@@ -6,6 +6,7 @@ import type { WickWorkerBuild, WickWorkerHooks, WorkerEngine } from '../../src/c
 
 export interface FakeEngineOptions {
   mode?: 'live' | 'shadow';
+  observeOnly?: boolean;
   quoteSymbols?: Partial<Record<CatchVenueId, string[]>>;
   ledgerSymbols?: Partial<Record<CatchVenueId, string[]>>;
   initialize?: (signal: AbortSignal) => Promise<void>;
@@ -34,6 +35,7 @@ export function fakeEngine(options: FakeEngineOptions = {}): FakeEngineHandle {
   const gateSyms = options.quoteSymbols?.gate ?? [];
   const bitgetSyms = options.quoteSymbols?.bitget ?? [];
   const state = (): WickStateView => ({
+    observeOnly: Boolean(options.observeOnly),
     status,
     mode,
     sessionId: 'cw-s-1',
@@ -88,6 +90,9 @@ export function fakeEngine(options: FakeEngineOptions = {}): FakeEngineHandle {
     async saveConfig() { throw new ContractError(409, 'revision_conflict', '配置版本已变化，请刷新后重试'); },
     async start(input: { requestId: string; mode: string }, sessionId: string) {
       calls.push(`start:${input.requestId}:${sessionId}`);
+      if (options.observeOnly && input.mode === 'live') {
+        throw new ContractError(409, 'live_credentials_required', '当前为免 API 观察模式，不可启动实盘');
+      }
       status = input.mode === 'live' ? 'running' : 'shadow';
       return state();
     },
@@ -109,8 +114,8 @@ export function fakeEngine(options: FakeEngineOptions = {}): FakeEngineHandle {
 }
 
 export function fakeBuild(options: FakeEngineOptions = {}, onBuilt?: (handle: FakeEngineHandle) => void): WickWorkerBuild {
-  return (_data, hooks) => {
-    const handle = fakeEngine(options);
+  return (data, hooks) => {
+    const handle = fakeEngine({ ...options, observeOnly: options.observeOnly ?? Boolean(data.observeOnly) });
     handle.hooks = hooks;
     onBuilt?.(handle);
     const g = options.ledgerSymbols?.gate ?? [];

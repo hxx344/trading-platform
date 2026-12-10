@@ -59,7 +59,7 @@ export interface WickRuntimeStateRecord {
   gateSource: VenueSourceKind;
   bitgetAccountId: string | null;
   bitgetSource: VenueSourceKind;
-  binanceSource: 'oil' | 'dedicated';
+  binanceSource: 'oil' | 'dedicated' | 'none';
   binanceAccountId: string;
   pauseReason: string | null;
   haltReason: string | null;

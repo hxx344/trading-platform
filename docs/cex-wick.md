@@ -157,3 +157,23 @@
 3. **Bitget 永续 GTX 与改单语义**：`force: 'post_only'` 穿盘拒单码、`modify-order` 对 `clientOid`/`orderId` 的影响、`wss://ws.bitget.com/v2/ws/private` `orders` 频道真实延时与费用字段（`feeDetail`）。
 4. **Bitget 复用平台账户双向 L205**：与 `native-spread` 共用 `<data>/bitget-account.json` 时，核实 `pa1*` 与 `cw*` 互不误认、同标的 409 拦截与 `beforeChange` 保护。
 5. **修准后影子 vs 小额实盘校准**：跑满 24–72h 影子后用小额实盘核对 Gate/Bitget 真实排队率与 `adverseSelectionBps`，微调默认距离（70/80/100 bps）与 `shadowHedgeDelayMs`。
+
+---
+
+## 6. 免 API 观察模式（`observeOnly`，`v0.261.0`）
+
+> 等级：**R3 高风险**（涉及实盘/模拟执行门禁、无凭据冷启动与热升级生命周期、未结清实盘账本保护、Worker 线程隔离）
+> 回滚基线：`v0.260.0`（回滚命令 `sudo bash install.sh --version v0.260.0`；不改 SQLite 表结构，无需数据迁移）
+
+### 6.1 行为与交互
+
+- **开箱即观察**：未配置 `config.json` 的 `cexWick` 托管块、且磁盘不存在 `cex-wick-credentials.json` 时，`cex-wick` 自动以**免 API 观察模式（`observeOnly: true`、`liveReady: false`）**挂载 Gate + Bitget 公开行情与 Binance 公开行情，直接进入完整的 `#/cex-wick` 工作台（总览、选币与挂单网、参数与风控、历史与录制），无需任何交易所 API 密钥或 `oil` Binance 即可启动 `shadow` 模拟盘、查看选币与挂单网、采集盘口/逐笔录制。
+- **按需热升级与平滑退回**：总览提示条与「参数与风控 → 账户与凭据管理」提供「接入实盘账户」入口，核验并保存凭据后热切换为实盘就绪模式；移除凭据（`reset`）后自动平滑退回免 API 观察模式。
+- **场馆健康态与日报口径**：模拟盘与免 API 观察模式下，场馆健康状态仅依据公开 WS 行情判定，不再因未连私有流误报异常；未启动且当日模拟成交为 0 的空闲观察态在 AI 每日汇报中标记为 `disabled`，活跃模拟盘正常纳入汇报。
+
+### 6.2 多层安全门禁与 Fail-Closed
+
+1. **五层实盘拦截**：免 API 观察模式在前端（锁定「启动实盘」与「清零恢复实盘」）、服务层（`views.start`）、引擎层（`WickEngine.start`）、存储层（`openWickStore(..., { shadowOnly: true })` 拒绝任何 `mode = 'live'` 订单/仓位/对冲写入）、对冲/连接器层（`binanceBinding = null`、`credentials` 回调抛出 `409 live_credentials_required`）逐层硬拦截，物理杜绝任何私有接口调用或实盘下单。
+2. **保护已有账本与账号绑定**：`observeOnly` 不写 `cex-wick-account.json`、不写或覆盖 `wick_ledger_account`；冷启动遇到旧持久化状态为 `live` 时强制停在 `stopped` 并展示 `recoveryNotice.kind = 'blocked'` 提示。
+3. **异常 Fail-Closed（绝不静默降级为观察）**：磁盘存在损坏或冲突的 `cex-wick-credentials.json`、`config.json` 托管配置失效，或本地 `cex-wick.sqlite` 存在未结清实盘持仓/挂单/对冲/待核对记录（`inspectUnsettledWickDb`）时，拒绝进入观察模式，保留 `CexWickSetupPanel` 引导人工修复或结清。
+4. **Worker 崩溃隔离**：观察态 Worker 崩溃时跳过私有撤单（`cancelConfiguredVenueOrders`）与实盘账本核查，不触发账户锁或 L205 占用。

@@ -1125,3 +1125,56 @@ test('日报持仓与日志二期修复：跨所多空对冲全量归并防截�
   assert.ok(bigBinance.scopes[0]!.topPositions.some(p => p.symbol === 'BTCUSDT'), '未对冲 BTCUSDT 必须保留');
   assert.ok(bigBinance.scopes[1]!.topPositions.length > 0, '期权仓位必须保留');
 });
+
+test('日报采集对免 API 观察模式空闲停机 cexWick 标记 disabled，对活跃模拟盘正常采集', async () => {
+  const baseHost = async () => ({ cpu: { usagePercent: 5 }, memory: { usedPercent: 20 }, disks: [], process: { rssBytes: 1e8, loopDelayMs: { p99: 2 } }, connections: [] });
+  const baseStatus = () => ({ health: { walBytes: 1024, loops: [] }, dependencies: { incidents: [] }, feishu: { pending: 0, retrying: 0, lastError: null } });
+  const idleWired = buildDailyReportCollectors({
+    host: baseHost,
+    status: baseStatus,
+    cexWick: {
+      state: () => ({
+        observeOnly: true,
+        status: 'stopped',
+        mode: 'shadow',
+        todayStats: { live: { trades: 0, netPnlUsd: 0 }, shadow: { trades: 0, netPnlUsd: 0 } },
+        setup: { stage: 'ready', observeOnly: true, liveReady: false, error: null },
+      }),
+    },
+  });
+  const idleRes = await collectDailyReportContext(idleWired, {
+    includeNews: false,
+    includeOpportunities: false,
+    now: NOW,
+    signal: new AbortController().signal,
+  });
+  assert.equal(idleRes.facts.sources.find(s => s.id === 'cexWick')?.status, 'disabled');
+
+  const activeWired = buildDailyReportCollectors({
+    host: baseHost,
+    status: baseStatus,
+    cexWick: {
+      state: () => ({
+        observeOnly: true,
+        status: 'shadow',
+        mode: 'shadow',
+        haltReason: null,
+        pauseReason: null,
+        marginGuarded: false,
+        wsOutageGuarded: false,
+        positions: [],
+        attentionPositions: [],
+        activeQuotes: [],
+        todayStats: { live: { trades: 0, netPnlUsd: 0 }, shadow: { trades: 2, netPnlUsd: 5.5 } },
+        setup: { stage: 'ready', observeOnly: true, liveReady: false, error: null },
+      }),
+    },
+  });
+  const activeRes = await collectDailyReportContext(activeWired, {
+    includeNews: false,
+    includeOpportunities: false,
+    now: NOW,
+    signal: new AbortController().signal,
+  });
+  assert.equal(activeRes.facts.sources.find(s => s.id === 'cexWick')?.status, 'ok');
+});

@@ -262,6 +262,37 @@ export async function runWickWorker(port: WickWorkerPort, data: WickWorkerData, 
 }
 
 export const buildWickWorkerEngine: WickWorkerBuild = (data, hooks) => {
+  if (data.observeOnly === true) {
+    const adapters: Partial<Record<CatchVenueId, CatchVenueAdapter>> = {
+      gate: createGateVenueAdapter({ accountId: '', credentials: () => null }),
+      bitget: createBitgetVenueAdapter({ accountId: '', credentials: () => null }),
+    };
+    const binance = createBinanceConnector({
+      nativeSpreads: true,
+      allowMultiplierCrypto: true,
+      credentials: () => {
+        throw new ContractError(409, 'live_credentials_required', '当前为免 API 观察模式，禁止访问 Binance 私有接口');
+      },
+    });
+    const engine = new WickEngine({
+      observeOnly: true,
+      dataDir: data.dataDir,
+      binanceSource: 'none',
+      binanceBinding: null,
+      adapters,
+      binance,
+      allowAutoResume: data.allowAutoResume,
+      onAlert: hooks.notify,
+      log: line => hooks.log(`[cex-wick] ${line}`),
+      onStateChange: hooks.onStateChange,
+    });
+    return {
+      engine,
+      background: [],
+      ledgerOrderSymbols: () => ({ all: [], byVenue: { gate: [], bitget: [] } }),
+    };
+  }
+
   const adapters: Partial<Record<CatchVenueId, CatchVenueAdapter>> = {};
   if (data.gate) {
     const gateCreds = data.gate.credentials;

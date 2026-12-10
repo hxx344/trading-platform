@@ -54,6 +54,7 @@
 | [L222](#l222) | 链上双轨 RBF 的应急放行、死 nonce 阻断与重组收敛须按 (operator, nonce) 分组并暂缓己方在途伴生交易 |
 | [L224](#l224) | 合并成交的持仓操作须核实全部组成和两侧资产数量 |
 | [L225](#l225) | 资金入账和对冲须使用同一规范交易的实际净收付 |
+| [L226](#l226) | 跨所全局上限须交替串行重算并禁二次叠加，不可原地改单场所强制撤单重挂 |
 
 ## 条目
 
@@ -558,3 +559,15 @@ Apyx 的实时理论 CR 用 STRC 永续现价除以 Chainlink `STRC / USD`，再
 **以后做法**　首次确认和重组共用归属及金额校验。按金库、市场、操作员、动作及交易哈希核对回执，保存原始整数金额与实际成交证据。已有对冲与新敞口对不上时保留两侧记录并暂停进一步交易。历史部署缺少必要证据时保留待核状态，重启后继续追踪。
 
 **验证与证据**　`test/apyx-exec.test.ts` 与 `test/apyx-flash-loop-engine.test.ts` 覆盖规范块盈余变化、旧账恢复、零本金、零债务和抵押品退款。两座私库金库与平台编解码器另在离线 EVM 联验。
+
+<a id="l226"></a>
+
+### L226 跨所全局上限须交替串行重算并禁二次叠加，不可原地改单场所强制撤单重挂
+
+**适用条件**　同一策略引擎并行接入多交易所共享全局名义持仓上限、币种数上限或复用平台账户文件，以及部分交易所的改单接口会变更订单号或拒绝沿用原 `clientOid`（如 Bitget `modify-order`）。
+
+**根因**　(1) 协调层先快照全部场所占用后再用 `Promise.allSettled` 并发调度，且场所内把 `usedNotionalUsd` 再加到已扣除他所占用的 `globalRemainingNotionalUsd` 上，会在冷启动或放量拍里双重计入并触发 2 倍上限击穿；(2) 将会换 `orderId` 的改单当作原地改单放行后，本地账本与回报身份校验必然报不符并误停机；(3) 复用 `bitget-account.json` 这类独立凭据文件时若只检内存状态或主凭据文件，文件被外部删除/轮换后仍可继续发单。
+
+**以后做法**　跨所调度按交替顺序串行并在每次调用前实时重算他所当前占用，场所配额直接取全局剩余预算上界（严禁把己方已占额度加回剩余额度）且超出时先撤超限挂单；适配器显式声明 `supportsInPlaceModify`，为 `false` 时在挂单与 Maker 追价全路径统一退回先撤后挂；服务启动、Worker 与写入口共用文件指纹比对并联动账户变更通知即时中止空闲生成。
+
+**验证与证据**　`src/cex-wick/{engine,quoter,unwinder,worker-main,setup}.ts`、`src/cex-wick/venues/{bitget-adapter,bitget-rest}.ts`、`src/service/cex-wick.ts` 与 `test/cex-wick{,-orders,-venues,-thread}.test.ts`（详见[CEX 接针 R3 审查记录](docs/reviews/2026-12-11-cex-wick.md)）。尚未连过真实 Gate/Bitget 实盘资金账户验证。

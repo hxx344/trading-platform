@@ -430,7 +430,8 @@ Binance、Bybit 和 OKX 的持仓页用实时账户快照确定当前方向和�
 - 资产页「交易所连接」下新增「EVM 钱包」一节：先保存 Zerion API Key，再添加地址（最多 10 个，各自命名，可改名、删除）。全部地址汇总为资产明细里的一行（`mode: 'evm-wallet'`，项目名「EVM 钱包」），明细按「地址名 / 链 · 钱包或协议 · 类型」展开，计入资产总计、日快照、走势与每日波动。
 - 读取 `GET https://api.zerion.io/v1/wallets/<地址>/positions/?currency=usd&filter[positions]=no_filter&filter[chain_ids]=ethereum,base,arbitrum,binance-smart-chain&filter[trash]=only_non_trash&sort=value`，`Authorization: Basic base64(<key>:)`。该接口不分页，一次返回钱包代币与 DeFi 协议仓位（存款、质押、锁仓、待领奖励、投资、借款）。[接口文档](https://developers.zerion.io/api-reference/wallets/get-wallet-fungible-positions)
 - 估值口径：总额为各项 `value`（USD）之和，`position_type: 'loan'` 的借款按负数计入（Zerion 返回正值，文档要求自行扣减）。`value` 为 `null`（Zerion 没有可靠价格）的项只列数量、单价与估值记 0，不计入总额，也不把该地址标为估值缺失。`flags.displayable === false` 与四条链之外的项丢弃。垃圾代币由接口默认的 `only_non_trash` 过滤。每个地址的明细最多保留估值绝对值最大的 200 项，其余合并为一行「其余 N 项」。估值时间取收到应答的时间。
-- 刷新频率：`no_filter` 属于 Zerion 的高级请求，只能用套餐月配额的 25%。免费档 2000 次/天，折合约 500 次/天。每个地址成功读取后 30 分钟内不再读取，10 个地址每天最多 480 次。资产页每分钟的同步只读取已到期的地址，逐个串行，其余沿用旧值；「刷新资产」按钮不绕过这个间隔。下次可读时间存在库里，服务重启不会多耗配额。[限频文档](https://developers.zerion.io/rate-limits)
+- 刷新频率：`no_filter` 属于 Zerion 的高级请求，只能用套餐月配额的 25%。免费档 2000 次/天，折合约 500 次/天。每个地址成功读取后 30 分钟内不再自动读取，10 个地址每天最多 480 次。资产页每分钟的同步只读取已到期的地址，逐个串行，其余沿用旧值；右上角「刷新资产」按钮不绕过这个间隔。下次可读时间存在库里，服务重启不会多耗配额。[限频文档](https://developers.zerion.io/rate-limits)
+- 手动更新（2026-12-10，R3，回滚版本 `v0.253.0`）：在「EVM 钱包」卡片右上角提供「立即更新」（刷新全部地址），每个地址卡片提供「更新」（只刷新该地址），调用 `POST /api/asset/evm-wallets/refresh`（`{}` 或 `{id}`），跳过 30 分钟等待立即向 Zerion 读取并更新账本与当日快照，成功后重新按 30 分钟排下一次自动读取。为防连点与保护配额：单地址 10 秒内重复手动刷新返回 409 `cooldown`（全部刷新时自动跳过 10 秒内刚更新的地址，若全部地址都在 10 秒内则返回 409）；处于 429 限流退避期内拒绝手动刷新（409 `rate_limited`），更换 Zerion Key 后立即解除退避与冷却。冷却与 429 窗口独立存于 `settings['evm-wallets-cooldown']`，不改库结构与旧版 `evm-wallets` 视图字段。
 - 与其他连接不去重：同一地址在 Hyperliquid、Lighter、Aster 里的资金存在各自的合约或 L1 账本里，不在这四条链的钱包余额和协议仓位里重复出现。若 Zerion 把某个已单独连接的场所识别为协议仓位，会重复计入，届时按协议名排除（登记，未实现）。
 
 **存放**
@@ -448,6 +449,7 @@ Binance、Bybit 和 OKX 的持仓页用实时账户快照确定当前方向和�
 | `POST /api/asset/evm-wallets/add` | `{id:UUID,name:1–40,walletAddress}` | 须已有 Key；地址重复或已满 10 个时拒绝；保存前实读一次，成功则带回估值；Zerion 回 503（首次读取在准备数据）时按 `Retry-After` 最多再试两次，仍未就绪则保存为待估值并在 1 分钟后重读；401、400、429 时拒绝且不保存 |
 | `POST /api/asset/evm-wallets/edit` | `{id,name}` | 只改名 |
 | `POST /api/asset/evm-wallets/delete` | `{id}` | 删除地址及其估值；删完最后一个时删除汇总行 |
+| `POST /api/asset/evm-wallets/refresh` | `{}` 或 `{id}` | 跳过 30 分钟自动间隔手动读取全部或单个地址并更新当日快照；单地址 10 秒防连点（409 `cooldown`）、429 退避期内拒绝（409 `rate_limited`）；沿用 400ms 间隔、40 秒总预算与写回密文核对 |
 
 账本视图 `/api/asset/ledger` 增加 `evmWallets: {key:{configured,label,error}, wallets:[{id,name,label,value,updatedAt,lastSync,nextAttemptAt,error}], limit:10, intervalMinutes:30}`。
 

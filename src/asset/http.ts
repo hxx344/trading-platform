@@ -41,7 +41,7 @@ export type AssetHttpViews = Pick<AssetStore,
   'state' | 'ledger' | 'history' | 'dailyChanges' | 'withdrawals' | 'cashFlows' | 'period' | 'positions' | 'fills'
   | 'editAsset' | 'editFx' | 'saveWithdrawal' | 'deleteWithdrawal' | 'saveCashFlow' | 'importSource' | 'sync'
   | 'connect' | 'disconnect' | 'saveAsterAccount' | 'deleteAsterAccount'
-  | 'saveEvmKey' | 'deleteEvmKey' | 'addEvmWallet' | 'editEvmWallet' | 'deleteEvmWallet'
+  | 'saveEvmKey' | 'deleteEvmKey' | 'addEvmWallet' | 'editEvmWallet' | 'deleteEvmWallet' | 'refreshEvmWallets'
 > & {
   variationalSession?: Pick<NonNullable<AssetStore['variationalSession']>, 'view' | 'update' | 'refreshNow' | 'remove'>;
 };
@@ -68,6 +68,7 @@ export function assetHttp(asset: AssetHttpViews | undefined): ModuleHttp {
     'evm-wallets/add': (ledger, body) => ledger.addEvmWallet(body),
     'evm-wallets/edit': (ledger, body) => ledger.editEvmWallet(body),
     'evm-wallets/delete': (ledger, body) => ledger.deleteEvmWallet(body),
+    'evm-wallets/refresh': (ledger, body) => ledger.refreshEvmWallets(body),
     import: (ledger, body) => ledger.importSource(body),
   };
   const routes: ModuleRoute[] = [

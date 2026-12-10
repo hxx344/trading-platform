@@ -231,3 +231,8 @@ export function parseEvmWalletEdit(value: unknown): { id: string; name: string }
 export function parseEvmWalletId(value: unknown): string {
   return uuid(strict(value, ['id']).id, 'id');
 }
+/** POST /api/asset/evm-wallets/refresh: {} (all wallets) or {id: UUID} (one wallet). */
+export function parseEvmWalletRefresh(value: unknown): { id?: string } {
+  const body = strict(value, ['id'], []);
+  return body.id === undefined ? {} : { id: uuid(body.id, 'id') };
+}

@@ -46,9 +46,10 @@ import {
 import { currentLedger } from './ledger-read.ts';
 import { parseConnection, type AsterAccountInput, type ConnectionExchange, type Credentials, type EvmWalletInput } from './validation.ts';
 import {
-  aggregateEvmWallets, EVM_BUDGET_MS, EVM_INTERVAL_MS, EVM_PENDING_RETRY_MS, EVM_SPACING_MS, EVM_WALLET_LIMIT, EVM_WALLETS_KEY,
-  evmPreparingWaitMs, evmRetryMs, evmWalletConnection, evmWalletDue, readEvmWallets, ZERION_CONNECTION,
-  type EvmKeyState, type EvmWalletsState, type EvmWalletState,
+  aggregateEvmWallets, emptyEvmCooldown, EVM_BUDGET_MS, EVM_COOLDOWN_KEY, EVM_INTERVAL_MS, EVM_PENDING_RETRY_MS, EVM_SPACING_MS, EVM_WALLET_LIMIT, EVM_WALLETS_KEY,
+  evmCooldownMessage, evmPreparingWaitMs, evmRateLimitMessage, evmRateLimitRemainingMs, evmRetryMs, evmWalletConnection, evmWalletCooldownRemainingMs, evmWalletDue,
+  readEvmCooldown, readEvmWallets, ZERION_CONNECTION,
+  type EvmCooldownState, type EvmKeyState, type EvmWalletsState, type EvmWalletState,
 } from './evm-wallets.ts';
 import { readZerionPositions, verifyZerionKey, ZerionError, type ZerionRead } from './sources/zerion.ts';
 import { mapConcurrent, settleIndependent } from './sources/concurrency.ts';
@@ -324,7 +325,20 @@ const EVM_KEY_UNREADABLE = 'Zerion API Key 无法读取，请重新保存 Key';
 const EVM_WALLET_UNREADABLE = '地址无法读取，请删除后重新添加';
 const EVM_WALLET_MISSING = '未找到该 EVM 地址，请刷新页面';
 const EVM_PENDING = 'Zerion 正在准备该地址的数据，约 1 分钟后自动重读';
+const EVM_TIMEOUT = 'Zerion 请求超时，已保留上次数据，请稍后重试';
 const evmState = (database: Pick<AssetDb, 'prepare'>) => readEvmWallets(readStoredSetting(database, EVM_WALLETS_KEY));
+const evmCooldownEntry = (database: Pick<AssetDb, 'prepare'>) => {
+  const raw = readStoredSetting(database, EVM_COOLDOWN_KEY);
+  return { persisted: raw !== undefined, cooldown: readEvmCooldown(raw) };
+};
+const evmCooldown = (database: Pick<AssetDb, 'prepare'>) => evmCooldownEntry(database).cooldown;
+const saveEvmCooldown = (database: AssetDb, state: EvmCooldownState) => saveSetting(database, EVM_COOLDOWN_KEY, state);
+const pruneEvmCooldown = (cooldown: EvmCooldownState, wallets: readonly Pick<EvmWalletState, 'id'>[]): EvmCooldownState => {
+  const valid = new Set(wallets.map(wallet => wallet.id));
+  const next: Record<string, number> = {};
+  for (const [id, at] of Object.entries(cooldown.wallets)) if (valid.has(id)) next[id] = at;
+  return { wallets: next, rateLimitedUntil: cooldown.rateLimitedUntil };
+};
 const evmWalletRows = (database: Pick<AssetDb, 'prepare'>) => database.prepare("SELECT exchange,encrypted FROM connections WHERE exchange LIKE 'evm-wallet:%'").rows<Stored>();
 const asZerion = (error: unknown) => error instanceof ZerionError ? error : new ZerionError('network');
 function openKey(vault: Vault, encrypted: string): string {
@@ -369,6 +383,7 @@ export async function saveEvmKey(ctx: SyncContext, apiKey: string): Promise<void
       wallets: state.wallets.map(wallet => ({ ...wallet, nextAttemptAt: null })),
       key: { label: apiKey.slice(-4), error: null, lastSync: iso(at) },
     }, at);
+    saveEvmCooldown(database, emptyEvmCooldown());
     snapshotNow(ctx, at);
   });
 }
@@ -381,6 +396,8 @@ export async function deleteEvmKey(ctx: SyncContext): Promise<void> {
     deleteConnection(database, ZERION_CONNECTION)();
     const state = evmState(database);
     writeEvmState(database, { ...state, key: { ...state.key, error: null } }, at);
+    const cooldown = pruneEvmCooldown(evmCooldown(database), state.wallets);
+    saveEvmCooldown(database, { ...cooldown, rateLimitedUntil: null });
     snapshotNow(ctx, at);
   });
 }
@@ -420,7 +437,13 @@ export async function addEvmWallet(ctx: SyncContext, input: EvmWalletInput): Pro
     checkEvmAdd(current, input);
     checkEvmAddress(database, vault, input);
     saveConnection(database, key, encrypted, at)();
-    writeEvmState(database, { wallets: [...current.wallets, wallet], key: { ...current.key, error: null, lastSync: now } }, at);
+    const nextWallets = [...current.wallets, wallet];
+    writeEvmState(database, { wallets: nextWallets, key: { ...current.key, error: null, lastSync: now } }, at);
+    const cooldown = pruneEvmCooldown(evmCooldown(database), nextWallets);
+    saveEvmCooldown(database, {
+      wallets: { ...cooldown.wallets, [input.id]: at },
+      rateLimitedUntil: result ? null : cooldown.rateLimitedUntil,
+    });
     snapshotNow(ctx, at);
   });
 }
@@ -442,12 +465,107 @@ export async function deleteEvmWallet(ctx: SyncContext, id: string): Promise<voi
     const state = evmState(database);
     if (!state.wallets.some(w => w.id === id)) throw new Error(EVM_WALLET_MISSING);
     deleteConnection(database, evmWalletConnection(id))();
-    writeEvmState(database, { ...state, wallets: state.wallets.filter(w => w.id !== id) }, at);
+    const nextWallets = state.wallets.filter(w => w.id !== id);
+    writeEvmState(database, { ...state, wallets: nextWallets }, at);
+    saveEvmCooldown(database, pruneEvmCooldown(evmCooldown(database), nextWallets));
     snapshotNow(ctx, at);
   });
 }
 
-type EvmRefresh = { id: string; credential: string; patch: Partial<EvmWalletState> };
+type EvmRefresh = { id: string; credential: string; attemptedAt: number | null; patch: Partial<EvmWalletState> };
+type EvmBatchResult = {
+  results: EvmRefresh[];
+  keyPatch: Partial<EvmKeyState> | null;
+  refused: boolean;
+  timedOut: boolean;
+  succeeded: boolean;
+  rateLimitedUntil: number | null;
+  unauthorizedAttempt: { id: string; at: number } | null;
+};
+const evmAttemptOf = (wallet: Pick<EvmWalletState, 'nextAttemptAt'>) => {
+  const t = Date.parse(wallet.nextAttemptAt ?? '');
+  return Number.isFinite(t) ? t : 0;
+};
+
+/** Reads one ordered batch of EVM wallets from Zerion, `spacingMs` apart within `budgetMs`. */
+async function readEvmWalletsBatch(ctx: SyncContext, stored: readonly Stored[], targets: readonly EvmWalletState[], keyRow: Stored): Promise<EvmBatchResult> {
+  const { sources, vault } = ctx;
+  const started = ctx.now();
+  const { spacingMs, budgetMs, sleep } = pacing(ctx);
+  const signal = AbortSignal.timeout(budgetMs);
+  const results: EvmRefresh[] = [];
+  let keyPatch: Partial<EvmKeyState> | null = null, refused = false, timedOut = false, succeeded = false;
+  let rateLimitedUntil: number | null = null, unauthorizedAttempt: { id: string; at: number } | null = null;
+  let apiKey: string | null = null;
+  try { apiKey = openKey(vault, keyRow.encrypted); } catch { keyPatch = { error: EVM_KEY_UNREADABLE }; refused = true; }
+  for (const [index, wallet] of apiKey === null ? [] : targets.entries()) {
+    if (index > 0 && spacingMs > 0) await sleep(spacingMs);
+    if (signal.aborted || ctx.now() - started >= budgetMs) { timedOut = true; break; }
+    const row = stored.find(item => item.exchange === evmWalletConnection(wallet.id));
+    let address: string | undefined;
+    if (row) {
+      try { address = walletOf(vault.unseal(row.encrypted, row.exchange)); } catch { address = undefined; }
+    }
+    if (!row || !address) {
+      results.push({ id: wallet.id, credential: row?.encrypted ?? '', attemptedAt: null, patch: { error: EVM_WALLET_UNREADABLE, nextAttemptAt: iso(ctx.now() + EVM_INTERVAL_MS) } });
+      continue;
+    }
+    try {
+      const read = await sources.readZerionPositions(apiKey!, address, signal);
+      const at = ctx.now(), now = iso(at);
+      results.push({ id: wallet.id, credential: row.encrypted, attemptedAt: at, patch: { value: read.total, details: read.details, updatedAt: read.updatedAt, lastSync: now, nextAttemptAt: iso(at + EVM_INTERVAL_MS), error: null } });
+      keyPatch = { error: null, lastSync: now };
+      succeeded = true;
+    } catch (error) {
+      // A read cut off by the round's budget is not the wallet's failure: it stays due for the next round.
+      if (signal.aborted) { timedOut = true; break; }
+      const failure = asZerion(error), at = ctx.now();
+      if (failure.kind === 'unauthorized') {
+        keyPatch = { error: failure.message };
+        refused = true;
+        unauthorizedAttempt = { id: wallet.id, at };
+        break;
+      }
+      const retryMs = evmRetryMs(failure);
+      results.push({ id: wallet.id, credential: row.encrypted, attemptedAt: at, patch: { error: failure.message, nextAttemptAt: iso(at + retryMs) } });
+      if (failure.kind === 'rate-limited') {
+        rateLimitedUntil = Math.max(rateLimitedUntil ?? 0, at + retryMs);
+        break;
+      }
+    }
+  }
+  return { results, keyPatch, refused, timedOut, succeeded, rateLimitedUntil, unauthorizedAttempt };
+}
+
+function mergeEvmBatch(database: AssetDb, current: EvmWalletsState, batch: EvmBatchResult, at: number): void {
+  const held = iso(at + EVM_INTERVAL_MS);
+  const wallets = current.wallets.map(wallet => {
+    const result = batch.results.find(item => item.id === wallet.id);
+    const storedRow = storedConnection(database, evmWalletConnection(wallet.id));
+    const matches = result !== undefined && (result.credential === '' ? !storedRow : storedRow?.encrypted === result.credential);
+    const next = matches ? { ...wallet, ...result.patch } : wallet;
+    return batch.refused && evmAttemptOf(next) < at + EVM_INTERVAL_MS ? { ...next, nextAttemptAt: held } : next;
+  });
+  writeEvmState(database, { wallets, key: batch.keyPatch ? { ...current.key, ...batch.keyPatch } : current.key }, at);
+  const cooldown = pruneEvmCooldown(evmCooldown(database), wallets);
+  const nextWallets = { ...cooldown.wallets };
+  for (const result of batch.results) {
+    if (result.attemptedAt === null) continue;
+    const storedRow = storedConnection(database, evmWalletConnection(result.id));
+    if (storedRow?.encrypted === result.credential && wallets.some(w => w.id === result.id)) {
+      nextWallets[result.id] = Math.max(nextWallets[result.id] ?? 0, result.attemptedAt);
+    }
+  }
+  if (batch.unauthorizedAttempt && wallets.some(w => w.id === batch.unauthorizedAttempt!.id)) {
+    const { id, at: failedAt } = batch.unauthorizedAttempt;
+    nextWallets[id] = Math.max(nextWallets[id] ?? 0, failedAt);
+  }
+  const rateLimitedUntil = batch.rateLimitedUntil !== null
+    ? Math.max(cooldown.rateLimitedUntil ?? 0, batch.rateLimitedUntil)
+    : batch.succeeded ? null : cooldown.rateLimitedUntil;
+  saveEvmCooldown(database, { wallets: nextWallets, rateLimitedUntil });
+}
+
 /**
  * The sync's EVM part: the due wallets one after another, `spacingMs` apart, within the budget (the rest wait for the
  * next round). A refused key (401) stops the round and holds every wallet for the interval; a 429 stops the round. The
@@ -455,56 +573,80 @@ type EvmRefresh = { id: string; credential: string; patch: Partial<EvmWalletStat
  * while its sealed address is the one read.
  */
 async function evmSync(ctx: SyncContext, stored: readonly Stored[]): Promise<void> {
-  const { database, lease, sources, vault } = ctx;
+  const { database, lease } = ctx;
   const keyRow = stored.find(row => row.exchange === ZERION_CONNECTION);
   if (!keyRow) return;
   const started = ctx.now();
-  const attemptOf = (wallet: EvmWalletState) => { const t = Date.parse(wallet.nextAttemptAt ?? ''); return Number.isFinite(t) ? t : 0; };
   const due = evmState(database).wallets
     .filter(wallet => evmWalletDue(wallet, started) && stored.some(row => row.exchange === evmWalletConnection(wallet.id)))
-    .sort((a, b) => attemptOf(a) - attemptOf(b));
+    .sort((a, b) => evmAttemptOf(a) - evmAttemptOf(b));
   if (!due.length) return;
-  const { spacingMs, budgetMs, sleep } = pacing(ctx);
-  const signal = AbortSignal.timeout(budgetMs);
-  const results: EvmRefresh[] = [];
-  let keyPatch: Partial<EvmKeyState> | null = null, refused = false, apiKey: string | null = null;
-  try { apiKey = openKey(vault, keyRow.encrypted); } catch { keyPatch = { error: EVM_KEY_UNREADABLE }; refused = true; }
-  for (const [index, wallet] of apiKey === null ? [] : due.entries()) {
-    if (index > 0 && spacingMs > 0) await sleep(spacingMs);
-    if (signal.aborted || ctx.now() - started >= budgetMs) break;
-    const row = stored.find(item => item.exchange === evmWalletConnection(wallet.id))!;
-    let address: string | undefined;
-    try { address = walletOf(vault.unseal(row.encrypted, row.exchange)); } catch { address = undefined; }
-    if (!address) {
-      results.push({ id: wallet.id, credential: row.encrypted, patch: { error: EVM_WALLET_UNREADABLE, nextAttemptAt: iso(ctx.now() + EVM_INTERVAL_MS) } });
-      continue;
-    }
-    try {
-      const read = await sources.readZerionPositions(apiKey!, address, signal);
-      const at = ctx.now(), now = iso(at);
-      results.push({ id: wallet.id, credential: row.encrypted, patch: { value: read.total, details: read.details, updatedAt: read.updatedAt, lastSync: now, nextAttemptAt: iso(at + EVM_INTERVAL_MS), error: null } });
-      keyPatch = { error: null, lastSync: now };
-    } catch (error) {
-      // A read cut off by the round's budget is not the wallet's failure: it stays due for the next round.
-      if (signal.aborted) break;
-      const failure = asZerion(error);
-      if (failure.kind === 'unauthorized') { keyPatch = { error: failure.message }; refused = true; break; }
-      results.push({ id: wallet.id, credential: row.encrypted, patch: { error: failure.message, nextAttemptAt: iso(ctx.now() + evmRetryMs(failure)) } });
-      if (failure.kind === 'rate-limited') break;
-    }
-  }
-  if (!results.length && !keyPatch) return;
+  const batch = await readEvmWalletsBatch(ctx, stored, due, keyRow);
+  if (!batch.results.length && !batch.keyPatch) return;
   const at = ctx.now();
   lease.write(() => {
     if (storedConnection(database, ZERION_CONNECTION)?.encrypted !== keyRow.encrypted) return;
+    mergeEvmBatch(database, evmState(database), batch, at);
+  });
+}
+
+/**
+ * Manual EVM wallet refresh (docs/asset.md《EVM 钱包地址资产扫描》): bypasses the 30-minute auto interval for one
+ * wallet (`id`) or all wallets, while enforcing the 10-second anti-spam cooldown and respecting an active 429 window.
+ */
+export async function refreshEvmWallets(ctx: SyncContext, id?: string): Promise<void> {
+  const { database, lease } = ctx;
+  const keyRow = storedConnection(database, ZERION_CONNECTION);
+  if (!keyRow) throw new Error('请先保存 Zerion API Key');
+  const state = evmState(database);
+  const { persisted, cooldown } = evmCooldownEntry(database);
+  const started = ctx.now();
+  let targets: EvmWalletState[];
+  if (id !== undefined) {
+    const wallet = state.wallets.find(item => item.id === id);
+    if (!wallet) throw new Error(EVM_WALLET_MISSING);
+    const rateLimited = evmRateLimitRemainingMs(state, cooldown, started, !persisted);
+    if (rateLimited > 0) throw new AssetConflict('rate_limited', evmRateLimitMessage(rateLimited));
+    const remaining = evmWalletCooldownRemainingMs(wallet, cooldown, started);
+    if (remaining > 0) throw new AssetConflict('cooldown', evmCooldownMessage(true, remaining));
+    targets = [wallet];
+  } else {
+    if (!state.wallets.length) throw new Error('尚未添加 EVM 地址');
+    const rateLimited = evmRateLimitRemainingMs(state, cooldown, started, !persisted);
+    if (rateLimited > 0) throw new AssetConflict('rate_limited', evmRateLimitMessage(rateLimited));
+    const eligible = state.wallets
+      .filter(wallet => evmWalletCooldownRemainingMs(wallet, cooldown, started) === 0)
+      .sort((a, b) => evmAttemptOf(a) - evmAttemptOf(b));
+    if (!eligible.length) {
+      const shortest = Math.min(...state.wallets.map(wallet => evmWalletCooldownRemainingMs(wallet, cooldown, started)));
+      throw new AssetConflict('cooldown', evmCooldownMessage(false, shortest));
+    }
+    targets = eligible;
+  }
+  const keyStored: Stored = { exchange: ZERION_CONNECTION, encrypted: keyRow.encrypted };
+  const stored: Stored[] = [keyStored, ...evmWalletRows(database)];
+  const batch = await readEvmWalletsBatch(ctx, stored, targets, keyStored);
+  if (!batch.results.length && !batch.keyPatch) {
+    if (batch.timedOut) throw new Error(EVM_TIMEOUT);
+    return;
+  }
+  const at = ctx.now();
+  lease.write(() => {
+    if (storedConnection(database, ZERION_CONNECTION)?.encrypted !== keyRow.encrypted) {
+      throw new AssetConflict('busy', 'Zerion API Key 已变更，本次更新未保存，请刷新后重试');
+    }
     const current = evmState(database);
-    const held = iso(at + EVM_INTERVAL_MS);
-    const wallets = current.wallets.map(wallet => {
-      const result = results.find(item => item.id === wallet.id);
-      const next = result && storedConnection(database, evmWalletConnection(wallet.id))?.encrypted === result.credential ? { ...wallet, ...result.patch } : wallet;
-      return refused && attemptOf(next) < at + EVM_INTERVAL_MS ? { ...next, nextAttemptAt: held } : next;
-    });
-    writeEvmState(database, { wallets, key: keyPatch ? { ...current.key, ...keyPatch } : current.key }, at);
+    if (id !== undefined) {
+      if (!current.wallets.some(wallet => wallet.id === id)) throw new Error(EVM_WALLET_MISSING);
+      const result = batch.results.find(item => item.id === id);
+      if (result) {
+        const storedRow = storedConnection(database, evmWalletConnection(id));
+        const matches = result.credential === '' ? !storedRow : storedRow?.encrypted === result.credential;
+        if (!matches) throw new AssetConflict('busy', '该地址已变更，本次更新未保存，请刷新后重试');
+      }
+    }
+    mergeEvmBatch(database, current, batch, at);
+    snapshotNow(ctx, at);
   });
 }
 /** A sync within this long of the last attempt answers the ledger as it is (the workbench's refresh). */

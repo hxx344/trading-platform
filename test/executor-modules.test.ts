@@ -691,7 +691,7 @@ async function loadService(scenario?: 'registration-failure' | 'observer-binding
         assert.deepEqual(Object.keys(views).sort(), [
           'addEvmWallet', 'cashFlows', 'connect', 'dailyChanges', 'deleteAsterAccount', 'deleteEvmKey', 'deleteEvmWallet',
           'deleteWithdrawal', 'disconnect', 'editAsset', 'editEvmWallet', 'editFx', 'fills', 'history', 'importSource', 'ledger',
-          'period', 'positions', 'saveAsterAccount', 'saveCashFlow', 'saveEvmKey', 'saveWithdrawal', 'state', 'sync',
+          'period', 'positions', 'refreshEvmWallets', 'saveAsterAccount', 'saveCashFlow', 'saveEvmKey', 'saveWithdrawal', 'state', 'sync',
           'variationalSession', 'withdrawals',
         ]);
         assert.deepEqual(Object.keys(views.variationalSession).sort(), ['refreshNow', 'remove', 'update', 'view']);

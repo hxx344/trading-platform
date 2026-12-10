@@ -59,18 +59,22 @@ async function ledgerPage(t, breakChunk = false) {
 
 async function evmPage(t, size) {
   let store;
+  const clock = { at: Date.now() };
+  let ethValue = 4_500;
+  let nextError = null;
   const site = await serve(t, async h => {
     const from = join(h.dir, 'workbench.sqlite'), dataDir = join(h.dir, 'asset');
     writeWorkbenchLedger(from);
-    importLedger({ from, owner: OWNER, dataDir });
+    importLedger({ from, owner: OWNER, dataDir, now: () => clock.at });
     // Windows cannot fsync a directory when the first credential key is created; the durable create path is covered elsewhere.
     if (process.platform === 'win32') writeFileSync(join(dataDir, CREDENTIAL_KEY_FILE), '1'.repeat(64) + '\n', { mode: 0o600, flag: 'wx' });
-    store = createAssetStore(join(dataDir, ASSET_DB_FILE), { sources: {
+    store = createAssetStore(join(dataDir, ASSET_DB_FILE), { now: () => clock.at, sources: {
       async verifyZerionKey(apiKey) { if (apiKey.includes('fail')) throw new ZerionError('unauthorized'); },
       async readZerionPositions() {
-        return { total: 10_660, updatedAt: new Date().toISOString(), details: [
+        if (nextError) { const err = nextError; nextError = null; throw err; }
+        return { total: 6_160 + ethValue, updatedAt: new Date(clock.at).toISOString(), details: [
           { coin: 'USDC', account: 'Base · 钱包 · 余额', quantity: 4_660, price: 1, value: 4_660 },
-          { coin: 'ETH', account: 'Ethereum · 钱包 · 余额', quantity: 1.5, price: 3_000, value: 4_500 },
+          { coin: 'ETH', account: 'Ethereum · 钱包 · 余额', quantity: 1.5, price: ethValue / 1.5, value: ethValue },
           { coin: 'USDT', account: 'Arbitrum · Aave V3 · 存款', quantity: 2_000, price: 1, value: 2_000 },
           { coin: 'USDC', account: 'Arbitrum · Aave V3 · 借款', quantity: -500, price: 1, value: -500 },
           { coin: 'NOPRICE', account: 'BNB Chain · 钱包 · 余额', quantity: 42, price: 0, value: 0 },
@@ -86,7 +90,7 @@ async function evmPage(t, size) {
   await page.getByRole('button', { name: /交易所连接/ }).first().click();
   const panel = page.locator('.evm-wallets-panel');
   await panel.getByRole('heading', { name: 'EVM 钱包' }).waitFor();
-  return { page, panel, store: () => store };
+  return { page, panel, store: () => store, clock, setEthValue: value => { ethValue = value; }, setNextError: err => { nextError = err; } };
 }
 
 describe('asset', { concurrency: 2 }, () => {
@@ -248,10 +252,11 @@ test('#62 坏预览和超时不重读账本，可重选同一文件；应用撤�
 
 for (const [label, size] of [['桌面', viewport], ['窄屏', mobile]]) {
   test(`EVM 钱包 Key 与地址全流程，${label} ${size.width} 无横向溢出且不回显秘密材料`, async t => {
-    const { page, panel, store } = await evmPage(t, size);
+    const { page, panel, store, clock, setEthValue, setNextError } = await evmPage(t, size);
     const address = '0x0000000000000000000000000000000000001234';
     const noOverflow = async () => assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `viewport ${size.width}`);
 
+    assert.ok(await panel.getByRole('button', { name: '立即更新' }).isDisabled());
     await panel.getByRole('button', { name: '保存 Zerion Key' }).click();
     await panel.locator('input[type=password]').fill('fail-demo-key');
     await panel.getByRole('button', { name: '验证并保存' }).click();
@@ -260,6 +265,7 @@ for (const [label, size] of [['桌面', viewport], ['窄屏', mobile]]) {
     await panel.getByRole('button', { name: '验证并保存' }).click();
     await panel.getByRole('button', { name: '更换 Zerion Key' }).waitFor();
     assert.equal(await panel.locator('input[type=password]').count(), 0);
+    assert.ok(await panel.getByRole('button', { name: '立即更新' }).isDisabled());
 
     await panel.getByRole('button', { name: '添加地址' }).click();
     await panel.getByRole('textbox', { name: '地址名称', exact: true }).fill('主钱包');
@@ -267,6 +273,25 @@ for (const [label, size] of [['桌面', viewport], ['窄屏', mobile]]) {
     await panel.getByRole('button', { name: '读取并添加' }).click();
     await visibleText(panel, /\$ 10,660\.00 USD/);
     await visibleText(panel, /地址尾号 1234/);
+    await noOverflow();
+
+    // Anti-spam cooldown right after adding; then single-wallet refresh and refresh-all both update the balance.
+    await panel.getByRole('button', { name: '更新', exact: true }).click();
+    await visibleText(panel.getByRole('alert'), /该地址刚刚更新过/);
+    clock.at += 11_000;
+    setEthValue(5_000);
+    await panel.getByRole('button', { name: '更新', exact: true }).click();
+    await visibleText(panel, /\$ 11,160\.00 USD/);
+    clock.at += 11_000;
+    setEthValue(6_000);
+    await panel.getByRole('button', { name: '立即更新', exact: true }).click();
+    await visibleText(panel, /\$ 12,160\.00 USD/);
+    // When Zerion fails during manual refresh (HTTP 200 with wallet error), show the error and do not flash green success.
+    clock.at += 11_000;
+    setNextError(new ZerionError('network'));
+    await panel.getByRole('button', { name: '更新', exact: true }).click();
+    await visibleText(panel, /请求未完成或超时/);
+    assert.equal(await page.locator('.saved-notice').count(), 0);
     await noOverflow();
     assert.ok(!(await page.locator('body').innerHTML()).includes('demo-valid-key'));
     assert.ok(!(await page.locator('body').innerHTML()).includes(address));
@@ -291,7 +316,9 @@ for (const [label, size] of [['桌面', viewport], ['窄屏', mobile]]) {
     await panel.getByRole('button', { name: '删除 Key 并保留估值' }).click();
     await visibleText(panel, /已断开 · 保留旧值/);
     assert.ok(await panel.getByRole('button', { name: '添加地址' }).isDisabled());
-    assert.equal((await store().ledger()).ledger.assets.find(asset => asset.mode === 'evm-wallet').value, 10_660);
+    assert.ok(await panel.getByRole('button', { name: '立即更新', exact: true }).isDisabled());
+    assert.ok(await panel.getByRole('button', { name: '更新', exact: true }).isDisabled());
+    assert.equal((await store().ledger()).ledger.assets.find(asset => asset.mode === 'evm-wallet').value, 12_160);
 
     await panel.getByRole('button', { name: '删除地址' }).click();
     await panel.getByRole('button', { name: '确认删除' }).click();

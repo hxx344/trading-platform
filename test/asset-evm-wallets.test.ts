@@ -19,9 +19,12 @@ import {
 } from '../src/asset/sync.ts';
 import type { SyncLease, Synchronous } from '../src/asset/sync-lock.ts';
 import {
-  aggregateEvmWallets, emptyEvmWallets, evmRetryMs, evmWalletDue, readEvmWallets, type EvmWalletState,
+  aggregateEvmWallets, emptyEvmCooldown, emptyEvmWallets, EVM_MANUAL_COOLDOWN_MS, evmRateLimitRemainingMs, evmRetryMs, evmWalletCooldownRemainingMs, evmWalletDue,
+  readEvmCooldown, readEvmWallets, type EvmWalletState,
 } from '../src/asset/evm-wallets.ts';
-import { ZerionError, type ZerionRead } from '../src/asset/sources/zerion.ts';
+import { AssetConflict } from '../src/asset/sync-lock.ts';
+import { createReadTokens } from '../src/read-token.ts';
+import { ZerionError, ZERION_ERRORS, type ZerionRead } from '../src/asset/sources/zerion.ts';
 import { importPlan } from '../src/asset/source-import.ts';
 import { EXAMPLE_SOURCE, parseSource } from '../src/asset/source-ledger.ts';
 import type { Asset, FxStatus } from '../src/asset/types.ts';
@@ -34,10 +37,10 @@ const KEY = 'zk_dev_test_key_A1B2';
 const OTHER_KEY = 'zk_dev_test_key_C3D4';
 const uuid = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
 const address = (n: number) => '0x' + String(n).padStart(4, '0').repeat(10);
-type Answer = ZerionRead | ZerionError | ((addr: string) => Promise<ZerionRead>);
+type Answer = ZerionRead | ZerionError | ((addr: string, signal?: AbortSignal) => Promise<ZerionRead>);
 const valued = (total: number, coin = 'ETH'): ZerionRead => ({ total, details: [{ coin, account: 'Ethereum · 钱包 · 余额', quantity: 1, price: total, value: total }], updatedAt: new Date(NOW).toISOString() });
 
-function setup(t: TestContext, { emptyExample = false, spacingMs = 0, sleepAdvance = true } = {}) {
+function setup(t: TestContext, { emptyExample = false, spacingMs = 0, sleepAdvance = true, budgetMs }: { emptyExample?: boolean; spacingMs?: number; sleepAdvance?: boolean; budgetMs?: number } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'tp-evm-wallets-'));
   const from = join(root, 'ledger.sqlite'), dataDir = join(root, 'data'), file = join(dataDir, ASSET_DB_FILE);
   writeWorkbenchLedger(from, { now: NOW });
@@ -59,18 +62,18 @@ function setup(t: TestContext, { emptyExample = false, spacingMs = 0, sleepAdvan
     async quotes() { control.quoteReads++; const at = iso(); return { VIRTUAL: { price: 1, at, source: 'test' }, USDC: { price: 1, at, source: 'test' }, USDT: { price: 1, at, source: 'test' } }; },
     async yuanQuote(): Promise<{ rate: number; status: FxStatus }> { return { rate: 7.2, status: { source: 'Coinbase', fetchedAt: iso(), rateDate: null, error: null } }; },
     async verifyZerionKey(apiKey) { control.verified.push(apiKey); if (control.verify) throw control.verify; },
-    async readZerionPositions(apiKey, addr) {
+    async readZerionPositions(apiKey, addr, signal) {
       control.reads.push({ key: apiKey, address: addr });
       const queued = control.answers.get(addr);
       const answer = queued?.length ? queued.shift()! : control.fallback.get(addr) ?? valued(100);
       if (answer instanceof ZerionError) throw answer;
-      if (typeof answer === 'function') return answer(addr);
+      if (typeof answer === 'function') return answer(addr, signal);
       return { ...answer, updatedAt: iso() };
     },
   };
   const store = createAssetStore(file, {
     now: () => clock.at, fetch: async () => { throw new Error('no network in tests'); }, sources,
-    evm: { spacingMs, sleep: async ms => { control.sleeps.push(ms); if (sleepAdvance) clock.at += ms; } },
+    evm: { spacingMs, ...(budgetMs !== undefined ? { budgetMs } : {}), sleep: async ms => { control.sleeps.push(ms); if (sleepAdvance) clock.at += ms; } },
   });
   const peek = <T>(run: (db: AssetDb) => T): T => { const db = openAssetDb(file, { readOnly: true }); try { return run(db); } finally { db.close(); } };
   const setting = () => peek(db => db.prepare("SELECT value FROM settings WHERE key = 'evm-wallets'").get<{ value: string }>()?.value);
@@ -148,6 +151,26 @@ test('纯函数：状态解析容错、到期判断、退避时间与汇总行�
   assert.equal(evmRetryMs({ kind: 'rate-limited', retryAfterMs: 3 * 86_400_000 }), 86_400_000);
   assert.equal(evmRetryMs({ kind: 'network', retryAfterMs: null }), 5 * MINUTE);
   assert.equal(evmRetryMs({ kind: 'server', retryAfterMs: null }), 5 * MINUTE);
+
+  assert.deepEqual(readEvmCooldown(undefined), emptyEvmCooldown());
+  assert.deepEqual(readEvmCooldown('{bad'), emptyEvmCooldown());
+  assert.deepEqual(readEvmCooldown(JSON.stringify({ wallets: { bad: 1, [uuid(1)]: NOW, [uuid(2)]: -1 }, rateLimitedUntil: NOW + 60_000 })), {
+    wallets: { [uuid(1)]: NOW }, rateLimitedUntil: NOW + 60_000,
+  });
+  const cd = { wallets: { [uuid(1)]: NOW }, rateLimitedUntil: NOW + 5 * MINUTE };
+  assert.equal(evmWalletCooldownRemainingMs({ id: uuid(1), lastSync: new Date(NOW).toISOString(), nextAttemptAt: new Date(NOW + 30 * MINUTE).toISOString() }, cd, NOW + 4_000), EVM_MANUAL_COOLDOWN_MS - 4_000);
+  assert.equal(evmWalletCooldownRemainingMs({ id: uuid(1), lastSync: new Date(NOW).toISOString(), nextAttemptAt: new Date(NOW + 30 * MINUTE).toISOString() }, cd, NOW + 10_000), 0);
+  // Resetting nextAttemptAt to null (after saving a new key) or clock skew never locks out manual refresh.
+  assert.equal(evmWalletCooldownRemainingMs({ id: uuid(1), lastSync: new Date(NOW).toISOString(), nextAttemptAt: null }, cd, NOW + 1_000), 0);
+  assert.equal(evmWalletCooldownRemainingMs({ id: uuid(1), lastSync: new Date(NOW).toISOString(), nextAttemptAt: new Date(NOW + 30 * MINUTE).toISOString() }, cd, NOW - 5_000), 0);
+  assert.equal(evmRateLimitRemainingMs(emptyEvmWallets(), cd, NOW + MINUTE), 4 * MINUTE);
+  // Persisted cooldown is the single source of truth; legacy wallet errors only apply when fallbackToWallets is true.
+  const legacy429 = {
+    key: { label: 'A1B2', error: null, lastSync: new Date(NOW).toISOString() },
+    wallets: [{ id: uuid(1), name: 'W1', label: '0001', value: 100, details: [], updatedAt: new Date(NOW).toISOString(), lastSync: new Date(NOW).toISOString(), nextAttemptAt: new Date(NOW + 30 * MINUTE).toISOString(), error: ZERION_ERRORS['rate-limited'] }],
+  };
+  assert.equal(evmRateLimitRemainingMs(legacy429, emptyEvmCooldown(), NOW + MINUTE, false), 0);
+  assert.equal(evmRateLimitRemainingMs(legacy429, emptyEvmCooldown(), NOW + MINUTE, true), 29 * MINUTE);
 
   const wallet = (n: number, patch: Partial<EvmWalletState> = {}): EvmWalletState => ({ id: uuid(n), name: 'W' + n, label: '000' + n, value: 100 * n, details: [{ coin: 'ETH', account: 'Ethereum · 钱包 · 余额', quantity: 1, price: 100 * n, value: 100 * n }], updatedAt: new Date(NOW - n * MINUTE).toISOString(), lastSync: null, nextAttemptAt: null, error: null, ...patch });
   const allocate = () => ({ id: 'row-77', cell: 'E77' });
@@ -483,13 +506,24 @@ test('原表导入保留 EVM 钱包汇总行；HTTP 接口要登录与页面标�
   const w = setup(t, { emptyExample: true });
   const h = createHarness();
   bindAccounts(h.ex);
-  const server = createExecutorServer({ executor: h.ex, accessToken: 'evm-http-token-0001', session: 'evm-http-session-0001', views: { asset: w.store } });
+  const readTokenDir = mkdtempSync(join(tmpdir(), 'tp-evm-readtoken-'));
+  t.after(() => rmSync(readTokenDir, { recursive: true, force: true }));
+  const readTokens = createReadTokens({ dir: readTokenDir, now: () => w.clock.at });
+  const bearerToken = readTokens.generate({ name: 'evm-ro', scopes: ['portfolio'] }).token;
+  const server = createExecutorServer({ executor: h.ex, accessToken: 'evm-http-token-0001', session: 'evm-http-session-0001', readTokens, views: { asset: w.store } });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   const texts: string[] = [];
   try {
     const anonymous = await fetch(base + '/api/asset/evm-wallets/key', { method: 'POST', headers: { 'x-pa-executor': '1', 'content-type': 'application/json' }, body: JSON.stringify({ apiKey: KEY }) });
     assert.ok(anonymous.status === 401 || anonymous.status === 403, String(anonymous.status));
+    const anonymousRefresh = await fetch(base + '/api/asset/evm-wallets/refresh', { method: 'POST', headers: { 'x-pa-executor': '1', 'content-type': 'application/json' }, body: '{}' });
+    assert.equal(anonymousRefresh.status, 401);
+    const readOnlyRefresh = await fetch(base + '/api/asset/evm-wallets/refresh', {
+      method: 'POST', headers: { authorization: `Bearer ${bearerToken}`, 'x-pa-executor': '1', 'content-type': 'application/json' }, body: '{}',
+    });
+    assert.equal(readOnlyRefresh.status, 403);
+    assert.equal((await readOnlyRefresh.json() as { code?: string }).code, 'read_only');
     const cookie = ((await fetch(`${base}/login?token=evm-http-token-0001`, { redirect: 'manual' })).headers.get('set-cookie') ?? '').split(';')[0]!;
     const post = async (path: string, body: unknown, headers: Record<string, string> = { 'x-pa-executor': '1', 'content-type': 'application/json' }) => {
       const response = await fetch(base + path, { method: 'POST', headers: { cookie, ...headers }, body: JSON.stringify(body) });
@@ -504,10 +538,13 @@ test('原表导入保留 EVM 钱包汇总行；HTTP 接口要登录与页面标�
       ['/api/asset/evm-wallets/add', { id: uuid(1), name: 'A', walletAddress: '0x1234' }], ['/api/asset/evm-wallets/add', { id: 'x', name: 'A', walletAddress: address(1) }],
       ['/api/asset/evm-wallets/add', { id: uuid(1), name: 'x'.repeat(41), walletAddress: address(1) }],
       ['/api/asset/evm-wallets/edit', { id: uuid(1), name: '' }], ['/api/asset/evm-wallets/delete', { id: uuid(1), walletAddress: address(1) }],
+      ['/api/asset/evm-wallets/refresh', { id: 'not-a-uuid' }], ['/api/asset/evm-wallets/refresh', { id: null }],
+      ['/api/asset/evm-wallets/refresh', { force: true }], ['/api/asset/evm-wallets/refresh', []],
     ] as const) {
       const answer = await post(path, body);
       assert.deepEqual([answer.status, answer.body.code], [400, 'invalid_input'], path + ' ' + JSON.stringify(body).slice(0, 40));
     }
+    assert.equal((await post('/api/asset/evm-wallets/refresh', {}, { 'content-type': 'application/json' })).status, 403);
     w.control.verify = new ZerionError('unauthorized');
     const refused = await post('/api/asset/evm-wallets/key', { apiKey: KEY });
     assert.deepEqual([refused.status, refused.body.code], [400, 'asset_rejected']);
@@ -518,6 +555,19 @@ test('原表导入保留 EVM 钱包汇总行；HTTP 接口要登录与页面标�
     const added = await post('/api/asset/evm-wallets/add', { id: uuid(1), name: '主钱包', walletAddress: address(1) });
     assert.equal(added.status, 200);
     assert.equal((added.body.evmWallets as { wallets: unknown[] }).wallets.length, 1);
+    // Immediate manual refresh hits 10s anti-spam cooldown (409); advancing clock refreshes immediately.
+    const tooFast = await post('/api/asset/evm-wallets/refresh', { id: uuid(1) });
+    assert.deepEqual([tooFast.status, tooFast.body.code], [409, 'cooldown']);
+    w.clock.at += 11_000;
+    w.control.answers.set(address(1), [valued(250)]);
+    const refreshedOne = await post('/api/asset/evm-wallets/refresh', { id: uuid(1) });
+    assert.equal(refreshedOne.status, 200);
+    assert.equal((refreshedOne.body.rows as Asset[]).find(a => a.mode === 'evm-wallet')?.value, 250);
+    w.clock.at += 11_000;
+    w.control.answers.set(address(1), [valued(300)]);
+    const refreshedAll = await post('/api/asset/evm-wallets/refresh', {});
+    assert.equal(refreshedAll.status, 200);
+    assert.equal((refreshedAll.body.rows as Asset[]).find(a => a.mode === 'evm-wallet')?.value, 300);
     assert.equal((await post('/api/asset/evm-wallets/edit', { id: uuid(1), name: '冷钱包' })).status, 200);
     const duplicate = await post('/api/asset/evm-wallets/add', { id: uuid(2), name: '副本', walletAddress: address(1) });
     assert.deepEqual([duplicate.status, duplicate.body.code], [400, 'asset_rejected']);
@@ -536,7 +586,7 @@ test('原表导入保留 EVM 钱包汇总行；HTTP 接口要登录与页面标�
     if (preview.preview) assert.ok(preview.summary.retained.includes('EVM 钱包 已同步余额（额外保留）'));
     const current = w.peek(db => currentLedger(db, w.clock.at));
     const previous = w.peek(db => JSON.parse(db.prepare("SELECT value FROM settings WHERE key = 'source-ledger'").get<{ value: string }>()!.value));
-    assert.equal(importPlan(parseSource(wb), current, previous, w.clock.at).ledger.assets.find(a => a.mode === 'evm-wallet')?.value, 100);
+    assert.equal(importPlan(parseSource(wb), current, previous, w.clock.at).ledger.assets.find(a => a.mode === 'evm-wallet')?.value, 300);
 
     const deleted = await post('/api/asset/evm-wallets/delete', { id: uuid(1) });
     assert.equal(deleted.status, 200);
@@ -545,4 +595,232 @@ test('原表导入保留 EVM 钱包汇总行；HTTP 接口要登录与页面标�
     const snapshots = w.peek(db => db.prepare('SELECT data FROM snapshots').rows<{ data: string }>().map(r => r.data));
     assertNoSecrets([...texts, w.setting()!, ...snapshots], [address(1)]);
   } finally { await new Promise(resolve => server.close(resolve)); h.dispose(); }
+});
+
+test('手动更新：单地址与全部刷新绕过 30 分钟间隔并重排下次读取，更新当日快照，10 秒内防连点', async t => {
+  const w = setup(t);
+  await rejects(w.store.refreshEvmWallets({}), /请先保存 Zerion API Key/);
+  await w.store.saveEvmKey({ apiKey: KEY });
+  await rejects(w.store.refreshEvmWallets({}), /尚未添加 EVM 地址/);
+  await rejects(w.store.refreshEvmWallets({ id: uuid(9) }), /未找到该 EVM 地址/);
+
+  w.control.fallback.set(address(1), valued(100));
+  w.control.fallback.set(address(2), valued(200));
+  await add(w, 1, '钱包一');
+  await add(w, 2, '钱包二');
+  w.control.reads.length = 0;
+
+  // Within 10 s of adding, single and all refreshes are refused with 409 cooldown and send no Zerion calls.
+  await assert.rejects(w.store.refreshEvmWallets({ id: uuid(1) }), (error: unknown) => error instanceof AssetConflict && error.code === 'cooldown' && /该地址刚刚更新过/.test(error.message));
+  await assert.rejects(w.store.refreshEvmWallets({}), (error: unknown) => error instanceof AssetConflict && error.code === 'cooldown' && /EVM 钱包刚刚更新过/.test(error.message));
+  assert.equal(w.control.reads.length, 0);
+
+  // After 11 s (still well inside the 30-minute auto interval), single refresh updates wallet 1 and today's snapshot.
+  w.clock.at += 11_000;
+  const refreshedAt1 = w.clock.at;
+  w.control.answers.set(address(1), [valued(180)]);
+  const singleView = await w.store.refreshEvmWallets({ id: uuid(1) });
+  assert.deepEqual(w.control.reads.map(r => r.address), [address(1)]);
+  assert.equal(w.row()?.value, 380);
+  assert.equal(singleView.evmWallets?.wallets[0]?.nextAttemptAt, new Date(refreshedAt1 + 30 * MINUTE).toISOString());
+  const snapAfterSingle = w.peek(db => db.prepare("SELECT data FROM snapshots WHERE date = '2026-12-09'").get<{ data: string }>()?.data);
+  assert.ok(snapAfterSingle && JSON.parse(snapAfterSingle).assets.find((a: Asset) => a.mode === 'evm-wallet')?.value === 380);
+
+  // Right after refreshing wallet 1, refreshing all skips wallet 1 (in 10 s cooldown) and refreshes only wallet 2.
+  w.control.reads.length = 0;
+  w.clock.at += 2_000;
+  w.control.answers.set(address(2), [valued(260)]);
+  await w.store.refreshEvmWallets({});
+  assert.deepEqual(w.control.reads.map(r => r.address), [address(2)]);
+  assert.equal(w.row()?.value, 440);
+
+  // After 11 s, refreshing all updates both wallets even though neither reached the 30-minute auto interval.
+  w.control.reads.length = 0;
+  w.clock.at += 11_000;
+  w.control.answers.set(address(1), [valued(500)]);
+  w.control.answers.set(address(2), [valued(600)]);
+  await w.store.refreshEvmWallets({});
+  assert.deepEqual(w.control.reads.map(r => r.address), [address(1), address(2)]);
+  assert.equal(w.row()?.value, 1_100);
+});
+
+test('手动更新失败保护：429 退避期内拒绝并在换 Key 后解除，401 停止本轮并推迟 30 分钟，40 秒预算截断安全', async t => {
+  const w = setup(t, { spacingMs: 25_000, sleepAdvance: true });
+  await w.store.saveEvmKey({ apiKey: KEY });
+  w.control.fallback.set(address(1), valued(100));
+  w.control.fallback.set(address(2), valued(200));
+  await add(w, 1, '钱包一');
+  await add(w, 2, '钱包二');
+
+  // 40-second budget: wallet 1 succeeds, spacingMs (25 s) + wallet 1 read leaves wallet 2 past budget -> partial save.
+  w.clock.at += 20_000;
+  w.control.reads.length = 0;
+  w.control.answers.set(address(1), [async () => { w.clock.at += 20_000; return valued(150); }]);
+  await w.store.refreshEvmWallets({});
+  assert.deepEqual(w.control.reads.map(r => r.address), [address(1)]);
+  assert.equal(w.row()?.value, 350);
+
+  // 429 on wallet 1 stops the round and blocks subsequent manual refresh until backoff expires or key is replaced.
+  w.clock.at += 15_000;
+  w.control.reads.length = 0;
+  w.control.answers.set(address(1), [new ZerionError('rate-limited', 45 * MINUTE)]);
+  await w.store.refreshEvmWallets({ id: uuid(1) });
+  assert.equal(w.state().wallets[0]?.value, 150);
+  assert.match(w.state().wallets[0]?.error ?? '', /429/);
+
+  w.clock.at += 20_000;
+  w.control.reads.length = 0;
+  await assert.rejects(w.store.refreshEvmWallets({ id: uuid(2) }), (error: unknown) => error instanceof AssetConflict && error.code === 'rate_limited' && /限流退避期/.test(error.message));
+  await assert.rejects(w.store.refreshEvmWallets({}), (error: unknown) => error instanceof AssetConflict && error.code === 'rate_limited');
+  assert.equal(w.control.reads.length, 0);
+
+  // Saving a new Zerion key clears the 429 window and 10 s cooldown so manual refresh works right away.
+  await w.store.saveEvmKey({ apiKey: OTHER_KEY });
+  w.control.answers.set(address(1), [valued(170)]);
+  await w.store.refreshEvmWallets({ id: uuid(1) });
+  assert.equal(w.state().wallets[0]?.value, 170);
+  assert.equal(w.state().wallets[0]?.error, null);
+
+  // 401 stops the round, records key error and holds all wallets for 30 minutes.
+  w.clock.at += 15_000;
+  w.control.reads.length = 0;
+  w.control.answers.set(address(2), [new ZerionError('unauthorized')]);
+  const authAt = w.clock.at;
+  await w.store.refreshEvmWallets({});
+  assert.equal(w.control.reads.length, 1);
+  assert.match(w.state().key.error ?? '', /401/);
+  assert.ok(w.state().wallets.every(wallet => Date.parse(wallet.nextAttemptAt!) >= authAt + 30 * MINUTE));
+});
+
+test('手动更新竞争：读取期间 Key 更换、单地址删除或密文替换均拒绝写回', async t => {
+  const w = setup(t);
+  await w.store.saveEvmKey({ apiKey: KEY });
+  w.control.fallback.set(address(1), valued(100));
+  await add(w, 1, '钱包一');
+
+  // Key changed mid-read -> 409 busy, stale read discarded.
+  w.clock.at += 15_000;
+  const gate1 = deferred(), entered1 = deferred();
+  w.control.answers.set(address(1), [async () => { entered1.resolve(); await gate1.promise; return valued(999); }]);
+  const pendingKey = w.store.refreshEvmWallets({ id: uuid(1) });
+  await entered1.promise;
+  await w.other.saveKey(OTHER_KEY);
+  gate1.resolve();
+  await assert.rejects(pendingKey, (error: unknown) => error instanceof AssetConflict && error.code === 'busy' && /Key 已变更/.test(error.message));
+  assert.equal(w.row()?.value, 100);
+
+  // Single wallet deleted mid-read -> rejected, no orphan row written back.
+  w.clock.at += 15_000;
+  const gate2 = deferred(), entered2 = deferred();
+  w.control.answers.set(address(1), [async () => { entered2.resolve(); await gate2.promise; return valued(888); }]);
+  const pendingDelete = w.store.refreshEvmWallets({ id: uuid(1) });
+  await entered2.promise;
+  await w.other.deleteWallet(uuid(1));
+  gate2.resolve();
+  await rejects(pendingDelete, /未找到该 EVM 地址/);
+  assert.equal(w.row(), undefined);
+
+  // Single wallet ciphertext replaced mid-read -> 409 busy, stale value discarded.
+  await add(w, 2, '钱包二');
+  w.clock.at += 15_000;
+  const gate3 = deferred(), entered3 = deferred();
+  w.control.answers.set(address(2), [async () => { entered3.resolve(); await gate3.promise; return valued(777); }]);
+  const pendingReplace = w.store.refreshEvmWallets({ id: uuid(2) });
+  await entered3.promise;
+  w.writable(db => {
+    const sealed = w.vault.seal({ walletAddress: address(3) }, `evm-wallet:${uuid(2)}`);
+    db.prepare('UPDATE connections SET encrypted = ? WHERE exchange = ?').bind(sealed, `evm-wallet:${uuid(2)}`).run();
+  });
+  gate3.resolve();
+  await assert.rejects(pendingReplace, (error: unknown) => error instanceof AssetConflict && error.code === 'busy' && /地址已变更/.test(error.message));
+  assert.equal(w.row()?.value, 100);
+
+  // Re-import while reading -> 409 reimported, stale value discarded.
+  w.clock.at += 15_000;
+  const gate4 = deferred(), entered4 = deferred();
+  w.control.answers.set(address(3), [async () => { entered4.resolve(); await gate4.promise; return valued(666); }]);
+  const pendingReimport = w.store.refreshEvmWallets({ id: uuid(2) });
+  await entered4.promise;
+  w.writable(db => {
+    db.prepare("UPDATE settings SET value = ? WHERE key = 'import-info'").bind(JSON.stringify({ importedAt: new Date(w.clock.at).toISOString(), source: { owner: OWNER } })).run();
+  });
+  gate4.resolve();
+  await assert.rejects(pendingReimport, (error: unknown) => error instanceof AssetConflict && error.code === 'reimported');
+  assert.equal(w.row()?.value, 100);
+});
+
+test('手动更新 429 跨路径与老数据兼容：解除后不被旧钱包错误复活，换 Key 再遇 401 不误报 429', async t => {
+  const w = setup(t);
+  await w.store.saveEvmKey({ apiKey: KEY });
+  w.control.fallback.set(address(1), valued(100));
+  w.control.fallback.set(address(2), valued(200));
+  await add(w, 1, '钱包一');
+  await add(w, 2, '钱包二');
+
+  // Auto-sync hits 429 on wallet 1 -> manual refresh is blocked during the 429 backoff window.
+  w.clock.at += 31 * MINUTE;
+  w.control.answers.set(address(1), [new ZerionError('rate-limited', 45 * MINUTE)]);
+  await w.sync(0);
+  w.clock.at += 20_000;
+  await assert.rejects(w.store.refreshEvmWallets({ id: uuid(2) }), (error: unknown) => error instanceof AssetConflict && error.code === 'rate_limited');
+
+  // Legacy upgrade compatibility: deleting evm-wallets-cooldown still blocks via legacy wallet 429 error.
+  w.writable(db => { db.prepare("DELETE FROM settings WHERE key = 'evm-wallets-cooldown'").run(); });
+  await assert.rejects(w.store.refreshEvmWallets({ id: uuid(2) }), (error: unknown) => error instanceof AssetConflict && error.code === 'rate_limited');
+
+  // Adding a new wallet succeeds -> clears persisted rateLimitedUntil; manual refresh of wallet 2 must NOT be blocked by wallet 1's stale 429 error.
+  w.control.answers.set(address(3), [valued(300)]);
+  await add(w, 3, '钱包三');
+  w.control.answers.set(address(2), [valued(250)]);
+  await w.store.refreshEvmWallets({ id: uuid(2) });
+  assert.equal(w.state().wallets[1]?.value, 250);
+
+  // Wallet 1 still has legacy 429 error; replacing the key and then hitting 401 must NOT resurrect 429 rate_limited.
+  await w.store.saveEvmKey({ apiKey: OTHER_KEY });
+  w.control.answers.set(address(2), [new ZerionError('unauthorized')]);
+  await w.store.refreshEvmWallets({ id: uuid(2) });
+  assert.match(w.state().key.error ?? '', /401/);
+  w.clock.at += 15_000;
+  w.control.answers.set(address(2), [valued(260)]);
+  await w.store.refreshEvmWallets({ id: uuid(2) });
+  assert.equal(w.state().wallets[1]?.value, 260);
+});
+
+test('手动更新异常路径：首地址 40 秒预算超时不篡改旧值，单请求网络超时记错，密文损坏与缺行不泄漏秘密', async t => {
+  const w = setup(t, { budgetMs: 30 });
+  await w.store.saveEvmKey({ apiKey: KEY });
+  w.control.fallback.set(address(1), valued(100));
+  w.control.fallback.set(address(2), valued(200));
+  await add(w, 1, '钱包一');
+  await add(w, 2, '钱包二');
+
+  // First wallet exceeds overall round budget -> throws EVM_TIMEOUT without mutating old value or nextAttemptAt.
+  const prevNext = w.state().wallets[0]!.nextAttemptAt;
+  w.clock.at += 15_000;
+  w.control.answers.set(address(1), [async (_addr, signal) => new Promise((_resolve, reject) => {
+    signal?.addEventListener('abort', () => reject(new ZerionError('network')), { once: true });
+  })]);
+  await rejects(w.store.refreshEvmWallets({ id: uuid(1) }), /Zerion 请求超时/);
+  assert.equal(w.state().wallets[0]?.value, 100);
+  assert.equal(w.state().wallets[0]?.error, null);
+  assert.equal(w.state().wallets[0]?.nextAttemptAt, prevNext);
+
+  // Single-request network error (within overall budget) records wallet error with 5-minute retry.
+  w.clock.at += 15_000;
+  const errAt = w.clock.at;
+  w.control.answers.set(address(1), [new ZerionError('network')]);
+  await w.store.refreshEvmWallets({ id: uuid(1) });
+  assert.match(w.state().wallets[0]?.error ?? '', /请求未完成或超时/);
+  assert.equal(w.state().wallets[0]?.nextAttemptAt, new Date(errAt + 5 * MINUTE).toISOString());
+
+  // Corrupted ciphertext & missing connection row both record fixed unreadable error without leaking secrets.
+  w.writable(db => {
+    db.prepare('UPDATE connections SET encrypted = ? WHERE exchange = ?').bind('corrupted', `evm-wallet:${uuid(1)}`).run();
+    db.prepare('DELETE FROM connections WHERE exchange = ?').bind(`evm-wallet:${uuid(2)}`).run();
+  });
+  w.clock.at += 15_000;
+  await w.store.refreshEvmWallets({});
+  assert.equal(w.state().wallets[0]?.error, '地址无法读取，请删除后重新添加');
+  assert.equal(w.state().wallets[1]?.error, '地址无法读取，请删除后重新添加');
+  assertNoSecrets([w.setting()!], [address(1), address(2)]);
 });

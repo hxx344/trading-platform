@@ -3,14 +3,18 @@
 // address or the key only; the full address and the key live sealed in `connections` ('evm-wallet:<id>' and 'zerion').
 import type { Asset, Balance } from './types.ts';
 import { sumKnownValues } from './asset-values.ts';
-import type { ZerionErrorKind } from './sources/zerion.ts';
+import { ZERION_ERRORS, type ZerionErrorKind } from './sources/zerion.ts';
 
 export const EVM_WALLETS_KEY = 'evm-wallets';
+export const EVM_COOLDOWN_KEY = 'evm-wallets-cooldown';
 export const ZERION_CONNECTION = 'zerion';
 export const evmWalletConnection = (id: string) => 'evm-wallet:' + id;
 export const EVM_WALLET_LIMIT = 10;
 export const EVM_INTERVAL_MINUTES = 30;
 export const EVM_INTERVAL_MS = EVM_INTERVAL_MINUTES * 60_000;
+/** Minimum interval between manual reads of the same EVM wallet, guarding Zerion's daily quota from double clicks. */
+export const EVM_MANUAL_COOLDOWN_MS = 10_000;
+export const EVM_RATE_LIMIT_MAX_MS = 24 * 3_600_000;
 /** Pause between two Zerion requests of one round, and the time one round (or one add) may spend on Zerion. */
 export const EVM_SPACING_MS = 400;
 export const EVM_BUDGET_MS = 40_000;
@@ -24,6 +28,7 @@ export type EvmWalletState = {
 };
 export type EvmKeyState = { label: string | null; error: string | null; lastSync: string | null };
 export type EvmWalletsState = { wallets: EvmWalletState[]; key: EvmKeyState };
+export type EvmCooldownState = { wallets: Record<string, number>; rateLimitedUntil: number | null };
 export type EvmWalletView = Omit<EvmWalletState, 'details'>;
 export type EvmWalletsView = {
   key: { configured: boolean; label: string | null; error: string | null };
@@ -38,6 +43,60 @@ const balance = (item: unknown): item is Balance => record(item) && typeof item.
   [item.quantity, item.value, item.price].every(value => typeof value === 'number' && Number.isFinite(value));
 
 export const emptyEvmWallets = (): EvmWalletsState => ({ wallets: [], key: { label: null, error: null, lastSync: null } });
+export const emptyEvmCooldown = (): EvmCooldownState => ({ wallets: {}, rateLimitedUntil: null });
+
+/** Saved manual-refresh cooldown & 429 window; a damaged setting reads as empty rather than blocking reads. */
+export function readEvmCooldown(raw: string | undefined): EvmCooldownState {
+  if (!raw) return emptyEvmCooldown();
+  let parsed: unknown;
+  try { parsed = JSON.parse(raw); } catch { return emptyEvmCooldown(); }
+  if (!record(parsed)) return emptyEvmCooldown();
+  const wallets: Record<string, number> = {};
+  if (record(parsed.wallets)) {
+    for (const [id, at] of Object.entries(parsed.wallets)) {
+      if (UUID.test(id) && typeof at === 'number' && Number.isFinite(at) && at > 0) wallets[id] = at;
+    }
+  }
+  const rateLimitedUntil = typeof parsed.rateLimitedUntil === 'number' && Number.isFinite(parsed.rateLimitedUntil) && parsed.rateLimitedUntil > 0
+    ? parsed.rateLimitedUntil : null;
+  return { wallets, rateLimitedUntil };
+}
+
+/** Remaining manual-refresh cooldown for one wallet (0 when ready or right after saving a new Zerion key). */
+export function evmWalletCooldownRemainingMs(wallet: Pick<EvmWalletState, 'id' | 'lastSync' | 'nextAttemptAt'>, cooldown: EvmCooldownState, at: number): number {
+  if (wallet.nextAttemptAt === null) return 0;
+  const savedAttempt = cooldown.wallets[wallet.id] ?? 0;
+  const syncedAt = wallet.lastSync ? Date.parse(wallet.lastSync) : NaN;
+  const lastAttempt = Math.max(savedAttempt, Number.isFinite(syncedAt) ? syncedAt : 0);
+  if (lastAttempt <= 0 || at < lastAttempt) return 0;
+  return Math.max(0, EVM_MANUAL_COOLDOWN_MS - (at - lastAttempt));
+}
+
+/**
+ * Remaining 429 backoff (clamped to 24 h). Once `evm-wallets-cooldown` is persisted, its `rateLimitedUntil` is the
+ * single source of truth; `fallbackToWallets` only inspects legacy wallet errors before that setting ever existed.
+ */
+export function evmRateLimitRemainingMs(state: EvmWalletsState, cooldown: EvmCooldownState, at: number, fallbackToWallets = false): number {
+  let until = cooldown.rateLimitedUntil ?? 0;
+  if (fallbackToWallets) {
+    for (const wallet of state.wallets) {
+      if (wallet.error !== ZERION_ERRORS['rate-limited'] || wallet.nextAttemptAt === null) continue;
+      const next = Date.parse(wallet.nextAttemptAt);
+      if (Number.isFinite(next) && next > until) until = next;
+    }
+  }
+  return until > at ? Math.min(EVM_RATE_LIMIT_MAX_MS, until - at) : 0;
+}
+
+export function evmCooldownMessage(single: boolean, remainingMs: number): string {
+  const seconds = Math.max(1, Math.ceil(remainingMs / 1000));
+  return single ? `该地址刚刚更新过，请 ${seconds} 秒后再试` : `EVM 钱包刚刚更新过，请 ${seconds} 秒后再试`;
+}
+
+export function evmRateLimitMessage(remainingMs: number): string {
+  const minutes = Math.max(1, Math.ceil(remainingMs / 60_000));
+  return `Zerion 当前处于限流退避期，请约 ${minutes} 分钟后或更换 API Key 后再试`;
+}
 
 /** The saved state; a damaged setting or entry reads as absent rather than failing the ledger. */
 export function readEvmWallets(raw: string | undefined): EvmWalletsState {
@@ -86,7 +145,7 @@ const clamp = (value: number, min: number, max: number) => Math.min(max, Math.ma
 export function evmRetryMs(failure: { kind: ZerionErrorKind; retryAfterMs: number | null }): number {
   switch (failure.kind) {
     case 'preparing': return clamp(failure.retryAfterMs ?? 60_000, 10_000, 5 * 60_000);
-    case 'rate-limited': return Math.min(24 * 3_600_000, Math.max(failure.retryAfterMs ?? 0, EVM_INTERVAL_MS));
+    case 'rate-limited': return Math.min(EVM_RATE_LIMIT_MAX_MS, Math.max(failure.retryAfterMs ?? 0, EVM_INTERVAL_MS));
     case 'unauthorized':
     case 'rejected': return EVM_INTERVAL_MS;
     default: return 5 * 60_000;

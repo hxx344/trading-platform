@@ -3,7 +3,7 @@
 // writes go to this service (/api/asset/connections*, /api/asset/aster-accounts/*, docs/asset.md A-3) and share the
 // page's one-write-at-a-time writer; Var's 测试访问 diagnostic is left out (docs/asset.md lists it). The EVM 钱包 card
 // (/api/asset/evm-wallets/*) is this service's own and has no workbench counterpart.
-import { Pencil, Plus, Trash2 } from 'lucide-react';
+import { Pencil, Plus, RefreshCw, Trash2 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { newRequestId } from './request-ids.ts';
 import { money, stamp } from './asset-format.ts';
@@ -12,6 +12,7 @@ import { VariationalSessionForm } from './MonitorVariationalSession.tsx';
 import { ASSET_VAR_SESSION_ENDPOINTS } from './monitor-variational.ts';
 import type { AsterAccount, Ledger } from '../../src/asset/types.ts';
 import type { EvmWalletView, EvmWalletsView } from '../../src/asset/evm-wallets.ts';
+import type { AssetLedgerView } from '../../src/asset/views.ts';
 import type { Writer } from './AssetPage.tsx';
 
 export const CONNECTIONS_DELETE_PATH = '/api/asset/connections/delete';
@@ -23,6 +24,8 @@ export const EVM_KEY_DELETE_PATH = '/api/asset/evm-wallets/key/delete';
 export const EVM_ADD_PATH = '/api/asset/evm-wallets/add';
 export const EVM_EDIT_PATH = '/api/asset/evm-wallets/edit';
 export const EVM_DELETE_PATH = '/api/asset/evm-wallets/delete';
+export const EVM_REFRESH_PATH = '/api/asset/evm-wallets/refresh';
+const EVM_MANUAL_COOLDOWN_MS = 10_000;
 const ASTER_LIMIT = 10;
 
 /** The exchanges with one connection each; Aster has its accounts panel instead. */
@@ -217,19 +220,59 @@ type EvmPanel = { kind: 'key' } | { kind: 'add'; id: string } | { kind: 'edit'; 
 /** EVM 钱包（docs/asset.md《EVM 钱包地址资产扫描》）: one Zerion key, then up to ten named addresses summed into one row. */
 function EvmWallets({ view, now, writer }: { view: EvmWalletsView; now: number; writer: Writer }) {
   const [panel, setPanel] = useState<EvmPanel | null>(null);
-  const open = (next: EvmPanel) => { writer.clear(); setPanel(next); };
+  const [refreshing, setRefreshing] = useState<'all' | string | null>(null);
+  const [refreshTarget, setRefreshTarget] = useState<'all' | string | null>(null);
+  const mounted = useRef(true);
+  useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
+  const open = (next: EvmPanel) => { writer.clear(); setRefreshTarget(null); setPanel(next); };
   const close = () => setPanel(null);
   const { key, wallets, limit, intervalMinutes } = view;
+  const refresh = (id?: string) => {
+    if (writer.busy) return;
+    const target = id ?? 'all';
+    const startedAt = Date.now();
+    const beforeSync = new Map(wallets.map(wallet => [wallet.id, wallet.lastSync]));
+    const expectedIds = new Set(wallets.filter(wallet => {
+      if (wallet.nextAttemptAt === null || !wallet.lastSync) return true;
+      const synced = Date.parse(wallet.lastSync);
+      return !Number.isFinite(synced) || startedAt - synced >= EVM_MANUAL_COOLDOWN_MS;
+    }).map(wallet => wallet.id));
+    writer.clear();
+    setRefreshTarget(target);
+    setRefreshing(target);
+    void writer.run<AssetLedgerView>(
+      EVM_REFRESH_PATH,
+      id ? { id } : {},
+      () => {},
+      {
+        saved: result => {
+          const evm = result.evmWallets;
+          if (!evm || evm.key.error) return null;
+          if (id) {
+            const targetWallet = evm.wallets.find(wallet => wallet.id === id);
+            return targetWallet && !targetWallet.error ? '已完成地址更新' : null;
+          }
+          if (evm.wallets.some(wallet => wallet.error)) return null;
+          const partial = evm.wallets.some(wallet => expectedIds.has(wallet.id) && wallet.lastSync === beforeSync.get(wallet.id));
+          return partial ? '已更新部分地址，其余地址将在下一轮继续' : '已完成 EVM 钱包更新';
+        },
+      },
+    ).finally(() => { if (mounted.current) setRefreshing(current => current === target ? null : current); });
+  };
+  const refreshError = writer.errorOf(EVM_REFRESH_PATH);
+  const showHeaderRefreshError = Boolean(refreshError && (refreshTarget === null || refreshTarget === 'all' || !wallets.some(wallet => wallet.id === refreshTarget)));
   const keyText = key.configured ? '已保存 · 尾号 ' + (key.label ?? '—') : key.label ? '已删除（原尾号 ' + key.label + '）· 地址保留旧值，不再读取' : '未保存';
   return <section className="panel connection-card aster-accounts-panel evm-wallets-panel">
     <div className="aster-heading"><div className="connection-card-title"><div className="exchange-mark evm-wallet" aria-hidden="true">E</div><h2>EVM 钱包</h2><span className={'status ' + (key.configured && !key.error ? 'live' : 'amber')}>{wallets.length} 个地址</span></div>
       <div className="form-actions">
+        <button type="button" className="button" disabled={writer.busy || !key.configured || wallets.length === 0} onClick={() => refresh()}><RefreshCw size={15} className={refreshing === 'all' ? 'loading-spin' : undefined} aria-hidden="true" />{refreshing === 'all' ? '更新中…' : '立即更新'}</button>
         <button type="button" className="button" disabled={writer.busy} aria-expanded={panel?.kind === 'key'} onClick={() => open({ kind: 'key' })}>{key.configured ? '更换 Zerion Key' : '保存 Zerion Key'}</button>
         <button type="button" className="button primary" disabled={writer.busy || !key.configured || wallets.length >= limit} aria-expanded={panel?.kind === 'add'} onClick={() => open({ kind: 'add', id: newRequestId() })}><Plus size={16} aria-hidden="true" />添加地址</button>
       </div></div>
-    <p className="help">数据来自 Zerion：读取 Ethereum、Base、Arbitrum 与 BNB Chain 上的钱包代币和 DeFi 协议仓位，借款按负数计入，全部地址汇总为资产明细里的一行。每个地址约 {intervalMinutes} 分钟读取一次，最多 {limit} 个地址；地址会发送给 api.zerion.io，只读，不需要私钥。</p>
+    <p className="help">数据来自 Zerion：读取 Ethereum、Base、Arbitrum 与 BNB Chain 上的钱包代币和 DeFi 协议仓位，借款按负数计入，全部地址汇总为资产明细里的一行。每个地址约 {intervalMinutes} 分钟读取一次，可手动立即更新，最多 {limit} 个地址；地址会发送给 api.zerion.io，只读，不需要私钥。</p>
     <p className="help sync-time">Zerion API Key：{keyText}</p>
     {key.error ? <p className="error-text" role="status">{key.error}</p> : null}
+    {showHeaderRefreshError ? <p className="error-text" role="alert">{refreshError}</p> : null}
     {panel?.kind === 'key' ? <EvmKeyForm configured={key.configured} writer={writer} onClose={close} /> : null}
     {panel?.kind === 'add' ? <EvmWalletForm key={panel.id} id={panel.id} writer={writer} onClose={close} /> : null}
     {panel?.kind === 'edit' ? <EvmWalletForm key={panel.wallet.id} id={panel.wallet.id} wallet={panel.wallet} writer={writer} onClose={close} /> : null}
@@ -248,7 +291,8 @@ function EvmWallets({ view, now, writer }: { view: EvmWalletsView; now: number; 
         <strong className="aster-account-value">{unknown ? '—' : '$ ' + money(wallet.value!)} <small>USD</small></strong>
         <p className="help">地址尾号 {wallet.label || '—'}<br />最近成功读取：{stamp(wallet.lastSync)}<br />下次读取：{!key.configured ? '保存 Key 后' : Number.isFinite(next) && next > now ? stamp(wallet.nextAttemptAt) : '下一轮同步'}</p>
         {wallet.error ? <p className="error-text" role="status">{wallet.error}</p> : null}
-        <div className="form-actions"><button type="button" className="button" disabled={writer.busy} onClick={() => open({ kind: 'edit', wallet })}><Pencil size={14} aria-hidden="true" />改名</button><button type="button" className="button" disabled={writer.busy} onClick={() => open({ kind: 'remove', wallet })}><Trash2 size={14} aria-hidden="true" />删除地址</button></div>
+        {refreshError && refreshTarget === wallet.id ? <p className="error-text" role="alert">{refreshError}</p> : null}
+        <div className="form-actions"><button type="button" className="button" disabled={writer.busy || !key.configured} onClick={() => refresh(wallet.id)}><RefreshCw size={14} className={refreshing === wallet.id ? 'loading-spin' : undefined} aria-hidden="true" />{refreshing === wallet.id ? '更新中…' : '更新'}</button><button type="button" className="button" disabled={writer.busy} onClick={() => open({ kind: 'edit', wallet })}><Pencil size={14} aria-hidden="true" />改名</button><button type="button" className="button" disabled={writer.busy} onClick={() => open({ kind: 'remove', wallet })}><Trash2 size={14} aria-hidden="true" />删除地址</button></div>
       </article>;
     })}</div>}
   </section>;

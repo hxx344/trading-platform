@@ -23,7 +23,7 @@ import { CASH_FLOW_KEY, parseCashFlow, readCashFlowAudit, type CashFlowRecord } 
 import { acquireSyncLock, AssetConflict, LOCK_BUSY, NOT_IMPORTED, type SyncLease } from './sync-lock.ts';
 import {
   parseAsterAccount, parseAsterAccountDelete, parseConnection, parseDisconnect, parseEdit, parseEvmKey, parseEvmKeyDelete,
-  parseEvmWalletAdd, parseEvmWalletEdit, parseEvmWalletId, parseFx, parseWithdrawal, parseWithdrawalId,
+  parseEvmWalletAdd, parseEvmWalletEdit, parseEvmWalletId, parseEvmWalletRefresh, parseFx, parseWithdrawal, parseWithdrawalId,
 } from './validation.ts';
 import { CREDENTIAL_KEY_FILE, dataDirVault } from './credentials.ts';
 import { readLedger } from './ledger-read.ts';
@@ -131,6 +131,7 @@ export interface AssetStore extends OkxDirectorySource, GateDepositSource, Binan
   addEvmWallet(body: unknown): Promise<AssetLedgerView>;
   editEvmWallet(body: unknown): Promise<AssetLedgerView>;
   deleteEvmWallet(body: unknown): Promise<AssetLedgerView>;
+  refreshEvmWallets(body: unknown): Promise<AssetLedgerView>;
   /**
    * The positions and fills of the saved connections (A-5), read-only and cached (the workbench's hub positions and
    * fills). Before the import every account is unconfigured. A failure throws (the HTTP layer answers 503).
@@ -460,6 +461,11 @@ export function createAssetStore(file: string, { now = Date.now, fetch: fetcher 
     async deleteEvmWallet(body) {
       const id = parseEvmWalletId(body);
       await locked((database, lease) => sync.deleteEvmWallet(context(database, lease), id));
+      return ledger();
+    },
+    async refreshEvmWallets(body) {
+      const { id } = parseEvmWalletRefresh(body);
+      await locked((database, lease) => sync.refreshEvmWallets(context(database, lease), id));
       return ledger();
     },
     async saveWithdrawal(body, editing) {

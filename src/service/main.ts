@@ -79,7 +79,7 @@ import { readLocalBinanceL205 } from '../aster-wick/scanner.ts';
 import { openAsterWick, type AsterWickManager, type AsterWickOptions } from './aster-wick.ts';
 import { asterWickSummary } from './aster-wick-config.ts';
 import { exdivArbModule } from '../exdiv-arb/module.ts';
-import { openExDivArb, type ExDivArbManager } from './exdiv-arb.ts';
+import { openExDivArb, type ExDivArbManager, type ExDivArbServiceOptions } from './exdiv-arb.ts';
 import { oilModule } from '../oil/module.ts';
 import { hynixModule } from '../hynix/module.ts';
 import { goldoilModule } from '../goldoil/module.ts';
@@ -325,6 +325,8 @@ export interface StartOptions {
   apyx?: ApyxServiceOptions;
   /** Cap Pendle YT-stcUSD 独立监控（docs/cap-yt.md）；不给就不连。命令行入口默认开启。 */
   capYt?: CapYtServiceOptions;
+  /** 除息套利（路径 A/B/C，docs/exdiv-arb.md）；不给就不连。命令行入口默认开启。 */
+  exdivArb?: Partial<Omit<ExDivArbServiceOptions, 'dataDir'>>;
   /** DEX 价差服务的套接字（docs/dexspread.md 第 11 节）；不给就不开。命令行入口在 config.json 没写 `"varLighter": false` 且给了 --dex-socket 时给出。 */
   dexSocketPath?: string;
   /** 测试替换 Variational 会话与执行传输。 */
@@ -363,7 +365,7 @@ export async function startService(options: StartOptions): Promise<ReturnType<ty
   catch (error) { closeLogs(); throw error; }
 }
 
-async function startWired({ config, configPath, secrets, dir, fetchImpl, connect, notifyFetch, port = config.port, socketPath, executionBuild, configBuild, marketClient, marketSocketPath, leaseWaitMs, importDir, modules, password, app, oilFetch, monitorFetch, variationalFetch, hyperliquidFetch, bitgetFetch, optionsFetch, optionsPreflightMs, optionsRetryMs, optionsAiRunner, dailyReportAiRunner, optionsIv: optionsIvOptions, watchOptions, updateFetch, news: newsOptions, varScreener: varScreenerOptions, apyx: apyxOptions, capYt: capYtOptions, dexSocketPath, mevOptions, asterWickOptions }: StartOptions & { marketClient?: MarketClient }, logs: ServiceLog | null, closeLogs: () => void): Promise<ReturnType<typeof runExecutor>> {
+async function startWired({ config, configPath, secrets, dir, fetchImpl, connect, notifyFetch, port = config.port, socketPath, executionBuild, configBuild, marketClient, marketSocketPath, leaseWaitMs, importDir, modules, password, app, oilFetch, monitorFetch, variationalFetch, hyperliquidFetch, bitgetFetch, optionsFetch, optionsPreflightMs, optionsRetryMs, optionsAiRunner, dailyReportAiRunner, optionsIv: optionsIvOptions, watchOptions, updateFetch, news: newsOptions, varScreener: varScreenerOptions, apyx: apyxOptions, capYt: capYtOptions, exdivArb: exdivArbOptions, dexSocketPath, mevOptions, asterWickOptions }: StartOptions & { marketClient?: MarketClient }, logs: ServiceLog | null, closeLogs: () => void): Promise<ReturnType<typeof runExecutor>> {
   const aiGate = createAiExecutionGate();
   const gatedOptionsAiRunner = withAiExecutionGate(
     optionsAiRunner ?? createAgyCliRunner({ workDir: join(dir, 'options-ai-work') }),
@@ -890,11 +892,12 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
     log: line => process.stderr.write(`${line}\n`),
     notify: (category, text) => notifier.notify(text, category),
   });
-  // 除息套利（路径 A/B/C，docs/exdiv-arb.md）：常驻模块，默认复用 oil Binance 并遵守双向 L205 隔离。
-  exdivArb = openExDivArb({
+  // 除息套利（路径 A/B/C，docs/exdiv-arb.md）：命令行入口默认开启，默认复用 oil Binance 并遵守双向 L205 隔离。
+  const exdivFetch = exdivArbOptions?.fetchImpl ?? fetchImpl;
+  exdivArb = exdivArbOptions ? openExDivArb({
     dataDir: dir,
     ...(oilBinanceBinding && oilBinanceCredentials ? { oilBinanceBinding, oilBinanceCredentials } : {}),
-    ...(oilFetch ?? fetchImpl ? { fetchImpl: oilFetch ?? fetchImpl } : {}),
+    ...(exdivFetch ? { fetchImpl: exdivFetch } : {}),
     otherWallets: () => {
       const hlCreds = hyperliquidAccount.credentials();
       const hlSigner = hlCreds ? [addressOf(hlCreds.privateKey).toLowerCase()] : [];
@@ -936,7 +939,8 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
     },
     log: line => process.stderr.write(`${line}\n`),
     notify: (category, text) => notifier.notify(text, category),
-  });
+    ...exdivArbOptions,
+  }) : undefined;
   const nativeDetails = createNativeSpreadDetails({
     ...(oilFetch ?? monitorFetch ? { fetchImpl: oilFetch ?? monitorFetch } : {}),
     variationalFetch: varFetch,
@@ -1039,6 +1043,7 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
     const varScreenerLifecycle = when(config.varScreener !== false && varScreenerOptions);
     const apyxLifecycle = when(apyx);
     const capYtLifecycle = when(capYt);
+    const exdivArbLifecycle = when(exdivArb);
     const moduleManifest = {
       oil: declareExecutorModule('executor',
         { http: 'oil', configKey: 'oil', switchKey: 'oil', shell: 'oil', run: when(config.oil), busy: when(config.oil) },
@@ -1135,7 +1140,7 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
         http: 'asterWick', configKey: 'asterWick', shell: 'asterWick', run: 'required', beginStop: 'required',
       }, asterWickModule(asterWick)),
       exdivArb: declareExecutorModule('executor', {
-        http: 'exdivArb', shell: 'exdivArb', run: 'required', beginStop: 'required',
+        http: 'exdivArb', shell: 'exdivArb', run: exdivArbLifecycle, beginStop: exdivArbLifecycle,
       }, exdivArbModule(exdivArb)),
       dailyReport: declareExecutorModule('executor', {
         http: 'dailyReport', run: 'required', beginStop: 'required',
@@ -1155,7 +1160,7 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
     moduleHttp: boundModules.http,
     onStatusSource: read => { runtimeStatusReader = read; },
     tradeRequests: {
-      ...independentTradeRequestReaders({ asterWick: asterWick.views, apyx: apyx?.views.exec, apyxFlashLoop: apyx?.views.flashLoop, options: options?.views, mev: mev.views, exdivArb: exdivArb.engine }),
+      ...independentTradeRequestReaders({ asterWick: asterWick.views, apyx: apyx?.views.exec, apyxFlashLoop: apyx?.views.flashLoop, options: options?.views, mev: mev.views, exdivArb: exdivArb?.engine }),
       dex: dexTradeRequestReader(dex?.forward),
       'oil-rules': oilRules?.tradeRequests,
     },
@@ -1308,7 +1313,7 @@ async function main(): Promise<void> {
   const dexSocketPath = values['dex-socket'];
   if (dexSocketPath !== undefined && !isAbsolute(dexSocketPath)) throw new Error('--dex-socket 必须是绝对路径');
   // The modules switched off stay in the file (and were checked above with their keys); the service starts without them.
-  await startService({ config: activeConfig(config), configPath: values.config, modules: moduleStates(config as unknown as Json), secrets, dir, socketPath: values.socket, marketSocketPath, configBuild, app, ...(importDir ? { importDir } : {}), ...(password ? { password } : {}), news: {}, varScreener: {}, optionsIv: {}, apyx: {}, capYt: {}, ...(config.varLighter === false || dexSocketPath === undefined ? {} : { dexSocketPath }) });
+  await startService({ config: activeConfig(config), configPath: values.config, modules: moduleStates(config as unknown as Json), secrets, dir, socketPath: values.socket, marketSocketPath, configBuild, app, ...(importDir ? { importDir } : {}), ...(password ? { password } : {}), news: {}, varScreener: {}, optionsIv: {}, apyx: {}, capYt: {}, exdivArb: {}, ...(config.varLighter === false || dexSocketPath === undefined ? {} : { dexSocketPath }) });
 }
 
 if (import.meta.main) main().catch(error => { process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`); process.exitCode = 1; });

@@ -24,14 +24,13 @@ import { spawnSync } from 'node:child_process';
 import { closeSync, fchownSync, fsyncSync, linkSync, lstatSync, openSync, renameSync, rmSync, statSync, writeSync } from 'node:fs';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { parseArgs, parseEnv } from 'node:util';
-import type { AsterCredentials } from '../aster/client.ts';
 import { ACCOUNT_MODES, CEX_VENUES, VENUE_NAMES, type CexVenue, type Venue } from '../contracts.ts';
 import { parsePrivateJson } from '../live/setup.ts';
 import { readBounded } from './handoff-file.ts';
 import { decryptCredential, readerIdentity } from './import-shared.ts';
 export { decryptCredential, readerIdentity };
 import { validCredentials, validPassphrase, type LiveCredentials } from '../live/values.ts';
-import { assertDistinctSigners, parseServiceConfig, parseServiceSecrets } from './config.ts';
+import { parseServiceConfig, parseServiceSecrets } from './config.ts';
 import { parseOilSecrets } from './oil-config.ts';
 import { planOptions, readWorkbenchOptions, resolveOptionsAccount, type OptionsItem, type OptionsSource } from './import-options.ts';
 import { ASSET_OWNER } from './import-handoff.ts';
@@ -119,13 +118,12 @@ export function planImport(existing: { config: Json; secrets: Json } | null, opt
 
   // The existing keys are checked once (every signer derived, about 20 ms a key). The oil venues' keys are allowed in the
   // key file only when config.json names oil accounts (an invalid oil block is the existing-config check's to report below).
-  let known: Map<string, AsterCredentials>;
   let oilVenues: Venue[] = [], hasOptions = false;
   try { const parsed = parseServiceConfig(config); oilVenues = parsed.oil?.accounts.map(account => account.venue) ?? []; hasOptions = parsed.options !== undefined; } catch { oilVenues = []; }
-  try { known = new Map(parseServiceSecrets(secrets, [], oilVenues, hasOptions).accounts); }
+  try { parseServiceSecrets(secrets, [], oilVenues, hasOptions); }
   catch (error) { throw new Error(`现有密钥文件未通过检查，先修好再导入：${error instanceof Error ? error.message : String(error)}`); }
-  /** Throws when this service would not start on these files: its config checks, with the signers already in hand. */
-  const fits = (candidate: Json): void => { assertDistinctSigners(parseServiceConfig(candidate), { accounts: known }); };
+  /** Throws when this service would not start on these files: its config checks, with the secrets already in hand. */
+  const fits = (candidate: Json): void => { parseServiceConfig(candidate); };
   // A config the service rejects now is not extended.
   if (existing) {
     try { fits(config); } catch (error) { throw new Error(`现有配置未通过检查，先修好再导入：${error instanceof Error ? error.message : String(error)}`); }

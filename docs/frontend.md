@@ -50,6 +50,7 @@
 | 交易中心 | 金油 | `#/goldoil` | 同原油，三者共用执行账户 | 《金油页（G1，v0.74.0）》，页面内容见 [goldoil.md](goldoil.md) 第 3 节 |
 | 交易中心 | 除息套利 | `#/exdiv-arb`，子页 `#/exdiv-arb/desk`、`#/exdiv-arb/positions`、`#/exdiv-arb/settings` | 总是显示（常驻只读监控，实盘需显式切换并录入/复用账户） | 《除息套利页（`#/exdiv-arb`，R3，回滚版本 v0.255.0）》，内容见 [exdiv-arb.md](exdiv-arb.md) |
 | 交易中心 | DEX 价差（原 Var/Lighter 价差） | `#/varlighter`，子页 `#/varlighter/ready`（实盘）、`#/varlighter/settings`（设置）、`#/varlighter/arb`（自适应套利）、`#/varlighter/maker`（预测挂单）、`#/varlighter/order-bench`（下单测速）、`#/varlighter/accounts`（资产，v0.249.0）；v0.237.0 起其余旧子页地址回到总览 | 服务开启了该模块（默认开启，`"varLighter": false` 关闭） | 《DEX 价差页》（以最上面三条「v0.249.0 资产」「v0.238.0 恢复」「v0.237.0 精简」为准，下面各条是历史做法），内容见 [varlighter.md](varlighter.md) 第 10 节、[dexspread.md](dexspread.md) 第 10–49 节 |
+| 交易中心 | CEX 接针（`v0.259.0` 替换原 Aster 接针） | `#/cex-wick`，子页 `#/cex-wick/universe`（选币与挂单网）、`#/cex-wick/settings`（参数与风控）、`#/cex-wick/history`（历史与录制）；原 `#/aster-wick` 回落运行状态 | 总是显示（未配置账户时展示多所向导） | 《CEX 接针页（`#/cex-wick`，v0.259.0，R3，回滚版本 v0.258.2）》 |
 | 策略与风险 | 资金费组合 | `#/fundingbook`，子页 `#/fundingbook/plan`、`#/fundingbook/paper`、`#/fundingbook/settings` | 总是显示（默认未启用，在本页设置里打开） | 《资金费组合页》，内容见 [fundingbook.md](fundingbook.md) |
 | 期权 | 期权 | `#/options`，子页 `#/options/positions`、`#/options/orders`、`#/options/performance`、`#/options/rfq`、`#/options/ai`、`#/options/iv` | 已配置期权（后台重试期间也显示）或启用 Deribit IV 监控 | 《期权页》 |
 | 链上 | MEV 套利 | `#/mev`，子页 `#/mev/opportunities`、`#/mev/transactions`、`#/mev/pools`、`#/mev/settings`、`#/mev/deploy` | 总是显示（v0.86.0 起；还没启用时是启用向导） | 《MEV 套利页》《MEV 套利页：以太坊主网 V2》，做法见 [mev.md](mev.md) |
@@ -1041,7 +1042,7 @@ DEX 价差详情在采集缺口处断开价差、基线和入场带。图形限�
 ## 飞书告警页（v0.154.0，R2，回滚版本 v0.153.0）
 
 - 范围：系统工作区新页面「飞书告警」（`#/feishu-alerts`，日志与设置之间，总是显示），集中放此前没有任何页面设置的飞书告警的开关。工作台没有对应页面，版式由本项目已有部件拼成：设置页的面板（`section.panel`）、运行状态页的数据表（`table.data`）与状态徽标，新增样式只有 `table.data.feishu-alert-table` 的几条规则（名称列换行、说明文字、开关、窄屏列）。做法、类别表与关闭后的行为见 [feishu-alerts.md](feishu-alerts.md)。
-- 页面：顶部一行说明，有类别关闭时提示「当前关闭了 N 类通知」；每个分组一个面板，标题旁写已开启的类数（只列服务已接入模块的分组，系统与服务、Aster 接针、MEV 总显示；v0.244.0 之前是系统与服务、ASTER 配对、MEV），表格三列：告警与包含的消息（名称，资金与安全类带标记，下面一行说明）、最近修改（宽度不超过 720px 时不显示）、飞书通知（`role="switch"` 的复选框）。点开关立即保存一项（`POST /api/feishu-alerts`，`{category, enabled}`），返回的整页视图直接替换当前内容；关闭带「资金与安全」徽标的类别前弹确认框。未配置告警机器人、设置库打不开时在顶部写明原因，后者禁用全部开关。
+- 页面：顶部一行说明，有类别关闭时提示「当前关闭了 N 类通知」；每个分组一个面板，标题旁写已开启的类数（只列服务已接入模块的分组，系统与服务、CEX 接针（原 Aster 接针于 v0.259.0 替换）、MEV 总显示；v0.244.0 之前是系统与服务、ASTER 配对、MEV），表格三列：告警与包含的消息（名称，资金与安全类带标记，下面一行说明）、最近修改（宽度不超过 720px 时不显示）、飞书通知（`role="switch"` 的复选框）。点开关立即保存一项（`POST /api/feishu-alerts`，`{category, enabled}`），返回的整页视图直接替换当前内容；关闭带「资金与安全」徽标的类别前弹确认框。未配置告警机器人、设置库打不开时在顶部写明原因，后者禁用全部开关。
 - 纯逻辑在 `web/src/feishu-alerts-form.ts`（分组小计、已关闭数、确认文案、请求体），单测在 `test/feishu-alerts.test.ts`；页面组件 `web/src/FeishuAlertsPage.tsx`；路由登记在 `route-parse.ts`、`workspace-nav.ts`、`App.tsx`。
 - 本地预览：`pnpm build:web; node scripts/dev-monitor.ts`，登录后打开 `#/feishu-alerts`（预览里列出全部分组，改动只打印到终端）。
 ## 设置页：模块开关（v0.155.0，R3，回滚版本 v0.152.1）
@@ -1137,7 +1138,9 @@ DEX 价差详情在采集缺口处断开价差、基线和入场带。图形限�
   - 切换窗口或标的期间通过独立 `cachedView` 保留上一份完整视图并标「切换中…」，不卸载闪跳且新窗口报错时不伪装旧窗口曲线（L089）；旧版服务 404 时立即停止轮询并走 `buildLegacyScalpProfitView` 基于内存最近 50 笔成交降级绘制。全部样式仅使用 `tokens.css` 变量写在 `varlighter.css` 末尾，零内联 `style=`。
 - **浏览器验收**：在本地预览服务 `node scripts/dev-varlighter.ts --port 4758`（跨 18 天 18 笔双标的、0%/80%/130% 返佣、阶段回撤与同毫秒合并种子）上完成 `1280×900` 与 `390×844` 双视口实测：默认 `7 天` 展示 14 笔 `+$6.70` / 回撤 `$2.07` / 胜率 `71.4%`（盈亏比 `3.24`）/ 去 Top5 `+$0.45`，双图悬停同步呈现十字线与单点明细；切换 `1 天 / 14 天 / 30 天 / 全部` 全部 HTTP 200，`14 天 / 30 天 / 全部` 呈现「全量逐笔记录始于 …（更早仅含升级前保留样本）」；切换 `SNDK` / `NVDA` 单标的与勾选「叠加毛盈亏」（主图路径 3 → 4 条、图例新增「毛盈亏」）正常；两视口 `scrollWidth <= clientWidth`（`1280px` 宽 `1269.6px`、`390px` 宽 `380px`，KPI 2×2 网格与工具栏 3 行排布清晰）、非 `.svg-plot-tooltip` 内联 `[style]` 数为 `0`、全程 `0` console/pageerror/CSP 报错。详情见 [dexspread.md](dexspread.md) 第 61 节与 [2026-12-05-dexspread-scalp-profit-curve.md](reviews/2026-12-05-dexspread-scalp-profit-curve.md)。
 
-## Aster 接针页（`#/aster-wick`，v0.180.0 / v0.186.0 页面启用，R3，回滚版本 v0.185.1）
+## Aster 接针页（`#/aster-wick`，v0.180.0 / v0.186.0 页面启用，R3，已于 v0.259.0 下线归档）
+
+> `v0.259.0` 起已由下方《CEX 接针页》全面替换，原文档归档至 [docs/archive/aster-wick.md](archive/aster-wick.md)，旧 `#/aster-wick*` 路由回落至默认运行状态页；以下为历史记录。
 
 - **对照与定位**：工作台无同功能页面；沿用本仓库既有 `.vl-page`、`.vl-tabs`、`.vl-sources`、`.panel`、`StateViews.tsx`、`use-live-resource.ts`、`DomainTradeRecovery.tsx`、`EquityChart`（`SvgPlot`）与设计令牌，专属样式写在 `web/src/styles.css` 末尾（`.aw-*`），零内联 `style=` 与 `<script>`。归属左侧「交易中心」工作区，总是显示；未配置账户时展示账户配置向导（`web/src/AsterWickSetup.tsx`），不显示 4 个引擎页签，配置后即时热激活。
 - **页面凭据管理与纯函数表单**：向导支持录入专用 Aster 账户（账户地址、API 私钥、可选 signer 核对；账户地址可以是独立钱包，也可以是主钱包名下新开的子账号的地址，v0.186.2 起栏名由「主钱包地址」改为「账户地址」并在提示里写明）及选择「复用现有执行账户（`oil`）」或「独立 Binance 账户」，非 HTTPS 且非本机/Tailscale 访问时显示明文提醒，提交成功后立即清空前端密钥状态；就绪后在「参数与风控」底部展示「账户与凭据管理」卡片（支持空闲态热更换与移除，运行中禁用并给出原因，`config.json` 托管时只读）。地址栏支持 `#/aster-wick`（运行总览）、`#/aster-wick/universe`（选币与挂单网）、`#/aster-wick/settings`（参数与风控）与 `#/aster-wick/history`（流水与收益）；表单校验与确认文案全部抽离在无 DOM 的 `web/src/aster-wick-form.ts`，由 `test/aster-wick.test.ts` 与 `test/aster-wick-setup.test.ts` 覆盖。业务写操作经 `/api/trade-requests/v1/write/aster-wick/*` 发送并带 `requestId` 幂等回执；凭据录入与移除走 `POST /api/aster-wick/setup` / `setup/reset`（不落 `wick_commands`）。
@@ -1363,3 +1366,11 @@ DEX 价差详情在采集缺口处断开价差、基线和入场带。图形限�
 - **本地预览**：`pnpm build:web; node scripts/dev-exdiv-arb.ts [--port 4742]`（零外网离线替身，预置路径 A/B/C 实时行情与 Shadow 模拟盘）。
 - **浏览器验收**（2026-12-10，离线替身 `scripts/dev-exdiv-arb.ts`）：`1280×800` 与 `390×844` 双视口覆盖 4 个页签（路径筛选、自定义事件新增入榜、Shadow 20 秒双腿开仓预览与建仓、自动规则保存、持仓平仓预览与平仓结清、账户来源与风控设置保存修订号递增），核验 0 控制台/CSP/`pageerror` 报错、0 内联 `[style]`、无横向溢出且首轮发现的 `a.button.primary` 文字对比度问题已修复复核通过。
 - **回滚**：`sudo bash install.sh --version v0.256.0`（不修改 `config.json`、`secrets.json` 与 `executor-live.sqlite`；独立库 `exdiv-arb.sqlite` 与 600 凭据文件留存磁盘且旧版不读）。
+
+## CEX 接针页（`#/cex-wick`，v0.259.0，R3，回滚版本 v0.258.2）
+
+- **对照与定位**：工作台无同功能页面；替代原 `#/aster-wick` 页面，沿用 `.vl-page`、`.vl-tabs`、`.panel`、`StateViews.tsx`、`use-live-resource.ts`、`DomainTradeRecovery.tsx`、`EquityChart`（`SvgPlot`）与设计令牌，专属样式位于 `web/src/styles.css` 中的 `.cw-*` 小节（1080px 与 640px 响应式断点，宽表 `.table-wrap` 内部横向滚动），零内联 `style=` 与 `<script>`。归属左侧栏「交易中心」工作区，总是显示；未配置账户时渲染多所接入向导（`web/src/CexWickSetup.tsx`），激活后即时切换 4 页签控制台。
+- **多所向导与页面结构（`web/src/CexWickPage.tsx` / `web/src/CexWickSetup.tsx` / `web/src/cex-wick-form.ts`）**：
+  - 向导支持同时或单独启用 **Gate**（独立 APIv4 密钥）与 **Bitget**（可选复用平台 `bitget-account.json` 或独立 V2 密钥）作为接针腿，以及复用 `oil` 或独立子账户的 **Binance** 作为共享对冲腿，替换与移除由非隐私 SHA-256 摘要 `confirmToken` 守卫；
+  - 4 个子页签：`#/cex-wick`（总览：独立 Gate / Bitget 场馆健康卡片与一键启停开关、实盘/模拟净盈亏 KPI、`75ms` 延时校准提示、`legacyAsterNotice` 旧库非阻塞提醒、待核对仓位与在途持仓/远档挂单网）、`#/cex-wick/universe`（双所选币池按场馆筛选、L205 隔离清单、自适应杠杆降档与预算状态）、`#/cex-wick/settings`（分场馆 Gate / Bitget 阈值与三档梯度、VIP0 费率百分比编辑、共享风控与 Day-1 模拟校准参数，带 L089 脏草稿保护及账户凭据管理卡）、`#/cex-wick/history`（按所/模式/时间窗筛选的多所 P50/P90 往返延时、逆向漂移 `avgAdverseSelectionBps`、累计净盈亏走势、平仓流水、逐仓单腿订单证据抽屉与模拟盘录制样本查询）。
+- **表单单测、预览与浏览器验收**：无 DOM 表单校验与往返逻辑位于 `web/src/cex-wick-form.ts`（`web/test/cex-wick-form.test.mjs`）；离线双所替身预览 `pnpm build:web; node scripts/dev-cex-wick.ts [--port 4739] [--setup]`。`web/browser/cex-wick.test.mjs` 已在真实无头 Chrome `1280×800` 与 `390×844` 双视口与生产严格 CSP 下实测通过（2/2：覆盖双所总览、选币筛选与 L205 隔离、参数保存、历史延时与逐笔订单证据抽屉、未配置向导提交热切入总览及已下线 `#/aster-wick` 回落运行状态，零 `pageerror`/CSP 违例/非 tooltip 内联 `[style]`/横向溢出）。详细架构与回滚见 [cex-wick.md](cex-wick.md)。

@@ -50,7 +50,7 @@ export function ModuleSwitches({ modules, refresh, onChanged }: { modules: Modul
   return <section className="panel" id="moduleSwitches" aria-label="模块开关">
     <div className="section-head"><h2>模块开关</h2><span className="small-note">开启或关闭后本服务重启约半分钟</span></div>
     <div className="panel-body">
-      <p className="muted">关闭的模块不再启动，配置与密钥保留在服务器上，随时可以重新开启。有未结束的任务、启用中的规则或实盘会话时不能关闭，页面会说明原因。未配置的模块先用上方「从工作台导入」接入。DEX 价差的启停要安装或卸载独立服务，MEV 套利与 Aster 接针在各自页面启停，不在这里。</p>
+      <p className="muted">关闭的模块不再启动，配置与密钥保留在服务器上，随时可以重新开启。有未结束的任务、启用中的规则或实盘会话时不能关闭，页面会说明原因。未配置的模块先用上方「从工作台导入」接入。DEX 价差的启停要安装或卸载独立服务，MEV 套利与 CEX 接针在各自页面启停，不在这里。</p>
       <div className="table-wrap"><table className="data module-switch-table" id="moduleSwitchTable">
         <thead><tr><th>模块与关闭后的影响</th><th>状态</th><th><span className="visually-hidden">操作</span></th></tr></thead>
         <tbody>{rows.map(item => <tr key={item.key} data-module={item.key} data-module-state={item.state}>

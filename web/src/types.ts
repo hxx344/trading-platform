@@ -16,8 +16,7 @@ export interface ServiceStatus {
     writes: { transactions: number; busy: number; waitBucketsMs: number[]; waitBuckets: number[]; maxWaitMs: number; maxHoldMs: number };
     loops: LoopStatus[];
   };
-  /** The main process's shared Aster client (config.json `budget.limitPerMinute`); Aster 接针 uses it when it reuses the oil
-   * Binance identity and when it cleans up after its worker crashed. */
+  /** The main process's shared Aster client (config.json `budget.limitPerMinute`); kept for compatibility after aster-wick retirement. */
   budget?: { usedLastMinute: number; limitPerMinute: number; ipUsedThisMinute: number | null; ipCeiling: number; coolingUntil: number | null; reason: string | null };
   feishu?: { configured: boolean; pending: number; retrying: number; lastSentAt: number | null; lastError: string | null; nextRetryAt: number | null; retentionMs: number; recent: OutboxRow[] };
   summary?: SummaryStatus;

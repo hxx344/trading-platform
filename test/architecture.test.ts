@@ -172,9 +172,9 @@ test('发布基线：Worker 和 Python 的独立入口与实际路径', () => {
   }
   checkBaseline(entries, [
     'src/asset/sources/variational-python.ts -> scripts/variational-balance.py', // Executor's balance reader.
-    'src/aster-wick/recorder.ts -> src/aster-wick/recording-worker.ts', // Shadow-only recording SQLite writer thread.
+    'src/cex-wick/recorder.ts -> src/cex-wick/recording-worker.ts', // Shadow-only recording SQLite writer thread.
     'src/monitor/variational-transport.ts -> scripts/variational-request.py', // Var transport, shared by installed readers.
-    'src/service/aster-wick-thread.ts -> src/aster-wick/worker-main.ts', // Aster wick engine thread (docs/aster-wick.md 17).
+    'src/service/cex-wick-thread.ts -> src/cex-wick/worker-main.ts', // CEX wick engine thread (docs/cex-wick.md 3.2).
     'src/varlighter/checkpoint-worker.ts -> src/varlighter/checkpoint-worker.ts', // PASSIVE checkpoint on a separate SQLite connection.
     ...['history', 'arb-history', 'scalp', 'replay'].map(name => 'src/varlighter/engine.ts -> src/varlighter/' + name + '-worker.ts'),
     'src/varlighter/lead-streams.ts -> src/varlighter/lead-worker.ts',

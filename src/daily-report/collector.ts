@@ -24,7 +24,7 @@ const DAY_MS = 86_400_000;
 const PROBLEM_LOG_FAULT_GUARD = /异常|崩溃|失败|出错|错误|超时|熔断|断开|断连|阻止|超限|租约|未恢复|未知|降级|缺失|过期|回滚|无效|警告|告警已/;
 const GRACEFUL_STOP_RE = /^(?:告警：)?【服务停止】收到停止信号，正常退出/;
 const SERVICE_START_RE = /^(?:告警：)?【服务启动】/;
-const POST_START_RESUME_RE = /^(?:告警：)?【(?:期权已启动|Apyx 脱锚执行已启动|Aster 接针已启动|Aster 接针已自动恢复|ETH MEV 开始实盘|MEV 套利开始实盘)】/;
+const POST_START_RESUME_RE = /^(?:告警：)?【(?:期权已启动|Apyx 脱锚执行已启动|CEX 接针已启动|CEX 接针已自动恢复|Aster 接针已启动|Aster 接针已自动恢复|ETH MEV 开始实盘|MEV 套利开始实盘)】/;
 const POST_START_SUBSERVICE_RESTART_RE = /^(?:告警：)?【(?:DEX 价差服务已重启|行情服务已重启)】/;
 const POST_START_QUOTE_STALE_RE = /^(?:原油|金油比|海力士)告警：(?:实时报价已过期|尚未取得实时报价)/;
 const GRACEFUL_RESTART_PAIR_WINDOW_MS = 10 * 60_000;
@@ -46,7 +46,7 @@ export interface DailyReportCollectors {
   };
   dualLeg?: () => unknown;
   options?: () => unknown;
-  asterWick?: () => unknown;
+  cexWick?: () => unknown;
   dex?: (signal: AbortSignal) => Promise<unknown>;
   mev?: () => unknown;
   apyx?: () => unknown;
@@ -823,7 +823,7 @@ export async function collectDailyReportContext(
     systemResult,
     dualLegResult,
     optionsResult,
-    asterWickResult,
+    cexWickResult,
     dexResult,
     mevResult,
     apyxResult,
@@ -857,7 +857,7 @@ export async function collectDailyReportContext(
       : Promise.resolve(null),
     collectors.dualLeg ? runBounded(() => collectors.dualLeg!(), totalSignal) : Promise.resolve(null),
     collectors.options ? runBounded(() => collectors.options!(), totalSignal) : Promise.resolve(null),
-    collectors.asterWick ? runBounded(() => collectors.asterWick!(), totalSignal) : Promise.resolve(null),
+    collectors.cexWick ? runBounded(() => collectors.cexWick!(), totalSignal) : Promise.resolve(null),
     collectors.dex ? runBounded(sig => collectors.dex!(sig), totalSignal, DEX_TIMEOUT_MS) : Promise.resolve(null),
     collectors.mev ? runBounded(() => collectors.mev!(), totalSignal) : Promise.resolve(null),
     collectors.apyx ? runBounded(() => collectors.apyx!(), totalSignal) : Promise.resolve(null),
@@ -927,7 +927,7 @@ export async function collectDailyReportContext(
   const strategyEntries: readonly [string, string, typeof dualLegResult, string?][] = [
     ['dualLeg', '双腿与原生跨所（原油/海力士/金油）', dualLegResult],
     ['options', '期权与 IV 监控', optionsResult],
-    ['asterWick', 'Aster 接针', asterWickResult],
+    ['cexWick', 'CEX 接针', cexWickResult],
     ['dex', 'DEX 价差（实盘/剥头皮/套利）', dexResult, '/api/varlighter/state'],
     ['mev', 'MEV 套利', mevResult],
     ['apyx', 'Apyx 监控与执行', apyxResult],

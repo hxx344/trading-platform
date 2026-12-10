@@ -447,7 +447,7 @@ test('采集循环：Binance 已返回、其余腿在途时停服，报价和 K 
 });
 
 test('服务配置：monitor 段的默认股数与校验；只配 monitor 即可启动', async () => {
-  assert.deepEqual(MODULE_KEYS, ['oil', 'options', 'monitor', 'asset', 'asterWick', 'mev']);
+  assert.deepEqual(MODULE_KEYS, ['oil', 'options', 'monitor', 'asset', 'cexWick', 'mev']);
   const secretsFile = '/etc/tp/secrets.json';
   const config = parseServiceConfig({ secretsFile, monitor: { anthropic: {} } });
   assert.equal(config.retiredPairs, undefined);

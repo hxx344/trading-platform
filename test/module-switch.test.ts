@@ -37,7 +37,8 @@ test('配置：disabledModules 里的模块照常校验，但服务启动用的�
   assert.throws(() => parseServiceConfig({ ...base, asset: {}, disabledModules: ['oil'] }), /oil 没有对应的配置块/);
   assert.throws(() => parseServiceConfig({ ...base, asset: {}, disabledModules: ['asset', 'asset'] }), /重复/);
   assert.throws(() => parseServiceConfig({ ...base, asset: {}, disabledModules: ['mev'] }), /disabledModules 须为列表/);
-  assert.throws(() => parseServiceConfig({ ...base, asset: {}, disabledModules: ['asterWick'] }), /disabledModules 须为列表/);
+  assert.throws(() => parseServiceConfig({ ...base, asset: {}, disabledModules: ['cexWick'] }), /disabledModules 须为列表/);
+  assert.equal(parseServiceConfig({ ...base, asset: {}, disabledModules: ['asterWick', 'aster-wick'] }).disabledModules, undefined);
   assert.throws(() => parseServiceConfig({ ...base, asset: {}, disabledModules: 'asset' }), /disabledModules 须为列表/);
 });
 
@@ -75,7 +76,7 @@ test('开关计划：有配置块的模块进出 disabledModules，默认开启�
 
 test('页面请求：modules 只接受已知模块的布尔值，不能和导入内容混用', () => {
   assert.deepEqual(parseImportBody({ action: 'modules', modules: { news: false, oil: true } }), { action: 'modules', modules: { oil: true, news: false } });
-  for (const modules of [undefined, {}, [], { news: 'off' }, { news: 1 }, { varLighter: false }, { mev: false }, { asterWick: false }, { crossex: false }, { nope: true }]) {
+  for (const modules of [undefined, {}, [], { news: 'off' }, { news: 1 }, { varLighter: false }, { mev: false }, { cexWick: false }, { crossex: false }, { nope: true }]) {
     assert.throws(() => parseImportBody({ action: 'modules', modules }), (error: unknown) => error instanceof ContractError && error.status === 400 && error.code === 'import_modules', JSON.stringify(modules));
   }
   assert.throws(() => parseImportBody({ action: 'modules', modules: { news: false }, oil: true }), /不能和导入内容一起提交/);

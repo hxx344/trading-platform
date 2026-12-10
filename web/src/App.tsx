@@ -38,7 +38,7 @@ const OilPage = lazy(() => import('./OilPage.tsx').then(m => ({ default: m.OilPa
 const HynixPage = lazy(() => import('./HynixPage.tsx').then(m => ({ default: m.HynixPage })));
 const GoldOilPage = lazy(() => import('./GoldOilPage.tsx').then(m => ({ default: m.GoldOilPage })));
 const VarLighterPage = lazy(() => import('./varlighter/VarLighterPage.tsx').then(m => ({ default: memo(m.VarLighterPage) })));
-const AsterWickPage = lazy(() => import('./AsterWickPage.tsx').then(m => ({ default: memo(m.AsterWickPage) })));
+const CexWickPage = lazy(() => import('./CexWickPage.tsx').then(m => ({ default: memo(m.CexWickPage) })));
 const ExDivArbPage = lazy(() => import('./ExDivArbPage.tsx').then(m => ({ default: memo(m.ExDivArbPage) })));
 const MevPage = lazy(() => import('./mev/MevPage.tsx').then(m => ({ default: memo(m.MevPage) })));
 const FundingBookPage = lazy(() => import('./fundingbook/FundingBookPage.tsx').then(m => ({ default: memo(m.FundingBookPage) })));
@@ -72,7 +72,7 @@ const RETAINED_MODULES = [
 ] as const;
 
 const ALWAYS: readonly NavEntry[] = ['daily-report', 'chain-arb', 'status', 'logs', 'feishu-alerts', 'settings'];
-const ICONS: Record<NavEntry, LucideIcon> = { 'native-spread': ArrowLeftRight, asset: Wallet, positions: Layers, 'daily-report': FileText, monitor: Activity, news: Newspaper, 'var-screener': SlidersHorizontal, oil: ArrowLeftRight, hynix: Cpu, goldoil: Scale, varlighter: Waves, 'aster-wick': Crosshair, 'exdiv-arb': CalendarClock, fundingbook: Percent, options: Sigma, mev: Zap, 'chain-arb': Link2, apyx: Landmark, 'cap-yt': Coins, 'feishu-alerts': BellRing, status: Server, logs: ScrollText, settings: Settings2 };
+const ICONS: Record<NavEntry, LucideIcon> = { 'native-spread': ArrowLeftRight, asset: Wallet, positions: Layers, 'daily-report': FileText, monitor: Activity, news: Newspaper, 'var-screener': SlidersHorizontal, oil: ArrowLeftRight, hynix: Cpu, goldoil: Scale, varlighter: Waves, 'cex-wick': Crosshair, 'exdiv-arb': CalendarClock, fundingbook: Percent, options: Sigma, mev: Zap, 'chain-arb': Link2, apyx: Landmark, 'cap-yt': Coins, 'feishu-alerts': BellRing, status: Server, logs: ScrollText, settings: Settings2 };
 /** Below this width the side navigation is a drawer (the workbench's 760px breakpoint, shell.css). */
 const DRAWER_QUERY = '(max-width: 760px)';
 
@@ -153,7 +153,7 @@ export function App() {
     }
     if (state.modules.optionsIv) available.add('options');
     if (state.modules.varScreener) available.add('var-screener');
-    if (state.modules.asterWick) available.add('aster-wick');
+    if (state.modules.cexWick) available.add('cex-wick');
     if (state.modules.exdivArb) available.add('exdiv-arb');
     if (state.modules.apyx) available.add('apyx');
     if (state.modules.capYt) available.add('cap-yt');
@@ -209,7 +209,7 @@ export function App() {
       case 'asset': return <AssetPage onExpired={onExpired} />;
       case 'positions': return <AssetPositions onExpired={onExpired} />;
       case 'varlighter': return <VarLighterPage tab={route.tab} onExpired={onExpired} />;
-      case 'aster-wick': return <AsterWickPage tab={route.tab} onExpired={onExpired} />;
+      case 'cex-wick': return <CexWickPage tab={route.tab} onExpired={onExpired} />;
       case 'exdiv-arb': return <ExDivArbPage tab={route.tab} onExpired={onExpired} />;
       case 'mev': return <MevPage tab={route.tab} onExpired={onExpired} />;
       case 'fundingbook': return <FundingBookPage tab={route.tab} onExpired={onExpired} />;

@@ -424,6 +424,8 @@ export const READ_TOKEN_ROUTES: readonly { path: string | RegExp; scope: ReadSco
   // 令牌读取不唤醒 30s 活跃轮询（touch: false），仅读公开链上与行情缓存；POST /api/apyx/refresh 不在白名单内。
   { path: '/api/apyx', scope: 'public', query: [] },
   { path: '/api/apyx/history', scope: 'public', query: ['range'] },
+  { path: '/api/cex-wick/history', scope: 'portfolio', query: ['before', 'limit', 'mode', 'venue'] },
+  { path: '/api/cex-wick/telemetry', scope: 'portfolio', query: ['hours', 'mode'] },
   // docs/mcp.md 9：资产账本仅开放实时持仓只读查询（受 TTL、3 路并发与只读权限校验约束）；其余 /api/asset/* 仍 403。
   { path: '/api/asset/positions', scope: 'portfolio', query: ['schemaVersion', 'exchange', 'wait'] },
 ];

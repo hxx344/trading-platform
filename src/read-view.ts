@@ -18,7 +18,7 @@ const displayGets = [
   // Note: arb/history and active fundingbook/state advance timestamps and gain bandwidth savings via READ_BASE delta patches.
   /^\/api\/varlighter\/(?:arb\/history|scalp\/(?:telemetry|profit)|maker\/telemetry)$/,
   /^\/api\/fundingbook\/(?:state|round)$/,
-  /^\/api\/aster-wick\/(?:telemetry|history)$/,
+  /^\/api\/cex-wick\/(?:telemetry|history)$/,
   /^\/api\/native-spread\/symbols$/,
 ];
 const displayPost = /^\/api\/monitor\/perpetual\/(?:metrics|funding-history|scanner-data|quality)$/;

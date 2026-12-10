@@ -1,4 +1,4 @@
-// Real ASTER futures v3 transport: request budget, EIP-712 signing and answer classification shared by Aster 接针 and
+// Real ASTER futures v3 transport: request budget, EIP-712 signing and answer classification used by
 // the native-spread connectors. Endpoints, weights and the codes that prove a refusal mirror the
 // workbench's production Python client (modules/aster/trading/exchange.py, margin_balance.py), which runs live.
 import { VenueError } from '../connector.ts';

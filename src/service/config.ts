@@ -13,7 +13,7 @@ import { parseOilConfig, parseOilSecrets, type OilConfig } from './oil-config.ts
 import { parseMonitorConfig, type MonitorConfig } from './monitor-config.ts';
 import { parseAssetConfig, type AssetConfig } from './asset-config.ts';
 import { parseOptionsConfig, parseOptionsSecrets, type OptionsConfig } from './options-config.ts';
-import { parseAsterWickConfig, parseAsterWickSecrets, type AsterWickServiceConfig } from './aster-wick-config.ts';
+import { parseCexWickConfig, parseCexWickSecrets, type CexWickServiceConfig } from './cex-wick-config.ts';
 import { assertDedicatedWallet, parseMevConfig, parseMevSecrets, type MevSecrets, type MevServiceConfig } from './mev-config.ts';
 import { parseWatchConfig, parseWatchSecret, type WatchConfig, type WatchSecret } from './watch.ts';
 import { MODULE_FLAGS, MODULE_KEYS, PARKABLE_MODULES, type ParkableModule } from './module-config.ts';
@@ -35,13 +35,18 @@ export interface ServiceConfig {
   port: number;
   /** One more address listened on besides 127.0.0.1 (say the server's Tailscale IP); null for loopback only. */
   host: string | null;
-  /** The main process's shared Aster client (Aster 接针 on the oil Binance identity, and its crash cleanup); all normal priority. */
+  /**
+   * The main process's shared Aster client (native-spread / asset / crash cleanup); all normal priority.
+   * When legacy `asterWick` or `pairs` remain in config.json, they are tolerated & ignored for safe rollback.
+   */
   budget: { limitPerMinute: number };
   secretsFile: string;
   /** Present when config.json still has a `pairs` block; nothing runs on it. */
   retiredPairs?: RetiredPairs;
   /** config.json still has `budget.adlReserve`, which no longer does anything. */
   retiredAdlReserve?: true;
+  /** config.json still has the retired `asterWick` block; tolerated & ignored for rollback. */
+  retiredAsterWick?: true;
   /** The oil module's Binance/Bybit/OKX execution accounts and caps; absent means the service runs as before (oil-config.ts). */
   oil?: OilConfig;
   /** The read-only market monitors (monitor-config.ts); absent means no monitor page. */
@@ -50,8 +55,8 @@ export interface ServiceConfig {
   asset?: AssetConfig;
   /** The options module's Bybit account and limits; absent means no options module (options-config.ts). */
   options?: OptionsConfig;
-  /** Aster 接针 + Binance 同步对冲模块（docs/aster-wick.md）；没有就不开。 */
-  asterWick?: AsterWickServiceConfig;
+  /** Optional CEX 接针（Gate + Bitget -> Binance，docs/cex-wick.md）；没有仍可在页面动态配置。 */
+  cexWick?: CexWickServiceConfig;
   /** MEV 套利（以太坊主网同链 DEX 原子套利，支持本地托管与远端节点 Worker，docs/mev.md）；没有就不开。 */
   mev?: MevServiceConfig;
   /** The scheduled summary card (summary.ts); absent: every 60 minutes. 0 turns it off. */
@@ -79,7 +84,10 @@ export interface ServiceSecrets {
   feishuMonitor?: FeishuSecret | null;
   /** Keys of the oil accounts' venues; only with oil configured. */ exchanges?: Map<Venue, LiveCredentials>;
   /** The options module's Bybit key; only with options configured. */ bybitOptions?: LiveCredentials;
-  /** Aster 接针独立 Binance 对冲账户密钥（仅 binanceSource='dedicated' 时必填）。 */ asterWickBinance?: LiveCredentials;
+  /** CEX 接针独立 Gate/Bitget/Binance 密钥（仅对应 leg 在 config.json cexWick 选择 dedicated 时必填）。 */
+  cexWickGate?: { apiKey: string; apiSecret: string };
+  cexWickBitget?: { apiKey: string; apiSecret: string; passphrase: string };
+  cexWickBinance?: LiveCredentials;
   /** MEV 套利的节点密钥（本地模式为 rpcUrl/privateKey，远端模式为 controlToken）；config.json 配了 mev 时必须有。 */ mev?: MevSecrets;
   /** The heartbeat's shared token; needed with config.json `watch`. */ watch?: WatchSecret;
 }
@@ -96,11 +104,12 @@ function retiredPairAccounts(raw: unknown): string[] {
   return [...new Set(names)];
 }
 
-/** The `--check-config` notes for what config.json still carries of the retired pairs. */
-export function retiredNotes(config: Pick<ServiceConfig, 'retiredPairs' | 'retiredAdlReserve'>): string[] {
+/** The `--check-config` notes for what config.json still carries of retired pairs / asterWick. */
+export function retiredNotes(config: Pick<ServiceConfig, 'retiredPairs' | 'retiredAdlReserve' | 'retiredAsterWick'>): string[] {
   return [
     ...(config.retiredPairs ? [`ASTER 配对已下线，config.json 的 pairs（${config.retiredPairs.count} 个）不再生效，保留供回退到旧版本`] : []),
     ...(config.retiredAdlReserve ? ['ASTER 配对已下线，budget.adlReserve 已不起作用'] : []),
+    ...(config.retiredAsterWick ? ['Aster 接针已替换为 CEX 接针（Gate + Bitget），config.json 的 asterWick 与 secrets.json 的 asterWickBinance 已不再生效，保留供回退到旧版本'] : []),
   ];
 }
 
@@ -113,31 +122,29 @@ export function parseServiceConfig(raw: unknown): ServiceConfig {
   // The retired pairs (docs/pair-removal.md) and the legacy `ondo` block stay tolerated and ignored, so existing servers
   // upgrade without failing boot; no module at all is a valid start too (the page is up, modules come in from the import).
   const modules = raw !== null && typeof raw === 'object' ? MODULE_KEYS.filter(key => Object.hasOwn(raw, key)) : [];
-  const value = exactKeys(raw, ['secretsFile'], ['port', 'host', 'budget', 'summary', 'watch', ...MODULE_FLAGS.map(module => module.key), 'disabledModules', 'ondo', 'pairs', ...modules]);
+  const value = exactKeys(raw, ['secretsFile'], ['port', 'host', 'budget', 'summary', 'watch', ...MODULE_FLAGS.map(module => module.key), 'disabledModules', 'ondo', 'pairs', 'asterWick', ...modules]);
   const disabledModules = parseDisabledModules(value.disabledModules, modules);
   const oil = modules.includes('oil') ? parseOilConfig(value.oil) : undefined;
   const options = modules.includes('options') ? parseOptionsConfig(value.options) : undefined;
   const monitor = modules.includes('monitor') ? parseMonitorConfig(value.monitor) : undefined;
   const asset = modules.includes('asset') ? parseAssetConfig(value.asset) : undefined;
-  const asterWick = modules.includes('asterWick') ? parseAsterWickConfig(value.asterWick) : undefined;
+  const cexWick = modules.includes('cexWick') ? parseCexWickConfig(value.cexWick) : undefined;
   const mev = modules.includes('mev') ? parseMevConfig(value.mev) : undefined;
   if (typeof value.secretsFile !== 'string' || !isAbsolute(value.secretsFile)) throw new Error('secretsFile 必须是绝对路径');
   const { port, host } = parseListenConfig(value);
   const budgetRaw = exactKeys(value.budget ?? {}, [], ['limitPerMinute', 'adlReserve']);
   const retiredPairs: RetiredPairs | undefined = value.pairs === undefined ? undefined : { count: Array.isArray(value.pairs) ? value.pairs.length : 0, accounts: retiredPairAccounts(value.pairs) };
-  if (asterWick) {
-    if (retiredPairs?.accounts.includes(asterWick.asterAccount)) {
-      throw new Error(`asterWick.asterAccount（${asterWick.asterAccount}）是已下线 ASTER 配对的账户（config.json 的 pairs 保留供回退），请为 Aster 接针配置独立专用账户`);
-    }
-    if (asterWick.binanceSource === 'oil') {
+  const retiredAsterWick = Object.hasOwn(value, 'asterWick') && value.asterWick !== undefined;
+  if (cexWick) {
+    if (cexWick.binanceSource === 'oil') {
       if (!(oil && oil.accounts.some(a => a.venue === 'binance'))) {
-        throw new Error('asterWick.binanceSource 为 oil，但 config.json 未配置包含 Binance 的 oil.accounts');
+        throw new Error('cexWick.binanceSource 为 oil，但 config.json 未配置包含 Binance 的 oil.accounts');
       }
       if (disabledModules.includes('oil')) {
-        throw new Error('Aster 接针（config.json）正在复用 oil 的 Binance 账户，不能停用 oil；请先移除 asterWick 或改为独立 Binance 账户');
+        throw new Error('CEX 接针（config.json）正在复用 oil 的 Binance 账户，不能停用 oil；请先移除 cexWick 或改为独立 Binance 账户');
       }
-    } else if (asterWick.binanceAccount && oil && oil.accounts.some(a => a.venue === 'binance' && a.accountId === asterWick.binanceAccount!.accountId)) {
-      throw new Error(`asterWick.binanceSource 为 dedicated 时，binanceAccount.accountId（${asterWick.binanceAccount.accountId}）不能与 oil.accounts 的 Binance 账户相同；如需共用请将 binanceSource 设为 oil`);
+    } else if (cexWick.binanceAccount && oil && oil.accounts.some(a => a.venue === 'binance' && a.accountId === cexWick.binanceAccount!.accountId)) {
+      throw new Error(`cexWick.binanceSource 为 dedicated 时，binanceAccount.accountId（${cexWick.binanceAccount.accountId}）不能与 oil.accounts 的 Binance 账户相同；如需共用请将 binanceSource 设为 oil`);
     }
   }
   const limitPerMinute = budgetRaw.limitPerMinute === undefined ? DEFAULT_ASTER_LIMIT_PER_MINUTE : integer(budgetRaw.limitPerMinute, 100, IP_CEILING, '每分钟请求权重上限');
@@ -149,19 +156,18 @@ export function parseServiceConfig(raw: unknown): ServiceConfig {
     if (setting !== undefined && typeof setting !== 'boolean') throw new Error(`${key} 须为 true 或 false（${description}，不写为开启）`);
     if (setting === false) flags[key] = false;
   }
-  return { port, host, budget: { limitPerMinute }, secretsFile: value.secretsFile, ...(retiredPairs ? { retiredPairs } : {}), ...(budgetRaw.adlReserve !== undefined ? { retiredAdlReserve: true as const } : {}), ...(oil ? { oil } : {}), ...(options ? { options } : {}), ...(monitor ? { monitor } : {}), ...(asset ? { asset } : {}), ...(summary ? { summary } : {}), ...(asterWick ? { asterWick } : {}), ...(mev ? { mev } : {}), ...(watch ? { watch } : {}), ...flags, ...(disabledModules.length ? { disabledModules } : {}) };
+  return { port, host, budget: { limitPerMinute }, secretsFile: value.secretsFile, ...(retiredPairs ? { retiredPairs } : {}), ...(budgetRaw.adlReserve !== undefined ? { retiredAdlReserve: true as const } : {}), ...(retiredAsterWick ? { retiredAsterWick: true as const } : {}), ...(oil ? { oil } : {}), ...(options ? { options } : {}), ...(monitor ? { monitor } : {}), ...(asset ? { asset } : {}), ...(summary ? { summary } : {}), ...(cexWick ? { cexWick } : {}), ...(mev ? { mev } : {}), ...(watch ? { watch } : {}), ...flags, ...(disabledModules.length ? { disabledModules } : {}) };
 }
 
 function parseDisabledModules(raw: unknown, configured: readonly string[]): ParkableModule[] {
   if (raw === undefined) return [];
-  if (!Array.isArray(raw) || !raw.every((item): item is ParkableModule | 'ondo' => item === 'ondo' || (PARKABLE_MODULES as readonly unknown[]).includes(item))) {
+  if (!Array.isArray(raw) || !raw.every((item): item is ParkableModule | 'ondo' | 'asterWick' | 'aster-wick' => item === 'ondo' || item === 'asterWick' || item === 'aster-wick' || (PARKABLE_MODULES as readonly unknown[]).includes(item))) {
     const hints: string[] = [];
     if (Array.isArray(raw) && raw.includes('crossex')) hints.push('CrossEx 模块已移除，请先从 config.json 的 disabledModules 中删除 crossex 后再启动');
-    if (Array.isArray(raw) && raw.includes('asterWick')) hints.push('asterWick 自 v0.186.0 起改为在页面内启停，请先从 disabledModules 中移除');
     throw new Error(`disabledModules 须为列表，只能包含 ${PARKABLE_MODULES.join('、')}${hints.length ? `（${hints.join('；')}）` : ''}`);
   }
   if (new Set(raw).size !== raw.length) throw new Error('disabledModules 有重复项');
-  const active = raw.filter((item): item is ParkableModule => item !== 'ondo');
+  const active = raw.filter((item): item is ParkableModule => item !== 'ondo' && item !== 'asterWick' && item !== 'aster-wick');
   const missing = active.find(key => !configured.includes(key));
   if (missing !== undefined) throw new Error(`disabledModules 里的 ${missing} 没有对应的配置块`);
   return active;
@@ -174,12 +180,31 @@ export function activeConfig(config: ServiceConfig): ServiceConfig {
   return active;
 }
 
-export function parseServiceSecrets(raw: unknown, needed: readonly string[], oilVenues: readonly Venue[] = [], options = false, asterWickDedicatedBinance = false): ServiceSecrets {
+export function parseServiceSecrets(
+  raw: unknown,
+  needed: readonly string[],
+  oilVenues: readonly Venue[] = [],
+  options = false,
+  cexWickRequired: { gate: boolean; bitget: boolean; binance: boolean } | boolean = false,
+): ServiceSecrets {
   if (raw !== null && typeof raw === 'object' && !Array.isArray(raw) && Object.hasOwn(raw, 'gate') && (raw as Record<string, unknown>).gate !== undefined) {
     throw new Error('CrossEx 模块已移除，不支持密钥文件中的 gate 字段，请先从 secrets.json 删除该字段后再启动');
   }
-  // Legacy `ondo` secrets stay tolerated and ignored after module removal so existing servers upgrade without failing boot.
-  const value = exactSecretKeys(raw, ['accounts'], ['feishu', 'feishuScheduled', 'feishuMonitor', 'watch', 'mev', 'asterWickBinance', 'ondo', ...(oilVenues.length ? VENUES : []), ...(options ? ['bybitOptions'] : [])]);
+  const req = typeof cexWickRequired === 'boolean'
+    ? { gate: false, bitget: false, binance: cexWickRequired }
+    : cexWickRequired;
+  // Legacy `ondo` & `asterWickBinance` secrets stay tolerated and ignored so existing servers upgrade without failing boot.
+  const value = exactSecretKeys(
+    raw,
+    ['accounts'],
+    [
+      'feishu', 'feishuScheduled', 'feishuMonitor', 'watch', 'mev',
+      'asterWickBinance', 'ondo',
+      'cexWickGate', 'cexWickBitget', 'cexWickBinance',
+      ...(oilVenues.length ? VENUES : []),
+      ...(options ? ['bybitOptions'] : []),
+    ],
+  );
   if (value.accounts === null || typeof value.accounts !== 'object' || Array.isArray(value.accounts)) throw new Error('accounts 须为 { 账户名: { user, signer, privateKey } }');
   const accounts = new Map<string, AsterCredentials>();
   for (const [name, item] of Object.entries(value.accounts as Record<string, unknown>)) {
@@ -195,8 +220,20 @@ export function parseServiceSecrets(raw: unknown, needed: readonly string[], oil
   const watch = value.watch === undefined ? undefined : parseWatchSecret(value.watch);
   // `mev` 不随配置开关：从工作台导入等只带部分模块标志的调用方读到已有的 mev 密钥时不应报「不支持的字段」。
   const mev = parseMevSecrets(value);
-  const asterWickBinance = parseAsterWickSecrets(value, asterWickDedicatedBinance);
-  return { accounts, feishu, ...(watch ? { watch } : {}), ...(feishuScheduled ? { feishuScheduled } : {}), ...(feishuMonitor ? { feishuMonitor } : {}), ...(oilVenues.length ? { exchanges: parseOilSecrets(value, oilVenues) } : {}), ...(options ? { bybitOptions: parseOptionsSecrets(value) } : {}), ...(asterWickBinance ? { asterWickBinance } : {}), ...(mev ? { mev } : {}) };
+  const cexWick = parseCexWickSecrets(value, req);
+  return {
+    accounts,
+    feishu,
+    ...(watch ? { watch } : {}),
+    ...(feishuScheduled ? { feishuScheduled } : {}),
+    ...(feishuMonitor ? { feishuMonitor } : {}),
+    ...(oilVenues.length ? { exchanges: parseOilSecrets(value, oilVenues) } : {}),
+    ...(options ? { bybitOptions: parseOptionsSecrets(value) } : {}),
+    ...(cexWick.gate ? { cexWickGate: cexWick.gate } : {}),
+    ...(cexWick.bitget ? { cexWickBitget: cexWick.bitget } : {}),
+    ...(cexWick.binance ? { cexWickBinance: cexWick.binance } : {}),
+    ...(mev ? { mev } : {}),
+  };
 }
 
 function parseFeishu(raw: unknown, name: string): FeishuSecret | null {
@@ -212,33 +249,21 @@ export function loadServiceConfig(path: string, read = readPrivateFile): Service
   try { return parseServiceConfig(raw); } catch (error) { throw fail('服务配置文件', error); }
 }
 
-/**
- * Aster 接针's API wallet must not also sign for an account of the retired pairs: their keys stay in secrets.json for a
- * rollback, and the old version would share that signer's nonce queue with the wick. Names without keys are skipped.
- */
-export function assertDistinctSigners(config: Pick<ServiceConfig, 'asterWick' | 'retiredPairs'>, secrets: Pick<ServiceSecrets, 'accounts'>): void {
-  if (!config.asterWick || !config.retiredPairs) return;
-  const wick = secrets.accounts.get(config.asterWick.asterAccount);
-  if (!wick) return;
-  for (const name of config.retiredPairs.accounts) {
-    if (secrets.accounts.get(name)?.signer.toLowerCase() === wick.signer.toLowerCase()) {
-      throw new Error(`Aster 接针专用账户 ${config.asterWick.asterAccount} 与已下线配对的账户 ${name} 使用同一个 signer；回退到旧版本时两者会争抢同一 nonce 队列，须使用独立 API 钱包`);
-    }
-  }
-}
-
 export function loadServiceSecrets(config: ServiceConfig, read = readPrivateFile): ServiceSecrets {
   const raw = parsePrivateJson(read(config.secretsFile, '密钥文件'), '密钥文件');
   // parseAsterCredentials never quotes a key; other messages name only account names and fields.
   try {
     const secrets = parseServiceSecrets(
       raw,
-      config.asterWick ? [config.asterWick.asterAccount] : [],
+      [],
       config.oil?.accounts.map(account => account.venue) ?? [],
       config.options !== undefined,
-      config.asterWick?.binanceSource === 'dedicated',
+      {
+        gate: config.cexWick?.gate?.source === 'dedicated',
+        bitget: config.cexWick?.bitget?.source === 'dedicated',
+        binance: config.cexWick?.binanceSource === 'dedicated',
+      },
     );
-    assertDistinctSigners(config, secrets);
     if (config.watch && !secrets.watch) throw new Error('config.json 配了 watch，密钥文件须有 watch.token');
     if (config.mev) {
       if (!secrets.mev) throw new Error('config.json 配了 mev，密钥文件须有 mev（本地模式为 rpcUrl、privateKey，远端模式为 controlToken）');

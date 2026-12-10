@@ -1,0 +1,159 @@
+# CEX 接针（`cex-wick`，Gate + Bitget 双所并行接针 / Binance 对冲）
+
+> 状态：**阶段 1–4 代码与本地自测已完成（已打出功能基线待 R3 独立审查与发布）**
+> 等级：**R3 高风险**（跨所实盘 GTX 挂单/改单/撤单与市价对冲、双所凭据与账号复用 L205 隔离、新独立 SQLite 账本与录制库、旧 `aster-wick` 整模块下线及配置兼容）
+> 回滚基线：`v0.258.2`（发布前以 `main` 最新正式标签核对为准；回滚命令 `sudo bash install.sh --version v0.258.2`）
+> 前身归档：[docs/archive/aster-wick.md](archive/aster-wick.md)（已于 `v0.259.0` 归档）
+
+---
+
+## 1. 背景与已定边界（2026-12-11 用户确认）
+
+2026-12-10 对过去 72 小时全市场 405 个重合合约和 6 家主流交易所的实测表明：Aster 单所流动性太浅（活跃池仅 78 个 `>= $200k`，单针成交额中位数仅 `$1,277`，真实日收益上限约 `$15–$25/天`），而 Bitget 与 Gate 的可对冲山寨池分别是 Aster 的 4.7 倍与 3.0 倍、60 bps 插针单分钟成交额中位数达 `$50k–$83k`。同时历史逐笔回放暴露了旧影子模式的两处失真（无成交 `bookTicker` 虚空成交、对冲零延迟读取滞后 Binance 缓存把逆向选择算成盈利）。
+
+用户明确决定将接针模块全面从 Aster 切换到 **Gate + Bitget**，四项关键边界已锁定：
+
+1. **替换范围**：仅替换接针模块；全平台其他模块（资产账本 `src/asset/`、原生跨所价差 `native-spread`、行情监控等）对 Aster 的能力与基础设施（`src/live/aster*.ts`、`src/aster/*`）保持不变。
+2. **账号与凭据来源**：Gate 与 Bitget 各自支持**独立专用密钥**或**复用平台已有账号（加 L205 同账号防冲突隔离）**；Binance 对冲腿继续支持复用 `oil` 或独立 `dedicated`。
+3. **运行与风控模式**：Gate 与 Bitget **双所同时并行接针、统一对冲同一个 Binance 账户**，并支持按所独立开关与单所风控预算 + 全局总敞口/日亏上限。
+4. **模块标识与清理**：启用彻底新模块名 **`cex-wick`（「CEX 接针」）**，直接删除旧 `aster-wick` 的源码、配置项、路由、页面、测试与开发脚本；对线上已有旧配置和旧数据文件做宽容忽略与零破坏保护，确保平滑升级与无损回滚。
+
+---
+
+## 2. R3 四项声明（行为、影响面、失败与回滚、不做事项）
+
+### 2.1 用户可见行为变化
+
+1. **新入口与导航**：侧栏「交易中心」移除「Aster 接针」（`#/aster-wick`），新增「CEX 接针」（`#/cex-wick`，子页签 `universe`/`settings`/`history`）；API 统一迁移至 `/api/cex-wick/*`；飞书告警组从「Aster 接针」改为「CEX 接针」（`cex-wick-fault`、`cex-wick-progress`）；交易请求域改为 `cex-wick`；只读令牌白名单改为 `/api/cex-wick/(telemetry|history)`；AI 每日汇报采集对应切换为 `cex-wick`。
+2. **双所并行与独立控制**：
+   - 支持同时配置 Gate 与 Bitget，或只配其中一家运行；
+   - 页面提供「Gate 开关」「Bitget 开关」以及各自独立的保证金预算、单所最大名义敞口、单所最大挂单币数、费率与三档参数；
+   - 两家交易所的扫描池、实时盘口/成交流、挂单网、平仓机相互故障隔离（单所 WS 断流或限频降级不影响另一所正常接针与平仓）。
+3. **凭据与复用模式**：
+   - **Bitget**：可在向导中一键选择「复用平台已有 Bitget 账户（`<data>/bitget-account.json`）」或录入独立专用密钥（强制校验 UID ≠ 平台 Bitget 账户）；复用时接入主线程 L205 裁决器，与 `native-spread` 双向互斥同标的，并在 `bitgetAccount.beforeChange` 阻止有活跃接针仓位/挂单时更换或移除账户。
+   - **Gate**：支持录入独立专用密钥（`<data>/cex-wick-credentials.json`），并预留 `platform` 复用接口（待平台未来新增 Gate 执行账户时直接复用同套 L205 框架）；远端 L205 扫描自动排除账户内非 `t-cw*` 挂单与外部持仓。
+   - **Binance**：继续支持复用 `oil`（主线程 L205 裁决）或独立 `dedicated`（独立密钥 + 主机账户锁）。
+4. **影子模式真实度修复（Day 1 内置）**：
+   - 影子接针与影子 Maker 平仓**唯一由公开真实逐笔成交**（Gate `futures.trades` / Bitget `trade`）按方向性穿价与实际成交量触发，彻底移除 `@bookTicker` 无成交触发；
+   - 影子对冲新增 `shadowHedgeDelayMs`（默认 `75ms`）模拟真实往返延迟，延迟结束后取新到达的 Binance 实时盘口再加 `shadowHedgeSlipBps`（默认 `2 bps`）结算，并记录 `triggerBinMid`、`postDelayBinMid` 与 `adverseSelectionBps`；
+   - 手续费口径补齐接针腿开仓 Maker 费 + 平仓（Maker/Taker）费（默认 VIP0：Gate/Bitget Maker `0.02%`，Taker Gate `0.05%` / Bitget `0.06%`，可按 VIP 等级配置）。
+5. **默认参数按历史实测校准**：
+   - 默认 `minVol24hUsd: 50_000`（不再因 `$200k` 误杀主力中小型插针币），保留盘口深度与点差底线防空盘；
+   - 默认三档距离 `tierA: 70 bps / $1,000`、`tierB: 80 bps / $600`、`tierC: 100 bps / $350`（规避 10–50 bps 负期望区与 `$1,500` 极端脱锚尾部风险）。
+
+### 2.2 完整影响面与待改文件清单
+
+> 不动：`src/aster/*`、`src/live/aster*.ts`（仅改 3 处过时注释）、`src/asset/*`、`deploy/install.sh`、`deploy/component-digests.mjs`（自动通过 `main.ts` 依赖图将 `src/cex-wick/*` 归入 `executor` 指纹）、`scripts/test.ts`（自动 `globSync` 发现）。
+
+| 类别 | 动作 | 文件清单 |
+| --- | --- | --- |
+| 后端核心（删除） | 整目录删除（22 个） | `src/aster-wick/{account,aster-feed,binance-feed,claims,engine,hedger,http,module,order-detail,pnl,quoter,recorder,recording-codec,recording-store,recording-worker,scanner,setup,store,types,unwinder,worker-main,worker-protocol}.ts` |
+| 后端核心（新建） | 双所适配层（9 个） | `src/cex-wick/venues/{types,gate-rest,gate-feed,gate-private,gate-adapter,bitget-rest,bitget-feed,bitget-private,bitget-adapter}.ts` |
+| 后端核心（新建） | 策略引擎与存储（21 个） | `src/cex-wick/{types,store,account,setup,pnl,claims,binance-feed,scanner,quoter,hedger,unwinder,engine,order-detail,recorder,recording-codec,recording-store,recording-worker,worker-protocol,worker-main,http,module}.ts` |
+| 服务装配（替换） | 删旧建新（4 → 4） | `src/service/aster-wick{,-config,-thread,-claims}.ts` → `src/service/cex-wick{,-config,-thread,-claims}.ts` |
+| 服务装配（修改） | 原地改造（16 个） | `src/service/{module-config,config,executor-modules,main,feishu-alerts,independent-trade-requests,daily-report-wiring,rollback-rules,rollback-preview}.ts`、`src/{trade-request,shell-view,http,read-view}.ts`、`src/daily-report/collector.ts`、`src/native-spread/execution-module.ts`、`src/apyx/{l205-coordinator,exec-engine,flash-loop-engine}.ts`（注释同步） |
+| 前端（替换与修改） | 删 3 建 3 + 改 6 | 删 `web/src/{AsterWickPage,AsterWickSetup}.tsx`、`web/src/aster-wick-form.ts` → 建 `web/src/{CexWickPage,CexWickSetup}.tsx`、`web/src/cex-wick-form.ts`；改 `web/src/{App,route-parse,workspace-nav,domain-trade-requests,styles}.{ts,tsx,css}`、`web/test/domain-trade-requests.test.mjs` |
+| 开发脚本与测试 | 删旧建新 + 更新基线 | `scripts/dev-aster-wick.ts` → `scripts/dev-cex-wick.ts`；`scripts/test-durations.json`；删 `test/aster-wick*.test.ts` 与旧 fixture → 建 `test/cex-wick{,-venues,-feeds,-orders,-recording,-setup,-claims,-thread}.test.ts`；更新 **`test/architecture.test.ts`（Worker 入口白名单）** 及 12 个跨模块测试（`apyx`/`config-retired-pairs`/`daily-report-collector`/`feishu-alerts`/`module-routes`/`module-switch`/`monitor`/`read-token`/`read-view`/`rollback-preview`/`service`/`web`/`workspace-nav`） |
+| 文档 | 归档 + 新建 + 同步 | `docs/aster-wick.md` → `docs/archive/aster-wick.md`；完善 `docs/cex-wick.md`；更新 `AGENTS.md`、`README.md`、`docs/frontend.md`、`docs/feishu-alerts.md`、`docs/live-results.md` |
+
+### 2.3 失败情形、升级兼容与回滚
+
+| 情形 | 后果与处理 |
+| --- | --- |
+| 旧服务器 `config.json` 残留 `asterWick` 或 `disabledModules` 含 `asterWick`/`aster-wick`、`secrets.json` 残留 `asterWickBinance` | **宽容接受并忽略**（同 `ondo`/`pairs` 规则），不阻断启动；`--check-config` 与启动日志通过 `retiredNotes()` 提示已下线并保留供回退 |
+| 数据目录残留 `aster-wick.sqlite` / `aster-wick-recording.sqlite` / `aster-wick-credentials.json` | 新版本不修改、不删除；启动时对 `aster-wick.sqlite` 做一次只读检查，若存在未平实盘持仓/未结对冲则推告警提醒人工结清，不阻塞 `cex-wick` 启动 |
+| Gate 与 Bitget 同时持有同一 `symbol` 对冲到同一 Binance 账户 | `WickHedger` 按 `symbol` 单飞串行对冲并按 `positionId` 记账；Binance 远端 L205 外部持仓核对时汇总两所活跃实盘仓位的净对冲量，防止互判为“未知外部持仓” |
+| Bitget 复用平台账户时原生跨所与接针冲突，或尝试更换/移除平台 Bitget 账户 | 主线程 L205 裁决器按 `(venue, accountId, symbol)` 互斥；`checkExternalNativeConflict` 拦截冲突；`bitgetAccount.beforeChange` 在 `cex-wick` 有活跃挂单/持仓/未核实时返回 409 拒绝变更 |
+| 单所（如 Gate）WS 断流、429 限频或账号鉴权失效 | 仅降级/暂停该单所接针并撤该所挂单，另一所（Bitget）不受影响；若 Binance 对冲腿异常或全局日亏触发，则双所同时冻结新开并按原安全状态机处理 |
+| 浏览器缓存了旧 `#/aster-wick` 路由或旧 `aster-wick` 交易请求回执 | `#/aster-wick` 回落至默认页 `#/status`；`domain-trade-requests` 安全丢弃未知域回执不报错 |
+
+**回滚步骤**（回滚到 `v0.258.2`）：
+1. 在 `#/cex-wick` 执行「急停全撤」并结清 Gate / Bitget / Binance 全部实盘挂单与持仓；
+2. 若在 `config.json` 手工配置了 `cexWick` 托管块（以及 `secrets.json` 的 `cexWick*`），先删除对应块（旧版不认识 `cexWick` 会导致 `--check-config` 失败；`rollback-rules.ts` 同步加入前置阻断提示）；
+3. 执行 `sudo bash install.sh --version v0.258.2`。原 `executor-live.sqlite` 结构未变，`aster-wick*` 文件完整保留，`cex-wick*` 新文件会被旧版自动忽略。
+
+### 2.4 本次不做、单独登记的事项
+
+- 不新建全平台级 `<data>/gate-account.json`（目前平台尚无其他 Gate 合约执行模块）；`cex-wick` 预留 `gate.source = 'platform'` 扩展位，当前默认走 `dedicated` 专用密钥。
+- 不做双边 Maker 做市改造（10–35 bps 高频价差属于另一套库存做市模型，不在本模块范围）。
+- 不清理服务器磁盘上历史遗留的 `aster-wick*.sqlite` 与 `aster-wick-credentials.json`（保留供回滚或人工手动清理）。
+
+---
+
+## 3. 核心架构设计
+
+### 3.1 `CatchVenueAdapter` 统一适配层
+
+`Scanner` / `Quoter` / `Unwinder` / `Engine` 全部面向 `CatchVenueAdapter` 接口，屏蔽双所协议差异：
+
+- **统一数据口径**：策略层一律使用规范符号 `BASEUSDT`、**基币数量（base qty）** 与 USDT 价格；所有挂单/仓位/盘口缓存键统一为 `(venue, symbol)`（字符串键 `gate:WIFUSDT` / `bitget:WIFUSDT`）。
+- **订单号规范**：
+  - Gate：`t-cwc<ts36><rand>`（接针）、`t-cwu<ts36><rand>`（平仓），满足 Gate APIv4 `text` 须以 `t-` 开头且 `<= 28` 字节。
+  - Bitget：`cwc<ts36><rand>`（接针）、`cwu<ts36><rand>`（平仓），纯字母数字 `<= 32` 字符，与原生跨所 `pa1*` 严格隔离。
+  - Binance 对冲：`cwh<ts36><rand>`（开仓对冲）、`cwx<ts36><rand>`（平仓对冲）。
+- **Gate 适配器（新建，复用 `src/vendor/gate.mjs` 签名）**：
+  - 符号与张数：`BASEUSDT ↔ BASE_USDT`；下单 `size = ±round(baseQty / quanto_multiplier)`（正数买、负数卖）；向规则层暴露 `qtyStep = quanto_multiplier`、`minQty = order_size_min * quanto_multiplier`；
+  - 下单：`tif: 'poc'`（GTX Post-Only）、`tif: 'ioc'`、`reduce_only: true`；支持 `PUT /futures/usdt/orders/{id}` 改单、`batch_orders` 批量；
+  - 账户预检：`GET /api/v4/futures/usdt/accounts` 提取 `user` UID、要求单向持仓 `in_dual_mode === false`、核验账户类型与可用保证金；
+  - 公开 WS：`wss://fx-ws.gateio.ws/v4/ws/usdt`，订阅 `futures.book_ticker`（仅 EMA 基差）与 `futures.trades`（影子真实撮合；`size > 0` → `isBuyerMaker = false`，`size < 0` → `isBuyerMaker = true`）；
+  - 私有 WS：同端点 HMAC-SHA512 鉴权，订阅 `futures.orders` + `futures.usertrades`，严格按 `t-cw` 前缀过滤。
+- **Bitget 适配器（复用 `src/live/bitget-{signing,account,market}.ts`）**：
+  - 复用签名、时钟同步、账户权限校验（`coow` + `cpor`/`cpow`、拒 UTA `40085`、要求 `one_way_mode`）及 `<data>/bitget-account.json`；
+  - 新建接针专用扫描与下单封装：支持 `1000*` 倍数合约（仍强校验两所价格偏差 `<= maxPriceDivergencePct` 防 `1000PEPE`/`PEPE` 错配）、`force: 'post_only'`、`POST /api/v2/mix/order/modify-order`、`batch-place-order`/`batch-cancel-orders`、`set-leverage`、`orders-pending` 分页查单；
+  - 公开 WS：常驻 `wss://ws.bitget.com/v2/ws/public`（`USDT-FUTURES`），订阅 `books1`（仅 EMA 基差）与 `trade`（影子真实撮合），带 30s ping/pong 与看门狗；
+  - 私有 WS：`wss://ws.bitget.com/v2/ws/private`，订阅 `orders`，严格按 `cw` 前缀过滤（不干扰原生跨所 `pa1*`）。
+
+### 3.2 跨所同币种对冲与 L205 多账号裁决
+
+- **L205 占用键**：统一升级为 `(venue, accountId, symbol)`：
+  - 当 `binanceSource === 'oil'` 时，Gate 与 Bitget 对同一 `symbol` 的 Binance 占用在 `src/service/cex-wick-claims.ts` 中维护引用来源集合 `{ gate, bitget }`，两所均释放后才归还 `binance:<oilUid>:<symbol>`；
+  - 当 `bitget.source === 'platform'` 时，Bitget 接针申请 `bitget:<bitgetUid>:<symbol>`，与 `native-spread` 的 Bitget 规则及 `locks` 双向互斥；
+  - 仍保留 `oilSwitchBlockers` 与 `apyx.peerBusySymbols` 联动，新增 `bitgetAccount.beforeChange` 守卫。
+- **Binance 对冲队列**：`WickHedger` 按 Binance `symbol` 串行队列执行，允许 `gate:X` 和 `bitget:X` 独立建仓、互不覆盖；远端未归属持仓核对汇总两所在 `symbol` 上的全部活跃实盘净对冲量。
+
+### 3.3 费率、配置与独立数据库
+
+- **费用口径（`src/cex-wick/pnl.ts`）**：
+  - `totalFees = catchOpenFee + catchCloseFee + binanceOpenFee + binanceCloseFee`；
+  - 优先采用交易所回报真实手续费，回退使用仓位创建时快照的 `venue.makerFeeRate` / `venue.takerFeeRate` 与 `BINANCE_TAKER_FEE_RATE (0.0004)`；平仓时 `GTX` 按 `makerFeeRate`、`IOC`/`MARKET` 按 `takerFeeRate` 计费。
+- **影子真实度修复**：
+  - `handleVenueBookTicker` 与 `WickUnwinder` 彻底移除任何触发影子成交的调用；
+  - 影子开仓与平仓仅由公开逐笔成交 `handleVenueTrade` 按方向穿价和 `min(remaining, trade.qty)` 触发；
+  - 影子对冲经 `sleepWithSignal(config.shadowHedgeDelayMs, signal)`（默认 `75ms`）后读取 `receivedAt >= triggerAt` 的最新 Binance WS 报价（超时回退 REST/当前最新价），再叠加 `shadowHedgeSlipBps`（默认 `2 bps`），并在遥测与录制里落盘 `adverseSelectionBps`。
+- **独立库与凭据文件**：
+  - `<data>/cex-wick.sqlite`（`user_version = 1`，全表含 `venue` 列，仓位列通用化为 `catch_*`）；
+  - `<data>/cex-wick-recording.sqlite`（`RecordingVenueCode: 0=binance, 1=gate, 2=bitget`）；
+  - `<data>/cex-wick-credentials.json`（`0o600` 原子写 + L207 指纹校验）与 `<data>/cex-wick-account.json`；
+  - 可选 `config.json` 托管块 `cexWick`，对应 `secrets.json` 键名 `cexWickGate`、`cexWickBitget`、`cexWickBinance`（避开旧 CrossEx 禁用的顶层 `gate` 键）。
+
+---
+
+## 4. 分阶段实施与验证计划
+
+为遵守单会话 `<200k` 规范，后续编码在新开的干净会话中按 4 个阶段推进（全部完成后打基线 commit `R1_SHA`，再另开独立审查与发布会话）：
+
+### 编码阶段 1：双所适配器（Gate & Bitget）
+- 实现 `src/cex-wick/venues/{types,gate-rest,gate-feed,gate-private,gate-adapter,bitget-rest,bitget-feed,bitget-private,bitget-adapter}.ts`。
+- 验收：`pnpm check` + `test/cex-wick-venues.test.ts`（离线替身覆盖签名、Gate 正负张数与 `quanto_multiplier`、Bitget `post_only`/改单、`1000*` 偏差拦截、双所 `isBuyerMaker` 映射、WS 断连静默重连与私有前缀过滤）。
+
+### 编码阶段 2：`src/cex-wick/` 核心引擎、影子修复与独立 Worker
+- 实现 `src/cex-wick/` 全部核心模块、SQLite 存储、影子录制压缩与 Worker 线程协议。
+- 验收：`pnpm check` + `test/cex-wick{,-feeds,-orders,-recording,-setup}.test.ts`（覆盖：纯 `bookTicker` 穿价 0 成交、真实 `trade` 方向与部分量撮合、75ms RTT 后取新 Binance 价与 `adverseSelectionBps`、双所同币种并发接针串行对冲、单所故障隔离、冷启动与未结对冲恢复）。
+
+### 编码阶段 3：服务装配、多所 L205 隔离与移除 `aster-wick`
+- 新建 `src/service/cex-wick{,-config,-thread,-claims}.ts`，接入 `main.ts`/`config.ts`/告警/日报/只读视图/回滚规则；实现 Bitget 复用双向 L205 与 `beforeChange` 守卫；兼容忽略旧 `asterWick` 配置与文件；删除 `src/aster-wick/`、`src/service/aster-wick*.ts` 及旧测试；更新 `test/architecture.test.ts` Worker 白名单。
+- 验收：`pnpm check` + 定向测试 `cex-wick-claims`/`cex-wick-thread`/`architecture`/`config-retired-pairs`/`service`/`feishu-alerts`/`module-routes`/`module-switch`/`read-token`/`read-view`/`rollback-preview`/`daily-report-collector`/`apyx`。
+
+### 编码阶段 4：前端页面、文档归档与浏览器验收
+- 新建 `web/src/{CexWickPage,CexWickSetup}.tsx`、`web/src/cex-wick-form.ts`、`scripts/dev-cex-wick.ts`、`web/test/cex-wick-form.test.mjs`、`web/browser/cex-wick.test.mjs`（删旧 `AsterWick*` 与 `dev-aster-wick.ts`）；更新路由、导航、样式与测试；归档 `docs/aster-wick.md` 至 `docs/archive/aster-wick.md` 并同步 `AGENTS.md`/`README.md`/`docs/frontend.md`/`docs/feishu-alerts.md`/`docs/live-results.md`/`scripts/test-durations.json`。
+- 验收：`pnpm check` + `pnpm build:web` + `web/test/cex-wick-form.test.mjs` + `scripts/dev-cex-wick.ts` 离线启动/接口冒烟 + `web/browser/cex-wick.test.mjs`（无头 Chrome 1280×800 与 390×844 双视口全流程验收，零控制台/CSP 报错与零横向溢出）。
+
+---
+
+## 5. 待在真实账户上实测核对的事项（同步登记至 `docs/live-results.md`）
+
+1. **Gate USDT 永续接口实盘语义**：经典账户 vs 统一账户判定、全仓杠杆 `POST /futures/usdt/positions/{contract}/leverage?leverage=0&cross_leverage_limit=N`、`tif: 'poc'` 穿盘拒单错误码、`PUT /futures/usdt/orders/{id}` 改单行为，以及 `futures.orders`/`futures.usertrades` 推送字段与 `text` 截断。
+2. **Gate 合约乘数与精度**：含小数 `quanto_multiplier`（如 `0.1`/`10`/`1000`）与 `X-Gate-Size-Decimal` 的真实张数步长对齐。
+3. **Bitget 永续 GTX 与改单语义**：`force: 'post_only'` 穿盘拒单码、`modify-order` 对 `clientOid`/`orderId` 的影响、`wss://ws.bitget.com/v2/ws/private` `orders` 频道真实延时与费用字段（`feeDetail`）。
+4. **Bitget 复用平台账户双向 L205**：与 `native-spread` 共用 `<data>/bitget-account.json` 时，核实 `pa1*` 与 `cw*` 互不误认、同标的 409 拦截与 `beforeChange` 保护。
+5. **修准后影子 vs 小额实盘校准**：跑满 24–72h 影子后用小额实盘核对 Gate/Bitget 真实排队率与 `adverseSelectionBps`，微调默认距离（70/80/100 bps）与 `shadowHedgeDelayMs`。

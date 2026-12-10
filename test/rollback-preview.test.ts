@@ -254,7 +254,7 @@ test('回退规则表：README 行与规则双向对应，id 唯一、版本已�
   assert.ok(ROLLBACK_RULES.every(rule => !newer(rule.before, ROLLBACK_KNOWN_RELEASES_THROUGH)));
   // Rules past the review mark are only the ones registered ahead with their own change (the ASTER pairs' removal); the
   // range between stays an unreviewed item until it is reviewed one by one.
-  assert.deepEqual(ROLLBACK_RULES.filter(rule => newer(rule.before, ROLLBACK_RULES_REVIEWED_THROUGH)).map(rule => rule.id), ['retired-pairs-accounts', 'retired-pairs-empty-config']);
+  assert.deepEqual(ROLLBACK_RULES.filter(rule => newer(rule.before, ROLLBACK_RULES_REVIEWED_THROUGH)).map(rule => rule.id), ['cex-wick-config', 'cex-wick-page', 'retired-pairs-accounts', 'retired-pairs-empty-config']);
 });
 
 test('回退预览：v0.205.0 回到 v0.204.0 时仍有 Hyperliquid 账户文件即阻断', () => {
@@ -365,6 +365,14 @@ test('回退预览：Apyx 在 v0.185.0 与 v0.194.0 的边界按目标版本区�
   assert.equal(item(old, 'apyx-exec-v1').verdict, 'unknown');
   assert.equal(item(report('v0.202.0', 'v0.190.0', apyx), 'apyx-cow-vault-v2').verdict, 'blocking');
   assert.equal(item(report('v0.202.0', 'v0.190.0'), 'apyx-cow-vault-v2').verdict, 'compatible');
+
+  // CEX 接针：v0.259.0 回退到 v0.258.2 时存在 cexWick 配置/密钥块判阻断，页面凭据文件判未知需人工核对
+  const cexCfg = item(report('v0.259.0', 'v0.258.2', facts({ config: { cexWick: { binanceSource: 'oil' } }, secretKeys: ['cexWickGate'] })), 'cex-wick-config');
+  assert.equal(cexCfg.verdict, 'blocking');
+  const cexPage = item(report('v0.259.0', 'v0.258.2', facts({ dataFiles: withFiles('cex-wick-credentials.json') })), 'cex-wick-page');
+  assert.equal(cexPage.verdict, 'unknown');
+  assert.equal(item(report('v0.259.0', 'v0.258.2'), 'cex-wick-config').verdict, 'compatible');
+  assert.equal(item(report('v0.259.0', 'v0.258.2'), 'cex-wick-page').verdict, 'compatible');
 
   // DEX off and no Aster wick: the Apyx rule is still crossed and stays unknown when the data directory is unreadable.
   const dexOff = report('v0.185.0', 'v0.184.1', facts({ config: { varLighter: false }, dataFiles: null }));

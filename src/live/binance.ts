@@ -13,7 +13,7 @@ import { ShapeError, amount, cacheBounded, checkedOrderId, describe, hedgeClose,
 export type { LiveCredentials } from './values.ts';
 export interface BinanceConnectorOptions {
   nativeSpreads?: boolean;
-  /** Optional opt-in for exact same-multiplier crypto USDT perpetuals (e.g. 1000SHIBUSDT) used by aster-wick. */
+  /** Optional opt-in for exact same-multiplier crypto USDT perpetuals (e.g. 1000SHIBUSDT) used by cex-wick. */
   allowMultiplierCrypto?: boolean;
   /** Optional opt-in for all Binance TRADIFI_PERPETUAL equity/ETF USDT contracts used by exdiv-arb. */
   allowTradfiPerpetual?: boolean;

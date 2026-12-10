@@ -147,10 +147,10 @@ test('已下线的 aster-gtx 域留在会话存储里的原号不读、不挡同
   const stale = crypto.randomUUID();
   sessionStorage.setItem(`tp:pending-trade:v1:${location.pathname}:aster-gtx`, JSON.stringify([{ operation: 'start', requestId: stale, previewId: 'p' }]));
   f.setReply(() => Response.json({ state: 'running' }));
-  assert.deepEqual(await submitDomainTrade('aster-wick', 'start', f.send, { accepts: reply => reply?.state === 'running' }),
+  assert.deepEqual(await submitDomainTrade('cex-wick', 'start', f.send, { accepts: reply => reply?.state === 'running' }),
     { state: 'submitted', value: { state: 'running' } });
   assert.equal(f.posts.length, 1);
   assert.notEqual(f.posts[0].requestId, stale);
   assert.deepEqual(f.reads, []);
-  assert.deepEqual(f.pending('aster-wick'), []);
+  assert.deepEqual(f.pending('cex-wick'), []);
 });

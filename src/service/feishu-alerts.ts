@@ -4,10 +4,10 @@
 import { DatabaseSync } from 'node:sqlite';
 import { ContractError, exactKeys } from '../contracts.ts';
 
-export type AlertGroup = 'system' | 'aster-wick' | 'apyx' | 'exdiv-arb' | 'trading' | 'options' | 'dex' | 'mev';
+export type AlertGroup = 'system' | 'cex-wick' | 'apyx' | 'exdiv-arb' | 'trading' | 'options' | 'dex' | 'mev';
 
 export const ALERT_GROUPS: Record<AlertGroup, string> = {
-  system: '系统与服务', 'aster-wick': 'Aster 接针', apyx: 'Apyx 脱锚执行', 'exdiv-arb': '除息套利', trading: '双腿交易（原油、海力士、金油、原生跨所）', options: '期权',
+  system: '系统与服务', 'cex-wick': 'CEX 接针', apyx: 'Apyx 脱锚执行', 'exdiv-arb': '除息套利', trading: '双腿交易（原油、海力士、金油、原生跨所）', options: '期权',
   dex: 'DEX 价差', mev: 'MEV 套利',
 };
 
@@ -25,8 +25,8 @@ export const ALERT_CATEGORIES = [
   { id: 'health-outage', group: 'system', name: '依赖不可用', detail: '行情服务、DEX 价差服务、页面控制面不可用，永续行情断流，以及“仍未恢复”的重复提醒', critical: true },
   { id: 'health-recovery', group: 'system', name: '依赖恢复与重启', detail: '上述依赖恢复；行情服务、DEX 价差服务已重启', critical: false },
   { id: 'read-token', group: 'system', name: '只读令牌到期提醒', detail: '只读接口令牌到期前 7 天与 1 天的提醒', critical: false },
-  { id: 'aster-wick-fault', group: 'aster-wick', name: 'Aster 接针异常与熔断', detail: '对冲失败、裸露敞口转人工、日亏熔断、连亏暂停、行情/用户流断连急撤、一键急停、重启自动恢复拦截', critical: true },
-  { id: 'aster-wick-progress', group: 'aster-wick', name: 'Aster 接针启动与成交', detail: '账户录入与移除、启动与重启自动恢复、接针成交并完成对冲、回归平仓收益汇总', critical: false },
+  { id: 'cex-wick-fault', group: 'cex-wick', name: 'CEX 接针异常与熔断', detail: '对冲失败、裸露敞口转人工、日亏熔断、连亏暂停、行情/私有流断连急撤、一键急停、重启自动恢复拦截', critical: true },
+  { id: 'cex-wick-progress', group: 'cex-wick', name: 'CEX 接针启动与成交', detail: '账户录入与移除、启动与重启自动恢复、接针成交并完成对冲、回归平仓收益汇总', critical: false },
   { id: 'apyx-fault', group: 'apyx', name: 'Apyx 执行异常与熔断', detail: 'STRC 对冲失败、裸露敞口转人工、急跌撤单熔断、CR 骤降或下限熔断、基本面异常熔断、健康因子预警与紧急降杠杆、链上重组孤立、Morpho 外部强平、日亏熔断、CoW 连续异常与一键急停', critical: true },
   { id: 'apyx-progress', group: 'apyx', name: 'Apyx 成交与钱包操作', detail: '启动运行、热钱包录入与移除、链上授权发出、CoW 接针成交并完成对冲、回归平仓收益汇总', critical: false },
   { id: 'exdiv-arb-fault', group: 'exdiv-arb', name: '除息套利对冲异常与人工核对', detail: '双腿建仓/平仓首腿不确定、次腿对冲失败或部分成交转人工、合约锁定提醒', critical: true },

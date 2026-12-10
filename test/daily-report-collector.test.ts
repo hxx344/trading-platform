@@ -322,7 +322,7 @@ test('采集器与真实模块接线：单日快照实时口径隔离、全部�
         alertsSummary: { enabled: true, recentCount: 2 },
       }),
     },
-    asterWick: { state: () => ({ setup: { stage: 'none', error: null } }) },
+    cexWick: { state: () => ({ setup: { stage: 'none', error: null } }) },
     dexForward: async req => {
       if (req.path === 'state') return { status: 200, body: { rows: [{ key: 'k1', symbol: 'NVDA', enabled: true, mid: 12.5, gate: { blocker: '保证金不足', attention: true, reached: true, deviation: 18, expectedNetBps: 7 }, position: null }], orphans: [], trading: { on: true, pairs: ['k1'], open: 1, openNotionalUsd: 2000, todayNetUsd: 42 } } };
       if (req.path === 'live') return { status: 200, body: { settings: { on: true }, halt: null, paused: {}, positions: [{ id: 'pos-1', symbol: 'NVDA', direction: 'shortA', state: 'open', step: 'settle', singleLeg: false, netUsd: null, note: '', cloid: '0x11112222333344445555666677778888' }], marks: { 'pos-1': { netUsd: 12.5, pnlBps: 6.2, entrySpread: 19.4 } }, todayNetUsd: 42, totals: { trades: 2, netUsd: 42, wins: 2 } } };
@@ -406,8 +406,8 @@ test('采集器与真实模块接线：单日快照实时口径隔离、全部�
   // Dependency history only counts state==='open' as ongoing (unknown restart-closed is excluded)
   assert.equal((collected.payload.system?.dependencyEvents24h as { ongoing: number }).ongoing, 1);
 
-  // Unconfigured asterWick & mev are marked disabled
-  assert.equal(collected.facts.sources.find(s => s.id === 'asterWick')?.status, 'disabled');
+  // Unconfigured cexWick & mev are marked disabled
+  assert.equal(collected.facts.sources.find(s => s.id === 'cexWick')?.status, 'disabled');
   assert.equal(collected.facts.sources.find(s => s.id === 'mev')?.status, 'disabled');
 
   // Verify real module structures are faithfully projected
@@ -549,9 +549,9 @@ test('日报专项修复回归：DEX report-summary、跨所持仓 waitMs/unsupp
       items: [
         { at: NOW - 300_000, text: '告警：【服务停止】收到停止信号，正常退出' },
         { at: NOW - 290_000, text: '告警：【服务启动】trading-platform 0.217.0 已启动' },
-        { at: NOW - 280_000, text: '告警：【Aster 接针已自动恢复】已恢复监听' },
+        { at: NOW - 280_000, text: '告警：【CEX 接针已自动恢复】已恢复监听' },
         { at: NOW - 270_000, text: '告警：【服务启动】但依赖初始化失败（真实故障不可被过滤）' },
-        { at: NOW - 260_000, text: '告警：【Aster 接针自动恢复已阻止】存在未结清仓位' },
+        { at: NOW - 260_000, text: '告警：【CEX 接针自动恢复已阻止】存在未结清仓位' },
       ],
     }),
     hynixState: () => ({

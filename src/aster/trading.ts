@@ -1,4 +1,4 @@
-// Real ASTER trading connector for Aster 接针 (docs/aster-wick.md). Every call is made with the named account's own API
+// Real ASTER trading connector (historically added for Aster 接针; ASTER native-spread / manual tools remain supported).
 // wallet. The ADL methods that served the retired ASTER pairs went with them (docs/pair-removal.md).
 import { VenueError, type CallOptions, type SendOptions, type VenueErrorKind } from '../connector.ts';
 import { cmp, decimal, isZero } from '../decimal.ts';
@@ -488,7 +488,7 @@ export class AsterTradingConnector {
     }, false);
   }
 
-  /** Every position row of the account (Aster 接针's position checks, normal priority). */
+  /** Every position row of the account (normal priority). */
   async positions(accountId: string, { signal }: CallOptions): Promise<unknown> {
     const risk = await this.read(accountId, '/fapi/v3/positionRisk', {}, 5, signal, 'normal');
     return this.shaped(() => ({

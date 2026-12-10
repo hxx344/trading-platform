@@ -7,7 +7,7 @@ import { newRequestId } from './request-ids.ts';
 
 // The retired ASTER pairs' `aster-gtx` domain is gone (docs/pair-removal.md): its session key is never read again, so a
 // leftover original there is dropped with the tab and blocks nothing.
-type Domain = Extract<TradeRequestDomain, 'aster-wick' | 'apyx' | 'options' | 'mev' | 'exdiv-arb'>;
+type Domain = Extract<TradeRequestDomain, 'cex-wick' | 'apyx' | 'options' | 'mev' | 'exdiv-arb'>;
 export type PendingDomainRequest = {
   operation: string; requestId: string; stopTarget?: string; retained?: boolean; volatile?: boolean;
 };

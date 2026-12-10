@@ -1,0 +1,429 @@
+// Worker-thread bridge, crash cleanup, L205 integration, and multi-venue setup lifecycle tests for cex-wick.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { Worker } from 'node:worker_threads';
+import { wickSessionHash } from '../src/cex-wick/engine.ts';
+import { openWickLedgerReader, openWickStore } from '../src/cex-wick/store.ts';
+import { runWickWorker, type WickWorkerBuild } from '../src/cex-wick/worker-main.ts';
+import { WICK_WORKER_EXIT_INVALID, WICK_WORKER_KIND, type WickWorkerData } from '../src/cex-wick/worker-protocol.ts';
+import type { CatchVenueAdapter } from '../src/cex-wick/venues/types.ts';
+import { ContractError, accountKey, type AccountBinding } from '../src/contracts.ts';
+import type { RunContext } from '../src/executor-module.ts';
+import { openCexWick } from '../src/service/cex-wick.ts';
+import { WickEngineThread, wickWorkerOptions, type SpawnWickWorker, type WickWorkerLike } from '../src/service/cex-wick-thread.ts';
+import { fakeBuild, type FakeEngineHandle, type FakeEngineOptions } from './fixtures/cex-wick-fake-engine.ts';
+
+const OIL_BINANCE: AccountBinding = {
+  venue: 'binance',
+  environment: 'mainnet',
+  accountId: '20001234',
+  accountMode: 'portfolio-margin',
+  credentialVersion: 1,
+};
+
+const PLAT_BITGET_UID = 'bg-plat-8899';
+
+const tempDir = () => mkdtempSync(join(tmpdir(), 'tp-cex-wick-thread-'));
+const cleanDir = (dir: string) => { try { rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ } };
+const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+async function waitFor(check: () => boolean, label = '条件', timeoutMs = 5_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!check()) {
+    if (Date.now() > deadline) throw new Error(`等待超时：${label}`);
+    await sleep(10);
+  }
+}
+
+function workerData(dir: string): WickWorkerData {
+  return {
+    kind: WICK_WORKER_KIND,
+    dataDir: dir,
+    managed: true,
+    allowAutoResume: true,
+    credentialsFingerprint: null,
+    gate: {
+      accountName: 'gate-1',
+      source: 'dedicated',
+      accountId: 'gate-uid-1',
+      credentials: { apiKey: 'gk1', apiSecret: 'gs1' },
+    },
+    bitget: {
+      accountName: 'bg-1',
+      source: 'platform',
+      accountId: PLAT_BITGET_UID,
+      credentials: { apiKey: 'bk1', apiSecret: 'bs1', passphrase: 'bp1' },
+    },
+    binanceSource: 'dedicated',
+    binanceBinding: OIL_BINANCE,
+    binanceCredentials: { apiKey: 'bnk1', apiSecret: 'bns1' },
+  };
+}
+
+function inThread(build: WickWorkerBuild) {
+  const spawned: { data: WickWorkerData; crash(message?: string): void; worker: WickWorkerLike }[] = [];
+  const spawn: SpawnWickWorker = data => {
+    const toMain = new EventEmitter();
+    const toWorker = new EventEmitter();
+    let dead = false;
+    const deliver = (target: EventEmitter, message: unknown) => {
+      const copy = structuredClone(message);
+      setImmediate(() => { if (!dead) target.emit('message', copy); });
+    };
+    const worker: WickWorkerLike = {
+      postMessage: message => { if (!dead) deliver(toWorker, message); },
+      on: ((event: string, listener: (...args: unknown[]) => void) => {
+        toMain.on(event, listener);
+        return worker;
+      }) as WickWorkerLike['on'],
+      terminate: async () => {
+        if (!dead) {
+          dead = true;
+          toWorker.emit('message', { type: 'stop' });
+          setImmediate(() => toMain.emit('exit', 1));
+        }
+        return 1;
+      },
+    };
+    const port = {
+      postMessage: (message: unknown) => { if (!dead) deliver(toMain, message); },
+      on: (event: string, listener: (message: unknown) => void) => { toWorker.on(event, listener); return port; },
+    };
+    void runWickWorker(port, data, build).then(code => setImmediate(() => {
+      if (dead) return;
+      dead = true;
+      toMain.emit('exit', code);
+    }));
+    spawned.push({
+      data,
+      worker,
+      crash: (message = 'worker crashed') => {
+        dead = true;
+        toWorker.emit('message', { type: 'stop' });
+        toMain.emit('error', new Error(message));
+        toMain.emit('exit', 1);
+      },
+    });
+    return worker;
+  };
+  return { spawn, spawned };
+}
+
+function runContext() {
+  let stopped = false;
+  const waiters = new Set<() => void>();
+  const ctx: RunContext = {
+    stopped: () => stopped,
+    notReady: () => null,
+    pause: ms => new Promise<void>(resolve => {
+      if (stopped) { resolve(); return; }
+      const done = () => { waiters.delete(done); resolve(); };
+      waiters.add(done);
+      setTimeout(done, ms).unref?.();
+    }),
+  };
+  return { ctx, stop() { stopped = true; for (const wake of [...waiters]) wake(); } };
+}
+
+function executorDb(): DatabaseSync {
+  const db = new DatabaseSync(':memory:');
+  db.exec(`
+    CREATE TABLE locks (resource TEXT PRIMARY KEY, job_id TEXT NOT NULL);
+    CREATE TABLE native_spread_rules (id TEXT PRIMARY KEY, json TEXT NOT NULL, ended INTEGER NOT NULL DEFAULT 0);
+  `);
+  return db;
+}
+
+test('WickEngineThread：环境变量仅保留代理（L211）、无效 workerData 退出码 2', async () => {
+  const dir = tempDir();
+  try {
+    const opts = wickWorkerOptions(workerData(dir), {
+      HTTP_PROXY: 'http://127.0.0.1:7890',
+      ALL_PROXY: 'socks5://127.0.0.1:7891',
+      BINANCE_SECRET: 'must-not-leak',
+      PA_SESSION_SECRET: 'must-not-leak',
+    });
+    assert.deepEqual(opts.execArgv, []);
+    assert.deepEqual(opts.env, { HTTP_PROXY: 'http://127.0.0.1:7890', ALL_PROXY: 'socks5://127.0.0.1:7891' });
+
+    const badExit = await new Promise<number>(resolve => {
+      const w = new Worker(new URL('../src/cex-wick/worker-main.ts', import.meta.url), {
+        workerData: { kind: WICK_WORKER_KIND, invalid: true },
+        execArgv: [],
+      });
+      w.once('exit', resolve);
+    });
+    assert.equal(badExit, WICK_WORKER_EXIT_INVALID);
+  } finally {
+    cleanDir(dir);
+  }
+});
+
+test('WickEngineThread：真实 Worker 线程就绪、读镜像、编号写与挂起排空强杀', async () => {
+  const dir = tempDir();
+  try {
+    const spawnFixture = (fake: FakeEngineOptions): WickWorkerLike => new Worker(
+      new URL('./fixtures/cex-wick-worker-fixture.ts', import.meta.url),
+      wickWorkerOptions({ ...workerData(dir), fake } as never),
+    );
+
+    const t1 = new WickEngineThread(spawnFixture({ mode: 'live', quoteSymbols: { gate: ['SOLUSDT'] } }), {
+      log: () => undefined,
+      notify: () => undefined,
+    });
+    let t2: WickEngineThread | null = null;
+    try {
+      assert.equal(await t1.ready, true);
+      assert.deepEqual(t1.mirror?.orderSymbols.byVenue.gate, ['SOLUSDT']);
+
+      const reply = await t1.write('start', [{ requestId: 'req-1', mode: 'shadow' }, 'sess-a']) as { status: string };
+      assert.equal(reply.status, 'shadow');
+      await assert.rejects(
+        () => t1.write('saveConfig', [{ requestId: 'req-2', expectedRevision: 99, config: {} }, 'sess-a']),
+        (err: unknown) => err instanceof ContractError && err.status === 409 && err.code === 'revision_conflict',
+      );
+      const exit1 = await t1.waitExit(3_000);
+      assert.deepEqual([exit1.controlled, exit1.terminated], [true, false]);
+
+      // Worker whose drain hangs must be terminated and marked uncontrolled
+      t2 = new WickEngineThread(spawnFixture({ hangDrain: true }), { log: () => undefined, notify: () => undefined });
+      assert.equal(await t2.ready, true);
+      const exit2 = await t2.waitExit(60);
+      assert.deepEqual([exit2.controlled, exit2.terminated], [false, true]);
+    } finally {
+      if (!t1.hasExited) await t1.waitExit(50);
+      if (t2 && !t2.hasExited) await t2.waitExit(50);
+    }
+  } finally {
+    cleanDir(dir);
+  }
+});
+
+test('openCexWick：Worker 崩溃后按所清理挂单、保留脏所 L205 占用并收缩干净所占用', async () => {
+  const dir = tempDir();
+  const db = executorDb();
+  let handle: FakeEngineHandle | null = null;
+  const alerts: { category: string; text: string }[] = [];
+  const cancelCalls: string[] = [];
+
+  try {
+    openWickStore(dir, () => 1_000, {
+      gateAccountId: 'gate-uid-1',
+      gateSource: 'dedicated',
+      bitgetAccountId: PLAT_BITGET_UID,
+      bitgetSource: 'platform',
+      binanceSource: 'oil',
+      binanceAccountId: OIL_BINANCE.accountId,
+    }).close();
+
+    const rig = inThread(fakeBuild({
+      mode: 'live',
+      forcedClaims: ['gate:WIFUSDT', 'bitget:ETHUSDT'],
+      quoteSymbols: { gate: ['WIFUSDT'], bitget: ['ETHUSDT'] },
+    }, h => { handle = h; }));
+
+    const runner = runContext();
+    const mgr = openCexWick({
+      config: {
+        gate: { source: 'dedicated', accountId: 'gate-uid-1' },
+        bitget: { source: 'platform' },
+        binanceSource: 'oil',
+      },
+      managedGateCredentials: { apiKey: 'gk', apiSecret: 'gs' },
+      oilBinanceBinding: OIL_BINANCE,
+      oilBinanceCredentials: { apiKey: 'bk', apiSecret: 'bs' },
+      platformBitgetCredentials: () => ({
+        userId: PLAT_BITGET_UID,
+        apiKey: 'bg-k',
+        apiSecret: 'bg-s',
+        passphrase: 'bg-p',
+        credentialVersion: 1,
+      }),
+      executorDb: db,
+    }, dir, {
+      engineThread: 'auto',
+      spawnEngineWorker: rig.spawn,
+      locks: async () => ({ release: () => undefined }),
+      createAdapters: () => ({
+        gate: {
+          venue: 'gate',
+          orderPrefix: 't-cw',
+          allOpenOrdersDetailed: async () => [],
+          cancelAllOpenOrders: async (symbol: string) => { cancelCalls.push(`gate:${symbol}`); },
+          cancelOrder: async () => undefined as never,
+        } as unknown as CatchVenueAdapter,
+        bitget: {
+          venue: 'bitget',
+          orderPrefix: 'cw',
+          allOpenOrdersDetailed: async () => {
+            // Simulate ETHUSDT order still lingering on Bitget during crash recheck
+            return cancelCalls.includes('recheck-bitget-clean') ? [] : [{
+              venue: 'bitget',
+              symbol: 'ETHUSDT',
+              clientOrderId: 'cw1234',
+              orderId: 'oid-1',
+              side: 'buy',
+              positionSide: 'BOTH',
+              price: '2000',
+              quantity: '0.1',
+              filledQuantity: '0',
+              status: 'open',
+            }];
+          },
+          cancelAllOpenOrders: async (symbol: string) => { cancelCalls.push(`bitget:${symbol}`); },
+          cancelOrder: async () => undefined as never,
+        } as unknown as CatchVenueAdapter,
+      }),
+      crashCancelRetryDelaysMs: [1],
+      workerExitWaitMs: 500,
+    }, {
+      log: () => undefined,
+      notify: (category, text) => alerts.push({ category, text }),
+    });
+
+    const loopDone = mgr.loop(runner.ctx);
+    try {
+      await waitFor(() => mgr.views.state().setup.stage === 'ready' && handle !== null, 'worker ready');
+      assert.equal(mgr.usesOilBinance(), true);
+      assert.equal(mgr.usesPlatformBitget(), true);
+      assert.equal(mgr.busySymbols().binance.has('WIFUSDT'), true);
+      assert.equal(mgr.busySymbols().bitget.has('ETHUSDT'), true);
+      assert.ok(mgr.platformBitgetChangeBlockers().length > 0);
+      assert.ok(mgr.oilSwitchBlockers().length > 0);
+
+      // Crash worker -> post-crash cancel runs: Gate cleans WIFUSDT (released), Bitget keeps ETHUSDT dirty (preserved)
+      rig.spawned[0]!.crash('oom crash');
+      await waitFor(() => mgr.views.state().setup.stage === 'error', 'post-crash error');
+      assert.ok(alerts.some(a => a.category === 'cex-wick-fault' && a.text.includes('CEX 接针加急')));
+      assert.ok(cancelCalls.includes('gate:WIFUSDT'));
+      assert.ok(cancelCalls.includes('bitget:ETHUSDT'));
+      assert.equal(mgr.busySymbols().gate.has('WIFUSDT'), false, '干净退出的 Gate 占用已回收');
+      assert.equal(mgr.busySymbols().bitget.has('ETHUSDT'), true, '未核清的 Bitget 占用保持冻结');
+    } finally {
+      runner.stop();
+      await mgr.drain();
+      await loopDone;
+    }
+  } finally {
+    db.close();
+    cleanDir(dir);
+  }
+});
+
+test('openCexWick：页面录入双所+Bitget 平台复用校验、确认码更换与移除、编号收据查询', async () => {
+  const dir = tempDir();
+  const db = executorDb();
+  let platBg: { userId: string; apiKey: string; apiSecret: string; passphrase: string; credentialVersion: number } | null = {
+    userId: PLAT_BITGET_UID,
+    apiKey: 'plat-bg-key',
+    apiSecret: 'plat-bg-sec',
+    passphrase: 'plat-bg-pass',
+    credentialVersion: 1,
+  };
+  const rig = inThread(fakeBuild({ mode: 'shadow' }));
+  const runner = runContext();
+
+  try {
+    const mgr = openCexWick({
+      oilBinanceBinding: OIL_BINANCE,
+      oilBinanceCredentials: { apiKey: 'oil-bn-key', apiSecret: 'oil-bn-sec' },
+      platformBitgetCredentials: () => platBg,
+      executorDb: db,
+    }, dir, {
+      engineThread: 'auto',
+      spawnEngineWorker: rig.spawn,
+      locks: async () => ({ release: () => undefined }),
+      verifyGateAccount: async () => ({ userId: 'gate-uid-88' }),
+      verifyBitgetAccount: async () => ({ userId: 'bg-ded-99' }),
+    }, {
+      log: () => undefined,
+      notify: () => undefined,
+    });
+
+    const loopDone = mgr.loop(runner.ctx);
+    try {
+      assert.equal(mgr.views.state().setup.stage, 'none');
+
+      await mgr.views.setup({
+        gate: { source: 'dedicated', accountName: 'gate-main', apiKey: 'gk-live', apiSecret: 'gs-live' },
+        bitget: { source: 'platform', accountName: 'bg-plat' },
+        binanceSource: 'oil',
+      });
+      await waitFor(() => mgr.views.state().setup.stage === 'ready', 'page setup ready');
+
+      const s1 = mgr.views.state().setup;
+      assert.equal(s1.gate.configured, true);
+      assert.equal(s1.gate.source, 'dedicated');
+      assert.equal(s1.bitget.configured, true);
+      assert.equal(s1.bitget.source, 'platform');
+      assert.equal(s1.binanceSource, 'oil');
+      assert.equal(existsSync(join(dir, 'cex-wick-credentials.json')), true);
+      assert.equal(readFileSync(join(dir, 'cex-wick-credentials.json'), 'utf8').includes('gk-live'), true);
+
+      // Worker ledger receipt lookup from main thread
+      const store = openWickStore(dir);
+      store.saveCommand({
+        requestId: 'cmd-1',
+        operation: 'start',
+        digest: 'digest-1',
+        state: 'accepted',
+        rejectionCode: null,
+        responseJson: JSON.stringify({ status: 'shadow' }),
+        referenceKind: 'cex-wick-session',
+        referenceId: 'cw-s-1',
+        sessionDigest: wickSessionHash('sess-1'),
+        acceptedAt: 1000,
+      });
+      store.close();
+      const rec = mgr.views.tradeRequestStatus('start', 'cmd-1', 'sess-1');
+      assert.equal(rec.state, 'accepted');
+      const foreignRec = mgr.views.tradeRequestStatus('start', 'cmd-1', 'other-sess');
+      assert.equal(foreignRec.state, 'unknown');
+
+      // Wrong confirm rejected, valid single-venue UID confirm swaps to dedicated Bitget only
+      await assert.rejects(
+        () => mgr.views.setup({
+          bitget: { source: 'dedicated', accountName: 'bg-ded', apiKey: 'bk2', apiSecret: 'bs2', passphrase: 'bp2' },
+          binanceSource: 'dedicated',
+          binanceAccountId: '30001122',
+          binanceAccountMode: 'standard',
+          binanceApiKey: 'bnk2',
+          binanceApiSecret: 'bns2',
+          confirm: 'wrong-token',
+        }),
+        (err: unknown) => err instanceof ContractError && err.status === 409 && err.code === 'exists',
+      );
+      await mgr.views.setup({
+        bitget: { source: 'dedicated', accountName: 'bg-ded', apiKey: 'bk2', apiSecret: 'bs2', passphrase: 'bp2' },
+        binanceSource: 'dedicated',
+        binanceAccountId: '30001122',
+        binanceAccountMode: 'standard',
+        binanceApiKey: 'bnk2',
+        binanceApiSecret: 'bns2',
+        confirm: PLAT_BITGET_UID,
+      });
+      await waitFor(() => mgr.views.state().setup.stage === 'ready' && mgr.views.state().setup.binanceSource === 'dedicated', 'swapped to dedicated');
+      assert.equal(mgr.usesPlatformBitget(), false);
+      assert.equal(mgr.usesOilBinance(), false);
+
+      // Reset with verified UID removes credentials file cleanly
+      await mgr.views.reset({ confirm: 'bg-ded-99' });
+      assert.equal(mgr.views.state().setup.stage, 'none');
+      assert.equal(existsSync(join(dir, 'cex-wick-credentials.json')), false);
+      assert.equal(openWickLedgerReader(dir)?.command('cmd-1')?.requestId, 'cmd-1');
+
+      platBg = null;
+    } finally {
+      runner.stop();
+      await mgr.drain();
+      await loopDone;
+    }
+  } finally {
+    db.close();
+    cleanDir(dir);
+  }
+});

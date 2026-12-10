@@ -20,7 +20,7 @@ function Weight({ budget }: { budget: ServiceStatus['budget'] | undefined }) {
     <div className="section-head"><h2>请求权重</h2><span className="small-note">ASTER 每分钟请求上限</span></div>
     <div className="execution-live-state">
       <p data-budget-limit>主进程共享的 Aster 客户端每分钟上限：{budget ? budget.limitPerMinute : '读取中…'}（config.json 的 budget.limitPerMinute，默认 1200，改后重启服务生效）。</p>
-      <p className="muted">这个客户端现在只在 Aster 接针复用原油 Binance 身份时和接针崩溃后的清理中使用；接针工作线程（每分钟 1800）与原生跨所（每分钟 600）各用独立额度。当前用量见「运行状态」。</p>
+      <p className="muted">这个客户端现在仅由服务保留给共享兼容性检查使用；原 Aster 接针已在 v0.258.0 下线并替换为基于 Gate / Bitget 的 CEX 接针工作线程（原生跨所使用独立额度）。当前用量见「运行状态」。</p>
     </div>
   </section>;
 }

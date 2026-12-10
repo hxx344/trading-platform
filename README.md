@@ -66,7 +66,7 @@ curl -fsSLO https://github.com/hxx344/trading-platform/releases/latest/download/
   - 页面固定有这几页，按配置另有模块页：
     - 「运行状态」（默认首页；后台循环、数据库、主进程共享 Aster 客户端的请求权重、飞书发件箱与定时摘要；开了副服务器巡检心跳时多一栏送达情况）
     - 「日志」（服务日志，与 `journalctl -u trading-platform` 相同，可只看告警与问题；数据目录 `logs.sqlite` 保留 14 天、最多 5 万行，删掉只丢页面上的日志）
-    - 「飞书告警」（按类别开关此前没有页面设置的飞书告警：服务故障、Aster 接针、执行任务、海力士调平、期权、DEX、MEV 等；关闭后只写日志，重新开启不补发，见 [docs/feishu-alerts.md](docs/feishu-alerts.md)）
+    - 「飞书告警」（按类别开关此前没有页面设置的飞书告警：服务故障、CEX 接针、执行任务、海力士调平、期权、DEX、MEV 等；关闭后只写日志，重新开启不补发，见 [docs/feishu-alerts.md](docs/feishu-alerts.md)）
     - 「设置」（从工作台导入、模块开关、飞书定时摘要、只读令牌、登录会话、请求权重说明）
     - 配置了原油执行账户时还多一个「海力士」页（SK 海力士 ADR 与正股的溢价与盘口、持仓、下单预览与实盘确认、任务；同所两腿名义平衡：净敞口读数、可在页面修改的调平线 / 硬上限 / 最小差额、飞书告警与一键单腿调平，阈值存在数据目录的 `hynix.sqlite`；与原油共用执行账户和执行器，见 [docs/hynix.md](docs/hynix.md)）
     - 配置了原油执行账户时多一个「原油」页（价差与盘口、持仓、下单预览与实盘确认、任务与人工处理、自动开平仓，以及原油总盈亏：每分钟记录持仓浮盈亏、每 5 分钟同步资金费 / 平仓盈亏 / 手续费账单，存在数据目录的 `oil-pnl.sqlite`，这个文件打不开时只是不显示盈亏，其余照常）
@@ -97,12 +97,13 @@ curl -fsSLO https://github.com/hxx344/trading-platform/releases/latest/download/
 
 | 回退到早于 | 回退前要做的事 | 说明 | 详见 |
 | --- | --- | --- | --- |
+| v0.259.0 | 配置了 `config.json` `cexWick`、在页面接入过「CEX 接针」或写过密钥 `cexWickGate` / `cexWickBitget` / `cexWickBinance` 的：先在「CEX 接针」页点击「急停全撤」并结清 Gate / Bitget / Binance 全部实盘挂单与持仓，再移除页面账户凭据并删去上述配置与密钥块后回退 | 旧版本不认识 `cexWick` / `cexWickGate` / `cexWickBitget` / `cexWickBinance`，配置检查会失败；`cex-wick-credentials.json` 与 `cex-wick*.sqlite` 旧版本不读，留着即可；已下线的 `aster-wick*.sqlite` 原样保留 | [docs/cex-wick.md](docs/cex-wick.md) |
 | v0.244.0 | 升级后保留的 `config.json` 的 `pairs` 与 `secrets.json` 里配对的三个账户不要删，就不用做什么。删过其中账户的：先把账户补回，或从 `config.json` 删掉 `pairs`。v0.244.0 起首次安装、还没有任何模块的空配置：先加 `"pairs": []` | 下线前的版本按 `pairs` 登记 ASTER 配对：缺少引用的账户时拒绝启动，没有任何模块时要求写 `pairs`。库里的配对（停用）、划转与 ADL 记录和 `aster-unwind.sqlite` 都还在，回退后配对仍为停用 | [docs/pair-removal.md](docs/pair-removal.md) 第 4 节 |
 | v0.209.0 | 开过以太坊主网 MEV 套利（本机托管、页面启用或 `--set-mev-remote` 远端节点）的：先在「MEV 套利」页停止实盘并等待在途交易结清；在主平台执行 `sudo bash install.sh --unset-mev`（页面启用过的同步在设置页签移除 `mev-wallet.json`），远端节点机执行 `sudo bash install-mev-worker.sh --uninstall`，然后回退 | `v0.208.0` 及更早版本按 Base 主网读 MEV 配置且不认 `mode: "remote"` / `controlToken`，主网 `mev.sqlite`（`chainId = 1`）也不兼容旧版 Base 引擎；关闭 MEV 时数据目录里的 `mev.sqlite` 旧版本不读，若回退后需重开 Base MEV 须先移走或归档该库 | [docs/mev.md](docs/mev.md) 1.4 |
 | v0.207.0 | 在「原生跨所套利」页配置过 Aster 或 Bitget 账户的：先停止所有含这两个场所的自动规则，在任务进度与交易所上核实并结清在途单和两腿持仓，再在页面移除对应账户，然后回退 | v0.206.0 及更早版本不认 `aster`、`bitget` 场所，库里留着该场所的账户或任务时旧版读到会报错；`aster-account.json`、`bitget-account.json` 旧版本不读，可留可删 | [docs/native-spread.md](docs/native-spread.md)《Aster 与 Bitget 场所》 |
 | v0.205.0 | 在「原生跨所套利」页配置过 Hyperliquid 账户的：先停止所有含 Hyperliquid 的自动规则，在任务进度与 Hyperliquid 上核实并结清在途单和两腿持仓，再在页面移除 Hyperliquid 账户，然后回退 | v0.204.0 及更早版本不认 `hyperliquid` 场所，库里留着该场所的账户或任务时旧版读到会报错；`hyperliquid-account.json` 旧版本不读，可留可删 | [docs/native-spread.md](docs/native-spread.md)《Hyperliquid 场所》 |
-| v0.186.0 | 在页面启用过「Aster 接针」的：先在「Aster 接针」页停止策略并结清实盘持仓；不想让专用私钥留在服务器上，就在「参数与风控 → 账户与凭据管理」移除账户凭据，然后回退 | v0.185.1 及更早版本不读数据目录里的 `aster-wick-credentials.json` 与 `aster-wick-account.json`，回退后未写 `config.json` `asterWick` 时入口隐藏、引擎不再运行；文件与 `aster-wick.sqlite` 留着不影响旧版本。用 `config.json` 托管的不受影响（注：从 v0.180.0–v0.185.1 升级到 v0.186.0 前，若 `config.json` 的 `disabledModules` 含 `asterWick`，须先移除该项） | [docs/aster-wick.md](docs/aster-wick.md) 第 9 节 |
-| v0.180.0 | 配置了 `config.json` `asterWick` 或 `secrets.json` `asterWickBinance` 的：先在「Aster 接针」页急停全撤并结清全部实盘持仓，再删去这两项配置块后回退 | 旧版本不认识 `asterWick` / `asterWickBinance`，配置检查会失败；`aster-wick.sqlite` 旧版本不读，留着即可 | [docs/aster-wick.md](docs/aster-wick.md) 第 2.3 节 |
+| v0.186.0 | 在页面启用过「Aster 接针」的：先在「Aster 接针」页停止策略并结清实盘持仓；不想让专用私钥留在服务器上，就在「参数与风控 → 账户与凭据管理」移除账户凭据，然后回退 | v0.185.1 及更早版本不读数据目录里的 `aster-wick-credentials.json` 与 `aster-wick-account.json`，回退后未写 `config.json` `asterWick` 时入口隐藏、引擎不再运行；文件与 `aster-wick.sqlite` 留着不影响旧版本。用 `config.json` 托管的不受影响（注：从 v0.180.0–v0.185.1 升级到 v0.186.0 前，若 `config.json` 的 `disabledModules` 含 `asterWick`，须先移除该项） | [docs/archive/aster-wick.md](docs/archive/aster-wick.md) 第 9 节 |
+| v0.180.0 | 配置了 `config.json` `asterWick` 或 `secrets.json` `asterWickBinance` 的：先在「Aster 接针」页急停全撤并结清全部实盘持仓，再删去这两项配置块后回退 | 旧版本不认识 `asterWick` / `asterWickBinance`，配置检查会失败；`aster-wick.sqlite` 旧版本不读，留着即可 | [docs/archive/aster-wick.md](docs/archive/aster-wick.md) 第 2.3 节 |
 | v0.155.0 | 在「设置」页的「模块开关」里把已关闭的模块全部开启（或手工删掉 `config.json` 的 `disabledModules`），然后回退 | 旧版本不认识 `disabledModules`，配置检查失败；`"news": false`、`"varScreener": false` 旧版本认识，不用处理。回退后要停用模块只能手工删改配置块 | [docs/module-switch.md](docs/module-switch.md) |
 | v0.90.0 | 用 v0.90.0 或更新的安装器指定旧版（不要直接运行旧版本自带的 install.sh） | 安装器停用 DEX 价差服务，把 `varlighter.sqlite` 复制回执行面数据目录，旧执行进程接着采集；用旧安装器回退时 DEX 服务继续运行，旧执行进程读不到拆分后的样本 | [docs/dexspread.md](docs/dexspread.md) 11.6 |
 | v0.86.0 | 在页面启用过 MEV 套利的：先在「MEV 套利」页停止实盘；不想让热钱包私钥留在服务器上，就在「设置」页签移除热钱包，然后回退 | v0.85.0 不读数据目录里的 `mev-wallet.json`，回退后「MEV 套利」页消失、引擎不再运行；文件与 `mev.sqlite` 留着不影响旧版本，重新升级接着用。用 `--set-mev` 启用的不受影响 | [docs/mev.md](docs/mev.md) 第 5 节 |

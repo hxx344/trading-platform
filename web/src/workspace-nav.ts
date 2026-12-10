@@ -13,7 +13,7 @@ export const workspaceLabels: Record<WorkspaceId, string> = {
   options: '期权', onchain: '链上', research: '研究室', system: '系统',
 };
 
-export type NavEntry = 'native-spread' | 'asset' | 'positions' | 'daily-report' | 'monitor' | 'news' | 'var-screener' | 'oil' | 'hynix' | 'goldoil' | 'varlighter' | 'aster-wick' | 'exdiv-arb' | 'fundingbook' | 'mev' | 'chain-arb' | 'apyx' | 'cap-yt' | 'options' | 'status' | 'logs' | 'feishu-alerts' | 'settings';
+export type NavEntry = 'native-spread' | 'asset' | 'positions' | 'daily-report' | 'monitor' | 'news' | 'var-screener' | 'oil' | 'hynix' | 'goldoil' | 'varlighter' | 'cex-wick' | 'exdiv-arb' | 'fundingbook' | 'mev' | 'chain-arb' | 'apyx' | 'cap-yt' | 'options' | 'status' | 'logs' | 'feishu-alerts' | 'settings';
 
 /** Every entry of the side navigation, in its order inside the workspace. A new page is registered here. */
 export const navEntries: Record<NavEntry, { workspace: WorkspaceId; text: string; href: string }> = {
@@ -34,8 +34,8 @@ export const navEntries: Record<NavEntry, { workspace: WorkspaceId; text: string
   'native-spread': { workspace: 'trading', text: '原生跨所套利', href: '#/native-spread' },
   // DEX 价差（原 Var/Lighter 价差回归，docs/varlighter.md、docs/dexspread.md）：config.json 写了 "varLighter": false 时没有。
   varlighter: { workspace: 'trading', text: 'DEX 价差', href: '#/varlighter' },
-  // Aster 接针 + Binance 同步对冲（docs/aster-wick.md）：总是显示；还没配置账户时页面是账户配置向导。
-  'aster-wick': { workspace: 'trading', text: 'Aster 接针', href: '#/aster-wick' },
+  // CEX 接针（Gate + Bitget -> Binance，docs/cex-wick.md）：总是显示；还没配置账户时页面是账户配置向导。
+  'cex-wick': { workspace: 'trading', text: 'CEX 接针', href: '#/cex-wick' },
   // 除息套利（路径 A/B/C，docs/exdiv-arb.md）：总是显示；支持监控、Shadow 模拟盘与双腿实盘。
   'exdiv-arb': { workspace: 'trading', text: '除息套利', href: '#/exdiv-arb' },
   // 资金费组合（docs/fundingbook.md）：总是显示；默认不启用，在页面的设置里启用。

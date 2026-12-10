@@ -2,12 +2,12 @@
 // link opens the same view. The default page is 运行状态: `#/`, an empty hash and any unknown address (including the
 // retired ASTER pairs' `#/pair/<id>`, docs/pair-removal.md) open #/status. Kept free of the DOM so the server-side tests can import it.
 import type { NativePair } from '../../src/native-contracts.ts';
-import type { AsterWickTab } from './aster-wick-form.ts';
+import type { CexWickTab } from './cex-wick-form.ts';
 import type { ApyxTab } from './apyx-exec-form.ts';
 import type { ExDivTab } from './exdiv-arb-form.ts';
 import { nativePair } from './native-spread-form.ts';
-export type Route = { page: 'native-spread'; pair: NativePair | null } | { page: 'status' } | { page: 'logs' } | { page: 'feishu-alerts' } | { page: 'settings' } | { page: 'daily-report' } | { page: 'oil' } | { page: 'hynix' } | { page: 'goldoil' } | { page: 'options'; tab: 'desk' | 'positions' | 'orders' | 'performance' | 'rfq' | 'iv' | 'ai' } | { page: 'monitor' } | { page: 'asset' } | { page: 'positions' } | { page: 'news' } | { page: 'var-screener' } | { page: 'varlighter'; tab: VarLighterTab } | { page: 'mev'; tab: MevTab } | { page: 'chain-arb' } | { page: 'apyx'; tab: ApyxTab } | { page: 'cap-yt' } | { page: 'fundingbook'; tab: FundingBookTab } | { page: 'aster-wick'; tab: AsterWickTab } | { page: 'exdiv-arb'; tab: ExDivTab };
-const ASTER_WICK_ROUTE_TABS: readonly AsterWickTab[] = ['universe', 'settings', 'history'];
+export type Route = { page: 'native-spread'; pair: NativePair | null } | { page: 'status' } | { page: 'logs' } | { page: 'feishu-alerts' } | { page: 'settings' } | { page: 'daily-report' } | { page: 'oil' } | { page: 'hynix' } | { page: 'goldoil' } | { page: 'options'; tab: 'desk' | 'positions' | 'orders' | 'performance' | 'rfq' | 'iv' | 'ai' } | { page: 'monitor' } | { page: 'asset' } | { page: 'positions' } | { page: 'news' } | { page: 'var-screener' } | { page: 'varlighter'; tab: VarLighterTab } | { page: 'mev'; tab: MevTab } | { page: 'chain-arb' } | { page: 'apyx'; tab: ApyxTab } | { page: 'cap-yt' } | { page: 'fundingbook'; tab: FundingBookTab } | { page: 'cex-wick'; tab: CexWickTab } | { page: 'exdiv-arb'; tab: ExDivTab };
+const CEX_WICK_ROUTE_TABS: readonly CexWickTab[] = ['universe', 'settings', 'history'];
 const EXDIV_ROUTE_TABS: readonly ExDivTab[] = ['desk', 'positions', 'settings'];
 const APYX_ROUTE_TABS: readonly ApyxTab[] = ['trade', 'wallet', 'history', 'flash-loop'];
 export type FundingBookTab = 'overview' | 'plan' | 'paper' | 'settings';
@@ -50,8 +50,8 @@ export function parseRoute(hash: string): Route {
     if (pair) return { page: 'native-spread', pair };
   }
   if (hash === '#/chain-arb') return { page: 'chain-arb' };
-  if (hash === '#/aster-wick') return { page: 'aster-wick', tab: 'overview' };
-  if (hash.startsWith('#/aster-wick/')) { const tab = ASTER_WICK_ROUTE_TABS.find(item => hash === `#/aster-wick/${item}`); if (tab) return { page: 'aster-wick', tab }; }
+  if (hash === '#/cex-wick') return { page: 'cex-wick', tab: 'overview' };
+  if (hash.startsWith('#/cex-wick/')) { const tab = CEX_WICK_ROUTE_TABS.find(item => hash === `#/cex-wick/${item}`); if (tab) return { page: 'cex-wick', tab }; }
   if (hash === '#/exdiv-arb') return { page: 'exdiv-arb', tab: 'opportunities' };
   if (hash.startsWith('#/exdiv-arb/')) { const tab = EXDIV_ROUTE_TABS.find(item => hash === `#/exdiv-arb/${item}`); if (tab) return { page: 'exdiv-arb', tab }; }
   if (hash === '#/apyx') return { page: 'apyx', tab: 'monitor' };

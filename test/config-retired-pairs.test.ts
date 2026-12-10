@@ -9,7 +9,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { ContractError } from '../src/contracts.ts';
 import { IP_CEILING } from '../src/aster/client.ts';
-import { DEFAULT_ASTER_LIMIT_PER_MINUTE, activeConfig, assertDistinctSigners, loadServiceSecrets, parseServiceConfig, parseServiceSecrets, retiredNotes } from '../src/service/config.ts';
+import { DEFAULT_ASTER_LIMIT_PER_MINUTE, activeConfig, loadServiceSecrets, parseServiceConfig, parseServiceSecrets, retiredNotes } from '../src/service/config.ts';
 import { ALERT_CATEGORIES, openAlertSettings, type AlertGroup } from '../src/service/feishu-alerts.ts';
 import { LONG, MAIN, OTHER_WALLETS, SHORT } from './aster-fake.ts';
 import { KEY, SECRET } from './live-fake-binance.ts';
@@ -57,7 +57,7 @@ test('旧版完整配置照常解析：pairs 与 budget.adlReserve 被忽略并�
 
 test('只有 pairs、没有任何模块的旧配置可以启动；密钥文件里的配对账户照常载入、原样保留', () => {
   const config = parseServiceConfig({ secretsFile, pairs: PAIRS.slice(0, 1) });
-  assert.deepEqual([config.oil, config.options, config.monitor, config.asset, config.asterWick, config.mev], [undefined, undefined, undefined, undefined, undefined, undefined]);
+  assert.deepEqual([config.oil, config.options, config.monitor, config.asset, config.cexWick, config.mev], [undefined, undefined, undefined, undefined, undefined, undefined]);
   assert.deepEqual(config.retiredPairs, { count: 1, accounts: ['main', 'a', 'b'] });
   assert.deepEqual(activeConfig(config).retiredPairs, config.retiredPairs);
   const secrets = loadServiceSecrets(config, reads({ accounts: pairSecrets, feishu: null }));
@@ -94,36 +94,34 @@ test('budget.limitPerMinute 默认 1200，须为 100 至 IP 上限的整数', ()
   assert.throws(() => parseServiceConfig({ secretsFile, budget: { limitPerMinute: 99, adlReserve: 0 } }), /每分钟请求权重上限/, '旧字段不放宽上限的检查');
 });
 
-test('Aster 接针不能用已下线配对的账户；配对不在配置里时同名账户可用', () => {
-  const wick = (asterAccount: string, extra: Record<string, unknown> = {}) => ({ secretsFile, oil: OIL, asterWick: { asterAccount }, ...extra });
-  for (const name of ['main', 'a', 'b', 'd']) {
-    assert.throws(() => parseServiceConfig(wick(name, { pairs: PAIRS })), new RegExp(`asterWick\\.asterAccount（${name}）是已下线 ASTER 配对的账户`), name);
-  }
-  assert.equal(parseServiceConfig(wick('wick', { pairs: PAIRS })).asterWick?.asterAccount, 'wick');
-  assert.equal(parseServiceConfig(wick('a')).asterWick?.asterAccount, 'a', '没有 pairs 块时不保留这些名字');
-  // A name the retired block could not use is not reserved either.
-  assert.equal(parseServiceConfig(wick('ok', { pairs: [{ main: 'bad name', long: 'x', short: 'y' }] })).asterWick?.asterAccount, 'ok');
-});
+test('旧版 asterWick、disabledModules[asterWick] 与 secrets.asterWickBinance 宽容接受并忽略，不影响新服务启动与 cexWick 配置', () => {
+  const legacyWick = parseServiceConfig({
+    secretsFile,
+    oil: OIL,
+    asterWick: { asterAccount: 'wick', binanceSource: 'dedicated', anythingElse: true },
+    disabledModules: ['asterWick', 'aster-wick'],
+  });
+  assert.equal(legacyWick.retiredAsterWick, true);
+  assert.equal(legacyWick.cexWick, undefined);
+  assert.equal(legacyWick.disabledModules, undefined);
+  assert.equal(Object.hasOwn(legacyWick, 'asterWick'), false);
+  assert.match(retiredNotes(legacyWick)[0]!, /Aster 接针已替换为 CEX 接针/);
 
-test('Aster 接针的 signer 不能与已下线配对账户的 signer 相同；密钥文件里没有的配对账户跳过', () => {
-  const config = parseServiceConfig({ secretsFile, pairs: PAIRS, oil: OIL, asterWick: { asterAccount: 'wick' } });
-  const own = OTHER_WALLETS.main;
-  const shared = { user: own.user, signer: LONG.signer, privateKey: LONG.privateKey };
-  // A dedicated API wallet: loads with the pair accounts still in the file.
-  const loaded = loadServiceSecrets(config, reads({ accounts: { ...pairSecrets, wick: own }, binance }));
-  assert.deepEqual([...loaded.accounts.keys()].sort(), ['a', 'b', 'main', 'wick']);
-  // The wick's API wallet also signs for pair account a: refused, naming both accounts and no key.
-  assert.throws(() => loadServiceSecrets(config, reads({ accounts: { ...pairSecrets, wick: shared }, binance })),
-    (error: unknown) => error instanceof Error && /^密钥文件无效：Aster 接针专用账户 wick 与已下线配对的账户 a 使用同一个 signer/.test(error.message) && !error.message.includes(LONG.privateKey.slice(2, 12)));
-  const parsed = parseServiceSecrets({ accounts: { ...pairSecrets, wick: shared } }, ['wick']);
-  assert.throws(() => assertDistinctSigners(config, parsed), /wick 与已下线配对的账户 a 使用同一个 signer/);
-  // Pair accounts without keys are skipped; so is the check without a retired block or without the wick.
-  assertDistinctSigners(config, parseServiceSecrets({ accounts: { wick: shared } }, ['wick']));
-  assertDistinctSigners(parseServiceConfig({ secretsFile, oil: OIL, asterWick: { asterAccount: 'wick' } }), parsed);
-  assertDistinctSigners(parseServiceConfig({ secretsFile, pairs: PAIRS }), parsed);
-  assert.equal(loadServiceSecrets(config, reads({ accounts: { wick: shared }, binance })).accounts.size, 1);
-  // The wick's own account is the only Aster one required.
-  assert.throws(() => loadServiceSecrets(config, reads({ accounts: pairSecrets, binance })), /缺少账户 wick 的密钥/);
+  const secretsWithLegacy = loadServiceSecrets(legacyWick, reads({
+    accounts: { main: MAIN },
+    binance,
+    asterWickBinance: { apiKey: KEY, apiSecret: SECRET },
+  }));
+  assert.equal(secretsWithLegacy.accounts.size, 1);
+
+  const cexCfg = parseServiceConfig({
+    secretsFile,
+    oil: OIL,
+    cexWick: { gate: { source: 'dedicated', accountId: 'g-1' }, bitget: { source: 'platform' }, binanceSource: 'oil' },
+  });
+  assert.equal(cexCfg.cexWick?.gate?.accountId, 'g-1');
+  assert.equal(cexCfg.cexWick?.bitget?.source, 'platform');
+  assert.equal(cexCfg.cexWick?.binanceSource, 'oil');
 });
 
 test('旧版 notify.sqlite 里已下线配对告警类别的开关行：读时忽略、原样保留，不能再保存', () => {

@@ -72,7 +72,7 @@ function parseSaved(content: string): Saved {
 }
 
 const serialized = (saved: Saved): string => `${JSON.stringify({ user: saved.user, signer: saved.signer, privateKey: saved.privateKey, credentialVersion: saved.credentialVersion, savedAt: saved.savedAt })}\n`;
-const RESERVED_MESSAGE = '原生跨所的 Aster 账户须与 Aster 接针账户、已下线配对保留的账户及其 API 钱包分开';
+const RESERVED_MESSAGE = '原生跨所的 Aster 账户须与已下线配对保留的账户及其 API 钱包分开';
 
 export interface AsterAccountOptions extends VenueAccountBaseOptions<AsterAccountTarget> {
   /** 向 Aster 核对凭据；抛 AsterAccountDenied 表示明确不成立，其他错误表示暂时无法核实。 */

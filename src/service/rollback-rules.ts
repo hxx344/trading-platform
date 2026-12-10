@@ -31,6 +31,7 @@ export interface RollbackFacts {
 }
 
 export const ROLLBACK_DATA_FILES = [
+  'cex-wick-credentials.json', 'cex-wick-account.json',
   'aster-wick-credentials.json', 'aster-wick-account.json', 'aster-unwind.sqlite', 'mev-wallet.json', 'read-token.json',
   'apyx-wallet.json', 'apyx-exec.sqlite', 'apyx-vault-setup.json', 'apyx-flash-loop-wallet.json', 'apyx-flash-loop.sqlite',
   'hyperliquid-account.json', 'aster-account.json', 'bitget-account.json',
@@ -59,7 +60,11 @@ export interface RollbackRule {
  */
 export const ROLLBACK_RULES_REVIEWED_THROUGH = 'v0.210.0';
 /** The newest tag in ROLLBACK_KNOWN_RELEASES; independent of the rule review above. */
-export const ROLLBACK_KNOWN_RELEASES_THROUGH = 'v0.244.0';
+export const ROLLBACK_KNOWN_RELEASES_THROUGH = 'v0.259.0';
+/**
+ * The first release with cex-wick (docs/cex-wick.md). Confirm against the actual release tag before pushing.
+ */
+export const CEX_WICK_IN = 'v0.259.0';
 /**
  * The first release without the ASTER pairs (docs/pair-removal.md). At release, check that this is the version the
  * removal actually ships in (and that ROLLBACK_KNOWN_RELEASES ends with it); if main moved on first, update both and
@@ -69,7 +74,7 @@ export const PAIRS_RETIRED_IN = 'v0.244.0';
 /** Rolling back before this goes by docs/plan.md 第 7 节, outside the table. */
 export const ROLLBACK_EARLIEST_TARGET = 'v0.3.0';
 /** Published release tags up to ROLLBACK_KNOWN_RELEASES_THROUGH; a target not in this list is not supported. */
-export const ROLLBACK_KNOWN_RELEASES: readonly string[] = ('v0.1.0,v0.2.0,v0.2.1,v0.3.0,v0.4.0,v0.4.1,v0.4.2,v0.4.3,v0.4.4,v0.5.0,v0.6.0,v0.7.0,v0.8.0,v0.8.1,v0.9.0,v0.10.0,v0.10.1,v0.11.0,v0.12.0,v0.13.0,v0.14.0,v0.15.0,v0.16.0,v0.17.0,v0.18.0,v0.19.0,v0.20.0,v0.21.0,v0.22.0,v0.23.0,v0.24.0,v0.25.0,v0.26.0,v0.27.0,v0.28.0,v0.29.0,v0.29.1,v0.29.2,v0.30.0,v0.31.0,v0.32.0,v0.33.0,v0.34.0,v0.35.0,v0.36.0,v0.37.0,v0.38.0,v0.39.0,v0.40.0,v0.41.0,v0.42.0,v0.43.0,v0.44.0,v0.45.0,v0.46.0,v0.47.0,v0.47.1,v0.48.0,v0.48.1,v0.49.0,v0.49.1,v0.49.2,v0.50.0,v0.51.0,v0.52.0,v0.52.1,v0.53.0,v0.54.0,v0.55.0,v0.56.0,v0.57.0,v0.58.0,v0.59.0,v0.60.0,v0.61.0,v0.62.0,v0.62.1,v0.63.0,v0.64.0,v0.64.1,v0.65.0,v0.66.0,v0.67.0,v0.67.1,v0.68.0,v0.68.1,v0.69.0,v0.69.1,v0.70.0,v0.70.1,v0.70.2,v0.71.0,v0.72.0,v0.72.1,v0.73.0,v0.74.0,v0.75.0,v0.76.0,v0.77.0,v0.78.0,v0.79.0,v0.79.1,v0.80.0,v0.80.1,v0.80.2,v0.80.3,v0.81.0,v0.82.0,v0.82.1,v0.82.2,v0.83.0,v0.84.0,v0.85.0,v0.86.0,v0.87.0,v0.88.0,v0.89.0,v0.90.0,v0.90.1,v0.91.0,v0.92.0,v0.92.1,v0.93.0,v0.94.0,v0.95.0,v0.96.0,v0.97.0,v0.98.0,v0.99.0,v0.100.0,v0.100.1,v0.101.0,v0.101.1,v0.101.2,v0.102.0,v0.103.0,v0.104.0,v0.105.0,v0.105.1,v0.106.0,v0.106.1,v0.106.2,v0.107.0,v0.108.0,v0.108.1,v0.109.0,v0.110.0,v0.110.1,v0.111.0,v0.111.1,v0.111.2,v0.112.0,v0.112.1,v0.112.2,v0.113.0,v0.114.0,v0.115.0,v0.116.0,v0.116.1,v0.117.0,v0.118.0,v0.119.0,v0.120.0,v0.121.0,v0.122.0,v0.123.0,v0.124.0,v0.125.0,v0.126.0,v0.126.1,v0.126.2,v0.127.0,v0.127.1,v0.128.0,v0.129.0,v0.130.0,v0.131.0,v0.132.0,v0.133.0,v0.134.0,v0.134.1,v0.135.0,v0.135.1,v0.136.0,v0.137.0,v0.137.1,v0.138.0,v0.139.0,v0.139.1,v0.140.0,v0.141.0,v0.142.0,v0.143.0,v0.144.0,v0.144.1,v0.145.0,v0.146.0,v0.147.0,v0.148.0,v0.149.0,v0.149.1,v0.150.0,v0.151.0,v0.151.1,v0.151.2,v0.152.0,v0.152.1,v0.153.0,v0.154.0,v0.154.1,v0.155.0,v0.156.0,v0.157.0,v0.158.0,v0.158.1,v0.158.2,v0.158.3,v0.159.0,v0.159.1,v0.159.2,v0.160.0,v0.160.1,v0.160.2,v0.161.0,v0.161.1,v0.161.2,v0.161.3,v0.161.4,v0.162.0,v0.162.1,v0.163.0,v0.163.1,v0.164.0,v0.165.0,v0.166.0,v0.166.1,v0.166.2,v0.167.0,v0.167.1,v0.168.0,v0.169.0,v0.169.1,v0.170.0,v0.171.0,v0.171.1,v0.172.0,v0.172.1,v0.173.0,v0.174.0,v0.175.0,v0.176.0,v0.177.0,v0.178.0,v0.179.0,v0.180.0,v0.181.0,v0.182.0,v0.183.0,v0.183.1,v0.184.0,v0.184.1,v0.185.0,v0.185.1,v0.186.0,v0.186.1,v0.186.2,v0.186.3,v0.187.0,v0.188.0,v0.189.0,v0.190.0,v0.191.0,v0.192.0,v0.192.1,v0.193.0,v0.194.0,v0.194.1,v0.195.0,v0.196.0,v0.196.1,v0.196.2,v0.196.3,v0.197.0,v0.197.1,v0.198.0,v0.198.1,v0.199.0,v0.199.1,v0.200.0,v0.201.0,v0.201.1,v0.202.0,v0.203.0,v0.203.1,v0.204.0,v0.205.0,v0.206.0,v0.206.1,v0.207.0,v0.208.0,v0.209.0,v0.209.1,v0.209.2,v0.210.0,v0.211.0,v0.211.1,v0.212.0,v0.212.1,v0.213.0,v0.214.0,v0.215.0,v0.216.0,v0.217.0,v0.218.0,v0.219.0,v0.219.1,v0.219.2,v0.219.3,v0.219.4,v0.219.5,v0.219.6,v0.220.0,v0.221.0,v0.222.0,v0.223.0,v0.223.1,v0.224.0,v0.224.1,v0.224.2,v0.225.0,v0.225.1,v0.226.0,v0.227.0,v0.227.1,v0.227.2,v0.228.0,v0.229.0,v0.229.1,v0.230.0,v0.230.1,v0.231.0,v0.232.0,v0.233.0,v0.234.0,v0.234.1,v0.235.0,v0.236.0,v0.236.1,v0.237.0,v0.238.0,v0.239.0,v0.240.0,v0.241.0,v0.242.0,v0.243.0,v0.243.1,v0.244.0').split(',');
+export const ROLLBACK_KNOWN_RELEASES: readonly string[] = ('v0.1.0,v0.2.0,v0.2.1,v0.3.0,v0.4.0,v0.4.1,v0.4.2,v0.4.3,v0.4.4,v0.5.0,v0.6.0,v0.7.0,v0.8.0,v0.8.1,v0.9.0,v0.10.0,v0.10.1,v0.11.0,v0.12.0,v0.13.0,v0.14.0,v0.15.0,v0.16.0,v0.17.0,v0.18.0,v0.19.0,v0.20.0,v0.21.0,v0.22.0,v0.23.0,v0.24.0,v0.25.0,v0.26.0,v0.27.0,v0.28.0,v0.29.0,v0.29.1,v0.29.2,v0.30.0,v0.31.0,v0.32.0,v0.33.0,v0.34.0,v0.35.0,v0.36.0,v0.37.0,v0.38.0,v0.39.0,v0.40.0,v0.41.0,v0.42.0,v0.43.0,v0.44.0,v0.45.0,v0.46.0,v0.47.0,v0.47.1,v0.48.0,v0.48.1,v0.49.0,v0.49.1,v0.49.2,v0.50.0,v0.51.0,v0.52.0,v0.52.1,v0.53.0,v0.54.0,v0.55.0,v0.56.0,v0.57.0,v0.58.0,v0.59.0,v0.60.0,v0.61.0,v0.62.0,v0.62.1,v0.63.0,v0.64.0,v0.64.1,v0.65.0,v0.66.0,v0.67.0,v0.67.1,v0.68.0,v0.68.1,v0.69.0,v0.69.1,v0.70.0,v0.70.1,v0.70.2,v0.71.0,v0.72.0,v0.72.1,v0.73.0,v0.74.0,v0.75.0,v0.76.0,v0.77.0,v0.78.0,v0.79.0,v0.79.1,v0.80.0,v0.80.1,v0.80.2,v0.80.3,v0.81.0,v0.82.0,v0.82.1,v0.82.2,v0.83.0,v0.84.0,v0.85.0,v0.86.0,v0.87.0,v0.88.0,v0.89.0,v0.90.0,v0.90.1,v0.91.0,v0.92.0,v0.92.1,v0.93.0,v0.94.0,v0.95.0,v0.96.0,v0.97.0,v0.98.0,v0.99.0,v0.100.0,v0.100.1,v0.101.0,v0.101.1,v0.101.2,v0.102.0,v0.103.0,v0.104.0,v0.105.0,v0.105.1,v0.106.0,v0.106.1,v0.106.2,v0.107.0,v0.108.0,v0.108.1,v0.109.0,v0.110.0,v0.110.1,v0.111.0,v0.111.1,v0.111.2,v0.112.0,v0.112.1,v0.112.2,v0.113.0,v0.114.0,v0.115.0,v0.116.0,v0.116.1,v0.117.0,v0.118.0,v0.119.0,v0.120.0,v0.121.0,v0.122.0,v0.123.0,v0.124.0,v0.125.0,v0.126.0,v0.126.1,v0.126.2,v0.127.0,v0.127.1,v0.128.0,v0.129.0,v0.130.0,v0.131.0,v0.132.0,v0.133.0,v0.134.0,v0.134.1,v0.135.0,v0.135.1,v0.136.0,v0.137.0,v0.137.1,v0.138.0,v0.139.0,v0.139.1,v0.140.0,v0.141.0,v0.142.0,v0.143.0,v0.144.0,v0.144.1,v0.145.0,v0.146.0,v0.147.0,v0.148.0,v0.149.0,v0.149.1,v0.150.0,v0.151.0,v0.151.1,v0.151.2,v0.152.0,v0.152.1,v0.153.0,v0.154.0,v0.154.1,v0.155.0,v0.156.0,v0.157.0,v0.158.0,v0.158.1,v0.158.2,v0.158.3,v0.159.0,v0.159.1,v0.159.2,v0.160.0,v0.160.1,v0.160.2,v0.161.0,v0.161.1,v0.161.2,v0.161.3,v0.161.4,v0.162.0,v0.162.1,v0.163.0,v0.163.1,v0.164.0,v0.165.0,v0.166.0,v0.166.1,v0.166.2,v0.167.0,v0.167.1,v0.168.0,v0.169.0,v0.169.1,v0.170.0,v0.171.0,v0.171.1,v0.172.0,v0.172.1,v0.173.0,v0.174.0,v0.175.0,v0.176.0,v0.177.0,v0.178.0,v0.179.0,v0.180.0,v0.181.0,v0.182.0,v0.183.0,v0.183.1,v0.184.0,v0.184.1,v0.185.0,v0.185.1,v0.186.0,v0.186.1,v0.186.2,v0.186.3,v0.187.0,v0.188.0,v0.189.0,v0.190.0,v0.191.0,v0.192.0,v0.192.1,v0.193.0,v0.194.0,v0.194.1,v0.195.0,v0.196.0,v0.196.1,v0.196.2,v0.196.3,v0.197.0,v0.197.1,v0.198.0,v0.198.1,v0.199.0,v0.199.1,v0.200.0,v0.201.0,v0.201.1,v0.202.0,v0.203.0,v0.203.1,v0.204.0,v0.205.0,v0.206.0,v0.206.1,v0.207.0,v0.208.0,v0.209.0,v0.209.1,v0.209.2,v0.210.0,v0.211.0,v0.211.1,v0.212.0,v0.212.1,v0.213.0,v0.214.0,v0.215.0,v0.216.0,v0.217.0,v0.218.0,v0.219.0,v0.219.1,v0.219.2,v0.219.3,v0.219.4,v0.219.5,v0.219.6,v0.220.0,v0.221.0,v0.222.0,v0.223.0,v0.223.1,v0.224.0,v0.224.1,v0.224.2,v0.225.0,v0.225.1,v0.226.0,v0.227.0,v0.227.1,v0.227.2,v0.228.0,v0.229.0,v0.229.1,v0.230.0,v0.230.1,v0.231.0,v0.232.0,v0.233.0,v0.234.0,v0.234.1,v0.235.0,v0.236.0,v0.236.1,v0.237.0,v0.238.0,v0.239.0,v0.240.0,v0.241.0,v0.242.0,v0.243.0,v0.243.1,v0.244.0,v0.245.0,v0.246.0,v0.247.0,v0.248.0,v0.249.0,v0.249.1,v0.250.0,v0.251.0,v0.252.0,v0.252.1,v0.252.2,v0.253.0,v0.254.0,v0.254.1,v0.255.0,v0.255.1,v0.256.0,v0.257.0,v0.257.1,v0.257.2,v0.257.3,v0.257.4,v0.258.0,v0.258.1,v0.258.2,v0.259.0').split(',');
 
 /**
  * The first release whose top-level config.json check (exactKeys in src/service/config.ts) accepts each key, from
@@ -79,7 +84,7 @@ export const ROLLBACK_KNOWN_RELEASES: readonly string[] = ('v0.1.0,v0.2.0,v0.2.1
 export const CONFIG_KEY_SINCE: Readonly<Record<string, string>> = {
   secretsFile: 'v0.1.0', pairs: 'v0.1.0', port: 'v0.1.0', budget: 'v0.1.0', host: 'v0.4.0', oil: 'v0.8.0', summary: 'v0.10.0',
   options: 'v0.11.0', monitor: 'v0.12.0', asset: 'v0.12.0', watch: 'v0.47.0', ondo: 'v0.60.0', news: 'v0.72.0',
-  varLighter: 'v0.80.0', mev: 'v0.84.0', varScreener: 'v0.149.0', disabledModules: 'v0.155.0', asterWick: 'v0.180.0',
+  varLighter: 'v0.80.0', mev: 'v0.84.0', varScreener: 'v0.149.0', disabledModules: 'v0.155.0', asterWick: 'v0.180.0', cexWick: CEX_WICK_IN,
 };
 
 const isRecord = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -247,6 +252,21 @@ function retiredPairAccounts(facts: RollbackFacts): RollbackCheck {
 
 export const ROLLBACK_RULES: readonly RollbackRule[] = [
   {
+    id: 'cex-wick-config', before: CEX_WICK_IN, verdict: 'blocking', title: 'CEX 接针配置与密钥块',
+    detail: '旧版本不认识 config.json cexWick 及 secrets.json cexWickGate / cexWickBitget / cexWickBinance，配置检查失败',
+    steps: ['在「CEX 接针」页急停全撤并结清 Gate / Bitget / Binance 全部实盘持仓', '删去 config.json 的 cexWick 与 secrets.json 的 cexWickGate / cexWickBitget / cexWickBinance'],
+    when: facts => anyKey(facts, [['cexWick']], ['cexWickGate', 'cexWickBitget', 'cexWickBinance']),
+    sources: [readme(CEX_WICK_IN), src('docs/cex-wick.md', '若在 `config.json` 手工配置了 `cexWick` 托管块')],
+  },
+  {
+    id: 'cex-wick-page', before: CEX_WICK_IN, verdict: 'manual', title: 'CEX 接针页面凭据与在途敞口',
+    detail: '旧版本忽略 cex-wick-credentials.json 与 cex-wick.sqlite，页面不再管理 Gate / Bitget 接针与 Binance 对冲持仓',
+    steps: ['回退前在「CEX 接针」页点击「急停全撤」，核实 Gate / Bitget / Binance 无剩余挂单与持仓', '如需移除托管密钥，可在回退前先在「CEX 接针」页移除账户凭据'],
+    unknownHint: '在「CEX 接针」页与 Gate / Bitget / Binance 账户核对挂单与持仓',
+    when: filesState(['cex-wick-credentials.json', 'cex-wick-account.json'], 'CEX 接针挂单与持仓'),
+    sources: [readme(CEX_WICK_IN), src('docs/cex-wick.md', '执行「急停全撤」并结清 Gate / Bitget / Binance 全部实盘挂单与持仓')],
+  },
+  {
     id: 'retired-pairs-accounts', before: PAIRS_RETIRED_IN, verdict: 'blocking', title: '已下线配对引用的账户密钥',
     detail: '下线前的版本按 config.json 的 pairs 启动配对，密钥文件缺少其中任一账户时拒绝启动',
     steps: ['把 pairs 引用的账户（main / long / short）补回密钥文件的 accounts', '或从 config.json 删掉 pairs（同时没有任何模块时改为 "pairs": []）'],
@@ -261,7 +281,7 @@ export const ROLLBACK_RULES: readonly RollbackRule[] = [
     when: facts => {
       if (!facts.config) return { holds: null, evidence: ['读不到 config.json'] };
       if (Object.hasOwn(facts.config, 'pairs')) return { holds: false, evidence: ['config.json 有 pairs'] };
-      const modules = [...MODULE_KEYS, 'ondo'].filter(key => Object.hasOwn(facts.config!, key));
+      const modules = [...MODULE_KEYS, 'ondo', 'asterWick'].filter(key => Object.hasOwn(facts.config!, key));
       if (modules.length) return { holds: false, evidence: [`config.json 有模块 ${modules.join('、')}`] };
       return { holds: true, evidence: ['config.json 既没有 pairs 也没有任何模块'] };
     },
@@ -417,7 +437,7 @@ export const ROLLBACK_RULES: readonly RollbackRule[] = [
     steps: ['停用接针，在原账户核实并结清双所挂单、持仓与在途成交', '备份 aster-wick.sqlite 后再切换版本'],
     unknownHint: '在「Aster 接针」页与两家交易所核对挂单、持仓和在途回执',
     when: asterWickState,
-    sources: [src('docs/aster-wick.md', '回退前停用接针，在原账户核实双所挂单、持仓与在途成交'), src('docs/aster-wick.md', '前停用接针，核对并结清双所挂单、仓位和在途回执'), src('docs/reviews/2026-12-06-aster-ledger-audit.md', '前应停止两模块')],
+    sources: [src('docs/archive/aster-wick.md', '回退前停用接针，在原账户核实双所挂单、持仓与在途成交'), src('docs/archive/aster-wick.md', '前停用接针，核对并结清双所挂单、仓位和在途回执'), src('docs/reviews/2026-12-06-aster-ledger-audit.md', '前应停止两模块')],
   },
   {
     id: 'aster-unwind-evidence', before: 'v0.196.2', verdict: 'blocking', title: 'ASTER 拆单成交证据',
@@ -526,14 +546,14 @@ export const ROLLBACK_RULES: readonly RollbackRule[] = [
       if (files.some(([, has]) => has === null)) return { holds: null, evidence: ['读不到执行面数据目录'] };
       return { holds: false, evidence: ['数据目录没有 Aster 接针的页面凭据文件'] };
     },
-    sources: [readme('v0.186.0'), src('docs/aster-wick.md', '9. 页面直接录入与动态激活（v0.186.0，R3）')],
+    sources: [readme('v0.186.0'), src('docs/archive/aster-wick.md', '9. 页面直接录入与动态激活（v0.186.0，R3）')],
   },
   {
     id: 'aster-wick-config', before: 'v0.180.0', verdict: 'blocking', title: 'Aster 接针配置块',
     detail: '旧版本不认识 config.json asterWick / 密钥文件 asterWickBinance，配置检查失败',
     steps: ['在「Aster 接针」页急停全撤并结清全部实盘持仓', '删去 config.json 的 asterWick 与密钥文件的 asterWickBinance'],
     when: facts => anyKey(facts, [['asterWick']], ['asterWickBinance']),
-    sources: [readme('v0.180.0'), src('docs/aster-wick.md', '`v0.179.0` 严格校验未知顶层键')],
+    sources: [readme('v0.180.0'), src('docs/archive/aster-wick.md', '`v0.179.0` 严格校验未知顶层键')],
   },
   {
     id: 'trail-exit', before: 'v0.174.0', verdict: 'blocking', title: '剥头皮 trail 退出模式',

@@ -111,7 +111,7 @@ test('只读令牌：白名单外的 GET、所有 POST、页面、静态资源�
       '../src/http.ts', '../src/http-execution.ts', '../src/http-operations.ts', '../src/http-settings.ts',
       ...['goldoil', 'hynix', 'native-spread', 'oil', 'options'].map(module => `../src/${module}/module-http.ts`),
       '../src/options/iv-http.ts',
-      ...['apyx', 'asset', 'aster-wick', 'dex', 'fundingbook', 'mev', 'monitor'].map(module => `../src/${module}/http.ts`),
+      ...['apyx', 'asset', 'cex-wick', 'dex', 'fundingbook', 'mev', 'monitor'].map(module => `../src/${module}/http.ts`),
       '../src/service/funding-ranking.ts', '../src/service/news.ts', '../src/service/var-screener.ts', '../src/service/observer-http.ts',
       '../src/daily-report/http.ts',
     ];
@@ -125,7 +125,7 @@ test('只读令牌：白名单外的 GET、所有 POST、页面、静态资源�
       '/api/native-spread/details', '/api/native-spread/var-session', '/api/native-spread/hl-account', '/api/native-spread/aster-account', '/api/native-spread/bitget-account', '/api/asset/state', '/api/asset/ledger',
       '/api/asset/positions', '/api/asset/fills', '/api/observe', '/api/import', '/api/read-token', '/', '/assets/index.js', '/login', '/api/ready', '/api/unknown',
       '/api/varlighter/backtest', '/api/varlighter/settings', '/api/varlighter/paper', '/api/varlighter/live/close', '/api/monitor/oil/alerts/x', '/api/monitor/variational/quote',
-      '/api/aster-wick/state', '/api/aster-wick/universe', '/api/aster-wick/history', '/api/aster-wick/telemetry',
+      '/api/cex-wick/state', '/api/cex-wick/universe', '/api/cex-wick/history', '/api/cex-wick/telemetry',
       '/api/apyx/exec/state', '/api/apyx/exec/history',
       '/api/daily-report', '/api/daily-report/reports/0123456789abcdef'];
     assert.ok(literals.length > 30, `路由里的路径字面量：${literals.length}`);
@@ -139,7 +139,7 @@ test('只读令牌：白名单外的 GET、所有 POST、页面、静态资源�
         assert.equal((await response.json() as { code: string }).code, 'read_only', path);
       }
     }
-    for (const path of ['/api/status', '/api/read-token/generate', '/api/read-token/revoke', '/api/read-token/lookup', '/api/summary/send', '/api/confirm', '/api/update/check', '/api/apyx/refresh', '/api/varlighter/live/settings', '/api/varlighter/entropy-cost/sync', '/api/varlighter/accounts/refresh', '/api/aster-wick/setup', '/api/aster-wick/setup/reset', '/api/options/ai/refresh', '/api/options/ai/cancel', '/api/options/ai/settings', '/api/options/ai/proposals/0123456789abcdef/ignore', '/api/daily-report/run', '/api/daily-report/cancel', '/api/daily-report/settings', '/api/daily-report/robot', '/api/daily-report/robot/test', '/api/daily-report/robot/remove', '/api/daily-report/reports/0123456789abcdef/resend']) {
+    for (const path of ['/api/status', '/api/read-token/generate', '/api/read-token/revoke', '/api/read-token/lookup', '/api/summary/send', '/api/confirm', '/api/update/check', '/api/apyx/refresh', '/api/varlighter/live/settings', '/api/varlighter/entropy-cost/sync', '/api/varlighter/accounts/refresh', '/api/cex-wick/setup', '/api/cex-wick/setup/reset', '/api/options/ai/refresh', '/api/options/ai/cancel', '/api/options/ai/settings', '/api/options/ai/proposals/0123456789abcdef/ignore', '/api/daily-report/run', '/api/daily-report/cancel', '/api/daily-report/settings', '/api/daily-report/robot', '/api/daily-report/robot/test', '/api/daily-report/robot/remove', '/api/daily-report/reports/0123456789abcdef/resend']) {
       const response = await s.read(token, path, { method: 'POST', headers: { 'content-type': 'application/json', 'x-pa-executor': '1' }, body: '{}' });
       assert.equal(response.status, 403, path);
     }
@@ -161,7 +161,7 @@ test('只读令牌：白名单外的 GET、所有 POST、页面、静态资源�
     assert.equal(readTokenAllows(new URL('/api/asset/positions?owner=x', 'http://x')), false);
     assert.equal(readTokenAllows(new URL('/api/asset/positions?foo=1', 'http://x')), false);
     // These session-only views return raw venue order ids.
-    for (const orderEvidence of ['/api/aster/unwind/t1/orders', '/api/aster-wick/positions/p1/orders?leg=aster']) assert.equal(readTokenAllows(new URL(orderEvidence, 'http://x')), false, orderEvidence);
+    for (const orderEvidence of ['/api/aster/unwind/t1/orders', '/api/cex-wick/positions/p1/orders?leg=gate']) assert.equal(readTokenAllows(new URL(orderEvidence, 'http://x')), false, orderEvidence);
     for (const blockedAsset of ['/api/asset/state', '/api/asset/ledger', '/api/asset/history', '/api/asset/daily-changes', '/api/asset/withdrawals', '/api/asset/cash-flows', '/api/asset/period?id=p1', '/api/asset/fills?market=oil', '/api/asset/variational/session']) {
       assert.equal(readTokenAllows(new URL(blockedAsset, 'http://x')), false, blockedAsset);
       assert.equal((await s.read(token, blockedAsset)).status, 403, blockedAsset);

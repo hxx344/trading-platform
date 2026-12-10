@@ -2196,15 +2196,15 @@ test('P2 main.ts:1109：Apyx 停机排空抛错不会跳过后续模块清理，
   const errs = await runIsolatedShutdownSteps([
     { label: 'apyx.drain', run: async () => { ran.push('apyx.drain'); throw new Error('apyx drain boom'); } },
     { label: 'notifier.flush', run: () => { ran.push('notifier.flush'); } },
-    { label: 'asterWick.drain', run: () => { ran.push('asterWick.drain'); throw new Error('sync boom'); } },
+    { label: 'cexWick.drain', run: () => { ran.push('cexWick.drain'); throw new Error('sync boom'); } },
     { label: 'locks.release', run: () => { ran.push('locks.release'); } },
     { label: 'closeLogs', run: () => { ran.push('closeLogs'); } },
   ], line => logged.push(line));
 
-  assert.deepEqual(ran, ['apyx.drain', 'notifier.flush', 'asterWick.drain', 'locks.release', 'closeLogs']);
+  assert.deepEqual(ran, ['apyx.drain', 'notifier.flush', 'cexWick.drain', 'locks.release', 'closeLogs']);
   assert.equal(errs.length, 2);
   assert.equal(errs[0]!.label, 'apyx.drain');
-  assert.equal(errs[1]!.label, 'asterWick.drain');
+  assert.equal(errs[1]!.label, 'cexWick.drain');
   assert.ok(logged.some(l => l.includes('apyx.drain') && l.includes('apyx drain boom')));
 
   // openApyx.drain() 与 shutdown()/close() 在关闭时即便重复调用或无执行引擎也不抛出

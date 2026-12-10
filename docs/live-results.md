@@ -460,7 +460,9 @@ ASTER 配对已在 v0.244.0 整体下线（[pair-removal.md](pair-removal.md)）
 - **首期实领逐笔录入**：下一期双周返佣与推荐人全返到账后，在 `#/varlighter/ready`「返佣对账凭证」按真实结算期保存期次、分别录入自返与推荐返还的金额、币种、交易哈希与领币价，核实状态是否落在「已核对」，并据此复核 2% / 0.01 美元容差、结算期起止时刻（含时区）与「实扣 − 实收 = 实际净成本」是否与账户余额变化一致。
 - **覆盖起点**：升级前已在采集的账户没有 `coveredFromMs`，升级后第一轮成功且游标推进的同步把那一轮起点（上次游标减 1 分钟）记为覆盖起点。核实：升级后开始、期末已过的结算期显示「成交已采全」；升级前开始的结算期仍显示「期初覆盖未知」；若中途回退到 v0.202.0 再升级，覆盖起点从再升级后重新计起，此前开始的期回到「期初覆盖未知」。
 
-## 待实测：Aster 接针（aster-wick.md，v0.180.0）
+## 待实测（已归档）：Aster 接针（[archive/aster-wick.md](archive/aster-wick.md)，v0.180.0–v0.246.0，已在 v0.259.0 下线）
+
+> 原 `aster-wick` 模块已于 `v0.259.0` 整体下线并替换为基于 Gate + Bitget 的 `cex-wick`（见文末《待实测：CEX 接针》）；以下原待实测小节保留供历史回滚参照。
 
 只在替身 Aster/Binance 连接器、本地替身预览服务与自动化故障注入测试上验证过，尚未在真实服务器和真实资金账户上实测。部署后按以下清单逐项确认，结果回填本节与 [aster-wick.md](aster-wick.md) 第 8 节：
 
@@ -579,3 +581,12 @@ ASTER 配对已在 v0.244.0 整体下线（[pair-removal.md](pair-removal.md)）
 - **同标的开仓锁归属**：确认 AAPL / NVDA / SNDK 在 `lighter` 点差更窄时，开仓锁稳定归属 `lighter:*|entropy:*` 而不再被宽点差 `rh` 反向锁死。
 - **平仓留利与超时占比**：对比优化前基线（开仓平均 `+3.00 bps`、平仓吐回 `-2.35 bps`、毛利 `+0.65 bps`），核实平仓回吐是否明显收窄，且 `max_hold` 强平占比与平均持仓时长未失控抬升。
 - **改挂打穿占比与小时净利**：核实 `filled_during_cancel` 占比是否较优化前（`29%`）下降，以及返佣前/后每小时净盈亏是否同步放大。
+
+## 待实测：CEX 接针（Gate + Bitget -> Binance，[cex-wick.md](cex-wick.md)，v0.259.0）
+
+只在替身 Gate APIv4 / Bitget V2 / Binance 连接器、本地双所预览服务 `scripts/dev-cex-wick.ts` 与自动化单元测试上验证过，尚未连过真实 Gate / Bitget / Binance 实盘资金账户。上线后先开模拟盘并再小额单档实盘核对，结果回填本节与 [cex-wick.md](cex-wick.md)：
+
+- **Gate & Bitget 实时 WS 推送与鉴权链路**：核实 Gate USDT 永续 `futures.book_ticker` / `futures.trades` / `futures.orders` / `futures.usertrades` 与 Bitget V2 私有订单/成交推流在真实网络与代理环境下的断连恢复与心跳保活；核对 Gate `t-cw` / Bitget `cw` 前缀委托撤单与部分成交回执归集一致性。
+- **Day-1 模拟盘校准与真实费率口径**：开启模拟盘 24h 后在 `#/cex-wick/history` 核实真实 `trade` 触发（确认盘口价差抖动不误触模拟成交）、`shadowHedgeDelayMs=75ms` 延时后 Binance `mid` 测算的 `avgAdverseSelectionBps`，以及扣减 VIP0 4 腿费率（Gate Maker 0.02% / Taker 0.05%，Bitget Maker 0.02% / Taker 0.06%，Binance Taker 0.04%）后的净盈亏表现。
+- **多所 L205 同账户防撞与 Bitget 平台复用守卫**：若启用了 `复用平台 Bitget 账户`，核对 `native-spread` 与 `cex-wick` 对相同 Bitget 合约的双向 409 拦截、`beforeChange` 移除/替换平台 Bitget 账户保护，以及共享 `oil` Binance 时 `Apyx STRCUSDT` 与原生跨所占用的隔离清单。
+- **小额实盘端到端**：Gate 与 Bitget 各以单档 `$50–$100`、总名义 `$500` 启动小额实盘，核对两所 PostOnly/GTX 拒单率、实际对冲 P50/P90 往返延时与滑点、回归平仓成效及「急停全撤」清理完整性。

@@ -3539,7 +3539,7 @@ export class ApyxFlashLoopEngine {
     return reasons;
   }
 
-  /** 供 CoW ApyxExecEngine、native-spread 与 aster-wick L205 双向防撞使用（P1-7 加固）。 */
+  /** 供 CoW ApyxExecEngine、native-spread 与 cex-wick L205 双向防撞使用（P1-7 加固）。 */
   busySymbols(): ReadonlySet<string> {
     if (this.busy().length > 0 && this.hedgeActiveForCurrentConfig('live')) {
       return new Set([APYX_HEDGE_SYMBOL]);
@@ -3788,7 +3788,7 @@ export class ApyxFlashLoopEngine {
         const vaultAddr = flashLoopVaultAddress(loaded);
         const others = this.otherWallets();
         if (others.some(o => isAddress(o) && (lower(o) === opAddr || lower(o) === vaultAddr))) {
-          this.walletError = '已录入循环贷钱包与平台其他模块（ASTER / MEV / CoW / Aster 接针）共用地址，已拒绝采用';
+          this.walletError = '已录入循环贷钱包与平台其他模块（ASTER / MEV / CoW）共用地址，已拒绝采用';
           this.log(this.walletError);
         } else {
           this.wallet = loaded;

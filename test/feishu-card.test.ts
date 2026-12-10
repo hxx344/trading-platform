@@ -69,6 +69,8 @@ test('色调分类：准确区分严重红、告警橙、机会青、恢复绿�
   assert.equal(classifyAlertTone('行情监控 · 连接测试', '飞书连接测试'), 'test');
 
   // P1 回归：真实实盘停机/恢复拦截/熔断/ADL 漂移/测速异常绝不可误判为绿卡或蓝卡
+  assert.equal(classifyAlertTone('CEX 接针重启恢复已拦截', '已停机等待人工核实'), 'critical');
+  assert.equal(classifyAlertTone('CEX 接针冷却恢复拦截', '暂不恢复'), 'critical');
   assert.equal(classifyAlertTone('Aster 接针重启恢复已拦截', '已停机等待人工核实'), 'critical');
   assert.equal(classifyAlertTone('Aster 接针冷却恢复拦截', '暂不恢复'), 'critical');
   assert.equal(classifyAlertTone('Apyx 脱锚执行熔断停机', '达到阈值'), 'critical');
@@ -76,6 +78,8 @@ test('色调分类：准确区分严重红、告警橙、机会青、恢复绿�
   assert.equal(classifyAlertTone('Apyx 急跌熔断撤单', '撤单完成'), 'critical');
   assert.equal(classifyAlertTone('Apyx ADL 漂移待核对', '存在敞口差异'), 'critical');
   assert.equal(classifyAlertTone('Apyx 循环贷 Binance ADL 漂移', '敞口变化'), 'critical');
+  assert.equal(classifyAlertTone('CEX 接针触发日亏熔断', '停止开仓'), 'critical');
+  assert.equal(classifyAlertTone('CEX 接针裸露敞口熔断', '平仓保护'), 'critical');
   assert.equal(classifyAlertTone('Aster 接针触发日亏熔断', '停止开仓'), 'critical');
   assert.equal(classifyAlertTone('Aster 接针裸露敞口熔断', '平仓保护'), 'critical');
   assert.equal(classifyAlertTone('Aster 接针凭据失效停机', '签名错误'), 'critical');

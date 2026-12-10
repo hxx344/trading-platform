@@ -1,4 +1,4 @@
-// 页面传输链路判断（无 DOM 依赖，供 Apyx、MEV、Aster 接针的私钥/凭据录入提醒共用）。
+// 页面传输链路判断（无 DOM 依赖，供 Apyx、MEV、CEX 接针的私钥/凭据录入提醒共用）。
 // 仅对明文 http:// 触发提醒；本机回环（localhost、127.0.0.0/8、[::1]）与 Tailscale WireGuard 加密地址
 // （IPv4 100.64.0.0/10、IPv6 fd7a:115c:a1e0::/48、MagicDNS *.ts.net）不提示明文风险。
 

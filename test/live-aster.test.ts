@@ -559,7 +559,7 @@ test('Aster 账户文件：与 Aster 接针或已下线配对保留的账户、A
   try {
     for (const entry of [{ user: OTHER_USER, signer: SIGNER }, { user: USER, signer: OTHER_SIGNER }, { user: SIGNER, signer: OTHER_SIGNER }, { user: OTHER_SIGNER, signer: USER.toUpperCase().replace('0X', '0x') }]) {
       reserved = [entry];
-      await assert.rejects(ctx.account.update(body()), (error: unknown) => error instanceof ContractError && error.status === 409 && /须与 Aster 接针账户、已下线配对保留的账户及其 API 钱包分开/.test(error.message), JSON.stringify(entry));
+      await assert.rejects(ctx.account.update(body()), (error: unknown) => error instanceof ContractError && error.status === 409 && /须与已下线配对保留的账户及其 API 钱包分开/.test(error.message), JSON.stringify(entry));
     }
     assert.equal(existsSync(ctx.file), false);
     assert.deepEqual(ctx.verified, []);

@@ -23,7 +23,7 @@ import { declareExecutorModule } from '../executor-module.ts';
 import { assembleExecutorModules, SERVICE_MODULE_KEYS, type ServiceModuleManifest } from './executor-modules.ts';
 import { prepareObserverModules } from './observer-modules.ts';
 import { nativeSpreadExecution, verifyNativeSpreadExecution } from './executor-capabilities.ts';
-import { activeConfig, assertDistinctSigners, loadServiceConfig, loadServiceSecrets, retiredNotes, urlHost, type FeishuSecret, type ServiceConfig, type ServiceSecrets } from './config.ts';
+import { activeConfig, loadServiceConfig, loadServiceSecrets, retiredNotes, urlHost, type FeishuSecret, type ServiceConfig, type ServiceSecrets } from './config.ts';
 import { configFingerprint, fingerprintReader } from './config-fingerprint.ts';
 import { accountKey, ContractError, VENUE_NAMES, type AccountBinding, type Venue } from '../contracts.ts';
 import type { VenueConnector } from '../connector.ts';
@@ -74,10 +74,10 @@ import { dexModule } from '../dex/executor-module.ts';
 import { dexTradeRequestReader } from '../dex/http.ts';
 import { independentTradeRequestReaders } from './independent-trade-requests.ts';
 import { addressOf } from '../core/secp256k1.ts';
-import { asterWickModule } from '../aster-wick/module.ts';
-import { readLocalBinanceL205 } from '../aster-wick/scanner.ts';
-import { openAsterWick, type AsterWickManager, type AsterWickOptions } from './aster-wick.ts';
-import { asterWickSummary } from './aster-wick-config.ts';
+import { cexWickModule } from '../cex-wick/module.ts';
+import { readLocalVenueL205 } from '../cex-wick/scanner.ts';
+import { openCexWick, type CexWickManager, type CexWickOptions } from './cex-wick.ts';
+import { cexWickSummary } from './cex-wick-config.ts';
 import { exdivArbModule } from '../exdiv-arb/module.ts';
 import { openExDivArb, type ExDivArbManager, type ExDivArbServiceOptions } from './exdiv-arb.ts';
 import { oilModule } from '../oil/module.ts';
@@ -127,7 +127,7 @@ const LEASE_WAIT_MS = 65_000;
 
 export interface ServiceWiring {
   executor: Executor;
-  /** The main process's shared Aster client: Aster 接针 on the oil Binance identity and its crash cleanup (config.budget). */
+  /** The main process's shared Aster client (budget limits from config.budget). */
   client: AsterClient;
   /** Config changes that did not apply, for the operator. */
   warnings: string[];
@@ -176,7 +176,6 @@ function nativeVenueMarket(market: VenueMarketSource): NativeVenueMarket {
 
 /** Builds the connectors and the executor on an open store and takes the writer lease. */
 export async function wireService(config: ServiceConfig, secrets: ServiceSecrets, store: ReturnType<typeof openStore>, { fetchImpl, now = Date.now, log = (line: string) => process.stderr.write(`${line}\n`), leaseWaitMs = LEASE_WAIT_MS, oil, getOilRules, variationalConnector, hyperliquidConnector, venueConnectors = [], enableNativeSpreads, syncVariationalAccount, syncHyperliquidAccount, syncVenueAccounts, configuredExternalVenues, checkExternalNativeConflict }: { fetchImpl?: (url: string, init: RequestInit) => Promise<Response>; now?: () => number; log?: (line: string) => void; leaseWaitMs?: number; oil?: OilRuntime; getOilRules?: () => OilRulesRuntime | undefined; variationalConnector?: VenueConnector; hyperliquidConnector?: VenueConnector; venueConnectors?: readonly VenueConnector[]; enableNativeSpreads?: boolean; syncVariationalAccount?: (executor: Executor) => void; syncHyperliquidAccount?: (executor: Executor) => void; syncVenueAccounts?: (executor: Executor) => void; configuredExternalVenues?: () => readonly Venue[]; checkExternalNativeConflict?: (symbol: string, venues: readonly Venue[]) => void } = {}): Promise<ServiceWiring> {
-  assertDistinctSigners(config, secrets);
   const budget = new RequestBudget({ ...config.budget, now });
   const client = new AsterClient({ budget, ...(fetchImpl ? { fetchImpl } : {}) });
   // With oil or Variational / screener, enable native spreads and register available connectors.
@@ -283,7 +282,7 @@ export interface StartOptions {
   configPath?: string;
   secrets: ServiceSecrets;
   dir: string;
-  /** Tests stand in for ASTER, the Aster 接针 user stream and the robot; production uses the network. */
+  /** Tests stand in for ASTER native-spread requests and the robot; production uses the network. */
   fetchImpl?: (url: string, init: RequestInit) => Promise<Response>;
   connect?: (url: string) => SocketLike;
   notifyFetch?: (url: string, init: RequestInit) => Promise<Response>;
@@ -339,8 +338,8 @@ export interface StartOptions {
   mevOptions?: MevOptions;
   /** Deribit 期权 IV 监控（docs/options.md）；不给就不启。命令行入口默认开启。 */
   optionsIv?: OptionsIvServiceOptions;
-  /** 测试替换 Aster 接针模块的连接器、锁与时钟。 */
-  asterWickOptions?: AsterWickOptions;
+  /** 测试替换 CEX 接针模块的连接器、锁与时钟。 */
+  cexWickOptions?: CexWickOptions;
 }
 
 /** Opens the data directory, wires the executor and runs it with the alerts until shutdown. */
@@ -365,7 +364,7 @@ export async function startService(options: StartOptions): Promise<ReturnType<ty
   catch (error) { closeLogs(); throw error; }
 }
 
-async function startWired({ config, configPath, secrets, dir, fetchImpl, connect, notifyFetch, port = config.port, socketPath, executionBuild, configBuild, marketClient, marketSocketPath, leaseWaitMs, importDir, modules, password, app, oilFetch, monitorFetch, variationalFetch, hyperliquidFetch, bitgetFetch, optionsFetch, optionsPreflightMs, optionsRetryMs, optionsAiRunner, dailyReportAiRunner, optionsIv: optionsIvOptions, watchOptions, updateFetch, news: newsOptions, varScreener: varScreenerOptions, apyx: apyxOptions, capYt: capYtOptions, exdivArb: exdivArbOptions, dexSocketPath, mevOptions, asterWickOptions }: StartOptions & { marketClient?: MarketClient }, logs: ServiceLog | null, closeLogs: () => void): Promise<ReturnType<typeof runExecutor>> {
+async function startWired({ config, configPath, secrets, dir, fetchImpl, notifyFetch, port = config.port, socketPath, executionBuild, configBuild, marketClient, marketSocketPath, leaseWaitMs, importDir, modules, password, app, oilFetch, monitorFetch, variationalFetch, hyperliquidFetch, bitgetFetch, optionsFetch, optionsPreflightMs, optionsRetryMs, optionsAiRunner, dailyReportAiRunner, optionsIv: optionsIvOptions, watchOptions, updateFetch, news: newsOptions, varScreener: varScreenerOptions, apyx: apyxOptions, capYt: capYtOptions, exdivArb: exdivArbOptions, dexSocketPath, mevOptions, cexWickOptions }: StartOptions & { marketClient?: MarketClient }, logs: ServiceLog | null, closeLogs: () => void): Promise<ReturnType<typeof runExecutor>> {
   const aiGate = createAiExecutionGate();
   const gatedOptionsAiRunner = withAiExecutionGate(
     optionsAiRunner ?? createAgyCliRunner({ workDir: join(dir, 'options-ai-work') }),
@@ -499,7 +498,7 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
   const hlConnector = createHyperliquidConnector({ credentials: hyperliquidAccount.credentials, market: hyperliquidMarket, ...(hyperliquidFetch ? { fetchImpl: hyperliquidFetch } : {}) });
   let wiring: ServiceWiring;
   let oilRules: OilRulesRuntime | undefined;
-  let asterWick: AsterWickManager | undefined;
+  let cexWick: CexWickManager | undefined;
   let apyxRef: ReturnType<typeof openApyx> | undefined;
   let exdivArb: ExDivArbManager | undefined;
   // Aster 与 Bitget 下单账户（docs/native-spread.md《Aster 与 Bitget 场所》）：凭据只在执行进程的数据目录与内存里。
@@ -518,7 +517,7 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
   const venueAccountChanged = (venue: NativeAccountVenue, target: NativeVenueAccountTarget): void => {
     if (executorRef) syncNativeVenueAccount(executorRef, venue, target, () => notifyJobFault(`【原生跨所】已移除 ${VENUE_NAMES[venue]} 账户，但该账户仍有未结束任务，相关任务将转为人工处理`));
   };
-  // 原生跨所的 Aster 请求用自己的权重预算，不占主进程共享客户端的预算；账户与 API 钱包须与接针及已下线配对的账户分开，nonce 互不相干。
+  // 原生跨所的 Aster 请求用自己的权重预算，不占主进程共享客户端的预算；账户与 API 钱包须与已下线配对保留的账户分开，nonce 互不相干。
   const asterMarket = createAsterMarket(fetchImpl ? { fetchImpl } : {});
   const asterAccount = createAsterAccount({
     ...venueAccountHooks('aster'),
@@ -526,19 +525,29 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
     onChange: target => venueAccountChanged('aster', target.action === 'register' ? { action: 'register', accountId: target.address, credentialVersion: target.credentialVersion } : target),
     reserved: () => [
       ...[...secrets.accounts.values()].map(account => ({ user: account.user, signer: account.signer })),
-      ...(asterWick?.asterWalletAddresses() ?? []).map(address => ({ user: address, signer: address })),
       ...(exdivArb?.hlSignerAddresses() ?? []).map(address => ({ user: address, signer: address })),
     ],
   });
   const asterConnector = createAsterConnector({ credentials: asterAccount.credentials, market: asterMarket, ...(fetchImpl ? { fetchImpl } : {}) });
-  // 接针必须看到原生账户的活动与保存中地址；不能用会被 conflicts 过滤成 null 的 credentials()。
-  const nativeAsterWallets = (): string[] => asterAccount.walletAddresses();
   const bitgetMarket = createBitgetMarket(bitgetFetch ? { fetchImpl: bitgetFetch } : {});
   const bitgetSignedGet = createBitgetSignedGet({ market: bitgetMarket, ...(bitgetFetch ? { fetchImpl: bitgetFetch } : {}) });
+  const bitgetHooks = venueAccountHooks('bitget');
   const bitgetAccount = createBitgetAccount({
-    ...venueAccountHooks('bitget'),
+    ...bitgetHooks,
     verify: (key, signal) => verifyBitgetAccount(bitgetSignedGet, key, signal),
-    onChange: target => venueAccountChanged('bitget', target),
+    beforeChange: () => {
+      bitgetHooks.beforeChange();
+      if (cexWick?.usesPlatformBitget()) {
+        const blockers = cexWick.platformBitgetChangeBlockers();
+        if (blockers.length > 0) {
+          throw new ContractError(409, 'account_busy', `该 Bitget 账户正在被「CEX 接针」复用：${blockers[0]}`);
+        }
+      }
+    },
+    onChange: target => {
+      venueAccountChanged('bitget', target);
+      cexWick?.notifyPlatformBitgetChanged();
+    },
   });
   const bitgetConnector = createBitgetConnector({ credentials: bitgetAccount.credentials, market: bitgetMarket, ...(bitgetFetch ? { fetchImpl: bitgetFetch } : {}) });
   const venueMarkets = { aster: nativeVenueMarket(asterMarket), bitget: nativeVenueMarket(bitgetMarket) };
@@ -572,22 +581,32 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
         bitgetAccount.syncTradingAccount();
       },
       checkExternalNativeConflict: (symbol: string, venues: readonly Venue[]) => {
-        if (!venues.includes('binance')) return;
         const sym = symbol.trim().toUpperCase();
         const normalized = sym.endsWith('USDT') ? sym : `${sym}USDT`;
-        if (asterWick?.usesOilBinance()) {
-          if (asterWick.isStartingOrUnverified()) {
-            throw new ContractError(409, 'aster_wick_starting', 'Aster 接针正在初始化或异常降级后尚未核实同账户实盘占用（L205 隔离），请检查 Aster 接针状态后重试');
+        if (venues.includes('binance')) {
+          if (cexWick?.usesOilBinance()) {
+            if (cexWick.isStartingOrUnverified()) {
+              throw new ContractError(409, 'cex_wick_starting', 'CEX 接针正在初始化或异常降级后尚未核实同账户实盘占用（L205 隔离），请检查 CEX 接针状态后重试');
+            }
+            const busy = cexWick.busySymbols().binance;
+            if (busy.has(sym) || busy.has(normalized)) {
+              throw new ContractError(409, 'cex_wick_busy', `${normalized} 正在「CEX 接针」中使用同一 Binance 账户挂单或持仓（L205 隔离），请先在 CEX 接针页暂停或平仓`);
+            }
           }
-          const busy = asterWick.busySymbols();
-          if (busy.has(sym) || busy.has(normalized)) {
-            throw new ContractError(409, 'aster_wick_busy', `${normalized} 正在「Aster 接针」中使用同一 Binance 账户挂单或持仓（L205 隔离），请先在 Aster 接针页暂停或平仓`);
+          if (apyxRef) {
+            const apyxBusy = apyxRef.busySymbols();
+            if (apyxBusy.has(sym) || apyxBusy.has(normalized)) {
+              throw new ContractError(409, 'apyx_busy', `${normalized} 正在「Apyx 脱锚执行」中使用同一 Binance 账户对冲或挂单（L205 隔离），请先在 Apyx 页面停止实盘并平仓`);
+            }
           }
         }
-        if (apyxRef) {
-          const apyxBusy = apyxRef.busySymbols();
-          if (apyxBusy.has(sym) || apyxBusy.has(normalized)) {
-            throw new ContractError(409, 'apyx_busy', `${normalized} 正在「Apyx 脱锚执行」中使用同一 Binance 账户对冲或挂单（L205 隔离），请先在 Apyx 页面停止实盘并平仓`);
+        if (venues.includes('bitget') && cexWick?.usesPlatformBitget()) {
+          if (cexWick.isStartingOrUnverified()) {
+            throw new ContractError(409, 'cex_wick_starting', 'CEX 接针正在初始化或异常降级后尚未核实复用 Bitget 账户占用（L205 隔离），请检查 CEX 接针状态后重试');
+          }
+          const busy = cexWick.busySymbols().bitget;
+          if (busy.has(sym) || busy.has(normalized)) {
+            throw new ContractError(409, 'cex_wick_busy', `${normalized} 正在「CEX 接针」中使用同一平台 Bitget 账户挂单或持仓（L205 隔离），请先在 CEX 接针页暂停或平仓`);
           }
         }
         if (exdivArb?.usesOilBinance()) {
@@ -610,7 +629,7 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
   };
   // The page's switches of the alerts without a setting of their own (docs/feishu-alerts.md). The groups follow the
   // modules this service runs; they are read on each request, once the modules below exist.
-  const alertGroups = (): ReadonlySet<AlertGroup> => new Set<AlertGroup>(['system', 'aster-wick', 'mev', ...(oil || executor.nativeConfigured() ? ['trading' as const] : []),
+  const alertGroups = (): ReadonlySet<AlertGroup> => new Set<AlertGroup>(['system', 'cex-wick', 'mev', ...(oil || executor.nativeConfigured() ? ['trading' as const] : []),
     ...(apyxRef ? ['apyx' as const] : []),
     ...(exdivArb ? ['exdiv-arb' as const] : []),
     ...(options ? ['options' as const] : []), ...(dex ? ['dex' as const] : [])]);
@@ -757,7 +776,7 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
   // The read-only API token (docs/mcp.md); without read-token.json no token is accepted.
   const readTokens = createReadTokens({ dir });
   // MEV 套利（docs/mev.md）：启动后只观察；实盘从页面开始。打不开库只停用本模块。热钱包与 secrets.json 的 Aster 账户
-  // （含已下线配对保留的账户）/ Aster 接针 / Apyx 三向动态互斥。
+  // （含已下线配对保留的账户）/ Apyx 双向动态互斥。
   const asterWallets = [...secrets.accounts.values()].flatMap(account => [account.user, account.signer]);
   const mev = openMev({
     config: config.mev,
@@ -765,7 +784,6 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
     others: () => [
       ...asterWallets,
       ...(apyxRef?.walletAddresses() ?? []),
-      ...(asterWick?.asterWalletAddresses() ?? []),
       ...(exdivArb?.hlSignerAddresses() ?? []),
     ],
   }, dir, mevOptions ?? {}, { log: line => process.stderr.write(`${line}\n`), notify: (key, text) => notifier.notifyOnce(key, text, mevCategory(text)) });
@@ -809,13 +827,13 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
         perpetualQuotes: () => monitor?.perpetual?.liveQuotes() ?? [],
         getEthPriceUsd: () => resolveLiveEthPriceUsd(monitor?.perpetual?.liveQuotes() ?? []),
         ...(oilBinanceConnector && oilBinanceBinding ? { binance: oilBinanceConnector, binanceBinding: oilBinanceBinding } : {}),
-        otherWallets: () => [...asterWallets, ...(mev.operatorAddress() ? [mev.operatorAddress()!] : []), ...(asterWick?.asterWalletAddresses() ?? []), ...(exdivArb?.hlSignerAddresses() ?? [])],
-        ...(oilBinanceKey ? { readLocalL205: () => readLocalBinanceL205(store.db, oilBinanceKey) } : {}),
+        otherWallets: () => [...asterWallets, ...(mev.operatorAddress() ? [mev.operatorAddress()!] : []), ...(exdivArb?.hlSignerAddresses() ?? [])],
+        ...(oilBinanceKey ? { readLocalL205: () => readLocalVenueL205(store.db, oilBinanceKey, 'binance') } : {}),
         peerBusySymbols: () => {
           const busy = new Set<string>();
-          if (asterWick?.usesOilBinance()) {
-            for (const s of asterWick.busySymbols()) busy.add(s);
-            if (asterWick.isStartingOrDegraded()) busy.add(APYX_HEDGE_SYMBOL);
+          if (cexWick?.usesOilBinance()) {
+            for (const s of cexWick.busySymbols().binance) busy.add(s);
+            if (cexWick.isStartingOrDegraded()) busy.add(APYX_HEDGE_SYMBOL);
           }
           if (exdivArb?.usesOilBinance()) {
             for (const s of exdivArb.busySymbols()) busy.add(s);
@@ -849,33 +867,18 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
         ...capYtOptions,
       }, { log: line => process.stderr.write(`${line}\n`) })
     : undefined;
-  // Aster 接针 + Binance 同步对冲（docs/aster-wick.md）：常驻管理器，支持 config.json 托管与页面直接录入。
-  const wickManagedAster = config.asterWick ? secrets.accounts.get(config.asterWick.asterAccount) : undefined;
+  // CEX 接针（Gate + Bitget -> Binance，docs/cex-wick.md）：常驻管理器，支持可选 config.json 与页面直接录入。
   const oilBinanceCredentials = oilBinanceBinding ? secrets.exchanges?.get('binance') : undefined;
-  asterWick = openAsterWick({
-    ...(config.asterWick ? { config: config.asterWick } : {}),
-    ...(wickManagedAster ? { asterCredentials: wickManagedAster } : {}),
-    ...(secrets.asterWickBinance ? { dedicatedBinanceCredentials: secrets.asterWickBinance } : {}),
+  cexWick = openCexWick({
+    ...(config.cexWick ? { config: config.cexWick } : {}),
+    ...(secrets.cexWickGate ? { managedGateCredentials: secrets.cexWickGate } : {}),
+    ...(secrets.cexWickBitget ? { managedBitgetCredentials: secrets.cexWickBitget } : {}),
+    ...(secrets.cexWickBinance ? { managedBinanceCredentials: secrets.cexWickBinance } : {}),
     ...(oilBinanceBinding && oilBinanceCredentials ? { oilBinanceBinding, oilBinanceCredentials } : {}),
-    otherAddresses: () => [
-      ...asterWallets,
-      ...nativeAsterWallets(),
-      ...(mev.operatorAddress() ? [mev.operatorAddress()!] : []),
-      ...(apyxRef?.walletAddresses() ?? []),
-      ...(exdivArb?.hlSignerAddresses() ?? []),
-    ],
-    // 只用于拒绝文案：指出撞上的是哪个已登记账户，方便分清主钱包与子账号（docs/aster-wick.md 第 10 节）。
-    describeAddress: address => {
-      for (const [name, account] of secrets.accounts) {
-        if (account.user.toLowerCase() === address) return ` ASTER 账户「${name}」的账户地址`;
-        if (account.signer.toLowerCase() === address) return ` ASTER 账户「${name}」的 API 钱包`;
-      }
-      if (nativeAsterWallets().some(wallet => wallet.toLowerCase() === address)) return '原生跨所的 Aster 账户或其 API 钱包';
-      if (mev.operatorAddress()?.toLowerCase() === address) return ' MEV 热钱包';
-      if (apyxRef?.walletAddresses().some(a => a.toLowerCase() === address)) return ' Apyx 钱包';
-      if (exdivArb?.hlSignerAddresses().some(a => a.toLowerCase() === address)) return '除息套利 Hyperliquid API 钱包';
-      return null;
-    },
+    platformBitgetCredentials: () => bitgetAccount.credentials(),
+    bitgetSignedGet,
+    bitgetMarket,
+    otherBinanceApiKeys: () => (oilBinanceCredentials ? [oilBinanceCredentials.apiKey] : []),
     peerBusySymbols: () => {
       const busy = new Set<string>(apyx ? apyx.busySymbols() : []);
       if (exdivArb?.usesOilBinance()) {
@@ -883,12 +886,10 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
       }
       return busy;
     },
-    asterClient: client,
     executorDb: store.db,
   }, dir, {
     ...(oilFetch ?? fetchImpl ? { fetchImpl: oilFetch ?? fetchImpl } : {}),
-    ...(connect ? { connect } : {}),
-    ...asterWickOptions,
+    ...cexWickOptions,
   }, {
     log: line => process.stderr.write(`${line}\n`),
     notify: (category, text) => notifier.notify(text, category),
@@ -904,29 +905,28 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
       const hlSigner = hlCreds ? [addressOf(hlCreds.privateKey).toLowerCase()] : [];
       return [
         ...asterWallets,
-        ...nativeAsterWallets(),
+        ...asterAccount.walletAddresses(),
         ...hlSigner,
         ...(mev.operatorAddress() ? [mev.operatorAddress()!] : []),
         ...(apyxRef?.walletAddresses() ?? []),
-        ...(asterWick?.asterWalletAddresses() ?? []),
       ];
     },
     externalOilConflicts: symbols => {
       const conflicts: string[] = [];
       if (oilBinanceKey) {
-        const local = readLocalBinanceL205(store.db, oilBinanceKey);
+        const local = readLocalVenueL205(store.db, oilBinanceKey, 'binance');
         for (const sym of symbols) {
           const reason = local.get(sym);
           if (reason) conflicts.push(`${sym} 正在被执行器/原生跨所占用（${reason}）`);
         }
       }
-      if (asterWick?.usesOilBinance()) {
-        if (asterWick.isStartingOrUnverified()) {
-          conflicts.push('Aster 接针正在初始化或状态未核实');
+      if (cexWick?.usesOilBinance()) {
+        if (cexWick.isStartingOrUnverified()) {
+          conflicts.push('CEX 接针正在初始化或状态未核实');
         } else {
-          const wickBusy = asterWick.busySymbols();
+          const wickBusy = cexWick.busySymbols().binance;
           for (const sym of symbols) {
-            if (wickBusy.has(sym)) conflicts.push(`${sym} 正在被 Aster 接针占用`);
+            if (wickBusy.has(sym)) conflicts.push(`${sym} 正在被 CEX 接针占用`);
           }
         }
       }
@@ -1014,7 +1014,7 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
         ai: () => options!.views.ai(),
       } : null,
       optionsIv: optionsIv ? { view: (currency, window) => optionsIv.views.view(currency, window) } : null,
-      asterWick: { state: () => asterWick.views.state() },
+      cexWick: { state: () => cexWick.views.state() },
       dexForward: dex ? (req, sig) => dex.forward.page(req, sig) : null,
       mev: { state: () => mev.views.state() },
       apyx: apyx ? {
@@ -1056,7 +1056,7 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
             store.db,
             oilRules,
             () => [
-              ...asterWick.oilSwitchBlockers(),
+              ...cexWick.oilSwitchBlockers(),
               ...(apyx ? apyx.busy() : []),
               ...(exdivArb ? exdivArb.oilSwitchBlockers() : []),
             ],
@@ -1137,9 +1137,9 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
         apyxModule(apyx && { views: apyx.views, loop: apyx.loop, shutdown: apyx.shutdown })),
       capYt: declareExecutorModule('executor', { http: 'capYt', shell: 'capYt', run: capYtLifecycle, beginStop: capYtLifecycle },
         capYtModule(capYt && { views: capYt.views, loop: capYt.loop, shutdown: capYt.shutdown })),
-      asterWick: declareExecutorModule('executor', {
-        http: 'asterWick', configKey: 'asterWick', shell: 'asterWick', run: 'required', beginStop: 'required',
-      }, asterWickModule(asterWick)),
+      cexWick: declareExecutorModule('executor', {
+        http: 'cexWick', configKey: 'cexWick', shell: 'cexWick', run: 'required', beginStop: 'required',
+      }, cexWickModule(cexWick)),
       exdivArb: declareExecutorModule('executor', {
         http: 'exdivArb', shell: 'exdivArb', run: exdivArbLifecycle, beginStop: exdivArbLifecycle,
       }, exdivArbModule(exdivArb)),
@@ -1150,7 +1150,7 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
     boundModules = assembleExecutorModules(moduleManifest, SERVICE_MODULE_KEYS);
   }
   catch (error) {
-    for (const close of [() => dailyReport.close(), () => dependencyHistory?.close(), () => optionsIv?.close(), () => mev.shutdown(), () => fundingbook.close(), () => apyx?.drain(), () => capYt?.close(), () => asterWick?.drain(), () => exdivArb?.drain(), closeBeforeRuntime]) {
+    for (const close of [() => dailyReport.close(), () => dependencyHistory?.close(), () => optionsIv?.close(), () => mev.shutdown(), () => fundingbook.close(), () => apyx?.drain(), () => capYt?.close(), () => cexWick?.drain(), () => exdivArb?.drain(), closeBeforeRuntime]) {
       try { await close(); }
       catch (cause) { moduleLog(`执行模块装配失败后清理出错：${cause instanceof Error ? cause.message : String(cause)}`); }
     }
@@ -1161,7 +1161,7 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
     moduleHttp: boundModules.http,
     onStatusSource: read => { runtimeStatusReader = read; },
     tradeRequests: {
-      ...independentTradeRequestReaders({ asterWick: asterWick.views, apyx: apyx?.views.exec, apyxFlashLoop: apyx?.views.flashLoop, options: options?.views, mev: mev.views, exdivArb: exdivArb?.engine }),
+      ...independentTradeRequestReaders({ cexWick: cexWick.views, apyx: apyx?.views.exec, apyxFlashLoop: apyx?.views.flashLoop, options: options?.views, mev: mev.views, exdivArb: exdivArb?.engine }),
       dex: dexTradeRequestReader(dex?.forward),
       'oil-rules': oilRules?.tradeRequests,
     },
@@ -1265,7 +1265,7 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
         { label: 'oilPnl.close', run: () => oilPnl?.close() },
         { label: 'hynixBalance.close', run: () => hynixBalance?.close() },
         { label: 'optionsIv.close', run: () => optionsIv?.close() },
-        { label: 'asterWick.drain', run: () => asterWick?.drain() },
+        { label: 'cexWick.drain', run: () => cexWick?.drain() },
         { label: 'exdivArb.drain', run: () => exdivArb?.drain() },
         { label: 'stopOptions', run: () => stopOptions() },
         { label: 'releaseOil', run: () => releaseOil() },
@@ -1298,7 +1298,7 @@ async function main(): Promise<void> {
     // Read and validated offline (keys must derive their signers); nothing is sent anywhere.
     // Only noted, not refused: at boot or with Tailscale logged out the address is missing, and 127.0.0.1 still serves.
     const local = config.host === null || Object.values(networkInterfaces()).flat().some(item => item?.address === config.host);
-    process.stdout.write(`配置有效：${secrets.accounts.size} 个账户，端口 ${config.port}，飞书${secrets.feishu ? '已配置' : '未配置'}，监听 127.0.0.1${config.host ? ` 与 ${urlHost(config.host)}` : ''}，登录密码${password ? '已设置' : '未设置'}，页面 ${app.assets.size} 个文件${oilSummary(config.oil)}${optionsSummary(config.options)}${monitorSummary(config.monitor)}${assetSummary(config.asset)}${asterWickSummary(config.asterWick)}${mevSummary(config.mev, secrets.mev)}${watchSummary(config.watch)}${config.disabledModules?.length ? `，已关闭的模块：${config.disabledModules.map(key => SWITCH_LABELS[key]).join('、')}（配置保留，不启动）` : ''}\n`);
+    process.stdout.write(`配置有效：${secrets.accounts.size} 个账户，端口 ${config.port}，飞书${secrets.feishu ? '已配置' : '未配置'}，监听 127.0.0.1${config.host ? ` 与 ${urlHost(config.host)}` : ''}，登录密码${password ? '已设置' : '未设置'}，页面 ${app.assets.size} 个文件${oilSummary(config.oil)}${optionsSummary(config.options)}${monitorSummary(config.monitor)}${assetSummary(config.asset)}${cexWickSummary(config.cexWick)}${mevSummary(config.mev, secrets.mev)}${watchSummary(config.watch)}${config.disabledModules?.length ? `，已关闭的模块：${config.disabledModules.map(key => SWITCH_LABELS[key]).join('、')}（配置保留，不启动）` : ''}\n`);
     for (const note of retiredNotes(config)) process.stdout.write(`注意：${note}\n`);
     if (!local) process.stdout.write(`注意：${config.host} 现在不在本机网卡上（地址写错，或 Tailscale 尚未连接）；服务会持续重试，在此之前页面只能经 127.0.0.1 打开\n`);
     return;

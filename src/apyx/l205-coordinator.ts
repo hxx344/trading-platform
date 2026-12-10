@@ -48,7 +48,7 @@ export interface ApyxL205Participant {
   readLedger(accountKey: string): ApyxL205ParticipantLedger;
   /** 仅为原账户中已登记的在途原单保存交易所编号。 */
   rememberHedgeRemoteId?(accountKey: string, clientOrderId: string, remoteId: string): void;
-  /** 供对外（oil 开关、native-spread、aster-wick）判断本引擎是否占用 STRCUSDT。 */
+  /** 供对外（oil 开关、native-spread、cex-wick）判断本引擎是否占用 STRCUSDT。 */
   isExternallyBusy(): boolean;
 }
 
@@ -178,7 +178,7 @@ export interface ApyxL205CoordinatorOptions {
   allowConcurrentSameAccount?: boolean;
   /** 进程外部（locks / native_spread_rules）本地占用读取。 */
   readLocalL205?: () => ReadonlyMap<string, string>;
-  /** 进程外部（非 Apyx 模块，如 aster-wick）忙碌标的集合。 */
+  /** 进程外部（非 Apyx 模块，如 cex-wick）忙碌标的集合。 */
   externalPeerBusySymbols?: () => ReadonlySet<string>;
 }
 
@@ -308,7 +308,7 @@ export class ApyxL205Coordinator {
     return null;
   }
 
-  /** 同步核验进程外部（locks / native-spread / aster-wick 等非 Apyx 模块）是否占用 STRCUSDT。 */
+  /** 同步核验进程外部（locks / native-spread / cex-wick 等非 Apyx 模块）是否占用 STRCUSDT。 */
   checkExternalConflict(extra?: ApyxL205ExternalChecks): string | null {
     const checkLocal = (fn?: () => ReadonlyMap<string, string>): string | null => {
       if (!fn) return null;
@@ -533,7 +533,7 @@ export class ApyxL205Coordinator {
     await Promise.race([tail, defaultSleep(timeoutMs)]);
   }
 
-  /** 对外（oil 开关、native-spread、aster-wick）统一出口：任一引擎降级、忙碌或持有占号锁即标记占用 STRCUSDT。 */
+  /** 对外（oil 开关、native-spread、cex-wick）统一出口：任一引擎降级、忙碌或持有占号锁即标记占用 STRCUSDT。 */
   busySymbols(): ReadonlySet<string> {
     if (this.degradedReason() || this.pendingClaims.size > 0 || this.activeClaims.size > 0) {
       return new Set([APYX_HEDGE_SYMBOL]);

@@ -140,7 +140,7 @@ test('模块 HTTP：PUT 仍经过会话与请求标记，读令牌只有白名�
     assert.deepEqual(await shared.json(), { code: 'venue', message: '交易所无效' });
 
     const shell = await (await fetch(base + '/api/shell', { headers: { cookie } })).json() as { modules: unknown; monitor: unknown };
-    assert.deepEqual(shell.modules, { oil: false, options: false, asset: false, news: true, varlighter: false, mev: false, fundingbook: false, asterWick: false });
+    assert.deepEqual(shell.modules, { oil: false, options: false, asset: false, news: true, varlighter: false, mev: false, fundingbook: false, cexWick: false });
     assert.deepEqual(shell.monitor, { perpetual: { enabled: false, revision: 4 } });
 
     const first = await fetch(base + '/api/var-screener', { headers: { cookie, 'x-pa-read-cache': '1' } });

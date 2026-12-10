@@ -96,7 +96,7 @@ export function StatusPage({ onExpired }: { onExpired: () => void }) {
     </section>
     {data.budget ? <section className="panel">
       <div className="section-head"><h2>ASTER 请求权重</h2></div>
-      <p className="panel-note">主进程共享的 Aster 客户端（config.json 的 budget.limitPerMinute，默认每分钟 1200），现在只在 Aster 接针复用原油 Binance 身份时和接针崩溃后的清理中使用。接针工作线程（每分钟 1800）与原生跨所（每分钟 600）各用独立额度，不计在这里。</p>
+      <p className="panel-note">主进程共享的 Aster 客户端（config.json 的 budget.limitPerMinute，默认每分钟 1200）；原 Aster 接针已在 v0.258.0 下线（改为基于 Gate / Bitget 的 CEX 接针工作线程），原生跨所使用每分钟 600 的独立额度，不计在这里。</p>
       <Budget budget={data.budget} now={now} />
     </section> : null}
     {data.feishu ? <section className="panel">

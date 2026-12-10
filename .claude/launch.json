@@ -42,10 +42,10 @@
       "port": 4743
     },
     {
-      "name": "aster-wick-setup-preview",
+      "name": "cex-wick-setup-preview",
       "runtimeExecutable": "node",
       "runtimeArgs": [
-        "scripts/dev-aster-wick.ts",
+        "scripts/dev-cex-wick.ts",
         "--port",
         "4740",
         "--setup"

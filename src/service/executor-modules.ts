@@ -10,14 +10,14 @@ export type ExecutorModuleManifest = Readonly<Record<string, ExecutorModuleRegis
 
 export const SERVICE_MODULE_KEYS = [
   'oil', 'hynix', 'goldoil', 'native', 'variationalSession', 'monitor', 'fundingRanking', 'asset',
-  'options', 'optionsIv', 'news', 'varScreener', 'dex', 'mev', 'fundingbook', 'apyx', 'capYt', 'asterWick', 'exdivArb', 'dailyReport',
+  'options', 'optionsIv', 'news', 'varScreener', 'dex', 'mev', 'fundingbook', 'apyx', 'capYt', 'cexWick', 'exdivArb', 'dailyReport',
 ] as const;
 export type ServiceModuleManifest = Readonly<Record<typeof SERVICE_MODULE_KEYS[number], ExecutorModuleRegistration>>;
 
 const isObject = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value);
 const shellKeys = {
   oil: true, options: true, optionsIv: true, asset: true, news: true, varlighter: true,
-  mev: true, fundingbook: true, nativeSpread: true, varScreener: true, asterWick: true, apyx: true, capYt: true, exdivArb: true,
+  mev: true, fundingbook: true, nativeSpread: true, varScreener: true, cexWick: true, apyx: true, capYt: true, exdivArb: true,
 } satisfies Record<keyof ShellView['modules'], true>;
 const checks = {
   http: (value: unknown) => isObject(value) && typeof value.key === 'string' && isModuleCallback(value.enabled),

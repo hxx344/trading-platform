@@ -21,7 +21,7 @@ export const TRADE_REQUEST_REJECTION_CODES = ['invalid_request', 'precondition_f
 export type TradeRequestRejectionCode = typeof TRADE_REQUEST_REJECTION_CODES[number];
 
 // The retired ASTER pairs' `aster` and `aster-gtx` domains are gone (docs/pair-removal.md); a page that still holds one drops it.
-export const TRADE_REQUEST_DOMAINS = ['execution', 'oil-rules', 'aster-wick', 'apyx', 'dex', 'options', 'mev', 'exdiv-arb'] as const;
+export const TRADE_REQUEST_DOMAINS = ['execution', 'oil-rules', 'cex-wick', 'apyx', 'dex', 'options', 'mev', 'exdiv-arb'] as const;
 export type TradeRequestDomain = typeof TRADE_REQUEST_DOMAINS[number];
 
 export const EXECUTION_REQUEST_ID_PREFIX = 'exec-v1-';

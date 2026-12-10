@@ -53,7 +53,7 @@ export interface DailyReportWiringInput {
   optionsIv?: {
     view(currency: 'BTC' | 'ETH', window: '30d' | '90d' | '180d' | '365d'): unknown;
   } | null;
-  asterWick?: {
+  cexWick?: {
     state(): unknown;
   } | null;
   dexForward?: ((request: DexPageRequest, signal?: AbortSignal) => Promise<{ status: number; body: unknown }>) | null;
@@ -742,9 +742,9 @@ export function buildDailyReportCollectors(input: DailyReportWiringInput): Daily
     };
   }
 
-  if (input.asterWick) {
-    collectors.asterWick = () => {
-      const state = safeCall(() => input.asterWick!.state());
+  if (input.cexWick) {
+    collectors.cexWick = () => {
+      const state = safeCall(() => input.cexWick!.state());
       if (!isObj(state)) return null;
       const setup = isObj(state.setup) ? state.setup : null;
       if (typeof state.status !== 'string') {
@@ -762,7 +762,7 @@ export function buildDailyReportCollectors(input: DailyReportWiringInput): Daily
         pauseReason: cleanText(state.pauseReason),
         marginGuarded: boolOrNull(state.marginGuarded),
         wsOutageGuarded: boolOrNull(state.wsOutageGuarded),
-        asterStreamHealthy: boolOrNull(state.asterStreamHealthy),
+        venues: isObj(state.venues) ? state.venues : null,
         exposure: isObj(state.exposure) ? state.exposure : null,
         todayStats: isObj(state.todayStats) ? state.todayStats : null,
         liveTodayStats: isObj(state.liveTodayStats) ? state.liveTodayStats : null,

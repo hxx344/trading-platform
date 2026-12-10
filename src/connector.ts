@@ -264,7 +264,7 @@ export interface VenueConnector {
   nativePositions?(binding: AccountBinding, options: NativePositionsOptions): Promise<NativePositionsSnapshot>;
   /** Read only (docs/native-spread.md): account equity, available margin and asset balance. */
   accountBalance?(binding: AccountBinding, options: CallOptions): Promise<AccountBalanceSnapshot>;
-  /** Read only (docs/aster-wick.md L205): every symbol currently carrying an open ordinary or algo order. */
+  /** Read only (docs/cex-wick.md L205): every symbol currently carrying an open ordinary or algo order. */
   allOpenOrderSymbols?(binding: AccountBinding, options: CallOptions): Promise<string[]>;
   /**
    * Read only: every funding, realized-PnL and fee entry of one symbol with venue time in [from, to); rows at exactly `to` may

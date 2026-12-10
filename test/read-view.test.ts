@@ -39,7 +39,7 @@ test('展示资料的版本协商仅适用于列出的读取，执行盘口、�
     '/api/logs/problems', '/api/news', '/api/news/moves', '/api/apyx', '/api/apyx/history', '/api/cap-yt', '/api/cap-yt/history',
     '/api/varlighter/arb/history', '/api/varlighter/scalp/telemetry', '/api/varlighter/scalp/profit',
     '/api/fundingbook/state', '/api/fundingbook/round',
-    '/api/aster-wick/telemetry', '/api/aster-wick/history',
+    '/api/cex-wick/telemetry', '/api/cex-wick/history',
     '/api/native-spread/symbols']) {
     assert.ok(isDisplayRead('GET', path), path);
     assert.equal(isDisplayRead('POST', path), false, path);
@@ -53,7 +53,7 @@ test('展示资料的版本协商仅适用于列出的读取，执行盘口、�
     '/api/varlighter/symbol', '/api/varlighter/readiness', '/api/varlighter/entropy-cost', '/api/feishu-alerts',
     '/api/varlighter/state', '/api/varlighter/live', '/api/varlighter/scalp', '/api/varlighter/accounts',
     '/api/varlighter/order-bench', '/api/varlighter/order-bench/run',
-    '/api/aster-wick/state', '/api/aster-wick/universe', '/api/aster-wick/setup', '/api/aster-wick/setup/reset', '/api/mev/state',
+    '/api/cex-wick/state', '/api/cex-wick/universe', '/api/cex-wick/setup', '/api/cex-wick/setup/reset', '/api/mev/state',
     '/api/apyx/exec/state', '/api/apyx/exec/history',
     '/api/native-spread/state', '/api/native-spread/details', '/api/native-spread/var-session', '/api/native-spread/hl-account',
     '/api/native-spread/aster-account', '/api/native-spread/bitget-account',
@@ -686,12 +686,12 @@ test('新纳入 displayGets 路由支持 ReadViewCache 204 与增量，红线接
     },
     moduleHttp: registerModuleHttp([
       {
-        key: 'asterWick',
+        key: 'cexWick',
         enabled: () => true,
         routes: [
-          { method: 'GET', path: '/api/aster-wick/telemetry', handle: () => ({ status: 200, body: { hedgeCount: telCount, items: records } }) },
-          { method: 'GET', path: '/api/aster-wick/history', handle: () => ({ status: 200, body: { items: [{ id: 'closed-1', status: 'closed' }], nextBefore: null } }) },
-          { method: 'GET', path: '/api/aster-wick/state', handle: () => ({ status: 200, body: { status: 'running', items: records } }) },
+          { method: 'GET', path: '/api/cex-wick/telemetry', handle: () => ({ status: 200, body: { hedgeCount: telCount, items: records } }) },
+          { method: 'GET', path: '/api/cex-wick/history', handle: () => ({ status: 200, body: { items: [{ id: 'closed-1', status: 'closed' }], nextBefore: null } }) },
+          { method: 'GET', path: '/api/cex-wick/state', handle: () => ({ status: 200, body: { status: 'running', items: records } }) },
         ],
       },
       {
@@ -738,8 +738,8 @@ test('新纳入 displayGets 路由支持 ReadViewCache 204 与增量，红线接
   const cookie = (Array.isArray(rawSetCookie) ? rawSetCookie[0]! : String(rawSetCookie ?? '')).split(';')[0]!;
 
   for (const path of [
-    '/api/aster-wick/telemetry?hours=24',
-    '/api/aster-wick/history?limit=30',
+    '/api/cex-wick/telemetry?hours=24',
+    '/api/cex-wick/history?limit=30',
     '/api/native-spread/symbols',
     '/api/fundingbook/state',
     '/api/fundingbook/round?id=1',
@@ -762,14 +762,14 @@ test('新纳入 displayGets 路由支持 ReadViewCache 204 与增量，红线接
   assert.equal(arb2.status, 200);
   assert.equal(arb2.headers[READ_BASE], arbVer);
 
-  const verBefore = String((await rawHttp(base + '/api/aster-wick/telemetry?hours=24', { headers: { cookie, [READ_CACHE]: '1' } })).headers[READ_VERSION] ?? '');
+  const verBefore = String((await rawHttp(base + '/api/cex-wick/telemetry?hours=24', { headers: { cookie, [READ_CACHE]: '1' } })).headers[READ_VERSION] ?? '');
   telCount = 2;
-  const changed = await rawHttp(base + '/api/aster-wick/telemetry?hours=24', { headers: { cookie, [READ_CACHE]: verBefore } });
+  const changed = await rawHttp(base + '/api/cex-wick/telemetry?hours=24', { headers: { cookie, [READ_CACHE]: verBefore } });
   assert.equal(changed.status, 200);
   assert.ok(changed.headers[READ_BASE]);
 
   for (const redline of [
-    '/api/aster-wick/state', '/api/mev/state', '/api/native-spread/state',
+    '/api/cex-wick/state', '/api/mev/state', '/api/native-spread/state',
     '/api/varlighter/symbol', '/api/varlighter/readiness', '/api/varlighter/entropy-cost', '/api/feishu-alerts',
   ]) {
     const res = await rawHttp(base + redline, { headers: { cookie, [READ_CACHE]: '1' } });

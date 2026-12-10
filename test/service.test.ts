@@ -1,4 +1,4 @@
-// The service: operator files, the Feishu outbox, the user stream (kept for Aster 接针) and the wired executor on the
+// The service: operator files, the Feishu outbox and the wired executor on the ASTER stand-in.
 // ASTER stand-in. The ASTER pairs (transfers, ADL, the pair unwind) are retired (docs/pair-removal.md): an old config.json
 // with `pairs` still starts, and none of their routes, loops, streams or alerts come back.
 import { mock, test } from 'node:test';
@@ -583,7 +583,7 @@ test('服务进程：旧配置的配对被忽略；本机页面与状态接口�
     assert.equal((await get('/api/feishu-alerts', {})).status, 401);
     assert.equal((await post('/api/feishu-alerts', { category: 'service-lifecycle', enabled: false }, { cookie, 'content-type': 'application/json' })).status, 403);
     const alerts = await get('/api/feishu-alerts');
-    assert.deepEqual([alerts.status, alerts.body.available, alerts.body.robot, alerts.body.groups.map((group: { id: string }) => group.id)], [200, true, false, ['system', 'aster-wick', 'mev']], '没有 ASTER 配对组');
+    assert.deepEqual([alerts.status, alerts.body.available, alerts.body.robot, alerts.body.groups.map((group: { id: string }) => group.id)], [200, true, false, ['system', 'cex-wick', 'mev']], '没有 ASTER 配对组');
     assert.deepEqual([(await post('/api/feishu-alerts', { category: 'nope', enabled: false })).body.code, (await post('/api/feishu-alerts', { category: 'margin', enabled: false })).body.code, (await post('/api/feishu-alerts', { category: 'service-lifecycle' })).status], ['alert_category', 'alert_category', 400]);
     const muted = await post('/api/feishu-alerts', { category: 'service-lifecycle', enabled: false });
     assert.equal(muted.status, 200);

@@ -1483,7 +1483,7 @@ export class ApyxExecEngine {
     return reasons;
   }
 
-  /** 供 native-spread 与 aster-wick L205 双向隔离使用。 */
+  /** 供 native-spread 与 cex-wick L205 双向隔离使用。 */
   busySymbols(): ReadonlySet<string> {
     if (this.busy().length > 0) return new Set([APYX_HEDGE_SYMBOL]);
     return new Set();
@@ -6081,7 +6081,7 @@ export class ApyxExecEngine {
           return;
         }
       }
-      // 2) Aster 接针等兄弟模块忙碌校验
+      // 2) CEX 接针等兄弟模块忙碌校验
       if (this.peerBusySymbols?.().has(APYX_HEDGE_SYMBOL)) {
         this.l205BlockedReason = `L205 冲突：${APYX_HEDGE_SYMBOL} 正在被其他模块使用`;
         return;

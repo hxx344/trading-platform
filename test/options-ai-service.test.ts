@@ -456,6 +456,46 @@ test('多组持仓下的 AI 服务校验：允许不重叠新开仓、拦截同�
     env.engine.state().tracked = { groupId: 'group22222222', sizes: { [`${NEAR_PUT}|Sell`]: '0.1' } };
     env.service.markCloseExecuted('close-task-2', 'group22222222');
     assert.equal(env.service.view().proposals.find(p => p.id === closeAll.proposal.id)!.status, 'executed');
+
+    // 6) If final close task of closeGroupId='all' ends unfilled, reopenUnfilled restores proposal to active
+    env.service.reopenUnfilled('close-task-2');
+    assert.equal(env.service.view().proposals.find(p => p.id === closeAll.proposal.id)!.status, 'active');
+  } finally {
+    await env.dispose();
+  }
+});
+
+test('多组上下文构建按合约+方向匹配交易所持仓，不串用反向腿浮盈', async () => {
+  let capturedPrompt = '';
+  const env = makeEnv(async req => {
+    capturedPrompt = req.prompt;
+    return { ok: true, output: validCrossExpiryOutput({ action: 'hold', legs: [] }), durationMs: 20 };
+  }, { manualCooldownMs: 0 });
+  try {
+    await env.market.refresh();
+    env.engine.state().trackedGroups = {
+      group11111111: { [`${NEAR_CALL}|Sell`]: '0.1' },
+    };
+    env.engine.state().tracked = {
+      groupId: 'group11111111',
+      sizes: { [`${NEAR_CALL}|Sell`]: '0.1' },
+    };
+
+    // Exchange only holds opposite side (Buy) on the same symbol -> tracked Sell leg must NOT inherit Buy's unrealisedPnl
+    env.fake.positions.set(`${NEAR_CALL}|Buy`, { symbol: NEAR_CALL, side: 'Buy', size: 0.1 });
+    await env.engine.reconcileOnce();
+    env.service.refresh();
+    await until(() => env.service.view().running === null);
+    assert.ok(capturedPrompt.includes(`Sell 0.1 ${NEAR_CALL}`), 'prompt 应包含跟踪腿');
+    assert.ok(!capturedPrompt.includes(`Sell 0.1 ${NEAR_CALL}(浮盈`), '反向交易所持仓不得串入跟踪腿浮盈');
+
+    // Once matching side (Sell) exists on exchange, unrealisedPnl attaches normally
+    env.fake.positions.delete(`${NEAR_CALL}|Buy`);
+    env.fake.positions.set(`${NEAR_CALL}|Sell`, { symbol: NEAR_CALL, side: 'Sell', size: 0.1 });
+    await env.engine.reconcileOnce();
+    env.service.refresh();
+    await until(() => env.service.view().running === null);
+    assert.ok(capturedPrompt.includes(`Sell 0.1 ${NEAR_CALL}(浮盈 0)`), '同向交易所持仓应正常匹配浮盈');
   } finally {
     await env.dispose();
   }

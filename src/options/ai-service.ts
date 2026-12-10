@@ -163,7 +163,7 @@ export function createOptionsAiService(options: OptionsAiServiceOptions) {
 
   function buildTrackedGroupContexts(state: ReturnType<OptionsAiStateReader['stateView']>): TrackedGroupContext[] {
     const groups = readTrackedGroups(state);
-    const posBySymbol = new Map((state.positions?.rows ?? []).map(pos => [pos.symbol, pos]));
+    const posByLeg = new Map((state.positions?.rows ?? []).map(pos => [`${pos.symbol}|${pos.side}`, pos]));
     return groups.map(group => {
       const origin = lookupOriginProposal(group.aiProposalId);
       return {
@@ -175,7 +175,7 @@ export function createOptionsAiService(options: OptionsAiServiceOptions) {
         reservedMarginUsd: group.reservedMarginUsd,
         reservedLossUsd: group.reservedLossUsd,
         legs: group.legs.map(leg => {
-          const pos = posBySymbol.get(leg.symbol);
+          const pos = posByLeg.get(`${leg.symbol}|${leg.side}`);
           return {
             symbol: leg.symbol,
             side: leg.side,

@@ -722,3 +722,164 @@ test('多组并发持仓：AI 提案可叠加不重叠组合、拦截同合约/�
     s.dispose();
   }
 });
+
+test('多组并发失败路径与边界：pmBaseline 保护与失败回清、startTask 重叠竞态、原型键防御、重启恢复归属与退役故障隔离', async () => {
+  const s = setup();
+  try {
+    s.fake.marginMode = 'PORTFOLIO_MARGIN';
+    await s.market.refresh();
+    const g1Near = symbolOf(102_000, 'C', NEAR_DAY);
+    const g1Far = symbolOf(106_000, 'C', FAR_DAY);
+    const g2Near = symbolOf(96_000, 'P', NEAR_DAY);
+    const g2Far = symbolOf(92_000, 'P', FAR_DAY);
+    const raceSym = symbolOf(104_000, 'C', NEAR_DAY);
+    const g3Sym = symbolOf(108_000, 'C', FAR_DAY);
+
+    // 1) Empty-account failed open clears transient pmBaseline
+    const pFail = await s.engine.createPlan({
+      operation: 'open',
+      mode: 'ai_custom',
+      proposalId: 'f001111122223333',
+      customLegs: [{ symbol: g1Near, side: 'Buy', qty: '0.1' }],
+      customLimits: { maxRiskUsd: 5_000, maxMarginUsd: 10_000, allowNakedShort: false },
+    });
+    s.fake.modes.set(g1Near, 'rest');
+    const tFail = await s.engine.startTask({ planId: pFail.planId, requestId: 'fail-open-pm-01', confirmLive: true });
+    await until(() => TERMINAL.includes(s.engine.state().tasks[tFail.taskId]!.status));
+    assert.equal(s.engine.state().tasks[tFail.taskId]!.status, 'failed');
+    assert.equal(s.engine.stateView().trackedGroups.length, 0);
+    assert.equal(s.engine.state().pmBaseline, null, '空仓开仓零成交失败后应回清 pmBaseline');
+    s.fake.modes.delete(g1Near);
+
+    // 2) Open group 1 captures pmBaseline; opening group 2 concurrently preserves existing pmBaseline
+    const p1 = await s.engine.createPlan({
+      operation: 'open',
+      mode: 'ai_custom',
+      proposalId: 'f002111122223333',
+      customLegs: [
+        { symbol: g1Near, side: 'Sell', qty: '0.1' },
+        { symbol: g1Far, side: 'Buy', qty: '0.1' },
+      ],
+      customLimits: { maxRiskUsd: 5_000, maxMarginUsd: 10_000, allowNakedShort: false },
+    });
+    const t1 = await s.engine.startTask({ planId: p1.planId, requestId: 'pm-keep-g1', confirmLive: true });
+    await until(() => TERMINAL.includes(s.engine.state().tasks[t1.taskId]!.status));
+    assert.equal(s.engine.state().tasks[t1.taskId]!.status, 'completed');
+    assert.notEqual(s.engine.state().pmBaseline, null);
+    s.engine.state().pmBaseline = { ...s.engine.state().pmBaseline!, accountIm: 777 };
+
+    const p2 = await s.engine.createPlan({
+      operation: 'open',
+      mode: 'ai_custom',
+      proposalId: 'f003111122223333',
+      customLegs: [
+        { symbol: g2Near, side: 'Sell', qty: '0.1' },
+        { symbol: g2Far, side: 'Buy', qty: '0.1' },
+      ],
+      customLimits: { maxRiskUsd: 5_000, maxMarginUsd: 10_000, allowNakedShort: false },
+    });
+    const t2 = await s.engine.startTask({ planId: p2.planId, requestId: 'pm-keep-g2', confirmLive: true });
+    await until(() => TERMINAL.includes(s.engine.state().tasks[t2.taskId]!.status));
+    assert.equal(s.engine.state().tasks[t2.taskId]!.status, 'completed');
+    assert.equal(s.engine.state().pmBaseline?.accountIm, 777, '并发加开第二组时不得覆盖已有 pmBaseline');
+
+    // 3) startTask race: exchange position appears after createPlan -> rejected with position_overlap
+    const pRace = await s.engine.createPlan({
+      operation: 'open',
+      mode: 'ai_custom',
+      proposalId: 'f004111122223333',
+      customLegs: [{ symbol: raceSym, side: 'Buy', qty: '0.1' }],
+      customLimits: { maxRiskUsd: 5_000, maxMarginUsd: 10_000, allowNakedShort: false },
+    });
+    s.fake.positions.set(`${raceSym}|Sell`, { symbol: raceSym, side: 'Sell', size: 0.1 });
+    await assert.rejects(
+      s.engine.startTask({ planId: pRace.planId, requestId: 'race-overlap-01', confirmLive: true }),
+      refused('position_overlap'),
+    );
+    s.fake.positions.delete(`${raceSym}|Sell`);
+
+    // 4) Prototype property name like "constructor" must be rejected as group_not_found
+    await assert.rejects(
+      s.engine.createPlan({ operation: 'close', groupId: 'constructor' }),
+      refused('group_not_found'),
+    );
+
+    // 5) Multi-group restart recovery: close group 1 with 2nd leg invisible -> restart -> reconcileOnce closes ONLY group 1
+    const cp1 = await s.engine.createPlan({ operation: 'close', groupId: t1.taskId });
+    s.fake.modes.set(g1Far, 'invisible');
+    const ct1 = await s.engine.startTask({ planId: cp1.planId, requestId: 'recover-close-g1', confirmLive: true });
+    await until(() => s.engine.state().tasks[ct1.taskId]!.status === 'recovery_needed');
+    s.fake.modes.delete(g1Far);
+
+    const pendingLinks = Object.entries(s.engine.state().journal)
+      .filter(([, entry]) => entry.taskId === ct1.taskId && !entry.terminal)
+      .map(([link]) => link);
+    assert.ok(pendingLinks.length >= 1, '应至少有一条未决平仓委托');
+    for (const link of pendingLinks) {
+      const order = s.fake.orders.get(link);
+      assert.ok(order, `应存在挂单 ${link}`);
+      s.fake.fillRemaining(order);
+      order.visible = true;
+    }
+
+    s.store.close();
+    const reopened = openOptionsStore(join(s.dir, 'options.sqlite'));
+    try {
+      const restored = createOptionsEngine({
+        client: createOptionsClient({ credentials: { apiKey: 'options-custom-key', apiSecret: 'options-custom-secret' }, fetchImpl: async (url, init) => s.fake.fetch(url, init) }),
+        market: s.market,
+        store: reopened,
+        uid: UID,
+        now: () => s.market.snapshot()!.at,
+        notify: () => undefined,
+        log: () => undefined,
+        sleep: () => new Promise(resolve => setTimeout(resolve, 2)),
+        pollMs: 20,
+        settings: { maxRiskUsd: 50_000, maxMarginUsd: 50_000, legQty: '0.1', strategyMode: 'iron_condor', orderTimeoutMs: 600, estimates: DEFAULT_ESTIMATES },
+      });
+      await restored.reconcileOnce();
+      assert.equal(restored.state().tasks[ct1.taskId]!.status, 'completed');
+      assert.equal(restored.state().tasks[t1.taskId]!.strategyStatus, 'closed');
+      assert.equal(restored.state().tasks[t2.taskId]!.strategyStatus, 'open');
+      assert.deepEqual(restored.stateView().trackedGroups.map(g => g.groupId), [t2.taskId]);
+
+      // 6) Multi-group retireClosedPositions fault isolation: corrupt row on group 2 does NOT block group 3 from retiring
+      await s.market.refresh();
+      const p3 = await restored.createPlan({
+        operation: 'open',
+        mode: 'ai_custom',
+        proposalId: 'f005111122223333',
+        customLegs: [{ symbol: g3Sym, side: 'Buy', qty: '0.1' }],
+        customLimits: { maxRiskUsd: 5_000, maxMarginUsd: 10_000, allowNakedShort: false },
+      });
+      const t3 = await restored.startTask({ planId: p3.planId, requestId: 'retire-iso-g3', confirmLive: true });
+      await until(() => TERMINAL.includes(restored.state().tasks[t3.taskId]!.status));
+      assert.equal(restored.state().tasks[t3.taskId]!.status, 'completed');
+      assert.equal(restored.stateView().trackedGroups.length, 2);
+
+      // Remove both groups from exchange positions; group 2 gets a corrupt closed-position row, group 3 gets valid evidence
+      s.hooks.skewMs += HOUR_MS;
+      await s.market.refresh();
+      s.fake.positions.delete(`${g2Near}|Sell`);
+      s.fake.positions.delete(`${g2Far}|Buy`);
+      s.fake.positions.delete(`${g3Sym}|Buy`);
+      const nowTs = s.market.snapshot()!.at;
+      const t2Accepted = restored.state().tasks[t2.taskId]!.acceptedAt;
+      const t3Accepted = restored.state().tasks[t3.taskId]!.acceptedAt;
+      s.fake.closed.push(
+        { symbol: g2Near, side: 'Sell', qty: '0', openTime: String(t2Accepted + 1_000), closeTime: String(nowTs - 1_000), orderId: 'bad-g2-row' },
+        { symbol: g3Sym, side: 'Buy', qty: '0.1', openTime: String(t3Accepted + 1_000), closeTime: String(nowTs - 500), orderId: 'ok-g3-row', avgEntryPrice: '100', totalPnl: '12', totalOpenFee: '0.5', totalCloseFee: '0.5', deliveryFee: '0' },
+      );
+
+      await restored.reconcileOnce();
+      assert.equal(restored.state().tasks[t3.taskId]!.strategyStatus, 'closed', '健康组 g3 应正常退役，不受 g2 坏数据阻塞');
+      assert.equal(restored.state().tasks[t2.taskId]!.strategyStatus, 'open', '坏数据组 g2 应保留跟踪');
+      assert.deepEqual(restored.stateView().trackedGroups.map(g => g.groupId), [t2.taskId]);
+      assert.match(restored.stateView().positionsError ?? '', /平仓历史的数量或时间无效/, '异常组错误须继续向上暴露');
+    } finally {
+      reopened.close();
+    }
+  } finally {
+    s.dispose();
+  }
+});

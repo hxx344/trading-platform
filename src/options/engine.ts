@@ -801,8 +801,10 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
     const signal = AbortSignal.timeout(RETIRE_BUDGET_MS);
     const evidenceByGroup = new Map<string, Map<string, Row[]>>();
     const groupErrors: string[] = [];
+    let aborted = false;
 
     for (const { groupId, absent } of absentByGroup) {
+      if (aborted) break;
       const group = state.tasks[groupId];
       if (!group) { groupErrors.push('跟踪策略没有开仓任务，无法用历史核对'); continue; }
       const since = Math.max(0, group.acceptedAt - CLOCK_SKEW_SLACK_MS);
@@ -853,21 +855,28 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
       }
       const evidence = new Map<string, Row[]>();
       for (const [key, qty] of absent) {
+        if (aborted) break;
         const [symbol, side] = [key.slice(0, key.lastIndexOf('|')), key.slice(key.lastIndexOf('|') + 1)];
         const opened = Object.values(state.journal).filter(entry => entry.taskId === groupId && entry.symbol === symbol && entry.side === side && !entry.reduceOnly).reduce((sum, entry) => add(sum, entry.filledQty), '0');
         const required = Math.max(Number(qty), Number(opened));
         const priorCloseExec = priorCloseExecByLeg.get(key) ?? 0;
         const seen = new Set<string>(), matched: Row[] = [];
         let total = 0;
-        for (const row of await client.closedPositions(symbol, since, upper, signal)) {
-          if (row.symbol !== symbol || row.side !== side) continue;
-          const openTime = Number(row.openTime), closeTime = Number(row.closeTime), amount = Number(row.qty);
-          if (![openTime, closeTime, amount].every(Number.isFinite) || amount <= 0) throw new Error('平仓历史的数量或时间无效');
-          const identity = closureRowIdentity(row);
-          if (claimed.has(identity) || seen.has(identity) || !(since <= openTime && openTime <= closeTime && closeTime <= upper) || (priorCloseExec > 0 && openTime <= priorCloseExec)) continue;
-          seen.add(identity);
-          matched.push({ symbol, side, qty: row.qty, openTime: row.openTime, closeTime: row.closeTime, ...(row.orderId !== undefined ? { orderId: row.orderId } : {}), ...Object.fromEntries(EVIDENCE_AMOUNTS.filter(k => row[k] !== undefined).map(k => [k, row[k]])) });
-          total += amount;
+        try {
+          for (const row of await client.closedPositions(symbol, since, upper, signal)) {
+            if (row.symbol !== symbol || row.side !== side) continue;
+            const openTime = Number(row.openTime), closeTime = Number(row.closeTime), amount = Number(row.qty);
+            if (![openTime, closeTime, amount].every(Number.isFinite) || amount <= 0) throw new Error('平仓历史的数量或时间无效');
+            const identity = closureRowIdentity(row);
+            if (claimed.has(identity) || seen.has(identity) || !(since <= openTime && openTime <= closeTime && closeTime <= upper) || (priorCloseExec > 0 && openTime <= priorCloseExec)) continue;
+            seen.add(identity);
+            matched.push({ symbol, side, qty: row.qty, openTime: row.openTime, closeTime: row.closeTime, ...(row.orderId !== undefined ? { orderId: row.orderId } : {}), ...Object.fromEntries(EVIDENCE_AMOUNTS.filter(k => row[k] !== undefined).map(k => [k, row[k]])) });
+            total += amount;
+          }
+        } catch (error) {
+          groupErrors.push(`组合 ${groupId} 核对 ${symbol} 平仓历史失败：${describe(error)}`);
+          if (signal.aborted) { aborted = true; break; }
+          continue;
         }
         if (total + EPSILON >= required) {
           evidence.set(key, matched);
@@ -878,7 +887,7 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
     }
 
     if (!evidenceByGroup.size) {
-      throw new Error(groupErrors[0] ?? '持仓里已看不到跟踪腿，但平仓历史还没有对应记录');
+      throw new Error([...new Set(groupErrors)].join('；') || '持仓里已看不到跟踪腿，但平仓历史还没有对应记录');
     }
     // A delayed or transient empty list alone must never retire a strategy.
     const confirmed = parsePositions(await client.positions(AbortSignal.timeout(READ_MS)));
@@ -918,7 +927,7 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
     if (!groupIds.length) return conflict('nothing_to_close', '没有可平的跟踪策略腿');
     let groupId: string;
     if (requestedGroupId !== undefined) {
-      if (!state.trackedGroups[requestedGroupId] || !Object.keys(state.trackedGroups[requestedGroupId]!).length) {
+      if (!Object.hasOwn(state.trackedGroups, requestedGroupId) || !Object.keys(state.trackedGroups[requestedGroupId]!).length) {
         return conflict('group_not_found', `未找到跟踪中的组合 ${requestedGroupId}`);
       }
       groupId = requestedGroupId;
@@ -1087,7 +1096,7 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
             return built.risk;
           };
           verifyCustom();
-          openingBaseline = await readPmBaseline('manual_open');
+          if (!hasAnyTracked() || state.pmBaseline === null) openingBaseline = await readPmBaseline('manual_open');
           risk = verifyCustom();
         } else {
           if (hasAnyTracked()) await syncPositions();
@@ -1151,7 +1160,7 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
       };
       if (taker) takerPreflight(task);
       state.tasks[id] = task;
-      if (plan.operation === 'open') state.pmBaseline = openingBaseline;
+      if (plan.operation === 'open' && (!hasAnyTracked() || state.pmBaseline === null)) state.pmBaseline = openingBaseline;
       // The week is used in the same write that admits the task: a restart never opens twice in one week.
       if (scheduled) Object.assign(state.schedule, { lastOpenWeek: isoWeek(accepted), lastError: null });
       save(editor && (() => editor.record({ kind: 'options-task', id }, taskResponse(task), accepted)));
@@ -2153,6 +2162,8 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
           syncTrackedProjection();
           if (!hasAnyTracked()) state.pmBaseline = null;
         }
+      } else if (task.type === 'open' && (task.status === 'failed' || task.status === 'stopped') && !hasAnyTracked()) {
+        state.pmBaseline = null;
       }
     }
     if (error) task.error = error;

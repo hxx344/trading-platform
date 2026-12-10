@@ -1,6 +1,6 @@
 // Cap Pendle YT-stcUSD 独立监控采集调度器（docs/cap-yt.md）：
 // - L049 双频轮询（页面 120s 内有查看 30s，无人查看 5m，扣除本轮耗时，保留各源真实采样时间戳）；
-// - L089 写操作（投入成本、手动对冲）递增 writeEpoch，立即重建快照并保证在途旧轮询绝不覆写已提交编辑；
+// - L089 写操作（投入成本、手动对冲）立即重建快照，且 rebuildSnapshot 始终现读 SQLite，保证在途旧轮询绝不覆写已提交编辑；
 // - L206 使用 anySignal 组合停机信号与请求超时；
 // - 完整 42 位以太坊地址仅留存在服务端 pollOnce 局部变量中，绝不写入视图、缓存、SQLite 或错误文本。
 import { anySignal } from '../any-signal.mjs';

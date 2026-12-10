@@ -447,7 +447,7 @@ export function CapYtPage({ onExpired }: { onExpired: () => void }) {
             tooltip={renderTooltip}
           />
         ) : (
-          <TableEmpty>{histRes.error ? `历史曲线读取失败：${histRes.error}` : '暂无历史曲线数据'}</TableEmpty>
+          <TableEmpty>{histRes.error ? `历史曲线读取失败：${histRes.error instanceof Error ? histRes.error.message : String(histRes.error)}` : '暂无历史曲线数据'}</TableEmpty>
         )}
       </div>
     </section>

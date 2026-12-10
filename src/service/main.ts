@@ -610,8 +610,9 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
   };
   // The page's switches of the alerts without a setting of their own (docs/feishu-alerts.md). The groups follow the
   // modules this service runs; they are read on each request, once the modules below exist.
-  const alertGroups = (): ReadonlySet<AlertGroup> => new Set<AlertGroup>(['system', 'aster-wick', 'exdiv-arb', 'mev', ...(oil || executor.nativeConfigured() ? ['trading' as const] : []),
+  const alertGroups = (): ReadonlySet<AlertGroup> => new Set<AlertGroup>(['system', 'aster-wick', 'mev', ...(oil || executor.nativeConfigured() ? ['trading' as const] : []),
     ...(apyxRef ? ['apyx' as const] : []),
+    ...(exdivArb ? ['exdiv-arb' as const] : []),
     ...(options ? ['options' as const] : []), ...(dex ? ['dex' as const] : [])]);
   const alertSettings = openAlertSettings(join(dir, 'notify.sqlite'), { robot: secrets.feishu !== null, groups: alertGroups,
     onChange: text => { if (notifierRef) notifierRef.notify(text); else process.stderr.write(`${text}\n`); } });

@@ -99,8 +99,8 @@ test('路径 B（站内双空）与路径 C（HL 空 + BN 多）净收益计算�
 
   const quoteB: ExDivEventQuote = {
     eventId: soxs.id,
-    leg1: makeLegQuote({ symbol: 'SOXSUSDT', mid: 6.85, fundingRate: 0, receivedAt: nowMs }),
-    leg2: makeLegQuote({ symbol: 'SOXLUSDT', mid: 34.2, fundingRate: 0, receivedAt: nowMs }),
+    leg1: makeLegQuote({ symbol: 'SOXSUSDT', mid: 52.08, fundingRate: 0, receivedAt: nowMs }),
+    leg2: makeLegQuote({ symbol: 'SOXLUSDT', mid: 32.9, fundingRate: 0, receivedAt: nowMs }),
     fetchedAt: nowMs,
     stale: false,
     error: null,
@@ -113,11 +113,11 @@ test('路径 B（站内双空）与路径 C（HL 空 + BN 多）净收益计算�
     maxQuoteAgeMs: 25_000,
     exitHoldMinutes: 15,
   });
-  // 毛除息 = (0.085/6.85 + 1 * 0.02/34.2) * 10000 ≈ 124.09 + 5.85 = 129.9 bp
-  assert.ok(pB.grossDividendLeg1Bp > 125 && pB.grossDividendLeg1Bp < 135);
+  // 毛除息 = (0.436/52.08 + 1 * 0.093/32.9) * 10000 ≈ 83.72 + 28.27 = 112.0 bp
+  assert.ok(pB.grossDividendLeg1Bp > 108 && pB.grossDividendLeg1Bp < 116);
   assert.equal(pB.feeCostLeg1Bp, 16); // 2 * (4 + 4)
   assert.equal(pB.binanceFundingSettlements, 1);
-  assert.ok(pB.netYieldLeg1Bp > 95);
+  assert.ok(pB.netYieldLeg1Bp > 80);
   assert.ok(pB.warnings.includes('winter_est_funding_trap'));
   assert.equal(pB.executable, true);
 
@@ -199,4 +199,68 @@ test('路径 A 反向杠杆 ETF（TZA + IWM）对冲腿方向为做空，资金�
     hedgeRatio: 3,
   });
   assert.equal(parsed.leg2.openSide, 'short');
+});
+
+test('远期事件按计划建仓窗口估算资金费（避免累加十几天几十期），立即预览仍按 nowMs 实时起算', () => {
+  const seeds = buildSeedEvents(1_000_000);
+  const nvd = seeds.find(e => e.id === 'seed-b-nvd-nvdl-2026-12-29')!;
+  assert.equal(nvd.leg1.dividendUsd, 0.25);
+  assert.equal(nvd.leg2.dividendUsd, 0);
+  assert.equal(nvd.enabled, false);
+
+  // 距除息切价 18 天（2026-12-11 01:00 UTC -> 2026-12-29 01:00 UTC，期间 54 次 Binance 8h 结算）
+  const farNowMs = nvd.cutoffUtcMs - 18 * 24 * 3_600_000;
+  const quote: ExDivEventQuote = {
+    eventId: nvd.id,
+    leg1: makeLegQuote({ symbol: 'NVDUSDT', mid: 6.21, fundingRate: -0.000538, receivedAt: farNowMs }),
+    leg2: makeLegQuote({ symbol: 'NVDLUSDT', mid: 9.63, fundingRate: 0, receivedAt: farNowMs }),
+    fetchedAt: farNowMs,
+    stale: false,
+    error: null,
+  };
+
+  // 榜单/计划视角：传入 entryLeadMinutes=180（切价前 3 小时），仅跨 00:00 UTC 这 1 期结算（约 5.38 bp）
+  const planned = computeEventPricing(nvd, quote, {
+    nowMs: farNowMs,
+    notionalLeg1Usd: 500,
+    binanceTakerFeeBp: 4,
+    hlTakerFeeBp: 4.5,
+    maxQuoteAgeMs: 25_000,
+    exitHoldMinutes: 15,
+    entryLeadMinutes: 180,
+  });
+  assert.equal(planned.binanceFundingSettlements, 1);
+  assert.ok(Math.abs(planned.fundingCostLeg1Bp - 5.38) < 0.05);
+
+  // 立即开仓预览视角：不传 entryLeadMinutes，真实反映现在立刻开仓需跨 54 期结算（约 290.5 bp）
+  const immediate = computeEventPricing(nvd, quote, {
+    nowMs: farNowMs,
+    notionalLeg1Usd: 500,
+    binanceTakerFeeBp: 4,
+    hlTakerFeeBp: 4.5,
+    maxQuoteAgeMs: 25_000,
+    exitHoldMinutes: 15,
+  });
+  assert.equal(immediate.binanceFundingSettlements, 54);
+  assert.ok(immediate.fundingCostLeg1Bp > 289 && immediate.fundingCostLeg1Bp < 292);
+
+  // 进入建仓窗口之后（距切价 30 分钟，已过冬令时 00:00 UTC 结算），计划视角与实时视角均为 0 期
+  const nearNowMs = nvd.cutoffUtcMs - 30 * 60_000;
+  const nearQuote: ExDivEventQuote = {
+    ...quote,
+    leg1: { ...quote.leg1!, receivedAt: nearNowMs },
+    leg2: { ...quote.leg2!, receivedAt: nearNowMs },
+    fetchedAt: nearNowMs,
+  };
+  const nearPlanned = computeEventPricing(nvd, nearQuote, {
+    nowMs: nearNowMs,
+    notionalLeg1Usd: 500,
+    binanceTakerFeeBp: 4,
+    hlTakerFeeBp: 4.5,
+    maxQuoteAgeMs: 25_000,
+    exitHoldMinutes: 15,
+    entryLeadMinutes: 180,
+  });
+  assert.equal(nearPlanned.binanceFundingSettlements, 0);
+  assert.equal(nearPlanned.fundingCostLeg1Bp, 0);
 });

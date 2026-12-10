@@ -876,6 +876,10 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
                   {filteredEvents.map(row => {
                     const { event, quote, pricing, autoRule } = row;
                     const positive = pricing.netYieldLeg1Bp > 0;
+                    const unverified = event.exemptionStatus === 'unverified';
+                    const settleHint = event.path === 'C'
+                      ? `HL ${pricing.hlFundingSettlements}期/BN ${pricing.binanceFundingSettlements}期`
+                      : `${pricing.binanceFundingSettlements}期`;
                     return (
                       <tr key={event.id} className={!event.enabled ? 'exdiv-row-muted' : undefined}>
                         <td>
@@ -884,11 +888,11 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
                             <strong>{event.name}</strong>
                           </div>
                           <div className="exdiv-mono-sub">
-                            空 {event.leg1.symbol}（分红 ${event.leg1.dividendUsd}） / {event.leg2.openSide === 'short' ? '空' : '多'} {event.leg2.symbol}（1:{event.leg2.notionalRatio}）
+                            空 {event.leg1.symbol}（分红 ${event.leg1.dividendUsd}） / {event.leg2.openSide === 'short' ? '空' : '多'} {event.leg2.symbol}{event.path === 'B' && event.leg2.dividendUsd > 0 ? `（分红 $${event.leg2.dividendUsd}）` : ''}（1:{event.leg2.notionalRatio}）
                           </div>
                           <div className="exdiv-tags">
                             {event.exemptionStatus === 'verified' ? <span className="exdiv-tag ok">豁免已核实</span> : null}
-                            {event.exemptionStatus === 'unverified' ? <span className="exdiv-tag warn">豁免未核实</span> : null}
+                            {unverified ? <span className="exdiv-tag warn">豁免未核实</span> : null}
                             {pricing.warnings.filter(w => w !== 'exemption_unverified').map(w => (
                               <span key={w} className="exdiv-tag warn">{WARNING_LABELS[w]}</span>
                             ))}
@@ -912,16 +916,19 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
                         <td className="exdiv-mono-cell">
                           <div>毛除息：{formatBp(pricing.grossDividendLeg1Bp)}</div>
                           <div className="muted">
-                            基差 {pricing.entryBasisBp.toFixed(1)} · 费 {pricing.feeCostLeg1Bp.toFixed(1)} · 滑 {pricing.slippageCostLeg1Bp.toFixed(1)} · {formatFundingNet(pricing.fundingCostLeg1Bp)} bp
+                            基差 {pricing.entryBasisBp.toFixed(1)} · 费 {pricing.feeCostLeg1Bp.toFixed(1)} · 滑 {pricing.slippageCostLeg1Bp.toFixed(1)} · {formatFundingNet(pricing.fundingCostLeg1Bp)} bp（计划窗口 {settleHint}）
                           </div>
                         </td>
                         <td className="exdiv-mono-cell">
-                          <div className={positive ? 'exdiv-yield-pos' : 'exdiv-yield-neg'}>
+                          <div className={positive ? (unverified ? 'exdiv-yield-warn' : 'exdiv-yield-pos') : 'exdiv-yield-neg'}>
                             {formatBp(pricing.netYieldLeg1Bp)}
                           </div>
                           <div className="muted">
                             合计名义 {formatBp(pricing.netYieldTotalBp)} · {formatUsd(pricing.expectedPnlUsd)}
                           </div>
+                          {unverified ? (
+                            <div className="exdiv-unverified-note">假设豁免理论值（未核实，若扣分红则无除息收益）</div>
+                          ) : null}
                         </td>
                         <td>
                           <div className="exdiv-row-actions">
@@ -1028,7 +1035,7 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
                     </div>
                   </div>
                   <div className="exdiv-mono-sub">
-                    预计净收益：{formatBp(openPreview.pricing.netYieldLeg1Bp)}（约 {formatUsd(openPreview.pricing.expectedPnlUsd)}）
+                    预计净收益：{formatBp(openPreview.pricing.netYieldLeg1Bp)}（约 {formatUsd(openPreview.pricing.expectedPnlUsd)} · 立刻开仓{formatFundingNet(openPreview.pricing.fundingCostLeg1Bp)} bp / {openPreview.leg1.venue === 'hyperliquid-xyz' ? `HL ${openPreview.pricing.hlFundingSettlements}期/BN ${openPreview.pricing.binanceFundingSettlements}期` : `${openPreview.pricing.binanceFundingSettlements}期`}）
                   </div>
                   {openPreview.exemptionWarning ? <Callout tone="warning">{openPreview.exemptionWarning}</Callout> : null}
                   {openPreview.crossSettlementWarning ? <Callout tone="info">{openPreview.crossSettlementWarning}</Callout> : null}

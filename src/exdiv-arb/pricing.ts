@@ -12,6 +12,13 @@ export interface PricingOptions {
   hlTakerFeeBp: number;
   maxQuoteAgeMs: number;
   exitHoldMinutes: number;
+  /**
+   * 可选：计划提前建仓窗口（分钟）。
+   * 榜单/规则规划视角传入后，资金费按 max(nowMs, cutoffUtcMs - entryLeadMinutes*60_000) 到除息后平仓估算，
+   * 避免对十几天后的远期事件按“此刻立即开仓并持有十几天”累加几十期资金费；
+   * 立即开仓预览不传该项，仍按 nowMs 实时起算。
+   */
+  entryLeadMinutes?: number;
 }
 
 const HOUR_MS = 3_600_000;
@@ -96,7 +103,7 @@ export function computeEventPricing(
   quote: ExDivEventQuote | null,
   options: PricingOptions,
 ): ExDivPricing {
-  const { nowMs, notionalLeg1Usd, binanceTakerFeeBp, hlTakerFeeBp, maxQuoteAgeMs, exitHoldMinutes } = options;
+  const { nowMs, notionalLeg1Usd, binanceTakerFeeBp, hlTakerFeeBp, maxQuoteAgeMs, exitHoldMinutes, entryLeadMinutes } = options;
   const ratio = event.leg2.notionalRatio;
   const notionalLeg2Usd = round2(notionalLeg1Usd * ratio);
   const totalNotionalUsd = round2(notionalLeg1Usd + notionalLeg2Usd);
@@ -192,16 +199,19 @@ export function computeEventPricing(
     warnings.push('low_liquidity');
   }
 
-  // 5. 资金费估算：从当前时刻到（除息切价 + 持有缓冲）
+  // 5. 资金费估算：若传入计划建仓提前量，则从计划建仓起点 max(nowMs, cutoff - lead) 算至除息后平仓；否则从 nowMs 起算
   const holdEndMs = Math.max(nowMs, event.cutoffUtcMs + Math.max(0, exitHoldMinutes) * 60_000);
+  const fundingStartMs = entryLeadMinutes !== undefined && Number.isFinite(entryLeadMinutes) && entryLeadMinutes > 0
+    ? Math.min(holdEndMs, Math.max(nowMs, event.cutoffUtcMs - entryLeadMinutes * 60_000))
+    : nowMs;
   const bnSettle1 = event.leg1.venue === 'binance'
-    ? countBinanceFundingSettlements(nowMs, holdEndMs, leg1Q.fundingIntervalHours || 8)
+    ? countBinanceFundingSettlements(fundingStartMs, holdEndMs, leg1Q.fundingIntervalHours || 8)
     : 0;
   const bnSettle2 = event.leg2.venue === 'binance'
-    ? countBinanceFundingSettlements(nowMs, holdEndMs, leg2Q.fundingIntervalHours || 8)
+    ? countBinanceFundingSettlements(fundingStartMs, holdEndMs, leg2Q.fundingIntervalHours || 8)
     : 0;
   const hlSettle1 = event.leg1.venue === 'hyperliquid-xyz'
-    ? countHyperliquidFundingSettlements(nowMs, holdEndMs)
+    ? countHyperliquidFundingSettlements(fundingStartMs, holdEndMs)
     : 0;
 
   const leg1FundingRateCost = legFundingCostRate(

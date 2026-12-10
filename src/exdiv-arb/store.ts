@@ -186,17 +186,59 @@ export function openExDivStore(dataDir: string, now: () => number = Date.now): E
       `);
       db.exec('BEGIN IMMEDIATE');
       try {
-        for (const evt of buildSeedEvents(now())) {
+        const seedTs = now();
+        for (const evt of buildSeedEvents(seedTs)) {
           insertEvent.run(
             evt.id, evt.path, evt.exDate, evt.cutoffUtcMs,
             evt.enabled ? 1 : 0, evt.builtin ? 1 : 0, JSON.stringify(evt), evt.updatedAt,
           );
         }
-        db.prepare('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)').run('seeded_v1', String(now()));
+        db.prepare('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)').run('seeded_v1', String(seedTs));
+        db.prepare('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)').run('seeded_v2', String(seedTs));
         db.exec('COMMIT');
       } catch (err) {
         db.exec('ROLLBACK');
         throw err;
+      }
+    } else {
+      // 对已有旧库做一次性幂等种子校准：仅刷新用户未手动编辑过的内置种子（createdAt === updatedAt）
+      const seededV2 = db.prepare('SELECT value FROM meta WHERE key = ?').get('seeded_v2') as { value: string } | undefined;
+      if (!seededV2) {
+        const readRow = db.prepare('SELECT json FROM events WHERE id = ? AND builtin = 1');
+        const updateRow = db.prepare(`
+          UPDATE events
+          SET path = ?, ex_date = ?, cutoff_utc_ms = ?, enabled = ?, json = ?, updated_at = ?
+          WHERE id = ? AND builtin = 1
+        `);
+        db.exec('BEGIN IMMEDIATE');
+        try {
+          const seedTs = now();
+          for (const seed of buildSeedEvents(seedTs)) {
+            const row = readRow.get(seed.id) as { json: string } | undefined;
+            if (!row) continue;
+            const existing = JSON.parse(row.json) as ExDivEvent;
+            if (existing.updatedAt !== existing.createdAt) continue;
+            const refreshed: ExDivEvent = {
+              ...seed,
+              createdAt: existing.createdAt,
+              updatedAt: existing.createdAt,
+            };
+            updateRow.run(
+              refreshed.path,
+              refreshed.exDate,
+              refreshed.cutoffUtcMs,
+              refreshed.enabled ? 1 : 0,
+              JSON.stringify(refreshed),
+              refreshed.updatedAt,
+              refreshed.id,
+            );
+          }
+          db.prepare('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)').run('seeded_v2', String(seedTs));
+          db.exec('COMMIT');
+        } catch (err) {
+          db.exec('ROLLBACK');
+          throw err;
+        }
       }
     }
   } catch (err) {

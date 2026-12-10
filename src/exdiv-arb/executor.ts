@@ -450,20 +450,22 @@ export function createExDivEngine(options: ExDivEngineOptions) {
     const t = now();
     return events.map(event => {
       const quote = feed.getCachedQuote(event.id);
+      const autoRule = rulesByEvent.get(event.id) ?? null;
       const pricing = computeEventPricing(event, quote, {
         nowMs: t,
         notionalLeg1Usd: settings.defaultNotionalUsd,
         binanceTakerFeeBp: settings.binanceTakerFeeBp,
         hlTakerFeeBp: settings.hlTakerFeeBp,
         maxQuoteAgeMs: settings.maxQuoteAgeMs,
-        exitHoldMinutes: settings.defaultExitHoldMinutes,
+        exitHoldMinutes: autoRule?.exitAfterCutoffMinutes ?? settings.defaultExitHoldMinutes,
+        entryLeadMinutes: autoRule?.entryLeadMinutes ?? 180,
       });
       const openPos = activePositions.filter(p => p.eventId === event.id && p.status !== 'closed');
       return {
         event,
         quote,
         pricing,
-        autoRule: rulesByEvent.get(event.id) ?? null,
+        autoRule,
         openPositionCount: openPos.length,
         openNotionalLeg1Usd: Math.round(openPos.reduce((s, p) => s + p.notionalLeg1Usd, 0) * 100) / 100,
       };
@@ -566,7 +568,7 @@ export function createExDivEngine(options: ExDivEngineOptions) {
       ...parsed,
       builtin: existing?.builtin ?? false,
       createdAt: existing?.createdAt ?? parsed.createdAt,
-      updatedAt: now(),
+      updatedAt: existing ? Math.max(now(), existing.createdAt + 1) : now(),
     };
     store.upsertEvent(saved);
     return saved;
@@ -1619,6 +1621,7 @@ export function createExDivEngine(options: ExDivEngineOptions) {
         hlTakerFeeBp: settings.hlTakerFeeBp,
         maxQuoteAgeMs: settings.maxQuoteAgeMs,
         exitHoldMinutes: rule.exitAfterCutoffMinutes,
+        entryLeadMinutes: rule.entryLeadMinutes,
       });
 
       const activeForEvent = store.listActivePositions().filter(p => p.eventId === event.id && p.mode === rule.mode);

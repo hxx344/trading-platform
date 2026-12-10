@@ -665,3 +665,52 @@ test('openExDivArb 遇到高版本损坏数据库严格 fail-closed 降级，不
   assert.equal(reply.status, 503);
   assert.equal((reply.body as { code?: string }).code, 'exdiv_degraded');
 });
+
+test('seeded_v2 升级校准仅刷新未手动编辑过的内置种子，保留用户已修改与已删除的种子', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'tp-exdiv-seed-v2-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const t0 = Date.UTC(2026, 11, 10, 12, 0, 0);
+  // 1. 构造模拟的 v0.257.0 旧库（只有 seeded_v1，NVD 为旧 $1.15/$0.10 且 enabled=true）
+  const s1 = openExDivStore(dir, () => t0);
+  const oldNvd = s1.getEvent('seed-b-nvd-nvdl-2026-12-29')!;
+  s1.upsertEvent({
+    ...oldNvd,
+    enabled: true,
+    leg1: { ...oldNvd.leg1, dividendUsd: 1.15 },
+    leg2: { ...oldNvd.leg2, dividendUsd: 0.1 },
+    createdAt: t0,
+    updatedAt: t0, // 未被用户手动改过
+  });
+  // 用户手动编辑过 SOXS（updatedAt > createdAt）
+  const oldSoxs = s1.getEvent('seed-b-soxs-soxl-2026-12-29')!;
+  s1.upsertEvent({
+    ...oldSoxs,
+    leg1: { ...oldSoxs.leg1, dividendUsd: 0.999 },
+    createdAt: t0,
+    updatedAt: t0 + 60_000,
+  });
+  // 用户删除了 TBT
+  s1.deleteEvent('seed-b-tbt-tmf-tbt-2026-12-23');
+  // 移除 seeded_v2 标记模拟旧版升级重启
+  s1.db.prepare('DELETE FROM meta WHERE key = ?').run('seeded_v2');
+  s1.close();
+
+  // 2. 重新打开触发 seeded_v2 校准
+  const s2 = openExDivStore(dir, () => t0 + 120_000);
+  try {
+    const nvdAfter = s2.getEvent('seed-b-nvd-nvdl-2026-12-29')!;
+    assert.equal(nvdAfter.leg1.dividendUsd, 0.25);
+    assert.equal(nvdAfter.leg2.dividendUsd, 0);
+    assert.equal(nvdAfter.enabled, false);
+
+    // 用户手动编辑的 SOXS 保留原值，不被覆盖
+    const soxsAfter = s2.getEvent('seed-b-soxs-soxl-2026-12-29')!;
+    assert.equal(soxsAfter.leg1.dividendUsd, 0.999);
+
+    // 用户删除的 TBT 不被复活
+    assert.equal(s2.getEvent('seed-b-tbt-tmf-tbt-2026-12-23'), null);
+  } finally {
+    s2.close();
+  }
+});

@@ -1,6 +1,6 @@
 # 在线更新
 
-页面侧栏「系统」组的「系统更新」可查看当前版本与最新正式版。确认后，服务器上的 root 更新助手执行一次带起始版本校验的安装。对照工作台的同名功能（project-aggregation `src/UpdateStatus.tsx` 提交 `c03c83f`、`src/updates.css` 提交 `9222ed6`、`docs/deployment.md`），按本服务已有的「从工作台导入」root 助手方式做成更轻的一套。
+页面侧栏顶部的「系统更新」可查看当前版本与最新正式版。确认后，服务器上的 root 更新助手执行一次带起始版本校验的安装。对照工作台的同名功能（project-aggregation `src/UpdateStatus.tsx` 提交 `c03c83f`、`src/updates.css` 提交 `9222ed6`、`docs/deployment.md`），按本服务已有的「从工作台导入」root 助手方式做成更轻的一套。
 
 ## 公开行情独立更新（R3）
 

@@ -159,7 +159,7 @@ export function UpdateStatus({ onExpired, onOpen }: { onExpired: () => void; onO
   const icon = running || checking || !view ? <LoaderCircle size={22} className="spin" /> : tone === 'attention' ? <CircleAlert size={22} /> : view.available ? <Download size={22} /> : <Check size={22} />;
 
   return <>
-    <button ref={trigger} type="button" className={`nav-item update-nav ${tone}`} aria-label={`系统更新：${summary}`} aria-haspopup="dialog" onClick={show}>
+    <button ref={trigger} type="button" className={`nav-item update-nav ${tone}`} title={`系统更新：${summary}`} aria-label={`系统更新：${summary}`} aria-haspopup="dialog" onClick={show}>
       {running || checking ? <LoaderCircle size={17} className="spin" aria-hidden="true" /> : <Download size={17} aria-hidden="true" />}<span>系统更新<small>{summary}</small></span><ChevronRight size={15} aria-hidden="true" />
     </button>
     {open ? createPortal(<dialog ref={dialog} className="update-dialog" aria-labelledby="update-title" aria-describedby="update-description" onCancel={event => { event.preventDefault(); close(); }}><div className="update-dialog-content">

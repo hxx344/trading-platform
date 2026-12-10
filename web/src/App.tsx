@@ -227,6 +227,9 @@ export function App() {
           {sidebarCollapsed ? <PanelLeftOpen size={16} aria-hidden="true" /> : <PanelLeftClose size={16} aria-hidden="true" />}
         </button>
       </div>
+      <div className="sidebar-update">
+        <UpdateStatus onExpired={onExpired} onOpen={menuOpen ? closeMenu : undefined} />
+      </div>
       <nav aria-label="主导航">
         {workspaceGroups(available).map(group => <div className="nav-group" role="group" aria-label={group.label} key={group.id}>
           <div className="nav-label" aria-hidden="true">{group.label}</div>
@@ -239,7 +242,6 @@ export function App() {
               {sidebarCollapsed && entry === 'settings' && tokenNotice ? <span className="nav-dot" aria-hidden="true" /> : null}
             </a>;
           })}
-          {group.id === 'system' ? <UpdateStatus onExpired={onExpired} onOpen={menuOpen ? closeMenu : undefined} /> : null}
         </div>)}
       </nav>
     </aside>

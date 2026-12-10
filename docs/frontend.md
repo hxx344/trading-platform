@@ -48,7 +48,7 @@
 | 交易中心 | 原油 | `#/oil` | 服务已接入原油执行 | 《原油页样式》《原油自动规则区块》《原油盈亏与资金费》，页面内容见 [oil.md](oil.md) 第 3 节 |
 | 交易中心 | 海力士 | `#/hynix` | 同原油，两者共用执行账户 | 《海力士页》，页面内容见 [hynix.md](hynix.md) 第 3 节 |
 | 交易中心 | 金油 | `#/goldoil` | 同原油，三者共用执行账户 | 《金油页（G1，v0.74.0）》，页面内容见 [goldoil.md](goldoil.md) 第 3 节 |
-| 交易中心 | 除息套利 | `#/exdiv-arb`，子页 `#/exdiv-arb/desk`、`#/exdiv-arb/positions`、`#/exdiv-arb/settings` | 总是显示（常驻只读监控，实盘需显式切换并录入/复用账户） | 《除息套利页（`#/exdiv-arb`，R3，回滚版本 v0.254.1）》，内容见 [exdiv-arb.md](exdiv-arb.md) |
+| 交易中心 | 除息套利 | `#/exdiv-arb`，子页 `#/exdiv-arb/desk`、`#/exdiv-arb/positions`、`#/exdiv-arb/settings` | 总是显示（常驻只读监控，实盘需显式切换并录入/复用账户） | 《除息套利页（`#/exdiv-arb`，R3，回滚版本 v0.255.0）》，内容见 [exdiv-arb.md](exdiv-arb.md) |
 | 交易中心 | DEX 价差（原 Var/Lighter 价差） | `#/varlighter`，子页 `#/varlighter/ready`（实盘）、`#/varlighter/settings`（设置）、`#/varlighter/arb`（自适应套利）、`#/varlighter/maker`（预测挂单）、`#/varlighter/order-bench`（下单测速）、`#/varlighter/accounts`（资产，v0.249.0）；v0.237.0 起其余旧子页地址回到总览 | 服务开启了该模块（默认开启，`"varLighter": false` 关闭） | 《DEX 价差页》（以最上面三条「v0.249.0 资产」「v0.238.0 恢复」「v0.237.0 精简」为准，下面各条是历史做法），内容见 [varlighter.md](varlighter.md) 第 10 节、[dexspread.md](dexspread.md) 第 10–49 节 |
 | 策略与风险 | 资金费组合 | `#/fundingbook`，子页 `#/fundingbook/plan`、`#/fundingbook/paper`、`#/fundingbook/settings` | 总是显示（默认未启用，在本页设置里打开） | 《资金费组合页》，内容见 [fundingbook.md](fundingbook.md) |
 | 期权 | 期权 | `#/options`，子页 `#/options/positions`、`#/options/orders`、`#/options/performance`、`#/options/rfq`、`#/options/ai`、`#/options/iv` | 已配置期权（后台重试期间也显示）或启用 Deribit IV 监控 | 《期权页》 |
@@ -1355,11 +1355,11 @@ DEX 价差详情在采集缺口处断开价差、基线和入场带。图形限�
 - **页面区块（`web/src/CapYtPage.tsx` / `web/src/cap-yt-form.ts`）**：页头状态胶囊与单飞 10 秒冷却「立即刷新」、4 张核心 KPI 卡（我的 YT 仓位与到期息、已累计 `$CAP`、预期到期总奖励与净盈亏/ROI、已对冲 `CAP` 与覆盖率）、全网活动概览与 `$65M` 扩容进度、双视角 `SvgPlot` 曲线（全网合格 YT 规模 / 累计已发 `$CAP`，支持 `7天 / 30天 / 全部`）、按钱包仓位与投入成本（USDC）编辑表、稀释与 `$CAP` 价格情景矩阵、已对冲仓位明细（资产自动同步 + 手动对冲增删改）与多所 `CAP` 资金费率表。
 - **本地预览与验收**：`pnpm build:web; node scripts/dev-cap-yt.ts [--port 4742]`。`web/browser/cap-yt.test.mjs` 已在真实无头 Chrome `1280×800` 与 `390×844` 双视口与生产严格 CSP 下实测通过（2/2：覆盖核心 KPI、双页签 `SvgPlot` 与 `7天 / 30天 / 全部` 切换、10 秒单飞刷新冷却、钱包投入成本保存持久化、手动 CAP 空单新增/编辑/删除、空地址引导态、零 `pageerror`/CSP 违例/非外壳 404 报错、零非 tooltip 内联 `[style]`、零水平溢出及零 42 位用户 EVM 地址回显）。详细口径与安全边界见 [cap-yt.md](cap-yt.md)。
 
-## 除息套利页（`#/exdiv-arb`，R3，回滚版本 v0.254.1）
+## 除息套利页（`#/exdiv-arb`，R3，回滚版本 v0.255.0）
 
 - **入口与范围**：工作台没有对应页面，为本服务新增独立常驻模块（详细设计与 R3 边界见 [exdiv-arb.md](exdiv-arb.md)）。侧栏「交易中心 · 除息套利」（`#/exdiv-arb`），含四个子页签：机会榜与日历（`#/exdiv-arb`）、双腿预览与自动规则（`#/exdiv-arb/desk`）、持仓/任务与异常核对（`#/exdiv-arb/positions`）、账户与风控设置（`#/exdiv-arb/settings`）。
 - **页面与表单**：组件 `web/src/ExDivArbPage.tsx`、无 DOM 纯函数 `web/src/exdiv-arb-form.ts`（单测 `web/test/exdiv-arb-form.test.mjs`）。支持路径 A/B/C 筛选、发行方除息事件新增/编辑/删除、20 秒有效双腿预览、豁免未核实标的显式勾选确认、编号幂等提交（`submitDomainTrade` / `writeTradeRequest`，`domain='exdiv-arb'`）、事件级定时/条件自动规则、异常态查单核对与二次确认人工解除锁定，以及 Binance 复用 `oil` / 独立子账号与 Hyperliquid `xyz:` API 钱包录入。
 - **样式与 CSP**：所有新增样式收敛在 `web/src/styles.css` 末尾 `/* exdiv-arb 除息套利工作区 */` 小节，全用 `tokens.css` 设计令牌，零内联 `style=`、零 `<script>`。
 - **本地预览**：`pnpm build:web; node scripts/dev-exdiv-arb.ts [--port 4742]`（零外网离线替身，预置路径 A/B/C 实时行情与 Shadow 模拟盘）。
 - **浏览器验收**（2026-12-10，离线替身 `scripts/dev-exdiv-arb.ts`）：`1280×800` 与 `390×844` 双视口覆盖 4 个页签（路径筛选、自定义事件新增入榜、Shadow 20 秒双腿开仓预览与建仓、自动规则保存、持仓平仓预览与平仓结清、账户来源与风控设置保存修订号递增），核验 0 控制台/CSP/`pageerror` 报错、0 内联 `[style]`、无横向溢出且首轮发现的 `a.button.primary` 文字对比度问题已修复复核通过。
-- **回滚**：`sudo bash install.sh --version v0.254.1`（不修改 `config.json`、`secrets.json` 与 `executor-live.sqlite`；独立库 `exdiv-arb.sqlite` 与 600 凭据文件留存磁盘且旧版不读）。
+- **回滚**：`sudo bash install.sh --version v0.255.0`（不修改 `config.json`、`secrets.json` 与 `executor-live.sqlite`；独立库 `exdiv-arb.sqlite` 与 600 凭据文件留存磁盘且旧版不读）。

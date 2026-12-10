@@ -10,7 +10,7 @@
   5. **全网活动与行情趋势**：展示 Cap 官方活动全网参与计算奖励的合格 YT 数量、持有人数、全网累计已发 `$CAP`、日均释放速率、距 `$65M` 扩容门槛进度、链上 `YT.totalSupply()`、Pendle V2 `Implied APY` / `Underlying APY` / YT 价格 / 池流动性 / 24h 成交量，以及全网合格 YT 与累计释放曲线图。
 - **风险定级**：**R3**（在 `AssetStore` 新增服务端只读 EVM 地址解密访问器、涉及隐私与会话鉴权边界、新增独立 SQLite 库 `cap-yt.sqlite` 并跨模块读取 `asset.positions()`）。
 - **明确不做**：不涉及链上或交易所实盘下单、不触碰私钥、不改 `config.json` / `secrets.json` / `executor-live.sqlite` / `asset.sqlite` 表结构、不改 `install.sh` 与 systemd 单元。
-- **回滚版本**：**`v0.253.0`**（基线提交 `bc9f70ec`）。回退到 `v0.253.0` 无需改配置或迁移数据，旧版忽略新增的独立库 `cap-yt.sqlite`。
+- **回滚版本**：**`v0.254.1`**（基线提交 `fafa430d`）。回退到 `v0.254.1` 无需改配置或迁移数据，旧版忽略新增的独立库 `cap-yt.sqlite`。
 
 ## 2. 合约、公开数据源与口径
 

@@ -1,0 +1,258 @@
+// Cap Pendle YT-stcUSD 监控页的纯解析、格式化、校验与 SvgPlot 序列构造（无 DOM 依赖，供单元测试直引）。
+import type { CapYtHistoryRange, CapYtHistoryView, CapYtSnapshotView } from '../../src/cap-yt/model.ts';
+import { niceAxis } from './svg-plot-geometry.ts';
+
+export const CAP_YT_SNAPSHOT_PATH = '/api/cap-yt';
+export const CAP_YT_HISTORY_PATH = '/api/cap-yt/history';
+export const CAP_YT_REFRESH_PATH = '/api/cap-yt/refresh';
+export const CAP_YT_COST_BASIS_PATH = '/api/cap-yt/cost-basis';
+export const CAP_YT_HEDGE_SAVE_PATH = '/api/cap-yt/hedges/save';
+export const CAP_YT_HEDGE_DELETE_PATH = '/api/cap-yt/hedges/delete';
+
+export const CAP_YT_POLL_MS = 15_000;
+export const CAP_YT_HISTORY_POLL_MS = 60_000;
+export const CAP_YT_READ_TIMEOUT_MS = 12_000;
+
+export type CapYtChartTab = 'yt' | 'cap';
+
+export const CAP_YT_CHART_TABS: readonly { id: CapYtChartTab; label: string }[] = [
+  { id: 'yt', label: '全网合格 YT 规模' },
+  { id: 'cap', label: '全网累计已发 $CAP' },
+];
+
+export const CAP_YT_RANGE_OPTIONS: readonly { id: CapYtHistoryRange; label: string }[] = [
+  { id: '7d', label: '7天' },
+  { id: '30d', label: '30天' },
+  { id: 'all', label: '全部' },
+];
+
+export interface CapYtPlotRow {
+  time: number;
+  ytM: number | null;
+  capM: number | null;
+  holders: number | null;
+}
+
+export interface CapYtPlotData {
+  rows: CapYtPlotRow[];
+  hoverRows: CapYtPlotRow[];
+  xDomain: [number, number];
+  yDomain: [number, number];
+  yTicks: number[];
+  hasData: boolean;
+}
+
+export function parseCapYtSnapshot(raw: unknown): CapYtSnapshotView {
+  if (!raw || typeof raw !== 'object') throw new Error('Cap YT 快照格式无效');
+  const rec = raw as Record<string, unknown>;
+  if (typeof rec.generatedAt !== 'number' || !rec.campaign || !rec.market || !rec.position || !rec.hedge || !rec.sources) {
+    throw new Error('Cap YT 快照缺少必要字段');
+  }
+  return raw as CapYtSnapshotView;
+}
+
+export function parseCapYtHistory(raw: unknown): CapYtHistoryView {
+  if (!raw || typeof raw !== 'object') throw new Error('Cap YT 历史数据格式无效');
+  const rec = raw as Record<string, unknown>;
+  if (!Array.isArray(rec.campaignPoints) || !Array.isArray(rec.localSamples) || typeof rec.from !== 'number' || typeof rec.to !== 'number') {
+    throw new Error('Cap YT 历史数据缺少序列字段');
+  }
+  return raw as CapYtHistoryView;
+}
+
+export function buildCapYtPlotData(history: CapYtHistoryView, tab: CapYtChartTab): CapYtPlotData {
+  const rows: CapYtPlotRow[] = history.campaignPoints
+    .filter(p => Number.isFinite(p.at))
+    .map(p => ({
+      time: p.at,
+      ytM: p.ytTotal !== null && Number.isFinite(p.ytTotal) ? p.ytTotal / 1_000_000 : null,
+      capM: p.cumulativeCapAllocated !== null && Number.isFinite(p.cumulativeCapAllocated) ? p.cumulativeCapAllocated / 1_000_000 : null,
+      holders: p.holders,
+    }));
+
+  const key = tab === 'yt' ? 'ytM' : 'capM';
+  const values = rows.map(r => r[key]).filter((v): v is number => v !== null && Number.isFinite(v));
+  if (!rows.length || !values.length) {
+    return {
+      rows: [],
+      hoverRows: [],
+      xDomain: [history.from, Math.max(history.to, history.from + 3_600_000)],
+      yDomain: [0, 1],
+      yTicks: [0, 0.5, 1],
+      hasData: false,
+    };
+  }
+
+  const firstAt = rows[0]!.time;
+  const lastAt = rows[rows.length - 1]!.time;
+  const xMin = firstAt;
+  const xMax = lastAt > firstAt ? lastAt : firstAt + 3_600_000;
+  const minVal = Math.min(...values);
+  const maxVal = Math.max(...values);
+  const pad = Math.max((maxVal - minVal) * 0.12, maxVal * 0.08, 0.25);
+  const axis = niceAxis(Math.max(0, minVal - pad), maxVal + pad, 5);
+
+  return {
+    rows,
+    hoverRows: rows,
+    xDomain: [xMin, xMax],
+    yDomain: axis.domain,
+    yTicks: axis.ticks,
+    hasData: true,
+  };
+}
+
+export function chartXTick(range: CapYtHistoryRange): (time: number) => string {
+  return (time: number) => {
+    const d = new Date(time);
+    const m = String(d.getMonth() + 1).padStart(2, '0');
+    const day = String(d.getDate()).padStart(2, '0');
+    if (range === '7d') {
+      const hh = String(d.getHours()).padStart(2, '0');
+      return `${m}/${day} ${hh}:00`;
+    }
+    return `${m}/${day}`;
+  };
+}
+
+export function fmtDateTime(ms: number | null): string {
+  if (ms === null || !Number.isFinite(ms)) return '—';
+  const d = new Date(ms);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+export function fmtIsoShort(iso: string | null): string {
+  if (!iso) return '—';
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return '—';
+  return fmtDateTime(ms);
+}
+
+export function fmtAge(atMs: number | null, nowMs: number): string {
+  if (atMs === null || !Number.isFinite(atMs)) return '未采样';
+  const sec = Math.max(0, Math.floor((nowMs - atMs) / 1000));
+  if (sec < 60) return `${sec}秒前`;
+  if (sec < 3600) return `${Math.floor(sec / 60)}分钟前`;
+  return `${Math.floor(sec / 3600)}小时前`;
+}
+
+export function fmtCompactNum(v: number | null, digits = 2): string {
+  if (v === null || !Number.isFinite(v)) return '—';
+  const abs = Math.abs(v);
+  const sign = v < 0 ? '-' : '';
+  if (abs >= 1_000_000) return `${sign}${(abs / 1_000_000).toFixed(digits)}M`;
+  if (abs >= 10_000) return `${sign}${(abs / 1_000).toFixed(1)}k`;
+  return `${sign}${abs.toLocaleString('en-US', { maximumFractionDigits: digits })}`;
+}
+
+export function fmtCapQty(v: number | null, digits = 1): string {
+  if (v === null || !Number.isFinite(v)) return '—';
+  return v.toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: digits });
+}
+
+export function fmtUsd(v: number | null, digits = 2): string {
+  if (v === null || !Number.isFinite(v)) return '—';
+  const sign = v < 0 ? '-' : '';
+  return `${sign}$${Math.abs(v).toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits })}`;
+}
+
+export function fmtSignedUsd(v: number | null, digits = 2): string {
+  if (v === null || !Number.isFinite(v)) return '—';
+  const sign = v > 0 ? '+' : v < 0 ? '-' : '';
+  return `${sign}$${Math.abs(v).toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits })}`;
+}
+
+export function fmtCompactUsd(v: number | null): string {
+  if (v === null || !Number.isFinite(v)) return '—';
+  const sign = v < 0 ? '-' : '';
+  return `${sign}$${fmtCompactNum(Math.abs(v), 2)}`;
+}
+
+export function fmtPriceUsd(v: number | null, digits = 5): string {
+  if (v === null || !Number.isFinite(v)) return '—';
+  return `$${v.toFixed(digits)}`;
+}
+
+export function fmtPct(v: number | null, digits = 2): string {
+  if (v === null || !Number.isFinite(v)) return '—';
+  return `${v.toFixed(digits)}%`;
+}
+
+export function fmtSignedPct(v: number | null, digits = 2): string {
+  if (v === null || !Number.isFinite(v)) return '—';
+  const sign = v > 0 ? '+' : '';
+  return `${sign}${v.toFixed(digits)}%`;
+}
+
+export function fmtDays(v: number | null): string {
+  if (v === null || !Number.isFinite(v)) return '—';
+  return `${v.toFixed(1)} 天`;
+}
+
+export function fmtWalletTag(name: string, label: string): string {
+  return label ? `${name} (…${label})` : name;
+}
+
+const ETH_ADDR_RE = /0x[0-9a-fA-F]{40}/;
+
+export function parseCostBasisDraft(raw: string): { ok: true; value: number | null } | { ok: false; error: string } {
+  const trimmed = raw.trim();
+  if (!trimmed) return { ok: true, value: null };
+  const n = Number(trimmed);
+  if (!Number.isFinite(n) || n < 0 || n > 1e9) {
+    return { ok: false, error: '投入成本须为 0 至 10 亿之间的数字（留空清除）' };
+  }
+  return { ok: true, value: Math.round(n * 100) / 100 };
+}
+
+export interface ManualHedgeDraft {
+  id?: string;
+  venue: string;
+  qty: string;
+  entryPriceUsd: string;
+  note: string;
+}
+
+export const EMPTY_MANUAL_HEDGE_DRAFT: ManualHedgeDraft = {
+  venue: 'Binance',
+  qty: '',
+  entryPriceUsd: '',
+  note: '',
+};
+
+export function parseManualHedgeDraft(
+  draft: ManualHedgeDraft,
+): { ok: true; body: { id?: string; venue: string; qty: number; entryPriceUsd: number | null; note: string } } | { ok: false; error: string } {
+  const venue = draft.venue.trim();
+  if (!venue || venue.length > 40 || ETH_ADDR_RE.test(venue)) {
+    return { ok: false, error: '请填写 1–40 字符的交易所名称（不可含以太坊地址）' };
+  }
+  const qtyNum = Number(draft.qty.trim());
+  if (!draft.qty.trim() || !Number.isFinite(qtyNum) || qtyNum <= 0 || qtyNum > 1e10) {
+    return { ok: false, error: '做空 CAP 数量须为大于 0 的有限数字' };
+  }
+  const priceTrim = draft.entryPriceUsd.trim();
+  let entryPriceUsd: number | null = null;
+  if (priceTrim) {
+    const p = Number(priceTrim);
+    if (!Number.isFinite(p) || p <= 0 || p > 1e6) {
+      return { ok: false, error: '开仓均价须为大于 0 的数字（或留空）' };
+    }
+    entryPriceUsd = Math.round(p * 1_000_000) / 1_000_000;
+  }
+  const note = draft.note.trim();
+  if (note.length > 120 || ETH_ADDR_RE.test(note)) {
+    return { ok: false, error: '备注最长 120 字符且不可含以太坊地址' };
+  }
+  return {
+    ok: true,
+    body: {
+      ...(draft.id ? { id: draft.id } : {}),
+      venue,
+      qty: Math.round(qtyNum * 10_000) / 10_000,
+      entryPriceUsd,
+      note,
+    },
+  };
+}

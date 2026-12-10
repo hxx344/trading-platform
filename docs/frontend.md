@@ -54,6 +54,7 @@
 | 链上 | MEV 套利 | `#/mev`，子页 `#/mev/opportunities`、`#/mev/transactions`、`#/mev/pools`、`#/mev/settings`、`#/mev/deploy` | 总是显示（v0.86.0 起；还没启用时是启用向导） | 《MEV 套利页》《MEV 套利页：以太坊主网 V2》，做法见 [mev.md](mev.md) |
 | 链上 | 链上折价套利 | `#/chain-arb` | 总是显示，未配置时可进入设置，监控关闭时可进入合约价差开关 | 《链上折价套利》，测算见 [chain-arb.md](chain-arb.md) |
 | 链上 | Apyx 监控 | `#/apyx`（及 `/trade`、`/wallet`、`/history`） | 命令行入口默认启用（`shell.modules.apyx` 为真时显示） | 《Apyx 独立监控与 CoW Swap 实盘执行页（v0.185.0，R3，回滚版本 v0.184.1）》，做法见 [apyx.md](apyx.md) |
+| 链上 | Cap YT | `#/cap-yt` | 命令行入口默认启用（`shell.modules.capYt` 为真时显示） | 《Cap Pendle YT-stcUSD 监控页（R3，回滚版本 v0.253.0）》，做法见 [cap-yt.md](cap-yt.md) |
 | 系统 | 运行状态（默认页：`#/`、空地址和未知地址，含已下线的 `#/pair/<配对>`，都打开它） | `#/status` | 总是 | F2、《日志页与定时摘要状态》、《ASTER 配对下线（v0.244.0）》 |
 | 系统 | 日志 | `#/logs` | 总是 | 《日志页与定时摘要状态》 |
 | 系统 | 飞书告警 | `#/feishu-alerts` | 总是 | 《飞书告警页》，做法见 [feishu-alerts.md](feishu-alerts.md) |
@@ -1343,3 +1344,10 @@ DEX 价差详情在采集缺口处断开价差、基线和入场带。图形限�
 - **本地预览**：`pnpm build:web; node scripts/dev-settings.ts [--port 4736]`（`.claude/launch.json` 的 `settings-preview`）：模块开关替身助手、真实的飞书告警开关库（全部分组、无机器人）和一份共享客户端额度，覆盖运行状态、设置、飞书告警三页与 `#/pair/<配对>` 回落。
 - **浏览器验收**（2026-12-09，上面的预览）：1280 与 390 宽度走了侧栏（390 为抽屉）、`#/`、`#/pair/xau` 回落、运行状态（有、无共享客户端额度两种）、设置、飞书告警；无 CSP 报错（控制台只有预览没有提供的接口的 404），各页 `scrollWidth` 等于视口宽度、无横向溢出。
 - **回滚**：`sudo bash install.sh --version v0.243.1`，页面随版本切回配对组；条件见 README《回退到旧版本》v0.244.0 行。
+
+## Cap Pendle YT-stcUSD 监控页（`#/cap-yt`，R3，回滚版本 v0.253.0）
+
+- **定位与样式**：工作台无同功能页面；挂载在「链上」工作区「Apyx 监控」之后（`#/cap-yt`，`shell.modules.capYt` 为真时显示），沿用 `.aster-desk` / `.aster-module` 面板体系、`StateViews.tsx`、`use-live-resource.ts`、`svg-plot.tsx` 与 `tokens.css` 令牌，专属样式写在 `web/src/styles.css` 末尾（`.aster-desk .capyt-*`），零内联 `style=` 与 `<script>`（严格遵守页面 CSP）。
+- **隐私与数据复用**：后端复用「资产」模块加密保存的 EVM 钱包地址（`AssetStore.evmWalletAddresses()`）与已连接交易所 `CAP` 永续空单持仓（`asset.positions()`），页面与 API 严禁回显完整 42 位地址，仅显示钱包名称与末 4 位标签；全部 `/api/cap-yt*` 接口仅限已登录网页会话访问，不对只读令牌开放。
+- **页面区块（`web/src/CapYtPage.tsx` / `web/src/cap-yt-form.ts`）**：页头状态胶囊与单飞 10 秒冷却「立即刷新」、4 张核心 KPI 卡（我的 YT 仓位与到期息、已累计 `$CAP`、预期到期总奖励与净盈亏/ROI、已对冲 `CAP` 与覆盖率）、全网活动概览与 `$65M` 扩容进度、双视角 `SvgPlot` 曲线（全网合格 YT 规模 / 累计已发 `$CAP`，支持 `7天 / 30天 / 全部`）、按钱包仓位与投入成本（USDC）编辑表、稀释与 `$CAP` 价格情景矩阵、已对冲仓位明细（资产自动同步 + 手动对冲增删改）与多所 `CAP` 资金费率表。
+- **本地预览与验收**：`pnpm build:web; node scripts/dev-cap-yt.ts [--port 4742]`。`web/browser/cap-yt.test.mjs` 已在真实无头 Chrome `1280×800` 与 `390×844` 双视口与生产严格 CSP 下实测通过（2/2：覆盖核心 KPI、双页签 `SvgPlot` 与 `7天 / 30天 / 全部` 切换、10 秒单飞刷新冷却、钱包投入成本保存持久化、手动 CAP 空单新增/编辑/删除、空地址引导态、零 `pageerror`/CSP 违例/非外壳 404 报错、零非 tooltip 内联 `[style]`、零水平溢出及零 42 位用户 EVM 地址回显）。详细口径与安全边界见 [cap-yt.md](cap-yt.md)。

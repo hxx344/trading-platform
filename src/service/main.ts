@@ -68,6 +68,7 @@ import { monitorModules } from '../monitor/module.ts';
 import { fundingBookModule } from '../fundingbook/module.ts';
 import { APYX_HEDGE_SYMBOL } from '../apyx/contracts.ts';
 import { apyxModule } from '../apyx/module.ts';
+import { capYtModule } from '../cap-yt/module.ts';
 import { mevModule } from '../mev/module.ts';
 import { dexModule } from '../dex/executor-module.ts';
 import { dexTradeRequestReader } from '../dex/http.ts';
@@ -100,6 +101,7 @@ import { DEPENDENCY_HISTORY_FILE, historyOpenError, openDependencyHistory, unava
 import { openMev, type MevOptions } from './mev.ts';
 import { openFundingBook, perpetualSource } from './fundingbook.ts';
 import { openApyx, resolveLiveEthPriceUsd, type ApyxServiceOptions } from './apyx.ts';
+import { openCapYt, type CapYtServiceOptions } from './cap-yt.ts';
 import { mevSummary } from './mev-config.ts';
 import { createDexLink } from './dex.ts';
 import { createAgyCliRunner, createAiExecutionGate, withAiExecutionGate, type AiRunner } from '../ai/agy-runner.ts';
@@ -318,6 +320,8 @@ export interface StartOptions {
   varScreener?: VarScreenerOptions;
   /** Apyx 独立监控（docs/apyx.md）；不给就不连。命令行入口默认开启只读公开链上与行情监控。 */
   apyx?: ApyxServiceOptions;
+  /** Cap Pendle YT-stcUSD 独立监控（docs/cap-yt.md）；不给就不连。命令行入口默认开启。 */
+  capYt?: CapYtServiceOptions;
   /** DEX 价差服务的套接字（docs/dexspread.md 第 11 节）；不给就不开。命令行入口在 config.json 没写 `"varLighter": false` 且给了 --dex-socket 时给出。 */
   dexSocketPath?: string;
   /** 测试替换 Variational 会话与执行传输。 */
@@ -356,7 +360,7 @@ export async function startService(options: StartOptions): Promise<ReturnType<ty
   catch (error) { closeLogs(); throw error; }
 }
 
-async function startWired({ config, configPath, secrets, dir, fetchImpl, connect, notifyFetch, port = config.port, socketPath, executionBuild, configBuild, marketClient, marketSocketPath, leaseWaitMs, importDir, modules, password, app, oilFetch, monitorFetch, variationalFetch, hyperliquidFetch, bitgetFetch, optionsFetch, optionsPreflightMs, optionsRetryMs, optionsAiRunner, dailyReportAiRunner, optionsIv: optionsIvOptions, watchOptions, updateFetch, news: newsOptions, varScreener: varScreenerOptions, apyx: apyxOptions, dexSocketPath, mevOptions, asterWickOptions }: StartOptions & { marketClient?: MarketClient }, logs: ServiceLog | null, closeLogs: () => void): Promise<ReturnType<typeof runExecutor>> {
+async function startWired({ config, configPath, secrets, dir, fetchImpl, connect, notifyFetch, port = config.port, socketPath, executionBuild, configBuild, marketClient, marketSocketPath, leaseWaitMs, importDir, modules, password, app, oilFetch, monitorFetch, variationalFetch, hyperliquidFetch, bitgetFetch, optionsFetch, optionsPreflightMs, optionsRetryMs, optionsAiRunner, dailyReportAiRunner, optionsIv: optionsIvOptions, watchOptions, updateFetch, news: newsOptions, varScreener: varScreenerOptions, apyx: apyxOptions, capYt: capYtOptions, dexSocketPath, mevOptions, asterWickOptions }: StartOptions & { marketClient?: MarketClient }, logs: ServiceLog | null, closeLogs: () => void): Promise<ReturnType<typeof runExecutor>> {
   const aiGate = createAiExecutionGate();
   const gatedOptionsAiRunner = withAiExecutionGate(
     optionsAiRunner ?? createAgyCliRunner({ workDir: join(dir, 'options-ai-work') }),
@@ -810,6 +814,17 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
       })
     : undefined;
   apyxRef = apyx;
+  // Cap Pendle YT-stcUSD 独立监控（docs/cap-yt.md）：复用资产 EVM 钱包地址与交易所 CAP 空单持仓。
+  const capYt = capYtOptions
+    ? openCapYt(dir, {
+        ...(asset ? {
+          readEvmWallets: () => asset.evmWalletAddresses(),
+          readAssetPositions: () => asset.positions({ wait: false }),
+        } : {}),
+        perpetualQuotes: () => monitor?.perpetual?.liveQuotes() ?? [],
+        ...capYtOptions,
+      }, { log: line => process.stderr.write(`${line}\n`) })
+    : undefined;
   // Aster 接针 + Binance 同步对冲（docs/aster-wick.md）：常驻管理器，支持 config.json 托管与页面直接录入。
   const wickManagedAster = config.asterWick ? secrets.accounts.get(config.asterWick.asterAccount) : undefined;
   const oilBinanceCredentials = oilBinanceBinding ? secrets.exchanges?.get('binance') : undefined;
@@ -947,6 +962,7 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
     const newsLifecycle = when(config.news !== false && newsOptions);
     const varScreenerLifecycle = when(config.varScreener !== false && varScreenerOptions);
     const apyxLifecycle = when(apyx);
+    const capYtLifecycle = when(capYt);
     const moduleManifest = {
       oil: declareExecutorModule('executor',
         { http: 'oil', configKey: 'oil', switchKey: 'oil', shell: 'oil', run: when(config.oil), busy: when(config.oil) },
@@ -1036,6 +1052,8 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
         fundingBookModule({ views: fundingbook.views, loop: fundingbook.loop, shutdown: fundingbook.shutdown }, asset ? { positions: options => asset.positions(options) } : {})),
       apyx: declareExecutorModule('executor', { http: 'apyx', shell: 'apyx', run: apyxLifecycle, beginStop: apyxLifecycle },
         apyxModule(apyx && { views: apyx.views, loop: apyx.loop, shutdown: apyx.shutdown })),
+      capYt: declareExecutorModule('executor', { http: 'capYt', shell: 'capYt', run: capYtLifecycle, beginStop: capYtLifecycle },
+        capYtModule(capYt && { views: capYt.views, loop: capYt.loop, shutdown: capYt.shutdown })),
       asterWick: declareExecutorModule('executor', {
         http: 'asterWick', configKey: 'asterWick', shell: 'asterWick', run: 'required', beginStop: 'required',
       }, asterWickModule(asterWick)),
@@ -1046,7 +1064,7 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
     boundModules = assembleExecutorModules(moduleManifest, SERVICE_MODULE_KEYS);
   }
   catch (error) {
-    for (const close of [() => dailyReport.close(), () => dependencyHistory?.close(), () => optionsIv?.close(), () => mev.shutdown(), () => fundingbook.close(), () => apyx?.drain(), () => asterWick?.drain(), closeBeforeRuntime]) {
+    for (const close of [() => dailyReport.close(), () => dependencyHistory?.close(), () => optionsIv?.close(), () => mev.shutdown(), () => fundingbook.close(), () => apyx?.drain(), () => capYt?.close(), () => asterWick?.drain(), closeBeforeRuntime]) {
       try { await close(); }
       catch (cause) { moduleLog(`执行模块装配失败后清理出错：${cause instanceof Error ? cause.message : String(cause)}`); }
     }
@@ -1139,6 +1157,7 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
       // 全部停机清理步骤独立异常隔离，防止任一模块抛错跳过后续模块关闭与锁释放。
       await runIsolatedShutdownSteps([
         { label: 'apyx.drain', run: () => apyx?.drain() },
+        { label: 'capYt.close', run: () => capYt?.close() },
         { label: 'dailyReport.close', run: () => dailyReport.close() },
         {
           label: 'notifier.flush',
@@ -1208,7 +1227,7 @@ async function main(): Promise<void> {
   const dexSocketPath = values['dex-socket'];
   if (dexSocketPath !== undefined && !isAbsolute(dexSocketPath)) throw new Error('--dex-socket 必须是绝对路径');
   // The modules switched off stay in the file (and were checked above with their keys); the service starts without them.
-  await startService({ config: activeConfig(config), configPath: values.config, modules: moduleStates(config as unknown as Json), secrets, dir, socketPath: values.socket, marketSocketPath, configBuild, app, ...(importDir ? { importDir } : {}), ...(password ? { password } : {}), news: {}, varScreener: {}, optionsIv: {}, apyx: {}, ...(config.varLighter === false || dexSocketPath === undefined ? {} : { dexSocketPath }) });
+  await startService({ config: activeConfig(config), configPath: values.config, modules: moduleStates(config as unknown as Json), secrets, dir, socketPath: values.socket, marketSocketPath, configBuild, app, ...(importDir ? { importDir } : {}), ...(password ? { password } : {}), news: {}, varScreener: {}, optionsIv: {}, apyx: {}, capYt: {}, ...(config.varLighter === false || dexSocketPath === undefined ? {} : { dexSocketPath }) });
 }
 
 if (import.meta.main) main().catch(error => { process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`); process.exitCode = 1; });

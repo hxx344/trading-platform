@@ -1,0 +1,663 @@
+// Cap Pendle YT-stcUSD 纯计算模型与视图契约（无 I/O，docs/cap-yt.md）。
+// 遵循 L208：链上 18 位精度余额在客户端层通过 BigInt 缩放后进入本模型；所有数值均做有限性保护。
+import { CAP_YT_CAMPAIGN, CAP_YT_CONTRACTS, isCapPerpSymbol } from './contracts.ts';
+import type { HubPositions } from '../asset/positions-types.ts';
+
+export type CapYtHistoryRange = '7d' | '30d' | 'all';
+
+export function validCapYtHistoryRange(value: string): value is CapYtHistoryRange {
+  return value === '7d' || value === '30d' || value === 'all';
+}
+
+export interface CapYtSourceHealth {
+  ok: boolean;
+  at: number | null;
+  error: string | null;
+  detail?: string;
+}
+
+export interface CapYtWalletInput {
+  walletId: string;
+  name: string;
+  label: string;
+  unreadable: boolean;
+  onchainYt: number | null;
+  eligibleYt: number | null;
+  accruedCap: number | null;
+  allocatedShare: number | null;
+  asOf: string | null;
+  costUsd: number | null;
+  error: string | null;
+}
+
+export interface CapYtWalletView {
+  walletId: string;
+  name: string;
+  label: string;
+  unreadable: boolean;
+  onchainYt: number | null;
+  eligibleYt: number | null;
+  effectiveYt: number;
+  pendingEligibility: boolean;
+  accruedCap: number | null;
+  allocatedSharePct: number | null;
+  asOf: string | null;
+  costUsd: number | null;
+  currentValueUsd: number | null;
+  expectedYieldUsd: number | null;
+  expectedRemainingCap: number | null;
+  expectedTotalCap: number | null;
+  error: string | null;
+}
+
+export interface CapYtManualHedgeRecord {
+  id: string;
+  venue: string;
+  qty: number;
+  entryPriceUsd: number | null;
+  note: string;
+  updatedAt: number;
+}
+
+export interface CapYtHedgePositionView {
+  id: string;
+  source: 'asset' | 'manual';
+  venue: string;
+  accountName: string;
+  symbol: string;
+  qty: number;
+  entryPriceUsd: number | null;
+  markPriceUsd: number | null;
+  notionalUsd: number | null;
+  unrealizedPnlUsd: number | null;
+  note: string;
+  updatedAt: number | null;
+}
+
+export interface CapYtFundingVenueView {
+  venue: string;
+  symbol: string;
+  markPriceUsd: number | null;
+  fundingRatePeriod: number | null;
+  intervalHours: number;
+  fundingAnnualizedPct: number | null;
+  openInterestUsd: number | null;
+  source: 'platform' | 'public';
+  updatedAt: number | null;
+}
+
+export interface CapYtScenarioRow {
+  id: string;
+  label: string;
+  targetYtTotal: number;
+  poolCap: number;
+  remainingPoolCap: number;
+  mySharePct: number | null;
+  expectedRemainingCap: number | null;
+  expectedTotalCap: number | null;
+  expectedCapValueUsd: number | null;
+  expectedTotalReturnUsd: number | null;
+  netPnlUsd: number | null;
+  roiPct: number | null;
+  breakevenCapPriceUsd: number | null;
+  hedgedNetPnlUsd: number | null;
+}
+
+export interface CapYtCampaignInput {
+  asOf: string | null;
+  startMs: number;
+  maturityMs: number;
+  capTotal: number | null;
+  ytTotal: number | null;
+  holders: number | null;
+  cumulativeCapAllocated: number | null;
+}
+
+export interface CapYtMarketInput {
+  ytPriceUsd: number | null;
+  ptPriceUsd: number | null;
+  syPriceUsd: number | null;
+  impliedApy: number | null;
+  underlyingApy: number | null;
+  liquidityUsd: number | null;
+  volume24hUsd: number | null;
+  totalTvlUsd: number | null;
+  capPriceUsd: number | null;
+  capPriceSource: string | null;
+}
+
+export interface CapYtSnapshotView {
+  generatedAt: number;
+  stale: boolean;
+  staleAfterMs: number;
+  assetStatus: {
+    enabled: boolean;
+    imported: boolean;
+    evmWalletCount: number;
+    positionsStatus: 'ok' | 'unconfigured' | 'unavailable';
+    positionsError: string | null;
+  };
+  campaign: {
+    asOf: string | null;
+    startAt: number;
+    maturityAt: number;
+    daysElapsed: number;
+    daysLeft: number;
+    totalDays: number;
+    basePoolCap: number;
+    expandedPoolCap: number;
+    expansionThresholdYt: number;
+    currentPoolCap: number;
+    ytTotal: number | null;
+    onchainTotalSupply: number | null;
+    ytEligibleRatioPct: number | null;
+    holders: number | null;
+    cumulativeCapAllocated: number | null;
+    remainingCapPool: number | null;
+    dailyEmissionCap: number;
+    progressToExpansionPct: number | null;
+    capPerMillionYtPerDay: number | null;
+  };
+  market: {
+    ytPriceUsd: number | null;
+    ptPriceUsd: number | null;
+    syPriceUsd: number | null;
+    impliedApyPct: number | null;
+    underlyingApyPct: number | null;
+    liquidityUsd: number | null;
+    volume24hUsd: number | null;
+    totalTvlUsd: number | null;
+    capPriceUsd: number | null;
+    capPriceSource: string | null;
+  };
+  position: {
+    totalOnchainYt: number;
+    totalEligibleYt: number;
+    totalEffectiveYt: number;
+    totalCostUsd: number | null;
+    basisUsd: number | null;
+    basisMode: 'cost' | 'mark' | 'none';
+    currentValueUsd: number | null;
+    expectedYieldUsd: number | null;
+    netBurnUsd: number | null;
+    accruedCap: number;
+    expectedRemainingCap: number | null;
+    expectedTotalCap: number | null;
+    expectedCapValueUsd: number | null;
+    netPnlUsd: number | null;
+    roiPct: number | null;
+    breakevenCapPriceUsd: number | null;
+    dailyAccrualCapNow: number | null;
+    dailyAccrualUsdNow: number | null;
+  };
+  hedge: {
+    autoShortCap: number;
+    manualShortCap: number;
+    totalHedgedCap: number;
+    weightedEntryPriceUsd: number | null;
+    hedgedNotionalUsd: number | null;
+    hedgedUnrealizedPnlUsd: number | null;
+    coverageAccruedPct: number | null;
+    coverageExpectedPct: number | null;
+    netUnhedgedCap: number | null;
+    lockedCapValueUsd: number | null;
+    positions: CapYtHedgePositionView[];
+  };
+  wallets: CapYtWalletView[];
+  scenarios: CapYtScenarioRow[];
+  funding: CapYtFundingVenueView[];
+  sources: {
+    rpc: CapYtSourceHealth;
+    cap: CapYtSourceHealth;
+    pendle: CapYtSourceHealth;
+    price: CapYtSourceHealth;
+    asset: CapYtSourceHealth;
+  };
+  storage: {
+    degraded: boolean;
+    error: string | null;
+  };
+  contracts: typeof CAP_YT_CONTRACTS;
+}
+
+export interface CapYtRefreshResult {
+  refreshed: boolean;
+  cooldownRemainingMs: number;
+  snapshot: CapYtSnapshotView;
+}
+
+export interface CapYtHistoryPoint {
+  at: number;
+  ytTotal: number | null;
+  holders: number | null;
+  cumulativeCapAllocated: number | null;
+  ytPriceUsd: number | null;
+  capPriceUsd: number | null;
+  myEffectiveYt: number | null;
+  myAccruedCap: number | null;
+}
+
+export interface CapYtHistoryView {
+  generatedAt: number;
+  range: CapYtHistoryRange;
+  from: number;
+  to: number;
+  campaignPoints: CapYtHistoryPoint[];
+  localSamples: CapYtHistoryPoint[];
+  storage: {
+    degraded: boolean;
+    error: string | null;
+  };
+}
+
+export function roundNum(value: number | null, digits = 6): number | null {
+  if (value === null || !Number.isFinite(value)) return null;
+  const factor = 10 ** digits;
+  return Math.round(value * factor) / factor;
+}
+
+const finiteNonNeg = (value: number | null | undefined): number | null =>
+  typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
+
+const finiteNum = (value: number | null | undefined): number | null =>
+  typeof value === 'number' && Number.isFinite(value) ? value : null;
+
+const parsePosDec = (raw: string | null | undefined): number | null => {
+  if (typeof raw !== 'string' || !raw.trim()) return null;
+  const n = Number(raw.trim());
+  return Number.isFinite(n) && n > 0 ? n : null;
+};
+
+const parseAnyDec = (raw: string | null | undefined): number | null => {
+  if (typeof raw !== 'string' || !raw.trim()) return null;
+  const n = Number(raw.trim());
+  return Number.isFinite(n) ? n : null;
+};
+
+/** 扣 5% Pendle 收益费后的到期现金息（计价资产 cUSD ≈ $1）。 */
+export function computeYtExpectedCashYieldUsd(
+  ytQty: number,
+  underlyingApy: number | null,
+  daysLeft: number,
+  yieldFee = CAP_YT_CAMPAIGN.pendleYieldFee,
+): number | null {
+  if (!Number.isFinite(ytQty) || ytQty < 0 || underlyingApy === null || !Number.isFinite(underlyingApy)) return null;
+  if (!Number.isFinite(daysLeft) || daysLeft <= 0) return 0;
+  if (ytQty === 0) return 0;
+  const yf = daysLeft / 365;
+  const base = Math.max(0, 1 + underlyingApy);
+  const gross = ytQty * (Math.pow(base, yf) - 1);
+  return Math.max(0, gross * (1 - yieldFee));
+}
+
+/** 从 Asset HubPositions 提取基础标的精确为 CAP 的永续空单。 */
+export function extractCapShortHedgesFromAsset(positions: HubPositions | null | undefined): CapYtHedgePositionView[] {
+  if (!positions || !Array.isArray(positions.exchanges)) return [];
+  const out: CapYtHedgePositionView[] = [];
+  for (const exchange of positions.exchanges) {
+    for (const account of exchange.accounts) {
+      for (const scope of account.scopes) {
+        if (scope.status !== 'live' && scope.status !== 'stale') continue;
+        for (const pos of scope.positions) {
+          if (pos.side !== 'short') continue;
+          if (!isCapPerpSymbol(pos.symbol, pos.instrumentId)) continue;
+          const rawQty = parsePosDec(pos.quantity);
+          if (rawQty === null) continue;
+          const unit = (pos.quantityUnit || '').trim().toUpperCase();
+          const contractSize = parsePosDec(pos.contractSize);
+          // 合约张数需乘以单张面值（如 OKX/Gate 合约张数）；否则按币数直取。
+          const qty = (unit === 'CONTRACTS' || unit === '张' || unit === 'CONT') && contractSize !== null
+            ? rawQty * contractSize
+            : rawQty;
+          if (!Number.isFinite(qty) || qty <= 0) continue;
+          const entry = parsePosDec(pos.entryPrice);
+          const mark = parsePosDec(pos.markPrice);
+          const notional = parsePosDec(pos.notional) ?? (mark !== null ? qty * mark : entry !== null ? qty * entry : null);
+          const upnl = parseAnyDec(pos.unrealizedPnl);
+          const parsedUpdated = pos.sourceUpdatedAt ? Date.parse(pos.sourceUpdatedAt) : (scope.fetchedAt ? Date.parse(scope.fetchedAt) : NaN);
+          out.push({
+            id: `asset:${exchange.id}:${account.id}:${scope.id}:${pos.id}`,
+            source: 'asset',
+            venue: exchange.name || exchange.id,
+            accountName: account.name || account.id,
+            symbol: pos.symbol || pos.instrumentId,
+            qty: roundNum(qty, 4) ?? qty,
+            entryPriceUsd: roundNum(entry, 6),
+            markPriceUsd: roundNum(mark, 6),
+            notionalUsd: roundNum(notional, 2),
+            unrealizedPnlUsd: roundNum(upnl, 2),
+            note: scope.status === 'stale' ? '资产持仓缓存偏旧' : scope.label,
+            updatedAt: Number.isFinite(parsedUpdated) ? parsedUpdated : null,
+          });
+        }
+      }
+    }
+  }
+  return out;
+}
+
+const SCENARIO_TARGETS = [
+  { id: '25m', label: '轻度稀释 · 2,500 万 YT', yt: 25_000_000, pool: CAP_YT_CAMPAIGN.baseCapPool },
+  { id: '35m', label: '中度稀释 · 3,500 万 YT', yt: 35_000_000, pool: CAP_YT_CAMPAIGN.baseCapPool },
+  { id: '50m', label: '重度稀释 · 5,000 万 YT', yt: 50_000_000, pool: CAP_YT_CAMPAIGN.baseCapPool },
+  { id: '60m', label: '扩容前临界 · 6,000 万 YT', yt: 60_000_000, pool: CAP_YT_CAMPAIGN.baseCapPool },
+  { id: '65m_25m', label: '触发扩容 · 6,500 万 YT (2,500 万 CAP)', yt: 65_000_000, pool: CAP_YT_CAMPAIGN.expandedCapPool },
+] as const;
+
+export interface BuildCapYtSnapshotInput {
+  now: number;
+  staleAfterMs: number;
+  assetEnabled: boolean;
+  assetImported: boolean;
+  positionsStatus: 'ok' | 'unconfigured' | 'unavailable';
+  positionsError: string | null;
+  campaign: CapYtCampaignInput;
+  onchainTotalSupply: number | null;
+  market: CapYtMarketInput;
+  wallets: readonly CapYtWalletInput[];
+  autoHedges: readonly CapYtHedgePositionView[];
+  manualHedges: readonly CapYtManualHedgeRecord[];
+  funding: readonly CapYtFundingVenueView[];
+  sources: CapYtSnapshotView['sources'];
+  storage: { degraded: boolean; error: string | null };
+}
+
+export function buildCapYtSnapshot(input: BuildCapYtSnapshotInput): CapYtSnapshotView {
+  const { now, staleAfterMs, campaign, market } = input;
+  const startAt = Number.isFinite(campaign.startMs) ? campaign.startMs : CAP_YT_CAMPAIGN.startMs;
+  const maturityAt = Number.isFinite(campaign.maturityMs) ? campaign.maturityMs : CAP_YT_CAMPAIGN.maturityMs;
+  const totalDays = Math.max(1, (maturityAt - startAt) / 86_400_000);
+  const daysElapsed = Math.max(0, Math.min(totalDays, (now - startAt) / 86_400_000));
+  const daysLeft = Math.max(0, (maturityAt - now) / 86_400_000);
+
+  const ytTotal = finiteNonNeg(campaign.ytTotal);
+  const onchainTotalSupply = finiteNonNeg(input.onchainTotalSupply);
+  const cumulativeCapAllocated = finiteNonNeg(campaign.cumulativeCapAllocated);
+  const apiPool = finiteNonNeg(campaign.capTotal);
+  const currentPoolCap = ytTotal !== null && ytTotal >= CAP_YT_CAMPAIGN.expansionYtThreshold
+    ? Math.max(apiPool ?? CAP_YT_CAMPAIGN.baseCapPool, CAP_YT_CAMPAIGN.expandedCapPool)
+    : (apiPool ?? CAP_YT_CAMPAIGN.baseCapPool);
+  const remainingCapPool = cumulativeCapAllocated !== null
+    ? Math.max(0, currentPoolCap - cumulativeCapAllocated)
+    : currentPoolCap * (daysLeft / totalDays);
+  const dailyEmissionCap = currentPoolCap / totalDays;
+  const progressToExpansionPct = ytTotal !== null ? (ytTotal / CAP_YT_CAMPAIGN.expansionYtThreshold) * 100 : null;
+  const ytEligibleRatioPct = ytTotal !== null && onchainTotalSupply !== null && onchainTotalSupply > 0
+    ? Math.min(100, (ytTotal / onchainTotalSupply) * 100)
+    : null;
+  const capPerMillionYtPerDay = ytTotal !== null && ytTotal > 0 ? dailyEmissionCap * (1_000_000 / ytTotal) : null;
+
+  const ytPriceUsd = finiteNonNeg(market.ytPriceUsd);
+  const capPriceUsd = finiteNonNeg(market.capPriceUsd);
+  const underlyingApy = finiteNum(market.underlyingApy);
+
+  let totalOnchainYt = 0;
+  let totalEligibleYt = 0;
+  let totalEffectiveYt = 0;
+  let totalAccruedCap = 0;
+  let costSum = 0;
+  let hasAnyCost = false;
+
+  const wallets: CapYtWalletView[] = input.wallets.map(w => {
+    const onchain = finiteNonNeg(w.onchainYt);
+    const eligible = finiteNonNeg(w.eligibleYt);
+    const accrued = finiteNonNeg(w.accruedCap);
+    const pendingEligibility = onchain !== null && onchain > 1 && (eligible === null || onchain - eligible > 1);
+    const effectiveYt = eligible !== null && eligible > 0 ? eligible : (onchain ?? 0);
+    const costUsd = finiteNonNeg(w.costUsd);
+    if (onchain !== null) totalOnchainYt += onchain;
+    if (eligible !== null) totalEligibleYt += eligible;
+    totalEffectiveYt += effectiveYt;
+    if (accrued !== null) totalAccruedCap += accrued;
+    if (costUsd !== null) {
+      costSum += costUsd;
+      hasAnyCost = true;
+    }
+
+    const currentValueUsd = ytPriceUsd !== null ? effectiveYt * ytPriceUsd : null;
+    const expectedYieldUsd = computeYtExpectedCashYieldUsd(effectiveYt, underlyingApy, daysLeft);
+    const expectedRemainingCap = ytTotal !== null && ytTotal > 0 && effectiveYt > 0
+      ? remainingCapPool * (effectiveYt / ytTotal)
+      : (effectiveYt === 0 ? 0 : null);
+    const expectedTotalCap = expectedRemainingCap !== null ? (accrued ?? 0) + expectedRemainingCap : accrued;
+
+    return {
+      walletId: w.walletId,
+      name: w.name,
+      label: w.label,
+      unreadable: w.unreadable,
+      onchainYt: roundNum(onchain, 4),
+      eligibleYt: roundNum(eligible, 4),
+      effectiveYt: roundNum(effectiveYt, 4) ?? 0,
+      pendingEligibility,
+      accruedCap: roundNum(accrued, 4),
+      allocatedSharePct: w.allocatedShare !== null && Number.isFinite(w.allocatedShare)
+        ? roundNum(w.allocatedShare * 100, 4)
+        : (ytTotal !== null && ytTotal > 0 && effectiveYt > 0 ? roundNum((effectiveYt / ytTotal) * 100, 4) : null),
+      asOf: w.asOf,
+      costUsd: roundNum(costUsd, 2),
+      currentValueUsd: roundNum(currentValueUsd, 2),
+      expectedYieldUsd: roundNum(expectedYieldUsd, 2),
+      expectedRemainingCap: roundNum(expectedRemainingCap, 2),
+      expectedTotalCap: roundNum(expectedTotalCap, 2),
+      error: w.error,
+    };
+  });
+
+  const currentValueUsd = ytPriceUsd !== null ? totalEffectiveYt * ytPriceUsd : null;
+  const totalCostUsd = hasAnyCost ? costSum : null;
+  const basisMode: 'cost' | 'mark' | 'none' = totalCostUsd !== null
+    ? 'cost'
+    : (currentValueUsd !== null && totalEffectiveYt > 0 ? 'mark' : 'none');
+  const basisUsd = basisMode === 'cost' ? totalCostUsd : (basisMode === 'mark' ? currentValueUsd : null);
+  const expectedYieldUsd = computeYtExpectedCashYieldUsd(totalEffectiveYt, underlyingApy, daysLeft);
+  const netBurnUsd = basisUsd !== null && expectedYieldUsd !== null ? basisUsd - expectedYieldUsd : null;
+
+  const expectedRemainingCap = ytTotal !== null && ytTotal > 0
+    ? remainingCapPool * (totalEffectiveYt / ytTotal)
+    : (totalEffectiveYt === 0 ? 0 : null);
+  const expectedTotalCap = expectedRemainingCap !== null ? totalAccruedCap + expectedRemainingCap : null;
+  const expectedCapValueUsd = expectedTotalCap !== null && capPriceUsd !== null ? expectedTotalCap * capPriceUsd : null;
+  const netPnlUsd = expectedCapValueUsd !== null && expectedYieldUsd !== null && basisUsd !== null
+    ? expectedCapValueUsd + expectedYieldUsd - basisUsd
+    : null;
+  const roiPct = netPnlUsd !== null && basisUsd !== null && basisUsd > 0 ? (netPnlUsd / basisUsd) * 100 : null;
+  const breakevenCapPriceUsd = netBurnUsd !== null && expectedTotalCap !== null && expectedTotalCap > 0
+    ? Math.max(0, netBurnUsd) / expectedTotalCap
+    : null;
+  const dailyAccrualCapNow = ytTotal !== null && ytTotal > 0 ? dailyEmissionCap * (totalEffectiveYt / ytTotal) : null;
+  const dailyAccrualUsdNow = dailyAccrualCapNow !== null && capPriceUsd !== null ? dailyAccrualCapNow * capPriceUsd : null;
+
+  // 合并自动与手动 CAP 永续空单对冲
+  const manualViews: CapYtHedgePositionView[] = input.manualHedges.map(h => {
+    const mark = capPriceUsd;
+    const notional = mark !== null ? h.qty * mark : (h.entryPriceUsd !== null ? h.qty * h.entryPriceUsd : null);
+    const upnl = h.entryPriceUsd !== null && mark !== null ? (h.entryPriceUsd - mark) * h.qty : null;
+    return {
+      id: h.id,
+      source: 'manual',
+      venue: h.venue,
+      accountName: '手动记录',
+      symbol: 'CAP-PERP',
+      qty: roundNum(h.qty, 4) ?? h.qty,
+      entryPriceUsd: roundNum(h.entryPriceUsd, 6),
+      markPriceUsd: roundNum(mark, 6),
+      notionalUsd: roundNum(notional, 2),
+      unrealizedPnlUsd: roundNum(upnl, 2),
+      note: h.note,
+      updatedAt: h.updatedAt,
+    };
+  });
+  const allHedges = [...input.autoHedges, ...manualViews];
+  const autoShortCap = input.autoHedges.reduce((acc, item) => acc + item.qty, 0);
+  const manualShortCap = manualViews.reduce((acc, item) => acc + item.qty, 0);
+  const totalHedgedCap = autoShortCap + manualShortCap;
+
+  let weightedPriceNum = 0;
+  let weightedPriceDen = 0;
+  let hedgedNotionalSum = 0;
+  let hasNotional = false;
+  let upnlSum = 0;
+  let hasUpnl = false;
+  for (const h of allHedges) {
+    if (h.entryPriceUsd !== null && h.entryPriceUsd > 0) {
+      weightedPriceNum += h.qty * h.entryPriceUsd;
+      weightedPriceDen += h.qty;
+    }
+    if (h.notionalUsd !== null) {
+      hedgedNotionalSum += h.notionalUsd;
+      hasNotional = true;
+    }
+    if (h.unrealizedPnlUsd !== null) {
+      upnlSum += h.unrealizedPnlUsd;
+      hasUpnl = true;
+    }
+  }
+  const weightedEntryPriceUsd = weightedPriceDen > 0 ? weightedPriceNum / weightedPriceDen : null;
+  const lockedCapValueUsd = totalHedgedCap > 0
+    ? (weightedEntryPriceUsd !== null ? totalHedgedCap * weightedEntryPriceUsd : (capPriceUsd !== null ? totalHedgedCap * capPriceUsd : null))
+    : 0;
+  const coverageAccruedPct = totalAccruedCap > 0 ? (totalHedgedCap / totalAccruedCap) * 100 : null;
+  const coverageExpectedPct = expectedTotalCap !== null && expectedTotalCap > 0 ? (totalHedgedCap / expectedTotalCap) * 100 : null;
+  const netUnhedgedCap = expectedTotalCap !== null ? expectedTotalCap - totalHedgedCap : null;
+
+  // 多档稀释情景矩阵
+  const scenarioSpecs: Array<{ id: string; label: string; yt: number; pool: number }> = [];
+  if (ytTotal !== null && ytTotal > 0) {
+    scenarioSpecs.push({
+      id: 'current',
+      label: `当前规模 · ${(ytTotal / 1_000_000).toFixed(2)}M YT`,
+      yt: ytTotal,
+      pool: currentPoolCap,
+    });
+  }
+  for (const preset of SCENARIO_TARGETS) {
+    if (ytTotal !== null && Math.abs(preset.yt - ytTotal) < 500_000) continue;
+    scenarioSpecs.push({ id: preset.id, label: preset.label, yt: preset.yt, pool: preset.pool });
+  }
+
+  const scenarios: CapYtScenarioRow[] = scenarioSpecs.map(spec => {
+    const remPool = cumulativeCapAllocated !== null
+      ? Math.max(0, spec.pool - cumulativeCapAllocated)
+      : spec.pool * (daysLeft / totalDays);
+    const share = spec.yt > 0 ? totalEffectiveYt / spec.yt : 0;
+    const remCap = totalEffectiveYt > 0 ? remPool * share : 0;
+    const totCap = totalAccruedCap + remCap;
+    const capValUsd = capPriceUsd !== null ? totCap * capPriceUsd : null;
+    const totReturnUsd = capValUsd !== null && expectedYieldUsd !== null ? capValUsd + expectedYieldUsd : null;
+    const sNetPnl = totReturnUsd !== null && basisUsd !== null ? totReturnUsd - basisUsd : null;
+    const sRoi = sNetPnl !== null && basisUsd !== null && basisUsd > 0 ? (sNetPnl / basisUsd) * 100 : null;
+    const sBreakeven = netBurnUsd !== null && totCap > 0 ? Math.max(0, netBurnUsd) / totCap : null;
+    let hedgedNetPnlUsd: number | null = null;
+    if (basisUsd !== null && expectedYieldUsd !== null && capPriceUsd !== null) {
+      const effectiveShortEntry = weightedEntryPriceUsd ?? capPriceUsd;
+      const lockedVal = totalHedgedCap * effectiveShortEntry;
+      const unhedgedVal = (totCap - totalHedgedCap) * capPriceUsd;
+      hedgedNetPnlUsd = lockedVal + unhedgedVal + expectedYieldUsd - basisUsd;
+    }
+    return {
+      id: spec.id,
+      label: spec.label,
+      targetYtTotal: spec.yt,
+      poolCap: spec.pool,
+      remainingPoolCap: roundNum(remPool, 2) ?? 0,
+      mySharePct: roundNum(share * 100, 4),
+      expectedRemainingCap: roundNum(remCap, 2),
+      expectedTotalCap: roundNum(totCap, 2),
+      expectedCapValueUsd: roundNum(capValUsd, 2),
+      expectedTotalReturnUsd: roundNum(totReturnUsd, 2),
+      netPnlUsd: roundNum(sNetPnl, 2),
+      roiPct: roundNum(sRoi, 2),
+      breakevenCapPriceUsd: roundNum(sBreakeven, 5),
+      hedgedNetPnlUsd: roundNum(hedgedNetPnlUsd, 2),
+    };
+  });
+
+  const capAt = input.sources.cap.at;
+  const stale = !input.sources.cap.ok || capAt === null || now - capAt > staleAfterMs;
+
+  return {
+    generatedAt: now,
+    stale,
+    staleAfterMs,
+    assetStatus: {
+      enabled: input.assetEnabled,
+      imported: input.assetImported,
+      evmWalletCount: wallets.length,
+      positionsStatus: input.positionsStatus,
+      positionsError: input.positionsError,
+    },
+    campaign: {
+      asOf: campaign.asOf,
+      startAt,
+      maturityAt,
+      daysElapsed: roundNum(daysElapsed, 2) ?? 0,
+      daysLeft: roundNum(daysLeft, 2) ?? 0,
+      totalDays: roundNum(totalDays, 3) ?? 0,
+      basePoolCap: CAP_YT_CAMPAIGN.baseCapPool,
+      expandedPoolCap: CAP_YT_CAMPAIGN.expandedCapPool,
+      expansionThresholdYt: CAP_YT_CAMPAIGN.expansionYtThreshold,
+      currentPoolCap,
+      ytTotal: roundNum(ytTotal, 2),
+      onchainTotalSupply: roundNum(onchainTotalSupply, 2),
+      ytEligibleRatioPct: roundNum(ytEligibleRatioPct, 2),
+      holders: campaign.holders,
+      cumulativeCapAllocated: roundNum(cumulativeCapAllocated, 2),
+      remainingCapPool: roundNum(remainingCapPool, 2),
+      dailyEmissionCap: roundNum(dailyEmissionCap, 2) ?? 0,
+      progressToExpansionPct: roundNum(progressToExpansionPct, 2),
+      capPerMillionYtPerDay: roundNum(capPerMillionYtPerDay, 2),
+    },
+    market: {
+      ytPriceUsd: roundNum(ytPriceUsd, 5),
+      ptPriceUsd: roundNum(finiteNonNeg(market.ptPriceUsd), 5),
+      syPriceUsd: roundNum(finiteNonNeg(market.syPriceUsd), 5),
+      impliedApyPct: market.impliedApy !== null && Number.isFinite(market.impliedApy) ? roundNum(market.impliedApy * 100, 2) : null,
+      underlyingApyPct: underlyingApy !== null ? roundNum(underlyingApy * 100, 2) : null,
+      liquidityUsd: roundNum(finiteNonNeg(market.liquidityUsd), 2),
+      volume24hUsd: roundNum(finiteNonNeg(market.volume24hUsd), 2),
+      totalTvlUsd: roundNum(finiteNonNeg(market.totalTvlUsd), 2),
+      capPriceUsd: roundNum(capPriceUsd, 5),
+      capPriceSource: market.capPriceSource,
+    },
+    position: {
+      totalOnchainYt: roundNum(totalOnchainYt, 4) ?? 0,
+      totalEligibleYt: roundNum(totalEligibleYt, 4) ?? 0,
+      totalEffectiveYt: roundNum(totalEffectiveYt, 4) ?? 0,
+      totalCostUsd: roundNum(totalCostUsd, 2),
+      basisUsd: roundNum(basisUsd, 2),
+      basisMode,
+      currentValueUsd: roundNum(currentValueUsd, 2),
+      expectedYieldUsd: roundNum(expectedYieldUsd, 2),
+      netBurnUsd: roundNum(netBurnUsd, 2),
+      accruedCap: roundNum(totalAccruedCap, 2) ?? 0,
+      expectedRemainingCap: roundNum(expectedRemainingCap, 2),
+      expectedTotalCap: roundNum(expectedTotalCap, 2),
+      expectedCapValueUsd: roundNum(expectedCapValueUsd, 2),
+      netPnlUsd: roundNum(netPnlUsd, 2),
+      roiPct: roundNum(roiPct, 2),
+      breakevenCapPriceUsd: roundNum(breakevenCapPriceUsd, 5),
+      dailyAccrualCapNow: roundNum(dailyAccrualCapNow, 2),
+      dailyAccrualUsdNow: roundNum(dailyAccrualUsdNow, 2),
+    },
+    hedge: {
+      autoShortCap: roundNum(autoShortCap, 4) ?? 0,
+      manualShortCap: roundNum(manualShortCap, 4) ?? 0,
+      totalHedgedCap: roundNum(totalHedgedCap, 4) ?? 0,
+      weightedEntryPriceUsd: roundNum(weightedEntryPriceUsd, 6),
+      hedgedNotionalUsd: hasNotional ? roundNum(hedgedNotionalSum, 2) : null,
+      hedgedUnrealizedPnlUsd: hasUpnl ? roundNum(upnlSum, 2) : null,
+      coverageAccruedPct: roundNum(coverageAccruedPct, 2),
+      coverageExpectedPct: roundNum(coverageExpectedPct, 2),
+      netUnhedgedCap: roundNum(netUnhedgedCap, 2),
+      lockedCapValueUsd: roundNum(lockedCapValueUsd, 2),
+      positions: allHedges,
+    },
+    wallets,
+    scenarios,
+    funding: [...input.funding],
+    sources: input.sources,
+    storage: input.storage,
+    contracts: CAP_YT_CONTRACTS,
+  };
+}

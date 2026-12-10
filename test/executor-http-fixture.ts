@@ -50,6 +50,7 @@ export function createExecutorServer({ executor, views, moduleHttp, shell, ...op
       modules: {
         ...(executor.nativeConfigured() ? { nativeSpread: true } : {}),
         ...(additional?.enabled('varScreener') ? { varScreener: true } : {}),
+        ...(additional?.enabled('capYt') ? { capYt: true } : {}),
         oil: !!views?.oil, options: !!views?.options, asset: !!views?.asset,
         news: additional?.enabled('news') ?? false,
         varlighter: !!views?.varlighter, mev: !!views?.mev, fundingbook: !!views?.fundingbook,

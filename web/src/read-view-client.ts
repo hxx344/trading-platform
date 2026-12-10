@@ -46,14 +46,18 @@ export function invalidateMutationReads(path: string, finished: boolean): void {
     return;
   }
   const monitor = /^\/api\/monitor\/(oil|goldoil|hynix|anthropic|perpetual)\//.exec(path);
-  const prefix = path.startsWith('/api/asset/') ? '/api/asset/' : monitor?.[0] ?? '/api/';
-  const changesScope = /^\/api\/(?:asset\/(?:connections|aster-accounts|evm-wallets|import)(?:\/|$)|import$)/.test(path) ||
+  const prefix = path.startsWith('/api/asset/') ? '/api/asset/' : path.startsWith('/api/cap-yt/') ? '/api/cap-yt' : monitor?.[0] ?? '/api/';
+  const changesScope = /^\/api\/(?:asset\/(?:connections|aster-accounts|evm-wallets|import)(?:\/|$)|cap-yt\/(?:cost-basis|hedges\/)|import$)/.test(path) ||
     Boolean(monitor && /\/control$/.test(path));
-  if (changesScope) views.deletePrefix(prefix);
+  if (changesScope) {
+    views.deletePrefix(prefix);
+    if (path.startsWith('/api/asset/')) views.deletePrefix('/api/cap-yt');
+  }
   // The ledger can show its saved values while a valuation sync is still contacting exchanges.
   if (!changesScope && !finished) return;
   for (const [key, group] of pending) {
-    if (!key.startsWith(prefix)) continue;
+    const relatedCapYt = changesScope && path.startsWith('/api/asset/') && key.startsWith('/api/cap-yt');
+    if (!key.startsWith(prefix) && !relatedCapYt) continue;
     if (changesScope) pending.delete(key);
     else group.revision++;
   }

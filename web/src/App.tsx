@@ -1,4 +1,4 @@
-import { Activity, ArrowLeftRight, BellRing, Cpu, ChevronRight, Crosshair, FileText, Landmark, Layers, Link2, Menu, Newspaper, PanelLeftClose, PanelLeftOpen, Percent, RefreshCw, Scale, ScrollText, Server, Settings2, Sigma, SlidersHorizontal, Wallet, Waves, Zap, type LucideIcon } from 'lucide-react';
+import { Activity, ArrowLeftRight, BellRing, Coins, Cpu, ChevronRight, Crosshair, FileText, Landmark, Layers, Link2, Menu, Newspaper, PanelLeftClose, PanelLeftOpen, Percent, RefreshCw, Scale, ScrollText, Server, Settings2, Sigma, SlidersHorizontal, Wallet, Waves, Zap, type LucideIcon } from 'lucide-react';
 import { lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { shellMarkets, type MarketScope, type MonitorScopes, type ShellView } from '../../src/shell-view.ts';
 import { AppDialogHost } from './AppDialog.tsx';
@@ -44,6 +44,7 @@ const FundingBookPage = lazy(() => import('./fundingbook/FundingBookPage.tsx').t
 const NativeSpreadPage = lazy(() => import('./NativeSpreadPage.tsx'));
 const ChainArbPage = lazy(() => import('./ChainArbPage.tsx').then(m => ({ default: m.ChainArbPage })));
 const ApyxPage = lazy(() => import('./ApyxPage.tsx').then(m => ({ default: memo(m.ApyxPage) })));
+const CapYtPage = lazy(() => import('./CapYtPage.tsx').then(m => ({ default: memo(m.CapYtPage) })));
 const OptionsPage = lazy(() => import('./OptionsPage.tsx').then(m => ({ default: m.OptionsPage })));
 const LogsPage = lazy(() => import('./LogsPage.tsx').then(m => ({ default: memo(m.LogsPage) })));
 const FeishuAlertsPage = lazy(() => import('./FeishuAlertsPage.tsx').then(m => ({ default: memo(m.FeishuAlertsPage) })));
@@ -70,7 +71,7 @@ const RETAINED_MODULES = [
 ] as const;
 
 const ALWAYS: readonly NavEntry[] = ['daily-report', 'chain-arb', 'status', 'logs', 'feishu-alerts', 'settings'];
-const ICONS: Record<NavEntry, LucideIcon> = { 'native-spread': ArrowLeftRight, asset: Wallet, positions: Layers, 'daily-report': FileText, monitor: Activity, news: Newspaper, 'var-screener': SlidersHorizontal, oil: ArrowLeftRight, hynix: Cpu, goldoil: Scale, varlighter: Waves, 'aster-wick': Crosshair, fundingbook: Percent, options: Sigma, mev: Zap, 'chain-arb': Link2, apyx: Landmark, 'feishu-alerts': BellRing, status: Server, logs: ScrollText, settings: Settings2 };
+const ICONS: Record<NavEntry, LucideIcon> = { 'native-spread': ArrowLeftRight, asset: Wallet, positions: Layers, 'daily-report': FileText, monitor: Activity, news: Newspaper, 'var-screener': SlidersHorizontal, oil: ArrowLeftRight, hynix: Cpu, goldoil: Scale, varlighter: Waves, 'aster-wick': Crosshair, fundingbook: Percent, options: Sigma, mev: Zap, 'chain-arb': Link2, apyx: Landmark, 'cap-yt': Coins, 'feishu-alerts': BellRing, status: Server, logs: ScrollText, settings: Settings2 };
 /** Below this width the side navigation is a drawer (the workbench's 760px breakpoint, shell.css). */
 const DRAWER_QUERY = '(max-width: 760px)';
 
@@ -153,6 +154,7 @@ export function App() {
     if (state.modules.varScreener) available.add('var-screener');
     if (state.modules.asterWick) available.add('aster-wick');
     if (state.modules.apyx) available.add('apyx');
+    if (state.modules.capYt) available.add('cap-yt');
     if (state.modules.oil) { available.add('hynix'); available.add('goldoil'); }
     if (state.modules.asset) available.add('positions');
     if (state.modules.nativeSpread || state.modules.oil || state.modules.varScreener || state.monitor?.perpetual) available.add('native-spread');
@@ -188,7 +190,7 @@ export function App() {
   const changed = useCallback(() => { void refresh(); }, [refresh]);
   const stale = isStale(shell);
   const failed = status === 'error' || status === 'offline';
-  const aster = ['daily-report', 'status', 'logs', 'feishu-alerts', 'settings', 'news', 'var-screener', 'apyx'].includes(route.page);
+  const aster = ['daily-report', 'status', 'logs', 'feishu-alerts', 'settings', 'news', 'var-screener', 'apyx', 'cap-yt'].includes(route.page);
   const serviceTone = failed || state?.retired ? 'danger' : stale ? 'amber' : state ? 'mint' : '';
   const serviceLabel = status === 'offline' ? '网络离线' : status === 'error' ? '连接异常' : state?.retired ? '已失去写入权' : stale ? (status === 'paused' ? '已暂停' : '数据陈旧') : state ? '服务正常' : '连接中';
 
@@ -211,6 +213,7 @@ export function App() {
       case 'native-spread': return <NativeSpreadPage key={JSON.stringify(route.pair)} pair={route.pair} hasVarScreener={Boolean(state?.modules.varScreener)} onExpired={onExpired} />;
       case 'chain-arb': return <ChainArbPage shell={shell} onExpired={onExpired} />;
       case 'apyx': return <ApyxPage tab={route.tab} onExpired={onExpired} />;
+      case 'cap-yt': return <CapYtPage onExpired={onExpired} />;
       case 'hynix': return <HynixPage onExpired={onExpired} />;
       case 'goldoil': return <GoldOilPage onExpired={onExpired} />;
       case 'oil': return <OilPage onExpired={onExpired} />;

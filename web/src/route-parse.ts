@@ -5,7 +5,7 @@ import type { NativePair } from '../../src/native-contracts.ts';
 import type { AsterWickTab } from './aster-wick-form.ts';
 import type { ApyxTab } from './apyx-exec-form.ts';
 import { nativePair } from './native-spread-form.ts';
-export type Route = { page: 'native-spread'; pair: NativePair | null } | { page: 'status' } | { page: 'logs' } | { page: 'feishu-alerts' } | { page: 'settings' } | { page: 'daily-report' } | { page: 'oil' } | { page: 'hynix' } | { page: 'goldoil' } | { page: 'options'; tab: 'desk' | 'positions' | 'orders' | 'performance' | 'rfq' | 'iv' | 'ai' } | { page: 'monitor' } | { page: 'asset' } | { page: 'positions' } | { page: 'news' } | { page: 'var-screener' } | { page: 'varlighter'; tab: VarLighterTab } | { page: 'mev'; tab: MevTab } | { page: 'chain-arb' } | { page: 'apyx'; tab: ApyxTab } | { page: 'fundingbook'; tab: FundingBookTab } | { page: 'aster-wick'; tab: AsterWickTab };
+export type Route = { page: 'native-spread'; pair: NativePair | null } | { page: 'status' } | { page: 'logs' } | { page: 'feishu-alerts' } | { page: 'settings' } | { page: 'daily-report' } | { page: 'oil' } | { page: 'hynix' } | { page: 'goldoil' } | { page: 'options'; tab: 'desk' | 'positions' | 'orders' | 'performance' | 'rfq' | 'iv' | 'ai' } | { page: 'monitor' } | { page: 'asset' } | { page: 'positions' } | { page: 'news' } | { page: 'var-screener' } | { page: 'varlighter'; tab: VarLighterTab } | { page: 'mev'; tab: MevTab } | { page: 'chain-arb' } | { page: 'apyx'; tab: ApyxTab } | { page: 'cap-yt' } | { page: 'fundingbook'; tab: FundingBookTab } | { page: 'aster-wick'; tab: AsterWickTab };
 const ASTER_WICK_ROUTE_TABS: readonly AsterWickTab[] = ['universe', 'settings', 'history'];
 const APYX_ROUTE_TABS: readonly ApyxTab[] = ['trade', 'wallet', 'history', 'flash-loop'];
 export type FundingBookTab = 'overview' | 'plan' | 'paper' | 'settings';
@@ -52,6 +52,7 @@ export function parseRoute(hash: string): Route {
   if (hash.startsWith('#/aster-wick/')) { const tab = ASTER_WICK_ROUTE_TABS.find(item => hash === `#/aster-wick/${item}`); if (tab) return { page: 'aster-wick', tab }; }
   if (hash === '#/apyx') return { page: 'apyx', tab: 'monitor' };
   if (hash.startsWith('#/apyx/')) { const tab = APYX_ROUTE_TABS.find(item => hash === `#/apyx/${item}`); if (tab) return { page: 'apyx', tab }; }
+  if (hash === '#/cap-yt') return { page: 'cap-yt' };
   if (hash === '#/fundingbook') return { page: 'fundingbook', tab: 'overview' };
   if (hash.startsWith('#/fundingbook/')) { const tab = FUNDINGBOOK_TABS.find(item => hash === `#/fundingbook/${item}`); if (tab) return { page: 'fundingbook', tab }; }
   if (hash.startsWith('#/mev/')) { const tab = MEV_TABS.find(item => hash === `#/mev/${item}`); if (tab) return { page: 'mev', tab }; }

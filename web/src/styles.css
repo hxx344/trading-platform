@@ -1075,3 +1075,79 @@ table.data.module-switch-table td.module-switch-name>small{display:block;margin-
   .options-desk .chain-panel .chain-expiry-select{flex:1 1 200px}
   .options-desk .chain-panel .chain-toolbar .sep{display:none}
 }
+
+/* Cap Pendle YT-stcUSD 独立监控页（CapYtPage.tsx，docs/cap-yt.md） */
+.aster-desk .capyt-page{display:flex;flex-direction:column;gap:14px;min-width:0}
+.aster-desk .capyt-head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.aster-desk .capyt-head-main{min-width:0}
+.aster-desk .capyt-head-main h1{margin:0;font-size:1.25rem;line-height:1.3;color:var(--text-primary)}
+.aster-desk .capyt-sub{margin:4px 0 0;font-size:.82rem;color:var(--text-secondary)}
+.aster-desk .capyt-head-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.aster-desk .capyt-pills{display:flex;flex-wrap:wrap;gap:6px}
+.aster-desk .capyt-pill{display:inline-flex;align-items:center;gap:4px;padding:3px 9px;border-radius:999px;font-size:.75rem;border:1px solid var(--surface-5);background:var(--surface-2);color:var(--text-secondary);max-width:100%;overflow-wrap:anywhere}
+.aster-desk .capyt-pill.ok{border-color:var(--emerald-border);background:var(--emerald-soft);color:var(--emerald)}
+.aster-desk .capyt-pill.err{border-color:var(--error-border);background:var(--error-soft);color:var(--error)}
+.aster-desk .capyt-pill.muted{color:var(--text-muted)}
+.aster-desk .capyt-kpis{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px}
+.aster-desk .capyt-kpi{display:flex;flex-direction:column;gap:6px;padding:14px;min-width:0}
+.aster-desk .capyt-kpi-label{font-size:.76rem;color:var(--text-secondary)}
+.aster-desk .capyt-kpi-val{font-size:1.3rem;line-height:1.2;color:var(--text-primary);font-variant-numeric:tabular-nums}
+.aster-desk .capyt-kpi-sub{display:flex;flex-direction:column;gap:3px;font-size:.75rem;color:var(--text-secondary);line-height:1.4}
+.aster-desk .capyt-two-col{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;min-width:0}
+.aster-desk .capyt-panel{display:flex;flex-direction:column;gap:12px;padding:14px;min-width:0}
+.aster-desk .capyt-meta{font-size:.75rem;color:var(--text-muted)}
+.aster-desk .capyt-kv-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px 14px;margin:0}
+.aster-desk .capyt-kv-grid>div{display:flex;flex-direction:column;gap:2px;min-width:0}
+.aster-desk .capyt-kv-grid dt{font-size:.73rem;color:var(--text-muted)}
+.aster-desk .capyt-kv-grid dd{margin:0;font-size:.88rem;font-weight:550;color:var(--text-primary);overflow-wrap:anywhere}
+.aster-desk .capyt-progress-wrap{display:flex;flex-direction:column;gap:6px;padding-top:4px;border-top:1px solid var(--surface-4)}
+.aster-desk .capyt-progress-head{display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;font-size:.78rem;color:var(--text-secondary)}
+.aster-desk .capyt-progress{width:100%;height:8px;border-radius:999px;overflow:hidden;appearance:none;background:var(--surface-4);border:0}
+.aster-desk .capyt-progress::-webkit-progress-bar{background:var(--surface-4);border-radius:999px}
+.aster-desk .capyt-progress::-webkit-progress-value{background:var(--accent);border-radius:999px}
+.aster-desk .capyt-progress::-moz-progress-bar{background:var(--accent);border-radius:999px}
+.aster-desk .capyt-chart-head{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.aster-desk .capyt-seg{display:inline-flex;flex-wrap:wrap;gap:4px;padding:3px;border-radius:var(--radius-sm);background:var(--surface-2);border:1px solid var(--surface-4)}
+.aster-desk .capyt-seg-btn{padding:4px 10px;border:0;border-radius:var(--radius-sm);background:transparent;color:var(--text-secondary);font-size:.78rem;cursor:pointer}
+.aster-desk .capyt-seg-btn.active{background:var(--accent-subtle);color:var(--accent);font-weight:600}
+.aster-desk .capyt-chart-box{width:100%;min-height:230px;position:relative}
+.aster-desk .capyt-tip{display:flex;flex-direction:column;gap:4px;min-width:150px;font-size:.76rem}
+.aster-desk .capyt-tip-time{font-weight:600;color:var(--text-primary);border-bottom:1px solid var(--surface-4);padding-bottom:3px}
+.aster-desk .capyt-tip-row{display:flex;justify-content:space-between;gap:12px;color:var(--text-secondary)}
+.aster-desk .capyt-table-wrap{width:100%;overflow-x:auto;-webkit-overflow-scrolling:touch}
+.aster-desk .capyt-table-wrap table.data{width:100%;border-collapse:collapse}
+.aster-desk .capyt-row-highlight{background:var(--accent-subtle)}
+.aster-desk .capyt-pos{color:var(--emerald);font-style:normal;font-weight:600}
+.aster-desk .capyt-neg{color:var(--error);font-style:normal;font-weight:600}
+.aster-desk .capyt-inline-edit{display:inline-flex;align-items:center;gap:6px;min-width:155px}
+.aster-desk .capyt-inline-edit input{width:96px;height:28px;padding:2px 7px;border:1px solid var(--surface-5);border-radius:var(--radius-sm);background:var(--surface-1);color:var(--text-primary);font:12px var(--mono)}
+.aster-desk .capyt-badge{display:inline-flex;align-items:center;padding:2px 7px;border-radius:999px;font-size:.72rem;white-space:nowrap;border:1px solid var(--surface-5)}
+.aster-desk .capyt-badge.ok{color:var(--emerald);border-color:var(--emerald-border);background:var(--emerald-soft)}
+.aster-desk .capyt-badge.warn{color:var(--warning);border-color:var(--warning-border);background:var(--warning-soft)}
+.aster-desk .capyt-badge.err{color:var(--error);border-color:var(--error-border);background:var(--error-soft)}
+.aster-desk .capyt-tag{display:inline-block;margin-left:6px;padding:1px 6px;border-radius:4px;font-size:.7rem;border:1px solid var(--surface-5);color:var(--text-secondary)}
+.aster-desk .capyt-tag.info{color:var(--accent);border-color:var(--accent-border);background:var(--accent-subtle)}
+.aster-desk .capyt-hedge-ops{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.aster-desk .capyt-note-text{font-size:.78rem;color:var(--text-secondary)}
+.aster-desk .capyt-btn-group{display:inline-flex;gap:4px}
+.aster-desk .capyt-hedge-form{display:flex;flex-direction:column;gap:10px;padding-top:10px;border-top:1px solid var(--surface-4)}
+.aster-desk .capyt-form-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+.aster-desk .capyt-field{display:flex;flex-direction:column;gap:4px;min-width:0}
+.aster-desk .capyt-field span{font-size:.74rem;color:var(--text-secondary)}
+.aster-desk .capyt-field input{width:100%;min-width:0;height:32px;padding:4px 8px;border:1px solid var(--surface-5);border-radius:var(--radius-sm);background:var(--surface-1);color:var(--text-primary);font-size:.82rem}
+.aster-desk .capyt-form-actions{display:flex;align-items:center;gap:8px}
+.aster-desk .capyt-details{padding:12px 14px}
+.aster-desk .capyt-details summary{cursor:pointer;font-size:.84rem;font-weight:600;color:var(--text-secondary)}
+.aster-desk .capyt-contracts{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px 16px;margin:10px 0 0}
+.aster-desk .capyt-contracts dt{font-size:.73rem;color:var(--text-muted)}
+.aster-desk .capyt-contracts dd{margin:2px 0 0;font-size:.76rem;overflow-wrap:anywhere}
+@media (max-width:1040px){
+  .aster-desk .capyt-kpis{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .aster-desk .capyt-two-col{grid-template-columns:minmax(0,1fr)}
+}
+@media (max-width:640px){
+  .aster-desk .capyt-kpis,.aster-desk .capyt-form-grid,.aster-desk .capyt-contracts{grid-template-columns:minmax(0,1fr)}
+  .aster-desk .capyt-kv-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .aster-desk .capyt-head-actions{width:100%}
+  .aster-desk .capyt-field input,.aster-desk .capyt-inline-edit input{font-size:16px}
+}

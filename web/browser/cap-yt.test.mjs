@@ -1,0 +1,244 @@
+// Cap Pendle YT-stcUSD 监控页真实无头 Chrome 浏览器验收（1280×800 与 390×844，严格 CSP）。
+import assert from 'node:assert/strict';
+import { after, before, describe, test } from 'node:test';
+import { CAP_YT_CAMPAIGN } from '../../src/cap-yt/contracts.ts';
+import { createCapYtFeed } from '../../src/cap-yt/feed.ts';
+import { capYtHttp } from '../../src/cap-yt/http.ts';
+import { registerModuleHttp } from '../../src/module-routes.ts';
+import { launchBrowser, mobile, openPage, serve, viewport } from './fixture.mjs';
+
+const W1_ID = '11111111-1111-4111-8111-111111111111';
+const W2_ID = '22222222-2222-4222-8222-222222222222';
+const W1_ADDR = '0x1111111111111111111111111111111111111a2b';
+const W2_ADDR = '0x2222222222222222222222222222222222223c4d';
+
+let browser;
+before(async () => {
+  browser = await launchBrowser();
+});
+after(async () => { await browser?.close().catch(() => {}); });
+
+async function startCapYtPage(t, size, { empty = false } = {}) {
+  let clock = Date.UTC(2026, 10, 21, 8, 0, 0);
+  const site = await serve(t, async h => {
+    const feed = createCapYtFeed({
+      dir: h.dir,
+      now: () => clock,
+      clients: {
+        async fetchOnchainYt(addresses) {
+          const balances = new Map();
+          for (const a of addresses) {
+            balances.set(a, a === W1_ADDR ? 1_000_000 : a === W2_ADDR ? 150_000 : 0);
+          }
+          return { endpointLabel: 'mock-rpc', totalSupply: 18_420_000, balances };
+        },
+        async fetchCapCampaign() {
+          return {
+            asOf: new Date(clock - 600_000).toISOString(),
+            startMs: CAP_YT_CAMPAIGN.startMs,
+            maturityMs: CAP_YT_CAMPAIGN.maturityMs,
+            capTotal: 15_000_000,
+            ytTotal: 15_970_000,
+            holders: 482,
+            cumulativeCapAllocated: 1_965_000,
+          };
+        },
+        async fetchCapAccount(addr) {
+          if (addr === W1_ADDR) {
+            return {
+              asOf: new Date(clock - 600_000).toISOString(),
+              ytBalance: 1_000_000,
+              ytTotal: 15_970_000,
+              allocatedShare: 1_000_000 / 15_970_000,
+              cumulativeCapAllocated: 148_250,
+            };
+          }
+          return {
+            asOf: new Date(clock - 600_000).toISOString(),
+            ytBalance: 0,
+            ytTotal: 15_970_000,
+            allocatedShare: 0,
+            cumulativeCapAllocated: 0,
+          };
+        },
+        async fetchCapTimeseries(range) {
+          const count = range === '7d' ? 14 : 20;
+          return Array.from({ length: count }, (_, i) => ({
+            at: clock - (count - 1 - i) * 86_400_000,
+            ytTotal: 10_000_000 + i * 320_000,
+            holders: 240 + i * 12,
+            cumulativeCapAllocated: 400_000 + i * 80_000,
+            ytPriceUsd: null,
+            capPriceUsd: null,
+            myEffectiveYt: null,
+            myAccruedCap: null,
+          }));
+        },
+        async fetchPendleMarket() {
+          return {
+            ytPriceUsd: 0.0445,
+            ptPriceUsd: 0.9555,
+            syPriceUsd: 1.001,
+            impliedApy: 0.1252,
+            underlyingApy: 0.0725,
+            liquidityUsd: 4_820_000,
+            volume24hUsd: 695_000,
+            totalTvlUsd: 18_200_000,
+          };
+        },
+        async fetchCapPriceAndFunding() {
+          return {
+            capPriceUsd: 0.0392,
+            capPriceSource: 'Gate',
+            funding: [
+              { venue: 'Gate', symbol: 'CAP_USDT', markPriceUsd: 0.0392, fundingRatePeriod: -0.000065, intervalHours: 4, fundingAnnualizedPct: -14.235, openInterestUsd: 1_940_000, source: 'public', updatedAt: clock },
+              { venue: 'Lighter', symbol: 'CAP-PERP', markPriceUsd: 0.03915, fundingRatePeriod: -0.000022, intervalHours: 8, fundingAnnualizedPct: -2.409, openInterestUsd: 880_000, source: 'public', updatedAt: clock },
+            ],
+            errors: [],
+          };
+        },
+      },
+      readEvmWallets: async () => empty
+        ? { imported: true, wallets: [] }
+        : {
+            imported: true,
+            wallets: [
+              { id: W1_ID, name: '主力钱包', label: '1a2b', address: W1_ADDR, unreadable: false },
+              { id: W2_ID, name: '新增仓位', label: '3c4d', address: W2_ADDR, unreadable: false },
+            ],
+          },
+      readAssetPositions: async () => ({
+        schemaVersion: 1,
+        generatedAt: new Date(clock).toISOString(),
+        exchanges: empty ? [] : [{
+          id: 'gate',
+          name: 'Gate',
+          accounts: [{
+            id: 'gate-1',
+            name: 'Gate 主户',
+            configured: true,
+            revision: '1',
+            scopes: [{
+              id: 'futures',
+              label: '合约',
+              status: 'live',
+              refreshing: false,
+              fetchedAt: new Date(clock).toISOString(),
+              error: null,
+              positions: [{
+                id: 'pos-cap-1',
+                symbol: 'CAP_USDT',
+                instrumentId: 'CAP_USDT',
+                side: 'short',
+                quantity: '380000',
+                quantityUnit: 'CAP',
+                contractSize: '1',
+                entryPrice: '0.0428',
+                markPrice: '0.0392',
+                notional: '14896',
+                unrealizedPnl: '1368',
+                leverage: '2',
+                liquidationPrice: null,
+                priceCurrency: 'USDT',
+                notionalCurrency: 'USDT',
+                pnlCurrency: 'USDT',
+                marginMode: 'cross',
+                sourceUpdatedAt: new Date(clock).toISOString(),
+              }],
+            }],
+          }],
+        }],
+      }),
+    });
+    await feed.refreshNow();
+    t.after(() => feed.close());
+    return {
+      moduleHttp: registerModuleHttp([capYtHttp({
+        view: opts => feed.view(opts),
+        history: (range, sig) => feed.history(range, sig),
+        refresh: sig => feed.refreshNow(sig),
+        saveCostBasis: (walletId, costUsd) => feed.saveCostBasis(walletId, costUsd),
+        saveManualHedge: input => feed.saveManualHedge(input),
+        deleteManualHedge: id => feed.deleteManualHedge(id),
+      })]),
+    };
+  });
+
+  const page = await openPage(t, browser, site, size);
+  const consoleErrors = [];
+  const failedUrls = [];
+  page.on('console', msg => { if (msg.type() === 'error') consoleErrors.push(msg.text()); });
+  page.on('response', res => { if (res.status() >= 400) failedUrls.push(`${res.status()} ${new URL(res.url()).pathname}`); });
+  await page.goto(site.origin + '/#/cap-yt');
+  await page.getByRole('heading', { name: 'Cap Pendle YT-stcUSD' }).waitFor();
+  return { page, consoleErrors, failedUrls, advanceClock: ms => { clock += ms; } };
+}
+
+describe('cap-yt browser', { concurrency: 2 }, () => {
+  test('桌面 1280×800：核心面板、图表切换、成本编辑、手动对冲增删改与零地址泄露', async t => {
+    const { page, consoleErrors, failedUrls } = await startCapYtPage(t, viewport);
+
+    // 校验核心文本与零 42 位用户地址泄露（合约折叠区未展开）
+    const bodyText = await page.evaluate(() => document.body.innerText);
+    assert.ok(bodyText.includes('我的 YT-stcUSD 仓位'));
+    assert.ok(bodyText.includes('已累计 $CAP 奖励'));
+    assert.ok(bodyText.includes('主力钱包 (…1a2b)'));
+    assert.ok(bodyText.includes('链上待下小时计入'));
+    assert.equal(bodyText.includes(W1_ADDR), false, '页面文本绝不含用户完整 EVM 地址');
+    assert.equal(bodyText.includes(W2_ADDR), false, '页面文本绝不含用户完整 EVM 地址');
+
+    // 无水平溢出、无非 tooltip 内联 style
+    const layout = await page.evaluate(() => {
+      const overflow = document.documentElement.scrollWidth - document.documentElement.clientWidth;
+      const inlineStyles = [...document.querySelectorAll('.capyt-page [style]')].filter(el => !el.closest('.svg-plot')).length;
+      return { overflow, inlineStyles };
+    });
+    assert.ok(layout.overflow <= 1, `桌面端水平溢出 ${layout.overflow}px`);
+    assert.equal(layout.inlineStyles, 0, '不允许在业务组件写内联 style');
+
+    // 立即刷新 -> 触发 10 秒冷却提示
+    await page.getByRole('button', { name: '立即刷新' }).click();
+    await page.getByText(/冷却中/).waitFor();
+
+    // 图表页签与周期切换
+    await page.getByRole('tab', { name: '全网累计已发 $CAP' }).click();
+    await page.getByRole('button', { name: '30天' }).click();
+    await page.locator('.capyt-chart-box svg').waitFor();
+
+    // 钱包成本编辑并持久化
+    const costInput = page.locator('.capyt-inline-edit input').first();
+    await costInput.fill('42500');
+    await page.locator('.capyt-inline-edit button', { hasText: '保存' }).first().click();
+    await page.getByText('已录入投入 $42,500.00').waitFor();
+
+    // 手动 CAP 对冲新增 -> 编辑 -> 删除
+    const hedgeForm = page.locator('.capyt-hedge-form');
+    await hedgeForm.getByLabel('交易所').fill('Variational');
+    await hedgeForm.getByLabel('做空 CAP 数量').fill('120000');
+    await hedgeForm.getByLabel('开仓均价 USD（选填）').fill('0.0415');
+    await hedgeForm.getByLabel('备注（选填）').fill('浏览器验收补仓');
+    await hedgeForm.getByRole('button', { name: '登记手动对冲' }).click();
+    await page.getByText('Variational').first().waitFor();
+    await page.getByText('浏览器验收补仓').waitFor();
+
+    await page.getByRole('button', { name: '编辑' }).first().click();
+    await hedgeForm.getByLabel('备注（选填）').fill('浏览器验收已更新');
+    await hedgeForm.getByRole('button', { name: '更新手动对冲' }).click();
+    await page.getByText('浏览器验收已更新').waitFor();
+
+    await page.getByRole('button', { name: '删除' }).first().click();
+    await page.waitForFunction(() => !document.body.innerText.includes('浏览器验收已更新'));
+
+    assert.deepEqual(failedUrls.filter(u => !/^404 \/api\/(update|host|read-token)$/.test(u)), [], `非外壳可选接口零 4xx/5xx（failedUrls=${JSON.stringify(failedUrls)}）`);
+    assert.deepEqual(consoleErrors.filter(m => !m.includes('status of 404')), [], `零非预期控制台错误（consoleErrors=${JSON.stringify(consoleErrors)}）`);
+  });
+
+  test('移动端 390×844 与空地址引导态：无水平溢出且正常引导至资产页', async t => {
+    const { page, consoleErrors, failedUrls } = await startCapYtPage(t, mobile, { empty: true });
+    await page.getByText('资产模块尚未添加 EVM 钱包地址').waitFor();
+    const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
+    assert.ok(overflow <= 1, `移动端水平溢出 ${overflow}px`);
+    assert.deepEqual(failedUrls.filter(u => !/^404 \/api\/(update|host|read-token)$/.test(u)), [], `非外壳可选接口零 4xx/5xx（failedUrls=${JSON.stringify(failedUrls)}）`);
+    assert.deepEqual(consoleErrors.filter(m => !m.includes('status of 404')), [], `零非预期控制台错误（consoleErrors=${JSON.stringify(consoleErrors)}）`);
+  });
+});

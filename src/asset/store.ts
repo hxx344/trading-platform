@@ -20,6 +20,7 @@ import { EXAMPLE_SOURCE } from './source-ledger.ts';
 import { knownAssetValue } from './asset-values.ts';
 import { chinaDay } from './withdrawals.ts';
 import { CASH_FLOW_KEY, parseCashFlow, readCashFlowAudit, type CashFlowRecord } from './cash-flows.ts';
+import { EVM_WALLETS_KEY, evmWalletConnection, readEvmWallets } from './evm-wallets.ts';
 import { acquireSyncLock, AssetConflict, LOCK_BUSY, NOT_IMPORTED, type SyncLease } from './sync-lock.ts';
 import {
   parseAsterAccount, parseAsterAccountDelete, parseConnection, parseDisconnect, parseEdit, parseEvmKey, parseEvmKeyDelete,
@@ -91,6 +92,17 @@ export function parseImportInfo(value: string): ImportInfo {
 }
 
 
+export interface AssetEvmWalletRef {
+  id: string;
+  name: string;
+  label: string;
+  address: string | null;
+  unreadable: boolean;
+}
+export interface AssetEvmWalletsResult {
+  imported: boolean;
+  wallets: AssetEvmWalletRef[];
+}
 export interface AssetStore extends OkxDirectorySource, GateDepositSource, BinanceDepositSource, BitgetDepositSource {
   state(): Promise<AssetState>;
   ledger(): Promise<AssetLedgerView>;
@@ -138,6 +150,8 @@ export interface AssetStore extends OkxDirectorySource, GateDepositSource, Binan
    */
   positions(options?: PositionsReadOptions): Promise<HubPositions>;
   fills(market: FillMarket): Promise<HubFills>;
+  /** 仅限服务端内部使用：在快照事务中解出已配置 EVM 钱包地址，绝不直接序列化到对外视图。 */
+  evmWalletAddresses(): Promise<AssetEvmWalletsResult>;
   /** Shared Variational session endpoints reused by the asset connections panel. */
   variationalSession?: {
     view(): unknown;
@@ -492,6 +506,41 @@ export function createAssetStore(file: string, { now = Date.now, fetch: fetcher 
     },
     async positions(options?: PositionsReadOptions) { return positionsService.read(await source(), vault.unseal, options); },
     async fills(market) { return fillsService.read(await source(), vault.unseal, market); },
+    async evmWalletAddresses(): Promise<AssetEvmWalletsResult> {
+      const result = await snapshot(async database => {
+        let rawSetting: string | undefined;
+        try {
+          rawSetting = database.prepare('SELECT value FROM settings WHERE key = ?').bind(EVM_WALLETS_KEY).get<{ value: string }>()?.value;
+        } catch (error) {
+          if (error instanceof Error && /no such table/.test(error.message)) return [];
+          throw error;
+        }
+        const state = readEvmWallets(rawSetting);
+        const wallets: AssetEvmWalletRef[] = [];
+        for (const wallet of state.wallets) {
+          const connKey = evmWalletConnection(wallet.id);
+          const row = connectionRow(database, connKey);
+          if (!row) {
+            wallets.push({ id: wallet.id, name: wallet.name, label: wallet.label, address: null, unreadable: true });
+            continue;
+          }
+          try {
+            const opened = vault.unseal(row.encrypted, connKey) as { walletAddress?: unknown } | null;
+            const addr = typeof opened?.walletAddress === 'string' ? opened.walletAddress.trim() : '';
+            if (!/^0x[0-9a-fA-F]{40}$/.test(addr)) {
+              wallets.push({ id: wallet.id, name: wallet.name, label: wallet.label, address: null, unreadable: true });
+            } else {
+              wallets.push({ id: wallet.id, name: wallet.name, label: wallet.label, address: addr.toLowerCase(), unreadable: false });
+            }
+          } catch {
+            wallets.push({ id: wallet.id, name: wallet.name, label: wallet.label, address: null, unreadable: true });
+          }
+        }
+        return wallets;
+      });
+      if (result === null) return { imported: false, wallets: [] };
+      return { imported: true, wallets: result };
+    },
     ...(variationalSession ? {
       variationalSession: {
         view: () => variationalSession.view(),

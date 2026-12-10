@@ -36,7 +36,7 @@ test('成交有新增、删除、同时间修订，元数据更新后仅传差�
 test('展示资料的版本协商仅适用于列出的读取，执行盘口、在途单、预览与写入实时查询', () => {
   for (const path of ['/api/asset/positions', '/api/asset/fills', '/api/asset/cash-flows', '/api/oil/pnl', '/api/options/performance', '/api/options/iv',
     '/api/monitor/hynix/quote', '/api/monitor/oil/exchanges/bybit/funding-history',
-    '/api/logs/problems', '/api/news', '/api/news/moves', '/api/apyx', '/api/apyx/history',
+    '/api/logs/problems', '/api/news', '/api/news/moves', '/api/apyx', '/api/apyx/history', '/api/cap-yt', '/api/cap-yt/history',
     '/api/varlighter/arb/history', '/api/varlighter/scalp/telemetry', '/api/varlighter/scalp/profit',
     '/api/fundingbook/state', '/api/fundingbook/round',
     '/api/aster-wick/telemetry', '/api/aster-wick/history',
@@ -61,7 +61,7 @@ test('展示资料的版本协商仅适用于列出的读取，执行盘口、�
     assert.equal(isDisplayRead('GET', path), false, path);
     assert.equal(isDisplayRead('POST', path), false, path);
   }
-  for (const path of ['/api/monitor/perpetual/depth', '/api/monitor/perpetual/exit', '/api/confirm', '/api/monitor/perpetual/paper', '/api/apyx/refresh']) {
+  for (const path of ['/api/monitor/perpetual/depth', '/api/monitor/perpetual/exit', '/api/confirm', '/api/monitor/perpetual/paper', '/api/apyx/refresh', '/api/cap-yt/refresh']) {
     assert.equal(isDisplayRead('POST', path), false, path);
   }
 });

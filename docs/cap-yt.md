@@ -1,0 +1,82 @@
+# Cap Pendle `YT-stcUSD` 仓位、奖励与对冲监控（`capYt`）
+
+## 1. 范围与定级
+
+- **目标**：在 `trading-platform` 的「链上」工作区新增独立监控模块 **`#/cap-yt`**（`Cap YT`），实时跟踪以太坊主网 Cap Pendle `YT-stcUSD`（到期日 `2027-03-18 00:00:00 UTC`）的：
+  1. **我的 YT 仓位**：自动复用「资产」模块中已配置的 EVM 钱包地址（`evm-wallets`），对比链上实时 `YT-stcUSD.balanceOf()` 与 Cap 官方每小时统计的合格 YT 余额（`eligibleYt`），结合手动录入的投入成本（USDC）计算当前市值、剩余到期天数、扣 5% Pendle 收益费后的预期到期现金息与净燃烧成本。
+  2. **已累计 `$CAP` 奖励**：直读 Cap 官方公开账户接口（`GET /v1/pendle-campaign/1/accounts/{address}`）按钱包汇总已分配的 `$CAP` 数量及 `asOf` 快照时间。
+  3. **预期到期总奖励与情景矩阵**：基于已累计 `$CAP`、剩余活动时长、全网当前合格 YT 规模及多档稀释情景（当前 / `25M` / `35M` / `50M` / `60M` / 达 `$65M` 触发 `25M $CAP` 扩容档）测算预期到期总 `$CAP`、按实时 `$CAP` 价格折算的 USD 收益、净盈亏、ROI 与保本 `$CAP` 价格。
+  4. **已对冲部分与资金费率**：自动读取资产模块已连接交易所的 `CAP` 永续空单持仓（`asset.positions()`），并支持在本模块独立库中补充/编辑手动外部对冲单与每钱包 YT 投入成本，实时汇总总对冲 `CAP` 数量、对已累计/预期总奖励的对冲覆盖率、净未对冲敞口、加权空单均价、已锁定盈亏与多所 `CAP` 资金费率（Gate、Lighter、Variational 及平台永续行情）。
+  5. **全网活动与行情趋势**：展示 Cap 官方活动全网参与计算奖励的合格 YT 数量、持有人数、全网累计已发 `$CAP`、日均释放速率、距 `$65M` 扩容门槛进度、链上 `YT.totalSupply()`、Pendle V2 `Implied APY` / `Underlying APY` / YT 价格 / 池流动性 / 24h 成交量，以及全网合格 YT 与累计释放曲线图。
+- **风险定级**：**R3**（在 `AssetStore` 新增服务端只读 EVM 地址解密访问器、涉及隐私与会话鉴权边界、新增独立 SQLite 库 `cap-yt.sqlite` 并跨模块读取 `asset.positions()`）。
+- **明确不做**：不涉及链上或交易所实盘下单、不触碰私钥、不改 `config.json` / `secrets.json` / `executor-live.sqlite` / `asset.sqlite` 表结构、不改 `install.sh` 与 systemd 单元。
+- **回滚版本**：**`v0.253.0`**（基线提交 `bc9f70ec`）。回退到 `v0.253.0` 无需改配置或迁移数据，旧版忽略新增的独立库 `cap-yt.sqlite`。
+
+## 2. 合约、公开数据源与口径
+
+### 2.1 以太坊主网合约（`chainId = 1`）
+
+| 标的 | 合约地址 | 说明 |
+| --- | --- | --- |
+| Pendle Market (`stcUSD 18MAR2027`) | `0x0a215d6032a73c3fe9022365f10ff76a977b9dd0` | Pendle V2 市场地址 |
+| `YT-stcUSD` | `0x1114c3a315c7c3fd183c4e7a11e4e46b53f32c8d` | 18 位小数，`balanceOf` / `totalSupply` |
+| `PT-stcUSD` | `0x5b3f63ed08649da363a1a86bf9ac11cd2a80ad0a` | 对应本金代币 |
+| `SY-stcUSD` | `0x25fc71c5db3feee24c404883b77c6a30fae93246` | 计价资产 `cUSD`（约 `$1`） |
+| `$CAP` Token | `0x99991c6AAbba5a096f24f250b73580F5179b9999` | 奖励代币（总供应 `10B`） |
+| Multicall3 | `0xcA11bde05977b3631167028862bE2a173976CA11` | 同块批量读取 `totalSupply` 与各钱包 `balanceOf` |
+
+### 2.2 活动与收益计算口径
+
+- **活动窗口**：`2026-11-26T09:00:00.000Z` 至 `2027-03-18T00:00:00.000Z`（约 `111.625` 天）。
+- **基础与扩容奖励池**：基础池 `15,000,000 $CAP`（日均约 `134,378.50 $CAP/天`）；按官方规则当全网合格 YT 达 `$65,000,000` 时扩容至 `25,000,000 $CAP`。
+- **USDC 字段处理**：`api.cap.app` 返回的 `usdcTotal` / `cumulativeUsdcAllocated` 在官方页面并未展示，模块**不计入**确定收益，避免虚高预期。
+- **YT 到期现金息**：计价资产 `cUSD ≈ $1`，剩余年化时长 `yf = daysLeft / 365`，扣除 Pendle 5% 收益费后：
+  - `expectedYieldUsd = ytQty * 0.95 * ((1 + underlyingApy)^yf - 1)`
+- **预期剩余与总 `$CAP`**：
+  - 优先使用官方 `eligibleYt` 作为参与份额，若刚买入尚未落入每小时快照（`eligibleYt == 0` 且 `onchainYt > 0`）则在「链上待计入」提示下标注差异，情景测算默认按当前有效参与 YT 计算；
+  - 在目标全网合格 YT 规模 `S` 与奖励池 `poolCap`（`S >= 65M` 时为 `25M`，否则 `15M`）下，按已过去时间占比推算剩余奖励池 `remainingPool = max(0, poolCap - cumulativeCapAllocated)`（扩容情景以扩容后总池减已分配），单情景预计总奖励 `expectedTotalCap = accruedCap + remainingPool * (myYt / S)`。
+- **对冲与净盈亏**：
+  - 自动匹配 `asset.positions({ wait: false })` 中基础标的精确为 `CAP` 的永续空单（`CAP`、`CAPUSDT`、`CAPUSDC`、`CAP-USD`、`CAP_USDT`、`CAP-PERP`，严格排除 `CAPTAIN`、`ICAP` 等误匹配），与 `cap-yt.sqlite` 手动对冲记录合并；
+  - 对冲覆盖率分别按「已累计 `$CAP`」与「当前规模预期总 `$CAP`」给出；加权空单均价按有入场价的空单数量加权；已锁定美元价值 = `hedgedCap * avgShortEntry`（若无均价则回退当前 `$CAP` 价格展示估值）。
+
+### 2.3 外部接口清单
+
+- **Cap 官方公开接口**：
+  - `GET https://api.cap.app/v1/pendle-campaign/1`
+  - `GET https://api.cap.app/v1/pendle-campaign/1/accounts/{address}`
+  - `GET https://api.cap.app/v1/pendle-campaign/1/timeseries/1d_1Y` 与 `1h_1W`
+- **Pendle V2 公开接口**：
+  - `GET https://api-v2.pendle.finance/core/v1/1/markets/0x0a215d6032a73c3fe9022365f10ff76a977b9dd0`
+- **`$CAP` 价格与多所资金费率**：
+  - 优先复用平台 `monitor.perpetual.liveQuotes()`；缺失时并发回退 DefiLlama（`ethereum:0x99991c6AAbba5a096f24f250b73580F5179b9999`）、Gate（`CAP_USDT`）、Lighter（`CAP`）、Variational（`CAP`）。
+
+## 3. 安全、隐私与鉴权边界
+
+- **复用资产 EVM 钱包地址（零外泄）**：
+  - `AssetStore.evmWalletAddresses()` 在 `asset.sqlite` 只读快照事务中读取 `evm-wallets` 设置并经本地 `vault.unseal()` 解出完整 42 位地址；
+  - 完整地址**仅留存服务端内存**用于向以太坊 RPC 与 `api.cap.app` 发起查询；
+  - 所有 HTTP 响应、SQLite 持久化记录、日志与前端 DOM **严禁包含完整 42 位地址**，仅返回 `{ walletId, name, label }`（`label` 为末 4 位十六进制）；任何错误字符串经正则清洗剔除 `0x[0-9a-fA-F]{40}`。
+- **全路由仅限网页会话**：
+  - 因 `/api/cap-yt*` 返回用户私有钱包仓位、奖励与对冲状态，**不加入** `src/read-token.ts` 的 `READ_TOKEN_ROUTES`，并在 `src/cap-yt/http.ts` 显式校验 `request.access === 'session'`（只读令牌访问一律返回 `403 read_only`）。
+  - 所有写接口（`POST /api/cap-yt/refresh`、`/cost-basis`、`/hedges/save`、`/hedges/delete`）沿用 `x-pa-executor: 1`、JSON 与 `exactKeys` 严格校验，写成功后递增 `writeEpoch` 使在途旧轮询结果失效（L089）。
+
+## 4. 轮询、持久化与降级
+
+- **独立库 `cap-yt.sqlite`**：WAL 模式、`PRAGMA busy_timeout = 2000`，保存 `cap_yt_cost_basis`（按 `wallet_id`）、`cap_yt_manual_hedges` 与 `cap_yt_samples`（5 分钟桶本地历史）。打开失败时独立降级为只读内存模式，不阻断服务启动，写操作返回 `503`。
+- **双频轮询（L049 / L206）**：页面 120 秒内有查看时每 30 秒刷新，无人查看时每 5 分钟采样，下一拍等待严格扣除本轮耗时；全部网络请求使用 `anySignal`（`src/any-signal.mjs`）组合停机信号与单源超时；手动刷新（`POST /api/cap-yt/refresh`）单飞且带 10 秒冷却。
+- **局部降级**：以太坊 RPC、Cap API、Pendle API、`$CAP` 行情与资产持仓互不阻断；未导入资产账本或未添加 EVM 地址时仍可完整查看全网活动、Pendle 行情、资金费率与手动对冲，并引导前往「资产 → 交易所连接 → EVM 钱包」添加地址。
+
+## 5. 接口与文件布局
+
+- **HTTP 接口**：
+  - `GET /api/cap-yt`（纳入 `ReadViewCache` 204/增量缓存，触发活跃轮询）
+  - `GET /api/cap-yt/history?range=7d|30d|all`
+  - `POST /api/cap-yt/refresh`
+  - `POST /api/cap-yt/cost-basis`（`{ walletId, costUsd }`，`costUsd: null` 表示清除）
+  - `POST /api/cap-yt/hedges/save`（`{ id?, venue, qty, entryPriceUsd, note }`）
+  - `POST /api/cap-yt/hedges/delete`（`{ id }`）
+- **核心文件**：
+  - 后端：`src/cap-yt/{contracts,model,clients,store,feed,http,module}.ts`、`src/service/cap-yt.ts`、`src/asset/store.ts`（只读 `evmWalletAddresses()`）、`src/shell-view.ts`、`src/read-view.ts`、`src/service/{executor-modules,main}.ts`
+  - 前端：`web/src/{CapYtPage.tsx,cap-yt-form.ts,styles.css,workspace-nav.ts,route-parse.ts,App.tsx,api.ts}`
+  - 预览与测试：`scripts/dev-cap-yt.ts`、`test/cap-yt.test.ts`、`web/test/cap-yt-form.test.mjs`、`web/browser/cap-yt.test.mjs`
+- **验收结果（2026-12-10）**：`pnpm check`、`pnpm build:web`、`test/cap-yt.test.ts`、`web/test/cap-yt-form.test.mjs`、`test/workspace-nav.test.ts`、`test/read-view.test.ts`、`test/read-token.test.ts`、`test/executor-modules.test.ts` 与 `web/browser/cap-yt.test.mjs`（无头 Chrome `1280×800` & `390×844`，生产严格 CSP）全部通过。

@@ -1,0 +1,536 @@
+// Cap Pendle YT-stcUSD 独立监控采集调度器（docs/cap-yt.md）：
+// - L049 双频轮询（页面 120s 内有查看 30s，无人查看 5m，扣除本轮耗时，保留各源真实采样时间戳）；
+// - L089 写操作（投入成本、手动对冲）递增 writeEpoch，立即重建快照并保证在途旧轮询绝不覆写已提交编辑；
+// - L206 使用 anySignal 组合停机信号与请求超时；
+// - 完整 42 位以太坊地址仅留存在服务端 pollOnce 局部变量中，绝不写入视图、缓存、SQLite 或错误文本。
+import { anySignal } from '../any-signal.mjs';
+import type { AssetEvmWalletsResult } from '../asset/store.ts';
+import type { HubPositions } from '../asset/positions-types.ts';
+import { CAP_YT_CAMPAIGN, sanitizeCapYtError } from './contracts.ts';
+import { createCapYtClients, type CapAccountApiResult, type CapPerpetualQuoteInput, type CapYtClients } from './clients.ts';
+import {
+  buildCapYtSnapshot,
+  extractCapShortHedgesFromAsset,
+  type CapYtCampaignInput,
+  type CapYtFundingVenueView,
+  type CapYtHedgePositionView,
+  type CapYtHistoryPoint,
+  type CapYtHistoryRange,
+  type CapYtHistoryView,
+  type CapYtMarketInput,
+  type CapYtRefreshResult,
+  type CapYtSnapshotView,
+  type CapYtSourceHealth,
+  type CapYtWalletInput,
+} from './model.ts';
+import { createCapYtStore, type CapYtStore } from './store.ts';
+
+export type { CapYtRefreshResult };
+
+export const CAP_YT_ACTIVE_POLL_MS = 30_000;
+export const CAP_YT_IDLE_POLL_MS = 300_000;
+export const CAP_YT_ACTIVE_VIEWER_TTL_MS = 120_000;
+export const CAP_YT_REFRESH_COOLDOWN_MS = 10_000;
+export const CAP_YT_STALE_AFTER_MS = 180_000;
+const CAP_YT_TIMESERIES_TTL_MS = 5 * 60_000;
+
+export interface CapYtLoopContext {
+  stopped(): boolean;
+  pause(ms: number): Promise<void>;
+}
+
+export interface CapYtFeedOptions {
+  dir?: string;
+  clients?: CapYtClients;
+  store?: CapYtStore;
+  readEvmWallets?: () => Promise<AssetEvmWalletsResult>;
+  readAssetPositions?: () => Promise<HubPositions>;
+  perpetualQuotes?: () => readonly CapPerpetualQuoteInput[];
+  now?: () => number;
+  log?: (line: string) => void;
+  activePollMs?: number;
+  idlePollMs?: number;
+  activeViewerTtlMs?: number;
+  refreshCooldownMs?: number;
+  staleAfterMs?: number;
+}
+
+export interface CapYtFeed {
+  view(options?: { touch?: boolean }): CapYtSnapshotView;
+  history(range: CapYtHistoryRange, signal?: AbortSignal): Promise<CapYtHistoryView>;
+  refreshNow(signal?: AbortSignal): Promise<CapYtRefreshResult>;
+  pollOnce(signal?: AbortSignal): Promise<CapYtSnapshotView>;
+  saveCostBasis(walletId: string, costUsd: number | null): CapYtSnapshotView;
+  saveManualHedge(input: { id?: string; venue: string; qty: number; entryPriceUsd: number | null; note: string }): CapYtSnapshotView;
+  deleteManualHedge(id: string): CapYtSnapshotView;
+  loop(context: CapYtLoopContext): Promise<void>;
+  shutdown(): void;
+  close(): void;
+}
+
+interface LastCollectedState {
+  collectedAt: number;
+  assetImported: boolean;
+  positionsStatus: 'ok' | 'unconfigured' | 'unavailable';
+  positionsError: string | null;
+  campaign: CapYtCampaignInput;
+  onchainTotalSupply: number | null;
+  market: CapYtMarketInput;
+  wallets: Omit<CapYtWalletInput, 'costUsd'>[];
+  autoHedges: CapYtHedgePositionView[];
+  funding: CapYtFundingVenueView[];
+  sources: CapYtSnapshotView['sources'];
+}
+
+function emptyHealth(): CapYtSourceHealth {
+  return { ok: false, at: null, error: null };
+}
+
+function defaultCampaign(): CapYtCampaignInput {
+  return {
+    asOf: null,
+    startMs: CAP_YT_CAMPAIGN.startMs,
+    maturityMs: CAP_YT_CAMPAIGN.maturityMs,
+    capTotal: CAP_YT_CAMPAIGN.baseCapPool,
+    ytTotal: null,
+    holders: null,
+    cumulativeCapAllocated: null,
+  };
+}
+
+function defaultMarket(): CapYtMarketInput {
+  return {
+    ytPriceUsd: null,
+    ptPriceUsd: null,
+    syPriceUsd: null,
+    impliedApy: null,
+    underlyingApy: null,
+    liquidityUsd: null,
+    volume24hUsd: null,
+    totalTvlUsd: null,
+    capPriceUsd: null,
+    capPriceSource: null,
+  };
+}
+
+export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
+  const now = options.now ?? Date.now;
+  const log = options.log;
+  const activePollMs = options.activePollMs ?? CAP_YT_ACTIVE_POLL_MS;
+  const idlePollMs = options.idlePollMs ?? CAP_YT_IDLE_POLL_MS;
+  const activeViewerTtlMs = options.activeViewerTtlMs ?? CAP_YT_ACTIVE_VIEWER_TTL_MS;
+  const refreshCooldownMs = options.refreshCooldownMs ?? CAP_YT_REFRESH_COOLDOWN_MS;
+  const staleAfterMs = options.staleAfterMs ?? CAP_YT_STALE_AFTER_MS;
+
+  const store = options.store ?? createCapYtStore({ dir: options.dir, log });
+  const clients = options.clients ?? createCapYtClients({ now });
+  const assetEnabled = Boolean(options.readEvmWallets);
+
+  const stopController = new AbortController();
+  let lastViewerAt = 0;
+  let lastManualRefreshAt = 0;
+  let inflightPoll: Promise<CapYtSnapshotView> | null = null;
+  let wakeTimer: (() => void) | null = null;
+  let writeEpoch = 0;
+
+  let collected: LastCollectedState = {
+    collectedAt: now(),
+    assetImported: false,
+    positionsStatus: assetEnabled ? 'unconfigured' : 'unavailable',
+    positionsError: null,
+    campaign: defaultCampaign(),
+    onchainTotalSupply: null,
+    market: defaultMarket(),
+    wallets: [],
+    autoHedges: [],
+    funding: [],
+    sources: {
+      rpc: emptyHealth(),
+      cap: emptyHealth(),
+      pendle: emptyHealth(),
+      price: emptyHealth(),
+      asset: emptyHealth(),
+    },
+  };
+
+  const timeseriesCache = new Map<CapYtHistoryRange, { fetchedAt: number; points: CapYtHistoryPoint[] }>();
+  const timeseriesInflight = new Map<CapYtHistoryRange, Promise<CapYtHistoryPoint[]>>();
+
+  function rebuildSnapshot(snapshotAt: number): CapYtSnapshotView {
+    const costMap = store.listCostBasis();
+    const manualHedges = store.listManualHedges();
+    const wallets: CapYtWalletInput[] = collected.wallets.map(w => ({
+      ...w,
+      costUsd: costMap.get(w.walletId) ?? null,
+    }));
+    return buildCapYtSnapshot({
+      now: snapshotAt,
+      staleAfterMs,
+      assetEnabled,
+      assetImported: collected.assetImported,
+      positionsStatus: collected.positionsStatus,
+      positionsError: collected.positionsError,
+      campaign: collected.campaign,
+      onchainTotalSupply: collected.onchainTotalSupply,
+      market: collected.market,
+      wallets,
+      autoHedges: collected.autoHedges,
+      manualHedges,
+      funding: collected.funding,
+      sources: collected.sources,
+      storage: store.status(),
+    });
+  }
+
+  let cachedSnapshot: CapYtSnapshotView = rebuildSnapshot(collected.collectedAt);
+
+  function wake(): void {
+    const fn = wakeTimer;
+    wakeTimer = null;
+    fn?.();
+  }
+
+  function isActive(): boolean {
+    return lastViewerAt > 0 && now() - lastViewerAt <= activeViewerTtlMs;
+  }
+
+  async function runPoll(signal?: AbortSignal): Promise<CapYtSnapshotView> {
+    const startedAt = now();
+    const pollSignal = signal ? anySignal([stopController.signal, signal]) : stopController.signal;
+
+    // 1. 先读资产模块中的 EVM 钱包列表（仅留在服务端局部变量）和已连接交易所的 CAP 空单持仓
+    let assetImported = false;
+    let evmWallets: AssetEvmWalletsResult['wallets'] = [];
+    let assetHealth: CapYtSourceHealth;
+    let positionsStatus: 'ok' | 'unconfigured' | 'unavailable' = assetEnabled ? 'unconfigured' : 'unavailable';
+    let positionsError: string | null = null;
+    let autoHedges: CapYtHedgePositionView[] = collected.autoHedges;
+
+    if (options.readEvmWallets) {
+      const [walletsRes, posRes] = await Promise.allSettled([
+        options.readEvmWallets(),
+        options.readAssetPositions ? options.readAssetPositions() : Promise.resolve(null),
+      ]);
+      if (walletsRes.status === 'fulfilled') {
+        assetImported = walletsRes.value.imported;
+        evmWallets = walletsRes.value.wallets;
+        assetHealth = {
+          ok: true,
+          at: startedAt,
+          error: null,
+          detail: assetImported ? `${evmWallets.length} 个 EVM 地址` : '资产账本未导入',
+        };
+      } else {
+        assetHealth = {
+          ok: false,
+          at: collected.sources.asset.at,
+          error: sanitizeCapYtError(walletsRes.reason, '读取资产 EVM 地址失败'),
+        };
+      }
+      if (posRes.status === 'fulfilled') {
+        if (posRes.value) {
+          const hasAnyConfigured = posRes.value.exchanges.some(ex => ex.accounts.some(acc => acc.configured));
+          positionsStatus = hasAnyConfigured ? 'ok' : 'unconfigured';
+          positionsError = null;
+          autoHedges = extractCapShortHedgesFromAsset(posRes.value);
+        } else {
+          positionsStatus = 'unavailable';
+          autoHedges = [];
+        }
+      } else {
+        positionsStatus = 'unavailable';
+        positionsError = sanitizeCapYtError(posRes.reason, '读取资产持仓失败');
+      }
+    } else {
+      assetHealth = { ok: true, at: startedAt, error: null, detail: '未启用资产模块' };
+      autoHedges = [];
+    }
+
+    const validAddresses = evmWallets
+      .map(w => w.address)
+      .filter((a): a is string => typeof a === 'string' && /^0x[0-9a-f]{40}$/.test(a));
+
+    const platformQuotes = options.perpetualQuotes ? options.perpetualQuotes() : [];
+
+    // 2. 并发拉取：以太坊 Multicall3、Cap 活动、各钱包 Cap 奖励、Pendle V2 市场、$CAP 价格与资金费率
+    const [rpcRes, capRes, pendleRes, priceRes, accountResults] = await Promise.all([
+      clients.fetchOnchainYt(validAddresses, pollSignal).then(
+        value => ({ ok: true as const, value }),
+        error => ({ ok: false as const, error }),
+      ),
+      clients.fetchCapCampaign(pollSignal).then(
+        value => ({ ok: true as const, value }),
+        error => ({ ok: false as const, error }),
+      ),
+      clients.fetchPendleMarket(pollSignal).then(
+        value => ({ ok: true as const, value }),
+        error => ({ ok: false as const, error }),
+      ),
+      clients.fetchCapPriceAndFunding(platformQuotes, pollSignal).then(
+        value => ({ ok: true as const, value }),
+        error => ({ ok: false as const, error }),
+      ),
+      Promise.all(
+        evmWallets.map(async w => {
+          if (w.unreadable || !w.address) {
+            return { ok: false as const, error: '地址解密失败，请在资产页重新保存' };
+          }
+          try {
+            const value = await clients.fetchCapAccount(w.address, pollSignal);
+            return { ok: true as const, value };
+          } catch (error) {
+            return { ok: false as const, error: sanitizeCapYtError(error, 'Cap 账户奖励读取失败') };
+          }
+        }),
+      ),
+    ]);
+
+    const nextRpcHealth: CapYtSourceHealth = rpcRes.ok
+      ? { ok: true, at: startedAt, error: null, detail: rpcRes.value.endpointLabel }
+      : { ok: false, at: collected.sources.rpc.at, error: sanitizeCapYtError(rpcRes.error, '以太坊 RPC 失败') };
+
+    const nextCapHealth: CapYtSourceHealth = capRes.ok
+      ? { ok: true, at: startedAt, error: null, detail: capRes.value.asOf ?? undefined }
+      : { ok: false, at: collected.sources.cap.at, error: sanitizeCapYtError(capRes.error, 'Cap API 失败') };
+
+    const nextPendleHealth: CapYtSourceHealth = pendleRes.ok
+      ? { ok: true, at: startedAt, error: null }
+      : { ok: false, at: collected.sources.pendle.at, error: sanitizeCapYtError(pendleRes.error, 'Pendle API 失败') };
+
+    const nextPriceHealth: CapYtSourceHealth = priceRes.ok && (priceRes.value.capPriceUsd !== null || priceRes.value.funding.length > 0)
+      ? {
+          ok: true,
+          at: startedAt,
+          error: priceRes.value.errors.length > 0 && priceRes.value.capPriceUsd === null ? priceRes.value.errors[0]! : null,
+          detail: priceRes.value.capPriceSource ?? undefined,
+        }
+      : {
+          ok: false,
+          at: collected.sources.price.at,
+          error: priceRes.ok
+            ? (priceRes.value.errors[0] ?? '未获取到 CAP 价格与资金费')
+            : sanitizeCapYtError(priceRes.error, 'CAP 行情读取失败'),
+        };
+
+    const nextCampaign = capRes.ok ? capRes.value : collected.campaign;
+    const nextOnchainSupply = rpcRes.ok ? rpcRes.value.totalSupply : collected.onchainTotalSupply;
+    const nextMarket: CapYtMarketInput = {
+      ...(pendleRes.ok ? pendleRes.value : {
+        ytPriceUsd: collected.market.ytPriceUsd,
+        ptPriceUsd: collected.market.ptPriceUsd,
+        syPriceUsd: collected.market.syPriceUsd,
+        impliedApy: collected.market.impliedApy,
+        underlyingApy: collected.market.underlyingApy,
+        liquidityUsd: collected.market.liquidityUsd,
+        volume24hUsd: collected.market.volume24hUsd,
+        totalTvlUsd: collected.market.totalTvlUsd,
+      }),
+      capPriceUsd: priceRes.ok && priceRes.value.capPriceUsd !== null ? priceRes.value.capPriceUsd : collected.market.capPriceUsd,
+      capPriceSource: priceRes.ok && priceRes.value.capPriceUsd !== null ? priceRes.value.capPriceSource : collected.market.capPriceSource,
+    };
+    const nextFunding = priceRes.ok && priceRes.value.funding.length > 0 ? priceRes.value.funding : collected.funding;
+
+    const prevWalletMap = new Map(collected.wallets.map(w => [w.walletId, w]));
+    const nextWallets: Omit<CapYtWalletInput, 'costUsd'>[] = evmWallets.map((w, idx) => {
+      const prev = prevWalletMap.get(w.id);
+      const acct = accountResults[idx];
+      const onchainYt = w.address && rpcRes.ok
+        ? (rpcRes.value.balances.get(w.address) ?? null)
+        : (prev?.onchainYt ?? null);
+      const acctVal: CapAccountApiResult | null = acct && acct.ok ? acct.value : null;
+      const errText = w.unreadable
+        ? '地址无法解密，请在资产页删除后重新添加'
+        : acct && !acct.ok
+          ? acct.error
+          : null;
+      return {
+        walletId: w.id,
+        name: w.name,
+        label: w.label,
+        unreadable: w.unreadable,
+        onchainYt,
+        eligibleYt: acctVal ? acctVal.ytBalance : (prev?.eligibleYt ?? null),
+        accruedCap: acctVal ? acctVal.cumulativeCapAllocated : (prev?.accruedCap ?? null),
+        allocatedShare: acctVal ? acctVal.allocatedShare : (prev?.allocatedShare ?? null),
+        asOf: acctVal ? acctVal.asOf : (prev?.asOf ?? null),
+        error: errText,
+      };
+    });
+
+    // L089：写操作发生时会递增 writeEpoch；rebuildSnapshot 始终现读最新 SQLite cost/manualHedges，因此绝不覆盖并发写入。
+    const finishedAt = now();
+    collected = {
+      collectedAt: finishedAt,
+      assetImported,
+      positionsStatus,
+      positionsError,
+      campaign: nextCampaign,
+      onchainTotalSupply: nextOnchainSupply,
+      market: nextMarket,
+      wallets: nextWallets,
+      autoHedges,
+      funding: nextFunding,
+      sources: {
+        rpc: nextRpcHealth,
+        cap: nextCapHealth,
+        pendle: nextPendleHealth,
+        price: nextPriceHealth,
+        asset: assetHealth,
+      },
+    };
+    cachedSnapshot = rebuildSnapshot(finishedAt);
+
+    if (capRes.ok || pendleRes.ok || rpcRes.ok) {
+      store.recordSample({
+        at: startedAt,
+        ytTotal: cachedSnapshot.campaign.ytTotal,
+        holders: cachedSnapshot.campaign.holders,
+        cumulativeCapAllocated: cachedSnapshot.campaign.cumulativeCapAllocated,
+        ytPriceUsd: cachedSnapshot.market.ytPriceUsd,
+        capPriceUsd: cachedSnapshot.market.capPriceUsd,
+        myEffectiveYt: cachedSnapshot.position.totalEffectiveYt,
+        myAccruedCap: cachedSnapshot.position.accruedCap,
+      });
+    }
+
+    return cachedSnapshot;
+  }
+
+  async function pollOnce(signal?: AbortSignal): Promise<CapYtSnapshotView> {
+    if (inflightPoll) return inflightPoll;
+    const job = runPoll(signal).finally(() => {
+      if (inflightPoll === job) inflightPoll = null;
+    });
+    inflightPoll = job;
+    return job;
+  }
+
+  async function loadTimeseries(range: CapYtHistoryRange, signal?: AbortSignal): Promise<{ fetchedAt: number; points: CapYtHistoryPoint[] }> {
+    const hit = timeseriesCache.get(range);
+    const tNow = now();
+    if (hit && tNow - hit.fetchedAt < CAP_YT_TIMESERIES_TTL_MS) {
+      return hit;
+    }
+    const existing = timeseriesInflight.get(range);
+    if (existing) {
+      const points = await existing;
+      return timeseriesCache.get(range) ?? { fetchedAt: tNow, points };
+    }
+    const job = clients.fetchCapTimeseries(range, signal ? anySignal([stopController.signal, signal]) : stopController.signal)
+      .then(points => {
+        const entry = { fetchedAt: now(), points };
+        timeseriesCache.set(range, entry);
+        return points;
+      })
+      .finally(() => {
+        timeseriesInflight.delete(range);
+      });
+    timeseriesInflight.set(range, job);
+    try {
+      const points = await job;
+      return timeseriesCache.get(range) ?? { fetchedAt: now(), points };
+    } catch {
+      return hit ?? { fetchedAt: collected.collectedAt, points: [] };
+    }
+  }
+
+  return {
+    view(opts) {
+      const touch = opts?.touch !== false;
+      if (touch) {
+        const wasActive = isActive();
+        lastViewerAt = now();
+        if (!wasActive) wake();
+      }
+      return cachedSnapshot;
+    },
+    async history(range, signal) {
+      const ts = await loadTimeseries(range, signal);
+      const to = ts.fetchedAt;
+      const spanMs = range === '7d' ? 7 * 86_400_000 : range === '30d' ? 30 * 86_400_000 : Math.max(30 * 86_400_000, to - CAP_YT_CAMPAIGN.startMs);
+      const from = Math.max(CAP_YT_CAMPAIGN.startMs, to - spanMs);
+      const localSamples = store.querySamples(from, to);
+      return {
+        generatedAt: ts.fetchedAt,
+        range,
+        from,
+        to,
+        campaignPoints: ts.points,
+        localSamples,
+        storage: store.status(),
+      };
+    },
+    async refreshNow(signal) {
+      lastViewerAt = now();
+      const remaining = refreshCooldownMs - (now() - lastManualRefreshAt);
+      if (lastManualRefreshAt > 0 && remaining > 0) {
+        return { refreshed: false, cooldownRemainingMs: remaining, snapshot: cachedSnapshot };
+      }
+      lastManualRefreshAt = now();
+      const snapshot = await pollOnce(signal);
+      return { refreshed: true, cooldownRemainingMs: refreshCooldownMs, snapshot };
+    },
+    pollOnce,
+    saveCostBasis(walletId, costUsd) {
+      const at = now();
+      store.saveCostBasis(walletId, costUsd, at);
+      writeEpoch++;
+      cachedSnapshot = rebuildSnapshot(at);
+      return cachedSnapshot;
+    },
+    saveManualHedge(input) {
+      const at = now();
+      store.saveManualHedge(input, at);
+      writeEpoch++;
+      cachedSnapshot = rebuildSnapshot(at);
+      return cachedSnapshot;
+    },
+    deleteManualHedge(id) {
+      const at = now();
+      store.deleteManualHedge(id);
+      writeEpoch++;
+      cachedSnapshot = rebuildSnapshot(at);
+      return cachedSnapshot;
+    },
+    async loop(context) {
+      while (!context.stopped() && !stopController.signal.aborted) {
+        const t0 = now();
+        try {
+          await pollOnce();
+        } catch (error) {
+          log?.(`cap-yt: 轮询异常：${sanitizeCapYtError(error, '未知错误')}`);
+        }
+        if (context.stopped() || stopController.signal.aborted) break;
+        const elapsed = Math.max(0, now() - t0);
+        const interval = isActive() ? activePollMs : idlePollMs;
+        const waitMs = Math.max(1_000, interval - elapsed);
+        await new Promise<void>(resolve => {
+          let settled = false;
+          const finish = () => {
+            if (settled) return;
+            settled = true;
+            wakeTimer = null;
+            stopController.signal.removeEventListener('abort', finish);
+            resolve();
+          };
+          wakeTimer = finish;
+          if (stopController.signal.aborted) {
+            finish();
+            return;
+          }
+          stopController.signal.addEventListener('abort', finish, { once: true });
+          void context.pause(waitMs).then(finish, finish);
+        });
+      }
+    },
+    shutdown() {
+      stopController.abort();
+      wake();
+    },
+    close() {
+      stopController.abort();
+      wake();
+      store.close();
+    },
+  };
+}

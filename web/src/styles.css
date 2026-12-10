@@ -1154,7 +1154,7 @@ table.data.module-switch-table td.module-switch-name>small{display:block;margin-
 
 /* 期权自定义组合导入与多腿编辑器（OptionsPage.tsx，docs/options.md） */
 .options-desk .chain-quick-actions{display:inline-flex;align-items:center;gap:3px}
-.options-desk .chain-quick-btn{min-width:22px;height:22px;padding:0 5px;border:1px solid var(--surface-5);border-radius:4px;background:var(--surface-1);color:var(--text-secondary);font:600 10px/1 var(--sans);cursor:pointer}
+.options-desk .chain-quick-btn{min-width:22px;height:22px;padding:0 5px;border:1px solid var(--surface-5);border-radius:4px;background:var(--surface-1);color:var(--text-secondary);font:600 10px/1 var(--font-sans);cursor:pointer}
 .options-desk .chain-quick-btn.buy:hover:not(:disabled){border-color:var(--emerald-border);color:var(--positive)}
 .options-desk .chain-quick-btn.sell:hover:not(:disabled){border-color:var(--error-border);color:var(--negative)}
 .options-desk .chain-quick-btn.buy.active{border-color:var(--emerald-border);background:var(--emerald-soft);color:var(--positive)}

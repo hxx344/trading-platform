@@ -105,11 +105,18 @@ describe('options manual_custom UI', { concurrency: 2 }, () => {
     await visibleText(page.locator('.custom-preview-greeks'), /同步 BTC 永续：卖出开空 0\.73 BTCUSDT/);
     await visibleText(page.locator('.strategy-panel'), /含裸卖腿/);
 
-    // 3) Adding a leg on another expiry switches strategy panel to cross-expiry note; removing restores SVG
+    // 3) Failing async expiry fetch surfaces clear sync error & disables open; refreshing recovers cleanly to cross-expiry note
     await page.locator('#customAddLegBtn').click();
     assert.equal(await page.locator('.custom-leg-card').count(), 3);
-    const crossPreviewRes = page.waitForResponse(res => res.url().endsWith('/api/options/custom-preview') && res.request().method() === 'POST' && res.request().postDataJSON()?.legs?.some(leg => leg.symbol.includes('22NOV26')));
+    const expiryPattern = `**/api/options/market?expiry=${NEXT_EXPIRY}`;
+    await page.route(expiryPattern, route => route.fulfill({ status: 502, json: { message: '期权链临时不可用' } }), { times: 1 });
     await page.getByLabel('第 3 条腿到期日').selectOption(String(NEXT_EXPIRY));
+    await visibleText(page.locator('.strategy-panel'), /期权链加载失败：期权链临时不可用/);
+    assert.equal(await page.getByRole('button', { name: '实盘开仓自定义组合' }).isDisabled(), true);
+
+    await page.unroute(expiryPattern);
+    const crossPreviewRes = page.waitForResponse(res => res.url().endsWith('/api/options/custom-preview') && res.request().method() === 'POST' && res.request().postDataJSON()?.legs?.some(leg => leg.symbol.includes('22NOV26')));
+    await page.getByRole('button', { name: '立即刷新' }).click();
     await crossPreviewRes;
     await page.locator('.custom-cross-note').waitFor();
     assert.equal(await page.locator('.payoff-svg').count(), 0);

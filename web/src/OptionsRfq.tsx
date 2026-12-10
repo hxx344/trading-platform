@@ -245,7 +245,7 @@ export function RfqPane({ strategy, quantity, onExpired, onChanged }: { strategy
       <div className="panel-b">
         {notice ? <p className={`orders-notice${notice.tone === 'error' ? ' loss' : ''}`} role="status">{notice.text}</p> : null}
         <div className="rfq-controls">
-          <p>{live && rfq ? `${rfqStrategyLabel(rfq.mode)} · 每腿 ${quantityText(rfq.legs[0]?.qty ?? '0')} BTC · 发给 ${rfq.counterparties.length} 家做市商` : `按执行台当前选择询价：${rfqStrategyLabel(strategy)} · 每腿 ${quantity ?? '--'} BTC`}
+          <p>{live && rfq ? `${rfqStrategyLabel(rfq.mode)} · 每腿 ${quantityText(rfq.legs[0]?.qty ?? '0')} BTC · 发给 ${rfq.counterparties.length} 家做市商` : strategy === 'manual_custom' || strategy === 'trend_m50' ? `当前执行台选择：${rfqStrategyLabel(strategy)}` : `按执行台当前选择询价：${rfqStrategyLabel(strategy)} · 每腿 ${quantity ?? '--'} BTC`}
             <span>{createProblem && !live ? createProblem : '整组一次成交；执行前服务按报价价格再核风险上限与到期日，成交后按开仓组合跟踪。'}</span></p>
           <button className="button ghost" type="button" disabled={createProblem !== null} title={createProblem ?? undefined} onClick={() => void create()}>{creating ? '创建中…' : '创建 RFQ ↗'}</button>
           <button className="button close-button" type="button" disabled={!open || canceling || sending} onClick={() => void cancel()}>{canceling ? '取消中…' : '取消询价'}</button>

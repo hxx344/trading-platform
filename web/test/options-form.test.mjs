@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { ContractError } from '../../src/contracts.ts';
 import { optionsViews } from '../../src/service/options.ts';
+import { api } from '../src/api.ts';
 import {
   customPreviewBody,
   fallbackStrategyExpiry,
@@ -321,4 +322,24 @@ test('固定目标永续文案、策略标签、RFQ 拦阻与单到期 CustomPre
   assert.ok(curve.breakevens.length === 1);
   // At 45400: 1200 - (47000-45400) - (0) = -400; at 45600: 1200 - 1400 = -200; breakeven at 45800: 1200 - 1200 = 0
   assert.ok(Math.abs(curve.breakevens[0] - 45_800) < 30);
+});
+
+test('/api/options/custom-preview 在请求层按只读查询处理（超时提示只读重试，不按写操作报错）', async () => {
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = (_input, init) => new Promise((_resolve, reject) => {
+    const signal = init?.signal;
+    if (signal?.aborted) {
+      reject(signal.reason);
+      return;
+    }
+    signal?.addEventListener('abort', () => reject(signal.reason), { once: true });
+  });
+  try {
+    await assert.rejects(
+      () => api('/api/options/custom-preview', { body: { legs: [{ symbol: 'BTC-25DEC26-47000-P-USDT', side: 'Sell', qty: '1' }] }, timeoutMs: 15 }),
+      error => error instanceof Error && /数据读取超时，稍后自动重试/.test(error.message),
+    );
+  } finally {
+    globalThis.fetch = realFetch;
+  }
 });

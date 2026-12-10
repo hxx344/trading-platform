@@ -21,6 +21,8 @@ import {
   validateCustomStructure,
 } from '../src/options/strategy.ts';
 import { hedgeText, sizeFixedHedge } from '../src/options/hedge.ts';
+import type { OptionsAiService } from '../src/options/ai-service.ts';
+import { optionsAiHooks } from '../src/service/options.ts';
 import type { ExecutionRecord, Position } from '../src/options/account.ts';
 import { EXPIRY, FRIDAY, FakeOptions, UID, symbolOf } from './options-fake.ts';
 
@@ -1018,10 +1020,16 @@ test('manual_custom 失败路径与永续守卫：零成交/停止/未确认不�
   const store = activeStore;
   let recheckCalls = 0;
   let reopenCalls = 0;
+  const fakeAi = {
+    markExecuted() {},
+    markCloseExecuted() {},
+    reopenUnfilled() { reopenCalls++; },
+    resolveOpenProposal() { recheckCalls++; return {}; },
+  } as unknown as OptionsAiService;
+  const hooks = optionsAiHooks(() => fakeAi);
   const make = (s: OptionsStore) => createOptionsEngine({
     client, market, store: s, uid: UID, now, notify: () => undefined, log: () => undefined,
-    recheckCustomProposal: () => { recheckCalls++; return {}; },
-    onTaskFinished: task => { if (task.mode !== 'manual_custom') reopenCalls++; },
+    ...hooks,
     sleep: () => new Promise(resolve => setTimeout(resolve, 2)), pollMs: 20, sampleMs: 40,
     settings: { maxRiskUsd: 50_000, maxMarginUsd: 50_000, legQty: '1', strategyMode: 'iron_condor', orderTimeoutMs: 600, estimates: DEFAULT_ESTIMATES },
   });

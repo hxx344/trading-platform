@@ -528,6 +528,7 @@ export function OptionsPage({ tab, hasDesk, hasIv, onExpired }: { tab: OptionsTa
   const [customHedgeSide, setCustomHedgeSide] = useState<'off' | Side>('off');
   const [customHedgeQty, setCustomHedgeQty] = useState('');
   const [rowsByExpiry, setRowsByExpiry] = useState<Record<number, ChainRow[]>>({});
+  const [expiryRowErrors, setExpiryRowErrors] = useState<Record<number, string>>({});
   const fetchingExpiriesRef = useRef<Set<number>>(new Set());
   const [customPreviewState, setCustomPreviewState] = useState<{ key: string; data: CustomPreviewView | null; error: string | null; loading: boolean }>({ key: '', data: null, error: null, loading: false });
   const customPreviewSeq = useRef(0);
@@ -599,19 +600,33 @@ export function OptionsPage({ tab, hasDesk, hasIv, onExpired }: { tab: OptionsTa
   const ensureExpiryRows = useCallback((expiry: number) => {
     if (rowsByExpiry[expiry]?.length || fetchingExpiriesRef.current.has(expiry)) return;
     fetchingExpiriesRef.current.add(expiry);
+    setExpiryRowErrors(prev => {
+      if (!(expiry in prev)) return prev;
+      const next = { ...prev };
+      delete next[expiry];
+      return next;
+    });
     void api<OptionsMarket>(marketPath(expiry), { timeoutMs: OPTIONS_READ_TIMEOUT_MS })
       .then(fetched => {
-        if (!dialog.isAlive() || !fetched.rows.length) return;
+        if (!dialog.isAlive()) return;
+        if (!fetched.rows.length) {
+          setExpiryRowErrors(prev => ({ ...prev, [expiry]: fetched.error || '该到期日暂无合约盘口' }));
+          return;
+        }
         setRowsByExpiry(prev => ({ ...prev, [expiry]: fetched.rows }));
       })
-      .catch(() => undefined)
+      .catch(error => {
+        if (!dialog.isAlive()) return;
+        if (error instanceof ApiError && error.status === 401) onExpired();
+        setExpiryRowErrors(prev => ({ ...prev, [expiry]: errorText(error) }));
+      })
       .finally(() => { fetchingExpiriesRef.current.delete(expiry); });
-  }, [rowsByExpiry, dialog]);
+  }, [rowsByExpiry, dialog, onExpired]);
 
   useEffect(() => {
     if (!isManualCustom || !deskEnabled || activeTab !== 'desk') return;
     for (const leg of customLegs) {
-      if (leg.expiry !== null && !rowsByExpiry[leg.expiry]?.length && knownExpiries.includes(leg.expiry)) {
+      if (leg.expiry !== null && !rowsByExpiry[leg.expiry]?.length && !expiryRowErrors[leg.expiry] && knownExpiries.includes(leg.expiry)) {
         ensureExpiryRows(leg.expiry);
       }
     }
@@ -633,16 +648,33 @@ export function OptionsPage({ tab, hasDesk, hasIv, onExpired }: { tab: OptionsTa
       });
       return changed ? next : current;
     });
-  }, [isManualCustom, deskEnabled, activeTab, customLegs, rowsByExpiry, knownExpiries, ensureExpiryRows]);
+  }, [isManualCustom, deskEnabled, activeTab, customLegs, rowsByExpiry, expiryRowErrors, knownExpiries, ensureExpiryRows]);
+
+  const pendingCustomExpiryLeg = isManualCustom
+    ? customLegs.find(leg => leg.expiry !== null && knownExpiries.includes(leg.expiry) && parseOptionSymbolMeta(leg.symbol)?.expiryMs !== leg.expiry) ?? null
+    : null;
+  const pendingExpiryError = pendingCustomExpiryLeg?.expiry != null ? expiryRowErrors[pendingCustomExpiryLeg.expiry] ?? null : null;
+  const customSyncProblem = !pendingCustomExpiryLeg
+    ? null
+    : pendingExpiryError
+      ? `${utcDate(pendingCustomExpiryLeg.expiry)} 期权链加载失败：${pendingExpiryError}（点“立即刷新”或重选到期日重试）`
+      : `正在同步 ${utcDate(pendingCustomExpiryLeg.expiry)} 期权链合约，请稍候…`;
 
   const customDraft = validateCustomDraft(customLegs, customHedgeSide, customHedgeQty);
-  const customDraftKey = isManualCustom ? JSON.stringify({ legs: customDraft.legs, hedge: customDraft.hedge, err: customDraft.error }) : '';
+  const customDraftKey = isManualCustom
+    ? JSON.stringify({
+      legs: customDraft.legs,
+      hedge: customDraft.hedge,
+      err: customDraft.error,
+      pending: pendingCustomExpiryLeg ? `${pendingCustomExpiryLeg.key}:${pendingCustomExpiryLeg.expiry}` : '',
+    })
+    : '';
   const customMarketTick = market.data?.at ?? data?.market.at ?? 0;
   const customPositionTick = data?.positions?.at ?? 0;
   const customTrackedCount = data?.trackedGroups?.length ?? (data?.tracked.groupId ? 1 : 0);
 
   useEffect(() => {
-    if (!isManualCustom || !deskEnabled || activeTab !== 'desk' || customDraft.error !== null) {
+    if (!isManualCustom || !deskEnabled || activeTab !== 'desk' || customSyncProblem !== null || customDraft.error !== null) {
       customPreviewSeq.current += 1;
       setCustomPreviewState(prev => (prev.key === '' && prev.data === null && prev.error === null && !prev.loading) ? prev : { key: '', data: null, error: null, loading: false });
       return;
@@ -671,10 +703,10 @@ export function OptionsPage({ tab, hasDesk, hasIv, onExpired }: { tab: OptionsTa
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isManualCustom, deskEnabled, activeTab, customDraftKey, customMarketTick, customPositionTick, customTrackedCount]);
 
-  const customPreviewView = isManualCustom && customDraft.error === null && customPreviewState.key === customDraftKey ? customPreviewState.data : null;
+  const customPreviewView = isManualCustom && customSyncProblem === null && customDraft.error === null && customPreviewState.key === customDraftKey ? customPreviewState.data : null;
   const customPreview = customPreviewView?.preview ?? null;
-  const customPreviewError = isManualCustom && customDraft.error === null && customPreviewState.key === customDraftKey ? customPreviewState.error : null;
-  const customProblem = !isManualCustom ? null : customDraft.error ?? customPreviewError ?? customPreviewView?.riskProblem ?? null;
+  const customPreviewError = isManualCustom && customSyncProblem === null && customDraft.error === null && customPreviewState.key === customDraftKey ? customPreviewState.error : null;
+  const customProblem = !isManualCustom ? null : customSyncProblem ?? customDraft.error ?? customPreviewError ?? customPreviewView?.riskProblem ?? null;
 
   const busy = data?.busy === true;
   const tasks = data?.tasks ?? [];
@@ -694,7 +726,12 @@ export function OptionsPage({ tab, hasDesk, hasIv, onExpired }: { tab: OptionsTa
       setPlan(null); setPlanError(null);
     }
   }, [activeTab, strategy, quantity, m50Key, hedgeWanted, hedgeRatio, m50Stale, customDraftKey]);
-  const refresh = useCallback(() => { void state.refresh(); void market.refresh(); if (!isManualCustom) void previewRead.refresh(); }, [state, market, previewRead, isManualCustom]);
+  const refresh = useCallback(() => {
+    setExpiryRowErrors({});
+    void state.refresh();
+    void market.refresh();
+    if (!isManualCustom) void previewRead.refresh();
+  }, [state, market, previewRead, isManualCustom]);
 
   function pickContractRow(expiry: number, optionType: OptionType, targetStrike: number | null, excludeSymbols: ReadonlySet<string> = new Set()): ChainRow | null {
     const rows = rowsByExpiry[expiry] ?? (market.data?.expiry === expiry ? market.data.rows : []);
@@ -702,7 +739,7 @@ export function OptionsPage({ tab, hasDesk, hasIv, onExpired }: { tab: OptionsTa
     const typed = rows.filter(row => row.optionType === optionType && !excludeSymbols.has(row.symbol));
     const pool = typed.length ? typed : rows.filter(row => !excludeSymbols.has(row.symbol));
     if (!pool.length) return null;
-    const mid = targetStrike ?? market.data?.index ?? data?.health?.availableBalanceUsd ?? pool[Math.floor(pool.length / 2)]!.strike;
+    const mid = targetStrike ?? market.data?.index ?? pool[Math.floor(pool.length / 2)]!.strike;
     const spot = targetStrike ?? market.data?.index ?? mid;
     return pool.reduce((best, row) => Math.abs(row.strike - spot) < Math.abs(best.strike - spot) ? row : best);
   }
@@ -754,7 +791,15 @@ export function OptionsPage({ tab, hasDesk, hasIv, onExpired }: { tab: OptionsTa
 
   function updateCustomLegSelection(key: string, nextExpiry: number | null, nextStrike: number | null, nextType: OptionType) {
     setCustomImportNotice(null);
-    if (nextExpiry !== null && !rowsByExpiry[nextExpiry]?.length) ensureExpiryRows(nextExpiry);
+    if (nextExpiry !== null) {
+      setExpiryRowErrors(prev => {
+        if (!(nextExpiry in prev)) return prev;
+        const next = { ...prev };
+        delete next[nextExpiry];
+        return next;
+      });
+      if (!rowsByExpiry[nextExpiry]?.length) ensureExpiryRows(nextExpiry);
+    }
     setCustomLegs(current => current.map(leg => {
       if (leg.key !== key) return leg;
       const rows = nextExpiry !== null ? (rowsByExpiry[nextExpiry] ?? (market.data?.expiry === nextExpiry ? market.data.rows : [])) : [];
@@ -955,7 +1000,7 @@ export function OptionsPage({ tab, hasDesk, hasIv, onExpired }: { tab: OptionsTa
   const effectiveCloseGroupId = trackedGroups.length === 0 ? null : trackedGroups.some(group => group.groupId === selectedCloseGroup) ? selectedCloseGroup : trackedGroups[0]!.groupId;
   const activePreview = isManualCustom ? customPreview : preview;
   const canOpen = isManualCustom
-    ? !busy && riskChecked && customDraft.error === null && customPreview !== null && !customPreviewView?.riskProblem && !customPreviewState.loading && !customPreviewError && preparing === null
+    ? !busy && riskChecked && customSyncProblem === null && customDraft.error === null && customPreview !== null && !customPreviewView?.riskProblem && !customPreviewState.loading && !customPreviewError && preparing === null
     : !busy && riskChecked && preview !== null && !riskProblem && quantity !== null && preparing === null && trackedGroups.length === 0 && (!hedgeWanted || hedgeRatio !== null);
   const canClose = !busy && preparing === null && trackedGroups.length > 0;
   const plannedCustomTotal = sumCustomOptionQty(customLegs);

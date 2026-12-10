@@ -3420,6 +3420,6 @@ v0.237.0 精简页面时去掉了第 14 节的「账户资产」页签（后端�
 ### 79.5 验证
 
 - 类型检查与构建：`pnpm check`、`pnpm build:web` 通过。
-- 后端与前端定向测试：`node --test --test-reporter=dot test/dex-arb-adaptive.test.ts test/dex-l2-arb.test.ts`、`node --test --test-reporter=dot test/dex-l2-net-flip.test.ts test/dex-live.test.ts`、`node --test --test-reporter=dot web/test/varlighter-arb-form.test.mjs web/test/varlighter-arb-viz.test.mjs` 全部通过。
-- 双视口无头浏览器验收：`node --test --test-reporter=dot web/browser/varlighter-arb-loading.test.mjs`（`1280×800` 与 `390×844`）通过，验证 `4–10 bps` 预设与 `5 秒波幅熔断倍数 = 3` 控件、`基准 = max(...) + 遥测惩罚` 公式条、`含超额滑点 +6.4` 与 `惩罚期禁用（仅纯减仓）` 拆解正常渲染，0 控制台 error、0 CSP 违规、0 失败 `/api/varlighter/*` 请求、0 横向溢出、0 内联 `style=`。
-- 独立审查记录：（待 R3 首轮审查与复审完成后补入）
+- 后端与前端定向测试（基于 `1a7ced7f`）：`node --test --test-reporter=dot test/dex-arb-adaptive.test.ts test/dex-l2-arb.test.ts`、`node --test --test-reporter=dot test/dex-l2-net-flip.test.ts`、`node --test --test-reporter=dot test/dex-live.test.ts test/dex-live-net-close.test.ts test/dex-margin-guardian.test.ts test/dex-spread-hotpath.test.ts test/varlighter.test.ts test/dex-hyperliquid.test.ts test/dex-maker-paper.test.ts`、`node --test --test-reporter=dot web/test/varlighter-arb-form.test.mjs web/test/varlighter-arb-viz.test.mjs` 全部通过。
+- 双视口无头浏览器验收（`pnpm build:web` 后基于 `1a7ced7f`）：`node --test --test-reporter=dot web/browser/varlighter-arb-loading.test.mjs`（`1280×800` 与 `390×844`）通过，验证 `4–10 bps` 预设与 `5 秒波幅熔断倍数 = 3` 控件、`基准 = max(...) + 遥测惩罚` 公式条、`含超额滑点 +6.4` 与 `惩罚期禁用（仅纯减仓）` 拆解正常渲染，0 控制台 error、0 CSP 违规、0 失败 `/api/varlighter/*` 请求、0 横向溢出、0 内联 `style=`。
+- 独立审查记录：[docs/reviews/2026-12-10-dexspread-l2-flight-vol-fix.md](reviews/2026-12-10-dexspread-l2-flight-vol-fix.md)（首轮 `inherit` 审查发现 1 条 P1 / 2 条 P2 / 1 条 P3；修复提交 `1a7ced7f` 经二轮 `flash` 增量复审全部归零通过）。

@@ -163,7 +163,7 @@
 ## 6. 免 API 观察模式（`observeOnly`，`v0.261.0`）
 
 > 等级：**R3 高风险**（涉及实盘/模拟执行门禁、无凭据冷启动与热升级生命周期、未结清实盘账本保护、Worker 线程隔离）
-> 回滚基线：`v0.260.0`（回滚命令 `sudo bash install.sh --version v0.260.0`；不改 SQLite 表结构，无需数据迁移）
+> 回滚基线：`v0.260.1`（回滚命令 `sudo bash install.sh --version v0.260.1`；不改 SQLite 表结构，无需数据迁移）
 
 ### 6.1 行为与交互
 

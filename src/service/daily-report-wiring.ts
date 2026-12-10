@@ -649,6 +649,7 @@ export function buildDailyReportCollectors(input: DailyReportWiringInput): Daily
           const perf = safeCall(() => input.options!.performance());
           const ai = safeCall(() => input.options!.ai());
           const tracked = isObj(state) && isObj(state.tracked) ? state.tracked : null;
+          const trackedGroups = isObj(state) && Array.isArray(state.trackedGroups) ? state.trackedGroups : null;
           const health = isObj(state) && isObj(state.health) ? state.health : null;
           const reconciliation = isObj(state) && isObj(state.reconciliation) ? state.reconciliation : null;
           const market = isObj(state) && isObj(state.market) ? state.market : null;
@@ -657,9 +658,17 @@ export function buildDailyReportCollectors(input: DailyReportWiringInput): Daily
               busy: boolOrNull(state.busy),
               rfqActive: boolOrNull(state.rfqActive),
               tracked: tracked ? {
-                active: Boolean(tracked.groupId),
+                active: trackedGroups ? trackedGroups.length > 0 : Boolean(tracked.groupId),
                 mode: strOrNull(tracked.mode),
                 legCount: Array.isArray(tracked.legs) ? tracked.legs.length : 0,
+                groupCount: trackedGroups ? trackedGroups.length : (tracked.groupId ? 1 : 0),
+                ...(trackedGroups ? {
+                  groups: trackedGroups.filter(isObj).map(g => ({
+                    groupId: strOrNull(g.groupId),
+                    mode: strOrNull(g.mode),
+                    legCount: Array.isArray(g.legs) ? g.legs.length : 0,
+                  })),
+                } : {}),
               } : null,
               positionCount: isObj(state.positions) && Array.isArray(state.positions.rows) ? state.positions.rows.length : 0,
               positionsError: cleanText(state.positionsError),

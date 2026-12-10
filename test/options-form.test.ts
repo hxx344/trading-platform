@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { ContractError } from '../src/contracts.ts';
 import type { OptionsEngine } from '../src/options/engine.ts';
 import { optionsViews } from '../src/service/options.ts';
-import { autoOpenConfirm, chainLegSummary, chainLines, chainStrikeRefs, defaultMarketExpiry, fallbackStrategyExpiry, formatDte, formatExpiryOption, hedgePlanLines, hedgeTaskLine, marketPath, parseHedgeRatio, legWord, m50Summary, rfqStrategyLabel, resolveChainRequestExpiry, resolveViewingExpiry, stickyStrategyExpiry, strategyLegsText, strategyName, quoteFingerprint, quoteSecondsLeft, rfqCreateBody, rfqCreateProblem, rfqExecuteBody, rfqOpen, coverageLine, groupLabel, markedRows, performanceStatus, plotRows, plotTick, utcMinute, selectedSeries, orderState, parseQuantity, payoffCurve, planBody, scheduleTime, startBody, startRefused, takerAvailable, planFigures, planLimit, taskSummary } from '../web/src/options-form.ts';
+import { autoOpenConfirm, chainLegSummary, chainLines, chainStrikeRefs, defaultMarketExpiry, fallbackStrategyExpiry, formatDte, formatExpiryOption, hedgePlanLines, hedgeTaskLine, marketPath, normalizeTrackedGroups, parseHedgeRatio, legWord, m50Summary, rfqStrategyLabel, resolveChainRequestExpiry, resolveViewingExpiry, stickyStrategyExpiry, strategyLegsText, strategyName, quoteFingerprint, quoteSecondsLeft, rfqCreateBody, rfqCreateProblem, rfqExecuteBody, rfqOpen, coverageLine, groupLabel, markedRows, performanceStatus, plotRows, plotTick, utcMinute, selectedSeries, orderState, parseQuantity, payoffCurve, planBody, scheduleTime, startBody, startRefused, takerAvailable, planFigures, planLimit, taskSummary } from '../web/src/options-form.ts';
 import type { ChainRow, Execution, OrderRow, PerformanceGroup, PerformanceView, Plan, PreviewLeg, RfqQuote, Task } from '../web/src/options-types.ts';
 
 const PLAN: Plan = {
@@ -26,7 +26,14 @@ test('期权页面表单：数量只收正数（最多 8 位小数），计划�
   const { calls, views } = captured();
   await views.plan(planBody('open', '0.5', 'short_strangle'));
   await views.plan(planBody('close', '0.5', 'iron_condor'));
-  assert.deepEqual(calls, [{ operation: 'open', quantity: '0.5', mode: 'short_strangle' }, { operation: 'close' }]);
+  await views.plan(planBody('close', '0.5', 'iron_condor', null, 'group0001'));
+  assert.deepEqual(calls, [
+    { operation: 'open', quantity: '0.5', mode: 'short_strangle' },
+    { operation: 'close' },
+    { operation: 'close', groupId: 'group0001' },
+  ]);
+  assert.equal(normalizeTrackedGroups(null).length, 0);
+  assert.equal(normalizeTrackedGroups({ tracked: { groupId: 'legacy01', mode: 'ai_custom', legs: [{ symbol: 'BTC-15NOV26-100000-C', side: 'Buy', size: '0.1' }] } }).length, 1);
 
   const kept = startBody(PLAN, 'req-0000-0001', '');
   assert.ok('body' in kept);
@@ -37,7 +44,7 @@ test('期权页面表单：数量只收正数（最多 8 位小数），计划�
   const closing = startBody({ ...PLAN, operation: 'close', minNetIncomeUsd: null, maxNetCostUsd: 40 }, 'req-0000-0003', '-5');
   assert.ok('body' in closing && closing.body.maxNetCostUsd === -5 && !('minNetIncomeUsd' in closing.body));
   await views.start(closing.body);
-  assert.equal(calls.length, 5);
+  assert.equal(calls.length, 6);
   for (const bad of ['abc', '1e3', '99999999', '--1']) assert.ok('error' in startBody(PLAN, 'req-0000-0004', bad));
 });
 

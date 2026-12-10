@@ -2,7 +2,7 @@
 // start bodies, the net limit typed in the confirmation, the expiry payoff curve, the chain rows around the index and the
 // per-task progress and amounts. Rules and wording follow the workbench Greeks page (modules/greeks/app/static/app.js,
 // 2f0593d).
-import type { ChainRow, Execution, Hedge, PlanHedge, M50View, OptionsState, OrderRow, PerformanceGroup, PerformancePoint, PerformanceSeries, PerformanceView, Plan, Preview, PreviewLeg, ScheduleView, StrategyMode, Task, TaskStatus, TaskStrategyMode, RfqQuote, RfqRecord, RfqView } from './options-types.ts';
+import type { ChainRow, Execution, Hedge, PlanHedge, M50View, OptionsState, OrderRow, PerformanceGroup, PerformancePoint, PerformanceSeries, PerformanceView, Plan, Preview, PreviewLeg, ScheduleView, StrategyMode, Task, TaskStatus, TaskStrategyMode, TrackedGroupView, RfqQuote, RfqRecord, RfqView } from './options-types.ts';
 
 export const ACTIVE_STATUSES: readonly TaskStatus[] = ['accepted', 'running', 'stopping', 'recovering', 'recovery_needed'];
 export const isActive = (task: Pick<Task, 'status'>): boolean => ACTIVE_STATUSES.includes(task.status);
@@ -36,8 +36,38 @@ export function parseQuantity(text: string): string | null {
 }
 
 /** hedgeRatioPct: M50 opening only, the BTC perpetual as a percentage of the option quantity; null leaves it out. */
-export function planBody(operation: 'open' | 'close', quantity: string, mode: StrategyMode, hedgeRatioPct: number | null = null): Record<string, unknown> {
-  return operation === 'open' ? { operation, quantity, mode, ...(mode === 'trend_m50' && hedgeRatioPct !== null ? { hedgeRatioPct } : {}) } : { operation };
+export function planBody(
+  operation: 'open' | 'close',
+  quantity: string,
+  mode: StrategyMode,
+  hedgeRatioPct: number | null = null,
+  closeGroupId: string | null = null,
+): Record<string, unknown> {
+  if (operation === 'open') {
+    return { operation, quantity, mode, ...(mode === 'trend_m50' && hedgeRatioPct !== null ? { hedgeRatioPct } : {}) };
+  }
+  return closeGroupId ? { operation, groupId: closeGroupId } : { operation };
+}
+
+/** Normalizes tracked groups from new multi-group state or legacy single-group `state.tracked`. */
+export function normalizeTrackedGroups(
+  state: Pick<OptionsState, 'tracked' | 'trackedGroups'> | null | undefined,
+): TrackedGroupView[] {
+  if (!state) return [];
+  if (Array.isArray(state.trackedGroups)) return state.trackedGroups;
+  if (state.tracked.groupId && state.tracked.legs.length) {
+    return [{
+      groupId: state.tracked.groupId,
+      mode: state.tracked.mode,
+      acceptedAt: null,
+      aiProposalId: null,
+      riskType: null,
+      reservedMarginUsd: null,
+      reservedLossUsd: null,
+      legs: state.tracked.legs.map(leg => ({ symbol: leg.symbol, side: leg.side, size: leg.size, expiry: null })),
+    }];
+  }
+  return [];
 }
 
 export const HEDGE_PRESETS = ['25', '50', '75', '100'] as const;

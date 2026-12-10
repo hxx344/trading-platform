@@ -71,10 +71,22 @@ export const AI_RUN_STATUS_LABEL: Record<AiRunStatus, string> = {
 };
 
 /** Builds the POST /api/options/plans body for an actionable AI proposal (never sends raw legs from client). */
-export function aiPlanBody(proposal: Pick<AiProposalRecord, 'id' | 'output'>): Record<string, unknown> | null {
+export function aiPlanBody(
+  proposal: Pick<AiProposalRecord, 'id' | 'output'>,
+  targetGroupId?: string | null,
+): Record<string, unknown> | null {
   if (proposal.output.action === 'open') return { operation: 'open', mode: 'ai_custom', proposalId: proposal.id };
-  if (proposal.output.action === 'close') return { operation: 'close' };
+  if (proposal.output.action === 'close') {
+    const groupId = targetGroupId ?? (proposal.output.closeGroupId && proposal.output.closeGroupId !== 'all' ? proposal.output.closeGroupId : null);
+    return groupId ? { operation: 'close', groupId } : { operation: 'close' };
+  }
   return null;
+}
+
+export function aiCloseTargetLabel(closeGroupId: string | null | undefined): string {
+  if (closeGroupId === 'all') return '全部剩余跟踪组合（逐组手动确认）';
+  if (closeGroupId) return `组合 #${closeGroupId}`;
+  return '当前跟踪组合';
 }
 
 /** Single-expiry open proposals can reuse the standard expiry PayoffChart; cross-expiry combos cannot. */

@@ -1,5 +1,5 @@
 // Shapes for GET/POST /api/options/ai/* (server: src/options/ai-service.ts and src/options/ai-schema.ts).
-import type { AccountHealth, CustomRiskType, GreeksSummary, OptionType, Side, TaskStrategyMode } from './options-types.ts';
+import type { AccountHealth, CustomRiskType, GreeksSummary, OptionType, Side, TaskStrategyMode, TrackedGroupView } from './options-types.ts';
 
 export type AiAction = 'open' | 'close' | 'hold' | 'wait';
 export type AiConfidence = 'high' | 'medium' | 'low';
@@ -18,6 +18,7 @@ export interface AiLegDraft {
 
 export interface AiModelOutput {
   action: AiAction;
+  closeGroupId?: string | null;
   title: string;
   strategyLabel: string;
   direction: AiDirection;
@@ -142,6 +143,7 @@ export interface AiMemoryEntry {
   proposalId: string;
   createdAt: number;
   action: AiAction;
+  closeGroupId?: string | null;
   status: AiProposalStatus;
   title: string;
   strategyLabel: string;
@@ -157,6 +159,10 @@ export interface AiMemory {
   lastTakeProfit: string | null;
   lastInvalidation: string | null;
   recent: AiMemoryEntry[];
+}
+
+export interface AiTrackedGroupSummary extends TrackedGroupView {
+  originProposal: { id: string; title: string; strategyLabel: string } | null;
 }
 
 export interface OptionsAiView {
@@ -175,6 +181,7 @@ export interface OptionsAiView {
   account: {
     account: string;
     tracked: { groupId: string | null; mode: TaskStrategyMode | null; legs: { symbol: string; side: Side; size: string }[] };
+    trackedGroups?: AiTrackedGroupSummary[];
     positionCount: number;
     greeks: GreeksSummary;
     health: AccountHealth | null;

@@ -10,6 +10,7 @@ import type { FlashView } from '../news/feed.ts';
 import type { AccountHealth, Position, summarizeGreeks } from './account.ts';
 type GreeksSummary = ReturnType<typeof summarizeGreeks>;
 import type { OptionsClient } from './client.ts';
+import type { TrackedGroupView } from './engine.ts';
 import { QUOTE_STALE_MS, type ChainSnapshot, type OptionMarket, type OptionRow } from './market.ts';
 import {
   CUSTOM_MAX_EXPIRY_MS,
@@ -20,8 +21,9 @@ import {
   type CustomLegInput,
   type CustomRiskType,
   type Estimates,
+  type Side,
 } from './strategy.ts';
-import { buildAiPrompt, type BuildContextInput } from './ai-context.ts';
+import { buildAiPrompt, type BuildContextInput, type TrackedGroupContext } from './ai-context.ts';
 import { createAgyCliRunner, type AiRunner } from './ai-runner.ts';
 import {
   AI_PROPOSAL_JSON_SCHEMA,
@@ -31,6 +33,7 @@ import {
   proposalFingerprint,
   type AiAuthStatus,
   type AiMemory,
+  type AiModelOutput,
   type AiProposalRecord,
   type AiRunRecord,
   type AiSettings,
@@ -62,6 +65,7 @@ export interface OptionsAiStateReader {
     busy: boolean;
     rfqActive: boolean;
     tracked: { groupId: string | null; mode: string | null; legs: { symbol: string; side: string; size: string }[] };
+    trackedGroups?: TrackedGroupView[];
     positions: { rows: Position[]; at: number } | null;
     greeks: GreeksSummary;
     health: AccountHealth | null;
@@ -129,11 +133,101 @@ export function createOptionsAiService(options: OptionsAiServiceOptions) {
     return null;
   }
 
+  function readTrackedGroups(state: ReturnType<OptionsAiStateReader['stateView']>): TrackedGroupView[] {
+    if (Array.isArray(state.trackedGroups)) return state.trackedGroups;
+    if (state.tracked.groupId && state.tracked.legs.length) {
+      return [{
+        groupId: state.tracked.groupId,
+        mode: state.tracked.mode as TrackedGroupView['mode'],
+        acceptedAt: null,
+        aiProposalId: null,
+        riskType: null,
+        reservedMarginUsd: null,
+        reservedLossUsd: null,
+        legs: state.tracked.legs.map(leg => ({
+          symbol: leg.symbol,
+          side: leg.side as Side,
+          size: leg.size,
+          expiry: null,
+        })),
+      }];
+    }
+    return [];
+  }
+
+  function lookupOriginProposal(proposalId: string | null): AiProposalRecord | null {
+    if (!proposalId || !store.available) return null;
+    try { return store.getProposal(proposalId); }
+    catch { return null; }
+  }
+
+  function buildTrackedGroupContexts(state: ReturnType<OptionsAiStateReader['stateView']>): TrackedGroupContext[] {
+    const groups = readTrackedGroups(state);
+    const posBySymbol = new Map((state.positions?.rows ?? []).map(pos => [pos.symbol, pos]));
+    return groups.map(group => {
+      const origin = lookupOriginProposal(group.aiProposalId);
+      return {
+        groupId: group.groupId,
+        mode: group.mode,
+        acceptedAt: group.acceptedAt,
+        aiProposalId: group.aiProposalId,
+        riskType: group.riskType,
+        reservedMarginUsd: group.reservedMarginUsd,
+        reservedLossUsd: group.reservedLossUsd,
+        legs: group.legs.map(leg => {
+          const pos = posBySymbol.get(leg.symbol);
+          return {
+            symbol: leg.symbol,
+            side: leg.side,
+            size: leg.size,
+            expiry: leg.expiry,
+            avgPrice: pos?.avgPrice ?? null,
+            markPrice: pos?.markPrice ?? null,
+            unrealisedPnl: pos?.unrealisedPnl ?? null,
+          };
+        }),
+        originProposal: origin ? {
+          id: origin.id,
+          title: origin.output.title,
+          strategyLabel: origin.output.strategyLabel,
+          thesis: origin.output.thesis,
+          takeProfitCondition: origin.output.takeProfitCondition,
+          invalidationCondition: origin.output.invalidationCondition,
+        } : null,
+      };
+    });
+  }
+
+  function checkSymbolOverlap(
+    legs: readonly Pick<CustomLegInput, 'symbol'>[],
+    groups: readonly TrackedGroupView[],
+    positions: readonly Position[],
+  ): string[] {
+    const errors: string[] = [];
+    const trackedOwner = new Map<string, string>();
+    for (const group of groups) {
+      for (const leg of group.legs) {
+        if (!trackedOwner.has(leg.symbol)) trackedOwner.set(leg.symbol, group.groupId);
+      }
+    }
+    const exchangeSymbols = new Set(positions.map(pos => pos.symbol));
+    for (const leg of legs) {
+      const owner = trackedOwner.get(leg.symbol);
+      if (owner) {
+        errors.push(`合约 ${leg.symbol} 已在跟踪组合 ${owner} 中，同合约不允许跨组复用`);
+      } else if (exchangeSymbols.has(leg.symbol)) {
+        errors.push(`合约 ${leg.symbol} 交易所已有持仓，为防仓位合并冲突暂不允许开仓`);
+      }
+    }
+    return errors;
+  }
+
   /** Evaluates a proposal against the latest Bybit chain, lot rules, expiries, account busy state and risk budgets. */
   function evaluateProposalLive(proposal: AiProposalRecord, settings: AiSettings, at = now()): LiveProposalEvaluation {
     const limits = effectiveLimits(settings);
     const blockers: string[] = [];
     const state = engine.stateView();
+    const groups = readTrackedGroups(state);
     const snapshot = market.snapshot();
     const stale = !snapshot || at < snapshot.at || at - snapshot.at > QUOTE_STALE_MS;
 
@@ -146,12 +240,21 @@ export function createOptionsAiService(options: OptionsAiServiceOptions) {
       return { executable: false, blockers: ['当前建议为持有或观望，无需下单'], evaluation: null, effectiveLimits: limits };
     }
     if (proposal.output.action === 'close') {
-      if (!state.tracked.legs.length) blockers.push('当前没有可平仓的跟踪策略持仓');
+      if (!groups.length) {
+        blockers.push('当前没有可平仓的跟踪策略持仓');
+      } else {
+        const target = proposal.output.closeGroupId ?? (groups.length === 1 ? groups[0]!.groupId : null);
+        if (!target) {
+          blockers.push('当前有多组跟踪持仓，该平仓提案未指定目标组合');
+        } else if (target !== 'all' && !groups.some(group => group.groupId === target)) {
+          blockers.push(`目标组合 ${target} 已不在当前跟踪组合中`);
+        }
+      }
       return { executable: blockers.length === 0, blockers, evaluation: null, effectiveLimits: limits };
     }
 
-    // action === 'open'
-    if (state.tracked.legs.length > 0) blockers.push('已有跟踪中的期权策略，先平仓再开新仓');
+    // action === 'open': concurrent groups allowed as long as no contract symbol overlaps tracked or exchange positions.
+    blockers.push(...checkSymbolOverlap(proposal.output.legs, groups, state.positions?.rows ?? []));
     let evaluation: CustomComboEvaluation | null = null;
     if (snapshot) {
       const bySymbol = new Map(snapshot.rows.map(row => [row.symbol, row]));
@@ -283,6 +386,7 @@ export function createOptionsAiService(options: OptionsAiServiceOptions) {
         proposalId: proposal.id,
         createdAt: proposal.createdAt,
         action: proposal.output.action,
+        ...(proposal.output.closeGroupId ? { closeGroupId: proposal.output.closeGroupId } : {}),
         status: proposal.status,
         title: proposal.output.title,
         strategyLabel: proposal.output.strategyLabel,
@@ -317,7 +421,11 @@ export function createOptionsAiService(options: OptionsAiServiceOptions) {
     if (state.lastFingerprint === proposal.fingerprint && state.lastAt !== null && at - state.lastAt < NOTIFY_DEDUP_MS) return;
     const legsText = proposal.output.action === 'open'
       ? proposal.output.legs.map(leg => `${leg.side} ${leg.qty} ${leg.symbol}`).join('、')
-      : '平掉当前跟踪持仓';
+      : proposal.output.closeGroupId === 'all'
+        ? '平掉全部跟踪持仓（逐组确认）'
+        : proposal.output.closeGroupId
+          ? `平掉跟踪组合 ${proposal.output.closeGroupId}`
+          : '平掉当前跟踪持仓';
     postNotice(`期权 AI 提案：${proposal.output.action === 'open' ? '建议开仓' : '建议平仓'}（${proposal.output.strategyLabel}，${legsText}）— ${proposal.output.title}，请到期权「AI 提案」页核对并手动确认`);
     safeStoreWrite('通知状态写入', () => store.saveNotifyState({ ...state, lastFingerprint: proposal.fingerprint, lastAt: at }));
   }
@@ -387,6 +495,7 @@ export function createOptionsAiService(options: OptionsAiServiceOptions) {
         greeks: state.greeks,
         health: state.health,
         tracked: state.tracked,
+        trackedGroups: buildTrackedGroupContexts(state),
         news,
         memory: store.loadMemory(),
         settings,
@@ -425,7 +534,7 @@ export function createOptionsAiService(options: OptionsAiServiceOptions) {
       }
 
       clearAuthExpired(finishedAt);
-      let output;
+      let output: AiModelOutput;
       try { output = parseAiModelOutput(result.output); }
       catch (error) {
         const message = describe(error);
@@ -443,19 +552,32 @@ export function createOptionsAiService(options: OptionsAiServiceOptions) {
       const latestSettings = store.loadSettings().settings;
       const fresh = market.snapshot() ?? snapshot;
       const latestState = engine.stateView();
+      const latestGroups = readTrackedGroups(latestState);
       let validationErrors: string[] = [];
       let riskType: CustomRiskType | null = null;
       let crossExpiry = false;
       if (output.action === 'open') {
         const checked = validateProposalStructure(output.legs, fresh, latestSettings, finishedAt);
-        validationErrors = checked.errors;
+        validationErrors = [
+          ...new Set([
+            ...checked.errors,
+            ...checkSymbolOverlap(output.legs, latestGroups, latestState.positions?.rows ?? []),
+          ]),
+        ];
         riskType = checked.riskType;
         crossExpiry = checked.crossExpiry;
-        if (latestState.tracked.legs.length > 0) {
-          validationErrors = [...new Set([...validationErrors, '已有跟踪中的期权策略，先平仓再开新仓'])];
+      } else if (output.action === 'close') {
+        if (!latestGroups.length) {
+          validationErrors = ['当前没有可平仓的跟踪策略持仓'];
+        } else if (!output.closeGroupId) {
+          if (latestGroups.length === 1) {
+            output = { ...output, closeGroupId: latestGroups[0]!.groupId };
+          } else {
+            validationErrors = ['当前有多组跟踪持仓，平仓提案须指定目标组合编号或 all'];
+          }
+        } else if (output.closeGroupId !== 'all' && !latestGroups.some(group => group.groupId === output.closeGroupId)) {
+          validationErrors = [`平仓目标组合 ${output.closeGroupId} 不在当前跟踪组合中`];
         }
-      } else if (output.action === 'close' && !latestState.tracked.legs.length) {
-        validationErrors = ['当前没有可平仓的跟踪策略持仓'];
       }
 
       const proposalId = newId().slice(0, 16);
@@ -467,7 +589,7 @@ export function createOptionsAiService(options: OptionsAiServiceOptions) {
         expiresAt: finishedAt + ttlMs,
         trigger,
         status: validationErrors.length ? 'invalid' : 'active',
-        fingerprint: proposalFingerprint(output.action, output.legs),
+        fingerprint: proposalFingerprint(output.action, output.legs, output.closeGroupId),
         output,
         snapshotIndex: fresh.index,
         snapshotAt: fresh.at,
@@ -606,11 +728,25 @@ export function createOptionsAiService(options: OptionsAiServiceOptions) {
     });
   }
 
-  /** Marks an active close proposal as executed when the user confirms a manual close task. */
-  function markCloseExecuted(taskId: string): void {
+  /** Marks an active close proposal as executed when the user confirms a manual close task for its target group(s). */
+  function markCloseExecuted(taskId: string, openingGroup?: string | null): void {
     if (!store.available) return;
     const active = store.listProposals(5).find(item => item.status === 'active' && item.output.action === 'close');
-    if (active) markExecuted(active.id, taskId);
+    if (!active) return;
+    const groups = readTrackedGroups(engine.stateView());
+    const target = active.output.closeGroupId ?? (groups.length === 1 ? groups[0]!.groupId : null);
+    if (target === 'all') {
+      const remaining = openingGroup ? groups.filter(group => group.groupId !== openingGroup) : [];
+      if (remaining.length === 0) {
+        markExecuted(active.id, taskId);
+      } else {
+        updateMemoryWith(active, `已提交平仓组合 ${openingGroup}（任务 ${taskId}），仍有 ${remaining.length} 组待平`);
+      }
+      return;
+    }
+    if (target && (!openingGroup || openingGroup === target)) {
+      markExecuted(active.id, taskId);
+    }
   }
 
   async function tick(): Promise<void> {
@@ -658,6 +794,13 @@ export function createOptionsAiService(options: OptionsAiServiceOptions) {
       account: {
         account: state.account,
         tracked: state.tracked,
+        trackedGroups: readTrackedGroups(state).map(group => {
+          const origin = lookupOriginProposal(group.aiProposalId);
+          return {
+            ...group,
+            originProposal: origin ? { id: origin.id, title: origin.output.title, strategyLabel: origin.output.strategyLabel } : null,
+          };
+        }),
         positionCount: state.positions?.rows.length ?? 0,
         greeks: state.greeks,
         health: state.health,

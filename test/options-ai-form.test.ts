@@ -7,6 +7,7 @@ import { formatPlanLimit, payoffCurve, startBody, strategyName } from '../web/sr
 import { parseAiSettingsInput } from '../src/options/ai-schema.ts';
 import {
   aiCanShowPayoff,
+  aiCloseTargetLabel,
   aiDraftDirty,
   aiPayoffPreview,
   aiPlanBody,
@@ -89,6 +90,12 @@ test('aiPlanBody 与到期盈亏图判定：仅传 proposalId，跨期不画单�
     proposalId: 'abcd1234abcd1234',
   });
   assert.deepEqual(aiPlanBody({ id: 'abcd1234abcd1234', output: { action: 'close' } as never }), { operation: 'close' });
+  assert.deepEqual(aiPlanBody({ id: 'abcd1234abcd1234', output: { action: 'close', closeGroupId: 'group1111' } as never }), { operation: 'close', groupId: 'group1111' });
+  assert.deepEqual(aiPlanBody({ id: 'abcd1234abcd1234', output: { action: 'close', closeGroupId: 'all' } as never }), { operation: 'close' });
+  assert.deepEqual(aiPlanBody({ id: 'abcd1234abcd1234', output: { action: 'close', closeGroupId: 'all' } as never }, 'group2222'), { operation: 'close', groupId: 'group2222' });
+  assert.equal(aiCloseTargetLabel('all'), '全部剩余跟踪组合（逐组手动确认）');
+  assert.equal(aiCloseTargetLabel('group1111'), '组合 #group1111');
+  assert.equal(aiCloseTargetLabel(null), '当前跟踪组合');
   assert.equal(aiPlanBody({ id: 'abcd1234abcd1234', output: { action: 'wait' } as never }), null);
 
   const single = sampleEval(false);

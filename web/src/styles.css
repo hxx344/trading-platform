@@ -1027,6 +1027,18 @@ table.data.module-switch-table td.module-switch-name>small{display:block;margin-
 .options-desk .ai-memory-box h4,.options-desk .ai-history-block h4{margin:0 0 6px;font-size:.8125rem;color:var(--text-secondary)}
 .options-desk .ai-memory-box p{margin:3px 0}
 .options-desk .ai-history-block{display:flex;flex-direction:column;gap:6px;min-width:0}
+.options-desk .tracked-groups-list,.options-desk .ai-tracked-grid{display:flex;flex-direction:column;gap:10px;min-width:0}
+.options-desk .tracked-group-card,.options-desk .ai-tracked-item{display:flex;flex-direction:column;gap:8px;padding:10px 12px;border:1px solid var(--line);border-radius:var(--radius-sm);background:var(--surface-2);min-width:0}
+.options-desk .tracked-group-head{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;min-width:0}
+.options-desk .tracked-group-meta{display:flex;flex-wrap:wrap;align-items:center;gap:6px;font-size:.78rem;color:var(--text-secondary);min-width:0;overflow-wrap:anywhere}
+.options-desk .tracked-group-meta strong{color:var(--text-primary);font-family:var(--font-mono);font-weight:600}
+.options-desk .tracked-group-legs{display:flex;flex-wrap:wrap;gap:6px;min-width:0}
+.options-desk .tracked-leg-chip{display:inline-flex;align-items:center;gap:4px;padding:2px 8px;border:1px solid var(--surface-5);border-radius:var(--radius-sm);background:var(--surface-1);font-family:var(--font-mono);font-size:.75rem;color:var(--text-primary);max-width:100%;overflow-wrap:anywhere}
+.options-desk .tracked-group-close{width:auto;min-height:30px;padding:4px 10px;font-size:.75rem;margin-top:0}
+.options-desk .ai-close-target{margin:0;padding:8px 12px;border:1px solid var(--accent-border);border-radius:var(--radius-sm);background:var(--accent-subtle);color:var(--text-primary);font-size:.8125rem;line-height:1.5;overflow-wrap:anywhere}
+.options-desk .close-group-field{display:flex;flex-direction:column;gap:4px;min-width:0}
+.options-desk .close-group-field label{font-size:.75rem;color:var(--text-secondary)}
+.options-desk .close-group-field select{width:100%;min-width:0;height:34px;padding:4px 8px;border:1px solid var(--surface-5);border-radius:var(--radius-sm);background:var(--surface-1);color:var(--text-primary);font-family:var(--font-mono);font-size:.78rem}
 @media (max-width:960px){
   .options-desk .ai-kpis{grid-template-columns:repeat(2,minmax(0,1fr))}
   .options-desk .ai-form-grid{grid-template-columns:repeat(2,minmax(0,1fr))}

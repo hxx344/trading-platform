@@ -225,6 +225,74 @@ test('期权 AI HTTP 端到端：鉴权、只读令牌拦截、禁止伪造腿�
     // The end-of-task hook ran for both tasks; only an end state without any fill hands a proposal back.
     assert.deepEqual(finishedWith, ['failed', 'completed']);
     assert.deepEqual((['accepted', 'running', 'stopping', 'recovering', 'recovery_needed', 'completed', 'partial', 'stopped', 'failed'] as const).filter(status => endedUnfilled({ status })), ['stopped', 'failed']);
+
+    // 8) Multi-group HTTP contract: open a 2nd concurrent AI group on puts, validate close groupId rules, close only group 1
+    const NEAR_PUT = symbolOf(96_000, 'P', '15NOV26');
+    const FAR_PUT = symbolOf(92_000, 'P', '22NOV26');
+    const p2Id = '2222444466668888';
+    aiStore.saveProposal({
+      id: p2Id,
+      runId: 'run2222222222222',
+      createdAt: clock,
+      expiresAt: clock + 86_400_000,
+      trigger: 'manual',
+      status: 'active',
+      fingerprint: 'fp-second-group-00000001',
+      output: {
+        action: 'open',
+        closeGroupId: null,
+        title: '第二组看跌对角',
+        strategyLabel: '跨期看跌对角价差',
+        direction: 'neutral',
+        confidence: 'medium',
+        marketAssessment: '下方偏度高',
+        thesis: '独立新增第二组',
+        takeProfitCondition: '浮盈 40%',
+        invalidationCondition: '跌破 90k',
+        riskNotes: '控制总仓位',
+        legs: [
+          { symbol: NEAR_PUT, side: 'Sell', qty: '0.1', rationale: '卖近月 Put' },
+          { symbol: FAR_PUT, side: 'Buy', qty: '0.1', rationale: '买远月 Put' },
+        ],
+      },
+      snapshotIndex: 100_000,
+      snapshotAt: clock,
+      riskType: 'calendar_covered',
+      crossExpiry: true,
+      validationErrors: [],
+      taskId: null,
+      ignoredAt: null,
+      executedAt: null,
+    }, { supersedeOthers: true });
+
+    // Open group 2 while group 1 is still tracked
+    const plan2Res = await post('/api/options/plans', { operation: 'open', mode: 'ai_custom', proposalId: p2Id });
+    assert.equal(plan2Res.status, 200);
+    const plan2 = await plan2Res.json() as { planId: string };
+    const task2Res = await post('/api/options/tasks', { planId: plan2.planId, requestId: 'http-ai-manual-02', confirmLive: true });
+    assert.equal(task2Res.status, 200);
+    const { taskId: task2Id } = await task2Res.json() as { taskId: string };
+    await until(() => engine.state().tasks[task2Id]?.status === 'completed');
+
+    // Validation checks on groupId parameter
+    assert.equal((await post('/api/options/plans', { operation: 'open', groupId: taskId })).status, 400);
+    assert.equal((await post('/api/options/plans', { operation: 'close', groupId: 'bad!' })).status, 400);
+    const missingGroup = await post('/api/options/plans', { operation: 'close' });
+    assert.equal(missingGroup.status, 409);
+    assert.equal((await missingGroup.json() as { code: string }).code, 'group_required');
+
+    // Close only group 1 -> group 2 stays tracked
+    const close1Res = await post('/api/options/plans', { operation: 'close', groupId: taskId });
+    assert.equal(close1Res.status, 200);
+    const close1Plan = await close1Res.json() as { planId: string; closeGroupId: string };
+    assert.equal(close1Plan.closeGroupId, taskId);
+    const close1TaskRes = await post('/api/options/tasks', { planId: close1Plan.planId, requestId: 'http-ai-close-01', confirmLive: true });
+    assert.equal(close1TaskRes.status, 200);
+    const { taskId: close1TaskId } = await close1TaskRes.json() as { taskId: string };
+    await until(() => engine.state().tasks[close1TaskId]?.status === 'completed');
+
+    const stateAfter = await (await get('/api/options/state')).json() as { trackedGroups: { groupId: string }[] };
+    assert.deepEqual(stateAfter.trackedGroups.map(g => g.groupId), [task2Id]);
   } finally {
     await new Promise(resolve => server.close(resolve));
     await ai.close();

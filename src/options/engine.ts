@@ -93,6 +93,18 @@ export interface Plan {
   riskType?: CustomRiskType;
   crossExpiry?: boolean;
   maxLossUsd?: number | null;
+  /** Resolved tracked opening group targeted by a close plan. */
+  closeGroupId?: string;
+}
+export interface TrackedGroupView {
+  groupId: string;
+  mode: TaskStrategyMode | null;
+  acceptedAt: number | null;
+  aiProposalId: string | null;
+  riskType: CustomRiskType | null;
+  reservedMarginUsd: number | null;
+  reservedLossUsd: number | null;
+  legs: { symbol: string; side: Side; size: string; expiry: number | null }[];
 }
 interface SavedPlan {
   plan: Plan; feeContext: FeeContext; closeFingerprint: string | null; instrumentFingerprint: string;
@@ -140,7 +152,10 @@ interface ArchivedFills { qty: bigint; orderId: string; conflict: boolean }
 export interface Schedule { enabled: boolean | null; /** When the page last turned it on (null: config or off). */ enabledAt: number | null; lastOpenWeek: string | null; attemptWeek: string | null; lastError: string | null; lastAttemptAt: number | null; notifiedWeek: string | null }
 export interface OptionsState {
   uid: string; tasks: Record<string, Task>; journal: Record<string, JournalEntry>;
-  tracked: { groupId: string | null; sizes: Record<string, string> }; pmBaseline: PmBaseline | null; executions: ExecutionRecord[];
+  tracked: { groupId: string | null; sizes: Record<string, string> };
+  /** Multi-group tracked positions (openingGroupId -> { 'symbol|side': qty }); tracked stays a deterministic projection for rollback compatibility. */
+  trackedGroups: Record<string, Record<string, string>>;
+  pmBaseline: PmBaseline | null; executions: ExecutionRecord[];
   /** Added in v0.13 (G2a); a document without it starts with the defaults. */
   schedule: Schedule;
   /** 组合询价 (G2c, v0.17): the latest RFQ; null or absent when there has been none. */
@@ -181,6 +196,8 @@ export interface EngineOptions {
 }
 export interface PlanRequest {
   operation: Operation; quantity?: string; mode?: TaskStrategyMode;
+  /** Close a specific tracked group when multiple groups are active (optional when only 1 group is tracked). */
+  groupId?: string;
   /** M50 opening only: also open the BTC perpetual, this percentage of the option quantity. */
   hedgeRatioPct?: number;
   /** Server-resolved custom legs for mode === 'ai_custom' (never trusted from raw client input). */
@@ -212,13 +229,67 @@ export function isoWeek(ms: number): string {
   return `${year}-W${String(Math.floor((thursday - Date.UTC(year, 0, 1)) / 86_400_000 / 7) + 1).padStart(2, '0')}`;
 }
 
+function projectTracked(
+  trackedGroups: Readonly<Record<string, Readonly<Record<string, string>>>>,
+  tasks: Readonly<Record<string, Pick<Task, 'acceptedAt'>>>,
+): { groupId: string | null; sizes: Record<string, string> } {
+  const activeIds = Object.entries(trackedGroups)
+    .filter(([, sizes]) => Object.keys(sizes).length > 0)
+    .map(([id]) => id)
+    .sort((a, b) => (tasks[b]?.acceptedAt ?? 0) - (tasks[a]?.acceptedAt ?? 0) || (b < a ? -1 : b > a ? 1 : 0));
+  if (!activeIds.length) return { groupId: null, sizes: {} };
+  const sizes: Record<string, string> = {};
+  for (const id of activeIds) {
+    for (const [key, qty] of Object.entries(trackedGroups[id] ?? {})) {
+      sizes[key] = sizes[key] ? add(sizes[key]!, qty) : qty;
+    }
+  }
+  return { groupId: activeIds[0]!, sizes };
+}
+
+function sameTrackedProjection(
+  a: { groupId: string | null; sizes: Readonly<Record<string, string>> },
+  b: { groupId: string | null; sizes: Readonly<Record<string, string>> },
+): boolean {
+  if (a.groupId !== b.groupId) return false;
+  const aKeys = Object.keys(a.sizes).sort();
+  const bKeys = Object.keys(b.sizes).sort();
+  if (aKeys.length !== bKeys.length) return false;
+  return aKeys.every((key, i) => key === bKeys[i] && cmp(a.sizes[key]!, b.sizes[key]!) === 0);
+}
+
 /** Restores the saved document; a missing one starts empty, another account's refuses start. */
 function restore(raw: unknown, uid: string): OptionsState {
-  if (raw === null) return { uid, tasks: {}, journal: {}, tracked: { groupId: null, sizes: {} }, pmBaseline: null, executions: [], schedule: emptySchedule(), rfq: null, m50: emptyM50() };
+  if (raw === null) return { uid, tasks: {}, journal: {}, tracked: { groupId: null, sizes: {} }, trackedGroups: {}, pmBaseline: null, executions: [], schedule: emptySchedule(), rfq: null, m50: emptyM50() };
   const value = raw as Partial<OptionsState>;
   const record = (item: unknown) => typeof item === 'object' && item !== null && !Array.isArray(item);
   if (!record(value) || typeof value.uid !== 'string' || !record(value.tasks) || !record(value.journal) || !record(value.tracked) || !record(value.tracked!.sizes) || !Array.isArray(value.executions)) throw new Error('期权状态库内容不完整');
   if (value.uid !== uid) throw new Error(`期权状态库属于另一个 Bybit 账户（***${value.uid.slice(-4)}），拒绝启动`);
+  const rebuildFromLegacy = (): Record<string, Record<string, string>> => {
+    const entries = Object.entries(value.tracked!.sizes).filter(([, qty]) => typeof qty === 'string' && cmp(qty, '0') > 0);
+    if (!entries.length) return {};
+    if (typeof value.tracked!.groupId !== 'string' || !value.tracked!.groupId) return {};
+    return { [value.tracked!.groupId]: Object.fromEntries(entries) };
+  };
+  if (value.trackedGroups === undefined) {
+    value.trackedGroups = rebuildFromLegacy();
+  } else {
+    if (!record(value.trackedGroups)) throw new Error('期权状态库的多组跟踪记录不完整');
+    const cleaned: Record<string, Record<string, string>> = {};
+    for (const [groupId, rawSizes] of Object.entries(value.trackedGroups)) {
+      if (!record(rawSizes)) throw new Error('期权状态库的多组跟踪记录不完整');
+      const groupSizes: Record<string, string> = {};
+      for (const [key, qty] of Object.entries(rawSizes)) {
+        if (typeof qty !== 'string') throw new Error('期权状态库的多组跟踪记录不完整');
+        if (cmp(qty, '0') > 0) groupSizes[key] = qty;
+      }
+      if (Object.keys(groupSizes).length) cleaned[groupId] = groupSizes;
+    }
+    // Rollback-then-reupgrade guard: an older version mutates state.tracked without updating trackedGroups.
+    const projected = projectTracked(cleaned, value.tasks as Record<string, Task>);
+    value.trackedGroups = sameTrackedProjection(projected, value.tracked!) ? cleaned : rebuildFromLegacy();
+  }
+  value.tracked = projectTracked(value.trackedGroups, value.tasks as Record<string, Task>);
   if (value.schedule === undefined) value.schedule = emptySchedule();
   else {
     if (!record(value.schedule)) throw new Error('期权状态库的定时开仓记录不完整');
@@ -455,8 +526,10 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
   function m50Action(): { action: M50Action; side: OptionType | null; expiry: number | null } {
     const signal = currentSignal();
     if (!signal) return { action: 'no_signal', side: null, expiry: null };
-    if (!Object.keys(state.tracked.sizes).length) return { action: 'open', side: null, expiry: null };
-    const group = state.tracked.groupId ? state.tasks[state.tracked.groupId] : undefined;
+    const groupIds = trackedGroupIds();
+    if (!groupIds.length) return { action: 'open', side: null, expiry: null };
+    if (groupIds.length > 1) return { action: 'other_strategy', side: null, expiry: null };
+    const group = state.tasks[groupIds[0]!];
     if (!group || group.mode !== 'trend_m50') return { action: 'other_strategy', side: null, expiry: null };
     const leg = Object.values(group.legs).find(item => item.side === 'Sell');
     if (!leg) return { action: 'other_strategy', side: null, expiry: null };
@@ -648,7 +721,46 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
   }
 
   // ---- tracked strategy ------------------------------------------------------------------------------------------
-  const trackedSymbols = (): Set<string> => new Set(Object.keys(state.tracked.sizes).map(key => key.slice(0, key.lastIndexOf('|'))));
+  const trackedGroupIds = (): string[] => Object.entries(state.trackedGroups)
+    .filter(([, sizes]) => Object.keys(sizes).length > 0)
+    .map(([id]) => id)
+    .sort((a, b) => (state.tasks[a]?.acceptedAt ?? 0) - (state.tasks[b]?.acceptedAt ?? 0) || (a < b ? -1 : a > b ? 1 : 0));
+  const hasAnyTracked = (): boolean => trackedGroupIds().length > 0 || Object.keys(state.tracked.sizes).length > 0;
+  const syncTrackedProjection = (): void => {
+    for (const [id, sizes] of Object.entries(state.trackedGroups)) {
+      if (!Object.keys(sizes).length) delete state.trackedGroups[id];
+    }
+    state.tracked = projectTracked(state.trackedGroups, state.tasks);
+  };
+  const symbolsOfSizes = (sizes: Readonly<Record<string, string>>): Set<string> =>
+    new Set(Object.keys(sizes).map(key => key.slice(0, key.lastIndexOf('|'))));
+  const allTrackedSymbols = (): Set<string> => {
+    const symbols = new Set<string>();
+    for (const sizes of Object.values(state.trackedGroups)) {
+      for (const key of Object.keys(sizes)) symbols.add(key.slice(0, key.lastIndexOf('|')));
+    }
+    return symbols;
+  };
+  const findTrackedGroupForLeg = (legKey: string): string | null => {
+    for (const [groupId, sizes] of Object.entries(state.trackedGroups)) {
+      if (sizes[legKey] && cmp(sizes[legKey]!, '0') > 0) return groupId;
+    }
+    return null;
+  };
+  const assertNoCustomOverlap = (legs: readonly Pick<CustomLegInput, 'symbol'>[], currentPositions: readonly Position[]): void => {
+    const trackedSyms = allTrackedSymbols();
+    for (const leg of legs) {
+      if (trackedSyms.has(leg.symbol)) {
+        conflict('symbol_overlap', `合约 ${leg.symbol} 已在当前跟踪组合中，新开组合不能复用同一合约`);
+      }
+    }
+    for (const leg of legs) {
+      const held = currentPositions.find(pos => pos.symbol === leg.symbol && cmp(pos.size, '0') > 0);
+      if (held) {
+        conflict('position_overlap', `交易所账户已持有 ${leg.symbol}（${held.side} ${held.size}），新开组合不能与现有持仓复用同一合约`);
+      }
+    }
+  };
 
   async function syncPositions(): Promise<Position[]> {
     const rows = parsePositions(await client.positions(AbortSignal.timeout(READ_MS)));
@@ -661,116 +773,161 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
 
   /**
    * A tracked leg the account no longer holds is retired only on closing evidence: the venue's closed-position history
-   * since the opening covers at least the tracked (and opened) quantity, and a second position read still lacks it.
+   * since its group's opening covers at least the tracked (and opened) quantity, and a second position read still lacks it.
    */
   async function retireClosedPositions(current: Position[]): Promise<void> {
-    if (!Object.keys(state.tracked.sizes).length || Object.values(state.journal).some(entry => !entry.terminal)) return;
-    const groupId = state.tracked.groupId;
-    const group = groupId ? state.tasks[groupId] : undefined;
+    if (!hasAnyTracked() || Object.values(state.journal).some(entry => !entry.terminal)) return;
     const present = new Set(current.map(position => `${position.symbol}|${position.side}`));
-    const absent = Object.entries(state.tracked.sizes).filter(([key]) => !present.has(key));
-    if (!absent.length) return;
-    if (!group) throw new Error('跟踪策略没有开仓任务，无法用历史核对');
+    const absentByGroup: { groupId: string; absent: [string, string][] }[] = [];
+    for (const groupId of trackedGroupIds()) {
+      const absent = Object.entries(state.trackedGroups[groupId] ?? {}).filter(([key]) => !present.has(key));
+      if (absent.length) absentByGroup.push({ groupId, absent });
+    }
+    if (!absentByGroup.length) return;
+
     const CLOCK_SKEW_SLACK_MS = 60_000;
-    const since = Math.max(0, group.acceptedAt - CLOCK_SKEW_SLACK_MS), end = now(), upper = end + CLOCK_SKEW_SLACK_MS;
-    if (!(end - group.acceptedAt >= -CLOCK_SKEW_SLACK_MS && end - group.acceptedAt <= HISTORY_LIMIT_MS)) throw new Error('开仓时间超出可核对的平仓历史范围（180 天）');
+    const end = now(), upper = end + CLOCK_SKEW_SLACK_MS;
     const claimed = new Set<string>();
     for (const task of Object.values(state.tasks)) {
-      if (task.id === groupId) continue;
       for (const rows of Object.values(task.closureEvidence ?? {})) for (const row of rows) claimed.add(closureRowIdentity(row));
     }
-    const priorClosedIds = new Set(Object.values(state.tasks)
-      .filter(task => task.id !== groupId && task.type === 'open' && task.strategyStatus === 'closed' && task.closedAt !== null && task.closedAt <= group.acceptedAt)
-      .map(task => task.id));
-    const priorCloseTasks = Object.values(state.tasks).filter(ct => ct.type === 'close' && ct.openingGroup !== null && priorClosedIds.has(ct.openingGroup));
-    const closeLinks = new Map<string, Task>();
-    for (const ct of priorCloseTasks) for (const link of linksOf(ct)) closeLinks.set(link, ct);
     const validCloseFill = (exec: ExecutionRecord) =>
       (exec.execType === 'Trade' || exec.execType === 'BlockTrade')
       && (!state.journal[exec.orderLinkId] || matchesJournal(exec, state.journal[exec.orderLinkId]!));
     const closeFillSum = (ctId: string, link: string, symbol: string): bigint => [...ledger.values()]
       .filter(exec => validCloseFill(exec) && (exec.taskId === ctId || exec.orderLinkId === link) && exec.symbol === symbol)
       .reduce((sum, exec) => sum + exact(String(exec.execQty)), 0n);
-    const buildPriorCloseExec = (): Map<string, number> => {
-      const map = new Map<string, number>();
-      for (const exec of ledger.values()) {
-        if (!validCloseFill(exec)) continue;
-        const entryTaskId = state.journal[exec.orderLinkId]?.taskId;
-        const ct = (exec.taskId ? state.tasks[exec.taskId] : undefined) ?? (entryTaskId ? state.tasks[entryTaskId] : undefined) ?? closeLinks.get(exec.orderLinkId);
-        if (!ct || ct.type !== 'close' || !ct.openingGroup || !priorClosedIds.has(ct.openingGroup)) continue;
-        const leg = `${exec.symbol}|${opposite(exec.side)}`;
-        map.set(leg, Math.max(map.get(leg) ?? 0, exec.execTime));
-      }
-      return map;
-    };
-    let priorCloseExecByLeg = buildPriorCloseExec();
-    const recentKeys = new Set(absent.map(([key]) => key));
-    const missingCloseLinks: string[] = [];
-    for (const ct of priorCloseTasks) {
-      const opening = state.tasks[ct.openingGroup!];
-      if (!opening || opening.closeReason !== 'close_task_completed' || (opening.closedAt ?? 0) < group.acceptedAt - 2 * CLOCK_SKEW_SLACK_MS) continue;
-      for (const link of linksOf(ct)) {
-        const entry = state.journal[link];
-        if (!entry || cmp(entry.filledQty, '0') <= 0 || !recentKeys.has(`${entry.symbol}|${opposite(entry.side)}`)) continue;
-        if (closeFillSum(ct.id, link, entry.symbol) < exact(entry.filledQty)) missingCloseLinks.push(link);
-      }
-    }
-    if (missingCloseLinks.length) {
-      const failures = await loadExecutions(missingCloseLinks);
-      priorCloseExecByLeg = buildPriorCloseExec();
-      if (failures > 0 || missingCloseLinks.some(link => {
-        const entry = state.journal[link]!;
-        return closeFillSum(entry.taskId, link, entry.symbol) < exact(entry.filledQty);
-      })) {
-        throw new Error('前一组平仓任务的成交明细尚未补齐，暂不能按平仓历史核对');
-      }
-    }
+
     const signal = AbortSignal.timeout(RETIRE_BUDGET_MS);
-    const evidence = new Map<string, Row[]>();
-    for (const [key, qty] of absent) {
-      const [symbol, side] = [key.slice(0, key.lastIndexOf('|')), key.slice(key.lastIndexOf('|') + 1)];
-      const opened = Object.values(state.journal).filter(entry => entry.taskId === groupId && entry.symbol === symbol && entry.side === side && !entry.reduceOnly).reduce((sum, entry) => add(sum, entry.filledQty), '0');
-      const required = Math.max(Number(qty), Number(opened));
-      const priorCloseExec = priorCloseExecByLeg.get(key) ?? 0;
-      const seen = new Set<string>(), matched: Row[] = [];
-      let total = 0;
-      for (const row of await client.closedPositions(symbol, since, upper, signal)) {
-        if (row.symbol !== symbol || row.side !== side) continue;
-        const openTime = Number(row.openTime), closeTime = Number(row.closeTime), amount = Number(row.qty);
-        if (![openTime, closeTime, amount].every(Number.isFinite) || amount <= 0) throw new Error('平仓历史的数量或时间无效');
-        const identity = closureRowIdentity(row);
-        if (claimed.has(identity) || seen.has(identity) || !(since <= openTime && openTime <= closeTime && closeTime <= upper) || (priorCloseExec > 0 && openTime <= priorCloseExec)) continue;
-        seen.add(identity);
-        matched.push({ symbol, side, qty: row.qty, openTime: row.openTime, closeTime: row.closeTime, ...(row.orderId !== undefined ? { orderId: row.orderId } : {}), ...Object.fromEntries(EVIDENCE_AMOUNTS.filter(key => row[key] !== undefined).map(key => [key, row[key]])) });
-        total += amount;
+    const evidenceByGroup = new Map<string, Map<string, Row[]>>();
+    const groupErrors: string[] = [];
+
+    for (const { groupId, absent } of absentByGroup) {
+      const group = state.tasks[groupId];
+      if (!group) { groupErrors.push('跟踪策略没有开仓任务，无法用历史核对'); continue; }
+      const since = Math.max(0, group.acceptedAt - CLOCK_SKEW_SLACK_MS);
+      if (!(end - group.acceptedAt >= -CLOCK_SKEW_SLACK_MS && end - group.acceptedAt <= HISTORY_LIMIT_MS)) {
+        groupErrors.push('开仓时间超出可核对的平仓历史范围（180 天）');
+        continue;
       }
-      if (total + EPSILON >= required) evidence.set(key, matched);
+      const priorClosedIds = new Set(Object.values(state.tasks)
+        .filter(task => task.id !== groupId && task.type === 'open' && task.strategyStatus === 'closed' && task.closedAt !== null && task.closedAt <= group.acceptedAt)
+        .map(task => task.id));
+      const priorCloseTasks = Object.values(state.tasks).filter(ct => ct.type === 'close' && ct.openingGroup !== null && priorClosedIds.has(ct.openingGroup));
+      const closeLinks = new Map<string, Task>();
+      for (const ct of priorCloseTasks) for (const link of linksOf(ct)) closeLinks.set(link, ct);
+      const buildPriorCloseExec = (): Map<string, number> => {
+        const map = new Map<string, number>();
+        for (const exec of ledger.values()) {
+          if (!validCloseFill(exec)) continue;
+          const entryTaskId = state.journal[exec.orderLinkId]?.taskId;
+          const ct = (exec.taskId ? state.tasks[exec.taskId] : undefined) ?? (entryTaskId ? state.tasks[entryTaskId] : undefined) ?? closeLinks.get(exec.orderLinkId);
+          if (!ct || ct.type !== 'close' || !ct.openingGroup || !priorClosedIds.has(ct.openingGroup)) continue;
+          const leg = `${exec.symbol}|${opposite(exec.side)}`;
+          map.set(leg, Math.max(map.get(leg) ?? 0, exec.execTime));
+        }
+        return map;
+      };
+      let priorCloseExecByLeg = buildPriorCloseExec();
+      const recentKeys = new Set(absent.map(([key]) => key));
+      const missingCloseLinks: string[] = [];
+      for (const ct of priorCloseTasks) {
+        const opening = state.tasks[ct.openingGroup!];
+        if (!opening || opening.closeReason !== 'close_task_completed' || (opening.closedAt ?? 0) < group.acceptedAt - 2 * CLOCK_SKEW_SLACK_MS) continue;
+        for (const link of linksOf(ct)) {
+          const entry = state.journal[link];
+          if (!entry || cmp(entry.filledQty, '0') <= 0 || !recentKeys.has(`${entry.symbol}|${opposite(entry.side)}`)) continue;
+          if (closeFillSum(ct.id, link, entry.symbol) < exact(entry.filledQty)) missingCloseLinks.push(link);
+        }
+      }
+      if (missingCloseLinks.length) {
+        const failures = await loadExecutions(missingCloseLinks);
+        priorCloseExecByLeg = buildPriorCloseExec();
+        if (failures > 0 || missingCloseLinks.some(link => {
+          const entry = state.journal[link]!;
+          return closeFillSum(entry.taskId, link, entry.symbol) < exact(entry.filledQty);
+        })) {
+          groupErrors.push('前一组平仓任务的成交明细尚未补齐，暂不能按平仓历史核对');
+          continue;
+        }
+      }
+      const evidence = new Map<string, Row[]>();
+      for (const [key, qty] of absent) {
+        const [symbol, side] = [key.slice(0, key.lastIndexOf('|')), key.slice(key.lastIndexOf('|') + 1)];
+        const opened = Object.values(state.journal).filter(entry => entry.taskId === groupId && entry.symbol === symbol && entry.side === side && !entry.reduceOnly).reduce((sum, entry) => add(sum, entry.filledQty), '0');
+        const required = Math.max(Number(qty), Number(opened));
+        const priorCloseExec = priorCloseExecByLeg.get(key) ?? 0;
+        const seen = new Set<string>(), matched: Row[] = [];
+        let total = 0;
+        for (const row of await client.closedPositions(symbol, since, upper, signal)) {
+          if (row.symbol !== symbol || row.side !== side) continue;
+          const openTime = Number(row.openTime), closeTime = Number(row.closeTime), amount = Number(row.qty);
+          if (![openTime, closeTime, amount].every(Number.isFinite) || amount <= 0) throw new Error('平仓历史的数量或时间无效');
+          const identity = closureRowIdentity(row);
+          if (claimed.has(identity) || seen.has(identity) || !(since <= openTime && openTime <= closeTime && closeTime <= upper) || (priorCloseExec > 0 && openTime <= priorCloseExec)) continue;
+          seen.add(identity);
+          matched.push({ symbol, side, qty: row.qty, openTime: row.openTime, closeTime: row.closeTime, ...(row.orderId !== undefined ? { orderId: row.orderId } : {}), ...Object.fromEntries(EVIDENCE_AMOUNTS.filter(k => row[k] !== undefined).map(k => [k, row[k]])) });
+          total += amount;
+        }
+        if (total + EPSILON >= required) {
+          evidence.set(key, matched);
+          for (const row of matched) claimed.add(closureRowIdentity(row));
+        }
+      }
+      if (evidence.size) evidenceByGroup.set(groupId, evidence);
     }
-    if (!evidence.size) throw new Error('持仓里已看不到跟踪腿，但平仓历史还没有对应记录');
+
+    if (!evidenceByGroup.size) {
+      throw new Error(groupErrors[0] ?? '持仓里已看不到跟踪腿，但平仓历史还没有对应记录');
+    }
     // A delayed or transient empty list alone must never retire a strategy.
     const confirmed = parsePositions(await client.positions(AbortSignal.timeout(READ_MS)));
     positions = { rows: confirmed, at: now() };
     const still = new Set(confirmed.map(position => `${position.symbol}|${position.side}`));
-    const retired = [...evidence].filter(([key]) => !still.has(key));
-    for (const [key, rows] of retired) {
-      delete state.tracked.sizes[key];
-      group.closureEvidence[key] = rows;
-    }
-    if (retired.length) {
-      if (!Object.keys(state.tracked.sizes).length) {
-        Object.assign(group, { strategyStatus: 'closed', closedAt: end, closeReason: 'exchange_closed_position_history' });
-        state.tracked.groupId = null;
-        state.pmBaseline = null;
+    let retiredCount = 0;
+    for (const [groupId, evidence] of evidenceByGroup) {
+      const group = state.tasks[groupId]!;
+      const sizes = state.trackedGroups[groupId];
+      if (!sizes) continue;
+      const retired = [...evidence].filter(([key]) => !still.has(key));
+      for (const [key, rows] of retired) {
+        delete sizes[key];
+        group.closureEvidence[key] = rows;
+        retiredCount += 1;
       }
-      save();
-      log(`期权跟踪策略：按交易所平仓历史退役 ${retired.length} 条腿`);
+      if (retired.length && !Object.keys(sizes).length) {
+        delete state.trackedGroups[groupId];
+        Object.assign(group, { strategyStatus: 'closed', closedAt: end, closeReason: 'exchange_closed_position_history' });
+      }
     }
-    if (absent.some(([key]) => !evidence.has(key) && !still.has(key))) throw new Error('部分已不在持仓里的跟踪腿还没有平仓历史');
+    if (retiredCount > 0) {
+      syncTrackedProjection();
+      if (!hasAnyTracked()) state.pmBaseline = null;
+      save();
+      log(`期权跟踪策略：按交易所平仓历史退役 ${retiredCount} 条腿`);
+    }
+    if (groupErrors.length) throw new Error([...new Set(groupErrors)].join('；'));
+    if (absentByGroup.some(({ groupId, absent }) => absent.some(([key]) => !evidenceByGroup.get(groupId)?.has(key) && !still.has(key)))) {
+      throw new Error('部分已不在持仓里的跟踪腿还没有平仓历史');
+    }
   }
 
-  async function closeSnapshot(): Promise<{ legs: PlanLeg[]; mode: TaskStrategyMode; fingerprint: string }> {
+  async function closeSnapshot(requestedGroupId?: string): Promise<{ groupId: string; legs: PlanLeg[]; mode: TaskStrategyMode; fingerprint: string }> {
     const current = await syncPositions();
-    const sizes = { ...state.tracked.sizes }, symbols = trackedSymbols();
+    const groupIds = trackedGroupIds();
+    if (!groupIds.length) return conflict('nothing_to_close', '没有可平的跟踪策略腿');
+    let groupId: string;
+    if (requestedGroupId !== undefined) {
+      if (!state.trackedGroups[requestedGroupId] || !Object.keys(state.trackedGroups[requestedGroupId]!).length) {
+        return conflict('group_not_found', `未找到跟踪中的组合 ${requestedGroupId}`);
+      }
+      groupId = requestedGroupId;
+    } else if (groupIds.length === 1) {
+      groupId = groupIds[0]!;
+    } else {
+      return conflict('group_required', `当前有 ${groupIds.length} 组跟踪持仓，请指定要平仓的组合编号`);
+    }
+    const sizes = { ...state.trackedGroups[groupId]! }, symbols = symbolsOfSizes(sizes);
     const legs: PlanLeg[] = [], exchange: [string, string, string][] = [];
     for (const position of current) {
       if (!symbols.has(position.symbol)) continue;
@@ -781,16 +938,16 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
       exchange.push([position.symbol, position.side, position.size]);
     }
     if (!legs.length) return conflict('nothing_to_close', '没有可平的跟踪策略腿');
-    const mode: TaskStrategyMode = (state.tracked.groupId ? state.tasks[state.tracked.groupId]?.mode : undefined) ?? 'iron_condor';
+    const mode: TaskStrategyMode = state.tasks[groupId]?.mode ?? 'iron_condor';
     if (legs.length > legCount(mode)) conflict('structure', '跟踪策略的腿数超过策略结构');
-    const fingerprint = sortedJson({ openingGroup: state.tracked.groupId, tracked: Object.entries(sizes).sort(), exchange: exchange.sort() });
-    return { legs, mode, fingerprint };
+    const fingerprint = sortedJson({ openingGroup: groupId, tracked: Object.entries(sizes).sort(), exchange: exchange.sort() });
+    return { groupId, legs, mode, fingerprint };
   }
 
   // ---- plans and tasks -------------------------------------------------------------------------------------------
   async function createPlan(request: PlanRequest): Promise<Plan> {
     return admitted(async () => {
-      let legs: PlanLeg[], mode: TaskStrategyMode, margin = 0, unbounded: boolean, closeFingerprint: string | null = null, hedge: PlanHedge | undefined;
+      let legs: PlanLeg[], mode: TaskStrategyMode, margin = 0, unbounded: boolean, closeFingerprint: string | null = null, closeGroupId: string | undefined, hedge: PlanHedge | undefined;
       let proposalId: string | undefined, riskType: CustomRiskType | undefined, crossExpiry: boolean | undefined, maxLossUsd: number | null | undefined;
       let customLimits: SavedPlan['customLimits'];
       const requestedMode: TaskStrategyMode = request.mode ?? settings.strategyMode;
@@ -800,11 +957,12 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
         if (!validHedgeRatio(request.hedgeRatioPct)) invalid('hedge_ratio', `BTC 永续比例须为 ${HEDGE_MIN_PCT} 到 ${HEDGE_MAX_PCT} 的整数（百分比）`);
       }
       if (request.operation === 'open') {
-        if (Object.keys(state.tracked.sizes).length) await syncPositions();
-        if (Object.keys(state.tracked.sizes).length) conflict('strategy_open', '先平掉跟踪中的策略再开新仓');
-        await market.refresh();
+        if (request.groupId !== undefined) invalid('invalid_value', '开仓计划不接受 groupId');
         if (requestedMode === 'ai_custom') {
           if (!request.customLegs?.length) return invalid('structure', '自定义组合方案需要指定合约腿');
+          const currentPositions = await syncPositions();
+          assertNoCustomOverlap(request.customLegs, currentPositions);
+          await market.refresh();
           customLimits = resolveCustomLimits(request.customLimits);
           const built = evaluateCustomFromSnapshot(request.customLegs, customLimits);
           legs = built.legs;
@@ -816,6 +974,9 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
           crossExpiry = built.evaluation.crossExpiry;
           maxLossUsd = built.evaluation.maxLossUsd;
         } else {
+          if (hasAnyTracked()) await syncPositions();
+          if (hasAnyTracked()) conflict('strategy_open', '先平掉跟踪中的策略再开新仓');
+          await market.refresh();
           const view = preview(request.quantity ?? settings.legQty, requestedMode);
           if (requestedMode === 'trend_m50') signalDay = currentSignal()?.day;
           validateRisk(view);
@@ -827,8 +988,8 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
         }
       } else {
         await market.refresh();
-        ({ legs, mode, fingerprint: closeFingerprint } = await closeSnapshot());
-        unbounded = mode === 'ai_custom' ? (state.tracked.groupId ? state.tasks[state.tracked.groupId]?.risk?.riskType === 'naked_short' : false) : marginBound(mode);
+        ({ groupId: closeGroupId, legs, mode, fingerprint: closeFingerprint } = await closeSnapshot(request.groupId));
+        unbounded = mode === 'ai_custom' ? (closeGroupId ? state.tasks[closeGroupId]?.risk?.riskType === 'naked_short' : false) : marginBound(mode);
       }
       freshSnapshot();
       const context = feeContext();
@@ -847,6 +1008,7 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
         ...(riskType ? { riskType } : {}),
         ...(crossExpiry !== undefined ? { crossExpiry } : {}),
         ...(maxLossUsd !== undefined ? { maxLossUsd } : {}),
+        ...(closeGroupId ? { closeGroupId } : {}),
       };
       for (const [id, saved] of plans) if (saved.plan.expiresAt <= created) plans.delete(id);
       plans.set(plan.planId, { plan: structuredClone(plan), feeContext: context, closeFingerprint, instrumentFingerprint: instrumentFingerprint(legs), ...(customLimits ? { customLimits } : {}) });
@@ -902,11 +1064,12 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
       if (request.execution === 'taker' && (plan.operation !== 'open' || !taker)) invalid('execution', '这个计划不支持对手价立即成交');
       let risk: Task['risk'] = null;
       let openingBaseline: PmBaseline | null = null;
+      let resolvedCloseGroupId: string | null = null;
       if (plan.operation === 'open') {
-        if (Object.keys(state.tracked.sizes).length) await syncPositions();
-        if (Object.keys(state.tracked.sizes).length) conflict('strategy_open', '跟踪持仓变了，请重新生成计划');
-        await market.refresh();
         if (plan.mode === 'ai_custom') {
+          const currentPositions = await syncPositions();
+          assertNoCustomOverlap(plan.legs, currentPositions);
+          await market.refresh();
           const customInput: CustomLegInput[] = plan.legs.map(leg => ({ symbol: leg.symbol, side: leg.side, qty: leg.qty }));
           const verifyCustom = () => {
             validatePlan(saved);
@@ -927,6 +1090,9 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
           openingBaseline = await readPmBaseline('manual_open');
           risk = verifyCustom();
         } else {
+          if (hasAnyTracked()) await syncPositions();
+          if (hasAnyTracked()) conflict('strategy_open', '跟踪持仓变了，请重新生成计划');
+          await market.refresh();
           let view: Preview;
           try { view = preview(plan.legs[0]!.qty, plan.mode); } catch { return conflict('strategy_changed', '已确认的策略已不可用，请重新生成计划'); }
           validatePlan(saved);
@@ -941,8 +1107,9 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
         await market.refresh();
         validatePlan(saved);
         let snapshot: Awaited<ReturnType<typeof closeSnapshot>>;
-        try { snapshot = await closeSnapshot(); } catch { return conflict('position_changed', '跟踪平仓持仓变了，请重新生成计划'); }
+        try { snapshot = await closeSnapshot(plan.closeGroupId); } catch { return conflict('position_changed', '跟踪平仓持仓变了，请重新生成计划'); }
         if (snapshot.mode !== plan.mode || snapshot.fingerprint !== saved.closeFingerprint || legIdentity(snapshot.legs) !== legIdentity(plan.legs)) conflict('position_changed', '跟踪或交易所持仓数量变了，请重新生成平仓计划');
+        resolvedCloseGroupId = snapshot.groupId;
       }
       // The refreshes above may have used the plan's time or changed the chain: check again after the last await.
       validatePlan(saved);
@@ -971,7 +1138,7 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
         minNetIncomeUsd: plan.operation === 'open' ? request.minNetIncomeUsd ?? (taker ?? plan).minNetIncomeUsd : null,
         maxNetCostUsd: plan.operation === 'close' ? request.maxNetCostUsd ?? plan.maxNetCostUsd : null,
         netBlocked: false, reserved: null, risk, riskBlocked: false,
-        openingGroup: plan.operation === 'close' ? state.tracked.groupId : null, strategyStatus: plan.operation === 'open' ? 'open' : null,
+        openingGroup: plan.operation === 'close' ? resolvedCloseGroupId : null, strategyStatus: plan.operation === 'open' ? 'open' : null,
         closedAt: null, closeReason: null, closureEvidence: {}, error: null, notified: [],
         ...(scheduled ? { scheduled: true } : {}),
         ...(plan.proposalId ? { aiProposalId: plan.proposalId } : {}),
@@ -1114,8 +1281,8 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
     }
     if (request.confirmLive !== true) invalid('confirm_required', '发起实盘询价需要明确确认');
     return admitted(async () => {
-      if (Object.keys(state.tracked.sizes).length) await syncPositions();
-      if (Object.keys(state.tracked.sizes).length) conflict('strategy_open', '先平掉跟踪中的策略再询价开仓');
+      if (hasAnyTracked()) await syncPositions();
+      if (hasAnyTracked()) conflict('strategy_open', '先平掉跟踪中的策略再询价开仓');
       await market.refresh();
       if ((request.mode ?? settings.strategyMode) === 'trend_m50') conflict('rfq_mode', 'M50 是单腿策略，不走组合询价，请在执行台按盘口开仓');
       const view = preview(request.quantity ?? settings.legQty, request.mode ?? settings.strategyMode);
@@ -1174,7 +1341,7 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
     return admitted(async () => {
       const executable = () => { if (state.rfq !== rfq || rfq.status !== 'Active' || rfq.selectedQuoteId !== null) conflict('rfq_state', '询价已不在可执行状态'); };
       executable();
-      if (Object.keys(state.tracked.sizes).length) conflict('strategy_open', '已有跟踪中的策略，不能再执行询价开仓');
+      if (hasAnyTracked()) conflict('strategy_open', '已有跟踪中的策略，不能再执行询价开仓');
       let quote: RfqQuote | undefined;
       try { quote = parseQuotes(await client.quotes(rfqId, AbortSignal.timeout(READ_MS)), rfqId).find(item => item.quoteId === request.quoteId); }
       catch (error) { return conflict('quote_unavailable', `报价读取失败：${describe(error)}`); }
@@ -1279,7 +1446,7 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
    */
   function adoptRfq(rfq: RfqRecord, orders: Record<string, { orderId: string; price: number }>): Task | null {
     const id = rfq.taskId, at = now(), started = rfq.executionStartedAt ?? rfq.createdAt;
-    if (Object.keys(state.tracked.sizes).length && state.tracked.groupId !== id) {
+    if (hasAnyTracked() && !(trackedGroupIds().length === 1 && trackedGroupIds()[0] === id)) {
       Object.assign(rfq, { trackingApplied: true, error: '询价已成交，但已有跟踪中的策略，没有接管跟踪；请先关闭定时开仓，再到 Bybit 核对这笔询价的持仓' });
       return null;
     }
@@ -1301,7 +1468,8 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
       };
     });
     state.tasks[id] = task;
-    state.tracked = { groupId: id, sizes: Object.fromEntries(rfq.legs.map(leg => [`${leg.symbol}|${leg.side}`, leg.qty])) };
+    state.trackedGroups[id] = Object.fromEntries(rfq.legs.map(leg => [`${leg.symbol}|${leg.side}`, leg.qty]));
+    syncTrackedProjection();
     Object.assign(rfq, { trackingApplied: true, error: null });
     return task;
   }
@@ -1403,7 +1571,7 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
   /** Why a new RFQ cannot be sent now; null when it can. */
   function rfqBlocked(): string | null {
     try { requireIdle(); } catch (error) { return describe(error); }
-    if (Object.keys(state.tracked.sizes).length) return '先平掉跟踪中的策略再询价开仓';
+    if (hasAnyTracked()) return '先平掉跟踪中的策略再询价开仓';
     return null;
   }
   function rfqView() {
@@ -1611,13 +1779,20 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
     const task = state.tasks[entry.taskId];
     if (cmp(delta, '0') > 0 && task) {
       const key = `${entry.symbol}|${entry.reduceOnly ? opposite(entry.side) : entry.side}`;
-      const current = state.tracked.sizes[key] ?? '0';
       if (entry.reduceOnly) {
-        const left = sub(current, delta);
-        if (cmp(left, '0') <= 0) delete state.tracked.sizes[key]; else state.tracked.sizes[key] = left;
+        const groupId = task.openingGroup ?? findTrackedGroupForLeg(key);
+        if (groupId && state.trackedGroups[groupId]) {
+          const groupSizes = state.trackedGroups[groupId]!;
+          const current = groupSizes[key] ?? '0';
+          const left = sub(current, delta);
+          if (cmp(left, '0') <= 0) delete groupSizes[key]; else groupSizes[key] = left;
+          if (!Object.keys(groupSizes).length) delete state.trackedGroups[groupId];
+          syncTrackedProjection();
+        }
       } else {
-        state.tracked.sizes[key] = add(current, delta);
-        state.tracked.groupId = task.id;
+        const groupSizes = state.trackedGroups[task.id] ?? (state.trackedGroups[task.id] = {});
+        groupSizes[key] = add(groupSizes[key] ?? '0', delta);
+        syncTrackedProjection();
       }
     }
     save();
@@ -1964,11 +2139,20 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
       const complete = Object.entries(task.legs).every(([symbol, leg]) => cmp(filled[symbol]!, leg.qty) === 0);
       task.status = complete ? 'completed' : Object.values(filled).some(value => !isZero(value)) ? 'partial' : task.stopRequested ? 'stopped' : 'failed';
       task.finishedAt = now();
-      if (complete && task.type === 'close' && !Object.keys(state.tracked.sizes).length) {
-        const opening = task.openingGroup ? state.tasks[task.openingGroup] : undefined;
-        if (opening) Object.assign(opening, { strategyStatus: 'closed', closedAt: now(), closeReason: 'close_task_completed' });
-        state.tracked.groupId = null;
-        state.pmBaseline = null;
+      if (complete && task.type === 'close') {
+        const openingId = task.openingGroup;
+        const groupEmpty = openingId
+          ? !state.trackedGroups[openingId] || !Object.keys(state.trackedGroups[openingId]!).length
+          : !hasAnyTracked();
+        if (groupEmpty) {
+          if (openingId) {
+            delete state.trackedGroups[openingId];
+            const opening = state.tasks[openingId];
+            if (opening) Object.assign(opening, { strategyStatus: 'closed', closedAt: now(), closeReason: 'close_task_completed' });
+          }
+          syncTrackedProjection();
+          if (!hasAnyTracked()) state.pmBaseline = null;
+        }
       }
     }
     if (error) task.error = error;
@@ -2359,7 +2543,25 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
       busy: admitting || held || Object.values(state.tasks).some(task => isActive(task.status)) || !rfqFinished(state.rfq),
       rfqActive: !rfqFinished(state.rfq),
       tasks, orders, schedule: scheduleView(), m50: m50View(),
-      tracked: { groupId: state.tracked.groupId, legs: Object.entries(state.tracked.sizes).map(([key, size]) => ({ symbol: key.slice(0, key.lastIndexOf('|')), side: key.slice(key.lastIndexOf('|') + 1), size })), mode: state.tracked.groupId ? state.tasks[state.tracked.groupId]?.mode ?? null : null },
+      tracked: { groupId: state.tracked.groupId, legs: Object.entries(state.tracked.sizes).map(([key, size]) => ({ symbol: key.slice(0, key.lastIndexOf('|')), side: key.slice(key.lastIndexOf('|') + 1) as Side, size })), mode: state.tracked.groupId ? state.tasks[state.tracked.groupId]?.mode ?? null : null },
+      trackedGroups: trackedGroupIds().map((groupId): TrackedGroupView => {
+        const task = state.tasks[groupId];
+        const sizes = state.trackedGroups[groupId] ?? {};
+        return {
+          groupId,
+          mode: task?.mode ?? null,
+          acceptedAt: task?.acceptedAt ?? null,
+          aiProposalId: task?.aiProposalId ?? null,
+          riskType: task?.risk?.riskType ?? null,
+          reservedMarginUsd: task?.risk?.reservedUsd ?? null,
+          reservedLossUsd: task?.risk?.reservedLossUsd ?? null,
+          legs: Object.entries(sizes).map(([key, size]) => {
+            const symbol = key.slice(0, key.lastIndexOf('|'));
+            const side = key.slice(key.lastIndexOf('|') + 1) as Side;
+            return { symbol, side, size, expiry: task?.legs[symbol]?.expiry ?? null };
+          }),
+        };
+      }),
       positions: positions ? { rows: positions.rows, at: positions.at } : null, positionsError,
       greeks: summarizeGreeks(positions?.rows ?? null, snapshot?.greeks ?? new Map(), { marketAt: snapshot?.at ?? null, now: now(), staleMs: QUOTE_STALE_MS }),
       health, pmBaseline: state.pmBaseline,

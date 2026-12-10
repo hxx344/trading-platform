@@ -23,6 +23,7 @@ export interface AiLegDraft {
 
 export interface AiModelOutput {
   action: AiAction;
+  closeGroupId?: string | null;
   title: string;
   strategyLabel: string;
   direction: AiDirection;
@@ -94,6 +95,7 @@ export interface AiMemoryEntry {
   proposalId: string;
   createdAt: number;
   action: AiAction;
+  closeGroupId?: string | null;
   status: AiProposalStatus;
   title: string;
   strategyLabel: string;
@@ -117,6 +119,7 @@ export const AI_DIRECTIONS: readonly AiDirection[] = ['bullish', 'bearish', 'neu
 
 export const OPTION_SYMBOL_RE = /^BTC-\d{1,2}(?:JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)\d{2}-\d+(?:\.\d+)?-[CP](?:-USDT|-USDC)?$/;
 export const QTY_RE = /^\d{1,4}(\.\d{1,8})?$/;
+export const CLOSE_GROUP_ID_RE = /^[0-9a-zA-Z_-]{8,32}$/;
 
 export const DEFAULT_AI_SETTINGS: AiSettings = {
   enabled: false,
@@ -147,6 +150,7 @@ export const AI_PROPOSAL_JSON_SCHEMA: Record<string, unknown> = {
   additionalProperties: false,
   required: [
     'action',
+    'closeGroupId',
     'title',
     'strategyLabel',
     'direction',
@@ -160,6 +164,7 @@ export const AI_PROPOSAL_JSON_SCHEMA: Record<string, unknown> = {
   ],
   properties: {
     action: { type: 'string', enum: ['open', 'close', 'hold', 'wait'] },
+    closeGroupId: { type: 'string', maxLength: 32 },
     title: { type: 'string', minLength: 1, maxLength: 120 },
     strategyLabel: { type: 'string', minLength: 1, maxLength: 120 },
     direction: { type: 'string', enum: ['bullish', 'bearish', 'neutral', 'volatility'] },
@@ -235,8 +240,20 @@ export function parseAiModelOutput(raw: unknown): AiModelOutput {
     }
   }
 
+  let closeGroupId: string | null = null;
+  if (action === 'close' && item.closeGroupId !== undefined && item.closeGroupId !== null) {
+    if (typeof item.closeGroupId !== 'string') throw new Error('AI 输出 closeGroupId 须为字符串');
+    const cleaned = stripControls(item.closeGroupId);
+    if (cleaned) {
+      if (cleaned.toLowerCase() === 'all') closeGroupId = 'all';
+      else if (!CLOSE_GROUP_ID_RE.test(cleaned)) throw new Error(`AI 输出 closeGroupId 格式无效：${cleaned}`);
+      else closeGroupId = cleaned;
+    }
+  }
+
   return {
     action: action as AiAction,
+    closeGroupId,
     title: cleanText(item.title, 'title', 120),
     strategyLabel: cleanText(item.strategyLabel, 'strategyLabel', 120),
     direction: direction as AiDirection,
@@ -251,11 +268,16 @@ export function parseAiModelOutput(raw: unknown): AiModelOutput {
 }
 
 /** Deterministic content fingerprint used to deduplicate Feishu notifications for identical proposals. */
-export function proposalFingerprint(action: AiAction, legs: readonly Pick<AiLegDraft, 'symbol' | 'side' | 'qty'>[]): string {
+export function proposalFingerprint(
+  action: AiAction,
+  legs: readonly Pick<AiLegDraft, 'symbol' | 'side' | 'qty'>[],
+  closeGroupId?: string | null,
+): string {
   const canonical = legs
     .map(leg => `${leg.symbol}|${leg.side}|${decimal(leg.qty, 'positive')}`)
     .sort();
-  return createHash('sha256').update(JSON.stringify([action, canonical])).digest('hex').slice(0, 24);
+  const payload = action === 'close' && closeGroupId ? [action, canonical, closeGroupId] : [action, canonical];
+  return createHash('sha256').update(JSON.stringify(payload)).digest('hex').slice(0, 24);
 }
 
 /** Validates an incoming POST /api/options/ai/settings request body against hard service bounds. */

@@ -376,3 +376,41 @@
 - **影响面**：只影响勾选了该项的手动开仓任务。对手价成交要付出买卖价差并按吃单计费，净额通常明显低于被动价估算，确认框的数字已按对手价显示。净价限制、风险与保证金预留、先买后卖、停止、重启对账、失败后 AI 提案恢复可执行等规则不变。
 - **失败与回滚**：回滚到 `v0.200.0`：`sudo bash install.sh --version v0.200.0`，不改配置与数据库。回滚前确认没有进行中的任务；旧版本会忽略任务文档里多出的 `execution` 字段，已结束任务的委托与成交记录照常显示。
 - **本次不做**：平仓与定时开仓的对手价执行；对手价口径的保证金与最大亏损估算（确认框只做标注）；默认最低净收入不留余量，受理后盘口变差时卖腿仍可能被净价限制拦下（与被动路径相同）；IOC 未全部成交后的自动补单或自动回退已成交的腿；超过卖一 / 买一档的深度吃单（只取第一档价格）。
+
+## AI 提案多组并发持仓与按组平仓（R3）
+
+2026-12-10 用户要求：期权 AI 提案允许并发持有不止一组持仓，每次分析在已有持仓时也允许给出新的开仓建议（但不强制，没有足够优势时仍可输出持有或观望）。
+
+定级 R3（改动期权开平仓跟踪数据结构 `options.sqlite`、重叠合约拦截边界、按组平仓与退役对账、AI 提案结构与页面确认入口）。回滚版本 `v0.252.1`。
+
+### 用户可见行为
+
+- **多组并发跟踪（`ai_custom`）**：
+  - 账户已有 1 组或多组跟踪中的期权组合时，仍可通过 AI 提案（`mode: 'ai_custom'`）开立新的独立组合并行跟踪；传统策略（铁鹰、卖出宽跨、M50、周五定时开仓、组合询价 RFQ）仍保持单策略独占，有任意跟踪组合时拒绝新开。
+  - **同合约互斥保护**：新开 `ai_custom` 组合的任意合约腿不得与当前任一已跟踪组合或交易所已有持仓复用同一 `symbol`（无论同向或反向，生成方案与受理任务前均先同步持仓并拒绝 `symbol_overlap` / `position_overlap`），以保证 Bybit 净持仓不相互抵消、每组退役证据与收益归属严格唯一。
+  - **单组风险上限 + 组合视角参考**：每组新开组合仍独立受 `maxRiskUsd`、`maxMarginUsd` 与 `allowNakedShort` 硬拦截；AI 上下文同步注入全部活跃跟踪组（各组来源策略、止盈/失效条件、逐腿浮盈）及账户实时 Greeks、可用余额与 IM/MM 率。
+- **AI 提案灵活开平仓**：
+  - 已有跟踪持仓时，每次分析可在「继续持有（`hold`）」「叠加新开仓（`open`，须避开不可复用合约）」「平仓指定组或全部（`close` + `closeGroupId`）」之间自主决策；不强制每次必须新开仓，无明显优势时优先 `hold`（有持仓）或 `wait`（空仓）。
+  - `action="close"` 新增 `closeGroupId`（目标组编号或 `"all"`；仅 1 组时允许留空自动归一）；当 `closeGroupId="all"` 时，提案卡展示所有剩余跟踪组并支持逐组带入确认框手动平仓，最后一组提交平仓后提案标记为「已提交执行」。
+- **按组平仓与页面展示**：
+  - `POST /api/options/plans` 平仓支持可选 `groupId`：仅 1 组时不传 `groupId` 保持原行为；存在 2 组及以上时须指定 `groupId`（未传返回 409 `group_required`），每条平仓任务严格绑定唯一 `openingGroup`。
+  - 「持仓」页按组展示全部跟踪组合，每组独立提供「平仓此组」按钮；「执行台」存在多组时展示目标组选择器后再平仓；「AI 提案」页状态栏与卡片展示全部跟踪组合及逐组/目标平仓入口；`PlanDialog` 平仓确认框标明目标组合编号。
+  - 各组独立按成交或交易所平仓历史退役；只有全部跟踪组合都已清空时才清除 `pmBaseline`。
+
+### 影响面
+
+- 后端：`src/options/engine.ts`（`OptionsState.trackedGroups` 与 `tracked` 投影同步、`restore` 升级及回滚再升级漂移修复、`retireClosedPositions`、`closeSnapshot(groupId?)`、`createPlan`/`startTask` 双层合约重叠校验、`saveOrderOutcome`、`finishTask`、`m50Action`、`adoptRfq`、`stateView`）、`src/options/ai-schema.ts`、`src/options/ai-context.ts`、`src/options/ai-service.ts`、`src/service/options.ts`、`src/service/daily-report-wiring.ts`。
+- 前端：`web/src/options-types.ts`、`web/src/options-ai-types.ts`、`web/src/options-form.ts`、`web/src/options-ai-form.ts`、`web/src/OptionsPage.tsx`、`web/src/OptionsAi.tsx`、`web/src/styles.css`。
+- 不改：`config.json` / `secrets.json` 格式、`options.sqlite` 与 `options-ai.sqlite` 表结构及版本号、`src/options/performance.ts` 核心核算口径、`src/options/orders.ts`。
+
+### 失败与回滚
+
+- **状态兼容与防漂移**：`options.sqlite` 保留既有 `tracked` 作为 `trackedGroups` 的确定性投影，旧库首次升级自动迁入 `trackedGroups`；若曾回滚至旧版并在旧版改写过 `tracked`，再次升级时 `restore` 检测到投影与持久化 `tracked` 不一致会自动以 `tracked` 为准重建，避免复活已平旧仓。
+- **单组退役部分失败**：多组中有部分组已满足平仓历史而另一组尚未就绪时，已确认退役的组先落盘，未就绪组保留跟踪并记入 `positionsError` 待下一轮续查。
+- **回滚到 `v0.252.1`**：先确认「组合执行」没有进行中或需人工核对的任务；若当前有 2 组及以上跟踪持仓，先平仓或等待交割至不超过 1 组后再执行 `sudo bash install.sh --version v0.252.1`，无需修改配置或数据库。旧版本忽略 `trackedGroups` 与 `closeGroupId`；仅余 0–1 组时旧版本按 `tracked` 正常读取与平仓。
+
+### 本次不做
+
+- 单条平仓任务同时平多组（保持每条平仓任务对应唯一 `openingGroup` 与 `<= 4` 腿）；
+- 不同跟踪组或未跟踪持仓复用同一合约 `symbol`（加仓/反向对冲同一合约）；
+- 跨组累计保证金或跨组合最大亏损硬拦截、AI 自动下单/自动平仓。

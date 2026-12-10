@@ -5,7 +5,7 @@ import { LazyBoundary } from './LazyBoundary.tsx';
 import { api, ApiError } from './api.ts';
 import { useDialogGuard } from './AppDialog.tsx';
 import {
-  autoOpenConfirm, chainLegSummary, chainLines, chainStrikeRefs, fallbackStrategyExpiry, formatExpiryOption, formatPlanLimit, HEDGE_PRESETS, hedgePlanLines, hedgeTaskLine, isActive, marketPath, parseHedgeRatio, money, orderState, payoffAt, payoffCurve, planBody, planFigures, planLimit, parseQuantity, quantityText, QUANTITY_PRESETS,
+  autoOpenConfirm, chainLegSummary, chainLines, chainStrikeRefs, fallbackStrategyExpiry, formatExpiryOption, formatPlanLimit, HEDGE_PRESETS, hedgePlanLines, hedgeTaskLine, isActive, marketPath, normalizeTrackedGroups, parseHedgeRatio, money, orderState, payoffAt, payoffCurve, planBody, planFigures, planLimit, parseQuantity, quantityText, QUANTITY_PRESETS,
   resolveChainRequestExpiry, resolveViewingExpiry, signedMoney, startBody, takerAvailable, STATUS_TEXT, stickyStrategyExpiry, scheduleTime, strategyLegsText, strategyName, legWord, m50Summary, taskSummary, utcDate, utcTime,
 } from './options-form.ts';
 import type { ChainRow, GreekName, OptionsMarket, OptionsState, Plan, Preview, PreviewView, ScheduleView, StrategyMode, Task, TaskAccepted } from './options-types.ts';
@@ -301,7 +301,7 @@ function TaskCard({ task, state, stopping, onStop }: { task: Task; state: Option
 }
 
 /** pending: the last start's answer was lost; re-sending the same request id only asks the service, so expiry does not lock it. */
-function PlanDialog({ plan, error, sending, pending, fallback, onClose, onSubmit }: { plan: Plan | null; error: string | null; sending: boolean; pending: boolean; fallback: boolean; onClose: () => void; onSubmit: (limit: string, taker: boolean) => void }) {
+function PlanDialog({ plan, error, sending, pending, fallback, trackedGroupCount = 0, onClose, onSubmit }: { plan: Plan | null; error: string | null; sending: boolean; pending: boolean; fallback: boolean; trackedGroupCount?: number; onClose: () => void; onSubmit: (limit: string, taker: boolean) => void }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const [limit, setLimit] = useState('');
   const [taker, setTaker] = useState(false);
@@ -339,7 +339,7 @@ function PlanDialog({ plan, error, sending, pending, fallback, onClose, onSubmit
   return <dialog ref={dialog} className="trade-dialog" aria-labelledby="planTitle" onCancel={event => { event.preventDefault(); onClose(); }}>
     {plan ? <>
       <div className="dialog-head"><div><div className="kicker">确认固定交易方案</div><h2 id="planTitle">{closing ? '核对平仓方案' : '核对开仓方案'}</h2></div><button className="link-button" type="button" onClick={onClose}>关闭</button></div>
-      <p className="plan-environment">主网实盘 · {closing ? '跟踪持仓的实际剩余数量' : strategyName(plan.mode)}{plan.proposalId ? ` · 提案 #${plan.proposalId}` : ''}{plan.crossExpiry ? ' · 跨到期日' : ''}</p>
+      <p className="plan-environment">主网实盘 · {closing ? (plan.closeGroupId ? `平仓组合 #${plan.closeGroupId}（${strategyName(plan.mode)}）· 实际剩余数量` : '跟踪持仓的实际剩余数量') : strategyName(plan.mode)}{plan.proposalId ? ` · 提案 #${plan.proposalId}` : ''}{plan.crossExpiry ? ' · 跨到期日' : ''}{!closing && plan.mode === 'ai_custom' && trackedGroupCount > 0 ? ` · 新增并发持仓（当前已有 ${trackedGroupCount} 组）` : ''}</p>
       <p className="plan-expiry" role="timer" aria-live="off">{left > 0 ? `方案 ${left} 秒后过期，过期后须重新核对` : pending ? '方案已过期；上次提交结果未知，仍可点确认用同一请求编号核对' : '方案已过期，请关闭后重新核对'}</p>
       <div className="plan-legs">{plan.legs.map(leg => <div className="plan-leg" key={leg.symbol}><strong>{leg.symbol}</strong><span className={`order-side ${leg.side === 'Buy' ? 'buy' : 'sell'}`}>{leg.side === 'Buy' ? '买入' : '卖出'}</span><span>数量 {quantityText(leg.qty)} BTC</span><small>到期 {utcTime(leg.expiry)} UTC · 行权价 {leg.strike.toLocaleString('en-US')} · {leg.optionType}</small><small>{takerOn ? '对手价' : '参考价'} {number(figures!.price(leg.symbol, leg.referencePrice))} USD</small></div>)}{plan.hedge ? (() => { const lines = hedgePlanLines(plan.hedge); return <div className="plan-leg plan-hedge"><strong>{plan.hedge.symbol} 永续</strong><span className={`order-side${Number(plan.hedge.orderQty) > 0 ? plan.hedge.side === 'Buy' ? ' buy' : ' sell' : ''}`}>{lines.order}</span><small>{lines.detail}</small>{lines.note ? <small className="loss">{lines.note}</small> : null}</div>; })() : null}</div>
       <div className="plan-amounts"><div><span>预估成交净额（未扣费）</span><strong>{signedMoney(figures!.grossUsd)}</strong></div><div><span>预估手续费</span><strong>{money(figures!.feeUsd)}</strong></div><div><span>预估成交净额（含费）</span><strong>{signedMoney(figures!.netUsd)}</strong></div><div><span>预估保证金{takerOn ? '（按被动价）' : ''}</span><strong>{money(plan.estimatedMarginUsd)}</strong></div>{!closing && plan.mode === 'ai_custom' ? <div><span>保守最大亏损{takerOn ? '（按被动价）' : ''}</span><strong className="loss">{plan.unboundedLoss ? '无上限' : money(plan.maxLossUsd ?? null)}</strong></div> : null}</div>
@@ -375,6 +375,7 @@ export function OptionsPage({ tab, hasDesk, hasIv, onExpired }: { tab: OptionsTa
   const [stops, setStops] = useState<Set<string>>(() => new Set());
   const [performanceChoice, setPerformanceChoice] = useState<PerformanceChoice>(() => ({ currency: null, expanded: new Set() }));
   const [toggling, setToggling] = useState(false);
+  const [selectedCloseGroup, setSelectedCloseGroup] = useState('');
   // M50: the BTC perpetual beside the opening, off unless picked; 'custom' takes the typed percentage.
   const [hedgePreset, setHedgePreset] = useState<string>('off');
   const [hedgeCustom, setHedgeCustom] = useState('100');
@@ -453,12 +454,12 @@ export function OptionsPage({ tab, hasDesk, hasIv, onExpired }: { tab: OptionsTa
   }, [activeTab, strategy, quantity, m50Key, hedgeWanted, hedgeRatio, m50Stale]);
   const refresh = useCallback(() => { void state.refresh(); void market.refresh(); void previewRead.refresh(); }, [state, market, previewRead]);
 
-  async function prepare(operation: 'open' | 'close') {
+  async function prepare(operation: 'open' | 'close', closeGroupId?: string | null) {
     const revision = openingRevision.current;
     setPreparing(operation);
     setNotice(null);
     try {
-      const created = await api<Plan>('/api/options/plans', { body: planBody(operation, quantity ?? '1', strategy, hedgeRatio), timeoutMs: WRITE_TIMEOUT_MS });
+      const created = await api<Plan>('/api/options/plans', { body: planBody(operation, quantity ?? '1', strategy, hedgeRatio, closeGroupId ?? null), timeoutMs: WRITE_TIMEOUT_MS });
       if (!dialog.isAlive()) return;
       if (operation === 'open' && strategy === 'trend_m50' && (revision !== openingRevision.current ||
           m50SignalDay(created.createdAt) !== data?.m50?.signal?.day || created.legs[0]?.optionType !== data?.m50?.signal?.side)) {
@@ -591,8 +592,11 @@ export function OptionsPage({ tab, hasDesk, hasIv, onExpired }: { tab: OptionsTa
   if (missed) strip.push(`本周定时开仓未执行（${missed.week}）：${missed.message ?? '原因未知'}`);
   const schedule = data?.schedule ?? null;
   const m50 = m50Summary(data?.m50);
-  const canOpen = !busy && riskChecked && preview !== null && !riskProblem && quantity !== null && preparing === null && !(data?.tracked.legs.length) && (!hedgeWanted || hedgeRatio !== null);
-  const canClose = !busy && preparing === null && (data?.tracked.legs.length ?? 0) > 0;
+  const trackedGroups = normalizeTrackedGroups(data);
+  const totalTrackedLegs = trackedGroups.reduce((sum, group) => sum + group.legs.length, 0);
+  const effectiveCloseGroupId = trackedGroups.length === 0 ? null : trackedGroups.some(group => group.groupId === selectedCloseGroup) ? selectedCloseGroup : trackedGroups[0]!.groupId;
+  const canOpen = !busy && riskChecked && preview !== null && !riskProblem && quantity !== null && preparing === null && trackedGroups.length === 0 && (!hedgeWanted || hedgeRatio !== null);
+  const canClose = !busy && preparing === null && trackedGroups.length > 0;
   return <div className="options-desk">
     <header className="ph">
       <div className="ph-main">
@@ -668,8 +672,14 @@ export function OptionsPage({ tab, hasDesk, hasIv, onExpired }: { tab: OptionsTa
                 </div>
                 <label className="confirm"><input type="checkbox" checked={riskChecked} onChange={event => setRiskChecked(event.target.checked)} /><span>{strategy === 'short_strangle' ? '我已核对两腿、报价和保证金上限，了解亏损无上限' : strategy === 'trend_m50' ? `我已核对信号方向、合约、报价和保证金上限，了解无保护腿${preview?.unboundedLoss ? '、亏损无上限' : ''}` : '我已核对四腿、报价和风险上限'}</span></label>
                 <button type="button" className="button primary" disabled={!canOpen} data-busy={preparing === 'open' ? '' : undefined} onClick={() => void prepare('open')}>{preparing === 'open' ? '正在生成方案…' : `实盘开仓${legWord(strategy)}`}</button>
-                <button type="button" className="button close-button" disabled={!canClose} data-busy={preparing === 'close' ? '' : undefined} onClick={() => void prepare('close')}>{preparing === 'close' ? '正在生成方案…' : '实盘平仓已跟踪持仓'}</button>
-                <p className="microcopy">{busy ? '有任务或订单未结束，结束前不能开始新的开仓或平仓。' : data?.tracked.legs.length ? '已有跟踪中的策略：先平仓或在交易所平掉后，才能再开仓。' : strategy === 'trend_m50' ? '开仓与平仓先核对固定方案，再独立确认提交。M50 按当天信号开仓；换边须先平仓再开仓。' : '开仓与平仓先核对固定方案，再独立确认提交。实盘开仓只在周五（UTC）。'}</p>
+                {trackedGroups.length > 1 ? <div className="close-group-field">
+                  <label htmlFor="optionsCloseGroup">选择平仓组合</label>
+                  <select id="optionsCloseGroup" value={effectiveCloseGroupId ?? ''} disabled={busy || preparing !== null} onChange={event => setSelectedCloseGroup(event.target.value)}>
+                    {trackedGroups.map(group => <option key={group.groupId} value={group.groupId}>#{group.groupId} · {strategyName(group.mode)}（{group.legs.length} 腿）</option>)}
+                  </select>
+                </div> : null}
+                <button type="button" className="button close-button" disabled={!canClose} data-busy={preparing === 'close' ? '' : undefined} onClick={() => void prepare('close', effectiveCloseGroupId)}>{preparing === 'close' ? '正在生成方案…' : trackedGroups.length > 1 && effectiveCloseGroupId ? `实盘平仓组合 #${effectiveCloseGroupId}` : '实盘平仓已跟踪持仓'}</button>
+                <p className="microcopy">{busy ? '有任务或订单未结束，结束前不能开始新的开仓或平仓。' : trackedGroups.length > 0 ? `当前有 ${trackedGroups.length} 组跟踪策略：传统策略须先平清或在交易所平掉后才能再开仓；AI 提案支持并发新增不重叠组合。` : strategy === 'trend_m50' ? '开仓与平仓先核对固定方案，再独立确认提交。M50 按当天信号开仓；换边须先平仓再开仓。' : '开仓与平仓先核对固定方案，再独立确认提交。实盘开仓只在周五（UTC）。'}</p>
               </div>
               {strategy === 'trend_m50' || data?.m50?.configured ? <div className="schedule m50-signal" role="status"><span>M50 信号 <small>{m50.signal}</small></span>
                 <span className="schedule-side"><strong>{m50.action}</strong></span></div> : null}
@@ -681,9 +691,20 @@ export function OptionsPage({ tab, hasDesk, hasIv, onExpired }: { tab: OptionsTa
           </div>
         </div>
       </div> : activeTab === 'positions' ? <div className="tab-pane"><div className="pos-grid">
-        <Panel className="tracked-panel" title="跟踪策略" detail={<span className="muted">{data?.tracked.mode ? strategyName(data.tracked.mode) : '无'}</span>} right={data?.tracked.groupId ? `开仓任务 ${data.tracked.groupId}` : undefined}>
-          {data?.tracked.legs.length ? <div className="positions">{data.tracked.legs.map(leg => <div className="position-row" key={`${leg.symbol}|${leg.side}`}><strong>{leg.symbol}</strong><span>{leg.side} · {quantityText(leg.size)}</span><span className="muted">跟踪数量</span></div>)}</div> : <div className="empty">没有跟踪中的策略</div>}
-          <p className="panel-f">平仓只平跟踪数量。持仓在交易所被手动平掉时，须有交易所平仓历史且再读持仓仍不在，才会退役对应的腿。</p>
+        <Panel className="tracked-panel" title="跟踪策略" detail={<span className="muted">{trackedGroups.length ? `${trackedGroups.length} 组 · ${totalTrackedLegs} 腿` : '无'}</span>} right={trackedGroups.length === 1 ? `开仓任务 ${trackedGroups[0]!.groupId}` : undefined}>
+          {trackedGroups.length ? <div className="tracked-groups-list">{trackedGroups.map(group => <div className="tracked-group-card" key={group.groupId}>
+            <div className="tracked-group-head">
+              <div className="tracked-group-meta">
+                <strong>#{group.groupId}</strong>
+                <span>{strategyName(group.mode)}</span>
+                {group.aiProposalId ? <span>提案 #{group.aiProposalId}</span> : null}
+                {group.acceptedAt ? <span>{utcTime(group.acceptedAt)} UTC</span> : null}
+              </div>
+              <button type="button" className="button close-button tracked-group-close" disabled={busy || preparing !== null} onClick={() => void prepare('close', group.groupId)}>平仓此组</button>
+            </div>
+            <div className="positions">{group.legs.map(leg => <div className="position-row" key={`${group.groupId}|${leg.symbol}|${leg.side}`}><strong>{leg.symbol}</strong><span>{leg.side} · {quantityText(leg.size)}</span><span className="muted">跟踪数量</span></div>)}</div>
+          </div>)}</div> : <div className="empty">没有跟踪中的策略</div>}
+          <p className="panel-f">每次平仓针对单个跟踪组合并只平其跟踪数量。持仓在交易所被手动平掉时，须有交易所平仓历史且再读持仓仍不在，才会退役对应的腿。</p>
         </Panel>
         <section className="panel activity-panel" aria-label="仓位与事件">
           <div className="panel-h"><h2>仓位与事件</h2><div className="right"><button type="button" className="link-button" onClick={() => void state.refresh()}>刷新 ↗</button></div></div>
@@ -707,7 +728,7 @@ export function OptionsPage({ tab, hasDesk, hasIv, onExpired }: { tab: OptionsTa
         </section>
       </div>}
     </main>
-    <PlanDialog plan={plan} error={planError} sending={sending} pending={plan !== null && unanswered === plan.planId} fallback={data?.schedule?.marketFallback ?? false} onClose={() => {
+    <PlanDialog plan={plan} error={planError} sending={sending} pending={plan !== null && unanswered === plan.planId} fallback={data?.schedule?.marketFallback ?? false} trackedGroupCount={trackedGroups.length} onClose={() => {
       if (sendingRef.current) return;
       const currentPlan = planRef.current;
       if (currentPlan && unanswered === currentPlan.planId) {

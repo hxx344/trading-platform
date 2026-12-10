@@ -247,3 +247,89 @@ test('parseAiModelOutput、proposalFingerprint 与 parseAiSettingsInput 校验',
   bad({ defaultQty: '0' });
   bad({ extraField: true });
 });
+
+test('多组跟踪上下文、不可复用合约列表与 closeGroupId 校验/指纹', () => {
+  const expiry1 = NOW + 7 * DAY_MS;
+  const expiry2 = NOW + 30 * DAY_MS;
+  const snapshot: ChainSnapshot = {
+    at: NOW,
+    index: 100_000,
+    rows: [
+      makeOption('BTC-13DEC26-102000-C', 'Call', 102_000, expiry1, 0.35, 0.55, 420, 440),
+      makeOption('BTC-5JAN27-106000-C', 'Call', 106_000, expiry2, 0.30, 0.58, 600, 620),
+    ],
+    greeks: new Map([
+      ['BTC-13DEC26-102000-C', { delta: 0.35, gamma: 0.00001, vega: 18, theta: -25 }],
+      ['BTC-5JAN27-106000-C', { delta: 0.30, gamma: 0.00001, vega: 22, theta: -15 }],
+    ]),
+  };
+  const { context, prompt } = buildAiPrompt({
+    snapshot,
+    klines: null,
+    positions: [
+      { symbol: 'BTC-13DEC26-102000-C', side: 'Sell', size: '0.1', avgPrice: 1200, markPrice: 1100, unrealisedPnl: 10 },
+      { symbol: 'BTC-13DEC26-95000-P', side: 'Buy', size: '0.1', avgPrice: 500, markPrice: 520, unrealisedPnl: 2 },
+    ],
+    greeks: summarizeGreeks([], snapshot.greeks, { marketAt: NOW, now: NOW, staleMs: 30_000 }),
+    health: null,
+    tracked: { groupId: 'group001', mode: 'ai_custom', legs: [{ symbol: 'BTC-13DEC26-102000-C', side: 'Sell', size: '0.1' }] },
+    trackedGroups: [
+      {
+        groupId: 'group001',
+        mode: 'ai_custom',
+        acceptedAt: NOW - 2 * HOUR_MS,
+        legs: [{ symbol: 'BTC-13DEC26-102000-C', side: 'Sell', size: '0.1', unrealisedPnl: 10 }],
+        originProposal: {
+          id: 'p1',
+          title: '卖近月 Call',
+          strategyLabel: '备兑对角',
+          thesis: '收衰减',
+          takeProfitCondition: '浮盈 40%',
+          invalidationCondition: '涨破 108k',
+        },
+      },
+      {
+        groupId: 'group002',
+        mode: 'ai_custom',
+        acceptedAt: NOW - HOUR_MS,
+        legs: [{ symbol: 'BTC-5JAN27-106000-C', side: 'Buy', size: '0.1', unrealisedPnl: -5 }],
+        originProposal: null,
+      },
+    ],
+    news: null,
+    memory: emptyAiMemory(),
+    settings: DEFAULT_AI_SETTINGS,
+    hardLimits: { maxRiskUsd: 500, maxMarginUsd: 1_000 },
+    minExpiryMs: 24 * HOUR_MS,
+    now: NOW,
+  });
+  assert.equal(context.account.trackedGroups.length, 2);
+  assert.deepEqual(context.account.blockedSymbols, ['BTC-13DEC26-102000-C', 'BTC-13DEC26-95000-P', 'BTC-5JAN27-106000-C']);
+  assert.match(prompt, /绝非每次分析都必须开仓/);
+  assert.match(prompt, /groupId=group001/);
+  assert.match(prompt, /浮盈 40%/);
+  assert.match(prompt, /不可复用合约.*BTC-13DEC26-95000-P/);
+
+  // closeGroupId parsing & fingerprinting
+  const baseClose = {
+    action: 'close',
+    title: '止盈第 1 组',
+    strategyLabel: '平仓',
+    direction: 'neutral',
+    confidence: 'high',
+    marketAssessment: '达到目标',
+    thesis: '锁定收益',
+    takeProfitCondition: '已达成',
+    invalidationCondition: '无',
+    riskNotes: '无',
+    legs: [],
+  };
+  assert.equal(parseAiModelOutput({ ...baseClose, closeGroupId: 'group001' }).closeGroupId, 'group001');
+  assert.equal(parseAiModelOutput({ ...baseClose, closeGroupId: 'ALL' }).closeGroupId, 'all');
+  assert.equal(parseAiModelOutput({ ...baseClose, closeGroupId: '' }).closeGroupId, null);
+  assert.throws(() => parseAiModelOutput({ ...baseClose, closeGroupId: 'bad!' }), /closeGroupId 格式无效/);
+  assert.throws(() => parseAiModelOutput({ ...baseClose, closeGroupId: 123 }), /closeGroupId 须为字符串/);
+  assert.equal(parseAiModelOutput({ ...baseClose, action: 'hold', closeGroupId: 'group001' }).closeGroupId, null);
+  assert.notEqual(proposalFingerprint('close', [], 'group001'), proposalFingerprint('close', [], 'group002'));
+  assert.notEqual(proposalFingerprint('close', [], 'group001'), proposalFingerprint('close', [], 'all'));
+});

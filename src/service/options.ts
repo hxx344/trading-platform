@@ -15,6 +15,7 @@ import type { FetchLike } from '../live/http.ts';
 import { bybitAccountProblem, bybitIpProblem, bybitPermissionProblem } from '../live/permissions.ts';
 import { describe, type LiveCredentials } from '../live/values.ts';
 import type { AiRunner } from '../options/ai-runner.ts';
+import { CLOSE_GROUP_ID_RE } from '../options/ai-schema.ts';
 import { AI_TICK_MS, createOptionsAiService, type OptionsAiService } from '../options/ai-service.ts';
 import { OPTIONS_AI_DATABASE, openOptionsAiStore } from '../options/ai-store.ts';
 import { createOptionsClient, type OptionsClient } from '../options/client.ts';
@@ -117,7 +118,7 @@ export function optionsAiHooks(ai: () => OptionsAiService | null): Required<Pick
   return {
     onTaskAccepted: task => {
       if (task.type === 'open' && task.aiProposalId) ai()?.markExecuted(task.aiProposalId, task.id);
-      else if (task.type === 'close') ai()?.markCloseExecuted(task.id);
+      else if (task.type === 'close') ai()?.markCloseExecuted(task.id, task.openingGroup);
     },
     onTaskFinished: task => { if (endedUnfilled(task)) ai()?.reopenUnfilled(task.id); },
     recheckCustomProposal: proposalId => {
@@ -206,9 +207,20 @@ export function optionsViews(engine: OptionsEngine, ai?: OptionsAiService) {
     state: () => engine.stateView(),
     performance: () => engine.performanceView(),
     plan: async (body: unknown) => {
-      const value = exactKeys(body, ['operation'], ['quantity', 'mode', 'hedgeRatioPct', 'proposalId']);
+      const value = exactKeys(body, ['operation'], ['quantity', 'mode', 'hedgeRatioPct', 'proposalId', 'groupId']);
       if (value.operation !== 'open' && value.operation !== 'close') reject('invalid_value', 'operation 须为 open 或 close');
-      if (value.operation === 'close' && (value.quantity !== undefined || value.mode !== undefined || value.hedgeRatioPct !== undefined || value.proposalId !== undefined)) reject('invalid_value', '平仓计划不接受数量、策略、提案编号或永续比例');
+      if (value.operation === 'close') {
+        if (value.quantity !== undefined || value.mode !== undefined || value.hedgeRatioPct !== undefined || value.proposalId !== undefined) {
+          reject('invalid_value', '平仓计划不接受数量、策略、提案编号或永续比例');
+        }
+        let groupId: string | undefined;
+        if (value.groupId !== undefined && value.groupId !== null) {
+          if (typeof value.groupId !== 'string' || !CLOSE_GROUP_ID_RE.test(value.groupId)) return reject('invalid_value', 'groupId 无效');
+          groupId = value.groupId;
+        }
+        return engine.createPlan({ operation: 'close', ...(groupId ? { groupId } : {}) });
+      }
+      if (value.groupId !== undefined) reject('invalid_value', '开仓计划不接受 groupId');
       const strategy = planMode(value.mode);
       if (strategy === 'ai_custom') {
         if (!ai) throw new ContractError(404, 'not_found', '未启用期权 AI 提案');
@@ -220,7 +232,7 @@ export function optionsViews(engine: OptionsEngine, ai?: OptionsAiService) {
       if (value.proposalId !== undefined) reject('invalid_value', 'proposalId 仅用于 ai_custom 方案');
       if (value.hedgeRatioPct !== undefined && !validHedgeRatio(value.hedgeRatioPct)) reject('invalid_value', `BTC 永续比例须为 ${HEDGE_MIN_PCT} 到 ${HEDGE_MAX_PCT} 的整数（百分比）`);
       const qty = quantity(value.quantity);
-      return engine.createPlan({ operation: value.operation as 'open' | 'close', ...(qty ? { quantity: qty } : {}), ...(strategy ? { mode: strategy } : {}), ...(value.hedgeRatioPct === undefined ? {} : { hedgeRatioPct: value.hedgeRatioPct as number }) });
+      return engine.createPlan({ operation: 'open', ...(qty ? { quantity: qty } : {}), ...(strategy ? { mode: strategy } : {}), ...(value.hedgeRatioPct === undefined ? {} : { hedgeRatioPct: value.hedgeRatioPct as number }) });
     },
     start: async (body: unknown, subject?: string) => {
       const value = exactKeys(body, ['planId', 'requestId', 'confirmLive'], ['minNetIncomeUsd', 'maxNetCostUsd', 'execution']);

@@ -571,3 +571,154 @@ test('自定义组合 150 天最长到期上限（P1-1）与 30 秒计划期内�
     s.dispose();
   }
 });
+
+test('多组并发持仓：AI 提案可叠加不重叠组合、拦截同合约/交易所持仓重叠、按 groupId 独立平仓与退役、收益归因无误且兼容回滚恢复', async () => {
+  const s = setup();
+  try {
+    await s.market.refresh();
+    const g1Near = symbolOf(102_000, 'C', NEAR_DAY);
+    const g1Far = symbolOf(106_000, 'C', FAR_DAY);
+    const g2Near = symbolOf(96_000, 'P', NEAR_DAY);
+    const g2Far = symbolOf(92_000, 'P', FAR_DAY);
+    const untrackedSym = symbolOf(104_000, 'C', NEAR_DAY);
+
+    // 1) Open group 1
+    const p1 = await s.engine.createPlan({
+      operation: 'open',
+      mode: 'ai_custom',
+      proposalId: 'aaaa1111bbbb2222',
+      customLegs: [
+        { symbol: g1Near, side: 'Sell', qty: '0.1' },
+        { symbol: g1Far, side: 'Buy', qty: '0.1' },
+      ],
+      customLimits: { maxRiskUsd: 5_000, maxMarginUsd: 10_000, allowNakedShort: false },
+    });
+    const t1 = await s.engine.startTask({ planId: p1.planId, requestId: 'multi-open-g1', confirmLive: true });
+    await until(() => TERMINAL.includes(s.engine.state().tasks[t1.taskId]!.status));
+    assert.equal(s.engine.state().tasks[t1.taskId]!.status, 'completed');
+    assert.equal(s.engine.stateView().trackedGroups.length, 1);
+
+    // 2) Traditional mode remains single-group exclusive while any tracked group is open
+    await assert.rejects(
+      s.engine.createPlan({ operation: 'open', mode: 'iron_condor', quantity: '0.1' }),
+      refused('strategy_open'),
+    );
+
+    // 3) Overlapping symbol (same side or opposite side) with group 1 is rejected
+    for (const side of ['Sell', 'Buy'] as const) {
+      await assert.rejects(
+        s.engine.createPlan({
+          operation: 'open',
+          mode: 'ai_custom',
+          proposalId: 'cccc3333dddd4444',
+          customLegs: [{ symbol: g1Near, side, qty: '0.1' }],
+          customLimits: { maxRiskUsd: 5_000, maxMarginUsd: 10_000, allowNakedShort: true },
+        }),
+        refused('symbol_overlap'),
+      );
+    }
+
+    // 4) Untracked exchange position overlap is rejected via position_overlap
+    s.fake.positions.set(untrackedSym, { symbol: untrackedSym, side: 'Buy', size: 0.1 });
+    await assert.rejects(
+      s.engine.createPlan({
+        operation: 'open',
+        mode: 'ai_custom',
+        proposalId: 'eeee5555ffff6666',
+        customLegs: [{ symbol: untrackedSym, side: 'Buy', qty: '0.1' }],
+        customLimits: { maxRiskUsd: 5_000, maxMarginUsd: 10_000, allowNakedShort: true },
+      }),
+      refused('position_overlap'),
+    );
+    s.fake.positions.delete(untrackedSym);
+
+    // 5) Open group 2 concurrently with non-overlapping puts
+    const p2 = await s.engine.createPlan({
+      operation: 'open',
+      mode: 'ai_custom',
+      proposalId: '2222333344445555',
+      customLegs: [
+        { symbol: g2Near, side: 'Sell', qty: '0.1' },
+        { symbol: g2Far, side: 'Buy', qty: '0.1' },
+      ],
+      customLimits: { maxRiskUsd: 5_000, maxMarginUsd: 10_000, allowNakedShort: false },
+    });
+    const t2 = await s.engine.startTask({ planId: p2.planId, requestId: 'multi-open-g2', confirmLive: true });
+    await until(() => TERMINAL.includes(s.engine.state().tasks[t2.taskId]!.status));
+    assert.equal(s.engine.state().tasks[t2.taskId]!.status, 'completed');
+    const view2 = s.engine.stateView();
+    assert.equal(view2.trackedGroups.length, 2);
+    assert.equal(view2.tracked.legs.length, 4);
+
+    // 6) With 2 groups open, close without groupId -> 409 group_required; unknown groupId -> 409 group_not_found
+    await assert.rejects(s.engine.createPlan({ operation: 'close' }), refused('group_required'));
+    await assert.rejects(s.engine.createPlan({ operation: 'close', groupId: 'nonexistent1234' }), refused('group_not_found'));
+
+    // 7) Targeted close of group 1 leaves group 2 intact and keeps pmBaseline until all groups closed
+    s.engine.state().pmBaseline = {
+      capturedAt: FRIDAY,
+      context: 'manual_open',
+      accountIm: 100,
+      accountMm: 50,
+      assetIm: 100,
+      assetMm: 50,
+      contingency: 0,
+      maxLossPriceMove: 0,
+      maxLossIvShock: 0,
+    };
+    const cp1 = await s.engine.createPlan({ operation: 'close', groupId: t1.taskId });
+    assert.equal(cp1.closeGroupId, t1.taskId);
+    assert.deepEqual(cp1.legs.map(l => l.symbol).sort(), [g1Near, g1Far].sort());
+    const ct1 = await s.engine.startTask({ planId: cp1.planId, requestId: 'multi-close-g1', confirmLive: true });
+    await until(() => TERMINAL.includes(s.engine.state().tasks[ct1.taskId]!.status));
+    assert.equal(s.engine.state().tasks[ct1.taskId]!.status, 'completed');
+    assert.equal(s.engine.state().tasks[ct1.taskId]!.openingGroup, t1.taskId);
+    assert.equal(s.engine.state().tasks[t1.taskId]!.strategyStatus, 'closed');
+    assert.equal(s.engine.state().tasks[t2.taskId]!.strategyStatus, 'open');
+    assert.equal(s.engine.stateView().trackedGroups.length, 1);
+    assert.equal(s.engine.stateView().trackedGroups[0]!.groupId, t2.taskId);
+    assert.notEqual(s.engine.state().pmBaseline, null, '仍有剩余跟踪组时不得清空 pmBaseline');
+
+    // Performance accounts both groups cleanly with 0 issues
+    await s.engine.performanceTick();
+    const perf = s.engine.performanceView();
+    const perfG1 = perf.groups.find(g => g.id === t1.taskId)!;
+    const perfG2 = perf.groups.find(g => g.id === t2.taskId)!;
+    assert.equal(perfG1.status, 'closed');
+    assert.deepEqual(perfG1.issues, []);
+    assert.equal(perfG2.status, 'open');
+    assert.deepEqual(perfG2.issues, []);
+
+    // 8) Close remaining group 2 (omitting groupId works when only 1 group remains) -> clears pmBaseline
+    const cp2 = await s.engine.createPlan({ operation: 'close' });
+    assert.equal(cp2.closeGroupId, t2.taskId);
+    const ct2 = await s.engine.startTask({ planId: cp2.planId, requestId: 'multi-close-g2', confirmLive: true });
+    await until(() => TERMINAL.includes(s.engine.state().tasks[ct2.taskId]!.status));
+    assert.equal(s.engine.stateView().trackedGroups.length, 0);
+    assert.equal(s.engine.state().pmBaseline, null);
+
+    // 9) Rollback-then-reupgrade drift detection on restore(): if old version mutated state.tracked without updating trackedGroups,
+    // restore rebuilds trackedGroups from state.tracked
+    const driftDoc = structuredClone(s.engine.state());
+    driftDoc.tracked = { groupId: t2.taskId, sizes: { [`${g2Far}|Buy`]: '0.1' } };
+    driftDoc.trackedGroups = { [t1.taskId]: { [`${g1Near}|Sell`]: '0.1' } };
+    const driftStorePath = join(s.dir, 'options-drift.sqlite');
+    const driftStore = openOptionsStore(driftStorePath);
+    try {
+      driftStore.save(driftDoc);
+      const restored = createOptionsEngine({
+        client: createOptionsClient({ credentials: { apiKey: 'options-custom-key', apiSecret: 'options-custom-secret' }, fetchImpl: async (url, init) => s.fake.fetch(url, init) }),
+        market: s.market,
+        store: driftStore,
+        uid: UID,
+        now: () => s.market.snapshot()!.at,
+        settings: { maxRiskUsd: 50_000, maxMarginUsd: 50_000, legQty: '0.1', strategyMode: 'iron_condor', orderTimeoutMs: 600, estimates: DEFAULT_ESTIMATES },
+      });
+      assert.deepEqual(restored.state().trackedGroups, { [t2.taskId]: { [`${g2Far}|Buy`]: '0.1' } });
+    } finally {
+      driftStore.close();
+    }
+  } finally {
+    s.dispose();
+  }
+});

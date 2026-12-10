@@ -3,7 +3,7 @@
 // shared PlanDialog for manual live confirmation (never auto-executes).
 import { useEffect, useId, useRef, useState } from 'react';
 import { api, ApiError } from './api.ts';
-import { money, payoffAt, payoffCurve, quantityText, signedMoney, utcMinute, utcTime } from './options-form.ts';
+import { money, normalizeTrackedGroups, payoffAt, payoffCurve, quantityText, signedMoney, strategyName, utcMinute, utcTime } from './options-form.ts';
 import type { Plan } from './options-types.ts';
 import {
   AI_ACTION_LABEL,
@@ -18,6 +18,7 @@ import {
   OPTIONS_AI_REFRESH_PATH,
   OPTIONS_AI_SETTINGS_PATH,
   aiCanShowPayoff,
+  aiCloseTargetLabel,
   aiDraftDirty,
   aiPayoffPreview,
   aiPlanBody,
@@ -27,7 +28,7 @@ import {
   parseAiSettingsDraft,
   type AiSettingsDraft,
 } from './options-ai-form.ts';
-import type { AiSettings, CustomComboEvaluation, OptionsAiView } from './options-ai-types.ts';
+import type { AiSettings, AiTrackedGroupSummary, CustomComboEvaluation, OptionsAiView } from './options-ai-types.ts';
 import { useLiveResource } from './use-live-resource.ts';
 
 const IDLE_POLL_MS = 10_000;
@@ -158,11 +159,7 @@ export function OptionsAiPane({ onExpired, onOpenPlan, onChanged }: {
     } finally { if (mountedRef.current) setBusyAction(null); }
   }
 
-  async function prepareProposalPlan() {
-    const latest = data?.latest?.proposal;
-    if (!latest) return;
-    const body = aiPlanBody(latest);
-    if (!body) return;
+  async function preparePlanWithBody(body: Record<string, unknown>) {
     planAbortRef.current?.abort();
     const controller = new AbortController();
     planAbortRef.current = controller;
@@ -181,6 +178,18 @@ export function OptionsAiPane({ onExpired, onOpenPlan, onChanged }: {
       if (planAbortRef.current === controller) planAbortRef.current = null;
       if (mountedRef.current) setBusyAction(null);
     }
+  }
+
+  async function prepareProposalPlan(targetGroupId?: string | null) {
+    const latest = data?.latest?.proposal;
+    if (!latest) return;
+    const body = aiPlanBody(latest, targetGroupId);
+    if (!body) return;
+    await preparePlanWithBody(body);
+  }
+
+  async function prepareCloseGroup(groupId: string) {
+    await preparePlanWithBody({ operation: 'close', groupId });
   }
 
   async function ignoreLatest() {
@@ -269,6 +278,9 @@ export function OptionsAiPane({ onExpired, onOpenPlan, onChanged }: {
   const lastRun = data.runs[0] ?? null;
   const actionTone = proposal ? (proposal.output.action === 'open' ? 'open' : proposal.output.action === 'close' ? 'close' : 'hold') : 'hold';
   const showPayoff = proposal ? aiCanShowPayoff(proposal, evaluation) : false;
+  const trackedGroups: AiTrackedGroupSummary[] = data.account.trackedGroups
+    ?? normalizeTrackedGroups({ tracked: data.account.tracked }).map(group => ({ ...group, originProposal: null }));
+  const totalTrackedLegs = trackedGroups.reduce((sum, group) => sum + group.legs.length, 0);
 
   return <div className="tab-pane ai-stack">
     <section className="panel ai-panel" aria-label="AI 提案控制栏">
@@ -286,7 +298,7 @@ export function OptionsAiPane({ onExpired, onOpenPlan, onChanged }: {
         </span>
         <span className="ai-pill">{data.settings.enabled ? `定时每 ${data.settings.intervalMinutes} 分钟${data.nextRunAt ? ` · 下次 ${utcMinute(data.nextRunAt)} UTC` : ''}` : '定时关闭 · 仅手动触发'}</span>
         <span className="ai-pill">{data.news.configured ? (data.news.available === false ? 'EQN 快讯暂不可用' : 'EQN 快讯已接入') : 'EQN 快讯未启用'}</span>
-        <span className="ai-pill">Bybit {data.account.account} · {data.account.positionCount} 笔持仓{data.account.tracked.legs.length ? ` · 跟踪 ${data.account.tracked.legs.length} 腿` : ' · 无跟踪策略'}</span>
+        <span className="ai-pill">Bybit {data.account.account} · {data.account.positionCount} 笔持仓{trackedGroups.length ? ` · 跟踪 ${trackedGroups.length} 组（${totalTrackedLegs} 腿）` : ' · 无跟踪策略'}</span>
         <span className="ai-pill">BTC 指数 {data.market.index ? formatNum(data.market.index, 0) : '--'}{data.market.stale ? ' · 行情旧' : ''}</span>
         {lastRun ? <span className="ai-pill">上次 {utcTime(lastRun.startedAt)} UTC · {AI_RUN_STATUS_LABEL[lastRun.status]}{lastRun.durationMs !== null ? ` (${(lastRun.durationMs / 1000).toFixed(1)}s)` : ''}</span> : null}
       </div>
@@ -298,6 +310,31 @@ export function OptionsAiPane({ onExpired, onOpenPlan, onChanged }: {
         <p className="ai-cmd-hint">请在服务器终端以服务用户重新登录：<code>sudo -u trading-platform HOME=/var/lib/trading-platform agy acp --login</code>，完成后点击右上角「立即分析」验证恢复。</p>
       </div> : null}
     </section>
+
+    {trackedGroups.length ? <section className="panel ai-panel" aria-label="当前跟踪持仓组">
+      <div className="panel-h">
+        <h2>当前跟踪持仓组<span className="heading-detail">{trackedGroups.length} 组 · {totalTrackedLegs} 腿 · AI 提案允许继续新增不重叠组合</span></h2>
+      </div>
+      <div className="ai-tracked-grid">
+        {trackedGroups.map(group => <div className="ai-tracked-item" key={group.groupId}>
+          <div className="tracked-group-head">
+            <div className="tracked-group-meta">
+              <strong>#{group.groupId}</strong>
+              <span>{strategyName(group.mode)}</span>
+              {group.originProposal ? <span>来源「{group.originProposal.title}」</span> : group.aiProposalId ? <span>提案 #{group.aiProposalId}</span> : null}
+              {group.acceptedAt ? <span>{utcMinute(group.acceptedAt)} UTC</span> : null}
+            </div>
+            <button type="button" className="button close-button tracked-group-close" disabled={data.account.busy || busyAction !== null} onClick={() => void prepareCloseGroup(group.groupId)}>平仓此组</button>
+          </div>
+          <div className="tracked-group-legs">
+            {group.legs.map(leg => <span className="tracked-leg-chip" key={`${group.groupId}|${leg.symbol}|${leg.side}`}>
+              <span className={`order-side ${leg.side === 'Buy' ? 'buy' : 'sell'}`}>{leg.side === 'Buy' ? '买' : '卖'}</span>
+              <span>{quantityText(leg.size)} {leg.symbol}</span>
+            </span>)}
+          </div>
+        </div>)}
+      </div>
+    </section> : null}
 
     <section className="panel ai-panel" aria-label="当前 AI 提案">
       <div className="panel-h">
@@ -331,6 +368,8 @@ export function OptionsAiPane({ onExpired, onOpenPlan, onChanged }: {
           <article className="ai-text-box"><h4>认错 / 失效条件</h4><p>{proposal.output.invalidationCondition}</p></article>
         </div>
         <p className="ai-risk-note"><strong>风险提示：</strong>{proposal.output.riskNotes}</p>
+
+        {proposal.output.action === 'close' ? <p className="ai-close-target"><strong>平仓目标：</strong>{aiCloseTargetLabel(proposal.output.closeGroupId)}</p> : null}
 
         {proposal.output.action === 'open' ? <>
           {evaluation ? <div className="ai-kpis">
@@ -369,10 +408,22 @@ export function OptionsAiPane({ onExpired, onOpenPlan, onChanged }: {
         {proposal.status !== 'invalid' && live && !live.executable && proposal.output.action !== 'hold' && proposal.output.action !== 'wait' && live.blockers.length ? <div className="ai-banner warn" role="status"><strong>当前暂不可带入下单</strong><ul>{live.blockers.map(item => <li key={item}>{item}</li>)}</ul></div> : null}
 
         <div className="ai-card-actions">
-          {proposal.output.action === 'open' || proposal.output.action === 'close' ? (
+          {proposal.output.action === 'open' ? (
             <button type="button" className="button primary" disabled={!live?.executable || busyAction !== null} onClick={() => void prepareProposalPlan()}>
-              {busyAction === 'plan' ? '正在生成固定方案…' : proposal.output.action === 'open' ? '带入确认框开仓' : '带入确认框平仓'}
+              {busyAction === 'plan' ? '正在生成固定方案…' : trackedGroups.length > 0 ? '带入确认框新增开仓' : '带入确认框开仓'}
             </button>
+          ) : proposal.output.action === 'close' ? (
+            proposal.output.closeGroupId === 'all' && trackedGroups.length > 1 ? (
+              trackedGroups.map(group => (
+                <button key={group.groupId} type="button" className="button primary" disabled={!live?.executable || busyAction !== null} onClick={() => void prepareProposalPlan(group.groupId)}>
+                  {busyAction === 'plan' ? '正在生成固定方案…' : `带入确认框平仓 #${group.groupId}`}
+                </button>
+              ))
+            ) : (
+              <button type="button" className="button primary" disabled={!live?.executable || busyAction !== null} onClick={() => void prepareProposalPlan(proposal.output.closeGroupId === 'all' ? trackedGroups[0]?.groupId ?? null : proposal.output.closeGroupId ?? trackedGroups[0]?.groupId ?? null)}>
+                {busyAction === 'plan' ? '正在生成固定方案…' : proposal.output.closeGroupId && proposal.output.closeGroupId !== 'all' ? `带入确认框平仓 #${proposal.output.closeGroupId}` : '带入确认框平仓'}
+              </button>
+            )
           ) : null}
           {proposal.status === 'active' || proposal.status === 'invalid' ? (
             <button type="button" className="button ghost" disabled={busyAction !== null} onClick={() => void ignoreLatest()}>
@@ -426,7 +477,7 @@ export function OptionsAiPane({ onExpired, onOpenPlan, onChanged }: {
               <td className="mono">{utcMinute(item.createdAt)}</td>
               <td>{AI_ACTION_LABEL[item.output.action]}</td>
               <td>{item.output.strategyLabel}{item.crossExpiry ? '（跨期）' : ''}</td>
-              <td className="ai-msg-cell mono">{item.output.legs.length ? item.output.legs.map(l => `${l.side === 'Buy' ? 'B' : 'S'} ${l.qty} ${l.symbol}`).join(' / ') : '--'}</td>
+              <td className="ai-msg-cell mono">{item.output.legs.length ? item.output.legs.map(l => `${l.side === 'Buy' ? 'B' : 'S'} ${l.qty} ${l.symbol}`).join(' / ') : item.output.action === 'close' ? (item.output.closeGroupId === 'all' ? '平仓全部' : item.output.closeGroupId ? `平仓 #${item.output.closeGroupId}` : '平仓') : '--'}</td>
               <td>{AI_STATUS_LABEL[item.status]}</td>
               <td className="mono">{item.taskId ?? '--'}</td>
             </tr>)}</tbody>

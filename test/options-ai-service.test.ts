@@ -367,3 +367,96 @@ test('运行期写库失败不触发未处理拒绝也不卡死单飞锁（P0-2�
     await env2.dispose();
   }
 });
+
+test('多组持仓下的 AI 服务校验：允许不重叠新开仓、拦截同合约重叠、校验 closeGroupId 与 all 逐组标记执行', async () => {
+  const NEAR_PUT = symbolOf(96_000, 'P', '15NOV26');
+  const FAR_PUT = symbolOf(92_000, 'P', '22NOV26');
+  let nextOutput: Record<string, unknown> = validCrossExpiryOutput();
+  const env = makeEnv(async () => ({ ok: true, output: nextOutput, durationMs: 20 }), { manualCooldownMs: 0 });
+  try {
+    await env.market.refresh();
+    // Seed 1 tracked group on NEAR_CALL + FAR_CALL
+    env.engine.state().trackedGroups = {
+      group11111111: { [`${NEAR_CALL}|Sell`]: '0.1', [`${FAR_CALL}|Buy`]: '0.1' },
+    };
+    env.engine.state().tracked = {
+      groupId: 'group11111111',
+      sizes: { [`${NEAR_CALL}|Sell`]: '0.1', [`${FAR_CALL}|Buy`]: '0.1' },
+    };
+
+    // 1) Overlapping open proposal -> blocked as invalid
+    nextOutput = validCrossExpiryOutput();
+    env.service.refresh();
+    await until(() => env.service.view().running === null);
+    const overlap = env.service.view().latest!.proposal;
+    assert.equal(overlap.status, 'invalid');
+    assert.ok(overlap.validationErrors.some(e => e.includes('跨组复用')));
+
+    // 2) Non-overlapping open proposal while holding group1 -> active & executable!
+    nextOutput = validCrossExpiryOutput({
+      title: '新增看跌对角组合',
+      legs: [
+        { symbol: NEAR_PUT, side: 'Sell', qty: '0.1', rationale: '卖近月 Put' },
+        { symbol: FAR_PUT, side: 'Buy', qty: '0.1', rationale: '买远月 Put 保护' },
+      ],
+    });
+    env.service.refresh();
+    await until(() => env.service.view().running === null);
+    const nonOverlap = env.service.view().latest!;
+    assert.equal(nonOverlap.proposal.status, 'active');
+    assert.equal(nonOverlap.live!.executable, true);
+    assert.deepEqual(nonOverlap.live!.blockers, []);
+
+    // 3) Single group close omitting closeGroupId -> auto-normalized to group11111111
+    nextOutput = validCrossExpiryOutput({ action: 'close', closeGroupId: '', legs: [] });
+    env.service.refresh();
+    await until(() => env.service.view().running === null);
+    const singleClose = env.service.view().latest!;
+    assert.equal(singleClose.proposal.status, 'active');
+    assert.equal(singleClose.proposal.output.closeGroupId, 'group11111111');
+    // Closing a DIFFERENT group does not mark it executed; closing target group does
+    env.service.markCloseExecuted('close-wrong', 'group22222222');
+    assert.equal(env.service.view().proposals.find(p => p.id === singleClose.proposal.id)!.status, 'active');
+    env.service.markCloseExecuted('close-right', 'group11111111');
+    assert.equal(env.service.view().proposals.find(p => p.id === singleClose.proposal.id)!.status, 'executed');
+
+    // 4) Two tracked groups: close omitting closeGroupId -> invalid; unknown groupId -> invalid
+    env.engine.state().trackedGroups = {
+      group11111111: { [`${NEAR_CALL}|Sell`]: '0.1' },
+      group22222222: { [`${NEAR_PUT}|Sell`]: '0.1' },
+    };
+    env.engine.state().tracked = {
+      groupId: 'group11111111',
+      sizes: { [`${NEAR_CALL}|Sell`]: '0.1', [`${NEAR_PUT}|Sell`]: '0.1' },
+    };
+    nextOutput = validCrossExpiryOutput({ action: 'close', closeGroupId: '', legs: [] });
+    env.service.refresh();
+    await until(() => env.service.view().running === null);
+    assert.equal(env.service.view().proposals[0]!.status, 'invalid');
+
+    nextOutput = validCrossExpiryOutput({ action: 'close', closeGroupId: 'group99999999', legs: [] });
+    env.service.refresh();
+    await until(() => env.service.view().running === null);
+    assert.equal(env.service.view().proposals[0]!.status, 'invalid');
+
+    // 5) closeGroupId='all' stays active after closing 1st of 2 groups, marks executed after closing last group
+    nextOutput = validCrossExpiryOutput({ action: 'close', closeGroupId: 'all', legs: [] });
+    env.service.refresh();
+    await until(() => env.service.view().running === null);
+    const closeAll = env.service.view().latest!;
+    assert.equal(closeAll.proposal.status, 'active');
+    assert.equal(closeAll.proposal.output.closeGroupId, 'all');
+    assert.equal(closeAll.live!.executable, true);
+
+    env.service.markCloseExecuted('close-task-1', 'group11111111');
+    assert.equal(env.service.view().proposals.find(p => p.id === closeAll.proposal.id)!.status, 'active', '仍有剩余组待平，保持 active');
+
+    // Remove group1 after fill, then close group2 -> now executed
+    delete env.engine.state().trackedGroups.group11111111;
+    env.engine.state().tracked = { groupId: 'group22222222', sizes: { [`${NEAR_PUT}|Sell`]: '0.1' } };
+    env.service.markCloseExecuted('close-task-2', 'group22222222');
+    assert.equal(env.service.view().proposals.find(p => p.id === closeAll.proposal.id)!.status, 'executed');
+  } finally {
+    await env.dispose();
+  }
+});

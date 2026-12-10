@@ -41,6 +41,17 @@ export interface Plan {
   riskType?: CustomRiskType;
   crossExpiry?: boolean;
   maxLossUsd?: number | null;
+  closeGroupId?: string;
+}
+export interface TrackedGroupView {
+  groupId: string;
+  mode: TaskStrategyMode | null;
+  acceptedAt: number | null;
+  aiProposalId: string | null;
+  riskType: CustomRiskType | null;
+  reservedMarginUsd: number | null;
+  reservedLossUsd: number | null;
+  legs: { symbol: string; side: Side; size: string; expiry: number | null }[];
 }
 export interface PlanHedge {
   ratioPct: number; symbol: string; side: Side; targetQty: string; heldQty: string; orderQty: string;
@@ -104,6 +115,7 @@ export interface OptionsState {
   settings: { maxRiskUsd: number; maxMarginUsd: number; legQty: string; strategyMode: StrategyMode; orderTimeoutSeconds: number; feeRate: number; marginBufferPct: number; marginMode: string };
   account: string; busy: boolean; tasks: Task[]; orders: OrderRow[];
   tracked: { groupId: string | null; legs: { symbol: string; side: Side; size: string }[]; mode: TaskStrategyMode | null };
+  trackedGroups?: TrackedGroupView[];
   positions: { rows: Position[]; at: number } | null; positionsError: string | null;
   greeks: GreeksSummary; health: AccountHealth | null;
   reconciliation: { error: string | null; lastSuccessAt: number | null; pendingOrders: number };

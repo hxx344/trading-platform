@@ -9,7 +9,7 @@ import type { FetchLike } from '../live/http.ts';
 import type { LiveCredentials } from '../live/values.ts';
 import type { TradeRequestRejectionCode } from '../trade-request.ts';
 import type { ExDivAccountsManager } from './accounts.ts';
-import { parseEventInput } from './calendar.ts';
+import { normalizeExemptSymbols, parseEventInput } from './calendar.ts';
 import { formatHlPrice, formatHlSize, generateHlCloid, type HlXyzClient } from './hl-xyz-client.ts';
 import type { ExDivMarketFeed } from './market-feed.ts';
 import { computeEventPricing } from './pricing.ts';
@@ -546,6 +546,7 @@ export function createExDivEngine(options: ExDivEngineOptions) {
         alertMinNetYieldBp: num(patch.alertMinNetYieldBp, current.alertMinNetYieldBp, 0, 5_000, '机会告警阈值'),
         alertOpportunityEnabled: typeof patch.alertOpportunityEnabled === 'boolean' ? patch.alertOpportunityEnabled : current.alertOpportunityEnabled,
         defaultExitHoldMinutes: num(patch.defaultExitHoldMinutes, current.defaultExitHoldMinutes, 0, 1440, '除息后默认持有分钟'),
+        exemptSymbols: patch.exemptSymbols === undefined ? current.exemptSymbols : normalizeExemptSymbols(patch.exemptSymbols),
         revision: current.revision + 1,
         updatedAt: now(),
       };
@@ -559,7 +560,7 @@ export function createExDivEngine(options: ExDivEngineOptions) {
   }
 
   function upsertEvent(raw: unknown): ExDivEvent {
-    const parsed = parseEventInput(raw, now());
+    const parsed = parseEventInput(raw, now(), new Set(store.getSettings().exemptSymbols));
     const existing = store.getEvent(parsed.id);
     const saved: ExDivEvent = {
       ...parsed,
@@ -607,7 +608,7 @@ export function createExDivEngine(options: ExDivEngineOptions) {
       const confirmUnverifiedExemption = Boolean(body.confirmUnverifiedExemption);
 
       if (enabled && mode === 'live' && event.exemptionStatus === 'unverified' && !confirmUnverifiedExemption) {
-        throw new ContractError(400, 'unverified_exemption_required', '该标的未在 Binance 官方 11 合约豁免清单中，启用实盘自动规则前必须勾选“我已人工核实豁免规则”');
+        throw new ContractError(400, 'unverified_exemption_required', '该标的不在当前 Binance 豁免名单中，启用实盘自动规则前必须勾选“我已人工核实豁免规则”');
       }
 
       const existing = store.getAutoRuleByEvent(eventId);
@@ -792,7 +793,7 @@ export function createExDivEngine(options: ExDivEngineOptions) {
       },
       pricing,
       exemptionWarning: event.exemptionStatus === 'unverified'
-        ? `注意：${event.leg1.symbol} / ${event.leg2.symbol} 未列入 Binance 官方 11 合约豁免名单，实盘下单前请先人工确认是否会被扣收特殊分红资金费。`
+        ? `注意：${event.leg1.symbol} / ${event.leg2.symbol} 不在当前 Binance 豁免名单中，实盘下单前请先人工确认是否会被扣收特殊分红资金费。`
         : null,
       requiresUnverifiedConfirm: params.action === 'open' && mode === 'live' && event.exemptionStatus === 'unverified',
       crossSettlementWarning: event.path === 'C'
@@ -882,7 +883,7 @@ export function createExDivEngine(options: ExDivEngineOptions) {
 
     if (preview.requiresUnverifiedConfirm && !confirmUnverifiedExemption) {
       recordRejected(requestId, subject, operation, 'invalid_request', '未确认豁免名单风险', pHash);
-      throw new ContractError(400, 'unverified_exemption_required', '该标的未列入 Binance 官方豁免清单，请勾选确认后再提交实盘委托');
+      throw new ContractError(400, 'unverified_exemption_required', '该标的不在当前 Binance 豁免名单中，请勾选确认后再提交实盘委托');
     }
 
     try {

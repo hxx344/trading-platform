@@ -203,6 +203,43 @@ test('Shadow 模拟盘开仓、平仓与幂等重放，以及只读令牌 403 �
   assert.equal(closeRes.position.status, 'closed');
 });
 
+test('豁免名单可在设置中增删，已有事件与实盘自动规则门禁立即按新名单判定', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'tp-exdiv-exempt-'));
+  const nowMs = Date.UTC(2026, 11, 28, 22, 0, 0);
+  const store = openExDivStore(dir, () => nowMs);
+  t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+  const feed = makeFakeFeed(() => nowMs);
+  const hlClient = makeFakeHlClient();
+  const accounts = createExDivAccounts({ dataDir: dir, hlClient });
+  const engine = createExDivEngine({ store, feed, accounts, hlClient, now: () => nowMs });
+  const nvdId = 'seed-b-nvd-nvdl-2026-12-29';
+  const liveRule = { eventId: nvdId, enabled: true, mode: 'live', sliceNotionalUsd: 100, maxTotalNotionalUsd: 100 };
+
+  assert.equal(store.getSettings().exemptSymbols.length, 11);
+  assert.equal(store.getEvent(nvdId)?.exemptionStatus, 'unverified');
+  assert.throws(() => engine.saveAutoRule(liveRule, 'req-rule-1', 'sess-1'),
+    (err: unknown) => err instanceof ContractError && err.code === 'unverified_exemption_required');
+
+  // 非法合约拒绝且不改版本
+  assert.throws(() => engine.saveSettings({ expectedRevision: 1, settings: { exemptSymbols: ['xyz:NVDA'] } }, 'req-ex-bad', 'sess-1'),
+    (err: unknown) => err instanceof ContractError && err.status === 400);
+  const saved = engine.saveSettings({
+    expectedRevision: 1,
+    settings: { exemptSymbols: [...store.getSettings().exemptSymbols, 'nvd', 'NVDLUSDT', 'NVDUSDT'] },
+  }, 'req-ex-1', 'sess-1');
+  assert.equal(saved.exemptSymbols.length, 13);
+  assert.equal(store.getEvent(nvdId)?.exemptionStatus, 'verified');
+  assert.equal(engine.stateView().events.find(r => r.event.id === nvdId)?.event.exemptionStatus, 'verified');
+  engine.saveAutoRule(liveRule, 'req-rule-2', 'sess-1');
+
+  // 移出名单后立即恢复未核实，且不影响路径 C
+  engine.saveSettings({ expectedRevision: saved.revision, settings: { exemptSymbols: 'SOXSUSDT, SOXLUSDT' } }, 'req-ex-2', 'sess-1');
+  assert.equal(store.getEvent(nvdId)?.exemptionStatus, 'unverified');
+  assert.equal(store.getEvent('seed-b-sqqq-tqqq-2026-12-23')?.exemptionStatus, 'unverified');
+  assert.equal(store.getEvent('seed-b-soxs-soxl-2026-12-29')?.exemptionStatus, 'verified');
+  assert.equal(store.getEvent('seed-c-ewy-2026-12-15')?.exemptionStatus, 'not_applicable');
+});
+
 test('实盘双腿编排：豁免未核实门禁、L205 外部冲突、Leg1 部分成交按比例对冲、Leg2 失败转人工保锁与人工解除', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'tp-exdiv-live-'));
   const nowMs = Date.UTC(2026, 11, 28, 22, 0, 0);

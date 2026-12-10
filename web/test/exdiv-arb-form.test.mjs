@@ -93,12 +93,18 @@ test('自动规则与风控设置纯校验严格拦截空串、带单位文本�
     alertMinNetYieldBp: 80,
     alertOpportunityEnabled: true,
     defaultExitHoldMinutes: 15,
+    exemptSymbols: ['SOXLUSDT', 'SOXSUSDT'],
     revision: 3,
     updatedAt: 1000,
   });
+  assert.equal(settingsDraft.exemptSymbols, 'SOXLUSDT, SOXSUSDT');
   assert.equal(validateSettingsDraft(settingsDraft).ok, true);
   assert.equal(validateSettingsDraft({ ...settingsDraft, maxSlippageBp: '' }).ok, false);
   assert.equal(validateSettingsDraft({ ...settingsDraft, binanceTakerFeeBp: 'abc' }).ok, false);
+  const withNew = validateSettingsDraft({ ...settingsDraft, exemptSymbols: 'soxs，NVD  nvdlusdt, SOXSUSDT' });
+  assert.equal(withNew.ok, true);
+  if (withNew.ok) assert.deepEqual(withNew.payload.exemptSymbols, ['NVDLUSDT', 'NVDUSDT', 'SOXSUSDT']);
+  assert.equal(validateSettingsDraft({ ...settingsDraft, exemptSymbols: 'xyz:URNM' }).ok, false);
 });
 
 test('机会榜格式化与排序将未来高净收益机会排在前面', () => {

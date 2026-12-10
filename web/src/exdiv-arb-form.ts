@@ -279,7 +279,7 @@ export function validateAutoRuleDraft(
   const exitMin = parseStrictFinite(draft.exitAfterCutoffMinutes, 1, 1440, '除息后平仓延迟（分钟）');
   if (!exitMin.ok) return exitMin;
   if (draft.enabled && draft.mode === 'live' && opts.unverifiedExemption && !draft.confirmUnverifiedExemption) {
-    return { ok: false, error: '该标的未列入 Binance 官方豁免名单，启用实盘自动规则前必须勾选人工核实风险确认' };
+    return { ok: false, error: '该标的不在当前 Binance 豁免名单中，启用实盘自动规则前必须勾选人工核实风险确认' };
   }
   return {
     ok: true,
@@ -312,6 +312,8 @@ export interface SettingsDraft {
   alertMinNetYieldBp: string;
   alertOpportunityEnabled: boolean;
   defaultExitHoldMinutes: string;
+  /** 豁免名单文本（逗号/空白分隔）。 */
+  exemptSymbols: string;
 }
 
 export function settingsToDraft(settings: ExDivSettings): SettingsDraft {
@@ -328,6 +330,7 @@ export function settingsToDraft(settings: ExDivSettings): SettingsDraft {
     alertMinNetYieldBp: String(settings.alertMinNetYieldBp),
     alertOpportunityEnabled: settings.alertOpportunityEnabled,
     defaultExitHoldMinutes: String(settings.defaultExitHoldMinutes),
+    exemptSymbols: (settings.exemptSymbols ?? []).join(', '),
   };
 }
 
@@ -351,6 +354,8 @@ export function validateSettingsDraft(draft: SettingsDraft): {
   if (!alertMinNetYieldBp.ok) return alertMinNetYieldBp;
   const defaultExitHoldMinutes = parseStrictFinite(draft.defaultExitHoldMinutes, 0, 1440, '除息后默认持有分钟');
   if (!defaultExitHoldMinutes.ok) return defaultExitHoldMinutes;
+  const exemptSymbols = parseExemptSymbols(draft.exemptSymbols);
+  if (!exemptSymbols.ok) return exemptSymbols;
   return {
     ok: true,
     payload: {
@@ -365,8 +370,23 @@ export function validateSettingsDraft(draft: SettingsDraft): {
       alertMinNetYieldBp: alertMinNetYieldBp.value,
       alertOpportunityEnabled: draft.alertOpportunityEnabled,
       defaultExitHoldMinutes: defaultExitHoldMinutes.value,
+      exemptSymbols: exemptSymbols.value,
     },
   };
+}
+
+/** 与后端 normalizeExemptSymbols 同口径：补全 USDT、去重、排序。 */
+export function parseExemptSymbols(text: string): { ok: true; value: string[] } | { ok: false; error: string } {
+  const out = new Set<string>();
+  for (const raw of text.split(/[\s,，;；]+/)) {
+    const item = raw.trim().toUpperCase();
+    if (!item) continue;
+    const sym = item.endsWith('USDT') ? item : `${item}USDT`;
+    if (!/^[A-Z0-9]{2,16}USDT$/.test(sym)) return { ok: false, error: `豁免名单合约格式无效：${raw}` };
+    out.add(sym);
+  }
+  if (out.size > 200) return { ok: false, error: '豁免名单最多 200 个合约' };
+  return { ok: true, value: [...out].sort() };
 }
 
 export function autoRuleToDraft(rule: ExDivAutoRule | null, eventId: string, settings: ExDivSettings | undefined): AutoRuleDraft {

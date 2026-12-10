@@ -306,6 +306,8 @@ export interface ExDivSettings {
   alertOpportunityEnabled: boolean;
   /** 除息后默认持有分钟数（用于净收益资金费估算）。 */
   defaultExitHoldMinutes: number;
+  /** Binance 分红资金费豁免合约名单（路径 A/B 判定「豁免已核实」的依据，可在页面维护）。 */
+  exemptSymbols: string[];
   revision: number;
   updatedAt: number;
 }

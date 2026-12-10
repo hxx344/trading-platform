@@ -2,7 +2,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import { join } from 'node:path';
 import type { TradeRequestRejectionCode } from '../trade-request.ts';
-import { buildSeedEvents } from './calendar.ts';
+import { applyExemption, BINANCE_VERIFIED_EXEMPT_ETFS, buildSeedEvents } from './calendar.ts';
 import type {
   ExDivAutoRule, ExDivEvent, ExDivJob, ExDivJobLeg, ExDivPosition, ExDivSettings,
 } from './types.ts';
@@ -36,6 +36,7 @@ export function defaultExDivSettings(nowMs: number = Date.now()): ExDivSettings 
     alertMinNetYieldBp: 60,
     alertOpportunityEnabled: true,
     defaultExitHoldMinutes: 15,
+    exemptSymbols: [...BINANCE_VERIFIED_EXEMPT_ETFS].sort(),
     revision: 1,
     updatedAt: nowMs,
   };
@@ -234,12 +235,23 @@ export function openExDivStore(dataDir: string, now: () => number = Date.now): E
     return map;
   }
 
+  function readSettings(): ExDivSettings {
+    const row = db.prepare('SELECT json FROM settings WHERE id = 1').get() as { json: string } | undefined;
+    const merged = row ? { ...defaultExDivSettings(now()), ...(JSON.parse(row.json) as Partial<ExDivSettings>) } : defaultExDivSettings(now());
+    if (!Array.isArray(merged.exemptSymbols)) merged.exemptSymbols = defaultExDivSettings(now()).exemptSymbols;
+    return merged;
+  }
+
+  // 事件豁免状态在读取时按当前名单重新判定，名单增删立即作用于榜单、预览、下单与自动规则门禁。
+  function exemptSet(): ReadonlySet<string> {
+    return new Set(readSettings().exemptSymbols);
+  }
+
   return {
     db,
     transaction,
     getSettings() {
-      const row = db.prepare('SELECT json FROM settings WHERE id = 1').get() as { json: string } | undefined;
-      return row ? { ...defaultExDivSettings(now()), ...(JSON.parse(row.json) as Partial<ExDivSettings>) } : defaultExDivSettings(now());
+      return readSettings();
     },
     saveSettings(next) {
       db.prepare('INSERT OR REPLACE INTO settings (id, json, revision, updated_at) VALUES (1, ?, ?, ?)').run(
@@ -251,11 +263,12 @@ export function openExDivStore(dataDir: string, now: () => number = Date.now): E
     },
     listEvents() {
       const rows = db.prepare('SELECT json FROM events ORDER BY enabled DESC, cutoff_utc_ms ASC, id ASC').all() as { json: string }[];
-      return rows.map(r => JSON.parse(r.json) as ExDivEvent);
+      const exempt = exemptSet();
+      return rows.map(r => applyExemption(JSON.parse(r.json) as ExDivEvent, exempt));
     },
     getEvent(id) {
       const row = db.prepare('SELECT json FROM events WHERE id = ?').get(id) as { json: string } | undefined;
-      return row ? (JSON.parse(row.json) as ExDivEvent) : null;
+      return row ? applyExemption(JSON.parse(row.json) as ExDivEvent, exemptSet()) : null;
     },
     upsertEvent(event) {
       db.prepare(`

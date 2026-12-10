@@ -3,8 +3,8 @@ import { ContractError } from '../contracts.ts';
 import type { ExDivEvent, ExDivEventInput, ExDivPath, ExDivVenue, ExemptionStatus } from './types.ts';
 
 /**
- * Binance 官方《TradFi 永续合约企业行为/分红处理规则》豁免的 11 个杠杆 ETF 合约。
- * 规则：常规 1x 股指/行业 ETF 会收付特殊分红资金费，但下列 11 个杠杆 ETF 明确豁免。
+ * 默认豁免名单：Binance《Equity Perpetual Futures: Dividend Adjustment Methodology》最初列明的 11 个杠杆 ETF 合约。
+ * 实际生效名单存于模块设置 `exemptSymbols`，可在页面「账户与设置」中增删（新上线杠杆 ETF 核实后自行加入）。
  */
 export const BINANCE_VERIFIED_EXEMPT_ETFS: ReadonlySet<string> = new Set([
   'MUUUSDT',
@@ -116,15 +116,48 @@ export function isNyStandardTime(utcMs: number): boolean {
   return offsetHours === 5;
 }
 
-export function inferExemptionStatus(path: ExDivPath, leg1Symbol: string, leg2Symbol: string): ExemptionStatus {
+export function inferExemptionStatus(
+  path: ExDivPath,
+  leg1Symbol: string,
+  leg2Symbol: string,
+  exempt: ReadonlySet<string> = BINANCE_VERIFIED_EXEMPT_ETFS,
+): ExemptionStatus {
   if (path === 'C') return 'not_applicable';
   if (path === 'A') {
-    return BINANCE_VERIFIED_EXEMPT_ETFS.has(leg1Symbol) ? 'verified' : 'unverified';
+    return exempt.has(leg1Symbol) ? 'verified' : 'unverified';
   }
   // Path B: 两条腿均为 Binance 杠杆 ETF
-  return BINANCE_VERIFIED_EXEMPT_ETFS.has(leg1Symbol) && BINANCE_VERIFIED_EXEMPT_ETFS.has(leg2Symbol)
+  return exempt.has(leg1Symbol) && exempt.has(leg2Symbol)
     ? 'verified'
     : 'unverified';
+}
+
+export const MAX_EXEMPT_SYMBOLS = 200;
+
+/** 校验并规范化豁免名单：接受数组或以逗号/空白分隔的字符串，统一补全 USDT 后缀、去重、排序。 */
+export function normalizeExemptSymbols(raw: unknown): string[] {
+  const items = Array.isArray(raw)
+    ? raw
+    : typeof raw === 'string'
+      ? raw.split(/[\s,，;；]+/)
+      : null;
+  if (!items) throw new ContractError(400, 'invalid_exempt_symbols', '豁免名单须为合约代码列表');
+  const out = new Set<string>();
+  for (const item of items) {
+    if (typeof item !== 'string') throw new ContractError(400, 'invalid_exempt_symbols', '豁免名单只能包含合约代码');
+    if (!item.trim()) continue;
+    out.add(normalizeVenueSymbol('binance', item, '豁免名单'));
+  }
+  if (out.size > MAX_EXEMPT_SYMBOLS) {
+    throw new ContractError(400, 'invalid_exempt_symbols', `豁免名单最多 ${MAX_EXEMPT_SYMBOLS} 个合约`);
+  }
+  return [...out].sort();
+}
+
+/** 按当前豁免名单重新判定事件豁免状态（名单改动后对已有事件立即生效）。 */
+export function applyExemption(event: ExDivEvent, exempt: ReadonlySet<string>): ExDivEvent {
+  const exemptionStatus = inferExemptionStatus(event.path, event.leg1.symbol, event.leg2.symbol, exempt);
+  return exemptionStatus === event.exemptionStatus ? event : { ...event, exemptionStatus };
 }
 
 export function normalizeVenueSymbol(venue: ExDivVenue, raw: string, label: string): string {
@@ -141,7 +174,11 @@ export function normalizeVenueSymbol(venue: ExDivVenue, raw: string, label: stri
   return sym;
 }
 
-export function parseEventInput(raw: unknown, nowMs: number = Date.now()): ExDivEvent {
+export function parseEventInput(
+  raw: unknown,
+  nowMs: number = Date.now(),
+  exempt: ReadonlySet<string> = BINANCE_VERIFIED_EXEMPT_ETFS,
+): ExDivEvent {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     throw new ContractError(400, 'invalid_event', '事件参数须为对象');
   }
@@ -191,8 +228,8 @@ export function parseEventInput(raw: unknown, nowMs: number = Date.now()): ExDiv
     ? body.cutoffUtcMs
     : computeNyCutoffUtcMs(exDate);
 
-  const inferred = inferExemptionStatus(path, leg1Symbol, leg2Symbol);
-  // 禁止将不在官方名单的 A/B 合约伪造为 verified
+  const inferred = inferExemptionStatus(path, leg1Symbol, leg2Symbol, exempt);
+  // 禁止将不在豁免名单的 A/B 合约伪造为 verified
   const exemptionStatus: ExemptionStatus = path === 'C'
     ? 'not_applicable'
     : inferred === 'verified'
@@ -316,11 +353,12 @@ export function buildSeedEvents(nowMs: number = Date.now()): ExDivEvent[] {
       issuer: 'GraniteShares 年度分红',
       exDate: '2026-12-29',
       leg1Symbol: 'NVDUSDT',
-      leg1DividendUsd: 1.15,
+      leg1DividendUsd: 0.25,
       leg2Symbol: 'NVDLUSDT',
       leg2DividendUsd: 0.1,
       hedgeRatio: 1,
-      notes: '未列入 Binance 早期 11 合约豁免清单（标记为未核实），实盘前必须先确认 Binance 是否对该合约豁免分红资金费，并核对 GraniteShares 年度公告。',
+      notes: 'NVDUSDT 于 2026-12-08 上线，不在默认豁免名单；分红金额为占位估算（去年 $0.85 为反向拆股前价格，不可直接沿用），默认停用，待 GraniteShares 公告后填入实际金额再启用。',
+      enabled: false,
     }),
     // Path C — 跨所 1:1（做空 Hyperliquid xyz: + 做多 Binance 常规 1x ETF）
     make({
@@ -330,10 +368,10 @@ export function buildSeedEvents(nowMs: number = Date.now()): ExDivEvent[] {
       issuer: 'Sprott 年度分红',
       exDate: '2026-12-17',
       leg1Symbol: 'xyz:URNM',
-      leg1DividendUsd: 2.3,
+      leg1DividendUsd: 1.75,
       leg2Symbol: 'URNMUSDT',
       hedgeRatio: 1,
-      notes: 'Sprott 铀矿 ETF 年度一次性派息（历史股息率约 4.5%–4.9%）；Binance 1x ETF 触发特殊分红资金费由多头收取，HL xyz: 无一次性分红扣款。注意 HL USDC 与 BN USDT 跨保证金风险。',
+      notes: 'Sprott 铀矿 ETF 年度一次性派息（2025-12 实派 $1.7432，12/16 宣布）；HL xyz:URNM 深度很薄；Binance 1x ETF 触发特殊分红资金费由多头收取，HL xyz: 无一次性分红扣款。注意 HL USDC 与 BN USDT 跨保证金风险。',
     }),
     make({
       id: 'seed-c-ewz-2026-12-15',
@@ -390,10 +428,10 @@ export function buildSeedEvents(nowMs: number = Date.now()): ExDivEvent[] {
       issuer: 'State Street SPDR 季度分红',
       exDate: '2026-12-21',
       leg1Symbol: 'xyz:XLE',
-      leg1DividendUsd: 0.58,
+      leg1DividendUsd: 0.4,
       leg2Symbol: 'XLEUSDT',
       hedgeRatio: 1,
-      notes: 'SPDR 能源板块 ETF 季度分红（历史约 0.6%），需核对双边手续费与基差后是否达门槛。',
+      notes: 'SPDR 能源板块 ETF 季度分红（2026-09 约 $0.38），需核对双边手续费与基差后是否达门槛。',
     }),
     // Path A — 豁免杠杆 ETF 做空 + 正股永续 1:k 对冲
     make({

@@ -140,11 +140,11 @@ test('路径 B（站内双空）与路径 C（HL 空 + BN 多）净收益计算�
     maxQuoteAgeMs: 25_000,
     exitHoldMinutes: 15,
   });
-  // 毛除息 2.3/48 ≈ 479 bp，基差 (48.12-48)/48 = +25 bp，扣除手续费/滑点后仍大幅为正
-  assert.ok(pC.grossDividendLeg1Bp > 470 && pC.grossDividendLeg1Bp < 485);
+  // 毛除息 1.75/48 ≈ 365 bp，基差 (48.12-48)/48 = +25 bp，扣除手续费/滑点后仍大幅为正
+  assert.ok(pC.grossDividendLeg1Bp > 360 && pC.grossDividendLeg1Bp < 370);
   assert.ok(Math.abs(pC.entryBasisBp - 25) < 0.2);
   assert.ok(pC.warnings.includes('cross_settlement_usdc_usdt'));
-  assert.ok(pC.netYieldLeg1Bp > 400);
+  assert.ok(pC.netYieldLeg1Bp > 290);
   assert.equal(pC.executable, true);
 
   // 过期行情被拦截

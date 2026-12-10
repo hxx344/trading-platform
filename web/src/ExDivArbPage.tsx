@@ -285,7 +285,7 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
       return;
     }
     if (activePreview.requiresUnverifiedConfirm && !confirmUnverified) {
-      setBanner({ tone: 'warning', text: '该标的未列入 Binance 官方豁免名单，请先勾选下方风险确认框' });
+      setBanner({ tone: 'warning', text: '该标的不在当前 Binance 豁免名单中，请先勾选下方风险确认框' });
       return;
     }
     const seqAtStart = openPreviewSeqRef.current;
@@ -1377,6 +1377,15 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
                     onChange={e => { setSettingsDirty(true); setSettingsDraft(s => s ? { ...s, alertOpportunityEnabled: e.target.checked } : s); }}
                   />
                   启用飞书高净收益机会提醒（4h 去重）
+                </label>
+                <label className="exdiv-field">
+                  <span>Binance 分红豁免名单（逗号或空格分隔，可省略 USDT）</span>
+                  <input
+                    value={settingsDraft.exemptSymbols}
+                    placeholder="SOXSUSDT, SOXLUSDT, …"
+                    onChange={e => { setSettingsDirty(true); setSettingsDraft(s => s ? { ...s, exemptSymbols: e.target.value } : s); }}
+                  />
+                  <span className="muted">路径 A/B 按此名单判定「豁免已核实」；只加入已在 Binance 官方规则或上线公告中确认不收付特殊分红资金费的合约。</span>
                 </label>
               </div>
               <div className="exdiv-form-actions">

@@ -40,8 +40,7 @@ test('parseCapYtSnapshot 与 parseCapYtHistory 拒绝畸形输入并接受合法
     to: 200,
     campaignPoints: [],
     localSamples: [],
-    sourceOk: true,
-    error: null,
+    storage: { degraded: false, error: null },
   });
   assert.equal(okHist.range, '7d');
 });
@@ -54,8 +53,7 @@ test('buildCapYtPlotData 处理空序列与双页签百万缩放', () => {
     to: 2_000,
     campaignPoints: [],
     localSamples: [],
-    sourceOk: false,
-    error: 'offline',
+    storage: { degraded: false, error: null },
   }, 'yt');
   assert.equal(empty.hasData, false);
   assert.equal(empty.rows.length, 0);
@@ -66,12 +64,11 @@ test('buildCapYtPlotData 处理空序列与双页签百万缩放', () => {
     from: 1_000,
     to: 9_000,
     campaignPoints: [
-      { at: 1_000, ytTotal: 10_000_000, holders: 200, cumulativeCapAllocated: 500_000, ytPriceUsd: null, capPriceUsd: null, myEffectiveYt: null },
-      { at: 5_000, ytTotal: 16_000_000, holders: 360, cumulativeCapAllocated: 1_800_000, ytPriceUsd: null, capPriceUsd: null, myEffectiveYt: null },
+      { at: 1_000, ytTotal: 10_000_000, holders: 200, cumulativeCapAllocated: 500_000, ytPriceUsd: null, capPriceUsd: null, myEffectiveYt: null, myAccruedCap: null },
+      { at: 5_000, ytTotal: 16_000_000, holders: 360, cumulativeCapAllocated: 1_800_000, ytPriceUsd: null, capPriceUsd: null, myEffectiveYt: null, myAccruedCap: null },
     ],
     localSamples: [],
-    sourceOk: true,
-    error: null,
+    storage: { degraded: false, error: null },
   };
   const ytPlot = buildCapYtPlotData(hist, 'yt');
   assert.equal(ytPlot.hasData, true);
@@ -111,7 +108,9 @@ test('parseCostBasisDraft 与 parseManualHedgeDraft 校验边界并拦截 42 位
   assert.equal(parseManualHedgeDraft({ venue: addr, qty: '100', entryPriceUsd: '', note: '' }).ok, false);
   assert.equal(parseManualHedgeDraft({ venue: 'Gate', qty: '100', entryPriceUsd: '', note: `钱包 ${addr}` }).ok, false);
   assert.equal(parseManualHedgeDraft({ venue: 'Gate', qty: '0', entryPriceUsd: '', note: '' }).ok, false);
+  assert.equal(parseManualHedgeDraft({ venue: 'Gate', qty: '0.00001', entryPriceUsd: '', note: '' }).ok, false);
   assert.equal(parseManualHedgeDraft({ venue: 'Gate', qty: '100', entryPriceUsd: '-0.1', note: '' }).ok, false);
+  assert.equal(parseManualHedgeDraft({ venue: 'Gate', qty: '100', entryPriceUsd: '0.0000001', note: '' }).ok, false);
 });
 
 test('格式化函数对 null/负值/标签输出一致', () => {

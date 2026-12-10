@@ -205,11 +205,11 @@ describe('cap-yt browser', { concurrency: 2 }, () => {
     await page.getByRole('button', { name: '30天' }).click();
     await page.locator('.capyt-chart-box svg').waitFor();
 
-    // 钱包成本编辑并持久化
+    // 钱包成本编辑并持久化（W1 录入 $42,500 + W2 150k YT 回退现值 $6,675 = 混合基准 $49,175）
     const costInput = page.locator('.capyt-inline-edit input').first();
     await costInput.fill('42500');
     await page.locator('.capyt-inline-edit button', { hasText: '保存' }).first().click();
-    await page.getByText('已录入投入 $42,500.00').waitFor();
+    await page.getByText('已录入 + 现值折算 $49,175.00').waitFor();
 
     // 手动 CAP 对冲新增 -> 编辑 -> 删除
     const hedgeForm = page.locator('.capyt-hedge-form');

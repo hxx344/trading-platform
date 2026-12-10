@@ -4,6 +4,7 @@
 // - L206 使用 anySignal 组合停机信号与请求超时；
 // - 完整 42 位以太坊地址仅留存在服务端 pollOnce 局部变量中，绝不写入视图、缓存、SQLite 或错误文本。
 import { anySignal } from '../any-signal.mjs';
+import { untilAborted } from '../until-aborted.ts';
 import type { AssetEvmWalletsResult } from '../asset/store.ts';
 import type { HubPositions } from '../asset/positions-types.ts';
 import { CAP_YT_CAMPAIGN, sanitizeCapYtError } from './contracts.ts';
@@ -131,7 +132,6 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
   let lastManualRefreshAt = 0;
   let inflightPoll: Promise<CapYtSnapshotView> | null = null;
   let wakeTimer: (() => void) | null = null;
-  let writeEpoch = 0;
 
   let collected: LastCollectedState = {
     collectedAt: now(),
@@ -194,16 +194,18 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
     return lastViewerAt > 0 && now() - lastViewerAt <= activeViewerTtlMs;
   }
 
-  async function runPoll(signal?: AbortSignal): Promise<CapYtSnapshotView> {
+  async function runPoll(): Promise<CapYtSnapshotView> {
     const startedAt = now();
-    const pollSignal = signal ? anySignal([stopController.signal, signal]) : stopController.signal;
+    // 上游拉取仅绑定停机信号与轮询超时，绝不绑定单个 HTTP 请求 signal，避免单客户端断连毒化共享状态与 RPC 冷却。
+    const pollSignal = anySignal([stopController.signal], 25_000);
 
     // 1. 先读资产模块中的 EVM 钱包列表（仅留在服务端局部变量）和已连接交易所的 CAP 空单持仓
-    let assetImported = false;
+    let assetImported = collected.assetImported;
+    let walletsLoaded = false;
     let evmWallets: AssetEvmWalletsResult['wallets'] = [];
     let assetHealth: CapYtSourceHealth;
-    let positionsStatus: 'ok' | 'unconfigured' | 'unavailable' = assetEnabled ? 'unconfigured' : 'unavailable';
-    let positionsError: string | null = null;
+    let positionsStatus: 'ok' | 'unconfigured' | 'unavailable' = collected.positionsStatus;
+    let positionsError: string | null = collected.positionsError;
     let autoHedges: CapYtHedgePositionView[] = collected.autoHedges;
 
     if (options.readEvmWallets) {
@@ -212,6 +214,7 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
         options.readAssetPositions ? options.readAssetPositions() : Promise.resolve(null),
       ]);
       if (walletsRes.status === 'fulfilled') {
+        walletsLoaded = true;
         assetImported = walletsRes.value.imported;
         evmWallets = walletsRes.value.wallets;
         assetHealth = {
@@ -285,6 +288,10 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
       ),
     ]);
 
+    if (stopController.signal.aborted) {
+      return cachedSnapshot;
+    }
+
     const nextRpcHealth: CapYtSourceHealth = rpcRes.ok
       ? { ok: true, at: startedAt, error: null, detail: rpcRes.value.endpointLabel }
       : { ok: false, at: collected.sources.rpc.at, error: sanitizeCapYtError(rpcRes.error, '以太坊 RPC 失败') };
@@ -331,33 +338,35 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
     const nextFunding = priceRes.ok && priceRes.value.funding.length > 0 ? priceRes.value.funding : collected.funding;
 
     const prevWalletMap = new Map(collected.wallets.map(w => [w.walletId, w]));
-    const nextWallets: Omit<CapYtWalletInput, 'costUsd'>[] = evmWallets.map((w, idx) => {
-      const prev = prevWalletMap.get(w.id);
-      const acct = accountResults[idx];
-      const onchainYt = w.address && rpcRes.ok
-        ? (rpcRes.value.balances.get(w.address) ?? null)
-        : (prev?.onchainYt ?? null);
-      const acctVal: CapAccountApiResult | null = acct && acct.ok ? acct.value : null;
-      const errText = w.unreadable
-        ? '地址无法解密，请在资产页删除后重新添加'
-        : acct && !acct.ok
-          ? acct.error
-          : null;
-      return {
-        walletId: w.id,
-        name: w.name,
-        label: w.label,
-        unreadable: w.unreadable,
-        onchainYt,
-        eligibleYt: acctVal ? acctVal.ytBalance : (prev?.eligibleYt ?? null),
-        accruedCap: acctVal ? acctVal.cumulativeCapAllocated : (prev?.accruedCap ?? null),
-        allocatedShare: acctVal ? acctVal.allocatedShare : (prev?.allocatedShare ?? null),
-        asOf: acctVal ? acctVal.asOf : (prev?.asOf ?? null),
-        error: errText,
-      };
-    });
+    const nextWallets: Omit<CapYtWalletInput, 'costUsd'>[] = walletsLoaded
+      ? evmWallets.map((w, idx) => {
+          const prev = prevWalletMap.get(w.id);
+          const acct = accountResults[idx];
+          const onchainYt = w.address && rpcRes.ok
+            ? (rpcRes.value.balances.get(w.address) ?? null)
+            : (prev?.onchainYt ?? null);
+          const acctVal: CapAccountApiResult | null = acct && acct.ok ? acct.value : null;
+          const errText = w.unreadable
+            ? '地址无法解密，请在资产页删除后重新添加'
+            : acct && !acct.ok
+              ? acct.error
+              : null;
+          return {
+            walletId: w.id,
+            name: w.name,
+            label: w.label,
+            unreadable: w.unreadable,
+            onchainYt,
+            eligibleYt: acctVal ? acctVal.ytBalance : (prev?.eligibleYt ?? null),
+            accruedCap: acctVal ? acctVal.cumulativeCapAllocated : (prev?.accruedCap ?? null),
+            allocatedShare: acctVal ? acctVal.allocatedShare : (prev?.allocatedShare ?? null),
+            asOf: acctVal ? acctVal.asOf : (prev?.asOf ?? null),
+            error: errText,
+          };
+        })
+      : collected.wallets;
 
-    // L089：写操作发生时会递增 writeEpoch；rebuildSnapshot 始终现读最新 SQLite cost/manualHedges，因此绝不覆盖并发写入。
+    // L089：rebuildSnapshot 始终现读最新 SQLite cost/manualHedges，因此本轮在途轮询绝不覆写并发提交的写入。
     const finishedAt = now();
     collected = {
       collectedAt: finishedAt,
@@ -397,12 +406,13 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
   }
 
   async function pollOnce(signal?: AbortSignal): Promise<CapYtSnapshotView> {
-    if (inflightPoll) return inflightPoll;
-    const job = runPoll(signal).finally(() => {
-      if (inflightPoll === job) inflightPoll = null;
-    });
-    inflightPoll = job;
-    return job;
+    if (!inflightPoll) {
+      const job = runPoll().finally(() => {
+        if (inflightPoll === job) inflightPoll = null;
+      });
+      inflightPoll = job;
+    }
+    return signal ? untilAborted(inflightPoll, signal) : inflightPoll;
   }
 
   async function loadTimeseries(range: CapYtHistoryRange, signal?: AbortSignal): Promise<{ fetchedAt: number; points: CapYtHistoryPoint[] }> {
@@ -411,25 +421,24 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
     if (hit && tNow - hit.fetchedAt < CAP_YT_TIMESERIES_TTL_MS) {
       return hit;
     }
-    const existing = timeseriesInflight.get(range);
-    if (existing) {
-      const points = await existing;
-      return timeseriesCache.get(range) ?? { fetchedAt: tNow, points };
+    let job = timeseriesInflight.get(range);
+    if (!job) {
+      job = clients.fetchCapTimeseries(range, stopController.signal)
+        .then(points => {
+          const entry = { fetchedAt: now(), points };
+          timeseriesCache.set(range, entry);
+          return points;
+        })
+        .finally(() => {
+          timeseriesInflight.delete(range);
+        });
+      timeseriesInflight.set(range, job);
     }
-    const job = clients.fetchCapTimeseries(range, signal ? anySignal([stopController.signal, signal]) : stopController.signal)
-      .then(points => {
-        const entry = { fetchedAt: now(), points };
-        timeseriesCache.set(range, entry);
-        return points;
-      })
-      .finally(() => {
-        timeseriesInflight.delete(range);
-      });
-    timeseriesInflight.set(range, job);
     try {
-      const points = await job;
+      const points = await (signal ? untilAborted(job, signal) : job);
       return timeseriesCache.get(range) ?? { fetchedAt: now(), points };
-    } catch {
+    } catch (error) {
+      if (signal?.aborted) throw error;
       return hit ?? { fetchedAt: collected.collectedAt, points: [] };
     }
   }
@@ -466,29 +475,26 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
       if (lastManualRefreshAt > 0 && remaining > 0) {
         return { refreshed: false, cooldownRemainingMs: remaining, snapshot: cachedSnapshot };
       }
-      lastManualRefreshAt = now();
       const snapshot = await pollOnce(signal);
+      lastManualRefreshAt = now();
       return { refreshed: true, cooldownRemainingMs: refreshCooldownMs, snapshot };
     },
     pollOnce,
     saveCostBasis(walletId, costUsd) {
       const at = now();
       store.saveCostBasis(walletId, costUsd, at);
-      writeEpoch++;
       cachedSnapshot = rebuildSnapshot(at);
       return cachedSnapshot;
     },
     saveManualHedge(input) {
       const at = now();
       store.saveManualHedge(input, at);
-      writeEpoch++;
       cachedSnapshot = rebuildSnapshot(at);
       return cachedSnapshot;
     },
     deleteManualHedge(id) {
       const at = now();
       store.deleteManualHedge(id);
-      writeEpoch++;
       cachedSnapshot = rebuildSnapshot(at);
       return cachedSnapshot;
     },

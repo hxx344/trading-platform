@@ -59,12 +59,20 @@ function parseSaveHedgeBody(raw: unknown): { id?: string; venue: string; qty: nu
   if (typeof body.qty !== 'number' || !Number.isFinite(body.qty) || body.qty <= 0 || body.qty > 1e10) {
     throw new ContractError(400, 'invalid_input', '对冲数量须为大于 0 且不超过 100 亿的有限数');
   }
+  const roundedQty = Math.round(body.qty * 10_000) / 10_000;
+  if (roundedQty <= 0) {
+    throw new ContractError(400, 'invalid_input', '对冲数量至少为 0.0001 CAP');
+  }
   let entryPriceUsd: number | null = null;
   if (body.entryPriceUsd !== null) {
     if (typeof body.entryPriceUsd !== 'number' || !Number.isFinite(body.entryPriceUsd) || body.entryPriceUsd <= 0 || body.entryPriceUsd > 1e6) {
       throw new ContractError(400, 'invalid_input', '空单均价须为正数或 null');
     }
-    entryPriceUsd = Math.round(body.entryPriceUsd * 1_000_000) / 1_000_000;
+    const roundedPrice = Math.round(body.entryPriceUsd * 1_000_000) / 1_000_000;
+    if (roundedPrice <= 0) {
+      throw new ContractError(400, 'invalid_input', '空单均价至少为 $0.000001');
+    }
+    entryPriceUsd = roundedPrice;
   }
   if (typeof body.note !== 'string') {
     throw new ContractError(400, 'invalid_input', '备注须为文本');
@@ -76,7 +84,7 @@ function parseSaveHedgeBody(raw: unknown): { id?: string; venue: string; qty: nu
   return {
     ...(id ? { id } : {}),
     venue,
-    qty: Math.round(body.qty * 10_000) / 10_000,
+    qty: roundedQty,
     entryPriceUsd,
     note,
   };

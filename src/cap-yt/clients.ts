@@ -40,6 +40,9 @@ const DEFAULT_HTTP_TIMEOUT_MS = 10_000;
 const DEFAULT_RPC_PER_URL_TIMEOUT_MS = 7_000;
 const DEFAULT_RPC_BUDGET_MS = 16_000;
 const RPC_COOLDOWN_MS = 45_000;
+const PLATFORM_PRICE_STALE_MS = 180_000;
+const PLATFORM_FUNDING_STALE_MS = 300_000;
+const MAX_FUTURE_MS = 60_000;
 
 export interface CapPerpetualQuoteInput {
   exchange: string;
@@ -47,10 +50,14 @@ export interface CapPerpetualQuoteInput {
   base: string;
   displayBase?: string | null;
   rawBase?: string | null;
+  assetClass?: string | null;
   bid: number | null;
   ask: number | null;
   mark: number | null;
   last: number | null;
+  markAt?: number | null;
+  bidAskAt?: number | null;
+  fundingAt?: number | null;
   fundingRate: number | null;
   fundingIntervalHours: number | null;
   receivedAt: number;
@@ -146,6 +153,7 @@ async function fetchJson(
 
 function isPlatformCapQuote(q: CapPerpetualQuoteInput): boolean {
   if (q.delisting === true) return false;
+  if (typeof q.assetClass === 'string' && q.assetClass.trim().toLowerCase() === 'equity') return false;
   const bases = [q.base, q.displayBase, q.rawBase]
     .map(v => (typeof v === 'string' ? v.trim().toUpperCase() : ''));
   if (bases.some(b => b === 'CAP')) return true;
@@ -241,6 +249,9 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
         rpcCooldownUntil.delete(url);
         return { endpointLabel: label, totalSupply, balances };
       } catch (error) {
+        if (signal?.aborted) {
+          throw error;
+        }
         rpcCooldownUntil.set(url, now() + RPC_COOLDOWN_MS);
         lastErr = sanitizeCapYtError(error, `ETH RPC(${label}) 读取失败`);
       }
@@ -371,31 +382,72 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
     const venuesByKey = new Map<string, CapYtFundingVenueView>();
     const tNow = now();
 
+    const isFreshTs = (ts: number | null | undefined, maxAgeMs: number): ts is number =>
+      typeof ts === 'number' && Number.isFinite(ts) && tNow - ts <= maxAgeMs && ts <= tNow + MAX_FUTURE_MS;
+
     for (const q of platformQuotes) {
       if (!isPlatformCapQuote(q)) continue;
       const key = q.exchange.trim().toLowerCase();
       if (!key) continue;
-      const mark = toPos(q.mark) ?? (toPos(q.bid) !== null && toPos(q.ask) !== null ? ((q.bid! + q.ask!) / 2) : toPos(q.last));
-      const intervalHours = toPos(q.fundingIntervalHours) ?? 8;
-      const rate = toFinite(q.fundingRate);
-      const annPct = rate !== null ? rate * ((365 * 24) / intervalHours) * 100 : null;
+      const markVal = toPos(q.mark);
+      const bidVal = toPos(q.bid);
+      const askVal = toPos(q.ask);
+      const lastVal = toPos(q.last);
+      const rawMark = markVal ?? (bidVal !== null && askVal !== null ? (bidVal + askVal) / 2 : lastVal);
+      const priceAt = markVal !== null
+        ? (q.markAt ?? q.receivedAt)
+        : (bidVal !== null && askVal !== null ? (q.bidAskAt ?? q.receivedAt) : q.receivedAt);
+      const freshMark = rawMark !== null && isFreshTs(priceAt, PLATFORM_PRICE_STALE_MS) ? rawMark : null;
+
+      const fundingAt = q.fundingAt ?? q.receivedAt;
+      const fundingFresh = isFreshTs(fundingAt, PLATFORM_FUNDING_STALE_MS);
+      const rate = fundingFresh ? toFinite(q.fundingRate) : null;
+      const intervalHours = fundingFresh ? toPos(q.fundingIntervalHours) : null;
+      const annPct = rate !== null && intervalHours !== null ? rate * ((365 * 24) / intervalHours) * 100 : null;
+      if (freshMark === null && rate === null) continue;
+
       venuesByKey.set(key, {
         venue: VENUE_LABELS[key] ?? q.exchange,
         symbol: q.symbol,
-        markPriceUsd: roundNum(mark, 5),
+        markPriceUsd: roundNum(freshMark, 5),
         fundingRatePeriod: roundNum(rate, 6),
-        intervalHours,
+        intervalHours: intervalHours !== null ? Math.round(intervalHours * 100) / 100 : null,
         fundingAnnualizedPct: roundNum(annPct, 2),
         openInterestUsd: null,
         source: 'platform',
-        updatedAt: Number.isFinite(q.receivedAt) ? q.receivedAt : tNow,
+        updatedAt: freshMark !== null ? priceAt : fundingAt,
       });
     }
 
     const errors: string[] = [];
-    const needGate = !venuesByKey.has('gate');
-    const needLighter = !venuesByKey.has('lighter');
-    const needVar = !venuesByKey.has('variational');
+    const hasCompletePlatformVenue = (key: string): boolean => {
+      const existing = venuesByKey.get(key);
+      return !!existing && existing.markPriceUsd !== null && existing.fundingRatePeriod !== null && existing.intervalHours !== null;
+    };
+    const needGate = !hasCompletePlatformVenue('gate');
+    const needLighter = !hasCompletePlatformVenue('lighter');
+    const needVar = !hasCompletePlatformVenue('variational');
+
+    const mergePublicVenue = (key: string, pub: CapYtFundingVenueView): void => {
+      const existing = venuesByKey.get(key);
+      if (!existing) {
+        venuesByKey.set(key, pub);
+        return;
+      }
+      const mergedRate = existing.fundingRatePeriod ?? pub.fundingRatePeriod;
+      const mergedInterval = existing.intervalHours ?? pub.intervalHours;
+      const mergedAnn = existing.fundingAnnualizedPct
+        ?? (mergedRate !== null && mergedInterval !== null ? roundNum(mergedRate * ((365 * 24) / mergedInterval) * 100, 2) : pub.fundingAnnualizedPct);
+      venuesByKey.set(key, {
+        ...existing,
+        markPriceUsd: existing.markPriceUsd ?? pub.markPriceUsd,
+        fundingRatePeriod: mergedRate,
+        intervalHours: mergedInterval,
+        fundingAnnualizedPct: mergedAnn,
+        openInterestUsd: existing.openInterestUsd ?? pub.openInterestUsd,
+        updatedAt: existing.updatedAt ?? pub.updatedAt,
+      });
+    };
 
     const [llamaRes, gateRes, lighterRes, varRes] = await Promise.allSettled([
       fetchJson(fetcher, CAP_YT_URLS.defiLlamaPriceUrl, { signal, timeoutMs: httpTimeoutMs, label: 'DefiLlama CAP 价格' }),
@@ -437,7 +489,7 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
         const oiUsd = toNonNeg(ticker.total_size) !== null && mark !== null && isRecord(contractRaw)
           ? (toNonNeg(ticker.total_size)! * (toPos(contractRaw.quanto_multiplier) ?? 1) * mark)
           : null;
-        venuesByKey.set('gate', {
+        mergePublicVenue('gate', {
           venue: 'Gate',
           symbol: 'CAP_USDT',
           markPriceUsd: roundNum(mark, 5),
@@ -466,7 +518,7 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
         // Lighter /api/v1/funding-rates 返回 8 小时等价费率
         const intervalHours = 8;
         const annPct = rate !== null ? rate * ((365 * 24) / intervalHours) * 100 : null;
-        venuesByKey.set('lighter', {
+        mergePublicVenue('lighter', {
           venue: 'Lighter',
           symbol: 'CAP',
           markPriceUsd: roundNum(mark, 5),
@@ -494,7 +546,7 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
         const oiUsd = oiRec
           ? ((toNonNeg(oiRec.long_open_interest) ?? 0) + (toNonNeg(oiRec.short_open_interest) ?? 0))
           : null;
-        venuesByKey.set('variational', {
+        mergePublicVenue('variational', {
           venue: 'Variational',
           symbol: 'CAP',
           markPriceUsd: roundNum(mark, 5),

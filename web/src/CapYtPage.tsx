@@ -58,6 +58,11 @@ const CAP_LAYERS: readonly PlotLayer[] = [
 
 const PLOT_MARGIN = { top: 12, right: 56, bottom: 30 };
 
+function signClass(v: number | null): string {
+  if (v === null || !Number.isFinite(v)) return '';
+  return v >= 0 ? 'capyt-pos' : 'capyt-neg';
+}
+
 function pillTone(health: CapYtSourceHealth): 'ok' | 'err' | 'muted' {
   if (health.ok && !health.error) return 'ok';
   if (health.error) return 'err';
@@ -315,7 +320,7 @@ export function CapYtPage({ onExpired }: { onExpired: () => void }) {
         <strong className="capyt-kpi-val num">{fmtCompactNum(position.totalEffectiveYt, 2)} YT</strong>
         <div className="capyt-kpi-sub">
           <span>链上 {fmtCompactNum(position.totalOnchainYt, 2)} · 官方计奖 {fmtCompactNum(position.totalEligibleYt, 2)}</span>
-          <span>到期息(扣5%费) {fmtUsd(position.expectedYieldUsd)} · {position.basisMode === 'cost' ? `投入 ${fmtUsd(position.totalCostUsd)}` : `现值 ${fmtUsd(position.currentValueUsd)}`}</span>
+          <span>到期息(扣5%费) {fmtUsd(position.expectedYieldUsd)} · {position.basisMode === 'cost' ? `投入 ${fmtUsd(position.basisUsd)}` : position.basisMode === 'mixed' ? `混合成本 ${fmtUsd(position.basisUsd)}` : `现值 ${fmtUsd(position.currentValueUsd)}`}</span>
         </div>
       </article>
 
@@ -333,7 +338,7 @@ export function CapYtPage({ onExpired }: { onExpired: () => void }) {
         <strong className="capyt-kpi-val num">{fmtCapQty(position.expectedTotalCap, 0)} CAP</strong>
         <div className="capyt-kpi-sub">
           <span>
-            预计净盈亏 <em className={position.netPnlUsd !== null && position.netPnlUsd >= 0 ? 'capyt-pos' : 'capyt-neg'}>{fmtSignedUsd(position.netPnlUsd)}</em>（ROI {fmtSignedPct(position.roiPct)}）
+            预计净盈亏 <em className={signClass(position.netPnlUsd)}>{fmtSignedUsd(position.netPnlUsd)}</em>（ROI {fmtSignedPct(position.roiPct)}）
           </span>
           <span>保本 CAP 价 {fmtPriceUsd(position.breakevenCapPriceUsd)}（现价 {fmtPriceUsd(market.capPriceUsd)}）</span>
         </div>
@@ -442,7 +447,7 @@ export function CapYtPage({ onExpired }: { onExpired: () => void }) {
             tooltip={renderTooltip}
           />
         ) : (
-          <TableEmpty>暂无历史曲线数据</TableEmpty>
+          <TableEmpty>{histRes.error ? `历史曲线读取失败：${histRes.error}` : '暂无历史曲线数据'}</TableEmpty>
         )}
       </div>
     </section>
@@ -523,7 +528,7 @@ export function CapYtPage({ onExpired }: { onExpired: () => void }) {
       <div className="section-head">
         <h2>到期稀释与收益情景矩阵</h2>
         <span className="capyt-meta">
-          基准成本：{position.basisMode === 'cost' ? `已录入投入 ${fmtUsd(position.basisUsd)}` : position.basisMode === 'mark' ? `按当前市值 ${fmtUsd(position.basisUsd)}` : '未持仓'} · $CAP 现价 {fmtPriceUsd(market.capPriceUsd)}
+          基准成本：{position.basisMode === 'cost' ? `已录入投入 ${fmtUsd(position.basisUsd)}` : position.basisMode === 'mixed' ? `已录入 + 现值折算 ${fmtUsd(position.basisUsd)}` : position.basisMode === 'mark' ? `按当前市值 ${fmtUsd(position.basisUsd)}` : '未持仓'} · $CAP 现价 {fmtPriceUsd(market.capPriceUsd)}
         </span>
       </div>
       <div className="capyt-table-wrap">
@@ -551,10 +556,10 @@ export function CapYtPage({ onExpired }: { onExpired: () => void }) {
                   <td className="num">{fmtPct(s.mySharePct, 3)}</td>
                   <td className="num">{fmtCapQty(s.expectedTotalCap, 0)}</td>
                   <td className="num">{fmtUsd(s.expectedCapValueUsd)}</td>
-                  <td className={`num ${s.netPnlUsd !== null && s.netPnlUsd >= 0 ? 'capyt-pos' : 'capyt-neg'}`}>
+                  <td className={`num ${signClass(s.netPnlUsd)}`}>
                     {fmtSignedUsd(s.netPnlUsd)} ({fmtSignedPct(s.roiPct, 1)})
                   </td>
-                  <td className={`num ${s.hedgedNetPnlUsd !== null && s.hedgedNetPnlUsd >= 0 ? 'capyt-pos' : 'capyt-neg'}`}>
+                  <td className={`num ${signClass(s.hedgedNetPnlUsd)}`}>
                     {fmtSignedUsd(s.hedgedNetPnlUsd)}
                   </td>
                   <td className="num">{fmtPriceUsd(s.breakevenCapPriceUsd, 5)}</td>
@@ -601,7 +606,7 @@ export function CapYtPage({ onExpired }: { onExpired: () => void }) {
                     </td>
                     <td className="num">{fmtCapQty(pos.qty, 1)}</td>
                     <td className="num">{fmtPriceUsd(pos.entryPriceUsd, 5)}</td>
-                    <td className={`num ${pos.unrealizedPnlUsd !== null && pos.unrealizedPnlUsd >= 0 ? 'capyt-pos' : 'capyt-neg'}`}>
+                    <td className={`num ${signClass(pos.unrealizedPnlUsd)}`}>
                       {fmtSignedUsd(pos.unrealizedPnlUsd)}
                     </td>
                     <td>
@@ -724,13 +729,13 @@ export function CapYtPage({ onExpired }: { onExpired: () => void }) {
                   <tr key={`${item.venue}-${item.symbol}`}>
                     <td>
                       <strong>{item.venue}</strong>
-                      <span className="capyt-tag muted">{item.intervalHours}h</span>
+                      <span className="capyt-tag muted">{item.intervalHours !== null ? `${item.intervalHours}h` : '—'}</span>
                     </td>
                     <td className="num">{fmtPriceUsd(item.markPriceUsd, 5)}</td>
                     <td className="num">
                       {item.fundingRatePeriod !== null ? `${(item.fundingRatePeriod * 100).toFixed(4)}%` : '—'}
                     </td>
-                    <td className={`num ${item.fundingAnnualizedPct !== null && item.fundingAnnualizedPct >= 0 ? 'capyt-pos' : 'capyt-neg'}`}>
+                    <td className={`num ${signClass(item.fundingAnnualizedPct)}`}>
                       {fmtSignedPct(item.fundingAnnualizedPct, 2)}
                     </td>
                     <td className="num">{fmtCompactUsd(item.openInterestUsd)}</td>

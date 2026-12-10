@@ -22,7 +22,7 @@ import {
 } from '../src/cap-yt/model.ts';
 import { CAP_YT_MAX_MANUAL_HEDGES, createCapYtStore } from '../src/cap-yt/store.ts';
 import { createCapYtFeed } from '../src/cap-yt/feed.ts';
-import type { CapYtClients } from '../src/cap-yt/clients.ts';
+import { createCapYtClients, type CapYtClients } from '../src/cap-yt/clients.ts';
 import { capYtHttp } from '../src/cap-yt/http.ts';
 import { registerModuleHttp } from '../src/module-routes.ts';
 import { createReadTokens, READ_SCOPES, readTokenAllows } from '../src/read-token.ts';
@@ -160,7 +160,10 @@ test('computeYtExpectedCashYieldUsd 与 buildCapYtSnapshot 计算现金收益、
   assert.equal(snap.position.totalEffectiveYt, 1_200_000);
   assert.equal(snap.position.totalOnchainYt, 1_200_000);
   assert.equal(snap.position.totalEligibleYt, 1_000_000);
-  assert.equal(snap.position.basisMode, 'cost');
+  // P1-1: W1 录入 $40,000，W2 未录入回退现值 200k * 0.045 = $9,000 -> mixed 基准 $49,000（不按 $0 计）
+  assert.equal(snap.position.basisMode, 'mixed');
+  assert.equal(snap.position.totalCostUsd, 40_000);
+  assert.equal(snap.position.basisUsd, 49_000);
   assert.equal(snap.campaign.remainingCapPool, 13_000_000);
 
   // Total hedged = 400_000, weighted entry = (300k*0.06 + 100k*0.04) / 400k = 0.055
@@ -168,8 +171,40 @@ test('computeYtExpectedCashYieldUsd 与 buildCapYtSnapshot 计算现金收益、
   assert.equal(snap.hedge.manualShortCap, 100_000);
   assert.equal(snap.hedge.totalHedgedCap, 400_000);
   assert.ok(Math.abs((snap.hedge.weightedEntryPriceUsd ?? 0) - 0.055) < 1e-6);
-  // Locked value = 400k * 0.055 = $22,000
+  // Locked value = 300k*0.06 + 100k*0.04 = $22,000
   assert.ok(Math.abs((snap.hedge.lockedCapValueUsd ?? 0) - 22_000) < 1e-4);
+
+  // P1-1 缺现价边界 + P2-7 混合有/无均价空单：无均价按 capPriceUsd 计，不套用有均价那笔的均价
+  const mixedHedgeSnap = buildCapYtSnapshot({
+    now,
+    staleAfterMs: 180_000,
+    assetEnabled: true,
+    assetImported: true,
+    positionsStatus: 'ok',
+    positionsError: null,
+    campaign,
+    market: { ...market, ytPriceUsd: null },
+    onchainTotalSupply: 21_000_000,
+    funding: [],
+    wallets: [
+      { walletId: W1_ID, name: '主力', label: '1a2b', unreadable: false, onchainYt: 1_000_000, eligibleYt: 1_000_000, accruedCap: 100_000, allocatedShare: 0.05, asOf: new Date(now).toISOString(), costUsd: 40_000, error: null },
+      { walletId: W2_ID, name: '新仓', label: '3c4d', unreadable: false, onchainYt: 200_000, eligibleYt: 200_000, accruedCap: 0, allocatedShare: 0.01, asOf: new Date(now).toISOString(), costUsd: null, error: null },
+    ],
+    autoHedges: [{ id: 'a1', source: 'asset', venue: 'Gate', accountName: 'G1', symbol: 'CAP_USDT', qty: 300_000, entryPriceUsd: 0.06, markPriceUsd: 0.05, notionalUsd: 15_000, unrealizedPnlUsd: 3_000, note: '', updatedAt: now }],
+    manualHedges: [{ id: 'm-noprice', venue: 'Lighter', qty: 100_000, entryPriceUsd: null, note: '无均价', updatedAt: now }],
+    sources: {
+      rpc: { ok: true, at: now, error: null },
+      cap: { ok: true, at: now, error: null },
+      pendle: { ok: false, at: null, error: 'offline' },
+      price: { ok: true, at: now, error: null },
+      asset: { ok: true, at: now, error: null },
+    },
+    storage: { degraded: false, error: null },
+  });
+  assert.equal(mixedHedgeSnap.position.basisMode, 'none', 'W2 既无成本又无现价时不可返回半边基准');
+  assert.equal(mixedHedgeSnap.position.basisUsd, null);
+  // 300k * 0.06 + 100k * 0.05 = 18,000 + 5,000 = 23,000（绝非 400k * 0.06 = 24,000）
+  assert.equal(mixedHedgeSnap.hedge.lockedCapValueUsd, 23_000);
 
   // Scenarios include current + 65M -> 25M expansion milestone
   const expanded = snap.scenarios.find(s => s.poolCap === 25_000_000);
@@ -178,7 +213,7 @@ test('computeYtExpectedCashYieldUsd 与 buildCapYtSnapshot 计算现金收益、
   assert.ok((expanded.expectedTotalCap ?? 0) > snap.position.accruedCap);
 });
 
-test('extractCapShortHedgesFromAsset 正确处理币本位与合约张数，忽略多单与离线账户', () => {
+test('extractCapShortHedgesFromAsset 正确处理币本位、OKX 线性张数与反向 USD 合约，跳过缺乘数/缺价/多单与离线账户', () => {
   const iso = new Date().toISOString();
   const positions: HubPositions = {
     schemaVersion: 1,
@@ -211,6 +246,29 @@ test('extractCapShortHedgesFromAsset 正确处理币本位与合约张数，忽�
         id: 'okx',
         name: 'OKX',
         accounts: [{
+          id: 'okx-1',
+          name: 'OKX 主户',
+          configured: true,
+          revision: '1',
+          scopes: [{
+            id: 'swap',
+            label: '永续',
+            status: 'live',
+            refreshing: false,
+            fetchedAt: iso,
+            error: null,
+            positions: [
+              // 真实 OKX 线性合约格式：'张（CAP/张）' 必须乘 contractSize=100 -> 20,000 CAP
+              { id: 'ok1', symbol: 'CAP-USDT-SWAP', instrumentId: 'CAP-USDT-SWAP', side: 'short', quantity: '200', quantityUnit: '张（CAP/张）', contractSize: '100', entryPrice: '0.045', markPrice: '0.04', notional: '800', unrealizedPnl: '100', leverage: '2', liquidationPrice: null, priceCurrency: 'USDT', notionalCurrency: 'USDT', pnlCurrency: 'USDT', marginMode: 'cross', sourceUpdatedAt: iso },
+              // 缺失 contractSize 的张数必须跳过（不得误当 500 CAP）
+              { id: 'ok2', symbol: 'CAP-USDT-SWAP', instrumentId: 'CAP-USDT-SWAP', side: 'short', quantity: '500', quantityUnit: '张（CAP/张）', contractSize: null, entryPrice: '0.045', markPrice: '0.04', notional: null, unrealizedPnl: null, leverage: '2', liquidationPrice: null, priceCurrency: 'USDT', notionalCurrency: 'USDT', pnlCurrency: 'USDT', marginMode: 'cross', sourceUpdatedAt: iso },
+              // 反向 USD 面值合约：100 张 × $10 / $0.04 = 25,000 CAP
+              { id: 'ok3', symbol: 'CAP-USD-SWAP', instrumentId: 'CAP-USD-SWAP', side: 'short', quantity: '100', quantityUnit: '张（USD/张）', contractSize: '10', entryPrice: '0.045', markPrice: '0.04', notional: '1000', unrealizedPnl: '50', leverage: '2', liquidationPrice: null, priceCurrency: 'USD', notionalCurrency: 'USD', pnlCurrency: 'CAP', marginMode: 'cross', sourceUpdatedAt: iso },
+              // 反向 USD 合约缺价必须跳过
+              { id: 'ok4', symbol: 'CAP-USD-SWAP', instrumentId: 'CAP-USD-SWAP', side: 'short', quantity: '100', quantityUnit: '张（USD/张）', contractSize: '10', entryPrice: null, markPrice: null, notional: null, unrealizedPnl: null, leverage: '2', liquidationPrice: null, priceCurrency: 'USD', notionalCurrency: 'USD', pnlCurrency: 'CAP', marginMode: 'cross', sourceUpdatedAt: iso },
+            ],
+          }],
+        }, {
           id: 'okx-err',
           name: 'OKX 离线',
           configured: true,
@@ -231,10 +289,10 @@ test('extractCapShortHedgesFromAsset 正确处理币本位与合约张数，忽�
     ],
   };
   const hedges = extractCapShortHedgesFromAsset(positions);
-  assert.equal(hedges.length, 1);
+  assert.equal(hedges.length, 3);
   assert.equal(hedges[0]!.qty, 50_000);
-  assert.equal(hedges[0]!.venue, 'Gate');
-  assert.equal(hedges[0]!.symbol, 'CAP_USDT');
+  assert.equal(hedges[1]!.qty, 20_000);
+  assert.equal(hedges[2]!.qty, 25_000);
 });
 
 test('AssetStore.evmWalletAddresses 端到端解封真实 EVM 地址并隔离损坏密文', async () => {
@@ -521,13 +579,23 @@ test('capYtHttp 安全边界：只读令牌全路由拒绝 403，会话读写校
       assert.equal(costOk.status, 200);
       assert.equal((await costOk.json() as { position: { totalCostUsd: number } }).position.totalCostUsd, 4_500);
 
-      // 手动对冲含 42 位地址被拒
+      // 手动对冲含 42 位地址或四舍五入后归零的极小正数均被拒（P2-6）
       const badHedge = await fetch(base + '/api/cap-yt/hedges/save', {
         method: 'POST',
         headers,
         body: JSON.stringify({ venue: 'Gate', qty: 1000, entryPriceUsd: 0.04, note: `钱包 ${W1_ADDR}` }),
       });
       assert.equal(badHedge.status, 400);
+      assert.equal((await fetch(base + '/api/cap-yt/hedges/save', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ venue: 'Gate', qty: 0.00001, entryPriceUsd: 0.04, note: 'tiny qty' }),
+      })).status, 400);
+      assert.equal((await fetch(base + '/api/cap-yt/hedges/save', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ venue: 'Gate', qty: 100, entryPriceUsd: 0.0000001, note: 'tiny price' }),
+      })).status, 400);
 
       // 正常增删手动对冲
       const saveHedge = await fetch(base + '/api/cap-yt/hedges/save', {
@@ -552,4 +620,155 @@ test('capYtHttp 安全边界：只读令牌全路由拒绝 403，会话读写校
       await new Promise(resolve => setTimeout(resolve, 30));
     }
   });
+});
+
+test('P1-3 / P2-5：单客户端中止不毒化共享轮询、并发 history 失败均降级、资产库瞬时失败保留旧钱包', async () => {
+  await withTempDir('tp-cap-yt-resilience-', async dir => {
+    let clock = Date.UTC(2026, 10, 22, 0, 0, 0);
+    let failWallets = false;
+    let releaseSlowRpc: (() => void) | null = null;
+    let resolveSlowStarted!: () => void;
+    const slowStarted = new Promise<void>(r => { resolveSlowStarted = r; });
+    let pollCount = 0;
+
+    let failTs = false;
+    let releaseTs: (() => void) | null = null;
+    let resolveTsStarted!: () => void;
+    const tsStarted = new Promise<void>(r => { resolveTsStarted = r; });
+
+    const feed = createCapYtFeed({
+      dir,
+      now: () => clock,
+      clients: {
+        async fetchOnchainYt(addresses) {
+          pollCount++;
+          if (pollCount === 2) {
+            resolveSlowStarted();
+            await new Promise<void>(r => { releaseSlowRpc = r; });
+          }
+          return { endpointLabel: 'mock', totalSupply: 18_000_000, balances: new Map(addresses.map(a => [a, 300_000])) };
+        },
+        async fetchCapCampaign() {
+          return { asOf: new Date(clock).toISOString(), startMs: CAP_YT_CAMPAIGN.startMs, maturityMs: CAP_YT_CAMPAIGN.maturityMs, capTotal: 15_000_000, ytTotal: 16_000_000, holders: 300, cumulativeCapAllocated: 1_500_000 };
+        },
+        async fetchCapAccount() {
+          return { asOf: new Date(clock).toISOString(), ytBalance: 300_000, ytTotal: 16_000_000, allocatedShare: 0.01875, cumulativeCapAllocated: 45_000 };
+        },
+        async fetchCapTimeseries() {
+          if (failTs) {
+            resolveTsStarted();
+            await new Promise<void>(r => { releaseTs = r; });
+            throw new Error('upstream 503');
+          }
+          return [];
+        },
+        async fetchPendleMarket() {
+          return { ytPriceUsd: 0.044, ptPriceUsd: 0.956, syPriceUsd: 1, impliedApy: 0.125, underlyingApy: 0.07, liquidityUsd: 3_000_000, volume24hUsd: 400_000, totalTvlUsd: 16_000_000 };
+        },
+        async fetchCapPriceAndFunding() {
+          return { capPriceUsd: 0.04, capPriceSource: 'Gate', funding: [], errors: [] };
+        },
+      },
+      readEvmWallets: async () => {
+        if (failWallets) throw new Error('SQLITE_BUSY');
+        return { imported: true, wallets: [{ id: W1_ID, name: '主力钱包', label: '1a2b', address: W1_ADDR, unreadable: false }] };
+      },
+      readAssetPositions: async () => ({ schemaVersion: 1, generatedAt: new Date(clock).toISOString(), exchanges: [] }),
+    });
+    try {
+      // 第 1 次正常轮询建立基线
+      await feed.pollOnce();
+      assert.equal(feed.view().assetStatus.imported, true);
+      assert.equal(feed.view().wallets.length, 1);
+
+      // P1-3：第 2 次手动刷新被单客户端中止，不得毒化共享轮询，也不得把源标红或锁死冷却
+      const clientAbort = new AbortController();
+      const abortedRefresh = feed.refreshNow(clientAbort.signal);
+      await slowStarted;
+      clientAbort.abort();
+      await assert.rejects(abortedRefresh);
+      // 放行后台共享轮询，校验健康态仍全绿且 10s 冷却未被提前写死
+      releaseSlowRpc!();
+      await new Promise(r => setTimeout(r, 20));
+      assert.equal(feed.view().sources.rpc.ok, true);
+      assert.equal(feed.view().sources.cap.ok, true);
+
+      // P1-3：并发两个 history('all') 请求在共享拉取失败时均降级返回空序列而不抛出 500
+      failTs = true;
+      const h1 = feed.history('all');
+      const h2 = feed.history('all');
+      await tsStarted;
+      releaseTs!();
+      const [res1, res2] = await Promise.all([h1, h2]);
+      assert.deepEqual(res1.campaignPoints, []);
+      assert.deepEqual(res2.campaignPoints, []);
+
+      // P2-5：readEvmWallets() 瞬时 SQLITE_BUSY 保留上轮 assetImported 与 wallets
+      failWallets = true;
+      clock += 20_000;
+      const degradedSnap = await feed.pollOnce();
+      assert.equal(degradedSnap.sources.asset.ok, false);
+      assert.equal(degradedSnap.assetStatus.imported, true);
+      assert.equal(degradedSnap.wallets.length, 1);
+      assert.equal(degradedSnap.position.totalEffectiveYt, 300_000);
+    } finally {
+      feed.close();
+    }
+  });
+});
+
+test('P1-4：平台永续行情陈旧/缺费率周期/股票类时回退公开接口且不猜测 8h 周期', async () => {
+  const now = Date.UTC(2026, 10, 23, 0, 0, 0);
+  const fetchedUrls: string[] = [];
+  const clients = createCapYtClients({
+    now: () => now,
+    fetchImpl: (async (input: string | URL) => {
+      const url = String(input);
+      fetchedUrls.push(url);
+      if (url.includes('llama.fi')) return new Response(JSON.stringify({ coins: {} }), { status: 200 });
+      if (url.includes('gateio.ws') && url.includes('tickers')) {
+        return new Response(JSON.stringify([{ mark_price: '0.0395', funding_rate: '-0.0001', total_size: '1000' }]), { status: 200 });
+      }
+      if (url.includes('gateio.ws') && url.includes('contracts')) {
+        return new Response(JSON.stringify({ funding_interval: 14400, quanto_multiplier: '10' }), { status: 200 });
+      }
+      if (url.includes('zklighter') && url.includes('funding-rates')) {
+        return new Response(JSON.stringify({ funding_rates: [{ exchange: 'lighter', symbol: 'CAP', rate: -0.0002 }] }), { status: 200 });
+      }
+      if (url.includes('zklighter') && url.includes('orderBookDetails')) {
+        return new Response(JSON.stringify({ order_book_details: [{ symbol: 'CAP', last_trade_price: '0.0394', open_interest: '10000' }] }), { status: 200 });
+      }
+      if (url.includes('variational.io')) {
+        return new Response(JSON.stringify({ listings: [{ ticker: 'CAP', mark_price: '0.0393', funding_rate: '0.05', funding_interval_s: 28800 }] }), { status: 200 });
+      }
+      return new Response('{}', { status: 404 });
+    }) as typeof fetch,
+  });
+
+  const res = await clients.fetchCapPriceAndFunding([
+    // 陈旧 10 分钟的 Gate 平台报价应被丢弃，触发公开 Gate 回退
+    { exchange: 'gate', symbol: 'CAP_USDT', base: 'CAP', bid: 0.09, ask: 0.09, mark: 0.09, last: 0.09, markAt: now - 600_000, fundingAt: now - 600_000, fundingRate: 0.01, fundingIntervalHours: 4, receivedAt: now - 600_000 },
+    // 股票类 CAP 应被忽略
+    { exchange: 'binance', symbol: 'CAP', base: 'CAP', assetClass: 'equity', bid: 99, ask: 99, mark: 99, last: 99, fundingRate: 0, fundingIntervalHours: 8, receivedAt: now },
+    // 缺 fundingIntervalHours 的新鲜平台报价：不得猜 8h，年化应为 null
+    { exchange: 'hyperliquid', symbol: 'CAP', base: 'CAP', bid: 0.0396, ask: 0.0396, mark: 0.0396, last: 0.0396, markAt: now - 5_000, fundingAt: now - 5_000, fundingRate: 0.0001, fundingIntervalHours: null, receivedAt: now - 5_000 },
+  ]);
+
+  // 陈旧 Gate 被丢弃并成功回退公开 Gate（0.0395，4h 周期）
+  const gate = res.funding.find(f => f.venue === 'Gate');
+  assert.ok(gate);
+  assert.equal(gate.markPriceUsd, 0.0395);
+  assert.equal(gate.intervalHours, 4);
+  assert.equal(gate.source, 'public');
+
+  // 股票类 Binance 未入选
+  assert.equal(res.funding.some(f => f.venue === 'Binance'), false);
+
+  // 缺周期 Hyperliquid 保留新鲜价，但 intervalHours 与 fundingAnnualizedPct 保持 null（绝不猜 8h）
+  const hl = res.funding.find(f => f.venue === 'Hyperliquid');
+  assert.ok(hl);
+  assert.equal(hl.markPriceUsd, 0.0396);
+  assert.equal(hl.intervalHours, null);
+  assert.equal(hl.fundingAnnualizedPct, null);
+  assert.ok(fetchedUrls.some(u => u.includes('gateio.ws')));
 });

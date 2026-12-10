@@ -229,17 +229,19 @@ export function parseManualHedgeDraft(
     return { ok: false, error: '请填写 1–40 字符的交易所名称（不可含以太坊地址）' };
   }
   const qtyNum = Number(draft.qty.trim());
-  if (!draft.qty.trim() || !Number.isFinite(qtyNum) || qtyNum <= 0 || qtyNum > 1e10) {
-    return { ok: false, error: '做空 CAP 数量须为大于 0 的有限数字' };
+  const roundedQty = Math.round(qtyNum * 10_000) / 10_000;
+  if (!draft.qty.trim() || !Number.isFinite(qtyNum) || roundedQty <= 0 || qtyNum > 1e10) {
+    return { ok: false, error: '做空 CAP 数量须为大于等于 0.0001 的有限数字' };
   }
   const priceTrim = draft.entryPriceUsd.trim();
   let entryPriceUsd: number | null = null;
   if (priceTrim) {
     const p = Number(priceTrim);
-    if (!Number.isFinite(p) || p <= 0 || p > 1e6) {
-      return { ok: false, error: '开仓均价须为大于 0 的数字（或留空）' };
+    const roundedPrice = Math.round(p * 1_000_000) / 1_000_000;
+    if (!Number.isFinite(p) || roundedPrice <= 0 || p > 1e6) {
+      return { ok: false, error: '开仓均价须为大于等于 $0.000001 的数字（或留空）' };
     }
-    entryPriceUsd = Math.round(p * 1_000_000) / 1_000_000;
+    entryPriceUsd = roundedPrice;
   }
   const note = draft.note.trim();
   if (note.length > 120 || ETH_ADDR_RE.test(note)) {
@@ -250,7 +252,7 @@ export function parseManualHedgeDraft(
     body: {
       ...(draft.id ? { id: draft.id } : {}),
       venue,
-      qty: Math.round(qtyNum * 10_000) / 10_000,
+      qty: roundedQty,
       entryPriceUsd,
       note,
     },

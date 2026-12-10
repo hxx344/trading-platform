@@ -34,8 +34,8 @@ export function createCapYtStore(options: { dir?: string; log?: (line: string) =
   try {
     db = new DatabaseSync(dbPath);
     db.exec(`
-      PRAGMA journal_mode = WAL;
       PRAGMA busy_timeout = 2000;
+      PRAGMA journal_mode = WAL;
       PRAGMA synchronous = NORMAL;
       CREATE TABLE IF NOT EXISTS cap_yt_cost_basis (
         wallet_id TEXT PRIMARY KEY,
@@ -191,6 +191,7 @@ export function createCapYtStore(options: { dir?: string; log?: (line: string) =
         );
         const cutoff = bucketAt - CAP_YT_SAMPLE_RETENTION_MS;
         db.prepare('DELETE FROM cap_yt_samples WHERE bucket_at < ?').run(cutoff);
+        lastError = null;
       } catch (error) {
         lastError = sanitizeCapYtError(error, '写入采样失败');
       }

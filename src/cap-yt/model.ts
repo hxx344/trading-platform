@@ -79,7 +79,7 @@ export interface CapYtFundingVenueView {
   symbol: string;
   markPriceUsd: number | null;
   fundingRatePeriod: number | null;
-  intervalHours: number;
+  intervalHours: number | null;
   fundingAnnualizedPct: number | null;
   openInterestUsd: number | null;
   source: 'platform' | 'public';
@@ -176,7 +176,7 @@ export interface CapYtSnapshotView {
     totalEffectiveYt: number;
     totalCostUsd: number | null;
     basisUsd: number | null;
-    basisMode: 'cost' | 'mark' | 'none';
+    basisMode: 'cost' | 'mixed' | 'mark' | 'none';
     currentValueUsd: number | null;
     expectedYieldUsd: number | null;
     netBurnUsd: number | null;
@@ -303,15 +303,36 @@ export function extractCapShortHedgesFromAsset(positions: HubPositions | null | 
           if (!isCapPerpSymbol(pos.symbol, pos.instrumentId)) continue;
           const rawQty = parsePosDec(pos.quantity);
           if (rawQty === null) continue;
-          const unit = (pos.quantityUnit || '').trim().toUpperCase();
+          const unitRaw = (pos.quantityUnit || '').trim();
+          const unitUpper = unitRaw.toUpperCase();
           const contractSize = parsePosDec(pos.contractSize);
-          // 合约张数需乘以单张面值（如 OKX/Gate 合约张数）；否则按币数直取。
-          const qty = (unit === 'CONTRACTS' || unit === '张' || unit === 'CONT') && contractSize !== null
-            ? rawQty * contractSize
-            : rawQty;
-          if (!Number.isFinite(qty) || qty <= 0) continue;
           const entry = parsePosDec(pos.entryPrice);
           const mark = parsePosDec(pos.markPrice);
+          const refPrice = mark ?? entry;
+
+          let qty: number | null = null;
+          if (unitUpper === 'CAP') {
+            qty = rawQty;
+          } else if (unitUpper === 'USD' || unitUpper === 'USDT') {
+            // 反向 USD 名义单位需用标记价/开仓价折算 CAP 币数，缺价时跳过
+            qty = refPrice !== null ? rawQty / refPrice : null;
+          } else if (/^张[（(]\s*USD\s*\/\s*张\s*[）)]$/.test(unitUpper) || (unitUpper.includes('USD') && (unitUpper.includes('张') || unitUpper.includes('CONT')))) {
+            qty = contractSize !== null && refPrice !== null ? (rawQty * contractSize) / refPrice : null;
+          } else if (
+            /^张[（(]\s*CAP\s*\/\s*张\s*[）)]$/.test(unitUpper)
+            || unitUpper === 'CONTRACTS'
+            || unitUpper === '张'
+            || unitUpper === 'CONT'
+          ) {
+            // 线性合约张数必须乘以单张 CAP 乘数（如 OKX '张（CAP/张）'），缺失乘数时宁可跳过也不错报张数
+            qty = contractSize !== null ? rawQty * contractSize : null;
+          } else if (!unitUpper) {
+            qty = contractSize !== null ? rawQty * contractSize : rawQty;
+          } else {
+            // 无法识别的非 CAP 计量单位：保守跳过，避免静默误算
+            qty = null;
+          }
+          if (qty === null || !Number.isFinite(qty) || qty <= 0) continue;
           const notional = parsePosDec(pos.notional) ?? (mark !== null ? qty * mark : entry !== null ? qty * entry : null);
           const upnl = parseAnyDec(pos.unrealizedPnl);
           const parsedUpdated = pos.sourceUpdatedAt ? Date.parse(pos.sourceUpdatedAt) : (scope.fetchedAt ? Date.parse(scope.fetchedAt) : NaN);
@@ -446,10 +467,32 @@ export function buildCapYtSnapshot(input: BuildCapYtSnapshotInput): CapYtSnapsho
 
   const currentValueUsd = ytPriceUsd !== null ? totalEffectiveYt * ytPriceUsd : null;
   const totalCostUsd = hasAnyCost ? costSum : null;
-  const basisMode: 'cost' | 'mark' | 'none' = totalCostUsd !== null
-    ? 'cost'
-    : (currentValueUsd !== null && totalEffectiveYt > 0 ? 'mark' : 'none');
-  const basisUsd = basisMode === 'cost' ? totalCostUsd : (basisMode === 'mark' ? currentValueUsd : null);
+
+  // 逐钱包核算基准成本：有录入成本取录入值，未录入但有持仓的钱包回退其当前市值，避免把未录成本钱包静默按 $0 计算。
+  let basisSum = 0;
+  let usedMarkFallback = false;
+  let missingBasis = false;
+  for (const w of wallets) {
+    if (w.costUsd !== null) {
+      basisSum += w.costUsd;
+    } else if (w.effectiveYt > 0) {
+      if (w.currentValueUsd !== null) {
+        basisSum += w.currentValueUsd;
+        usedMarkFallback = true;
+      } else {
+        missingBasis = true;
+      }
+    }
+  }
+  const hasAnyBasisSource = hasAnyCost || totalEffectiveYt > 0;
+  const basisMode: 'cost' | 'mixed' | 'mark' | 'none' = !hasAnyBasisSource || missingBasis
+    ? 'none'
+    : hasAnyCost && usedMarkFallback
+      ? 'mixed'
+      : hasAnyCost
+        ? 'cost'
+        : 'mark';
+  const basisUsd = basisMode === 'none' ? null : basisSum;
   const expectedYieldUsd = computeYtExpectedCashYieldUsd(totalEffectiveYt, underlyingApy, daysLeft);
   const netBurnUsd = basisUsd !== null && expectedYieldUsd !== null ? basisUsd - expectedYieldUsd : null;
 
@@ -495,6 +538,8 @@ export function buildCapYtSnapshot(input: BuildCapYtSnapshotInput): CapYtSnapsho
 
   let weightedPriceNum = 0;
   let weightedPriceDen = 0;
+  let lockedCapValueSum = 0;
+  let missingLockedPrice = false;
   let hedgedNotionalSum = 0;
   let hasNotional = false;
   let upnlSum = 0;
@@ -503,6 +548,11 @@ export function buildCapYtSnapshot(input: BuildCapYtSnapshotInput): CapYtSnapsho
     if (h.entryPriceUsd !== null && h.entryPriceUsd > 0) {
       weightedPriceNum += h.qty * h.entryPriceUsd;
       weightedPriceDen += h.qty;
+      lockedCapValueSum += h.qty * h.entryPriceUsd;
+    } else if (capPriceUsd !== null) {
+      lockedCapValueSum += h.qty * capPriceUsd;
+    } else {
+      missingLockedPrice = true;
     }
     if (h.notionalUsd !== null) {
       hedgedNotionalSum += h.notionalUsd;
@@ -515,7 +565,7 @@ export function buildCapYtSnapshot(input: BuildCapYtSnapshotInput): CapYtSnapsho
   }
   const weightedEntryPriceUsd = weightedPriceDen > 0 ? weightedPriceNum / weightedPriceDen : null;
   const lockedCapValueUsd = totalHedgedCap > 0
-    ? (weightedEntryPriceUsd !== null ? totalHedgedCap * weightedEntryPriceUsd : (capPriceUsd !== null ? totalHedgedCap * capPriceUsd : null))
+    ? (missingLockedPrice ? null : lockedCapValueSum)
     : 0;
   const coverageAccruedPct = totalAccruedCap > 0 ? (totalHedgedCap / totalAccruedCap) * 100 : null;
   const coverageExpectedPct = expectedTotalCap !== null && expectedTotalCap > 0 ? (totalHedgedCap / expectedTotalCap) * 100 : null;
@@ -549,11 +599,9 @@ export function buildCapYtSnapshot(input: BuildCapYtSnapshotInput): CapYtSnapsho
     const sRoi = sNetPnl !== null && basisUsd !== null && basisUsd > 0 ? (sNetPnl / basisUsd) * 100 : null;
     const sBreakeven = netBurnUsd !== null && totCap > 0 ? Math.max(0, netBurnUsd) / totCap : null;
     let hedgedNetPnlUsd: number | null = null;
-    if (basisUsd !== null && expectedYieldUsd !== null && capPriceUsd !== null) {
-      const effectiveShortEntry = weightedEntryPriceUsd ?? capPriceUsd;
-      const lockedVal = totalHedgedCap * effectiveShortEntry;
+    if (basisUsd !== null && expectedYieldUsd !== null && capPriceUsd !== null && lockedCapValueUsd !== null) {
       const unhedgedVal = (totCap - totalHedgedCap) * capPriceUsd;
-      hedgedNetPnlUsd = lockedVal + unhedgedVal + expectedYieldUsd - basisUsd;
+      hedgedNetPnlUsd = lockedCapValueUsd + unhedgedVal + expectedYieldUsd - basisUsd;
     }
     return {
       id: spec.id,

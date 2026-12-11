@@ -15843,7 +15843,7 @@ test('Flash-Loop manualDeLoop 无视借款利息并在高 Gas (200 gwei > 80 gwe
   }
 });
 
-test('P2 #1 executeOpenLoop Net EV 求解器在主资费为 null 时须继承 venues 有效负资金费率而非静默填 0', async () => {
+test('P2 #1 executeOpenLoop Net EV 求解器在主资费缺失或过期时只用有效费率，双所过期不按零估算', async () => {
   const dir = tempDir('apyx-fl-ev-hl-funding-');
   const nowMs = 1_800_000_000_000;
   const blk = 26_860_000;
@@ -15946,14 +15946,21 @@ test('P2 #1 executeOpenLoop Net EV 求解器在主资费为 null 时须继承 ve
     // 2) Hyperliquid 为 -195% 年化（<= 200% 放行门禁，但叠加持有期高额负 Carry 使净 EV 转负），Binance 仍缺资费（snap.strc.fundingAnnualized=null）：
     //    EV 求解器必须看到 -195% 并以 sizing_rejected 拒绝，绝不得因主资费 null 静默当成 0% 开出负预期单
     curSnap = makeEvSnap(-1.95);
-    await assert.rejects(
-      () => execOpen.executeOpenLoop({
-        blockNumber: blk, snap: curSnap, ctx: execOpen.deriveMarketContext(curSnap, 100),
-        routerPreference: 'auto', equityUsdc: 2_000, expectedEpoch: 1, expectedSessionId: st.sessionId,
-        signal: new AbortController().signal, manual: false,
-      }),
-      /净期望收益/,
-    );
+    const open = () => execOpen.executeOpenLoop({
+      blockNumber: blk, snap: curSnap, ctx: execOpen.deriveMarketContext(curSnap, 100),
+      routerPreference: 'auto', equityUsdc: 2_000, expectedEpoch: 1, expectedSessionId: st.sessionId,
+      signal: new AbortController().signal, manual: false,
+    });
+    const before = builderCalls.length;
+    await assert.rejects(open, /净期望收益/);
+    // 3) 主所行情还在刷新，费率已过期。不可用旧的零费率覆盖另一所还有效的负费率。
+    curSnap.strc.fundingAnnualized = 0;
+    Object.assign(curSnap.strc.venues[0]!, { fundingAnnualized: 0, fundingUpdatedAt: nowMs - 300_001 });
+    await assert.rejects(open, /净期望收益/);
+    // 4) 两所费率都失效时不得在估算中静默按零成本继续。
+    curSnap.strc.venues[1]!.fundingUpdatedAt = nowMs - 300_001;
+    await assert.rejects(open, /资金费率已陈旧/);
+    assert.equal(builderCalls.length, before);
   } finally {
     await engine.drain();
     rmSync(dir, { recursive: true, force: true });

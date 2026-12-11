@@ -183,12 +183,14 @@ function mergeStrcVenues(
       byVenue.set(key, fetched);
       return;
     }
+    // 年化值、周期和来源时间必须取自同一笔费率，盘口仍优先复用监控。
+    const funding = prev.fundingAnnualized === null && fetched.fundingAnnualized !== null ? fetched : prev;
     byVenue.set(key, {
       ...prev,
       markPrice: prev.markPrice ?? fetched.markPrice,
-      fundingAnnualized: prev.fundingAnnualized ?? fetched.fundingAnnualized,
-      fundingIntervalHours: prev.fundingIntervalHours ?? fetched.fundingIntervalHours,
-      fundingUpdatedAt: prev.fundingUpdatedAt ?? fetched.fundingUpdatedAt,
+      fundingAnnualized: funding.fundingAnnualized,
+      fundingIntervalHours: funding.fundingIntervalHours,
+      fundingUpdatedAt: funding.fundingUpdatedAt,
       updatedAt: prev.updatedAt ?? fetched.updatedAt,
     });
   };

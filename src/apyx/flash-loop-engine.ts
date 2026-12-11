@@ -116,6 +116,8 @@ import {
   FLASH_LOOP_CONFIG_BOUNDS,
   FLASH_LOOP_CONTRACTS,
   getFlashLoopMarket,
+  maxBorrowForCollateral,
+  morphoLtvBps,
   MORPHO_APY_USDC_LLTV_BPS,
   parseFlashLoopRuntimeIntent,
   planFlashLoopSizing,
@@ -208,7 +210,6 @@ const ALIVE_HEARTBEAT_WRITE_MS = 30_000;
 const DEFAULT_ETH_PRICE_USD = 2_500;
 const PREVIEW_DUMMY_VAULT = '0x1111111111111111111111111111111111111111';
 const PREVIEW_DUMMY_OPERATOR = '0x2222222222222222222222222222222222222222';
-const ORACLE_PRICE_SCALE = 10n ** 36n;
 
 const ZERO_ADDR_LOWER = '0x' + '0'.repeat(40);
 const utf8 = (text: string): Uint8Array => Uint8Array.from(Buffer.from(text, 'utf8'));
@@ -1070,11 +1071,6 @@ function extractReplacementTxHash(detail?: string | null): string | null {
   if (!detail) return null;
   const m = detail.match(/0x[0-9a-fA-F]{64}/);
   return m ? m[0].toLowerCase() : null;
-}
-
-function maxBorrowForCollateralExact(collateral18: bigint, morphoOraclePrice24: bigint, ltvCapBps: number): bigint {
-  if (collateral18 <= 0n || morphoOraclePrice24 <= 0n || ltvCapBps <= 0) return 0n;
-  return (collateral18 * morphoOraclePrice24 * BigInt(ltvCapBps)) / (ORACLE_PRICE_SCALE * 10_000n);
 }
 
 function isDeterministicContractRevert(err: unknown): boolean {
@@ -5072,11 +5068,7 @@ export class ApyxFlashLoopEngine {
     if (ps && accruedDebtRaw !== null && accruedDebtRaw > 0n) {
       let effLtvBps = Number(ps.ltvBps);
       if (accruedDebtRaw > ps.debt && ps.collateral > 0n && oraclePrice24 !== null && oraclePrice24 > 0n) {
-        const colVal = (ps.collateral * oraclePrice24) / (10n ** 36n);
-        if (colVal > 0n) {
-          const accruedLtvBps = Number((accruedDebtRaw * 10_000n + colVal - 1n) / colVal);
-          if (accruedLtvBps > effLtvBps) effLtvBps = accruedLtvBps;
-        }
+        effLtvBps = Math.max(effLtvBps, morphoLtvBps(accruedDebtRaw, ps.collateral, oraclePrice24));
       }
       currentLtvPct = effLtvBps / 100;
     }
@@ -5935,8 +5927,7 @@ export class ApyxFlashLoopEngine {
       if (repayShares < beforeShares) {
         const afterCol = beforeCol > withdrawCol ? beforeCol - withdrawCol : 0n;
         const afterDebtUpper = beforeDebt - (beforeDebt * repayShares) / beforeShares;
-        const afterColValLoan = (afterCol * ctx.oraclePrice24) / (10n ** 36n);
-        const maxBorrowAfter = (afterColValLoan * BigInt(vsForExit.maxLtvBps)) / 10_000n;
+        const maxBorrowAfter = maxBorrowForCollateral(afterCol, ctx.oraclePrice24, vsForExit.maxLtvBps);
         const exceedsMaxLtv = afterCol === 0n || afterDebtUpper > maxBorrowAfter;
         const strictlyReduced = repayShares > 0n
           && afterCol > 0n
@@ -6219,8 +6210,7 @@ export class ApyxFlashLoopEngine {
     let hf = Number(ps0.healthFactor1e4) / 10_000;
     const accruedDebt0 = ctx.accruedDebtRaw ?? ps0.debt;
     if (accruedDebt0 > ps0.debt && ps0.collateral > 0n && ctx.oraclePrice24 !== null && ctx.oraclePrice24 > 0n) {
-      const lltvBps = BigInt(ctx.marketMeta.lltvBps);
-      const maxAtLltv = (ps0.collateral * ctx.oraclePrice24 * lltvBps) / ((10n ** 36n) * 10_000n);
+      const maxAtLltv = maxBorrowForCollateral(ps0.collateral, ctx.oraclePrice24, ctx.marketMeta.lltvBps);
       const accruedHf = Number((maxAtLltv * 10_000n) / accruedDebt0) / 10_000;
       if (accruedHf < hf) hf = accruedHf;
     }
@@ -6472,18 +6462,28 @@ export class ApyxFlashLoopEngine {
       let sameRungSlippageRetried = false;
       let forceExternalRateSizing = false;
       const resolveStrcFundingAnnualizedPct = (): number => {
-        const primaryFunding = params.snap.strc.fundingAnnualized;
-        if (primaryFunding !== null && Number.isFinite(primaryFunding)) {
-          return primaryFunding * 100;
-        }
-        const gateFunding = evaluateStrcFundingGate({
-          venues: params.snap.strc.venues,
-          fundingAnnualized: primaryFunding,
-          primaryVenue: params.snap.strc.primaryVenue,
+        if (!this.hedgeActiveForCurrentConfig()) return 0;
+        const { strc } = params.snap;
+        const input = {
+          venues: strc.venues,
+          fundingAnnualized: strc.fundingAnnualized,
+          primaryVenue: strc.primaryVenue,
           fundingAtMs: params.snap.sources.strc.at,
           nowMs: this.now(),
-        }).fundingAnnualized;
-        return gateFunding !== null && Number.isFinite(gateFunding) ? gateFunding * 100 : 0;
+        };
+        const gate = evaluateStrcFundingGate(input);
+        if (!gate.ok || gate.fundingAnnualized === null) {
+          throw new ContractError(409, gate.fundingAnnualized === null ? 'strc_funding_missing' : 'strc_funding_extreme',
+            gate.reason ?? '缺少有效的 STRC 资金费率，无法估算对冲成本');
+        }
+        // 准入取两所绝对值较小者，成本仍优先使用新鲜的主所费率。报价等待期间可能刚好跨过有效期。
+        const primary = strc.primaryVenue?.toLowerCase();
+        if (primary && primary !== gate.selectedVenue && gate.usedVenues.some(venue => venue === primary)) {
+          const primaryQuotes = strc.venues.filter(quote => quote.venue.toLowerCase() === primary);
+          const rate = evaluateStrcFundingGate({ ...input, venues: primaryQuotes }).fundingAnnualized;
+          if (rate !== null) return rate * 100;
+        }
+        return gate.fundingAnnualized * 100;
       };
       const estGasUsd = (Number(550_000n * (baseFeeWei + staticTipWei)) / 1e18) * ethPriceUsd;
       const maxBribeUsd = maxBribeWeiCap > 0n ? (Number(maxBribeWeiCap) / 1e18) * ethPriceUsd : 0;
@@ -6574,7 +6574,7 @@ export class ApyxFlashLoopEngine {
           attemptEvGrossEdgeUsd = evPlan.grossEdgeUsd;
           const projDebt = vaultCurrentDebt6 + evPlan.flashAmountLoanRaw;
           const projCol = vaultCurrentCol18 + evPlan.estimatedColOut18;
-          const maxAtLltv = maxBorrowForCollateralExact(projCol, ctx.oraclePrice24, marketMeta.lltvBps);
+          const maxAtLltv = maxBorrowForCollateral(projCol, ctx.oraclePrice24, marketMeta.lltvBps);
           const projHf = projDebt > 0n ? Number((maxAtLltv * 10_000n) / projDebt) / 10_000 : null;
           attemptSizing = {
             ok: true,

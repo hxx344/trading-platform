@@ -5,13 +5,16 @@ import {
   DEFAULT_FLASH_LOOP_MAX_LEVERAGE,
   DEFAULT_MAX_POST_UTILIZATION_BPS,
   getFlashLoopMarket,
+  maxBorrowForCollateral,
+  morphoLtvBps,
+  MORPHO_ORACLE_PRICE_SCALE,
   type FlashLoopMarketKey,
 } from './flash-loop-types.ts';
 
 export const CURVE_NG_A_PRECISION = 100n;
 export const CURVE_NG_FEE_DENOMINATOR = 10_000_000_000n; // 1e10
 export const CURVE_NG_PRECISION = 10n ** 18n;
-export const MORPHO_ORACLE_PRICE_SCALE = 10n ** 36n;
+export { MORPHO_ORACLE_PRICE_SCALE };
 export const MORPHO_IRM_TARGET_UTILIZATION = 0.90;
 export const MORPHO_IRM_CURVE_STEEPNESS = 4.0;
 const SECONDS_PER_YEAR = 31_536_000;
@@ -56,9 +59,8 @@ export function curveStableSwapGetD(xp: readonly [bigint, bigint], ampPrecise: b
   const Ann = ampPrecise * 2n;
   let D = S;
   for (let iter = 0; iter < 255; iter++) {
-    let D_P = D;
-    D_P = (D_P * D) / (x0 * 2n);
-    D_P = (D_P * D) / (x1 * 2n);
+    // NG 的 get_D 在遍历完所有余额后才除以 N_COINS ** N_COINS。
+    const D_P = ((D * D / x0) * D / x1) / 4n;
     const Dprev = D;
     const num = ((Ann * S) / CURVE_NG_A_PRECISION + D_P * 2n) * D;
     const den = ((Ann - CURVE_NG_A_PRECISION) * D) / CURVE_NG_A_PRECISION + 3n * D_P;
@@ -68,7 +70,7 @@ export function curveStableSwapGetD(xp: readonly [bigint, bigint], ampPrecise: b
       return D;
     }
   }
-  return D;
+  return 0n;
 }
 
 /**
@@ -95,7 +97,7 @@ export function curveStableSwapGetY(
       return y;
     }
   }
-  return y;
+  return 0n;
 }
 
 /**
@@ -117,33 +119,33 @@ export function curveNgDynamicFee(
   return (offpegFeeMultiplier * baseFee) / denom;
 }
 
-/**
- * 纯 BigInt 0ms 计算 Curve StableSwap-NG 2-coin 池 get_dy(i, j, dx)。
- * 严格遵循 Vyper 实现：dy = xp[j] - y - 1，再扣动态费并按 rates[j] 折回目标币原生小数位。
- */
-export function curveStableSwapGetDy(
-  pool: CurveNgPoolState,
-  i: 0 | 1,
-  j: 0 | 1,
-  dx: bigint,
-): bigint {
-  if (i === j || dx <= 0n) return 0n;
+/** 一次同步报价或规模求解内，池余额、汇率和放大系数固定，D 与报价数量无关。 */
+function prepareCurvePool(pool: CurveNgPoolState) {
   const ampPrecise = resolveAmpPrecise(pool);
-  if (ampPrecise <= 0n || pool.fee < 0n || pool.fee >= CURVE_NG_FEE_DENOMINATOR) return 0n;
+  if (ampPrecise <= 0n || pool.fee < 0n || pool.fee >= CURVE_NG_FEE_DENOMINATOR) return null;
   const r0 = pool.rates[0];
   const r1 = pool.rates[1];
   const b0 = pool.balances[0];
   const b1 = pool.balances[1];
-  if (r0 <= 0n || r1 <= 0n || b0 <= 0n || b1 <= 0n) return 0n;
+  if (r0 <= 0n || r1 <= 0n || b0 <= 0n || b1 <= 0n) return null;
 
   const xp: [bigint, bigint] = [
     (b0 * r0) / CURVE_NG_PRECISION,
     (b1 * r1) / CURVE_NG_PRECISION,
   ];
-  if (xp[0] <= 0n || xp[1] <= 0n) return 0n;
-
   const D = curveStableSwapGetD(xp, ampPrecise);
-  if (D <= 0n) return 0n;
+  return D > 0n ? { xp, ampPrecise, D, pool } : null;
+}
+
+/** get_dy 仍需按每笔输入重新求 y、扣动态费并转换到目标币最小单位。 */
+function quotePreparedCurve(
+  prepared: ReturnType<typeof prepareCurvePool>,
+  i: 0 | 1,
+  j: 0 | 1,
+  dx: bigint,
+): bigint {
+  if (!prepared || i === j || dx <= 0n) return 0n;
+  const { xp, ampPrecise, D, pool } = prepared;
 
   const dxScaled = (dx * pool.rates[i]) / CURVE_NG_PRECISION;
   if (dxScaled <= 0n) return 0n;
@@ -163,6 +165,11 @@ export function curveStableSwapGetDy(
   const netDyScaled = dyScaled - dyFee;
   if (netDyScaled <= 0n) return 0n;
   return (netDyScaled * CURVE_NG_PRECISION) / pool.rates[j];
+}
+
+export function curveStableSwapGetDy(pool: CurveNgPoolState, i: 0 | 1, j: 0 | 1, dx: bigint): bigint {
+  if (i === j || dx <= 0n) return 0n;
+  return quotePreparedCurve(prepareCurvePool(pool), i, j, dx);
 }
 
 /**
@@ -209,15 +216,19 @@ export interface LocalApyPathQuote {
   reason: string | null;
 }
 
-/**
- * 0ms 本地纯 BigInt 计算 Apyx 循环贷全路径产出（自动在 Curve 二级市场与 ERC-4626 deposit 间择优）。
- */
-export function quoteLocalApyPath(params: {
+interface LocalApyPathInput {
   marketKey: FlashLoopMarketKey;
   direction: 'open' | 'close';
   amountInRaw: bigint;
   pools: LocalCurveApyPoolBundle;
-}): LocalApyPathQuote {
+}
+
+/** 本地报价在 Curve 与 ERC-4626 deposit 之间择优。 */
+export function quoteLocalApyPath(params: LocalApyPathInput): LocalApyPathQuote {
+  return quoteApyPath(params, curveStableSwapGetDy);
+}
+
+function quoteApyPath(params: LocalApyPathInput, getDy: typeof curveStableSwapGetDy): LocalApyPathQuote {
   const { marketKey, direction, amountInRaw, pools } = params;
   const fail = (reason: string): LocalApyPathQuote => ({
     ok: false,
@@ -235,7 +246,7 @@ export function quoteLocalApyPath(params: {
 
   if (marketKey === 'apyusd-apxusd') {
     if (direction === 'open') {
-      const curveOut = curveStableSwapGetDy(pools.apyApxPool, 1, 0, amountInRaw);
+      const curveOut = getDy(pools.apyApxPool, 1, 0, amountInRaw);
       const depositOut = previewErc4626DepositLocal(
         amountInRaw,
         pools.vaultRate18,
@@ -259,7 +270,7 @@ export function quoteLocalApyPath(params: {
         reason: null,
       };
     }
-    const apxOut = curveStableSwapGetDy(pools.apyApxPool, 0, 1, amountInRaw);
+    const apxOut = getDy(pools.apyApxPool, 0, 1, amountInRaw);
     if (apxOut <= 0n) return fail('apyUSD/apxUSD 平仓本地数学估算产出为零');
     const execPrice1e8 = (apxOut * CR_SCALE_1E8) / amountInRaw;
     return {
@@ -278,9 +289,9 @@ export function quoteLocalApyPath(params: {
   // apyusd-usdc 市场
   if (!pools.apxUsdcPool) return fail('缺少 Curve apxUSD/USDC 池状态');
   if (direction === 'open') {
-    const apxOut = curveStableSwapGetDy(pools.apxUsdcPool, 1, 0, amountInRaw);
+    const apxOut = getDy(pools.apxUsdcPool, 1, 0, amountInRaw);
     if (apxOut <= 0n) return fail('Curve apxUSD/USDC 开仓第一跳产出为零');
-    const curveOut = curveStableSwapGetDy(pools.apyApxPool, 1, 0, apxOut);
+    const curveOut = getDy(pools.apyApxPool, 1, 0, apxOut);
     const depositOut = previewErc4626DepositLocal(
       apxOut,
       pools.vaultRate18,
@@ -306,9 +317,9 @@ export function quoteLocalApyPath(params: {
   }
 
   // apyusd-usdc 平仓：apyUSD -> apxUSD -> USDC
-  const apxOut = curveStableSwapGetDy(pools.apyApxPool, 0, 1, amountInRaw);
+  const apxOut = getDy(pools.apyApxPool, 0, 1, amountInRaw);
   if (apxOut <= 0n) return fail('Curve apyUSD/apxUSD 平仓第一跳产出为零');
-  const usdcOut = curveStableSwapGetDy(pools.apxUsdcPool, 0, 1, apxOut);
+  const usdcOut = getDy(pools.apxUsdcPool, 0, 1, apxOut);
   if (usdcOut <= 0n) return fail('Curve apxUSD/USDC 平仓第二跳产出为零');
   const execPrice1e8 = (usdcOut * (10n ** 20n)) / amountInRaw;
   return {
@@ -406,10 +417,11 @@ export function computeApyFullNavMetrics(params: {
   // navRatio1e8 = execPrice1e8 * 1e8 / navPrice1e8
   const navRatio1e8 = (execPrice1e8 * CR_SCALE_1E8) / navPrice1e8;
   const navRatio = Number(navRatio1e8) / 1e8;
-  const crRatioPct = navRatio * 100;
+  const crRatioPct = Number(navRatio1e8) / 1e6;
   const discountBpsBig = ((navPrice1e8 - execPrice1e8) * 10_000n) / navPrice1e8;
   const discountBps = Number(discountBpsBig);
-  const discountPct = (1 - navRatio) * 100;
+  // 在整数域做减法，避免恰好 10% 的折价被 1 - 0.9 算成略小于 10%。
+  const discountPct = Number(CR_SCALE_1E8 - navRatio1e8) / 1e6;
 
   return {
     ok: true,
@@ -911,7 +923,7 @@ export function planDeLeverageToTargetLtv(input: DeLeverageToTargetLtvInput): De
   }
 
   const colValLoan = (collateralRaw * morphoOraclePrice) / MORPHO_ORACLE_PRICE_SCALE;
-  const currentOracleLtvBps = ltvBpsOf(debtRaw, collateralRaw, morphoOraclePrice);
+  const currentOracleLtvBps = morphoLtvBps(debtRaw, collateralRaw, morphoOraclePrice);
   const capped1e8 = toPositive1e8(cappedCr);
   const proj1e8 = toPositive1e8(projectionAnchorCr);
   const conservative1e8 = capped1e8 > 0n && proj1e8 > 0n && proj1e8 < capped1e8 ? proj1e8 : capped1e8;
@@ -1225,14 +1237,16 @@ export function estimatePostTradeBorrowApyPct(
   borrowDeltaRaw: bigint,
 ): number {
   if (!Number.isFinite(currentBorrowApyPct) || currentBorrowApyPct <= 0) return 0;
-  if (totalSupplyRaw <= 0n) return currentBorrowApyPct * MORPHO_IRM_CURVE_STEEPNESS;
+  // IRM 曲线缩放每秒利率。先还原连续年利率，应用倍数后再转回 APY。
+  const annualRate = Math.log1p(currentBorrowApyPct / 100);
+  if (totalSupplyRaw <= 0n) return Math.expm1(annualRate * MORPHO_IRM_CURVE_STEEPNESS) * 100;
   const u0 = Math.max(0, Math.min(1, Number((totalBorrowRaw * 1_000_000n) / totalSupplyRaw) / 1_000_000));
   const postBorrow = totalBorrowRaw + borrowDeltaRaw;
   const uPost = Math.max(0, Math.min(1, Number((postBorrow * 1_000_000n) / totalSupplyRaw) / 1_000_000));
   const c0 = morphoIrmCurveMultiplier(u0);
   const cPost = morphoIrmCurveMultiplier(uPost);
-  if (c0 <= 0) return currentBorrowApyPct;
-  return currentBorrowApyPct * (cPost / c0);
+  if (c0 <= 0 || c0 === cPost) return currentBorrowApyPct;
+  return Math.expm1(annualRate * (cPost / c0)) * 100;
 }
 
 // ============================================================================
@@ -1269,20 +1283,6 @@ export interface PostQuoteVerificationResult {
   reason: string | null;
 }
 
-function maxBorrowFromCol(col18: bigint, oraclePrice: bigint, ltvBps: number): bigint {
-  if (col18 <= 0n || oraclePrice <= 0n || ltvBps <= 0) return 0n;
-  return (col18 * oraclePrice * BigInt(ltvBps)) / (MORPHO_ORACLE_PRICE_SCALE * 10_000n);
-}
-
-function ltvBpsOf(debtRaw: bigint, col18: bigint, oraclePrice: bigint): number {
-  if (debtRaw <= 0n) return 0;
-  const den = col18 * oraclePrice;
-  if (den <= 0n) return 10_000;
-  // 向上取整（与链上严格不等式一致，不低估 LTV）
-  const num = debtRaw * MORPHO_ORACLE_PRICE_SCALE * 10_000n;
-  return Number((num + den - 1n) / den);
-}
-
 /**
  * 拿到真实路由报价后，按真实 expectedOutRaw 与 minOutRaw 二次校核：
  * 1) 真实成交折价率须落在 [minDiscountPct, maxDiscountPct] 区间内（防滑点吞没盈利与防接飞刀）；
@@ -1301,10 +1301,10 @@ export function verifyQuotePostLtvAndDiscount(input: PostQuoteVerificationInput)
     vaultRate18: input.vaultRate18,
   });
 
-  const maxFlashAtExpectedLoanRaw = maxBorrowFromCol(input.expectedColOut18, input.morphoOraclePrice, ltvCapBps);
-  const maxFlashAtMinOutLoanRaw = maxBorrowFromCol(input.minColOut18, input.morphoOraclePrice, ltvCapBps);
-  const effectiveLtvBpsAtExpected = ltvBpsOf(input.flashAmountLoanRaw, input.expectedColOut18, input.morphoOraclePrice);
-  const effectiveLtvBpsAtMinOut = ltvBpsOf(input.flashAmountLoanRaw, input.minColOut18, input.morphoOraclePrice);
+  const maxFlashAtExpectedLoanRaw = maxBorrowForCollateral(input.expectedColOut18, input.morphoOraclePrice, ltvCapBps);
+  const maxFlashAtMinOutLoanRaw = maxBorrowForCollateral(input.minColOut18, input.morphoOraclePrice, ltvCapBps);
+  const effectiveLtvBpsAtExpected = morphoLtvBps(input.flashAmountLoanRaw, input.expectedColOut18, input.morphoOraclePrice);
+  const effectiveLtvBpsAtMinOut = morphoLtvBps(input.flashAmountLoanRaw, input.minColOut18, input.morphoOraclePrice);
 
   const ltvOkAtExpected = input.flashAmountLoanRaw <= maxFlashAtExpectedLoanRaw;
   const ltvOkAtMinOut = input.flashAmountLoanRaw <= maxFlashAtMinOutLoanRaw;
@@ -1726,14 +1726,22 @@ export function solveOptimalFlashLoopSize(input: OptimalFlashLoopSizeInput): Opt
     return empty('受利用率/总债/杠杆硬顶约束，当前可用闪电贷额度为零', targetOracleLtvCapBps);
   }
 
-  // 0ms 探针预筛（1000 loanToken 单位，或更小值）
+  // 仅在本次求解内复用，同一个池对象在下一轮可能已更新余额或汇率。
+  const prepared = new Map<CurveNgPoolState, ReturnType<typeof prepareCurvePool>>();
+  const getDy: typeof curveStableSwapGetDy = (pool, i, j, dx) => {
+    let state = prepared.get(pool);
+    if (state === undefined) {
+      state = prepareCurvePool(pool);
+      prepared.set(pool, state);
+    }
+    return quotePreparedCurve(state, i, j, dx);
+  };
+  const quoteOpen = (amountInRaw: bigint) =>
+    quoteApyPath({ marketKey, direction: 'open', amountInRaw, pools: input.pools }, getDy);
+
+  // 探针预筛（1000 loanToken 单位，或更小值）
   const probeSize = loanUnit * 1_000n < input.maxEquityLoanRaw ? loanUnit * 1_000n : input.maxEquityLoanRaw;
-  const probeQuote = quoteLocalApyPath({
-    marketKey,
-    direction: 'open',
-    amountInRaw: probeSize,
-    pools: input.pools,
-  });
+  const probeQuote = quoteOpen(probeSize);
   if (!probeQuote.ok || probeQuote.expectedOutRaw <= 0n) {
     return empty(probeQuote.reason ?? '本地 0ms 数学预筛产出为零', targetOracleLtvCapBps);
   }
@@ -1779,12 +1787,7 @@ export function solveOptimalFlashLoopSize(input: OptimalFlashLoopSizeInput): Opt
 
   const evaluateTotal = (totalLoanRaw: bigint): CandidateEval | null => {
     if (totalLoanRaw <= 0n) return null;
-    const localQuote = quoteLocalApyPath({
-      marketKey,
-      direction: 'open',
-      amountInRaw: totalLoanRaw,
-      pools: input.pools,
-    });
+    const localQuote = quoteOpen(totalLoanRaw);
     if (!localQuote.ok || localQuote.expectedOutRaw <= 0n || !localQuote.subpath) return null;
 
     const nav = computeApyFullNavMetrics({
@@ -1799,7 +1802,7 @@ export function solveOptimalFlashLoopSize(input: OptimalFlashLoopSizeInput): Opt
 
     // 校验最坏滑点 minOut 下的链上边际 LTV 硬上限
     const minColOut18 = (localQuote.expectedOutRaw * slipFactorBps) / 10_000n;
-    const maxFlashAtMinOut = maxBorrowFromCol(minColOut18, input.morphoOraclePrice, targetOracleLtvCapBps);
+    const maxFlashAtMinOut = maxBorrowForCollateral(minColOut18, input.morphoOraclePrice, targetOracleLtvCapBps);
     const maxFlashAllowed = maxFlashAtMinOut < flashHardCap ? maxFlashAtMinOut : flashHardCap;
     if (maxFlashAllowed <= 0n) return null;
 
@@ -1851,7 +1854,7 @@ export function solveOptimalFlashLoopSize(input: OptimalFlashLoopSizeInput): Opt
       totalLoanRaw,
       estimatedColOut18: localQuote.expectedOutRaw,
       subpath: localQuote.subpath,
-      effectiveOracleLtvBps: ltvBpsOf(flashAmountLoanRaw, localQuote.expectedOutRaw, input.morphoOraclePrice),
+      effectiveOracleLtvBps: morphoLtvBps(flashAmountLoanRaw, localQuote.expectedOutRaw, input.morphoOraclePrice),
       postUtilizationBps,
       postBorrowApyPct,
       realDiscountPct: nav.discountPct,

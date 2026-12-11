@@ -2735,6 +2735,33 @@ test('STRC 双所并行采集与单所退化：Binance + Hyperliquid xyz:STRC �
   assert.ok(Math.abs((res3.comparison.fundingAnnualized ?? 0) - (-0.219)) < 1e-4);
 });
 
+test('STRC 补采以同一来源的费率、周期和时间判定有效期，监控盘口独立保留', async () => {
+  const t = 1_800_000_000_000;
+  const client = createApyxStrcClient({
+    now: () => t,
+    perpetualQuotes: () => ['binance', 'hyperliquid'].map(exchange => ({
+      exchange, symbol: exchange === 'binance' ? 'STRCUSDT' : 'xyz:STRC', base: 'STRC',
+      bid: 90, ask: 92, mark: 91, last: 91, receivedAt: t - 1000, fundingAt: t - 299_000,
+      fundingRate: null, fundingIntervalHours: 8,
+    })),
+    fetchImpl: async url => {
+      if (url.includes('premiumIndex')) return jsonResponse({
+        symbol: 'STRCUSDT', markPrice: '90.8', lastFundingRate: '-0.0001', time: t - 10_000,
+      });
+      if (url.includes('fundingInfo')) return jsonResponse([{ symbol: 'STRCUSDT', fundingIntervalHours: 4 }]);
+      return jsonResponse([{ universe: [{ name: 'xyz:STRC' }] }, [{ markPx: '90.9', funding: '0.00002' }]]);
+    },
+  });
+  const { comparison: { venues } } = await client.fetchComparison(91);
+  assert.deepEqual(venues.map(v => [v.venue, v.markPrice, v.bid, v.updatedAt, v.fundingAnnualized, v.fundingIntervalHours, v.fundingUpdatedAt]), [
+    ['binance', 91, 90, t - 1000, -0.219, 4, t - 10_000],
+    ['hyperliquid', 91, 90, t - 1000, 0.1752, 1, t],
+  ]);
+  assert.deepEqual(evaluateStrcFundingGate({ venues, nowMs: t + 2000 }).usedVenues, ['binance', 'hyperliquid']);
+  assert.deepEqual(evaluateStrcFundingGate({ venues, nowMs: t + 290_001 }).usedVenues, ['hyperliquid']);
+  assert.equal(evaluateStrcFundingGate({ venues, nowMs: t + 300_001 }).ok, false);
+});
+
 test('P2 #3 evaluateStrcFundingGate venues 分支在提供 nowMs 且缺时间戳时必须 fail-closed', () => {
   const nowMs = 1_800_000_000_000;
   // 1) venues 条目同时缺 fundingUpdatedAt 与 updatedAt（且 fundingAtMs 为空），有 nowMs 时必须按缺失时间戳拒收

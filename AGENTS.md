@@ -50,6 +50,7 @@
 | 链上折价套利（链上买入对 Gate 现货或永续） | [docs/chain-arb.md](docs/chain-arb.md) |
 | EQN 快讯、行情监控「异动行情」页签 | [docs/news.md](docs/news.md) |
 | Var 标的筛选（OI 与点差双低扫描、WS 实时状态与标记价） | [docs/var-screener.md](docs/var-screener.md) |
+| 币种阶段与见顶见底研判（初筛雷达、四维持续追踪、6 阶段可解释状态机、三联同步叠图与飞书异动告警） | [docs/token-regime.md](docs/token-regime.md) |
 | 资产账本 | [docs/asset.md](docs/asset.md) |
 | 页面在线更新（系统更新）、`trading-platform-update.*` 单元、`update-helper.ts` | [docs/update.md](docs/update.md) |
 | 只读 MCP 接入、只读接口令牌 | [docs/mcp.md](docs/mcp.md) |

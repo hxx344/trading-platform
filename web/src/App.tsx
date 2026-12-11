@@ -1,4 +1,4 @@
-import { Activity, ArrowLeftRight, BellRing, CalendarClock, Coins, Cpu, ChevronRight, Crosshair, FileText, Landmark, Layers, Link2, Menu, Newspaper, PanelLeftClose, PanelLeftOpen, Percent, RefreshCw, Scale, ScrollText, Server, Settings2, Sigma, SlidersHorizontal, Wallet, Waves, Zap, type LucideIcon } from 'lucide-react';
+import { Activity, ArrowLeftRight, BellRing, CalendarClock, Coins, Compass, Cpu, ChevronRight, Crosshair, FileText, Landmark, Layers, Link2, Menu, Newspaper, PanelLeftClose, PanelLeftOpen, Percent, RefreshCw, Scale, ScrollText, Server, Settings2, Sigma, SlidersHorizontal, Wallet, Waves, Zap, type LucideIcon } from 'lucide-react';
 import { lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { shellMarkets, type MarketScope, type MonitorScopes, type ShellView } from '../../src/shell-view.ts';
 import { AppDialogHost } from './AppDialog.tsx';
@@ -13,7 +13,7 @@ import { Callout, StatePanel } from './StateViews.tsx';
 import { clock } from './labels.ts';
 import {
   invalidateApyxDisplay, invalidateFundingBookDisplay, invalidateMonitorDisplay, invalidateNewsDisplay,
-  invalidateOptionsIvDisplay, invalidateVarScreenerDisplay, revalidateMonitorState, useLiveResource,
+  invalidateOptionsIvDisplay, invalidateTokenRegimeDisplay, invalidateVarScreenerDisplay, revalidateMonitorState, useLiveResource,
 } from './use-live-resource.ts';
 import { readAccessDenied, type ResourceSnapshot } from './live-resource.ts';
 import { ApiError } from './api.ts';
@@ -34,6 +34,7 @@ const AssetPositions = lazy(() => import('./AssetPositions.tsx').then(m => ({ de
 const MonitorPage = lazy(() => import('./MonitorPage.tsx').then(m => ({ default: m.MonitorPage })));
 const NewsPage = lazy(() => import('./NewsPage.tsx').then(m => ({ default: memo(m.NewsPage) })));
 const VarScreenerPage = lazy(() => import('./VarScreenerPage.tsx').then(m => ({ default: memo(m.VarScreenerPage) })));
+const TokenRegimePage = lazy(() => import('./TokenRegimePage.tsx').then(m => ({ default: memo(m.TokenRegimePage) })));
 const OilPage = lazy(() => import('./OilPage.tsx').then(m => ({ default: m.OilPage })));
 const HynixPage = lazy(() => import('./HynixPage.tsx').then(m => ({ default: m.HynixPage })));
 const GoldOilPage = lazy(() => import('./GoldOilPage.tsx').then(m => ({ default: m.GoldOilPage })));
@@ -69,10 +70,11 @@ const RETAINED_MODULES = [
   { key: 'optionsIv', disabledMessage: '本服务没有启用期权 IV 监控', invalidate: invalidateOptionsIvDisplay },
   { key: 'news', disabledMessage: '本服务没有开启 EQN 快讯', invalidate: invalidateNewsDisplay },
   { key: 'fundingbook', disabledMessage: '本服务没有资金费组合模块', invalidate: invalidateFundingBookDisplay },
+  { key: 'tokenRegime', disabledMessage: '本服务未启用币种阶段研判模块', invalidate: invalidateTokenRegimeDisplay },
 ] as const;
 
 const ALWAYS: readonly NavEntry[] = ['daily-report', 'chain-arb', 'status', 'logs', 'feishu-alerts', 'settings'];
-const ICONS: Record<NavEntry, LucideIcon> = { 'native-spread': ArrowLeftRight, asset: Wallet, positions: Layers, 'daily-report': FileText, monitor: Activity, news: Newspaper, 'var-screener': SlidersHorizontal, oil: ArrowLeftRight, hynix: Cpu, goldoil: Scale, varlighter: Waves, 'cex-wick': Crosshair, 'exdiv-arb': CalendarClock, fundingbook: Percent, options: Sigma, mev: Zap, 'chain-arb': Link2, apyx: Landmark, 'cap-yt': Coins, 'feishu-alerts': BellRing, status: Server, logs: ScrollText, settings: Settings2 };
+const ICONS: Record<NavEntry, LucideIcon> = { 'native-spread': ArrowLeftRight, asset: Wallet, positions: Layers, 'daily-report': FileText, monitor: Activity, news: Newspaper, 'var-screener': SlidersHorizontal, 'token-regime': Compass, oil: ArrowLeftRight, hynix: Cpu, goldoil: Scale, varlighter: Waves, 'cex-wick': Crosshair, 'exdiv-arb': CalendarClock, fundingbook: Percent, options: Sigma, mev: Zap, 'chain-arb': Link2, apyx: Landmark, 'cap-yt': Coins, 'feishu-alerts': BellRing, status: Server, logs: ScrollText, settings: Settings2 };
 /** Below this width the side navigation is a drawer (the workbench's 760px breakpoint, shell.css). */
 const DRAWER_QUERY = '(max-width: 760px)';
 
@@ -153,6 +155,7 @@ export function App() {
     }
     if (state.modules.optionsIv) available.add('options');
     if (state.modules.varScreener) available.add('var-screener');
+    if (state.modules.tokenRegime) available.add('token-regime');
     if (state.modules.cexWick) available.add('cex-wick');
     if (state.modules.exdivArb) available.add('exdiv-arb');
     if (state.modules.apyx) available.add('apyx');
@@ -192,7 +195,7 @@ export function App() {
   const changed = useCallback(() => { void refresh(); }, [refresh]);
   const stale = isStale(shell);
   const failed = status === 'error' || status === 'offline';
-  const aster = ['daily-report', 'status', 'logs', 'feishu-alerts', 'settings', 'news', 'var-screener', 'apyx', 'cap-yt'].includes(route.page);
+  const aster = ['daily-report', 'status', 'logs', 'feishu-alerts', 'settings', 'news', 'var-screener', 'token-regime', 'apyx', 'cap-yt'].includes(route.page);
   const serviceTone = failed || state?.retired ? 'danger' : stale ? 'amber' : state ? 'mint' : '';
   const serviceLabel = status === 'offline' ? '网络离线' : status === 'error' ? '连接异常' : state?.retired ? '已失去写入权' : stale ? (status === 'paused' ? '已暂停' : '数据陈旧') : state ? '服务正常' : '连接中';
 
@@ -204,6 +207,7 @@ export function App() {
       case 'feishu-alerts': return <FeishuAlertsPage onExpired={onExpired} />;
       case 'news': return <NewsPage onExpired={onExpired} />;
       case 'var-screener': return <VarScreenerPage hasNativeSpread={Boolean(state?.modules.nativeSpread)} onExpired={onExpired} />;
+      case 'token-regime': return <TokenRegimePage tokenId={route.tokenId} onExpired={onExpired} />;
       case 'monitor': return <MonitorPage shell={shell} scopes={appliedScopes} onControlChanged={controlChanged} onExpired={onExpired} />;
       case 'options': return <OptionsPage tab={route.tab} hasDesk={state ? state.modules.options : null} hasIv={state ? Boolean(state.modules.optionsIv) : null} onExpired={onExpired} />;
       case 'asset': return <AssetPage onExpired={onExpired} />;

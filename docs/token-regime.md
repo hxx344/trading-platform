@@ -1,6 +1,6 @@
 # 币种阶段与见顶见底研判（`tokenRegime`）
 
-> 状态：**调研与方案定案**（未进入编码实现）。开发前须先核对 [frontend.md](frontend.md)《页面开发规则》、[code-review.md](code-review.md) 与 [LESSONS.md](../LESSONS.md)（L049、L089、L093、L206、L208、L213、L214）。
+> 状态：**已实现并完成本地单测与离线浏览器验收**（待独立 R2 审查与发布）。开发与验收核对 [frontend.md](frontend.md)《页面开发规则》、[code-review.md](code-review.md) 与 [LESSONS.md](../LESSONS.md)（L049、L089、L093、L206、L208、L213、L214）。
 
 ## 1. 定位、定级与四项对齐
 
@@ -296,3 +296,18 @@
 3. 本模块单测：`node --test test/token-regime.test.ts test/token-regime-alerts.test.ts web/test/token-regime-form.test.mjs`；
 4. 离线浏览器验收：`node scripts/dev-token-regime.ts` 替身服务 + `web/browser/token-regime.test.mjs` 实测 `1280×800` 与 `390×844` 双视口，核验初筛雷达一键入池、单币三联同步叠图悬停、地址手动打标签、真假解锁日历区分、告警配置保存与测试卡片发送，确认零横向溢出、零内联 `[style]`、零 CSP/控制台报错；
 5. 独立审查：编码完成后按 [code-review.md](code-review.md) R2 规范由独立只读子代理审查，关闭全部 P0/P1 并留存 `docs/reviews/` 审查记录后合入发布；真实外网接口（Binance/OKX/Bybit `451`/限流及 Blockscout/BSC RPC 实测延迟）于上线后按 [live-results.md](live-results.md) 观察补充。
+
+---
+
+## 9. 实现回填与接口口径说明
+
+- **模块边界与会话安全**：全部 `/api/token-regime/*` 路由均显式执行 `request.access === 'session'` 校验（只读令牌返回 `403 read_only`），未加入 `src/read-token.ts`；仅 `GET /api/token-regime/state` 与 `GET /api/token-regime/detail` 注册入 `src/read-view.ts` `displayGets` 参与 204/增量视图缓存。
+- **防误报与降级实装**：
+  - 同集合按币 OI 比较纯函数 `compareSameVenueOi`（`src/token-regime/types.ts`）同时服务于初筛雷达、观察池 6 阶段状态机与 OI 骤降告警，单所断源缺腿自动从交集剔除；
+  - CEX 内部归集 `internal_cex_rebalance` 由 `classifyTransferFlow` 统一归因并在页面新增/删除手动地址标签后即时重算 `onchain_transfers`，绝不计入净充所量、三联叠图锚点或大额充所告警；
+  - Blockscout v2 仅对存在默认实例或自定义 URL 的链（ETH/Base）尝试，遇 `401/403/429` 进入 20 分钟冷却并无条件降级至公共 EVM RPC Multicall3（BSC 默认直走公共 RPC），页面明确展示数据源口径徽章；
+  - `shouldOpenMonitorOutbox` 纳入可选参数 `hasTokenRegime` 以兼容已有调用并确保独立行情告警出站队列 `notify-monitor.sqlite` 在仅有本模块时也可开启。
+- **离线预览与本地验收**：
+  - 离线替身：`pnpm build:web; node scripts/dev-token-regime.ts [--port 4743]`（预置 `ONDO` 高位派发预警与 `CAP` 轧空温床多阶段样本、做市商充所与 CEX 内部归集流水、真外部抛压 vs 假内部解锁日历）；
+  - 单测与回归：`test/token-regime.test.ts`、`test/token-regime-alerts.test.ts`、`web/test/token-regime-form.test.mjs` 与全仓架构/导航/read-view/read-token/any-signal 回归测试全绿；
+  - 浏览器验收：`web/browser/token-regime.test.mjs` 在 `1280×800` 与 `390×844` 双视口与生产严格 CSP 下实测通过，三联同步 `SvgPlot` 悬停联动、初筛雷达一键入池（人工核验合约）、地址手动打标签、飞书告警保存与测试卡片发送全绿，零横向溢出、零内联 `[style]`、零 CSP/控制台错误。

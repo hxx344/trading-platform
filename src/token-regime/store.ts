@@ -1,0 +1,1601 @@
+// 币种阶段与见顶见底研判（tokenRegime）独立 SQLite 持久层（token-regime.sqlite，docs/token-regime.md 第 6 节）。
+// - 独立 WAL SQLite，绝不触碰 executor-live.sqlite 或 asset.sqlite；
+// - 打开失败自动降级内存只读态并禁用写操作（写接口抛 ContractError 503），不阻断主服务启动；
+// - L214 续录保护：按 (token_id, exchange, interval) 追踪最大已确认 bucket_ts，防止旧样本倒灌覆写闭合桶。
+import { randomUUID } from 'node:crypto';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { ContractError } from '../contracts.ts';
+import {
+  DEFAULT_TOKEN_REGIME_ALERT_CONFIG,
+  parseTokenRegimeAlertConfig,
+  type TokenRegimeAlertConfig,
+  type TokenRegimeAlertConfigRecord,
+  type TokenRegimeAlertHistoryRow,
+  type TokenRegimeAlertPersistence,
+  type TokenRegimeAlertRuleState,
+} from './alerts.ts';
+import {
+  BUILTIN_CEX_SEEDS,
+  isSupportedChainId,
+  isValidAddressTagType,
+  isValidEvmAddress,
+  isValidUnlockCategory,
+  normalizeEvmAddress,
+  normalizeSymbol,
+  sanitizeTokenRegimeError,
+  TOKEN_REGIME_DB_FILE,
+  TOKEN_REGIME_MAX_WATCHED,
+  unlockPressureClass,
+  type AddressTagType,
+  type TokenRegimeChainId,
+  type UnlockCategory,
+} from './contracts.ts';
+import {
+  TOKEN_REGIME_PHASES,
+  type AddressTagRecord,
+  type DexPoolEntry,
+  type DexSampleRecord,
+  type HolderEntry,
+  type HolderSnapshotRecord,
+  type HolderSourceMode,
+  type OnchainTransferRecord,
+  type PerpBarSample,
+  type PerpHistoryInterval,
+  type RegimeEvidence,
+  type RegimeHistoryRecord,
+  type TokenChainBinding,
+  type TokenRegimePhase,
+  type TransferFlowType,
+  type UnlockEventRecord,
+  type ValuationSampleRecord,
+  type WatchedTokenRecord,
+} from './types.ts';
+
+const RETENTION_PERP_5M_MS = 14 * 86_400_000;
+const RETENTION_PERP_15M_MS = 30 * 86_400_000;
+const RETENTION_PERP_1H_4H_MS = 180 * 86_400_000;
+const RETENTION_TRANSFERS_MS = 30 * 86_400_000;
+const RETENTION_DEX_MS = 30 * 86_400_000;
+const RETENTION_VALUATION_MS = 90 * 86_400_000;
+const MAX_TRANSFERS_PER_TOKEN = 1_000;
+
+export interface OnchainScanCursor {
+  chainId: TokenRegimeChainId;
+  tokenAddress: string;
+  lastBlock: number | null;
+  lastBlockHash: string | null;
+  lastScanAt: number | null;
+  lastError: string | null;
+}
+
+export interface SaveWatchedTokenInput {
+  id?: string;
+  symbol: string;
+  displayName?: string;
+  llamaSlug?: string | null;
+  totalSupply?: number | null;
+  notes?: string;
+  enabled?: boolean;
+  chains: TokenChainBinding[];
+}
+
+export interface SaveAddressTagInput {
+  chainId: TokenRegimeChainId;
+  address: string;
+  tokenId: string | null;
+  tagType: AddressTagType;
+  label: string;
+  exchangeName: string | null;
+}
+
+export interface SaveUnlockEventInput {
+  id?: string;
+  tokenId: string;
+  unlockAt: number;
+  amountTokens: number;
+  pctCirculating: number | null;
+  category: UnlockCategory;
+  recipientAddress: string | null;
+  note: string;
+}
+
+export interface TokenRegimeStore extends TokenRegimeAlertPersistence {
+  status(): { degraded: boolean; error: string | null };
+  listWatchedTokens(): WatchedTokenRecord[];
+  getWatchedToken(id: string): WatchedTokenRecord | null;
+  saveWatchedToken(input: SaveWatchedTokenInput, now: number): WatchedTokenRecord;
+  deleteWatchedToken(id: string): boolean;
+
+  listAddressTags(tokenId?: string | null): AddressTagRecord[];
+  saveAddressTag(input: SaveAddressTagInput, now: number): AddressTagRecord;
+  deleteAddressTag(chainId: TokenRegimeChainId, address: string, tokenId: string | null): boolean;
+
+  listUnlockEvents(tokenId?: string): UnlockEventRecord[];
+  saveUnlockEvent(input: SaveUnlockEventInput, now: number): UnlockEventRecord;
+  deleteUnlockEvent(id: string): boolean;
+
+  /** L214：返回每个 (tokenId, exchange, interval) 库中已落盘的最大 bucket_ts。 */
+  getMaxPerpBucketTs(tokenId: string, exchange: string, interval: PerpHistoryInterval): number | null;
+  /** L214：只接受 >= 已记录最新桶的样本，闭合历史桶不覆写，不接受倒退覆盖。 */
+  upsertPerpBars(samples: readonly PerpBarSample[], options?: { allowHistoricalBackfill?: boolean }): number;
+  queryPerpBars(tokenId: string, interval: PerpHistoryInterval, fromMs: number, toMs: number): PerpBarSample[];
+
+  getOnchainCursor(chainId: TokenRegimeChainId, tokenAddress: string): OnchainScanCursor | null;
+  listOnchainCursorsForToken(tokenId: string): OnchainScanCursor[];
+  upsertOnchainCursor(cursor: OnchainScanCursor): void;
+
+  insertOnchainTransfers(rows: readonly OnchainTransferRecord[]): number;
+  deleteOnchainTransfersFromBlock(chainId: TokenRegimeChainId, tokenAddress: string, minBlock: number): number;
+  queryOnchainTransfers(tokenId: string, sinceMs: number, limit?: number): OnchainTransferRecord[];
+  reclassifyTransfersForToken(tokenId: string, classify: (row: OnchainTransferRecord) => OnchainTransferRecord): void;
+
+  upsertHolderSnapshot(snapshot: HolderSnapshotRecord): void;
+  getLatestHolderSnapshots(tokenId: string): HolderSnapshotRecord[];
+
+  upsertDexSample(sample: DexSampleRecord): void;
+  getLatestDexSample(tokenId: string): DexSampleRecord | null;
+  queryDexSamples(tokenId: string, sinceMs: number): DexSampleRecord[];
+
+  upsertValuationSample(sample: ValuationSampleRecord): void;
+  getLatestValuationSample(tokenId: string): ValuationSampleRecord | null;
+
+  appendRegimeHistory(entry: Omit<RegimeHistoryRecord, 'id'>): RegimeHistoryRecord | null;
+  listRegimeHistory(tokenId: string, limit?: number): RegimeHistoryRecord[];
+
+  pruneAndCheckpoint(now: number): void;
+  close(): void;
+}
+
+function safeJsonParse<T>(raw: string | null | undefined, fallback: T): T {
+  if (!raw) return fallback;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+export function createTokenRegimeStore(options: { dir?: string; log?: (line: string) => void } = {}): TokenRegimeStore {
+  const { dir, log } = options;
+  let db: DatabaseSync | null = null;
+  let degraded = false;
+  let lastError: string | null = null;
+  let closed = false;
+  // L214：内存缓存各 (tokenId, exchange, interval) 已落盘的最大桶时间，重启时从 SQLite 恢复。
+  const maxBucketByKey = new Map<string, number>();
+
+  const dbPath = dir ? join(dir, TOKEN_REGIME_DB_FILE) : ':memory:';
+
+  try {
+    db = new DatabaseSync(dbPath);
+    db.exec(`
+      PRAGMA busy_timeout = 2000;
+      PRAGMA journal_mode = WAL;
+      PRAGMA synchronous = NORMAL;
+      PRAGMA foreign_keys = ON;
+
+      CREATE TABLE IF NOT EXISTS watched_tokens (
+        id TEXT PRIMARY KEY,
+        symbol TEXT NOT NULL,
+        display_name TEXT NOT NULL,
+        llama_slug TEXT,
+        total_supply REAL,
+        notes TEXT NOT NULL,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS token_chains (
+        token_id TEXT NOT NULL,
+        chain_id INTEGER NOT NULL,
+        token_address TEXT NOT NULL,
+        decimals INTEGER NOT NULL DEFAULT 18,
+        blockscout_base_url TEXT,
+        PRIMARY KEY (token_id, chain_id, token_address),
+        FOREIGN KEY (token_id) REFERENCES watched_tokens(id) ON DELETE CASCADE
+      );
+
+      CREATE TABLE IF NOT EXISTS address_tags (
+        chain_id INTEGER NOT NULL,
+        address TEXT NOT NULL,
+        token_id TEXT NOT NULL DEFAULT '',
+        tag_type TEXT NOT NULL,
+        label TEXT NOT NULL,
+        exchange_name TEXT,
+        source TEXT NOT NULL DEFAULT 'manual',
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (chain_id, address, token_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS token_unlock_events (
+        id TEXT PRIMARY KEY,
+        token_id TEXT NOT NULL,
+        unlock_at INTEGER NOT NULL,
+        amount_tokens REAL NOT NULL,
+        pct_circulating REAL,
+        category TEXT NOT NULL,
+        pressure_class TEXT NOT NULL,
+        recipient_address TEXT,
+        note TEXT NOT NULL,
+        updated_at INTEGER NOT NULL,
+        FOREIGN KEY (token_id) REFERENCES watched_tokens(id) ON DELETE CASCADE
+      );
+
+      CREATE TABLE IF NOT EXISTS perp_bar_samples (
+        token_id TEXT NOT NULL,
+        exchange TEXT NOT NULL,
+        interval TEXT NOT NULL,
+        bucket_ts INTEGER NOT NULL,
+        close_price REAL,
+        oi_coin REAL,
+        oi_usd REAL,
+        funding_rate_8h REAL,
+        volume_usd REAL,
+        PRIMARY KEY (token_id, exchange, interval, bucket_ts)
+      );
+      CREATE INDEX IF NOT EXISTS idx_perp_bar_query ON perp_bar_samples (token_id, interval, bucket_ts);
+
+      CREATE TABLE IF NOT EXISTS onchain_scan_cursors (
+        chain_id INTEGER NOT NULL,
+        token_address TEXT NOT NULL,
+        last_block INTEGER,
+        last_block_hash TEXT,
+        last_scan_at INTEGER,
+        last_error TEXT,
+        PRIMARY KEY (chain_id, token_address)
+      );
+
+      CREATE TABLE IF NOT EXISTS onchain_transfers (
+        chain_id INTEGER NOT NULL,
+        token_id TEXT NOT NULL,
+        token_address TEXT NOT NULL,
+        tx_hash TEXT NOT NULL,
+        log_index INTEGER NOT NULL,
+        block_number INTEGER NOT NULL,
+        timestamp INTEGER NOT NULL,
+        from_address TEXT NOT NULL,
+        to_address TEXT NOT NULL,
+        amount_tokens REAL NOT NULL,
+        usd_value REAL,
+        flow_type TEXT NOT NULL,
+        from_tag_type TEXT,
+        from_label TEXT,
+        to_tag_type TEXT,
+        to_label TEXT,
+        exchange_name TEXT,
+        PRIMARY KEY (chain_id, tx_hash, log_index)
+      );
+      CREATE INDEX IF NOT EXISTS idx_onchain_transfers_token_ts ON onchain_transfers (token_id, timestamp DESC);
+
+      CREATE TABLE IF NOT EXISTS onchain_holder_snapshots (
+        token_id TEXT NOT NULL,
+        chain_id INTEGER NOT NULL,
+        captured_at INTEGER NOT NULL,
+        source_mode TEXT NOT NULL,
+        top10_pct REAL,
+        top20_pct REAL,
+        total_supply REAL,
+        holders_json TEXT NOT NULL,
+        PRIMARY KEY (token_id, chain_id, captured_at)
+      );
+
+      CREATE TABLE IF NOT EXISTS dex_samples (
+        token_id TEXT NOT NULL,
+        bucket_at INTEGER NOT NULL,
+        liquidity_usd REAL NOT NULL,
+        volume_m5 REAL NOT NULL,
+        volume_h1 REAL NOT NULL,
+        volume_h6 REAL NOT NULL,
+        volume_h24 REAL NOT NULL,
+        buys_m5 INTEGER NOT NULL,
+        sells_m5 INTEGER NOT NULL,
+        buys_h1 INTEGER NOT NULL,
+        sells_h1 INTEGER NOT NULL,
+        buys_h24 INTEGER NOT NULL,
+        sells_h24 INTEGER NOT NULL,
+        sell_share_h1 REAL,
+        buy_sell_ratio_h1 REAL,
+        turnover_to_liq_h1 REAL,
+        pools_json TEXT NOT NULL,
+        PRIMARY KEY (token_id, bucket_at)
+      );
+
+      CREATE TABLE IF NOT EXISTS valuation_samples (
+        token_id TEXT NOT NULL,
+        bucket_at INTEGER NOT NULL,
+        tvl_usd REAL,
+        fdv_usd REAL,
+        mcap_usd REAL,
+        tvl_fdv_ratio REAL,
+        source TEXT NOT NULL,
+        PRIMARY KEY (token_id, bucket_at)
+      );
+
+      CREATE TABLE IF NOT EXISTS regime_history (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        token_id TEXT NOT NULL,
+        from_regime TEXT NOT NULL,
+        to_regime TEXT NOT NULL,
+        switched_at INTEGER NOT NULL,
+        evidences_json TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_regime_history_token ON regime_history (token_id, switched_at DESC);
+
+      CREATE TABLE IF NOT EXISTS alert_config (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        revision INTEGER NOT NULL,
+        json TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS alert_state (
+        rule_key TEXT PRIMARY KEY,
+        last_triggered_at INTEGER,
+        meta TEXT,
+        updated_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS alert_history (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        at INTEGER NOT NULL,
+        token_id TEXT NOT NULL,
+        symbol TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        severity TEXT NOT NULL,
+        message TEXT NOT NULL,
+        delivered TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_alert_history_at ON alert_history (at DESC);
+    `);
+
+    // 恢复 L214 最大已录桶时间水位
+    const maxRows = db.prepare(
+      'SELECT token_id, exchange, interval, MAX(bucket_ts) AS max_ts FROM perp_bar_samples GROUP BY token_id, exchange, interval',
+    ).all() as Array<{ token_id: string; exchange: string; interval: string; max_ts: number | null }>;
+    for (const row of maxRows) {
+      if (typeof row.max_ts === 'number' && Number.isFinite(row.max_ts)) {
+        maxBucketByKey.set(`${row.token_id}|${row.exchange}|${row.interval}`, row.max_ts);
+      }
+    }
+  } catch (error) {
+    degraded = true;
+    lastError = sanitizeTokenRegimeError(error, 'token-regime.sqlite 打开失败');
+    log?.(`token-regime: 独立存储打开失败，已降级为内存只读态：${lastError}`);
+    try { db?.close(); } catch { /* ignore */ }
+    db = null;
+  }
+
+  const requireDb = (): DatabaseSync => {
+    if (closed || !db || degraded) {
+      throw new ContractError(503, 'storage_unavailable', lastError ?? '币种阶段研判本地存储当前不可用');
+    }
+    return db;
+  };
+
+  function loadChains(handle: DatabaseSync, tokenId: string): TokenChainBinding[] {
+    const rows = handle.prepare(
+      'SELECT chain_id, token_address, decimals, blockscout_base_url FROM token_chains WHERE token_id = ? ORDER BY chain_id ASC, token_address ASC',
+    ).all(tokenId) as Array<{ chain_id: number; token_address: string; decimals: number; blockscout_base_url: string | null }>;
+    const out: TokenChainBinding[] = [];
+    for (const r of rows) {
+      if (!isSupportedChainId(r.chain_id) || !isValidEvmAddress(r.token_address)) continue;
+      out.push({
+        chainId: r.chain_id,
+        tokenAddress: normalizeEvmAddress(r.token_address),
+        decimals: Number.isInteger(r.decimals) && r.decimals >= 0 && r.decimals <= 36 ? r.decimals : 18,
+        blockscoutBaseUrl: typeof r.blockscout_base_url === 'string' && r.blockscout_base_url ? r.blockscout_base_url : null,
+      });
+    }
+    return out;
+  }
+
+  function mapWatchedRow(handle: DatabaseSync, r: {
+    id: string;
+    symbol: string;
+    display_name: string;
+    llama_slug: string | null;
+    total_supply: number | null;
+    notes: string;
+    enabled: number;
+    created_at: number;
+    updated_at: number;
+  }): WatchedTokenRecord {
+    return {
+      id: r.id,
+      symbol: r.symbol,
+      displayName: r.display_name,
+      llamaSlug: r.llama_slug ?? null,
+      totalSupply: typeof r.total_supply === 'number' && Number.isFinite(r.total_supply) && r.total_supply > 0 ? r.total_supply : null,
+      notes: r.notes ?? '',
+      enabled: Boolean(r.enabled),
+      createdAt: r.created_at,
+      updatedAt: r.updated_at,
+      chains: loadChains(handle, r.id),
+    };
+  }
+
+  function builtinTags(): AddressTagRecord[] {
+    return BUILTIN_CEX_SEEDS.map(seed => ({
+      chainId: seed.chainId,
+      address: normalizeEvmAddress(seed.address),
+      tokenId: null,
+      tagType: seed.tagType,
+      label: seed.label,
+      exchangeName: seed.exchangeName,
+      source: 'builtin',
+      updatedAt: 0,
+    }));
+  }
+
+  return {
+    status() {
+      return { degraded: degraded || closed || !db, error: lastError };
+    },
+    isAvailable() {
+      return Boolean(db && !degraded && !closed);
+    },
+    storageError() {
+      return degraded || closed || !db ? (lastError ?? '币种阶段研判本地存储当前不可用') : null;
+    },
+
+    listWatchedTokens() {
+      if (!db || degraded || closed) return [];
+      try {
+        const rows = db.prepare(
+          'SELECT id, symbol, display_name, llama_slug, total_supply, notes, enabled, created_at, updated_at FROM watched_tokens ORDER BY created_at ASC, symbol ASC',
+        ).all() as Array<{
+          id: string;
+          symbol: string;
+          display_name: string;
+          llama_slug: string | null;
+          total_supply: number | null;
+          notes: string;
+          enabled: number;
+          created_at: number;
+          updated_at: number;
+        }>;
+        return rows.map(r => mapWatchedRow(db!, r));
+      } catch (error) {
+        lastError = sanitizeTokenRegimeError(error, '读取观察池失败');
+        return [];
+      }
+    },
+
+    getWatchedToken(id: string) {
+      if (!db || degraded || closed) return null;
+      try {
+        const row = db.prepare(
+          'SELECT id, symbol, display_name, llama_slug, total_supply, notes, enabled, created_at, updated_at FROM watched_tokens WHERE id = ?',
+        ).get(id) as {
+          id: string;
+          symbol: string;
+          display_name: string;
+          llama_slug: string | null;
+          total_supply: number | null;
+          notes: string;
+          enabled: number;
+          created_at: number;
+          updated_at: number;
+        } | undefined;
+        return row ? mapWatchedRow(db, row) : null;
+      } catch (error) {
+        lastError = sanitizeTokenRegimeError(error, '读取观察币失败');
+        return null;
+      }
+    },
+
+    saveWatchedToken(input, now) {
+      const handle = requireDb();
+      const symbol = normalizeSymbol(input.symbol);
+      if (!symbol) throw new ContractError(400, 'invalid_input', '币种符号不能为空');
+      const id = input.id?.trim() || symbol.toLowerCase();
+      const displayName = (input.displayName?.trim() || symbol).slice(0, 48);
+      const llamaSlug = input.llamaSlug?.trim() || null;
+      const totalSupply = typeof input.totalSupply === 'number' && Number.isFinite(input.totalSupply) && input.totalSupply > 0
+        ? input.totalSupply
+        : null;
+      const notes = (input.notes ?? '').trim().slice(0, 200);
+      const enabled = input.enabled !== false;
+
+      let inTx = false;
+      try {
+        handle.exec('BEGIN IMMEDIATE');
+        inTx = true;
+        const existing = handle.prepare('SELECT id, created_at FROM watched_tokens WHERE id = ?').get(id) as
+          | { id: string; created_at: number }
+          | undefined;
+        if (!existing) {
+          const countRow = handle.prepare('SELECT COUNT(*) AS cnt FROM watched_tokens').get() as { cnt: number } | undefined;
+          if ((countRow?.cnt ?? 0) >= TOKEN_REGIME_MAX_WATCHED) {
+            throw new ContractError(400, 'limit_reached', `深度观察池最多保存 ${TOKEN_REGIME_MAX_WATCHED} 个币种，请先移除不关注的币种`);
+          }
+        }
+        const createdAt = existing?.created_at ?? now;
+        handle.prepare(
+          `INSERT INTO watched_tokens (id, symbol, display_name, llama_slug, total_supply, notes, enabled, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(id) DO UPDATE SET
+             symbol = excluded.symbol,
+             display_name = excluded.display_name,
+             llama_slug = excluded.llama_slug,
+             total_supply = excluded.total_supply,
+             notes = excluded.notes,
+             enabled = excluded.enabled,
+             updated_at = excluded.updated_at`,
+        ).run(id, symbol, displayName, llamaSlug, totalSupply, notes, enabled ? 1 : 0, createdAt, now);
+
+        handle.prepare('DELETE FROM token_chains WHERE token_id = ?').run(id);
+        const dedup = new Set<string>();
+        const cleanChains: TokenChainBinding[] = [];
+        for (const ch of input.chains) {
+          if (!isSupportedChainId(ch.chainId) || !isValidEvmAddress(ch.tokenAddress)) {
+            throw new ContractError(400, 'invalid_input', '链合约地址或链 ID 无效');
+          }
+          const addr = normalizeEvmAddress(ch.tokenAddress);
+          const key = `${ch.chainId}:${addr}`;
+          if (dedup.has(key)) continue;
+          dedup.add(key);
+          const decimals = Number.isInteger(ch.decimals) && ch.decimals >= 0 && ch.decimals <= 36 ? ch.decimals : 18;
+          const bsUrl = ch.blockscoutBaseUrl?.trim() || null;
+          handle.prepare(
+            'INSERT INTO token_chains (token_id, chain_id, token_address, decimals, blockscout_base_url) VALUES (?, ?, ?, ?, ?)',
+          ).run(id, ch.chainId, addr, decimals, bsUrl);
+          cleanChains.push({ chainId: ch.chainId, tokenAddress: addr, decimals, blockscoutBaseUrl: bsUrl });
+        }
+        handle.exec('COMMIT');
+        inTx = false;
+        lastError = null;
+        return {
+          id,
+          symbol,
+          displayName,
+          llamaSlug,
+          totalSupply,
+          notes,
+          enabled,
+          createdAt,
+          updatedAt: now,
+          chains: cleanChains,
+        };
+      } catch (error) {
+        if (inTx) {
+          try { handle.exec('ROLLBACK'); } catch { /* ignore */ }
+        }
+        if (error instanceof ContractError) throw error;
+        lastError = sanitizeTokenRegimeError(error, '保存观察币失败');
+        throw new ContractError(503, 'storage_unavailable', lastError);
+      }
+    },
+
+    deleteWatchedToken(id: string) {
+      const handle = requireDb();
+      let inTx = false;
+      try {
+        handle.exec('BEGIN IMMEDIATE');
+        inTx = true;
+        handle.prepare('DELETE FROM perp_bar_samples WHERE token_id = ?').run(id);
+        handle.prepare('DELETE FROM onchain_transfers WHERE token_id = ?').run(id);
+        handle.prepare('DELETE FROM onchain_holder_snapshots WHERE token_id = ?').run(id);
+        handle.prepare('DELETE FROM dex_samples WHERE token_id = ?').run(id);
+        handle.prepare('DELETE FROM valuation_samples WHERE token_id = ?').run(id);
+        handle.prepare('DELETE FROM regime_history WHERE token_id = ?').run(id);
+        handle.prepare('DELETE FROM address_tags WHERE token_id = ?').run(id);
+        const res = handle.prepare('DELETE FROM watched_tokens WHERE id = ?').run(id);
+        handle.exec('COMMIT');
+        inTx = false;
+        for (const k of [...maxBucketByKey.keys()]) {
+          if (k.startsWith(`${id}|`)) maxBucketByKey.delete(k);
+        }
+        lastError = null;
+        return Number(res.changes ?? 0) > 0;
+      } catch (error) {
+        if (inTx) {
+          try { handle.exec('ROLLBACK'); } catch { /* ignore */ }
+        }
+        lastError = sanitizeTokenRegimeError(error, '移除观察币失败');
+        throw new ContractError(503, 'storage_unavailable', lastError);
+      }
+    },
+
+    listAddressTags(tokenId = null) {
+      const merged = new Map<string, AddressTagRecord>();
+      // 先加载内置 CEX 种子（最低优先级），手动全局/币种级标签按顺序覆盖
+      for (const b of builtinTags()) {
+        merged.set(`${b.chainId}:${b.address}:`, b);
+      }
+      if (db && !degraded && !closed) {
+        try {
+          const rows = (tokenId
+            ? db.prepare(
+                `SELECT chain_id, address, token_id, tag_type, label, exchange_name, source, updated_at
+                 FROM address_tags WHERE token_id = '' OR token_id = ? ORDER BY updated_at DESC`,
+              ).all(tokenId)
+            : db.prepare(
+                `SELECT chain_id, address, token_id, tag_type, label, exchange_name, source, updated_at
+                 FROM address_tags ORDER BY updated_at DESC`,
+              ).all()) as Array<{
+            chain_id: number;
+            address: string;
+            token_id: string;
+            tag_type: string;
+            label: string;
+            exchange_name: string | null;
+            source: string;
+            updated_at: number;
+          }>;
+          for (const r of rows) {
+            if (!isSupportedChainId(r.chain_id) || !isValidEvmAddress(r.address) || !isValidAddressTagType(r.tag_type)) continue;
+            const addr = normalizeEvmAddress(r.address);
+            const tid = r.token_id ? r.token_id : null;
+            merged.set(`${r.chain_id}:${addr}:${tid ?? ''}`, {
+              chainId: r.chain_id,
+              address: addr,
+              tokenId: tid,
+              tagType: r.tag_type,
+              label: r.label,
+              exchangeName: r.exchange_name ?? null,
+              source: r.source === 'builtin' ? 'builtin' : 'manual',
+              updatedAt: r.updated_at,
+            });
+          }
+        } catch (error) {
+          lastError = sanitizeTokenRegimeError(error, '读取地址标签失败');
+        }
+      }
+      return [...merged.values()];
+    },
+
+    saveAddressTag(input, now) {
+      const handle = requireDb();
+      if (!isSupportedChainId(input.chainId) || !isValidEvmAddress(input.address) || !isValidAddressTagType(input.tagType)) {
+        throw new ContractError(400, 'invalid_input', '地址标签参数无效');
+      }
+      const addr = normalizeEvmAddress(input.address);
+      const tokenIdKey = input.tokenId?.trim() || '';
+      const label = input.label.trim().slice(0, 60);
+      const exchangeName = input.exchangeName?.trim().slice(0, 32) || null;
+      handle.prepare(
+        `INSERT INTO address_tags (chain_id, address, token_id, tag_type, label, exchange_name, source, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, 'manual', ?)
+         ON CONFLICT(chain_id, address, token_id) DO UPDATE SET
+           tag_type = excluded.tag_type,
+           label = excluded.label,
+           exchange_name = excluded.exchange_name,
+           source = 'manual',
+           updated_at = excluded.updated_at`,
+      ).run(input.chainId, addr, tokenIdKey, input.tagType, label, exchangeName, now);
+      lastError = null;
+      return {
+        chainId: input.chainId,
+        address: addr,
+        tokenId: tokenIdKey || null,
+        tagType: input.tagType,
+        label,
+        exchangeName,
+        source: 'manual',
+        updatedAt: now,
+      };
+    },
+
+    deleteAddressTag(chainId, address, tokenId) {
+      const handle = requireDb();
+      const addr = normalizeEvmAddress(address);
+      const res = handle.prepare(
+        `DELETE FROM address_tags WHERE chain_id = ? AND address = ? AND token_id = ? AND source = 'manual'`,
+      ).run(chainId, addr, tokenId?.trim() || '');
+      lastError = null;
+      return Number(res.changes ?? 0) > 0;
+    },
+
+    listUnlockEvents(tokenId) {
+      if (!db || degraded || closed) return [];
+      try {
+        const rows = (tokenId
+          ? db.prepare(
+              `SELECT id, token_id, unlock_at, amount_tokens, pct_circulating, category, pressure_class, recipient_address, note, updated_at
+               FROM token_unlock_events WHERE token_id = ? ORDER BY unlock_at ASC`,
+            ).all(tokenId)
+          : db.prepare(
+              `SELECT id, token_id, unlock_at, amount_tokens, pct_circulating, category, pressure_class, recipient_address, note, updated_at
+               FROM token_unlock_events ORDER BY unlock_at ASC`,
+            ).all()) as Array<{
+          id: string;
+          token_id: string;
+          unlock_at: number;
+          amount_tokens: number;
+          pct_circulating: number | null;
+          category: string;
+          pressure_class: string;
+          recipient_address: string | null;
+          note: string;
+          updated_at: number;
+        }>;
+        return rows
+          .filter(r => isValidUnlockCategory(r.category))
+          .map(r => {
+            const cat = r.category as UnlockCategory;
+            return {
+              id: r.id,
+              tokenId: r.token_id,
+              unlockAt: r.unlock_at,
+              amountTokens: r.amount_tokens,
+              pctCirculating: r.pct_circulating,
+              category: cat,
+              pressureClass: unlockPressureClass(cat),
+              recipientAddress: r.recipient_address ?? null,
+              note: r.note ?? '',
+              updatedAt: r.updated_at,
+            };
+          });
+      } catch (error) {
+        lastError = sanitizeTokenRegimeError(error, '读取解锁日历失败');
+        return [];
+      }
+    },
+
+    saveUnlockEvent(input, now) {
+      const handle = requireDb();
+      if (!isValidUnlockCategory(input.category)) {
+        throw new ContractError(400, 'invalid_input', '解锁类别无效');
+      }
+      const id = input.id?.trim() || randomUUID();
+      const pressureClass = unlockPressureClass(input.category);
+      const recipient = input.recipientAddress && isValidEvmAddress(input.recipientAddress)
+        ? normalizeEvmAddress(input.recipientAddress)
+        : null;
+      const note = (input.note ?? '').trim().slice(0, 160);
+      handle.prepare(
+        `INSERT INTO token_unlock_events (id, token_id, unlock_at, amount_tokens, pct_circulating, category, pressure_class, recipient_address, note, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           unlock_at = excluded.unlock_at,
+           amount_tokens = excluded.amount_tokens,
+           pct_circulating = excluded.pct_circulating,
+           category = excluded.category,
+           pressure_class = excluded.pressure_class,
+           recipient_address = excluded.recipient_address,
+           note = excluded.note,
+           updated_at = excluded.updated_at`,
+      ).run(
+        id,
+        input.tokenId,
+        input.unlockAt,
+        input.amountTokens,
+        input.pctCirculating,
+        input.category,
+        pressureClass,
+        recipient,
+        note,
+        now,
+      );
+      lastError = null;
+      return {
+        id,
+        tokenId: input.tokenId,
+        unlockAt: input.unlockAt,
+        amountTokens: input.amountTokens,
+        pctCirculating: input.pctCirculating,
+        category: input.category,
+        pressureClass,
+        recipientAddress: recipient,
+        note,
+        updatedAt: now,
+      };
+    },
+
+    deleteUnlockEvent(id: string) {
+      const handle = requireDb();
+      const res = handle.prepare('DELETE FROM token_unlock_events WHERE id = ?').run(id);
+      lastError = null;
+      return Number(res.changes ?? 0) > 0;
+    },
+
+    getMaxPerpBucketTs(tokenId, exchange, interval) {
+      const key = `${tokenId}|${exchange}|${interval}`;
+      return maxBucketByKey.get(key) ?? null;
+    },
+
+    upsertPerpBars(samples, opts = {}) {
+      if (!db || degraded || closed || samples.length === 0) return 0;
+      const allowBackfill = opts.allowHistoricalBackfill === true;
+      let written = 0;
+      let inTx = false;
+      try {
+        db.exec('BEGIN IMMEDIATE');
+        inTx = true;
+        const insertOrIgnore = db.prepare(
+          `INSERT OR IGNORE INTO perp_bar_samples (token_id, exchange, interval, bucket_ts, close_price, oi_coin, oi_usd, funding_rate_8h, volume_usd)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        );
+        const upsertActive = db.prepare(
+          `INSERT INTO perp_bar_samples (token_id, exchange, interval, bucket_ts, close_price, oi_coin, oi_usd, funding_rate_8h, volume_usd)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(token_id, exchange, interval, bucket_ts) DO UPDATE SET
+             close_price = COALESCE(excluded.close_price, perp_bar_samples.close_price),
+             oi_coin = COALESCE(excluded.oi_coin, perp_bar_samples.oi_coin),
+             oi_usd = COALESCE(excluded.oi_usd, perp_bar_samples.oi_usd),
+             funding_rate_8h = COALESCE(excluded.funding_rate_8h, perp_bar_samples.funding_rate_8h),
+             volume_usd = COALESCE(excluded.volume_usd, perp_bar_samples.volume_usd)`,
+        );
+        for (const s of samples) {
+          if (!Number.isFinite(s.bucketTs) || s.bucketTs <= 0) continue;
+          const key = `${s.tokenId}|${s.exchange}|${s.interval}`;
+          const prevMax = maxBucketByKey.get(key);
+          if (prevMax !== undefined && s.bucketTs < prevMax) {
+            // L214：已确认的历史闭合桶严禁被新轮倒退覆写；仅在冷启动/历史回补时允许补写不存在的缺口（INSERT OR IGNORE）。
+            if (allowBackfill) {
+              const res = insertOrIgnore.run(
+                s.tokenId, s.exchange, s.interval, s.bucketTs,
+                s.closePrice, s.oiCoin, s.oiUsd, s.fundingRate8h, s.volumeUsd,
+              );
+              if (Number(res.changes ?? 0) > 0) written++;
+            }
+            continue;
+          }
+          upsertActive.run(
+            s.tokenId, s.exchange, s.interval, s.bucketTs,
+            s.closePrice, s.oiCoin, s.oiUsd, s.fundingRate8h, s.volumeUsd,
+          );
+          written++;
+          if (prevMax === undefined || s.bucketTs > prevMax) {
+            maxBucketByKey.set(key, s.bucketTs);
+          }
+        }
+        db.exec('COMMIT');
+        inTx = false;
+        lastError = null;
+        return written;
+      } catch (error) {
+        if (inTx) {
+          try { db.exec('ROLLBACK'); } catch { /* ignore */ }
+        }
+        lastError = sanitizeTokenRegimeError(error, '写入衍生品桶样本失败');
+        return 0;
+      }
+    },
+
+    queryPerpBars(tokenId, interval, fromMs, toMs) {
+      if (!db || degraded || closed) return [];
+      try {
+        const rows = db.prepare(
+          `SELECT token_id, exchange, interval, bucket_ts, close_price, oi_coin, oi_usd, funding_rate_8h, volume_usd
+           FROM perp_bar_samples
+           WHERE token_id = ? AND interval = ? AND bucket_ts >= ? AND bucket_ts <= ?
+           ORDER BY bucket_ts ASC, exchange ASC`,
+        ).all(tokenId, interval, fromMs, toMs) as Array<{
+          token_id: string;
+          exchange: string;
+          interval: string;
+          bucket_ts: number;
+          close_price: number | null;
+          oi_coin: number | null;
+          oi_usd: number | null;
+          funding_rate_8h: number | null;
+          volume_usd: number | null;
+        }>;
+        return rows.map(r => ({
+          tokenId: r.token_id,
+          exchange: r.exchange,
+          interval: r.interval as PerpHistoryInterval,
+          bucketTs: r.bucket_ts,
+          closePrice: r.close_price,
+          oiCoin: r.oi_coin,
+          oiUsd: r.oi_usd,
+          fundingRate8h: r.funding_rate_8h,
+          volumeUsd: r.volume_usd,
+        }));
+      } catch (error) {
+        lastError = sanitizeTokenRegimeError(error, '查询衍生品历史失败');
+        return [];
+      }
+    },
+
+    getOnchainCursor(chainId, tokenAddress) {
+      if (!db || degraded || closed) return null;
+      const addr = normalizeEvmAddress(tokenAddress);
+      try {
+        const row = db.prepare(
+          'SELECT chain_id, token_address, last_block, last_block_hash, last_scan_at, last_error FROM onchain_scan_cursors WHERE chain_id = ? AND token_address = ?',
+        ).get(chainId, addr) as {
+          chain_id: number;
+          token_address: string;
+          last_block: number | null;
+          last_block_hash: string | null;
+          last_scan_at: number | null;
+          last_error: string | null;
+        } | undefined;
+        if (!row) return null;
+        return {
+          chainId: row.chain_id as TokenRegimeChainId,
+          tokenAddress: row.token_address,
+          lastBlock: row.last_block,
+          lastBlockHash: row.last_block_hash,
+          lastScanAt: row.last_scan_at,
+          lastError: row.last_error,
+        };
+      } catch {
+        return null;
+      }
+    },
+
+    listOnchainCursorsForToken(tokenId) {
+      if (!db || degraded || closed) return [];
+      const token = this.getWatchedToken(tokenId);
+      if (!token) return [];
+      const out: OnchainScanCursor[] = [];
+      for (const ch of token.chains) {
+        const existing = this.getOnchainCursor(ch.chainId, ch.tokenAddress);
+        out.push(existing ?? {
+          chainId: ch.chainId,
+          tokenAddress: ch.tokenAddress,
+          lastBlock: null,
+          lastBlockHash: null,
+          lastScanAt: null,
+          lastError: null,
+        });
+      }
+      return out;
+    },
+
+    upsertOnchainCursor(cursor) {
+      if (!db || degraded || closed) return;
+      try {
+        db.prepare(
+          `INSERT INTO onchain_scan_cursors (chain_id, token_address, last_block, last_block_hash, last_scan_at, last_error)
+           VALUES (?, ?, ?, ?, ?, ?)
+           ON CONFLICT(chain_id, token_address) DO UPDATE SET
+             last_block = excluded.last_block,
+             last_block_hash = excluded.last_block_hash,
+             last_scan_at = excluded.last_scan_at,
+             last_error = excluded.last_error`,
+        ).run(
+          cursor.chainId,
+          normalizeEvmAddress(cursor.tokenAddress),
+          cursor.lastBlock,
+          cursor.lastBlockHash,
+          cursor.lastScanAt,
+          cursor.lastError,
+        );
+      } catch (error) {
+        lastError = sanitizeTokenRegimeError(error, '写入链上扫描游标失败');
+      }
+    },
+
+    insertOnchainTransfers(rows) {
+      if (!db || degraded || closed || rows.length === 0) return 0;
+      let inserted = 0;
+      let inTx = false;
+      try {
+        db.exec('BEGIN IMMEDIATE');
+        inTx = true;
+        const stmt = db.prepare(
+          `INSERT OR IGNORE INTO onchain_transfers (
+             chain_id, token_id, token_address, tx_hash, log_index, block_number, timestamp,
+             from_address, to_address, amount_tokens, usd_value, flow_type,
+             from_tag_type, from_label, to_tag_type, to_label, exchange_name
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        );
+        for (const r of rows) {
+          const res = stmt.run(
+            r.chainId,
+            r.tokenId,
+            normalizeEvmAddress(r.tokenAddress),
+            r.txHash.toLowerCase(),
+            r.logIndex,
+            r.blockNumber,
+            r.timestamp,
+            normalizeEvmAddress(r.fromAddress),
+            normalizeEvmAddress(r.toAddress),
+            r.amountTokens,
+            r.usdValue,
+            r.flowType,
+            r.fromTagType,
+            r.fromLabel,
+            r.toTagType,
+            r.toLabel,
+            r.exchangeName,
+          );
+          if (Number(res.changes ?? 0) > 0) inserted++;
+        }
+        db.exec('COMMIT');
+        inTx = false;
+        return inserted;
+      } catch (error) {
+        if (inTx) {
+          try { db.exec('ROLLBACK'); } catch { /* ignore */ }
+        }
+        lastError = sanitizeTokenRegimeError(error, '写入链上大额流水失败');
+        return 0;
+      }
+    },
+
+    deleteOnchainTransfersFromBlock(chainId, tokenAddress, minBlock) {
+      if (!db || degraded || closed) return 0;
+      try {
+        const res = db.prepare(
+          'DELETE FROM onchain_transfers WHERE chain_id = ? AND token_address = ? AND block_number >= ?',
+        ).run(chainId, normalizeEvmAddress(tokenAddress), minBlock);
+        return Number(res.changes ?? 0);
+      } catch (error) {
+        lastError = sanitizeTokenRegimeError(error, '清理重组孤块流水失败');
+        return 0;
+      }
+    },
+
+    queryOnchainTransfers(tokenId, sinceMs, limit = 200) {
+      if (!db || degraded || closed) return [];
+      try {
+        const rows = db.prepare(
+          `SELECT chain_id, token_id, token_address, tx_hash, log_index, block_number, timestamp,
+                  from_address, to_address, amount_tokens, usd_value, flow_type,
+                  from_tag_type, from_label, to_tag_type, to_label, exchange_name
+           FROM onchain_transfers
+           WHERE token_id = ? AND timestamp >= ?
+           ORDER BY timestamp DESC, block_number DESC, log_index DESC
+           LIMIT ?`,
+        ).all(tokenId, sinceMs, limit) as Array<{
+          chain_id: number;
+          token_id: string;
+          token_address: string;
+          tx_hash: string;
+          log_index: number;
+          block_number: number;
+          timestamp: number;
+          from_address: string;
+          to_address: string;
+          amount_tokens: number;
+          usd_value: number | null;
+          flow_type: string;
+          from_tag_type: string | null;
+          from_label: string | null;
+          to_tag_type: string | null;
+          to_label: string | null;
+          exchange_name: string | null;
+        }>;
+        return rows
+          .filter(r => isSupportedChainId(r.chain_id))
+          .map(r => ({
+            chainId: r.chain_id as TokenRegimeChainId,
+            tokenId: r.token_id,
+            tokenAddress: r.token_address,
+            txHash: r.tx_hash,
+            logIndex: r.log_index,
+            blockNumber: r.block_number,
+            timestamp: r.timestamp,
+            fromAddress: r.from_address,
+            toAddress: r.to_address,
+            amountTokens: r.amount_tokens,
+            usdValue: r.usd_value,
+            flowType: r.flow_type as TransferFlowType,
+            fromTagType: r.from_tag_type && isValidAddressTagType(r.from_tag_type) ? r.from_tag_type : null,
+            fromLabel: r.from_label,
+            toTagType: r.to_tag_type && isValidAddressTagType(r.to_tag_type) ? r.to_tag_type : null,
+            toLabel: r.to_label,
+            exchangeName: r.exchange_name,
+          }));
+      } catch (error) {
+        lastError = sanitizeTokenRegimeError(error, '查询链上转账流水失败');
+        return [];
+      }
+    },
+
+    reclassifyTransfersForToken(tokenId, classify) {
+      if (!db || degraded || closed) return;
+      const existing = this.queryOnchainTransfers(tokenId, 0, MAX_TRANSFERS_PER_TOKEN);
+      if (existing.length === 0) return;
+      let inTx = false;
+      try {
+        db.exec('BEGIN IMMEDIATE');
+        inTx = true;
+        const stmt = db.prepare(
+          `UPDATE onchain_transfers
+           SET flow_type = ?, from_tag_type = ?, from_label = ?, to_tag_type = ?, to_label = ?, exchange_name = ?
+           WHERE chain_id = ? AND tx_hash = ? AND log_index = ?`,
+        );
+        for (const row of existing) {
+          const next = classify(row);
+          stmt.run(
+            next.flowType,
+            next.fromTagType,
+            next.fromLabel,
+            next.toTagType,
+            next.toLabel,
+            next.exchangeName,
+            row.chainId,
+            row.txHash,
+            row.logIndex,
+          );
+        }
+        db.exec('COMMIT');
+        inTx = false;
+      } catch (error) {
+        if (inTx) {
+          try { db.exec('ROLLBACK'); } catch { /* ignore */ }
+        }
+        lastError = sanitizeTokenRegimeError(error, '重算链上流向标签失败');
+      }
+    },
+
+    upsertHolderSnapshot(snapshot) {
+      if (!db || degraded || closed) return;
+      try {
+        db.prepare(
+          `INSERT INTO onchain_holder_snapshots (token_id, chain_id, captured_at, source_mode, top10_pct, top20_pct, total_supply, holders_json)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(token_id, chain_id, captured_at) DO UPDATE SET
+             source_mode = excluded.source_mode,
+             top10_pct = excluded.top10_pct,
+             top20_pct = excluded.top20_pct,
+             total_supply = excluded.total_supply,
+             holders_json = excluded.holders_json`,
+        ).run(
+          snapshot.tokenId,
+          snapshot.chainId,
+          snapshot.capturedAt,
+          snapshot.sourceMode,
+          snapshot.top10Pct,
+          snapshot.top20Pct,
+          snapshot.totalSupply,
+          JSON.stringify(snapshot.holders),
+        );
+      } catch (error) {
+        lastError = sanitizeTokenRegimeError(error, '写入持仓快照失败');
+      }
+    },
+
+    getLatestHolderSnapshots(tokenId) {
+      if (!db || degraded || closed) return [];
+      try {
+        const rows = db.prepare(
+          `SELECT s.token_id, s.chain_id, s.captured_at, s.source_mode, s.top10_pct, s.top20_pct, s.total_supply, s.holders_json
+           FROM onchain_holder_snapshots s
+           INNER JOIN (
+             SELECT chain_id, MAX(captured_at) AS max_at
+             FROM onchain_holder_snapshots WHERE token_id = ? GROUP BY chain_id
+           ) latest ON s.chain_id = latest.chain_id AND s.captured_at = latest.max_at
+           WHERE s.token_id = ?
+           ORDER BY s.chain_id ASC`,
+        ).all(tokenId, tokenId) as Array<{
+          token_id: string;
+          chain_id: number;
+          captured_at: number;
+          source_mode: string;
+          top10_pct: number | null;
+          top20_pct: number | null;
+          total_supply: number | null;
+          holders_json: string;
+        }>;
+        return rows
+          .filter(r => isSupportedChainId(r.chain_id))
+          .map(r => ({
+            tokenId: r.token_id,
+            chainId: r.chain_id as TokenRegimeChainId,
+            capturedAt: r.captured_at,
+            sourceMode: (r.source_mode === 'blockscout_v2' ? 'blockscout_v2' : 'rpc_multicall3') as HolderSourceMode,
+            top10Pct: r.top10_pct,
+            top20Pct: r.top20_pct,
+            totalSupply: r.total_supply,
+            holders: safeJsonParse<HolderEntry[]>(r.holders_json, []),
+          }));
+      } catch (error) {
+        lastError = sanitizeTokenRegimeError(error, '读取持仓快照失败');
+        return [];
+      }
+    },
+
+    upsertDexSample(sample) {
+      if (!db || degraded || closed) return;
+      try {
+        db.prepare(
+          `INSERT INTO dex_samples (
+             token_id, bucket_at, liquidity_usd, volume_m5, volume_h1, volume_h6, volume_h24,
+             buys_m5, sells_m5, buys_h1, sells_h1, buys_h24, sells_h24,
+             sell_share_h1, buy_sell_ratio_h1, turnover_to_liq_h1, pools_json
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(token_id, bucket_at) DO UPDATE SET
+             liquidity_usd = excluded.liquidity_usd,
+             volume_m5 = excluded.volume_m5,
+             volume_h1 = excluded.volume_h1,
+             volume_h6 = excluded.volume_h6,
+             volume_h24 = excluded.volume_h24,
+             buys_m5 = excluded.buys_m5,
+             sells_m5 = excluded.sells_m5,
+             buys_h1 = excluded.buys_h1,
+             sells_h1 = excluded.sells_h1,
+             buys_h24 = excluded.buys_h24,
+             sells_h24 = excluded.sells_h24,
+             sell_share_h1 = excluded.sell_share_h1,
+             buy_sell_ratio_h1 = excluded.buy_sell_ratio_h1,
+             turnover_to_liq_h1 = excluded.turnover_to_liq_h1,
+             pools_json = excluded.pools_json`,
+        ).run(
+          sample.tokenId,
+          sample.bucketAt,
+          sample.liquidityUsd,
+          sample.volumeM5,
+          sample.volumeH1,
+          sample.volumeH6,
+          sample.volumeH24,
+          sample.buysM5,
+          sample.sellsM5,
+          sample.buysH1,
+          sample.sellsH1,
+          sample.buysH24,
+          sample.sellsH24,
+          sample.sellShareH1,
+          sample.buySellRatioH1,
+          sample.turnoverToLiqH1,
+          JSON.stringify(sample.pools),
+        );
+      } catch (error) {
+        lastError = sanitizeTokenRegimeError(error, '写入 DEX 样本失败');
+      }
+    },
+
+    getLatestDexSample(tokenId) {
+      const list = this.queryDexSamples(tokenId, 0);
+      return list.length > 0 ? list[list.length - 1]! : null;
+    },
+
+    queryDexSamples(tokenId, sinceMs) {
+      if (!db || degraded || closed) return [];
+      try {
+        const rows = db.prepare(
+          `SELECT token_id, bucket_at, liquidity_usd, volume_m5, volume_h1, volume_h6, volume_h24,
+                  buys_m5, sells_m5, buys_h1, sells_h1, buys_h24, sells_h24,
+                  sell_share_h1, buy_sell_ratio_h1, turnover_to_liq_h1, pools_json
+           FROM dex_samples WHERE token_id = ? AND bucket_at >= ? ORDER BY bucket_at ASC`,
+        ).all(tokenId, sinceMs) as Array<{
+          token_id: string;
+          bucket_at: number;
+          liquidity_usd: number;
+          volume_m5: number;
+          volume_h1: number;
+          volume_h6: number;
+          volume_h24: number;
+          buys_m5: number;
+          sells_m5: number;
+          buys_h1: number;
+          sells_h1: number;
+          buys_h24: number;
+          sells_h24: number;
+          sell_share_h1: number | null;
+          buy_sell_ratio_h1: number | null;
+          turnover_to_liq_h1: number | null;
+          pools_json: string;
+        }>;
+        return rows.map(r => ({
+          tokenId: r.token_id,
+          bucketAt: r.bucket_at,
+          liquidityUsd: r.liquidity_usd,
+          volumeM5: r.volume_m5,
+          volumeH1: r.volume_h1,
+          volumeH6: r.volume_h6,
+          volumeH24: r.volume_h24,
+          buysM5: r.buys_m5,
+          sellsM5: r.sells_m5,
+          buysH1: r.buys_h1,
+          sellsH1: r.sells_h1,
+          buysH24: r.buys_h24,
+          sellsH24: r.sells_h24,
+          sellShareH1: r.sell_share_h1,
+          buySellRatioH1: r.buy_sell_ratio_h1,
+          turnoverToLiqH1: r.turnover_to_liq_h1,
+          pools: safeJsonParse<DexPoolEntry[]>(r.pools_json, []),
+        }));
+      } catch (error) {
+        lastError = sanitizeTokenRegimeError(error, '查询 DEX 样本失败');
+        return [];
+      }
+    },
+
+    upsertValuationSample(sample) {
+      if (!db || degraded || closed) return;
+      try {
+        db.prepare(
+          `INSERT INTO valuation_samples (token_id, bucket_at, tvl_usd, fdv_usd, mcap_usd, tvl_fdv_ratio, source)
+           VALUES (?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(token_id, bucket_at) DO UPDATE SET
+             tvl_usd = excluded.tvl_usd,
+             fdv_usd = excluded.fdv_usd,
+             mcap_usd = excluded.mcap_usd,
+             tvl_fdv_ratio = excluded.tvl_fdv_ratio,
+             source = excluded.source`,
+        ).run(
+          sample.tokenId,
+          sample.bucketAt,
+          sample.tvlUsd,
+          sample.fdvUsd,
+          sample.mcapUsd,
+          sample.tvlFdvRatio,
+          sample.source,
+        );
+      } catch (error) {
+        lastError = sanitizeTokenRegimeError(error, '写入估值样本失败');
+      }
+    },
+
+    getLatestValuationSample(tokenId) {
+      if (!db || degraded || closed) return null;
+      try {
+        const row = db.prepare(
+          `SELECT token_id, bucket_at, tvl_usd, fdv_usd, mcap_usd, tvl_fdv_ratio, source
+           FROM valuation_samples WHERE token_id = ? ORDER BY bucket_at DESC LIMIT 1`,
+        ).get(tokenId) as {
+          token_id: string;
+          bucket_at: number;
+          tvl_usd: number | null;
+          fdv_usd: number | null;
+          mcap_usd: number | null;
+          tvl_fdv_ratio: number | null;
+          source: string;
+        } | undefined;
+        if (!row) return null;
+        return {
+          tokenId: row.token_id,
+          bucketAt: row.bucket_at,
+          tvlUsd: row.tvl_usd,
+          fdvUsd: row.fdv_usd,
+          mcapUsd: row.mcap_usd,
+          tvlFdvRatio: row.tvl_fdv_ratio,
+          source: row.source,
+        };
+      } catch {
+        return null;
+      }
+    },
+
+    appendRegimeHistory(entry) {
+      if (!db || degraded || closed) return null;
+      try {
+        const res = db.prepare(
+          `INSERT INTO regime_history (token_id, from_regime, to_regime, switched_at, evidences_json)
+           VALUES (?, ?, ?, ?, ?)`,
+        ).run(
+          entry.tokenId,
+          entry.fromRegime,
+          entry.toRegime,
+          entry.switchedAt,
+          JSON.stringify(entry.evidences),
+        );
+        return {
+          id: Number(res.lastInsertRowid ?? 0),
+          ...entry,
+        };
+      } catch (error) {
+        lastError = sanitizeTokenRegimeError(error, '写入阶段切换历史失败');
+        return null;
+      }
+    },
+
+    listRegimeHistory(tokenId, limit = 50) {
+      if (!db || degraded || closed) return [];
+      try {
+        const rows = db.prepare(
+          `SELECT id, token_id, from_regime, to_regime, switched_at, evidences_json
+           FROM regime_history WHERE token_id = ? ORDER BY switched_at DESC, id DESC LIMIT ?`,
+        ).all(tokenId, limit) as Array<{
+          id: number;
+          token_id: string;
+          from_regime: string;
+          to_regime: string;
+          switched_at: number;
+          evidences_json: string;
+        }>;
+        return rows
+          .filter(
+            r =>
+              (TOKEN_REGIME_PHASES as readonly string[]).includes(r.from_regime)
+              && (TOKEN_REGIME_PHASES as readonly string[]).includes(r.to_regime),
+          )
+          .map(r => ({
+            id: r.id,
+            tokenId: r.token_id,
+            fromRegime: r.from_regime as TokenRegimePhase,
+            toRegime: r.to_regime as TokenRegimePhase,
+            switchedAt: r.switched_at,
+            evidences: safeJsonParse<RegimeEvidence[]>(r.evidences_json, []),
+          }));
+      } catch {
+        return [];
+      }
+    },
+
+    getAlertConfig(): TokenRegimeAlertConfigRecord {
+      const fallback = (): TokenRegimeAlertConfigRecord => ({
+        revision: 0,
+        config: { ...DEFAULT_TOKEN_REGIME_ALERT_CONFIG, watchRegimes: [...DEFAULT_TOKEN_REGIME_ALERT_CONFIG.watchRegimes] },
+        updatedAt: 0,
+      });
+      if (!db || degraded || closed) return fallback();
+      try {
+        const row = db.prepare('SELECT revision, json, updated_at FROM alert_config WHERE id = 1').get() as
+          | { revision: number; json: string; updated_at: number }
+          | undefined;
+        if (!row) return fallback();
+        const parsed = parseTokenRegimeAlertConfig(JSON.parse(row.json), {
+          allowUnknown: true,
+          onUnknownKeys: keys => log?.(`token-regime: alert_config 忽略未知字段（${keys.join(', ')}）`),
+        });
+        return {
+          revision: Number.isInteger(row.revision) && row.revision >= 0 ? row.revision : 1,
+          config: parsed,
+          updatedAt: Number.isFinite(row.updated_at) ? row.updated_at : 0,
+        };
+      } catch (error) {
+        log?.(`token-regime: 告警配置解析失败，已回落默认配置：${sanitizeTokenRegimeError(error)}`);
+        return fallback();
+      }
+    },
+
+    saveAlertConfig(config: TokenRegimeAlertConfig, expectedRevision: number, now: number): TokenRegimeAlertConfigRecord {
+      const handle = requireDb();
+      const json = JSON.stringify(config);
+      let inTx = false;
+      try {
+        handle.exec('BEGIN IMMEDIATE');
+        inTx = true;
+        const existing = handle.prepare('SELECT revision FROM alert_config WHERE id = 1').get() as
+          | { revision: number }
+          | undefined;
+        if (!existing) {
+          if (expectedRevision !== 0) {
+            throw new ContractError(409, 'stale_revision', '告警配置已在别处修改，请先载入最新设置');
+          }
+          handle.prepare('INSERT INTO alert_config (id, revision, json, updated_at) VALUES (1, 1, ?, ?)').run(json, now);
+          handle.exec('COMMIT');
+          inTx = false;
+          lastError = null;
+          return { revision: 1, config: { ...config, watchRegimes: [...config.watchRegimes] }, updatedAt: now };
+        }
+        if (existing.revision !== expectedRevision) {
+          throw new ContractError(409, 'stale_revision', '告警配置已在别处修改，请先载入最新设置');
+        }
+        const nextRevision = existing.revision + 1;
+        const res = handle.prepare(
+          'UPDATE alert_config SET revision = ?, json = ?, updated_at = ? WHERE id = 1 AND revision = ?',
+        ).run(nextRevision, json, now, expectedRevision);
+        if (Number(res.changes ?? 0) !== 1) {
+          throw new ContractError(409, 'stale_revision', '告警配置已在别处修改，请先载入最新设置');
+        }
+        handle.exec('COMMIT');
+        inTx = false;
+        lastError = null;
+        return { revision: nextRevision, config: { ...config, watchRegimes: [...config.watchRegimes] }, updatedAt: now };
+      } catch (error) {
+        if (inTx) {
+          try { handle.exec('ROLLBACK'); } catch { /* ignore */ }
+        }
+        if (error instanceof ContractError) throw error;
+        lastError = sanitizeTokenRegimeError(error, '保存告警配置失败');
+        throw new ContractError(503, 'storage_unavailable', lastError);
+      }
+    },
+
+    getAlertStates() {
+      const out = new Map<string, TokenRegimeAlertRuleState>();
+      if (!db || degraded || closed) return out;
+      try {
+        const rows = db.prepare('SELECT rule_key, last_triggered_at, meta, updated_at FROM alert_state').all() as Array<{
+          rule_key: string;
+          last_triggered_at: number | null;
+          meta: string | null;
+          updated_at: number;
+        }>;
+        for (const r of rows) {
+          out.set(r.rule_key, {
+            ruleKey: r.rule_key,
+            lastTriggeredAt: r.last_triggered_at,
+            meta: r.meta,
+            updatedAt: r.updated_at,
+          });
+        }
+      } catch { /* ignore */ }
+      return out;
+    },
+
+    upsertAlertState(state) {
+      if (!db || degraded || closed) return;
+      try {
+        db.prepare(
+          `INSERT INTO alert_state (rule_key, last_triggered_at, meta, updated_at)
+           VALUES (?, ?, ?, ?)
+           ON CONFLICT(rule_key) DO UPDATE SET
+             last_triggered_at = excluded.last_triggered_at,
+             meta = excluded.meta,
+             updated_at = excluded.updated_at`,
+        ).run(state.ruleKey, state.lastTriggeredAt, state.meta, state.updatedAt);
+      } catch { /* ignore */ }
+    },
+
+    appendAlertHistory(entry, keepLimit) {
+      if (!db || degraded || closed) return null;
+      try {
+        const res = db.prepare(
+          `INSERT INTO alert_history (at, token_id, symbol, kind, severity, message, delivered)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        ).run(entry.at, entry.tokenId, entry.symbol, entry.kind, entry.severity, entry.message, entry.delivered);
+        db.prepare(
+          `DELETE FROM alert_history WHERE id NOT IN (SELECT id FROM alert_history ORDER BY id DESC LIMIT ?)`,
+        ).run(Math.max(10, keepLimit));
+        return { id: Number(res.lastInsertRowid ?? 0), ...entry };
+      } catch {
+        return null;
+      }
+    },
+
+    listAlertHistory(limit) {
+      if (!db || degraded || closed) return [];
+      try {
+        const rows = db.prepare(
+          `SELECT id, at, token_id, symbol, kind, severity, message, delivered
+           FROM alert_history ORDER BY at DESC, id DESC LIMIT ?`,
+        ).all(limit) as Array<{
+          id: number;
+          at: number;
+          token_id: string;
+          symbol: string;
+          kind: TokenRegimeAlertHistoryRow['kind'];
+          severity: TokenRegimeAlertHistoryRow['severity'];
+          message: string;
+          delivered: TokenRegimeAlertHistoryRow['delivered'];
+        }>;
+        return rows.map(r => ({
+          id: r.id,
+          at: r.at,
+          tokenId: r.token_id,
+          symbol: r.symbol,
+          kind: r.kind,
+          severity: r.severity,
+          message: r.message,
+          delivered: r.delivered,
+        }));
+      } catch {
+        return [];
+      }
+    },
+
+    countAlertsSince(sinceMs) {
+      if (!db || degraded || closed) return 0;
+      try {
+        const row = db.prepare('SELECT COUNT(*) AS cnt FROM alert_history WHERE at >= ?').get(sinceMs) as
+          | { cnt: number }
+          | undefined;
+        return Number(row?.cnt ?? 0);
+      } catch {
+        return 0;
+      }
+    },
+
+    pruneAndCheckpoint(now) {
+      if (!db || degraded || closed) return;
+      try {
+        db.prepare("DELETE FROM perp_bar_samples WHERE interval = '5m' AND bucket_ts < ?").run(now - RETENTION_PERP_5M_MS);
+        db.prepare("DELETE FROM perp_bar_samples WHERE interval = '15m' AND bucket_ts < ?").run(now - RETENTION_PERP_15M_MS);
+        db.prepare("DELETE FROM perp_bar_samples WHERE interval IN ('1h', '4h') AND bucket_ts < ?").run(now - RETENTION_PERP_1H_4H_MS);
+        db.prepare('DELETE FROM onchain_transfers WHERE timestamp < ?').run(now - RETENTION_TRANSFERS_MS);
+        db.prepare('DELETE FROM dex_samples WHERE bucket_at < ?').run(now - RETENTION_DEX_MS);
+        db.prepare('DELETE FROM valuation_samples WHERE bucket_at < ?').run(now - RETENTION_VALUATION_MS);
+        db.exec('PRAGMA wal_checkpoint(PASSIVE)');
+      } catch (error) {
+        log?.(`token-regime: 过期清理或 WAL checkpoint 失败：${sanitizeTokenRegimeError(error)}`);
+      }
+    },
+
+    close() {
+      if (closed) return;
+      closed = true;
+      if (db) {
+        try {
+          db.exec('PRAGMA wal_checkpoint(PASSIVE)');
+        } catch { /* ignore */ }
+        try {
+          db.close();
+        } catch { /* ignore */ }
+        db = null;
+      }
+    },
+  };
+}

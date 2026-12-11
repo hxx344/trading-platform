@@ -45,6 +45,7 @@
 | 市场与机会 | 行情监控 | `#/monitor` | 服务已接入行情监控 | 《行情监控页》及其后 M-2a 至 M-3c 各节、《持仓页与成交标记（Asset A-5）》；「异动行情」页签见《EQN 快讯与异动行情》 |
 | 市场与机会 | 快讯 | `#/news` | 已启用快讯，后台启动期间也显示 | 《EQN 快讯与异动行情》，做法见 [news.md](news.md) |
 | 市场与机会 | Var 标的筛选 | `#/var-screener` | 已启用 Var 标的筛选（默认开启，`"varScreener": false` 关闭） | 《Var 标的筛选页》，做法见 [var-screener.md](var-screener.md) |
+| 市场与机会 | 币种阶段研判 | `#/token-regime`（单币详情 `#/token-regime/<id>`） | 命令行入口默认启用（`shell.modules.tokenRegime` 为真时显示） | 《币种阶段与见顶见底研判页（`#/token-regime`，R2，回滚版本 v0.266.0）》，做法见 [token-regime.md](token-regime.md) |
 | 交易中心 | 原油 | `#/oil` | 服务已接入原油执行 | 《原油页样式》《原油自动规则区块》《原油盈亏与资金费》，页面内容见 [oil.md](oil.md) 第 3 节 |
 | 交易中心 | 海力士 | `#/hynix` | 同原油，两者共用执行账户 | 《海力士页》，页面内容见 [hynix.md](hynix.md) 第 3 节 |
 | 交易中心 | 金油 | `#/goldoil` | 同原油，三者共用执行账户 | 《金油页（G1，v0.74.0）》，页面内容见 [goldoil.md](goldoil.md) 第 3 节 |
@@ -1380,3 +1381,14 @@ DEX 价差详情在采集缺口处断开价差、基线和入场带。图形限�
 - **改动范围**：纯前端样式与浏览器测试，不改路由、接口、后端或配置；涉及 `web/src/tokens.css`、`web/src/shell.css`、`web/src/styles.css`、`web/src/monitor.css` 与新增浏览器验收 `web/browser/sidebar.test.mjs`。
 - **布局与断点**：保留工作区分组顺序与通栏标题（`.nav-label` 跨两列），组内 `.nav-item` 改为等宽两列栅格（`repeat(2, minmax(0, 1fr))`），桌面展开宽度 `--sidebar-width` 由 `212px` 调至 `264px`（全量 23 项含最长 6 字入口均无截断，1280×800 首屏无需滚动）；展开态当前项激活条改为内侧左缘 `left: 0`（避免右列侵入左列），桌面折叠态（`56px`）恢复单列图标栏与 `left: -8px`；移动端抽屉宽度设为 `min(var(--sidebar-width), calc(100vw - 48px))`，同步支持两列排布；只读令牌到期提示 `.nav-notice` 允许换行显示。受侧栏宽度影响的监控页工具栏（`styles.css` `912px -> 964px`）与详情两栏断点（`monitor.css` `1239px -> 1291px`、`1240–1399px -> 1292–1451px`）同步平移 `+52px`。
 - **验证与回滚**：`pnpm check`、`pnpm build:web`、`test/workspace-nav.test.ts` 与真实无头 Chrome 浏览器验收 `web/browser/sidebar.test.mjs`、`web/browser/loading.test.mjs`、`web/browser/monitor.test.mjs`、`web/browser/asset.test.mjs` 全部通过（覆盖 `1280×800`、`800×600`、`390×844` 零横向溢出、零文字截断、零内联 `style=`、零 CSP 违例、折叠/展开往返与移动抽屉 Esc 关闭）。**回滚**：`sudo bash install.sh --version v0.263.0`。
+
+## 币种阶段与见顶见底研判页（`#/token-regime`，R2，回滚版本 v0.266.0）
+
+- **对照与定位**：工作台无同功能页面；挂载在侧栏「市场与机会」工作区末尾 `Var 标的筛选` 之后（`#/token-regime` 与 `#/token-regime/<id>`，`shell.modules.tokenRegime` 为真时显示），沿用 `.aster-desk` / `.aster-module` 面板体系、`StateViews.tsx`、`use-live-resource.ts`、`svg-plot.tsx`（`SvgPlot` + `createHoverStore()`）与 `tokens.css` 设计令牌，专属样式写在 `web/src/styles.css` 末尾（`.aster-desk .token-regime-*`），零内联 `style=`、零 `<script>`、零外域 `<img>`。
+- **页面区块（`web/src/TokenRegimePage.tsx` / `web/src/TokenRegimeAlertsPanel.tsx` / `web/src/token-regime-form.ts`）**：
+  - 页头（数据源健康胶囊展开面板、10s 冷却单飞「立即刷新」）与 4 格 KPI 卡；
+  - **区域一（全市场初筛雷达）**：按极端正负费率、跨所费差、OI 异动与短时剧变筛选排序，支持「+ 加入观察池」弹出表单并按需检索 DexScreener 候选合约与 DefiLlama 协议（严格由人工点击确认，绝不按同名自动盲绑）；
+  - **区域二（深度观察池总览）**：上限 20 币，展示当前 6 阶段彩色徽章、核心人话证据、同集合按币 OI 24h、24h CEX 净流入、DEX 卖笔占比与 TVL/FDV；
+  - **区域三（单币四维详情与三联同步叠图复盘）**：顶部 6 阶段结论与支持/冲突/中性人话证据列表 + 阶段切换时间线；三联同步 `SvgPlot`（共享 `HoverStore`：上层价格+阶段背景色带+大额充所/提币锚点、中层同集合或分所按币 OI、下层多所 8h 资金费率+0% 虚线）；2×2 四维明细卡片含地址手动打标签（写后即时重算 CEX 净流入并剔除内部归集）与真/假解锁日历区分；
+  - **区域四（飞书监控告警折叠面板）**：4 类告警开关与门槛、关注目标阶段多选、`expectedRevision` 乐观锁（409 冲突载入最新）、测试卡片直发（60s 冷却）与近 100 条触发历史。
+- **本地预览、验证与回滚**：离线替身 `pnpm build:web; node scripts/dev-token-regime.ts [--port 4743]`；无 DOM 表单与叠图投影单测在 `web/test/token-regime-form.test.mjs`，真实无头 Chrome 双视口验收在 `web/browser/token-regime.test.mjs`（覆盖 `1280×800` 与 `390×844`）。**回滚**：`sudo bash install.sh --version v0.266.0`（独立库 `token-regime.sqlite` 留存磁盘无害）。

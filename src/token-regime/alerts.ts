@@ -1,0 +1,693 @@
+// 币种阶段与见顶见底研判（tokenRegime）飞书监控告警引擎（docs/token-regime.md）。
+// 零 node:* 依赖：前后端共享配置边界、校验与标签；仅经 monitorRobot 推送 Card JSON 2.0，所有地址与哈希均经 shortHex 截断。
+import { ContractError, exactKeys } from '../contracts.ts';
+import {
+  buildFeishuCard,
+  cardColumns,
+  cardDivider,
+  cardMetric,
+  cardText,
+  formatFeishuStamp,
+  truncateUtf8,
+  type FeishuCard,
+  type FeishuCardTemplate,
+} from '../service/feishu-card.ts';
+import { shortHex } from './contracts.ts';
+import {
+  compareSameVenueOi,
+  REGIME_PHASE_META,
+  TOKEN_REGIME_PHASES,
+  type OnchainTransferRecord,
+  type RegimeEvidence,
+  type TokenRegimePhase,
+} from './types.ts';
+
+export type TokenRegimeAlertKind =
+  | 'regime_switch'
+  | 'cex_inflow_large'
+  | 'oi_sharp_drop'
+  | 'funding_collapse';
+
+export type TokenRegimeAlertSeverity = 'critical' | 'warning' | 'opportunity' | 'info';
+export type TokenRegimeAlertDelivered = 'sent' | 'no_robot' | 'failed';
+
+export interface TokenRegimeAlertConfig {
+  enabled: boolean;
+  /** 确认阶段切换时推送飞书。 */
+  regimeSwitchEnabled: boolean;
+  /** 关注哪些目标阶段的切换（默认重点关注高位派发、轧空温床、控盘主升与脉冲反抽）。 */
+  watchRegimes: TokenRegimePhase[];
+  /** 单笔向 CEX 充币 ≥ 阈值（USD）告警，null 关闭。 */
+  cexInflowSingleMinUsd: number | null;
+  /** 1 小时滚动净充所 ≥ 阈值（USD）告警，null 关闭。 */
+  cexInflow1hNetMinUsd: number | null;
+  /** 同集合 1h 按币 OI 跌幅 ≥ 阈值（% 正数，如 15 表示 <= -15%），null 关闭。 */
+  oiDrop1hPct: number | null;
+  /** 同集合 4h 按币 OI 跌幅 ≥ 阈值（% 正数，如 22 表示 <= -22%），null 关闭。 */
+  oiDrop4hPct: number | null;
+  /** 资金费率高位坍塌告警开关。 */
+  fundingCollapseEnabled: boolean;
+  /** 资金费率高位基线（前 4h 均值 >= X % / 8h，默认 0.04）。 */
+  fundingCollapseHigh8hPct: number;
+  /** 资金费率单次坍塌落差（>= Y % / 8h，默认 0.05）。 */
+  fundingCollapseDrop8hPct: number;
+  /** 同币同类状态告警冷却时间（分钟）。 */
+  cooldownMinutes: number;
+}
+
+export interface TokenRegimeAlertConfigRecord {
+  revision: number;
+  config: TokenRegimeAlertConfig;
+  updatedAt: number;
+}
+
+export interface TokenRegimeAlertRuleState {
+  ruleKey: string;
+  lastTriggeredAt: number | null;
+  meta: string | null;
+  updatedAt: number;
+}
+
+export interface TokenRegimeAlertHistoryRow {
+  id: number;
+  at: number;
+  tokenId: string;
+  symbol: string;
+  kind: TokenRegimeAlertKind;
+  severity: TokenRegimeAlertSeverity;
+  message: string;
+  delivered: TokenRegimeAlertDelivered;
+}
+
+export interface TokenRegimeAlertsView {
+  storageAvailable: boolean;
+  storageError: string | null;
+  robotAvailable: boolean;
+  robotName: string | null;
+  revision: number;
+  updatedAt: number;
+  config: TokenRegimeAlertConfig;
+  history: TokenRegimeAlertHistoryRow[];
+}
+
+export interface TokenRegimeAlertPersistence {
+  isAvailable(): boolean;
+  storageError(): string | null;
+  getAlertConfig(): TokenRegimeAlertConfigRecord;
+  saveAlertConfig(config: TokenRegimeAlertConfig, expectedRevision: number, now: number): TokenRegimeAlertConfigRecord;
+  getAlertStates(): Map<string, TokenRegimeAlertRuleState>;
+  upsertAlertState(state: TokenRegimeAlertRuleState): void;
+  appendAlertHistory(entry: Omit<TokenRegimeAlertHistoryRow, 'id'>, keepLimit: number): TokenRegimeAlertHistoryRow | null;
+  listAlertHistory(limit: number): TokenRegimeAlertHistoryRow[];
+  countAlertsSince(sinceMs: number): number;
+}
+
+export const TOKEN_REGIME_ALERT_HISTORY_MAX = 200;
+export const TOKEN_REGIME_ALERT_TEST_COOLDOWN_MS = 60_000;
+const MAX_REPORTED_TX_KEYS = 400;
+const META_REPORTED_TX_KEYS = 'meta:reported_inflow_txs';
+
+export const WATCHABLE_ALERT_REGIMES: readonly TokenRegimePhase[] = [
+  'distribution_warning',
+  'high_washout',
+  'controlled_markup',
+  'accumulation_squeeze',
+  'dead_cat_bounce',
+  'downtrend_bottoming',
+];
+
+export const TOKEN_REGIME_ALERT_BOUNDS = {
+  cexInflowSingleMinUsd: { min: 1_000, max: 100_000_000, digits: 0, label: '单笔大额充所门槛 (USD)' },
+  cexInflow1hNetMinUsd: { min: 5_000, max: 500_000_000, digits: 0, label: '1 小时滚动净充所门槛 (USD)' },
+  oiDrop1hPct: { min: 3, max: 90, digits: 1, label: '1h 按币 OI 骤降阈值 (%)' },
+  oiDrop4hPct: { min: 5, max: 95, digits: 1, label: '4h 按币 OI 骤降阈值 (%)' },
+  fundingCollapseHigh8hPct: { min: 0.01, max: 2, digits: 3, label: '费率高位基线 (%/8h)' },
+  fundingCollapseDrop8hPct: { min: 0.01, max: 2, digits: 3, label: '费率坍塌幅度 (%/8h)' },
+  cooldownMinutes: { min: 1, max: 1_440, digits: 0, label: '冷却时间 (分钟)' },
+} as const;
+
+export const DEFAULT_TOKEN_REGIME_ALERT_CONFIG: TokenRegimeAlertConfig = {
+  enabled: false,
+  regimeSwitchEnabled: true,
+  watchRegimes: ['distribution_warning', 'accumulation_squeeze', 'controlled_markup', 'dead_cat_bounce'],
+  cexInflowSingleMinUsd: 50_000,
+  cexInflow1hNetMinUsd: 150_000,
+  oiDrop1hPct: 15,
+  oiDrop4hPct: 22,
+  fundingCollapseEnabled: true,
+  fundingCollapseHigh8hPct: 0.04,
+  fundingCollapseDrop8hPct: 0.05,
+  cooldownMinutes: 30,
+};
+
+const REQUIRED_KEYS = [
+  'enabled',
+  'regimeSwitchEnabled',
+  'watchRegimes',
+  'cexInflowSingleMinUsd',
+  'cexInflow1hNetMinUsd',
+  'oiDrop1hPct',
+  'oiDrop4hPct',
+  'fundingCollapseEnabled',
+  'fundingCollapseHigh8hPct',
+  'fundingCollapseDrop8hPct',
+  'cooldownMinutes',
+] as const;
+
+const ALLOWED_KEYS = new Set<string>(REQUIRED_KEYS);
+
+function roundDigits(value: number, digits: number): number {
+  const f = 10 ** digits;
+  return Math.round(value * f) / f;
+}
+
+function nullableBounded(
+  value: unknown,
+  spec: { min: number; max: number; digits: number; label: string },
+  integer = false,
+): number | null {
+  if (value === null) return null;
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < spec.min || value > spec.max) {
+    throw new ContractError(400, 'invalid_value', `${spec.label}须为 ${spec.min} 到 ${spec.max} 的${integer ? '整数' : '数字'}或 null`);
+  }
+  if (integer && !Number.isInteger(value)) {
+    throw new ContractError(400, 'invalid_value', `${spec.label}须为整数`);
+  }
+  return integer ? value : roundDigits(value, spec.digits);
+}
+
+function requiredBounded(
+  value: unknown,
+  spec: { min: number; max: number; digits: number; label: string },
+  integer = false,
+): number {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < spec.min || value > spec.max) {
+    throw new ContractError(400, 'invalid_value', `${spec.label}须为 ${spec.min} 到 ${spec.max} 的${integer ? '整数' : '数字'}`);
+  }
+  if (integer && !Number.isInteger(value)) {
+    throw new ContractError(400, 'invalid_value', `${spec.label}须为整数`);
+  }
+  return integer ? value : roundDigits(value, spec.digits);
+}
+
+export function parseTokenRegimeAlertConfig(
+  raw: unknown,
+  options?: { allowUnknown?: boolean; onUnknownKeys?: (keys: string[]) => void },
+): TokenRegimeAlertConfig {
+  let candidate: unknown = raw;
+  if (options?.allowUnknown && raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    const cleaned: Record<string, unknown> = {};
+    const unknown: string[] = [];
+    for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+      if (ALLOWED_KEYS.has(k)) cleaned[k] = v;
+      else unknown.push(k);
+    }
+    if (unknown.length > 0) options.onUnknownKeys?.(unknown);
+    candidate = cleaned;
+  }
+  const input = exactKeys(candidate, [...REQUIRED_KEYS]);
+  if (typeof input.enabled !== 'boolean') throw new ContractError(400, 'invalid_value', 'enabled 须为布尔值');
+  if (typeof input.regimeSwitchEnabled !== 'boolean') throw new ContractError(400, 'invalid_value', 'regimeSwitchEnabled 须为布尔值');
+  if (typeof input.fundingCollapseEnabled !== 'boolean') throw new ContractError(400, 'invalid_value', 'fundingCollapseEnabled 须为布尔值');
+
+  if (!Array.isArray(input.watchRegimes)) {
+    throw new ContractError(400, 'invalid_value', 'watchRegimes 须为阶段数组');
+  }
+  const watchRegimes: TokenRegimePhase[] = [];
+  const seen = new Set<string>();
+  for (const item of input.watchRegimes) {
+    if (typeof item !== 'string' || !(TOKEN_REGIME_PHASES as readonly string[]).includes(item) || item === 'insufficient_data') {
+      throw new ContractError(400, 'invalid_value', 'watchRegimes 包含无效的阶段标识');
+    }
+    if (!seen.has(item)) {
+      seen.add(item);
+      watchRegimes.push(item as TokenRegimePhase);
+    }
+  }
+
+  const cexInflowSingleMinUsd = nullableBounded(input.cexInflowSingleMinUsd, TOKEN_REGIME_ALERT_BOUNDS.cexInflowSingleMinUsd, true);
+  const cexInflow1hNetMinUsd = nullableBounded(input.cexInflow1hNetMinUsd, TOKEN_REGIME_ALERT_BOUNDS.cexInflow1hNetMinUsd, true);
+  if (cexInflowSingleMinUsd !== null && cexInflow1hNetMinUsd !== null && cexInflow1hNetMinUsd < cexInflowSingleMinUsd) {
+    throw new ContractError(400, 'invalid_value', '1 小时滚动净充所门槛不能小于单笔充所门槛');
+  }
+  const oiDrop1hPct = nullableBounded(input.oiDrop1hPct, TOKEN_REGIME_ALERT_BOUNDS.oiDrop1hPct);
+  const oiDrop4hPct = nullableBounded(input.oiDrop4hPct, TOKEN_REGIME_ALERT_BOUNDS.oiDrop4hPct);
+  const fundingCollapseHigh8hPct = requiredBounded(input.fundingCollapseHigh8hPct, TOKEN_REGIME_ALERT_BOUNDS.fundingCollapseHigh8hPct);
+  const fundingCollapseDrop8hPct = requiredBounded(input.fundingCollapseDrop8hPct, TOKEN_REGIME_ALERT_BOUNDS.fundingCollapseDrop8hPct);
+  const cooldownMinutes = requiredBounded(input.cooldownMinutes, TOKEN_REGIME_ALERT_BOUNDS.cooldownMinutes, true);
+
+  return {
+    enabled: input.enabled,
+    regimeSwitchEnabled: input.regimeSwitchEnabled,
+    watchRegimes,
+    cexInflowSingleMinUsd,
+    cexInflow1hNetMinUsd,
+    oiDrop1hPct,
+    oiDrop4hPct,
+    fundingCollapseEnabled: input.fundingCollapseEnabled,
+    fundingCollapseHigh8hPct,
+    fundingCollapseDrop8hPct,
+    cooldownMinutes,
+  };
+}
+
+export function countActiveTokenRegimeAlertRules(config: TokenRegimeAlertConfig): number {
+  let count = 0;
+  if (config.regimeSwitchEnabled && config.watchRegimes.length > 0) count++;
+  if (config.cexInflowSingleMinUsd !== null || config.cexInflow1hNetMinUsd !== null) count++;
+  if (config.oiDrop1hPct !== null || config.oiDrop4hPct !== null) count++;
+  if (config.fundingCollapseEnabled) count++;
+  return count;
+}
+
+export interface TokenRegimeAlertEvalInput {
+  tokenId: string;
+  symbol: string;
+  now: number;
+  price: number | null;
+  /** 确认阶段切换信息（仅在防抖确认或 0 延迟高危切入时提供）。 */
+  regimeSwitch: {
+    from: TokenRegimePhase;
+    to: TokenRegimePhase;
+    prevDurationMs: number | null;
+    evidences: readonly RegimeEvidence[];
+  } | null;
+  /** 近期（如 1h 内）链上流水，已通过 classifyTransferFlow 分类。 */
+  recentTransfers: readonly OnchainTransferRecord[];
+  cexInflow1hNetUsd: number | null;
+  /** 同集合按币 OI 快照（供 1h / 4h 骤降校验）。 */
+  oiNowByVenue: Readonly<Record<string, number | null | undefined>>;
+  oi1hAgoByVenue: Readonly<Record<string, number | null | undefined>>;
+  oi4hAgoByVenue: Readonly<Record<string, number | null | undefined>>;
+  /** 各所资金费率（8h 折算小数），用于费率坍塌校验。 */
+  venueFunding: ReadonlyArray<{
+    exchange: string;
+    current8h: number | null;
+    prev4hAvg8h: number | null;
+  }>;
+}
+
+export interface TokenRegimeAlertEngineOptions {
+  store: TokenRegimeAlertPersistence;
+  robotName?: string | null;
+  notify?: (text: string, card?: FeishuCard) => boolean;
+  sendTest?: (text: string, card?: FeishuCard) => Promise<void>;
+  now?: () => number;
+  log?: (line: string) => void;
+}
+
+export interface TokenRegimeAlertEngine {
+  view(): TokenRegimeAlertsView;
+  summary(): {
+    enabled: boolean;
+    robotAvailable: boolean;
+    robotName: string | null;
+    activeRuleCount: number;
+    recent24hCount: number;
+  };
+  saveConfig(body: unknown): TokenRegimeAlertsView;
+  sendTestCard(): Promise<{ ok: true; robot: string; sentAt: number }>;
+  evaluateToken(input: TokenRegimeAlertEvalInput): TokenRegimeAlertHistoryRow[];
+}
+
+function fmtUsd(value: number): string {
+  const abs = Math.abs(value);
+  const sign = value < 0 ? '-' : '';
+  if (abs >= 1_000_000) return `${sign}$${(abs / 1_000_000).toFixed(2)}M`;
+  if (abs >= 1_000) return `${sign}$${(abs / 1_000).toFixed(1)}k`;
+  return `${sign}$${abs.toFixed(0)}`;
+}
+
+function fmtDuration(ms: number | null): string {
+  if (ms === null || !Number.isFinite(ms) || ms <= 0) return '首次确立';
+  const mins = Math.round(ms / 60_000);
+  if (mins < 60) return `${mins} 分钟`;
+  const hours = mins / 60;
+  if (hours < 48) return `${hours.toFixed(1)} 小时`;
+  return `${(hours / 24).toFixed(1)} 天`;
+}
+
+function templateForRegimeSwitch(to: TokenRegimePhase): { template: FeishuCardTemplate; severity: TokenRegimeAlertSeverity } {
+  if (to === 'distribution_warning') return { template: 'red', severity: 'critical' };
+  if (to === 'accumulation_squeeze' || to === 'controlled_markup') return { template: 'turquoise', severity: 'opportunity' };
+  return { template: 'orange', severity: 'warning' };
+}
+
+export function createTokenRegimeAlertEngine(options: TokenRegimeAlertEngineOptions): TokenRegimeAlertEngine {
+  const { store, notify, sendTest, log } = options;
+  const now = options.now ?? (() => Date.now());
+  const robotName = options.robotName ?? null;
+  const robotAvailable = Boolean(robotName && notify);
+
+  let lastTestAt = 0;
+
+  function loadReportedTxKeys(states: Map<string, TokenRegimeAlertRuleState>): Set<string> {
+    const raw = states.get(META_REPORTED_TX_KEYS)?.meta;
+    if (!raw) return new Set();
+    try {
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? new Set(parsed.filter((s): s is string => typeof s === 'string')) : new Set();
+    } catch {
+      return new Set();
+    }
+  }
+
+  function saveReportedTxKeys(keys: Set<string>, at: number): void {
+    const trimmed = [...keys].slice(-MAX_REPORTED_TX_KEYS);
+    store.upsertAlertState({
+      ruleKey: META_REPORTED_TX_KEYS,
+      lastTriggeredAt: at,
+      meta: JSON.stringify(trimmed),
+      updatedAt: at,
+    });
+  }
+
+  function deliver(
+    tokenId: string,
+    symbol: string,
+    kind: TokenRegimeAlertKind,
+    severity: TokenRegimeAlertSeverity,
+    title: string,
+    plainText: string,
+    card: FeishuCard,
+    at: number,
+  ): TokenRegimeAlertHistoryRow {
+    let delivered: TokenRegimeAlertDelivered = 'no_robot';
+    if (robotAvailable && notify) {
+      try {
+        const queued = notify(plainText, card);
+        delivered = queued ? 'sent' : 'failed';
+      } catch (error) {
+        delivered = 'failed';
+        log?.(`token-regime: 告警入队失败（${symbol}/${kind}）：${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+    const stored = store.appendAlertHistory(
+      {
+        at,
+        tokenId,
+        symbol,
+        kind,
+        severity,
+        message: truncateUtf8(`${title} — ${plainText}`, 600),
+        delivered,
+      },
+      TOKEN_REGIME_ALERT_HISTORY_MAX,
+    );
+    return stored ?? {
+      id: 0,
+      at,
+      tokenId,
+      symbol,
+      kind,
+      severity,
+      message: truncateUtf8(`${title} — ${plainText}`, 600),
+      delivered,
+    };
+  }
+
+  function checkCooldown(states: Map<string, TokenRegimeAlertRuleState>, ruleKey: string, cooldownMs: number, at: number): boolean {
+    const state = states.get(ruleKey);
+    if (!state || state.lastTriggeredAt === null) return true;
+    return at - state.lastTriggeredAt >= cooldownMs;
+  }
+
+  function markTriggered(states: Map<string, TokenRegimeAlertRuleState>, ruleKey: string, at: number, meta: string | null = null): void {
+    const next: TokenRegimeAlertRuleState = { ruleKey, lastTriggeredAt: at, meta, updatedAt: at };
+    states.set(ruleKey, next);
+    store.upsertAlertState(next);
+  }
+
+  return {
+    view(): TokenRegimeAlertsView {
+      const rec = store.getAlertConfig();
+      return {
+        storageAvailable: store.isAvailable(),
+        storageError: store.storageError(),
+        robotAvailable,
+        robotName,
+        revision: rec.revision,
+        updatedAt: rec.updatedAt,
+        config: rec.config,
+        history: store.listAlertHistory(100),
+      };
+    },
+    summary() {
+      const rec = store.getAlertConfig();
+      const at = now();
+      return {
+        enabled: rec.config.enabled,
+        robotAvailable,
+        robotName,
+        activeRuleCount: countActiveTokenRegimeAlertRules(rec.config),
+        recent24hCount: store.countAlertsSince(at - 86_400_000),
+      };
+    },
+    saveConfig(body: unknown): TokenRegimeAlertsView {
+      const parsedBody = exactKeys(body, ['expectedRevision', 'config']);
+      if (
+        typeof parsedBody.expectedRevision !== 'number'
+        || !Number.isInteger(parsedBody.expectedRevision)
+        || parsedBody.expectedRevision < 0
+      ) {
+        throw new ContractError(400, 'invalid_value', 'expectedRevision 须为非负整数');
+      }
+      const config = parseTokenRegimeAlertConfig(parsedBody.config);
+      store.saveAlertConfig(config, parsedBody.expectedRevision, now());
+      return this.view();
+    },
+    async sendTestCard(): Promise<{ ok: true; robot: string; sentAt: number }> {
+      if (!robotName || !sendTest) {
+        throw new ContractError(400, 'no_robot', '未配置飞书监控机器人（secrets.json 缺 feishuMonitor 或 feishu）');
+      }
+      const at = now();
+      const elapsed = at - lastTestAt;
+      if (lastTestAt > 0 && elapsed < TOKEN_REGIME_ALERT_TEST_COOLDOWN_MS) {
+        const waitSec = Math.ceil((TOKEN_REGIME_ALERT_TEST_COOLDOWN_MS - elapsed) / 1000);
+        throw new ContractError(429, 'cooldown', `测试卡片冷却中，请 ${waitSec} 秒后再试`);
+      }
+      const rec = store.getAlertConfig();
+      const title = '币种阶段研判 · 飞书连接测试';
+      const text = `测试卡片已由币种阶段研判模块发出，当前告警${rec.config.enabled ? '已开启' : '未开启'}（${formatFeishuStamp(at)}）。`;
+      const card = buildFeishuCard({
+        template: 'blue',
+        title,
+        subtitle: `${robotName} · ${formatFeishuStamp(at)}`,
+        summary: text,
+        elements: [
+          cardColumns([
+            cardMetric('模块状态', rec.config.enabled ? '告警已开启' : '告警未开启'),
+            cardMetric('激活规则', `${countActiveTokenRegimeAlertRules(rec.config)} / 4 类`),
+          ]),
+          cardDivider(),
+          cardText('本卡片仅用于验证飞书监控机器人连通性，不含任何账户凭据或完整链上地址。', 'notation', 'grey'),
+        ],
+      });
+      await sendTest(text, card);
+      lastTestAt = at;
+      return { ok: true, robot: robotName, sentAt: at };
+    },
+    evaluateToken(input: TokenRegimeAlertEvalInput): TokenRegimeAlertHistoryRow[] {
+      const rec = store.getAlertConfig();
+      const config = rec.config;
+      if (!config.enabled) return [];
+
+      const at = input.now;
+      const cooldownMs = config.cooldownMinutes * 60_000;
+      const states = store.getAlertStates();
+      const emitted: TokenRegimeAlertHistoryRow[] = [];
+
+      // 1. 阶段切换告警
+      if (
+        config.regimeSwitchEnabled
+        && input.regimeSwitch
+        && config.watchRegimes.includes(input.regimeSwitch.to)
+      ) {
+        const ruleKey = `regime_switch:${input.tokenId}:${input.regimeSwitch.to}`;
+        if (checkCooldown(states, ruleKey, cooldownMs, at)) {
+          const fromMeta = REGIME_PHASE_META[input.regimeSwitch.from];
+          const toMeta = REGIME_PHASE_META[input.regimeSwitch.to];
+          const { template, severity } = templateForRegimeSwitch(input.regimeSwitch.to);
+          const title = `[${input.symbol}] 阶段切换：${fromMeta.shortLabel} → ${toMeta.label}`;
+          const topEvidences = input.regimeSwitch.evidences.slice(0, 3).map(e => `• ${e.summary}`);
+          const plain = `${fromMeta.label} → ${toMeta.label}（前阶段驻留 ${fmtDuration(input.regimeSwitch.prevDurationMs)}）。${topEvidences.join(' ')}`;
+          const card = buildFeishuCard({
+            template,
+            title,
+            subtitle: `${formatFeishuStamp(at)} · 币种阶段研判`,
+            summary: plain,
+            elements: [
+              cardColumns([
+                cardMetric('阶段变化', `${fromMeta.shortLabel} → ${toMeta.label}`, {
+                  color: template === 'red' ? 'red' : template === 'turquoise' ? 'blue' : 'orange',
+                }),
+                cardMetric('前阶段驻留', fmtDuration(input.regimeSwitch.prevDurationMs), {
+                  sub: input.price !== null ? `现价 $${input.price.toPrecision(5)}` : undefined,
+                }),
+              ]),
+              cardDivider(),
+              ...topEvidences.map(line => cardText(line, 'normal', 'default')),
+            ],
+          });
+          emitted.push(deliver(input.tokenId, input.symbol, 'regime_switch', severity, title, plain, card, at));
+          markTriggered(states, ruleKey, at, input.regimeSwitch.to);
+        }
+      }
+
+      // 2. 大额充所告警（仅 cex_inflow，已剔除 internal_cex_rebalance，按 chainId:txHash:logIndex 幂等去重）
+      if (config.cexInflowSingleMinUsd !== null || config.cexInflow1hNetMinUsd !== null) {
+        const reportedTxs = loadReportedTxKeys(states);
+        let reportedChanged = false;
+
+        if (config.cexInflowSingleMinUsd !== null) {
+          for (const tx of input.recentTransfers) {
+            if (tx.flowType !== 'cex_inflow') continue;
+            if (tx.usdValue === null || tx.usdValue < config.cexInflowSingleMinUsd) continue;
+            const dedupKey = `${tx.chainId}:${tx.txHash.toLowerCase()}:${tx.logIndex}`;
+            if (reportedTxs.has(dedupKey)) continue;
+            reportedTxs.add(dedupKey);
+            reportedChanged = true;
+
+            const rolePrefix =
+              tx.fromTagType === 'market_maker'
+                ? '【做市商充所】'
+                : tx.fromTagType === 'treasury'
+                  ? '【金库转所】'
+                  : '';
+            const title = `${rolePrefix}[${input.symbol}] 大额充所 ${fmtUsd(tx.usdValue)}`;
+            const targetEx = tx.exchangeName ?? tx.toLabel ?? 'CEX 热钱包';
+            const fromDesc = tx.fromLabel ?? shortHex(tx.fromAddress);
+            const plain = `${fromDesc} 向 ${targetEx} (${shortHex(tx.toAddress)}) 转入 ${Math.round(tx.amountTokens).toLocaleString('en-US')} ${input.symbol}（约 ${fmtUsd(tx.usdValue)}，tx ${shortHex(tx.txHash)}）。`;
+            const card = buildFeishuCard({
+              template: 'red',
+              title,
+              subtitle: `${formatFeishuStamp(at)} · 链 ID ${tx.chainId}`,
+              summary: plain,
+              elements: [
+                cardColumns([
+                  cardMetric('单笔充所金额', fmtUsd(tx.usdValue), { color: 'red' }),
+                  cardMetric('目标交易所', targetEx, { sub: `发送方：${fromDesc}` }),
+                ]),
+                cardDivider(),
+                cardText(`数量：${Math.round(tx.amountTokens).toLocaleString('en-US')} ${input.symbol} · 哈希：${shortHex(tx.txHash)}`, 'notation', 'grey'),
+              ],
+            });
+            emitted.push(deliver(input.tokenId, input.symbol, 'cex_inflow_large', 'critical', title, plain, card, at));
+          }
+          if (reportedChanged) saveReportedTxKeys(reportedTxs, at);
+        }
+
+        if (
+          config.cexInflow1hNetMinUsd !== null
+          && input.cexInflow1hNetUsd !== null
+          && input.cexInflow1hNetUsd >= config.cexInflow1hNetMinUsd
+        ) {
+          const ruleKey = `cex_inflow_1h:${input.tokenId}`;
+          if (checkCooldown(states, ruleKey, cooldownMs, at)) {
+            const title = `[${input.symbol}] 近 1 小时滚动净充所 ${fmtUsd(input.cexInflow1hNetUsd)}`;
+            const plain = `已剔除 CEX 内部归集，近 1h 净充所 ${fmtUsd(input.cexInflow1hNetUsd)} 超过阈值 ${fmtUsd(config.cexInflow1hNetMinUsd)}。`;
+            const card = buildFeishuCard({
+              template: 'red',
+              title,
+              subtitle: `${formatFeishuStamp(at)} · 链上 1h 滚动净充所`,
+              summary: plain,
+              elements: [
+                cardColumns([
+                  cardMetric('1h 净充所', fmtUsd(input.cexInflow1hNetUsd), { color: 'red' }),
+                  cardMetric('设定门槛', fmtUsd(config.cexInflow1hNetMinUsd)),
+                ]),
+                cardDivider(),
+                cardText('仅统计非 CEX 地址流向交易所热/冷钱包的净额，CEX 内部归集已自动剔除。', 'notation', 'grey'),
+              ],
+            });
+            emitted.push(deliver(input.tokenId, input.symbol, 'cex_inflow_large', 'critical', title, plain, card, at));
+            markTriggered(states, ruleKey, at, String(Math.round(input.cexInflow1hNetUsd)));
+          }
+        }
+      }
+
+      // 3. 按币 OI 骤降告警（强制同集合比较 + 至少 1 家主流所单独确认下跌 >= 10%）
+      const oiChecks: Array<{ window: '1h' | '4h'; thresholdPct: number | null; prev: Readonly<Record<string, number | null | undefined>> }> = [
+        { window: '1h', thresholdPct: config.oiDrop1hPct, prev: input.oi1hAgoByVenue },
+        { window: '4h', thresholdPct: config.oiDrop4hPct, prev: input.oi4hAgoByVenue },
+      ];
+      for (const chk of oiChecks) {
+        if (chk.thresholdPct === null) continue;
+        const cmp = compareSameVenueOi(chk.prev, input.oiNowByVenue);
+        if (cmp.sharedVenues.length === 0 || cmp.changePct === null) continue;
+        if (cmp.changePct > -chk.thresholdPct) continue;
+        const venueConfirmed = Object.values(cmp.perVenueChangePct).some(delta => delta <= -10);
+        if (!venueConfirmed) continue;
+
+        const ruleKey = `oi_drop_${chk.window}:${input.tokenId}`;
+        if (checkCooldown(states, ruleKey, cooldownMs, at)) {
+          const breakdown = cmp.sharedVenues
+            .map(v => `${v} ${(cmp.perVenueChangePct[v] ?? 0).toFixed(1)}%`)
+            .join('，');
+          const title = `[${input.symbol}] ${chk.window} 按币 OI 骤降 ${cmp.changePct.toFixed(1)}%`;
+          const plain = `同集合（${cmp.sharedVenues.join('+')}）按币 OI ${chk.window} 变化 ${cmp.changePct.toFixed(1)}%（阈值 -${chk.thresholdPct}%），分所：${breakdown}。`;
+          const card = buildFeishuCard({
+            template: 'red',
+            title,
+            subtitle: `${formatFeishuStamp(at)} · 同集合按币 OI 监测`,
+            summary: plain,
+            elements: [
+              cardColumns([
+                cardMetric(`${chk.window} OI 跌幅`, `${cmp.changePct.toFixed(1)}%`, { color: 'red' }),
+                cardMetric('同集合覆盖所', cmp.sharedVenues.join(' + '), { sub: `触发阈值 -${chk.thresholdPct}%` }),
+              ]),
+              cardDivider(),
+              cardText(`分所明细：${breakdown}`, 'normal', 'default'),
+            ],
+          });
+          emitted.push(deliver(input.tokenId, input.symbol, 'oi_sharp_drop', 'critical', title, plain, card, at));
+          markTriggered(states, ruleKey, at, cmp.changePct.toFixed(2));
+        }
+      }
+
+      // 4. 资金费率坍塌告警（至少 2 所或该币唯一主所确认从高位骤降至 <= +0.005%/8h）
+      if (config.fundingCollapseEnabled && input.venueFunding.length > 0) {
+        const highThreshold = config.fundingCollapseHigh8hPct / 100;
+        const dropThreshold = config.fundingCollapseDrop8hPct / 100;
+        const validVenues = input.venueFunding.filter(
+          v => v.current8h !== null && v.prev4hAvg8h !== null && Number.isFinite(v.current8h) && Number.isFinite(v.prev4hAvg8h),
+        );
+        const collapsed = validVenues.filter(
+          v =>
+            v.prev4hAvg8h! >= highThreshold
+            && v.prev4hAvg8h! - v.current8h! >= dropThreshold
+            && v.current8h! <= 0.00005,
+        );
+        const minConfirm = validVenues.length >= 2 ? 2 : 1;
+        if (validVenues.length > 0 && collapsed.length >= minConfirm) {
+          const ruleKey = `funding_collapse:${input.tokenId}`;
+          if (checkCooldown(states, ruleKey, cooldownMs, at)) {
+            const detail = collapsed
+              .map(v => `${v.exchange} ${(v.prev4hAvg8h! * 100).toFixed(3)}%→${(v.current8h! * 100).toFixed(3)}%`)
+              .join('，');
+            const title = `[${input.symbol}] 高位资金费率坍塌（${collapsed.length} 所确认）`;
+            const plain = `8h 折算资金费率从高位骤降：${detail}。`;
+            const card = buildFeishuCard({
+              template: 'orange',
+              title,
+              subtitle: `${formatFeishuStamp(at)} · 多所费率坍塌监测`,
+              summary: plain,
+              elements: [
+                cardColumns([
+                  cardMetric('确认交易所', `${collapsed.length} / ${validVenues.length} 所`, { color: 'orange' }),
+                  cardMetric('设定基线/落差', `≥+${config.fundingCollapseHigh8hPct}% / ≥${config.fundingCollapseDrop8hPct}%`),
+                ]),
+                cardDivider(),
+                cardText(`明细：${detail}`, 'normal', 'default'),
+              ],
+            });
+            emitted.push(deliver(input.tokenId, input.symbol, 'funding_collapse', 'warning', title, plain, card, at));
+            markTriggered(states, ruleKey, at, detail);
+          }
+        }
+      }
+
+      return emitted;
+    },
+  };
+}

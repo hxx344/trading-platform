@@ -6,7 +6,7 @@ import type { CexWickTab } from './cex-wick-form.ts';
 import type { ApyxTab } from './apyx-exec-form.ts';
 import type { ExDivTab } from './exdiv-arb-form.ts';
 import { nativePair } from './native-spread-form.ts';
-export type Route = { page: 'native-spread'; pair: NativePair | null } | { page: 'status' } | { page: 'logs' } | { page: 'feishu-alerts' } | { page: 'settings' } | { page: 'daily-report' } | { page: 'oil' } | { page: 'hynix' } | { page: 'goldoil' } | { page: 'options'; tab: 'desk' | 'positions' | 'orders' | 'performance' | 'rfq' | 'iv' | 'ai' } | { page: 'monitor' } | { page: 'asset' } | { page: 'positions' } | { page: 'news' } | { page: 'var-screener' } | { page: 'varlighter'; tab: VarLighterTab } | { page: 'mev'; tab: MevTab } | { page: 'chain-arb' } | { page: 'apyx'; tab: ApyxTab } | { page: 'cap-yt' } | { page: 'fundingbook'; tab: FundingBookTab } | { page: 'cex-wick'; tab: CexWickTab } | { page: 'exdiv-arb'; tab: ExDivTab };
+export type Route = { page: 'native-spread'; pair: NativePair | null } | { page: 'status' } | { page: 'logs' } | { page: 'feishu-alerts' } | { page: 'settings' } | { page: 'daily-report' } | { page: 'oil' } | { page: 'hynix' } | { page: 'goldoil' } | { page: 'options'; tab: 'desk' | 'positions' | 'orders' | 'performance' | 'rfq' | 'iv' | 'ai' } | { page: 'monitor' } | { page: 'asset' } | { page: 'positions' } | { page: 'news' } | { page: 'var-screener' } | { page: 'token-regime'; tokenId: string | null } | { page: 'varlighter'; tab: VarLighterTab } | { page: 'mev'; tab: MevTab } | { page: 'chain-arb' } | { page: 'apyx'; tab: ApyxTab } | { page: 'cap-yt' } | { page: 'fundingbook'; tab: FundingBookTab } | { page: 'cex-wick'; tab: CexWickTab } | { page: 'exdiv-arb'; tab: ExDivTab };
 const CEX_WICK_ROUTE_TABS: readonly CexWickTab[] = ['universe', 'settings', 'history'];
 const EXDIV_ROUTE_TABS: readonly ExDivTab[] = ['desk', 'positions', 'settings'];
 const APYX_ROUTE_TABS: readonly ApyxTab[] = ['trade', 'wallet', 'history', 'flash-loop'];
@@ -37,6 +37,9 @@ export function parseRoute(hash: string): Route {
   if (hash === '#/options/ai') return { page: 'options', tab: 'ai' };
   if (hash === '#/news') return { page: 'news' };
   if (hash === '#/var-screener') return { page: 'var-screener' };
+  if (hash === '#/token-regime' || hash === '#/token-regime/') return { page: 'token-regime', tokenId: null };
+  const tokenRegimeMatch = /^#\/token-regime\/([a-zA-Z0-9_-]{1,64})$/.exec(hash);
+  if (tokenRegimeMatch) return { page: 'token-regime', tokenId: tokenRegimeMatch[1]! };
   // DEX 价差七个页签：总览、实盘、设置、自适应套利（v0.237.0 精简）、预测挂单与下单测速（v0.238.0 加回）、资产（v0.249.0，原账户资产地址）；其余已去掉的子页（剥头皮、标的详情、领先测速、模拟盘）与未知 ?tab= 旧链接都回到总览。
   if (hash === '#/varlighter' || hash.startsWith('#/varlighter/') || hash.startsWith('#/varlighter?')) {
     const tab = hash.startsWith('#/varlighter?') ? new URLSearchParams(hash.slice('#/varlighter?'.length)).get('tab') : hash.slice('#/varlighter/'.length);

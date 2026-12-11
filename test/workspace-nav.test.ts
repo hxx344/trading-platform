@@ -9,7 +9,7 @@ test('every address keeps its entry and gets the workspace of the plan', () => {
   const cases: [string, NavEntry, string][] = [
     // The ASTER pairs were retired (docs/pair-removal.md): the default page and every unknown address is 运行状态.
     ['', 'status', '系统'], ['#/', 'status', '系统'], ['#/pair/xau', 'status', '系统'], ['#/pair/', 'status', '系统'],
-    ['#/asset', 'asset', '总览与资产'], ['#/positions', 'positions', '总览与资产'], ['#/daily-report', 'daily-report', '总览与资产'], ['#/monitor', 'monitor', '市场与机会'], ['#/oil', 'oil', '交易中心'], ['#/hynix', 'hynix', '交易中心'], ['#/goldoil', 'goldoil', '交易中心'],
+    ['#/asset', 'asset', '总览与资产'], ['#/positions', 'positions', '总览与资产'], ['#/daily-report', 'daily-report', '总览与资产'], ['#/monitor', 'monitor', '市场与机会'], ['#/token-regime', 'token-regime', '市场与机会'], ['#/token-regime/ondo', 'token-regime', '市场与机会'], ['#/oil', 'oil', '交易中心'], ['#/hynix', 'hynix', '交易中心'], ['#/goldoil', 'goldoil', '交易中心'],
     ['#/native-spread', 'native-spread', '交易中心'], ['#/native-spread/BTCUSDT/binance/okx', 'native-spread', '交易中心'], ['#/native-spread/KAITOUSDT/binance/variational', 'native-spread', '交易中心'],
     ['#/varlighter', 'varlighter', '交易中心'], ['#/varlighter/detail/var:AAPL|rh:AAPL', 'varlighter', '交易中心'], ['#/varlighter/paper', 'varlighter', '交易中心'], ['#/varlighter/ready', 'varlighter', '交易中心'],
     ['#/cex-wick', 'cex-wick', '交易中心'], ['#/cex-wick/universe', 'cex-wick', '交易中心'], ['#/cex-wick/settings', 'cex-wick', '交易中心'], ['#/cex-wick/history', 'cex-wick', '交易中心'], ['#/cex-wick/unknown', 'status', '系统'],

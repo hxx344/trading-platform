@@ -1,0 +1,540 @@
+// 币种阶段与见顶见底研判（tokenRegime）核心单元测试：
+// 覆盖 6 阶段状态机 + 防抖 + 0 延迟高危派发例外、同集合按币 OI 防缺腿误报、CEX 内部归集剔除、
+// L214 续录保护、Blockscout 401/429 冷却降级 RPC Multicall3、SQLite 损坏降级、会话鉴权与只读令牌 403。
+import assert from 'node:assert/strict';
+import { writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import test from 'node:test';
+import { encodeAddress, encodeCall, encodeUint256 } from '../src/apyx/abi.ts';
+import { ContractError } from '../src/contracts.ts';
+import { registerModuleHttp } from '../src/module-routes.ts';
+import { createReadTokens, READ_SCOPES } from '../src/read-token.ts';
+import { createTokenRegimeClients } from '../src/token-regime/clients.ts';
+import { BUILTIN_CEX_SEEDS, TOKEN_REGIME_DB_FILE, validBlockscoutUrl } from '../src/token-regime/contracts.ts';
+import { createTokenRegimeFeed } from '../src/token-regime/feed.ts';
+import { tokenRegimeHttp } from '../src/token-regime/http.ts';
+import { createTokenRegimeStore } from '../src/token-regime/store.ts';
+import {
+  applyRegimeDebounce,
+  classifyTransferFlow,
+  compareSameVenueOi,
+  evaluateTokenRegime,
+  type RegimeEvaluationInput,
+} from '../src/token-regime/types.ts';
+import { createExecutorServer } from './executor-http-fixture.ts';
+import { createHarness } from './harness.ts';
+import { closeServer, listenServer, loginCookie } from './helpers/http-server.ts';
+import { withTempDir } from './helpers/temp-dir.ts';
+
+function baseEvalInput(overrides: Partial<RegimeEvaluationInput> = {}): RegimeEvaluationInput {
+  return {
+    symbol: 'TEST',
+    now: Date.UTC(2026, 11, 11, 12, 0, 0),
+    price: 1.0,
+    pricePercentile14d: 50,
+    drawdownFromHighPct: 10,
+    gainFromLowPct: 30,
+    change1hPct: 0.5,
+    change24hPct: 1.0,
+    change7dPct: 5.0,
+    aboveShortMa: true,
+    historyBarsCount: 48,
+    oiSharedVenues: ['binance', 'okx'],
+    oiChange1hPct: 1,
+    oiChange4hPct: 2,
+    oiChange24hPct: 4,
+    fundingRate8h: 0.0001,
+    fundingPrev4hAvg8h: 0.0001,
+    fundingSpreadAnnPct: 10,
+    fundingVenueCount: 3,
+    hasOnchainBinding: true,
+    cexInflow24hUsd: 20_000,
+    cexNetInflow24hUsd: 5_000,
+    cexInflow1hUsd: 0,
+    mmOrTreasuryInflow24hUsd: 0,
+    internalCexRebalanceCount24h: 0,
+    top10HolderPct: 48,
+    dexSellShareH1: 0.48,
+    dexLiquidityChange24hPct: 1,
+    tvlFdvRatio: 0.15,
+    realUnlock7dTokens: 0,
+    realUnlock7dPct: null,
+    nominalUnlock7dTokens: 0,
+    realUnlockRecipientOutflowUsd: 0,
+    ...overrides,
+  };
+}
+
+test('6 阶段状态机：精准识别全部 6 阶段 + 样本不足 + 假内部解锁不计外部抛压', () => {
+  // 0. 样本不足
+  const insuff = evaluateTokenRegime(baseEvalInput({ pricePercentile14d: null, historyBarsCount: 2 }));
+  assert.equal(insuff.candidate, 'insufficient_data');
+
+  // 1. 高位派发预警（大额充所 + 同集合 OI 骤降 => urgentDistribution=true）
+  const dist = evaluateTokenRegime(baseEvalInput({
+    pricePercentile14d: 82,
+    aboveShortMa: false,
+    change24hPct: -1.2,
+    oiChange4hPct: -16.5,
+    cexNetInflow24hUsd: 320_000,
+    mmOrTreasuryInflow24hUsd: 280_000,
+    internalCexRebalanceCount24h: 3,
+    nominalUnlock7dTokens: 5_000_000,
+  }));
+  assert.equal(dist.candidate, 'distribution_warning');
+  assert.equal(dist.urgentDistribution, true);
+  assert.ok(dist.evidences.some(e => e.summary.includes('已剔除 3 笔 CEX 内部归集')));
+  assert.ok(dist.evidences.some(e => e.stance === 'neutral' && e.summary.includes('假内部解锁')));
+
+  // 2. 高位洗盘（高位回撤但无充所、无坍塌）
+  const wash = evaluateTokenRegime(baseEvalInput({
+    pricePercentile14d: 70,
+    drawdownFromHighPct: 14,
+    cexNetInflow24hUsd: -20_000,
+    oiChange4hPct: -2,
+    fundingRate8h: 0.00008,
+  }));
+  assert.equal(wash.candidate, 'high_washout');
+
+  // 3. 控盘主升（突破上行 + 同集合 OI 抬升 + 无充所）
+  const markup = evaluateTokenRegime(baseEvalInput({
+    pricePercentile14d: 78,
+    drawdownFromHighPct: 2,
+    change24hPct: 9.5,
+    change7dPct: 28,
+    aboveShortMa: true,
+    oiChange24hPct: 18,
+    cexNetInflow24hUsd: -110_000,
+    fundingRate8h: 0.00012,
+  }));
+  assert.equal(markup.candidate, 'controlled_markup');
+
+  // 4. 筑底/轧空温床（低位 + 深负费率 + OI 逆势上升）
+  const squeeze = evaluateTokenRegime(baseEvalInput({
+    pricePercentile14d: 18,
+    drawdownFromHighPct: 45,
+    change24hPct: 0.8,
+    fundingRate8h: -0.00065,
+    oiChange24hPct: 19.4,
+    cexNetInflow24hUsd: -95_000,
+  }));
+  assert.equal(squeeze.candidate, 'accumulation_squeeze');
+
+  // 5. 脉冲反抽（低位急拉 + OI 明显下降 + 充所/卖压）
+  const bounce = evaluateTokenRegime(baseEvalInput({
+    pricePercentile14d: 35,
+    drawdownFromHighPct: 38,
+    change24hPct: 12.4,
+    oiChange4hPct: -8.5,
+    dexSellShareH1: 0.64,
+  }));
+  assert.equal(bounce.candidate, 'dead_cat_bounce');
+
+  // 6. 阴跌寻底（兜底）
+  const down = evaluateTokenRegime(baseEvalInput({
+    pricePercentile14d: 12,
+    drawdownFromHighPct: 60,
+    change24hPct: -4.5,
+    change7dPct: -22,
+    aboveShortMa: false,
+    oiChange24hPct: -4,
+    fundingRate8h: -0.00005,
+  }));
+  assert.equal(down.candidate, 'downtrend_bottoming');
+});
+
+test('防抖状态机：常规切换需连续 2 轮，高危派发（充所+OI骤降）0 延迟立即迁移', () => {
+  const t0 = 1_700_000_000_000;
+  let state = { confirmed: 'controlled_markup' as const, confirmedSince: t0 - 3_600_000, pendingCandidate: null, pendingCount: 0 };
+
+  const washEval = evaluateTokenRegime(baseEvalInput({ pricePercentile14d: 70, drawdownFromHighPct: 12, cexNetInflow24hUsd: 0 }));
+  assert.equal(washEval.candidate, 'high_washout');
+
+  // 第 1 轮命中高位洗盘：暂不切换，pendingCount = 1
+  const r1 = applyRegimeDebounce(state, washEval, t0, 2);
+  assert.equal(r1.switched, false);
+  assert.equal(r1.next.confirmed, 'controlled_markup');
+  assert.equal(r1.next.pendingCount, 1);
+
+  // 第 2 轮连续命中：正式切换
+  const r2 = applyRegimeDebounce(r1.next, washEval, t0 + 300_000, 2);
+  assert.equal(r2.switched, true);
+  assert.equal(r2.fromRegime, 'controlled_markup');
+  assert.equal(r2.toRegime, 'high_washout');
+  assert.equal(r2.next.confirmed, 'high_washout');
+
+  // 高危例外：大额充所 + OI 骤降切入 distribution_warning -> 0 延迟立即确认
+  const urgentEval = evaluateTokenRegime(baseEvalInput({
+    pricePercentile14d: 88,
+    aboveShortMa: false,
+    oiChange4hPct: -18,
+    cexNetInflow24hUsd: 400_000,
+    mmOrTreasuryInflow24hUsd: 350_000,
+  }));
+  assert.equal(urgentEval.urgentDistribution, true);
+  const rUrgent = applyRegimeDebounce(r2.next, urgentEval, t0 + 600_000, 2);
+  assert.equal(rUrgent.switched, true);
+  assert.equal(rUrgent.toRegime, 'distribution_warning');
+});
+
+test('同集合按币 OI 比较：单所断源缺腿绝不误报 OI 骤降', () => {
+  // 上一轮有 binance(100)+okx(100)+bybit(100)=300；本轮 bybit 超时缺失，binance(102)+okx(98)=200
+  const cmp = compareSameVenueOi(
+    { binance: 100, okx: 100, bybit: 100 },
+    { binance: 102, okx: 98 },
+  );
+  assert.deepEqual(cmp.sharedVenues, ['binance', 'okx']);
+  assert.equal(cmp.prevTotal, 200);
+  assert.equal(cmp.currTotal, 200);
+  assert.equal(cmp.changePct, 0);
+});
+
+test('CEX 内部归集剔除：cex_hot <-> cex_cold / cex_hot 归类为 internal_cex_rebalance', () => {
+  assert.equal(classifyTransferFlow('cex_hot', 'cex_cold'), 'internal_cex_rebalance');
+  assert.equal(classifyTransferFlow('cex_hot', 'cex_hot'), 'internal_cex_rebalance');
+  assert.equal(classifyTransferFlow('market_maker', 'cex_hot'), 'cex_inflow');
+  assert.equal(classifyTransferFlow(null, 'cex_hot'), 'cex_inflow');
+  assert.equal(classifyTransferFlow('cex_hot', 'whale'), 'cex_outflow');
+  assert.equal(classifyTransferFlow('whale', 'dex_pool'), 'peer_transfer');
+});
+
+test('SQLite L214 续录保护与损坏文件降级为只读内存态（写接口返回 503）', async () => {
+  await withTempDir('tp-tr-store-', async dir => {
+    const store = createTokenRegimeStore({ dir });
+    store.saveWatchedToken({ id: 'cap', symbol: 'CAP', chains: [] }, 1000);
+    // 写入 10000、20000 两个桶
+    store.upsertPerpBars([
+      { tokenId: 'cap', exchange: 'binance', interval: '1h', bucketTs: 10_000, closePrice: 0.04, oiCoin: 100, oiUsd: 4, fundingRate8h: 0, volumeUsd: 10 },
+      { tokenId: 'cap', exchange: 'binance', interval: '1h', bucketTs: 20_000, closePrice: 0.05, oiCoin: 120, oiUsd: 6, fundingRate8h: 0, volumeUsd: 10 },
+    ]);
+    assert.equal(store.getMaxPerpBucketTs('cap', 'binance', '1h'), 20_000);
+
+    // L214：尝试倒退覆写已闭合旧桶 10_000，应被拒绝保持原值 0.04
+    const written = store.upsertPerpBars([
+      { tokenId: 'cap', exchange: 'binance', interval: '1h', bucketTs: 10_000, closePrice: 999, oiCoin: 999, oiUsd: 999, fundingRate8h: 0, volumeUsd: 10 },
+    ]);
+    assert.equal(written, 0);
+    const bars = store.queryPerpBars('cap', '1h', 0, 30_000);
+    assert.equal(bars.find(b => b.bucketTs === 10_000)?.closePrice, 0.04);
+    store.close();
+  });
+
+  // 损坏数据库文件：自动降级内存只读，不抛出启动异常，写操作抛 503 storage_unavailable
+  await withTempDir('tp-tr-corrupt-', async dir => {
+    writeFileSync(join(dir, TOKEN_REGIME_DB_FILE), 'NOT-A-VALID-SQLITE-DATABASE');
+    const store = createTokenRegimeStore({ dir, log: () => {} });
+    assert.equal(store.status().degraded, true);
+    assert.deepEqual(store.listWatchedTokens(), []);
+    assert.throws(
+      () => store.saveWatchedToken({ symbol: 'ONDO', chains: [] }, Date.now()),
+      err => err instanceof ContractError && err.status === 503 && err.code === 'storage_unavailable',
+    );
+    store.close();
+  });
+});
+
+test('Blockscout 401/429 自动冷却并无条件降级至公共 EVM RPC Multicall3', async () => {
+  let bsCalls = 0;
+  let rpcCalls = 0;
+  const holderAddr = '0x1111111111111111111111111111111111111111';
+  const tokenAddr = '0x2222222222222222222222222222222222222222';
+
+  // 构造最小合法 Multicall3 aggregate3 返回（2 条：totalSupply=1000e18, balanceOf=250e18）
+  function buildAggregate3Reply(results: Array<{ success: boolean; dataHex: string }>): string {
+    const tuples = results.map(r => {
+      const clean = r.dataHex.replace(/^0x/, '');
+      const byteLen = clean.length / 2;
+      const pad = (64 - (clean.length % 64)) % 64;
+      return encodeUint256(r.success ? 1n : 0n) + encodeUint256(64n) + encodeUint256(BigInt(byteLen)) + clean + '0'.repeat(pad);
+    });
+    let offset = results.length * 32;
+    const offsets = tuples.map(t => {
+      const o = encodeUint256(BigInt(offset));
+      offset += t.length / 2;
+      return o;
+    });
+    return `0x${encodeUint256(32n)}${encodeUint256(BigInt(results.length))}${offsets.join('')}${tuples.join('')}`;
+  }
+
+  const multicallHex = buildAggregate3Reply([
+    { success: true, dataHex: encodeUint256(1000n * 10n ** 18n) },
+    { success: true, dataHex: encodeUint256(250n * 10n ** 18n) },
+  ]);
+
+  const clients = createTokenRegimeClients({
+    rpcUrls: { 1: ['https://mock-rpc.local'] },
+    fetchImpl: async (url: string) => {
+      if (url.includes('blockscout.com')) {
+        bsCalls++;
+        return new Response(JSON.stringify({ message: 'Unauthorized' }), { status: 401 });
+      }
+      if (url.includes('mock-rpc.local')) {
+        rpcCalls++;
+        return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: multicallHex }), { status: 200 });
+      }
+      return new Response('{}', { status: 404 });
+    },
+  });
+
+  const first = await clients.fetchHolders({
+    chainId: 1,
+    tokenAddress: tokenAddr,
+    decimals: 18,
+    fallbackAddresses: [holderAddr],
+  });
+  assert.equal(first.ok, true);
+  assert.equal(first.sourceMode, 'rpc_multicall3');
+  assert.equal(first.totalSupply, 1000);
+  assert.equal(first.holders[0]?.address, holderAddr);
+  assert.equal(first.holders[0]?.sharePct, 25);
+  assert.ok(first.blockscoutCooldownUntil !== null);
+  assert.ok(bsCalls >= 1);
+  assert.equal(rpcCalls, 1);
+
+  // 第二次调用在冷却期内应直接跳过 Blockscout，直接走 Multicall3
+  const prevBs = bsCalls;
+  const second = await clients.fetchHolders({
+    chainId: 1,
+    tokenAddress: tokenAddr,
+    decimals: 18,
+    fallbackAddresses: [holderAddr],
+  });
+  assert.equal(second.sourceMode, 'rpc_multicall3');
+  assert.equal(bsCalls, prevBs, '冷却期内不应再打 Blockscout');
+  assert.equal(rpcCalls, 2);
+  await clients.close();
+});
+
+test('HTTP 会话鉴权铁律：网页会话 200，只读令牌一律 403 read_only，且标签写入立即重算 CEX 净流入', async () => {
+  await withTempDir('tp-tr-http-', async dir => {
+    const now = Date.UTC(2026, 11, 11, 12, 0, 0);
+    const store = createTokenRegimeStore({ dir });
+    const feed = createTokenRegimeFeed({
+      dir,
+      store,
+      now: () => now,
+      clients: {
+        fetchBulkPerpMarkets: async () => ({ rows: [], venueStatus: {} }),
+        fetchBinanceOpenInterestBatch: async () => new Map(),
+        fetchTokenPerpHistory: async () => [],
+        scanErc20Transfers: async () => ({ ok: true, events: [], lastBlock: 1, lastBlockHash: null, reorgDetected: false, truncated: false, endpointLabel: 'mock', error: null }),
+        fetchHolders: async () => ({ ok: true, sourceMode: 'rpc_multicall3', totalSupply: null, holders: [], error: null, blockscoutCooldownUntil: null }),
+        fetchDexScreenerBatch: async () => ({ byAddress: new Map(), error: null }),
+        fetchLlamaValuation: async () => ({ ok: true, tvlUsd: null, fdvUsd: null, mcapUsd: null, source: 'mock', error: null }),
+        searchCandidates: async q => ({ query: q, contracts: [], protocols: [], errors: [] }),
+        getCooldownSnapshot: () => ({}),
+        close: async () => {},
+      },
+    });
+
+    const harness = createHarness();
+    const readTokens = createReadTokens({ dir, now: () => now, log: () => {} });
+    const server = createExecutorServer({
+      executor: harness.ex,
+      accessToken: 'tr-session-token',
+      readTokens,
+      moduleHttp: registerModuleHttp([tokenRegimeHttp({
+        state: opts => feed.stateView(opts),
+        detail: (id, r, iv, opts) => feed.detailView(id, r, iv, opts),
+        search: (q, sig) => feed.searchCandidates(q, sig),
+        refresh: (tid, sig) => feed.refreshNow(tid, sig),
+        saveWatchedToken: inp => feed.saveWatchedToken(inp),
+        deleteWatchedToken: id => feed.deleteWatchedToken(id),
+        saveAddressTag: inp => feed.saveAddressTag(inp),
+        deleteAddressTag: (cid, addr, tid) => feed.deleteAddressTag(cid, addr, tid),
+        saveUnlockEvent: inp => feed.saveUnlockEvent(inp),
+        deleteUnlockEvent: id => feed.deleteUnlockEvent(id),
+        alertsView: () => feed.alertsView(),
+        saveAlerts: body => feed.saveAlerts(body),
+        testAlert: () => feed.testAlert(),
+      })]),
+    });
+
+    const { base } = await listenServer(server);
+    try {
+      const cookie = await loginCookie(base, 'tr-session-token');
+
+      // 网页会话访问 state => 200
+      const okRes = await fetch(`${base}/api/token-regime/state`, { headers: { cookie } });
+      assert.equal(okRes.status, 200);
+
+      // 生成只读令牌，验证全部 /api/token-regime/* 均返回 403
+      const genRes = await fetch(`${base}/api/read-token/generate`, {
+        method: 'POST',
+        headers: { cookie, 'content-type': 'application/json', 'x-pa-executor': '1' },
+        body: JSON.stringify({ name: 'readonly-test', scopes: [...READ_SCOPES] }),
+      });
+      const { token: bearer } = await genRes.json() as { token: string };
+      for (const path of ['/api/token-regime/state', '/api/token-regime/detail?id=cap', '/api/token-regime/alerts', '/api/token-regime/search?q=CAP']) {
+        const deny = await fetch(`${base}${path}`, { headers: { authorization: `Bearer ${bearer}` } });
+        assert.equal(deny.status, 403, `只读令牌访问 ${path} 必须 403`);
+      }
+
+      // 通过会话新增观察币并插入一笔转账，再给发送方打 CEX 标签 -> 自动变成 internal_cex_rebalance
+      const saveTokenRes = await fetch(`${base}/api/token-regime/watchlist/save`, {
+        method: 'POST',
+        headers: { cookie, 'content-type': 'application/json', 'x-pa-executor': '1' },
+        body: JSON.stringify({
+          id: 'cap',
+          symbol: 'CAP',
+          chains: [{ chainId: 1, tokenAddress: '0x99991c6aabba5a096f24f250b73580f5179b9999', decimals: 18 }],
+        }),
+      });
+      assert.equal(saveTokenRes.status, 200);
+
+      const unknownSender = '0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+      store.insertOnchainTransfers([{
+        chainId: 1,
+        tokenId: 'cap',
+        tokenAddress: '0x99991c6aabba5a096f24f250b73580f5179b9999',
+        txHash: `0x${'12'.repeat(32)}`,
+        logIndex: 0,
+        blockNumber: 100,
+        timestamp: now - 60_000,
+        fromAddress: unknownSender,
+        toAddress: BUILTIN_CEX_SEEDS[0]!.address,
+        amountTokens: 1_000_000,
+        usdValue: 80_000,
+        flowType: 'cex_inflow',
+        fromTagType: null,
+        fromLabel: null,
+        toTagType: 'cex_hot',
+        toLabel: BUILTIN_CEX_SEEDS[0]!.label,
+        exchangeName: 'Binance',
+      }]);
+      let detail = await (await fetch(`${base}/api/token-regime/detail?id=cap`, { headers: { cookie } })).json() as { onchain: { cexNetInflow24hUsd: number; internalRebalanceCount24h: number } };
+      assert.equal(detail.onchain.cexNetInflow24hUsd, 80_000);
+      assert.equal(detail.onchain.internalRebalanceCount24h, 0);
+
+      // 给发送方手动打上 cex_hot 标签 -> 重算后应剔除为 internal_cex_rebalance，净流入归 0
+      const tagRes = await fetch(`${base}/api/token-regime/tags/save`, {
+        method: 'POST',
+        headers: { cookie, 'content-type': 'application/json', 'x-pa-executor': '1' },
+        body: JSON.stringify({
+          chainId: 1,
+          address: unknownSender,
+          tokenId: 'cap',
+          tagType: 'cex_hot',
+          label: 'Binance 归集地址',
+          exchangeName: 'Binance',
+        }),
+      });
+      assert.equal(tagRes.status, 200);
+      detail = await (await fetch(`${base}/api/token-regime/detail?id=cap`, { headers: { cookie } })).json() as { onchain: { cexNetInflow24hUsd: number; internalRebalanceCount24h: number } };
+      assert.equal(detail.onchain.cexNetInflow24hUsd, 0);
+      assert.equal(detail.onchain.internalRebalanceCount24h, 1);
+    } finally {
+      await closeServer(server);
+      feed.close();
+      harness.dispose();
+    }
+  });
+});
+
+test('验收回归：读接口不推进防抖/不吞告警、同集合 OI 缺腿桶置 null、兜底跨所费率差与 Blockscout SSRF 防护', async () => {
+  // 1. validBlockscoutUrl 拒绝回环与私有内网地址
+  assert.equal(validBlockscoutUrl('https://eth.blockscout.com'), true);
+  assert.equal(validBlockscoutUrl('https://127.0.0.1:8443'), false);
+  assert.equal(validBlockscoutUrl('https://localhost/api'), false);
+  assert.equal(validBlockscoutUrl('https://169.254.169.254/latest'), false);
+  assert.equal(validBlockscoutUrl('https://10.0.0.5'), false);
+  assert.equal(validBlockscoutUrl('https://192.168.1.1'), false);
+  assert.equal(validBlockscoutUrl('https://[::1]'), false);
+
+  await withTempDir('tp-tr-accept-', async dir => {
+    const t0 = Date.UTC(2026, 11, 11, 12, 0, 0);
+    let nowVal = t0;
+    const store = createTokenRegimeStore({ dir });
+    store.saveWatchedToken({ id: 'strn', symbol: 'STRN', chains: [] }, t0 - 86_400_000);
+    // 预置 binance + okx 历史，但倒数第 2 桶故意缺 okx（模拟单所断源）
+    const hour = 3_600_000;
+    const baseTs = Math.floor(t0 / hour) * hour;
+    const bars = [];
+    for (let i = 28; i >= 0; i--) {
+      const ts = baseTs - i * hour;
+      const price = 1 + (28 - i) * 0.02;
+      bars.push({ tokenId: 'strn', exchange: 'binance', interval: '1h' as const, bucketTs: ts, closePrice: price, oiCoin: 100 + (28 - i) * 3, oiUsd: 150, fundingRate8h: 0.0001, volumeUsd: 1000 });
+      if (i !== 1) {
+        bars.push({ tokenId: 'strn', exchange: 'okx', interval: '1h' as const, bucketTs: ts, closePrice: price, oiCoin: 50 + (28 - i) * 1.5, oiUsd: 75, fundingRate8h: 0.0001, volumeUsd: 500 });
+      }
+    }
+    store.upsertPerpBars(bars, { allowHistoricalBackfill: true });
+
+    let mode: 'markup' | 'washout' = 'markup';
+    const alertsSent: string[] = [];
+    const feed = createTokenRegimeFeed({
+      dir,
+      store,
+      now: () => nowVal,
+      debounceRounds: 2,
+      alertRobotName: '测试监控机器人',
+      alertNotify: text => { alertsSent.push(text); return true; },
+      clients: {
+        fetchBulkPerpMarkets: async () => ({
+          rows: [
+            { exchange: 'bybit', symbol: 'STRNUSDT', base: 'STRN', price: mode === 'markup' ? 1.56 : 1.38, change24hPct: mode === 'markup' ? 12 : -5, fundingRate8h: 0.00072, fundingAnnualizedPct: 78.8, oiCoin: 40_000, oiUsd: 55_000, volume24hUsd: 200_000, updatedAt: nowVal },
+            { exchange: 'gate', symbol: 'STRN_USDT', base: 'STRN', price: mode === 'markup' ? 1.56 : 1.38, change24hPct: mode === 'markup' ? 12 : -5, fundingRate8h: 0.00025, fundingAnnualizedPct: 27.4, oiCoin: 10_000, oiUsd: 13_000, volume24hUsd: 50_000, updatedAt: nowVal },
+          ],
+          venueStatus: { bybit: { ok: true, at: nowVal, cooldownUntil: null, error: null }, gate: { ok: true, at: nowVal, cooldownUntil: null, error: null } },
+        }),
+        fetchBinanceOpenInterestBatch: async () => new Map(),
+        fetchTokenPerpHistory: async () => [],
+        scanErc20Transfers: async () => ({ ok: true, events: [], lastBlock: 1, lastBlockHash: null, reorgDetected: false, truncated: false, endpointLabel: 'mock', error: null }),
+        fetchHolders: async () => ({ ok: true, sourceMode: 'rpc_multicall3', totalSupply: null, holders: [], error: null, blockscoutCooldownUntil: null }),
+        fetchDexScreenerBatch: async () => ({ byAddress: new Map(), error: null }),
+        fetchLlamaValuation: async () => ({ ok: true, tvlUsd: null, fdvUsd: null, mcapUsd: null, source: 'mock', error: null }),
+        searchCandidates: async q => ({ query: q, contracts: [], protocols: [], errors: [] }),
+        getCooldownSnapshot: () => ({}),
+        close: async () => {},
+      },
+    });
+    try {
+      // 开启飞书阶段切换告警
+      const curAlert = feed.alertsView();
+      feed.saveAlerts({
+        expectedRevision: curAlert.revision,
+        config: { ...curAlert.config, enabled: true, watchRegimes: ['high_washout', 'controlled_markup', 'distribution_warning'] },
+      });
+
+      // 首轮 poll 建立 controlled_markup 稳态，且兜底模式雷达应识别 bybit vs gate 跨所费率差
+      const st1 = await feed.pollOnce();
+      const strnRadar = st1.radar.find(r => r.symbol === 'STRN');
+      assert.ok(strnRadar, '雷达应包含 STRN');
+      assert.equal(strnRadar!.fundingVenueCount, 2, '公开 REST 兜底模式应聚合全部有费率的批量交易所');
+      assert.ok(strnRadar!.tags.includes('funding_spread'), '51.4% 年化跨所费差应命中 funding_spread 标签');
+      assert.equal(st1.watchlist[0]?.regime, 'controlled_markup');
+
+      // 同集合 OI 序列在缺 okx 的 i=1 桶（baseTs - hour）应为 null，绝不画半腿崖
+      const det = feed.detailView('strn', '24h', '1h');
+      const missingBucket = det.series.find(p => p.time === baseTs - hour);
+      assert.ok(missingBucket);
+      assert.equal(missingBucket!.oiCoinSameSet, null, '缺失任一同集合交易所的桶不应输出局部合计');
+
+      // 切换行情特征到 high_washout（回撤 12%），连续调用 3 次只读 stateView / detailView 不应推进防抖或吞掉告警
+      mode = 'washout';
+      nowVal += 60_000;
+      feed.stateView();
+      feed.detailView('strn', '24h', '1h');
+      const afterReads = feed.stateView();
+      assert.equal(afterReads.watchlist[0]?.regime, 'controlled_markup', '只读查询绝不可推进防抖');
+      assert.equal(afterReads.watchlist[0]?.pendingCount, 0);
+      assert.equal(alertsSent.length, 0);
+
+      // 第 1 轮 poll -> pendingCount=1；第 2 轮 poll -> 正式切换并触发飞书告警
+      nowVal += 60_000;
+      const p1 = await feed.pollOnce();
+      assert.equal(p1.watchlist[0]?.regime, 'controlled_markup');
+      assert.equal(p1.watchlist[0]?.pendingCount, 1);
+      nowVal += 60_000;
+      const p2 = await feed.pollOnce();
+      assert.equal(p2.watchlist[0]?.regime, 'high_washout');
+      assert.equal(alertsSent.length, 1, '两轮防抖确认切换后必须正常发出飞书阶段切换告警');
+    } finally {
+      feed.close();
+    }
+  });
+});
+
+// 避免未使用 import 告警
+void encodeAddress;
+void encodeCall;

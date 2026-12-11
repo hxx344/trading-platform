@@ -1,0 +1,331 @@
+// 币种阶段与见顶见底研判页真实无头 Chrome 浏览器验收（1280×800 与 390×844，严格 CSP）。
+import assert from 'node:assert/strict';
+import { after, before, describe, test } from 'node:test';
+import { registerModuleHttp } from '../../src/module-routes.ts';
+import { BUILTIN_CEX_SEEDS } from '../../src/token-regime/contracts.ts';
+import { createTokenRegimeFeed } from '../../src/token-regime/feed.ts';
+import { tokenRegimeHttp } from '../../src/token-regime/http.ts';
+import { createTokenRegimeStore } from '../../src/token-regime/store.ts';
+import { launchBrowser, mobile, openPage, serve, viewport } from './fixture.mjs';
+
+const ONDO_ADDR = '0xfaba6f8e4a5e8ab82f62fe7c39859fa577269be3';
+const MM_ADDR = '0x111111111111111111111111111111111111abcd';
+const BN_HOT = BUILTIN_CEX_SEEDS[0].address;
+const BN_HOT2 = BUILTIN_CEX_SEEDS[1].address;
+
+let browser;
+before(async () => {
+  browser = await launchBrowser();
+});
+after(async () => {
+  await browser?.close().catch(() => {});
+});
+
+async function startTokenRegimePage(t, size) {
+  const clock = Date.UTC(2026, 11, 11, 10, 0, 0);
+  const sentTests = [];
+
+  const site = await serve(t, async h => {
+    const store = createTokenRegimeStore({ dir: h.dir, log: () => {} });
+    store.saveWatchedToken({
+      id: 'ondo',
+      symbol: 'ONDO',
+      displayName: 'Ondo Finance',
+      llamaSlug: 'ondo-finance',
+      totalSupply: 10_000_000_000,
+      notes: '浏览器验收样本',
+      chains: [{ chainId: 1, tokenAddress: ONDO_ADDR, decimals: 18, blockscoutBaseUrl: null }],
+    }, clock - 86_400_000);
+
+    store.saveAddressTag({
+      chainId: 1,
+      address: MM_ADDR,
+      tokenId: 'ondo',
+      tagType: 'market_maker',
+      label: '做市商 A',
+      exchangeName: null,
+    }, clock - 3_600_000);
+
+    store.saveUnlockEvent({
+      tokenId: 'ondo',
+      unlockAt: clock + 3 * 86_400_000,
+      amountTokens: 15_000_000,
+      pctCirculating: 1.85,
+      category: 'vc_investor',
+      recipientAddress: MM_ADDR,
+      note: '早期私募解锁',
+    }, clock - 3_600_000);
+
+    store.saveUnlockEvent({
+      tokenId: 'ondo',
+      unlockAt: clock + 5 * 86_400_000,
+      amountTokens: 40_000_000,
+      pctCirculating: 4.5,
+      category: 'ecosystem',
+      recipientAddress: null,
+      note: '生态多签留存',
+    }, clock - 3_600_000);
+
+    const hour = 3_600_000;
+    const baseTs = Math.floor(clock / hour) * hour;
+    const bars = [];
+    for (let i = 36; i >= 0; i--) {
+      const ts = baseTs - i * hour;
+      const progress = (36 - i) / 36;
+      const price = i > 4 ? 1.1 + progress * 0.72 : 1.8 - (4 - i) * 0.015;
+      const oiBn = i > 4 ? 120_000_000 + progress * 20_000_000 : 138_000_000 * (1 - (5 - i) * 0.045);
+      const oiOkx = oiBn * 0.55;
+      const fr = i > 4 ? 0.00065 : -0.00005;
+      for (const [ex, oi] of [['binance', oiBn], ['okx', oiOkx]]) {
+        bars.push({
+          tokenId: 'ondo',
+          exchange: ex,
+          interval: '1h',
+          bucketTs: ts,
+          closePrice: Number(price.toFixed(4)),
+          oiCoin: Math.round(oi),
+          oiUsd: Math.round(oi * price),
+          fundingRate8h: fr,
+          volumeUsd: 8_000_000,
+        });
+      }
+    }
+
+    const feed = createTokenRegimeFeed({
+      dir: h.dir,
+      store,
+      now: () => clock,
+      alertRobotName: '测试飞书机器人',
+      alertNotify: () => true,
+      alertSendTest: async text => { sentTests.push(text); },
+      clients: {
+        async fetchBulkPerpMarkets() {
+          return {
+            rows: [
+              { exchange: 'binance', symbol: 'ONDOUSDT', base: 'ONDO', price: 1.74, change24hPct: -1.4, fundingRate8h: -0.00005, fundingAnnualizedPct: -5.5, oiCoin: 108_000_000, oiUsd: 187_920_000, volume24hUsd: 240_000_000, updatedAt: clock },
+              { exchange: 'okx', symbol: 'ONDO-USDT-SWAP', base: 'ONDO', price: 1.742, change24hPct: -1.3, fundingRate8h: -0.00004, fundingAnnualizedPct: -4.4, oiCoin: 59_000_000, oiUsd: 102_778_000, volume24hUsd: 110_000_000, updatedAt: clock },
+              { exchange: 'bybit', symbol: 'STRNUSDT', base: 'STRN', price: 0.84, change24hPct: 12.5, fundingRate8h: -0.00072, fundingAnnualizedPct: -78.8, oiCoin: 42_000_000, oiUsd: 35_280_000, volume24hUsd: 88_000_000, updatedAt: clock },
+              { exchange: 'gate', symbol: 'STRN_USDT', base: 'STRN', price: 0.842, change24hPct: 12.8, fundingRate8h: -0.00012, fundingAnnualizedPct: -13.1, oiCoin: 11_000_000, oiUsd: 9_262_000, volume24hUsd: 19_000_000, updatedAt: clock },
+            ],
+            venueStatus: {
+              okx: { ok: true, at: clock, cooldownUntil: null, error: null },
+              bybit: { ok: true, at: clock, cooldownUntil: null, error: null },
+              gate: { ok: true, at: clock, cooldownUntil: null, error: null },
+              binance: { ok: true, at: clock, cooldownUntil: null, error: null },
+            },
+          };
+        },
+        async fetchBinanceOpenInterestBatch() {
+          return new Map([['ONDO', 108_000_000]]);
+        },
+        async fetchTokenPerpHistory(tokenId) {
+          if (tokenId !== 'ondo') return [];
+          return [
+            { exchange: 'binance', ok: true, bars: bars.filter(b => b.exchange === 'binance'), latestOiCoin: 108_000_000, latestFunding8h: -0.00005, error: null },
+            { exchange: 'okx', ok: true, bars: bars.filter(b => b.exchange === 'okx'), latestOiCoin: 59_000_000, latestFunding8h: -0.00004, error: null },
+            { exchange: 'bybit', ok: false, bars: [], latestOiCoin: null, latestFunding8h: null, error: '未收录' },
+          ];
+        },
+        async scanErc20Transfers() {
+          return {
+            ok: true,
+            events: [
+              { chainId: 1, tokenAddress: ONDO_ADDR, txHash: `0x${'aa'.repeat(32)}`, logIndex: 1, blockNumber: 22_000_100, timestamp: clock - 1_800_000, fromAddress: MM_ADDR, toAddress: BN_HOT, amountTokens: 280_000 },
+              { chainId: 1, tokenAddress: ONDO_ADDR, txHash: `0x${'bb'.repeat(32)}`, logIndex: 2, blockNumber: 22_000_105, timestamp: clock - 900_000, fromAddress: BN_HOT, toAddress: BN_HOT2, amountTokens: 600_000 },
+            ],
+            lastBlock: 22_000_110,
+            lastBlockHash: `0x${'cc'.repeat(32)}`,
+            reorgDetected: false,
+            truncated: false,
+            endpointLabel: 'mock-rpc',
+            error: null,
+          };
+        },
+        async fetchHolders() {
+          return {
+            ok: true,
+            sourceMode: 'blockscout_v2',
+            totalSupply: 10_000_000_000,
+            holders: [
+              { address: MM_ADDR, balanceTokens: 480_000_000, sharePct: 4.8 },
+              { address: BN_HOT, balanceTokens: 310_000_000, sharePct: 3.1 },
+              { address: '0x3333333333333333333333333333333333334444', balanceTokens: 215_000_000, sharePct: 2.15 },
+            ],
+            error: null,
+            blockscoutCooldownUntil: null,
+          };
+        },
+        async fetchDexScreenerBatch() {
+          const byAddress = new Map();
+          byAddress.set(ONDO_ADDR, {
+            liquidityUsd: 6_200_000,
+            volumeM5: 185_000,
+            volumeH1: 2_450_000,
+            volumeH6: 11_800_000,
+            volumeH24: 38_400_000,
+            buysM5: 18,
+            sellsM5: 36,
+            buysH1: 112,
+            sellsH1: 198,
+            buysH24: 1820,
+            sellsH24: 2650,
+            fdvUsd: 17_400_000_000,
+            pools: [{
+              dexId: 'uniswap',
+              pairAddress: '0x9999999999999999999999999999999999991111',
+              chainId: 1,
+              quoteSymbol: 'WETH',
+              priceUsd: 1.74,
+              liquidityUsd: 6_200_000,
+              volumeM5: 185_000,
+              volumeH1: 2_450_000,
+              volumeH6: 11_800_000,
+              volumeH24: 38_400_000,
+              buysM5: 18,
+              sellsM5: 36,
+              buysH1: 112,
+              sellsH1: 198,
+              buysH24: 1820,
+              sellsH24: 2650,
+              fdvUsd: 17_400_000_000,
+            }],
+          });
+          return { byAddress, error: null };
+        },
+        async fetchLlamaValuation() {
+          return { ok: true, tvlUsd: 620_000_000, fdvUsd: 17_400_000_000, mcapUsd: 2_500_000_000, source: 'DefiLlama', error: null };
+        },
+        async searchCandidates(query) {
+          const sym = query.trim().toUpperCase();
+          return {
+            query,
+            contracts: [{
+              chainId: 8453,
+              chainName: 'Base',
+              tokenAddress: '0x5555555555555555555555555555555555556666',
+              symbol: sym,
+              name: `${sym} Token`,
+              liquidityUsd: 3_400_000,
+              priceUsd: 0.84,
+              dexId: 'aerodrome',
+              pairAddress: '0x7777777777777777777777777777777777778888',
+              fdvUsd: 840_000_000,
+            }],
+            protocols: [{ slug: sym.toLowerCase(), name: `${sym} Protocol`, symbol: sym, tvlUsd: 45_000_000, category: 'DeFi' }],
+            errors: [],
+          };
+        },
+        getCooldownSnapshot: () => ({}),
+        close: async () => {},
+      },
+    });
+
+    await feed.refreshNow();
+    t.after(() => feed.close());
+
+    return {
+      moduleHttp: registerModuleHttp([tokenRegimeHttp({
+        state: opts => feed.stateView(opts),
+        detail: (id, r, iv, opts) => feed.detailView(id, r, iv, opts),
+        search: (q, sig) => feed.searchCandidates(q, sig),
+        refresh: (tid, sig) => feed.refreshNow(tid, sig),
+        saveWatchedToken: inp => feed.saveWatchedToken(inp),
+        deleteWatchedToken: id => feed.deleteWatchedToken(id),
+        saveAddressTag: inp => feed.saveAddressTag(inp),
+        deleteAddressTag: (cid, addr, tid) => feed.deleteAddressTag(cid, addr, tid),
+        saveUnlockEvent: inp => feed.saveUnlockEvent(inp),
+        deleteUnlockEvent: id => feed.deleteUnlockEvent(id),
+        alertsView: () => feed.alertsView(),
+        saveAlerts: body => feed.saveAlerts(body),
+        testAlert: () => feed.testAlert(),
+      })]),
+    };
+  });
+
+  const page = await openPage(t, browser, site, size);
+  const consoleErrors = [];
+  const failedUrls = [];
+  page.on('console', msg => { if (msg.type() === 'error') consoleErrors.push(msg.text()); });
+  page.on('response', res => { if (res.status() >= 400) failedUrls.push(`${res.status()} ${new URL(res.url()).pathname}`); });
+  await page.goto(site.origin + '/#/token-regime');
+  await page.getByRole('heading', { name: '币种阶段与见顶见底研判' }).waitFor();
+  return { page, consoleErrors, failedUrls, sentTests };
+}
+
+describe('token-regime browser', { concurrency: 2 }, () => {
+  test('桌面 1280×800：初筛雷达一键入池、三联同步叠图、打标签、真假解锁区分、飞书告警与零 CSP/溢出', async t => {
+    const { page, consoleErrors, failedUrls, sentTests } = await startTokenRegimePage(t, viewport);
+
+    // 校验四大区块与核心内容（高位派发预警、做市商充所、CEX 内部归集已剔除、真外部抛压 vs 假内部解锁）
+    const bodyText = await page.evaluate(() => document.body.innerText);
+    assert.ok(bodyText.includes('区域一 · 全市场初筛雷达'));
+    assert.ok(bodyText.includes('区域二 · 深度观察池总览'));
+    assert.ok(bodyText.includes('区域三 · ONDO 四维研判与叠图复盘'));
+    assert.ok(bodyText.includes('高位派发预警'));
+    assert.ok(bodyText.includes('做市商充所'));
+    assert.ok(bodyText.includes('CEX 内部归集(已剔除)'));
+    assert.ok(bodyText.includes('真外部抛压'));
+    assert.ok(bodyText.includes('假内部解锁'));
+
+    // 校验三联同步 SvgPlot 渲染并测试指针悬停三层联动
+    const svgs = page.locator('.token-regime-chart-box svg');
+    assert.equal(await svgs.count(), 3, '三联同步叠图应包含 3 个 SVG');
+    await svgs.first().scrollIntoViewIfNeeded();
+    await svgs.first().hover();
+    await page.locator('.token-regime-tip').first().waitFor();
+    assert.equal(await page.locator('.token-regime-tip').count(), 3, '共享 HoverStore 应联动显示三层图表提示');
+
+    // 零横向溢出、零非 tooltip 内联 style
+    const layout = await page.evaluate(() => {
+      const overflow = document.documentElement.scrollWidth - document.documentElement.clientWidth;
+      const inlineStyles = [...document.querySelectorAll('.token-regime-page [style]')].filter(el => !el.closest('.svg-plot')).length;
+      return { overflow, inlineStyles };
+    });
+    assert.ok(layout.overflow <= 1, `桌面端横向溢出 ${layout.overflow}px`);
+    assert.equal(layout.inlineStyles, 0, '业务组件不允许内联 style');
+
+    // 初筛雷达一键加入观察池（STRN）：弹出表单并加载 DexScreener 候选，点击候选人工核验后提交
+    const strnRow = page.locator('tr', { hasText: 'STRN' }).first();
+    await strnRow.getByRole('button', { name: '+ 加入观察池' }).click();
+    await page.getByRole('button', { name: /Base · STRN/ }).click();
+    await page.getByRole('button', { name: '确认加入观察池' }).click();
+    await page.getByText('已将 STRN 加入深度观察池').waitFor();
+
+    // 切回 ONDO 详情，给持仓榜地址手动打标签
+    await page.locator('button.token-regime-link-btn', { hasText: 'ONDO' }).click();
+    await page.getByRole('heading', { name: /区域三 · ONDO/ }).waitFor();
+    await page.getByRole('button', { name: '打标签' }).nth(2).click();
+    await page.locator('.token-regime-mini-form').first().getByLabel('备注名称').fill('观察大户 C');
+    await page.getByRole('button', { name: '保存地址标签' }).click();
+    await page.getByText('地址标签已保存并即时重算').waitFor();
+
+    // 展开飞书告警面板 -> 启用、保存、发测试卡片
+    await page.locator('.token-regime-alerts-summary').click();
+    const alertsPanel = page.locator('.token-regime-alerts-panel');
+    await alertsPanel.getByLabel(/启用飞书告警/).check();
+    await alertsPanel.getByRole('button', { name: '保存告警设置' }).click();
+    await alertsPanel.getByText(/已保存并启用币种阶段飞书告警/).waitFor();
+    await alertsPanel.getByRole('button', { name: '发送测试卡片' }).click();
+    await alertsPanel.getByText(/已发送测试卡片到「测试飞书机器人」/).waitFor();
+    assert.equal(sentTests.length, 1);
+
+    assert.deepEqual(failedUrls.filter(u => !/^404 \/api\/(update|host|read-token)$/.test(u)), [], `非外壳可选接口零 4xx/5xx（failedUrls=${JSON.stringify(failedUrls)}）`);
+    assert.deepEqual(consoleErrors.filter(m => !m.includes('status of 404')), [], `零非预期控制台错误（consoleErrors=${JSON.stringify(consoleErrors)}）`);
+  });
+
+  test('移动端 390×844：四大区块与告警面板零横向溢出、零内联样式、零报错', async t => {
+    const { page, consoleErrors, failedUrls } = await startTokenRegimePage(t, mobile);
+    await page.locator('.token-regime-alerts-summary').click();
+    await page.locator('.token-regime-alerts-panel').getByRole('button', { name: '发送测试卡片' }).waitFor();
+
+    const layout = await page.evaluate(() => {
+      const overflow = document.documentElement.scrollWidth - document.documentElement.clientWidth;
+      const inlineStyles = [...document.querySelectorAll('.token-regime-page [style]')].filter(el => !el.closest('.svg-plot')).length;
+      return { overflow, inlineStyles };
+    });
+    assert.ok(layout.overflow <= 1, `移动端横向溢出 ${layout.overflow}px`);
+    assert.equal(layout.inlineStyles, 0, '移动端不允许内联 style');
+    assert.deepEqual(failedUrls.filter(u => !/^404 \/api\/(update|host|read-token)$/.test(u)), [], `移动端零 4xx/5xx（failedUrls=${JSON.stringify(failedUrls)}）`);
+    assert.deepEqual(consoleErrors.filter(m => !m.includes('status of 404')), [], `移动端零控制台错误（consoleErrors=${JSON.stringify(consoleErrors)}）`);
+  });
+});

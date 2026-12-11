@@ -39,6 +39,8 @@ export const isNewsKey = (key: string) =>
   key === '/api/news' || key === '/api/news/moves';
 export const isFundingBookKey = (key: string) =>
   key === '/api/fundingbook/state';
+export const isTokenRegimeKey = (key: string) =>
+  key === '/api/token-regime/state' || key === '/api/token-regime/detail' || key.startsWith('/api/token-regime/detail?');
 
 const invalidator = (matches: (key: string) => boolean) => (error: Error | null, reload = false) => {
   store.invalidate(matches, error, reload);
@@ -49,6 +51,7 @@ export const invalidateApyxDisplay = invalidator(isApyxKey);
 export const invalidateOptionsIvDisplay = invalidator(isOptionsIvKey);
 export const invalidateNewsDisplay = invalidator(isNewsKey);
 export const invalidateFundingBookDisplay = invalidator(isFundingBookKey);
+export const invalidateTokenRegimeDisplay = invalidator(isTokenRegimeKey);
 
 export const MOVES_STALE_MS = 90_000;
 export const FUNDINGBOOK_STALE_MS = 30_000;

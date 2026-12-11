@@ -1,0 +1,218 @@
+// 左侧导航栏两列布局（桌面展开两列、折叠单列图标栏、移动端两列抽屉与零溢出）真实无头 Chrome 验收。
+import assert from 'node:assert/strict';
+import { after, before, describe, test } from 'node:test';
+import { json, launchBrowser, mobile, openPage, serve, viewport } from './fixture.mjs';
+
+let browser;
+before(async () => { browser = await launchBrowser(); });
+after(() => browser?.close());
+
+const ALL_MODULES_SHELL = {
+  generation: 1,
+  retired: false,
+  transport: 'simulated',
+  modules: {
+    oil: true,
+    options: true,
+    optionsIv: true,
+    asset: true,
+    news: true,
+    varScreener: true,
+    varlighter: true,
+    cexWick: true,
+    exdivArb: true,
+    nativeSpread: true,
+    mev: true,
+    fundingbook: true,
+    apyx: true,
+    capYt: true,
+  },
+  monitor: {
+    anthropic: { enabled: true, revision: 1 },
+    oil: { enabled: true, revision: 1 },
+    goldoil: { enabled: true, revision: 1 },
+    hynix: { enabled: true, revision: 1 },
+    perpetual: { enabled: true, revision: 1 },
+  },
+};
+
+const EXPIRING_READ_TOKEN = {
+  tokens: [{
+    id: 'tok-1',
+    name: 'test-client',
+    scopes: ['public'],
+    state: 'active',
+    createdAt: Date.now() - 80 * 86_400_000,
+    expiresAt: Date.now() + 3 * 86_400_000,
+    lastUsedAt: null,
+    requests24h: 12,
+    warn: true,
+  }],
+  max: 5,
+  error: null,
+};
+
+async function openSidebarPage(t, size, { withTokenNotice = false } = {}) {
+  const site = await serve(t);
+  const page = await openPage(t, browser, site, size);
+  await page.route('**/api/shell', route => json(route, ALL_MODULES_SHELL));
+  await page.route('**/api/read-token', route => json(route, withTokenNotice ? EXPIRING_READ_TOKEN : { tokens: [], max: 5, error: null }));
+  await page.route('**/api/update', route => json(route, {
+    available: false,
+    attention: false,
+    checkedAt: '2026-12-11T08:00:00Z',
+    current: { version: '0.263.0' },
+    latest: { version: '0.263.0' },
+    job: null,
+  }));
+  await page.goto(site.origin + '/#/logs');
+  await page.locator('aside.sidebar nav .nav-item').nth(22).waitFor({ state: 'attached' });
+  return page;
+}
+
+describe('sidebar two-column layout', { concurrency: 2 }, () => {
+  test('桌面 1280×800：23 项全量模块分两列展示、无文字截断、右列激活条不越界，折叠切换回单列图标栏', async t => {
+    const page = await openSidebarPage(t, viewport, { withTokenNotice: true });
+
+    const desktop = await page.evaluate(() => {
+      const sidebar = document.querySelector('aside.sidebar');
+      const nav = sidebar.querySelector('nav');
+      const workspace = document.querySelector('.app-shell > .workspace');
+      const groups = [...nav.querySelectorAll('.nav-group')].map(group => {
+        const label = group.querySelector('.nav-label');
+        const items = [...group.querySelectorAll('.nav-item')].map(el => {
+          const rect = el.getBoundingClientRect();
+          const text = el.querySelector('.nav-text');
+          const beforeLeft = getComputedStyle(el, '::before').left;
+          return {
+            text: text.textContent,
+            active: el.classList.contains('active'),
+            left: Math.round(rect.left),
+            right: Math.round(rect.right),
+            top: Math.round(rect.top),
+            width: Math.round(rect.width),
+            textOverflow: text.scrollWidth - text.clientWidth,
+            beforeLeft,
+          };
+        });
+        return {
+          label: label.textContent,
+          labelWidth: Math.round(label.getBoundingClientRect().width),
+          items,
+        };
+      });
+      const inlineStyles = [...document.querySelectorAll('aside.sidebar [style]')].length;
+      return {
+        sidebarWidth: Math.round(sidebar.getBoundingClientRect().width),
+        workspaceLeft: Math.round(workspace.getBoundingClientRect().left),
+        pageOverflow: document.documentElement.scrollWidth - window.innerWidth,
+        navOverflowX: nav.scrollWidth - nav.clientWidth,
+        navScrollHeight: nav.scrollHeight,
+        navClientHeight: nav.clientHeight,
+        totalItems: nav.querySelectorAll('.nav-item').length,
+        inlineStyles,
+        groups,
+      };
+    });
+
+    assert.equal(desktop.sidebarWidth, 264, '侧栏展开宽度应为 264px');
+    assert.equal(desktop.workspaceLeft, 264, '工作区应紧接 264px 侧栏');
+    assert.equal(desktop.pageOverflow, 0, '1280 视口下整页不应横向溢出');
+    assert.equal(desktop.navOverflowX, 0, '侧栏导航内部不应横向溢出');
+    assert.equal(desktop.totalItems, 23, '应渲染全部 23 个菜单项');
+    assert.equal(desktop.inlineStyles, 0, '侧栏不应包含内联 style=');
+    assert.ok(desktop.navScrollHeight <= desktop.navClientHeight, `1280×800 下全量 23 项两列应无需滚动：scrollHeight=${desktop.navScrollHeight}, clientHeight=${desktop.navClientHeight}`);
+
+    // 验证多条目工作区呈两列排布（如交易中心 7 项、系统 4 项）
+    const trading = desktop.groups.find(g => g.label === '交易中心');
+    assert.ok(trading && trading.items.length === 7);
+    assert.equal(trading.items[0].top, trading.items[1].top, '交易中心前两项应在同一行');
+    assert.ok(trading.items[1].left > trading.items[0].right, '右列项应在左列项右侧且不重叠');
+    assert.ok(trading.labelWidth > trading.items[0].width * 1.5, '分组标题应通栏跨越两列');
+
+    // 验证右列激活项（日志是系统组第 2 项，位于右列）的激活条在元素左缘 0px，不侵入左列
+    const system = desktop.groups.find(g => g.label === '系统');
+    const activeLogs = system.items.find(i => i.active);
+    assert.ok(activeLogs && activeLogs.text.includes('日志'));
+    assert.equal(activeLogs.beforeLeft, '0px', '展开两列态下激活指示条应在当前项左缘内侧');
+    assert.ok(activeLogs.left > system.items[0].right, '日志应在系统组右列');
+
+    // 验证全量 23 项无横向截断（不含设置页到期小字的多行文本，所有单行项都不截断）
+    for (const group of desktop.groups) {
+      for (const item of group.items) {
+        assert.ok(item.textOverflow <= 1, `菜单项「${item.text}」不应被横向截断（overflow=${item.textOverflow}）`);
+      }
+    }
+
+    // 验证只读令牌到期提示可见且不撑破侧栏
+    await page.locator('aside.sidebar [data-read-token-nav]').waitFor();
+
+    // 切换折叠态：切回 56px 单列图标栏（等待 180ms 宽度过渡结束）
+    await page.getByRole('button', { name: '收起侧栏' }).click();
+    await page.waitForFunction(() => Math.round(document.querySelector('aside.sidebar').getBoundingClientRect().width) === 56);
+    const collapsed = await page.evaluate(() => {
+      const sidebar = document.querySelector('aside.sidebar');
+      const items = [...sidebar.querySelectorAll('nav .nav-item')];
+      const lefts = new Set(items.map(el => Math.round(el.getBoundingClientRect().left)));
+      const tops = items.map(el => Math.round(el.getBoundingClientRect().top));
+      const active = sidebar.querySelector('nav .nav-item.active');
+      return {
+        sidebarWidth: Math.round(sidebar.getBoundingClientRect().width),
+        uniqueLeftCount: lefts.size,
+        strictlyDescending: tops.every((top, i) => i === 0 || top > tops[i - 1]),
+        beforeLeft: getComputedStyle(active, '::before').left,
+      };
+    });
+    assert.equal(collapsed.sidebarWidth, 56, '折叠后侧栏宽度应为 56px');
+    assert.equal(collapsed.uniqueLeftCount, 1, '折叠态所有图标应在同一单列对齐');
+    assert.ok(collapsed.strictlyDescending, '折叠态图标应纵向逐行排列');
+    assert.equal(collapsed.beforeLeft, '-8px', '折叠单列态激活条应贴合侧栏左缘');
+
+    // 展开恢复两列
+    await page.getByRole('button', { name: '展开侧栏' }).click();
+    await page.waitForFunction(() => Math.round(document.querySelector('aside.sidebar').getBoundingClientRect().width) === 264);
+    const restoredWidth = await page.evaluate(() => Math.round(document.querySelector('aside.sidebar').getBoundingClientRect().width));
+    assert.equal(restoredWidth, 264, '重新展开后应恢复 264px 宽两列侧栏');
+  });
+
+  test('移动端 390×844 与窄桌面 800×600：抽屉两列展示无溢出且 Esc 可关闭', async t => {
+    const mPage = await openSidebarPage(t, mobile);
+    const closedOverflow = await mPage.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+    assert.equal(closedOverflow, 0, '390 移动端关闭抽屉时不应横向溢出');
+
+    await mPage.getByRole('button', { name: '打开导航' }).click();
+    const drawer = await mPage.evaluate(() => {
+      const sidebar = document.querySelector('aside.sidebar');
+      const nav = sidebar.querySelector('nav');
+      const systemItems = [...nav.querySelectorAll('.nav-group')].at(-1).querySelectorAll('.nav-item');
+      const r0 = systemItems[0].getBoundingClientRect();
+      const r1 = systemItems[1].getBoundingClientRect();
+      return {
+        open: sidebar.classList.contains('open'),
+        width: Math.round(sidebar.getBoundingClientRect().width),
+        navOverflowX: nav.scrollWidth - nav.clientWidth,
+        sameRow: Math.round(r0.top) === Math.round(r1.top),
+        rightOfFirst: r1.left > r0.right,
+        pageOverflow: document.documentElement.scrollWidth - window.innerWidth,
+      };
+    });
+    assert.equal(drawer.open, true);
+    assert.ok(drawer.width <= 264 && drawer.width <= 390 - 48, `移动抽屉宽度应留出遮罩区：${drawer.width}`);
+    assert.equal(drawer.navOverflowX, 0, '移动抽屉导航不应横向溢出');
+    assert.ok(drawer.sameRow && drawer.rightOfFirst, '移动抽屉内也应为两列布局');
+    assert.equal(drawer.pageOverflow, 0, '390 打开抽屉时整页不应横向溢出');
+
+    await mPage.keyboard.press('Escape');
+    const reopened = await mPage.evaluate(() => ({
+      open: document.querySelector('aside.sidebar').classList.contains('open'),
+      focusedLabel: document.activeElement?.getAttribute('aria-label'),
+    }));
+    assert.equal(reopened.open, false, '按 Esc 应关闭移动抽屉');
+    assert.equal(reopened.focusedLabel, '打开导航', '关闭后焦点应回到导航按钮');
+
+    // 窄桌面 800×600：常驻两列侧栏下整页不横向溢出
+    const narrowPage = await openSidebarPage(t, { width: 800, height: 600 });
+    const narrowOverflow = await narrowPage.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+    assert.equal(narrowOverflow, 0, '800×600 窄桌面下不应横向溢出');
+  });
+});

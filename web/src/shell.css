@@ -14,15 +14,17 @@
 .app-shell > .sidebar{position:fixed;inset:0 auto 0 0;width:var(--sidebar-width);background:var(--surface-1);color:var(--text-secondary);display:flex;flex-direction:column;z-index:20;border-right:1px solid var(--surface-4);transition:width .18s ease}
 .app-shell > .sidebar .sidebar-update{flex-shrink:0;padding:8px;border-bottom:1px solid var(--surface-4)}
 .app-shell > .sidebar .sidebar-update:empty{display:none}
-.app-shell > .sidebar nav{flex:1;min-height:0;padding:8px;overflow-y:auto;overflow-x:hidden}
-.app-shell > .sidebar .nav-group{margin-top:12px}
-.app-shell > .sidebar .nav-group:first-child{margin-top:4px}
-.app-shell > .sidebar .nav-label{font-size:.6875rem;margin:0 10px 4px;color:var(--text-tertiary);font-weight:500;letter-spacing:.06em;white-space:nowrap}
-.app-shell > .sidebar .nav-item{position:relative;display:flex;align-items:center;gap:10px;width:100%;min-height:32px;padding:6px 10px;color:var(--text-secondary);font-size:.8125rem;border:0;background:none;border-radius:var(--radius-sm);text-align:left;margin-bottom:1px;transition:background-color .15s ease,color .15s ease}
+.app-shell > .sidebar nav{flex:1;min-height:0;padding:6px 8px;overflow-y:auto;overflow-x:hidden}
+.app-shell > .sidebar .nav-group{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:2px 4px;align-items:stretch;margin-top:8px}
+.app-shell > .sidebar .nav-group:first-child{margin-top:2px}
+.app-shell > .sidebar .nav-label{grid-column:1 / -1;font-size:.6875rem;margin:0 6px 2px;color:var(--text-tertiary);font-weight:500;letter-spacing:.06em;white-space:nowrap}
+.app-shell > .sidebar .nav-item{position:relative;display:flex;align-items:center;gap:10px;width:100%;min-width:0;min-height:32px;padding:6px 10px;color:var(--text-secondary);font-size:.8125rem;border:0;background:none;border-radius:var(--radius-sm);text-align:left;margin-bottom:1px;transition:background-color .15s ease,color .15s ease}
+.app-shell > .sidebar nav .nav-item{gap:6px;min-height:29px;padding:4px 7px;font-size:.78125rem;margin-bottom:0}
+.app-shell > .sidebar nav .nav-item>svg{width:15px;height:15px}
 .app-shell > .sidebar .sidebar-update .nav-item{margin:0}
 .app-shell > .sidebar .nav-item:hover{background:var(--surface-3);color:var(--text-primary)}
 .app-shell > .sidebar .nav-item.active{background:var(--accent-subtle);color:var(--text-primary);font-weight:550}
-.app-shell > .sidebar .nav-item.active::before{content:"";position:absolute;left:-8px;top:6px;bottom:6px;width:3px;border-radius:0 3px 3px 0;background:var(--accent)}
+.app-shell > .sidebar .nav-item.active::before{content:"";position:absolute;left:0;top:6px;bottom:6px;width:3px;border-radius:0 3px 3px 0;background:var(--accent)}
 .app-shell > .sidebar .nav-item.active>svg{color:var(--accent)}
 .app-shell > .sidebar .nav-item>svg{color:var(--text-tertiary);flex-shrink:0}
 .app-shell > .sidebar .nav-item:hover>svg{color:var(--text-secondary)}
@@ -46,16 +48,18 @@
   .app-shell.sidebar-collapsed > .sidebar .sidebar-head{padding:0 6px;justify-content:center}
   .app-shell.sidebar-collapsed > .sidebar .brand>span:last-child{display:none}
   .app-shell.sidebar-collapsed > .sidebar .brand{display:none}
-  .app-shell.sidebar-collapsed > .sidebar .nav-group{margin-top:8px;padding-top:8px;border-top:1px solid var(--surface-4)}
+  .app-shell.sidebar-collapsed > .sidebar .nav-group{display:block;margin-top:8px;padding-top:8px;border-top:1px solid var(--surface-4)}
   .app-shell.sidebar-collapsed > .sidebar .nav-group:first-child{margin-top:2px;padding-top:0;border-top:0}
   .app-shell.sidebar-collapsed > .sidebar .nav-label{display:none}
   .app-shell.sidebar-collapsed > .sidebar .nav-item{justify-content:center;padding:6px 0}
+  .app-shell.sidebar-collapsed > .sidebar nav .nav-item{min-height:32px;margin-bottom:1px}
+  .app-shell.sidebar-collapsed > .sidebar nav .nav-item>svg{width:17px;height:17px}
   .app-shell.sidebar-collapsed > .sidebar .nav-text{display:none}
   .app-shell.sidebar-collapsed > .sidebar .nav-item.active::before{left:-8px}
 }
 
 @media(max-width:760px){
-  .app-shell > .sidebar{transform:translateX(-100%);transition:transform .2s;width:248px;visibility:hidden}
+  .app-shell > .sidebar{transform:translateX(-100%);transition:transform .2s;width:min(var(--sidebar-width),calc(100vw - 48px));visibility:hidden}
   .app-shell > .sidebar.open{transform:translateX(0);visibility:visible}
   .app-shell > .sidebar .sidebar-toggle{display:none}
   .app-shell > .workspace{margin-left:0;width:100%}

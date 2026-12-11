@@ -65,7 +65,7 @@
   --shadow-lg:0 24px 64px rgba(0,0,0,.6);
 
   /* 布局与控件尺寸 */
-  --sidebar-width:212px;
+  --sidebar-width:264px;
   --sidebar-collapsed-width:56px;
   --topbar-height:50px;
   --content-max-width:1600px;

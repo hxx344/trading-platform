@@ -664,6 +664,28 @@ function clampPriorityFeeForCap(tipWei: bigint, baseFeeWei: bigint, maxGasWeiCap
   return tipWei > maxRoom ? maxRoom : tipWei;
 }
 
+// 仅绑定会改变开仓额度或回执对账基准的值。区块、预言机和计息时点在报价后动态复核。
+function openingBasis(status: FlashLoopOnchainStatus | null) {
+  const vault = status?.vaultState;
+  const position = status?.positionState;
+  if (!vault || !position) return null;
+  return {
+    marketId: vault.marketId,
+    paused: vault.paused,
+    maxTotalDebt: vault.maxTotalDebt,
+    maxDebtIncreasePerTx: vault.maxDebtIncreasePerTx,
+    maxEquityPerTx: vault.maxEquityPerTx,
+    remainingEquityBudget: vault.remainingEquityBudget,
+    maxLtvBps: vault.maxLtvBps,
+    maxBuyPrice: vault.maxBuyPrice,
+    maxBribeWei: vault.maxBribeWei,
+    collateral: position.collateral,
+    debt: position.debt,
+    borrowShares: position.borrowShares,
+    loanBalance: position.loanBalance,
+  };
+}
+
 function serializeOnchainStatus(status: FlashLoopOnchainStatus | null): SerializedFlashLoopOnchainStatus | null {
   if (!status) return null;
   const vs = status.vaultState;
@@ -4855,6 +4877,7 @@ export class ApyxFlashLoopEngine {
     projectedLtvPct: number | null;
     accruedDebtRaw: bigint | null;
     openingAccrual: Parameters<typeof estimateAccruedMorphoDebt>[0] | null;
+    openingBasis: ReturnType<typeof openingBasis>;
     morphoSingletonLoanBalanceRaw: bigint | null;
   } {
     const cfg = this.configState.config;
@@ -5136,6 +5159,7 @@ export class ApyxFlashLoopEngine {
       projectedLtvPct,
       accruedDebtRaw,
       openingAccrual: accrual,
+      openingBasis: openingBasis(marketOc),
       morphoSingletonLoanBalanceRaw,
     };
   }
@@ -6371,6 +6395,13 @@ export class ApyxFlashLoopEngine {
 
       const oc = this.onchainStatus;
       const marketOc = oc && this.wallet && lower(flashLoopMarketId(this.wallet)) === marketMeta.marketIdLower ? oc : null;
+      const requireOpeningBasis = (status: FlashLoopOnchainStatus | null): void => {
+        if (!ctx.openingBasis || !isDeepStrictEqual(ctx.openingBasis, openingBasis(status))) {
+          this.lastError = '金库仓位或开仓限额已变化，取消本次开仓并等待重新报价';
+          throw new ContractError(409, 'sizing_rejected', this.lastError);
+        }
+      };
+      if (this.mode === 'live') requireOpeningBasis(marketOc);
       const ps = marketOc?.positionState ?? null;
       const vs = marketOc?.vaultState ?? null;
       const vaultCurrentDebt6 = this.debtForOpening(ps?.debt, ctx.openingAccrual);
@@ -7002,10 +7033,10 @@ export class ApyxFlashLoopEngine {
         if (!position || !latest.vaultState || !latest.marketMatches || this.activeMarketMeta().marketKey !== marketMeta.marketKey) {
           throw new ContractError(409, 'onchain_missing', '无法核对打包窗口内的金库状态');
         }
-        const current = latest === oc ? ctx : this.deriveMarketContext(params.snap);
+        requireOpeningBasis(latest);
+        const current = this.deriveMarketContext(params.snap);
         const debt = this.debtForOpening(position.debt, current.openingAccrual, remainingBlocks);
-        const rungLimit = chosenPolicy.rungMaxTotalDebtRaw ?? vaultMaxDebt6;
-        const limit = latest.vaultState.maxTotalDebt < rungLimit ? latest.vaultState.maxTotalDebt : rungLimit;
+        const limit = chosenPolicy.rungMaxTotalDebtRaw ?? vaultMaxDebt6;
         const capacity = maxFlashForCollateral(
           effectiveMinColOut, current.oraclePrice24 ?? 0n, sizing.targetOracleLtvCapBps, latest.vaultState.maxLtvBps,
           { collateral18: position.collateral, debtRaw: debt }, debtRoundingReserveRaw,

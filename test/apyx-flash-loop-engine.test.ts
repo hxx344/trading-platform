@@ -14956,6 +14956,7 @@ test('R3 动态折价阶梯入场：渐进负债解锁、休市双口径防震�
   const makeDynamicFetch = (opts: {
     getOpenPriceUsdcPerApy: (usdcInRaw: bigint, router?: 'paraswap' | 'pendle') => number;
     getExactOut18?: (usdcInRaw: bigint) => bigint | undefined;
+    afterOpenQuote?: () => Promise<void>;
     builderCalls: Array<{ url: string; method: string; sig: string | null; body: Record<string, unknown> }>;
     paraswapCalls?: bigint[];
   }): typeof fetch => {
@@ -14977,6 +14978,7 @@ test('R3 动态折价阶梯入场：渐进负债解锁、休市双口径防震�
           const priceUsdcPerApy = opts.getOpenPriceUsdcPerApy(amtRaw, 'paraswap');
           const price6 = BigInt(Math.max(1, Math.round(priceUsdcPerApy * 1_000_000)));
           const destOut18 = opts.getExactOut18?.(amtRaw) ?? (amtRaw * 10n ** 18n) / price6;
+          if (opts.afterOpenQuote) await opts.afterOpenQuote();
           return new Response(JSON.stringify({
             priceRoute: {
               destAmount: destOut18.toString(),
@@ -15068,6 +15070,8 @@ test('R3 动态折价阶梯入场：渐进负债解锁、休市双口径防震�
     let quoteDelay = 0;
     let simulationDelay = 0;
     let simulationCount = 0;
+    let afterQuote: (() => Promise<void>) | undefined;
+    let afterSimulation: (() => Promise<void>) | undefined;
     const engine = new ApyxFlashLoopEngine({
       dataDir: dir,
       getMonitorSnapshot: () => snap,
@@ -15080,6 +15084,7 @@ test('R3 动态折价阶梯入场：渐进负债解锁、休市双口径防震�
           if (calls.some(call => call.method === 'eth_estimateGas')) {
             simulationCount++;
             nowMs += simulationDelay;
+            if (afterSimulation) await afterSimulation();
           }
           return result;
         } };
@@ -15087,7 +15092,7 @@ test('R3 动态折价阶梯入场：渐进负债解锁、休市双口径防震�
       fetchImpl: makeDynamicFetch({ getOpenPriceUsdcPerApy: (_input, router) => {
         if (router === 'paraswap') nowMs += quoteDelay;
         return currentOpenPrice;
-      }, builderCalls, paraswapCalls }),
+      }, afterOpenQuote: async () => { await afterQuote?.(); }, builderCalls, paraswapCalls }),
       now: () => nowMs,
       sleep: async () => undefined,
       log: () => undefined,
@@ -15212,6 +15217,49 @@ test('R3 动态折价阶梯入场：渐进负债解锁、休市双口径防震�
         quoteDelay = 0;
         simulationDelay = 0;
       }
+
+      // 配置 5 万、金库 10 万时首档可借到 2.5 万，降为 4 万后首档限额只有 2 万。
+      chain.debtUsdc = 19_000_000_000n;
+      chain.borrowShares = chain.debtUsdc * 1_000_000n;
+      const refresh = async () => {
+        await exec.refreshWalletOnchainState(new AbortController().signal, true);
+      };
+      const runOpen = (ctx = exec.deriveMarketContext(snap, 100)) => exec.executeOpenLoop({
+        blockNumber: chain.blockNumber, snap, ctx, routerPreference: 'auto', equityUsdc: 2_000,
+        expectedEpoch: 1, expectedSessionId: started.sessionId, signal: new AbortController().signal, manual: false,
+      });
+      for (const step of ['simulation', 'quote', 'queued', 'position'] as const) {
+        chain.guardConfig.maxTotalDebt = 100_000_000_000n;
+        await refresh();
+        const initial = await engine.quotePreview({ direction: 'open', equityUsdc: 2_000 });
+        assert.ok(initial.sizing?.ok && BigInt(initial.sizing.projectedDebtUsdc6) > 20_000_000_000n);
+        const before = builderCalls.length;
+        const simulations = simulationCount;
+        const captured = exec.deriveMarketContext(snap, 100);
+        const change = async () => {
+          if (step === 'position') chain.borrowShares += 1n;
+          else chain.guardConfig.maxTotalDebt = 40_000_000_000n;
+          await refresh();
+        };
+        if (step === 'queued') await change();
+        if (step === 'quote') afterQuote = change;
+        if (step === 'simulation' || step === 'position') afterSimulation = change;
+        await assert.rejects(() => runOpen(captured), /金库仓位或开仓限额已变化/);
+        assert.equal(simulationCount - simulations, step === 'simulation' || step === 'position' ? 1 : 0);
+        assert.equal(builderCalls.length, before);
+        assert.equal(engine.store.listPendingExecTxs('live').length, 0);
+        afterQuote = undefined;
+        afterSimulation = undefined;
+      }
+      // 下一轮按新限额重新规划。仅刷新块高、值相同，交易应继续。
+      chain.guardConfig.maxTotalDebt = 40_000_000_000n;
+      await refresh();
+      afterQuote = async () => { chain.blockNumber++; await refresh(); };
+      const beforeRefresh = builderCalls.length;
+      await runOpen();
+      assert.ok(builderCalls.length > beforeRefresh);
+      const newPlan = engine.stateView().latestQuote!.sizing!;
+      assert.ok(BigInt(newPlan.projectedDebtUsdc6) + 2n <= 20_000_000_000n);
     } finally {
       await engine.drain();
       rmSync(dir, { recursive: true, force: true });

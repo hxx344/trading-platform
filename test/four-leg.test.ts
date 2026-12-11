@@ -1189,3 +1189,78 @@ test('原油四腿（Binance + Variational）：Var 下单结果未知无原号�
   assert.match(binJob!.peerHalt ?? '', /^Variational 任务需人工处理/);
   assert.equal(groupStatus([binJob as unknown as OilJob, varJob as unknown as OilJob]).details[0], 'Variational 任务需人工处理，请先处理');
 }));
+
+test('原油四腿（Binance + Variational）：Var 返回 acknowledged 后停止/等待 uncancelable 宽限期不撤单直接转人工，且 not-sent 与 rejected 均失败释放锁并停对手所', async () => {
+  // 1. Variational acknowledged -> requestStop -> uncancelable grace -> attention (不调用 cancel)
+  await withVariationalFourLegHarness(async ({ varVenue, ex, advance, locks: locksOf }) => {
+    const placeOrig = varVenue.place.bind(varVenue);
+    let acknowledged = false;
+    varVenue.place = async (binding, req, opts) => {
+      if (!acknowledged) {
+        acknowledged = true;
+        return {
+          clientOrderId: req.clientOrderId, remoteId: 'var-ack-99',
+          varOrderIdentity: { source: 'rfq_id', rfq_id: 'var-ack-99' },
+          symbol: req.symbol, side: req.side, quantity: req.quantity,
+          filledQuantity: '0', averagePrice: null, status: 'acknowledged', terminal: false, updatedAt: Date.now(),
+        };
+      }
+      return placeOrig(binding, req, opts);
+    };
+    const queryOrig = varVenue.query.bind(varVenue);
+    varVenue.query = async (binding, req, opts) => opts.remoteId === 'var-ack-99'
+      ? {
+        clientOrderId: req.clientOrderId, remoteId: 'var-ack-99',
+        varOrderIdentity: { source: 'rfq_id', rfq_id: 'var-ack-99' },
+        symbol: req.symbol, side: req.side, quantity: req.quantity,
+        filledQuantity: '0', averagePrice: null, status: 'new', terminal: false, updatedAt: Date.now(),
+      }
+      : queryOrig(binding, req, opts);
+    const preview = await ex.previewFourLeg({
+      market: 'oil', preset: 'four-leg', action: 'open', timeoutMs: 60_000,
+      legs: [
+        leg('binance', 'BZUSDT', 'short', { barrels: '1' }, 'local-chase'), leg('binance', 'CLUSDT', 'long', { barrels: '1' }),
+        leg('variational', 'BZUSDT', 'long', { barrels: '1' }), leg('variational', 'CLUSDT', 'short', { barrels: '1' }),
+      ],
+    }, SESSION);
+    const ids = ex.confirmFourLeg({ previewId: preview.id, requestId: randomUUID(), confirmLive: true }, SESSION).jobs.map(job => job.id);
+    await ex.tick();
+    assert.equal(ex.jobView(ids[1]!).legs[0]!.operation?.remoteId, 'var-ack-99');
+    ex.requestStop(ids[1]!, randomUUID(), SESSION);
+    await ex.tick();
+    assert.equal(varVenue.calls.cancel, 0, 'Variational 不可撤单不调用 cancel()');
+    advance(ex.budgets.unresolvedGraceMs);
+    await ex.tick();
+    const [binJob, varJob] = ids.map(id => ex.jobView(id));
+    assert.equal(varJob!.status, 'attention');
+    assert.match(varJob!.reason ?? '', /不支持撤单/);
+    assert.equal(varVenue.calls.cancel, 0);
+    assert.equal(varJob!.locked, true);
+    assert.ok(locksOf().some(row => row.job_id === ids[1]));
+    assert.equal(binJob!.status, 'stopped');
+  }, { budgets: { unresolvedGraceMs: 2_000 } });
+
+  // 2. Variational not-sent 与 rejected 均直接失败、释放锁并联动停止 Binance
+  for (const mode of ['not-sent', 'reject'] as const) {
+    await withVariationalFourLegHarness(async ({ varVenue, ex, advance, locks: locksOf }) => {
+      varVenue.inject({ operation: 'place', mode });
+      const preview = await ex.previewFourLeg({
+        market: 'oil', preset: 'four-leg', action: 'open', timeoutMs: 60_000,
+        legs: [
+          leg('binance', 'BZUSDT', 'short', { barrels: '1' }, 'local-chase'), leg('binance', 'CLUSDT', 'long', { barrels: '1' }),
+          leg('variational', 'BZUSDT', 'long', { barrels: '1' }), leg('variational', 'CLUSDT', 'short', { barrels: '1' }),
+        ],
+      }, SESSION);
+      const ids = ex.confirmFourLeg({ previewId: preview.id, requestId: randomUUID(), confirmLive: true }, SESSION).jobs.map(job => job.id);
+      for (let i = 0; i < 30 && !ids.every(id => ['completed', 'failed', 'stopped', 'attention'].includes(ex.jobView(id).status)); i++) {
+        await ex.tick(); advance(1_000);
+      }
+      const [binJob, varJob] = ids.map(id => ex.jobView(id));
+      assert.equal(varJob!.status, 'failed', mode);
+      assert.equal(varJob!.locked, false, mode);
+      assert.equal(binJob!.status, 'stopped', mode);
+      assert.match(binJob!.peerHalt ?? '', /^Variational 任务失败/);
+      assert.equal(locksOf().length, 0);
+    });
+  }
+});

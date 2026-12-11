@@ -1,14 +1,18 @@
 // Variational 原油四腿（docs/oil.md 14.2）：仅放行 BZUSDT / CLUSDT 的 commodity 规格、询价（无回退）、
 // 委托/活动委托/持仓核对与 reduceOnly 退出，同时保证原生加密/股票路径及非 BZ/CL commodity 跳过语义不变。
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
-import { VenueError, type OrderRequest } from '../src/connector.ts';
+import { VenueError, type OrderRequest, type VenueConnector } from '../src/connector.ts';
 import { ContractError, isBookSymbol, isOrderSymbol, parseFourLegIntent, parsePairIntent, type AccountBinding } from '../src/contracts.ts';
+import { createExecutor } from '../src/executor.ts';
 import { createVariationalConnector, type VariationalStatsEntry } from '../src/live/variational.ts';
 import { createVariationalSession } from '../src/monitor/variational-session.ts';
+import { SIM_BINDINGS, createSimulatedVenues } from '../src/simulation.ts';
+import { openStore } from '../src/store.ts';
 import type { VariationalFetcher } from '../src/vendor/variational-market.mjs';
 import { fakeVariationalToken } from './monitor-fake.ts';
 
@@ -352,4 +356,77 @@ test('Variational 账户核对与原生持仓隔离：看见原油 commodity 挂
     () => h.connector.nativePositions!(h.binding, { signal, symbols: ['BZUSDT'] }),
     error => error instanceof VenueError && error.kind === 'read-failed' && /原生持仓的合约无效/.test(error.message),
   );
+});
+
+test('Variational 询价按请求数量传递（含预览经 oilPairPolicy.quoteQuantity）、以及 expectedAssetClass 冲突拒单/降级边界', async t => {
+  const signal = new AbortController().signal;
+  const h = await setupVarOil(t, { useStatsFetch: true });
+
+  // 1. 直接 quote(symbol, { quantity }) 传给 /api/quotes/indicative
+  const quoted = await h.connector.quote('BZUSDT', { signal, quantity: '7.5' });
+  assert.deepEqual([quoted.symbol, quoted.bid, quoted.ask], ['BZUSDT', '74.1', '74.16']);
+  assert.equal(h.indicativeBodies.at(-1)!.qty, '7.5');
+
+  // 2. 通过 executor.previewFourLeg -> oilPairPolicy.quoteQuantity 把请求桶数 7.5 传到 connector.quote -> indicative
+  const countBeforePreview = h.indicativeBodies.length;
+  const dir = mkdtempSync(join(tmpdir(), 'tp-var-policy-'));
+  const store = openStore(join(dir, 'executor.sqlite'));
+  try {
+    const now = () => h.now;
+    const { binance } = createSimulatedVenues(now);
+    const binanceLive: VenueConnector = {
+      ...binance,
+      capabilities: { ...binance.capabilities, transport: 'live' },
+      available: () => true,
+      matchesBinding: () => true,
+      instrument: (symbol, options) => binance.instrument(symbol, options),
+      quote: (symbol, options) => binance.quote(symbol, options),
+      account: (binding, symbols, options) => binance.account(binding, symbols, options),
+      place: (binding, req, options) => binance.place(binding, req, options),
+      query: (binding, req, options) => binance.query(binding, req, options),
+      cancel: (binding, req, options) => binance.cancel(binding, req, options),
+    };
+    const ex = createExecutor({ store, environment: 'mainnet', connectors: [binanceLive, h.connector], now });
+    assert.equal(ex.acquire(), true);
+    ex.registerAccount({ ...SIM_BINDINGS[0], environment: 'mainnet' });
+    ex.registerAccount(h.binding);
+    const preview = await ex.previewFourLeg({
+      market: 'oil', preset: 'four-leg', action: 'open', timeoutMs: 60_000,
+      legs: [
+        { venue: 'binance', symbol: 'BZUSDT', side: 'long', orderType: 'market', barrels: '7.5' },
+        { venue: 'binance', symbol: 'CLUSDT', side: 'short', orderType: 'market', barrels: '7.5' },
+        { venue: 'variational', symbol: 'BZUSDT', side: 'short', orderType: 'market', barrels: '7.5' },
+        { venue: 'variational', symbol: 'CLUSDT', side: 'long', orderType: 'market', barrels: '7.5' },
+      ],
+    }, 'test-session-quote');
+    assert.equal(preview.barrels, '7.5');
+    assert.ok(h.indicativeBodies.slice(countBeforePreview).some(item => item.qty === '7.5'), '预览经 oilPairPolicy.quoteQuantity 传递 7.5 桶给 Var 询价');
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+
+  // 3. expectedAssetClass 与目录 assetClass 冲突时的非 reduceOnly 与 reduceOnly 分支
+  const req: OrderRequest = {
+    clientOrderId: 'c-conflict', symbol: 'BZUSDT', side: 'sell', positionSide: 'short',
+    quantity: '1', type: 'market', limitPrice: null, timeInForce: 'ioc', reduceOnly: false,
+  };
+  await assert.rejects(
+    () => h.connector.place(h.binding, req, { signal, beforeSend() {}, expectedAssetClass: 'equity' }),
+    error => error instanceof VenueError && error.kind === 'not-sent' && /与预期 equity 不符/.test(error.message),
+  );
+  await assert.rejects(
+    () => h.connector.place(h.binding, { ...req, reduceOnly: true }, { signal, beforeSend() {}, expectedAssetClass: 'equity' }),
+    error => error instanceof VenueError && error.kind === 'not-sent' && /股票\/ETF/.test(error.message),
+  );
+
+  // 若 stats 目录把 BZ 错标成 equity：StatsRejectionError 对 reduceOnly: true 仍拒绝，不发送也不回退
+  const badCategory = await setupVarOil(t, {
+    statsEntries: new Map([['BZ', { symbol: 'BZ', contractType: 'perpetual', category: 'equity', fundingIntervalS: 3600 }]]),
+  });
+  await assert.rejects(
+    () => badCategory.connector.place(badCategory.binding, { ...req, reduceOnly: true }, { signal, beforeSend() {}, expectedAssetClass: 'commodity' }),
+    error => error instanceof VenueError && error.kind === 'not-sent' && /原油永续/.test(error.message),
+  );
+  assert.equal(badCategory.orderBodies.length, 0);
 });

@@ -437,7 +437,7 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, notifyF
     process.stderr.write(`${text}\n`);
     earlyFaults.push(text);
   };
-  const notifyVarRemovalBlocked = () => notifyJobFault('【原生跨所】已移除 Variational 会话，但该钱包仍有未结束任务，相关任务将转为人工处理');
+  const notifyVarRemovalBlocked = () => notifyJobFault('【执行账户】已移除 Variational 会话，但该钱包仍有未结束任务，相关任务将转为人工处理');
   const variationalSession = createVariationalSession({
     dir,
     fetcher: varFetch,

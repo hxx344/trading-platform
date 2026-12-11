@@ -74,7 +74,7 @@ const DETAIL_NOTES: Partial<Record<Mode, string>> = {
   okx: '总额直接采用 OKX 返回的账户总资产美元估值；分项是各账户的折合金额，不代表实际 USD 持仓，分项与总额可能存在舍入差异。不额外累加保证金、未实现盈亏或持仓名义价值，不自动汇总子账户。',
   binance: '按 Binance 返回的各钱包折合 USDT 余额汇总，再按 USDT/USD 汇率换算；折合余额不是实际 USDT 持仓。不额外累加现货、合约或持仓名义价值，未实现盈亏是否包含以接口返回为准。',
   'dex-spread': '汇总 DEX 价差模块中录入的场所账户（Lighter 主网、Lighter RH 与 Entropy），并自动去重剔除已在「交易所连接」中连接的重复账户（Hyperliquid 同主账户地址、Lighter RH 同 L1 地址或其名下子账户）。Lighter 主网与 Entropy 按 USDC/USD 汇率换算美元，Lighter RH 以 USDG 按 1:1 计为美元；现货代币、挂单锁定与公共池份额仅作参考不计入总额。账户凭据请在「DEX 价差」页管理。',
-  'evm-wallet': '汇总「交易所连接」中添加的 EVM 地址在 Ethereum、Base、Arbitrum 与 BNB Chain 上的钱包代币和 DeFi 协议仓位（存款、质押、锁仓、待领奖励、投资），借款按负数扣减，美元估值取自 Zerion；Zerion 没有可靠价格的代币只列数量、显示未估值，不计入总额。每个地址约 30 分钟读取一次，估值时间取最早一个地址的读取时间；每个地址最多列出估值最大的 200 项，其余合并为一行。',
+  'evm-wallet': '汇总「交易所连接」中添加的 EVM 地址在 Ethereum、Base、Arbitrum 与 BNB Chain 上的钱包代币和 DeFi 协议仓位（存款、质押、锁仓、待领奖励、投资），借款按负数扣减，美元估值取自 Zerion；Zerion 没有可靠价格的代币只列数量、显示未估值，不计入总额。另计入「Cap YT」模块中各地址 Pendle YT-stcUSD 已累计、尚未到账的 $CAP 奖励（按 CAP 现价估值，每次同步更新）。每个地址约 30 分钟读取一次，估值时间取最早一个地址的读取时间；每个地址最多列出估值最大的 200 项，其余合并为一行。',
 };
 export const detailNote = (mode: Mode): string => DETAIL_NOTES[mode] ?? '账户合计采用交易所净权益。币种行仅供核对，不将保证金和持仓名义价值再次计入。';
 

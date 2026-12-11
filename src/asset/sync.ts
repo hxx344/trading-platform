@@ -48,8 +48,8 @@ import { parseConnection, type AsterAccountInput, type ConnectionExchange, type 
 import {
   aggregateEvmWallets, emptyEvmCooldown, EVM_BUDGET_MS, EVM_COOLDOWN_KEY, EVM_INTERVAL_MS, EVM_PENDING_RETRY_MS, EVM_SPACING_MS, EVM_WALLET_LIMIT, EVM_WALLETS_KEY,
   evmCooldownMessage, evmPreparingWaitMs, evmRateLimitMessage, evmRateLimitRemainingMs, evmRateLimitRetryWaitMs, evmRetryMs, evmWalletConnection, evmWalletCooldownRemainingMs, evmWalletDue,
-  readEvmCooldown, readEvmWallets, ZERION_CONNECTION,
-  type EvmCooldownState, type EvmKeyState, type EvmWalletsState, type EvmWalletState,
+  readEvmCooldown, readEvmWallets, ZERION_CONNECTION, nextEvmCapReward,
+  type EvmCapRewardsRead, type EvmCooldownState, type EvmKeyState, type EvmWalletsState, type EvmWalletState,
 } from './evm-wallets.ts';
 import { readZerionPositions, verifyZerionKey, ZerionError, type ZerionRead } from './sources/zerion.ts';
 import { mapConcurrent, settleIndependent } from './sources/concurrency.ts';
@@ -133,6 +133,8 @@ export interface SyncContext {
   variationalSession?: AssetVariationalSession;
   /** Overrides of the EVM wallet pacing (tests). */
   evm?: Partial<EvmPacing>;
+  /** Each EVM wallet's accrued Cap Pendle YT `$CAP` from the Cap YT module (docs/cap-yt.md); null or absent skips it. */
+  capRewards?: () => EvmCapRewardsRead | null;
 }
 type Run = () => void;
 const iso = (at: number) => new Date(at).toISOString();
@@ -602,6 +604,28 @@ async function evmSync(ctx: SyncContext, stored: readonly Stored[]): Promise<voi
   lease.write(() => {
     if (storedConnection(database, ZERION_CONNECTION)?.encrypted !== keyRow.encrypted) return;
     mergeEvmBatch(database, evmState(database), batch, at);
+  });
+}
+
+/**
+ * The sync's Cap YT part: each EVM wallet's accrued `$CAP` into the wallet state (and the summary row), written only
+ * when a quantity or price changed. A wallet the Cap YT read does not know keeps its old reward.
+ */
+export function syncEvmCapRewards(ctx: SyncContext): void {
+  let read: EvmCapRewardsRead | null = null;
+  try { read = ctx.capRewards?.() ?? null; } catch { read = null; }
+  if (!read) return;
+  const { database } = ctx, at = ctx.now(), found = read;
+  ctx.lease.write(() => {
+    const state = evmState(database);
+    let changed = false;
+    const wallets = state.wallets.map(wallet => {
+      const capReward = nextEvmCapReward(wallet, found);
+      if (capReward === (wallet.capReward ?? null)) return wallet;
+      changed = true;
+      return { ...wallet, capReward };
+    });
+    if (changed) writeEvmState(database, { ...state, wallets }, at);
   });
 }
 
@@ -1145,6 +1169,7 @@ export async function refresh(ctx: SyncContext, refreshPositions?: () => Promise
     });
   },
   () => evmSync(ctx, stored),
+  async () => syncEvmCapRewards(ctx),
   async () => {
     // A failed position read must not keep successful balance updates from being snapshotted.
     try { await refreshPositions?.(); } catch { /* peek records whatever is still available */ }

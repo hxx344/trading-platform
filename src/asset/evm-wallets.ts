@@ -26,14 +26,23 @@ export const EVM_BUDGET_MS = 40_000;
 export const EVM_PENDING_RETRY_MS = 60_000;
 export const EVM_PROJECT = 'EVM 钱包';
 
+/**
+ * The `$CAP` the wallet has accrued in the Cap Pendle YT campaign (docs/cap-yt.md), not yet a token in the wallet so
+ * Zerion cannot see it: the quantity, the CAP price it is valued at (null while none was ever known) and when it was read.
+ */
+export type EvmCapReward = { quantity: number; price: number | null; at: string };
 export type EvmWalletState = {
   id: string; name: string; label: string; value: number | null; details: Balance[];
   updatedAt: string; lastSync: string | null; nextAttemptAt: string | null; error: string | null;
+  capReward?: EvmCapReward | null;
 };
+/** One read of the Cap YT module: each wallet's accrued `$CAP` (null when unknown) and the CAP price. */
+export type EvmCapRewardsRead = { wallets: { id: string; accruedCap: number | null }[]; priceUsd: number | null; at: number };
+export const EVM_CAP_REWARD_ACCOUNT = 'Ethereum · Cap Pendle YT · 累计 $CAP 奖励';
 export type EvmKeyState = { label: string | null; error: string | null; lastSync: string | null };
 export type EvmWalletsState = { wallets: EvmWalletState[]; key: EvmKeyState };
 export type EvmCooldownState = { wallets: Record<string, number>; rateLimitedUntil: number | null };
-export type EvmWalletView = Omit<EvmWalletState, 'details'>;
+export type EvmWalletView = Omit<EvmWalletState, 'details' | 'capReward'>;
 export type EvmWalletsView = {
   key: { configured: boolean; label: string | null; error: string | null };
   wallets: EvmWalletView[]; limit: number; intervalMinutes: number;
@@ -120,6 +129,7 @@ export function readEvmWallets(raw: string | undefined): EvmWalletsState {
       details: Array.isArray(item.details) ? item.details.filter(balance) : [],
       updatedAt: typeof item.updatedAt === 'string' ? item.updatedAt : '',
       lastSync: optionalText(item.lastSync), nextAttemptAt: optionalText(item.nextAttemptAt), error: optionalText(item.error),
+      capReward: readCapReward(item.capReward),
     });
   }
   return {
@@ -132,7 +142,7 @@ export function evmWalletsView(state: EvmWalletsState, connections: readonly str
   const configured = connections.includes(ZERION_CONNECTION);
   return {
     key: { configured, label: state.key.label, error: configured ? state.key.error : null },
-    wallets: state.wallets.map(({ details: _details, ...wallet }) => wallet),
+    wallets: state.wallets.map(({ details: _details, capReward: _capReward, ...wallet }) => wallet),
     limit: EVM_WALLET_LIMIT, intervalMinutes: EVM_INTERVAL_MINUTES,
   };
 }
@@ -143,6 +153,34 @@ export function evmWalletDue(wallet: Pick<EvmWalletState, 'nextAttemptAt'>, at: 
   const next = Date.parse(wallet.nextAttemptAt);
   return !Number.isFinite(next) || next <= at;
 }
+
+function readCapReward(value: unknown): EvmCapReward | null {
+  if (!record(value) || typeof value.quantity !== 'number' || !Number.isFinite(value.quantity) || value.quantity < 0) return null;
+  const price = typeof value.price === 'number' && Number.isFinite(value.price) && value.price > 0 ? value.price : null;
+  return { quantity: value.quantity, price, at: typeof value.at === 'string' ? value.at : '' };
+}
+
+const round = (value: number, digits: number) => Math.round(value * 10 ** digits) / 10 ** digits;
+/** The reward's USD value, 0 while it has no price (listed with its quantity only, like Zerion's unpriced items). */
+export const evmCapRewardValue = (reward: EvmCapReward | null | undefined) => reward && reward.price !== null ? round(reward.quantity * reward.price, 2) : 0;
+
+/**
+ * The wallet's reward after one Cap YT read: a wallet the read does not know keeps its old reward; a missing price keeps
+ * the last known one. Returns the same object when nothing changed.
+ */
+export function nextEvmCapReward(wallet: Pick<EvmWalletState, 'id' | 'capReward'>, read: EvmCapRewardsRead): EvmCapReward | null {
+  const old = wallet.capReward ?? null;
+  const accrued = read.wallets.find(item => item.id === wallet.id)?.accruedCap;
+  if (typeof accrued !== 'number' || !Number.isFinite(accrued) || accrued < 0) return old;
+  if (accrued === 0 && !old) return null;
+  const price = read.priceUsd !== null && Number.isFinite(read.priceUsd) && read.priceUsd > 0 ? read.priceUsd : old?.price ?? null;
+  const quantity = round(accrued, 4);
+  if (old && old.quantity === quantity && old.price === price) return old;
+  return { quantity, price, at: new Date(read.at).toISOString() };
+}
+
+/** The wallet's value with its accrued `$CAP`; null while Zerion never valued it. */
+const walletTotal = (wallet: EvmWalletState) => wallet.value === null ? null : round(wallet.value + evmCapRewardValue(wallet.capReward), 2);
 
 const clamp = (value: number, min: number, max: number) => Math.min(max, Math.max(min, value));
 /** How long after a failed read the wallet is read again (docs/asset.md《失败与并发》). */
@@ -171,7 +209,7 @@ export const evmPreparingWaitMs = (retryAfterMs: number | null) => clamp(retryAf
 export function aggregateEvmWallets(state: EvmWalletsState, keyConfigured: boolean, existing: Asset | undefined, allocate: () => { id: string; cell: string }, nowIso: string): Asset | null {
   const { wallets } = state;
   if (!wallets.length) return null;
-  const values = sumKnownValues(wallets), value = values.partial ? null : values.total;
+  const values = sumKnownValues(wallets.map(wallet => ({ value: walletTotal(wallet) }))), value = values.partial ? null : values.total;
   const errors = [
     ...(!keyConfigured ? ['Zerion API Key 已删除，已断开，保留旧值'] : state.key.error ? ['Zerion API Key：' + state.key.error] : []),
     ...wallets.filter(w => w.error || w.value === null).map(w => w.name + '：' + (w.error || '估值缺失')),
@@ -189,6 +227,12 @@ export function aggregateEvmWallets(state: EvmWalletsState, keyConfigured: boole
     id: identity.id, project: existing?.project ?? EVM_PROJECT, kind: existing?.kind ?? '资产',
     quantity: value, price: 1, value, cell: identity.cell, mode: 'evm-wallet', updatedAt, status,
     error: errors.join('；') || undefined,
-    details: wallets.flatMap(wallet => wallet.details.map(line => ({ ...line, account: `${wallet.name} / ${line.account}` }))),
+    details: wallets.flatMap(wallet => [
+      ...(wallet.capReward ? [{
+        coin: 'CAP', account: EVM_CAP_REWARD_ACCOUNT, quantity: wallet.capReward.quantity,
+        price: wallet.capReward.price ?? 0, value: evmCapRewardValue(wallet.capReward),
+      }] : []),
+      ...wallet.details,
+    ].map(line => ({ ...line, account: `${wallet.name} / ${line.account}` }))),
   };
 }

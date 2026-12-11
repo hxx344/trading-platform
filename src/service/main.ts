@@ -500,6 +500,8 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, notifyF
   let oilRules: OilRulesRuntime | undefined;
   let cexWick: CexWickManager | undefined;
   let apyxRef: ReturnType<typeof openApyx> | undefined;
+  // The asset ledger is opened before the Cap YT module; it reads the accrued $CAP through this once that module is up.
+  let capYtRef: ReturnType<typeof openCapYt> | undefined;
   let exdivArb: ExDivArbManager | undefined;
   // Aster 与 Bitget 下单账户（docs/native-spread.md《Aster 与 Bitget 场所》）：凭据只在执行进程的数据目录与内存里。
   const venueRow = (venue: NativeAccountVenue) => store.db.prepare('SELECT account_key, credential_version FROM accounts WHERE venue = ? AND environment = ?').get(venue, 'mainnet') as { account_key: string; credential_version: number } | undefined;
@@ -694,6 +696,7 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, notifyF
   const asset = config.asset ? createAssetStore(join(dir, ASSET_DB_FILE), {
     ...(dex ? { dexAccounts: () => dex.client.accounts() } : {}),
     variationalSession: assetVarSession,
+    capRewards: () => capYtRef?.capRewards() ?? null,
   }) : null;
   if (config.monitor) {
     const alertHooks = marketAlertHooks({
@@ -878,6 +881,7 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, notifyF
           : undefined,
       })
     : undefined;
+  capYtRef = capYt;
   // CEX 接针（Gate + Bitget -> Binance，docs/cex-wick.md）：常驻管理器，支持可选 config.json 与页面直接录入。
   const oilBinanceCredentials = oilBinanceBinding ? secrets.exchanges?.get('binance') : undefined;
   cexWick = openCexWick({

@@ -1,6 +1,7 @@
 // Cap Pendle YT-stcUSD 独立监控服务封装（docs/cap-yt.md）。
 import { createCapYtFeed, type CapYtFeedOptions, type CapYtLoopContext } from '../cap-yt/feed.ts';
 import type { CapYtViews } from '../cap-yt/http.ts';
+import type { EvmCapRewardsRead } from '../asset/evm-wallets.ts';
 import type { FeishuCard } from './feishu-card.ts';
 
 export type CapYtServiceOptions = Omit<CapYtFeedOptions, 'dir' | 'log'>;
@@ -14,6 +15,8 @@ export interface CapYtServiceHooks {
 
 export interface CapYtManager {
   views: CapYtViews;
+  /** Each asset EVM wallet's accrued `$CAP` (live extrapolated) and the CAP price, for the asset ledger; null before any Cap read. */
+  capRewards(): EvmCapRewardsRead | null;
   loop(context: CapYtLoopContext): Promise<void>;
   shutdown(): void;
   close(): void;
@@ -40,6 +43,15 @@ export function openCapYt(dir: string, options: CapYtServiceOptions, hooks: CapY
       alertsView: () => feed.alertsView(),
       saveAlerts: body => feed.saveAlerts(body),
       testAlert: () => feed.testAlert(),
+    },
+    capRewards: () => {
+      const snapshot = feed.view({ touch: false });
+      if (snapshot.sources.cap.at === null) return null;
+      return {
+        wallets: snapshot.wallets.map(w => ({ id: w.walletId, accruedCap: w.accruedCap })),
+        priceUsd: snapshot.market.capPriceUsd,
+        at: Date.now(),
+      };
     },
     loop: context => feed.loop(context),
     shutdown: () => feed.shutdown(),

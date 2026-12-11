@@ -20,7 +20,7 @@ import {
 import type { SyncLease, Synchronous } from '../src/asset/sync-lock.ts';
 import {
   aggregateEvmWallets, emptyEvmCooldown, emptyEvmWallets, EVM_MANUAL_COOLDOWN_MS, evmRateLimitRemainingMs, evmRetryMs, evmWalletCooldownRemainingMs, evmWalletDue,
-  readEvmCooldown, readEvmWallets, type EvmWalletState,
+  nextEvmCapReward, readEvmCooldown, readEvmWallets, type EvmCapRewardsRead, type EvmWalletState,
 } from '../src/asset/evm-wallets.ts';
 import { AssetConflict } from '../src/asset/sync-lock.ts';
 import { createReadTokens } from '../src/read-token.ts';
@@ -40,7 +40,7 @@ const address = (n: number) => '0x' + String(n).padStart(4, '0').repeat(10);
 type Answer = ZerionRead | ZerionError | ((addr: string, signal?: AbortSignal) => Promise<ZerionRead>);
 const valued = (total: number, coin = 'ETH'): ZerionRead => ({ total, details: [{ coin, account: 'Ethereum · 钱包 · 余额', quantity: 1, price: total, value: total }], updatedAt: new Date(NOW).toISOString() });
 
-function setup(t: TestContext, { emptyExample = false, spacingMs = 0, sleepAdvance = true, budgetMs }: { emptyExample?: boolean; spacingMs?: number; sleepAdvance?: boolean; budgetMs?: number } = {}) {
+function setup(t: TestContext, { emptyExample = false, spacingMs = 0, sleepAdvance = true, budgetMs, capRewards }: { emptyExample?: boolean; spacingMs?: number; sleepAdvance?: boolean; budgetMs?: number; capRewards?: () => EvmCapRewardsRead | null } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'tp-evm-wallets-'));
   const from = join(root, 'ledger.sqlite'), dataDir = join(root, 'data'), file = join(dataDir, ASSET_DB_FILE);
   writeWorkbenchLedger(from, { now: NOW });
@@ -74,6 +74,7 @@ function setup(t: TestContext, { emptyExample = false, spacingMs = 0, sleepAdvan
   const store = createAssetStore(file, {
     now: () => clock.at, fetch: async () => { throw new Error('no network in tests'); }, sources,
     evm: { spacingMs, ...(budgetMs !== undefined ? { budgetMs } : {}), sleep: async ms => { control.sleeps.push(ms); if (sleepAdvance) clock.at += ms; } },
+    ...(capRewards ? { capRewards } : {}),
   });
   const peek = <T>(run: (db: AssetDb) => T): T => { const db = openAssetDb(file, { readOnly: true }); try { return run(db); } finally { db.close(); } };
   const setting = () => peek(db => db.prepare("SELECT value FROM settings WHERE key = 'evm-wallets'").get<{ value: string }>()?.value);
@@ -191,6 +192,48 @@ test('纯函数：状态解析容错、到期判断、退避时间与汇总行�
   assert.deepEqual([missing.value, missing.status, missing.updatedAt], [null, '部分地址估值缺失', wallet(2).updatedAt]);
   const disconnected = aggregateEvmWallets({ ...emptyEvmWallets(), wallets: [wallet(1)] }, false, ok, allocate, at)!;
   assert.deepEqual([disconnected.value, disconnected.status], [100, '已断开 · 保留旧值']);
+
+  // Cap Pendle YT 累计 $CAP：按价格计入地址与汇总值，明细排在该地址最前；无价时只列数量、不计入。
+  const capped = aggregateEvmWallets({ ...emptyEvmWallets(), wallets: [wallet(1, { capReward: { quantity: 1000, price: 0.05, at } }), wallet(2)] }, true, ok, allocate, at)!;
+  assert.equal(capped.value, 350);
+  assert.deepEqual(capped.details![0], { coin: 'CAP', account: 'W1 / Ethereum · Cap Pendle YT · 累计 $CAP 奖励', quantity: 1000, price: 0.05, value: 50 });
+  const unpriced = aggregateEvmWallets({ ...emptyEvmWallets(), wallets: [wallet(1, { capReward: { quantity: 1000, price: null, at } })] }, true, ok, allocate, at)!;
+  assert.deepEqual([unpriced.value, unpriced.details![0]!.value, unpriced.details![0]!.quantity], [100, 0, 1000]);
+  const neverValued = aggregateEvmWallets({ ...emptyEvmWallets(), wallets: [wallet(1, { value: null, details: [], capReward: { quantity: 10, price: 1, at } })] }, true, ok, allocate, at)!;
+  assert.equal(neverValued.value, null, 'Zerion 未估值的地址仍算估值缺失');
+  assert.equal(readEvmWallets(JSON.stringify({ wallets: [{ id: uuid(1), name: 'A', capReward: { quantity: -1, price: 1 } }] })).wallets[0]!.capReward, null);
+
+  const read = (accruedCap: number | null, priceUsd: number | null): EvmCapRewardsRead => ({ wallets: [{ id: uuid(1), accruedCap }], priceUsd, at: NOW });
+  const first = nextEvmCapReward({ id: uuid(1) }, read(12.34567, 0.05))!;
+  assert.deepEqual(first, { quantity: 12.3457, price: 0.05, at });
+  assert.equal(nextEvmCapReward({ id: uuid(1), capReward: first }, read(12.34567, 0.05)), first, '无变化时返回原对象');
+  assert.equal(nextEvmCapReward({ id: uuid(1), capReward: first }, read(null, 0.06)), first, '未知数量保留旧值');
+  assert.equal(nextEvmCapReward({ id: uuid(2), capReward: first }, read(99, 0.06)), first, '未包含的地址保留旧值');
+  assert.equal(nextEvmCapReward({ id: uuid(1), capReward: first }, read(20, null))!.price, 0.05, '缺价沿用上次价格');
+  assert.equal(nextEvmCapReward({ id: uuid(1) }, read(0, 0.05)), null, '从未累计不加空行');
+});
+
+test('同步带入 Cap YT 累计 $CAP：每轮更新数量与价格并计入总额，Zerion 重读不覆盖，Cap 数据缺失时保留', async t => {
+  let current: EvmCapRewardsRead | null = null;
+  const w = setup(t, { capRewards: () => current });
+  await w.store.saveEvmKey({ apiKey: KEY });
+  await add(w, 1);
+  assert.equal(w.row()!.value, 100);
+  current = { wallets: [{ id: uuid(1), accruedCap: 2000 }], priceUsd: 0.05, at: NOW };
+  await w.sync();
+  assert.equal(w.row()!.value, 200);
+  assert.equal(w.row()!.details![0]!.coin, 'CAP');
+  current = { wallets: [{ id: uuid(1), accruedCap: 3000 }], priceUsd: 0.05, at: NOW };
+  await w.sync(31 * MINUTE);
+  assert.equal(w.control.reads.length > 0, true, 'Zerion 已重读');
+  assert.equal(w.row()!.value, 250);
+  current = null;
+  await w.sync();
+  assert.equal(w.row()!.value, 250, 'Cap YT 无数据时保留上次累计');
+  const daily = w.peek(db => db.prepare("SELECT data FROM snapshots WHERE date GLOB '[0-9]*' ORDER BY date DESC LIMIT 1").get<{ data: string }>())!;
+  assert.ok((JSON.parse(daily.data).assets as Asset[]).some(a => a.mode === 'evm-wallet' && a.value === 250), '日快照含累计 $CAP');
+  const view = await w.store.ledger();
+  assert.equal('capReward' in view.evmWallets!.wallets[0]!, false);
 });
 
 test('Zerion Key：验证失败不保存；保存后只显示末 4 位，删除后地址保留旧值且同步不再读取', async t => {

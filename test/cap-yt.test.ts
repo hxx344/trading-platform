@@ -31,6 +31,7 @@ import { createExecutorServer } from './executor-http-fixture.ts';
 import { bindAccounts, createHarness } from './harness.ts';
 import { closeServer, listenServer, loginCookie } from './helpers/http-server.ts';
 import { withTempDir } from './helpers/temp-dir.ts';
+import { openCapYt } from '../src/service/cap-yt.ts';
 
 const W1_ID = '11111111-1111-4111-8111-111111111111';
 const W2_ID = '22222222-2222-4222-8222-222222222222';
@@ -555,6 +556,45 @@ test('createCapYtFeed：L089 并发写不被在途轮询覆盖、10 秒刷新冷
       assert.equal(ETH_ADDR_RE.test(JSON.stringify(hist)), false);
     } finally {
       feed.close();
+    }
+  });
+});
+
+test('openCapYt.capRewards：给资产账本的累计 $CAP 仅在最近一次 Cap 官方接口成功时提供，失败后不再外推', async () => {
+  await withTempDir('tp-cap-yt-rewards-', async dir => {
+    let clock = CAP_YT_CAMPAIGN.startMs + 86_400_000;
+    let capDown = false;
+    const clients: CapYtClients = {
+      async fetchOnchainYt(addresses) { return { endpointLabel: 'mock-rpc', totalSupply: 18_000_000, balances: new Map(addresses.map(a => [a, 500_000])) }; },
+      async fetchCapCampaign() {
+        if (capDown) throw new Error('Cap API 503');
+        return { asOf: new Date(clock).toISOString(), startMs: CAP_YT_CAMPAIGN.startMs, maturityMs: CAP_YT_CAMPAIGN.maturityMs, capTotal: 15_000_000, ytTotal: 16_000_000, holders: 300, cumulativeCapAllocated: 1_500_000 };
+      },
+      async fetchCapAccount() { return { asOf: new Date(clock).toISOString(), ytBalance: 500_000, ytTotal: 16_000_000, allocatedShare: 0.03125, cumulativeCapAllocated: 60_000 }; },
+      async fetchCapTimeseries() { return []; },
+      async fetchPendleMarket() { return { ytPriceUsd: 0.044, ptPriceUsd: 0.956, syPriceUsd: 1, impliedApy: 0.125, underlyingApy: 0.07, liquidityUsd: 3_000_000, volume24hUsd: 400_000, totalTvlUsd: 16_000_000 }; },
+      async fetchCapPriceAndFunding() { return { capPriceUsd: 0.04, capPriceSource: 'Gate', funding: [], errors: [] }; },
+    };
+    const manager = openCapYt(dir, {
+      clients, now: () => clock, refreshCooldownMs: 0,
+      readEvmWallets: async () => ({ imported: true, wallets: [{ id: W1_ID, name: '主力钱包', label: '1a2b', address: W1_ADDR, unreadable: false }] }),
+      readAssetPositions: async () => ({ schemaVersion: 1, generatedAt: new Date(clock).toISOString(), exchanges: [] }),
+    }, { log: () => {} });
+    try {
+      assert.equal(manager.capRewards(), null, '尚未读到 Cap 时不提供');
+      await manager.views.refresh();
+      clock += 60_000;
+      const ok = manager.capRewards()!;
+      assert.equal(ok.priceUsd, 0.04);
+      assert.equal(ok.at, clock);
+      assert.equal(ok.wallets[0]!.id, W1_ID);
+      assert.ok(ok.wallets[0]!.accruedCap! > 60_000, '按当前时刻外推');
+      capDown = true;
+      clock += 60_000;
+      await manager.views.refresh();
+      assert.equal(manager.capRewards(), null, 'Cap 接口失败后不再把冻结持仓外推写入资产');
+    } finally {
+      manager.close();
     }
   });
 });

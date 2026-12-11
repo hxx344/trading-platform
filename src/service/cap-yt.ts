@@ -46,11 +46,12 @@ export function openCapYt(dir: string, options: CapYtServiceOptions, hooks: CapY
     },
     capRewards: () => {
       const snapshot = feed.view({ touch: false });
-      if (snapshot.sources.cap.at === null) return null;
+      // Only while the last Cap API read succeeded: a failed one freezes the holdings, and extrapolating them would drift.
+      if (snapshot.sources.cap.at === null || !snapshot.sources.cap.ok) return null;
       return {
         wallets: snapshot.wallets.map(w => ({ id: w.walletId, accruedCap: w.accruedCap })),
         priceUsd: snapshot.market.capPriceUsd,
-        at: Date.now(),
+        at: snapshot.generatedAt,
       };
     },
     loop: context => feed.loop(context),

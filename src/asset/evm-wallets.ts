@@ -2,7 +2,7 @@
 // check, the retry times after a failed read and the one summary row. The setting keeps the last four characters of an
 // address or the key only; the full address and the key live sealed in `connections` ('evm-wallet:<id>' and 'zerion').
 import type { Asset, Balance } from './types.ts';
-import { sumKnownValues } from './asset-values.ts';
+import { EVM_SNAPSHOT_MAX_AGE_MS, sumKnownValues } from './asset-values.ts';
 import { ZERION_ERRORS, type ZerionErrorKind } from './sources/zerion.ts';
 
 export const EVM_WALLETS_KEY = 'evm-wallets';
@@ -166,21 +166,31 @@ export const evmCapRewardValue = (reward: EvmCapReward | null | undefined) => re
 
 /**
  * The wallet's reward after one Cap YT read: a wallet the read does not know keeps its old reward; a missing price keeps
- * the last known one. Returns the same object when nothing changed.
+ * the last known one. Returns the same object when nothing changed and the old read is recent (an unchanged reward is
+ * still re-stamped every few minutes, so it does not look stale after the campaign stops accruing).
  */
+export const EVM_CAP_REWARD_TOUCH_MS = 5 * 60_000;
 export function nextEvmCapReward(wallet: Pick<EvmWalletState, 'id' | 'capReward'>, read: EvmCapRewardsRead): EvmCapReward | null {
   const old = wallet.capReward ?? null;
   const accrued = read.wallets.find(item => item.id === wallet.id)?.accruedCap;
   if (typeof accrued !== 'number' || !Number.isFinite(accrued) || accrued < 0) return old;
-  if (accrued === 0 && !old) return null;
-  const price = read.priceUsd !== null && Number.isFinite(read.priceUsd) && read.priceUsd > 0 ? read.priceUsd : old?.price ?? null;
   const quantity = round(accrued, 4);
-  if (old && old.quantity === quantity && old.price === price) return old;
+  if (quantity === 0 && !old) return null;
+  const price = read.priceUsd !== null && Number.isFinite(read.priceUsd) && read.priceUsd > 0 ? read.priceUsd : old?.price ?? null;
+  if (old && old.quantity === quantity && old.price === price && read.at - Date.parse(old.at) < EVM_CAP_REWARD_TOUCH_MS) return old;
   return { quantity, price, at: new Date(read.at).toISOString() };
 }
 
 /** The wallet's value with its accrued `$CAP`; null while Zerion never valued it. */
 const walletTotal = (wallet: EvmWalletState) => wallet.value === null ? null : round(wallet.value + evmCapRewardValue(wallet.capReward), 2);
+/** A held reward not refreshed within the EVM freshness window (the Cap YT module off, its Cap reads failing, or the wallet unknown to it). */
+export const EVM_CAP_REWARD_STALE = 'Cap YT 累计 $CAP 未更新 · 保留旧值';
+const capRewardStale = (wallet: EvmWalletState, at: number) => {
+  const reward = wallet.capReward;
+  if (!reward || reward.quantity === 0) return false;
+  const read = Date.parse(reward.at);
+  return !Number.isFinite(read) || at - read > EVM_SNAPSHOT_MAX_AGE_MS;
+};
 
 const clamp = (value: number, min: number, max: number) => Math.min(max, Math.max(min, value));
 /** How long after a failed read the wallet is read again (docs/asset.md《失败与并发》). */
@@ -213,6 +223,7 @@ export function aggregateEvmWallets(state: EvmWalletsState, keyConfigured: boole
   const errors = [
     ...(!keyConfigured ? ['Zerion API Key 已删除，已断开，保留旧值'] : state.key.error ? ['Zerion API Key：' + state.key.error] : []),
     ...wallets.filter(w => w.error || w.value === null).map(w => w.name + '：' + (w.error || '估值缺失')),
+    ...wallets.filter(w => capRewardStale(w, Date.parse(nowIso))).map(w => w.name + '：' + EVM_CAP_REWARD_STALE),
   ];
   const updatedAt = wallets.reduce((oldest, wallet) => {
     const t = Date.parse(wallet.updatedAt), o = Date.parse(oldest);

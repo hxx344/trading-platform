@@ -207,6 +207,10 @@ test('纯函数：状态解析容错、到期判断、退避时间与汇总行�
   const first = nextEvmCapReward({ id: uuid(1) }, read(12.34567, 0.05))!;
   assert.deepEqual(first, { quantity: 12.3457, price: 0.05, at });
   assert.equal(nextEvmCapReward({ id: uuid(1), capReward: first }, read(12.34567, 0.05)), first, '无变化时返回原对象');
+  assert.deepEqual(nextEvmCapReward({ id: uuid(1), capReward: first }, { ...read(12.34567, 0.05), at: NOW + 6 * MINUTE }), { ...first, at: new Date(NOW + 6 * MINUTE).toISOString() }, '未变也定期刷新时间');
+  assert.equal(nextEvmCapReward({ id: uuid(1) }, read(0.00001, 0.05)), null, '舍入为 0 不加空行');
+  const stale = aggregateEvmWallets({ ...emptyEvmWallets(), wallets: [wallet(1, { capReward: { quantity: 1000, price: 0.05, at: new Date(NOW - 46 * MINUTE).toISOString() } })] }, true, ok, allocate, at)!;
+  assert.deepEqual([stale.value, stale.status, stale.error], [150, '部分地址未更新 · 保留旧值', 'W1：Cap YT 累计 $CAP 未更新 · 保留旧值']);
   assert.equal(nextEvmCapReward({ id: uuid(1), capReward: first }, read(null, 0.06)), first, '未知数量保留旧值');
   assert.equal(nextEvmCapReward({ id: uuid(2), capReward: first }, read(99, 0.06)), first, '未包含的地址保留旧值');
   assert.equal(nextEvmCapReward({ id: uuid(1), capReward: first }, read(20, null))!.price, 0.05, '缺价沿用上次价格');

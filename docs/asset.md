@@ -488,7 +488,7 @@ Binance、Bybit 和 OKX 的持仓页用实时账户快照确定当前方向和�
 2026-12-11 用户决定：资产里加上 Cap Pendle `YT-stcUSD` 已累计、尚未到账的 `$CAP` 奖励（Zerion 看不到这部分）。
 
 - **口径**：每个 EVM 地址取 Cap YT 模块（[cap-yt.md](cap-yt.md)）快照里该地址的 `accruedCap`（官方整点快照 + 线性外推到当前，与 Cap YT 页同口径），乘以 Cap YT 的 `$CAP` 现价，计入该地址估值与「EVM 钱包」汇总行，明细在该地址最前面加一行「CAP · Ethereum · Cap Pendle YT · 累计 $CAP 奖励」。没有价格时沿用上次价格；从未有过价格时只列数量、估值记 0、不计入总额（同 Zerion 无价项）。累计为 0 且从未有过奖励的地址不加这一行。
-- **刷新**：资产每次同步（约每分钟）读一次 Cap YT 的内存快照（`feed.view({ touch: false })`，不触发 Cap YT 活跃轮询、不发请求），数量或价格有变化才写库；Zerion 30 分钟一次的重读不会覆盖它。Cap YT 未启用、Cap 官方接口从未成功、或某地址不在 Cap YT 的钱包列表里时，保留该地址上次的奖励值。
+- **刷新**：资产每次同步（约每分钟）读一次 Cap YT 的内存快照（`feed.view({ touch: false })`，不触发 Cap YT 活跃轮询、不发请求），数量或价格有变化、或距上次写入超过 5 分钟才写库；Zerion 30 分钟一次的重读不会覆盖它。Cap YT 未启用、**最近一次 Cap 官方接口读取失败**（此时持仓冻结，不再外推）、或某地址不在 Cap YT 的钱包列表里时，保留该地址上次的奖励值；保留超过 45 分钟（与 EVM 行时效同阈值）时，汇总行在下一次重建（最迟随 Zerion 重读）时标「部分地址未更新 · 保留旧值」并报「<地址名>：Cap YT 累计 $CAP 未更新 · 保留旧值」。「交易所连接 → EVM 钱包」卡片里的地址估值仍只是 Zerion 估值，不含 `$CAP`（登记，未改）。
 - **存放**：`settings['evm-wallets']` 每个地址新增可选字段 `capReward: {quantity, price, at}`；账本视图 `evmWallets.wallets[]` 不返回该字段。库结构、`config.json`、安装脚本不变。
 - **接线**：`createAssetStore({ capRewards })` → `SyncContext.capRewards` → `syncEvmCapRewards`（`sync.ts`，与其他数据源并行、在租约事务里按当前状态合并）。资产库先于 Cap YT 打开，`main.ts` 用 `capYtRef` 延迟绑定 `openCapYt(...).capRewards()`。
 - **回滚**：回到 v0.265.2 即可；旧版忽略 `capReward` 字段，下一次 Zerion 读取或 EVM 写入时汇总行恢复为不含 `$CAP` 的值。

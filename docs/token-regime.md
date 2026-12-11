@@ -1,0 +1,298 @@
+# 币种阶段与见顶见底研判（`tokenRegime`）
+
+> 状态：**调研与方案定案**（未进入编码实现）。开发前须先核对 [frontend.md](frontend.md)《页面开发规则》、[code-review.md](code-review.md) 与 [LESSONS.md](../LESSONS.md)（L049、L089、L093、L206、L208、L213、L214）。
+
+## 1. 定位、定级与四项对齐
+
+### 1.1 目标与核心定位
+
+在 `trading-platform` 新增纯只读研判与告警模块 **`#/token-regime`**（模块键 `tokenRegime`），打通「全市场初筛发现 → 重点币四维追踪 → 阶段状态机与人话证据 → 叠图复盘 → 飞书异动预警」闭环：
+
+1. **全市场初筛雷达**：复用平台现有 11 所永续实时行情（`monitor.perpetual`）叠加公开合约批量数据，按极端资金费率、跨所费率差、短时涨跌幅（5m/15m/1h/4h/24h）与**按币计 OI 异动**自动筛选异常候选币，支持一键加入「深度观察池」。
+2. **深度观察池（四维持续采样，独立 SQLite）**：对重点关注币种（如 `CAP`、`FF`、`STRN`、`ONDO`、`BTW` 等，活跃上限 20 个）持续采样并持久化落盘：
+   - **a) 衍生品**：多所实时价差、8h/年化资金费率、Binance / OKX / Bybit 多粒度（`5m / 15m / 1h / 4h`）K 线与**按币计 OI** 历史；
+   - **b) 链上（EVM 主网 `1` / BSC `56` / Base `8453`）**：Blockscout v2 与公共 RPC（`eth_getLogs` + Multicall3）追踪 Top 持仓集中度、CEX 热钱包净流入流出与大额转所，支持在页面给任意地址手动打标签（做市商 / 交易所归集 / 生态金库 / 锁仓等）；
+   - **c) DEX 抛压**：DexScreener 多池买卖笔数比（`buys / sells`）、多周期成交量与池子深度；
+   - **d) 估值与解锁台账**：DefiLlama TVL / FDV 比值 + 手动解锁日历，显式区分**「真外部抛压（空投 / 分散 VC / 公募 / 激励产出）」**与**「假内部解锁（生态 / 基金会 / 储备 / 未流通托管）」**。
+3. **6 阶段状态机、叠图复盘与飞书告警**：
+   - 输出明确可读的 6 阶段状态（**阴跌寻底**、**筑底/轧空温床**、**控盘主升**、**高位洗盘**、**高位派发预警**、**脉冲反抽**）及逐条人话证据（支持证据 + 冲突保留证据），**不做黑盒打分**；
+   - 单币详情支持 **价格 + 按币 OI + 资金费率 + 链上大额充所** 同步时间轴叠图复盘；
+   - 复用现有飞书监控机器人（`monitorRobot`），在确认阶段切换、大额充所、按币 OI 骤降或资金费率坍塌时发送结构化 Card 2.0 告警。
+
+### 1.2 风险定级（R2）与边界约束
+
+- **风险定级**：**R2（中风险）**。依据 [code-review.md](code-review.md) 第 2 节：本模块为纯只读行情/链上/DEX/估值采集、独立状态库 `token-regime.sqlite`、页面新增视图与 `monitorRobot` 通知，**不涉及**实盘交易下单、私钥或交易所 API 凭据、资产模块个人钱包地址解密、`config.json` / `secrets.json` 必填字段、`executor-live.sqlite` / `asset.sqlite` 表结构、root 导入助手、`install.sh` 或 systemd 单元。
+- **用户可见行为**：侧栏新增「币种阶段研判」入口（CLI 入口默认开启，同 `capYt` / `apyx` / `exdivArb`，无需修改 `config.json`）；默认打开「初筛雷达 + 深度观察池总览」，点击任意观察币进入「单币四维详情与叠图复盘」；页面内置地址标签管理、解锁日历维护与飞书告警设置。
+- **影响面**：仅运行在 `executor` 进程（`src/service/main.ts`、`src/service/executor-modules.ts`、`src/shell-view.ts`、`src/read-view.ts`），新增 `src/token-regime/*`、`src/service/token-regime.ts` 与前端懒加载页面 `web/src/TokenRegimePage.tsx` 等；不改动 `market` / `dex` / `control` 跨进程 IPC 协议，不改变 `oil` / `native-spread` / `cex-wick` 执行状态机。
+- **失败与回滚边界**：
+  - 独立 SQLite `token-regime.sqlite` 打开失败时自动降级为内存只读态并禁用写操作（写接口返回 `503`），绝不阻断 `executor` 与交易模块启动；任一外部数据源限流或地域封锁只降级该维度/单所，保留上次有效快照并标明状态；
+  - **回滚基线**：当前最新主线版本 **`v0.266.0`**（提交 `c3951a07`）；编码合入并发布后，回滚目标为紧邻前序正式版（`sudo bash install.sh --version <前序版本>`）。旧版本完全不读写 `token-regime.sqlite`，遗留文件无害；经 `monitorRobot` 发入 `notify-monitor.sqlite` / `notify.sqlite` 的卡片仍沿用既有 `outbox` 结构，旧版本可无损发完或按 7 天保留期自动清理。
+- **明确不做（本期范围边界）**：
+  1. 不接实盘/模拟盘自动下单，不读写执行锁（L205）；
+  2. 不新增 `config.json` / `secrets.json` 必填配置，不进设置页「从工作台导入」或「模块开关」（可通过页面内「后台采样/告警开关」停用采集与通知）；
+  3. **一期全部 `/api/token-regime/*` 接口仅限已登录网页会话**（显式校验 `request.access === 'session'`，只读令牌返回 `403 read_only`），不加入 `src/read-token.ts` `READ_TOKEN_ROUTES`；后续若需供 MCP 读取缓存快照，另开 R2 增量按 `public` + `touch: false` + 512 KiB 上限接入；
+  4. 链上追踪本期仅覆盖 **EVM 主网 (`1`)、BSC (`56`)、Base (`8453`)**，暂不含 Solana、Arbitrum 等其他链；
+  5. 不引入黑盒评分模型、LLM 调用或付费 API（DefiLlama Pro / Nansen / Arkham）；观察池活跃币种上限 **20 个**。
+
+---
+
+## 2. 进程接线与现有能力复用
+
+| 依赖能力 | 本仓库现有实现 | 本模块复用方式与降级处理 |
+| --- | --- | --- |
+| 11 所永续实时行情 | `monitor?.perpetual?.liveQuotes()`（`src/monitor/perpetual.ts`、`src/vendor/perpetual-venues.mjs` 6 CEX + 5 DEX） | 在 `executor` 内直接调用内存快照（拆进程模式下已由 `src/service/remote-monitor.ts` 同步到 `executor`，**零额外 WS 连接**）；若 `monitor.perpetual` 未配置或被 `monitor_state` 暂停，初筛雷达与衍生品维度自动切入 Binance/OKX/Bybit/Gate/Hyperliquid 公开批量 REST 兜底并在页头标注 |
+| HTTP 连接池与中止信号 | `src/eth/http-pool.ts`（`createKeepAliveFetch`）、`src/any-signal.mjs`（`anySignal`）、`src/vendor/response.mjs`（`readJsonResponse`） | 全部外部 HTTP/RPC 请求统一使用 `anySignal`（严守 L206 防 Node 24.15 内存泄漏）与 `readJsonResponse` 字节上限校验 |
+| EVM 多节点 RPC 与 ABI | `src/apyx/contracts.ts`（`DEFAULT_ETH_RPC_URLS`、`rpcEndpointLabel`）、`src/apyx/abi.ts`（`encodeAggregate3`、`decodeAggregate3`、`parseRawBigInt`、`scaleBigInt`）、`src/cap-yt/clients.ts`（`eth_getLogs` 分片模板） | 复用以太坊默认 RPC 池与 Multicall3 (`0xcA11bde05977b3631167028862bE2a173976CA11`) 编解码；补充 BSC (`56`) 与 Base (`8453`) 公开 RPC 池及独立节点冷却态 |
+| 飞书监控机器人与 Card 2.0 | `src/service/main.ts`（`monitorRobot`）、`src/service/feishu-card.ts`（`buildFeishuCard`、`cardColumns`、`cardMetric`、`cardDivider`、`formatFeishuStamp`） | `shouldOpenMonitorOutbox` 同步纳入 `hasTokenRegime`；复用 `monitorRobotName` / `monitorNotify` / `monitorSendTest`，告警不受 `feishu-alerts.ts` 类别开关干涉，由本模块独立告警面板控制 |
+| 前端组件与图表栈 | `web/src/StateViews.tsx`、`web/src/use-live-resource.ts`、`web/src/svg-plot.tsx`（`SvgPlot`、`createHoverStore`）、`web/src/api.ts` | 沿用 `.aster-module` + `.panel` + `.table-wrap` 设计令牌；使用 `createHoverStore()` 驱动三层同步时间轴叠图，零内联 `style=`、零 `<script>` |
+
+---
+
+## 3. 初筛雷达与四维采样口径
+
+### 3.1 全市场初筛雷达
+
+**数据来源与解决缺口**：
+- 经核实，`PerpetualQuote` / `liveQuotes()` 提供 11 所的 `bid`、`ask`、`mark`、`last`、`fundingRate`、`fundingIntervalHours`、`nextFundingAt`、`comparable`、`delisting`、`assetClass`，**但不包含** `openInterest`、`volume24h` 与短时涨跌幅。
+- 若对 200+ 个全市场永续逐币查历史 OI 会立即触发交易所 IP 限流，因此雷达采用**「11 所资金费率/价格内存读 + 4–5 条全市场批量 REST」**：
+  1. **11 所实时费率与价差**：读取 `liveQuotes()`，剔除 `comparable === false`、`delisting === true` 与非加密标的（`assetClass` 为 `equity`/`etf`/`commodity`/`index` 默认过滤，提供开关可选）；校验 `|fundingRate| < 1`、`0 < fundingIntervalHours <= 168`、`fundingAt` 在 5 分钟内新鲜（不猜缺失周期），折算统一 `8h 费率 = fundingRate × (8 / intervalHours)` 与 `年化费率 = fundingRate × (8760 / intervalHours)`。
+  2. **全市场批量按币 OI 与 24h 成交额**：每 60s（页面活跃查看时）或 120s（后台空闲）拉取全市场批量快照（共 4–5 个请求）：
+     - **OKX**：`GET /api/v5/public/open-interest?instType=SWAP`（单次返回全市场 `oiCcy` **按币计 OI** 与 `oiUsd`）+ `GET /api/v5/market/tickers?instType=SWAP`；
+     - **Bybit**：`GET /v5/market/tickers?category=linear`（单次返回全市场 `openInterest` **按币计**、`openInterestValue`、`price24hPcnt`、`turnover24h`）；
+     - **Gate**：`GET /api/v4/futures/usdt/tickers`（`total_size × quanto_multiplier` 折算按币 OI，`volume_24h_quote`）；
+     - **Hyperliquid**：`POST /info` `metaAndAssetCtxs`（`openInterest` 为按币计，`dayNtlVlm`）；
+     - **Binance**：`GET /fapi/v1/ticker/24hr`（全市场 24h 涨跌幅与成交额，权重 40）；对筛出的 **Top 20 候选币**再按节流队列补查 `GET /fapi/v1/openInterest?symbol=<SYM>`（权重 1，字段 `openInterest` 为按币计）。
+  3. **短时涨跌幅与 OI 异动基线**：
+     - 内存维护 24h 1 分钟环形缓冲（每币最多 1440 点），直接由每分钟报价快照与批量按币 OI 算出 `5m / 15m / 1h / 4h` 涨跌幅及 `ΔOI_15m% / ΔOI_1h% / ΔOI_4h%`；24h 涨跌幅与 `OI / 24h成交额` 在冷启动首轮即立即可用。
+- **候选自动打标与筛出条件**（满足任一即可入候选榜并按异动强度排序）：
+  - **极负费率 / 轧空候选**：主流所 `rate8h <= -0.05%`（年化 `<= -54.75%`）；
+  - **极正费率 / 过热候选**：主流所 `rate8h >= +0.05%`（年化 `>= +54.75%`）；
+  - **跨所费率差**：同币 ≥ 2 所有效所 `max(rateAnn) - min(rateAnn) >= 40%`（约 `0.0365% / 8h`）；
+  - **按币 OI 异动**：同覆盖所 `ΔOI_15m >= +8%` 或 `ΔOI_1h >= +15%`（急升），或 `ΔOI_1h <= -12%`（骤降）；
+  - **短时剧烈波动**：`15m` 涨跌幅 `|ΔP| >= 5%` 或 `1h` `|ΔP| >= 10%`。
+- **一键加入深度观察池**：
+  - 点击雷达行的「+ 加入观察池」弹出轻量配置框：自动预填 `symbol`（如 `ONDO`），可选立即触发 DexScreener `/latest/dex/search?q=<SYMBOL>` 列出候选合约（展示链名、合约地址、DEX 流动性 USD）供用户**人工核验确认**后绑定链地址，也可**先仅以衍生品模式入池**后续再补填合约地址，严禁按同名代码自动盲绑未知合约（防同名假币）。
+
+### 3.2 深度观察池：四维持续采样与口径
+
+#### a) 衍生品维度（`Binance`、`OKX`、`Bybit` + 11 所实时）
+
+| 交易所 | K 线接口（`5m / 15m / 1h / 4h`） | 按币计 OI 历史接口与字段 | 说明与边界 |
+| --- | --- | --- | --- |
+| **Binance** | `GET /fapi/v1/klines` | `GET /futures/data/openInterestHist`（`sumOpenInterest` 为**按币计**，`sumOpenInterestValue` 为 USD 计）；实时补充 `/fapi/v1/openInterest`（`openInterest`） | `openInterestHist` 上游仅保留最近 **30 天**；支持 `USDT`/`USDC` 永续（优先 `USDT`） |
+| **OKX** | `GET /api/v5/market/candles` / `history-candles` | `GET /api/v5/rubik/stat/contracts/open-interest-history`（数组 `[ts, oiCont, oiCcy, oiUsd]` 中 `oiCcy` 为**按币计**）；实时 `/api/v5/public/open-interest`（`oiCcy`） | 单次最多 100 条、上限近 1440 点；限频 **10 req / 2s**（`code: 50011`） |
+| **Bybit** | `GET /v5/market/kline?category=linear` | `GET /v5/market/open-interest?category=linear`（字段 `openInterest` 为合约/币计，单页上限 200 条） | 结合 `X-Bapi-Limit-Status` 限频保护与 `retCode: 10006` 冷却 |
+
+- **防缺腿假骤降铁律**：各观察币在每家交易所独立探测合约是否存在、是否下架或遇地域封锁（`451`）。`token-regime.sqlite` 按 `(token_id, exchange, interval, bucket_ts)` **分所存储** `close_price` 与 `oi_coin`。计算整体 `ΔOI%` 时，**仅对前后两个比较时刻均成功且有效的相同交易所子集求并比对**（例如上一轮 `{binance, okx, bybit}`，本轮 `bybit` 超时，则本轮环比只能用 `{binance, okx}` 同集合比较），绝不允许因某家暂时断源导致总和少一块而触发假「OI 骤降」告警。
+- **L214 续录保护**：重启恢复各币 `(exchange, interval)` 最大 `bucket_ts`，已确认的闭合历史桶不覆写，当前未闭合活动桶仅允许原位更新当前值或前进，不接收来源时间倒退。
+
+#### b) 链上维度（EVM 主网 `1` / BSC `56` / Base `8453`）
+
+每个观察币可绑定 1 条或多条 EVM 链的 ERC-20 合约 `(chainId, tokenAddress, decimals)`：
+
+1. **双轨数据源设计（Blockscout v2 + 公共 RPC 兜底）**：
+   - **Blockscout v2**：支持统一网关或实例路径（`GET /api/v2/tokens/{addr}/holders`、`GET /api/v2/tokens/{addr}/transfers`、`GET /api/v2/addresses/{addr}`）。注意当前 Blockscout 官方网关 `api.blockscout.com` 已要求 API Key，且 **BSC (`56`) 无官方免费 Blockscout 托管实例**；因此设计为：
+     - 支持可选环境变量 `TOKEN_REGIME_BLOCKSCOUT_API_KEY` 与观察币/设置可选自定义 Blockscout URL；
+     - 无 key 时 ETH/Base 若公开端点返回 `401 / 403 / 429` 或超时，立即进入 15–30 分钟冷却；BSC 默认直接走公共 RPC（除非用户配置了自建 BSC Blockscout）。
+   - **公共 EVM RPC + Multicall3 兜底（全天候可用主保障）**：
+     - 链 RPC 池：ETH（复用 `DEFAULT_ETH_RPC_URLS`）、BSC（`bsc-rpc.publicnode.com`、`bsc-dataseed.bnbchain.org`、`bsc.drpc.org`、`1rpc.io/bnb`）、Base（`base-rpc.publicnode.com`、`mainnet.base.org`、`base.drpc.org`、`1rpc.io/base`）。
+     - **大额转账与 CEX 净流入扫描**：直接通过 `eth_getLogs` 监听 ERC-20 `Transfer(address,address,uint256)` 主题 `0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef`（严格按 **40 块/片、2 块重叠、单轮每链最多 3 片 = 120 块**，冷启动从当前安全块高回溯有限窗口如 300 块，绝不扫创世块；游标落盘并用父哈希做轻量重组检出 L213）。所有数量按 `BigInt` 与 `decimals` 缩放（L208），按当时价格换算 `usdValue`。
+     - **Top 持仓集中度**：Blockscout `/holders` 可用时取全网 Top 50 持有者并标明 `全网 Top 持仓（Blockscout v2）`；不可用（如 BSC 或无 key 冷却）时，用三链同址的 **Multicall3**（`0xcA11bde05977b3631167028862bE2a173976CA11`）批量读取 `totalSupply()` 及「已打标签地址 + 近期大额活跃地址 Top 100」的 `balanceOf()`，页面显式标明 **`已知/活跃地址快照（RPC Multicall3 降级，非全网完整榜）`**。
+
+2. **地址标签库与 CEX 内部归集剔除**：
+   - 内置常见 CEX 公开热钱包种子库（只读预置，标记 `内置 CEX 种子`，含 Binance/OKX/Bybit/Gate/Bitget 常见公开热地址）；
+   - 页面支持对持仓榜、转账流中的任意地址**手动打标签**（支持「全局跨币生效」或「仅当前币种生效」）：
+     - `cex_hot`（交易所热钱包/充币归集）
+     - `cex_cold`（交易所冷钱包）
+     - `market_maker`（做市商）
+     - `treasury`（生态金库 / 基金会 / 项目团队解锁）
+     - `dex_pool`（DEX 池子 / 路由合约）
+     - `burn_lock`（黑洞 / 锁仓 / 质押合约）
+     - `whale`（重点观察大户）
+   - **CEX 净流入流出归因规则**：
+     - `from ∈ 非 CEX` 且 `to ∈ {cex_hot, cex_cold}` → **充所流入（Inflow）**；若 `from ∈ market_maker` 额外标记 **`做市商充所`**，若 `from ∈ treasury` 额外标记 **`金库转所`**；
+     - `from ∈ {cex_hot, cex_cold}` 且 `to ∈ 非 CEX` → **提币流出（Outflow）**；
+     - **`from ∈ CEX` 且 `to ∈ CEX`（尤其同一交易所热/归集/冷钱包互转）** → 单独记为 `internal_cex_rebalance`（交易所内部归集），**严禁计入净充所量或触发大额充所砸盘告警**。
+
+#### c) DEX 抛压维度（DexScreener）
+
+- 接口：`GET https://api.dexscreener.com/latest/dex/tokens/{tokenAddresses}`（单次最多合并 30 个合约地址，20 个观察币仅需 **1–2 次请求/分钟**，远低于 300 req/min 限制）。
+- 解析与过滤：筛选 `baseToken.address` 精确匹配绑定合约、且流动性 `liquidity.usd >= 1,000` 的主池（最多取前 5 大池聚合），提取并按 5 分钟桶落盘：
+  - `poolLiquidityUsd`（池总 USD 深度）、`volumeM5 / H1 / H6 / H24`；
+  - `buysM5 / sellsM5`、`buysH1 / sellsH1`、`buysH24 / sellsH24`；
+  - 衍生计算：`sellShareH1 = sellsH1 / (buysH1 + sellsH1)`、`buySellRatioH1`、`turnoverToLiqH1 = volumeH1 / poolLiquidityUsd`。
+
+#### d) 估值与解锁台账（DefiLlama + 手动解锁日历）
+
+- **DefiLlama TVL / FDV**：
+  - 缓存 `GET https://api.llama.fi/protocols`（6 小时 TTL）辅助在添加币种时检索推荐 `protocolSlug`（仍须用户确认）；
+  - 对绑定 `llamaProtocolSlug` 的观察币，每 15 分钟~1 小时拉取 `GET https://api.llama.fi/protocol/{slug}`，取 `currentChainTvls` 合计实时 TVL、历史 TVL 序列、协议 `fdv` 与 `mcap`；辅助价格取 `https://coins.llama.fi/prices/current/{chain}:{addr}`；
+  - 若协议接口缺 `fdv`，按优先顺序交叉计算：`totalSupply(链上或手工录入) × 实时价格` → DexScreener `pair.fdv`，并标注来源口径；未绑定 DeFi 协议的纯功能/Meme 币标为 `不适用 TVL`（`tvlFdvRatio = null`），不显示误导性 `0`。
+- **手动解锁日历（真假抛压分离）**：
+  - 维护于 `token-regime.sqlite`（`token_unlock_events` 表），支持页面增删改：解锁时刻 `unlockAt`、数量 `amountTokens`、占流通比例 `pctCirculating`、类别 `category`、可选接收/监控地址 `sourceAddress`、备注 `note`。
+  - **显式分类映射**：
+    - **`external_real`（真外部抛压）**：`airdrop`（空投/积分兑付）、`vc_investor`（分散 VC / 早期私募）、`public_sale`（公募/打新解锁）、`mining_incentive`（流动性挖矿即时领卖）；
+    - **`internal_nominal`（假内部解锁）**：`ecosystem`（生态基金）、`foundation`（基金会）、`reserve`（国库储备）、`team_locked`（多签锁仓/内部留存）。
+  - 系统分别统计未来 **7 天 / 30 天** 的「真外部抛压（枚 / USD / 占流通%）」与「假内部解锁」；**状态机仅采信真外部抛压作为供给冲击证据**，假内部解锁仅在面板展示并配合关联地址监控（若某生态金库地址实际发生向 CEX/MM 转出，才由链上充所维度接管触发预警）。
+
+---
+
+## 4. 6 阶段状态机、人话证据与飞书告警
+
+### 4.1 状态定义与确定性决策规则（无黑盒打分）
+
+状态机输入为某观察币当前四维最新快照与近期窗口特征（全部纯函数实现在 `src/token-regime/types.ts` 对应引擎函数，可独立单测回放）：
+
+| 阶段枚举 | 中文名称 | 核心价格位置与触发特征（须满足结构条件 + 人话实测证据） | 典型冲突保留观察 |
+| --- | --- | --- | --- |
+| `distribution_warning` | **高位派发预警** | **风控最高优先级**。前提：`14d/30d` 价格处于高位区间（分位 `>= 65%` 或距低点翻倍后高位放量）。满足 **≥ 2 条**派发证据（或极强链上充所 + OI 骤降）：① 近 24h 出现大额净充所或做市商充所；② 价格滞涨/跌破短期均线同时同集合按币 OI `4h/24h` 骤降（`<= -12%`）或放量不涨；③ 极正费率高位坍塌（回落至 `<= 0`）或 DEX 卖笔占比 `>= 60%` 且池深度下降；④ 未来 7d 存在大额「真外部抛压」解锁且链上出现转出备抛 | 若链上仍呈 CEX 净流出且仅单所费率转平，标注为保留证据 |
+| `high_washout` | **高位洗盘** | 前提：处于阶段高位（`14d` 分位 `>= 60%`）且近期出现回撤（距高点回撤 `8%–25%`）。同时满足：① 链上**未见**显著 CEX 净流入/做市商大额充所（平或净流出）；② 按币 OI 经历去杠杆回落后企稳，正费率健康回落至中性区间但未坍塌性恶化；③ DEX 池子深度稳定、买卖比未极端恶化 | 若回撤期间忽然出现单笔大额充所，降置信度并提示关注是否转派发 |
+| `controlled_markup` | **控盘主升** | 价格处于强势多头/突破上行结构（`7d` / `24h` 明显走高且站稳短均线），同时：① 同集合按币 OI 温和或同步抬升（真增仓推进，而非纯空头止损）；② 链上集中度维持高位或呈 CEX 净流出（筹码未向交易所散出）；③ 资金费率中性、微负或温和正值（未至全市场极度拥挤） | 若正费率持续飙至极值区间且集中度下降，标注「谨防过热转派发」 |
+| `accumulation_squeeze` | **筑底/轧空温床** | 价格处于阶段低位/下跌后窄幅横盘（`14d/30d` 分位 `<= 40%`，近期不再创新低），且满足 ≥ 2 条：① 资金费率持续深度为负（`8h <= -0.04%`）或跨所负费差显著（空头拥挤）；② 价格横盘/止跌同时按币 OI 逆势上升（底部空头加仓提供燃料）；③ 链上出现 CEX 净流出提币或无大额充所，DEX 卖压衰减 | 若临近 7d 真外部抛压大额解锁，提示「解锁前谨防空头押注兑现」 |
+| `dead_cat_bounce` | **脉冲反抽** | 此前处于中低位或大幅下跌后（仍远低于 30d 前高），短时（`1h–24h`）快速拉升（`>= +8%`），但内部结构空虚：① 拉涨期间同集合按币 OI **明显下降**（`<= -5%`，空头平仓主导而非新多建仓）；② 反弹期链上伴随 CEX 净流入/大额充所，或 DEX 卖出笔数迅速压过买入；③ 费率仅短暂冲高回落或仍临近真外部解锁 | 若按币 OI 停止下降转升且未见充所，提示「观察能否升级为主升」 |
+| `downtrend_bottoming` | **阴跌寻底** | 价格持续处于下降趋势/低分位（不断下移或反弹无力），不满足「筑底/轧空」与「脉冲反抽」特征：按币 OI 持续萎缩或零散钝化、资金费率中性偏弱、链上持续零星净充所或 DEX 卖盘占优 | 若费率转入深度负值区间且价格企稳，提示「接近轧空温床观察区」 |
+| `insufficient_data` | **样本积累中** | 冷启动尚不足以计算 14d 位置与按币 OI 趋势（如刚入池未完成历史回补或上游全断） | 明确列出缺失的维度与预计补齐条件 |
+
+**逐条人话证据输出格式**：
+- 每条证据结构：`{ id, dimension: 'perp' | 'onchain' | 'dex' | 'valuation', stance: 'supporting' | 'conflicting' | 'neutral', summary: string, measuredAt: number }`
+- 示例：`"[衍生品·支持] Binance+OKX 按币 OI 近 24h 增仓 +19.4%（同集合对比），8h 资金费率仍为 -0.062%（年化 -67.9%），空头对抗形成轧空燃料。"`
+- 示例：`"[链上·支持] 过去 6h 监测到标签地址「做市商 A」向 Binance 热钱包转入 1,850,000 枚（约 $412k，已剔除 2 笔 CEX 内部归集）。"`
+- 示例：`"[解锁·中性] 未来 7 日存在 1,200 万枚生态基金解锁（归类：假内部解锁），未见链上向 CEX 转出前不计入外部抛压。"`
+
+**防抖与迁移保护**：
+- 常规切换需**连续 2 轮（默认 5 分钟/轮 = 10 分钟）**命中同一新阶段才正式变更状态并记录 `regime_history`；
+- 高危例外：切入 `distribution_warning` 若同时存在「链上大额充所」+「同集合按币 OI 骤降」，**立即确认迁移**（0 延迟防错过风险预警）。
+
+### 4.2 飞书监控告警规则（复用 `monitorRobot`）
+
+复用 `src/service/main.ts` 的 `monitorRobot`（优先 `secrets.feishuMonitor` + `notify-monitor.sqlite`，回落 `secrets.feishu` + `notify.sqlite`），全部使用 `src/service/feishu-card.ts` 构建 Card JSON 2.0（红=派发/大额充所/OI 骤降，橙=费率坍塌/阶段警示，青=轧空温床/控盘主升切换，蓝=测试卡片），所有哈希仅含 `shortHex`，不含任何敏感凭据：
+
+1. **阶段切换告警**：每次确认阶段迁移后触发（可勾选关注哪些目标阶段，默认全开或重点关注 `distribution_warning`、`accumulation_squeeze`、`controlled_markup`），冷却默认 30 分钟；正文附旧阶段 → 新阶段、驻留时长与前 3 条人话证据。
+2. **大额充所告警**：仅流向 `cex_hot` / `cex_cold` 且 `from` 非同交易所地址时触发；按 `(chainId, txHash, logIndex)` 幂等去重；支持单笔 USD 门槛（默认 `$50,000`）与 1 小时滚动净充所 USD 门槛（默认 `$150,000`），若发送方带 `market_maker` 或 `treasury` 标签标题显著加注。
+3. **按币 OI 骤降告警**：**强制同一固定可用交易所集合**比较 1h（默认 `<= -15%`）或 4h（默认 `<= -22%`）按币 OI 跌幅，且要求至少 1 家主流所单独确认下跌 `>= 10%`，配合冷却（默认 30 分钟）防连发。
+4. **资金费率坍塌告警**：至少 2 所（或该币主所）最新 8h 资金费率从前 4h 均值高位（默认 `>= +0.04% / 8h`）骤降 `>= 0.05% / 8h` 至 `<= +0.005%` 或转负时触发，过滤单所瞬间毛刺。
+
+---
+
+## 5. 数据源限流与降级策略
+
+| 数据源 | 调用路径 | 已知限流 / 约束 | 节流、缓存与冷却设计 | 局部降级策略 |
+| --- | --- | --- | --- | --- |
+| 平台 `monitor.perpetual` | `liveQuotes()` | 本机内存读取；`staleAfterMs = 30s` | 雷达 60s / 观察池 30s 直接内存读取，不额外建 WS | 未配置或暂停时，自动回落 Binance/OKX/Bybit/Gate/Hyperliquid 公开批量 REST 兜底，页头显式标示 |
+| Binance Futures | `ticker/24hr`、`klines`、`openInterestHist`、`openInterest`、`premiumIndex` | IP 权重 2400/min；`openInterestHist` 仅存 30 天；部分服务器 `451` 地域拦截；`429/418` 封 IP | 全市场 `ticker/24hr`（权重 40）60s 共享缓存；观察池历史增量间隔 `>=300ms`；`429/418` 遵循 `Retry-After`（60–900s）冷却 | `451`/`429`/超时仅降级 Binance 腿，OKX/Bybit 及链上/DEX 照常运行；旧库数据保留并标陈旧 |
+| OKX v5 | `public/open-interest`、`market/tickers`、`market/candles`、`open-interest-history` | `open-interest-history` 限 **10 req / 2s**（`50011`），单页 100 条 / 近 1440 点 | 全市场 `open-interest` 60s 共享缓存；观察池历史请求串行间隔 `>=350ms`；遇 `50011/429` 冷却 60s | 单腿失败不影响 Binance/Bybit；同集合 OI 对比自动剔除缺腿防止误判 |
+| Bybit v5 | `market/tickers?category=linear`、`market/kline`、`market/open-interest` | `X-Bapi-Limit-Status`；`retCode: 10006` 限流；部分地区受限 | 全市场 `tickers` 60s 共享缓存；单币串行间隔 `>=250ms`；触发 `10006/429` 冷却 60s | 单腿降级，不阻塞其余交易所与状态机 |
+| Blockscout v2 | `/tokens/{addr}/holders`、`/transfers`、`/addresses/{addr}` | 统一网关 `api.blockscout.com` 需免费 Key（5 RPS / 10万 credits/天）；无 Key 易遇 401/403/429；**BSC 无官方免费公共实例** | 可选环境变量 `TOKEN_REGIME_BLOCKSCOUT_API_KEY` 与自定义 URL；持仓榜慢轮询（10 分钟/手动刷新）；遇 401/403/429 立即冷却 15–30 分钟 | **无条件降级至公共 EVM RPC**：`eth_getLogs` 维持 CEX 转账追踪，Multicall3 读已知+活跃大户维持持仓集中度并标明局部口径 |
+| 公共 EVM RPC (ETH/BSC/Base) | `eth_blockNumber`、`eth_getLogs`、`eth_call` (`Multicall3`) | `eth_getLogs` 公共节点限制单次 40–100 块跨度，QPS 低 | `createKeepAliveFetch` + `anySignal`（单节点 7s / 总预算 16s）；严格 **40 块/片、2 块重叠、单轮每链最多 3 片**；独立 `rpcCooldownUntil` & `logCooldownUntil` 45s | 按节点池自动轮转；全部节点失败时保留旧游标与旧快照，页面显示链上冷却状态，不阻塞衍生品/DEX |
+| DexScreener | `/latest/dex/tokens/{addrs}`、`/latest/dex/search` | 免 Key；Pairs/Tokens/Search 限 **300 req/min** | **批量合包**：最多 30 个合约地址合并 1 次请求，每 60s 拉取（20 观察币仅 ~1–2 req/min）；搜索仅交互按需触发；429 冷却 60s | 保留上次 DEX 快照并标陈旧，状态机跳过依赖 DEX 的辅助条件 |
+| DefiLlama | `api.llama.fi/protocols`、`protocol/{slug}`、`coins.llama.fi/prices` | 免费端点无公开数字，高频会遇 `429` | `/protocols` 目录缓存 6 小时；单币 `/protocol/{slug}` 15–60 分钟刷新；429 冷却 5 分钟 | TVL 缺失不填假 0；FDV 回退 `totalSupply × price` 或 DexScreener，比值置 `null` |
+
+---
+
+## 6. 独立数据库（`token-regime.sqlite`）表设计
+
+沿用 `src/cap-yt/store.ts` 规范：`PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 2000;`，打开失败自动降级为内存只读态，绝不触碰 `executor-live.sqlite` 或 `asset.sqlite`：
+
+| 表名 | 用途与保留策略 |
+| --- | --- |
+| `watched_tokens` | 观察池币种清单（`id`, `symbol`, `display_name`, `llama_slug`, `total_supply`, `notes`, `enabled`, `created_at`, `updated_at`；上限 20 条） |
+| `token_chains` | 观察币绑定的 EVM 链合约（`token_id`, `chain_id` ∈ `{1,56,8453}`, `token_address`, `decimals`, `blockscout_base_url`） |
+| `address_tags` | 地址标签簿（`chain_id`, `address`, `token_id` 可空表全局, `tag_type`, `label`, `exchange_name`, `source` `builtin/manual`, `updated_at`） |
+| `token_unlock_events` | 手动解锁日历（`id`, `token_id`, `unlock_at`, `amount_tokens`, `pct_circulating`, `category`, `pressure_class` `external_real/internal_nominal`, `recipient_address`, `note`） |
+| `perp_bar_samples` | 分所 K 线与按币 OI 历史（主键 `(token_id, exchange, interval, bucket_ts)`；`5m` 留 14 天、`15m` 留 30 天、`1h/4h` 留 180 天；保存 `bootMaxBucketAt` 防倒灌） |
+| `onchain_scan_cursors` | 每链每合约扫描进度（`chain_id`, `token_address`, `last_block`, `last_block_hash`, `last_scan_at`, `last_error`） |
+| `onchain_transfers` | 大额转所与关键地址流水（按 `(chain_id, tx_hash, log_index)` 唯一；保留近 30 天或每币 1000 条） |
+| `onchain_holder_snapshots` | Top 持仓集中度快照（`token_id`, `chain_id`, `captured_at`, `source_mode`, `top10_pct`, `top20_pct`, `holders_json`） |
+| `dex_samples` | DexScreener 5 分钟桶样本（`token_id`, `bucket_at`, `liquidity_usd`, `volume_h1`, `buys_h1`, `sells_h1`, `pools_json`；保留 30 天） |
+| `valuation_samples` | DefiLlama TVL / FDV / MCap 采样（`token_id`, `bucket_at`, `tvl_usd`, `fdv_usd`, `mcap_usd`, `source`；保留 90 天） |
+| `regime_history` | 确认后的 6 阶段切换日志（`id`, `token_id`, `from_regime`, `to_regime`, `switched_at`, `evidences_json`） |
+| `alert_config` / `alert_state` / `alert_history` | 飞书告警单行 JSON 配置（带乐观锁 `revision`）、规则冷却/武装状态（重启保留防重复）与近 200 条触发历史 |
+
+每小时执行一次过期数据清理与 `PRAGMA wal_checkpoint(PASSIVE)`。
+
+---
+
+## 7. 页面布局、交互与 HTTP 接口
+
+### 7.1 页面位置与布局规范（`#/token-regime`）
+
+- **导航归属**：登记在 `web/src/workspace-nav.ts`，建议置于 **`market`（市场与机会）**工作区末尾（位于 `var-screener` 之后，文案「币种阶段研判」，对应侧栏所有市场雷达工具聚合在一起；注：`workspace-nav.ts` 中已预留但暂空的 `research`「研究室」工作区若后续确认需专门启用，仅需将该条目 `workspace` 从 `'market'` 改为 `'research'` 一行即可切换）。
+- **样式与 CSP**：对照本仓库 `CapYtPage.tsx` 与 `VarScreenerPage.tsx` 复用 `.aster-module`、`.panel`、`.section-head`、`.table-wrap`、`.status-pill` 与 `tokens.css` 变量；新增专用样式写入 `web/src/styles.css` 末尾 `.token-regime-*` 小节，**零内联 `style=`、零 `<script>`、零外域 `<img>`**；支持 `1280×800` 与 `390×844` 双视口无横向溢出（宽表包裹在 `.table-wrap` 内独立滚动）。
+- **页面四大区块结构**：
+  1. **页头与状态总览**：标题「币种阶段与见顶见底研判」、「立即刷新」按钮（10s 冷却）、汇总健康胶囊（`数据源正常` 或 `部分降级：…`，点击展开 11 所永续 / 3 所 OI 历史 / Blockscout & RPC / DexScreener / DefiLlama / SQLite 状态）、4 格 KPI 卡（雷达候选数 / 观察池币数 / 高危派发或轧空币数 / 近 24h 告警）。
+  2. **区域一：全市场初筛雷达（可折叠切换）**：
+     - 筛选栏：异动标签（全部 / 极负费率 / 极正费率 / 跨所费差 / OI 异动 / 短时剧变）、交易所多选、搜索框、资产口径（仅加密 / 全部）；
+     - 雷达表：币种、当前价、短时涨跌（15m/1h/24h）、主流所 8h 费率 & 最大跨所费差、按币 OI（标注主源所）& 1h 异动%、触发标签、操作（「+ 加入观察池」或「查看详情」）。
+  3. **区域二：深度观察池总览 & 添加表单**：
+     - 观察池总览表：币种（含已绑定链徽标）、当前阶段徽章（6 阶段彩色胶囊）、核心人话证据一句话摘要、24h 涨跌、8h 费率、同集合按币 OI 24h 变化、24h CEX 净流入 USD、DEX 买卖比、TVL/FDV、操作（「复盘详情」「移出」）；
+     - 「+ 添加观察币」折叠表单：输入符号 → 可选调用 DexScreener 搜索推荐主网/BSC/Base 合约列表 → 人工确认 `chainId + tokenAddress + decimals`（或先纯衍生品入池）+ 可选 DefiLlama slug 与总供应量。
+  4. **区域三：单币四维详情与同步叠图复盘（选中观察币时展开/进入 `#/token-regime/<id>`）**：
+     - **顶部研判结论卡**：大号 6 阶段徽章 + 驻留时长 + 逐条人话证据列表（支持证据绿/橙标识 + 冲突保留证据灰标识）+ 阶段切换历史时间线；
+     - **三联同步时间轴叠图复盘（复用 `SvgPlot` + `createHoverStore()`）**：
+       - 控制条：时间窗（`24h / 3d / 7d / 30d`）、粒度（`5m / 15m / 1h / 4h`）、按币 OI 显示方式（`同集合合计` / `分所对比`）、可选开关「主图叠加 OI 归一化曲线」；
+       - **上层主图（价格 + 阶段背景色带 + 链上大额充所锚点）**：`underlay` 绘制历史阶段区间底色，主折线绘制价格（可选叠归一化 OI 虚线），`overlay` 绘制大额充所（红向下标记，做市商充所高亮）/ 大额提币（绿向上标记）并绑定悬停详情；
+       - **中层副图（按币计 OI 曲线）**：多所或同集合 `oiCoin` 折线 + `overlay` 对齐绘制大额充所竖线；
+       - **下层副图（资金费率曲线）**：多所 8h 折算资金费率折线 + `0%` 虚线参考线 + 大额充所竖线对齐；
+       - 三层共享同一个 `HoverStore`，指针或方向键移动时联动高亮同一时刻的「价格 + 按币 OI + 资金费率 + 附近充所事件 + 所属阶段」。
+     - **四维明细 2×2 卡片**（手机端 `< 900px` 折单列）：
+       - 衍生品卡：11 所实时资金费率/价差明细 + Binance/OKX/Bybit 按币 OI 与覆盖可用性；
+       - 链上大户与充所卡：Top 持仓集中度表（显示口径标签 + 每行「打标签」按钮）+ 近期大额转账流（标注普通充所 / 做市商充所 / CEX 内部归集已剔除）+ 地址标签簿编辑；
+       - DEX 抛压卡：主力池深度、5m/1h/24h 成交量、买/卖笔数与买卖比；
+       - 估值与解锁卡：DefiLlama TVL / FDV / MCap + 未来解锁日历表（显式红标签「真外部抛压」vs 灰标签「假内部解锁」+ 新增/编辑/删除按钮）。
+  5. **区域四：飞书监控告警折叠面板**（参考 `CapYtAlertsPanel.tsx`）：机器人状态、4 类告警开关与门槛、冷却分钟数、乐观锁保存、发送测试卡片、近 100 条触发记录。
+
+### 7.2 HTTP 接口清单（全部要求 `request.access === 'session'`）
+
+| 方法与路径 | 说明与校验边界 |
+| --- | --- |
+| `GET /api/token-regime/state` | 接入 `ReadViewCache`（204/增量）；返回页头健康胶囊、KPI、全市场初筛雷达快照与深度观察池总览列表 |
+| `GET /api/token-regime/detail?id=<id>&range=7d&interval=1h` | 接入 `ReadViewCache`；返回单币当前 6 阶段结论、全部证据、阶段切换历史、四维明细与叠图对齐序列 |
+| `GET /api/token-regime/search?q=<sym>` | 按需查询 DexScreener 合约候选与本地缓存的 DefiLlama slug 候选（带限频与超时保护） |
+| `POST /api/token-regime/refresh` | 单飞手动强制刷新全市场雷达或指定观察币（10s 冷却，`x-pa-executor: 1`） |
+| `POST /api/token-regime/watchlist/save` / `delete` | 新增/编辑/移除观察币及链合约绑定（严格校验地址 `0x[0-9a-fA-F]{40}`、上限 20 个、写后递增 `writeEpoch` L089） |
+| `POST /api/token-regime/tags/save` / `delete` | 增删改地址手动标签（枚举校验 `tag_type`、长度上限，写后重算链上 CEX 流入与集中度口径） |
+| `POST /api/token-regime/unlocks/save` / `delete` | 增删改手动解锁事件（按类别映射 `external_real` / `internal_nominal`） |
+| `GET /api/token-regime/alerts` | 返回飞书告警配置（带乐观锁 `revision`）、当前扫描状态与历史记录 |
+| `POST /api/token-regime/alerts/config` / `test` | 保存告警配置（`expectedRevision` 冲突返回 `409 stale_revision`）或经 `monitorRobot` 直发公开测试 Card 2.0（60s 冷却） |
+
+---
+
+## 8. 待改与新增文件清单及最小验证计划
+
+### 8.1 待改与新增文件清单
+
+- **后端新增**：
+  - `src/token-regime/contracts.ts`：三链（ETH/BSC/Base）RPC 池、Multicall3 常量、内置 CEX 热钱包种子、校验与错误脱敏工具；
+  - `src/token-regime/types.ts`：类型定义、6 阶段状态机纯函数、人话证据生成器与按币 OI 同集合比较纯函数（零 `node:*` 依赖）；
+  - `src/token-regime/clients.ts`：Binance/OKX/Bybit 批量与历史 K 线/OI、Blockscout v2、多链 EVM RPC（`eth_getLogs` + Multicall3）、DexScreener 与 DefiLlama 客户端（统一 `anySignal`、`createKeepAliveFetch`、`readJsonResponse`）；
+  - `src/token-regime/store.ts`：独立 `token-regime.sqlite` 持久层与内存降级；
+  - `src/token-regime/alerts.ts`：4 类告警评估、防误报约束与飞书 Card 2.0 构造；
+  - `src/token-regime/feed.ts`：初筛雷达循环 + 观察池四维调度器、单飞刷新与停机排空；
+  - `src/token-regime/http.ts` & `src/token-regime/module.ts`：会话级 HTTP 路由与 `ExecutorModule`；
+  - `src/service/token-regime.ts`：服务层管理器封装（对齐 `src/service/cap-yt.ts`）。
+- **后端改动**：
+  - `src/shell-view.ts`：`ShellView['modules']` 增加 `tokenRegime?: boolean`；
+  - `src/service/executor-modules.ts`：`SERVICE_MODULE_KEYS` 与 `shellKeys` 增加 `'tokenRegime'`；
+  - `src/service/main.ts`：`shouldOpenMonitorOutbox` 纳入 `hasTokenRegime`；初始化 `openTokenRegime`（注入 `monitor?.perpetual?.liveQuotes()` 与 `monitorRobot`）、登记 `moduleManifest` 与停机清理、CLI 默认传 `tokenRegime: {}`；
+  - `src/read-view.ts`：`displayGets` 注册 `/api/token-regime/(?:state|detail)` 以支持 204/增量缓存协商。
+- **前端新增**：
+  - `web/src/token-regime-form.ts`（无 DOM 纯函数：筛选/排序/表单校验/请求构造/三联叠图序列投影与格式化）；
+  - `web/src/TokenRegimePage.tsx`（总览雷达+观察池+单币四维详情与叠图复盘，懒加载）；
+  - `web/src/TokenRegimeAlertsPanel.tsx`（飞书告警配置与历史面板）。
+- **前端与文档改动**：
+  - `web/src/route-parse.ts`、`web/src/workspace-nav.ts`、`web/src/App.tsx`（懒加载切片、`ICONS`、`RETAINED_MODULES`）、`web/src/styles.css`（末尾追加 `.token-regime-*` 令牌样式）；
+  - `docs/frontend.md`、`docs/plan.md`（实现与验收完成后回填页面对照与状态表）。
+- **预览与测试新增**：
+  - `scripts/dev-token-regime.ts`（离线替身服务，预置多阶段合成样本与假数据源，零外网）；
+  - `test/token-regime.test.ts`（6 阶段状态机与防抖、同集合按币 OI 防缺腿误报、CEX 内部互转剔除、L214 续录、Blockscout 401/429 降级 RPC、SQLite 损坏降级、会话鉴权与只读令牌 403）；
+  - `test/token-regime-alerts.test.ts`（4 类告警触发、去重、冷却、`409 stale_revision`）；
+  - `web/test/token-regime-form.test.mjs`（表单校验、前后端边界一致性、叠图数据投影）；
+  - `web/browser/token-regime.test.mjs`（`1280×800` & `390×844` 双视口 Chromium 验收）。
+
+### 8.2 最小必要验证计划（编码实施阶段执行）
+
+1. 类型检查与构建：`pnpm check`、`pnpm build:web`；
+2. 架构与导航回归：`node --test test/architecture.test.ts test/executor-modules.test.ts test/workspace-nav.test.ts test/read-view.test.ts test/read-token.test.ts`；
+3. 本模块单测：`node --test test/token-regime.test.ts test/token-regime-alerts.test.ts web/test/token-regime-form.test.mjs`；
+4. 离线浏览器验收：`node scripts/dev-token-regime.ts` 替身服务 + `web/browser/token-regime.test.mjs` 实测 `1280×800` 与 `390×844` 双视口，核验初筛雷达一键入池、单币三联同步叠图悬停、地址手动打标签、真假解锁日历区分、告警配置保存与测试卡片发送，确认零横向溢出、零内联 `[style]`、零 CSP/控制台报错；
+5. 独立审查：编码完成后按 [code-review.md](code-review.md) R2 规范由独立只读子代理审查，关闭全部 P0/P1 并留存 `docs/reviews/` 审查记录后合入发布；真实外网接口（Binance/OKX/Bybit `451`/限流及 Blockscout/BSC RPC 实测延迟）于上线后按 [live-results.md](live-results.md) 观察补充。

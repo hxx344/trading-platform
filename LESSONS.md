@@ -512,6 +512,8 @@ Apyx 的实时理论 CR 用 STRC 永续现价除以 Chainlink `STRC / USD`，再
 
 **如何验证与证据：** `src/apyx/flash-loop-math.ts`、`src/apyx/flash-loop-engine.ts`、`web/src/apyx-flash-loop-intent.ts`、`test/apyx-flash-loop-engine.test.ts`、`test/apyx-flash-loop-page.test.ts` 及私有仓 `hxx344/vault-contracts` `docs/morpho-loop-integration.md`；详见[Apyx 全栈安全审计整改记录](docs/reviews/2026-12-08-apyx-full-audit-remediation.md)。未在真实主网资金上执行实盘开平仓验证。
 
+**追加借款与报价判档（2026-12-11）**　单价先截为八位小数会把略低于门槛的真实折价算成达标。例如净值为 1 时，花 900.000001 USDC 买 1,000 apyUSD，折价只有 9.9999999%。求解、报价后复核和降档均用原始投入与产出交叉相乘。抵押品估值则要先按合约向下取整到借出币最小单位，再计算 LTV 额度。按最坏到账量分别检查新增抵押和合仓抵押，合仓可借额扣除含未结利息的旧债，实盘再为借款份额取整留出两个最小单位。交易对账仍保留原始债务。见[金额与报价复核记录](docs/reviews/2026-12-11-apyx-vault-math.md)及 `test/apyx-flash-loop-{infra,engine}.test.ts` 的相邻单位、计息跨档、合仓缩量用例，均为离线验证。
+
 <a id="l222"></a>
 
 ### L222：链上双轨 RBF 的应急放行、死 nonce 阻断与重组收敛须按 (operator, nonce) 分组并暂缓己方在途伴生交易

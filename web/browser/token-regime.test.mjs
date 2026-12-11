@@ -249,6 +249,7 @@ async function startTokenRegimePage(t, size) {
   page.on('response', res => { if (res.status() >= 400) failedUrls.push(`${res.status()} ${new URL(res.url()).pathname}`); });
   await page.goto(site.origin + '/#/token-regime');
   await page.getByRole('heading', { name: '币种阶段与见顶见底研判' }).waitFor();
+  await page.getByRole('heading', { name: '区域三 · ONDO 四维研判与叠图复盘' }).waitFor();
   return { page, consoleErrors, failedUrls, sentTests };
 }
 

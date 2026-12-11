@@ -1576,6 +1576,7 @@ export function createTokenRegimeStore(options: { dir?: string; log?: (line: str
         db.prepare("DELETE FROM perp_bar_samples WHERE interval = '15m' AND bucket_ts < ?").run(now - RETENTION_PERP_15M_MS);
         db.prepare("DELETE FROM perp_bar_samples WHERE interval IN ('1h', '4h') AND bucket_ts < ?").run(now - RETENTION_PERP_1H_4H_MS);
         db.prepare('DELETE FROM onchain_transfers WHERE timestamp < ?').run(now - RETENTION_TRANSFERS_MS);
+        db.prepare('DELETE FROM onchain_holder_snapshots WHERE captured_at < ?').run(now - RETENTION_TRANSFERS_MS);
         db.prepare('DELETE FROM dex_samples WHERE bucket_at < ?').run(now - RETENTION_DEX_MS);
         db.prepare('DELETE FROM valuation_samples WHERE bucket_at < ?').run(now - RETENTION_VALUATION_MS);
         db.exec('PRAGMA wal_checkpoint(PASSIVE)');

@@ -779,7 +779,8 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
 
       const venueFunding = liveQuotes.map(q => {
         const hist = prev4hByVenue.get(q.exchange);
-        const avg = hist && hist.length > 0 ? hist.reduce((s, v) => s + v, 0) / hist.length : fundingPrev4hAvg8h;
+        // 严格按同交易所对比前 4h 费率基线，绝不向无历史所借用他所均值，防止跨所错配误报费率坍塌
+        const avg = hist && hist.length > 0 ? hist.reduce((s, v) => s + v, 0) / hist.length : null;
         return { exchange: q.exchange, current8h: q.fundingRate8h, prev4hAvg8h: avg };
       });
       alerts.evaluateToken({
@@ -1011,15 +1012,17 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
     let llamaErr: string | null = null;
 
     for (const token of targetTokens) {
-      if (pollSignal.aborted) break;
+      if (pollSignal.aborted || writeEpoch !== startEpoch) break;
       const rt = getOrInitRuntime(token.id);
 
-      // a) 衍生品历史 K 线 + 按币 OI（1h 为状态机主粒度，首次回补 120 根，后续增量 24 根）
-      const needBackfill = store.getMaxPerpBucketTs(token.id, 'binance', '1h') === null
-        && store.getMaxPerpBucketTs(token.id, 'okx', '1h') === null
-        && store.getMaxPerpBucketTs(token.id, 'bybit', '1h') === null;
-      const histLimit = needBackfill ? 100 : 24;
+      // a) 衍生品历史 K 线 + 按币 OI（1h 为状态机主粒度；按单所独立判断是否缺首轮回补，避免单所限流导致永久少补）
+      const venueNeedBackfill = new Map<string, boolean>(
+        (['binance', 'okx', 'bybit'] as const).map(ex => [ex, store.getMaxPerpBucketTs(token.id, ex, '1h') === null]),
+      );
+      const anyBackfill = [...venueNeedBackfill.values()].some(Boolean);
+      const histLimit = anyBackfill ? 100 : 24;
       const histRes = await clients.fetchTokenPerpHistory(token.id, token.symbol, '1h', histLimit, pollSignal);
+      if (writeEpoch !== startEpoch) break;
       const liveQ = liveQuotesForSymbol(token.symbol, at);
       const fundingByEx = new Map(liveQ.map(q => [q.exchange, q.fundingRate8h]));
       for (const vr of histRes) {
@@ -1028,7 +1031,7 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
           const lastBar = vr.bars[vr.bars.length - 1]!;
           const f8 = fundingByEx.get(vr.exchange) ?? vr.latestFunding8h;
           if (f8 !== null && lastBar.fundingRate8h === null) lastBar.fundingRate8h = f8;
-          store.upsertPerpBars(vr.bars, { allowHistoricalBackfill: needBackfill });
+          store.upsertPerpBars(vr.bars, { allowHistoricalBackfill: venueNeedBackfill.get(vr.exchange) === true });
         }
       }
       rt.lastPerpSyncAt = at;
@@ -1158,6 +1161,7 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
           }
         }
       }
+      if (writeEpoch !== startEpoch) break;
       if (opts.forceSlow || at - rt.lastHolderAt >= HOLDER_REFRESH_MS) {
         rt.lastHolderAt = at;
       }
@@ -1170,13 +1174,15 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
           firstChain ? { chainId: firstChain.chainId, tokenAddress: firstChain.tokenAddress } : null,
           pollSignal,
         );
+        if (writeEpoch !== startEpoch) break;
         if (!valRes.ok) {
           llamaOk = false;
           llamaErr = valRes.error;
-        } else if (writeEpoch === startEpoch) {
+        } else {
           const latestDex = store.getLatestDexSample(token.id);
+          const fdvPrice = curPrice ?? valRes.priceUsd ?? null;
           const fdvUsd = valRes.fdvUsd
-            ?? (token.totalSupply !== null && curPrice !== null ? token.totalSupply * curPrice : null)
+            ?? (token.totalSupply !== null && fdvPrice !== null ? token.totalSupply * fdvPrice : null)
             ?? latestDex?.pools.find(p => p.fdvUsd !== null)?.fdvUsd
             ?? null;
           const tvlFdvRatio = valRes.tvlUsd !== null && fdvUsd !== null && fdvUsd > 0 ? valRes.tvlUsd / fdvUsd : null;
@@ -1193,7 +1199,8 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
         rt.lastValuationAt = at;
       }
 
-      // d) 阶段状态机评估 + 告警触发
+      // d) 阶段状态机评估 + 告警触发（L089：若期间用户删改观察池配置，立即放弃过时轮次的写入与告警）
+      if (writeEpoch !== startEpoch) break;
       evaluateAndSyncToken(token, at, true);
     }
 
@@ -1277,10 +1284,15 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
       }
       const summary = evaluateAndSyncToken(token, at, false);
       const fromMs = at - rangeMs(range);
-      // 优先取指定粒度，若该粒度尚未落盘则回落 1h 历史以便立即可复盘
+      // 优先取指定粒度，若该粒度尚未落盘则回落 1h 历史以便立即可复盘，并透出实际生效粒度
+      let effectiveInterval: PerpHistoryInterval = interval;
       let bars = store.queryPerpBars(token.id, interval, fromMs, at);
       if (bars.length === 0 && interval !== '1h') {
-        bars = store.queryPerpBars(token.id, '1h', fromMs, at);
+        const fallbackBars = store.queryPerpBars(token.id, '1h', fromMs, at);
+        if (fallbackBars.length > 0) {
+          bars = fallbackBars;
+          effectiveInterval = '1h';
+        }
       }
       const aggregated = aggregateBarsByBucket(bars);
       const venueSet = new Set<string>();
@@ -1407,6 +1419,7 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
         token: summary,
         range,
         interval,
+        effectiveInterval,
         series,
         oiVenues,
         regimeHistory: store.listRegimeHistory(token.id, 30),

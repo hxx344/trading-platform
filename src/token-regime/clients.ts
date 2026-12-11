@@ -125,6 +125,7 @@ export interface LlamaValuationResult {
   tvlUsd: number | null;
   fdvUsd: number | null;
   mcapUsd: number | null;
+  priceUsd?: number | null;
   source: string;
   error: string | null;
 }
@@ -393,11 +394,11 @@ export function createTokenRegimeClients(options: TokenRegimeClientOptions = {})
             signal,
           ),
         ]);
-        if (oiResp.code === '50011' || tkResp.code === '50011') {
+        if (oiResp?.code === '50011' || tkResp?.code === '50011') {
           throw new HttpStatusError(429, 'OKX 50011 限流');
         }
         const tkMap = new Map<string, { last: number | null; open24h: number | null; volUsd: number | null }>();
-        for (const t of tkResp.data ?? []) {
+        for (const t of tkResp?.data ?? []) {
           if (!t.instId) continue;
           const last = toNum(t.last);
           const open24h = toNum(t.open24h);
@@ -693,9 +694,9 @@ export function createTokenRegimeClients(options: TokenRegimeClientOptions = {})
         }
         const latestOiCoin = toNum(liveOi?.openInterest) ?? bars.at(-1)?.oiCoin ?? null;
         const latestFunding8h = toNum(prem?.lastFundingRate);
-        if (bars.length > 0 && latestOiCoin !== null) {
+        if (bars.length > 0) {
           const lastBar = bars[bars.length - 1]!;
-          if (lastBar.oiCoin === null) lastBar.oiCoin = latestOiCoin;
+          if (lastBar.oiCoin === null && latestOiCoin !== null) lastBar.oiCoin = latestOiCoin;
           if (lastBar.fundingRate8h === null && latestFunding8h !== null) lastBar.fundingRate8h = latestFunding8h;
         }
         results.push({ exchange: 'binance', ok: bars.length > 0, bars, latestOiCoin, latestFunding8h, error: bars.length ? null : '无 Binance 合约数据' });
@@ -793,11 +794,11 @@ export function createTokenRegimeClients(options: TokenRegimeClientOptions = {})
             signal,
           ).catch(() => ({ retCode: 0, result: { list: [] } })),
         ]);
-        if (klineResp.retCode === 10006 || oiResp.retCode === 10006) {
+        if (klineResp?.retCode === 10006 || oiResp?.retCode === 10006) {
           throw new HttpStatusError(429, 'Bybit 10006 限流');
         }
         const oiByBucket = new Map<number, number | null>();
-        for (const item of oiResp.result?.list ?? []) {
+        for (const item of oiResp?.result?.list ?? []) {
           const ts = toNum(item.timestamp);
           if (ts === null) continue;
           const bucket = Math.floor(ts / step) * step;
@@ -906,6 +907,7 @@ export function createTokenRegimeClients(options: TokenRegimeClientOptions = {})
           blockNumber?: string;
           transactionHash?: string;
           logIndex?: string;
+          removed?: boolean;
         }>>(
           params.chainId,
           'eth_getLogs',
@@ -922,13 +924,22 @@ export function createTokenRegimeClients(options: TokenRegimeClientOptions = {})
         scannedTo = toBlock;
 
         for (const log of logRes.result ?? []) {
+          if (log.removed === true) continue;
           if (!log.topics || log.topics.length < 3 || !log.transactionHash || !log.blockNumber) continue;
           const fromHex = log.topics[1]!;
           const toHex = log.topics[2]!;
           if (fromHex.length < 42 || toHex.length < 42) continue;
           const fromAddress = `0x${fromHex.slice(-40).toLowerCase()}`;
           const toAddress = `0x${toHex.slice(-40).toLowerCase()}`;
-          const rawVal = parseRawBigInt(log.data ?? '0x0');
+          const rawData = typeof log.data === 'string' ? log.data.trim() : '';
+          let rawVal: bigint | null = null;
+          if (/^0x[0-9a-fA-F]{64,}$/.test(rawData)) {
+            rawVal = decodeUint256(rawData, 0);
+          } else if (/^0x[0-9a-fA-F]+$/.test(rawData)) {
+            try { rawVal = BigInt(rawData); } catch { rawVal = null; }
+          } else if (rawData) {
+            rawVal = parseRawBigInt(rawData);
+          }
           if (rawVal === null || rawVal <= 0n) continue;
           const amountTokens = scaleBigInt(rawVal, params.decimals, 6);
           if (!Number.isFinite(amountTokens) || amountTokens <= 0) continue;
@@ -1022,7 +1033,7 @@ export function createTokenRegimeClients(options: TokenRegimeClientOptions = {})
         const rawSupply = tokenInfo?.total_supply ? parseRawBigInt(tokenInfo.total_supply) : null;
         const totalSupply = rawSupply !== null && rawSupply > 0n ? scaleBigInt(rawSupply, params.decimals, 4) : null;
         const holders: Array<{ address: string; balanceTokens: number; sharePct: number | null }> = [];
-        for (const item of (holdersResp.items ?? []).slice(0, 50)) {
+        for (const item of (holdersResp?.items ?? []).slice(0, 50)) {
           const hash = item.address?.hash;
           if (!hash || !isValidEvmAddress(hash)) continue;
           const rawVal = parseRawBigInt(item.value ?? '0');
@@ -1147,7 +1158,7 @@ export function createTokenRegimeClients(options: TokenRegimeClientOptions = {})
         }>(`https://api.dexscreener.com/latest/dex/tokens/${batch.join(',')}`, {}, DEFAULT_TIMEOUT_MS, signal);
 
         const grouped = new Map<string, DexPoolEntry[]>();
-        for (const p of resp.pairs ?? []) {
+        for (const p of resp?.pairs ?? []) {
           const baseAddr = p.baseToken?.address ? normalizeEvmAddress(p.baseToken.address) : '';
           if (!baseAddr || !batch.includes(baseAddr)) continue;
           const cid = chainIdFromDexScreener(p.chainId);
@@ -1272,7 +1283,7 @@ export function createTokenRegimeClients(options: TokenRegimeClientOptions = {})
       }>(`https://api.llama.fi/protocol/${encodeURIComponent(slug)}`, {}, DEFAULT_TIMEOUT_MS, signal);
 
       let tvlUsd: number | null = null;
-      if (data.currentChainTvls && typeof data.currentChainTvls === 'object') {
+      if (data?.currentChainTvls && typeof data.currentChainTvls === 'object') {
         let sum = 0;
         let hasValid = false;
         for (const [k, v] of Object.entries(data.currentChainTvls)) {
@@ -1285,23 +1296,25 @@ export function createTokenRegimeClients(options: TokenRegimeClientOptions = {})
         }
         if (hasValid) tvlUsd = sum;
       }
-      if (tvlUsd === null && Array.isArray(data.tvl) && data.tvl.length > 0) {
+      if (tvlUsd === null && Array.isArray(data?.tvl) && data.tvl.length > 0) {
         tvlUsd = toNum(data.tvl[data.tvl.length - 1]?.totalLiquidityUSD);
       }
 
-      const fdvUsd = toNum(data.fdv);
-      const mcapUsd = toNum(data.mcap);
+      const fdvUsd = toNum(data?.fdv);
+      const mcapUsd = toNum(data?.mcap);
 
-      // 可选补充 coins.llama.fi 价格校核
+      // 可选补充 coins.llama.fi 价格校核（供 FDV 缺省时以 totalSupply * priceUsd 推算）
+      let priceUsd: number | null = null;
       if (chainHint && fdvUsd === null) {
         const chainName = TOKEN_REGIME_CHAIN_META[chainHint.chainId].llamaChain;
         const coinKey = `${chainName}:${normalizeEvmAddress(chainHint.tokenAddress)}`;
-        await fetchJson<{ coins?: Record<string, { price?: number }> }>(
+        const coinResp = await fetchJson<{ coins?: Record<string, { price?: number }> }>(
           `https://coins.llama.fi/prices/current/${encodeURIComponent(coinKey)}`,
           {},
           5_000,
           signal,
         ).catch(() => null);
+        priceUsd = toNum(coinResp?.coins?.[coinKey]?.price);
       }
 
       return {
@@ -1309,6 +1322,7 @@ export function createTokenRegimeClients(options: TokenRegimeClientOptions = {})
         tvlUsd,
         fdvUsd,
         mcapUsd,
+        priceUsd,
         source: 'DefiLlama',
         error: null,
       };
@@ -1355,7 +1369,7 @@ export function createTokenRegimeClients(options: TokenRegimeClientOptions = {})
 
     if (dexRes.status === 'fulfilled') {
       const bestByChainAddr = new Map<string, SearchCandidateResult['contracts'][number]>();
-      for (const pair of dexRes.value.pairs ?? []) {
+      for (const pair of dexRes.value?.pairs ?? []) {
         const cid = chainIdFromDexScreener(pair.chainId);
         const addr = pair.baseToken?.address;
         if (!cid || !addr || !isValidEvmAddress(addr)) continue;
@@ -1384,6 +1398,9 @@ export function createTokenRegimeClients(options: TokenRegimeClientOptions = {})
           .slice(0, 12),
       );
     } else {
+      if (dexRes.reason instanceof HttpStatusError && dexRes.reason.status === 429) {
+        setCooldown('dexscreener', dexRes.reason.retryAfterMs ?? DEX_COOLDOWN_MS);
+      }
       errors.push(`DexScreener 搜索失败：${sanitizeTokenRegimeError(dexRes.reason)}`);
     }
 

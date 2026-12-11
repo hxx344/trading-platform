@@ -426,6 +426,7 @@ export interface TokenRegimeDetailView {
   token: WatchedTokenSummaryView;
   range: DetailTimeRange;
   interval: PerpHistoryInterval;
+  effectiveInterval?: PerpHistoryInterval;
   series: OverlaySeriesPoint[];
   oiVenues: string[];
   regimeHistory: RegimeHistoryRecord[];

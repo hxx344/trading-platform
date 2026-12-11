@@ -440,6 +440,7 @@ test('验收回归：读接口不推进防抖/不吞告警、同集合 OI 缺腿
   assert.equal(validBlockscoutUrl('https://10.0.0.5'), false);
   assert.equal(validBlockscoutUrl('https://192.168.1.1'), false);
   assert.equal(validBlockscoutUrl('https://[::1]'), false);
+  assert.equal(validBlockscoutUrl('https://localhost.'), false);
 
   await withTempDir('tp-tr-accept-', async dir => {
     const t0 = Date.UTC(2026, 11, 11, 12, 0, 0);
@@ -529,6 +530,138 @@ test('验收回归：读接口不推进防抖/不吞告警、同集合 OI 缺腿
       const p2 = await feed.pollOnce();
       assert.equal(p2.watchlist[0]?.regime, 'high_washout');
       assert.equal(alertsSent.length, 1, '两轮防抖确认切换后必须正常发出飞书阶段切换告警');
+    } finally {
+      feed.close();
+    }
+  });
+});
+
+test('R2 审查 P1/P2 回归：真实 JSON-RPC 十六进制 Transfer 日志解码、跨所费率坍塌防误报、删币竞态中止', async () => {
+  // 1. P1 #1：真实 JSON-RPC eth_getLogs 返回 0x 64 位十六进制 data + removed:true 跳过 + 重组检出
+  const tokenAddr = '0x2222222222222222222222222222222222222222';
+  const fromAddr = '0x111111111111111111111111111111111111abcd';
+  const toAddr = BUILTIN_CEX_SEEDS[0]!.address;
+  const amountHex = `0x${encodeUint256(250_000n * 10n ** 18n)}`;
+  const orphanHex = `0x${encodeUint256(999_999n * 10n ** 18n)}`;
+  const padTopic = (addr: string) => `0x${'0'.repeat(24)}${addr.slice(2).toLowerCase()}`;
+
+  const rpcClients = createTokenRegimeClients({
+    rpcUrls: { 1: ['https://mock-eth-rpc.local'] },
+    fetchImpl: async (_url: string, init?: RequestInit) => {
+      const req = JSON.parse(String(init?.body ?? '{}')) as { method?: string; params?: unknown[] };
+      if (req.method === 'eth_blockNumber') {
+        return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: '0x100' }), { status: 200 });
+      }
+      if (req.method === 'eth_getBlockByNumber') {
+        const blk = String(req.params?.[0] ?? '');
+        const hash = blk === '0xf0' ? `0x${'22'.repeat(32)}` : `0x${'33'.repeat(32)}`;
+        return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { hash } }), { status: 200 });
+      }
+      if (req.method === 'eth_getLogs') {
+        return new Response(JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          result: [
+            {
+              address: tokenAddr,
+              topics: ['0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef', padTopic(fromAddr), padTopic(toAddr)],
+              data: amountHex,
+              blockNumber: '0xf8',
+              transactionHash: `0x${'ab'.repeat(32)}`,
+              logIndex: '0x2',
+              removed: false,
+            },
+            {
+              address: tokenAddr,
+              topics: ['0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef', padTopic(fromAddr), padTopic(toAddr)],
+              data: orphanHex,
+              blockNumber: '0xf9',
+              transactionHash: `0x${'cd'.repeat(32)}`,
+              logIndex: '0x3',
+              removed: true,
+            },
+          ],
+        }), { status: 200 });
+      }
+      return new Response('{}', { status: 404 });
+    },
+  });
+  try {
+    const scan = await rpcClients.scanErc20Transfers({
+      chainId: 1,
+      tokenAddress: tokenAddr,
+      decimals: 18,
+      cursorBlock: 0xf0,
+      cursorBlockHash: `0x${'11'.repeat(32)}`,
+    });
+    assert.equal(scan.ok, true);
+    assert.equal(scan.reorgDetected, true, '区块哈希变化应检出轻量重组');
+    assert.equal(scan.events.length, 1, '应解码真实 0x 十六进制 Transfer 并跳过 removed=true 孤块日志');
+    assert.equal(scan.events[0]?.fromAddress, fromAddr);
+    assert.equal(scan.events[0]?.toAddress, toAddr);
+    assert.equal(scan.events[0]?.amountTokens, 250_000);
+  } finally {
+    await rpcClients.close();
+  }
+
+  // 2. P1 #2：单所高位未坍塌 + 另两所无历史低费率，绝不可跨所借用基线误报「资金费率坍塌」
+  await withTempDir('tp-tr-r2-funding-', async dir => {
+    const t0 = Date.UTC(2026, 11, 11, 12, 0, 0);
+    const store = createTokenRegimeStore({ dir });
+    store.saveWatchedToken({ id: 'ff', symbol: 'FF', chains: [] }, t0 - 86_400_000);
+    const hour = 3_600_000;
+    const baseTs = Math.floor(t0 / hour) * hour;
+    const bars = [];
+    for (let i = 6; i >= 1; i--) {
+      bars.push({
+        tokenId: 'ff',
+        exchange: 'binance',
+        interval: '1h' as const,
+        bucketTs: baseTs - i * hour,
+        closePrice: 2.0,
+        oiCoin: 100_000,
+        oiUsd: 200_000,
+        fundingRate8h: 0.00065,
+        volumeUsd: 500_000,
+      });
+    }
+    store.upsertPerpBars(bars, { allowHistoricalBackfill: true });
+
+    const sent: string[] = [];
+    const feed = createTokenRegimeFeed({
+      dir,
+      store,
+      now: () => t0,
+      alertRobotName: '测试监控机器人',
+      alertNotify: text => { sent.push(text); return true; },
+      clients: {
+        fetchBulkPerpMarkets: async () => ({
+          rows: [
+            { exchange: 'binance', symbol: 'FFUSDT', base: 'FF', price: 2.0, change24hPct: 2, fundingRate8h: 0.00062, fundingAnnualizedPct: 67.9, oiCoin: 100_000, oiUsd: 200_000, volume24hUsd: 1_000_000, updatedAt: t0 },
+            { exchange: 'gate', symbol: 'FF_USDT', base: 'FF', price: 2.0, change24hPct: 2, fundingRate8h: 0.0, fundingAnnualizedPct: 0, oiCoin: 20_000, oiUsd: 40_000, volume24hUsd: 200_000, updatedAt: t0 },
+            { exchange: 'hyperliquid', symbol: 'FF', base: 'FF', price: 2.0, change24hPct: 2, fundingRate8h: 0.0, fundingAnnualizedPct: 0, oiCoin: 15_000, oiUsd: 30_000, volume24hUsd: 150_000, updatedAt: t0 },
+          ],
+          venueStatus: { binance: { ok: true, at: t0, cooldownUntil: null, error: null }, gate: { ok: true, at: t0, cooldownUntil: null, error: null }, hyperliquid: { ok: true, at: t0, cooldownUntil: null, error: null } },
+        }),
+        fetchBinanceOpenInterestBatch: async () => new Map(),
+        fetchTokenPerpHistory: async () => [],
+        scanErc20Transfers: async () => ({ ok: true, events: [], lastBlock: 1, lastBlockHash: null, reorgDetected: false, truncated: false, endpointLabel: 'mock', error: null }),
+        fetchHolders: async () => ({ ok: true, sourceMode: 'rpc_multicall3', totalSupply: null, holders: [], error: null, blockscoutCooldownUntil: null }),
+        fetchDexScreenerBatch: async () => ({ byAddress: new Map(), error: null }),
+        fetchLlamaValuation: async () => ({ ok: true, tvlUsd: null, fdvUsd: null, mcapUsd: null, source: 'mock', error: null }),
+        searchCandidates: async q => ({ query: q, contracts: [], protocols: [], errors: [] }),
+        getCooldownSnapshot: () => ({}),
+        close: async () => {},
+      },
+    });
+    try {
+      const a = feed.alertsView();
+      feed.saveAlerts({
+        expectedRevision: a.revision,
+        config: { ...a.config, enabled: true, regimeSwitchEnabled: false, fundingCollapseEnabled: true },
+      });
+      await feed.pollOnce();
+      assert.equal(sent.length, 0, '无历史基线的交易所不可借用他所高位均值误报费率坍塌');
     } finally {
       feed.close();
     }

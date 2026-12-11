@@ -149,6 +149,7 @@ export function TokenRegimePage({ tokenId: routeTokenId, onExpired }: Props) {
   const [extraChains, setExtraChains] = useState<TokenChainBinding[]>([]);
   const [searching, setSearching] = useState(false);
   const [searchResult, setSearchResult] = useState<SearchCandidateResult | null>(null);
+  const searchSeqRef = useRef(0);
   const [watchSaving, setWatchSaving] = useState(false);
   const [watchNotice, setWatchNotice] = useState<{ tone: 'info' | 'error'; text: string } | null>(null);
 
@@ -210,21 +211,24 @@ export function TokenRegimePage({ tokenId: routeTokenId, onExpired }: Props) {
       setWatchNotice({ tone: 'error', text: '请先输入币种符号再搜索候选合约' });
       return;
     }
+    const seq = ++searchSeqRef.current;
     setSearching(true);
     setWatchNotice(null);
     try {
       const res = await api<SearchCandidateResult>(`${TOKEN_REGIME_SEARCH_PATH}?q=${encodeURIComponent(q)}`, {
         timeoutMs: 15_000,
       });
+      if (seq !== searchSeqRef.current) return;
       setSearchResult(res);
       if (res.contracts.length === 0 && res.protocols.length === 0) {
         setWatchNotice({ tone: 'info', text: '未检索到匹配的 ETH/BSC/Base 合约或 DefiLlama 协议，可先以纯衍生品模式加入观察池。' });
       }
     } catch (error) {
+      if (seq !== searchSeqRef.current) return;
       if (error instanceof ApiError && error.status === 401) { onExpired(); return; }
       setWatchNotice({ tone: 'error', text: error instanceof Error ? error.message : '搜索候选失败' });
     } finally {
-      setSearching(false);
+      if (seq === searchSeqRef.current) setSearching(false);
     }
   }, [watchDraft.symbol, onExpired]);
 
@@ -799,7 +803,7 @@ export function TokenRegimePage({ tokenId: routeTokenId, onExpired }: Props) {
                             ...prev,
                             chainId: String(c.chainId),
                             tokenAddress: c.tokenAddress,
-                            displayName: prev.displayName || c.name,
+                            displayName: (prev.displayName || c.name).slice(0, 48),
                           }))}
                         >
                           {c.chainName} · {c.symbol} · {shortHex(c.tokenAddress)} · 池深 {fmtCompactUsd(c.liquidityUsd)}
@@ -1133,7 +1137,14 @@ export function TokenRegimePage({ tokenId: routeTokenId, onExpired }: Props) {
                     {/* 中层副图：按币计 OI 曲线 */}
                     <div className="token-regime-plot-wrap">
                       <div className="token-regime-plot-caption">
-                        <span>中层副图 · 按币计 OI（{oiMode === 'same_set' ? `同集合：${detail.token.oiSharedVenues.join('+') || '默认'}` : overlay.oiVenueKeys.join(' / ')}）</span>
+                        <span>
+                          中层副图 · 按币计 OI（{oiMode === 'same_set' ? `同集合：${detail.token.oiSharedVenues.join('+') || '默认'}` : overlay.oiVenueKeys.join(' / ')}）
+                        </span>
+                        {detail.effectiveInterval && detail.effectiveInterval !== detail.interval ? (
+                          <span className="token-regime-meta">
+                            当前暂缺 {detail.interval} 细粒度桶，已自动以 {detail.effectiveInterval} 主粒度回落展示
+                          </span>
+                        ) : null}
                       </div>
                       <div className="token-regime-chart-box token-regime-chart-sm">
                         <SvgPlot
@@ -1161,6 +1172,14 @@ export function TokenRegimePage({ tokenId: routeTokenId, onExpired }: Props) {
                               <div className="token-regime-tip">
                                 <div className="token-regime-tip-time">{fmtDateTime(row.time)}</div>
                                 <div className="token-regime-tip-row"><span>同集合 OI</span><strong className="mono">{fmtCompactCoins(row.oiSameSet)}</strong></div>
+                                {oiMode === 'per_venue'
+                                  ? overlay.oiVenueKeys.map(v => (
+                                    <div key={v} className="token-regime-tip-row">
+                                      <span>{v}</span>
+                                      <strong className="mono">{fmtCompactCoins(typeof row[`oi_${v}`] === 'number' ? (row[`oi_${v}`] as number) : null)}</strong>
+                                    </div>
+                                  ))
+                                  : null}
                               </div>
                             );
                           }}

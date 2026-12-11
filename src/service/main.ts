@@ -588,7 +588,10 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, notifyF
     verify: (key, signal) => verifyGateAccount(key, signal, gateFetch ? { fetchImpl: gateFetch } : {}),
     onChange: target => venueAccountChanged('gate', target),
     reserved: candidate => {
-      const wickGates = cexWick?.gateIdentities() ?? (secrets.cexWickGate ? [{ apiKey: secrets.cexWickGate.apiKey }] : []);
+      const wickGates = cexWick?.gateIdentities() ?? (secrets.cexWickGate ? [{
+        apiKey: secrets.cexWickGate.apiKey,
+        ...(config.cexWick?.gate?.accountId ? { userId: config.cexWick.gate.accountId } : {}),
+      }] : []);
       for (const used of wickGates) {
         if (used.apiKey && used.apiKey === candidate.apiKey) {
           return '该 Gate API Key 已被「CEX 接针」模块占用，请使用独立 Gate 子账户与专用 API Key';
@@ -1043,18 +1046,14 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, notifyF
     dataDir: dir,
     ...(oilBinanceBinding && oilBinanceCredentials ? { oilBinanceBinding, oilBinanceCredentials } : {}),
     ...(exdivFetch ? { fetchImpl: exdivFetch } : {}),
-    otherWallets: () => {
-      const hlCreds = hyperliquidAccount.credentials();
-      const hlSigner = hlCreds ? [addressOf(hlCreds.privateKey).toLowerCase()] : [];
-      return [
-        ...asterWallets,
-        ...asterAccount.walletAddresses(),
-        ...hlSigner,
-        ...hlXyzAccount.addresses(),
-        ...(mev.operatorAddress() ? [mev.operatorAddress()!] : []),
-        ...(apyxRef?.walletAddresses() ?? []),
-      ];
-    },
+    otherWallets: () => [
+      ...asterWallets,
+      ...asterAccount.walletAddresses(),
+      ...hyperliquidAccount.addresses(),
+      ...hlXyzAccount.addresses(),
+      ...(mev.operatorAddress() ? [mev.operatorAddress()!] : []),
+      ...(apyxRef?.walletAddresses() ?? []),
+    ],
     externalOilConflicts: symbols => {
       const conflicts: string[] = [];
       if (oilBinanceKey) {

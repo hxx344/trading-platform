@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, unlinkSync } from 'node:fs';
+import { chmodSync, mkdtempSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -480,7 +480,7 @@ test('下单状态分类（not-sent / acknowledged / rejected / uncertain）、�
   assert.equal(signerLog.signed[signerLog.signed.length - 1]!.nonce, 44);
 });
 
-test('查单（活跃/分页已结束/查无 null/L093 成交核对冲突）与 cancel() 行为', async () => {
+test('查单（accountOrders 精确查单 / 零成交跳过 trades / 倒序时间窗早停 / 分页上限拒信 / L093 冲突）与 cancel() 行为', async () => {
   const reqActive: OrderRequest = {
     clientOrderId: 'pa1-aaaaaaaaaaaaaaaaaaaaaaaa-0',
     symbol: 'BTCUSDT',
@@ -495,82 +495,90 @@ test('查单（活跃/分页已结束/查无 null/L093 成交核对冲突）与 
   const reqFilled: OrderRequest = { ...reqActive, clientOrderId: 'pa1-bbbbbbbbbbbbbbbbbbbbbbbb-0' };
   const reqConflict: OrderRequest = { ...reqActive, clientOrderId: 'pa1-cccccccccccccccccccccccc-0' };
   const reqAbsent: OrderRequest = { ...reqActive, clientOrderId: 'pa1-dddddddddddddddddddddddd-0' };
+  const reqDeepHistory: OrderRequest = { ...reqActive, clientOrderId: 'pa1-eeeeeeeeeeeeeeeeeeeeeeee-0' };
+  const reqTooManyRecent: OrderRequest = { ...reqActive, clientOrderId: 'pa1-ffffffffffffffffffffffff-0' };
 
   const coiActive = clientOrderIndexOf(reqActive.clientOrderId);
   const coiFilled = clientOrderIndexOf(reqFilled.clientOrderId);
   const coiConflict = clientOrderIndexOf(reqConflict.clientOrderId);
+  const coiDeepHistory = clientOrderIndexOf(reqDeepHistory.clientOrderId);
+  const coiTooManyRecent = clientOrderIndexOf(reqTooManyRecent.clientOrderId);
+
+  const ordersByCoi = new Map<number, Record<string, unknown>>([
+    [coiActive, {
+      order_id: '9001', order_index: 9001, client_order_index: coiActive, market_index: 1, owner_account_index: 123456,
+      is_ask: false, initial_base_amount: '1.5', filled_base_amount: '0', remaining_base_amount: '1.5', status: 'open', timestamp: NOW_MS,
+    }],
+    [coiFilled, {
+      order_id: '9002', order_index: 9002, client_order_index: coiFilled, market_index: 1, owner_account_index: 123456,
+      is_ask: false, initial_base_amount: '1.5', filled_base_amount: '1.5', remaining_base_amount: '0', status: 'filled', timestamp: NOW_MS,
+    }],
+    [coiConflict, {
+      order_id: '9003', order_index: 9003, client_order_index: coiConflict, market_index: 1, owner_account_index: 123456,
+      is_ask: false, initial_base_amount: '1.5', filled_base_amount: '1.5', remaining_base_amount: '0', status: 'filled', timestamp: NOW_MS,
+    }],
+    [coiDeepHistory, {
+      order_id: '9004', order_index: 9004, client_order_index: coiDeepHistory, market_index: 1, owner_account_index: 123456,
+      is_ask: false, initial_base_amount: '1.5', filled_base_amount: '1.5', remaining_base_amount: '0', status: 'filled', created_at: NOW_MS, timestamp: NOW_MS,
+    }],
+    [coiTooManyRecent, {
+      order_id: '9005', order_index: 9005, client_order_index: coiTooManyRecent, market_index: 1, owner_account_index: 123456,
+      is_ask: false, initial_base_amount: '1.5', filled_base_amount: '1.5', remaining_base_amount: '0', status: 'filled', created_at: NOW_MS, timestamp: NOW_MS,
+    }],
+  ]);
+
+  let tradeCalls = 0;
+  let tradeMode: 'default' | 'deep-history' | 'too-many-recent' = 'default';
 
   const fetchImpl: FetchLike = async url => {
     if (url.includes('/orderBookDetails')) return jsonResponse(sampleOrderBookDetails('lighter'));
-    if (url.includes('/accountActiveOrders')) {
-      return jsonResponse({
-        code: 200,
-        orders: [
-          {
-            order_id: '9001',
-            order_index: 9001,
-            client_order_index: coiActive,
-            market_index: 1,
-            owner_account_index: 123456,
-            is_ask: false,
-            initial_base_amount: '1.5',
-            filled_base_amount: '0',
-            remaining_base_amount: '1.5',
-            status: 'open',
-            timestamp: NOW_MS,
-          },
-        ],
-      });
-    }
-    if (url.includes('/accountInactiveOrders')) {
-      if (!url.includes('cursor=')) {
-        return jsonResponse({
-          code: 200,
-          orders: [
-            {
-              order_id: '9003',
-              order_index: 9003,
-              client_order_index: coiConflict,
-              market_index: 1,
-              owner_account_index: 123456,
-              is_ask: false,
-              initial_base_amount: '1.5',
-              filled_base_amount: '1.5',
-              remaining_base_amount: '0',
-              status: 'filled',
-              timestamp: NOW_MS,
-            },
-          ],
-          next_cursor: 'page-2',
-        });
-      }
-      return jsonResponse({
-        code: 200,
-        orders: [
-          {
-            order_id: '9002',
-            order_index: 9002,
-            client_order_index: coiFilled,
-            market_index: 1,
-            owner_account_index: 123456,
-            is_ask: false,
-            initial_base_amount: '1.5',
-            filled_base_amount: '1.5',
-            remaining_base_amount: '0',
-            status: 'filled',
-            timestamp: NOW_MS,
-          },
-        ],
-        next_cursor: '',
-      });
+    if (url.includes('/accountOrders?')) {
+      const u = new URL(url);
+      const coi = Number(u.searchParams.get('client_order_indexes'));
+      const found = ordersByCoi.get(coi);
+      return jsonResponse({ code: 200, orders: found ? [found] : [] });
     }
     if (url.includes('/trades')) {
-      if (!url.includes('cursor=')) {
+      tradeCalls++;
+      const u = new URL(url);
+      const cur = u.searchParams.get('cursor') ?? '';
+      if (tradeMode === 'deep-history') {
+        // 第 1 页包含目标成交，第 2 页时间戳跌破 created_at - 5 分钟且游标永不为空（模拟账户 >1000 笔历史成交）
+        if (!cur) {
+          return jsonResponse({
+            code: 200,
+            trades: [
+              { trade_id: 41, market_id: 1, bid_order_id: '9004', bid_account_id: 123456, size: '1.5', price: '80150', timestamp: NOW_MS },
+              { trade_id: 40, market_id: 1, bid_order_id: '8888', bid_account_id: 123456, size: '1.0', price: '80000', timestamp: NOW_MS - 60_000 },
+            ],
+            next_cursor: 'hist-page-2',
+          });
+        }
         return jsonResponse({
           code: 200,
           trades: [
-            { trade_id: 1, market_id: 1, bid_order_id: '9002', bid_account_id: 123456, size: '0.5', price: '80000' },
-            { trade_id: 3, market_id: 1, bid_order_id: '9003', bid_account_id: 123456, size: '1.0', price: '80000' },
+            { trade_id: 39, market_id: 1, bid_order_id: '8887', bid_account_id: 123456, size: '1.0', price: '79900', timestamp: NOW_MS - 10 * 60_000 },
+          ],
+          next_cursor: `hist-page-${tradeCalls + 1}`,
+        });
+      }
+      if (tradeMode === 'too-many-recent') {
+        // 超过 10 页仍在 5 分钟时间窗内且游标未结束：必须 fail-closed 拒信（L093）
+        const pageNum = cur ? Number(cur.replace('recent-', '')) : 1;
+        return jsonResponse({
+          code: 200,
+          trades: [
+            { trade_id: 1000 - pageNum, market_id: 1, bid_order_id: '8886', bid_account_id: 123456, size: '0.1', price: '80000', timestamp: NOW_MS - pageNum * 1_000 },
+          ],
+          next_cursor: `recent-${pageNum + 1}`,
+        });
+      }
+      if (!cur) {
+        return jsonResponse({
+          code: 200,
+          trades: [
+            { trade_id: 1, market_id: 1, bid_order_id: '9002', bid_account_id: 123456, size: '0.5', price: '80000', timestamp: NOW_MS },
+            { trade_id: 3, market_id: 1, bid_order_id: '9003', bid_account_id: 123456, size: '1.0', price: '80000', timestamp: NOW_MS - 1_000 },
           ],
           next_cursor: 't-page-2',
         });
@@ -578,7 +586,7 @@ test('查单（活跃/分页已结束/查无 null/L093 成交核对冲突）与 
       return jsonResponse({
         code: 200,
         trades: [
-          { trade_id: 2, market_id: 1, bid_order_id: '9002', bid_account_id: 123456, size: '1.0', price: '80300' },
+          { trade_id: 2, market_id: 1, bid_order_id: '9002', bid_account_id: 123456, size: '1.0', price: '80300', timestamp: NOW_MS - 2_000 },
         ],
         next_cursor: '',
       });
@@ -596,7 +604,7 @@ test('查单（活跃/分页已结束/查无 null/L093 成交核对冲突）与 
     signerProblem: () => null,
   });
 
-  // 1. 活跃委托
+  // 1. 活跃零成交委托：不请求 /trades
   const activeReport = await connector.query(binding, reqActive, {
     signal: AbortSignal.timeout(5_000),
     remoteId: lighterRemoteIdOf(coiActive),
@@ -605,9 +613,10 @@ test('查单（活跃/分页已结束/查无 null/L093 成交核对冲突）与 
   assert.equal(activeReport.status, 'new');
   assert.equal(activeReport.terminal, false);
   assert.equal(activeReport.remoteId, lighterRemoteIdOf(coiActive));
+  assert.equal(tradeCalls, 0, '零成交委托不应扫描 /api/v1/trades');
   assert.ok(parseOrderReport(activeReport, reqActive, lighterRemoteIdOf(coiActive)));
 
-  // 2. 分页历史委托 + 分页成交加权均价：(0.5*80000 + 1.0*80300) / 1.5 = 80200
+  // 2. 精确查单 + 分页成交加权均价：(0.5*80000 + 1.0*80300) / 1.5 = 80200
   const filledReport = await connector.query(binding, reqFilled, {
     signal: AbortSignal.timeout(5_000),
     remoteId: lighterRemoteIdOf(coiFilled),
@@ -619,7 +628,7 @@ test('查单（活跃/分页已结束/查无 null/L093 成交核对冲突）与 
   assert.equal(filledReport.averagePrice, '80200');
   assert.ok(parseOrderReport(filledReport, reqFilled, lighterRemoteIdOf(coiFilled)));
 
-  // 3. 查无返回 null
+  // 3. 查无返回 null（经 /accountOrders 直接确认，不翻历史委托）
   const absentReport = await connector.query(binding, reqAbsent, { signal: AbortSignal.timeout(5_000) });
   assert.equal(absentReport, null);
 
@@ -629,7 +638,24 @@ test('查单（活跃/分页已结束/查无 null/L093 成交核对冲突）与 
     error => error instanceof VenueError && error.kind === 'read-failed' && /逐笔成交合计不一致/.test(error.message),
   );
 
-  // 5. cancel()：已终态直接返回终态报告，未终态报 not-sent
+  // 5. 账户历史成交超过 10 页但按倒序越过委托创建前 5 分钟窗口：早停收敛，不误报 read-failed
+  tradeMode = 'deep-history';
+  const beforeDeep = tradeCalls;
+  const deepReport = await connector.query(binding, reqDeepHistory, { signal: AbortSignal.timeout(5_000) });
+  assert.ok(deepReport);
+  assert.equal(deepReport.status, 'filled');
+  assert.equal(deepReport.averagePrice, '80150');
+  assert.equal(tradeCalls - beforeDeep, 2, '越过时间窗第 2 页即早停');
+
+  // 6. 10 页都在 5 分钟时间窗内且仍有下一页游标：fail-closed 报 read-failed
+  tradeMode = 'too-many-recent';
+  await assert.rejects(
+    () => connector.query(binding, reqTooManyRecent, { signal: AbortSignal.timeout(5_000) }),
+    error => error instanceof VenueError && error.kind === 'read-failed' && /分页上限/.test(error.message),
+  );
+  tradeMode = 'default';
+
+  // 7. cancel()：已终态直接返回终态报告，未终态报 not-sent
   const canceledTerminal = await connector.cancel(binding, reqFilled, {
     signal: AbortSignal.timeout(5_000),
     beforeSend: () => {},
@@ -790,6 +816,43 @@ test('账户核验与 L207 文件吊销（拒绝 RH 157、未注册 key、无效
   }
 });
 
+test('Lighter 账户文件权限与符号链接守卫（POSIX 600）', { skip: process.platform === 'win32' }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tp-lighter-posix-'));
+  const fetchImpl: FetchLike = async url => {
+    if (url.includes('/account?by=index&value=555666')) return jsonResponse({ code: 200, accounts: [{ account_index: 555666 }] });
+    if (url.includes('/apikeys?')) return jsonResponse({ code: 200, api_keys: [{ account_index: 555666, api_key_index: 12, public_key: 'ab'.repeat(40) }] });
+    if (url.includes('/nextNonce?')) return jsonResponse({ code: 200, nonce: 1 });
+    return jsonResponse({ code: 404 }, 404);
+  };
+  try {
+    const account = createLighterAccount({
+      venue: 'lighter',
+      dir,
+      now: () => NOW_MS,
+      fetchImpl,
+      signerFactory: async cfg => createStubSigner(cfg),
+      signerProblem: () => null,
+    });
+    await account.update({ accountIndex: '555666', apiKeyIndex: '12', privateKey: VALID_PK });
+    const filePath = join(dir, LIGHTER_ACCOUNT_FILE);
+    assert.equal(statSync(filePath).mode & 0o777, 0o600);
+
+    chmodSync(filePath, 0o644);
+    assert.equal(account.credentials(), null);
+    assert.match(account.view().error, /600/);
+
+    unlinkSync(filePath);
+    const other = join(dir, 'other.json');
+    writeFileSync(other, '{}', { mode: 0o600 });
+    symlinkSync(other, filePath);
+    assert.equal(account.credentials(), null);
+    assert.match(account.view().error, /普通文件/);
+    account.stop();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('nativePositions() 排除 CL/BZ/XAU 且双场所 USDC / USDG 币种分离，preflight 转换错误类型', async () => {
   for (const venue of ['lighter', 'rh-lighter'] as const) {
     const settle = venue === 'lighter' ? 'USDC' : 'USDG';
@@ -891,7 +954,7 @@ test('nativePositions() 排除 CL/BZ/XAU 且双场所 USDC / USDG 币种分离�
   }
 });
 
-test('查单分页上限拒绝误判查无，以及方向/数量身份冲突报 read-failed', async () => {
+test('查单异常结构拒判查无、成交游标循环拒信，以及方向/数量身份冲突报 read-failed', async () => {
   const req: OrderRequest = {
     clientOrderId: 'pa1-eeeeeeeeeeeeeeeeeeeeeeee-0',
     symbol: 'BTCUSDT',
@@ -905,9 +968,8 @@ test('查单分页上限拒绝误判查无，以及方向/数量身份冲突报 
   };
   const coi = clientOrderIndexOf(req.clientOrderId);
 
-  // 1. 历史分页持续返回 next_cursor 直到超上限 -> read-failed（绝不返回 null）
-  let pageCount = 0;
-  const truncatedConnector = createLighterConnector({
+  // 1. /accountOrders 返回损坏结构 -> read-failed（绝不误判为查无 null）
+  const malformedConnector = createLighterConnector({
     venue: 'lighter',
     credentials: () => keyOf('lighter'),
     now: () => NOW_MS,
@@ -915,20 +977,53 @@ test('查单分页上限拒绝误判查无，以及方向/数量身份冲突报 
     signerProblem: () => null,
     fetchImpl: async url => {
       if (url.includes('/orderBookDetails')) return jsonResponse(sampleOrderBookDetails('lighter'));
-      if (url.includes('/accountActiveOrders')) return jsonResponse({ code: 200, orders: [] });
-      if (url.includes('/accountInactiveOrders')) {
-        pageCount++;
-        return jsonResponse({ code: 200, orders: [], next_cursor: `next-${pageCount}` });
+      if (url.includes('/accountOrders?')) return jsonResponse({ code: 200, orders: 'not-an-array' });
+      return jsonResponse({}, 404);
+    },
+  });
+  await assert.rejects(
+    () => malformedConnector.query(bindingOf('lighter'), req, { signal: AbortSignal.timeout(5_000) }),
+    error => error instanceof VenueError && error.kind === 'read-failed',
+  );
+
+  // 2. 成交分页游标循环 -> read-failed
+  const loopConnector = createLighterConnector({
+    venue: 'lighter',
+    credentials: () => keyOf('lighter'),
+    now: () => NOW_MS,
+    signerFactory: async cfg => createStubSigner(cfg),
+    signerProblem: () => null,
+    fetchImpl: async url => {
+      if (url.includes('/orderBookDetails')) return jsonResponse(sampleOrderBookDetails('lighter'));
+      if (url.includes('/accountOrders?')) {
+        return jsonResponse({
+          code: 200,
+          orders: [{
+            order_id: '778',
+            client_order_index: coi,
+            market_index: 1,
+            owner_account_index: 123456,
+            is_ask: false,
+            initial_base_amount: '0.5',
+            filled_base_amount: '0.5',
+            remaining_base_amount: '0',
+            status: 'filled',
+            timestamp: NOW_MS,
+          }],
+        });
+      }
+      if (url.includes('/trades')) {
+        return jsonResponse({ code: 200, trades: [], next_cursor: 'stuck-cursor' });
       }
       return jsonResponse({}, 404);
     },
   });
   await assert.rejects(
-    () => truncatedConnector.query(bindingOf('lighter'), req, { signal: AbortSignal.timeout(5_000) }),
-    error => error instanceof VenueError && error.kind === 'read-failed' && /分页上限/.test(error.message),
+    () => loopConnector.query(bindingOf('lighter'), req, { signal: AbortSignal.timeout(5_000) }),
+    error => error instanceof VenueError && error.kind === 'read-failed' && /游标循环/.test(error.message),
   );
 
-  // 2. 查到相同 client_order_index 但 is_ask 与请求不符 -> read-failed
+  // 3. 查到相同 client_order_index 但 is_ask 与请求不符 -> read-failed
   const mismatchConnector = createLighterConnector({
     venue: 'lighter',
     credentials: () => keyOf('lighter'),
@@ -937,7 +1032,7 @@ test('查单分页上限拒绝误判查无，以及方向/数量身份冲突报 
     signerProblem: () => null,
     fetchImpl: async url => {
       if (url.includes('/orderBookDetails')) return jsonResponse(sampleOrderBookDetails('lighter'));
-      if (url.includes('/accountActiveOrders')) {
+      if (url.includes('/accountOrders?')) {
         return jsonResponse({
           code: 200,
           orders: [

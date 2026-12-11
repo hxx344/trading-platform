@@ -71,8 +71,8 @@ const REQUEST_VALIDITY_MS = 11 * 60_000;
 const AUTH_TTL_SEC = 3_600;
 const AUTH_RENEW_MS = 50 * 60_000;
 const PAGE_LIMIT = 100;
-const MAX_ORDER_PAGES = 10;
 const MAX_TRADE_PAGES = 10;
+const TRADE_WINDOW_MARGIN_MS = 5 * 60_000;
 const MAX_KNOWN_COI = 256;
 
 const WORKING_STATUSES = new Set(['open', 'in-progress', 'pending']);
@@ -302,12 +302,13 @@ export function createLighterConnector(options: LighterConnectorOptions): VenueC
     return value;
   }
 
-  /** 分页读取该市场下的逐笔成交，按 `bid_order_id`/`ask_order_id` 汇总指定 `orderId` 的成交量与精确加权均价（L093）。 */
+  /** 分页读取该市场下的逐笔成交，按 `bid_order_id`/`ask_order_id` 汇总指定 `orderId` 的成交量与精确加权均价（L093）；按倒序时间窗有界早停。 */
   async function fillsForOrder(
     key: LighterKey,
     marketId: number,
     orderId: string,
     side: 'buy' | 'sell',
+    orderAnchorMs: number | null,
     signal: AbortSignal,
   ): Promise<{ filledQuantity: string; averagePrice: string | null }> {
     let cursor = '';
@@ -315,6 +316,9 @@ export function createLighterConnector(options: LighterConnectorOptions): VenueC
     const seenTrades = new Set<string>();
     let totalSizeUnits = 0n;
     let totalNotionalUnits = 0n;
+    const stopBeforeMs = orderAnchorMs !== null ? orderAnchorMs - TRADE_WINDOW_MARGIN_MS : null;
+    let prevTradeMs: number | null = null;
+    let descending = true;
 
     for (let page = 0; page < MAX_TRADE_PAGES; page++) {
       const qs = `account_index=${key.accountIndex}&market_id=${marketId}&sort_by=timestamp&limit=${PAGE_LIMIT}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`;
@@ -322,6 +326,11 @@ export function createLighterConnector(options: LighterConnectorOptions): VenueC
       const trades = list(body.trades, '成交列表', 1_000);
       for (const item of trades) {
         const row = record(item, '成交记录');
+        const tradeMs = normalizeLighterMillis(row.timestamp);
+        if (tradeMs !== null) {
+          if (prevTradeMs !== null && tradeMs > prevTradeMs) descending = false;
+          prevTradeMs = tradeMs;
+        }
         const tradeMarket = row.market_id === undefined ? marketId : exactInt(row.market_id);
         if (tradeMarket !== marketId) continue;
         const matchOrderId = side === 'buy' ? orderIdString(row.bid_order_id) : orderIdString(row.ask_order_id);
@@ -342,7 +351,7 @@ export function createLighterConnector(options: LighterConnectorOptions): VenueC
         totalNotionalUnits += sizeUnits * units(priceStr);
       }
       const nextCursor = typeof body.next_cursor === 'string' ? body.next_cursor.trim() : '';
-      if (!nextCursor) {
+      if (!nextCursor || (descending && stopBeforeMs !== null && prevTradeMs !== null && prevTradeMs < stopBeforeMs)) {
         return {
           filledQuantity: fromUnits(totalSizeUnits),
           averagePrice: totalSizeUnits === 0n ? null : fromUnits(totalNotionalUnits / totalSizeUnits),
@@ -355,42 +364,24 @@ export function createLighterConnector(options: LighterConnectorOptions): VenueC
     throw new ShapeError('成交记录达到分页上限，无法确认读全');
   }
 
-  /** 在 `accountActiveOrders` 与分页 `accountInactiveOrders` 中按 `client_order_index` 查找原单。 */
+  /** 经 `/api/v1/accountOrders` 按 `client_order_indexes` 精确查单，避免全量翻页历史委托。 */
   async function findRawOrder(
     key: LighterKey,
-    marketId: number,
     clientOrderIndex: number,
     signal: AbortSignal,
   ): Promise<Record<string, unknown> | null> {
-    const activeBody = await authedGet(
+    const body = await authedGet(
       key,
-      `/api/v1/accountActiveOrders?account_index=${key.accountIndex}&market_id=${marketId}`,
+      `/api/v1/accountOrders?account_index=${key.accountIndex}&client_order_indexes=${clientOrderIndex}`,
       signal,
       1024 * 1024,
     );
-    const activeOrders = list(activeBody.orders, '活动委托列表', 2_000);
-    for (const item of activeOrders) {
-      const row = record(item, '活动委托');
+    const orders = list(body.orders, '委托列表', 200);
+    for (const item of orders) {
+      const row = record(item, '委托');
       if (exactInt(row.client_order_index) === clientOrderIndex) return row;
     }
-
-    let cursor = '';
-    const seenCursors = new Set<string>();
-    for (let page = 0; page < MAX_ORDER_PAGES; page++) {
-      const qs = `account_index=${key.accountIndex}&market_id=${marketId}&limit=${PAGE_LIMIT}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`;
-      const inactiveBody = await authedGet(key, `/api/v1/accountInactiveOrders?${qs}`, signal, 2 * 1024 * 1024);
-      const inactiveOrders = list(inactiveBody.orders, '历史委托列表', 2_000);
-      for (const item of inactiveOrders) {
-        const row = record(item, '历史委托');
-        if (exactInt(row.client_order_index) === clientOrderIndex) return row;
-      }
-      const nextCursor = typeof inactiveBody.next_cursor === 'string' ? inactiveBody.next_cursor.trim() : '';
-      if (!nextCursor) return null;
-      if (seenCursors.has(nextCursor)) throw new ShapeError('历史委托分页游标循环，无法确认查无');
-      seenCursors.add(nextCursor);
-      cursor = nextCursor;
-    }
-    throw new ShapeError('历史委托达到分页上限，无法确认查无');
+    return null;
   }
 
   function requireContractSymbol(symbol: string): NonNullable<ReturnType<typeof lighterSymbolOf>> {
@@ -680,7 +671,7 @@ export function createLighterConnector(options: LighterConnectorOptions): VenueC
       }
       rememberClientOrderId(clientOrderIndex, request.clientOrderId);
 
-      const row = await findRawOrder(key, spec.marketId, clientOrderIndex, signal);
+      const row = await findRawOrder(key, clientOrderIndex, signal);
       if (!row) return null;
 
       if (exactInt(row.market_index) !== spec.marketId) throw new ShapeError('委托市场与请求不一致');
@@ -722,13 +713,18 @@ export function createLighterConnector(options: LighterConnectorOptions): VenueC
       const orderId = orderIdString(row.order_id ?? row.order_index);
       if (!orderId) throw new ShapeError('委托缺少交易所序号');
 
-      // L093：按 market_id 翻页核对 trades 中归属本委托的逐笔成交，成交量不一致时按 read-failed 拒绝采信。
-      const fills = await fillsForOrder(key, spec.marketId, orderId, request.side, signal);
-      if (cmp(fills.filledQuantity, filledQuantity) !== 0) {
-        throw new ShapeError('委托成交量与逐笔成交合计不一致，稍后重读');
-      }
-      if ((fills.averagePrice === null) !== isZero(filledQuantity)) {
-        throw new ShapeError('成交均价与成交数量不一致');
+      const orderAnchorMs = normalizeLighterMillis(row.created_at ?? row.timestamp ?? row.updated_at);
+      let averagePrice: string | null = null;
+      if (!isZero(filledQuantity)) {
+        // L093：有成交时按 market_id 倒序翻页核对 trades 中归属本委托的逐笔成交，成交量不一致时按 read-failed 拒绝采信。
+        const fills = await fillsForOrder(key, spec.marketId, orderId, request.side, orderAnchorMs, signal);
+        if (cmp(fills.filledQuantity, filledQuantity) !== 0) {
+          throw new ShapeError('委托成交量与逐笔成交合计不一致，稍后重读');
+        }
+        if (fills.averagePrice === null) {
+          throw new ShapeError('成交均价与成交数量不一致');
+        }
+        averagePrice = fills.averagePrice;
       }
 
       const updatedAt = normalizeLighterMillis(row.timestamp ?? row.updated_at ?? row.created_at) ?? now();
@@ -739,7 +735,7 @@ export function createLighterConnector(options: LighterConnectorOptions): VenueC
         side: request.side,
         quantity,
         filledQuantity,
-        averagePrice: fills.averagePrice,
+        averagePrice,
         status,
         terminal,
         updatedAt,

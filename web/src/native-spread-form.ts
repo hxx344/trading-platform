@@ -28,10 +28,17 @@ function nativeTargetVenue(exchange: string, assetClass?: string): Venue | null 
   return venue(exchange) ? exchange : null;
 }
 function isVenueExcludedTicker(targetVenue: Venue, ticker: string): boolean {
+  if (targetVenue === 'aster' && (ticker === 'MEME' || ticker === 'AI')) return true;
   if (targetVenue === 'gate' && ticker === 'EDGE') return true;
   if (targetVenue === 'lighter' && ticker === 'AI') return true;
   if (targetVenue === 'rh-lighter' && (ticker === 'OPENAI' || ticker === 'ANTHROPIC' || ticker === 'SHEIN')) return true;
   return false;
+}
+/** 除三大主 CEX 与 Variational 外，其余场所遇到与股票目录重名的标的禁止退回加密合约（与后端市场解析一致）。 */
+function isEquityCollidingCrypto(targetVenue: Venue, ticker: string): boolean {
+  return !(CEX_VENUES as readonly string[]).includes(targetVenue)
+    && targetVenue !== 'variational'
+    && knownEquityTickerOf(ticker) !== null;
 }
 function matchesVenueCurrency(
   targetVenue: Venue,
@@ -67,8 +74,11 @@ export function nativeOpportunity(row: Pick<PerpetualSpread, 'base' | 'long' | '
   if (legs.some(([leg, targetVenue]) => leg.base !== row.base
     || !matchesVenueCurrency(targetVenue, leg)
     || isVenueExcludedTicker(targetVenue, ticker)
+    || ((leg.assetClass === undefined || leg.assetClass === 'crypto') && isEquityCollidingCrypto(targetVenue, ticker))
     || leg.symbol !== nativeVenueSymbol(targetVenue, ticker)
-    || leg.delisting || leg.comparable === false || (leg.multiplier ?? 1) !== 1 || leg.contractKind === 'quanto'
+    || canonicalBase(leg.exchange, ticker) !== ticker
+    || leg.delisting || (typeof leg.delistingAt === 'number' && Number.isFinite(leg.delistingAt) && leg.delistingAt > 0)
+    || leg.comparable === false || (leg.multiplier ?? 1) !== 1 || leg.contractKind === 'quanto'
     || !(leg.assetClass === undefined || leg.assetClass === 'crypto' || (leg.assetClass === 'equity' && verifiedEquityBase(leg.exchange, leg.symbol) === ticker)))) return null;
   return nativeSpreadHref(pair);
 }
@@ -87,6 +97,7 @@ function checkNativeLeg(quote: PerpetualQuote): string | null {
   const settle = VENUE_SETTLE_ASSET[targetVenue];
   if (!matchesVenueCurrency(targetVenue, quote)) return `结算或计价币不符合该场所（须为 ${settle}）`;
   if (!isNativeBase(ticker) || isVenueExcludedTicker(targetVenue, ticker)) return '不在原生永续范围';
+  if (isCrypto && isEquityCollidingCrypto(targetVenue, ticker)) return '该场所同名标的为已核对股票代码，不支持按加密合约导入';
   if (quote.symbol !== nativeVenueSymbol(targetVenue, ticker)) return '原生合约代码不匹配';
   if (canonicalBase(quote.exchange, ticker) !== ticker) return '别名合约暂不支持';
   if (quote.rawBase !== undefined && (typeof quote.rawBase !== 'string' || quote.rawBase !== ticker)) return '原生币名不匹配';
@@ -139,6 +150,7 @@ export function varScreenerNativeHref(
     const peer = ext.venue === 'entropy' ? (isVerifiedEquity ? 'hyperliquid' : null) : ext.venue;
     if (peer === null || !(SCREENER_PEER_VENUES as readonly string[]).includes(peer)) return [];
     if (isVenueExcludedTicker(peer as ScreenerPeerVenue, item.symbol)) return [];
+    if (isCrypto && isEquityCollidingCrypto(peer as ScreenerPeerVenue, item.symbol)) return [];
     if (ext.symbol !== nativeVenueSymbol(peer as ScreenerPeerVenue, item.symbol)) return [];
     if (isVerifiedEquity && verifiedEquityBase(ext.venue, ext.symbol) !== item.symbol) return [];
     return [{ ...ext, peer: peer as ScreenerPeerVenue }];
@@ -212,6 +224,21 @@ export function prepareVarNativeSpreadImport(
   }
   if (isVenueExcludedTicker(peer as ScreenerPeerVenue, varItem.symbol)) {
     return unavailable('该外所同名合约标的与通用永续不同');
+  }
+  if (isCrypto && isEquityCollidingCrypto(peer as ScreenerPeerVenue, varItem.symbol)) {
+    return unavailable('该外所同名标的为已核对股票代码，不支持按加密合约导入');
+  }
+  if (extQuote.comparable === false) {
+    return unavailable('外所合约不可比');
+  }
+  if ((extQuote.multiplier ?? 1) !== 1) {
+    return unavailable('外所倍率合约暂不支持');
+  }
+  if (extQuote.contractKind === 'quanto') {
+    return unavailable('外所双币/Quanto 合约暂不支持');
+  }
+  if (!matchesVenueCurrency(peer as ScreenerPeerVenue, extQuote)) {
+    return unavailable(`外所结算或计价币不符合该场所（须为 ${VENUE_SETTLE_ASSET[peer as ScreenerPeerVenue]}）`);
   }
   if (extQuote.delisting === true || (typeof extQuote.delistingAt === 'number' && Number.isFinite(extQuote.delistingAt) && extQuote.delistingAt > 0)) {
     return unavailable('外所合约已公告下架');

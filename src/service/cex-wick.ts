@@ -1912,7 +1912,10 @@ export function openCexWick(
         list.push({ ...pendingGateIdentity });
       }
       if (source.managedGateCredentials) {
-        list.push({ apiKey: source.managedGateCredentials.apiKey });
+        list.push({
+          apiKey: source.managedGateCredentials.apiKey,
+          ...(source.config?.gate?.accountId ? { userId: source.config.gate.accountId } : {}),
+        });
       }
       try {
         const stored = readCredentialsWithFingerprint(dir);

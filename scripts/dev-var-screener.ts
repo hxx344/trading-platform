@@ -113,7 +113,7 @@ function pagedVenue(venue: DevPagedVenue, masked: (body: Record<string, unknown>
   const rules = { kind: 'linear-perpetual' as const, settleAsset, contractSize: '1', tickSize: '0.1', quantityStep: '0.001', minQuantity: '0.001', maxQuantity: '10000', maxMarketQuantity: '1000', minNotional: '5', catalogVersion: `sim-${venue}-1` };
   for (const [base, book] of Object.entries(pagedBooks)) {
     if (venue === 'hl-xyz' && base !== 'NVDA') continue;
-    sim.listInstrument({ ...rules, symbol: `${base}USDT` }, book);
+    sim.listInstrument({ ...rules, ...(base === 'NVDA' ? { assetClass: 'equity' as const } : {}), symbol: `${base}USDT` }, book);
   }
   let saved: { id: string; fields: Record<string, unknown>; savedAt: string; version: number } | null = null, version = 0;
   (sim as { available?: () => boolean }).available = () => saved !== null;
@@ -171,9 +171,10 @@ const gateSim = pagedVenue('gate', body => {
   if (apiKey.endsWith('dead')) return 'Gate 拒绝了该 API Key';
   return { apiKeyMasked: apiKey.length > 8 ? `${apiKey.slice(0, 4)}…${apiKey.slice(-4)}` : `${apiKey.slice(0, 1)}…`, userIdMasked: '9876…4321' };
 });
+const LIGHTER_MAX_ACCOUNT_INDEX = 2 ** 48 - 2;
 const lighterSimFor = (venue: 'lighter' | 'rh-lighter') => pagedVenue(venue, body => {
   const accountIndex = Number(body.accountIndex), apiKeyIndex = Number(body.apiKeyIndex), pk = text(body.privateKey);
-  if (!Number.isSafeInteger(accountIndex) || accountIndex < 1) return '账户编号须为正整数';
+  if (!Number.isSafeInteger(accountIndex) || accountIndex < 1 || accountIndex > LIGHTER_MAX_ACCOUNT_INDEX) return `账户编号须为 1 到 ${LIGHTER_MAX_ACCOUNT_INDEX} 之间的正整数`;
   if (!Number.isSafeInteger(apiKeyIndex) || apiKeyIndex < 4 || apiKeyIndex > 254 || (venue === 'rh-lighter' && apiKeyIndex === 157)) return 'API 密钥编号不合法';
   if (!/^[0-9a-fA-F]{80}$/.test(pk)) return 'API 私钥须为 80 位十六进制（不带 0x）';
   const s = String(accountIndex);

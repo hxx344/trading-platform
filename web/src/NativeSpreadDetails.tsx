@@ -279,7 +279,7 @@ export const NativeSpreadDetails = memo(function NativeSpreadDetails({
         </div>
         <div className="ns-kpi-card">
           <span>结算与风控说明</span>
-          <strong className={data.pair.crossSettlement ? 'ns-warn-text' : ''}>{data.pair.crossSettlement ? '跨币结算（USDC / USDT）' : `${data.long.settleAsset} 同币结算`}</strong>
+          <strong className={data.pair.crossSettlement ? 'ns-warn-text' : ''}>{data.pair.crossSettlement ? `跨币结算（${data.long.settleAsset} / ${data.short.settleAsset}）` : `${data.long.settleAsset} 同币结算`}</strong>
           <small>{data.pair.settlementNote}</small>
         </div>
       </div>

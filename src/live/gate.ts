@@ -831,16 +831,18 @@ export function createGateConnector(options: GateConnectorOptions): VenueConnect
           }
           const side: PositionSide = sizeContracts > 0n ? 'long' : 'short';
           const absContracts = String(sizeContracts > 0n ? sizeContracts : -sizeContracts);
-          const meta = catalog.get(venueSymbol);
-          if (!meta) throw new ShapeError(`缺少合约 ${venueSymbol} 的规格信息`);
-          const contractSize = gateDecimal(meta.quanto_multiplier, '合约乘数', 'positive');
-          const quantity = mul(absContracts, contractSize);
-
           const verified = verifiedEquityBase('gate', venueSymbol);
           const rawBase = venueSymbol.endsWith('_USDT') && venueSymbol.length > 5 ? venueSymbol.slice(0, -5) : venueSymbol;
           const canonicalBase = verified ?? rawBase;
           if (!wanted && (canonicalBase === 'USDT' || isDedicatedCommodityBase(canonicalBase))) continue;
           const symbol = `${canonicalBase}USDT`;
+          if (wanted && !wanted.has(symbol)) continue;
+
+          const meta = catalog.get(venueSymbol);
+          // 交割/目录外非标合约不在永续目录中，无法换算合约乘数；跳过单条以免拖垮整个持仓视图。
+          if (!meta) continue;
+          const contractSize = gateDecimal(meta.quanto_multiplier, '合约乘数', 'positive');
+          const quantity = mul(absContracts, contractSize);
 
           let tradableNative = false;
           let resolvedClass: 'crypto' | 'equity' | null = null;
@@ -852,7 +854,7 @@ export function createGateConnector(options: GateConnectorOptions): VenueConnect
               tradableNative = false;
             }
           }
-          if (wanted && (!tradableNative || !wanted.has(symbol))) continue;
+          if (wanted && !tradableNative) continue;
 
           const isEquity = resolvedClass === 'equity'
             || (typeof meta.contract_type === 'string' && meta.contract_type.trim().toLowerCase() === 'stocks')

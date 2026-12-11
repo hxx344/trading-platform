@@ -982,12 +982,14 @@ export default function NativeSpreadPage({ pair, hasVarScreener = true, onExpire
 
     {NATIVE_ACCOUNT_VENUES.map(venue => {
       const spec = VENUE_ACCOUNT_SPECS[venue], res = venueAccountRes[venue], info = res.data ?? null, open = showVenueAccount[venue];
+      const expiryNote = venue === 'hl-xyz' && info ? hlExpiryNote(info, Date.now()) : null;
+      const summaryWarn = info?.error || info?.signerProblem || expiryNote || info?.warnings[0] || null;
       return <section key={venue} className="trading-panel ns-var-panel" aria-label={`${spec.name} 下单账户`}>
         <div className="ns-var-bar">
           <div className="ns-var-summary">
             <strong>{spec.name} 下单账户（{VENUE_SETTLE[venue]}）</strong>
             <span className="muted">{venueAccountSummary(venue, info, !!res.error)}</span>
-            {info?.error || info?.signerProblem || info?.warnings[0] ? <span className="ns-var-warning" role="status">{info.error || info.signerProblem || info.warnings[0]}</span> : null}
+            {summaryWarn ? <span className="ns-var-warning" role="status">{summaryWarn}</span> : null}
           </div>
           <button type="button" className="button secondary" aria-expanded={open} onClick={() => toggleVenueAccount(venue, !open)}>
             {open ? `收起 ${spec.name} 账户` : info?.configured ? `管理 ${spec.name} 账户` : `配置 ${spec.name} 账户`}

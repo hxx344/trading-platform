@@ -736,6 +736,8 @@ test('Gate 账户快照、全量持仓与余额：核对单向模式，还原压
     { contract: 'CL_USDT', size: 10, mode: 'single', entry_price: '70', mark_price: '71', unrealised_pnl: '1', leverage: '0' },
     { contract: 'BZ_USDT', size: 10, mode: 'single', entry_price: '75', mark_price: '76', unrealised_pnl: '1', leverage: '0' },
     { contract: 'XAU_USDT', size: 10, mode: 'single', entry_price: '2600', mark_price: '2610', unrealised_pnl: '1', leverage: '0' },
+    // 目录外/交割合约仓位：不得拖垮全量与过滤持仓读取
+    { contract: 'BTC_USDT_20261225', size: 5, mode: 'single', entry_price: '66000', mark_price: '66100', unrealised_pnl: '0.5', leverage: '0' },
     { contract: 'ETH_USDT', size: 0, mode: 'single', entry_price: '0', mark_price: '3000', unrealised_pnl: '0', leverage: '0' },
   ];
 

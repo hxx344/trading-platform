@@ -66,6 +66,26 @@ test('原生机会保留两所真实合约与方向，排除别名、倍数和�
     long: { exchange: 'rh-lighter', symbol: 'OPENAI', base: 'OPENAI', quoteCurrency: 'USDG' },
     short: { exchange: 'binance', symbol: 'OPENAIUSDT', base: 'OPENAI', quoteCurrency: 'USDT' },
   }), null, 'Lighter RH Pre-IPO 须排除');
+  assert.equal(nativeOpportunity({
+    base: 'MEME',
+    long: { exchange: 'aster', symbol: 'MEMEUSDT', base: 'MEME', quoteCurrency: 'USDT' },
+    short: { exchange: 'binance', symbol: 'MEMEUSDT', base: 'MEME', quoteCurrency: 'USDT' },
+  }), null, 'Aster MEME 须排除');
+  assert.equal(nativeOpportunity({
+    base: 'CVX',
+    long: { exchange: 'hyperliquid', symbol: 'CVX', base: 'CVX', quoteCurrency: 'USDT', settlementCurrency: 'USDC', assetClass: 'crypto' },
+    short: { exchange: 'binance', symbol: 'CVXUSDT', base: 'CVX', quoteCurrency: 'USDT', assetClass: 'crypto' },
+  }), null, '非主 CEX 重名股票代码的加密合约须拦截');
+  assert.equal(nativeOpportunity({
+    base: 'STX',
+    long: { exchange: 'gate', symbol: 'STX_USDT', base: 'STX', quoteCurrency: 'USDT', assetClass: 'crypto' },
+    short: { exchange: 'binance', symbol: 'STXUSDT', base: 'STX', quoteCurrency: 'USDT', assetClass: 'crypto' },
+  }), null, 'Gate 重名股票代码的加密合约须拦截');
+  assert.equal(nativeOpportunity({
+    base: 'BTC',
+    long: { exchange: 'binance', symbol: 'BTCUSDT', base: 'BTC', quoteCurrency: 'USDT', delistingAt: NOW + 60_000 },
+    short: { exchange: 'bybit', symbol: 'BTCUSDT', base: 'BTC', quoteCurrency: 'USDT' },
+  }), null, '带 delistingAt 公告下架合约须拦截');
   assert.equal(nativeOpportunity({ base: 'EQUITY:INTC', long: { exchange: 'binance', symbol: 'INTCUSDT', base: 'EQUITY:INTC', rawBase: 'INTC', quoteCurrency: 'USDT', assetClass: 'equity' }, short: { exchange: 'okx', symbol: 'INTC-USDT-SWAP', base: 'EQUITY:INTC', rawBase: 'INTC', quoteCurrency: 'USDT', assetClass: 'equity' } }), '#/native-spread/INTCUSDT/binance/okx');
   assert.equal(nativeOpportunity({ base: 'EQUITY:AMD', long: { exchange: 'binance', symbol: 'AMDUSDT', base: 'EQUITY:AMD', quoteCurrency: 'USDT', assetClass: 'equity' }, short: { exchange: 'bybit', symbol: 'AMDSTOCKUSDT', base: 'EQUITY:AMD', quoteCurrency: 'USDT', assetClass: 'equity' } }), null);
   assert.equal(nativeOpportunity({ base: 'INTC', long: { exchange: 'binance', symbol: 'INTCUSDT', base: 'INTC', quoteCurrency: 'USDT', assetClass: 'equity' }, short: { exchange: 'bybit', symbol: 'INTCUSDT', base: 'INTC', quoteCurrency: 'USDT', assetClass: 'crypto' } }), null);
@@ -130,6 +150,9 @@ test('prepareNativeSpreadImport 拒绝未配置账户、非原生所、专用合
     { exchange: 'rh-lighter', symbol: 'ARB', quoteCurrency: 'USDC' },
     { exchange: 'gate', symbol: 'EDGE_USDT', base: 'EDGE' },
     { exchange: 'lighter', symbol: 'AI', base: 'AI', quoteCurrency: 'USDC' },
+    { exchange: 'aster', symbol: 'MEMEUSDT', base: 'MEME' },
+    { exchange: 'hyperliquid', symbol: 'CVX', base: 'CVX', quoteCurrency: 'USDT', settlementCurrency: 'USDC' },
+    { exchange: 'gate', symbol: 'STX_USDT', base: 'STX' },
     { multiplier: 1000 },
     { multiplier: undefined },
     { assetClass: 'equity' },
@@ -228,6 +251,20 @@ test('Var 筛选跳转链接：支持 1:1 加密与已核对 1:1 股票/ETF 永�
     ...baseItem,
     externalFunding: [{ venue: 'rh-lighter', symbol: 'KAITO', annualized: -0.1, rate: -0.00001, intervalHours: 1, nextAt: null }],
   }, 'rh-lighter'), '#/native-spread/KAITOUSDT/rh-lighter/variational');
+  // 加密合约遇股票目录重名代码（如 CVX / STX）：跳过非主 CEX 对手所，安全回落到主 CEX。
+  assert.equal(varScreenerNativeHref({
+    ...baseItem,
+    symbol: 'CVX',
+    externalFunding: [
+      { venue: 'hyperliquid', symbol: 'CVX', annualized: 0.9, rate: 0.0001, intervalHours: 1, nextAt: null },
+      { venue: 'binance', symbol: 'CVXUSDT', annualized: 0.1, rate: 0.00005, intervalHours: 8, nextAt: null },
+    ],
+  }), '#/native-spread/CVXUSDT/binance/variational');
+  assert.equal(varScreenerNativeHref({
+    ...baseItem,
+    symbol: 'CVX',
+    externalFunding: [{ venue: 'hyperliquid', symbol: 'CVX', annualized: 0.9, rate: 0.0001, intervalHours: 1, nextAt: null }],
+  }, 'hyperliquid'), null);
   assert.equal(varScreenerNativeHref({
     ...baseItem,
     symbol: 'INTC',
@@ -396,6 +433,11 @@ test('prepareVarNativeSpreadImport 支持含 Variational 的资金费行并严�
   assert.match(prepareVarNativeSpreadImport(makeVarMeta(), { connected: false, now: NOW }).reason, /未配置/);
   assert.equal(prepareVarNativeSpreadImport(makeVarMeta({ extVenue: 'gate', extSymbol: 'KAITO_USDT', extQuote: quote('gate', 'KAITO_USDT', { base: 'KAITO' }) }), { connected: true, now: NOW }).href, '#/native-spread/KAITOUSDT/variational/gate');
   assert.match(prepareVarNativeSpreadImport(makeVarMeta({ extVenue: 'kraken', extSymbol: 'KAITOUSD', extQuote: quote('kraken', 'KAITOUSD', { base: 'KAITO' }) }), { connected: true, now: NOW }).reason, /原生跨所/);
+  assert.match(prepareVarNativeSpreadImport(makeVarMeta({ varItem: { symbol: 'STX', category: 'crypto' }, extVenue: 'gate', extSymbol: 'STX_USDT', extQuote: quote('gate', 'STX_USDT', { base: 'STX' }) }), { connected: true, now: NOW }).reason, /股票代码/);
+  assert.match(prepareVarNativeSpreadImport(makeVarMeta({ extQuote: quote('binance', 'KAITOUSDT', { base: 'KAITO', comparable: false }) }), { connected: true, now: NOW }).reason, /不可比/);
+  assert.match(prepareVarNativeSpreadImport(makeVarMeta({ extQuote: quote('binance', 'KAITOUSDT', { base: 'KAITO', quoteCurrency: 'USDC' }) }), { connected: true, now: NOW }).reason, /结算或计价币/);
+  assert.match(prepareVarNativeSpreadImport(makeVarMeta({ extQuote: quote('binance', 'KAITOUSDT', { base: 'KAITO', multiplier: 1000 }) }), { connected: true, now: NOW }).reason, /倍率/);
+  assert.match(prepareVarNativeSpreadImport(makeVarMeta({ extQuote: quote('binance', 'KAITOUSDT', { base: 'KAITO', contractKind: 'quanto' }) }), { connected: true, now: NOW }).reason, /Quanto/);
   assert.match(prepareVarNativeSpreadImport(makeVarMeta({ varItem: { marketStatus: 'closed' } }), { connected: true, now: NOW }).reason, /休市/);
   assert.match(prepareVarNativeSpreadImport(makeVarMeta({ varItem: { quoteStale: true } }), { connected: true, now: NOW }).reason, /过期/);
   assert.match(prepareVarNativeSpreadImport(makeVarMeta({ restAt: NOW - 300_000 }), { connected: true, now: NOW }).reason, /过期/);

@@ -666,6 +666,55 @@ test('R2 审查 P1/P2 回归：真实 JSON-RPC 十六进制 Transfer 日志解�
       feed.close();
     }
   });
+
+  // 3. P2 #1：pollOnce 在途期间删除观察币，writeEpoch 变化后立即中止过时写入、状态机推进与告警
+  await withTempDir('tp-tr-r2-race-', async dir => {
+    const t0 = Date.UTC(2026, 11, 11, 12, 0, 0);
+    const store = createTokenRegimeStore({ dir });
+    store.saveWatchedToken({ id: 'gone', symbol: 'GONE', chains: [] }, t0 - 86_400_000);
+    const sent: string[] = [];
+    let feedRef: ReturnType<typeof createTokenRegimeFeed> | null = null;
+    const feed = createTokenRegimeFeed({
+      dir,
+      store,
+      now: () => t0,
+      alertRobotName: '测试监控机器人',
+      alertNotify: text => { sent.push(text); return true; },
+      clients: {
+        fetchBulkPerpMarkets: async () => ({ rows: [], venueStatus: {} }),
+        fetchBinanceOpenInterestBatch: async () => new Map(),
+        fetchTokenPerpHistory: async tokenId => {
+          // 模拟在途拉取历史时用户在页面删除了该观察币
+          feedRef?.deleteWatchedToken(tokenId);
+          return [{
+            exchange: 'binance',
+            ok: true,
+            bars: [{ tokenId, exchange: 'binance', interval: '1h', bucketTs: t0 - 3_600_000, closePrice: 1, oiCoin: 100, oiUsd: 100, fundingRate8h: 0, volumeUsd: 100 }],
+            latestOiCoin: 100,
+            latestFunding8h: 0,
+            error: null,
+          }];
+        },
+        scanErc20Transfers: async () => ({ ok: true, events: [], lastBlock: 1, lastBlockHash: null, reorgDetected: false, truncated: false, endpointLabel: 'mock', error: null }),
+        fetchHolders: async () => ({ ok: true, sourceMode: 'rpc_multicall3', totalSupply: null, holders: [], error: null, blockscoutCooldownUntil: null }),
+        fetchDexScreenerBatch: async () => ({ byAddress: new Map(), error: null }),
+        fetchLlamaValuation: async () => ({ ok: true, tvlUsd: null, fdvUsd: null, mcapUsd: null, source: 'mock', error: null }),
+        searchCandidates: async q => ({ query: q, contracts: [], protocols: [], errors: [] }),
+        getCooldownSnapshot: () => ({}),
+        close: async () => {},
+      },
+    });
+    feedRef = feed;
+    try {
+      const st = await feed.pollOnce();
+      assert.equal(st.watchlist.length, 0, '删币后观察池应为空');
+      assert.equal(store.queryPerpBars('gone', '1h', 0, t0 + 3_600_000).length, 0, '在途轮询不得向已删币种回写衍生品桶');
+      assert.equal(store.listRegimeHistory('gone', 10).length, 0, '在途轮询不得向已删币种写孤儿阶段迁移记录');
+      assert.equal(sent.length, 0, '在途轮询不得为已删币种发告警');
+    } finally {
+      feed.close();
+    }
+  });
 });
 
 // 避免未使用 import 告警

@@ -2,7 +2,7 @@
 // 使用 Layer 0 的 WASM 签名器（src/core/lighter-signer.ts）签发 IOC 滑点保护市价单（orderType: 1, timeInForce: 0, orderExpiry: 0）；
 // place() 与 query() 统一使用确定性 remoteId `coi:<clientOrderIndex>`，避免 sendTx 只返回 tx_hash 导致的 report_identity 冲突。
 // 发送前失败记 not-sent；交易所明确拒单记 rejected；超时、5xx、429 或不可解析应答记 uncertain 并重置 nonce，不重发（L039）。
-// 查单对 accountActiveOrders 与 accountInactiveOrders 翻页核验身份，并与 trades 逐笔成交交叉校验成交量与均价（L093、L212）。
+// 查单经 `/api/v1/accountOrders` 按 `client_order_indexes` 精确查单并核验身份，有成交时对 `/api/v1/trades` 按倒序时间窗交叉校验成交量与均价（L093、L212）。
 import { createHash } from 'node:crypto';
 import {
   VenueError,

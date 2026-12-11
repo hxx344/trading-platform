@@ -133,7 +133,7 @@ test('查询参数校验', async () => {
   const fake = venues(0);
   const read = createNativeSpreadFunding({ fetchImpl: fake.publicFetch, variationalFetch: fake.variationalFetch });
   const many = Array.from({ length: NATIVE_FUNDING_MAX_PAIRS + 1 }, () => 'BTCUSDT:binance:bybit').join(',');
-  for (const input of [{}, { pairs: '' }, { pairs: 'BTCUSDT:binance' }, { pairs: 'BTCUSDT:binance:binance' }, { pairs: 'BTCUSDT:binance:gate' },
+  for (const input of [{}, { pairs: '' }, { pairs: 'BTCUSDT:binance' }, { pairs: 'BTCUSDT:binance:binance' }, { pairs: 'BTCUSDT:binance:kraken' },
     { pairs: 'BTC USDT!:binance:bybit' }, { pairs: 'BTCUSDT:binance:bybit,BTCUSDT:binance:bybit' }, { pairs: many }, { pairs: 'BTCUSDT:binance:bybit', extra: '1' }]) {
     await assert.rejects(read(input), ContractError, JSON.stringify(input).slice(0, 80));
   }

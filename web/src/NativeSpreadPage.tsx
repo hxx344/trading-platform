@@ -24,7 +24,14 @@ import { NATIVE_VAR_SESSION_ENDPOINTS, parseSessionView, SESSION_STATUS_LABELS, 
 import { NATIVE_HL_ACCOUNT_ENDPOINT, hlAccountSummary, hlExpiryNote, parseHlAccountView, type HlAccountView } from './native-hyperliquid.ts';
 import { NATIVE_ACCOUNT_VENUES, VENUE_ACCOUNT_SPECS, parseVenueAccountView, venueAccountSummary, type NativeAccountVenue, type VenueAccountView } from './native-venue-account.ts';
 const VenueAccountForm = lazy(() => import('./NativeVenueAccount.tsx').then(m => ({ default: m.VenueAccountForm })));
-const PARSE_VENUE_ACCOUNT = { aster: parseVenueAccountView('aster'), bitget: parseVenueAccountView('bitget') };
+const PARSE_VENUE_ACCOUNT: Record<NativeAccountVenue, (raw: unknown) => VenueAccountView> = {
+  aster: parseVenueAccountView('aster'),
+  bitget: parseVenueAccountView('bitget'),
+  gate: parseVenueAccountView('gate'),
+  lighter: parseVenueAccountView('lighter'),
+  'rh-lighter': parseVenueAccountView('rh-lighter'),
+  'hl-xyz': parseVenueAccountView('hl-xyz'),
+};
 const HyperliquidAccountForm = lazy(() => import('./NativeHyperliquidAccount.tsx').then(m => ({ default: m.HyperliquidAccountForm })));
 const VariationalSessionForm = lazy(() => import('./MonitorVariationalSession.tsx').then(m => ({ default: m.VariationalSessionForm })));
 import { NativeSpreadDetails } from './NativeSpreadDetails.tsx';
@@ -71,7 +78,7 @@ function orderText(ticket: NativeTicket) {
   const cross = VENUE_SETTLE[ticket.longVenue] !== VENUE_SETTLE[ticket.shortVenue];
   const hold = rule?.openStrategy === 'sustained-30s' ? ' 且持续 30 秒' : '';
   return `${VENUE_NAMES[ticket.longVenue]}（${VENUE_SETTLE[ticket.longVenue]}）多 / ${VENUE_NAMES[ticket.shortVenue]}（${VENUE_SETTLE[ticket.shortVenue]}）空，每腿 ${ticket.quantity} ${base}。\n`
-    + (cross ? '提示：两腿分别为 USDC 与 USDT 结算。\n' : '')
+    + (cross ? `提示：两腿分别为 ${VENUE_SETTLE[ticket.longVenue]} 与 ${VENUE_SETTLE[ticket.shortVenue]} 结算。\n` : '')
     + (rule ? `价差 ≥ ${rule.openPercent}%${hold}时开仓，≤ ${rule.closePercent}% 时平仓，最多 ${rule.rounds} 轮。发出首腿前按两所报价核对每腿开仓上限 ${rule.maxLegUsdt} U。首腿成交后的市价对冲可能超过此额度。` : ticket.action === 'open' ? '两腿开仓。' : '两腿只减仓。');
 }
 
@@ -121,7 +128,7 @@ function AssetsPanel({ portfolio, stale, now }: { portfolio: NativePortfolioView
     <header className="trading-panel-heading">
       <div>
         <h2 id="native-assets-title">执行账户资产</h2>
-        <p>CEX 共用执行账户，Variational 使用 USDC 会话，Hyperliquid、Aster 使用专用 API 钱包，Bitget 使用专用 API Key · 每 {Math.round(portfolio.readEveryMs / 1000)} 秒同步 · 按原计价币种分别展示，不跨币种合并</p>
+        <p>CEX 共用执行账户，Variational 使用 USDC 会话，Hyperliquid（含 XYZ）、Aster 使用专用 API 钱包，Bitget / Gate 使用专用 API Key，Lighter（USDC）/ Lighter RH（USDG）使用专用 API 密钥 · 每 {Math.round(portfolio.readEveryMs / 1000)} 秒同步 · 按原计价币种分别展示，不跨币种合并</p>
       </div>
       {portfolio.readAt ? <span className="execution-badge">最近同步 {time(portfolio.readAt)} 北京时间</span> : null}
     </header>
@@ -192,8 +199,8 @@ function AssetsPanel({ portfolio, stale, now }: { portfolio: NativePortfolioView
           })}</tbody>
         </table>
       </div>
-    </> : <p className="trading-footnote">尚未绑定原生执行账户。<a href="#/settings">设置 → 从工作台导入 → 原油执行账户</a>，或在上方配置 Variational 会话、Hyperliquid、Aster、Bitget 账户</p>}
-    <p className="trading-footnote">资产包含同账户下所有合约的共享保证金（如原油、海力士、金油及人工持仓）。OKX、Bybit 与 Binance 联合/组合保证金总权益按 USD 估值，Binance 普通单币按 USDT，Variational 按 USDC（Omni 净权益），Hyperliquid 按 USDC（主盘与股票盘账户价值之和，可用为主盘可提金额），Aster 与 Bitget 按 USDT 合约账户权益，互不混加。</p>
+    </> : <p className="trading-footnote">尚未绑定原生执行账户。<a href="#/settings">设置 → 从工作台导入 → 原油执行账户</a>，或在上方配置 Variational 会话、Hyperliquid（含 XYZ）、Aster、Bitget、Gate、Lighter 或 Lighter RH 账户</p>}
+    <p className="trading-footnote">资产包含同账户下所有合约的共享保证金（如原油、海力士、金油及人工持仓）。OKX、Bybit 与 Binance 联合/组合保证金总权益按 USD 估值，Binance 普通单币与 Aster、Bitget、Gate 按 USDT，Variational、Hyperliquid（主盘与股票盘合计）、Hyperliquid XYZ 与 Lighter 按 USDC，Lighter RH 按 USDG，互不混加。</p>
   </section>;
 }
 
@@ -666,7 +673,8 @@ function Ticket({
   const planTicket = plan?.intent.native, planBase = planTicket ? baseOfSymbol(planTicket.symbol) : '';
   const planUnavailable = !!state.error || !!planTicket && (!state.venues.includes(planTicket.longVenue) || !state.venues.includes(planTicket.shortVenue));
   const includesVar = form.longVenue === 'variational' || form.shortVenue === 'variational';
-  const includesHl = form.longVenue === 'hyperliquid' || form.shortVenue === 'hyperliquid';
+  const includesHl = form.longVenue === 'hyperliquid' || form.shortVenue === 'hyperliquid' || form.longVenue === 'hl-xyz' || form.shortVenue === 'hl-xyz';
+  const includesLighter = form.longVenue === 'lighter' || form.shortVenue === 'lighter' || form.longVenue === 'rh-lighter' || form.shortVenue === 'rh-lighter';
   const crossSettle = VENUE_SETTLE[form.longVenue] !== VENUE_SETTLE[form.shortVenue];
   return <section ref={panelRef} className="trading-panel execution-panel ns-ticket" aria-labelledby="native-ticket-title">
     <header className="trading-panel-heading"><h2 id="native-ticket-title">双腿委托</h2><span className="execution-badge">{state.transport === 'live' ? '实盘' : '模拟'}</span></header>
@@ -719,9 +727,10 @@ function Ticket({
         </div>
         {form.mode === 'auto' && <div className="execution-row"><Choice label="开仓触发" value={form.openStrategy ?? 'immediate'} options={openStrategies} onChange={value => set('openStrategy', value)} /></div>}
         {form.mode === 'auto' && <p className="muted">开仓比较空腿买一与多腿卖一，平仓比较空腿卖一与多腿买一。两项毛价差均以多腿价格为分母，未扣手续费和资金费。规则在服务端运行。</p>}
-        {crossSettle && <p className="ns-settlement-note" role="status">跨币结算提醒：{VENUE_NAMES[form.longVenue]} 结算币种为 {VENUE_SETTLE[form.longVenue]}，{VENUE_NAMES[form.shortVenue]} 为 {VENUE_SETTLE[form.shortVenue]}，请注意 USDC/USDT 汇率基差及双边保证金独立管理。</p>}
+        {crossSettle && <p className="ns-settlement-note" role="status">跨币结算提醒：{VENUE_NAMES[form.longVenue]} 结算币种为 {VENUE_SETTLE[form.longVenue]}，{VENUE_NAMES[form.shortVenue]} 为 {VENUE_SETTLE[form.shortVenue]}，请注意 {VENUE_SETTLE[form.longVenue]}/{VENUE_SETTLE[form.shortVenue]} 汇率基差及双边保证金独立管理。</p>}
         {includesVar && <p className="muted">Variational 腿采用 OLP 询价成交（无 clientOrderId）：首腿支持保护价 IOC，对冲腿按市价成交。</p>}
-        {includesHl && <p className="muted">Hyperliquid 腿只发 IOC 限价单（交易所没有市价单）：首腿按保护价，对冲腿按对手价外加 5% 保护；未成交部分立即撤销，由任务按实际成交量继续处理。</p>}
+        {includesHl && <p className="muted">Hyperliquid（含 XYZ）腿只发 IOC 限价单（交易所没有市价单）：首腿按保护价，对冲腿按对手价外加 5% 保护；未成交部分立即撤销，由任务按实际成交量继续处理。</p>}
+        {includesLighter && <p className="muted">Lighter / Lighter RH 腿仅发 IOC 滑点保护市价单（不可撤单）；若本机同时启用 DEX 价差服务，请务必使用独立子账户。</p>}
         {unavailable && <p className="notice" role="status">{unavailable} {missingVar ? <button type="button" className="callout-action" onClick={onOpenVarSession}>展开配置 Var 会话</button> : null} {missingHl ? <button type="button" className="callout-action" onClick={onOpenHlAccount}>展开配置 Hyperliquid 账户</button> : null} {missingPaged.map(venue => <button key={venue} type="button" className="callout-action" onClick={() => onOpenVenueAccount(venue)}>展开配置 {VENUE_NAMES[venue]} 账户</button>)} {missingCex ? <a href="#/settings">设置 → 从工作台导入 → 原油执行账户</a> : null}</p>}
         <button type="submit" className="button primary" disabled={!!unavailable || stale || !validSymbol || form.longVenue === form.shortVenue}>{busy && !plan ? '正在读取两所盘口…' : form.mode === 'auto' ? '预览自动规则' : '预览双腿委托'}</button>
         {!validSymbol && <span role="status"> 请输入有效的 1:1 加密或股票/ETF 线性永续合约（如 BTCUSDT、INTCUSDT）。</span>}
@@ -777,7 +786,9 @@ export default function NativeSpreadPage({ pair, hasVarScreener = true, onExpire
   const sessionExpired = useCallback(() => { track(null); setError(''); setRefreshError(''); onExpired(); }, [onExpired]);
   const closeVarSession = useCallback(() => setShowVarSession(false), []);
   const closeHlAccount = useCallback(() => setShowHlAccount(false), []);
-  const [showVenueAccount, setShowVenueAccount] = useState<Record<NativeAccountVenue, boolean>>({ aster: false, bitget: false });
+  const [showVenueAccount, setShowVenueAccount] = useState<Record<NativeAccountVenue, boolean>>({
+    aster: false, bitget: false, gate: false, lighter: false, 'rh-lighter': false, 'hl-xyz': false,
+  });
   const toggleVenueAccount = useCallback((venue: NativeAccountVenue, open: boolean) => setShowVenueAccount(prev => ({ ...prev, [venue]: open })), []);
   const desk = useLiveResource<Desk>('/api/native-spread/state', { intervalMs: 3000, onExpired: sessionExpired });
   const symbolsRes = useLiveResource<SymbolCatalog>('/api/native-spread/symbols', { intervalMs: 60_000, onExpired: sessionExpired });
@@ -792,6 +803,10 @@ export default function NativeSpreadPage({ pair, hasVarScreener = true, onExpire
   const venueAccountRes: Record<NativeAccountVenue, ReturnType<typeof useLiveResource<VenueAccountView>>> = {
     aster: useLiveResource<VenueAccountView>(VENUE_ACCOUNT_SPECS.aster.endpoint, { intervalMs: 10_000, parse: PARSE_VENUE_ACCOUNT.aster, onExpired: sessionExpired }),
     bitget: useLiveResource<VenueAccountView>(VENUE_ACCOUNT_SPECS.bitget.endpoint, { intervalMs: 10_000, parse: PARSE_VENUE_ACCOUNT.bitget, onExpired: sessionExpired }),
+    gate: useLiveResource<VenueAccountView>(VENUE_ACCOUNT_SPECS.gate.endpoint, { intervalMs: 10_000, parse: PARSE_VENUE_ACCOUNT.gate, onExpired: sessionExpired }),
+    lighter: useLiveResource<VenueAccountView>(VENUE_ACCOUNT_SPECS.lighter.endpoint, { intervalMs: 10_000, parse: PARSE_VENUE_ACCOUNT.lighter, onExpired: sessionExpired }),
+    'rh-lighter': useLiveResource<VenueAccountView>(VENUE_ACCOUNT_SPECS['rh-lighter'].endpoint, { intervalMs: 10_000, parse: PARSE_VENUE_ACCOUNT['rh-lighter'], onExpired: sessionExpired }),
+    'hl-xyz': useLiveResource<VenueAccountView>(VENUE_ACCOUNT_SPECS['hl-xyz'].endpoint, { intervalMs: 10_000, parse: PARSE_VENUE_ACCOUNT['hl-xyz'], onExpired: sessionExpired }),
   };
 
   const [form, setForm] = useState<NativeForm>(() => ({
@@ -832,6 +847,8 @@ export default function NativeSpreadPage({ pair, hasVarScreener = true, onExpire
   const refresh = desk.refresh;
   const refreshVarSession = varSessionRes.refresh, refreshHlAccount = hlAccountRes.refresh;
   const refreshAsterAccount = venueAccountRes.aster.refresh, refreshBitgetAccount = venueAccountRes.bitget.refresh;
+  const refreshGateAccount = venueAccountRes.gate.refresh, refreshLighterAccount = venueAccountRes.lighter.refresh;
+  const refreshRhLighterAccount = venueAccountRes['rh-lighter'].refresh, refreshHlXyzAccount = venueAccountRes['hl-xyz'].refresh;
   const accepted = useCallback((id: string | null) => {
     if (id === null) setForm(prev => prev.openStrategy === 'sustained-30s' ? { ...prev, openStrategy: 'immediate' } : prev);
     track(id);
@@ -843,11 +860,15 @@ export default function NativeSpreadPage({ pair, hasVarScreener = true, onExpire
     void refreshHlAccount();
     void refreshAsterAccount();
     void refreshBitgetAccount();
+    void refreshGateAccount();
+    void refreshLighterAccount();
+    void refreshRhLighterAccount();
+    void refreshHlXyzAccount();
     setDetailRefresh(n => n + 1);
     void api('/api/native-spread/refresh', { body: {}, timeoutMs: 25_000 })
       .then(() => { if (dialog.isAlive()) void refresh(); })
       .catch(() => {});
-  }, [dialog, refresh, refreshVarSession, refreshHlAccount, refreshAsterAccount, refreshBitgetAccount]);
+  }, [dialog, refresh, refreshVarSession, refreshHlAccount, refreshAsterAccount, refreshBitgetAccount, refreshGateAccount, refreshLighterAccount, refreshRhLighterAccount, refreshHlXyzAccount]);
 
   if (!desk.data) return <StatePanel kind={desk.error ? 'error' : 'loading'} title={desk.error?.message ?? '正在读取原生执行账户…'} />;
   const state = desk.data, stale = !!desk.error || desk.status === 'offline' || desk.status === 'paused';
@@ -899,7 +920,7 @@ export default function NativeSpreadPage({ pair, hasVarScreener = true, onExpire
   }
   return <div className="trading-page oil-page">
     <header className="trading-panel-heading">
-      <div><h1>原生跨所套利</h1><p>使用各交易所执行账户交易 1:1 加密及已核对股票/ETF 线性永续，支持 CEX、Variational、Hyperliquid、Aster 与 Bitget 跨所价差详情。</p></div>
+      <div><h1>原生跨所套利</h1><p>使用各交易所执行账户交易 1:1 加密及已核对股票/ETF 线性永续，支持 CEX、Variational、Hyperliquid（含 XYZ）、Aster、Bitget、Gate、Lighter 与 Lighter RH 跨所价差详情。</p></div>
       <div className="ns-head-actions">
         <button type="button" className="button secondary" disabled={refreshing || desk.status === 'offline'} onClick={() => void refreshPortfolio()}>
           <RefreshCw size={15} className={refreshing ? 'spin' : undefined} aria-hidden="true" />
@@ -964,9 +985,9 @@ export default function NativeSpreadPage({ pair, hasVarScreener = true, onExpire
       return <section key={venue} className="trading-panel ns-var-panel" aria-label={`${spec.name} 下单账户`}>
         <div className="ns-var-bar">
           <div className="ns-var-summary">
-            <strong>{spec.name} 下单账户（USDT）</strong>
+            <strong>{spec.name} 下单账户（{VENUE_SETTLE[venue]}）</strong>
             <span className="muted">{venueAccountSummary(venue, info, !!res.error)}</span>
-            {info?.error || info?.warnings[0] ? <span className="ns-var-warning" role="status">{info.error || info.warnings[0]}</span> : null}
+            {info?.error || info?.signerProblem || info?.warnings[0] ? <span className="ns-var-warning" role="status">{info.error || info.signerProblem || info.warnings[0]}</span> : null}
           </div>
           <button type="button" className="button secondary" aria-expanded={open} onClick={() => toggleVenueAccount(venue, !open)}>
             {open ? `收起 ${spec.name} 账户` : info?.configured ? `管理 ${spec.name} 账户` : `配置 ${spec.name} 账户`}

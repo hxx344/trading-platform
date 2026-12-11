@@ -14,7 +14,7 @@ export interface NativeAccountField {
   name: string;
   label: string;
   secret: boolean;
-  inputMode?: 'text';
+  inputMode?: 'text' | 'numeric';
   maxLength: number;
   placeholder: string;
   required?: boolean;
@@ -170,8 +170,11 @@ export function VenueAccountForm({ venue, id, onClose, onSaved, onExpired }: Pro
     onClose={onClose} onSaved={onSaved} onExpired={onExpired}
     renderStatus={view => <>
       <p>{view.available ? VENUE_ACCOUNT_STATUS_LABELS[view.status] : '当前环境无法配置账户'}</p>
+      {spec.notice ? <p className="variational-session-warning" role="status">{spec.notice}</p> : null}
       {view.masked.map(item => <p key={item.label}>{item.label}：<span className="mono">{item.value}</span></p>)}
+      {view.configured && view.validUntil ? <p>授权到期：{utc(view.validUntil)}</p> : null}
       {view.configured && view.savedAt ? <p>最近保存：{utc(view.savedAt)}</p> : null}
+      {view.signerProblem ? <p className="variational-session-warning" role="alert">签名器异常：{view.signerProblem}</p> : null}
       {view.warnings.map(item => <p key={item} className="variational-session-warning">{item}</p>)}
       {view.error ? <p className="variational-session-warning">{view.error}</p> : null}
     </>}

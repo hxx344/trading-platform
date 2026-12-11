@@ -101,13 +101,21 @@ const hlMarket = {
     };
   },
 };
-// Aster / Bitget 替身：模拟场所各加一个只在内存里的账户卡片（不落盘、不留密钥），用来走页面流程。
-const pagedBooks: Record<string, { bid: string; ask: string }> = { BTC: { bid: '59853', ask: '59856' }, ETH: { bid: '2679.7', ask: '2680.3' } };
-function pagedVenue(venue: 'aster' | 'bitget', masked: (body: Record<string, unknown>) => Record<string, string> | string) {
+// 页面录入场所替身（Aster / Bitget / Gate / Lighter / Lighter RH / Hyperliquid XYZ）：模拟场所各加一个只在内存里的账户卡片（不落盘、不留密钥），用来走页面流程。
+const pagedBooks: Record<string, { bid: string; ask: string }> = { BTC: { bid: '59853', ask: '59856' }, ETH: { bid: '2679.7', ask: '2680.3' }, NVDA: { bid: '140.1', ask: '140.2' } };
+type DevPagedVenue = 'aster' | 'bitget' | 'gate' | 'lighter' | 'rh-lighter' | 'hl-xyz';
+const pagedSettle: Record<DevPagedVenue, 'USDT' | 'USDC' | 'USDG'> = {
+  aster: 'USDT', bitget: 'USDT', gate: 'USDT', lighter: 'USDC', 'rh-lighter': 'USDG', 'hl-xyz': 'USDC',
+};
+function pagedVenue(venue: DevPagedVenue, masked: (body: Record<string, unknown>) => Record<string, unknown> | string) {
   const sim = new SimulatedVenue(venue, () => Date.now());
-  const rules = { kind: 'linear-perpetual' as const, settleAsset: 'USDT' as const, contractSize: '1', tickSize: '0.1', quantityStep: '0.001', minQuantity: '0.001', maxQuantity: '10000', maxMarketQuantity: '1000', minNotional: '5', catalogVersion: `sim-${venue}-1` };
-  for (const [base, book] of Object.entries(pagedBooks)) sim.listInstrument({ ...rules, symbol: `${base}USDT` }, book);
-  let saved: { id: string; fields: Record<string, string>; savedAt: string; version: number } | null = null, version = 0;
+  const settleAsset = pagedSettle[venue];
+  const rules = { kind: 'linear-perpetual' as const, settleAsset, contractSize: '1', tickSize: '0.1', quantityStep: '0.001', minQuantity: '0.001', maxQuantity: '10000', maxMarketQuantity: '1000', minNotional: '5', catalogVersion: `sim-${venue}-1` };
+  for (const [base, book] of Object.entries(pagedBooks)) {
+    if (venue === 'hl-xyz' && base !== 'NVDA') continue;
+    sim.listInstrument({ ...rules, symbol: `${base}USDT` }, book);
+  }
+  let saved: { id: string; fields: Record<string, unknown>; savedAt: string; version: number } | null = null, version = 0;
   (sim as { available?: () => boolean }).available = () => saved !== null;
   const account = {
     view: () => ({ available: true, configured: saved !== null, status: saved ? 'ready' : 'missing', ...(saved?.fields ?? {}), savedAt: saved?.savedAt ?? null, credentialVersion: saved?.version ?? 0, warnings: [], error: '' }),
@@ -115,7 +123,7 @@ function pagedVenue(venue: 'aster' | 'bitget', masked: (body: Record<string, unk
       const fields = masked((body ?? {}) as Record<string, unknown>);
       if (typeof fields === 'string') throw new ContractError(400, `${venue}_account`, fields);
       const id = `${venue}-sim-account`;
-      if (!sim.accounts.has(id)) sim.openAccount(id, { BTCUSDT: 'one-way', ETHUSDT: 'one-way' });
+      if (!sim.accounts.has(id)) sim.openAccount(id, venue === 'hl-xyz' ? { NVDAUSDT: 'one-way' } : { BTCUSDT: 'one-way', ETHUSDT: 'one-way', NVDAUSDT: 'one-way' });
       saved = { id, fields, savedAt: new Date().toISOString(), version: ++version };
       executor.registerAccount({ venue, environment: 'simulated', accountId: id, accountMode: 'one-way', credentialVersion: saved.version });
     },
@@ -126,12 +134,16 @@ function pagedVenue(venue: 'aster' | 'bitget', masked: (body: Record<string, unk
   };
   const market = {
     async contract(symbol: string) {
-      const book = pagedBooks[symbol.slice(0, -4)];
+      const base = symbol.slice(0, -4);
+      const book = (venue === 'hl-xyz' && base !== 'NVDA') ? undefined : pagedBooks[base];
       if (!book) throw new Error(`${venue} 没有 ${symbol} 合约`);
-      return { markPrice: book.bid, indexPrice: book.bid, fundingRate: venue === 'aster' ? '0.00005' : '-0.000128', fundingIntervalHours: venue === 'aster' ? 8 : 4, nextFundingAt: Date.now() + 3_600_000 };
+      const rate = venue === 'aster' ? '0.00005' : venue === 'bitget' ? '-0.000128' : venue === 'gate' ? '0.0001' : '0.000015';
+      const interval = venue === 'aster' || venue === 'gate' ? 8 : venue === 'bitget' ? 4 : 1;
+      return { markPrice: book.bid, indexPrice: book.bid, fundingRate: rate, fundingIntervalHours: interval, nextFundingAt: Date.now() + 3_600_000 };
     },
     async book(symbol: string) {
-      const book = pagedBooks[symbol.slice(0, -4)];
+      const base = symbol.slice(0, -4);
+      const book = (venue === 'hl-xyz' && base !== 'NVDA') ? undefined : pagedBooks[base];
       if (!book) throw new Error(`${venue} 没有 ${symbol} 盘口`);
       const level = (price: string, offset: number, quantity: string) => ({ price: String(Math.round((Number(price) + offset) * 10) / 10), quantity });
       return { sourceTime: Date.now() - 300, bids: [level(book.bid, 0, '0.8'), level(book.bid, -1, '3')], asks: [level(book.ask, 0, '0.9'), level(book.ask, 1, '3')] };
@@ -152,6 +164,34 @@ const bitgetSim = pagedVenue('bitget', body => {
   if (!apiKey || !text(body.apiSecret) || !text(body.passphrase)) return 'API Key、Secret Key 与口令都要填';
   if (apiKey.endsWith('dead')) return 'Bitget 拒绝了该 API Key';
   return { apiKeyMasked: apiKey.length > 8 ? `${apiKey.slice(0, 4)}…${apiKey.slice(-4)}` : `${apiKey.slice(0, 1)}…`, userIdMasked: '1234…6789' };
+});
+const gateSim = pagedVenue('gate', body => {
+  const apiKey = text(body.apiKey);
+  if (!apiKey || !text(body.apiSecret)) return 'API Key 与 API Secret 都要填';
+  if (apiKey.endsWith('dead')) return 'Gate 拒绝了该 API Key';
+  return { apiKeyMasked: apiKey.length > 8 ? `${apiKey.slice(0, 4)}…${apiKey.slice(-4)}` : `${apiKey.slice(0, 1)}…`, userIdMasked: '9876…4321' };
+});
+const lighterSimFor = (venue: 'lighter' | 'rh-lighter') => pagedVenue(venue, body => {
+  const accountIndex = Number(body.accountIndex), apiKeyIndex = Number(body.apiKeyIndex), pk = text(body.privateKey);
+  if (!Number.isSafeInteger(accountIndex) || accountIndex < 1) return '账户编号须为正整数';
+  if (!Number.isSafeInteger(apiKeyIndex) || apiKeyIndex < 4 || apiKeyIndex > 254 || (venue === 'rh-lighter' && apiKeyIndex === 157)) return 'API 密钥编号不合法';
+  if (!/^[0-9a-fA-F]{80}$/.test(pk)) return 'API 私钥须为 80 位十六进制（不带 0x）';
+  const s = String(accountIndex);
+  return { accountIndexMasked: s.length > 4 ? `${s.slice(0, 2)}…${s.slice(-2)}` : `${s.slice(0, 1)}…`, apiKeyIndex, signerProblem: null };
+});
+const lighterSim = lighterSimFor('lighter');
+const rhLighterSim = lighterSimFor('rh-lighter');
+const hlXyzSim = pagedVenue('hl-xyz', body => {
+  const address = text(body.address).toLowerCase(), master = text(body.master).toLowerCase();
+  if (!/^0x[0-9a-f]{40}$/.test(address)) return '交易账户地址须为 0x 开头的 40 位十六进制地址';
+  if (master && (!/^0x[0-9a-f]{40}$/.test(master) || master === address)) return '所属主账户地址须为不同的 0x 地址';
+  if (!/^(?:0x)?[0-9a-fA-F]{64}$/.test(text(body.privateKey))) return 'API 钱包私钥须为 64 位十六进制';
+  return {
+    addressMasked: hlMask(address),
+    masterMasked: master ? hlMask(master) : null,
+    agentMasked: '0x28c4…9f12',
+    validUntil: new Date(Date.now() + 30 * 86_400_000).toISOString(),
+  };
 });
 const fakeJson = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
 const fakeVarFetch = async (url: string, init: RequestInit = {}) => {
@@ -203,7 +243,7 @@ const fakeVarFetch = async (url: string, init: RequestInit = {}) => {
 };
 
 
-const executor = createExecutor({ store, nativeRules: createNativeRules, connectors: [binance, bybit, variational, hyperliquid, asterSim.sim, bitgetSim.sim] });
+const executor = createExecutor({ store, nativeRules: createNativeRules, connectors: [binance, bybit, variational, hyperliquid, asterSim.sim, bitgetSim.sim, gateSim.sim, lighterSim.sim, rhLighterSim.sim, hlXyzSim.sim] });
 if (!executor.acquire()) throw new Error('写入租约被占用');
 for (const binding of SIM_BINDINGS) executor.registerAccount(binding);
 
@@ -227,9 +267,9 @@ const nativeDetails = createNativeSpreadDetails({
   variationalFetch: fakeVarFetch as never,
   variationalSession: varSession,
   hyperliquidMarket: hlMarket,
-  venueMarkets: { aster: asterSim.market, bitget: bitgetSim.market },
-  connectors: [binance, bybit, variational, hyperliquid, asterSim.sim, bitgetSim.sim],
-  accounts: () => (store.db.prepare('SELECT venue, environment, account_id, account_mode, credential_version FROM accounts WHERE environment = ?').all('simulated') as { venue: 'binance' | 'bybit' | 'variational' | 'hyperliquid' | 'aster' | 'bitget'; environment: 'simulated'; account_id: string; account_mode: 'standard' | 'unified' | 'one-way'; credential_version: number }[])
+  venueMarkets: { aster: asterSim.market, bitget: bitgetSim.market, gate: gateSim.market, lighter: lighterSim.market, 'rh-lighter': rhLighterSim.market, 'hl-xyz': hlXyzSim.market },
+  connectors: [binance, bybit, variational, hyperliquid, asterSim.sim, bitgetSim.sim, gateSim.sim, lighterSim.sim, rhLighterSim.sim, hlXyzSim.sim],
+  accounts: () => (store.db.prepare('SELECT venue, environment, account_id, account_mode, credential_version FROM accounts WHERE environment = ?').all('simulated') as { venue: 'binance' | 'bybit' | 'variational' | 'hyperliquid' | 'aster' | 'bitget' | 'gate' | 'lighter' | 'rh-lighter' | 'hl-xyz'; environment: 'simulated'; account_id: string; account_mode: 'standard' | 'unified' | 'one-way'; credential_version: number }[])
     .map(r => ({ venue: r.venue, environment: r.environment, accountId: r.account_id, accountMode: r.account_mode, credentialVersion: r.credential_version })),
   varScreenerDetail: base => screener.listingDetail(base),
 });
@@ -243,7 +283,7 @@ const run = runExecutor({
   passes: ['jobs'],
   ...demoHttp(executor, {
     modules: [varScreenerHttp(() => screener.views), nativeSpreadModule(nativeSpreadExecution(executor), {
-      variational: varSession, hyperliquid: hlAccount, venueAccounts: { aster: asterSim.account, bitget: bitgetSim.account }, nativeBases: () => screener.nativeBases(), details: nativeDetails,
+      variational: varSession, hyperliquid: hlAccount, venueAccounts: { aster: asterSim.account, bitget: bitgetSim.account, gate: gateSim.account, lighter: lighterSim.account, 'rh-lighter': rhLighterSim.account, 'hl-xyz': hlXyzSim.account }, nativeBases: () => screener.nativeBases(), details: nativeDetails,
     }).http!],
     flags: { varScreener: true },
   }),

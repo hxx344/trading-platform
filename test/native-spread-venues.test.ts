@@ -27,7 +27,7 @@ import * as bn from './live-fake-binance.ts';
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
 const HOUR = 3_600_000;
 const close = (actual: number | null, expected: number) => assert.ok(actual !== null && Math.abs(actual - expected) < 1e-12, `${actual} ≠ ${expected}`);
-const VENUES = ['aster', 'bitget'] as const;
+const VENUES = ['aster', 'bitget', 'gate', 'lighter', 'rh-lighter', 'hl-xyz'] as const;
 type Venue = typeof VENUES[number];
 
 /** 内存里的 Aster / Bitget 公开行情：记录调用，可按需让盘口或合约读取失败。 */
@@ -66,13 +66,13 @@ function hyperliquidFetch(now: () => number) {
   };
 }
 
-function simulatedVenue(venue: Venue, now: () => number, book: { bid: string; ask: string }) {
+function simulatedVenue(venue: Venue, now: () => number, book: { bid: string; ask: string }, symbol = 'BTCUSDT') {
   const sim = new SimulatedVenue(venue, now);
-  sim.listInstrument({ kind: 'linear-perpetual', symbol: 'BTCUSDT', settleAsset: 'USDT', contractSize: '1', tickSize: '0.1', quantityStep: '0.001', minQuantity: '0.001', maxQuantity: '10000', maxMarketQuantity: '1000', minNotional: '5', catalogVersion: `sim-${venue}-1` }, book);
+  sim.listInstrument({ kind: 'linear-perpetual', symbol, settleAsset: VENUE_SETTLE_ASSET[venue], contractSize: '1', tickSize: '0.1', quantityStep: '0.001', minQuantity: '0.001', maxQuantity: '10000', maxMarketQuantity: '1000', minNotional: '5', catalogVersion: `sim-${venue}-1` }, book);
   return sim;
 }
 
-test('原生合约名：Aster 与 Bitget 的加密合约是 <标的>USDT，Bitget 已核对的股票用 <代码>STOCKUSDT', () => {
+test('原生合约名：各新场所加密与已核对股票合约映射准确', () => {
   assert.equal(nativeVenueSymbol('aster', 'BTC'), 'BTCUSDT');
   assert.equal(nativeVenueSymbol('aster', 'BTCUSDT'), 'BTCUSDT');
   assert.equal(nativeVenueSymbol('aster', 'AAPL'), 'AAPLUSDT', 'Aster 已核对的股票合约也是 <代码>USDT');
@@ -81,12 +81,19 @@ test('原生合约名：Aster 与 Bitget 的加密合约是 <标的>USDT，Bitge
   assert.equal(nativeVenueSymbol('bitget', 'ACNUSDT'), 'ACNSTOCKUSDT');
   // 没有核对过的代码不套用 STOCK 后缀。
   assert.equal(nativeVenueSymbol('bitget', 'KAITO'), 'KAITOUSDT');
+  assert.equal(nativeVenueSymbol('gate', 'BTC'), 'BTC_USDT');
+  assert.equal(nativeVenueSymbol('gate', 'BTCUSDT'), 'BTC_USDT');
+  assert.equal(nativeVenueSymbol('lighter', 'BTCUSDT'), 'BTC');
+  assert.equal(nativeVenueSymbol('rh-lighter', 'NVDAUSDT'), 'NVDA');
+  assert.equal(nativeVenueSymbol('hl-xyz', 'NVDAUSDT'), 'xyz:NVDA');
 });
 
 for (const venue of VENUES) {
   const name = VENUE_NAMES[venue];
 
-  test(`跨所详情：${name} 腿按替身盘口算深度与滑点，标记价与资金费取自合约读取，按 USDT 结算`, async t => {
+  const settleAsset = VENUE_SETTLE_ASSET[venue];
+
+  test(`跨所详情：${name} 腿按替身盘口算深度与滑点，标记价与资金费取自合约读取，按 ${settleAsset} 结算`, async t => {
     const now = Date.UTC(2026, 11, 7, 3, 20);
     const publicFetch = async (url: string) => {
       const u = new URL(url);
@@ -126,18 +133,18 @@ for (const venue of VENUES) {
     assert.deepEqual([leg.funding.intervalHours, leg.funding.source, leg.funding.nextAt], [4, 'rest', now + HOUR]);
     close(leg.funding.rate8h, 0.0002);
     close(leg.funding.annualized, 0.0001 * 2190);
-    assert.equal(leg.settleAsset, VENUE_SETTLE_ASSET[venue]);
-    assert.equal(leg.settleAsset, 'USDT');
+    assert.equal(leg.settleAsset, settleAsset);
     assert.equal(leg.bound, false, '没有登记该所账户时不读私有数据');
-    assert.equal(view.pair.crossSettlement, false, '与 Binance 同为 USDT 结算');
-    assert.match(view.pair.settlementNote, /两腿均以 USDT 结算/);
+    assert.equal(view.pair.crossSettlement, settleAsset !== 'USDT');
+    if (settleAsset === 'USDT') assert.match(view.pair.settlementNote, /两腿均以 USDT 结算/);
+    else assert.ok(view.pair.settlementNote.includes(settleAsset), view.pair.settlementNote);
     assert.ok(good.calls.includes('book:BTCUSDT') && good.calls.includes('contract:BTCUSDT'));
 
-    // 与 USDC 结算的 Hyperliquid 对手腿算跨币结算。
+    // 与 USDC 结算的 Hyperliquid 对手腿：USDT/USDG 算跨币结算，USDC 同币结算。
     const cross = await build({ [venue]: venueMarket(() => now).market })({ symbol: 'BTCUSDT', longVenue: venue, shortVenue: 'hyperliquid' });
-    assert.equal(cross.long.settleAsset, 'USDT');
+    assert.equal(cross.long.settleAsset, settleAsset);
     assert.equal(cross.short.settleAsset, 'USDC');
-    assert.equal(cross.pair.crossSettlement, true);
+    assert.equal(cross.pair.crossSettlement, settleAsset !== 'USDC');
     assert.match(cross.pair.settlementNote, /USDC/);
 
     // 资金费周期读不到：费率留空，不按 8 小时猜。
@@ -153,7 +160,7 @@ for (const venue of VENUES) {
     assert.deepEqual([broken.short.bid, broken.short.ask, broken.short.markPrice, broken.short.funding.rate8h], [null, null, null, null]);
     assert.ok(broken.short.warnings.some(text => text.includes(`${name} 盘口读取失败`)), broken.short.warnings.join('；'));
     assert.ok(broken.short.warnings.some(text => text.includes(`${name} 标记价与资金费读取失败`)));
-    assert.equal(broken.short.settleAsset, 'USDT');
+    assert.equal(broken.short.settleAsset, settleAsset);
 
     // 没有接该所行情：同样降级，不让整个详情失败。
     const absent = await build(undefined)({ symbol: 'BTCUSDT', longVenue: 'binance', shortVenue: venue });
@@ -334,6 +341,46 @@ test('执行器：Aster 多 / Bitget 空 BTCUSDT 手动开平到终态，含 Ast
     assert.ok(ruleJob, '价差达到阈值后规则受理开仓');
     assert.equal((await settle(h, ruleJob.id)).status, 'completed');
     assert.equal(bitget.position('BITGET-SIM-1', 'BTCUSDT', 'short'), '0.01');
+  } finally {
+    h.ex.close();
+    h.dispose();
+  }
+});
+
+test('执行器：Gate(USDT) / Lighter RH(USDG) 与 Hyperliquid XYZ(USDC) 手动开平到终态', async () => {
+  const h = createHarness({ nativeSpread: true });
+  try {
+    const now = () => h.clock.now;
+    const gate = simulatedVenue('gate', now, { bid: '99010', ask: '99011' });
+    const rh = simulatedVenue('rh-lighter', now, { bid: '99030', ask: '99031' });
+    const hlXyz = simulatedVenue('hl-xyz', now, { bid: '140.1', ask: '140.2' }, 'NVDAUSDT');
+    gate.listInstrument({ kind: 'linear-perpetual', symbol: 'NVDAUSDT', settleAsset: 'USDT', contractSize: '1', tickSize: '0.1', quantityStep: '0.01', minQuantity: '0.01', maxQuantity: '10000', maxMarketQuantity: '1000', minNotional: '5', catalogVersion: 'sim-gate-eq' }, { bid: '140.0', ask: '140.1' });
+    gate.openAccount('GATE-SIM-1', { BTCUSDT: 'one-way', NVDAUSDT: 'one-way' });
+    rh.openAccount('RH-SIM-1', { BTCUSDT: 'one-way' });
+    hlXyz.openAccount('HLXYZ-SIM-1', { NVDAUSDT: 'one-way' });
+    h.ex.close();
+    h.ex = createExecutor({ store: h.store, connectors: [h.binance, h.bybit, gate, rh, hlXyz], now, nativeRules: createNativeRules });
+    assert.equal(h.ex.acquire(), true);
+    bindAccounts(h.ex);
+    h.ex.registerAccount({ venue: 'gate', environment: 'simulated', accountId: 'GATE-SIM-1', accountMode: 'one-way', credentialVersion: 1 });
+    h.ex.registerAccount({ venue: 'rh-lighter', environment: 'simulated', accountId: 'RH-SIM-1', accountMode: 'one-way', credentialVersion: 1 });
+    h.ex.registerAccount({ venue: 'hl-xyz', environment: 'simulated', accountId: 'HLXYZ-SIM-1', accountMode: 'one-way', credentialVersion: 1 });
+
+    // Gate(USDT) 多 / Lighter RH(USDG) 空 BTCUSDT
+    const openBtc = await h.ex.nativePreview({ symbol: 'BTCUSDT', longVenue: 'gate', shortVenue: 'rh-lighter', action: 'open', quantity: '0.01', slippageBps: 10 }, SESSION);
+    assert.equal((await settle(h, h.ex.confirm({ previewId: openBtc.id, requestId: randomUUID(), confirmLive: true }, SESSION).job.id)).status, 'completed');
+    assert.equal(gate.position('GATE-SIM-1', 'BTCUSDT', 'long'), '0.01');
+    assert.equal(rh.position('RH-SIM-1', 'BTCUSDT', 'short'), '0.01');
+    const closeBtc = await h.ex.nativePreview({ symbol: 'BTCUSDT', longVenue: 'gate', shortVenue: 'rh-lighter', action: 'close', quantity: '0.01', slippageBps: 10 }, SESSION);
+    assert.equal((await settle(h, h.ex.confirm({ previewId: closeBtc.id, requestId: randomUUID(), confirmLive: true }, SESSION).job.id)).status, 'completed');
+    assert.equal(gate.position('GATE-SIM-1', 'BTCUSDT', 'long'), '0');
+    assert.equal(rh.position('RH-SIM-1', 'BTCUSDT', 'short'), '0');
+
+    // Gate(USDT) 多 / Hyperliquid XYZ(USDC) 空 NVDAUSDT
+    const openEq = await h.ex.nativePreview({ symbol: 'NVDAUSDT', longVenue: 'gate', shortVenue: 'hl-xyz', action: 'open', quantity: '0.1', slippageBps: 10 }, SESSION);
+    assert.equal((await settle(h, h.ex.confirm({ previewId: openEq.id, requestId: randomUUID(), confirmLive: true }, SESSION).job.id)).status, 'completed');
+    assert.equal(gate.position('GATE-SIM-1', 'NVDAUSDT', 'long'), '0.1');
+    assert.equal(hlXyz.position('HLXYZ-SIM-1', 'NVDAUSDT', 'short'), '0.1');
   } finally {
     h.ex.close();
     h.dispose();

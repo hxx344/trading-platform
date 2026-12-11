@@ -9,7 +9,7 @@ test('Aster / Bitget 账户视图：只认打码标识与已知状态，读不�
   assert.deepEqual(parseVenueAccountView('aster')(asterReady), {
     available: true, configured: true, status: 'ready',
     masked: [{ label: '交易账户', value: '0xabab…abab' }, { label: 'API 钱包', value: '0xcdcd…cdcd' }],
-    savedAt: new Date(1_796_700_000_000).toISOString(), warnings: [], error: '', accountSync: null,
+    savedAt: new Date(1_796_700_000_000).toISOString(), validUntil: null, signerProblem: null, warnings: [], error: '', accountSync: null,
   });
   // 完整地址、私钥、密钥样的文本不会被带进页面状态。
   const leaky = parseVenueAccountView('aster')({ ...asterReady, userMasked: USER, signerMasked: `0x${KEY}`, privateKey: KEY, savedAt: 'soon', accountSync: 'failed', error: 'x'.repeat(500) });
@@ -55,4 +55,50 @@ test('Bitget 账户表单：三项都要填，密钥不含空白，口令首尾�
   assert.equal(field({ apiKey: 'bg', apiSecret: '密钥', passphrase: 'p' }), 'apiSecret');
   assert.equal(field({ apiKey: 'bg', apiSecret: 's', passphrase: '' }), 'passphrase');
   assert.equal(field({ apiKey: 'bg', apiSecret: 's', passphrase: ' p' }), 'passphrase');
+});
+
+test('Gate / Lighter / Lighter RH / Hyperliquid XYZ 账户视图与表单校验', () => {
+  // Gate
+  const gateView = parseVenueAccountView('gate')({ available: true, configured: true, status: 'ready', userIdMasked: '10…86', apiKeyMasked: 'gt_1…99ab', apiSecret: 'top-secret', savedAt: 1_796_700_000_000 });
+  assert.deepEqual(gateView.masked, [{ label: '账户 UID', value: '10…86' }, { label: 'API Key', value: 'gt_1…99ab' }]);
+  assert.equal(JSON.stringify(gateView).includes('top-secret'), false);
+  assert.deepEqual(VENUE_ACCOUNT_SPECS.gate.build({ apiKey: ' gt_key ', apiSecret: ' gt_sec ' }), { ok: true, body: { apiKey: 'gt_key', apiSecret: 'gt_sec' } });
+  assert.equal(VENUE_ACCOUNT_SPECS.gate.build({ apiKey: '', apiSecret: 's' }).ok, false);
+  assert.equal(VENUE_ACCOUNT_SPECS.gate.build({ apiKey: 'k', apiSecret: 'bad secret' }).ok, false);
+
+  // Lighter & Lighter RH
+  const lighterKey = 'a'.repeat(80);
+  const rhView = parseVenueAccountView('rh-lighter')({
+    available: true, configured: true, status: 'ready',
+    accountIndexMasked: '12…89', apiKeyIndex: 12, privateKey: lighterKey,
+    signerProblem: '缺少 lighter-signer.wasm', updatedAt: '2026-12-08T02:00:00.000Z',
+  });
+  assert.deepEqual(rhView.masked, [{ label: '账户编号', value: '12…89' }, { label: '密钥编号', value: '#12' }]);
+  assert.equal(rhView.signerProblem, '缺少 lighter-signer.wasm');
+  assert.equal(rhView.savedAt, '2026-12-08T02:00:00.000Z');
+  assert.equal(JSON.stringify(rhView).includes(lighterKey), false);
+  assert.deepEqual(VENUE_ACCOUNT_SPECS.lighter.build({ accountIndex: '12345', apiKeyIndex: '157', privateKey: lighterKey.toUpperCase() }), {
+    ok: true, body: { accountIndex: 12345, apiKeyIndex: 157, privateKey: lighterKey },
+  });
+  assert.equal(VENUE_ACCOUNT_SPECS['rh-lighter'].build({ accountIndex: '12345', apiKeyIndex: '157', privateKey: lighterKey }).ok, false, 'RH 拒绝保留编号 157');
+  assert.equal(VENUE_ACCOUNT_SPECS.lighter.build({ accountIndex: '0', apiKeyIndex: '4', privateKey: lighterKey }).ok, false);
+  assert.equal(VENUE_ACCOUNT_SPECS.lighter.build({ accountIndex: '10', apiKeyIndex: '3', privateKey: lighterKey }).ok, false);
+  assert.equal(VENUE_ACCOUNT_SPECS.lighter.build({ accountIndex: '10', apiKeyIndex: '4', privateKey: '0x' + lighterKey }).ok, false);
+  assert.ok(VENUE_ACCOUNT_SPECS.lighter.notice && VENUE_ACCOUNT_SPECS['rh-lighter'].notice);
+
+  // Hyperliquid XYZ
+  const xyzView = parseVenueAccountView('hl-xyz')({
+    available: true, configured: true, status: 'expired',
+    addressMasked: '0xabab…abab', masterMasked: '0xcdcd…cdcd', agentMasked: '0xefef…efef',
+    validUntil: 1_796_700_000_000, updatedAt: 1_796_600_000_000, privateKey: KEY,
+  });
+  assert.equal(xyzView.status, 'expired');
+  assert.equal(xyzView.validUntil, new Date(1_796_700_000_000).toISOString());
+  assert.equal(xyzView.masked.length, 3);
+  assert.equal(JSON.stringify(xyzView).includes(KEY), false);
+  assert.equal(venueAccountSummary('hl-xyz', xyzView, false), '授权已过期 · 交易账户 0xabab…abab');
+  assert.deepEqual(VENUE_ACCOUNT_SPECS['hl-xyz'].build({ address: USER, master: '', privateKey: KEY }), { ok: true, body: { address: USER, privateKey: KEY } });
+  assert.deepEqual(VENUE_ACCOUNT_SPECS['hl-xyz'].build({ address: USER, master: SIGNER, privateKey: KEY }), { ok: true, body: { address: USER, master: SIGNER, privateKey: KEY } });
+  assert.equal(VENUE_ACCOUNT_SPECS['hl-xyz'].build({ address: USER, master: USER.toLowerCase(), privateKey: KEY }).ok, false);
+  assert.equal(VENUE_ACCOUNT_SPECS['hl-xyz'].build({ address: USER, master: '0x12', privateKey: KEY }).ok, false);
 });

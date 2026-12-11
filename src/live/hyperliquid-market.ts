@@ -7,16 +7,20 @@ import { bandEdge, cmp, mul, units } from '../decimal.ts';
 import { verifiedEquityTicker } from '../vendor/perpetual-equities.mjs';
 import { exchange, type FetchLike } from './http.ts';
 import { hip3Asset } from './hyperliquid-signing.ts';
-import { isNativeBase, knownEquityTickerOf } from './native-symbols.ts';
+import { isNativeBase, isNativeSymbol, knownEquityTickerOf, verifiedEquityBase } from './native-symbols.ts';
 import { ShapeError, amount, cacheBounded, list, millis, record } from './values.ts';
 
 export const HYPERLIQUID_INFO_URL = 'https://api.hyperliquid.xyz/info';
 export const HYPERLIQUID_EXCHANGE_URL = 'https://api.hyperliquid.xyz/exchange';
 /** 已核对 1:1 股票 / ETF 永续所在的 HIP-3 盘（src/vendor/perpetual-equities.mjs 的 entropy 目录）。 */
 export const HYPERLIQUID_EQUITY_DEX = 'io';
+/** Hyperliquid XYZ（trade.xyz）HIP-3 股票 / ETF 盘。 */
+export const HYPERLIQUID_XYZ_DEX = 'xyz' as const;
 /** 读取持仓与委托的盘：主盘与已核对的 HIP-3 盘。 */
 export const HYPERLIQUID_DEXES = ['', HYPERLIQUID_EQUITY_DEX] as const;
 export type HyperliquidDex = typeof HYPERLIQUID_DEXES[number];
+/** Hyperliquid 公开行情支持的全部盘（含独立的 xyz 盘）。 */
+export type HyperliquidAnyDex = HyperliquidDex | typeof HYPERLIQUID_XYZ_DEX;
 /** 永续价格最多 6 − szDecimals 位小数、5 位有效数字（整数恒可）。 */
 const MAX_PRICE_DECIMALS = 6;
 const SIGNIFICANT = 5;
@@ -29,8 +33,8 @@ const MAX_QUANTITY = '1000000000';
 export interface HyperliquidContract {
   /** 平台内的合约名（标的 + USDT）。 */ symbol: string;
   base: string;
-  /** 交易所的合约名：主盘是标的本身，HIP-3 盘是 `io:<标的>`。 */ coin: string;
-  dex: HyperliquidDex;
+  /** 交易所的合约名：主盘是标的本身，HIP-3 盘是 `io:<标的>` 或 `xyz:<标的>`。 */ coin: string;
+  dex: HyperliquidAnyDex;
   /** 下单用的资产编号。 */ asset: number;
   szDecimals: number;
   assetClass: 'crypto' | 'equity';
@@ -58,6 +62,14 @@ export function hyperliquidCoinOf(symbol: string): { base: string; coin: string;
     return equity === base && verifiedEquityTicker('entropy', coin) === base ? { base, coin, dex: HYPERLIQUID_EQUITY_DEX, assetClass: 'equity' } : null;
   }
   return { base, coin: base, dex: '', assetClass: 'crypto' };
+}
+
+/** Hyperliquid XYZ（`hl-xyz`）合约解析：只认已核对的 1:1 `xyz:<标的>` 股票 / ETF 永续，绝不退回主盘加密。 */
+export function hlXyzCoinOf(symbol: string): { base: string; coin: string; dex: typeof HYPERLIQUID_XYZ_DEX; assetClass: 'equity' } | null {
+  if (!isNativeSymbol(symbol)) return null;
+  const base = symbol.slice(0, -4);
+  const coin = `${HYPERLIQUID_XYZ_DEX}:${base}`;
+  return verifiedEquityBase('hl-xyz', coin) === base ? { base, coin, dex: HYPERLIQUID_XYZ_DEX, assetClass: 'equity' } : null;
 }
 
 /** 10 的整数次幂的十进制文本，指数在 −18 到 18 之间。 */
@@ -90,16 +102,17 @@ export function hyperliquidMarketPrice(side: 'buy' | 'sell', touch: string, szDe
   return bandEdge(touch, HYPERLIQUID_MARKET_BAND_BPS, side === 'buy' ? 'up' : 'down', hyperliquidTick(edge, szDecimals));
 }
 
-export function hyperliquidInstrument(contract: HyperliquidContract): Instrument {
+export function hyperliquidInstrument(contract: HyperliquidContract, venue: 'hyperliquid' | 'hl-xyz' = 'hyperliquid'): Instrument {
   const quantityStep = pow10(-contract.szDecimals);
   // 步长按「标记价 × 1.25」的量级算：价格上穿一个量级之前，执行器按它取整的界限都合规。
   const fields = {
     contractSize: '1', tickSize: hyperliquidTick(mul(contract.markPrice, '1.25'), contract.szDecimals), quantityStep,
     minQuantity: quantityStep, maxQuantity: MAX_QUANTITY, maxMarketQuantity: MAX_QUANTITY, minNotional: MIN_NOTIONAL,
   };
+  const prefix = venue === 'hl-xyz' ? 'hl-xyz' : 'hl';
   return {
-    venue: 'hyperliquid', symbol: contract.symbol, kind: 'linear-perpetual', settleAsset: 'USDC', ...fields,
-    catalogVersion: `hl-${createHash('sha256').update(JSON.stringify([contract.coin, contract.asset, contract.assetClass, fields])).digest('hex').slice(0, 16)}`,
+    venue, symbol: contract.symbol, kind: 'linear-perpetual', settleAsset: 'USDC', ...fields,
+    catalogVersion: `${prefix}-${createHash('sha256').update(JSON.stringify([contract.coin, contract.asset, contract.assetClass, fields])).digest('hex').slice(0, 16)}`,
     assetClass: contract.assetClass,
   };
 }
@@ -132,7 +145,7 @@ export function createHyperliquidMarket(options: HyperliquidMarketOptions = {}) 
   }
 
   /** HIP-3 盘在 perpDexs 里的序号（第 0 项是主盘，为 null），不写死。 */
-  async function dexIndexOf(dex: HyperliquidDex, signal: AbortSignal): Promise<number> {
+  async function dexIndexOf(dex: HyperliquidAnyDex, signal: AbortSignal): Promise<number> {
     if (dex === '') return 0;
     const time = now();
     if (!dexIndices || time < dexIndices.expiresAt - metaTtlMs || time >= dexIndices.expiresAt) {
@@ -151,7 +164,7 @@ export function createHyperliquidMarket(options: HyperliquidMarketOptions = {}) 
     return index;
   }
 
-  async function loadDex(dex: HyperliquidDex, signal: AbortSignal): Promise<DexSnapshot> {
+  async function loadDex(dex: HyperliquidAnyDex, signal: AbortSignal): Promise<DexSnapshot> {
     const [dexIndex, data] = await Promise.all([dexIndexOf(dex, signal), info({ type: 'metaAndAssetCtxs', ...(dex ? { dex } : {}) }, signal, 6 * 1024 * 1024)]);
     const receivedAt = now();
     const pair = list(data, '合约目录', 2);
@@ -176,7 +189,7 @@ export function createHyperliquidMarket(options: HyperliquidMarketOptions = {}) 
   }
 
   /** 一个盘的目录与行情；`maxAgeMs` 内读过就复用（合约规则 60 秒，详情与资金费几秒）。并发读取合并成一次。 */
-  async function dexSnapshot(dex: HyperliquidDex, signal: AbortSignal, maxAgeMs: number): Promise<DexSnapshot> {
+  async function dexSnapshot(dex: HyperliquidAnyDex, signal: AbortSignal, maxAgeMs: number): Promise<DexSnapshot> {
     const cached = snapshots.get(dex), time = now();
     if (cached && time >= cached.receivedAt && time - cached.receivedAt < Math.min(maxAgeMs, metaTtlMs)) return cached;
     const pending = inFlight.get(dex);
@@ -193,7 +206,7 @@ export function createHyperliquidMarket(options: HyperliquidMarketOptions = {}) 
     } finally { if (inFlight.get(dex) === loading) inFlight.delete(dex); }
   }
 
-  function contractOf(symbol: string, resolved: NonNullable<ReturnType<typeof hyperliquidCoinOf>>, snapshot: DexSnapshot): HyperliquidContract {
+  function contractOf(symbol: string, resolved: { base: string; coin: string; dex: HyperliquidAnyDex; assetClass: 'crypto' | 'equity' }, snapshot: DexSnapshot): HyperliquidContract {
     const row = snapshot.rows.get(resolved.coin);
     if (!row) throw new ShapeError(`Hyperliquid 没有 ${resolved.coin} 合约`);
     if (row.delisted) throw new ShapeError(`Hyperliquid ${resolved.coin} 已下架`);
@@ -215,6 +228,25 @@ export function createHyperliquidMarket(options: HyperliquidMarketOptions = {}) 
       const resolved = hyperliquidCoinOf(symbol);
       if (!resolved) throw new VenueError('read-failed', `${symbol} 在 Hyperliquid 没有已核对的 1:1 永续合约`);
       return contractOf(symbol, resolved, await dexSnapshot(resolved.dex, signal, maxAgeMs));
+    },
+    /** Hyperliquid XYZ（`hl-xyz`）合约与当前行情；只认已核对的 `xyz:` 股票 / ETF 永续，校验 USDC 保证金与未下架。 */
+    async xyzContract(symbol: string, signal: AbortSignal, maxAgeMs = metaTtlMs): Promise<HyperliquidContract> {
+      const resolved = hlXyzCoinOf(symbol);
+      if (!resolved) throw new VenueError('read-failed', `${symbol} 在 Hyperliquid XYZ 没有已核对的 1:1 永续合约`);
+      return contractOf(symbol, resolved, await dexSnapshot(HYPERLIQUID_XYZ_DEX, signal, maxAgeMs));
+    },
+    /** `xyz` 盘指定合约的 HIP-3 资产编号（100000 + dexIndex * 10000 + localIndex）。 */
+    async xyzAssetIndex(coin: string, signal: AbortSignal, maxAgeMs = metaTtlMs): Promise<number> {
+      const snapshot = await dexSnapshot(HYPERLIQUID_XYZ_DEX, signal, maxAgeMs);
+      const row = snapshot.rows.get(coin);
+      if (!row) throw new ShapeError(`Hyperliquid XYZ 没有 ${coin} 合约`);
+      if (row.delisted) throw new ShapeError(`Hyperliquid XYZ ${coin} 已下架`);
+      return hip3Asset(snapshot.dexIndex, row.index);
+    },
+    /** `xyz` 盘全部合约的名称、精度与下架标记（持仓归类用）。 */
+    async xyzUniverse(signal: AbortSignal, maxAgeMs = metaTtlMs): Promise<Map<string, { szDecimals: number; delisted: boolean; markPrice: string | null }>> {
+      const snapshot = await dexSnapshot(HYPERLIQUID_XYZ_DEX, signal, maxAgeMs);
+      return new Map([...snapshot.rows].map(([name, row]) => [name, { szDecimals: row.szDecimals, delisted: row.delisted, markPrice: optionalAmount(row.ctx.markPx, '标记价') }]));
     },
     /** 一个盘里全部合约的名称、精度与下架标记（持仓归类用）。 */
     async universe(dex: HyperliquidDex, signal: AbortSignal, maxAgeMs = metaTtlMs): Promise<Map<string, { szDecimals: number; delisted: boolean; markPrice: string | null }>> {
@@ -240,6 +272,41 @@ export function createHyperliquidMarket(options: HyperliquidMarketOptions = {}) 
       const bids = side(sides[0], '买盘', true), asks = side(sides[1], '卖盘', false);
       if (cmp(bids[0]!.price, asks[0]!.price) >= 0) throw new ShapeError('盘口交叉');
       return { coin, bids, asks, sourceTime: millis(data.time, '盘口时间'), receivedAt };
+    },
+  };
+}
+
+/** 将 HyperliquidMarket 适配为 `hl-xyz` 的双边详情市场接口（NativeVenueMarket 结构契约）。 */
+export function createHyperliquidXyzVenueMarket(
+  market: Pick<HyperliquidMarket, 'xyzContract' | 'book'>,
+  now: () => number = Date.now,
+) {
+  return {
+    async contract(symbol: string, signal: AbortSignal, maxAgeMs?: number): Promise<{
+      markPrice: string | null;
+      indexPrice: string | null;
+      fundingRate: string | null;
+      fundingIntervalHours: number | null;
+      nextFundingAt: number | null;
+    }> {
+      const item = await market.xyzContract(symbol, signal, maxAgeMs);
+      return {
+        markPrice: item.markPrice,
+        indexPrice: item.oraclePrice,
+        fundingRate: item.fundingRate,
+        fundingIntervalHours: 1,
+        nextFundingAt: (Math.floor(now() / 3_600_000) + 1) * 3_600_000,
+      };
+    },
+    async book(symbol: string, signal: AbortSignal): Promise<{
+      bids: readonly HyperliquidBookLevel[];
+      asks: readonly HyperliquidBookLevel[];
+      sourceTime: number;
+    }> {
+      const resolved = hlXyzCoinOf(symbol);
+      if (!resolved) throw new VenueError('read-failed', `${symbol} 在 Hyperliquid XYZ 没有已核对的 1:1 永续合约`);
+      const book = await market.book(resolved.coin, signal);
+      return { bids: book.bids, asks: book.asks, sourceTime: book.sourceTime };
     },
   };
 }

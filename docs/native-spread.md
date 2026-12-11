@@ -184,3 +184,53 @@ Var 仅在备用规格的询价回显、数量、价格和数量限制均通过�
 - **回退预览**（`src/service/rollback-rules.ts`）：`native-aster`、`native-bitget` 两条规则，口径同 `native-hyperliquid`。
 - **页面**（`web/src/NativeVenueAccount.tsx`、`native-venue-account.ts`）：两张账户卡片共用一个表单组件，输入值只留在输入框里；下单表单选了未配置的 Aster / Bitget 时提示并给出展开按钮。Var 标的筛选到原生跨所的跳转仍只到 CEX 与 Hyperliquid。
 - **测试**：`test/live-aster.test.ts`、`test/live-bitget.test.ts`（替身交易所：签名、合约核验、下单各应答分类、未送达、查单、100/101 笔成交分页与分页上限、撤单、账户核对与账户文件；依赖 POSIX 权限位的账户文件用例 Windows 跳过，只在 CI 执行）、`test/aster-wick-setup.test.ts`（原生账户与接针双向保存交错）、`test/native-spread-venues.test.ts`（合约名、详情、资金费、账户接口鉴权、模拟场所走单）、`test/rollback-preview.test.ts`、`web/test/native-venue-account.test.mjs`。
+
+## Gate、Lighter、Lighter RH 与 Hyperliquid XYZ 场所（`v0.268.0`，R3）
+
+原生跨所新增 4 个可下单场所：Gate（`gate`，USDT 结算）、Lighter 主网（`lighter`，USDC 结算）、Lighter RH（`rh-lighter`，USDG 结算）与 Hyperliquid XYZ（`hl-xyz`，trade.xyz HIP-3 盘，USDC 结算），可与其余 7 所任意一腿配对；同步放开行情监控「合约价差机会表」对非 USDT 场所（Hyperliquid、Lighter、Lighter RH）与 Gate 的一键带入，并扩充 Var 标的筛选「跨所」对手场所清单。四所均只进 `VENUES`、不进 `CEX_VENUES`，原油、海力士、金油模块看不到它们。
+
+### 用户可见行为
+
+- **账户录入**：原生跨所页新增 4 张账户卡片，各自保存于数据目录下 `0600` 权限独立文件（`gate-account.json`、`lighter-account.json`、`rh-lighter-account.json`、`hl-xyz-account.json`），页面与接口只回显掩码标识与状态：
+  - **Gate**：API Key + Secret，经典 USDT 永续单向持仓账户；保存前核对鉴权、单向持仓（拒绝双向 `in_dual_mode` 与统一账户），并严格互斥「CEX 接针」已配置的 Gate 账户（UID 或 API Key 任一冲突即返回 409 `gate_account_reserved`）。
+  - **Lighter 主网（`lighter`，chainId 304）与 Lighter RH（`rh-lighter`，chainId 466324）**：主网/RH 各自独立的 `accountIndex`、`apiKeyIndex`（4..254，RH 另排除 157）与 80 位十六进制 API 私钥；保存前校验 WASM 签名器就绪、私钥可签鉴权令牌、账户存在且 API 公钥有效。页面强提示使用与「DEX 价差」不同的独立子账户（不做跨服务拦截）。
+  - **Hyperliquid XYZ（`hl-xyz`）**：独立子账户（交易账户地址、可选主账户地址、API 钱包私钥），保存前核对 `userRole`、子账户归属、授权未过期与 `xyz` 盘可用，且与「除息套利」的 Hyperliquid signer 及现有原生 `hyperliquid` 账户互斥，避免共用钱包争抢 nonce。
+- **可交易合约**：
+  - **Gate**：1:1 加密 USDT 线性永续（排除 `1000*` 倍数合约、`EDGE_USDT` 等同名异标、盘前与下架）与 `perpetual-equities.mjs` 已核对 1:1 股票/ETF（`<代码>_USDT`）。
+  - **Lighter / Lighter RH**：1:1 加密永续（`funding_premium_multiplier === 100`，排除主网 `AI` 与倍数合约）与已核对 1:1 股票/ETF（`funding_premium_multiplier === 50 && multiplier === 1 && quote_multiplier === 1`，排除 Pre-IPO）。
+  - **Hyperliquid XYZ**：仅放行 `perpetual-equities.mjs` 已核对 1:1 的 `xyz:` USDC 抵押（`collateralToken === 0`）股票/ETF 永续（合约名 `xyz:<代码>`），不与主盘加密或 `io:` Entropy 混淆。
+- **下单与撤单语义**：
+  - **Gate**：首腿 IOC 限价、对冲腿市价（`price: '0', tif: 'ioc'`），按 `quanto_multiplier` 整数张数换算；客户订单号压缩为可逆 `t-a1<16-char-b64url><leg>[r<n>]`（≤25 字节，符合 Gate 28 字节上限），支持查单与撤单。
+  - **Lighter / Lighter RH**：使用下沉至 `src/core/lighter-signer.ts` 的 WASM 签名器签发 IOC 滑点保护市价单（`orderType: 1, timeInForce: 0, orderExpiry: 0`，`capabilities.cancelable = false`）；`ClientOrderIndex` 采用确定性 48-bit 哈希映射并在查单时交叉核验市场、方向与数量；签名有效期约 10 分钟，`requestValidityMs` 固定为 11 分钟。
+  - **Hyperliquid XYZ**：复用 Hyperliquid EIP-712 / msgpack 签名与 IOC 限价（对冲腿对手价外加 5% 保护），目标 DEX 固定为 `xyz`。
+- **三结算币账本与机会表入口**：
+  - 结算币种与持仓/余额汇总扩展为 `USDT` / `USDC` / `USDG`（以及账户级 `USD`）；任意两腿结算币不同均标注 `跨币结算`。
+  - 行情监控「合约价差机会表」一键带入按 `VENUE_SETTLE_ASSET` 核验各场所实际结算币，放行 Hyperliquid（主盘 + `entropy`）、Gate、Lighter、Lighter RH；Var 标的筛选对手所扩充支持 Gate、Bitget、Aster、Lighter、Lighter RH。
+
+### 影响面
+
+- **资金**：新增 4 个真实资金可下单场所；本服务不自动划转资金、不修改杠杆或保证金模式。
+- **凭据**：新增 4 份服务端 `0600` 私有账户文件，均按 L207 每次读写前核对文件身份，删除文件即吊销；私钥/Secret 不进日志、错误文案、接口响应或前端包。
+- **唯一写者**：4 所账户登记在执行器 `accounts` 表（`venue` 为 `gate` / `lighter` / `rh-lighter` / `hl-xyz`），有未结束任务时拒绝更换或移除；不新增表、不改 SQLite 表结构。
+- **分层与打包指纹**：Lighter WASM 签名器下沉至 Layer 0（`src/core/lighter-signer.ts` 与 `src/core/lighter-signer/`），`src/varlighter/lighter-signer.ts` 保留纯转出；`deploy/component-digests.mjs` 将签名器文件同时计入 `executor` 与 `dex` 指纹，仍严禁执行面导入任何 `src/varlighter/*`。
+- **既有 7 所下单/查单/撤单路径不改**（`hyperliquid` 仅抽离共用辅助供 `hl-xyz` 复用，原有主盘与 `io:` 行为不变）。
+
+### 失败与回滚
+
+- 发送前失败一律 `not-sent`；交易所明确拒绝记 `rejected`；超时、断线、5xx、429 写应答或不可解析应答记 `uncertain`，不重发，沿原客户订单号查单；查无须过请求有效期并累计确认（L039、L212），成交明细与订单状态冲突按 `read-failed` 处理（L093）。
+- **回滚到 `v0.267.1`**：旧版 `parseBinding` 不认 `gate`、`lighter`、`rh-lighter`、`hl-xyz`。回退前必须停止所有含这 4 所的自动规则，在任务进度与交易所核实结清在途单与持仓，并在页面移除对应账户，再切回 `v0.267.1`（保留数据目录与主库）。`src/service/rollback-rules.ts` 新增 `native-gate`、`native-lighter`、`native-rh-lighter`、`native-hl-xyz` 四条阻断规则：账户文件存在或 `accounts` 表仍有行即阻断回退。
+
+### 本次不做
+
+- 自动划转、杠杆/保证金模式修改、挂单（GTC/Post-Only）与本地追价、WebSocket 下单或推送盘口进执行器。
+- Gate 统一账户（Unified Account）与双向持仓；与「CEX 接针」复用同一 Gate 账户。
+- 跨进程拦截「DEX 价差」服务的 Lighter / RH 账户（仅在页面强提示独立子账户）。
+- 真实账户实盘验证（结论来自替身交易所，登记在 [live-results.md](live-results.md) 待实测）。
+
+### 待改与新增文件清单
+
+- **地基与签名器**：`src/core/lighter-signer.ts`、`src/core/lighter-signer/SHA256SUMS`、`src/varlighter/lighter-signer.ts`、`scripts/build-lighter-signer.sh`、`deploy/package.sh`、`deploy/component-digests.mjs`、`.gitignore`、`.github/actions/setup/action.yml`、`.github/workflows/{ci,release}.yml`、`test/architecture-graph.ts`、`scripts/perpetual-equities.mjs`、`src/vendor/perpetual-equities.mjs`、`src/vendor/perpetual-additional-exchanges.mjs`、`src/contracts.ts`、`src/connector.ts`、`src/dual-leg/{native-portfolio,pushed-books}.ts`、`src/sim-venue.ts`、`src/live/native-symbols.ts`。
+- **连接器与账户**：`src/live/gate-{market,account}.ts`、`src/live/gate.ts`、`src/live/lighter-{market,account}.ts`、`src/live/lighter.ts`、`src/live/hyperliquid-{market,account}.ts`、`src/live/hyperliquid.ts`。
+- **业务接线与回滚**：`src/native-spread/{details,funding,module-http,module}.ts`、`src/service/{main,rollback-rules,rollback-preview}.ts`。
+- **前端与替身**：`web/src/{native-venue-account,NativeVenueAccount,native-hyperliquid,NativeHyperliquidAccount,native-spread-form,NativeSpreadPage}.ts(x)`、`scripts/dev-var-screener.ts`。
+- **测试与文档**：`test/live-{gate,lighter,hyperliquid}.test.ts`、`test/native-spread-{venues,hyperliquid}.test.ts`、`test/rollback-preview.test.ts`、`web/test/native-*.test.mjs`、`scripts/test.ts`、`docs/{native-spread,update,live-results}.md`、`README.md`。

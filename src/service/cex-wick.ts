@@ -76,6 +76,8 @@ export interface CexWickSource {
   bitgetMarket?: BitgetMarket;
   /** Dynamic other Binance API keys (e.g. oil Binance) for duplicate-key guard. */
   otherBinanceApiKeys?: () => readonly string[];
+  /** Dynamic other Gate identities (e.g. native-spread Gate account) for strict mutual exclusion. */
+  otherGateIdentities?: () => readonly { apiKey?: string; userId?: string }[];
   /** Peer modules sharing the oil Binance account (e.g. Apyx STRCUSDT hedger). */
   peerBusySymbols?: () => ReadonlySet<string>;
   executorDb: DatabaseSync;
@@ -152,6 +154,8 @@ export interface CexWickManager {
   oilSwitchBlockers(): string[];
   platformBitgetChangeBlockers(): string[];
   notifyPlatformBitgetChanged(): void;
+  /** Read-only Gate identities currently held or being saved by cex-wick (for strict mutual exclusion with native-spread). */
+  gateIdentities(): readonly { apiKey?: string; userId?: string }[];
 }
 
 function pauseWithSignal(ms: number, signal: AbortSignal, ctx?: Pick<RunContext, 'pause'>): Promise<void> {
@@ -231,6 +235,7 @@ export function openCexWick(
   let pendingUsesOil = false;
   let pendingUsesPlatformBitget = false;
   let pendingUsesPlatformGate = false;
+  let pendingGateIdentity: { apiKey?: string; userId?: string } | null = null;
   let nextGenAllowAutoResume = true;
   let shut = false;
   let stopAt: number | null = null;
@@ -369,12 +374,17 @@ export function openCexWick(
   const currentConflicts = (): CexWickSetupConflicts => {
     const bgCreds = source.platformBitgetCredentials?.();
     const bgBinding = platformBitgetBinding();
+    const otherGates = source.otherGateIdentities?.() ?? [];
+    const otherGateApiKeys = otherGates.flatMap(item => (item.apiKey ? [item.apiKey] : []));
+    const otherGateAccountIds = otherGates.flatMap(item => (item.userId ? [item.userId] : []));
     return {
       ...(bgBinding ? { platformBitgetBinding: bgBinding } : {}),
       ...(bgCreds ? { platformBitgetApiKey: bgCreds.apiKey } : {}),
       ...(source.oilBinanceBinding ? { oilBinanceBinding: source.oilBinanceBinding } : {}),
       ...(source.oilBinanceCredentials ? { oilBinanceApiKey: source.oilBinanceCredentials.apiKey } : {}),
       ...(source.otherBinanceApiKeys ? { otherBinanceApiKeys: source.otherBinanceApiKeys() } : {}),
+      ...(otherGateApiKeys.length ? { otherGateApiKeys } : {}),
+      ...(otherGateAccountIds.length ? { otherGateAccountIds } : {}),
     };
   };
 
@@ -968,6 +978,9 @@ export function openCexWick(
     };
 
     mutating = true;
+    if (draft.gate.present && draft.gate.credentials) {
+      pendingGateIdentity = { apiKey: draft.gate.credentials.apiKey };
+    }
     let newLock: { release(): void } | null = null;
     try {
       const verifyController = new AbortController();
@@ -980,6 +993,12 @@ export function openCexWick(
         clearTimeout(verifyTimer);
       }
       if (shut) throw new ContractError(503, 'stopping', '服务正在停止');
+      if (draft.gate.present && draft.gate.credentials) {
+        pendingGateIdentity = {
+          apiKey: draft.gate.credentials.apiKey,
+          ...(verifiedIds.gateAccountId ? { userId: verifiedIds.gateAccountId } : {}),
+        };
+      }
 
       const storedCreds = finalizeCexWickSetup(draft, verifiedIds, currentConflicts());
       const nextIdentity = resolvePageIdentity(storedCreds);
@@ -1084,6 +1103,7 @@ export function openCexWick(
       pendingUsesOil = false;
       pendingUsesPlatformBitget = false;
       pendingUsesPlatformGate = false;
+      pendingGateIdentity = null;
       mutating = false;
       notifyWake();
     }
@@ -1882,6 +1902,29 @@ export function openCexWick(
         genAbort?.abort();
         notifyWake();
       }
+    },
+    gateIdentities: () => {
+      const list: { apiKey?: string; userId?: string }[] = [];
+      if (activeIdentity?.gate) {
+        list.push({ apiKey: activeIdentity.gate.credentials.apiKey, userId: activeIdentity.gate.accountId });
+      }
+      if (pendingGateIdentity) {
+        list.push({ ...pendingGateIdentity });
+      }
+      if (source.managedGateCredentials) {
+        list.push({ apiKey: source.managedGateCredentials.apiKey });
+      }
+      try {
+        const stored = readCredentialsWithFingerprint(dir);
+        if (stored?.credentials.gate) {
+          const gate = stored.credentials.gate;
+          list.push({
+            ...(gate.apiKey ? { apiKey: gate.apiKey } : {}),
+            ...(gate.accountId ? { userId: gate.accountId } : {}),
+          });
+        }
+      } catch { /* ignore unreadable disk credentials */ }
+      return list;
     },
   };
 }

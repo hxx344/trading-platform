@@ -58,6 +58,7 @@ test('展示资料的版本协商仅适用于列出的读取，执行盘口、�
     '/api/apyx/exec/state', '/api/apyx/exec/history',
     '/api/native-spread/state', '/api/native-spread/details', '/api/native-spread/var-session', '/api/native-spread/hl-account',
     '/api/native-spread/aster-account', '/api/native-spread/bitget-account',
+    '/api/native-spread/gate-account', '/api/native-spread/lighter-account', '/api/native-spread/rh-lighter-account', '/api/native-spread/hl-xyz-account',
     '/api/monitor/perpetual/chain-arb', '/api/monitor/perpetual/chain-arb-scan', '/api/monitor/perpetual/chain-arb-background']) {
     assert.equal(isDisplayRead('GET', path), false, path);
     assert.equal(isDisplayRead('POST', path), false, path);

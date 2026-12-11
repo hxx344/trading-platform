@@ -9,8 +9,8 @@ export { NATIVE_PORTFOLIO_READ_MS };
 export const NATIVE_PORTFOLIO_TIMEOUT_MS = 10_000;
 export const NATIVE_MANUAL_REFRESH_MIN_MS = 2_000;
 
-export type PositionQuoteCurrency = 'USDT' | 'USDC';
-export type BalanceCurrency = 'USDT' | 'USD' | 'USDC';
+export type PositionQuoteCurrency = 'USDT' | 'USDC' | 'USDG';
+export type BalanceCurrency = 'USDT' | 'USD' | 'USDC' | 'USDG';
 
 export interface NativeRuleSummary {
   id: string;
@@ -275,9 +275,9 @@ export function summarizeNativePortfolio(
     || a.venueSymbol.localeCompare(b.venueSymbol)
     || (a.row.marginMode ?? '').localeCompare(b.row.marginMode ?? ''));
 
-  // Segregate raw position totals by quoteCurrency (USDT vs USDC) directly from deduplicated legs so split pairings never double count.
+  // Segregate raw position totals by quoteCurrency (USDT / USDC / USDG) directly from deduplicated legs so split pairings never double count.
   const byPositionCurrency: NativePositionCurrencySummary[] = [];
-  for (const currency of ['USDT', 'USDC'] as const) {
+  for (const currency of ['USDT', 'USDC', 'USDG'] as const) {
     const group = rawLegs.filter(leg => leg.row.quoteCurrency === currency);
     if (!group.length) continue;
     let notional: string | null = '0';
@@ -450,7 +450,7 @@ export function summarizeNativePortfolio(
     }));
 
   const byCurrency: NativeCurrencySummary[] = [];
-  for (const currency of ['USDT', 'USD', 'USDC'] as const) {
+  for (const currency of ['USDT', 'USD', 'USDC', 'USDG'] as const) {
     const matchedAccounts = accounts.filter(account => account.balance.data?.currency === currency);
     if (!matchedAccounts.length) continue;
     let equity = '0';

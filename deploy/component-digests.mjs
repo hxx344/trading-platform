@@ -86,6 +86,10 @@ executor.add('scripts/variational-balance.py');
 executor.add('scripts/variational-request.py');
 if (market.has('src/monitor/variational-transport.ts')) market.add('scripts/variational-request.py');
 if (dex.has('src/monitor/variational-transport.ts')) dex.add('scripts/variational-request.py');
+for (const file of ['src/core/lighter-signer/SHA256SUMS', 'src/core/lighter-signer/lighter-signer.wasm', 'src/core/lighter-signer/wasm_exec.js']) {
+  if (executor.has('src/core/lighter-signer.ts')) executor.add(file);
+  if (dex.has('src/core/lighter-signer.ts')) dex.add(file);
+}
 const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
 const runtime = ['name', 'type', 'main', 'imports', 'exports', 'dependencies', 'optionalDependencies', 'engines'].map(key => [key, pkg[key]]);
 for (const [name, files] of Object.entries({ control, executor, market, dex, 'mev-worker': mevWorker })) {

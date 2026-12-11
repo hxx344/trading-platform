@@ -28,7 +28,7 @@ function timestamp(value) {
 }
 function quote(market, receivedAt, sourceTime, fields, venueTime = sourceTime, unit = 'ms') {
   const equity = market.base.startsWith('EQUITY:'), range = equity ? equitySourceWindow(venueTime, unit) : null;
-  return { id: market.id, exchange: market.exchange, symbol: market.symbol, base: market.base, displayBase: market.displayBase, quoteCurrency: market.quoteCurrency, collateralCurrency: market.collateralCurrency, multiplier: market.multiplier, ...(typeof market.contractUnit === 'string' ? { contractUnit: market.contractUnit } : {}), ...(typeof market.comparable === 'boolean' ? { comparable: market.comparable } : {}), receivedAt, sourceTime: range ? Math.floor(range[0] / 1_000) : sourceTime, ...(equity ? { equitySourceUs: range } : {}), transport: 'ws', ...fields };
+  return { id: market.id, exchange: market.exchange, symbol: market.symbol, base: market.base, displayBase: market.displayBase, quoteCurrency: market.quoteCurrency, collateralCurrency: market.collateralCurrency, multiplier: market.multiplier, ...(typeof market.assetClass === 'string' ? { assetClass: market.assetClass } : {}), ...(typeof market.identitySource === 'string' ? { identitySource: market.identitySource } : {}), ...(typeof market.contractUnit === 'string' ? { contractUnit: market.contractUnit } : {}), ...(typeof market.comparable === 'boolean' ? { comparable: market.comparable } : {}), receivedAt, sourceTime: range ? Math.floor(range[0] / 1_000) : sourceTime, ...(equity ? { equitySourceUs: range } : {}), transport: 'ws', ...fields };
 }
 async function request(url, options, fetchImpl, signal) {
   const requestSignal = anySignal([signal], 15_000);
@@ -67,7 +67,9 @@ export async function discoverAdditionalMarkets(exchangeId, { fetchImpl = fetch,
       const takerFeeRate = feePercent !== null && feePercent >= 0 && feePercent <= 10 ? feePercent / 100 : null;
       const contractUnit = knownShare && !share ? `每股口径待复核（资金费档 ${item.funding_premium_multiplier ?? '缺失'}，乘数 ${item.multiplier ?? '缺失'}，报价乘数 ${item.quote_multiplier ?? '缺失'}）`
         : share ? '每股' : crypto ? '每枚' : preipo ? '平台独立 Pre-IPO 规格' : 'rh-Lighter 独立合约规格';
-      return { id: `rh-lighter:${item.symbol}`, exchange: 'rh-lighter', symbol: item.symbol, base, displayBase: item.symbol, quoteCurrency: 'USDG', collateralCurrency: 'USDG', multiplier: 1, fundingIntervalHours: 1, marketId: item.market_id, contractUnit, comparable: share || crypto, takerFeeRate, takerFeeAt: takerFeeRate === null ? null : now, takerFeeSource: takerFeeRate === null ? null : 'rh-lighter-standard' };
+      const assetClass = share ? 'equity' : crypto ? 'crypto' : 'other';
+      const identitySource = share ? 'rh-lighter:verified-equity' : crypto ? 'rh-lighter:verified-crypto' : 'rh-lighter:unverified';
+      return { id: `rh-lighter:${item.symbol}`, exchange: 'rh-lighter', symbol: item.symbol, base, displayBase: item.symbol, quoteCurrency: 'USDG', collateralCurrency: 'USDG', multiplier: 1, assetClass, identitySource, fundingIntervalHours: 1, marketId: item.market_id, contractUnit, comparable: share || crypto, takerFeeRate, takerFeeAt: takerFeeRate === null ? null : now, takerFeeSource: takerFeeRate === null ? null : 'rh-lighter-standard' };
     });
   }
   if (exchangeId === 'entropy') {
@@ -84,7 +86,10 @@ export async function discoverAdditionalMarkets(exchangeId, { fetchImpl = fetch,
         ? 0.00045 * (deployerScale < 1 ? 1 + deployerScale : 2 * deployerScale) * (item.growthMode === 'enabled' ? 0.1 : 1) : null;
       // New markets and market-cap contracts must not collide with unrelated CEX
       // tokens or similarly named per-share products. Review their specs first.
-      return { id: `entropy:${symbol}`, exchange: 'entropy', symbol, ...entropyShareIdentity(symbol), quoteCurrency: 'USDC', collateralCurrency: 'USDC', multiplier: 1, fundingIntervalHours: 1, dex: 'io', takerFeeRate, takerFeeAt: takerFeeRate === null ? null : now, takerFeeSource: takerFeeRate === null ? null : 'entropy-standard' };
+      const identity = entropyShareIdentity(symbol);
+      const assetClass = identity.comparable ? 'equity' : 'other';
+      const identitySource = identity.comparable ? 'entropy:verified-equity' : 'entropy:unverified';
+      return { id: `entropy:${symbol}`, exchange: 'entropy', symbol, ...identity, assetClass, identitySource, quoteCurrency: 'USDC', collateralCurrency: 'USDC', multiplier: 1, fundingIntervalHours: 1, dex: 'io', takerFeeRate, takerFeeAt: takerFeeRate === null ? null : now, takerFeeSource: takerFeeRate === null ? null : 'entropy-standard' };
     });
   }
   throw new Error(`不支持的合约平台: ${exchangeId}`);

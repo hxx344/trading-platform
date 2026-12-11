@@ -3,8 +3,8 @@ import { NATIVE_MANUAL_REFRESH_MIN_MS } from '../dual-leg/native-portfolio.ts';
 import { NATIVE_SYMBOLS } from '../live/native-symbols.ts';
 import type { ModuleHttp, ModuleRequest, ModuleRoute } from '../module-routes.ts';
 
-/** 在原生跨所页面录入下单账户的场所（Hyperliquid 沿用原有的 hl-account 路由）。 */
-export const NATIVE_ACCOUNT_VENUES = ['aster', 'bitget'] as const;
+/** 在原生跨所页面录入下单账户的场所（Hyperliquid 主盘沿用原有的 hl-account 路由）。 */
+export const NATIVE_ACCOUNT_VENUES = ['aster', 'bitget', 'gate', 'lighter', 'rh-lighter', 'hl-xyz'] as const;
 export type NativeAccountVenue = typeof NATIVE_ACCOUNT_VENUES[number];
 
 export interface NativeSpreadHttpViews {
@@ -20,7 +20,7 @@ export interface NativeSpreadHttpViews {
     update(body: unknown): Promise<unknown>;
     remove(body: unknown): Promise<unknown>;
   };
-  /** Aster 与 Bitget 下单账户：视图只含打码标识与状态，不含密钥。 */
+  /** Aster / Bitget / Gate / Lighter / Lighter RH / Hyperliquid XYZ 下单账户：视图只含打码标识与状态，不含密钥。 */
   venueAccounts?: Partial<Record<NativeAccountVenue, {
     view(): unknown;
     update(body: unknown): Promise<unknown>;

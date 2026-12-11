@@ -1,4 +1,4 @@
-import { CEX_VENUES, VENUES, VENUE_SETTLE_ASSET, type CexVenue, type Venue } from '../../src/contracts.ts';
+import { CEX_VENUES, VENUES, VENUE_SETTLE_ASSET, type CexVenue, type SettleAsset, type Venue } from '../../src/contracts.ts';
 import { NATIVE_FUNDING_MAX_PAIRS, parseNativeTicket, type NativeOpenStrategyId, type NativePair } from '../../src/native-contracts.ts';
 import type { NativePositionAssetClass } from '../../src/connector.ts';
 import type { BalanceCurrency, NativeReadSlot, NativeSpreadPositionPair } from '../../src/dual-leg/native-portfolio.ts';
@@ -8,7 +8,7 @@ import { normalizedFunding8h, quoteIsFresh, quotePrice, type PerpetualSpread } f
 import type { PerpetualPriceMode, PerpetualQuote } from '../../src/vendor/perpetual-types.ts';
 import type { ExternalVenueFunding, VarScreenerItem, VarStatsListing } from '../../src/var-screener/model.ts';
 
-export const VENUE_SETTLE: Record<Venue, 'USDT' | 'USDC'> = VENUE_SETTLE_ASSET;
+export const VENUE_SETTLE: Record<Venue, SettleAsset> = VENUE_SETTLE_ASSET;
 
 export interface NativeSpreadImportOptions {
   connected: boolean;
@@ -23,6 +23,30 @@ const venue = (value: string): value is Venue => VENUES.includes(value as Venue)
 function nativeSpreadTicker(base: string, assetClass?: string): string {
   return assetClass === 'equity' && base.startsWith('EQUITY:') ? base.slice(7) : base;
 }
+function nativeTargetVenue(exchange: string, assetClass?: string): Venue | null {
+  if (exchange === 'entropy') return assetClass === 'equity' ? 'hyperliquid' : null;
+  return venue(exchange) ? exchange : null;
+}
+function isVenueExcludedTicker(targetVenue: Venue, ticker: string): boolean {
+  if (targetVenue === 'gate' && ticker === 'EDGE') return true;
+  if (targetVenue === 'lighter' && ticker === 'AI') return true;
+  if (targetVenue === 'rh-lighter' && (ticker === 'OPENAI' || ticker === 'ANTHROPIC' || ticker === 'SHEIN')) return true;
+  return false;
+}
+function matchesVenueCurrency(
+  targetVenue: Venue,
+  quote: Pick<PerpetualQuote, 'quoteCurrency' | 'counterCurrency' | 'settlementCurrency' | 'collateralCurrency'>,
+): boolean {
+  const settle = VENUE_SETTLE_ASSET[targetVenue];
+  // Hyperliquid 主盘标的（除 HYPE/PURR 外）在行情目录中按 USDT 计价、以 USDC 结算；其余场所计价与结算币一致。
+  const quoteOk = quote.quoteCurrency === settle
+    || (targetVenue === 'hyperliquid' && quote.quoteCurrency === 'USDT' && (quote.settlementCurrency === undefined || quote.settlementCurrency === 'USDC'));
+  if (!quoteOk) return false;
+  if (quote.counterCurrency !== undefined && quote.counterCurrency !== settle && !(targetVenue === 'hyperliquid' && quote.counterCurrency === 'USDT')) return false;
+  if (quote.settlementCurrency !== undefined && quote.settlementCurrency !== settle) return false;
+  if (quote.collateralCurrency !== undefined && quote.collateralCurrency !== settle) return false;
+  return true;
+}
 
 export function nativePair(symbol: string, longVenue: string, shortVenue: string): NativePair | null {
   return isNativeSymbol(symbol) && venue(longVenue) && venue(shortVenue) && longVenue !== shortVenue ? { symbol, longVenue, shortVenue } : null;
@@ -35,16 +59,23 @@ export function nativeOpportunity(row: Pick<PerpetualSpread, 'base' | 'long' | '
   const shortClass = row.short.assetClass ?? 'crypto';
   if (longClass !== shortClass) return null;
   const ticker = nativeSpreadTicker(row.base, longClass);
-  const pair = isNativeBase(ticker) ? nativePair(ticker + 'USDT', row.long.exchange, row.short.exchange) : null;
+  const longVenue = nativeTargetVenue(row.long.exchange, longClass);
+  const shortVenue = nativeTargetVenue(row.short.exchange, shortClass);
+  const pair = isNativeBase(ticker) && longVenue && shortVenue ? nativePair(ticker + 'USDT', longVenue, shortVenue) : null;
   if (!pair) return null;
-  if ([row.long, row.short].some(leg => leg.base !== row.base || leg.quoteCurrency !== 'USDT' || leg.symbol !== nativeVenueSymbol(leg.exchange, ticker)
+  const legs = [[row.long, longVenue!], [row.short, shortVenue!]] as const;
+  if (legs.some(([leg, targetVenue]) => leg.base !== row.base
+    || !matchesVenueCurrency(targetVenue, leg)
+    || isVenueExcludedTicker(targetVenue, ticker)
+    || leg.symbol !== nativeVenueSymbol(targetVenue, ticker)
     || leg.delisting || leg.comparable === false || (leg.multiplier ?? 1) !== 1 || leg.contractKind === 'quanto'
     || !(leg.assetClass === undefined || leg.assetClass === 'crypto' || (leg.assetClass === 'equity' && verifiedEquityBase(leg.exchange, leg.symbol) === ticker)))) return null;
   return nativeSpreadHref(pair);
 }
 
 function checkNativeLeg(quote: PerpetualQuote): string | null {
-  if (!venue(quote.exchange)) return '交易所不支持原生';
+  const targetVenue = nativeTargetVenue(quote.exchange, quote.assetClass);
+  if (!targetVenue) return '交易所不支持原生';
   if (quote.multiplier !== 1) return '倍率合约暂不支持';
   const ticker = nativeSpreadTicker(quote.base, quote.assetClass);
   const isCrypto = quote.assetClass === 'crypto';
@@ -52,12 +83,11 @@ function checkNativeLeg(quote: PerpetualQuote): string | null {
   if ((!isCrypto && !isVerifiedEquity) || quote.comparable === false) return '仅支持可比加密或已核对 1:1 股票/ETF 合约';
   if (typeof quote.identitySource !== 'string' || !quote.identitySource.trim()) return '合约身份资料不足';
   if (quote.delisting === true || (typeof quote.delistingAt === 'number' && Number.isFinite(quote.delistingAt) && quote.delistingAt > 0)) return '合约已公告下架';
-  if (quote.quoteCurrency !== 'USDT' || quote.contractKind === 'quanto') return '仅支持 USDT 线性永续';
-  if ((quote.counterCurrency !== undefined && quote.counterCurrency !== 'USDT')
-    || (quote.settlementCurrency !== undefined && quote.settlementCurrency !== 'USDT')
-    || (quote.collateralCurrency !== undefined && quote.collateralCurrency !== 'USDT')) return '结算或计价币非 USDT';
-  if (!isNativeBase(ticker)) return '不在原生永续范围';
-  if (quote.symbol !== nativeVenueSymbol(quote.exchange, ticker)) return '原生合约代码不匹配';
+  if (quote.contractKind === 'quanto') return '暂不支持双币/Quanto 合约';
+  const settle = VENUE_SETTLE_ASSET[targetVenue];
+  if (!matchesVenueCurrency(targetVenue, quote)) return `结算或计价币不符合该场所（须为 ${settle}）`;
+  if (!isNativeBase(ticker) || isVenueExcludedTicker(targetVenue, ticker)) return '不在原生永续范围';
+  if (quote.symbol !== nativeVenueSymbol(targetVenue, ticker)) return '原生合约代码不匹配';
   if (canonicalBase(quote.exchange, ticker) !== ticker) return '别名合约暂不支持';
   if (quote.rawBase !== undefined && (typeof quote.rawBase !== 'string' || quote.rawBase !== ticker)) return '原生币名不匹配';
   return null;
@@ -71,9 +101,11 @@ export function prepareNativeSpreadImport(row: Pick<PerpetualSpread, 'base' | 'l
   const shortProblem = checkNativeLeg(row.short);
   if (shortProblem) return unavailable(`空腿：${shortProblem}`);
   if (row.long.assetClass !== row.short.assetClass) return unavailable('双腿资产类别不一致，不可跨类配对');
-  if (row.long.exchange === row.short.exchange || row.long.base !== row.short.base || row.base !== row.long.base) return unavailable('双腿非同标的跨所组合');
+  const longVenue = nativeTargetVenue(row.long.exchange, row.long.assetClass);
+  const shortVenue = nativeTargetVenue(row.short.exchange, row.short.assetClass);
+  if (!longVenue || !shortVenue || longVenue === shortVenue || row.long.exchange === row.short.exchange || row.long.base !== row.short.base || row.base !== row.long.base) return unavailable('双腿非同标的跨所组合');
   const ticker = nativeSpreadTicker(row.long.base, row.long.assetClass);
-  const pair = nativePair(ticker + 'USDT', row.long.exchange, row.short.exchange);
+  const pair = nativePair(ticker + 'USDT', longVenue, shortVenue);
   if (!pair) return unavailable('组合暂不支持原生跨所');
   for (const [side, quote] of [['多腿', row.long], ['空腿', row.short]] as const) {
     const sourceAt = options.priceMode === 'book' ? quote.bidAskAt : quote.markAt;
@@ -86,8 +118,8 @@ export function prepareNativeSpreadImport(row: Pick<PerpetualSpread, 'base' | 'l
 }
 
 /** Var 筛选「跨所」跳转可选的对手场所。 */
-const SCREENER_PEER_VENUES = [...CEX_VENUES, 'hyperliquid'] as const;
-type ScreenerPeerVenue = CexVenue | 'hyperliquid';
+const SCREENER_PEER_VENUES = [...CEX_VENUES, 'hyperliquid', 'aster', 'bitget', 'gate', 'lighter', 'rh-lighter', 'hl-xyz'] as const;
+type ScreenerPeerVenue = CexVenue | 'hyperliquid' | 'aster' | 'bitget' | 'gate' | 'lighter' | 'rh-lighter' | 'hl-xyz';
 
 export function varScreenerNativeHref(
   item: Pick<VarStatsListing, 'symbol' | 'category' | 'contractType' | 'fundingAnnualized'> & { externalFunding: readonly ExternalVenueFunding[] },
@@ -106,6 +138,7 @@ export function varScreenerNativeHref(
   const eligibleExt = item.externalFunding.flatMap(ext => {
     const peer = ext.venue === 'entropy' ? (isVerifiedEquity ? 'hyperliquid' : null) : ext.venue;
     if (peer === null || !(SCREENER_PEER_VENUES as readonly string[]).includes(peer)) return [];
+    if (isVenueExcludedTicker(peer as ScreenerPeerVenue, item.symbol)) return [];
     if (ext.symbol !== nativeVenueSymbol(peer as ScreenerPeerVenue, item.symbol)) return [];
     if (isVerifiedEquity && verifiedEquityBase(ext.venue, ext.symbol) !== item.symbol) return [];
     return [{ ...ext, peer: peer as ScreenerPeerVenue }];
@@ -176,6 +209,9 @@ export function prepareVarNativeSpreadImport(
   const peer = extVenue === 'entropy' ? (isVerifiedEquity ? 'hyperliquid' : null) : extVenue;
   if (peer === null || !(SCREENER_PEER_VENUES as readonly string[]).includes(peer)) {
     return unavailable('外所暂不支持 Var 原生跨所');
+  }
+  if (isVenueExcludedTicker(peer as ScreenerPeerVenue, varItem.symbol)) {
+    return unavailable('该外所同名合约标的与通用永续不同');
   }
   if (extQuote.delisting === true || (typeof extQuote.delistingAt === 'number' && Number.isFinite(extQuote.delistingAt) && extQuote.delistingAt > 0)) {
     return unavailable('外所合约已公告下架');
@@ -333,6 +369,7 @@ const CURRENCY_LABELS: Record<BalanceCurrency, string> = {
   USDT: 'USDT',
   USD: 'USD 联合估值',
   USDC: 'USDC',
+  USDG: 'USDG',
 };
 
 export function balanceCurrencyLabel(currency: BalanceCurrency): string {

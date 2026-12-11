@@ -74,8 +74,8 @@ export function readSourceGraph(root: string): Map<string, Dependencies> {
     if (!entry.isFile() || !implementation.test(entry.name) || declaration.test(entry.name)) continue;
     const path = join(entry.parentPath, entry.name);
     const file = relative(root, path).split(sep).join('/');
-    // CI generates the pinned Go runtime alongside the WASM. It is shipped and fingerprinted by the DEX packager.
-    if (file === 'src/varlighter/signer/wasm_exec.js') continue;
+    // CI generates the pinned Go runtime alongside the WASM. It is shipped and fingerprinted by the executor and DEX packager.
+    if (file === 'src/core/lighter-signer/wasm_exec.js') continue;
     graph.set(file, readDependencies(file, readFileSync(path, 'utf8')));
   }
   return graph;

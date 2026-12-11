@@ -111,8 +111,10 @@ export interface CexWickSetupConflicts {
   platformBitgetApiKey?: string;
   oilBinanceBinding?: AccountBinding;
   oilBinanceApiKey?: string;
-  /** Cross-check other configured exchange keys (e.g. oil Binance vs dedicated). */
+  /** Cross-check other configured exchange keys (e.g. oil Binance vs dedicated, native-spread Gate vs cex-wick Gate). */
   otherBinanceApiKeys?: readonly string[];
+  otherGateApiKeys?: readonly string[];
+  otherGateAccountIds?: readonly string[];
 }
 
 export type LastAccountInfo = WickAccountHint;
@@ -598,7 +600,13 @@ export function checkStoredCredentialsConflicts(
         throw new ContractError(400, 'shared_gate_account', '独立 Gate 账户 UID 与平台账户相同；如需共用请选择「复用平台账户」');
       }
       if (conflicts.platformGateApiKey && conflicts.platformGateApiKey === creds.gate.apiKey) {
-        throw new Error('独立 Gate API Key 不能与平台 Gate 账户相同');
+        throw new ContractError(400, 'shared_gate_key', '独立 Gate API Key 不能与平台 Gate 账户相同');
+      }
+      if (conflicts.otherGateAccountIds?.includes(creds.gate.accountId)) {
+        throw new ContractError(400, 'shared_gate_account', '独立 Gate 账户 UID 与「原生跨所套利」Gate 账户冲突，请使用独立的 Gate 子账户');
+      }
+      if (creds.gate.apiKey && conflicts.otherGateApiKeys?.includes(creds.gate.apiKey)) {
+        throw new ContractError(400, 'shared_gate_key', '独立 Gate API Key 与「原生跨所套利」Gate 账户冲突，请使用专用 API Key');
       }
     }
   }
@@ -700,6 +708,9 @@ export function parseCexWickSetupDraft(
       const apiSecret = typeof g.apiSecret === 'string' ? g.apiSecret.trim() : '';
       if (!gateCredentialsValid({ apiKey, apiSecret })) {
         throw new ContractError(400, 'invalid_gate_credentials', 'Gate API Key 或 Secret 格式无效');
+      }
+      if (conflicts.otherGateApiKeys?.includes(apiKey)) {
+        throw new ContractError(400, 'shared_gate_key', '独立 Gate API Key 与「原生跨所套利」Gate 账户冲突，请使用专用 API Key');
       }
       gate = { present: true, source: 'dedicated', accountName, credentials: { apiKey, apiSecret } };
     }

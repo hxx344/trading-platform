@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# 从固定的源码提交编译 Lighter 交易签名器（WASM），放进 src/varlighter/signer/：
+# 从固定的源码提交编译 Lighter 交易签名器（WASM），放进 src/core/lighter-signer/：
 #   lighter-signer.wasm  elliottech/lighter-go 的 ./wasm/（Apache-2.0），GOOS=js GOARCH=wasm
 #   wasm_exec.js         同一 Go 版本自带的 $(go env GOROOT)/lib/wasm/wasm_exec.js
 # 两个文件都不进仓库（.gitignore），也不下载任何预编译产物；仓库里只提交它们的 sha256（同目录 SHA256SUMS）。
 # 文件已在且与 SHA256SUMS 一致时直接成功返回（不需要 Go）。否则用固定版本的 Go 重新编译并核对：
-#   - 一致：装入 src/varlighter/signer/，返回 0；
+#   - 一致：装入 src/core/lighter-signer/，返回 0；
 #   - 不一致：打印实际值，返回 1，不装入；
 #   - SHA256SUMS 仍是占位（64 个 0）：照常编译，醒目打印两行实际的「sha256  文件名」，返回 3，不装入。
 #     把这两行抄进 SHA256SUMS 提交后再运行。
@@ -25,7 +25,7 @@ fi
 [[ $# -eq 0 ]] || { echo "未知参数：$*" >&2; exit 2; }
 
 root=$(cd "$(dirname "$0")/.." && pwd)
-dest=$root/src/varlighter/signer
+dest=$root/src/core/lighter-signer
 sums=$dest/SHA256SUMS
 placeholder=0000000000000000000000000000000000000000000000000000000000000000
 
@@ -93,12 +93,12 @@ actual() {
 if [[ $pending -eq 1 ]]; then
   {
     echo
-    echo 'src/varlighter/signer/SHA256SUMS 仍是占位。把下面两行原样写进该文件并提交，然后重新运行：'
+    echo 'src/core/lighter-signer/SHA256SUMS 仍是占位。把下面两行原样写进该文件并提交，然后重新运行：'
     actual
     echo
   } >&2
   if [[ -n ${GITHUB_STEP_SUMMARY:-} ]]; then
-    { echo '### Lighter 签名器 sha256（写进 src/varlighter/signer/SHA256SUMS）'; echo '```'; printf '%s  %s\n' "$got_wasm" lighter-signer.wasm "$got_js" wasm_exec.js; echo '```'; } >>"$GITHUB_STEP_SUMMARY"
+    { echo '### Lighter 签名器 sha256（写进 src/core/lighter-signer/SHA256SUMS）'; echo '```'; printf '%s  %s\n' "$got_wasm" lighter-signer.wasm "$got_js" wasm_exec.js; echo '```'; } >>"$GITHUB_STEP_SUMMARY"
   fi
   exit 3
 fi
@@ -106,7 +106,7 @@ fi
 if [[ $got_wasm != "$want_wasm" || $got_js != "$want_js" ]]; then
   {
     echo
-    echo '编译结果与 src/varlighter/signer/SHA256SUMS 不一致，未装入。登记值：'
+    echo '编译结果与 src/core/lighter-signer/SHA256SUMS 不一致，未装入。登记值：'
     printf '%s  %s\n' "$want_wasm" lighter-signer.wasm "$want_js" wasm_exec.js
     actual
     echo

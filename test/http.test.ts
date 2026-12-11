@@ -73,9 +73,13 @@ test('HTTP：正确令牌 303 下发按端口命名的会话 cookie；登录后�
   assert.equal((await fetch(base + '/api/native-spread/hl-account')).status, 401);
   assert.equal((await fetch(base + '/api/native-spread/aster-account')).status, 401);
   assert.equal((await fetch(base + '/api/native-spread/bitget-account')).status, 401);
+  assert.equal((await fetch(base + '/api/native-spread/gate-account')).status, 401);
+  assert.equal((await fetch(base + '/api/native-spread/lighter-account')).status, 401);
+  assert.equal((await fetch(base + '/api/native-spread/rh-lighter-account')).status, 401);
+  assert.equal((await fetch(base + '/api/native-spread/hl-xyz-account')).status, 401);
   assert.equal((await fetch(base + '/api/native-spread/symbols')).status, 401);
   assert.equal((await fetch(base + '/api/native-spread/details')).status, 401);
-  for (const path of ['preview', 'start', 'stop', 'request-status', 'refresh', 'var-session', 'var-session/refresh', 'var-session/remove', 'hl-account', 'hl-account/remove', 'aster-account', 'aster-account/remove', 'bitget-account', 'bitget-account/remove']) {
+  for (const path of ['preview', 'start', 'stop', 'request-status', 'refresh', 'var-session', 'var-session/refresh', 'var-session/remove', 'hl-account', 'hl-account/remove', 'aster-account', 'aster-account/remove', 'bitget-account', 'bitget-account/remove', 'gate-account', 'gate-account/remove', 'lighter-account', 'lighter-account/remove', 'rh-lighter-account', 'rh-lighter-account/remove', 'hl-xyz-account', 'hl-xyz-account/remove']) {
     assert.equal((await post(base, '/api/native-spread/' + path, {}, {})).status, 401);
     assert.equal((await fetch(base + '/api/native-spread/' + path, { method: 'POST', headers: { cookie } })).status, 403);
   }

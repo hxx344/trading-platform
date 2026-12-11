@@ -8,6 +8,7 @@ import { isRecord } from './http.ts';
 import { createVenueAccountStore, maskAddress, type VenueAccountBaseOptions } from './venue-account-store.ts';
 
 export const HYPERLIQUID_ACCOUNT_FILE = 'hyperliquid-account.json';
+export const HL_XYZ_ACCOUNT_FILE = 'hl-xyz-account.json';
 const MAX_BYTES = 4_096;
 /** 两次保存至少隔这么久：每次保存都要向 Hyperliquid 核对授权。 */
 export const HYPERLIQUID_SAVE_INTERVAL_MS = 3_000;
@@ -103,19 +104,48 @@ type HyperliquidVerified = { agent: string; validUntil: number };
 export interface HyperliquidAccountOptions extends VenueAccountBaseOptions<HyperliquidAccountTarget> {
   /** 向 Hyperliquid 核对授权；抛 HyperliquidAgentDenied 表示明确不成立，其他错误表示暂时无法核实。 */
   verify: (key: HyperliquidInput, signal: AbortSignal) => Promise<HyperliquidVerified>;
+  /** 账户文件名；默认 hyperliquid-account.json。 */
+  fileName?: string;
+  /** 日志与错误提示使用的场所名；默认 Hyperliquid。 */
+  venueName?: string;
+  /** 跨场所/跨模块账户与 API 钱包冲突检测；返回非空冲突原因时拒绝保存（409 hl_account_reserved）并在运行期停用。 */
+  reserved?: (candidate: { address: string; agent: string }) => string | null;
 }
 export type HyperliquidAccount = ReturnType<typeof createHyperliquidAccount>;
 
-export function createHyperliquidAccount({ verify, ...base }: HyperliquidAccountOptions) {
+export function createHyperliquidAccount({
+  verify,
+  fileName = HYPERLIQUID_ACCOUNT_FILE,
+  venueName = 'Hyperliquid',
+  reserved,
+  ...base
+}: HyperliquidAccountOptions) {
+  let pending: { address: string; agent: string | null } | null = null;
   const lowerAddress = (value: unknown, name: string): string => {
     const text = typeof value === 'string' ? value.trim().toLowerCase() : '';
     if (!ADDRESS.test(text)) throw new ContractError(400, 'hl_account', `${name}须为 0x 开头的 40 位十六进制地址`);
     return text;
   };
-  return createVenueAccountStore<Saved, HyperliquidKey, HyperliquidAccountView, HyperliquidAccountTarget, HyperliquidInput, HyperliquidVerified>({
+  const deriveAgent = (privateKey: string): string | null => {
+    try { return addressOf(privateKey).toLowerCase(); } catch { return null; }
+  };
+  const conflictReason = (candidate: { address: string; agent: string }): string | null => {
+    if (!reserved) return null;
+    try {
+      const reason = reserved(candidate);
+      return typeof reason === 'string' && reason.trim() ? reason.trim() : null;
+    } catch {
+      return `${venueName} 账户冲突校验暂时不可用`;
+    }
+  };
+  const assertNotReserved = (candidate: { address: string; agent: string }): void => {
+    const reason = conflictReason(candidate);
+    if (reason) throw new ContractError(409, 'hl_account_reserved', reason);
+  };
+  const store = createVenueAccountStore<Saved, HyperliquidKey, HyperliquidAccountView, HyperliquidAccountTarget, HyperliquidInput, HyperliquidVerified>({
     ...base,
-    venueName: 'Hyperliquid',
-    fileName: HYPERLIQUID_ACCOUNT_FILE,
+    venueName,
+    fileName,
     maxBytes: MAX_BYTES,
     saveIntervalMs: HYPERLIQUID_SAVE_INTERVAL_MS,
     codes: { rate: 'hl_account_rate', denied: 'hl_agent', unavailable: 'hl_unavailable', changed: 'hl_account_changed', remove: 'hl_account_remove' },
@@ -126,10 +156,16 @@ export function createHyperliquidAccount({ verify, ...base }: HyperliquidAccount
     toTarget: state => state ? { action: 'register', address: state.address, credentialVersion: state.credentialVersion } : { action: 'unregister' },
     toCredentials: (state, nowMs) => {
       if (nowMs >= state.validUntil) return null;
+      if (conflictReason({ address: state.address, agent: state.agent })) return null;
       const { address, master, privateKey, credentialVersion, validUntil } = state;
       return { address, ...(master === undefined ? {} : { master }), privateKey, credentialVersion, validUntil };
     },
-    extraError: (state, nowMs) => state !== null && nowMs >= state.validUntil ? 'API 钱包授权已过期，请在 Hyperliquid 重新授权后保存新的私钥。' : '',
+    extraError: (state, nowMs) => {
+      if (state === null) return '';
+      if (nowMs >= state.validUntil) return 'API 钱包授权已过期，请在 Hyperliquid 重新授权后保存新的私钥。';
+      const conflict = conflictReason({ address: state.address, agent: state.agent });
+      return conflict ? `${conflict}，该账户已停用。` : '';
+    },
     buildView: ({ state, syncStatus, error, nowMs }) => {
       const expired = state !== null && nowMs >= state.validUntil;
       return {
@@ -149,13 +185,57 @@ export function createHyperliquidAccount({ verify, ...base }: HyperliquidAccount
       if (master !== undefined && master === address) throw new ContractError(400, 'hl_account', '子账户地址不能与所属主账户相同；主账户自己下单时不要填主账户地址');
       return { address, ...(master === undefined ? {} : { master }), privateKey };
     },
+    wrapUpdate: async (input, run) => {
+      pending = { address: input.address, agent: deriveAgent(input.privateKey) };
+      try { await run(); } finally { pending = null; }
+    },
+    beforeRateLimit: input => {
+      const agent = deriveAgent(input.privateKey);
+      if (agent !== null) assertNotReserved({ address: input.address, agent });
+    },
     verifyInput: verify,
     isDeniedError: error => error instanceof HyperliquidAgentDenied,
+    afterVerify: (input, verified) => {
+      assertNotReserved({ address: input.address, agent: verified.agent });
+    },
     buildSaved: (input, verified, credentialVersion, updatedAt) => ({
       version: 1, credentialVersion, address: input.address, ...(input.master === undefined ? {} : { master: input.master }),
       privateKey: input.privateKey, agent: verified.agent, validUntil: verified.validUntil, updatedAt,
     }),
-    formatLoadedLog: state => `原生跨所：已载入数据目录中的 Hyperliquid 账户（${maskAddress(state.address)}，凭据版本 ${state.credentialVersion}）`,
-    formatSavedLog: (state, verified) => `原生跨所：已保存 Hyperliquid 账户（${maskAddress(state.address)}，凭据版本 ${state.credentialVersion}，授权到期 ${new Date(verified.validUntil).toISOString()}）`,
-  }).account;
+    formatLoadedLog: state => `原生跨所：已载入数据目录中的 ${venueName} 账户（${maskAddress(state.address)}，凭据版本 ${state.credentialVersion}）`,
+    formatSavedLog: (state, verified) => `原生跨所：已保存 ${venueName} 账户（${maskAddress(state.address)}，凭据版本 ${state.credentialVersion}，授权到期 ${new Date(verified.validUntil).toISOString()}）`,
+  });
+  return {
+    ...store.account,
+    /** 当前已加载及正在保存中的交易账户地址与 API 钱包地址（小写，去重），不做冲突过滤，供其他 Hyperliquid 模块互查冲突。 */
+    addresses(): string[] {
+      const current = store.currentState();
+      const items: string[] = [];
+      if (current) items.push(current.address, current.agent);
+      if (pending) {
+        items.push(pending.address);
+        if (pending.agent) items.push(pending.agent);
+      }
+      return [...new Set(items)];
+    },
+    /** 正在保存中的预占地址（交易账户地址与 API 钱包地址，小写，去重），用于并发保存互斥检查。 */
+    pendingAddresses(): string[] {
+      if (!pending) return [];
+      return [...new Set(pending.agent ? [pending.address, pending.agent] : [pending.address])];
+    },
+  };
+}
+
+export type HlXyzAccountOptions = Omit<HyperliquidAccountOptions, 'fileName' | 'venueName'> & {
+  fileName?: string;
+  venueName?: string;
+};
+export type HlXyzAccount = ReturnType<typeof createHlXyzAccount>;
+
+export function createHlXyzAccount(options: HlXyzAccountOptions) {
+  return createHyperliquidAccount({
+    fileName: HL_XYZ_ACCOUNT_FILE,
+    venueName: 'Hyperliquid XYZ',
+    ...options,
+  });
 }

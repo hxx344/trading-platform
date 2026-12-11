@@ -4,7 +4,7 @@
 import { anySignal } from '../any-signal.mjs';
 import type { VenueConnector } from '../connector.ts';
 import {
-  VENUES, VENUE_NAMES, VENUE_SETTLE_ASSET, exactKeys, oneOf, reject, type AccountBinding, type Instrument, type Venue,
+  VENUES, VENUE_NAMES, VENUE_SETTLE_ASSET, exactKeys, oneOf, reject, type AccountBinding, type Instrument, type SettleAsset, type Venue,
 } from '../contracts.ts';
 import { add, cmp, decimal, fromUnits, isZero, mul, sub, units } from '../decimal.ts';
 import { exchange, type FetchLike } from '../live/http.ts';
@@ -53,7 +53,7 @@ export interface LegFundingDetail {
 }
 
 export interface LegSpecDetail {
-  settleAsset: 'USDT' | 'USDC';
+  settleAsset: SettleAsset;
   contractSize: string | null;
   quantityStep: string | null;
   minQuantity: string | null;
@@ -95,7 +95,7 @@ export interface NativeLegDetail {
   venue: Venue;
   venueName: string;
   venueSymbol: string;
-  settleAsset: 'USDT' | 'USDC';
+  settleAsset: SettleAsset;
   bound: boolean;
   bid: string | null;
   ask: string | null;
@@ -189,7 +189,11 @@ export interface PerpetualQuoteSnapshot {
   contractKind?: 'linear' | 'quanto';
 }
 
-/** Aster 与 Bitget 的公开行情读取：合约名用原生合约名（如 BTCUSDT），价格与数量是十进制字符串。 */
+/** 非三家主 CEX 与非 Var/主盘 Hyperliquid 的公开行情读取：合约名用原生合约名（如 BTCUSDT），价格与数量是十进制字符串。 */
+export type ExternalMarketVenue = 'aster' | 'bitget' | 'gate' | 'lighter' | 'rh-lighter' | 'hl-xyz';
+export const EXTERNAL_MARKET_VENUES: readonly ExternalMarketVenue[] = ['aster', 'bitget', 'gate', 'lighter', 'rh-lighter', 'hl-xyz'];
+export const isExternalMarketVenue = (venue: Venue): venue is ExternalMarketVenue => (EXTERNAL_MARKET_VENUES as readonly string[]).includes(venue);
+
 export interface NativeVenueMarket {
   contract(symbol: string, signal: AbortSignal, maxAgeMs?: number): Promise<{
     markPrice: string | null; indexPrice: string | null;
@@ -204,7 +208,7 @@ export interface NativeSpreadDetailsDeps {
   variationalSession: Pick<VariationalSession, 'tradingCredentials'>;
   /** Hyperliquid 的公开行情读取（盘口、标记价、资金费）；不给时 Hyperliquid 腿只有合约规格与持仓。 */
   hyperliquidMarket?: Pick<HyperliquidMarket, 'contract' | 'book'>;
-  venueMarkets?: Partial<Record<'aster' | 'bitget', NativeVenueMarket>>;
+  venueMarkets?: Partial<Record<ExternalMarketVenue, NativeVenueMarket>>;
   connectors: ReadonlyMap<Venue, VenueConnector> | readonly VenueConnector[];
   accounts: () => readonly AccountBinding[];
   perpetualQuotes?: () => readonly PerpetualQuoteSnapshot[];
@@ -648,7 +652,7 @@ export function createNativeSpreadDetails(deps: NativeSpreadDetailsDeps) {
           ]);
           return { kind: 'hyperliquid' as const, bookRes, contractRes };
         }
-        if (venue === 'aster' || venue === 'bitget') {
+        if (isExternalMarketVenue(venue)) {
           const market = deps.venueMarkets?.[venue];
           const unavailable = (): Promise<never> => Promise.reject(new Error('行情读取未启用'));
           const [bookRes, contractRes] = await Promise.allSettled([
@@ -1336,7 +1340,7 @@ export function createNativeSpreadDetails(deps: NativeSpreadDetailsDeps) {
 
     const crossSettlement = long.settleAsset !== short.settleAsset;
     const settlementNote = crossSettlement
-      ? `${long.venueName} 以 ${long.settleAsset} 结算，${short.venueName} 以 ${short.settleAsset} 结算；跨币结算存在 USDC/USDT 轻微汇率基差与各自保证金独立占用`
+      ? `${long.venueName} 以 ${long.settleAsset} 结算，${short.venueName} 以 ${short.settleAsset} 结算；跨币结算存在 ${long.settleAsset}/${short.settleAsset} 轻微汇率基差与各自保证金独立占用`
       : `两腿均以 ${long.settleAsset} 结算`;
 
     return {

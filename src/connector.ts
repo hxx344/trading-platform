@@ -303,7 +303,7 @@ export interface NativePositionRow {
   leverage?: string | null;
   liquidationPrice?: string | null;
   updatedAt?: number | null;
-  quoteCurrency: 'USDT' | 'USDC';
+  quoteCurrency: 'USDT' | 'USDC' | 'USDG';
   marginMode: 'cross' | 'isolated' | null;
 }
 export interface NativePositionsSnapshot { venue: Venue; accountId: string; positions: NativePositionRow[]; receivedAt: number }
@@ -311,7 +311,7 @@ export interface NativePositionsSnapshot { venue: Venue; accountId: string; posi
 export interface AccountBalanceSnapshot {
   venue: Venue;
   accountId: string;
-  currency: 'USDT' | 'USD' | 'USDC';
+  currency: 'USDT' | 'USD' | 'USDC' | 'USDG';
   equity: string;
   available: string | null;
   walletBalance: string | null;

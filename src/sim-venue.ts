@@ -62,7 +62,7 @@ export class SimulatedVenue implements VenueConnector {
       maxClientOrderIdLength: clientOrderId ? 36 : 0,
       requestValidityMs,
       ...(venue === 'bybit' ? { chase: true as const } : !isCexVenue(venue) ? {} : { postOnly: true as const }),
-      ...(venue === 'variational' ? { cancelable: false } : {}),
+      ...(venue === 'variational' || venue === 'lighter' || venue === 'rh-lighter' ? { cancelable: false } : {}),
     };
   }
 
@@ -293,11 +293,14 @@ export class SimulatedVenue implements VenueConnector {
     const equity = add(account.walletBalance, upl);
     const initialMargin = mul(notional, '0.1'), maintMargin = mul(notional, '0.005');
     const free = sub(equity, initialMargin), available = cmp(free, '0') > 0 ? free : '0';
-    const currency: AccountBalanceSnapshot['currency'] = this.venue === 'variational' || this.venue === 'hyperliquid'
-      ? 'USDC'
-      : this.venue === 'bybit' || binding.accountMode === 'portfolio-margin' || binding.accountMode === 'unified'
-        ? 'USD'
-        : 'USDT';
+    const settle = VENUE_SETTLE_ASSET[this.venue];
+    const currency: AccountBalanceSnapshot['currency'] = settle === 'USDG'
+      ? 'USDG'
+      : settle === 'USDC'
+        ? 'USDC'
+        : this.venue === 'bybit' || binding.accountMode === 'portfolio-margin' || binding.accountMode === 'unified'
+          ? 'USD'
+          : 'USDT';
     return {
       venue: this.venue, accountId: account.accountId, currency,
       equity, available: this.venue === 'variational' ? null : available,

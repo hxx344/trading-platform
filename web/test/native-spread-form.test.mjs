@@ -27,9 +27,45 @@ test('原生机会保留两所真实合约与方向，排除别名、倍数和�
   const kaitoLong = { exchange: 'bybit', symbol: 'KAITOUSDT', base: 'KAITO', quoteCurrency: 'USDT' };
   const kaitoShort = { exchange: 'okx', symbol: 'KAITO-USDT-SWAP', base: 'KAITO', quoteCurrency: 'USDT' };
   assert.deepEqual(parseRoute(nativeOpportunity({ base: 'KAITO', long: kaitoLong, short: kaitoShort })), { page: 'native-spread', pair: { symbol: 'KAITOUSDT', longVenue: 'bybit', shortVenue: 'okx' } });
-  for (const change of [{ exchange: 'gate' }, { multiplier: 1000 }, { symbol: 'BTCPUSDT' }, { comparable: false }, { quoteCurrency: 'USDC' }, { delisting: true }]) {
+  for (const change of [{ exchange: 'kraken' }, { multiplier: 1000 }, { symbol: 'BTCPUSDT' }, { comparable: false }, { quoteCurrency: 'USDC' }, { delisting: true }]) {
     assert.equal(nativeOpportunity({ ...row, short: { ...short, ...change } }), null);
   }
+  // 开放 Hyperliquid（含主盘 USDT 计价/USDC 结算口径与 Entropy io: 股票）、Gate、Lighter、Lighter RH 机会带入，并排除场所特有冲突标的。
+  assert.equal(nativeOpportunity({
+    base: 'BTC',
+    long: { exchange: 'hyperliquid', symbol: 'BTC', base: 'BTC', quoteCurrency: 'USDT', settlementCurrency: 'USDC' },
+    short: { exchange: 'binance', symbol: 'BTCUSDT', base: 'BTC', quoteCurrency: 'USDT' },
+  }), '#/native-spread/BTCUSDT/hyperliquid/binance');
+  assert.equal(nativeOpportunity({
+    base: 'HYPE',
+    long: { exchange: 'hyperliquid', symbol: 'HYPE', base: 'HYPE', quoteCurrency: 'USDC', settlementCurrency: 'USDC' },
+    short: { exchange: 'gate', symbol: 'HYPE_USDT', base: 'HYPE', quoteCurrency: 'USDT' },
+  }), '#/native-spread/HYPEUSDT/hyperliquid/gate');
+  assert.equal(nativeOpportunity({
+    base: 'BTC',
+    long: { exchange: 'lighter', symbol: 'BTC', base: 'BTC', quoteCurrency: 'USDC' },
+    short: { exchange: 'rh-lighter', symbol: 'BTC', base: 'BTC', quoteCurrency: 'USDG' },
+  }), '#/native-spread/BTCUSDT/lighter/rh-lighter');
+  assert.equal(nativeOpportunity({
+    base: 'EQUITY:NVDA',
+    long: { exchange: 'entropy', symbol: 'io:NVDA', base: 'EQUITY:NVDA', rawBase: 'NVDA', quoteCurrency: 'USDC', assetClass: 'equity' },
+    short: { exchange: 'rh-lighter', symbol: 'NVDA', base: 'EQUITY:NVDA', rawBase: 'NVDA', quoteCurrency: 'USDG', assetClass: 'equity' },
+  }), '#/native-spread/NVDAUSDT/hyperliquid/rh-lighter');
+  assert.equal(nativeOpportunity({
+    base: 'EDGE',
+    long: { exchange: 'gate', symbol: 'EDGE_USDT', base: 'EDGE', quoteCurrency: 'USDT' },
+    short: { exchange: 'binance', symbol: 'EDGEUSDT', base: 'EDGE', quoteCurrency: 'USDT' },
+  }), null, 'Gate EDGE 标的与通用永续不同须排除');
+  assert.equal(nativeOpportunity({
+    base: 'AI',
+    long: { exchange: 'lighter', symbol: 'AI', base: 'AI', quoteCurrency: 'USDC' },
+    short: { exchange: 'binance', symbol: 'AIUSDT', base: 'AI', quoteCurrency: 'USDT' },
+  }), null, 'Lighter AI 须排除');
+  assert.equal(nativeOpportunity({
+    base: 'OPENAI',
+    long: { exchange: 'rh-lighter', symbol: 'OPENAI', base: 'OPENAI', quoteCurrency: 'USDG' },
+    short: { exchange: 'binance', symbol: 'OPENAIUSDT', base: 'OPENAI', quoteCurrency: 'USDT' },
+  }), null, 'Lighter RH Pre-IPO 须排除');
   assert.equal(nativeOpportunity({ base: 'EQUITY:INTC', long: { exchange: 'binance', symbol: 'INTCUSDT', base: 'EQUITY:INTC', rawBase: 'INTC', quoteCurrency: 'USDT', assetClass: 'equity' }, short: { exchange: 'okx', symbol: 'INTC-USDT-SWAP', base: 'EQUITY:INTC', rawBase: 'INTC', quoteCurrency: 'USDT', assetClass: 'equity' } }), '#/native-spread/INTCUSDT/binance/okx');
   assert.equal(nativeOpportunity({ base: 'EQUITY:AMD', long: { exchange: 'binance', symbol: 'AMDUSDT', base: 'EQUITY:AMD', quoteCurrency: 'USDT', assetClass: 'equity' }, short: { exchange: 'bybit', symbol: 'AMDSTOCKUSDT', base: 'EQUITY:AMD', quoteCurrency: 'USDT', assetClass: 'equity' } }), null);
   assert.equal(nativeOpportunity({ base: 'INTC', long: { exchange: 'binance', symbol: 'INTCUSDT', base: 'INTC', quoteCurrency: 'USDT', assetClass: 'equity' }, short: { exchange: 'bybit', symbol: 'INTCUSDT', base: 'INTC', quoteCurrency: 'USDT', assetClass: 'crypto' } }), null);
@@ -45,6 +81,7 @@ test('prepareNativeSpreadImport 支持主流与动态 USDT 永续合约并保留
     ['1INCH', 'okx', '1INCH-USDT-SWAP', 'bybit', '1INCHUSDT', {}],
     ['EQUITY:INTC', 'binance', 'INTCUSDT', 'bybit', 'INTCUSDT', { assetClass: 'equity', rawBase: 'INTC' }],
     ['INTC', 'okx', 'INTC-USDT-SWAP', 'binance', 'INTCUSDT', { assetClass: 'equity', rawBase: 'INTC' }],
+    ['BTC', 'gate', 'BTC_USDT', 'binance', 'BTCUSDT', {}],
   ]) {
     const row = spreadRow(quote(longEx, longSym, { base, ...extra }), quote(shortEx, shortSym, { base, ...extra }));
     const res = prepare(row);
@@ -54,6 +91,18 @@ test('prepareNativeSpreadImport 支持主流与动态 USDT 永续合约并保留
     assert.equal(res.href, `#/native-spread/${ticker}USDT/${longEx}/${shortEx}`);
     assert.deepEqual(parseRoute(res.href), { page: 'native-spread', pair: res.pair });
   }
+  assert.equal(prepare(spreadRow(
+    quote('hyperliquid', 'BTC', { base: 'BTC', quoteCurrency: 'USDT', settlementCurrency: 'USDC' }),
+    quote('rh-lighter', 'BTC', { base: 'BTC', quoteCurrency: 'USDG' }),
+  )).href, '#/native-spread/BTCUSDT/hyperliquid/rh-lighter');
+  assert.equal(prepare(spreadRow(
+    quote('lighter', 'ARB', { base: 'ARB', quoteCurrency: 'USDC' }),
+    quote('gate', 'ARB_USDT', { base: 'ARB', quoteCurrency: 'USDT' }),
+  )).href, '#/native-spread/ARBUSDT/lighter/gate');
+  assert.equal(prepare(spreadRow(
+    quote('entropy', 'io:NVDA', { base: 'EQUITY:NVDA', rawBase: 'NVDA', quoteCurrency: 'USDC', assetClass: 'equity' }),
+    quote('lighter', 'NVDA', { base: 'EQUITY:NVDA', rawBase: 'NVDA', quoteCurrency: 'USDC', assetClass: 'equity' }),
+  )).href, '#/native-spread/NVDAUSDT/hyperliquid/lighter');
   const crossClass = spreadRow(
     quote('binance', 'INTCUSDT', { base: 'INTC', assetClass: 'equity' }),
     quote('bybit', 'INTCUSDT', { base: 'INTC', assetClass: 'crypto' }),
@@ -75,9 +124,12 @@ test('prepareNativeSpreadImport 拒绝未配置账户、非原生所、专用合
   assert.equal(prepare(spreadRow(), { connected: false }).pair, null);
   assert.match(prepare(spreadRow(), { connected: false }).reason, /未配置/);
   for (const patch of [
-    { exchange: 'gate', symbol: 'ARB_USDT' },
-    { exchange: 'hyperliquid', symbol: 'ARB', quoteCurrency: 'USDC' },
-    { exchange: 'lighter', symbol: 'ARB', quoteCurrency: 'USDC' },
+    { exchange: 'kraken', symbol: 'ARBUSD' },
+    { exchange: 'gate', symbol: 'ARB_USDT', quoteCurrency: 'USDC' },
+    { exchange: 'lighter', symbol: 'ARB', quoteCurrency: 'USDT' },
+    { exchange: 'rh-lighter', symbol: 'ARB', quoteCurrency: 'USDC' },
+    { exchange: 'gate', symbol: 'EDGE_USDT', base: 'EDGE' },
+    { exchange: 'lighter', symbol: 'AI', base: 'AI', quoteCurrency: 'USDC' },
     { multiplier: 1000 },
     { multiplier: undefined },
     { assetClass: 'equity' },
@@ -167,7 +219,15 @@ test('Var 筛选跳转链接：支持 1:1 加密与已核对 1:1 股票/ETF 永�
     externalFunding: [{ venue: 'okx', symbol: 'WIF-USDT-SWAP', annualized: 0.45, rate: 0.0004, intervalHours: 8, nextAt: null }],
   }), '#/native-spread/WIFUSDT/variational/okx');
   assert.equal(varScreenerNativeHref({ ...baseItem, fundingIntervalS: null }), '#/native-spread/KAITOUSDT/variational/okx');
-  assert.equal(varScreenerNativeHref(baseItem, 'gate'), null);
+  assert.equal(varScreenerNativeHref(baseItem, 'kraken'), null);
+  assert.equal(varScreenerNativeHref({
+    ...baseItem,
+    externalFunding: [{ venue: 'gate', symbol: 'KAITO_USDT', annualized: 0.5, rate: 0.0005, intervalHours: 8, nextAt: null }],
+  }, 'gate'), '#/native-spread/KAITOUSDT/variational/gate');
+  assert.equal(varScreenerNativeHref({
+    ...baseItem,
+    externalFunding: [{ venue: 'rh-lighter', symbol: 'KAITO', annualized: -0.1, rate: -0.00001, intervalHours: 1, nextAt: null }],
+  }, 'rh-lighter'), '#/native-spread/KAITOUSDT/rh-lighter/variational');
   assert.equal(varScreenerNativeHref({
     ...baseItem,
     symbol: 'INTC',
@@ -261,7 +321,7 @@ test('原生组合状态判定、数值格式化、带入平仓、币种标签�
   assert.equal(nativeMarginModeLabel('portfolio-margin'), '组合保证金');
   assert.equal(nativeMarginModeLabel('one-way'), '单向全仓');
   assert.deepEqual(['crypto', 'equity', 'other'].map(nativeAssetClassLabel), ['加密永续', '股票/ETF', '其他永续']);
-  assert.deepEqual(['USDT', 'USD', 'USDC'].map(balanceCurrencyLabel), ['USDT', 'USD 联合估值', 'USDC']);
+  assert.deepEqual(['USDT', 'USD', 'USDC', 'USDG'].map(balanceCurrencyLabel), ['USDT', 'USD 联合估值', 'USDC', 'USDG']);
 });
 
 test('持仓表的价格、资金费率格式与资金费查询路径', () => {
@@ -334,7 +394,8 @@ test('prepareVarNativeSpreadImport 支持含 Variational 的资金费行并严�
   assert.equal(resEq.href, '#/native-spread/NVDAUSDT/variational/hyperliquid');
 
   assert.match(prepareVarNativeSpreadImport(makeVarMeta(), { connected: false, now: NOW }).reason, /未配置/);
-  assert.match(prepareVarNativeSpreadImport(makeVarMeta({ extVenue: 'gate', extSymbol: 'KAITO_USDT', extQuote: quote('gate', 'KAITO_USDT', { base: 'KAITO' }) }), { connected: true, now: NOW }).reason, /原生跨所/);
+  assert.equal(prepareVarNativeSpreadImport(makeVarMeta({ extVenue: 'gate', extSymbol: 'KAITO_USDT', extQuote: quote('gate', 'KAITO_USDT', { base: 'KAITO' }) }), { connected: true, now: NOW }).href, '#/native-spread/KAITOUSDT/variational/gate');
+  assert.match(prepareVarNativeSpreadImport(makeVarMeta({ extVenue: 'kraken', extSymbol: 'KAITOUSD', extQuote: quote('kraken', 'KAITOUSD', { base: 'KAITO' }) }), { connected: true, now: NOW }).reason, /原生跨所/);
   assert.match(prepareVarNativeSpreadImport(makeVarMeta({ varItem: { marketStatus: 'closed' } }), { connected: true, now: NOW }).reason, /休市/);
   assert.match(prepareVarNativeSpreadImport(makeVarMeta({ varItem: { quoteStale: true } }), { connected: true, now: NOW }).reason, /过期/);
   assert.match(prepareVarNativeSpreadImport(makeVarMeta({ restAt: NOW - 300_000 }), { connected: true, now: NOW }).reason, /过期/);

@@ -590,3 +590,12 @@ ASTER 配对已在 v0.244.0 整体下线（[pair-removal.md](pair-removal.md)）
 - **Day-1 模拟盘校准与真实费率口径**：开启模拟盘 24h 后在 `#/cex-wick/history` 核实真实 `trade` 触发（确认盘口价差抖动不误触模拟成交）、`shadowHedgeDelayMs=75ms` 延时后 Binance `mid` 测算的 `avgAdverseSelectionBps`，以及扣减 VIP0 4 腿费率（Gate Maker 0.02% / Taker 0.05%，Bitget Maker 0.02% / Taker 0.06%，Binance Taker 0.04%）后的净盈亏表现。
 - **多所 L205 同账户防撞与 Bitget 平台复用守卫**：若启用了 `复用平台 Bitget 账户`，核对 `native-spread` 与 `cex-wick` 对相同 Bitget 合约的双向 409 拦截、`beforeChange` 移除/替换平台 Bitget 账户保护，以及共享 `oil` Binance 时 `Apyx STRCUSDT` 与原生跨所占用的隔离清单。
 - **小额实盘端到端**：Gate 与 Bitget 各以单档 `$50–$100`、总名义 `$500` 启动小额实盘，核对两所 PostOnly/GTX 拒单率、实际对冲 P50/P90 往返延时与滑点、回归平仓成效及「急停全撤」清理完整性。
+
+## 待实测：原生跨所接入 Gate / Lighter / Lighter RH / Hyperliquid XYZ（[native-spread.md](native-spread.md)，v0.268.0）
+
+只在替身 Gate APIv4 / Lighter / Lighter RH / Hyperliquid `xyz` 盘口与私有接口、替身页面及自动化测试上验证过，尚未连过真实资金账户。升级后用最小单笔数量核对并回填本节与 [native-spread.md](native-spread.md)：
+
+- **Gate（USDT 经典账户单向持仓）**：验证保存密钥时 UID、只读/永续权限、非统一账户与非双向持仓核验；核对首腿 IOC 限价与对冲腿市价（`price: '0', tif: 'ioc'`）按 `quanto_multiplier` 整数张数成交、短客户订单号 `t-a1…` 查单与撤单、以及与「CEX 接针」配置同一 UID/Key 时的双向 400 拦截。
+- **Lighter（USDC 主网）与 Lighter RH（USDG Robinhood Chain）**：验证独立子账户 + 专用 API 密钥编号（4–254，RH 避开 157）录入与 WASM 签名器签发 IOC 滑点保护市价单（`orderType: 1, timeInForce: 0, orderExpiry: 0`）；核对 48-bit `ClientOrderIndex` 查单、11 分钟请求有效期内查无确认、以及 `USDG` 账本展示与跨币结算提示。
+- **Hyperliquid XYZ（`xyz:` HIP-3 股票/ETF 永续，USDC）**：验证独立子账户与专用 API 钱包（含与 Hyperliquid 主盘、`exdiv-arb` 的地址互斥）保存与授权到期提示；核对已核对 1:1 股票合约（如 `xyz:NVDA`）的盘口、仓位、IOC 下单与对冲腿 5% 保护价成交。
+- **机会表一键带入**：在行情监控「合约价差」与「Var 标的筛选」中验证 Hyperliquid（主盘 + `io:` 股票）、Gate、Lighter、Lighter RH 行的一键带入方向、币种校验与排除标的拦截。

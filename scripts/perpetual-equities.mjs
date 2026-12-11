@@ -87,6 +87,12 @@ const readers = {
     return list(meta?.universe, 'entropy').map((row, index) => ({ row, context: contexts[index] })).filter(({ row }) => !row.isDelisted && /^io:[A-Za-z0-9._-]+$/.test(row.name))
       .map(({ row, context }) => ({ symbol: row.name, ticker: row.name.slice(3), canonical: row.name.slice(3), price: Number(context?.midPx) > 0 ? Number(context.midPx) : null }));
   },
+  async 'hl-xyz'() {
+    const [meta, contexts] = await get('https://api.hyperliquid.xyz/info', { type: 'metaAndAssetCtxs', dex: 'xyz' });
+    if (meta?.collateralToken !== 0) throw new Error('hl-xyz: 抵押资产非 USDC');
+    return list(meta?.universe, 'hl-xyz').map((row, index) => ({ row, context: contexts[index] })).filter(({ row }) => !row.isDelisted && /^xyz:[A-Za-z0-9._-]+$/.test(row.name))
+      .map(({ row, context }) => ({ symbol: row.name, ticker: row.name.slice(4), canonical: row.name.slice(4), price: Number(context?.midPx) > 0 ? Number(context.midPx) : null }));
+  },
 };
 async function lighter(host) {
   const data = await get(`${host}/api/v1/orderBookDetails`);

@@ -62,6 +62,8 @@ test('parseCexWickSetupDraft validates multi-venue combinations, conflicts, and 
     oilBinanceBinding: OIL_BINDING,
     oilBinanceApiKey: 'oil-bn-api-key-9999',
     otherBinanceApiKeys: ['other-bn-key-8888'],
+    otherGateApiKeys: ['native-gate-key-7777'],
+    otherGateAccountIds: ['99007777'],
   };
 
   assert.throws(
@@ -123,6 +125,37 @@ test('parseCexWickSetupDraft validates multi-venue combinations, conflicts, and 
       updatedAt: 10_000,
     }, conflicts),
     err => err instanceof ContractError && err.code === 'shared_bitget_account',
+  );
+
+  // Rejects sharing Gate API Key or UID with native-spread (strict bidirectional mutex)
+  assert.throws(
+    () => parseCexWickSetupDraft({
+      gate: { source: 'dedicated', apiKey: 'native-gate-key-7777', apiSecret: 'gate-secret-1234567890abcdef' },
+      binanceSource: 'oil',
+    }, conflicts),
+    err => err instanceof ContractError && err.code === 'shared_gate_key',
+  );
+  assert.throws(
+    () => finalizeCexWickSetup(draft, { gateAccountId: '99007777' }, conflicts),
+    err => err instanceof ContractError && err.code === 'shared_gate_account',
+  );
+  assert.throws(
+    () => checkStoredCredentialsConflicts({
+      version: 1,
+      gate: { source: 'dedicated', accountName: 'gate', accountId: '99007777', ...sampleGateKey() },
+      binanceSource: 'oil',
+      updatedAt: 10_000,
+    }, conflicts),
+    err => err instanceof ContractError && err.code === 'shared_gate_account',
+  );
+  assert.throws(
+    () => checkStoredCredentialsConflicts({
+      version: 1,
+      gate: { source: 'dedicated', accountName: 'gate', accountId: '10086002', apiKey: 'native-gate-key-7777', apiSecret: 's' },
+      binanceSource: 'oil',
+      updatedAt: 10_000,
+    }, conflicts),
+    err => err instanceof ContractError && err.code === 'shared_gate_key',
   );
 });
 

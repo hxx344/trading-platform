@@ -9,9 +9,9 @@ import { addressOf } from '../src/core/secp256k1.ts';
 import { VenueError, type OrderRequest } from '../src/connector.ts';
 import { ContractError, type AccountBinding } from '../src/contracts.ts';
 import { exchange } from '../src/live/http.ts';
-import { createHyperliquidConnector, fromCloid, toCloid } from '../src/live/hyperliquid.ts';
-import { HYPERLIQUID_ACCOUNT_FILE, HyperliquidAgentDenied, createHyperliquidAccount, verifyHyperliquidAgent, type HyperliquidAccountTarget, type HyperliquidKey } from '../src/live/hyperliquid-account.ts';
-import { createHyperliquidMarket, hyperliquidCoinOf, hyperliquidInstrument, hyperliquidMarketPrice, hyperliquidPriceValid, hyperliquidTick } from '../src/live/hyperliquid-market.ts';
+import { createHlXyzConnector, createHyperliquidConnector, fromCloid, toCloid } from '../src/live/hyperliquid.ts';
+import { HL_XYZ_ACCOUNT_FILE, HYPERLIQUID_ACCOUNT_FILE, HyperliquidAgentDenied, createHlXyzAccount, createHyperliquidAccount, verifyHyperliquidAgent, type HyperliquidAccountTarget, type HyperliquidKey } from '../src/live/hyperliquid-account.ts';
+import { createHyperliquidMarket, createHyperliquidXyzVenueMarket, hlXyzCoinOf, hyperliquidCoinOf, hyperliquidInstrument, hyperliquidMarketPrice, hyperliquidPriceValid, hyperliquidTick } from '../src/live/hyperliquid-market.ts';
 import { actionHash, signL1Action, type PackValue } from '../src/live/hyperliquid-signing.ts';
 import { PreflightError } from '../src/live/permissions.ts';
 import { syncHyperliquidAccount } from '../src/service/main.ts';
@@ -719,4 +719,340 @@ test('Hyperliquid 执行账户同步：登记按 mainnet one-way；移除被占�
   removable = false;
   syncHyperliquidAccount(executor as never, { action: 'unregister' }, () => { blocked++; });
   assert.equal(blocked, 1);
+});
+
+// ======================== Hyperliquid XYZ (hl-xyz) 扩展测试 ========================
+
+function xyzVenueSetup() {
+  const venue = new FakeHyperliquid();
+  venue.openOrders.xyz = [];
+  venue.states.xyz = {
+    marginSummary: { accountValue: '500.75', totalMarginUsed: '45.5' },
+    crossMaintenanceMarginUsed: '12.25',
+    withdrawable: '420.5',
+    assetPositions: [],
+  };
+  venue.universe.xyz = [
+    { name: 'xyz:TSLA', szDecimals: 3, maxLeverage: 10 },
+    { name: 'xyz:NVDA', szDecimals: 3, maxLeverage: 10, onlyIsolated: true },
+    { name: 'xyz:INTC', szDecimals: 2, maxLeverage: 5, isDelisted: true },
+    { name: 'xyz:SPACEX', szDecimals: 2, maxLeverage: 5 },
+    { name: 'xyz:CL', szDecimals: 2, maxLeverage: 10 },
+    { name: 'xyz:XAU', szDecimals: 3, maxLeverage: 10 },
+  ];
+  venue.marks['xyz:TSLA'] = '250.4';
+  venue.marks['xyz:NVDA'] = '135.2';
+  venue.marks['xyz:INTC'] = '21.5';
+  venue.marks['xyz:SPACEX'] = '180';
+  venue.marks['xyz:CL'] = '72.1';
+  venue.marks['xyz:XAU'] = '2700';
+  venue.book['xyz:TSLA'] = { bid: '250.3', ask: '250.5' };
+  venue.book['xyz:NVDA'] = { bid: '135.1', ask: '135.3' };
+  return venue;
+}
+
+const xyzBinding = (overrides: Partial<AccountBinding> = {}): AccountBinding => ({
+  venue: 'hl-xyz', environment: 'mainnet', accountId: ACCOUNT, accountMode: 'one-way', credentialVersion: 1, ...overrides,
+});
+const xyzOrder = (overrides: Partial<OrderRequest> = {}): OrderRequest => ({
+  clientOrderId: CLIENT_ID, symbol: 'TSLAUSDT', side: 'buy', positionSide: 'long', quantity: '1.5', type: 'limit', limitPrice: '250.5', timeInForce: 'ioc', reduceOnly: false, ...overrides,
+});
+
+function setupXyz(current: () => HyperliquidKey | null = () => key()) {
+  const venue = xyzVenueSetup();
+  const market = createHyperliquidMarket({ fetchImpl: venue.fetch, now: () => venue.clock });
+  const connector = createHlXyzConnector({ credentials: current, market, fetchImpl: venue.fetch, now: () => venue.clock });
+  return { venue, market, connector };
+}
+
+test('hl-xyz 合约映射与市场适配器：仅认已核对 xyz: 股票，拒绝加密/未核对/非 USDC/下架，正确计算 assetId 与双边详情', async () => {
+  assert.deepEqual(hlXyzCoinOf('TSLAUSDT'), { base: 'TSLA', coin: 'xyz:TSLA', dex: 'xyz', assetClass: 'equity' });
+  assert.deepEqual(hlXyzCoinOf('NVDAUSDT'), { base: 'NVDA', coin: 'xyz:NVDA', dex: 'xyz', assetClass: 'equity' });
+  assert.deepEqual(hlXyzCoinOf('AAPLUSDT'), { base: 'AAPL', coin: 'xyz:AAPL', dex: 'xyz', assetClass: 'equity' });
+  assert.equal(hlXyzCoinOf('BTCUSDT'), null, '不退回主盘加密');
+  assert.equal(hlXyzCoinOf('ETHUSDT'), null, '不退回主盘加密');
+  assert.equal(hlXyzCoinOf('CLUSDT'), null, '排除专用商品');
+  assert.equal(hlXyzCoinOf('XAUUSDT'), null, '排除专用商品');
+  assert.equal(hlXyzCoinOf('TSLAUSDC'), null, '仅认原生 USDT 合约名');
+  assert.equal(hlXyzCoinOf('FAKEEQUSDT'), null, '未核对股票拒绝');
+
+  const venue = xyzVenueSetup();
+  const market = createHyperliquidMarket({ fetchImpl: venue.fetch, now: () => venue.clock });
+  const tsla = await market.xyzContract('TSLAUSDT', signal());
+  const nvda = await market.xyzContract('NVDAUSDT', signal());
+  // perpDexs = [null, { name: 'xyz' }, { name: 'io' }] => xyz dexIndex = 1
+  assert.equal(tsla.asset, 100_000 + 1 * 10_000 + 0);
+  assert.equal(nvda.asset, 100_000 + 1 * 10_000 + 1);
+  assert.equal(tsla.dex, 'xyz');
+  assert.equal(tsla.coin, 'xyz:TSLA');
+  assert.equal(nvda.onlyIsolated, true);
+  assert.equal(await market.xyzAssetIndex('xyz:TSLA', signal()), 110_000);
+  assert.equal(await market.xyzAssetIndex('xyz:NVDA', signal()), 110_001);
+
+  const inst = hyperliquidInstrument(tsla, 'hl-xyz');
+  assert.deepEqual([inst.venue, inst.settleAsset, inst.assetClass, inst.quantityStep], ['hl-xyz', 'USDC', 'equity', '0.001']);
+  assert.match(inst.catalogVersion, /^hl-xyz-/);
+
+  // 下架合约与未核对/加密合约拒绝。
+  await assert.rejects(market.xyzContract('INTCUSDT', signal()), /已下架/);
+  await assert.rejects(market.xyzAssetIndex('xyz:INTC', signal()), /已下架/);
+  await assert.rejects(market.xyzContract('BTCUSDT', signal()), kind('read-failed', /Hyperliquid XYZ/));
+  await assert.rejects(market.xyzContract('FAKEEQUSDT', signal()), kind('read-failed', /Hyperliquid XYZ/));
+
+  // xyzUniverse 返回全部合约。
+  const universe = await market.xyzUniverse(signal());
+  assert.deepEqual(universe.get('xyz:TSLA'), { szDecimals: 3, delisted: false, markPrice: '250.4' });
+  assert.equal(universe.get('xyz:INTC')?.delisted, true);
+
+  // collateralToken !== 0 拒绝。
+  venue.queueInfo('metaAndAssetCtxs', () => json([{ universe: venue.universe.xyz, collateralToken: 99 }, venue.universe.xyz!.map(() => ({ markPx: '100' }))]));
+  const badCollateral = createHyperliquidMarket({ fetchImpl: venue.fetch, now: () => venue.clock });
+  await assert.rejects(badCollateral.xyzContract('TSLAUSDT', signal()), /保证金不是 USDC/);
+
+  // createHyperliquidXyzVenueMarket 契约验证。
+  const nowMs = 1_800_001_234_567;
+  const venueMarket = createHyperliquidXyzVenueMarket(market, () => nowMs);
+  const details = await venueMarket.contract('TSLAUSDT', signal());
+  assert.deepEqual(details, {
+    markPrice: '250.4',
+    indexPrice: '250.4',
+    fundingRate: '0.0000125',
+    fundingIntervalHours: 1,
+    nextFundingAt: (Math.floor(nowMs / 3_600_000) + 1) * 3_600_000,
+  });
+  const book = await venueMarket.book('TSLAUSDT', signal());
+  assert.deepEqual([book.bids[0]!.price, book.asks[0]!.price, book.sourceTime], ['250.3', '250.5', venue.clock - 250]);
+  const callsBeforeReject = venue.count('info', 'l2Book');
+  await assert.rejects(venueMarket.book('BTCUSDT', signal()), kind('read-failed', /Hyperliquid XYZ/));
+  assert.equal(venue.count('info', 'l2Book'), callsBeforeReject, '未核对合约不发盘口请求');
+});
+
+test('hl-xyz 连接器：下单、查单（L093 成交核对）、撤单、报价与账户快照隔离在 xyz 盘', async () => {
+  const { venue, connector } = setupXyz();
+  assert.equal(connector.venue, 'hl-xyz');
+  assert.equal(connector.matchesBinding!(xyzBinding()), true);
+  assert.equal(connector.matchesBinding!(binding()), false, '不匹配主盘 hyperliquid 绑定');
+
+  // 规格与报价
+  const inst = await connector.instrument('TSLAUSDT', { signal: signal() });
+  assert.deepEqual([inst.venue, inst.settleAsset, inst.assetClass], ['hl-xyz', 'USDC', 'equity']);
+  await assert.rejects(connector.instrument('BTCUSDT', { signal: signal() }), kind('read-failed'));
+  const q = await connector.quote('TSLAUSDT', { signal: signal() });
+  assert.deepEqual([q.venue, q.symbol, q.bid, q.ask], ['hl-xyz', 'TSLAUSDT', '250.3', '250.5']);
+  await assert.rejects(connector.quote('BTCUSDT', { signal: signal() }), kind('read-failed'));
+
+  // 限价 IOC 下单：使用 xyz 盘 assetId = 110000
+  venue.exchangeReplies.push(filledReply(8101, '1.5', '250.4'));
+  const placed = await connector.place(xyzBinding(), xyzOrder(), { ...send(), expectedAssetClass: 'equity' });
+  assert.deepEqual([placed.status, placed.terminal, placed.filledQuantity, placed.averagePrice, placed.remoteId], ['filled', true, '1.5', '250.4', '8101']);
+  const sent = venue.last('exchange');
+  assert.deepEqual(sent.action, { type: 'order', orders: [{ a: 110_000, b: true, p: '250.5', s: '1.5', r: false, t: { limit: { tif: 'Ioc' } }, c: CLOID }], grouping: 'na' });
+  assert.deepEqual(sent.signature, signL1Action(sent.action as PackValue, sent.nonce as number, PRIVATE_KEY, true, undefined, sent.expiresAfter as number));
+
+  // 对冲腿市价单（5% 保护限价）
+  venue.exchangeReplies.push(filledReply(8102, '1.5', '250.5'));
+  await connector.place(xyzBinding(), xyzOrder({ clientOrderId: 'pa1-0123456789abcdef01234567-1', type: 'market', limitPrice: null }), send());
+  const marketOrder = ((venue.last('exchange').action as Row).orders as Row[])[0]!;
+  assert.equal(marketOrder.p, hyperliquidMarketPrice('buy', '250.5', 3));
+  assert.deepEqual(marketOrder.t, { limit: { tif: 'Ioc' } });
+
+  // 拒绝主盘绑定、加密合约、非 equity 预览类别
+  await assert.rejects(connector.place(binding(), xyzOrder(), send()), kind('not-sent'));
+  await assert.rejects(connector.place(xyzBinding(), xyzOrder({ symbol: 'BTCUSDT' }), send()), kind('not-sent', /不是可执行合约/));
+  await assert.rejects(connector.place(xyzBinding(), xyzOrder(), { ...send(), expectedAssetClass: 'crypto' }), kind('not-sent', /合约类别/));
+
+  // 查单 + L093 成交核对
+  assert.equal(await connector.query(xyzBinding(), xyzOrder(), { signal: signal() }), null);
+  venue.addOrder(8201, { coin: 'xyz:TSLA', origSz: '1.5', limitPx: '250.5' }, 'iocCancelRejected', '0.5');
+  venue.addFill(8201, 101, '0.4', '250.2', 'xyz:TSLA');
+  venue.addFill(8201, 102, '0.6', '250.7', 'xyz:TSLA');
+  const queried = await connector.query(xyzBinding(), xyzOrder(), { signal: signal(), remoteId: '8201' });
+  assert.deepEqual([queried!.status, queried!.terminal, queried!.filledQuantity, queried!.averagePrice], ['canceled', true, '1', '250.5']);
+  // 成交索引滞后：拒绝采信
+  venue.fills.pop();
+  await assert.rejects(connector.query(xyzBinding(), xyzOrder(), { signal: signal(), remoteId: '8201' }), kind('read-failed', /逐笔成交合计不一致/));
+
+  // 撤单：带 xyz 盘 assetId，结局以查单为准
+  venue.fills.push({ coin: 'xyz:TSLA', oid: 8201, tid: 102, sz: '0.6', px: '250.7', time: venue.clock - 950 });
+  const canceled = await connector.cancel(xyzBinding(), xyzOrder(), { ...send(), remoteId: '8201' });
+  assert.deepEqual([canceled.status, canceled.terminal, canceled.filledQuantity], ['canceled', true, '1']);
+  assert.deepEqual(venue.last('exchange').action, { type: 'cancelByCloid', cancels: [{ asset: 110_000, cloid: CLOID }] });
+
+  // account() 只读 xyz 盘，不碰主盘与 io 盘
+  const callsBefore = venue.calls.length;
+  venue.openOrders.xyz = [{ coin: 'xyz:TSLA', oid: 8301, cloid: CLOID }];
+  venue.states.xyz!.assetPositions = [{ position: { coin: 'xyz:TSLA', szi: '-2', entryPx: '255', positionValue: '500.8', unrealizedPnl: '9.2' } }];
+  const snap = await connector.account(xyzBinding(), ['TSLAUSDT'], { signal: signal() });
+  assert.equal(snap.venue, 'hl-xyz');
+  assert.deepEqual(snap.positions, [{ symbol: 'TSLAUSDT', side: 'short', quantity: '2' }]);
+  assert.deepEqual(snap.openOrders, [{ symbol: 'TSLAUSDT', clientOrderId: CLIENT_ID, remoteId: '8301' }]);
+  const accountReads = venue.calls.slice(callsBefore).map(call => `${call.body.type}:${call.body.dex ?? ''}`);
+  assert.deepEqual(accountReads, ['frontendOpenOrders:xyz', 'clearinghouseState:xyz']);
+});
+
+test('hl-xyz nativePositions 与 accountBalance：排除专用商品、正确分类核对/未核对股票、独立汇总 xyz 盘权益', async () => {
+  const { venue, connector } = setupXyz();
+  // 主盘有大额权益，验证 hl-xyz 绝不重复汇总主盘。
+  venue.states['']!.marginSummary = { accountValue: '99999', totalMarginUsed: '5000' };
+  venue.states.xyz!.assetPositions = [
+    { position: { coin: 'xyz:TSLA', szi: '2', entryPx: '240', positionValue: '500.8', unrealizedPnl: '20.8', liquidationPx: '180', leverage: { type: 'cross', value: 5 } } },
+    { position: { coin: 'xyz:NVDA', szi: '-4', entryPx: '140', positionValue: '540.8', unrealizedPnl: '19.2', liquidationPx: null, leverage: { type: 'isolated', value: 3 } } },
+    { position: { coin: 'xyz:INTC', szi: '10', entryPx: '20', positionValue: '215', unrealizedPnl: '15' } },
+    { position: { coin: 'xyz:SPACEX', szi: '1', entryPx: '175', positionValue: '180', unrealizedPnl: '5' } },
+    // 专用商品：全部排除
+    { position: { coin: 'xyz:CL', szi: '5', entryPx: '70', positionValue: '360.5', unrealizedPnl: '10.5' } },
+    { position: { coin: 'xyz:BZ', szi: '1', entryPx: '75', positionValue: '75', unrealizedPnl: '0' } },
+    { position: { coin: 'xyz:XAU', szi: '1', entryPx: '2650', positionValue: '2700', unrealizedPnl: '50' } },
+    { position: { coin: 'xyz:BRENTOIL', szi: '2', entryPx: '74', positionValue: '148', unrealizedPnl: '0' } },
+    { position: { coin: 'xyz:WTI', szi: '2', entryPx: '70', positionValue: '140', unrealizedPnl: '0' } },
+    { position: { coin: 'xyz:GOLD', szi: '1', entryPx: '2600', positionValue: '2700', unrealizedPnl: '100' } },
+  ];
+
+  const native = await connector.nativePositions!(xyzBinding(), { signal: signal() });
+  assert.equal(native.venue, 'hl-xyz');
+  assert.deepEqual(
+    native.positions.map(row => [row.symbol, row.venueSymbol, row.assetClass, row.tradableNative, row.side, row.quantity, row.quoteCurrency]),
+    [
+      ['TSLAUSDT', 'xyz:TSLA', 'equity', true, 'long', '2', 'USDC'],
+      ['NVDAUSDT', 'xyz:NVDA', 'equity', true, 'short', '4', 'USDC'],
+      ['INTCUSDT', 'xyz:INTC', 'equity', false, 'long', '10', 'USDC'],
+      ['SPACEXUSDT', 'xyz:SPACEX', 'other', false, 'long', '1', 'USDC'],
+    ],
+  );
+  const filtered = await connector.nativePositions!(xyzBinding(), { signal: signal(), symbols: ['TSLAUSDT', 'INTCUSDT', 'SPACEXUSDT'] });
+  assert.deepEqual(filtered.positions.map(row => row.symbol), ['TSLAUSDT']);
+
+  const callsBeforeBal = venue.calls.length;
+  const balance = await connector.accountBalance!(xyzBinding(), { signal: signal() });
+  assert.deepEqual(
+    [balance.venue, balance.currency, balance.equity, balance.available, balance.initialMargin, balance.maintMargin, balance.usdt, balance.accountId],
+    ['hl-xyz', 'USDC', '500.75', '420.5', '45.5', '12.25', null, ACCOUNT],
+  );
+  // 20.8 + 19.2 + 15 + 5 + 10.5 + 0 + 50 + 0 + 0 + 100 = 220.5
+  assert.equal(balance.unrealizedPnl, '220.5');
+  assert.deepEqual(venue.calls.slice(callsBeforeBal).map(c => `${c.body.type}:${c.body.dex ?? ''}`), ['clearinghouseState:xyz']);
+
+  // 跨盘污染防护：xyz 盘若返回非 xyz: 持仓，读取失败
+  venue.states.xyz!.assetPositions = [{ position: { coin: 'ETH', szi: '1' } }];
+  await assert.rejects(connector.nativePositions!(xyzBinding(), { signal: signal() }), kind('read-failed', /盘/));
+});
+
+test('hl-xyz-account.json：独立文件保存、L207 删除即吊销、与主盘地址/API 钱包冲突互斥与并发预占', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hl-xyz-account-'));
+  const xyzFile = join(dir, HL_XYZ_ACCOUNT_FILE);
+  const THIRD_KEY = `0x${'33'.repeat(32)}`;
+  const THIRD_ACCOUNT = `0x${'ef'.repeat(20)}`;
+  let clock = START;
+  const logs: string[] = [];
+  let releaseMainVerify: (() => void) | null = null;
+  let mainVerifyBlocked = false;
+  let externalConflict: string | null = null;
+
+  const mainAccount = createHyperliquidAccount({
+    dir,
+    now: () => clock,
+    log: line => { logs.push(line); },
+    reserved: candidate => {
+      const taken = new Set(xyzAccount.addresses());
+      if (taken.has(candidate.address) || taken.has(candidate.agent)) return '地址已被 Hyperliquid XYZ 账户占用';
+      return null;
+    },
+    verify: async input => {
+      if (mainVerifyBlocked) {
+        await new Promise<void>(resolve => { releaseMainVerify = resolve; });
+      }
+      return { agent: addressOf(input.privateKey).toLowerCase(), validUntil: START + 30 * 86_400_000 };
+    },
+  });
+
+  const xyzAccount = createHlXyzAccount({
+    dir,
+    now: () => clock,
+    log: line => { logs.push(line); },
+    reserved: candidate => {
+      if (externalConflict) return externalConflict;
+      const taken = new Set(mainAccount.addresses());
+      if (taken.has(candidate.address) || taken.has(candidate.agent)) return '地址已被 Hyperliquid 主盘账户占用';
+      return null;
+    },
+    verify: async input => ({ agent: addressOf(input.privateKey).toLowerCase(), validUntil: START + 30 * 86_400_000 }),
+  });
+
+  try {
+    // 1. 并发保存预占：主盘进入 verify 阻塞时，hl-xyz 用同地址或同 API 钱包保存立刻被 409 拒绝
+    mainVerifyBlocked = true;
+    const savingMain = mainAccount.update({ address: ACCOUNT, privateKey: PRIVATE_KEY });
+    // 等一个微任务，让主盘进入 wrapUpdate & verify
+    await new Promise(resolve => setTimeout(resolve, 10));
+    assert.deepEqual(mainAccount.pendingAddresses().sort(), [ACCOUNT, AGENT].sort());
+    await assert.rejects(
+      xyzAccount.update({ address: ACCOUNT, privateKey: OTHER_KEY }),
+      contract(409, 'hl_account_reserved'),
+      '并发保存同交易地址须被预占拦截',
+    );
+    await assert.rejects(
+      xyzAccount.update({ address: SUB, privateKey: PRIVATE_KEY }),
+      contract(409, 'hl_account_reserved'),
+      '并发保存同 API 钱包须被预占拦截',
+    );
+    releaseMainVerify!();
+    await savingMain;
+    mainVerifyBlocked = false;
+    assert.deepEqual(mainAccount.pendingAddresses(), []);
+
+    // 2. 主盘保存完成后，hl-xyz 使用相同交易地址或相同 API 钱包均拒绝
+    await assert.rejects(xyzAccount.update({ address: ACCOUNT, privateKey: OTHER_KEY }), contract(409, 'hl_account_reserved'));
+    await assert.rejects(xyzAccount.update({ address: SUB, privateKey: PRIVATE_KEY }), contract(409, 'hl_account_reserved'));
+
+    // 3. hl-xyz 使用独立交易地址与独立 API 钱包保存成功，写入 hl-xyz-account.json
+    await xyzAccount.update({ address: SUB, privateKey: OTHER_KEY });
+    assert.equal(existsSync(xyzFile), true);
+    assert.equal(xyzAccount.credentials()!.address, SUB);
+    assert.match(logs.join('\n'), /Hyperliquid XYZ 账户/);
+    assert.deepEqual(xyzAccount.addresses().sort(), [OTHER_AGENT, SUB].sort());
+
+    // 4. 运行期冲突停用：若外部保留检查变为冲突，credentials() 立刻返回 null，view().error 给出提示
+    externalConflict = '与除息套利账户冲突';
+    assert.equal(xyzAccount.credentials(), null);
+    assert.match(xyzAccount.view().error, /与除息套利账户冲突/);
+    externalConflict = null;
+    assert.equal(xyzAccount.credentials()!.address, SUB);
+
+    // 5. 反向互斥：主盘尝试改用 hl-xyz 的地址被 409 拒绝
+    clock += 5_000;
+    await assert.rejects(mainAccount.update({ address: SUB, privateKey: THIRD_KEY }), contract(409, 'hl_account_reserved'));
+    await assert.rejects(mainAccount.update({ address: THIRD_ACCOUNT, privateKey: OTHER_KEY }), contract(409, 'hl_account_reserved'));
+
+    // 6. L207 磁盘文件删除即吊销
+    unlinkSync(xyzFile);
+    assert.equal(xyzAccount.credentials(), null);
+    assert.equal(xyzAccount.view().status, 'missing');
+  } finally {
+    mainAccount.stop();
+    xyzAccount.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('hl-xyz-account.json（POSIX）：600 权限与重启重读', posix, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hl-xyz-posix-'));
+  const xyzFile = join(dir, HL_XYZ_ACCOUNT_FILE);
+  const make = () => createHlXyzAccount({
+    dir,
+    now: () => START,
+    log: () => undefined,
+    verify: async input => ({ agent: addressOf(input.privateKey).toLowerCase(), validUntil: START + 30 * 86_400_000 }),
+  });
+  const acc = make();
+  try {
+    await acc.update({ address: SUB, privateKey: OTHER_KEY });
+    assert.equal(statSync(xyzFile).mode & 0o777, 0o600);
+    const reopened = make();
+    try {
+      assert.deepEqual(reopened.credentials(), acc.credentials());
+    } finally { reopened.stop(); }
+  } finally {
+    acc.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

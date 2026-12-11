@@ -128,12 +128,12 @@ test('rh-Lighter 与 Entropy：清单补充每股合约，手工核对过的 Pre
 test('核对清单的格式：代码规整，每个共用代码至少在两家交易所出现', () => {
   const text = readFileSync(new URL('../../src/vendor/perpetual-equities.mjs', import.meta.url), 'utf8');
   const lines = [...text.matchAll(/^ {2}'([a-z-]+)': '([^']*)',\r?$/gm)];
-  assert.deepEqual(lines.map(line => line[1]), ['binance', 'bybit', 'aster', 'okx', 'bitget', 'gate', 'lighter', 'rh-lighter', 'entropy']);
+  assert.deepEqual(lines.map(line => line[1]), ['binance', 'bybit', 'aster', 'okx', 'bitget', 'gate', 'lighter', 'rh-lighter', 'entropy', 'hl-xyz']);
   const venuesOf = new Map();
   for (const [, exchange, list] of lines) {
     const seen = new Set();
     for (const item of list.split(' ')) {
-      assert.match(item, exchange === 'bybit' ? /^[A-Z0-9]{1,24}=[A-Z][A-Z0-9.]{0,19}(=[A-Z0-9.]{1,20})?$/ : /^(io:)?[A-Za-z0-9_-]{1,24}=[A-Z][A-Z0-9.]{0,19}$/, `${exchange} ${item}`);
+      assert.match(item, exchange === 'bybit' ? /^[A-Z0-9]{1,24}=[A-Z][A-Z0-9.]{0,19}(=[A-Z0-9.]{1,20})?$/ : /^(?:io:|xyz:)?[A-Za-z0-9_-]{1,24}=[A-Z][A-Z0-9.]{0,19}$/, `${exchange} ${item}`);
       const [ticker, canonical, underlying = canonical] = item.split('=');
       assert.ok(!seen.has(ticker), `${exchange} ${ticker} 重复`);
       seen.add(ticker);

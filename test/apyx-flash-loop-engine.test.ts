@@ -15065,13 +15065,29 @@ test('R3 动态折价阶梯入场：渐进负债解锁、休市双口径防震�
     const builderCalls: Array<{ url: string; method: string; sig: string | null; body: Record<string, unknown> }> = [];
     const paraswapCalls: bigint[] = [];
     let currentOpenPrice = 1.306305; // 9% discount
+    let quoteDelay = 0;
+    let simulationDelay = 0;
+    let simulationCount = 0;
     const engine = new ApyxFlashLoopEngine({
       dataDir: dir,
       getMonitorSnapshot: () => snap,
       binance: makeFakeBinance(binState),
       binanceBinding: BINANCE_BINDING,
-      createRpcClient: () => makeFakeRpc(chain),
-      fetchImpl: makeDynamicFetch({ getOpenPriceUsdcPerApy: () => currentOpenPrice, builderCalls, paraswapCalls }),
+      createRpcClient: () => {
+        const rpc = makeFakeRpc(chain);
+        return { ...rpc, async batch(calls) {
+          const result = await rpc.batch(calls);
+          if (calls.some(call => call.method === 'eth_estimateGas')) {
+            simulationCount++;
+            nowMs += simulationDelay;
+          }
+          return result;
+        } };
+      },
+      fetchImpl: makeDynamicFetch({ getOpenPriceUsdcPerApy: (_input, router) => {
+        if (router === 'paraswap') nowMs += quoteDelay;
+        return currentOpenPrice;
+      }, builderCalls, paraswapCalls }),
       now: () => nowMs,
       sleep: async () => undefined,
       log: () => undefined,
@@ -15104,6 +15120,7 @@ test('R3 动态折价阶梯入场：渐进负债解锁、休市双口径防震�
       }, 'sess-ladder-a');
       assert.equal(started.status, 'running');
       (engine as unknown as { stopBlockWatcher(): void }).stopBlockWatcher();
+      await (engine as unknown as { blockEvalInFlight: Promise<void> | null }).blockEvalInFlight;
 
       // 1) 9% 折价命中第 0 档（50% = 25,000 USDC），计息后达上限，静默拦截，零路由请求。
       const ctxRung0 = (engine as unknown as { deriveMarketContext(s: ApyxSnapshotView, p: number | null): Record<string, unknown> }).deriveMarketContext(snap, 100);
@@ -15127,7 +15144,8 @@ test('R3 动态折价阶梯入场：渐进负债解锁、休市双口径防震�
       const prev1 = await engine.quotePreview({ direction: 'open', equityUsdc: 2_000 });
       assert.equal(prev1.ok, true);
       assert.equal(prev1.sizing?.targetOracleLtvCapBps, 7_000, '第 1 档 quotePreview 目标 LTV 应为 7000 bps');
-      assert.equal(BigInt(prev1.sizing!.projectedDebtUsdc6) - BigInt(prev1.sizing!.flashAmountUsdc6), accruedDebt);
+      const budgetedDebt = BigInt(prev1.sizing!.projectedDebtUsdc6) - BigInt(prev1.sizing!.flashAmountUsdc6);
+      assert.ok(budgetedDebt > accruedDebt, '开仓预览须预留目标块打包窗口的利息');
       assert.equal(engine.stateView().anchor.activeLadderRungIndex, 1);
       assert.equal(engine.stateView().anchor.activeLadderMaxDebtSharePct, 80);
 
@@ -15138,7 +15156,7 @@ test('R3 动态折价阶梯入场：渐进负债解锁、休市双口径防震�
       );
       assert.ok(builderCalls.length > sentBefore, '命中第 1 档且有负债余量时应发出开仓交易');
       const liveSizing = engine.stateView().latestQuote!.sizing!;
-      assert.equal(BigInt(liveSizing.projectedDebtUsdc6) - BigInt(liveSizing.flashAmountUsdc6), accruedDebt);
+      assert.equal(BigInt(liveSizing.projectedDebtUsdc6) - BigInt(liveSizing.flashAmountUsdc6), budgetedDebt);
       const openedTx = engine.stateView().recentTxs.find(t => t.kind === 'open')!;
       assert.ok(openedTx && (openedTx.debtDeltaUsdc ?? 0) > 0);
       const savedOpen = JSON.parse(engine.store.getTx(openedTx.id)!.contextJson!);
@@ -15159,6 +15177,41 @@ test('R3 动态折价阶梯入场：渐进负债解锁、休市双口径防震�
       assert.equal(prev2.sizing?.targetOracleLtvCapBps, 6_800, '第 2 档 75% 必须被合约 vaultMaxLtvBps=6800 严格钳制');
       assert.equal(engine.stateView().anchor.vaultMaxLtvClamped, true, 'anchor.vaultMaxLtvClamped 必须置 true');
       assert.equal(engine.stateView().anchor.realAnchorLtvCapBps, 6_800);
+
+      // 当前块刚结息，按上限附近的存量负债规划。等待超出预留窗口时，询价后和模拟后都不能继续发送。
+      const exec = engine as unknown as {
+        deriveMarketContext(s: ApyxSnapshotView, p: number): unknown;
+        executeOpenLoop(p: Record<string, unknown>): Promise<unknown>;
+        refreshWalletOnchainState(s: AbortSignal, f: boolean): Promise<boolean>;
+      };
+      chain.debtUsdc = 24_900_000_000n;
+      chain.borrowShares = chain.debtUsdc * 1_000_000n;
+      currentOpenPrice = 1.306305;
+      for (const delayedStep of ['quote', 'simulation'] as const) {
+        nowMs += 30_000;
+        chain.blockTimestampSec = Math.floor(nowMs / 1000);
+        chain.morphoMarket!.lastUpdate = BigInt(chain.blockTimestampSec);
+        snap = makeSnapshot({ now: nowMs, blockNumber: blk, cappedCr: 0.99, vaultRate: 1.45, apyInApx: 1.43, apxBuy: 0.9135, apxSell: 0.91 });
+        snap.morpho.markets[0]!.lastUpdate = nowMs;
+        snap.morpho.markets[0]!.borrowRatePerSecondRaw = '3000000000';
+        await exec.refreshWalletOnchainState(new AbortController().signal, true);
+        const preview = await engine.quotePreview({ direction: 'open', equityUsdc: 2_000 });
+        assert.ok(preview.sizing?.ok);
+        assert.ok(BigInt(preview.sizing.flashAmountUsdc6) < 100_000_000n - 2n);
+        const sent = builderCalls.length;
+        const simulations = simulationCount;
+        quoteDelay = delayedStep === 'quote' ? 24_000 : 0;
+        simulationDelay = delayedStep === 'simulation' ? 24_000 : 0;
+        await assert.rejects(() => exec.executeOpenLoop({
+          blockNumber: blk, snap, ctx: exec.deriveMarketContext(snap, 100),
+          routerPreference: 'auto', equityUsdc: 2_000, expectedEpoch: 1, expectedSessionId: started.sessionId,
+          signal: new AbortController().signal, manual: false,
+        }), /打包窗口/);
+        assert.equal(simulationCount - simulations, delayedStep === 'quote' ? 0 : 1);
+        assert.equal(builderCalls.length, sent);
+        quoteDelay = 0;
+        simulationDelay = 0;
+      }
     } finally {
       await engine.drain();
       rmSync(dir, { recursive: true, force: true });

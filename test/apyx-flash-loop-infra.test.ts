@@ -2416,6 +2416,16 @@ test('flash-loop-math：apyUSD 全净值口径、周末投影 LTV、IRM 90% 拐�
   const worstCol = existingCol + aggregate.estimatedColOut18 * 9920n / 10_000n;
   const wholeValue = worstCol * solverBase.morphoOraclePrice / 10n ** 36n;
   assert.ok(existingDebt + aggregate.flashAmountLoanRaw + 2n <= wholeValue * 68n / 100n);
+  // 旧仓需先填上 720 USDC 的额度缺口，借 50 可行，借 250 已超限。不可从 1.25 倍本金起扫而漏掉低杠杆区间。
+  const narrow = solveOptimalFlashLoopSize({
+    ...solverBase, maxEquityLoanRaw: 1_000_000_000n, preferredEquityLoanRaw: 1_000_000_000n,
+    vaultCurrentCollateralApy18: existingCol, vaultCurrentDebtLoanRaw: 7_520_000_000n,
+    morphoOraclePrice: 10n ** 24n, debtRoundingReserveRaw: 2n,
+  });
+  assert.equal(narrow.ok, true, narrow.reason ?? '');
+  assert.ok(narrow.flashAmountLoanRaw >= 50_000_000n && narrow.flashAmountLoanRaw < 250_000_000n);
+  const narrowValue = (existingCol + narrow.estimatedColOut18 * 9920n / 10_000n) / 10n ** 12n;
+  assert.ok(7_520_000_000n + narrow.flashAmountLoanRaw + 2n <= narrowValue * 68n / 100n);
   const originalQuote = quoteLocalApyPath({
     marketKey: solverBase.marketKey, direction: 'open', amountInRaw: lowApyOpt.totalLoanRaw, pools: deepPools,
   });

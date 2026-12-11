@@ -5,6 +5,7 @@ import {
   DEFAULT_FLASH_LOOP_MAX_LEVERAGE,
   DEFAULT_MAX_POST_UTILIZATION_BPS,
   getFlashLoopMarket,
+  maxBorrowForCollateral,
   maxFlashForCollateral,
   morphoLtvBps,
   MORPHO_ORACLE_PRICE_SCALE,
@@ -1907,13 +1908,17 @@ export function solveOptimalFlashLoopSize(input: OptimalFlashLoopSizeInput): Opt
     };
   };
 
-  const minTotal = input.preferredEquityLoanRaw < input.maxEquityLoanRaw
-    ? input.preferredEquityLoanRaw + (input.preferredEquityLoanRaw / 4n > 0n ? input.preferredEquityLoanRaw / 4n : 1n)
-    : input.maxEquityLoanRaw + (input.maxEquityLoanRaw / 4n > 0n ? input.maxEquityLoanRaw / 4n : 1n);
+  const preferred = input.preferredEquityLoanRaw < input.maxEquityLoanRaw
+    ? input.preferredEquityLoanRaw : input.maxEquityLoanRaw;
+  // 存量抵押不足时，可能仅有本金附近一小段规模满足合仓上限，从最小正借款开始搜索。
+  const aboveVaultCap = existing && existing.debtRaw > maxBorrowForCollateral(
+    existing.collateral18, input.morphoOraclePrice, input.vaultMaxLtvBps,
+  );
+  const minTotal = preferred + (aboveVaultCap || preferred < 4n ? 1n : preferred / 4n);
   const maxTotal = input.maxEquityLoanRaw + flashHardCap;
-  const searchLow = minTotal < maxTotal ? minTotal : (maxTotal / 2n > 0n ? maxTotal / 2n : 1n);
+  const searchLow = minTotal <= maxTotal ? minTotal : (maxTotal / 2n > 0n ? maxTotal / 2n : 1n);
 
-  // 先粗扫 16 个对数/均匀分位点锁定可行最高 EV 区间（避免高滑点右侧不可行区导致三分误判），再做 36 轮精细三分搜索
+  // 先粗扫 24 个区间锁定可行最高 EV 区间，再做 36 轮精细三分搜索。
   let best: CandidateEval | null = null;
   let bestX = searchLow;
   const consider = (x: bigint): CandidateEval | null => {

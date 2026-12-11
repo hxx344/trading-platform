@@ -118,6 +118,7 @@ import {
   FLASH_LOOP_CONTRACTS,
   getFlashLoopMarket,
   maxBorrowForCollateral,
+  maxFlashForCollateral,
   morphoLtvBps,
   MORPHO_APY_USDC_LLTV_BPS,
   parseFlashLoopRuntimeIntent,
@@ -160,6 +161,7 @@ import {
 const ACTIVE_TICK_MS = 5_000;
 // 金库允许实际新增债务因份额换算多出两个最小单位，档位、边际和合仓额度均须覆盖该差额。
 const LIVE_DEBT_ROUNDING_RESERVE_RAW = 2n;
+const ETH_SLOT_SECONDS = 12;
 const IDLE_TICK_MS = 15_000;
 const UNSETTLED_HEDGE_RECHECK_MS = 30_000;
 const WALLET_STATE_POLL_MS = 15_000;
@@ -4852,7 +4854,7 @@ export class ApyxFlashLoopEngine {
     currentLtvPct: number | null;
     projectedLtvPct: number | null;
     accruedDebtRaw: bigint | null;
-    openingDebtRaw: bigint | null;
+    openingAccrual: Parameters<typeof estimateAccruedMorphoDebt>[0] | null;
     morphoSingletonLoanBalanceRaw: bigint | null;
   } {
     const cfg = this.configState.config;
@@ -5066,10 +5068,6 @@ export class ApyxFlashLoopEngine {
       borrowApyPct: effectiveBorrowApy !== null ? effectiveBorrowApy * 100 : null,
     } : null;
     const accruedDebtRaw = accrual ? estimateAccruedMorphoDebt(accrual) : (ps?.debt ?? null);
-    // 开仓档位按最小单位限额，计入最近一分钟的利息。减仓和还款仍使用原有短时窗口。
-    const openingDebtRaw = accrual && accruedDebtRaw === accrual.debtRaw
-      ? estimateAccruedMorphoDebt({ ...accrual, includeShortAccrual: true })
-      : accruedDebtRaw;
 
     let currentLtvPct: number | null = null;
     if (ps && accruedDebtRaw !== null && accruedDebtRaw > 0n) {
@@ -5137,7 +5135,7 @@ export class ApyxFlashLoopEngine {
       currentLtvPct,
       projectedLtvPct,
       accruedDebtRaw,
-      openingDebtRaw,
+      openingAccrual: accrual,
       morphoSingletonLoanBalanceRaw,
     };
   }
@@ -5565,7 +5563,7 @@ export class ApyxFlashLoopEngine {
     }
 
     if (policy.rungMaxTotalDebtRaw !== null) {
-      const vaultCurrentDebtRaw = this.debtForOpening(ps?.debt, ctx.openingDebtRaw);
+      const vaultCurrentDebtRaw = this.debtForOpening(ps?.debt, ctx.openingAccrual);
       if (vaultCurrentDebtRaw + this.openingDebtReserve() >= policy.rungMaxTotalDebtRaw) {
         return {
           ok: false,
@@ -6375,7 +6373,7 @@ export class ApyxFlashLoopEngine {
       const marketOc = oc && this.wallet && lower(flashLoopMarketId(this.wallet)) === marketMeta.marketIdLower ? oc : null;
       const ps = marketOc?.positionState ?? null;
       const vs = marketOc?.vaultState ?? null;
-      const vaultCurrentDebt6 = this.debtForOpening(ps?.debt, ctx.openingDebtRaw);
+      const vaultCurrentDebt6 = this.debtForOpening(ps?.debt, ctx.openingAccrual);
       const debtRoundingReserveRaw = this.openingDebtReserve();
       const vaultCurrentCol18 = this.mode === 'live' && ps ? ps.collateral : this.sumObserveCol18();
       const cfgMaxDebt6 = toLoanRaw(cfg.maxTotalDebtUsdc);
@@ -6997,6 +6995,28 @@ export class ApyxFlashLoopEngine {
         throw new ContractError(409, 'session_changed', '会话状态已变更，取消本次实盘开仓');
       }
 
+      // 询价和预模拟都可能跨块。用当前时间重算剩余窗口，不把稍早规划时的余量带入签名。
+      const checkOpeningWindow = (remainingBlocks: number): void => {
+        const latest = this.onchainStatus;
+        const position = latest?.positionState;
+        if (!position || !latest.vaultState || !latest.marketMatches || this.activeMarketMeta().marketKey !== marketMeta.marketKey) {
+          throw new ContractError(409, 'onchain_missing', '无法核对打包窗口内的金库状态');
+        }
+        const current = latest === oc ? ctx : this.deriveMarketContext(params.snap);
+        const debt = this.debtForOpening(position.debt, current.openingAccrual, remainingBlocks);
+        const rungLimit = chosenPolicy.rungMaxTotalDebtRaw ?? vaultMaxDebt6;
+        const limit = latest.vaultState.maxTotalDebt < rungLimit ? latest.vaultState.maxTotalDebt : rungLimit;
+        const capacity = maxFlashForCollateral(
+          effectiveMinColOut, current.oraclePrice24 ?? 0n, sizing.targetOracleLtvCapBps, latest.vaultState.maxLtvBps,
+          { collateral18: position.collateral, debtRaw: debt }, debtRoundingReserveRaw,
+        );
+        if (debt + finalFlashRaw + debtRoundingReserveRaw > limit || finalFlashRaw > capacity) {
+          this.lastError = '打包窗口内预计债务超过档位或合仓额度，取消本次开仓并等待重新报价';
+          throw new ContractError(409, 'sizing_rejected', this.lastError);
+        }
+      };
+      checkOpeningWindow(cfg.blockDeadlineOffset);
+
       if (enableHedge) {
         if ((!this.l205Coordinator && this.peerBusySymbols?.().has(APYX_HEDGE_SYMBOL)) || this.l205BlockedReason) {
           throw new ContractError(409, 'l205_blocked', this.l205BlockedReason ?? 'L205 隔离阻断');
@@ -7150,6 +7170,7 @@ export class ApyxFlashLoopEngine {
         throw new ContractError(409, 'session_changed', '开仓规划期间会话状态已变更或已停机（L202），已取消本次签名');
       }
 
+      checkOpeningWindow(Number(deadlineBlock) - plan.blockNumber);
       const signed = signFlashLoopOperatorTx(plan, liveWallet.operatorPrivateKey);
       const nowMs = this.now();
       const txId = randomUUID();
@@ -11077,10 +11098,23 @@ export class ApyxFlashLoopEngine {
     }
   }
 
-  private debtForOpening(bookDebt: bigint | undefined, estimatedDebt: bigint | null): bigint {
+  private debtForOpening(
+    bookDebt: bigint | undefined,
+    accrual: Parameters<typeof estimateAccruedMorphoDebt>[0] | null,
+    // 预览和初次定规模多留一个时隙给询价与模拟，随后按实际截止块复核。
+    blocksAhead = this.configState.config.blockDeadlineOffset + 1,
+  ): bigint {
     if (this.mode !== 'live') return this.sumObserveDebt6();
     const debt = bookDebt ?? 0n;
-    return estimatedDebt !== null && estimatedDebt > debt ? estimatedDebt : debt;
+    if (!accrual) return debt;
+    const nowSec = Math.max(Math.floor(this.now() / 1000), Number(accrual.nowSec));
+    const projected = estimateAccruedMorphoDebt({
+      ...accrual,
+      lastUpdateSec: accrual.lastUpdateSec ?? accrual.nowSec,
+      nowSec: nowSec + ETH_SLOT_SECONDS * blocksAhead,
+      includeShortAccrual: true,
+    });
+    return projected > debt ? projected : debt;
   }
 
   private openingDebtReserve(): bigint {
@@ -12092,7 +12126,7 @@ export class ApyxFlashLoopEngine {
             targetSafeLtvBps: previewPolicy.effectiveTargetSafeLtvBps,
             vaultMaxLtvBps,
             slippageMarginBps: cfg.maxSlippageBps,
-            vaultCurrentDebtUsdc6: this.debtForOpening(ps?.debt, ctx.openingDebtRaw),
+            vaultCurrentDebtUsdc6: this.debtForOpening(ps?.debt, ctx.openingAccrual),
             debtRoundingReserveRaw: this.openingDebtReserve(),
             vaultMaxTotalDebtUsdc6: previewPolicy.rungMaxTotalDebtRaw ?? vaultMaxDebt6,
             morphoAvailableUsdc6: ctx.availableUsdc6,

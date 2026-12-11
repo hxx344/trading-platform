@@ -332,7 +332,7 @@ function OverviewTab({
           clearHalt,
           expectedRevision: state.configRevision,
           expectedSessionId: state.sessionId,
-        }),
+        }, { timeoutMs: 45_000 }),
         { accepts: reply => typeof reply?.status === 'string' },
       ),
       res => {

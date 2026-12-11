@@ -16,6 +16,9 @@ import { createBitgetVenueAdapter } from '../src/cex-wick/venues/bitget-adapter.
 import { BitgetPublicFeed } from '../src/cex-wick/venues/bitget-feed.ts';
 import { BitgetPrivateStream, bitgetWsLoginArgs } from '../src/cex-wick/venues/bitget-private.ts';
 import { cexWickBitgetSymbolOf, createBitgetWickRest } from '../src/cex-wick/venues/bitget-rest.ts';
+import { UniverseScanner, VENUE_DEPTH_PROBE_POLICY, isRateLimitError, type ScannerVenueApi } from '../src/cex-wick/scanner.ts';
+import { DEFAULT_WICK_CONFIG } from '../src/cex-wick/types.ts';
+import { VenueError } from '../src/connector.ts';
 import {
   BITGET_ORDER_PREFIX,
   CatchVenueOrderError,
@@ -847,4 +850,262 @@ test('Bitget adapter disables in-place modify and REST enforces market limits, >
     () => rest.cancelOrder('WIFUSDT', `${BITGET_ORDER_PREFIX}x1`, { signal: ac.signal, beforeSend: () => undefined, orderId: 'bg-expected' }),
     err => err instanceof CatchVenueOrderError && err.kind === 'uncertain',
   );
+});
+
+test('UniverseScanner paces Bitget depth probes, backs off shared window on 429, bounds retries, and aborts cleanly', async () => {
+  assert.equal(VENUE_DEPTH_PROBE_POLICY.bitget.concurrency, 2);
+  assert.ok(VENUE_DEPTH_PROBE_POLICY.bitget.minIntervalMs >= 100);
+  assert.equal(isRateLimitError(new VenueError('read-failed', 'Bitget 读取失败（HTTP 429 错误码 429）')), true);
+  assert.equal(isRateLimitError(new VenueError('read-failed', 'Bitget 盘口交叉')), false);
+
+  const symbols = ['AAAUSDT', 'BBBUSDT', 'CCCUSDT', 'DDDUSDT', 'EEEUSDT'];
+  const buildBinanceFetch = (): typeof fetch => (async (input: string | URL) => {
+    const url = new URL(String(input));
+    const json = (data: unknown) => new Response(JSON.stringify(data), { status: 200, headers: { 'content-type': 'application/json' } });
+    if (url.pathname === '/fapi/v1/exchangeInfo') {
+      return json({
+        symbols: symbols.map(symbol => ({
+          symbol,
+          baseAsset: symbol.slice(0, -4),
+          quoteAsset: 'USDT',
+          marginAsset: 'USDT',
+          status: 'TRADING',
+          contractType: 'PERPETUAL',
+          underlyingType: 'COIN',
+          underlyingSubType: [],
+          filters: [
+            { filterType: 'PRICE_FILTER', tickSize: '0.001' },
+            { filterType: 'LOT_SIZE', stepSize: '1', minQty: '1', maxQty: '1000000' },
+            { filterType: 'MARKET_LOT_SIZE', stepSize: '1', minQty: '1', maxQty: '1000000' },
+            { filterType: 'MIN_NOTIONAL', notional: '5' },
+          ],
+        })),
+      });
+    }
+    if (url.pathname === '/fapi/v1/ticker/24hr') {
+      return json(symbols.map(symbol => ({ symbol, lastPrice: '2.000', quoteVolume: '50000000' })));
+    }
+    if (url.pathname === '/fapi/v1/premiumIndex') {
+      return json(symbols.map(symbol => ({ symbol, markPrice: '2.000', lastFundingRate: '0.0001', nextFundingTime: 1_700_003_600_000 })));
+    }
+    if (url.pathname === '/fapi/v1/depth') {
+      return json({
+        bids: [['1.999', '30000'], ['1.995', '30000']],
+        asks: [['2.001', '30000'], ['2.005', '30000']],
+      });
+    }
+    return new Response('not found', { status: 404 });
+  }) as typeof fetch;
+
+  let virtualNow = 10_000;
+  const sleeps: number[] = [];
+  const timers: { wakeAt: number; resolve: () => void; reject: (err: unknown) => void; signal: AbortSignal; onAbort: () => void }[] = [];
+  let pumpScheduled = false;
+  const pumpTimers = () => {
+    if (pumpScheduled) return;
+    pumpScheduled = true;
+    setImmediate(() => {
+      pumpScheduled = false;
+      if (timers.length === 0) return;
+      timers.sort((a, b) => a.wakeAt - b.wakeAt);
+      const next = timers.shift()!;
+      next.signal.removeEventListener('abort', next.onAbort);
+      virtualNow = Math.max(virtualNow, next.wakeAt);
+      next.resolve();
+      if (timers.length > 0) pumpTimers();
+    });
+  };
+  const virtualSleep = (ms: number, signal: AbortSignal): Promise<void> => {
+    if (signal.aborted) return Promise.reject(signal.reason ?? new DOMException('Aborted', 'AbortError'));
+    sleeps.push(ms);
+    return new Promise<void>((resolve, reject) => {
+      const entry = {
+        wakeAt: virtualNow + ms,
+        resolve,
+        reject,
+        signal,
+        onAbort: () => {
+          const idx = timers.indexOf(entry);
+          if (idx >= 0) timers.splice(idx, 1);
+          reject(signal.reason ?? new DOMException('Aborted', 'AbortError'));
+        },
+      };
+      signal.addEventListener('abort', entry.onAbort, { once: true });
+      timers.push(entry);
+      pumpTimers();
+    });
+  };
+
+  let inFlight = 0;
+  let maxInFlight = 0;
+  const callTimes: { symbol: string; at: number }[] = [];
+  const attemptsBySymbol = new Map<string, number>();
+
+  const bitgetApi: ScannerVenueApi = {
+    venue: 'bitget',
+    allLimitRules: async () => symbols.map(symbol => ({
+      venue: 'bitget' as const,
+      symbol,
+      venueSymbol: symbol,
+      baseAsset: symbol.slice(0, -4),
+      quoteAsset: 'USDT' as const,
+      contractType: 'PERPETUAL',
+      underlyingType: 'COIN',
+      status: 'TRADING',
+      tickSize: '0.001',
+      minPrice: '0.001',
+      maxPrice: '1000000',
+      quantityStep: '1',
+      minQuantity: '1',
+      maxQuantity: '1000000',
+      minNotional: '5',
+      tradable: true,
+      supportsGtx: true,
+      supportsHidden: false,
+      percentPriceUp: '1.15',
+      percentPriceDown: '0.85',
+    })),
+    tickers24h: async () => symbols.map(symbol => ({ symbol, lastPrice: '2.000', quoteVolume: '2000000', count: null })),
+    premiumIndex: async () => symbols.map(symbol => ({
+      symbol, markPrice: '2.000', indexPrice: '2.000', lastFundingRate: '0.0001', nextFundingTime: 1_700_003_600_000,
+    })),
+    depth: async symbol => {
+      inFlight++;
+      if (inFlight > maxInFlight) maxInFlight = inFlight;
+      const attempt = (attemptsBySymbol.get(symbol) ?? 0) + 1;
+      attemptsBySymbol.set(symbol, attempt);
+      callTimes.push({ symbol, at: virtualNow });
+      try {
+        await Promise.resolve();
+        // AAAUSDT: transient 429 on first two attempts, succeeds on 3rd
+        if (symbol === 'AAAUSDT' && attempt <= 2) {
+          throw new VenueError('read-failed', 'Bitget 读取失败（HTTP 429 错误码 429）');
+        }
+        // BBBUSDT: persistent 429 exhausts bounded retries (1 initial + 3 retries = 4)
+        if (symbol === 'BBBUSDT') {
+          throw new VenueError('read-failed', 'Bitget 读取失败（HTTP 429 错误码 429）');
+        }
+        // CCCUSDT: non-rate-limit error fails immediately without retry
+        if (symbol === 'CCCUSDT') {
+          throw new VenueError('read-failed', 'Bitget 盘口交叉');
+        }
+        return {
+          symbol,
+          bids: [['1.999', '10000'], ['1.995', '10000']],
+          asks: [['2.001', '10000'], ['2.005', '10000']],
+          lastUpdateId: null,
+          venueTime: 1_700_000_000_000,
+          receivedAt: 1_700_000_000_000,
+        };
+      } finally {
+        inFlight--;
+      }
+    },
+  };
+
+  const scanner = new UniverseScanner({
+    venues: { bitget: bitgetApi },
+    fetchImpl: buildBinanceFetch(),
+    l205Check: async () => ({ blockedFor: () => null, blockedSymbols: [] }),
+    now: () => 1_700_000_000_000,
+    monoNow: () => virtualNow,
+    sleep: virtualSleep,
+  });
+
+  const cfg = structuredClone(DEFAULT_WICK_CONFIG);
+  cfg.venues.gate.enabled = false;
+  cfg.venues.bitget.enabled = true;
+
+  const snap = await scanner.scan(cfg, new Map(), new AbortController().signal);
+  assert.ok(maxInFlight <= 2, `expected bitget concurrency <= 2, got ${maxInFlight}`);
+  assert.deepEqual(snap.active.map(u => u.symbol).sort(), ['AAAUSDT', 'DDDUSDT', 'EEEUSDT']);
+  assert.equal(attemptsBySymbol.get('AAAUSDT'), 3);
+  assert.equal(attemptsBySymbol.get('BBBUSDT'), 4);
+  assert.equal(attemptsBySymbol.get('CCCUSDT'), 1);
+  assert.equal(attemptsBySymbol.get('DDDUSDT'), 1);
+  assert.equal(attemptsBySymbol.get('EEEUSDT'), 1);
+
+  // Verify shared pacing gap: every consecutive call respects >= 110ms spacing,
+  // and after AAAUSDT triggers a 600ms 429 cooldown at t=10000, NO concurrent worker fires during [10000, 10600).
+  assert.equal(callTimes[0]?.symbol, 'AAAUSDT');
+  assert.equal(callTimes[0]?.at, 10_000);
+  for (let i = 1; i < callTimes.length; i++) {
+    assert.ok(
+      callTimes[i]!.at >= 10_600,
+      `expected all concurrent workers to respect shared 600ms 429 cooldown (>=10600), got ${callTimes[i]!.symbol} at ${callTimes[i]!.at}`,
+    );
+    assert.ok(
+      callTimes[i]!.at - callTimes[i - 1]!.at >= 110,
+      `expected >=110ms between depth probes, got ${callTimes[i]!.at - callTimes[i - 1]!.at}ms`,
+    );
+  }
+  assert.ok(sleeps.some(ms => ms >= 600), `expected >=600ms 429 backoff sleep, got ${JSON.stringify(sleeps)}`);
+
+  const bbbExcluded = snap.excluded.find(e => e.venue === 'bitget' && e.symbol === 'BBBUSDT');
+  assert.ok(bbbExcluded && bbbExcluded.category === 'depth' && bbbExcluded.reason.includes('429'));
+  const cccExcluded = snap.excluded.find(e => e.venue === 'bitget' && e.symbol === 'CCCUSDT');
+  assert.ok(cccExcluded && cccExcluded.category === 'depth' && cccExcluded.reason.includes('盘口交叉'));
+
+  // When Binance depth fails first, sibling Bitget probe in backoff is locally canceled and does not keep retrying
+  let localAbortAttempts = 0;
+  let localAbortObserved = false;
+  const binFailFetch: typeof fetch = (async (input: string | URL) => {
+    const url = new URL(String(input));
+    if (url.pathname === '/fapi/v1/depth') {
+      await new Promise(resolve => setTimeout(resolve, 10));
+      return new Response('bin err', { status: 500 });
+    }
+    return buildBinanceFetch()(input);
+  }) as typeof fetch;
+  const localCancelScanner = new UniverseScanner({
+    venues: {
+      bitget: {
+        ...bitgetApi,
+        allLimitRules: async () => [(await bitgetApi.allLimitRules({ signal: new AbortController().signal }))[0]!],
+        depth: async (_sym, _lim, opts) => {
+          localAbortAttempts++;
+          opts.signal.addEventListener('abort', () => { localAbortObserved = true; }, { once: true });
+          throw new VenueError('read-failed', 'Bitget 读取失败（HTTP 429 错误码 429）');
+        },
+      },
+    },
+    fetchImpl: binFailFetch,
+    l205Check: async () => ({ blockedFor: () => null, blockedSymbols: [] }),
+    depthProbePolicy: { bitget: { retryBaseMs: 3_000, maxRetries: 3, minIntervalMs: 110, concurrency: 2 } },
+  });
+  const localCancelStartedAt = Date.now();
+  const localCancelSnap = await localCancelScanner.scan(cfg, new Map(), new AbortController().signal);
+  assert.equal(localAbortAttempts, 1);
+  assert.equal(localAbortObserved, true);
+  assert.equal(localCancelSnap.active.length, 0);
+  assert.ok(Date.now() - localCancelStartedAt < 1_000, 'local cancel on Binance depth failure should stop Bitget retries promptly');
+
+  // External abort during backoff sleep rejects immediately instead of returning a partial snapshot
+  const abortCtrl = new AbortController();
+  let abortAttempts = 0;
+  const abortingScanner = new UniverseScanner({
+    venues: {
+      bitget: {
+        ...bitgetApi,
+        allLimitRules: async () => [(await bitgetApi.allLimitRules({ signal: abortCtrl.signal }))[0]!],
+        depth: async () => {
+          abortAttempts++;
+          if (abortAttempts === 1) {
+            setTimeout(() => abortCtrl.abort(new DOMException('Stopped', 'AbortError')), 15);
+          }
+          throw new VenueError('read-failed', 'Bitget 读取失败（HTTP 429 错误码 429）');
+        },
+      },
+    },
+    fetchImpl: buildBinanceFetch(),
+    l205Check: async () => ({ blockedFor: () => null, blockedSymbols: [] }),
+    depthProbePolicy: { bitget: { retryBaseMs: 3_000, maxRetries: 3, minIntervalMs: 110, concurrency: 2 } },
+  });
+  const startedAbortAt = Date.now();
+  await assert.rejects(
+    () => abortingScanner.scan(cfg, new Map(), abortCtrl.signal),
+    err => err instanceof Error && (err.name === 'AbortError' || err.message.includes('Stopped')),
+  );
+  assert.equal(abortAttempts, 1);
+  assert.ok(Date.now() - startedAbortAt < 1_000, 'abort during 429 backoff should reject promptly');
 });

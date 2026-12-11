@@ -1,5 +1,6 @@
 // Automatic multi-venue universe scanner for cex-wick: filters Gate/Bitget ∩ Binance USDT perpetuals
 // by identity, price parity, volume, 50bps depth & slippage, basis, funding, and L205 isolation.
+import { performance } from 'node:perf_hooks';
 import { anySignal } from '../any-signal.mjs';
 import type { VenueConnector } from '../connector.ts';
 import type { AccountBinding } from '../contracts.ts';
@@ -37,7 +38,100 @@ import type {
 const BINANCE_FAPI = 'https://fapi.binance.com';
 const MULTIPLIER_RE = /^(?:10{3,7}|1M)[A-Z0-9]+USDT$/;
 const TOP_CAP_SET = new Set<string>(TOP_CAP_DEFAULT_EXCLUDE);
-const DEPTH_CONCURRENCY = 4;
+const MAX_RATE_LIMIT_BACKOFF_MS = 4_000;
+
+export interface DepthProbePolicy {
+  concurrency: number;
+  minIntervalMs: number;
+  maxRetries: number;
+  retryBaseMs: number;
+}
+
+export const VENUE_DEPTH_PROBE_POLICY: Record<CatchVenueId, DepthProbePolicy> = {
+  gate: { concurrency: 4, minIntervalMs: 0, maxRetries: 2, retryBaseMs: 500 },
+  // Bitget /api/v2/mix/market/merge-depth enforces 20 req/s per IP (shared across modules on the same host).
+  // Keep steady probing around ~9 req/s with low concurrency and shared 429 backoff so scans never trip 429 storms.
+  bitget: { concurrency: 2, minIntervalMs: 110, maxRetries: 3, retryBaseMs: 600 },
+};
+
+export function isRateLimitError(error: unknown): boolean {
+  const msg = error instanceof Error ? error.message : String(error ?? '');
+  return /\bHTTP\s*429\b/i.test(msg)
+    || /错误码\s*429\b/.test(msg)
+    || /\bTOO_MANY_REQUESTS\b/i.test(msg)
+    || /\bREQUEST_RATE_LIMIT\b/i.test(msg)
+    || /too many requests/i.test(msg)
+    || /rate\s*limit/i.test(msg);
+}
+
+function abortableSleep(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.reject(signal.reason ?? new DOMException('Aborted', 'AbortError'));
+  if (ms <= 0) return Promise.resolve();
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal.reason ?? new DOMException('Aborted', 'AbortError'));
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    timer.unref?.();
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+class DepthRequestPacer {
+  private nextSlotAt = 0;
+  private cooldownUntil = 0;
+  private cooldownEpoch = 0;
+  private readonly minIntervalMs: number;
+  private readonly monoNow: () => number;
+  private readonly sleep: (ms: number, signal: AbortSignal) => Promise<void>;
+
+  constructor(
+    minIntervalMs: number,
+    monoNow: () => number,
+    sleep: (ms: number, signal: AbortSignal) => Promise<void>,
+  ) {
+    this.minIntervalMs = Math.max(0, minIntervalMs);
+    this.monoNow = monoNow;
+    this.sleep = sleep;
+  }
+
+  /** Push back all concurrent & subsequent requests for this venue after a 429 reply. */
+  backoff(cooldownMs: number): void {
+    if (cooldownMs <= 0) return;
+    const until = this.monoNow() + cooldownMs;
+    this.cooldownEpoch++;
+    if (until > this.cooldownUntil) this.cooldownUntil = until;
+    if (until > this.nextSlotAt) this.nextSlotAt = until;
+  }
+
+  async acquire(signal: AbortSignal): Promise<void> {
+    while (true) {
+      signal.throwIfAborted();
+      const now = this.monoNow();
+      if (now < this.cooldownUntil) {
+        await this.sleep(this.cooldownUntil - now, signal);
+        if (this.monoNow() <= now) return;
+        continue;
+      }
+      if (this.minIntervalMs <= 0) return;
+      if (now >= this.nextSlotAt) {
+        this.nextSlotAt = now + this.minIntervalMs;
+        return;
+      }
+      const epochBefore = this.cooldownEpoch;
+      const target = this.nextSlotAt;
+      this.nextSlotAt = target + this.minIntervalMs;
+      await this.sleep(target - now, signal);
+      const after = this.monoNow();
+      if (after <= now) return;
+      if (this.cooldownEpoch === epochBefore && after >= this.cooldownUntil) return;
+    }
+  }
+}
 
 export type ScannerVenueApi = Pick<CatchVenueAdapter, 'venue' | 'allLimitRules' | 'tickers24h' | 'premiumIndex' | 'depth'>;
 
@@ -51,6 +145,9 @@ export interface ScannerDeps {
   fetchImpl?: FetchLike;
   l205Check: (signal: AbortSignal) => Promise<L205ExclusionResult>;
   now?: () => number;
+  monoNow?: () => number;
+  sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
+  depthProbePolicy?: Partial<Record<CatchVenueId, Partial<DepthProbePolicy>>>;
   timeoutMs?: number;
   binanceBaseUrl?: string;
 }
@@ -238,6 +335,10 @@ export class UniverseScanner {
   private readonly fetchImpl: FetchLike;
   private readonly l205Check: (signal: AbortSignal) => Promise<L205ExclusionResult>;
   private readonly now: () => number;
+  private readonly monoNow: () => number;
+  private readonly sleep: (ms: number, signal: AbortSignal) => Promise<void>;
+  private readonly depthPolicies: Record<CatchVenueId, DepthProbePolicy>;
+  private readonly depthPacers: Record<CatchVenueId, DepthRequestPacer>;
   private readonly timeoutMs: number;
   private readonly binanceBaseUrl: string;
 
@@ -246,6 +347,26 @@ export class UniverseScanner {
     this.fetchImpl = deps.fetchImpl ?? ((url, init) => fetch(url, init));
     this.l205Check = deps.l205Check;
     this.now = deps.now ?? Date.now;
+    this.monoNow = deps.monoNow ?? (() => performance.now());
+    this.sleep = deps.sleep ?? abortableSleep;
+    const resolvePolicy = (venue: CatchVenueId): DepthProbePolicy => {
+      const base = VENUE_DEPTH_PROBE_POLICY[venue];
+      const override = deps.depthProbePolicy?.[venue];
+      return {
+        concurrency: Math.max(1, Math.trunc(override?.concurrency ?? base.concurrency)),
+        minIntervalMs: Math.max(0, override?.minIntervalMs ?? base.minIntervalMs),
+        maxRetries: Math.max(0, Math.trunc(override?.maxRetries ?? base.maxRetries)),
+        retryBaseMs: Math.max(0, override?.retryBaseMs ?? base.retryBaseMs),
+      };
+    };
+    this.depthPolicies = {
+      gate: resolvePolicy('gate'),
+      bitget: resolvePolicy('bitget'),
+    };
+    this.depthPacers = {
+      gate: new DepthRequestPacer(this.depthPolicies.gate.minIntervalMs, this.monoNow, this.sleep),
+      bitget: new DepthRequestPacer(this.depthPolicies.bitget.minIntervalMs, this.monoNow, this.sleep),
+    };
     this.timeoutMs = deps.timeoutMs ?? 8_000;
     this.binanceBaseUrl = deps.binanceBaseUrl ?? BINANCE_FAPI;
   }
@@ -335,10 +456,12 @@ export class UniverseScanner {
           signal,
         });
       } catch (error) {
+        if (signal.aborted) throw error;
         venueErrors[venue] = sanitizeErrorText(error);
         return [] as UniverseSymbolEntry[];
       }
     }));
+    signal.throwIfAborted();
 
     const failedCount = Object.keys(venueErrors).length;
     if (failedCount === enabledVenues.length) {
@@ -547,19 +670,45 @@ export class UniverseScanner {
     });
     const probeLimit = Math.min(candidates.length, Math.max(venueCfg.maxSymbols * 2, 140));
     const toProbe = candidates.slice(0, probeLimit);
+    const policy = this.depthPolicies[venue];
+    const pacer = this.depthPacers[venue];
+    const probeCatchDepth = async (symbol: string, probeSignal: AbortSignal): Promise<VenueDepth> => {
+      const maxAttempts = policy.maxRetries + 1;
+      let lastError: unknown;
+      for (let attempt = 0; attempt < maxAttempts; attempt++) {
+        await pacer.acquire(probeSignal);
+        try {
+          return await api.depth(symbol, 50, { signal: probeSignal });
+        } catch (error) {
+          lastError = error;
+          if (probeSignal.aborted || attempt >= policy.maxRetries || !isRateLimitError(error)) {
+            throw error;
+          }
+          const cooldownMs = Math.min(MAX_RATE_LIMIT_BACKOFF_MS, policy.retryBaseMs * (2 ** attempt));
+          pacer.backoff(cooldownMs);
+        }
+      }
+      throw lastError;
+    };
 
-    const probed = await runPool(toProbe, DEPTH_CONCURRENCY, signal, async cand => {
+    const probed = await runPool(toProbe, policy.concurrency, signal, async cand => {
+      const candCtrl = new AbortController();
+      const candSignal = anySignal([signal, candCtrl.signal]);
       try {
         const [catchDepth, binMetrics] = await Promise.all([
-          api.depth(cand.symbol, 50, { signal }),
+          probeCatchDepth(cand.symbol, candSignal),
           fetchBinDepth(cand.symbol),
         ]);
         const catchMetrics = computeDepthMetrics(catchDepth.bids, catchDepth.asks);
         return { cand, catchMetrics, binMetrics, error: null as string | null };
       } catch (error) {
+        if (signal.aborted) throw error;
         return { cand, catchMetrics: null, binMetrics: null, error: error instanceof Error ? error.message : '深度拉取失败' };
+      } finally {
+        candCtrl.abort();
       }
     });
+    signal.throwIfAborted();
 
     const scannedAt = this.now();
     const tierCEnabled = venueCfg.tierC.notionalUsd > 0;

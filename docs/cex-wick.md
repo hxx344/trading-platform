@@ -177,3 +177,12 @@
 2. **保护已有账本与账号绑定**：`observeOnly` 不写 `cex-wick-account.json`、不写或覆盖 `wick_ledger_account`；冷启动遇到旧持久化状态为 `live` 时强制停在 `stopped` 并展示 `recoveryNotice.kind = 'blocked'` 提示。
 3. **异常 Fail-Closed（绝不静默降级为观察）**：磁盘存在损坏或冲突的 `cex-wick-credentials.json`、`config.json` 托管配置失效，或本地 `cex-wick.sqlite` 存在未结清实盘持仓/挂单/对冲/待核对记录（`inspectUnsettledWickDb`）时，拒绝进入观察模式，保留 `CexWickSetupPanel` 引导人工修复或结清。
 4. **Worker 崩溃隔离**：观察态 Worker 崩溃时跳过私有撤单（`cancelConfiguredVenueOrders`）与实盘账本核查，不触发账户锁或 L205 占用。
+
+## 7. 选币深度探测限速与 429 退避（v0.265.2，R2）
+
+- **问题**：Bitget `/api/v2/mix/market/merge-depth` 单 IP 限频为 20 req/s（与同机其他模块共享），原先 `scanner.ts` 对最多 140 个候选标的以 4 并发无间隔直发且遇到 429 零重试直接排除，导致大面积候选币因 `HTTP 429` 掉出候选池。
+- **实现**：
+  - 按场馆配置探测策略（`VENUE_DEPTH_PROBE_POLICY`）：Bitget 默认 2 并发、最小发车间隔 110ms（约 9 req/s，为同 IP 其他请求留足余量）、最多 3 次指数退避重试（基数 600ms，上限 4s）；Gate 默认 4 并发、无额外发车延迟、最多 2 次指数退避重试（基数 500ms）。
+  - 单场馆共享基于单调时钟的 `DepthRequestPacer`：正常请求按 `minIntervalMs` 错峰发车；任一并发请求收到 429 后立即推进同场馆全局 `cooldownUntil`，所有并行 worker 同步礼让，避免限频雪崩；非 429 错误立即失败不重试，`AbortSignal` 中止时立刻释放定时器退出。
+  - 前端 `POST /api/cex-wick/start` 写请求超时由默认 15s 提高至 45s（小于 Worker 120s 写超时），避免首次限速扫描触发前端早超时。
+- **回滚**：`sudo bash install.sh --version v0.265.1`（无库结构或配置格式变化，可直接回退）。

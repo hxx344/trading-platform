@@ -925,6 +925,8 @@ export interface FlashLoopSizingInput {
   morphoLiquidityBufferPct: number;
   /** 可选：金库当前已有 Morpho 抵押品（apyUSD 18d），用于计算合并后全仓健康因子。 */
   vaultCurrentCollateralApy18?: bigint;
+  /** 实盘预留借款份额向上取整的最小单位数。 */
+  debtRoundingReserveRaw?: bigint;
   /** 可选：Morpho 清算阈值（bps，默认 8600）。 */
   lltvBps?: number;
   /** 可选：最大总杠杆倍数硬上限（(E + F) / E <= maxLeverage，默认 5x，严禁 num >= den 满债梭哈，P0-5）。 */
@@ -1011,6 +1013,29 @@ export function maxBorrowForCollateral(collateral18: bigint, oraclePrice: bigint
   return collateralValueRaw(collateral18, oraclePrice) * BigInt(ltvCapBps) / 10_000n;
 }
 
+export interface FlashLoopExistingPosition {
+  collateral18: bigint;
+  debtRaw: bigint;
+}
+
+/** 金库分别限制新增债务和交易后总债务，原仓超线时新增抵押可以补足缺口。 */
+export function maxFlashForCollateral(
+  addedCol18: bigint,
+  oraclePrice: bigint,
+  marginalCapBps: number,
+  vaultCapBps: number,
+  existing?: FlashLoopExistingPosition,
+  roundingReserveRaw = 0n,
+): bigint {
+  let limit = maxBorrowForCollateral(addedCol18, oraclePrice, Math.min(marginalCapBps, vaultCapBps));
+  if (existing && existing.debtRaw > 0n) {
+    const total = maxBorrowForCollateral(existing.collateral18 + addedCol18, oraclePrice, vaultCapBps);
+    const remaining = total - existing.debtRaw;
+    if (remaining < limit) limit = remaining;
+  }
+  return limit > roundingReserveRaw && roundingReserveRaw >= 0n ? limit - roundingReserveRaw : 0n;
+}
+
 export function morphoLtvBps(debtRaw: bigint, collateral18: bigint, oraclePrice: bigint): number {
   if (debtRaw <= 0n) return 0;
   const value = collateralValueRaw(collateral18, oraclePrice);
@@ -1028,6 +1053,7 @@ export function morphoLtvBps(debtRaw: bigint, collateral18: bigint, oraclePrice:
 export function planFlashLoopSizing(input: FlashLoopSizingInput): FlashLoopSizingPlan {
   const currentDebt = input.vaultCurrentDebtUsdc6;
   const currentCol = input.vaultCurrentCollateralApy18 ?? 0n;
+  const reserve = input.debtRoundingReserveRaw ?? 0n;
   const lltvBps = input.lltvBps ?? MORPHO_APY_USDC_LLTV_BPS;
   const loanDecimals = input.loanDecimals ?? 6;
   const maxLeverage = input.maxLeverage ?? DEFAULT_FLASH_LOOP_MAX_LEVERAGE;
@@ -1040,6 +1066,7 @@ export function planFlashLoopSizing(input: FlashLoopSizingInput): FlashLoopSizin
     || input.morphoOraclePrice24 <= 0n
     || currentDebt < 0n
     || currentCol < 0n
+    || reserve < 0n
     || input.vaultMaxTotalDebtUsdc6 < 0n
     || input.morphoAvailableUsdc6 < 0n
     || !Number.isFinite(input.morphoLiquidityBufferPct)
@@ -1090,26 +1117,27 @@ export function planFlashLoopSizing(input: FlashLoopSizingInput): FlashLoopSizin
       return emptySizingPlan(currentDebt, targetOracleLtvCapBps, 'invalid_inputs', 'maxDiscountPct 参数无效');
     }
     const anchorCr1e8 = toPositiveScaled1e8(input.effectiveAnchorCr);
-    // anchorNav1e8 = effectiveAnchorCr * (vaultRate18 / 1e18)（1e8 标度）
-    const anchorNav1e8 = (anchorCr1e8 * input.vaultRate18) / (10n ** 18n);
-    if (anchorNav1e8 > 0n && spotPrice1e8 < anchorNav1e8) {
-      const discountBps = ((anchorNav1e8 - spotPrice1e8) * 10_000n) / anchorNav1e8;
+    // 保留 18 位汇率，按 1e26 标度比较，避免把上限外的报价截回区间。
+    const anchorNav = anchorCr1e8 * input.vaultRate18;
+    const spot = spotPrice1e8 * 10n ** 18n;
+    if (anchorNav > 0n && spot < anchorNav) {
+      const discountScaled = (anchorNav - spot) * 10_000n;
       const maxDiscountBps = BigInt(Math.round(input.maxDiscountPct * 100));
-      if (discountBps > maxDiscountBps) {
+      if (discountScaled > maxDiscountBps * anchorNav) {
         return emptySizingPlan(
           currentDebt,
           targetOracleLtvCapBps,
           'max_discount_exceeded',
-          `当前折价 ${(Number(discountBps) / 100).toFixed(2)}% 超过防接飞刀上限 ${input.maxDiscountPct}%，已拦截开仓`,
+          `当前折价超过防接飞刀上限 ${input.maxDiscountPct}%，已拦截开仓`,
         );
       }
     }
   }
 
-  if (currentDebt >= input.vaultMaxTotalDebtUsdc6) {
+  if (currentDebt + reserve >= input.vaultMaxTotalDebtUsdc6) {
     return emptySizingPlan(currentDebt, targetOracleLtvCapBps, 'debt_cap_reached', '金库当前负债已达总债务上限');
   }
-  const remainingDebtHeadroom = input.vaultMaxTotalDebtUsdc6 - currentDebt;
+  const remainingDebtHeadroom = input.vaultMaxTotalDebtUsdc6 - currentDebt - reserve;
 
   const bufferBps = BigInt(Math.round(input.morphoLiquidityBufferPct * 100));
   const morphoSafeBorrowCap = (input.morphoAvailableUsdc6 * bufferBps) / 10_000n;
@@ -1202,15 +1230,40 @@ export function planFlashLoopSizing(input: FlashLoopSizingInput): FlashLoopSizin
     applyCap(singletonHalfCap, 'morpho_singleton_balance');
   }
 
-  // 缩量会同时减少产出，须用新产出再核算额度。只返回已满足离散上限的方案。
+  // 滑点只作用于新增抵押。已有仓位超线时，以最坏到账量核算还能借出的总额度。
+  const existing = input.vaultCurrentCollateralApy18 === undefined
+    ? undefined : { collateral18: currentCol, debtRaw: currentDebt };
+  const allowedForOutput = (out: bigint): bigint => {
+    const planningLimit = maxBorrowForCollateral(out, input.morphoOraclePrice24, planningLtvCapBps);
+    const minOut = out * BigInt(10_000 - safeSlipBps) / 10_000n;
+    const limit = maxFlashForCollateral(
+      minOut, input.morphoOraclePrice24, targetOracleLtvCapBps, input.vaultMaxLtvBps, existing, reserve,
+    );
+    return limit < planningLimit ? limit : planningLimit;
+  };
+  // 缩量会同时减少产出，须用新产出再核算额度。先试直接缩量，再对大额缺口二分。
   let totalUsdc6 = equityUsdc6 + flashAmountUsdc6;
   let estimatedApyOut18 = (totalUsdc6 * collateralScale) / spotPrice1e8;
-  let maxAllowed = maxBorrowForCollateral(estimatedApyOut18, input.morphoOraclePrice24, planningLtvCapBps);
-  for (let iter = 0; flashAmountUsdc6 > maxAllowed && iter < 32; iter++) {
+  let maxAllowed = allowedForOutput(estimatedApyOut18);
+  for (let iter = 0; flashAmountUsdc6 > maxAllowed && iter < 8; iter++) {
     flashAmountUsdc6 = maxAllowed;
     totalUsdc6 = equityUsdc6 + flashAmountUsdc6;
     estimatedApyOut18 = (totalUsdc6 * collateralScale) / spotPrice1e8;
-    maxAllowed = maxBorrowForCollateral(estimatedApyOut18, input.morphoOraclePrice24, planningLtvCapBps);
+    maxAllowed = allowedForOutput(estimatedApyOut18);
+  }
+  if (flashAmountUsdc6 > maxAllowed) {
+    let lo = 0n;
+    let hi = maxAllowed;
+    for (let iter = 0; lo < hi && iter < 128; iter++) {
+      const mid = (lo + hi + 1n) / 2n;
+      const out = (equityUsdc6 + mid) * collateralScale / spotPrice1e8;
+      if (mid <= allowedForOutput(out)) lo = mid;
+      else hi = mid - 1n;
+    }
+    flashAmountUsdc6 = lo;
+    totalUsdc6 = equityUsdc6 + lo;
+    estimatedApyOut18 = totalUsdc6 * collateralScale / spotPrice1e8;
+    maxAllowed = allowedForOutput(estimatedApyOut18);
   }
   if (flashAmountUsdc6 > maxAllowed) {
     return emptySizingPlan(currentDebt, targetOracleLtvCapBps, 'ltv_cap_zero', '整数缩量后仍超出金库可借额度');

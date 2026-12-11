@@ -87,6 +87,7 @@ import {
   type FlashLoopUnlockStatus,
 } from './flash-loop-store.ts';
 import {
+  compareApyDiscountPct,
   computeApyFullNavMetrics,
   computeDynamicFeePlan,
   computeEmergencyStrictRepayShares,
@@ -157,6 +158,8 @@ import {
 } from './wallet.ts';
 
 const ACTIVE_TICK_MS = 5_000;
+// 金库允许实际新增债务因份额换算多出两个最小单位，档位、边际和合仓额度均须覆盖该差额。
+const LIVE_DEBT_ROUNDING_RESERVE_RAW = 2n;
 const IDLE_TICK_MS = 15_000;
 const UNSETTLED_HEDGE_RECHECK_MS = 30_000;
 const WALLET_STATE_POLL_MS = 15_000;
@@ -4849,6 +4852,7 @@ export class ApyxFlashLoopEngine {
     currentLtvPct: number | null;
     projectedLtvPct: number | null;
     accruedDebtRaw: bigint | null;
+    openingDebtRaw: bigint | null;
     morphoSingletonLoanBalanceRaw: bigint | null;
   } {
     const cfg = this.configState.config;
@@ -5042,7 +5046,7 @@ export class ApyxFlashLoopEngine {
       ? Number((marketOc.inlineMorphoMarket.totalBorrowAssets * 10_000n) / marketOc.inlineMorphoMarket.totalSupplyAssets) / 10_000
       : (market?.utilization ?? null);
 
-    // P2-C1：按 Morpho market().lastUpdate 与链上借款利率向上估算未结应计利息后的真实债务，仅用于 LTV 评估与还款（不改事件对账原值）
+    // 以同一市场的计息时间和利率核算未结利息，事件对账仍保留链上原值。
     const lastUpdateSec: bigint | number | null = marketOc?.inlineMorphoMarket?.lastUpdate !== undefined && marketOc.inlineMorphoMarket.lastUpdate > 0n
       ? marketOc.inlineMorphoMarket.lastUpdate
       : (market?.lastUpdate !== null && market?.lastUpdate !== undefined && Number.isFinite(market.lastUpdate) && market.lastUpdate > 0
@@ -5054,15 +5058,18 @@ export class ApyxFlashLoopEngine {
     );
     const rateWadStr = marketOc?.inlineBorrowRatePerSecondWad ?? market?.borrowRatePerSecondRaw ?? null;
     const borrowRatePerSecondWad = rateWadStr && /^\d+$/.test(rateWadStr) ? BigInt(rateWadStr) : null;
-    const accruedDebtRaw = ps && ps.debt > 0n
-      ? estimateAccruedMorphoDebt({
-        debtRaw: ps.debt,
-        lastUpdateSec,
-        nowSec: nowSecForAccrual,
-        borrowRatePerSecondWad,
-        borrowApyPct: effectiveBorrowApy !== null ? effectiveBorrowApy * 100 : null,
-      })
-      : (ps ? ps.debt : null);
+    const accrual = ps && ps.debt > 0n ? {
+      debtRaw: ps.debt,
+      lastUpdateSec,
+      nowSec: nowSecForAccrual,
+      borrowRatePerSecondWad,
+      borrowApyPct: effectiveBorrowApy !== null ? effectiveBorrowApy * 100 : null,
+    } : null;
+    const accruedDebtRaw = accrual ? estimateAccruedMorphoDebt(accrual) : (ps?.debt ?? null);
+    // 开仓档位按最小单位限额，计入最近一分钟的利息。减仓和还款仍使用原有短时窗口。
+    const openingDebtRaw = accrual && accruedDebtRaw === accrual.debtRaw
+      ? estimateAccruedMorphoDebt({ ...accrual, includeShortAccrual: true })
+      : accruedDebtRaw;
 
     let currentLtvPct: number | null = null;
     if (ps && accruedDebtRaw !== null && accruedDebtRaw > 0n) {
@@ -5130,6 +5137,7 @@ export class ApyxFlashLoopEngine {
       currentLtvPct,
       projectedLtvPct,
       accruedDebtRaw,
+      openingDebtRaw,
       morphoSingletonLoanBalanceRaw,
     };
   }
@@ -5557,8 +5565,8 @@ export class ApyxFlashLoopEngine {
     }
 
     if (policy.rungMaxTotalDebtRaw !== null) {
-      const vaultCurrentDebtRaw = this.mode === 'live' && ps ? ps.debt : this.sumObserveDebt6();
-      if (vaultCurrentDebtRaw >= policy.rungMaxTotalDebtRaw) {
+      const vaultCurrentDebtRaw = this.debtForOpening(ps?.debt, ctx.openingDebtRaw);
+      if (vaultCurrentDebtRaw + this.openingDebtReserve() >= policy.rungMaxTotalDebtRaw) {
         return {
           ok: false,
           code: 'ladder_rung_cap_reached',
@@ -6367,7 +6375,8 @@ export class ApyxFlashLoopEngine {
       const marketOc = oc && this.wallet && lower(flashLoopMarketId(this.wallet)) === marketMeta.marketIdLower ? oc : null;
       const ps = marketOc?.positionState ?? null;
       const vs = marketOc?.vaultState ?? null;
-      const vaultCurrentDebt6 = this.mode === 'live' && ps ? ps.debt : this.sumObserveDebt6();
+      const vaultCurrentDebt6 = this.debtForOpening(ps?.debt, ctx.openingDebtRaw);
+      const debtRoundingReserveRaw = this.openingDebtReserve();
       const vaultCurrentCol18 = this.mode === 'live' && ps ? ps.collateral : this.sumObserveCol18();
       const cfgMaxDebt6 = toLoanRaw(cfg.maxTotalDebtUsdc);
       const vaultMaxDebt6 = vs && vs.maxTotalDebt < cfgMaxDebt6 ? vs.maxTotalDebt : cfgMaxDebt6;
@@ -6498,7 +6507,7 @@ export class ApyxFlashLoopEngine {
         const attemptPolicy = attemptPolicies[attemptIdx]!;
         const isLastAttempt = attemptIdx === attemptPolicies.length - 1;
         const attemptMaxDebt6 = attemptPolicy.rungMaxTotalDebtRaw ?? vaultMaxDebt6;
-        if (vaultCurrentDebt6 >= attemptMaxDebt6) {
+        if (vaultCurrentDebt6 + debtRoundingReserveRaw >= attemptMaxDebt6) {
           const capMsg = lastStepDownReason
             ?? `金库当前负债已达第 ${attemptPolicy.activeRungIndex + 1} 档累计负债上限（${attemptPolicy.activeMaxDebtSharePct}%）`;
           this.lastError = capMsg;
@@ -6540,6 +6549,8 @@ export class ApyxFlashLoopEngine {
             targetSafeLtvBps: effectiveTargetSafeLtvBps,
             vaultMaxLtvBps,
             vaultCurrentDebtLoanRaw: vaultCurrentDebt6,
+            vaultCurrentCollateralApy18: vaultCurrentCol18,
+            debtRoundingReserveRaw,
             vaultMaxTotalDebtLoanRaw: attemptMaxDebt6,
             morphoAvailableLoanRaw: ctx.availableUsdc6,
             morphoLiquidityBufferPct: cfg.morphoLiquidityBufferPct,
@@ -6602,6 +6613,7 @@ export class ApyxFlashLoopEngine {
             vaultMaxLtvBps,
             slippageMarginBps: cfg.maxSlippageBps,
             vaultCurrentDebtUsdc6: vaultCurrentDebt6,
+            debtRoundingReserveRaw,
             vaultMaxTotalDebtUsdc6: attemptMaxDebt6,
             morphoAvailableUsdc6: ctx.availableUsdc6,
             morphoLiquidityBufferPct: cfg.morphoLiquidityBufferPct,
@@ -6740,8 +6752,8 @@ export class ApyxFlashLoopEngine {
             throw new ContractError(409, 'post_quote_discount_rejected', this.lastError);
           }
           const minDiscBps = BigInt(Math.max(0, Math.min(9_999, Math.round(attemptPolicy.activeMinDiscountPct * 100))));
-          const num = candTotalLoanRaw * (10n ** BigInt(26 - loanDec)) * 10_000n;
-          const den = preNav.navPrice1e8 * (10_000n - minDiscBps);
+          const num = preNav.execValue * candSelected.expectedOutRaw * 10_000n;
+          const den = preNav.navValue * (10_000n - minDiscBps);
           const minColForMinDiscount18 = den > 0n ? (num + den - 1n) / den : 0n;
           if (minColForMinDiscount18 > candMinColOut) {
             candMinColOut = minColForMinDiscount18;
@@ -6751,6 +6763,8 @@ export class ApyxFlashLoopEngine {
         // S3：拿到真实路由报价后二次校核 LTV 与真实折价（防大单滑点导致 MarginalLtvExceeded 模拟回滚或折价被滑点吞没）
         const postCheck = verifyQuotePostLtvAndDiscount({
           marketKey: marketMeta.marketKey,
+          existing: { collateral18: vaultCurrentCol18, debtRaw: vaultCurrentDebt6 },
+          debtRoundingReserveRaw,
           equityLoanRaw: candEquityRaw,
           flashAmountLoanRaw: candFlashRaw,
           expectedColOut18: candSelected.expectedOutRaw,
@@ -6787,9 +6801,9 @@ export class ApyxFlashLoopEngine {
           && !mevShareHint
           && !isLastAttempt
           && postCheck.navMetrics.ok
-          && postCheck.navMetrics.discountPct <= effectiveMaxDiscountPct
-          && postCheck.navMetrics.discountPct < attemptPolicy.activeMinDiscountPct
-          && postCheck.navMetrics.discountPct >= basePolicy.entryMinDiscountPct
+          && compareApyDiscountPct(postCheck.navMetrics, effectiveMaxDiscountPct) <= 0
+          && compareApyDiscountPct(postCheck.navMetrics, attemptPolicy.activeMinDiscountPct) < 0
+          && compareApyDiscountPct(postCheck.navMetrics, basePolicy.entryMinDiscountPct) >= 0
         ) {
           if (hasWorseQuotedPrice) {
             observedSpotApyPriceUsdc = quotedExecPriceUsdc;
@@ -6827,7 +6841,7 @@ export class ApyxFlashLoopEngine {
         }
         if (!manual) {
           // P1-3：MEV-Share Backrun 绝不可绕过 maxDiscountPct 防接飞刀上限或无效净值口径
-          if (!postCheck.navMetrics.ok || postCheck.navMetrics.discountPct > effectiveMaxDiscountPct) {
+          if (!postCheck.navMetrics.ok || compareApyDiscountPct(postCheck.navMetrics, effectiveMaxDiscountPct) > 0) {
             this.lastError = postCheck.reason ?? `真实成交折价超过防接飞刀上限 ${effectiveMaxDiscountPct}%`;
             throw new ContractError(409, 'post_quote_discount_rejected', this.lastError);
           }
@@ -11063,6 +11077,16 @@ export class ApyxFlashLoopEngine {
     }
   }
 
+  private debtForOpening(bookDebt: bigint | undefined, estimatedDebt: bigint | null): bigint {
+    if (this.mode !== 'live') return this.sumObserveDebt6();
+    const debt = bookDebt ?? 0n;
+    return estimatedDebt !== null && estimatedDebt > debt ? estimatedDebt : debt;
+  }
+
+  private openingDebtReserve(): bigint {
+    return this.mode === 'live' ? LIVE_DEBT_ROUNDING_RESERVE_RAW : 0n;
+  }
+
   private sumObserveDebt6(): bigint {
     const targetMarketId = this.activeMarketMeta('observe').marketIdLower;
     let total = 0n;
@@ -12067,13 +12091,19 @@ export class ApyxFlashLoopEngine {
             spotApyPriceUsdc: ctx.apySpotBuyPrice,
             targetSafeLtvBps: previewPolicy.effectiveTargetSafeLtvBps,
             vaultMaxLtvBps,
-            vaultCurrentDebtUsdc6: this.mode === 'live' && ps ? ps.debt : this.sumObserveDebt6(),
+            slippageMarginBps: cfg.maxSlippageBps,
+            vaultCurrentDebtUsdc6: this.debtForOpening(ps?.debt, ctx.openingDebtRaw),
+            debtRoundingReserveRaw: this.openingDebtReserve(),
             vaultMaxTotalDebtUsdc6: previewPolicy.rungMaxTotalDebtRaw ?? vaultMaxDebt6,
             morphoAvailableUsdc6: ctx.availableUsdc6,
             morphoLiquidityBufferPct: cfg.morphoLiquidityBufferPct,
             vaultCurrentCollateralApy18: this.mode === 'live' && ps ? ps.collateral : this.sumObserveCol18(),
             lltvBps: marketMeta.lltvBps,
             loanDecimals: loanDec,
+            ...(ctx.totalSupplyRaw !== null && ctx.totalBorrowRaw !== null && ctx.totalSupplyRaw > 0n
+              ? { morphoTotalSupplyUsdc6: ctx.totalSupplyRaw, morphoTotalBorrowUsdc6: ctx.totalBorrowRaw }
+              : {}),
+            ...(vs?.maxDebtIncreasePerTx !== undefined ? { maxDebtIncreasePerTxUsdc6: vs.maxDebtIncreasePerTx } : {}),
             ...(ctx.morphoSingletonLoanBalanceRaw !== null ? { morphoSingletonLoanBalanceRaw: ctx.morphoSingletonLoanBalanceRaw } : {}),
           });
         }

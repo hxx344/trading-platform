@@ -2126,6 +2126,68 @@ test('循环贷折价恰好命中 10% 时通过报价复核，相邻价格按上
   assert.equal(quote(799_999n).ok, false);
 });
 
+test('千枚抵押品按原始金额核对折价，单价显示相同时仍能区分相邻最小单位', () => {
+  const wad = 10n ** 18n;
+  for (const [marketKey, unit, anchor, rate, nav] of [
+    ['apyusd-usdc', 10n ** 6n, 1, wad, 1_000_000_000n],
+    ['apyusd-usdc', 10n ** 6n, 0.99, 145n * wad / 100n, 1_435_500_000n],
+    ['apyusd-apxusd', wad, 0.83, wad + 1n, 1_000n * (wad + 1n)],
+  ] as const) {
+    const quote = (amount: bigint) => verifyQuotePostLtvAndDiscount({
+      marketKey, equityLoanRaw: amount - 500n * unit, flashAmountLoanRaw: 500n * unit,
+      expectedColOut18: 1_000n * wad, minColOut18: 1_000n * wad, morphoOraclePrice: unit * wad,
+      targetOracleLtvCapBps: 6500, vaultMaxLtvBps: 6800, effectiveAnchorCr: anchor,
+      vaultRate18: rate, minDiscountPct: 10, maxDiscountPct: 20,
+    });
+    const atMin = nav * 9n / 10n;
+    const atMax = nav * 8n / 10n;
+    assert.equal(quote(atMin).ok, true);
+    assert.equal(quote(atMin + 1n).navMetrics.execPrice1e8, quote(atMin).navMetrics.execPrice1e8);
+    assert.equal(quote(atMin + 1n).discountOk, false);
+    assert.match(quote(atMin + 1n).reason ?? '', /低于最低触发线/);
+    assert.equal(quote(atMax).ok, true);
+    assert.equal(quote(atMax - 1n).discountOk, false);
+    assert.match(quote(atMax - 1n).reason ?? '', /超过防接飞刀上限/);
+  }
+});
+
+test('存量 LTV 超线时按合仓最坏产出缩量，允许合仓回到上限的加仓', () => {
+  const wad = 10n ** 18n;
+  for (const decimals of [6, 18]) {
+    const unit = 10n ** BigInt(decimals);
+    const existing = { collateral18: 10_000n * wad, debtRaw: 7_000n * unit };
+    const base = {
+      marketKey: decimals === 6 ? 'apyusd-usdc' as const : 'apyusd-apxusd' as const,
+      equityLoanRaw: 250n * unit, flashAmountLoanRaw: 650n * unit, existing,
+      expectedColOut18: 1_250n * wad, minColOut18: 1_000n * wad, morphoOraclePrice: unit * wad,
+      targetOracleLtvCapBps: 6500, vaultMaxLtvBps: 6800, effectiveAnchorCr: 1,
+      vaultRate18: wad, minDiscountPct: 5, maxDiscountPct: 30,
+    };
+    const quote = verifyQuotePostLtvAndDiscount(base);
+    assert.equal(quote.ltvOkAtExpected, true);
+    assert.equal(quote.effectiveLtvBpsAtMinOut, 6500);
+    assert.equal(quote.ltvOkAtMinOut, false);
+    assert.equal(quote.recommendedFlashLoanRaw, 480n * unit);
+    assert.match(quote.reason ?? '', /合仓/);
+    const reserved = verifyQuotePostLtvAndDiscount({ ...base, debtRoundingReserveRaw: 2n });
+    assert.equal(reserved.recommendedFlashLoanRaw, 480n * unit - 2n);
+    assert.equal(verifyQuotePostLtvAndDiscount({
+      ...base, equityLoanRaw: 420n * unit, flashAmountLoanRaw: 480n * unit,
+    }).ok, true);
+    const plan = planFlashLoopSizing({
+      loanDecimals: decimals, equityUsdc6: 420n * unit, spotApyPriceUsdc: 0.9,
+      cappedCr: 1, effectiveAnchorCr: 1, vaultRate18: wad, morphoOraclePrice24: unit * wad,
+      targetSafeLtvBps: 6500, vaultMaxLtvBps: 6800, vaultCurrentDebtUsdc6: existing.debtRaw,
+      vaultCurrentCollateralApy18: existing.collateral18, vaultMaxTotalDebtUsdc6: 50_000n * unit,
+      morphoAvailableUsdc6: 100_000n * unit, morphoLiquidityBufferPct: 85,
+    });
+    assert.equal(plan.ok, true, plan.reason ?? '');
+    const totalValue = (existing.collateral18 + plan.estimatedApyOut18) * unit / wad;
+    assert.ok(plan.projectedDebtUsdc6 <= totalValue * 68n / 100n);
+    assert.ok(plan.flashAmountUsdc6 >= 480n * unit - 10n);
+  }
+});
+
 test('flash-loop-math：纯 BigInt StableSwap-NG 不变量精确、单调凹性、动态费与 0ms 路径报价', () => {
   // 1) 平衡池不动点：xp=[1e24, 1e24], ampPrecise=50000 -> D = 2e24, getY(1e24) = 1e24
   const xp: [bigint, bigint] = [1_000_000n * 10n ** 18n, 1_000_000n * 10n ** 18n];
@@ -2343,6 +2405,17 @@ test('flash-loop-math：apyUSD 全净值口径、周末投影 LTV、IRM 90% 拐�
   };
   const lowApyOpt = solveOptimalFlashLoopSize(solverBase);
   assert.equal(lowApyOpt.ok, true, lowApyOpt.reason ?? '');
+  const existingCol = 10_000n * 10n ** 18n;
+  const existingDebt = 7_500n * 1_000_000n;
+  const aggregate = solveOptimalFlashLoopSize({
+    ...solverBase, vaultCurrentDebtLoanRaw: existingDebt,
+    vaultCurrentCollateralApy18: existingCol, debtRoundingReserveRaw: 2n,
+  });
+  assert.equal(aggregate.ok, true, aggregate.reason ?? '');
+  assert.ok(aggregate.flashAmountLoanRaw < lowApyOpt.flashAmountLoanRaw);
+  const worstCol = existingCol + aggregate.estimatedColOut18 * 9920n / 10_000n;
+  const wholeValue = worstCol * solverBase.morphoOraclePrice / 10n ** 36n;
+  assert.ok(existingDebt + aggregate.flashAmountLoanRaw + 2n <= wholeValue * 68n / 100n);
   const originalQuote = quoteLocalApyPath({
     marketKey: solverBase.marketKey, direction: 'open', amountInRaw: lowApyOpt.totalLoanRaw, pools: deepPools,
   });
@@ -2357,6 +2430,8 @@ test('flash-loop-math：apyUSD 全净值口径、周末投影 LTV、IRM 90% 拐�
   const highApyOpt = solveOptimalFlashLoopSize({ ...solverBase, currentBorrowApyPct: 45 });
   assert.equal(highApyOpt.ok, true, highApyOpt.reason ?? '借款利率高于旧 30% 上限但仍正收益时应能开仓');
   assert.ok(highApyOpt.borrowInterestUsd > lowApyOpt.borrowInterestUsd, '高借款利率须多扣持有期利息');
+  const linearBudget = Number(highApyOpt.flashAmountLoanRaw) / 1e6 * highApyOpt.postBorrowApyPct / 100 * 3 / 365;
+  assert.ok(Math.abs(highApyOpt.borrowInterestUsd - linearBudget) < 1e-8, '开仓预算保留高利率时的保守线性计提');
   const smallLiquidityOpt = solveOptimalFlashLoopSize({ ...solverBase, morphoAvailableLoanRaw: 20_000_000_000n });
   assert.equal(smallLiquidityOpt.ok, true, smallLiquidityOpt.reason ?? '可借流动性低于旧 $100k 门槛但足够时应能开仓');
   const zeroLiquidityOpt = solveOptimalFlashLoopSize({ ...solverBase, morphoAvailableLoanRaw: 0n });
@@ -3936,6 +4011,9 @@ test('安全审计 [P1-C1 / P2-C1 / P2-7]：Morpho 单例 2x 余额上限（apyU
     baseDebt,
     '距上次计息 <= 60s 时保持原债务值',
   );
+  assert.ok(estimateAccruedMorphoDebt({
+    debtRaw: baseDebt, lastUpdateSec: t0 - 12, nowSec: t0, borrowApyPct: 20, includeShortAccrual: true,
+  }) > baseDebt, '开仓额度应计入最近一个区块的利息');
   // 30 天未交互、50% APY -> 应显著高于原债务
   const accruedByApy = estimateAccruedMorphoDebt({
     debtRaw: baseDebt,

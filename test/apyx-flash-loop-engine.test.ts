@@ -14955,6 +14955,7 @@ test('R3 动态折价阶梯入场：渐进负债解锁、休市双口径防震�
   // 辅助函数：构造按 USDC srcAmount / apyUSD closeAmount 动态计算输出的 Mock 路由 + Builder
   const makeDynamicFetch = (opts: {
     getOpenPriceUsdcPerApy: (usdcInRaw: bigint, router?: 'paraswap' | 'pendle') => number;
+    getExactOut18?: (usdcInRaw: bigint) => bigint | undefined;
     builderCalls: Array<{ url: string; method: string; sig: string | null; body: Record<string, unknown> }>;
     paraswapCalls?: bigint[];
   }): typeof fetch => {
@@ -14975,7 +14976,7 @@ test('R3 动态折价阶梯入场：渐进负债解锁、休市双口径防震�
           opts.paraswapCalls?.push(amtRaw);
           const priceUsdcPerApy = opts.getOpenPriceUsdcPerApy(amtRaw, 'paraswap');
           const price6 = BigInt(Math.max(1, Math.round(priceUsdcPerApy * 1_000_000)));
-          const destOut18 = (amtRaw * 10n ** 18n) / price6;
+          const destOut18 = opts.getExactOut18?.(amtRaw) ?? (amtRaw * 10n ** 18n) / price6;
           return new Response(JSON.stringify({
             priceRoute: {
               destAmount: destOut18.toString(),
@@ -15033,7 +15034,8 @@ test('R3 动态折价阶梯入场：渐进负债解锁、休市双口径防震�
     let nowMs = 1_840_000_000_000;
     const crAtMs = nowMs - 100_000;
     const blk = 27_100_000;
-    const debt50Pct = 25_000n * 1_000_000n;
+    // 距第一档上限还差 0.01 USDC，单靠份额取整余量仍可借，计入未结利息后已超过上限。
+    const debt50Pct = 25_000n * 1_000_000n - 10_000n;
     const chain = defaultMockChain({
       blockNumber: blk,
       finalizedBlockNumber: blk - 10,
@@ -15056,6 +15058,9 @@ test('R3 动态折价阶梯入场：渐进负债解锁、休市双口径防震�
     });
     // 0.9135 * 1.43 = 1.306305 vs NAV 1.4355 -> discount = 9.00% (命中 Rung 0: min=8%, maxShare=50%, targetLtv=65%)
     let snap = makeSnapshot({ now: nowMs, blockNumber: blk, cappedCrUpdatedAt: crAtMs, cappedCr: 0.99, vaultRate: 1.45, apyInApx: 1.43, apxBuy: 0.9135, apxSell: 0.91 });
+    const lastUpdate = nowMs - 3_600_000;
+    chain.morphoMarket!.lastUpdate = BigInt(lastUpdate / 1_000);
+    snap.morpho.markets[0]!.lastUpdate = lastUpdate;
     const binState: FakeBinanceState = { bid: '99.90', ask: '100.10', now: () => nowMs, shortQty: '0', longQty: '0', openOrders: [], placed: [] };
     const builderCalls: Array<{ url: string; method: string; sig: string | null; body: Record<string, unknown> }> = [];
     const paraswapCalls: bigint[] = [];
@@ -15100,8 +15105,10 @@ test('R3 动态折价阶梯入场：渐进负债解锁、休市双口径防震�
       assert.equal(started.status, 'running');
       (engine as unknown as { stopBlockWatcher(): void }).stopBlockWatcher();
 
-      // 1) 9% 折价命中第 0 档（50% = 25,000 USDC），当前已有 25,000 USDC 负债 -> checkOpenSafetyGates 静默拦截，零路由请求
+      // 1) 9% 折价命中第 0 档（50% = 25,000 USDC），计息后达上限，静默拦截，零路由请求。
       const ctxRung0 = (engine as unknown as { deriveMarketContext(s: ApyxSnapshotView, p: number | null): Record<string, unknown> }).deriveMarketContext(snap, 100);
+      const accruedDebt = ctxRung0.accruedDebtRaw as bigint;
+      assert.ok(accruedDebt > 25_000n * 1_000_000n);
       assert.equal(ctxRung0.activeLadderRungIndex, 0);
       assert.equal(ctxRung0.realAnchorLtvCapBps, 6_500);
       assert.equal(ctxRung0.vaultMaxLtvClamped, false);
@@ -15115,10 +15122,12 @@ test('R3 动态折价阶梯入场：渐进负债解锁、休市双口径防震�
 
       // 2) 折价升至 10.8% -> 命中第 1 档（80% = 40,000 USDC, 70% LTV），剩余负债空间 15,000 USDC -> 允许 quotePreview & evaluateBlock 开仓
       snap = makeSnapshot({ now: nowMs, blockNumber: blk, cappedCrUpdatedAt: crAtMs, cappedCr: 0.99, vaultRate: 1.45, apyInApx: 1.43, apxBuy: 0.89543, apxSell: 0.892 });
+      snap.morpho.markets[0]!.lastUpdate = lastUpdate;
       currentOpenPrice = 1.280466; // 10.8% discount
       const prev1 = await engine.quotePreview({ direction: 'open', equityUsdc: 2_000 });
       assert.equal(prev1.ok, true);
       assert.equal(prev1.sizing?.targetOracleLtvCapBps, 7_000, '第 1 档 quotePreview 目标 LTV 应为 7000 bps');
+      assert.equal(BigInt(prev1.sizing!.projectedDebtUsdc6) - BigInt(prev1.sizing!.flashAmountUsdc6), accruedDebt);
       assert.equal(engine.stateView().anchor.activeLadderRungIndex, 1);
       assert.equal(engine.stateView().anchor.activeLadderMaxDebtSharePct, 80);
 
@@ -15128,8 +15137,12 @@ test('R3 动态折价阶梯入场：渐进负债解锁、休市双口径防震�
         blk + 1, new AbortController().signal,
       );
       assert.ok(builderCalls.length > sentBefore, '命中第 1 档且有负债余量时应发出开仓交易');
+      const liveSizing = engine.stateView().latestQuote!.sizing!;
+      assert.equal(BigInt(liveSizing.projectedDebtUsdc6) - BigInt(liveSizing.flashAmountUsdc6), accruedDebt);
       const openedTx = engine.stateView().recentTxs.find(t => t.kind === 'open')!;
       assert.ok(openedTx && (openedTx.debtDeltaUsdc ?? 0) > 0);
+      const savedOpen = JSON.parse(engine.store.getTx(openedTx.id)!.contextJson!);
+      assert.equal(savedOpen.preDebtUsdcRaw, debt50Pct.toString());
 
       // 清理 inflight 并检查第 2 档受合约 maxLtvBps=6800 硬钳制
       for (const tx of engine.store.listPendingExecTxs('live')) {
@@ -15361,6 +15374,7 @@ test('R3 动态折价阶梯入场：渐进负债解锁、休市双口径防震�
           void usdcInRaw;
           return 1.280466;
         },
+        getExactOut18: amount => forceCloseDiscountPct === 12 ? amount * 10n ** 18n / 1_263_240n - 1n : undefined,
         builderCalls,
         paraswapCalls: paraswapAmounts,
       }),
@@ -15408,12 +15422,13 @@ test('R3 动态折价阶梯入场：渐进负债解锁、休市双口径防震�
       const stepDownTx = engine.stateView().recentTxs.find(t => t.kind === 'open')!;
       assert.ok(stepDownTx && (stepDownTx.debtDeltaUsdc ?? 0) > 0, '降档到 Rung 1 后应成功发送开仓交易');
 
-      // 清理 pending，验证若已有债务 = 85% (> Rung 1 80% 上限)，即便路由给出 10.8% 也必须因不可违反下档债务上限而拒绝
+      // 报价比 12% 档要求少 1 wei，显示价格与达标相同，但须降到 80% 债务上限并拒绝已有 85% 债务的加仓。
       for (const tx of engine.store.listPendingExecTxs('live')) {
         engine.store.updateTx({ ...tx, status: 'dropped', finalityState: 'finalized', updatedAt: nowMs });
       }
       nowMs += 20_000;
       chain.debtUsdc = 42_500n * 1_000_000n; // 85% of 50,000
+      forceCloseDiscountPct = 12;
       chain.borrowShares = chain.debtUsdc * 1_000_000n;
       chain.collateralApy = 60_000n * 10n ** 18n;
       await (engine as unknown as { refreshWalletOnchainState(s: AbortSignal, f: boolean): Promise<boolean> }).refreshWalletOnchainState(new AbortController().signal, true);
@@ -15845,7 +15860,8 @@ test('Flash-Loop manualDeLoop 无视借款利息并在高 Gas (200 gwei > 80 gwe
 
 test('P2 #1 executeOpenLoop Net EV 求解器在主资费缺失或过期时只用有效费率，双所过期不按零估算', async () => {
   const dir = tempDir('apyx-fl-ev-hl-funding-');
-  const nowMs = 1_800_000_000_000;
+  let nowMs = 1_800_000_000_000;
+  let quoteDelayMs = 0;
   const blk = 26_860_000;
   const builderCalls: Array<{ url: string; method: string; sig: string | null; body: Record<string, unknown> }> = [];
   const chain = defaultMockChain({
@@ -15896,6 +15912,7 @@ test('P2 #1 executeOpenLoop Net EV 求解器在主资费缺失或过期时只用
         if (parsed.searchParams.get('srcToken')?.toLowerCase() === APYX_CONTRACTS.usdc.toLowerCase()) {
           const amtIn = BigInt(parsed.searchParams.get('amount') ?? '0');
           const out18 = (amtIn * 10n ** 18n) / 1_305_000n;
+          nowMs += quoteDelayMs;
           return new Response(JSON.stringify({
             priceRoute: {
               destAmount: out18.toString(),
@@ -15959,6 +15976,16 @@ test('P2 #1 executeOpenLoop Net EV 求解器在主资费缺失或过期时只用
     await assert.rejects(open, /净期望收益/);
     // 4) 两所费率都失效时不得在估算中静默按零成本继续。
     curSnap.strc.venues[1]!.fundingUpdatedAt = nowMs - 300_001;
+    await assert.rejects(open, /资金费率已陈旧/);
+    // 5) 两家都新鲜，门禁使用较小绝对值，成本仍以实际对冲主所优先。
+    curSnap = makeEvSnap(0);
+    curSnap.strc.fundingAnnualized = -1.95;
+    Object.assign(curSnap.strc.venues[0]!, { fundingAnnualized: -1.95, fundingIntervalHours: 8 });
+    await assert.rejects(open, /净期望收益/);
+    // 6) 规划时有效，外部报价返回时刚好过期，发单前须拒绝。
+    curSnap = makeEvSnap(0);
+    curSnap.strc.venues[1]!.fundingUpdatedAt = nowMs - 299_999;
+    quoteDelayMs = 2;
     await assert.rejects(open, /资金费率已陈旧/);
     assert.equal(builderCalls.length, before);
   } finally {

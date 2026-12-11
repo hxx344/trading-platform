@@ -5,9 +5,10 @@ import {
   DEFAULT_FLASH_LOOP_MAX_LEVERAGE,
   DEFAULT_MAX_POST_UTILIZATION_BPS,
   getFlashLoopMarket,
-  maxBorrowForCollateral,
+  maxFlashForCollateral,
   morphoLtvBps,
   MORPHO_ORACLE_PRICE_SCALE,
+  type FlashLoopExistingPosition,
   type FlashLoopMarketKey,
 } from './flash-loop-types.ts';
 
@@ -346,6 +347,9 @@ export interface ApyFullNavMetrics {
   execPrice1e8: bigint;
   /** apyUSD 理论锚净值（USDC 市场 = effectiveAnchorCr * vaultRate；apxUSD 市场 = vaultRate，1e8 标度）。 */
   navPrice1e8: bigint;
+  /** 同一整数标度的成交成本和全净值，用于比较档位。展示单价已取整，不能用于准入。 */
+  execValue: bigint;
+  navValue: bigint;
   /** 真实执行单价 / 理论锚净值（如 0.915 表示折价 8.5%）。 */
   navRatio: number;
   /** 等价比率百分比（navRatio * 100，可直接对照 targetExitCrRatioPct）。 */
@@ -360,6 +364,14 @@ function toPositive1e8(value: number): bigint {
   if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return 0n;
   const scaled = BigInt(Math.round(value * 1e8));
   return scaled > 0n ? scaled : 0n;
+}
+
+/** 档位配置精确到 1 bps。比较时保留原始成交量和 18 位汇率，避免把相邻最小单位归到同一档。 */
+export function compareApyDiscountPct(nav: ApyFullNavMetrics, thresholdPct: number): number {
+  const bps = Math.round(thresholdPct * 100);
+  if (!nav.ok || !Number.isSafeInteger(bps)) return Number.NaN;
+  const diff = (nav.navValue - nav.execValue) * 10_000n - BigInt(bps) * nav.navValue;
+  return diff < 0n ? -1 : diff > 0n ? 1 : 0;
 }
 
 /**
@@ -384,6 +396,8 @@ export function computeApyFullNavMetrics(params: {
     marketKey,
     execPrice1e8: 0n,
     navPrice1e8: 0n,
+    execValue: 0n,
+    navValue: 0n,
     navRatio: 0,
     crRatioPct: 0,
     discountPct: 0,
@@ -391,19 +405,22 @@ export function computeApyFullNavMetrics(params: {
   };
   if (params.vaultRate18 <= 0n) return empty;
 
-  let execPrice1e8 = 0n;
+  let priceNumerator = 0n;
+  let priceDenominator = 1n;
   if (params.execPrice1e8 !== undefined && params.execPrice1e8 > 0n) {
-    execPrice1e8 = params.execPrice1e8;
+    priceNumerator = params.execPrice1e8;
   } else if (
     params.loanAmountRaw !== undefined && params.loanAmountRaw > 0n
     && params.apyAmountRaw18 !== undefined && params.apyAmountRaw18 > 0n
   ) {
     // loanDecimals=6 -> * 1e20; loanDecimals=18 -> * 1e8
     const scale = 10n ** BigInt(26 - spec.loanDecimals);
-    execPrice1e8 = (params.loanAmountRaw * scale) / params.apyAmountRaw18;
+    priceNumerator = params.loanAmountRaw * scale;
+    priceDenominator = params.apyAmountRaw18;
   } else if (params.apyExecPrice !== undefined) {
-    execPrice1e8 = toPositive1e8(params.apyExecPrice);
+    priceNumerator = toPositive1e8(params.apyExecPrice);
   }
+  const execPrice1e8 = priceNumerator / priceDenominator;
   if (execPrice1e8 <= 0n) return empty;
 
   const anchorCr1e8 = marketKey === 'apyusd-apxusd'
@@ -414,20 +431,20 @@ export function computeApyFullNavMetrics(params: {
   const navPrice1e8 = (anchorCr1e8 * params.vaultRate18) / WAD;
   if (navPrice1e8 <= 0n) return empty;
 
-  // navRatio1e8 = execPrice1e8 * 1e8 / navPrice1e8
-  const navRatio1e8 = (execPrice1e8 * CR_SCALE_1E8) / navPrice1e8;
-  const navRatio = Number(navRatio1e8) / 1e8;
-  const crRatioPct = Number(navRatio1e8) / 1e6;
-  const discountBpsBig = ((navPrice1e8 - execPrice1e8) * 10_000n) / navPrice1e8;
-  const discountBps = Number(discountBpsBig);
-  // 在整数域做减法，避免恰好 10% 的折价被 1 - 0.9 算成略小于 10%。
-  const discountPct = Number(CR_SCALE_1E8 - navRatio1e8) / 1e6;
+  const execValue = priceNumerator * WAD;
+  const navValue = priceDenominator * anchorCr1e8 * params.vaultRate18;
+  const navRatio = Number(execValue) / Number(navValue);
+  const crRatioPct = navRatio * 100;
+  const discountBps = Number((navValue - execValue) * 10_000n / navValue);
+  const discountPct = Number((navValue - execValue) * 10n ** 16n / navValue) / 1e14;
 
   return {
     ok: true,
     marketKey,
     execPrice1e8,
     navPrice1e8,
+    execValue,
+    navValue,
     navRatio,
     crRatioPct,
     discountPct,
@@ -1145,7 +1162,7 @@ const MIN_ACCRUAL_ELAPSED_SEC = 60n;
 
 /**
  * P2-C1：基于 Morpho market().lastUpdate 与链上 borrowRateView / borrowApy 向上估算未结应计利息后的真实债务，
- * 防止低频池长时间无交互导致 LTV 被低估或还款预算不足（仅用于 LTV 评估与还款，不改变链上事件对账基准）。
+ * 防止低频池长时间无交互导致 LTV 被低估或还款预算不足，不改变链上事件对账基准。
  */
 export function estimateAccruedMorphoDebt(params: {
   debtRaw: bigint;
@@ -1153,6 +1170,8 @@ export function estimateAccruedMorphoDebt(params: {
   nowSec: bigint | number;
   borrowRatePerSecondWad?: bigint | null;
   borrowApyPct?: number | null;
+  /** 开仓不能忽略一分钟内刚好跨过档位的应计利息。 */
+  includeShortAccrual?: boolean;
 }): bigint {
   const { debtRaw, lastUpdateSec, nowSec } = params;
   if (debtRaw <= 0n || lastUpdateSec === null || lastUpdateSec === undefined) return debtRaw;
@@ -1164,7 +1183,7 @@ export function estimateAccruedMorphoDebt(params: {
     : (Number.isFinite(nowSec) && nowSec > 0 ? BigInt(Math.floor(nowSec)) : 0n);
   if (lastSecBig <= 0n || nowSecBig <= lastSecBig) return debtRaw;
   const rawElapsed = nowSecBig - lastSecBig;
-  if (rawElapsed <= MIN_ACCRUAL_ELAPSED_SEC) return debtRaw;
+  if (!params.includeShortAccrual && rawElapsed <= MIN_ACCRUAL_ELAPSED_SEC) return debtRaw;
   const elapsed = rawElapsed > MAX_ACCRUAL_WINDOW_SEC ? MAX_ACCRUAL_WINDOW_SEC : rawElapsed;
 
   let ratePerSecWad = params.borrowRatePerSecondWad && params.borrowRatePerSecondWad > 0n
@@ -1255,6 +1274,8 @@ export function estimatePostTradeBorrowApyPct(
 
 export interface PostQuoteVerificationInput {
   marketKey?: FlashLoopMarketKey;
+  existing?: FlashLoopExistingPosition;
+  debtRoundingReserveRaw?: bigint;
   equityLoanRaw: bigint;
   flashAmountLoanRaw: bigint;
   expectedColOut18: bigint;
@@ -1301,8 +1322,11 @@ export function verifyQuotePostLtvAndDiscount(input: PostQuoteVerificationInput)
     vaultRate18: input.vaultRate18,
   });
 
-  const maxFlashAtExpectedLoanRaw = maxBorrowForCollateral(input.expectedColOut18, input.morphoOraclePrice, ltvCapBps);
-  const maxFlashAtMinOutLoanRaw = maxBorrowForCollateral(input.minColOut18, input.morphoOraclePrice, ltvCapBps);
+  const limitAt = (out: bigint) => maxFlashForCollateral(
+    out, input.morphoOraclePrice, ltvCapBps, input.vaultMaxLtvBps, input.existing, input.debtRoundingReserveRaw,
+  );
+  const maxFlashAtExpectedLoanRaw = limitAt(input.expectedColOut18);
+  const maxFlashAtMinOutLoanRaw = limitAt(input.minColOut18);
   const effectiveLtvBpsAtExpected = morphoLtvBps(input.flashAmountLoanRaw, input.expectedColOut18, input.morphoOraclePrice);
   const effectiveLtvBpsAtMinOut = morphoLtvBps(input.flashAmountLoanRaw, input.minColOut18, input.morphoOraclePrice);
 
@@ -1312,17 +1336,20 @@ export function verifyQuotePostLtvAndDiscount(input: PostQuoteVerificationInput)
     ? input.flashAmountLoanRaw
     : maxFlashAtMinOutLoanRaw;
 
-  const discountOk = navMetrics.ok
-    && navMetrics.discountPct >= input.minDiscountPct
-    && navMetrics.discountPct <= input.maxDiscountPct;
+  const minimum = compareApyDiscountPct(navMetrics, input.minDiscountPct);
+  const maximum = compareApyDiscountPct(navMetrics, input.maxDiscountPct);
+  const discountOk = minimum >= 0 && maximum <= 0;
 
   let reason: string | null = null;
-  if (!navMetrics.ok) {
+  if (!Number.isFinite(minimum) || !Number.isFinite(maximum)) {
     reason = '真实路由报价净值口径计算无效';
-  } else if (navMetrics.discountPct > input.maxDiscountPct) {
-    reason = `真实成交折价 ${navMetrics.discountPct.toFixed(2)}% 超过防接飞刀上限 ${input.maxDiscountPct}%`;
-  } else if (navMetrics.discountPct < input.minDiscountPct) {
-    reason = `大单滑点后真实成交折价 ${navMetrics.discountPct.toFixed(2)}% 低于最低触发线 ${input.minDiscountPct}%`;
+  } else if (maximum > 0) {
+    reason = `按原始成交金额计算，真实折价超过防接飞刀上限 ${input.maxDiscountPct}%`;
+  } else if (minimum < 0) {
+    reason = `按原始成交金额计算，真实折价低于最低触发线 ${input.minDiscountPct}%`;
+  } else if ((!ltvOkAtExpected && effectiveLtvBpsAtExpected <= ltvCapBps)
+    || (!ltvOkAtMinOut && effectiveLtvBpsAtMinOut <= ltvCapBps)) {
+    reason = `计入合仓额度与份额取整后，可借额不足，建议缩减闪电贷至 ${recommendedFlashLoanRaw.toString()}`;
   } else if (!ltvOkAtExpected) {
     reason = `报价产出对应边际 LTV ${(effectiveLtvBpsAtExpected / 100).toFixed(2)}% 超出上限 ${(ltvCapBps / 100).toFixed(2)}%（防 MarginalLtvExceeded）`;
   } else if (!ltvOkAtMinOut) {
@@ -1407,6 +1434,8 @@ export interface OptimalFlashLoopSizeInput {
   maxEquityLoanRaw: bigint;
   /** 金库当前负债（loanToken 最小单位）。 */
   vaultCurrentDebtLoanRaw: bigint;
+  vaultCurrentCollateralApy18?: bigint;
+  debtRoundingReserveRaw?: bigint;
   /** 金库总负债硬上限（loanToken 最小单位）。 */
   vaultMaxTotalDebtLoanRaw: bigint;
   /** 可选：v2 单笔新增债务上限（loanToken 最小单位）。 */
@@ -1546,7 +1575,7 @@ function computeOpenNetEvBreakdown(
   const negFundingAnnual = Math.max(0, -p.strcFundingAnnualizedPct) / 100;
   const fundingCostUsd = hedgeNotionalUsd * negFundingAnnual * (p.holdDays / 365);
 
-  // 交易后 Morpho 借款利息（含 90% 拐点 4x 陡峭惩罚）与 apyUSD 原生生息抵扣
+  // 开仓预算沿用 APY 按天线性分摊的保守上界，避免放宽极端高利率下的开仓条件。实际债务另按每秒利率计息。
   const borrowInterestUsd = flashUsd * (trade.postBorrowApyPct / 100) * (p.holdDays / 365);
   const yieldOffsetUsd = (apyUnits * p.vaultRateFloat * p.anchorForExit * p.loanTokenPriceUsd) * (p.apyNativeYieldPct / 100) * (p.holdDays / 365);
 
@@ -1679,6 +1708,7 @@ export function solveOptimalFlashLoopSize(input: OptimalFlashLoopSizeInput): Opt
     || !Number.isFinite(maxLeverage) || maxLeverage <= 1 || maxLeverage > 10
     || !Number.isFinite(holdDays) || holdDays < 0 || holdDays > 365
     || !Number.isFinite(input.gasCostUsd) || input.gasCostUsd < 0
+    || !Number.isFinite(input.minDiscountPct) || !Number.isFinite(input.maxDiscountPct)
   ) {
     return empty('最优仓位求解参数无效');
   }
@@ -1695,12 +1725,15 @@ export function solveOptimalFlashLoopSize(input: OptimalFlashLoopSizeInput): Opt
     return empty('安全 LTV 上限为零', 0);
   }
 
-  if (input.vaultCurrentDebtLoanRaw >= input.vaultMaxTotalDebtLoanRaw) {
+  const reserve = input.debtRoundingReserveRaw ?? 0n;
+  const existing = input.vaultCurrentCollateralApy18 === undefined ? undefined
+    : { debtRaw: input.vaultCurrentDebtLoanRaw, collateral18: input.vaultCurrentCollateralApy18 };
+  if (input.vaultCurrentDebtLoanRaw + reserve >= input.vaultMaxTotalDebtLoanRaw) {
     return empty('金库当前负债已达总债务上限', targetOracleLtvCapBps);
   }
 
   // 计算单笔允许的最大闪电贷额 F_hardCap（联合缓冲、总债、单笔债顶与 92% 利用率拐点护栏）
-  const remainingDebt = input.vaultMaxTotalDebtLoanRaw - input.vaultCurrentDebtLoanRaw;
+  const remainingDebt = input.vaultMaxTotalDebtLoanRaw - input.vaultCurrentDebtLoanRaw - reserve;
   const bufferBps = BigInt(Math.round(input.morphoLiquidityBufferPct * 100));
   const morphoSafeCap = (input.morphoAvailableLoanRaw * bufferBps) / 10_000n;
   const utilCap = maxBorrowForUtilizationBps(input.morphoTotalSupplyLoanRaw, input.morphoTotalBorrowLoanRaw, maxPostUtilBps);
@@ -1747,15 +1780,16 @@ export function solveOptimalFlashLoopSize(input: OptimalFlashLoopSizeInput): Opt
   }
   const probeNav = computeApyFullNavMetrics({
     marketKey,
-    execPrice1e8: probeQuote.execPrice1e8,
+    loanAmountRaw: probeSize,
+    apyAmountRaw18: probeQuote.expectedOutRaw,
     effectiveAnchorCr: input.effectiveAnchorCr,
     vaultRate18: input.pools.vaultRate18,
   });
   if (!probeNav.ok) return empty('本地 0ms 数学预筛净值计算失败', targetOracleLtvCapBps);
-  if (probeNav.discountPct > input.maxDiscountPct) {
+  if (compareApyDiscountPct(probeNav, input.maxDiscountPct) > 0) {
     return empty(`0ms 数学预筛折价 ${probeNav.discountPct.toFixed(2)}% 超过防接飞刀上限 ${input.maxDiscountPct}%`, targetOracleLtvCapBps);
   }
-  if (probeNav.discountPct < input.minDiscountPct) {
+  if (compareApyDiscountPct(probeNav, input.minDiscountPct) < 0) {
     return empty(`0ms 数学预筛折价 ${probeNav.discountPct.toFixed(2)}% 低于最低触发线 ${input.minDiscountPct}%`, targetOracleLtvCapBps);
   }
 
@@ -1792,17 +1826,20 @@ export function solveOptimalFlashLoopSize(input: OptimalFlashLoopSizeInput): Opt
 
     const nav = computeApyFullNavMetrics({
       marketKey,
-      execPrice1e8: localQuote.execPrice1e8,
+      loanAmountRaw: totalLoanRaw,
+      apyAmountRaw18: localQuote.expectedOutRaw,
       effectiveAnchorCr: input.effectiveAnchorCr,
       vaultRate18: input.pools.vaultRate18,
     });
-    if (!nav.ok || nav.discountPct < input.minDiscountPct || nav.discountPct > input.maxDiscountPct) {
+    if (!nav.ok || compareApyDiscountPct(nav, input.minDiscountPct) < 0 || compareApyDiscountPct(nav, input.maxDiscountPct) > 0) {
       return null;
     }
 
     // 校验最坏滑点 minOut 下的链上边际 LTV 硬上限
     const minColOut18 = (localQuote.expectedOutRaw * slipFactorBps) / 10_000n;
-    const maxFlashAtMinOut = maxBorrowForCollateral(minColOut18, input.morphoOraclePrice, targetOracleLtvCapBps);
+    const maxFlashAtMinOut = maxFlashForCollateral(
+      minColOut18, input.morphoOraclePrice, targetOracleLtvCapBps, input.vaultMaxLtvBps, existing, reserve,
+    );
     const maxFlashAllowed = maxFlashAtMinOut < flashHardCap ? maxFlashAtMinOut : flashHardCap;
     if (maxFlashAllowed <= 0n) return null;
 

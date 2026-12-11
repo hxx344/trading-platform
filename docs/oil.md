@@ -596,3 +596,31 @@
 原油与海力士自动规则的启停、重置和删除登记在原规则库。本模块的两腿及四腿任务继续经主执行器确认。原编号查询和页面中断恢复见[交易请求回执 v1](trade-requests.md)。
 
 [原油执行模块](../src/oil/execution-module.ts)向主执行器提供共同桶数政策，供两腿与四腿预览、分批和执行共用。接线的回退与兼容性见[执行器](executor.md#业务执行接线)。
+
+## 14 四腿组合资金费率、开仓价差与 Variational 四腿（O9）
+
+2026-12-11 用户要求：原油四腿增加 Var（Variational），同时显示四腿组合资金费率以及开仓价差。分两段交付：
+
+- **14.1 展示（本次，R1，只读）**：组合资金费率与开仓价差，现有 Binance / Bybit / OKX 四腿立即可用，Var 接入后自动覆盖。
+- **14.2 Var 四腿下单（下一会话，R3）**：涉及交易执行边界与和原生价差共用的 Var 连接器，按 AGENTS.md《会话拆分》另开会话实施，方案见下。
+
+### 14.1 组合资金费率与开仓价差（v0.263.0）
+
+- **开仓价差**：四腿预览卡片按预览读取的四腿盘口算“按盘口成交”的组合价差，单位 USDT/桶（Var 腿 USDC 按 1:1 合计）：卖出腿取买一、买入腿取卖一，`卖出腿买一合计 − 买入腿卖一合计`。等价于“乙所卖出价差 − 甲所买入价差”（甲所做多价差、乙所做空价差时；方向相反时对调），同时列出两所各自的同所价差（口径同原油实时价差表：买入价差 = BZ 卖一 − CL 买一，卖出价差 = BZ 买一 − CL 卖一）。正值表示四腿一起成交后的净价差为收入。平仓时同一公式显示为“平仓价差”。
+- **组合资金费率**：表单选好四腿方向后、以及四腿预览卡片中，按两所当前资金费率算四腿持仓的合计：每腿每桶每小时现金流 = `±资金费价格 × 本期费率 ÷ 结算周期小时数`（空头收正费率记 +，多头记 −），四腿相加得“每桶每小时”，再以四腿资金费价格之和为分母简单年化（× 8760），口径同行情监控「交易所对比」的做空/做多价差年化。同时列出四腿各自费率与周期。平仓时显示的是平仓前所持仓位的资金费（方向取反），仅作参考。
+- **数据来源**：资金费复用行情监控的 `GET /api/monitor/oil/exchanges/<交易所>`（与监控页同一条读取、同一校验 `validateExchangeQuote`，15 秒刷新）。行情监控未开启、读取失败、任一腿缺费率或报价过期时显示“不可用”及原因，不影响预览与下单。
+- **影响面**：只改页面（`web/src/four-leg-metrics.ts` 纯计算、`web/src/FourLegMetrics.tsx` 展示、`web/src/OilPage.tsx` 接入），不改执行器、预览接口与下单。
+- **回滚**：v0.262.2，无配置与数据变化。
+- **验证**：`test/four-leg-metrics.test.ts`（价差公式与两所分项、缺腿与无效盘口、四腿资金费合计与年化、缺费率 / 读取失败 / 报价过期）；`scripts/dev-hynix.ts` 替身后端上浏览器走原油页四腿：Binance 做多价差 · Bybit 做空价差预览显示开仓价差 −0.040 = Bybit 卖出价差 4.080 − Binance 买入价差 4.120，替身后端无行情监控时资金费显示“不可用”及原因；1280 与 390 宽度无横向溢出、无控制台报错。
+
+### 14.2 Var 四腿下单方案（待实施，R3）
+
+调研结论（2026-12-11）：执行器的 Var 询价、无客户订单号的原号核对与账户锁已通用（`src/legs/executor.ts` `readVariationalQuote`、`varOrderIdentity`），Var 账户由 Var 会话登记（`src/service/main.ts` `syncVariationalAccount`），原油执行器可直接 `accountFor('variational')`。卡点：
+
+1. **意图解析**：`src/contracts.ts` `parsePairIntent` 交易所白名单为 `CEX_VENUES`，`VENUE_EXECUTION_SYMBOLS` / `isOrderSymbol` / `isBookSymbol` 只有 CEX 合约表。改法：只在原油四腿（`parseFourLegIntent` 传入选项）放行 `variational`，补 Var 原油合约表 `BZUSDT`、`CLUSDT`；Var 两腿只允许市价（首腿、对冲腿）。原油两腿、跨所与自动规则（`src/oil/rules.ts`）不放行。
+2. **Var 连接器**（`src/live/variational.ts`）：`variationalBase` 只认动态原生合约（`native-symbols.ts` 排除 CL/BZ）；`resolveTradableListing` 只接受 crypto / equity / etf；`matchesOrderInstrument` 对 `perpetual_rwa_future` 只认 equity / etf；`matchesActiveOrder` 直接跳过 commodity 委托（会看不见原油挂单）；`positionIdentity` 未传 `wanted` 时过滤 CL/BZ 持仓。改法：`BZUSDT`/`CLUSDT` 映射为 `{ underlying: 'BZ'|'CL', instrument_type: 'perpetual_rwa_future', settlement_asset: 'USDC', kind: 'commodity' }`（监控 `src/vendor/variational-market.mjs` 已验证），只对这两个标的放行 commodity；数量即桶（`contractSize` 1），步长与上下限取询价 `qty_limits`；询价失败不做 equity/etf/crypto 回退。
+3. **盘口**：原油行情循环（`src/dual-leg/market-reader.ts`）没有 Var，预览与发送前检查走执行器的 Var 询价，页面实时价差表暂不加 Var 行。
+4. **页面**：`web/src/dual-leg-form-shared.ts` 的原油交易所清单加 Var（仅四腿预设可选，有 Var 账户时列出），Var 首腿下单方式只给市价。
+5. **影响面与风险**：Var 账户与原生价差共用（L205），合约锁按 `账户:合约` 区分，CL/BZ 与原生合约不冲突；Var 无客户订单号，提交结果未知时任务暂停转人工（L039/L093/L212）；USDC 与 USDT 腿混合，名义上限按 1:1 计。
+6. **失败与回滚**：放行只作用于原油四腿；回退到不含 Var 的版本前先确认没有在途的 Var 四腿任务。
+7. **验证**：`test/four-leg.test.ts` 补 Var 组合（模拟交易所），`test/variational*.test.ts` 补 commodity 合约规格、委托与持仓核对；真实账户未实测，首跑须用户当次授权。

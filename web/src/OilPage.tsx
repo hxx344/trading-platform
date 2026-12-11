@@ -6,6 +6,7 @@ import {
 import type { OilJob, OilMarket, OilPreview, OilState } from './oil-types.ts';
 import { isFourLegPreview } from './four-leg.ts';
 import { LazyBoundary } from './LazyBoundary.tsx';
+import { FourLegFundingLine, FourLegPreviewMetrics } from './FourLegMetrics.tsx';
 import {
   Choice, DualLegDirectionChoice, DualLegMarketPanel, DualLegOrderFormShell, DualLegPresets, DualLegTradingPage,
   DualLegVenueRow, ExecutionAdvanced, FourLegInputs, FourLegPreviewCard, TwoLegInputs, TwoLegPreviewCard, short,
@@ -44,7 +45,7 @@ function MarketPanel({ live }: { live: LiveResource<OilMarket> }) {
   />;
 }
 
-function OrderForm({ state, onAccepted }: { state: OilState; onAccepted: (job: OilJob) => void }) {
+function OrderForm({ state, onAccepted, onExpired }: { state: OilState; onAccepted: (job: OilJob) => void; onExpired: () => void }) {
   const order = useDualLegOrder<OilForm, OilPreview, OilFourLegIntent>({
     accounts: state.accounts,
     defaultForm: DEFAULT_FORM,
@@ -61,7 +62,8 @@ function OrderForm({ state, onAccepted }: { state: OilState; onAccepted: (job: O
   });
   const { venues, form, preview, message, busy, unanswered, advanced, setAdvanced, swapNote, reviewRef, update, set, setPair, runPreview, runConfirm, leave, four, same, crossed, action } = order;
   const previewNode = preview ? isFourLegPreview<OilFourLegIntent>(preview)
-    ? <FourLegPreviewCard preview={preview} title={describeFourLeg(preview.intent)} size={['每腿桶数', `${preview.barrels ?? '—'} 桶`]} legName={short} quantityNote={leg => `每张 ${leg.instrument.contractSize} 桶`} idPrefix="oil" busy={busy} unknown={unanswered === preview.id} onConfirm={() => void runConfirm(preview)} onEdit={() => void leave()} />
+    ? <FourLegPreviewCard preview={preview} title={describeFourLeg(preview.intent)} size={['每腿桶数', `${preview.barrels ?? '—'} 桶`]} legName={short} quantityNote={leg => `每张 ${leg.instrument.contractSize} 桶`} idPrefix="oil" busy={busy} unknown={unanswered === preview.id} onConfirm={() => void runConfirm(preview)} onEdit={() => void leave()}
+      extra={<FourLegPreviewMetrics action={preview.intent.action} parts={preview.parts.map(part => part.legs)} onExpired={onExpired} />} />
     : <TwoLegPreviewCard preview={preview} title={describeIntent(preview.intent as OilIntent)} size={['每腿桶数', `${preview.barrels ?? '—'} 桶`]} legName={short} quantityNote={leg => `每张 ${leg.instrument.contractSize} 桶`} help={OIL_PREVIEW_HELP} idPrefix="oil" busy={busy} unknown={unanswered === preview.id} onConfirm={() => void runConfirm(preview)} onEdit={() => void leave()} /> : null;
   return <DualLegOrderFormShell
     idPrefix="oil" formLabel="原油组合交易参数" emptyText="没有配置原油执行账户，不能下单。"
@@ -85,6 +87,7 @@ function OrderForm({ state, onAccepted }: { state: OilState; onAccepted: (job: O
       <label className="execution-amount">每腿桶数<span className="execution-input-unit"><input id="oilBarrels" type="text" inputMode="decimal" autoComplete="off" maxLength={24} value={form.barrels} placeholder="例如 10" onChange={event => set('barrels', event.target.value)} /><span aria-hidden="true">桶</span></span></label>
       <p className="execution-help">{four ? '四腿' : '两腿'}桶数相同，按各合约每张桶数换算成合约数量；不足一个数量步长的部分由预览指出，实际各腿数量以预览为准。</p>
     </div>
+    {four && form.fourSpread ? <FourLegFundingLine legs={draftFourLegs(form, form.fourSpread).map(leg => ({ venue: leg.venue, symbol: leg.symbol ?? '', side: leg.side }))} onExpired={onExpired} /> : null}
     {four && !form.fourSpread ? <p className="execution-choose-direction" id="oilChooseDirection">先选择方向，再设置各腿下单方式。</p>
       : four ? <FourLegInputs legs={draftFourLegs(form, form.fourSpread || 'long')} action={form.action} leadTypes={[form.leadOrderType, form.peerLeadOrderType]} onLeadType={(venue, next) => set(venue === 0 ? 'leadOrderType' : 'peerLeadOrderType', next)} legName={short} idPrefix="oil" hedgeNote="本所首腿成交后按市价跟上相同桶数；首腿挂单期间的成交也会随时跟上。" />
       : <TwoLegInputs legs={draftLegs(form)} defaultSymbol={form.symbol} form={form} onUpdate={update} legName={short} idPrefix="oil" hedgeAmountText="按相同桶数" />}
@@ -101,7 +104,7 @@ export function OilPage({ onExpired }: { onExpired: () => void }) {
     executionSubtitle="同所 BZ − CL 价差 · 跨所同一合约 · 首腿市价或追价，成交后对冲腿市价或本地追价跟上"
     positionsKind={OIL_POSITIONS}
     renderMarket={market => <MarketPanel live={market} />}
-    renderOrderForm={(state, accepted) => <OrderForm state={state} onAccepted={accepted} />}
+    renderOrderForm={(state, accepted) => <OrderForm state={state} onAccepted={accepted} onExpired={onExpired} />}
     renderAfter={() => <>
       <LazyBoundary what="原油自动规则" className="trading-footnote trading-warning"><Suspense fallback={<p className="trading-footnote" role="status">正在加载自动规则…</p>}><OilRules onExpired={onExpired} /></Suspense></LazyBoundary>
       <LazyBoundary what="原油每日净资产与盈亏" className="trading-footnote trading-warning"><Suspense fallback={<p className="trading-footnote" role="status">正在加载收益统计…</p>}><OilPnl onExpired={onExpired} /></Suspense></LazyBoundary>

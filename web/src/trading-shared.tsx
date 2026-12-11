@@ -113,12 +113,12 @@ interface FourLegIntentView { action: 'open' | 'close'; timeoutMs: number; maxSl
 /** Shared confirmation preview card shell used by TwoLegPreviewCard and FourLegPreviewCard. */
 function PreviewCardShell({
   idPrefix, fourLeg, title, expiresAt, intent, legs, size, notional, notionalNote, batchDetail,
-  legName, quantityNote, showCustomChaseLimit, help, notes, busy, unknown, onConfirm, onEdit,
+  legName, quantityNote, showCustomChaseLimit, help, notes, busy, unknown, onConfirm, onEdit, extra,
 }: {
   idPrefix: string; fourLeg?: boolean; title: string; expiresAt: number; intent: FourLegIntentView; legs: readonly OilPreviewLeg[];
   size: readonly [string, string]; notional: string; notionalNote?: string; batchDetail: ReactNode;
   legName: (symbol: string) => string; quantityNote: (leg: OilPreviewLeg) => string; showCustomChaseLimit?: boolean;
-  help: string; notes: readonly string[]; busy: boolean; unknown: boolean; onConfirm: () => void; onEdit: () => void;
+  help: string; notes: readonly string[]; busy: boolean; unknown: boolean; onConfirm: () => void; onEdit: () => void; extra?: ReactNode;
 }) {
   const action = intent.action === 'open' ? '开仓' : '平仓';
   const accounts = [...new Map(legs.map(leg => [`${leg.venue}:${leg.accountId}`, leg])).values()];
@@ -133,6 +133,7 @@ function PreviewCardShell({
       <div><dt>最长执行</dt><dd>{Math.round(intent.timeoutMs / 1000)} 秒</dd></div>
       {batchDetail ? <div><dt>分批</dt><dd>{batchDetail}</dd></div> : null}
     </dl>
+    {extra}
     <div className="execution-review-legs execution-table-wrap"><table className="execution-progress-table execution-review-table">
       <thead><tr><th scope="col">交易腿</th><th scope="col">数量<small>合约数量</small></th><th scope="col">下单方式</th><th scope="col">价格保护界限<small>USDT</small></th><th scope="col">买一 / 卖一<small>盘口时间</small></th></tr></thead>
       <tbody>{legs.map(leg => <tr key={fourLeg ? `${leg.venue}:${leg.index}` : leg.index}>
@@ -158,9 +159,9 @@ function PreviewCardShell({
  * The four-leg confirmation: one card listing all four legs, laid out as the workbench's four-leg preview
  * (project-aggregation 7745181 src/TradingExecution.tsx, one table row per leg); each venue's pair is one job.
  */
-export function FourLegPreviewCard({ preview, title, size, legName, quantityNote, idPrefix, busy, unknown, onConfirm, onEdit }: {
+export function FourLegPreviewCard({ preview, title, size, legName, quantityNote, idPrefix, busy, unknown, onConfirm, onEdit, extra }: {
   preview: FourLegPreview<FourLegIntentView>; title: string; size: readonly [string, string]; legName: (symbol: string) => string; quantityNote: (leg: OilPreviewLeg) => string;
-  idPrefix: string; busy: boolean; unknown: boolean; onConfirm: () => void; onEdit: () => void;
+  idPrefix: string; busy: boolean; unknown: boolean; onConfirm: () => void; onEdit: () => void; extra?: ReactNode;
 }) {
   const batched = preview.parts.filter(part => part.batches?.length);
   return <PreviewCardShell
@@ -169,7 +170,7 @@ export function FourLegPreviewCard({ preview, title, size, legName, quantityNote
     batchDetail={batched.length ? <>间隔 {Math.round((preview.intent.batches?.intervalMs ?? 0) / 1000)} 秒{batched.map(part => <small key={part.legs[0]!.venue}>{venueName(part.legs[0]!.venue)} {part.batches!.length} 批，首腿每批 {part.batches!.join(' / ')}</small>)}</> : null}
     legName={legName} quantityNote={quantityNote}
     help="每个交易所的两腿是一个同所任务，两个任务一起确认、一起占用四个合约；首腿按所选方式下单，对冲腿在首腿成交后按市价跟上。任一所任务失败、停止或需人工处理时，另一所不再发送新的首腿并撤销首腿挂单，已成交部分照常对冲；不会回平已成交的仓位。"
-    notes={preview.notes} busy={busy} unknown={unknown} onConfirm={onConfirm} onEdit={onEdit}
+    notes={preview.notes} busy={busy} unknown={unknown} onConfirm={onConfirm} onEdit={onEdit} extra={extra}
   />;
 }
 

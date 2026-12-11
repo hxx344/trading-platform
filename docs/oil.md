@@ -624,18 +624,18 @@
    - **前端（`web/src/`）**：`web/src/dual-leg-form-shared.ts` 与 `web/src/oil-form.ts` 仅在原油页面 `four-leg` 预设且存在 Var 账户时可选 `Variational`，且 Var 首腿（及作为对手所首腿时）仅允许 `市价`；两腿预设、海力士与金油继续隐藏/拒绝 Var，切回两腿时自动复位非法 Var 腿并区分两腿与四腿可用条件。同步 `web/src/trading-shared.tsx`（含 `ACCOUNT_MODE['one-way']`、四腿顺序、`hasVar` 时 60 秒预览超时）、`web/src/four-leg.ts`、`web/src/OilPage.tsx`、`web/src/HynixPage.tsx`、`web/src/GoldOilPage.tsx`；`FourLegMetrics`（读 `/api/monitor/oil/exchanges/variational`）已覆盖。
 
 2. **影响面（待改/关联文件与不变量）**：
-   - `src/contracts.ts`、`src/connector.ts`、`src/native-spread/details.ts`（确保 `'commodity'` 不改变原生价差 `NativeLegDetail` 类型与校验）。
+   - `src/contracts.ts`、`src/connector.ts`、`src/native-spread/details.ts`（确保 `'commodity'` 不改变原生价差 `NativeLegDetail` 类型与校验）、`src/live/{binance,bybit,okx}.ts`（经 `nativePositionAssetClass` 保持 `NativePositionAssetClass` 兼容）。
    - `src/live/variational.ts`（确保 `nativePositions`、`BTC`/`INTC` 原生路径及非 `BZ`/`CL` `commodity` 跳过语义不变）。
-   - `src/oil/execution-policy.ts`、`src/service/feishu.ts`、`src/sim-venue.ts`。
-   - `web/src/dual-leg-form-shared.ts`、`web/src/oil-form.ts`、`web/src/trading-shared.tsx`、`web/src/four-leg.ts`、`web/src/OilPage.tsx`、`web/src/HynixPage.tsx`、`web/src/GoldOilPage.tsx`。
-   - `scripts/dev-hynix.ts`（模拟后端补 `variational` 账户与行情/资金费率桩以便浏览器验收）及测试：`test/four-leg.test.ts`、`test/oil-form.test.ts`、`test/oil-rules.test.ts`、`test/variational-oil.test.ts`（及 `scripts/test.ts`）。
-   - **共享不变量**：Var 账户与原生价差共用同一会会话连接器与 `accountFor('variational')`（L205），执行器合约锁按 `账户:合约` 隔离（`BZUSDT`/`CLUSDT` 与原生标的互斥）；Var 无客户端订单号，提交结果未知时进入 `holdUnverifiableOrder` 转人工并暂停对手所（L039/L093/L212）。
+   - `src/oil/execution-policy.ts`、`src/service/feishu.ts`、`src/service/main.ts`（`notifyVarRemovalBlocked` 改为中性前缀 `【执行账户】`）、`src/sim-venue.ts`。
+   - `web/src/dual-leg-form-shared.ts`、`web/src/oil-form.ts`、`web/src/trading-shared.tsx`、`web/src/OilPage.tsx`（`web/src/HynixPage.tsx`、`web/src/GoldOilPage.tsx`、`web/src/four-leg.ts` 复用共享规则自动保持隔离/展示）。
+   - `scripts/dev-hynix.ts`（模拟后端补 `variational` 账户与 `/api/monitor/oil/exchanges/*` 桩以便浏览器验收）及测试：`test/four-leg.test.ts`、`test/oil-form.test.ts`、`test/oil-rules.test.ts`、`test/variational-oil.test.ts`（由 `scripts/test.ts` 按通配符自动纳入）。
+   - **共享不变量**：Var 账户与原生价差共用同一会话连接器与 `accountFor('variational')`（L205），执行器合约锁按 `账户:合约` 隔离（`BZUSDT`/`CLUSDT` 与原生标的互斥）；Var 无客户端订单号，提交结果未知时进入 `holdUnverifiableOrder` 转人工并暂停对手所（L039/L093/L212）。
 
 3. **失败模式与回滚**：
    - **失败模式**：Var 询价超时/不可交易、提交结果未知转人工后需人工核对活动委托与持仓、或四腿一边成交另一边失败引发单腿敞口告警。若出现异常，停止新建四腿任务、手动通过人工台确认或平仓，无需改库表结构。
    - **回滚版本**：`v0.264.0`（`f7d28f1a`；回退前先确认平台无在途 Var 原油四腿任务；配置与库表兼容）。
 
-4. **非目标与验证计划**：
+4. **非目标、实际验证与待实测事项**：
    - **非目标**：原油实时盘口循环（`src/dual-leg/market-reader.ts`）及页面实时价差表暂不新增 Var 行；原油两腿、跨所、自动规则、海力士、金油不放行 Var；不在真实账户运行实盘下单或 `probes/`。
-   - **本地与审查验证**：`pnpm check`、相关定向单测（`test/four-leg.test.ts`、`test/variational-oil.test.ts`、`test/variational-send-fence.test.ts`、`test/native-spread.test.ts`、`test/oil-form.test.ts`、`test/oil-rules.test.ts`、`test/four-leg-metrics.test.ts`、`test/four-leg-order-ack.test.ts` 等）、`pnpm build:web`、Playwright 浏览器 1280/390 验收、R3 首轮高深度审查与二轮增量复审。
+   - **实际验证**：见 [2026-12-11-oil-four-leg-var.md](reviews/2026-12-11-oil-four-leg-var.md)。已完成 `pnpm check`、`pnpm build:web`、定向单测与回归（`test/variational-oil.test.ts`、`test/four-leg.test.ts`、`test/oil-form.test.ts`、`test/oil-rules.test.ts`、`test/oil-rules-form.test.ts`、`test/four-leg-metrics.test.ts`、`test/four-leg-order-ack.test.ts`、`test/contract.test.ts`、`test/variational-send-fence.test.ts`、`test/native-spread.test.ts`、`test/native-spread-details.test.ts`、`test/executor.test.ts`、`test/feishu-alerts.test.ts`、`test/feishu-card.test.ts`、`web/test/order-confirm.test.mjs`、`web/test/page-transport.test.mjs`、`web/test/api.test.mjs`）、`web/browser/hynix.test.mjs`（7/7），`scripts/dev-hynix.ts` + Playwright（1280/390 视口，含动态剥离 Var 账户回落与零溢出/零页面报错），并完成 R3 高深度首轮审查与 `flash` 增量复审（0 P0 / 0 P1）。Windows 上 `test/oil.test.ts` 因目录 `fsync` 限制报 `EPERM`，由 Linux CI 覆盖。
    - **待实测事项**：真实账户 Var `BZ`/`CL` 询价、下单、活动委托与持仓回报仅经模拟/桩单测核验，真钱首跑须用户当次明确授权。

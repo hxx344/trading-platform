@@ -182,3 +182,25 @@ test('海力士下单表单：对冲腿本地追价通过执行器校验；Bybit
   assert.deepEqual(four.intent.legs.map(leg => leg.orderType), ['market', 'market', 'market', 'market']);
   assert.deepEqual(draftHynixFourLegs({ ...base, preset: 'four-leg', hedgeVenue: 'okx' }, 'short').map(leg => leg.orderType), ['market', 'market', 'market', 'market']);
 });
+
+test('Variational 表单边界：两腿与海力士四腿拒绝 Variational；原油四腿只给 Variational 市价且切换自动归位', async () => {
+  const { allowedOrderTypes, DEFAULT_FORM, formToIntent, fourLegFormToIntent, LEAD_TYPES, HEDGE_TYPES } = await import('../web/src/oil-form.ts');
+  const { DEFAULT_HYNIX_FORM, hynixFormToIntent, hynixFourLegFormToIntent } = await import('../web/src/hynix-form.ts');
+  assert.deepEqual(LEAD_TYPES.variational, [['market', '市价']]);
+  assert.deepEqual(HEDGE_TYPES.variational, [['market', '市价']]);
+
+  const twoSame = formToIntent({ ...DEFAULT_FORM, venue: 'variational', barrels: '5' });
+  assert.ok('error' in twoSame && /原油四腿组合/.test(twoSame.error));
+  const twoCross = formToIntent({ ...DEFAULT_FORM, preset: 'cross-exchange', venue: 'binance', hedgeVenue: 'variational', barrels: '5' });
+  assert.ok('error' in twoCross && /原油四腿组合/.test(twoCross.error));
+
+  const hynixFour = hynixFourLegFormToIntent({ ...DEFAULT_HYNIX_FORM, preset: 'four-leg', venue: 'binance', hedgeVenue: 'variational', fourPremium: 'short', notional: '200' });
+  assert.ok('error' in hynixFour && /原油四腿组合/.test(hynixFour.error));
+  const hynixTwo = hynixFormToIntent({ ...DEFAULT_HYNIX_FORM, venue: 'variational', notional: '200' });
+  assert.ok('error' in hynixTwo && /原油四腿组合/.test(hynixTwo.error));
+
+  const varNonMarket = fourLegFormToIntent({ ...DEFAULT_FORM, preset: 'four-leg', venue: 'binance', hedgeVenue: 'variational', peerLeadOrderType: 'chase', fourSpread: 'long', barrels: '5' });
+  assert.ok('error' in varNonMarket && /Variational 只支持市价/.test(varNonMarket.error));
+  const reset = allowedOrderTypes({ ...DEFAULT_FORM, preset: 'four-leg', venue: 'variational', hedgeVenue: 'bybit', leadOrderType: 'local-chase', peerLeadOrderType: 'chase', hedgeOrderType: 'local-chase' });
+  assert.deepEqual([reset.leadOrderType, reset.peerLeadOrderType, reset.hedgeOrderType], ['market', 'chase', 'market']);
+});

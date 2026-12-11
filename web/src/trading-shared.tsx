@@ -4,8 +4,8 @@ import { api, writeTradeRequest } from './api.ts';
 import { useDialogGuard } from './AppDialog.tsx';
 import { clock, label, stamp } from './labels.ts';
 import {
-  ACTIVE_STATUSES, CONFIRM_ACKNOWLEDGE, CONFIRM_NOT_CREATED, CONFIRM_RELEASE, HEDGE_TYPES, LEAD_TYPES, OIL_VENUES,
-  VENUE_LABEL, allowedOrderTypes, hedgeVenueFor, jobActions,
+  ACTIVE_STATUSES, CONFIRM_ACKNOWLEDGE, CONFIRM_NOT_CREATED, CONFIRM_RELEASE, HEDGE_TYPES, LEAD_TYPES, OIL_TWO_LEG_VENUES,
+  OIL_VENUES, VENUE_LABEL, allowedOrderTypes, hedgeVenueFor, jobActions,
   type FormPreset, type OilHedgeType, type OilLeadType, type OilSide, type OilVenue,
 } from './oil-form.ts';
 import {
@@ -35,7 +35,7 @@ const TRACKING_STATUS: Record<string, string> = {
 const REBALANCE_TRACKING: Record<string, string> = { ...TRACKING_STATUS, accepted: '已受理，正在发送调平委托。', running: '执行中：调平委托已发送，等待成交结果。', completed: '已完成，成交见下表。' };
 const isRebalance = (job: Pick<OilJob, 'preset'>): boolean => job.preset === 'rebalance';
 export const ORDER_TYPE: Record<string, string> = { market: '市价', chase: '追价策略', 'local-chase': '本地追价', limit: '限价' };
-export const ACCOUNT_MODE: Record<string, string> = { standard: '普通 U 本位', 'portfolio-margin': '组合保证金', unified: '统一账户', cross: '全仓', isolated: '逐仓' };
+export const ACCOUNT_MODE: Record<string, string> = { standard: '普通 U 本位', 'portfolio-margin': '组合保证金', unified: '统一账户', 'one-way': '单向持仓', cross: '全仓', isolated: '逐仓' };
 export { statusOf, errorText };
 export const short = (symbol: string): string => symbol.replace('USDT', '');
 /** Hynix legs are named as the workbench names them: ADR and the ordinary share. */
@@ -191,6 +191,7 @@ export function FourLegInputs({ legs, action, leadTypes, onLeadType, legName, id
       <p className="execution-help execution-market-note">{!lead ? hedgeNote
         : type === 'chase' ? 'Bybit 原生追价策略，按本方一档追价，直到成交或达到最长执行时间。'
         : type === 'local-chase' ? `只挂单挂在${buys(action, leg.side) ? '买一' : '卖一'}，盘口变化后撤单重挂，${buys(action, leg.side) ? '最高' : '最低'}追到价格保护界限；不吃单，到最长执行时间未成交的部分撤销。`
+        : leg.venue === 'variational' ? '市价：按 Variational 最新询价成交，受价格保护界限约束。'
         : '市价：按对手盘吃单成交，受价格保护界限约束。'}</p>
     </section>;
   })}</div>;
@@ -539,19 +540,21 @@ export function ExecutionAdvanced({
 
 /** Shared preset button bar for same-exchange, optional four-leg, and cross-exchange modes. */
 export function DualLegPresets({
-  idPrefix, preset, venues, sameLabel, sameSub, fourSub, crossLabel, crossDetail, onChange,
+  idPrefix, preset, venues, fourVenues = venues, sameLabel, sameSub, fourSub, crossLabel, crossDetail, onChange,
 }: {
-  idPrefix: string; preset: FormPreset; venues: readonly OilVenue[];
+  idPrefix: string; preset: FormPreset; venues: readonly OilVenue[]; fourVenues?: readonly OilVenue[];
   sameLabel: string; sameSub: string; fourSub?: string; crossLabel: string; crossDetail: string;
   onChange: (next: FormPreset) => void;
 }) {
   const cross = venues.length >= 2;
-  const pairLabel = (sep: string): string => cross ? `${venues.length === 2 ? `${VENUE_LABEL[venues[0]!]} ${sep} ${VENUE_LABEL[venues[1]!]}` : '任选两所'}` : '';
+  const four = fourVenues.length >= 2 && venues.length >= 1;
+  const pairLabel = (list: readonly OilVenue[], sep: string): string =>
+    list.length >= 2 ? `${list.length === 2 ? `${VENUE_LABEL[list[0]!]} ${sep} ${VENUE_LABEL[list[1]!]}` : '任选两所'}` : '';
   const dataAttr = (key: FormPreset): Record<string, string> => ({ [`data-${idPrefix}-preset`]: key });
   return <div className="execution-presets oil-presets" role="group" aria-label="交易预设">
     <button type="button" aria-pressed={preset === 'same-exchange'} {...dataAttr('same-exchange')} onClick={() => { if (preset !== 'same-exchange') onChange('same-exchange'); }}>{sameLabel}<small>{sameSub}</small></button>
-    {fourSub ? <button type="button" aria-pressed={preset === 'four-leg'} {...dataAttr('four-leg')} disabled={!cross} onClick={() => { if (preset !== 'four-leg') onChange('four-leg'); }}>四腿组合<small>{cross ? `${pairLabel('与')} · ${fourSub}` : '需配置两个交易所的执行账户'}</small></button> : null}
-    <button type="button" aria-pressed={preset === 'cross-exchange'} {...dataAttr('cross-exchange')} disabled={!cross} onClick={() => { if (preset !== 'cross-exchange') onChange('cross-exchange'); }}>{crossLabel}<small>{cross ? `${pairLabel('对')} · ${crossDetail}` : '需配置两个交易所的执行账户'}</small></button>
+    {fourSub ? <button type="button" aria-pressed={preset === 'four-leg'} {...dataAttr('four-leg')} disabled={!four} onClick={() => { if (preset !== 'four-leg') onChange('four-leg'); }}>四腿组合<small>{four ? `${pairLabel(fourVenues, '与')} · ${fourSub}` : '需配置两个交易所的执行账户'}</small></button> : null}
+    <button type="button" aria-pressed={preset === 'cross-exchange'} {...dataAttr('cross-exchange')} disabled={!cross} onClick={() => { if (preset !== 'cross-exchange') onChange('cross-exchange'); }}>{crossLabel}<small>{cross ? `${pairLabel(venues, '对')} · ${crossDetail}` : '需配置两个交易所的执行账户'}</small></button>
   </div>;
 }
 
@@ -619,23 +622,29 @@ export function useDualLegOrder<
   P extends TwoLegPreviewData,
   I4 extends FourLegIntentView = never,
 >({
-  accounts, defaultForm, normalize, buildIntent, slot, twoLegLabel, twoLegConfirmText,
+  accounts, defaultForm, fourLegVenues = OIL_TWO_LEG_VENUES, normalize, buildIntent, slot, twoLegLabel, twoLegConfirmText,
   fourLegLabel, fourLegConfirmText, onAccepted,
 }: {
   accounts: readonly { venue: string }[];
   defaultForm: F;
+  fourLegVenues?: readonly OilVenue[];
   normalize?: (current: F, patch: Partial<F>, next: F) => void;
   buildIntent: (form: F) => { intent: { preset: FormPreset } } | { error: string };
   slot: string; twoLegLabel: string; twoLegConfirmText: (preview: P) => string;
   fourLegLabel?: string; fourLegConfirmText?: (preview: FourLegPreview<I4>) => string;
   onAccepted: (job: OilJob) => void;
 }) {
-  const venues = useMemo(() => OIL_VENUES.filter(venue => accounts.some(account => account.venue === venue)), [accounts]);
+  const twoLegVenues = useMemo(() => OIL_TWO_LEG_VENUES.filter(venue => accounts.some(account => account.venue === venue)), [accounts]);
+  const fourVenues = useMemo(() => fourLegVenues.filter(venue => accounts.some(account => account.venue === venue)), [accounts, fourLegVenues]);
   const [form, setForm] = useState<F>(() => ({
     ...defaultForm,
-    venue: venues[0] ?? 'binance',
-    hedgeVenue: hedgeVenueFor(venues, venues[0] ?? 'binance', defaultForm.hedgeVenue) ?? defaultForm.hedgeVenue,
+    venue: twoLegVenues[0] ?? 'binance',
+    hedgeVenue: hedgeVenueFor(twoLegVenues, twoLegVenues[0] ?? 'binance', defaultForm.hedgeVenue) ?? defaultForm.hedgeVenue,
   }));
+  const venues = form.preset === 'four-leg' ? fourVenues : twoLegVenues;
+  const fourEnabled = fourVenues.length >= 2 && twoLegVenues.length >= 1;
+  const cross = twoLegVenues.length >= 2;
+  const allowPreset = form.preset === 'same-exchange' || (form.preset === 'four-leg' ? fourEnabled : cross);
   const [preview, setPreview] = useState<DualLegPreviewState<P, I4> | null>(null);
   const [message, setMessage] = useState<OrderMessage>(null);
   const [busy, setBusy] = useState(false);
@@ -650,7 +659,6 @@ export function useDualLegOrder<
   busyRef.current = busy;
   const formVersion = useRef(0);
   const changed = (): void => { formVersion.current++; setPreview(null); };
-  const cross = venues.length >= 2;
 
   const update = (patch: Partial<F>): void => {
     if ('venue' in patch || 'hedgeVenue' in patch || 'preset' in patch) {
@@ -659,7 +667,14 @@ export function useDualLegOrder<
     }
     setForm(current => {
       const next = { ...current, ...patch };
+      const targetVenues = next.preset === 'four-leg' ? fourVenues : twoLegVenues;
+      if (targetVenues.length && !targetVenues.includes(next.venue)) next.venue = targetVenues[0]!;
       if (patch.venue !== undefined && patch.hedgeVenue === undefined && patch.venue === current.hedgeVenue) next.hedgeVenue = current.venue;
+      const clampedHedge = hedgeVenueFor(targetVenues, next.venue, next.hedgeVenue);
+      if (clampedHedge) next.hedgeVenue = clampedHedge;
+      else if (next.hedgeVenue === 'variational' && targetVenues !== fourVenues) {
+        next.hedgeVenue = targetVenues.includes(defaultForm.hedgeVenue) ? defaultForm.hedgeVenue : next.venue;
+      }
       if (patch.preset === 'four-leg' && OIL_VENUES.indexOf(next.venue) > OIL_VENUES.indexOf(next.hedgeVenue)) [next.venue, next.hedgeVenue] = [next.hedgeVenue, next.venue];
       Object.assign(next, allowedOrderTypes(next));
       normalize?.(current, patch, next);
@@ -675,11 +690,11 @@ export function useDualLegOrder<
   };
 
   useEffect(() => {
-    if (venues.length && !venues.includes(form.venue)) update({ venue: venues[0]! } as Partial<F>);
-    if (!cross && form.preset !== 'same-exchange') update({ preset: 'same-exchange' } as Partial<F>);
+    if (!allowPreset) { update({ preset: 'same-exchange' } as Partial<F>); return; }
+    if (venues.length && !venues.includes(form.venue)) { update({ venue: venues[0]! } as Partial<F>); return; }
     const hedge = hedgeVenueFor(venues, form.venue, form.hedgeVenue);
     if (hedge && hedge !== form.hedgeVenue) update({ hedgeVenue: hedge } as Partial<F>);
-  }, [venues, cross, form.venue, form.hedgeVenue, form.preset]);
+  }, [venues, allowPreset, form.venue, form.hedgeVenue, form.preset]);
 
   useEffect(() => { if (preview) reviewRef.current?.querySelector<HTMLElement>('.execution-review')?.focus(); }, [preview]);
 
@@ -689,9 +704,10 @@ export function useDualLegOrder<
     setBusy(true); setMessage({ tone: 'muted', text: '预览中…' }); setPreview(null);
     const asked = formVersion.current;
     const stale = (): boolean => asked !== formVersion.current && (setMessage({ tone: 'muted', text: '表单在预览期间改过，请重新预览' }), true);
+    const hasVar = built.intent.preset === 'four-leg' && (form.venue === 'variational' || form.hedgeVenue === 'variational');
     try {
       const result = (built.intent.preset === 'four-leg'
-        ? await api<FourLegPreview<I4>>('/api/four-leg/preview', { body: built.intent })
+        ? await api<FourLegPreview<I4>>('/api/four-leg/preview', { body: built.intent, ...(hasVar ? { timeoutMs: 60_000 } : {}) })
         : await api<P>('/api/preview', { body: built.intent })) as DualLegPreviewState<P, I4>;
       if (!stale()) { setPreview(result); setMessage(null); }
     } catch (error) { if (!stale()) setMessage({ tone: 'err', text: errorText(error) }); }
@@ -736,7 +752,7 @@ export function useDualLegOrder<
   }
 
   return {
-    venues, form, preview, message, setMessage, busy, unanswered, advanced, setAdvanced, swapNote, reviewRef,
+    venues, twoLegVenues, fourVenues, form, preview, message, setMessage, busy, unanswered, advanced, setAdvanced, swapNote, reviewRef,
     update, set, setPair, runPreview, runConfirm, leave,
     four: form.preset === 'four-leg', same: form.preset === 'same-exchange', crossed: form.preset === 'cross-exchange',
     action: form.action === 'open' ? '开仓' : '平仓',

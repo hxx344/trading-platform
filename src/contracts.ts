@@ -44,13 +44,17 @@ const EXECUTION_SYMBOLS = [...OIL_SYMBOLS, ...HYNIX_SYMBOLS, GOLD_SYMBOL];
 /** Order/market connectors also serve the native spread desk. Legacy intent and strategy scopes stay separate. */
 export const ORDER_SYMBOLS = [...EXECUTION_SYMBOLS, ...NATIVE_SYMBOLS];
 export const BOOK_SYMBOLS: Record<CexVenue, readonly string[]> = { binance: [...ORDER_SYMBOLS, 'ANTUSDT'], bybit: ORDER_SYMBOLS, okx: ORDER_SYMBOLS };
-export const VENUE_EXECUTION_SYMBOLS: Record<CexVenue, readonly string[]> = { binance: EXECUTION_SYMBOLS, bybit: EXECUTION_SYMBOLS, okx: EXECUTION_SYMBOLS };
-export const VENUE_READ_SYMBOLS: Record<CexVenue, readonly string[]> = { binance: [...EXECUTION_SYMBOLS, 'ANTUSDT'], bybit: EXECUTION_SYMBOLS, okx: EXECUTION_SYMBOLS };
+export const VENUE_EXECUTION_SYMBOLS: Partial<Record<Venue, readonly string[]>> & Record<CexVenue, readonly string[]> = {
+  binance: EXECUTION_SYMBOLS, bybit: EXECUTION_SYMBOLS, okx: EXECUTION_SYMBOLS, variational: OIL_SYMBOLS,
+};
+export const VENUE_READ_SYMBOLS: Partial<Record<Venue, readonly string[]>> & Record<CexVenue, readonly string[]> = {
+  binance: [...EXECUTION_SYMBOLS, 'ANTUSDT'], bybit: EXECUTION_SYMBOLS, okx: EXECUTION_SYMBOLS, variational: OIL_SYMBOLS,
+};
 export function isOrderSymbol(venue: Venue, symbol: string, nativeSpreads: boolean): boolean {
-  return (isCexVenue(venue) && VENUE_EXECUTION_SYMBOLS[venue].includes(symbol)) || (nativeSpreads && isNativeSymbol(symbol));
+  return (VENUE_EXECUTION_SYMBOLS[venue]?.includes(symbol) ?? false) || (nativeSpreads && isNativeSymbol(symbol));
 }
 export function isBookSymbol(venue: Venue, symbol: string, nativeSpreads = true): boolean {
-  return (isCexVenue(venue) && VENUE_READ_SYMBOLS[venue].includes(symbol)) || (nativeSpreads && isNativeSymbol(symbol));
+  return (VENUE_READ_SYMBOLS[venue]?.includes(symbol) ?? false) || (nativeSpreads && isNativeSymbol(symbol));
 }
 export const ACCOUNT_MODES: Record<Venue, readonly string[]> = { binance: ['standard', 'portfolio-margin'], bybit: ['unified'], okx: ['cross', 'isolated'], variational: ['one-way'], hyperliquid: ['one-way'], aster: ['one-way'], bitget: ['one-way'] };
 /** Venues whose connector places post-only limit orders, so a local chase lead may run there (docs/oil.md sections 8 and 10). */
@@ -133,13 +137,13 @@ export interface Instrument {
   maxMarketQuantity: string;
   minNotional: string;
   catalogVersion: string;
-  assetClass?: 'crypto' | 'equity';
+  assetClass?: 'crypto' | 'equity' | 'commodity';
 }
 export function parseInstrument(value: unknown, venue: Venue, symbol: string): Instrument {
   const raw = exactKeys(value, ['venue', 'symbol', 'kind', 'settleAsset', 'contractSize', 'tickSize', 'quantityStep', 'minQuantity', 'maxQuantity', 'maxMarketQuantity', 'minNotional', 'catalogVersion'], ['assetClass']);
   if (raw.venue !== venue || raw.symbol !== symbol) reject('instrument_identity', '合约目录身份与请求不一致', 502);
   const settleAssets = [VENUE_SETTLE_ASSET[venue]] as const;
-  const assetClass = raw.assetClass === undefined ? undefined : oneOf(raw.assetClass, ['crypto', 'equity'] as const, '合约资产类别');
+  const assetClass = raw.assetClass === undefined ? undefined : oneOf(raw.assetClass, ['crypto', 'equity', 'commodity'] as const, '合约资产类别');
   const instrument: Instrument = {
     venue, symbol,
     kind: oneOf(raw.kind, ['linear-perpetual'] as const, '合约类型'),
@@ -314,13 +318,19 @@ export function parseIntent(value: unknown): Intent {
  * Two legs of one market with opposite sides: one contract on two venues, or the market's two contracts on one venue (oil:
  * BZ against CL; hynix: the ADR against the ordinary share, docs/hynix.md). A rebalance body is refused as an unknown preset.
  */
-export function parsePairIntent(value: unknown): PairIntent {
+export interface ParsePairIntentOptions {
+  /** Only parseFourLegIntent enables Variational for crude oil four-leg execution (docs/oil.md 14.2). */
+  allowFourLegOilVariational?: boolean;
+}
+export function parsePairIntent(value: unknown, options?: ParsePairIntentOptions): PairIntent {
   const raw = exactKeys(value, ['market', 'preset', 'action', 'timeoutMs', 'legs'], ['symbol', 'maxSlippageBps', 'batches']);
   const market = oneOf(raw.market, MARKETS, '品种'), hynix = market === 'hynix', goldoil = market === 'goldoil';
   // Hynix and gold-oil size by equal USDT notional (their legs' units differ); oil by barrels.
   const byNotional = market !== 'oil';
   const symbols = MARKET_SYMBOLS[market], symbolName = `${MARKET_NAMES[market]}合约`;
   const preset = oneOf(raw.preset, PRESETS, '交易预设'), same = preset === 'same-exchange';
+  const allowVariational = options?.allowFourLegOilVariational === true && market === 'oil' && same;
+  const allowedVenues: readonly Venue[] = allowVariational ? [...CEX_VENUES, 'variational'] : CEX_VENUES;
   // The cross-exchange body keeps its required top-level symbol; a same-exchange one names its contracts on the legs.
   if (!same && !Object.hasOwn(raw, 'symbol')) reject('missing_field', '缺少字段：symbol');
   if (same && raw.symbol !== undefined) reject('unknown_field', '同所预设的合约写在每条腿上，不设顶层 symbol');
@@ -331,9 +341,9 @@ export function parsePairIntent(value: unknown): PairIntent {
   const legs = (raw.legs as unknown[]).map(item => {
     // Oil sizes by barrels, hynix by USDT notional; each market refuses the other's field as unknown.
     const leg = exactKeys(item, same ? ['venue', 'symbol', 'side', 'orderType'] : ['venue', 'side', 'orderType'], ['quantity', byNotional ? 'notional' : 'barrels', 'limitPrice', 'priceBound', 'chaseTimeoutMs']);
-    const venue = oneOf(leg.venue, CEX_VENUES, '交易所');
+    const venue = oneOf(leg.venue, allowedVenues, '交易所');
     const legSymbol = symbol ?? oneOf(leg.symbol, symbols, symbolName);
-    if (!VENUE_EXECUTION_SYMBOLS[venue].includes(legSymbol)) reject('venue_symbol', `${VENUE_NAMES[venue]} 不支持 ${legSymbol} 执行`);
+    if (!VENUE_EXECUTION_SYMBOLS[venue]?.includes(legSymbol)) reject('venue_symbol', `${VENUE_NAMES[venue]} 不支持 ${legSymbol} 执行`);
     const sized = byNotional ? leg.notional : leg.barrels;
     if (leg.quantity == null && sized == null) reject('missing_field', byNotional ? '缺少字段：quantity（或按名义金额下单的 notional）' : '缺少字段：quantity（或按桶数下单的 barrels）');
     if (leg.quantity != null && sized != null) reject('quantity_or_barrels', byNotional ? '每腿数量与名义金额只能填一个' : '每腿数量与桶数只能填一个');
@@ -367,6 +377,9 @@ export function parsePairIntent(value: unknown): PairIntent {
     // Quantities may differ only to close what is held; an open sized per leg could put almost all of it on one side.
     if (action === 'open' && a === null) reject('open_requires_notional', `${MARKET_NAMES[market]}开仓须按每腿相同的名义金额下单；按各腿数量只用于平仓`);
   }
+  // Variational oil four-leg routes both lead and hedge orders through market/indicative execution only.
+  if (legs[0].venue === 'variational' && legs[0].orderType !== 'market') reject('order_type_unsupported', 'Variational 首腿只支持市价下单');
+  if (legs[1].venue === 'variational' && legs[1].orderType !== 'market') reject('order_type_unsupported', 'Variational 对冲腿只支持市价下单');
   // The hedge must go out for whatever the lead filled; a strategy that may rest or pause cannot do that. A local chase can,
   // since it goes to market once its time is up (docs/oil.md 13); it chases to the preview bound only.
   if (legs[1].orderType === 'chase') reject('chase_unsupported', '原生追价只能用于首腿；对冲腿可用市价或本地追价（Binance、OKX）');
@@ -405,11 +418,13 @@ export function parseFourLegIntent(value: unknown): FourLegIntent {
   const raw = exactKeys(value, ['market', 'preset', 'action', 'timeoutMs', 'legs'], ['maxSlippageBps', 'batches']);
   if (raw.preset !== 'four-leg') reject('invalid_value', '交易预设须为 four-leg');
   if (!Array.isArray(raw.legs) || raw.legs.length !== 4) reject('leg_count', '四腿需要正好四条腿：甲所首腿、甲所对冲腿、乙所首腿、乙所对冲腿');
-  const common = { market: raw.market, preset: 'same-exchange', action: raw.action, timeoutMs: raw.timeoutMs, ...(raw.maxSlippageBps !== undefined ? { maxSlippageBps: raw.maxSlippageBps } : {}), ...(raw.batches !== undefined ? { batches: raw.batches } : {}) };
+  const market = oneOf(raw.market, MARKETS, '品种');
+  if (market === 'goldoil') reject('four_leg_market', '金油暂不支持四腿');
+  const pairOptions: ParsePairIntentOptions = market === 'oil' ? { allowFourLegOilVariational: true } : {};
+  const common = { market, preset: 'same-exchange', action: raw.action, timeoutMs: raw.timeoutMs, ...(raw.maxSlippageBps !== undefined ? { maxSlippageBps: raw.maxSlippageBps } : {}), ...(raw.batches !== undefined ? { batches: raw.batches } : {}) };
   const legs = raw.legs as unknown[];
-  const parts = [parsePairIntent({ ...common, legs: legs.slice(0, 2) }), parsePairIntent({ ...common, legs: legs.slice(2, 4) })] as [PairIntent, PairIntent];
+  const parts = [parsePairIntent({ ...common, legs: legs.slice(0, 2) }, pairOptions), parsePairIntent({ ...common, legs: legs.slice(2, 4) }, pairOptions)] as [PairIntent, PairIntent];
   const [a, b] = parts, hynix = a.market === 'hynix';
-  if (a.market === 'goldoil') reject('four_leg_market', '金油暂不支持四腿');
   if (parts.some(part => part.legs[1].orderType === 'local-chase')) reject('chase_unsupported', '四腿的对冲腿不支持本地追价');
   if (a.legs[0].venue === b.legs[0].venue) reject('same_venue', '四腿须选择两个不同交易所');
   for (const leg of a.legs) if (b.legs.find(other => other.symbol === leg.symbol)?.side === leg.side) reject('same_side', `四腿中 ${leg.symbol} 在两个交易所的方向必须相反`);

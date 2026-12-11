@@ -5,7 +5,7 @@ import { add, cmp, fromUnits, isMultiple, mul, sub, units } from './decimal.ts';
 import { VENUE_SETTLE_ASSET, isBookSymbol, isCexVenue, type AccountBinding, type AccountSnapshot, type Instrument, type Quote, type Venue, type PositionSide } from './contracts.ts';
 import { isNativeSymbol, nativeBaseOf } from './live/native-symbols.ts';
 import {
-  VenueError, checkOrderOwner, type AccountBalanceSnapshot, type CallOptions, type ConnectorCapabilities, type LedgerEntry, type NativePositionRow, type NativePositionsOptions, type NativePositionsSnapshot, type OrderLookupOptions, type OrderReport, type PlaceOptions, type PnlSnapshot, type OrderRequest, type SendOptions, type StrategyAck, type StrategyReport, type StrategyRequest, type StrategyStatus, type VenueConnector,
+  VenueError, checkOrderOwner, nativePositionAssetClass, type AccountBalanceSnapshot, type CallOptions, type ConnectorCapabilities, type LedgerEntry, type NativePositionRow, type NativePositionsOptions, type NativePositionsSnapshot, type OrderLookupOptions, type OrderReport, type PlaceOptions, type PnlSnapshot, type OrderRequest, type SendOptions, type StrategyAck, type StrategyReport, type StrategyRequest, type StrategyStatus, type VenueConnector,
 } from './connector.ts';
 
 export type Operation = 'instrument' | 'quote' | 'account' | 'pnl' | 'ledger' | 'native-positions' | 'account-balance' | 'place' | 'query' | 'cancel' | 'strategy-place' | 'strategy-query' | 'strategy-stop' | 'strategy-list';
@@ -62,6 +62,7 @@ export class SimulatedVenue implements VenueConnector {
       maxClientOrderIdLength: clientOrderId ? 36 : 0,
       requestValidityMs,
       ...(venue === 'bybit' ? { chase: true as const } : !isCexVenue(venue) ? {} : { postOnly: true as const }),
+      ...(venue === 'variational' ? { cancelable: false } : {}),
     };
   }
 
@@ -256,7 +257,7 @@ export class SimulatedVenue implements VenueConnector {
         symbol,
         venueSymbol: symbol,
         canonicalBase: nativeBaseOf(symbol) ?? symbol.replace(/USDT$/, ''),
-        assetClass: this.instruments.get(symbol)?.assetClass ?? 'crypto',
+        assetClass: nativePositionAssetClass(this.instruments.get(symbol)?.assetClass),
         tradableNative: isNativeSymbol(symbol),
         side,
         quantity,

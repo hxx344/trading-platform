@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { isDedicatedCommodityBase, isNativeSymbol, verifiedEquityBase } from './native-symbols.ts';
 import { binanceSignedQuery } from '../vendor/binance.mjs';
 import { VENUE_EXECUTION_SYMBOLS, VENUE_READ_SYMBOLS, accountKey, isBookSymbol, isOrderSymbol, type AccountBinding, type AccountSnapshot, type Instrument, type OpenOrder, type Position } from '../contracts.ts';
-import { VenueError, checkOrderOwner, type AccountBalanceSnapshot, type CallOptions, type ConnectorCapabilities, type LedgerEntry, type LedgerKind, type NativePositionRow, type NativePositionsOptions, type NativePositionsSnapshot, type OrderLookupOptions, type OrderReport, type OrderRequest, type OrderStatus, type PlaceOptions, type PnlPosition, type PnlSnapshot, type SendOptions, type VenueConnector } from '../connector.ts';
+import { VenueError, checkOrderOwner, nativePositionAssetClass, type AccountBalanceSnapshot, type CallOptions, type ConnectorCapabilities, type LedgerEntry, type LedgerKind, type NativePositionRow, type NativePositionsOptions, type NativePositionsSnapshot, type OrderLookupOptions, type OrderReport, type OrderRequest, type OrderStatus, type PlaceOptions, type PnlPosition, type PnlSnapshot, type SendOptions, type VenueConnector } from '../connector.ts';
 import { add, cmp, isZero, mul, sub } from '../decimal.ts';
 import { exchange, type FetchLike, type HttpReply } from './http.ts';
 import { PreflightError, binanceIpProblem, binancePermissionProblem } from './permissions.ts';
@@ -513,7 +513,7 @@ export function createBinanceConnector(options: BinanceConnectorOptions): VenueC
         const positions: NativePositionRow[] = matched
           .filter(item => !skippedSymbols.has(item.rawSymbol))
           .map(({ rawSymbol, ...row }) => ({
-            ...row, venueSymbol: rawSymbol, canonicalBase: rawSymbol.slice(0, -4), assetClass: instruments.get(rawSymbol)?.assetClass ?? 'crypto', tradableNative: true,
+            ...row, venueSymbol: rawSymbol, canonicalBase: rawSymbol.slice(0, -4), assetClass: nativePositionAssetClass(instruments.get(rawSymbol)?.assetClass), tradableNative: true,
           }));
         return { venue: 'binance', accountId, positions, receivedAt: now() };
       }

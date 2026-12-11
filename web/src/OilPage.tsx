@@ -1,6 +1,6 @@
 import { lazy, Suspense } from 'react';
 import {
-  DEFAULT_FORM, describeFourLeg, describeIntent, draftFourLegs, draftLegs, formToIntent, fourLegFormToIntent,
+  DEFAULT_FORM, OIL_VENUES, describeFourLeg, describeIntent, draftFourLegs, draftLegs, formToIntent, fourLegFormToIntent,
   type OilForm, type OilFourLegIntent, type OilIntent, type OilSymbol,
 } from './oil-form.ts';
 import type { OilJob, OilMarket, OilPreview, OilState } from './oil-types.ts';
@@ -49,6 +49,7 @@ function OrderForm({ state, onAccepted, onExpired }: { state: OilState; onAccept
   const order = useDualLegOrder<OilForm, OilPreview, OilFourLegIntent>({
     accounts: state.accounts,
     defaultForm: DEFAULT_FORM,
+    fourLegVenues: OIL_VENUES,
     normalize: (current, _patch, next) => {
       if (next.preset !== current.preset || next.venue !== current.venue || next.hedgeVenue !== current.hedgeVenue) next.fourSpread = '';
     },
@@ -60,17 +61,17 @@ function OrderForm({ state, onAccepted, onExpired }: { state: OilState; onAccept
     fourLegConfirmText: current => `实盘执行：${describeFourLeg(current.intent)}，每腿 ${current.barrels ?? '?'} 桶，名义金额约 ${current.notional} USDT（四腿合计），${Math.round(current.intent.timeoutMs / 1000)} 秒内完成。确定发送到交易所？`,
     onAccepted,
   });
-  const { venues, form, preview, message, busy, unanswered, advanced, setAdvanced, swapNote, reviewRef, update, set, setPair, runPreview, runConfirm, leave, four, same, crossed, action } = order;
+  const { venues, twoLegVenues, fourVenues, form, preview, message, busy, unanswered, advanced, setAdvanced, swapNote, reviewRef, update, set, setPair, runPreview, runConfirm, leave, four, same, crossed, action } = order;
   const previewNode = preview ? isFourLegPreview<OilFourLegIntent>(preview)
     ? <FourLegPreviewCard preview={preview} title={describeFourLeg(preview.intent)} size={['每腿桶数', `${preview.barrels ?? '—'} 桶`]} legName={short} quantityNote={leg => `每张 ${leg.instrument.contractSize} 桶`} idPrefix="oil" busy={busy} unknown={unanswered === preview.id} onConfirm={() => void runConfirm(preview)} onEdit={() => void leave()}
       extra={<FourLegPreviewMetrics action={preview.intent.action} parts={preview.parts.map(part => part.legs)} onExpired={onExpired} />} />
     : <TwoLegPreviewCard preview={preview} title={describeIntent(preview.intent as OilIntent)} size={['每腿桶数', `${preview.barrels ?? '—'} 桶`]} legName={short} quantityNote={leg => `每张 ${leg.instrument.contractSize} 桶`} help={OIL_PREVIEW_HELP} idPrefix="oil" busy={busy} unknown={unanswered === preview.id} onConfirm={() => void runConfirm(preview)} onEdit={() => void leave()} /> : null;
   return <DualLegOrderFormShell
     idPrefix="oil" formLabel="原油组合交易参数" emptyText="没有配置原油执行账户，不能下单。"
-    hasVenues={venues.length > 0} previewNode={previewNode} hasPreview={!!preview} busy={busy}
+    hasVenues={twoLegVenues.length > 0} previewNode={previewNode} hasPreview={!!preview} busy={busy}
     message={message} action={action} previewDisabled={four && !form.fourSpread} reviewRef={reviewRef} onSubmit={() => void runPreview()}
   >
-    <DualLegPresets idPrefix="oil" preset={form.preset} venues={venues} sameLabel="同所价差" sameSub="单所 · BZ 对 CL · 两腿同一账户" fourSub="BZ 对 CL" crossLabel="跨所同合约" crossDetail="同一合约" onChange={next => set('preset', next)} />
+    <DualLegPresets idPrefix="oil" preset={form.preset} venues={twoLegVenues} fourVenues={fourVenues} sameLabel="同所价差" sameSub="单所 · BZ 对 CL · 两腿同一账户" fourSub="BZ 对 CL" crossLabel="跨所同合约" crossDetail="同一合约" onChange={next => set('preset', next)} />
     <DualLegVenueRow idPrefix="oil" form={form} venues={venues} four={four} same={same} crossed={crossed} swapNote={swapNote} onUpdate={update} setPair={setPair}>
       {!crossed
         ? <Choice label="首腿合约" id="oilLeadSymbol" value={form.leadSymbol} options={[['CLUSDT', 'CL 先下'], ['BZUSDT', 'BZ 先下']]} onChange={next => set('leadSymbol', next)} />

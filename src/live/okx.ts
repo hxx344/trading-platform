@@ -4,7 +4,7 @@
 import { okxAuthHeaders } from '../vendor/okx.mjs';
 import { createHash } from 'node:crypto';
 import { VENUE_EXECUTION_SYMBOLS, accountKey, isOrderSymbol, type AccountBinding, type AccountSnapshot, type Instrument, type OpenOrder, type Position, type PositionSide } from '../contracts.ts';
-import { VenueError, checkOrderOwner, type AccountBalanceSnapshot, type CallOptions, type ConnectorCapabilities, type LedgerEntry, type NativePositionRow, type NativePositionsOptions, type NativePositionsSnapshot, type OrderLookupOptions, type OrderReport, type OrderRequest, type OrderStatus, type PlaceOptions, type PnlPosition, type PnlSnapshot, type SendOptions, type VenueConnector } from '../connector.ts';
+import { VenueError, checkOrderOwner, nativePositionAssetClass, type AccountBalanceSnapshot, type CallOptions, type ConnectorCapabilities, type LedgerEntry, type NativePositionRow, type NativePositionsOptions, type NativePositionsSnapshot, type OrderLookupOptions, type OrderReport, type OrderRequest, type OrderStatus, type PlaceOptions, type PnlPosition, type PnlSnapshot, type SendOptions, type VenueConnector } from '../connector.ts';
 import { cmp, isZero, mul, sub } from '../decimal.ts';
 import { exchange, isRecord, type FetchLike, type HttpReply } from './http.ts';
 import { PreflightError, okxAccountProblem, okxIpProblem, okxPermissionProblem } from './permissions.ts';
@@ -576,7 +576,7 @@ export function createOkxConnector(options: OkxConnectorOptions): VenueConnector
           const quantity = mul(item.contracts, contractSize);
           const markPrice = optionalPositiveCash(item.row.markPx, '标记价格');
           positions.push({
-            symbol: item.symbol, venueSymbol: item.instId, canonicalBase: item.rawBase, assetClass: inst.assetClass ?? 'crypto', tradableNative: true,
+            symbol: item.symbol, venueSymbol: item.instId, canonicalBase: item.rawBase, assetClass: nativePositionAssetClass(inst.assetClass), tradableNative: true,
             side: item.side, quantity, contracts: item.contracts, contractSize,
             entryPrice: optionalPositiveCash(item.row.avgPx, '开仓均价'), markPrice,
             notional: markPrice ? mul(quantity, markPrice) : null,

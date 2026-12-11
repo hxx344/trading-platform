@@ -1026,7 +1026,7 @@ export function createNativeSpreadDetails(deps: NativeSpreadDetailsDeps) {
       funding,
       spec,
       position,
-      assetClass: instrument?.assetClass ?? null,
+      assetClass: instrument?.assetClass === 'crypto' || instrument?.assetClass === 'equity' ? instrument.assetClass : null,
       warnings,
     };
   }
@@ -1274,7 +1274,7 @@ export function createNativeSpreadDetails(deps: NativeSpreadDetailsDeps) {
         tickSize: inst?.tickSize ?? '0.00000001',
       },
       position,
-      assetClass: inst?.assetClass ?? varAssetClass,
+      assetClass: inst?.assetClass === 'crypto' || inst?.assetClass === 'equity' ? inst.assetClass : varAssetClass,
       warnings,
     };
   }

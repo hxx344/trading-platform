@@ -1,14 +1,14 @@
 // The oil order form turned into the executor's intent (POST /api/preview), and the rules for which job actions the
 // page offers. Kept free of the DOM so the server-side tests import it.
 import {
-  HEDGE_TYPES, LEAD_TYPES, OIL_VENUES, SIDE_LABEL, VENUE_LABEL, allowedOrderTypes, buildFourLegIntent,
+  HEDGE_TYPES, LEAD_TYPES, OIL_TWO_LEG_VENUES, OIL_VENUES, SIDE_LABEL, VENUE_LABEL, allowedOrderTypes, buildFourLegIntent,
   describeDualLegIntent, describeFourLegIntent, hedgeOrder, hedgeOrderError, hedgeTypeAllowed, hedgeVenueFor,
   hedgeVenueOf, isOilVenue, leadChaseBound, leadTypeAllowed, opposite, other, positive, validateCommonIntent,
   type FormPreset, type OilHedgeType, type OilLeadType, type OilPreset, type OilSide, type OilVenue,
 } from './dual-leg-form-shared.ts';
 
 export {
-  HEDGE_TYPES, LEAD_TYPES, OIL_VENUES, SIDE_LABEL, VENUE_LABEL, allowedOrderTypes, hedgeOrder, hedgeOrderError,
+  HEDGE_TYPES, LEAD_TYPES, OIL_TWO_LEG_VENUES, OIL_VENUES, SIDE_LABEL, VENUE_LABEL, allowedOrderTypes, hedgeOrder, hedgeOrderError,
   hedgeTypeAllowed, hedgeVenueFor, hedgeVenueOf, isOilVenue, leadTypeAllowed,
   type FormPreset, type OilHedgeType, type OilLeadType, type OilPreset, type OilSide, type OilVenue,
 };
@@ -77,15 +77,19 @@ export const DEFAULT_FORM: OilForm = {
  * venues, batches only for market and local
  * chase); the executor checks the rest at preview (barrel step, batch sizes, caps, books).
  */
-export function formToIntent(form: OilForm): { intent: OilIntent } | { error: string } {
+function buildOilPairIntent(form: OilForm, allowVariational: boolean): { intent: OilIntent } | { error: string } {
   const barrels = form.barrels.trim();
   if (!positive(barrels)) return { error: '每腿桶数须为正数（最多 8 位小数）' };
-  const checked = validateCommonIntent(form, { fourLegFn: 'fourLegFormToIntent', strictBatch: true });
+  const checked = validateCommonIntent(form, { fourLegFn: 'fourLegFormToIntent', strictBatch: true, allowVariational });
   if ('error' in checked) return checked;
   const { chaseLimit, ...base } = checked.ok;
   const common = { market: 'oil' as const, ...base };
   const legs = draftLegs({ ...form, barrels, chaseLimit });
   return { intent: form.preset === 'same-exchange' ? { ...common, preset: 'same-exchange', legs } : { ...common, preset: 'cross-exchange', symbol: form.symbol, legs } };
+}
+
+export function formToIntent(form: OilForm): { intent: OilIntent } | { error: string } {
+  return buildOilPairIntent(form, false);
 }
 
 /**
@@ -97,7 +101,7 @@ export function fourLegFormToIntent(form: OilForm): { intent: OilFourLegIntent }
   return buildFourLegIntent(
     form,
     form.fourSpread,
-    formToIntent,
+    next => buildOilPairIntent(next, true),
     (base, spread) => ({ ...base, preset: 'same-exchange' as const, chaseLimit: '', hedgeOrderType: 'market' as const, spread }),
   );
 }

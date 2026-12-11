@@ -114,7 +114,7 @@ export interface NotifierOptions {
 
 const short = (value: unknown): string => typeof value === 'string' ? value.slice(0, 8) : '?';
 const clip = (value: unknown, length = 300): string => redactDiagnostic(typeof value === 'string' ? value : JSON.stringify(value ?? '')).slice(0, length);
-const VENUE_TEXT: Record<string, string> = { binance: 'Binance', bybit: 'Bybit' };
+const VENUE_TEXT: Record<string, string> = { binance: 'Binance', bybit: 'Bybit', okx: 'OKX', variational: 'Variational' };
 const JOB_TITLES: Record<string, string> = { accepted: '原油任务已确认', completed: '原油任务完成', attention: '原油任务转人工', failed: '原油任务失败', stopped: '原油任务已停止' };
 /** Prices to at most 4 decimals, truncated: messages are read, not reconciled. */
 const price = (value: string): string => {
@@ -159,7 +159,7 @@ function describePairJob(summary: JobSummary | null, jobId: string, status: stri
     // The book side each leg trades against at the preview: a buy lifts the ask, a sell hits the bid.
     const at = (leg: typeof a) => leg.orderSide === 'buy' ? leg.previewQuote.ask : leg.previewQuote.bid;
     const spread = minus(at(high), at(low));
-    numbers = `每腿 ${clip(a.plannedBarrels, 24)} 桶；预览可成交价 ${high.symbol === low.symbol ? VENUE_TEXT[high.venue] : high.symbol} ${price(at(high))} / ${high.symbol === low.symbol ? VENUE_TEXT[low.venue] : low.symbol} ${price(at(low))}${spread === null ? '' : `，价差 ${spreadName} ${spread} USDT/桶`}`;
+    numbers = `每腿 ${clip(a.plannedBarrels, 24)} 桶；预览可成交价 ${high.symbol === low.symbol ? (VENUE_TEXT[high.venue] ?? high.venue) : high.symbol} ${price(at(high))} / ${high.symbol === low.symbol ? (VENUE_TEXT[low.venue] ?? low.venue) : low.symbol} ${price(at(low))}${spread === null ? '' : `，价差 ${spreadName} ${spread} USDT/桶`}`;
   } else {
     const label = (leg: typeof a) => same ? leg.symbol : VENUE_TEXT[leg.venue] ?? leg.venue;
     const fills = [high, low].map(leg => `${label(leg)} ${clip(leg.filledBarrels, 24)} 桶${leg.averagePrice ? ` 均价 ${price(leg.averagePrice)}` : ''}`).join('、');

@@ -613,14 +613,29 @@
 - **回滚**：v0.262.2，无配置与数据变化。
 - **验证**：`test/four-leg-metrics.test.ts`（价差公式与两所分项、缺腿与无效盘口、四腿资金费合计与年化、缺费率 / 读取失败 / 报价过期）；`scripts/dev-hynix.ts` 替身后端上浏览器走原油页四腿：Binance 做多价差 · Bybit 做空价差预览显示开仓价差 −0.040 = Bybit 卖出价差 4.080 − Binance 买入价差 4.120，替身后端无行情监控时资金费显示“不可用”及原因；1280 与 390 宽度无横向溢出、无控制台报错。
 
-### 14.2 Var 四腿下单方案（待实施，R3）
+### 14.2 Var 四腿下单方案（R3 方案定案与实施记录）
 
-调研结论（2026-12-11）：执行器的 Var 询价、无客户订单号的原号核对与账户锁已通用（`src/legs/executor.ts` `readVariationalQuote`、`varOrderIdentity`），Var 账户由 Var 会话登记（`src/service/main.ts` `syncVariationalAccount`），原油执行器可直接 `accountFor('variational')`。卡点：
+调研结论（2026-12-11）：执行器的 Var 询价、无客户订单号的原号核对与账户锁已通用（`src/legs/executor.ts` `readVariationalQuote`、`varOrderIdentity`），Var 账户由 Var 会话登记（`src/service/main.ts` `syncVariationalAccount`），原油执行器可直接通过 `accountFor('variational')` 拿到 Var 连接器与账户。
 
-1. **意图解析**：`src/contracts.ts` `parsePairIntent` 交易所白名单为 `CEX_VENUES`，`VENUE_EXECUTION_SYMBOLS` / `isOrderSymbol` / `isBookSymbol` 只有 CEX 合约表。改法：只在原油四腿（`parseFourLegIntent` 传入选项）放行 `variational`，补 Var 原油合约表 `BZUSDT`、`CLUSDT`；Var 两腿只允许市价（首腿、对冲腿）。原油两腿、跨所与自动规则（`src/oil/rules.ts`）不放行。
-2. **Var 连接器**（`src/live/variational.ts`）：`variationalBase` 只认动态原生合约（`native-symbols.ts` 排除 CL/BZ）；`resolveTradableListing` 只接受 crypto / equity / etf；`matchesOrderInstrument` 对 `perpetual_rwa_future` 只认 equity / etf；`matchesActiveOrder` 直接跳过 commodity 委托（会看不见原油挂单）；`positionIdentity` 未传 `wanted` 时过滤 CL/BZ 持仓。改法：`BZUSDT`/`CLUSDT` 映射为 `{ underlying: 'BZ'|'CL', instrument_type: 'perpetual_rwa_future', settlement_asset: 'USDC', kind: 'commodity' }`（监控 `src/vendor/variational-market.mjs` 已验证），只对这两个标的放行 commodity；数量即桶（`contractSize` 1），步长与上下限取询价 `qty_limits`；询价失败不做 equity/etf/crypto 回退。
-3. **盘口**：原油行情循环（`src/dual-leg/market-reader.ts`）没有 Var，预览与发送前检查走执行器的 Var 询价，页面实时价差表暂不加 Var 行。
-4. **页面**：`web/src/dual-leg-form-shared.ts` 的原油交易所清单加 Var（仅四腿预设可选，有 Var 账户时列出），Var 首腿下单方式只给市价。
-5. **影响面与风险**：Var 账户与原生价差共用（L205），合约锁按 `账户:合约` 区分，CL/BZ 与原生合约不冲突；Var 无客户订单号，提交结果未知时任务暂停转人工（L039/L093/L212）；USDC 与 USDT 腿混合，名义上限按 1:1 计。
-6. **失败与回滚**：放行只作用于原油四腿；回退到不含 Var 的版本前先确认没有在途的 Var 四腿任务。
-7. **验证**：`test/four-leg.test.ts` 补 Var 组合（模拟交易所），`test/variational*.test.ts` 补 commodity 合约规格、委托与持仓核对；真实账户未实测，首跑须用户当次授权。
+1. **行为设计**：
+   - **意图契约（`src/contracts.ts`、`src/connector.ts`）**：`VENUE_EXECUTION_SYMBOLS` 与 `VENUE_READ_SYMBOLS` 补充 `variational: OIL_SYMBOLS`；`Instrument.assetClass` 与 `ExpectedAssetClass` 扩展 `'commodity'`。`parsePairIntent` 增加 `options?: { allowFourLegOilVariational?: boolean }`，仅在 `parseFourLegIntent` 解析 `market === 'oil'` 时开启；当腿为 `variational` 时，首腿与对冲腿一律只允许 `'market'`（拒绝 `'limit'`、`'chase'`、`'local-chase'`）。原油两腿（同所/跨所）、海力士两腿/四腿、金油以及自动规则（`src/oil/rules.ts`）仍仅允许 `CEX_VENUES`。
+   - **Var 连接器（`src/live/variational.ts`）**：仅对 `BZUSDT`/`CLUSDT`（Canonical base `BZ`/`CL`）放行 `commodity`（`{ underlying: 'BZ' | 'CL', instrument_type: 'perpetual_rwa_future', settlement_asset: 'USDC', kind: 'commodity' }`，与 `src/vendor/variational-market.mjs` 一致），其余非原油标的保持原有加密/股票行为。覆盖 `variationalBase`、`resolveTradableListing`、`askIndicative`（`commodity` 失败不做 `equity`/`etf`/`crypto` 回退）、`matchesOrderInstrument`、`matchesActiveOrder`、`account()`（不再因 `knownEquityTickerOf` 跳过 `BZ`/`CL`，并识别 `commodity` 活动挂单与持仓）、`place()`（含 L084 `reduceOnly` 回落与 `contractSize: '1'`、步长/上下限取询价 `qty_limits`）、`query()` 与 `positionIdentity`（未传 `wanted` 的 `nativePositions()` 仍排除 `BZ`/`CL`）。
+   - **执行策略与外围**：`src/oil/execution-policy.ts` 补充 `quoteQuantity` 按请求桶数向 Var 询价；USDC 与 USDT 腿名义上限按 1:1 计算（复用 `executor.ts` 现有 `notionalLimits` 与 `varOrderIdentity`）；`src/service/feishu.ts` `VENUE_TEXT` 补齐 `okx`、`variational`；`src/sim-venue.ts` 对 `'variational'` 同步设置 `capabilities.cancelable: false`。
+   - **前端（`web/src/`）**：`web/src/dual-leg-form-shared.ts` 与 `web/src/oil-form.ts` 仅在原油页面 `four-leg` 预设且存在 Var 账户时可选 `Variational`，且 Var 首腿（及作为对手所首腿时）仅允许 `市价`；两腿预设、海力士与金油继续隐藏/拒绝 Var，切回两腿时自动复位非法 Var 腿并区分两腿与四腿可用条件。同步 `web/src/trading-shared.tsx`（含 `ACCOUNT_MODE['one-way']`、四腿顺序、`hasVar` 时 60 秒预览超时）、`web/src/four-leg.ts`、`web/src/OilPage.tsx`、`web/src/HynixPage.tsx`、`web/src/GoldOilPage.tsx`；`FourLegMetrics`（读 `/api/monitor/oil/exchanges/variational`）已覆盖。
+
+2. **影响面（待改/关联文件与不变量）**：
+   - `src/contracts.ts`、`src/connector.ts`、`src/native-spread/details.ts`（确保 `'commodity'` 不改变原生价差 `NativeLegDetail` 类型与校验）。
+   - `src/live/variational.ts`（确保 `nativePositions`、`BTC`/`INTC` 原生路径及非 `BZ`/`CL` `commodity` 跳过语义不变）。
+   - `src/oil/execution-policy.ts`、`src/service/feishu.ts`、`src/sim-venue.ts`。
+   - `web/src/dual-leg-form-shared.ts`、`web/src/oil-form.ts`、`web/src/trading-shared.tsx`、`web/src/four-leg.ts`、`web/src/OilPage.tsx`、`web/src/HynixPage.tsx`、`web/src/GoldOilPage.tsx`。
+   - `scripts/dev-hynix.ts`（模拟后端补 `variational` 账户与行情/资金费率桩以便浏览器验收）及测试：`test/four-leg.test.ts`、`test/oil-form.test.ts`、`test/oil-rules.test.ts`、`test/variational-oil.test.ts`（及 `scripts/test.ts`）。
+   - **共享不变量**：Var 账户与原生价差共用同一会会话连接器与 `accountFor('variational')`（L205），执行器合约锁按 `账户:合约` 隔离（`BZUSDT`/`CLUSDT` 与原生标的互斥）；Var 无客户端订单号，提交结果未知时进入 `holdUnverifiableOrder` 转人工并暂停对手所（L039/L093/L212）。
+
+3. **失败模式与回滚**：
+   - **失败模式**：Var 询价超时/不可交易、提交结果未知转人工后需人工核对活动委托与持仓、或四腿一边成交另一边失败引发单腿敞口告警。若出现异常，停止新建四腿任务、手动通过人工台确认或平仓，无需改库表结构。
+   - **回滚版本**：`v0.263.0`（回退前先确认平台无在途 Var 原油四腿任务；配置与库表兼容）。
+
+4. **非目标与验证计划**：
+   - **非目标**：原油实时盘口循环（`src/dual-leg/market-reader.ts`）及页面实时价差表暂不新增 Var 行；原油两腿、跨所、自动规则、海力士、金油不放行 Var；不在真实账户运行实盘下单或 `probes/`。
+   - **本地与审查验证**：`pnpm check`、相关定向单测（`test/four-leg.test.ts`、`test/variational-oil.test.ts`、`test/variational-send-fence.test.ts`、`test/native-spread.test.ts`、`test/oil-form.test.ts`、`test/oil-rules.test.ts`、`test/four-leg-metrics.test.ts`、`test/four-leg-order-ack.test.ts` 等）、`pnpm build:web`、Playwright 浏览器 1280/390 验收、R3 首轮高深度审查与二轮增量复审。
+   - **待实测事项**：真实账户 Var `BZ`/`CL` 询价、下单、活动委托与持仓回报仅经模拟/桩单测核验，真钱首跑须用户当次明确授权。

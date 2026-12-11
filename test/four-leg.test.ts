@@ -4,8 +4,13 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { ContractError, parseFourLegIntent } from '../src/contracts.ts';
-import { SIM_ACCOUNTS, SIM_BINDINGS } from '../src/simulation.ts';
-import type { SimulatedVenue } from '../src/sim-venue.ts';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { SIM_ACCOUNTS, SIM_BINDINGS, createSimulatedVenues } from '../src/simulation.ts';
+import { SimulatedVenue } from '../src/sim-venue.ts';
+import { openStore } from '../src/store.ts';
+import { createExecutor, type ExecutorOptions } from '../src/executor.ts';
 import { describeEvent, describeJob, type JobSummary } from '../src/service/feishu.ts';
 import { SESSION, bindAccounts, createHarness, openIntent, previewAndConfirm, type Harness } from './harness.ts';
 import { fillGaps, fillGapText, type FillLeg } from '../src/four-leg-fill.ts';
@@ -1062,4 +1067,125 @@ test('本地追价已撤余且历史成交损坏：接管仍保留锁和原始�
   await tick(h);
   const bad = h.ex.jobView(ids[0]);
   assert.deepEqual([bad.status, bad.locked, bad.leadSkipped, bad.legs[0].filledQuantity, bad.legs[0].operation!.filledQuantity, h.binance.arrived.place], ['attention', true, null, '无效', 'broken', before]);
+}));
+
+const VAR_ACCOUNT = '0x000000000000000000000000000000000000abcd';
+async function withVariationalFourLegHarness(
+  run: (ctx: {
+    clock: { now: number };
+    binance: SimulatedVenue;
+    bybit: SimulatedVenue;
+    varVenue: SimulatedVenue;
+    ex: ReturnType<typeof createExecutor>;
+    store: ReturnType<typeof openStore>;
+    advance: (ms: number) => void;
+    locks: () => { resource: string; job_id: string }[];
+  }) => Promise<void>,
+  options: { notionalLimits?: ExecutorOptions['notionalLimits']; budgets?: ExecutorOptions['budgets'] } = {},
+) {
+  const dir = mkdtempSync(join(tmpdir(), 'pa-four-var-'));
+  const clock = { now: Date.UTC(2026, 10, 12, 1, 0, 0) };
+  const now = () => clock.now;
+  const { binance, bybit } = createSimulatedVenues(now);
+  const varVenue = new SimulatedVenue('variational', now);
+  const rules = { kind: 'linear-perpetual' as const, settleAsset: 'USDC' as const, contractSize: '1', tickSize: '0.01', quantityStep: '0.1', minQuantity: '0.1', maxQuantity: '500', maxMarketQuantity: '500', minNotional: '0', catalogVersion: 'sim-var-1', assetClass: 'commodity' as const };
+  varVenue.listInstrument({ ...rules, symbol: 'BZUSDT' }, { bid: '74.12', ask: '74.14' });
+  varVenue.listInstrument({ ...rules, symbol: 'CLUSDT' }, { bid: '70.03', ask: '70.05' });
+  varVenue.openAccount(VAR_ACCOUNT, { BZUSDT: 'one-way', CLUSDT: 'one-way' }, '15000');
+  const store = openStore(join(dir, 'executor.sqlite'));
+  const ex = createExecutor({ store, connectors: [binance, bybit, varVenue], now, budgets: { callTimeoutMs: 50, ...options.budgets }, notionalLimits: options.notionalLimits });
+  assert.equal(ex.acquire(), true);
+  for (const binding of SIM_BINDINGS) ex.registerAccount(binding);
+  ex.registerAccount({ venue: 'variational', environment: 'simulated', accountId: VAR_ACCOUNT, accountMode: 'one-way', credentialVersion: 1 });
+  try {
+    await run({
+      clock, binance, bybit, varVenue, ex, store,
+      advance(ms) {
+        let left = ms;
+        while (left > 0) { const step = Math.min(left, 10_000); clock.now += step; left -= step; ex.acquire(); }
+      },
+      locks: () => store.db.prepare('SELECT resource, job_id FROM locks ORDER BY resource').all() as { resource: string; job_id: string }[],
+    });
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test('原油四腿（Binance + Variational）：市价开平仓全流程、USDC:USDT 1:1 名义上限与页面转换', () => withVariationalFourLegHarness(async ({ binance, varVenue, ex, advance, locks: locksOf }) => {
+  assert.equal(varVenue.capabilities.cancelable, false);
+  assert.equal(varVenue.capabilities.clientOrderId, false);
+
+  // 表单转换：Binance + Variational 四腿合法，允许 Binance 本地追价 + Var 市价；Variational 首腿只能市价
+  const formBuilt = fourLegFormToIntent({ ...DEFAULT_FORM, preset: 'four-leg', venue: 'binance', hedgeVenue: 'variational', leadOrderType: 'local-chase', peerLeadOrderType: 'market', fourSpread: 'long', barrels: '1' });
+  assert.ok('intent' in formBuilt, 'error' in formBuilt ? formBuilt.error : '');
+  const parsedFromForm = parseFourLegIntent(formBuilt.intent);
+  assert.equal(parsedFromForm.parts[1].legs[0].venue, 'variational');
+
+  // 开仓：Binance 空 CL / 多 BZ，Variational 多 CL / 空 BZ（各 1 桶）
+  const openReq = {
+    market: 'oil', preset: 'four-leg', action: 'open', timeoutMs: 60_000,
+    legs: [
+      leg('binance', 'BZUSDT', 'long', { barrels: '1' }), leg('binance', 'CLUSDT', 'short', { barrels: '1' }),
+      leg('variational', 'BZUSDT', 'short', { barrels: '1' }), leg('variational', 'CLUSDT', 'long', { barrels: '1' }),
+    ],
+  };
+  const preview = await ex.previewFourLeg(openReq, SESSION);
+  assert.equal(preview.parts[1].legs[0].instrument.settleAsset, 'USDC');
+  const confirm = ex.confirmFourLeg({ previewId: preview.id, requestId: randomUUID(), confirmLive: true }, SESSION);
+  const ids = confirm.jobs.map(job => job.id);
+  for (let i = 0; i < 30 && !ids.every(id => ex.jobView(id).status === 'completed'); i++) {
+    await ex.tick(); advance(1_000);
+  }
+  const [binJob, varJob] = ids.map(id => ex.jobView(id));
+  assert.deepEqual([binJob!.status, varJob!.status], ['completed', 'completed']);
+  assert.deepEqual(
+    [pos(binance, 'BZUSDT', 'long'), pos(binance, 'CLUSDT', 'short'), varVenue.position(VAR_ACCOUNT, 'BZUSDT', 'short'), varVenue.position(VAR_ACCOUNT, 'CLUSDT', 'long')],
+    ['1', '1', '1', '1'],
+  );
+  assert.match(describeJob(varJob! as unknown as JobSummary, varJob!.id, 'completed', null), /Variational 同所 开仓/);
+  assert.equal(groupStatus(ids.map(id => ex.jobView(id) as unknown as OilJob)).status, 'completed');
+  assert.equal(locksOf().length, 0);
+
+  // 累计开仓名义已占约 150 USDT（两所各取较大一腿，USDC:USDT 1:1），再开 3 桶（单所约 224 USDT）触发 totalOpen 上限拒绝；开 5 桶触发单笔上限拒绝
+  await assert.rejects(() => ex.previewFourLeg({ ...openReq, legs: openReq.legs.map(item => ({ ...item, barrels: '3' })) }, SESSION), code('notional_total_cap'));
+  await assert.rejects(() => ex.previewFourLeg({ ...openReq, legs: openReq.legs.map(item => ({ ...item, barrels: '5' })) }, SESSION), code('notional_job_cap'));
+
+  // 平仓归零
+  const closePreview = await ex.previewFourLeg({
+    market: 'oil', preset: 'four-leg', action: 'close', timeoutMs: 60_000,
+    legs: [
+      leg('binance', 'BZUSDT', 'long', { barrels: '1' }), leg('binance', 'CLUSDT', 'short', { barrels: '1' }),
+      leg('variational', 'BZUSDT', 'short', { barrels: '1' }), leg('variational', 'CLUSDT', 'long', { barrels: '1' }),
+    ],
+  }, SESSION);
+  const closeIds = ex.confirmFourLeg({ previewId: closePreview.id, requestId: randomUUID(), confirmLive: true }, SESSION).jobs.map(job => job.id);
+  for (let i = 0; i < 30 && !closeIds.every(id => ex.jobView(id).status === 'completed'); i++) {
+    await ex.tick(); advance(1_000);
+  }
+  assert.deepEqual(
+    [pos(binance, 'BZUSDT', 'long'), pos(binance, 'CLUSDT', 'short'), varVenue.position(VAR_ACCOUNT, 'BZUSDT', 'short'), varVenue.position(VAR_ACCOUNT, 'CLUSDT', 'long')],
+    ['0', '0', '0', '0'],
+  );
+}, { notionalLimits: { perJob: '250', totalOpen: '350' } }));
+
+test('原油四腿（Binance + Variational）：Var 下单结果未知无原号核对时转人工并联动停止 Binance', () => withVariationalFourLegHarness(async ({ varVenue, ex, advance }) => {
+  varVenue.inject({ operation: 'place', mode: 'lost-request' });
+  const preview = await ex.previewFourLeg({
+    market: 'oil', preset: 'four-leg', action: 'open', timeoutMs: 60_000,
+    legs: [
+      leg('binance', 'BZUSDT', 'short', { barrels: '1' }, 'local-chase'), leg('binance', 'CLUSDT', 'long', { barrels: '1' }),
+      leg('variational', 'BZUSDT', 'long', { barrels: '1' }), leg('variational', 'CLUSDT', 'short', { barrels: '1' }),
+    ],
+  }, SESSION);
+  const ids = ex.confirmFourLeg({ previewId: preview.id, requestId: randomUUID(), confirmLive: true }, SESSION).jobs.map(job => job.id);
+  for (let i = 0; i < 30 && !ids.every(id => ['completed', 'failed', 'stopped', 'attention'].includes(ex.jobView(id).status)); i++) {
+    await ex.tick(); advance(1_000);
+  }
+  const [binJob, varJob] = ids.map(id => ex.jobView(id));
+  assert.equal(varJob!.status, 'attention');
+  assert.equal(varJob!.locked, true);
+  assert.equal(binJob!.status, 'stopped');
+  assert.match(binJob!.peerHalt ?? '', /^Variational 任务需人工处理/);
+  assert.equal(groupStatus([binJob as unknown as OilJob, varJob as unknown as OilJob]).details[0], 'Variational 任务需人工处理，请先处理');
 }));

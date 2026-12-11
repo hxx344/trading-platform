@@ -11,6 +11,9 @@ import { parseArgs } from 'node:util';
 import { openStore } from '../src/store.ts';
 import { createExecutor } from '../src/executor.ts';
 import { SIM_ACCOUNTS, SIM_BINDINGS, createSimulatedVenues } from '../src/simulation.ts';
+import { SimulatedVenue } from '../src/sim-venue.ts';
+import { validateExchangeQuote, type Exchange } from '../src/vendor/exchange-comparison.mjs';
+import type { ModuleHttp } from '../src/module-routes.ts';
 import { runExecutor } from '../src/runtime.ts';
 import { demoHttp } from './demo-http.ts';
 import { goldoilHttp } from '../src/goldoil/module-http.ts';
@@ -29,9 +32,20 @@ const app = loadWebApp();
 const dir = mkdtempSync(join(tmpdir(), 'tp-dev-hynix-'));
 const store = openStore(join(dir, 'executor.sqlite'));
 const { binance, bybit } = createSimulatedVenues(Date.now);
-const executor = createExecutor({ store, connectors: [binance, bybit] });
+const variational = new SimulatedVenue('variational', Date.now);
+const varRules = { kind: 'linear-perpetual' as const, settleAsset: 'USDC' as const, contractSize: '1', tickSize: '0.01', quantityStep: '0.1', minQuantity: '0.1', maxQuantity: '500', maxMarketQuantity: '500', minNotional: '0', catalogVersion: 'sim-var-1', assetClass: 'commodity' as const };
+variational.listInstrument({ ...varRules, symbol: 'BZUSDT' }, { bid: '74.12', ask: '74.14' });
+variational.listInstrument({ ...varRules, symbol: 'CLUSDT' }, { bid: '70.03', ask: '70.05' });
+const SIM_VAR_ACCOUNT = '0x000000000000000000000000000000000000aBcD'.toLowerCase();
+variational.openAccount(SIM_VAR_ACCOUNT, { BZUSDT: 'one-way', CLUSDT: 'one-way' }, '15000');
+const ALL_BINDINGS = [
+  ...SIM_BINDINGS,
+  { venue: 'variational', environment: 'simulated', accountId: SIM_VAR_ACCOUNT, accountMode: 'one-way', credentialVersion: 1 },
+] as const;
+
+const executor = createExecutor({ store, connectors: [binance, bybit, variational] });
 if (!executor.acquire()) throw new Error('写入租约被占用');
-for (const binding of SIM_BINDINGS) executor.registerAccount(binding);
+for (const binding of ALL_BINDINGS) executor.registerAccount(binding);
 
 binance.setPosition(SIM_ACCOUNTS.binance, 'SKHYUSDT', 'short', '10');
 binance.setPosition(SIM_ACCOUNTS.binance, 'SKHYNIXUSDT', 'long', '0.9');
@@ -49,10 +63,33 @@ const oil = {
 const balance = openHynixBalance(dir);
 const log = (line: string) => process.stderr.write(`${line}\n`);
 
+const monitorPreviewModule: ModuleHttp = {
+  key: 'oilMonitorPreview',
+  enabled: () => true,
+  routes: [{
+    method: 'GET',
+    path: /^\/api\/monitor\/oil\/exchanges\/(binance|bybit|okx|variational)$/,
+    handle: request => {
+      const exchange = request.params[0]! as Exchange;
+      const now = Date.now(), stamp = new Date(now).toISOString(), next = new Date(Math.ceil((now + 1) / 3_600_000) * 3_600_000).toISOString();
+      const leftSym = exchange === 'okx' ? 'BZ-USDT-SWAP' : exchange === 'variational' ? 'BZ' : 'BZUSDT';
+      const rightSym = exchange === 'okx' ? 'CL-USDT-SWAP' : exchange === 'variational' ? 'CL' : 'CLUSDT';
+      const hours = exchange === 'variational' ? 1 : 4;
+      const body = validateExchangeQuote({
+        exchange, monitorId: 'oil', currency: exchange === 'variational' ? 'USDC' : 'USDT', priceBasis: 'mark', fundingPriceBasis: 'mark',
+        fetchedAt: stamp, fundingFetchedAt: stamp, status: 'live', fundingError: '',
+        left: { symbol: leftSym, price: exchange === 'variational' ? 74.13 : 74.11, fundingPrice: exchange === 'variational' ? 74.13 : 74.11, fundingRate: exchange === 'variational' ? 0.0002 : 0.0001, fundingIntervalHours: hours, nextFundingAt: next },
+        right: { symbol: rightSym, price: exchange === 'variational' ? 70.04 : 70.01, fundingPrice: exchange === 'variational' ? 70.04 : 70.01, fundingRate: exchange === 'variational' ? -0.0001 : 0.0001, fundingIntervalHours: hours, nextFundingAt: next },
+      }, exchange, 'oil');
+      return { status: 200, body };
+    },
+  }],
+};
+
 const run = runExecutor({
   executor, store, dir, port, app, passes: ['jobs'],
   ...demoHttp(executor, {
-    modules: [oilHttp(oilViews(oil, executor)), hynixHttp(hynixViews(oil, executor, balance)), goldoilHttp(goldoilViews(oil, executor))],
+    modules: [oilHttp(oilViews(oil, executor)), hynixHttp(hynixViews(oil, executor, balance)), goldoilHttp(goldoilViews(oil, executor)), monitorPreviewModule],
     flags: { oil: true },
   }),
   startedMessage: `原油、海力士与金油预览（模拟交易所）已启动，数据目录 ${dir}`,

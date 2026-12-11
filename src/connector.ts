@@ -200,7 +200,7 @@ export interface PlaceOptions extends SendOptions {
   /** Return an asynchronous create's receipt before its first status query, so the executor can save the venue ID. */
   ackOnly?: boolean;
   /** Planned leg's resolved asset class, keeping L084 fallback within the planned contract family. */
-  expectedAssetClass?: 'crypto' | 'equity';
+  expectedAssetClass?: 'crypto' | 'equity' | 'commodity';
 }
 export interface OrderLookupOptions extends CallOptions {
   /** Use the mode that the original order was prepared for, including after a takeover. */
@@ -213,7 +213,7 @@ export interface OrderLookupOptions extends CallOptions {
   /** A newly observed fill on an incomplete page must reach the ledger before another network read. */
   varPersistedFill?: Pick<OrderReport, 'filledQuantity' | 'averagePrice'>;
   varDisputedFill?: string;
-  expectedAssetClass?: 'crypto' | 'equity';
+  expectedAssetClass?: 'crypto' | 'equity' | 'commodity';
 }
 
 export interface QuoteOptions extends CallOptions {
@@ -279,6 +279,9 @@ export interface PnlPosition { symbol: string; side: PositionSide; quantity: str
 export interface PnlSnapshot { venue: Venue; accountId: string; positions: PnlPosition[]; receivedAt: number }
 /** Broad asset classification for portfolio position display; native execution allows verified 1:1 crypto and equity/ETF pairs within the same assetClass. */
 export type NativePositionAssetClass = 'crypto' | 'equity' | 'other';
+/** Maps an instrument asset class into NativePositionRow's crypto/equity/other classification. */
+export const nativePositionAssetClass = (assetClass?: Instrument['assetClass']): NativePositionAssetClass =>
+  assetClass === 'equity' ? 'equity' : assetClass === 'commodity' ? 'other' : 'crypto';
 /** One open perpetual position normalized to base-coin quantity for the native cross-exchange desk. */
 export interface NativePositionRow {
   symbol: string;

@@ -5,6 +5,7 @@ import { splitExposureBatches, type PairExecutionPolicy } from '../legs/pair-pol
 
 export const oilPairPolicy: PairExecutionPolicy = {
   exposure: { unit: () => '桶', reportBarrels: true },
+  quoteQuantity: intent => intent.legs[0]?.barrels ?? intent.legs[0]?.quantity ?? undefined,
   size(intent, [lead, hedge]) {
     const [left, right] = intent.legs;
     const leadQuantity = left.quantity ?? quantityForBarrels(left.barrels as string, lead.instrument);

@@ -6,7 +6,7 @@ import { bybitAuthHeaders } from '../vendor/bybit.mjs';
 import { createHash } from 'node:crypto';
 import { VENUE_EXECUTION_SYMBOLS, accountKey, isOrderSymbol, type AccountBinding, type AccountSnapshot, type Instrument, type OpenOrder, type Position, type PositionSide } from '../contracts.ts';
 import {
-  STRATEGY_ID, VenueError, checkOrderOwner, type AccountBalanceSnapshot, type CallOptions, type ChaseConnector, type ConnectorCapabilities, type LedgerEntry, type NativePositionRow, type NativePositionsOptions, type NativePositionsSnapshot, type OrderLookupOptions, type OrderReport, type PlaceOptions, type PnlPosition, type PnlSnapshot, type OrderRequest, type OrderStatus, type SendOptions,
+  STRATEGY_ID, VenueError, checkOrderOwner, nativePositionAssetClass, type AccountBalanceSnapshot, type CallOptions, type ChaseConnector, type ConnectorCapabilities, type LedgerEntry, type NativePositionRow, type NativePositionsOptions, type NativePositionsSnapshot, type OrderLookupOptions, type OrderReport, type PlaceOptions, type PnlPosition, type PnlSnapshot, type OrderRequest, type OrderStatus, type SendOptions,
   type StrategyAck, type StrategyReport, type StrategyRequest,
 } from '../connector.ts';
 import { add, cmp, isZero, mul, sub } from '../decimal.ts';
@@ -469,7 +469,7 @@ export function createBybitConnector(options: BybitConnectorOptions): ChaseConne
         const positions: NativePositionRow[] = matched
           .filter(item => !skippedSymbols.has(item.rawSymbol))
           .map(({ rawSymbol, ...row }) => ({
-            ...row, venueSymbol: rawSymbol, canonicalBase: rawSymbol.slice(0, -4), assetClass: instruments.get(rawSymbol)?.assetClass ?? 'crypto', tradableNative: true,
+            ...row, venueSymbol: rawSymbol, canonicalBase: rawSymbol.slice(0, -4), assetClass: nativePositionAssetClass(instruments.get(rawSymbol)?.assetClass), tradableNative: true,
           }));
         return { venue: 'bybit', accountId, positions, receivedAt: now() };
       }

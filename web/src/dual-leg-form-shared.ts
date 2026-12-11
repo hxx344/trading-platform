@@ -1,7 +1,7 @@
 // Shared dual-leg form types, venue/order-type rules, validation and four-leg intent builder used by
 // oil-form.ts, hynix-form.ts and goldoil-form.ts. Kept free of the DOM so server-side tests import it.
 
-export type OilVenue = 'binance' | 'bybit' | 'okx';
+export type OilVenue = 'binance' | 'bybit' | 'okx' | 'variational';
 export type OilSide = 'long' | 'short';
 export type OilPreset = 'same-exchange' | 'cross-exchange';
 /** The form's presets: four-leg is two same-venue pairs on two venues, sent as one POST /api/four-leg/preview (docs/oil.md 11). */
@@ -14,6 +14,7 @@ export const LEAD_TYPES: Record<OilVenue, readonly (readonly [OilLeadType, strin
   binance: [['market', '市价'], ['local-chase', '本地追价']],
   bybit: [['market', '市价'], ['chase', '追价策略']],
   okx: [['market', '市价'], ['local-chase', '本地追价']],
+  variational: [['market', '市价']],
 };
 export const leadTypeAllowed = (venue: OilVenue, type: OilLeadType): boolean => LEAD_TYPES[venue].some(([key]) => key === type);
 /** The hedge order types a venue offers: a local chase (going to market once its time is up) on Binance and OKX only. */
@@ -21,6 +22,7 @@ export const HEDGE_TYPES: Record<OilVenue, readonly (readonly [OilHedgeType, str
   binance: [['market', '市价'], ['local-chase', '本地追价']],
   bybit: [['market', '市价']],
   okx: [['market', '市价'], ['local-chase', '本地追价']],
+  variational: [['market', '市价']],
 };
 export const hedgeTypeAllowed = (venue: OilVenue, type: OilHedgeType): boolean => HEDGE_TYPES[venue].some(([key]) => key === type);
 /** The hedge leg's venue of a two-leg form: the one venue of a same-venue pair, the other venue across venues. */
@@ -44,9 +46,11 @@ export function hedgeOrderError(form: { preset: FormPreset; venue: OilVenue; hed
   return /^[1-9]\d{0,2}$/.test(seconds) && Number(seconds) <= 600 ? null : '对冲追价时限须为 1–600 秒的整数';
 }
 
-export const VENUE_LABEL: Record<OilVenue, string> = { binance: 'Binance', bybit: 'Bybit', okx: 'OKX' };
+export const VENUE_LABEL: Record<OilVenue, string> = { binance: 'Binance', bybit: 'Bybit', okx: 'OKX', variational: 'Variational' };
+/** Two-leg presets only allow CEX venues across oil, hynix and gold-oil. */
+export const OIL_TWO_LEG_VENUES: readonly OilVenue[] = ['binance', 'bybit', 'okx'];
 /** Venue order on the page, as the service lists them (contracts.ts VENUES). */
-export const OIL_VENUES: readonly OilVenue[] = ['binance', 'bybit', 'okx'];
+export const OIL_VENUES: readonly OilVenue[] = ['binance', 'bybit', 'okx', 'variational'];
 export const isOilVenue = (value: string): value is OilVenue => (OIL_VENUES as readonly string[]).includes(value);
 /** The hedge venue a cross-venue form falls back to: the one kept if still valid, else the first other configured venue. */
 export const hedgeVenueFor = (venues: readonly OilVenue[], lead: OilVenue, current: OilVenue): OilVenue | null =>
@@ -80,12 +84,23 @@ export function validateSizing(form: { action: 'open' | 'close'; sizing: 'notion
 }
 
 /** Validate the common timeout, slippage, lead/hedge order type, cross-venue, chase limit and batching fields. */
-export function validateCommonIntent(form: CommonDualLegForm, options: { fourLegFn?: string; strictBatch?: boolean } = {}): { ok: ValidatedCommonIntent } | { error: string } {
+export function validateCommonIntent(form: CommonDualLegForm, options: { fourLegFn?: string; strictBatch?: boolean; allowVariational?: boolean } = {}): { ok: ValidatedCommonIntent } | { error: string } {
   const seconds = form.timeoutSeconds.trim();
   if (!INTEGER.test(seconds) || Number(seconds) < 30 || Number(seconds) > 3600) return { error: '最长执行时间须为 30–3600 秒的整数' };
   const bps = form.slippageBps.trim();
   if (bps !== '' && (!INTEGER.test(bps) || Number(bps) > 1000)) return { error: '价格保护须为 1–1000 的整数基点，或留空用默认值' };
-  if (!leadTypeAllowed(form.venue, form.leadOrderType)) return { error: form.leadOrderType === 'chase' ? `追价策略只有 Bybit 支持；${VENUE_LABEL[form.venue]} 首腿请选市价或本地追价` : '本地追价只用于 Binance 或 OKX 首腿；Bybit 首腿请选追价策略' };
+  if (!options.allowVariational && (form.venue === 'variational' || (form.preset === 'cross-exchange' && form.hedgeVenue === 'variational'))) {
+    return { error: `${VENUE_LABEL.variational} 只用于原油四腿组合，不支持当前交易方式` };
+  }
+  if (!leadTypeAllowed(form.venue, form.leadOrderType)) {
+    return {
+      error: form.venue === 'variational'
+        ? 'Variational 只支持市价下单'
+        : form.leadOrderType === 'chase'
+          ? `追价策略只有 Bybit 支持；${VENUE_LABEL[form.venue]} 首腿请选市价或本地追价`
+          : '本地追价只用于 Binance 或 OKX 首腿；Bybit 首腿请选追价策略',
+    };
+  }
   if (form.preset === 'cross-exchange' && form.hedgeVenue === form.venue) return { error: '跨所组合的对冲腿须在另一个交易所' };
   if (options.fourLegFn && form.preset === 'four-leg') return { error: `四腿组合用 ${options.fourLegFn}` };
   const hedgeError = hedgeOrderError(form);

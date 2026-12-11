@@ -46,3 +46,13 @@
 - 定向单测：`node --test test/token-regime.test.ts test/token-regime-alerts.test.ts web/test/token-regime-form.test.mjs test/workspace-nav.test.ts test/read-view.test.ts test/read-token.test.ts test/executor-modules.test.ts`：全部通过（补齐删币竞态断言后已复跑 `pnpm check` 与 `node --test test/token-regime.test.ts` 9/9 通过）。
 - 无头浏览器验收：`node --test web/browser/token-regime.test.mjs web/browser/loading.test.mjs`（`1280×800` 与 `390×844`，生产严格 CSP）：5/5 通过。
 - 平台与外部数据源限制说明：本机 Windows 普通用户环境不覆盖 Linux 安装与 `platform-systemd` 验收，由主线 GitHub Actions CI 完整验证；真实外部公开接口（Binance/OKX/Bybit/Blockscout/DexScreener/DefiLlama）限流与实网表现留待线上运行核实。
+
+## 线上实盘补丁审查（`v0.267.1`）
+
+- **触发问题**：实盘观察池中 BTW（24h `+81.8%`、OI `+4.4%`、CEX 净流出）与 CAP（24h `+29.9%`、OI `+5.8%`、单维度充所 `+$127.4k`）均因状态机死区落入无条件兜底 `downtrend_bottoming`，且首轮仅拉 100 根 `1h` K 线（4.1 天）导致 `14d` 分位与 `7d` 涨跌失真。
+- **独立复审与闭环（`15082572..b667fcf5` -> 补丁提交，4 P1 + 3 P2 全部闭环）**：
+  1. **[P1 · 已闭环]** `web/src/styles.css` 总览冲突警示色从不存在的 `--amber` 修正为 `--warning`。
+  2. **[P1 · 已闭环]** `high_washout` 排除 1h 急拉与 `oiContracting`/`oiSharpDrop`，避免截胡 `dead_cat_bounce` 或输出“OI 未见坍塌”的矛盾文案。
+  3. **[P1 · 已闭环]** 补齐 `-5%..0%` OI 微降拉升与 `pct < 45%` 急拉死区，确保任何高位区间（`>= 65%`）或短时急拉均不再落入 `downtrend_bottoming`。
+  4. **[P1 & P2 · 已闭环]** `feed.ts` 按交易所记录已确认无合约的回补尝试，修复部分交易所未上线时绕过 4h 节流每轮重复拉 100 根历史的问题；全所临时失败时不推进 `lastPerp4hSyncAt`，并为 `4h` 末桶合入实时资金费率。
+  5. **[P2 · 已闭环]** 收紧 `highZoneStrongHold` 口径（排除 `heavyCexInflow` 与弱阴跌）并补齐 BTW/CAP、高位不变量与 4h 节流单测（17/17 通过，浏览器 2/2 通过）。

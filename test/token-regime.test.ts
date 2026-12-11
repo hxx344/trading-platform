@@ -246,41 +246,96 @@ test('状态机高位与主升死区不变量：BTW/CAP 实盘案例绝不落入
   }));
   assert.equal(shortSpan.candidate, 'controlled_markup');
   assert.ok(shortSpan.primaryEvidence.includes('近 4d 分位'));
+
+  // 9. P1 回归：高位回撤 8%-25% 期间出现急拉伴随 OI 缩减 -> 脉冲反抽，不得被 high_washout 截胡
+  const washoutNoHijackBounce = evaluateTokenRegime(baseEvalInput({
+    pricePercentile14d: 75,
+    drawdownFromHighPct: 12,
+    change24hPct: 20,
+    oiChange4hPct: -8,
+    oiChange24hPct: -7,
+  }));
+  assert.equal(washoutNoHijackBounce.candidate, 'dead_cat_bounce');
+
+  // 10. P1 回归：高位回撤期间单维度 OI 骤降 -> 不得输出“OI 趋稳未见坍塌”的矛盾文案
+  const washoutOiDrop = evaluateTokenRegime(baseEvalInput({
+    pricePercentile14d: 75,
+    drawdownFromHighPct: 12,
+    change24hPct: -4,
+    oiChange4hPct: -14,
+    cexNetInflow24hUsd: 0,
+  }));
+  assert.equal(washoutOiDrop.candidate, 'high_washout');
+  assert.ok(washoutOiDrop.primaryEvidence.includes('骤降'), `应如实提示 OI 骤降，实际：${washoutOiDrop.primaryEvidence}`);
+  assert.ok(!washoutOiDrop.primaryEvidence.includes('未见坍塌'));
+
+  // 11. P1 回归：中位拉升 + OI 微幅回落（-5% < OI < 0%）-> 控盘主升 + 冲突保留，不落入阴跌寻底
+  const midSoftOi = evaluateTokenRegime(baseEvalInput({
+    pricePercentile14d: 55,
+    drawdownFromHighPct: 8,
+    change24hPct: 10,
+    aboveShortMa: true,
+    oiChange24hPct: -2,
+    oiChange4hPct: -1.5,
+  }));
+  assert.equal(midSoftOi.candidate, 'controlled_markup');
+  assert.ok(midSoftOi.evidences.some(e => e.id === 'perp-markup-oi-soft' && e.stance === 'conflicting'));
+
+  // 12. P2 回归：高位小幅阴跌伴大额充所与 OI 回落 -> 高位洗盘观察 + 冲突提示，不误标控盘主升
+  const highDriftInflow = evaluateTokenRegime(baseEvalInput({
+    pricePercentile14d: 70,
+    drawdownFromHighPct: 5,
+    change24hPct: -3.9,
+    aboveShortMa: true,
+    oiChange24hPct: -4.5,
+    cexNetInflow24hUsd: 400_000,
+    dexSellShareH1: 0.45,
+  }));
+  assert.equal(highDriftInflow.candidate, 'high_washout');
+  assert.ok(highDriftInflow.evidences.some(e => e.stance === 'conflicting'));
 });
 
-test('4h 14 天回补：避免新加币 1h 仅 4 天窗口导致 14d 分位与 7d 涨跌失真', async () => {
+test('4h 14 天回补与节流：避免 1h 仅 4 天窗口失真，且单所无合约时第二轮不再绕过 4h 节流重复拉 100 根', async () => {
   await withTempDir('tp-tr-4h-window-', async dir => {
-    const t0 = Date.UTC(2026, 11, 12, 0, 0, 0);
+    let clock = Date.UTC(2026, 11, 12, 0, 0, 0);
     const store = createTokenRegimeStore({ dir });
-    store.saveWatchedToken({ id: 'cap', symbol: 'CAP', chains: [] }, t0 - 60_000);
+    store.saveWatchedToken({ id: 'cap', symbol: 'CAP', chains: [] }, clock - 60_000);
 
-    const calledIntervals: string[] = [];
+    const calls: Array<{ interval: string; limit: number }> = [];
     const feed = createTokenRegimeFeed({
       dir,
       store,
-      now: () => t0,
+      now: () => clock,
       clients: {
         fetchBulkPerpMarkets: async () => ({ rows: [], venueStatus: {} }),
         fetchBinanceOpenInterestBatch: async () => new Map(),
-        fetchTokenPerpHistory: async (tokenId, _symbol, interval) => {
-          calledIntervals.push(interval);
+        fetchTokenPerpHistory: async (tokenId, _symbol, interval, limit) => {
+          calls.push({ interval, limit });
           if (interval === '1h') {
             // 仅近 4 天：价格从 0.90 涨至 1.20（若只看 1h 会误判为 14d 分位 100%）
             const bars = Array.from({ length: 96 }, (_, idx) => {
-              const bucketTs = t0 - (95 - idx) * 3_600_000;
+              const bucketTs = clock - (95 - idx) * 3_600_000;
               const price = idx < 72 ? 0.9 + (idx / 72) * 0.1 : 1.0 + ((idx - 72) / 23) * 0.2;
               return { tokenId, exchange: 'binance', interval: '1h' as const, bucketTs, closePrice: price, oiCoin: 1_000_000, oiUsd: 1_000_000 * price, fundingRate8h: 0.0001, volumeUsd: 100_000 };
             });
-            return [{ exchange: 'binance', ok: true, bars, latestOiCoin: 1_000_000, latestFunding8h: 0.0001, error: null }];
+            return [
+              { exchange: 'binance', ok: true, bars, latestOiCoin: 1_000_000, latestFunding8h: 0.0001, error: null },
+              { exchange: 'okx', ok: false, bars: [], latestOiCoin: null, latestFunding8h: null, error: '无 OKX 合约数据' },
+              { exchange: 'bybit', ok: false, bars: [], latestOiCoin: null, latestFunding8h: null, error: '无 Bybit 合约数据' },
+            ];
           }
           if (interval === '4h') {
             // 近 16 天：10 天前曾高见 2.00，当前 1.20 真实 14d 分位约 27%
             const bars = Array.from({ length: 96 }, (_, idx) => {
-              const bucketTs = t0 - (95 - idx) * 4 * 3_600_000;
+              const bucketTs = clock - (95 - idx) * 4 * 3_600_000;
               const price = idx < 40 ? 2.0 : idx < 80 ? 0.9 : 1.2;
               return { tokenId, exchange: 'binance', interval: '4h' as const, bucketTs, closePrice: price, oiCoin: 1_000_000, oiUsd: 1_000_000 * price, fundingRate8h: 0.0001, volumeUsd: 400_000 };
             });
-            return [{ exchange: 'binance', ok: true, bars, latestOiCoin: 1_000_000, latestFunding8h: 0.0001, error: null }];
+            return [
+              { exchange: 'binance', ok: true, bars, latestOiCoin: 1_000_000, latestFunding8h: 0.0001, error: null },
+              { exchange: 'okx', ok: false, bars: [], latestOiCoin: null, latestFunding8h: null, error: '无 OKX 合约数据' },
+              { exchange: 'bybit', ok: false, bars: [], latestOiCoin: null, latestFunding8h: null, error: '无 Bybit 合约数据' },
+            ];
           }
           return [];
         },
@@ -295,11 +350,21 @@ test('4h 14 天回补：避免新加币 1h 仅 4 天窗口导致 14d 分位与 7
     });
     try {
       const state = await feed.pollOnce();
-      assert.ok(calledIntervals.includes('1h') && calledIntervals.includes('4h'), '首轮应同时回补 1h 与 4h 历史');
+      assert.deepEqual(calls, [{ interval: '1h', limit: 100 }, { interval: '4h', limit: 100 }]);
       assert.equal(state.watchlist.length, 1);
       const row = state.watchlist[0]!;
-      // 14d 区间 [0.90, 2.00]，现价 1.20 -> 分位 ~27%（而不是 100%），24h +20% 但 OI 0% 且未到高位
+      // 14d 区间 [0.90, 2.00]，现价 1.20 -> 分位 ~27%（而非 100%），24h +20% 但 OI 0% -> 脉冲反抽（绝不落入阴跌寻底）
+      assert.equal(row.regime, 'dead_cat_bounce');
       assert.ok(row.primaryEvidence.includes('14d 分位 27%'), `期望真实 14d 分位 27%，实际：${row.primaryEvidence}`);
+
+      // 第二轮轮询（1 分钟后）：OKX/Bybit 已明确无合约，1h 应降为 limit=24，且 4h 应被 4 小时节流跳过
+      clock += 60_000;
+      await feed.pollOnce();
+      assert.deepEqual(
+        calls.slice(2),
+        [{ interval: '1h', limit: 24 }],
+        '未上线合约的交易所不得绕过 4h 节流或重复拉取 100 根历史',
+      );
     } finally {
       feed.close();
     }

@@ -1364,7 +1364,7 @@ table.data.module-switch-table td.module-switch-name>small{display:block;margin-
 .aster-desk .token-regime-link-btn{background:transparent;border:0;padding:0;color:var(--accent);cursor:pointer;text-align:left;font-size:.86rem}
 .aster-desk .token-regime-link-btn:hover{text-decoration:underline}
 .aster-desk .token-regime-evidence-cell{max-width:340px;white-space:normal;font-size:.78rem;color:var(--text-secondary);overflow-wrap:anywhere}
-.aster-desk .token-regime-conflict-note{display:block;margin-top:4px;font-size:.72rem;color:var(--amber);line-height:1.35}
+.aster-desk .token-regime-conflict-note{display:block;margin-top:4px;font-size:.72rem;color:var(--warning);line-height:1.35}
 .aster-desk .token-regime-wrap-cell{min-width:160px;white-space:normal;font-size:.78rem;color:var(--text-secondary);overflow-wrap:anywhere}
 .aster-desk .token-regime-btn-group{display:inline-flex;align-items:center;gap:4px}
 .aster-desk .token-regime-form-box,.aster-desk .token-regime-mini-form{display:flex;flex-direction:column;gap:10px;padding:12px;border:1px solid var(--surface-4);border-radius:var(--radius-sm);background:var(--surface-1);min-width:0}

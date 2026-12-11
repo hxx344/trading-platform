@@ -130,6 +130,9 @@ interface TokenRuntimeState {
   lastValuationAt: number;
   lastPerpSyncAt: number;
   lastPerp4hSyncAt: number;
+  /** 记录已尝试首轮 100 根回补的交易所，防止未上线该币的交易所长期为 null 导致绕过节流反复拉 100 根。 */
+  backfill1hAttemptedVenues: Set<string>;
+  backfill4hAttemptedVenues: Set<string>;
 }
 
 function rangeMs(range: DetailTimeRange): number {
@@ -220,6 +223,8 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
         lastValuationAt: 0,
         lastPerpSyncAt: 0,
         lastPerp4hSyncAt: 0,
+        backfill1hAttemptedVenues: new Set(),
+        backfill4hAttemptedVenues: new Set(),
       };
       runtimeByTokenId.set(tokenId, rt);
     }
@@ -1035,18 +1040,24 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
       if (pollSignal.aborted || writeEpoch !== startEpoch) break;
       const rt = getOrInitRuntime(token.id);
 
-      // a) 衍生品历史 K 线 + 按币 OI（1h 为状态机主粒度；按单所独立判断是否缺首轮回补，避免单所限流导致永久少补）
+      // a) 衍生品历史 K 线 + 按币 OI（1h 为状态机主粒度；按单所独立判断是否缺首轮回补，已确认无合约的所不再每轮强制 100 根）
       const venueNeedBackfill = new Map<string, boolean>(
         (['binance', 'okx', 'bybit'] as const).map(ex => [ex, store.getMaxPerpBucketTs(token.id, ex, '1h') === null]),
       );
-      const anyBackfill = [...venueNeedBackfill.values()].some(Boolean);
-      const histLimit = anyBackfill ? 100 : 24;
+      const anyUnattempted1hBackfill = (['binance', 'okx', 'bybit'] as const).some(
+        ex => venueNeedBackfill.get(ex) === true && !rt.backfill1hAttemptedVenues.has(ex),
+      );
+      const histLimit = anyUnattempted1hBackfill ? 100 : 24;
       const histRes = await clients.fetchTokenPerpHistory(token.id, token.symbol, '1h', histLimit, pollSignal);
       if (writeEpoch !== startEpoch) break;
       const liveQ = liveQuotesForSymbol(token.symbol, at);
       const fundingByEx = new Map(liveQ.map(q => [q.exchange, q.fundingRate8h]));
       for (const vr of histRes) {
         rt.lastVenueErrors[vr.exchange] = vr.error;
+        // 仅当接口明确返回数据或“无合约数据”时记为已尝试回补；冷却/临时失败下次仍允许回补
+        if (vr.ok || (vr.error !== null && vr.error.includes('无'))) {
+          rt.backfill1hAttemptedVenues.add(vr.exchange);
+        }
         const bars1hOnly = vr.bars.filter(b => b.interval === '1h');
         if (vr.ok && bars1hOnly.length > 0 && writeEpoch === startEpoch) {
           const lastBar = bars1hOnly[bars1hOnly.length - 1]!;
@@ -1061,18 +1072,37 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
       const venueNeed4hBackfill = new Map<string, boolean>(
         (['binance', 'okx', 'bybit'] as const).map(ex => [ex, store.getMaxPerpBucketTs(token.id, ex, '4h') === null]),
       );
-      const any4hBackfill = [...venueNeed4hBackfill.values()].some(Boolean);
-      const need4hRefresh = any4hBackfill || opts.forceSlow || at - rt.lastPerp4hSyncAt >= 4 * 3_600_000;
+      const any4hInStore = [...venueNeed4hBackfill.values()].some(need => !need);
+      const anyUnattempted4hBackfill = (['binance', 'okx', 'bybit'] as const).some(
+        ex => venueNeed4hBackfill.get(ex) === true && !rt.backfill4hAttemptedVenues.has(ex),
+      );
+      const need4hRefresh =
+        !any4hInStore
+        || rt.lastPerp4hSyncAt === 0
+        || opts.forceSlow
+        || at - rt.lastPerp4hSyncAt >= 4 * 3_600_000;
       if (need4hRefresh && writeEpoch === startEpoch && !pollSignal.aborted) {
-        const hist4hRes = await clients.fetchTokenPerpHistory(token.id, token.symbol, '4h', any4hBackfill ? 100 : 12, pollSignal);
+        const limit4h = !any4hInStore || anyUnattempted4hBackfill ? 100 : 12;
+        const hist4hRes = await clients.fetchTokenPerpHistory(token.id, token.symbol, '4h', limit4h, pollSignal);
         if (writeEpoch !== startEpoch) break;
+        let any4hSuccessOrConclusive = false;
         for (const vr of hist4hRes) {
+          if (vr.ok || (vr.error !== null && vr.error.includes('无'))) {
+            rt.backfill4hAttemptedVenues.add(vr.exchange);
+            any4hSuccessOrConclusive = true;
+          }
           const bars4hOnly = vr.bars.filter(b => b.interval === '4h');
           if (vr.ok && bars4hOnly.length > 0 && writeEpoch === startEpoch) {
+            const lastBar = bars4hOnly[bars4hOnly.length - 1]!;
+            const f8 = fundingByEx.get(vr.exchange) ?? vr.latestFunding8h;
+            if (f8 !== null && lastBar.fundingRate8h === null) lastBar.fundingRate8h = f8;
             store.upsertPerpBars(bars4hOnly, { allowHistoricalBackfill: venueNeed4hBackfill.get(vr.exchange) === true });
           }
         }
-        rt.lastPerp4hSyncAt = at;
+        // 全所临时限流/网络失败时不推进 lastPerp4hSyncAt，避免被推迟整整 4 小时
+        if (any4hSuccessOrConclusive) {
+          rt.lastPerp4hSyncAt = at;
+        }
       }
 
       const curPrice = median(liveQ.map(q => q.price).filter((p): p is number => p !== null && p > 0))

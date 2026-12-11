@@ -129,6 +129,7 @@ interface TokenRuntimeState {
   lastHolderAt: number;
   lastValuationAt: number;
   lastPerpSyncAt: number;
+  lastPerp4hSyncAt: number;
 }
 
 function rangeMs(range: DetailTimeRange): number {
@@ -218,6 +219,7 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
         lastHolderAt: 0,
         lastValuationAt: 0,
         lastPerpSyncAt: 0,
+        lastPerp4hSyncAt: 0,
       };
       runtimeByTokenId.set(tokenId, rt);
     }
@@ -554,30 +556,47 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
 
     const bars1h = store.queryPerpBars(token.id, '1h', at - 30 * 86_400_000, at);
     const buckets1h = aggregateBarsByBucket(bars1h);
-    const latestBucket = buckets1h.at(-1);
+    const bars4h = store.queryPerpBars(token.id, '4h', at - 30 * 86_400_000, at);
+    const buckets4h = aggregateBarsByBucket(bars4h);
+    const latestBucket = buckets1h.at(-1) ?? buckets4h.at(-1);
     const price = median(livePrices) ?? latestBucket?.price ?? null;
 
-    // 14d/30d 区间位置与短均线
-    const validPrices = buckets1h
-      .filter(b => b.bucketTs >= at - 14 * 86_400_000 && b.price !== null)
-      .map(b => b.price!);
-    if (price !== null) validPrices.push(price);
+    // 14d 区间位置（合并 4h 长窗与 1h 近窗，避免新加币 1h 仅 100 根 ≈ 4.1 天失真）与短均线
+    const window14dStart = at - 14 * 86_400_000;
+    const pricePoints14d: Array<{ ts: number; price: number }> = [];
+    for (const b of buckets4h) {
+      if (b.bucketTs >= window14dStart && b.price !== null) pricePoints14d.push({ ts: b.bucketTs, price: b.price });
+    }
+    for (const b of buckets1h) {
+      if (b.bucketTs >= window14dStart && b.price !== null) pricePoints14d.push({ ts: b.bucketTs, price: b.price });
+    }
+    if (price !== null) pricePoints14d.push({ ts: at, price });
 
     let pricePercentile14d: number | null = null;
     let drawdownFromHighPct: number | null = null;
     let gainFromLowPct: number | null = null;
-    if (validPrices.length >= 4 && price !== null) {
-      const low = Math.min(...validPrices);
-      const high = Math.max(...validPrices);
+    let priceSpanDays: number | null = null;
+    if (pricePoints14d.length >= 4 && price !== null) {
+      let low = Infinity;
+      let high = -Infinity;
+      let minTs = Infinity;
+      let maxTs = -Infinity;
+      for (const p of pricePoints14d) {
+        if (p.price < low) low = p.price;
+        if (p.price > high) high = p.price;
+        if (p.ts < minTs) minTs = p.ts;
+        if (p.ts > maxTs) maxTs = p.ts;
+      }
       pricePercentile14d = high > low ? ((price - low) / (high - low)) * 100 : 50;
       drawdownFromHighPct = high > 0 ? Math.max(0, ((high - price) / high) * 100) : 0;
       gainFromLowPct = low > 0 ? ((price - low) / low) * 100 : 0;
+      priceSpanDays = Math.min(14, Math.max(0, (maxTs - minTs) / 86_400_000));
     }
 
-    const findBucketAt = (targetMs: number, tolMs: number) => {
+    const findBucketAt = (list: readonly (typeof buckets1h)[number][], targetMs: number, tolMs: number) => {
       let best: (typeof buckets1h)[number] | null = null;
       let diff = Infinity;
-      for (const b of buckets1h) {
+      for (const b of list) {
         const d = Math.abs(b.bucketTs - targetMs);
         if (d <= tolMs && d < diff) {
           diff = d;
@@ -587,10 +606,10 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
       return best;
     };
 
-    const b1h = findBucketAt(at - 3_600_000, 90 * 60_000);
-    const b4h = findBucketAt(at - 4 * 3_600_000, 2 * 3_600_000);
-    const b24h = findBucketAt(at - 24 * 3_600_000, 4 * 3_600_000);
-    const b7d = findBucketAt(at - 7 * 86_400_000, 12 * 3_600_000);
+    const b1h = findBucketAt(buckets1h, at - 3_600_000, 90 * 60_000);
+    const b4h = findBucketAt(buckets1h, at - 4 * 3_600_000, 2 * 3_600_000) ?? findBucketAt(buckets4h, at - 4 * 3_600_000, 3 * 3_600_000);
+    const b24h = findBucketAt(buckets1h, at - 24 * 3_600_000, 4 * 3_600_000) ?? findBucketAt(buckets4h, at - 24 * 3_600_000, 6 * 3_600_000);
+    const b7d = findBucketAt(buckets1h, at - 7 * 86_400_000, 12 * 3_600_000) ?? findBucketAt(buckets4h, at - 7 * 86_400_000, 12 * 3_600_000);
 
     const pctDiff = (prev: number | null | undefined) =>
       price !== null && prev !== null && prev !== undefined && prev > 0 ? ((price - prev) / prev) * 100 : null;
@@ -716,13 +735,14 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
       now: at,
       price,
       pricePercentile14d,
+      priceSpanDays,
       drawdownFromHighPct,
       gainFromLowPct,
       change1hPct,
       change24hPct,
       change7dPct,
       aboveShortMa,
-      historyBarsCount: buckets1h.length,
+      historyBarsCount: Math.max(buckets1h.length, buckets4h.length),
       oiSharedVenues,
       oiChange1hPct: cmp1h.changePct,
       oiChange4hPct: cmp4h.changePct,
@@ -1027,14 +1047,33 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
       const fundingByEx = new Map(liveQ.map(q => [q.exchange, q.fundingRate8h]));
       for (const vr of histRes) {
         rt.lastVenueErrors[vr.exchange] = vr.error;
-        if (vr.ok && vr.bars.length > 0 && writeEpoch === startEpoch) {
-          const lastBar = vr.bars[vr.bars.length - 1]!;
+        const bars1hOnly = vr.bars.filter(b => b.interval === '1h');
+        if (vr.ok && bars1hOnly.length > 0 && writeEpoch === startEpoch) {
+          const lastBar = bars1hOnly[bars1hOnly.length - 1]!;
           const f8 = fundingByEx.get(vr.exchange) ?? vr.latestFunding8h;
           if (f8 !== null && lastBar.fundingRate8h === null) lastBar.fundingRate8h = f8;
-          store.upsertPerpBars(vr.bars, { allowHistoricalBackfill: venueNeedBackfill.get(vr.exchange) === true });
+          store.upsertPerpBars(bars1hOnly, { allowHistoricalBackfill: venueNeedBackfill.get(vr.exchange) === true });
         }
       }
       rt.lastPerpSyncAt = at;
+
+      // a2) 同步 4h 历史（首轮回补 100 根 ≈ 16.7 天，供真实 14d 分位、7d 涨跌与 4h 叠图使用；稳态每 4 小时增量补 12 根）
+      const venueNeed4hBackfill = new Map<string, boolean>(
+        (['binance', 'okx', 'bybit'] as const).map(ex => [ex, store.getMaxPerpBucketTs(token.id, ex, '4h') === null]),
+      );
+      const any4hBackfill = [...venueNeed4hBackfill.values()].some(Boolean);
+      const need4hRefresh = any4hBackfill || opts.forceSlow || at - rt.lastPerp4hSyncAt >= 4 * 3_600_000;
+      if (need4hRefresh && writeEpoch === startEpoch && !pollSignal.aborted) {
+        const hist4hRes = await clients.fetchTokenPerpHistory(token.id, token.symbol, '4h', any4hBackfill ? 100 : 12, pollSignal);
+        if (writeEpoch !== startEpoch) break;
+        for (const vr of hist4hRes) {
+          const bars4hOnly = vr.bars.filter(b => b.interval === '4h');
+          if (vr.ok && bars4hOnly.length > 0 && writeEpoch === startEpoch) {
+            store.upsertPerpBars(bars4hOnly, { allowHistoricalBackfill: venueNeed4hBackfill.get(vr.exchange) === true });
+          }
+        }
+        rt.lastPerp4hSyncAt = at;
+      }
 
       const curPrice = median(liveQ.map(q => q.price).filter((p): p is number => p !== null && p > 0))
         ?? histRes.find(v => v.bars.length > 0)?.bars.at(-1)?.closePrice

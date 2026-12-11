@@ -130,7 +130,7 @@ test('6 阶段状态机：精准识别全部 6 阶段 + 样本不足 + 假内部
   }));
   assert.equal(bounce.candidate, 'dead_cat_bounce');
 
-  // 6. 阴跌寻底（兜底）
+  // 6. 阴跌寻底（仅中低位弱势下行或无共振钝化）
   const down = evaluateTokenRegime(baseEvalInput({
     pricePercentile14d: 12,
     drawdownFromHighPct: 60,
@@ -141,6 +141,169 @@ test('6 阶段状态机：精准识别全部 6 阶段 + 样本不足 + 假内部
     fundingRate8h: -0.00005,
   }));
   assert.equal(down.candidate, 'downtrend_bottoming');
+});
+
+test('状态机高位与主升死区不变量：BTW/CAP 实盘案例绝不落入阴跌寻底且保留冲突警示', () => {
+  // 1. 复现 BTW 实盘：14d 分位 100%、24h +81.8%、OI +4.4%（温和抬升）、负费率 -0.012%、CEX 净流出 -$23.6k
+  const btw = evaluateTokenRegime(baseEvalInput({
+    symbol: 'BTW',
+    pricePercentile14d: 100,
+    drawdownFromHighPct: 0,
+    gainFromLowPct: 120,
+    change24hPct: 81.8,
+    aboveShortMa: true,
+    oiChange24hPct: 4.4,
+    oiChange4hPct: 2.1,
+    fundingRate8h: -0.00012,
+    cexNetInflow24hUsd: -23_600,
+    dexSellShareH1: 0.464,
+  }));
+  assert.equal(btw.candidate, 'controlled_markup');
+  assert.ok(btw.evidences.some(e => e.id === 'perp-markup-neg-funding'), '负费率拉升应提示轧空延续燃料');
+
+  // 2. 复现 CAP 实盘：14d 分位 82%、24h +29.9%、OI +5.8%、单维度大额充所 +$127.4k（未凑满派发预警 2 条）
+  const cap = evaluateTokenRegime(baseEvalInput({
+    symbol: 'CAP',
+    pricePercentile14d: 82,
+    drawdownFromHighPct: 4,
+    gainFromLowPct: 65,
+    change24hPct: 29.9,
+    aboveShortMa: true,
+    oiChange24hPct: 5.8,
+    fundingRate8h: 0.0004,
+    cexNetInflow24hUsd: 127_400,
+    cexInflow1hUsd: 127_400,
+    dexSellShareH1: 0.453,
+  }));
+  assert.equal(cap.candidate, 'controlled_markup');
+  assert.ok(
+    cap.evidences.some(e => e.stance === 'conflicting' && e.summary.includes('谨防高位边拉边派发')),
+    '拉升伴随单维度大额充所应保留冲突警示，而非误归阴跌寻底',
+  );
+
+  // 3. 高位强势横盘整理（分位 85%、回撤 3%、24h +1%）-> 控盘主升，绝不落入阴跌
+  const highHold = evaluateTokenRegime(baseEvalInput({
+    pricePercentile14d: 85,
+    drawdownFromHighPct: 3,
+    change24hPct: 1.0,
+    aboveShortMa: true,
+    oiChange24hPct: 1.5,
+  }));
+  assert.equal(highHold.candidate, 'controlled_markup');
+
+  // 4. 高位洗盘期间单维度充所（未达派发预警）-> 高位洗盘 + 冲突保留，绝不落入阴跌
+  const washInflow = evaluateTokenRegime(baseEvalInput({
+    pricePercentile14d: 74,
+    drawdownFromHighPct: 14,
+    change24hPct: -3.2,
+    cexNetInflow24hUsd: 180_000,
+    oiChange4hPct: -2,
+    dexSellShareH1: 0.48,
+  }));
+  assert.equal(washInflow.candidate, 'high_washout');
+  assert.ok(washInflow.evidences.some(e => e.stance === 'conflicting' && e.id === 'onchain-washout-conflict-inflow'));
+
+  // 5. 高位空头平仓主导的急拉（24h +22% 但 OI -8%）-> 脉冲反抽
+  const hollowHigh = evaluateTokenRegime(baseEvalInput({
+    pricePercentile14d: 85,
+    drawdownFromHighPct: 2,
+    change24hPct: 22,
+    oiChange4hPct: -8,
+    oiChange24hPct: -7,
+  }));
+  assert.equal(hollowHigh.candidate, 'dead_cat_bounce');
+
+  // 6. 无链上绑定的低位空心急拉（24h +14%、OI -7%）-> 脉冲反抽
+  const hollowLowNoChain = evaluateTokenRegime(baseEvalInput({
+    pricePercentile14d: 35,
+    drawdownFromHighPct: 40,
+    change24hPct: 14,
+    oiChange4hPct: -7,
+    hasOnchainBinding: false,
+    cexNetInflow24hUsd: null,
+    cexInflow1hUsd: null,
+    dexSellShareH1: null,
+  }));
+  assert.equal(hollowLowNoChain.candidate, 'dead_cat_bounce');
+
+  // 7. 高位（>=65%）短线略破均线整固 -> 高位洗盘观察，绝不落入阴跌寻底
+  const highDip = evaluateTokenRegime(baseEvalInput({
+    pricePercentile14d: 72,
+    drawdownFromHighPct: 4,
+    change24hPct: -3.5,
+    aboveShortMa: false,
+    oiChange24hPct: -2,
+  }));
+  assert.equal(highDip.candidate, 'high_washout');
+
+  // 8. 历史跨度不足 13 天时，证据文案如实标注实际天数而非硬写 14d
+  const shortSpan = evaluateTokenRegime(baseEvalInput({
+    pricePercentile14d: 90,
+    priceSpanDays: 4,
+    drawdownFromHighPct: 1,
+    change24hPct: 25,
+    oiChange24hPct: 8,
+  }));
+  assert.equal(shortSpan.candidate, 'controlled_markup');
+  assert.ok(shortSpan.primaryEvidence.includes('近 4d 分位'));
+});
+
+test('4h 14 天回补：避免新加币 1h 仅 4 天窗口导致 14d 分位与 7d 涨跌失真', async () => {
+  await withTempDir('tp-tr-4h-window-', async dir => {
+    const t0 = Date.UTC(2026, 11, 12, 0, 0, 0);
+    const store = createTokenRegimeStore({ dir });
+    store.saveWatchedToken({ id: 'cap', symbol: 'CAP', chains: [] }, t0 - 60_000);
+
+    const calledIntervals: string[] = [];
+    const feed = createTokenRegimeFeed({
+      dir,
+      store,
+      now: () => t0,
+      clients: {
+        fetchBulkPerpMarkets: async () => ({ rows: [], venueStatus: {} }),
+        fetchBinanceOpenInterestBatch: async () => new Map(),
+        fetchTokenPerpHistory: async (tokenId, _symbol, interval) => {
+          calledIntervals.push(interval);
+          if (interval === '1h') {
+            // 仅近 4 天：价格从 0.90 涨至 1.20（若只看 1h 会误判为 14d 分位 100%）
+            const bars = Array.from({ length: 96 }, (_, idx) => {
+              const bucketTs = t0 - (95 - idx) * 3_600_000;
+              const price = idx < 72 ? 0.9 + (idx / 72) * 0.1 : 1.0 + ((idx - 72) / 23) * 0.2;
+              return { tokenId, exchange: 'binance', interval: '1h' as const, bucketTs, closePrice: price, oiCoin: 1_000_000, oiUsd: 1_000_000 * price, fundingRate8h: 0.0001, volumeUsd: 100_000 };
+            });
+            return [{ exchange: 'binance', ok: true, bars, latestOiCoin: 1_000_000, latestFunding8h: 0.0001, error: null }];
+          }
+          if (interval === '4h') {
+            // 近 16 天：10 天前曾高见 2.00，当前 1.20 真实 14d 分位约 27%
+            const bars = Array.from({ length: 96 }, (_, idx) => {
+              const bucketTs = t0 - (95 - idx) * 4 * 3_600_000;
+              const price = idx < 40 ? 2.0 : idx < 80 ? 0.9 : 1.2;
+              return { tokenId, exchange: 'binance', interval: '4h' as const, bucketTs, closePrice: price, oiCoin: 1_000_000, oiUsd: 1_000_000 * price, fundingRate8h: 0.0001, volumeUsd: 400_000 };
+            });
+            return [{ exchange: 'binance', ok: true, bars, latestOiCoin: 1_000_000, latestFunding8h: 0.0001, error: null }];
+          }
+          return [];
+        },
+        scanErc20Transfers: async () => ({ ok: true, events: [], lastBlock: 1, lastBlockHash: null, reorgDetected: false, truncated: false, endpointLabel: 'mock', error: null }),
+        fetchHolders: async () => ({ ok: true, sourceMode: 'rpc_multicall3', totalSupply: null, holders: [], error: null, blockscoutCooldownUntil: null }),
+        fetchDexScreenerBatch: async () => ({ byAddress: new Map(), error: null }),
+        fetchLlamaValuation: async () => ({ ok: true, tvlUsd: null, fdvUsd: null, mcapUsd: null, source: 'mock', error: null }),
+        searchCandidates: async q => ({ query: q, contracts: [], protocols: [], errors: [] }),
+        getCooldownSnapshot: () => ({}),
+        close: async () => {},
+      },
+    });
+    try {
+      const state = await feed.pollOnce();
+      assert.ok(calledIntervals.includes('1h') && calledIntervals.includes('4h'), '首轮应同时回补 1h 与 4h 历史');
+      assert.equal(state.watchlist.length, 1);
+      const row = state.watchlist[0]!;
+      // 14d 区间 [0.90, 2.00]，现价 1.20 -> 分位 ~27%（而不是 100%），24h +20% 但 OI 0% 且未到高位
+      assert.ok(row.primaryEvidence.includes('14d 分位 27%'), `期望真实 14d 分位 27%，实际：${row.primaryEvidence}`);
+    } finally {
+      feed.close();
+    }
+  });
 });
 
 test('防抖状态机：常规切换需连续 2 轮，高危派发（充所+OI骤降）0 延迟立即迁移', () => {

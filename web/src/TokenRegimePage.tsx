@@ -894,7 +894,13 @@ export function TokenRegimePage({ tokenId: routeTokenId, onExpired }: Props) {
                           </small>
                         ) : null}
                       </td>
-                      <td className="token-regime-evidence-cell">{item.primaryEvidence}</td>
+                      <td className="token-regime-evidence-cell">
+                        <div>{item.primaryEvidence}</div>
+                        {(() => {
+                          const conflict = item.evidences.find(e => e.stance === 'conflicting');
+                          return conflict ? <small className="token-regime-conflict-note">{conflict.summary}</small> : null;
+                        })()}
+                      </td>
                       <td className={`mono ${signTone(item.change24hPct)}`}>{fmtSignedPct(item.change24hPct, 1)}</td>
                       <td className={`mono ${signTone(item.fundingRate8h)}`}>{fmtFunding8h(item.fundingRate8h)}</td>
                       <td className={`mono ${signTone(item.oiChange24hPct)}`}>

@@ -6,6 +6,8 @@ import { useCoarseNow, useLiveResource } from './use-live-resource.ts';
 
 const STAGES: Record<LabStage, string> = { sync: '同步中', replay: '回放中', review: '复核中', done: '已完成', blocked: '受阻' };
 const HOUR = 3_600_000;
+const CHECK_MINUTES = 15;
+const LATE_MINUTES = 2 * CHECK_MINUTES;
 const stamp = (at: number) => new Date(at + 8 * HOUR).toISOString().slice(0, 19).replace('T', ' ');
 const count = (n: number) => n.toLocaleString('zh-CN');
 const amount = (n: number) => n !== 0 && Math.abs(n) < 0.0001 ? n.toPrecision(3)
@@ -66,7 +68,7 @@ function outcome(round: LabRound) {
 
 function Overview({ snapshot, now, old }: { snapshot: LabSnapshot; now: number; old: boolean }) {
   const { version, iteration } = snapshot;
-  const late = iteration && now - iteration.at > 6 * HOUR;
+  const late = iteration && now - iteration.at > LATE_MINUTES * 60_000;
   const latest = iteration?.rounds[0];
   const result = latest && outcome(latest);
   return <>
@@ -81,7 +83,7 @@ function Overview({ snapshot, now, old }: { snapshot: LabSnapshot; now: number; 
           {iteration ? STAGES[iteration.stage] : '等待进度'}
         </strong>
         {iteration && <small>收到进度 {stamp(iteration.at)}</small>}
-        <small>本机约每 6 小时一轮</small>
+        <small>本机约每 {CHECK_MINUTES} 分钟检查一次</small>
       </div>
       <div><span><ClipboardCheck size={16} aria-hidden />最新验证{latest && ' · ' + (latest.kind === 'performance' ? '本机性能' : '模拟回放') + ' r' + latest.version}</span>
         <strong>{result?.title ?? '暂无验证结果'}</strong>
@@ -89,7 +91,7 @@ function Overview({ snapshot, now, old }: { snapshot: LabSnapshot; now: number; 
         {latest && <small>数据截至 {stamp(latest.to)}</small>}
       </div>
     </div>
-    {late && <Callout tone="warning">进度超过 6 小时未更新，当前阶段尚未确认。</Callout>}
+    {late && <Callout tone="warning">进度超过 {LATE_MINUTES} 分钟未更新，当前阶段尚未确认。</Callout>}
   </>;
 }
 

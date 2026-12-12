@@ -71,9 +71,15 @@ for (const size of [viewport, mobile]) test('研究室迭代状态、时效、�
   await replayTable.getByText('-1.75', { exact: true }).waitFor();
   assert.equal(await panel.getByText(/保留上次快照/).count(), 0);
   await panel.getByText(/模拟盈利 0 个.*亏损 1 个/).waitFor();
-  view = { now: now + 22_000_000, state: 'ok', snapshot: { ...snapshot, stream: { ...snapshot.stream, from: now + 21_985_000, to: now + 22_000_000 } } };
-  await refresh.click();
-  await panel.getByText(/进度超过 6 小时未更新/).waitFor();
+  await panel.getByText('本机约每 15 分钟检查一次').waitFor();
+  for (const minutes of [29, 31]) {
+    const at = now + minutes * 60_000;
+    view = { now: at, state: 'ok', snapshot: { ...snapshot, stream: { ...snapshot.stream, from: at - 15_000, to: at } } };
+    await refresh.click();
+    await panel.getByText('平台查询 2026-12-12 20:' + (18 + minutes) + ':00').waitFor();
+    assert.equal(await panel.getByText(/进度超过 30 分钟未更新/).count(), minutes > 30 ? 1 : 0);
+    assert.equal(await panel.getByText(/采集已过期/).count(), 0);
+  }
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth), 0);
   if (size === viewport) {
     await page.clock.install();

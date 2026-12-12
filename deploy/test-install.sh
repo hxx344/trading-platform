@@ -49,7 +49,8 @@ if [[ $part == 6 || $part == 8 ]]; then
   trap 'exit 129' HUP
   trap 'exit 130' INT
   trap 'exit 143' TERM
-  trap 'trap "" HUP INT TERM; wait_install_batches; rm -rf "$tmp"' EXIT
+  # A signal may arrive after spawning a batch but before its PID is appended.
+  trap 'trap "" HUP INT TERM; wait_install_batches; wait; rm -rf "$tmp"' EXIT
 fi
 # The packages built from modified copies are fixtures and their compression level is not under test: gzip -9 spends
 # over two seconds on each, mostly on the Lighter signer. The first package keeps the production packager as it is.

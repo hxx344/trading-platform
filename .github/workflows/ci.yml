@@ -78,14 +78,14 @@ jobs:
       - run: shellcheck deploy/*.sh
       - run: python3 -I -B deploy/main-watch/test_main_watch.py
 
-  # deploy/test-install.sh in its eight independent parts; each starts from its own first install.
+  # Each part uses its own mktemp sandbox. Pair shorter parts on a runner after one setup/build.
   install:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        part: ${{ fromJSON(inputs.install_full && '["all"]' || '[1,2,3,4,5,6,7,8]') }}
+        part: ${{ fromJSON(inputs.install_full && '["all"]' || '["1+4","2+7","3+5","6","8"]') }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -93,12 +93,30 @@ jobs:
       - uses: ./.github/actions/setup
       # The package and its config check include the built page.
       - run: npm run build:web
-      - if: matrix.part != 'all'
-        run: bash deploy/test-install.sh ${{ matrix.part }}
+      - name: Run deploy/test-install.sh ${{ matrix.part }}
+        if: matrix.part != 'all'
+        env:
+          PARTS: ${{ matrix.part }}
+        run: |
+          IFS=+ read -ra parts <<< "$PARTS"
+          pids=()
+          for part in "${parts[@]}"; do
+            bash deploy/test-install.sh "$part" >"$RUNNER_TEMP/install-$part.log" 2>&1 &
+            pids+=("$!")
+          done
+          rc=0
+          for i in "${!parts[@]}"; do
+            part=${parts[i]}
+            wait "${pids[i]}" || rc=1
+            echo "::group::install ($part)"
+            cat "$RUNNER_TEMP/install-$part.log"
+            echo '::endgroup::'
+          done
+          exit "$rc"
       - if: matrix.part == 'all'
         run: bash deploy/test-install.sh
       - name: 独立 XYZ–IO 原型安装、导入与脱离平台运行
-        if: matrix.part == 8 || matrix.part == 'all'
+        if: matrix.part == '8' || matrix.part == 'all'
         run: bash deploy/test-xyz-lab.sh
 
   platform-plan:
@@ -239,8 +257,8 @@ jobs:
 
   # All shards download the single immutable duration snapshot frozen by platform-plan, so concurrent cache updates or
   # `--failed` reruns never split a test file across different shard tables.
-  # Regular concurrency stays within 20 slots (Wave 1: check + lint + platform-plan + 2 watch + 8 install = 13;
-  # Wave 2 after platform-plan finishes: 12 + 2 web-browser + 6 test = 20).
+  # Allow two slots for the simultaneous tag workflow (ci + build). Regular main starts with 10 jobs
+  # (check, lint, platform-plan, 2 watch, 5 install). After platform-plan: 9 + 3 web-browser + 6 test = 18.
   test:
     needs: platform-plan
     runs-on: ubuntu-24.04
@@ -275,7 +293,7 @@ jobs:
           retention-days: 1
           if-no-files-found: ignore
 
-  # Headless Chrome acceptance runs in 2 balanced shards at concurrency=2 using the same immutable duration snapshot.
+  # Headless Chrome acceptance runs in 3 balanced shards at concurrency=2 using the same immutable duration snapshot.
   web-browser:
     name: web-browser (${{ matrix.shard }})
     needs: platform-plan
@@ -284,7 +302,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2]
+        shard: [1, 2, 3]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -298,7 +316,7 @@ jobs:
       - id: browser
         name: 前端组件交错、注销恢复与生产首屏预算（替身 Chrome）
         env:
-          BROWSER_SHARD: ${{ matrix.shard }}/2
+          BROWSER_SHARD: ${{ matrix.shard }}/3
           TP_WEB_BASELINE_REPORT: ${{ runner.temp }}/web-loading-baseline.json
           TEST_DURATIONS_FILE: ${{ runner.temp }}/ci-cache/test-durations-snapshot.json
           TEST_TIMINGS_OUT: ${{ runner.temp }}/timings-browser-${{ matrix.shard }}.json

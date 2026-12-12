@@ -828,7 +828,7 @@ run_revocation_batch() {
 if [[ $part == all ]]; then
   run_revocation_batch "$revocation" ok fallback unconfirmed final-error missing-candidate missing-fallback receipt-sync
 else
-  # Part 6 runs alone in CI: split the 7 independent revocation outcomes across 2 isolated sandboxes to keep it ~25s.
+  # Balance the 7 independent outcomes by installer invocations (including recovery) across isolated sandboxes.
   rev_sandbox() {
     local name=$1; shift
     local sb="$tmp/rev-$name"
@@ -876,13 +876,14 @@ else
     } >"$sb/batch.log" 2>&1
   }
   rev_sandbox a ok fallback unconfirmed & rev_pid_a=$!
-  rev_sandbox b final-error missing-candidate missing-fallback receipt-sync & rev_pid_b=$!
-  rev_rc_a=0; wait "$rev_pid_a" || rev_rc_a=$?
-  rev_rc_b=0; wait "$rev_pid_b" || rev_rc_b=$?
-  for sb_log in "$tmp/rev-a/batch.log" "$tmp/rev-b/batch.log"; do
+  rev_sandbox b final-error missing-candidate & rev_pid_b=$!
+  rev_sandbox c missing-fallback receipt-sync & rev_pid_c=$!
+  for rev_pid in "$rev_pid_a" "$rev_pid_b" "$rev_pid_c"; do
+    wait "$rev_pid" || failures=$((failures + 1))
+  done
+  for sb_log in "$tmp/rev-a/batch.log" "$tmp/rev-b/batch.log" "$tmp/rev-c/batch.log"; do
     if [[ -f "$sb_log" ]]; then cat "$sb_log"; fi
   done
-  failures=$((failures + rev_rc_a + rev_rc_b))
 fi
 "$TP_NODE_BIN" -e 'const fs = require("fs"), p = process.argv[1], c = JSON.parse(fs.readFileSync(p, "utf8")); c.host = "100.64.0.5"; fs.writeFileSync(p, JSON.stringify(c, null, 2));' "$TP_CONF_DIR/config.json"
 run --package "$tmp/b" && status=0 || status=$?

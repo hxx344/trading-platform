@@ -23,6 +23,8 @@ export class MevWorkerOutcomeUnknown extends Error {
 }
 
 export interface MevWorkerAlert {
+  /** Absent on older v1 workers which drained alerts on read. */
+  id?: string;
   key: string;
   text: string;
   at: number;
@@ -41,4 +43,5 @@ export interface MevWorkerStatusPayload {
   headBlock: number | null;
   rpcError: string | null;
   alerts: MevWorkerAlert[];
+  droppedAlerts?: number;
 }

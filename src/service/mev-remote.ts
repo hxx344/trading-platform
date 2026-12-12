@@ -56,7 +56,12 @@ export function openRemoteMev(options: RemoteMevOptions): MevManager {
   let lastOperator: string | null = null;
   let lastOwner: string | null = null;
   let lastInstanceId: string | null = null;
-  let lastOkAt = 0;
+  let lastHeartbeatAt: number | null = null;
+  let lastStateAt: number | null = null;
+  let stateFailureSince: number | null = null;
+  let stateAlerted = false;
+  let stateError: string | null = null;
+  const receivedIds = new Set<string>();
   let offlineSince: number | null = null;
   let offlineAlerted = false;
   let incompatible = false;
@@ -117,6 +122,7 @@ export function openRemoteMev(options: RemoteMevOptions): MevManager {
       throw new MevError(503, 'mev_worker_unavailable', `远端 MEV Worker 不可达（${urlHost}）：${msg}`);
     }
 
+    params.extraSignal?.throwIfAborted();
     const protoHeader = res.headers.get(MEV_WORKER_HEADERS.protocol);
     if (protoHeader !== null && protoHeader.trim() !== String(MEV_WORKER_PROTOCOL_VERSION)) {
       incompatible = true;
@@ -132,8 +138,6 @@ export function openRemoteMev(options: RemoteMevOptions): MevManager {
       });
     }
     if (protoHeader !== null) incompatible = false;
-    const inst = res.headers.get(MEV_WORKER_HEADERS.instance);
-    if (inst) lastInstanceId = inst;
 
     let parsed: unknown;
     try {
@@ -163,16 +167,30 @@ export function openRemoteMev(options: RemoteMevOptions): MevManager {
       throw new MevError(res.status, code, message);
     }
 
-    lastOkAt = now();
-    lastError = null;
-    if (offlineSince !== null) {
-      if (offlineAlerted) {
-        say(`mev:worker-online:${lastOkAt}`, `【ETH MEV 远端节点已恢复】${config.workerId ?? urlHost} 重新连通主平台`);
-      }
-      offlineSince = null;
-      offlineAlerted = false;
-    }
     return parsed as T;
+  }
+
+  async function receiveAlerts(status: MevWorkerStatusPayload, signal: AbortSignal): Promise<string[]> {
+    const ids: string[] = [];
+    for (const alert of status.alerts) {
+      if (signal.aborted) break;
+      try {
+        // notifyOnce commits its receipt and outbox row together. A duplicate receipt is also safe to acknowledge.
+        if (!alert.id || !receivedIds.has(alert.id)) await options.notify(alert.key, alert.text);
+        if (alert.id) {
+          ids.push(alert.id);
+          receivedIds.add(alert.id);
+          if (receivedIds.size > 128) receivedIds.delete(receivedIds.values().next().value!);
+        }
+      } catch {
+        options.log('mev-remote: Worker 告警入队失败，未确认接收');
+      }
+    }
+    if (!signal.aborted && (status.droppedAlerts ?? 0) > 0) {
+      say(`mev:worker-alert-overflow:${status.instanceId}:${status.droppedAlerts}`,
+        `【ETH MEV 告警积压】远端节点已淘汰 ${status.droppedAlerts} 条未确认告警，请核对节点日志`);
+    }
+    return ids;
   }
 
   function invalidatePolls(): void {
@@ -187,24 +205,58 @@ export function openRemoteMev(options: RemoteMevOptions): MevManager {
     const localAbort = new AbortController();
     pollAbort = localAbort;
     const at = now();
+    let heartbeatOk = false;
+    let receipt: { instanceId: string; ids: string[] } | null = null;
     try {
       const status = await requestWorker<MevWorkerStatusPayload>({
         method: 'GET', path: '/worker/v1/status', timeoutMs: READ_TIMEOUT_MS, extraSignal: localAbort.signal,
       });
       if (epoch !== pollEpoch || shut) return;
+      if (!status?.instanceId || !Array.isArray(status.alerts)) throw new Error('远端心跳数据无效');
+      heartbeatOk = true;
+      lastHeartbeatAt = now();
+      lastInstanceId = status.instanceId;
+      lastError = null;
+      if (offlineAlerted) say(`mev:worker-online:${lastHeartbeatAt}`, `【ETH MEV 远端节点已恢复】${config.workerId ?? urlHost} 重新连通主平台`);
+      offlineSince = null;
+      offlineAlerted = false;
       if (status.operator) lastOperator = status.operator;
       if (status.owner) lastOwner = status.owner;
-      for (const alert of status.alerts ?? []) say(alert.key, alert.text);
+      const ids = await receiveAlerts(status, localAbort.signal);
+      if (epoch !== pollEpoch || shut) return;
+      if (ids.length) receipt = { instanceId: status.instanceId, ids };
       const state = await requestWorker<Record<string, unknown>>({
         method: 'GET', path: '/worker/v1/state', timeoutMs: READ_TIMEOUT_MS, extraSignal: localAbort.signal,
       });
       if (epoch !== pollEpoch || shut) return;
+      const stage = (state?.setup as Partial<MevSetupView> | undefined)?.stage;
+      const worker = state?.worker as Partial<MevStateView['worker']> | undefined;
+      const setupOnly = state?.mode === undefined && (stage === 'none' || stage === 'wallet' || stage === 'deploying');
+      if (!setupOnly && !((state?.mode === 'live' || state?.mode === 'observe') && state.settings
+        && typeof state.settings === 'object' && !Array.isArray(state.settings) && worker?.status && worker.stale === false)) {
+        throw new Error('远端完整状态缺失或无效');
+      }
       lastState = state;
+      lastStateAt = now();
+      stateError = null;
+      stateFailureSince = null;
+      if (stateAlerted) say(`mev:state-online:${lastStateAt}`, `【ETH MEV 完整状态已恢复】${config.workerId ?? urlHost} 已取得最新快照`);
+      stateAlerted = false;
       if (typeof state.operator === 'string') lastOperator = state.operator;
       if (typeof state.owner === 'string') lastOwner = state.owner;
     } catch (err) {
       // L089：被更新的写操作或新一轮轮询淘汰的迟到失败不得污染最新在线状态
       if (epoch !== pollEpoch || shut) return;
+      if (heartbeatOk) {
+        stateError = `完整状态读取失败：${sanitizeEthError(err)}`;
+        stateFailureSince ??= at;
+        if (!stateAlerted && now() - stateFailureSince >= OFFLINE_ALERT_MS) {
+          stateAlerted = true;
+          options.log(`mev-remote: ${urlHost} ${stateError}`);
+          say(`mev:state-failed:${stateFailureSince}`, `【ETH MEV 完整状态读取失败】${config.workerId ?? urlHost} 心跳正常，已超过 30 秒未能取得完整快照`);
+        }
+        return;
+      }
       lastError = sanitizeEthError(err);
       if (offlineSince === null) offlineSince = at;
       if (!offlineAlerted && at - offlineSince >= OFFLINE_ALERT_MS) {
@@ -213,14 +265,23 @@ export function openRemoteMev(options: RemoteMevOptions): MevManager {
         say(`mev:worker-offline:${offlineSince}`, `【ETH MEV 远端节点失联】${config.workerId ?? urlHost} 已无法连接（${lastError}），请检查节点机与网络`);
       }
     } finally {
+      if (receipt && epoch === pollEpoch && !shut) {
+        try {
+          await requestWorker({ method: 'POST', path: '/worker/v1/alerts/ack', body: receipt, timeoutMs: READ_TIMEOUT_MS, extraSignal: localAbort.signal });
+        } catch {
+          if (!localAbort.signal.aborted) options.log('mev-remote: 告警确认未完成，等待 Worker 重放');
+        }
+      }
       if (pollAbort === localAbort) pollAbort = null;
     }
   }
 
   function decoratedState(): unknown {
     const at = now();
-    const stale = !lastState || !lastOkAt || at - lastOkAt > STALE_AFTER_MS;
-    const workerStatus = incompatible ? 'incompatible' : stale ? 'offline' : 'online';
+    const stale = lastStateAt === null || at - lastStateAt > STALE_AFTER_MS;
+    const disconnected = lastHeartbeatAt === null || at - lastHeartbeatAt > STALE_AFTER_MS;
+    const workerStatus = incompatible ? 'incompatible' : disconnected ? 'offline' : stateError || stale ? 'degraded' : 'online';
+    const error = lastError ?? stateError;
     const setupFallback: MevSetupView = {
       stage: lastState && 'mode' in lastState ? 'ready' : 'none',
       managed: true,
@@ -231,9 +292,9 @@ export function openRemoteMev(options: RemoteMevOptions): MevManager {
       rpcHost: urlHost,
       defaultRpc: false,
       wallet: null,
-      rpcError: lastError,
+      rpcError: error,
       deploy: null,
-      error: incompatible ? '远端 Worker 协议版本不兼容' : stale ? (lastError ?? `正在连接远端节点 ${urlHost}`) : null,
+      error: incompatible ? '远端 Worker 协议版本不兼容' : error ?? (stale ? `正在连接远端节点 ${urlHost}` : null),
       checkedAt: at,
     };
 
@@ -254,9 +315,9 @@ export function openRemoteMev(options: RemoteMevOptions): MevManager {
           mevShare: { enabled: false, connected: false, hintsMatched: 0, backrunsSubmitted: 0, lastError: null },
           mempool: { enabled: false, active: false, seenTxs: 0, simulated: 0, submitted: 0 },
           discovery: { enabled: false, discoveredPools: 0, rejectedHoneypots: 0 },
-          lastHeartbeatAt: lastOkAt || null,
+          lastHeartbeatAt,
           stale: true,
-          error: lastError,
+          error,
         },
       };
     }
@@ -271,11 +332,11 @@ export function openRemoteMev(options: RemoteMevOptions): MevManager {
           ...existingWorker,
           mode: 'remote',
           workerId: config.workerId ?? existingWorker.workerId ?? null,
-          status: incompatible ? 'incompatible' : stale ? 'offline' : existingWorker.status,
+          status: workerStatus === 'online' ? existingWorker.status : workerStatus,
           urlHost,
-          lastHeartbeatAt: lastOkAt || existingWorker.lastHeartbeatAt,
+          lastHeartbeatAt,
           stale,
-          error: stale ? (lastError ?? '远端节点失联') : existingWorker.error,
+          error: error ?? (stale ? '远端完整状态已过期' : existingWorker.error),
         },
       } : {}),
     };
@@ -300,7 +361,7 @@ export function openRemoteMev(options: RemoteMevOptions): MevManager {
     },
     async start(body, subject) {
       if (incompatible) throw new MevError(503, 'mev_worker_incompatible', '远端 MEV Worker 协议版本不兼容，已停止转发写操作');
-      if (offlineSince !== null || (lastOkAt > 0 && now() - lastOkAt > STALE_AFTER_MS)) {
+      if (offlineSince !== null || stateFailureSince !== null || lastStateAt === null || now() - lastStateAt > STALE_AFTER_MS) {
         throw new MevError(503, 'mev_worker_offline', `远端 MEV Worker 离线或状态已过期（${urlHost}），恢复在线前不允许开始实盘`);
       }
       invalidatePolls();

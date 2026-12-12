@@ -18,6 +18,7 @@ import {
 
 const MAX_BODY_BYTES = 64 * 1024;
 const MAX_QUEUED_ALERTS = 64;
+const MAX_SEEN_ALERT_KEYS = 256;
 
 export interface MevWorkerServerOptions {
   config: MevWorkerConfig;
@@ -57,14 +58,18 @@ export function createMevWorkerServer(options: MevWorkerServerOptions): MevWorke
   const verifier = createWorkerAuthVerifier({ token: secrets.controlToken, now });
   const alertQueue: MevWorkerAlert[] = [];
   const seenAlertKeys = new Set<string>();
+  let droppedAlerts = 0;
 
   function pushAlert(key: string, text: string): void {
-    if (seenAlertKeys.has(key)) return;
+    if (seenAlertKeys.has(key) || alertQueue.some(a => a.key === key)) return;
     seenAlertKeys.add(key);
-    alertQueue.push({ key, text, at: now() });
+    if (seenAlertKeys.size > MAX_SEEN_ALERT_KEYS) seenAlertKeys.delete(seenAlertKeys.values().next().value!);
+    alertQueue.push({ id: randomUUID(), key, text, at: now() });
     if (alertQueue.length > MAX_QUEUED_ALERTS) {
       const dropped = alertQueue.shift();
       if (dropped) seenAlertKeys.delete(dropped.key);
+      droppedAlerts++;
+      log(`mev-worker: 未确认告警超过 ${MAX_QUEUED_ALERTS} 条，累计淘汰 ${droppedAlerts} 条`);
     }
   }
 
@@ -116,7 +121,6 @@ export function createMevWorkerServer(options: MevWorkerServerOptions): MevWorke
   function buildStatusPayload(): MevWorkerStatusPayload {
     const eng = manager.engine();
     const state = eng?.views.state();
-    const drained = alertQueue.splice(0, alertQueue.length);
     return {
       protocolVersion: MEV_WORKER_PROTOCOL_VERSION,
       instanceId,
@@ -129,7 +133,8 @@ export function createMevWorkerServer(options: MevWorkerServerOptions): MevWorke
       executor: state?.executor ?? config.executor ?? null,
       headBlock: state?.head?.number ?? null,
       rpcError: state?.rpcError ?? null,
-      alerts: drained,
+      alerts: alertQueue.slice(),
+      droppedAlerts,
     };
   }
 
@@ -183,6 +188,24 @@ export function createMevWorkerServer(options: MevWorkerServerOptions): MevWorke
     try {
       if (method === 'GET' && pathname === '/worker/v1/status') {
         replyJson(res, 200, buildStatusPayload());
+        return;
+      }
+      if (method === 'POST' && pathname === '/worker/v1/alerts/ack') {
+        const ack = body as { instanceId?: unknown; ids?: unknown } | null;
+        if (ack?.instanceId !== instanceId) {
+          replyJson(res, 409, { code: 'worker_changed', message: 'Worker 实例已变更' });
+          return;
+        }
+        if (!Array.isArray(ack.ids) || !ack.ids.length || ack.ids.length > MAX_QUEUED_ALERTS
+          || !ack.ids.every(id => typeof id === 'string' && id.length === 36)) {
+          replyJson(res, 400, { code: 'invalid_ack', message: '告警确认编号无效' });
+          return;
+        }
+        const ids = new Set(ack.ids);
+        for (let i = alertQueue.length - 1; i >= 0; i--) {
+          if (ids.has(alertQueue[i]!.id)) alertQueue.splice(i, 1);
+        }
+        replyJson(res, 200, { ok: true });
         return;
       }
       if (method === 'GET' && pathname === '/worker/v1/state') {

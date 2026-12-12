@@ -126,6 +126,54 @@ test('Worker 配置与 LoadCredential 密钥加载：遵守 L211，拒绝私钥�
   assert.throws(() => loadWorkerFiles(cfgPath, secPath), /不能与 owner 或 executor 相同/);
 });
 
+test('心跳正常不能续期旧快照，持续失败告警且仅完整恢复后解除', async t => {
+  let clock = 10_000, failure: '503' | 'malformed' | 'timeout' | null = null;
+  const notices: string[] = [];
+  const remote = openRemoteMev({
+    config: { mode: 'remote', url: 'http://127.0.0.1:49991', workerId: 'w1' },
+    secrets: { controlToken: TOKEN }, now: () => clock, log() {}, notify(key) { notices.push(key); },
+    fetchImpl: async url => {
+      const headers = { [MEV_WORKER_HEADERS.protocol]: '1' };
+      if (String(url).endsWith('/status')) return Response.json({ instanceId: 'i1', alerts: [] }, { headers });
+      assert.ok(String(url).endsWith('/state'));
+      if (failure === '503') return Response.json({ message: '不可用' }, { status: 503, headers });
+      if (failure === 'malformed') return Response.json({}, { headers });
+      if (failure === 'timeout') throw new Error('timeout');
+      return Response.json({ mode: 'observe', settings: { minNetUsd: clock }, worker: { status: 'online', stale: false, error: null } }, { headers });
+    },
+  });
+  t.after(() => remote.shutdown());
+  const read = () => remote.views.state() as { worker: { lastHeartbeatAt: number; status: string; stale: boolean; error: string | null }; settings: { minNetUsd: number } };
+  const poll = async () => {
+    let done = false;
+    await remote.loop({ stopped: () => done, pause: async () => { done = true; } });
+  };
+  await poll();
+  assert.equal(read().worker.stale, false);
+  failure = '503';
+  await poll();
+  clock += 16_000;
+  failure = 'malformed';
+  await poll();
+  assert.equal(read().worker.lastHeartbeatAt, clock);
+  assert.equal(read().worker.stale, true);
+  assert.equal(read().worker.status, 'degraded');
+  assert.match(read().worker.error ?? '', /完整状态/);
+  assert.equal(read().settings.minNetUsd, 10_000);
+  await assert.rejects(() => remote.views.start({ confirm: OPERATOR }), { code: 'mev_worker_offline' });
+  clock += 15_000;
+  failure = 'timeout';
+  await poll();
+  await poll();
+  assert.deepEqual(notices, ['mev:state-failed:10000']);
+  failure = null;
+  await poll();
+  assert.equal(read().worker.stale, false);
+  assert.equal(read().worker.error, null);
+  assert.equal(read().settings.minNetUsd, clock);
+  assert.deepEqual(notices, ['mev:state-failed:10000', 'mev:state-online:41000']);
+});
+
 test('双平面端到端：独立 Worker 持私钥运行，主平台零私钥观察/调度/L204 原号查证/断连恢复/离线告警', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'tp-mev-dual-'));
   let clock = Date.UTC(2026, 11, 1, 12);
@@ -164,6 +212,8 @@ test('双平面端到端：独立 Worker 持私钥运行，主平台零私钥观
   }
 
   let dropNextStartReply = false;
+  const startAlerts: string[] = [];
+  let rejectEnqueue = true, loseAck = true, ackedStart = false;
   let blockAllWorker = false;
   const notices: { key: string; text: string }[] = [];
   const remote = openRemoteMev({
@@ -173,7 +223,25 @@ test('双平面端到端：独立 Worker 持私钥运行，主平台零私钥观
     pollMs: 30,
     fetchImpl: async (url, init) => {
       if (blockAllWorker) throw new TypeError('connect ECONNREFUSED');
+      const ack = String(url).endsWith('/worker/v1/alerts/ack') && startAlerts.length > 0
+        && (JSON.parse(String(init?.body)) as { ids: string[] }).ids.includes(startAlerts[0]!);
+      if (ack && loseAck) {
+        loseAck = false;
+        throw new TypeError('模拟确认请求丢失');
+      }
       const res = await fetch(url, init);
+      if (ack && res.ok) ackedStart = true;
+      if (String(url).endsWith('/worker/v1/status')) {
+        const { alerts } = await res.clone().json() as { alerts: { key: string; id: string }[] };
+        const start = alerts.find(a => a.key.startsWith('mev:start:'));
+        if (start) {
+          startAlerts.push(start.id);
+          if (startAlerts.length === 1) {
+            await res.arrayBuffer();
+            throw new TypeError('模拟告警响应丢失');
+          }
+        }
+      }
       if (dropNextStartReply && String(url).endsWith('/worker/v1/live/start')) {
         dropNextStartReply = false;
         // 模拟 Worker 已落盘受理但回包途中网络断开（L204）
@@ -183,7 +251,13 @@ test('双平面端到端：独立 Worker 持私钥运行，主平台零私钥观
       return res;
     },
     log() {},
-    notify(key, text) { notices.push({ key, text }); },
+    notify(key, text) {
+      if (key.startsWith('mev:start:') && rejectEnqueue) {
+        rejectEnqueue = false;
+        throw new Error('模拟通知入队事务失败');
+      }
+      notices.push({ key, text });
+    },
   });
   let loopStop = false;
   const loopDone = remote.loop({ stopped: () => loopStop, pause: ms => pause(Math.min(ms, 20)) });
@@ -259,6 +333,10 @@ test('双平面端到端：独立 Worker 持私钥运行，主平台零私钥观
   const proof = await remote.views.tradeRequestStatus!('live-start', startId, 'operator-a');
   assert.equal(proof.state, 'accepted');
   await until(() => (remote.views.state() as { mode?: string }).mode === 'live', 'Worker 已进入实盘');
+  await until(() => ackedStart, '状态响应丢失、入队失败、确认丢失后最终收到确认');
+  assert.equal(startAlerts.length, 4);
+  assert.equal(new Set(startAlerts).size, 1, '重放必须保留同一事件 ID');
+  assert.equal(notices.filter(n => n.key.startsWith('mev:start:')).length, 1);
 
   // 经 HTTP v1 接口停止实盘并验证状态查询端点
   const liveSession = (remote.views.state() as { liveSession?: string }).liveSession!;
@@ -271,6 +349,7 @@ test('双平面端到端：独立 Worker 持私钥运行，主平台零私钥观
     domain: 'mev', operation: 'live-stop', requestId: stopId,
   }), { headers })).json() as TradeRequestStatus;
   assert.equal(statusQuery.state, 'accepted');
+  assert.equal(startAlerts.length, 4, '已确认事件不再重放');
 
   // 模拟 Worker 离线 > 35s：先等首次断连失败记录 offlineSince，再推进 35s 触发离线告警，拒绝 start 且恢复后发恢复告警
   blockAllWorker = true;

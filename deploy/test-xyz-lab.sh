@@ -8,6 +8,7 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 sudo install -d -m 755 /opt/xyz-io-lab /etc/trading-platform-dex
 sudo install -m 755 "$(command -v node)" /opt/xyz-io-lab/node
+sudo setfacl -m d:u::rwx,d:g::r-x,d:o::--- /opt/xyz-io-lab
 node --input-type=module - "$work" <<'JS'
 import { generateKeyPairSync, sign } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
@@ -52,6 +53,9 @@ systemctl is-active --quiet xyz-io-lab.timer
 systemctl show xyz-io-lab.service --property=DynamicUser | grep -qx DynamicUser=yes
 # 首装缺账户仍能与平台分离运行，再从平台补录地址。所有文件与 IPC 应答只用替身。
 accounts=/opt/xyz-io-lab/accounts.env
+for config in "$accounts" /opt/xyz-io-lab/capture.env; do
+  [[ $(sudo stat -c '%u:%h:%a' "$config") == 0:1:600 ]]
+done
 [[ $(sudo cat "$accounts") == "XYZ_REFERENCE=$ref" ]]
 sudo grep -q '"status":"upgraded"' /var/lib/xyz-io-lab/latest.json
 sudo grep -q '"accounts":null' /var/lib/xyz-io-lab/latest.json
@@ -62,10 +66,10 @@ sudo install -m 600 "$work/keys.env" /etc/trading-platform-dex/keys.env
 sudo install -d -m 700 /var/lib/trading-platform-dex /run/trading-platform-dex
 sudo /opt/xyz-io-lab/node --input-type=module - "$work" "$ref" <<'XYZ_TEST'
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
-import { readFileSync, writeFileSync, statSync, unlinkSync } from 'node:fs';
+import { readFileSync, writeFileSync, statSync, unlinkSync, openSync, closeSync } from 'node:fs';
 import { promisify } from 'node:util';
 const [work, ref] = process.argv.slice(2);
 const file = '/opt/xyz-io-lab/accounts.env', initial = 'XYZ_REFERENCE=' + ref + '\n';
@@ -80,6 +84,23 @@ writeFileSync(marker, '{}', { flag: 'wx' });
 await run();
 assert.equal(read(), initial);
 unlinkSync(marker);
+const keys = '/etc/trading-platform-dex/keys.env', saved = readFileSync(keys);
+for (const bad of [{xyzWrong:{address:xyz}}, {rh:{accountIndex:-1}}, {xyz:{address:xyz, unrecognized:true}}]) {
+  const raw = JSON.stringify({version:1, entropy:{address:io}, ...bad});
+  writeFileSync(keys, 'TP_DEX_KEYS='+Buffer.from(raw).toString('base64url')+'\n');
+  await run();
+  assert.equal(read(), initial);
+}
+writeFileSync(keys, saved);
+const importer = readFileSync(work+'/install.sh', 'utf8').split("<<'XYZ_LAB_IMPORT'\n")[1].split('\nXYZ_LAB_IMPORT\n')[0];
+const full = openSync('/dev/full', 'w');
+try {
+  const failure = spawnSync(process.execPath, ['--input-type=module', '-'], {
+    stdio:['pipe', full, 'pipe'], input:importer, encoding:'utf8', timeout:5000
+  });
+  assert.equal(failure.status, 1);
+  assert.match(failure.stderr, /无法写入临时地址副本/);
+} finally { closeSync(full); }
 await run();
 assert.equal(read(), initial+'XYZ_ACCOUNT='+io+'\nIO_ACCOUNT='+io+'\n');
 writeFileSync(file, initial);
@@ -95,15 +116,24 @@ server.listen('/run/trading-platform-dex/dex.sock');
 await once(server, 'listening');
 try {
   const accounts = { entropy:{address:io}, xyz:{address:xyz} };
-  for (reply of [{accounts, problem:'internal-detail'}, {accounts:{}, problem:null},
-    {accounts:{...accounts, xyz:null}, problem:null}, {accounts, problem:null, excess:'x'.repeat(16384)}]) {
+  const invalid = [{accounts, problem:'internal-detail'}, {accounts:{}, problem:null},
+    {accounts:{...accounts, xyz:null}, problem:null}, {accounts, problem:null, excess:'x'.repeat(16384)},
+    {accounts:{entropy:accounts.entropy, xyzWrong:accounts.xyz}, problem:null}];
+  for (reply of invalid) {
     await run();
     assert.equal(read(), initial);
   }
   reply = {accounts, problem:null};
+  const capture = '/opt/xyz-io-lab/capture.env', base = readFileSync(capture, 'utf8');
+  for (const line of ['XYZ_REFERENCE='+xyz, 'XYZ_PEER=100.101.10.202']) {
+    writeFileSync(capture, base + line + '\n');
+    await assert.rejects(run('--peer', '100.101.10.201'), /已有其他参考地址|已配置其他取回范围/);
+    assert.equal(readFileSync(capture, 'utf8'), base + line + '\n');
+  }
+  writeFileSync(capture, base);
   await assert.rejects(run('--peer', '100.101.10.202'), /已配置其他取回范围/);
   assert.equal(read(), initial);
-  assert.equal(calls, 4);
+  assert.equal(calls, invalid.length);
   await run('--peer', '100.101.10.201');
   assert.equal(read(), initial+'XYZ_ACCOUNT='+xyz+'\nIO_ACCOUNT='+io+'\n');
   const info = statSync(file);
@@ -111,7 +141,7 @@ try {
   assert.equal(info.mode & 0o777, 0o600);
   reply = {accounts:{entropy:{address:io}}, problem:null};
   await run();
-  assert.equal(calls, 5);
+  assert.equal(calls, invalid.length+1);
   assert.equal(statSync(file).ino, info.ino);
 } finally { server.close(); }
 XYZ_TEST
@@ -119,7 +149,7 @@ XYZ_TEST
 sudo mv /etc/trading-platform-dex/keys.env /etc/trading-platform-dex/test-offline
 sudo bash "$work/install.sh" "$ref" --import | grep -q '跳过重新安装'
 sudo systemctl start xyz-io-lab.service
-sudo grep -q '"accounts":{"xyzAt":[0-9]' /var/lib/xyz-io-lab/latest.json
+sudo grep -Eq '"accounts":\{"xyzAt":[0-9]+,"ioAt":[0-9]+' /var/lib/xyz-io-lab/latest.json
 sudo grep -q '"status":"current"' /var/lib/xyz-io-lab/latest.json
 systemctl is-active --quiet xyz-io-lab-capture.service
 probe=(curl --noproxy '*' -sS --max-time 3 -H 'X-XYZ-Lab: 1' http://100.101.10.200:18743/v1/index)

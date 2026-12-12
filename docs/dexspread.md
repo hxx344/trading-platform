@@ -3477,7 +3477,7 @@ v0.237.0 精简页面时去掉了第 14 节的「账户资产」页签（后端�
 - 程序仅依赖 Node 24.15+ 的 24.x 运行时。六个 `reference-*.ts` 文件不导入平台模块，直接请求 Hyperliquid 公开 `/info`。服务器每次运行后等待约五分钟，取参考地址最近 24 小时的成交和资金费、已导入两腿的当前净仓、最近两个配对标的约 300 美元等量盘口毛差。盘口有效期两秒，价差不构成交易指令。只做观察，不模拟持续挂单。没有安装本服务时，平台发布或升级不会启动它。
 - 本地设置 `XYZ_REFERENCE` 为参考公开地址，可选 `XYZ_ACCOUNT`、`IO_ACCOUNT`。运行 `node tools/varlighter/reference-lab.ts --observe`。回放用 `node tools/varlighter/reference-lab.ts --replay <样本目录> <起始毫秒> <结束毫秒> NVDA,DRAM`。支持从已有工具导出的样本或自行准备的同格式文件，文件名取配对键 `xyz:NVDA|entropy:NVDA` 的 SHA-256 加 `.jsonl`。区间左闭右开，最长七天。每腿每次手续费假设 0.864 bp，额外损耗分别 1 和 3 bp，延迟一秒，一档和 1k 深度分别检查 30 秒时效。旧样本只有一档确认时间，缺少任一腿的 aDepthAt 或 bDepthAt 时只保留片段估计，计入 unverifiedDepth，不给出完整收益。三组分别按成交方向、确认新增库存、再限制价差恶化不超过 2 bp。期末估平不计自然退出次数。主结果 `netUsd` 缺失时，`matchedNetUsd` 只表示可对齐片段的估计，不能视为完整结果。对照组不是平台现有策略的复制。
 - 本地签发命令 `node tools/varlighter/lab-publish.ts <递增整数>`。读取当前主线已通过 CI 的 Git 对象，在临时空目录自检，使用发布机用户目录下的 `.config/xyz-io-lab/signing.pem` 签名。公钥固定在更新器，换信任根必须单独重装。通道分支 `codex/xyz-io-stable` 单独向前推送，不更改平台的标签、发布包或更新入口。每次下载按清单中的不可变提交及 SHA-256 校验六个文件。通道只发布安装脚本和 Ed25519 签名清单，不发布研究样本、账户配置或密钥。
-- 首次按发布机给出的固定通道提交和 SHA-256 取 `install.sh`，校验后执行 `sudo bash install.sh <参考公开地址> [--import]`。可选导入仅首装读取原平台的 `/etc/trading-platform-dex/keys.env`，提取 XYZ 和 Entropy 的地址，XYZ 没单配则沿用 Entropy。独立副本保存在 root 所有的 `/opt/xyz-io-lab/accounts.env`，平台删除或更换地址不会同步。后续安装保留该副本。暂停用 `sudo systemctl disable --now xyz-io-lab.timer`，如需中止正在执行的观察，再停止同名 service。恢复用 `sudo systemctl enable --now xyz-io-lab.timer`。
+- 首次按发布机给出的固定通道提交和 SHA-256 取 `install.sh`，校验后执行 `sudo bash install.sh <参考公开地址> [--import]`。账户导入和补录见第 83 节。独立副本保存在 root 所有的 `/opt/xyz-io-lab/accounts.env`，平台删除或更换地址不会同步。后续安装保留该副本。暂停用 `sudo systemctl disable --now xyz-io-lab.timer`，如需中止正在执行的观察，再停止同名 service。恢复用 `sudo systemctl enable --now xyz-io-lab.timer`。
 - 更新器和 Node 运行时留在独立目录，任务在动态低权限账户下运行。检查 `sudo cat /var/lib/xyz-io-lab/latest.json` 的 `version`、`checkedAt`、`status` 和 `ok`，超过两个周期未刷新视为离线。版本文件保留当前、上一版与最高已试版本号。自检后须真实执行一轮才切换，外部接口故障延后激活，不把网络错误直接当成坏版本。若要主动撤回逻辑，恢复旧版源码并按更高原型版本重新签发。
 
 ## 82. 独立原型以服务器为采集源（R3）
@@ -3496,3 +3496,13 @@ v0.237.0 精简页面时去掉了第 14 节的「账户资产」页签（后端�
 - 单根 WebSocket 同时订阅 NVDA、DRAM、SNDK、EWY、MU、SOXL、NBIS 的两条腿和参考地址成交、订单。按秒最多一份双腿快照，保留一档、1k 档 VWAP、各腿交易所时间和服务器接收时间。实际是撮合时间与服务器时钟的差值，包括时钟偏差。两腿时间差超过 1 秒、任一深度已满 2 秒、时钟回拨、未来报价、缺腿或订阅中断时记录缺口。快照补查不能作实时候选，公开订单流未保证提供 reduceOnly，缺失次数见 unknownUpdates，缺少依据的成交不能授权新开。回放最早取收到配对成交下一毫秒的双腿盘口，拒绝同毫秒在先报价。当前分片不含实际资金费结算，跨整点缺少结算依据时收益留空。
 - 按分钟或原文到达 3 MiB 压缩封口，单写者仅存 `/var/lib/xyz-io-lab/segments`，按 48 小时或压缩总量 256 MiB 先达到者滚动。强杀可能丢失正在写的一段，重启留断点。首次安装可加 `--peer <本地 Tailscale IPv4>`，只允许这一台设备通过服务器的 `tailscale0` 地址和 TCP 18743 取回索引与公开研究分片。未指定设备时不开端口。传输依赖 Tailscale 隧道，避免转发或在公网暴露此端口。关闭取回可清空只读引导配置 `/opt/xyz-io-lab/capture.env` 中的 `XYZ_PEER` 值并重启采集服务。
 - 本地使用 `node tools/varlighter/lab-sync.ts <服务器 Tailscale IPv4>` 校验和增量保存，再用 `node tools/varlighter/lab-window.ts <输出中的 storage> NVDA <起始毫秒> <结束毫秒>` 离线复核一天内的窗口。只按已收到的实时证据排序，逐腿延迟与整帧年龄分列。入口不访问交易所，缺口、边界不齐、跨版本和持仓断链都使主收益无效。第 81 节的公开历史回放仅适合探索，不能作为服务器实时验证结果。
+
+## 83. 独立原型的可选账户导入与补录（R3）
+
+**行为**。显式使用 `--import` 时，首装或原有副本只有参考地址时读取一次本机 DEX 只读账户接口，按平台实际生效的 Entropy 和 XYZ 公开地址生成副本。XYZ 未单配时沿用主 Entropy。接口不存在且没有页面凭据文件时兼容安装时录入的公开地址文件。导入失败给出不含账户信息的原因，照常安装采集和更新任务。之后可重跑同一条命令补录。
+
+**影响面**。仅首次安装脚本以 root 获取公开地址，只访问固定本机套接字的 `GET /dex/v1/accounts`，限制时间及应答大小。原型服务不加入 DEX 通信组，不访问平台，不取得私钥或交易权限。现有账户副本、参考地址和取回范围不覆盖。补录只更新定时观察配置，采集进程不接收自有账户地址。
+
+**失败与回滚**。平台明确报错、已应答但缺字段或超时均不使用旧地址文件。未成功导入时不得写入半对地址。已有配置冲突在写入前退出。原型通道回退基线为 r1 的九文件引导，平台基线为 `v0.272.0`。必要时可保留已有配置、分片和定时任务，使用 r1 引导且省略 `--import`。不会改动交易平台服务和数据。
+
+**待改文件**。`deploy/install-xyz-lab.sh`、`deploy/test-xyz-lab.sh`、本文档和 `docs/reviews/2026-12-12-xyz-io-import.md`。

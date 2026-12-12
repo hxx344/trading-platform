@@ -358,7 +358,12 @@ test('双平面端到端：独立 Worker 持私钥运行，主平台零私钥观
     },
   });
   let loopStop = false;
-  const loopDone = remote.loop({ stopped: () => loopStop, pause: ms => pause(Math.min(ms, 20)) });
+  let processedFailures = 0;
+  const loopDone = remote.loop({ stopped: () => loopStop, pause: ms => {
+    // loop 在 pollOnce 的失败处理和通知入队完成后才调用 pause。
+    processedFailures = blockedHeartbeats;
+    return pause(Math.min(ms, 20));
+  } });
 
   const until = async (check: () => boolean, label: string) => {
     for (let i = 0; i < 200; i++) {
@@ -450,13 +455,14 @@ test('双平面端到端：独立 Worker 持私钥运行，主平台零私钥观
   assert.equal(startAlerts.length, 4, '已确认事件不再重放');
 
   // 旧心跳可能仍在回程。串行轮询实际发出下一次被拒的心跳后，才能推进两端共享的模拟时钟。
-  const disconnect = async () => {
+  const waitForFailedPoll = async () => {
     const before = blockedHeartbeats;
-    blockAllWorker = true;
-    await until(() => blockedHeartbeats > before, '下一轮心跳已被拒绝');
+    await until(() => processedFailures > before, '下一轮心跳失败处理完成');
   };
-  await disconnect();
+  blockAllWorker = true;
+  await waitForFailedPoll();
   clock += 16_000;
+  await waitForFailedPoll();
   await until(() => {
     const w = (remote.views.state() as { worker?: { status: string; error: string | null } }).worker;
     return w?.status === 'offline' && Boolean(w.error?.includes('不可达'));
@@ -475,7 +481,8 @@ test('双平面端到端：独立 Worker 持私钥运行，主平台零私钥观
   const latestView = remote.views.state() as { fault: string | null; haltReason: string | null };
   await remote.views.start({ confirm: OPERATOR, fault: latestView.fault, haltReason: latestView.haltReason }, 'operator-a');
   assert.equal(worker.manager.engine()?.isLive(), true);
-  await disconnect();
+  blockAllWorker = true;
+  await waitForFailedPoll();
   clock += 65_000;
   chain.advance(1);
   await worker.manager.engine()!.tick();

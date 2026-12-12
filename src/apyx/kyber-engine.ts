@@ -331,9 +331,11 @@ export function isLiveKyberOrderInVault(order: ApyxKyberOrderRecord, vault: stri
     && (order.vaultAddress === null || lower(order.vaultAddress) === address);
 }
 
-function hasCancelableRemainder(order: ApyxKyberOrderRecord | null, host: KyberEngineHost): order is ApyxKyberOrderRecord {
+function hasCancelableRemainder(order: ApyxKyberOrderRecord | null, host: KyberEngineHost, forceAdvanceNonce = false): order is ApyxKyberOrderRecord {
+  // 孤块尾笔不能阻断独立的紧急全撤。改价或碎单即便使用加急 Gas 也必须先补扫。
   return !!order && isLiveKyberOrderInVault(order, host.getVaultAddress()) && isTrackingKyberStatus(order.status)
-    && BigInt(order.filledMakingRaw) < BigInt(order.makingAmountRaw) && !host.store.getMeta(zeroRemainderGapKey(order.orderHash));
+    && BigInt(order.filledMakingRaw) < BigInt(order.makingAmountRaw)
+    && (forceAdvanceNonce || !host.store.getMeta(zeroRemainderGapKey(order.orderHash)));
 }
 
 export function kyberHedgeBindingMatches(position: ApyxPositionRecord, vault: string | null, accountKey: string | null): boolean {
@@ -1733,7 +1735,7 @@ export class ApyxKyberChannel {
     const vault = host.getVaultAddress();
     const targetOrders = orders.filter(order => isLiveKyberOrderInVault(order, vault))
       .map(order => host.store.getKyberOrder(order.orderHash))
-      .filter((order): order is ApyxKyberOrderRecord => hasCancelableRemainder(order, host)
+      .filter((order): order is ApyxKyberOrderRecord => hasCancelableRemainder(order, host, options.forceAdvanceNonce === true)
         && (options.urgentGas || options.forceAdvanceNonce || !this.hasPendingCancel(host, order)));
     if (targetOrders.length === 0) return;
 

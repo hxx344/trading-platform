@@ -6018,6 +6018,8 @@ test('观察会话 tick 对账历史实盘 Kyber 撤单窗口的迟到成交，�
     const observed = seedExecKyberOrder(eng.store, world.vaultAddress, 804, now, { mode: 'observe', expiredAt: now / 1000 - 1 });
     await eng.start({ requestId: 'observing', mode: 'observe', expectedRevision: 1 }, 'test');
     world.holdFinality(true);
+    // 本库的所有活单都收到尚未终局的零余量提示，仍须让人工急停推进 nonce。
+    for (const hash of hashes.slice(0, 2)) eng.store.setMeta(`kyber_zero_remainder_gap:${hash}`, '9000:0x' + 'ef'.repeat(32));
     await eng.emergencyCancel({ requestId: 'stop-open-kyber' }, 'test');
     assert.equal(eng.store.getKyberOrder(hashes[0]!)?.status, 'canceling');
     const mined = await world.rpc.request('eth_getBlockByNumber', ['latest', false]) as { number: string };

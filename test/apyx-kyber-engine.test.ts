@@ -642,7 +642,9 @@ test('Kyber 待核单已有未终局碎单或成交时，仍补扫早期成交�
 });
 
 test('Kyber 活动单只见零余量尾单，重启后仍停撤并补齐更早的成交', async t => {
-  await t.test('未够确认数的零余量提示先停撤，规范块证明已重组且尚有余量才恢复', async t => {
+  for (const emergency of [false, true]) await t.test(emergency
+    ? '零余量尾笔重组尚未终局时限定显式强撤，单独加急 Gas 不能触发全撤'
+    : '未够确认数的零余量提示先停撤，规范块证明已重组且尚有余量才恢复', async t => {
     const { store, chain, host, logs, addOrder } = makeKyberRecoveryFixture(t);
     const height = chain.latest;
     const orderHash = addOrder(1, height - 2, 499_000_001n, { makingAmountRaw: '500000000', takingAmountRaw: String(500n * 10n ** 18n) });
@@ -659,6 +661,22 @@ test('Kyber 活动单只见零余量尾单，重启后仍停撤并补齐更早�
     assert.equal(sent, 0);
     assert.equal(store.getKyberOrder(orderHash)?.filledMakingRaw, '1000000');
     logs.pop();
+    if (emergency) {
+      const order = store.getKyberOrder(orderHash)!;
+      const attempts: string[] = [];
+      host.executeVaultOperatorTx = async action => {
+        attempts.push(action.kind);
+        return { tx: null, broadcastOutcome: 'unknown' };
+      };
+      const signal = new AbortController().signal;
+      await channel.cancelOrderBatch(host, [order], '自动改价', signal, { urgentGas: true });
+      assert.deepEqual(attempts, []);
+      await channel.cancelOrderBatch(host, [order], '紧急全撤', signal, { forceAdvanceNonce: true, urgentGas: true });
+      assert.deepEqual(attempts, ['advance_kyber_nonce']);
+      assert.equal(store.getKyberOrder(orderHash)?.status, 'canceling');
+      assert.ok(store.getMeta(`kyber_zero_remainder_gap:${orderHash}`));
+      return;
+    }
     chain.latest += 2;
     chain.finalized = height;
     await poll();
@@ -765,6 +783,7 @@ test('Kyber 最后一笔碎单补满待核单或同批活动单不得发起全�
     await channel.cancelOrderBatch(host, [original], '碎单防护', new AbortController().signal);
     assert.equal(store.getKyberOrder(orderHash)?.status, 'filled');
     await channel.cancelOrderBatch(host, [original], '旧快照重试', new AbortController().signal);
+    await channel.cancelOrderBatch(host, [original], '紧急全撤', new AbortController().signal, { forceAdvanceNonce: true });
     assert.deepEqual(attempts, ['cancel_kyber_orders']);
   });
 });

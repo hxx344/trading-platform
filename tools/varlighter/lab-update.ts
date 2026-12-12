@@ -1,15 +1,16 @@
-// 单次运行。systemd 定时触发，进程退出即释放资源。信任根随首次安装固定，不通过通道更新。
+// 定时检查与常驻采集分属两个低权限进程。信任根随首次安装固定，不通过通道更新。
 import { createHash, createPublicKey, verify } from 'node:crypto';
 import { existsSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 
 export const BRANCH = 'codex/xyz-io-stable';
 const raw = 'https://raw.githubusercontent.com/hxx344/trading-platform/';
 export const channelUrl = raw + BRANCH + '/channel.json';
 export const files = ['reference-types.ts', 'reference-history.ts', 'reference-inventory.ts', 'reference-replay.ts',
-  'reference-observe.ts', 'reference-lab.ts'] as const;
+  'reference-observe.ts', 'reference-lab.ts', 'reference-stream.ts', 'reference-spool.ts', 'reference-capture.ts'] as const;
 export const publicKey = createPublicKey({ format: 'der', type: 'spki',
   key: Buffer.from('MCowBQYDK2VwAyEANhCQfLC3RABmth7NOkZVkd9b1MOBc1eTSQne61zkMkI=', 'base64') });
 export const sha = (body: string) => createHash('sha256').update(body).digest('hex');
@@ -76,16 +77,18 @@ export function launch(sources: Sources, check: boolean, timeoutMs = check ? 800
   } finally { rmSync(dir, { recursive: true, force: true }); }
 }
 
+function checkBundle(b: Bundle, key = publicKey) {
+  const m = manifest(b.release, key);
+  if (!files.every(name => typeof b.sources[name] === 'string' && sha(b.sources[name]) === m.hashes[name]))
+    throw Error('版本文件校验失败');
+  return m;
+}
+
 export async function cycle(dir: string, { key = publicKey, get = download, run = launch } = {}) {
   const path = join(dir, 'versions.json');
   const state: State = existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) : { highest: 0 };
   if (!Number.isSafeInteger(state.highest) || state.highest < 0) throw Error('版本状态损坏');
-  function checked(b: Bundle) {
-    const m = manifest(b.release, key);
-    if (!files.every(name => typeof b.sources[name] === 'string' && sha(b.sources[name]) === m.hashes[name]))
-      throw Error('版本文件校验失败');
-    return m;
-  }
+  const checked = (b: Bundle) => checkBundle(b, key);
   function intact(bundle?: Bundle): bundle is Bundle {
     if (!bundle) return false;
     try { checked(bundle); return true; } catch { return false; }
@@ -148,7 +151,60 @@ export async function cycle(dir: string, { key = publicKey, get = download, run 
   throw Error('当前版本运行失败，未切换到未验证版本');
 }
 
-if (import.meta.main) {
+// systemd 重启采集子服务时才加载新代码。下载、自检和 REST 请求都不阻塞 WS 进程。
+export async function recorder(dir: string, key = publicKey) {
+  const path = join(dir, 'versions.json');
+  const original = readFileSync(path, 'utf8');
+  const state: State = JSON.parse(original);
+  const blocked = join(dir, 'capture-failed');
+  const failed = existsSync(blocked) ? readFileSync(blocked, 'utf8') : '';
+  const tmp = mkdtempSync(join(tmpdir(), 'xyz-capture-'));
+  let close: (() => void) | undefined;
+  let version = 0;
+  for (const current of [state.active, state.previous]) {
+    if (!current) continue;
+    try {
+      const m = checkBundle(current, key);
+      if (String(m.version) === failed && current === state.active && state.previous) continue;
+      const build = mkdtempSync(join(tmp, 'run-'));
+      for (const name of files) writeFileSync(join(build, name), current.sources[name], { flag: 'wx', mode: 0o600 });
+      const worker = await import(pathToFileURL(join(build, 'reference-capture.ts')).href);
+      close = worker.startCapture(join(dir, 'segments'), m.version);
+      version = m.version;
+      break;
+    } catch { console.error('无法激活采集程序，尝试上一版'); }
+  }
+  if (!close) {
+    rmSync(tmp, { recursive: true, force: true });
+    throw Error('没有可用采集程序');
+  }
+  console.log('采集版本 r' + version);
+  const bad = () => writeFileSync(blocked, String(version), { mode: 0o600, flush: true });
+  const stop = () => {
+    clearInterval(timer);
+    process.off('SIGTERM', stop);
+    process.off('SIGINT', stop);
+    process.off('uncaughtExceptionMonitor', bad);
+    close?.();
+    rmSync(tmp, { recursive: true, force: true });
+  };
+  const timer = setInterval(() => {
+    try { if (readFileSync(path, 'utf8') !== original) stop(); }
+    catch { console.error('无法核对版本状态'); }
+  }, 5000);
+  process.once('uncaughtExceptionMonitor', bad);
+  process.once('SIGTERM', stop);
+  process.once('SIGINT', stop);
+  return stop;
+}
+
+if (import.meta.main && process.argv[2] === '--capture') {
+  if (process.getuid?.() === 0) throw Error('仅限独立低权限服务');
+  try { await recorder(process.cwd()); } catch {
+    console.error('等待有效的采集版本');
+    process.exitCode = 1;
+  }
+} else if (import.meta.main) {
   if (process.getuid?.() === 0) throw Error('仅限独立低权限服务');
   try {
     const result = await cycle(process.cwd());

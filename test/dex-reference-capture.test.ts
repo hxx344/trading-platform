@@ -1,0 +1,98 @@
+import test, { type TestContext } from 'node:test';
+import assert from 'node:assert/strict';
+import { generateKeyPairSync, sign } from 'node:crypto';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { exportServer, PORT, tailAddress } from '../tools/varlighter/reference-capture.ts';
+import { listSegments, openSpool, readSegment } from '../tools/varlighter/reference-spool.ts';
+import { sync } from '../tools/varlighter/lab-sync.ts';
+import { windowReport } from '../tools/varlighter/lab-window.ts';
+import { BRANCH, files, recorder, sha } from '../tools/varlighter/lab-update.ts';
+
+function fixture(t: TestContext) {
+  const dir = mkdtempSync(join(tmpdir(), 'xyz-record-'));
+  t.after(() => rmSync(dir, { force: true, recursive: true }));
+  return dir;
+}
+const host = '100.72.1.1', peer = '100.72.1.2';
+
+test('分片仅限指定接口、设备和请求方式，禁止路径穿越或转发头冒充', t => {
+  const dir = fixture(t);
+  assert.throws(() => exportServer(dir, 1, '0.0.0.0', peer));
+  for (const addr of ['127.0.0.1', '100.63.1.1', '100.128.0.1', '100.69.0.256', 'localhost']) assert.equal(tailAddress(addr), false);
+  const spool = openSpool(dir, 1);
+  spool.write({ kind: 'connect' });
+  spool.close();
+  const server = exportServer(dir, 1, host, peer);
+  const query = (url: string, remoteAddress = peer, method = 'GET', origin?: string) => {
+    const req = { url, method, socket: { localAddress: host, remoteAddress },
+      headers: { 'x-xyz-lab': '1', 'x-forwarded-for': peer, host: host + ':' + PORT, origin } };
+    let data: unknown, status = 200;
+    const res = { setHeader() {}, writeHead(n: number) { status = n; return res; }, end(b: unknown) { data = b; } };
+    server.emit('request', req, res);
+    return { status, data };
+  };
+  assert.equal(query('/v1/index', '100.72.1.3').status, 403);
+  assert.equal(query('/v1/index', peer, 'GET', 'http://other').status, 403);
+  assert.equal(query('/v1/index', peer, 'POST').status, 403);
+  assert.equal(query('/v1/segments/../latest.json').status, 404);
+  const { files: names } = JSON.parse(String(query('/v1/index').data));
+  assert.equal(names.length, 1);
+  assert.deepEqual(query('/v1/segments/' + names[0]).data, readSegment(dir, names[0]));
+});
+
+test('增量取回校验内容、拒绝错误清单和坏包，离线回放拒绝快照、迟到的标记与缺口', async t => {
+  const dir = fixture(t);
+  const src = join(dir, 'server'), spool = openSpool(src, 2);
+  const now = Date.now(), fill = { kind: 'fill', price: 100, qty: 1, pos: 0, feeUsd: 0, realizedPnlUsd: 0, at: now };
+  spool.write({ ...fill, coin: 'xyz:MU', isSnapshot: true, observedAt: now });
+  for (const [i, coin] of ['xyz:MU', 'io:MU'].entries()) {
+    spool.write({ ...fill, coin, side: i ? 'sell' : 'buy', isSnapshot: false, observedAt: now + 10, oid: i, tid: i });
+    spool.write({ kind: 'order', observedAt: now + 10, at: now, coin, oid: i, reduceOnly: false });
+  }
+  // 同一时刻接收的标记也要按分片中的原始顺序处理。
+  const at = now + 100;
+  spool.write({ kind: 'sample', observedAt: at, receivedAt: at, t: at, decisionAt: at, symbol: 'xyz:MU|entropy:MU', ratio: 1,
+    aReceivedAt: at - 5, bReceivedAt: at,
+    aAt: at - 20, bAt: at - 10, aDepthAt: at - 20, bDepthAt: at - 10, aIndex: null, bIndex: null,
+    aAsk0: 100, aBid0: 100, aAsk1k: 100, aBid1k: 100, bAsk0: 100, bBid0: 100, bAsk1k: 100, bBid1k: 100 });
+  spool.write({ kind: 'gap', observedAt: at + 1, reason: 'restart' });
+  spool.close();
+  const names = listSegments(src);
+  const index = (files: string[]) => Buffer.from(JSON.stringify({ at, version: 2, files, truncated: false }));
+  const read = async (_host: string, path: string) => path === '/v1/index' ? index(names) : readFileSync(join(src, names[0]));
+  await assert.rejects(sync(host, dir, async () => index(['../env'])), /清单/);
+  await assert.rejects(sync(host, dir, async (_, path) => path === '/v1/index' ? index(names) : Buffer.from('bad')), /摘要/);
+  const result = await sync(host, dir, read);
+  assert.equal(result.received, 1);
+  assert.equal((await sync(host, dir, read)).reused, 1);
+  const window = windowReport(result.storage, 'MU', now, at + 1000);
+  assert.deepEqual([window.snapshots, window.samples, window.lagMs.p95, window.orders.unknown], [1, 1, 20, 2]);
+  assert.deepEqual([window.xyzLagMs.p95, window.ioLagMs.p95], [15, 10]);
+  assert.equal(window.variants[0].entries, 1);
+  assert.equal(window.variants[2].entries, 0);
+  assert.equal(window.variants[0].netUsd, null);
+});
+
+test('采集启动核实签名和内容，坏版退回旧版并在停止时封口', async t => {
+  const dir = fixture(t);
+  const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+  const bundle = (version: number) => {
+    const sources = Object.fromEntries(files.map(f => [f, '']));
+    sources['reference-capture.ts'] = "import { writeFileSync } from 'node:fs';export function startCapture(dir, n) {return () => writeFileSync(dir+'.closed',String(n))}";
+    const hashes = Object.fromEntries(files.map(name => [name, sha(sources[name])]));
+    const body = JSON.stringify({ channel: BRANCH, version, commit: '3'.repeat(40), hashes });
+    return { release: { body, signature: sign(null, Buffer.from(body), privateKey).toString('base64') }, sources };
+  };
+  const active = bundle(2);
+  active.sources['reference-capture.ts'] += ';throw Error()';
+  const file = join(dir, 'versions.json');
+  writeFileSync(file, JSON.stringify({ highest: 2, active }));
+  await assert.rejects(recorder(dir, publicKey));
+  writeFileSync(file, JSON.stringify({ highest: 2, active, previous: bundle(1) }));
+  const stop = await recorder(dir, publicKey);
+  assert.equal(existsSync(join(dir, 'segments.closed')), false);
+  stop();
+  assert.equal(readFileSync(join(dir, 'segments.closed'), 'utf8'), '1');
+});

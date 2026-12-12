@@ -7,6 +7,7 @@ import { readHistory, readRates } from './reference-history.ts';
 import { analyzeInventory } from './reference-inventory.ts';
 import { observe } from './reference-observe.ts';
 import { replayReference } from './reference-replay.ts';
+import { startCapture } from './reference-capture.ts';
 import { ReferenceDataError, type ReferenceSample } from './reference-types.ts';
 
 function address(value?: string) {
@@ -15,6 +16,7 @@ function address(value?: string) {
 }
 
 async function selfTest() {
+  if (typeof startCapture !== 'function') throw Error('缺少常驻采集入口');
   const fill = { at: 100, pos: 0, qty: 1, tid: 1, oid: 1, price: 100, realizedPnlUsd: 0, feeUsd: 0, reduceOnly: false };
   const { events } = analyzeInventory([{ ...fill, coin: 'xyz:TEST', side: 'buy' }, { ...fill, coin: 'io:TEST', side: 'sell' }], []);
   const sample = { symbol: 'xyz:TEST|entropy:TEST', t: 110, receivedAt: 110, decisionAt: 110, ratio: 1,

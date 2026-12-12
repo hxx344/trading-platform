@@ -19,7 +19,7 @@ function units(v: unknown) {
   return BigInt(whole + frac.padEnd(8, '0'));
 }
 
-function book(raw: unknown, coin: string) {
+export function book(raw: unknown, coin: string) {
   const row = record(raw);
   if (row?.coin !== coin || !Array.isArray(row.levels) || row.levels.length !== 2) return null;
   function side(levels: unknown, bid: boolean) {

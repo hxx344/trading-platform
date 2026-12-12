@@ -18,6 +18,12 @@ const der = key => key.export({ type: 'spki', format: 'der' }).toString('base64'
 const read = file => readFileSync(file, 'utf8');
 const source = name => read('tools/varlighter/' + name);
 const sources = Object.fromEntries(files.map(name => [name, source(name)]));
+sources['reference-stream.ts'] = `
+export function startStream(ref, emit) {
+  if (process.env.XYZ_ACCOUNT || process.env.IO_ACCOUNT || ref !== '0x' + '1'.repeat(40)) throw Error('采集身份错配');
+  emit({kind:'connect'});
+  return () => emit({kind:'disconnect'});
+}`;
 sources['reference-history.ts'] += `
 globalThis.fetch = async (_url, options) => {
   const {type, dex, user} = JSON.parse(options.body);
@@ -29,7 +35,7 @@ const body = JSON.stringify({ channel: BRANCH, commit: 'a'.repeat(40), version: 
   hashes: Object.fromEntries(files.map(name => [name, sha(sources[name])])) });
 const payload = { ...sources, 'channel.json': JSON.stringify({body, signature:sign(null, Buffer.from(body), privateKey).toString('base64')}) };
 const code = source('lab-update.ts').replace(der(original), der(publicKey))
-  .replace('if (import.meta.main)', () => 'globalThis.fetch = async url => new Response(' + JSON.stringify(payload) + '[url.split("/").at(-1)]);\nif (import.meta.main)');
+  .replace('if (import.meta.main &&', () => 'globalThis.fetch = async url => new Response(' + JSON.stringify(payload) + '[url.split("/").at(-1)]);\nif (import.meta.main &&');
 writeFileSync(work + '/install.sh', installer(read('deploy/install-xyz-lab.sh'), code));
 const config = { version: 1, entropy: {address: '0x'+'2'.repeat(40)}, xyz: {address: '0x'+'3'.repeat(40)}, lighter: {accountIndex: 123456} };
 writeFileSync(work + '/keys.env', 'TP_DEX_KEYS=' + Buffer.from(JSON.stringify(config)).toString('base64url') + '\n');
@@ -46,4 +52,12 @@ sudo mv /etc/trading-platform-dex/keys.env /etc/trading-platform-dex/test-offlin
 sudo bash "$work/install.sh" "$ref" --import | grep -q '跳过重新安装'
 sudo systemctl start xyz-io-lab.service
 sudo grep -q '"status":"current"' /var/lib/xyz-io-lab/latest.json
+systemctl is-active --quiet xyz-io-lab-capture.service
+for _ in {1..30}; do
+  if sudo test -d /var/lib/xyz-io-lab/segments; then break; fi
+  sleep 0.5
+done
+sudo systemctl stop xyz-io-lab-capture.service
+sudo find /var/lib/xyz-io-lab/segments -name '*.jsonl.gz' -exec gzip -cd {} \; | grep '"kind":"connect"'
+sudo systemctl disable xyz-io-lab-capture.service
 sudo systemctl disable --now xyz-io-lab.timer

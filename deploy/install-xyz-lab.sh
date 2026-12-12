@@ -6,7 +6,21 @@ export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 unset NODE_OPTIONS NODE_PATH
 fail() { echo "xyz-io-lab: $1" >&2; exit 1; }
 [[ $EUID == 0 && -d /run/systemd/system ]] || fail '请在 Linux systemd 主机以 root 运行'
-[[ ${1:-} =~ ^0x[0-9a-fA-F]{40}$ && ( $# == 1 || ( $# == 2 && $2 == --import ) ) ]] || fail '需要参考地址，可选 --import'
+[[ ${1:-} =~ ^0x[0-9a-fA-F]{40}$ ]] || fail '需要参考地址，可选 --import 和 --peer <指定的 Tailscale IPv4>'
+ref=$1
+shift
+copy=0
+peer=
+while (($#)); do
+  case "$1" in
+    --import) copy=1; shift ;;
+    --peer)
+      [[ ${2:-} =~ ^100\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] || fail '需要 Tailscale IPv4'
+      ((10#${BASH_REMATCH[1]} >= 64 && 10#${BASH_REMATCH[1]} < 128 && 10#${BASH_REMATCH[2]} <= 255 && 10#${BASH_REMATCH[3]} <= 255)) || fail '需要 Tailscale IPv4'
+      peer=$2; shift 2 ;;
+    *) fail '参数无效' ;;
+  esac
+done
 app=/opt/xyz-io-lab
 unit=/etc/systemd/system/xyz-io-lab
 if [[ -e $app || -L $app ]]; then
@@ -44,8 +58,8 @@ if ! supported "$node"; then
 fi
 changed=0
 if [[ ! -e $app/accounts.env ]]; then
-  printf 'XYZ_REFERENCE=%s\n' "$1" >"$work/accounts.env"
-  if [[ ${2:-} == --import ]]; then
+  printf 'XYZ_REFERENCE=%s\n' "$ref" >"$work/accounts.env"
+  if ((copy)); then
     "$node" --input-type=module - >>"$work/accounts.env" <<'JS'
 import { readFileSync, lstatSync } from 'node:fs';
 try {
@@ -64,8 +78,15 @@ JS
   mv -T "$work/accounts.env" "$app/accounts.env"
   changed=1
 else
-  grep -Fqx "XYZ_REFERENCE=$1" "$app/accounts.env" || fail '已有其他参考地址，原配置保留'
+  grep -Fqx "XYZ_REFERENCE=$ref" "$app/accounts.env" || fail '已有其他参考地址，原配置保留'
   echo '沿用现有配置，跳过导入'
+fi
+if [[ ! -e $app/capture.env ]]; then
+  printf 'XYZ_REFERENCE=%s\nXYZ_PEER=%s\n' "$ref" "$peer" >"$work/capture.env"
+  mv -T "$work/capture.env" "$app/capture.env"
+  changed=1
+elif [[ -n $peer ]]; then
+  grep -Fqx "XYZ_PEER=$peer" "$app/capture.env" || fail '已配置其他取回范围，未修改'
 fi
 
 cat >"$work/service" <<EOF
@@ -75,6 +96,7 @@ After=network-online.target
 
 [Service]
 Type=oneshot
+User=xyz-io-lab
 DynamicUser=yes
 StateDirectory=xyz-io-lab
 StateDirectoryMode=0700
@@ -94,6 +116,13 @@ RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 MemoryMax=384M
 TasksMax=48
 EOF
+sed -e 's/^Type=oneshot$/Type=simple\nRestart=always\nRestartSec=8s\nTimeoutStopSec=12s/' \
+  -e 's/^Description=.*/Description=XYZ IO market stream/' \
+  -e 's|/accounts.env$|/capture.env|' \
+  -e 's|^ExecStart=/usr/bin/flock -n .lock \(.*\)$|ExecStart=/usr/bin/flock -n -F .capture.lock \1 --capture|' \
+  "$work/service" >"$work/capture"
+printf '\n[Install]\nWantedBy=multi-user.target\n' >>"$work/capture"
+grep -q '^ExecStart=.* --capture$' "$work/capture" || fail '采集入口生成失败'
 cat >"$work/timer" <<'EOF'
 [Unit]
 Description=Check for XYZ IO prototype updates and run every five minutes
@@ -118,15 +147,22 @@ put() {
 }
 put "$work/lab-update.ts" "$app/lab-update.ts"
 put "$work/service" "$unit.service"
+put "$work/capture" "$unit-capture.service"
 put "$work/timer" "$unit.timer"
 if ((changed)); then
   systemctl daemon-reload
-  systemctl enable xyz-io-lab.timer
+  systemctl enable xyz-io-lab.timer xyz-io-lab-capture.service
   systemctl restart xyz-io-lab.timer
-  systemctl start xyz-io-lab.service
-  echo '已安装独立原型，计时器已开启'
+  if ! systemctl start xyz-io-lab.service; then
+    systemctl start xyz-io-lab-capture.service
+    fail '本次未能启动观察，已保留重试任务'
+  fi
+  systemctl restart xyz-io-lab-capture.service
+  echo '已安装独立原型，持续采集与定时升级已开启'
 else
   systemctl is-enabled --quiet xyz-io-lab.timer || systemctl enable xyz-io-lab.timer
   systemctl is-active --quiet xyz-io-lab.timer || systemctl start xyz-io-lab.timer
+  systemctl is-enabled --quiet xyz-io-lab-capture.service || systemctl enable xyz-io-lab-capture.service
+  systemctl is-active --quiet xyz-io-lab-capture.service || systemctl start xyz-io-lab-capture.service
   echo '原型未变，跳过重新安装和重启'
 fi
